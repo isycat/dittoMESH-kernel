@@ -468,23 +468,64 @@ impl GeometryStore {
             if count == 0 {
                 continue;
             }
-            unsafe {
-                dm_zig_pack_moonshine_vertices(
-                    self.px.as_ptr(),
-                    self.py.as_ptr(),
-                    self.pz.as_ptr(),
-                    self.nx.as_ptr(),
-                    self.ny.as_ptr(),
-                    self.nz.as_ptr(),
-                    tan_ptr,
-                    col_ptr,
-                    uv0_ptr,
-                    uv1_ptr,
-                    uv2_ptr,
-                    self.moonshine_vertices.as_mut_ptr(),
-                    start,
-                    count,
-                );
+            if count >= 8192 {
+                let px_p = self.px.as_ptr() as usize;
+                let py_p = self.py.as_ptr() as usize;
+                let pz_p = self.pz.as_ptr() as usize;
+                let nx_p = self.nx.as_ptr() as usize;
+                let ny_p = self.ny.as_ptr() as usize;
+                let nz_p = self.nz.as_ptr() as usize;
+                let tan_a = tan_ptr as usize;
+                let col_a = col_ptr as usize;
+                let uv0_a = uv0_ptr as usize;
+                let uv1_a = uv1_ptr as usize;
+                let uv2_a = uv2_ptr as usize;
+                let out_p = self.moonshine_vertices.as_mut_ptr() as usize;
+                let chunk = 4096usize;
+                let num_chunks = count.div_ceil(chunk);
+                parallel_for(num_chunks, 1, |beg, end| {
+                    for ci in beg..end {
+                        let s = start + ci * chunk;
+                        let c = (start + count - s).min(chunk);
+                        unsafe {
+                            dm_zig_pack_moonshine_vertices(
+                                px_p as *const f32,
+                                py_p as *const f32,
+                                pz_p as *const f32,
+                                nx_p as *const f32,
+                                ny_p as *const f32,
+                                nz_p as *const f32,
+                                tan_a as *const f32,
+                                col_a as *const f32,
+                                uv0_a as *const f32,
+                                uv1_a as *const f32,
+                                uv2_a as *const f32,
+                                out_p as *mut MoonshineVertex48,
+                                s,
+                                c,
+                            );
+                        }
+                    }
+                });
+            } else {
+                unsafe {
+                    dm_zig_pack_moonshine_vertices(
+                        self.px.as_ptr(),
+                        self.py.as_ptr(),
+                        self.pz.as_ptr(),
+                        self.nx.as_ptr(),
+                        self.ny.as_ptr(),
+                        self.nz.as_ptr(),
+                        tan_ptr,
+                        col_ptr,
+                        uv0_ptr,
+                        uv1_ptr,
+                        uv2_ptr,
+                        self.moonshine_vertices.as_mut_ptr(),
+                        start,
+                        count,
+                    );
+                }
             }
         }
         ranges
@@ -496,22 +537,51 @@ impl GeometryStore {
         let n = new_to_old.len();
         debug_assert_eq!(n, self.vertex_count());
 
-        let mut npx = Vec::with_capacity(n);
-        let mut npy = Vec::with_capacity(n);
-        let mut npz = Vec::with_capacity(n);
-        let mut nnx = Vec::with_capacity(n);
-        let mut nny = Vec::with_capacity(n);
-        let mut nnz = Vec::with_capacity(n);
+        let mut npx = vec![0.0f32; n];
+        let mut npy = vec![0.0f32; n];
+        let mut npz = vec![0.0f32; n];
+        let mut nnx = vec![0.0f32; n];
+        let mut nny = vec![0.0f32; n];
+        let mut nnz = vec![0.0f32; n];
 
-        for &old_i in new_to_old {
-            let i = old_i as usize;
-            npx.push(self.px[i]);
-            npy.push(self.py[i]);
-            npz.push(self.pz[i]);
-            nnx.push(self.nx[i]);
-            nny.push(self.ny[i]);
-            nnz.push(self.nz[i]);
-        }
+        let src_px = self.px.as_ptr() as usize;
+        let src_py = self.py.as_ptr() as usize;
+        let src_pz = self.pz.as_ptr() as usize;
+        let src_nx = self.nx.as_ptr() as usize;
+        let src_ny = self.ny.as_ptr() as usize;
+        let src_nz = self.nz.as_ptr() as usize;
+        let dst_px = npx.as_mut_ptr() as usize;
+        let dst_py = npy.as_mut_ptr() as usize;
+        let dst_pz = npz.as_mut_ptr() as usize;
+        let dst_nx = nnx.as_mut_ptr() as usize;
+        let dst_ny = nny.as_mut_ptr() as usize;
+        let dst_nz = nnz.as_mut_ptr() as usize;
+
+        parallel_for(n, 16384, |beg, end| {
+            unsafe {
+                let spx = src_px as *const f32;
+                let spy = src_py as *const f32;
+                let spz = src_pz as *const f32;
+                let snx = src_nx as *const f32;
+                let sny = src_ny as *const f32;
+                let snz = src_nz as *const f32;
+                let dpx = dst_px as *mut f32;
+                let dpy = dst_py as *mut f32;
+                let dpz = dst_pz as *mut f32;
+                let dnx = dst_nx as *mut f32;
+                let dny = dst_ny as *mut f32;
+                let dnz = dst_nz as *mut f32;
+                for i in beg..end {
+                    let old_i = new_to_old[i] as usize;
+                    *dpx.add(i) = *spx.add(old_i);
+                    *dpy.add(i) = *spy.add(old_i);
+                    *dpz.add(i) = *spz.add(old_i);
+                    *dnx.add(i) = *snx.add(old_i);
+                    *dny.add(i) = *sny.add(old_i);
+                    *dnz.add(i) = *snz.add(old_i);
+                }
+            }
+        });
 
         self.px = npx;
         self.py = npy;
@@ -520,9 +590,17 @@ impl GeometryStore {
         self.ny = nny;
         self.nz = nnz;
 
-        for idx in &mut self.tri_indices {
-            *idx = old_to_new[*idx as usize];
-        }
+        let tri_len = self.tri_indices.len();
+        let tri_ptr = self.tri_indices.as_mut_ptr() as usize;
+        parallel_for(tri_len, 32768, |beg, end| {
+            unsafe {
+                let tp = tri_ptr as *mut u32;
+                for i in beg..end {
+                    let v = *tp.add(i);
+                    *tp.add(i) = old_to_new[v as usize];
+                }
+            }
+        });
 
         self.moonshine_vertices.clear();
         self.adjacency.vert_tris_valid = false;

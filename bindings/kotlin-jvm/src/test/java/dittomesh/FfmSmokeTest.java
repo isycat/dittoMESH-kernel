@@ -21,7 +21,10 @@ public final class FfmSmokeTest {
             ValueLayout.JAVA_FLOAT.withName("strength"),
             ValueLayout.JAVA_FLOAT.withName("secondary"),
             ValueLayout.JAVA_INT.withName("invert"),
-            ValueLayout.JAVA_INT.withName("symmetry")
+            ValueLayout.JAVA_INT.withName("symmetry"),
+            ValueLayout.JAVA_INT.withName("radial_x"),
+            ValueLayout.JAVA_INT.withName("radial_y"),
+            ValueLayout.JAVA_INT.withName("radial_z")
         );
         StructLayout dabResultLayout = MemoryLayout.structLayout(
             ValueLayout.JAVA_INT.withName("touched_leaves"),
@@ -106,6 +109,9 @@ public final class FfmSmokeTest {
             brush.set(ValueLayout.JAVA_FLOAT, 16, 0.5f);
             brush.set(ValueLayout.JAVA_INT, 20, 0);
             brush.set(ValueLayout.JAVA_INT, 24, 0);
+            brush.set(ValueLayout.JAVA_INT, 28, 1);
+            brush.set(ValueLayout.JAVA_INT, 32, 1);
+            brush.set(ValueLayout.JAVA_INT, 36, 1);
 
             int bs = (int) beginStroke.invokeExact(scene, meshId, 0, 0.0f, 0.0f, 0.0f);
             if (bs != 1) throw new AssertionError("beginStroke failed");

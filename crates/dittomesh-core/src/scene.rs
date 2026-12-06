@@ -4,11 +4,15 @@ use std::collections::BTreeMap;
 
 use crate::attr::AttributeStore;
 use crate::cad_bridge::{self, CadFaceRef};
+use crate::decimate;
 use crate::dirty::{DirtyRange, DirtyTracker};
 use crate::edit::{self, EditResult};
+use crate::edit_ops;
 use crate::geometry::GeometryStore;
+use crate::multires::MultiresStack;
 use crate::pbvh::{Pbvh, RayHit};
-use crate::sculpt::{BrushKind, BrushParams, DabResult, SculptStroke};
+use crate::remesh;
+use crate::sculpt::{BrushAlpha, BrushKind, BrushParams, DabResult, FalloffCurve, SculptStroke};
 use crate::skin::SkinData;
 use crate::topology::HalfEdgeMesh;
 use crate::undo::UndoStack;
@@ -41,6 +45,7 @@ pub struct Mesh {
     pub attrs: AttributeStore,
     pub pbvh: Pbvh,
     pub stroke: SculptStroke,
+    pub multires: MultiresStack,
     pub skin: SkinData,
     pub dirty: DirtyTracker,
     pub undo: UndoStack,
@@ -86,6 +91,7 @@ impl Mesh {
             attrs,
             pbvh: Pbvh::new(),
             stroke: SculptStroke::default(),
+            multires: MultiresStack::default(),
             skin: SkinData::default(),
             dirty,
             undo: UndoStack::default(),
@@ -143,15 +149,17 @@ impl Mesh {
     }
 
     /// Ensures the Morton-sorted spatial PBVH is built and ready for sculpting or raycasting.
+    /// When multiresolution is active, preserves hierarchical vertex indexing (`morton_reorder = false`).
     pub fn ensure_pbvh(&mut self, morton_reorder: bool) {
         if !self.pbvh.valid {
+            let do_morton = morton_reorder && !self.multires.is_active();
             self.pbvh.build(
                 &mut self.geom,
                 self.topo.as_mut(),
                 &mut self.attrs,
-                morton_reorder,
+                do_morton,
             );
-            if morton_reorder {
+            if do_morton {
                 self.dirty.mark_all_dirty(self.geom.vertex_count() as u32);
             }
         }
@@ -229,6 +237,102 @@ impl Mesh {
 
     pub fn end_sculpt_stroke(&mut self) {
         self.stroke.end(&mut self.undo);
+        if self.multires.is_active() {
+            self.multires.sync_from_active_geom(&self.geom);
+        }
+    }
+
+    pub fn set_brush_alpha(&mut self, alpha: Option<BrushAlpha>) {
+        self.stroke.alpha_stencil = alpha;
+    }
+
+    // --- Mask Utility Ops ---
+
+    pub fn mask_clear(&mut self) {
+        crate::sculpt::mask_clear(&mut self.attrs, self.geom.vertex_count(), &mut self.dirty);
+    }
+
+    pub fn mask_fill(&mut self, value: f32) {
+        crate::sculpt::mask_fill(&mut self.attrs, self.geom.vertex_count(), value, &mut self.dirty);
+    }
+
+    pub fn mask_invert(&mut self) {
+        crate::sculpt::mask_invert(&mut self.attrs, self.geom.vertex_count(), &mut self.dirty);
+    }
+
+    pub fn mask_smooth(&mut self, iterations: u32) {
+        crate::sculpt::mask_smooth(&mut self.geom, &mut self.attrs, iterations, &mut self.dirty);
+    }
+
+    pub fn mask_grow(&mut self, iterations: u32) {
+        crate::sculpt::mask_grow_or_shrink(&mut self.geom, &mut self.attrs, true, iterations, &mut self.dirty);
+    }
+
+    pub fn mask_shrink(&mut self, iterations: u32) {
+        crate::sculpt::mask_grow_or_shrink(&mut self.geom, &mut self.attrs, false, iterations, &mut self.dirty);
+    }
+
+    // --- Remeshing, Dyntopo, Decimation & Multiresolution ---
+
+    pub fn voxel_remesh(&mut self, voxel_size: f32, smooth_iterations: u32) -> EditResult {
+        remesh::voxel_remesh(
+            &mut self.geom,
+            &mut self.topo,
+            &mut self.attrs,
+            &mut self.pbvh,
+            &mut self.dirty,
+            Some(&mut self.undo),
+            voxel_size,
+            smooth_iterations,
+        )
+    }
+
+    pub fn dyntopo_refine_in_sphere(&mut self, center: [f32; 3], radius: f32, detail_size: f32) -> u32 {
+        remesh::dyntopo_refine_in_sphere(
+            &mut self.geom,
+            &mut self.topo,
+            &mut self.attrs,
+            &mut self.pbvh,
+            &mut self.dirty,
+            center,
+            radius,
+            detail_size,
+        )
+    }
+
+    pub fn decimate_qem(&mut self, target_ratio: f32, preserve_boundaries: bool) -> EditResult {
+        decimate::decimate_qem(
+            &mut self.geom,
+            &mut self.topo,
+            &mut self.attrs,
+            &mut self.pbvh,
+            &mut self.dirty,
+            Some(&mut self.undo),
+            target_ratio,
+            preserve_boundaries,
+        )
+    }
+
+    pub fn multires_add_level(&mut self) -> u32 {
+        self.ensure_topology();
+        self.multires.add_subdivision_level(
+            &mut self.geom,
+            &mut self.topo,
+            &mut self.attrs,
+            &mut self.pbvh,
+            &mut self.dirty,
+        )
+    }
+
+    pub fn multires_switch_level(&mut self, target_level: u32) -> bool {
+        self.multires.switch_level(
+            target_level,
+            &mut self.geom,
+            &mut self.topo,
+            &mut self.attrs,
+            &mut self.pbvh,
+            &mut self.dirty,
+        )
     }
 
     // --- Mesh Editing ---
@@ -342,6 +446,197 @@ impl Mesh {
             &mut self.dirty,
             delta,
         )
+    }
+
+    pub fn bisect_plane(
+        &mut self,
+        origin: [f32; 3],
+        normal: [f32; 3],
+        clear_inner: bool,
+        clear_outer: bool,
+        fill_cap: bool,
+    ) -> EditResult {
+        self.ensure_topology();
+        let topo = self.topo.as_mut().unwrap();
+        edit_ops::bisect_plane(
+            &mut self.geom,
+            topo,
+            &mut self.attrs,
+            &mut self.pbvh,
+            &mut self.dirty,
+            Some(&mut self.undo),
+            origin,
+            normal,
+            clear_inner,
+            clear_outer,
+            fill_cap,
+        )
+    }
+
+    pub fn solidify(&mut self, thickness: f32, offset: f32) -> EditResult {
+        self.ensure_topology();
+        let topo = self.topo.as_mut().unwrap();
+        edit_ops::solidify(
+            &mut self.geom,
+            topo,
+            &mut self.attrs,
+            &mut self.pbvh,
+            &mut self.dirty,
+            Some(&mut self.undo),
+            thickness,
+            offset,
+        )
+    }
+
+    pub fn mirror_mesh(&mut self, axis: u32, bisect_first: bool, weld_threshold: f32) -> EditResult {
+        self.ensure_topology();
+        let topo = self.topo.as_mut().unwrap();
+        edit_ops::mirror_mesh(
+            &mut self.geom,
+            topo,
+            &mut self.attrs,
+            &mut self.pbvh,
+            &mut self.dirty,
+            Some(&mut self.undo),
+            axis,
+            bisect_first,
+            weld_threshold,
+        )
+    }
+
+    pub fn bridge_edge_loops(&mut self, loop_a: &[u32], loop_b: &[u32], segments: u32) -> EditResult {
+        self.ensure_topology();
+        let topo = self.topo.as_mut().unwrap();
+        edit_ops::bridge_edge_loops(
+            &mut self.geom,
+            topo,
+            &mut self.attrs,
+            &mut self.pbvh,
+            &mut self.dirty,
+            Some(&mut self.undo),
+            loop_a,
+            loop_b,
+            segments,
+        )
+    }
+
+    pub fn tris_to_quads(&mut self, max_angle_rad: f32) -> EditResult {
+        self.ensure_topology();
+        let topo = self.topo.as_mut().unwrap();
+        edit_ops::tris_to_quads(
+            &mut self.geom,
+            topo,
+            &mut self.attrs,
+            &mut self.pbvh,
+            &mut self.dirty,
+            Some(&mut self.undo),
+            max_angle_rad,
+        )
+    }
+
+    pub fn poke_selected_faces(&mut self, offset: f32) -> EditResult {
+        self.ensure_topology();
+        let topo = self.topo.as_mut().unwrap();
+        edit_ops::poke_selected_faces(
+            &mut self.geom,
+            topo,
+            &mut self.attrs,
+            &mut self.pbvh,
+            &mut self.dirty,
+            Some(&mut self.undo),
+            offset,
+        )
+    }
+
+    pub fn flip_normals(&mut self) -> EditResult {
+        self.ensure_topology();
+        let topo = self.topo.as_mut().unwrap();
+        edit_ops::flip_normals(
+            &mut self.geom,
+            topo,
+            &mut self.attrs,
+            &mut self.pbvh,
+            &mut self.dirty,
+            Some(&mut self.undo),
+        )
+    }
+
+    pub fn recalculate_normals_outside(&mut self) -> EditResult {
+        self.ensure_topology();
+        let topo = self.topo.as_mut().unwrap();
+        edit_ops::recalculate_normals_outside(
+            &mut self.geom,
+            topo,
+            &mut self.attrs,
+            &mut self.pbvh,
+            &mut self.dirty,
+            Some(&mut self.undo),
+        )
+    }
+
+    pub fn transform_selected_mat4(&mut self, mat4: &[f32; 16]) -> u32 {
+        edit_ops::transform_selected_mat4(
+            &mut self.geom,
+            self.topo.as_ref(),
+            &self.attrs,
+            &mut self.pbvh,
+            &mut self.dirty,
+            Some(&mut self.undo),
+            mat4,
+        )
+    }
+
+    pub fn proportional_translate(
+        &mut self,
+        delta: [f32; 3],
+        radius: f32,
+        falloff: FalloffCurve,
+        connected_only: bool,
+    ) -> u32 {
+        edit_ops::proportional_translate(
+            &mut self.geom,
+            self.topo.as_ref(),
+            &self.attrs,
+            &mut self.pbvh,
+            &mut self.dirty,
+            Some(&mut self.undo),
+            delta,
+            radius,
+            falloff,
+            connected_only,
+        )
+    }
+
+    pub fn select_more_vertices(&mut self) -> u32 {
+        edit_ops::select_more_vertices(&mut self.geom, &mut self.attrs)
+    }
+
+    pub fn select_less_vertices(&mut self) -> u32 {
+        edit_ops::select_less_vertices(&mut self.geom, &mut self.attrs)
+    }
+
+    pub fn select_shortest_path(&mut self, start_vert: u32, end_vert: u32) -> Vec<u32> {
+        edit_ops::select_shortest_path(&mut self.geom, &mut self.attrs, start_vert, end_vert)
+    }
+
+    pub fn select_boundary_edges(&mut self) -> u32 {
+        self.ensure_topology();
+        edit_ops::select_boundary_edges(self.topo.as_ref().unwrap(), &mut self.attrs)
+    }
+
+    pub fn select_non_manifold_edges(&mut self) -> u32 {
+        self.ensure_topology();
+        edit_ops::select_non_manifold_edges(self.topo.as_ref().unwrap(), &mut self.attrs)
+    }
+
+    pub fn mark_sharp_by_angle(&mut self, angle_rad: f32) -> u32 {
+        self.ensure_topology();
+        edit_ops::mark_sharp_by_angle(&self.geom, self.topo.as_ref().unwrap(), &mut self.attrs, angle_rad)
+    }
+
+    pub fn select_coplanar_faces(&mut self, seed_face: u32, max_angle_rad: f32) -> u32 {
+        self.ensure_topology();
+        edit_ops::select_coplanar_faces(&self.geom, self.topo.as_ref().unwrap(), &mut self.attrs, seed_face, max_angle_rad)
     }
 
     // --- Undo / Redo ---

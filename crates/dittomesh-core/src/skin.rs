@@ -6,6 +6,7 @@
 use crate::attr::{AttrColumn, AttrDomain, AttrType, AttributeStore, semantic};
 use crate::dirty::{DirtyFlags, DirtyRange, DirtyTracker};
 use crate::geometry::GeometryStore;
+use crate::pool::parallel_for;
 use crate::zig_ffi::{BoneMat3x4, DualQuat, dm_zig_dqs_deform, dm_zig_lbs_deform};
 
 #[repr(u32)]
@@ -129,27 +130,51 @@ impl SkinData {
             return false;
         }
 
-        unsafe {
-            dm_zig_lbs_deform(
-                self.rest_px.as_ptr(),
-                self.rest_py.as_ptr(),
-                self.rest_pz.as_ptr(),
-                self.rest_nx.as_ptr(),
-                self.rest_ny.as_ptr(),
-                self.rest_nz.as_ptr(),
-                idx.as_ptr().cast::<u16>(),
-                wts.as_ptr().cast::<f32>(),
-                bones.as_ptr(),
-                geom.px.as_mut_ptr(),
-                geom.py.as_mut_ptr(),
-                geom.pz.as_mut_ptr(),
-                geom.nx.as_mut_ptr(),
-                geom.ny.as_mut_ptr(),
-                geom.nz.as_mut_ptr(),
-                0,
-                n,
-            );
-        }
+        let rpx = self.rest_px.as_ptr() as usize;
+        let rpy = self.rest_py.as_ptr() as usize;
+        let rpz = self.rest_pz.as_ptr() as usize;
+        let rnx = self.rest_nx.as_ptr() as usize;
+        let rny = self.rest_ny.as_ptr() as usize;
+        let rnz = self.rest_nz.as_ptr() as usize;
+        let idx_p = idx.as_ptr() as usize;
+        let wts_p = wts.as_ptr() as usize;
+        let bones_p = bones.as_ptr() as usize;
+        let opx = geom.px.as_mut_ptr() as usize;
+        let opy = geom.py.as_mut_ptr() as usize;
+        let opz = geom.pz.as_mut_ptr() as usize;
+        let onx = geom.nx.as_mut_ptr() as usize;
+        let ony = geom.ny.as_mut_ptr() as usize;
+        let onz = geom.nz.as_mut_ptr() as usize;
+
+        let chunk = 4096usize;
+        let num_chunks = n.div_ceil(chunk);
+        parallel_for(num_chunks, 1, |beg, end| {
+            for ci in beg..end {
+                let s = ci * chunk;
+                let c = (n - s).min(chunk);
+                unsafe {
+                    dm_zig_lbs_deform(
+                        rpx as *const f32,
+                        rpy as *const f32,
+                        rpz as *const f32,
+                        rnx as *const f32,
+                        rny as *const f32,
+                        rnz as *const f32,
+                        idx_p as *const u16,
+                        wts_p as *const f32,
+                        bones_p as *const BoneMat3x4,
+                        opx as *mut f32,
+                        opy as *mut f32,
+                        opz as *mut f32,
+                        onx as *mut f32,
+                        ony as *mut f32,
+                        onz as *mut f32,
+                        s,
+                        c,
+                    );
+                }
+            }
+        });
         dirty.mark_vertex_range(
             0,
             n as u32,
@@ -183,27 +208,51 @@ impl SkinData {
             return false;
         }
 
-        unsafe {
-            dm_zig_dqs_deform(
-                self.rest_px.as_ptr(),
-                self.rest_py.as_ptr(),
-                self.rest_pz.as_ptr(),
-                self.rest_nx.as_ptr(),
-                self.rest_ny.as_ptr(),
-                self.rest_nz.as_ptr(),
-                idx.as_ptr().cast::<u16>(),
-                wts.as_ptr().cast::<f32>(),
-                bones.as_ptr(),
-                geom.px.as_mut_ptr(),
-                geom.py.as_mut_ptr(),
-                geom.pz.as_mut_ptr(),
-                geom.nx.as_mut_ptr(),
-                geom.ny.as_mut_ptr(),
-                geom.nz.as_mut_ptr(),
-                0,
-                n,
-            );
-        }
+        let rpx = self.rest_px.as_ptr() as usize;
+        let rpy = self.rest_py.as_ptr() as usize;
+        let rpz = self.rest_pz.as_ptr() as usize;
+        let rnx = self.rest_nx.as_ptr() as usize;
+        let rny = self.rest_ny.as_ptr() as usize;
+        let rnz = self.rest_nz.as_ptr() as usize;
+        let idx_p = idx.as_ptr() as usize;
+        let wts_p = wts.as_ptr() as usize;
+        let bones_p = bones.as_ptr() as usize;
+        let opx = geom.px.as_mut_ptr() as usize;
+        let opy = geom.py.as_mut_ptr() as usize;
+        let opz = geom.pz.as_mut_ptr() as usize;
+        let onx = geom.nx.as_mut_ptr() as usize;
+        let ony = geom.ny.as_mut_ptr() as usize;
+        let onz = geom.nz.as_mut_ptr() as usize;
+
+        let chunk = 4096usize;
+        let num_chunks = n.div_ceil(chunk);
+        parallel_for(num_chunks, 1, |beg, end| {
+            for ci in beg..end {
+                let s = ci * chunk;
+                let c = (n - s).min(chunk);
+                unsafe {
+                    dm_zig_dqs_deform(
+                        rpx as *const f32,
+                        rpy as *const f32,
+                        rpz as *const f32,
+                        rnx as *const f32,
+                        rny as *const f32,
+                        rnz as *const f32,
+                        idx_p as *const u16,
+                        wts_p as *const f32,
+                        bones_p as *const DualQuat,
+                        opx as *mut f32,
+                        opy as *mut f32,
+                        opz as *mut f32,
+                        onx as *mut f32,
+                        ony as *mut f32,
+                        onz as *mut f32,
+                        s,
+                        c,
+                    );
+                }
+            }
+        });
         dirty.mark_vertex_range(
             0,
             n as u32,

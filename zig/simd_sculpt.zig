@@ -913,3 +913,452 @@ pub export fn dm_zig_paint_scalar_range(
     }
     return modified;
 }
+
+/// Regularized Kelvinlet Elastic Deform (volume-preserving analytical elasticity) in 8-wide SIMD.
+/// Operates from pre-stroke `orig_p` with displacement vector `(delta_x, delta_y, delta_z)` and Poisson ratio `nu` (~0.4).
+pub export fn dm_zig_sculpt_elastic(
+    px: [*]f32,
+    py: [*]f32,
+    pz: [*]f32,
+    orig_px: [*]const f32,
+    orig_py: [*]const f32,
+    orig_pz: [*]const f32,
+    mask: ?[*]const f32,
+    count: usize,
+    start_cx: f32,
+    start_cy: f32,
+    start_cz: f32,
+    delta_x: f32,
+    delta_y: f32,
+    delta_z: f32,
+    radius: f32,
+    poisson_ratio: f32,
+) callconv(.c) AabbResult {
+    const inf: f32 = 3.402823466e+38;
+    var min_xv: V8 = @splat(inf);
+    var min_yv: V8 = @splat(inf);
+    var min_zv: V8 = @splat(inf);
+    var max_xv: V8 = @splat(-inf);
+    var max_yv: V8 = @splat(-inf);
+    var max_zv: V8 = @splat(-inf);
+
+    const eps = @max(1e-4, radius * 0.5);
+    const eps2 = eps * eps;
+    const nu = @max(0.0, @min(0.49, poisson_ratio));
+    const a: f32 = 1.0;
+    const b: f32 = a / (4.0 * (1.0 - nu));
+    // Normalize so displacement at r = 0 equals exactly delta!
+    const norm_at_zero = (a - b) / eps + (0.5 * a * eps2) / (eps * eps * eps);
+    const inv_norm = if (norm_at_zero > 1e-12) 1.0 / norm_at_zero else 0.0;
+    const fx = delta_x * inv_norm;
+    const fy = delta_y * inv_norm;
+    const fz = delta_z * inv_norm;
+    const cutoff_r2 = (radius * 2.5) * (radius * 2.5);
+
+    const cxv: V8 = @splat(start_cx);
+    const cyv: V8 = @splat(start_cy);
+    const czv: V8 = @splat(start_cz);
+    const fxv: V8 = @splat(fx);
+    const fyv: V8 = @splat(fy);
+    const fzv: V8 = @splat(fz);
+    const eps2v: V8 = @splat(eps2);
+    const amb_v: V8 = @splat(a - b);
+    const bv: V8 = @splat(b);
+    const half_a_eps2: V8 = @splat(0.5 * a * eps2);
+    const cut_v: V8 = @splat(cutoff_r2);
+
+    var modified: u32 = 0;
+    var i: usize = 0;
+    while (i + LANE <= count) : (i += LANE) {
+        const ox = load8(orig_px, i);
+        const oy = load8(orig_py, i);
+        const oz = load8(orig_pz, i);
+        const rx = ox - cxv;
+        const ry = oy - cyv;
+        const rz = oz - czv;
+        const r2 = rx * rx + ry * ry + rz * rz;
+        const inside = r2 < cut_v;
+        const hits: @Vector(LANE, u32) = @select(u32, inside, @as(@Vector(LANE, u32), @splat(1)), @as(@Vector(LANE, u32), @splat(0)));
+        const h = @reduce(.Add, hits);
+        var vx = ox;
+        var vy = oy;
+        var vz = oz;
+        if (h > 0) {
+            const re = @sqrt(r2 + eps2v);
+            const inv_re = m.ONE8 / re;
+            const inv_re3 = inv_re * inv_re * inv_re;
+            const smooth_cut = @max(m.ZERO8, m.ONE8 - r2 / cut_v);
+            const mf = loadMaskFactor8(mask, i) * smooth_cut * smooth_cut;
+            const k1 = (amb_v * inv_re + half_a_eps2 * inv_re3) * mf;
+            const k2 = bv * inv_re3 * (fxv * rx + fyv * ry + fzv * rz) * mf;
+            vx = @select(f32, inside, ox + fxv * k1 + rx * k2, ox);
+            vy = @select(f32, inside, oy + fyv * k1 + ry * k2, oy);
+            vz = @select(f32, inside, oz + fzv * k1 + rz * k2, oz);
+            store8(px, i, vx);
+            store8(py, i, vy);
+            store8(pz, i, vz);
+            modified += h;
+        }
+        min_xv = @min(min_xv, vx);
+        min_yv = @min(min_yv, vy);
+        min_zv = @min(min_zv, vz);
+        max_xv = @max(max_xv, vx);
+        max_yv = @max(max_yv, vy);
+        max_zv = @max(max_zv, vz);
+    }
+
+    var res = finishAabb(min_xv, min_yv, min_zv, max_xv, max_yv, max_zv, modified);
+    while (i < count) : (i += 1) {
+        const ox = orig_px[i];
+        const oy = orig_py[i];
+        const oz = orig_pz[i];
+        const rx = ox - start_cx;
+        const ry = oy - start_cy;
+        const rz = oz - start_cz;
+        const r2 = rx * rx + ry * ry + rz * rz;
+        var vx = ox;
+        var vy = oy;
+        var vz = oz;
+        if (r2 < cutoff_r2) {
+            const re = @sqrt(r2 + eps2);
+            const inv_re = 1.0 / re;
+            const inv_re3 = inv_re * inv_re * inv_re;
+            const sc = 1.0 - r2 / cutoff_r2;
+            const mf = loadMaskFactorScalar(mask, i) * sc * sc;
+            const k1 = ((a - b) * inv_re + 0.5 * a * eps2 * inv_re3) * mf;
+            const k2 = b * inv_re3 * (fx * rx + fy * ry + fz * rz) * mf;
+            vx = ox + fx * k1 + rx * k2;
+            vy = oy + fy * k1 + ry * k2;
+            vz = oz + fz * k1 + rz * k2;
+            px[i] = vx;
+            py[i] = vy;
+            pz[i] = vz;
+            res.modified_count += 1;
+        }
+        res.min_x = @min(res.min_x, vx);
+        res.min_y = @min(res.min_y, vy);
+        res.min_z = @min(res.min_z, vz);
+        res.max_x = @max(res.max_x, vx);
+        res.max_y = @max(res.max_y, vy);
+        res.max_z = @max(res.max_z, vz);
+    }
+    return res;
+}
+
+/// Sculpt Twist / Pose / Rotate brush: rotates vertices around `(cx, cy, cz)` and unit axis `(ax, ay, az)`
+/// by `angle * falloff * (1 - mask)` using Rodrigues' rotation formula in 8-wide SIMD!
+pub export fn dm_zig_sculpt_twist(
+    px: [*]f32,
+    py: [*]f32,
+    pz: [*]f32,
+    mask: ?[*]const f32,
+    count: usize,
+    cx: f32,
+    cy: f32,
+    cz: f32,
+    ax: f32,
+    ay: f32,
+    az: f32,
+    radius_sq: f32,
+    angle: f32,
+    falloff_curve: u32,
+) callconv(.c) AabbResult {
+    const inf: f32 = 3.402823466e+38;
+    var min_xv: V8 = @splat(inf);
+    var min_yv: V8 = @splat(inf);
+    var min_zv: V8 = @splat(inf);
+    var max_xv: V8 = @splat(-inf);
+    var max_yv: V8 = @splat(-inf);
+    var max_zv: V8 = @splat(-inf);
+
+    const cxv: V8 = @splat(cx);
+    const cyv: V8 = @splat(cy);
+    const czv: V8 = @splat(cz);
+    const axv: V8 = @splat(ax);
+    const ayv: V8 = @splat(ay);
+    const azv: V8 = @splat(az);
+    const inv_r2: V8 = @splat(if (radius_sq > 1e-20) 1.0 / radius_sq else 0.0);
+    const ang_v: V8 = @splat(angle);
+
+    var modified: u32 = 0;
+    var i: usize = 0;
+    while (i + LANE <= count) : (i += LANE) {
+        var vx = load8(px, i);
+        var vy = load8(py, i);
+        var vz = load8(pz, i);
+        const rx = vx - cxv;
+        const ry = vy - cyv;
+        const rz = vz - czv;
+        const f = m.evalFalloff8(rx * rx + ry * ry + rz * rz, inv_r2, falloff_curve) * loadMaskFactor8(mask, i);
+        const hits: @Vector(LANE, u32) = @select(u32, f > m.ZERO8, @as(@Vector(LANE, u32), @splat(1)), @as(@Vector(LANE, u32), @splat(0)));
+        const h = @reduce(.Add, hits);
+        if (h > 0) {
+            modified += h;
+            const theta = f * ang_v;
+            const c = @cos(theta);
+            const s = @sin(theta);
+            const omc = m.ONE8 - c;
+            const dot = axv * rx + ayv * ry + azv * rz;
+            const crx = ayv * rz - azv * ry;
+            const cry = azv * rx - axv * rz;
+            const crz = axv * ry - ayv * rx;
+            vx = cxv + rx * c + crx * s + axv * (dot * omc);
+            vy = cyv + ry * c + cry * s + ayv * (dot * omc);
+            vz = czv + rz * c + crz * s + azv * (dot * omc);
+            store8(px, i, vx);
+            store8(py, i, vy);
+            store8(pz, i, vz);
+        }
+        min_xv = @min(min_xv, vx);
+        min_yv = @min(min_yv, vy);
+        min_zv = @min(min_zv, vz);
+        max_xv = @max(max_xv, vx);
+        max_yv = @max(max_yv, vy);
+        max_zv = @max(max_zv, vz);
+    }
+
+    var res = finishAabb(min_xv, min_yv, min_zv, max_xv, max_yv, max_zv, modified);
+    const inv_r2_s = if (radius_sq > 1e-20) 1.0 / radius_sq else 0.0;
+    while (i < count) : (i += 1) {
+        var vx = px[i];
+        var vy = py[i];
+        var vz = pz[i];
+        const rx = vx - cx;
+        const ry = vy - cy;
+        const rz = vz - cz;
+        const f = m.evalFalloffScalar(rx * rx + ry * ry + rz * rz, inv_r2_s, falloff_curve) * loadMaskFactorScalar(mask, i);
+        if (f > 0.0) {
+            res.modified_count += 1;
+            const theta = f * angle;
+            const c = @cos(theta);
+            const s = @sin(theta);
+            const omc = 1.0 - c;
+            const dot = ax * rx + ay * ry + az * rz;
+            const crx = ay * rz - az * ry;
+            const cry = az * rx - ax * rz;
+            const crz = ax * ry - ay * rx;
+            vx = cx + rx * c + crx * s + ax * (dot * omc);
+            vy = cy + ry * c + cry * s + ay * (dot * omc);
+            vz = cz + rz * c + crz * s + az * (dot * omc);
+            px[i] = vx;
+            py[i] = vy;
+            pz[i] = vz;
+        }
+        res.min_x = @min(res.min_x, vx);
+        res.min_y = @min(res.min_y, vy);
+        res.min_z = @min(res.min_z, vz);
+        res.max_x = @max(res.max_x, vx);
+        res.max_y = @max(res.max_y, vy);
+        res.max_z = @max(res.max_z, vz);
+    }
+    return res;
+}
+
+/// Sculpt Slide-Relax brush: relaxes vertex spacing strictly along each vertex's tangent plane
+/// (preserving silhouette & volume!) using `vert_tris` CSR.
+pub export fn dm_zig_sculpt_slide_relax(
+    src_px: [*]const f32,
+    src_py: [*]const f32,
+    src_pz: [*]const f32,
+    src_nx: [*]const f32,
+    src_ny: [*]const f32,
+    src_nz: [*]const f32,
+    dst_px: [*]f32,
+    dst_py: [*]f32,
+    dst_pz: [*]f32,
+    mask: ?[*]const f32,
+    tri_indices: [*]const u32,
+    vert_tri_offsets: [*]const u32,
+    vert_tris: [*]const u32,
+    start: usize,
+    count: usize,
+    cx: f32,
+    cy: f32,
+    cz: f32,
+    radius_sq: f32,
+    strength: f32,
+    falloff_curve: u32,
+) callconv(.c) AabbResult {
+    const inf: f32 = 3.402823466e+38;
+    var res = AabbResult{ .min_x = inf, .min_y = inf, .min_z = inf, .max_x = -inf, .max_y = -inf, .max_z = -inf, .modified_count = 0, ._pad = 0 };
+    const inv_r2 = if (radius_sq > 1e-20) 1.0 / radius_sq else 0.0;
+    const str = @min(1.0, @max(0.0, strength));
+
+    var local: usize = 0;
+    while (local < count) : (local += 1) {
+        const v = start + local;
+        var vx = src_px[v];
+        var vy = src_py[v];
+        var vz = src_pz[v];
+        const rx = vx - cx;
+        const ry = vy - cy;
+        const rz = vz - cz;
+        const f = m.evalFalloffScalar(rx * rx + ry * ry + rz * rz, inv_r2, falloff_curve) * loadMaskFactorScalar(mask, v);
+        if (f > 0.0) {
+            const beg = vert_tri_offsets[v];
+            const end = vert_tri_offsets[v + 1];
+            const vu: u32 = @intCast(v);
+            var ax: f32 = 0.0;
+            var ay: f32 = 0.0;
+            var az: f32 = 0.0;
+            var nb_count: u32 = 0;
+            var k: u32 = beg;
+            while (k < end) : (k += 1) {
+                const base = @as(usize, vert_tris[k]) * 3;
+                const a = tri_indices[base];
+                const b = tri_indices[base + 1];
+                const c = tri_indices[base + 2];
+                if (a != vu) { ax += src_px[a]; ay += src_py[a]; az += src_pz[a]; nb_count += 1; }
+                if (b != vu) { ax += src_px[b]; ay += src_py[b]; az += src_pz[b]; nb_count += 1; }
+                if (c != vu) { ax += src_px[c]; ay += src_py[c]; az += src_pz[c]; nb_count += 1; }
+            }
+            if (nb_count > 0) {
+                const inv_deg = 1.0 / @as(f32, @floatFromInt(nb_count));
+                const lx = ax * inv_deg - vx;
+                const ly = ay * inv_deg - vy;
+                const lz = az * inv_deg - vz;
+                // Project Laplacian displacement onto tangent plane: d_tan = l - (l . n) * n
+                const vnx = src_nx[v];
+                const vny = src_ny[v];
+                const vnz = src_nz[v];
+                const ldn = lx * vnx + ly * vny + lz * vnz;
+                const t = f * str;
+                vx += (lx - ldn * vnx) * t;
+                vy += (ly - ldn * vny) * t;
+                vz += (lz - ldn * vnz) * t;
+                res.modified_count += 1;
+            }
+        }
+        dst_px[local] = vx;
+        dst_py[local] = vy;
+        dst_pz[local] = vz;
+        res.min_x = @min(res.min_x, vx);
+        res.min_y = @min(res.min_y, vy);
+        res.min_z = @min(res.min_z, vz);
+        res.max_x = @max(res.max_x, vx);
+        res.max_y = @max(res.max_y, vy);
+        res.max_z = @max(res.max_z, vz);
+    }
+    return res;
+}
+
+/// Sculpt Draw with 2D tangent-space alpha stamp texture modulation (`alpha_tex` width x height in `[0, 1]`).
+pub export fn dm_zig_sculpt_draw_textured(
+    px: [*]f32,
+    py: [*]f32,
+    pz: [*]f32,
+    mask: ?[*]const f32,
+    count: usize,
+    cx: f32,
+    cy: f32,
+    cz: f32,
+    dir_x: f32,
+    dir_y: f32,
+    dir_z: f32,
+    tan_x: f32,
+    tan_y: f32,
+    tan_z: f32,
+    bit_x: f32,
+    bit_y: f32,
+    bit_z: f32,
+    radius: f32,
+    strength: f32,
+    falloff_curve: u32,
+    alpha_tex: [*]const f32,
+    tex_w: u32,
+    tex_h: u32,
+) callconv(.c) AabbResult {
+    const inf: f32 = 3.402823466e+38;
+    var res = AabbResult{ .min_x = inf, .min_y = inf, .min_z = inf, .max_x = -inf, .max_y = -inf, .max_z = -inf, .modified_count = 0, ._pad = 0 };
+    const r2 = radius * radius;
+    const inv_r2 = if (r2 > 1e-20) 1.0 / r2 else 0.0;
+    const inv_2r = if (radius > 1e-10) 0.5 / radius else 0.0;
+    const wf = @as(f32, @floatFromInt(tex_w - 1));
+    const hf = @as(f32, @floatFromInt(tex_h - 1));
+
+    var i: usize = 0;
+    while (i < count) : (i += 1) {
+        var vx = px[i];
+        var vy = py[i];
+        var vz = pz[i];
+        const rx = vx - cx;
+        const ry = vy - cy;
+        const rz = vz - cz;
+        const f = m.evalFalloffScalar(rx * rx + ry * ry + rz * rz, inv_r2, falloff_curve) * loadMaskFactorScalar(mask, i);
+        if (f > 0.0) {
+            const u = @max(0.0, @min(1.0, (rx * tan_x + ry * tan_y + rz * tan_z) * inv_2r + 0.5));
+            const v = @max(0.0, @min(1.0, (rx * bit_x + ry * bit_y + rz * bit_z) * inv_2r + 0.5));
+            const fx = u * wf;
+            const fy = v * hf;
+            const x0: u32 = @intFromFloat(fx);
+            const y0: u32 = @intFromFloat(fy);
+            const x1 = @min(x0 + 1, tex_w - 1);
+            const y1 = @min(y0 + 1, tex_h - 1);
+            const tx = fx - @as(f32, @floatFromInt(x0));
+            const ty = fy - @as(f32, @floatFromInt(y0));
+            const w_usize = @as(usize, tex_w);
+            const a00 = alpha_tex[@as(usize, y0) * w_usize + x0];
+            const a10 = alpha_tex[@as(usize, y0) * w_usize + x1];
+            const a01 = alpha_tex[@as(usize, y1) * w_usize + x0];
+            const a11 = alpha_tex[@as(usize, y1) * w_usize + x1];
+            const sample = (a00 * (1.0 - tx) + a10 * tx) * (1.0 - ty) + (a01 * (1.0 - tx) + a11 * tx) * ty;
+            const s = strength * f * sample;
+            if (s != 0.0) {
+                vx += dir_x * s;
+                vy += dir_y * s;
+                vz += dir_z * s;
+                px[i] = vx;
+                py[i] = vy;
+                pz[i] = vz;
+                res.modified_count += 1;
+            }
+        }
+        res.min_x = @min(res.min_x, vx);
+        res.min_y = @min(res.min_y, vy);
+        res.min_z = @min(res.min_z, vz);
+        res.max_x = @max(res.max_x, vx);
+        res.max_y = @max(res.max_y, vy);
+        res.max_z = @max(res.max_z, vz);
+    }
+    return res;
+}
+
+/// 8-wide SIMD 4x4 column-major affine matrix transform on SoA positions `[0..count)`.
+pub export fn dm_zig_transform_mat4_range(
+    px: [*]f32,
+    py: [*]f32,
+    pz: [*]f32,
+    count: usize,
+    mat4: [*]const f32,
+) callconv(.c) void {
+    const m00: V8 = @splat(mat4[0]);
+    const m10: V8 = @splat(mat4[1]);
+    const m20: V8 = @splat(mat4[2]);
+    const m01: V8 = @splat(mat4[4]);
+    const m11: V8 = @splat(mat4[5]);
+    const m21: V8 = @splat(mat4[6]);
+    const m02: V8 = @splat(mat4[8]);
+    const m12: V8 = @splat(mat4[9]);
+    const m22: V8 = @splat(mat4[10]);
+    const tx: V8 = @splat(mat4[12]);
+    const ty: V8 = @splat(mat4[13]);
+    const tz: V8 = @splat(mat4[14]);
+
+    var i: usize = 0;
+    while (i + LANE <= count) : (i += LANE) {
+        const vx = load8(px, i);
+        const vy = load8(py, i);
+        const vz = load8(pz, i);
+        store8(px, i, m00 * vx + m01 * vy + m02 * vz + tx);
+        store8(py, i, m10 * vx + m11 * vy + m12 * vz + ty);
+        store8(pz, i, m20 * vx + m21 * vy + m22 * vz + tz);
+    }
+    while (i < count) : (i += 1) {
+        const vx = px[i];
+        const vy = py[i];
+        const vz = pz[i];
+        px[i] = mat4[0] * vx + mat4[4] * vy + mat4[8] * vz + mat4[12];
+        py[i] = mat4[1] * vx + mat4[5] * vy + mat4[9] * vz + mat4[13];
+        pz[i] = mat4[2] * vx + mat4[6] * vy + mat4[10] * vz + mat4[14];
+    }
+}
