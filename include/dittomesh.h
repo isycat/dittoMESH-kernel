@@ -1,0 +1,287 @@
+#ifndef DITTOMESH_H
+#define DITTOMESH_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define DM_ABI_VERSION 1u
+#define DM_INVALID_MESH_ID 0ull
+#define DM_NO_HIT 0xFFFFFFFFu
+
+typedef struct DmScene DmScene;
+typedef uint64_t DmMeshId;
+
+typedef enum DmMeshMode {
+    DM_MODE_OBJECT = 0,
+    DM_MODE_EDIT = 1,
+    DM_MODE_SCULPT = 2,
+    DM_MODE_UV_EDIT = 3,
+    DM_MODE_PAINT = 4,
+    DM_MODE_WEIGHT_PAINT = 5
+} DmMeshMode;
+
+typedef enum DmBrushKind {
+    DM_BRUSH_DRAW = 0,
+    DM_BRUSH_CLAY = 1,
+    DM_BRUSH_CLAY_STRIPS = 2,
+    DM_BRUSH_INFLATE = 3,
+    DM_BRUSH_SMOOTH = 4,
+    DM_BRUSH_GRAB = 5,
+    DM_BRUSH_PINCH = 6,
+    DM_BRUSH_CREASE = 7,
+    DM_BRUSH_FLATTEN = 8,
+    DM_BRUSH_SCRAPE = 9,
+    DM_BRUSH_FILL = 10,
+    DM_BRUSH_MASK = 11,
+    DM_BRUSH_WEIGHT_PAINT = 12
+} DmBrushKind;
+
+typedef enum DmFalloffCurve {
+    DM_FALLOFF_SMOOTH = 0,
+    DM_FALLOFF_SPHERE = 1,
+    DM_FALLOFF_ROOT = 2,
+    DM_FALLOFF_SHARP = 3,
+    DM_FALLOFF_LINEAR = 4,
+    DM_FALLOFF_CONSTANT = 5
+} DmFalloffCurve;
+
+typedef enum DmAttrDomain {
+    DM_DOMAIN_VERTEX = 0,
+    DM_DOMAIN_EDGE = 1,
+    DM_DOMAIN_FACE = 2,
+    DM_DOMAIN_CORNER = 3,
+    DM_DOMAIN_MESH = 4
+} DmAttrDomain;
+
+typedef enum DmAttrType {
+    DM_ATTR_F32 = 0,
+    DM_ATTR_VEC2 = 1,
+    DM_ATTR_VEC3 = 2,
+    DM_ATTR_VEC4 = 3,
+    DM_ATTR_U32 = 4,
+    DM_ATTR_I32 = 5,
+    DM_ATTR_U8 = 6,
+    DM_ATTR_U16X4 = 7,
+    DM_ATTR_U64 = 8
+} DmAttrType;
+
+typedef enum DmSymmetryFlags {
+    DM_SYM_NONE = 0,
+    DM_SYM_X = 1 << 0,
+    DM_SYM_Y = 1 << 1,
+    DM_SYM_Z = 1 << 2
+} DmSymmetryFlags;
+
+typedef struct DmDirtyRange {
+    uint32_t start;
+    uint32_t count;
+} DmDirtyRange;
+
+/* Exact 48-byte GPU vertex layout matching moonshine.render.MeshData (VERTEX_WORDS = 12). */
+typedef struct DmMoonshineVertex48 {
+    float px, py, pz;
+    uint32_t oct_normal;
+    uint32_t snorm8_tangent;
+    uint32_t unorm8_color;
+    float uv0_u, uv0_v;
+    float uv1_u, uv1_v;
+    float uv2_u, uv2_v;
+} DmMoonshineVertex48;
+
+typedef struct DmBrushParams {
+    uint32_t kind;      /* DmBrushKind */
+    uint32_t falloff;   /* DmFalloffCurve */
+    float radius;
+    float strength;
+    float secondary;
+    uint32_t invert;
+    uint32_t symmetry;  /* DmSymmetryFlags bitmask */
+} DmBrushParams;
+
+typedef struct DmDabResult {
+    uint32_t touched_leaves;
+    uint32_t modified_vertices;
+} DmDabResult;
+
+typedef struct DmEditResult {
+    uint32_t vert_count;
+    uint32_t edge_count;
+    uint32_t face_count;
+    uint32_t tri_count;
+} DmEditResult;
+
+typedef struct DmRayHit {
+    float t;
+    float u;
+    float v;
+    uint32_t tri_index;
+    uint32_t face_index;
+    uint32_t hit; /* 1 if hit, 0 if miss */
+    float pos_x, pos_y, pos_z;
+    float norm_x, norm_y, norm_z;
+} DmRayHit;
+
+typedef struct DmCadFaceRef {
+    uint64_t body_id;
+    uint32_t face_id;
+    uint32_t valid; /* 1 if present, 0 if not CAD-origin */
+} DmCadFaceRef;
+
+/* Zero-copy view into pinned native geometry & moonshine 48-byte GPU buffers.
+ * Valid until the next topology-mutating call on the same mesh. */
+typedef struct DmRenderView {
+    const float* px;
+    const float* py;
+    const float* pz;
+    const float* nx;
+    const float* ny;
+    const float* nz;
+    const uint32_t* tri_indices;
+    const DmMoonshineVertex48* moonshine_vertices;
+    const DmDirtyRange* dirty_ranges;
+    uint32_t vertex_count;
+    uint32_t tri_count;
+    uint32_t dirty_range_count;
+    uint32_t _pad;
+    uint64_t geometry_generation;
+    uint64_t topology_generation;
+    uint64_t attribute_generation;
+} DmRenderView;
+
+/* Zero-copy view into any named columnar attribute (UVs, paint layers, skin weights, masks, CAD IDs). */
+typedef struct DmAttrView {
+    const uint8_t* data;
+    size_t byte_len;
+    uint32_t elem_count;
+    uint32_t attr_type; /* DmAttrType */
+    uint32_t valid;     /* 1 if found, 0 if missing */
+    uint32_t _pad;
+} DmAttrView;
+
+typedef struct DmBoneMat3x4 {
+    float m00, m01, m02, tx;
+    float m10, m11, m12, ty;
+    float m20, m21, m22, tz;
+} DmBoneMat3x4;
+
+typedef struct DmDualQuat {
+    float rx, ry, rz, rw;
+    float dx, dy, dz, dw;
+} DmDualQuat;
+
+/* --- Version & Lifecycle --- */
+uint32_t dm_abi_version(void);
+uint32_t dm_zig_version(void);
+
+DmScene* dm_scene_create(void);
+void dm_scene_destroy(DmScene* scene);
+uint32_t dm_scene_mesh_count(const DmScene* scene);
+int32_t dm_scene_remove_mesh(DmScene* scene, DmMeshId mesh_id);
+
+/* --- Mesh Creation & Primitives --- */
+DmMeshId dm_mesh_create_cube(DmScene* scene, float size);
+DmMeshId dm_mesh_create_grid(DmScene* scene, float width, float depth, uint32_t cols, uint32_t rows);
+DmMeshId dm_mesh_create_sculpt_grid(DmScene* scene, float width, float depth, uint32_t cols, uint32_t rows);
+DmMeshId dm_mesh_create_icosphere(DmScene* scene, float radius, uint32_t subdivisions);
+DmMeshId dm_mesh_create_torus(DmScene* scene, float major_radius, float minor_radius, uint32_t major_segs, uint32_t minor_segs);
+DmMeshId dm_mesh_create_from_triangles(
+    DmScene* scene,
+    const float* positions_xyz,
+    uint32_t vert_count,
+    const uint32_t* tri_indices,
+    uint32_t tri_count
+);
+DmMeshId dm_mesh_import_obj(DmScene* scene, const char* obj_utf8, size_t byte_len);
+
+/* --- Mode & Zero-Copy Render / Attribute Sync --- */
+int32_t dm_mesh_set_mode(DmScene* scene, DmMeshId mesh_id, uint32_t mode);
+int32_t dm_mesh_sync_render_view(DmScene* scene, DmMeshId mesh_id, DmRenderView* out_view);
+int32_t dm_mesh_clear_gpu_dirty_ranges(DmScene* scene, DmMeshId mesh_id);
+int32_t dm_mesh_get_attr_view(
+    const DmScene* scene,
+    DmMeshId mesh_id,
+    uint32_t domain,
+    const char* name_utf8,
+    size_t name_len,
+    DmAttrView* out_view
+);
+
+/* --- Raycasting --- */
+DmRayHit dm_mesh_raycast(
+    DmScene* scene,
+    DmMeshId mesh_id,
+    float ox, float oy, float oz,
+    float dx, float dy, float dz,
+    float t_max
+);
+
+/* --- Sculpting --- */
+int32_t dm_sculpt_begin_stroke(
+    DmScene* scene,
+    DmMeshId mesh_id,
+    uint32_t brush_kind,
+    float cx, float cy, float cz
+);
+DmDabResult dm_sculpt_dab(
+    DmScene* scene,
+    DmMeshId mesh_id,
+    float cx, float cy, float cz,
+    float nx, float ny, float nz,
+    const DmBrushParams* params
+);
+DmDabResult dm_sculpt_stroke_to(
+    DmScene* scene,
+    DmMeshId mesh_id,
+    float tx, float ty, float tz,
+    float nx, float ny, float nz,
+    const DmBrushParams* params,
+    float spacing_ratio
+);
+int32_t dm_sculpt_end_stroke(DmScene* scene, DmMeshId mesh_id);
+
+/* --- Selection & Mesh Editing --- */
+int32_t dm_edit_clear_selection(DmScene* scene, DmMeshId mesh_id, uint32_t domain);
+int32_t dm_edit_select_all(DmScene* scene, DmMeshId mesh_id, uint32_t domain);
+int32_t dm_edit_set_selected(DmScene* scene, DmMeshId mesh_id, uint32_t domain, uint32_t index, uint32_t selected);
+DmEditResult dm_edit_subdivide_catmull_clark(DmScene* scene, DmMeshId mesh_id, uint32_t levels);
+DmEditResult dm_edit_extrude_selected_faces(DmScene* scene, DmMeshId mesh_id, float ox, float oy, float oz, float dist_along_normal);
+DmEditResult dm_edit_inset_selected_faces(DmScene* scene, DmMeshId mesh_id, float thickness, float depth);
+DmEditResult dm_edit_bevel_selected_edges(DmScene* scene, DmMeshId mesh_id, float width);
+DmEditResult dm_edit_loop_cut(DmScene* scene, DmMeshId mesh_id, uint32_t start_edge, float factor);
+DmEditResult dm_edit_delete_selected_faces(DmScene* scene, DmMeshId mesh_id);
+DmEditResult dm_edit_merge_vertices_by_distance(DmScene* scene, DmMeshId mesh_id, float threshold);
+uint32_t dm_edit_translate_selected(DmScene* scene, DmMeshId mesh_id, float dx, float dy, float dz);
+
+/* --- Undo / Redo --- */
+int32_t dm_mesh_undo(DmScene* scene, DmMeshId mesh_id);
+int32_t dm_mesh_redo(DmScene* scene, DmMeshId mesh_id);
+
+/* --- Rigging & Skinning --- */
+int32_t dm_skin_capture_rest_pose(DmScene* scene, DmMeshId mesh_id);
+int32_t dm_skin_set_vertex_weight(DmScene* scene, DmMeshId mesh_id, uint32_t vertex, uint16_t bone_id, float weight);
+int32_t dm_skin_evaluate_lbs(DmScene* scene, DmMeshId mesh_id, const DmBoneMat3x4* bones, uint32_t bone_count);
+int32_t dm_skin_evaluate_dqs(DmScene* scene, DmMeshId mesh_id, const DmDualQuat* bones, uint32_t bone_count);
+
+/* --- CAD Provenance Bridge (dittoCAD) --- */
+DmMeshId dm_cad_ingest_tessellation(
+    DmScene* scene,
+    uint64_t body_id,
+    const float* positions_xyz,
+    const float* normals_xyz, /* nullable */
+    uint32_t vert_count,
+    const uint32_t* tri_indices,
+    const uint32_t* tri_cad_face_ids,
+    uint32_t tri_count
+);
+DmCadFaceRef dm_cad_provenance_of_face(const DmScene* scene, DmMeshId mesh_id, uint32_t mesh_face);
+uint32_t dm_cad_select_by_face(DmScene* scene, DmMeshId mesh_id, uint64_t body_id, uint32_t cad_face_id);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* DITTOMESH_H */

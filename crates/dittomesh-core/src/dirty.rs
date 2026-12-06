@@ -1,0 +1,165 @@
+//! Dirty-region tracking for localized GPU streaming, incremental normal updates, UV/paint dirtying, and undo.
+
+/// Contiguous element range `[start, start + count)` that needs GPU re-upload or recomputation.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DirtyRange {
+    pub start: u32,
+    pub count: u32,
+}
+
+impl DirtyRange {
+    #[inline]
+    pub const fn new(start: u32, count: u32) -> Self {
+        Self { start, count }
+    }
+
+    #[inline]
+    pub const fn end(&self) -> u32 {
+        self.start + self.count
+    }
+}
+
+/// Bitflags describing which subsystems / GPU buffers have dirty data since the last sync.
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DirtyFlags(pub u32);
+
+impl DirtyFlags {
+    pub const NONE: Self = Self(0);
+    pub const POSITIONS: Self = Self(1 << 0);
+    pub const NORMALS: Self = Self(1 << 1);
+    pub const TOPOLOGY: Self = Self(1 << 2);
+    pub const RENDER_PACKED: Self = Self(1 << 3);
+    pub const UVS: Self = Self(1 << 4);
+    pub const COLORS_PAINT: Self = Self(1 << 5);
+    pub const SKIN_WEIGHTS: Self = Self(1 << 6);
+    pub const SELECTION: Self = Self(1 << 7);
+    pub const MASK: Self = Self(1 << 8);
+    pub const CAD_PROVENANCE: Self = Self(1 << 9);
+    pub const ALL: Self = Self(0x3FF);
+
+    #[inline]
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    #[inline]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+}
+
+/// Tracks coalesced dirty vertex ranges and monotonic generation counters for zero-copy renderer sync.
+#[derive(Debug, Clone, Default)]
+pub struct DirtyTracker {
+    pub flags: DirtyFlags,
+    pub vertex_ranges: Vec<DirtyRange>,
+    /// Monotonically incremented on every mutation (for cheap O(1) change detection across FFI).
+    pub geometry_generation: u64,
+    /// Monotonically incremented only when topology / index buffer changes (triggers index buffer re-upload).
+    pub topology_generation: u64,
+    /// Monotonically incremented when attributes (UV, vertex color, skin weights, mask) change.
+    pub attribute_generation: u64,
+    /// Pending GPU upload ranges since the last `consume_gpu_dirty_ranges()` call.
+    gpu_ranges: Vec<DirtyRange>,
+    gpu_full_upload: bool,
+}
+
+impl DirtyTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    pub fn mark_vertex_range(&mut self, start: u32, count: u32, flags: DirtyFlags) {
+        if count == 0 {
+            return;
+        }
+        self.flags = self.flags.union(flags);
+        self.vertex_ranges.push(DirtyRange::new(start, count));
+        self.gpu_ranges.push(DirtyRange::new(start, count));
+        self.geometry_generation = self.geometry_generation.wrapping_add(1);
+    }
+
+    pub fn mark_all_dirty(&mut self, vertex_count: u32) {
+        self.flags = DirtyFlags::ALL;
+        self.vertex_ranges.clear();
+        if vertex_count > 0 {
+            self.vertex_ranges.push(DirtyRange::new(0, vertex_count));
+        }
+        self.gpu_ranges.clear();
+        self.gpu_full_upload = true;
+        self.geometry_generation = self.geometry_generation.wrapping_add(1);
+        self.topology_generation = self.topology_generation.wrapping_add(1);
+        self.attribute_generation = self.attribute_generation.wrapping_add(1);
+    }
+
+    pub fn mark_attribute_dirty(&mut self, flags: DirtyFlags, range: Option<DirtyRange>) {
+        self.flags = self.flags.union(flags);
+        self.attribute_generation = self.attribute_generation.wrapping_add(1);
+        if let Some(r) = range {
+            if r.count > 0 {
+                self.gpu_ranges.push(r);
+            }
+        } else {
+            self.gpu_full_upload = true;
+        }
+    }
+
+    /// Coalesces overlapping or adjacent ranges in O(k log k) where k = number of touched leaves.
+    pub fn coalesce_ranges(ranges: &mut Vec<DirtyRange>) {
+        if ranges.len() <= 1 {
+            return;
+        }
+        ranges.sort_unstable_by_key(|r| r.start);
+        let mut write = 0usize;
+        for read in 1..ranges.len() {
+            let cur = ranges[read];
+            let prev = &mut ranges[write];
+            if cur.start <= prev.end() {
+                let new_end = prev.end().max(cur.end());
+                prev.count = new_end - prev.start;
+            } else {
+                write += 1;
+                ranges[write] = cur;
+            }
+        }
+        ranges.truncate(write + 1);
+    }
+
+    pub fn take_pending_vertex_ranges(&mut self) -> Vec<DirtyRange> {
+        Self::coalesce_ranges(&mut self.vertex_ranges);
+        std::mem::take(&mut self.vertex_ranges)
+    }
+
+    /// Returns coalesced GPU vertex dirty ranges (or a single `[0, vertex_count)` range if full re-upload is needed).
+    pub fn sync_gpu_dirty_ranges(&mut self, vertex_count: u32) -> &[DirtyRange] {
+        if self.gpu_full_upload {
+            self.gpu_ranges.clear();
+            if vertex_count > 0 {
+                self.gpu_ranges.push(DirtyRange::new(0, vertex_count));
+            }
+            self.gpu_full_upload = false;
+        } else {
+            Self::coalesce_ranges(&mut self.gpu_ranges);
+        }
+        &self.gpu_ranges
+    }
+
+    pub fn clear_gpu_dirty_ranges(&mut self) {
+        self.gpu_ranges.clear();
+        self.gpu_full_upload = false;
+        self.flags = DirtyFlags(self.flags.0 & !DirtyFlags::RENDER_PACKED.0);
+    }
+
+    #[inline]
+    pub fn gpu_dirty_ranges(&self) -> &[DirtyRange] {
+        &self.gpu_ranges
+    }
+
+    #[inline]
+    pub fn needs_full_gpu_upload(&self) -> bool {
+        self.gpu_full_upload
+    }
+}

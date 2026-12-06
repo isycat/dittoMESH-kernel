@@ -1,0 +1,10 @@
+[package]
+name = "dittomesh-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Performance benchmark suite for dittomesh"
+
+[dependencies]
+dittomesh-core = { path = "../dittomesh-core" }

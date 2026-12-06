@@ -1,0 +1,6 @@
+headers = dittomesh.h
+headerFilter = dittomesh.h
+compilerOpts = -I../../include
+staticLibraries = libdittomesh.a
+libraryPaths = ../../target/release
+package = dittomesh.cinterop

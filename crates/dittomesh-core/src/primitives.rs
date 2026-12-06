@@ -1,0 +1,259 @@
+//! Procedural primitive mesh generators (Box, Grid, UV Sphere, Icosphere, Cylinder, Torus).
+
+use std::collections::HashMap;
+use std::f32::consts::TAU;
+
+use crate::attr::{AttrColumn, AttrDomain, AttrType, AttributeStore, semantic};
+use crate::geometry::GeometryStore;
+use crate::scene::Mesh;
+use crate::topology::HalfEdgeMesh;
+
+/// Builds a quad unit cube centered at the origin with side length `size`.
+pub fn make_cube(size: f32) -> Mesh {
+    let h = size * 0.5;
+    let verts = [
+        [-h, -h, -h],
+        [h, -h, -h],
+        [h, h, -h],
+        [-h, h, -h],
+        [-h, -h, h],
+        [h, -h, h],
+        [h, h, h],
+        [-h, h, h],
+    ];
+    let quads: [[u32; 4]; 6] = [
+        [0, 3, 2, 1], // -Z
+        [4, 5, 6, 7], // +Z
+        [0, 1, 5, 4], // -Y
+        [2, 3, 7, 6], // +Y
+        [0, 4, 7, 3], // -X
+        [1, 2, 6, 5], // +X
+    ];
+    let mut offsets = Vec::with_capacity(7);
+    let mut flat = Vec::with_capacity(24);
+    offsets.push(0);
+    for q in &quads {
+        flat.extend_from_slice(q);
+        offsets.push(flat.len() as u32);
+    }
+    Mesh::from_polygons("Cube", &verts, &offsets, &flat)
+}
+
+/// Builds a subdivided planar grid in the XZ plane (`cols` x `rows` quads, centered at origin) with clean UV0.
+pub fn make_grid(width: f32, depth: f32, cols: u32, rows: u32) -> Mesh {
+    let cols = cols.max(1);
+    let rows = rows.max(1);
+    let vx = (cols + 1) as usize;
+    let vz = (rows + 1) as usize;
+    let v_count = vx * vz;
+    let f_count = (cols * rows) as usize;
+
+    let mut geom = GeometryStore::with_capacity(v_count, f_count * 2);
+    let mut uvs = Vec::with_capacity(v_count);
+    for iz in 0..vz {
+        let v = iz as f32 / rows as f32;
+        let z = (v - 0.5) * depth;
+        for ix in 0..vx {
+            let u = ix as f32 / cols as f32;
+            let x = (u - 0.5) * width;
+            geom.push_vertex([x, 0.0, z]);
+            uvs.push([u, v]);
+        }
+    }
+
+    let mut offsets = Vec::with_capacity(f_count + 1);
+    let mut flat = Vec::with_capacity(f_count * 4);
+    offsets.push(0);
+    for iz in 0..rows as usize {
+        for ix in 0..cols as usize {
+            let a = (iz * vx + ix) as u32;
+            let b = a + 1;
+            let c = ((iz + 1) * vx + ix + 1) as u32;
+            let d = ((iz + 1) * vx + ix) as u32;
+            // Winding counter-clockwise from +Y
+            flat.extend_from_slice(&[a, d, c, b]);
+            offsets.push(flat.len() as u32);
+        }
+    }
+
+    let topo = HalfEdgeMesh::from_polygons(v_count, &offsets, &flat);
+    let mut mesh = Mesh::from_parts("Grid", geom, Some(topo));
+    if let AttrColumn::Vec2(col) =
+        mesh.attrs.ensure_column(AttrDomain::Vertex, semantic::UV0, AttrType::Vec2, v_count)
+    {
+        *col = uvs;
+    }
+    mesh
+}
+
+/// Builds a fast high-resolution triangle grid (ideal for sculpting benchmarks: e.g. 1000x1000 = 1M verts, 2M tris!).
+/// Skips HalfEdge construction initially (`topo = None`, promoted lazily on Edit Mode entry) for instant startup.
+pub fn make_sculpt_grid(width: f32, depth: f32, cols: u32, rows: u32) -> Mesh {
+    let cols = cols.max(1);
+    let rows = rows.max(1);
+    let vx = (cols + 1) as usize;
+    let vz = (rows + 1) as usize;
+    let v_count = vx * vz;
+    let t_count = (cols as usize) * (rows as usize) * 2;
+
+    let mut geom = GeometryStore::with_capacity(v_count, t_count);
+    for iz in 0..vz {
+        let v = iz as f32 / rows as f32;
+        let z = (v - 0.5) * depth;
+        for ix in 0..vx {
+            let u = ix as f32 / cols as f32;
+            let x = (u - 0.5) * width;
+            geom.px.push(x);
+            geom.py.push(0.0);
+            geom.pz.push(z);
+            geom.nx.push(0.0);
+            geom.ny.push(1.0);
+            geom.nz.push(0.0);
+        }
+    }
+    for iz in 0..rows as usize {
+        for ix in 0..cols as usize {
+            let a = (iz * vx + ix) as u32;
+            let b = a + 1;
+            let c = ((iz + 1) * vx + ix + 1) as u32;
+            let d = ((iz + 1) * vx + ix) as u32;
+            geom.tri_indices.extend_from_slice(&[a, d, c, a, c, b]);
+        }
+    }
+    geom.tri_to_face = (0..t_count as u32).collect();
+    geom.recompute_aabb();
+    Mesh::from_parts("SculptGrid", geom, None)
+}
+
+/// Builds a subdivided geodesic icosphere with `subdivisions` levels (0 = 20 tris, 5 = 20k tris, 7 = 327k tris, 8 = 1.3M tris!).
+pub fn make_icosphere(radius: f32, subdivisions: u32) -> Mesh {
+    let phi = (1.0 + 5.0_f32.sqrt()) * 0.5;
+    let raw_verts: [[f32; 3]; 12] = [
+        [-1.0, phi, 0.0],
+        [1.0, phi, 0.0],
+        [-1.0, -phi, 0.0],
+        [1.0, -phi, 0.0],
+        [0.0, -1.0, phi],
+        [0.0, 1.0, phi],
+        [0.0, -1.0, -phi],
+        [0.0, 1.0, -phi],
+        [phi, 0.0, -1.0],
+        [phi, 0.0, 1.0],
+        [-phi, 0.0, -1.0],
+        [-phi, 0.0, 1.0],
+    ];
+    let mut verts: Vec<[f32; 3]> = raw_verts
+        .iter()
+        .map(|p| normalize_scaled(*p, radius))
+        .collect();
+
+    let mut tris: Vec<[u32; 3]> = vec![
+        [0, 11, 5], [0, 5, 1], [0, 1, 7], [0, 7, 10], [0, 10, 11],
+        [1, 5, 9], [5, 11, 4], [11, 10, 2], [10, 7, 6], [7, 1, 8],
+        [3, 9, 4], [3, 4, 2], [3, 2, 6], [3, 6, 8], [3, 8, 9],
+        [4, 9, 5], [2, 4, 11], [6, 2, 10], [8, 6, 7], [9, 8, 1],
+    ];
+
+    let mut mid_cache: HashMap<(u32, u32), u32> = HashMap::new();
+    for _ in 0..subdivisions {
+        mid_cache.clear();
+        mid_cache.reserve(tris.len() * 3 / 2);
+        let mut next_tris = Vec::with_capacity(tris.len() * 4);
+        for [a, b, c] in tris {
+            let ab = get_mid(&mut verts, &mut mid_cache, a, b, radius);
+            let bc = get_mid(&mut verts, &mut mid_cache, b, c, radius);
+            let ca = get_mid(&mut verts, &mut mid_cache, c, a, radius);
+            next_tris.push([a, ab, ca]);
+            next_tris.push([b, bc, ab]);
+            next_tris.push([c, ca, bc]);
+            next_tris.push([ab, bc, ca]);
+        }
+        tris = next_tris;
+    }
+
+    let mut geom = GeometryStore::with_capacity(verts.len(), tris.len());
+    for p in &verts {
+        let len = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt().max(1e-12);
+        geom.px.push(p[0]);
+        geom.py.push(p[1]);
+        geom.pz.push(p[2]);
+        geom.nx.push(p[0] / len);
+        geom.ny.push(p[1] / len);
+        geom.nz.push(p[2] / len);
+    }
+    for [a, b, c] in &tris {
+        geom.tri_indices.extend_from_slice(&[*a, *b, *c]);
+    }
+    geom.tri_to_face = (0..tris.len() as u32).collect();
+    geom.recompute_aabb();
+    let topo = if subdivisions <= 4 {
+        Some(HalfEdgeMesh::from_triangles(verts.len(), &geom.tri_indices))
+    } else {
+        None
+    };
+    Mesh::from_parts("Icosphere", geom, topo)
+}
+
+/// Builds a quad torus centered at the origin in the XZ plane.
+pub fn make_torus(major_radius: f32, minor_radius: f32, major_segs: u32, minor_segs: u32) -> Mesh {
+    let major = major_segs.max(3) as usize;
+    let minor = minor_segs.max(3) as usize;
+    let mut verts = Vec::with_capacity(major * minor);
+    for i in 0..major {
+        let u = (i as f32 / major as f32) * TAU;
+        let (su, cu) = u.sin_cos();
+        for j in 0..minor {
+            let v = (j as f32 / minor as f32) * TAU;
+            let (sv, cv) = v.sin_cos();
+            let r = major_radius + minor_radius * cv;
+            verts.push([r * cu, minor_radius * sv, r * su]);
+        }
+    }
+    let mut offsets = Vec::with_capacity(major * minor + 1);
+    let mut flat = Vec::with_capacity(major * minor * 4);
+    offsets.push(0);
+    for i in 0..major {
+        let ni = (i + 1) % major;
+        for j in 0..minor {
+            let nj = (j + 1) % minor;
+            let a = (i * minor + j) as u32;
+            let b = (ni * minor + j) as u32;
+            let c = (ni * minor + nj) as u32;
+            let d = (i * minor + nj) as u32;
+            flat.extend_from_slice(&[a, b, c, d]);
+            offsets.push(flat.len() as u32);
+        }
+    }
+    let _ = AttributeStore::default();
+    Mesh::from_polygons("Torus", &verts, &offsets, &flat)
+}
+
+#[inline]
+fn normalize_scaled(p: [f32; 3], radius: f32) -> [f32; 3] {
+    let len = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt().max(1e-12);
+    let s = radius / len;
+    [p[0] * s, p[1] * s, p[2] * s]
+}
+
+fn get_mid(
+    verts: &mut Vec<[f32; 3]>,
+    cache: &mut HashMap<(u32, u32), u32>,
+    a: u32,
+    b: u32,
+    radius: f32,
+) -> u32 {
+    let key = if a < b { (a, b) } else { (b, a) };
+    if let Some(&id) = cache.get(&key) {
+        return id;
+    }
+    let pa = verts[a as usize];
+    let pb = verts[b as usize];
+    let mid = normalize_scaled(
+        [0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1]), 0.5 * (pa[2] + pb[2])],
+        radius,
+    );
+    let id = verts.len() as u32;
+    verts.push(mid);
+    cache.insert(key, id);
+    id
+}

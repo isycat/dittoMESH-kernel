@@ -1,0 +1,206 @@
+package dittomesh
+
+import java.lang.foreign.Arena
+import java.lang.foreign.FunctionDescriptor
+import java.lang.foreign.Linker
+import java.lang.foreign.MemoryLayout
+import java.lang.foreign.MemorySegment
+import java.lang.foreign.StructLayout
+import java.lang.foreign.SymbolLookup
+import java.lang.foreign.ValueLayout
+import java.lang.invoke.MethodHandle
+import java.nio.file.Path
+
+/**
+ * Zero-copy Java 21+ Foreign Function & Memory (FFM) bindings for `dittomesh` (`include/dittomesh.h`).
+ *
+ * Exposes native Rust+Zig SoA arrays, `moonshine` 48-byte packed GPU vertices, and dirty ranges directly as
+ * off-heap [MemorySegment] slices with zero GC allocation and zero copies.
+ */
+class DittoMeshNative(libraryPath: Path) : AutoCloseable {
+    private val arena: Arena = Arena.ofShared()
+    private val linker: Linker = Linker.nativeLinker()
+    private val lookup: SymbolLookup = SymbolLookup.libraryLookup(libraryPath, arena)
+
+    private fun downcall(name: String, descriptor: FunctionDescriptor): MethodHandle =
+        linker.downcallHandle(
+            lookup.find(name).orElseThrow { UnsatisfiedLinkError("Missing dittomesh symbol: $name") },
+            descriptor,
+        )
+
+    val dmAbiVersion: MethodHandle = downcall("dm_abi_version", FunctionDescriptor.of(ValueLayout.JAVA_INT))
+    val dmZigVersion: MethodHandle = downcall("dm_zig_version", FunctionDescriptor.of(ValueLayout.JAVA_INT))
+    val dmSceneCreate: MethodHandle = downcall("dm_scene_create", FunctionDescriptor.of(ValueLayout.ADDRESS))
+    val dmSceneDestroy: MethodHandle = downcall("dm_scene_destroy", FunctionDescriptor.ofVoid(ValueLayout.ADDRESS))
+    val dmSceneMeshCount: MethodHandle = downcall("dm_scene_mesh_count", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS))
+
+    val dmMeshCreateCube: MethodHandle = downcall(
+        "dm_mesh_create_cube",
+        FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.JAVA_FLOAT),
+    )
+    val dmMeshCreateSculptGrid: MethodHandle = downcall(
+        "dm_mesh_create_sculpt_grid",
+        FunctionDescriptor.of(
+            ValueLayout.JAVA_LONG,
+            ValueLayout.ADDRESS,
+            ValueLayout.JAVA_FLOAT,
+            ValueLayout.JAVA_FLOAT,
+            ValueLayout.JAVA_INT,
+            ValueLayout.JAVA_INT,
+        ),
+    )
+    val dmMeshCreateIcosphere: MethodHandle = downcall(
+        "dm_mesh_create_icosphere",
+        FunctionDescriptor.of(
+            ValueLayout.JAVA_LONG,
+            ValueLayout.ADDRESS,
+            ValueLayout.JAVA_FLOAT,
+            ValueLayout.JAVA_INT,
+        ),
+    )
+    val dmMeshSetMode: MethodHandle = downcall(
+        "dm_mesh_set_mode",
+        FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT),
+    )
+    val dmMeshSyncRenderView: MethodHandle = downcall(
+        "dm_mesh_sync_render_view",
+        FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.ADDRESS),
+    )
+    val dmMeshClearGpuDirtyRanges: MethodHandle = downcall(
+        "dm_mesh_clear_gpu_dirty_ranges",
+        FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG),
+    )
+    val dmMeshRaycast: MethodHandle = downcall(
+        "dm_mesh_raycast",
+        FunctionDescriptor.of(
+            RAY_HIT_LAYOUT,
+            ValueLayout.ADDRESS,
+            ValueLayout.JAVA_LONG,
+            ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT,
+            ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT,
+            ValueLayout.JAVA_FLOAT,
+        ),
+    )
+    val dmSculptBeginStroke: MethodHandle = downcall(
+        "dm_sculpt_begin_stroke",
+        FunctionDescriptor.of(
+            ValueLayout.JAVA_INT,
+            ValueLayout.ADDRESS,
+            ValueLayout.JAVA_LONG,
+            ValueLayout.JAVA_INT,
+            ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT,
+        ),
+    )
+    val dmSculptDab: MethodHandle = downcall(
+        "dm_sculpt_dab",
+        FunctionDescriptor.of(
+            DAB_RESULT_LAYOUT,
+            ValueLayout.ADDRESS,
+            ValueLayout.JAVA_LONG,
+            ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT,
+            ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT,
+            ValueLayout.ADDRESS,
+        ),
+    )
+    val dmSculptEndStroke: MethodHandle = downcall(
+        "dm_sculpt_end_stroke",
+        FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG),
+    )
+    val dmEditSetSelected: MethodHandle = downcall(
+        "dm_edit_set_selected",
+        FunctionDescriptor.of(
+            ValueLayout.JAVA_INT,
+            ValueLayout.ADDRESS,
+            ValueLayout.JAVA_LONG,
+            ValueLayout.JAVA_INT,
+            ValueLayout.JAVA_INT,
+            ValueLayout.JAVA_INT,
+        ),
+    )
+    val dmEditSubdivideCatmullClark: MethodHandle = downcall(
+        "dm_edit_subdivide_catmull_clark",
+        FunctionDescriptor.of(EDIT_RESULT_LAYOUT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT),
+    )
+    val dmEditExtrudeSelectedFaces: MethodHandle = downcall(
+        "dm_edit_extrude_selected_faces",
+        FunctionDescriptor.of(
+            EDIT_RESULT_LAYOUT,
+            ValueLayout.ADDRESS,
+            ValueLayout.JAVA_LONG,
+            ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT,
+            ValueLayout.JAVA_FLOAT,
+        ),
+    )
+    val dmMeshUndo: MethodHandle = downcall(
+        "dm_mesh_undo",
+        FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG),
+    )
+    val dmMeshRedo: MethodHandle = downcall(
+        "dm_mesh_redo",
+        FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG),
+    )
+
+    override fun close() {
+        arena.close()
+    }
+
+    companion object {
+        const val MOONSHINE_VERTEX_BYTES: Long = 48L
+
+        val BRUSH_PARAMS_LAYOUT: StructLayout = MemoryLayout.structLayout(
+            ValueLayout.JAVA_INT.withName("kind"),
+            ValueLayout.JAVA_INT.withName("falloff"),
+            ValueLayout.JAVA_FLOAT.withName("radius"),
+            ValueLayout.JAVA_FLOAT.withName("strength"),
+            ValueLayout.JAVA_FLOAT.withName("secondary"),
+            ValueLayout.JAVA_INT.withName("invert"),
+            ValueLayout.JAVA_INT.withName("symmetry"),
+        )
+
+        val DAB_RESULT_LAYOUT: StructLayout = MemoryLayout.structLayout(
+            ValueLayout.JAVA_INT.withName("touched_leaves"),
+            ValueLayout.JAVA_INT.withName("modified_vertices"),
+        )
+
+        val EDIT_RESULT_LAYOUT: StructLayout = MemoryLayout.structLayout(
+            ValueLayout.JAVA_INT.withName("vert_count"),
+            ValueLayout.JAVA_INT.withName("edge_count"),
+            ValueLayout.JAVA_INT.withName("face_count"),
+            ValueLayout.JAVA_INT.withName("tri_count"),
+        )
+
+        val RAY_HIT_LAYOUT: StructLayout = MemoryLayout.structLayout(
+            ValueLayout.JAVA_FLOAT.withName("t"),
+            ValueLayout.JAVA_FLOAT.withName("u"),
+            ValueLayout.JAVA_FLOAT.withName("v"),
+            ValueLayout.JAVA_INT.withName("tri_index"),
+            ValueLayout.JAVA_INT.withName("face_index"),
+            ValueLayout.JAVA_INT.withName("hit"),
+            ValueLayout.JAVA_FLOAT.withName("pos_x"),
+            ValueLayout.JAVA_FLOAT.withName("pos_y"),
+            ValueLayout.JAVA_FLOAT.withName("pos_z"),
+            ValueLayout.JAVA_FLOAT.withName("norm_x"),
+            ValueLayout.JAVA_FLOAT.withName("norm_y"),
+            ValueLayout.JAVA_FLOAT.withName("norm_z"),
+        )
+
+        val RENDER_VIEW_LAYOUT: StructLayout = MemoryLayout.structLayout(
+            ValueLayout.ADDRESS.withName("px"),
+            ValueLayout.ADDRESS.withName("py"),
+            ValueLayout.ADDRESS.withName("pz"),
+            ValueLayout.ADDRESS.withName("nx"),
+            ValueLayout.ADDRESS.withName("ny"),
+            ValueLayout.ADDRESS.withName("nz"),
+            ValueLayout.ADDRESS.withName("tri_indices"),
+            ValueLayout.ADDRESS.withName("moonshine_vertices"),
+            ValueLayout.ADDRESS.withName("dirty_ranges"),
+            ValueLayout.JAVA_INT.withName("vertex_count"),
+            ValueLayout.JAVA_INT.withName("tri_count"),
+            ValueLayout.JAVA_INT.withName("dirty_range_count"),
+            ValueLayout.JAVA_INT.withName("_pad"),
+            ValueLayout.JAVA_LONG.withName("geometry_generation"),
+            ValueLayout.JAVA_LONG.withName("topology_generation"),
+            ValueLayout.JAVA_LONG.withName("attribute_generation"),
+        )
+    }
+}
