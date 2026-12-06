@@ -1,0 +1,16 @@
+/target/
+**/target/
+zig-out/
+.zig-cache/
+build/
+.gradle/
+*.dll
+*.so
+*.dylib
+*.lib
+*.a
+*.pdb
+*.exp
+*.ilk
+.DS_Store
+Thumbs.db

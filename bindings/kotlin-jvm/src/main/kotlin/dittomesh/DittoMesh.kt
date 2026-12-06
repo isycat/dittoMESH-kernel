@@ -1,0 +1,166 @@
+package dittomesh
+
+import java.lang.foreign.Arena
+import java.lang.foreign.MemorySegment
+import java.lang.foreign.ValueLayout
+import java.nio.file.Path
+
+enum class MeshMode(val code: Int) {
+    Object(0), Edit(1), Sculpt(2), UvEdit(3), Paint(4), WeightPaint(5),
+}
+
+enum class BrushKind(val code: Int) {
+    Draw(0), Clay(1), ClayStrips(2), Inflate(3), Smooth(4), Grab(5),
+    Pinch(6), Crease(7), Flatten(8), Scrape(9), Fill(10), Mask(11), WeightPaint(12),
+}
+
+enum class FalloffCurve(val code: Int) {
+    Smooth(0), Sphere(1), Root(2), Sharp(3), Linear(4), Constant(5),
+}
+
+data class DirtyRange(val start: Int, val count: Int)
+
+data class DabResult(val touchedLeaves: Int, val modifiedVertices: Int)
+
+data class EditResult(val vertCount: Int, val edgeCount: Int, val faceCount: Int, val triCount: Int)
+
+data class RayHit(
+    val t: Float,
+    val triIndex: Int,
+    val faceIndex: Int,
+    val posX: Float, val posY: Float, val posZ: Float,
+    val normX: Float, val normY: Float, val normZ: Float,
+)
+
+/**
+ * Zero-copy native view into a mesh's off-heap buffers.
+ *
+ * [moonshineVertices] points directly at native 48-byte vertices matching `moonshine.render.MeshData.packVertices`
+ * (`VERTEX_BYTES = 48`), ready for partial GPU staging-buffer uploads strictly over [dirtyRanges].
+ */
+class ZeroCopyRenderView(
+    val px: MemorySegment,
+    val py: MemorySegment,
+    val pz: MemorySegment,
+    val triIndices: MemorySegment,
+    val moonshineVertices: MemorySegment,
+    val dirtyRanges: List<DirtyRange>,
+    val vertexCount: Int,
+    val triCount: Int,
+    val geometryGeneration: Long,
+    val topologyGeneration: Long,
+    val attributeGeneration: Long,
+)
+
+/** High-level zero-GC Kotlin JVM session over `dittomesh`. */
+class DittoScene(private val native: DittoMeshNative) : AutoCloseable {
+    private val scenePtr: MemorySegment = native.dmSceneCreate.invokeExact() as MemorySegment
+    private val scratchArena: Arena = Arena.ofConfined()
+    private val viewStruct: MemorySegment = scratchArena.allocate(DittoMeshNative.RENDER_VIEW_LAYOUT)
+    private val brushStruct: MemorySegment = scratchArena.allocate(DittoMeshNative.BRUSH_PARAMS_LAYOUT)
+
+    companion object {
+        fun open(libraryPath: Path): DittoScene = DittoScene(DittoMeshNative(libraryPath))
+    }
+
+    fun abiVersion(): Int = native.dmAbiVersion.invokeExact() as Int
+
+    fun createCube(size: Float = 2f): Long = native.dmMeshCreateCube.invokeExact(scenePtr, size) as Long
+
+    fun createSculptGrid(width: Float, depth: Float, cols: Int, rows: Int): Long =
+        native.dmMeshCreateSculptGrid.invokeExact(scenePtr, width, depth, cols, rows) as Long
+
+    fun createIcosphere(radius: Float, subdivisions: Int): Long =
+        native.dmMeshCreateIcosphere.invokeExact(scenePtr, radius, subdivisions) as Long
+
+    fun setMode(meshId: Long, mode: MeshMode) {
+        val ok = native.dmMeshSetMode.invokeExact(scenePtr, meshId, mode.code) as Int
+        check(ok == 1) { "Failed to set mode $mode on mesh $meshId" }
+    }
+
+    fun beginSculptStroke(meshId: Long, kind: BrushKind, cx: Float, cy: Float, cz: Float) {
+        val _ = native.dmSculptBeginStroke.invokeExact(scenePtr, meshId, kind.code, cx, cy, cz) as Int
+    }
+
+    fun sculptDab(
+        meshId: Long,
+        cx: Float, cy: Float, cz: Float,
+        nx: Float, ny: Float, nz: Float,
+        kind: BrushKind,
+        radius: Float,
+        strength: Float,
+        falloff: FalloffCurve = FalloffCurve.Smooth,
+        secondary: Float = 0.5f,
+        invert: Boolean = false,
+        symmetryMask: Int = 0,
+    ): DabResult {
+        brushStruct.set(ValueLayout.JAVA_INT, 0, kind.code)
+        brushStruct.set(ValueLayout.JAVA_INT, 4, falloff.code)
+        brushStruct.set(ValueLayout.JAVA_FLOAT, 8, radius)
+        brushStruct.set(ValueLayout.JAVA_FLOAT, 12, strength)
+        brushStruct.set(ValueLayout.JAVA_FLOAT, 16, secondary)
+        brushStruct.set(ValueLayout.JAVA_INT, 20, if (invert) 1 else 0)
+        brushStruct.set(ValueLayout.JAVA_INT, 24, symmetryMask)
+        val res = native.dmSculptDab.invokeExact(
+            scratchArena as java.lang.foreign.SegmentAllocator,
+            scenePtr, meshId, cx, cy, cz, nx, ny, nz, brushStruct,
+        ) as MemorySegment
+        return DabResult(
+            touchedLeaves = res.get(ValueLayout.JAVA_INT, 0),
+            modifiedVertices = res.get(ValueLayout.JAVA_INT, 4),
+        )
+    }
+
+    fun endSculptStroke(meshId: Long) {
+        val _ = native.dmSculptEndStroke.invokeExact(scenePtr, meshId) as Int
+    }
+
+    fun syncRenderView(meshId: Long): ZeroCopyRenderView {
+        val ok = native.dmMeshSyncRenderView.invokeExact(scenePtr, meshId, viewStruct) as Int
+        check(ok == 1) { "Failed to sync render view for mesh $meshId" }
+
+        val vCount = viewStruct.get(ValueLayout.JAVA_INT, 72)
+        val tCount = viewStruct.get(ValueLayout.JAVA_INT, 76)
+        val dCount = viewStruct.get(ValueLayout.JAVA_INT, 80)
+
+        val pxPtr = viewStruct.get(ValueLayout.ADDRESS, 0).reinterpret(vCount.toLong() * 4L)
+        val pyPtr = viewStruct.get(ValueLayout.ADDRESS, 8).reinterpret(vCount.toLong() * 4L)
+        val pzPtr = viewStruct.get(ValueLayout.ADDRESS, 16).reinterpret(vCount.toLong() * 4L)
+        val idxPtr = viewStruct.get(ValueLayout.ADDRESS, 48).reinterpret(tCount.toLong() * 12L)
+        val mvPtr = viewStruct.get(ValueLayout.ADDRESS, 56).reinterpret(vCount.toLong() * DittoMeshNative.MOONSHINE_VERTEX_BYTES)
+        val dirtyPtr = viewStruct.get(ValueLayout.ADDRESS, 64).reinterpret(dCount.toLong() * 8L)
+
+        val ranges = List(dCount) { i ->
+            DirtyRange(
+                start = dirtyPtr.get(ValueLayout.JAVA_INT, i.toLong() * 8L),
+                count = dirtyPtr.get(ValueLayout.JAVA_INT, i.toLong() * 8L + 4L),
+            )
+        }
+        return ZeroCopyRenderView(
+            px = pxPtr,
+            py = pyPtr,
+            pz = pzPtr,
+            triIndices = idxPtr,
+            moonshineVertices = mvPtr,
+            dirtyRanges = ranges,
+            vertexCount = vCount,
+            triCount = tCount,
+            geometryGeneration = viewStruct.get(ValueLayout.JAVA_LONG, 88),
+            topologyGeneration = viewStruct.get(ValueLayout.JAVA_LONG, 96),
+            attributeGeneration = viewStruct.get(ValueLayout.JAVA_LONG, 104),
+        )
+    }
+
+    fun clearGpuDirtyRanges(meshId: Long) {
+        val _ = native.dmMeshClearGpuDirtyRanges.invokeExact(scenePtr, meshId) as Int
+    }
+
+    fun undo(meshId: Long): Boolean = (native.dmMeshUndo.invokeExact(scenePtr, meshId) as Int) != 0
+    fun redo(meshId: Long): Boolean = (native.dmMeshRedo.invokeExact(scenePtr, meshId) as Int) != 0
+
+    override fun close() {
+        native.dmSceneDestroy.invokeExact(scenePtr)
+        scratchArena.close()
+        native.close()
+    }
+}

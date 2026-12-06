@@ -1,0 +1,368 @@
+//! 5-domain columnar typed attribute storage designed from day one for:
+//! - Sculpting (masks, face sets, hide flags)
+//! - UV tools (multiple named UV layers on Corner/Vertex domains, edge seams, UV island IDs, pinned UVs)
+//! - 3D Painting (multi-layer PBR channels: RGBA albedo, roughness, metallic, height, paint masks)
+//! - Rigging & Weight Painting (4-influence fast SIMD skin weights + arbitrary N-influence sparse bone groups)
+//! - Hybrid CAD Integration (per-face & per-edge provenance IDs linking back to `dittoCAD`'s B-Rep kernel)
+
+use std::collections::BTreeMap;
+
+use crate::bitset::BitSet;
+
+/// Topological domain to which an attribute column is attached.
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum AttrDomain {
+    Vertex = 0,
+    Edge = 1,
+    Face = 2,
+    Corner = 3,
+    Mesh = 4,
+}
+
+/// Element scalar/vector type stored contiguously in an attribute column.
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AttrType {
+    F32 = 0,
+    Vec2 = 1,
+    Vec3 = 2,
+    Vec4 = 3,
+    U32 = 4,
+    I32 = 5,
+    U8 = 6,
+    U16x4 = 7,
+    U64 = 8,
+}
+
+impl AttrType {
+    #[inline]
+    pub const fn byte_stride(self) -> usize {
+        match self {
+            Self::F32 | Self::U32 | Self::I32 => 4,
+            Self::Vec2 | Self::U16x4 | Self::U64 => 8,
+            Self::Vec3 => 12,
+            Self::Vec4 => 16,
+            Self::U8 => 1,
+        }
+    }
+}
+
+/// Contiguous typed attribute column (zero-GC, directly exposeable as a raw C ABI / Java FFM `MemorySegment`).
+#[derive(Debug, Clone)]
+pub enum AttrColumn {
+    F32(Vec<f32>),
+    Vec2(Vec<[f32; 2]>),
+    Vec3(Vec<[f32; 3]>),
+    Vec4(Vec<[f32; 4]>),
+    U32(Vec<u32>),
+    I32(Vec<i32>),
+    U8(Vec<u8>),
+    U16x4(Vec<[u16; 4]>),
+    U64(Vec<u64>),
+}
+
+impl AttrColumn {
+    pub fn new(ty: AttrType, len: usize) -> Self {
+        match ty {
+            AttrType::F32 => Self::F32(vec![0.0; len]),
+            AttrType::Vec2 => Self::Vec2(vec![[0.0; 2]; len]),
+            AttrType::Vec3 => Self::Vec3(vec![[0.0; 3]; len]),
+            AttrType::Vec4 => Self::Vec4(vec![[0.0; 4]; len]),
+            AttrType::U32 => Self::U32(vec![0; len]),
+            AttrType::I32 => Self::I32(vec![0; len]),
+            AttrType::U8 => Self::U8(vec![0; len]),
+            AttrType::U16x4 => Self::U16x4(vec![[0; 4]; len]),
+            AttrType::U64 => Self::U64(vec![0; len]),
+        }
+    }
+
+    pub fn attr_type(&self) -> AttrType {
+        match self {
+            Self::F32(_) => AttrType::F32,
+            Self::Vec2(_) => AttrType::Vec2,
+            Self::Vec3(_) => AttrType::Vec3,
+            Self::Vec4(_) => AttrType::Vec4,
+            Self::U32(_) => AttrType::U32,
+            Self::I32(_) => AttrType::I32,
+            Self::U8(_) => AttrType::U8,
+            Self::U16x4(_) => AttrType::U16x4,
+            Self::U64(_) => AttrType::U64,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        match self {
+            Self::F32(v) => v.len(),
+            Self::Vec2(v) => v.len(),
+            Self::Vec3(v) => v.len(),
+            Self::Vec4(v) => v.len(),
+            Self::U32(v) => v.len(),
+            Self::I32(v) => v.len(),
+            Self::U8(v) => v.len(),
+            Self::U16x4(v) => v.len(),
+            Self::U64(v) => v.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn resize(&mut self, new_len: usize) {
+        match self {
+            Self::F32(v) => v.resize(new_len, 0.0),
+            Self::Vec2(v) => v.resize(new_len, [0.0; 2]),
+            Self::Vec3(v) => v.resize(new_len, [0.0; 3]),
+            Self::Vec4(v) => v.resize(new_len, [0.0; 4]),
+            Self::U32(v) => v.resize(new_len, 0),
+            Self::I32(v) => v.resize(new_len, 0),
+            Self::U8(v) => v.resize(new_len, 0),
+            Self::U16x4(v) => v.resize(new_len, [0; 4]),
+            Self::U64(v) => v.resize(new_len, 0),
+        }
+    }
+
+    /// Reorders elements according to `old_to_new` permutation (used when PBVH Morton-sorts vertices).
+    pub fn permute(&mut self, new_to_old: &[u32]) {
+        macro_rules! perm {
+            ($vec:expr) => {{
+                if $vec.len() == new_to_old.len() {
+                    let mut out = Vec::with_capacity($vec.len());
+                    for &old_i in new_to_old {
+                        out.push($vec[old_i as usize]);
+                    }
+                    *$vec = out;
+                }
+            }};
+        }
+        match self {
+            Self::F32(v) => perm!(v),
+            Self::Vec2(v) => perm!(v),
+            Self::Vec3(v) => perm!(v),
+            Self::Vec4(v) => perm!(v),
+            Self::U32(v) => perm!(v),
+            Self::I32(v) => perm!(v),
+            Self::U8(v) => perm!(v),
+            Self::U16x4(v) => perm!(v),
+            Self::U64(v) => perm!(v),
+        }
+    }
+
+    /// Zero-copy raw byte pointer and byte length for C ABI / Java FFM `MemorySegment`.
+    pub fn as_raw_bytes(&self) -> (*const u8, usize) {
+        match self {
+            Self::F32(v) => (v.as_ptr().cast(), v.len() * 4),
+            Self::Vec2(v) => (v.as_ptr().cast(), v.len() * 8),
+            Self::Vec3(v) => (v.as_ptr().cast(), v.len() * 12),
+            Self::Vec4(v) => (v.as_ptr().cast(), v.len() * 16),
+            Self::U32(v) => (v.as_ptr().cast(), v.len() * 4),
+            Self::I32(v) => (v.as_ptr().cast(), v.len() * 4),
+            Self::U8(v) => (v.as_ptr(), v.len()),
+            Self::U16x4(v) => (v.as_ptr().cast(), v.len() * 8),
+            Self::U64(v) => (v.as_ptr().cast(), v.len() * 8),
+        }
+    }
+
+    pub fn as_raw_bytes_mut(&mut self) -> (*mut u8, usize) {
+        match self {
+            Self::F32(v) => (v.as_mut_ptr().cast(), v.len() * 4),
+            Self::Vec2(v) => (v.as_mut_ptr().cast(), v.len() * 8),
+            Self::Vec3(v) => (v.as_mut_ptr().cast(), v.len() * 12),
+            Self::Vec4(v) => (v.as_mut_ptr().cast(), v.len() * 16),
+            Self::U32(v) => (v.as_mut_ptr().cast(), v.len() * 4),
+            Self::I32(v) => (v.as_mut_ptr().cast(), v.len() * 4),
+            Self::U8(v) => (v.as_mut_ptr(), v.len()),
+            Self::U16x4(v) => (v.as_mut_ptr().cast(), v.len() * 8),
+            Self::U64(v) => (v.as_mut_ptr().cast(), v.len() * 8),
+        }
+    }
+}
+
+/// Well-known semantic attribute names shared across Rust, C ABI, UV, Paint, Rigging, and CAD bridges.
+pub mod semantic {
+    pub const SCULPT_MASK: &str = "sculpt_mask";
+    pub const FACE_SET: &str = "face_set";
+    pub const MATERIAL_SLOT: &str = "material_slot";
+    pub const UV0: &str = "uv0";
+    pub const UV1: &str = "uv1";
+    pub const UV2: &str = "uv2";
+    pub const UV_ISLAND: &str = "uv_island";
+    pub const COLOR0: &str = "color0";
+    pub const TANGENT0: &str = "tangent0";
+    pub const EDGE_CREASE: &str = "edge_crease";
+    pub const PAINT_ROUGHNESS: &str = "paint_roughness";
+    pub const PAINT_METALLIC: &str = "paint_metallic";
+    pub const PAINT_HEIGHT: &str = "paint_height";
+    pub const SKIN_INDICES4: &str = "skin_indices4";
+    pub const SKIN_WEIGHTS4: &str = "skin_weights4";
+    pub const CAD_BODY_ID: &str = "cad_body_id";
+    pub const CAD_FACE_ID: &str = "cad_face_id";
+    pub const CAD_EDGE_ID: &str = "cad_edge_id";
+}
+
+/// Complete attribute & bitset container attached to a mesh.
+#[derive(Debug, Clone, Default)]
+pub struct AttributeStore {
+    /// Named columnar attributes keyed by `(domain, name)`.
+    columns: BTreeMap<(AttrDomain, String), AttrColumn>,
+
+    /// Hardware-accelerated selection & topological flag bitsets (1 bit per element).
+    pub vert_select: BitSet,
+    pub edge_select: BitSet,
+    pub face_select: BitSet,
+    pub vert_hide: BitSet,
+    pub face_hide: BitSet,
+    /// UV seam flags on edges (ready for auto/manual UV unwrapping).
+    pub edge_seam: BitSet,
+    /// Hard/sharp edge flags (for split-normal & bevel workflows).
+    pub edge_sharp: BitSet,
+    /// Pinned UV corners (ready for live interactive UV relaxation/unwrap).
+    pub uv_pinned: BitSet,
+}
+
+impl AttributeStore {
+    pub fn new(vert_count: usize, edge_count: usize, face_count: usize, corner_count: usize) -> Self {
+        Self {
+            columns: BTreeMap::new(),
+            vert_select: BitSet::new(vert_count),
+            edge_select: BitSet::new(edge_count),
+            face_select: BitSet::new(face_count),
+            vert_hide: BitSet::new(vert_count),
+            face_hide: BitSet::new(face_count),
+            edge_seam: BitSet::new(edge_count),
+            edge_sharp: BitSet::new(edge_count),
+            uv_pinned: BitSet::new(corner_count),
+        }
+    }
+
+    pub fn resize_domains(
+        &mut self,
+        vert_count: usize,
+        edge_count: usize,
+        face_count: usize,
+        corner_count: usize,
+    ) {
+        self.vert_select.resize(vert_count, false);
+        self.vert_hide.resize(vert_count, false);
+        self.edge_select.resize(edge_count, false);
+        self.edge_seam.resize(edge_count, false);
+        self.edge_sharp.resize(edge_count, false);
+        self.face_select.resize(face_count, false);
+        self.face_hide.resize(face_count, false);
+        self.uv_pinned.resize(corner_count, false);
+
+        for (&(domain, _), col) in &mut self.columns {
+            match domain {
+                AttrDomain::Vertex => col.resize(vert_count),
+                AttrDomain::Edge => col.resize(edge_count),
+                AttrDomain::Face => col.resize(face_count),
+                AttrDomain::Corner => col.resize(corner_count),
+                AttrDomain::Mesh => {}
+            }
+        }
+    }
+
+    pub fn ensure_column(
+        &mut self,
+        domain: AttrDomain,
+        name: &str,
+        ty: AttrType,
+        len: usize,
+    ) -> &mut AttrColumn {
+        let key = (domain, name.to_string());
+        self.columns
+            .entry(key)
+            .and_modify(|col| {
+                if col.attr_type() != ty {
+                    *col = AttrColumn::new(ty, len);
+                } else if col.len() != len {
+                    col.resize(len);
+                }
+            })
+            .or_insert_with(|| AttrColumn::new(ty, len))
+    }
+
+    #[inline]
+    pub fn get(&self, domain: AttrDomain, name: &str) -> Option<&AttrColumn> {
+        self.columns.get(&(domain, name.to_string()))
+    }
+
+    #[inline]
+    pub fn get_mut(&mut self, domain: AttrDomain, name: &str) -> Option<&mut AttrColumn> {
+        self.columns.get_mut(&(domain, name.to_string()))
+    }
+
+    pub fn remove(&mut self, domain: AttrDomain, name: &str) -> Option<AttrColumn> {
+        self.columns.remove(&(domain, name.to_string()))
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (AttrDomain, &str, &AttrColumn)> {
+        self.columns.iter().map(|((d, n), c)| (*d, n.as_str(), c))
+    }
+
+    pub fn column_count(&self) -> usize {
+        self.columns.len()
+    }
+
+    /// Permutes all `Vertex`-domain columns & vertex bitsets according to `new_to_old`.
+    pub fn permute_vertices(&mut self, new_to_old: &[u32]) {
+        for (&(domain, _), col) in &mut self.columns {
+            if domain == AttrDomain::Vertex {
+                col.permute(new_to_old);
+            }
+        }
+        let mut new_sel = BitSet::new(new_to_old.len());
+        let mut new_hide = BitSet::new(new_to_old.len());
+        for (new_i, &old_i) in new_to_old.iter().enumerate() {
+            if self.vert_select.get(old_i as usize) {
+                new_sel.set(new_i, true);
+            }
+            if self.vert_hide.get(old_i as usize) {
+                new_hide.set(new_i, true);
+            }
+        }
+        self.vert_select = new_sel;
+        self.vert_hide = new_hide;
+    }
+
+    /// Fast typed helper: ensures vertex sculpt mask exists and returns mutable slice.
+    pub fn ensure_sculpt_mask(&mut self, vert_count: usize) -> &mut [f32] {
+        match self.ensure_column(AttrDomain::Vertex, semantic::SCULPT_MASK, AttrType::F32, vert_count) {
+            AttrColumn::F32(v) => v.as_mut_slice(),
+            _ => unreachable!(),
+        }
+    }
+
+    #[inline]
+    pub fn sculpt_mask(&self) -> Option<&[f32]> {
+        match self.get(AttrDomain::Vertex, semantic::SCULPT_MASK)? {
+            AttrColumn::F32(v) => Some(v.as_slice()),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn uv0_vertex(&self) -> Option<&[[f32; 2]]> {
+        match self.get(AttrDomain::Vertex, semantic::UV0)? {
+            AttrColumn::Vec2(v) => Some(v.as_slice()),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn color0_vertex(&self) -> Option<&[[f32; 4]]> {
+        match self.get(AttrDomain::Vertex, semantic::COLOR0)? {
+            AttrColumn::Vec4(v) => Some(v.as_slice()),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn tangent0_vertex(&self) -> Option<&[[f32; 4]]> {
+        match self.get(AttrDomain::Vertex, semantic::TANGENT0)? {
+            AttrColumn::Vec4(v) => Some(v.as_slice()),
+            _ => None,
+        }
+    }
+}

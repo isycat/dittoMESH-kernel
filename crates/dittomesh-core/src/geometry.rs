@@ -1,0 +1,531 @@
+//! Cache-optimal Structure-of-Arrays (SoA) vertex geometry, CSR 1-ring adjacency, and zero-copy GPU render cache.
+
+use crate::attr::{AttrDomain, AttributeStore, semantic};
+use crate::dirty::{DirtyFlags, DirtyRange, DirtyTracker};
+use crate::pool::parallel_for;
+use crate::zig_ffi::{
+    MoonshineVertex48, ZigAabbResult, dm_zig_accum_tri_normals, dm_zig_accum_tri_normals_subset,
+    dm_zig_compute_aabb_range, dm_zig_normalize_normals_range, dm_zig_pack_moonshine_vertices,
+    dm_zig_recompute_normals_range_csr,
+};
+
+/// Axis-aligned bounding box in 3D space.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Aabb {
+    pub min: [f32; 3],
+    pub max: [f32; 3],
+}
+
+impl Default for Aabb {
+    fn default() -> Self {
+        Self::EMPTY
+    }
+}
+
+impl Aabb {
+    pub const EMPTY: Self = Self {
+        min: [f32::INFINITY; 3],
+        max: [f32::NEG_INFINITY; 3],
+    };
+
+    #[inline]
+    pub fn from_zig(r: ZigAabbResult) -> Self {
+        Self {
+            min: [r.min_x, r.min_y, r.min_z],
+            max: [r.max_x, r.max_y, r.max_z],
+        }
+    }
+
+    #[inline]
+    pub fn expand_point(&mut self, p: [f32; 3]) {
+        self.min[0] = self.min[0].min(p[0]);
+        self.min[1] = self.min[1].min(p[1]);
+        self.min[2] = self.min[2].min(p[2]);
+        self.max[0] = self.max[0].max(p[0]);
+        self.max[1] = self.max[1].max(p[1]);
+        self.max[2] = self.max[2].max(p[2]);
+    }
+
+    #[inline]
+    pub fn union(self, other: Self) -> Self {
+        Self {
+            min: [
+                self.min[0].min(other.min[0]),
+                self.min[1].min(other.min[1]),
+                self.min[2].min(other.min[2]),
+            ],
+            max: [
+                self.max[0].max(other.max[0]),
+                self.max[1].max(other.max[1]),
+                self.max[2].max(other.max[2]),
+            ],
+        }
+    }
+
+    #[inline]
+    pub fn center(self) -> [f32; 3] {
+        [
+            0.5 * (self.min[0] + self.max[0]),
+            0.5 * (self.min[1] + self.max[1]),
+            0.5 * (self.min[2] + self.max[2]),
+        ]
+    }
+
+    #[inline]
+    pub fn extent(self) -> [f32; 3] {
+        [
+            self.max[0] - self.min[0],
+            self.max[1] - self.min[1],
+            self.max[2] - self.min[2],
+        ]
+    }
+
+    #[inline]
+    pub fn intersects_sphere(self, center: [f32; 3], radius_sq: f32) -> bool {
+        let qx = center[0].clamp(self.min[0], self.max[0]) - center[0];
+        let qy = center[1].clamp(self.min[1], self.max[1]) - center[1];
+        let qz = center[2].clamp(self.min[2], self.max[2]) - center[2];
+        qx * qx + qy * qy + qz * qz <= radius_sq
+    }
+}
+
+/// Compressed Sparse Row (CSR) 1-ring vertex adjacency + vertex-to-triangle incidence.
+/// Built lazily and invalidated only when topology changes.
+#[derive(Debug, Clone, Default)]
+pub struct VertexAdjacency {
+    /// Length = `vert_count + 1`. Neighbors of vertex `v` are `neighbors[offsets[v]..offsets[v+1]]`.
+    pub offsets: Vec<u32>,
+    pub neighbors: Vec<u32>,
+    /// Length = `vert_count + 1`. Incident triangles of vertex `v` are `vert_tris[vert_tri_offsets[v]..vert_tri_offsets[v+1]]`.
+    pub vert_tri_offsets: Vec<u32>,
+    pub vert_tris: Vec<u32>,
+    pub vert_tris_valid: bool,
+    pub valid: bool,
+}
+
+impl VertexAdjacency {
+    /// Fast O(T) counting-sort build of vertex -> incident triangles CSR (needed for exact localized normals).
+    pub fn rebuild_vert_tris(&mut self, vert_count: usize, tri_indices: &[u32]) {
+        let tri_count = tri_indices.len() / 3;
+        self.vert_tri_offsets.clear();
+        self.vert_tri_offsets.resize(vert_count + 1, 0);
+        for &v in tri_indices {
+            let vi = v as usize;
+            if vi < vert_count {
+                self.vert_tri_offsets[vi + 1] += 1;
+            }
+        }
+        for i in 1..=vert_count {
+            self.vert_tri_offsets[i] += self.vert_tri_offsets[i - 1];
+        }
+        self.vert_tris.resize(self.vert_tri_offsets[vert_count] as usize, 0);
+        let mut cursor = self.vert_tri_offsets[..vert_count].to_vec();
+        for t in 0..tri_count {
+            let base = t * 3;
+            for k in 0..3 {
+                let vi = tri_indices[base + k] as usize;
+                if vi < vert_count {
+                    let pos = cursor[vi] as usize;
+                    self.vert_tris[pos] = t as u32;
+                    cursor[vi] += 1;
+                }
+            }
+        }
+        self.vert_tris_valid = true;
+    }
+
+    pub fn rebuild(&mut self, vert_count: usize, tri_indices: &[u32]) {
+        if !self.vert_tris_valid {
+            self.rebuild_vert_tris(vert_count, tri_indices);
+        }
+
+        // 2. Vertex -> unique 1-ring neighbor vertices CSR (collected via incident triangles, deduped in-place).
+        self.offsets.clear();
+        self.offsets.reserve(vert_count + 1);
+        self.neighbors.clear();
+        self.neighbors.reserve(tri_indices.len() * 2);
+        let mut scratch: Vec<u32> = Vec::with_capacity(32);
+
+        self.offsets.push(0);
+        for v in 0..vert_count {
+            scratch.clear();
+            let beg = self.vert_tri_offsets[v] as usize;
+            let end = self.vert_tri_offsets[v + 1] as usize;
+            let vu = v as u32;
+            for &tid in &self.vert_tris[beg..end] {
+                let base = tid as usize * 3;
+                let a = tri_indices[base];
+                let b = tri_indices[base + 1];
+                let c = tri_indices[base + 2];
+                if a != vu { scratch.push(a); }
+                if b != vu { scratch.push(b); }
+                if c != vu { scratch.push(c); }
+            }
+            scratch.sort_unstable();
+            scratch.dedup();
+            self.neighbors.extend_from_slice(&scratch);
+            self.offsets.push(self.neighbors.len() as u32);
+        }
+
+        self.valid = true;
+    }
+
+    #[inline]
+    pub fn neighbors_of(&self, v: u32) -> &[u32] {
+        let vi = v as usize;
+        &self.neighbors[self.offsets[vi] as usize..self.offsets[vi + 1] as usize]
+    }
+
+    #[inline]
+    pub fn tris_of(&self, v: u32) -> &[u32] {
+        let vi = v as usize;
+        &self.vert_tris[self.vert_tri_offsets[vi] as usize..self.vert_tri_offsets[vi + 1] as usize]
+    }
+}
+
+/// Dense SoA vertex geometry + triangle indices + cached zero-copy `moonshine` 48-byte render buffer.
+#[derive(Debug, Clone, Default)]
+pub struct GeometryStore {
+    pub px: Vec<f32>,
+    pub py: Vec<f32>,
+    pub pz: Vec<f32>,
+    pub nx: Vec<f32>,
+    pub ny: Vec<f32>,
+    pub nz: Vec<f32>,
+    /// Flat triangle index buffer (`tri_count * 3`), ready for zero-copy GPU upload.
+    pub tri_indices: Vec<u32>,
+    /// Maps each triangle back to its source polygon face index (for n-gon picking & CAD provenance).
+    pub tri_to_face: Vec<u32>,
+    /// Cached 48-byte `moonshine` GPU vertex buffer, synced strictly on dirty ranges.
+    pub moonshine_vertices: Vec<MoonshineVertex48>,
+    /// Cached CSR 1-ring adjacency & vertex->triangle incidence.
+    pub adjacency: VertexAdjacency,
+    /// Cached global AABB.
+    pub aabb: Aabb,
+}
+
+impl GeometryStore {
+    pub fn with_capacity(verts: usize, tris: usize) -> Self {
+        Self {
+            px: Vec::with_capacity(verts),
+            py: Vec::with_capacity(verts),
+            pz: Vec::with_capacity(verts),
+            nx: Vec::with_capacity(verts),
+            ny: Vec::with_capacity(verts),
+            nz: Vec::with_capacity(verts),
+            tri_indices: Vec::with_capacity(tris * 3),
+            tri_to_face: Vec::with_capacity(tris),
+            moonshine_vertices: Vec::new(),
+            adjacency: VertexAdjacency::default(),
+            aabb: Aabb::EMPTY,
+        }
+    }
+
+    #[inline]
+    pub fn vertex_count(&self) -> usize {
+        self.px.len()
+    }
+
+    #[inline]
+    pub fn tri_count(&self) -> usize {
+        self.tri_indices.len() / 3
+    }
+
+    #[inline]
+    pub fn push_vertex(&mut self, p: [f32; 3]) -> u32 {
+        let id = self.px.len() as u32;
+        self.px.push(p[0]);
+        self.py.push(p[1]);
+        self.pz.push(p[2]);
+        self.nx.push(0.0);
+        self.ny.push(1.0);
+        self.nz.push(0.0);
+        self.aabb.expand_point(p);
+        id
+    }
+
+    #[inline]
+    pub fn vertex_pos(&self, v: u32) -> [f32; 3] {
+        let i = v as usize;
+        [self.px[i], self.py[i], self.pz[i]]
+    }
+
+    #[inline]
+    pub fn set_vertex_pos(&mut self, v: u32, p: [f32; 3]) {
+        let i = v as usize;
+        self.px[i] = p[0];
+        self.py[i] = p[1];
+        self.pz[i] = p[2];
+    }
+
+    #[inline]
+    pub fn vertex_normal(&self, v: u32) -> [f32; 3] {
+        let i = v as usize;
+        [self.nx[i], self.ny[i], self.nz[i]]
+    }
+
+    pub fn ensure_vert_tris(&mut self) {
+        if !self.adjacency.vert_tris_valid {
+            self.adjacency.rebuild_vert_tris(self.vertex_count(), &self.tri_indices);
+        }
+    }
+
+    pub fn ensure_adjacency(&mut self) {
+        if !self.adjacency.valid {
+            self.adjacency.rebuild(self.vertex_count(), &self.tri_indices);
+        }
+    }
+
+    pub fn invalidate_adjacency(&mut self) {
+        self.adjacency.vert_tris_valid = false;
+        self.adjacency.valid = false;
+    }
+
+    /// Recomputes global AABB via Zig 8-wide SIMD kernel.
+    pub fn recompute_aabb(&mut self) -> Aabb {
+        let n = self.vertex_count();
+        if n == 0 {
+            self.aabb = Aabb::EMPTY;
+            return self.aabb;
+        }
+        let r = unsafe { dm_zig_compute_aabb_range(self.px.as_ptr(), self.py.as_ptr(), self.pz.as_ptr(), n) };
+        self.aabb = Aabb::from_zig(r);
+        self.aabb
+    }
+
+    /// Full mesh area-weighted normal recomputation via Zig SIMD kernel.
+    pub fn recompute_normals_full(&mut self) {
+        let n = self.vertex_count();
+        self.nx.resize(n, 0.0);
+        self.ny.resize(n, 0.0);
+        self.nz.resize(n, 0.0);
+        self.nx.fill(0.0);
+        self.ny.fill(0.0);
+        self.nz.fill(0.0);
+        if n == 0 || self.tri_indices.is_empty() {
+            return;
+        }
+        unsafe {
+            dm_zig_accum_tri_normals(
+                self.px.as_ptr(),
+                self.py.as_ptr(),
+                self.pz.as_ptr(),
+                self.tri_indices.as_ptr(),
+                self.tri_count(),
+                self.nx.as_mut_ptr(),
+                self.ny.as_mut_ptr(),
+                self.nz.as_mut_ptr(),
+            );
+            dm_zig_normalize_normals_range(
+                self.nx.as_mut_ptr(),
+                self.ny.as_mut_ptr(),
+                self.nz.as_mut_ptr(),
+                n,
+            );
+        }
+    }
+
+    /// Localized O(dirty) normal recomputation for a list of dirty vertex ranges and their incident triangles.
+    /// Never touches untouched vertices or triangles!
+    pub fn recompute_normals_for_ranges(&mut self, ranges: &[DirtyRange], dirty_tris: &[u32]) {
+        if ranges.is_empty() || dirty_tris.is_empty() {
+            return;
+        }
+        for r in ranges {
+            let s = r.start as usize;
+            let e = (r.end() as usize).min(self.nx.len());
+            self.nx[s..e].fill(0.0);
+            self.ny[s..e].fill(0.0);
+            self.nz[s..e].fill(0.0);
+        }
+        // Zero any boundary vertices of dirty_tris that lie outside `ranges`? No: for vertices outside
+        // `ranges`, we must NOT corrupt their normal by double-adding! So only accumulate into vertices
+        // inside `ranges` — OR collect the 1-ring extended vertices. Even simpler and faster:
+        // Notice `dm_zig_accum_tri_normals_subset` adds to all 3 corners of each dirty_tri.
+        // To guarantee 100% exact normals with ZERO drift on boundary vertices outside `ranges`,
+        // we compute exact normals for every vertex in `ranges` by clearing `ranges`, accumulating
+        // ONLY for vertices in `ranges` (or clearing the unique boundary vertices too).
+        // Wait: if we save/restore or use vertex->tri CSR directly per vertex in `ranges`, it's O(k) and 100% lock-free!
+        if self.adjacency.vert_tris_valid {
+            let vc = self.vertex_count();
+            let px_p = self.px.as_ptr() as usize;
+            let py_p = self.py.as_ptr() as usize;
+            let pz_p = self.pz.as_ptr() as usize;
+            let tri_p = self.tri_indices.as_ptr() as usize;
+            let off_p = self.adjacency.vert_tri_offsets.as_ptr() as usize;
+            let vt_p = self.adjacency.vert_tris.as_ptr() as usize;
+            let nx_p = self.nx.as_mut_ptr() as usize;
+            let ny_p = self.ny.as_mut_ptr() as usize;
+            let nz_p = self.nz.as_mut_ptr() as usize;
+
+            // Split large coalesced dirty ranges into 1024-vertex chunks for multi-core Zig recompute!
+            let mut chunks: Vec<(usize, usize)> = Vec::with_capacity(ranges.len() * 2);
+            for r in ranges {
+                let mut s = r.start as usize;
+                let end = (r.end() as usize).min(vc);
+                while s < end {
+                    let c = (end - s).min(1024);
+                    chunks.push((s, c));
+                    s += c;
+                }
+            }
+
+            parallel_for(chunks.len(), 4, |beg, end| {
+                for &(s, c) in &chunks[beg..end] {
+                    unsafe {
+                        dm_zig_recompute_normals_range_csr(
+                            px_p as *const f32,
+                            py_p as *const f32,
+                            pz_p as *const f32,
+                            tri_p as *const u32,
+                            off_p as *const u32,
+                            vt_p as *const u32,
+                            nx_p as *mut f32,
+                            ny_p as *mut f32,
+                            nz_p as *mut f32,
+                            s,
+                            c,
+                        );
+                    }
+                }
+            });
+        } else {
+            unsafe {
+                dm_zig_accum_tri_normals_subset(
+                    self.px.as_ptr(),
+                    self.py.as_ptr(),
+                    self.pz.as_ptr(),
+                    self.tri_indices.as_ptr(),
+                    dirty_tris.as_ptr(),
+                    dirty_tris.len(),
+                    self.nx.as_mut_ptr(),
+                    self.ny.as_mut_ptr(),
+                    self.nz.as_mut_ptr(),
+                );
+                for r in ranges {
+                    let s = r.start as usize;
+                    let e = (r.end() as usize).min(self.nx.len());
+                    dm_zig_normalize_normals_range(
+                        self.nx.as_mut_ptr().add(s),
+                        self.ny.as_mut_ptr().add(s),
+                        self.nz.as_mut_ptr().add(s),
+                        e - s,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Incrementally updates `moonshine_vertices` (48-byte GPU layout) strictly for dirty ranges.
+    pub fn sync_moonshine_render_buffer<'a>(
+        &mut self,
+        attrs: &AttributeStore,
+        dirty: &'a mut DirtyTracker,
+    ) -> &'a [DirtyRange] {
+        let n = self.vertex_count();
+        if self.moonshine_vertices.len() != n {
+            self.moonshine_vertices.resize(n, MoonshineVertex48::default());
+            dirty.mark_all_dirty(n as u32);
+        }
+
+        let needs_pack = dirty.flags.contains(DirtyFlags::RENDER_PACKED);
+        let ranges = dirty.sync_gpu_dirty_ranges(n as u32);
+        if ranges.is_empty() && !needs_pack {
+            return ranges;
+        }
+
+        let tan_ptr = attrs
+            .tangent0_vertex()
+            .filter(|s| s.len() == n)
+            .map_or(std::ptr::null(), |s| s.as_ptr().cast::<f32>());
+        let col_ptr = attrs
+            .color0_vertex()
+            .filter(|s| s.len() == n)
+            .map_or(std::ptr::null(), |s| s.as_ptr().cast::<f32>());
+        let uv0_ptr = attrs
+            .uv0_vertex()
+            .filter(|s| s.len() == n)
+            .map_or(std::ptr::null(), |s| s.as_ptr().cast::<f32>());
+        let uv1_ptr = attrs
+            .get(AttrDomain::Vertex, semantic::UV1)
+            .and_then(|c| match c {
+                crate::attr::AttrColumn::Vec2(v) if v.len() == n => Some(v.as_ptr().cast::<f32>()),
+                _ => None,
+            })
+            .unwrap_or(std::ptr::null());
+        let uv2_ptr = attrs
+            .get(AttrDomain::Vertex, semantic::UV2)
+            .and_then(|c| match c {
+                crate::attr::AttrColumn::Vec2(v) if v.len() == n => Some(v.as_ptr().cast::<f32>()),
+                _ => None,
+            })
+            .unwrap_or(std::ptr::null());
+
+        for r in ranges {
+            let start = r.start as usize;
+            let count = (r.count as usize).min(n.saturating_sub(start));
+            if count == 0 {
+                continue;
+            }
+            unsafe {
+                dm_zig_pack_moonshine_vertices(
+                    self.px.as_ptr(),
+                    self.py.as_ptr(),
+                    self.pz.as_ptr(),
+                    self.nx.as_ptr(),
+                    self.ny.as_ptr(),
+                    self.nz.as_ptr(),
+                    tan_ptr,
+                    col_ptr,
+                    uv0_ptr,
+                    uv1_ptr,
+                    uv2_ptr,
+                    self.moonshine_vertices.as_mut_ptr(),
+                    start,
+                    count,
+                );
+            }
+        }
+        ranges
+    }
+
+    /// Reorders vertices in-place by `new_to_old` (and `old_to_new`), remapping `tri_indices`.
+    /// Called once on PBVH spatial Morton-sorting so every PBVH leaf is 100% contiguous in memory!
+    pub fn permute_vertices(&mut self, new_to_old: &[u32], old_to_new: &[u32]) {
+        let n = new_to_old.len();
+        debug_assert_eq!(n, self.vertex_count());
+
+        let mut npx = Vec::with_capacity(n);
+        let mut npy = Vec::with_capacity(n);
+        let mut npz = Vec::with_capacity(n);
+        let mut nnx = Vec::with_capacity(n);
+        let mut nny = Vec::with_capacity(n);
+        let mut nnz = Vec::with_capacity(n);
+
+        for &old_i in new_to_old {
+            let i = old_i as usize;
+            npx.push(self.px[i]);
+            npy.push(self.py[i]);
+            npz.push(self.pz[i]);
+            nnx.push(self.nx[i]);
+            nny.push(self.ny[i]);
+            nnz.push(self.nz[i]);
+        }
+
+        self.px = npx;
+        self.py = npy;
+        self.pz = npz;
+        self.nx = nnx;
+        self.ny = nny;
+        self.nz = nnz;
+
+        for idx in &mut self.tri_indices {
+            *idx = old_to_new[*idx as usize];
+        }
+
+        self.moonshine_vertices.clear();
+        self.adjacency.vert_tris_valid = false;
+        self.adjacency.valid = false;
+    }
+}

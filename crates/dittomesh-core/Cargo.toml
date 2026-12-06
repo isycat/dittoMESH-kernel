@@ -1,0 +1,14 @@
+[package]
+name = "dittomesh-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Ultra-fast, zero-GC mesh editing and sculpting kernel (Rust + Zig SIMD)"
+
+[lib]
+name = "dittomesh_core"
+path = "src/lib.rs"
+
+[dependencies]
+# Zero third-party dependencies in the core kernel: deterministic builds, zero bloat, sub-second compiles.
