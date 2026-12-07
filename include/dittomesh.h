@@ -369,9 +369,84 @@ int32_t dm_sculpt_layer_set_strength(DmScene* scene, DmMeshId mesh_id, uint32_t 
 int32_t dm_sculpt_layer_evaluate(DmScene* scene, DmMeshId mesh_id);
 uint32_t dm_sculpt_mask_by_cavity(DmScene* scene, DmMeshId mesh_id, float factor, uint32_t invert);
 uint32_t dm_sculpt_mask_by_normal(DmScene* scene, DmMeshId mesh_id, float nx, float ny, float nz, float power);
+uint32_t dm_sculpt_transform(
+    DmScene* scene, DmMeshId mesh_id,
+    float px, float py, float pz,
+    float tx, float ty, float tz,
+    float ax, float ay, float az, float angle_rad,
+    float sx, float sy, float sz
+);
+DmEditResult dm_sculpt_dyntopo_flood_fill(DmScene* scene, DmMeshId mesh_id, float target_edge_length, uint32_t max_passes);
+
+/* --- Extended Edit Mode Ops --- */
+DmEditResult dm_edit_offset_edge_loop_slide(DmScene* scene, DmMeshId mesh_id, float factor);
+uint32_t dm_edit_smooth_vertices(DmScene* scene, DmMeshId mesh_id, float factor, uint32_t iterations);
+uint32_t dm_edit_laplacian_smooth(DmScene* scene, DmMeshId mesh_id, float lambda, uint32_t iterations, uint32_t preserve_volume);
+DmEditResult dm_edit_wireframe_faces(DmScene* scene, DmMeshId mesh_id, float thickness, float depth);
+uint32_t dm_edit_custom_normals(DmScene* scene, DmMeshId mesh_id, uint32_t op, float tx, float ty, float tz, float ax, float ay, float az, float angle_rad);
+
+/* --- Full Auto & Manual UV Engine --- */
 uint32_t dm_uv_unwrap_lscm(DmScene* scene, DmMeshId mesh_id, float margin, uint32_t relax_iters);
+uint32_t dm_uv_unwrap_slim(DmScene* scene, DmMeshId mesh_id, uint32_t iterations, float margin);
 uint32_t dm_uv_smart_project(DmScene* scene, DmMeshId mesh_id, float angle_limit_rad, float margin);
+uint32_t dm_uv_lightmap_pack(DmScene* scene, DmMeshId mesh_id, float margin);
+uint32_t dm_uv_follow_active_quads(DmScene* scene, DmMeshId mesh_id, uint32_t active_face);
+uint32_t dm_uv_auto_seams(DmScene* scene, DmMeshId mesh_id, float angle_deg);
+uint32_t dm_uv_seams_from_islands(DmScene* scene, DmMeshId mesh_id);
+uint32_t dm_uv_pack_udim(DmScene* scene, DmMeshId mesh_id, uint32_t tile_count, float margin);
+uint32_t dm_uv_average_islands_scale(DmScene* scene, DmMeshId mesh_id);
 uint32_t dm_uv_relax(DmScene* scene, DmMeshId mesh_id, uint32_t iterations);
+uint32_t dm_uv_sculpt_dab(DmScene* scene, DmMeshId mesh_id, uint32_t brush, float cu, float cv, float du, float dv, float radius, float strength, uint32_t falloff, uint32_t lock_borders);
+
+/* --- Vertex Color Painting & 3D-to-2D UDIM Texture Projection Painting --- */
+typedef struct DmTextureSet DmTextureSet;
+uint32_t dm_paint_vertex_dab(
+    DmScene* scene, DmMeshId mesh_id,
+    float cx, float cy, float cz, float nx, float ny, float nz,
+    uint32_t brush_kind, uint32_t blend_mode, uint32_t falloff,
+    float r, float g, float b, float a,
+    float radius, float strength, uint32_t symmetry
+);
+uint32_t dm_paint_vertex_gradient(
+    DmScene* scene, DmMeshId mesh_id,
+    float p0x, float p0y, float p0z, float p1x, float p1y, float p1z,
+    float r0, float g0, float b0, float a0,
+    float r1, float g1, float b1, float a1,
+    uint32_t gradient_kind, float strength, uint32_t blend_mode
+);
+uint32_t dm_paint_vertex_dirty_colors(DmScene* scene, DmMeshId mesh_id, float blur_strength, uint32_t blur_iterations, float highlight_angle_rad, float dirt_angle_rad, uint32_t dirt_only);
+DmTextureSet* dm_texture_set_create(uint32_t width, uint32_t height, float r, float g, float b, float a);
+void dm_texture_set_destroy(DmTextureSet* tex);
+int32_t dm_texture_set_add_tile(DmTextureSet* tex, uint32_t udim, uint32_t width, uint32_t height, float r, float g, float b, float a);
+uint32_t dm_paint_texture_3d_dab(
+    const DmScene* scene, DmMeshId mesh_id, DmTextureSet* tex,
+    float cx, float cy, float cz, float nx, float ny, float nz,
+    uint32_t brush_kind, uint32_t blend_mode, uint32_t falloff,
+    float r, float g, float b, float a,
+    float radius, float strength, uint32_t symmetry
+);
+int32_t dm_paint_texture_dilate_seams(const DmScene* scene, DmMeshId mesh_id, DmTextureSet* tex, uint32_t margin_px);
+uint32_t dm_paint_bake_vertex_to_texture(const DmScene* scene, DmMeshId mesh_id, DmTextureSet* tex, uint32_t seam_bleed_px);
+
+/* --- Weight Painting (PBVH Brushes, Auto-Normalize, X-Mirror, Full Weights Menu) --- */
+uint32_t dm_weight_paint_dab(
+    DmScene* scene, DmMeshId mesh_id,
+    float cx, float cy, float cz, float nx, float ny, float nz,
+    uint16_t group, int32_t mirror_group,
+    uint32_t brush_kind, uint32_t blend_mode, uint32_t falloff,
+    float target_weight, float radius, float strength,
+    uint32_t auto_normalize, uint32_t x_mirror
+);
+uint32_t dm_weight_paint_gradient(
+    DmScene* scene, DmMeshId mesh_id, uint16_t group,
+    float p0x, float p0y, float p0z, float p1x, float p1y, float p1z,
+    float w0, float w1, uint32_t gradient_kind, float strength, uint32_t blend_mode, uint32_t auto_normalize
+);
+uint32_t dm_weight_normalize_all(DmScene* scene, DmMeshId mesh_id, int32_t lock_active_group);
+uint32_t dm_weight_mirror_group(DmScene* scene, DmMeshId mesh_id, uint16_t src_group, uint16_t dst_group, uint32_t auto_normalize);
+uint32_t dm_weight_smooth(DmScene* scene, DmMeshId mesh_id, uint16_t group, float factor, uint32_t iterations, float expand);
+uint32_t dm_weight_limit_total(DmScene* scene, DmMeshId mesh_id, uint32_t max_influences);
+uint32_t dm_weight_transfer(DmScene* scene, DmMeshId src_mesh_id, DmMeshId dst_mesh_id);
 
 /* --- Undo / Redo --- */
 int32_t dm_mesh_undo(DmScene* scene, DmMeshId mesh_id);

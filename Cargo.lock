@@ -14,6 +14,13 @@ name = "dittomesh-core"
 version = "0.1.0"
 
 [[package]]
+name = "dittomesh-demo"
+version = "0.1.0"
+dependencies = [
+ "dittomesh-core",
+]
+
+[[package]]
 name = "dittomesh-ffi"
 version = "0.1.0"
 dependencies = [

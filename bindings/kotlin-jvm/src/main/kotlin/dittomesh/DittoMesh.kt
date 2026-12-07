@@ -168,6 +168,41 @@ class DittoScene(private val native: DittoMeshNative) : AutoCloseable {
     fun undo(meshId: Long): Boolean = (native.dmMeshUndo.invokeExact(scenePtr, meshId) as Int) != 0
     fun redo(meshId: Long): Boolean = (native.dmMeshRedo.invokeExact(scenePtr, meshId) as Int) != 0
 
+    fun uvUnwrapSlim(meshId: Long, iterations: Int = 6, margin: Float = 0.02f): Int =
+        native.dmUvUnwrapSlim.invokeExact(scenePtr, meshId, iterations, margin) as Int
+
+    fun uvSmartProject(meshId: Long, angleLimitRad: Float = 1.15f, margin: Float = 0.02f): Int =
+        native.dmUvSmartProject.invokeExact(scenePtr, meshId, angleLimitRad, margin) as Int
+
+    fun uvAutoSeams(meshId: Long, angleDeg: Float = 60f): Int =
+        native.dmUvAutoSeams.invokeExact(scenePtr, meshId, angleDeg) as Int
+
+    fun uvPackUdim(meshId: Long, tileCount: Int = 2, margin: Float = 0.02f): Int =
+        native.dmUvPackUdim.invokeExact(scenePtr, meshId, tileCount, margin) as Int
+
+    fun paintVertexDab(
+        meshId: Long, cx: Float, cy: Float, cz: Float, nx: Float, ny: Float, nz: Float,
+        brushKind: Int = 0, blendMode: Int = 0, falloff: Int = 0,
+        r: Float, g: Float, b: Float, a: Float = 1f,
+        radius: Float, strength: Float = 0.8f, symmetry: Int = 0,
+    ): Int = native.dmPaintVertexDab.invokeExact(
+        scenePtr, meshId, cx, cy, cz, nx, ny, nz, brushKind, blendMode, falloff, r, g, b, a, radius, strength, symmetry,
+    ) as Int
+
+    fun weightPaintDab(
+        meshId: Long, cx: Float, cy: Float, cz: Float, nx: Float, ny: Float, nz: Float,
+        group: Short, mirrorGroup: Int = -1,
+        brushKind: Int = 0, blendMode: Int = 0, falloff: Int = 0,
+        targetWeight: Float = 1f, radius: Float = 0.5f, strength: Float = 0.8f,
+        autoNormalize: Boolean = true, xMirror: Boolean = false,
+    ): Int = native.dmWeightPaintDab.invokeExact(
+        scenePtr, meshId, cx, cy, cz, nx, ny, nz, group, mirrorGroup, brushKind, blendMode, falloff,
+        targetWeight, radius, strength, if (autoNormalize) 1 else 0, if (xMirror) 1 else 0,
+    ) as Int
+
+    fun weightNormalizeAll(meshId: Long, lockActiveGroup: Int = -1): Int =
+        native.dmWeightNormalizeAll.invokeExact(scenePtr, meshId, lockActiveGroup) as Int
+
     override fun close() {
         native.dmSceneDestroy.invokeExact(scenePtr)
         scratchArena.close()
