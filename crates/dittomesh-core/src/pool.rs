@@ -1,9 +1,10 @@
-//! Zero-dependency persistent fork-join worker pool for microsecond-latency PBVH parallel dispatch.
+//! Zero-dependency persistent fork-join worker pool for low-latency PBVH & kernel parallel dispatch.
 //!
-//! Avoids OS thread creation (`CreateThread` / `pthread_create`) per sculpt dab by keeping
-//! persistent worker threads parked on a generation counter with a brief spin before sleeping.
+//! Cache-line pads atomic counters to eliminate false sharing across cores, spins briefly (~2-3 us)
+//! for back-to-back parallel passes without burning SMT/Turbo headroom during serial sections, and
+//! skips `done_lock` unless the calling thread actually sleeps.
 
-use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 
 struct Job {
@@ -15,19 +16,21 @@ struct Job {
 
 unsafe impl Sync for Job {}
 
-struct PoolState {
-    generation: usize,
-}
+#[repr(align(64))]
+struct CachePadded<T>(T);
 
 pub struct WorkerPool {
     num_threads: usize,
-    state: Mutex<PoolState>,
+    generation: CachePadded<AtomicUsize>,
+    sleeping: CachePadded<AtomicUsize>,
+    next_idx: CachePadded<AtomicUsize>,
+    active_workers: CachePadded<AtomicUsize>,
+    caller_waiting: CachePadded<AtomicBool>,
+    job_ptr: CachePadded<AtomicPtr<Job>>,
+    state: Mutex<usize>,
     wake: Condvar,
     done_lock: Mutex<()>,
     done_cv: Condvar,
-    job_ptr: AtomicPtr<Job>,
-    next_idx: AtomicUsize,
-    active_workers: AtomicUsize,
 }
 
 static GLOBAL_POOL_REF: OnceLock<&'static WorkerPool> = OnceLock::new();
@@ -43,13 +46,16 @@ pub fn parallel_for<F: Fn(usize, usize) + Sync>(total: usize, min_chunk: usize, 
             .clamp(1, 32);
         let pool: &'static WorkerPool = Box::leak(Box::new(WorkerPool {
             num_threads: n,
-            state: Mutex::new(PoolState { generation: 0 }),
+            generation: CachePadded(AtomicUsize::new(0)),
+            sleeping: CachePadded(AtomicUsize::new(0)),
+            next_idx: CachePadded(AtomicUsize::new(0)),
+            active_workers: CachePadded(AtomicUsize::new(0)),
+            caller_waiting: CachePadded(AtomicBool::new(false)),
+            job_ptr: CachePadded(AtomicPtr::new(std::ptr::null_mut())),
+            state: Mutex::new(0),
             wake: Condvar::new(),
             done_lock: Mutex::new(()),
             done_cv: Condvar::new(),
-            job_ptr: AtomicPtr::new(std::ptr::null_mut()),
-            next_idx: AtomicUsize::new(0),
-            active_workers: AtomicUsize::new(0),
         }));
         for _ in 1..n {
             std::thread::Builder::new()
@@ -70,7 +76,6 @@ pub fn parallel_for<F: Fn(usize, usize) + Sync>(total: usize, min_chunk: usize, 
         closure(start, end);
     }
 
-    // Serialize concurrent callers onto the global pool cleanly.
     static CALLER_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     let _caller_guard = CALLER_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap();
 
@@ -82,40 +87,42 @@ pub fn parallel_for<F: Fn(usize, usize) + Sync>(total: usize, min_chunk: usize, 
         chunk,
     };
 
-    pool.next_idx.store(0, Ordering::Relaxed);
-    pool.active_workers.store(pool.num_threads - 1, Ordering::Release);
-    pool.job_ptr.store((&job as *const Job).cast_mut(), Ordering::Release);
+    pool.next_idx.0.store(0, Ordering::Relaxed);
+    pool.caller_waiting.0.store(false, Ordering::Relaxed);
+    pool.active_workers.0.store(pool.num_threads - 1, Ordering::Release);
+    pool.job_ptr.0.store((&job as *const Job).cast_mut(), Ordering::Release);
 
-    {
+    let new_gen = pool.generation.0.fetch_add(1, Ordering::Release).wrapping_add(1);
+    if pool.sleeping.0.load(Ordering::SeqCst) > 0 {
         let mut st = pool.state.lock().unwrap();
-        st.generation = st.generation.wrapping_add(1);
+        *st = new_gen;
         pool.wake.notify_all();
     }
 
-    // Calling thread executes chunks alongside workers.
     pool.drain_job(&job);
 
-    // Brief spin wait before condvar wait for sub-microsecond completion.
     let mut spins = 0u32;
-    while pool.active_workers.load(Ordering::Acquire) > 0 {
+    while pool.active_workers.0.load(Ordering::Acquire) > 0 {
         if spins < 2000 {
             std::hint::spin_loop();
             spins += 1;
         } else {
             let guard = pool.done_lock.lock().unwrap();
-            if pool.active_workers.load(Ordering::Acquire) > 0 {
+            pool.caller_waiting.0.store(true, Ordering::SeqCst);
+            if pool.active_workers.0.load(Ordering::Acquire) > 0 {
                 drop(pool.done_cv.wait(guard).unwrap());
             }
+            pool.caller_waiting.0.store(false, Ordering::Relaxed);
         }
     }
 
-    pool.job_ptr.store(std::ptr::null_mut(), Ordering::Release);
+    pool.job_ptr.0.store(std::ptr::null_mut(), Ordering::Release);
 }
 
 impl WorkerPool {
     fn drain_job(&self, job: &Job) {
         loop {
-            let start = self.next_idx.fetch_add(job.chunk, Ordering::Relaxed);
+            let start = self.next_idx.0.fetch_add(job.chunk, Ordering::Relaxed);
             if start >= job.total {
                 break;
             }
@@ -127,19 +134,39 @@ impl WorkerPool {
     fn worker_loop(&self) {
         let mut seen_gen = 0usize;
         loop {
-            {
-                let mut st = self.state.lock().unwrap();
-                while st.generation == seen_gen {
-                    st = self.wake.wait(st).unwrap();
-                }
-                seen_gen = st.generation;
+            // Short spin (~3-5 us) catches back-to-back parallel_for passes without burning SMT/Turbo.
+            let mut spins = 0u32;
+            let mut cur_gen = self.generation.0.load(Ordering::Acquire);
+            while cur_gen == seen_gen && spins < 1500 {
+                std::hint::spin_loop();
+                spins += 1;
+                cur_gen = self.generation.0.load(Ordering::Acquire);
             }
-            let ptr = self.job_ptr.load(Ordering::Acquire);
+
+            if cur_gen == seen_gen {
+                self.sleeping.0.fetch_add(1, Ordering::SeqCst);
+                {
+                    let mut st = self.state.lock().unwrap();
+                    loop {
+                        cur_gen = self.generation.0.load(Ordering::Acquire);
+                        if cur_gen != seen_gen {
+                            break;
+                        }
+                        st = self.wake.wait(st).unwrap();
+                    }
+                }
+                self.sleeping.0.fetch_sub(1, Ordering::SeqCst);
+            }
+            seen_gen = cur_gen;
+
+            let ptr = self.job_ptr.0.load(Ordering::Acquire);
             if !ptr.is_null() {
                 let job = unsafe { &*ptr };
                 self.drain_job(job);
             }
-            if self.active_workers.fetch_sub(1, Ordering::AcqRel) == 1 {
+            if self.active_workers.0.fetch_sub(1, Ordering::AcqRel) == 1
+                && self.caller_waiting.0.load(Ordering::SeqCst)
+            {
                 let _g = self.done_lock.lock().unwrap();
                 self.done_cv.notify_one();
             }

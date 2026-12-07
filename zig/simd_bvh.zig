@@ -7,9 +7,328 @@ pub const RayHitResult = extern struct {
     u: f32,
     v: f32,
     tri_index: u32,
+    nx: f32,
+    ny: f32,
+    nz: f32,
+    _pad: u32,
 };
 
 pub const NO_HIT: u32 = 0xFFFFFFFF;
+pub const LEAF_BIT: u32 = 0x80000000;
+
+/// 8-wide quantized AVX2 BVH internal node (128 bytes = 2 cache lines, 64B aligned):
+/// tests ALL 8 quantized child AABBs in ONE AVX2 pass with 2x smaller cache footprint!
+pub const Bvh8Node = extern struct {
+    origin_x: f32 align(64),
+    origin_y: f32,
+    origin_z: f32,
+    scale_x: f32,
+    scale_y: f32,
+    scale_z: f32,
+    qmin_x: [8]u8,
+    qmin_y: [8]u8,
+    qmin_z: [8]u8,
+    qmax_x: [8]u8,
+    qmax_y: [8]u8,
+    qmax_z: [8]u8,
+    child: [8]u32,
+    _pad: [6]u32,
+};
+
+/// 8-triangle SoA SIMD packet (320 bytes = 5 cache lines, 32B aligned): tests 8 triangles simultaneously in AVX2!
+pub const TriPacket8 = extern struct {
+    ax: [8]f32 align(32),
+    ay: [8]f32,
+    az: [8]f32,
+    e1x: [8]f32,
+    e1y: [8]f32,
+    e1z: [8]f32,
+    e2x: [8]f32,
+    e2y: [8]f32,
+    e2z: [8]f32,
+    tri_id: [8]u32,
+};
+
+comptime {
+    if (@sizeOf(Bvh8Node) != 128) @compileError("Bvh8Node must be 128 bytes");
+    if (@sizeOf(TriPacket8) != 320) @compileError("TriPacket8 must be 320 bytes");
+}
+
+inline fn u8x8ToV8(a: [8]u8) V8 {
+    const v8: @Vector(8, u8) = a;
+    const vi: @Vector(8, u32) = v8;
+    return @floatFromInt(vi);
+}
+
+/// Single-call AVX2 quantized BVH8 + 8-wide Möller–Trumbore raycaster (zero FFI per node, zero extra DRAM normal lookup).
+pub export fn dm_zig_bvh8_raycast(
+    nodes: [*]const Bvh8Node,
+    packets: [*]const TriPacket8,
+    root_idx: u32,
+    ox: f32,
+    oy: f32,
+    oz: f32,
+    dx: f32,
+    dy: f32,
+    dz: f32,
+    t_max_in: f32,
+) callconv(.c) RayHitResult {
+    const inv_dx: f32 = if (@abs(dx) > 1e-20) 1.0 / dx else std.math.copysign(@as(f32, 1e20), dx);
+    const inv_dy: f32 = if (@abs(dy) > 1e-20) 1.0 / dy else std.math.copysign(@as(f32, 1e20), dy);
+    const inv_dz: f32 = if (@abs(dz) > 1e-20) 1.0 / dz else std.math.copysign(@as(f32, 1e20), dz);
+
+    const ox8: V8 = @splat(ox);
+    const oy8: V8 = @splat(oy);
+    const oz8: V8 = @splat(oz);
+    const idx8: V8 = @splat(inv_dx);
+    const idy8: V8 = @splat(inv_dy);
+    const idz8: V8 = @splat(inv_dz);
+    const dx8: V8 = @splat(dx);
+    const dy8: V8 = @splat(dy);
+    const dz8: V8 = @splat(dz);
+    const eps_det: V8 = @splat(1e-12);
+    const eps_t: V8 = @splat(1e-6);
+
+    var best = RayHitResult{ .t = t_max_in, .u = 0.0, .v = 0.0, .tri_index = NO_HIT, .nx = 0.0, .ny = 1.0, .nz = 0.0, ._pad = 0 };
+
+    if ((root_idx & LEAF_BIT) != 0) {
+        const pkt_idx = root_idx & ~LEAF_BIT;
+        testPacket8(&packets[pkt_idx], ox8, oy8, oz8, dx8, dy8, dz8, eps_det, eps_t, &best);
+        finalizeNormal(&best);
+        return best;
+    }
+
+    var stack_node: [128]u32 = undefined;
+    var stack_tnear: [128]f32 = undefined;
+    var sp: usize = 0;
+    var cur_idx: u32 = root_idx;
+
+    while (true) {
+        const node = &nodes[cur_idx];
+
+        const nox: V8 = @splat(node.origin_x);
+        const noy: V8 = @splat(node.origin_y);
+        const noz: V8 = @splat(node.origin_z);
+        const nsx: V8 = @splat(node.scale_x);
+        const nsy: V8 = @splat(node.scale_y);
+        const nsz: V8 = @splat(node.scale_z);
+
+        const min_x = @mulAdd(V8, u8x8ToV8(node.qmin_x), nsx, nox);
+        const max_x = @mulAdd(V8, u8x8ToV8(node.qmax_x), nsx, nox);
+        const min_y = @mulAdd(V8, u8x8ToV8(node.qmin_y), nsy, noy);
+        const max_y = @mulAdd(V8, u8x8ToV8(node.qmax_y), nsy, noy);
+        const min_z = @mulAdd(V8, u8x8ToV8(node.qmin_z), nsz, noz);
+        const max_z = @mulAdd(V8, u8x8ToV8(node.qmax_z), nsz, noz);
+
+        const tx1 = (min_x - ox8) * idx8;
+        const tx2 = (max_x - ox8) * idx8;
+        const ty1 = (min_y - oy8) * idy8;
+        const ty2 = (max_y - oy8) * idy8;
+        const tz1 = (min_z - oz8) * idz8;
+        const tz2 = (max_z - oz8) * idz8;
+
+        const tmin = @max(m.ZERO8, @max(@min(tx1, tx2), @max(@min(ty1, ty2), @min(tz1, tz2))));
+        const tmax = @min(@as(V8, @splat(best.t)), @min(@max(tx1, tx2), @min(@max(ty1, ty2), @max(tz1, tz2))));
+
+        // Empty lanes have qmin=255, qmax=0 -> min > max (and child == NO_HIT).
+        const valid_lanes: @Vector(8, bool) = (@as(@Vector(8, u8), node.qmin_x) <= @as(@Vector(8, u8), node.qmax_x));
+        const hit_mask: @Vector(8, bool) = valid_lanes & (tmin <= tmax);
+        const bits: u8 = @bitCast(hit_mask);
+
+        if (bits != 0) {
+            // Fast path: single child hit -> zero stack traffic!
+            if ((bits & (bits - 1)) == 0) {
+                const lane = @ctz(bits);
+                const c = node.child[lane];
+                if (c != NO_HIT) {
+                    if ((c & LEAF_BIT) == 0) {
+                        cur_idx = c;
+                        continue;
+                    } else {
+                        testPacket8(&packets[c & ~LEAF_BIT], ox8, oy8, oz8, dx8, dy8, dz8, eps_det, eps_t, &best);
+                    }
+                }
+            } else {
+                const tmin_arr: [8]f32 = tmin;
+                var hit_c: [8]u32 = undefined;
+                var hit_t: [8]f32 = undefined;
+                var n_hits: usize = 0;
+
+                var leaf_c: [8]u32 = undefined;
+                var leaf_t: [8]f32 = undefined;
+                var n_leaves: usize = 0;
+
+                var b = bits;
+                while (b != 0) {
+                    const lane = @ctz(b);
+                    b &= b - 1;
+                    const c = node.child[lane];
+                    if (c == NO_HIT) continue;
+                    if ((c & LEAF_BIT) != 0) {
+                        leaf_c[n_leaves] = c & ~LEAF_BIT;
+                        leaf_t[n_leaves] = tmin_arr[lane];
+                        n_leaves += 1;
+                    } else {
+                        hit_c[n_hits] = c;
+                        hit_t[n_hits] = tmin_arr[lane];
+                        n_hits += 1;
+                    }
+                }
+
+                // Sort leaf hits front-to-back.
+                if (n_leaves > 1) {
+                    var i: usize = 1;
+                    while (i < n_leaves) : (i += 1) {
+                        const kt = leaf_t[i];
+                        const kc = leaf_c[i];
+                        var j = i;
+                        while (j > 0 and leaf_t[j - 1] > kt) : (j -= 1) {
+                            leaf_t[j] = leaf_t[j - 1];
+                            leaf_c[j] = leaf_c[j - 1];
+                        }
+                        leaf_t[j] = kt;
+                        leaf_c[j] = kc;
+                    }
+                }
+                var li: usize = 0;
+                while (li < n_leaves) : (li += 1) {
+                    if (leaf_t[li] <= best.t) {
+                        testPacket8(&packets[leaf_c[li]], ox8, oy8, oz8, dx8, dy8, dz8, eps_det, eps_t, &best);
+                    }
+                }
+
+                // Sort internal children far-to-near so nearest is processed immediately without stack push!
+                if (n_hits > 1) {
+                    var i: usize = 1;
+                    while (i < n_hits) : (i += 1) {
+                        const kt = hit_t[i];
+                        const kc = hit_c[i];
+                        var j = i;
+                        while (j > 0 and hit_t[j - 1] < kt) : (j -= 1) {
+                            hit_t[j] = hit_t[j - 1];
+                            hit_c[j] = hit_c[j - 1];
+                        }
+                        hit_t[j] = kt;
+                        hit_c[j] = kc;
+                    }
+                }
+
+                if (n_hits > 0) {
+                    var k: usize = 0;
+                    while (k + 1 < n_hits) : (k += 1) {
+                        if (hit_t[k] <= best.t and sp < 128) {
+                            stack_node[sp] = hit_c[k];
+                            stack_tnear[sp] = hit_t[k];
+                            sp += 1;
+                        }
+                    }
+                    if (hit_t[n_hits - 1] <= best.t) {
+                        cur_idx = hit_c[n_hits - 1];
+                        continue;
+                    }
+                }
+            }
+        }
+
+        var found = false;
+        while (sp > 0) {
+            sp -= 1;
+            if (stack_tnear[sp] <= best.t) {
+                cur_idx = stack_node[sp];
+                found = true;
+                break;
+            }
+        }
+        if (!found) break;
+    }
+
+    finalizeNormal(&best);
+    return best;
+}
+
+inline fn finalizeNormal(best: *RayHitResult) void {
+    if (best.tri_index != NO_HIT) {
+        const len_sq = best.nx * best.nx + best.ny * best.ny + best.nz * best.nz;
+        if (len_sq > 1e-24) {
+            const inv = 1.0 / @sqrt(len_sq);
+            best.nx *= inv;
+            best.ny *= inv;
+            best.nz *= inv;
+        } else {
+            best.nx = 0.0;
+            best.ny = 1.0;
+            best.nz = 0.0;
+        }
+    }
+}
+
+inline fn testPacket8(
+    pkt: *const TriPacket8,
+    ox: V8,
+    oy: V8,
+    oz: V8,
+    dx: V8,
+    dy: V8,
+    dz: V8,
+    eps_det: V8,
+    eps_t: V8,
+    best: *RayHitResult,
+) void {
+    const ax: V8 = pkt.ax;
+    const ay: V8 = pkt.ay;
+    const az: V8 = pkt.az;
+    const e1x: V8 = pkt.e1x;
+    const e1y: V8 = pkt.e1y;
+    const e1z: V8 = pkt.e1z;
+    const e2x: V8 = pkt.e2x;
+    const e2y: V8 = pkt.e2y;
+    const e2z: V8 = pkt.e2z;
+
+    const hx = dy * e2z - dz * e2y;
+    const hy = dz * e2x - dx * e2z;
+    const hz = dx * e2y - dy * e2x;
+
+    const det = e1x * hx + e1y * hy + e1z * hz;
+    const valid_det = @abs(det) > eps_det;
+    const safe_det = @select(f32, valid_det, det, m.ONE8);
+    const inv_det = m.ONE8 / safe_det;
+
+    const sx = ox - ax;
+    const sy = oy - ay;
+    const sz = oz - az;
+    const u = (sx * hx + sy * hy + sz * hz) * inv_det;
+
+    const qx = sy * e1z - sz * e1y;
+    const qy = sz * e1x - sx * e1z;
+    const qz = sx * e1y - sy * e1x;
+    const v = (dx * qx + dy * qy + dz * qz) * inv_det;
+    const t = (e2x * qx + e2y * qy + e2z * qz) * inv_det;
+
+    const hit_mask: @Vector(8, bool) = valid_det & (u >= m.ZERO8) & (v >= m.ZERO8) & ((u + v) <= m.ONE8) & (t > eps_t) & (t < @as(V8, @splat(best.t)));
+    const bits: u8 = @bitCast(hit_mask);
+    if (bits == 0) return;
+
+    const t_arr: [8]f32 = t;
+    const u_arr: [8]f32 = u;
+    const v_arr: [8]f32 = v;
+    var b = bits;
+    while (b != 0) {
+        const lane = @ctz(b);
+        b &= b - 1;
+        const tid = pkt.tri_id[lane];
+        if (tid != NO_HIT and t_arr[lane] < best.t) {
+            best.t = t_arr[lane];
+            best.u = u_arr[lane];
+            best.v = v_arr[lane];
+            best.tri_index = tid;
+            best.nx = pkt.e1y[lane] * pkt.e2z[lane] - pkt.e1z[lane] * pkt.e2y[lane];
+            best.ny = pkt.e1z[lane] * pkt.e2x[lane] - pkt.e1x[lane] * pkt.e2z[lane];
+            best.nz = pkt.e1x[lane] * pkt.e2y[lane] - pkt.e1y[lane] * pkt.e2x[lane];
+        }
+    }
+}
+
+const std = @import("std");
 
 /// Tests `count` SoA leaf AABBs against a sphere `(cx, cy, cz, radius_sq)` in 8-wide SIMD.
 /// Appends intersecting leaf indices to `out_hits` and returns the number of hits.
@@ -174,7 +493,7 @@ pub export fn dm_zig_ray_tris_subset(
     dz: f32,
     t_max: f32,
 ) callconv(.c) RayHitResult {
-    var best = RayHitResult{ .t = t_max, .u = 0.0, .v = 0.0, .tri_index = NO_HIT };
+    var best = RayHitResult{ .t = t_max, .u = 0.0, .v = 0.0, .tri_index = NO_HIT, .nx = 0.0, .ny = 1.0, .nz = 0.0, ._pad = 0 };
 
     var k: usize = 0;
     while (k < subset_count) : (k += 1) {

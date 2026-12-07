@@ -6,17 +6,22 @@ pub mod cad_bridge;
 pub mod decimate;
 pub mod dirty;
 pub mod edit;
+pub mod edit_advanced;
 pub mod edit_ops;
 pub mod geometry;
 pub mod io;
+pub mod modifiers;
 pub mod multires;
 pub mod pbvh;
 pub mod pool;
 pub mod primitives;
+pub mod ray_bvh;
 pub mod remesh;
 pub mod scene;
 pub mod sculpt;
+pub mod sculpt_filters;
 pub mod skin;
+pub mod subdiv;
 pub mod topology;
 pub mod undo;
 pub mod zig_ffi;
@@ -27,10 +32,13 @@ pub use cad_bridge::CadFaceRef;
 pub use dirty::{DirtyFlags, DirtyRange, DirtyTracker};
 pub use edit::EditResult;
 pub use geometry::{Aabb, GeometryStore, VertexAdjacency};
+pub use modifiers::{Modifier, ModifierEntry, ModifierStack};
 pub use multires::{MultiresLevel, MultiresStack};
 pub use pbvh::{Pbvh, RayHit};
+pub use ray_bvh::RayBvh;
 pub use scene::{Mesh, MeshMode, Scene};
 pub use sculpt::{BrushAlpha, BrushKind, BrushParams, DabResult, FalloffCurve, SculptStroke, SymmetryFlags};
+pub use sculpt_filters::{AutoMaskFlags, ClothForceKind, ColorFilterKind, MeshFilterKind};
 pub use skin::{SkinData, SkinMode};
 pub use topology::{HalfEdgeMesh, NONE};
 pub use undo::UndoStack;
@@ -462,5 +470,103 @@ mod tests {
         let b3 = bmesh.geom.push_vertex([1.0, 2.0, 1.0]); let _ = bmesh.topo.as_mut().unwrap().add_vertex();
         let br = bmesh.bridge_edge_loops(&a, &[b0, b1, b3, b2], 2);
         assert_eq!(br.face_count, 1 + 8); // 1 base + 2 rings * 4 quads
+    }
+
+    #[test]
+    fn full_parity_28_brushes_filters_cloth_mask_extract_bevel_profile_dissolve_and_modifiers() {
+        // 1. All new sculpt brushes (DrawSharp, Layer, Thumb, Nudge, Blob, Pose, Boundary, Cloth, VertexPaint, PaintSmear)
+        let mut grid = primitives::make_sculpt_grid(4.0, 4.0, 24, 24);
+        grid.set_mode(MeshMode::Sculpt);
+        for kind in [
+            BrushKind::DrawSharp,
+            BrushKind::Layer,
+            BrushKind::Thumb,
+            BrushKind::Nudge,
+            BrushKind::Blob,
+            BrushKind::Pose,
+            BrushKind::Boundary,
+            BrushKind::Cloth,
+            BrushKind::VertexPaint,
+            BrushKind::PaintSmear,
+        ] {
+            grid.begin_sculpt_stroke(kind, [0.0, 0.0, 0.0]);
+            let r = grid.sculpt_dab(
+                [0.2, 0.0, 0.1],
+                [0.0, 1.0, 0.0],
+                BrushParams { kind, radius: 0.6, strength: 0.25, secondary: 0.7, ..Default::default() },
+            );
+            grid.end_sculpt_stroke();
+            assert!(r.touched_leaves > 0, "brush {:?} touched 0 leaves", kind);
+        }
+
+        // 2. Auto-masking, Global Mesh Filters, Cloth Filter, Color Filter, Box Mask, Line Project, Mask Extract & Slice
+        let am = grid.compute_auto_mask(
+            AutoMaskFlags(AutoMaskFlags::FRONT_FACES.0 | AutoMaskFlags::BOUNDARY_EDGES.0 | AutoMaskFlags::CAVITY.0),
+            Some(0),
+            [0.0, 1.0, 0.0],
+            0,
+        );
+        assert!(am.is_some());
+        assert!(grid.apply_mesh_filter(MeshFilterKind::SurfaceSmooth, 0.3, 1) > 0);
+        assert!(grid.apply_mesh_filter(MeshFilterKind::Sharpen, 0.2, 1) > 0);
+        assert!(grid.cloth_sim_step(ClothForceKind::Gravity, [0.0; 3], [0.0, -1.0, 0.0], 0.0, 0.1, 2) > 0);
+        assert!(grid.apply_color_filter(ColorFilterKind::Contrast, [0.2, 0.0, 0.0, 0.0], 1.0) > 0);
+        assert!(grid.box_mask([-1.0, -10.0, -1.0], [1.0, 10.0, 1.0], 1.0) > 20);
+        let extracted = grid.mask_extract(0.5, 0.1).expect("extracted shell");
+        assert!(extracted.geom.tri_count() > 20);
+        let sliced = grid.mask_slice(0.5);
+        assert!(sliced.tri_count < grid.geom.tri_count() as u32 + 10000);
+        assert!(grid.line_project([0.0, 0.0, 0.0], [0.0, 1.0, 0.0]) <= grid.geom.vertex_count() as u32);
+
+        // 3. Multi-segment Superellipse Profile Bevel + Vertex Bevel
+        let mut c1 = primitives::make_cube(2.0);
+        c1.attrs.edge_select.set_all();
+        let bp = c1.bevel_edges_profile(0.2, 3, 0.5);
+        // 6 faces + 12*3 edge profile quads + 8 corner tris = 50 faces!
+        assert_eq!(bp.face_count, 50);
+
+        let mut c2 = primitives::make_cube(2.0);
+        c2.attrs.vert_select.set(0, true);
+        let bv = c2.bevel_selected_vertices(0.25);
+        assert_eq!(bv.face_count, 7); // 6 faces + 1 corner triangle cap
+
+        // 4. Limited Dissolve merges coplanar grid quads into a single n-gon, Fill Holes caps open hole!
+        let mut g2 = primitives::make_grid(2.0, 2.0, 2, 2);
+        let ld = g2.limited_dissolve(0.05);
+        assert_eq!(ld.face_count, 1);
+
+        let mut hole_cube = primitives::make_cube(2.0);
+        hole_cube.attrs.face_select.set(0, true);
+        hole_cube.delete_selected_faces();
+        assert_eq!(hole_cube.topo.as_ref().unwrap().live_face_count(), 5);
+        let filled = hole_cube.fill_holes(16);
+        assert_eq!(filled.face_count, 6);
+
+        // 5. Knife cut, Shrink/Fatten, Vertex Slide, Spin, Duplicate/Separate/Join, Edge Ring, Select by Trait, Checker Deselect
+        let mut kc = primitives::make_cube(2.0);
+        let kr = kc.knife_cut_polyline(&[[-2.0, 0.0, 0.0], [2.0, 0.0, 0.0]], [0.0, 0.0, 1.0]);
+        assert!(kr.face_count > 6);
+        assert!(kc.shrink_fatten(0.1) > 0);
+        kc.attrs.vert_select.set(0, true);
+        assert_eq!(kc.vertex_slide([1.0, 0.0, 0.0], 0.25), 1);
+        kc.attrs.face_select.set(0, true);
+        let sep = kc.separate_selected_faces().expect("separated face");
+        let after_join = kc.join_mesh(&sep);
+        assert!(after_join.face_count >= 6);
+
+        let mut rc = primitives::make_cube(2.0);
+        let e0 = rc.topo.as_ref().unwrap().edge_alive.iter_ones().next().unwrap();
+        assert_eq!(rc.select_edge_ring(e0), 4);
+        assert_eq!(rc.select_faces_by_sides(4, 4), 6);
+        rc.attrs.vert_select.set_all();
+        assert_eq!(rc.checker_deselect_vertices(2), 4);
+
+        // 6. Non-destructive Modifier Stack (base cube stays 8 verts while evaluated mesh has Subsurf + Solidify!)
+        let mut base = primitives::make_cube(2.0);
+        base.modifiers.push("Bevel", Modifier::Bevel { width: 0.15, segments: 2, profile: 0.5 });
+        base.modifiers.push("Subsurf", Modifier::Subsurf { levels: 2 });
+        let evaluated = base.evaluate_modifiers();
+        assert_eq!(base.geom.vertex_count(), 8, "base cage must stay untouched!");
+        assert!(evaluated.geom.vertex_count() > 200);
     }
 }

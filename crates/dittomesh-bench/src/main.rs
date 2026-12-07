@@ -32,7 +32,10 @@ fn bench_sculpt_scale(label: &str, cols: u32, rows: u32) {
     mesh.clear_gpu_dirty_ranges();
     println!("  Initial full 48B Moonshine vertex pack: {full_sync_ms:.2} ms");
 
-    // 1. Exact O(log N) Raycast benchmark (1000 rays)
+    // 1. Exact AVX2 BVH8 + TriPacket8 build & Raycast benchmark (1000 rays)
+    let t_rbvh = Instant::now();
+    mesh.ensure_ray_bvh();
+    let rbvh_ms = t_rbvh.elapsed().as_secs_f64() * 1e3;
     let ray_iters = 1000usize;
     let t_ray = Instant::now();
     let mut ray_hits = 0usize;
@@ -44,7 +47,7 @@ fn bench_sculpt_scale(label: &str, cols: u32, rows: u32) {
         }
     }
     let ray_us = t_ray.elapsed().as_secs_f64() * 1e6 / ray_iters as f64;
-    println!("  Raycast (exact BVH + Zig Möller–Trumbore): {ray_us:.2} us/ray ({ray_hits}/{ray_iters} hits)");
+    println!("  RayBvh8 build: {rbvh_ms:.2} ms | Raycast (AVX2 BVH8 + TriPacket8): {ray_us:.3} us/ray ({ray_hits}/{ray_iters} hits)");
 
     // 2. Sculpt Draw dab benchmark (localized brush radius = 0.6 -> ~1.1% of surface area)
     let draw_params = BrushParams {
@@ -214,6 +217,16 @@ fn bench_subdivision_and_skinning() {
     println!(
         "  QEM Decimate ({orig_t} -> {} tris, 75% reduction): {dec_ms:.2} ms",
         r_dec.tri_count
+    );
+
+    println!("\n=== Edit Mode Topology Build (Flat-Table HalfEdgeMesh) ===");
+    let mut ed1m = primitives::make_sculpt_grid(10.0, 10.0, 1000, 1000);
+    let t_ed = Instant::now();
+    ed1m.set_mode(MeshMode::Edit);
+    let ed1m_ms = t_ed.elapsed().as_secs_f64() * 1e3;
+    println!(
+        "  1M-vert (2M-tri) Object -> Edit Mode HalfEdgeMesh build: {ed1m_ms:.2} ms ({} edges)",
+        ed1m.topo.as_ref().unwrap().live_edge_count()
     );
 }
 

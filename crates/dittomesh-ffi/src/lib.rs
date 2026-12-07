@@ -10,9 +10,9 @@
 use std::slice;
 
 use dittomesh_core::{
-    AttrDomain, BoneMat3x4, BrushAlpha, BrushKind, BrushParams, DabResult, DirtyRange, DualQuat,
-    EditResult, FalloffCurve, Mesh, MeshMode, MoonshineVertex48, Scene, SymmetryFlags, io,
-    primitives, skin::SkinData, zig_abi_version,
+    AttrDomain, BoneMat3x4, BrushAlpha, BrushKind, BrushParams, ClothForceKind, DabResult,
+    DirtyRange, DualQuat, EditResult, FalloffCurve, Mesh, MeshFilterKind, MeshMode,
+    MoonshineVertex48, Scene, SymmetryFlags, io, primitives, skin::SkinData, zig_abi_version,
 };
 
 pub const DM_ABI_VERSION: u32 = 1;
@@ -58,6 +58,16 @@ impl From<DmBrushParams> for BrushParams {
             15 => BrushKind::Twist,
             16 => BrushKind::SlideRelax,
             17 => BrushKind::FaceSet,
+            18 => BrushKind::DrawSharp,
+            19 => BrushKind::Layer,
+            20 => BrushKind::Thumb,
+            21 => BrushKind::Nudge,
+            22 => BrushKind::Blob,
+            23 => BrushKind::Pose,
+            24 => BrushKind::Boundary,
+            25 => BrushKind::Cloth,
+            26 => BrushKind::VertexPaint,
+            27 => BrushKind::PaintSmear,
             _ => BrushKind::Draw,
         };
         let falloff = falloff_from_u32(p.falloff);
@@ -572,6 +582,104 @@ pub unsafe extern "C" fn dm_sculpt_mask_smooth(scene: *mut DmScene, mesh_id: u64
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_sculpt_mesh_filter(
+    scene: *mut DmScene,
+    mesh_id: u64,
+    filter_kind: u32,
+    strength: f32,
+    iterations: u32,
+) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    let kind = match filter_kind {
+        1 => MeshFilterKind::Smooth,
+        2 => MeshFilterKind::SurfaceSmooth,
+        3 => MeshFilterKind::Sharpen,
+        4 => MeshFilterKind::Sphere,
+        5 => MeshFilterKind::Random,
+        6 => MeshFilterKind::RelaxFaceSets,
+        _ => MeshFilterKind::Inflate,
+    };
+    mesh.apply_mesh_filter(kind, strength, iterations)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_sculpt_cloth_step(
+    scene: *mut DmScene,
+    mesh_id: u64,
+    force_kind: u32,
+    cx: f32, cy: f32, cz: f32,
+    dx: f32, dy: f32, dz: f32,
+    radius: f32,
+    strength: f32,
+    substeps: u32,
+) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    let fk = match force_kind {
+        1 => ClothForceKind::Inflate,
+        2 => ClothForceKind::Expand,
+        3 => ClothForceKind::Pinch,
+        _ => ClothForceKind::Gravity,
+    };
+    mesh.cloth_sim_step(fk, [cx, cy, cz], [dx, dy, dz], radius, strength, substeps)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_sculpt_box_mask(
+    scene: *mut DmScene,
+    mesh_id: u64,
+    min_x: f32, min_y: f32, min_z: f32,
+    max_x: f32, max_y: f32, max_z: f32,
+    value: f32,
+) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.box_mask([min_x, min_y, min_z], [max_x, max_y, max_z], value)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_sculpt_line_project(
+    scene: *mut DmScene,
+    mesh_id: u64,
+    ox: f32, oy: f32, oz: f32,
+    nx: f32, ny: f32, nz: f32,
+) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.line_project([ox, oy, oz], [nx, ny, nz])
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_sculpt_mask_extract(
+    scene: *mut DmScene,
+    mesh_id: u64,
+    threshold: f32,
+    thickness: f32,
+) -> u64 {
+    if scene.is_null() { return DM_INVALID_MESH_ID; }
+    let extracted = {
+        let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return DM_INVALID_MESH_ID; };
+        mesh.mask_extract(threshold, thickness)
+    };
+    match extracted {
+        Some(m) => unsafe { (*scene).inner.add_mesh(m) },
+        None => DM_INVALID_MESH_ID,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_sculpt_mask_slice(
+    scene: *mut DmScene,
+    mesh_id: u64,
+    threshold: f32,
+) -> EditResult {
+    if scene.is_null() { return EditResult::default(); }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return EditResult::default(); };
+    mesh.mask_slice(threshold)
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mesh_voxel_remesh(
     scene: *mut DmScene,
     mesh_id: u64,
@@ -972,6 +1080,107 @@ pub unsafe extern "C" fn dm_edit_mark_sharp_by_angle(
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.mark_sharp_by_angle(angle_rad)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_edit_bevel_edges_profile(
+    scene: *mut DmScene,
+    mesh_id: u64,
+    width: f32,
+    segments: u32,
+    profile: f32,
+) -> EditResult {
+    if scene.is_null() { return EditResult::default(); }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return EditResult::default(); };
+    mesh.bevel_edges_profile(width, segments, profile)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_edit_bevel_selected_vertices(
+    scene: *mut DmScene,
+    mesh_id: u64,
+    width: f32,
+) -> EditResult {
+    if scene.is_null() { return EditResult::default(); }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return EditResult::default(); };
+    mesh.bevel_selected_vertices(width)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_edit_dissolve_selected_edges(
+    scene: *mut DmScene,
+    mesh_id: u64,
+) -> EditResult {
+    if scene.is_null() { return EditResult::default(); }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return EditResult::default(); };
+    mesh.dissolve_selected_edges()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_edit_limited_dissolve(
+    scene: *mut DmScene,
+    mesh_id: u64,
+    max_angle_rad: f32,
+) -> EditResult {
+    if scene.is_null() { return EditResult::default(); }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return EditResult::default(); };
+    mesh.limited_dissolve(max_angle_rad)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_edit_fill_holes(
+    scene: *mut DmScene,
+    mesh_id: u64,
+    max_sides: u32,
+) -> EditResult {
+    if scene.is_null() { return EditResult::default(); }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return EditResult::default(); };
+    mesh.fill_holes(max_sides)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_edit_shrink_fatten(
+    scene: *mut DmScene,
+    mesh_id: u64,
+    distance: f32,
+) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.shrink_fatten(distance)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_edit_select_edge_ring(
+    scene: *mut DmScene,
+    mesh_id: u64,
+    start_edge: u32,
+) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.select_edge_ring(start_edge)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_edit_select_faces_by_sides(
+    scene: *mut DmScene,
+    mesh_id: u64,
+    min_sides: u32,
+    max_sides: u32,
+) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.select_faces_by_sides(min_sides, max_sides)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_edit_checker_deselect_vertices(
+    scene: *mut DmScene,
+    mesh_id: u64,
+    nth: u32,
+) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.checker_deselect_vertices(nth)
 }
 
 #[unsafe(no_mangle)]

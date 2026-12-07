@@ -33,9 +33,72 @@ pub struct ZigRayHitResult {
     pub u: f32,
     pub v: f32,
     pub tri_index: u32,
+    pub nx: f32,
+    pub ny: f32,
+    pub nz: f32,
+    pub _pad: u32,
 }
 
 pub const ZIG_NO_HIT: u32 = 0xFFFF_FFFF;
+
+/// 8-wide quantized AVX2 BVH internal node (128 bytes = 2 cache lines, 64-byte cache-line aligned).
+/// Stores child AABBs as conservative 8-bit offsets relative to `(origin, scale)` -> 2x smaller than f32 BVH8!
+#[repr(C, align(64))]
+#[derive(Debug, Clone, Copy)]
+pub struct Bvh8Node {
+    pub origin_x: f32,
+    pub origin_y: f32,
+    pub origin_z: f32,
+    pub scale_x: f32,
+    pub scale_y: f32,
+    pub scale_z: f32,
+    pub qmin_x: [u8; 8],
+    pub qmin_y: [u8; 8],
+    pub qmin_z: [u8; 8],
+    pub qmax_x: [u8; 8],
+    pub qmax_y: [u8; 8],
+    pub qmax_z: [u8; 8],
+    pub child: [u32; 8],
+    pub _pad: [u32; 6],
+}
+
+impl Bvh8Node {
+    pub const EMPTY: Self = Self {
+        origin_x: 0.0,
+        origin_y: 0.0,
+        origin_z: 0.0,
+        scale_x: 0.0,
+        scale_y: 0.0,
+        scale_z: 0.0,
+        qmin_x: [255; 8],
+        qmin_y: [255; 8],
+        qmin_z: [255; 8],
+        qmax_x: [0; 8],
+        qmax_y: [0; 8],
+        qmax_z: [0; 8],
+        child: [ZIG_NO_HIT; 8],
+        _pad: [0; 6],
+    };
+}
+
+/// 8-triangle SoA SIMD packet (320 bytes = 5 cache lines, 32-byte AVX2 aligned).
+#[repr(C, align(32))]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TriPacket8 {
+    pub ax: [f32; 8],
+    pub ay: [f32; 8],
+    pub az: [f32; 8],
+    pub e1x: [f32; 8],
+    pub e1y: [f32; 8],
+    pub e1z: [f32; 8],
+    pub e2x: [f32; 8],
+    pub e2y: [f32; 8],
+    pub e2z: [f32; 8],
+    pub tri_id: [u32; 8],
+}
+
+const _: () = assert!(std::mem::size_of::<Bvh8Node>() == 128);
+const _: () = assert!(std::mem::size_of::<TriPacket8>() == 320);
 
 /// Exact 48-byte GPU vertex layout matching `moonshine.render.MeshData.packVertices`.
 #[repr(C)]
@@ -439,6 +502,19 @@ unsafe extern "C" {
         start: usize,
         count: usize,
     );
+
+    pub fn dm_zig_bvh8_raycast(
+        nodes: *const Bvh8Node,
+        packets: *const TriPacket8,
+        root_idx: u32,
+        ox: f32,
+        oy: f32,
+        oz: f32,
+        dx: f32,
+        dy: f32,
+        dz: f32,
+        t_max: f32,
+    ) -> ZigRayHitResult;
 
     pub fn dm_zig_sphere_aabb_cull(
         min_x: *const f32,
