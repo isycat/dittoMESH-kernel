@@ -13,6 +13,8 @@ enum class BrushKind(val code: Int) {
     Draw(0), Clay(1), ClayStrips(2), Inflate(3), Smooth(4), Grab(5),
     Pinch(6), Crease(7), Flatten(8), Scrape(9), Fill(10), Mask(11), WeightPaint(12),
     Elastic(13), SnakeHook(14), Twist(15), SlideRelax(16), FaceSet(17),
+    DrawSharp(18), Layer(19), Thumb(20), Nudge(21), Blob(22), Pose(23),
+    Boundary(24), Cloth(25), VertexPaint(26), PaintSmear(27),
 }
 
 enum class FalloffCurve(val code: Int) {

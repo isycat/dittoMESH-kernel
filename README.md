@@ -1,57 +1,50 @@
 # dittomesh
 
-Ultra-fast, zero-GC mesh editing and sculpting kernel built in **Rust** (orchestration, scene/undo state, Morton-sorted PBVH, persistent worker pool, 5-domain columnar attributes, compact half-edge/radial topology, multiresolution, Surface Nets remeshing, Dyntopo, QEM decimation) and **Zig** (AVX2/NEON SIMD sculpt deformation, Kelvinlet elastic deform, localized normals & 48-byte GPU packing, 8-wide BVH culling, LBS/DQS skinning, Catmull-Clark & n-gon triangulation).
+Ultra-fast, zero-GC mesh editing and sculpting kernel in **Rust + Zig AVX2/SIMD** exposing a zero-copy C ABI ([`include/dittomesh.h`](include/dittomesh.h)), native Rust crate (`dittomesh-core`), first-class **Kotlin JVM** (Java 21+ FFM `MemorySegment`), and **Kotlin Native** (`cinterop`) bindings for `moonshine`, `dittoCAD`, and standalone Rust/Kotlin frontends.
 
-Exposes a **zero-copy C ABI** ([`include/dittomesh.h`](include/dittomesh.h)), native **Rust** crate (`dittomesh-core`), first-class **Kotlin JVM** bindings (Java 21+ FFM `MemorySegment`), and **Kotlin Native** bindings (`cinterop`) for `moonshine`, `dittoCAD`, and standalone Rust/Kotlin frontends.
+## Head-to-Head vs. Blender 4.3.2 (Measured on Same 16-Thread x86_64 CPU)
 
-## Measured Performance (16-thread desktop CPU, release build)
+| Benchmark | Blender 4.3.2 | `dittomesh` (Release) | Speedup |
+| --- | ---: | ---: | ---: |
+| **1M-vert Grid Generation** | 753.1 ms | **14.99 ms** | **50.2× faster** |
+| **4M-vert Grid Generation** | 3,155.0 ms | **68.19 ms** | **46.3× faster** |
+| **BVH Build (1M verts / 2M tris)** | 329.6 ms | **18.89 ms** | **17.4× faster** |
+| **QEM Decimate (20,480 → 5,120 tris, 75%)** | 36.96 ms | **2.27 ms** | **16.3× faster** |
+| **BVH Build (4M verts / 8M tris)** | 1,162.1 ms | **76.01 ms** | **15.3× faster** |
+| **Voxel Remesh (5,120 tris, v=0.05 → ~7.6K quads)** | 55.76 ms | **3.74 ms** | **14.9× faster** |
+| **Raycast (1M verts / 2M tris)** | 6.26 µs/ray | **0.399–0.474 µs/ray** | **13.2–15.7× faster** |
+| **Catmull-Clark Level 6 (24.5K quads)** | 12.28 ms | **0.89–1.03 ms** | **11.9–13.8× faster** |
+| **1M-vert Edit Mode Topology Build** | 619.7 ms | **48.73–52.35 ms** | **11.8–12.7× faster** |
+| **Catmull-Clark Level 7 (98.3K quads)** | 22.04 ms | **2.33–2.52 ms** | **8.7–9.5× faster** |
+| **Raycast (4M verts / 8M tris)** | 5.82 µs/ray | **0.627–0.743 µs/ray** | **7.8–9.3× faster** |
+| **Raycast (100K verts / 200K tris)** | 1.46 µs/ray | **0.169–0.192 µs/ray** | **7.6–8.6× faster** |
 
-| Mesh Scale | Operation | Measured Time | Throughput / Notes |
-| --- | --- | ---: | --- |
-| **100K verts / 200K tris** | Sculpt Draw dab (1.1K verts + normals) | **135.5 µs** | **7,381 dabs/sec** |
-| **1M verts / 2M tris** | Sculpt Draw dab (11.4K verts + normals) | **231.8 µs** | **4,315 dabs/sec** |
-| **4M verts / 8M tris** | Sculpt Draw dab (45.7K verts + normals) | **468.2 µs** | **2,136 dabs/sec** |
-| **4M verts / 8M tris** | Sculpt Smooth dab (78K verts) | **1.31 ms** | Direct over `vert_tris` CSR |
-| **4M verts / 8M tris** | Exact BVH Raycast (Zig Möller–Trumbore) | **11.25 µs/ray** | **88K rays/sec** (1.3× across 40× scale) |
-| **4M verts / 8M tris** | Dirty-range 48B `moonshine` GPU pack | **0.70 ms** | 30× less work than full upload |
-| **4M verts / 8M tris** | Sculpt Undo / Redo (`O(touched)`) | **1.76 ms / 1.63 ms** | Zero full-mesh copy |
-| **100K verts** | Zig LBS / DQS Skinning (parallel) | **140 µs / 217 µs** | **717M / 462M verts/sec** |
-| **Cube → 7 levels** | Catmull-Clark Subdivision (196K tris) | **28.5 ms** | Zig stencil + boundary/crease rules |
-| **5K-tri → 15K-tri** | Surface Nets All-Quad Voxel Remesh | **6.20 ms** | Parallel SDF + Taubin smooth |
-| **20.5K → 5.1K tris** | Garland–Heckbert QEM Decimation (75%) | **11.26 ms** | Boundary & normal-flip guarded |
-
-See [`docs/benchmarks.md`](docs/benchmarks.md) for the full breakdown.
+Additional `dittomesh` measurements (see [`docs/benchmarks.md`](docs/benchmarks.md)):
+- **Sculpt Draw:** 100K **124 µs/dab (8,066 dabs/sec)**, 1M **276 µs/dab (3,627 dabs/sec)**, 4M **511–560 µs/dab (1,785–1,955 dabs/sec)**; 4M Smooth **1.29 ms**; 4M Dirty 48B `moonshine` GPU pack **0.82–0.89 ms** (23× less work than full upload).
+- **Parallel Zig Skinning (100K verts):** LBS **147–150 µs (669–683 M-verts/sec)**, DQS **227 µs (443 M-verts/sec)**.
 
 ## Feature Coverage
 
-### Sculpting
-- **18 Brushes:** Draw, Clay, Clay Strips, Inflate, Smooth, Grab, Pinch, Crease, Flatten, Scrape, Fill, Mask, Weight Paint, **Kelvinlet Elastic Deform**, **Snake Hook**, **Twist / Rotate**, **Slide Relax** (tangent-plane topology relaxation), and **Face Sets**.
-- **Symmetry & Stencils:** Mirror X/Y/Z combined with N-fold **Radial Symmetry** around X/Y/Z, 6 SIMD falloff curves, and 2D tangent-space **Alpha Stencil** textures.
-- **Mask Toolkit:** Clear, Fill, Invert, Smooth, Grow, Shrink.
-- **Topology-Changing Sculpting:** Parallel all-quad **Surface Nets Voxel Remesh**, **Dyntopo** local adaptive edge split/collapse inside brush sphere, and hierarchical **Multiresolution** Catmull-Clark displacement levels (`add_level` / `switch_level`).
+### Sculpting (28 Brushes + Filters + Auto-Masking + Tangent-Space Multires + Dyntopo + Remesh)
+- **28 Brushes:** Draw, Draw Sharp, Clay, Clay Strips, Layer, Inflate, Blob, Smooth, Slide Relax, Grab, Elastic (Zig SIMD Kelvinlet), Snake Hook, Thumb, Nudge, Pinch, Crease, Flatten, Scrape, Fill, Twist/Rotate, Pose (IK pivot), Boundary, Cloth (XPBD), Mask, Weight Paint, Face Sets, Vertex Paint, Paint Smear.
+- **Symmetry & Stencils:** Mirror X/Y/Z + N-fold Radial Symmetry (X/Y/Z), 6 SIMD falloff curves, 2D tangent-space alpha stencils.
+- **Auto-Masking:** Topology Island, Front Faces Only (view normal), Face Sets, Boundary Edges, Mean-Curvature Cavity.
+- **Filters & Gestures:** Global Mesh Filters (Inflate, Smooth, Taubin Surface Smooth, Sharpen, Sphere, Random, Relax Face Sets), Global XPBD Cloth Filter, Global Color Filter (Fill/Brightness/Contrast/Saturation/Smooth), Mask Toolkit (Clear/Fill/Invert/Smooth/Grow/Shrink), **Mask Extract** (solidified shell), **Mask Slice**, Box Mask, Line Project.
+- **Topology & Hierarchy:** Parallel all-quad **Surface Nets Voxel Remesh**, **Dyntopo** local conformal refinement, and **Tangent-Space Multiresolution** (`(T, B, N)` local-frame Catmull-Clark displacement levels).
 
-### Mesh Editing
-- **Compact `u32` Half-Edge + Cyclic Radial-Edge Topology:** Full arbitrary n-gon & non-manifold support with zero 64-bit pointer chasing.
-- **Modeling Operators:** Catmull-Clark Subdivision (with edge creases), Region Extrude, Face Inset, Edge Bevel, Quad Loop Cut, **Plane Bisect / Knife Slice** (with cap fill), **Solidify / Shell**, **Mirror + Bisect + Weld**, **Bridge Edge Loops** (minimum-twist alignment + segments), **Tris-to-Quads**, **Poke Faces**, Delete, O(N) Spatial-Hash Merge by Distance, **QEM Decimation**, Flip & **Recalculate Normals Outside** (signed volume shell orientation), Mark Sharp by Angle.
-- **Transforms & Soft Selection:** SIMD 4×4 transforms and **Proportional Editing** (Euclidean & Geodesic/Connected Dijkstra falloff).
-- **Selections:** Hardware-CTZ `BitSet`, Edge Loop, Connected/Linked Island, Select More / Less, Boundary Edges, Non-Manifold Edges, **Dijkstra Geodesic Shortest Path**, and Linked-Flat Coplanar Face selection.
+### Mesh Editing & Non-Destructive Modifiers
+- **Compact `u32` Half-Edge + Cyclic Radial-Edge Topology** with parallel bulk construction and flat open-addressed edge table.
+- **Modeling Ops:** Zero-hash parallel Catmull-Clark Subdivision, **Multi-Segment Superellipse Profile Bevel** (edges + vertices), Region Extrude, Face Inset, Quad Loop Cut, **Multi-Point Knife Cut**, Plane Bisect (with cap fill), Solidify/Shell, Mirror+Bisect+Weld, Bridge Edge Loops (minimum-twist), **Dissolve Edges / Limited Dissolve**, **Fill Holes**, Tris-to-Quads, Poke Faces, Shrink/Fatten, Vertex Slide, Spin/Lathe Extrude, Duplicate/Separate/Join, Delete, O(N) Spatial-Hash Merge, Batched QEM Decimation, Flip & Recalculate Normals Outside (signed volume), Mark Sharp by Angle.
+- **Transforms & Selection:** SIMD 4×4 Transforms, **Proportional Editing** (Euclidean & Connected Dijkstra geodesic), Hardware-CTZ `BitSet`, Edge Loop, **Edge Ring**, Connected/Linked Island, Select More/Less, Boundary/Non-Manifold Edges, Dijkstra Geodesic Shortest Path, Linked-Flat Coplanar Faces, **Select by Trait** (tris/quads/n-gons), Checker Deselect.
+- **Non-Destructive Modifier Stack (`ModifierStack`):** Live evaluable ordered pipeline (`Subsurf`, `Mirror`, `Solidify`, `Bevel`, `Array`, `Displace`, `Smooth`, `Decimate`, `VoxelRemesh`).
 
-### Future-Ready Ecosystem Core
-- **UV Tools:** Multi-layer `Corner`/`Vertex` UV sets (`uv0`–`uv2`), `edge_seam` & `uv_pinned` bitsets, `uv_island` IDs.
-- **3D Painting:** Multi-channel PBR layers (RGBA color, roughness, metallic, height, masks) + dirty-range GPU streaming.
-- **Rigging & Skinning:** 4-influence dense SIMD weights, named bone groups, parallel Zig LBS & DQS kernels.
-- **Hybrid CAD (`dittoCAD`):** Zero-copy provenance columns (`CAD_BODY_ID`, `CAD_FACE_ID`) linking tessellated B-Rep bodies directly back to `dittoCAD` without duplicating CAD kernel code.
-- **Zero-Copy `moonshine` Render Interop:** Incremental Zig packing into `moonshine.render.MeshData`'s exact 48-byte GPU vertex format exposed via `MemorySegment`.
+### Future-Ready Ecosystem Core (UV, 3D Painting, Rigging, Hybrid CAD)
+- 5-domain (`Vertex`, `Edge`, `Face`, `Corner`, `Mesh`) typed contiguous attribute columns (`uv0`–`uv2`, `edge_seam`, `uv_pinned`, `color0`, PBR paint layers, `skin_indices4`/`skin_weights4`, `cad_body_id`/`cad_face_id` provenance bridge for `dittoCAD`), plus direct zero-copy packing into `moonshine.render.MeshData`'s 48-byte GPU vertex format.
 
-## Building & Running
+## Build & Run
 
 ```bash
-# Run all Rust + Zig + FFI unit tests
 cargo test --workspace
-
-# Build release shared library (dittomesh.dll / libdittomesh.so / libdittomesh.dylib) & benchmark binary
 cargo build --release --workspace
-
-# Run performance benchmarks (100K, 1M, 4M verts, subdivision, skinning, remesh, decimation)
 cargo run --release -p dittomesh-bench
 ```

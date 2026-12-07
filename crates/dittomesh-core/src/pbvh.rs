@@ -666,34 +666,22 @@ fn compute_morton_permutation(geom: &GeometryStore, aabb: Aabb) -> (Vec<u32>, Ve
         }
     });
 
-    let mut scratch = vec![(0u32, 0u32); n];
-    let mut counts = [0u32; 1024];
+    crate::ray_bvh::parallel_radix_sort_pairs(&mut pairs);
 
-    for shift in [0u32, 10u32, 20u32] {
-        counts.fill(0);
-        for &(code, _) in &pairs {
-            counts[((code >> shift) & 0x3FF) as usize] += 1;
-        }
-        let mut sum = 0u32;
-        for c in &mut counts {
-            let v = *c;
-            *c = sum;
-            sum += v;
-        }
-        for &(code, idx) in &pairs {
-            let bucket = ((code >> shift) & 0x3FF) as usize;
-            let dst = counts[bucket] as usize;
-            scratch[dst] = (code, idx);
-            counts[bucket] += 1;
-        }
-        std::mem::swap(&mut pairs, &mut scratch);
-    }
-
-    let mut new_to_old = Vec::with_capacity(n);
+    let mut new_to_old = vec![0u32; n];
     let mut old_to_new = vec![0u32; n];
-    for (new_i, &(_, old_i)) in pairs.iter().enumerate() {
-        new_to_old.push(old_i);
-        old_to_new[old_i as usize] = new_i as u32;
-    }
+    let nto_p = new_to_old.as_mut_ptr() as usize;
+    let otn_p = old_to_new.as_mut_ptr() as usize;
+    let pairs_ro = pairs.as_ptr() as usize;
+    parallel_for(n, 16384, |beg, end| unsafe {
+        let pp = pairs_ro as *const (u32, u32);
+        let nto = nto_p as *mut u32;
+        let otn = otn_p as *mut u32;
+        for new_i in beg..end {
+            let old_i = (*pp.add(new_i)).1;
+            *nto.add(new_i) = old_i;
+            *otn.add(old_i as usize) = new_i as u32;
+        }
+    });
     (new_to_old, old_to_new)
 }

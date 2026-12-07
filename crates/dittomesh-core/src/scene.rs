@@ -7,13 +7,18 @@ use crate::cad_bridge::{self, CadFaceRef};
 use crate::decimate;
 use crate::dirty::{DirtyRange, DirtyTracker};
 use crate::edit::{self, EditResult};
+use crate::edit_advanced;
 use crate::edit_ops;
 use crate::geometry::GeometryStore;
+use crate::modifiers::ModifierStack;
 use crate::multires::MultiresStack;
 use crate::pbvh::{Pbvh, RayHit};
+use crate::ray_bvh::RayBvh;
 use crate::remesh;
 use crate::sculpt::{BrushAlpha, BrushKind, BrushParams, DabResult, FalloffCurve, SculptStroke};
+use crate::sculpt_filters::{self, AutoMaskFlags, ClothForceKind, ColorFilterKind, MeshFilterKind};
 use crate::skin::SkinData;
+use crate::subdiv;
 use crate::topology::HalfEdgeMesh;
 use crate::undo::UndoStack;
 use crate::zig_ffi::{BoneMat3x4, DualQuat, MoonshineVertex48};
@@ -44,8 +49,10 @@ pub struct Mesh {
     pub topo: Option<HalfEdgeMesh>,
     pub attrs: AttributeStore,
     pub pbvh: Pbvh,
+    pub ray_bvh: RayBvh,
     pub stroke: SculptStroke,
     pub multires: MultiresStack,
+    pub modifiers: ModifierStack,
     pub skin: SkinData,
     pub dirty: DirtyTracker,
     pub undo: UndoStack,
@@ -90,8 +97,10 @@ impl Mesh {
             topo,
             attrs,
             pbvh: Pbvh::new(),
+            ray_bvh: RayBvh::new(),
             stroke: SculptStroke::default(),
             multires: MultiresStack::default(),
+            modifiers: ModifierStack::default(),
             skin: SkinData::default(),
             dirty,
             undo: UndoStack::default(),
@@ -183,11 +192,17 @@ impl Mesh {
         }
     }
 
-    // --- Raycasting ---
+    // --- Raycasting (AVX2 BVH4 + 8-wide TriPacket8) ---
+
+    pub fn ensure_ray_bvh(&mut self) {
+        if !self.ray_bvh.valid {
+            self.ray_bvh.build(&self.geom);
+        }
+    }
 
     pub fn raycast(&mut self, origin: [f32; 3], dir: [f32; 3], t_max: f32) -> Option<RayHit> {
-        self.ensure_pbvh(false);
-        self.pbvh.raycast(&self.geom, origin, dir, t_max)
+        self.ensure_ray_bvh();
+        self.ray_bvh.raycast(&self.geom, origin, dir, t_max)
     }
 
     // --- Sculpting ---
@@ -204,7 +219,7 @@ impl Mesh {
         params: BrushParams,
     ) -> DabResult {
         self.ensure_pbvh(true);
-        self.stroke.apply_dab(
+        let r = self.stroke.apply_dab(
             &mut self.geom,
             &mut self.attrs,
             &mut self.pbvh,
@@ -212,7 +227,11 @@ impl Mesh {
             center,
             normal_hint,
             params,
-        )
+        );
+        if r.modified_vertices > 0 {
+            self.ray_bvh.invalidate();
+        }
+        r
     }
 
     pub fn sculpt_stroke_to(
@@ -338,11 +357,10 @@ impl Mesh {
     // --- Mesh Editing ---
 
     pub fn subdivide_catmull_clark(&mut self, levels: u32) -> EditResult {
-        self.ensure_topology();
-        let topo = self.topo.as_mut().unwrap();
-        edit::subdivide_catmull_clark(
+        self.ray_bvh.invalidate();
+        subdiv::subdivide_catmull_clark_fast(
             &mut self.geom,
-            topo,
+            &mut self.topo,
             &mut self.attrs,
             &mut self.pbvh,
             &mut self.dirty,
@@ -637,6 +655,219 @@ impl Mesh {
     pub fn select_coplanar_faces(&mut self, seed_face: u32, max_angle_rad: f32) -> u32 {
         self.ensure_topology();
         edit_ops::select_coplanar_faces(&self.geom, self.topo.as_ref().unwrap(), &mut self.attrs, seed_face, max_angle_rad)
+    }
+
+    // --- Sculpt Filters, Auto-Masking, Cloth, Mask Extract/Slice & Gestures ---
+
+    pub fn compute_auto_mask(
+        &mut self,
+        flags: AutoMaskFlags,
+        seed_vert: Option<u32>,
+        view_dir: [f32; 3],
+        active_face_set: u32,
+    ) -> Option<Vec<f32>> {
+        sculpt_filters::compute_auto_mask(&mut self.geom, &self.attrs, flags, seed_vert, view_dir, active_face_set)
+    }
+
+    pub fn apply_mesh_filter(&mut self, kind: MeshFilterKind, strength: f32, iterations: u32) -> u32 {
+        self.ray_bvh.invalidate();
+        sculpt_filters::apply_mesh_filter(
+            &mut self.geom,
+            &self.attrs,
+            &mut self.pbvh,
+            &mut self.dirty,
+            Some(&mut self.undo),
+            kind,
+            strength,
+            iterations,
+        )
+    }
+
+    pub fn cloth_sim_step(
+        &mut self,
+        force_kind: ClothForceKind,
+        force_center: [f32; 3],
+        force_dir: [f32; 3],
+        radius: f32,
+        strength: f32,
+        substeps: u32,
+    ) -> u32 {
+        self.ray_bvh.invalidate();
+        sculpt_filters::cloth_sim_step(
+            &mut self.geom,
+            &self.attrs,
+            &mut self.pbvh,
+            &mut self.dirty,
+            Some(&mut self.undo),
+            force_kind,
+            force_center,
+            force_dir,
+            radius,
+            strength,
+            substeps,
+        )
+    }
+
+    pub fn apply_color_filter(&mut self, kind: ColorFilterKind, param: [f32; 4], strength: f32) -> u32 {
+        sculpt_filters::apply_color_filter(&mut self.geom, &mut self.attrs, &mut self.dirty, kind, param, strength)
+    }
+
+    pub fn mask_extract(&self, threshold: f32, thickness: f32) -> Option<Mesh> {
+        sculpt_filters::mask_extract(self, threshold, thickness)
+    }
+
+    pub fn mask_slice(&mut self, threshold: f32) -> EditResult {
+        self.ray_bvh.invalidate();
+        sculpt_filters::mask_slice(
+            &mut self.geom,
+            &mut self.topo,
+            &mut self.attrs,
+            &mut self.pbvh,
+            &mut self.dirty,
+            Some(&mut self.undo),
+            threshold,
+        )
+    }
+
+    pub fn box_mask(&mut self, min: [f32; 3], max: [f32; 3], value: f32) -> u32 {
+        sculpt_filters::box_mask(&self.geom, &mut self.attrs, &mut self.dirty, min, max, value)
+    }
+
+    pub fn line_project(&mut self, plane_origin: [f32; 3], plane_normal: [f32; 3]) -> u32 {
+        self.ray_bvh.invalidate();
+        sculpt_filters::line_project(
+            &mut self.geom,
+            &self.attrs,
+            &mut self.pbvh,
+            &mut self.dirty,
+            Some(&mut self.undo),
+            plane_origin,
+            plane_normal,
+        )
+    }
+
+    // --- Advanced Edit Ops & Non-Destructive Modifiers ---
+
+    pub fn bevel_edges_profile(&mut self, width: f32, segments: u32, profile: f32) -> EditResult {
+        self.ray_bvh.invalidate();
+        self.ensure_topology();
+        let topo = self.topo.as_mut().unwrap();
+        edit_advanced::bevel_edges_profile(
+            &mut self.geom, topo, &mut self.attrs, &mut self.pbvh, &mut self.dirty, Some(&mut self.undo),
+            width, segments, profile,
+        )
+    }
+
+    pub fn bevel_selected_vertices(&mut self, width: f32) -> EditResult {
+        self.ray_bvh.invalidate();
+        self.ensure_topology();
+        let topo = self.topo.as_mut().unwrap();
+        edit_advanced::bevel_selected_vertices(
+            &mut self.geom, topo, &mut self.attrs, &mut self.pbvh, &mut self.dirty, Some(&mut self.undo),
+            width,
+        )
+    }
+
+    pub fn dissolve_selected_edges(&mut self) -> EditResult {
+        self.ray_bvh.invalidate();
+        self.ensure_topology();
+        let topo = self.topo.as_mut().unwrap();
+        edit_advanced::dissolve_selected_edges(
+            &mut self.geom, topo, &mut self.attrs, &mut self.pbvh, &mut self.dirty, Some(&mut self.undo),
+        )
+    }
+
+    pub fn limited_dissolve(&mut self, max_angle_rad: f32) -> EditResult {
+        self.ray_bvh.invalidate();
+        self.ensure_topology();
+        let topo = self.topo.as_mut().unwrap();
+        edit_advanced::limited_dissolve(
+            &mut self.geom, topo, &mut self.attrs, &mut self.pbvh, &mut self.dirty, Some(&mut self.undo),
+            max_angle_rad,
+        )
+    }
+
+    pub fn fill_holes(&mut self, max_sides: u32) -> EditResult {
+        self.ray_bvh.invalidate();
+        self.ensure_topology();
+        let topo = self.topo.as_mut().unwrap();
+        edit_advanced::fill_holes(
+            &mut self.geom, topo, &mut self.attrs, &mut self.pbvh, &mut self.dirty, Some(&mut self.undo),
+            max_sides,
+        )
+    }
+
+    pub fn knife_cut_polyline(&mut self, points: &[[f32; 3]], view_dir: [f32; 3]) -> EditResult {
+        self.ray_bvh.invalidate();
+        self.ensure_topology();
+        let topo = self.topo.as_mut().unwrap();
+        edit_advanced::knife_cut_polyline(
+            &mut self.geom, topo, &mut self.attrs, &mut self.pbvh, &mut self.dirty, Some(&mut self.undo),
+            points, view_dir,
+        )
+    }
+
+    pub fn shrink_fatten(&mut self, distance: f32) -> u32 {
+        self.ray_bvh.invalidate();
+        edit_advanced::shrink_fatten(
+            &mut self.geom, self.topo.as_ref(), &self.attrs, &mut self.pbvh, &mut self.dirty, Some(&mut self.undo),
+            distance,
+        )
+    }
+
+    pub fn vertex_slide(&mut self, dir_hint: [f32; 3], factor: f32) -> u32 {
+        self.ray_bvh.invalidate();
+        edit_advanced::vertex_slide(
+            &mut self.geom, self.topo.as_ref(), &self.attrs, &mut self.pbvh, &mut self.dirty, Some(&mut self.undo),
+            dir_hint, factor,
+        )
+    }
+
+    pub fn spin_extrude(&mut self, center: [f32; 3], axis: [f32; 3], angle_rad: f32, steps: u32) -> EditResult {
+        self.ray_bvh.invalidate();
+        self.ensure_topology();
+        let topo = self.topo.as_mut().unwrap();
+        edit_advanced::spin_extrude(
+            &mut self.geom, topo, &mut self.attrs, &mut self.pbvh, &mut self.dirty, Some(&mut self.undo),
+            center, axis, angle_rad, steps,
+        )
+    }
+
+    pub fn duplicate_selected_faces(&mut self) -> EditResult {
+        self.ray_bvh.invalidate();
+        self.ensure_topology();
+        let topo = self.topo.as_mut().unwrap();
+        edit_advanced::duplicate_selected_faces(
+            &mut self.geom, topo, &mut self.attrs, &mut self.pbvh, &mut self.dirty, Some(&mut self.undo),
+        )
+    }
+
+    pub fn separate_selected_faces(&mut self) -> Option<Mesh> {
+        self.ray_bvh.invalidate();
+        edit_advanced::separate_selected_faces(self)
+    }
+
+    pub fn join_mesh(&mut self, other: &Mesh) -> EditResult {
+        self.ray_bvh.invalidate();
+        edit_advanced::join_mesh(self, other)
+    }
+
+    pub fn select_edge_ring(&mut self, start_edge: u32) -> u32 {
+        self.ensure_topology();
+        edit_advanced::select_edge_ring(self.topo.as_ref().unwrap(), &mut self.attrs, start_edge)
+    }
+
+    pub fn select_faces_by_sides(&mut self, min_sides: u32, max_sides: u32) -> u32 {
+        self.ensure_topology();
+        edit_advanced::select_faces_by_sides(self.topo.as_ref().unwrap(), &mut self.attrs, min_sides, max_sides)
+    }
+
+    pub fn checker_deselect_vertices(&mut self, nth: u32) -> u32 {
+        edit_advanced::checker_deselect_vertices(&mut self.attrs, nth)
+    }
+
+    pub fn evaluate_modifiers(&self) -> Mesh {
+        self.modifiers.evaluate(self)
     }
 
     // --- Undo / Redo ---

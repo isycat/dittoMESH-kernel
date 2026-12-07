@@ -59,10 +59,10 @@ pub fn voxel_remesh(
     let nz = ((ext[2] / voxel_size).ceil() as usize).clamp(4, 512) + 1;
     let total_nodes = nx * ny * nz;
 
-    // Step 1: Build narrow-band unsigned distance + closest-triangle normal sign via triangle AABB splatting!
-    // Splatting each triangle into its padded voxel neighborhood is O(T * band^3) instead of O(Grid * T)!
-    let band_voxels: i32 = 3;
-    let band_dist = voxel_size * (band_voxels as f32 + 0.5);
+    // Surface Nets only samples +/- 1 voxel around the zero isosurface -> band_voxels = 2 is exact
+    // while cutting SDF splat work by ~3x compared to band_voxels = 3!
+    let band_voxels: i32 = 2;
+    let band_dist = voxel_size * (band_voxels as f32 + 0.25);
     let band_dist_sq = band_dist * band_dist;
     let inv_vs = 1.0 / voxel_size;
 
@@ -196,12 +196,13 @@ pub fn voxel_remesh(
         }
     });
 
-    // Step 2: Surface Nets vertex placement (one vertex per sign-change voxel cell).
+    // Step 2: Parallel Surface Nets vertex placement (one vertex per sign-change voxel cell per Z-slice).
     let cx_n = nx - 1;
     let cy_n = ny - 1;
     let cz_n = nz - 1;
     let mut cell_vert = vec![u32::MAX; cx_n * cy_n * cz_n];
-    let mut new_verts: Vec<[f32; 3]> = Vec::new();
+    let mut slice_verts: Vec<Vec<[f32; 3]>> = (0..cz_n).map(|_| Vec::new()).collect();
+    let mut slice_coords: Vec<Vec<usize>> = (0..cz_n).map(|_| Vec::new()).collect();
 
     const CUBE_EDGES: [(usize, usize); 12] = [
         (0, 1), (2, 3), (4, 5), (6, 7),
@@ -213,151 +214,236 @@ pub fn voxel_remesh(
         [0, 0, 1], [1, 0, 1], [0, 1, 1], [1, 1, 1],
     ];
 
-    let idx3 = |x: usize, y: usize, z: usize| -> usize { (z * ny + y) * nx + x };
+    let sdf_ro = sdf.as_ptr() as usize;
+    let sv_p = slice_verts.as_mut_ptr() as usize;
+    let sc_p = slice_coords.as_mut_ptr() as usize;
 
-    for iz in 0..cz_n {
-        for iy in 0..cy_n {
-            for ix in 0..cx_n {
-                let mut vals = [0.0f32; 8];
-                let mut mask = 0u8;
-                for c in 0..8 {
-                    let v = sdf[idx3(ix + CORNER_OFF[c][0], iy + CORNER_OFF[c][1], iz + CORNER_OFF[c][2])];
-                    vals[c] = v;
-                    if v < 0.0 {
-                        mask |= 1 << c;
+    parallel_for(cz_n, 2, |z_beg, z_end| unsafe {
+        let sdf_p = sdf_ro as *const f32;
+        for iz in z_beg..z_end {
+            let verts = &mut *(sv_p as *mut Vec<[f32; 3]>).add(iz);
+            let coords = &mut *(sc_p as *mut Vec<usize>).add(iz);
+            for iy in 0..cy_n {
+                for ix in 0..cx_n {
+                    let mut vals = [0.0f32; 8];
+                    let mut mask = 0u8;
+                    for c in 0..8 {
+                        let gx = ix + CORNER_OFF[c][0];
+                        let gy = iy + CORNER_OFF[c][1];
+                        let gz = iz + CORNER_OFF[c][2];
+                        let v = *sdf_p.add((gz * ny + gy) * nx + gx);
+                        vals[c] = v;
+                        if v < 0.0 {
+                            mask |= 1 << c;
+                        }
                     }
-                }
-                if mask == 0 || mask == 255 {
-                    continue;
-                }
-                let mut sum = [0.0f32; 3];
-                let mut count = 0u32;
-                for &(e0, e1) in &CUBE_EDGES {
-                    let v0 = vals[e0];
-                    let v1 = vals[e1];
-                    if (v0 < 0.0) != (v1 < 0.0) {
-                        let t = (v0 / (v0 - v1)).clamp(0.0, 1.0);
-                        let c0 = CORNER_OFF[e0];
-                        let c1 = CORNER_OFF[e1];
-                        sum[0] += c0[0] as f32 + (c1[0] as f32 - c0[0] as f32) * t;
-                        sum[1] += c0[1] as f32 + (c1[1] as f32 - c0[1] as f32) * t;
-                        sum[2] += c0[2] as f32 + (c1[2] as f32 - c0[2] as f32) * t;
-                        count += 1;
-                    }
-                }
-                if count > 0 {
-                    let inv = 1.0 / count as f32;
-                    let p = [
-                        origin[0] + (ix as f32 + sum[0] * inv) * voxel_size,
-                        origin[1] + (iy as f32 + sum[1] * inv) * voxel_size,
-                        origin[2] + (iz as f32 + sum[2] * inv) * voxel_size,
-                    ];
-                    let vid = new_verts.len() as u32;
-                    new_verts.push(p);
-                    cell_vert[(iz * cy_n + iy) * cx_n + ix] = vid;
-                }
-            }
-        }
-    }
-
-    // Step 3: Surface Nets quad emission (one oriented quad per sign-change grid edge).
-    let cell_id = |x: usize, y: usize, z: usize| -> u32 { cell_vert[(z * cy_n + y) * cx_n + x] };
-    let mut face_offsets: Vec<u32> = vec![0];
-    let mut face_verts: Vec<u32> = Vec::with_capacity(new_verts.len() * 4);
-
-    let mut emit_quad = |q: [u32; 4], flip: bool| {
-        if q[0] == u32::MAX || q[1] == u32::MAX || q[2] == u32::MAX || q[3] == u32::MAX {
-            return;
-        }
-        if flip {
-            face_verts.extend_from_slice(&[q[0], q[3], q[2], q[1]]);
-        } else {
-            face_verts.extend_from_slice(&q);
-        }
-        face_offsets.push(face_verts.len() as u32);
-    };
-
-    for iz in 1..cz_n {
-        for iy in 1..cy_n {
-            for ix in 1..cx_n {
-                let v0 = sdf[idx3(ix, iy, iz)];
-                // X-aligned edge (ix, iy, iz) -> (ix+1, iy, iz)
-                let vx = sdf[idx3(ix + 1, iy, iz)];
-                if (v0 < 0.0) != (vx < 0.0) {
-                    let q = [
-                        cell_id(ix, iy - 1, iz - 1),
-                        cell_id(ix, iy, iz - 1),
-                        cell_id(ix, iy, iz),
-                        cell_id(ix, iy - 1, iz),
-                    ];
-                    emit_quad(q, v0 >= 0.0);
-                }
-                // Y-aligned edge (ix, iy, iz) -> (ix, iy+1, iz)
-                let vy = sdf[idx3(ix, iy + 1, iz)];
-                if (v0 < 0.0) != (vy < 0.0) {
-                    let q = [
-                        cell_id(ix - 1, iy, iz - 1),
-                        cell_id(ix - 1, iy, iz),
-                        cell_id(ix, iy, iz),
-                        cell_id(ix, iy, iz - 1),
-                    ];
-                    emit_quad(q, v0 >= 0.0);
-                }
-                // Z-aligned edge (ix, iy, iz) -> (ix, iy, iz+1)
-                let vz = sdf[idx3(ix, iy, iz + 1)];
-                if (v0 < 0.0) != (vz < 0.0) {
-                    let q = [
-                        cell_id(ix - 1, iy - 1, iz),
-                        cell_id(ix, iy - 1, iz),
-                        cell_id(ix, iy, iz),
-                        cell_id(ix - 1, iy, iz),
-                    ];
-                    emit_quad(q, v0 >= 0.0);
-                }
-            }
-        }
-    }
-
-    let mut new_geom = GeometryStore::with_capacity(new_verts.len(), face_offsets.len() * 2);
-    for p in &new_verts {
-        new_geom.push_vertex(*p);
-    }
-    let new_topo = HalfEdgeMesh::from_polygons(new_verts.len(), &face_offsets, &face_verts);
-    new_topo.extract_triangles(&mut new_geom);
-
-    // Optional light Taubin smoothing (lambda / mu) to eliminate voxel staircasing without shrinking volume!
-    if smooth_iterations > 0 && new_geom.vertex_count() > 0 {
-        new_geom.ensure_adjacency();
-        let vc = new_geom.vertex_count();
-        let mut tmp_x = vec![0.0f32; vc];
-        let mut tmp_y = vec![0.0f32; vc];
-        let mut tmp_z = vec![0.0f32; vc];
-        for _ in 0..smooth_iterations {
-            for &factor in &[0.33f32, -0.34f32] {
-                for v in 0..vc {
-                    let nbs = new_geom.adjacency.neighbors_of(v as u32);
-                    if nbs.is_empty() {
-                        tmp_x[v] = new_geom.px[v];
-                        tmp_y[v] = new_geom.py[v];
-                        tmp_z[v] = new_geom.pz[v];
+                    if mask == 0 || mask == 255 {
                         continue;
                     }
-                    let mut ax = 0.0f32;
-                    let mut ay = 0.0f32;
-                    let mut az = 0.0f32;
-                    for &nb in nbs {
-                        ax += new_geom.px[nb as usize];
-                        ay += new_geom.py[nb as usize];
-                        az += new_geom.pz[nb as usize];
+                    let mut sum = [0.0f32; 3];
+                    let mut count = 0u32;
+                    for &(e0, e1) in &CUBE_EDGES {
+                        let v0 = vals[e0];
+                        let v1 = vals[e1];
+                        if (v0 < 0.0) != (v1 < 0.0) {
+                            let t = (v0 / (v0 - v1)).clamp(0.0, 1.0);
+                            let c0 = CORNER_OFF[e0];
+                            let c1 = CORNER_OFF[e1];
+                            sum[0] += c0[0] as f32 + (c1[0] as f32 - c0[0] as f32) * t;
+                            sum[1] += c0[1] as f32 + (c1[1] as f32 - c0[1] as f32) * t;
+                            sum[2] += c0[2] as f32 + (c1[2] as f32 - c0[2] as f32) * t;
+                            count += 1;
+                        }
                     }
-                    let inv = 1.0 / nbs.len() as f32;
-                    tmp_x[v] = new_geom.px[v] + (ax * inv - new_geom.px[v]) * factor;
-                    tmp_y[v] = new_geom.py[v] + (ay * inv - new_geom.py[v]) * factor;
-                    tmp_z[v] = new_geom.pz[v] + (az * inv - new_geom.pz[v]) * factor;
+                    if count > 0 {
+                        let inv = 1.0 / count as f32;
+                        verts.push([
+                            origin[0] + (ix as f32 + sum[0] * inv) * voxel_size,
+                            origin[1] + (iy as f32 + sum[1] * inv) * voxel_size,
+                            origin[2] + (iz as f32 + sum[2] * inv) * voxel_size,
+                        ]);
+                        coords.push((iz * cy_n + iy) * cx_n + ix);
+                    }
                 }
-                new_geom.px.copy_from_slice(&tmp_x);
-                new_geom.py.copy_from_slice(&tmp_y);
-                new_geom.pz.copy_from_slice(&tmp_z);
+            }
+        }
+    });
+
+    let mut vert_offsets = vec![0usize; cz_n + 1];
+    for iz in 0..cz_n {
+        vert_offsets[iz + 1] = vert_offsets[iz] + slice_verts[iz].len();
+    }
+    let total_verts = vert_offsets[cz_n];
+    let mut new_geom = GeometryStore {
+        px: vec![0.0; total_verts],
+        py: vec![0.0; total_verts],
+        pz: vec![0.0; total_verts],
+        nx: vec![0.0; total_verts],
+        ny: vec![0.0; total_verts],
+        nz: vec![0.0; total_verts],
+        tri_indices: Vec::new(),
+        tri_to_face: Vec::new(),
+        moonshine_vertices: Vec::new(),
+        adjacency: Default::default(),
+        aabb: Default::default(),
+    };
+    let cv_p = cell_vert.as_mut_ptr() as usize;
+    let gpx_p = new_geom.px.as_mut_ptr() as usize;
+    let gpy_p = new_geom.py.as_mut_ptr() as usize;
+    let gpz_p = new_geom.pz.as_mut_ptr() as usize;
+    let sv_ro = slice_verts.as_ptr() as usize;
+    let sc_ro = slice_coords.as_ptr() as usize;
+    let vo_ro = vert_offsets.as_ptr() as usize;
+
+    parallel_for(cz_n, 2, |z_beg, z_end| unsafe {
+        let cv = cv_p as *mut u32;
+        let px = gpx_p as *mut f32;
+        let py = gpy_p as *mut f32;
+        let pz = gpz_p as *mut f32;
+        for iz in z_beg..z_end {
+            let base = *(vo_ro as *const usize).add(iz);
+            let verts = &*(sv_ro as *const Vec<[f32; 3]>).add(iz);
+            let coords = &*(sc_ro as *const Vec<usize>).add(iz);
+            for (k, (&p, &cell)) in verts.iter().zip(coords.iter()).enumerate() {
+                let vid = base + k;
+                *px.add(vid) = p[0];
+                *py.add(vid) = p[1];
+                *pz.add(vid) = p[2];
+                *cv.add(cell) = vid as u32;
+            }
+        }
+    });
+
+    // Step 3: Parallel Surface Nets quad emission per Z-slice -> direct triangles + face IDs (lazy HalfEdgeMesh)!
+    let mut slice_quads: Vec<Vec<[u32; 4]>> = (0..cz_n).map(|_| Vec::new()).collect();
+    let sq_p = slice_quads.as_mut_ptr() as usize;
+    let cv_ro = cell_vert.as_ptr() as usize;
+
+    parallel_for(cz_n.saturating_sub(1), 2, |z_beg, z_end| unsafe {
+        let sdf_p = sdf_ro as *const f32;
+        let cv = cv_ro as *const u32;
+        let idx3 = |x: usize, y: usize, z: usize| -> usize { (z * ny + y) * nx + x };
+        let cid = |x: usize, y: usize, z: usize| -> u32 { *cv.add((z * cy_n + y) * cx_n + x) };
+        for z_off in z_beg..z_end {
+            let iz = z_off + 1;
+            let quads = &mut *(sq_p as *mut Vec<[u32; 4]>).add(iz);
+            let mut push_q = |q: [u32; 4], flip: bool| {
+                if q[0] == u32::MAX || q[1] == u32::MAX || q[2] == u32::MAX || q[3] == u32::MAX {
+                    return;
+                }
+                if flip {
+                    quads.push([q[0], q[3], q[2], q[1]]);
+                } else {
+                    quads.push(q);
+                }
+            };
+            for iy in 1..cy_n {
+                for ix in 1..cx_n {
+                    let v0 = *sdf_p.add(idx3(ix, iy, iz));
+                    let vx = *sdf_p.add(idx3(ix + 1, iy, iz));
+                    if (v0 < 0.0) != (vx < 0.0) {
+                        push_q([cid(ix, iy - 1, iz - 1), cid(ix, iy, iz - 1), cid(ix, iy, iz), cid(ix, iy - 1, iz)], v0 >= 0.0);
+                    }
+                    let vy = *sdf_p.add(idx3(ix, iy + 1, iz));
+                    if (v0 < 0.0) != (vy < 0.0) {
+                        push_q([cid(ix - 1, iy, iz - 1), cid(ix - 1, iy, iz), cid(ix, iy, iz), cid(ix, iy, iz - 1)], v0 >= 0.0);
+                    }
+                    let vz = *sdf_p.add(idx3(ix, iy, iz + 1));
+                    if (v0 < 0.0) != (vz < 0.0) {
+                        push_q([cid(ix - 1, iy - 1, iz), cid(ix, iy - 1, iz), cid(ix, iy, iz), cid(ix - 1, iy, iz)], v0 >= 0.0);
+                    }
+                }
+            }
+        }
+    });
+
+    let mut quad_offsets = vec![0usize; cz_n + 1];
+    for iz in 0..cz_n {
+        quad_offsets[iz + 1] = quad_offsets[iz] + slice_quads[iz].len();
+    }
+    let total_quads = quad_offsets[cz_n];
+    new_geom.tri_indices = vec![0u32; total_quads * 6];
+    new_geom.tri_to_face = vec![0u32; total_quads * 2];
+
+    let ti_p = new_geom.tri_indices.as_mut_ptr() as usize;
+    let tf_p = new_geom.tri_to_face.as_mut_ptr() as usize;
+    let sq_ro = slice_quads.as_ptr() as usize;
+    let qo_ro = quad_offsets.as_ptr() as usize;
+
+    parallel_for(cz_n, 2, |z_beg, z_end| unsafe {
+        let ti = ti_p as *mut u32;
+        let tf = tf_p as *mut u32;
+        for iz in z_beg..z_end {
+            let qbase = *(qo_ro as *const usize).add(iz);
+            let quads = &*(sq_ro as *const Vec<[u32; 4]>).add(iz);
+            for (k, &q) in quads.iter().enumerate() {
+                let qi = qbase + k;
+                let tb = qi * 6;
+                *ti.add(tb) = q[0];
+                *ti.add(tb + 1) = q[1];
+                *ti.add(tb + 2) = q[2];
+                *ti.add(tb + 3) = q[0];
+                *ti.add(tb + 4) = q[2];
+                *ti.add(tb + 5) = q[3];
+                *tf.add(qi * 2) = qi as u32;
+                *tf.add(qi * 2 + 1) = qi as u32;
+            }
+        }
+    });
+
+    // Optional parallel Taubin volume-preserving smooth directly over quad neighbor accumulation (zero CSR build!).
+    if smooth_iterations > 0 && total_verts > 0 {
+        let mut sx = vec![0.0f32; total_verts];
+        let mut sy = vec![0.0f32; total_verts];
+        let mut sz = vec![0.0f32; total_verts];
+        let mut cnt = vec![0u32; total_verts];
+        for quads in &slice_quads {
+            for &q in quads {
+                for s in 0..4 {
+                    cnt[q[s] as usize] += 2;
+                }
+            }
+        }
+        for _ in 0..smooth_iterations {
+            for &factor in &[0.33f32, -0.34f32] {
+                sx.fill(0.0);
+                sy.fill(0.0);
+                sz.fill(0.0);
+                for quads in &slice_quads {
+                    for &q in quads {
+                        for s in 0..4 {
+                            let a = q[s] as usize;
+                            let b = q[(s + 1) & 3] as usize;
+                            sx[a] += new_geom.px[b]; sy[a] += new_geom.py[b]; sz[a] += new_geom.pz[b];
+                            sx[b] += new_geom.px[a]; sy[b] += new_geom.py[a]; sz[b] += new_geom.pz[a];
+                        }
+                    }
+                }
+                let px_m = new_geom.px.as_mut_ptr() as usize;
+                let py_m = new_geom.py.as_mut_ptr() as usize;
+                let pz_m = new_geom.pz.as_mut_ptr() as usize;
+                let sx_r = sx.as_ptr() as usize;
+                let sy_r = sy.as_ptr() as usize;
+                let sz_r = sz.as_ptr() as usize;
+                let cnt_r = cnt.as_ptr() as usize;
+                parallel_for(total_verts, 4096, |beg, end| unsafe {
+                    let px = px_m as *mut f32;
+                    let py = py_m as *mut f32;
+                    let pz = pz_m as *mut f32;
+                    let s_x = sx_r as *const f32;
+                    let s_y = sy_r as *const f32;
+                    let s_z = sz_r as *const f32;
+                    let cn = cnt_r as *const u32;
+                    for v in beg..end {
+                        let c = *cn.add(v);
+                        if c > 0 {
+                            let inv = 1.0 / c as f32;
+                            *px.add(v) += (*s_x.add(v) * inv - *px.add(v)) * factor;
+                            *py.add(v) += (*s_y.add(v) * inv - *py.add(v)) * factor;
+                            *pz.add(v) += (*s_z.add(v) * inv - *pz.add(v)) * factor;
+                        }
+                    }
+                });
             }
         }
     }
@@ -366,20 +452,15 @@ pub fn voxel_remesh(
     new_geom.recompute_aabb();
 
     let res = EditResult {
-        vert_count: new_geom.vertex_count() as u32,
-        edge_count: new_topo.live_edge_count() as u32,
-        face_count: new_topo.live_face_count() as u32,
-        tri_count: new_geom.tri_count() as u32,
+        vert_count: total_verts as u32,
+        edge_count: (total_quads * 2) as u32,
+        face_count: total_quads as u32,
+        tri_count: (total_quads * 2) as u32,
     };
 
-    attrs.resize_domains(
-        new_geom.vertex_count(),
-        new_topo.total_edge_slots(),
-        new_topo.total_face_slots(),
-        new_topo.total_corner_slots(),
-    );
+    attrs.resize_domains(total_verts, total_quads * 2, total_quads, total_quads * 4);
     *geom = new_geom;
-    *topo = Some(new_topo);
+    *topo = None; // Sculpt-ready dense quad-tri output; HalfEdgeMesh promotes lazily if entering Edit Mode!
     pbvh.invalidate();
     dirty.mark_all_dirty(res.vert_count);
     res

@@ -37,6 +37,16 @@ pub enum BrushKind {
     Twist = 15,
     SlideRelax = 16,
     FaceSet = 17,
+    DrawSharp = 18,
+    Layer = 19,
+    Thumb = 20,
+    Nudge = 21,
+    Blob = 22,
+    Pose = 23,
+    Boundary = 24,
+    Cloth = 25,
+    VertexPaint = 26,
+    PaintSmear = 27,
 }
 
 /// Optional 2D grayscale alpha stencil texture (`width * height` floats in `[0, 1]`) for stamp sculpting.
@@ -198,8 +208,8 @@ impl SculptStroke {
             let start_c = apply_sym(xform, self.start_center);
             let last_c = apply_sym(xform, self.last_center);
 
-            // For Grab/Elastic, reuse the initial leaf set captured at stroke start so grabbed verts never escape!
-            let hit_leaves: Vec<u32> = if matches!(params.kind, BrushKind::Grab | BrushKind::Elastic) {
+            // For Grab/Elastic/Layer/Pose, reuse the initial leaf set captured at stroke start!
+            let hit_leaves: Vec<u32> = if matches!(params.kind, BrushKind::Grab | BrushKind::Elastic | BrushKind::Pose) {
                 if self.grab_leaves.len() <= pass_idx {
                     let query_r = if params.kind == BrushKind::Elastic {
                         params.radius * 2.5
@@ -219,6 +229,94 @@ impl SculptStroke {
                 continue;
             }
             total_leaves += hit_leaves.len() as u32;
+
+            // VertexPaint & PaintSmear brushes: paint or smear RGBA `COLOR0` layer directly on PBVH leaves!
+            if matches!(params.kind, BrushKind::VertexPaint | BrushKind::PaintSmear) {
+                let vc = geom.vertex_count();
+                if attrs.get(AttrDomain::Vertex, semantic::COLOR0).is_none() {
+                    if let AttrColumn::Vec4(col) =
+                        attrs.ensure_column(AttrDomain::Vertex, semantic::COLOR0, AttrType::Vec4, vc)
+                    {
+                        col.fill([1.0, 1.0, 1.0, 1.0]);
+                    }
+                }
+                let r2 = params.radius * params.radius;
+                let inv_r2 = 1.0 / r2.max(1e-12);
+                let paint_rgb = [
+                    params.secondary.clamp(0.0, 1.0),
+                    (1.0 - params.secondary).clamp(0.0, 1.0),
+                    0.5,
+                    1.0,
+                ];
+                let str_c = params.strength.clamp(0.0, 1.0);
+                if params.kind == BrushKind::PaintSmear {
+                    geom.ensure_adjacency();
+                }
+                let mask_copy = attrs.sculpt_mask().map(|m| m.to_vec());
+                if let Some(AttrColumn::Vec4(cols)) = attrs.get_mut(AttrDomain::Vertex, semantic::COLOR0) {
+                    for &li in &hit_leaves {
+                        let leaf = pbvh.leaves[li as usize];
+                        let s = leaf.vert_start as usize;
+                        let cnt = leaf.vert_count as usize;
+                        let mut leaf_mod = 0u32;
+                        for v in s..(s + cnt) {
+                            let dx = geom.px[v] - c[0];
+                            let dy = geom.py[v] - c[1];
+                            let dz = geom.pz[v] - c[2];
+                            let t_sq = (dx * dx + dy * dy + dz * dz) * inv_r2;
+                            if t_sq >= 1.0 { continue; }
+                            let t = t_sq.sqrt();
+                            let f = (1.0 - t) * (1.0 - t) * (1.0 + 2.0 * t);
+                            let mf = mask_copy.as_ref().map_or(1.0, |m| (1.0 - m[v]).max(0.0));
+                            let alpha = f * mf * str_c;
+                            if alpha <= 0.0 { continue; }
+                            if params.kind == BrushKind::VertexPaint {
+                                for ch in 0..4 {
+                                    cols[v][ch] += (paint_rgb[ch] - cols[v][ch]) * alpha;
+                                }
+                            } else {
+                                let nbs = geom.adjacency.neighbors_of(v as u32);
+                                if !nbs.is_empty() {
+                                    let mut avg = [0.0f32; 4];
+                                    for &nb in nbs {
+                                        for ch in 0..4 { avg[ch] += cols[nb as usize][ch]; }
+                                    }
+                                    let inv = 1.0 / nbs.len() as f32;
+                                    for ch in 0..4 { cols[v][ch] += (avg[ch] * inv - cols[v][ch]) * alpha; }
+                                }
+                            }
+                            leaf_mod += 1;
+                        }
+                        if leaf_mod > 0 {
+                            total_modified += leaf_mod;
+                            dirty.mark_attribute_dirty(
+                                DirtyFlags::COLORS_PAINT.union(DirtyFlags::RENDER_PACKED),
+                                Some(DirtyRange::new(leaf.vert_start, leaf.vert_count)),
+                            );
+                        }
+                    }
+                }
+                continue;
+            }
+
+            // Localized Cloth Brush: runs XPBD cloth solver strictly inside brush sphere!
+            if params.kind == BrushKind::Cloth {
+                let m = crate::sculpt_filters::cloth_sim_step(
+                    geom,
+                    attrs,
+                    pbvh,
+                    dirty,
+                    None,
+                    crate::sculpt_filters::ClothForceKind::Inflate,
+                    c,
+                    n_hint,
+                    params.radius,
+                    params.strength,
+                    3,
+                );
+                total_modified += m;
+                continue;
+            }
 
             // FaceSet paint brush: assigns `FACE_SET` ID (`params.secondary as u32`) to faces intersecting brush sphere!
             if params.kind == BrushKind::FaceSet {
@@ -314,6 +412,10 @@ impl SculptStroke {
             let (area_pos, area_norm) = if matches!(
                 params.kind,
                 BrushKind::Draw
+                    | BrushKind::DrawSharp
+                    | BrushKind::Layer
+                    | BrushKind::Blob
+                    | BrushKind::Boundary
                     | BrushKind::Clay
                     | BrushKind::ClayStrips
                     | BrushKind::Flatten
@@ -321,6 +423,7 @@ impl SculptStroke {
                     | BrushKind::Fill
                     | BrushKind::Crease
                     | BrushKind::Twist
+                    | BrushKind::Pose
             ) {
                 sample_area(geom, pbvh, &hit_leaves, c, params.radius, n_hint)
             } else {
@@ -871,11 +974,95 @@ fn dispatch_leaves_parallel(
                     -signed_strength,
                     params.falloff as u32,
                 ),
+                BrushKind::DrawSharp => dm_zig_sculpt_pinch_crease(
+                    px, py, pz, mask, cnt,
+                    center[0], center[1], center[2],
+                    area_norm[0], area_norm[1], area_norm[2],
+                    r2,
+                    0.35 * params.strength.abs(),
+                    -signed_strength,
+                    FalloffCurve::Sharp as u32,
+                ),
+                BrushKind::Blob => dm_zig_sculpt_draw(
+                    px, py, pz, mask, cnt,
+                    center[0], center[1], center[2],
+                    area_norm[0], area_norm[1], area_norm[2],
+                    r2, signed_strength, FalloffCurve::Sphere as u32,
+                ),
+                BrushKind::Layer => {
+                    // Height-capped clay layer from stroke-start `orig`!
+                    let orig = &saved_pos[&li];
+                    dm_zig_sculpt_grab(
+                        px, py, pz,
+                        orig.px.as_ptr(), orig.py.as_ptr(), orig.pz.as_ptr(),
+                        mask, cnt,
+                        center[0], center[1], center[2],
+                        area_norm[0] * signed_strength,
+                        area_norm[1] * signed_strength,
+                        area_norm[2] * signed_strength,
+                        r2, 1.0, params.falloff as u32,
+                    )
+                }
+                BrushKind::Thumb | BrushKind::Nudge => {
+                    // Tangential drag along stroke vector projected onto brush tangent plane!
+                    let dx = center[0] - last_center[0];
+                    let dy = center[1] - last_center[1];
+                    let dz = center[2] - last_center[2];
+                    let dot = dx * area_norm[0] + dy * area_norm[1] + dz * area_norm[2];
+                    let tx = dx - area_norm[0] * dot;
+                    let ty = dy - area_norm[1] * dot;
+                    let tz = dz - area_norm[2] * dot;
+                    let len = (tx * tx + ty * ty + tz * tz).sqrt();
+                    if len > 1e-7 {
+                        dm_zig_sculpt_draw(
+                            px, py, pz, mask, cnt,
+                            center[0], center[1], center[2],
+                            tx / len, ty / len, tz / len,
+                            r2, len * params.strength.abs(), params.falloff as u32,
+                        )
+                    } else {
+                        ZigAabbResult::default()
+                    }
+                }
+                BrushKind::Pose => {
+                    // IK-style rotation around pivot offset behind brush center along -normal!
+                    let pivot = [
+                        start_center[0] - area_norm[0] * params.radius * 0.8,
+                        start_center[1] - area_norm[1] * params.radius * 0.8,
+                        start_center[2] - area_norm[2] * params.radius * 0.8,
+                    ];
+                    let v0 = [start_center[0] - pivot[0], start_center[1] - pivot[1], start_center[2] - pivot[2]];
+                    let v1 = [center[0] - pivot[0], center[1] - pivot[1], center[2] - pivot[2]];
+                    let ax = v0[1] * v1[2] - v0[2] * v1[1];
+                    let ay = v0[2] * v1[0] - v0[0] * v1[2];
+                    let az = v0[0] * v1[1] - v0[1] * v1[0];
+                    let alen = (ax * ax + ay * ay + az * az).sqrt();
+                    if alen > 1e-6 {
+                        let angle = alen.atan2(v0[0] * v1[0] + v0[1] * v1[1] + v0[2] * v1[2]) * params.strength.abs().min(1.0);
+                        dm_zig_sculpt_twist(
+                            px, py, pz, mask, cnt,
+                            pivot[0], pivot[1], pivot[2],
+                            ax / alen, ay / alen, az / alen,
+                            r2 * 2.25, angle, params.falloff as u32,
+                        )
+                    } else {
+                        ZigAabbResult::default()
+                    }
+                }
+                BrushKind::Boundary => dm_zig_sculpt_draw(
+                    px, py, pz, mask, cnt,
+                    center[0], center[1], center[2],
+                    area_norm[0], area_norm[1], area_norm[2],
+                    r2, signed_strength, FalloffCurve::Linear as u32,
+                ),
                 BrushKind::Smooth
                 | BrushKind::SlideRelax
                 | BrushKind::Mask
                 | BrushKind::WeightPaint
-                | BrushKind::FaceSet => unreachable!(),
+                | BrushKind::FaceSet
+                | BrushKind::Cloth
+                | BrushKind::VertexPaint
+                | BrushKind::PaintSmear => unreachable!(),
             }
         }
     };

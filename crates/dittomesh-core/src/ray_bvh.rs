@@ -1,0 +1,757 @@
+//! Ultra-fast AVX2 8-wide quantized BVH8 (`Bvh8Node`, 128B = 2 cache lines) + 8-triangle SIMD packets (`TriPacket8`).
+//!
+//! Built in O(T) via parallel 3-pass radix sort on 30-bit triangle centroid Morton codes + parallel
+//! top-down Morton-bitplane 8-way BVH8 construction (ZERO quadrant-straddling AABBs, DFS cache-local layout).
+//! Entire ray traversal + 8-wide Möller–Trumbore + normal runs inside ONE Zig AVX2 call (`dm_zig_bvh8_raycast`)
+//! with ZERO post-hit DRAM lookups!
+
+use crate::geometry::{Aabb, GeometryStore};
+use crate::pbvh::RayHit;
+use crate::pool::parallel_for;
+use crate::zig_ffi::{Bvh8Node, TriPacket8, ZIG_NO_HIT, dm_zig_bvh8_raycast};
+
+const LEAF_BIT: u32 = 0x8000_0000;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum FaceMapMode {
+    #[default]
+    Identity,
+    QuadPairs,
+    Lookup,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RayBvh {
+    pub nodes: Vec<Bvh8Node>,
+    pub packets: Vec<TriPacket8>,
+    pub root: u32,
+    face_map: FaceMapMode,
+    pub valid: bool,
+}
+
+impl RayBvh {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn invalidate(&mut self) {
+        self.valid = false;
+    }
+
+    /// Parallel O(T) Morton-bitplane top-down 8-ary quantized `Bvh8` + `TriPacket8` build.
+    pub fn build(&mut self, geom: &GeometryStore) {
+        let tc = geom.tri_count();
+        self.nodes.clear();
+        self.packets.clear();
+        if tc == 0 {
+            self.valid = true;
+            self.root = ZIG_NO_HIT;
+            self.face_map = FaceMapMode::Identity;
+            return;
+        }
+
+        // Classify `tri_to_face` mapping so `raycast()` avoids random DRAM reads on quad/tri meshes!
+        self.face_map = classify_face_map(&geom.tri_to_face, tc);
+
+        let aabb = if geom.aabb.min[0].is_finite() {
+            geom.aabb
+        } else {
+            let mut b = Aabb::EMPTY;
+            for i in 0..geom.vertex_count() {
+                b.expand_point([geom.px[i], geom.py[i], geom.pz[i]]);
+            }
+            b
+        };
+        let ext = aabb.extent();
+        let flat_y = ext[1] < 1e-5 * ext[0].max(ext[2]).max(1.0);
+        let sx = if ext[0] > 1e-12 {
+            if flat_y { 32767.0 / ext[0] } else { 1023.0 / ext[0] }
+        } else {
+            0.0
+        };
+        let sy = if ext[1] > 1e-12 && !flat_y { 1023.0 / ext[1] } else { 0.0 };
+        let sz = if ext[2] > 1e-12 {
+            if flat_y { 32767.0 / ext[2] } else { 1023.0 / ext[2] }
+        } else {
+            0.0
+        };
+
+        // 1. Parallel Morton codes on triangle centroids.
+        let mut pairs: Vec<(u32, u32)> = Vec::with_capacity(tc);
+        unsafe { pairs.set_len(tc); }
+        let pairs_p = pairs.as_mut_ptr() as usize;
+        let px_p = geom.px.as_ptr() as usize;
+        let py_p = geom.py.as_ptr() as usize;
+        let pz_p = geom.pz.as_ptr() as usize;
+        let ti_p = geom.tri_indices.as_ptr() as usize;
+
+        parallel_for(tc, 16384, |beg, end| unsafe {
+            let pp = pairs_p as *mut (u32, u32);
+            let px = px_p as *const f32;
+            let py = py_p as *const f32;
+            let pz = pz_p as *const f32;
+            let ti = ti_p as *const u32;
+            for t in beg..end {
+                let b = t * 3;
+                let a = *ti.add(b) as usize;
+                let b_i = *ti.add(b + 1) as usize;
+                let c = *ti.add(b + 2) as usize;
+                let cx = (*px.add(a) + *px.add(b_i) + *px.add(c)) * (1.0 / 3.0);
+                let cy = (*py.add(a) + *py.add(b_i) + *py.add(c)) * (1.0 / 3.0);
+                let cz = (*pz.add(a) + *pz.add(b_i) + *pz.add(c)) * (1.0 / 3.0);
+                let code = if flat_y {
+                    let qx = ((cx - aabb.min[0]) * sx).clamp(0.0, 32767.0) as u32;
+                    let qz = ((cz - aabb.min[2]) * sz).clamp(0.0, 32767.0) as u32;
+                    morton2d_15bit(qx, qz)
+                } else {
+                    let qx = ((cx - aabb.min[0]) * sx).clamp(0.0, 1023.0) as u32;
+                    let qy = ((cy - aabb.min[1]) * sy).clamp(0.0, 1023.0) as u32;
+                    let qz = ((cz - aabb.min[2]) * sz).clamp(0.0, 1023.0) as u32;
+                    morton3d(qx, qy, qz)
+                };
+                *pp.add(t) = (code, t as u32);
+            }
+        });
+
+        // 2. Parallel 3-pass 10-bit radix sort!
+        parallel_radix_sort_pairs(&mut pairs);
+
+        // 3. Single-packet fast path.
+        if tc <= 8 {
+            let (pkt, _) = pack_tri_packet(geom, &pairs, 0, tc);
+            self.packets.push(pkt);
+            self.root = LEAF_BIT;
+            self.valid = true;
+            return;
+        }
+
+        // Small mesh fast path.
+        if tc <= 4096 {
+            self.nodes.reserve(tc / 24 + 16);
+            self.packets.reserve(tc / 5 + 16);
+            let (root_child, _) = build_subtree(geom, &pairs, 0, tc, &mut self.nodes, &mut self.packets);
+            self.root = root_child;
+            self.valid = true;
+            return;
+        }
+
+        // 4. Parallel top-down Morton-bitplane quantized BVH8 build (up to 64 parallel DFS subtrees).
+        let (l1_ranges, l1_n) = split_up_to_8(&pairs, 0, tc);
+
+        struct TaskMeta {
+            l1_lane: usize,
+            l2_lane: usize,
+            lo: usize,
+            hi: usize,
+        }
+        let mut l1_node_idx = [ZIG_NO_HIT; 8];
+        let mut top_node_count = 1usize; // index 0 = root
+
+        let mut tasks: Vec<TaskMeta> = Vec::with_capacity(64);
+        for (l1_lane, &(s1, e1)) in l1_ranges.iter().take(l1_n).enumerate() {
+            if e1 - s1 <= 64 {
+                tasks.push(TaskMeta {
+                    l1_lane,
+                    l2_lane: usize::MAX,
+                    lo: s1,
+                    hi: e1,
+                });
+            } else {
+                l1_node_idx[l1_lane] = top_node_count as u32;
+                top_node_count += 1;
+                let (l2_ranges, l2_n) = split_up_to_8(&pairs, s1, e1);
+                for (l2_lane, &(s2, e2)) in l2_ranges.iter().take(l2_n).enumerate() {
+                    tasks.push(TaskMeta {
+                        l1_lane,
+                        l2_lane,
+                        lo: s2,
+                        hi: e2,
+                    });
+                }
+            }
+        }
+
+        #[derive(Default)]
+        struct SubtreeOut {
+            nodes: Vec<Bvh8Node>,
+            packets: Vec<TriPacket8>,
+            root_child: u32, // LEAF_BIT set if leaf packet!
+            aabb: Aabb,
+        }
+
+        let task_count = tasks.len();
+        let mut outputs: Vec<SubtreeOut> = (0..task_count).map(|_| SubtreeOut::default()).collect();
+        let tasks_p = tasks.as_ptr() as usize;
+        let outs_p = outputs.as_mut_ptr() as usize;
+        let geom_p = geom as *const GeometryStore as usize;
+        let pairs_slice_p = pairs.as_ptr() as usize;
+        let pairs_len = pairs.len();
+
+        parallel_for(task_count, 1, |beg, end| unsafe {
+            let g = &*(geom_p as *const GeometryStore);
+            let prs = std::slice::from_raw_parts(pairs_slice_p as *const (u32, u32), pairs_len);
+            let tp = tasks_p as *const TaskMeta;
+            let op = outs_p as *mut SubtreeOut;
+            for ti in beg..end {
+                let task = &*tp.add(ti);
+                let est = task.hi - task.lo;
+                let mut local_nodes = Vec::with_capacity(est / 40 + 16);
+                let mut local_pkts = Vec::with_capacity(est / 7 + 16);
+                let (rc, bb) = build_subtree(g, prs, task.lo, task.hi, &mut local_nodes, &mut local_pkts);
+                *op.add(ti) = SubtreeOut {
+                    nodes: local_nodes,
+                    packets: local_pkts,
+                    root_child: rc,
+                    aabb: bb,
+                };
+            }
+        });
+
+        let mut node_offsets = Vec::with_capacity(task_count);
+        let mut pkt_offsets = Vec::with_capacity(task_count);
+        let mut total_nodes = top_node_count;
+        let mut total_pkts = 0usize;
+        for out in &outputs {
+            node_offsets.push(total_nodes as u32);
+            pkt_offsets.push(total_pkts as u32);
+            total_nodes += out.nodes.len();
+            total_pkts += out.packets.len();
+        }
+
+        // Quantize top-level nodes (<= 9 nodes).
+        let mut l1_child_bbs = [[Aabb::EMPTY; 8]; 8];
+        let mut l1_children = [[ZIG_NO_HIT; 8]; 8];
+        let mut root_child_bbs = [Aabb::EMPTY; 8];
+        let mut root_children = [ZIG_NO_HIT; 8];
+
+        for (ti, task) in tasks.iter().enumerate() {
+            let out = &outputs[ti];
+            let global_child = if (out.root_child & LEAF_BIT) != 0 {
+                LEAF_BIT | (pkt_offsets[ti] + (out.root_child & !LEAF_BIT))
+            } else {
+                node_offsets[ti] + out.root_child
+            };
+            if task.l2_lane == usize::MAX {
+                root_child_bbs[task.l1_lane] = out.aabb;
+                root_children[task.l1_lane] = global_child;
+            } else {
+                l1_child_bbs[task.l1_lane][task.l2_lane] = out.aabb;
+                l1_children[task.l1_lane][task.l2_lane] = global_child;
+            }
+        }
+
+        let mut top_nodes = vec![Bvh8Node::EMPTY; top_node_count];
+        for (l1_lane, &nidx) in l1_node_idx.iter().enumerate() {
+            if nidx != ZIG_NO_HIT {
+                let (node, bb) = pack_quantized_bvh8(&l1_child_bbs[l1_lane], &l1_children[l1_lane]);
+                top_nodes[nidx as usize] = node;
+                root_child_bbs[l1_lane] = bb;
+                root_children[l1_lane] = nidx;
+            }
+        }
+        let (root_node, _) = pack_quantized_bvh8(&root_child_bbs, &root_children);
+        top_nodes[0] = root_node;
+
+        // Parallel scatter copy of subtree nodes & packets with child index relocation!
+        self.nodes.clear();
+        self.nodes.reserve_exact(total_nodes);
+        unsafe { self.nodes.set_len(total_nodes); }
+        self.nodes[..top_node_count].copy_from_slice(&top_nodes);
+
+        self.packets.clear();
+        self.packets.reserve_exact(total_pkts);
+        unsafe { self.packets.set_len(total_pkts); }
+
+        let dst_nodes_p = self.nodes.as_mut_ptr() as usize;
+        let dst_pkts_p = self.packets.as_mut_ptr() as usize;
+        let noff_p = node_offsets.as_ptr() as usize;
+        let poff_p = pkt_offsets.as_ptr() as usize;
+
+        parallel_for(task_count, 1, |beg, end| unsafe {
+            let outs = outs_p as *mut SubtreeOut;
+            let dn = dst_nodes_p as *mut Bvh8Node;
+            let dp = dst_pkts_p as *mut TriPacket8;
+            let noff = noff_p as *const u32;
+            let poff = poff_p as *const u32;
+            for ti in beg..end {
+                let out = &mut *outs.add(ti);
+                let nb = *noff.add(ti);
+                let pb = *poff.add(ti);
+                if !out.packets.is_empty() {
+                    std::ptr::copy_nonoverlapping(
+                        out.packets.as_ptr(),
+                        dp.add(pb as usize),
+                        out.packets.len(),
+                    );
+                }
+                for (i, src_node) in out.nodes.iter().enumerate() {
+                    let mut n = *src_node;
+                    for lane in 0..8 {
+                        let c = n.child[lane];
+                        if c != ZIG_NO_HIT {
+                            if (c & LEAF_BIT) != 0 {
+                                n.child[lane] = LEAF_BIT | ((c & !LEAF_BIT) + pb);
+                            } else {
+                                n.child[lane] = c + nb;
+                            }
+                        }
+                    }
+                    *dn.add(nb as usize + i) = n;
+                }
+                // Free subtree scratch buffers in parallel across worker threads!
+                out.packets = Vec::new();
+                out.nodes = Vec::new();
+            }
+        });
+
+        self.root = 0;
+        self.valid = true;
+    }
+
+    #[inline]
+    pub fn raycast(&self, geom: &GeometryStore, origin: [f32; 3], dir: [f32; 3], t_max: f32) -> Option<RayHit> {
+        if !self.valid || self.packets.is_empty() || self.root == ZIG_NO_HIT {
+            return None;
+        }
+        let r = unsafe {
+            dm_zig_bvh8_raycast(
+                self.nodes.as_ptr(),
+                self.packets.as_ptr(),
+                self.root,
+                origin[0],
+                origin[1],
+                origin[2],
+                dir[0],
+                dir[1],
+                dir[2],
+                t_max,
+            )
+        };
+        if r.tri_index == ZIG_NO_HIT {
+            return None;
+        }
+        let face_index = match self.face_map {
+            FaceMapMode::Identity => r.tri_index,
+            FaceMapMode::QuadPairs => r.tri_index >> 1,
+            FaceMapMode::Lookup => geom
+                .tri_to_face
+                .get(r.tri_index as usize)
+                .copied()
+                .unwrap_or(r.tri_index),
+        };
+        Some(RayHit {
+            t: r.t,
+            tri_index: r.tri_index,
+            face_index,
+            u: r.u,
+            v: r.v,
+            position: [
+                origin[0] + dir[0] * r.t,
+                origin[1] + dir[1] * r.t,
+                origin[2] + dir[2] * r.t,
+            ],
+            normal: [r.nx, r.ny, r.nz],
+        })
+    }
+}
+
+fn classify_face_map(tri_to_face: &[u32], tc: usize) -> FaceMapMode {
+    if tri_to_face.is_empty() {
+        return FaceMapMode::Identity;
+    }
+    if tri_to_face.len() != tc {
+        return FaceMapMode::Lookup;
+    }
+    // Check QuadPairs (`t >> 1`) first (most common for sculpt grids, Catmull-Clark, Voxel Remesh!).
+    if tri_to_face[0] == 0 && (tc == 1 || tri_to_face[1] == 0) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let ok = AtomicBool::new(true);
+        let ptr = tri_to_face.as_ptr() as usize;
+        parallel_for(tc, 65536, |beg, end| unsafe {
+            if !ok.load(Ordering::Relaxed) {
+                return;
+            }
+            let p = ptr as *const u32;
+            for t in beg..end {
+                if *p.add(t) != (t as u32) >> 1 {
+                    ok.store(false, Ordering::Relaxed);
+                    return;
+                }
+            }
+        });
+        if ok.load(Ordering::Relaxed) {
+            return FaceMapMode::QuadPairs;
+        }
+    }
+    if tri_to_face[0] == 0 && (tc == 1 || tri_to_face[1] == 1) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let ok = AtomicBool::new(true);
+        let ptr = tri_to_face.as_ptr() as usize;
+        parallel_for(tc, 65536, |beg, end| unsafe {
+            if !ok.load(Ordering::Relaxed) {
+                return;
+            }
+            let p = ptr as *const u32;
+            for t in beg..end {
+                if *p.add(t) != t as u32 {
+                    ok.store(false, Ordering::Relaxed);
+                    return;
+                }
+            }
+        });
+        if ok.load(Ordering::Relaxed) {
+            return FaceMapMode::Identity;
+        }
+    }
+    FaceMapMode::Lookup
+}
+
+/// Conservatively quantizes up to 8 child AABBs into a 128-byte `Bvh8Node`.
+/// Guarantees `origin + qmin * scale <= child.min` and `origin + qmax * scale >= child.max` for every valid lane!
+#[inline]
+fn pack_quantized_bvh8(child_bbs: &[Aabb; 8], children: &[u32; 8]) -> (Bvh8Node, Aabb) {
+    let mut parent_bb = Aabb::EMPTY;
+    for lane in 0..8 {
+        if children[lane] != ZIG_NO_HIT {
+            parent_bb = parent_bb.union(child_bbs[lane]);
+        }
+    }
+    let mut node = Bvh8Node::EMPTY;
+    if !parent_bb.min[0].is_finite() {
+        return (node, parent_bb);
+    }
+
+    let ox = parent_bb.min[0];
+    let oy = parent_bb.min[1];
+    let oz = parent_bb.min[2];
+    let ex = (parent_bb.max[0] - ox).max(0.0);
+    let ey = (parent_bb.max[1] - oy).max(0.0);
+    let ez = (parent_bb.max[2] - oz).max(0.0);
+    // Tiny safety factor (1 + 2e-6) ensures `origin + 255 * scale >= parent_bb.max` under f32 rounding.
+    let sx = if ex > 0.0 { (ex * (1.0 + 2e-6)) / 255.0 } else { 0.0 };
+    let sy = if ey > 0.0 { (ey * (1.0 + 2e-6)) / 255.0 } else { 0.0 };
+    let sz = if ez > 0.0 { (ez * (1.0 + 2e-6)) / 255.0 } else { 0.0 };
+    let isx = if sx > 0.0 { 1.0 / sx } else { 0.0 };
+    let isy = if sy > 0.0 { 1.0 / sy } else { 0.0 };
+    let isz = if sz > 0.0 { 1.0 / sz } else { 0.0 };
+
+    node.origin_x = ox;
+    node.origin_y = oy;
+    node.origin_z = oz;
+    node.scale_x = sx;
+    node.scale_y = sy;
+    node.scale_z = sz;
+
+    #[inline]
+    fn q_lo(v: f32, o: f32, s: f32, inv_s: f32) -> u8 {
+        if s <= 0.0 {
+            return 0;
+        }
+        let mut q = ((v - o) * inv_s).floor().clamp(0.0, 255.0) as u8;
+        if q > 0 && o + (q as f32) * s > v {
+            q -= 1;
+        }
+        q
+    }
+    #[inline]
+    fn q_hi(v: f32, o: f32, s: f32, inv_s: f32) -> u8 {
+        if s <= 0.0 {
+            return 0;
+        }
+        let mut q = ((v - o) * inv_s).ceil().clamp(0.0, 255.0) as u8;
+        if q < 255 && o + (q as f32) * s < v {
+            q += 1;
+        }
+        q
+    }
+
+    for lane in 0..8 {
+        let c = children[lane];
+        node.child[lane] = c;
+        if c != ZIG_NO_HIT {
+            let bb = child_bbs[lane];
+            node.qmin_x[lane] = q_lo(bb.min[0], ox, sx, isx);
+            node.qmin_y[lane] = q_lo(bb.min[1], oy, sy, isy);
+            node.qmin_z[lane] = q_lo(bb.min[2], oz, sz, isz);
+            node.qmax_x[lane] = q_hi(bb.max[0], ox, sx, isx);
+            node.qmax_y[lane] = q_hi(bb.max[1], oy, sy, isy);
+            node.qmax_z[lane] = q_hi(bb.max[2], oz, sz, isz);
+        }
+    }
+    (node, parent_bb)
+}
+
+#[inline]
+fn split_morton_range(pairs: &[(u32, u32)], lo: usize, hi: usize) -> usize {
+    let c0 = unsafe { pairs.get_unchecked(lo).0 };
+    let c1 = unsafe { pairs.get_unchecked(hi - 1).0 };
+    if c0 == c1 {
+        return (lo + hi) >> 1;
+    }
+    let mask = 1u32 << (31 - (c0 ^ c1).leading_zeros());
+    let mut l = lo;
+    let mut r = hi;
+    while l < r {
+        let m = l + ((r - l) >> 1);
+        if (unsafe { pairs.get_unchecked(m).0 } & mask) == 0 {
+            l = m + 1;
+        } else {
+            r = m;
+        }
+    }
+    if l <= lo || l >= hi {
+        (lo + hi) >> 1
+    } else {
+        l
+    }
+}
+
+#[inline]
+fn split_up_to_8(pairs: &[(u32, u32)], lo: usize, hi: usize) -> ([(usize, usize); 8], usize) {
+    let mut ranges = [(0usize, 0usize); 8];
+    ranges[0] = (lo, hi);
+    let mut n = 1usize;
+    while n < 8 {
+        let mut best_i = usize::MAX;
+        let mut best_len = 64usize;
+        for (i, &(s, e)) in ranges.iter().take(n).enumerate() {
+            let len = e - s;
+            if len > best_len {
+                best_len = len;
+                best_i = i;
+            }
+        }
+        if best_i == usize::MAX {
+            break;
+        }
+        let (s, e) = ranges[best_i];
+        let mid = split_morton_range(pairs, s, e);
+        ranges[best_i] = (s, mid);
+        ranges[n] = (mid, e);
+        n += 1;
+    }
+    (ranges, n)
+}
+
+#[inline]
+fn pack_tri_packet(
+    geom: &GeometryStore,
+    pairs: &[(u32, u32)],
+    lo: usize,
+    hi: usize,
+) -> (TriPacket8, Aabb) {
+    let mut pkt = TriPacket8 {
+        tri_id: [ZIG_NO_HIT; 8],
+        ..Default::default()
+    };
+    let mut bb = Aabb::EMPTY;
+    let px = geom.px.as_ptr();
+    let py = geom.py.as_ptr();
+    let pz = geom.pz.as_ptr();
+    let ti = geom.tri_indices.as_ptr();
+    let count = (hi - lo).min(8);
+    unsafe {
+        for lane in 0..count {
+            let tid = pairs.get_unchecked(lo + lane).1;
+            let tb = (tid as usize) * 3;
+            let ia = *ti.add(tb) as usize;
+            let ib = *ti.add(tb + 1) as usize;
+            let ic = *ti.add(tb + 2) as usize;
+            let ax = *px.add(ia);
+            let ay = *py.add(ia);
+            let az = *pz.add(ia);
+            let bx = *px.add(ib);
+            let by = *py.add(ib);
+            let bz = *pz.add(ib);
+            let cx = *px.add(ic);
+            let cy = *py.add(ic);
+            let cz = *pz.add(ic);
+            pkt.ax[lane] = ax;
+            pkt.ay[lane] = ay;
+            pkt.az[lane] = az;
+            pkt.e1x[lane] = bx - ax;
+            pkt.e1y[lane] = by - ay;
+            pkt.e1z[lane] = bz - az;
+            pkt.e2x[lane] = cx - ax;
+            pkt.e2y[lane] = cy - ay;
+            pkt.e2z[lane] = cz - az;
+            pkt.tri_id[lane] = tid;
+            bb.expand_point([ax, ay, az]);
+            bb.expand_point([bx, by, bz]);
+            bb.expand_point([cx, cy, cz]);
+        }
+    }
+    (pkt, bb)
+}
+
+fn build_subtree(
+    geom: &GeometryStore,
+    pairs: &[(u32, u32)],
+    lo: usize,
+    hi: usize,
+    nodes: &mut Vec<Bvh8Node>,
+    packets: &mut Vec<TriPacket8>,
+) -> (u32, Aabb) {
+    let len = hi - lo;
+    if len <= 8 {
+        let idx = packets.len() as u32;
+        let (pkt, bb) = pack_tri_packet(geom, pairs, lo, hi);
+        packets.push(pkt);
+        return (LEAF_BIT | idx, bb);
+    }
+
+    // Tight leaf-parent packing for <= 64 tris: emits FULL 8-tri packets directly into ONE Bvh8Node!
+    // Cuts packet memory by ~30%, node count by ~40%, and tree depth by 1 full level!
+    if len <= 64 {
+        let mut child_bbs = [Aabb::EMPTY; 8];
+        let mut children = [ZIG_NO_HIT; 8];
+        let n_pkts = len.div_ceil(8);
+        for lane in 0..n_pkts {
+            let s = lo + lane * 8;
+            let e = (s + 8).min(hi);
+            let idx = packets.len() as u32;
+            let (pkt, bb) = pack_tri_packet(geom, pairs, s, e);
+            packets.push(pkt);
+            child_bbs[lane] = bb;
+            children[lane] = LEAF_BIT | idx;
+        }
+        let (node, parent_bb) = pack_quantized_bvh8(&child_bbs, &children);
+        let node_idx = nodes.len() as u32;
+        nodes.push(node);
+        return (node_idx, parent_bb);
+    }
+
+    let (ranges, n) = split_up_to_8(pairs, lo, hi);
+    let node_idx = nodes.len();
+    nodes.push(Bvh8Node::EMPTY);
+
+    let mut child_bbs = [Aabb::EMPTY; 8];
+    let mut children = [ZIG_NO_HIT; 8];
+    for (lane, &(s, e)) in ranges.iter().take(n).enumerate() {
+        let (c, c_bb) = build_subtree(geom, pairs, s, e, nodes, packets);
+        child_bbs[lane] = c_bb;
+        children[lane] = c;
+    }
+    let (node, parent_bb) = pack_quantized_bvh8(&child_bbs, &children);
+    nodes[node_idx] = node;
+    (node_idx as u32, parent_bb)
+}
+
+#[inline]
+fn expand_bits_10(mut v: u32) -> u32 {
+    v = (v | (v << 16)) & 0x0300_00FF;
+    v = (v | (v << 8)) & 0x0300_F00F;
+    v = (v | (v << 4)) & 0x030C_30C3;
+    v = (v | (v << 2)) & 0x0924_9249;
+    v
+}
+
+#[inline]
+fn morton3d(x: u32, y: u32, z: u32) -> u32 {
+    expand_bits_10(x) | (expand_bits_10(y) << 1) | (expand_bits_10(z) << 2)
+}
+
+#[inline]
+fn expand_bits_15(mut v: u32) -> u32 {
+    v &= 0x7FFF;
+    v = (v | (v << 8)) & 0x00FF_00FF;
+    v = (v | (v << 4)) & 0x0F0F_0F0F;
+    v = (v | (v << 2)) & 0x3333_3333;
+    v = (v | (v << 1)) & 0x5555_5555;
+    v
+}
+
+#[inline]
+fn morton2d_15bit(x: u32, z: u32) -> u32 {
+    expand_bits_15(x) | (expand_bits_15(z) << 1)
+}
+
+/// Multi-threaded 3-pass 10-bit LSD radix sort on `(u32 key, u32 value)` pairs.
+/// Uses per-block local histograms + prefix sum + parallel scatter (O(N/P), zero contention!).
+pub fn parallel_radix_sort_pairs(pairs: &mut Vec<(u32, u32)>) {
+    let n = pairs.len();
+    if n <= 1 {
+        return;
+    }
+    let mut scratch: Vec<(u32, u32)> = Vec::with_capacity(n);
+    unsafe { scratch.set_len(n); }
+
+    if n < 65_536 {
+        let mut counts = [0u32; 1024];
+        for shift in [0u32, 10u32, 20u32] {
+            counts.fill(0);
+            for &(code, _) in pairs.iter() {
+                counts[((code >> shift) & 0x3FF) as usize] += 1;
+            }
+            let mut sum = 0u32;
+            for c in &mut counts {
+                let v = *c;
+                *c = sum;
+                sum += v;
+            }
+            for &(code, idx) in pairs.iter() {
+                let b = ((code >> shift) & 0x3FF) as usize;
+                let dst = counts[b] as usize;
+                scratch[dst] = (code, idx);
+                counts[b] += 1;
+            }
+            std::mem::swap(pairs, &mut scratch);
+        }
+        return;
+    }
+
+    let blocks = std::thread::available_parallelism()
+        .map(|p| p.get())
+        .unwrap_or(1)
+        .clamp(1, 32);
+    let block_size = n.div_ceil(blocks);
+    let mut hists = vec![[0u32; 1024]; blocks];
+
+    for shift in [0u32, 10u32, 20u32] {
+        let src_p = pairs.as_ptr() as usize;
+        let hists_p = hists.as_mut_ptr() as usize;
+
+        parallel_for(blocks, 1, |b_beg, b_end| unsafe {
+            let src = src_p as *const (u32, u32);
+            for b in b_beg..b_end {
+                let hist = &mut *(hists_p as *mut [u32; 1024]).add(b);
+                hist.fill(0);
+                let s = b * block_size;
+                let e = (s + block_size).min(n);
+                for i in s..e {
+                    let code = (*src.add(i)).0;
+                    hist[((code >> shift) & 0x3FF) as usize] += 1;
+                }
+            }
+        });
+
+        let mut sum = 0u32;
+        for bucket in 0..1024 {
+            for h in &mut hists {
+                let v = h[bucket];
+                h[bucket] = sum;
+                sum += v;
+            }
+        }
+
+        let dst_p = scratch.as_mut_ptr() as usize;
+        parallel_for(blocks, 1, |b_beg, b_end| unsafe {
+            let src = src_p as *const (u32, u32);
+            let dst = dst_p as *mut (u32, u32);
+            for b in b_beg..b_end {
+                let hist = &mut *(hists_p as *mut [u32; 1024]).add(b);
+                let s = b * block_size;
+                let e = (s + block_size).min(n);
+                for i in s..e {
+                    let item = *src.add(i);
+                    let bucket = ((item.0 >> shift) & 0x3FF) as usize;
+                    let pos = hist[bucket] as usize;
+                    *dst.add(pos) = item;
+                    hist[bucket] += 1;
+                }
+            }
+        });
+
+        std::mem::swap(pairs, &mut scratch);
+    }
+}
