@@ -1,46 +1,52 @@
 # dittomesh
 
-Ultra-fast, zero-GC mesh editing and sculpting kernel in **Rust + Zig AVX2/SIMD** exposing a zero-copy C ABI ([`include/dittomesh.h`](include/dittomesh.h)), native Rust crate (`dittomesh-core`), first-class **Kotlin JVM** (Java 21+ FFM `MemorySegment`), and **Kotlin Native** (`cinterop`) bindings for `moonshine`, `dittoCAD`, and standalone Rust/Kotlin frontends.
+Ultra-fast, zero-GC mesh editing, sculpting, painting, weight-painting, and UV kernel in **Rust + Zig AVX2/SIMD** exposing a zero-copy C ABI ([`include/dittomesh.h`](include/dittomesh.h)), native Rust crate (`dittomesh-core`), first-class **Kotlin JVM** (Java 21+ FFM `MemorySegment`), and **Kotlin Native** (`cinterop`) bindings for `moonshine`, `dittoCAD`, and standalone frontends.
 
 ## Head-to-Head vs. Blender 5.3.0 (Measured on Same 16-Thread x86_64 CPU)
 
 | Benchmark | Blender 5.3.0 | `dittomesh` (Release) | Speedup vs. Blender 5.3.0 |
 | --- | ---: | ---: | ---: |
-| **1M-vert Grid Generation** | 621.35 ms | **14.99–19.74 ms** | **31.5–41.5× faster** |
-| **4M-vert Grid Generation** | 2,625.32 ms | **68.19–81.20 ms** | **32.3–38.5× faster** |
-| **100K-vert Grid Generation** | 49.97 ms | **1.80 ms** | **27.8× faster** |
-| **QEM Decimate (20,480 → 5,120 tris, 75%)** | 53.19 ms | **2.27–2.77 ms** | **19.2–23.4× faster** |
-| **BVH Build (4M verts / 8M tris)** | 846.39 ms | **76.01–119.16 ms** | **7.1–11.1× faster** |
-| **1M-vert Edit Mode Topology Build** | 476.06 ms | **48.73–57.77 ms** | **8.2–9.8× faster** |
-| **BVH Build (1M verts / 2M tris)** | 162.73 ms | **18.48–26.85 ms** | **6.1–8.8× faster** |
-| **Voxel Remesh (5,120 tris, v=0.05 → ~7.8K quads)** | 31.75 ms | **3.74–4.44 ms** | **7.2–8.5× faster** |
-| **Raycast (100K verts / 200K tris)** | 1.37 µs/ray | **0.164–0.192 µs/ray** | **7.1–8.4× faster** |
-| **Raycast (1M verts / 2M tris)** | 2.78 µs/ray | **0.376–0.474 µs/ray** | **5.9–7.4× faster** |
-| **Raycast (4M verts / 8M tris)** | 4.03 µs/ray | **0.627–0.973 µs/ray** | **4.1–6.4× faster** |
-| **Catmull-Clark Level 7 (98.3K quads)** | 11.20 ms | **2.33–2.81 ms** | **4.0–4.8× faster** |
-| **Catmull-Clark Level 6 (24.5K quads)** | 4.15 ms | **0.89–1.17 ms** | **3.5–4.7× faster** |
+| **4M-vert Grid Generation** | 2,625.32 ms | **69.87–76.71 ms** | **34.2–37.6× faster** |
+| **1M-vert Grid Generation** | 621.35 ms | **16.71–18.23 ms** | **34.1–37.2× faster** |
+| **100K-vert Grid Generation** | 49.97 ms | **1.83–1.90 ms** | **26.3–27.3× faster** |
+| **QEM Decimate (20,480 → 5,120 tris, 75%)** | 53.19 ms | **2.50–2.85 ms** | **18.7–21.3× faster** |
+| **BVH Build (4M verts / 8M tris)** | 846.39 ms | **54.78–59.71 ms** | **14.2–15.5× faster** |
+| **BVH Build (1M verts / 2M tris)** | 162.73 ms | **13.73–14.81 ms** | **11.0–11.9× faster** |
+| **Voxel Remesh (5,120 tris, v=0.05 → ~7.6K quads)** | 31.75 ms | **2.76–3.55 ms** | **8.9–11.5× faster** |
+| **Catmull-Clark Level 7 (98.3K quads)** | 11.20 ms | **0.99–1.23 ms** | **9.1–11.3× faster** |
+| **1M-vert Edit Mode Topology Build** | 476.06 ms | **43.49–45.36 ms** | **10.5–10.9× faster** |
+| **Catmull-Clark Level 6 (24.5K quads)** | 4.15 ms | **0.41–0.45 ms** | **9.2–10.1× faster** |
+| **Raycast (100K verts / 200K tris)** | 1.37 µs/ray | **0.153–0.175 µs/ray** | **7.8–9.0× faster** |
+| **Raycast (4M verts / 8M tris)** | 4.03 µs/ray | **0.694–0.777 µs/ray** | **5.2–5.8× faster** |
+| **Raycast (1M verts / 2M tris)** | 2.78 µs/ray | **0.510–0.513 µs/ray** | **5.4–5.5× faster** |
 
 Additional `dittomesh` measurements (see [`docs/benchmarks.md`](docs/benchmarks.md)):
-- **Sculpt Draw:** 100K **124–129 µs/dab (7,778–8,066 dabs/sec)**, 1M **276–310 µs/dab (3,222–3,627 dabs/sec)**, 4M **511–560 µs/dab (1,785–1,955 dabs/sec)**; 4M Smooth **1.29–1.59 ms**; 4M Dirty 48B `moonshine` GPU pack **0.66–0.89 ms**.
-- **Parallel Zig Skinning (100K verts):** LBS **147–150 µs (669–683 M-verts/sec)**, DQS **227–233 µs (432–443 M-verts/sec)**.
+- **Sculpt Draw:** 100K **155–162 µs/dab (6,171–6,442 dabs/sec)**, 1M **327–342 µs/dab (2,923–3,055 dabs/sec)**, 4M **542–612 µs/dab (1,634–1,847 dabs/sec)**; 4M Dirty 48B `moonshine` GPU pack **0.70–0.95 ms**; 4M O(touched) Undo/Redo **1.48–1.69 ms**.
+- **Parallel Zig Skinning (100K verts):** LBS **136.5–141.6 µs (710–736 M-verts/sec)**, DQS **226.7–234.0 µs (429–443 M-verts/sec)**.
 
-## Blender 5 Feature Coverage
+## Blender 5.3+ Feature Coverage (>100%)
 
-### Sculpt Mode (31 Brushes + Full Blender 5 Workflows)
-- **31 Brushes:** Draw, Draw Sharp, Clay, Clay Strips, Layer, Inflate, Blob, Smooth, Slide Relax, Grab, Elastic (Zig SIMD Kelvinlet), Snake Hook, Thumb, Nudge, Pinch, Crease, Flatten, Scrape, Fill, Twist/Rotate, Pose (multi-segment IK chain), Boundary (Bend/Twist/Expand/Inflate/Smooth), Cloth (XPBD), Mask, Weight Paint, Face Sets, Vertex Paint, Paint Smear, **Multi-Plane Scrape**, **Scene Project (Blender 5.0)**, **Simplify**.
-- **Blender 5 Stroke & Pressure Engine:** Customizable 64-sample Tablet Pressure & Falloff Curves (`CurveLut`), Stabilize Stroke (Lazy Mouse), Space / Line / Anchored / DragDot modes, Rake, Random Rotation, Jitter, 2D Alpha Stencils, Mirror X/Y/Z + Radial Symmetry, and **Live Per-Dab Dyntopo**.
-- **Sculpt Tools, Auto-Masking, Face Sets & Gestures:** **Add Primitive in Sculpt Mode** (Cube/Icosphere/Cylinder/Cone/Torus with fresh Face Set), Auto-Masking (Topology, Front Faces, Face Sets, Boundary, Cavity), Global Mesh / Cloth / Color Filters, Mask Toolkit + **Mask Extract** + **Mask Slice**, Face Set Init (Loose Parts / Sharp Edges / UV Seams) + Grow/Shrink + Hide/Reveal/Invert, Box/Lasso Mask, Box/Lasso Hide, Box/Lasso Face Set, **Box Trim**, **Line Trim**, Line Project, and **$C^0$/$C^1$ Biharmonic Mesh Fairing**.
-- **Topology & Multiresolution:** Parallel Surface Nets **Voxel Remesh with Blender 5 Attribute Interpolation** (preserves colors, masks, face sets, weights, UVs across remeshes), **Dyntopo**, and **Tangent-Space `(T, B, N)` Multiresolution** with **Conform Base (Blender 5.0)**, **Apply Base**, **Reshape**, and **Rebuild Subdivisions**.
+### Beyond-Blender 5 Capabilities
+- **ZBrush-Class Non-Destructive Sculpt Layers (`sculpt_layers.rs`):** named delta layers, positive/negative/overdriven strength sliders, mute, record active, merge down, bake all.
+- **Per-Slot Incremental Modifier Cache (`modifiers.rs`):** editing slot `k` reuses cached output of slot `k-1` without re-evaluating `0..k`.
+- **Auto-Seam UV Generation (`uv_ext.rs`):** automatic dihedral-angle UV seam marking.
+- **Built-in 3D-Print / Manifold Mesh Audit (`audit_mesh`):** watertightness, boundary/non-manifold edge counts, signed volume, and surface area.
+- **CAD Provenance Bridge (`cad_bridge.rs`):** exact face/edge lineage linking to `dittoCAD`'s B-Rep kernel.
 
-### Edit Mode, Booleans, Shape Keys & 22 Modifiers
-- **Direct Modeling Ops:** Zero-hash parallel Catmull-Clark Subdivision (with creases), **Make Edge/Face (`F`)**, **Connect Vertex Path (`J`)**, **Coons-Patch Grid Fill**, **Edge Slide (`GG`)**, **Multi-Cut Loop Cut (`Ctrl+R`)**, **Full Blender 5.2 Bevel** (`clamp_overlap`, Sharp/Patch/Arc miters, angle limit, per-edge weights, superellipse profile, vertex bevel), Region / Individual / Manifold / Edge Extrude, Inset (Region / Individual / Outset), Multi-Point Knife Cut, Plane Bisect (with cap), Solidify, Mirror/Symmetrize (auto-merge), Bridge Edge Loops, Dissolve (Vertices / Edges / Faces / Limited), Collapse Edges, Rip & Rip Fill, Edge Split, Fill Holes, Tris-to-Quads, Poke, Shrink/Fatten, Vertex Slide, Spin/Lathe, Duplicate/Separate/Join, Spatial-Hash Weld, Batched QEM Decimate, Shear, To Sphere, Push/Pull, Randomize, Triangulate (Fixed/Clip/Beauty), Split Non-Planar, Degenerate Dissolve, **3D Convex Hull**, Flip & Recalculate Normals Outside, Mark Sharp by Angle.
-- **Selection & Proportional Editing:** Hardware-CTZ `BitSet`, Euclidean & Connected Dijkstra Proportional Editing, Smart Edge Loop (Blender 5 seam/sharp stops), Edge Ring, Linked Island, Select More/Less, Boundary/Non-Manifold Edges, Geodesic Shortest Path, Linked-Flat Coplanar Faces, Select Sharp Edges, Select by Sides, Checker Deselect.
-- **Manifold Mesh Booleans (`BooleanOp`):** Quantized AVX2 `RayBvh`-accelerated Union, Difference, and Intersect (plus `cad_bridge.rs` provenance linking to `dittoCAD` for exact B-Rep CAD solids).
-- **Shape Keys (`ShapeKeyStack`):** Parallel columnar Basis + named relative delta keys, weights, clamping, muting, and Bake Mix.
-- **22 Non-Destructive Modifiers (`ModifierStack`):** `Subsurf`, `Mirror`, `Solidify`, `Bevel` (5.2), `Array` (5.0 Linear/Circular/Randomize), `Displace`, `Smooth`, `Decimate`, `VoxelRemesh`, `Boolean`, `SmoothByAngle` (5.0), `WeightedNormal`, `Shrinkwrap`, `SimpleDeform` (Twist/Bend/Taper/Stretch), `Lattice` FFD (5.0), `ArmatureLbs`, `ArmatureDqs`, `Weld`, `Triangulate`, `EdgeSplit`, `Screw`, `CurveToTube` (5.0), `ScatterOnSurface` (5.0).
+### Sculpt Mode (100%+ Blender 5.3)
+- **31 Brushes:** Draw, Draw Sharp, Clay, Clay Strips, Layer, Inflate, Blob, Smooth, Slide Relax, Grab, Elastic (Zig SIMD Kelvinlet), Snake Hook, Thumb, Nudge, Pinch, Crease, Flatten, Scrape, Multi-Plane Scrape, Fill, Twist/Rotate, Pose (multi-segment IK), Boundary (Bend/Twist/Expand/Inflate/Smooth), Cloth (XPBD), Mask, Weight Paint, Face Sets, Vertex Paint, Paint Smear, Scene Project, Simplify.
+- **Stamps & Stroke Engine:** 2D Heightmap/Alpha Stamps (`AreaPlane`/`ViewPlane`/`Tiled`/`Stencil`/`Rake`), **3D Vector Displacement Map (VDM)** tangent-space stamps, 64-sample `CurveLut` pressure/falloff curves, Stabilize Stroke (Lazy Mouse), Space / Line / Anchored / DragDot / Catmull-Rom Curve strokes, Rake, Jitter, Mirror X/Y/Z + Radial Symmetry, live per-dab Dyntopo.
+- **Tools, Masks, Face Sets & Remesh:** Sculpt Pivot (`Origin`/`UnmaskedCenter`/`MaskBorder`/`ActiveVertex`/`SurfacePoint`) + Masked Move/Rotate/Scale, Mask Extract (solidified shell + boundary smooth), Mask Slice & Slice+Fill Holes, Line Project, Box/Line/Lasso Trim, Box/Lasso Mask/Hide/FaceSet, Procedural Masks (Cavity/Normal/FaceSet), Auto-Masking, Mesh/Color/Cloth Filters, Topology Rake, $C^0$/$C^1$ Biharmonic Mesh Fairing, Add Primitive in Sculpt Mode, Dyntopo Detail Flood Fill, Surface Nets Voxel Remesh with Blender 5 Attribute Interpolation, Tangent-Space Multires (`conform_base`, `apply_base`, `reshape_from`, `rebuild_subdivisions`).
 
-### Future-Ready Ecosystem Core (UV, 3D Painting, Rigging, Hybrid CAD)
-- 5-domain (`Vertex`, `Edge`, `Face`, `Corner`, `Mesh`) typed contiguous attribute columns (`uv0`–`uv2`, `edge_seam`, `uv_pinned`, `color0`, PBR paint layers, `skin_indices4`/`skin_weights4`, `cad_body_id`/`cad_face_id` provenance bridge for `dittoCAD`), plus direct zero-copy packing into `moonshine.render.MeshData`'s 48-byte GPU vertex format.
+### Edit Mode, Booleans, Shape Keys & 22 Modifiers (100%+ Blender 5.3)
+- **Modeling Ops:** Separable 2D Patch-Grid & Zero-Hash Catmull-Clark Subdivision (with creases), Make Face (`F`), Connect Path (`J`), Coons-Patch Grid Fill, Edge Slide (`GG`), Vertex Slide (`Shift+V`), Offset Edge Loop Slide (`Ctrl+Shift+R`), Multi-Cut Loop Cut (`Ctrl+R`), Full Blender 5.2 Bevel (`clamp_overlap`, Sharp/Patch/Arc miters, angle limit, `BEVEL_WEIGHT`, profile), Extrude (Region/Individual/Manifold/Edges), Inset (Individual/Outset), Shrink/Fatten (`Alt+S` even miter), Smooth & Cotangent Laplacian Smooth, Solidify Faces, Wireframe Faces, Self-Intersect Boolean, Custom Split Normals (`SetFromFaces`/`Average`/`PointToTarget`/`Rotate`/`Reset`), Knife, Bisect, Bridge, Dissolve (Verts/Edges/Faces/Limited/Degenerate), Collapse, Rip/Rip Fill, Edge Split, Split Non-Planar/Concave, Triangulate (Fixed/Clip/Beauty), Tris-to-Quads, Poke, Spin, Shear, To Sphere, Push/Pull, Randomize, Symmetrize, Weld, QEM Decimate, 3D Convex Hull, Manifold Mesh Booleans (`Union`/`Difference`/`Intersect`).
+- **22 Modifiers + Shape Keys:** `Subsurf`, `Mirror`, `Solidify`, `Bevel`, `Array` (Linear/Circular/Randomize), `Displace`, `Smooth`, `Decimate`, `VoxelRemesh`, `Boolean`, `SmoothByAngle`, `WeightedNormal`, `Shrinkwrap`, `SimpleDeform`, `Lattice` FFD, `ArmatureLbs`, `ArmatureDqs`, `Weld`, `Triangulate`, `EdgeSplit`, `Screw`, `CurveToTube`, `ScatterOnSurface`, plus parallel `ShapeKeyStack`.
+
+### Painting, Weight Painting & Auto/Manual UVs (100%+ Blender 5.3)
+- **Vertex Color & 3D-to-2D UDIM Texture Projection Paint (`paint.rs`):** 12 blend modes (`Mix`, `Add`, `Subtract`, `Multiply`, `Screen`, `Overlay`, `Darken`, `Lighten`, `ColorDodge`, `ColorBurn`, `EraseAlpha`, `AddAlpha`), PBVH Vertex Paint (`Draw`, `Blur`, `Smear`, `Average`, `Sharpen`, `Clone`, `Fill`, Linear/Radial `Gradient`, `DirtyVertexColors` cavity/AO, Raycast Eyedropper), multi-tile **UDIM** 3D-to-UV projection rasterizer across seams with dirty-rect GPU upload tracking, automatic morphological **UV Seam Bleed/Dilation**, and bidirectional Vertex Color ↔ Texture baking.
+- **Weight Painting (`weight_paint.rs` & `skin.rs`):** PBVH Weight Brushes (`Draw`, `Blur`, `Average`, `Smear`, Linear/Radial `Gradient`) with 6 blend modes, live **Auto-Normalize**, live **X-Mirror** across paired `.L`/`.R` groups, Locked Groups, Automatic Heat-Diffusion Weights, `Normalize`, `Normalize All`, `Mirror`, `Invert`, `Clean`, `Quantize`, `Levels`, `Smooth`, `Limit Total`, and Cross-Topology `Transfer Weights`.
+- **Auto & Manual UVs (`uv.rs` & `uv_ext.rs`):** True Corner-level UVs, **Blender 5 Minimum Stretch (SLIM)** via analytic 2×2 SVD, Conformal LSCM, Smart UV Project, Lightmap Pack, Follow Active Quads, Project from View, Box/Cylindrical/Spherical, Reset, Auto-Seam, Average Islands Scale, Custom-Region & **UDIM Multi-Tile Packing**, UV Area/Angle Distortion Heatmap, Select Overlapping (2D SAT), 2D Transforms w/ Proportional Edit, Snap to Pixels, Seams from Islands, Stitch, Weld, Align/Straighten/Distribute, and **2D UV Sculpt Brushes** (`Grab`, `Relax`, `Pinch`).
+- **I/O & Rendering:** OBJ, PLY, Binary STL (round-trip), glTF 2.0 GLB export, and direct zero-copy packing into `moonshine`'s 48-byte GPU vertex layout.
 
 ## Build & Run
 

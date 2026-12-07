@@ -1744,6 +1744,108 @@ pub fn triangulate_faces(
     rebuild_from_polys(geom, topo, attrs, pbvh, dirty, positions, out_polys)
 }
 
+/// Blender **Split Concave Faces**: detects concave n-gons (reflex interior corners) and ear-clips them into convex triangles!
+pub fn split_concave_faces(
+    geom: &mut GeometryStore,
+    topo: &mut HalfEdgeMesh,
+    attrs: &mut AttributeStore,
+    pbvh: &mut Pbvh,
+    dirty: &mut DirtyTracker,
+    undo: Option<&mut UndoStack>,
+) -> EditResult {
+    if let Some(u) = undo {
+        u.push(UndoEntry::FullSnapshot {
+            label: "Split Concave Faces",
+            geom: geom.clone(),
+            topo: Some(topo.clone()),
+            attrs: attrs.clone(),
+        });
+    }
+    let (positions, polys) = extract_polys(geom, topo);
+    let mut out_polys = Vec::with_capacity(polys.len());
+    for p in polys {
+        if p.len() <= 3 {
+            out_polys.push(p);
+            continue;
+        }
+        let nrm = poly_normal(&positions, &p);
+        let n = p.len();
+        let mut concave = false;
+        for i in 0..n {
+            let prev = positions[p[(i + n - 1) % n] as usize];
+            let cur = positions[p[i] as usize];
+            let next = positions[p[(i + 1) % n] as usize];
+            let cr = cross3(sub3(cur, prev), sub3(next, cur));
+            if dot3(cr, nrm) < -1e-6 {
+                concave = true;
+                break;
+            }
+        }
+        if concave {
+            // Ear-clipping triangulation of concave polygon.
+            let mut rem = p;
+            let mut guard = rem.len() * 4;
+            while rem.len() > 3 && guard > 0 {
+                guard -= 1;
+                let m = rem.len();
+                let mut clipped = false;
+                for i in 0..m {
+                    let a = rem[(i + m - 1) % m];
+                    let b = rem[i];
+                    let c = rem[(i + 1) % m];
+                    let cr = cross3(sub3(positions[b as usize], positions[a as usize]), sub3(positions[c as usize], positions[b as usize]));
+                    if dot3(cr, nrm) >= 0.0 {
+                        out_polys.push(vec![a, b, c]);
+                        rem.remove(i);
+                        clipped = true;
+                        break;
+                    }
+                }
+                if !clipped {
+                    break;
+                }
+            }
+            if rem.len() >= 3 {
+                for k in 1..(rem.len() - 1) {
+                    out_polys.push(vec![rem[0], rem[k], rem[k + 1]]);
+                }
+            }
+        } else {
+            out_polys.push(p);
+        }
+    }
+    rebuild_from_polys(geom, topo, attrs, pbvh, dirty, positions, out_polys)
+}
+
+/// Blender **Select Similar Faces** (by normal direction within `angle_rad` or area within `area_tol`).
+pub fn select_similar_faces_by_normal(
+    geom: &GeometryStore,
+    topo: &HalfEdgeMesh,
+    attrs: &mut AttributeStore,
+    seed_face: u32,
+    angle_rad: f32,
+) -> u32 {
+    let positions: Vec<[f32; 3]> = (0..geom.vertex_count())
+        .map(|v| [geom.px[v], geom.py[v], geom.pz[v]])
+        .collect();
+    let mut ring = Vec::with_capacity(8);
+    topo.face_vertices(seed_face, &mut ring);
+    if ring.len() < 3 {
+        return 0;
+    }
+    let ref_n = poly_normal(&positions, &ring);
+    let cos_lim = angle_rad.cos();
+    let mut count = 0u32;
+    for f in topo.face_alive.iter_ones() {
+        topo.face_vertices(f, &mut ring);
+        if ring.len() >= 3 && dot3(poly_normal(&positions, &ring), ref_n) >= cos_lim {
+            attrs.face_select.set(f as usize, true);
+            count += 1;
+        }
+    }
+    count
+}
+
 /// Blender **Split Non-Planar Faces**: triangulates any n-gon/quad whose dihedral bend exceeds `angle_limit_rad`.
 pub fn split_non_planar_faces(
     geom: &mut GeometryStore,

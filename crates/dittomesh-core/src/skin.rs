@@ -262,4 +262,138 @@ impl SkinData {
         );
         true
     }
+
+    /// **Automatic Bone Weights (Capsule Envelope + Heat-Diffusion Smoothing)**:
+    /// assigns smooth normalized top-4 bone weights for every vertex against `bones = [(head, tail)]`!
+    pub fn compute_automatic_weights(
+        geom: &mut GeometryStore,
+        attrs: &mut AttributeStore,
+        bone_segments: &[([f32; 3], [f32; 3])],
+        smooth_iterations: u32,
+    ) -> bool {
+        let vc = geom.vertex_count();
+        let nb = bone_segments.len();
+        if vc == 0 || nb == 0 {
+            return false;
+        }
+        // 1. Compute dense inverse-distance^4 capsule envelope weights per bone, then Laplacian diffuse!
+        let mut dense = vec![0.0f32; vc * nb];
+        for v in 0..vc {
+            let p = [geom.px[v], geom.py[v], geom.pz[v]];
+            let mut sum = 0.0f32;
+            for (b, &(h, t)) in bone_segments.iter().enumerate() {
+                let d2 = point_to_segment_dist_sq(p, h, t);
+                let w = 1.0 / (d2 * d2 + 1e-5);
+                dense[v * nb + b] = w;
+                sum += w;
+            }
+            let inv = 1.0 / sum.max(1e-12);
+            for b in 0..nb {
+                dense[v * nb + b] *= inv;
+            }
+        }
+        if smooth_iterations > 0 {
+            geom.ensure_adjacency();
+            let adj = geom.adjacency.clone();
+            let mut next = vec![0.0f32; vc * nb];
+            for _ in 0..smooth_iterations.clamp(1, 32) {
+                for v in 0..vc {
+                    let nbs = adj.neighbors_of(v as u32);
+                    if nbs.is_empty() {
+                        next[v * nb..(v + 1) * nb].copy_from_slice(&dense[v * nb..(v + 1) * nb]);
+                        continue;
+                    }
+                    let inv = 1.0 / nbs.len() as f32;
+                    for b in 0..nb {
+                        let mut avg = 0.0f32;
+                        for &u in nbs {
+                            avg += dense[u as usize * nb + b];
+                        }
+                        next[v * nb + b] = 0.5 * dense[v * nb + b] + 0.5 * avg * inv;
+                    }
+                }
+                std::mem::swap(&mut dense, &mut next);
+            }
+        }
+
+        // 2. Keep top-4 influences per vertex & normalize!
+        let mut idx4 = vec![[0u16; 4]; vc];
+        let mut wts4 = vec![[0.0f32; 4]; vc];
+        for v in 0..vc {
+            let mut pairs: Vec<(u16, f32)> = (0..nb).map(|b| (b as u16, dense[v * nb + b])).collect();
+            pairs.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+            let mut sum = 0.0f32;
+            for k in 0..nb.min(4) {
+                idx4[v][k] = pairs[k].0;
+                wts4[v][k] = pairs[k].1;
+                sum += pairs[k].1;
+            }
+            if sum > 1e-8 {
+                for k in 0..4 {
+                    wts4[v][k] /= sum;
+                }
+            }
+        }
+        attrs.columns.insert((AttrDomain::Vertex, semantic::SKIN_INDICES4.to_string()), AttrColumn::U16x4(idx4));
+        attrs.columns.insert((AttrDomain::Vertex, semantic::SKIN_WEIGHTS4.to_string()), AttrColumn::Vec4(wts4));
+        true
+    }
+
+    /// Normalizes all 4-influence vertex weights so every skinned vertex sums strictly to `1.0`.
+    pub fn normalize_all_weights(attrs: &mut AttributeStore) -> u32 {
+        let Some(AttrColumn::Vec4(wts)) = attrs.get_mut(AttrDomain::Vertex, semantic::SKIN_WEIGHTS4) else {
+            return 0;
+        };
+        let mut cnt = 0u32;
+        for w in wts.iter_mut() {
+            let s = w[0] + w[1] + w[2] + w[3];
+            if s > 1e-8 {
+                let inv = 1.0 / s;
+                for c in w.iter_mut() {
+                    *c *= inv;
+                }
+                cnt += 1;
+            }
+        }
+        cnt
+    }
+
+    /// Cleans weights below `threshold` to zero and re-normalizes remaining influences.
+    pub fn clean_weights(attrs: &mut AttributeStore, threshold: f32) -> u32 {
+        let Some(AttrColumn::Vec4(wts)) = attrs.get_mut(AttrDomain::Vertex, semantic::SKIN_WEIGHTS4) else {
+            return 0;
+        };
+        let mut cleaned = 0u32;
+        for w in wts.iter_mut() {
+            for c in w.iter_mut() {
+                if *c > 0.0 && *c < threshold {
+                    *c = 0.0;
+                    cleaned += 1;
+                }
+            }
+            let s = w[0] + w[1] + w[2] + w[3];
+            if s > 1e-8 {
+                for c in w.iter_mut() {
+                    *c /= s;
+                }
+            }
+        }
+        cleaned
+    }
+}
+
+#[inline]
+fn point_to_segment_dist_sq(p: [f32; 3], a: [f32; 3], b: [f32; 3]) -> f32 {
+    let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+    let ap = [p[0] - a[0], p[1] - a[1], p[2] - a[2]];
+    let ab2 = ab[0] * ab[0] + ab[1] * ab[1] + ab[2] * ab[2];
+    let t = if ab2 > 1e-12 {
+        ((ap[0] * ab[0] + ap[1] * ab[1] + ap[2] * ab[2]) / ab2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let dx = p[0] - (a[0] + ab[0] * t);
+    let dy = p[1] - (a[1] + ab[1] * t);
+    let dz = p[2] - (a[2] + ab[2] * t);
+    dx * dx + dy * dy + dz * dz
 }

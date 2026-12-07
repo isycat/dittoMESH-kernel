@@ -16,8 +16,7 @@ pub const RayHitResult = extern struct {
 pub const NO_HIT: u32 = 0xFFFFFFFF;
 pub const LEAF_BIT: u32 = 0x80000000;
 
-/// 8-wide quantized AVX2 BVH internal node (128 bytes = 2 cache lines, 64B aligned):
-/// tests ALL 8 quantized child AABBs in ONE AVX2 pass with 2x smaller cache footprint!
+/// 128-byte cache-line aligned 8-wide quantized AVX2 BVH node (2 cache lines, 64B aligned, DFS pre-order).
 pub const Bvh8Node = extern struct {
     origin_x: f32 align(64),
     origin_y: f32,
@@ -49,6 +48,26 @@ pub const TriPacket8 = extern struct {
     tri_id: [8]u32,
 };
 
+/// Optional 16 KB L1-resident LCA acceleration grid metadata passed directly into Zig (zero extra FFI calls!).
+pub const RayGridMeta = extern struct {
+    grid: ?[*]const u32,
+    min_x: f32,
+    min_y: f32,
+    min_z: f32,
+    max_x: f32,
+    max_y: f32,
+    max_z: f32,
+    inv_cx: f32,
+    inv_cy: f32,
+    inv_cz: f32,
+    cell_x: f32,
+    cell_y: f32,
+    cell_z: f32,
+    dim_x: u32,
+    dim_y: u32,
+    dim_z: u32,
+};
+
 comptime {
     if (@sizeOf(Bvh8Node) != 128) @compileError("Bvh8Node must be 128 bytes");
     if (@sizeOf(TriPacket8) != 320) @compileError("TriPacket8 must be 320 bytes");
@@ -60,7 +79,7 @@ inline fn u8x8ToV8(a: [8]u8) V8 {
     return @floatFromInt(vi);
 }
 
-/// Single-call AVX2 quantized BVH8 + 8-wide Möller–Trumbore raycaster (zero FFI per node, zero extra DRAM normal lookup).
+/// Single-call AVX2 Quantized BVH8 + 8-wide Möller–Trumbore raycaster with strict `< best.t` sibling/stack pruning.
 pub export fn dm_zig_bvh8_raycast(
     nodes: [*]const Bvh8Node,
     packets: [*]const TriPacket8,
@@ -92,8 +111,7 @@ pub export fn dm_zig_bvh8_raycast(
     var best = RayHitResult{ .t = t_max_in, .u = 0.0, .v = 0.0, .tri_index = NO_HIT, .nx = 0.0, .ny = 1.0, .nz = 0.0, ._pad = 0 };
 
     if ((root_idx & LEAF_BIT) != 0) {
-        const pkt_idx = root_idx & ~LEAF_BIT;
-        testPacket8(&packets[pkt_idx], ox8, oy8, oz8, dx8, dy8, dz8, eps_det, eps_t, &best);
+        testPacket8(&packets[root_idx & ~LEAF_BIT], ox8, oy8, oz8, dx8, dy8, dz8, eps_det, eps_t, &best);
         finalizeNormal(&best);
         return best;
     }
@@ -127,16 +145,16 @@ pub export fn dm_zig_bvh8_raycast(
         const tz1 = (min_z - oz8) * idz8;
         const tz2 = (max_z - oz8) * idz8;
 
+        const best_t8: V8 = @splat(best.t);
         const tmin = @max(m.ZERO8, @max(@min(tx1, tx2), @max(@min(ty1, ty2), @min(tz1, tz2))));
-        const tmax = @min(@as(V8, @splat(best.t)), @min(@max(tx1, tx2), @min(@max(ty1, ty2), @max(tz1, tz2))));
+        const tmax = @min(best_t8, @min(@max(tx1, tx2), @min(@max(ty1, ty2), @max(tz1, tz2))));
 
-        // Empty lanes have qmin=255, qmax=0 -> min > max (and child == NO_HIT).
         const valid_lanes: @Vector(8, bool) = (@as(@Vector(8, u8), node.qmin_x) <= @as(@Vector(8, u8), node.qmax_x));
-        const hit_mask: @Vector(8, bool) = valid_lanes & (tmin <= tmax);
+        // Strict `tmin < best_t8` prunes any box whose near entry cannot beat `best.t`, while `tmin <= tmax` preserves zero-thickness flat boxes!
+        const hit_mask: @Vector(8, bool) = valid_lanes & (tmin <= tmax) & (tmin < best_t8);
         const bits: u8 = @bitCast(hit_mask);
 
         if (bits != 0) {
-            // Fast path: single child hit -> zero stack traffic!
             if ((bits & (bits - 1)) == 0) {
                 const lane = @ctz(bits);
                 const c = node.child[lane];
@@ -175,7 +193,6 @@ pub export fn dm_zig_bvh8_raycast(
                     }
                 }
 
-                // Sort leaf hits front-to-back.
                 if (n_leaves > 1) {
                     var i: usize = 1;
                     while (i < n_leaves) : (i += 1) {
@@ -192,12 +209,11 @@ pub export fn dm_zig_bvh8_raycast(
                 }
                 var li: usize = 0;
                 while (li < n_leaves) : (li += 1) {
-                    if (leaf_t[li] <= best.t) {
+                    if (leaf_t[li] < best.t) {
                         testPacket8(&packets[leaf_c[li]], ox8, oy8, oz8, dx8, dy8, dz8, eps_det, eps_t, &best);
                     }
                 }
 
-                // Sort internal children far-to-near so nearest is processed immediately without stack push!
                 if (n_hits > 1) {
                     var i: usize = 1;
                     while (i < n_hits) : (i += 1) {
@@ -216,13 +232,13 @@ pub export fn dm_zig_bvh8_raycast(
                 if (n_hits > 0) {
                     var k: usize = 0;
                     while (k + 1 < n_hits) : (k += 1) {
-                        if (hit_t[k] <= best.t and sp < 128) {
+                        if (hit_t[k] < best.t and sp < 128) {
                             stack_node[sp] = hit_c[k];
                             stack_tnear[sp] = hit_t[k];
                             sp += 1;
                         }
                     }
-                    if (hit_t[n_hits - 1] <= best.t) {
+                    if (hit_t[n_hits - 1] < best.t) {
                         cur_idx = hit_c[n_hits - 1];
                         continue;
                     }
@@ -233,7 +249,7 @@ pub export fn dm_zig_bvh8_raycast(
         var found = false;
         while (sp > 0) {
             sp -= 1;
-            if (stack_tnear[sp] <= best.t) {
+            if (stack_tnear[sp] < best.t) {
                 cur_idx = stack_node[sp];
                 found = true;
                 break;
@@ -262,6 +278,7 @@ inline fn finalizeNormal(best: *RayHitResult) void {
     }
 }
 
+/// Branchless 8-wide AVX2 Möller–Trumbore kernel (zero mid-function branch mispredicts!).
 inline fn testPacket8(
     pkt: *const TriPacket8,
     ox: V8,

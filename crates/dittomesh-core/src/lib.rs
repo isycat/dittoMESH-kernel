@@ -9,11 +9,13 @@ pub mod dirty;
 pub mod edit;
 pub mod edit_advanced;
 pub mod edit_b5;
+pub mod edit_b5_ext;
 pub mod edit_ops;
 pub mod geometry;
 pub mod io;
 pub mod modifiers;
 pub mod multires;
+pub mod paint;
 pub mod pbvh;
 pub mod pool;
 pub mod primitives;
@@ -22,12 +24,17 @@ pub mod remesh;
 pub mod scene;
 pub mod sculpt;
 pub mod sculpt_b5;
+pub mod sculpt_b5_ext;
 pub mod sculpt_filters;
+pub mod sculpt_layers;
 pub mod shapekeys;
 pub mod skin;
 pub mod subdiv;
 pub mod topology;
 pub mod undo;
+pub mod uv;
+pub mod uv_ext;
+pub mod weight_paint;
 pub mod zig_ffi;
 
 pub use attr::{AttrColumn, AttrDomain, AttrType, AttributeStore, semantic};
@@ -37,9 +44,11 @@ pub use cad_bridge::CadFaceRef;
 pub use dirty::{DirtyFlags, DirtyRange, DirtyTracker};
 pub use edit::EditResult;
 pub use edit_b5::{MiterMode, TriangulateMethod};
+pub use edit_b5_ext::CustomNormalOp;
 pub use geometry::{Aabb, GeometryStore, VertexAdjacency};
 pub use modifiers::{Modifier, ModifierEntry, ModifierStack, SimpleDeformMode};
 pub use multires::{MultiresLevel, MultiresStack};
+pub use paint::{GradientKind, PaintBlendMode, PaintBrushKind, PaintBrushParams, TextureTile, UdimTextureSet};
 pub use pbvh::{Pbvh, RayHit};
 pub use ray_bvh::RayBvh;
 pub use scene::{Mesh, MeshMode, Scene};
@@ -48,11 +57,16 @@ pub use sculpt_b5::{
     BoundaryDeformMode, CurveLut, DyntopoMode, SculptPrimitiveKind, StrokeConfig, StrokeMode,
     StrokeRunner, TabletInput,
 };
+pub use sculpt_b5_ext::{BrushTextureStamp, SculptPivotMode, TextureMappingMode, VdmStamp};
 pub use sculpt_filters::{AutoMaskFlags, ClothForceKind, ColorFilterKind, MeshFilterKind};
+pub use sculpt_layers::{MeshAudit, SculptLayer, SculptLayerStack};
 pub use shapekeys::{ShapeKey, ShapeKeyStack};
 pub use skin::{SkinData, SkinMode};
 pub use topology::{HalfEdgeMesh, NONE};
 pub use undo::UndoStack;
+pub use uv::UvIsland;
+pub use uv_ext::{UvAlignMode, UvDistortion, UvSculptBrush};
+pub use weight_paint::{WeightBlendMode, WeightBrushKind, WeightBrushParams};
 pub use zig_ffi::{BoneMat3x4, DualQuat, MoonshineVertex48};
 
 pub fn zig_abi_version() -> u32 {
@@ -799,5 +813,170 @@ mod tests {
         );
         let scattered = scatter_host.evaluate_modifiers();
         assert_eq!(scattered.geom.vertex_count(), 25 + 5 * 8);
+    }
+
+    #[test]
+    fn beyond_blender5_sculpt_layers_uv_autoskin_stl_glb_audit_and_cached_modifiers() {
+        // 1. ZBrush-class Non-Destructive Sculpt Layers (Blender 5 still lacks native sculpt layers!)
+        let mut s = primitives::make_icosphere(1.0, 3);
+        let l0 = s.sculpt_layer_add("Veins");
+        let orig_y0 = s.geom.py[0];
+        s.geom.py[0] += 0.5;
+        assert!(s.sculpt_layer_record_active());
+        s.sculpt_layers.set_strength(l0, 0.4);
+        assert!(s.sculpt_layer_evaluate());
+        assert!((s.geom.py[0] - (orig_y0 + 0.2)).abs() < 1e-4);
+        s.sculpt_layers.set_strength(l0, -1.0); // Negative inversion!
+        assert!(s.sculpt_layer_evaluate());
+        assert!((s.geom.py[0] - (orig_y0 - 0.5)).abs() < 1e-4);
+        assert!(s.sculpt_layers.merge_down(l0));
+
+        // 2. Procedural Masks (Cavity / Normal / FaceSet), Topology Rake, Curve Stroke & Mesh Audit
+        assert!(s.mask_by_cavity(2.0, false) > 0);
+        assert!(s.mask_by_normal([0.0, 1.0, 0.0], 1.5) > 0);
+        assert!(s.sculpt_topology_rake([0.0, 1.0, 0.0], [1.0, 0.0, 0.0], 0.8, 0.5) > 0);
+        let curve = sculpt_layers::sample_curve_stroke(&[[0.0, 0.0, 0.0], [1.0, 0.5, 0.0], [2.0, 0.0, 0.0]], 0.25);
+        assert!(curve.len() >= 8);
+        let audit = s.audit_mesh();
+        assert!(audit.is_watertight, "icosphere must pass watertight 3D-print manifold audit!");
+        assert!(audit.signed_volume > 3.5);
+
+        // 3. First-Class UV Engine (LSCM + Smart UV Project + Box/Cyl/Sphere + Minimize Stretch + Custom Region Pack!)
+        let mut cube = primitives::make_cube(2.0);
+        assert_eq!(cube.uv_smart_project(0.5, 0.02), 6, "Smart UV Project must split cube into 6 planar islands!");
+        assert!(cube.uv_relax_minimize_stretch(2) > 0);
+        assert!(cube.uv_unwrap_lscm(0.02, 5) >= 1);
+        cube.uv_project_box(1.0);
+        cube.uv_project_cylindrical();
+        cube.uv_project_spherical();
+
+        // 4. Automatic Bone Weights + Weight Ops + Cross-Topology Attribute Transfer
+        let mut bar = primitives::make_grid(4.0, 1.0, 8, 2);
+        assert!(bar.skin_compute_automatic_weights(&[([-2.0, 0.0, 0.0], [0.0, 0.0, 0.0]), ([0.0, 0.0, 0.0], [2.0, 0.0, 0.0])], 3));
+        assert!(SkinData::normalize_all_weights(&mut bar.attrs) > 0);
+        let mut bar_hi = primitives::make_grid(4.0, 1.0, 16, 4);
+        assert!(bar_hi.transfer_vertex_attribute_from(&bar, semantic::SKIN_WEIGHTS4));
+
+        // 5. Binary STL round-trip & glTF 2.0 GLB export
+        let stl_bytes = io::export_stl_binary(&cube.geom);
+        let imported = io::import_stl_binary("StlCube", &stl_bytes).expect("valid STL import");
+        assert_eq!(imported.geom.vertex_count(), 8);
+        assert_eq!(imported.geom.tri_count(), 12);
+        let glb = io::export_glb(&cube);
+        assert_eq!(&glb[0..4], b"glTF", "GLB must start with valid glTF magic header");
+        assert!(glb.len() > 256);
+
+        // 6. Beyond-Blender Per-Slot Incremental Modifier Cache!
+        let mut cm = primitives::make_cube(2.0);
+        cm.modifiers.push("Subsurf", Modifier::Subsurf { levels: 2 });
+        cm.modifiers.push("Smooth", Modifier::Smooth { strength: 0.3, iterations: 1 });
+        let (e1, ran1) = cm.evaluate_modifiers_cached();
+        assert_eq!(ran1, 2);
+        let (e2, ran2) = cm.evaluate_modifiers_cached();
+        assert_eq!(ran2, 0, "Unmodified stack must execute 0 slots from cache!");
+        assert_eq!(e1.geom.vertex_count(), e2.geom.vertex_count());
+        cm.modifiers.invalidate_from(1);
+        let (_e3, ran3) = cm.evaluate_modifiers_cached();
+        assert_eq!(ran3, 1, "Invalidating slot 1 must skip cached slot 0 Subsurf and run only slot 1!");
+    }
+
+    #[test]
+    fn full_blender5_sculpt_edit_paint_weight_and_uv_coverage() {
+        // 1. Sculpt 2D Alpha & 3D VDM Stamps, Pivot, Masked Transform, Mask Extract, Mask Slice, Line Project, Dyntopo Flood Fill
+        let mut grid = primitives::make_sculpt_grid(4.0, 4.0, 16, 16);
+        grid.set_mode(MeshMode::Sculpt);
+        let stamp = BrushTextureStamp::new(8, 8, vec![1.0; 64]);
+        let r_tex = grid.sculpt_dab_textured([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0], BrushParams { radius: 0.8, strength: 0.2, ..Default::default() }, &stamp);
+        assert!(r_tex.modified_vertices > 5);
+        let vdm = VdmStamp::new(4, 4, vec![[0.1, 0.0, 0.5]; 16]);
+        let r_vdm = grid.sculpt_dab_vdm([0.5, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0], BrushParams { radius: 0.6, strength: 0.2, ..Default::default() }, &vdm);
+        assert!(r_vdm.modified_vertices > 3);
+
+        // Mask + Pivot + Masked Transform + Mask Extract + Mask Slice + Line Project
+        let mut sph = primitives::make_icosphere(1.0, 2);
+        {
+            let m = sph.attrs.ensure_sculpt_mask(sph.geom.vertex_count());
+            for v in 0..sph.geom.vertex_count() {
+                if sph.geom.py[v] > 0.25 { m[v] = 1.0; }
+            }
+        }
+        let pivot = sph.compute_sculpt_pivot(SculptPivotMode::MaskBorder, None, [0.0; 3]);
+        assert!(pivot[1] > -0.2 && pivot[1] < 0.8);
+        assert!(sph.sculpt_transform(pivot, [0.0, -0.1, 0.0], [0.0, 1.0, 0.0], 0.2, [1.0, 1.0, 1.0]) > 0);
+        let extracted = sph.mask_extract_smooth(0.5, 0.08, 1);
+        assert!(extracted.geom.tri_count() > 20, "Mask Extract must generate solidified shell mesh!");
+        let sliced = sph.mask_slice_ex(0.5, true);
+        assert!(sliced.tri_count > 20);
+        let mut lp = primitives::make_icosphere(1.0, 2);
+        assert!(lp.sculpt_line_project([0.0, 0.3, 0.0], [0.0, 1.0, 0.0]) > 0);
+        assert!(lp.geom.py.iter().all(|&y| y <= 0.301));
+        let mut flood = primitives::make_cube(2.0);
+        assert!(flood.dyntopo_detail_flood_fill(0.8, 2).tri_count > 12);
+
+        // 2. Edit Mode: Vertex Slide, Shrink/Fatten, Smooth, Laplacian Smooth, Offset Edge Loop Slide, Solidify, Wireframe, Self-Intersect, Custom Normals
+        let mut ed = primitives::make_cube(2.0);
+        ed.set_mode(MeshMode::Edit);
+        ed.attrs.vert_select.set(0, true);
+        assert_eq!(ed.vertex_slide_ex(0.25, [1.0, 0.0, 0.0], true), 1);
+        assert!(ed.shrink_fatten_ex(0.1, true) >= 1);
+        assert!(ed.edit_smooth_vertices(0.5, 1, [true, true, true]) >= 1);
+        assert!(ed.edit_laplacian_smooth(0.3, 1, true) >= 1);
+        ed.attrs.edge_select.set(0, true);
+        assert!(ed.offset_edge_loop_slide(0.25).face_count > 6);
+        let mut sol = primitives::make_grid(2.0, 2.0, 2, 2);
+        assert!(sol.edit_solidify_faces(0.2).face_count >= 12);
+        let mut wf = primitives::make_cube(2.0);
+        assert!(wf.edit_wireframe_faces(0.15, 0.05).face_count >= 24);
+        let mut cn = primitives::make_cube(2.0);
+        assert!(cn.edit_custom_normals(CustomNormalOp::PointToTarget, [0.0, 10.0, 0.0], [0.0, 1.0, 0.0], 0.0) == 36);
+        assert!(cn.attrs.get_vec3(AttrDomain::Corner, semantic::CUSTOM_NORMAL).is_some());
+
+        // 3. Full Vertex Color Paint + Dirty Vertex Colors + 3D-to-2D UDIM Texture Projection Paint + Seam Dilation + Bake
+        let mut pm = primitives::make_sculpt_grid(4.0, 4.0, 16, 16);
+        pm.set_mode(MeshMode::Sculpt);
+        pm.uv_project_box(0.25);
+        let vp_mod = pm.vertex_paint_dab([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.1, 0.0, 0.0], PaintBrushParams { color: [1.0, 0.2, 0.1, 1.0], radius: 1.0, strength: 1.0, ..Default::default() }, None);
+        assert!(vp_mod > 10);
+        assert!(pm.vertex_paint_gradient([-2.0, 0.0, 0.0], [2.0, 0.0, 0.0], [1.0, 0.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0], GradientKind::Linear, 0.5, PaintBlendMode::Mix) > 0);
+        assert!(pm.vertex_paint_dirty_colors(0.5, 1, 2.0, 0.5, false) > 0);
+        let mut canvas = UdimTextureSet::new_single(64, 64, [0.0, 0.0, 0.0, 1.0]);
+        let texels = pm.texture_paint_3d_dab(&mut canvas, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0], PaintBrushParams { color: [0.0, 1.0, 0.0, 1.0], radius: 1.0, strength: 1.0, ..Default::default() }, None);
+        assert!(texels > 20, "3D-to-2D projection paint must rasterize UV texels!");
+        assert!(canvas.tiles[&1001].dirty_rect.is_some());
+        pm.dilate_uv_seams(&mut canvas, 2);
+        assert!(pm.bake_vertex_colors_to_texture(&mut canvas, 1) > 0);
+        assert!(pm.bake_texture_to_vertex_colors(&canvas) > 0);
+
+        // 4. Full Blender 5 Weight Painting (Draw + Auto-Normalize + Live X-Mirror + Gradient + Mirror/Invert/Quantize/Levels/Smooth/LimitTotal/Transfer)
+        let mut wm = primitives::make_sculpt_grid(4.0, 4.0, 12, 12);
+        wm.set_mode(MeshMode::Sculpt);
+        let w_params = WeightBrushParams { group: 0, mirror_group: Some(1), target_weight: 1.0, radius: 1.0, strength: 1.0, auto_normalize: true, x_mirror: true, ..Default::default() };
+        assert!(wm.weight_paint_dab([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0; 3], &w_params) > 10);
+        assert!(wm.weight_paint_gradient(0, [-2.0, 0.0, 0.0], [2.0, 0.0, 0.0], 0.0, 1.0, GradientKind::Linear, 1.0, WeightBlendMode::Mix, true) > 0);
+        assert!(wm.weight_mirror_group(0, 1, false) > 0);
+        assert!(wm.weight_quantize(0, 4) > 0);
+        assert!(wm.weight_levels(0, 0.0, 1.2) > 0);
+        assert!(wm.weight_smooth(0, 0.5, 2, 0.0) > 0);
+        assert!(wm.weight_limit_total(2) > 0);
+        assert!(wm.weight_normalize_all(None) > 0);
+        let mut wm2 = primitives::make_sculpt_grid(4.0, 4.0, 16, 16);
+        assert!(wm2.weight_transfer_from(&wm) == wm2.geom.vertex_count() as u32);
+
+        // 5. Full Blender 5.3+ Auto & Manual UV Engine (SLIM, Auto-Seam, Lightmap, Follow Active Quads, Project From View, UDIM Pack, Distortion, Align, Stitch, Overlap, UV Sculpt!)
+        let mut uvm = primitives::make_cube(2.0);
+        uvm.set_mode(MeshMode::Edit);
+        assert_eq!(uvm.uv_auto_seams(60.0), 12, "Cube must auto-mark all 12 90-degree edges as UV seams!");
+        assert!(uvm.uv_unwrap_slim(6, 0.02) >= 1);
+        let dist = uvm.uv_compute_distortion();
+        assert_eq!(dist.len(), 12);
+        assert!(uvm.uv_pack_udim(2, 0.02) >= 1);
+        assert!(uvm.uv_average_islands_scale() >= 1);
+        assert_eq!(uvm.uv_lightmap_pack(0.02), 12);
+        assert!(uvm.uv_select_overlapping().is_empty(), "Lightmap Pack must have ZERO overlapping UV triangles!");
+        assert_eq!(uvm.uv_follow_active_quads(0), 6, "Follow Active Quads must unwrap all 6 cube quads!");
+        assert!(uvm.uv_transform(&[0, 1, 2], [0.5, 0.5], [0.05, 0.0], 0.1, [1.0, 1.0], 0.25) >= 3);
+        assert!(uvm.uv_align(&[0, 1, 2], UvAlignMode::AlignX) == 3);
+        assert!(uvm.uv_sculpt_dab(UvSculptBrush::Relax, [0.5, 0.5], [0.0, 0.0], 0.6, 0.5, FalloffCurve::Smooth, false) > 0);
+        assert!(uvm.uv_seams_from_islands() > 0);
     }
 }

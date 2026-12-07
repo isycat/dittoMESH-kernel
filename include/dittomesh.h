@@ -362,6 +362,17 @@ uint32_t dm_shapekey_add_from_current(DmScene* scene, DmMeshId mesh_id, const ch
 int32_t dm_shapekey_set_weight(DmScene* scene, DmMeshId mesh_id, uint32_t key_idx, float weight);
 int32_t dm_shapekey_evaluate(DmScene* scene, DmMeshId mesh_id);
 
+/* --- Beyond-Blender 5: Sculpt Layers, Procedural Masks, UV Engine & Audit --- */
+uint32_t dm_sculpt_layer_add(DmScene* scene, DmMeshId mesh_id, const char* name_utf8, size_t name_len);
+int32_t dm_sculpt_layer_record_active(DmScene* scene, DmMeshId mesh_id);
+int32_t dm_sculpt_layer_set_strength(DmScene* scene, DmMeshId mesh_id, uint32_t layer_idx, float strength);
+int32_t dm_sculpt_layer_evaluate(DmScene* scene, DmMeshId mesh_id);
+uint32_t dm_sculpt_mask_by_cavity(DmScene* scene, DmMeshId mesh_id, float factor, uint32_t invert);
+uint32_t dm_sculpt_mask_by_normal(DmScene* scene, DmMeshId mesh_id, float nx, float ny, float nz, float power);
+uint32_t dm_uv_unwrap_lscm(DmScene* scene, DmMeshId mesh_id, float margin, uint32_t relax_iters);
+uint32_t dm_uv_smart_project(DmScene* scene, DmMeshId mesh_id, float angle_limit_rad, float margin);
+uint32_t dm_uv_relax(DmScene* scene, DmMeshId mesh_id, uint32_t iterations);
+
 /* --- Undo / Redo --- */
 int32_t dm_mesh_undo(DmScene* scene, DmMeshId mesh_id);
 int32_t dm_mesh_redo(DmScene* scene, DmMeshId mesh_id);

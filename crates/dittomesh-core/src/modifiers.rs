@@ -156,6 +156,9 @@ pub struct ModifierEntry {
 #[derive(Debug, Clone, Default)]
 pub struct ModifierStack {
     pub entries: Vec<ModifierEntry>,
+    /// Beyond-Blender per-slot incremental cache: editing modifier `k` only re-evaluates `k..N`!
+    cache_base_gen: u64,
+    cached_slots: Vec<Option<GeometryStore>>,
 }
 
 impl ModifierStack {
@@ -166,11 +169,16 @@ impl ModifierStack {
             enabled: true,
             modifier,
         });
+        self.cached_slots.push(None);
         idx
     }
 
     pub fn remove(&mut self, idx: usize) -> Option<ModifierEntry> {
         if idx < self.entries.len() {
+            self.invalidate_from(idx);
+            if idx < self.cached_slots.len() {
+                self.cached_slots.remove(idx);
+            }
             Some(self.entries.remove(idx))
         } else {
             None
@@ -180,7 +188,55 @@ impl ModifierStack {
     pub fn set_enabled(&mut self, idx: usize, enabled: bool) {
         if let Some(e) = self.entries.get_mut(idx) {
             e.enabled = enabled;
+            self.invalidate_from(idx);
         }
+    }
+
+    pub fn invalidate_from(&mut self, idx: usize) {
+        for slot in self.cached_slots.iter_mut().skip(idx) {
+            *slot = None;
+        }
+    }
+
+    /// Incremental evaluation: reuses cached slot `k - 1` whenever base generation matches and
+    /// only evaluates dirty trailing modifiers `k..N` (zero redundant Subsurf/Boolean/Remesh work!).
+    pub fn evaluate_cached(&mut self, base: &Mesh) -> (Mesh, usize) {
+        let base_gen = base.dirty.geometry_generation ^ base.dirty.topology_generation.rotate_left(17);
+        if self.cache_base_gen != base_gen {
+            self.cache_base_gen = base_gen;
+            self.cached_slots.clear();
+            self.cached_slots.resize(self.entries.len(), None);
+        }
+        if self.cached_slots.len() != self.entries.len() {
+            self.cached_slots.resize(self.entries.len(), None);
+        }
+
+        // Find highest valid cached slot.
+        let mut start_idx = 0usize;
+        let mut out = Mesh::from_parts(format!("{}_Eval", base.name), base.geom.clone(), base.topo.clone());
+        out.attrs = base.attrs.clone();
+        out.skin = base.skin.clone();
+
+        for i in (0..self.entries.len()).rev() {
+            if let Some(ref g) = self.cached_slots[i] {
+                out = Mesh::from_parts(format!("{}_Eval", base.name), g.clone(), None);
+                out.attrs = base.attrs.clone();
+                out.skin = base.skin.clone();
+                start_idx = i + 1;
+                break;
+            }
+        }
+
+        let mut executed = 0usize;
+        for i in start_idx..self.entries.len() {
+            let entry = &self.entries[i];
+            if entry.enabled {
+                apply_single_modifier(&entry.modifier, &mut out);
+                executed += 1;
+            }
+            self.cached_slots[i] = Some(out.geom.clone());
+        }
+        (out, executed)
     }
 
     /// Evaluates the entire enabled modifier stack non-destructively, returning a new evaluated `Mesh`.
@@ -199,10 +255,15 @@ impl ModifierStack {
     /// Applies every enabled modifier in order directly onto `mesh`.
     pub fn apply_in_place(&self, mesh: &mut Mesh) {
         for entry in &self.entries {
-            if !entry.enabled {
-                continue;
+            if entry.enabled {
+                apply_single_modifier(&entry.modifier, mesh);
             }
-            match &entry.modifier {
+        }
+    }
+}
+
+fn apply_single_modifier(modifier: &Modifier, mesh: &mut Mesh) {
+    match modifier {
                 Modifier::Subsurf { levels } => {
                     mesh.subdivide_catmull_clark(*levels);
                 }
@@ -328,8 +389,6 @@ impl ModifierStack {
                     );
                 }
             }
-        }
-    }
 }
 
 #[allow(clippy::too_many_arguments)]

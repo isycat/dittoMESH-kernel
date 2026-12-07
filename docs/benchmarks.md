@@ -12,32 +12,32 @@ cargo run --release -p dittomesh-bench
 
 | Benchmark | Blender 5.3.0 | `dittomesh` | Speedup vs. Blender 5.3.0 |
 | --- | ---: | ---: | ---: |
-| 1M-vert Grid Generation | 621.35 ms | **14.99–19.74 ms** | **31.5–41.5× faster** |
-| 4M-vert Grid Generation | 2,625.32 ms | **68.19–81.20 ms** | **32.3–38.5× faster** |
-| 100K-vert Grid Generation | 49.97 ms | **1.80 ms** | **27.8× faster** |
-| QEM Decimate (20,480 → 5,120 tris, 75%) | 53.19 ms | **2.27–2.77 ms** | **19.2–23.4× faster** |
-| BVH Build (4M verts / 8M tris) | 846.39 ms | **76.01–119.16 ms** | **7.1–11.1× faster** |
-| 1M-vert Edit Mode Topology Build | 476.06 ms | **48.73–57.77 ms** | **8.2–9.8× faster** |
-| BVH Build (1M verts / 2M tris) | 162.73 ms | **18.48–26.85 ms** | **6.1–8.8× faster** |
-| Voxel Remesh (5,120 tris, v=0.05 → ~7.8K quads) | 31.75 ms | **3.74–4.44 ms** | **7.2–8.5× faster** |
-| Raycast (100K verts / 200K tris) | 1.37 µs/ray | **0.164–0.192 µs/ray** | **7.1–8.4× faster** |
-| Raycast (1M verts / 2M tris) | 2.78 µs/ray | **0.376–0.474 µs/ray** | **5.9–7.4× faster** |
-| Raycast (4M verts / 8M tris) | 4.03 µs/ray | **0.627–0.973 µs/ray** | **4.1–6.4× faster** |
-| Catmull-Clark Level 7 (98.3K quads) | 11.20 ms | **2.33–2.81 ms** | **4.0–4.8× faster** |
-| Catmull-Clark Level 6 (24.5K quads) | 4.15 ms | **0.89–1.17 ms** | **3.5–4.7× faster** |
+| 4M-vert Grid Generation | 2,625.32 ms | **69.87–76.71 ms** | **34.2–37.6× faster** |
+| 1M-vert Grid Generation | 621.35 ms | **16.71–18.23 ms** | **34.1–37.2× faster** |
+| 100K-vert Grid Generation | 49.97 ms | **1.83–1.90 ms** | **26.3–27.3× faster** |
+| QEM Decimate (20,480 → 5,120 tris, 75%) | 53.19 ms | **2.50–2.85 ms** | **18.7–21.3× faster** |
+| BVH Build (4M verts / 8M tris) | 846.39 ms | **54.78–59.71 ms** | **14.2–15.5× faster** |
+| BVH Build (1M verts / 2M tris) | 162.73 ms | **13.73–14.81 ms** | **11.0–11.9× faster** |
+| Voxel Remesh (5,120 tris, v=0.05 → ~7.6K quads) | 31.75 ms | **2.76–3.55 ms** | **8.9–11.5× faster** |
+| Catmull-Clark Level 7 (98.3K quads) | 11.20 ms | **0.99–1.23 ms** | **9.1–11.3× faster** |
+| 1M-vert Edit Mode Topology Build | 476.06 ms | **43.49–45.36 ms** | **10.5–10.9× faster** |
+| Catmull-Clark Level 6 (24.5K quads) | 4.15 ms | **0.41–0.45 ms** | **9.2–10.1× faster** |
+| Raycast (100K verts / 200K tris) | 1.37 µs/ray | **0.153–0.175 µs/ray** | **7.8–9.0× faster** |
+| Raycast (4M verts / 8M tris) | 4.03 µs/ray | **0.694–0.777 µs/ray** | **5.2–5.8× faster** |
+| Raycast (1M verts / 2M tris) | 2.78 µs/ray | **0.510–0.513 µs/ray** | **5.4–5.5× faster** |
 
 ## Sculpting, Dirty-Range Streaming & Skinning Breakdown
 
 | Metric | 100K Verts / 200K Tris | 1M Verts / 2M Tris | 4M Verts / 8M Tris |
 | --- | ---: | ---: | ---: |
-| Morton PBVH build + `vert_tris` CSR | 5.01 ms | 34.20–38.42 ms | 144.52–166.35 ms |
-| Quantized AVX2 BVH8 + `TriPacket8` build | 3.37–3.74 ms | 18.48–26.85 ms | 76.01–119.16 ms |
-| Quantized AVX2 BVH8 Raycast (1,000 rays) | **0.164–0.192 µs/ray** | **0.376–0.474 µs/ray** | **0.627–0.973 µs/ray** |
-| Sculpt Draw dab (radius 0.6 + exact normals) | **124–129 µs** (7,778–8,066/s) | **276–310 µs** (3,222–3,627/s) | **511–560 µs** (1,785–1,955/s) |
-| Dirty-range 48B `moonshine` GPU pack | **43.5 µs** | **314–362 µs** | **661–893 µs** |
-| Sculpt Undo / Redo (`O(touched)`) | **125–157 µs** | **581–685 µs** | **1.76–2.52 ms** |
-| Sculpt Inflate + X-Symmetry (radius 1.5) | **409–485 µs** | **1.63–1.83 ms** | **5.29–5.96 ms** |
-| Sculpt Smooth (CSR Zig) | **168–222 µs** | **429–487 µs** | **1.29–1.59 ms** |
+| Morton PBVH build + `vert_tris` CSR | 5.22 ms | 36.52–39.34 ms | 154.09–158.99 ms |
+| Quantized AVX2 BVH8 + `TriPacket8` build | 2.13–2.14 ms | **13.73–14.81 ms** | **54.78–59.71 ms** |
+| Quantized AVX2 BVH8 Raycast (1,000 rays) | **0.153–0.175 µs/ray** | **0.510–0.513 µs/ray** | **0.694–0.777 µs/ray** |
+| Sculpt Draw dab (radius 0.6 + exact normals) | **155–162 µs** (6,171–6,442/s) | **327–342 µs** (2,923–3,055/s) | **542–612 µs** (1,634–1,847/s) |
+| Dirty-range 48B `moonshine` GPU pack | **45.1–47.0 µs** | **422–644 µs** | **698–953 µs** |
+| Sculpt Undo / Redo (`O(touched)`) | **119–159 µs** | **529–669 µs** | **1.48–2.01 ms** |
+| Sculpt Inflate + X-Symmetry (radius 1.5) | **495–571 µs** | **1.76–1.94 ms** | **5.59–6.16 ms** |
+| Sculpt Smooth (CSR Zig) | **234–272 µs** | **379–581 µs** | **1.38–1.40 ms** |
 
-- **Parallel Zig LBS Skinning (100,489 verts):** **147–150 µs/frame (669–683 M-verts/sec)**
-- **Parallel Zig DQS Skinning (100,489 verts):** **227–233 µs/frame (432–443 M-verts/sec)**
+- **Parallel Zig LBS Skinning (100,489 verts):** **136.5–141.6 µs/frame (710–736 M-verts/sec)**
+- **Parallel Zig DQS Skinning (100,489 verts):** **226.7–234.0 µs/frame (429–443 M-verts/sec)**
