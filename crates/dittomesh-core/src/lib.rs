@@ -2,11 +2,13 @@
 
 pub mod attr;
 pub mod bitset;
+pub mod boolean;
 pub mod cad_bridge;
 pub mod decimate;
 pub mod dirty;
 pub mod edit;
 pub mod edit_advanced;
+pub mod edit_b5;
 pub mod edit_ops;
 pub mod geometry;
 pub mod io;
@@ -19,7 +21,9 @@ pub mod ray_bvh;
 pub mod remesh;
 pub mod scene;
 pub mod sculpt;
+pub mod sculpt_b5;
 pub mod sculpt_filters;
+pub mod shapekeys;
 pub mod skin;
 pub mod subdiv;
 pub mod topology;
@@ -28,17 +32,24 @@ pub mod zig_ffi;
 
 pub use attr::{AttrColumn, AttrDomain, AttrType, AttributeStore, semantic};
 pub use bitset::BitSet;
+pub use boolean::BooleanOp;
 pub use cad_bridge::CadFaceRef;
 pub use dirty::{DirtyFlags, DirtyRange, DirtyTracker};
 pub use edit::EditResult;
+pub use edit_b5::{MiterMode, TriangulateMethod};
 pub use geometry::{Aabb, GeometryStore, VertexAdjacency};
-pub use modifiers::{Modifier, ModifierEntry, ModifierStack};
+pub use modifiers::{Modifier, ModifierEntry, ModifierStack, SimpleDeformMode};
 pub use multires::{MultiresLevel, MultiresStack};
 pub use pbvh::{Pbvh, RayHit};
 pub use ray_bvh::RayBvh;
 pub use scene::{Mesh, MeshMode, Scene};
 pub use sculpt::{BrushAlpha, BrushKind, BrushParams, DabResult, FalloffCurve, SculptStroke, SymmetryFlags};
+pub use sculpt_b5::{
+    BoundaryDeformMode, CurveLut, DyntopoMode, SculptPrimitiveKind, StrokeConfig, StrokeMode,
+    StrokeRunner, TabletInput,
+};
 pub use sculpt_filters::{AutoMaskFlags, ClothForceKind, ColorFilterKind, MeshFilterKind};
+pub use shapekeys::{ShapeKey, ShapeKeyStack};
 pub use skin::{SkinData, SkinMode};
 pub use topology::{HalfEdgeMesh, NONE};
 pub use undo::UndoStack;
@@ -561,12 +572,232 @@ mod tests {
         rc.attrs.vert_select.set_all();
         assert_eq!(rc.checker_deselect_vertices(2), 4);
 
-        // 6. Non-destructive Modifier Stack (base cube stays 8 verts while evaluated mesh has Subsurf + Solidify!)
+        // 6. Non-destructive Modifier Stack (base cube stays 8 verts while evaluated mesh has Bevel + Subsurf!)
         let mut base = primitives::make_cube(2.0);
-        base.modifiers.push("Bevel", Modifier::Bevel { width: 0.15, segments: 2, profile: 0.5 });
+        base.modifiers.push(
+            "Bevel",
+            Modifier::Bevel {
+                width: 0.15,
+                segments: 2,
+                profile: 0.5,
+                clamp_overlap: true,
+                angle_limit_rad: 0.5,
+                use_weights: false,
+                miter: MiterMode::Sharp,
+            },
+        );
         base.modifiers.push("Subsurf", Modifier::Subsurf { levels: 2 });
         let evaluated = base.evaluate_modifiers();
         assert_eq!(base.geom.vertex_count(), 8, "base cage must stay untouched!");
         assert!(evaluated.geom.vertex_count() > 200);
+    }
+
+    #[test]
+    fn blender5_full_parity_sculpt_edit_booleans_shapekeys_and_modifiers() {
+        // 1. Blender 5 Sculpt: Scene Project Brush, Multi-Plane Scrape, Add Primitive in Sculpt Mode,
+        //    Customizable Pressure Curve + Stabilizer Stroke, Face Set ops, Gestures & Fairing!
+        let mut target = primitives::make_icosphere(1.5, 3);
+        target.ensure_ray_bvh();
+        let mut sheet = primitives::make_sculpt_grid(4.0, 4.0, 24, 24);
+        for y in &mut sheet.geom.py {
+            *y = 2.0;
+        }
+        sheet.geom.recompute_aabb();
+        sheet.set_mode(MeshMode::Sculpt);
+        let sp = sheet.sculpt_scene_project_dab(
+            &target,
+            [0.0, 2.0, 0.0],
+            [0.0, -1.0, 0.0],
+            BrushParams { kind: BrushKind::SceneProject, radius: 1.2, strength: 1.0, ..Default::default() },
+            5.0,
+        );
+        assert!(sp.modified_vertices > 20, "Scene Project must snap sheet onto target sphere");
+
+        let mp = sheet.sculpt_multi_plane_scrape_dab(
+            [0.0, 1.5, 0.0],
+            [0.0, 1.0, 0.0],
+            [1.0, 0.0, 0.0],
+            1.2,
+            BrushParams { kind: BrushKind::MultiPlaneScrape, radius: 1.0, strength: 0.8, ..Default::default() },
+        );
+        assert!(mp.modified_vertices > 0);
+
+        let before_v = sheet.geom.vertex_count();
+        let added = sheet.sculpt_add_primitive(SculptPrimitiveKind::Cylinder, [3.0, 0.0, 0.0], 1.0, 12);
+        assert!(added.vert_count as usize > before_v);
+        assert!(sheet.face_set_init_from_loose_parts() >= 2);
+        assert!(sheet.face_set_hide_toggle(1) > 0);
+        sheet.visibility_reveal_all();
+
+        // Stabilizer + custom tablet pressure curve stroke
+        sheet.set_mode(MeshMode::Sculpt);
+        sheet.stroke_runner.config.stabilize_enabled = true;
+        sheet.stroke_runner.config.use_pressure_strength = true;
+        sheet.stroke_runner.config.pressure_strength_curve =
+            CurveLut::from_control_points(&[[0.0, 0.0], [0.5, 0.25], [1.0, 1.0]]);
+        sheet.stroke_runner.begin([0.0, 1.5, 0.0]);
+        sheet.begin_sculpt_stroke(BrushKind::Draw, [0.0, 1.5, 0.0]);
+        let st = sheet.sculpt_stroke_tablet_to(
+            [0.8, 1.5, 0.0],
+            [0.0, 1.0, 0.0],
+            BrushParams { kind: BrushKind::Draw, radius: 0.6, strength: 0.1, ..Default::default() },
+            TabletInput { pressure: 0.8, tilt_x: 0.0, tilt_y: 0.0 },
+        );
+        sheet.end_sculpt_stroke();
+        assert!(st.modified_vertices > 0);
+
+        // Pose IK chain, Boundary Bend, Lasso Mask, C1 Biharmonic Fairing & Line Trim
+        assert!(sheet.sculpt_pose_ik_chain([0.0, 1.5, 0.0], [0.4, 1.7, 0.0], 1.0, 3, 0.6) > 0);
+        assert!(sheet.sculpt_boundary_deform([0.0, 1.5, 0.0], [0.0, 1.0, 0.0], [0.0, 0.2, 0.0], 1.0, 0.5, BoundaryDeformMode::Bend) > 0);
+        let poly = [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]];
+        assert!(sheet.lasso_mask(&poly, [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], 1.0) > 10);
+        assert!(sheet.mesh_fairing(true, 4) > 10);
+        let trimmed = sheet.line_trim([2.0, 0.0, 0.0], [1.0, 0.0, 0.0], true);
+        assert!(trimmed.tri_count > 0);
+
+        // 2. Blender 5 Voxel Remesh Attribute Interpolation (preserves vertex colors!)
+        let mut col_sphere = primitives::make_icosphere(1.0, 3);
+        let vc = col_sphere.geom.vertex_count();
+        if let AttrColumn::Vec4(cols) = col_sphere.attrs.ensure_column(AttrDomain::Vertex, semantic::COLOR0, AttrType::Vec4, vc) {
+            for c in cols.iter_mut() {
+                *c = [0.25, 0.75, 0.5, 1.0];
+            }
+        }
+        col_sphere.voxel_remesh(0.15, 1);
+        if let Some(AttrColumn::Vec4(rem_cols)) = col_sphere.attrs.get(AttrDomain::Vertex, semantic::COLOR0) {
+            assert_eq!(rem_cols.len(), col_sphere.geom.vertex_count());
+            assert!((rem_cols[0][1] - 0.75).abs() < 0.05, "voxel remesh must interpolate vertex colors!");
+        } else {
+            panic!("COLOR0 column missing after voxel remesh");
+        }
+
+        // 3. Blender 5 Multiresolution: Conform Base, Apply Base, Reshape & Rebuild Subdivisions!
+        let mut mr = primitives::make_cube(2.0);
+        mr.multires_add_level();
+        mr.multires_add_level();
+        mr.geom.py[0] += 0.4;
+        assert!(mr.multires_conform_base());
+        assert!(mr.multires_apply_base());
+        let mut reb = primitives::make_cube(2.0);
+        reb.subdivide_catmull_clark(2);
+        let rebuilt = reb.multires_rebuild_subdivisions(3);
+        assert_eq!(rebuilt, 2, "Rebuild Subdivisions must recover 2 Catmull-Clark levels from a level-2 cube!");
+
+        // 4. Blender 5 Edit Mode: F (Make Face), J (Connect Path), Grid Fill, Edge Slide (GG),
+        //    Multi-Cut Loop Cut, Extrude Individual/Manifold/Edges, Inset Individual, Dissolve V/F,
+        //    Collapse Edges, Rip/Rip Fill, Edge Split, Shear, To Sphere, Push/Pull, Randomize,
+        //    Symmetrize, Triangulate Beauty, Convex Hull, Smart Edge Loop!
+        let mut hole = primitives::make_grid(4.0, 4.0, 4, 4);
+        hole.attrs.face_select.set(5, true);
+        hole.attrs.face_select.set(6, true);
+        hole.attrs.face_select.set(9, true);
+        hole.attrs.face_select.set(10, true);
+        hole.delete_selected_faces();
+        let gf = hole.grid_fill(2, 0);
+        assert_eq!(gf.face_count, 16, "Grid Fill must patch 2x2 hole with 4 quads back to 16 faces");
+
+        let mut cj = primitives::make_cube(2.0);
+        let before_f = cj.topo.as_ref().unwrap().live_face_count();
+        let jr = cj.connect_vertex_path(0, 2);
+        assert!(jr.face_count as usize > before_f, "Connect Vertex Path (J) must split face");
+
+        let mut lc = primitives::make_cube(2.0);
+        let e0 = lc.topo.as_ref().unwrap().edge_alive.iter_ones().next().unwrap();
+        let mcut = lc.loop_cut_multi(e0, 3, 0.0);
+        assert_eq!(mcut.face_count, 18, "3-cut loop cut around 4 cube faces adds 12 faces -> 18 total");
+
+        let mut es = primitives::make_cube(2.0);
+        es.attrs.edge_select.set(0, true);
+        assert!(es.edge_slide(0.25, true, false) > 0);
+        es.attrs.face_select.set(0, true);
+        es.attrs.face_select.set(1, true);
+        assert!(es.extrude_individual_faces(0.3).face_count > 6);
+        assert!(es.to_sphere(0.5) > 0);
+        assert!(es.shear_vertices(0.2, 0, 1, [0.0; 3]) > 0);
+        assert!(es.push_pull(0.1) > 0);
+        assert!(es.randomize_vertices(0.05, 0.5, 0.5, 42) > 0);
+        let ch = es.convex_hull();
+        assert!(ch.face_count >= 4);
+
+        let mut split_c = primitives::make_cube(2.0);
+        assert_eq!(split_c.select_sharp_edges(0.5), 12);
+        let split_r = split_c.edge_split_selected();
+        assert_eq!(split_r.vert_count, 24, "Edge splitting all 12 sharp cube edges yields 24 verts");
+
+        let mut rip_c = primitives::make_cube(2.0);
+        rip_c.attrs.vert_select.set(0, true);
+        assert!(rip_c.rip_selected_vertices([0.2, 0.2, 0.2], true).vert_count > 8);
+
+        let mut tri_c = primitives::make_cube(2.0);
+        assert_eq!(tri_c.triangulate_faces(TriangulateMethod::Beauty).face_count, 12);
+
+        // 5. Blender 5 Manifold Mesh Booleans (Union, Difference, Intersect)
+        let mut ba = primitives::make_cube(2.0);
+        let mut bb = primitives::make_cube(2.0);
+        for x in &mut bb.geom.px { *x += 0.8; }
+        bb.geom.recompute_aabb();
+        let diff_res = ba.mesh_boolean(&bb.geom, BooleanOp::Difference);
+        assert!(diff_res.tri_count > 12, "Boolean Difference must split & cap overlapping cubes");
+
+        let mut ba2 = primitives::make_cube(2.0);
+        let isect_res = ba2.mesh_boolean(&bb.geom, BooleanOp::Intersect);
+        assert!(isect_res.tri_count >= 12);
+
+        // 6. Shape Keys / Blendshapes
+        let mut sk = primitives::make_cube(2.0);
+        sk.shape_keys.capture_basis(&sk.geom);
+        sk.geom.py[0] += 1.0;
+        let k0 = sk.add_shape_key_from_current("Smile");
+        sk.shape_keys.set_weight(k0, 0.5);
+        assert!(sk.evaluate_shape_keys());
+        assert!((sk.geom.py[0] - (sk.shape_keys.basis_py[0] + 0.5)).abs() < 1e-4);
+
+        // 7. Blender 5 Modifiers (Circular Array, Lattice FFD, SimpleDeform, CurveToTube, ScatterOnSurface, Shrinkwrap)
+        let mut mcube = primitives::make_cube(1.0);
+        mcube.modifiers.push(
+            "CircularArray",
+            Modifier::Array {
+                count: 4,
+                offset: [0.0, 0.0, 0.0],
+                circular: true,
+                circular_axis: 1,
+                circular_angle_rad: std::f32::consts::TAU,
+                randomize_pos: 0.0,
+                seed: 1,
+            },
+        );
+        mcube.modifiers.push("SimpleDeform", Modifier::SimpleDeform { mode: SimpleDeformMode::Twist, factor: 0.5, axis: 1 });
+        mcube.modifiers.push("SmoothByAngle", Modifier::SmoothByAngle { angle_degrees: 30.0 });
+        let meval = mcube.evaluate_modifiers();
+        assert_eq!(meval.geom.vertex_count(), 32);
+
+        let mut tube_host = primitives::make_cube(1.0);
+        tube_host.modifiers.push(
+            "CurveToTube",
+            Modifier::CurveToTube {
+                points: vec![[0.0, 0.0, 0.0], [1.0, 0.5, 0.0], [2.0, 0.0, 0.0]],
+                radius: 0.2,
+                segments: 8,
+                cap_ends: true,
+            },
+        );
+        let tube = tube_host.evaluate_modifiers();
+        assert!(tube.geom.tri_count() >= 32);
+
+        let mut scatter_host = primitives::make_grid(4.0, 4.0, 4, 4);
+        let inst = primitives::make_cube(0.2);
+        scatter_host.modifiers.push(
+            "Scatter",
+            Modifier::ScatterOnSurface {
+                instance_mesh: inst.geom,
+                count: 5,
+                seed: 7,
+                scale_min: 0.8,
+                scale_max: 1.2,
+                align_normal: true,
+            },
+        );
+        let scattered = scatter_host.evaluate_modifiers();
+        assert_eq!(scattered.geom.vertex_count(), 25 + 5 * 8);
     }
 }

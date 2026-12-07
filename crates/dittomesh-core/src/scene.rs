@@ -3,11 +3,13 @@
 use std::collections::BTreeMap;
 
 use crate::attr::AttributeStore;
+use crate::boolean::{self, BooleanOp};
 use crate::cad_bridge::{self, CadFaceRef};
 use crate::decimate;
 use crate::dirty::{DirtyRange, DirtyTracker};
 use crate::edit::{self, EditResult};
 use crate::edit_advanced;
+use crate::edit_b5::{self, MiterMode, TriangulateMethod};
 use crate::edit_ops;
 use crate::geometry::GeometryStore;
 use crate::modifiers::ModifierStack;
@@ -16,7 +18,12 @@ use crate::pbvh::{Pbvh, RayHit};
 use crate::ray_bvh::RayBvh;
 use crate::remesh;
 use crate::sculpt::{BrushAlpha, BrushKind, BrushParams, DabResult, FalloffCurve, SculptStroke};
+use crate::sculpt_b5::{
+    self, BoundaryDeformMode, DyntopoMode, SculptPrimitiveKind, StrokeConfig, StrokeRunner,
+    TabletInput,
+};
 use crate::sculpt_filters::{self, AutoMaskFlags, ClothForceKind, ColorFilterKind, MeshFilterKind};
+use crate::shapekeys::ShapeKeyStack;
 use crate::skin::SkinData;
 use crate::subdiv;
 use crate::topology::HalfEdgeMesh;
@@ -51,7 +58,9 @@ pub struct Mesh {
     pub pbvh: Pbvh,
     pub ray_bvh: RayBvh,
     pub stroke: SculptStroke,
+    pub stroke_runner: StrokeRunner,
     pub multires: MultiresStack,
+    pub shape_keys: ShapeKeyStack,
     pub modifiers: ModifierStack,
     pub skin: SkinData,
     pub dirty: DirtyTracker,
@@ -99,7 +108,9 @@ impl Mesh {
             pbvh: Pbvh::new(),
             ray_bvh: RayBvh::new(),
             stroke: SculptStroke::default(),
+            stroke_runner: StrokeRunner::new(StrokeConfig::default()),
             multires: MultiresStack::default(),
+            shape_keys: ShapeKeyStack::default(),
             modifiers: ModifierStack::default(),
             skin: SkinData::default(),
             dirty,
@@ -942,6 +953,506 @@ impl Mesh {
 
     pub fn select_by_cad_face(&mut self, body_id: u64, cad_face_id: u32) -> u32 {
         cad_bridge::select_by_cad_face(&mut self.attrs, body_id, cad_face_id)
+    }
+
+    // --- Blender 5 Sculpt Mode, Multires, Fairing, Face Sets & Gestures ---
+
+    pub fn sculpt_scene_project_dab(
+        &mut self,
+        target: &Mesh,
+        center: [f32; 3],
+        project_dir: [f32; 3],
+        params: BrushParams,
+        max_dist: f32,
+    ) -> DabResult {
+        let mut tmp_bvh;
+        let bvh_ref = if target.ray_bvh.valid {
+            &target.ray_bvh
+        } else {
+            tmp_bvh = RayBvh::new();
+            tmp_bvh.build(&target.geom);
+            &tmp_bvh
+        };
+        self.ray_bvh.invalidate();
+        sculpt_b5::sculpt_scene_project_dab(
+            &mut self.geom,
+            &self.attrs,
+            &mut self.pbvh,
+            &mut self.dirty,
+            &target.geom,
+            bvh_ref,
+            center,
+            project_dir,
+            params,
+            max_dist,
+        )
+    }
+
+    pub fn sculpt_multi_plane_scrape_dab(
+        &mut self,
+        center: [f32; 3],
+        normal: [f32; 3],
+        stroke_dir: [f32; 3],
+        plane_angle_rad: f32,
+        params: BrushParams,
+    ) -> DabResult {
+        self.ray_bvh.invalidate();
+        sculpt_b5::sculpt_multi_plane_scrape_dab(
+            &mut self.geom,
+            &self.attrs,
+            &mut self.pbvh,
+            &mut self.dirty,
+            center,
+            normal,
+            stroke_dir,
+            plane_angle_rad,
+            params,
+        )
+    }
+
+    pub fn sculpt_simplify_dab(&mut self, center: [f32; 3], radius: f32, detail_size: f32) -> u32 {
+        self.ray_bvh.invalidate();
+        sculpt_b5::sculpt_simplify_dab(
+            &mut self.geom,
+            &mut self.topo,
+            &mut self.attrs,
+            &mut self.pbvh,
+            &mut self.dirty,
+            center,
+            radius,
+            detail_size,
+        )
+    }
+
+    pub fn sculpt_add_primitive(
+        &mut self,
+        kind: SculptPrimitiveKind,
+        center: [f32; 3],
+        size: f32,
+        subdivisions: u32,
+    ) -> EditResult {
+        self.ray_bvh.invalidate();
+        sculpt_b5::sculpt_add_primitive(
+            &mut self.geom,
+            &mut self.topo,
+            &mut self.attrs,
+            &mut self.pbvh,
+            &mut self.dirty,
+            Some(&mut self.undo),
+            kind,
+            center,
+            size,
+            subdivisions,
+        )
+    }
+
+    /// Evaluates a Blender 5 tablet stroke step (stabilizer, pressure curves, jitter, rake, live per-dab Dyntopo).
+    pub fn sculpt_stroke_tablet_to(
+        &mut self,
+        target: [f32; 3],
+        normal_hint: [f32; 3],
+        params: BrushParams,
+        tablet: TabletInput,
+    ) -> DabResult {
+        let dabs = self.stroke_runner.advance(target, params, tablet);
+        let dyntopo_mode = self.stroke_runner.config.dyntopo_mode;
+        let dyntopo_detail = self.stroke_runner.config.dyntopo_detail_size;
+        let mut total = DabResult {
+            touched_leaves: 0,
+            modified_vertices: 0,
+        };
+        for (pos, eff_params, _angle) in dabs {
+            if dyntopo_mode != DyntopoMode::Disabled && dyntopo_detail > 1e-5 {
+                self.dyntopo_refine_in_sphere(pos, eff_params.radius, dyntopo_detail);
+                self.set_mode(MeshMode::Sculpt);
+            }
+            let r = self.sculpt_dab(pos, normal_hint, eff_params);
+            total.touched_leaves += r.touched_leaves;
+            total.modified_vertices += r.modified_vertices;
+        }
+        total
+    }
+
+    pub fn sculpt_pose_ik_chain(
+        &mut self,
+        origin: [f32; 3],
+        target: [f32; 3],
+        radius: f32,
+        segments: u32,
+        strength: f32,
+    ) -> u32 {
+        self.ray_bvh.invalidate();
+        sculpt_b5::sculpt_pose_ik_chain(
+            &mut self.geom,
+            &self.attrs,
+            &mut self.pbvh,
+            &mut self.dirty,
+            origin,
+            target,
+            radius,
+            segments,
+            strength,
+        )
+    }
+
+    pub fn sculpt_boundary_deform(
+        &mut self,
+        center: [f32; 3],
+        normal: [f32; 3],
+        drag_delta: [f32; 3],
+        radius: f32,
+        strength: f32,
+        mode: BoundaryDeformMode,
+    ) -> u32 {
+        self.ray_bvh.invalidate();
+        sculpt_b5::sculpt_boundary_deform(
+            &mut self.geom,
+            &self.attrs,
+            &mut self.pbvh,
+            &mut self.dirty,
+            center,
+            normal,
+            drag_delta,
+            radius,
+            strength,
+            mode,
+        )
+    }
+
+    pub fn face_set_init_from_loose_parts(&mut self) -> u32 {
+        sculpt_b5::face_set_init_from_loose_parts(&mut self.geom, &mut self.attrs)
+    }
+
+    pub fn face_set_init_from_sharp_edges(&mut self) -> u32 {
+        self.ensure_topology();
+        sculpt_b5::face_set_init_from_edge_boundaries(&self.geom, self.topo.as_ref().unwrap(), &mut self.attrs, false)
+    }
+
+    pub fn face_set_init_from_uv_seams(&mut self) -> u32 {
+        self.ensure_topology();
+        sculpt_b5::face_set_init_from_edge_boundaries(&self.geom, self.topo.as_ref().unwrap(), &mut self.attrs, true)
+    }
+
+    pub fn face_set_grow_shrink(&mut self, target_face_set: i32, grow: bool) -> u32 {
+        sculpt_b5::face_set_grow_shrink(&mut self.geom, &mut self.attrs, target_face_set, grow)
+    }
+
+    pub fn face_set_hide_toggle(&mut self, keep_face_set: i32) -> u32 {
+        sculpt_b5::face_set_hide_toggle(&self.geom, &mut self.attrs, keep_face_set)
+    }
+
+    pub fn visibility_reveal_all(&mut self) {
+        sculpt_b5::visibility_reveal_all(&mut self.attrs);
+    }
+
+    pub fn visibility_invert(&mut self) -> u32 {
+        sculpt_b5::visibility_invert(&self.geom, &mut self.attrs)
+    }
+
+    pub fn box_hide(&mut self, min: [f32; 3], max: [f32; 3], hide: bool) -> u32 {
+        sculpt_b5::box_hide(&self.geom, &mut self.attrs, min, max, hide)
+    }
+
+    pub fn box_face_set(&mut self, min: [f32; 3], max: [f32; 3], face_set_id: i32) -> u32 {
+        sculpt_b5::box_face_set(&self.geom, &mut self.attrs, min, max, face_set_id)
+    }
+
+    pub fn lasso_mask(&mut self, poly_2d: &[[f32; 2]], axis_u: [f32; 3], axis_v: [f32; 3], value: f32) -> u32 {
+        sculpt_b5::lasso_mask(&self.geom, &mut self.attrs, poly_2d, axis_u, axis_v, value)
+    }
+
+    pub fn lasso_hide(&mut self, poly_2d: &[[f32; 2]], axis_u: [f32; 3], axis_v: [f32; 3], hide: bool) -> u32 {
+        sculpt_b5::lasso_hide(&self.geom, &mut self.attrs, poly_2d, axis_u, axis_v, hide)
+    }
+
+    pub fn lasso_face_set(&mut self, poly_2d: &[[f32; 2]], axis_u: [f32; 3], axis_v: [f32; 3], face_set_id: i32) -> u32 {
+        sculpt_b5::lasso_face_set(&self.geom, &mut self.attrs, poly_2d, axis_u, axis_v, face_set_id)
+    }
+
+    pub fn line_trim(&mut self, plane_origin: [f32; 3], plane_normal: [f32; 3], fill_cap: bool) -> EditResult {
+        self.ray_bvh.invalidate();
+        sculpt_b5::line_trim(
+            &mut self.geom,
+            &mut self.topo,
+            &mut self.attrs,
+            &mut self.pbvh,
+            &mut self.dirty,
+            Some(&mut self.undo),
+            plane_origin,
+            plane_normal,
+            fill_cap,
+        )
+    }
+
+    pub fn box_trim(&mut self, min: [f32; 3], max: [f32; 3]) -> EditResult {
+        self.ray_bvh.invalidate();
+        sculpt_b5::box_trim(
+            &mut self.geom,
+            &mut self.topo,
+            &mut self.attrs,
+            &mut self.pbvh,
+            &mut self.dirty,
+            Some(&mut self.undo),
+            min,
+            max,
+        )
+    }
+
+    pub fn mesh_fairing(&mut self, tangency_c1: bool, iterations: u32) -> u32 {
+        self.ray_bvh.invalidate();
+        sculpt_b5::mesh_fairing(&mut self.geom, &self.attrs, &mut self.pbvh, &mut self.dirty, tangency_c1, iterations)
+    }
+
+    // --- Blender 5 Multiresolution Extensions ---
+
+    pub fn multires_conform_base(&mut self) -> bool {
+        self.ray_bvh.invalidate();
+        self.multires.conform_base(
+            &mut self.geom,
+            &mut self.topo,
+            &mut self.attrs,
+            &mut self.pbvh,
+            &mut self.dirty,
+        )
+    }
+
+    pub fn multires_apply_base(&mut self) -> bool {
+        self.ray_bvh.invalidate();
+        self.multires.apply_base(
+            &mut self.geom,
+            &mut self.topo,
+            &mut self.attrs,
+            &mut self.pbvh,
+            &mut self.dirty,
+        )
+    }
+
+    pub fn multires_reshape_from(&mut self, source: &Mesh) -> bool {
+        self.ray_bvh.invalidate();
+        self.multires.reshape_from(&source.geom, &mut self.geom, &mut self.pbvh, &mut self.dirty)
+    }
+
+    pub fn multires_rebuild_subdivisions(&mut self, max_levels: u32) -> u32 {
+        self.ensure_topology();
+        self.multires.rebuild_subdivisions(&self.geom, self.topo.as_ref().unwrap(), max_levels)
+    }
+
+    // --- Blender 5 Edit Mode, Booleans & Shape Keys ---
+
+    pub fn make_edge_or_face(&mut self) -> EditResult {
+        self.ray_bvh.invalidate();
+        self.ensure_topology();
+        let topo = self.topo.as_mut().unwrap();
+        edit_b5::make_edge_or_face(&mut self.geom, topo, &mut self.attrs, &mut self.pbvh, &mut self.dirty, Some(&mut self.undo))
+    }
+
+    pub fn connect_vertex_path(&mut self, v_start: u32, v_end: u32) -> EditResult {
+        self.ray_bvh.invalidate();
+        self.ensure_topology();
+        let topo = self.topo.as_mut().unwrap();
+        edit_b5::connect_vertex_path(&mut self.geom, topo, &mut self.attrs, &mut self.pbvh, &mut self.dirty, Some(&mut self.undo), v_start, v_end)
+    }
+
+    pub fn grid_fill(&mut self, span: u32, offset: i32) -> EditResult {
+        self.ray_bvh.invalidate();
+        self.ensure_topology();
+        let topo = self.topo.as_mut().unwrap();
+        edit_b5::grid_fill(&mut self.geom, topo, &mut self.attrs, &mut self.pbvh, &mut self.dirty, Some(&mut self.undo), span, offset)
+    }
+
+    pub fn edge_slide(&mut self, factor: f32, clamp: bool, even: bool) -> u32 {
+        self.ray_bvh.invalidate();
+        self.ensure_topology();
+        edit_b5::edge_slide(&mut self.geom, self.topo.as_ref().unwrap(), &self.attrs, &mut self.pbvh, &mut self.dirty, Some(&mut self.undo), factor, clamp, even)
+    }
+
+    pub fn loop_cut_multi(&mut self, start_edge: u32, cuts: u32, offset: f32) -> EditResult {
+        self.ray_bvh.invalidate();
+        self.ensure_topology();
+        let topo = self.topo.as_mut().unwrap();
+        edit_b5::loop_cut_multi(&mut self.geom, topo, &mut self.attrs, &mut self.pbvh, &mut self.dirty, Some(&mut self.undo), start_edge, cuts, offset)
+    }
+
+    pub fn extrude_individual_faces(&mut self, distance: f32) -> EditResult {
+        self.ray_bvh.invalidate();
+        self.ensure_topology();
+        let topo = self.topo.as_mut().unwrap();
+        edit_b5::extrude_individual_faces(&mut self.geom, topo, &mut self.attrs, &mut self.pbvh, &mut self.dirty, Some(&mut self.undo), distance)
+    }
+
+    pub fn extrude_manifold(&mut self, distance: f32) -> EditResult {
+        self.ray_bvh.invalidate();
+        self.ensure_topology();
+        let topo = self.topo.as_mut().unwrap();
+        edit_b5::extrude_manifold(&mut self.geom, topo, &mut self.attrs, &mut self.pbvh, &mut self.dirty, Some(&mut self.undo), distance)
+    }
+
+    pub fn extrude_edges(&mut self, offset: [f32; 3]) -> EditResult {
+        self.ray_bvh.invalidate();
+        self.ensure_topology();
+        let topo = self.topo.as_mut().unwrap();
+        edit_b5::extrude_edges(&mut self.geom, topo, &mut self.attrs, &mut self.pbvh, &mut self.dirty, Some(&mut self.undo), offset)
+    }
+
+    pub fn inset_faces_ex(&mut self, thickness: f32, depth: f32, individual: bool, outset: bool) -> EditResult {
+        self.ray_bvh.invalidate();
+        self.ensure_topology();
+        let topo = self.topo.as_mut().unwrap();
+        edit_b5::inset_faces_ex(&mut self.geom, topo, &mut self.attrs, &mut self.pbvh, &mut self.dirty, Some(&mut self.undo), thickness, depth, individual, outset)
+    }
+
+    pub fn dissolve_selected_vertices(&mut self) -> EditResult {
+        self.ray_bvh.invalidate();
+        self.ensure_topology();
+        let topo = self.topo.as_mut().unwrap();
+        edit_b5::dissolve_selected_vertices(&mut self.geom, topo, &mut self.attrs, &mut self.pbvh, &mut self.dirty, Some(&mut self.undo))
+    }
+
+    pub fn dissolve_selected_faces(&mut self) -> EditResult {
+        self.ray_bvh.invalidate();
+        self.ensure_topology();
+        let topo = self.topo.as_mut().unwrap();
+        edit_b5::dissolve_selected_faces(&mut self.geom, topo, &mut self.attrs, &mut self.pbvh, &mut self.dirty, Some(&mut self.undo))
+    }
+
+    pub fn collapse_selected_edges(&mut self) -> EditResult {
+        self.ray_bvh.invalidate();
+        self.ensure_topology();
+        let topo = self.topo.as_mut().unwrap();
+        edit_b5::collapse_selected_edges(&mut self.geom, topo, &mut self.attrs, &mut self.pbvh, &mut self.dirty, Some(&mut self.undo))
+    }
+
+    pub fn edge_split_selected(&mut self) -> EditResult {
+        self.ray_bvh.invalidate();
+        self.ensure_topology();
+        let topo = self.topo.as_mut().unwrap();
+        edit_b5::edge_split_selected(&mut self.geom, topo, &mut self.attrs, &mut self.pbvh, &mut self.dirty, Some(&mut self.undo))
+    }
+
+    pub fn rip_selected_vertices(&mut self, offset: [f32; 3], fill: bool) -> EditResult {
+        self.ray_bvh.invalidate();
+        self.ensure_topology();
+        let topo = self.topo.as_mut().unwrap();
+        edit_b5::rip_selected_vertices(&mut self.geom, topo, &mut self.attrs, &mut self.pbvh, &mut self.dirty, Some(&mut self.undo), offset, fill)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn bevel_edges_b5(
+        &mut self,
+        width: f32,
+        segments: u32,
+        profile: f32,
+        clamp_overlap: bool,
+        angle_limit_rad: f32,
+        use_weights: bool,
+        miter: MiterMode,
+    ) -> EditResult {
+        self.ray_bvh.invalidate();
+        self.ensure_topology();
+        let topo = self.topo.as_mut().unwrap();
+        edit_b5::bevel_edges_b5(
+            &mut self.geom,
+            topo,
+            &mut self.attrs,
+            &mut self.pbvh,
+            &mut self.dirty,
+            Some(&mut self.undo),
+            width,
+            segments,
+            profile,
+            clamp_overlap,
+            angle_limit_rad,
+            use_weights,
+            miter,
+        )
+    }
+
+    pub fn shear_vertices(&mut self, factor: f32, shear_axis: usize, ortho_axis: usize, pivot: [f32; 3]) -> u32 {
+        self.ray_bvh.invalidate();
+        edit_b5::shear_vertices(&mut self.geom, &self.attrs, &mut self.pbvh, &mut self.dirty, factor, shear_axis, ortho_axis, pivot)
+    }
+
+    pub fn to_sphere(&mut self, factor: f32) -> u32 {
+        self.ray_bvh.invalidate();
+        edit_b5::to_sphere(&mut self.geom, &self.attrs, &mut self.pbvh, &mut self.dirty, factor)
+    }
+
+    pub fn push_pull(&mut self, distance: f32) -> u32 {
+        self.ray_bvh.invalidate();
+        edit_b5::push_pull(&mut self.geom, &self.attrs, &mut self.pbvh, &mut self.dirty, distance)
+    }
+
+    pub fn randomize_vertices(&mut self, amount: f32, uniform: f32, normal_bias: f32, seed: u64) -> u32 {
+        self.ray_bvh.invalidate();
+        edit_b5::randomize_vertices(&mut self.geom, &self.attrs, &mut self.pbvh, &mut self.dirty, amount, uniform, normal_bias, seed)
+    }
+
+    pub fn symmetrize_mesh(&mut self, axis: u32, weld_threshold: f32) -> EditResult {
+        self.ray_bvh.invalidate();
+        self.ensure_topology();
+        let topo = self.topo.as_mut().unwrap();
+        edit_b5::symmetrize_mesh(&mut self.geom, topo, &mut self.attrs, &mut self.pbvh, &mut self.dirty, Some(&mut self.undo), axis, weld_threshold)
+    }
+
+    pub fn degenerate_dissolve(&mut self, threshold: f32) -> EditResult {
+        self.ray_bvh.invalidate();
+        self.ensure_topology();
+        let topo = self.topo.as_mut().unwrap();
+        edit_b5::degenerate_dissolve(&mut self.geom, topo, &mut self.attrs, &mut self.pbvh, &mut self.dirty, Some(&mut self.undo), threshold)
+    }
+
+    pub fn triangulate_faces(&mut self, method: TriangulateMethod) -> EditResult {
+        self.ray_bvh.invalidate();
+        self.ensure_topology();
+        let topo = self.topo.as_mut().unwrap();
+        edit_b5::triangulate_faces(&mut self.geom, topo, &mut self.attrs, &mut self.pbvh, &mut self.dirty, Some(&mut self.undo), method)
+    }
+
+    pub fn split_non_planar_faces(&mut self, angle_limit_rad: f32) -> EditResult {
+        self.ray_bvh.invalidate();
+        self.ensure_topology();
+        let topo = self.topo.as_mut().unwrap();
+        edit_b5::split_non_planar_faces(&mut self.geom, topo, &mut self.attrs, &mut self.pbvh, &mut self.dirty, Some(&mut self.undo), angle_limit_rad)
+    }
+
+    pub fn convex_hull(&mut self) -> EditResult {
+        self.ray_bvh.invalidate();
+        self.ensure_topology();
+        let topo = self.topo.as_mut().unwrap();
+        edit_b5::convex_hull(&mut self.geom, topo, &mut self.attrs, &mut self.pbvh, &mut self.dirty, Some(&mut self.undo))
+    }
+
+    pub fn select_sharp_edges(&mut self, angle_rad: f32) -> u32 {
+        self.ensure_topology();
+        edit_b5::select_sharp_edges(&self.geom, self.topo.as_ref().unwrap(), &mut self.attrs, angle_rad)
+    }
+
+    pub fn select_edge_loop_smart(&mut self, start_edge: u32, stop_at_seams: bool, stop_at_sharp: bool) -> Vec<u32> {
+        self.ensure_topology();
+        edit_b5::select_edge_loop_smart(self.topo.as_ref().unwrap(), &mut self.attrs, start_edge, stop_at_seams, stop_at_sharp)
+    }
+
+    pub fn mesh_boolean(&mut self, operand: &GeometryStore, op: BooleanOp) -> EditResult {
+        self.ray_bvh.invalidate();
+        boolean::mesh_boolean(
+            &mut self.geom,
+            &mut self.topo,
+            &mut self.attrs,
+            &mut self.pbvh,
+            &mut self.dirty,
+            Some(&mut self.undo),
+            operand,
+            op,
+        )
+    }
+
+    pub fn add_shape_key_from_current(&mut self, name: impl Into<String>) -> usize {
+        self.shape_keys.add_key_from_current(name, &self.geom)
+    }
+
+    pub fn evaluate_shape_keys(&mut self) -> bool {
+        self.ray_bvh.invalidate();
+        self.shape_keys.evaluate(&mut self.geom, &mut self.pbvh, &mut self.dirty)
     }
 
     // --- Zero-Copy Render Sync (moonshine 48B layout + raw SoA) ---
