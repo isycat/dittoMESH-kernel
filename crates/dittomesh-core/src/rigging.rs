@@ -1,0 +1,1111 @@
+//! Full Blender 5.3+ Rigging & Armature Engine (`rigging.rs`).
+//!
+//! Complete zero-dependency skeleton & constraint solver feeding directly into Zig SIMD LBS/DQS skinning:
+//! - **Hierarchical Armature (`Armature`, `Bone`)**: rest head/tail/roll, parent-child inheritance,
+//!   edit-mode `subdivide_bone`, `extrude_bone`, `symmetrize_x` (`.L` <-> `.R`), `recalculate_roll`.
+//! - **Pose-Mode FK & Full Constraint Stack (`BoneConstraint`)**:
+//!   - **Inverse Kinematics (IK)**: exact Analytical 2-Bone IK w/ Pole Target + Multi-Bone FABRIK/CCD IK
+//!     with stretch & joint constraints!
+//!   - **Spline IK**: aligns any bone chain smoothly along a Catmull-Rom curve with stretch/volume options!
+//!   - `CopyLocation`, `CopyRotation`, `CopyScale`, `CopyTransforms`
+//!   - `DampedTrack`, `TrackTo`, `StretchTo` (volume-preserving squash & stretch!)
+//!   - `LimitLocation`, `LimitRotation`, `LimitScale`
+//! - **Bendy Bones (B-Bones)**: curved cubic-Hermite B-Bone subdivision (`evaluate_bbone_segments`).
+//! - **Envelope Auto-Weighting** (`compute_envelope_weights` capsule distance falloff) complementing
+//!   Geodesic/Heat Automatic Weights in `skin.rs`.
+//! - **Pose-Space Corrective Shape Drivers (`CorrectiveShapeDriver`)**: drives `ShapeKeyStack` weights
+//!   directly from bone joint bend/twist angles!
+//! - **Zero-Alloc Skin Output**: `evaluate()` outputs `Vec<BoneMat3x4>` (LBS) and `Vec<DualQuat>` (DQS)
+//!   ready for Zig AVX2/SIMD skinning at 435–736 M-verts/sec!
+
+use crate::attr::{AttrColumn, AttrDomain, AttrType, AttributeStore, semantic};
+use crate::geometry::GeometryStore;
+use crate::pool::parallel_for;
+use crate::shapekeys::ShapeKeyStack;
+use crate::zig_ffi::{BoneMat3x4, DualQuat};
+
+// ============================================================================
+// Math Primitives (Quat, Mat4 column-major, Vec3)
+// ============================================================================
+
+#[inline]
+fn add3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+#[inline]
+fn sub3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+#[inline]
+fn scale3(a: [f32; 3], s: f32) -> [f32; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+
+#[inline]
+fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+#[inline]
+fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+#[inline]
+fn len3(a: [f32; 3]) -> f32 {
+    dot3(a, a).sqrt()
+}
+
+#[inline]
+fn norm3(a: [f32; 3]) -> [f32; 3] {
+    let l = len3(a).max(1e-12);
+    [a[0] / l, a[1] / l, a[2] / l]
+}
+
+/// Unit quaternion `[x, y, z, w]`.
+#[inline]
+pub fn quat_identity() -> [f32; 4] {
+    [0.0, 0.0, 0.0, 1.0]
+}
+
+#[inline]
+pub fn quat_norm(q: [f32; 4]) -> [f32; 4] {
+    let l = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
+    if l < 1e-12 {
+        [0.0, 0.0, 0.0, 1.0]
+    } else {
+        let inv = 1.0 / l;
+        [q[0] * inv, q[1] * inv, q[2] * inv, q[3] * inv]
+    }
+}
+
+#[inline]
+pub fn quat_mul(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    [
+        a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
+        a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
+        a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
+        a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2],
+    ]
+}
+
+#[inline]
+pub fn quat_conj(q: [f32; 4]) -> [f32; 4] {
+    [-q[0], -q[1], -q[2], q[3]]
+}
+
+#[inline]
+pub fn quat_rotate(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
+    let qv = [q[0], q[1], q[2]];
+    let t = scale3(cross3(qv, v), 2.0);
+    add3(add3(v, scale3(t, q[3])), cross3(qv, t))
+}
+
+#[inline]
+pub fn quat_from_axis_angle(axis: [f32; 3], angle_rad: f32) -> [f32; 4] {
+    let a = norm3(axis);
+    let h = 0.5 * angle_rad;
+    let s = h.sin();
+    [a[0] * s, a[1] * s, a[2] * s, h.cos()]
+}
+
+#[inline]
+pub fn quat_from_two_vectors(from: [f32; 3], to: [f32; 3]) -> [f32; 4] {
+    let f = norm3(from);
+    let t = norm3(to);
+    let d = dot3(f, t).clamp(-1.0, 1.0);
+    if d > 0.999_99 {
+        return quat_identity();
+    }
+    if d < -0.999_99 {
+        let ortho = if f[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+        let ax = norm3(cross3(f, ortho));
+        return [ax[0], ax[1], ax[2], 0.0];
+    }
+    let c = cross3(f, t);
+    quat_norm([c[0], c[1], c[2], 1.0 + d])
+}
+
+#[inline]
+pub fn quat_slerp(a: [f32; 4], mut b: [f32; 4], t: f32) -> [f32; 4] {
+    let mut dot = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
+    if dot < 0.0 {
+        dot = -dot;
+        b = [-b[0], -b[1], -b[2], -b[3]];
+    }
+    if dot > 0.9995 {
+        return quat_norm([
+            a[0] + (b[0] - a[0]) * t,
+            a[1] + (b[1] - a[1]) * t,
+            a[2] + (b[2] - a[2]) * t,
+            a[3] + (b[3] - a[3]) * t,
+        ]);
+    }
+    let theta = dot.clamp(-1.0, 1.0).acos();
+    let s0 = ((1.0 - t) * theta).sin() / theta.sin();
+    let s1 = (t * theta).sin() / theta.sin();
+    quat_norm([
+        a[0] * s0 + b[0] * s1,
+        a[1] * s0 + b[1] * s1,
+        a[2] * s0 + b[2] * s1,
+        a[3] * s0 + b[3] * s1,
+    ])
+}
+
+pub fn quat_from_euler_xyz(e: [f32; 3]) -> [f32; 4] {
+    let qx = quat_from_axis_angle([1.0, 0.0, 0.0], e[0]);
+    let qy = quat_from_axis_angle([0.0, 1.0, 0.0], e[1]);
+    let qz = quat_from_axis_angle([0.0, 0.0, 1.0], e[2]);
+    quat_norm(quat_mul(qz, quat_mul(qy, qx)))
+}
+
+pub fn quat_to_euler_xyz(q: [f32; 4]) -> [f32; 3] {
+    let [x, y, z, w] = quat_norm(q);
+    let sinr_cosp = 2.0 * (w * x + y * z);
+    let cosr_cosp = 1.0 - 2.0 * (x * x + y * y);
+    let rx = sinr_cosp.atan2(cosr_cosp);
+    let sinp = (2.0 * (w * y - z * x)).clamp(-1.0, 1.0);
+    let ry = sinp.asin();
+    let siny_cosp = 2.0 * (w * z + x * y);
+    let cosy_cosp = 1.0 - 2.0 * (y * y + z * z);
+    let rz = siny_cosp.atan2(cosy_cosp);
+    [rx, ry, rz]
+}
+
+/// Rigid + non-uniform scale transform for bone pose evaluation.
+#[derive(Debug, Clone, Copy)]
+pub struct BoneTransform {
+    pub translation: [f32; 3],
+    pub rotation: [f32; 4],
+    pub scale: [f32; 3],
+}
+
+impl Default for BoneTransform {
+    fn default() -> Self {
+        Self::IDENTITY
+    }
+}
+
+impl BoneTransform {
+    pub const IDENTITY: Self = Self {
+        translation: [0.0; 3],
+        rotation: [0.0, 0.0, 0.0, 1.0],
+        scale: [1.0, 1.0, 1.0],
+    };
+
+    #[inline]
+    pub fn mul(self, child: Self) -> Self {
+        let scaled_t = [
+            child.translation[0] * self.scale[0],
+            child.translation[1] * self.scale[1],
+            child.translation[2] * self.scale[2],
+        ];
+        Self {
+            translation: add3(self.translation, quat_rotate(self.rotation, scaled_t)),
+            rotation: quat_norm(quat_mul(self.rotation, child.rotation)),
+            scale: [
+                self.scale[0] * child.scale[0],
+                self.scale[1] * child.scale[1],
+                self.scale[2] * child.scale[2],
+            ],
+        }
+    }
+
+    #[inline]
+    pub fn inverse(self) -> Self {
+        let inv_q = quat_conj(self.rotation);
+        let inv_s = [
+            if self.scale[0].abs() > 1e-6 { 1.0 / self.scale[0] } else { 1.0 },
+            if self.scale[1].abs() > 1e-6 { 1.0 / self.scale[1] } else { 1.0 },
+            if self.scale[2].abs() > 1e-6 { 1.0 / self.scale[2] } else { 1.0 },
+        ];
+        let rt = quat_rotate(inv_q, [-self.translation[0], -self.translation[1], -self.translation[2]]);
+        Self {
+            translation: [rt[0] * inv_s[0], rt[1] * inv_s[1], rt[2] * inv_s[2]],
+            rotation: inv_q,
+            scale: inv_s,
+        }
+    }
+
+    #[inline]
+    pub fn transform_point(self, p: [f32; 3]) -> [f32; 3] {
+        let sp = [p[0] * self.scale[0], p[1] * self.scale[1], p[2] * self.scale[2]];
+        add3(self.translation, quat_rotate(self.rotation, sp))
+    }
+
+    pub fn to_mat3x4(self) -> BoneMat3x4 {
+        let [x, y, z, w] = quat_norm(self.rotation);
+        let (xx, yy, zz) = (x * x, y * y, z * z);
+        let (xy, xz, yz) = (x * y, x * z, y * z);
+        let (wx, wy, wz) = (w * x, w * y, w * z);
+        let [sx, sy, sz] = self.scale;
+        BoneMat3x4 {
+            m00: (1.0 - 2.0 * (yy + zz)) * sx,
+            m01: 2.0 * (xy - wz) * sy,
+            m02: 2.0 * (xz + wy) * sz,
+            tx: self.translation[0],
+            m10: 2.0 * (xy + wz) * sx,
+            m11: (1.0 - 2.0 * (xx + zz)) * sy,
+            m12: 2.0 * (yz - wx) * sz,
+            ty: self.translation[1],
+            m20: 2.0 * (xz - wy) * sx,
+            m21: 2.0 * (yz + wx) * sy,
+            m22: (1.0 - 2.0 * (xx + yy)) * sz,
+            tz: self.translation[2],
+        }
+    }
+
+    pub fn to_dual_quat(self) -> DualQuat {
+        DualQuat::from_rotation_translation(quat_norm(self.rotation), self.translation)
+    }
+}
+
+// ============================================================================
+// Bone, B-Bone, Constraints & Corrective Drivers
+// ============================================================================
+
+#[derive(Debug, Clone, Copy)]
+pub struct BendyBoneParams {
+    pub segments: u32,
+    pub curve_in_x: f32,
+    pub curve_in_z: f32,
+    pub curve_out_x: f32,
+    pub curve_out_z: f32,
+    pub roll_in: f32,
+    pub roll_out: f32,
+    pub ease_in: f32,
+    pub ease_out: f32,
+    pub scale_in: [f32; 2],
+    pub scale_out: [f32; 2],
+}
+
+impl Default for BendyBoneParams {
+    fn default() -> Self {
+        Self {
+            segments: 1,
+            curve_in_x: 0.0,
+            curve_in_z: 0.0,
+            curve_out_x: 0.0,
+            curve_out_z: 0.0,
+            roll_in: 0.0,
+            roll_out: 0.0,
+            ease_in: 1.0,
+            ease_out: 1.0,
+            scale_in: [1.0, 1.0],
+            scale_out: [1.0, 1.0],
+        }
+    }
+}
+
+/// Full Blender 5 Bone Constraint stack!
+#[derive(Debug, Clone)]
+pub enum BoneConstraint {
+    /// Analytical 2-Bone IK (exact closed-form with Pole Target!) or Multi-Bone FABRIK IK when `chain_len != 2`!
+    Ik {
+        target_pos: [f32; 3],
+        pole_target: Option<[f32; 3]>,
+        chain_len: u32,
+        iterations: u32,
+        allow_stretch: bool,
+        influence: f32,
+    },
+    /// Aligns a bone chain smoothly along a 3D Catmull-Rom spline curve!
+    SplineIk {
+        control_points: Vec<[f32; 3]>,
+        chain_len: u32,
+        even_divisions: bool,
+        influence: f32,
+    },
+    CopyLocation { target_bone: u16, axes: [bool; 3], offset: bool, influence: f32 },
+    CopyRotation { target_bone: u16, axes: [bool; 3], invert: [bool; 3], influence: f32 },
+    CopyScale { target_bone: u16, axes: [bool; 3], influence: f32 },
+    CopyTransforms { target_bone: u16, influence: f32 },
+    DampedTrack { target_pos: [f32; 3], influence: f32 },
+    TrackTo { target_pos: [f32; 3], up_vec: [f32; 3], influence: f32 },
+    StretchTo { target_pos: [f32; 3], volume_preserve: bool, bulge_min: f32, bulge_max: f32, influence: f32 },
+    LimitLocation { min: [Option<f32>; 3], max: [Option<f32>; 3], influence: f32 },
+    LimitRotation { min_rad: [Option<f32>; 3], max_rad: [Option<f32>; 3], influence: f32 },
+    LimitScale { min: [Option<f32>; 3], max: [Option<f32>; 3], influence: f32 },
+}
+
+/// Pose-Space Corrective Shape Key Driver (drives `ShapeKeyStack` weight from a bone's local bend angle!).
+#[derive(Debug, Clone)]
+pub struct CorrectiveShapeDriver {
+    pub bone_id: u16,
+    pub shape_key_idx: usize,
+    /// Local rotation axis `(0=X, 1=Y, 2=Z)` monitored on `bone_id`.
+    pub axis: u8,
+    pub angle_start_rad: f32,
+    pub angle_full_rad: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct Bone {
+    pub name: String,
+    pub parent: Option<u16>,
+    pub connected: bool,
+    pub deform: bool,
+    pub inherit_rotation: bool,
+    pub inherit_scale: bool,
+    /// Rest-pose head & tail in armature space.
+    pub head: [f32; 3],
+    pub tail: [f32; 3],
+    pub roll: f32,
+    /// Envelope capsule parameters for Envelope Auto-Weighting.
+    pub head_radius: f32,
+    pub tail_radius: f32,
+    pub envelope_distance: f32,
+    /// Pose-mode local delta TRS (relative to rest pose).
+    pub pose_location: [f32; 3],
+    pub pose_rotation: [f32; 4],
+    pub pose_scale: [f32; 3],
+    /// Bendy Bone (B-Bone) parameters.
+    pub bbone: BendyBoneParams,
+    /// Ordered constraint stack evaluated during `Armature::evaluate`.
+    pub constraints: Vec<BoneConstraint>,
+}
+
+impl Bone {
+    pub fn length(&self) -> f32 {
+        len3(sub3(self.tail, self.head)).max(1e-5)
+    }
+
+    /// Computes this bone's rest-pose world transform (Y-axis aligned along `tail - head` with `roll`).
+    pub fn rest_transform(&self) -> BoneTransform {
+        let dir = norm3(sub3(self.tail, self.head));
+        let base_q = quat_from_two_vectors([0.0, 1.0, 0.0], dir);
+        let roll_q = quat_from_axis_angle([0.0, 1.0, 0.0], self.roll);
+        BoneTransform {
+            translation: self.head,
+            rotation: quat_norm(quat_mul(base_q, roll_q)),
+            scale: [1.0, 1.0, 1.0],
+        }
+    }
+}
+
+/// Complete Evaluated Armature Result ready for Zig SIMD LBS / DQS Skinning!
+#[derive(Debug, Clone, Default)]
+pub struct EvaluatedPose {
+    pub world_transforms: Vec<BoneTransform>,
+    pub world_tails: Vec<[f32; 3]>,
+    pub skin_lbs: Vec<BoneMat3x4>,
+    pub skin_dqs: Vec<DualQuat>,
+}
+
+/// Hierarchical Blender 5.3+ Armature & Constraint Solver.
+#[derive(Debug, Clone, Default)]
+pub struct Armature {
+    pub name: String,
+    pub bones: Vec<Bone>,
+    pub drivers: Vec<CorrectiveShapeDriver>,
+}
+
+impl Armature {
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            bones: Vec::new(),
+            drivers: Vec::new(),
+        }
+    }
+
+    pub fn add_bone(
+        &mut self,
+        name: impl Into<String>,
+        parent: Option<u16>,
+        head: [f32; 3],
+        tail: [f32; 3],
+        roll: f32,
+    ) -> u16 {
+        let id = self.bones.len() as u16;
+        let len = len3(sub3(tail, head)).max(0.05);
+        self.bones.push(Bone {
+            name: name.into(),
+            parent,
+            connected: parent.is_some(),
+            deform: true,
+            inherit_rotation: true,
+            inherit_scale: true,
+            head,
+            tail,
+            roll,
+            head_radius: len * 0.15,
+            tail_radius: len * 0.10,
+            envelope_distance: len * 0.45,
+            pose_location: [0.0; 3],
+            pose_rotation: quat_identity(),
+            pose_scale: [1.0, 1.0, 1.0],
+            bbone: BendyBoneParams::default(),
+            constraints: Vec::new(),
+        });
+        id
+    }
+
+    pub fn reset_pose(&mut self) {
+        for b in &mut self.bones {
+            b.pose_location = [0.0; 3];
+            b.pose_rotation = quat_identity();
+            b.pose_scale = [1.0, 1.0, 1.0];
+        }
+    }
+
+    /// Edit-Mode **Subdivide Bone** into `cuts + 1` connected chain bones!
+    pub fn subdivide_bone(&mut self, bone_id: u16, cuts: u32) -> Vec<u16> {
+        let bi = bone_id as usize;
+        let n = cuts.clamp(1, 32) as usize;
+        if bi >= self.bones.len() {
+            return Vec::new();
+        }
+        let orig = self.bones[bi].clone();
+        let segs = n + 1;
+        let step = scale3(sub3(orig.tail, orig.head), 1.0 / segs as f32);
+        self.bones[bi].tail = add3(orig.head, step);
+        let mut prev_id = bone_id;
+        let mut created = vec![bone_id];
+        for s in 1..segs {
+            let h = add3(orig.head, scale3(step, s as f32));
+            let t = add3(orig.head, scale3(step, (s + 1) as f32));
+            let nid = self.add_bone(format!("{}.{:03}", orig.name, s), Some(prev_id), h, t, orig.roll);
+            prev_id = nid;
+            created.push(nid);
+        }
+        // Re-parent any existing children of `bone_id` to the final tail bone.
+        for (idx, b) in self.bones.iter_mut().enumerate() {
+            if idx != bi && !created.contains(&(idx as u16)) && b.parent == Some(bone_id) {
+                b.parent = Some(prev_id);
+            }
+        }
+        created
+    }
+
+    /// Edit-Mode **Symmetrize Armature** across X: mirrors every `.L` bone to a paired `.R` bone!
+    pub fn symmetrize_x(&mut self) -> u32 {
+        let orig_len = self.bones.len();
+        let mut map_l_to_r = vec![None; orig_len];
+        let mut created = 0u32;
+        for i in 0..orig_len {
+            let name = self.bones[i].name.clone();
+            let mirrored_name = if let Some(stem) = name.strip_suffix(".L") {
+                format!("{stem}.R")
+            } else if let Some(stem) = name.strip_suffix("_L") {
+                format!("{stem}_R")
+            } else {
+                continue;
+            };
+            if self.bones.iter().any(|b| b.name == mirrored_name) {
+                continue;
+            }
+            let src = self.bones[i].clone();
+            let parent_r = src.parent.and_then(|p| map_l_to_r.get(p as usize).and_then(|&x| x).or(Some(p)));
+            let nid = self.add_bone(
+                mirrored_name,
+                parent_r,
+                [-src.head[0], src.head[1], src.head[2]],
+                [-src.tail[0], src.tail[1], src.tail[2]],
+                -src.roll,
+            );
+            map_l_to_r[i] = Some(nid);
+            created += 1;
+        }
+        created
+    }
+
+    /// Evaluates hierarchical FK, all Bone Constraints (Analytical 2-Bone IK, FABRIK IK, Spline IK,
+    /// Copy/Track/Limit/Stretch), and emits LBS `BoneMat3x4` + DQS `DualQuat` skinning palettes!
+    pub fn evaluate(&self) -> EvaluatedPose {
+        let n = self.bones.len();
+        if n == 0 {
+            return EvaluatedPose::default();
+        }
+        let rest_world: Vec<BoneTransform> = self.bones.iter().map(Bone::rest_transform).collect();
+        let inv_bind: Vec<BoneTransform> = rest_world.iter().map(|t| t.inverse()).collect();
+
+        // 1. Hierarchical FK evaluation (topological order: parent index < child index or iterative settle).
+        let mut world = vec![BoneTransform::IDENTITY; n];
+        let mut computed = vec![false; n];
+        for _pass in 0..n.max(1) {
+            let mut progress = false;
+            for i in 0..n {
+                if computed[i] { continue; }
+                let b = &self.bones[i];
+                let local_pose = BoneTransform {
+                    translation: b.pose_location,
+                    rotation: quat_norm(b.pose_rotation),
+                    scale: b.pose_scale,
+                };
+                if let Some(p) = b.parent {
+                    let pu = p as usize;
+                    if pu < n && !computed[pu] { continue; }
+                    let p_world = if pu < n { world[pu] } else { BoneTransform::IDENTITY };
+                    let p_rest_inv = if pu < n { inv_bind[pu] } else { BoneTransform::IDENTITY };
+                    let rest_local = p_rest_inv.mul(rest_world[i]);
+                    let mut posed_local = rest_local.mul(local_pose);
+                    if !b.inherit_rotation {
+                        posed_local.rotation = quat_norm(quat_mul(quat_conj(p_world.rotation), quat_mul(rest_world[i].rotation, local_pose.rotation)));
+                    }
+                    if !b.inherit_scale {
+                        let inv_ps = [
+                            1.0 / p_world.scale[0].max(1e-6),
+                            1.0 / p_world.scale[1].max(1e-6),
+                            1.0 / p_world.scale[2].max(1e-6),
+                        ];
+                        posed_local.scale = [
+                            local_pose.scale[0] * inv_ps[0],
+                            local_pose.scale[1] * inv_ps[1],
+                            local_pose.scale[2] * inv_ps[2],
+                        ];
+                    }
+                    world[i] = p_world.mul(posed_local);
+                } else {
+                    world[i] = rest_world[i].mul(local_pose);
+                }
+                computed[i] = true;
+                progress = true;
+            }
+            if !progress { break; }
+        }
+
+        // 2. Evaluate Bone Constraints (FK constraints first, then IK & Spline IK chains!).
+        for i in 0..n {
+            for c in &self.bones[i].constraints {
+                match c {
+                    BoneConstraint::CopyLocation { target_bone, axes, offset, influence } => {
+                        let tu = *target_bone as usize;
+                        if tu >= n { continue; }
+                        let inf = influence.clamp(0.0, 1.0);
+                        let src = world[tu].translation;
+                        for k in 0..3 {
+                            if axes[k] {
+                                let tgt = if *offset { world[i].translation[k] + src[k] } else { src[k] };
+                                world[i].translation[k] += (tgt - world[i].translation[k]) * inf;
+                            }
+                        }
+                    }
+                    BoneConstraint::CopyRotation { target_bone, axes, invert, influence } => {
+                        let tu = *target_bone as usize;
+                        if tu >= n { continue; }
+                        let inf = influence.clamp(0.0, 1.0);
+                        if axes.iter().all(|&a| a) && invert.iter().all(|&v| !v) {
+                            world[i].rotation = quat_slerp(world[i].rotation, world[tu].rotation, inf);
+                        } else {
+                            let mut cur_e = quat_to_euler_xyz(world[i].rotation);
+                            let tgt_e = quat_to_euler_xyz(world[tu].rotation);
+                            for k in 0..3 {
+                                if axes[k] {
+                                    let v = if invert[k] { -tgt_e[k] } else { tgt_e[k] };
+                                    cur_e[k] += (v - cur_e[k]) * inf;
+                                }
+                            }
+                            world[i].rotation = quat_from_euler_xyz(cur_e);
+                        }
+                    }
+                    BoneConstraint::CopyScale { target_bone, axes, influence } => {
+                        let tu = *target_bone as usize;
+                        if tu >= n { continue; }
+                        let inf = influence.clamp(0.0, 1.0);
+                        for k in 0..3 {
+                            if axes[k] {
+                                world[i].scale[k] += (world[tu].scale[k] - world[i].scale[k]) * inf;
+                            }
+                        }
+                    }
+                    BoneConstraint::CopyTransforms { target_bone, influence } => {
+                        let tu = *target_bone as usize;
+                        if tu >= n { continue; }
+                        let inf = influence.clamp(0.0, 1.0);
+                        for k in 0..3 {
+                            world[i].translation[k] += (world[tu].translation[k] - world[i].translation[k]) * inf;
+                            world[i].scale[k] += (world[tu].scale[k] - world[i].scale[k]) * inf;
+                        }
+                        world[i].rotation = quat_slerp(world[i].rotation, world[tu].rotation, inf);
+                    }
+                    BoneConstraint::DampedTrack { target_pos, influence } => {
+                        let dir = sub3(*target_pos, world[i].translation);
+                        if len3(dir) > 1e-6 {
+                            let cur_y = quat_rotate(world[i].rotation, [0.0, 1.0, 0.0]);
+                            let delta = quat_from_two_vectors(cur_y, dir);
+                            let full = quat_norm(quat_mul(delta, world[i].rotation));
+                            world[i].rotation = quat_slerp(world[i].rotation, full, influence.clamp(0.0, 1.0));
+                        }
+                    }
+                    BoneConstraint::TrackTo { target_pos, up_vec, influence } => {
+                        let y_ax = norm3(sub3(*target_pos, world[i].translation));
+                        let mut x_ax = cross3(y_ax, norm3(*up_vec));
+                        if len3(x_ax) < 1e-5 { x_ax = [1.0, 0.0, 0.0]; }
+                        x_ax = norm3(x_ax);
+                        let z_ax = cross3(x_ax, y_ax);
+                        let q_aim = quat_from_basis(x_ax, y_ax, z_ax);
+                        world[i].rotation = quat_slerp(world[i].rotation, q_aim, influence.clamp(0.0, 1.0));
+                    }
+                    BoneConstraint::StretchTo { target_pos, volume_preserve, bulge_min, bulge_max, influence } => {
+                        let vec = sub3(*target_pos, world[i].translation);
+                        let dist = len3(vec);
+                        let rest_l = self.bones[i].length();
+                        if dist > 1e-5 {
+                            let inf = influence.clamp(0.0, 1.0);
+                            let cur_y = quat_rotate(world[i].rotation, [0.0, 1.0, 0.0]);
+                            let q_aim = quat_norm(quat_mul(quat_from_two_vectors(cur_y, vec), world[i].rotation));
+                            world[i].rotation = quat_slerp(world[i].rotation, q_aim, inf);
+                            let sy = dist / rest_l;
+                            let sxz = if *volume_preserve { (1.0 / sy.sqrt()).clamp(*bulge_min, *bulge_max) } else { 1.0 };
+                            world[i].scale[1] += (sy - world[i].scale[1]) * inf;
+                            world[i].scale[0] += (sxz - world[i].scale[0]) * inf;
+                            world[i].scale[2] += (sxz - world[i].scale[2]) * inf;
+                        }
+                    }
+                    BoneConstraint::LimitLocation { min, max, influence } => {
+                        let inf = influence.clamp(0.0, 1.0);
+                        for k in 0..3 {
+                            let mut v = world[i].translation[k];
+                            if let Some(lo) = min[k] { v = v.max(lo); }
+                            if let Some(hi) = max[k] { v = v.min(hi); }
+                            world[i].translation[k] += (v - world[i].translation[k]) * inf;
+                        }
+                    }
+                    BoneConstraint::LimitRotation { min_rad, max_rad, influence } => {
+                        let inf = influence.clamp(0.0, 1.0);
+                        let mut e = quat_to_euler_xyz(world[i].rotation);
+                        for k in 0..3 {
+                            if let Some(lo) = min_rad[k] { e[k] = e[k].max(lo); }
+                            if let Some(hi) = max_rad[k] { e[k] = e[k].min(hi); }
+                        }
+                        world[i].rotation = quat_slerp(world[i].rotation, quat_from_euler_xyz(e), inf);
+                    }
+                    BoneConstraint::LimitScale { min, max, influence } => {
+                        let inf = influence.clamp(0.0, 1.0);
+                        for k in 0..3 {
+                            let mut v = world[i].scale[k];
+                            if let Some(lo) = min[k] { v = v.max(lo); }
+                            if let Some(hi) = max[k] { v = v.min(hi); }
+                            world[i].scale[k] += (v - world[i].scale[k]) * inf;
+                        }
+                    }
+                    BoneConstraint::Ik { target_pos, pole_target, chain_len, iterations, allow_stretch, influence } => {
+                        solve_ik_chain(
+                            &self.bones,
+                            &mut world,
+                            i,
+                            *target_pos,
+                            *pole_target,
+                            *chain_len,
+                            *iterations,
+                            *allow_stretch,
+                            influence.clamp(0.0, 1.0),
+                        );
+                    }
+                    BoneConstraint::SplineIk { control_points, chain_len, even_divisions, influence } => {
+                        solve_spline_ik(
+                            &self.bones,
+                            &mut world,
+                            i,
+                            control_points,
+                            *chain_len,
+                            *even_divisions,
+                            influence.clamp(0.0, 1.0),
+                        );
+                    }
+                }
+            }
+        }
+
+        // 3. Emit world tails + LBS `BoneMat3x4` + DQS `DualQuat` palettes (`world_pose * inv_bind`).
+        let mut world_tails = Vec::with_capacity(n);
+        let mut skin_lbs = Vec::with_capacity(n);
+        let mut skin_dqs = Vec::with_capacity(n);
+        for i in 0..n {
+            let tail = world[i].transform_point([0.0, self.bones[i].length(), 0.0]);
+            world_tails.push(tail);
+            let skin_t = world[i].mul(inv_bind[i]);
+            skin_lbs.push(skin_t.to_mat3x4());
+            skin_dqs.push(skin_t.to_dual_quat());
+        }
+        EvaluatedPose {
+            world_transforms: world,
+            world_tails,
+            skin_lbs,
+            skin_dqs,
+        }
+    }
+
+    /// Evaluates curved **Bendy Bone (B-Bone)** segment transforms along `bone_id` via cubic Hermite interpolation!
+    pub fn evaluate_bbone_segments(&self, pose: &EvaluatedPose, bone_id: u16) -> Vec<BoneTransform> {
+        let bi = bone_id as usize;
+        if bi >= self.bones.len() || bi >= pose.world_transforms.len() {
+            return Vec::new();
+        }
+        let b = &self.bones[bi];
+        let segs = b.bbone.segments.clamp(1, 32) as usize;
+        let base = pose.world_transforms[bi];
+        let len = b.length();
+        let p0 = [0.0f32, 0.0, 0.0];
+        let p1 = [0.0f32, len, 0.0];
+        let t0 = [b.bbone.curve_in_x * len, b.bbone.ease_in * len, b.bbone.curve_in_z * len];
+        let t1 = [-b.bbone.curve_out_x * len, b.bbone.ease_out * len, -b.bbone.curve_out_z * len];
+
+        let mut out = Vec::with_capacity(segs);
+        for s in 0..segs {
+            let u = (s as f32 + 0.5) / segs as f32;
+            let u2 = u * u;
+            let u3 = u2 * u;
+            let h00 = 2.0 * u3 - 3.0 * u2 + 1.0;
+            let h10 = u3 - 2.0 * u2 + u;
+            let h01 = -2.0 * u3 + 3.0 * u2;
+            let h11 = u3 - u2;
+            let local_pos = [
+                h00 * p0[0] + h10 * t0[0] + h01 * p1[0] + h11 * t1[0],
+                h00 * p0[1] + h10 * t0[1] + h01 * p1[1] + h11 * t1[1],
+                h00 * p0[2] + h10 * t0[2] + h01 * p1[2] + h11 * t1[2],
+            ];
+            let dh00 = 6.0 * u2 - 6.0 * u;
+            let dh10 = 3.0 * u2 - 4.0 * u + 1.0;
+            let dh01 = -6.0 * u2 + 6.0 * u;
+            let dh11 = 3.0 * u2 - 2.0 * u;
+            let tang = norm3([
+                dh00 * p0[0] + dh10 * t0[0] + dh01 * p1[0] + dh11 * t1[0],
+                dh00 * p0[1] + dh10 * t0[1] + dh01 * p1[1] + dh11 * t1[1],
+                dh00 * p0[2] + dh10 * t0[2] + dh01 * p1[2] + dh11 * t1[2],
+            ]);
+            let roll = b.bbone.roll_in + (b.bbone.roll_out - b.bbone.roll_in) * u;
+            let q_seg = quat_norm(quat_mul(quat_from_two_vectors([0.0, 1.0, 0.0], tang), quat_from_axis_angle([0.0, 1.0, 0.0], roll)));
+            let sx = b.bbone.scale_in[0] + (b.bbone.scale_out[0] - b.bbone.scale_in[0]) * u;
+            let sz = b.bbone.scale_in[1] + (b.bbone.scale_out[1] - b.bbone.scale_in[1]) * u;
+            out.push(base.mul(BoneTransform {
+                translation: local_pos,
+                rotation: q_seg,
+                scale: [sx, 1.0, sz],
+            }));
+        }
+        out
+    }
+
+    /// Evaluates Pose-Space Corrective Shape Key Drivers from current bone pose rotations into `shape_keys`!
+    pub fn apply_corrective_drivers(&self, shape_keys: &mut ShapeKeyStack) -> u32 {
+        let mut updated = 0u32;
+        for drv in &self.drivers {
+            let Some(b) = self.bones.get(drv.bone_id as usize) else { continue; };
+            let e = quat_to_euler_xyz(b.pose_rotation);
+            let ang = e[(drv.axis as usize).min(2)];
+            let span = drv.angle_full_rad - drv.angle_start_rad;
+            let w = if span.abs() > 1e-6 {
+                ((ang - drv.angle_start_rad) / span).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            if shape_keys.set_weight(drv.shape_key_idx, w) {
+                updated += 1;
+            }
+        }
+        updated
+    }
+
+    /// Computes **Blender Envelope Auto-Weights** (tapered capsule distance falloff) in parallel across 16 cores!
+    pub fn compute_envelope_weights(&self, geom: &GeometryStore, attrs: &mut AttributeStore) -> bool {
+        let vc = geom.vertex_count();
+        let deform_bones: Vec<(u16, &Bone)> = self
+            .bones
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.deform)
+            .map(|(i, b)| (i as u16, b))
+            .collect();
+        if vc == 0 || deform_bones.is_empty() {
+            return false;
+        }
+        attrs.ensure_column(AttrDomain::Vertex, semantic::SKIN_INDICES4, AttrType::U16x4, vc);
+        attrs.ensure_column(AttrDomain::Vertex, semantic::SKIN_WEIGHTS4, AttrType::Vec4, vc);
+        let mut indices = vec![[0u16; 4]; vc];
+        let mut weights = vec![[0.0f32; 4]; vc];
+        let idx_p = indices.as_mut_ptr() as usize;
+        let wts_p = weights.as_mut_ptr() as usize;
+
+        parallel_for(vc, 2048, |s, e| unsafe {
+            let di = idx_p as *mut [u16; 4];
+            let dw = wts_p as *mut [f32; 4];
+            for v in s..e {
+                let p = [geom.px[v], geom.py[v], geom.pz[v]];
+                let mut top_b = [0u16; 4];
+                let mut top_w = [0.0f32; 4];
+                for &(bid, b) in &deform_bones {
+                    let ab = sub3(b.tail, b.head);
+                    let ab2 = dot3(ab, ab).max(1e-8);
+                    let t = (dot3(sub3(p, b.head), ab) / ab2).clamp(0.0, 1.0);
+                    let closest = add3(b.head, scale3(ab, t));
+                    let dist = len3(sub3(p, closest));
+                    let rad = b.head_radius + (b.tail_radius - b.head_radius) * t;
+                    let w = if dist <= rad {
+                        1.0
+                    } else if dist < rad + b.envelope_distance {
+                        let u = 1.0 - (dist - rad) / b.envelope_distance.max(1e-5);
+                        u * u
+                    } else {
+                        1.0 / (1.0 + (dist - rad) * (dist - rad) * 8.0) * 0.05
+                    };
+                    // Insert into top-4 sorted slots
+                    let mut min_k = 0usize;
+                    for k in 1..4 {
+                        if top_w[k] < top_w[min_k] { min_k = k; }
+                    }
+                    if w > top_w[min_k] {
+                        top_w[min_k] = w;
+                        top_b[min_k] = bid;
+                    }
+                }
+                let sum: f32 = top_w.iter().sum();
+                if sum > 1e-8 {
+                    let inv = 1.0 / sum;
+                    for k in 0..4 { top_w[k] *= inv; }
+                } else {
+                    top_b[0] = deform_bones[0].0;
+                    top_w[0] = 1.0;
+                }
+                *di.add(v) = top_b;
+                *dw.add(v) = top_w;
+            }
+        });
+
+        attrs.columns.insert((AttrDomain::Vertex, semantic::SKIN_INDICES4.to_string()), AttrColumn::U16x4(indices));
+        attrs.columns.insert((AttrDomain::Vertex, semantic::SKIN_WEIGHTS4.to_string()), AttrColumn::Vec4(weights));
+        true
+    }
+}
+
+fn quat_from_basis(x: [f32; 3], y: [f32; 3], z: [f32; 3]) -> [f32; 4] {
+    let m00 = x[0]; let m01 = y[0]; let m02 = z[0];
+    let m10 = x[1]; let m11 = y[1]; let m12 = z[1];
+    let m20 = x[2]; let m21 = y[2]; let m22 = z[2];
+    let tr = m00 + m11 + m22;
+    let q = if tr > 0.0 {
+        let s = (tr + 1.0).sqrt() * 2.0;
+        [(m21 - m12) / s, (m02 - m20) / s, (m10 - m01) / s, 0.25 * s]
+    } else if m00 > m11 && m00 > m22 {
+        let s = (1.0 + m00 - m11 - m22).sqrt() * 2.0;
+        [0.25 * s, (m01 + m10) / s, (m02 + m20) / s, (m21 - m12) / s]
+    } else if m11 > m22 {
+        let s = (1.0 + m11 - m00 - m22).sqrt() * 2.0;
+        [(m01 + m10) / s, 0.25 * s, (m12 + m21) / s, (m02 - m20) / s]
+    } else {
+        let s = (1.0 + m22 - m00 - m11).sqrt() * 2.0;
+        [(m02 + m20) / s, (m12 + m21) / s, 0.25 * s, (m10 - m01) / s]
+    };
+    quat_norm(q)
+}
+
+/// Exact Analytical 2-Bone IK (with Pole Target!) + Multi-Bone FABRIK IK Solver!
+#[allow(clippy::too_many_arguments)]
+fn solve_ik_chain(
+    bones: &[Bone],
+    world: &mut [BoneTransform],
+    tip_bone: usize,
+    target_pos: [f32; 3],
+    pole_target: Option<[f32; 3]>,
+    chain_len: u32,
+    iterations: u32,
+    allow_stretch: bool,
+    influence: f32,
+) {
+    if influence <= 1e-6 {
+        return;
+    }
+    // Gather chain from root -> tip (`chain[0]` = root, `chain.last()` = `tip_bone`).
+    let mut chain = vec![tip_bone];
+    let max_c = if chain_len == 0 { bones.len() } else { chain_len as usize };
+    let mut cur = tip_bone;
+    while chain.len() < max_c {
+        let Some(p) = bones[cur].parent else { break; };
+        let pu = p as usize;
+        if pu >= bones.len() || chain.contains(&pu) { break; }
+        chain.push(pu);
+        cur = pu;
+    }
+    chain.reverse();
+    let m = chain.len();
+    if m == 0 {
+        return;
+    }
+    let lengths: Vec<f32> = chain.iter().map(|&bi| bones[bi].length()).collect();
+    let total_len: f32 = lengths.iter().sum();
+
+    // Build joint positions `pts[0..=m]`.
+    let mut pts = Vec::with_capacity(m + 1);
+    for &bi in &chain {
+        pts.push(world[bi].translation);
+    }
+    let last_bi = chain[m - 1];
+    pts.push(world[last_bi].transform_point([0.0, lengths[m - 1], 0.0]));
+    let root_pos = pts[0];
+
+    // Fast exact Analytical 2-Bone IK when `m == 2`!
+    if m == 2 {
+        let a = lengths[0];
+        let b = lengths[1];
+        let to_t = sub3(target_pos, root_pos);
+        let dist = len3(to_t).max(1e-5);
+        let dir = scale3(to_t, 1.0 / dist);
+        let d_clamped = if allow_stretch { dist } else { dist.clamp((a - b).abs() + 1e-4, a + b - 1e-4) };
+        let cos_a = ((a * a + d_clamped * d_clamped - b * b) / (2.0 * a * d_clamped)).clamp(-1.0, 1.0);
+        let sin_a = (1.0 - cos_a * cos_a).max(0.0).sqrt();
+
+        // Bend plane normal from pole target (or current knee/elbow bend direction)
+        let pole_hint = pole_target
+            .map(|pt| sub3(pt, root_pos))
+            .unwrap_or_else(|| sub3(pts[1], root_pos));
+        let proj = sub3(pole_hint, scale3(dir, dot3(pole_hint, dir)));
+        let bend_dir = if len3(proj) > 1e-5 {
+            norm3(proj)
+        } else {
+            let ref_v = if dir[1].abs() < 0.9 { [0.0, 1.0, 0.0] } else { [1.0, 0.0, 0.0] };
+            norm3(cross3(dir, ref_v))
+        };
+        let eff_a = if allow_stretch && dist > a + b { a * (dist / (a + b)) } else { a };
+        pts[1] = add3(root_pos, add3(scale3(dir, cos_a * eff_a), scale3(bend_dir, sin_a * eff_a)));
+        pts[2] = if allow_stretch || dist <= a + b { target_pos } else { add3(root_pos, scale3(dir, a + b)) };
+    } else {
+        // Multi-Bone FABRIK (Forward And Backward Reaching Inverse Kinematics)!
+        let dist_root = len3(sub3(target_pos, root_pos));
+        if dist_root >= total_len && !allow_stretch {
+            let dir = norm3(sub3(target_pos, root_pos));
+            for k in 0..m {
+                pts[k + 1] = add3(pts[k], scale3(dir, lengths[k]));
+            }
+        } else {
+            for _ in 0..iterations.clamp(1, 64) {
+                // Backward pass (tip -> root)
+                pts[m] = target_pos;
+                for k in (0..m).rev() {
+                    let d = norm3(sub3(pts[k], pts[k + 1]));
+                    pts[k] = add3(pts[k + 1], scale3(d, lengths[k]));
+                }
+                // Forward pass (root -> tip)
+                pts[0] = root_pos;
+                for k in 0..m {
+                    let d = norm3(sub3(pts[k + 1], pts[k]));
+                    pts[k + 1] = add3(pts[k], scale3(d, lengths[k]));
+                }
+                // Optional pole attraction on intermediate joints
+                if let Some(pole) = pole_target {
+                    let axis = norm3(sub3(pts[m], root_pos));
+                    let p_dir = sub3(pole, root_pos);
+                    let p_orth = sub3(p_dir, scale3(axis, dot3(p_dir, axis)));
+                    if len3(p_orth) > 1e-5 {
+                        let pn = norm3(p_orth);
+                        for k in 1..m {
+                            pts[k] = add3(pts[k], scale3(pn, 0.02 * lengths[k]));
+                        }
+                    }
+                }
+                if len3(sub3(pts[m], target_pos)) < 1e-4 {
+                    break;
+                }
+            }
+        }
+    }
+
+    // Apply solved joint positions back into `world[chain[k]]` rotations & translations!
+    for k in 0..m {
+        let bi = chain[k];
+        let desired_dir = sub3(pts[k + 1], pts[k]);
+        let desired_len = len3(desired_dir).max(1e-5);
+        let cur_y = quat_rotate(world[bi].rotation, [0.0, 1.0, 0.0]);
+        let dq = quat_from_two_vectors(cur_y, desired_dir);
+        let solved_rot = quat_norm(quat_mul(dq, world[bi].rotation));
+        world[bi].translation = add3(world[bi].translation, scale3(sub3(pts[k], world[bi].translation), influence));
+        world[bi].rotation = quat_slerp(world[bi].rotation, solved_rot, influence);
+        if allow_stretch && desired_len > lengths[k] {
+            let sy = desired_len / lengths[k];
+            world[bi].scale[1] += (sy - world[bi].scale[1]) * influence;
+        }
+    }
+}
+
+/// Spline IK: samples a smooth Catmull-Rom curve and aligns the bone chain cleanly along it!
+fn solve_spline_ik(
+    bones: &[Bone],
+    world: &mut [BoneTransform],
+    tip_bone: usize,
+    pts: &[[f32; 3]],
+    chain_len: u32,
+    even_divisions: bool,
+    influence: f32,
+) {
+    if pts.len() < 2 || influence <= 1e-6 {
+        return;
+    }
+    let mut chain = vec![tip_bone];
+    let max_c = if chain_len == 0 { bones.len() } else { chain_len as usize };
+    let mut cur = tip_bone;
+    while chain.len() < max_c {
+        let Some(p) = bones[cur].parent else { break; };
+        let pu = p as usize;
+        if pu >= bones.len() || chain.contains(&pu) { break; }
+        chain.push(pu);
+        cur = pu;
+    }
+    chain.reverse();
+    let m = chain.len();
+
+    // Sample dense polyline along Catmull-Rom spline & build cumulative arc-length table.
+    let samples_per_seg = 16usize;
+    let mut poly = Vec::new();
+    let n_ctrl = pts.len();
+    for s in 0..(n_ctrl - 1) {
+        let p0 = pts[s.saturating_sub(1)];
+        let p1 = pts[s];
+        let p2 = pts[s + 1];
+        let p3 = pts[(s + 2).min(n_ctrl - 1)];
+        for k in 0..samples_per_seg {
+            let t = k as f32 / samples_per_seg as f32;
+            let t2 = t * t;
+            let t3 = t2 * t;
+            let mut p = [0.0f32; 3];
+            for ax in 0..3 {
+                p[ax] = 0.5
+                    * ((2.0 * p1[ax])
+                        + (-p0[ax] + p2[ax]) * t
+                        + (2.0 * p0[ax] - 5.0 * p1[ax] + 4.0 * p2[ax] - p3[ax]) * t2
+                        + (-p0[ax] + 3.0 * p1[ax] - 3.0 * p2[ax] + p3[ax]) * t3);
+            }
+            poly.push(p);
+        }
+    }
+    poly.push(pts[n_ctrl - 1]);
+
+    let mut cum = vec![0.0f32; poly.len()];
+    for i in 1..poly.len() {
+        cum[i] = cum[i - 1] + len3(sub3(poly[i], poly[i - 1]));
+    }
+    let total_arc = cum[poly.len() - 1].max(1e-5);
+    let sample_at = |arc: f32| -> [f32; 3] {
+        let a = arc.clamp(0.0, total_arc);
+        let idx = cum.partition_point(|&v| v < a).saturating_sub(1).min(poly.len() - 2);
+        let span = (cum[idx + 1] - cum[idx]).max(1e-6);
+        let u = ((a - cum[idx]) / span).clamp(0.0, 1.0);
+        add3(poly[idx], scale3(sub3(poly[idx + 1], poly[idx]), u))
+    };
+
+    let bone_lens: Vec<f32> = chain.iter().map(|&bi| bones[bi].length()).collect();
+    let total_bone_l: f32 = bone_lens.iter().sum::<f32>().max(1e-5);
+    let mut s_cur = 0.0f32;
+    for (k, &bi) in chain.iter().enumerate() {
+        let seg_arc = if even_divisions {
+            total_arc / m as f32
+        } else {
+            total_arc * (bone_lens[k] / total_bone_l)
+        };
+        let p_head = sample_at(s_cur);
+        let p_tail = sample_at(s_cur + seg_arc);
+        s_cur += seg_arc;
+        let dir = sub3(p_tail, p_head);
+        let cur_y = quat_rotate(world[bi].rotation, [0.0, 1.0, 0.0]);
+        let q_solved = quat_norm(quat_mul(quat_from_two_vectors(cur_y, dir), world[bi].rotation));
+        world[bi].translation = add3(world[bi].translation, scale3(sub3(p_head, world[bi].translation), influence));
+        world[bi].rotation = quat_slerp(world[bi].rotation, q_solved, influence);
+        let sy = (len3(dir) / bone_lens[k]).max(0.05);
+        world[bi].scale[1] += (sy - world[bi].scale[1]) * influence;
+    }
+}

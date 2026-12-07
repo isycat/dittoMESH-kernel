@@ -203,6 +203,25 @@ class DittoScene(private val native: DittoMeshNative) : AutoCloseable {
     fun weightNormalizeAll(meshId: Long, lockActiveGroup: Int = -1): Int =
         native.dmWeightNormalizeAll.invokeExact(scenePtr, meshId, lockActiveGroup) as Int
 
+    fun createArmature(): MemorySegment = native.dmArmatureCreate.invokeExact() as MemorySegment
+    fun destroyArmature(armPtr: MemorySegment) { native.dmArmatureDestroy.invokeExact(armPtr) }
+    fun armatureAddBone(
+        armPtr: MemorySegment, parentOrNeg1: Int,
+        hx: Float, hy: Float, hz: Float, tx: Float, ty: Float, tz: Float, roll: Float = 0f,
+    ): Short = native.dmArmatureAddBone.invokeExact(armPtr, parentOrNeg1, hx, hy, hz, tx, ty, tz, roll) as Short
+    fun armatureComputeEnvelopeWeights(armPtr: MemorySegment, meshId: Long): Boolean =
+        (native.dmArmatureComputeEnvelopeWeights.invokeExact(armPtr, scenePtr, meshId) as Int) != 0
+    fun armatureEvaluateAndSkin(armPtr: MemorySegment, meshId: Long, useDqs: Boolean = true): Boolean =
+        (native.dmArmatureEvaluateAndSkin.invokeExact(armPtr, scenePtr, meshId, if (useDqs) 1 else 0) as Int) != 0
+
+    fun createMaterialStack(width: Int, height: Int): MemorySegment =
+        native.dmMatStackCreate.invokeExact(width, height) as MemorySegment
+    fun destroyMaterialStack(stackPtr: MemorySegment) { native.dmMatStackDestroy.invokeExact(stackPtr) }
+    fun bakeMaterialMeshMaps(stackPtr: MemorySegment, meshId: Long, aoRays: Int = 16, seamDilationPx: Int = 4): Boolean =
+        (native.dmMatStackBakeMeshMaps.invokeExact(stackPtr, scenePtr, meshId, aoRays, seamDilationPx) as Int) != 0
+    fun evaluateMaterialStack(stackPtr: MemorySegment): Boolean =
+        (native.dmMatStackEvaluateDirty.invokeExact(stackPtr) as Int) != 0
+
     override fun close() {
         native.dmSceneDestroy.invokeExact(scenePtr)
         scratchArena.close()

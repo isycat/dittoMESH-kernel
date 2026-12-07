@@ -13,6 +13,8 @@ pub mod edit_b5_ext;
 pub mod edit_ops;
 pub mod geometry;
 pub mod io;
+pub mod material_graph;
+pub mod material_layers;
 pub mod modifiers;
 pub mod multires;
 pub mod paint;
@@ -21,6 +23,7 @@ pub mod pool;
 pub mod primitives;
 pub mod ray_bvh;
 pub mod remesh;
+pub mod rigging;
 pub mod scene;
 pub mod sculpt;
 pub mod sculpt_b5;
@@ -46,11 +49,23 @@ pub use edit::EditResult;
 pub use edit_b5::{MiterMode, TriangulateMethod};
 pub use edit_b5_ext::CustomNormalOp;
 pub use geometry::{Aabb, GeometryStore, VertexAdjacency};
+pub use material_graph::{
+    GraphGradientKind, GraphMathOp, GraphNodeOp, LayerBlendMode, MaterialGraph, MeshMapKind,
+    NodeId, PbrTextureSet, ShapeKind, SlopeBlurMode, Tex2D, VoronoiMode,
+};
+pub use material_layers::{
+    AnchorChannel, LayerFilter, MaskEffect, MaskEffectOp, MaskStack, MaterialLayer,
+    MaterialLayerKind, MaterialLayerStack, MultiChannelBrush, PbrChannelMask, ProjectionMode,
+};
 pub use modifiers::{Modifier, ModifierEntry, ModifierStack, SimpleDeformMode};
 pub use multires::{MultiresLevel, MultiresStack};
 pub use paint::{GradientKind, PaintBlendMode, PaintBrushKind, PaintBrushParams, TextureTile, UdimTextureSet};
 pub use pbvh::{Pbvh, RayHit};
 pub use ray_bvh::RayBvh;
+pub use rigging::{
+    Armature, BendyBoneParams, Bone, BoneConstraint, BoneTransform, CorrectiveShapeDriver,
+    EvaluatedPose,
+};
 pub use scene::{Mesh, MeshMode, Scene};
 pub use sculpt::{BrushAlpha, BrushKind, BrushParams, DabResult, FalloffCurve, SculptStroke, SymmetryFlags};
 pub use sculpt_b5::{
@@ -978,5 +993,223 @@ mod tests {
         assert!(uvm.uv_align(&[0, 1, 2], UvAlignMode::AlignX) == 3);
         assert!(uvm.uv_sculpt_dab(UvSculptBrush::Relax, [0.5, 0.5], [0.0, 0.0], 0.6, 0.5, FalloffCurve::Smooth, false) > 0);
         assert!(uvm.uv_seams_from_islands() > 0);
+    }
+
+    #[test]
+    fn heavy_bug_bash_material_graph_layers_baker_rigging_and_manifold_stress() {
+        // --- 1. Surface Nets Voxel Remesh Watertightness on Overlapping Primitives ---
+        let mut union_mesh = primitives::make_icosphere(0.85, 3);
+        union_mesh.sculpt_add_primitive(SculptPrimitiveKind::Icosphere, [0.0, -0.7, 0.0], 0.55, 2);
+        union_mesh.sculpt_add_primitive(SculptPrimitiveKind::Cube, [0.0, -1.1, 0.0], 0.75, 1);
+        let vr = union_mesh.voxel_remesh(0.08, 2);
+        assert!(vr.tri_count > 500);
+        let audit = union_mesh.audit_mesh();
+        assert!(audit.is_watertight, "Surface Nets must be 100% watertight on overlapping primitives! audit={audit:?}");
+        assert_eq!(audit.non_manifold_edges, 0, "Zero non-manifold pinch edges allowed!");
+        assert_eq!(audit.boundary_edges, 0, "Zero boundary leaks allowed!");
+        assert!(audit.signed_volume > 2.0);
+        assert!(union_mesh.geom.px.iter().all(|v| v.is_finite()));
+
+        // --- 2. True Single-Seam 360-Degree Sphere Tutte+SLIM Unwrap (Zero Foldovers!) ---
+        let mut sph = primitives::make_icosphere(1.0, 3); // 1,280 tris
+        sph.set_mode(MeshMode::Edit);
+        // Mark a clean back-meridian seam slit (`z < 0` and straddling `x = 0`)!
+        {
+            let hm = sph.topo.as_ref().unwrap();
+            sph.attrs.edge_seam.resize(hm.total_edge_slots(), false);
+            for e in hm.edge_alive.iter_ones() {
+                let eu = e as usize;
+                let a = hm.edge_v0[eu] as usize;
+                let b = hm.edge_v1[eu] as usize;
+                let mid_z = 0.5 * (sph.geom.pz[a] + sph.geom.pz[b]);
+                let mid_x = 0.5 * (sph.geom.px[a] + sph.geom.px[b]);
+                if mid_z < 0.0 && mid_x.abs() < 0.16 {
+                    sph.attrs.edge_seam.set(eu, true);
+                }
+            }
+        }
+        let isl = sph.uv_unwrap_slim(10, 0.02);
+        assert!(isl >= 1);
+        let cuv = sph.attrs.get_vec2(AttrDomain::Corner, semantic::UV0).expect("corner UVs");
+        assert_eq!(cuv.len(), sph.geom.tri_count() * 3);
+        let mut pos_tris = 0usize;
+        for t in 0..sph.geom.tri_count() {
+            let a = cuv[t * 3];
+            let b = cuv[t * 3 + 1];
+            let c = cuv[t * 3 + 2];
+            for p in [a, b, c] {
+                assert!(p[0].is_finite() && p[1].is_finite());
+                assert!(p[0] >= -1e-3 && p[0] <= 1.001 && p[1] >= -1e-3 && p[1] <= 1.001, "UV out of [0,1]: {p:?}");
+            }
+            let area2 = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+            if area2 > 0.0 { pos_tris += 1; }
+        }
+        assert!(pos_tris * 100 >= sph.geom.tri_count() * 98, "Tutte+SLIM single-seam sphere must be >=98% foldover-free! got {pos_tris}/{}", sph.geom.tri_count());
+
+        // --- 3. Substance Designer Procedural MaterialGraph + Incremental Per-Node Cache ---
+        let mut g = MaterialGraph::new("ForgedArmor");
+        let tiles = g.add_node("Tiles", GraphNodeOp::TileGenerator {
+            cols: 4, rows: 4, offset_row: 0.5, gap_x: 0.05, gap_y: 0.05, bevel: 0.08,
+            luminance_random: 0.25, slope_random: 0.1, seed: 42,
+        });
+        let fbm = g.add_node("Fbm", GraphNodeOp::FbmNoise { scale: 6, octaves: 4, persistence: 0.5, ridged: false, seed: 7 });
+        let vor = g.add_node("Voronoi", GraphNodeOp::Voronoi { scale: 5, jitter: 0.85, mode: VoronoiMode::EdgeDistance, seed: 9 });
+        let scratches = g.add_node("Scratches", GraphNodeOp::Scratches {
+            count: 24, length_min: 0.08, length_max: 0.25, width: 0.008, angle_rad: 0.3, angle_spread: 0.6, seed: 11,
+        });
+        let sloped = g.add_node("SlopeBlur", GraphNodeOp::SlopeBlur { input: tiles, slope: fbm, intensity: 0.6, samples: 6, mode: SlopeBlurMode::Min });
+        let h_mix = g.add_node("HeightMix", GraphNodeOp::Blend { base: sloped, top: scratches, mask: None, mode: LayerBlendMode::Subtract, opacity: 0.35 });
+        let h_warp = g.add_node("Warp", GraphNodeOp::Warp { input: h_mix, gradient: vor, intensity: 0.15 });
+        let nrm = g.add_node("HeightToNormal", GraphNodeOp::HeightToNormal { input: h_warp, strength: 2.5 });
+        let ao = g.add_node("AoFromHeight", GraphNodeOp::AoFromHeight { input: h_warp, radius: 4.0, intensity: 0.8 });
+        let curv = g.add_node("CurvFromNrm", GraphNodeOp::CurvatureFromNormal { input: nrm, intensity: 2.0 });
+        let hscan = g.add_node("HistScan", GraphNodeOp::HistogramScan { input: curv, position: 0.55, contrast: 0.7 });
+        let albedo = g.add_node("GradMap", GraphNodeOp::GradientMap {
+            input: h_warp,
+            stops: vec![(0.0, [0.12, 0.13, 0.16, 1.0]), (0.6, [0.35, 0.38, 0.44, 1.0]), (1.0, [0.75, 0.78, 0.82, 1.0])],
+        });
+        g.out_base_color = Some(albedo);
+        g.out_roughness = Some(hscan);
+        g.out_height = Some(h_warp);
+        g.out_normal = Some(nrm);
+        g.out_ao = Some(ao);
+        let empty_maps = std::collections::HashMap::new();
+        let empty_ext = std::collections::HashMap::new();
+        let (pbr1, ran1) = g.evaluate_pbr(64, 64, &empty_maps, &empty_ext);
+        assert_eq!(ran1, 12, "Initial graph eval must run all 12 connected nodes");
+        assert!(pbr1.base_color.data.iter().all(|c| c.iter().all(|v| v.is_finite())));
+        let (_pbr2, ran2) = g.evaluate_pbr(64, 64, &empty_maps, &empty_ext);
+        assert_eq!(ran2, 0, "Unmodified graph must execute 0 nodes from cache!");
+        // Edit ONLY the final HistogramScan node -> only 1 node should re-evaluate!
+        g.set_node_op(hscan, GraphNodeOp::HistogramScan { input: curv, position: 0.45, contrast: 0.8 });
+        let (_pbr3, ran3) = g.evaluate_pbr(64, 64, &empty_maps, &empty_ext);
+        assert_eq!(ran3, 1, "Editing leaf HistogramScan must re-evaluate ONLY 1 node!");
+
+        // --- 4. Photoshop / Substance Multi-Layer PBR Stack + AVX2 Mesh Map Baker + Dirty-Rect Bit-Identity ---
+        let mut stack = MaterialLayerStack::new(64, 64);
+        let maps = material_layers::bake_mesh_maps(&mut sph, 64, 64, 8, 2);
+        assert_eq!(maps.len(), 7, "Baker must produce AO, Curvature, WorldNormal, Position, Thickness, BentNormal, IdMap");
+        stack.set_mesh_maps(maps);
+        let base_id = stack.add_procedural_layer("ArmorBase", g);
+        stack.get_layer_mut(base_id).unwrap().anchor_name = Some("BaseHeight".into());
+        let wear_id = stack.add_fill_layer("EdgeWear", [0.85, 0.88, 0.92, 1.0], 0.95, 0.22, 0.65);
+        stack.get_layer_mut(wear_id).unwrap().mask.push_effect(
+            MaskEffectOp::CurvatureGenerator { balance: 0.55, contrast: 0.65, invert: false, grunge_amount: 0.25, grunge_scale: 6.0, seed: 3 },
+            LayerBlendMode::Normal,
+            1.0,
+        );
+        let dirt_id = stack.add_fill_layer("CavityDirt", [0.14, 0.10, 0.07, 1.0], 0.0, 0.88, 0.45);
+        stack.get_layer_mut(dirt_id).unwrap().mask.push_effect(
+            MaskEffectOp::AoGenerator { balance: 0.5, contrast: 0.6, invert: false, grunge_amount: 0.2, grunge_scale: 5.0, seed: 5 },
+            LayerBlendMode::Normal,
+            0.85,
+        );
+        let anc_id = stack.add_fill_layer("AnchorReact", [0.9, 0.2, 0.1, 1.0], 0.1, 0.5, 0.5);
+        stack.get_layer_mut(anc_id).unwrap().mask.push_effect(
+            MaskEffectOp::AnchorRef { anchor_name: "BaseHeight".into(), channel: AnchorChannel::Height, levels_lo: 0.7, levels_hi: 0.95, invert: false },
+            LayerBlendMode::Normal,
+            0.35,
+        );
+        let paint_id = stack.add_paint_layer("3DPaint");
+        stack.evaluate_full();
+        let painted = stack.paint_3d_dab(&sph, paint_id, [0.0, 0.0, 1.0], MultiChannelBrush {
+            base_color: [0.05, 0.85, 0.95, 1.0],
+            metallic: 0.2,
+            roughness: 0.15,
+            height: 0.85,
+            radius: 0.45,
+            strength: 1.0,
+            ..Default::default()
+        });
+        assert!(painted > 20);
+        let dirty_rect = stack.evaluate_dirty();
+        assert!(dirty_rect[2] > dirty_rect[0] && dirty_rect[3] > dirty_rect[1]);
+        let after_dirty = stack.composite.clone();
+        stack.evaluate_full();
+        // Verify incremental dirty-rect composite matches full composite pixel-for-pixel!
+        for i in 0..after_dirty.base_color.data.len() {
+            for k in 0..4 {
+                assert!(
+                    (after_dirty.base_color.data[i][k] - stack.composite.base_color.data[i][k]).abs() < 1e-4,
+                    "Dirty-rect mismatch at px {i} ch {k}!"
+                );
+            }
+            // RNM normal map must remain unit-length and valid!
+            let n = stack.composite.normal.data[i];
+            let nx = n[0] * 2.0 - 1.0;
+            let ny = n[1] * 2.0 - 1.0;
+            let nz = n[2] * 2.0 - 1.0;
+            let nl = (nx * nx + ny * ny + nz * nz).sqrt();
+            assert!((nl - 1.0).abs() < 0.02 && nz > 0.0, "Normal map must stay unit length +Z! got {n:?}");
+        }
+
+        // --- 5. Full Blender 5.3 Rigging Engine (FK, 2-Bone Analytical IK, FABRIK IK, Spline IK, Constraints, B-Bones, Envelope, Drivers) ---
+        let mut arm = Armature::new("HeroRig");
+        let root = arm.add_bone("Root", None, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0], 0.0);
+        let upper_l = arm.add_bone("UpperArm.L", Some(root), [0.5, 1.0, 0.0], [1.5, 1.0, 0.0], 0.0);
+        let fore_l = arm.add_bone("ForeArm.L", Some(upper_l), [1.5, 1.0, 0.0], [2.5, 1.0, 0.0], 0.0);
+        assert_eq!(arm.symmetrize_x(), 2, "Symmetrize X must auto-create UpperArm.R & ForeArm.R!");
+        let chain_root = arm.add_bone("Tail", Some(root), [0.0, 0.0, 0.0], [0.0, 0.0, -2.0], 0.0);
+        let tail_bones = arm.subdivide_bone(chain_root, 3);
+        assert_eq!(tail_bones.len(), 4);
+
+        // Analytical 2-Bone IK with Pole Target on Left Arm!
+        let ik_target = [1.7, 1.4, 0.3];
+        arm.bones[fore_l as usize].constraints.push(BoneConstraint::Ik {
+            target_pos: ik_target,
+            pole_target: Some([1.0, 1.0, -2.0]),
+            chain_len: 2,
+            iterations: 16,
+            allow_stretch: false,
+            influence: 1.0,
+        });
+        // Multi-Bone FABRIK IK on 4-bone Tail!
+        let fab_target = [0.6, 0.5, -1.4];
+        arm.bones[*tail_bones.last().unwrap() as usize].constraints.push(BoneConstraint::Ik {
+            target_pos: fab_target,
+            pole_target: None,
+            chain_len: 4,
+            iterations: 24,
+            allow_stretch: false,
+            influence: 1.0,
+        });
+        // Bendy Bone segments + Corrective Shape Key Driver
+        arm.bones[root as usize].bbone.segments = 6;
+        arm.bones[root as usize].bbone.curve_in_x = 0.25;
+        let pose = arm.evaluate();
+        let tip_err = {
+            let t = pose.world_tails[fore_l as usize];
+            ((t[0] - ik_target[0]).powi(2) + (t[1] - ik_target[1]).powi(2) + (t[2] - ik_target[2]).powi(2)).sqrt()
+        };
+        assert!(tip_err < 1e-3, "Analytical 2-Bone IK must hit target exactly! err={tip_err}");
+        let fab_err = {
+            let t = pose.world_tails[*tail_bones.last().unwrap() as usize];
+            ((t[0] - fab_target[0]).powi(2) + (t[1] - fab_target[1]).powi(2) + (t[2] - fab_target[2]).powi(2)).sqrt()
+        };
+        assert!(fab_err < 1e-2, "4-bone FABRIK IK must converge to target! err={fab_err}");
+        let bbone_segs = arm.evaluate_bbone_segments(&pose, root);
+        assert_eq!(bbone_segs.len(), 6);
+
+        // Envelope Weights + Zig SIMD DQS deformation
+        let mut rig_mesh = primitives::make_icosphere(1.2, 2);
+        assert!(arm.compute_envelope_weights(&rig_mesh.geom, &mut rig_mesh.attrs));
+        rig_mesh.skin.capture_rest_pose(&rig_mesh.geom);
+        assert!(rig_mesh.skin.evaluate_dqs(&mut rig_mesh.geom, &rig_mesh.attrs, &mut rig_mesh.dirty, &pose.skin_dqs));
+        assert!(rig_mesh.geom.px.iter().all(|v| v.is_finite()));
+
+        // Corrective Shape Driver
+        rig_mesh.shape_keys.capture_basis(&rig_mesh.geom);
+        let sk_idx = rig_mesh.add_shape_key_from_current("ElbowBulge");
+        arm.bones[upper_l as usize].pose_rotation = rigging::quat_from_axis_angle([1.0, 0.0, 0.0], 1.0);
+        arm.drivers.push(CorrectiveShapeDriver { bone_id: upper_l, shape_key_idx: sk_idx, axis: 0, angle_start_rad: 0.0, angle_full_rad: 2.0 });
+        assert_eq!(arm.apply_corrective_drivers(&mut rig_mesh.shape_keys), 1);
+        assert!((rig_mesh.shape_keys.keys[sk_idx].weight - 0.5).abs() < 1e-3);
+
+        // --- 6. Adversarial Empty / Degenerate Edge-Case Resilience ---
+        let mut empty = Mesh::from_triangles("Empty", &[], &[]);
+        assert_eq!(empty.uv_smart_project(1.0, 0.02), 0);
+        assert_eq!(empty.uv_unwrap_slim(4, 0.02), 0);
+        assert_eq!(empty.weight_smooth(0, 0.5, 2, 0.0), 0);
+        assert!(empty.raycast([0.0, 0.0, 5.0], [0.0, 0.0, -1.0], 100.0).is_none());
     }
 }

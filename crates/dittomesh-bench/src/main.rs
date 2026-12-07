@@ -342,15 +342,74 @@ fn bench_uv_paint_and_weights() {
     let wp_ms = t_wp.elapsed().as_secs_f64() * 1e3;
     println!("  Weight Paint (50 PBVH dabs w/ Auto-Norm + X-Mirror on 100K mesh): {wp_ms:.2} ms ({:.3} ms/dab, {} touched)", wp_ms / 50.0, wp_touched);
 
+    wp_mesh.geom.ensure_adjacency();
     let t_ws = Instant::now();
     let ws_v = wp_mesh.weight_smooth(0, 0.5, 3, 0.0);
     let ws_ms = t_ws.elapsed().as_secs_f64() * 1e3;
     println!("  Weight Smooth (100K mesh, 3 iterations, {ws_v} verts): {ws_ms:.2} ms");
 
+    let t_wq = Instant::now();
+    let wq_v = wp_mesh.weight_quantize(0, 4);
+    let wq_ms = t_wq.elapsed().as_secs_f64() * 1e3;
+    println!("  Weight Quantize (100K mesh, 4 steps, {wq_v} slots): {wq_ms:.2} ms");
+
+    let t_wl = Instant::now();
+    let wl_v = wp_mesh.weight_levels(0, 0.1, 1.2);
+    let wl_ms = t_wl.elapsed().as_secs_f64() * 1e3;
+    println!("  Weight Levels (100K mesh, {wl_v} slots): {wl_ms:.2} ms");
+
     let t_wn = Instant::now();
     let wn_v = wp_mesh.weight_normalize_all(None);
     let wn_ms = t_wn.elapsed().as_secs_f64() * 1e3;
     println!("  Weight Normalize All (100K mesh, {wn_v} verts): {wn_ms:.2} ms");
+
+    println!("\n=== Substance Designer Graph, AVX2 Mesh Map Baker & Multi-Layer PBR Stack (512x512) ===");
+    let t_bk = Instant::now();
+    let maps = dittomesh_core::material_layers::bake_mesh_maps(&mut tp_mesh, 512, 512, 8, 4);
+    let bk_ms = t_bk.elapsed().as_secs_f64() * 1e3;
+    println!("  AVX2 Mesh Map Baker (512x512, all 7 maps w/ 8-ray AO + 4px dilation): {bk_ms:.2} ms");
+
+    let mut stack = dittomesh_core::MaterialLayerStack::new(512, 512);
+    stack.set_mesh_maps(maps);
+    let mut graph = dittomesh_core::MaterialGraph::new("Steel");
+    let n_tile = graph.add_node("Tiles", dittomesh_core::GraphNodeOp::TileGenerator {
+        cols: 6, rows: 6, offset_row: 0.5, gap_x: 0.04, gap_y: 0.04, bevel: 0.08,
+        luminance_random: 0.2, slope_random: 0.08, seed: 1,
+    });
+    let n_fbm = graph.add_node("Fbm", dittomesh_core::GraphNodeOp::FbmNoise { scale: 6, octaves: 4, persistence: 0.5, ridged: false, seed: 2 });
+    let n_sb = graph.add_node("SlopeBlur", dittomesh_core::GraphNodeOp::SlopeBlur {
+        input: n_tile, slope: n_fbm, intensity: 0.5, samples: 6, mode: dittomesh_core::SlopeBlurMode::Min,
+    });
+    let n_nrm = graph.add_node("H2N", dittomesh_core::GraphNodeOp::HeightToNormal { input: n_sb, strength: 2.0 });
+    graph.out_base_color = Some(n_sb);
+    graph.out_height = Some(n_sb);
+    graph.out_normal = Some(n_nrm);
+    stack.add_procedural_layer("BaseSteel", graph);
+    let wear = stack.add_fill_layer("EdgeWear", [0.88, 0.90, 0.94, 1.0], 0.95, 0.2, 0.65);
+    stack.get_layer_mut(wear).unwrap().mask.push_effect(
+        dittomesh_core::MaskEffectOp::CurvatureGenerator { balance: 0.55, contrast: 0.7, invert: false, grunge_amount: 0.25, grunge_scale: 6.0, seed: 3 },
+        dittomesh_core::LayerBlendMode::Normal,
+        1.0,
+    );
+    let paint_l = stack.add_paint_layer("Decals");
+    let t_full_m = Instant::now();
+    stack.evaluate_full();
+    let full_m_ms = t_full_m.elapsed().as_secs_f64() * 1e3;
+    println!("  Multi-Layer PBR + Substance Graph Full Eval (512x512, 3 layers + Smart Mask + RNM): {full_m_ms:.2} ms");
+
+    let t_dab_m = Instant::now();
+    stack.paint_3d_dab(&tp_mesh, paint_l, [1.0, 0.0, 0.0], dittomesh_core::MultiChannelBrush {
+        base_color: [0.05, 0.85, 0.95, 1.0],
+        metallic: 0.1,
+        roughness: 0.2,
+        height: 0.8,
+        radius: 0.25,
+        strength: 1.0,
+        ..Default::default()
+    });
+    stack.evaluate_dirty();
+    let dab_m_ms = t_dab_m.elapsed().as_secs_f64() * 1e3;
+    println!("  Interactive 3D Multi-Channel Paint Dab + Dirty-Rect Composite (512x512): {dab_m_ms:.2} ms");
 }
 
 fn main() {

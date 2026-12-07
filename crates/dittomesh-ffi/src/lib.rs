@@ -2032,6 +2032,303 @@ pub unsafe extern "C" fn dm_weight_transfer(scene: *mut DmScene, src_mesh_id: u6
     dittomesh_core::weight_paint::weight_transfer(&src_clone.0, &src_clone.1, &dst.geom, &mut dst.attrs)
 }
 
+// ============================================================================
+// Full Blender 5.3+ Armature Rigging (FK/IK/Constraints/Envelope Weights/Skin)
+// ============================================================================
+
+pub struct DmArmature {
+    inner: dittomesh_core::Armature,
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn dm_armature_create() -> *mut DmArmature {
+    Box::into_raw(Box::new(DmArmature {
+        inner: dittomesh_core::Armature::new("Armature"),
+    }))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_armature_destroy(arm: *mut DmArmature) {
+    if !arm.is_null() {
+        drop(unsafe { Box::from_raw(arm) });
+    }
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn dm_armature_add_bone(
+    arm: *mut DmArmature, parent_or_neg1: i32,
+    hx: f32, hy: f32, hz: f32, tx: f32, ty: f32, tz: f32, roll: f32,
+) -> u16 {
+    if arm.is_null() { return u16::MAX; }
+    let a = unsafe { &mut (*arm).inner };
+    let parent = if parent_or_neg1 >= 0 { Some(parent_or_neg1 as u16) } else { None };
+    let idx = a.bones.len();
+    a.add_bone(format!("Bone.{idx}"), parent, [hx, hy, hz], [tx, ty, tz], roll)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_armature_subdivide_bone(arm: *mut DmArmature, bone_id: u16, cuts: u32) -> u32 {
+    if arm.is_null() { return 0; }
+    unsafe { (*arm).inner.subdivide_bone(bone_id, cuts).len() as u32 }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_armature_symmetrize_x(arm: *mut DmArmature) -> u32 {
+    if arm.is_null() { return 0; }
+    unsafe { (*arm).inner.symmetrize_x() }
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn dm_armature_set_pose_trs(
+    arm: *mut DmArmature, bone_id: u16,
+    tx: f32, ty: f32, tz: f32, rx: f32, ry: f32, rz: f32, rw: f32, sx: f32, sy: f32, sz: f32,
+) -> i32 {
+    if arm.is_null() { return 0; }
+    let a = unsafe { &mut (*arm).inner };
+    let Some(b) = a.bones.get_mut(bone_id as usize) else { return 0; };
+    b.pose_location = [tx, ty, tz];
+    b.pose_rotation = [rx, ry, rz, rw];
+    b.pose_scale = [sx, sy, sz];
+    1
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn dm_armature_add_ik_constraint(
+    arm: *mut DmArmature, tip_bone: u16,
+    tx: f32, ty: f32, tz: f32,
+    has_pole: u32, px: f32, py: f32, pz: f32,
+    chain_len: u32, iterations: u32, allow_stretch: u32, influence: f32,
+) -> i32 {
+    if arm.is_null() { return 0; }
+    let a = unsafe { &mut (*arm).inner };
+    let Some(b) = a.bones.get_mut(tip_bone as usize) else { return 0; };
+    b.constraints.push(dittomesh_core::BoneConstraint::Ik {
+        target_pos: [tx, ty, tz],
+        pole_target: if has_pole != 0 { Some([px, py, pz]) } else { None },
+        chain_len,
+        iterations,
+        allow_stretch: allow_stretch != 0,
+        influence,
+    });
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_armature_compute_envelope_weights(
+    arm: *const DmArmature, scene: *mut DmScene, mesh_id: u64,
+) -> i32 {
+    if arm.is_null() || scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    let ok = unsafe { (*arm).inner.compute_envelope_weights(&mesh.geom, &mut mesh.attrs) };
+    if ok { mesh.skin.capture_rest_pose(&mesh.geom); 1 } else { 0 }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_armature_evaluate_and_skin(
+    arm: *const DmArmature, scene: *mut DmScene, mesh_id: u64, use_dqs: u32,
+) -> i32 {
+    if arm.is_null() || scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    let pose = unsafe { (*arm).inner.evaluate() };
+    let ok = if use_dqs != 0 {
+        mesh.skin.evaluate_dqs(&mut mesh.geom, &mesh.attrs, &mut mesh.dirty, &pose.skin_dqs)
+    } else {
+        mesh.skin.evaluate_lbs(&mut mesh.geom, &mesh.attrs, &mut mesh.dirty, &pose.skin_lbs)
+    };
+    if ok {
+        mesh.ray_bvh.invalidate();
+        1
+    } else {
+        0
+    }
+}
+
+// ============================================================================
+// Photoshop / Substance Painter & Designer Multi-Layer PBR Material Stack & Baker
+// ============================================================================
+
+pub struct DmMaterialStack {
+    inner: dittomesh_core::MaterialLayerStack,
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn dm_mat_stack_create(width: u32, height: u32) -> *mut DmMaterialStack {
+    Box::into_raw(Box::new(DmMaterialStack {
+        inner: dittomesh_core::MaterialLayerStack::new(width, height),
+    }))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mat_stack_destroy(stack: *mut DmMaterialStack) {
+    if !stack.is_null() {
+        drop(unsafe { Box::from_raw(stack) });
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mat_stack_bake_mesh_maps(
+    stack: *mut DmMaterialStack, scene: *mut DmScene, mesh_id: u64, ao_rays: u32, seam_dilation_px: u32,
+) -> i32 {
+    if stack.is_null() || scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    let st = unsafe { &mut (*stack).inner };
+    let maps = dittomesh_core::material_layers::bake_mesh_maps(mesh, st.width, st.height, ao_rays, seam_dilation_px);
+    st.set_mesh_maps(maps);
+    1
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn dm_mat_stack_add_fill_layer(
+    stack: *mut DmMaterialStack, r: f32, g: f32, b: f32, a: f32, metallic: f32, roughness: f32, height: f32,
+) -> u32 {
+    if stack.is_null() { return 0; }
+    let st = unsafe { &mut (*stack).inner };
+    let idx = st.layers.len();
+    st.add_fill_layer(format!("Fill {idx}"), [r, g, b, a], metallic, roughness, height)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mat_stack_add_paint_layer(stack: *mut DmMaterialStack) -> u32 {
+    if stack.is_null() { return 0; }
+    let st = unsafe { &mut (*stack).inner };
+    let idx = st.layers.len();
+    st.add_paint_layer(format!("Paint {idx}"))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mat_stack_set_layer_props(
+    stack: *mut DmMaterialStack, layer_id: u32, visible: u32, opacity: f32, blend_mode: u32, channel_mask: u32,
+) -> i32 {
+    if stack.is_null() { return 0; }
+    let st = unsafe { &mut (*stack).inner };
+    let Some(layer) = st.get_layer_mut(layer_id) else { return 0; };
+    layer.visible = visible != 0;
+    layer.opacity = opacity.clamp(0.0, 1.0);
+    layer.blend_mode = dittomesh_core::LayerBlendMode::from_u32(blend_mode);
+    layer.channels = dittomesh_core::PbrChannelMask(channel_mask);
+    st.mark_full_dirty();
+    1
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn dm_mat_stack_add_mask_curvature(
+    stack: *mut DmMaterialStack, layer_id: u32,
+    balance: f32, contrast: f32, invert: u32,
+    grunge_amount: f32, grunge_scale: f32, seed: u32,
+    blend_mode: u32, opacity: f32,
+) -> i32 {
+    if stack.is_null() { return 0; }
+    let st = unsafe { &mut (*stack).inner };
+    let Some(layer) = st.get_layer_mut(layer_id) else { return 0; };
+    layer.mask.push_effect(
+        dittomesh_core::MaskEffectOp::CurvatureGenerator {
+            balance, contrast, invert: invert != 0, grunge_amount, grunge_scale, seed,
+        },
+        dittomesh_core::LayerBlendMode::from_u32(blend_mode),
+        opacity,
+    );
+    st.mark_full_dirty();
+    1
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn dm_mat_stack_add_mask_ao(
+    stack: *mut DmMaterialStack, layer_id: u32,
+    balance: f32, contrast: f32, invert: u32,
+    grunge_amount: f32, grunge_scale: f32, seed: u32,
+    blend_mode: u32, opacity: f32,
+) -> i32 {
+    if stack.is_null() { return 0; }
+    let st = unsafe { &mut (*stack).inner };
+    let Some(layer) = st.get_layer_mut(layer_id) else { return 0; };
+    layer.mask.push_effect(
+        dittomesh_core::MaskEffectOp::AoGenerator {
+            balance, contrast, invert: invert != 0, grunge_amount, grunge_scale, seed,
+        },
+        dittomesh_core::LayerBlendMode::from_u32(blend_mode),
+        opacity,
+    );
+    st.mark_full_dirty();
+    1
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn dm_mat_stack_paint_3d_dab(
+    stack: *mut DmMaterialStack, scene: *const DmScene, mesh_id: u64, layer_id: u32,
+    cx: f32, cy: f32, cz: f32, channel_mask: u32,
+    r: f32, g: f32, b: f32, a: f32, metallic: f32, roughness: f32, height: f32,
+    radius: f32, strength: f32, falloff: u32, symmetry: u32,
+) -> u32 {
+    if stack.is_null() || scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return 0; };
+    let st = unsafe { &mut (*stack).inner };
+    st.paint_3d_dab(
+        mesh,
+        layer_id,
+        [cx, cy, cz],
+        dittomesh_core::MultiChannelBrush {
+            channels: dittomesh_core::PbrChannelMask(channel_mask),
+            base_color: [r, g, b, a],
+            metallic,
+            roughness,
+            height,
+            emissive: [0.0; 3],
+            radius,
+            strength,
+            falloff: falloff_from_u32(falloff),
+            symmetry: SymmetryFlags(symmetry),
+        },
+    )
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn dm_mat_stack_paint_mask_3d_dab(
+    stack: *mut DmMaterialStack, scene: *const DmScene, mesh_id: u64, layer_id: u32,
+    cx: f32, cy: f32, cz: f32, target_value: f32,
+    radius: f32, strength: f32, falloff: u32, symmetry: u32,
+) -> u32 {
+    if stack.is_null() || scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return 0; };
+    let st = unsafe { &mut (*stack).inner };
+    st.paint_mask_3d_dab(mesh, layer_id, [cx, cy, cz], target_value, radius, strength, falloff_from_u32(falloff), SymmetryFlags(symmetry))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mat_stack_evaluate_dirty(stack: *mut DmMaterialStack) -> i32 {
+    if stack.is_null() { return 0; }
+    unsafe { (*stack).inner.evaluate_dirty() };
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mat_stack_channel_ptr(
+    stack: *const DmMaterialStack, channel_id: u32, out_width: *mut u32, out_height: *mut u32,
+) -> *const f32 {
+    if stack.is_null() { return std::ptr::null(); }
+    let st = unsafe { &(*stack).inner };
+    let tex = match channel_id {
+        0 => &st.composite.base_color,
+        1 => &st.composite.metallic,
+        2 => &st.composite.roughness,
+        3 => &st.composite.height,
+        4 => &st.composite.normal,
+        5 => &st.composite.ao,
+        6 => &st.composite.emissive,
+        _ => return std::ptr::null(),
+    };
+    if !out_width.is_null() { unsafe { *out_width = tex.width; } }
+    if !out_height.is_null() { unsafe { *out_height = tex.height; } }
+    tex.data.as_ptr() as *const f32
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2090,6 +2387,28 @@ mod tests {
             dm_texture_set_destroy(tex);
             assert!(dm_weight_paint_dab(scene, id, 0.3, 0.0, 0.0, 0.0, 1.0, 0.0, 0, 1, 0, 0, 0, 1.0, 0.6, 1.0, 1, 1) > 5);
             assert!(dm_weight_normalize_all(scene, id, -1) > 0);
+
+            // Verify Armature FK/IK/Envelope/SIMD Skin & Multi-Layer PBR Material Stack over C ABI!
+            let arm = dm_armature_create();
+            let b0 = dm_armature_add_bone(arm, -1, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0);
+            let b1 = dm_armature_add_bone(arm, b0 as i32, 0.0, 1.0, 0.0, 0.0, 2.0, 0.0, 0.0);
+            assert_eq!(dm_armature_add_ik_constraint(arm, b1, 0.8, 1.4, 0.0, 0, 0.0, 0.0, 0.0, 2, 10, 0, 1.0), 1);
+            assert_eq!(dm_armature_compute_envelope_weights(arm, scene, id), 1);
+            assert_eq!(dm_armature_evaluate_and_skin(arm, scene, id, 1), 1);
+            dm_armature_destroy(arm);
+
+            let ms = dm_mat_stack_create(32, 32);
+            assert_eq!(dm_mat_stack_bake_mesh_maps(ms, scene, id, 4, 1), 1);
+            let fl = dm_mat_stack_add_fill_layer(ms, 0.4, 0.5, 0.6, 1.0, 0.8, 0.3, 0.5);
+            assert!(fl > 0);
+            assert_eq!(dm_mat_stack_add_mask_curvature(ms, fl, 0.5, 0.6, 0, 0.2, 4.0, 1, 0, 1.0), 1);
+            let pl = dm_mat_stack_add_paint_layer(ms);
+            assert!(dm_mat_stack_paint_3d_dab(ms, scene, id, pl, 0.0, 0.0, 0.0, 0x1F, 1.0, 0.2, 0.1, 1.0, 0.0, 0.2, 0.7, 0.8, 1.0, 0, 0) > 0);
+            assert_eq!(dm_mat_stack_evaluate_dirty(ms), 1);
+            let (mut mw, mut mh) = (0u32, 0u32);
+            let ptr = dm_mat_stack_channel_ptr(ms, 0, &mut mw, &mut mh);
+            assert!(!ptr.is_null() && mw == 32 && mh == 32);
+            dm_mat_stack_destroy(ms);
 
             dm_scene_destroy(scene);
         }

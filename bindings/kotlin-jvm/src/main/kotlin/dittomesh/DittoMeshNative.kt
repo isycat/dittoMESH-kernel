@@ -243,6 +243,60 @@ class DittoMeshNative(libraryPath: Path) : AutoCloseable {
         FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT),
     )
 
+    // --- Armature Rigging (FK/IK/Constraints/Envelope Weights/SIMD Skin) ---
+    val dmArmatureCreate: MethodHandle = downcall("dm_armature_create", FunctionDescriptor.of(ValueLayout.ADDRESS))
+    val dmArmatureDestroy: MethodHandle = downcall("dm_armature_destroy", FunctionDescriptor.ofVoid(ValueLayout.ADDRESS))
+    val dmArmatureAddBone: MethodHandle = downcall(
+        "dm_armature_add_bone",
+        FunctionDescriptor.of(
+            ValueLayout.JAVA_SHORT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT,
+            ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT,
+            ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT,
+        ),
+    )
+    val dmArmatureComputeEnvelopeWeights: MethodHandle = downcall(
+        "dm_armature_compute_envelope_weights",
+        FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG),
+    )
+    val dmArmatureEvaluateAndSkin: MethodHandle = downcall(
+        "dm_armature_evaluate_and_skin",
+        FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT),
+    )
+
+    // --- Photoshop / Substance Painter Multi-Layer PBR Material Stack & Baker ---
+    val dmMatStackCreate: MethodHandle = downcall(
+        "dm_mat_stack_create",
+        FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT),
+    )
+    val dmMatStackDestroy: MethodHandle = downcall("dm_mat_stack_destroy", FunctionDescriptor.ofVoid(ValueLayout.ADDRESS))
+    val dmMatStackBakeMeshMaps: MethodHandle = downcall(
+        "dm_mat_stack_bake_mesh_maps",
+        FunctionDescriptor.of(
+            ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
+            ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+        ),
+    )
+    val dmMatStackAddFillLayer: MethodHandle = downcall(
+        "dm_mat_stack_add_fill_layer",
+        FunctionDescriptor.of(
+            ValueLayout.JAVA_INT, ValueLayout.ADDRESS,
+            ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT,
+            ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT,
+        ),
+    )
+    val dmMatStackAddPaintLayer: MethodHandle = downcall(
+        "dm_mat_stack_add_paint_layer",
+        FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS),
+    )
+    val dmMatStackEvaluateDirty: MethodHandle = downcall(
+        "dm_mat_stack_evaluate_dirty",
+        FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS),
+    )
+    val dmMatStackChannelPtr: MethodHandle = downcall(
+        "dm_mat_stack_channel_ptr",
+        FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS),
+    )
+
     override fun close() {
         arena.close()
     }

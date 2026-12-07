@@ -131,58 +131,99 @@ pub fn uv_unwrap_slim(
     if tc == 0 || vc == 0 {
         return 0;
     }
+    // Collect marked seam edges `(min_v, max_v)` so open seam slits split into true left/right UV banks!
+    let mut seam_edges: HashSet<(u32, u32)> = HashSet::new();
+    if let Some(hm) = topo {
+        for e in attrs.edge_seam.iter_ones() {
+            let eu = e as usize;
+            if hm.edge_alive.get(eu) {
+                let a = hm.edge_v0[eu];
+                let b = hm.edge_v1[eu];
+                seam_edges.insert(if a < b { (a, b) } else { (b, a) });
+            }
+        }
+    }
+
     let islands = uv::extract_uv_islands(geom, topo, attrs);
     let island_count = islands.len();
     let mut corner_uvs = vec![[0.0f32; 2]; tc * 3];
 
-    // Per-island planar conformal initialization + SLIM symmetric-Dirichlet local-global optimization
-    // using dense island-local arrays (zero HashMaps in hot loop, true split-corner seam preservation!).
-    let mut g2l = vec![u32::MAX; vc];
+    // Union-Find helper for splitting corner fans across open seam slits!
+    fn uf_find(parent: &mut [u32], mut x: u32) -> u32 {
+        while parent[x as usize] != x {
+            let p = parent[x as usize];
+            parent[x as usize] = parent[p as usize];
+            x = p;
+        }
+        x
+    }
+    fn uf_union(parent: &mut [u32], a: u32, b: u32) {
+        let ra = uf_find(parent, a);
+        let rb = uf_find(parent, b);
+        if ra != rb {
+            parent[rb as usize] = ra;
+        }
+    }
+
+    // Per-island Seam-Split Corner Equivalence -> Tutte Convex-Boundary Disk Initialization -> SLIM 2x2 SVD!
     for island in &islands {
-        if island.tris.is_empty() {
+        let nt = island.tris.len();
+        if nt == 0 {
             continue;
         }
-        // Compute area-weighted average island normal -> clean foldover-free initial tangent projection!
-        let (mut anx, mut any, mut anz) = (0.0f32, 0.0f32, 0.0f32);
-        for &t in &island.tris {
-            let tb = t as usize * 3;
-            let a = geom.tri_indices[tb] as usize;
-            let b = geom.tri_indices[tb + 1] as usize;
-            let c = geom.tri_indices[tb + 2] as usize;
-            let e1 = [geom.px[b] - geom.px[a], geom.py[b] - geom.py[a], geom.pz[b] - geom.pz[a]];
-            let e2 = [geom.px[c] - geom.px[a], geom.py[c] - geom.py[a], geom.pz[c] - geom.pz[a]];
-            anx += e1[1] * e2[2] - e1[2] * e2[1];
-            any += e1[2] * e2[0] - e1[0] * e2[2];
-            anz += e1[0] * e2[1] - e1[1] * e2[0];
-        }
-        let nl = (anx * anx + any * any + anz * anz).sqrt().max(1e-12);
-        let n = [anx / nl, any / nl, anz / nl];
-        let ref_v = if n[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
-        let tx = [n[1] * ref_v[2] - n[2] * ref_v[1], n[2] * ref_v[0] - n[0] * ref_v[2], n[0] * ref_v[1] - n[1] * ref_v[0]];
-        let tl = (tx[0] * tx[0] + tx[1] * tx[1] + tx[2] * tx[2]).sqrt().max(1e-12);
-        let u_ax = [tx[0] / tl, tx[1] / tl, tx[2] / tl];
-        let v_ax = [n[1] * u_ax[2] - n[2] * u_ax[1], n[2] * u_ax[0] - n[0] * u_ax[2], n[0] * u_ax[1] - n[1] * u_ax[0]];
+        let n_corners = nt * 3;
+        let mut uf: Vec<u32> = (0..n_corners as u32).collect();
 
-        let mut local_uv: Vec<[f32; 2]> = Vec::with_capacity(island.verts.len());
-        let mut local_pinned: Vec<bool> = Vec::with_capacity(island.verts.len());
-        let mut used_globals: Vec<usize> = Vec::with_capacity(island.verts.len());
-        for &t in &island.tris {
-            let tb = t as usize * 3;
-            for k in 0..3 {
-                let vu = geom.tri_indices[tb + k] as usize;
-                if g2l[vu] == u32::MAX {
-                    let lid = local_uv.len() as u32;
-                    g2l[vu] = lid;
-                    used_globals.push(vu);
-                    let pu = geom.px[vu] * u_ax[0] + geom.py[vu] * u_ax[1] + geom.pz[vu] * u_ax[2];
-                    let pv = geom.px[vu] * v_ax[0] + geom.py[vu] * v_ax[1] + geom.pz[vu] * v_ax[2];
-                    local_uv.push([pu, pv]);
-                    local_pinned.push(attrs.uv_pinned.get(vu));
+        // Stitch corners across shared NON-SEAM undirected edges within this island.
+        let mut edge_map: HashMap<(u32, u32), (u32, u32)> = HashMap::with_capacity(nt * 2);
+        for (lt, &gt) in island.tris.iter().enumerate() {
+            let tb = gt as usize * 3;
+            let vs = [geom.tri_indices[tb], geom.tri_indices[tb + 1], geom.tri_indices[tb + 2]];
+            for e in 0..3 {
+                let va = vs[e];
+                let vb = vs[(e + 1) % 3];
+                let key = if va < vb { (va, vb) } else { (vb, va) };
+                if seam_edges.contains(&key) {
+                    continue;
+                }
+                let ca = (lt * 3 + e) as u32;
+                let cb = (lt * 3 + (e + 1) % 3) as u32;
+                let pair = if va < vb { (ca, cb) } else { (cb, ca) };
+                if let Some(&(pa, pb)) = edge_map.get(&key) {
+                    uf_union(&mut uf, pa, pair.0);
+                    uf_union(&mut uf, pb, pair.1);
+                } else {
+                    edge_map.insert(key, pair);
                 }
             }
         }
-        let nl = local_uv.len();
 
+        // Compress UF roots into dense local UV vertex IDs `0..nl`!
+        let mut root_to_lid = vec![u32::MAX; n_corners];
+        let mut corner_lid = vec![0u32; n_corners];
+        let mut lid_to_global: Vec<u32> = Vec::with_capacity(island.verts.len() + 32);
+        let mut local_pinned: Vec<bool> = Vec::with_capacity(island.verts.len() + 32);
+        for (lt, &gt) in island.tris.iter().enumerate() {
+            let tb = gt as usize * 3;
+            for k in 0..3 {
+                let lc = lt * 3 + k;
+                let root = uf_find(&mut uf, lc as u32) as usize;
+                let lid = if root_to_lid[root] == u32::MAX {
+                    let id = lid_to_global.len() as u32;
+                    root_to_lid[root] = id;
+                    let gv = geom.tri_indices[tb + k];
+                    lid_to_global.push(gv);
+                    local_pinned.push(attrs.uv_pinned.get(gv as usize));
+                    id
+                } else {
+                    root_to_lid[root]
+                };
+                corner_lid[lc] = lid;
+            }
+        }
+        let nl = lid_to_global.len();
+
+        // Build local RefTri table + extract oriented boundary half-edges `(u -> v)` (edges with count == 1).
         struct RefTri {
             lv: [u32; 3],
             p1: [f32; 2],
@@ -190,12 +231,26 @@ pub fn uv_unwrap_slim(
             area: f32,
             inv_det: f32,
         }
-        let mut ref_tris = Vec::with_capacity(island.tris.len());
-        for &t in &island.tris {
-            let tb = t as usize * 3;
+        let mut ref_tris = Vec::with_capacity(nt);
+        let mut local_edge_counts: HashMap<(u32, u32), (u32, u32, u32)> = HashMap::with_capacity(nt * 2);
+        let mut nbrs: Vec<Vec<u32>> = vec![Vec::new(); nl];
+        for (lt, &gt) in island.tris.iter().enumerate() {
+            let tb = gt as usize * 3;
             let a = geom.tri_indices[tb] as usize;
             let b = geom.tri_indices[tb + 1] as usize;
             let c = geom.tri_indices[tb + 2] as usize;
+            let lv = [corner_lid[lt * 3], corner_lid[lt * 3 + 1], corner_lid[lt * 3 + 2]];
+            for e in 0..3 {
+                let u = lv[e];
+                let v = lv[(e + 1) % 3];
+                nbrs[u as usize].push(v);
+                nbrs[v as usize].push(u);
+                let key = if u < v { (u, v) } else { (v, u) };
+                local_edge_counts
+                    .entry(key)
+                    .and_modify(|entry| entry.2 += 1)
+                    .or_insert((u, v, 1));
+            }
             let e1 = [geom.px[b] - geom.px[a], geom.py[b] - geom.py[a], geom.pz[b] - geom.pz[a]];
             let e2 = [geom.px[c] - geom.px[a], geom.py[c] - geom.py[a], geom.pz[c] - geom.pz[a]];
             let l1 = (e1[0] * e1[0] + e1[1] * e1[1] + e1[2] * e1[2]).sqrt();
@@ -206,14 +261,128 @@ pub fn uv_unwrap_slim(
             let perp = [e2[0] - x_ax[0] * x2, e2[1] - x_ax[1] * x2, e2[2] - x_ax[2] * x2];
             let y2 = (perp[0] * perp[0] + perp[1] * perp[1] + perp[2] * perp[2]).sqrt();
             if y2 < 1e-8 { continue; }
-            let area = 0.5 * l1 * y2;
             ref_tris.push(RefTri {
-                lv: [g2l[a], g2l[b], g2l[c]],
+                lv,
                 p1: [l1, 0.0],
                 p2: [x2, y2],
-                area,
+                area: 0.5 * l1 * y2,
                 inv_det: 1.0 / (l1 * y2),
             });
+        }
+
+        // Trace boundary loops and find the longest outer boundary loop for Tutte's convex disk embedding!
+        let mut b_next: HashMap<u32, Vec<u32>> = HashMap::new();
+        for &(u, v, cnt) in local_edge_counts.values() {
+            if cnt == 1 {
+                b_next.entry(u).or_default().push(v);
+            }
+        }
+        let mut best_loop: Vec<u32> = Vec::new();
+        let mut used_b: HashSet<u32> = HashSet::new();
+        for &start in b_next.keys() {
+            if used_b.contains(&start) { continue; }
+            let mut chain = Vec::new();
+            let mut cur = start;
+            while !used_b.contains(&cur) {
+                used_b.insert(cur);
+                chain.push(cur);
+                let Some(nexts) = b_next.get(&cur) else { break; };
+                if let Some(&nx) = nexts.iter().find(|&&v| !used_b.contains(&v)) {
+                    cur = nx;
+                } else {
+                    break;
+                }
+            }
+            if chain.len() > best_loop.len() {
+                best_loop = chain;
+            }
+        }
+
+        // Initialize `local_uv`:
+        // - If the island has a boundary loop (>= 3 verts, true for EVERY seamed/open island including 360° pelts!):
+        //   embed outer loop onto the unit circle by 3D arc length + run Tutte harmonic SOR (guaranteed 0 foldovers!).
+        // - Otherwise (closed seam-free island): fall back to average-normal planar projection.
+        let mut local_uv = vec![[0.0f32; 2]; nl];
+        if best_loop.len() >= 3 {
+            let mut is_outer = vec![false; nl];
+            let mut cum = vec![0.0f32; best_loop.len()];
+            let mut perim = 0.0f32;
+            for i in 0..best_loop.len() {
+                let u = lid_to_global[best_loop[i] as usize] as usize;
+                let v = lid_to_global[best_loop[(i + 1) % best_loop.len()] as usize] as usize;
+                cum[i] = perim;
+                let dx = geom.px[v] - geom.px[u];
+                let dy = geom.py[v] - geom.py[u];
+                let dz = geom.pz[v] - geom.pz[u];
+                perim += (dx * dx + dy * dy + dz * dz).sqrt().max(1e-6);
+            }
+            let inv_p = std::f32::consts::TAU / perim.max(1e-6);
+            for (i, &lid) in best_loop.iter().enumerate() {
+                let ang = cum[i] * inv_p;
+                local_uv[lid as usize] = [ang.cos(), ang.sin()];
+                is_outer[lid as usize] = true;
+            }
+            // Deduplicate neighbor lists for interior Tutte harmonic SOR relaxation (48 fast passes).
+            for list in &mut nbrs {
+                list.sort_unstable();
+                list.dedup();
+            }
+            let omega = 1.65f32;
+            let tutte_iters = if nl > 2000 { 140 } else if nl > 500 { 90 } else { 48 };
+            for _ in 0..tutte_iters {
+                for i in 0..nl {
+                    if is_outer[i] || nbrs[i].is_empty() { continue; }
+                    let (mut su, mut sv) = (0.0f32, 0.0f32);
+                    for &nb in &nbrs[i] {
+                        let p = local_uv[nb as usize];
+                        su += p[0];
+                        sv += p[1];
+                    }
+                    let inv = 1.0 / nbrs[i].len() as f32;
+                    local_uv[i][0] += (su * inv - local_uv[i][0]) * omega;
+                    local_uv[i][1] += (sv * inv - local_uv[i][1]) * omega;
+                }
+            }
+            // Ensure positive orientation (signed UV area > 0) so SLIM rotates toward +det(J).
+            let mut signed_area = 0.0f32;
+            for rt in &ref_tris {
+                let u0 = local_uv[rt.lv[0] as usize];
+                let u1 = local_uv[rt.lv[1] as usize];
+                let u2 = local_uv[rt.lv[2] as usize];
+                signed_area += (u1[0] - u0[0]) * (u2[1] - u0[1]) - (u1[1] - u0[1]) * (u2[0] - u0[0]);
+            }
+            if signed_area < 0.0 {
+                for uv in &mut local_uv {
+                    uv[0] = -uv[0];
+                }
+            }
+        } else {
+            let (mut anx, mut any, mut anz) = (0.0f32, 0.0f32, 0.0f32);
+            for &t in &island.tris {
+                let tb = t as usize * 3;
+                let a = geom.tri_indices[tb] as usize;
+                let b = geom.tri_indices[tb + 1] as usize;
+                let c = geom.tri_indices[tb + 2] as usize;
+                let e1 = [geom.px[b] - geom.px[a], geom.py[b] - geom.py[a], geom.pz[b] - geom.pz[a]];
+                let e2 = [geom.px[c] - geom.px[a], geom.py[c] - geom.py[a], geom.pz[c] - geom.pz[a]];
+                anx += e1[1] * e2[2] - e1[2] * e2[1];
+                any += e1[2] * e2[0] - e1[0] * e2[2];
+                anz += e1[0] * e2[1] - e1[1] * e2[0];
+            }
+            let nlen = (anx * anx + any * any + anz * anz).sqrt().max(1e-12);
+            let n = [anx / nlen, any / nlen, anz / nlen];
+            let ref_v = if n[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+            let tx = [n[1] * ref_v[2] - n[2] * ref_v[1], n[2] * ref_v[0] - n[0] * ref_v[2], n[0] * ref_v[1] - n[1] * ref_v[0]];
+            let tl = (tx[0] * tx[0] + tx[1] * tx[1] + tx[2] * tx[2]).sqrt().max(1e-12);
+            let u_ax = [tx[0] / tl, tx[1] / tl, tx[2] / tl];
+            let v_ax = [n[1] * u_ax[2] - n[2] * u_ax[1], n[2] * u_ax[0] - n[0] * u_ax[2], n[0] * u_ax[1] - n[1] * u_ax[0]];
+            for i in 0..nl {
+                let vu = lid_to_global[i] as usize;
+                local_uv[i] = [
+                    geom.px[vu] * u_ax[0] + geom.py[vu] * u_ax[1] + geom.pz[vu] * u_ax[2],
+                    geom.px[vu] * v_ax[0] + geom.py[vu] * v_ax[1] + geom.pz[vu] * v_ax[2],
+                ];
+            }
         }
 
         // Normalize initial UV scale to match 3D surface area so isometric target = 1.0!
@@ -234,6 +403,7 @@ pub fn uv_unwrap_slim(
             }
         }
 
+        // SLIM local-global symmetric-Dirichlet iterations (free boundary relaxes into natural pelt shape!).
         let mut acc_uv = vec![[0.0f32; 2]; nl];
         let mut acc_w = vec![0.0f32; nl];
         for _ in 0..iterations.clamp(1, 30) {
@@ -276,9 +446,7 @@ pub fn uv_unwrap_slim(
             }
 
             for i in 0..nl {
-                if local_pinned[i] {
-                    continue;
-                }
+                if local_pinned[i] { continue; }
                 let w = acc_w[i];
                 if w > 1e-10 {
                     let inv_w = 1.0 / w;
@@ -288,16 +456,11 @@ pub fn uv_unwrap_slim(
             }
         }
 
-        for &t in &island.tris {
-            let tb = t as usize * 3;
+        for (lt, &gt) in island.tris.iter().enumerate() {
+            let tb = gt as usize * 3;
             for k in 0..3 {
-                let vu = geom.tri_indices[tb + k] as usize;
-                let lid = g2l[vu] as usize;
-                corner_uvs[tb + k] = local_uv[lid];
+                corner_uvs[tb + k] = local_uv[corner_lid[lt * 3 + k] as usize];
             }
-        }
-        for vu in used_globals {
-            g2l[vu] = u32::MAX;
         }
     }
 

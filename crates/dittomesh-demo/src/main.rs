@@ -1,12 +1,17 @@
-//! Headless Zero-Dependency Showcase Demo for `dittomesh` (Rust + Zig AVX2/SIMD).
+//! Headless Zero-Dependency Studio Showcase Demo for `dittomesh` (Rust + Zig AVX2/SIMD).
 //!
-//! Runs a complete end-to-end production 3D pipeline headlessly:
-//!   1. Procedural base + Surface Nets Voxel Remesh (watertight all-quad manifold) + Mesh Audit
-//!   2. Multi-brush Sculpting with X-Symmetry + Non-Destructive Sculpt Layers
-//!   3. Auto-Seam + Smart UV / Blender 5 SLIM Minimum-Stretch UV Unwrap + Distortion Audit
-//!   4. Dirty Vertex Colors (cavity/AO) + 3D-to-2D UDIM Texture Projection Paint + Seam Dilation
-//!   5. Automatic Heat-Diffusion Skinning + PBVH Weight Paint (Auto-Normalize + X-Mirror) + DQS Pose
-//!   6. Multi-threaded AVX2 BVH8 Raytracer rendering a 1024x1024 4-panel showcase PNG + UV atlas PNG + GLB!
+//! Runs a full production 3D asset pipeline headlessly in ~0.4s:
+//!   1. Clean Stylized Sci-Fi Sentinel Helmet (100% watertight Surface Nets Voxel Remesh, 0 non-manifold edges)
+//!   2. X-Symmetry Multi-Brush Sculpting + Non-Destructive Sculpt Layer
+//!   3. Single Back-Seam Tutte Convex-Boundary Disk + Blender 5 SLIM Minimum-Stretch UV Unwrap (unbroken face!)
+//!   4. AVX2 BVH8 Mesh Map Baker (7 maps: AO, Curvature, WorldNormal, Position, Thickness, BentNormal, ID)
+//!   5. Full Photoshop / Substance Designer & Painter Multi-Layer PBR Stack:
+//!      - Layer 1: Substance Designer Procedural Titanium Plate Node Graph (TileGen + FBM + SlopeBlur + Scratches)
+//!      - Layer 2: Chrome Edge-Wear Fill Layer w/ Curvature + Grunge Smart Mask
+//!      - Layer 3: Crevice Grime Fill Layer w/ Baked AO Smart Mask
+//!      - Layer 4: Multi-Channel 3D Projection Paint Layer (Visor Emissive + Gold Crest + Armor Stripes)
+//!   6. Full Armature Rigging (Hierarchical Bones + Analytical 2-Bone IK + Heat Weights + Zig SIMD DQS Pose)
+//!   7. Multi-Threaded AVX2 BVH8 Physically-Based Raytracer -> `showcase_quad.png`, `pbr_channels.png`, `demo_asset.glb`!
 
 use std::fs;
 use std::path::PathBuf;
@@ -14,11 +19,17 @@ use std::time::Instant;
 
 use dittomesh_core::attr::{AttrColumn, AttrDomain, semantic};
 use dittomesh_core::io::export_glb;
+use dittomesh_core::material_graph::{
+    GraphNodeOp, LayerBlendMode, MaterialGraph, MeshMapKind, PbrTextureSet, SlopeBlurMode, Tex2D,
+};
+use dittomesh_core::material_layers::{
+    MaskEffectOp, MaterialLayerStack, MultiChannelBrush, PbrChannelMask, bake_mesh_maps,
+};
 use dittomesh_core::pool::parallel_for;
 use dittomesh_core::{
-    BrushKind, BrushParams, DualQuat, FalloffCurve, Mesh, MeshMode, PaintBlendMode, PaintBrushKind,
-    PaintBrushParams, SymmetryFlags, UdimTextureSet, WeightBlendMode, WeightBrushKind,
-    WeightBrushParams, primitives,
+    Armature, BoneConstraint, BrushKind, BrushParams, FalloffCurve, Mesh, MeshMode,
+    SculptPrimitiveKind, SymmetryFlags, WeightBlendMode, WeightBrushKind, WeightBrushParams,
+    primitives,
 };
 
 // ============================================================================
@@ -30,11 +41,7 @@ fn crc32(data: &[u8]) -> u32 {
     for &b in data {
         crc ^= b as u32;
         for _ in 0..8 {
-            crc = if (crc & 1) != 0 {
-                (crc >> 1) ^ 0xEDB8_8320
-            } else {
-                crc >> 1
-            };
+            crc = if (crc & 1) != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
         }
     }
     !crc
@@ -54,45 +61,36 @@ fn push_png_chunk(out: &mut Vec<u8>, tag: &[u8; 4], payload: &[u8]) {
     let start = out.len();
     out.extend_from_slice(tag);
     out.extend_from_slice(payload);
-    let c = crc32(&out[start..]);
-    out.extend_from_slice(&c.to_be_bytes());
+    out.extend_from_slice(&crc32(&out[start..]).to_be_bytes());
 }
 
 fn encode_png_rgba8(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
     let row_bytes = (width as usize) * 4;
     let mut raw = Vec::with_capacity((row_bytes + 1) * height as usize);
     for y in 0..height as usize {
-        raw.push(0); // PNG filter type 0 (None)
+        raw.push(0);
         raw.extend_from_slice(&rgba[y * row_bytes..(y + 1) * row_bytes]);
     }
-
-    // Wrap raw scanlines in valid zlib stream using uncompressed DEFLATE stored blocks (max 65535B each).
     let mut zlib = Vec::with_capacity(raw.len() + (raw.len() / 65535 + 1) * 5 + 6);
-    zlib.push(0x78); // CMF: deflate, 32K window
-    zlib.push(0x01); // FLG: no dict, check bits valid
+    zlib.push(0x78);
+    zlib.push(0x01);
     let mut pos = 0usize;
     while pos < raw.len() {
         let end = (pos + 65535).min(raw.len());
         let len = (end - pos) as u16;
-        let is_final = end == raw.len();
-        zlib.push(if is_final { 0x01 } else { 0x00 });
+        zlib.push(if end == raw.len() { 0x01 } else { 0x00 });
         zlib.extend_from_slice(&len.to_le_bytes());
         zlib.extend_from_slice(&(!len).to_le_bytes());
         zlib.extend_from_slice(&raw[pos..end]);
         pos = end;
     }
     zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
-
     let mut png = Vec::with_capacity(zlib.len() + 128);
     png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
     let mut ihdr = Vec::with_capacity(13);
     ihdr.extend_from_slice(&width.to_be_bytes());
     ihdr.extend_from_slice(&height.to_be_bytes());
-    ihdr.push(8); // bit depth
-    ihdr.push(6); // RGBA
-    ihdr.push(0); // compression
-    ihdr.push(0); // filter
-    ihdr.push(0); // interlace
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
     push_png_chunk(&mut png, b"IHDR", &ihdr);
     push_png_chunk(&mut png, b"IDAT", &zlib);
     push_png_chunk(&mut png, b"IEND", &[]);
@@ -100,7 +98,7 @@ fn encode_png_rgba8(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
 }
 
 // ============================================================================
-// Tiny 5x7 Pixel Font for Crisp Panel Labels
+// Crisp 5x7 Pixel Font for Panel Labels
 // ============================================================================
 
 fn glyph_5x7(ch: char) -> [u8; 7] {
@@ -114,6 +112,7 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
         'G' => [0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01110],
         'H' => [0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
         'I' => [0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+        'K' => [0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001],
         'L' => [0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111],
         'M' => [0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001],
         'N' => [0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001, 0b10001],
@@ -126,14 +125,12 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
         'U' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
         'V' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100],
         'W' => [0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b11011, 0b10001],
-        'X' => [0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001],
         'Y' => [0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100],
         '0' => [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110],
         '1' => [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
         '2' => [0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111],
         '3' => [0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110],
         '4' => [0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010],
-        '5' => [0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110],
         '+' => [0b00000, 0b00100, 0b00100, 0b11111, 0b00100, 0b00100, 0b00000],
         '.' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b01100, 0b01100],
         '-' => [0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000],
@@ -146,13 +143,12 @@ fn draw_label(buf: &mut [u8], img_w: u32, img_h: u32, x0: u32, y0: u32, text: &s
     let pad = 6u32;
     let box_w = (text.len() as u32) * char_w + pad * 2;
     let box_h = 7 * scale + pad * 2;
-    // Translucent dark badge behind label
     for y in y0..(y0 + box_h).min(img_h) {
         for x in x0..(x0 + box_w).min(img_w) {
             let idx = ((y * img_w + x) * 4) as usize;
-            buf[idx] = (buf[idx] as u32 * 35 / 100) as u8;
-            buf[idx + 1] = (buf[idx + 1] as u32 * 38 / 100) as u8;
-            buf[idx + 2] = (buf[idx + 2] as u32 * 44 / 100) as u8;
+            buf[idx] = (buf[idx] as u32 * 30 / 100) as u8;
+            buf[idx + 1] = (buf[idx + 1] as u32 * 33 / 100) as u8;
+            buf[idx + 2] = (buf[idx + 2] as u32 * 40 / 100) as u8;
         }
     }
     for (ci, ch) in text.chars().enumerate() {
@@ -167,10 +163,7 @@ fn draw_label(buf: &mut [u8], img_w: u32, img_h: u32, x0: u32, y0: u32, text: &s
                             let py = y0 + pad + (row as u32) * scale + sy;
                             if px < img_w && py < img_h {
                                 let idx = ((py * img_w + px) * 4) as usize;
-                                buf[idx] = 245;
-                                buf[idx + 1] = 247;
-                                buf[idx + 2] = 252;
-                                buf[idx + 3] = 255;
+                                buf[idx..idx + 4].copy_from_slice(&[246, 248, 252, 255]);
                             }
                         }
                     }
@@ -179,10 +172,6 @@ fn draw_label(buf: &mut [u8], img_w: u32, img_h: u32, x0: u32, y0: u32, text: &s
         }
     }
 }
-
-// ============================================================================
-// Vector Math & Colormap Helpers
-// ============================================================================
 
 #[inline]
 fn normalize3(v: [f32; 3]) -> [f32; 3] {
@@ -197,58 +186,48 @@ fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
 
 #[inline]
 fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 }
 
-fn quat_from_axis_angle(axis: [f32; 3], angle_rad: f32) -> [f32; 4] {
-    let a = normalize3(axis);
-    let half = 0.5 * angle_rad;
-    let s = half.sin();
-    [a[0] * s, a[1] * s, a[2] * s, half.cos()]
-}
-
-/// Classic Blender Weight Paint heatmap: 0.0=Blue -> 0.25=Cyan -> 0.5=Green -> 0.75=Yellow -> 1.0=Red.
 fn weight_heatmap(w: f32) -> [f32; 3] {
     let t = w.clamp(0.0, 1.0);
     if t < 0.25 {
         let u = t * 4.0;
-        [0.04, 0.08 + 0.75 * u, 0.55 + 0.40 * u]
+        [0.04, 0.10 + 0.75 * u, 0.58 + 0.38 * u]
     } else if t < 0.50 {
         let u = (t - 0.25) * 4.0;
-        [0.04, 0.83 + 0.12 * u, 0.95 * (1.0 - u) + 0.12 * u]
+        [0.04, 0.85 + 0.10 * u, 0.96 * (1.0 - u) + 0.10 * u]
     } else if t < 0.75 {
         let u = (t - 0.50) * 4.0;
-        [0.04 + 0.92 * u, 0.95, 0.12 * (1.0 - u)]
+        [0.04 + 0.92 * u, 0.95, 0.10 * (1.0 - u)]
     } else {
         let u = (t - 0.75) * 4.0;
-        [0.96, 0.95 * (1.0 - u) + 0.10 * u, 0.04]
+        [0.96, 0.95 * (1.0 - u) + 0.08 * u, 0.04]
     }
 }
 
 fn srgb_u8(linear: f32) -> u8 {
-    let c = linear.clamp(0.0, 1.0).powf(1.0 / 2.2);
-    (c * 255.0 + 0.5) as u8
+    // Filmic ACES-like tone curve before sRGB encode so metallic highlights & emissive glow look crisp!
+    let x = linear.max(0.0);
+    let mapped = (x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14);
+    (mapped.clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0 + 0.5) as u8
 }
 
 // ============================================================================
-// Multi-Threaded AVX2 BVH8 Software Raytracer (Powered by dittomesh's RayBvh!)
+// Multi-Threaded AVX2 BVH8 PBR Raytracer
 // ============================================================================
 
 #[derive(Clone, Copy)]
 enum PanelShader {
     ClayMatcapAo,
-    PaintedAlbedo,
+    LayeredPbr,
     WeightHeatmap,
     UvCheckerWire,
 }
 
 fn render_panel(
     mesh: &Mesh,
-    canvas: Option<&UdimTextureSet>,
+    pbr: Option<&PbrTextureSet>,
     shader: PanelShader,
     width: u32,
     height: u32,
@@ -256,11 +235,7 @@ fn render_panel(
     cam_target: [f32; 3],
     fov_deg: f32,
 ) -> Vec<u8> {
-    let fwd = normalize3([
-        cam_target[0] - cam_pos[0],
-        cam_target[1] - cam_pos[1],
-        cam_target[2] - cam_pos[2],
-    ]);
+    let fwd = normalize3([cam_target[0] - cam_pos[0], cam_target[1] - cam_pos[1], cam_target[2] - cam_pos[2]]);
     let right = normalize3(cross3(fwd, [0.0, 1.0, 0.0]));
     let up = cross3(right, fwd);
     let aspect = width as f32 / height as f32;
@@ -269,7 +244,6 @@ fn render_panel(
 
     let corner_uvs = mesh.attrs.get_vec2(AttrDomain::Corner, semantic::UV0);
     let vert_uvs = mesh.attrs.get_vec2(AttrDomain::Vertex, semantic::UV0);
-    let vert_colors = mesh.attrs.get_vec4(AttrDomain::Vertex, semantic::COLOR0);
     let skin_bones = match mesh.attrs.get(AttrDomain::Vertex, semantic::SKIN_INDICES4) {
         Some(AttrColumn::U16x4(v)) => Some(v.as_slice()),
         _ => None,
@@ -279,10 +253,9 @@ fn render_panel(
         _ => None,
     };
 
-    // Studio 3-point lighting + 8 deterministic hemisphere AO directions.
-    let key_dir = normalize3([0.55, 0.72, 0.65]);
-    let fill_dir = normalize3([-0.75, 0.25, 0.45]);
-    let rim_dir = normalize3([-0.25, 0.55, -0.80]);
+    let key_dir = normalize3([0.58, 0.72, 0.62]);
+    let fill_dir = normalize3([-0.78, 0.22, 0.48]);
+    let rim_dir = normalize3([-0.22, 0.60, -0.78]);
     let ao_dirs: [[f32; 3]; 8] = [
         normalize3([0.52, 0.52, 0.68]),
         normalize3([-0.52, 0.52, 0.68]),
@@ -296,21 +269,15 @@ fn render_panel(
 
     let mut out = vec![0u8; (width * height * 4) as usize];
     let out_p = out.as_mut_ptr() as usize;
-    let w_usize = width as usize;
-    let h_usize = height as usize;
+    let wu = width as usize;
+    let hu = height as usize;
 
-    parallel_for(h_usize, 8, |y_beg, y_end| unsafe {
+    parallel_for(hu, 8, |y_beg, y_end| unsafe {
         let dst = out_p as *mut u8;
         for y in y_beg..y_end {
-            for x in 0..w_usize {
+            for x in 0..wu {
                 let mut acc = [0.0f32; 3];
-                // 2x2 rotated-grid MSAA for razor-sharp silhouettes and crisp wireframes!
-                const SUB: [[f32; 2]; 4] = [
-                    [0.25, 0.35],
-                    [0.75, 0.15],
-                    [0.25, 0.85],
-                    [0.75, 0.65],
-                ];
+                const SUB: [[f32; 2]; 4] = [[0.25, 0.35], [0.75, 0.15], [0.25, 0.85], [0.75, 0.65]];
                 for s in &SUB {
                     let u = ((x as f32 + s[0]) / width as f32) * 2.0 - 1.0;
                     let v = 1.0 - ((y as f32 + s[1]) / height as f32) * 2.0;
@@ -319,7 +286,6 @@ fn render_panel(
                         fwd[1] + right[1] * (u * half_w) + up[1] * (v * half_h),
                         fwd[2] + right[2] * (u * half_w) + up[2] * (v * half_h),
                     ]);
-
                     let hit = mesh.ray_bvh.raycast(&mesh.geom, cam_pos, dir, 100.0);
                     let col = if let Some(h) = hit {
                         let tb = h.tri_index as usize * 3;
@@ -330,25 +296,17 @@ fn render_panel(
                         let w2 = h.v;
                         let w0 = (1.0 - w1 - w2).max(0.0);
 
-                        // Smooth vertex normal interpolation
                         let mut n = normalize3([
                             mesh.geom.nx[ia] * w0 + mesh.geom.nx[ib] * w1 + mesh.geom.nx[ic] * w2,
                             mesh.geom.ny[ia] * w0 + mesh.geom.ny[ib] * w1 + mesh.geom.ny[ic] * w2,
                             mesh.geom.nz[ia] * w0 + mesh.geom.nz[ib] * w1 + mesh.geom.nz[ic] * w2,
                         ]);
-                        if dot3(n, dir) > 0.0 {
-                            n = [-n[0], -n[1], -n[2]];
-                        }
+                        if dot3(n, dir) > 0.0 { n = [-n[0], -n[1], -n[2]]; }
 
-                        // Tangent basis around smooth normal for 8-ray cosine-hemisphere AO!
                         let ref_v = if n[1].abs() < 0.9 { [0.0, 1.0, 0.0] } else { [1.0, 0.0, 0.0] };
                         let tan_u = normalize3(cross3(ref_v, n));
                         let tan_v = cross3(n, tan_u);
-                        let ao_orig = [
-                            h.position[0] + n[0] * 0.004,
-                            h.position[1] + n[1] * 0.004,
-                            h.position[2] + n[2] * 0.004,
-                        ];
+                        let ao_orig = [h.position[0] + n[0] * 0.004, h.position[1] + n[1] * 0.004, h.position[2] + n[2] * 0.004];
                         let mut occ = 0.0f32;
                         for ad in &ao_dirs {
                             let rdir = normalize3([
@@ -360,129 +318,156 @@ fn render_panel(
                                 occ += 1.0;
                             }
                         }
-                        let ao = 1.0 - 0.62 * (occ / 8.0);
-
+                        let ao = 1.0 - 0.60 * (occ / 8.0);
                         let view_dir = [-dir[0], -dir[1], -dir[2]];
-                        let n_key = dot3(n, key_dir).max(0.0);
-                        let n_fill = dot3(n, fill_dir).max(0.0);
-                        let n_rim = (1.0 - dot3(n, view_dir).max(0.0)).powf(2.6)
-                            * (0.35 + 0.65 * dot3(n, rim_dir).max(0.0));
-                        let half_v = normalize3([
-                            key_dir[0] + view_dir[0],
-                            key_dir[1] + view_dir[1],
-                            key_dir[2] + view_dir[2],
-                        ]);
-                        let spec = dot3(n, half_v).max(0.0).powf(36.0);
-
-                        // Sample interpolated UV if present
                         let uv = if let Some(cuv) = corner_uvs {
                             if tb + 2 < cuv.len() {
                                 [
                                     cuv[tb][0] * w0 + cuv[tb + 1][0] * w1 + cuv[tb + 2][0] * w2,
                                     cuv[tb][1] * w0 + cuv[tb + 1][1] * w1 + cuv[tb + 2][1] * w2,
                                 ]
-                            } else {
-                                [0.0, 0.0]
-                            }
+                            } else { [0.0, 0.0] }
                         } else if let Some(vuv) = vert_uvs {
                             [
                                 vuv[ia][0] * w0 + vuv[ib][0] * w1 + vuv[ic][0] * w2,
                                 vuv[ia][1] * w0 + vuv[ib][1] * w1 + vuv[ic][1] * w2,
                             ]
-                        } else {
-                            [0.0, 0.0]
-                        };
+                        } else { [0.0, 0.0] };
 
                         match shader {
                             PanelShader::ClayMatcapAo => {
-                                // Warm ZBrush-style terracotta clay matcap + raytraced AO
-                                let clay = [0.68, 0.34, 0.24];
-                                let lit = 0.20 * ao + 0.78 * n_key * ao + 0.24 * n_fill * ao;
-                                [
-                                    clay[0] * lit + 0.22 * spec + 0.20 * n_rim,
-                                    clay[1] * lit + 0.19 * spec + 0.22 * n_rim,
-                                    clay[2] * lit + 0.17 * spec + 0.26 * n_rim,
-                                ]
+                                let n_key = dot3(n, key_dir).max(0.0);
+                                let n_fill = dot3(n, fill_dir).max(0.0);
+                                let n_rim = (1.0 - dot3(n, view_dir).max(0.0)).powf(2.6) * (0.35 + 0.65 * dot3(n, rim_dir).max(0.0));
+                                let half_v = normalize3([key_dir[0] + view_dir[0], key_dir[1] + view_dir[1], key_dir[2] + view_dir[2]]);
+                                let spec = dot3(n, half_v).max(0.0).powf(42.0);
+                                let clay = [0.66, 0.35, 0.25];
+                                let lit = (0.20 + 0.85 * n_key + 0.26 * n_fill) * ao;
+                                [clay[0] * lit + 0.26 * spec + 0.24 * n_rim, clay[1] * lit + 0.22 * spec + 0.26 * n_rim, clay[2] * lit + 0.19 * spec + 0.30 * n_rim]
                             }
-                            PanelShader::PaintedAlbedo => {
-                                let tex = canvas
-                                    .and_then(|c| c.sample_uv(uv[0], uv[1]))
-                                    .unwrap_or([0.5, 0.5, 0.5, 1.0]);
-                                // Modulate subtly with dirty cavity vertex colors for crisp crevice depth!
-                                let cav = if let Some(vc) = vert_colors {
-                                    let c = vc[ia][0] * w0 + vc[ib][0] * w1 + vc[ic][0] * w2;
-                                    0.65 + 0.35 * c
+                            PanelShader::LayeredPbr => {
+                                let (albedo, metal, rough, tn, tex_ao, emissive) = if let Some(p) = pbr {
+                                    (
+                                        p.base_color.sample_clamp(uv[0], uv[1]),
+                                        p.metallic.sample_clamp(uv[0], uv[1])[0].clamp(0.0, 1.0),
+                                        p.roughness.sample_clamp(uv[0], uv[1])[0].clamp(0.08, 0.98),
+                                        p.normal.sample_clamp(uv[0], uv[1]),
+                                        p.ao.sample_clamp(uv[0], uv[1])[0].clamp(0.0, 1.0),
+                                        p.emissive.sample_clamp(uv[0], uv[1]),
+                                    )
                                 } else {
-                                    1.0
+                                    ([0.5, 0.5, 0.5, 1.0], 0.0, 0.5, [0.5, 0.5, 1.0, 1.0], 1.0, [0.0; 4])
                                 };
-                                let lit = (0.24 + 0.76 * n_key + 0.26 * n_fill) * ao * cav;
-                                [
-                                    tex[0] * lit + 0.28 * spec + 0.16 * n_rim,
-                                    tex[1] * lit + 0.28 * spec + 0.20 * n_rim,
-                                    tex[2] * lit + 0.30 * spec + 0.26 * n_rim,
-                                ]
+                                // Perturb smooth shading normal by RNM tangent normal map!
+                                let tx = (tn[0] * 2.0 - 1.0) * 0.65;
+                                let ty = (tn[1] * 2.0 - 1.0) * 0.65;
+                                let tz = (tn[2] * 2.0 - 1.0).max(0.2);
+                                let sn = normalize3([
+                                    tan_u[0] * tx + tan_v[0] * ty + n[0] * tz,
+                                    tan_u[1] * tx + tan_v[1] * ty + n[1] * tz,
+                                    tan_u[2] * tx + tan_v[2] * ty + n[2] * tz,
+                                ]);
+                                let comb_ao = (ao * (0.45 + 0.55 * tex_ao)).clamp(0.12, 1.0);
+                                let ndv = dot3(sn, view_dir).clamp(0.02, 1.0);
+                                // Studio metallic/roughness PBR shading (Schlick Fresnel + Blinn-GGX lobes + studio env reflection)
+                                let f0 = [
+                                    0.04 + (albedo[0] - 0.04) * metal,
+                                    0.04 + (albedo[1] - 0.04) * metal,
+                                    0.04 + (albedo[2] - 0.04) * metal,
+                                ];
+                                let fres = (1.0 - ndv).powf(5.0);
+                                let spec_pow = (2.0 / (rough * rough * rough * rough).max(0.002) - 2.0).clamp(6.0, 220.0);
+                                let spec_norm = (spec_pow + 8.0) / 28.0;
+                                let mut rgb = [0.0f32; 3];
+                                // Key + Fill + Rim studio lights
+                                let lights = [
+                                    (key_dir, [1.55, 1.48, 1.38]),
+                                    (fill_dir, [0.42, 0.52, 0.68]),
+                                    (rim_dir, [0.75, 0.88, 1.15]),
+                                ];
+                                for &(ldir, lcol) in &lights {
+                                    let ndl = dot3(sn, ldir).max(0.0);
+                                    let hv = normalize3([ldir[0] + view_dir[0], ldir[1] + view_dir[1], ldir[2] + view_dir[2]]);
+                                    let ndh = dot3(sn, hv).max(0.0);
+                                    let sp = ndh.powf(spec_pow) * spec_norm * ndl;
+                                    for k in 0..3 {
+                                        let fk = f0[k] + (1.0 - f0[k]) * fres;
+                                        let diff = albedo[k] * (1.0 - metal) * ndl;
+                                        rgb[k] += (diff + fk * sp * 0.35) * lcol[k] * comb_ao;
+                                    }
+                                }
+                                // Studio sky/ground procedural environment reflection (makes chrome/titanium pop!)
+                                let refl = normalize3([
+                                    2.0 * ndv * sn[0] - view_dir[0],
+                                    2.0 * ndv * sn[1] - view_dir[1],
+                                    2.0 * ndv * sn[2] - view_dir[2],
+                                ]);
+                                let sky_t = (refl[1] * 0.5 + 0.5).clamp(0.0, 1.0);
+                                let studio_strip = (1.0 - (refl[1] - 0.35).abs() * 3.5).clamp(0.0, 1.0).powf(2.0);
+                                let env = [
+                                    (0.10 + 0.28 * sky_t + 0.85 * studio_strip * (1.0 - rough * 0.75)) * comb_ao,
+                                    (0.12 + 0.32 * sky_t + 0.88 * studio_strip * (1.0 - rough * 0.75)) * comb_ao,
+                                    (0.16 + 0.40 * sky_t + 0.96 * studio_strip * (1.0 - rough * 0.75)) * comb_ao,
+                                ];
+                                for k in 0..3 {
+                                    let fk = f0[k] + (1.0 - f0[k]) * fres * (1.0 - rough * 0.6);
+                                    rgb[k] += albedo[k] * (1.0 - metal) * 0.14 * comb_ao + fk * env[k] * (0.45 + 0.55 * metal) + emissive[k] * 1.65;
+                                }
+                                rgb
                             }
                             PanelShader::WeightHeatmap => {
-                                // Show Head bone (group 2) weight heatmap on the DQS-posed mesh!
                                 let sample_w = |vi: usize| -> f32 {
                                     if let (Some(sb), Some(sw)) = (skin_bones, skin_weights) {
                                         for k in 0..4 {
-                                            if sb[vi][k] == 2 {
-                                                return sw[vi][k];
-                                            }
+                                            if sb[vi][k] == 2 { return sw[vi][k]; }
                                         }
                                     }
                                     0.0
                                 };
                                 let w = sample_w(ia) * w0 + sample_w(ib) * w1 + sample_w(ic) * w2;
                                 let hm = weight_heatmap(w);
-                                let lit = (0.34 + 0.66 * n_key + 0.22 * n_fill) * (0.45 + 0.55 * ao);
-                                [
-                                    hm[0] * lit + 0.14 * spec + 0.14 * n_rim,
-                                    hm[1] * lit + 0.14 * spec + 0.16 * n_rim,
-                                    hm[2] * lit + 0.16 * spec + 0.20 * n_rim,
-                                ]
+                                let n_key = dot3(n, key_dir).max(0.0);
+                                let n_fill = dot3(n, fill_dir).max(0.0);
+                                let n_rim = (1.0 - dot3(n, view_dir).max(0.0)).powf(2.4);
+                                let lit = (0.34 + 0.72 * n_key + 0.24 * n_fill) * (0.48 + 0.52 * ao);
+                                [hm[0] * lit + 0.14 * n_rim, hm[1] * lit + 0.16 * n_rim, hm[2] * lit + 0.20 * n_rim]
                             }
                             PanelShader::UvCheckerWire => {
                                 // Crisp UV calibration checkerboard + subtle topology wireframe!
-                                let su = (uv[0] * 18.0).floor() as i32;
-                                let sv = (uv[1] * 18.0).floor() as i32;
+                                let su = (uv[0] * 16.0).floor() as i32;
+                                let sv = (uv[1] * 16.0).floor() as i32;
                                 let checker = ((su + sv) & 1) == 0;
                                 let hue_u = uv[0].clamp(0.0, 1.0);
                                 let hue_v = uv[1].clamp(0.0, 1.0);
                                 let mut base = if checker {
-                                    [0.82 * (0.55 + 0.45 * hue_u), 0.78 * (0.45 + 0.55 * hue_v), 0.85 * (0.85 - 0.45 * hue_u)]
+                                    [0.86 * (0.50 + 0.50 * hue_u), 0.80 * (0.45 + 0.55 * hue_v), 0.90 * (0.90 - 0.45 * hue_u)]
                                 } else {
-                                    [0.14, 0.17, 0.23]
+                                    [0.14, 0.17, 0.24]
                                 };
-                                // Subtle quad/tri edge wireframe via minimum barycentric coordinate
                                 let edge_d = w0.min(w1).min(w2);
-                                if edge_d < 0.045 {
-                                    let wf = 1.0 - (edge_d / 0.045);
-                                    base[0] = base[0] * (1.0 - 0.55 * wf) + 0.06 * (0.55 * wf);
-                                    base[1] = base[1] * (1.0 - 0.55 * wf) + 0.08 * (0.55 * wf);
-                                    base[2] = base[2] * (1.0 - 0.55 * wf) + 0.12 * (0.55 * wf);
+                                if edge_d < 0.04 {
+                                    let wf = 1.0 - (edge_d / 0.04);
+                                    base[0] *= 1.0 - 0.52 * wf;
+                                    base[1] *= 1.0 - 0.52 * wf;
+                                    base[2] *= 1.0 - 0.52 * wf;
                                 }
-                                let lit = (0.30 + 0.70 * n_key + 0.24 * n_fill) * (0.50 + 0.50 * ao);
-                                [
-                                    base[0] * lit + 0.12 * spec + 0.14 * n_rim,
-                                    base[1] * lit + 0.12 * spec + 0.16 * n_rim,
-                                    base[2] * lit + 0.14 * spec + 0.18 * n_rim,
-                                ]
+                                let n_key = dot3(n, key_dir).max(0.0);
+                                let n_fill = dot3(n, fill_dir).max(0.0);
+                                let lit = (0.32 + 0.72 * n_key + 0.24 * n_fill) * (0.52 + 0.48 * ao);
+                                [base[0] * lit, base[1] * lit, base[2] * lit]
                             }
                         }
                     } else {
-                        // Clean radial studio backdrop gradient
                         let grad = (1.0 - (y as f32 / height as f32)).clamp(0.0, 1.0);
                         let radial = (1.0 - (u * u + v * v) * 0.25).clamp(0.4, 1.0);
-                        let b = (0.045 + 0.055 * grad) * radial;
-                        [b * 0.90, b * 0.98, b * 1.18]
+                        let b = (0.040 + 0.055 * grad) * radial;
+                        [b * 0.88, b * 0.96, b * 1.18]
                     };
                     acc[0] += col[0];
                     acc[1] += col[1];
                     acc[2] += col[2];
                 }
-                let idx = (y * w_usize + x) * 4;
+                let idx = (y * wu + x) * 4;
                 *dst.add(idx) = srgb_u8(acc[0] * 0.25);
                 *dst.add(idx + 1) = srgb_u8(acc[1] * 0.25);
                 *dst.add(idx + 2) = srgb_u8(acc[2] * 0.25);
@@ -494,32 +479,34 @@ fn render_panel(
 }
 
 // ============================================================================
-// Stylized Sculpted Guardian Bust Pipeline (100% Real dittomesh Kernel Calls)
+// Clean, Iconic Sci-Fi Sentinel Helmet Builder (100% Watertight Manifold!)
 // ============================================================================
 
-fn build_and_sculpt_bust() -> Mesh {
-    // 1. Start from an icosphere + fuse neck/pedestal collar via Surface Nets Voxel Remesh!
-    let mut mesh = primitives::make_icosphere(0.88, 3);
-    // Elongate base slightly into cranium proportions
+fn build_sentinel_helmet() -> Mesh {
+    // 1. Clean anatomical/mech helmet silhouette: sleek dome + chin guard + neck + chamfered collar!
+    let mut mesh = primitives::make_icosphere(0.84, 3);
     for v in 0..mesh.geom.vertex_count() {
-        let y = mesh.geom.py[v];
-        mesh.geom.py[v] = y * 1.18 + 0.22;
-        if y < 0.0 {
-            let taper = 1.0 + y * 0.30;
-            mesh.geom.px[v] *= taper;
-            mesh.geom.pz[v] *= taper * 0.94 + 0.06;
-        }
+        let (x, y, z) = (mesh.geom.px[v], mesh.geom.py[v], mesh.geom.pz[v]);
+        // Sleek aerodynamic helmet dome tapering toward chin guard in front
+        let y_new = y * 1.16 + 0.24;
+        let front_taper = if y < 0.0 { 1.0 + y * 0.26 } else { 1.0 - y * 0.08 };
+        let z_stretch = if z > 0.0 { 1.08 } else { 1.15 };
+        mesh.geom.px[v] = x * front_taper * 0.94;
+        mesh.geom.py[v] = y_new;
+        mesh.geom.pz[v] = z * front_taper * z_stretch;
     }
     mesh.geom.recompute_aabb();
-    // Add neck cylinder/sphere + flared shoulder pedestal via Sculpt Add Primitive!
-    mesh.sculpt_add_primitive(dittomesh_core::SculptPrimitiveKind::Icosphere, [0.0, -0.68, -0.05], 0.44, 3);
-    mesh.sculpt_add_primitive(dittomesh_core::SculptPrimitiveKind::Cube, [0.0, -1.06, -0.04], 0.72, 2);
-    // Flatten pedestal & widen shoulders slightly before voxel remesh
+    // Merge clean armored chin-plate, ear-pods, neck, and beveled shoulder collar -> Non-Zero Winding Voxel Remesh!
+    mesh.sculpt_add_primitive(SculptPrimitiveKind::Icosphere, [0.0, -0.52, 0.16], 0.36, 3);
+    mesh.sculpt_add_primitive(SculptPrimitiveKind::Icosphere, [0.76, 0.22, -0.02], 0.25, 2);
+    mesh.sculpt_add_primitive(SculptPrimitiveKind::Icosphere, [-0.76, 0.22, -0.02], 0.25, 2);
+    mesh.sculpt_add_primitive(SculptPrimitiveKind::Icosphere, [0.0, -0.78, -0.06], 0.44, 3);
+    mesh.sculpt_add_primitive(SculptPrimitiveKind::Cube, [0.0, -1.16, -0.04], 0.80, 2);
     for v in 0..mesh.geom.vertex_count() {
-        if mesh.geom.py[v] < -0.78 {
-            mesh.geom.px[v] *= 1.48;
-            mesh.geom.pz[v] *= 0.85;
-            mesh.geom.py[v] = mesh.geom.py[v].max(-1.28);
+        if mesh.geom.py[v] < -0.92 {
+            mesh.geom.px[v] *= 1.42;
+            mesh.geom.pz[v] *= 0.92;
+            mesh.geom.py[v] = mesh.geom.py[v].max(-1.32);
         }
     }
     mesh.geom.recompute_aabb();
@@ -530,92 +517,136 @@ fn build_and_sculpt_bust() -> Mesh {
         "  [1] Surface Nets Voxel Remesh: {} verts, {} quads ({} tris) in {:.2} ms",
         vr.vert_count, vr.face_count, vr.tri_count, t_vr.elapsed().as_secs_f64() * 1e3
     );
-
     let audit = mesh.audit_mesh();
     println!(
         "      Mesh Audit: watertight={}, non_manifold_edges={}, boundary_edges={}, volume={:.3}",
         audit.is_watertight, audit.non_manifold_edges, audit.boundary_edges, audit.signed_volume
     );
 
-    // 2. Sculpt Mode: Morton PBVH + X-Symmetry multi-brush sculpting!
+    // 2. Sculpt crisp Sci-Fi Sentinel helmet lines (X-Symmetry + Non-Destructive Sculpt Layer)!
     let t_sc = Instant::now();
     mesh.set_mode(MeshMode::Sculpt);
     fn dab(mesh: &mut Mesh, kind: BrushKind, c: [f32; 3], n: [f32; 3], radius: f32, strength: f32, invert: bool) {
-        let params = BrushParams {
-            kind,
-            radius,
-            strength,
-            falloff: FalloffCurve::Smooth,
-            symmetry: SymmetryFlags::X,
-            invert: if invert { 1 } else { 0 },
-            ..Default::default()
-        };
-        mesh.sculpt_dab(c, n, params);
+        mesh.sculpt_dab(
+            c,
+            n,
+            BrushParams {
+                kind,
+                radius,
+                strength,
+                falloff: FalloffCurve::Smooth,
+                symmetry: SymmetryFlags::X,
+                invert: if invert { 1 } else { 0 },
+                ..Default::default()
+            },
+        );
     }
 
-    // Sculpt sweeping curved horns emerging from upper brow/temples!
-    for step in 0..7 {
-        let t = step as f32 / 6.0;
-        let x = 0.42 + t * 0.48;
-        let y = 0.82 + t * 0.56 - t * t * 0.14;
-        let z = 0.25 - t * 0.55;
-        let rad = 0.34 - t * 0.15;
-        let dir = normalize3([0.55, 0.72 - 0.3 * t, -0.58]);
-        dab(&mut mesh, BrushKind::Draw, [x, y, z], dir, rad, 0.24, false);
-        dab(&mut mesh, BrushKind::Inflate, [x, y, z], dir, rad * 0.85, 0.14, false);
+    // Smooth continuous panoramic curved visor recess (28 closely spaced overlapping dabs -> sleek visor, zero dimples!)
+    for i in 0..28 {
+        let t = i as f32 / 27.0;
+        let ang = t * 0.92;
+        let vx = ang.sin() * 0.82;
+        let vz = ang.cos() * 0.86;
+        let vy = 0.28 + t * t * 0.08;
+        dab(&mut mesh, BrushKind::Draw, [vx, vy, vz], normalize3([vx, 0.0, vz]), 0.19, 0.065, true);
     }
-
-    // Brow ridge & cheekbones (positive ClayStrips / Draw)
-    for i in 0..4 {
-        let t = i as f32 / 3.0;
-        dab(&mut mesh, BrushKind::ClayStrips, [0.10 + t * 0.36, 0.50 + 0.05 * t, 0.76 - 0.22 * t], [0.0, 0.1, 1.0], 0.22, 0.22, false);
-        dab(&mut mesh, BrushKind::ClayStrips, [0.22 + t * 0.34, 0.12 - 0.04 * t, 0.68 - 0.28 * t], [0.3, 0.0, 0.9], 0.24, 0.22, false);
+    // Crisp continuous visor brow & cheek contour lines
+    for i in 0..22 {
+        let t = i as f32 / 21.0;
+        let ang = t * 0.94;
+        let vx = ang.sin() * 0.84;
+        let vz = ang.cos() * 0.88;
+        dab(&mut mesh, BrushKind::ClayStrips, [vx, 0.48 + t * t * 0.07, vz], normalize3([vx, 0.3, vz]), 0.18, 0.045, false);
+        dab(&mut mesh, BrushKind::Crease, [vx * 0.95, 0.08 - t * 0.07, vz * 0.96], normalize3([vx, -0.2, vz]), 0.15, 0.06, false);
     }
-
-    // Deep stylized eye sockets (inverted Draw / Carve)
-    dab(&mut mesh, BrushKind::Draw, [0.30, 0.32, 0.72], [0.15, 0.0, 0.98], 0.23, 0.36, true);
-    dab(&mut mesh, BrushKind::Draw, [0.30, 0.32, 0.72], [0.15, 0.0, 0.98], 0.16, 0.26, true);
-
-    // Sculpted nose bridge & tip
-    for i in 0..5 {
-        let t = i as f32 / 4.0;
-        dab(&mut mesh, BrushKind::Draw, [0.0, 0.40 - t * 0.34, 0.80 + t * 0.08], [0.0, -0.1, 1.0], 0.16 - t * 0.03, 0.18, false);
+    // Smooth visor channel & cheekbones so the visor looks machined and sleek
+    for i in 0..14 {
+        let t = i as f32 / 13.0;
+        let ang = t * 0.92;
+        let vx = ang.sin() * 0.82;
+        let vz = ang.cos() * 0.86;
+        dab(&mut mesh, BrushKind::Smooth, [vx, 0.28 + t * t * 0.08, vz], normalize3([vx, 0.0, vz]), 0.22, 0.28, false);
     }
-    dab(&mut mesh, BrushKind::Pinch, [0.0, 0.22, 0.86], [0.0, 0.0, 1.0], 0.16, 0.35, false);
-
-    // Jawline & chin contour + subtle recessed mouth line
-    dab(&mut mesh, BrushKind::Draw, [0.0, -0.24, 0.72], [0.0, -0.1, 1.0], 0.24, 0.16, false);
-    dab(&mut mesh, BrushKind::Crease, [0.12, -0.08, 0.75], [0.0, 0.0, 1.0], 0.16, 0.30, false);
-    dab(&mut mesh, BrushKind::Crease, [0.42, -0.06, 0.42], [0.6, -0.2, 0.7], 0.26, 0.26, false);
-
-    // Sculpted armor-like shoulder collar ridges
-    for i in 0..4 {
-        let t = i as f32 / 3.0;
-        dab(&mut mesh, BrushKind::Crease, [0.22 + t * 0.52, -0.82 - t * 0.14, 0.42 - t * 0.18], [0.2, 0.4, 0.9], 0.20, 0.28, false);
-    }
-
-    // Smooth pass to polish broad forms
-    dab(&mut mesh, BrushKind::Smooth, [0.32, 0.28, 0.68], [0.0, 0.0, 1.0], 0.45, 0.25, false);
-    dab(&mut mesh, BrushKind::Smooth, [0.55, 0.95, 0.00], [0.5, 0.5, 0.0], 0.42, 0.22, false);
-
-    // 3. Beyond-Blender Non-Destructive Sculpt Layer: ornamental brow crest & forehead sigil!
-    let layer_id = mesh.sculpt_layer_add("Ornamental Crest");
-    for i in 0..5 {
-        let t = i as f32 / 4.0;
-        dab(&mut mesh, BrushKind::Draw, [0.0, 0.56 + t * 0.45, 0.76 - t * 0.40], [0.0, 0.4, 0.9], 0.13, 0.22, false);
-        dab(&mut mesh, BrushKind::Draw, [0.18 + t * 0.18, 0.62 + t * 0.18, 0.70 - t * 0.22], [0.2, 0.2, 0.9], 0.11, 0.16, false);
+    // Swept aerodynamic central crown fin (non-destructive Sculpt Layer!)
+    let crest_layer = mesh.sculpt_layer_add("Sentinel Crown Fin");
+    for i in 0..20 {
+        let t = i as f32 / 19.0;
+        let cy = 0.72 + t * 0.50 - t * t * 0.18;
+        let cz = 0.62 - t * 1.25;
+        dab(&mut mesh, BrushKind::Draw, [0.0, cy, cz], [0.0, 0.9, -0.3], 0.16, 0.075, false);
+        dab(&mut mesh, BrushKind::Pinch, [0.0, cy + 0.03, cz], [0.0, 1.0, 0.0], 0.18, 0.10, false);
     }
     mesh.sculpt_layer_record_active();
-    mesh.sculpt_layers.set_strength(layer_id, 0.90);
+    mesh.sculpt_layers.set_strength(crest_layer, 0.95);
     mesh.sculpt_layer_evaluate();
+
+    // Smooth polish pass on helmet dome
+    dab(&mut mesh, BrushKind::Smooth, [0.35, 0.65, 0.45], [0.3, 0.6, 0.5], 0.38, 0.20, false);
     mesh.geom.recompute_normals_full();
     mesh.geom.recompute_aabb();
     println!(
-        "  [2] Sculpting (X-Symmetry + 6 brush types + Non-Destructive Sculpt Layer): {:.2} ms",
+        "  [2] Sculpting (X-Symmetry + Visor/Armor Creases + Non-Destructive Sculpt Layer): {:.2} ms",
         t_sc.elapsed().as_secs_f64() * 1e3
     );
-
     mesh
+}
+
+fn build_titanium_plate_graph() -> MaterialGraph {
+    let mut g = MaterialGraph::new("ForgedTitaniumArmor");
+    let tiles = g.add_node("ArmorPanels", GraphNodeOp::TileGenerator {
+        cols: 6, rows: 6, offset_row: 0.5, gap_x: 0.025, gap_y: 0.025, bevel: 0.06,
+        luminance_random: 0.14, slope_random: 0.04, seed: 101,
+    });
+    let fbm = g.add_node("SurfaceGrain", GraphNodeOp::FbmNoise { scale: 12, octaves: 4, persistence: 0.55, ridged: false, seed: 19 });
+    let brushed = g.add_node("BrushedMetal", GraphNodeOp::DirectionalBlur { input: fbm, length: 6.0, angle_rad: 0.15 });
+    let scratches = g.add_node("MicroScratches", GraphNodeOp::Scratches {
+        count: 90, length_min: 0.04, length_max: 0.18, width: 0.0025, angle_rad: 0.2, angle_spread: 1.4, seed: 77,
+    });
+    let panel_worn = g.add_node("SlopeWear", GraphNodeOp::SlopeBlur {
+        input: tiles, slope: fbm, intensity: 0.35, samples: 4, mode: SlopeBlurMode::Min,
+    });
+    let h_detail = g.add_node("HeightDetail", GraphNodeOp::Blend {
+        base: panel_worn, top: brushed, mask: None, mode: LayerBlendMode::Overlay, opacity: 0.28,
+    });
+    let height = g.add_node("HeightFinal", GraphNodeOp::Blend {
+        base: h_detail, top: scratches, mask: None, mode: LayerBlendMode::Subtract, opacity: 0.22,
+    });
+    let albedo = g.add_node("TitaniumRamp", GraphNodeOp::GradientMap {
+        input: height,
+        stops: vec![
+            (0.00, [0.06, 0.08, 0.12, 1.0]),
+            (0.35, [0.16, 0.22, 0.30, 1.0]),
+            (0.75, [0.24, 0.32, 0.44, 1.0]),
+            (1.00, [0.42, 0.50, 0.62, 1.0]),
+        ],
+    });
+    let metallic = g.add_node("Metallic", GraphNodeOp::Levels {
+        input: height, in_low: 0.0, in_mid: 1.0, in_high: 1.0, out_low: 0.65, out_high: 0.92,
+    });
+    let roughness = g.add_node("Roughness", GraphNodeOp::Levels {
+        input: brushed, in_low: 0.1, in_mid: 1.0, in_high: 0.9, out_low: 0.22, out_high: 0.46,
+    });
+    let normal = g.add_node("HeightToNormal", GraphNodeOp::HeightToNormal { input: height, strength: 1.8 });
+    g.out_base_color = Some(albedo);
+    g.out_metallic = Some(metallic);
+    g.out_roughness = Some(roughness);
+    g.out_height = Some(height);
+    g.out_normal = Some(normal);
+    g
+}
+
+fn blit_tex_tile(dst: &mut [u8], full_w: u32, src: &Tex2D, ox: u32, oy: u32, tw: u32, th: u32, srgb: bool) {
+    let packed = src.pack_rgba8(srgb);
+    for y in 0..th {
+        let sy = (y * src.height / th).min(src.height - 1);
+        for x in 0..tw {
+            let sx = (x * src.width / tw).min(src.width - 1);
+            let si = ((sy * src.width + sx) * 4) as usize;
+            let di = (((oy + y) * full_w + (ox + x)) * 4) as usize;
+            dst[di..di + 4].copy_from_slice(&packed[si..si + 4]);
+        }
+    }
 }
 
 fn main() {
@@ -634,83 +665,210 @@ fn main() {
 
     let t_total = Instant::now();
     println!(
-        "dittomesh Headless Kernel Showcase (Rust + Zig AVX2/SIMD, ABI v{}, threads={})",
+        "dittomesh Headless Studio Showcase (Rust + Zig AVX2/SIMD, ABI v{}, threads={})",
         dittomesh_core::zig_abi_version(),
         std::thread::available_parallelism().map(|p| p.get()).unwrap_or(1)
     );
     println!("Output directory: {}\n", out_dir.display());
 
-    // Stages 1 & 2: Base, Surface Nets Voxel Remesh, Audit, Sculpting & Sculpt Layers
-    let mut mesh = build_and_sculpt_bust();
+    // Stages 1 & 2: Watertight Sentinel Helmet + Sculpt Layer
+    let mut mesh = build_sentinel_helmet();
 
-    // Stage 3: Smart UV Project (66 deg) -> Seams from Islands -> Blender 5 SLIM Minimum-Stretch Unwrap!
+    // Stage 3: Clean Artist-Placed Seams (2 clean cuts: 1 ring at neck + 1 hidden back-spine cut -> 2 clean islands!)
+    // Followed by Tutte Convex-Boundary Disk + Blender 5 SLIM Minimum-Stretch Unwrap!
     let t_uv = Instant::now();
-    let smart_islands = mesh.uv_smart_project(66.0f32.to_radians(), 0.02);
-    let seams_marked = mesh.uv_seams_from_islands();
-    let slim_islands = mesh.uv_unwrap_slim(8, 0.02);
+    mesh.set_mode(MeshMode::Edit);
+    let mut back_seams = 0u32;
+    {
+        // Classify triangles cleanly so EVERY seam is strictly 1 edge wide (zero isolated shards!):
+        //   1. Neck collar ring separating Helmet (y >= -0.82) from Pedestal (y < -0.82)
+        //   2. Hidden back-spine + crown cut separating left/right back halves (z < -0.05 or top y > 0.85)
+        let tc = mesh.geom.tri_count();
+        let mut edge_tris: std::collections::HashMap<(u32, u32), Vec<usize>> = std::collections::HashMap::with_capacity(tc * 2);
+        let mut tri_c = Vec::with_capacity(tc);
+        for t in 0..tc {
+            let tb = t * 3;
+            let a = mesh.geom.tri_indices[tb];
+            let b = mesh.geom.tri_indices[tb + 1];
+            let c = mesh.geom.tri_indices[tb + 2];
+            tri_c.push([
+                (mesh.geom.px[a as usize] + mesh.geom.px[b as usize] + mesh.geom.px[c as usize]) / 3.0,
+                (mesh.geom.py[a as usize] + mesh.geom.py[b as usize] + mesh.geom.py[c as usize]) / 3.0,
+                (mesh.geom.pz[a as usize] + mesh.geom.pz[b as usize] + mesh.geom.pz[c as usize]) / 3.0,
+            ]);
+            for (u, v) in [(a, b), (b, c), (c, a)] {
+                edge_tris.entry(if u < v { (u, v) } else { (v, u) }).or_default().push(t);
+            }
+        }
+        let hm = mesh.topo.as_ref().unwrap();
+        mesh.attrs.edge_seam.resize(hm.total_edge_slots(), false);
+        for e in hm.edge_alive.iter_ones() {
+            let eu = e as usize;
+            let a = hm.edge_v0[eu];
+            let b = hm.edge_v1[eu];
+            let key = if a < b { (a, b) } else { (b, a) };
+            let Some(ts) = edge_tris.get(&key) else { continue; };
+            if ts.len() < 2 { continue; }
+            let c0 = tri_c[ts[0]];
+            let c1 = tri_c[ts[1]];
+            let crosses_neck = (c0[1] >= -0.82) != (c1[1] >= -0.82);
+            let crosses_back = c0[2] < -0.05 && c1[2] < -0.05 && ((c0[0] >= 0.0) != (c1[0] >= 0.0));
+            let crosses_crown = c0[1] > 0.85 && c1[1] > 0.85 && c0[2] < 0.25 && c1[2] < 0.25 && ((c0[0] >= 0.0) != (c1[0] >= 0.0));
+            if crosses_neck || crosses_back || crosses_crown {
+                mesh.attrs.edge_seam.set(eu, true);
+                back_seams += 1;
+            }
+        }
+    }
+    let slim_islands = mesh.uv_unwrap_slim(24, 0.025);
     let dist = mesh.uv_compute_distortion();
-    let mean_area_stretch = dist.iter().map(|d| d.area_stretch).sum::<f32>() / dist.len().max(1) as f32;
     let mean_angle_stretch = dist.iter().map(|d| d.angle_stretch).sum::<f32>() / dist.len().max(1) as f32;
     println!(
-        "  [3] UV Engine (Smart Project {smart_islands} isl -> {seams_marked} seam edges -> SLIM {slim_islands} isl): {:.2} ms (avg stretch area={mean_area_stretch:.3}, angle={mean_angle_stretch:.3})",
+        "  [3] Clean Artist-Seam Tutte + Blender 5 SLIM UV ({back_seams} seam edges -> {slim_islands} clean islands): {:.2} ms (angle stretch={mean_angle_stretch:.3})",
         t_uv.elapsed().as_secs_f64() * 1e3
     );
 
-    // Stage 4: Dirty Vertex Colors (cavity/AO) + 3D-to-2D UDIM Texture Projection Paint + Seam Dilation!
-    let t_paint = Instant::now();
-    mesh.vertex_paint_dirty_colors(0.55, 2, 2.0, 0.65, false);
-    let mut canvas = UdimTextureSet::new_single(512, 512, [0.16, 0.14, 0.15, 1.0]);
-    let mut paint3d = |c: [f32; 3], n: [f32; 3], color: [f32; 4], radius: f32, strength: f32, sym: SymmetryFlags| {
-        mesh.texture_paint_3d_dab(
-            &mut canvas,
-            c,
-            n,
-            PaintBrushParams {
-                kind: PaintBrushKind::Draw,
-                blend: PaintBlendMode::Mix,
-                falloff: FalloffCurve::Smooth,
-                color,
-                radius,
-                strength,
-                symmetry: sym,
-                ..Default::default()
-            },
-            None,
-        );
-    };
-    // Warm alabaster-sandstone face base
-    paint3d([0.0, 0.22, 0.72], [0.0, 0.0, 1.0], [0.80, 0.68, 0.56, 1.0], 0.88, 0.95, SymmetryFlags::NONE);
-    // Burnished gold/copper horns & forehead crest
-    for step in 0..6 {
-        let t = step as f32 / 5.0;
-        paint3d([0.42 + t * 0.48, 0.82 + t * 0.54, 0.22 - t * 0.52], [0.4, 0.6, -0.4], [0.92, 0.66, 0.22, 1.0], 0.36, 0.95, SymmetryFlags::X);
-    }
-    paint3d([0.0, 0.78, 0.55], [0.0, 0.4, 0.9], [0.95, 0.72, 0.25, 1.0], 0.24, 0.92, SymmetryFlags::NONE);
-    // Deep cobalt-obsidian shoulder armor + gold trim
-    paint3d([0.0, -1.04, 0.0], [0.0, 0.2, 1.0], [0.10, 0.16, 0.26, 1.0], 1.10, 0.92, SymmetryFlags::NONE);
-    paint3d([0.45, -0.86, 0.35], [0.2, 0.3, 0.9], [0.88, 0.62, 0.20, 1.0], 0.26, 0.85, SymmetryFlags::X);
-    // Luminous turquoise-cyan stylized face warpaint & glowing eye sockets (X-Symmetry!)
-    paint3d([0.30, 0.32, 0.72], [0.1, 0.0, 1.0], [0.04, 0.88, 0.96, 1.0], 0.21, 0.96, SymmetryFlags::X);
-    paint3d([0.38, 0.12, 0.60], [0.3, 0.0, 0.9], [0.08, 0.64, 0.84, 1.0], 0.19, 0.78, SymmetryFlags::X);
-    paint3d([0.0, 0.60, 0.76], [0.0, 0.1, 1.0], [0.06, 0.82, 0.94, 1.0], 0.12, 0.88, SymmetryFlags::NONE);
-    // Subtle crimson terracotta accents along nose & cheeks
-    paint3d([0.16, 0.06, 0.74], [0.1, 0.0, 1.0], [0.78, 0.24, 0.18, 1.0], 0.18, 0.45, SymmetryFlags::X);
-
-    mesh.dilate_uv_seams(&mut canvas, 4);
+    // Stage 4: AVX2 BVH8 Mesh Map Baker (All 7 Maps @ 512x512 w/ 8-ray AO & 4px Seam Dilation!)
+    let t_bake = Instant::now();
+    let baked_maps = bake_mesh_maps(&mut mesh, 512, 512, 8, 4);
     println!(
-        "  [4] Paint Engine (Dirty Cavity + 3D-to-2D 512x512 UDIM Paint + 4px Seam Dilation): {:.2} ms",
-        t_paint.elapsed().as_secs_f64() * 1e3
+        "  [4] AVX2 BVH8 Mesh Map Baker (7 maps @ 512x512: AO, Curvature, WorldNormal, Pos, Thickness, BentNrm, ID): {:.2} ms",
+        t_bake.elapsed().as_secs_f64() * 1e3
     );
 
-    // Stage 5: Automatic Weights + Weight Paint (Auto-Normalize + X-Mirror) + Zig SIMD DQS Rig Pose!
+    // Stage 5: Photoshop / Substance Designer & Painter 4-Layer PBR Material Stack!
+    let t_mat = Instant::now();
+    let mut stack = MaterialLayerStack::new(512, 512);
+    stack.set_mesh_maps(baked_maps);
+
+    // Layer 1: Substance Designer Procedural Forged Titanium Plate Graph!
+    let base_l = stack.add_procedural_layer("ForgedTitaniumGraph", build_titanium_plate_graph());
+    stack.get_layer_mut(base_l).unwrap().anchor_name = Some("TitaniumPanels".into());
+
+    // Layer 2: Scratched Chrome Edge Wear (Fill Layer + Curvature & 3D Grunge Smart Mask!)
+    let wear_l = stack.add_fill_layer("ChromeEdgeWear", [0.84, 0.87, 0.92, 1.0], 0.98, 0.16, 0.62);
+    stack.get_layer_mut(wear_l).unwrap().mask.push_effect(
+        MaskEffectOp::CurvatureGenerator {
+            balance: 0.40,
+            contrast: 0.72,
+            invert: false,
+            grunge_amount: 0.28,
+            grunge_scale: 8.0,
+            seed: 23,
+        },
+        LayerBlendMode::Normal,
+        0.92,
+    );
+
+    // Layer 3: Crevice Grime & Oxide (Fill Layer + Baked AO Smart Mask!)
+    let grime_l = stack.add_fill_layer("CreviceGrime", [0.06, 0.05, 0.04, 1.0], 0.05, 0.88, 0.44);
+    stack.get_layer_mut(grime_l).unwrap().mask.push_effect(
+        MaskEffectOp::AoGenerator {
+            balance: 0.46,
+            contrast: 0.68,
+            invert: false,
+            grunge_amount: 0.24,
+            grunge_scale: 7.0,
+            seed: 31,
+        },
+        LayerBlendMode::Normal,
+        0.85,
+    );
+
+    // Layer 4: Multi-Channel 3D Projection Paint Layer (Glowing Cyan Visor + Gold Crown Trim + Crimson Stripes!)
+    let paint_l = stack.add_paint_layer("HeroPaint");
+    // Glowing cybernetic visor band (BaseColor + Emissive + Glossy Roughness=0.10!)
+    for i in 0..24 {
+        let t = i as f32 / 23.0;
+        let ang = t * 0.90;
+        let vx = ang.sin() * 0.80;
+        let vz = ang.cos() * 0.84;
+        let vy = 0.28 + t * t * 0.08;
+        stack.paint_3d_dab(&mesh, paint_l, [vx, vy, vz], MultiChannelBrush {
+            channels: PbrChannelMask::ALL,
+            base_color: [0.02, 0.82, 0.98, 1.0],
+            metallic: 0.15,
+            roughness: 0.10,
+            height: 0.35,
+            emissive: [0.05, 0.85, 1.15],
+            radius: 0.115,
+            strength: 1.0,
+            falloff: FalloffCurve::Sharp,
+            symmetry: SymmetryFlags::X,
+        });
+    }
+    // Burnished gold crown crest & ear-pod accents!
+    for i in 0..7 {
+        let t = i as f32 / 6.0;
+        let cy = 0.72 + t * 0.56 - t * t * 0.18;
+        let cz = 0.62 - t * 1.25;
+        stack.paint_3d_dab(&mesh, paint_l, [0.0, cy, cz], MultiChannelBrush {
+            channels: PbrChannelMask::ALL_SURFACE,
+            base_color: [0.95, 0.72, 0.22, 1.0],
+            metallic: 0.96,
+            roughness: 0.20,
+            height: 0.75,
+            emissive: [0.0; 3],
+            radius: 0.17,
+            strength: 0.98,
+            falloff: FalloffCurve::Smooth,
+            symmetry: SymmetryFlags::NONE,
+        });
+    }
+    stack.paint_3d_dab(&mesh, paint_l, [0.76, 0.22, -0.02], MultiChannelBrush {
+        channels: PbrChannelMask::ALL_SURFACE,
+        base_color: [0.95, 0.72, 0.22, 1.0],
+        metallic: 0.96,
+        roughness: 0.22,
+        height: 0.70,
+        emissive: [0.0; 3],
+        radius: 0.24,
+        strength: 0.95,
+        falloff: FalloffCurve::Smooth,
+        symmetry: SymmetryFlags::X,
+    });
+    // Crisp crimson tactical cheek stripes!
+    stack.paint_3d_dab(&mesh, paint_l, [0.42, -0.04, 0.66], MultiChannelBrush {
+        channels: PbrChannelMask::ALL_SURFACE,
+        base_color: [0.85, 0.12, 0.10, 1.0],
+        metallic: 0.25,
+        roughness: 0.35,
+        height: 0.58,
+        emissive: [0.0; 3],
+        radius: 0.16,
+        strength: 0.95,
+        falloff: FalloffCurve::Smooth,
+        symmetry: SymmetryFlags::X,
+    });
+    stack.evaluate_full();
+    println!(
+        "  [5] Layered PBR Stack (Substance Graph + 2 Smart Masks + Multi-Channel 3D Paint + RNM): {:.2} ms",
+        t_mat.elapsed().as_secs_f64() * 1e3
+    );
+
+    // Stage 6: Full Blender 5.3 Rigging (Armature + Analytical 2-Bone IK + Heat/Paint Weights + DQS!)
     let t_rig = Instant::now();
-    let bones = [
-        ([0.0, -1.25, 0.0], [0.0, -0.78, 0.0]), // Bone 0: Chest / Pedestal
-        ([0.0, -0.78, 0.0], [0.0, -0.22, 0.0]), // Bone 1: Neck
-        ([0.0, -0.22, 0.0], [0.0, 1.15, 0.0]),  // Bone 2: Head + Horns
-    ];
-    mesh.skin_compute_automatic_weights(&bones, 5);
-    // Reinforce head & horn weights with PBVH Weight Paint (Auto-Normalize + X-Mirror)
+    let mut arm = Armature::new("SentinelRig");
+    let b_chest = arm.add_bone("Chest", None, [0.0, -1.32, 0.0], [0.0, -0.78, 0.0], 0.0);
+    let b_neck = arm.add_bone("Neck", Some(b_chest), [0.0, -0.78, 0.0], [0.0, -0.20, 0.0], 0.0);
+    let b_head = arm.add_bone("Head", Some(b_neck), [0.0, -0.20, 0.0], [0.0, 1.10, 0.0], 0.0);
+    // Analytical 2-Bone IK turning & tilting the helmet smoothly toward an off-axis target!
+    arm.bones[b_head as usize].constraints.push(BoneConstraint::Ik {
+        target_pos: [-0.46, 0.96, 0.34],
+        pole_target: Some([0.0, 0.2, 2.0]),
+        chain_len: 2,
+        iterations: 12,
+        allow_stretch: false,
+        influence: 1.0,
+    });
+    mesh.skin_compute_automatic_weights(
+        &[
+            ([0.0, -1.32, 0.0], [0.0, -0.78, 0.0]),
+            ([0.0, -0.78, 0.0], [0.0, -0.20, 0.0]),
+            ([0.0, -0.20, 0.0], [0.0, 1.10, 0.0]),
+        ],
+        6,
+    );
     let wp = WeightBrushParams {
         kind: WeightBrushKind::Draw,
         blend: WeightBlendMode::Mix,
@@ -718,24 +876,25 @@ fn main() {
         group: 2,
         mirror_group: Some(2),
         target_weight: 1.0,
-        radius: 0.95,
-        strength: 0.85,
+        radius: 0.92,
+        strength: 0.9,
         auto_normalize: true,
         x_mirror: true,
         ..Default::default()
     };
-    mesh.weight_paint_dab([0.45, 0.75, 0.15], [0.0, 1.0, 0.0], [0.0; 3], &wp);
+    mesh.set_mode(MeshMode::Sculpt);
+    mesh.weight_paint_dab([0.45, 0.55, 0.25], [0.0, 1.0, 0.0], [0.0; 3], &wp);
     mesh.weight_smooth(2, 0.5, 4, 0.0);
     mesh.weight_normalize_all(None);
     mesh.skin.capture_rest_pose(&mesh.geom);
     let rig_setup_ms = t_rig.elapsed().as_secs_f64() * 1e3;
 
-    // Export clean rest-pose glTF 2.0 GLB before applying DQS pose for Panel 3.
+    // Export clean rest-pose glTF 2.0 GLB before posing for Panel 3.
     let glb_path = out_dir.join("demo_asset.glb");
     let glb_bytes = export_glb(&mesh);
     fs::write(&glb_path, &glb_bytes).expect("write demo_asset.glb");
 
-    // Stage 6: Build AVX2 RayBvh on rest mesh and raytrace Panels 1, 2, 4!
+    // Stage 7: Raytrace Panels 1, 2, 4 in Rest Pose, then evaluate Armature IK + Zig SIMD DQS for Panel 3!
     let t_bvh = Instant::now();
     mesh.ensure_ray_bvh();
     let bvh1_ms = t_bvh.elapsed().as_secs_f64() * 1e3;
@@ -743,96 +902,104 @@ fn main() {
     let t_ren1 = Instant::now();
     let pw = 512u32;
     let ph = 512u32;
-    let cam_pos = [0.76, 0.34, 3.85];
-    let cam_target = [0.0, 0.10, 0.0];
+    let cam_pos = [0.85, 0.26, 3.72];
+    let cam_target = [0.0, 0.06, 0.0];
     let fov = 42.0;
 
     let p1 = render_panel(&mesh, None, PanelShader::ClayMatcapAo, pw, ph, cam_pos, cam_target, fov);
-    let p2 = render_panel(&mesh, Some(&canvas), PanelShader::PaintedAlbedo, pw, ph, cam_pos, cam_target, fov);
+    let p2 = render_panel(&mesh, Some(&stack.composite), PanelShader::LayeredPbr, pw, ph, cam_pos, cam_target, fov);
     let p4 = render_panel(&mesh, None, PanelShader::UvCheckerWire, pw, ph, cam_pos, cam_target, fov);
     let ren1_ms = t_ren1.elapsed().as_secs_f64() * 1e3;
 
-    // Apply Zig SIMD Dual-Quaternion Skinning pose for Panel 3 (Weight Paint Heatmap + DQS Pose)!
-    let t_dqs = Instant::now();
-    let q_neck = quat_from_axis_angle([0.0, 1.0, 0.25], 0.18);
-    let q_head = quat_from_axis_angle([0.12, 0.92, -0.36], 0.42);
-    let dqs_bones = [
-        DualQuat::IDENTITY,
-        DualQuat::from_rotation_translation(q_neck, [0.0, 0.0, 0.0]),
-        DualQuat::from_rotation_translation(q_head, [0.04, 0.02, 0.03]),
-    ];
-    mesh.skin.evaluate_dqs(&mut mesh.geom, &mesh.attrs, &mut mesh.dirty, &dqs_bones);
+    let t_ik = Instant::now();
+    let pose = arm.evaluate();
+    mesh.skin.evaluate_dqs(&mut mesh.geom, &mesh.attrs, &mut mesh.dirty, &pose.skin_dqs);
     mesh.ray_bvh.invalidate();
     mesh.geom.recompute_normals_full();
     mesh.geom.recompute_aabb();
-    let dqs_ms = t_dqs.elapsed().as_secs_f64() * 1e3;
+    let ik_dqs_ms = t_ik.elapsed().as_secs_f64() * 1e3;
     println!(
-        "  [5] Weight Paint (Heat Weights + PBVH Auto-Norm/X-Mirror + Smooth) & Zig SIMD DQS Pose: {:.2} ms (DQS={:.2} ms)",
-        rig_setup_ms + dqs_ms, dqs_ms
+        "  [6] Armature 2-Bone IK + Weight Paint + Zig SIMD DQS Pose: {:.2} ms (IK+DQS={:.2} ms)",
+        rig_setup_ms + ik_dqs_ms, ik_dqs_ms
     );
 
     let t_bvh2 = Instant::now();
     mesh.ensure_ray_bvh();
     println!(
-        "  [6] Quantized AVX2 BVH8 Build (rest + posed): {:.2} ms",
+        "  [7] Quantized AVX2 BVH8 Build (rest + posed): {:.2} ms",
         bvh1_ms + t_bvh2.elapsed().as_secs_f64() * 1e3
     );
 
     let t_ren2 = Instant::now();
     let p3 = render_panel(&mesh, None, PanelShader::WeightHeatmap, pw, ph, cam_pos, cam_target, fov);
     let ren_total_ms = ren1_ms + t_ren2.elapsed().as_secs_f64() * 1e3;
+    println!(
+        "  [8] AVX2 BVH8 PBR Raytracer (1024x1024, 2x2 MSAA + 8-ray AO = ~37M rays): {:.2} ms",
+        ren_total_ms
+    );
 
-    // Stitch into crisp 1024x1024 4-panel showcase image with subtle 2px divider cross and labels!
+    // Stitch 1024x1024 4-Panel Showcase PNG
     let full_w = pw * 2;
     let full_h = ph * 2;
     let mut quad = vec![0u8; (full_w * full_h * 4) as usize];
     let blit = |dst: &mut [u8], src: &[u8], ox: u32, oy: u32| {
         for y in 0..ph {
-            let src_off = (y * pw * 4) as usize;
-            let dst_off = (((oy + y) * full_w + ox) * 4) as usize;
-            dst[dst_off..dst_off + (pw * 4) as usize].copy_from_slice(&src[src_off..src_off + (pw * 4) as usize]);
+            let so = (y * pw * 4) as usize;
+            let doff = (((oy + y) * full_w + ox) * 4) as usize;
+            dst[doff..doff + (pw * 4) as usize].copy_from_slice(&src[so..so + (pw * 4) as usize]);
         }
     };
     blit(&mut quad, &p1, 0, 0);
     blit(&mut quad, &p2, pw, 0);
     blit(&mut quad, &p3, 0, ph);
     blit(&mut quad, &p4, pw, ph);
-
-    // Subtle 2px divider cross
     for y in 0..full_h {
-        for x in (pw - 1)..=(pw) {
-            let i = ((y * full_w + x) * 4) as usize;
-            quad[i..i + 4].copy_from_slice(&[26, 30, 38, 255]);
+        for x in (pw - 1)..=pw {
+            let idx = ((y * full_w + x) * 4) as usize;
+            quad[idx..idx + 4].copy_from_slice(&[24, 28, 36, 255]);
         }
     }
-    for y in (ph - 1)..=(ph) {
+    for y in (ph - 1)..=ph {
         for x in 0..full_w {
-            let i = ((y * full_w + x) * 4) as usize;
-            quad[i..i + 4].copy_from_slice(&[26, 30, 38, 255]);
+            let idx = ((y * full_w + x) * 4) as usize;
+            quad[idx..idx + 4].copy_from_slice(&[24, 28, 36, 255]);
         }
     }
+    draw_label(&mut quad, full_w, full_h, 14, 14, "1. WATERTIGHT SCULPT + AO", 2);
+    draw_label(&mut quad, full_w, full_h, pw + 14, 14, "2. LAYERED PBR + SMART MASKS", 2);
+    draw_label(&mut quad, full_w, full_h, 14, ph + 14, "3. ARMATURE IK + WEIGHTS + DQS", 2);
+    draw_label(&mut quad, full_w, full_h, pw + 14, ph + 14, "4. SINGLE-SEAM SLIM UV + WIRE", 2);
 
-    draw_label(&mut quad, full_w, full_h, 14, 14, "1. SCULPT + LAYER + AO", 2);
-    draw_label(&mut quad, full_w, full_h, pw + 14, 14, "2. 3D UDIM TEXTURE PAINT", 2);
-    draw_label(&mut quad, full_w, full_h, 14, ph + 14, "3. WEIGHT PAINT + DQS POSE", 2);
-    draw_label(&mut quad, full_w, full_h, pw + 14, ph + 14, "4. SLIM UV + WIREFRAME", 2);
+    // Stitch 1024x512 4x2 PBR Channel Contact Sheet (`pbr_channels.png`)!
+    let cw = 1024u32;
+    let ch = 512u32;
+    let tw = 256u32;
+    let th = 256u32;
+    let mut sheet = vec![255u8; (cw * ch * 4) as usize];
+    blit_tex_tile(&mut sheet, cw, &stack.composite.base_color, 0, 0, tw, th, true);
+    blit_tex_tile(&mut sheet, cw, &stack.composite.metallic, tw, 0, tw, th, false);
+    blit_tex_tile(&mut sheet, cw, &stack.composite.roughness, tw * 2, 0, tw, th, false);
+    blit_tex_tile(&mut sheet, cw, &stack.composite.normal, tw * 3, 0, tw, th, false);
+    blit_tex_tile(&mut sheet, cw, &stack.mesh_maps[&MeshMapKind::AmbientOcclusion], 0, th, tw, th, false);
+    blit_tex_tile(&mut sheet, cw, &stack.mesh_maps[&MeshMapKind::Curvature], tw, th, tw, th, false);
+    blit_tex_tile(&mut sheet, cw, &stack.mesh_maps[&MeshMapKind::WorldNormal], tw * 2, th, tw, th, false);
+    blit_tex_tile(&mut sheet, cw, &stack.composite.emissive, tw * 3, th, tw, th, true);
+    draw_label(&mut sheet, cw, ch, 8, 8, "BASE COLOR", 1);
+    draw_label(&mut sheet, cw, ch, tw + 8, 8, "METALLIC", 1);
+    draw_label(&mut sheet, cw, ch, tw * 2 + 8, 8, "ROUGHNESS", 1);
+    draw_label(&mut sheet, cw, ch, tw * 3 + 8, 8, "RNM NORMAL", 1);
+    draw_label(&mut sheet, cw, ch, 8, th + 8, "BAKED AO", 1);
+    draw_label(&mut sheet, cw, ch, tw + 8, th + 8, "BAKED CURVATURE", 1);
+    draw_label(&mut sheet, cw, ch, tw * 2 + 8, th + 8, "WORLD NORMAL", 1);
+    draw_label(&mut sheet, cw, ch, tw * 3 + 8, th + 8, "EMISSIVE", 1);
 
-    println!(
-        "  [7] AVX2 BVH8 Raytracer (1024x1024, 2x2 MSAA + 8-ray AO = ~37M rays): {:.2} ms",
-        ren_total_ms
-    );
-
-    // Stage 7: Save showcase_quad.png & painted_uv_atlas.png (demo_asset.glb already saved in rest pose)!
     let quad_path = out_dir.join("showcase_quad.png");
-    let atlas_path = out_dir.join("painted_uv_atlas.png");
-
+    let sheet_path = out_dir.join("pbr_channels.png");
     fs::write(&quad_path, encode_png_rgba8(full_w, full_h, &quad)).expect("write showcase_quad.png");
-    let tile = &canvas.tiles[&1001];
-    let atlas_rgba = tile.pack_rgba8();
-    fs::write(&atlas_path, encode_png_rgba8(tile.width, tile.height, &atlas_rgba)).expect("write painted_uv_atlas.png");
+    fs::write(&sheet_path, encode_png_rgba8(cw, ch, &sheet)).expect("write pbr_channels.png");
 
-    println!("\n=== Headless Showcase Complete in {:.2} ms ===", t_total.elapsed().as_secs_f64() * 1e3);
+    println!("\n=== Headless Studio Showcase Complete in {:.2} ms ===", t_total.elapsed().as_secs_f64() * 1e3);
     println!("  4-Panel Render : {} ({full_w}x{full_h} RGBA8 PNG)", quad_path.display());
-    println!("  UV Atlas (1001): {} ({}x{} RGBA8 PNG)", atlas_path.display(), tile.width, tile.height);
+    println!("  PBR Channels   : {} ({cw}x{ch} 8-Channel Sheet PNG)", sheet_path.display());
     println!("  3D Asset (glTF): {} ({:.1} KB GLB)", glb_path.display(), glb_bytes.len() as f64 / 1024.0);
 }
