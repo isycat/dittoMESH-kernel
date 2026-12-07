@@ -52,7 +52,10 @@ typedef enum DmBrushKind {
     DM_BRUSH_BOUNDARY = 24,
     DM_BRUSH_CLOTH = 25,
     DM_BRUSH_VERTEX_PAINT = 26,
-    DM_BRUSH_PAINT_SMEAR = 27
+    DM_BRUSH_PAINT_SMEAR = 27,
+    DM_BRUSH_MULTI_PLANE_SCRAPE = 28,
+    DM_BRUSH_SCENE_PROJECT = 29,
+    DM_BRUSH_SIMPLIFY = 30
 } DmBrushKind;
 
 typedef enum DmFalloffCurve {
@@ -327,6 +330,37 @@ uint32_t dm_edit_shrink_fatten(DmScene* scene, DmMeshId mesh_id, float distance)
 uint32_t dm_edit_select_edge_ring(DmScene* scene, DmMeshId mesh_id, uint32_t start_edge);
 uint32_t dm_edit_select_faces_by_sides(DmScene* scene, DmMeshId mesh_id, uint32_t min_sides, uint32_t max_sides);
 uint32_t dm_edit_checker_deselect_vertices(DmScene* scene, DmMeshId mesh_id, uint32_t nth);
+
+/* --- Blender 5 Sculpt, Multires, Edit Mode, Booleans & Shape Keys --- */
+DmEditResult dm_sculpt_add_primitive(DmScene* scene, DmMeshId mesh_id, uint32_t prim_kind, float cx, float cy, float cz, float size, uint32_t subdivisions);
+uint32_t dm_sculpt_mesh_fairing(DmScene* scene, DmMeshId mesh_id, uint32_t tangency_c1, uint32_t iterations);
+DmEditResult dm_sculpt_line_trim(DmScene* scene, DmMeshId mesh_id, float ox, float oy, float oz, float nx, float ny, float nz, uint32_t fill_cap);
+DmEditResult dm_sculpt_box_trim(DmScene* scene, DmMeshId mesh_id, float min_x, float min_y, float min_z, float max_x, float max_y, float max_z);
+uint32_t dm_sculpt_face_set_init_loose(DmScene* scene, DmMeshId mesh_id);
+uint32_t dm_sculpt_face_set_hide_toggle(DmScene* scene, DmMeshId mesh_id, int32_t keep_face_set);
+int32_t dm_sculpt_visibility_reveal_all(DmScene* scene, DmMeshId mesh_id);
+int32_t dm_multires_conform_base(DmScene* scene, DmMeshId mesh_id);
+int32_t dm_multires_apply_base(DmScene* scene, DmMeshId mesh_id);
+uint32_t dm_multires_rebuild_subdivisions(DmScene* scene, DmMeshId mesh_id, uint32_t max_levels);
+DmEditResult dm_edit_make_face(DmScene* scene, DmMeshId mesh_id);
+DmEditResult dm_edit_connect_vertex_path(DmScene* scene, DmMeshId mesh_id, uint32_t v_start, uint32_t v_end);
+DmEditResult dm_edit_grid_fill(DmScene* scene, DmMeshId mesh_id, uint32_t span, int32_t offset);
+uint32_t dm_edit_edge_slide(DmScene* scene, DmMeshId mesh_id, float factor, uint32_t clamp, uint32_t even);
+DmEditResult dm_edit_loop_cut_multi(DmScene* scene, DmMeshId mesh_id, uint32_t start_edge, uint32_t cuts, float offset);
+DmEditResult dm_edit_extrude_individual_faces(DmScene* scene, DmMeshId mesh_id, float distance);
+DmEditResult dm_edit_extrude_manifold(DmScene* scene, DmMeshId mesh_id, float distance);
+DmEditResult dm_edit_dissolve_selected_vertices(DmScene* scene, DmMeshId mesh_id);
+DmEditResult dm_edit_dissolve_selected_faces(DmScene* scene, DmMeshId mesh_id);
+DmEditResult dm_edit_collapse_selected_edges(DmScene* scene, DmMeshId mesh_id);
+DmEditResult dm_edit_edge_split_selected(DmScene* scene, DmMeshId mesh_id);
+DmEditResult dm_edit_rip_selected_vertices(DmScene* scene, DmMeshId mesh_id, float ox, float oy, float oz, uint32_t fill);
+DmEditResult dm_edit_triangulate_faces(DmScene* scene, DmMeshId mesh_id, uint32_t method);
+DmEditResult dm_edit_convex_hull(DmScene* scene, DmMeshId mesh_id);
+DmEditResult dm_edit_symmetrize(DmScene* scene, DmMeshId mesh_id, uint32_t axis, float weld_threshold);
+DmEditResult dm_mesh_boolean(DmScene* scene, DmMeshId mesh_a, DmMeshId mesh_b, uint32_t boolean_op);
+uint32_t dm_shapekey_add_from_current(DmScene* scene, DmMeshId mesh_id, const char* name_utf8, size_t name_len);
+int32_t dm_shapekey_set_weight(DmScene* scene, DmMeshId mesh_id, uint32_t key_idx, float weight);
+int32_t dm_shapekey_evaluate(DmScene* scene, DmMeshId mesh_id);
 
 /* --- Undo / Redo --- */
 int32_t dm_mesh_undo(DmScene* scene, DmMeshId mesh_id);

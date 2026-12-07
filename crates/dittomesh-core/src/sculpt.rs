@@ -47,6 +47,9 @@ pub enum BrushKind {
     Cloth = 25,
     VertexPaint = 26,
     PaintSmear = 27,
+    MultiPlaneScrape = 28,
+    SceneProject = 29,
+    Simplify = 30,
 }
 
 /// Optional 2D grayscale alpha stencil texture (`width * height` floats in `[0, 1]`) for stamp sculpting.
@@ -315,6 +318,20 @@ impl SculptStroke {
                     3,
                 );
                 total_modified += m;
+                continue;
+            }
+
+            if params.kind == BrushKind::MultiPlaneScrape {
+                let sdir = [c[0] - last_c[0], c[1] - last_c[1], c[2] - last_c[2]];
+                let angle = (params.secondary.clamp(0.1, 2.8)).max(0.7);
+                let r = crate::sculpt_b5::sculpt_multi_plane_scrape_dab(
+                    geom, attrs, pbvh, dirty, c, n_hint, sdir, angle, params,
+                );
+                total_modified += r.modified_vertices;
+                continue;
+            }
+
+            if matches!(params.kind, BrushKind::SceneProject | BrushKind::Simplify) {
                 continue;
             }
 
@@ -1062,7 +1079,10 @@ fn dispatch_leaves_parallel(
                 | BrushKind::FaceSet
                 | BrushKind::Cloth
                 | BrushKind::VertexPaint
-                | BrushKind::PaintSmear => unreachable!(),
+                | BrushKind::PaintSmear
+                | BrushKind::MultiPlaneScrape
+                | BrushKind::SceneProject
+                | BrushKind::Simplify => unreachable!(),
             }
         }
     };

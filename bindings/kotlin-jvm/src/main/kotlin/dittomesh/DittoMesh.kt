@@ -15,6 +15,7 @@ enum class BrushKind(val code: Int) {
     Elastic(13), SnakeHook(14), Twist(15), SlideRelax(16), FaceSet(17),
     DrawSharp(18), Layer(19), Thumb(20), Nudge(21), Blob(22), Pose(23),
     Boundary(24), Cloth(25), VertexPaint(26), PaintSmear(27),
+    MultiPlaneScrape(28), SceneProject(29), Simplify(30),
 }
 
 enum class FalloffCurve(val code: Int) {

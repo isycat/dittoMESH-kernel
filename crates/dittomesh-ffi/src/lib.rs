@@ -10,9 +10,10 @@
 use std::slice;
 
 use dittomesh_core::{
-    AttrDomain, BoneMat3x4, BrushAlpha, BrushKind, BrushParams, ClothForceKind, DabResult,
-    DirtyRange, DualQuat, EditResult, FalloffCurve, Mesh, MeshFilterKind, MeshMode,
-    MoonshineVertex48, Scene, SymmetryFlags, io, primitives, skin::SkinData, zig_abi_version,
+    AttrDomain, BoneMat3x4, BooleanOp, BrushAlpha, BrushKind, BrushParams, ClothForceKind,
+    DabResult, DirtyRange, DualQuat, EditResult, FalloffCurve, Mesh, MeshFilterKind, MeshMode,
+    MoonshineVertex48, Scene, SculptPrimitiveKind, SymmetryFlags, TriangulateMethod, io,
+    primitives, skin::SkinData, zig_abi_version,
 };
 
 pub const DM_ABI_VERSION: u32 = 1;
@@ -68,6 +69,9 @@ impl From<DmBrushParams> for BrushParams {
             25 => BrushKind::Cloth,
             26 => BrushKind::VertexPaint,
             27 => BrushKind::PaintSmear,
+            28 => BrushKind::MultiPlaneScrape,
+            29 => BrushKind::SceneProject,
+            30 => BrushKind::Simplify,
             _ => BrushKind::Draw,
         };
         let falloff = falloff_from_u32(p.falloff);
@@ -1334,6 +1338,269 @@ pub unsafe extern "C" fn dm_cad_select_by_face(
         return 0;
     };
     mesh.select_by_cad_face(body_id, cad_face_id)
+}
+
+// ============================================================================
+// Blender 5 Sculpt, Multires, Edit Mode, Booleans & Shape Keys FFI
+// ============================================================================
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_sculpt_add_primitive(
+    scene: *mut DmScene,
+    mesh_id: u64,
+    prim_kind: u32,
+    cx: f32,
+    cy: f32,
+    cz: f32,
+    size: f32,
+    subdivisions: u32,
+) -> EditResult {
+    if scene.is_null() { return EditResult::default(); }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return EditResult::default(); };
+    let kind = match prim_kind {
+        1 => SculptPrimitiveKind::Icosphere,
+        2 => SculptPrimitiveKind::Cylinder,
+        3 => SculptPrimitiveKind::Cone,
+        4 => SculptPrimitiveKind::Torus,
+        _ => SculptPrimitiveKind::Cube,
+    };
+    mesh.sculpt_add_primitive(kind, [cx, cy, cz], size, subdivisions)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_sculpt_mesh_fairing(
+    scene: *mut DmScene,
+    mesh_id: u64,
+    tangency_c1: u32,
+    iterations: u32,
+) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.mesh_fairing(tangency_c1 != 0, iterations)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_sculpt_line_trim(
+    scene: *mut DmScene,
+    mesh_id: u64,
+    ox: f32, oy: f32, oz: f32,
+    nx: f32, ny: f32, nz: f32,
+    fill_cap: u32,
+) -> EditResult {
+    if scene.is_null() { return EditResult::default(); }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return EditResult::default(); };
+    mesh.line_trim([ox, oy, oz], [nx, ny, nz], fill_cap != 0)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_sculpt_box_trim(
+    scene: *mut DmScene,
+    mesh_id: u64,
+    min_x: f32, min_y: f32, min_z: f32,
+    max_x: f32, max_y: f32, max_z: f32,
+) -> EditResult {
+    if scene.is_null() { return EditResult::default(); }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return EditResult::default(); };
+    mesh.box_trim([min_x, min_y, min_z], [max_x, max_y, max_z])
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_sculpt_face_set_init_loose(scene: *mut DmScene, mesh_id: u64) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.face_set_init_from_loose_parts()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_sculpt_face_set_hide_toggle(scene: *mut DmScene, mesh_id: u64, keep_face_set: i32) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.face_set_hide_toggle(keep_face_set)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_sculpt_visibility_reveal_all(scene: *mut DmScene, mesh_id: u64) -> i32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.visibility_reveal_all();
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_multires_conform_base(scene: *mut DmScene, mesh_id: u64) -> i32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    i32::from(mesh.multires_conform_base())
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_multires_apply_base(scene: *mut DmScene, mesh_id: u64) -> i32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    i32::from(mesh.multires_apply_base())
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_multires_rebuild_subdivisions(scene: *mut DmScene, mesh_id: u64, max_levels: u32) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.multires_rebuild_subdivisions(max_levels)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_edit_make_face(scene: *mut DmScene, mesh_id: u64) -> EditResult {
+    if scene.is_null() { return EditResult::default(); }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return EditResult::default(); };
+    mesh.make_edge_or_face()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_edit_connect_vertex_path(scene: *mut DmScene, mesh_id: u64, v_start: u32, v_end: u32) -> EditResult {
+    if scene.is_null() { return EditResult::default(); }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return EditResult::default(); };
+    mesh.connect_vertex_path(v_start, v_end)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_edit_grid_fill(scene: *mut DmScene, mesh_id: u64, span: u32, offset: i32) -> EditResult {
+    if scene.is_null() { return EditResult::default(); }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return EditResult::default(); };
+    mesh.grid_fill(span, offset)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_edit_edge_slide(scene: *mut DmScene, mesh_id: u64, factor: f32, clamp: u32, even: u32) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.edge_slide(factor, clamp != 0, even != 0)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_edit_loop_cut_multi(scene: *mut DmScene, mesh_id: u64, start_edge: u32, cuts: u32, offset: f32) -> EditResult {
+    if scene.is_null() { return EditResult::default(); }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return EditResult::default(); };
+    mesh.loop_cut_multi(start_edge, cuts, offset)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_edit_extrude_individual_faces(scene: *mut DmScene, mesh_id: u64, distance: f32) -> EditResult {
+    if scene.is_null() { return EditResult::default(); }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return EditResult::default(); };
+    mesh.extrude_individual_faces(distance)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_edit_extrude_manifold(scene: *mut DmScene, mesh_id: u64, distance: f32) -> EditResult {
+    if scene.is_null() { return EditResult::default(); }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return EditResult::default(); };
+    mesh.extrude_manifold(distance)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_edit_dissolve_selected_vertices(scene: *mut DmScene, mesh_id: u64) -> EditResult {
+    if scene.is_null() { return EditResult::default(); }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return EditResult::default(); };
+    mesh.dissolve_selected_vertices()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_edit_dissolve_selected_faces(scene: *mut DmScene, mesh_id: u64) -> EditResult {
+    if scene.is_null() { return EditResult::default(); }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return EditResult::default(); };
+    mesh.dissolve_selected_faces()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_edit_collapse_selected_edges(scene: *mut DmScene, mesh_id: u64) -> EditResult {
+    if scene.is_null() { return EditResult::default(); }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return EditResult::default(); };
+    mesh.collapse_selected_edges()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_edit_edge_split_selected(scene: *mut DmScene, mesh_id: u64) -> EditResult {
+    if scene.is_null() { return EditResult::default(); }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return EditResult::default(); };
+    mesh.edge_split_selected()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_edit_rip_selected_vertices(scene: *mut DmScene, mesh_id: u64, ox: f32, oy: f32, oz: f32, fill: u32) -> EditResult {
+    if scene.is_null() { return EditResult::default(); }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return EditResult::default(); };
+    mesh.rip_selected_vertices([ox, oy, oz], fill != 0)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_edit_triangulate_faces(scene: *mut DmScene, mesh_id: u64, method: u32) -> EditResult {
+    if scene.is_null() { return EditResult::default(); }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return EditResult::default(); };
+    let m = match method {
+        1 => TriangulateMethod::Clip,
+        2 => TriangulateMethod::Beauty,
+        _ => TriangulateMethod::Fixed,
+    };
+    mesh.triangulate_faces(m)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_edit_convex_hull(scene: *mut DmScene, mesh_id: u64) -> EditResult {
+    if scene.is_null() { return EditResult::default(); }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return EditResult::default(); };
+    mesh.convex_hull()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_edit_symmetrize(scene: *mut DmScene, mesh_id: u64, axis: u32, weld_threshold: f32) -> EditResult {
+    if scene.is_null() { return EditResult::default(); }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return EditResult::default(); };
+    mesh.symmetrize_mesh(axis, weld_threshold)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mesh_boolean(scene: *mut DmScene, mesh_a: u64, mesh_b: u64, boolean_op: u32) -> EditResult {
+    if scene.is_null() { return EditResult::default(); }
+    let inner = unsafe { &mut (*scene).inner };
+    let Some(geom_b) = inner.get(mesh_b).map(|m| m.geom.clone()) else { return EditResult::default(); };
+    let Some(ma) = inner.get_mut(mesh_a) else { return EditResult::default(); };
+    let op = match boolean_op {
+        1 => BooleanOp::Difference,
+        2 => BooleanOp::Intersect,
+        _ => BooleanOp::Union,
+    };
+    ma.mesh_boolean(&geom_b, op)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_shapekey_add_from_current(
+    scene: *mut DmScene,
+    mesh_id: u64,
+    name_utf8: *const u8,
+    name_len: usize,
+) -> u32 {
+    if scene.is_null() { return u32::MAX; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return u32::MAX; };
+    let name = if name_utf8.is_null() || name_len == 0 {
+        "Key"
+    } else {
+        let bytes = unsafe { slice::from_raw_parts(name_utf8, name_len) };
+        std::str::from_utf8(bytes).unwrap_or("Key")
+    };
+    mesh.add_shape_key_from_current(name) as u32
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_shapekey_set_weight(scene: *mut DmScene, mesh_id: u64, key_idx: u32, weight: f32) -> i32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    i32::from(mesh.shape_keys.set_weight(key_idx as usize, weight))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_shapekey_evaluate(scene: *mut DmScene, mesh_id: u64) -> i32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    i32::from(mesh.evaluate_shape_keys())
 }
 
 #[cfg(test)]

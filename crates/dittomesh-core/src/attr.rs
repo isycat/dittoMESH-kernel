@@ -191,6 +191,7 @@ pub mod semantic {
     pub const COLOR0: &str = "color0";
     pub const TANGENT0: &str = "tangent0";
     pub const EDGE_CREASE: &str = "edge_crease";
+    pub const BEVEL_WEIGHT: &str = "bevel_weight";
     pub const PAINT_ROUGHNESS: &str = "paint_roughness";
     pub const PAINT_METALLIC: &str = "paint_metallic";
     pub const PAINT_HEIGHT: &str = "paint_height";
@@ -205,7 +206,7 @@ pub mod semantic {
 #[derive(Debug, Clone, Default)]
 pub struct AttributeStore {
     /// Named columnar attributes keyed by `(domain, name)`.
-    columns: BTreeMap<(AttrDomain, String), AttrColumn>,
+    pub columns: BTreeMap<(AttrDomain, String), AttrColumn>,
 
     /// Hardware-accelerated selection & topological flag bitsets (1 bit per element).
     pub vert_select: BitSet,

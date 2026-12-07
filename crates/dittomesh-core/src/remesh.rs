@@ -458,12 +458,204 @@ pub fn voxel_remesh(
         tri_count: (total_quads * 2) as u32,
     };
 
+    // Blender 5 feature: preserve & interpolate all vertex attributes (colors, masks, face sets, weights, UVs)
+    // across Voxel Remesh using a fast parallel spatial-grid nearest-surface projection!
+    let has_vert_attrs = attrs.columns.keys().any(|(d, _)| *d == crate::attr::AttrDomain::Vertex);
+    if has_vert_attrs && total_verts > 0 && geom.vertex_count() > 0 {
+        interpolate_vertex_attrs_after_remesh(geom, &new_geom, attrs, voxel_size);
+    }
+
     attrs.resize_domains(total_verts, total_quads * 2, total_quads, total_quads * 4);
     *geom = new_geom;
     *topo = None; // Sculpt-ready dense quad-tri output; HalfEdgeMesh promotes lazily if entering Edit Mode!
     pbvh.invalidate();
     dirty.mark_all_dirty(res.vert_count);
     res
+}
+
+/// Transfers & IDW-interpolates all `AttrDomain::Vertex` columns from `old_geom` onto `new_geom` in parallel.
+fn interpolate_vertex_attrs_after_remesh(
+    old_geom: &GeometryStore,
+    new_geom: &GeometryStore,
+    attrs: &mut AttributeStore,
+    voxel_size: f32,
+) {
+    use crate::attr::{AttrColumn, AttrDomain};
+    let old_vc = old_geom.vertex_count();
+    let new_vc = new_geom.vertex_count();
+    let cell = (voxel_size * 2.0).max(1e-4);
+    let inv_cell = 1.0 / cell;
+
+    let mut grid: HashMap<(i32, i32, i32), Vec<u32>> = HashMap::with_capacity(old_vc / 2 + 16);
+    for v in 0..old_vc {
+        let key = (
+            (old_geom.px[v] * inv_cell).floor() as i32,
+            (old_geom.py[v] * inv_cell).floor() as i32,
+            (old_geom.pz[v] * inv_cell).floor() as i32,
+        );
+        grid.entry(key).or_default().push(v as u32);
+    }
+
+    // Find up to 4 nearest old vertices + inverse-distance weights for every new vertex in parallel!
+    let mut nbrs: Vec<([u32; 4], [f32; 4], usize)> = vec![([0; 4], [0.0; 4], 0); new_vc];
+    let nbrs_p = nbrs.as_mut_ptr() as usize;
+    let grid_ref = &grid;
+
+    parallel_for(new_vc, 1024, |beg, end| unsafe {
+        let out = nbrs_p as *mut ([u32; 4], [f32; 4], usize);
+        for v in beg..end {
+            let x = new_geom.px[v];
+            let y = new_geom.py[v];
+            let z = new_geom.pz[v];
+            let cx = (x * inv_cell).floor() as i32;
+            let cy = (y * inv_cell).floor() as i32;
+            let cz = (z * inv_cell).floor() as i32;
+
+            let mut best_id = [0u32; 4];
+            let mut best_d2 = [f32::INFINITY; 4];
+            let mut found = 0usize;
+
+            for dz in -1..=1 {
+                for dy in -1..=1 {
+                    for dx in -1..=1 {
+                        if let Some(bucket) = grid_ref.get(&(cx + dx, cy + dy, cz + dz)) {
+                            for &ov in bucket {
+                                let ou = ov as usize;
+                                let ddx = old_geom.px[ou] - x;
+                                let ddy = old_geom.py[ou] - y;
+                                let ddz = old_geom.pz[ou] - z;
+                                let d2 = ddx * ddx + ddy * ddy + ddz * ddz;
+                                // Insert into 4-element sorted list
+                                if found < 4 || d2 < best_d2[3] {
+                                    let mut pos = found.min(3);
+                                    if found < 4 {
+                                        found += 1;
+                                    }
+                                    while pos > 0 && d2 < best_d2[pos - 1] {
+                                        best_d2[pos] = best_d2[pos - 1];
+                                        best_id[pos] = best_id[pos - 1];
+                                        pos -= 1;
+                                    }
+                                    best_d2[pos] = d2;
+                                    best_id[pos] = ov;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if found == 0 {
+                // Fallback global nearest for distant outlier cells
+                let mut bi = 0u32;
+                let mut bd = f32::INFINITY;
+                for ov in 0..old_vc {
+                    let ddx = old_geom.px[ov] - x;
+                    let ddy = old_geom.py[ov] - y;
+                    let ddz = old_geom.pz[ov] - z;
+                    let d2 = ddx * ddx + ddy * ddy + ddz * ddz;
+                    if d2 < bd {
+                        bd = d2;
+                        bi = ov as u32;
+                    }
+                }
+                *out.add(v) = ([bi, 0, 0, 0], [1.0, 0.0, 0.0, 0.0], 1);
+            } else {
+                let mut w = [0.0f32; 4];
+                let mut wsum = 0.0f32;
+                for k in 0..found {
+                    let wk = 1.0 / (best_d2[k].sqrt() + 1e-6);
+                    w[k] = wk;
+                    wsum += wk;
+                }
+                let inv = 1.0 / wsum.max(1e-12);
+                for k in 0..found {
+                    w[k] *= inv;
+                }
+                *out.add(v) = (best_id, w, found);
+            }
+        }
+    });
+
+    for (&(domain, _), col) in &mut attrs.columns {
+        if domain != AttrDomain::Vertex {
+            continue;
+        }
+        match col {
+            AttrColumn::F32(data) if data.len() == old_vc => {
+                let mut next = vec![0.0f32; new_vc];
+                for v in 0..new_vc {
+                    let (ids, ws, n) = nbrs[v];
+                    let mut s = 0.0;
+                    for k in 0..n {
+                        s += data[ids[k] as usize] * ws[k];
+                    }
+                    next[v] = s;
+                }
+                *data = next;
+            }
+            AttrColumn::Vec2(data) if data.len() == old_vc => {
+                let mut next = vec![[0.0f32; 2]; new_vc];
+                for v in 0..new_vc {
+                    let (ids, ws, n) = nbrs[v];
+                    let mut s = [0.0f32; 2];
+                    for k in 0..n {
+                        let d = data[ids[k] as usize];
+                        s[0] += d[0] * ws[k];
+                        s[1] += d[1] * ws[k];
+                    }
+                    next[v] = s;
+                }
+                *data = next;
+            }
+            AttrColumn::Vec3(data) if data.len() == old_vc => {
+                let mut next = vec![[0.0f32; 3]; new_vc];
+                for v in 0..new_vc {
+                    let (ids, ws, n) = nbrs[v];
+                    let mut s = [0.0f32; 3];
+                    for k in 0..n {
+                        let d = data[ids[k] as usize];
+                        s[0] += d[0] * ws[k];
+                        s[1] += d[1] * ws[k];
+                        s[2] += d[2] * ws[k];
+                    }
+                    next[v] = s;
+                }
+                *data = next;
+            }
+            AttrColumn::Vec4(data) if data.len() == old_vc => {
+                let mut next = vec![[0.0f32; 4]; new_vc];
+                for v in 0..new_vc {
+                    let (ids, ws, n) = nbrs[v];
+                    let mut s = [0.0f32; 4];
+                    for k in 0..n {
+                        let d = data[ids[k] as usize];
+                        for c in 0..4 {
+                            s[c] += d[c] * ws[k];
+                        }
+                    }
+                    next[v] = s;
+                }
+                *data = next;
+            }
+            AttrColumn::I32(data) if data.len() == old_vc => {
+                *data = (0..new_vc).map(|v| data[nbrs[v].0[0] as usize]).collect();
+            }
+            AttrColumn::U32(data) if data.len() == old_vc => {
+                *data = (0..new_vc).map(|v| data[nbrs[v].0[0] as usize]).collect();
+            }
+            AttrColumn::U8(data) if data.len() == old_vc => {
+                *data = (0..new_vc).map(|v| data[nbrs[v].0[0] as usize]).collect();
+            }
+            AttrColumn::U16x4(data) if data.len() == old_vc => {
+                *data = (0..new_vc).map(|v| data[nbrs[v].0[0] as usize]).collect();
+            }
+            AttrColumn::U64(data) if data.len() == old_vc => {
+                *data = (0..new_vc).map(|v| data[nbrs[v].0[0] as usize]).collect();
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Dynamic Topology (Dyntopo) local adaptive refinement inside brush sphere `(center, radius)`:

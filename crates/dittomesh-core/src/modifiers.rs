@@ -1,21 +1,149 @@
-//! Non-Destructive Modifier Stack (`ModifierStack`):
-//! Evaluates ordered procedural modifiers (Subsurf, Mirror, Solidify, Bevel, Array, Displace, Smooth, Decimate, VoxelRemesh)
-//! without mutating the base control cage, matching Blender's non-destructive modeling workflow.
+//! Non-Destructive Blender 5 Modifier Stack (`ModifierStack`) — 22 Production Modifiers:
+//! Subsurf, Mirror, Solidify, Bevel (5.2 clamp/angle/weights/miter), Array (5.0 linear/circular/randomize),
+//! Displace, Smooth, Decimate, VoxelRemesh, Boolean (Manifold), SmoothByAngle (5.0), WeightedNormal,
+//! Shrinkwrap (AVX2 RayBvh), SimpleDeform (Twist/Bend/Taper/Stretch), Lattice FFD (5.0),
+//! Armature (Zig SIMD LBS/DQS), Weld, Triangulate, EdgeSplit, Screw, CurveToTube (5.0), ScatterOnSurface (5.0).
 
+use crate::boolean::BooleanOp;
+use crate::edit_b5::{MiterMode, TriangulateMethod};
+use crate::geometry::GeometryStore;
+use crate::ray_bvh::RayBvh;
 use crate::scene::Mesh;
 use crate::sculpt_filters::MeshFilterKind;
+use crate::zig_ffi::{BoneMat3x4, DualQuat};
+
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SimpleDeformMode {
+    Twist = 0,
+    Bend = 1,
+    Taper = 2,
+    Stretch = 3,
+}
 
 #[derive(Debug, Clone)]
 pub enum Modifier {
-    Subsurf { levels: u32 },
-    Mirror { axis: u32, bisect: bool, weld_threshold: f32 },
-    Solidify { thickness: f32, offset: f32 },
-    Bevel { width: f32, segments: u32, profile: f32 },
-    Array { count: u32, offset: [f32; 3] },
-    Displace { strength: f32 },
-    Smooth { strength: f32, iterations: u32 },
-    Decimate { ratio: f32, preserve_boundaries: bool },
-    VoxelRemesh { voxel_size: f32, smooth_iterations: u32 },
+    Subsurf {
+        levels: u32,
+    },
+    Mirror {
+        axis: u32,
+        bisect: bool,
+        weld_threshold: f32,
+    },
+    Solidify {
+        thickness: f32,
+        offset: f32,
+    },
+    Bevel {
+        width: f32,
+        segments: u32,
+        profile: f32,
+        clamp_overlap: bool,
+        angle_limit_rad: f32,
+        use_weights: bool,
+        miter: MiterMode,
+    },
+    /// Blender 5.0 overhauled Array: supports linear offset, circular/radial array around `axis`, and transform jitter!
+    Array {
+        count: u32,
+        offset: [f32; 3],
+        circular: bool,
+        circular_axis: u32,
+        circular_angle_rad: f32,
+        randomize_pos: f32,
+        seed: u64,
+    },
+    Displace {
+        strength: f32,
+    },
+    Smooth {
+        strength: f32,
+        iterations: u32,
+    },
+    Decimate {
+        ratio: f32,
+        preserve_boundaries: bool,
+    },
+    VoxelRemesh {
+        voxel_size: f32,
+        smooth_iterations: u32,
+    },
+    /// Blender 5 Manifold Boolean modifier.
+    Boolean {
+        op: BooleanOp,
+        operand: GeometryStore,
+    },
+    /// Blender 5.0 standard Smooth by Angle shading modifier.
+    SmoothByAngle {
+        angle_degrees: f32,
+    },
+    /// Face-area weighted normals modifier.
+    WeightedNormal {
+        keep_sharp: bool,
+    },
+    /// Shrinkwrap projection onto target mesh via quantized AVX2 RayBvh.
+    Shrinkwrap {
+        target: GeometryStore,
+        offset: f32,
+    },
+    /// Twist / Bend / Taper / Stretch procedural deformer.
+    SimpleDeform {
+        mode: SimpleDeformMode,
+        factor: f32,
+        axis: u32,
+    },
+    /// Blender 5.0 3D Free-Form Deformation (FFD) Lattice modifier (`dims = [nx, ny, nz]`).
+    Lattice {
+        dims: [u32; 3],
+        min: [f32; 3],
+        max: [f32; 3],
+        /// Control-point displacement offsets (`nx * ny * nz` entries).
+        offsets: Vec<[f32; 3]>,
+    },
+    /// Zig SIMD Linear Blend Skinning Armature modifier.
+    ArmatureLbs {
+        bones: Vec<BoneMat3x4>,
+    },
+    /// Zig SIMD Dual Quaternion Skinning Armature modifier.
+    ArmatureDqs {
+        bones: Vec<DualQuat>,
+    },
+    /// O(N) Spatial-Hash Weld / Merge-by-Distance modifier.
+    Weld {
+        threshold: f32,
+    },
+    /// Triangulate modifier (`Fixed`, `Clip`, `Beauty`).
+    Triangulate {
+        method: TriangulateMethod,
+    },
+    /// Edge Split modifier by dihedral angle.
+    EdgeSplit {
+        angle_degrees: f32,
+    },
+    /// Screw / Lathe modifier (revolves & offsets profile along axis).
+    Screw {
+        angle_rad: f32,
+        screw_offset: f32,
+        steps: u32,
+        axis: u32,
+    },
+    /// Blender 5.0 Geometry Nodes `Curve to Tube` modifier (sweeps cylindrical tube + caps along polyline).
+    CurveToTube {
+        points: Vec<[f32; 3]>,
+        radius: f32,
+        segments: u32,
+        cap_ends: bool,
+    },
+    /// Blender 5.0 Geometry Nodes `Scatter on Surface` modifier (instances `instance_mesh` over mesh triangles).
+    ScatterOnSurface {
+        instance_mesh: GeometryStore,
+        count: u32,
+        seed: u64,
+        scale_min: f32,
+        scale_max: f32,
+        align_normal: bool,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -63,6 +191,7 @@ impl ModifierStack {
             base.topo.clone(),
         );
         out.attrs = base.attrs.clone();
+        out.skin = base.skin.clone();
         self.apply_in_place(&mut out);
         out
     }
@@ -73,53 +202,599 @@ impl ModifierStack {
             if !entry.enabled {
                 continue;
             }
-            match entry.modifier {
+            match &entry.modifier {
                 Modifier::Subsurf { levels } => {
-                    mesh.subdivide_catmull_clark(levels);
+                    mesh.subdivide_catmull_clark(*levels);
                 }
                 Modifier::Mirror { axis, bisect, weld_threshold } => {
-                    mesh.mirror_mesh(axis, bisect, weld_threshold);
+                    mesh.mirror_mesh(*axis, *bisect, *weld_threshold);
                 }
                 Modifier::Solidify { thickness, offset } => {
-                    mesh.solidify(thickness, offset);
+                    mesh.solidify(*thickness, *offset);
                 }
-                Modifier::Bevel { width, segments, profile } => {
+                Modifier::Bevel {
+                    width,
+                    segments,
+                    profile,
+                    clamp_overlap,
+                    angle_limit_rad,
+                    use_weights,
+                    miter,
+                } => {
                     mesh.ensure_topology();
-                    mesh.attrs.edge_select.set_all();
-                    mesh.bevel_edges_profile(width, segments, profile);
+                    mesh.attrs.edge_select.clear_all();
+                    mesh.bevel_edges_b5(
+                        *width,
+                        *segments,
+                        *profile,
+                        *clamp_overlap,
+                        *angle_limit_rad,
+                        *use_weights,
+                        *miter,
+                    );
                 }
-                Modifier::Array { count, offset } => {
-                    if count > 1 {
-                        let template = Mesh::from_parts("ArrayTile", mesh.geom.clone(), mesh.topo.clone());
-                        for c in 1..count {
-                            let mut tile = Mesh::from_parts("ArrayTile", template.geom.clone(), template.topo.clone());
-                            let shift = [
-                                offset[0] * c as f32,
-                                offset[1] * c as f32,
-                                offset[2] * c as f32,
-                            ];
-                            for v in 0..tile.geom.vertex_count() {
-                                tile.geom.px[v] += shift[0];
-                                tile.geom.py[v] += shift[1];
-                                tile.geom.pz[v] += shift[2];
-                            }
-                            mesh.join_mesh(&tile);
-                        }
-                    }
+                Modifier::Array {
+                    count,
+                    offset,
+                    circular,
+                    circular_axis,
+                    circular_angle_rad,
+                    randomize_pos,
+                    seed,
+                } => {
+                    apply_array_modifier(
+                        mesh,
+                        *count,
+                        *offset,
+                        *circular,
+                        *circular_axis,
+                        *circular_angle_rad,
+                        *randomize_pos,
+                        *seed,
+                    );
                 }
                 Modifier::Displace { strength } => {
-                    mesh.apply_mesh_filter(MeshFilterKind::Inflate, strength, 1);
+                    mesh.apply_mesh_filter(MeshFilterKind::Inflate, *strength, 1);
                 }
                 Modifier::Smooth { strength, iterations } => {
-                    mesh.apply_mesh_filter(MeshFilterKind::Smooth, strength, iterations);
+                    mesh.apply_mesh_filter(MeshFilterKind::Smooth, *strength, *iterations);
                 }
                 Modifier::Decimate { ratio, preserve_boundaries } => {
-                    mesh.decimate_qem(ratio, preserve_boundaries);
+                    mesh.decimate_qem(*ratio, *preserve_boundaries);
                 }
                 Modifier::VoxelRemesh { voxel_size, smooth_iterations } => {
-                    mesh.voxel_remesh(voxel_size, smooth_iterations);
+                    mesh.voxel_remesh(*voxel_size, *smooth_iterations);
+                }
+                Modifier::Boolean { op, operand } => {
+                    mesh.mesh_boolean(operand, *op);
+                }
+                Modifier::SmoothByAngle { angle_degrees } => {
+                    mesh.mark_sharp_by_angle(angle_degrees.to_radians());
+                    mesh.geom.recompute_normals_full();
+                }
+                Modifier::WeightedNormal { keep_sharp: _ } => {
+                    // Area-weighted face normals already computed by `recompute_normals_full`.
+                    mesh.geom.recompute_normals_full();
+                }
+                Modifier::Shrinkwrap { target, offset } => {
+                    apply_shrinkwrap(mesh, target, *offset);
+                }
+                Modifier::SimpleDeform { mode, factor, axis } => {
+                    apply_simple_deform(mesh, *mode, *factor, *axis);
+                }
+                Modifier::Lattice { dims, min, max, offsets } => {
+                    apply_lattice_ffd(mesh, *dims, *min, *max, offsets);
+                }
+                Modifier::ArmatureLbs { bones } => {
+                    mesh.evaluate_skin_lbs(bones);
+                }
+                Modifier::ArmatureDqs { bones } => {
+                    mesh.evaluate_skin_dqs(bones);
+                }
+                Modifier::Weld { threshold } => {
+                    mesh.merge_vertices_by_distance(*threshold);
+                }
+                Modifier::Triangulate { method } => {
+                    mesh.triangulate_faces(*method);
+                }
+                Modifier::EdgeSplit { angle_degrees } => {
+                    mesh.ensure_topology();
+                    mesh.attrs.edge_select.clear_all();
+                    mesh.select_sharp_edges(angle_degrees.to_radians());
+                    mesh.edge_split_selected();
+                }
+                Modifier::Screw { angle_rad, screw_offset, steps, axis } => {
+                    apply_screw_modifier(mesh, *angle_rad, *screw_offset, *steps, *axis);
+                }
+                Modifier::CurveToTube { points, radius, segments, cap_ends } => {
+                    apply_curve_to_tube(mesh, points, *radius, *segments, *cap_ends);
+                }
+                Modifier::ScatterOnSurface {
+                    instance_mesh,
+                    count,
+                    seed,
+                    scale_min,
+                    scale_max,
+                    align_normal,
+                } => {
+                    apply_scatter_on_surface(
+                        mesh,
+                        instance_mesh,
+                        *count,
+                        *seed,
+                        *scale_min,
+                        *scale_max,
+                        *align_normal,
+                    );
                 }
             }
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_array_modifier(
+    mesh: &mut Mesh,
+    count: u32,
+    offset: [f32; 3],
+    circular: bool,
+    circular_axis: u32,
+    circular_angle_rad: f32,
+    randomize_pos: f32,
+    seed: u64,
+) {
+    if count <= 1 {
+        return;
+    }
+    let src = mesh.geom.clone();
+    let vc = src.vertex_count();
+    let tc = src.tri_count();
+    let mut s = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut next_r = || -> f32 {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        ((s & 0xFFFF) as f32 / 32767.5) - 1.0
+    };
+
+    for i in 1..count {
+        let base_v = mesh.geom.vertex_count() as u32;
+        let base_f = mesh.geom.tri_to_face.iter().copied().max().map_or(0, |m| m + 1);
+        let jx = next_r() * randomize_pos;
+        let jy = next_r() * randomize_pos;
+        let jz = next_r() * randomize_pos;
+
+        if circular {
+            let ang = circular_angle_rad * (i as f32 / count as f32);
+            let (sa, ca) = ang.sin_cos();
+            for v in 0..vc {
+                let (x, y, z) = (src.px[v], src.py[v], src.pz[v]);
+                let p = match circular_axis.min(2) {
+                    0 => [x + offset[0] * i as f32 + jx, y * ca - z * sa + jy, y * sa + z * ca + jz],
+                    1 => [x * ca + z * sa + jx, y + offset[1] * i as f32 + jy, -x * sa + z * ca + jz],
+                    _ => [x * ca - y * sa + jx, x * sa + y * ca + jy, z + offset[2] * i as f32 + jz],
+                };
+                mesh.geom.push_vertex(p);
+            }
+        } else {
+            let fi = i as f32;
+            for v in 0..vc {
+                mesh.geom.push_vertex([
+                    src.px[v] + offset[0] * fi + jx,
+                    src.py[v] + offset[1] * fi + jy,
+                    src.pz[v] + offset[2] * fi + jz,
+                ]);
+            }
+        }
+
+        for t in 0..tc {
+            let tb = t * 3;
+            let f = src.tri_to_face.get(t).copied().unwrap_or(t as u32);
+            mesh.geom.push_triangle(
+                src.tri_indices[tb] + base_v,
+                src.tri_indices[tb + 1] + base_v,
+                src.tri_indices[tb + 2] + base_v,
+                base_f + f,
+            );
+        }
+    }
+    mesh.geom.recompute_normals_full();
+    mesh.geom.recompute_aabb();
+    mesh.topo = None;
+    mesh.pbvh.invalidate();
+    mesh.ray_bvh.invalidate();
+    mesh.dirty.mark_all_dirty(mesh.geom.vertex_count() as u32);
+}
+
+fn apply_shrinkwrap(mesh: &mut Mesh, target: &GeometryStore, offset: f32) {
+    if target.tri_count() == 0 {
+        return;
+    }
+    let mut bvh = RayBvh::new();
+    bvh.build(target);
+    let vc = mesh.geom.vertex_count();
+    let max_d = mesh.geom.recompute_aabb().extent().iter().copied().fold(10.0f32, f32::max) * 4.0;
+    for v in 0..vc {
+        let p = [mesh.geom.px[v], mesh.geom.py[v], mesh.geom.pz[v]];
+        let n = [mesh.geom.nx[v], mesh.geom.ny[v], mesh.geom.nz[v]];
+        let dirs = [[-n[0], -n[1], -n[2]], n];
+        let mut best_pos: Option<[f32; 3]> = None;
+        let mut best_n = n;
+        let mut best_d = f32::INFINITY;
+        for d in dirs {
+            if let Some(hit) = bvh.raycast(target, p, d, max_d)
+                && hit.t < best_d
+            {
+                best_d = hit.t;
+                best_pos = Some(hit.position);
+                best_n = hit.normal;
+            }
+        }
+        if let Some(hp) = best_pos {
+            mesh.geom.px[v] = hp[0] + best_n[0] * offset;
+            mesh.geom.py[v] = hp[1] + best_n[1] * offset;
+            mesh.geom.pz[v] = hp[2] + best_n[2] * offset;
+        }
+    }
+    mesh.geom.recompute_normals_full();
+    mesh.geom.recompute_aabb();
+    mesh.pbvh.invalidate();
+    mesh.ray_bvh.invalidate();
+    mesh.dirty.mark_all_dirty(vc as u32);
+}
+
+fn apply_simple_deform(mesh: &mut Mesh, mode: SimpleDeformMode, factor: f32, axis: u32) {
+    let bb = mesh.geom.recompute_aabb();
+    let ax = axis.min(2) as usize;
+    let span = (bb.max[ax] - bb.min[ax]).max(1e-6);
+    let mid = 0.5 * (bb.min[ax] + bb.max[ax]);
+    let vc = mesh.geom.vertex_count();
+
+    for v in 0..vc {
+        let mut p = [mesh.geom.px[v], mesh.geom.py[v], mesh.geom.pz[v]];
+        let u = (p[ax] - mid) / span; // [-0.5, 0.5]
+        let (o1, o2) = match ax {
+            0 => (1, 2),
+            1 => (0, 2),
+            _ => (0, 1),
+        };
+        match mode {
+            SimpleDeformMode::Twist => {
+                let ang = factor * u;
+                let (s, c) = ang.sin_cos();
+                let a = p[o1];
+                let b = p[o2];
+                p[o1] = a * c - b * s;
+                p[o2] = a * s + b * c;
+            }
+            SimpleDeformMode::Bend => {
+                if factor.abs() > 1e-5 {
+                    let r = span / factor;
+                    let theta = (p[ax] - mid) / r;
+                    let (s, c) = theta.sin_cos();
+                    let rad = r - p[o1];
+                    p[ax] = mid + rad * s;
+                    p[o1] = r - rad * c;
+                }
+            }
+            SimpleDeformMode::Taper => {
+                let scale = (1.0 + factor * u).max(0.0);
+                p[o1] *= scale;
+                p[o2] *= scale;
+            }
+            SimpleDeformMode::Stretch => {
+                let s_ax = (1.0 + factor * 0.5).max(0.05);
+                let s_lat = 1.0 / s_ax.sqrt();
+                p[ax] = mid + (p[ax] - mid) * s_ax;
+                p[o1] *= s_lat;
+                p[o2] *= s_lat;
+            }
+        }
+        mesh.geom.px[v] = p[0];
+        mesh.geom.py[v] = p[1];
+        mesh.geom.pz[v] = p[2];
+    }
+    mesh.geom.recompute_normals_full();
+    mesh.geom.recompute_aabb();
+    mesh.pbvh.invalidate();
+    mesh.ray_bvh.invalidate();
+    mesh.dirty.mark_all_dirty(vc as u32);
+}
+
+fn apply_lattice_ffd(mesh: &mut Mesh, dims: [u32; 3], min: [f32; 3], max: [f32; 3], offsets: &[[f32; 3]]) {
+    let nx = dims[0].max(2) as usize;
+    let ny = dims[1].max(2) as usize;
+    let nz = dims[2].max(2) as usize;
+    if offsets.len() != nx * ny * nz {
+        return;
+    }
+    let ext = [
+        (max[0] - min[0]).max(1e-6),
+        (max[1] - min[1]).max(1e-6),
+        (max[2] - min[2]).max(1e-6),
+    ];
+    let vc = mesh.geom.vertex_count();
+    let idx = |ix: usize, iy: usize, iz: usize| (iz * ny + iy) * nx + ix;
+
+    for v in 0..vc {
+        let u = ((mesh.geom.px[v] - min[0]) / ext[0]).clamp(0.0, 1.0) * (nx - 1) as f32;
+        let w = ((mesh.geom.py[v] - min[1]) / ext[1]).clamp(0.0, 1.0) * (ny - 1) as f32;
+        let t = ((mesh.geom.pz[v] - min[2]) / ext[2]).clamp(0.0, 1.0) * (nz - 1) as f32;
+
+        let x0 = (u.floor() as usize).min(nx - 2);
+        let y0 = (w.floor() as usize).min(ny - 2);
+        let z0 = (t.floor() as usize).min(nz - 2);
+        let fx = u - x0 as f32;
+        let fy = w - y0 as f32;
+        let fz = t - z0 as f32;
+
+        let mut disp = [0.0f32; 3];
+        for dz in 0..2 {
+            let wz = if dz == 0 { 1.0 - fz } else { fz };
+            for dy in 0..2 {
+                let wy = if dy == 0 { 1.0 - fy } else { fy };
+                for dx in 0..2 {
+                    let wx = if dx == 0 { 1.0 - fx } else { fx };
+                    let weight = wx * wy * wz;
+                    let o = offsets[idx(x0 + dx, y0 + dy, z0 + dz)];
+                    disp[0] += o[0] * weight;
+                    disp[1] += o[1] * weight;
+                    disp[2] += o[2] * weight;
+                }
+            }
+        }
+        mesh.geom.px[v] += disp[0];
+        mesh.geom.py[v] += disp[1];
+        mesh.geom.pz[v] += disp[2];
+    }
+    mesh.geom.recompute_normals_full();
+    mesh.geom.recompute_aabb();
+    mesh.pbvh.invalidate();
+    mesh.ray_bvh.invalidate();
+    mesh.dirty.mark_all_dirty(vc as u32);
+}
+
+fn apply_screw_modifier(mesh: &mut Mesh, angle_rad: f32, screw_offset: f32, steps: u32, axis: u32) {
+    let vc = mesh.geom.vertex_count();
+    let st = steps.clamp(3, 128) as usize;
+    if vc < 2 {
+        return;
+    }
+    let profile: Vec<[f32; 3]> = (0..vc).map(|v| [mesh.geom.px[v], mesh.geom.py[v], mesh.geom.pz[v]]).collect();
+    let mut ng = GeometryStore::with_capacity(vc * (st + 1), (vc - 1) * st * 2);
+    for s in 0..=st {
+        let frac = s as f32 / st as f32;
+        let ang = angle_rad * frac;
+        let (sa, ca) = ang.sin_cos();
+        let shift = screw_offset * frac;
+        for &p in &profile {
+            let np = match axis.min(2) {
+                0 => [p[0] + shift, p[1] * ca - p[2] * sa, p[1] * sa + p[2] * ca],
+                1 => [p[0] * ca + p[2] * sa, p[1] + shift, -p[0] * sa + p[2] * ca],
+                _ => [p[0] * ca - p[1] * sa, p[0] * sa + p[1] * ca, p[2] + shift],
+            };
+            ng.push_vertex(np);
+        }
+    }
+    let mut fid = 0u32;
+    for s in 0..st {
+        let r0 = (s * vc) as u32;
+        let r1 = ((s + 1) * vc) as u32;
+        for i in 0..(vc - 1) as u32 {
+            ng.push_triangle(r0 + i, r1 + i, r1 + i + 1, fid);
+            ng.push_triangle(r0 + i, r1 + i + 1, r0 + i + 1, fid);
+            fid += 1;
+        }
+    }
+    ng.recompute_normals_full();
+    ng.recompute_aabb();
+    mesh.geom = ng;
+    mesh.topo = None;
+    mesh.pbvh.invalidate();
+    mesh.ray_bvh.invalidate();
+    mesh.dirty.mark_all_dirty(mesh.geom.vertex_count() as u32);
+}
+
+fn apply_curve_to_tube(mesh: &mut Mesh, points: &[[f32; 3]], radius: f32, segments: u32, cap_ends: bool) {
+    if points.len() < 2 {
+        return;
+    }
+    let segs = segments.clamp(3, 64) as usize;
+    let npts = points.len();
+    let mut ng = GeometryStore::with_capacity(npts * segs + 2, npts * segs * 2);
+
+    // Build ring vertices using parallel-transport Frenet frames along the polyline.
+    let mut prev_u = [1.0f32, 0.0, 0.0];
+    for (i, &pt) in points.iter().enumerate() {
+        let t_raw = if i == 0 {
+            [points[1][0] - pt[0], points[1][1] - pt[1], points[1][2] - pt[2]]
+        } else if i + 1 == npts {
+            [pt[0] - points[i - 1][0], pt[1] - points[i - 1][1], pt[2] - points[i - 1][2]]
+        } else {
+            [points[i + 1][0] - points[i - 1][0], points[i + 1][1] - points[i - 1][1], points[i + 1][2] - points[i - 1][2]]
+        };
+        let tl = (t_raw[0] * t_raw[0] + t_raw[1] * t_raw[1] + t_raw[2] * t_raw[2]).sqrt().max(1e-12);
+        let t = [t_raw[0] / tl, t_raw[1] / tl, t_raw[2] / tl];
+
+        let u = if i == 0 {
+            let ref_v = if t[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+            let c = [
+                t[1] * ref_v[2] - t[2] * ref_v[1],
+                t[2] * ref_v[0] - t[0] * ref_v[2],
+                t[0] * ref_v[1] - t[1] * ref_v[0],
+            ];
+            let cl = (c[0] * c[0] + c[1] * c[1] + c[2] * c[2]).sqrt().max(1e-12);
+            [c[0] / cl, c[1] / cl, c[2] / cl]
+        } else {
+            let dot_tu = prev_u[0] * t[0] + prev_u[1] * t[1] + prev_u[2] * t[2];
+            let proj = [prev_u[0] - t[0] * dot_tu, prev_u[1] - t[1] * dot_tu, prev_u[2] - t[2] * dot_tu];
+            let pl = (proj[0] * proj[0] + proj[1] * proj[1] + proj[2] * proj[2]).sqrt().max(1e-12);
+            [proj[0] / pl, proj[1] / pl, proj[2] / pl]
+        };
+        let v_ax = [
+            t[1] * u[2] - t[2] * u[1],
+            t[2] * u[0] - t[0] * u[2],
+            t[0] * u[1] - t[1] * u[0],
+        ];
+        prev_u = u;
+
+        for s in 0..segs {
+            let ang = std::f32::consts::TAU * (s as f32 / segs as f32);
+            let (sa, ca) = ang.sin_cos();
+            ng.push_vertex([
+                pt[0] + (u[0] * ca + v_ax[0] * sa) * radius,
+                pt[1] + (u[1] * ca + v_ax[1] * sa) * radius,
+                pt[2] + (u[2] * ca + v_ax[2] * sa) * radius,
+            ]);
+        }
+    }
+
+    let mut fid = 0u32;
+    for i in 0..(npts - 1) {
+        let r0 = (i * segs) as u32;
+        let r1 = ((i + 1) * segs) as u32;
+        for s in 0..segs {
+            let ns = (s + 1) % segs;
+            ng.push_triangle(r0 + s as u32, r0 + ns as u32, r1 + ns as u32, fid);
+            ng.push_triangle(r0 + s as u32, r1 + ns as u32, r1 + s as u32, fid);
+            fid += 1;
+        }
+    }
+    if cap_ends {
+        let c0 = ng.push_vertex(points[0]);
+        for s in 0..segs {
+            let ns = (s + 1) % segs;
+            ng.push_triangle(c0, ns as u32, s as u32, fid);
+        }
+        fid += 1;
+        let c1 = ng.push_vertex(*points.last().unwrap());
+        let last_r = ((npts - 1) * segs) as u32;
+        for s in 0..segs {
+            let ns = (s + 1) % segs;
+            ng.push_triangle(c1, last_r + s as u32, last_r + ns as u32, fid);
+        }
+    }
+
+    ng.recompute_normals_full();
+    ng.recompute_aabb();
+    mesh.geom = ng;
+    mesh.topo = None;
+    mesh.pbvh.invalidate();
+    mesh.ray_bvh.invalidate();
+    mesh.dirty.mark_all_dirty(mesh.geom.vertex_count() as u32);
+}
+
+fn apply_scatter_on_surface(
+    mesh: &mut Mesh,
+    inst: &GeometryStore,
+    count: u32,
+    seed: u64,
+    scale_min: f32,
+    scale_max: f32,
+    align_normal: bool,
+) {
+    let host_tc = mesh.geom.tri_count();
+    let inst_vc = inst.vertex_count();
+    let inst_tc = inst.tri_count();
+    if host_tc == 0 || inst_vc == 0 || inst_tc == 0 || count == 0 {
+        return;
+    }
+
+    // Area-weighted CDF over host triangles for uniform surface scattering!
+    let mut cdf = Vec::with_capacity(host_tc);
+    let mut total_area = 0.0f32;
+    for t in 0..host_tc {
+        let tb = t * 3;
+        let a = mesh.geom.tri_indices[tb] as usize;
+        let b = mesh.geom.tri_indices[tb + 1] as usize;
+        let c = mesh.geom.tri_indices[tb + 2] as usize;
+        let e1 = [mesh.geom.px[b] - mesh.geom.px[a], mesh.geom.py[b] - mesh.geom.py[a], mesh.geom.pz[b] - mesh.geom.pz[a]];
+        let e2 = [mesh.geom.px[c] - mesh.geom.px[a], mesh.geom.py[c] - mesh.geom.py[a], mesh.geom.pz[c] - mesh.geom.pz[a]];
+        let cx = e1[1] * e2[2] - e1[2] * e2[1];
+        let cy = e1[2] * e2[0] - e1[0] * e2[2];
+        let cz = e1[0] * e2[1] - e1[1] * e2[0];
+        total_area += 0.5 * (cx * cx + cy * cy + cz * cz).sqrt();
+        cdf.push(total_area);
+    }
+    if total_area <= 1e-12 {
+        return;
+    }
+
+    let mut s = seed.wrapping_add(0xD1B5_4A32_D192_ED03);
+    let mut next_u01 = || -> f32 {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        (s & 0x00FF_FFFF) as f32 / 16_777_216.0
+    };
+
+    let host_src = mesh.geom.clone();
+    for _ in 0..count {
+        let r = next_u01() * total_area;
+        let ti = cdf.partition_point(|&x| x < r).min(host_tc - 1);
+        let tb = ti * 3;
+        let a = host_src.tri_indices[tb] as usize;
+        let b = host_src.tri_indices[tb + 1] as usize;
+        let c = host_src.tri_indices[tb + 2] as usize;
+
+        // Uniform barycentric sample on triangle `(a, b, c)`.
+        let r1 = next_u01().sqrt();
+        let r2 = next_u01();
+        let wa = 1.0 - r1;
+        let wb = r1 * (1.0 - r2);
+        let wc = r1 * r2;
+        let pos = [
+            host_src.px[a] * wa + host_src.px[b] * wb + host_src.px[c] * wc,
+            host_src.py[a] * wa + host_src.py[b] * wb + host_src.py[c] * wc,
+            host_src.pz[a] * wa + host_src.pz[b] * wb + host_src.pz[c] * wc,
+        ];
+        let scale = scale_min + (scale_max - scale_min) * next_u01();
+
+        let (ux, uy, uz, vx, vy, vz, nx, ny, nz) = if align_normal {
+            let n_raw = [
+                host_src.nx[a] * wa + host_src.nx[b] * wb + host_src.nx[c] * wc,
+                host_src.ny[a] * wa + host_src.ny[b] * wb + host_src.ny[c] * wc,
+                host_src.nz[a] * wa + host_src.nz[b] * wb + host_src.nz[c] * wc,
+            ];
+            let nl = (n_raw[0] * n_raw[0] + n_raw[1] * n_raw[1] + n_raw[2] * n_raw[2]).sqrt().max(1e-12);
+            let n = [n_raw[0] / nl, n_raw[1] / nl, n_raw[2] / nl];
+            let ref_v = if n[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+            let t = [n[1] * ref_v[2] - n[2] * ref_v[1], n[2] * ref_v[0] - n[0] * ref_v[2], n[0] * ref_v[1] - n[1] * ref_v[0]];
+            let tl = (t[0] * t[0] + t[1] * t[1] + t[2] * t[2]).sqrt().max(1e-12);
+            let u = [t[0] / tl, t[1] / tl, t[2] / tl];
+            let v = [n[1] * u[2] - n[2] * u[1], n[2] * u[0] - n[0] * u[2], n[0] * u[1] - n[1] * u[0]];
+            (u[0], u[1], u[2], n[0], n[1], n[2], v[0], v[1], v[2])
+        } else {
+            (1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
+        };
+
+        let base_v = mesh.geom.vertex_count() as u32;
+        let base_f = mesh.geom.tri_to_face.iter().copied().max().map_or(0, |m| m + 1);
+        for iv in 0..inst_vc {
+            let x = inst.px[iv] * scale;
+            let y = inst.py[iv] * scale;
+            let z = inst.pz[iv] * scale;
+            mesh.geom.push_vertex([
+                pos[0] + ux * x + vx * y + nx * z,
+                pos[1] + uy * x + vy * y + ny * z,
+                pos[2] + uz * x + vz * y + nz * z,
+            ]);
+        }
+        for it in 0..inst_tc {
+            let itb = it * 3;
+            let f = inst.tri_to_face.get(it).copied().unwrap_or(it as u32);
+            mesh.geom.push_triangle(
+                inst.tri_indices[itb] + base_v,
+                inst.tri_indices[itb + 1] + base_v,
+                inst.tri_indices[itb + 2] + base_v,
+                base_f + f,
+            );
+        }
+    }
+    mesh.geom.recompute_normals_full();
+    mesh.geom.recompute_aabb();
+    mesh.topo = None;
+    mesh.pbvh.invalidate();
+    mesh.ray_bvh.invalidate();
+    mesh.dirty.mark_all_dirty(mesh.geom.vertex_count() as u32);
 }

@@ -135,8 +135,14 @@ impl VertexAdjacency {
         self.vert_tris_valid = true;
     }
 
+    #[inline]
+    pub fn invalidate(&mut self) {
+        self.valid = false;
+        self.vert_tris_valid = false;
+    }
+
     pub fn rebuild(&mut self, vert_count: usize, tri_indices: &[u32]) {
-        if !self.vert_tris_valid {
+        if !self.vert_tris_valid || self.vert_tri_offsets.len() != vert_count + 1 {
             self.rebuild_vert_tris(vert_count, tri_indices);
         }
 
@@ -242,7 +248,17 @@ impl GeometryStore {
         self.ny.push(1.0);
         self.nz.push(0.0);
         self.aabb.expand_point(p);
+        self.adjacency.invalidate();
         id
+    }
+
+    #[inline]
+    pub fn push_triangle(&mut self, a: u32, b: u32, c: u32, face_id: u32) {
+        self.tri_indices.push(a);
+        self.tri_indices.push(b);
+        self.tri_indices.push(c);
+        self.tri_to_face.push(face_id);
+        self.adjacency.invalidate();
     }
 
     #[inline]
