@@ -10,6 +10,7 @@
 
 use crate::attr::AttributeStore;
 use crate::geometry::{Aabb, GeometryStore};
+use crate::pool::parallel_for;
 use crate::topology::HalfEdgeMesh;
 use crate::zig_ffi::{
     ZIG_NO_HIT, dm_zig_compute_aabb_range, dm_zig_ray_aabb_cull, dm_zig_ray_tris_subset,
@@ -217,38 +218,71 @@ impl Pbvh {
             }
         }
 
-        for li in 0..leaf_count {
-            let v_start = li * leaf_size;
-            let v_count = (n - v_start).min(leaf_size);
-            self.leaves.push(PbvhLeaf {
-                vert_start: v_start as u32,
-                vert_count: v_count as u32,
-                tri_offset: offsets[li],
-                tri_count: tri_counts[li],
-            });
+        self.leaves.resize(
+            leaf_count,
+            PbvhLeaf {
+                vert_start: 0,
+                vert_count: 0,
+                tri_offset: 0,
+                tri_count: 0,
+            },
+        );
+        let leaves_p = self.leaves.as_mut_ptr() as usize;
+        let min_xp = self.leaf_min_x.as_mut_ptr() as usize;
+        let min_yp = self.leaf_min_y.as_mut_ptr() as usize;
+        let min_zp = self.leaf_min_z.as_mut_ptr() as usize;
+        let max_xp = self.leaf_max_x.as_mut_ptr() as usize;
+        let max_yp = self.leaf_max_y.as_mut_ptr() as usize;
+        let max_zp = self.leaf_max_z.as_mut_ptr() as usize;
+        let px_p = geom.px.as_ptr() as usize;
+        let py_p = geom.py.as_ptr() as usize;
+        let pz_p = geom.pz.as_ptr() as usize;
+        let tri_p = geom.tri_indices.as_ptr() as usize;
+        let lt_p = self.leaf_tris.as_ptr() as usize;
 
-            // Compute leaf AABB including all incident triangle vertices (for exact ray-triangle containment).
-            let r = unsafe {
-                dm_zig_compute_aabb_range(
-                    geom.px.as_ptr().add(v_start),
-                    geom.py.as_ptr().add(v_start),
-                    geom.pz.as_ptr().add(v_start),
-                    v_count,
-                )
-            };
-            let mut aabb = Aabb::from_zig(r);
-            // Expand slightly for boundary triangles whose other corners live in adjacent leaves.
-            for &tid in &self.leaf_tris[offsets[li] as usize..offsets[li + 1] as usize] {
-                let base = tid as usize * 3;
-                for k in 0..3 {
-                    let vi = geom.tri_indices[base + k] as usize;
-                    if vi < v_start || vi >= v_start + v_count {
-                        aabb.expand_point([geom.px[vi], geom.py[vi], geom.pz[vi]]);
+        parallel_for(leaf_count, 32, |beg, end| {
+            for li in beg..end {
+                let v_start = li * leaf_size;
+                let v_count = (n - v_start).min(leaf_size);
+                let off_beg = offsets[li] as usize;
+                let off_end = offsets[li + 1] as usize;
+                unsafe {
+                    *(leaves_p as *mut PbvhLeaf).add(li) = PbvhLeaf {
+                        vert_start: v_start as u32,
+                        vert_count: v_count as u32,
+                        tri_offset: offsets[li],
+                        tri_count: tri_counts[li],
+                    };
+                    let r = dm_zig_compute_aabb_range(
+                        (px_p as *const f32).add(v_start),
+                        (py_p as *const f32).add(v_start),
+                        (pz_p as *const f32).add(v_start),
+                        v_count,
+                    );
+                    let mut aabb = Aabb::from_zig(r);
+                    let lt = lt_p as *const u32;
+                    let ti = tri_p as *const u32;
+                    let px = px_p as *const f32;
+                    let py = py_p as *const f32;
+                    let pz = pz_p as *const f32;
+                    for k in off_beg..off_end {
+                        let base = (*lt.add(k) as usize) * 3;
+                        for c in 0..3 {
+                            let vi = *ti.add(base + c) as usize;
+                            if vi < v_start || vi >= v_start + v_count {
+                                aabb.expand_point([*px.add(vi), *py.add(vi), *pz.add(vi)]);
+                            }
+                        }
                     }
+                    *(min_xp as *mut f32).add(li) = aabb.min[0];
+                    *(min_yp as *mut f32).add(li) = aabb.min[1];
+                    *(min_zp as *mut f32).add(li) = aabb.min[2];
+                    *(max_xp as *mut f32).add(li) = aabb.max[0];
+                    *(max_yp as *mut f32).add(li) = aabb.max[1];
+                    *(max_zp as *mut f32).add(li) = aabb.max[2];
                 }
             }
-            self.set_leaf_aabb(li, aabb);
-        }
+        });
 
         self.rebuild_hierarchy();
         self.valid = true;
@@ -612,13 +646,25 @@ fn compute_morton_permutation(geom: &GeometryStore, aabb: Aabb) -> (Vec<u32>, Ve
     let sy = if ext[1] > 1e-12 { 1023.0 / ext[1] } else { 0.0 };
     let sz = if ext[2] > 1e-12 { 1023.0 / ext[2] } else { 0.0 };
 
-    let mut pairs: Vec<(u32, u32)> = Vec::with_capacity(n);
-    for i in 0..n {
-        let qx = ((geom.px[i] - aabb.min[0]) * sx).clamp(0.0, 1023.0) as u32;
-        let qy = ((geom.py[i] - aabb.min[1]) * sy).clamp(0.0, 1023.0) as u32;
-        let qz = ((geom.pz[i] - aabb.min[2]) * sz).clamp(0.0, 1023.0) as u32;
-        pairs.push((morton3d_10bit(qx, qy, qz), i as u32));
-    }
+    let mut pairs: Vec<(u32, u32)> = vec![(0, 0); n];
+    let pairs_ptr = pairs.as_mut_ptr() as usize;
+    let px_p = geom.px.as_ptr() as usize;
+    let py_p = geom.py.as_ptr() as usize;
+    let pz_p = geom.pz.as_ptr() as usize;
+    parallel_for(n, 16384, |beg, end| {
+        unsafe {
+            let pp = pairs_ptr as *mut (u32, u32);
+            let px = px_p as *const f32;
+            let py = py_p as *const f32;
+            let pz = pz_p as *const f32;
+            for i in beg..end {
+                let qx = ((*px.add(i) - aabb.min[0]) * sx).clamp(0.0, 1023.0) as u32;
+                let qy = ((*py.add(i) - aabb.min[1]) * sy).clamp(0.0, 1023.0) as u32;
+                let qz = ((*pz.add(i) - aabb.min[2]) * sz).clamp(0.0, 1023.0) as u32;
+                *pp.add(i) = (morton3d_10bit(qx, qy, qz), i as u32);
+            }
+        }
+    });
 
     let mut scratch = vec![(0u32, 0u32); n];
     let mut counts = [0u32; 1024];

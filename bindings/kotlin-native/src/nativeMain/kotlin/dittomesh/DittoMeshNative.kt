@@ -39,10 +39,22 @@ class NativeDittoScene : AutoCloseable {
             this.secondary = 0.5f
             this.invert = 0u
             this.symmetry = symmetry
+            this.radial_x = 1u
+            this.radial_y = 1u
+            this.radial_z = 1u
         }
         val res = dm_sculpt_dab(scene, meshId, cx, cy, cz, nx, ny, nz, params.ptr)
         res.useContents { touched_leaves to modified_vertices }
     }
+
+    fun voxelRemesh(meshId: ULong, voxelSize: Float, smoothIterations: UInt = 2u): UInt =
+        dm_mesh_voxel_remesh(scene, meshId, voxelSize, smoothIterations).useContents { face_count }
+
+    fun decimateQem(meshId: ULong, targetRatio: Float, preserveBoundaries: Boolean = true): UInt =
+        dm_mesh_decimate_qem(scene, meshId, targetRatio, if (preserveBoundaries) 1u else 0u).useContents { tri_count }
+
+    fun multiresAddLevel(meshId: ULong): UInt = dm_multires_add_level(scene, meshId)
+    fun multiresSwitchLevel(meshId: ULong, level: UInt): Boolean = dm_multires_switch_level(scene, meshId, level) == 1
 
     fun undo(meshId: ULong): Boolean = dm_mesh_undo(scene, meshId) == 1
     fun redo(meshId: ULong): Boolean = dm_mesh_redo(scene, meshId) == 1

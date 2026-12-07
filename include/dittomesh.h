@@ -37,7 +37,12 @@ typedef enum DmBrushKind {
     DM_BRUSH_SCRAPE = 9,
     DM_BRUSH_FILL = 10,
     DM_BRUSH_MASK = 11,
-    DM_BRUSH_WEIGHT_PAINT = 12
+    DM_BRUSH_WEIGHT_PAINT = 12,
+    DM_BRUSH_ELASTIC = 13,
+    DM_BRUSH_SNAKE_HOOK = 14,
+    DM_BRUSH_TWIST = 15,
+    DM_BRUSH_SLIDE_RELAX = 16,
+    DM_BRUSH_FACE_SET = 17
 } DmBrushKind;
 
 typedef enum DmFalloffCurve {
@@ -100,6 +105,9 @@ typedef struct DmBrushParams {
     float secondary;
     uint32_t invert;
     uint32_t symmetry;  /* DmSymmetryFlags bitmask */
+    uint32_t radial_x;  /* 0 or 1 = off */
+    uint32_t radial_y;
+    uint32_t radial_z;
 } DmBrushParams;
 
 typedef struct DmDabResult {
@@ -242,6 +250,17 @@ DmDabResult dm_sculpt_stroke_to(
     float spacing_ratio
 );
 int32_t dm_sculpt_end_stroke(DmScene* scene, DmMeshId mesh_id);
+int32_t dm_sculpt_set_alpha_stencil(DmScene* scene, DmMeshId mesh_id, const float* alpha, uint32_t width, uint32_t height);
+int32_t dm_sculpt_mask_clear(DmScene* scene, DmMeshId mesh_id);
+int32_t dm_sculpt_mask_invert(DmScene* scene, DmMeshId mesh_id);
+int32_t dm_sculpt_mask_smooth(DmScene* scene, DmMeshId mesh_id, uint32_t iterations);
+
+/* --- Remesh, Dyntopo, Decimation & Multiresolution --- */
+DmEditResult dm_mesh_voxel_remesh(DmScene* scene, DmMeshId mesh_id, float voxel_size, uint32_t smooth_iterations);
+uint32_t dm_mesh_dyntopo_refine(DmScene* scene, DmMeshId mesh_id, float cx, float cy, float cz, float radius, float detail_size);
+DmEditResult dm_mesh_decimate_qem(DmScene* scene, DmMeshId mesh_id, float target_ratio, uint32_t preserve_boundaries);
+uint32_t dm_multires_add_level(DmScene* scene, DmMeshId mesh_id);
+int32_t dm_multires_switch_level(DmScene* scene, DmMeshId mesh_id, uint32_t target_level);
 
 /* --- Selection & Mesh Editing --- */
 int32_t dm_edit_clear_selection(DmScene* scene, DmMeshId mesh_id, uint32_t domain);
@@ -255,6 +274,30 @@ DmEditResult dm_edit_loop_cut(DmScene* scene, DmMeshId mesh_id, uint32_t start_e
 DmEditResult dm_edit_delete_selected_faces(DmScene* scene, DmMeshId mesh_id);
 DmEditResult dm_edit_merge_vertices_by_distance(DmScene* scene, DmMeshId mesh_id, float threshold);
 uint32_t dm_edit_translate_selected(DmScene* scene, DmMeshId mesh_id, float dx, float dy, float dz);
+uint32_t dm_edit_transform_mat4(DmScene* scene, DmMeshId mesh_id, const float* mat4_col_major);
+uint32_t dm_edit_proportional_translate(
+    DmScene* scene, DmMeshId mesh_id,
+    float dx, float dy, float dz,
+    float radius, uint32_t falloff, uint32_t connected_only
+);
+DmEditResult dm_edit_bisect_plane(
+    DmScene* scene, DmMeshId mesh_id,
+    float ox, float oy, float oz,
+    float nx, float ny, float nz,
+    uint32_t clear_inner, uint32_t clear_outer, uint32_t fill_cap
+);
+DmEditResult dm_edit_solidify(DmScene* scene, DmMeshId mesh_id, float thickness, float offset);
+DmEditResult dm_edit_mirror(DmScene* scene, DmMeshId mesh_id, uint32_t axis, uint32_t bisect_first, float weld_threshold);
+DmEditResult dm_edit_tris_to_quads(DmScene* scene, DmMeshId mesh_id, float max_angle_rad);
+DmEditResult dm_edit_poke_selected_faces(DmScene* scene, DmMeshId mesh_id, float offset);
+DmEditResult dm_edit_flip_normals(DmScene* scene, DmMeshId mesh_id);
+DmEditResult dm_edit_recalculate_normals_outside(DmScene* scene, DmMeshId mesh_id);
+uint32_t dm_edit_select_more(DmScene* scene, DmMeshId mesh_id);
+uint32_t dm_edit_select_less(DmScene* scene, DmMeshId mesh_id);
+uint32_t dm_edit_select_boundary_edges(DmScene* scene, DmMeshId mesh_id);
+uint32_t dm_edit_select_shortest_path(DmScene* scene, DmMeshId mesh_id, uint32_t start_vert, uint32_t end_vert);
+uint32_t dm_edit_select_coplanar_faces(DmScene* scene, DmMeshId mesh_id, uint32_t seed_face, float max_angle_rad);
+uint32_t dm_edit_mark_sharp_by_angle(DmScene* scene, DmMeshId mesh_id, float angle_rad);
 
 /* --- Undo / Redo --- */
 int32_t dm_mesh_undo(DmScene* scene, DmMeshId mesh_id);

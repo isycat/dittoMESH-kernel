@@ -139,6 +139,43 @@ class DittoMeshNative(libraryPath: Path) : AutoCloseable {
         "dm_mesh_redo",
         FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG),
     )
+    val dmMeshVoxelRemesh: MethodHandle = downcall(
+        "dm_mesh_voxel_remesh",
+        FunctionDescriptor.of(EDIT_RESULT_LAYOUT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_INT),
+    )
+    val dmMeshDecimateQem: MethodHandle = downcall(
+        "dm_mesh_decimate_qem",
+        FunctionDescriptor.of(EDIT_RESULT_LAYOUT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_INT),
+    )
+    val dmMeshDyntopoRefine: MethodHandle = downcall(
+        "dm_mesh_dyntopo_refine",
+        FunctionDescriptor.of(
+            ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
+            ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT,
+            ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT,
+        ),
+    )
+    val dmMultiresAddLevel: MethodHandle = downcall(
+        "dm_multires_add_level",
+        FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG),
+    )
+    val dmMultiresSwitchLevel: MethodHandle = downcall(
+        "dm_multires_switch_level",
+        FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT),
+    )
+    val dmEditSolidify: MethodHandle = downcall(
+        "dm_edit_solidify",
+        FunctionDescriptor.of(EDIT_RESULT_LAYOUT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT),
+    )
+    val dmEditBisectPlane: MethodHandle = downcall(
+        "dm_edit_bisect_plane",
+        FunctionDescriptor.of(
+            EDIT_RESULT_LAYOUT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
+            ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT,
+            ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT,
+            ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+        ),
+    )
 
     override fun close() {
         arena.close()
@@ -155,6 +192,9 @@ class DittoMeshNative(libraryPath: Path) : AutoCloseable {
             ValueLayout.JAVA_FLOAT.withName("secondary"),
             ValueLayout.JAVA_INT.withName("invert"),
             ValueLayout.JAVA_INT.withName("symmetry"),
+            ValueLayout.JAVA_INT.withName("radial_x"),
+            ValueLayout.JAVA_INT.withName("radial_y"),
+            ValueLayout.JAVA_INT.withName("radial_z"),
         )
 
         val DAB_RESULT_LAYOUT: StructLayout = MemoryLayout.structLayout(

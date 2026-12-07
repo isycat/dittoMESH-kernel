@@ -55,6 +55,7 @@ fn bench_sculpt_scale(label: &str, cols: u32, rows: u32) {
         secondary: 0.5,
         invert: 0,
         symmetry: SymmetryFlags::NONE,
+        radial_symmetry: [1, 1, 1],
     };
     let dabs = 50usize;
     mesh.begin_sculpt_stroke(BrushKind::Draw, [-2.0, 0.0, 0.0]);
@@ -106,6 +107,7 @@ fn bench_sculpt_scale(label: &str, cols: u32, rows: u32) {
         secondary: 0.5,
         invert: 0,
         symmetry: SymmetryFlags::X,
+        radial_symmetry: [1, 1, 1],
     };
     mesh.begin_sculpt_stroke(BrushKind::Inflate, [2.0, 0.0, 0.0]);
     let t_inf = Instant::now();
@@ -192,6 +194,26 @@ fn bench_subdivision_and_skinning() {
     println!(
         "  DQS ({vc} verts): {dqs_us:.1} us/frame ({:.1} M-verts/sec)",
         vc as f64 / dqs_us
+    );
+
+    println!("\n=== Remeshing (Surface Nets) & Decimation (QEM) ===");
+    let mut sphere_vr = primitives::make_icosphere(1.0, 4);
+    let t_vr = Instant::now();
+    let r_vr = sphere_vr.voxel_remesh(0.05, 2);
+    let vr_ms = t_vr.elapsed().as_secs_f64() * 1e3;
+    println!(
+        "  Surface Nets Voxel Remesh (v=0.05 on 5k-tri sphere): {} verts, {} quads ({} tris) in {vr_ms:.2} ms",
+        r_vr.vert_count, r_vr.face_count, r_vr.tri_count
+    );
+
+    let mut sphere_dec = primitives::make_icosphere(1.0, 5); // 20,480 tris
+    let orig_t = sphere_dec.geom.tri_count();
+    let t_dec = Instant::now();
+    let r_dec = sphere_dec.decimate_qem(0.25, true);
+    let dec_ms = t_dec.elapsed().as_secs_f64() * 1e3;
+    println!(
+        "  QEM Decimate ({orig_t} -> {} tris, 75% reduction): {dec_ms:.2} ms",
+        r_dec.tri_count
     );
 }
 

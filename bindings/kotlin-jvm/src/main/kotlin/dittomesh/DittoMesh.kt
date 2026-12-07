@@ -12,6 +12,7 @@ enum class MeshMode(val code: Int) {
 enum class BrushKind(val code: Int) {
     Draw(0), Clay(1), ClayStrips(2), Inflate(3), Smooth(4), Grab(5),
     Pinch(6), Crease(7), Flatten(8), Scrape(9), Fill(10), Mask(11), WeightPaint(12),
+    Elastic(13), SnakeHook(14), Twist(15), SlideRelax(16), FaceSet(17),
 }
 
 enum class FalloffCurve(val code: Int) {
@@ -93,6 +94,9 @@ class DittoScene(private val native: DittoMeshNative) : AutoCloseable {
         secondary: Float = 0.5f,
         invert: Boolean = false,
         symmetryMask: Int = 0,
+        radialX: Int = 1,
+        radialY: Int = 1,
+        radialZ: Int = 1,
     ): DabResult {
         brushStruct.set(ValueLayout.JAVA_INT, 0, kind.code)
         brushStruct.set(ValueLayout.JAVA_INT, 4, falloff.code)
@@ -101,6 +105,9 @@ class DittoScene(private val native: DittoMeshNative) : AutoCloseable {
         brushStruct.set(ValueLayout.JAVA_FLOAT, 16, secondary)
         brushStruct.set(ValueLayout.JAVA_INT, 20, if (invert) 1 else 0)
         brushStruct.set(ValueLayout.JAVA_INT, 24, symmetryMask)
+        brushStruct.set(ValueLayout.JAVA_INT, 28, radialX)
+        brushStruct.set(ValueLayout.JAVA_INT, 32, radialY)
+        brushStruct.set(ValueLayout.JAVA_INT, 36, radialZ)
         val res = native.dmSculptDab.invokeExact(
             scratchArena as java.lang.foreign.SegmentAllocator,
             scenePtr, meshId, cx, cy, cz, nx, ny, nz, brushStruct,
