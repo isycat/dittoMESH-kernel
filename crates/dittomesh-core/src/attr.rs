@@ -200,6 +200,7 @@ pub mod semantic {
     pub const CAD_BODY_ID: &str = "cad_body_id";
     pub const CAD_FACE_ID: &str = "cad_face_id";
     pub const CAD_EDGE_ID: &str = "cad_edge_id";
+    pub const CUSTOM_NORMAL: &str = "custom_normal";
 }
 
 /// Complete attribute & bitset container attached to a mesh.
@@ -362,6 +363,46 @@ impl AttributeStore {
     #[inline]
     pub fn tangent0_vertex(&self) -> Option<&[[f32; 4]]> {
         match self.get(AttrDomain::Vertex, semantic::TANGENT0)? {
+            AttrColumn::Vec4(v) => Some(v.as_slice()),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn get_f32(&self, domain: AttrDomain, name: &str) -> Option<&[f32]> {
+        match self.get(domain, name)? {
+            AttrColumn::F32(v) => Some(v.as_slice()),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn get_i32(&self, domain: AttrDomain, name: &str) -> Option<&[i32]> {
+        match self.get(domain, name)? {
+            AttrColumn::I32(v) => Some(v.as_slice()),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn get_vec2(&self, domain: AttrDomain, name: &str) -> Option<&[[f32; 2]]> {
+        match self.get(domain, name)? {
+            AttrColumn::Vec2(v) => Some(v.as_slice()),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn get_vec3(&self, domain: AttrDomain, name: &str) -> Option<&[[f32; 3]]> {
+        match self.get(domain, name)? {
+            AttrColumn::Vec3(v) => Some(v.as_slice()),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn get_vec4(&self, domain: AttrDomain, name: &str) -> Option<&[[f32; 4]]> {
+        match self.get(domain, name)? {
             AttrColumn::Vec4(v) => Some(v.as_slice()),
             _ => None,
         }

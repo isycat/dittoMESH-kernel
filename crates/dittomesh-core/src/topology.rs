@@ -260,17 +260,25 @@ impl HalfEdgeMesh {
             return mesh;
         }
 
-        // Large meshes (100K-4M+): parallel flat array fill + zero-HashMap parallel radix-sorted edge pairing!
-        let mut he_origin = vec![0u32; he_count];
-        let mut he_next = vec![0u32; he_count];
-        let mut he_prev = vec![0u32; he_count];
-        let mut he_face = vec![0u32; he_count];
-        let mut face_first_he = vec![0u32; tri_count];
-        let face_vert_count = vec![3u32; tri_count];
+        // Large meshes (100K-4M+): parallel uninit-vec fill (all cores fault pages in parallel, zero serial memset!)
+        // + zero-HashMap parallel bucket-sorted edge pairing!
+        #[inline]
+        fn uninit_vec<T: Copy>(len: usize) -> Vec<T> {
+            let mut v = Vec::with_capacity(len);
+            unsafe { v.set_len(len); }
+            v
+        }
+
+        let mut he_origin = uninit_vec::<u32>(he_count);
+        let mut he_next = uninit_vec::<u32>(he_count);
+        let mut he_prev = uninit_vec::<u32>(he_count);
+        let mut he_face = uninit_vec::<u32>(he_count);
+        let mut face_first_he = uninit_vec::<u32>(tri_count);
+        let mut face_vert_count = uninit_vec::<u32>(tri_count);
         let mut vert_he = vec![NONE; vert_count];
 
         // Pack `(u64 edge_key, u32 he_id)` in parallel for all half-edges.
-        let mut edge_he_pairs: Vec<(u64, u32)> = vec![(0, 0); he_count];
+        let mut edge_he_pairs: Vec<(u64, u32)> = uninit_vec(he_count);
 
         let ti_p = tri_indices.as_ptr() as usize;
         let ho_p = he_origin.as_mut_ptr() as usize;
@@ -278,6 +286,7 @@ impl HalfEdgeMesh {
         let hp_p = he_prev.as_mut_ptr() as usize;
         let hf_p = he_face.as_mut_ptr() as usize;
         let ff_p = face_first_he.as_mut_ptr() as usize;
+        let fvc_p = face_vert_count.as_mut_ptr() as usize;
         let ep_p = edge_he_pairs.as_mut_ptr() as usize;
 
         crate::pool::parallel_for(tri_count, 8192, |beg, end| unsafe {
@@ -287,6 +296,7 @@ impl HalfEdgeMesh {
             let hp = hp_p as *mut u32;
             let hf = hf_p as *mut u32;
             let ff = ff_p as *mut u32;
+            let fvc = fvc_p as *mut u32;
             let ep = ep_p as *mut (u64, u32);
             for t in beg..end {
                 let base = t * 3;
@@ -295,6 +305,7 @@ impl HalfEdgeMesh {
                 let b = *ti.add(base + 1);
                 let c = *ti.add(base + 2);
                 *ff.add(t) = h0;
+                *fvc.add(t) = 3;
                 *ho.add(base) = a; *ho.add(base + 1) = b; *ho.add(base + 2) = c;
                 *hn.add(base) = h0 + 1; *hn.add(base + 1) = h0 + 2; *hn.add(base + 2) = h0;
                 *hp.add(base) = h0 + 2; *hp.add(base + 1) = h0; *hp.add(base + 2) = h0 + 1;
@@ -340,7 +351,7 @@ impl HalfEdgeMesh {
         }
         offsets[BUCKETS] = running;
 
-        let mut sorted = vec![(0u64, 0u32); he_count];
+        let mut sorted: Vec<(u64, u32)> = uninit_vec(he_count);
         let sorted_mut_p = sorted.as_mut_ptr() as usize;
         let vh_p = vert_he.as_mut_ptr() as usize;
         let ho_ro = he_origin.as_ptr() as usize;
@@ -415,12 +426,12 @@ impl HalfEdgeMesh {
         }
         let edge_count = edge_offsets[BUCKETS];
 
-        let mut edge_v0 = vec![0u32; edge_count];
-        let mut edge_v1 = vec![0u32; edge_count];
-        let mut edge_he = vec![NONE; edge_count];
-        let mut he_edge = vec![NONE; he_count];
-        let mut he_radial_next = vec![NONE; he_count];
-        let mut he_radial_prev = vec![NONE; he_count];
+        let mut edge_v0 = uninit_vec::<u32>(edge_count);
+        let mut edge_v1 = uninit_vec::<u32>(edge_count);
+        let mut edge_he = uninit_vec::<u32>(edge_count);
+        let mut he_edge = uninit_vec::<u32>(he_count);
+        let mut he_radial_next = uninit_vec::<u32>(he_count);
+        let mut he_radial_prev = uninit_vec::<u32>(he_count);
 
         let ev0_p = edge_v0.as_mut_ptr() as usize;
         let ev1_p = edge_v1.as_mut_ptr() as usize;

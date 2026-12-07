@@ -41,8 +41,7 @@ pub struct ZigRayHitResult {
 
 pub const ZIG_NO_HIT: u32 = 0xFFFF_FFFF;
 
-/// 8-wide quantized AVX2 BVH internal node (128 bytes = 2 cache lines, 64-byte cache-line aligned).
-/// Stores child AABBs as conservative 8-bit offsets relative to `(origin, scale)` -> 2x smaller than f32 BVH8!
+/// 128-byte cache-line aligned 8-wide quantized AVX2 BVH node (2 cache lines, 64-byte aligned, DFS pre-order).
 #[repr(C, align(64))]
 #[derive(Debug, Clone, Copy)]
 pub struct Bvh8Node {

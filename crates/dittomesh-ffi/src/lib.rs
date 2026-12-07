@@ -1603,6 +1603,75 @@ pub unsafe extern "C" fn dm_shapekey_evaluate(scene: *mut DmScene, mesh_id: u64)
     i32::from(mesh.evaluate_shape_keys())
 }
 
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_sculpt_layer_add(scene: *mut DmScene, mesh_id: u64, name_utf8: *const u8, name_len: usize) -> u32 {
+    if scene.is_null() { return u32::MAX; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return u32::MAX; };
+    let name = if name_utf8.is_null() || name_len == 0 {
+        "Layer"
+    } else {
+        let bytes = unsafe { slice::from_raw_parts(name_utf8, name_len) };
+        std::str::from_utf8(bytes).unwrap_or("Layer")
+    };
+    mesh.sculpt_layer_add(name) as u32
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_sculpt_layer_record_active(scene: *mut DmScene, mesh_id: u64) -> i32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    i32::from(mesh.sculpt_layer_record_active())
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_sculpt_layer_set_strength(scene: *mut DmScene, mesh_id: u64, layer_idx: u32, strength: f32) -> i32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    i32::from(mesh.sculpt_layers.set_strength(layer_idx as usize, strength))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_sculpt_layer_evaluate(scene: *mut DmScene, mesh_id: u64) -> i32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    i32::from(mesh.sculpt_layer_evaluate())
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_sculpt_mask_by_cavity(scene: *mut DmScene, mesh_id: u64, factor: f32, invert: u32) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.mask_by_cavity(factor, invert != 0)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_sculpt_mask_by_normal(scene: *mut DmScene, mesh_id: u64, nx: f32, ny: f32, nz: f32, power: f32) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.mask_by_normal([nx, ny, nz], power)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_uv_unwrap_lscm(scene: *mut DmScene, mesh_id: u64, margin: f32, relax_iters: u32) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.uv_unwrap_lscm(margin, relax_iters)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_uv_smart_project(scene: *mut DmScene, mesh_id: u64, angle_limit_rad: f32, margin: f32) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.uv_smart_project(angle_limit_rad, margin)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_uv_relax(scene: *mut DmScene, mesh_id: u64, iterations: u32) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.uv_relax_minimize_stretch(iterations)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

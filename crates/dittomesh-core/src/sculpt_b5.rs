@@ -1311,6 +1311,76 @@ pub fn line_trim(
     edit_ops::bisect_plane(geom, t, attrs, pbvh, dirty, undo, plane_origin, plane_normal, false, true, fill_cap)
 }
 
+/// **Lasso Trim Gesture**: removes geometry whose 2D projection onto `(axis_u, axis_v)` falls inside
+/// `poly_2d` (or outside if `invert`), then compacts live vertices & rebuilds topology!
+#[allow(clippy::too_many_arguments)]
+pub fn lasso_trim(
+    geom: &mut GeometryStore,
+    topo: &mut Option<HalfEdgeMesh>,
+    attrs: &mut AttributeStore,
+    pbvh: &mut Pbvh,
+    dirty: &mut DirtyTracker,
+    undo: Option<&mut UndoStack>,
+    poly_2d: &[[f32; 2]],
+    axis_u: [f32; 3],
+    axis_v: [f32; 3],
+    invert: bool,
+) -> EditResult {
+    if let Some(u) = undo {
+        u.push(UndoEntry::FullSnapshot {
+            label: "Lasso Trim",
+            geom: geom.clone(),
+            topo: topo.clone(),
+            attrs: attrs.clone(),
+        });
+    }
+    let mut keep_tris: Vec<[u32; 3]> = Vec::with_capacity(geom.tri_count());
+    for t in 0..geom.tri_count() {
+        let tb = t * 3;
+        let a = geom.tri_indices[tb] as usize;
+        let b = geom.tri_indices[tb + 1] as usize;
+        let c = geom.tri_indices[tb + 2] as usize;
+        let cx = (geom.px[a] + geom.px[b] + geom.px[c]) / 3.0;
+        let cy = (geom.py[a] + geom.py[b] + geom.py[c]) / 3.0;
+        let cz = (geom.pz[a] + geom.pz[b] + geom.pz[c]) / 3.0;
+        let u = cx * axis_u[0] + cy * axis_u[1] + cz * axis_u[2];
+        let v = cx * axis_v[0] + cy * axis_v[1] + cz * axis_v[2];
+        let inside = point_in_polygon_2d(u, v, poly_2d);
+        if inside == invert {
+            keep_tris.push([a as u32, b as u32, c as u32]);
+        }
+    }
+    let mut remap = vec![u32::MAX; geom.vertex_count()];
+    let mut ng = GeometryStore::default();
+    for &[a, b, c] in &keep_tris {
+        let mut mv = |old: u32| -> u32 {
+            let r = remap[old as usize];
+            if r != u32::MAX { return r; }
+            let nv = ng.push_vertex([geom.px[old as usize], geom.py[old as usize], geom.pz[old as usize]]);
+            remap[old as usize] = nv;
+            nv
+        };
+        let (na, nb, nc) = (mv(a), mv(b), mv(c));
+        let fid = ng.tri_count() as u32;
+        ng.push_triangle(na, nb, nc, fid);
+    }
+    ng.recompute_normals_full();
+    ng.recompute_aabb();
+    let nt = HalfEdgeMesh::from_triangles(ng.vertex_count(), &ng.tri_indices);
+    let res = EditResult {
+        vert_count: ng.vertex_count() as u32,
+        edge_count: nt.live_edge_count() as u32,
+        face_count: nt.live_face_count() as u32,
+        tri_count: ng.tri_count() as u32,
+    };
+    attrs.resize_domains(ng.vertex_count(), nt.total_edge_slots(), nt.total_face_slots(), nt.total_corner_slots());
+    *geom = ng;
+    *topo = Some(nt);
+    pbvh.invalidate();
+    dirty.mark_all_dirty(res.vert_count);
+    res
+}
+
 /// **Box Trim Gesture**: removes geometry inside `[min, max]` by clipping & capping against the 6 box planes!
 #[allow(clippy::too_many_arguments)]
 pub fn box_trim(

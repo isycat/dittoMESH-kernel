@@ -10,6 +10,11 @@ use crate::dirty::{DirtyRange, DirtyTracker};
 use crate::edit::{self, EditResult};
 use crate::edit_advanced;
 use crate::edit_b5::{self, MiterMode, TriangulateMethod};
+use crate::edit_b5_ext::{self, CustomNormalOp};
+use crate::paint::{self, GradientKind, PaintBlendMode, PaintBrushParams, UdimTextureSet};
+use crate::sculpt_b5_ext::{self, BrushTextureStamp, SculptPivotMode, VdmStamp};
+use crate::uv_ext::{self, UvAlignMode, UvDistortion, UvSculptBrush};
+use crate::weight_paint::{self, WeightBlendMode, WeightBrushParams};
 use crate::edit_ops;
 use crate::geometry::GeometryStore;
 use crate::modifiers::ModifierStack;
@@ -23,11 +28,13 @@ use crate::sculpt_b5::{
     TabletInput,
 };
 use crate::sculpt_filters::{self, AutoMaskFlags, ClothForceKind, ColorFilterKind, MeshFilterKind};
+use crate::sculpt_layers::{self, MeshAudit, SculptLayerStack};
 use crate::shapekeys::ShapeKeyStack;
 use crate::skin::SkinData;
 use crate::subdiv;
 use crate::topology::HalfEdgeMesh;
 use crate::undo::UndoStack;
+use crate::uv;
 use crate::zig_ffi::{BoneMat3x4, DualQuat, MoonshineVertex48};
 
 /// Active interaction mode for a mesh (mirrors Blender's Object / Edit / Sculpt / Paint / Weight workflows
@@ -60,6 +67,7 @@ pub struct Mesh {
     pub stroke: SculptStroke,
     pub stroke_runner: StrokeRunner,
     pub multires: MultiresStack,
+    pub sculpt_layers: SculptLayerStack,
     pub shape_keys: ShapeKeyStack,
     pub modifiers: ModifierStack,
     pub skin: SkinData,
@@ -110,6 +118,7 @@ impl Mesh {
             stroke: SculptStroke::default(),
             stroke_runner: StrokeRunner::new(StrokeConfig::default()),
             multires: MultiresStack::default(),
+            sculpt_layers: SculptLayerStack::default(),
             shape_keys: ShapeKeyStack::default(),
             modifiers: ModifierStack::default(),
             skin: SkinData::default(),
@@ -1453,6 +1462,360 @@ impl Mesh {
     pub fn evaluate_shape_keys(&mut self) -> bool {
         self.ray_bvh.invalidate();
         self.shape_keys.evaluate(&mut self.geom, &mut self.pbvh, &mut self.dirty)
+    }
+
+    // --- Beyond-Blender 5: Sculpt Layers, Procedural Masks, UV Engine, Auto-Skinning, Audit & Transfer ---
+
+    pub fn sculpt_layer_add(&mut self, name: impl Into<String>) -> usize {
+        self.sculpt_layers.add_layer(name, &self.geom)
+    }
+
+    pub fn sculpt_layer_record_active(&mut self) -> bool {
+        self.sculpt_layers.record_current_to_active(&self.geom)
+    }
+
+    pub fn sculpt_layer_evaluate(&mut self) -> bool {
+        self.ray_bvh.invalidate();
+        self.sculpt_layers.evaluate(&mut self.geom, &mut self.pbvh, &mut self.dirty)
+    }
+
+    pub fn mask_by_cavity(&mut self, factor: f32, invert: bool) -> u32 {
+        sculpt_layers::mask_by_cavity(&mut self.geom, &mut self.attrs, &mut self.dirty, factor, invert)
+    }
+
+    pub fn mask_by_normal(&mut self, dir: [f32; 3], falloff_power: f32) -> u32 {
+        sculpt_layers::mask_by_normal(&self.geom, &mut self.attrs, &mut self.dirty, dir, falloff_power)
+    }
+
+    pub fn mask_by_face_set(&mut self, face_set_id: i32, value: f32) -> u32 {
+        sculpt_layers::mask_by_face_set(&self.geom, &mut self.attrs, &mut self.dirty, face_set_id, value)
+    }
+
+    pub fn sculpt_topology_rake(&mut self, center: [f32; 3], stroke_dir: [f32; 3], radius: f32, strength: f32) -> u32 {
+        self.ray_bvh.invalidate();
+        sculpt_layers::sculpt_topology_rake(&mut self.geom, &self.attrs, &mut self.pbvh, &mut self.dirty, center, stroke_dir, radius, strength)
+    }
+
+    pub fn lasso_trim(&mut self, poly_2d: &[[f32; 2]], axis_u: [f32; 3], axis_v: [f32; 3], invert: bool) -> EditResult {
+        self.ray_bvh.invalidate();
+        sculpt_b5::lasso_trim(&mut self.geom, &mut self.topo, &mut self.attrs, &mut self.pbvh, &mut self.dirty, Some(&mut self.undo), poly_2d, axis_u, axis_v, invert)
+    }
+
+    pub fn split_concave_faces(&mut self) -> EditResult {
+        self.ray_bvh.invalidate();
+        self.ensure_topology();
+        let topo = self.topo.as_mut().unwrap();
+        edit_b5::split_concave_faces(&mut self.geom, topo, &mut self.attrs, &mut self.pbvh, &mut self.dirty, Some(&mut self.undo))
+    }
+
+    pub fn select_similar_faces_by_normal(&mut self, seed_face: u32, angle_rad: f32) -> u32 {
+        self.ensure_topology();
+        edit_b5::select_similar_faces_by_normal(&self.geom, self.topo.as_ref().unwrap(), &mut self.attrs, seed_face, angle_rad)
+    }
+
+    pub fn uv_unwrap_lscm(&mut self, margin: f32, relax_iters: u32) -> u32 {
+        uv::uv_unwrap_lscm(&self.geom, self.topo.as_ref(), &mut self.attrs, &mut self.dirty, margin, relax_iters)
+    }
+
+    pub fn uv_smart_project(&mut self, angle_limit_rad: f32, margin: f32) -> u32 {
+        uv::uv_smart_project(&self.geom, &mut self.attrs, &mut self.dirty, angle_limit_rad, margin)
+    }
+
+    pub fn uv_project_box(&mut self, scale: f32) {
+        uv::uv_project_box(&self.geom, &mut self.attrs, &mut self.dirty, scale);
+    }
+
+    pub fn uv_project_cylindrical(&mut self) {
+        uv::uv_project_cylindrical(&self.geom, &mut self.attrs, &mut self.dirty);
+    }
+
+    pub fn uv_project_spherical(&mut self) {
+        uv::uv_project_spherical(&self.geom, &mut self.attrs, &mut self.dirty);
+    }
+
+    pub fn uv_relax_minimize_stretch(&mut self, iterations: u32) -> u32 {
+        uv::uv_relax_minimize_stretch(&mut self.geom, &mut self.attrs, &mut self.dirty, iterations)
+    }
+
+    pub fn skin_compute_automatic_weights(&mut self, bone_segments: &[([f32; 3], [f32; 3])], smooth_iterations: u32) -> bool {
+        SkinData::compute_automatic_weights(&mut self.geom, &mut self.attrs, bone_segments, smooth_iterations)
+    }
+
+    pub fn audit_mesh(&self) -> MeshAudit {
+        sculpt_layers::audit_mesh(&self.geom)
+    }
+
+    pub fn transfer_vertex_attribute_from(&mut self, source: &Mesh, attr_name: &str) -> bool {
+        sculpt_layers::transfer_vertex_attribute(&source.geom, &source.attrs, &self.geom, &mut self.attrs, attr_name)
+    }
+
+    /// Evaluates modifiers using per-slot incremental caching; returns `(evaluated_mesh, slots_executed)`.
+    pub fn evaluate_modifiers_cached(&mut self) -> (Mesh, usize) {
+        let mut stack = std::mem::take(&mut self.modifiers);
+        let res = stack.evaluate_cached(self);
+        self.modifiers = stack;
+        res
+    }
+
+    // --- Full Blender 5.3+ Sculpt Mode Extensions (Alpha/VDM, Pivot, Transform, Mask Extract/Slice, Line Project, Dyntopo Flood Fill) ---
+
+    pub fn sculpt_dab_textured(&mut self, center: [f32; 3], normal: [f32; 3], stroke_dir: [f32; 3], params: BrushParams, stamp: &BrushTextureStamp) -> DabResult {
+        self.ray_bvh.invalidate();
+        sculpt_b5_ext::sculpt_dab_textured(&mut self.geom, &mut self.pbvh, &self.attrs, &mut self.dirty, center, normal, stroke_dir, params, stamp)
+    }
+
+    pub fn sculpt_dab_vdm(&mut self, center: [f32; 3], normal: [f32; 3], stroke_dir: [f32; 3], params: BrushParams, vdm: &VdmStamp) -> DabResult {
+        self.ray_bvh.invalidate();
+        sculpt_b5_ext::sculpt_dab_vdm(&mut self.geom, &mut self.pbvh, &self.attrs, &mut self.dirty, center, normal, stroke_dir, params, vdm)
+    }
+
+    pub fn compute_sculpt_pivot(&self, mode: SculptPivotMode, active_vertex: Option<u32>, surface_point: [f32; 3]) -> [f32; 3] {
+        sculpt_b5_ext::compute_sculpt_pivot(&self.geom, &self.attrs, mode, active_vertex, surface_point)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn sculpt_transform(&mut self, pivot: [f32; 3], translate: [f32; 3], rot_axis: [f32; 3], rot_angle: f32, scale: [f32; 3]) -> u32 {
+        self.ray_bvh.invalidate();
+        sculpt_b5_ext::sculpt_transform(&mut self.geom, &mut self.pbvh, &self.attrs, &mut self.dirty, Some(&mut self.undo), pivot, translate, rot_axis, rot_angle, scale)
+    }
+
+    pub fn mask_extract_smooth(&self, threshold: f32, thickness: f32, smooth_boundary_iters: u32) -> Mesh {
+        sculpt_b5_ext::mask_extract(&self.geom, &self.attrs, threshold, thickness, smooth_boundary_iters)
+    }
+
+    pub fn mask_slice_ex(&mut self, threshold: f32, fill_holes: bool) -> EditResult {
+        self.ray_bvh.invalidate();
+        sculpt_b5_ext::mask_slice(&mut self.geom, &mut self.topo, &mut self.attrs, &mut self.pbvh, &mut self.dirty, Some(&mut self.undo), threshold, fill_holes)
+    }
+
+    pub fn sculpt_line_project(&mut self, plane_origin: [f32; 3], plane_normal: [f32; 3]) -> u32 {
+        self.ray_bvh.invalidate();
+        sculpt_b5_ext::sculpt_line_project(&mut self.geom, &mut self.pbvh, &self.attrs, &mut self.dirty, Some(&mut self.undo), plane_origin, plane_normal)
+    }
+
+    pub fn dyntopo_detail_flood_fill(&mut self, target_edge_length: f32, max_passes: u32) -> EditResult {
+        self.ray_bvh.invalidate();
+        sculpt_b5_ext::dyntopo_detail_flood_fill(&mut self.geom, &mut self.topo, &mut self.attrs, &mut self.pbvh, &mut self.dirty, Some(&mut self.undo), target_edge_length, max_passes)
+    }
+
+    // --- Full Blender 5.3+ Edit Mode Extensions ---
+
+    pub fn vertex_slide_ex(&mut self, factor: f32, guide_dir: [f32; 3], clamp: bool) -> u32 {
+        self.ray_bvh.invalidate();
+        self.ensure_topology();
+        edit_b5_ext::vertex_slide(&mut self.geom, self.topo.as_ref().unwrap(), &self.attrs, &mut self.pbvh, &mut self.dirty, Some(&mut self.undo), factor, guide_dir, clamp)
+    }
+
+    pub fn shrink_fatten_ex(&mut self, offset: f32, offset_even: bool) -> u32 {
+        self.ray_bvh.invalidate();
+        self.ensure_topology();
+        edit_b5_ext::shrink_fatten(&mut self.geom, self.topo.as_ref().unwrap(), &self.attrs, &mut self.pbvh, &mut self.dirty, Some(&mut self.undo), offset, offset_even)
+    }
+
+    pub fn edit_smooth_vertices(&mut self, factor: f32, iterations: u32, axes: [bool; 3]) -> u32 {
+        self.ray_bvh.invalidate();
+        self.ensure_topology();
+        edit_b5_ext::edit_smooth_vertices(&mut self.geom, self.topo.as_ref().unwrap(), &self.attrs, &mut self.pbvh, &mut self.dirty, Some(&mut self.undo), factor, iterations, axes)
+    }
+
+    pub fn edit_laplacian_smooth(&mut self, lambda: f32, iterations: u32, preserve_volume: bool) -> u32 {
+        self.ray_bvh.invalidate();
+        self.ensure_topology();
+        edit_b5_ext::edit_laplacian_smooth(&mut self.geom, self.topo.as_ref().unwrap(), &self.attrs, &mut self.pbvh, &mut self.dirty, Some(&mut self.undo), lambda, iterations, preserve_volume)
+    }
+
+    pub fn offset_edge_loop_slide(&mut self, factor: f32) -> EditResult {
+        self.ray_bvh.invalidate();
+        self.ensure_topology();
+        let topo = self.topo.as_mut().unwrap();
+        edit_b5_ext::offset_edge_loop_slide(&mut self.geom, topo, &mut self.attrs, &mut self.pbvh, &mut self.dirty, Some(&mut self.undo), factor)
+    }
+
+    pub fn edit_solidify_faces(&mut self, thickness: f32) -> EditResult {
+        self.ray_bvh.invalidate();
+        self.ensure_topology();
+        let topo = self.topo.as_mut().unwrap();
+        edit_b5_ext::edit_solidify_faces(&mut self.geom, topo, &mut self.attrs, &mut self.pbvh, &mut self.dirty, Some(&mut self.undo), thickness)
+    }
+
+    pub fn edit_wireframe_faces(&mut self, thickness: f32, depth: f32) -> EditResult {
+        self.ray_bvh.invalidate();
+        self.ensure_topology();
+        let topo = self.topo.as_mut().unwrap();
+        edit_b5_ext::edit_wireframe_faces(&mut self.geom, topo, &mut self.attrs, &mut self.pbvh, &mut self.dirty, Some(&mut self.undo), thickness, depth)
+    }
+
+    pub fn edit_intersect_boolean(&mut self, op: BooleanOp) -> EditResult {
+        self.ray_bvh.invalidate();
+        self.ensure_topology();
+        let topo = self.topo.as_mut().unwrap();
+        edit_b5_ext::edit_intersect_boolean(&mut self.geom, topo, &mut self.attrs, &mut self.pbvh, &mut self.dirty, Some(&mut self.undo), op)
+    }
+
+    pub fn edit_custom_normals(&mut self, op: CustomNormalOp, target_point: [f32; 3], rot_axis: [f32; 3], rot_angle: f32) -> u32 {
+        edit_b5_ext::edit_custom_normals(&mut self.geom, &mut self.attrs, &mut self.dirty, op, target_point, rot_axis, rot_angle)
+    }
+
+    // --- Full Blender 5.3+ Vertex Paint & 3D-to-2D UDIM Texture Projection Paint ---
+
+    pub fn vertex_paint_dab(&mut self, center: [f32; 3], normal: [f32; 3], stroke_delta: [f32; 3], params: PaintBrushParams, stamp: Option<&BrushTextureStamp>) -> u32 {
+        paint::vertex_paint_dab(&mut self.geom, &self.pbvh, &mut self.attrs, &mut self.dirty, center, normal, stroke_delta, params, stamp)
+    }
+
+    pub fn vertex_paint_fill(&mut self, color: [f32; 4], strength: f32, blend: PaintBlendMode, face_set_filter: Option<i32>) -> u32 {
+        paint::vertex_paint_fill(&self.geom, &mut self.attrs, &mut self.dirty, color, strength, blend, face_set_filter)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn vertex_paint_gradient(&mut self, p0: [f32; 3], p1: [f32; 3], start_color: [f32; 4], end_color: [f32; 4], kind: GradientKind, strength: f32, blend: PaintBlendMode) -> u32 {
+        paint::vertex_paint_gradient(&self.geom, &mut self.attrs, &mut self.dirty, p0, p1, start_color, end_color, kind, strength, blend)
+    }
+
+    pub fn vertex_paint_dirty_colors(&mut self, blur_strength: f32, blur_iterations: u32, highlight_angle_rad: f32, dirt_angle_rad: f32, dirt_only: bool) -> u32 {
+        paint::vertex_paint_dirty_colors(&mut self.geom, &mut self.attrs, &mut self.dirty, blur_strength, blur_iterations, highlight_angle_rad, dirt_angle_rad, dirt_only)
+    }
+
+    pub fn sample_vertex_color_ray(&mut self, origin: [f32; 3], dir: [f32; 3]) -> Option<[f32; 4]> {
+        self.ensure_ray_bvh();
+        paint::sample_vertex_color_ray(&self.geom, &self.ray_bvh, &self.attrs, origin, dir)
+    }
+
+    pub fn texture_paint_3d_dab(&self, canvas: &mut UdimTextureSet, center: [f32; 3], normal: [f32; 3], params: PaintBrushParams, stamp: Option<&BrushTextureStamp>) -> u32 {
+        paint::texture_paint_3d_dab(&self.geom, &self.attrs, canvas, center, normal, params, stamp)
+    }
+
+    pub fn dilate_uv_seams(&self, canvas: &mut UdimTextureSet, margin_px: u32) {
+        paint::dilate_uv_seams(&self.geom, &self.attrs, canvas, margin_px);
+    }
+
+    pub fn bake_vertex_colors_to_texture(&self, canvas: &mut UdimTextureSet, seam_bleed_px: u32) -> u32 {
+        paint::bake_vertex_colors_to_texture(&self.geom, &self.attrs, canvas, seam_bleed_px)
+    }
+
+    pub fn bake_texture_to_vertex_colors(&mut self, canvas: &UdimTextureSet) -> u32 {
+        paint::bake_texture_to_vertex_colors(&self.geom, &mut self.attrs, &mut self.dirty, canvas)
+    }
+
+    // --- Full Blender 5.3+ Weight Painting Engine ---
+
+    pub fn weight_paint_dab(&mut self, center: [f32; 3], normal: [f32; 3], stroke_delta: [f32; 3], params: &WeightBrushParams) -> u32 {
+        weight_paint::weight_paint_dab(&mut self.geom, &self.pbvh, &mut self.attrs, center, normal, stroke_delta, params)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn weight_paint_gradient(&mut self, group: u16, p0: [f32; 3], p1: [f32; 3], w0: f32, w1: f32, kind: GradientKind, strength: f32, blend: WeightBlendMode, auto_normalize: bool) -> u32 {
+        weight_paint::weight_paint_gradient(&self.geom, &mut self.attrs, group, p0, p1, w0, w1, kind, strength, blend, auto_normalize)
+    }
+
+    pub fn weight_normalize_active(&mut self, group: u16) -> u32 {
+        weight_paint::weight_normalize_active(&mut self.attrs, group)
+    }
+
+    pub fn weight_normalize_all(&mut self, lock_active_group: Option<u16>) -> u32 {
+        weight_paint::weight_normalize_all(&mut self.attrs, lock_active_group)
+    }
+
+    pub fn weight_mirror_group(&mut self, src_group: u16, dst_group: u16, auto_normalize: bool) -> u32 {
+        weight_paint::weight_mirror_group(&self.geom, &mut self.attrs, src_group, dst_group, auto_normalize)
+    }
+
+    pub fn weight_invert(&mut self, group: u16, add_missing: bool) -> u32 {
+        weight_paint::weight_invert(&mut self.attrs, self.geom.vertex_count(), group, add_missing)
+    }
+
+    pub fn weight_quantize(&mut self, group: u16, steps: u32) -> u32 {
+        weight_paint::weight_quantize(&mut self.attrs, group, steps)
+    }
+
+    pub fn weight_levels(&mut self, group: u16, offset: f32, gain: f32) -> u32 {
+        weight_paint::weight_levels(&mut self.attrs, group, offset, gain)
+    }
+
+    pub fn weight_smooth(&mut self, group: u16, factor: f32, iterations: u32, expand: f32) -> u32 {
+        weight_paint::weight_smooth(&mut self.geom, &mut self.attrs, group, factor, iterations, expand)
+    }
+
+    pub fn weight_limit_total(&mut self, max_influences: usize) -> u32 {
+        weight_paint::weight_limit_total(&mut self.attrs, max_influences)
+    }
+
+    pub fn weight_transfer_from(&mut self, source: &Mesh) -> u32 {
+        weight_paint::weight_transfer(&source.geom, &source.attrs, &self.geom, &mut self.attrs)
+    }
+
+    // --- Full Blender 5.3+ Auto & Manual UV Engine ---
+
+    pub fn uv_unwrap_slim(&mut self, iterations: u32, margin: f32) -> usize {
+        uv_ext::uv_unwrap_slim(&self.geom, self.topo.as_ref(), &mut self.attrs, &mut self.dirty, iterations, margin)
+    }
+
+    pub fn uv_lightmap_pack(&mut self, margin: f32) -> usize {
+        uv_ext::uv_lightmap_pack(&self.geom, &mut self.attrs, &mut self.dirty, margin)
+    }
+
+    pub fn uv_follow_active_quads(&mut self, active_face: u32) -> usize {
+        self.ensure_topology();
+        uv_ext::uv_follow_active_quads(&self.geom, self.topo.as_ref().unwrap(), &mut self.attrs, &mut self.dirty, active_face)
+    }
+
+    pub fn uv_project_from_view(&mut self, view_proj: &[f32; 16], scale_to_bounds: bool) -> usize {
+        uv_ext::uv_project_from_view(&self.geom, &mut self.attrs, &mut self.dirty, view_proj, scale_to_bounds)
+    }
+
+    pub fn uv_reset(&mut self) -> usize {
+        uv_ext::uv_reset(&self.geom, &mut self.attrs, &mut self.dirty)
+    }
+
+    pub fn uv_auto_seams(&mut self, angle_deg: f32) -> u32 {
+        self.ensure_topology();
+        uv_ext::uv_auto_seams(&self.geom, self.topo.as_ref().unwrap(), &mut self.attrs, angle_deg)
+    }
+
+    pub fn uv_average_islands_scale(&mut self) -> usize {
+        uv_ext::uv_average_islands_scale(&self.geom, self.topo.as_ref(), &mut self.attrs, &mut self.dirty)
+    }
+
+    pub fn uv_pack_udim(&mut self, tile_count: u32, margin: f32) -> usize {
+        uv_ext::uv_pack_udim(&self.geom, self.topo.as_ref(), &mut self.attrs, &mut self.dirty, tile_count, margin)
+    }
+
+    pub fn uv_compute_distortion(&self) -> Vec<UvDistortion> {
+        uv_ext::uv_compute_distortion(&self.geom, &self.attrs)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn uv_transform(&mut self, selected_corners: &[u32], pivot: [f32; 2], translate: [f32; 2], angle_rad: f32, scale: [f32; 2], proportional_radius: f32) -> usize {
+        uv_ext::uv_transform(&self.geom, &mut self.attrs, &mut self.dirty, selected_corners, pivot, translate, angle_rad, scale, proportional_radius)
+    }
+
+    pub fn uv_snap_to_pixels(&mut self, selected_corners: &[u32], tex_w: u32, tex_h: u32) -> usize {
+        uv_ext::uv_snap_to_pixels(&self.geom, &mut self.attrs, &mut self.dirty, selected_corners, tex_w, tex_h)
+    }
+
+    pub fn uv_seams_from_islands(&mut self) -> u32 {
+        self.ensure_topology();
+        uv_ext::uv_seams_from_islands(&self.geom, self.topo.as_ref().unwrap(), &mut self.attrs)
+    }
+
+    pub fn uv_stitch(&mut self, selected_corners: &[u32], limit_dist: f32) -> usize {
+        uv_ext::uv_stitch(&self.geom, &mut self.attrs, &mut self.dirty, selected_corners, limit_dist)
+    }
+
+    pub fn uv_weld(&mut self, selected_corners: &[u32], threshold: f32) -> usize {
+        uv_ext::uv_weld(&self.geom, &mut self.attrs, &mut self.dirty, selected_corners, threshold)
+    }
+
+    pub fn uv_align(&mut self, selected_corners: &[u32], mode: UvAlignMode) -> usize {
+        uv_ext::uv_align(&self.geom, &mut self.attrs, &mut self.dirty, selected_corners, mode)
+    }
+
+    pub fn uv_select_overlapping(&self) -> Vec<u32> {
+        uv_ext::uv_select_overlapping(&self.geom, &self.attrs)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn uv_sculpt_dab(&mut self, brush: UvSculptBrush, center_uv: [f32; 2], delta_uv: [f32; 2], radius: f32, strength: f32, falloff: FalloffCurve, lock_borders: bool) -> usize {
+        uv_ext::uv_sculpt_dab(&self.geom, &mut self.attrs, &mut self.dirty, brush, center_uv, delta_uv, radius, strength, falloff, lock_borders)
     }
 
     // --- Zero-Copy Render Sync (moonshine 48B layout + raw SoA) ---
