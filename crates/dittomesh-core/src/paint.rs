@@ -730,12 +730,46 @@ pub fn texture_paint_3d_dab(
     let inv_r = 1.0 / r;
     let mut painted_texels = 0u32;
 
+    // Hoist UV slice lookup ONCE (no HashMap lookup per triangle!).
+    let corner_uvs = attrs.get_vec2(AttrDomain::Corner, semantic::UV0).filter(|u| u.len() == tc * 3);
+    let vert_uvs = attrs.get_vec2(AttrDomain::Vertex, semantic::UV0);
+    if corner_uvs.is_none() && vert_uvs.is_none() {
+        return 0;
+    }
+
+    struct PaintTri {
+        pa: [f32; 3],
+        pb: [f32; 3],
+        pc: [f32; 3],
+        na: [f32; 3],
+        nb: [f32; 3],
+        nc: [f32; 3],
+        p0: [f32; 2],
+        p1: [f32; 2],
+        p2: [f32; 2],
+        inv_denom: f32,
+        x0: u32,
+        x1: u32,
+        y0: u32,
+        y1: u32,
+    }
+
     for sym in symmetry_signs(params.symmetry) {
         let sc = [center[0] * sym[0], center[1] * sym[1], center[2] * sym[2]];
         let sn = [normal[0] * sym[0], normal[1] * sym[1], normal[2] * sym[2]];
 
-        // Collect triangles whose 3D AABB overlaps the brush sphere.
-        let mut active_tris = Vec::new();
+        // Snapshot for Soften/Smear/Clone brushes.
+        let snap_tiles: Option<HashMap<u32, Vec<[f32; 4]>>> = if matches!(
+            params.kind,
+            PaintBrushKind::Blur | PaintBrushKind::Smear | PaintBrushKind::Clone
+        ) {
+            Some(canvas.tiles.iter().map(|(&id, t)| (id, t.pixels.clone())).collect())
+        } else {
+            None
+        };
+
+        // Group sphere-overlapping triangles by UDIM tile with precomputed pixel-space edge equations.
+        let mut by_tile: HashMap<u32, Vec<PaintTri>> = HashMap::new();
         for t in 0..tc {
             let tb = t * 3;
             let a = geom.tri_indices[tb] as usize;
@@ -750,156 +784,187 @@ pub fn texture_paint_3d_dab(
             let minz = geom.pz[a].min(geom.pz[b]).min(geom.pz[c]);
             let maxz = geom.pz[a].max(geom.pz[b]).max(geom.pz[c]);
             if sc[2] + r < minz || sc[2] - r > maxz { continue; }
-            active_tris.push(t);
-        }
-        if active_tris.is_empty() {
-            continue;
-        }
 
-        // Snapshot for Soften/Smear/Clone brushes.
-        let snap_tiles: Option<HashMap<u32, Vec<[f32; 4]>>> = if matches!(
-            params.kind,
-            PaintBrushKind::Blur | PaintBrushKind::Smear | PaintBrushKind::Clone
-        ) {
-            Some(canvas.tiles.iter().map(|(&id, t)| (id, t.pixels.clone())).collect())
-        } else {
-            None
-        };
-
-        for &t in &active_tris {
-            let Some(uvs) = get_tri_uvs(geom, attrs, t) else { continue; };
-            let tb = t * 3;
-            let a = geom.tri_indices[tb] as usize;
-            let b = geom.tri_indices[tb + 1] as usize;
-            let c = geom.tri_indices[tb + 2] as usize;
-            let pa = [geom.px[a], geom.py[a], geom.pz[a]];
-            let pb = [geom.px[b], geom.py[b], geom.pz[b]];
-            let pc = [geom.px[c], geom.py[c], geom.pz[c]];
-            let na = [geom.nx[a], geom.ny[a], geom.nz[a]];
-            let nb = [geom.nx[b], geom.ny[b], geom.nz[b]];
-            let nc = [geom.nx[c], geom.ny[c], geom.nz[c]];
-
-            let mean_u = (uvs[0][0] + uvs[1][0] + uvs[2][0]) / 3.0;
-            let mean_v = (uvs[0][1] + uvs[1][1] + uvs[2][1]) / 3.0;
+            let uvs = if let Some(cu) = corner_uvs {
+                [cu[tb], cu[tb + 1], cu[tb + 2]]
+            } else if let Some(vu) = vert_uvs {
+                if a >= vu.len() || b >= vu.len() || c >= vu.len() { continue; }
+                [vu[a], vu[b], vu[c]]
+            } else {
+                continue;
+            };
+            let mean_u = (uvs[0][0] + uvs[1][0] + uvs[2][0]) * (1.0 / 3.0);
+            let mean_v = (uvs[0][1] + uvs[1][1] + uvs[2][1]) * (1.0 / 3.0);
             let (udim, _, _) = UdimTextureSet::uv_to_udim(mean_u, mean_v);
+            let Some(tile) = canvas.tiles.get(&udim) else { continue; };
             let tile_u0 = ((udim - 1001) % 10) as f32;
             let tile_v0 = ((udim - 1001) / 10) as f32;
-
-            let Some(tile) = canvas.tiles.get_mut(&udim) else { continue; };
             let w = tile.width as f32;
             let h = tile.height as f32;
             let p0 = [(uvs[0][0] - tile_u0) * w, (uvs[0][1] - tile_v0) * h];
             let p1 = [(uvs[1][0] - tile_u0) * w, (uvs[1][1] - tile_v0) * h];
             let p2 = [(uvs[2][0] - tile_u0) * w, (uvs[2][1] - tile_v0) * h];
-
             let denom = (p1[1] - p2[1]) * (p0[0] - p2[0]) + (p2[0] - p1[0]) * (p0[1] - p2[1]);
-            if denom.abs() < 1e-8 {
-                continue;
-            }
-            let inv_denom = 1.0 / denom;
-
+            if denom.abs() < 1e-8 { continue; }
             let x0 = (p0[0].min(p1[0]).min(p2[0]).floor() as i32 - 1).clamp(0, tile.width as i32 - 1) as u32;
             let x1 = (p0[0].max(p1[0]).max(p2[0]).ceil() as i32 + 1).clamp(0, tile.width as i32 - 1) as u32;
             let y0 = (p0[1].min(p1[1]).min(p2[1]).floor() as i32 - 1).clamp(0, tile.height as i32 - 1) as u32;
             let y1 = (p0[1].max(p1[1]).max(p2[1]).ceil() as i32 + 1).clamp(0, tile.height as i32 - 1) as u32;
+            by_tile.entry(udim).or_default().push(PaintTri {
+                pa: [geom.px[a], geom.py[a], geom.pz[a]],
+                pb: [geom.px[b], geom.py[b], geom.pz[b]],
+                pc: [geom.px[c], geom.py[c], geom.pz[c]],
+                na: [geom.nx[a], geom.ny[a], geom.nz[a]],
+                nb: [geom.nx[b], geom.ny[b], geom.nz[b]],
+                nc: [geom.nx[c], geom.ny[c], geom.nz[c]],
+                p0, p1, p2,
+                inv_denom: 1.0 / denom,
+                x0, x1, y0, y1,
+            });
+        }
 
-            let mut any_hit = false;
+        // Race-free 16-core parallel scanline-band rasterization per UDIM tile!
+        for (udim, tris) in by_tile {
+            if tris.is_empty() { continue; }
+            let Some(tile) = canvas.tiles.get_mut(&udim) else { continue; };
             let tw = tile.width as usize;
             let th = tile.height as usize;
+            let w_f = tile.width as f32;
+            let h_f = tile.height as f32;
+            let mut min_x = tile.width;
+            let mut min_y = tile.height;
+            let mut max_x = 0u32;
+            let mut max_y = 0u32;
+            for pt in &tris {
+                min_x = min_x.min(pt.x0);
+                min_y = min_y.min(pt.y0);
+                max_x = max_x.max(pt.x1);
+                max_y = max_y.max(pt.y1);
+            }
+            let band_h = 32usize;
+            let b_start = min_y as usize / band_h;
+            let b_end = max_y as usize / band_h;
+            let n_bands = b_end - b_start + 1;
+            let mut band_counts = vec![0u32; n_bands];
+            let px_p = tile.pixels.as_mut_ptr() as usize;
+            let mk_p = tile.mask.as_mut_ptr() as usize;
+            let cnt_p = band_counts.as_mut_ptr() as usize;
+            let snap_slice: Option<&[[f32; 4]]> = snap_tiles.as_ref().and_then(|m| m.get(&udim)).map(|v| v.as_slice());
 
-            for py in y0..=y1 {
-                let fy = py as f32 + 0.5;
-                for px in x0..=x1 {
-                    let fx = px as f32 + 0.5;
-                    let l0 = ((p1[1] - p2[1]) * (fx - p2[0]) + (p2[0] - p1[0]) * (fy - p2[1])) * inv_denom;
-                    let l1 = ((p2[1] - p0[1]) * (fx - p2[0]) + (p0[0] - p2[0]) * (fy - p2[1])) * inv_denom;
-                    let l2 = 1.0 - l0 - l1;
-                    if l0 < -1e-4 || l1 < -1e-4 || l2 < -1e-4 {
-                        continue;
-                    }
-                    let wx = pa[0] * l0 + pb[0] * l1 + pc[0] * l2;
-                    let wy = pa[1] * l0 + pb[1] * l1 + pc[1] * l2;
-                    let wz = pa[2] * l0 + pb[2] * l1 + pc[2] * l2;
-                    let dx = wx - sc[0];
-                    let dy = wy - sc[1];
-                    let dz = wz - sc[2];
-                    let d2 = dx * dx + dy * dy + dz * dz;
-                    if d2 >= r2 {
-                        continue;
-                    }
-                    if params.normal_cull_dot > -0.99 {
-                        let nx = na[0] * l0 + nb[0] * l1 + nc[0] * l2;
-                        let ny = na[1] * l0 + nb[1] * l1 + nc[1] * l2;
-                        let nz = na[2] * l0 + nb[2] * l1 + nc[2] * l2;
-                        let nl = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-12);
-                        if (nx * sn[0] + ny * sn[1] + nz * sn[2]) / nl < params.normal_cull_dot {
-                            continue;
-                        }
-                    }
-
-                    let idx = py as usize * tw + px as usize;
-                    let unmasked = (1.0 - tile.mask[idx]).clamp(0.0, 1.0);
-                    let mut weight = eval_falloff(params.falloff, d2.sqrt() * inv_r) * params.strength;
-                    if let Some(st) = stamp {
-                        let su = 0.5 + dx * (0.5 * inv_r);
-                        let sv = 0.5 + dz * (0.5 * inv_r);
-                        weight *= st.sample(su, sv).clamp(0.0, 1.0);
-                    }
-                    if params.kind == PaintBrushKind::Mask {
-                        tile.mask[idx] = (tile.mask[idx] + weight).clamp(0.0, 1.0);
-                        any_hit = true;
-                        painted_texels += 1;
-                        continue;
-                    }
-                    weight *= unmasked;
-                    if weight <= 1e-6 {
-                        continue;
-                    }
-
-                    match params.kind {
-                        PaintBrushKind::Draw | PaintBrushKind::Fill | PaintBrushKind::Average | PaintBrushKind::Sharpen => {
-                            tile.pixels[idx] = blend_rgba(tile.pixels[idx], params.color, weight, params.blend);
-                        }
-                        PaintBrushKind::Blur => {
-                            if let Some(snap) = snap_tiles.as_ref().and_then(|m| m.get(&udim)) {
-                                let (mut sr, mut sg, mut sb, mut sa, mut cnt) = (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32);
-                                for oy in -1i32..=1 {
-                                    let ny = (py as i32 + oy).clamp(0, th as i32 - 1) as usize;
-                                    for ox in -1i32..=1 {
-                                        let nx = (px as i32 + ox).clamp(0, tw as i32 - 1) as usize;
-                                        let c = snap[ny * tw + nx];
-                                        sr += c[0]; sg += c[1]; sb += c[2]; sa += c[3];
-                                        cnt += 1.0;
+            parallel_for(n_bands, 1, |bi_beg, bi_end| unsafe {
+                let dpx = px_p as *mut [f32; 4];
+                let dmk = mk_p as *mut f32;
+                let dcnt = cnt_p as *mut u32;
+                for bi in bi_beg..bi_end {
+                    let row_lo = ((b_start + bi) * band_h) as u32;
+                    let row_hi = (row_lo + band_h as u32 - 1).min(tile.height - 1);
+                    let mut local_hits = 0u32;
+                    for pt in &tris {
+                        if pt.y1 < row_lo || pt.y0 > row_hi { continue; }
+                        let y_beg = pt.y0.max(row_lo);
+                        let y_end = pt.y1.min(row_hi);
+                        let dl0_dx = (pt.p1[1] - pt.p2[1]) * pt.inv_denom;
+                        let dl1_dx = (pt.p2[1] - pt.p0[1]) * pt.inv_denom;
+                        let dl0_dy = (pt.p2[0] - pt.p1[0]) * pt.inv_denom;
+                        let dl1_dy = (pt.p0[0] - pt.p2[0]) * pt.inv_denom;
+                        let fx0 = pt.x0 as f32 + 0.5;
+                        for py in y_beg..=y_end {
+                            let fy = py as f32 + 0.5;
+                            let mut l0 = (pt.p1[1] - pt.p2[1]) * (fx0 - pt.p2[0]) * pt.inv_denom + dl0_dy * (fy - pt.p2[1]);
+                            let mut l1 = (pt.p2[1] - pt.p0[1]) * (fx0 - pt.p2[0]) * pt.inv_denom + dl1_dy * (fy - pt.p2[1]);
+                            let row_off = py as usize * tw;
+                            for px in pt.x0..=pt.x1 {
+                                let l2 = 1.0 - l0 - l1;
+                                if l0 >= -1e-4 && l1 >= -1e-4 && l2 >= -1e-4 {
+                                    let wx = pt.pa[0] * l0 + pt.pb[0] * l1 + pt.pc[0] * l2;
+                                    let wy = pt.pa[1] * l0 + pt.pb[1] * l1 + pt.pc[1] * l2;
+                                    let wz = pt.pa[2] * l0 + pt.pb[2] * l1 + pt.pc[2] * l2;
+                                    let dx = wx - sc[0];
+                                    let dy = wy - sc[1];
+                                    let dz = wz - sc[2];
+                                    let d2 = dx * dx + dy * dy + dz * dz;
+                                    if d2 < r2 {
+                                        let mut pass = true;
+                                        if params.normal_cull_dot > -0.99 {
+                                            let nx = pt.na[0] * l0 + pt.nb[0] * l1 + pt.nc[0] * l2;
+                                            let ny = pt.na[1] * l0 + pt.nb[1] * l1 + pt.nc[1] * l2;
+                                            let nz = pt.na[2] * l0 + pt.nb[2] * l1 + pt.nc[2] * l2;
+                                            let nl = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-12);
+                                            if (nx * sn[0] + ny * sn[1] + nz * sn[2]) / nl < params.normal_cull_dot {
+                                                pass = false;
+                                            }
+                                        }
+                                        if pass {
+                                            let idx = row_off + px as usize;
+                                            let mut weight = eval_falloff(params.falloff, d2.sqrt() * inv_r) * params.strength;
+                                            if let Some(st) = stamp {
+                                                let su = 0.5 + dx * (0.5 * inv_r);
+                                                let sv = 0.5 + dz * (0.5 * inv_r);
+                                                weight *= st.sample(su, sv).clamp(0.0, 1.0);
+                                            }
+                                            if params.kind == PaintBrushKind::Mask {
+                                                *dmk.add(idx) = (*dmk.add(idx) + weight).clamp(0.0, 1.0);
+                                                local_hits += 1;
+                                            } else {
+                                                weight *= (1.0 - *dmk.add(idx)).clamp(0.0, 1.0);
+                                                if weight > 1e-6 {
+                                                    match params.kind {
+                                                        PaintBrushKind::Draw | PaintBrushKind::Fill | PaintBrushKind::Average | PaintBrushKind::Sharpen => {
+                                                            *dpx.add(idx) = blend_rgba(*dpx.add(idx), params.color, weight, params.blend);
+                                                        }
+                                                        PaintBrushKind::Blur => {
+                                                            if let Some(snap) = snap_slice {
+                                                                let (mut sr, mut sg, mut sb, mut sa, mut cnt) = (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32);
+                                                                for oy in -1i32..=1 {
+                                                                    let ny = (py as i32 + oy).clamp(0, th as i32 - 1) as usize;
+                                                                    for ox in -1i32..=1 {
+                                                                        let nx = (px as i32 + ox).clamp(0, tw as i32 - 1) as usize;
+                                                                        let c = snap[ny * tw + nx];
+                                                                        sr += c[0]; sg += c[1]; sb += c[2]; sa += c[3];
+                                                                        cnt += 1.0;
+                                                                    }
+                                                                }
+                                                                let avg = [sr / cnt, sg / cnt, sb / cnt, sa / cnt];
+                                                                *dpx.add(idx) = blend_rgba(*dpx.add(idx), avg, weight, PaintBlendMode::Mix);
+                                                            }
+                                                        }
+                                                        PaintBrushKind::Smear | PaintBrushKind::Clone => {
+                                                            if let Some(snap) = snap_slice {
+                                                                let ox = (px as i32 + (params.clone_offset[0] * w_f) as i32).clamp(0, tw as i32 - 1) as usize;
+                                                                let oy = (py as i32 + (params.clone_offset[1] * h_f) as i32).clamp(0, th as i32 - 1) as usize;
+                                                                let src = snap[oy * tw + ox];
+                                                                *dpx.add(idx) = blend_rgba(*dpx.add(idx), src, weight, params.blend);
+                                                            }
+                                                        }
+                                                        PaintBrushKind::Mask => unreachable!(),
+                                                    }
+                                                    local_hits += 1;
+                                                }
+                                            }
+                                        }
                                     }
                                 }
-                                let avg = [sr / cnt, sg / cnt, sb / cnt, sa / cnt];
-                                tile.pixels[idx] = blend_rgba(tile.pixels[idx], avg, weight, PaintBlendMode::Mix);
+                                l0 += dl0_dx;
+                                l1 += dl1_dx;
                             }
                         }
-                        PaintBrushKind::Smear | PaintBrushKind::Clone => {
-                            if let Some(snap) = snap_tiles.as_ref().and_then(|m| m.get(&udim)) {
-                                let ox = (px as i32 + (params.clone_offset[0] * w) as i32).clamp(0, tw as i32 - 1) as usize;
-                                let oy = (py as i32 + (params.clone_offset[1] * h) as i32).clamp(0, th as i32 - 1) as usize;
-                                let src = snap[oy * tw + ox];
-                                tile.pixels[idx] = blend_rgba(tile.pixels[idx], src, weight, params.blend);
-                            }
-                        }
-                        PaintBrushKind::Mask => unreachable!(),
                     }
-                    any_hit = true;
-                    painted_texels += 1;
+                    *dcnt.add(bi) = local_hits;
                 }
-            }
-            if any_hit {
-                tile.mark_dirty_rect(x0, y0, (x1 + 1).min(tile.width), (y1 + 1).min(tile.height));
+            });
+
+            let tile_hits: u32 = band_counts.iter().sum();
+            if tile_hits > 0 {
+                painted_texels += tile_hits;
+                tile.mark_dirty_rect(min_x, min_y, (max_x + 1).min(tile.width), (max_y + 1).min(tile.height));
             }
         }
     }
     painted_texels
 }
 
-/// Automatic **UV Seam Bleed / Dilation**: dilates painted UV island edge pixels outward into
-/// untouched margin texels for `margin_px` passes so GPU mipmaps never bleed background color!
+/// Automatic **UV Seam Bleed / Dilation**: frontier-accelerated morphological dilation that expands
+/// painted UV island border pixels outward for `margin_px` passes with zero full-texture clones!
 pub fn dilate_uv_seams(
     geom: &GeometryStore,
     attrs: &AttributeStore,
@@ -910,93 +975,231 @@ pub fn dilate_uv_seams(
         return;
     }
     let tc = geom.tri_count();
+    let corner_uvs = attrs.get_vec2(AttrDomain::Corner, semantic::UV0).filter(|u| u.len() == tc * 3);
+    let vert_uvs = attrs.get_vec2(AttrDomain::Vertex, semantic::UV0);
+    if corner_uvs.is_none() && vert_uvs.is_none() {
+        return;
+    }
+
     let mut coverage: HashMap<u32, Vec<u8>> = canvas
         .tiles
         .iter()
         .map(|(&id, t)| (id, vec![0u8; (t.width * t.height) as usize]))
         .collect();
 
-    // Mark all covered UV texels.
-    for t in 0..tc {
-        let Some(uvs) = get_tri_uvs(geom, attrs, t) else { continue; };
-        let mean_u = (uvs[0][0] + uvs[1][0] + uvs[2][0]) / 3.0;
-        let mean_v = (uvs[0][1] + uvs[1][1] + uvs[2][1]) / 3.0;
-        let (udim, _, _) = UdimTextureSet::uv_to_udim(mean_u, mean_v);
-        let Some(tile) = canvas.tiles.get(&udim) else { continue; };
-        let Some(cov) = coverage.get_mut(&udim) else { continue; };
+    // Parallel coverage rasterization for single-tile fast path (common case) or multi-tile.
+    if canvas.tiles.len() == 1 {
+        let (&udim, tile) = canvas.tiles.iter().next().unwrap();
+        let cov = coverage.get_mut(&udim).unwrap();
         let tile_u0 = ((udim - 1001) % 10) as f32;
         let tile_v0 = ((udim - 1001) / 10) as f32;
+        let tw = tile.width as usize;
         let w = tile.width as f32;
         let h = tile.height as f32;
-        let p0 = [(uvs[0][0] - tile_u0) * w, (uvs[0][1] - tile_v0) * h];
-        let p1 = [(uvs[1][0] - tile_u0) * w, (uvs[1][1] - tile_v0) * h];
-        let p2 = [(uvs[2][0] - tile_u0) * w, (uvs[2][1] - tile_v0) * h];
-        let denom = (p1[1] - p2[1]) * (p0[0] - p2[0]) + (p2[0] - p1[0]) * (p0[1] - p2[1]);
-        if denom.abs() < 1e-8 { continue; }
-        let inv_d = 1.0 / denom;
-        let x0 = (p0[0].min(p1[0]).min(p2[0]).floor() as i32).clamp(0, tile.width as i32 - 1) as u32;
-        let x1 = (p0[0].max(p1[0]).max(p2[0]).ceil() as i32).clamp(0, tile.width as i32 - 1) as u32;
-        let y0 = (p0[1].min(p1[1]).min(p2[1]).floor() as i32).clamp(0, tile.height as i32 - 1) as u32;
-        let y1 = (p0[1].max(p1[1]).max(p2[1]).ceil() as i32).clamp(0, tile.height as i32 - 1) as u32;
-        let tw = tile.width as usize;
-        for py in y0..=y1 {
-            let fy = py as f32 + 0.5;
-            for px in x0..=x1 {
-                let fx = px as f32 + 0.5;
-                let l0 = ((p1[1] - p2[1]) * (fx - p2[0]) + (p2[0] - p1[0]) * (fy - p2[1])) * inv_d;
-                let l1 = ((p2[1] - p0[1]) * (fx - p2[0]) + (p0[0] - p2[0]) * (fy - p2[1])) * inv_d;
-                let l2 = 1.0 - l0 - l1;
-                if l0 >= -1e-4 && l1 >= -1e-4 && l2 >= -1e-4 {
-                    cov[py as usize * tw + px as usize] = 1;
+        let w_max = tile.width as i32 - 1;
+        let h_max = tile.height as i32 - 1;
+        let cov_p = cov.as_mut_ptr() as usize;
+        parallel_for(tc, 256, |t_beg, t_end| unsafe {
+            let dcov = cov_p as *mut u8;
+            for t in t_beg..t_end {
+                let tb = t * 3;
+                let uvs = if let Some(cu) = corner_uvs {
+                    [cu[tb], cu[tb + 1], cu[tb + 2]]
+                } else if let Some(vu) = vert_uvs {
+                    let (a, b, c) = (geom.tri_indices[tb] as usize, geom.tri_indices[tb + 1] as usize, geom.tri_indices[tb + 2] as usize);
+                    if a >= vu.len() || b >= vu.len() || c >= vu.len() { continue; }
+                    [vu[a], vu[b], vu[c]]
+                } else { continue; };
+                let p0 = [(uvs[0][0] - tile_u0) * w, (uvs[0][1] - tile_v0) * h];
+                let p1 = [(uvs[1][0] - tile_u0) * w, (uvs[1][1] - tile_v0) * h];
+                let p2 = [(uvs[2][0] - tile_u0) * w, (uvs[2][1] - tile_v0) * h];
+                let denom = (p1[1] - p2[1]) * (p0[0] - p2[0]) + (p2[0] - p1[0]) * (p0[1] - p2[1]);
+                if denom.abs() < 1e-8 { continue; }
+                let inv_d = 1.0 / denom;
+                let x0 = (p0[0].min(p1[0]).min(p2[0]).floor() as i32).clamp(0, w_max) as u32;
+                let x1 = (p0[0].max(p1[0]).max(p2[0]).ceil() as i32).clamp(0, w_max) as u32;
+                let y0 = (p0[1].min(p1[1]).min(p2[1]).floor() as i32).clamp(0, h_max) as u32;
+                let y1 = (p0[1].max(p1[1]).max(p2[1]).ceil() as i32).clamp(0, h_max) as u32;
+                let dl0_dx = (p1[1] - p2[1]) * inv_d;
+                let dl1_dx = (p2[1] - p0[1]) * inv_d;
+                let dl0_dy = (p2[0] - p1[0]) * inv_d;
+                let dl1_dy = (p0[0] - p2[0]) * inv_d;
+                let fx0 = x0 as f32 + 0.5;
+                for py in y0..=y1 {
+                    let fy = py as f32 + 0.5;
+                    let mut l0 = (p1[1] - p2[1]) * (fx0 - p2[0]) * inv_d + dl0_dy * (fy - p2[1]);
+                    let mut l1 = (p2[1] - p0[1]) * (fx0 - p2[0]) * inv_d + dl1_dy * (fy - p2[1]);
+                    let row = py as usize * tw;
+                    for px in x0..=x1 {
+                        let l2 = 1.0 - l0 - l1;
+                        if l0 >= -1e-4 && l1 >= -1e-4 && l2 >= -1e-4 {
+                            *dcov.add(row + px as usize) = 1;
+                        }
+                        l0 += dl0_dx;
+                        l1 += dl1_dx;
+                    }
+                }
+            }
+        });
+    } else {
+        for t in 0..tc {
+            let tb = t * 3;
+            let uvs = if let Some(cu) = corner_uvs {
+                [cu[tb], cu[tb + 1], cu[tb + 2]]
+            } else if let Some(vu) = vert_uvs {
+                let (a, b, c) = (geom.tri_indices[tb] as usize, geom.tri_indices[tb + 1] as usize, geom.tri_indices[tb + 2] as usize);
+                if a >= vu.len() || b >= vu.len() || c >= vu.len() { continue; }
+                [vu[a], vu[b], vu[c]]
+            } else { continue; };
+            let mean_u = (uvs[0][0] + uvs[1][0] + uvs[2][0]) * (1.0 / 3.0);
+            let mean_v = (uvs[0][1] + uvs[1][1] + uvs[2][1]) * (1.0 / 3.0);
+            let (udim, _, _) = UdimTextureSet::uv_to_udim(mean_u, mean_v);
+            let Some(tile) = canvas.tiles.get(&udim) else { continue; };
+            let Some(cov) = coverage.get_mut(&udim) else { continue; };
+            let tile_u0 = ((udim - 1001) % 10) as f32;
+            let tile_v0 = ((udim - 1001) / 10) as f32;
+            let w = tile.width as f32;
+            let h = tile.height as f32;
+            let p0 = [(uvs[0][0] - tile_u0) * w, (uvs[0][1] - tile_v0) * h];
+            let p1 = [(uvs[1][0] - tile_u0) * w, (uvs[1][1] - tile_v0) * h];
+            let p2 = [(uvs[2][0] - tile_u0) * w, (uvs[2][1] - tile_v0) * h];
+            let denom = (p1[1] - p2[1]) * (p0[0] - p2[0]) + (p2[0] - p1[0]) * (p0[1] - p2[1]);
+            if denom.abs() < 1e-8 { continue; }
+            let inv_d = 1.0 / denom;
+            let x0 = (p0[0].min(p1[0]).min(p2[0]).floor() as i32).clamp(0, tile.width as i32 - 1) as u32;
+            let x1 = (p0[0].max(p1[0]).max(p2[0]).ceil() as i32).clamp(0, tile.width as i32 - 1) as u32;
+            let y0 = (p0[1].min(p1[1]).min(p2[1]).floor() as i32).clamp(0, tile.height as i32 - 1) as u32;
+            let y1 = (p0[1].max(p1[1]).max(p2[1]).ceil() as i32).clamp(0, tile.height as i32 - 1) as u32;
+            let tw = tile.width as usize;
+            for py in y0..=y1 {
+                let fy = py as f32 + 0.5;
+                for px in x0..=x1 {
+                    let fx = px as f32 + 0.5;
+                    let l0 = ((p1[1] - p2[1]) * (fx - p2[0]) + (p2[0] - p1[0]) * (fy - p2[1])) * inv_d;
+                    let l1 = ((p2[1] - p0[1]) * (fx - p2[0]) + (p0[0] - p2[0]) * (fy - p2[1])) * inv_d;
+                    let l2 = 1.0 - l0 - l1;
+                    if l0 >= -1e-4 && l1 >= -1e-4 && l2 >= -1e-4 {
+                        cov[py as usize * tw + px as usize] = 1;
+                    }
                 }
             }
         }
     }
 
-    // Parallel morphological dilation passes per tile.
+    // Frontier-queue morphological dilation: only touches the thin seam boundary ring (~1% of pixels)
+    // and avoids cloning the 16 MB RGBA buffer on every pass!
     for (&udim, tile) in canvas.tiles.iter_mut() {
         let Some(cov) = coverage.get_mut(&udim) else { continue; };
         let tw = tile.width as usize;
         let th = tile.height as usize;
-        for _ in 0..margin_px {
-            let prev_px = tile.pixels.clone();
-            let prev_cov = cov.clone();
-            let dst_px_p = tile.pixels.as_mut_ptr() as usize;
-            let dst_cov_p = cov.as_mut_ptr() as usize;
-            let src_px_ref = &prev_px;
-            let src_cov_ref = &prev_cov;
-            parallel_for(th, 16, |y_beg, y_end| unsafe {
-                let dpx = dst_px_p as *mut [f32; 4];
-                let dcov = dst_cov_p as *mut u8;
-                for y in y_beg..y_end {
-                    for x in 0..tw {
-                        let idx = y * tw + x;
-                        if src_cov_ref[idx] != 0 {
-                            continue;
-                        }
-                        let (mut sr, mut sg, mut sb, mut sa, mut cnt) = (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0u32);
-                        for oy in -1i32..=1 {
-                            let ny = y as i32 + oy;
-                            if ny < 0 || ny >= th as i32 { continue; }
-                            for ox in -1i32..=1 {
-                                let nx = x as i32 + ox;
-                                if nx < 0 || nx >= tw as i32 { continue; }
-                                let ni = ny as usize * tw + nx as usize;
-                                if src_cov_ref[ni] != 0 {
-                                    let c = src_px_ref[ni];
-                                    sr += c[0]; sg += c[1]; sb += c[2]; sa += c[3];
-                                    cnt += 1;
-                                }
+
+        // Collect initial uncovered pixels adjacent to covered pixels (16-core parallel row scan).
+        let mut row_frontiers: Vec<Vec<u32>> = vec![Vec::new(); th];
+        let rf_p = row_frontiers.as_mut_ptr() as usize;
+        let cov_ref = cov.as_slice();
+        parallel_for(th, 32, |y_beg, y_end| unsafe {
+            let rf = rf_p as *mut Vec<u32>;
+            for y in y_beg..y_end {
+                let mut local = Vec::new();
+                let y_lo = y.saturating_sub(1);
+                let y_hi = (y + 1).min(th - 1);
+                let row = y * tw;
+                for x in 0..tw {
+                    if cov_ref[row + x] != 0 { continue; }
+                    let x_lo = x.saturating_sub(1);
+                    let x_hi = (x + 1).min(tw - 1);
+                    let mut adj = false;
+                    'outer: for ny in y_lo..=y_hi {
+                        let nrow = ny * tw;
+                        for nx in x_lo..=x_hi {
+                            if cov_ref[nrow + nx] != 0 {
+                                adj = true;
+                                break 'outer;
                             }
                         }
-                        if cnt > 0 {
-                            let inv = 1.0 / cnt as f32;
-                            *dpx.add(idx) = [sr * inv, sg * inv, sb * inv, sa * inv];
-                            *dcov.add(idx) = 1;
+                    }
+                    if adj {
+                        local.push((row + x) as u32);
+                    }
+                }
+                if !local.is_empty() {
+                    *rf.add(y) = local;
+                }
+            }
+        });
+
+        let mut frontier: Vec<u32> = Vec::with_capacity(row_frontiers.iter().map(|v| v.len()).sum());
+        for mut rf in row_frontiers {
+            frontier.append(&mut rf);
+        }
+        // Mark queued pixels as 2 so they aren't enqueued twice.
+        for &idx in &frontier {
+            cov[idx as usize] = 2;
+        }
+
+        let mut out_colors: Vec<[f32; 4]> = Vec::new();
+        let mut next_frontier: Vec<u32> = Vec::new();
+        for _ in 0..margin_px {
+            if frontier.is_empty() { break; }
+            out_colors.resize(frontier.len(), [0.0; 4]);
+            let f_ref = &frontier;
+            let px_ref = &tile.pixels;
+            let cov_r = &*cov;
+            let oc_p = out_colors.as_mut_ptr() as usize;
+            parallel_for(f_ref.len(), 512, |s, e| unsafe {
+                let oc = oc_p as *mut [f32; 4];
+                for i in s..e {
+                    let idx = f_ref[i] as usize;
+                    let y = idx / tw;
+                    let x = idx % tw;
+                    let y_lo = y.saturating_sub(1);
+                    let y_hi = (y + 1).min(th - 1);
+                    let x_lo = x.saturating_sub(1);
+                    let x_hi = (x + 1).min(tw - 1);
+                    let (mut sr, mut sg, mut sb, mut sa, mut cnt) = (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0u32);
+                    for ny in y_lo..=y_hi {
+                        let nrow = ny * tw;
+                        for nx in x_lo..=x_hi {
+                            if cov_r[nrow + nx] == 1 {
+                                let c = px_ref[nrow + nx];
+                                sr += c[0]; sg += c[1]; sb += c[2]; sa += c[3];
+                                cnt += 1;
+                            }
                         }
+                    }
+                    if cnt > 0 {
+                        let inv = 1.0 / cnt as f32;
+                        *oc.add(i) = [sr * inv, sg * inv, sb * inv, sa * inv];
                     }
                 }
             });
+
+            next_frontier.clear();
+            for (i, &idx_u32) in frontier.iter().enumerate() {
+                let idx = idx_u32 as usize;
+                tile.pixels[idx] = out_colors[i];
+                cov[idx] = 1;
+            }
+            for &idx_u32 in &frontier {
+                let idx = idx_u32 as usize;
+                let y = idx / tw;
+                let x = idx % tw;
+                let y_lo = y.saturating_sub(1);
+                let y_hi = (y + 1).min(th - 1);
+                let x_lo = x.saturating_sub(1);
+                let x_hi = (x + 1).min(tw - 1);
+                for ny in y_lo..=y_hi {
+                    let nrow = ny * tw;
+                    for nx in x_lo..=x_hi {
+                        let ni = nrow + nx;
+                        if cov[ni] == 0 {
+                            cov[ni] = 2;
+                            next_frontier.push(ni as u32);
+                        }
+                    }
+                }
+            }
+            std::mem::swap(&mut frontier, &mut next_frontier);
         }
         tile.mark_dirty_rect(0, 0, tile.width, tile.height);
     }

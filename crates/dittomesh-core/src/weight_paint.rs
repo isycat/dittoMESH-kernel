@@ -591,7 +591,7 @@ pub fn weight_levels(attrs: &mut AttributeStore, group: u16, offset: f32, gain: 
     cnt
 }
 
-/// Blender **Weights -> Smooth** (iterative Laplacian neighbor weight smoothing with `expand` bias).
+/// Blender **Weights -> Smooth** (parallel iterative Laplacian neighbor weight smoothing with `expand` bias).
 pub fn weight_smooth(
     geom: &mut GeometryStore,
     attrs: &mut AttributeStore,
@@ -604,49 +604,117 @@ pub fn weight_smooth(
     if vc == 0 { return 0; }
     geom.ensure_adjacency();
     ensure_skin_cols(attrs, vc);
-    let mut bones = match attrs.columns.get(&(AttrDomain::Vertex, semantic::SKIN_INDICES4.to_string())) {
-        Some(AttrColumn::U16x4(v)) => v.clone(),
-        _ => return 0,
-    };
-    let mut weights = match attrs.columns.get(&(AttrDomain::Vertex, semantic::SKIN_WEIGHTS4.to_string())) {
-        Some(AttrColumn::Vec4(v)) => v.clone(),
-        _ => return 0,
-    };
-    let locked = HashSet::new();
+
     let f = factor.clamp(0.0, 1.0);
-    let mut cur: Vec<f32> = (0..vc).map(|v| get_vertex_group_weight(&bones, &weights, v, group)).collect();
-    for _ in 0..iterations.max(1) {
-        let prev = cur.clone();
-        for v in 0..vc {
-            let nbrs = geom.adjacency.neighbors_of(v as u32);
-            if nbrs.is_empty() { continue; }
-            let mut avg = 0.0f32;
-            let mut max_nb = 0.0f32;
-            let mut min_nb = 1.0f32;
-            for &nb in nbrs {
-                let w = prev[nb as usize];
-                avg += w;
-                max_nb = max_nb.max(w);
-                min_nb = min_nb.min(w);
+    let mut cur = vec![0.0f32; vc];
+    let mut next = vec![0.0f32; vc];
+
+    {
+        let Some(AttrColumn::U16x4(bones)) = attrs.columns.get(&(AttrDomain::Vertex, semantic::SKIN_INDICES4.to_string())) else { return 0; };
+        let Some(AttrColumn::Vec4(weights)) = attrs.columns.get(&(AttrDomain::Vertex, semantic::SKIN_WEIGHTS4.to_string())) else { return 0; };
+        let cur_p = cur.as_mut_ptr() as usize;
+        parallel_for(vc, 4096, |s, e| unsafe {
+            let dst = cur_p as *mut f32;
+            for v in s..e {
+                let b = bones[v];
+                let w = weights[v];
+                let mut val = 0.0f32;
+                for k in 0..4 {
+                    if b[k] == group {
+                        val = w[k];
+                        break;
+                    }
+                }
+                *dst.add(v) = val;
             }
-            avg /= nbrs.len() as f32;
-            let target = if expand > 0.0 {
-                avg + (max_nb - avg) * expand.clamp(0.0, 1.0)
-            } else if expand < 0.0 {
-                avg + (min_nb - avg) * (-expand).clamp(0.0, 1.0)
-            } else {
-                avg
-            };
-            cur[v] = (prev[v] + (target - prev[v]) * f).clamp(0.0, 1.0);
-        }
+        });
     }
-    for v in 0..vc {
-        if cur[v] > 1e-6 || get_vertex_group_weight(&bones, &weights, v, group) > 0.0 {
-            set_vertex_group_weight_auto_norm(&mut bones, &mut weights, v, group, cur[v], false, &locked);
-        }
+
+    let adj = &geom.adjacency;
+    for _ in 0..iterations.max(1) {
+        let src = &cur;
+        let dst_p = next.as_mut_ptr() as usize;
+        parallel_for(vc, 2048, |s, e| unsafe {
+            let dst = dst_p as *mut f32;
+            for v in s..e {
+                let nbrs = adj.neighbors_of(v as u32);
+                let n = nbrs.len();
+                if n == 0 {
+                    *dst.add(v) = src[v];
+                    continue;
+                }
+                let mut avg = 0.0f32;
+                if expand == 0.0 {
+                    for &nb in nbrs {
+                        avg += src[nb as usize];
+                    }
+                    avg /= n as f32;
+                    *dst.add(v) = (src[v] + (avg - src[v]) * f).clamp(0.0, 1.0);
+                } else {
+                    let mut max_nb = 0.0f32;
+                    let mut min_nb = 1.0f32;
+                    for &nb in nbrs {
+                        let w = src[nb as usize];
+                        avg += w;
+                        max_nb = max_nb.max(w);
+                        min_nb = min_nb.min(w);
+                    }
+                    avg /= n as f32;
+                    let target = if expand > 0.0 {
+                        avg + (max_nb - avg) * expand.clamp(0.0, 1.0)
+                    } else {
+                        avg + (min_nb - avg) * (-expand).clamp(0.0, 1.0)
+                    };
+                    *dst.add(v) = (src[v] + (target - src[v]) * f).clamp(0.0, 1.0);
+                }
+            }
+        });
+        std::mem::swap(&mut cur, &mut next);
     }
-    attrs.columns.insert((AttrDomain::Vertex, semantic::SKIN_INDICES4.to_string()), AttrColumn::U16x4(bones));
-    attrs.columns.insert((AttrDomain::Vertex, semantic::SKIN_WEIGHTS4.to_string()), AttrColumn::Vec4(weights));
+
+    // In-place parallel writeback to SKIN_INDICES4 / SKIN_WEIGHTS4 (zero clones, zero HashSet!).
+    let b_key = (AttrDomain::Vertex, semantic::SKIN_INDICES4.to_string());
+    let w_key = (AttrDomain::Vertex, semantic::SKIN_WEIGHTS4.to_string());
+    let Some(mut b_col) = attrs.columns.remove(&b_key) else { return 0; };
+    let Some(mut w_col) = attrs.columns.remove(&w_key) else {
+        attrs.columns.insert(b_key, b_col);
+        return 0;
+    };
+    if let (AttrColumn::U16x4(bones), AttrColumn::Vec4(weights)) = (&mut b_col, &mut w_col) {
+        let bp = bones.as_mut_ptr() as usize;
+        let wp = weights.as_mut_ptr() as usize;
+        let src = &cur;
+        parallel_for(vc, 4096, |s, e| unsafe {
+            let b_ptr = bp as *mut [u16; 4];
+            let w_ptr = wp as *mut [f32; 4];
+            for v in s..e {
+                let val = src[v];
+                let b = &mut *b_ptr.add(v);
+                let w = &mut *w_ptr.add(v);
+                let mut slot = None;
+                let mut min_slot = 0usize;
+                let mut min_w = w[0];
+                for k in 0..4 {
+                    if b[k] == group {
+                        slot = Some(k);
+                        break;
+                    }
+                    if w[k] < min_w {
+                        min_w = w[k];
+                        min_slot = k;
+                    }
+                }
+                if let Some(k) = slot {
+                    w[k] = val;
+                } else if val > 1e-6 && val >= min_w {
+                    b[min_slot] = group;
+                    w[min_slot] = val;
+                }
+            }
+        });
+    }
+    attrs.columns.insert(b_key, b_col);
+    attrs.columns.insert(w_key, w_col);
     vc as u32
 }
 

@@ -252,78 +252,299 @@ pub fn uv_smart_project(
     }
     let cos_lim = angle_limit_rad.cos();
 
-    // Precompute triangle normals + adjacency.
-    let mut tri_n = Vec::with_capacity(tc);
-    let mut edge_tris: HashMap<(u32, u32), Vec<u32>> = HashMap::with_capacity(tc * 2);
+    // 1. Precompute triangle normals + areas and build a flat O(V + T) vertex-bucketed edge CSR
+    // (zero HashMaps, zero per-edge Vec heap allocations!).
+    let mut tri_n = vec![[0.0f32; 3]; tc];
+    let mut tri_area = vec![0.0f32; tc];
+    let mut deg = vec![0u32; vc + 1];
     for t in 0..tc {
         let tb = t * 3;
         let a = geom.tri_indices[tb];
         let b = geom.tri_indices[tb + 1];
         let c = geom.tri_indices[tb + 2];
-        tri_n.push(tri_normal_3d(geom, a as usize, b as usize, c as usize));
+        let (au, bu, cu) = (a as usize, b as usize, c as usize);
+        let e1x = geom.px[bu] - geom.px[au];
+        let e1y = geom.py[bu] - geom.py[au];
+        let e1z = geom.pz[bu] - geom.pz[au];
+        let e2x = geom.px[cu] - geom.px[au];
+        let e2y = geom.py[cu] - geom.py[au];
+        let e2z = geom.pz[cu] - geom.pz[au];
+        let cx = e1y * e2z - e1z * e2y;
+        let cy = e1z * e2x - e1x * e2z;
+        let cz = e1x * e2y - e1y * e2x;
+        let len = (cx * cx + cy * cy + cz * cz).sqrt();
+        tri_area[t] = 0.5 * len;
+        tri_n[t] = if len > 1e-12 { [cx / len, cy / len, cz / len] } else { [0.0, 1.0, 0.0] };
+        deg[a.min(b) as usize + 1] += 1;
+        deg[b.min(c) as usize + 1] += 1;
+        deg[c.min(a) as usize + 1] += 1;
+    }
+    for v in 1..=vc {
+        deg[v] += deg[v - 1];
+    }
+    let mut csr_other = vec![0u32; tc * 3];
+    let mut csr_tri = vec![0u32; tc * 3];
+    let mut cursor = deg[..vc].to_vec();
+    for t in 0..tc {
+        let tb = t * 3;
+        let a = geom.tri_indices[tb];
+        let b = geom.tri_indices[tb + 1];
+        let c = geom.tri_indices[tb + 2];
         for (u, v) in [(a, b), (b, c), (c, a)] {
-            edge_tris.entry(if u < v { (u, v) } else { (v, u) }).or_default().push(t as u32);
+            let (lo, hi) = if u < v { (u as usize, v) } else { (v as usize, u) };
+            let pos = cursor[lo] as usize;
+            cursor[lo] += 1;
+            csr_other[pos] = hi;
+            csr_tri[pos] = t as u32;
         }
     }
 
     let mut visited = vec![false; tc];
-    let mut islands = Vec::new();
-    let mut uvs = vec![[0.0f32; 2]; vc];
-    let mut island_ids = vec![0u32; vc];
+    let mut islands: Vec<UvIsland> = Vec::new();
+    let mut tri_island = vec![u32::MAX; tc];
+    let mut island_n: Vec<[f32; 3]> = Vec::new();
+    let mut q = Vec::with_capacity(256);
 
     for start in 0..tc {
         if visited[start] {
             continue;
         }
+        let id = islands.len() as u32;
         let seed_n = tri_n[start];
-        let (u_ax, v_ax) = tangent_basis(seed_n);
         let mut tris = Vec::new();
-        let mut vset = HashSet::new();
         let mut area_3d = 0.0f32;
-        let mut q = VecDeque::new();
+        let (mut snx, mut sny, mut snz) = (0.0f32, 0.0f32, 0.0f32);
         visited[start] = true;
-        q.push_back(start as u32);
+        q.clear();
+        q.push(start as u32);
+        let mut q_head = 0usize;
 
-        while let Some(ti) = q.pop_front() {
+        while q_head < q.len() {
+            let ti = q[q_head];
+            q_head += 1;
+            let tu = ti as usize;
             tris.push(ti);
-            let tb = ti as usize * 3;
+            tri_island[tu] = id;
+            let ar = tri_area[tu];
+            area_3d += ar;
+            snx += tri_n[tu][0] * ar;
+            sny += tri_n[tu][1] * ar;
+            snz += tri_n[tu][2] * ar;
+            let tb = tu * 3;
             let a = geom.tri_indices[tb];
             let b = geom.tri_indices[tb + 1];
             let c = geom.tri_indices[tb + 2];
-            area_3d += tri_area_3d(geom, a as usize, b as usize, c as usize);
-            for v in [a, b, c] {
-                if vset.insert(v) {
-                    let vu = v as usize;
-                    uvs[vu] = [
-                        geom.px[vu] * u_ax[0] + geom.py[vu] * u_ax[1] + geom.pz[vu] * u_ax[2],
-                        geom.px[vu] * v_ax[0] + geom.py[vu] * v_ax[1] + geom.pz[vu] * v_ax[2],
-                    ];
-                }
-            }
             for (u, v) in [(a, b), (b, c), (c, a)] {
-                let key = if u < v { (u, v) } else { (v, u) };
-                if let Some(nbs) = edge_tris.get(&key) {
-                    for &nt in nbs {
+                let (lo, hi) = if u < v { (u as usize, v) } else { (v as usize, u) };
+                let s = deg[lo] as usize;
+                let e = deg[lo + 1] as usize;
+                for idx in s..e {
+                    if csr_other[idx] == hi {
+                        let nt = csr_tri[idx];
                         if !visited[nt as usize] && dot3(tri_n[nt as usize], seed_n) >= cos_lim {
                             visited[nt as usize] = true;
-                            q.push_back(nt);
+                            q.push(nt);
                         }
                     }
                 }
             }
         }
-        let id = islands.len() as u32;
-        let verts: Vec<u32> = vset.into_iter().collect();
-        for &v in &verts {
-            island_ids[v as usize] = id;
-        }
-        islands.push(UvIsland { id, tris, verts, area_3d });
+        let nl = (snx * snx + sny * sny + snz * snz).sqrt().max(1e-12);
+        island_n.push([snx / nl, sny / nl, snz / nl]);
+        islands.push(UvIsland { id, tris, verts: Vec::new(), area_3d });
     }
 
-    attrs.columns.insert((AttrDomain::Vertex, semantic::UV0.to_string()), AttrColumn::Vec2(uvs));
+    // Absorb tiny outlier fragments (<= 8 tris) into their best-aligned neighboring island
+    // (only when the mesh has many triangles, preserving exact cube/low-poly 6-face behavior!).
+    if tc >= 200 && islands.len() > 8 {
+        for idx in 0..islands.len() {
+            if islands[idx].tris.is_empty() || islands[idx].tris.len() > 8 {
+                continue;
+            }
+            let my_n = island_n[idx];
+            let mut best_nb = None;
+            let mut best_dot = 0.15f32;
+            for &ti in &islands[idx].tris {
+                let tb = ti as usize * 3;
+                let a = geom.tri_indices[tb];
+                let b = geom.tri_indices[tb + 1];
+                let c = geom.tri_indices[tb + 2];
+                for (u, v) in [(a, b), (b, c), (c, a)] {
+                    let (lo, hi) = if u < v { (u as usize, v) } else { (v as usize, u) };
+                    for ci in (deg[lo] as usize)..(deg[lo + 1] as usize) {
+                        if csr_other[ci] == hi {
+                            let ni = tri_island[csr_tri[ci] as usize] as usize;
+                            if ni != idx && islands[ni].tris.len() > islands[idx].tris.len() {
+                                let d = dot3(my_n, island_n[ni]);
+                                if d > best_dot {
+                                    best_dot = d;
+                                    best_nb = Some(ni);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(target) = best_nb {
+                let moved = std::mem::take(&mut islands[idx].tris);
+                let moved_area = islands[idx].area_3d;
+                islands[idx].area_3d = 0.0;
+                for &ti in &moved {
+                    tri_island[ti as usize] = target as u32;
+                }
+                islands[target].tris.extend(moved);
+                islands[target].area_3d += moved_area;
+            }
+        }
+        islands.retain(|isl| !isl.tris.is_empty());
+    }
+
+    // Project each island cleanly onto its own average-normal tangent plane in TRUE CORNER-DOMAIN UVs
+    // so seam vertices NEVER overwrite neighboring islands!
+    let mut corner_uvs = vec![[0.0f32; 2]; tc * 3];
+    let mut v_stamp = vec![0u32; vc];
+    let mut island_ids = vec![0u32; vc];
+    for (new_id, isl) in islands.iter_mut().enumerate() {
+        isl.id = new_id as u32;
+        let stamp_id = new_id as u32 + 1;
+        let (mut nx, mut ny, mut nz) = (0.0f32, 0.0f32, 0.0f32);
+        for &ti in &isl.tris {
+            let tu = ti as usize;
+            let ar = tri_area[tu];
+            nx += tri_n[tu][0] * ar;
+            ny += tri_n[tu][1] * ar;
+            nz += tri_n[tu][2] * ar;
+        }
+        let nl = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-12);
+        let (u_ax, v_ax) = tangent_basis([nx / nl, ny / nl, nz / nl]);
+        for &ti in &isl.tris {
+            let tb = ti as usize * 3;
+            for k in 0..3 {
+                let v = geom.tri_indices[tb + k];
+                let vu = v as usize;
+                corner_uvs[tb + k] = [
+                    geom.px[vu] * u_ax[0] + geom.py[vu] * u_ax[1] + geom.pz[vu] * u_ax[2],
+                    geom.px[vu] * v_ax[0] + geom.py[vu] * v_ax[1] + geom.pz[vu] * v_ax[2],
+                ];
+                if v_stamp[vu] != stamp_id {
+                    v_stamp[vu] = stamp_id;
+                    isl.verts.push(v);
+                    island_ids[vu] = isl.id;
+                }
+            }
+        }
+    }
+
+    uv_pack_corner_islands(geom, &islands, &mut corner_uvs, margin, [0.0, 0.0], [1.0, 1.0], true);
+    crate::uv_ext::store_corner_uvs(geom, attrs, dirty, corner_uvs);
     attrs.columns.insert((AttrDomain::Vertex, semantic::UV_ISLAND.to_string()), AttrColumn::U32(island_ids));
-    uv_pack_islands_to_region(geom, &islands, attrs, dirty, margin, [0.0, 0.0], [1.0, 1.0], true);
     islands.len() as u32
+}
+
+/// Packs multi-island **Corner-Domain** UVs cleanly into `[region_min, region_max]` without
+/// cross-island seam overwrites (with optional texel-density equalization & margin).
+pub fn uv_pack_corner_islands(
+    geom: &GeometryStore,
+    islands: &[UvIsland],
+    corner_uvs: &mut [[f32; 2]],
+    margin: f32,
+    region_min: [f32; 2],
+    region_max: [f32; 2],
+    equalize_texel_density: bool,
+) -> bool {
+    if islands.is_empty() || corner_uvs.len() != geom.tri_count() * 3 {
+        return false;
+    }
+    struct BoxInfo {
+        idx: usize,
+        min_u: f32,
+        min_v: f32,
+        w: f32,
+        h: f32,
+        td_scale: f32,
+    }
+    let mut boxes = Vec::with_capacity(islands.len());
+    for (idx, isl) in islands.iter().enumerate() {
+        if isl.tris.is_empty() {
+            continue;
+        }
+        let (mut min_u, mut min_v) = (f32::INFINITY, f32::INFINITY);
+        let (mut max_u, mut max_v) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+        let mut area_uv = 0.0f32;
+        for &ti in &isl.tris {
+            let tb = ti as usize * 3;
+            let a = corner_uvs[tb];
+            let b = corner_uvs[tb + 1];
+            let c = corner_uvs[tb + 2];
+            for p in [a, b, c] {
+                min_u = min_u.min(p[0]);
+                min_v = min_v.min(p[1]);
+                max_u = max_u.max(p[0]);
+                max_v = max_v.max(p[1]);
+            }
+            area_uv += 0.5 * ((b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1])).abs();
+        }
+        let td_scale = if equalize_texel_density && area_uv > 1e-10 && isl.area_3d > 1e-10 {
+            (isl.area_3d / area_uv).sqrt()
+        } else {
+            1.0
+        };
+        let w = ((max_u - min_u) * td_scale).max(1e-4);
+        let h = ((max_v - min_v) * td_scale).max(1e-4);
+        boxes.push(BoxInfo { idx, min_u, min_v, w, h, td_scale });
+    }
+    if boxes.is_empty() {
+        return false;
+    }
+    boxes.sort_by(|a, b| b.h.partial_cmp(&a.h).unwrap_or(std::cmp::Ordering::Equal));
+    let total_area: f32 = boxes.iter().map(|b| (b.w + margin) * (b.h + margin)).sum();
+    let target_w = total_area.sqrt().max(boxes.iter().map(|b| b.w).fold(0.0f32, f32::max)) * 1.1;
+
+    let mut placed: Vec<(usize, f32, f32)> = Vec::with_capacity(boxes.len());
+    let mut cur_x = 0.0f32;
+    let mut cur_y = 0.0f32;
+    let mut row_h = 0.0f32;
+    let mut pack_w = 0.0f32;
+    let mut pack_h = 0.0f32;
+    let m = margin.max(0.0);
+
+    for b in &boxes {
+        if cur_x > 0.0 && cur_x + b.w > target_w {
+            cur_x = 0.0;
+            cur_y += row_h + m;
+            row_h = 0.0;
+        }
+        placed.push((b.idx, cur_x, cur_y));
+        cur_x += b.w + m;
+        row_h = row_h.max(b.h);
+        pack_w = pack_w.max(cur_x);
+        pack_h = pack_h.max(cur_y + row_h);
+    }
+
+    let reg_w = (region_max[0] - region_min[0]).max(1e-5);
+    let reg_h = (region_max[1] - region_min[1]).max(1e-5);
+    let pad = (m * 0.5).min(0.05);
+    let usable_w = (reg_w - 2.0 * pad).max(1e-5);
+    let usable_h = (reg_h - 2.0 * pad).max(1e-5);
+    let norm_scale = (usable_w / pack_w.max(1e-5)).min(usable_h / pack_h.max(1e-5));
+
+    for (bi, &(_, px, py)) in placed.iter().enumerate() {
+        let b = &boxes[bi];
+        let isl = &islands[b.idx];
+        for &ti in &isl.tris {
+            let tb = ti as usize * 3;
+            for k in 0..3 {
+                let uv = corner_uvs[tb + k];
+                let lu = (uv[0] - b.min_u) * b.td_scale;
+                let lv = (uv[1] - b.min_v) * b.td_scale;
+                corner_uvs[tb + k] = [
+                    region_min[0] + pad + (px + lu) * norm_scale,
+                    region_min[1] + pad + (py + lv) * norm_scale,
+                ];
+            }
+        }
+    }
+    true
 }
 
 /// **Box / Triplanar UV Projection**.
@@ -563,17 +784,6 @@ fn tri_area_3d(g: &GeometryStore, a: usize, b: usize, c: usize) -> f32 {
     let cy = e1[2] * e2[0] - e1[0] * e2[2];
     let cz = e1[0] * e2[1] - e1[1] * e2[0];
     0.5 * (cx * cx + cy * cy + cz * cz).sqrt()
-}
-
-#[inline]
-fn tri_normal_3d(g: &GeometryStore, a: usize, b: usize, c: usize) -> [f32; 3] {
-    let e1 = [g.px[b] - g.px[a], g.py[b] - g.py[a], g.pz[b] - g.pz[a]];
-    let e2 = [g.px[c] - g.px[a], g.py[c] - g.py[a], g.pz[c] - g.pz[a]];
-    let cx = e1[1] * e2[2] - e1[2] * e2[1];
-    let cy = e1[2] * e2[0] - e1[0] * e2[2];
-    let cz = e1[0] * e2[1] - e1[1] * e2[0];
-    let l = (cx * cx + cy * cy + cz * cz).sqrt().max(1e-12);
-    [cx / l, cy / l, cz / l]
 }
 
 #[inline]

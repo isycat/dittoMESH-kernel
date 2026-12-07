@@ -1672,6 +1672,366 @@ pub unsafe extern "C" fn dm_uv_relax(scene: *mut DmScene, mesh_id: u64, iteratio
     mesh.uv_relax_minimize_stretch(iterations)
 }
 
+pub struct DmTextureSet {
+    pub inner: dittomesh_core::UdimTextureSet,
+}
+
+#[inline]
+fn paint_blend_from_u32(v: u32) -> dittomesh_core::PaintBlendMode {
+    use dittomesh_core::PaintBlendMode::*;
+    match v {
+        1 => Add, 2 => Subtract, 3 => Multiply, 4 => Screen, 5 => Overlay,
+        6 => Darken, 7 => Lighten, 8 => ColorDodge, 9 => ColorBurn,
+        10 => EraseAlpha, 11 => AddAlpha, _ => Mix,
+    }
+}
+
+#[inline]
+fn paint_brush_from_u32(v: u32) -> dittomesh_core::PaintBrushKind {
+    use dittomesh_core::PaintBrushKind::*;
+    match v {
+        1 => Blur, 2 => Smear, 3 => Average, 4 => Sharpen, 5 => Clone, 6 => Fill, 7 => Mask, _ => Draw,
+    }
+}
+
+#[inline]
+fn weight_blend_from_u32(v: u32) -> dittomesh_core::WeightBlendMode {
+    use dittomesh_core::WeightBlendMode::*;
+    match v {
+        1 => Add, 2 => Subtract, 3 => Multiply, 4 => Lighten, 5 => Darken, _ => Mix,
+    }
+}
+
+#[inline]
+fn weight_brush_from_u32(v: u32) -> dittomesh_core::WeightBrushKind {
+    use dittomesh_core::WeightBrushKind::*;
+    match v {
+        1 => Blur, 2 => Average, 3 => Smear, _ => Draw,
+    }
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn dm_sculpt_transform(
+    scene: *mut DmScene, mesh_id: u64,
+    px: f32, py: f32, pz: f32,
+    tx: f32, ty: f32, tz: f32,
+    ax: f32, ay: f32, az: f32, angle_rad: f32,
+    sx: f32, sy: f32, sz: f32,
+) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.sculpt_transform([px, py, pz], [tx, ty, tz], [ax, ay, az], angle_rad, [sx, sy, sz])
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_sculpt_dyntopo_flood_fill(
+    scene: *mut DmScene, mesh_id: u64, target_edge_length: f32, max_passes: u32,
+) -> EditResult {
+    if scene.is_null() { return EditResult::default(); }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return EditResult::default(); };
+    mesh.dyntopo_detail_flood_fill(target_edge_length, max_passes)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_edit_offset_edge_loop_slide(scene: *mut DmScene, mesh_id: u64, factor: f32) -> EditResult {
+    if scene.is_null() { return EditResult::default(); }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return EditResult::default(); };
+    mesh.offset_edge_loop_slide(factor)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_edit_smooth_vertices(scene: *mut DmScene, mesh_id: u64, factor: f32, iterations: u32) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.edit_smooth_vertices(factor, iterations, [true, true, true])
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_edit_laplacian_smooth(scene: *mut DmScene, mesh_id: u64, lambda: f32, iterations: u32, preserve_volume: u32) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.edit_laplacian_smooth(lambda, iterations, preserve_volume != 0)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_edit_wireframe_faces(scene: *mut DmScene, mesh_id: u64, thickness: f32, depth: f32) -> EditResult {
+    if scene.is_null() { return EditResult::default(); }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return EditResult::default(); };
+    mesh.edit_wireframe_faces(thickness, depth)
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn dm_edit_custom_normals(
+    scene: *mut DmScene, mesh_id: u64, op: u32,
+    tx: f32, ty: f32, tz: f32, ax: f32, ay: f32, az: f32, angle_rad: f32,
+) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    use dittomesh_core::CustomNormalOp::*;
+    let cop = match op { 1 => AverageAreaWeighted, 2 => PointToTarget, 3 => Rotate, 4 => Reset, _ => SetFromFaces };
+    mesh.edit_custom_normals(cop, [tx, ty, tz], [ax, ay, az], angle_rad)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_uv_unwrap_slim(scene: *mut DmScene, mesh_id: u64, iterations: u32, margin: f32) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.uv_unwrap_slim(iterations, margin) as u32
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_uv_lightmap_pack(scene: *mut DmScene, mesh_id: u64, margin: f32) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.uv_lightmap_pack(margin) as u32
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_uv_follow_active_quads(scene: *mut DmScene, mesh_id: u64, active_face: u32) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.uv_follow_active_quads(active_face) as u32
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_uv_auto_seams(scene: *mut DmScene, mesh_id: u64, angle_deg: f32) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.uv_auto_seams(angle_deg)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_uv_seams_from_islands(scene: *mut DmScene, mesh_id: u64) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.uv_seams_from_islands()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_uv_pack_udim(scene: *mut DmScene, mesh_id: u64, tile_count: u32, margin: f32) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.uv_pack_udim(tile_count, margin) as u32
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_uv_average_islands_scale(scene: *mut DmScene, mesh_id: u64) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.uv_average_islands_scale() as u32
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn dm_uv_sculpt_dab(
+    scene: *mut DmScene, mesh_id: u64, brush: u32,
+    cu: f32, cv: f32, du: f32, dv: f32, radius: f32, strength: f32, falloff: u32, lock_borders: u32,
+) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    let b = match brush { 1 => dittomesh_core::UvSculptBrush::Relax, 2 => dittomesh_core::UvSculptBrush::Pinch, _ => dittomesh_core::UvSculptBrush::Grab };
+    mesh.uv_sculpt_dab(b, [cu, cv], [du, dv], radius, strength, falloff_from_u32(falloff), lock_borders != 0) as u32
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn dm_paint_vertex_dab(
+    scene: *mut DmScene, mesh_id: u64,
+    cx: f32, cy: f32, cz: f32, nx: f32, ny: f32, nz: f32,
+    brush_kind: u32, blend_mode: u32, falloff: u32,
+    r: f32, g: f32, b: f32, a: f32,
+    radius: f32, strength: f32, symmetry: u32,
+) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    let params = dittomesh_core::PaintBrushParams {
+        kind: paint_brush_from_u32(brush_kind),
+        blend: paint_blend_from_u32(blend_mode),
+        falloff: falloff_from_u32(falloff),
+        color: [r, g, b, a],
+        radius,
+        strength,
+        symmetry: SymmetryFlags(symmetry),
+        ..Default::default()
+    };
+    mesh.vertex_paint_dab([cx, cy, cz], [nx, ny, nz], [0.0; 3], params, None)
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn dm_paint_vertex_gradient(
+    scene: *mut DmScene, mesh_id: u64,
+    p0x: f32, p0y: f32, p0z: f32, p1x: f32, p1y: f32, p1z: f32,
+    r0: f32, g0: f32, b0: f32, a0: f32,
+    r1: f32, g1: f32, b1: f32, a1: f32,
+    gradient_kind: u32, strength: f32, blend_mode: u32,
+) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    let gk = if gradient_kind == 1 { dittomesh_core::GradientKind::Radial } else { dittomesh_core::GradientKind::Linear };
+    mesh.vertex_paint_gradient([p0x, p0y, p0z], [p1x, p1y, p1z], [r0, g0, b0, a0], [r1, g1, b1, a1], gk, strength, paint_blend_from_u32(blend_mode))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_paint_vertex_dirty_colors(
+    scene: *mut DmScene, mesh_id: u64,
+    blur_strength: f32, blur_iterations: u32, highlight_angle_rad: f32, dirt_angle_rad: f32, dirt_only: u32,
+) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.vertex_paint_dirty_colors(blur_strength, blur_iterations, highlight_angle_rad, dirt_angle_rad, dirt_only != 0)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_texture_set_create(width: u32, height: u32, r: f32, g: f32, b: f32, a: f32) -> *mut DmTextureSet {
+    Box::into_raw(Box::new(DmTextureSet {
+        inner: dittomesh_core::UdimTextureSet::new_single(width, height, [r, g, b, a]),
+    }))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_texture_set_destroy(tex: *mut DmTextureSet) {
+    if !tex.is_null() {
+        drop(unsafe { Box::from_raw(tex) });
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_texture_set_add_tile(
+    tex: *mut DmTextureSet, udim: u32, width: u32, height: u32, r: f32, g: f32, b: f32, a: f32,
+) -> i32 {
+    if tex.is_null() { return 0; }
+    unsafe { (*tex).inner.add_tile(udim, width, height, [r, g, b, a]); }
+    1
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn dm_paint_texture_3d_dab(
+    scene: *const DmScene, mesh_id: u64, tex: *mut DmTextureSet,
+    cx: f32, cy: f32, cz: f32, nx: f32, ny: f32, nz: f32,
+    brush_kind: u32, blend_mode: u32, falloff: u32,
+    r: f32, g: f32, b: f32, a: f32,
+    radius: f32, strength: f32, symmetry: u32,
+) -> u32 {
+    if scene.is_null() || tex.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return 0; };
+    let params = dittomesh_core::PaintBrushParams {
+        kind: paint_brush_from_u32(brush_kind),
+        blend: paint_blend_from_u32(blend_mode),
+        falloff: falloff_from_u32(falloff),
+        color: [r, g, b, a],
+        radius,
+        strength,
+        symmetry: SymmetryFlags(symmetry),
+        ..Default::default()
+    };
+    mesh.texture_paint_3d_dab(unsafe { &mut (*tex).inner }, [cx, cy, cz], [nx, ny, nz], params, None)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_paint_texture_dilate_seams(
+    scene: *const DmScene, mesh_id: u64, tex: *mut DmTextureSet, margin_px: u32,
+) -> i32 {
+    if scene.is_null() || tex.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return 0; };
+    mesh.dilate_uv_seams(unsafe { &mut (*tex).inner }, margin_px);
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_paint_bake_vertex_to_texture(
+    scene: *const DmScene, mesh_id: u64, tex: *mut DmTextureSet, seam_bleed_px: u32,
+) -> u32 {
+    if scene.is_null() || tex.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return 0; };
+    mesh.bake_vertex_colors_to_texture(unsafe { &mut (*tex).inner }, seam_bleed_px)
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn dm_weight_paint_dab(
+    scene: *mut DmScene, mesh_id: u64,
+    cx: f32, cy: f32, cz: f32, nx: f32, ny: f32, nz: f32,
+    group: u16, mirror_group: i32,
+    brush_kind: u32, blend_mode: u32, falloff: u32,
+    target_weight: f32, radius: f32, strength: f32,
+    auto_normalize: u32, x_mirror: u32,
+) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    let params = dittomesh_core::WeightBrushParams {
+        kind: weight_brush_from_u32(brush_kind),
+        blend: weight_blend_from_u32(blend_mode),
+        falloff: falloff_from_u32(falloff),
+        group,
+        mirror_group: if mirror_group >= 0 { Some(mirror_group as u16) } else { None },
+        target_weight,
+        radius,
+        strength,
+        auto_normalize: auto_normalize != 0,
+        x_mirror: x_mirror != 0,
+        ..Default::default()
+    };
+    mesh.weight_paint_dab([cx, cy, cz], [nx, ny, nz], [0.0; 3], &params)
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn dm_weight_paint_gradient(
+    scene: *mut DmScene, mesh_id: u64, group: u16,
+    p0x: f32, p0y: f32, p0z: f32, p1x: f32, p1y: f32, p1z: f32,
+    w0: f32, w1: f32, gradient_kind: u32, strength: f32, blend_mode: u32, auto_normalize: u32,
+) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    let gk = if gradient_kind == 1 { dittomesh_core::GradientKind::Radial } else { dittomesh_core::GradientKind::Linear };
+    mesh.weight_paint_gradient(group, [p0x, p0y, p0z], [p1x, p1y, p1z], w0, w1, gk, strength, weight_blend_from_u32(blend_mode), auto_normalize != 0)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_weight_normalize_all(scene: *mut DmScene, mesh_id: u64, lock_active_group: i32) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.weight_normalize_all(if lock_active_group >= 0 { Some(lock_active_group as u16) } else { None })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_weight_mirror_group(
+    scene: *mut DmScene, mesh_id: u64, src_group: u16, dst_group: u16, auto_normalize: u32,
+) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.weight_mirror_group(src_group, dst_group, auto_normalize != 0)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_weight_smooth(
+    scene: *mut DmScene, mesh_id: u64, group: u16, factor: f32, iterations: u32, expand: f32,
+) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.weight_smooth(group, factor, iterations, expand)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_weight_limit_total(scene: *mut DmScene, mesh_id: u64, max_influences: u32) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.weight_limit_total(max_influences as usize)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_weight_transfer(scene: *mut DmScene, src_mesh_id: u64, dst_mesh_id: u64) -> u32 {
+    if scene.is_null() || src_mesh_id == dst_mesh_id { return 0; }
+    let inner = unsafe { &mut (*scene).inner };
+    let Some(src_clone) = inner.get(src_mesh_id).map(|m| (m.geom.clone(), m.attrs.clone())) else { return 0; };
+    let Some(dst) = inner.get_mut(dst_mesh_id) else { return 0; };
+    dittomesh_core::weight_paint::weight_transfer(&src_clone.0, &src_clone.1, &dst.geom, &mut dst.attrs)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1719,6 +2079,17 @@ mod tests {
             assert!(view.dirty_range_count >= 1);
             assert_eq!(dm_mesh_undo(scene, id), 1);
             assert_eq!(dm_mesh_redo(scene, id), 1);
+
+            // Verify Paint, 3D UDIM Texture Paint, Weight Paint & SLIM/UDIM UV over C ABI!
+            assert!(dm_uv_unwrap_slim(scene, id, 3, 0.02) >= 1);
+            assert!(dm_uv_pack_udim(scene, id, 2, 0.02) >= 1);
+            assert!(dm_paint_vertex_dab(scene, id, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0, 0, 0, 1.0, 0.2, 0.1, 1.0, 0.6, 1.0, 0) > 5);
+            let tex = dm_texture_set_create(64, 64, 0.0, 0.0, 0.0, 1.0);
+            assert!(dm_paint_texture_3d_dab(scene, id, tex, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0, 0, 0, 0.1, 0.9, 0.2, 1.0, 0.6, 1.0, 0) > 10);
+            assert_eq!(dm_paint_texture_dilate_seams(scene, id, tex, 2), 1);
+            dm_texture_set_destroy(tex);
+            assert!(dm_weight_paint_dab(scene, id, 0.3, 0.0, 0.0, 0.0, 1.0, 0.0, 0, 1, 0, 0, 0, 1.0, 0.6, 1.0, 1, 1) > 5);
+            assert!(dm_weight_normalize_all(scene, id, -1) > 0);
 
             dm_scene_destroy(scene);
         }

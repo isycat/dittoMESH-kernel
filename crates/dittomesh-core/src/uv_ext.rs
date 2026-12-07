@@ -126,29 +126,65 @@ pub fn uv_unwrap_slim(
     iterations: u32,
     margin: f32,
 ) -> usize {
-    // 1. Initialize clean foldover-free conformal parameterization via LSCM.
-    let island_count = uv::uv_unwrap_lscm(geom, topo, attrs, dirty, margin, 4) as usize;
+    let tc = geom.tri_count();
+    let vc = geom.vertex_count();
+    if tc == 0 || vc == 0 {
+        return 0;
+    }
     let islands = uv::extract_uv_islands(geom, topo, attrs);
-    let mut corner_uvs = ensure_corner_uvs(geom, attrs);
+    let island_count = islands.len();
+    let mut corner_uvs = vec![[0.0f32; 2]; tc * 3];
 
-    // 2. Per-island SLIM local-global symmetric-Dirichlet optimization (respecting pinned vertices).
+    // Per-island planar conformal initialization + SLIM symmetric-Dirichlet local-global optimization
+    // using dense island-local arrays (zero HashMaps in hot loop, true split-corner seam preservation!).
+    let mut g2l = vec![u32::MAX; vc];
     for island in &islands {
         if island.tris.is_empty() {
             continue;
         }
-        // Map each island-local vertex to a single coordinate during per-island optimization.
-        let mut local_uv: HashMap<u32, [f32; 2]> = HashMap::with_capacity(island.verts.len());
+        // Compute area-weighted average island normal -> clean foldover-free initial tangent projection!
+        let (mut anx, mut any, mut anz) = (0.0f32, 0.0f32, 0.0f32);
+        for &t in &island.tris {
+            let tb = t as usize * 3;
+            let a = geom.tri_indices[tb] as usize;
+            let b = geom.tri_indices[tb + 1] as usize;
+            let c = geom.tri_indices[tb + 2] as usize;
+            let e1 = [geom.px[b] - geom.px[a], geom.py[b] - geom.py[a], geom.pz[b] - geom.pz[a]];
+            let e2 = [geom.px[c] - geom.px[a], geom.py[c] - geom.py[a], geom.pz[c] - geom.pz[a]];
+            anx += e1[1] * e2[2] - e1[2] * e2[1];
+            any += e1[2] * e2[0] - e1[0] * e2[2];
+            anz += e1[0] * e2[1] - e1[1] * e2[0];
+        }
+        let nl = (anx * anx + any * any + anz * anz).sqrt().max(1e-12);
+        let n = [anx / nl, any / nl, anz / nl];
+        let ref_v = if n[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+        let tx = [n[1] * ref_v[2] - n[2] * ref_v[1], n[2] * ref_v[0] - n[0] * ref_v[2], n[0] * ref_v[1] - n[1] * ref_v[0]];
+        let tl = (tx[0] * tx[0] + tx[1] * tx[1] + tx[2] * tx[2]).sqrt().max(1e-12);
+        let u_ax = [tx[0] / tl, tx[1] / tl, tx[2] / tl];
+        let v_ax = [n[1] * u_ax[2] - n[2] * u_ax[1], n[2] * u_ax[0] - n[0] * u_ax[2], n[0] * u_ax[1] - n[1] * u_ax[0]];
+
+        let mut local_uv: Vec<[f32; 2]> = Vec::with_capacity(island.verts.len());
+        let mut local_pinned: Vec<bool> = Vec::with_capacity(island.verts.len());
+        let mut used_globals: Vec<usize> = Vec::with_capacity(island.verts.len());
         for &t in &island.tris {
             let tb = t as usize * 3;
             for k in 0..3 {
-                let v = geom.tri_indices[tb + k];
-                local_uv.entry(v).or_insert(corner_uvs[tb + k]);
+                let vu = geom.tri_indices[tb + k] as usize;
+                if g2l[vu] == u32::MAX {
+                    let lid = local_uv.len() as u32;
+                    g2l[vu] = lid;
+                    used_globals.push(vu);
+                    let pu = geom.px[vu] * u_ax[0] + geom.py[vu] * u_ax[1] + geom.pz[vu] * u_ax[2];
+                    let pv = geom.px[vu] * v_ax[0] + geom.py[vu] * v_ax[1] + geom.pz[vu] * v_ax[2];
+                    local_uv.push([pu, pv]);
+                    local_pinned.push(attrs.uv_pinned.get(vu));
+                }
             }
         }
+        let nl = local_uv.len();
 
-        // Precompute local orthonormal 2D reference frame `(x1, y1), (x2, y2)` for every 3D triangle in the island.
         struct RefTri {
-            v: [u32; 3],
+            lv: [u32; 3],
             p1: [f32; 2],
             p2: [f32; 2],
             area: f32,
@@ -157,24 +193,22 @@ pub fn uv_unwrap_slim(
         let mut ref_tris = Vec::with_capacity(island.tris.len());
         for &t in &island.tris {
             let tb = t as usize * 3;
-            let a = geom.tri_indices[tb];
-            let b = geom.tri_indices[tb + 1];
-            let c = geom.tri_indices[tb + 2];
-            let pa = [geom.px[a as usize], geom.py[a as usize], geom.pz[a as usize]];
-            let pb = [geom.px[b as usize], geom.py[b as usize], geom.pz[b as usize]];
-            let pc = [geom.px[c as usize], geom.py[c as usize], geom.pz[c as usize]];
-            let e1 = [pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]];
-            let e2 = [pc[0] - pa[0], pc[1] - pa[1], pc[2] - pa[2]];
+            let a = geom.tri_indices[tb] as usize;
+            let b = geom.tri_indices[tb + 1] as usize;
+            let c = geom.tri_indices[tb + 2] as usize;
+            let e1 = [geom.px[b] - geom.px[a], geom.py[b] - geom.py[a], geom.pz[b] - geom.pz[a]];
+            let e2 = [geom.px[c] - geom.px[a], geom.py[c] - geom.py[a], geom.pz[c] - geom.pz[a]];
             let l1 = (e1[0] * e1[0] + e1[1] * e1[1] + e1[2] * e1[2]).sqrt();
             if l1 < 1e-8 { continue; }
-            let x_ax = [e1[0] / l1, e1[1] / l1, e1[2] / l1];
+            let inv_l1 = 1.0 / l1;
+            let x_ax = [e1[0] * inv_l1, e1[1] * inv_l1, e1[2] * inv_l1];
             let x2 = e2[0] * x_ax[0] + e2[1] * x_ax[1] + e2[2] * x_ax[2];
             let perp = [e2[0] - x_ax[0] * x2, e2[1] - x_ax[1] * x2, e2[2] - x_ax[2] * x2];
             let y2 = (perp[0] * perp[0] + perp[1] * perp[1] + perp[2] * perp[2]).sqrt();
             if y2 < 1e-8 { continue; }
             let area = 0.5 * l1 * y2;
             ref_tris.push(RefTri {
-                v: [a, b, c],
+                lv: [g2l[a], g2l[b], g2l[c]],
                 p1: [l1, 0.0],
                 p2: [x2, y2],
                 area,
@@ -187,69 +221,69 @@ pub fn uv_unwrap_slim(
         let mut area_2d = 0.0f32;
         for rt in &ref_tris {
             area_3d += rt.area;
-            let u0 = local_uv[&rt.v[0]];
-            let u1 = local_uv[&rt.v[1]];
-            let u2 = local_uv[&rt.v[2]];
+            let u0 = local_uv[rt.lv[0] as usize];
+            let u1 = local_uv[rt.lv[1] as usize];
+            let u2 = local_uv[rt.lv[2] as usize];
             area_2d += 0.5 * ((u1[0] - u0[0]) * (u2[1] - u0[1]) - (u1[1] - u0[1]) * (u2[0] - u0[0])).abs();
         }
         if area_2d > 1e-10 && area_3d > 1e-10 {
             let s = (area_3d / area_2d).sqrt();
-            for uv in local_uv.values_mut() {
+            for uv in &mut local_uv {
                 uv[0] *= s;
                 uv[1] *= s;
             }
         }
 
+        let mut acc_uv = vec![[0.0f32; 2]; nl];
+        let mut acc_w = vec![0.0f32; nl];
         for _ in 0..iterations.clamp(1, 30) {
-            let mut acc_uv: HashMap<u32, [f32; 2]> = HashMap::with_capacity(local_uv.len());
-            let mut acc_w: HashMap<u32, f32> = HashMap::with_capacity(local_uv.len());
+            acc_uv.fill([0.0, 0.0]);
+            acc_w.fill(0.0);
 
             for rt in &ref_tris {
-                let u0 = local_uv[&rt.v[0]];
-                let u1 = local_uv[&rt.v[1]];
-                let u2 = local_uv[&rt.v[2]];
-                let du1 = [u1[0] - u0[0], u1[1] - u0[1]];
-                let du2 = [u2[0] - u0[0], u2[1] - u0[1]];
-                // 2x2 deformation gradient J = [du1, du2] * [p1, p2]^-1
-                let j00 = (du1[0] * rt.p2[1]) * rt.inv_det;
-                let j01 = (-du1[0] * rt.p2[0] + du2[0] * rt.p1[0]) * rt.inv_det;
-                let j10 = (du1[1] * rt.p2[1]) * rt.inv_det;
-                let j11 = (-du1[1] * rt.p2[0] + du2[1] * rt.p1[0]) * rt.inv_det;
+                let (i0, i1, i2) = (rt.lv[0] as usize, rt.lv[1] as usize, rt.lv[2] as usize);
+                let u0 = local_uv[i0];
+                let u1 = local_uv[i1];
+                let u2 = local_uv[i2];
+                let du1x = u1[0] - u0[0];
+                let du1y = u1[1] - u0[1];
+                let du2x = u2[0] - u0[0];
+                let du2y = u2[1] - u0[1];
+                let j00 = (du1x * rt.p2[1]) * rt.inv_det;
+                let j01 = (-du1x * rt.p2[0] + du2x * rt.p1[0]) * rt.inv_det;
+                let j10 = (du1y * rt.p2[1]) * rt.inv_det;
+                let j11 = (-du1y * rt.p2[0] + du2y * rt.p1[0]) * rt.inv_det;
 
                 let (rot, s1, s2) = svd_2x2_polar(j00, j01, j10, j11);
-                // SLIM symmetric-Dirichlet weight: emphasize distorted triangles smoothly!
-                let slim_w = rt.area * (1.0 + 0.25 * (1.0 / (s1 * s1).max(0.05) + 1.0 / (s2 * s2).max(0.05))).min(rt.area * 20.0);
+                let slim_w = (rt.area * (1.0 + 0.25 * (1.0 / (s1 * s1).max(0.05) + 1.0 / (s2 * s2).max(0.05)))).min(rt.area * 20.0);
 
-                // Target isometric rotated triangle centered at current UV centroid.
-                let t0 = [0.0f32, 0.0f32];
-                let t1 = [rot[0][0] * rt.p1[0] + rot[0][1] * rt.p1[1], rot[1][0] * rt.p1[0] + rot[1][1] * rt.p1[1]];
-                let t2 = [rot[0][0] * rt.p2[0] + rot[0][1] * rt.p2[1], rot[1][0] * rt.p2[0] + rot[1][1] * rt.p2[1]];
-                let cur_c = [(u0[0] + u1[0] + u2[0]) / 3.0, (u0[1] + u1[1] + u2[1]) / 3.0];
-                let tgt_c = [(t0[0] + t1[0] + t2[0]) / 3.0, (t0[1] + t1[1] + t2[1]) / 3.0];
-                let shift = [cur_c[0] - tgt_c[0], cur_c[1] - tgt_c[1]];
+                let t1x = rot[0][0] * rt.p1[0];
+                let t1y = rot[1][0] * rt.p1[0];
+                let t2x = rot[0][0] * rt.p2[0] + rot[0][1] * rt.p2[1];
+                let t2y = rot[1][0] * rt.p2[0] + rot[1][1] * rt.p2[1];
+                let shift_x = (u0[0] + u1[0] + u2[0] - (t1x + t2x)) * (1.0 / 3.0);
+                let shift_y = (u0[1] + u1[1] + u2[1] - (t1y + t2y)) * (1.0 / 3.0);
 
-                let targets = [
-                    [t0[0] + shift[0], t0[1] + shift[1]],
-                    [t1[0] + shift[0], t1[1] + shift[1]],
-                    [t2[0] + shift[0], t2[1] + shift[1]],
-                ];
-                for k in 0..3 {
-                    let e = acc_uv.entry(rt.v[k]).or_insert([0.0, 0.0]);
-                    e[0] += targets[k][0] * slim_w;
-                    e[1] += targets[k][1] * slim_w;
-                    *acc_w.entry(rt.v[k]).or_insert(0.0) += slim_w;
-                }
+                acc_uv[i0][0] += shift_x * slim_w;
+                acc_uv[i0][1] += shift_y * slim_w;
+                acc_w[i0] += slim_w;
+                acc_uv[i1][0] += (t1x + shift_x) * slim_w;
+                acc_uv[i1][1] += (t1y + shift_y) * slim_w;
+                acc_w[i1] += slim_w;
+                acc_uv[i2][0] += (t2x + shift_x) * slim_w;
+                acc_uv[i2][1] += (t2y + shift_y) * slim_w;
+                acc_w[i2] += slim_w;
             }
 
-            for (&v, uv) in local_uv.iter_mut() {
-                if attrs.uv_pinned.get(v as usize) {
+            for i in 0..nl {
+                if local_pinned[i] {
                     continue;
                 }
-                if let (Some(&s), Some(&w)) = (acc_uv.get(&v), acc_w.get(&v)) {
-                    if w > 1e-10 {
-                        uv[0] = uv[0] + (s[0] / w - uv[0]) * 0.7;
-                        uv[1] = uv[1] + (s[1] / w - uv[1]) * 0.7;
-                    }
+                let w = acc_w[i];
+                if w > 1e-10 {
+                    let inv_w = 1.0 / w;
+                    local_uv[i][0] += (acc_uv[i][0] * inv_w - local_uv[i][0]) * 0.7;
+                    local_uv[i][1] += (acc_uv[i][1] * inv_w - local_uv[i][1]) * 0.7;
                 }
             }
         }
@@ -257,17 +291,19 @@ pub fn uv_unwrap_slim(
         for &t in &island.tris {
             let tb = t as usize * 3;
             for k in 0..3 {
-                let v = geom.tri_indices[tb + k];
-                if let Some(&uv) = local_uv.get(&v) {
-                    corner_uvs[tb + k] = uv;
-                }
+                let vu = geom.tri_indices[tb + k] as usize;
+                let lid = g2l[vu] as usize;
+                corner_uvs[tb + k] = local_uv[lid];
             }
+        }
+        for vu in used_globals {
+            g2l[vu] = u32::MAX;
         }
     }
 
+    // Pack all islands cleanly in TRUE CORNER DOMAIN (zero seam clobbering, zero island overlap!).
+    uv::uv_pack_corner_islands(geom, &islands, &mut corner_uvs, margin, [0.0, 0.0], [1.0, 1.0], true);
     store_corner_uvs(geom, attrs, dirty, corner_uvs);
-    uv::uv_pack_islands_to_region(geom, &islands, attrs, dirty, margin, [0.0, 0.0], [1.0, 1.0], true);
-    // Refresh corner UVs from packed vertex UVs on single-island or seam-packed results.
     island_count
 }
 

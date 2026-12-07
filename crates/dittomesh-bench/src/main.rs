@@ -4,8 +4,9 @@ use std::hint::black_box;
 use std::time::Instant;
 
 use dittomesh_core::{
-    BoneMat3x4, BrushKind, BrushParams, DualQuat, FalloffCurve, MeshMode, SkinData, SymmetryFlags,
-    primitives,
+    BoneMat3x4, BrushKind, BrushParams, DualQuat, FalloffCurve, MeshMode, PaintBlendMode,
+    PaintBrushKind, PaintBrushParams, SkinData, SymmetryFlags, UdimTextureSet, WeightBlendMode,
+    WeightBrushKind, WeightBrushParams, primitives,
 };
 
 fn bench_sculpt_scale(label: &str, cols: u32, rows: u32) {
@@ -230,6 +231,128 @@ fn bench_subdivision_and_skinning() {
     );
 }
 
+fn bench_uv_paint_and_weights() {
+    println!("\n=== UV Engine (Smart Project & Blender 5 SLIM Minimum Stretch) ===");
+    let mut uv_sph4 = primitives::make_icosphere(1.0, 4); // 2,562 verts, 5,120 tris
+    let t_sm4 = Instant::now();
+    let isl_sm4 = uv_sph4.uv_smart_project(66.0f32.to_radians(), 0.02);
+    let sm4_ms = t_sm4.elapsed().as_secs_f64() * 1e3;
+    println!("  Smart UV Project (5,120-tri sphere, {isl_sm4} islands): {sm4_ms:.2} ms");
+
+    let mut uv_sph5 = primitives::make_icosphere(1.0, 5); // 10,242 verts, 20,480 tris
+    let t_sm5 = Instant::now();
+    let isl_sm5 = uv_sph5.uv_smart_project(66.0f32.to_radians(), 0.02);
+    let sm5_ms = t_sm5.elapsed().as_secs_f64() * 1e3;
+    println!("  Smart UV Project (20,480-tri sphere, {isl_sm5} islands): {sm5_ms:.2} ms");
+
+    let mut slim_sph4 = primitives::make_icosphere(1.0, 4); // 5,120 tris
+    slim_sph4.set_mode(MeshMode::Edit);
+    slim_sph4.uv_auto_seams(35.0);
+    let t_slim4 = Instant::now();
+    let isl_slim4 = slim_sph4.uv_unwrap_slim(10, 0.02);
+    let slim4_ms = t_slim4.elapsed().as_secs_f64() * 1e3;
+    println!("  SLIM Minimum-Stretch Unwrap (5,120-tri sphere, 10 iters, {isl_slim4} islands): {slim4_ms:.2} ms");
+
+    let mut slim_sph5 = primitives::make_icosphere(1.0, 5); // 20,480 tris
+    slim_sph5.set_mode(MeshMode::Edit);
+    slim_sph5.uv_auto_seams(35.0);
+    let t_slim5 = Instant::now();
+    let isl_slim5 = slim_sph5.uv_unwrap_slim(10, 0.02);
+    let slim5_ms = t_slim5.elapsed().as_secs_f64() * 1e3;
+    println!("  SLIM Minimum-Stretch Unwrap (20,480-tri sphere, 10 iters, {isl_slim5} islands): {slim5_ms:.2} ms");
+
+    println!("\n=== Vertex Paint & 3D-to-2D UDIM Texture Paint ===");
+    let mut vp_mesh = primitives::make_sculpt_grid(10.0, 10.0, 316, 316); // 100K verts
+    vp_mesh.set_mode(MeshMode::Sculpt);
+    let vp_params = PaintBrushParams {
+        kind: PaintBrushKind::Draw,
+        blend: PaintBlendMode::Mix,
+        falloff: FalloffCurve::Smooth,
+        color: [0.9, 0.25, 0.1, 1.0],
+        radius: 0.75,
+        strength: 0.8,
+        symmetry: SymmetryFlags::X,
+        ..Default::default()
+    };
+    let t_vp = Instant::now();
+    let mut vp_touched = 0u64;
+    for i in 0..50 {
+        let x = -3.0 + (i as f32) * 0.12;
+        vp_touched += vp_mesh.vertex_paint_dab([x, 0.0, 0.0], [0.0, 1.0, 0.0], [0.12, 0.0, 0.0], vp_params, None) as u64;
+    }
+    let vp_ms = t_vp.elapsed().as_secs_f64() * 1e3;
+    println!("  Vertex Paint (50 PBVH dabs w/ X-sym on 100K mesh): {vp_ms:.2} ms ({:.3} ms/dab, {} touched)", vp_ms / 50.0, vp_touched);
+
+    let t_dirty = Instant::now();
+    let dirty_v = vp_mesh.vertex_paint_dirty_colors(0.5, 2, 2.0, 0.5, false);
+    let dirty_ms = t_dirty.elapsed().as_secs_f64() * 1e3;
+    println!("  Dirty Vertex Colors cavity/AO (100K mesh, 2 blur iters, {dirty_v} verts): {dirty_ms:.2} ms");
+
+    let mut tp_mesh = primitives::make_icosphere(1.0, 4); // 5,120 tris
+    tp_mesh.uv_smart_project(66.0f32.to_radians(), 0.02);
+    let mut canvas = UdimTextureSet::new_single(1024, 1024, [0.5, 0.5, 0.5, 1.0]);
+    let tp_params = PaintBrushParams {
+        kind: PaintBrushKind::Draw,
+        blend: PaintBlendMode::Mix,
+        falloff: FalloffCurve::Smooth,
+        color: [0.15, 0.65, 0.95, 1.0],
+        radius: 0.35,
+        strength: 0.9,
+        symmetry: SymmetryFlags::NONE,
+        ..Default::default()
+    };
+    let t_tp = Instant::now();
+    let mut texels = 0u64;
+    for i in 0..20 {
+        let ang = (i as f32) * 0.314159;
+        let cx = ang.cos();
+        let cz = ang.sin();
+        texels += tp_mesh.texture_paint_3d_dab(&mut canvas, [cx, 0.0, cz], [cx, 0.0, cz], tp_params, None) as u64;
+    }
+    let tp_ms = t_tp.elapsed().as_secs_f64() * 1e3;
+    println!("  3D-to-2D Texture Paint (20 dabs on 1024x1024 UDIM, {texels} texels): {tp_ms:.2} ms ({:.3} ms/dab)", tp_ms / 20.0);
+
+    let t_dil = Instant::now();
+    tp_mesh.dilate_uv_seams(&mut canvas, 4);
+    let dil_ms = t_dil.elapsed().as_secs_f64() * 1e3;
+    println!("  UV Seam Bleed Dilation (1024x1024, 4px margin): {dil_ms:.2} ms");
+
+    println!("\n=== Weight Painting (PBVH Auto-Normalize + X-Mirror + Weights Menu) ===");
+    let mut wp_mesh = primitives::make_sculpt_grid(10.0, 10.0, 316, 316); // 100K verts
+    wp_mesh.set_mode(MeshMode::Sculpt);
+    let wp_params = WeightBrushParams {
+        kind: WeightBrushKind::Draw,
+        blend: WeightBlendMode::Mix,
+        falloff: FalloffCurve::Smooth,
+        group: 0,
+        mirror_group: Some(1),
+        target_weight: 0.85,
+        radius: 0.75,
+        strength: 0.8,
+        auto_normalize: true,
+        x_mirror: true,
+        ..Default::default()
+    };
+    let t_wp = Instant::now();
+    let mut wp_touched = 0u64;
+    for i in 0..50 {
+        let x = 0.5 + (i as f32) * 0.06;
+        wp_touched += wp_mesh.weight_paint_dab([x, 0.0, 0.0], [0.0, 1.0, 0.0], [0.06, 0.0, 0.0], &wp_params) as u64;
+    }
+    let wp_ms = t_wp.elapsed().as_secs_f64() * 1e3;
+    println!("  Weight Paint (50 PBVH dabs w/ Auto-Norm + X-Mirror on 100K mesh): {wp_ms:.2} ms ({:.3} ms/dab, {} touched)", wp_ms / 50.0, wp_touched);
+
+    let t_ws = Instant::now();
+    let ws_v = wp_mesh.weight_smooth(0, 0.5, 3, 0.0);
+    let ws_ms = t_ws.elapsed().as_secs_f64() * 1e3;
+    println!("  Weight Smooth (100K mesh, 3 iterations, {ws_v} verts): {ws_ms:.2} ms");
+
+    let t_wn = Instant::now();
+    let wn_v = wp_mesh.weight_normalize_all(None);
+    let wn_ms = t_wn.elapsed().as_secs_f64() * 1e3;
+    println!("  Weight Normalize All (100K mesh, {wn_v} verts): {wn_ms:.2} ms");
+}
+
 fn main() {
     println!(
         "dittomesh Benchmark Suite (Rust + Zig AVX2/SIMD, ABI v{}, threads={})",
@@ -240,4 +363,5 @@ fn main() {
     bench_sculpt_scale("1M-Vertex Sculpt Mesh", 1000, 1000);
     bench_sculpt_scale("4M-Vertex Sculpt Mesh", 2000, 2000);
     bench_subdivision_and_skinning();
+    bench_uv_paint_and_weights();
 }

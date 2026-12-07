@@ -4,6 +4,7 @@ members = [
     "crates/dittomesh-core",
     "crates/dittomesh-ffi",
     "crates/dittomesh-bench",
+    "crates/dittomesh-demo",
 ]
 
 [workspace.package]
@@ -11,7 +12,6 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/isycat/dittomesh"
-authors = ["isycat"]
 
 [profile.release]
 opt-level = 3
