@@ -353,6 +353,14 @@ impl AttributeStore {
     }
 
     #[inline]
+    pub fn uv0_corner(&self) -> Option<&[[f32; 2]]> {
+        match self.get(AttrDomain::Corner, semantic::UV0)? {
+            AttrColumn::Vec2(v) => Some(v.as_slice()),
+            _ => None,
+        }
+    }
+
+    #[inline]
     pub fn color0_vertex(&self) -> Option<&[[f32; 4]]> {
         match self.get(AttrDomain::Vertex, semantic::COLOR0)? {
             AttrColumn::Vec4(v) => Some(v.as_slice()),

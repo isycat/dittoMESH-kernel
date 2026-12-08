@@ -107,6 +107,7 @@ impl<'a> BitReader<'a> {
 }
 
 struct HuffTree {
+    fast: [u32; 1024], // (sym << 5) | len, 0 = slow fallback (>10 bits)
     counts: [u16; 16],
     symbols: Vec<u16>,
 }
@@ -125,17 +126,54 @@ impl HuffTree {
             sum = sum.saturating_add(counts[bits]);
         }
         let mut symbols = vec![0u16; sum as usize];
+        let mut next_code = [0u32; 16];
+        let mut code = 0u32;
+        for bits in 1..16 {
+            code = (code + counts[bits - 1] as u32) << 1;
+            next_code[bits] = code;
+        }
+        let mut fast = [0u32; 1024];
         for (sym, &l) in lengths.iter().enumerate() {
             if l > 0 {
-                let o = offs[l as usize] as usize;
+                let len = l as usize;
+                let o = offs[len] as usize;
                 symbols[o] = sym as u16;
-                offs[l as usize] += 1;
+                offs[len] += 1;
+                let c = next_code[len];
+                next_code[len] += 1;
+                if len <= 10 {
+                    // Reverse the `len` bits for LSB-first DEFLATE BitReader!
+                    let mut rev = 0usize;
+                    let mut tmp = c;
+                    for _ in 0..len {
+                        rev = (rev << 1) | (tmp as usize & 1);
+                        tmp >>= 1;
+                    }
+                    let entry = ((sym as u32) << 5) | (len as u32);
+                    let step = 1usize << len;
+                    let mut idx = rev;
+                    while idx < 1024 {
+                        fast[idx] = entry;
+                        idx += step;
+                    }
+                }
             }
         }
-        Ok(Self { counts, symbols })
+        Ok(Self { fast, counts, symbols })
     }
 
+    #[inline(always)]
     fn decode(&self, br: &mut BitReader<'_>) -> Result<u16, String> {
+        br.fill();
+        let entry = self.fast[(br.bit_buf & 1023) as usize];
+        if entry != 0 {
+            let len = entry & 31;
+            if br.bit_cnt >= len {
+                br.bit_buf >>= len;
+                br.bit_cnt -= len;
+                return Ok((entry >> 5) as u16);
+            }
+        }
         let mut code = 0i32;
         let mut first = 0i32;
         let mut index = 0i32;
@@ -164,7 +202,7 @@ pub fn zlib_decode(data: &[u8]) -> Result<Vec<u8>, String> {
     let start = if (flg & 0x20) != 0 { 6 } else { 2 };
     if start > data.len() - 4 { return Err("truncated zlib payload".into()); }
     let mut br = BitReader::new(&data[start..data.len() - 4]);
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(data.len().saturating_mul(3).min(64 * 1024 * 1024));
 
     const LEN_BASE: [u16; 29] = [
         3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
@@ -255,9 +293,15 @@ pub fn zlib_decode(data: &[u8]) -> Result<Vec<u8>, String> {
                         if di >= 30 { return Err("invalid distance symbol".into()); }
                         let dist = DIST_BASE[di] as usize + br.read_bits(DIST_EXTRA[di])? as usize;
                         if dist == 0 || dist > out.len() { return Err("invalid back-reference distance".into()); }
-                        for _ in 0..length {
-                            let b = out[out.len() - dist];
-                            out.push(b);
+                        if dist >= length {
+                            let start_copy = out.len() - dist;
+                            out.extend_from_within(start_copy..start_copy + length);
+                        } else {
+                            out.reserve(length);
+                            for _ in 0..length {
+                                let b = out[out.len() - dist];
+                                out.push(b);
+                            }
                         }
                     }
                 }
@@ -398,24 +442,75 @@ pub fn decode_png(bytes: &[u8], decode_srgb: bool) -> Result<Tex2D, String> {
     }
 
     let mut out = Tex2D::new(w, h, [0.0, 0.0, 0.0, 1.0]);
-    let conv = |v: f32| if decode_srgb { srgb_to_linear(v) } else { v };
-    for p in 0..(w as usize * h as usize) {
-        let base = p * bpp;
-        let sample = |c: usize| -> f32 {
-            if bit_depth == 16 {
-                u16::from_be_bytes([recon[base + c * 2], recon[base + c * 2 + 1]]) as f32 / 65535.0
-            } else {
-                recon[base + c] as f32 / 255.0
+    let lut8: [f32; 256] = std::array::from_fn(|i| {
+        let v = i as f32 * (1.0 / 255.0);
+        if decode_srgb { srgb_to_linear(v) } else { v }
+    });
+    let npix = w as usize * h as usize;
+    let dst_p = out.data.as_mut_ptr() as usize;
+    let recon_ref = &recon;
+    crate::pool::parallel_for(npix, 4096, |p_beg, p_end| {
+        let dst = dst_p as *mut [f32; 4];
+        if bit_depth == 8 {
+            match color_type {
+                2 => {
+                    for p in p_beg..p_end {
+                        let base = p * 3;
+                        unsafe {
+                            *dst.add(p) = [
+                                lut8[recon_ref[base] as usize],
+                                lut8[recon_ref[base + 1] as usize],
+                                lut8[recon_ref[base + 2] as usize],
+                                1.0,
+                            ];
+                        }
+                    }
+                }
+                6 => {
+                    for p in p_beg..p_end {
+                        let base = p * 4;
+                        unsafe {
+                            *dst.add(p) = [
+                                lut8[recon_ref[base] as usize],
+                                lut8[recon_ref[base + 1] as usize],
+                                lut8[recon_ref[base + 2] as usize],
+                                recon_ref[base + 3] as f32 * (1.0 / 255.0),
+                            ];
+                        }
+                    }
+                }
+                0 => {
+                    for p in p_beg..p_end {
+                        let g = lut8[recon_ref[p] as usize];
+                        unsafe { *dst.add(p) = [g, g, g, 1.0]; }
+                    }
+                }
+                4 => {
+                    for p in p_beg..p_end {
+                        let base = p * 2;
+                        let g = lut8[recon_ref[base] as usize];
+                        let a = recon_ref[base + 1] as f32 * (1.0 / 255.0);
+                        unsafe { *dst.add(p) = [g, g, g, a]; }
+                    }
+                }
+                _ => {}
             }
-        };
-        out.data[p] = match color_type {
-            0 => { let g = conv(sample(0)); [g, g, g, 1.0] }
-            4 => { let g = conv(sample(0)); [g, g, g, sample(1)] }
-            2 => [conv(sample(0)), conv(sample(1)), conv(sample(2)), 1.0],
-            6 => [conv(sample(0)), conv(sample(1)), conv(sample(2)), sample(3)],
-            _ => [0.0, 0.0, 0.0, 1.0],
-        };
-    }
+        } else {
+            let conv = |v: f32| if decode_srgb { srgb_to_linear(v) } else { v };
+            for p in p_beg..p_end {
+                let base = p * bpp;
+                let s16 = |c: usize| u16::from_be_bytes([recon_ref[base + c * 2], recon_ref[base + c * 2 + 1]]) as f32 * (1.0 / 65535.0);
+                let px = match color_type {
+                    0 => { let g = conv(s16(0)); [g, g, g, 1.0] }
+                    4 => { let g = conv(s16(0)); [g, g, g, s16(1)] }
+                    2 => [conv(s16(0)), conv(s16(1)), conv(s16(2)), 1.0],
+                    6 => [conv(s16(0)), conv(s16(1)), conv(s16(2)), s16(3)],
+                    _ => [0.0, 0.0, 0.0, 1.0],
+                };
+                unsafe { *dst.add(p) = px; }
+            }
+        }
+    });
     Ok(out)
 }
 
