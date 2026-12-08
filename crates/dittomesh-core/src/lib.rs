@@ -1736,4 +1736,134 @@ mod tests {
         assert_eq!(grid.select_linked_flat_faces(999_999, 0.1, false), 0);
         assert!(grid.select_edge_chain(999_999, 0.5, true, false, false).is_empty());
     }
+
+    #[test]
+    fn global_lscm_bone_heat_backface_paint_and_hollow_planar_coplanar_booleans() {
+        // 1. True Corner-Split Global SSOR-PCG LSCM:
+        //    (a) On a developable curved half-cylinder (Gaussian curvature K=0), exact global LSCM must achieve ~0.000 angle stretch!
+        let mut cyl = primitives::make_grid(3.0, 2.0, 12, 8);
+        for v in 0..cyl.geom.vertex_count() {
+            let ang = (cyl.geom.px[v] / 3.0) * std::f32::consts::PI; // wrap X in [-1.5, 1.5] onto 180-deg cylinder arc!
+            cyl.geom.px[v] = ang.sin();
+            cyl.geom.py[v] = ang.cos();
+        }
+        cyl.geom.recompute_normals_full();
+        assert!(cyl.uv_unwrap_lscm(0.02, 24) >= 1);
+        let cyl_dist = cyl.uv_compute_distortion();
+        let cyl_angle = cyl_dist.iter().map(|d| d.angle_stretch).sum::<f32>() / cyl_dist.len().max(1) as f32;
+        assert!(cyl_angle < 0.005, "True Global LSCM on curved half-cylinder must be exact conformal (<0.005), got {cyl_angle:.5}!");
+        //    (b) On a curved hemisphere (positive Gaussian curvature K>0), angle stretch must stay < 0.12!
+        let sph = primitives::make_icosphere(1.0, 2);
+        let (mut dome, _) = sph.planar_split([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], false);
+        assert!(dome.uv_unwrap_lscm(0.02, 20) >= 1);
+        let dist = dome.uv_compute_distortion();
+        let mean_angle = dist.iter().map(|d| d.angle_stretch).sum::<f32>() / dist.len().max(1) as f32;
+        assert!(mean_angle < 0.12, "True Global LSCM on hemisphere must have angle stretch < 0.12, got {mean_angle:.4}!");
+
+        // 2. True Baran & Popović Raycasted Bone Heat: two parallel "finger" boxes separated by a 0.10 air gap!
+        let mut finger_a = primitives::make_cube(0.6);
+        for x in &mut finger_a.geom.px { *x -= 0.35; } // x in [-0.65, -0.05]
+        let mut finger_b = primitives::make_cube(0.6);
+        for x in &mut finger_b.geom.px { *x += 0.35; } // x in [+0.05, +0.65] -> 0.10 air gap!
+        finger_a.join_mesh(&finger_b);
+        finger_a.geom.recompute_aabb();
+
+        let mut skel = Skeleton::new("TwoFingers");
+        skel.add_bone("FingerA", None, [-0.35, -0.25, 0.0], [-0.35, 0.25, 0.0], 0.0);
+        skel.add_bone("FingerB", None, [0.35, -0.25, 0.0], [0.35, 0.25, 0.0], 0.0);
+        assert!(skel.compute_heat_weights(&mut finger_a.geom, &mut finger_a.attrs, 6));
+        let idx4 = match finger_a.attrs.get(AttrDomain::Vertex, semantic::SKIN_INDICES4) {
+            Some(AttrColumn::U16x4(v)) => v,
+            _ => panic!("missing SKIN_INDICES4"),
+        };
+        let wts4 = finger_a.attrs.get_vec4(AttrDomain::Vertex, semantic::SKIN_WEIGHTS4).unwrap();
+        for v in 0..finger_a.geom.vertex_count() {
+            let expected_bone = if finger_a.geom.px[v] < 0.0 { 0u16 } else { 1u16 };
+            let mut w_expected = 0.0f32;
+            for k in 0..4 {
+                if idx4[v][k] == expected_bone {
+                    w_expected += wts4[v][k];
+                }
+            }
+            assert!(
+                w_expected > 0.999,
+                "Bone Heat leaked across air gap on vertex {v} (x={:.2}): expected bone {expected_bone} weight > 0.999, got {w_expected:.4}!",
+                finger_a.geom.px[v]
+            );
+        }
+
+        // 3. 3D Paint Normal / Backface Gating on a thin double-sided plate (thickness = 0.06 << brush radius 0.5)!
+        let mut plate = primitives::make_cube(2.0);
+        for y in &mut plate.geom.py { *y *= 0.03; } // top y = +0.03, bottom y = -0.03!
+        plate.geom.recompute_normals_full();
+        plate.geom.recompute_aabb();
+        plate.uv_smart_project(45.0f32.to_radians(), 0.04);
+        let mut stack = MaterialLayerStack::new(64, 64);
+        let pl = stack.add_paint_layer("FrontOnly");
+        let hits = stack.paint_3d_dab(
+            &plate,
+            pl,
+            [0.0, 0.03, 0.0],
+            MultiChannelBrush {
+                base_color: [1.0, 0.0, 0.0, 1.0],
+                radius: 0.5,
+                strength: 1.0,
+                falloff: FalloffCurve::Constant,
+                front_face_normal: Some([0.0, 1.0, 0.0]),
+                front_face_min_dot: 0.25,
+                ..Default::default()
+            },
+        );
+        assert!(hits > 10);
+        // Find a UV sample on the bottom face (`ny < -0.9`) and verify paint_alpha == 0.0 (ZERO bleed-through!)
+        let cuv = plate.attrs.get_vec2(AttrDomain::Corner, semantic::UV0).unwrap();
+        let bottom_tri = (0..plate.geom.tri_count()).find(|&t| {
+            let a = plate.geom.tri_indices[t * 3] as usize;
+            let b = plate.geom.tri_indices[t * 3 + 1] as usize;
+            let c = plate.geom.tri_indices[t * 3 + 2] as usize;
+            let ny = (plate.geom.ny[a] + plate.geom.ny[b] + plate.geom.ny[c]) / 3.0;
+            ny < -0.9
+        }).unwrap();
+        let bu = (cuv[bottom_tri * 3][0] + cuv[bottom_tri * 3 + 1][0] + cuv[bottom_tri * 3 + 2][0]) / 3.0;
+        let bv = (cuv[bottom_tri * 3][1] + cuv[bottom_tri * 3 + 1][1] + cuv[bottom_tri * 3 + 2][1]) / 3.0;
+        if let MaterialLayerKind::Paint { paint_alpha, .. } = &stack.get_layer_mut(pl).unwrap().kind {
+            let bottom_a = paint_alpha.sample_clamp(bu, bv)[0];
+            assert!(bottom_a < 1e-4, "Backface gating failed: bottom face of thin plate got painted alpha={bottom_a}!");
+        }
+
+        // 4. Hollow-Ring Planar Split (Eberly Hole-Bridging):
+        //    (a) Slicing a watertight Torus horizontally at y=0 caps an exact ANNULUS (outer r=1.35, inner hole r=0.65)!
+        let torus = primitives::make_torus(1.0, 0.35, 24, 16);
+        let torus_vol = torus.audit_mesh().signed_volume;
+        let (mut t_pos, mut t_neg) = torus.planar_split([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], true);
+        let aud_tp = t_pos.audit_mesh();
+        let aud_tn = t_neg.audit_mesh();
+        assert!(aud_tp.is_watertight && aud_tp.non_manifold_edges == 0, "Positive split torus must be watertight! {aud_tp:?}");
+        assert!(aud_tn.is_watertight && aud_tn.non_manifold_edges == 0, "Negative split torus must be watertight! {aud_tn:?}");
+        assert!(t_pos.raycast([0.0, -5.0, 0.0], [0.0, 1.0, 0.0], 20.0).is_none(), "Torus center hole must stay open after annulus cap!");
+        assert!(t_neg.raycast([0.0, -5.0, 0.0], [0.0, 1.0, 0.0], 20.0).is_none(), "Torus center hole must stay open after annulus cap!");
+        let sum_tv = aud_tp.signed_volume + aud_tn.signed_volume;
+        assert!((sum_tv - torus_vol).abs() / torus_vol < 0.02, "Split torus volumes ({sum_tv:.3}) must match original ({torus_vol:.3})!");
+
+        //    (b) Drilled hollow pipe sliced at y=0 preserves exact hollow volume and open bore!
+        let mut pipe = primitives::make_cube(2.0);
+        pipe.line_drill_hole(InfiniteLine::new([0.0, 0.0, 0.0], [0.0, 1.0, 0.0]), 0.45, 16);
+        let pipe_vol = pipe.audit_mesh().signed_volume;
+        let (mut half_pos, mut half_neg) = pipe.planar_split([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], true);
+        let aud_p = half_pos.audit_mesh();
+        let aud_n = half_neg.audit_mesh();
+        assert!(half_pos.raycast([0.0, -5.0, 0.0], [0.0, 1.0, 0.0], 20.0).is_none(), "Hole in positive half must stay open!");
+        assert!(half_neg.raycast([0.0, -5.0, 0.0], [0.0, 1.0, 0.0], 20.0).is_none(), "Hole in negative half must stay open!");
+        let sum_v = aud_p.signed_volume + aud_n.signed_volume;
+        assert!((sum_v - pipe_vol).abs() / pipe_vol < 0.02, "Hollow split volumes ({sum_v:.3}) must match original ({pipe_vol:.3})!");
+
+        // 5. Flush Coplanar Boolean Union (two 2x2x2 cubes stacked flush at y = +1 with ZERO overlap!) -> exact volume 16.0!
+        let mut base_box = primitives::make_cube(2.0);
+        let mut top_box = primitives::make_cube(2.0);
+        for y in &mut top_box.geom.py { *y += 2.0; } // kisses flush at y = +1.0, shares same X/Z coplanar side planes!
+        top_box.geom.recompute_aabb();
+        base_box.mesh_boolean(&top_box.geom, BooleanOp::Union);
+        let aud_u = base_box.audit_mesh();
+        assert!((aud_u.signed_volume - 16.0).abs() < 0.1, "Flush coplanar union of two 2x2x2 cubes must have volume 16.0, got {:.3}!", aud_u.signed_volume);
+    }
 }

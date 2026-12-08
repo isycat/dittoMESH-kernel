@@ -807,6 +807,7 @@ fn main() {
             strength: 1.0,
             falloff: FalloffCurve::Smooth,
             symmetry: SymmetryFlags::X,
+            ..Default::default()
         });
     }
     // Burnished gold crown crest & ear-pod accents!
@@ -825,6 +826,7 @@ fn main() {
             strength: 0.98,
             falloff: FalloffCurve::Smooth,
             symmetry: SymmetryFlags::NONE,
+            ..Default::default()
         });
     }
     stack.paint_3d_dab(&mesh, paint_l, [0.76, 0.22, -0.02], MultiChannelBrush {
@@ -838,6 +840,7 @@ fn main() {
         strength: 0.95,
         falloff: FalloffCurve::Smooth,
         symmetry: SymmetryFlags::X,
+        ..Default::default()
     });
     // Crisp crimson tactical cheek stripes!
     stack.paint_3d_dab(&mesh, paint_l, [0.42, -0.04, 0.66], MultiChannelBrush {
@@ -851,6 +854,7 @@ fn main() {
         strength: 0.95,
         falloff: FalloffCurve::Smooth,
         symmetry: SymmetryFlags::X,
+        ..Default::default()
     });
     // Hard-edged thin vertical calibration rectangle painted in 3D all the way down the front center of the face!
     // (Verifies exact 3D-to-UV projection mapping, uniform texel density, and zero UV shearing across the face!)
@@ -874,6 +878,7 @@ fn main() {
             strength: 1.0,
             falloff: FalloffCurve::Constant,
             symmetry: SymmetryFlags::NONE,
+            ..Default::default()
         },
     );
     stack.evaluate_full();

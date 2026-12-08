@@ -1408,6 +1408,37 @@ impl Skeleton {
         attrs.columns.insert((AttrDomain::Vertex, semantic::SKIN_WEIGHTS4.to_string()), AttrColumn::Vec4(weights));
         true
     }
+
+    /// **True Baran & Popović Geodesic Bone Heat Auto-Weights** on all deform bones of this `Skeleton`:
+    /// uses AVX2 BVH8 line-of-sight visibility + cotangent heat diffusion so adjacent limbs/fingers never bleed!
+    pub fn compute_heat_weights(&self, geom: &mut GeometryStore, attrs: &mut AttributeStore, diffusion_strength: u32) -> bool {
+        let deform: Vec<(u16, ([f32; 3], [f32; 3]))> = self
+            .bones
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.deform)
+            .map(|(i, b)| (i as u16, (b.head, b.tail)))
+            .collect();
+        if deform.is_empty() {
+            return false;
+        }
+        let segs: Vec<([f32; 3], [f32; 3])> = deform.iter().map(|&(_, s)| s).collect();
+        if !crate::skin::SkinData::compute_automatic_weights(geom, attrs, &segs, diffusion_strength) {
+            return false;
+        }
+        // Remap compact deform-bone indices back to original Skeleton bone indices if any non-deform bones exist.
+        if deform.len() != self.bones.len() {
+            if let Some(AttrColumn::U16x4(idx4)) = attrs.get_mut(AttrDomain::Vertex, semantic::SKIN_INDICES4) {
+                for row in idx4.iter_mut() {
+                    for slot in row.iter_mut() {
+                        let di = (*slot as usize).min(deform.len() - 1);
+                        *slot = deform[di].0;
+                    }
+                }
+            }
+        }
+        true
+    }
 }
 
 fn quat_from_basis(x: [f32; 3], y: [f32; 3], z: [f32; 3]) -> [f32; 4] {

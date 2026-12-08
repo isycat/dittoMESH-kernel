@@ -1151,6 +1151,10 @@ pub struct MultiChannelBrush {
     pub strength: f32,
     pub falloff: FalloffCurve,
     pub symmetry: SymmetryFlags,
+    /// Optional surface/camera normal for backface culling (prevents 3D brush bleed-through on thin geometry!).
+    pub front_face_normal: Option<[f32; 3]>,
+    /// Minimum `dot(vertex_normal, front_face_normal)` required to paint when `front_face_normal` is `Some` (default `0.05`).
+    pub front_face_min_dot: f32,
 }
 
 impl Default for MultiChannelBrush {
@@ -1166,6 +1170,8 @@ impl Default for MultiChannelBrush {
             strength: 0.9,
             falloff: FalloffCurve::Smooth,
             symmetry: SymmetryFlags::NONE,
+            front_face_normal: None,
+            front_face_min_dot: 0.05,
         }
     }
 }
@@ -1314,6 +1320,8 @@ impl MaterialLayerStack {
             strength,
             falloff,
             symmetry,
+            None,
+            0.0,
             |idx, wt| {
                 let cur_a = paint_alpha.data[idx][0];
                 let new_a = (cur_a + wt * (1.0 - cur_a)).clamp(0.0, 1.0);
@@ -1559,6 +1567,8 @@ impl MaterialLayerStack {
             brush.strength,
             brush.falloff,
             brush.symmetry,
+            brush.front_face_normal,
+            brush.front_face_min_dot,
             |idx, wt| {
                 let cur_a = paint_alpha.data[idx][0];
                 let new_a = (cur_a + wt * (1.0 - cur_a)).clamp(0.0, 1.0);
@@ -1791,6 +1801,8 @@ impl MaterialLayerStack {
             brush.strength,
             brush.falloff,
             brush.symmetry,
+            brush.front_face_normal,
+            brush.front_face_min_dot,
             |idx, mut wt| {
                 if let Some(st) = stamp {
                     let px = (idx % wu) as f32 / w as f32;
@@ -2284,6 +2296,8 @@ impl MaterialLayerStack {
             strength,
             falloff,
             symmetry,
+            None,
+            0.0,
             |idx, wt| {
                 let v = (bmp.data[idx][0] + (tv - bmp.data[idx][0]) * wt).clamp(0.0, 1.0);
                 bmp.data[idx] = [v, v, v, 1.0];
@@ -2857,6 +2871,8 @@ fn rasterize_3d_dab_generic<F: FnMut(usize, f32)>(
     strength: f32,
     falloff: FalloffCurve,
     symmetry: SymmetryFlags,
+    front_face_normal: Option<[f32; 3]>,
+    front_face_min_dot: f32,
     mut write_pixel: F,
 ) -> (u32, Option<[u32; 4]>) {
     let tc = geom.tri_count();
@@ -2897,6 +2913,7 @@ fn rasterize_3d_dab_generic<F: FnMut(usize, f32)>(
 
     for sym in signs {
         let sc = [center[0] * sym[0], center[1] * sym[1], center[2] * sym[2]];
+        let sn = front_face_normal.map(|n| normalize3([n[0] * sym[0], n[1] * sym[1], n[2] * sym[2]]));
         for t in 0..tc {
             let tb = t * 3;
             let (a, b, c) = (geom.tri_indices[tb] as usize, geom.tri_indices[tb + 1] as usize, geom.tri_indices[tb + 2] as usize);
@@ -2909,6 +2926,16 @@ fn rasterize_3d_dab_generic<F: FnMut(usize, f32)>(
             let minz = geom.pz[a].min(geom.pz[b]).min(geom.pz[c]);
             let maxz = geom.pz[a].max(geom.pz[b]).max(geom.pz[c]);
             if sc[2] + r < minz || sc[2] - r > maxz { continue; }
+
+            // Fast triangle-level backface culling when front_face_normal is enabled!
+            if let Some(fnrm) = sn {
+                let da = geom.nx[a] * fnrm[0] + geom.ny[a] * fnrm[1] + geom.nz[a] * fnrm[2];
+                let db = geom.nx[b] * fnrm[0] + geom.ny[b] * fnrm[1] + geom.nz[b] * fnrm[2];
+                let dc = geom.nx[c] * fnrm[0] + geom.ny[c] * fnrm[1] + geom.nz[c] * fnrm[2];
+                if da.max(db).max(dc) < front_face_min_dot {
+                    continue;
+                }
+            }
 
             let uvs = if let Some(cu) = corner_uvs {
                 [cu[tb], cu[tb + 1], cu[tb + 2]]
@@ -2945,7 +2972,21 @@ fn rasterize_3d_dab_generic<F: FnMut(usize, f32)>(
                         let wz = geom.pz[a] * l0 + geom.pz[b] * l1 + geom.pz[c] * l2;
                         let d2 = (wx - sc[0]).powi(2) + (wy - sc[1]).powi(2) + (wz - sc[2]).powi(2);
                         if d2 < r2 {
-                            let wt = (eval_falloff_curve(falloff, d2.sqrt() * inv_r) * strength).clamp(0.0, 1.0);
+                            let mut normal_w = 1.0f32;
+                            if let Some(fnrm) = sn {
+                                let nx = geom.nx[a] * l0 + geom.nx[b] * l1 + geom.nx[c] * l2;
+                                let ny = geom.ny[a] * l0 + geom.ny[b] * l1 + geom.ny[c] * l2;
+                                let nz = geom.nz[a] * l0 + geom.nz[b] * l1 + geom.nz[c] * l2;
+                                let nd = nx * fnrm[0] + ny * fnrm[1] + nz * fnrm[2];
+                                if nd < front_face_min_dot {
+                                    l0 += dl0_dx;
+                                    l1 += dl1_dx;
+                                    continue;
+                                }
+                                // Smooth grazing attenuation over 0.15 dot band above threshold
+                                normal_w = ((nd - front_face_min_dot) / 0.15).clamp(0.0, 1.0);
+                            }
+                            let wt = (eval_falloff_curve(falloff, d2.sqrt() * inv_r) * strength * normal_w).clamp(0.0, 1.0);
                             if wt > 1e-6 {
                                 write_pixel(row + px as usize, wt);
                                 hits += 1;

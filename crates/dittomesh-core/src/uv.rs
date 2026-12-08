@@ -110,9 +110,10 @@ pub fn extract_uv_islands(geom: &GeometryStore, topo: Option<&HalfEdgeMesh>, att
     islands
 }
 
-/// **Conformal LSCM-style UV Unwrap** respecting `attrs.edge_seam` and `attrs.uv_pinned`:
-/// initializes each island via dominant-plane PCA/spectral projection, pins extremal boundary vertices
-/// (plus user-pinned UVs), solves angle-preserving conformal relaxation (cotangent weights), and packs!
+/// **True Corner-Split Global Conformal LSCM (Lévy et al. 2002)** respecting `attrs.edge_seam` & `attrs.uv_pinned`:
+/// splits open seam slits into distinct corner UV banks, pins extremal boundary vertices (or user-pinned UVs),
+/// assembles the exact Cauchy-Riemann conformal energy matrix `E = 0.5 * sum A_t ||grad(v) - R90 grad(u)||^2`
+/// (`B_ij = [[c_ij, -k_ij], [k_ij, c_ij]]`), solves globally via `f64` SSOR-PCG, and packs true corner-domain UVs!
 pub fn uv_unwrap_lscm(
     geom: &GeometryStore,
     topo: Option<&HalfEdgeMesh>,
@@ -122,117 +123,380 @@ pub fn uv_unwrap_lscm(
     relax_iters: u32,
 ) -> u32 {
     let vc = geom.vertex_count();
-    if vc == 0 || geom.tri_count() == 0 {
+    let tc = geom.tri_count();
+    if vc == 0 || tc == 0 {
         return 0;
     }
-    let islands = extract_uv_islands(geom, topo, attrs);
-    let mut uvs = match attrs.get(AttrDomain::Vertex, semantic::UV0) {
-        Some(AttrColumn::Vec2(v)) if v.len() == vc => v.clone(),
-        _ => vec![[0.0f32; 2]; vc],
-    };
+    let mut seam_edges: HashSet<(u32, u32)> = HashSet::new();
+    if let Some(hm) = topo {
+        for e in attrs.edge_seam.iter_ones() {
+            let eu = e as usize;
+            if hm.edge_alive.get(eu) {
+                let a = hm.edge_v0[eu];
+                let b = hm.edge_v1[eu];
+                seam_edges.insert(if a < b { (a, b) } else { (b, a) });
+            }
+        }
+    }
 
+    let islands = extract_uv_islands(geom, topo, attrs);
+    let existing_vuv = attrs.get_vec2(AttrDomain::Vertex, semantic::UV0).map(|s| s.to_vec());
+    let mut corner_uvs = vec![[0.0f32; 2]; tc * 3];
     let mut island_ids = vec![0u32; vc];
+
+    fn uf_find(parent: &mut [u32], mut x: u32) -> u32 {
+        while parent[x as usize] != x {
+            let p = parent[x as usize];
+            parent[x as usize] = parent[p as usize];
+            x = p;
+        }
+        x
+    }
+    fn uf_union(parent: &mut [u32], a: u32, b: u32) {
+        let ra = uf_find(parent, a);
+        let rb = uf_find(parent, b);
+        if ra != rb {
+            parent[rb as usize] = ra;
+        }
+    }
 
     for island in &islands {
         for &v in &island.verts {
             island_ids[v as usize] = island.id;
         }
-        // 1. Compute average normal of island -> initial planar tangent basis `(U, V)`.
-        let (mut nx, mut ny, mut nz) = (0.0f32, 0.0f32, 0.0f32);
-        for &ti in &island.tris {
-            let tb = ti as usize * 3;
+        let nt = island.tris.len();
+        if nt == 0 {
+            continue;
+        }
+        let n_corners = nt * 3;
+        let mut uf: Vec<u32> = (0..n_corners as u32).collect();
+        let mut edge_map: HashMap<(u32, u32), (u32, u32)> = HashMap::with_capacity(nt * 2);
+        for (lt, &gt) in island.tris.iter().enumerate() {
+            let tb = gt as usize * 3;
+            let vs = [geom.tri_indices[tb], geom.tri_indices[tb + 1], geom.tri_indices[tb + 2]];
+            for e in 0..3 {
+                let va = vs[e];
+                let vb = vs[(e + 1) % 3];
+                let key = if va < vb { (va, vb) } else { (vb, va) };
+                if seam_edges.contains(&key) {
+                    continue;
+                }
+                let ca = (lt * 3 + e) as u32;
+                let cb = (lt * 3 + (e + 1) % 3) as u32;
+                let pair = if va < vb { (ca, cb) } else { (cb, ca) };
+                if let Some(&(pa, pb)) = edge_map.get(&key) {
+                    uf_union(&mut uf, pa, pair.0);
+                    uf_union(&mut uf, pb, pair.1);
+                } else {
+                    edge_map.insert(key, pair);
+                }
+            }
+        }
+
+        // Compress seam-split corners into local UV vertices `0..nl`.
+        let mut root_to_lid = vec![u32::MAX; n_corners];
+        let mut corner_lid = vec![0u32; n_corners];
+        let mut lid_to_global: Vec<u32> = Vec::with_capacity(island.verts.len() + 32);
+        let mut is_pinned: Vec<bool> = Vec::with_capacity(island.verts.len() + 32);
+        for (lt, &gt) in island.tris.iter().enumerate() {
+            let tb = gt as usize * 3;
+            for k in 0..3 {
+                let lc = lt * 3 + k;
+                let root = uf_find(&mut uf, lc as u32) as usize;
+                let lid = if root_to_lid[root] == u32::MAX {
+                    let id = lid_to_global.len() as u32;
+                    root_to_lid[root] = id;
+                    let gv = geom.tri_indices[tb + k];
+                    lid_to_global.push(gv);
+                    is_pinned.push((gv as usize) < attrs.uv_pinned.len() && attrs.uv_pinned.get(gv as usize));
+                    id
+                } else {
+                    root_to_lid[root]
+                };
+                corner_lid[lc] = lid;
+            }
+        }
+        let nl = lid_to_global.len();
+        if nl < 3 {
+            continue;
+        }
+
+        // Build adjacency + boundary flags + exact local triangle gradient operators.
+        struct LscmTri {
+            lv: [u32; 3],
+            c: [[f64; 3]; 3],
+            k: [[f64; 3]; 3],
+        }
+        let mut ltris = Vec::with_capacity(nt);
+        let mut adj_lists: Vec<Vec<u32>> = vec![Vec::new(); nl];
+        let mut local_ec: HashMap<(u32, u32), u32> = HashMap::with_capacity(nt * 2);
+        let mut total_area = 0.0f64;
+
+        for (lt, &gt) in island.tris.iter().enumerate() {
+            let tb = gt as usize * 3;
             let a = geom.tri_indices[tb] as usize;
             let b = geom.tri_indices[tb + 1] as usize;
             let c = geom.tri_indices[tb + 2] as usize;
-            let e1 = [geom.px[b] - geom.px[a], geom.py[b] - geom.py[a], geom.pz[b] - geom.pz[a]];
-            let e2 = [geom.px[c] - geom.px[a], geom.py[c] - geom.py[a], geom.pz[c] - geom.pz[a]];
-            nx += e1[1] * e2[2] - e1[2] * e2[1];
-            ny += e1[2] * e2[0] - e1[0] * e2[2];
-            nz += e1[0] * e2[1] - e1[1] * e2[0];
+            let lv = [corner_lid[lt * 3], corner_lid[lt * 3 + 1], corner_lid[lt * 3 + 2]];
+            for e in 0..3 {
+                let u = lv[e];
+                let v = lv[(e + 1) % 3];
+                adj_lists[u as usize].push(v);
+                adj_lists[v as usize].push(u);
+                *local_ec.entry(if u < v { (u, v) } else { (v, u) }).or_insert(0) += 1;
+            }
+            let e1 = [(geom.px[b] - geom.px[a]) as f64, (geom.py[b] - geom.py[a]) as f64, (geom.pz[b] - geom.pz[a]) as f64];
+            let e2 = [(geom.px[c] - geom.px[a]) as f64, (geom.py[c] - geom.py[a]) as f64, (geom.pz[c] - geom.pz[a]) as f64];
+            let l1 = (e1[0] * e1[0] + e1[1] * e1[1] + e1[2] * e1[2]).sqrt();
+            if l1 < 1e-10 { continue; }
+            let inv_l1 = 1.0 / l1;
+            let x_ax = [e1[0] * inv_l1, e1[1] * inv_l1, e1[2] * inv_l1];
+            let x2 = e2[0] * x_ax[0] + e2[1] * x_ax[1] + e2[2] * x_ax[2];
+            let perp = [e2[0] - x_ax[0] * x2, e2[1] - x_ax[1] * x2, e2[2] - x_ax[2] * x2];
+            let y2 = (perp[0] * perp[0] + perp[1] * perp[1] + perp[2] * perp[2]).sqrt();
+            if y2 < 1e-10 { continue; }
+            let area = 0.5 * l1 * y2;
+            total_area += area;
+            let inv_det = 1.0 / (l1 * y2);
+            let d1 = [inv_l1, -x2 * inv_det];
+            let d2 = [0.0, 1.0 / y2];
+            let d0 = [-(d1[0] + d2[0]), -(d1[1] + d2[1])];
+            let d = [d0, d1, d2];
+            let mut cm = [[0.0f64; 3]; 3];
+            let mut km = [[0.0f64; 3]; 3];
+            for i in 0..3 {
+                for j in 0..3 {
+                    cm[i][j] = area * (d[i][0] * d[j][0] + d[i][1] * d[j][1]);
+                    km[i][j] = area * (d[i][0] * d[j][1] - d[i][1] * d[j][0]);
+                }
+            }
+            ltris.push(LscmTri { lv, c: cm, k: km });
         }
-        let nl = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-12);
-        let n = [nx / nl, ny / nl, nz / nl];
-        let (u_ax, v_ax) = tangent_basis(n);
 
-        // Initial conformal projection for unpinned vertices.
-        let mut pinned_set: HashSet<u32> = HashSet::new();
-        for &v in &island.verts {
-            let vu = v as usize;
-            if vu < attrs.uv_pinned.len() && attrs.uv_pinned.get(vu) {
-                pinned_set.insert(v);
-            } else {
-                let p = [geom.px[vu], geom.py[vu], geom.pz[vu]];
-                uvs[vu] = [
-                    p[0] * u_ax[0] + p[1] * u_ax[1] + p[2] * u_ax[2],
-                    p[0] * v_ax[0] + p[1] * v_ax[1] + p[2] * v_ax[2],
-                ];
+        // Determine pinned vertices (respect user pins; otherwise pick the two farthest boundary vertices!).
+        let mut uv = vec![[0.0f64; 2]; nl];
+        let mut pin_count = 0usize;
+        for i in 0..nl {
+            if is_pinned[i] {
+                if let Some(ref ev) = existing_vuv {
+                    let gv = lid_to_global[i] as usize;
+                    if gv < ev.len() {
+                        uv[i] = [ev[gv][0] as f64, ev[gv][1] as f64];
+                    }
+                }
+                pin_count += 1;
             }
         }
-
-        // If fewer than 2 vertices are user-pinned, automatically pin the two most distant vertices on the island!
-        if pinned_set.len() < 2 && island.verts.len() >= 2 {
-            let v0 = island.verts[0];
-            let mut far1 = v0;
-            let mut bd = -1.0f32;
-            for &v in &island.verts {
-                let d = vert_dist_sq(geom, v0 as usize, v as usize);
-                if d > bd {
-                    bd = d;
-                    far1 = v;
+        if pin_count < 2 {
+            let mut candidates: Vec<usize> = Vec::new();
+            for (&(u, v), &cnt) in &local_ec {
+                if cnt == 1 {
+                    candidates.push(u as usize);
+                    candidates.push(v as usize);
                 }
+            }
+            candidates.sort_unstable();
+            candidates.dedup();
+            if candidates.len() < 2 {
+                candidates = (0..nl).collect();
+            }
+            let c0 = candidates[0];
+            let mut far1 = c0;
+            let mut bd = -1.0f32;
+            for &c in &candidates {
+                let d = vert_dist_sq(geom, lid_to_global[c0] as usize, lid_to_global[c] as usize);
+                if d > bd { bd = d; far1 = c; }
             }
             let mut far2 = far1;
             bd = -1.0;
-            for &v in &island.verts {
-                let d = vert_dist_sq(geom, far1 as usize, v as usize);
-                if d > bd {
-                    bd = d;
-                    far2 = v;
-                }
+            for &c in &candidates {
+                let d = vert_dist_sq(geom, lid_to_global[far1] as usize, lid_to_global[c] as usize);
+                if d > bd { bd = d; far2 = c; }
             }
-            pinned_set.insert(far1);
-            pinned_set.insert(far2);
+            if far1 == far2 {
+                far2 = (far1 + 1) % nl;
+            }
+            let sep = bd.max(1e-6).sqrt() as f64;
+            if !is_pinned[far1] {
+                is_pinned[far1] = true;
+                uv[far1] = [0.0, 0.0];
+            }
+            if !is_pinned[far2] {
+                is_pinned[far2] = true;
+                uv[far2] = [sep, 0.0];
+            }
         }
 
-        // 2. Build cotangent-weighted conformal adjacency strictly within this island & relax!
-        let mut cot_adj: HashMap<u32, Vec<(u32, f32)>> = HashMap::with_capacity(island.verts.len());
-        for &ti in &island.tris {
-            let tb = ti as usize * 3;
-            let tri = [geom.tri_indices[tb], geom.tri_indices[tb + 1], geom.tri_indices[tb + 2]];
+        // Build sorted CSR sparsity pattern + assemble exact LSCM complex-block matrix `B_ij = [[c, -k], [k, c]]`.
+        let mut row_ptr = Vec::with_capacity(nl + 1);
+        let mut col_idx = Vec::with_capacity(nl * 8);
+        let mut diag_pos = vec![0u32; nl];
+        row_ptr.push(0u32);
+        for i in 0..nl {
+            let list = &mut adj_lists[i];
+            list.push(i as u32);
+            list.sort_unstable();
+            list.dedup();
+            for &nb in list.iter() {
+                if nb == i as u32 { diag_pos[i] = col_idx.len() as u32; }
+                col_idx.push(nb);
+            }
+            row_ptr.push(col_idx.len() as u32);
+        }
+        let nnz = col_idx.len();
+        let mut a_ck = vec![[0.0f64; 2]; nnz]; // [c_ij, k_ij] representing [[c, -k], [k, c]]
+        for lt in &ltris {
+            for i in 0..3 {
+                let vi = lt.lv[i] as usize;
+                let s = row_ptr[vi] as usize;
+                let e = row_ptr[vi + 1] as usize;
+                let cols = &col_idx[s..e];
+                for j in 0..3 {
+                    let off = cols.binary_search(&lt.lv[j]).unwrap_or(0);
+                    let slot = &mut a_ck[s + off];
+                    slot[0] += lt.c[i][j];
+                    slot[1] += lt.k[i][j];
+                }
+            }
+        }
+
+        // Build RHS from pinned Dirichlet boundary values: `A_ff * x_f = -A_fp * uv_p`.
+        let mut rhs = vec![[0.0f64; 2]; nl];
+        let mut inv_diag = vec![0.0f64; nl];
+        let reg = (total_area / nl.max(1) as f64) * 1e-9;
+        for i in 0..nl {
+            if is_pinned[i] { continue; }
+            let dpos = diag_pos[i] as usize;
+            a_ck[dpos][0] += reg;
+            a_ck[dpos][1] = 0.0;
+            inv_diag[i] = if a_ck[dpos][0] > 1e-24 { 1.0 / a_ck[dpos][0] } else { 1.0 };
+            let s = row_ptr[i] as usize;
+            let e = row_ptr[i + 1] as usize;
+            let (mut bx, mut by) = (0.0f64, 0.0f64);
+            for idx in s..e {
+                let nb = col_idx[idx] as usize;
+                if is_pinned[nb] {
+                    let [c, k] = a_ck[idx];
+                    let pv = uv[nb];
+                    bx -= c * pv[0] - k * pv[1];
+                    by -= k * pv[0] + c * pv[1];
+                }
+            }
+            rhs[i] = [bx, by];
+        }
+
+        // Solve exact global SPD LSCM system via `f64` SSOR-PCG!
+        let apply_ssor = |r_in: &[[f64; 2]], z_out: &mut [[f64; 2]]| {
+            for i in 0..nl {
+                if is_pinned[i] { z_out[i] = [0.0, 0.0]; continue; }
+                let s = row_ptr[i] as usize;
+                let dpos = diag_pos[i] as usize;
+                let (mut sx, mut sy) = (r_in[i][0], r_in[i][1]);
+                for idx in s..dpos {
+                    let nb = col_idx[idx] as usize;
+                    if !is_pinned[nb] {
+                        let [c, k] = a_ck[idx];
+                        let v = z_out[nb];
+                        sx -= c * v[0] - k * v[1];
+                        sy -= k * v[0] + c * v[1];
+                    }
+                }
+                let inv = inv_diag[i];
+                z_out[i] = [sx * inv, sy * inv];
+            }
+            for i in (0..nl).rev() {
+                if is_pinned[i] { continue; }
+                let dpos = diag_pos[i] as usize;
+                let e = row_ptr[i + 1] as usize;
+                let dc = a_ck[dpos][0];
+                let (mut sx, mut sy) = (dc * z_out[i][0], dc * z_out[i][1]);
+                for idx in (dpos + 1)..e {
+                    let nb = col_idx[idx] as usize;
+                    if !is_pinned[nb] {
+                        let [c, k] = a_ck[idx];
+                        let v = z_out[nb];
+                        sx -= c * v[0] - k * v[1];
+                        sy -= k * v[0] + c * v[1];
+                    }
+                }
+                let inv = inv_diag[i];
+                z_out[i] = [sx * inv, sy * inv];
+            }
+        };
+
+        let mut r = rhs.clone();
+        let mut z = vec![[0.0f64; 2]; nl];
+        apply_ssor(&r, &mut z);
+        let mut p = z.clone();
+        let mut ap = vec![[0.0f64; 2]; nl];
+        let mut rz = 0.0f64;
+        let mut b2 = 0.0f64;
+        for i in 0..nl {
+            if is_pinned[i] { continue; }
+            rz += r[i][0] * z[i][0] + r[i][1] * z[i][1];
+            b2 += rhs[i][0] * rhs[i][0] + rhs[i][1] * rhs[i][1];
+        }
+        let r_tol2 = (b2 * 1e-10).max(1e-22);
+        let max_cg = (relax_iters as usize * 12).clamp(120, 400);
+        for _ in 0..max_cg {
+            let mut pap = 0.0f64;
+            for i in 0..nl {
+                if is_pinned[i] { continue; }
+                let s = row_ptr[i] as usize;
+                let e = row_ptr[i + 1] as usize;
+                let (mut ax, mut ay) = (0.0f64, 0.0f64);
+                for idx in s..e {
+                    let nb = col_idx[idx] as usize;
+                    if !is_pinned[nb] {
+                        let [c, k] = a_ck[idx];
+                        let v = p[nb];
+                        ax += c * v[0] - k * v[1];
+                        ay += k * v[0] + c * v[1];
+                    }
+                }
+                ap[i] = [ax, ay];
+                pap += p[i][0] * ax + p[i][1] * ay;
+            }
+            if pap <= 1e-28 { break; }
+            let alpha = rz / pap;
+            let mut r2 = 0.0f64;
+            for i in 0..nl {
+                if is_pinned[i] { continue; }
+                uv[i][0] += alpha * p[i][0];
+                uv[i][1] += alpha * p[i][1];
+                r[i][0] -= alpha * ap[i][0];
+                r[i][1] -= alpha * ap[i][1];
+                r2 += r[i][0] * r[i][0] + r[i][1] * r[i][1];
+            }
+            if r2 <= r_tol2 { break; }
+            apply_ssor(&r, &mut z);
+            let mut new_rz = 0.0f64;
+            for i in 0..nl {
+                if is_pinned[i] { continue; }
+                new_rz += r[i][0] * z[i][0] + r[i][1] * z[i][1];
+            }
+            let beta = if rz > 1e-28 { new_rz / rz } else { 0.0 };
+            for i in 0..nl {
+                if is_pinned[i] { continue; }
+                p[i][0] = z[i][0] + beta * p[i][0];
+                p[i][1] = z[i][1] + beta * p[i][1];
+            }
+            rz = new_rz;
+        }
+
+        // Write seam-split corner UVs!
+        for (lt, &gt) in island.tris.iter().enumerate() {
+            let tb = gt as usize * 3;
             for k in 0..3 {
-                let i = tri[k];
-                let j = tri[(k + 1) % 3];
-                let opp = tri[(k + 2) % 3];
-                let w = cotangent_weight(geom, opp as usize, i as usize, j as usize).clamp(0.05, 50.0);
-                cot_adj.entry(i).or_default().push((j, w));
-                cot_adj.entry(j).or_default().push((i, w));
-            }
-        }
-
-        let iters = relax_iters.clamp(1, 100);
-        for _ in 0..iters {
-            for &v in &island.verts {
-                if pinned_set.contains(&v) {
-                    continue;
-                }
-                if let Some(nbs) = cot_adj.get(&v) {
-                    let (mut su, mut sv, mut sw) = (0.0f32, 0.0f32, 0.0f32);
-                    for &(nb, w) in nbs {
-                        su += uvs[nb as usize][0] * w;
-                        sv += uvs[nb as usize][1] * w;
-                        sw += w;
-                    }
-                    if sw > 1e-8 {
-                        uvs[v as usize] = [su / sw, sv / sw];
-                    }
-                }
+                let q = uv[corner_lid[lt * 3 + k] as usize];
+                corner_uvs[tb + k] = [q[0] as f32, q[1] as f32];
             }
         }
     }
 
-    attrs.columns.insert((AttrDomain::Vertex, semantic::UV0.to_string()), AttrColumn::Vec2(uvs));
     attrs.columns.insert((AttrDomain::Vertex, semantic::UV_ISLAND.to_string()), AttrColumn::U32(island_ids));
-    uv_pack_islands_to_region(geom, &islands, attrs, dirty, margin, [0.0, 0.0], [1.0, 1.0], true);
+    uv_pack_corner_islands(geom, &islands, &mut corner_uvs, margin, [0.0, 0.0], [1.0, 1.0], true);
+    crate::uv_ext::store_corner_uvs(geom, attrs, dirty, corner_uvs);
     islands.len() as u32
 }
 
@@ -1076,18 +1340,6 @@ fn tri_area_3d(g: &GeometryStore, a: usize, b: usize, c: usize) -> f32 {
     let cy = e1[2] * e2[0] - e1[0] * e2[2];
     let cz = e1[0] * e2[1] - e1[1] * e2[0];
     0.5 * (cx * cx + cy * cy + cz * cz).sqrt()
-}
-
-#[inline]
-fn cotangent_weight(g: &GeometryStore, opp: usize, a: usize, b: usize) -> f32 {
-    let u = [g.px[a] - g.px[opp], g.py[a] - g.py[opp], g.pz[a] - g.pz[opp]];
-    let v = [g.px[b] - g.px[opp], g.py[b] - g.py[opp], g.pz[b] - g.pz[opp]];
-    let d = dot3(u, v);
-    let cx = u[1] * v[2] - u[2] * v[1];
-    let cy = u[2] * v[0] - u[0] * v[2];
-    let cz = u[0] * v[1] - u[1] * v[0];
-    let s = (cx * cx + cy * cy + cz * cz).sqrt().max(1e-6);
-    0.5 * d / s
 }
 
 #[inline]

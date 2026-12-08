@@ -213,6 +213,8 @@ class DittoScene(private val native: DittoMeshNative) : AutoCloseable {
         native.dmSkeletonRecalculateRoll.invokeExact(skelPtr, mode, cx, cy, cz) as Int
     fun skeletonComputeEnvelopeWeights(skelPtr: MemorySegment, meshId: Long): Boolean =
         (native.dmSkeletonComputeEnvelopeWeights.invokeExact(skelPtr, scenePtr, meshId) as Int) != 0
+    fun skeletonComputeHeatWeights(skelPtr: MemorySegment, meshId: Long, diffusionStrength: Int = 6): Boolean =
+        (native.dmSkeletonComputeHeatWeights.invokeExact(skelPtr, scenePtr, meshId, diffusionStrength) as Int) != 0
     fun skeletonEvaluateAndSkin(skelPtr: MemorySegment, meshId: Long, useDqs: Boolean = true): Boolean =
         (native.dmSkeletonEvaluateAndSkin.invokeExact(skelPtr, scenePtr, meshId, if (useDqs) 1 else 0) as Int) != 0
     fun skeletonDeformBBones(skelPtr: MemorySegment, meshId: Long): Boolean =
