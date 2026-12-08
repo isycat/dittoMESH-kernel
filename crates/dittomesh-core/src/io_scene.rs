@@ -940,3 +940,420 @@ pub fn import_fbx_ascii(src: &str) -> Result<SceneAsset, String> {
     let skeleton = if skel.bones.is_empty() { None } else { Some(skel) };
     Ok(SceneAsset { mesh, skeleton, actions: Vec::new() })
 }
+
+// ============================================================================
+// 4. Autodesk FBX Binary 7.4 / 7.5 (`.fbx` Kaydara Binary) Export & Import!
+// ============================================================================
+
+const FBX_BIN_MAGIC: &[u8; 23] = b"Kaydara FBX Binary  \0\x1a\0";
+
+#[derive(Debug, Clone)]
+enum FbxProp {
+    I32(i32),
+    I64(i64),
+    F64(f64),
+    Str(String),
+    ArrF64(Vec<f64>),
+    ArrI32(Vec<i32>),
+    Other,
+}
+
+#[derive(Debug, Clone)]
+struct FbxNode {
+    name: String,
+    props: Vec<FbxProp>,
+    children: Vec<FbxNode>,
+}
+
+fn fbx_write_node(out: &mut Vec<u8>, node: &FbxNode, compress_arrays: bool) {
+    let hdr_pos = out.len();
+    out.extend_from_slice(&[0u8; 12]); // end_offset, num_props, prop_list_len
+    let name_b = node.name.as_bytes();
+    out.push(name_b.len().min(255) as u8);
+    out.extend_from_slice(&name_b[..name_b.len().min(255)]);
+
+    let prop_start = out.len();
+    for p in &node.props {
+        match p {
+            FbxProp::I32(v) => {
+                out.push(b'I');
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            FbxProp::I64(v) => {
+                out.push(b'L');
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            FbxProp::F64(v) => {
+                out.push(b'D');
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            FbxProp::Str(s) => {
+                out.push(b'S');
+                let sb = s.as_bytes();
+                out.extend_from_slice(&(sb.len() as u32).to_le_bytes());
+                out.extend_from_slice(sb);
+            }
+            FbxProp::ArrF64(arr) => {
+                out.push(b'd');
+                let mut raw = Vec::with_capacity(arr.len() * 8);
+                for &v in arr { raw.extend_from_slice(&v.to_le_bytes()); }
+                out.extend_from_slice(&(arr.len() as u32).to_le_bytes());
+                if compress_arrays && raw.len() > 64 {
+                    let z = crate::image_io::zlib_encode_stored(&raw);
+                    out.extend_from_slice(&1u32.to_le_bytes());
+                    out.extend_from_slice(&(z.len() as u32).to_le_bytes());
+                    out.extend_from_slice(&z);
+                } else {
+                    out.extend_from_slice(&0u32.to_le_bytes());
+                    out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+                    out.extend_from_slice(&raw);
+                }
+            }
+            FbxProp::ArrI32(arr) => {
+                out.push(b'i');
+                let mut raw = Vec::with_capacity(arr.len() * 4);
+                for &v in arr { raw.extend_from_slice(&v.to_le_bytes()); }
+                out.extend_from_slice(&(arr.len() as u32).to_le_bytes());
+                if compress_arrays && raw.len() > 64 {
+                    let z = crate::image_io::zlib_encode_stored(&raw);
+                    out.extend_from_slice(&1u32.to_le_bytes());
+                    out.extend_from_slice(&(z.len() as u32).to_le_bytes());
+                    out.extend_from_slice(&z);
+                } else {
+                    out.extend_from_slice(&0u32.to_le_bytes());
+                    out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+                    out.extend_from_slice(&raw);
+                }
+            }
+            FbxProp::Other => {}
+        }
+    }
+    let prop_len = (out.len() - prop_start) as u32;
+    if !node.children.is_empty() {
+        for ch in &node.children {
+            fbx_write_node(out, ch, compress_arrays);
+        }
+        out.extend_from_slice(&[0u8; 13]); // v7.4 null sentinel
+    }
+    let end_off = out.len() as u32;
+    out[hdr_pos..hdr_pos + 4].copy_from_slice(&end_off.to_le_bytes());
+    out[hdr_pos + 4..hdr_pos + 8].copy_from_slice(&(node.props.len() as u32).to_le_bytes());
+    out[hdr_pos + 8..hdr_pos + 12].copy_from_slice(&prop_len.to_le_bytes());
+}
+
+/// Exports `Mesh` (plus optional `Skeleton`) as standard **Kaydara FBX Binary 7.4 (`.fbx`)**
+/// with zlib-compressed vertex/index/UV arrays!
+pub fn export_fbx_binary(mesh: &Mesh, skeleton: Option<&Skeleton>) -> Vec<u8> {
+    let g = &mesh.geom;
+    let vc = g.vertex_count();
+    let tc = g.tri_count();
+    let mut out = Vec::with_capacity(vc * 32 + tc * 16 + 1024);
+    out.extend_from_slice(FBX_BIN_MAGIC);
+    out.extend_from_slice(&7400u32.to_le_bytes());
+
+    let mut verts_d = Vec::with_capacity(vc * 3);
+    for v in 0..vc {
+        verts_d.push(g.px[v] as f64);
+        verts_d.push(g.py[v] as f64);
+        verts_d.push(g.pz[v] as f64);
+    }
+    let mut pvi = Vec::with_capacity(tc * 3);
+    for t in 0..tc {
+        let tb = t * 3;
+        pvi.push(g.tri_indices[tb] as i32);
+        pvi.push(g.tri_indices[tb + 1] as i32);
+        pvi.push(-(g.tri_indices[tb + 2] as i32) - 1);
+    }
+
+    let mut geom_children = vec![
+        FbxNode { name: "Vertices".into(), props: vec![FbxProp::ArrF64(verts_d)], children: Vec::new() },
+        FbxNode { name: "PolygonVertexIndex".into(), props: vec![FbxProp::ArrI32(pvi)], children: Vec::new() },
+    ];
+    if let Some(uvs) = mesh.attrs.get_vec2(AttrDomain::Vertex, semantic::UV0) {
+        if uvs.len() == vc {
+            let mut uv_d = Vec::with_capacity(vc * 2);
+            for uv in uvs { uv_d.push(uv[0] as f64); uv_d.push(uv[1] as f64); }
+            geom_children.push(FbxNode {
+                name: "LayerElementUV".into(),
+                props: vec![FbxProp::I32(0)],
+                children: vec![FbxNode { name: "UV".into(), props: vec![FbxProp::ArrF64(uv_d)], children: Vec::new() }],
+            });
+        }
+    }
+
+    let mut obj_children = vec![FbxNode {
+        name: "Geometry".into(),
+        props: vec![FbxProp::I64(1001), FbxProp::Str(format!("{}\0\x01Geometry", mesh.name)), FbxProp::Str("Mesh".into())],
+        children: geom_children,
+    }];
+    if let Some(skel) = skeleton {
+        for (bi, b) in skel.bones.iter().enumerate() {
+            obj_children.push(FbxNode {
+                name: "Model".into(),
+                props: vec![FbxProp::I64(2000 + bi as i64), FbxProp::Str(format!("{}\0\x01Model", b.name)), FbxProp::Str("LimbNode".into())],
+                children: vec![FbxNode {
+                    name: "Properties70".into(),
+                    props: Vec::new(),
+                    children: vec![FbxNode {
+                        name: "P".into(),
+                        props: vec![
+                            FbxProp::Str("Lcl Translation".into()),
+                            FbxProp::Str("Lcl Translation".into()),
+                            FbxProp::Str(String::new()),
+                            FbxProp::Str("A".into()),
+                            FbxProp::F64(b.head[0] as f64),
+                            FbxProp::F64(b.head[1] as f64),
+                            FbxProp::F64(b.head[2] as f64),
+                        ],
+                        children: Vec::new(),
+                    }],
+                }],
+            });
+        }
+    }
+
+    let hdr_node = FbxNode {
+        name: "FBXHeaderExtension".into(),
+        props: Vec::new(),
+        children: vec![FbxNode { name: "FBXVersion".into(), props: vec![FbxProp::I32(7400)], children: Vec::new() }],
+    };
+    let objs_node = FbxNode { name: "Objects".into(), props: Vec::new(), children: obj_children };
+    fbx_write_node(&mut out, &hdr_node, true);
+    fbx_write_node(&mut out, &objs_node, true);
+    out.extend_from_slice(&[0u8; 13]); // Root null sentinel
+    out
+}
+
+fn fbx_read_node(b: &[u8], pos: &mut usize, is_64: bool, depth: usize) -> Result<Option<FbxNode>, String> {
+    if depth > 64 { return Err("FBX binary nesting depth exceeded".into()); }
+    let hdr_sz = if is_64 { 25 } else { 13 };
+    if pos.checked_add(hdr_sz).is_none_or(|e| e > b.len()) {
+        return Err("truncated FBX binary node header".into());
+    }
+    let (end_off, num_props, prop_len, name_len) = if is_64 {
+        let e = u64::from_le_bytes(b[*pos..*pos + 8].try_into().unwrap()) as usize;
+        let np = u64::from_le_bytes(b[*pos + 8..*pos + 16].try_into().unwrap()) as usize;
+        let pl = u64::from_le_bytes(b[*pos + 16..*pos + 24].try_into().unwrap()) as usize;
+        let nl = b[*pos + 24] as usize;
+        *pos += 25;
+        (e, np, pl, nl)
+    } else {
+        let e = u32::from_le_bytes(b[*pos..*pos + 4].try_into().unwrap()) as usize;
+        let np = u32::from_le_bytes(b[*pos + 4..*pos + 8].try_into().unwrap()) as usize;
+        let pl = u32::from_le_bytes(b[*pos + 8..*pos + 12].try_into().unwrap()) as usize;
+        let nl = b[*pos + 12] as usize;
+        *pos += 13;
+        (e, np, pl, nl)
+    };
+    if end_off == 0 && num_props == 0 && prop_len == 0 && name_len == 0 {
+        return Ok(None); // Null sentinel
+    }
+    if end_off > b.len() || end_off < *pos || pos.checked_add(name_len).is_none_or(|e| e > end_off) {
+        return Err("invalid FBX binary node bounds".into());
+    }
+    let name = String::from_utf8_lossy(&b[*pos..*pos + name_len]).to_string();
+    *pos += name_len;
+    let props_end = pos.checked_add(prop_len).ok_or("FBX prop_len overflow")?;
+    if props_end > end_off { return Err("FBX prop_len exceeds end_offset".into()); }
+
+    let mut props = Vec::with_capacity(num_props.min(1024));
+    for _ in 0..num_props {
+        if *pos >= props_end { return Err("truncated FBX property".into()); }
+        let code = b[*pos];
+        *pos += 1;
+        let prop = match code {
+            b'Y' => { if *pos + 2 > props_end { return Err("truncated Y".into()); } *pos += 2; FbxProp::Other }
+            b'C' => { if *pos + 1 > props_end { return Err("truncated C".into()); } *pos += 1; FbxProp::Other }
+            b'I' => {
+                if *pos + 4 > props_end { return Err("truncated I".into()); }
+                let v = i32::from_le_bytes(b[*pos..*pos + 4].try_into().unwrap());
+                *pos += 4;
+                FbxProp::I32(v)
+            }
+            b'F' => {
+                if *pos + 4 > props_end { return Err("truncated F".into()); }
+                let v = f32::from_le_bytes(b[*pos..*pos + 4].try_into().unwrap()) as f64;
+                *pos += 4;
+                FbxProp::F64(v)
+            }
+            b'D' => {
+                if *pos + 8 > props_end { return Err("truncated D".into()); }
+                let v = f64::from_le_bytes(b[*pos..*pos + 8].try_into().unwrap());
+                *pos += 8;
+                FbxProp::F64(v)
+            }
+            b'L' => {
+                if *pos + 8 > props_end { return Err("truncated L".into()); }
+                let v = i64::from_le_bytes(b[*pos..*pos + 8].try_into().unwrap());
+                *pos += 8;
+                FbxProp::I64(v)
+            }
+            b'S' | b'R' => {
+                if *pos + 4 > props_end { return Err("truncated S/R len".into()); }
+                let sl = u32::from_le_bytes(b[*pos..*pos + 4].try_into().unwrap()) as usize;
+                *pos += 4;
+                if pos.checked_add(sl).is_none_or(|e| e > props_end) { return Err("truncated S/R payload".into()); }
+                let s = String::from_utf8_lossy(&b[*pos..*pos + sl]).to_string();
+                *pos += sl;
+                if code == b'S' { FbxProp::Str(s) } else { FbxProp::Other }
+            }
+            b'd' | b'f' | b'i' | b'l' | b'b' => {
+                if *pos + 12 > props_end { return Err("truncated FBX array header".into()); }
+                let arr_len = u32::from_le_bytes(b[*pos..*pos + 4].try_into().unwrap()) as usize;
+                let encoding = u32::from_le_bytes(b[*pos + 4..*pos + 8].try_into().unwrap());
+                let comp_len = u32::from_le_bytes(b[*pos + 8..*pos + 12].try_into().unwrap()) as usize;
+                *pos += 12;
+                if pos.checked_add(comp_len).is_none_or(|e| e > props_end) { return Err("truncated FBX array payload".into()); }
+                let raw_slice = &b[*pos..*pos + comp_len];
+                *pos += comp_len;
+                let decoded_owned;
+                let raw = if encoding == 1 {
+                    decoded_owned = crate::image_io::zlib_decode(raw_slice)?;
+                    decoded_owned.as_slice()
+                } else if encoding == 0 {
+                    raw_slice
+                } else {
+                    return Err(format!("unsupported FBX array encoding {encoding}"));
+                };
+                match code {
+                    b'd' => {
+                        if arr_len.checked_mul(8).is_none_or(|n| n > raw.len()) { return Err("truncated f64 FBX array".into()); }
+                        let v: Vec<f64> = (0..arr_len).map(|k| f64::from_le_bytes(raw[k * 8..k * 8 + 8].try_into().unwrap())).collect();
+                        FbxProp::ArrF64(v)
+                    }
+                    b'f' => {
+                        if arr_len.checked_mul(4).is_none_or(|n| n > raw.len()) { return Err("truncated f32 FBX array".into()); }
+                        let v: Vec<f64> = (0..arr_len).map(|k| f32::from_le_bytes(raw[k * 4..k * 4 + 4].try_into().unwrap()) as f64).collect();
+                        FbxProp::ArrF64(v)
+                    }
+                    b'i' => {
+                        if arr_len.checked_mul(4).is_none_or(|n| n > raw.len()) { return Err("truncated i32 FBX array".into()); }
+                        let v: Vec<i32> = (0..arr_len).map(|k| i32::from_le_bytes(raw[k * 4..k * 4 + 4].try_into().unwrap())).collect();
+                        FbxProp::ArrI32(v)
+                    }
+                    _ => FbxProp::Other,
+                }
+            }
+            c => return Err(format!("unknown FBX binary property type 0x{c:02X}")),
+        };
+        props.push(prop);
+    }
+    *pos = props_end;
+
+    let mut children = Vec::new();
+    while *pos < end_off {
+        if let Some(ch) = fbx_read_node(b, pos, is_64, depth + 1)? {
+            children.push(ch);
+        } else {
+            break;
+        }
+    }
+    *pos = end_off;
+    Ok(Some(FbxNode { name, props, children }))
+}
+
+/// Imports a **Kaydara FBX Binary 7.4 / 7.5+ (`.fbx`)** file (both uncompressed & zlib-compressed arrays!)
+/// into `SceneAsset` (Mesh + UVs + `LimbNode` `Skeleton`)!
+pub fn import_fbx_binary(bytes: &[u8]) -> Result<SceneAsset, String> {
+    if bytes.len() < 27 || &bytes[0..23] != FBX_BIN_MAGIC {
+        return Err("invalid FBX binary magic header".into());
+    }
+    let version = u32::from_le_bytes(bytes[23..27].try_into().unwrap());
+    let is_64 = version >= 7500;
+    let mut pos = 27usize;
+    let mut roots = Vec::new();
+    while pos < bytes.len() {
+        let Some(node) = fbx_read_node(bytes, &mut pos, is_64, 0)? else { break; };
+        roots.push(node);
+    }
+
+    let mut verts: Vec<[f32; 3]> = Vec::new();
+    let mut pvi: Vec<i32> = Vec::new();
+    let mut uvs: Vec<[f32; 2]> = Vec::new();
+    let mut skel = Skeleton::new("FbxBinSkeleton");
+
+    if let Some(objs) = roots.iter().find(|n| n.name == "Objects") {
+        for ch in &objs.children {
+            if ch.name == "Geometry" && verts.is_empty() {
+                for gch in &ch.children {
+                    match gch.name.as_str() {
+                        "Vertices" => {
+                            if let Some(FbxProp::ArrF64(a)) = gch.props.first() {
+                                verts = a.chunks_exact(3).map(|c| [c[0] as f32, c[1] as f32, c[2] as f32]).collect();
+                            }
+                        }
+                        "PolygonVertexIndex" => {
+                            if let Some(FbxProp::ArrI32(a)) = gch.props.first() {
+                                pvi = a.clone();
+                            }
+                        }
+                        "LayerElementUV" => {
+                            if let Some(uv_n) = gch.children.iter().find(|n| n.name == "UV") {
+                                if let Some(FbxProp::ArrF64(a)) = uv_n.props.first() {
+                                    uvs = a.chunks_exact(2).map(|c| [c[0] as f32, c[1] as f32]).collect();
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            } else if ch.name == "Model" {
+                let is_limb = ch.props.iter().any(|p| matches!(p, FbxProp::Str(s) if s == "LimbNode"));
+                if is_limb {
+                    let bname = ch.props.get(1)
+                        .and_then(|p| if let FbxProp::Str(s) = p { Some(s.split('\0').next().unwrap_or("Bone").to_string()) } else { None })
+                        .unwrap_or_else(|| "Bone".into());
+                    let mut head = [0.0f32; 3];
+                    if let Some(p70) = ch.children.iter().find(|n| n.name == "Properties70") {
+                        for pn in &p70.children {
+                            if matches!(pn.props.first(), Some(FbxProp::Str(s)) if s == "Lcl Translation") {
+                                let fs: Vec<f32> = pn.props.iter().filter_map(|p| if let FbxProp::F64(v) = p { Some(*v as f32) } else { None }).collect();
+                                if fs.len() >= 3 {
+                                    head = [fs[fs.len() - 3], fs[fs.len() - 2], fs[fs.len() - 1]];
+                                }
+                            }
+                        }
+                    }
+                    let parent = if skel.bones.is_empty() { None } else { Some((skel.bones.len() - 1) as u16) };
+                    skel.add_bone(&bname, parent, head, [head[0], head[1] + 0.25, head[2]], 0.0);
+                }
+            }
+        }
+    }
+
+    if verts.is_empty() {
+        return Err("no Geometry Vertices found in binary FBX".into());
+    }
+    let max_v = verts.len() as u32;
+    let mut offsets = vec![0u32];
+    let mut flat = Vec::with_capacity(pvi.len());
+    let mut poly = Vec::new();
+    for iv in pvi {
+        if iv < 0 {
+            poly.push((!iv) as u32);
+            if poly.len() >= 3 && poly.iter().all(|&vi| vi < max_v) {
+                flat.extend_from_slice(&poly);
+                offsets.push(flat.len() as u32);
+            }
+            poly.clear();
+        } else {
+            poly.push(iv as u32);
+        }
+    }
+    let mut mesh = Mesh::from_polygons("FbxBinMesh", &verts, &offsets, &flat);
+    if uvs.len() == verts.len() {
+        mesh.attrs.columns.insert((AttrDomain::Vertex, semantic::UV0.to_string()), AttrColumn::Vec2(uvs));
+    }
+    let skeleton = if skel.bones.is_empty() { None } else { Some(skel) };
+    Ok(SceneAsset { mesh, skeleton, actions: Vec::new() })
+}
+
+/// Auto-detects **Binary FBX 7.4/7.5+** vs **ASCII FBX** and imports into `SceneAsset`!
+pub fn import_fbx_auto(bytes: &[u8]) -> Result<SceneAsset, String> {
+    if bytes.len() >= 23 && &bytes[0..23] == FBX_BIN_MAGIC {
+        import_fbx_binary(bytes)
+    } else {
+        let s = std::str::from_utf8(bytes).map_err(|_| "invalid UTF-8 in ASCII FBX")?;
+        import_fbx_ascii(s)
+    }
+}

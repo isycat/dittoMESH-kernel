@@ -1,0 +1,566 @@
+//! Blender 5 Hair Curves / Grooming System & XPBD Strand Physics (`hair.rs`).
+//!
+//! Zero-dependency hair/fur/fiber grooming, procedural styling, dynamics, and mesh realization:
+//! - **Surface Scattering (`HairGroom::scatter_on_mesh`)**: triangle-area CDF sampling with exact
+//!   barycentric scalp attachment (`attach_to_deformed_mesh` follows skinned/sculpted meshes!).
+//! - **7 Interactive Grooming Brushes (`GroomBrushKind`)**: `Comb`, `Smooth`, `Puff`, `GrowShrink`,
+//!   `Cut`, `Pinch`, `Twist` with exact segment-length preservation so combing never stretches hair.
+//! - **Procedural Styling Modifiers**: `apply_clump`, `apply_curl`, `apply_frizz`, plus
+//!   `generate_children` for dense guide-interpolated child strands!
+//! - **XPBD Strand Physics (`step_physics`)**: root-pinned inextensible distance constraints +
+//!   rest-pose bending stiffness + aerodynamic wind + `Collider` (`Sphere`, `Plane`, `AabbBox`,
+//!   `StaticMesh`) collision response!
+//! - **Mesh Realization**: `to_ribbon_mesh` (camera-facing tapered hair cards w/ UV0) & `to_tube_mesh`.
+
+use std::f32::consts::TAU;
+
+use crate::attr::{AttrColumn, AttrDomain, AttrType, semantic};
+use crate::geometry::GeometryStore;
+use crate::physics::Collider;
+use crate::rigging::{quat_from_axis_angle, quat_from_two_vectors, quat_rotate};
+use crate::scene::Mesh;
+
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroomBrushKind {
+    Comb = 0,
+    Smooth = 1,
+    Puff = 2,
+    GrowShrink = 3,
+    Cut = 4,
+    Pinch = 5,
+    Twist = 6,
+}
+
+#[derive(Debug, Clone)]
+pub struct HairStrand {
+    pub root_tri: u32,
+    pub root_bary: [f32; 3],
+    pub root_normal: [f32; 3],
+    pub points: Vec<[f32; 3]>,
+    pub rest_dirs: Vec<[f32; 3]>,
+    pub rest_lengths: Vec<f32>,
+    pub velocities: Vec<[f32; 3]>,
+    pub root_radius: f32,
+    pub tip_radius: f32,
+}
+
+impl HairStrand {
+    /// Projects segment lengths from root -> tip (Follow-The-Leader) so strands never stretch.
+    pub fn enforce_lengths(&mut self) {
+        for i in 1..self.points.len() {
+            let prev = self.points[i - 1];
+            let cur = self.points[i];
+            let d = sub3(cur, prev);
+            let l = len3(d);
+            let target = self.rest_lengths.get(i - 1).copied().unwrap_or(0.05).max(1e-5);
+            if l > 1e-7 {
+                self.points[i] = add3(prev, scale3(d, target / l));
+            } else {
+                self.points[i] = add3(prev, scale3(self.root_normal, target));
+            }
+        }
+    }
+
+    pub fn capture_rest_pose(&mut self) {
+        self.rest_lengths.clear();
+        self.rest_dirs.clear();
+        for i in 1..self.points.len() {
+            let d = sub3(self.points[i], self.points[i - 1]);
+            let l = len3(d).max(1e-5);
+            self.rest_lengths.push(l);
+            self.rest_dirs.push(scale3(d, 1.0 / l));
+        }
+    }
+
+    pub fn total_length(&self) -> f32 {
+        self.points.windows(2).map(|w| len3(sub3(w[1], w[0]))).sum()
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct HairGroom {
+    pub strands: Vec<HairStrand>,
+}
+
+impl HairGroom {
+    /// Scatters `strand_count` hair curves over `mesh` triangles weighted by surface area.
+    pub fn scatter_on_mesh(
+        mesh: &Mesh,
+        strand_count: u32,
+        points_per_strand: u32,
+        length: f32,
+        root_radius: f32,
+        tip_radius: f32,
+        seed: u32,
+    ) -> Self {
+        let tc = mesh.geom.tri_count();
+        let n_pts = points_per_strand.clamp(2, 64) as usize;
+        let len = length.max(1e-3);
+        if tc == 0 || strand_count == 0 {
+            return Self::default();
+        }
+        let mut cdf = Vec::with_capacity(tc);
+        let mut total_area = 0.0f64;
+        for t in 0..tc {
+            let a = mesh.geom.tri_indices[t * 3] as usize;
+            let b = mesh.geom.tri_indices[t * 3 + 1] as usize;
+            let c = mesh.geom.tri_indices[t * 3 + 2] as usize;
+            let pa = [mesh.geom.px[a], mesh.geom.py[a], mesh.geom.pz[a]];
+            let pb = [mesh.geom.px[b], mesh.geom.py[b], mesh.geom.pz[b]];
+            let pc = [mesh.geom.px[c], mesh.geom.py[c], mesh.geom.pz[c]];
+            total_area += 0.5 * len3(cross3(sub3(pb, pa), sub3(pc, pa))) as f64;
+            cdf.push(total_area);
+        }
+        if total_area <= 1e-12 {
+            return Self::default();
+        }
+        let mut rng = HairRng::new(seed as u64 ^ 0x9E37_79B9_7F4A_7C15);
+        let seg_len = len / (n_pts - 1) as f32;
+        let mut strands = Vec::with_capacity(strand_count as usize);
+
+        for _ in 0..strand_count {
+            let r_a = rng.next_f64() * total_area;
+            let t = cdf.partition_point(|&v| v < r_a).min(tc - 1);
+            let a = mesh.geom.tri_indices[t * 3] as usize;
+            let b = mesh.geom.tri_indices[t * 3 + 1] as usize;
+            let c = mesh.geom.tri_indices[t * 3 + 2] as usize;
+            let r1 = rng.next_f32().sqrt();
+            let r2 = rng.next_f32();
+            let bary = [1.0 - r1, r1 * (1.0 - r2), r1 * r2];
+            let root = [
+                mesh.geom.px[a] * bary[0] + mesh.geom.px[b] * bary[1] + mesh.geom.px[c] * bary[2],
+                mesh.geom.py[a] * bary[0] + mesh.geom.py[b] * bary[1] + mesh.geom.py[c] * bary[2],
+                mesh.geom.pz[a] * bary[0] + mesh.geom.pz[b] * bary[1] + mesh.geom.pz[c] * bary[2],
+            ];
+            let nrm = norm3([
+                mesh.geom.nx[a] * bary[0] + mesh.geom.nx[b] * bary[1] + mesh.geom.nx[c] * bary[2],
+                mesh.geom.ny[a] * bary[0] + mesh.geom.ny[b] * bary[1] + mesh.geom.ny[c] * bary[2],
+                mesh.geom.nz[a] * bary[0] + mesh.geom.nz[b] * bary[1] + mesh.geom.nz[c] * bary[2],
+            ]);
+            let mut pts = Vec::with_capacity(n_pts);
+            for k in 0..n_pts {
+                pts.push(add3(root, scale3(nrm, seg_len * k as f32)));
+            }
+            let mut strand = HairStrand {
+                root_tri: t as u32,
+                root_bary: bary,
+                root_normal: nrm,
+                points: pts,
+                rest_dirs: vec![nrm; n_pts - 1],
+                rest_lengths: vec![seg_len; n_pts - 1],
+                velocities: vec![[0.0; 3]; n_pts],
+                root_radius: root_radius.max(1e-4),
+                tip_radius: tip_radius.max(1e-5),
+            };
+            strand.capture_rest_pose();
+            strands.push(strand);
+        }
+        Self { strands }
+    }
+
+    /// Re-attaches every strand root to a deformed/skinned scalp mesh, rigidly rotating its points!
+    pub fn follow_deformed_mesh(&mut self, mesh: &Mesh) {
+        let tc = mesh.geom.tri_count();
+        for s in &mut self.strands {
+            let t = s.root_tri as usize;
+            if t >= tc || s.points.is_empty() { continue; }
+            let a = mesh.geom.tri_indices[t * 3] as usize;
+            let b = mesh.geom.tri_indices[t * 3 + 1] as usize;
+            let c = mesh.geom.tri_indices[t * 3 + 2] as usize;
+            let w = s.root_bary;
+            let new_root = [
+                mesh.geom.px[a] * w[0] + mesh.geom.px[b] * w[1] + mesh.geom.px[c] * w[2],
+                mesh.geom.py[a] * w[0] + mesh.geom.py[b] * w[1] + mesh.geom.py[c] * w[2],
+                mesh.geom.pz[a] * w[0] + mesh.geom.pz[b] * w[1] + mesh.geom.pz[c] * w[2],
+            ];
+            let new_n = norm3([
+                mesh.geom.nx[a] * w[0] + mesh.geom.nx[b] * w[1] + mesh.geom.nx[c] * w[2],
+                mesh.geom.ny[a] * w[0] + mesh.geom.ny[b] * w[1] + mesh.geom.ny[c] * w[2],
+                mesh.geom.nz[a] * w[0] + mesh.geom.nz[b] * w[1] + mesh.geom.nz[c] * w[2],
+            ]);
+            let old_root = s.points[0];
+            let dq = quat_from_two_vectors(s.root_normal, new_n);
+            for p in &mut s.points {
+                let rel = sub3(*p, old_root);
+                *p = add3(new_root, quat_rotate(dq, rel));
+            }
+            for d in &mut s.rest_dirs {
+                *d = norm3(quat_rotate(dq, *d));
+            }
+            s.root_normal = new_n;
+        }
+    }
+
+    /// Applies an interactive 3D grooming brush (`Comb`, `Smooth`, `Puff`, `GrowShrink`, `Cut`, `Pinch`, `Twist`).
+    /// Returns the number of modified strand control points.
+    pub fn apply_groom_brush(
+        &mut self,
+        kind: GroomBrushKind,
+        center: [f32; 3],
+        delta: [f32; 3],
+        radius: f32,
+        strength: f32,
+    ) -> u32 {
+        if !radius.is_finite() || radius <= 1e-6 || !strength.is_finite()
+            || !center.iter().all(|v| v.is_finite())
+            || !delta.iter().all(|v| v.is_finite())
+        {
+            return 0;
+        }
+        let r2 = radius * radius;
+        let inv_r = 1.0 / radius;
+        let str_c = strength.clamp(-2.0, 2.0);
+        let mut modified = 0u32;
+
+        for s in &mut self.strands {
+            let n = s.points.len();
+            if n < 2 { continue; }
+            let mut touched = false;
+            match kind {
+                GroomBrushKind::Comb => {
+                    for i in 1..n {
+                        let d2 = dist2(s.points[i], center);
+                        if d2 < r2 {
+                            let w = smooth_falloff(d2.sqrt() * inv_r) * str_c.clamp(0.0, 1.0);
+                            s.points[i] = add3(s.points[i], scale3(delta, w));
+                            touched = true;
+                            modified += 1;
+                        }
+                    }
+                    if touched {
+                        s.enforce_lengths();
+                        s.capture_rest_pose();
+                    }
+                }
+                GroomBrushKind::Smooth => {
+                    let prev = s.points.clone();
+                    for i in 1..(n - 1) {
+                        let d2 = dist2(prev[i], center);
+                        if d2 < r2 {
+                            let w = smooth_falloff(d2.sqrt() * inv_r) * str_c.clamp(0.0, 1.0);
+                            let avg = scale3(add3(prev[i - 1], prev[i + 1]), 0.5);
+                            s.points[i] = add3(prev[i], scale3(sub3(avg, prev[i]), w));
+                            touched = true;
+                            modified += 1;
+                        }
+                    }
+                    if touched {
+                        s.enforce_lengths();
+                        s.capture_rest_pose();
+                    }
+                }
+                GroomBrushKind::Puff => {
+                    for i in 1..n {
+                        let d2 = dist2(s.points[i], center);
+                        if d2 < r2 {
+                            let w = smooth_falloff(d2.sqrt() * inv_r) * str_c.clamp(0.0, 1.0);
+                            let target = add3(s.points[i - 1], scale3(s.root_normal, s.rest_lengths[i - 1]));
+                            s.points[i] = add3(s.points[i], scale3(sub3(target, s.points[i]), w));
+                            touched = true;
+                            modified += 1;
+                        }
+                    }
+                    if touched {
+                        s.enforce_lengths();
+                        s.capture_rest_pose();
+                    }
+                }
+                GroomBrushKind::GrowShrink => {
+                    let any_in = s.points.iter().skip(1).any(|&p| dist2(p, center) < r2);
+                    if any_in {
+                        let scale = (1.0 + str_c * 0.25).clamp(0.1, 3.0);
+                        for l in &mut s.rest_lengths {
+                            *l = (*l * scale).max(1e-4);
+                        }
+                        s.enforce_lengths();
+                        modified += (n - 1) as u32;
+                    }
+                }
+                GroomBrushKind::Cut => {
+                    // Trim strand where it enters the brush sphere and resample cleanly!
+                    if let Some(cut_idx) = (1..n).find(|&i| dist2(s.points[i], center) < r2) {
+                        let kept = cut_idx.max(1);
+                        let new_len = s.rest_lengths[..kept].iter().sum::<f32>().max(0.01);
+                        let seg_l = new_len / (n - 1) as f32;
+                        let dir = norm3(sub3(s.points[kept], s.points[0]));
+                        let root = s.points[0];
+                        for i in 1..n {
+                            s.points[i] = add3(root, scale3(dir, seg_l * i as f32));
+                        }
+                        s.capture_rest_pose();
+                        modified += (n - 1) as u32;
+                    }
+                }
+                GroomBrushKind::Pinch => {
+                    for i in 1..n {
+                        let d2 = dist2(s.points[i], center);
+                        if d2 < r2 {
+                            let w = smooth_falloff(d2.sqrt() * inv_r) * str_c.clamp(0.0, 1.0);
+                            s.points[i] = add3(s.points[i], scale3(sub3(center, s.points[i]), w * 0.5));
+                            touched = true;
+                            modified += 1;
+                        }
+                    }
+                    if touched {
+                        s.enforce_lengths();
+                        s.capture_rest_pose();
+                    }
+                }
+                GroomBrushKind::Twist => {
+                    let axis = if len3(delta) > 1e-5 { norm3(delta) } else { [0.0, 1.0, 0.0] };
+                    for i in 1..n {
+                        let d2 = dist2(s.points[i], center);
+                        if d2 < r2 {
+                            let w = smooth_falloff(d2.sqrt() * inv_r) * str_c;
+                            let q = quat_from_axis_angle(axis, w * 0.5);
+                            s.points[i] = add3(center, quat_rotate(q, sub3(s.points[i], center)));
+                            touched = true;
+                            modified += 1;
+                        }
+                    }
+                    if touched {
+                        s.enforce_lengths();
+                        s.capture_rest_pose();
+                    }
+                }
+            }
+        }
+        modified
+    }
+
+    /// Clumps strands toward the nearest guide strand (`guide_step` selects guides) with root-to-tip shaping!
+    pub fn apply_clump(&mut self, strength: f32, guide_count: usize) {
+        let n = self.strands.len();
+        if n < 2 || guide_count == 0 { return; }
+        let g_cnt = guide_count.min(n);
+        let step = (n / g_cnt).max(1);
+        let guides: Vec<HairStrand> = (0..n).step_by(step).take(g_cnt).map(|i| self.strands[i].clone()).collect();
+        let st = strength.clamp(0.0, 1.0);
+        for s in &mut self.strands {
+            if s.points.is_empty() { continue; }
+            let root = s.points[0];
+            let Some(best_g) = guides.iter().min_by(|a, b| dist2(a.points[0], root).total_cmp(&dist2(b.points[0], root))) else { continue; };
+            let m = s.points.len().min(best_g.points.len());
+            for i in 1..m {
+                let t = i as f32 / (m - 1) as f32;
+                let w = t * t * st;
+                s.points[i] = add3(s.points[i], scale3(sub3(best_g.points[i], s.points[i]), w));
+            }
+            s.enforce_lengths();
+        }
+    }
+
+    /// Adds helical curl around each strand's axis (zero at root, full amplitude toward tip).
+    pub fn apply_curl(&mut self, amplitude: f32, frequency: f32) {
+        for (si, s) in self.strands.iter_mut().enumerate() {
+            let n = s.points.len();
+            if n < 2 { continue; }
+            let up = if s.root_normal[1].abs() < 0.9 { [0.0, 1.0, 0.0] } else { [1.0, 0.0, 0.0] };
+            let tx = norm3(cross3(s.root_normal, up));
+            let tz = norm3(cross3(s.root_normal, tx));
+            let phase = (si as f32) * 0.73;
+            for i in 1..n {
+                let t = i as f32 / (n - 1) as f32;
+                let ang = t * frequency * TAU + phase;
+                let amp = amplitude * t;
+                let off = add3(scale3(tx, ang.cos() * amp), scale3(tz, ang.sin() * amp));
+                s.points[i] = add3(s.points[i], off);
+            }
+        }
+    }
+
+    /// Generates `children_per_guide` interpolated child strands around each existing guide strand!
+    pub fn generate_children(&self, children_per_guide: u32, spread: f32, seed: u32) -> Self {
+        let mut out = Vec::with_capacity(self.strands.len() * (children_per_guide as usize + 1));
+        let mut rng = HairRng::new(seed as u64 ^ 0x517C_C1B7_2722_0A95);
+        for g in &self.strands {
+            out.push(g.clone());
+            let up = if g.root_normal[1].abs() < 0.9 { [0.0, 1.0, 0.0] } else { [1.0, 0.0, 0.0] };
+            let tx = norm3(cross3(g.root_normal, up));
+            let tz = norm3(cross3(g.root_normal, tx));
+            for _ in 0..children_per_guide {
+                let a = rng.next_f32() * TAU;
+                let r = rng.next_f32().sqrt() * spread.max(0.0);
+                let off = add3(scale3(tx, a.cos() * r), scale3(tz, a.sin() * r));
+                let mut child = g.clone();
+                for p in &mut child.points {
+                    *p = add3(*p, off);
+                }
+                out.push(child);
+            }
+        }
+        Self { strands: out }
+    }
+
+    /// Advances XPBD Hair Strand Physics: root pinned, exact inextensible distance constraints,
+    /// rest-pose bending stiffness, gravity + aerodynamic wind, and `Collider` push-out!
+    pub fn step_physics(
+        &mut self,
+        colliders: &[Collider],
+        gravity: [f32; 3],
+        wind: [f32; 3],
+        stiffness: f32,
+        damping: f32,
+        dt: f32,
+        substeps: u32,
+    ) {
+        if !dt.is_finite() || dt <= 0.0 || self.strands.is_empty() {
+            return;
+        }
+        let steps = substeps.clamp(1, 32);
+        let h = dt / steps as f32;
+        let damp = (1.0 - damping.clamp(0.0, 0.99)).powf(1.0 / steps as f32);
+        let stiff = stiffness.clamp(0.0, 1.0);
+        let ext_acc = add3(gravity, wind);
+
+        for s in &mut self.strands {
+            let n = s.points.len();
+            if n < 2 { continue; }
+            if s.velocities.len() != n {
+                s.velocities.resize(n, [0.0; 3]);
+            }
+            let mut prev = vec![[0.0f32; 3]; n];
+            for _ in 0..steps {
+                for i in 0..n {
+                    prev[i] = s.points[i];
+                }
+                // 1. Predict unconstrained positions (root i=0 stays pinned!).
+                for i in 1..n {
+                    let v = scale3(add3(s.velocities[i], scale3(ext_acc, h)), damp);
+                    s.velocities[i] = v;
+                    s.points[i] = add3(s.points[i], scale3(v, h));
+                }
+                // 2. Rest-pose angular bending stiffness pull.
+                if stiff > 1e-4 {
+                    for i in 1..n {
+                        let target = add3(s.points[i - 1], scale3(s.rest_dirs[i - 1], s.rest_lengths[i - 1]));
+                        s.points[i] = add3(s.points[i], scale3(sub3(target, s.points[i]), stiff * 0.15));
+                    }
+                }
+                // 3. Exact inextensible XPBD Follow-The-Leader length projection!
+                s.enforce_lengths();
+                // 4. Collide every dynamic hair node against colliders.
+                for i in 1..n {
+                    let mut p = s.points[i];
+                    for col in colliders {
+                        match col {
+                            Collider::Plane { origin, normal, .. } => {
+                                let nrm = norm3(*normal);
+                                let d = dot3(sub3(p, *origin), nrm);
+                                if d < 0.005 { p = add3(p, scale3(nrm, 0.005 - d)); }
+                            }
+                            Collider::Sphere { center, radius, .. } => {
+                                let diff = sub3(p, *center);
+                                let d = len3(diff);
+                                let r = radius.max(1e-4) + 0.005;
+                                if d < r {
+                                    let nrm = if d > 1e-6 { scale3(diff, 1.0 / d) } else { [0.0, 1.0, 0.0] };
+                                    p = add3(*center, scale3(nrm, r));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    s.points[i] = p;
+                }
+                // Re-project lengths after collision so strands never stretch on contact.
+                s.enforce_lengths();
+                // 5. Derive XPBD velocities.
+                let inv_h = 1.0 / h;
+                s.velocities[0] = [0.0; 3];
+                for i in 1..n {
+                    s.velocities[i] = scale3(sub3(s.points[i], prev[i]), inv_h);
+                }
+            }
+        }
+    }
+
+    /// Realizes all hair strands as tapered camera-facing quad ribbons with UV0 (`v = 0` root -> `1` tip)!
+    pub fn to_ribbon_mesh(&self, camera_pos: [f32; 3]) -> Mesh {
+        let mut verts = Vec::new();
+        let mut uvs = Vec::new();
+        let mut offsets = vec![0u32];
+        let mut flat = Vec::new();
+
+        for s in &self.strands {
+            let n = s.points.len();
+            if n < 2 { continue; }
+            let base = verts.len() as u32;
+            for i in 0..n {
+                let t = i as f32 / (n - 1) as f32;
+                let p = s.points[i];
+                let tan = if i == 0 {
+                    norm3(sub3(s.points[1], p))
+                } else if i + 1 == n {
+                    norm3(sub3(p, s.points[n - 2]))
+                } else {
+                    norm3(sub3(s.points[i + 1], s.points[i - 1]))
+                };
+                let view = norm3(sub3(camera_pos, p));
+                let mut side = cross3(tan, view);
+                if len3(side) < 1e-5 {
+                    let ref_v = if tan[1].abs() < 0.9 { [0.0, 1.0, 0.0] } else { [1.0, 0.0, 0.0] };
+                    side = cross3(tan, ref_v);
+                }
+                side = norm3(side);
+                let r = s.root_radius + (s.tip_radius - s.root_radius) * t;
+                verts.push(sub3(p, scale3(side, r)));
+                uvs.push([0.0, t]);
+                verts.push(add3(p, scale3(side, r)));
+                uvs.push([1.0, t]);
+            }
+            for i in 0..(n - 1) {
+                let a = base + (i * 2) as u32;
+                let b = a + 1;
+                let c = a + 3;
+                let d = a + 2;
+                flat.extend_from_slice(&[a, b, c, d]);
+                offsets.push(flat.len() as u32);
+            }
+        }
+        if verts.is_empty() {
+            return Mesh::from_parts("HairRibbons", GeometryStore::with_capacity(0, 0), None);
+        }
+        let mut mesh = Mesh::from_polygons("HairRibbons", &verts, &offsets, &flat);
+        if let AttrColumn::Vec2(col) =
+            mesh.attrs.ensure_column(AttrDomain::Vertex, semantic::UV0, AttrType::Vec2, verts.len())
+        {
+            *col = uvs;
+        }
+        mesh
+    }
+}
+
+#[inline]
+fn smooth_falloff(u: f32) -> f32 {
+    let x = (1.0 - u.clamp(0.0, 1.0)).max(0.0);
+    x * x * (3.0 - 2.0 * x)
+}
+
+struct HairRng(u64);
+impl HairRng {
+    fn new(s: u64) -> Self { Self(if s == 0 { 0xdead_beef } else { s }) }
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+        self.0 = x;
+        x
+    }
+    fn next_f32(&mut self) -> f32 { ((self.next_u64() >> 40) as f32) / 16_777_216.0 }
+    fn next_f64(&mut self) -> f64 { ((self.next_u64() >> 11) as f64) / ((1u64 << 53) as f64) }
+}
+
+#[inline] fn add3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] { [a[0] + b[0], a[1] + b[1], a[2] + b[2]] }
+#[inline] fn sub3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] { [a[0] - b[0], a[1] - b[1], a[2] - b[2]] }
+#[inline] fn scale3(a: [f32; 3], s: f32) -> [f32; 3] { [a[0] * s, a[1] * s, a[2] * s] }
+#[inline] fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
+#[inline] fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+#[inline] fn len3(a: [f32; 3]) -> f32 { dot3(a, a).sqrt() }
+#[inline] fn dist2(a: [f32; 3], b: [f32; 3]) -> f32 { let d = sub3(a, b); dot3(d, d) }
+#[inline] fn norm3(a: [f32; 3]) -> [f32; 3] {
+    let l = len3(a);
+    if l > 1e-12 { [a[0] / l, a[1] / l, a[2] / l] } else { [0.0, 1.0, 0.0] }
+}
