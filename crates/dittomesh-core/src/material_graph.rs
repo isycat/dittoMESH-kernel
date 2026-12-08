@@ -10,7 +10,7 @@
 //!   `Sharpen`, `Quantize`, `MathOp`, `ChannelSplit`, `RgbaMerge`)
 //! - Per-node incremental DAG caching: editing node `k` only re-evaluates dirty downstream nodes!
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::pool::parallel_for;
 
@@ -93,7 +93,221 @@ impl LayerBlendMode {
     }
 }
 
-/// Linear RGBA floating-point 2D texture tile (seamless tileable operations & zero-copy GPU packing).
+/// Target pixel storage / export bit depth for painting & PBR texture channels.
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ColorDepth {
+    /// 8-bit per channel sRGB (32 bpp) — standard display albedo.
+    U8Srgb = 0,
+    /// 8-bit per channel linear (32 bpp) — compact data masks.
+    U8Linear = 1,
+    /// 16-bit unsigned integer per channel (64 bpp, 65,536 levels) — high-precision height/displacement/Photoshop 16-bit.
+    U16Unorm = 2,
+    /// 16-bit IEEE 754 half-float per channel (64 bpp HDR) — GPU `RGBA16F` / OpenEXR half-float painting.
+    #[default]
+    F16Half = 3,
+    /// 32-bit IEEE 754 float per channel (128 bpp HDR) — unclamped linear VFX / signed vector displacement.
+    F32Float = 4,
+}
+
+impl ColorDepth {
+    pub fn from_u32(v: u32) -> Self {
+        match v {
+            0 => Self::U8Srgb,
+            1 => Self::U8Linear,
+            2 => Self::U16Unorm,
+            3 => Self::F16Half,
+            _ => Self::F32Float,
+        }
+    }
+
+    pub fn is_hdr(self) -> bool {
+        matches!(self, Self::F16Half | Self::F32Float)
+    }
+}
+
+/// Working / interchange color space for high-bit-depth painting & material authoring.
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ColorSpace {
+    /// Linear sRGB / Rec.709 primaries (standard PBR rendering space).
+    #[default]
+    LinearSrgb = 0,
+    /// Non-linear IEC 61966-2-1 sRGB transfer curve.
+    Srgb = 1,
+    /// ACEScg (AP1 primaries, D60 whitepoint adapted to D65 via Bradford) wide-gamut linear VFX space.
+    AcesCg = 2,
+    /// Linear Rec.2020 wide-gamut HDR display space.
+    LinearRec2020 = 3,
+}
+
+impl ColorSpace {
+    pub fn from_u32(v: u32) -> Self {
+        match v {
+            1 => Self::Srgb,
+            2 => Self::AcesCg,
+            3 => Self::LinearRec2020,
+            _ => Self::LinearSrgb,
+        }
+    }
+}
+
+/// Exact IEC 61966-2-1 sRGB -> Linear EOTF (supports signed HDR via sign preservation).
+#[inline]
+pub fn srgb_to_linear(c: f32) -> f32 {
+    let s = c.signum();
+    let a = c.abs();
+    let lin = if a <= 0.04045 {
+        a / 12.92
+    } else {
+        ((a + 0.055) / 1.055).powf(2.4)
+    };
+    s * lin
+}
+
+/// Exact IEC 61966-2-1 Linear -> sRGB OETF (supports signed HDR via sign preservation).
+#[inline]
+pub fn linear_to_srgb(c: f32) -> f32 {
+    let s = c.signum();
+    let a = c.abs();
+    let enc = if a <= 0.003_130_8 {
+        a * 12.92
+    } else {
+        1.055 * a.powf(1.0 / 2.4) - 0.055
+    };
+    s * enc
+}
+
+/// Exact IEEE 754-2008 binary32 (`f32`) -> binary16 (`u16` half-float) with round-to-nearest-even.
+#[inline]
+pub fn f32_to_f16(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xFF) as i32;
+    let mant = bits & 0x007F_FFFF;
+
+    if exp == 255 {
+        // Inf or NaN
+        return if mant == 0 {
+            sign | 0x7C00
+        } else {
+            sign | 0x7E00 | ((mant >> 13) as u16).max(1)
+        };
+    }
+    let new_exp = exp - 127 + 15;
+    if new_exp >= 31 {
+        return sign | 0x7C00; // Overflow -> Inf
+    }
+    if new_exp <= 0 {
+        if new_exp < -10 {
+            return sign; // Underflow -> signed zero
+        }
+        let m = (mant | 0x0080_0000) >> (1 - new_exp);
+        let round_bit = 0x0000_1000u32;
+        let rounded = if (m & round_bit) != 0 && ((m & (round_bit - 1)) != 0 || ((m >> 13) & 1) != 0) {
+            (m >> 13) + 1
+        } else {
+            m >> 13
+        };
+        return sign | (rounded as u16);
+    }
+    let round_bit = 0x0000_1000u32;
+    let mut half_mant = mant >> 13;
+    let mut half_exp = new_exp as u32;
+    if (mant & round_bit) != 0 && ((mant & (round_bit - 1)) != 0 || (half_mant & 1) != 0) {
+        half_mant += 1;
+        if half_mant == 0x0400 {
+            half_mant = 0;
+            half_exp += 1;
+            if half_exp >= 31 {
+                return sign | 0x7C00;
+            }
+        }
+    }
+    sign | ((half_exp as u16) << 10) | (half_mant as u16)
+}
+
+/// Exact IEEE 754-2008 binary16 (`u16` half-float) -> binary32 (`f32`).
+#[inline]
+pub fn f16_to_f32(h: u16) -> f32 {
+    let sign = ((h as u32) & 0x8000) << 16;
+    let exp = ((h >> 10) & 0x1F) as u32;
+    let mant = (h & 0x03FF) as u32;
+
+    if exp == 0 {
+        if mant == 0 {
+            return f32::from_bits(sign);
+        }
+        // Subnormal -> normalize
+        let mut m = mant;
+        let mut e = 127 - 14;
+        while (m & 0x0400) == 0 {
+            m <<= 1;
+            e -= 1;
+        }
+        m &= 0x03FF;
+        return f32::from_bits(sign | (e << 23) | (m << 13));
+    }
+    if exp == 31 {
+        return f32::from_bits(sign | 0x7F80_0000 | (mant << 13));
+    }
+    f32::from_bits(sign | ((exp + 127 - 15) << 23) | (mant << 13))
+}
+
+#[inline]
+fn mat3_mul(m: [[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
+    [
+        m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
+        m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
+        m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2],
+    ]
+}
+
+/// Converts an RGB triplet between `LinearSrgb`, `Srgb`, `AcesCg` (AP1), and `LinearRec2020`.
+#[inline]
+pub fn convert_color_space(rgb: [f32; 3], from: ColorSpace, to: ColorSpace) -> [f32; 3] {
+    if from == to {
+        return rgb;
+    }
+    // Linear sRGB (D65) <-> ACEScg (AP1, Bradford D60->D65)
+    const SRGB_TO_ACESCG: [[f32; 3]; 3] = [
+        [0.613_097_4, 0.339_523_1, 0.047_379_5],
+        [0.070_193_7, 0.916_353_9, 0.013_452_4],
+        [0.020_615_6, 0.109_569_8, 0.869_814_6],
+    ];
+    const ACESCG_TO_SRGB: [[f32; 3]; 3] = [
+        [1.704_858_7, -0.621_716_0, -0.083_142_7],
+        [-0.130_076_8, 1.140_735_8, -0.010_659_0],
+        [-0.023_964_0, -0.128_975_5, 1.152_939_5],
+    ];
+    // Linear sRGB (D65) <-> Linear Rec.2020 (D65)
+    const SRGB_TO_REC2020: [[f32; 3]; 3] = [
+        [0.627_403_9, 0.329_283_0, 0.043_313_1],
+        [0.069_097_3, 0.919_540_4, 0.011_362_3],
+        [0.016_391_4, 0.088_013_3, 0.895_595_3],
+    ];
+    const REC2020_TO_SRGB: [[f32; 3]; 3] = [
+        [1.660_491_0, -0.587_641_1, -0.072_849_9],
+        [-0.124_550_5, 1.132_899_9, -0.008_349_4],
+        [-0.018_150_8, -0.100_578_9, 1.118_729_7],
+    ];
+
+    let lin_srgb = match from {
+        ColorSpace::LinearSrgb => rgb,
+        ColorSpace::Srgb => [srgb_to_linear(rgb[0]), srgb_to_linear(rgb[1]), srgb_to_linear(rgb[2])],
+        ColorSpace::AcesCg => mat3_mul(ACESCG_TO_SRGB, rgb),
+        ColorSpace::LinearRec2020 => mat3_mul(REC2020_TO_SRGB, rgb),
+    };
+    match to {
+        ColorSpace::LinearSrgb => lin_srgb,
+        ColorSpace::Srgb => [linear_to_srgb(lin_srgb[0]), linear_to_srgb(lin_srgb[1]), linear_to_srgb(lin_srgb[2])],
+        ColorSpace::AcesCg => mat3_mul(SRGB_TO_ACESCG, lin_srgb),
+        ColorSpace::LinearRec2020 => mat3_mul(SRGB_TO_REC2020, lin_srgb),
+    }
+}
+
+/// Linear RGBA 32-bit floating-point 2D texture tile (full 128-bpp HDR working precision;
+/// exports losslessly to 8-bit dithered sRGB/linear, 16-bit UNORM, 16-bit IEEE half-float, or 32-bit float!).
 #[derive(Debug, Clone)]
 pub struct Tex2D {
     pub width: u32,
@@ -177,14 +391,26 @@ impl Tex2D {
         self.sample_wrap(u, v)[0]
     }
 
-    /// Packs linear RGBA floats into RGBA8 bytes (`srgb = true` applies 2.2 gamma to RGB, false keeps linear for data maps).
-    pub fn pack_rgba8(&self, srgb: bool) -> Vec<u8> {
+    /// Packs linear RGBA floats into RGBA8 bytes using exact IEC sRGB curve (optional triangular dithering to eliminate banding).
+    pub fn pack_rgba8_dithered(&self, srgb: bool, dither: bool) -> Vec<u8> {
         let mut out = vec![0u8; self.data.len() * 4];
+        let w = self.width as usize;
         for (i, c) in self.data.iter().enumerate() {
+            let d = if dither {
+                let x = (i % w) as u32;
+                let y = (i / w) as u32;
+                let h1 = hash_u32(x.wrapping_mul(374_761_393) ^ y.wrapping_mul(668_265_263));
+                let h2 = hash_u32(h1 ^ 0x9E37_79B9);
+                let u1 = (h1 & 0xFFFF) as f32 * (1.0 / 65536.0);
+                let u2 = (h2 & 0xFFFF) as f32 * (1.0 / 65536.0);
+                (u1 + u2 - 1.0) * (1.0 / 255.0)
+            } else {
+                0.0
+            };
             let enc = |v: f32| -> u8 {
                 let cl = v.clamp(0.0, 1.0);
-                let g = if srgb { cl.powf(1.0 / 2.2) } else { cl };
-                (g * 255.0 + 0.5) as u8
+                let g = if srgb { linear_to_srgb(cl) } else { cl };
+                ((g + d).clamp(0.0, 1.0) * 255.0 + 0.5) as u8
             };
             out[i * 4] = enc(c[0]);
             out[i * 4 + 1] = enc(c[1]);
@@ -193,9 +419,106 @@ impl Tex2D {
         }
         out
     }
+
+    /// Packs linear RGBA floats into RGBA8 bytes (`srgb = true` applies exact IEC sRGB OETF to RGB).
+    pub fn pack_rgba8(&self, srgb: bool) -> Vec<u8> {
+        self.pack_rgba8_dithered(srgb, false)
+    }
+
+    /// Packs RGBA floats into **16-bit unsigned integer (`u16`, 0..65535)** per channel (64 bpp, zero 8-bit banding!).
+    pub fn pack_rgba16_unorm(&self, srgb: bool) -> Vec<u16> {
+        let mut out = vec![0u16; self.data.len() * 4];
+        for (i, c) in self.data.iter().enumerate() {
+            let enc = |v: f32| -> u16 {
+                let cl = v.clamp(0.0, 1.0);
+                let g = if srgb { linear_to_srgb(cl) } else { cl };
+                (g * 65535.0 + 0.5) as u16
+            };
+            out[i * 4] = enc(c[0]);
+            out[i * 4 + 1] = enc(c[1]);
+            out[i * 4 + 2] = enc(c[2]);
+            out[i * 4 + 3] = (c[3].clamp(0.0, 1.0) * 65535.0 + 0.5) as u16;
+        }
+        out
+    }
+
+    /// Packs unclamped HDR RGBA floats into **16-bit IEEE 754 half-float (`u16` bits)** per channel (64 bpp HDR `RGBA16F`).
+    pub fn pack_rgba16f(&self) -> Vec<u16> {
+        let mut out = vec![0u16; self.data.len() * 4];
+        for (i, c) in self.data.iter().enumerate() {
+            out[i * 4] = f32_to_f16(c[0]);
+            out[i * 4 + 1] = f32_to_f16(c[1]);
+            out[i * 4 + 2] = f32_to_f16(c[2]);
+            out[i * 4 + 3] = f32_to_f16(c[3]);
+        }
+        out
+    }
+
+    /// Zero-copy 32-bit float RGBA view (`width * height * 4` floats, 128 bpp HDR).
+    #[inline]
+    pub fn as_rgba32f(&self) -> &[f32] {
+        unsafe { std::slice::from_raw_parts(self.data.as_ptr().cast::<f32>(), self.data.len() * 4) }
+    }
+
+    /// Imports RGBA8 bytes into 32-bit linear float `Tex2D`.
+    pub fn from_rgba8(width: u32, height: u32, rgba: &[u8], srgb: bool) -> Self {
+        let n = (width.max(1) as usize) * (height.max(1) as usize);
+        let mut data = vec![[0.0f32; 4]; n];
+        for i in 0..n.min(rgba.len() / 4) {
+            let dec = |b: u8| {
+                let f = b as f32 * (1.0 / 255.0);
+                if srgb { srgb_to_linear(f) } else { f }
+            };
+            data[i] = [dec(rgba[i * 4]), dec(rgba[i * 4 + 1]), dec(rgba[i * 4 + 2]), rgba[i * 4 + 3] as f32 * (1.0 / 255.0)];
+        }
+        Self { width: width.max(1), height: height.max(1), data }
+    }
+
+    /// Imports 16-bit UNORM (`u16`) RGBA samples into 32-bit linear float `Tex2D`.
+    pub fn from_rgba16_unorm(width: u32, height: u32, rgba: &[u16], srgb: bool) -> Self {
+        let n = (width.max(1) as usize) * (height.max(1) as usize);
+        let mut data = vec![[0.0f32; 4]; n];
+        for i in 0..n.min(rgba.len() / 4) {
+            let dec = |s: u16| {
+                let f = s as f32 * (1.0 / 65535.0);
+                if srgb { srgb_to_linear(f) } else { f }
+            };
+            data[i] = [dec(rgba[i * 4]), dec(rgba[i * 4 + 1]), dec(rgba[i * 4 + 2]), rgba[i * 4 + 3] as f32 * (1.0 / 65535.0)];
+        }
+        Self { width: width.max(1), height: height.max(1), data }
+    }
+
+    /// Imports 16-bit IEEE half-float (`u16` bits) HDR RGBA samples into 32-bit float `Tex2D`.
+    pub fn from_rgba16f(width: u32, height: u32, rgba: &[u16]) -> Self {
+        let n = (width.max(1) as usize) * (height.max(1) as usize);
+        let mut data = vec![[0.0f32; 4]; n];
+        for i in 0..n.min(rgba.len() / 4) {
+            data[i] = [
+                f16_to_f32(rgba[i * 4]),
+                f16_to_f32(rgba[i * 4 + 1]),
+                f16_to_f32(rgba[i * 4 + 2]),
+                f16_to_f32(rgba[i * 4 + 3]),
+            ];
+        }
+        Self { width: width.max(1), height: height.max(1), data }
+    }
+
+    /// Converts all RGB pixels in place between working color spaces (`LinearSrgb`, `Srgb`, `AcesCg`, `LinearRec2020`).
+    pub fn convert_space_in_place(&mut self, from: ColorSpace, to: ColorSpace) {
+        if from == to {
+            return;
+        }
+        for c in &mut self.data {
+            let r = convert_color_space([c[0], c[1], c[2]], from, to);
+            c[0] = r[0];
+            c[1] = r[1];
+            c[2] = r[2];
+        }
+    }
 }
 
-/// Complete PBR texture set output from `MaterialGraph` or `MaterialLayerStack`.
+/// Complete PBR texture set output from `MaterialGraph` or `MaterialLayerStack`,
+/// including arbitrary user-defined **Custom Channels** (`Opacity`, `Subsurface`, `Coat`, `Sheen`, `User0..N`, etc.).
 #[derive(Debug, Clone)]
 pub struct PbrTextureSet {
     pub base_color: Tex2D,
@@ -205,6 +528,8 @@ pub struct PbrTextureSet {
     pub normal: Tex2D,
     pub ao: Tex2D,
     pub emissive: Tex2D,
+    /// Arbitrary user-defined custom channels keyed by channel name.
+    pub custom: BTreeMap<String, Tex2D>,
 }
 
 impl PbrTextureSet {
@@ -217,6 +542,7 @@ impl PbrTextureSet {
             normal: Tex2D::new(width, height, [0.5, 0.5, 1.0, 1.0]),
             ao: Tex2D::new_gray(width, height, 1.0),
             emissive: Tex2D::new(width, height, [0.0, 0.0, 0.0, 1.0]),
+            custom: BTreeMap::new(),
         }
     }
 }
@@ -338,8 +664,9 @@ pub fn blend_normal_rnm(base: [f32; 4], top: [f32; 4], opacity: f32) -> [f32; 4]
 }
 
 /// Evaluates any of the 24 Photoshop / Substance blend modes between `base` and `top` with `opacity`.
+/// When `hdr_unclamped = true`, preserves HDR values `> 1.0` and signed negative float values `< 0.0`!
 #[inline]
-pub fn blend_layer_rgba(base: [f32; 4], top: [f32; 4], opacity: f32, mode: LayerBlendMode) -> [f32; 4] {
+pub fn blend_layer_rgba_ex(base: [f32; 4], top: [f32; 4], opacity: f32, mode: LayerBlendMode, hdr_unclamped: bool) -> [f32; 4] {
     let a = (opacity * top[3]).clamp(0.0, 1.0);
     if a <= 1e-6 {
         return base;
@@ -363,21 +690,30 @@ pub fn blend_layer_rgba(base: [f32; 4], top: [f32; 4], opacity: f32, mode: Layer
                 let s = t3[k];
                 r[k] = match mode {
                     LayerBlendMode::Multiply => b * s,
-                    LayerBlendMode::Divide => (b / s.max(1e-4)).min(1.0),
-                    LayerBlendMode::Add => (b + s).min(1.0),
-                    LayerBlendMode::Subtract => (b - s).max(0.0),
+                    LayerBlendMode::Divide => {
+                        let d = b / if s.abs() > 1e-4 { s } else { 1e-4 };
+                        if hdr_unclamped { d } else { d.min(1.0) }
+                    }
+                    LayerBlendMode::Add => if hdr_unclamped { b + s } else { (b + s).min(1.0) },
+                    LayerBlendMode::Subtract => if hdr_unclamped { b - s } else { (b - s).max(0.0) },
                     LayerBlendMode::Screen => 1.0 - (1.0 - b) * (1.0 - s),
                     LayerBlendMode::Overlay => if b < 0.5 { 2.0 * b * s } else { 1.0 - 2.0 * (1.0 - b) * (1.0 - s) },
                     LayerBlendMode::SoftLight => (1.0 - 2.0 * s) * b * b + 2.0 * s * b,
                     LayerBlendMode::HardLight => if s < 0.5 { 2.0 * b * s } else { 1.0 - 2.0 * (1.0 - b) * (1.0 - s) },
-                    LayerBlendMode::LinearLight => (b + 2.0 * s - 1.0).clamp(0.0, 1.0),
+                    LayerBlendMode::LinearLight => {
+                        let v = b + 2.0 * s - 1.0;
+                        if hdr_unclamped { v } else { v.clamp(0.0, 1.0) }
+                    }
                     LayerBlendMode::VividLight => if s < 0.5 {
                         (1.0 - (1.0 - b) / (2.0 * s).max(1e-4)).clamp(0.0, 1.0)
                     } else {
                         (b / (2.0 * (1.0 - s)).max(1e-4)).clamp(0.0, 1.0)
                     },
                     LayerBlendMode::PinLight => if s < 0.5 { b.min(2.0 * s) } else { b.max(2.0 * s - 1.0) },
-                    LayerBlendMode::ColorDodge => (b / (1.0 - s).max(1e-4)).min(1.0),
+                    LayerBlendMode::ColorDodge => {
+                        let v = b / (1.0 - s).max(1e-4);
+                        if hdr_unclamped { v } else { v.min(1.0) }
+                    }
                     LayerBlendMode::ColorBurn => (1.0 - (1.0 - b) / s.max(1e-4)).max(0.0),
                     LayerBlendMode::Darken => b.min(s),
                     LayerBlendMode::Lighten => b.max(s),
@@ -396,6 +732,12 @@ pub fn blend_layer_rgba(base: [f32; 4], top: [f32; 4], opacity: f32, mode: Layer
         base[2] + (blended[2] - base[2]) * a,
         out_a,
     ]
+}
+
+/// Evaluates any of the 24 Photoshop / Substance blend modes between `base` and `top` with `opacity` (LDR clamped).
+#[inline]
+pub fn blend_layer_rgba(base: [f32; 4], top: [f32; 4], opacity: f32, mode: LayerBlendMode) -> [f32; 4] {
+    blend_layer_rgba_ex(base, top, opacity, mode, false)
 }
 
 // ============================================================================
@@ -762,6 +1104,8 @@ pub struct MaterialGraph {
     pub out_normal: Option<NodeId>,
     pub out_ao: Option<NodeId>,
     pub out_emissive: Option<NodeId>,
+    /// Arbitrary named custom channel outputs (e.g. `"subsurface"`, `"coat"`, `"sheen"`, `"opacity"`, `"user0"`).
+    pub out_custom: BTreeMap<String, NodeId>,
 }
 
 impl MaterialGraph {
@@ -881,6 +1225,15 @@ impl MaterialGraph {
         }
         if let Some(id) = self.out_ao { if let Some(t) = self.cache.get(id).and_then(|c| c.clone()) { out.ao = t; } }
         if let Some(id) = self.out_emissive { if let Some(t) = self.cache.get(id).and_then(|c| c.clone()) { out.emissive = t; } }
+        let custom_outs: Vec<(String, NodeId)> = self.out_custom.iter().map(|(k, &v)| (k.clone(), v)).collect();
+        for (cname, cid) in custom_outs {
+            if cid < self.nodes.len() {
+                self.eval_recursive(cid, w, h, mesh_maps, externals, &mut visiting, &mut total_exec);
+                if let Some(t) = self.cache.get(cid).and_then(|c| c.clone()) {
+                    out.custom.insert(cname, t);
+                }
+            }
+        }
         (out, total_exec)
     }
 
@@ -2265,12 +2618,18 @@ pub fn eval_distance(mask: &Tex2D, source: Option<&Tex2D>, max_distance: f32, co
         for x in 0..w { fx[x] = col_d[row + x]; }
         edt_1d(&fx, &mut dx, &mut argx, &mut vx, &mut zx);
         for x in 0..w {
+            if dx[x] >= inf * 0.5 {
+                out.data[row + x] = [0.0, 0.0, 0.0, 1.0];
+                continue;
+            }
             let dist = dx[x].max(0.0).sqrt();
             let falloff = (1.0 - dist * inv_max).clamp(0.0, 1.0);
             if let Some(src) = source {
-                let nx = argx[x];
-                let ny = col_y[y * w + nx];
-                let sc = src.data[ny * w + nx];
+                let sw = src.width as usize;
+                let sh = src.height as usize;
+                let nx = argx[x].min(sw.saturating_sub(1));
+                let ny = col_y[y * w + argx[x]].min(sh.saturating_sub(1));
+                let sc = src.data.get(ny * sw + nx).copied().unwrap_or([0.0, 0.0, 0.0, 1.0]);
                 out.data[row + x] = if combine_source {
                     [sc[0] * falloff, sc[1] * falloff, sc[2] * falloff, 1.0]
                 } else if dist <= max_d_px {
@@ -2548,7 +2907,11 @@ pub fn eval_pixel_processor(w: u32, h: u32, inputs: &[Tex2D], program: &[PixelOp
                                 let sv = stack[sp - 1];
                                 let su = stack[sp - 2];
                                 sp -= 2;
-                                let val = inputs.get(input_idx).map(|t| t.sample_wrap(su, sv)[(channel as usize).min(3)]).unwrap_or(0.0);
+                                let val = if su.is_finite() && sv.is_finite() {
+                                    inputs.get(input_idx).map(|t| t.sample_wrap(su, sv)[(channel as usize).min(3)]).unwrap_or(0.0)
+                                } else {
+                                    0.0
+                                };
                                 stack[sp] = val;
                                 sp += 1;
                             }
@@ -2556,7 +2919,11 @@ pub fn eval_pixel_processor(w: u32, h: u32, inputs: &[Tex2D], program: &[PixelOp
                         PixelOp::Add => if sp >= 2 { sp -= 1; stack[sp - 1] += stack[sp]; },
                         PixelOp::Sub => if sp >= 2 { sp -= 1; stack[sp - 1] -= stack[sp]; },
                         PixelOp::Mul => if sp >= 2 { sp -= 1; stack[sp - 1] *= stack[sp]; },
-                        PixelOp::Div => if sp >= 2 { sp -= 1; stack[sp - 1] /= stack[sp].max(1e-6); },
+                        PixelOp::Div => if sp >= 2 {
+                            sp -= 1;
+                            let d = stack[sp];
+                            stack[sp - 1] /= if d.abs() > 1e-6 { d } else if d < 0.0 { -1e-6 } else { 1e-6 };
+                        },
                         PixelOp::Min => if sp >= 2 { sp -= 1; stack[sp - 1] = stack[sp - 1].min(stack[sp]); },
                         PixelOp::Max => if sp >= 2 { sp -= 1; stack[sp - 1] = stack[sp - 1].max(stack[sp]); },
                         PixelOp::Sin => if sp >= 1 { stack[sp - 1] = stack[sp - 1].sin(); },

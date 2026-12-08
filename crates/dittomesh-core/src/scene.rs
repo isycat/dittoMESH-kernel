@@ -1837,6 +1837,231 @@ impl Mesh {
         uv_ext::uv_sculpt_dab(&self.geom, &mut self.attrs, &mut self.dirty, brush, center_uv, delta_uv, radius, strength, falloff, lock_borders)
     }
 
+    // --- First-Class Booleans, Planar Cuts / Splits / Contours & Infinite-Line / Ray Operations ---
+
+    pub fn boolean_split_by(&self, cutter: &Mesh) -> (Mesh, Mesh) {
+        crate::boolean::mesh_boolean_split(self, cutter)
+    }
+
+    pub fn planar_cut(&mut self, plane_origin: [f32; 3], plane_normal: [f32; 3], keep_positive: bool, cap_holes: bool) -> EditResult {
+        crate::boolean::planar_cut(self, plane_origin, plane_normal, keep_positive, cap_holes)
+    }
+
+    pub fn planar_split(&self, plane_origin: [f32; 3], plane_normal: [f32; 3], cap_holes: bool) -> (Mesh, Mesh) {
+        crate::boolean::planar_split(self, plane_origin, plane_normal, cap_holes)
+    }
+
+    pub fn planar_slice_contour(&self, plane_origin: [f32; 3], plane_normal: [f32; 3]) -> Vec<Vec<[f32; 3]>> {
+        crate::boolean::planar_slice_contour(&self.geom, plane_origin, plane_normal)
+    }
+
+    pub fn raycast_all_hits(&mut self, origin: [f32; 3], dir: [f32; 3], t_max: f32) -> Vec<crate::boolean::LineHit> {
+        self.ensure_ray_bvh();
+        crate::boolean::raycast_all_hits(&self.geom, &self.ray_bvh, origin, dir, t_max)
+    }
+
+    pub fn infinite_line_intersect(&mut self, line: crate::boolean::InfiniteLine) -> Vec<crate::boolean::LineHit> {
+        self.ensure_ray_bvh();
+        crate::boolean::infinite_line_intersect(&self.geom, &self.ray_bvh, line)
+    }
+
+    pub fn closest_point_to_line(&self, line: crate::boolean::InfiniteLine) -> Option<crate::boolean::LineClosestResult> {
+        crate::boolean::closest_point_on_mesh_to_line(&self.geom, line)
+    }
+
+    pub fn line_planar_split(&self, line: crate::boolean::InfiniteLine, view_dir: [f32; 3], cap_holes: bool) -> (Mesh, Mesh) {
+        crate::boolean::line_planar_split(self, line, view_dir, cap_holes)
+    }
+
+    pub fn line_drill_hole(&mut self, line: crate::boolean::InfiniteLine, radius: f32, segments: u32) -> EditResult {
+        crate::boolean::line_drill_hole(self, line, radius, segments)
+    }
+
+    // --- Complete Selection & Topological Traversal Engine ---
+
+    pub fn convert_selection(
+        &mut self,
+        from: crate::selection::SelectionDomain,
+        to: crate::selection::SelectionDomain,
+        mode: crate::selection::SelectConvertMode,
+    ) -> u32 {
+        self.ensure_topology();
+        crate::selection::convert_selection(self.topo.as_ref().unwrap(), &mut self.attrs, from, to, mode)
+    }
+
+    pub fn select_region_boundary_loop(&mut self) -> u32 {
+        self.ensure_topology();
+        crate::selection::select_region_boundary_loop(self.topo.as_ref().unwrap(), &mut self.attrs)
+    }
+
+    pub fn select_loop_inner_region(&mut self, pick_smaller: bool) -> u32 {
+        self.ensure_topology();
+        crate::selection::select_loop_inner_region(self.topo.as_ref().unwrap(), &mut self.attrs, pick_smaller)
+    }
+
+    pub fn select_edge_chain(
+        &mut self,
+        start_edge: u32,
+        max_turn_angle_rad: f32,
+        stop_at_junctions: bool,
+        stop_at_seams: bool,
+        stop_at_sharp: bool,
+    ) -> Vec<u32> {
+        self.ensure_topology();
+        crate::selection::select_edge_chain(
+            &self.geom,
+            self.topo.as_ref().unwrap(),
+            &mut self.attrs,
+            start_edge,
+            max_turn_angle_rad,
+            stop_at_junctions,
+            stop_at_seams,
+            stop_at_sharp,
+        )
+    }
+
+    pub fn select_edge_loop(&mut self, start_edge: u32, stop_at_seams: bool, stop_at_sharp: bool) -> Vec<u32> {
+        self.ensure_topology();
+        crate::selection::select_edge_loop(
+            &self.geom,
+            self.topo.as_ref().unwrap(),
+            &mut self.attrs,
+            start_edge,
+            stop_at_seams,
+            stop_at_sharp,
+        )
+    }
+
+    pub fn select_edge_ring_nth(&mut self, start_edge: u32, step_nth: u32, offset: u32) -> Vec<u32> {
+        self.ensure_topology();
+        crate::selection::select_edge_ring(self.topo.as_ref().unwrap(), &mut self.attrs, start_edge, step_nth, offset)
+    }
+
+    pub fn select_face_loop(&mut self, start_face: u32, guide_edge: u32) -> Vec<u32> {
+        self.ensure_topology();
+        crate::selection::select_face_loop(self.topo.as_ref().unwrap(), &mut self.attrs, start_face, guide_edge)
+    }
+
+    pub fn select_linked_flat_faces(&mut self, seed_face: u32, max_angle_rad: f32, coplanar_only: bool) -> u32 {
+        self.ensure_topology();
+        crate::selection::select_linked_flat_faces(
+            &self.geom,
+            self.topo.as_ref().unwrap(),
+            &mut self.attrs,
+            seed_face,
+            max_angle_rad,
+            coplanar_only,
+        )
+    }
+
+    pub fn select_linked_delimited(
+        &mut self,
+        domain: crate::selection::SelectionDomain,
+        seed: u32,
+        delimit: crate::selection::LinkedDelimitFlags,
+        normal_angle_rad: f32,
+    ) -> u32 {
+        self.ensure_topology();
+        crate::selection::select_linked_delimited(
+            &self.geom,
+            self.topo.as_ref().unwrap(),
+            &mut self.attrs,
+            domain,
+            seed,
+            delimit,
+            normal_angle_rad,
+        )
+    }
+
+    pub fn select_shortest_path_edge(&mut self, start_edge: u32, end_edge: u32, topology_distance: bool) -> Vec<u32> {
+        self.ensure_topology();
+        crate::selection::select_shortest_path_edge(
+            &self.geom,
+            self.topo.as_ref().unwrap(),
+            &mut self.attrs,
+            start_edge,
+            end_edge,
+            topology_distance,
+        )
+    }
+
+    pub fn select_shortest_path_face(&mut self, start_face: u32, end_face: u32, fill_region: bool) -> Vec<u32> {
+        self.ensure_topology();
+        crate::selection::select_shortest_path_face(
+            &self.geom,
+            self.topo.as_ref().unwrap(),
+            &mut self.attrs,
+            start_face,
+            end_face,
+            fill_region,
+        )
+    }
+
+    pub fn select_more(&mut self, domain: crate::selection::SelectionDomain, face_step: bool) -> u32 {
+        self.ensure_topology();
+        crate::selection::select_more(self.topo.as_ref().unwrap(), &mut self.attrs, domain, face_step)
+    }
+
+    pub fn select_less(&mut self, domain: crate::selection::SelectionDomain, face_step: bool) -> u32 {
+        self.ensure_topology();
+        crate::selection::select_less(self.topo.as_ref().unwrap(), &mut self.attrs, domain, face_step)
+    }
+
+    pub fn select_checker_deselect(
+        &mut self,
+        domain: crate::selection::SelectionDomain,
+        keep_nth: u32,
+        skip: u32,
+        offset: u32,
+    ) -> u32 {
+        self.ensure_topology();
+        crate::selection::select_checker_deselect(self.topo.as_ref().unwrap(), &mut self.attrs, domain, keep_nth, skip, offset)
+    }
+
+    pub fn select_all(&mut self, domain: crate::selection::SelectionDomain, select: bool) -> u32 {
+        self.ensure_topology();
+        crate::selection::select_all(self.topo.as_ref().unwrap(), &mut self.attrs, domain, select)
+    }
+
+    pub fn select_invert(&mut self, domain: crate::selection::SelectionDomain) -> u32 {
+        self.ensure_topology();
+        crate::selection::select_invert(self.topo.as_ref().unwrap(), &mut self.attrs, domain)
+    }
+
+    pub fn select_random(&mut self, domain: crate::selection::SelectionDomain, ratio: f32, seed: u32) -> u32 {
+        self.ensure_topology();
+        crate::selection::select_random(self.topo.as_ref().unwrap(), &mut self.attrs, domain, ratio, seed)
+    }
+
+    pub fn select_mirror(&mut self, domain: crate::selection::SelectionDomain, axis: u32, extend: bool) -> u32 {
+        self.ensure_topology();
+        crate::selection::select_mirror(&self.geom, self.topo.as_ref().unwrap(), &mut self.attrs, domain, axis, extend)
+    }
+
+    pub fn select_similar(
+        &mut self,
+        domain: crate::selection::SelectionDomain,
+        kind: crate::selection::SelectSimilarKind,
+        compare: crate::selection::CompareOp,
+        threshold: f32,
+    ) -> u32 {
+        self.ensure_topology();
+        crate::selection::select_similar(&self.geom, self.topo.as_ref().unwrap(), &mut self.attrs, domain, kind, compare, threshold)
+    }
+
+    pub fn select_by_trait(&mut self, kind: crate::selection::SelectTraitKind, param: f32) -> u32 {
+        self.ensure_topology();
+        crate::selection::select_by_trait(&self.geom, self.topo.as_ref().unwrap(), &mut self.attrs, kind, param)
+    }
+
+    pub fn selected_indices(&self, domain: crate::selection::SelectionDomain) -> Vec<u32> {
+        match domain {
+            crate::selection::SelectionDomain::Vertex => self.attrs.vert_select.iter_ones().collect(),
+            crate::selection::SelectionDomain::Edge => self.attrs.edge_select.iter_ones().collect(),
+            crate::selection::SelectionDomain::Face => self.attrs.face_select.iter_ones().collect(),
+        }
+    }
+
     // --- Zero-Copy Render Sync (moonshine 48B layout + raw SoA) ---
 
     pub fn sync_moonshine_render_buffer(&mut self) -> &[DirtyRange] {

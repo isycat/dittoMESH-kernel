@@ -188,13 +188,47 @@ public final class FfmSmokeTest {
             MemorySegment ms = (MemorySegment) msCreate.invokeExact(32, 32);
             int gl = (int) msAddGraph.invokeExact(ms, mg);
             if (gl <= 0) throw new AssertionError("mat_stack add_procedural_layer_from_graph failed");
+            MethodHandle msRegCustom = linker.downcallHandle(lib.find("dm_mat_stack_register_custom_channel").orElseThrow(),
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS,
+                    ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT,
+                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
+            MethodHandle msPackF16 = linker.downcallHandle(lib.find("dm_mat_stack_pack_channel_f16").orElseThrow(),
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS,
+                    ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
+            MemorySegment cName = arena.allocateUtf8String("subsurface");
+            if ((int) msRegCustom.invokeExact(ms, cName, 2.5f, 0.1f, 0.0f, 1.0f, 3, 2, 1) != 1)
+                throw new AssertionError("register_custom_channel failed");
             if ((int) msEval.invokeExact(ms) != 1) throw new AssertionError("mat_stack evaluate_dirty failed");
+            MemorySegment f16Out = arena.allocate(32L * 32L * 4L * 2L);
+            int packed = (int) msPackF16.invokeExact(ms, 0, cName, f16Out, 32 * 32 * 4);
+            if (packed != 32 * 32 * 4) throw new AssertionError("pack_channel_f16 count mismatch: " + packed);
             msDestroy.invokeExact(ms);
             mgDestroy.invokeExact(mg);
 
+            MethodHandle planarSplit = linker.downcallHandle(lib.find("dm_planar_split").orElseThrow(),
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
+                    ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT,
+                    ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT,
+                    ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS));
+            MemorySegment outPos = arena.allocate(ValueLayout.JAVA_LONG);
+            MemorySegment outNeg = arena.allocate(ValueLayout.JAVA_LONG);
+            if ((int) planarSplit.invokeExact(scene, meshId, 0f, 0f, 0f, 1f, 0f, 0f, 0, outPos, outNeg) != 1)
+                throw new AssertionError("dm_planar_split failed");
+            if (outPos.get(ValueLayout.JAVA_LONG, 0L) == 0L || outNeg.get(ValueLayout.JAVA_LONG, 0L) == 0L)
+                throw new AssertionError("dm_planar_split returned invalid mesh IDs");
+
+            MethodHandle selTrait = linker.downcallHandle(lib.find("dm_select_by_trait").orElseThrow(),
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT, ValueLayout.JAVA_FLOAT));
+            MethodHandle selConvert = linker.downcallHandle(lib.find("dm_select_convert").orElseThrow(),
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
+            int rim = (int) selTrait.invokeExact(scene, meshId, 1, 0.0f);
+            if (rim != 64 * 4) throw new AssertionError("Expected 256 boundary rim edges, got " + rim);
+            int rimVerts = (int) selConvert.invokeExact(scene, meshId, 1, 0, 1);
+            if (rimVerts != 256) throw new AssertionError("Expected 256 rim verts, got " + rimVerts);
+
             sceneDestroy.invokeExact(scene);
 
-            System.out.printf("JAVA 21 FFM ZERO-COPY OK: verts=%d tris=%d mod=%d dirtyRanges=%d maxY=%.4f skel+graph+stack=OK%n",
+            System.out.printf("JAVA 21 FFM ZERO-COPY OK: verts=%d tris=%d mod=%d dirtyRanges=%d maxY=%.4f skel+graph+hdr_custom+split+select=OK%n",
                 vCount, tCount, modVerts, dirtyCount, maxY);
         }
     }

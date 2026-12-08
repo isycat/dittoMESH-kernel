@@ -9,7 +9,7 @@
 use crate::geometry::{Aabb, GeometryStore};
 use crate::pbvh::RayHit;
 use crate::pool::parallel_for;
-use crate::zig_ffi::{Bvh8Node, TriPacket8, ZIG_NO_HIT, dm_zig_bvh8_raycast};
+use crate::zig_ffi::{Bvh8Node, TriPacket8, ZIG_NO_HIT, dm_zig_bvh8_any_hit, dm_zig_bvh8_raycast};
 
 const LEAF_BIT: u32 = 0x8000_0000;
 
@@ -280,6 +280,27 @@ impl RayBvh {
 
         self.root = 0;
         self.valid = true;
+    }
+
+    #[inline]
+    pub fn any_hit(&self, origin: [f32; 3], dir: [f32; 3], t_max: f32) -> bool {
+        if !self.valid || self.packets.is_empty() || self.root == ZIG_NO_HIT {
+            return false;
+        }
+        unsafe {
+            dm_zig_bvh8_any_hit(
+                self.nodes.as_ptr(),
+                self.packets.as_ptr(),
+                self.root,
+                origin[0],
+                origin[1],
+                origin[2],
+                dir[0],
+                dir[1],
+                dir[2],
+                t_max,
+            ) != 0
+        }
     }
 
     #[inline]

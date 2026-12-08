@@ -515,6 +515,19 @@ unsafe extern "C" {
         t_max: f32,
     ) -> ZigRayHitResult;
 
+    pub fn dm_zig_bvh8_any_hit(
+        nodes: *const Bvh8Node,
+        packets: *const TriPacket8,
+        root_idx: u32,
+        ox: f32,
+        oy: f32,
+        oz: f32,
+        dx: f32,
+        dy: f32,
+        dz: f32,
+        t_max: f32,
+    ) -> u32;
+
     pub fn dm_zig_sphere_aabb_cull(
         min_x: *const f32,
         min_y: *const f32,

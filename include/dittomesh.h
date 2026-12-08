@@ -510,6 +510,7 @@ uint32_t dm_mat_graph_add_blend(DmMaterialGraph* graph, uint32_t base, uint32_t 
 uint32_t dm_mat_graph_add_levels(DmMaterialGraph* graph, uint32_t input, float in_min, float in_max, float gamma, float out_min, float out_max);
 uint32_t dm_mat_graph_add_histogram_scan(DmMaterialGraph* graph, uint32_t input, float position, float contrast);
 uint32_t dm_mat_graph_add_height_to_normal(DmMaterialGraph* graph, uint32_t input, float strength);
+int32_t dm_mat_graph_set_custom_output(DmMaterialGraph* graph, const char* name, uint32_t node_id);
 int32_t dm_mat_graph_set_outputs(
     DmMaterialGraph* graph, int32_t base_color, int32_t metallic, int32_t roughness,
     int32_t height, int32_t normal, int32_t ao, int32_t emissive
@@ -564,6 +565,55 @@ uint32_t dm_mat_stack_paint_particle_brush(
     float radius, float strength, uint32_t seed
 );
 int32_t dm_mat_stack_undo(DmMaterialStack* stack);
+int32_t dm_mat_stack_redo(DmMaterialStack* stack);
+int32_t dm_mat_stack_set_color_format(DmMaterialStack* stack, uint32_t color_depth, uint32_t color_space, uint32_t hdr_unclamped);
+int32_t dm_mat_stack_register_custom_channel(
+    DmMaterialStack* stack, const char* name,
+    float r, float g, float b, float a,
+    uint32_t color_depth, uint32_t color_space, uint32_t hdr_unclamped
+);
+int32_t dm_mat_stack_set_fill_custom_channel(DmMaterialStack* stack, uint32_t layer_id, const char* name, float r, float g, float b, float a);
+uint32_t dm_mat_stack_paint_custom_3d_dab(
+    DmMaterialStack* stack, const DmScene* scene, DmMeshId mesh_id, uint32_t layer_id,
+    const char* name, float cx, float cy, float cz, float r, float g, float b, float a,
+    float radius, float strength, uint32_t falloff, uint32_t symmetry
+);
+const float* dm_mat_stack_custom_channel_ptr(const DmMaterialStack* stack, const char* name, uint32_t* out_width, uint32_t* out_height);
+uint32_t dm_mat_stack_pack_channel_u16(const DmMaterialStack* stack, uint32_t channel_id, const char* custom_name_or_null, uint32_t srgb, uint16_t* out_u16, uint32_t out_cap);
+uint32_t dm_mat_stack_pack_channel_f16(const DmMaterialStack* stack, uint32_t channel_id, const char* custom_name_or_null, uint16_t* out_u16, uint32_t out_cap);
+
+/* --- First-Class Boolean Splits, Planar Cuts/Splits & Infinite-Line / Ray Operations --- */
+typedef struct DmLineHit {
+    float t;
+    float pos_x, pos_y, pos_z;
+    float nx, ny, nz;
+    uint32_t tri_index;
+    uint32_t entering;
+} DmLineHit;
+
+typedef struct DmLineClosest {
+    uint32_t hit;
+    float distance;
+    float line_t;
+    float line_x, line_y, line_z;
+    float mesh_x, mesh_y, mesh_z;
+    uint32_t tri_index;
+    uint32_t nearest_vertex;
+} DmLineClosest;
+
+int32_t dm_boolean_split(DmScene* scene, DmMeshId mesh_a, DmMeshId mesh_b, DmMeshId* out_outer_id, DmMeshId* out_inner_id);
+DmEditResult dm_planar_cut(DmScene* scene, DmMeshId mesh_id, float ox, float oy, float oz, float nx, float ny, float nz, uint32_t keep_positive, uint32_t cap_holes);
+int32_t dm_planar_split(DmScene* scene, DmMeshId mesh_id, float ox, float oy, float oz, float nx, float ny, float nz, uint32_t cap_holes, DmMeshId* out_pos_id, DmMeshId* out_neg_id);
+int32_t dm_line_planar_split(
+    DmScene* scene, DmMeshId mesh_id,
+    float ox, float oy, float oz, float dx, float dy, float dz,
+    float vx, float vy, float vz, uint32_t cap_holes,
+    DmMeshId* out_pos_id, DmMeshId* out_neg_id
+);
+DmEditResult dm_line_drill_hole(DmScene* scene, DmMeshId mesh_id, float ox, float oy, float oz, float dx, float dy, float dz, float radius, uint32_t segments);
+uint32_t dm_mesh_raycast_all_hits(DmScene* scene, DmMeshId mesh_id, float ox, float oy, float oz, float dx, float dy, float dz, float t_max, DmLineHit* out_hits, uint32_t max_hits);
+uint32_t dm_mesh_infinite_line_intersect(DmScene* scene, DmMeshId mesh_id, float ox, float oy, float oz, float dx, float dy, float dz, DmLineHit* out_hits, uint32_t max_hits);
+DmLineClosest dm_mesh_closest_point_to_line(const DmScene* scene, DmMeshId mesh_id, float ox, float oy, float oz, float dx, float dy, float dz);
 uint32_t dm_mat_stack_paint_mask_3d_dab(
     DmMaterialStack* stack, const DmScene* scene, DmMeshId mesh_id, uint32_t layer_id,
     float cx, float cy, float cz, float target_value,
@@ -571,6 +621,29 @@ uint32_t dm_mat_stack_paint_mask_3d_dab(
 );
 int32_t dm_mat_stack_evaluate_dirty(DmMaterialStack* stack);
 const float* dm_mat_stack_channel_ptr(const DmMaterialStack* stack, uint32_t channel_id, uint32_t* out_width, uint32_t* out_height);
+
+/* --- Complete Selection & Topological Traversal Engine --- */
+uint32_t dm_select_convert(DmScene* scene, DmMeshId mesh_id, uint32_t from_domain, uint32_t to_domain, uint32_t mode);
+uint32_t dm_select_region_boundary_loop(DmScene* scene, DmMeshId mesh_id);
+uint32_t dm_select_loop_inner_region(DmScene* scene, DmMeshId mesh_id, uint32_t pick_smaller);
+uint32_t dm_select_edge_chain(DmScene* scene, DmMeshId mesh_id, uint32_t start_edge, float max_turn_angle_rad, uint32_t stop_at_junctions, uint32_t stop_at_seams, uint32_t stop_at_sharp);
+uint32_t dm_select_edge_loop(DmScene* scene, DmMeshId mesh_id, uint32_t start_edge, uint32_t stop_at_seams, uint32_t stop_at_sharp);
+uint32_t dm_select_edge_ring_nth(DmScene* scene, DmMeshId mesh_id, uint32_t start_edge, uint32_t step_nth, uint32_t offset);
+uint32_t dm_select_face_loop(DmScene* scene, DmMeshId mesh_id, uint32_t start_face, uint32_t guide_edge);
+uint32_t dm_select_linked_flat_faces(DmScene* scene, DmMeshId mesh_id, uint32_t seed_face, float max_angle_rad, uint32_t coplanar_only);
+uint32_t dm_select_linked_delimited(DmScene* scene, DmMeshId mesh_id, uint32_t domain, uint32_t seed, uint32_t delimit_flags, float normal_angle_rad);
+uint32_t dm_select_shortest_path_edge(DmScene* scene, DmMeshId mesh_id, uint32_t start_edge, uint32_t end_edge, uint32_t topology_distance);
+uint32_t dm_select_shortest_path_face(DmScene* scene, DmMeshId mesh_id, uint32_t start_face, uint32_t end_face, uint32_t fill_region);
+uint32_t dm_select_more(DmScene* scene, DmMeshId mesh_id, uint32_t domain, uint32_t face_step);
+uint32_t dm_select_less(DmScene* scene, DmMeshId mesh_id, uint32_t domain, uint32_t face_step);
+uint32_t dm_select_checker_deselect(DmScene* scene, DmMeshId mesh_id, uint32_t domain, uint32_t keep_nth, uint32_t skip, uint32_t offset);
+uint32_t dm_select_all(DmScene* scene, DmMeshId mesh_id, uint32_t domain, uint32_t select);
+uint32_t dm_select_invert(DmScene* scene, DmMeshId mesh_id, uint32_t domain);
+uint32_t dm_select_random(DmScene* scene, DmMeshId mesh_id, uint32_t domain, float ratio, uint32_t seed);
+uint32_t dm_select_mirror(DmScene* scene, DmMeshId mesh_id, uint32_t domain, uint32_t axis, uint32_t extend);
+uint32_t dm_select_similar(DmScene* scene, DmMeshId mesh_id, uint32_t domain, uint32_t kind, uint32_t compare, float threshold);
+uint32_t dm_select_by_trait(DmScene* scene, DmMeshId mesh_id, uint32_t kind, float param);
+uint32_t dm_mesh_get_selected_indices(const DmScene* scene, DmMeshId mesh_id, uint32_t domain, uint32_t* out_indices, uint32_t max_count);
 
 /* --- CAD Provenance Bridge (dittoCAD) --- */
 DmMeshId dm_cad_ingest_tessellation(

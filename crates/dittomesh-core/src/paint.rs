@@ -10,11 +10,12 @@
 //!   morphological UV Seam Bleed/Dilation, per-tile dirty rect tracking for zero-copy GPU upload,
 //!   and bidirectional Vertex Color <-> Texture baking.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::attr::{AttrColumn, AttrDomain, AttrType, AttributeStore, semantic};
 use crate::dirty::{DirtyFlags, DirtyTracker};
 use crate::geometry::GeometryStore;
+use crate::material_graph::{ColorDepth, ColorSpace, f32_to_f16, linear_to_srgb};
 use crate::pbvh::Pbvh;
 use crate::pool::parallel_for;
 use crate::ray_bvh::RayBvh;
@@ -93,7 +94,7 @@ impl Default for PaintBrushParams {
 }
 
 #[inline]
-pub fn blend_rgba(dst: [f32; 4], src: [f32; 4], factor: f32, mode: PaintBlendMode) -> [f32; 4] {
+pub fn blend_rgba_ex(dst: [f32; 4], src: [f32; 4], factor: f32, mode: PaintBlendMode, hdr_unclamped: bool) -> [f32; 4] {
     let f = factor.clamp(0.0, 1.0);
     if f <= 0.0 {
         return dst;
@@ -108,8 +109,8 @@ pub fn blend_rgba(dst: [f32; 4], src: [f32; 4], factor: f32, mode: PaintBlendMod
                 let s = src[k];
                 let blended = match mode {
                     PaintBlendMode::Mix => s,
-                    PaintBlendMode::Add => (d + s).min(1.0),
-                    PaintBlendMode::Subtract => (d - s).max(0.0),
+                    PaintBlendMode::Add => if hdr_unclamped { d + s } else { (d + s).min(1.0) },
+                    PaintBlendMode::Subtract => if hdr_unclamped { d - s } else { (d - s).max(0.0) },
                     PaintBlendMode::Multiply => d * s,
                     PaintBlendMode::Screen => 1.0 - (1.0 - d) * (1.0 - s),
                     PaintBlendMode::Overlay => {
@@ -118,19 +119,26 @@ pub fn blend_rgba(dst: [f32; 4], src: [f32; 4], factor: f32, mode: PaintBlendMod
                     PaintBlendMode::Darken => d.min(s),
                     PaintBlendMode::Lighten => d.max(s),
                     PaintBlendMode::ColorDodge => {
-                        if s >= 0.9999 { 1.0 } else { (d / (1.0 - s)).min(1.0) }
+                        let v = if s >= 0.9999 { 1.0 } else { d / (1.0 - s) };
+                        if hdr_unclamped { v } else { v.min(1.0) }
                     }
                     PaintBlendMode::ColorBurn => {
                         if s <= 1e-4 { 0.0 } else { (1.0 - (1.0 - d) / s).max(0.0) }
                     }
                     PaintBlendMode::EraseAlpha | PaintBlendMode::AddAlpha => unreachable!(),
                 };
-                out[k] = (d + (blended - d) * f).clamp(0.0, 1.0);
+                let mixed = d + (blended - d) * f;
+                out[k] = if hdr_unclamped { mixed } else { mixed.clamp(0.0, 1.0) };
             }
             out[3] = (dst[3] + (src[3] - dst[3]) * f).clamp(0.0, 1.0);
             out
         }
     }
+}
+
+#[inline]
+pub fn blend_rgba(dst: [f32; 4], src: [f32; 4], factor: f32, mode: PaintBlendMode) -> [f32; 4] {
+    blend_rgba_ex(dst, src, factor, mode, false)
 }
 
 #[inline]
@@ -578,14 +586,20 @@ pub fn sample_vertex_color_ray(
 // 2. Multi-Tile UDIM 3D-to-2D Texture Projection Painting
 // ============================================================================
 
-/// Single RGBA `f32` texture tile (e.g., UDIM tile `1001`) with dirty-rect tracking for GPU upload.
+/// Single RGBA `f32` texture tile (e.g., UDIM tile `1001`) with 8/16/16F/32F color depth,
+/// arbitrary custom paint channels, and dirty-rect tracking for zero-copy GPU upload.
 #[derive(Debug, Clone)]
 pub struct TextureTile {
     pub udim: u32,
     pub width: u32,
     pub height: u32,
-    /// Row-major `width * height` RGBA pixels (`[r, g, b, a]` in `[0, 1]`).
+    pub color_depth: ColorDepth,
+    pub color_space: ColorSpace,
+    pub hdr_unclamped: bool,
+    /// Row-major `width * height` RGBA 32-bit float pixels (unclamped HDR when `hdr_unclamped = true`).
     pub pixels: Vec<[f32; 4]>,
+    /// Arbitrary named custom paint channels on this UDIM tile (e.g. `"height"`, `"roughness"`, `"subsurface"`, `"user0"`).
+    pub custom_channels: BTreeMap<String, Vec<[f32; 4]>>,
     /// Optional 2D mask channel (`0.0 = unmasked, 1.0 = masked`).
     pub mask: Vec<f32>,
     /// Dirty pixel rectangle `[x0, y0, x1_excl, y1_excl]` since last GPU upload.
@@ -599,7 +613,11 @@ impl TextureTile {
             udim,
             width,
             height,
+            color_depth: ColorDepth::F16Half,
+            color_space: ColorSpace::LinearSrgb,
+            hdr_unclamped: true,
             pixels: vec![fill; n],
+            custom_channels: BTreeMap::new(),
             mask: vec![0.0; n],
             dirty_rect: Some([0, 0, width, height]),
         }
@@ -644,15 +662,56 @@ impl TextureTile {
 
     /// Packs tile pixels into tightly packed RGBA8 bytes for GPU upload.
     pub fn pack_rgba8(&self) -> Vec<u8> {
+        let srgb = self.color_depth == ColorDepth::U8Srgb;
         let mut out = vec![0u8; self.pixels.len() * 4];
         for (i, p) in self.pixels.iter().enumerate() {
             let b = i * 4;
-            out[b] = (p[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-            out[b + 1] = (p[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-            out[b + 2] = (p[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            let enc = |v: f32| {
+                let c = v.clamp(0.0, 1.0);
+                ((if srgb { linear_to_srgb(c) } else { c }) * 255.0 + 0.5) as u8
+            };
+            out[b] = enc(p[0]);
+            out[b + 1] = enc(p[1]);
+            out[b + 2] = enc(p[2]);
             out[b + 3] = (p[3].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
         }
         out
+    }
+
+    /// Packs tile pixels into **16-bit unsigned integer (`u16`, 0..65535)** RGBA samples (64 bpp).
+    pub fn pack_rgba16_unorm(&self, srgb: bool) -> Vec<u16> {
+        let mut out = vec![0u16; self.pixels.len() * 4];
+        for (i, p) in self.pixels.iter().enumerate() {
+            let b = i * 4;
+            let enc = |v: f32| {
+                let c = v.clamp(0.0, 1.0);
+                ((if srgb { linear_to_srgb(c) } else { c }) * 65535.0 + 0.5) as u16
+            };
+            out[b] = enc(p[0]);
+            out[b + 1] = enc(p[1]);
+            out[b + 2] = enc(p[2]);
+            out[b + 3] = (p[3].clamp(0.0, 1.0) * 65535.0 + 0.5) as u16;
+        }
+        out
+    }
+
+    /// Packs unclamped HDR tile pixels into **16-bit IEEE 754 half-float (`u16`)** RGBA samples (64 bpp `RGBA16F`).
+    pub fn pack_rgba16f(&self) -> Vec<u16> {
+        let mut out = vec![0u16; self.pixels.len() * 4];
+        for (i, p) in self.pixels.iter().enumerate() {
+            let b = i * 4;
+            out[b] = f32_to_f16(p[0]);
+            out[b + 1] = f32_to_f16(p[1]);
+            out[b + 2] = f32_to_f16(p[2]);
+            out[b + 3] = f32_to_f16(p[3]);
+        }
+        out
+    }
+
+    /// Zero-copy 32-bit float RGBA view (`width * height * 4` floats, 128 bpp HDR).
+    #[inline]
+    pub fn as_rgba32f(&self) -> &[f32] {
+        unsafe { std::slice::from_raw_parts(self.pixels.as_ptr().cast::<f32>(), self.pixels.len() * 4) }
     }
 }
 
@@ -671,6 +730,14 @@ impl UdimTextureSet {
 
     pub fn add_tile(&mut self, udim: u32, width: u32, height: u32, fill: [f32; 4]) {
         self.tiles.insert(udim, TextureTile::new(udim, width, height, fill));
+    }
+
+    /// Registers a named custom channel on all UDIM tiles in this canvas.
+    pub fn register_custom_channel(&mut self, name: &str, fill: [f32; 4]) {
+        for tile in self.tiles.values_mut() {
+            let n = tile.pixels.len();
+            tile.custom_channels.entry(name.to_string()).or_insert_with(|| vec![fill; n]);
+        }
     }
 
     /// Maps UV `(u, v)` to `(udim_id, local_u, local_v)` using the Mari/Blender UDIM convention (`1001 + u_tile + 10 * v_tile`).
@@ -846,6 +913,7 @@ pub fn texture_paint_3d_dab(
             let b_end = max_y as usize / band_h;
             let n_bands = b_end - b_start + 1;
             let mut band_counts = vec![0u32; n_bands];
+            let hdr_mode = tile.hdr_unclamped;
             let px_p = tile.pixels.as_mut_ptr() as usize;
             let mk_p = tile.mask.as_mut_ptr() as usize;
             let cnt_p = band_counts.as_mut_ptr() as usize;
@@ -910,7 +978,7 @@ pub fn texture_paint_3d_dab(
                                                 if weight > 1e-6 {
                                                     match params.kind {
                                                         PaintBrushKind::Draw | PaintBrushKind::Fill | PaintBrushKind::Average | PaintBrushKind::Sharpen => {
-                                                            *dpx.add(idx) = blend_rgba(*dpx.add(idx), params.color, weight, params.blend);
+                                                            *dpx.add(idx) = blend_rgba_ex(*dpx.add(idx), params.color, weight, params.blend, hdr_mode);
                                                         }
                                                         PaintBrushKind::Blur => {
                                                             if let Some(snap) = snap_slice {

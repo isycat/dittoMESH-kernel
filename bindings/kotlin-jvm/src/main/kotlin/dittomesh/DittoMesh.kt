@@ -230,10 +230,72 @@ class DittoScene(private val native: DittoMeshNative) : AutoCloseable {
         (native.dmMatStackSetLayerProjection.invokeExact(stackPtr, layerId, projMode, tiling, hardness) as Int) != 0
     fun undoMaterialStack(stackPtr: MemorySegment): Boolean =
         (native.dmMatStackUndo.invokeExact(stackPtr) as Int) != 0
+    fun redoMaterialStack(stackPtr: MemorySegment): Boolean =
+        (native.dmMatStackRedo.invokeExact(stackPtr) as Int) != 0
+    fun setMaterialStackColorFormat(stackPtr: MemorySegment, colorDepth: Int, colorSpace: Int, hdrUnclamped: Boolean = true): Boolean =
+        (native.dmMatStackSetColorFormat.invokeExact(stackPtr, colorDepth, colorSpace, if (hdrUnclamped) 1 else 0) as Int) != 0
+    fun registerCustomChannel(
+        stackPtr: MemorySegment, name: String,
+        r: Float = 0f, g: Float = 0f, b: Float = 0f, a: Float = 1f,
+        colorDepth: Int = 3, colorSpace: Int = 0, hdrUnclamped: Boolean = true,
+    ): Boolean {
+        val cName = scratchArena.allocateUtf8String(name)
+        return (native.dmMatStackRegisterCustomChannel.invokeExact(
+            stackPtr, cName, r, g, b, a, colorDepth, colorSpace, if (hdrUnclamped) 1 else 0,
+        ) as Int) != 0
+    }
+    fun planarSplit(
+        meshId: Long,
+        ox: Float, oy: Float, oz: Float, nx: Float, ny: Float, nz: Float,
+        capHoles: Boolean = true,
+    ): Pair<Long, Long>? {
+        val posOut = scratchArena.allocate(ValueLayout.JAVA_LONG)
+        val negOut = scratchArena.allocate(ValueLayout.JAVA_LONG)
+        val ok = (native.dmPlanarSplit.invokeExact(
+            scenePtr, meshId, ox, oy, oz, nx, ny, nz, if (capHoles) 1 else 0, posOut, negOut,
+        ) as Int) != 0
+        return if (ok) posOut.get(ValueLayout.JAVA_LONG, 0L) to negOut.get(ValueLayout.JAVA_LONG, 0L) else null
+    }
+    fun booleanSplit(meshA: Long, meshB: Long): Pair<Long, Long>? {
+        val outA = scratchArena.allocate(ValueLayout.JAVA_LONG)
+        val outB = scratchArena.allocate(ValueLayout.JAVA_LONG)
+        val ok = (native.dmBooleanSplit.invokeExact(scenePtr, meshA, meshB, outA, outB) as Int) != 0
+        return if (ok) outA.get(ValueLayout.JAVA_LONG, 0L) to outB.get(ValueLayout.JAVA_LONG, 0L) else null
+    }
     fun bakeMaterialMeshMaps(stackPtr: MemorySegment, meshId: Long, aoRays: Int = 16, seamDilationPx: Int = 4): Boolean =
         (native.dmMatStackBakeMeshMaps.invokeExact(stackPtr, scenePtr, meshId, aoRays, seamDilationPx) as Int) != 0
     fun evaluateMaterialStack(stackPtr: MemorySegment): Boolean =
         (native.dmMatStackEvaluateDirty.invokeExact(stackPtr) as Int) != 0
+
+    // --- Selection & Topological Traversal Engine (ditto3D) ---
+    fun selectConvert(meshId: Long, fromDomain: Int, toDomain: Int, mode: Int = 0): Int =
+        native.dmSelectConvert.invokeExact(scenePtr, meshId, fromDomain, toDomain, mode) as Int
+    fun selectRegionBoundaryLoop(meshId: Long): Int =
+        native.dmSelectRegionBoundaryLoop.invokeExact(scenePtr, meshId) as Int
+    fun selectLoopInnerRegion(meshId: Long, pickSmaller: Boolean = true): Int =
+        native.dmSelectLoopInnerRegion.invokeExact(scenePtr, meshId, if (pickSmaller) 1 else 0) as Int
+    fun selectEdgeChain(meshId: Long, startEdge: Int, maxTurnAngleRad: Float = 0.785f, stopAtJunctions: Boolean = false, stopAtSeams: Boolean = false, stopAtSharp: Boolean = false): Int =
+        native.dmSelectEdgeChain.invokeExact(scenePtr, meshId, startEdge, maxTurnAngleRad, if (stopAtJunctions) 1 else 0, if (stopAtSeams) 1 else 0, if (stopAtSharp) 1 else 0) as Int
+    fun selectEdgeLoop(meshId: Long, startEdge: Int, stopAtSeams: Boolean = false, stopAtSharp: Boolean = false): Int =
+        native.dmSelectEdgeLoop.invokeExact(scenePtr, meshId, startEdge, if (stopAtSeams) 1 else 0, if (stopAtSharp) 1 else 0) as Int
+    fun selectEdgeRingNth(meshId: Long, startEdge: Int, stepNth: Int = 1, offset: Int = 0): Int =
+        native.dmSelectEdgeRingNth.invokeExact(scenePtr, meshId, startEdge, stepNth, offset) as Int
+    fun selectFaceLoop(meshId: Long, startFace: Int, guideEdge: Int): Int =
+        native.dmSelectFaceLoop.invokeExact(scenePtr, meshId, startFace, guideEdge) as Int
+    fun selectLinkedFlatFaces(meshId: Long, seedFace: Int, maxAngleRad: Float = 0.087f, coplanarOnly: Boolean = false): Int =
+        native.dmSelectLinkedFlatFaces.invokeExact(scenePtr, meshId, seedFace, maxAngleRad, if (coplanarOnly) 1 else 0) as Int
+    fun selectLinkedDelimited(meshId: Long, domain: Int, seed: Int, delimitFlags: Int = 0, normalAngleRad: Float = 0.5f): Int =
+        native.dmSelectLinkedDelimited.invokeExact(scenePtr, meshId, domain, seed, delimitFlags, normalAngleRad) as Int
+    fun selectMore(meshId: Long, domain: Int, faceStep: Boolean = false): Int =
+        native.dmSelectMore.invokeExact(scenePtr, meshId, domain, if (faceStep) 1 else 0) as Int
+    fun selectLess(meshId: Long, domain: Int, faceStep: Boolean = false): Int =
+        native.dmSelectLess.invokeExact(scenePtr, meshId, domain, if (faceStep) 1 else 0) as Int
+    fun selectSimilar(meshId: Long, domain: Int, kind: Int, compare: Int = 0, threshold: Float = 0.01f): Int =
+        native.dmSelectSimilar.invokeExact(scenePtr, meshId, domain, kind, compare, threshold) as Int
+    fun selectByTrait(meshId: Long, kind: Int, param: Float = 0f): Int =
+        native.dmSelectByTrait.invokeExact(scenePtr, meshId, kind, param) as Int
+    fun selectMirror(meshId: Long, domain: Int, axis: Int = 0, extend: Boolean = true): Int =
+        native.dmSelectMirror.invokeExact(scenePtr, meshId, domain, axis, if (extend) 1 else 0) as Int
 
     override fun close() {
         native.dmSceneDestroy.invokeExact(scenePtr)

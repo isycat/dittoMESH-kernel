@@ -30,6 +30,7 @@ pub mod sculpt_b5;
 pub mod sculpt_b5_ext;
 pub mod sculpt_filters;
 pub mod sculpt_layers;
+pub mod selection;
 pub mod shapekeys;
 pub mod skin;
 pub mod subdiv;
@@ -42,7 +43,7 @@ pub mod zig_ffi;
 
 pub use attr::{AttrColumn, AttrDomain, AttrType, AttributeStore, semantic};
 pub use bitset::BitSet;
-pub use boolean::BooleanOp;
+pub use boolean::{BooleanOp, InfiniteLine, LineClosestResult, LineHit};
 pub use cad_bridge::CadFaceRef;
 pub use dirty::{DirtyFlags, DirtyRange, DirtyTracker};
 pub use edit::EditResult;
@@ -50,14 +51,15 @@ pub use edit_b5::{MiterMode, TriangulateMethod};
 pub use edit_b5_ext::CustomNormalOp;
 pub use geometry::{Aabb, GeometryStore, VertexAdjacency};
 pub use material_graph::{
-    GraphGradientKind, GraphMathOp, GraphNodeOp, LayerBlendMode, MaterialGraph, MeshMapKind,
-    NodeId, PbrTextureSet, PixelOp, ShapeKind, SlopeBlurMode, Tex2D, VoronoiMode,
+    ColorDepth, ColorSpace, GraphGradientKind, GraphMathOp, GraphNodeOp, LayerBlendMode,
+    MaterialGraph, MeshMapKind, NodeId, PbrTextureSet, PixelOp, ShapeKind, SlopeBlurMode, Tex2D,
+    VoronoiMode, convert_color_space, f16_to_f32, f32_to_f16, linear_to_srgb, srgb_to_linear,
 };
 pub use material_layers::{
-    AnchorChannel, ChannelBlendOverrides, LayerFilter, MaskEffect, MaskEffectOp, MaskStack,
-    MaterialLayer, MaterialLayerKind, MaterialLayerStack, MaterialUndoPatch, MultiChannelBrush,
-    PainterTool, ParticleBrushKind, PbrChannelMask, PolygonFillMode, ProjectionMode,
-    UdimMaterialStack,
+    AnchorChannel, ChannelBlendOverrides, CustomChannelSpec, LayerFilter, MaskEffect, MaskEffectOp,
+    MaskStack, MaterialLayer, MaterialLayerKind, MaterialLayerStack, MaterialUndoPatch,
+    MultiChannelBrush, PainterTool, ParticleBrushKind, PbrChannelMask, PolygonFillMode,
+    ProjectionMode, UdimMaterialStack,
 };
 pub use modifiers::{Modifier, ModifierEntry, ModifierStack, SimpleDeformMode};
 pub use multires::{MultiresLevel, MultiresStack};
@@ -78,6 +80,10 @@ pub use sculpt_b5::{
 pub use sculpt_b5_ext::{BrushTextureStamp, SculptPivotMode, TextureMappingMode, VdmStamp};
 pub use sculpt_filters::{AutoMaskFlags, ClothForceKind, ColorFilterKind, MeshFilterKind};
 pub use sculpt_layers::{MeshAudit, SculptLayer, SculptLayerStack};
+pub use selection::{
+    CompareOp, LinkedDelimitFlags, SelectConvertMode, SelectSimilarKind, SelectTraitKind,
+    SelectionDomain,
+};
 pub use shapekeys::{ShapeKey, ShapeKeyStack};
 pub use skin::{SkinData, SkinMode};
 pub use topology::{HalfEdgeMesh, NONE};
@@ -1397,5 +1403,337 @@ mod tests {
         assert_eq!(empty.uv_unwrap_slim(4, 0.02), 0);
         assert_eq!(empty.weight_smooth(0, 0.5, 2, 0.0), 0);
         assert!(empty.raycast([0.0, 0.0, 5.0], [0.0, 0.0, -1.0], 100.0).is_none());
+    }
+
+    #[test]
+    fn high_bit_hdr_custom_channels_booleans_planar_splits_and_infinite_lines() {
+        // --- 1. Exact IEEE 754 Half-Float (f16), 16-bit UNORM, IEC sRGB & ACEScg/Rec.2020 Color Spaces ---
+        for &v in &[0.0f32, -0.0, 1.0, -1.0, 0.5, 6.5, -2.25, 0.0005, 128.0, 65000.0] {
+            let h = f32_to_f16(v);
+            let back = f16_to_f32(h);
+            assert!((back - v).abs() <= v.abs() * 1e-3 + 1e-4, "f16 roundtrip failed for {v}: got {back}");
+        }
+        for &v in &[0.0f32, 0.02, 0.18, 0.5, 1.0] {
+            let back = srgb_to_linear(linear_to_srgb(v));
+            assert!((back - v).abs() < 1e-5, "IEC sRGB roundtrip failed for {v}: got {back}");
+        }
+        let orig_rgb = [0.72f32, 0.34, 0.19];
+        let aces = convert_color_space(orig_rgb, ColorSpace::LinearSrgb, ColorSpace::AcesCg);
+        let back_srgb = convert_color_space(aces, ColorSpace::AcesCg, ColorSpace::LinearSrgb);
+        let rec2020 = convert_color_space(orig_rgb, ColorSpace::LinearSrgb, ColorSpace::LinearRec2020);
+        let back_rec = convert_color_space(rec2020, ColorSpace::LinearRec2020, ColorSpace::LinearSrgb);
+        for k in 0..3 {
+            assert!((back_srgb[k] - orig_rgb[k]).abs() < 1e-4);
+            assert!((back_rec[k] - orig_rgb[k]).abs() < 1e-4);
+        }
+
+        // Lossless 16-bit UNORM & 16-bit HDR Half-Float Tex2D pack/unpack!
+        let mut hdr_tex = Tex2D::new(8, 8, [4.5, -1.25, 12.0, 1.0]);
+        let f16_buf = hdr_tex.pack_rgba16f();
+        let f16_restored = Tex2D::from_rgba16f(8, 8, &f16_buf);
+        assert!((f16_restored.data[0][0] - 4.5).abs() < 1e-2);
+        assert!((f16_restored.data[0][1] + 1.25).abs() < 1e-2);
+        assert!((f16_restored.data[0][2] - 12.0).abs() < 1e-2);
+        hdr_tex.data[0] = [0.1234, 0.5678, 0.9012, 1.0];
+        let u16_buf = hdr_tex.pack_rgba16_unorm(false);
+        let u16_restored = Tex2D::from_rgba16_unorm(8, 8, &u16_buf, false);
+        assert!((u16_restored.data[0][0] - 0.1234).abs() < 2e-5, "16-bit UNORM must retain 16-bit precision!");
+        let u8_dith = hdr_tex.pack_rgba8_dithered(true, true);
+        assert_eq!(u8_dith.len(), 8 * 8 * 4);
+
+        // --- 2. Custom Channels + Unclamped HDR Painting + Undo/Redo on MaterialLayerStack & UdimTextureSet ---
+        let mut sph = primitives::make_icosphere(1.0, 2);
+        sph.uv_smart_project(66.0f32.to_radians(), 0.02);
+        let mut stack = MaterialLayerStack::new_with_color(32, 32, ColorDepth::F32Float, ColorSpace::AcesCg);
+        stack.register_custom_channel("subsurface", [0.0, 0.0, 0.0, 1.0], ColorDepth::F16Half, ColorSpace::AcesCg, true);
+        stack.register_custom_channel("coat", [0.0, 0.0, 0.0, 1.0], ColorDepth::U16Unorm, ColorSpace::LinearSrgb, false);
+
+        let mut g = MaterialGraph::new("CoatGraph");
+        let n_perlin = g.add_node("P", GraphNodeOp::PerlinNoise { scale: 4, seed: 3 });
+        g.out_base_color = Some(n_perlin);
+        g.out_custom.insert("coat".into(), n_perlin);
+        let gl = stack.add_procedural_layer("ProcCoat", g);
+        stack.get_layer_mut(gl).unwrap().anchor_name = Some("CoatAnc".into());
+
+        let fl = stack.add_fill_layer("SubsurfFill", [0.4, 0.2, 0.2, 1.0], 0.0, 0.4, 0.5);
+        assert!(stack.set_fill_custom_channel(fl, "subsurface", [0.25, 0.1, 0.05, 1.0]));
+        stack.get_layer_mut(fl).unwrap().mask.push_effect(
+            MaskEffectOp::AnchorRef {
+                anchor_name: "CoatAnc".into(),
+                channel: AnchorChannel::Custom("coat".into()),
+                levels_lo: 0.2,
+                levels_hi: 0.8,
+                invert: false,
+            },
+            LayerBlendMode::Normal,
+            1.0,
+        );
+        let pl = stack.add_paint_layer("HdrPaint");
+        stack.evaluate_full();
+        let hits = stack.paint_custom_3d_dab(
+            &sph, pl, "subsurface", [0.0, 0.0, 1.0], [3.5, -0.5, 8.0, 1.0],
+            0.55, 1.0, FalloffCurve::Constant, SymmetryFlags::NONE,
+        );
+        assert!(hits > 10);
+        // Also verify NaN brush input does not poison textures!
+        assert_eq!(
+            stack.paint_3d_dab(&sph, pl, [f32::NAN, 0.0, 1.0], MultiChannelBrush::default()),
+            0
+        );
+        stack.evaluate_dirty();
+        let sss = &stack.composite.custom["subsurface"];
+        assert!(sss.data.iter().any(|c| c[0] > 3.0 && c[1] < 0.0 && c[2] > 7.0), "HDR custom channel must preserve >1.0 and <0.0!");
+        assert!(sss.data.iter().all(|c| c.iter().all(|v| v.is_finite())));
+
+        // Verify symmetric O(dirty) undo + redo on paint_3d_dab_ex!
+        let pre_bc = stack.composite.base_color.data.clone();
+        assert!(stack.paint_3d_dab_ex(
+            &sph, pl, [0.0, 0.0, 1.0],
+            MultiChannelBrush { base_color: [5.0, 0.1, 0.2, 1.0], radius: 0.45, strength: 1.0, ..Default::default() },
+            PainterTool::Brush, None, [0.0; 2], true,
+        ) > 10);
+        stack.evaluate_dirty();
+        assert!(stack.composite.base_color.data.iter().any(|c| c[0] > 2.0), "HDR BaseColor must preserve >1.0!");
+        assert!(stack.undo());
+        stack.evaluate_dirty();
+        assert!((stack.composite.base_color.data[0][0] - pre_bc[0][0]).abs() < 1e-4);
+        assert!(stack.redo());
+        stack.evaluate_dirty();
+        assert!(stack.composite.base_color.data.iter().any(|c| c[0] > 2.0));
+
+        // Verify adversarial graph edge cases: Distance on empty all-black mask, AutoLevels on flat image, negative Div in PixelProcessor!
+        let black = Tex2D::new_gray(16, 16, 0.0);
+        let d_empty = material_graph::eval_distance(&black, Some(&black), 0.3, true);
+        assert!(d_empty.data.iter().all(|c| c[0] == 0.0 && c[0].is_finite()));
+        let flat_al = material_graph::eval_auto_levels(&Tex2D::new_gray(8, 8, 0.5));
+        assert!(flat_al.data.iter().all(|c| (c[0] - 0.5).abs() < 1e-6));
+        let neg_div = material_graph::eval_pixel_processor(
+            4, 4, &[], &[PixelOp::PushConst(1.0), PixelOp::PushConst(-2.0), PixelOp::Div],
+        );
+        assert!((neg_div.data[0][0] + 0.5).abs() < 1e-5, "PixelProcessor 1 / -2 must equal -0.5!");
+
+        // --- 3. First-Class Boolean Split, Planar Cut/Split/Contour & Infinite-Line / Ray Operations ---
+        let mut sphere = primitives::make_icosphere(1.0, 2);
+        let orig_vol = sphere.audit_mesh().signed_volume;
+
+        // Planar Slice Contour at equator y = 0
+        let loops = sphere.planar_slice_contour([0.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+        assert_eq!(loops.len(), 1, "Equatorial planar slice of sphere must produce 1 closed loop!");
+        assert!(loops[0].len() >= 10);
+
+        // Planar Split into TWO watertight hemispheres with ear-clipped caps!
+        let (pos_h, neg_h) = sphere.planar_split([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], true);
+        let aud_pos = pos_h.audit_mesh();
+        let aud_neg = neg_h.audit_mesh();
+        assert!(aud_pos.is_watertight && aud_pos.non_manifold_edges == 0, "Positive split half must be watertight! {aud_pos:?}");
+        assert!(aud_neg.is_watertight && aud_neg.non_manifold_edges == 0, "Negative split half must be watertight! {aud_neg:?}");
+        let sum_vol = aud_pos.signed_volume + aud_neg.signed_volume;
+        assert!((sum_vol - orig_vol).abs() / orig_vol < 0.02, "Split halves volume ({sum_vol}) must match original ({orig_vol})!");
+
+        // Planar Cut in-place + Undo!
+        let orig_tc = sphere.geom.tri_count();
+        let cut_res = sphere.planar_cut([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], true, true);
+        assert!(cut_res.tri_count > 0 && cut_res.tri_count < orig_tc as u32);
+        assert!(sphere.undo());
+        assert_eq!(sphere.geom.tri_count(), orig_tc);
+
+        // All-Hit Raycast + Infinite-Line Intersect + Closest-Point-to-Line + Any-Hit Parity!
+        let all_hits = sphere.raycast_all_hits([0.0, 0.0, -5.0], [0.0, 0.0, 1.0], 20.0);
+        assert_eq!(all_hits.len(), 2, "Ray through sphere must return 2 sorted hits (entry + exit)!");
+        assert!(all_hits[0].entering && !all_hits[1].entering && all_hits[0].t < all_hits[1].t);
+
+        let inf_hits = sphere.infinite_line_intersect(InfiniteLine::new([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]));
+        assert_eq!(inf_hits.len(), 2, "Infinite line from sphere center must hit both -Z and +Z sides!");
+        assert!(inf_hits[0].t < -0.9 && inf_hits[1].t > 0.9);
+
+        let closest_out = sphere.closest_point_to_line(InfiniteLine::new([2.5, 0.0, 0.0], [0.0, 1.0, 0.0])).unwrap();
+        assert!((closest_out.distance - 1.5).abs() < 0.05, "Closest distance to x=2.5 line must be ~1.5, got {}", closest_out.distance);
+        let closest_in = sphere.closest_point_to_line(InfiniteLine::new([0.0, 0.0, 0.0], [0.0, 1.0, 0.0])).unwrap();
+        assert!(closest_in.distance < 1e-4, "Intersecting infinite line must have distance 0!");
+
+        // Verify AVX2 BVH8 `any_hit` matches `raycast().is_some()` on 64 rays!
+        sphere.ensure_ray_bvh();
+        for i in 0..64u32 {
+            let ang = (i as f32 / 64.0) * std::f32::consts::TAU;
+            let o = [ang.cos() * 2.5, ((i % 7) as f32 - 3.0) * 0.4, ang.sin() * 2.5];
+            let d = [-ang.cos(), 0.0, -ang.sin()];
+            assert_eq!(
+                sphere.ray_bvh.any_hit(o, d, 10.0),
+                sphere.ray_bvh.raycast(&sphere.geom, o, d, 10.0).is_some(),
+                "BVH8 any_hit mismatch on ray {i}!"
+            );
+        }
+
+        // First-Class Line Planar Split + Line Drill Through-Hole + Boolean Split!
+        let (lp, ln) = sphere.line_planar_split(InfiniteLine::new([0.0, 0.0, 0.0], [1.0, 0.0, 0.0]), [0.0, 0.0, 1.0], true);
+        assert!(lp.audit_mesh().is_watertight && ln.audit_mesh().is_watertight);
+
+        let mut drilled = primitives::make_cube(2.0);
+        let drill_res = drilled.line_drill_hole(InfiniteLine::new([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]), 0.35, 16);
+        assert!(drill_res.tri_count > 12);
+        // Ray straight down the drilled Z hole must pass cleanly through with ZERO hits!
+        assert!(drilled.raycast([0.0, 0.0, -5.0], [0.0, 0.0, 1.0], 20.0).is_none(), "Drilled hole must be open along Z axis!");
+
+        let cube_a = primitives::make_cube(2.0);
+        let mut cube_b = primitives::make_cube(1.2);
+        for x in &mut cube_b.geom.px { *x += 0.6; }
+        cube_b.geom.recompute_aabb();
+        let (b_out, b_in) = cube_a.boolean_split_by(&cube_b);
+        assert!(b_out.geom.tri_count() > 12 && b_in.geom.tri_count() >= 12);
+    }
+
+    #[test]
+    fn selection_traversal_mode_switch_chain_similar_flat_rim_and_shortest_path() {
+        // 1. Quad Grid (8x8 = 64 quad faces, 81 verts, 144 edges, 32 boundary rim edges!)
+        let mut grid = primitives::make_grid(4.0, 4.0, 8, 8);
+        grid.ensure_topology();
+        let fc = grid.topo.as_ref().unwrap().face_first_he.len();
+        let ec = grid.topo.as_ref().unwrap().edge_v0.len();
+        let vc = grid.topo.as_ref().unwrap().vert_count;
+        assert_eq!(fc, 64);
+        assert_eq!(vc, 81);
+        assert_eq!(ec, 144);
+
+        // Select by Trait: BoundaryRim -> exact 32 perimeter edges! Quads -> 64, Tris -> 0, Ngons -> 0!
+        assert_eq!(grid.select_by_trait(SelectTraitKind::BoundaryRim, 0.0), 32);
+        assert_eq!(grid.select_by_trait(SelectTraitKind::Quads, 0.0), 64);
+        assert_eq!(grid.select_by_trait(SelectTraitKind::Tris, 0.0), 0);
+        assert_eq!(grid.select_by_trait(SelectTraitKind::Ngons, 0.0), 0);
+        assert_eq!(grid.select_by_trait(SelectTraitKind::Loose, 0.0), 0);
+
+        // Select All / Invert / Random / Checker Deselect across all 3 domains
+        assert_eq!(grid.select_all(SelectionDomain::Face, true), 64);
+        assert_eq!(grid.select_checker_deselect(SelectionDomain::Face, 1, 1, 0), 32);
+        assert_eq!(grid.select_invert(SelectionDomain::Face), 32);
+        assert!(grid.select_random(SelectionDomain::Vertex, 0.5, 42) > 10);
+        assert_eq!(grid.select_all(SelectionDomain::Vertex, false), 0);
+        assert_eq!(grid.select_all(SelectionDomain::Face, false), 0);
+        assert_eq!(grid.select_all(SelectionDomain::Edge, false), 0);
+
+        // Mode Switching: select center 2x2 faces (rows 3..5, cols 3..5 -> 4 faces)
+        // Perimeter rim must have exact 8 boundary edges!
+        // Expanding Face -> Vertex must give 9 vertices; Contract Vertex -> Face must recover exact 4 faces!
+        for r in 3..5 {
+            for c in 3..5 {
+                grid.attrs.face_select.set(r * 8 + c, true);
+            }
+        }
+        assert_eq!(grid.convert_selection(SelectionDomain::Face, SelectionDomain::Edge, SelectConvertMode::BoundaryOnly), 8);
+        assert_eq!(grid.convert_selection(SelectionDomain::Face, SelectionDomain::Edge, SelectConvertMode::Expand), 12);
+        assert_eq!(grid.convert_selection(SelectionDomain::Face, SelectionDomain::Vertex, SelectConvertMode::Expand), 9);
+        assert_eq!(grid.convert_selection(SelectionDomain::Vertex, SelectionDomain::Face, SelectConvertMode::Contract), 4);
+        assert_eq!(grid.convert_selection(SelectionDomain::Vertex, SelectionDomain::Edge, SelectConvertMode::Contract), 12);
+
+        // Select Loop Inner-Region: using the 8-edge rim of the 2x2 patch, inner region (pick_smaller=true) must recover the 4 faces!
+        assert_eq!(grid.select_region_boundary_loop(), 8);
+        assert_eq!(grid.select_loop_inner_region(true), 4);
+        assert_eq!(grid.select_loop_inner_region(false), 60);
+
+        // Select More / Select Less across Face, Edge, Vertex
+        grid.select_all(SelectionDomain::Face, false);
+        grid.attrs.face_select.set(3 * 8 + 3, true); // 1 interior face
+        assert_eq!(grid.select_more(SelectionDomain::Face, false), 5); // cross of 5
+        assert_eq!(grid.select_more(SelectionDomain::Face, true), 21); // grow by shared verts -> 5x5 minus 4 corners = 21
+        assert_eq!(grid.select_less(SelectionDomain::Face, false), 9); // shrink edge-border -> 3x3 = 9!
+        assert_eq!(grid.select_less(SelectionDomain::Face, true), 1); // shrink vert-border -> exact 1 center face!
+
+        // Smart Edge Loop on boundary rim -> selects full 32-edge perimeter!
+        let boundary_e = grid.select_by_trait(SelectTraitKind::BoundaryRim, 0.0);
+        assert_eq!(boundary_e, 32);
+        let first_rim = grid.selected_indices(SelectionDomain::Edge)[0];
+        grid.select_all(SelectionDomain::Edge, false);
+        let rim_loop = grid.select_edge_loop(first_rim, false, false);
+        assert_eq!(rim_loop.len(), 32, "Smart Edge Loop on boundary edge must walk full 32-edge rim!");
+
+        // Interior Edge Loop + Edge Ring (w/ Nth skip) + Chain Select + Face Loop
+        let interior_e = (0..ec as u32).find(|&e| {
+            let topo = grid.topo.as_ref().unwrap();
+            let v0 = topo.edge_v0[e as usize] as usize;
+            let v1 = topo.edge_v1[e as usize] as usize;
+            grid.geom.px[v0].abs() < 1.0 && grid.geom.px[v1].abs() < 1.0
+                && grid.geom.pz[v0].abs() < 1.0 && grid.geom.pz[v1].abs() < 1.0
+        }).unwrap();
+        grid.select_all(SelectionDomain::Edge, false);
+        let int_loop = grid.select_edge_loop(interior_e, false, false);
+        assert_eq!(int_loop.len(), 8, "Interior quad edge loop across 8x8 grid must have 8 edges!");
+        grid.select_all(SelectionDomain::Edge, false);
+        let chain = grid.select_edge_chain(interior_e, 20.0f32.to_radians(), false, false, false);
+        assert_eq!(chain.len(), 8, "Smooth Chain Select along straight interior edge must have 8 edges!");
+        grid.select_all(SelectionDomain::Edge, false);
+        let ring = grid.select_edge_ring_nth(interior_e, 1, 0);
+        assert_eq!(ring.len(), 9, "Quad Edge Ring across 8x8 grid must have 9 parallel edges!");
+        grid.select_all(SelectionDomain::Edge, false);
+        let ring_nth = grid.select_edge_ring_nth(interior_e, 2, 0);
+        assert_eq!(ring_nth.len(), 5, "Nth=2 checker ring of 9 edges must select 5!");
+
+        let fl_start_f = {
+            let topo = grid.topo.as_ref().unwrap();
+            topo.he_face[topo.edge_he[interior_e as usize] as usize]
+        };
+        grid.select_all(SelectionDomain::Face, false);
+        let fl = grid.select_face_loop(fl_start_f, interior_e);
+        assert_eq!(fl.len(), 8, "Quad Face Loop across 8x8 grid must have 8 faces!");
+
+        // Shortest Path on Edges + Faces (including Fill Region!)
+        grid.select_all(SelectionDomain::Edge, false);
+        let e_path = grid.select_shortest_path_edge(0, (ec - 1) as u32, false);
+        assert!(e_path.len() >= 8 && *e_path.first().unwrap() == 0 && *e_path.last().unwrap() == (ec - 1) as u32);
+        grid.select_all(SelectionDomain::Face, false);
+        let f_path = grid.select_shortest_path_face(0, 63, false);
+        assert!(f_path.len() >= 15 && *f_path.first().unwrap() == 0 && *f_path.last().unwrap() == 63);
+        grid.select_all(SelectionDomain::Face, false);
+        let f_fill = grid.select_shortest_path_face(0, 2 * 8 + 2, true);
+        assert!(f_fill.len() >= 5, "Fill region must select corridor between (0,0) and (2,2), got {}", f_fill.len());
+
+        // Select Mirror across X axis!
+        grid.select_all(SelectionDomain::Face, false);
+        grid.attrs.face_select.set(0, true); // corner (-x, -z)
+        assert_eq!(grid.select_mirror(SelectionDomain::Face, 0, true), 2);
+        assert_eq!(grid.select_mirror(SelectionDomain::Face, 0, false), 2);
+
+        // Linked Flat / Coplanar Faces + Select Similar + Delimited Linked on a Subdivided Cube!
+        let mut cube = primitives::make_cube(2.0);
+        cube.subdivide_catmull_clark(1);
+        // Wait: Catmull-Clark rounds the cube; let's use simple planar cube (6 quad faces, 12 sharp 90° edges)
+        // AND test a triangulated cube (12 tris = 2 coplanar tris per side)!
+        let mut quad_cube = primitives::make_cube(2.0);
+        quad_cube.ensure_topology();
+        assert_eq!(quad_cube.select_by_trait(SelectTraitKind::SharpEdges, 60.0f32.to_radians()), 12, "Cube must have 12 sharp 90° edges!");
+        assert_eq!(quad_cube.select_by_trait(SelectTraitKind::Quads, 0.0), 6);
+
+        // Triangulated cube (12 tris, 2 coplanar tris per side):
+        let mut tri_cube = primitives::make_cube(2.0);
+        tri_cube.topo = None;
+        tri_cube.ensure_topology();
+        // Linked Flat Faces from face 0 must select exact 2 coplanar tris on that side!
+        tri_cube.select_all(SelectionDomain::Face, false);
+        assert_eq!(tri_cube.select_linked_flat_faces(0, 5.0f32.to_radians(), true), 2);
+        assert_eq!(tri_cube.select_by_trait(SelectTraitKind::SharpEdges, 60.0f32.to_radians()), 12, "Triangulated cube must have 12 sharp 90° edges!");
+
+        // Select Similar: FaceNormal on tri_cube selects exact 2 tris on that side; FaceArea selects all 12 equal-area tris!
+        tri_cube.select_all(SelectionDomain::Face, false);
+        tri_cube.attrs.face_select.set(0, true);
+        assert_eq!(tri_cube.select_similar(SelectionDomain::Face, SelectSimilarKind::FaceNormal, CompareOp::Equal, 0.01), 2);
+        tri_cube.select_all(SelectionDomain::Face, false);
+        tri_cube.attrs.face_select.set(0, true);
+        assert_eq!(tri_cube.select_similar(SelectionDomain::Face, SelectSimilarKind::FaceArea, CompareOp::Equal, 0.01), 12);
+
+        // Delimited Select Linked (`L`) delimited by Sharp edges stops at the 2 tris of one cube side!
+        tri_cube.select_by_trait(SelectTraitKind::SharpEdges, 60.0f32.to_radians());
+        let sharp_edges = tri_cube.selected_indices(SelectionDomain::Edge);
+        if tri_cube.attrs.edge_sharp.len() < tri_cube.topo.as_ref().unwrap().edge_v0.len() {
+            tri_cube.attrs.edge_sharp.resize(tri_cube.topo.as_ref().unwrap().edge_v0.len(), false);
+        }
+        for e in sharp_edges { tri_cube.attrs.edge_sharp.set(e as usize, true); }
+        tri_cube.select_all(SelectionDomain::Face, false);
+        assert_eq!(tri_cube.select_linked_delimited(SelectionDomain::Face, 0, LinkedDelimitFlags::SHARP, 0.0), 2);
+        assert_eq!(tri_cube.select_linked_delimited(SelectionDomain::Face, 0, LinkedDelimitFlags::NONE, 0.0), 12);
+        let _ = cube;
+
+        // Edge-case guard: empty selection & out-of-bounds seed must not panic!
+        grid.select_all(SelectionDomain::Face, false);
+        assert_eq!(grid.select_similar(SelectionDomain::Face, SelectSimilarKind::FaceArea, CompareOp::Equal, 0.01), 0);
+        assert_eq!(grid.select_linked_flat_faces(999_999, 0.1, false), 0);
+        assert!(grid.select_edge_chain(999_999, 0.5, true, false, false).is_empty());
     }
 }
