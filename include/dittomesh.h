@@ -452,27 +452,68 @@ uint32_t dm_weight_transfer(DmScene* scene, DmMeshId src_mesh_id, DmMeshId dst_m
 int32_t dm_mesh_undo(DmScene* scene, DmMeshId mesh_id);
 int32_t dm_mesh_redo(DmScene* scene, DmMeshId mesh_id);
 
-/* --- Rigging, Armatures (FK/IK/Constraints/B-Bones) & Skinning --- */
-typedef struct DmArmature DmArmature;
-DmArmature* dm_armature_create(void);
-void dm_armature_destroy(DmArmature* arm);
-uint16_t dm_armature_add_bone(DmArmature* arm, int32_t parent_or_neg1, float hx, float hy, float hz, float tx, float ty, float tz, float roll);
-uint32_t dm_armature_subdivide_bone(DmArmature* arm, uint16_t bone_id, uint32_t cuts);
-uint32_t dm_armature_symmetrize_x(DmArmature* arm);
-int32_t dm_armature_set_pose_trs(DmArmature* arm, uint16_t bone_id, float tx, float ty, float tz, float rx, float ry, float rz, float rw, float sx, float sy, float sz);
-int32_t dm_armature_add_ik_constraint(
-    DmArmature* arm, uint16_t tip_bone,
+/* --- Rigging, Skeletons (FK/IK/Limits/Constraints/B-Bones) & Skinning --- */
+typedef struct DmSkeleton DmSkeleton;
+DmSkeleton* dm_skeleton_create(void);
+void dm_skeleton_destroy(DmSkeleton* skel);
+uint16_t dm_skeleton_add_bone(DmSkeleton* skel, int32_t parent_or_neg1, float hx, float hy, float hz, float tx, float ty, float tz, float roll);
+uint32_t dm_skeleton_subdivide_bone(DmSkeleton* skel, uint16_t bone_id, uint32_t cuts);
+uint32_t dm_skeleton_symmetrize_x(DmSkeleton* skel);
+uint32_t dm_skeleton_recalculate_roll(DmSkeleton* skel, uint32_t mode, float cx, float cy, float cz);
+int32_t dm_skeleton_set_pose_trs(DmSkeleton* skel, uint16_t bone_id, float tx, float ty, float tz, float rx, float ry, float rz, float rw, float sx, float sy, float sz);
+int32_t dm_skeleton_set_ik_limits(
+    DmSkeleton* skel, uint16_t bone_id, uint32_t lock_mask, uint32_t use_limit_mask,
+    float min_x, float min_y, float min_z, float max_x, float max_y, float max_z,
+    float stiff_x, float stiff_y, float stiff_z
+);
+int32_t dm_skeleton_add_ik_constraint(
+    DmSkeleton* skel, uint16_t tip_bone,
     float tx, float ty, float tz,
     uint32_t has_pole, float px, float py, float pz,
     uint32_t chain_len, uint32_t iterations, uint32_t allow_stretch, float influence
 );
-int32_t dm_armature_compute_envelope_weights(const DmArmature* arm, DmScene* scene, DmMeshId mesh_id);
-int32_t dm_armature_evaluate_and_skin(const DmArmature* arm, DmScene* scene, DmMeshId mesh_id, uint32_t use_dqs);
+int32_t dm_skeleton_add_floor_constraint(
+    DmSkeleton* skel, uint16_t bone_id,
+    float ox, float oy, float oz, float nx, float ny, float nz, float offset, float influence
+);
+int32_t dm_skeleton_set_bbone(
+    DmSkeleton* skel, uint16_t bone_id, uint32_t segments,
+    float curve_in_x, float curve_in_z, float curve_out_x, float curve_out_z,
+    float ease_in, float ease_out
+);
+int32_t dm_skeleton_compute_envelope_weights(const DmSkeleton* skel, DmScene* scene, DmMeshId mesh_id);
+int32_t dm_skeleton_evaluate_and_skin(const DmSkeleton* skel, DmScene* scene, DmMeshId mesh_id, uint32_t use_dqs);
+int32_t dm_skeleton_deform_bbones(const DmSkeleton* skel, DmScene* scene, DmMeshId mesh_id);
 
 int32_t dm_skin_capture_rest_pose(DmScene* scene, DmMeshId mesh_id);
 int32_t dm_skin_set_vertex_weight(DmScene* scene, DmMeshId mesh_id, uint32_t vertex, uint16_t bone_id, float weight);
 int32_t dm_skin_evaluate_lbs(DmScene* scene, DmMeshId mesh_id, const DmBoneMat3x4* bones, uint32_t bone_count);
 int32_t dm_skin_evaluate_dqs(DmScene* scene, DmMeshId mesh_id, const DmDualQuat* bones, uint32_t bone_count);
+
+/* --- Substance Designer Procedural Material Node Graph --- */
+typedef struct DmMaterialGraph DmMaterialGraph;
+DmMaterialGraph* dm_mat_graph_create(void);
+void dm_mat_graph_destroy(DmMaterialGraph* graph);
+uint32_t dm_mat_graph_add_perlin(DmMaterialGraph* graph, uint32_t scale, uint32_t seed);
+uint32_t dm_mat_graph_add_fbm(DmMaterialGraph* graph, uint32_t scale, uint32_t octaves, float persistence, uint32_t ridged, uint32_t seed);
+uint32_t dm_mat_graph_add_voronoi(DmMaterialGraph* graph, uint32_t scale, float jitter, uint32_t mode, uint32_t seed);
+uint32_t dm_mat_graph_add_tile_generator(
+    DmMaterialGraph* graph, uint32_t cols, uint32_t rows, float offset_row,
+    float gap_x, float gap_y, float bevel, float luminance_random, float slope_random, uint32_t seed
+);
+uint32_t dm_mat_graph_add_flood_fill(DmMaterialGraph* graph, uint32_t input, float threshold);
+uint32_t dm_mat_graph_add_flood_fill_random(DmMaterialGraph* graph, uint32_t flood_fill, uint32_t color, uint32_t seed);
+uint32_t dm_mat_graph_add_distance(DmMaterialGraph* graph, uint32_t mask, int32_t source_or_neg1, float max_distance, uint32_t combine_source);
+uint32_t dm_mat_graph_add_edge_detect(DmMaterialGraph* graph, uint32_t input, float edge_width, float roundness, uint32_t invert);
+uint32_t dm_mat_graph_add_slope_blur(DmMaterialGraph* graph, uint32_t input, uint32_t slope, float intensity, uint32_t samples, uint32_t mode);
+uint32_t dm_mat_graph_add_blend(DmMaterialGraph* graph, uint32_t base, uint32_t top, int32_t mask_or_neg1, uint32_t mode, float opacity);
+uint32_t dm_mat_graph_add_levels(DmMaterialGraph* graph, uint32_t input, float in_min, float in_max, float gamma, float out_min, float out_max);
+uint32_t dm_mat_graph_add_histogram_scan(DmMaterialGraph* graph, uint32_t input, float position, float contrast);
+uint32_t dm_mat_graph_add_height_to_normal(DmMaterialGraph* graph, uint32_t input, float strength);
+int32_t dm_mat_graph_set_outputs(
+    DmMaterialGraph* graph, int32_t base_color, int32_t metallic, int32_t roughness,
+    int32_t height, int32_t normal, int32_t ao, int32_t emissive
+);
 
 /* --- Photoshop / Substance Painter & Designer Multi-Layer PBR Material Stack & Baker --- */
 typedef struct DmMaterialStack DmMaterialStack;
@@ -481,7 +522,10 @@ void dm_mat_stack_destroy(DmMaterialStack* stack);
 int32_t dm_mat_stack_bake_mesh_maps(DmMaterialStack* stack, DmScene* scene, DmMeshId mesh_id, uint32_t ao_rays, uint32_t seam_dilation_px);
 uint32_t dm_mat_stack_add_fill_layer(DmMaterialStack* stack, float r, float g, float b, float a, float metallic, float roughness, float height);
 uint32_t dm_mat_stack_add_paint_layer(DmMaterialStack* stack);
+uint32_t dm_mat_stack_add_procedural_layer_from_graph(DmMaterialStack* stack, const DmMaterialGraph* graph);
 int32_t dm_mat_stack_set_layer_props(DmMaterialStack* stack, uint32_t layer_id, uint32_t visible, float opacity, uint32_t blend_mode, uint32_t channel_mask);
+int32_t dm_mat_stack_set_layer_projection(DmMaterialStack* stack, uint32_t layer_id, uint32_t proj_mode, float tiling, float triplanar_hardness);
+int32_t dm_mat_stack_set_channel_override(DmMaterialStack* stack, uint32_t layer_id, uint32_t channel_id, uint32_t enabled, uint32_t blend_mode, float opacity);
 int32_t dm_mat_stack_add_mask_curvature(
     DmMaterialStack* stack, uint32_t layer_id,
     float balance, float contrast, uint32_t invert,
@@ -500,6 +544,26 @@ uint32_t dm_mat_stack_paint_3d_dab(
     float r, float g, float b, float a, float metallic, float roughness, float height,
     float radius, float strength, uint32_t falloff, uint32_t symmetry
 );
+uint32_t dm_mat_stack_paint_3d_dab_ex(
+    DmMaterialStack* stack, const DmScene* scene, DmMeshId mesh_id, uint32_t layer_id,
+    float cx, float cy, float cz, uint32_t channel_mask,
+    float r, float g, float b, float a, float metallic, float roughness, float height,
+    float radius, float strength, uint32_t falloff, uint32_t symmetry,
+    uint32_t tool, float clone_du, float clone_dv, uint32_t record_undo
+);
+uint32_t dm_mat_stack_polygon_fill_3d(
+    DmMaterialStack* stack, const DmScene* scene, DmMeshId mesh_id, uint32_t layer_id,
+    uint32_t seed_tri, uint32_t fill_mode, uint32_t fill_mask, uint32_t channel_mask,
+    float r, float g, float b, float a, float metallic, float roughness, float height, float mask_value
+);
+uint32_t dm_mat_stack_paint_particle_brush(
+    DmMaterialStack* stack, DmScene* scene, DmMeshId mesh_id, uint32_t layer_id,
+    float ex, float ey, float ez, uint32_t kind, uint32_t particle_count, uint32_t steps,
+    float gx, float gy, float gz,
+    float r, float g, float b, float a, float metallic, float roughness, float height,
+    float radius, float strength, uint32_t seed
+);
+int32_t dm_mat_stack_undo(DmMaterialStack* stack);
 uint32_t dm_mat_stack_paint_mask_3d_dab(
     DmMaterialStack* stack, const DmScene* scene, DmMeshId mesh_id, uint32_t layer_id,
     float cx, float cy, float cz, float target_value,

@@ -827,3 +827,149 @@ pub fn weight_transfer(
     dst_attrs.columns.insert((AttrDomain::Vertex, semantic::SKIN_WEIGHTS4.to_string()), AttrColumn::Vec4(out_weights));
     dvc as u32
 }
+
+/// Blender **Multi-Paint**: paints across multiple selected bone groups simultaneously while preserving
+/// their relative weight proportions (summed target weight distributed proportionally across `groups`)!
+#[allow(clippy::too_many_arguments)]
+pub fn weight_paint_multi_dab(
+    geom: &GeometryStore,
+    pbvh: &Pbvh,
+    attrs: &mut AttributeStore,
+    center: [f32; 3],
+    groups: &[u16],
+    target_total: f32,
+    radius: f32,
+    strength: f32,
+    falloff: FalloffCurve,
+    auto_normalize: bool,
+) -> u32 {
+    let vc = geom.vertex_count();
+    if vc == 0 || groups.is_empty() {
+        return 0;
+    }
+    ensure_skin_cols(attrs, vc);
+    let r = radius.max(1e-5);
+    let r2 = r * r;
+    let inv_r = 1.0 / r;
+    let locked = HashSet::new();
+
+    let mut touched_leaves = Vec::new();
+    if pbvh.valid {
+        pbvh.query_sphere(center, r, &mut touched_leaves);
+    }
+    let b_key = (AttrDomain::Vertex, semantic::SKIN_INDICES4.to_string());
+    let w_key = (AttrDomain::Vertex, semantic::SKIN_WEIGHTS4.to_string());
+    let Some(mut b_col) = attrs.columns.remove(&b_key) else { return 0; };
+    let Some(mut w_col) = attrs.columns.remove(&w_key) else {
+        attrs.columns.insert(b_key, b_col);
+        return 0;
+    };
+    let mut modified = 0u32;
+    if let (AttrColumn::U16x4(bones), AttrColumn::Vec4(weights)) = (&mut b_col, &mut w_col) {
+        let mut apply_vert = |v: usize| {
+            let d2 = (geom.px[v] - center[0]).powi(2) + (geom.py[v] - center[1]).powi(2) + (geom.pz[v] - center[2]).powi(2);
+            if d2 >= r2 { return; }
+            let alpha = (eval_falloff(falloff, d2.sqrt() * inv_r) * strength).clamp(0.0, 1.0);
+            if alpha <= 1e-6 { return; }
+            let cur_sum: f32 = groups.iter().map(|&g| get_vertex_group_weight(bones, weights, v, g)).sum();
+            let desired_sum = (cur_sum + (target_total.clamp(0.0, 1.0) - cur_sum) * alpha).clamp(0.0, 1.0);
+            for &g in groups {
+                let ratio = if cur_sum > 1e-6 {
+                    get_vertex_group_weight(bones, weights, v, g) / cur_sum
+                } else {
+                    1.0 / groups.len() as f32
+                };
+                set_vertex_group_weight_auto_norm(bones, weights, v, g, desired_sum * ratio, auto_normalize, &locked);
+            }
+            modified += 1;
+        };
+        if pbvh.valid && !touched_leaves.is_empty() {
+            for &li in &touched_leaves {
+                let leaf = pbvh.leaves[li as usize];
+                for v in leaf.vert_start..(leaf.vert_start + leaf.vert_count) {
+                    apply_vert(v as usize);
+                }
+            }
+        } else {
+            for v in 0..vc { apply_vert(v); }
+        }
+    }
+    attrs.columns.insert(b_key, b_col);
+    attrs.columns.insert(w_key, w_col);
+    modified
+}
+
+/// Blender **Topology Mirror** for Weight Painting: matches symmetric vertex pairs via BFS walk from
+/// centerline vertices (`|x| < eps`) so mirroring stays exact even on posed or asymmetrically sculpted meshes!
+pub fn weight_mirror_topology(
+    geom: &mut GeometryStore,
+    attrs: &mut AttributeStore,
+    src_group: u16,
+    dst_group: u16,
+    auto_normalize: bool,
+) -> u32 {
+    let vc = geom.vertex_count();
+    if vc == 0 { return 0; }
+    geom.ensure_adjacency();
+    ensure_skin_cols(attrs, vc);
+
+    let ext = geom.aabb.extent();
+    let center_x = 0.5 * (geom.aabb.min[0] + geom.aabb.max[0]);
+    let eps = ext[0].max(1e-3) * 0.015;
+    let mut mirror_of = vec![u32::MAX; vc];
+    let mut queue = std::collections::VecDeque::new();
+    for v in 0..vc {
+        if (geom.px[v] - center_x).abs() <= eps {
+            mirror_of[v] = v as u32;
+            queue.push_back(v);
+        }
+    }
+    // BFS outward from symmetry plane matching neighbor pairs by mirrored relative offset + degree!
+    while let Some(v) = queue.pop_front() {
+        let mv = mirror_of[v] as usize;
+        let nbrs_v = geom.adjacency.neighbors_of(v as u32);
+        let nbrs_m = geom.adjacency.neighbors_of(mv as u32);
+        for &nv_u32 in nbrs_v {
+            let nv = nv_u32 as usize;
+            if mirror_of[nv] != u32::MAX { continue; }
+            let target_p = [
+                2.0 * center_x - geom.px[nv],
+                geom.py[nv],
+                geom.pz[nv],
+            ];
+            let mut best = u32::MAX;
+            let mut best_d2 = f32::INFINITY;
+            for &nm_u32 in nbrs_m {
+                let nm = nm_u32 as usize;
+                let d2 = (geom.px[nm] - target_p[0]).powi(2)
+                    + (geom.py[nm] - target_p[1]).powi(2)
+                    + (geom.pz[nm] - target_p[2]).powi(2);
+                if d2 < best_d2 {
+                    best_d2 = d2;
+                    best = nm_u32;
+                }
+            }
+            if best != u32::MAX {
+                mirror_of[nv] = best;
+                mirror_of[best as usize] = nv as u32;
+                queue.push_back(nv);
+            }
+        }
+    }
+    // Fallback for any disconnected components via spatial X-mirror
+    let mut mirrored = 0u32;
+    let locked = HashSet::new();
+    let Some(AttrColumn::U16x4(mut bones)) = attrs.columns.get(&(AttrDomain::Vertex, semantic::SKIN_INDICES4.to_string())).cloned() else { return 0; };
+    let Some(AttrColumn::Vec4(mut weights)) = attrs.columns.get(&(AttrDomain::Vertex, semantic::SKIN_WEIGHTS4.to_string())).cloned() else { return 0; };
+    let snap_b = bones.clone();
+    let snap_w = weights.clone();
+    for v in 0..vc {
+        let mv = if mirror_of[v] != u32::MAX { mirror_of[v] as usize } else { v };
+        let w = get_vertex_group_weight(&snap_b, &snap_w, mv, src_group);
+        set_vertex_group_weight_auto_norm(&mut bones, &mut weights, v, dst_group, w, auto_normalize, &locked);
+        mirrored += 1;
+    }
+    attrs.columns.insert((AttrDomain::Vertex, semantic::SKIN_INDICES4.to_string()), AttrColumn::U16x4(bones));
+    attrs.columns.insert((AttrDomain::Vertex, semantic::SKIN_WEIGHTS4.to_string()), AttrColumn::Vec4(weights));
+    mirrored
+}

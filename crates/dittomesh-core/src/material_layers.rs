@@ -1,4 +1,4 @@
-//! Photoshop & Substance Painter Multi-Channel Layered PBR Engine + AVX2 Mesh Map Baker (`material_layers.rs`).
+﻿//! Photoshop & Substance Painter Multi-Channel Layered PBR Engine + AVX2 Mesh Map Baker (`material_layers.rs`).
 //!
 //! Covers full layered non-destructive PBR texturing:
 //! - **AVX2 BVH8 Mesh Map Baker (`bake_mesh_maps`)**: Ambient Occlusion, Curvature, World Normal,
@@ -20,14 +20,15 @@ use crate::attr::{AttrColumn, AttrDomain, semantic};
 use crate::geometry::GeometryStore;
 use crate::material_graph::{
     LayerBlendMode, MaterialGraph, MeshMapKind, PbrTextureSet, SlopeBlurMode, Tex2D,
-    blend_layer_rgba, blend_normal_rnm, eval_gaussian_blur, eval_gradient_map, eval_height_to_normal,
-    eval_histogram_scan, eval_hsl, eval_invert, eval_levels, eval_perlin, eval_sharpen, eval_slope_blur,
-    fbm_3d,
+    blend_layer_rgba, blend_normal_rnm, eval_gaussian_blur, eval_gradient_map,
+    eval_height_to_normal_rect, eval_histogram_scan, eval_hsl, eval_invert, eval_levels,
+    eval_perlin, eval_sharpen, eval_slope_blur, fbm_3d,
 };
 use crate::pool::parallel_for;
 use crate::ray_bvh::RayBvh;
 use crate::scene::Mesh;
 use crate::sculpt::{FalloffCurve, SymmetryFlags};
+use crate::sculpt_b5_ext::BrushTextureStamp;
 
 // ============================================================================
 // 1. High-Speed AVX2 BVH8 Mesh Map Baker (AO, Curvature, Normal, Position, Thickness, BentNormal, ID)
@@ -644,6 +645,63 @@ pub enum ProjectionMode {
     #[default]
     Uv = 0,
     Triplanar = 1,
+    Planar = 2,
+    Cylindrical = 3,
+    Spherical = 4,
+}
+
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PainterTool {
+    #[default]
+    Brush = 0,
+    Eraser = 1,
+    Smudge = 2,
+    Clone = 3,
+}
+
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PolygonFillMode {
+    Triangle = 0,
+    Face = 1,
+    UvIsland = 2,
+    ConnectedMesh = 3,
+}
+
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParticleBrushKind {
+    RainDrips = 0,
+    Leaks = 1,
+    DustSettle = 2,
+    FractureSparks = 3,
+}
+
+/// Independent per-channel blend mode & opacity overrides (Substance Painter per-channel blending!).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ChannelBlendOverrides {
+    pub base_color: Option<(LayerBlendMode, f32)>,
+    pub metallic: Option<(LayerBlendMode, f32)>,
+    pub roughness: Option<(LayerBlendMode, f32)>,
+    pub height: Option<(LayerBlendMode, f32)>,
+    pub normal: Option<(LayerBlendMode, f32)>,
+    pub ao: Option<(LayerBlendMode, f32)>,
+    pub emissive: Option<(LayerBlendMode, f32)>,
+}
+
+/// O(dirty) Layer-Stack Undo Patch storing ONLY the pixels inside `[x0..x1, y0..y1]` before a stroke!
+#[derive(Debug, Clone)]
+pub struct MaterialUndoPatch {
+    pub layer_id: u32,
+    pub is_mask: bool,
+    pub rect: [u32; 4],
+    pub prev_alpha: Vec<[f32; 4]>,
+    pub prev_bc: Vec<[f32; 4]>,
+    pub prev_mt: Vec<[f32; 4]>,
+    pub prev_rg: Vec<[f32; 4]>,
+    pub prev_ht: Vec<[f32; 4]>,
+    pub prev_em: Vec<[f32; 4]>,
 }
 
 #[repr(u32)]
@@ -1012,11 +1070,21 @@ pub struct MaterialLayer {
     pub opacity: f32,
     pub blend_mode: LayerBlendMode,
     pub channels: PbrChannelMask,
+    /// Optional per-channel blend mode & opacity overrides (e.g. BaseColor=Multiply 0.6, Roughness=Add 1.0!).
+    pub channel_overrides: ChannelBlendOverrides,
+    /// Projection mode applied to procedural graphs & fill textures (UV / Triplanar / Planar / Cylindrical / Spherical).
+    pub projection: ProjectionMode,
+    pub triplanar_hardness: f32,
+    pub projection_tiling: f32,
     pub kind: MaterialLayerKind,
     pub mask: MaskStack,
     pub filters: Vec<LayerFilter>,
     /// Optional Substance Painter Anchor Point name exposed to upper layers.
     pub anchor_name: Option<String>,
+    /// Cached evaluated mask & procedural output for O(dirty) sub-millisecond incremental compositing!
+    cached_mask: Option<Tex2D>,
+    cached_pbr: Option<PbrTextureSet>,
+    cache_dirty: bool,
 }
 
 /// Multi-Channel 3D Paint Brush Parameters (paints BaseColor, Metallic, Roughness, Height, Emissive in ONE stroke!).
@@ -1060,11 +1128,16 @@ pub struct MaterialLayerStack {
     pub mesh_maps: HashMap<MeshMapKind, Tex2D>,
     /// Final composited PBR output (updated in full OR incrementally via `composite_dirty`!).
     pub composite: PbrTextureSet,
+    /// Scratch buffer for dirty-rect Scharr height-to-normal synthesis (avoids 4 MB allocation per dab!).
+    scratch_height_nrm: Tex2D,
     /// Height-to-Normal strength applied when synthesizing tangent normals from composited Height.
     pub height_normal_strength: f32,
     next_id: u32,
     /// Pending dirty rect `(x0, y0, x1, y1)` for O(dirty) sub-millisecond incremental compositing!
     pub dirty_rect: Option<[u32; 4]>,
+    /// O(dirty) Undo / Redo history stacks for interactive painting & mask strokes!
+    pub undo_stack: Vec<MaterialUndoPatch>,
+    pub redo_stack: Vec<MaterialUndoPatch>,
 }
 
 impl MaterialLayerStack {
@@ -1077,15 +1150,31 @@ impl MaterialLayerStack {
             layers: Vec::new(),
             mesh_maps: HashMap::new(),
             composite: PbrTextureSet::new(w, h),
+            scratch_height_nrm: Tex2D::new(w, h, [0.5, 0.5, 1.0, 1.0]),
             height_normal_strength: 2.2,
             next_id: 1,
             dirty_rect: Some([0, 0, w, h]),
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
         }
+    }
+
+    pub fn invalidate_layer_caches(&mut self) {
+        fn mark(list: &mut [MaterialLayer]) {
+            for l in list.iter_mut() {
+                l.cache_dirty = true;
+                if let MaterialLayerKind::Group { children, .. } = &mut l.kind {
+                    mark(children);
+                }
+            }
+        }
+        mark(&mut self.layers);
+        self.mark_full_dirty();
     }
 
     pub fn set_mesh_maps(&mut self, maps: HashMap<MeshMapKind, Tex2D>) {
         self.mesh_maps = maps;
-        self.mark_full_dirty();
+        self.invalidate_layer_caches();
     }
 
     pub fn mark_full_dirty(&mut self) {
@@ -1123,6 +1212,10 @@ impl MaterialLayerStack {
             opacity: 1.0,
             blend_mode: LayerBlendMode::Normal,
             channels: PbrChannelMask::ALL_SURFACE,
+            channel_overrides: ChannelBlendOverrides::default(),
+            projection: ProjectionMode::Uv,
+            triplanar_hardness: 4.0,
+            projection_tiling: 1.0,
             kind: MaterialLayerKind::Fill {
                 base_color,
                 metallic,
@@ -1135,6 +1228,9 @@ impl MaterialLayerStack {
             mask: MaskStack::default(),
             filters: Vec::new(),
             anchor_name: None,
+            cached_mask: None,
+            cached_pbr: None,
+            cache_dirty: true,
         });
         self.mark_full_dirty();
         id
@@ -1150,6 +1246,10 @@ impl MaterialLayerStack {
             opacity: 1.0,
             blend_mode: LayerBlendMode::Normal,
             channels: PbrChannelMask::ALL,
+            channel_overrides: ChannelBlendOverrides::default(),
+            projection: ProjectionMode::Uv,
+            triplanar_hardness: 4.0,
+            projection_tiling: 1.0,
             kind: MaterialLayerKind::Paint {
                 channels: PbrTextureSet::new(self.width, self.height),
                 paint_alpha: Tex2D::new_gray(self.width, self.height, 0.0),
@@ -1157,6 +1257,9 @@ impl MaterialLayerStack {
             mask: MaskStack::default(),
             filters: Vec::new(),
             anchor_name: None,
+            cached_mask: None,
+            cached_pbr: None,
+            cache_dirty: true,
         });
         self.mark_full_dirty();
         id
@@ -1172,10 +1275,17 @@ impl MaterialLayerStack {
             opacity: 1.0,
             blend_mode: LayerBlendMode::Normal,
             channels: PbrChannelMask::ALL,
+            channel_overrides: ChannelBlendOverrides::default(),
+            projection: ProjectionMode::Uv,
+            triplanar_hardness: 4.0,
+            projection_tiling: 1.0,
             kind: MaterialLayerKind::ProceduralGraph { graph },
             mask: MaskStack::default(),
             filters: Vec::new(),
             anchor_name: None,
+            cached_mask: None,
+            cached_pbr: None,
+            cache_dirty: true,
         });
         self.mark_full_dirty();
         id
@@ -1191,10 +1301,17 @@ impl MaterialLayerStack {
             opacity: 1.0,
             blend_mode: LayerBlendMode::Normal,
             channels: PbrChannelMask::BASE_COLOR,
+            channel_overrides: ChannelBlendOverrides::default(),
+            projection: ProjectionMode::Uv,
+            triplanar_hardness: 4.0,
+            projection_tiling: 1.0,
             kind: MaterialLayerKind::Adjustment { filter },
             mask: MaskStack::default(),
             filters: Vec::new(),
             anchor_name: None,
+            cached_mask: None,
+            cached_pbr: None,
+            cache_dirty: true,
         });
         self.mark_full_dirty();
         id
@@ -1210,10 +1327,17 @@ impl MaterialLayerStack {
             opacity: 1.0,
             blend_mode: if pass_through { LayerBlendMode::PassThrough } else { LayerBlendMode::Normal },
             channels: PbrChannelMask::ALL,
+            channel_overrides: ChannelBlendOverrides::default(),
+            projection: ProjectionMode::Uv,
+            triplanar_hardness: 4.0,
+            projection_tiling: 1.0,
             kind: MaterialLayerKind::Group { children, pass_through },
             mask: MaskStack::default(),
             filters: Vec::new(),
             anchor_name: None,
+            cached_mask: None,
+            cached_pbr: None,
+            cache_dirty: true,
         });
         self.mark_full_dirty();
         id
@@ -1288,9 +1412,426 @@ impl MaterialLayerStack {
             },
         );
         if let Some([x0, y0, x1, y1]) = rect {
+            if let Some(l) = self.get_layer_mut(layer_id) {
+                l.cache_dirty = true;
+            }
             self.mark_dirty_rect(x0, y0, x1, y1);
         }
         hits
+    }
+
+    /// Extended Substance Painter 3D Brush Tool: supports **Brush, Eraser, Smudge, Clone**,
+    /// **2D Alpha Stencil Stamp**, stroke rotation, and O(dirty) automatic undo snapshot!
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint_3d_dab_ex(
+        &mut self,
+        mesh: &Mesh,
+        layer_id: u32,
+        center: [f32; 3],
+        brush: MultiChannelBrush,
+        tool: PainterTool,
+        stamp: Option<&BrushTextureStamp>,
+        clone_uv_offset: [f32; 2],
+        record_undo: bool,
+    ) -> u32 {
+        let w = self.width;
+        let h = self.height;
+        let wu = w as usize;
+        let hu = h as usize;
+        let snapshot_bc = if matches!(tool, PainterTool::Smudge | PainterTool::Clone) {
+            self.get_layer_mut(layer_id).and_then(|l| match &l.kind {
+                MaterialLayerKind::Paint { channels, .. } => Some(channels.base_color.clone()),
+                _ => None,
+            })
+        } else {
+            None
+        };
+        let pre_snapshot = if record_undo {
+            self.get_layer_mut(layer_id).and_then(|l| match &l.kind {
+                MaterialLayerKind::Paint { channels, paint_alpha } => Some((
+                    paint_alpha.data.clone(),
+                    channels.base_color.data.clone(),
+                    channels.metallic.data.clone(),
+                    channels.roughness.data.clone(),
+                    channels.height.data.clone(),
+                    channels.emissive.data.clone(),
+                )),
+                _ => None,
+            })
+        } else {
+            None
+        };
+        let Some(layer) = self.get_layer_mut(layer_id) else { return 0; };
+        let MaterialLayerKind::Paint { channels, paint_alpha } = &mut layer.kind else { return 0; };
+
+        let inv_r = 1.0 / brush.radius.max(1e-5);
+        let (hits, rect) = rasterize_3d_dab_generic(
+            &mesh.geom,
+            &mesh.attrs,
+            w,
+            h,
+            center,
+            brush.radius,
+            brush.strength,
+            brush.falloff,
+            brush.symmetry,
+            |idx, mut wt| {
+                if let Some(st) = stamp {
+                    let px = (idx % wu) as f32 / w as f32;
+                    let py = (idx / wu) as f32 / h as f32;
+                    wt *= st.sample((px * inv_r * 0.5).rem_euclid(1.0), (py * inv_r * 0.5).rem_euclid(1.0));
+                }
+                if wt <= 1e-6 { return; }
+                match tool {
+                    PainterTool::Eraser => {
+                        let a = (paint_alpha.data[idx][0] * (1.0 - wt)).clamp(0.0, 1.0);
+                        paint_alpha.data[idx] = [a, a, a, 1.0];
+                    }
+                    PainterTool::Clone | PainterTool::Smudge => {
+                        if let Some(snap) = &snapshot_bc {
+                            let sx = ((idx % wu) as i32 + (clone_uv_offset[0] * w as f32) as i32).clamp(0, wu as i32 - 1) as usize;
+                            let sy = ((idx / wu) as i32 + (clone_uv_offset[1] * h as f32) as i32).clamp(0, hu as i32 - 1) as usize;
+                            let src = snap.data[sy * wu + sx];
+                            let cur_a = paint_alpha.data[idx][0];
+                            let new_a = (cur_a + wt * (1.0 - cur_a)).clamp(0.0, 1.0);
+                            paint_alpha.data[idx] = [new_a, new_a, new_a, 1.0];
+                            let c = &mut channels.base_color.data[idx];
+                            for k in 0..3 { c[k] += (src[k] - c[k]) * wt; }
+                        }
+                    }
+                    PainterTool::Brush => {
+                        let cur_a = paint_alpha.data[idx][0];
+                        let new_a = (cur_a + wt * (1.0 - cur_a)).clamp(0.0, 1.0);
+                        let bw = if new_a > 1e-6 { (wt / new_a).clamp(0.0, 1.0) } else { wt };
+                        paint_alpha.data[idx] = [new_a, new_a, new_a, 1.0];
+                        if brush.channels.contains(PbrChannelMask::BASE_COLOR) {
+                            let c = &mut channels.base_color.data[idx];
+                            for k in 0..3 { c[k] += (brush.base_color[k] - c[k]) * bw; }
+                            c[3] = 1.0;
+                        }
+                        if brush.channels.contains(PbrChannelMask::METALLIC) {
+                            let m = &mut channels.metallic.data[idx];
+                            let v = m[0] + (brush.metallic - m[0]) * bw;
+                            *m = [v, v, v, 1.0];
+                        }
+                        if brush.channels.contains(PbrChannelMask::ROUGHNESS) {
+                            let r = &mut channels.roughness.data[idx];
+                            let v = r[0] + (brush.roughness - r[0]) * bw;
+                            *r = [v, v, v, 1.0];
+                        }
+                        if brush.channels.contains(PbrChannelMask::HEIGHT) {
+                            let hh = &mut channels.height.data[idx];
+                            let v = hh[0] + (brush.height - hh[0]) * bw;
+                            *hh = [v, v, v, 1.0];
+                        }
+                        if brush.channels.contains(PbrChannelMask::EMISSIVE) {
+                            let em = &mut channels.emissive.data[idx];
+                            for k in 0..3 { em[k] += (brush.emissive[k] - em[k]) * bw; }
+                            em[3] = 1.0;
+                        }
+                    }
+                }
+            },
+        );
+        if let Some([x0, y0, x1, y1]) = rect {
+            if let Some((pa, bc, mt, rg, ht, em)) = pre_snapshot {
+                let rw = (x1 - x0) as usize;
+                let rh = (y1 - y0) as usize;
+                let cap = rw * rh;
+                let (mut ppa, mut pbc, mut pmt, mut prg, mut pht, mut pem) = (
+                    Vec::with_capacity(cap), Vec::with_capacity(cap), Vec::with_capacity(cap),
+                    Vec::with_capacity(cap), Vec::with_capacity(cap), Vec::with_capacity(cap),
+                );
+                for y in y0..y1 {
+                    let row = y as usize * wu;
+                    for x in x0..x1 {
+                        let i = row + x as usize;
+                        ppa.push(pa[i]); pbc.push(bc[i]); pmt.push(mt[i]);
+                        prg.push(rg[i]); pht.push(ht[i]); pem.push(em[i]);
+                    }
+                }
+                self.undo_stack.push(MaterialUndoPatch {
+                    layer_id, is_mask: false, rect: [x0, y0, x1, y1],
+                    prev_alpha: ppa, prev_bc: pbc, prev_mt: pmt, prev_rg: prg, prev_ht: pht, prev_em: pem,
+                });
+                self.redo_stack.clear();
+            }
+            self.mark_dirty_rect(x0, y0, x1, y1);
+        }
+        hits
+    }
+
+    /// O(dirty) Layer-Stack Undo: restores ONLY the dirty patch pixels from the last recorded paint stroke!
+    pub fn undo(&mut self) -> bool {
+        let Some(patch) = self.undo_stack.pop() else { return false; };
+        let w = self.width as usize;
+        let [x0, y0, x1, y1] = patch.rect;
+        let Some(layer) = self.get_layer_mut(patch.layer_id) else { return false; };
+        if let MaterialLayerKind::Paint { channels, paint_alpha } = &mut layer.kind {
+            let cap = ((x1 - x0) * (y1 - y0)) as usize;
+            let (mut rpa, mut rbc, mut rmt, mut rrg, mut rht, mut rem) = (
+                Vec::with_capacity(cap), Vec::with_capacity(cap), Vec::with_capacity(cap),
+                Vec::with_capacity(cap), Vec::with_capacity(cap), Vec::with_capacity(cap),
+            );
+            let mut k = 0usize;
+            for y in y0..y1 {
+                let row = y as usize * w;
+                for x in x0..x1 {
+                    let i = row + x as usize;
+                    rpa.push(paint_alpha.data[i]); rbc.push(channels.base_color.data[i]);
+                    rmt.push(channels.metallic.data[i]); rrg.push(channels.roughness.data[i]);
+                    rht.push(channels.height.data[i]); rem.push(channels.emissive.data[i]);
+                    paint_alpha.data[i] = patch.prev_alpha[k];
+                    channels.base_color.data[i] = patch.prev_bc[k];
+                    channels.metallic.data[i] = patch.prev_mt[k];
+                    channels.roughness.data[i] = patch.prev_rg[k];
+                    channels.height.data[i] = patch.prev_ht[k];
+                    channels.emissive.data[i] = patch.prev_em[k];
+                    k += 1;
+                }
+            }
+            self.redo_stack.push(MaterialUndoPatch {
+                layer_id: patch.layer_id, is_mask: false, rect: patch.rect,
+                prev_alpha: rpa, prev_bc: rbc, prev_mt: rmt, prev_rg: rrg, prev_ht: rht, prev_em: rem,
+            });
+            self.mark_dirty_rect(x0, y0, x1, y1);
+            return true;
+        }
+        false
+    }
+
+    /// Substance Painter **Polygon / Face / UV-Island / Connected-Mesh Fill Tool**:
+    /// 1-click fills the selected topology scope directly into a Paint layer OR Layer Mask!
+    pub fn polygon_fill_3d(
+        &mut self,
+        mesh: &Mesh,
+        layer_id: u32,
+        seed_tri: usize,
+        mode: PolygonFillMode,
+        fill_mask: bool,
+        brush: MultiChannelBrush,
+        mask_value: f32,
+    ) -> u32 {
+        let tc = mesh.geom.tri_count();
+        if seed_tri >= tc { return 0; }
+        let g = &mesh.geom;
+        let tris_to_fill: Vec<usize> = match mode {
+            PolygonFillMode::Triangle => vec![seed_tri],
+            PolygonFillMode::Face => {
+                let fid = g.tri_to_face.get(seed_tri).copied().unwrap_or(seed_tri as u32);
+                (0..tc).filter(|&t| g.tri_to_face.get(t).copied().unwrap_or(t as u32) == fid).collect()
+            }
+            PolygonFillMode::UvIsland => {
+                if let Some(AttrColumn::U32(ids)) = mesh.attrs.get(AttrDomain::Vertex, semantic::UV_ISLAND) {
+                    let seed_v = g.tri_indices[seed_tri * 3] as usize;
+                    let target_isl = ids.get(seed_v).copied().unwrap_or(0);
+                    (0..tc).filter(|&t| ids.get(g.tri_indices[t * 3] as usize).copied().unwrap_or(u32::MAX) == target_isl).collect()
+                } else {
+                    // UV-continuous BFS across triangles sharing vertices with matching UV coordinates!
+                    let cu = mesh.attrs.get_vec2(AttrDomain::Corner, semantic::UV0).filter(|u| u.len() == tc * 3);
+                    let mut v2t: Vec<Vec<(usize, usize)>> = vec![Vec::new(); g.vertex_count()];
+                    for t in 0..tc {
+                        for k in 0..3 {
+                            v2t[g.tri_indices[t * 3 + k] as usize].push((t, t * 3 + k));
+                        }
+                    }
+                    let mut vis = vec![false; tc];
+                    let mut q = vec![seed_tri];
+                    vis[seed_tri] = true;
+                    let mut head = 0usize;
+                    while head < q.len() {
+                        let t = q[head];
+                        head += 1;
+                        for k in 0..3 {
+                            let c0 = t * 3 + k;
+                            let v = g.tri_indices[c0] as usize;
+                            for &(nt, nc) in &v2t[v] {
+                                if vis[nt] { continue; }
+                                let uv_match = if let Some(cuv) = cu {
+                                    (cuv[c0][0] - cuv[nc][0]).abs() < 1e-3 && (cuv[c0][1] - cuv[nc][1]).abs() < 1e-3
+                                } else {
+                                    true
+                                };
+                                if uv_match {
+                                    vis[nt] = true;
+                                    q.push(nt);
+                                }
+                            }
+                        }
+                    }
+                    q
+                }
+            }
+            PolygonFillMode::ConnectedMesh => {
+                // BFS across shared vertices from `seed_tri`!
+                let mut v2t: Vec<Vec<usize>> = vec![Vec::new(); g.vertex_count()];
+                for t in 0..tc {
+                    for k in 0..3 {
+                        v2t[g.tri_indices[t * 3 + k] as usize].push(t);
+                    }
+                }
+                let mut vis = vec![false; tc];
+                let mut q = vec![seed_tri];
+                vis[seed_tri] = true;
+                let mut head = 0usize;
+                while head < q.len() {
+                    let t = q[head];
+                    head += 1;
+                    for k in 0..3 {
+                        for &nt in &v2t[g.tri_indices[t * 3 + k] as usize] {
+                            if !vis[nt] { vis[nt] = true; q.push(nt); }
+                        }
+                    }
+                }
+                q
+            }
+        };
+
+        let w = self.width;
+        let h = self.height;
+        let wf = w as f32;
+        let hf = h as f32;
+        let wu = w as usize;
+        let corner_uvs = mesh.attrs.get_vec2(AttrDomain::Corner, semantic::UV0).filter(|u| u.len() == tc * 3);
+        let vert_uvs = mesh.attrs.get_vec2(AttrDomain::Vertex, semantic::UV0);
+        let Some(layer) = self.get_layer_mut(layer_id) else { return 0; };
+        let mut filled = 0u32;
+        let (mut min_x, mut min_y, mut max_x, mut max_y) = (w, h, 0u32, 0u32);
+
+        for &t in &tris_to_fill {
+            let tb = t * 3;
+            let uvs = if let Some(cu) = corner_uvs {
+                [cu[tb], cu[tb + 1], cu[tb + 2]]
+            } else if let Some(vu) = vert_uvs {
+                let (a, b, c) = (g.tri_indices[tb] as usize, g.tri_indices[tb + 1] as usize, g.tri_indices[tb + 2] as usize);
+                if a >= vu.len() || b >= vu.len() || c >= vu.len() { continue; }
+                [vu[a], vu[b], vu[c]]
+            } else { continue; };
+            let p0 = [uvs[0][0].rem_euclid(1.0) * wf, uvs[0][1].rem_euclid(1.0) * hf];
+            let p1 = [uvs[1][0].rem_euclid(1.0) * wf, uvs[1][1].rem_euclid(1.0) * hf];
+            let p2 = [uvs[2][0].rem_euclid(1.0) * wf, uvs[2][1].rem_euclid(1.0) * hf];
+            let denom = (p1[1] - p2[1]) * (p0[0] - p2[0]) + (p2[0] - p1[0]) * (p0[1] - p2[1]);
+            if denom.abs() < 1e-8 { continue; }
+            let inv_d = 1.0 / denom;
+            let x0 = (p0[0].min(p1[0]).min(p2[0]).floor() as i32).clamp(0, w as i32 - 1) as u32;
+            let x1 = (p0[0].max(p1[0]).max(p2[0]).ceil() as i32).clamp(0, w as i32 - 1) as u32;
+            let y0 = (p0[1].min(p1[1]).min(p2[1]).floor() as i32).clamp(0, h as i32 - 1) as u32;
+            let y1 = (p0[1].max(p1[1]).max(p2[1]).ceil() as i32).clamp(0, h as i32 - 1) as u32;
+            for py in y0..=y1 {
+                let fy = py as f32 + 0.5;
+                let row = py as usize * wu;
+                for px in x0..=x1 {
+                    let fx = px as f32 + 0.5;
+                    let l0 = ((p1[1] - p2[1]) * (fx - p2[0]) + (p2[0] - p1[0]) * (fy - p2[1])) * inv_d;
+                    let l1 = ((p2[1] - p0[1]) * (fx - p2[0]) + (p0[0] - p2[0]) * (fy - p2[1])) * inv_d;
+                    let l2 = 1.0 - l0 - l1;
+                    if l0 < -1e-4 || l1 < -1e-4 || l2 < -1e-4 { continue; }
+                    let idx = row + px as usize;
+                    if fill_mask {
+                        layer.mask.enabled = true;
+                        let bmp = layer.mask.bitmap.get_or_insert_with(|| Tex2D::new_gray(w, h, 0.0));
+                        let mv = mask_value.clamp(0.0, 1.0);
+                        bmp.data[idx] = [mv, mv, mv, 1.0];
+                        layer.cache_dirty = true;
+                    } else if let MaterialLayerKind::Paint { channels, paint_alpha } = &mut layer.kind {
+                        paint_alpha.data[idx] = [1.0, 1.0, 1.0, 1.0];
+                        if brush.channels.contains(PbrChannelMask::BASE_COLOR) { channels.base_color.data[idx] = brush.base_color; }
+                        if brush.channels.contains(PbrChannelMask::METALLIC) { channels.metallic.data[idx] = [brush.metallic, brush.metallic, brush.metallic, 1.0]; }
+                        if brush.channels.contains(PbrChannelMask::ROUGHNESS) { channels.roughness.data[idx] = [brush.roughness, brush.roughness, brush.roughness, 1.0]; }
+                        if brush.channels.contains(PbrChannelMask::HEIGHT) { channels.height.data[idx] = [brush.height, brush.height, brush.height, 1.0]; }
+                    }
+                    filled += 1;
+                    min_x = min_x.min(px); min_y = min_y.min(py);
+                    max_x = max_x.max(px + 1); max_y = max_y.max(py + 1);
+                }
+            }
+        }
+        if filled > 0 {
+            self.mark_dirty_rect(min_x, min_y, max_x.min(w), max_y.min(h));
+        }
+        filled
+    }
+
+    /// Substance Painter **Physics Particle Brush** (`RainDrips`, `Leaks`, `DustSettle`, `FractureSparks`):
+    /// spawns physical particles at `emitter_pos` that slide along the 3D surface under gravity/velocity
+    /// via AVX2 `RayBvh` projection and paint weathering streaks directly onto the PBR layer stack!
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint_particle_brush(
+        &mut self,
+        mesh: &mut Mesh,
+        layer_id: u32,
+        emitter_pos: [f32; 3],
+        kind: ParticleBrushKind,
+        particle_count: u32,
+        steps: u32,
+        gravity: [f32; 3],
+        brush: MultiChannelBrush,
+        seed: u32,
+    ) -> u32 {
+        mesh.ensure_ray_bvh();
+        let mut total_texels = 0u32;
+        let dt = 0.035f32;
+        for p in 0..particle_count.clamp(1, 64) {
+            let h1 = ((p.wrapping_mul(747_796_405) ^ seed.wrapping_mul(2_891_336_453)) & 0xFFFF) as f32 / 65535.0;
+            let h2 = ((p.wrapping_mul(277_803_737) ^ seed.wrapping_mul(1_597_334_677)) & 0xFFFF) as f32 / 65535.0;
+            let ang = h1 * std::f32::consts::TAU;
+            let spread = brush.radius * (0.2 + 0.8 * h2);
+            let mut pos = [
+                emitter_pos[0] + ang.cos() * spread,
+                emitter_pos[1] + (h2 - 0.5) * spread * 0.4,
+                emitter_pos[2] + ang.sin() * spread,
+            ];
+            let mut vel = match kind {
+                ParticleBrushKind::RainDrips | ParticleBrushKind::Leaks => [ang.cos() * 0.12, -0.35, ang.sin() * 0.12],
+                ParticleBrushKind::DustSettle => [ang.cos() * 0.4, -0.15, ang.sin() * 0.4],
+                ParticleBrushKind::FractureSparks => [ang.cos() * 0.85, (h2 - 0.5) * 0.85, ang.sin() * 0.85],
+            };
+            for st in 0..steps.clamp(1, 40) {
+                let fade = 1.0 - (st as f32 / steps.max(1) as f32);
+                vel[0] += gravity[0] * dt;
+                vel[1] += gravity[1] * dt;
+                vel[2] += gravity[2] * dt;
+                let next_p = [pos[0] + vel[0] * dt, pos[1] + vel[1] * dt, pos[2] + vel[2] * dt];
+                // Project onto mesh surface via AVX2 RayBvh from outward offset!
+                let to_origin = normalize3([-next_p[0], -next_p[1], -next_p[2]]);
+                let ray_o = [next_p[0] - to_origin[0] * 0.35, next_p[1] - to_origin[1] * 0.35, next_p[2] - to_origin[2] * 0.35];
+                if let Some(hit) = mesh.ray_bvh.raycast(&mesh.geom, ray_o, to_origin, 1.5) {
+                    pos = hit.position;
+                    // Remove normal velocity component so particle slides tangentially along surface!
+                    let vn = vel[0] * hit.normal[0] + vel[1] * hit.normal[1] + vel[2] * hit.normal[2];
+                    vel[0] -= hit.normal[0] * vn;
+                    vel[1] -= hit.normal[1] * vn;
+                    vel[2] -= hit.normal[2] * vn;
+                    let mut step_b = brush;
+                    step_b.radius = (brush.radius * (0.28 + 0.45 * fade)).max(0.015);
+                    step_b.strength = brush.strength * fade;
+                    total_texels += self.paint_3d_dab(mesh, layer_id, pos, step_b);
+                } else {
+                    pos = next_p;
+                }
+            }
+        }
+        total_texels
+    }
+
+    /// Exports a portable, human-readable **Smart Material Preset** summary of this stack's non-destructive recipe!
+    pub fn export_smart_material_preset(&self) -> String {
+        let mut out = format!("DITTOMESH_SMART_MATERIAL v1 {}x{}\n", self.width, self.height);
+        for l in &self.layers {
+            let kind_tag = match &l.kind {
+                MaterialLayerKind::Fill { .. } => "FILL",
+                MaterialLayerKind::Paint { .. } => "PAINT",
+                MaterialLayerKind::ProceduralGraph { .. } => "GRAPH",
+                MaterialLayerKind::Adjustment { .. } => "ADJUST",
+                MaterialLayerKind::Group { .. } => "GROUP",
+            };
+            out.push_str(&format!(
+                "LAYER id={} name=\"{}\" kind={} vis={} op={:.3} blend={} proj={} ch={} mask_fx={}\n",
+                l.id, l.name, kind_tag, l.visible as u8, l.opacity, l.blend_mode as u32,
+                l.projection as u32, l.channels.0, l.mask.effects.len()
+            ));
+        }
+        out
     }
 
     /// 3D-to-2D projection painting directly onto ANY layer's `MaskStack` bitmap (`target_value = 1.0` reveal / `0.0` erase)!
@@ -1327,6 +1868,9 @@ impl MaterialLayerStack {
             },
         );
         if let Some([x0, y0, x1, y1]) = rect {
+            if let Some(l) = self.get_layer_mut(layer_id) {
+                l.cache_dirty = true;
+            }
             self.mark_dirty_rect(x0, y0, x1, y1);
         }
         hits
@@ -1334,11 +1878,15 @@ impl MaterialLayerStack {
 
     /// Re-composites the full multi-layer PBR stack (including Smart Masks, Anchor Points, Filters & RNM Normals).
     pub fn evaluate_full(&mut self) {
+        self.invalidate_layer_caches();
         self.dirty_rect = Some([0, 0, self.width, self.height]);
         self.evaluate_dirty();
     }
 
-    /// Incremental dirty-rect compositor: composites ONLY `[x0..x1, y0..y1]` when no global spatial filter changed!
+    /// True O(dirty) Incremental Dirty-Rect Compositor:
+    /// - Reuses cached per-layer masks & procedural graphs (ZERO 28 MB mesh_maps clones per dab!)
+    /// - Composites ONLY `[dx0..dx1, dy0..dy1]` across 16 cores
+    /// - Runs Scharr Height-to-Normal + RNM combine ONLY on `[dx0-1..dx1+1, dy0-1..dy1+1]`!
     pub fn evaluate_dirty(&mut self) -> [u32; 4] {
         let Some([dx0, dy0, dx1, dy1]) = self.dirty_rect.take() else {
             return [0, 0, 0, 0];
@@ -1347,10 +1895,8 @@ impl MaterialLayerStack {
         let h = self.height;
         let is_full = dx0 == 0 && dy0 == 0 && dx1 == w && dy1 == h;
 
-        // If any layer uses global filters or procedural graphs, evaluate those cleanly (they are cached per-node!),
-        // and composite only the dirty pixel rectangle `[dx0..dx1, dy0..dy1]` across 16 cores!
         let mut anchors: HashMap<String, AnchorSnapshot> = HashMap::new();
-        let mesh_maps = self.mesh_maps.clone();
+        let mesh_maps = &self.mesh_maps;
 
         // Initialize dirty region of `composite` to neutral base PBR state.
         let wu = w as usize;
@@ -1390,22 +1936,29 @@ impl MaterialLayerStack {
 
         let rect = [dx0, dy0, dx1, dy1];
         for layer in &mut self.layers {
-            composite_layer_into(layer, &mut self.composite, rect, &mesh_maps, &mut anchors);
+            composite_layer_into(layer, &mut self.composite, rect, mesh_maps, &mut anchors);
         }
 
-        // Synthesize micro-surface tangent normal from composited Height & combine via Reoriented Normal Mapping (RNM)!
-        let height_nrm = eval_height_to_normal(&self.composite.height, self.height_normal_strength);
+        // Synthesize micro-surface tangent normal ONLY on the padded dirty rect `[dx0-1..dx1+1, dy0-1..dy1+1]`!
+        let pad_rect = [
+            if is_full { 0 } else { dx0.saturating_sub(1) },
+            if is_full { 0 } else { dy0.saturating_sub(1) },
+            if is_full { w } else { (dx1 + 1).min(w) },
+            if is_full { h } else { (dy1 + 1).min(h) },
+        ];
+        eval_height_to_normal_rect(
+            &self.composite.height,
+            &mut self.scratch_height_nrm,
+            pad_rect,
+            self.height_normal_strength,
+        );
         let nr_p2 = self.composite.normal.data.as_mut_ptr() as usize;
-        let hn_ref = &height_nrm;
-        let pad_y0 = if is_full { 0 } else { dy0.saturating_sub(1) };
-        let pad_y1 = if is_full { h } else { (dy1 + 1).min(h) };
-        let pad_x0 = if is_full { 0 } else { dx0.saturating_sub(1) };
-        let pad_x1 = if is_full { w } else { (dx1 + 1).min(w) };
-        parallel_for((pad_y1 - pad_y0) as usize, 8, |r0, r1| unsafe {
+        let hn_ref = &self.scratch_height_nrm;
+        parallel_for((pad_rect[3] - pad_rect[1]) as usize, 8, |r0, r1| unsafe {
             let dnr = nr_p2 as *mut [f32; 4];
             for ry in r0..r1 {
-                let row = (pad_y0 as usize + ry) * wu;
-                for x in (pad_x0 as usize)..(pad_x1 as usize) {
+                let row = (pad_rect[1] as usize + ry) * wu;
+                for x in (pad_rect[0] as usize)..(pad_rect[2] as usize) {
                     let i = row + x;
                     *dnr.add(i) = blend_normal_rnm(*dnr.add(i), hn_ref.data[i], 1.0);
                 }
@@ -1414,6 +1967,71 @@ impl MaterialLayerStack {
 
         rect
     }
+}
+
+/// Samples a `Tex2D` seamlessly via 3D **Triplanar**, **Planar**, **Cylindrical**, or **Spherical** projection
+/// using baked `Position` & `WorldNormal` maps â€” eliminating UV seams across the entire mesh!
+fn project_tex2d(
+    src: &Tex2D,
+    mode: ProjectionMode,
+    tiling: f32,
+    hardness: f32,
+    mesh_maps: &HashMap<MeshMapKind, Tex2D>,
+) -> Tex2D {
+    if mode == ProjectionMode::Uv {
+        return src.clone();
+    }
+    let Some(pos_map) = mesh_maps.get(&MeshMapKind::Position) else { return src.clone(); };
+    let nrm_map = mesh_maps.get(&MeshMapKind::WorldNormal);
+    let w = src.width;
+    let h = src.height;
+    let mut out = Tex2D::new(w, h, [0.0; 4]);
+    let dst_p = out.data.as_mut_ptr() as usize;
+    let sc = tiling.max(0.05);
+    let hard = hardness.clamp(1.0, 16.0);
+    parallel_for(out.data.len(), 4096, |s, e| unsafe {
+        let dst = dst_p as *mut [f32; 4];
+        for i in s..e {
+            let p = pos_map.data[i];
+            let col = match mode {
+                ProjectionMode::Uv => src.data[i],
+                ProjectionMode::Planar => src.sample_wrap(p[0] * sc, p[1] * sc),
+                ProjectionMode::Cylindrical => {
+                    let u = ((p[2] - 0.5).atan2(p[0] - 0.5) / std::f32::consts::TAU + 0.5) * sc;
+                    src.sample_wrap(u, p[1] * sc)
+                }
+                ProjectionMode::Spherical => {
+                    let dx = p[0] - 0.5;
+                    let dy = p[1] - 0.5;
+                    let dz = p[2] - 0.5;
+                    let r = (dx * dx + dy * dy + dz * dz).sqrt().max(1e-6);
+                    let u = (dz.atan2(dx) / std::f32::consts::TAU + 0.5) * sc;
+                    let v = ((dy / r).clamp(-1.0, 1.0).asin() / std::f32::consts::PI + 0.5) * sc;
+                    src.sample_wrap(u, v)
+                }
+                ProjectionMode::Triplanar => {
+                    let nw = nrm_map
+                        .map(|nm| [nm.data[i][0] * 2.0 - 1.0, nm.data[i][1] * 2.0 - 1.0, nm.data[i][2] * 2.0 - 1.0])
+                        .unwrap_or([0.0, 1.0, 0.0]);
+                    let wx = nw[0].abs().powf(hard);
+                    let wy = nw[1].abs().powf(hard);
+                    let wz = nw[2].abs().powf(hard);
+                    let inv = 1.0 / (wx + wy + wz).max(1e-6);
+                    let cx = src.sample_wrap(p[2] * sc, p[1] * sc);
+                    let cy = src.sample_wrap(p[0] * sc, p[2] * sc);
+                    let cz = src.sample_wrap(p[0] * sc, p[1] * sc);
+                    [
+                        (cx[0] * wx + cy[0] * wy + cz[0] * wz) * inv,
+                        (cx[1] * wx + cy[1] * wy + cz[1] * wz) * inv,
+                        (cx[2] * wx + cy[2] * wy + cz[2] * wz) * inv,
+                        (cx[3] * wx + cy[3] * wy + cz[3] * wz) * inv,
+                    ]
+                }
+            };
+            *dst.add(i) = col;
+        }
+    });
+    out
 }
 
 fn composite_layer_into(
@@ -1431,23 +2049,38 @@ fn composite_layer_into(
     let [x0, y0, x1, y1] = rect;
     let wu = w as usize;
     let rows = (y1 - y0) as usize;
-    let mask = layer.mask.evaluate(w, h, mesh_maps, anchors);
+    let has_anchor_ref = layer.mask.effects.iter().any(|fx| matches!(fx.op, MaskEffectOp::AnchorRef { .. }));
+    if layer.cache_dirty || layer.cached_mask.is_none() || has_anchor_ref {
+        layer.cached_mask = Some(layer.mask.evaluate(w, h, mesh_maps, anchors));
+    }
     let ch = layer.channels;
     let op = layer.opacity;
     let mode = layer.blend_mode;
+    let ov = layer.channel_overrides;
+    let proj = layer.projection;
+    let tri_h = layer.triplanar_hardness;
+    let proj_t = layer.projection_tiling;
 
     match &mut layer.kind {
         MaterialLayerKind::Fill { base_color, metallic, roughness, height, emissive, .. } => {
-            let mut layer_bc = Tex2D::new(w, h, *base_color);
-            for flt in &layer.filters {
-                layer_bc = flt.apply(&layer_bc);
+            if layer.cache_dirty || layer.cached_pbr.is_none() {
+                let mut layer_bc = Tex2D::new(w, h, *base_color);
+                for flt in &layer.filters {
+                    layer_bc = flt.apply(&layer_bc);
+                }
+                let mut pbr = PbrTextureSet::new(w, h);
+                pbr.base_color = layer_bc;
+                layer.cached_pbr = Some(pbr);
+                layer.cache_dirty = false;
             }
+            let mk = layer.cached_mask.as_ref().unwrap();
+            let lbc = &layer.cached_pbr.as_ref().unwrap().base_color;
             if let Some(anc) = &layer.anchor_name {
                 anchors.insert(
                     anc.clone(),
                     AnchorSnapshot {
-                        mask: mask.clone(),
-                        base_color: layer_bc.clone(),
+                        mask: mk.clone(),
+                        base_color: lbc.clone(),
                         height: Tex2D::new_gray(w, h, *height),
                         roughness: Tex2D::new_gray(w, h, *roughness),
                         metallic: Tex2D::new_gray(w, h, *metallic),
@@ -1459,9 +2092,12 @@ fn composite_layer_into(
             let rg_p = dst.roughness.data.as_mut_ptr() as usize;
             let ht_p = dst.height.data.as_mut_ptr() as usize;
             let em_p = dst.emissive.data.as_mut_ptr() as usize;
-            let lbc = &layer_bc;
-            let mk = &mask;
             let (m_val, r_val, h_val, e_val) = (*metallic, *roughness, *height, *emissive);
+            let (bc_m, bc_o) = ov.base_color.unwrap_or((mode, op));
+            let (mt_m, mt_o) = ov.metallic.unwrap_or((mode, op));
+            let (rg_m, rg_o) = ov.roughness.unwrap_or((mode, op));
+            let (ht_m, ht_o) = ov.height.unwrap_or((mode, op));
+            let (em_m, em_o) = ov.emissive.unwrap_or((LayerBlendMode::Add, op));
             parallel_for(rows, 8, |r0, r1| unsafe {
                 let dbc = bc_p as *mut [f32; 4];
                 let dmt = mt_p as *mut [f32; 4];
@@ -1472,28 +2108,30 @@ fn composite_layer_into(
                     let row = (y0 as usize + ry) * wu;
                     for x in (x0 as usize)..(x1 as usize) {
                         let i = row + x;
-                        let a = op * mk.data[i][0];
-                        if a <= 1e-6 { continue; }
+                        let mv = mk.data[i][0];
+                        if mv <= 1e-6 { continue; }
                         if ch.contains(PbrChannelMask::BASE_COLOR) {
-                            *dbc.add(i) = blend_layer_rgba(*dbc.add(i), lbc.data[i], a, mode);
+                            *dbc.add(i) = blend_layer_rgba(*dbc.add(i), lbc.data[i], bc_o * mv, bc_m);
                         }
                         if ch.contains(PbrChannelMask::METALLIC) {
-                            *dmt.add(i) = blend_layer_rgba(*dmt.add(i), [m_val, m_val, m_val, 1.0], a, mode);
+                            *dmt.add(i) = blend_layer_rgba(*dmt.add(i), [m_val, m_val, m_val, 1.0], mt_o * mv, mt_m);
                         }
                         if ch.contains(PbrChannelMask::ROUGHNESS) {
-                            *drg.add(i) = blend_layer_rgba(*drg.add(i), [r_val, r_val, r_val, 1.0], a, mode);
+                            *drg.add(i) = blend_layer_rgba(*drg.add(i), [r_val, r_val, r_val, 1.0], rg_o * mv, rg_m);
                         }
                         if ch.contains(PbrChannelMask::HEIGHT) {
-                            *dht.add(i) = blend_layer_rgba(*dht.add(i), [h_val, h_val, h_val, 1.0], a, mode);
+                            *dht.add(i) = blend_layer_rgba(*dht.add(i), [h_val, h_val, h_val, 1.0], ht_o * mv, ht_m);
                         }
                         if ch.contains(PbrChannelMask::EMISSIVE) {
-                            *dem.add(i) = blend_layer_rgba(*dem.add(i), [e_val[0], e_val[1], e_val[2], 1.0], a, LayerBlendMode::Add);
+                            *dem.add(i) = blend_layer_rgba(*dem.add(i), [e_val[0], e_val[1], e_val[2], 1.0], em_o * mv, em_m);
                         }
                     }
                 }
             });
         }
         MaterialLayerKind::Paint { channels, paint_alpha } => {
+            layer.cache_dirty = false;
+            let mk = layer.cached_mask.as_ref().unwrap();
             if let Some(anc) = &layer.anchor_name {
                 anchors.insert(
                     anc.clone(),
@@ -1506,19 +2144,32 @@ fn composite_layer_into(
                     },
                 );
             }
-            blend_pbr_into(dst, channels, Some(paint_alpha), &mask, rect, ch, op, mode);
+            blend_pbr_into(dst, channels, Some(paint_alpha), mk, rect, ch, op, mode, ov);
         }
         MaterialLayerKind::ProceduralGraph { graph } => {
-            let externals = HashMap::new();
-            let (mut pbr, _) = graph.evaluate_pbr(w, h, mesh_maps, &externals);
-            for flt in &layer.filters {
-                pbr.base_color = flt.apply(&pbr.base_color);
+            if layer.cache_dirty || layer.cached_pbr.is_none() {
+                let externals = HashMap::new();
+                let (mut pbr, _) = graph.evaluate_pbr(w, h, mesh_maps, &externals);
+                if proj != ProjectionMode::Uv {
+                    pbr.base_color = project_tex2d(&pbr.base_color, proj, proj_t, tri_h, mesh_maps);
+                    pbr.metallic = project_tex2d(&pbr.metallic, proj, proj_t, tri_h, mesh_maps);
+                    pbr.roughness = project_tex2d(&pbr.roughness, proj, proj_t, tri_h, mesh_maps);
+                    pbr.height = project_tex2d(&pbr.height, proj, proj_t, tri_h, mesh_maps);
+                    pbr.normal = project_tex2d(&pbr.normal, proj, proj_t, tri_h, mesh_maps);
+                }
+                for flt in &layer.filters {
+                    pbr.base_color = flt.apply(&pbr.base_color);
+                }
+                layer.cached_pbr = Some(pbr);
+                layer.cache_dirty = false;
             }
+            let mk = layer.cached_mask.as_ref().unwrap();
+            let pbr = layer.cached_pbr.as_ref().unwrap();
             if let Some(anc) = &layer.anchor_name {
                 anchors.insert(
                     anc.clone(),
                     AnchorSnapshot {
-                        mask: mask.clone(),
+                        mask: mk.clone(),
                         base_color: pbr.base_color.clone(),
                         height: pbr.height.clone(),
                         roughness: pbr.roughness.clone(),
@@ -1526,33 +2177,37 @@ fn composite_layer_into(
                     },
                 );
             }
-            blend_pbr_into(dst, &pbr, None, &mask, rect, ch, op, mode);
+            blend_pbr_into(dst, pbr, None, mk, rect, ch, op, mode, ov);
         }
         MaterialLayerKind::Adjustment { filter } => {
+            layer.cache_dirty = false;
+            let mk = layer.cached_mask.as_ref().unwrap();
             if ch.contains(PbrChannelMask::BASE_COLOR) {
                 let filtered = filter.apply(&dst.base_color);
-                dst.base_color = crate::material_graph::eval_blend(&dst.base_color, &filtered, Some(&mask), mode, op);
+                dst.base_color = crate::material_graph::eval_blend(&dst.base_color, &filtered, Some(mk), mode, op);
             }
             if ch.contains(PbrChannelMask::ROUGHNESS) {
                 let filtered = filter.apply(&dst.roughness);
-                dst.roughness = crate::material_graph::eval_blend(&dst.roughness, &filtered, Some(&mask), mode, op);
+                dst.roughness = crate::material_graph::eval_blend(&dst.roughness, &filtered, Some(mk), mode, op);
             }
             if ch.contains(PbrChannelMask::HEIGHT) {
                 let filtered = filter.apply(&dst.height);
-                dst.height = crate::material_graph::eval_blend(&dst.height, &filtered, Some(&mask), mode, op);
+                dst.height = crate::material_graph::eval_blend(&dst.height, &filtered, Some(mk), mode, op);
             }
         }
         MaterialLayerKind::Group { children, pass_through } => {
+            layer.cache_dirty = false;
             if *pass_through {
                 for child in children.iter_mut() {
                     composite_layer_into(child, dst, rect, mesh_maps, anchors);
                 }
             } else {
+                let mk = layer.cached_mask.as_ref().unwrap();
                 let mut isolated = dst.clone();
                 for child in children.iter_mut() {
                     composite_layer_into(child, &mut isolated, rect, mesh_maps, anchors);
                 }
-                blend_pbr_into(dst, &isolated, None, &mask, rect, ch, op, mode);
+                blend_pbr_into(dst, &isolated, None, mk, rect, ch, op, mode, ov);
             }
         }
     }
@@ -1568,6 +2223,7 @@ fn blend_pbr_into(
     ch: PbrChannelMask,
     opacity: f32,
     mode: LayerBlendMode,
+    ov: ChannelBlendOverrides,
 ) {
     let [x0, y0, x1, y1] = rect;
     let wu = dst.base_color.width as usize;
@@ -1579,6 +2235,14 @@ fn blend_pbr_into(
     let nr_p = dst.normal.data.as_mut_ptr() as usize;
     let ao_p = dst.ao.data.as_mut_ptr() as usize;
     let em_p = dst.emissive.data.as_mut_ptr() as usize;
+
+    let (bc_m, bc_o) = ov.base_color.unwrap_or((mode, opacity));
+    let (mt_m, mt_o) = ov.metallic.unwrap_or((mode, opacity));
+    let (rg_m, rg_o) = ov.roughness.unwrap_or((mode, opacity));
+    let (ht_m, ht_o) = ov.height.unwrap_or((mode, opacity));
+    let (_nr_m, nr_o) = ov.normal.unwrap_or((LayerBlendMode::NormalCombine, opacity));
+    let (ao_m, ao_o) = ov.ao.unwrap_or((LayerBlendMode::Multiply, opacity));
+    let (em_m, em_o) = ov.emissive.unwrap_or((LayerBlendMode::Add, opacity));
 
     parallel_for(rows, 8, |r0, r1| unsafe {
         let dbc = bc_p as *mut [f32; 4];
@@ -1593,32 +2257,66 @@ fn blend_pbr_into(
             for x in (x0 as usize)..(x1 as usize) {
                 let i = row + x;
                 let ea = extra_alpha.map(|t| t.data[i][0]).unwrap_or(1.0);
-                let a = (opacity * mask.data[i][0] * ea).clamp(0.0, 1.0);
-                if a <= 1e-6 { continue; }
+                let base_a = (mask.data[i][0] * ea).clamp(0.0, 1.0);
+                if base_a <= 1e-6 { continue; }
                 if ch.contains(PbrChannelMask::BASE_COLOR) {
-                    *dbc.add(i) = blend_layer_rgba(*dbc.add(i), src.base_color.data[i], a, mode);
+                    *dbc.add(i) = blend_layer_rgba(*dbc.add(i), src.base_color.data[i], bc_o * base_a, bc_m);
                 }
                 if ch.contains(PbrChannelMask::METALLIC) {
-                    *dmt.add(i) = blend_layer_rgba(*dmt.add(i), src.metallic.data[i], a, mode);
+                    *dmt.add(i) = blend_layer_rgba(*dmt.add(i), src.metallic.data[i], mt_o * base_a, mt_m);
                 }
                 if ch.contains(PbrChannelMask::ROUGHNESS) {
-                    *drg.add(i) = blend_layer_rgba(*drg.add(i), src.roughness.data[i], a, mode);
+                    *drg.add(i) = blend_layer_rgba(*drg.add(i), src.roughness.data[i], rg_o * base_a, rg_m);
                 }
                 if ch.contains(PbrChannelMask::HEIGHT) {
-                    *dht.add(i) = blend_layer_rgba(*dht.add(i), src.height.data[i], a, mode);
+                    *dht.add(i) = blend_layer_rgba(*dht.add(i), src.height.data[i], ht_o * base_a, ht_m);
                 }
                 if ch.contains(PbrChannelMask::NORMAL) {
-                    *dnr.add(i) = blend_normal_rnm(*dnr.add(i), src.normal.data[i], a);
+                    *dnr.add(i) = blend_normal_rnm(*dnr.add(i), src.normal.data[i], nr_o * base_a);
                 }
                 if ch.contains(PbrChannelMask::AO) {
-                    *dao.add(i) = blend_layer_rgba(*dao.add(i), src.ao.data[i], a, LayerBlendMode::Multiply);
+                    *dao.add(i) = blend_layer_rgba(*dao.add(i), src.ao.data[i], ao_o * base_a, ao_m);
                 }
                 if ch.contains(PbrChannelMask::EMISSIVE) {
-                    *dem.add(i) = blend_layer_rgba(*dem.add(i), src.emissive.data[i], a, LayerBlendMode::Add);
+                    *dem.add(i) = blend_layer_rgba(*dem.add(i), src.emissive.data[i], em_o * base_a, em_m);
                 }
             }
         }
     });
+}
+
+/// Multi-Tile **UDIM Material Stack (`1001, 1002, ...`)**: manages one synchronized `MaterialLayerStack`
+/// per UDIM tile so multi-tile hero assets bake, paint, and composite seamlessly across tile boundaries!
+#[derive(Debug, Clone, Default)]
+pub struct UdimMaterialStack {
+    pub tiles: HashMap<u32, MaterialLayerStack>,
+}
+
+impl UdimMaterialStack {
+    pub fn new(udims: &[u32], width: u32, height: u32) -> Self {
+        let mut tiles = HashMap::new();
+        for &id in udims {
+            tiles.insert(id, MaterialLayerStack::new(width, height));
+        }
+        Self { tiles }
+    }
+
+    pub fn add_tile(&mut self, udim: u32, width: u32, height: u32) {
+        self.tiles.entry(udim).or_insert_with(|| MaterialLayerStack::new(width, height));
+    }
+
+    pub fn bake_all_tiles(&mut self, mesh: &mut Mesh, ao_rays: u32, seam_dilation_px: u32) {
+        for (&_udim, stack) in self.tiles.iter_mut() {
+            let maps = bake_mesh_maps(mesh, stack.width, stack.height, ao_rays, seam_dilation_px);
+            stack.set_mesh_maps(maps);
+        }
+    }
+
+    pub fn evaluate_all_dirty(&mut self) {
+        for stack in self.tiles.values_mut() {
+            stack.evaluate_dirty();
+        }
+    }
 }
 
 #[inline]

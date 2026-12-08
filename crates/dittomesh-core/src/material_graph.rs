@@ -558,6 +558,33 @@ pub enum GraphMathOp {
     Clamp01 = 7,
 }
 
+/// Safe, zero-dependency per-pixel instruction set for Substance Designer's `PixelProcessor` node!
+#[derive(Debug, Clone, Copy)]
+pub enum PixelOp {
+    /// Push pixel U coordinate `[0, 1]` onto stack.
+    PushU,
+    /// Push pixel V coordinate `[0, 1]` onto stack.
+    PushV,
+    /// Push constant scalar onto stack.
+    PushConst(f32),
+    /// Pop `(u, v)` and sample `inputs[idx]` (pushing its luminance or channel `ch`).
+    SampleInput { input_idx: usize, channel: u8 },
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Min,
+    Max,
+    Sin,
+    Cos,
+    Abs,
+    Sqrt,
+    Pow,
+    Clamp01,
+    /// Pop `(t, b, a)` and push `a + (b - a) * t`.
+    Lerp,
+}
+
 #[derive(Debug, Clone)]
 pub enum GraphNodeOp {
     // --- Generators ---
@@ -576,6 +603,21 @@ pub enum GraphNodeOp {
         slope_random: f32,
         seed: u32,
     },
+    /// Substance Designer **Tile Sampler**: map-driven pattern scattering & tiling!
+    TileSampler {
+        pattern: NodeId,
+        cols: u32,
+        rows: u32,
+        scale: f32,
+        scale_random: f32,
+        rotation_random: f32,
+        pos_random: f32,
+        scale_map: Option<NodeId>,
+        rotation_map: Option<NodeId>,
+        mask_map: Option<NodeId>,
+        color_map: Option<NodeId>,
+        seed: u32,
+    },
     Shape { kind: ShapeKind, scale: f32, sharpness: f32, tiling: u32 },
     Gradient { kind: GraphGradientKind, angle_rad: f32, repeat: f32 },
     Scratches {
@@ -591,19 +633,36 @@ pub enum GraphNodeOp {
     MeshMapInput { map_kind: MeshMapKind },
     ExternalInput { slot: u32 },
 
-    // --- Filters, Adjustments & Warps ---
+    // --- Flood Fill Family (Core Substance Designer Island Tools!) ---
+    /// Connected-component island labeler storing `(bbox_min_u, bbox_min_v, bbox_size, island_id)` per pixel!
+    FloodFill { input: NodeId, threshold: f32 },
+    FloodFillToRandomGrayscale { flood_fill: NodeId, seed: u32 },
+    FloodFillToRandomColor { flood_fill: NodeId, seed: u32 },
+    FloodFillToGradient { flood_fill: NodeId, angle_rad: f32, angle_random: f32, seed: u32 },
+    FloodFillToBBoxSize { flood_fill: NodeId },
+    FloodFillToPosition { flood_fill: NodeId },
+
+    // --- Filters, Adjustments, Warps & Programmable Nodes ---
     Blend { base: NodeId, top: NodeId, mask: Option<NodeId>, mode: LayerBlendMode, opacity: f32 },
     Levels { input: NodeId, in_low: f32, in_mid: f32, in_high: f32, out_low: f32, out_high: f32 },
+    AutoLevels { input: NodeId },
     HistogramScan { input: NodeId, position: f32, contrast: f32 },
     HistogramRange { input: NodeId, range: f32, position: f32 },
+    Curve { input: NodeId, lut: [f32; 64] },
+    ColorToMask { input: NodeId, target_rgb: [f32; 3], range: f32, softness: f32 },
     GradientMap { input: NodeId, stops: Vec<(f32, [f32; 4])> },
     Hsl { input: NodeId, hue_shift: f32, saturation: f32, lightness: f32 },
     Blur { input: NodeId, radius: f32 },
     DirectionalBlur { input: NodeId, length: f32, angle_rad: f32 },
+    NonUniformBlur { input: NodeId, intensity_map: NodeId, max_radius: f32 },
     SlopeBlur { input: NodeId, slope: NodeId, intensity: f32, samples: u32, mode: SlopeBlurMode },
     Warp { input: NodeId, gradient: NodeId, intensity: f32 },
     DirectionalWarp { input: NodeId, intensity_map: NodeId, intensity: f32, angle_rad: f32 },
+    MultiDirectionalWarp { input: NodeId, intensity_map: NodeId, intensity: f32, directions: u32, mode: SlopeBlurMode },
     Transform2D { input: NodeId, scale: [f32; 2], rotate_rad: f32, offset: [f32; 2] },
+    /// Exact O(W*H) 2D Euclidean Distance Transform + Voronoi cell propagation!
+    Distance { mask: NodeId, source: Option<NodeId>, max_distance: f32, combine_source: bool },
+    EdgeDetect { input: NodeId, edge_width: f32, roundness: f32, invert: bool },
     Bevel { input: NodeId, distance: f32, smooth: f32 },
     HeightToNormal { input: NodeId, strength: f32 },
     CurvatureFromNormal { input: NodeId, intensity: f32 },
@@ -614,6 +673,10 @@ pub enum GraphNodeOp {
     MathOp { a: NodeId, b: Option<NodeId>, op: GraphMathOp, scalar: f32 },
     ChannelSplit { input: NodeId, channel: u8 },
     RgbaMerge { r: NodeId, g: NodeId, b: NodeId, a: Option<NodeId> },
+    /// Nested reusable Substance Designer Sub-Graph (`output_channel`: 0=BaseColor..6=Emissive).
+    SubGraph { graph: Box<MaterialGraph>, output_channel: u8 },
+    /// Programmable per-pixel VM node (Substance Designer Pixel Processor!).
+    PixelProcessor { inputs: Vec<NodeId>, program: Vec<PixelOp> },
 }
 
 impl GraphNodeOp {
@@ -624,9 +687,23 @@ impl GraphNodeOp {
                 if let Some(m) = mask { v.push(*m); }
                 v
             }
+            Self::TileSampler { pattern, scale_map, rotation_map, mask_map, color_map, .. } => {
+                let mut v = vec![*pattern];
+                for opt in [scale_map, rotation_map, mask_map, color_map] {
+                    if let Some(id) = opt { v.push(*id); }
+                }
+                v
+            }
+            Self::Distance { mask, source, .. } => {
+                let mut v = vec![*mask];
+                if let Some(s) = source { v.push(*s); }
+                v
+            }
+            Self::NonUniformBlur { input, intensity_map, .. }
+            | Self::DirectionalWarp { input, intensity_map, .. }
+            | Self::MultiDirectionalWarp { input, intensity_map, .. } => vec![*input, *intensity_map],
             Self::SlopeBlur { input, slope, .. } => vec![*input, *slope],
             Self::Warp { input, gradient, .. } => vec![*input, *gradient],
-            Self::DirectionalWarp { input, intensity_map, .. } => vec![*input, *intensity_map],
             Self::MathOp { a, b, .. } => {
                 let mut v = vec![*a];
                 if let Some(b_id) = b { v.push(*b_id); }
@@ -637,7 +714,13 @@ impl GraphNodeOp {
                 if let Some(a_id) = a { v.push(*a_id); }
                 v
             }
-            Self::Levels { input, .. }
+            Self::PixelProcessor { inputs, .. } => inputs.clone(),
+            Self::FloodFill { input, .. }
+            | Self::AutoLevels { input }
+            | Self::Curve { input, .. }
+            | Self::ColorToMask { input, .. }
+            | Self::EdgeDetect { input, .. }
+            | Self::Levels { input, .. }
             | Self::HistogramScan { input, .. }
             | Self::HistogramRange { input, .. }
             | Self::GradientMap { input, .. }
@@ -653,6 +736,11 @@ impl GraphNodeOp {
             | Self::Sharpen { input, .. }
             | Self::Quantize { input, .. }
             | Self::ChannelSplit { input, .. } => vec![*input],
+            Self::FloodFillToRandomGrayscale { flood_fill, .. }
+            | Self::FloodFillToRandomColor { flood_fill, .. }
+            | Self::FloodFillToGradient { flood_fill, .. }
+            | Self::FloodFillToBBoxSize { flood_fill }
+            | Self::FloodFillToPosition { flood_fill } => vec![*flood_fill],
             _ => Vec::new(),
         }
     }
@@ -921,6 +1009,68 @@ impl MaterialGraph {
                 let tb = get(*b, &self.cache);
                 let ta = a.map(|aid| get(aid, &self.cache));
                 eval_rgba_merge(&tr, &tg, &tb, ta.as_ref())
+            }
+            GraphNodeOp::TileSampler {
+                pattern, cols, rows, scale, scale_random, rotation_random, pos_random,
+                scale_map, rotation_map, mask_map, color_map, seed,
+            } => {
+                let pat = get(*pattern, &self.cache);
+                let sm = scale_map.map(|id| get(id, &self.cache));
+                let rm = rotation_map.map(|id| get(id, &self.cache));
+                let mm = mask_map.map(|id| get(id, &self.cache));
+                let cm = color_map.map(|id| get(id, &self.cache));
+                eval_tile_sampler(
+                    w, h, &pat, *cols, *rows, *scale, *scale_random, *rotation_random, *pos_random,
+                    sm.as_ref(), rm.as_ref(), mm.as_ref(), cm.as_ref(), *seed,
+                )
+            }
+            GraphNodeOp::FloodFill { input, threshold } => eval_flood_fill(&get(*input, &self.cache), *threshold),
+            GraphNodeOp::FloodFillToRandomGrayscale { flood_fill, seed } => {
+                eval_flood_fill_random(&get(*flood_fill, &self.cache), *seed, false)
+            }
+            GraphNodeOp::FloodFillToRandomColor { flood_fill, seed } => {
+                eval_flood_fill_random(&get(*flood_fill, &self.cache), *seed, true)
+            }
+            GraphNodeOp::FloodFillToGradient { flood_fill, angle_rad, angle_random, seed } => {
+                eval_flood_fill_gradient(&get(*flood_fill, &self.cache), *angle_rad, *angle_random, *seed)
+            }
+            GraphNodeOp::FloodFillToBBoxSize { flood_fill } => eval_flood_fill_bbox_size(&get(*flood_fill, &self.cache)),
+            GraphNodeOp::FloodFillToPosition { flood_fill } => eval_flood_fill_position(&get(*flood_fill, &self.cache)),
+            GraphNodeOp::AutoLevels { input } => eval_auto_levels(&get(*input, &self.cache)),
+            GraphNodeOp::Curve { input, lut } => eval_curve(&get(*input, &self.cache), lut),
+            GraphNodeOp::ColorToMask { input, target_rgb, range, softness } => {
+                eval_color_to_mask(&get(*input, &self.cache), *target_rgb, *range, *softness)
+            }
+            GraphNodeOp::NonUniformBlur { input, intensity_map, max_radius } => {
+                eval_non_uniform_blur(&get(*input, &self.cache), &get(*intensity_map, &self.cache), *max_radius)
+            }
+            GraphNodeOp::MultiDirectionalWarp { input, intensity_map, intensity, directions, mode } => {
+                eval_multi_directional_warp(&get(*input, &self.cache), &get(*intensity_map, &self.cache), *intensity, *directions, *mode)
+            }
+            GraphNodeOp::Distance { mask, source, max_distance, combine_source } => {
+                let m = get(*mask, &self.cache);
+                let s = source.map(|sid| get(sid, &self.cache));
+                eval_distance(&m, s.as_ref(), *max_distance, *combine_source)
+            }
+            GraphNodeOp::EdgeDetect { input, edge_width, roundness, invert } => {
+                eval_edge_detect(&get(*input, &self.cache), *edge_width, *roundness, *invert)
+            }
+            GraphNodeOp::SubGraph { graph, output_channel } => {
+                let mut sg = (**graph).clone();
+                let (pbr, _) = sg.evaluate_pbr(w, h, mesh_maps, externals);
+                match output_channel {
+                    1 => pbr.metallic,
+                    2 => pbr.roughness,
+                    3 => pbr.height,
+                    4 => pbr.normal,
+                    5 => pbr.ao,
+                    6 => pbr.emissive,
+                    _ => pbr.base_color,
+                }
+            }
+            GraphNodeOp::PixelProcessor { inputs, program } => {
+                let ins: Vec<Tex2D> = inputs.iter().map(|&nid| get(nid, &self.cache)).collect();
+                eval_pixel_processor(w, h, &ins, program)
             }
         };
         self.cache[id] = Some(result);
@@ -1847,5 +1997,587 @@ pub fn eval_rgba_merge(r: &Tex2D, g: &Tex2D, b: &Tex2D, a: Option<&Tex2D>) -> Te
             a.map(|ta| ta.data[i][0]).unwrap_or(1.0),
         ];
     }
+    out
+}
+
+/// Fast dirty-rect Scharr 3x3 Height-to-Normal update writing directly into `dst` on `[x0..x1, y0..y1]`!
+pub fn eval_height_to_normal_rect(src: &Tex2D, dst: &mut Tex2D, rect: [u32; 4], strength: f32) {
+    let [x0, y0, x1, y1] = rect;
+    if x0 >= x1 || y0 >= y1 { return; }
+    let w = src.width as usize;
+    let rows = (y1 - y0) as usize;
+    let dst_p = dst.data.as_mut_ptr() as usize;
+    let st = strength * 0.25;
+    parallel_for(rows, 8, |r0, r1| unsafe {
+        let dptr = dst_p as *mut [f32; 4];
+        for ry in r0..r1 {
+            let y = y0 as usize + ry;
+            let iy = y as i32;
+            let row = y * w;
+            for x in (x0 as usize)..(x1 as usize) {
+                let ix = x as i32;
+                let tl = src.get_wrap(ix - 1, iy - 1)[0];
+                let t = src.get_wrap(ix, iy - 1)[0];
+                let tr = src.get_wrap(ix + 1, iy - 1)[0];
+                let l = src.get_wrap(ix - 1, iy)[0];
+                let r = src.get_wrap(ix + 1, iy)[0];
+                let bl = src.get_wrap(ix - 1, iy + 1)[0];
+                let b = src.get_wrap(ix, iy + 1)[0];
+                let br = src.get_wrap(ix + 1, iy + 1)[0];
+                let dx = (3.0 * tr + 10.0 * r + 3.0 * br) - (3.0 * tl + 10.0 * l + 3.0 * bl);
+                let dy = (3.0 * bl + 10.0 * b + 3.0 * br) - (3.0 * tl + 10.0 * t + 3.0 * tr);
+                let nx = -dx * st;
+                let ny = -dy * st;
+                let nz = 1.0f32;
+                let len = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-6);
+                *dptr.add(row + x) = [nx / len * 0.5 + 0.5, ny / len * 0.5 + 0.5, nz / len * 0.5 + 0.5, 1.0];
+            }
+        }
+    });
+}
+
+// ============================================================================
+// Complete Substance Designer Atomic Extensions:
+// FloodFill Family, Exact 2D EDT Distance, TileSampler, EdgeDetect,
+// NonUniformBlur, MultiDirectionalWarp, Curve, ColorToMask, AutoLevels, PixelProcessor
+// ============================================================================
+
+/// Substance Designer **Flood Fill**: O(W*H) union-find connected-component labeling encoding
+/// `[bbox_min_u, bbox_min_v, bbox_w, island_id_f32]` for every foreground pixel (`alpha = 1`),
+/// and `[0, 0, 0, 0]` for background!
+pub fn eval_flood_fill(src: &Tex2D, threshold: f32) -> Tex2D {
+    let w = src.width as usize;
+    let h = src.height as usize;
+    let n = w * h;
+    let mut parent = vec![u32::MAX; n];
+    fn find(p: &mut [u32], mut x: u32) -> u32 {
+        while p[x as usize] != x {
+            let gp = p[x as usize];
+            p[x as usize] = p[gp as usize];
+            x = gp;
+        }
+        x
+    }
+    fn union(p: &mut [u32], a: u32, b: u32) {
+        let ra = find(p, a);
+        let rb = find(p, b);
+        if ra != rb { p[rb as usize] = ra; }
+    }
+    for y in 0..h {
+        let row = y * w;
+        for x in 0..w {
+            let idx = row + x;
+            if src.data[idx][0] >= threshold {
+                parent[idx] = idx as u32;
+                if x > 0 && parent[idx - 1] != u32::MAX {
+                    union(&mut parent, idx as u32, (idx - 1) as u32);
+                }
+                if y > 0 && parent[idx - w] != u32::MAX {
+                    union(&mut parent, idx as u32, (idx - w) as u32);
+                }
+            }
+        }
+    }
+    // Compute per-island bounding box + compact island ID
+    struct BBox { min_x: usize, min_y: usize, max_x: usize, max_y: usize, id: u32 }
+    let mut map: HashMap<u32, BBox> = HashMap::new();
+    let mut next_id = 1u32;
+    for y in 0..h {
+        for x in 0..w {
+            let idx = y * w + x;
+            if parent[idx] == u32::MAX { continue; }
+            let r = find(&mut parent, idx as u32);
+            map.entry(r)
+                .and_modify(|b| {
+                    b.min_x = b.min_x.min(x);
+                    b.min_y = b.min_y.min(y);
+                    b.max_x = b.max_x.max(x);
+                    b.max_y = b.max_y.max(y);
+                })
+                .or_insert_with(|| {
+                    let id = next_id;
+                    next_id += 1;
+                    BBox { min_x: x, min_y: y, max_x: x, max_y: y, id }
+                });
+        }
+    }
+    let inv_w = 1.0 / w as f32;
+    let inv_h = 1.0 / h as f32;
+    let mut out = Tex2D::new(src.width, src.height, [0.0, 0.0, 0.0, 0.0]);
+    for i in 0..n {
+        if parent[i] == u32::MAX { continue; }
+        let r = find(&mut parent, i as u32);
+        let bb = &map[&r];
+        let bw = ((bb.max_x - bb.min_x + 1) as f32 * inv_w).max(inv_w);
+        let bh = ((bb.max_y - bb.min_y + 1) as f32 * inv_h).max(inv_h);
+        // Encode `(min_u, min_v, max_dim, id_encoded)` in RGBA!
+        out.data[i] = [
+            bb.min_x as f32 * inv_w,
+            bb.min_y as f32 * inv_h,
+            bw.max(bh),
+            bb.id as f32,
+        ];
+    }
+    out
+}
+
+pub fn eval_flood_fill_random(ff: &Tex2D, seed: u32, color: bool) -> Tex2D {
+    let mut out = Tex2D::new(ff.width, ff.height, [0.0, 0.0, 0.0, 1.0]);
+    for (dst, px) in out.data.iter_mut().zip(ff.data.iter()) {
+        let id = px[3] as i32;
+        if id <= 0 { continue; }
+        if color {
+            *dst = [
+                hash2_f32(id, 1, seed),
+                hash2_f32(id, 2, seed),
+                hash2_f32(id, 3, seed),
+                1.0,
+            ];
+        } else {
+            let v = hash2_f32(id, 0, seed);
+            *dst = [v, v, v, 1.0];
+        }
+    }
+    out
+}
+
+pub fn eval_flood_fill_gradient(ff: &Tex2D, angle_rad: f32, angle_random: f32, seed: u32) -> Tex2D {
+    let w = ff.width as usize;
+    let h = ff.height as usize;
+    let inv_w = 1.0 / w as f32;
+    let inv_h = 1.0 / h as f32;
+    let mut out = Tex2D::new_gray(ff.width, ff.height, 0.0);
+    for y in 0..h {
+        let v = (y as f32 + 0.5) * inv_h;
+        for x in 0..w {
+            let u = (x as f32 + 0.5) * inv_w;
+            let idx = y * w + x;
+            let px = ff.data[idx];
+            let id = px[3] as i32;
+            if id <= 0 { continue; }
+            let sz = px[2].max(1e-4);
+            let lu = ((u - px[0]) / sz - 0.5).clamp(-0.5, 0.5);
+            let lv = ((v - px[1]) / sz - 0.5).clamp(-0.5, 0.5);
+            let ang = angle_rad + (hash2_f32(id, 5, seed) - 0.5) * std::f32::consts::TAU * angle_random.clamp(0.0, 1.0);
+            let g = (lu * ang.cos() + lv * ang.sin() + 0.5).clamp(0.0, 1.0);
+            out.data[idx] = [g, g, g, 1.0];
+        }
+    }
+    out
+}
+
+pub fn eval_flood_fill_bbox_size(ff: &Tex2D) -> Tex2D {
+    let mut out = Tex2D::new_gray(ff.width, ff.height, 0.0);
+    for (dst, px) in out.data.iter_mut().zip(ff.data.iter()) {
+        if px[3] > 0.0 {
+            let s = px[2].clamp(0.0, 1.0);
+            *dst = [s, s, s, 1.0];
+        }
+    }
+    out
+}
+
+pub fn eval_flood_fill_position(ff: &Tex2D) -> Tex2D {
+    let mut out = Tex2D::new(ff.width, ff.height, [0.0, 0.0, 0.0, 1.0]);
+    for (dst, px) in out.data.iter_mut().zip(ff.data.iter()) {
+        if px[3] > 0.0 {
+            let half = px[2] * 0.5;
+            *dst = [(px[0] + half).clamp(0.0, 1.0), (px[1] + half).clamp(0.0, 1.0), 0.0, 1.0];
+        }
+    }
+    out
+}
+
+/// Exact O(W*H) 2D Euclidean Distance Transform (Felzenszwalb-Huttenlocher 1D parabola envelope)!
+fn edt_1d(f: &[f32], d: &mut [f32], arg: &mut [usize], v: &mut [usize], z: &mut [f32]) {
+    let n = f.len();
+    let mut k = 0usize;
+    v[0] = 0;
+    z[0] = f32::NEG_INFINITY;
+    z[1] = f32::INFINITY;
+    for q in 1..n {
+        loop {
+            let r = v[k];
+            let s = ((f[q] + (q * q) as f32) - (f[r] + (r * r) as f32)) / (2.0 * (q as f32 - r as f32));
+            if s <= z[k] {
+                if k == 0 {
+                    v[0] = q;
+                    z[1] = f32::INFINITY;
+                    break;
+                }
+                k -= 1;
+            } else {
+                k += 1;
+                v[k] = q;
+                z[k] = s;
+                z[k + 1] = f32::INFINITY;
+                break;
+            }
+        }
+    }
+    k = 0;
+    for q in 0..n {
+        while z[k + 1] < q as f32 {
+            k += 1;
+        }
+        let dq = q as f32 - v[k] as f32;
+        d[q] = dq * dq + f[v[k]];
+        arg[q] = v[k];
+    }
+}
+
+/// Substance Designer **Distance** Node: exact Euclidean distance falloff OR nearest-source Voronoi fill!
+pub fn eval_distance(mask: &Tex2D, source: Option<&Tex2D>, max_distance: f32, combine_source: bool) -> Tex2D {
+    let w = mask.width as usize;
+    let h = mask.height as usize;
+    let inf = 1e12f32;
+    let mut col_d = vec![inf; w * h];
+    let mut col_y = vec![0usize; w * h];
+
+    // Pass 1: 1D EDT along every column
+    let mut f = vec![0.0f32; h];
+    let mut d = vec![0.0f32; h];
+    let mut arg = vec![0usize; h];
+    let mut v = vec![0usize; h];
+    let mut z = vec![0.0f32; h + 1];
+    for x in 0..w {
+        for y in 0..h {
+            f[y] = if mask.data[y * w + x][0] >= 0.5 { 0.0 } else { inf };
+        }
+        edt_1d(&f, &mut d, &mut arg, &mut v, &mut z);
+        for y in 0..h {
+            col_d[y * w + x] = d[y];
+            col_y[y * w + x] = arg[y];
+        }
+    }
+
+    // Pass 2: 1D EDT along every row
+    let mut out = Tex2D::new(mask.width, mask.height, [0.0, 0.0, 0.0, 1.0]);
+    let max_d_px = (max_distance.clamp(0.005, 1.0) * w.max(h) as f32).max(1.0);
+    let inv_max = 1.0 / max_d_px;
+    let mut fx = vec![0.0f32; w];
+    let mut dx = vec![0.0f32; w];
+    let mut argx = vec![0usize; w];
+    let mut vx = vec![0usize; w];
+    let mut zx = vec![0.0f32; w + 1];
+    for y in 0..h {
+        let row = y * w;
+        for x in 0..w { fx[x] = col_d[row + x]; }
+        edt_1d(&fx, &mut dx, &mut argx, &mut vx, &mut zx);
+        for x in 0..w {
+            let dist = dx[x].max(0.0).sqrt();
+            let falloff = (1.0 - dist * inv_max).clamp(0.0, 1.0);
+            if let Some(src) = source {
+                let nx = argx[x];
+                let ny = col_y[y * w + nx];
+                let sc = src.data[ny * w + nx];
+                out.data[row + x] = if combine_source {
+                    [sc[0] * falloff, sc[1] * falloff, sc[2] * falloff, 1.0]
+                } else if dist <= max_d_px {
+                    sc
+                } else {
+                    [0.0, 0.0, 0.0, 1.0]
+                };
+            } else {
+                out.data[row + x] = [falloff, falloff, falloff, 1.0];
+            }
+        }
+    }
+    out
+}
+
+/// Substance Designer **Tile Sampler**: scatters `pattern` across a `cols x rows` grid driven by
+/// optional `scale_map`, `rotation_map`, `mask_map`, and `color_map`!
+#[allow(clippy::too_many_arguments)]
+pub fn eval_tile_sampler(
+    w: u32,
+    h: u32,
+    pattern: &Tex2D,
+    cols: u32,
+    rows: u32,
+    scale: f32,
+    scale_random: f32,
+    rotation_random: f32,
+    pos_random: f32,
+    scale_map: Option<&Tex2D>,
+    rotation_map: Option<&Tex2D>,
+    mask_map: Option<&Tex2D>,
+    color_map: Option<&Tex2D>,
+    seed: u32,
+) -> Tex2D {
+    let mut out = Tex2D::new(w, h, [0.0, 0.0, 0.0, 1.0]);
+    let nx = cols.max(1);
+    let ny = rows.max(1);
+    let wu = w as i32;
+    let hu = h as i32;
+    let cell_w = w as f32 / nx as f32;
+    let cell_h = h as f32 / ny as f32;
+
+    for ry in 0..ny as i32 {
+        for rx in 0..nx as i32 {
+            let cu = (rx as f32 + 0.5) / nx as f32;
+            let cv = (ry as f32 + 0.5) / ny as f32;
+            if let Some(mm) = mask_map {
+                if mm.sample_gray_wrap(cu, cv) < hash2_f32(rx, ry, seed.wrapping_add(7)) {
+                    continue;
+                }
+            }
+            let s_map = scale_map.map(|m| m.sample_gray_wrap(cu, cv)).unwrap_or(1.0);
+            let s_rand = 1.0 - scale_random.clamp(0.0, 0.9) * hash2_f32(rx, ry, seed.wrapping_add(13));
+            let eff_scale = (scale * s_map * s_rand).clamp(0.05, 4.0);
+            let rot_map = rotation_map.map(|m| m.sample_gray_wrap(cu, cv) * std::f32::consts::TAU).unwrap_or(0.0);
+            let rot = rot_map + (hash2_f32(rx, ry, seed.wrapping_add(29)) - 0.5) * std::f32::consts::TAU * rotation_random;
+            let (ca, sa) = ((-rot).cos(), (-rot).sin());
+            let jx = (hash2_f32(rx, ry, seed.wrapping_add(43)) - 0.5) * pos_random * cell_w;
+            let jy = (hash2_f32(rx, ry, seed.wrapping_add(59)) - 0.5) * pos_random * cell_h;
+            let cx = (rx as f32 + 0.5) * cell_w + jx;
+            let cy = (ry as f32 + 0.5) * cell_h + jy;
+            let half_w = cell_w * 0.5 * eff_scale;
+            let half_h = cell_h * 0.5 * eff_scale;
+            let rad = half_w.hypot(half_h).ceil() as i32;
+            let tint = color_map.map(|cm| cm.sample_wrap(cu, cv)).unwrap_or([1.0, 1.0, 1.0, 1.0]);
+
+            let ix0 = cx.floor() as i32;
+            let iy0 = cy.floor() as i32;
+            for oy in -rad..=rad {
+                for ox in -rad..=rad {
+                    let gx = ix0 + ox;
+                    let gy = iy0 + oy;
+                    let dx = (gx as f32 + 0.5 - cx) / half_w.max(1e-4);
+                    let dy = (gy as f32 + 0.5 - cy) / half_h.max(1e-4);
+                    let pu = (dx * ca - dy * sa) * 0.5 + 0.5;
+                    let pv = (dx * sa + dy * ca) * 0.5 + 0.5;
+                    if pu < 0.0 || pu > 1.0 || pv < 0.0 || pv > 1.0 { continue; }
+                    let s = pattern.sample_clamp(pu, pv);
+                    let wx = gx.rem_euclid(wu) as usize;
+                    let wy = gy.rem_euclid(hu) as usize;
+                    let cell = &mut out.data[wy * w as usize + wx];
+                    let c = [s[0] * tint[0], s[1] * tint[1], s[2] * tint[2], 1.0];
+                    if c[0] + c[1] + c[2] > cell[0] + cell[1] + cell[2] {
+                        *cell = c;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn eval_edge_detect(src: &Tex2D, edge_width: f32, roundness: f32, invert: bool) -> Tex2D {
+    let blurred = if roundness > 0.01 { eval_gaussian_blur(src, roundness * 3.0) } else { src.clone() };
+    let mut out = Tex2D::new_gray(src.width, src.height, 0.0);
+    let w = src.width as usize;
+    let h = src.height as usize;
+    let step = (edge_width.ceil() as i32).clamp(1, 8);
+    let dst_p = out.data.as_mut_ptr() as usize;
+    let b_ref = &blurred;
+    parallel_for(h, 16, |y0, y1| unsafe {
+        let dst = dst_p as *mut [f32; 4];
+        for y in y0..y1 {
+            let iy = y as i32;
+            let row = y * w;
+            for x in 0..w {
+                let ix = x as i32;
+                let gx = (b_ref.get_wrap(ix + step, iy)[0] - b_ref.get_wrap(ix - step, iy)[0]).abs();
+                let gy = (b_ref.get_wrap(ix, iy + step)[0] - b_ref.get_wrap(ix, iy - step)[0]).abs();
+                let mut e = (gx.hypot(gy) * 2.5).clamp(0.0, 1.0);
+                if invert { e = 1.0 - e; }
+                *dst.add(row + x) = [e, e, e, 1.0];
+            }
+        }
+    });
+    out
+}
+
+pub fn eval_auto_levels(src: &Tex2D) -> Tex2D {
+    let mut lo = f32::INFINITY;
+    let mut hi = f32::NEG_INFINITY;
+    for c in &src.data {
+        for k in 0..3 {
+            lo = lo.min(c[k]);
+            hi = hi.max(c[k]);
+        }
+    }
+    if !lo.is_finite() || (hi - lo) < 1e-6 {
+        return src.clone();
+    }
+    eval_levels(src, lo, 1.0, hi, 0.0, 1.0)
+}
+
+pub fn eval_curve(src: &Tex2D, lut: &[f32; 64]) -> Tex2D {
+    let mut out = Tex2D::new(src.width, src.height, [0.0; 4]);
+    let dst_p = out.data.as_mut_ptr() as usize;
+    parallel_for(src.data.len(), 4096, |s, e| unsafe {
+        let dst = dst_p as *mut [f32; 4];
+        for i in s..e {
+            let c = src.data[i];
+            let mut r = c;
+            for k in 0..3 {
+                let f = c[k].clamp(0.0, 1.0) * 63.0;
+                let i0 = (f.floor() as usize).min(62);
+                let t = f - i0 as f32;
+                r[k] = (lut[i0] + (lut[i0 + 1] - lut[i0]) * t).clamp(0.0, 1.0);
+            }
+            *dst.add(i) = r;
+        }
+    });
+    out
+}
+
+pub fn eval_color_to_mask(src: &Tex2D, target_rgb: [f32; 3], range: f32, softness: f32) -> Tex2D {
+    let mut out = Tex2D::new_gray(src.width, src.height, 0.0);
+    let dst_p = out.data.as_mut_ptr() as usize;
+    let r = range.max(1e-4);
+    let soft = softness.max(1e-4);
+    parallel_for(src.data.len(), 4096, |s, e| unsafe {
+        let dst = dst_p as *mut [f32; 4];
+        for i in s..e {
+            let c = src.data[i];
+            let d = ((c[0] - target_rgb[0]).powi(2) + (c[1] - target_rgb[1]).powi(2) + (c[2] - target_rgb[2]).powi(2)).sqrt();
+            let v = (1.0 - ((d - r) / soft)).clamp(0.0, 1.0);
+            *dst.add(i) = [v, v, v, 1.0];
+        }
+    });
+    out
+}
+
+pub fn eval_non_uniform_blur(src: &Tex2D, intensity_map: &Tex2D, max_radius: f32) -> Tex2D {
+    let mut out = Tex2D::new(src.width, src.height, [0.0; 4]);
+    let w = src.width as usize;
+    let h = src.height as usize;
+    let dst_p = out.data.as_mut_ptr() as usize;
+    let mr = max_radius.clamp(0.5, 16.0);
+    parallel_for(h, 8, |y0, y1| unsafe {
+        let dst = dst_p as *mut [f32; 4];
+        for y in y0..y1 {
+            let row = y * w;
+            for x in 0..w {
+                let rad = (intensity_map.data[row + x][0].clamp(0.0, 1.0) * mr).round() as i32;
+                if rad <= 0 {
+                    *dst.add(row + x) = src.data[row + x];
+                    continue;
+                }
+                let mut acc = [0.0f32; 4];
+                let mut cnt = 0.0f32;
+                let step = (rad / 3).max(1);
+                let mut oy = -rad;
+                while oy <= rad {
+                    let mut ox = -rad;
+                    while ox <= rad {
+                        let c = src.get_wrap(x as i32 + ox, y as i32 + oy);
+                        for k in 0..4 { acc[k] += c[k]; }
+                        cnt += 1.0;
+                        ox += step;
+                    }
+                    oy += step;
+                }
+                let inv = 1.0 / cnt.max(1.0);
+                *dst.add(row + x) = [acc[0] * inv, acc[1] * inv, acc[2] * inv, acc[3] * inv];
+            }
+        }
+    });
+    out
+}
+
+pub fn eval_multi_directional_warp(src: &Tex2D, intensity_map: &Tex2D, intensity: f32, directions: u32, mode: SlopeBlurMode) -> Tex2D {
+    let nd = directions.clamp(2, 8);
+    let mut out = Tex2D::new(src.width, src.height, [0.0; 4]);
+    let w = src.width as usize;
+    let h = src.height as usize;
+    let inv_w = 1.0 / w as f32;
+    let inv_h = 1.0 / h as f32;
+    let dst_p = out.data.as_mut_ptr() as usize;
+    let scale = intensity * 0.08;
+    parallel_for(h, 16, |y0, y1| unsafe {
+        let dst = dst_p as *mut [f32; 4];
+        for y in y0..y1 {
+            let v = (y as f32 + 0.5) * inv_h;
+            let row = y * w;
+            for x in 0..w {
+                let u = (x as f32 + 0.5) * inv_w;
+                let k = (intensity_map.data[row + x][0] - 0.5) * scale;
+                let mut acc = match mode {
+                    SlopeBlurMode::Blur => [0.0f32; 4],
+                    SlopeBlurMode::Min => [1.0f32; 4],
+                    SlopeBlurMode::Max => [0.0f32; 4],
+                };
+                for d in 0..nd {
+                    let ang = (d as f32 / nd as f32) * std::f32::consts::TAU;
+                    let s = src.sample_wrap(u + ang.cos() * k, v + ang.sin() * k);
+                    match mode {
+                        SlopeBlurMode::Blur => for c in 0..4 { acc[c] += s[c]; },
+                        SlopeBlurMode::Min => for c in 0..3 { acc[c] = acc[c].min(s[c]); },
+                        SlopeBlurMode::Max => for c in 0..3 { acc[c] = acc[c].max(s[c]); },
+                    }
+                }
+                if mode == SlopeBlurMode::Blur {
+                    let inv = 1.0 / nd as f32;
+                    for c in 0..4 { acc[c] *= inv; }
+                } else {
+                    acc[3] = 1.0;
+                }
+                *dst.add(row + x) = acc;
+            }
+        }
+    });
+    out
+}
+
+pub fn eval_pixel_processor(w: u32, h: u32, inputs: &[Tex2D], program: &[PixelOp]) -> Tex2D {
+    let mut out = Tex2D::new_gray(w, h, 0.0);
+    let wu = w as usize;
+    let inv_w = 1.0 / w as f32;
+    let inv_h = 1.0 / h as f32;
+    let dst_p = out.data.as_mut_ptr() as usize;
+    parallel_for(h as usize, 16, |y0, y1| unsafe {
+        let dst = dst_p as *mut [f32; 4];
+        let mut stack = [0.0f32; 32];
+        for y in y0..y1 {
+            let v = (y as f32 + 0.5) * inv_h;
+            let row = y * wu;
+            for x in 0..wu {
+                let u = (x as f32 + 0.5) * inv_w;
+                let mut sp = 0usize;
+                for &op in program {
+                    match op {
+                        PixelOp::PushU => if sp < 32 { stack[sp] = u; sp += 1; },
+                        PixelOp::PushV => if sp < 32 { stack[sp] = v; sp += 1; },
+                        PixelOp::PushConst(c) => if sp < 32 { stack[sp] = c; sp += 1; },
+                        PixelOp::SampleInput { input_idx, channel } => {
+                            if sp >= 2 {
+                                let sv = stack[sp - 1];
+                                let su = stack[sp - 2];
+                                sp -= 2;
+                                let val = inputs.get(input_idx).map(|t| t.sample_wrap(su, sv)[(channel as usize).min(3)]).unwrap_or(0.0);
+                                stack[sp] = val;
+                                sp += 1;
+                            }
+                        }
+                        PixelOp::Add => if sp >= 2 { sp -= 1; stack[sp - 1] += stack[sp]; },
+                        PixelOp::Sub => if sp >= 2 { sp -= 1; stack[sp - 1] -= stack[sp]; },
+                        PixelOp::Mul => if sp >= 2 { sp -= 1; stack[sp - 1] *= stack[sp]; },
+                        PixelOp::Div => if sp >= 2 { sp -= 1; stack[sp - 1] /= stack[sp].max(1e-6); },
+                        PixelOp::Min => if sp >= 2 { sp -= 1; stack[sp - 1] = stack[sp - 1].min(stack[sp]); },
+                        PixelOp::Max => if sp >= 2 { sp -= 1; stack[sp - 1] = stack[sp - 1].max(stack[sp]); },
+                        PixelOp::Sin => if sp >= 1 { stack[sp - 1] = stack[sp - 1].sin(); },
+                        PixelOp::Cos => if sp >= 1 { stack[sp - 1] = stack[sp - 1].cos(); },
+                        PixelOp::Abs => if sp >= 1 { stack[sp - 1] = stack[sp - 1].abs(); },
+                        PixelOp::Sqrt => if sp >= 1 { stack[sp - 1] = stack[sp - 1].max(0.0).sqrt(); },
+                        PixelOp::Pow => if sp >= 2 { sp -= 1; stack[sp - 1] = stack[sp - 1].max(0.0).powf(stack[sp]); },
+                        PixelOp::Clamp01 => if sp >= 1 { stack[sp - 1] = stack[sp - 1].clamp(0.0, 1.0); },
+                        PixelOp::Lerp => if sp >= 3 {
+                            let t = stack[sp - 1];
+                            let b = stack[sp - 2];
+                            let a = stack[sp - 3];
+                            sp -= 2;
+                            stack[sp - 1] = a + (b - a) * t;
+                        },
+                    }
+                }
+                let res = if sp > 0 && stack[sp - 1].is_finite() { stack[sp - 1] } else { 0.0 };
+                *dst.add(row + x) = [res, res, res, 1.0];
+            }
+        }
+    });
     out
 }

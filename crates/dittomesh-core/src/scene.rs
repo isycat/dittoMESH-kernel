@@ -1739,6 +1739,25 @@ impl Mesh {
         weight_paint::weight_limit_total(&mut self.attrs, max_influences)
     }
 
+    pub fn weight_paint_multi_dab(&mut self, groups: &[u16], center: [f32; 3], params: &WeightBrushParams) -> u32 {
+        weight_paint::weight_paint_multi_dab(
+            &mut self.geom,
+            &self.pbvh,
+            &mut self.attrs,
+            center,
+            groups,
+            params.target_weight,
+            params.radius,
+            params.strength,
+            params.falloff,
+            params.auto_normalize,
+        )
+    }
+
+    pub fn weight_mirror_topology(&mut self, src_group: u16, dst_group: u16, auto_normalize: bool) -> u32 {
+        weight_paint::weight_mirror_topology(&mut self.geom, &mut self.attrs, src_group, dst_group, auto_normalize)
+    }
+
     pub fn weight_transfer_from(&mut self, source: &Mesh) -> u32 {
         weight_paint::weight_transfer(&source.geom, &source.attrs, &self.geom, &mut self.attrs)
     }

@@ -243,24 +243,90 @@ class DittoMeshNative(libraryPath: Path) : AutoCloseable {
         FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT),
     )
 
-    // --- Armature Rigging (FK/IK/Constraints/Envelope Weights/SIMD Skin) ---
-    val dmArmatureCreate: MethodHandle = downcall("dm_armature_create", FunctionDescriptor.of(ValueLayout.ADDRESS))
-    val dmArmatureDestroy: MethodHandle = downcall("dm_armature_destroy", FunctionDescriptor.ofVoid(ValueLayout.ADDRESS))
-    val dmArmatureAddBone: MethodHandle = downcall(
-        "dm_armature_add_bone",
+    // --- Skeleton Rigging (FK/IK/Limits/Constraints/B-Bones/Envelope Weights/SIMD Skin) ---
+    val dmSkeletonCreate: MethodHandle = downcall("dm_skeleton_create", FunctionDescriptor.of(ValueLayout.ADDRESS))
+    val dmSkeletonDestroy: MethodHandle = downcall("dm_skeleton_destroy", FunctionDescriptor.ofVoid(ValueLayout.ADDRESS))
+    val dmSkeletonAddBone: MethodHandle = downcall(
+        "dm_skeleton_add_bone",
         FunctionDescriptor.of(
             ValueLayout.JAVA_SHORT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT,
             ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT,
             ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT,
         ),
     )
-    val dmArmatureComputeEnvelopeWeights: MethodHandle = downcall(
-        "dm_armature_compute_envelope_weights",
+    val dmSkeletonRecalculateRoll: MethodHandle = downcall(
+        "dm_skeleton_recalculate_roll",
+        FunctionDescriptor.of(
+            ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT,
+            ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT,
+        ),
+    )
+    val dmSkeletonSetIkLimits: MethodHandle = downcall(
+        "dm_skeleton_set_ik_limits",
+        FunctionDescriptor.of(
+            ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_SHORT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+            ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT,
+            ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT,
+            ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT,
+        ),
+    )
+    val dmSkeletonSetBBone: MethodHandle = downcall(
+        "dm_skeleton_set_bbone",
+        FunctionDescriptor.of(
+            ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_SHORT, ValueLayout.JAVA_INT,
+            ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT,
+            ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT,
+        ),
+    )
+    val dmSkeletonComputeEnvelopeWeights: MethodHandle = downcall(
+        "dm_skeleton_compute_envelope_weights",
         FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG),
     )
-    val dmArmatureEvaluateAndSkin: MethodHandle = downcall(
-        "dm_armature_evaluate_and_skin",
+    val dmSkeletonEvaluateAndSkin: MethodHandle = downcall(
+        "dm_skeleton_evaluate_and_skin",
         FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT),
+    )
+    val dmSkeletonDeformBBones: MethodHandle = downcall(
+        "dm_skeleton_deform_bbones",
+        FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG),
+    )
+
+    // --- Substance Designer Procedural Material Node Graph ---
+    val dmMatGraphCreate: MethodHandle = downcall("dm_mat_graph_create", FunctionDescriptor.of(ValueLayout.ADDRESS))
+    val dmMatGraphDestroy: MethodHandle = downcall("dm_mat_graph_destroy", FunctionDescriptor.ofVoid(ValueLayout.ADDRESS))
+    val dmMatGraphAddTileGenerator: MethodHandle = downcall(
+        "dm_mat_graph_add_tile_generator",
+        FunctionDescriptor.of(
+            ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+            ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT,
+            ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_INT,
+        ),
+    )
+    val dmMatGraphAddFloodFill: MethodHandle = downcall(
+        "dm_mat_graph_add_flood_fill",
+        FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_FLOAT),
+    )
+    val dmMatGraphAddFloodFillRandom: MethodHandle = downcall(
+        "dm_mat_graph_add_flood_fill_random",
+        FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT),
+    )
+    val dmMatGraphAddDistance: MethodHandle = downcall(
+        "dm_mat_graph_add_distance",
+        FunctionDescriptor.of(
+            ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+            ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_INT,
+        ),
+    )
+    val dmMatGraphAddHeightToNormal: MethodHandle = downcall(
+        "dm_mat_graph_add_height_to_normal",
+        FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_FLOAT),
+    )
+    val dmMatGraphSetOutputs: MethodHandle = downcall(
+        "dm_mat_graph_set_outputs",
+        FunctionDescriptor.of(
+            ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+            ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+        ),
     )
 
     // --- Photoshop / Substance Painter Multi-Layer PBR Material Stack & Baker ---
@@ -286,6 +352,22 @@ class DittoMeshNative(libraryPath: Path) : AutoCloseable {
     )
     val dmMatStackAddPaintLayer: MethodHandle = downcall(
         "dm_mat_stack_add_paint_layer",
+        FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS),
+    )
+    val dmMatStackAddProceduralLayerFromGraph: MethodHandle = downcall(
+        "dm_mat_stack_add_procedural_layer_from_graph",
+        FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS),
+    )
+    val dmMatStackSetLayerProjection: MethodHandle = downcall(
+        "dm_mat_stack_set_layer_projection",
+        FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT),
+    )
+    val dmMatStackSetChannelOverride: MethodHandle = downcall(
+        "dm_mat_stack_set_channel_override",
+        FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_FLOAT),
+    )
+    val dmMatStackUndo: MethodHandle = downcall(
+        "dm_mat_stack_undo",
         FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS),
     )
     val dmMatStackEvaluateDirty: MethodHandle = downcall(
