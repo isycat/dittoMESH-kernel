@@ -452,11 +452,61 @@ uint32_t dm_weight_transfer(DmScene* scene, DmMeshId src_mesh_id, DmMeshId dst_m
 int32_t dm_mesh_undo(DmScene* scene, DmMeshId mesh_id);
 int32_t dm_mesh_redo(DmScene* scene, DmMeshId mesh_id);
 
-/* --- Rigging & Skinning --- */
+/* --- Rigging, Armatures (FK/IK/Constraints/B-Bones) & Skinning --- */
+typedef struct DmArmature DmArmature;
+DmArmature* dm_armature_create(void);
+void dm_armature_destroy(DmArmature* arm);
+uint16_t dm_armature_add_bone(DmArmature* arm, int32_t parent_or_neg1, float hx, float hy, float hz, float tx, float ty, float tz, float roll);
+uint32_t dm_armature_subdivide_bone(DmArmature* arm, uint16_t bone_id, uint32_t cuts);
+uint32_t dm_armature_symmetrize_x(DmArmature* arm);
+int32_t dm_armature_set_pose_trs(DmArmature* arm, uint16_t bone_id, float tx, float ty, float tz, float rx, float ry, float rz, float rw, float sx, float sy, float sz);
+int32_t dm_armature_add_ik_constraint(
+    DmArmature* arm, uint16_t tip_bone,
+    float tx, float ty, float tz,
+    uint32_t has_pole, float px, float py, float pz,
+    uint32_t chain_len, uint32_t iterations, uint32_t allow_stretch, float influence
+);
+int32_t dm_armature_compute_envelope_weights(const DmArmature* arm, DmScene* scene, DmMeshId mesh_id);
+int32_t dm_armature_evaluate_and_skin(const DmArmature* arm, DmScene* scene, DmMeshId mesh_id, uint32_t use_dqs);
+
 int32_t dm_skin_capture_rest_pose(DmScene* scene, DmMeshId mesh_id);
 int32_t dm_skin_set_vertex_weight(DmScene* scene, DmMeshId mesh_id, uint32_t vertex, uint16_t bone_id, float weight);
 int32_t dm_skin_evaluate_lbs(DmScene* scene, DmMeshId mesh_id, const DmBoneMat3x4* bones, uint32_t bone_count);
 int32_t dm_skin_evaluate_dqs(DmScene* scene, DmMeshId mesh_id, const DmDualQuat* bones, uint32_t bone_count);
+
+/* --- Photoshop / Substance Painter & Designer Multi-Layer PBR Material Stack & Baker --- */
+typedef struct DmMaterialStack DmMaterialStack;
+DmMaterialStack* dm_mat_stack_create(uint32_t width, uint32_t height);
+void dm_mat_stack_destroy(DmMaterialStack* stack);
+int32_t dm_mat_stack_bake_mesh_maps(DmMaterialStack* stack, DmScene* scene, DmMeshId mesh_id, uint32_t ao_rays, uint32_t seam_dilation_px);
+uint32_t dm_mat_stack_add_fill_layer(DmMaterialStack* stack, float r, float g, float b, float a, float metallic, float roughness, float height);
+uint32_t dm_mat_stack_add_paint_layer(DmMaterialStack* stack);
+int32_t dm_mat_stack_set_layer_props(DmMaterialStack* stack, uint32_t layer_id, uint32_t visible, float opacity, uint32_t blend_mode, uint32_t channel_mask);
+int32_t dm_mat_stack_add_mask_curvature(
+    DmMaterialStack* stack, uint32_t layer_id,
+    float balance, float contrast, uint32_t invert,
+    float grunge_amount, float grunge_scale, uint32_t seed,
+    uint32_t blend_mode, float opacity
+);
+int32_t dm_mat_stack_add_mask_ao(
+    DmMaterialStack* stack, uint32_t layer_id,
+    float balance, float contrast, uint32_t invert,
+    float grunge_amount, float grunge_scale, uint32_t seed,
+    uint32_t blend_mode, float opacity
+);
+uint32_t dm_mat_stack_paint_3d_dab(
+    DmMaterialStack* stack, const DmScene* scene, DmMeshId mesh_id, uint32_t layer_id,
+    float cx, float cy, float cz, uint32_t channel_mask,
+    float r, float g, float b, float a, float metallic, float roughness, float height,
+    float radius, float strength, uint32_t falloff, uint32_t symmetry
+);
+uint32_t dm_mat_stack_paint_mask_3d_dab(
+    DmMaterialStack* stack, const DmScene* scene, DmMeshId mesh_id, uint32_t layer_id,
+    float cx, float cy, float cz, float target_value,
+    float radius, float strength, uint32_t falloff, uint32_t symmetry
+);
+int32_t dm_mat_stack_evaluate_dirty(DmMaterialStack* stack);
+const float* dm_mat_stack_channel_ptr(const DmMaterialStack* stack, uint32_t channel_id, uint32_t* out_width, uint32_t* out_height);
 
 /* --- CAD Provenance Bridge (dittoCAD) --- */
 DmMeshId dm_cad_ingest_tessellation(

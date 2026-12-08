@@ -12,33 +12,38 @@ cargo run --release -p dittomesh-bench
 
 | Benchmark | Blender 5.3.0 | `dittomesh` | Speedup vs. Blender 5.3.0 |
 | --- | ---: | ---: | ---: |
-| Dirty Vertex Colors Cavity/AO (100K mesh, 2 blur) | 3,338.94 ms | **3.90 ms** | **856.1× faster** |
-| SLIM Minimum-Stretch Unwrap (20,480 tris, 10 iters) | 855.55 ms | **8.40 ms** | **101.9× faster** |
-| SLIM Minimum-Stretch Unwrap (5,120 tris, 10 iters) | 131.15 ms | **2.47 ms** | **53.1× faster** |
-| Weight Normalize All (100K mesh) | 7.30 ms | **0.18 ms** | **40.6× faster** |
-| 4M-vert Grid Generation | 2,625.32 ms | **69.87–76.71 ms** | **34.2–37.6× faster** |
-| 1M-vert Grid Generation | 621.35 ms | **16.09–18.23 ms** | **34.1–38.6× faster** |
-| 100K-vert Grid Generation | 49.97 ms | **1.83–1.90 ms** | **26.3–27.3× faster** |
-| QEM Decimate (20,480 → 5,120 tris, 75%) | 53.19 ms | **2.40–2.85 ms** | **18.7–22.2× faster** |
-| BVH Build (4M verts / 8M tris) | 846.39 ms | **54.78–59.71 ms** | **14.2–15.5× faster** |
-| BVH Build (1M verts / 2M tris) | 162.73 ms | **13.19–14.81 ms** | **11.0–12.3× faster** |
-| Voxel Remesh (5,120 tris, v=0.05 → ~7.6K quads) | 31.75 ms | **2.76–3.55 ms** | **8.9–11.5× faster** |
-| Catmull-Clark Level 7 (98.3K quads) | 11.20 ms | **0.99–1.23 ms** | **9.1–11.3× faster** |
-| Catmull-Clark Level 6 (24.5K quads) | 4.15 ms | **0.38–0.45 ms** | **9.2–10.9× faster** |
-| 1M-vert Edit Mode Topology Build | 476.06 ms | **43.49–45.36 ms** | **10.5–10.9× faster** |
-| Raycast (100K verts / 200K tris) | 1.37 µs/ray | **0.153–0.188 µs/ray** | **7.3–9.0× faster** |
-| Weight Smooth (100K mesh, 3 iters) | 19.75 ms | **2.69–3.15 ms** | **6.3–7.3× faster** |
-| Raycast (1M verts / 2M tris) | 2.78 µs/ray | **0.464–0.513 µs/ray** | **5.4–6.0× faster** |
-| Raycast (4M verts / 8M tris) | 4.03 µs/ray | **0.670–0.777 µs/ray** | **5.2–6.0× faster** |
-| Smart UV Project (5,120 / 20,480 tris) | 2.57 / 9.43 ms | **0.49 / 2.69 ms** | **5.2× / 3.5× faster** |
+| Dirty Vertex Colors Cavity/AO (100K mesh, 2 blur) | 3,338.94 ms | **3.90–5.24 ms** | **637–856× faster** |
+| Weight Normalize All (100K mesh) | 7.30 ms | **0.08–0.18 ms** | **40.6–91.3× faster** |
+| Weight Quantize (100K mesh, 4 steps) | 15.38 ms | **0.17 ms** | **90.5× faster** |
+| Weight Levels (100K mesh) | 11.85 ms | **0.14 ms** | **84.6× faster** |
+| SLIM Minimum-Stretch Unwrap (20,480 tris, 10 iters) | 855.55 ms | **8.40–15.40 ms** | **55.6–101.9× faster** |
+| Armature LBS Skinning (100K verts) | 6.553 ms/frame | **0.142–0.179 ms/frame** | **36.6–46.1× faster** |
+| 4M-vert Grid Generation | 2,625.32 ms | **69.87–79.98 ms** | **32.8–37.6× faster** |
+| 1M-vert Grid Generation | 621.35 ms | **15.92–18.23 ms** | **34.1–39.0× faster** |
+| SLIM Minimum-Stretch Unwrap (5,120 tris, 10 iters) | 131.15 ms | **2.47–4.16 ms** | **31.5–53.1× faster** |
+| Weight Smooth (100K mesh, 3 iters) | 19.75 ms | **0.69 ms** | **28.6× faster** |
+| 100K-vert Grid Generation | 49.97 ms | **1.83–2.32 ms** | **21.5–27.3× faster** |
+| QEM Decimate (20,480 → 5,120 tris, 75%) | 53.19 ms | **2.40–3.05 ms** | **17.4–22.2× faster** |
+| Armature DQS Skinning (100K verts) | 3.919 ms/frame | **0.231–0.292 ms/frame** | **13.4–17.0× faster** |
+| BVH Build (4M verts / 8M tris) | 846.39 ms | **54.78–66.95 ms** | **12.6–15.5× faster** |
+| BVH Build (1M verts / 2M tris) | 162.73 ms | **13.19–15.18 ms** | **10.7–12.3× faster** |
+| 1M-vert Edit Mode Topology Build | 476.06 ms | **43.43–45.36 ms** | **10.5–11.0× faster** |
+| Catmull-Clark Level 7 (98.3K quads) | 11.20 ms | **0.99–1.61 ms** | **7.0–11.3× faster** |
+| Catmull-Clark Level 6 (24.5K quads) | 4.15 ms | **0.38–0.75 ms** | **5.5–10.9× faster** |
+| Voxel Remesh (5,120 tris, v=0.05 → ~7.6K quads) | 31.75 ms | **2.76–3.99 ms** | **8.0–11.5× faster** |
+| Smart UV Project (5,120 / 20,480 tris, Corner UVs) | 2.57 / 9.43 ms | **0.45 / 1.44 ms** | **5.7× / 6.5× faster** |
+| Raycast (100K / 1M / 4M verts) | 1.37 / 2.78 / 4.03 µs | **0.15 / 0.46 / 0.67 µs** | **6.0–9.0× faster** |
 
-## UV, Vertex Paint, 3D UDIM Texture Paint & Weight Paint Breakdown
+## Layered PBR, Substance Graph, Mesh Map Baking & Interactive Painting Breakdown
 
-- **Vertex Paint (50 PBVH dabs w/ X-Symmetry, 100K mesh):** **4.75 ms** (**95 µs/dab**, 10,500+ dabs/sec)
-- **3D-to-2D UDIM Texture Projection Paint (20 dabs on `1024×1024`, 265K texels):** **3.51 ms** (**176 µs/dab**, 5,698 dabs/sec)
-- **Morphological UV Seam Bleed Dilation (`1024×1024`, 4px margin):** **1.92 ms** (frontier-queue parallel)
-- **Weight Paint (50 PBVH dabs w/ Auto-Normalize + X-Mirror, 100K mesh):** **14.25 ms** (**285 µs/dab**, 3,500 dabs/sec)
-- **Headless Showcase (`dittomesh-demo`):** Full Sculpt → Remesh → SLIM UV → 3D UDIM Paint → Weight Paint + DQS → 1024×1024 2×2 MSAA + 8-ray AO AVX2 Raytrace (~37M rays) + PNG/GLB export in **306.57 ms total**.
+- **AVX2 BVH8 Mesh Map Baker (`512×512`, all 7 maps w/ 8-ray AO + 4px dilation):** **36.78 ms**
+- **Multi-Layer PBR + Substance Designer Graph Full Eval (`512×512`, 3 layers + Smart Mask + RNM):** **48.46 ms**
+- **Interactive 3D Multi-Channel Paint Dab + Dirty-Rect Composite (`512×512`):** **18.84 ms**
+- **Vertex Paint (50 PBVH dabs w/ X-Symmetry, 100K mesh):** **4.58 ms** (**92 µs/dab**, 10,800+ dabs/sec)
+- **3D-to-2D UDIM Texture Projection Paint (20 dabs on `1024×1024`):** **3.95 ms** (**198 µs/dab**, 5,050 dabs/sec)
+- **Morphological UV Seam Bleed Dilation (`1024×1024`, 4px margin):** **2.15 ms** (frontier-queue parallel)
+- **Weight Paint (50 PBVH dabs w/ Auto-Normalize + X-Mirror, 100K mesh):** **17.12 ms** (**342 µs/dab**)
+- **Headless Studio Showcase (`dittomesh-demo`):** Full Watertight Remesh → Sculpt Layer → 2-Island Single-Seam Tutte+SLIM UV → 7-Map AVX2 Baker → 4-Layer Substance Designer/Painter PBR → 2-Bone IK + DQS → 1024×1024 2×2 MSAA + 8-ray AO PBR Raytrace (~37M rays) + PNG/GLB export in **531.83 ms total**.
 
 ## Sculpting, Dirty-Range Streaming & Skinning Breakdown
 

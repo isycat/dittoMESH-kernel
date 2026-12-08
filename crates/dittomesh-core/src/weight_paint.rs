@@ -558,36 +558,49 @@ pub fn weight_invert(attrs: &mut AttributeStore, vc: usize, group: u16, add_miss
     cnt
 }
 
-/// Blender **Weights -> Quantize** (snaps `group` weights to `steps` discrete intervals).
+/// Blender **Weights -> Quantize** (snaps `group` weights to `steps` discrete intervals, zero-clone!).
 pub fn weight_quantize(attrs: &mut AttributeStore, group: u16, steps: u32) -> u32 {
     let s_f = steps.max(1) as f32;
-    let Some(AttrColumn::U16x4(bones)) = attrs.columns.get(&(AttrDomain::Vertex, semantic::SKIN_INDICES4.to_string())).cloned() else { return 0; };
-    let Some(AttrColumn::Vec4(weights)) = attrs.columns.get_mut(&(AttrDomain::Vertex, semantic::SKIN_WEIGHTS4.to_string())) else { return 0; };
+    let inv_s = 1.0 / s_f;
+    let w_key = (AttrDomain::Vertex, semantic::SKIN_WEIGHTS4.to_string());
+    let b_key = (AttrDomain::Vertex, semantic::SKIN_INDICES4.to_string());
+    let Some(mut w_col) = attrs.columns.remove(&w_key) else { return 0; };
     let mut cnt = 0u32;
-    for v in 0..weights.len() {
-        for s in 0..4 {
-            if bones[v][s] == group && weights[v][s] > 0.0 {
-                weights[v][s] = ((weights[v][s] * s_f).round() / s_f).clamp(0.0, 1.0);
-                cnt += 1;
+    if let (Some(AttrColumn::U16x4(bones)), AttrColumn::Vec4(weights)) = (attrs.columns.get(&b_key), &mut w_col) {
+        for v in 0..weights.len() {
+            let b = bones[v];
+            let w = &mut weights[v];
+            for s in 0..4 {
+                if b[s] == group && w[s] > 0.0 {
+                    w[s] = ((w[s] * s_f).round() * inv_s).clamp(0.0, 1.0);
+                    cnt += 1;
+                }
             }
         }
     }
+    attrs.columns.insert(w_key, w_col);
     cnt
 }
 
-/// Blender **Weights -> Levels** (`w -> clamp((w + offset) * gain, 0, 1)`).
+/// Blender **Weights -> Levels** (`w -> clamp((w + offset) * gain, 0, 1)`, zero-clone!).
 pub fn weight_levels(attrs: &mut AttributeStore, group: u16, offset: f32, gain: f32) -> u32 {
-    let Some(AttrColumn::U16x4(bones)) = attrs.columns.get(&(AttrDomain::Vertex, semantic::SKIN_INDICES4.to_string())).cloned() else { return 0; };
-    let Some(AttrColumn::Vec4(weights)) = attrs.columns.get_mut(&(AttrDomain::Vertex, semantic::SKIN_WEIGHTS4.to_string())) else { return 0; };
+    let w_key = (AttrDomain::Vertex, semantic::SKIN_WEIGHTS4.to_string());
+    let b_key = (AttrDomain::Vertex, semantic::SKIN_INDICES4.to_string());
+    let Some(mut w_col) = attrs.columns.remove(&w_key) else { return 0; };
     let mut cnt = 0u32;
-    for v in 0..weights.len() {
-        for s in 0..4 {
-            if bones[v][s] == group && weights[v][s] > 0.0 {
-                weights[v][s] = ((weights[v][s] + offset) * gain).clamp(0.0, 1.0);
-                cnt += 1;
+    if let (Some(AttrColumn::U16x4(bones)), AttrColumn::Vec4(weights)) = (attrs.columns.get(&b_key), &mut w_col) {
+        for v in 0..weights.len() {
+            let b = bones[v];
+            let w = &mut weights[v];
+            for s in 0..4 {
+                if b[s] == group && w[s] > 0.0 {
+                    w[s] = ((w[s] + offset) * gain).clamp(0.0, 1.0);
+                    cnt += 1;
+                }
             }
         }
     }
+    attrs.columns.insert(w_key, w_col);
     cnt
 }
 
