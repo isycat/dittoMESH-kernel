@@ -153,6 +153,8 @@ public final class FfmSmokeTest {
                     ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT));
             MethodHandle skelEnv = linker.downcallHandle(lib.find("dm_skeleton_compute_envelope_weights").orElseThrow(),
                 FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG));
+            MethodHandle skelHeat = linker.downcallHandle(lib.find("dm_skeleton_compute_heat_weights").orElseThrow(),
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT));
             MethodHandle skelSkin = linker.downcallHandle(lib.find("dm_skeleton_evaluate_and_skin").orElseThrow(),
                 FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT));
 
@@ -161,6 +163,7 @@ public final class FfmSmokeTest {
             short b1 = (short) skelAddBone.invokeExact(skel, (int) b0, 0f, 1f, 0f, 0f, 2f, 0f, 0f);
             if (b0 != 0 || b1 != 1) throw new AssertionError("skeleton bone ids mismatch");
             if ((int) skelEnv.invokeExact(skel, scene, meshId) != 1) throw new AssertionError("envelope weights failed");
+            if ((int) skelHeat.invokeExact(skel, scene, meshId, 6) != 1) throw new AssertionError("heat weights failed");
             if ((int) skelSkin.invokeExact(skel, scene, meshId, 1) != 1) throw new AssertionError("skeleton DQS skin failed");
             skelDestroy.invokeExact(skel);
 

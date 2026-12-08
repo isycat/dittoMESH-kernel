@@ -2650,6 +2650,7 @@ pub unsafe extern "C" fn dm_mat_stack_paint_3d_dab(
             strength,
             falloff: falloff_from_u32(falloff),
             symmetry: SymmetryFlags(symmetry),
+            ..Default::default()
         },
     )
 }
@@ -2687,6 +2688,7 @@ pub unsafe extern "C" fn dm_mat_stack_paint_3d_dab_ex(
             strength,
             falloff: falloff_from_u32(falloff),
             symmetry: SymmetryFlags(symmetry),
+            ..Default::default()
         },
         t,
         None,
@@ -3123,6 +3125,53 @@ pub unsafe extern "C" fn dm_mat_stack_channel_ptr(
     tex.data.as_ptr() as *const f32
 }
 
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_skeleton_compute_heat_weights(
+    skel: *const DmSkeleton, scene: *mut DmScene, mesh_id: u64, diffusion_strength: u32,
+) -> i32 {
+    if skel.is_null() || scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    if unsafe { (*skel).inner.compute_heat_weights(&mut mesh.geom, &mut mesh.attrs, diffusion_strength) } { 1 } else { 0 }
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn dm_mat_stack_paint_3d_box_projection(
+    stack: *mut DmMaterialStack, scene: *const DmScene, mesh_id: u64, layer_id: u32,
+    ox: f32, oy: f32, oz: f32,
+    rx: f32, ry: f32, rz: f32,
+    ux: f32, uy: f32, uz: f32,
+    fx: f32, fy: f32, fz: f32,
+    hx: f32, hy: f32, hz: f32,
+    min_ndotf: f32,
+    channel_mask: u32,
+    r: f32, g: f32, b: f32, a: f32, metallic: f32, roughness: f32, height: f32, strength: f32,
+) -> u32 {
+    if stack.is_null() || scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return 0; };
+    unsafe {
+        (*stack).inner.paint_3d_box_projection(
+            mesh,
+            layer_id,
+            [ox, oy, oz],
+            [rx, ry, rz],
+            [ux, uy, uz],
+            [fx, fy, fz],
+            [hx, hy, hz],
+            min_ndotf,
+            dittomesh_core::MultiChannelBrush {
+                channels: dittomesh_core::PbrChannelMask(channel_mask),
+                base_color: [r, g, b, a],
+                metallic,
+                roughness,
+                height,
+                strength,
+                ..Default::default()
+            },
+        )
+    }
+}
+
 // ============================================================================
 // Complete Selection & Topological Traversal Engine (C ABI for ditto3D)
 // ============================================================================
@@ -3387,6 +3436,7 @@ mod tests {
             assert_eq!(dm_skeleton_set_bbone(skel, b0, 4, 0.1, 0.0, 0.1, 0.0, 1.0, 1.0), 1);
             assert!(dm_skeleton_recalculate_roll(skel, 4, 0.0, 0.0, 0.0) >= 2);
             assert_eq!(dm_skeleton_compute_envelope_weights(skel, scene, id), 1);
+            assert_eq!(dm_skeleton_compute_heat_weights(skel, scene, id, 6), 1);
             assert_eq!(dm_skeleton_deform_bbones(skel, scene, id), 1);
             assert_eq!(dm_skeleton_evaluate_and_skin(skel, scene, id, 1), 1);
             dm_skeleton_destroy(skel);
@@ -3414,6 +3464,7 @@ mod tests {
             assert_eq!(dm_mat_stack_add_mask_curvature(ms, fl, 0.5, 0.6, 0, 0.2, 4.0, 1, 0, 1.0), 1);
             let pl = dm_mat_stack_add_paint_layer(ms);
             assert!(dm_mat_stack_paint_3d_dab_ex(ms, scene, id, pl, 0.0, 0.0, 0.0, 0x1F, 1.0, 0.2, 0.1, 1.0, 0.0, 0.2, 0.7, 0.8, 1.0, 0, 0, 0, 0.0, 0.0, 1) > 0);
+            assert!(dm_mat_stack_paint_3d_box_projection(ms, scene, id, pl, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.5, 0.5, 0.5, 0.1, 0x1F, 1.0, 0.4, 0.0, 1.0, 0.1, 0.3, 0.6, 1.0) > 0);
             assert_eq!(dm_mat_stack_evaluate_dirty(ms), 1);
             assert_eq!(dm_mat_stack_undo(ms), 1);
             assert!(dm_mat_stack_polygon_fill_3d(ms, scene, id, pl, 0, 2, 0, 0x1F, 0.2, 0.8, 0.4, 1.0, 0.1, 0.4, 0.5, 1.0) > 0);

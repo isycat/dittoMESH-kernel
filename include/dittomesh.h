@@ -622,6 +622,19 @@ uint32_t dm_mat_stack_paint_mask_3d_dab(
 int32_t dm_mat_stack_evaluate_dirty(DmMaterialStack* stack);
 const float* dm_mat_stack_channel_ptr(const DmMaterialStack* stack, uint32_t channel_id, uint32_t* out_width, uint32_t* out_height);
 
+int32_t dm_skeleton_compute_heat_weights(const DmSkeleton* skel, DmScene* scene, DmMeshId mesh_id, uint32_t diffusion_strength);
+uint32_t dm_mat_stack_paint_3d_box_projection(
+    DmMaterialStack* stack, const DmScene* scene, DmMeshId mesh_id, uint32_t layer_id,
+    float ox, float oy, float oz,
+    float rx, float ry, float rz,
+    float ux, float uy, float uz,
+    float fx, float fy, float fz,
+    float hx, float hy, float hz,
+    float min_ndotf,
+    uint32_t channel_mask,
+    float r, float g, float b, float a, float metallic, float roughness, float height, float strength
+);
+
 /* --- Complete Selection & Topological Traversal Engine --- */
 uint32_t dm_select_convert(DmScene* scene, DmMeshId mesh_id, uint32_t from_domain, uint32_t to_domain, uint32_t mode);
 uint32_t dm_select_region_boundary_loop(DmScene* scene, DmMeshId mesh_id);

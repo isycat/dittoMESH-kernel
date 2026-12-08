@@ -178,9 +178,10 @@ pub fn mesh_boolean(
     let split_a = split_mesh_against(&tris_a, &bbs_a, &tris_b, &bbs_b, gb_copy_bb);
     let split_b = split_mesh_against(&tris_b, &bbs_b, &tris_a, &bbs_a, total_bb_a);
 
-    // 2. Classify every sub-triangle centroid as inside or outside the opposing closed mesh via RayBvh
-    //    (with micro normal offset to cleanly resolve exact coplanar boundary faces!).
+    // 2. Classify every sub-triangle centroid via exact two-sided normal probing so flush/same-normal
+    //    AND opposite-normal coplanar boundary faces resolve cleanly with ZERO duplicate overlapping triangles!
     let mut kept: Vec<Tri3> = Vec::with_capacity(split_a.len() + split_b.len());
+    let probe_eps = 2e-4f32;
 
     for t in split_a {
         if t.area_sq() < 1e-14 {
@@ -188,17 +189,29 @@ pub fn mesh_boolean(
         }
         let c = t.centroid();
         let n = t.normal();
-        let probe = match op {
-            BooleanOp::Union => [c[0] + n[0] * 1e-4, c[1] + n[1] * 1e-4, c[2] + n[2] * 1e-4],
-            BooleanOp::Difference => [c[0] - n[0] * 1e-4, c[1] - n[1] * 1e-4, c[2] - n[2] * 1e-4],
-            BooleanOp::Intersect => [c[0] - n[0] * 1e-4, c[1] - n[1] * 1e-4, c[2] - n[2] * 1e-4],
-            BooleanOp::Slice => c,
-        };
-        let in_b = point_inside_mesh(geom_b, &bvh_b, probe, gb_copy_bb);
-        let keep = match op {
-            BooleanOp::Union | BooleanOp::Difference => !in_b,
-            BooleanOp::Intersect => in_b,
-            BooleanOp::Slice => true,
+        let p_pos = [c[0] + n[0] * probe_eps, c[1] + n[1] * probe_eps, c[2] + n[2] * probe_eps];
+        let p_neg = [c[0] - n[0] * probe_eps, c[1] - n[1] * probe_eps, c[2] - n[2] * probe_eps];
+        let in_pos = point_inside_mesh(geom_b, &bvh_b, p_pos, gb_copy_bb);
+        let in_neg = point_inside_mesh(geom_b, &bvh_b, p_neg, gb_copy_bb);
+        let keep = if in_pos == in_neg {
+            let in_b = in_pos;
+            match op {
+                BooleanOp::Union | BooleanOp::Difference => !in_b,
+                BooleanOp::Intersect => in_b,
+                BooleanOp::Slice => true,
+            }
+        } else if !in_pos && in_neg {
+            // Same-orientation coplanar boundary (tie-broken to A -> zero duplicate faces!).
+            match op {
+                BooleanOp::Union | BooleanOp::Intersect | BooleanOp::Slice => true,
+                BooleanOp::Difference => false,
+            }
+        } else {
+            // Opposite-orientation coplanar boundary (kissing flush face!).
+            match op {
+                BooleanOp::Union | BooleanOp::Intersect => false,
+                BooleanOp::Difference | BooleanOp::Slice => true,
+            }
         };
         if keep {
             kept.push(t);
@@ -211,34 +224,31 @@ pub fn mesh_boolean(
         }
         let c = t.centroid();
         let n = t.normal();
-        let probe = match op {
-            BooleanOp::Union => [c[0] + n[0] * 1e-4, c[1] + n[1] * 1e-4, c[2] + n[2] * 1e-4],
-            _ => [c[0] + n[0] * 1e-4, c[1] + n[1] * 1e-4, c[2] + n[2] * 1e-4],
-        };
-        let in_a = point_inside_mesh(geom_a, &bvh_a, probe, total_bb_a);
-        match op {
-            BooleanOp::Union => {
-                if !in_a {
-                    kept.push(t);
+        let p_pos = [c[0] + n[0] * probe_eps, c[1] + n[1] * probe_eps, c[2] + n[2] * probe_eps];
+        let p_neg = [c[0] - n[0] * probe_eps, c[1] - n[1] * probe_eps, c[2] - n[2] * probe_eps];
+        let in_pos = point_inside_mesh(geom_a, &bvh_a, p_pos, total_bb_a);
+        let in_neg = point_inside_mesh(geom_a, &bvh_a, p_neg, total_bb_a);
+        if in_pos == in_neg {
+            let in_a = in_pos;
+            match op {
+                BooleanOp::Union => {
+                    if !in_a { kept.push(t); }
                 }
-            }
-            BooleanOp::Difference => {
-                if in_a {
-                    kept.push(t.flipped());
+                BooleanOp::Difference => {
+                    if in_a { kept.push(t.flipped()); }
                 }
-            }
-            BooleanOp::Intersect => {
-                if in_a {
-                    kept.push(t);
+                BooleanOp::Intersect => {
+                    if in_a { kept.push(t); }
                 }
-            }
-            BooleanOp::Slice => {
-                if in_a {
-                    kept.push(t);
-                    kept.push(t.flipped());
+                BooleanOp::Slice => {
+                    if in_a {
+                        kept.push(t);
+                        kept.push(t.flipped());
+                    }
                 }
             }
         }
+        // Coplanar B triangles are already tie-broken cleanly by A above (zero duplicates!).
     }
 
     // 3. Spatial-hash weld seams into a clean watertight GeometryStore + HalfEdgeMesh!
@@ -269,6 +279,9 @@ pub fn mesh_boolean(
             ng.push_triangle(ia, ib, ic, fi as u32);
         }
     }
+    // 4. Heal any Boolean seam T-junctions: if a vertex lies strictly on an open boundary edge `(u, v)`,
+    //    split that triangle `(u, v, w)` into `(u, mid, w)` and `(mid, v, w)` for clean manifold topology!
+    heal_t_junctions(&mut ng);
     ng.recompute_normals_full();
     ng.recompute_aabb();
     let nt = HalfEdgeMesh::from_triangles(ng.vertex_count(), &ng.tri_indices);
@@ -284,6 +297,100 @@ pub fn mesh_boolean(
     pbvh_a.invalidate();
     dirty_a.mark_all_dirty(res.vert_count);
     res
+}
+
+/// Splits triangles along open boundary edges that contain another mesh vertex strictly inside `(a, b)`,
+/// healing Boolean intersection T-junctions into clean conformal manifold edges!
+fn heal_t_junctions(geom: &mut GeometryStore) {
+    let eps = 2e-4f32;
+    let eps2 = eps * eps;
+    for _pass in 0..4 {
+        let tc = geom.tri_count();
+        if tc == 0 { break; }
+        let mut edge_cnt: HashMap<(u32, u32), u32> = HashMap::with_capacity(tc * 2);
+        for t in 0..tc {
+            let tb = t * 3;
+            let vs = [geom.tri_indices[tb], geom.tri_indices[tb + 1], geom.tri_indices[tb + 2]];
+            for k in 0..3 {
+                let a = vs[k];
+                let b = vs[(k + 1) % 3];
+                *edge_cnt.entry(if a < b { (a, b) } else { (b, a) }).or_insert(0) += 1;
+            }
+        }
+        // Collect unique vertices belonging to open boundary edges (the only candidates for T-junctions!).
+        let mut bnd_verts: Vec<u32> = Vec::new();
+        for (&(a, b), &cnt) in &edge_cnt {
+            if cnt == 1 {
+                bnd_verts.push(a);
+                bnd_verts.push(b);
+            }
+        }
+        if bnd_verts.is_empty() {
+            break;
+        }
+        bnd_verts.sort_unstable();
+        bnd_verts.dedup();
+
+        let mut new_indices = Vec::with_capacity(geom.tri_indices.len());
+        let mut new_t2f = Vec::with_capacity(geom.tri_to_face.len());
+        let mut splits = 0usize;
+
+        for t in 0..tc {
+            let tb = t * 3;
+            let vs = [geom.tri_indices[tb], geom.tri_indices[tb + 1], geom.tri_indices[tb + 2]];
+            let fid = geom.tri_to_face.get(t).copied().unwrap_or(t as u32);
+            let mut split_done = false;
+            for k in 0..3 {
+                let a = vs[k];
+                let b = vs[(k + 1) % 3];
+                let c = vs[(k + 2) % 3];
+                let key = if a < b { (a, b) } else { (b, a) };
+                if edge_cnt.get(&key).copied().unwrap_or(0) != 1 {
+                    continue;
+                }
+                let pa = [geom.px[a as usize], geom.py[a as usize], geom.pz[a as usize]];
+                let pb = [geom.px[b as usize], geom.py[b as usize], geom.pz[b as usize]];
+                let ab = sub3(pb, pa);
+                let ab2 = dot3(ab, ab);
+                if ab2 < 1e-10 { continue; }
+                let mut best_v = u32::MAX;
+                let mut best_t = 0.5f32;
+                let mut best_d2 = eps2;
+                for &v in &bnd_verts {
+                    if v == a || v == b || v == c { continue; }
+                    let pv = [geom.px[v as usize], geom.py[v as usize], geom.pz[v as usize]];
+                    let ap = sub3(pv, pa);
+                    let u = dot3(ap, ab) / ab2;
+                    if u <= 1e-3 || u >= 1.0 - 1e-3 { continue; }
+                    let proj = [pa[0] + ab[0] * u, pa[1] + ab[1] * u, pa[2] + ab[2] * u];
+                    let d = sub3(pv, proj);
+                    let d2 = dot3(d, d);
+                    if d2 < best_d2 {
+                        best_d2 = d2;
+                        best_v = v;
+                        best_t = u;
+                    }
+                }
+                if best_v != u32::MAX && best_t > 0.0 {
+                    new_indices.extend_from_slice(&[a, best_v, c, best_v, b, c]);
+                    new_t2f.push(fid);
+                    new_t2f.push(fid);
+                    splits += 1;
+                    split_done = true;
+                    break;
+                }
+            }
+            if !split_done {
+                new_indices.extend_from_slice(&vs);
+                new_t2f.push(fid);
+            }
+        }
+        if splits == 0 {
+            break;
+        }
+        geom.tri_indices = new_indices;
+        geom.tri_to_face = new_t2f;
+    }
 }
 
 fn extract_tris(geom: &GeometryStore) -> Vec<Tri3> {
@@ -699,98 +806,262 @@ fn chain_segments_into_loops(segs: &[([f32; 3], [f32; 3])]) -> Vec<Vec<[f32; 3]>
     loops
 }
 
-/// 2D Ear-Clipping triangulation of a closed 3D planar loop projected onto `(u_ax, v_ax)`,
-/// guaranteed to handle both convex and concave cross-sections cleanly!
-fn triangulate_planar_loop(loop_pts: &[[f32; 3]], plane_normal: [f32; 3], flip_winding: bool) -> Vec<Tri3> {
-    if loop_pts.len() < 3 {
+/// 2D point-in-polygon ray-casting test in `f64` for classifying nested hole loops inside outer loops.
+fn point_in_polygon_2d(p: [f64; 2], poly: &[[f64; 2]]) -> bool {
+    let n = poly.len();
+    let mut inside = false;
+    let mut j = n - 1;
+    for i in 0..n {
+        let yi = poly[i][1];
+        let yj = poly[j][1];
+        if (yi > p[1]) != (yj > p[1]) {
+            let x_int = poly[i][0] + (p[1] - yi) * (poly[j][0] - poly[i][0]) / (yj - yi);
+            if p[0] < x_int {
+                inside = !inside;
+            }
+        }
+        j = i;
+    }
+    inside
+}
+
+#[inline]
+fn signed_area_2d(poly: &[[f64; 2]]) -> f64 {
+    let n = poly.len();
+    let mut a = 0.0f64;
+    for i in 0..n {
+        let j = (i + 1) % n;
+        a += poly[i][0] * poly[j][1] - poly[j][0] * poly[i][1];
+    }
+    0.5 * a
+}
+
+#[inline]
+fn point_in_tri_2d_f64(p: [f64; 2], a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> bool {
+    let s1 = (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]);
+    let s2 = (c[0] - b[0]) * (p[1] - b[1]) - (c[1] - b[1]) * (p[0] - b[0]);
+    let s3 = (a[0] - c[0]) * (p[1] - c[1]) - (a[1] - c[1]) * (p[0] - c[0]);
+    s1 >= -1e-10 && s2 >= -1e-10 && s3 >= -1e-10
+}
+
+/// **Eberly Outer-to-Hole Bridge + `f64` Ear-Clipping Triangulation** of arbitrary 3D planar cross-section loops
+/// (handles convex, concave, AND hollow ring/pipe/torus cross-sections with arbitrary nested holes cleanly!).
+fn triangulate_planar_loops_with_holes(loops: &[Vec<[f32; 3]>], plane_normal: [f32; 3], flip_winding: bool) -> Vec<Tri3> {
+    let valid_loops: Vec<&Vec<[f32; 3]>> = loops.iter().filter(|l| l.len() >= 3).collect();
+    if valid_loops.is_empty() {
         return Vec::new();
     }
     let pn = norm3(plane_normal);
     let ref_v = if pn[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
     let u_ax = norm3(cross3(pn, ref_v));
     let v_ax = cross3(pn, u_ax);
-    let o = loop_pts[0];
-    let pts2: Vec<[f32; 2]> = loop_pts
-        .iter()
-        .map(|&p| {
-            let d = sub3(p, o);
-            [dot3(d, u_ax), dot3(d, v_ax)]
-        })
-        .collect();
+    let origin = valid_loops[0][0];
 
-    // Ensure CCW ordering in 2D `(u_ax, v_ax)` space before ear-clipping.
-    let mut signed_area = 0.0f32;
-    for i in 0..pts2.len() {
-        let j = (i + 1) % pts2.len();
-        signed_area += pts2[i][0] * pts2[j][1] - pts2[j][0] * pts2[i][1];
-    }
-    let mut idx: Vec<usize> = (0..loop_pts.len()).collect();
-    if signed_area < 0.0 {
-        idx.reverse();
-    }
+    let proj = |p: [f32; 3]| -> [f64; 2] {
+        let d = sub3(p, origin);
+        [
+            (d[0] * u_ax[0] + d[1] * u_ax[1] + d[2] * u_ax[2]) as f64,
+            (d[0] * v_ax[0] + d[1] * v_ax[1] + d[2] * v_ax[2]) as f64,
+        ]
+    };
 
-    let mut out = Vec::with_capacity(loop_pts.len().saturating_sub(2));
-    let mut guard = idx.len() * idx.len() + 8;
-    while idx.len() > 3 && guard > 0 {
-        guard -= 1;
-        let m = idx.len();
-        let mut clipped = false;
-        for k in 0..m {
-            let i_prev = idx[(k + m - 1) % m];
-            let i_cur = idx[k];
-            let i_next = idx[(k + 1) % m];
-            let a = pts2[i_prev];
-            let b = pts2[i_cur];
-            let c = pts2[i_next];
-            let cross = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
-            if cross <= 1e-8 {
-                continue;
+    let nl = valid_loops.len();
+    let mut polys2: Vec<Vec<[f64; 2]>> = valid_loops.iter().map(|l| l.iter().map(|&p| proj(p)).collect()).collect();
+    let mut polys3: Vec<Vec<[f32; 3]>> = valid_loops.iter().map(|l| (*l).clone()).collect();
+    let abs_areas: Vec<f64> = polys2.iter().map(|p| signed_area_2d(p).abs()).collect();
+
+    // Determine containment hierarchy: even depth = outer CCW boundary, odd depth = CW hole inside smallest enclosing parent!
+    let mut depth = vec![0usize; nl];
+    let mut parent = vec![usize::MAX; nl];
+    for i in 0..nl {
+        let probe = polys2[i][0];
+        let mut best_parent = usize::MAX;
+        let mut best_area = f64::INFINITY;
+        for j in 0..nl {
+            if i == j || abs_areas[j] <= abs_areas[i] { continue; }
+            if point_in_polygon_2d(probe, &polys2[j]) {
+                depth[i] += 1;
+                if abs_areas[j] < best_area {
+                    best_area = abs_areas[j];
+                    best_parent = j;
+                }
             }
-            // Check no other polygon vertex lies strictly inside triangle `(a, b, c)`.
-            let mut has_inner = false;
-            for &oi in &idx {
-                if oi == i_prev || oi == i_cur || oi == i_next {
+        }
+        parent[i] = best_parent;
+    }
+
+    // Normalize windings: outer loops CCW (area > 0), hole loops CW (area < 0).
+    for i in 0..nl {
+        let area = signed_area_2d(&polys2[i]);
+        let want_ccw = (depth[i] & 1) == 0;
+        if (want_ccw && area < 0.0) || (!want_ccw && area > 0.0) {
+            polys2[i].reverse();
+            polys3[i].reverse();
+        }
+    }
+
+    let mut out = Vec::new();
+    for oi in 0..nl {
+        if (depth[oi] & 1) != 0 { continue; } // hole; will be bridged into its parent outer loop!
+        let mut ring2 = polys2[oi].clone();
+        let mut ring3 = polys3[oi].clone();
+
+        // Collect all direct child holes of `oi`, sorted by descending rightmost X (Eberly's algorithm!).
+        let mut holes: Vec<(usize, usize, f64)> = Vec::new();
+        for hi in 0..nl {
+            if (depth[hi] & 1) == 1 && parent[hi] == oi {
+                let (rm_idx, rm_x) = polys2[hi]
+                    .iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1[0].partial_cmp(&b.1[0]).unwrap_or(std::cmp::Ordering::Equal))
+                    .map(|(idx, p)| (idx, p[0]))
+                    .unwrap_or((0, f64::NEG_INFINITY));
+                holes.push((hi, rm_idx, rm_x));
+            }
+        }
+        holes.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
+
+        // Splice each hole into `ring2`/`ring3` via a valid mutually-visible Eberly bridge edge!
+        for (hi, rm_idx, _) in holes {
+            let m = polys2[hi][rm_idx];
+            let n = ring2.len();
+            // Cast +X horizontal ray from `m` to find closest intersection with outer ring edges.
+            let mut best_x = f64::INFINITY;
+            let mut best_edge = 0usize;
+            for k in 0..n {
+                let a = ring2[k];
+                let b = ring2[(k + 1) % n];
+                if (a[1] <= m[1] && b[1] > m[1]) || (b[1] <= m[1] && a[1] > m[1]) {
+                    let t = (m[1] - a[1]) / (b[1] - a[1]);
+                    let ix = a[0] + t * (b[0] - a[0]);
+                    if ix >= m[0] - 1e-10 && ix < best_x {
+                        best_x = ix;
+                        best_edge = k;
+                    }
+                }
+            }
+            let bridge_idx = if best_x.is_finite() {
+                let ea = best_edge;
+                let eb = (best_edge + 1) % n;
+                let mut cand = if ring2[ea][0] >= ring2[eb][0] { ea } else { eb };
+                let p_int = [best_x, m[1]];
+                let p_cand = ring2[cand];
+                // Check if any reflex vertex of outer ring lies strictly inside triangle `(m, p_int, p_cand)`.
+                let mut best_cos = -2.0f64;
+                for k in 0..n {
+                    if k == cand { continue; }
+                    let pk = ring2[k];
+                    if pk[0] >= m[0] - 1e-10 && point_in_tri_2d_f64(pk, m, p_int, p_cand) {
+                        let dx = pk[0] - m[0];
+                        let dy = pk[1] - m[1];
+                        let len = (dx * dx + dy * dy).sqrt().max(1e-12);
+                        let cs = dx / len;
+                        if cs > best_cos {
+                            best_cos = cs;
+                            cand = k;
+                        }
+                    }
+                }
+                cand
+            } else {
+                // Fallback: closest outer vertex to `m`.
+                (0..n)
+                    .min_by(|&a, &b| {
+                        let da = (ring2[a][0] - m[0]).powi(2) + (ring2[a][1] - m[1]).powi(2);
+                        let db = (ring2[b][0] - m[0]).powi(2) + (ring2[b][1] - m[1]).powi(2);
+                        da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+                    })
+                    .unwrap_or(0)
+            };
+
+            // Splice hole `hi` (starting at `rm_idx`) into outer ring at `bridge_idx`!
+            let hlen = polys2[hi].len();
+            let mut new2 = Vec::with_capacity(n + hlen + 2);
+            let mut new3 = Vec::with_capacity(n + hlen + 2);
+            new2.extend_from_slice(&ring2[..=bridge_idx]);
+            new3.extend_from_slice(&ring3[..=bridge_idx]);
+            for step in 0..=hlen {
+                let hk = (rm_idx + step) % hlen;
+                new2.push(polys2[hi][hk]);
+                new3.push(polys3[hi][hk]);
+            }
+            new2.push(ring2[bridge_idx]);
+            new3.push(ring3[bridge_idx]);
+            new2.extend_from_slice(&ring2[(bridge_idx + 1)..]);
+            new3.extend_from_slice(&ring3[(bridge_idx + 1)..]);
+            ring2 = new2;
+            ring3 = new3;
+        }
+
+        // Ear-clip the merged simple CCW polygon in `f64`!
+        let mut idx: Vec<usize> = (0..ring2.len()).collect();
+        let mut guard = idx.len() * idx.len() + 16;
+        while idx.len() > 3 && guard > 0 {
+            guard -= 1;
+            let m = idx.len();
+            let mut clipped = false;
+            for k in 0..m {
+                let i_prev = idx[(k + m - 1) % m];
+                let i_cur = idx[k];
+                let i_next = idx[(k + 1) % m];
+                let a = ring2[i_prev];
+                let b = ring2[i_cur];
+                let c = ring2[i_next];
+                let cross = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+                if cross <= 1e-11 {
                     continue;
                 }
-                if point_in_tri_2d(pts2[oi], a, b, c) {
-                    has_inner = true;
+                let mut has_inner = false;
+                for &oi_v in &idx {
+                    if oi_v == i_prev || oi_v == i_cur || oi_v == i_next { continue; }
+                    let p = ring2[oi_v];
+                    // Ignore duplicate bridge endpoints sitting exactly on `(a, b, c)`.
+                    let eq = |u: [f64; 2], v: [f64; 2]| (u[0] - v[0]).abs() < 1e-9 && (u[1] - v[1]).abs() < 1e-9;
+                    if eq(p, a) || eq(p, b) || eq(p, c) { continue; }
+                    if point_in_tri_2d_f64(p, a, b, c) {
+                        has_inner = true;
+                        break;
+                    }
+                }
+                if !has_inner {
+                    let t = Tri3 { a: ring3[i_prev], b: ring3[i_cur], c: ring3[i_next] };
+                    if t.area_sq() > 1e-14 {
+                        out.push(if flip_winding { t.flipped() } else { t });
+                    }
+                    idx.remove(k);
+                    clipped = true;
                     break;
                 }
             }
-            if !has_inner {
-                let t = Tri3 { a: loop_pts[i_prev], b: loop_pts[i_cur], c: loop_pts[i_next] };
-                out.push(if flip_winding { t.flipped() } else { t });
-                idx.remove(k);
-                clipped = true;
-                break;
-            }
-        }
-        if !clipped {
-            // Degenerate/collinear fallback: fan remaining vertices safely.
-            for k in 1..(idx.len() - 1) {
-                let t = Tri3 { a: loop_pts[idx[0]], b: loop_pts[idx[k]], c: loop_pts[idx[k + 1]] };
-                if t.area_sq() > 1e-14 {
-                    out.push(if flip_winding { t.flipped() } else { t });
+            if !clipped {
+                // Remove collinear/degenerate zero-area bridge vertices first, else fan safely.
+                if let Some(k) = (0..m).find(|&k| {
+                    let a = ring2[idx[(k + m - 1) % m]];
+                    let b = ring2[idx[k]];
+                    let c = ring2[idx[(k + 1) % m]];
+                    ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])).abs() <= 1e-9
+                }) {
+                    idx.remove(k);
+                } else {
+                    for k in 1..(idx.len() - 1) {
+                        let t = Tri3 { a: ring3[idx[0]], b: ring3[idx[k]], c: ring3[idx[k + 1]] };
+                        if t.area_sq() > 1e-14 {
+                            out.push(if flip_winding { t.flipped() } else { t });
+                        }
+                    }
+                    idx.clear();
+                    break;
                 }
             }
-            return out;
         }
-    }
-    if idx.len() == 3 {
-        let t = Tri3 { a: loop_pts[idx[0]], b: loop_pts[idx[1]], c: loop_pts[idx[2]] };
-        if t.area_sq() > 1e-14 {
-            out.push(if flip_winding { t.flipped() } else { t });
+        if idx.len() == 3 {
+            let t = Tri3 { a: ring3[idx[0]], b: ring3[idx[1]], c: ring3[idx[2]] };
+            if t.area_sq() > 1e-14 {
+                out.push(if flip_winding { t.flipped() } else { t });
+            }
         }
     }
     out
-}
-
-#[inline]
-fn point_in_tri_2d(p: [f32; 2], a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> bool {
-    let s1 = (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]);
-    let s2 = (c[0] - b[0]) * (p[1] - b[1]) - (c[1] - b[1]) * (p[0] - b[0]);
-    let s3 = (a[0] - c[0]) * (p[1] - c[1]) - (a[1] - c[1]) * (p[0] - c[0]);
-    s1 >= -1e-6 && s2 >= -1e-6 && s3 >= -1e-6
 }
 
 /// First-class **Planar Split**: splits `mesh` cleanly along `(plane_origin, plane_normal)` into
@@ -883,22 +1154,20 @@ pub fn planar_split(mesh: &Mesh, plane_origin: [f32; 3], plane_normal: [f32; 3],
 
     if cap_holes && !cap_segs.is_empty() {
         let loops = chain_segments_into_loops(&cap_segs);
-        for lp in &loops {
-            // Positive half cap faces `-pn` (flip_winding = true); Negative half cap faces `+pn` (flip_winding = false)!
-            for ct in triangulate_planar_loop(lp, pn, true) {
-                pos_tris.push([
-                    AttrVert { p: ct.a, uv: [0.0, 0.0], col: [1.0; 4] },
-                    AttrVert { p: ct.b, uv: [0.0, 0.0], col: [1.0; 4] },
-                    AttrVert { p: ct.c, uv: [0.0, 0.0], col: [1.0; 4] },
-                ]);
-            }
-            for ct in triangulate_planar_loop(lp, pn, false) {
-                neg_tris.push([
-                    AttrVert { p: ct.a, uv: [0.0, 0.0], col: [1.0; 4] },
-                    AttrVert { p: ct.b, uv: [0.0, 0.0], col: [1.0; 4] },
-                    AttrVert { p: ct.c, uv: [0.0, 0.0], col: [1.0; 4] },
-                ]);
-            }
+        // Positive half cap faces `-pn` (flip_winding = true); Negative half cap faces `+pn` (flip_winding = false)!
+        for ct in triangulate_planar_loops_with_holes(&loops, pn, true) {
+            pos_tris.push([
+                AttrVert { p: ct.a, uv: [0.0, 0.0], col: [1.0; 4] },
+                AttrVert { p: ct.b, uv: [0.0, 0.0], col: [1.0; 4] },
+                AttrVert { p: ct.c, uv: [0.0, 0.0], col: [1.0; 4] },
+            ]);
+        }
+        for ct in triangulate_planar_loops_with_holes(&loops, pn, false) {
+            neg_tris.push([
+                AttrVert { p: ct.a, uv: [0.0, 0.0], col: [1.0; 4] },
+                AttrVert { p: ct.b, uv: [0.0, 0.0], col: [1.0; 4] },
+                AttrVert { p: ct.c, uv: [0.0, 0.0], col: [1.0; 4] },
+            ]);
         }
     }
 
