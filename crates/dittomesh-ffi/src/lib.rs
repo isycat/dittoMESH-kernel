@@ -2422,6 +2422,17 @@ pub unsafe extern "C" fn dm_mat_graph_add_height_to_normal(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mat_graph_set_custom_output(
+    graph: *mut DmMaterialGraph, name: *const std::ffi::c_char, node_id: u32,
+) -> i32 {
+    if graph.is_null() || name.is_null() { return 0; }
+    let Ok(cname) = (unsafe { std::ffi::CStr::from_ptr(name) }).to_str() else { return 0; };
+    let g = unsafe { &mut (*graph).inner };
+    g.out_custom.insert(cname.to_string(), node_id as usize);
+    1
+}
+
+#[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn dm_mat_graph_set_outputs(
     graph: *mut DmMaterialGraph,
@@ -2764,6 +2775,314 @@ pub unsafe extern "C" fn dm_mat_stack_undo(stack: *mut DmMaterialStack) -> i32 {
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mat_stack_redo(stack: *mut DmMaterialStack) -> i32 {
+    if stack.is_null() { return 0; }
+    if unsafe { (*stack).inner.redo() } { 1 } else { 0 }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mat_stack_set_color_format(
+    stack: *mut DmMaterialStack, color_depth: u32, color_space: u32, hdr_unclamped: u32,
+) -> i32 {
+    if stack.is_null() { return 0; }
+    let st = unsafe { &mut (*stack).inner };
+    st.color_depth = dittomesh_core::ColorDepth::from_u32(color_depth);
+    st.color_space = dittomesh_core::ColorSpace::from_u32(color_space);
+    st.hdr_unclamped = hdr_unclamped != 0;
+    st.invalidate_layer_caches();
+    1
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn dm_mat_stack_register_custom_channel(
+    stack: *mut DmMaterialStack, name: *const std::ffi::c_char,
+    r: f32, g: f32, b: f32, a: f32,
+    color_depth: u32, color_space: u32, hdr_unclamped: u32,
+) -> i32 {
+    if stack.is_null() || name.is_null() { return 0; }
+    let Ok(cname) = (unsafe { std::ffi::CStr::from_ptr(name) }).to_str() else { return 0; };
+    let st = unsafe { &mut (*stack).inner };
+    st.register_custom_channel(
+        cname,
+        [r, g, b, a],
+        dittomesh_core::ColorDepth::from_u32(color_depth),
+        dittomesh_core::ColorSpace::from_u32(color_space),
+        hdr_unclamped != 0,
+    );
+    1
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn dm_mat_stack_set_fill_custom_channel(
+    stack: *mut DmMaterialStack, layer_id: u32, name: *const std::ffi::c_char,
+    r: f32, g: f32, b: f32, a: f32,
+) -> i32 {
+    if stack.is_null() || name.is_null() { return 0; }
+    let Ok(cname) = (unsafe { std::ffi::CStr::from_ptr(name) }).to_str() else { return 0; };
+    if unsafe { (*stack).inner.set_fill_custom_channel(layer_id, cname, [r, g, b, a]) } { 1 } else { 0 }
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn dm_mat_stack_paint_custom_3d_dab(
+    stack: *mut DmMaterialStack, scene: *const DmScene, mesh_id: u64, layer_id: u32,
+    name: *const std::ffi::c_char,
+    cx: f32, cy: f32, cz: f32, r: f32, g: f32, b: f32, a: f32,
+    radius: f32, strength: f32, falloff: u32, symmetry: u32,
+) -> u32 {
+    if stack.is_null() || scene.is_null() || name.is_null() { return 0; }
+    let Ok(cname) = (unsafe { std::ffi::CStr::from_ptr(name) }).to_str() else { return 0; };
+    let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return 0; };
+    let st = unsafe { &mut (*stack).inner };
+    st.paint_custom_3d_dab(
+        mesh, layer_id, cname, [cx, cy, cz], [r, g, b, a], radius, strength,
+        falloff_from_u32(falloff), SymmetryFlags(symmetry),
+    )
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mat_stack_custom_channel_ptr(
+    stack: *const DmMaterialStack, name: *const std::ffi::c_char,
+    out_width: *mut u32, out_height: *mut u32,
+) -> *const f32 {
+    if stack.is_null() || name.is_null() { return std::ptr::null(); }
+    let Ok(cname) = (unsafe { std::ffi::CStr::from_ptr(name) }).to_str() else { return std::ptr::null(); };
+    let st = unsafe { &(*stack).inner };
+    let Some(tex) = st.composite.custom.get(cname) else { return std::ptr::null(); };
+    if !out_width.is_null() { unsafe { *out_width = tex.width; } }
+    if !out_height.is_null() { unsafe { *out_height = tex.height; } }
+    tex.data.as_ptr() as *const f32
+}
+
+fn resolve_stack_tex<'a>(
+    st: &'a dittomesh_core::MaterialLayerStack,
+    channel_id: u32,
+    custom_name: *const std::ffi::c_char,
+) -> Option<&'a dittomesh_core::Tex2D> {
+    if !custom_name.is_null() {
+        let cname = (unsafe { std::ffi::CStr::from_ptr(custom_name) }).to_str().ok()?;
+        return st.composite.custom.get(cname);
+    }
+    match channel_id {
+        0 => Some(&st.composite.base_color),
+        1 => Some(&st.composite.metallic),
+        2 => Some(&st.composite.roughness),
+        3 => Some(&st.composite.height),
+        4 => Some(&st.composite.normal),
+        5 => Some(&st.composite.ao),
+        6 => Some(&st.composite.emissive),
+        _ => None,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mat_stack_pack_channel_u16(
+    stack: *const DmMaterialStack, channel_id: u32, custom_name_or_null: *const std::ffi::c_char,
+    srgb: u32, out_u16: *mut u16, out_cap: u32,
+) -> u32 {
+    if stack.is_null() || out_u16.is_null() { return 0; }
+    let st = unsafe { &(*stack).inner };
+    let Some(tex) = resolve_stack_tex(st, channel_id, custom_name_or_null) else { return 0; };
+    let packed = tex.pack_rgba16_unorm(srgb != 0);
+    let n = packed.len().min(out_cap as usize);
+    unsafe { std::ptr::copy_nonoverlapping(packed.as_ptr(), out_u16, n); }
+    n as u32
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mat_stack_pack_channel_f16(
+    stack: *const DmMaterialStack, channel_id: u32, custom_name_or_null: *const std::ffi::c_char,
+    out_u16: *mut u16, out_cap: u32,
+) -> u32 {
+    if stack.is_null() || out_u16.is_null() { return 0; }
+    let st = unsafe { &(*stack).inner };
+    let Some(tex) = resolve_stack_tex(st, channel_id, custom_name_or_null) else { return 0; };
+    let packed = tex.pack_rgba16f();
+    let n = packed.len().min(out_cap as usize);
+    unsafe { std::ptr::copy_nonoverlapping(packed.as_ptr(), out_u16, n); }
+    n as u32
+}
+
+// ============================================================================
+// First-Class Boolean Split, Planar Cuts/Splits & Infinite-Line / Ray Ops
+// ============================================================================
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DmLineHit {
+    pub t: f32,
+    pub pos_x: f32,
+    pub pos_y: f32,
+    pub pos_z: f32,
+    pub nx: f32,
+    pub ny: f32,
+    pub nz: f32,
+    pub tri_index: u32,
+    pub entering: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DmLineClosest {
+    pub hit: u32,
+    pub distance: f32,
+    pub line_t: f32,
+    pub line_x: f32,
+    pub line_y: f32,
+    pub line_z: f32,
+    pub mesh_x: f32,
+    pub mesh_y: f32,
+    pub mesh_z: f32,
+    pub tri_index: u32,
+    pub nearest_vertex: u32,
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_boolean_split(
+    scene: *mut DmScene, mesh_a: u64, mesh_b: u64,
+    out_outer_id: *mut u64, out_inner_id: *mut u64,
+) -> i32 {
+    if scene.is_null() || out_outer_id.is_null() || out_inner_id.is_null() { return 0; }
+    let sc = unsafe { &mut (*scene).inner };
+    let (Some(a), Some(b)) = (sc.get(mesh_a), sc.get(mesh_b)) else { return 0; };
+    let (outer, inner) = a.boolean_split_by(b);
+    let oid = sc.add_mesh(outer);
+    let iid = sc.add_mesh(inner);
+    unsafe { *out_outer_id = oid; *out_inner_id = iid; }
+    1
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn dm_planar_cut(
+    scene: *mut DmScene, mesh_id: u64,
+    ox: f32, oy: f32, oz: f32, nx: f32, ny: f32, nz: f32,
+    keep_positive: u32, cap_holes: u32,
+) -> EditResult {
+    if scene.is_null() { return EditResult::default(); }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return EditResult::default(); };
+    mesh.planar_cut([ox, oy, oz], [nx, ny, nz], keep_positive != 0, cap_holes != 0)
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn dm_planar_split(
+    scene: *mut DmScene, mesh_id: u64,
+    ox: f32, oy: f32, oz: f32, nx: f32, ny: f32, nz: f32, cap_holes: u32,
+    out_pos_id: *mut u64, out_neg_id: *mut u64,
+) -> i32 {
+    if scene.is_null() || out_pos_id.is_null() || out_neg_id.is_null() { return 0; }
+    let sc = unsafe { &mut (*scene).inner };
+    let Some(mesh) = sc.get(mesh_id) else { return 0; };
+    let (pm, nm) = mesh.planar_split([ox, oy, oz], [nx, ny, nz], cap_holes != 0);
+    let pid = sc.add_mesh(pm);
+    let nid = sc.add_mesh(nm);
+    unsafe { *out_pos_id = pid; *out_neg_id = nid; }
+    1
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn dm_line_planar_split(
+    scene: *mut DmScene, mesh_id: u64,
+    ox: f32, oy: f32, oz: f32, dx: f32, dy: f32, dz: f32,
+    vx: f32, vy: f32, vz: f32, cap_holes: u32,
+    out_pos_id: *mut u64, out_neg_id: *mut u64,
+) -> i32 {
+    if scene.is_null() || out_pos_id.is_null() || out_neg_id.is_null() { return 0; }
+    let sc = unsafe { &mut (*scene).inner };
+    let Some(mesh) = sc.get(mesh_id) else { return 0; };
+    let line = dittomesh_core::InfiniteLine::new([ox, oy, oz], [dx, dy, dz]);
+    let (pm, nm) = mesh.line_planar_split(line, [vx, vy, vz], cap_holes != 0);
+    let pid = sc.add_mesh(pm);
+    let nid = sc.add_mesh(nm);
+    unsafe { *out_pos_id = pid; *out_neg_id = nid; }
+    1
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn dm_line_drill_hole(
+    scene: *mut DmScene, mesh_id: u64,
+    ox: f32, oy: f32, oz: f32, dx: f32, dy: f32, dz: f32, radius: f32, segments: u32,
+) -> EditResult {
+    if scene.is_null() { return EditResult::default(); }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return EditResult::default(); };
+    let line = dittomesh_core::InfiniteLine::new([ox, oy, oz], [dx, dy, dz]);
+    mesh.line_drill_hole(line, radius, segments)
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn dm_mesh_raycast_all_hits(
+    scene: *mut DmScene, mesh_id: u64,
+    ox: f32, oy: f32, oz: f32, dx: f32, dy: f32, dz: f32, t_max: f32,
+    out_hits: *mut DmLineHit, max_hits: u32,
+) -> u32 {
+    if scene.is_null() || out_hits.is_null() || max_hits == 0 { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    let hits = mesh.raycast_all_hits([ox, oy, oz], [dx, dy, dz], t_max);
+    let n = hits.len().min(max_hits as usize);
+    for (i, h) in hits.iter().take(n).enumerate() {
+        unsafe {
+            *out_hits.add(i) = DmLineHit {
+                t: h.t, pos_x: h.position[0], pos_y: h.position[1], pos_z: h.position[2],
+                nx: h.normal[0], ny: h.normal[1], nz: h.normal[2],
+                tri_index: h.tri_index, entering: h.entering as u32,
+            };
+        }
+    }
+    n as u32
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn dm_mesh_infinite_line_intersect(
+    scene: *mut DmScene, mesh_id: u64,
+    ox: f32, oy: f32, oz: f32, dx: f32, dy: f32, dz: f32,
+    out_hits: *mut DmLineHit, max_hits: u32,
+) -> u32 {
+    if scene.is_null() || out_hits.is_null() || max_hits == 0 { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    let line = dittomesh_core::InfiniteLine::new([ox, oy, oz], [dx, dy, dz]);
+    let hits = mesh.infinite_line_intersect(line);
+    let n = hits.len().min(max_hits as usize);
+    for (i, h) in hits.iter().take(n).enumerate() {
+        unsafe {
+            *out_hits.add(i) = DmLineHit {
+                t: h.t, pos_x: h.position[0], pos_y: h.position[1], pos_z: h.position[2],
+                nx: h.normal[0], ny: h.normal[1], nz: h.normal[2],
+                tri_index: h.tri_index, entering: h.entering as u32,
+            };
+        }
+    }
+    n as u32
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn dm_mesh_closest_point_to_line(
+    scene: *const DmScene, mesh_id: u64,
+    ox: f32, oy: f32, oz: f32, dx: f32, dy: f32, dz: f32,
+) -> DmLineClosest {
+    if scene.is_null() { return DmLineClosest::default(); }
+    let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return DmLineClosest::default(); };
+    let line = dittomesh_core::InfiniteLine::new([ox, oy, oz], [dx, dy, dz]);
+    let Some(r) = mesh.closest_point_to_line(line) else { return DmLineClosest::default(); };
+    DmLineClosest {
+        hit: 1,
+        distance: r.distance,
+        line_t: r.line_t,
+        line_x: r.point_on_line[0], line_y: r.point_on_line[1], line_z: r.point_on_line[2],
+        mesh_x: r.point_on_mesh[0], mesh_y: r.point_on_mesh[1], mesh_z: r.point_on_mesh[2],
+        tri_index: r.tri_index,
+        nearest_vertex: r.nearest_vertex,
+    }
+}
+
+#[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn dm_mat_stack_paint_mask_3d_dab(
     stack: *mut DmMaterialStack, scene: *const DmScene, mesh_id: u64, layer_id: u32,
@@ -2802,6 +3121,201 @@ pub unsafe extern "C" fn dm_mat_stack_channel_ptr(
     if !out_width.is_null() { unsafe { *out_width = tex.width; } }
     if !out_height.is_null() { unsafe { *out_height = tex.height; } }
     tex.data.as_ptr() as *const f32
+}
+
+// ============================================================================
+// Complete Selection & Topological Traversal Engine (C ABI for ditto3D)
+// ============================================================================
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_select_convert(
+    scene: *mut DmScene, mesh_id: u64, from_domain: u32, to_domain: u32, mode: u32,
+) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.convert_selection(
+        dittomesh_core::SelectionDomain::from_u32(from_domain),
+        dittomesh_core::SelectionDomain::from_u32(to_domain),
+        dittomesh_core::SelectConvertMode::from_u32(mode),
+    )
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_select_region_boundary_loop(scene: *mut DmScene, mesh_id: u64) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.select_region_boundary_loop()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_select_loop_inner_region(scene: *mut DmScene, mesh_id: u64, pick_smaller: u32) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.select_loop_inner_region(pick_smaller != 0)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_select_edge_chain(
+    scene: *mut DmScene, mesh_id: u64, start_edge: u32,
+    max_turn_angle_rad: f32, stop_at_junctions: u32, stop_at_seams: u32, stop_at_sharp: u32,
+) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.select_edge_chain(start_edge, max_turn_angle_rad, stop_at_junctions != 0, stop_at_seams != 0, stop_at_sharp != 0).len() as u32
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_select_edge_loop(
+    scene: *mut DmScene, mesh_id: u64, start_edge: u32, stop_at_seams: u32, stop_at_sharp: u32,
+) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.select_edge_loop(start_edge, stop_at_seams != 0, stop_at_sharp != 0).len() as u32
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_select_edge_ring_nth(
+    scene: *mut DmScene, mesh_id: u64, start_edge: u32, step_nth: u32, offset: u32,
+) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.select_edge_ring_nth(start_edge, step_nth, offset).len() as u32
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_select_face_loop(
+    scene: *mut DmScene, mesh_id: u64, start_face: u32, guide_edge: u32,
+) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.select_face_loop(start_face, guide_edge).len() as u32
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_select_linked_flat_faces(
+    scene: *mut DmScene, mesh_id: u64, seed_face: u32, max_angle_rad: f32, coplanar_only: u32,
+) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.select_linked_flat_faces(seed_face, max_angle_rad, coplanar_only != 0)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_select_linked_delimited(
+    scene: *mut DmScene, mesh_id: u64, domain: u32, seed: u32, delimit_flags: u32, normal_angle_rad: f32,
+) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.select_linked_delimited(
+        dittomesh_core::SelectionDomain::from_u32(domain),
+        seed,
+        dittomesh_core::LinkedDelimitFlags(delimit_flags),
+        normal_angle_rad,
+    )
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_select_shortest_path_edge(
+    scene: *mut DmScene, mesh_id: u64, start_edge: u32, end_edge: u32, topology_distance: u32,
+) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.select_shortest_path_edge(start_edge, end_edge, topology_distance != 0).len() as u32
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_select_shortest_path_face(
+    scene: *mut DmScene, mesh_id: u64, start_face: u32, end_face: u32, fill_region: u32,
+) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.select_shortest_path_face(start_face, end_face, fill_region != 0).len() as u32
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_select_more(scene: *mut DmScene, mesh_id: u64, domain: u32, face_step: u32) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.select_more(dittomesh_core::SelectionDomain::from_u32(domain), face_step != 0)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_select_less(scene: *mut DmScene, mesh_id: u64, domain: u32, face_step: u32) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.select_less(dittomesh_core::SelectionDomain::from_u32(domain), face_step != 0)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_select_checker_deselect(
+    scene: *mut DmScene, mesh_id: u64, domain: u32, keep_nth: u32, skip: u32, offset: u32,
+) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.select_checker_deselect(dittomesh_core::SelectionDomain::from_u32(domain), keep_nth, skip, offset)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_select_all(scene: *mut DmScene, mesh_id: u64, domain: u32, select: u32) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.select_all(dittomesh_core::SelectionDomain::from_u32(domain), select != 0)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_select_invert(scene: *mut DmScene, mesh_id: u64, domain: u32) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.select_invert(dittomesh_core::SelectionDomain::from_u32(domain))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_select_random(scene: *mut DmScene, mesh_id: u64, domain: u32, ratio: f32, seed: u32) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.select_random(dittomesh_core::SelectionDomain::from_u32(domain), ratio, seed)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_select_mirror(scene: *mut DmScene, mesh_id: u64, domain: u32, axis: u32, extend: u32) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.select_mirror(dittomesh_core::SelectionDomain::from_u32(domain), axis, extend != 0)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_select_similar(
+    scene: *mut DmScene, mesh_id: u64, domain: u32, kind: u32, compare: u32, threshold: f32,
+) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.select_similar(
+        dittomesh_core::SelectionDomain::from_u32(domain),
+        dittomesh_core::SelectSimilarKind::from_u32(kind),
+        dittomesh_core::CompareOp::from_u32(compare),
+        threshold,
+    )
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_select_by_trait(scene: *mut DmScene, mesh_id: u64, kind: u32, param: f32) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.select_by_trait(dittomesh_core::SelectTraitKind::from_u32(kind), param)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mesh_get_selected_indices(
+    scene: *const DmScene, mesh_id: u64, domain: u32, out_indices: *mut u32, max_count: u32,
+) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return 0; };
+    let indices = mesh.selected_indices(dittomesh_core::SelectionDomain::from_u32(domain));
+    let n = indices.len().min(max_count as usize);
+    if !out_indices.is_null() && n > 0 {
+        unsafe { std::ptr::copy_nonoverlapping(indices.as_ptr(), out_indices, n); }
+    }
+    indices.len() as u32
 }
 
 #[cfg(test)]
@@ -2903,11 +3417,42 @@ mod tests {
             assert_eq!(dm_mat_stack_evaluate_dirty(ms), 1);
             assert_eq!(dm_mat_stack_undo(ms), 1);
             assert!(dm_mat_stack_polygon_fill_3d(ms, scene, id, pl, 0, 2, 0, 0x1F, 0.2, 0.8, 0.4, 1.0, 0.1, 0.4, 0.5, 1.0) > 0);
+            // Verify Custom Channels + 16-bit UNORM / 16-bit Half-Float packing over C ABI!
+            let cname = std::ffi::CString::new("subsurface").unwrap();
+            assert_eq!(dm_mat_stack_set_color_format(ms, 4, 2, 1), 1);
+            assert_eq!(dm_mat_stack_register_custom_channel(ms, cname.as_ptr(), 0.1, 0.2, 0.3, 1.0, 3, 2, 1), 1);
+            assert!(dm_mat_stack_paint_custom_3d_dab(ms, scene, id, pl, cname.as_ptr(), 0.0, 0.0, 0.0, 3.0, -0.5, 5.0, 1.0, 0.8, 1.0, 0, 0) > 0);
             assert_eq!(dm_mat_stack_evaluate_dirty(ms), 1);
             let (mut mw, mut mh) = (0u32, 0u32);
             let ptr = dm_mat_stack_channel_ptr(ms, 0, &mut mw, &mut mh);
             assert!(!ptr.is_null() && mw == 32 && mh == 32);
+            let cptr = dm_mat_stack_custom_channel_ptr(ms, cname.as_ptr(), &mut mw, &mut mh);
+            assert!(!cptr.is_null() && mw == 32 && mh == 32);
+            let mut u16_buf = vec![0u16; 32 * 32 * 4];
+            assert_eq!(dm_mat_stack_pack_channel_u16(ms, 0, std::ptr::null(), 0, u16_buf.as_mut_ptr(), u16_buf.len() as u32), 32 * 32 * 4);
+            assert_eq!(dm_mat_stack_pack_channel_f16(ms, 0, cname.as_ptr(), u16_buf.as_mut_ptr(), u16_buf.len() as u32), 32 * 32 * 4);
             dm_mat_stack_destroy(ms);
+
+            // Verify First-Class Planar Split, Infinite-Line Intersect & Closest-Point-to-Line over C ABI!
+            let sph = dm_mesh_create_icosphere(scene, 1.0, 2);
+            let (mut pid, mut nid) = (0u64, 0u64);
+            assert_eq!(dm_planar_split(scene, sph, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1, &mut pid, &mut nid), 1);
+            assert!(pid != 0 && nid != 0);
+            let mut line_hits = [DmLineHit::default(); 8];
+            let nh = dm_mesh_infinite_line_intersect(scene, sph, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, line_hits.as_mut_ptr(), 8);
+            assert_eq!(nh, 2);
+            let cl = dm_mesh_closest_point_to_line(scene, sph, 2.5, 0.0, 0.0, 0.0, 1.0, 0.0);
+            assert_eq!(cl.hit, 1);
+            assert!((cl.distance - 1.5).abs() < 0.05);
+
+            // Verify Selection & Traversal Engine (BoundaryRim, Mode Switch, Linked Flat, Similar, Chain) over C ABI!
+            let rim_cnt = dm_select_by_trait(scene, id, 1, 0.0);
+            assert_eq!(rim_cnt, 32 * 4, "32x32 grid must have 128 boundary rim edges!");
+            let mut sel_buf = vec![0u32; 256];
+            assert_eq!(dm_mesh_get_selected_indices(scene, id, 1, sel_buf.as_mut_ptr(), 256), 128);
+            assert_eq!(dm_select_convert(scene, id, 1, 0, 1), 128);
+            assert!(dm_select_linked_flat_faces(scene, sph, 0, 0.5, 0) >= 1);
+            assert!(dm_select_similar(scene, sph, 2, 21, 0, 0.1) >= 1);
 
             dm_scene_destroy(scene);
         }

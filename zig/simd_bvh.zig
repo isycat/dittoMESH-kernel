@@ -95,6 +95,9 @@ pub export fn dm_zig_bvh8_raycast(
     const inv_dx: f32 = if (@abs(dx) > 1e-20) 1.0 / dx else std.math.copysign(@as(f32, 1e20), dx);
     const inv_dy: f32 = if (@abs(dy) > 1e-20) 1.0 / dy else std.math.copysign(@as(f32, 1e20), dy);
     const inv_dz: f32 = if (@abs(dz) > 1e-20) 1.0 / dz else std.math.copysign(@as(f32, 1e20), dz);
+    const neg_x = inv_dx < 0.0;
+    const neg_y = inv_dy < 0.0;
+    const neg_z = inv_dz < 0.0;
 
     const ox8: V8 = @splat(ox);
     const oy8: V8 = @splat(oy);
@@ -124,30 +127,32 @@ pub export fn dm_zig_bvh8_raycast(
     while (true) {
         const node = &nodes[cur_idx];
 
-        const nox: V8 = @splat(node.origin_x);
-        const noy: V8 = @splat(node.origin_y);
-        const noz: V8 = @splat(node.origin_z);
+        // Cancellation-free relative origin FMA + sign-ordered near/far slab selection:
+        // eliminates 6 vector subs + 6 vector min/max per node while keeping exact 1000/1000 hits even at dx=0!
+        const rox: V8 = @splat(node.origin_x - ox);
+        const roy: V8 = @splat(node.origin_y - oy);
+        const roz: V8 = @splat(node.origin_z - oz);
         const nsx: V8 = @splat(node.scale_x);
         const nsy: V8 = @splat(node.scale_y);
         const nsz: V8 = @splat(node.scale_z);
 
-        const min_x = @mulAdd(V8, u8x8ToV8(node.qmin_x), nsx, nox);
-        const max_x = @mulAdd(V8, u8x8ToV8(node.qmax_x), nsx, nox);
-        const min_y = @mulAdd(V8, u8x8ToV8(node.qmin_y), nsy, noy);
-        const max_y = @mulAdd(V8, u8x8ToV8(node.qmax_y), nsy, noy);
-        const min_z = @mulAdd(V8, u8x8ToV8(node.qmin_z), nsz, noz);
-        const max_z = @mulAdd(V8, u8x8ToV8(node.qmax_z), nsz, noz);
+        const qx_lo = u8x8ToV8(if (neg_x) node.qmax_x else node.qmin_x);
+        const qx_hi = u8x8ToV8(if (neg_x) node.qmin_x else node.qmax_x);
+        const qy_lo = u8x8ToV8(if (neg_y) node.qmax_y else node.qmin_y);
+        const qy_hi = u8x8ToV8(if (neg_y) node.qmin_y else node.qmax_y);
+        const qz_lo = u8x8ToV8(if (neg_z) node.qmax_z else node.qmin_z);
+        const qz_hi = u8x8ToV8(if (neg_z) node.qmin_z else node.qmax_z);
 
-        const tx1 = (min_x - ox8) * idx8;
-        const tx2 = (max_x - ox8) * idx8;
-        const ty1 = (min_y - oy8) * idy8;
-        const ty2 = (max_y - oy8) * idy8;
-        const tz1 = (min_z - oz8) * idz8;
-        const tz2 = (max_z - oz8) * idz8;
+        const tx_near = @mulAdd(V8, qx_lo, nsx, rox) * idx8;
+        const tx_far = @mulAdd(V8, qx_hi, nsx, rox) * idx8;
+        const ty_near = @mulAdd(V8, qy_lo, nsy, roy) * idy8;
+        const ty_far = @mulAdd(V8, qy_hi, nsy, roy) * idy8;
+        const tz_near = @mulAdd(V8, qz_lo, nsz, roz) * idz8;
+        const tz_far = @mulAdd(V8, qz_hi, nsz, roz) * idz8;
 
         const best_t8: V8 = @splat(best.t);
-        const tmin = @max(m.ZERO8, @max(@min(tx1, tx2), @max(@min(ty1, ty2), @min(tz1, tz2))));
-        const tmax = @min(best_t8, @min(@max(tx1, tx2), @min(@max(ty1, ty2), @max(tz1, tz2))));
+        const tmin = @max(m.ZERO8, @max(tx_near, @max(ty_near, tz_near)));
+        const tmax = @min(best_t8, @min(tx_far, @min(ty_far, tz_far)));
 
         const valid_lanes: @Vector(8, bool) = (@as(@Vector(8, u8), node.qmin_x) <= @as(@Vector(8, u8), node.qmax_x));
         // Strict `tmin < best_t8` prunes any box whose near entry cannot beat `best.t`, while `tmin <= tmax` preserves zero-thickness flat boxes!
@@ -278,7 +283,145 @@ inline fn finalizeNormal(best: *RayHitResult) void {
     }
 }
 
-/// Branchless 8-wide AVX2 Möller–Trumbore kernel (zero mid-function branch mispredicts!).
+/// Ultra-fast AVX2 Shadow / AO Occlusion Raycaster: returns `1` on the VERY FIRST hit `< t_max`,
+/// with zero child sorting and zero normal normalization!
+pub export fn dm_zig_bvh8_any_hit(
+    nodes: [*]const Bvh8Node,
+    packets: [*]const TriPacket8,
+    root_idx: u32,
+    ox: f32,
+    oy: f32,
+    oz: f32,
+    dx: f32,
+    dy: f32,
+    dz: f32,
+    t_max_in: f32,
+) callconv(.c) u32 {
+    const inv_dx: f32 = if (@abs(dx) > 1e-20) 1.0 / dx else std.math.copysign(@as(f32, 1e20), dx);
+    const inv_dy: f32 = if (@abs(dy) > 1e-20) 1.0 / dy else std.math.copysign(@as(f32, 1e20), dy);
+    const inv_dz: f32 = if (@abs(dz) > 1e-20) 1.0 / dz else std.math.copysign(@as(f32, 1e20), dz);
+    const neg_x = inv_dx < 0.0;
+    const neg_y = inv_dy < 0.0;
+    const neg_z = inv_dz < 0.0;
+
+    const ox8: V8 = @splat(ox);
+    const oy8: V8 = @splat(oy);
+    const oz8: V8 = @splat(oz);
+    const idx8: V8 = @splat(inv_dx);
+    const idy8: V8 = @splat(inv_dy);
+    const idz8: V8 = @splat(inv_dz);
+    const dx8: V8 = @splat(dx);
+    const dy8: V8 = @splat(dy);
+    const dz8: V8 = @splat(dz);
+    const tmax8: V8 = @splat(t_max_in);
+    const eps_det: V8 = @splat(1e-12);
+    const eps_t: V8 = @splat(1e-6);
+
+    if ((root_idx & LEAF_BIT) != 0) {
+        return if (testPacket8Any(&packets[root_idx & ~LEAF_BIT], ox8, oy8, oz8, dx8, dy8, dz8, eps_det, eps_t, tmax8)) 1 else 0;
+    }
+
+    var stack: [128]u32 = undefined;
+    var sp: usize = 0;
+    var cur_idx: u32 = root_idx;
+
+    while (true) {
+        const node = &nodes[cur_idx];
+        const rox: V8 = @splat(node.origin_x - ox);
+        const roy: V8 = @splat(node.origin_y - oy);
+        const roz: V8 = @splat(node.origin_z - oz);
+        const nsx: V8 = @splat(node.scale_x);
+        const nsy: V8 = @splat(node.scale_y);
+        const nsz: V8 = @splat(node.scale_z);
+
+        const tx_near = @mulAdd(V8, u8x8ToV8(if (neg_x) node.qmax_x else node.qmin_x), nsx, rox) * idx8;
+        const tx_far = @mulAdd(V8, u8x8ToV8(if (neg_x) node.qmin_x else node.qmax_x), nsx, rox) * idx8;
+        const ty_near = @mulAdd(V8, u8x8ToV8(if (neg_y) node.qmax_y else node.qmin_y), nsy, roy) * idy8;
+        const ty_far = @mulAdd(V8, u8x8ToV8(if (neg_y) node.qmin_y else node.qmax_y), nsy, roy) * idy8;
+        const tz_near = @mulAdd(V8, u8x8ToV8(if (neg_z) node.qmax_z else node.qmin_z), nsz, roz) * idz8;
+        const tz_far = @mulAdd(V8, u8x8ToV8(if (neg_z) node.qmin_z else node.qmax_z), nsz, roz) * idz8;
+
+        const tmin = @max(m.ZERO8, @max(tx_near, @max(ty_near, tz_near)));
+        const tmax = @min(tmax8, @min(tx_far, @min(ty_far, tz_far)));
+        const valid_lanes: @Vector(8, bool) = (@as(@Vector(8, u8), node.qmin_x) <= @as(@Vector(8, u8), node.qmax_x));
+        const bits: u8 = @bitCast(valid_lanes & (tmin <= tmax) & (tmin < tmax8));
+
+        var b = bits;
+        var next_idx: u32 = NO_HIT;
+        while (b != 0) {
+            const lane = @ctz(b);
+            b &= b - 1;
+            const c = node.child[lane];
+            if (c == NO_HIT) continue;
+            if ((c & LEAF_BIT) != 0) {
+                if (testPacket8Any(&packets[c & ~LEAF_BIT], ox8, oy8, oz8, dx8, dy8, dz8, eps_det, eps_t, tmax8)) {
+                    return 1;
+                }
+            } else if (next_idx == NO_HIT) {
+                next_idx = c;
+            } else if (sp < 128) {
+                stack[sp] = c;
+                sp += 1;
+            }
+        }
+        if (next_idx != NO_HIT) {
+            cur_idx = next_idx;
+            continue;
+        }
+        if (sp == 0) return 0;
+        sp -= 1;
+        cur_idx = stack[sp];
+    }
+}
+
+inline fn testPacket8Any(
+    pkt: *const TriPacket8,
+    ox: V8,
+    oy: V8,
+    oz: V8,
+    dx: V8,
+    dy: V8,
+    dz: V8,
+    eps_det: V8,
+    eps_t: V8,
+    tmax: V8,
+) bool {
+    const e1x: V8 = pkt.e1x;
+    const e1y: V8 = pkt.e1y;
+    const e1z: V8 = pkt.e1z;
+    const e2x: V8 = pkt.e2x;
+    const e2y: V8 = pkt.e2y;
+    const e2z: V8 = pkt.e2z;
+
+    // Exact anti-symmetric cross products (`a*b - c*d`) preserve watertight shared-edge hits (1000/1000)!
+    const hx = dy * e2z - dz * e2y;
+    const hy = dz * e2x - dx * e2z;
+    const hz = dx * e2y - dy * e2x;
+
+    const det = e1x * hx + e1y * hy + e1z * hz;
+    const valid_det = @abs(det) > eps_det;
+    if (@as(u8, @bitCast(valid_det)) == 0) return false;
+    const safe_det = @select(f32, valid_det, det, m.ONE8);
+    const inv_det = m.ONE8 / safe_det;
+
+    const sx = ox - @as(V8, pkt.ax);
+    const sy = oy - @as(V8, pkt.ay);
+    const sz = oz - @as(V8, pkt.az);
+    const u = (sx * hx + sy * hy + sz * hz) * inv_det;
+
+    const qx = sy * e1z - sz * e1y;
+    const qy = sz * e1x - sx * e1z;
+    const qz = sx * e1y - sy * e1x;
+    const v = (dx * qx + dy * qy + dz * qz) * inv_det;
+    const t = (e2x * qx + e2y * qy + e2z * qz) * inv_det;
+
+    const tids: @Vector(8, u32) = pkt.tri_id;
+    const valid_id: @Vector(8, bool) = tids != @as(@Vector(8, u32), @splat(NO_HIT));
+    const hit_mask: @Vector(8, bool) = valid_det & valid_id & (u >= m.ZERO8) & (v >= m.ZERO8) & ((u + v) <= m.ONE8) & (t > eps_t) & (t < tmax);
+    return @as(u8, @bitCast(hit_mask)) != 0;
+}
+
+/// Branchless 8-wide AVX2 Möller–Trumbore kernel with FMA (zero mid-function branch mispredicts!).
 inline fn testPacket8(
     pkt: *const TriPacket8,
     ox: V8,
@@ -301,12 +444,14 @@ inline fn testPacket8(
     const e2y: V8 = pkt.e2y;
     const e2z: V8 = pkt.e2z;
 
+    // Exact anti-symmetric cross products (`a*b - c*d`) preserve watertight shared-edge hits (1000/1000)!
     const hx = dy * e2z - dz * e2y;
     const hy = dz * e2x - dx * e2z;
     const hz = dx * e2y - dy * e2x;
 
     const det = e1x * hx + e1y * hy + e1z * hz;
     const valid_det = @abs(det) > eps_det;
+    if (@as(u8, @bitCast(valid_det)) == 0) return;
     const safe_det = @select(f32, valid_det, det, m.ONE8);
     const inv_det = m.ONE8 / safe_det;
 

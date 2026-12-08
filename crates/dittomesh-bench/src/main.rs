@@ -410,6 +410,67 @@ fn bench_uv_paint_and_weights() {
     stack.evaluate_dirty();
     let dab_m_ms = t_dab_m.elapsed().as_secs_f64() * 1e3;
     println!("  Interactive 3D Multi-Channel Paint Dab + Dirty-Rect Composite (512x512): {dab_m_ms:.2} ms");
+
+    println!("\n=== Selection & Topological Traversal (100K-Quad Grid = 100,489 verts / 100K faces / 200K edges) ===");
+    let mut sel_mesh = primitives::make_grid(10.0, 10.0, 316, 316);
+    sel_mesh.ensure_topology();
+    let t_s1 = Instant::now();
+    let rim_cnt = sel_mesh.select_by_trait(dittomesh_core::SelectTraitKind::BoundaryRim, 0.0);
+    let s1_ms = t_s1.elapsed().as_secs_f64() * 1e3;
+    println!("  Select By Trait (BoundaryRim, 200K edges -> {rim_cnt} rim): {s1_ms:.3} ms");
+
+    sel_mesh.select_all(dittomesh_core::SelectionDomain::Face, false);
+    for r in 100..200 { for c in 100..200 { sel_mesh.attrs.face_select.set(r * 316 + c, true); } }
+    let t_s2 = Instant::now();
+    let bnd_e = sel_mesh.convert_selection(dittomesh_core::SelectionDomain::Face, dittomesh_core::SelectionDomain::Edge, dittomesh_core::SelectConvertMode::BoundaryOnly);
+    let s2_ms = t_s2.elapsed().as_secs_f64() * 1e3;
+    println!("  Mode Switch Face->Edge Boundary Rim (10K selected faces -> {bnd_e} rim edges): {s2_ms:.3} ms");
+
+    let t_s3 = Instant::now();
+    let grow_f = sel_mesh.select_more(dittomesh_core::SelectionDomain::Face, false);
+    let s3_ms = t_s3.elapsed().as_secs_f64() * 1e3;
+    println!("  Select More (Face domain, 100K faces -> {grow_f} selected): {s3_ms:.3} ms");
+
+    let t_s4 = Instant::now();
+    let flat_f = sel_mesh.select_linked_flat_faces(0, 5.0f32.to_radians(), true);
+    let s4_ms = t_s4.elapsed().as_secs_f64() * 1e3;
+    println!("  Select Linked Flat / Coplanar Faces (100K quads -> {flat_f} coplanar): {s4_ms:.3} ms");
+
+    sel_mesh.select_all(dittomesh_core::SelectionDomain::Face, false);
+    sel_mesh.attrs.face_select.set(0, true);
+    let t_s5 = Instant::now();
+    let sim_f = sel_mesh.select_similar(dittomesh_core::SelectionDomain::Face, dittomesh_core::SelectSimilarKind::FaceArea, dittomesh_core::CompareOp::Equal, 0.01);
+    let s5_ms = t_s5.elapsed().as_secs_f64() * 1e3;
+    println!("  Select Similar FaceArea (100K quads -> {sim_f} matched): {s5_ms:.3} ms");
+
+    let mid_edge = (sel_mesh.topo.as_ref().unwrap().edge_v0.len() / 2) as u32;
+    sel_mesh.select_all(dittomesh_core::SelectionDomain::Edge, false);
+    let t_s6 = Instant::now();
+    let chain_len = sel_mesh.select_edge_chain(mid_edge, 20.0f32.to_radians(), false, false, false).len();
+    let s6_ms = t_s6.elapsed().as_secs_f64() * 1e3;
+    println!("  Smooth Chain Select (200K edges -> {chain_len}-edge chain): {s6_ms:.3} ms");
+
+    println!("\n=== First-Class Planar Split & Infinite-Line / Ray Operations ===");
+    let mut hi_sph = primitives::make_icosphere(1.0, 5); // 20,480 tris
+    hi_sph.ensure_ray_bvh();
+    let t_ps = Instant::now();
+    let (h_pos, h_neg) = hi_sph.planar_split([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], true);
+    let ps_ms = t_ps.elapsed().as_secs_f64() * 1e3;
+    println!("  Watertight Ear-Clipped Planar Split (20.5K tris -> {} + {} tris): {ps_ms:.3} ms", h_pos.geom.tri_count(), h_neg.geom.tri_count());
+
+    let t_il = Instant::now();
+    let mut il_hits = 0usize;
+    for i in 0..1000u32 {
+        let a = (i as f32 / 1000.0) * std::f32::consts::TAU;
+        il_hits += hi_sph.infinite_line_intersect(dittomesh_core::InfiniteLine::new([0.0, 0.0, 0.0], [a.cos(), 0.25, a.sin()])).len();
+    }
+    let il_ms = t_il.elapsed().as_secs_f64() * 1e3;
+    println!("  Infinite-Line All-Hits Intersect (1,000 lines vs 20.5K tris, {il_hits} hits): {il_ms:.3} ms ({:.2} us/line)", il_ms * 1000.0 / 1000.0);
+
+    let t_cl = Instant::now();
+    let cl = hi_sph.closest_point_to_line(dittomesh_core::InfiniteLine::new([2.5, 0.0, 0.0], [0.0, 1.0, 0.0])).unwrap();
+    let cl_ms = t_cl.elapsed().as_secs_f64() * 1e3;
+    println!("  Closest-Point-to-Line (16-core exact vs 20.5K tris, d={:.4}): {cl_ms:.3} ms", cl.distance);
 }
 
 fn main() {

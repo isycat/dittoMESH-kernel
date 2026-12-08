@@ -314,7 +314,7 @@ fn render_panel(
                                 tan_u[1] * ad[0] + tan_v[1] * ad[1] + n[1] * ad[2],
                                 tan_u[2] * ad[0] + tan_v[2] * ad[1] + n[2] * ad[2],
                             ]);
-                            if mesh.ray_bvh.raycast(&mesh.geom, ao_orig, rdir, 0.55).is_some() {
+                            if mesh.ray_bvh.any_hit(ao_orig, rdir, 0.55) {
                                 occ += 1.0;
                             }
                         }

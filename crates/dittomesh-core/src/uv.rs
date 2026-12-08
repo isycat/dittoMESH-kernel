@@ -322,89 +322,163 @@ pub fn uv_smart_project(
         }
     }
 
-    // 2. Build packed single-array edge CSR in-place (zero `cursor` copy!).
+    // 2. Build packed single-array edge CSR in-place (compact u32 when vc/tc < 65536 = half RAM & cache misses!).
     for v in 2..=vc + 1 {
         deg[v] += deg[v - 1];
     }
-    let mut csr = vec![0u64; tc * 3];
-    for t in 0..tc {
-        let tb = t * 3;
-        let a = idx_slice[tb];
-        let b = idx_slice[tb + 1];
-        let c = idx_slice[tb + 2];
-        let t_hi = (t as u64) << 32;
-        for (u, v) in [(a, b), (b, c), (c, a)] {
-            let (lo, hi) = if u < v { (u as usize, v as u64) } else { (v as usize, u as u64) };
-            let pos = deg[lo + 1] as usize;
-            deg[lo + 1] = pos as u32 + 1;
-            csr[pos] = hi | t_hi;
-        }
-    }
-
     let mut visited = vec![0u8; tc];
     let mut islands_tris: Vec<Vec<u32>> = Vec::with_capacity(64);
     let mut islands_area: Vec<f32> = Vec::with_capacity(64);
     let mut island_nsum: Vec<[f32; 3]> = Vec::with_capacity(64);
-    let mut tri_island = vec![u32::MAX; tc];
     let mut q = Vec::with_capacity(256);
 
-    for start in 0..tc {
-        if visited[start] != 0 {
-            continue;
-        }
-        let id = islands_tris.len() as u32;
-        let sna = tri_na[start];
-        let seed_n = [sna[0], sna[1], sna[2]];
-        let mut tris = Vec::new();
-        let mut area_3d = 0.0f32;
-        let (mut snx, mut sny, mut snz) = (0.0f32, 0.0f32, 0.0f32);
-        visited[start] = 1;
-        q.clear();
-        q.push(start as u32);
-        let mut q_head = 0usize;
+    let compact_u32 = vc < 65_536 && tc < 65_536;
+    let mut csr32: Vec<u32> = Vec::new();
+    let mut csr64: Vec<u64> = Vec::new();
 
-        while q_head < q.len() {
-            let ti = q[q_head];
-            q_head += 1;
-            let tu = ti as usize;
-            tris.push(ti);
-            tri_island[tu] = id;
-            let na = tri_na[tu];
-            let ar = na[3];
-            area_3d += ar;
-            snx += na[0] * ar;
-            sny += na[1] * ar;
-            snz += na[2] * ar;
-            let tb = tu * 3;
+    if compact_u32 {
+        csr32.resize(tc * 3, 0);
+        for t in 0..tc {
+            let tb = t * 3;
             let a = idx_slice[tb];
             let b = idx_slice[tb + 1];
             let c = idx_slice[tb + 2];
+            let t_hi = (t as u32) << 16;
             for (u, v) in [(a, b), (b, c), (c, a)] {
                 let (lo, hi) = if u < v { (u as usize, v) } else { (v as usize, u) };
-                let s = deg[lo] as usize;
-                let e = deg[lo + 1] as usize;
-                for &entry in &csr[s..e] {
-                    if (entry as u32) == hi {
-                        let nt = (entry >> 32) as usize;
-                        if visited[nt] == 0 {
-                            let nna = tri_na[nt];
-                            if nna[0] * seed_n[0] + nna[1] * seed_n[1] + nna[2] * seed_n[2] >= cos_lim {
-                                visited[nt] = 1;
-                                q.push(nt as u32);
+                let pos = deg[lo + 1] as usize;
+                deg[lo + 1] = pos as u32 + 1;
+                csr32[pos] = hi | t_hi;
+            }
+        }
+        for start in 0..tc {
+            if visited[start] != 0 {
+                continue;
+            }
+            let sna = tri_na[start];
+            let seed_n = [sna[0], sna[1], sna[2]];
+            let mut tris = Vec::with_capacity(64);
+            let mut area_3d = 0.0f32;
+            let (mut snx, mut sny, mut snz) = (0.0f32, 0.0f32, 0.0f32);
+            visited[start] = 1;
+            q.clear();
+            q.push(start as u32);
+            let mut q_head = 0usize;
+
+            while q_head < q.len() {
+                let ti = q[q_head];
+                q_head += 1;
+                let tu = ti as usize;
+                tris.push(ti);
+                let na = tri_na[tu];
+                let ar = na[3];
+                area_3d += ar;
+                snx += na[0] * ar;
+                sny += na[1] * ar;
+                snz += na[2] * ar;
+                let tb = tu * 3;
+                let a = idx_slice[tb];
+                let b = idx_slice[tb + 1];
+                let c = idx_slice[tb + 2];
+                for (u, v) in [(a, b), (b, c), (c, a)] {
+                    let (lo, hi) = if u < v { (u as usize, v) } else { (v as usize, u) };
+                    let s = deg[lo] as usize;
+                    let e = deg[lo + 1] as usize;
+                    for &entry in &csr32[s..e] {
+                        if (entry & 0xFFFF) == hi {
+                            let nt = (entry >> 16) as usize;
+                            if visited[nt] == 0 {
+                                let nna = tri_na[nt];
+                                if nna[0] * seed_n[0] + nna[1] * seed_n[1] + nna[2] * seed_n[2] >= cos_lim {
+                                    visited[nt] = 1;
+                                    q.push(nt as u32);
+                                }
                             }
                         }
                     }
                 }
             }
+            islands_tris.push(tris);
+            islands_area.push(area_3d);
+            island_nsum.push([snx, sny, snz]);
         }
-        islands_tris.push(tris);
-        islands_area.push(area_3d);
-        island_nsum.push([snx, sny, snz]);
+    } else {
+        csr64.resize(tc * 3, 0);
+        for t in 0..tc {
+            let tb = t * 3;
+            let a = idx_slice[tb];
+            let b = idx_slice[tb + 1];
+            let c = idx_slice[tb + 2];
+            let t_hi = (t as u64) << 32;
+            for (u, v) in [(a, b), (b, c), (c, a)] {
+                let (lo, hi) = if u < v { (u as usize, v as u64) } else { (v as usize, u as u64) };
+                let pos = deg[lo + 1] as usize;
+                deg[lo + 1] = pos as u32 + 1;
+                csr64[pos] = hi | t_hi;
+            }
+        }
+        for start in 0..tc {
+            if visited[start] != 0 {
+                continue;
+            }
+            let sna = tri_na[start];
+            let seed_n = [sna[0], sna[1], sna[2]];
+            let mut tris = Vec::with_capacity(64);
+            let mut area_3d = 0.0f32;
+            let (mut snx, mut sny, mut snz) = (0.0f32, 0.0f32, 0.0f32);
+            visited[start] = 1;
+            q.clear();
+            q.push(start as u32);
+            let mut q_head = 0usize;
+
+            while q_head < q.len() {
+                let ti = q[q_head];
+                q_head += 1;
+                let tu = ti as usize;
+                tris.push(ti);
+                let na = tri_na[tu];
+                let ar = na[3];
+                area_3d += ar;
+                snx += na[0] * ar;
+                sny += na[1] * ar;
+                snz += na[2] * ar;
+                let tb = tu * 3;
+                let a = idx_slice[tb];
+                let b = idx_slice[tb + 1];
+                let c = idx_slice[tb + 2];
+                for (u, v) in [(a, b), (b, c), (c, a)] {
+                    let (lo, hi) = if u < v { (u as usize, v) } else { (v as usize, u) };
+                    let s = deg[lo] as usize;
+                    let e = deg[lo + 1] as usize;
+                    for &entry in &csr64[s..e] {
+                        if (entry as u32) == hi {
+                            let nt = (entry >> 32) as usize;
+                            if visited[nt] == 0 {
+                                let nna = tri_na[nt];
+                                if nna[0] * seed_n[0] + nna[1] * seed_n[1] + nna[2] * seed_n[2] >= cos_lim {
+                                    visited[nt] = 1;
+                                    q.push(nt as u32);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            islands_tris.push(tris);
+            islands_area.push(area_3d);
+            island_nsum.push([snx, sny, snz]);
+        }
     }
 
     // 3. Absorb tiny outlier fragments (<= 8 tris) into their best-aligned neighboring island
-    // (only when the mesh has many triangles, preserving exact cube/low-poly 6-face behavior!).
+    // (only allocates `tri_island` when needed!).
     if tc >= 200 && islands_tris.len() > 8 {
+        let mut tri_island = vec![0u32; tc];
+        for (iid, tris) in islands_tris.iter().enumerate() {
+            for &ti in tris {
+                tri_island[ti as usize] = iid as u32;
+            }
+        }
         let mut island_n: Vec<[f32; 3]> = island_nsum
             .iter()
             .map(|&s| {
@@ -427,14 +501,25 @@ pub fn uv_smart_project(
                 let c = idx_slice[tb + 2];
                 for (u, v) in [(a, b), (b, c), (c, a)] {
                     let (lo, hi) = if u < v { (u as usize, v) } else { (v as usize, u) };
-                    for &entry in &csr[(deg[lo] as usize)..(deg[lo + 1] as usize)] {
-                        if (entry as u32) == hi {
-                            let ni = tri_island[(entry >> 32) as usize] as usize;
-                            if ni != idx && islands_tris[ni].len() > my_len {
-                                let d = dot3(my_n, island_n[ni]);
-                                if d > best_dot {
-                                    best_dot = d;
-                                    best_nb = Some(ni);
+                    let s = deg[lo] as usize;
+                    let e = deg[lo + 1] as usize;
+                    if compact_u32 {
+                        for &entry in &csr32[s..e] {
+                            if (entry & 0xFFFF) == hi {
+                                let ni = tri_island[(entry >> 16) as usize] as usize;
+                                if ni != idx && islands_tris[ni].len() > my_len {
+                                    let d = dot3(my_n, island_n[ni]);
+                                    if d > best_dot { best_dot = d; best_nb = Some(ni); }
+                                }
+                            }
+                        }
+                    } else {
+                        for &entry in &csr64[s..e] {
+                            if (entry as u32) == hi {
+                                let ni = tri_island[(entry >> 32) as usize] as usize;
+                                if ni != idx && islands_tris[ni].len() > my_len {
+                                    let d = dot3(my_n, island_n[ni]);
+                                    if d > best_dot { best_dot = d; best_nb = Some(ni); }
                                 }
                             }
                         }

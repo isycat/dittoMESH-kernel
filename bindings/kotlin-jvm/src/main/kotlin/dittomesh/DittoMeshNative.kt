@@ -370,6 +370,69 @@ class DittoMeshNative(libraryPath: Path) : AutoCloseable {
         "dm_mat_stack_undo",
         FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS),
     )
+    val dmMatStackRedo: MethodHandle = downcall(
+        "dm_mat_stack_redo",
+        FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS),
+    )
+    val dmMatStackSetColorFormat: MethodHandle = downcall(
+        "dm_mat_stack_set_color_format",
+        FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT),
+    )
+    val dmMatStackRegisterCustomChannel: MethodHandle = downcall(
+        "dm_mat_stack_register_custom_channel",
+        FunctionDescriptor.of(
+            ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS,
+            ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT,
+            ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+        ),
+    )
+    val dmMatStackPackChannelU16: MethodHandle = downcall(
+        "dm_mat_stack_pack_channel_u16",
+        FunctionDescriptor.of(
+            ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS,
+            ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT,
+        ),
+    )
+    val dmMatStackPackChannelF16: MethodHandle = downcall(
+        "dm_mat_stack_pack_channel_f16",
+        FunctionDescriptor.of(
+            ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS,
+            ValueLayout.ADDRESS, ValueLayout.JAVA_INT,
+        ),
+    )
+    // --- First-Class Boolean Splits, Planar Cuts/Splits & Infinite-Line Ops ---
+    val dmBooleanSplit: MethodHandle = downcall(
+        "dm_boolean_split",
+        FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.ADDRESS),
+    )
+    val dmPlanarSplit: MethodHandle = downcall(
+        "dm_planar_split",
+        FunctionDescriptor.of(
+            ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
+            ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT,
+            ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT,
+            ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS,
+        ),
+    )
+    val dmLinePlanarSplit: MethodHandle = downcall(
+        "dm_line_planar_split",
+        FunctionDescriptor.of(
+            ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
+            ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT,
+            ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT,
+            ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT,
+            ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS,
+        ),
+    )
+    val dmMeshInfiniteLineIntersect: MethodHandle = downcall(
+        "dm_mesh_infinite_line_intersect",
+        FunctionDescriptor.of(
+            ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
+            ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT,
+            ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT,
+            ValueLayout.ADDRESS, ValueLayout.JAVA_INT,
+        ),
+    )
     val dmMatStackEvaluateDirty: MethodHandle = downcall(
         "dm_mat_stack_evaluate_dirty",
         FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS),
@@ -377,6 +440,68 @@ class DittoMeshNative(libraryPath: Path) : AutoCloseable {
     val dmMatStackChannelPtr: MethodHandle = downcall(
         "dm_mat_stack_channel_ptr",
         FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS),
+    )
+
+    // --- Complete Selection & Topological Traversal Engine ---
+    val dmSelectConvert: MethodHandle = downcall(
+        "dm_select_convert",
+        FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT),
+    )
+    val dmSelectRegionBoundaryLoop: MethodHandle = downcall(
+        "dm_select_region_boundary_loop",
+        FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG),
+    )
+    val dmSelectLoopInnerRegion: MethodHandle = downcall(
+        "dm_select_loop_inner_region",
+        FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT),
+    )
+    val dmSelectEdgeChain: MethodHandle = downcall(
+        "dm_select_edge_chain",
+        FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT),
+    )
+    val dmSelectEdgeLoop: MethodHandle = downcall(
+        "dm_select_edge_loop",
+        FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT),
+    )
+    val dmSelectEdgeRingNth: MethodHandle = downcall(
+        "dm_select_edge_ring_nth",
+        FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT),
+    )
+    val dmSelectFaceLoop: MethodHandle = downcall(
+        "dm_select_face_loop",
+        FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT),
+    )
+    val dmSelectLinkedFlatFaces: MethodHandle = downcall(
+        "dm_select_linked_flat_faces",
+        FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_INT),
+    )
+    val dmSelectLinkedDelimited: MethodHandle = downcall(
+        "dm_select_linked_delimited",
+        FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_FLOAT),
+    )
+    val dmSelectMore: MethodHandle = downcall(
+        "dm_select_more",
+        FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT),
+    )
+    val dmSelectLess: MethodHandle = downcall(
+        "dm_select_less",
+        FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT),
+    )
+    val dmSelectSimilar: MethodHandle = downcall(
+        "dm_select_similar",
+        FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_FLOAT),
+    )
+    val dmSelectByTrait: MethodHandle = downcall(
+        "dm_select_by_trait",
+        FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT, ValueLayout.JAVA_FLOAT),
+    )
+    val dmSelectMirror: MethodHandle = downcall(
+        "dm_select_mirror",
+        FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT),
+    )
+    val dmMeshGetSelectedIndices: MethodHandle = downcall(
+        "dm_mesh_get_selected_indices",
+        FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT),
     )
 
     override fun close() {

@@ -36,14 +36,30 @@ cargo run --release -p dittomesh-bench
 
 ## Layered PBR, Substance Graph, Mesh Map Baking & Interactive Painting Breakdown
 
-- **AVX2 BVH8 Mesh Map Baker (`512×512`, all 7 maps w/ 8-ray AO + 4px dilation):** **35.61 ms**
-- **Multi-Layer PBR + Substance Designer Graph Full Eval (`512×512`, 3 layers + Smart Mask + RNM):** **45.69–46.53 ms**
-- **Interactive 3D Multi-Channel Paint Dab + O(dirty) Composite (`512×512`):** **1.37 ms** (**730 dabs/sec** — 13.8× faster than uncached full-stack re-eval!)
+- **AVX2 BVH8 Mesh Map Baker (`512×512`, all 7 maps w/ 8-ray AO + shared-frontier 4px dilation):** **35.61–37.14 ms**
+- **Multi-Layer PBR + Substance Designer Graph Full Eval (`512×512`, 3 layers + Smart Mask + RNM):** **45.69–52.68 ms**
+- **Interactive 3D Multi-Channel Paint Dab + O(dirty) Composite (`512×512`):** **1.37–1.63 ms** (**613–730 dabs/sec** — 13.8× faster than uncached full-stack re-eval!)
 - **Vertex Paint (50 PBVH dabs w/ X-Symmetry, 100K mesh):** **4.32–5.65 ms** (**86–113 µs/dab**, 8,800–11,600 dabs/sec)
-- **3D-to-2D UDIM Texture Projection Paint (20 dabs on `1024×1024`):** **3.59 ms** (**180 µs/dab**, 5,550+ dabs/sec)
-- **Morphological UV Seam Bleed Dilation (`1024×1024`, 4px margin):** **2.00 ms** (frontier-queue parallel)
-- **Weight Paint (50 PBVH dabs w/ Auto-Normalize + X-Mirror, 100K mesh):** **14.46–15.96 ms** (**289–319 µs/dab**)
-- **Headless Studio Showcase (`dittomesh-demo`):** Full Watertight Remesh → Sculpt Layer → 2-Island Single-Seam Tutte+SLIM UV → 7-Map AVX2 Baker → 4-Layer Triplanar Substance Designer/Painter PBR → Skeleton 2-Bone IK + DQS → 1024×1024 2×2 MSAA + 8-ray AO PBR Raytrace (~37M rays) + PNG/GLB export in **~486 ms total**.
+- **3D-to-2D UDIM Texture Projection Paint (20 dabs on `1024×1024`):** **3.59–3.89 ms** (**180–195 µs/dab**, 5,100+ dabs/sec)
+- **Morphological UV Seam Bleed Dilation (`1024×1024`, 4px margin):** **2.00–2.32 ms** (frontier-queue parallel)
+- **Weight Paint (50 PBVH dabs w/ Auto-Normalize + X-Mirror, 100K mesh):** **14.46–16.31 ms** (**289–326 µs/dab**)
+- **Headless Studio Showcase (`dittomesh-demo`):** Full Watertight Remesh → Sculpt Layer → 2-Island Single-Seam Tutte+SLIM UV → 7-Map AVX2 Baker → 4-Layer Triplanar Substance Designer/Painter PBR → Skeleton 2-Bone IK + DQS → 1024×1024 2×2 MSAA + 8-ray AO PBR Raytrace (~37M rays in **255.68 ms** w/ AVX2 BVH8 `any_hit`) + PNG/GLB export in **475.03 ms total**.
+
+## Selection, Topological Traversal, Planar Split & Infinite-Line Breakdown
+
+Measured on a **100K-Quad Grid** (`100,489 verts / 100K faces / 200K edges`) and a **20.5K-Tri Icosphere**:
+
+| Operation | Mesh Scale | `dittomesh` (Release) |
+| --- | --- | ---: |
+| **Select More (`Face` domain)** | 100K quads → 10,400 selected | **0.142 ms** |
+| **Mode Switch `Face → Edge` Boundary Rim** | 10K selected faces → 400 rim edges | **0.172 ms** |
+| **Select By Trait (`BoundaryRim`)** | 200K edges → 1,264 rim edges | **0.274 ms** |
+| **Smooth Chain Select** | 200K edges → 316-edge chain | **0.694 ms** |
+| **Select Similar (`FaceArea`)** | 100K quads → 99,856 matched | **1.621 ms** |
+| **Select Linked Flat / Coplanar Faces** | 100K quads → 99,856 coplanar | **5.231 ms** |
+| **Closest-Point-to-Line (16-core exact)** | 20.5K tris | **0.139 ms** |
+| **Infinite-Line All-Hits Intersect (`-∞..+∞`)** | 1,000 lines vs 20.5K tris (2,000 hits) | **0.921 ms (0.92 µs/line)** |
+| **Watertight Ear-Clipped Planar Split** | 20.5K tris → 10,494 + 10,494 tris | **2.148 ms** |
 
 ## Sculpting, Dirty-Range Streaming & Skinning Breakdown
 
@@ -51,7 +67,7 @@ cargo run --release -p dittomesh-bench
 | --- | ---: | ---: | ---: |
 | Morton PBVH build + `vert_tris` CSR | 5.22 ms | 36.52–39.34 ms | 154.09–158.99 ms |
 | Quantized AVX2 BVH8 + `TriPacket8` build | 2.13–2.14 ms | **13.73–14.81 ms** | **54.78–59.71 ms** |
-| Quantized AVX2 BVH8 Raycast (1,000 rays) | **0.153–0.175 µs/ray** | **0.510–0.513 µs/ray** | **0.694–0.777 µs/ray** |
+| Quantized AVX2 BVH8 Raycast (1,000/1,000 watertight hits) | **0.153–0.212 µs/ray** | **0.510–0.608 µs/ray** | **0.694–0.781 µs/ray** |
 | Sculpt Draw dab (radius 0.6 + exact normals) | **155–162 µs** (6,171–6,442/s) | **327–342 µs** (2,923–3,055/s) | **542–612 µs** (1,634–1,847/s) |
 | Dirty-range 48B `moonshine` GPU pack | **45.1–47.0 µs** | **422–644 µs** | **698–953 µs** |
 | Sculpt Undo / Redo (`O(touched)`) | **119–159 µs** | **529–669 µs** | **1.48–2.01 ms** |
