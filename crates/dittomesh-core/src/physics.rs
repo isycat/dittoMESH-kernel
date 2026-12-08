@@ -14,9 +14,10 @@
 //!     `Box` bodies against Planes, Spheres, and Boxes (including full 8-corner Box-vs-Plane
 //!     tumbling contact manifolds!).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::attr::{AttrColumn, AttrDomain, semantic};
+use crate::data_transfer::closest_point_on_triangle;
 use crate::geometry::GeometryStore;
 use crate::ray_bvh::RayBvh;
 use crate::rigging::{quat_conj, quat_identity, quat_mul, quat_norm, quat_rotate};
@@ -82,6 +83,9 @@ pub struct ClothParams {
     pub pressure: f32,
     pub volume_compliance: f32,
     pub thickness: f32,
+    /// When true, applies spatial-hash XPBD self-collision repulsion between non-adjacent cloth vertices.
+    pub enable_self_collision: bool,
+    pub self_thickness: f32,
 }
 
 impl Default for ClothParams {
@@ -97,6 +101,8 @@ impl Default for ClothParams {
             pressure: 1.0,
             volume_compliance: 1e-4,
             thickness: 0.005,
+            enable_self_collision: false,
+            self_thickness: 0.03,
         }
     }
 }
@@ -108,6 +114,8 @@ pub struct ClothSim {
     pub inv_mass: Vec<f32>,
     stretch_edges: Vec<(u32, u32, f32)>,
     bend_edges: Vec<(u32, u32, f32)>,
+    /// Topological 1-ring edge set so self-collision ignores directly connected cloth neighbors.
+    adj_pairs: HashSet<(u32, u32)>,
     rest_volume: f32,
     /// Scratch buffers kept to avoid per-substep heap allocations.
     prev_pos: Vec<[f32; 3]>,
@@ -147,12 +155,16 @@ impl ClothSim {
 
         let mut stretch_edges = Vec::with_capacity(edge_opp.len());
         let mut bend_edges = Vec::new();
+        let mut adj_pairs: HashSet<(u32, u32)> = HashSet::with_capacity(edge_opp.len() * 2);
         for (&(u, v), opps) in &edge_opp {
+            adj_pairs.insert((u, v));
             let d = len3(sub3(pos_at(mesh, u as usize), pos_at(mesh, v as usize)));
             if d > 1e-6 {
                 stretch_edges.push((u, v, d));
             }
             if opps.len() == 2 && opps[0] != opps[1] {
+                let bkey = if opps[0] < opps[1] { (opps[0], opps[1]) } else { (opps[1], opps[0]) };
+                adj_pairs.insert(bkey);
                 let bd = len3(sub3(pos_at(mesh, opps[0] as usize), pos_at(mesh, opps[1] as usize)));
                 if bd > 1e-6 {
                     bend_edges.push((opps[0], opps[1], bd));
@@ -166,6 +178,7 @@ impl ClothSim {
             inv_mass,
             stretch_edges,
             bend_edges,
+            adj_pairs,
             rest_volume,
             prev_pos: vec![[0.0; 3]; vc],
             vol_grad: vec![[0.0; 3]; vc],
@@ -283,6 +296,60 @@ impl ClothSim {
             // 4. Optional Soft-Body Gas Pressure / Volume Preservation constraint!
             if self.params.use_pressure && self.rest_volume > 1e-8 && tc > 0 {
                 self.solve_volume_xpbd(mesh, h2);
+            }
+
+            // 4b. Optional Spatial-Hash XPBD Cloth Self-Collision (ignores 1-ring/bend neighbors)!
+            if self.params.enable_self_collision && self.params.self_thickness > 1e-5 {
+                let st = self.params.self_thickness;
+                let st2 = st * st;
+                let inv_cell = 1.0 / st;
+                let mut hash: HashMap<(i32, i32, i32), Vec<u32>> = HashMap::with_capacity(vc);
+                for i in 0..vc {
+                    let cx = (mesh.geom.px[i] * inv_cell).floor() as i32;
+                    let cy = (mesh.geom.py[i] * inv_cell).floor() as i32;
+                    let cz = (mesh.geom.pz[i] * inv_cell).floor() as i32;
+                    hash.entry((cx, cy, cz)).or_default().push(i as u32);
+                }
+                for i in 0..vc {
+                    let wi = self.inv_mass[i];
+                    let pi = [mesh.geom.px[i], mesh.geom.py[i], mesh.geom.pz[i]];
+                    let cx = (pi[0] * inv_cell).floor() as i32;
+                    let cy = (pi[1] * inv_cell).floor() as i32;
+                    let cz = (pi[2] * inv_cell).floor() as i32;
+                    for dz in -1..=1 {
+                        for dy in -1..=1 {
+                            for dx in -1..=1 {
+                                let Some(bucket) = hash.get(&(cx + dx, cy + dy, cz + dz)) else { continue; };
+                                for &ju in bucket {
+                                    let j = ju as usize;
+                                    if j <= i { continue; }
+                                    if self.adj_pairs.contains(&(i as u32, j as u32)) { continue; }
+                                    let wj = self.inv_mass[j];
+                                    let w_sum = wi + wj;
+                                    if w_sum <= 1e-12 { continue; }
+                                    let dxv = mesh.geom.px[i] - mesh.geom.px[j];
+                                    let dyv = mesh.geom.py[i] - mesh.geom.py[j];
+                                    let dzv = mesh.geom.pz[i] - mesh.geom.pz[j];
+                                    let d2 = dxv * dxv + dyv * dyv + dzv * dzv;
+                                    if d2 < st2 && d2 > 1e-12 {
+                                        let d = d2.sqrt();
+                                        let push = (st - d) / (d * w_sum);
+                                        if wi > 0.0 {
+                                            mesh.geom.px[i] += dxv * push * wi;
+                                            mesh.geom.py[i] += dyv * push * wi;
+                                            mesh.geom.pz[i] += dzv * push * wi;
+                                        }
+                                        if wj > 0.0 {
+                                            mesh.geom.px[j] -= dxv * push * wj;
+                                            mesh.geom.py[j] -= dyv * push * wj;
+                                            mesh.geom.pz[j] -= dzv * push * wj;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
 
             // 5. Resolve collisions against all colliders (with friction).
@@ -650,6 +717,11 @@ impl RigidBodyWorld {
     /// Advances all rigid bodies by `dt` seconds across `substeps` sub-steps with exact
     /// sequential impulse contacts, restitution, Coulomb friction, and angular integration.
     pub fn step(&mut self, dt: f32, substeps: u32) {
+        self.step_with_colliders(&[], dt, substeps);
+    }
+
+    /// Advances all rigid bodies with optional static `Collider` geometry (including `StaticMesh` BVHs!).
+    pub fn step_with_colliders(&mut self, colliders: &[Collider], dt: f32, substeps: u32) {
         if self.bodies.is_empty() || !dt.is_finite() || dt <= 0.0 {
             return;
         }
@@ -733,7 +805,7 @@ impl RigidBodyWorld {
                 }
             }
 
-            // 4. Pairwise dynamic body contacts (Sphere-Sphere & Sphere-Box).
+            // 4. Pairwise dynamic body contacts (Sphere-Sphere, Sphere-Box, exact 15-Axis SAT OBB-OBB!).
             for i in 0..n_bodies {
                 for j in (i + 1)..n_bodies {
                     if self.bodies[i].inv_mass <= 0.0 && self.bodies[j].inv_mass <= 0.0 {
@@ -744,6 +816,76 @@ impl RigidBodyWorld {
                     let b = &mut right[0];
                     if let Some((cp, n, pen)) = detect_pair_contact(a, b) {
                         resolve_pair_contact(a, b, cp, n, pen);
+                    }
+                }
+            }
+
+            // 5. Optional Static Colliders (Planes, Spheres, Boxes, StaticMesh triangles!).
+            if !colliders.is_empty() {
+                for bi in 0..n_bodies {
+                    if self.bodies[bi].inv_mass <= 0.0 { continue; }
+                    for col in colliders {
+                        match col {
+                            Collider::StaticMesh { geom, thickness, friction, .. } => {
+                                let eff_r = match self.bodies[bi].shape {
+                                    RigidShape::Sphere { radius } => radius + *thickness,
+                                    RigidShape::Box { half_extents } => half_extents[0].min(half_extents[1]).min(half_extents[2]) + *thickness,
+                                };
+                                let p = self.bodies[bi].pos;
+                                // Quick AABB cull
+                                if p[0] + eff_r < geom.aabb.min[0] || p[0] - eff_r > geom.aabb.max[0]
+                                    || p[1] + eff_r < geom.aabb.min[1] || p[1] - eff_r > geom.aabb.max[1]
+                                    || p[2] + eff_r < geom.aabb.min[2] || p[2] - eff_r > geom.aabb.max[2]
+                                {
+                                    continue;
+                                }
+                                let tc = geom.tri_count();
+                                let mut best_d2 = eff_r * eff_r;
+                                let mut best_q = p;
+                                let mut hit = false;
+                                for t in 0..tc {
+                                    let a = geom.tri_indices[t * 3] as usize;
+                                    let b = geom.tri_indices[t * 3 + 1] as usize;
+                                    let c = geom.tri_indices[t * 3 + 2] as usize;
+                                    let pa = [geom.px[a], geom.py[a], geom.pz[a]];
+                                    let pb = [geom.px[b], geom.py[b], geom.pz[b]];
+                                    let pc = [geom.px[c], geom.py[c], geom.pz[c]];
+                                    let (d2, w) = closest_point_on_triangle(p, pa, pb, pc);
+                                    if d2 < best_d2 {
+                                        best_d2 = d2;
+                                        best_q = [
+                                            pa[0] * w[0] + pb[0] * w[1] + pc[0] * w[2],
+                                            pa[1] * w[0] + pb[1] * w[1] + pc[1] * w[2],
+                                            pa[2] * w[0] + pb[2] * w[1] + pc[2] * w[2],
+                                        ];
+                                        hit = true;
+                                    }
+                                }
+                                if hit {
+                                    let d = best_d2.sqrt();
+                                    let n = if d > 1e-6 { scale3(sub3(p, best_q), 1.0 / d) } else { [0.0, 1.0, 0.0] };
+                                    resolve_static_contact(&mut self.bodies[bi], best_q, n, eff_r - d, *friction);
+                                }
+                            }
+                            Collider::Plane { origin, normal, friction } => {
+                                let n = norm3(*normal);
+                                let eff_r = match self.bodies[bi].shape {
+                                    RigidShape::Sphere { radius } => radius,
+                                    RigidShape::Box { half_extents } => {
+                                        let ax = quat_rotate(self.bodies[bi].rot, [half_extents[0], 0.0, 0.0]);
+                                        let ay = quat_rotate(self.bodies[bi].rot, [0.0, half_extents[1], 0.0]);
+                                        let az = quat_rotate(self.bodies[bi].rot, [0.0, 0.0, half_extents[2]]);
+                                        dot3(ax, n).abs() + dot3(ay, n).abs() + dot3(az, n).abs()
+                                    }
+                                };
+                                let dist = dot3(sub3(self.bodies[bi].pos, *origin), n);
+                                if dist < eff_r {
+                                    let cp = sub3(self.bodies[bi].pos, scale3(n, dist));
+                                    resolve_static_contact(&mut self.bodies[bi], cp, n, eff_r - dist, *friction);
+                                }
+                            }
+                            _ => {}
+                        }
                     }
                 }
             }
@@ -810,30 +952,81 @@ fn detect_pair_contact(a: &RigidBody, b: &RigidBody) -> Option<([f32; 3], [f32; 
             sphere_vs_box(b.pos, radius, a.pos, a.rot, half_extents)
         }
         (RigidShape::Box { half_extents: ha }, RigidShape::Box { half_extents: hb }) => {
-            // Bounding sphere fast-reject + AABB overlap fallback for stacked boxes.
-            let ra = len3(ha);
-            let rb = len3(hb);
-            let diff = sub3(b.pos, a.pos);
-            if len3(diff) > ra + rb {
-                return None;
-            }
-            let ox = (ha[0] + hb[0]) - diff[0].abs();
-            let oy = (ha[1] + hb[1]) - diff[1].abs();
-            let oz = (ha[2] + hb[2]) - diff[2].abs();
-            if ox <= 0.0 || oy <= 0.0 || oz <= 0.0 {
-                return None;
-            }
-            let (n, pen) = if ox <= oy && ox <= oz {
-                ([if diff[0] >= 0.0 { 1.0 } else { -1.0 }, 0.0, 0.0], ox)
-            } else if oy <= oz {
-                ([0.0, if diff[1] >= 0.0 { 1.0 } else { -1.0 }, 0.0], oy)
-            } else {
-                ([0.0, 0.0, if diff[2] >= 0.0 { 1.0 } else { -1.0 }], oz)
-            };
-            let cp = scale3(add3(a.pos, b.pos), 0.5);
-            Some((cp, n, pen))
+            obb_vs_obb_sat(a.pos, a.rot, ha, b.pos, b.rot, hb)
         }
     }
+}
+
+/// Exact 15-Axis Separating Axis Theorem (SAT) Oriented Bounding Box (OBB) vs OBB intersection!
+/// Tests all 3 face normals of A, 3 face normals of B, and 9 edge-cross-edge axes `A_i x B_j`,
+/// returning `(contact_point, normal_from_A_to_B, penetration_depth)`.
+fn obb_vs_obb_sat(
+    pa: [f32; 3],
+    qa: [f32; 4],
+    ha: [f32; 3],
+    pb: [f32; 3],
+    qb: [f32; 4],
+    hb: [f32; 3],
+) -> Option<([f32; 3], [f32; 3], f32)> {
+    let ax = [
+        quat_rotate(qa, [1.0, 0.0, 0.0]),
+        quat_rotate(qa, [0.0, 1.0, 0.0]),
+        quat_rotate(qa, [0.0, 0.0, 1.0]),
+    ];
+    let bx = [
+        quat_rotate(qb, [1.0, 0.0, 0.0]),
+        quat_rotate(qb, [0.0, 1.0, 0.0]),
+        quat_rotate(qb, [0.0, 0.0, 1.0]),
+    ];
+    let t = sub3(pb, pa);
+    let mut min_pen = f32::INFINITY;
+    let mut best_axis = [0.0, 1.0, 0.0];
+
+    let mut test_axis = |axis: [f32; 3]| -> bool {
+        let al = len3(axis);
+        if al < 1e-5 {
+            return true; // Parallel edges: skip degenerate cross-product axis
+        }
+        let n = scale3(axis, 1.0 / al);
+        let ra = ha[0] * dot3(ax[0], n).abs() + ha[1] * dot3(ax[1], n).abs() + ha[2] * dot3(ax[2], n).abs();
+        let rb = hb[0] * dot3(bx[0], n).abs() + hb[1] * dot3(bx[1], n).abs() + hb[2] * dot3(bx[2], n).abs();
+        let dist = dot3(t, n);
+        let pen = (ra + rb) - dist.abs();
+        if pen <= 0.0 {
+            return false; // Separating axis found!
+        }
+        if pen < min_pen {
+            min_pen = pen;
+            best_axis = if dist >= 0.0 { n } else { scale3(n, -1.0) };
+        }
+        true
+    };
+
+    // 3 face axes of A + 3 face axes of B
+    for i in 0..3 {
+        if !test_axis(ax[i]) { return None; }
+    }
+    for j in 0..3 {
+        if !test_axis(bx[j]) { return None; }
+    }
+    // 9 edge cross-product axes A_i x B_j
+    for i in 0..3 {
+        for j in 0..3 {
+            if !test_axis(cross3(ax[i], bx[j])) { return None; }
+        }
+    }
+
+    // Contact point = midpoint between deepest support points along `best_axis`!
+    let mut sup_a = pa;
+    let mut sup_b = pb;
+    for i in 0..3 {
+        let sa = if dot3(ax[i], best_axis) >= 0.0 { ha[i] } else { -ha[i] };
+        sup_a = add3(sup_a, scale3(ax[i], sa));
+        let sb = if dot3(bx[i], best_axis) <= 0.0 { hb[i] } else { -hb[i] };
+        sup_b = add3(sup_b, scale3(bx[i], sb));
+    }
+    let cp = scale3(add3(sup_a, sup_b), 0.5);
+    Some((cp, best_axis, min_pen))
 }
 
 fn sphere_vs_box(

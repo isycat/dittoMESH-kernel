@@ -742,6 +742,18 @@ uint32_t dm_rigid_world_add_box(DmRigidWorld* w, float x, float y, float z, floa
 int32_t dm_rigid_world_step(DmRigidWorld* w, float dt, uint32_t substeps);
 int32_t dm_rigid_world_get_pose(const DmRigidWorld* w, uint32_t body_idx, float* out_pos3, float* out_quat4);
 
+/* --- Additional Primitives, Curves/NURBS/Metaballs, Data Transfer, Dual Mesh & Cloth Self-Collision --- */
+DmMeshId dm_mesh_create_uv_sphere(DmScene* scene, float radius, uint32_t segments, uint32_t rings);
+DmMeshId dm_mesh_create_cylinder(DmScene* scene, float radius, float depth, uint32_t vertices, uint32_t cap_ends);
+DmMeshId dm_mesh_create_cone(DmScene* scene, float radius_bottom, float radius_top, float depth, uint32_t vertices, uint32_t cap_ends);
+DmMeshId dm_mesh_create_capsule(DmScene* scene, float radius, float height, uint32_t segments, uint32_t hemi_rings);
+DmMeshId dm_mesh_create_bezier_tube(DmScene* scene, const float* points_xyz, uint32_t point_count, uint32_t cyclic, uint32_t samples_per_seg, float radius, uint32_t sides, uint32_t fill_caps);
+DmMeshId dm_mesh_create_metaballs(DmScene* scene, const float* balls_xyzr, uint32_t ball_count, float threshold, float voxel_size);
+DmMeshId dm_mesh_dual(DmScene* scene, DmMeshId mesh_id);
+uint32_t dm_mesh_transfer_data(DmScene* scene, DmMeshId source_id, DmMeshId target_id, uint32_t flags, float max_distance);
+int32_t dm_mesh_apply_transform(DmScene* scene, DmMeshId mesh_id);
+int32_t dm_cloth_set_self_collision(DmClothSim* sim, uint32_t enabled, float self_thickness);
+
 #ifdef __cplusplus
 }
 #endif

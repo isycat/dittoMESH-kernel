@@ -229,8 +229,9 @@ fn subdivide_catmull_clark_once(
             let v_cur = ring[i];
             let v_next = ring[(i + 1) % k];
             let v_prev = ring[(i + k - 1) % k];
-            let e_next = topo.find_edge(v_cur, v_next).unwrap();
-            let e_prev = topo.find_edge(v_prev, v_cur).unwrap();
+            let (Some(e_next), Some(e_prev)) = (topo.find_edge(v_cur, v_next), topo.find_edge(v_prev, v_cur)) else {
+                continue;
+            };
             let ev_next = edge_vert_id[e_next as usize];
             let ev_prev = edge_vert_id[e_prev as usize];
             new_topo.add_face(&[v_cur, ev_next, fv, ev_prev]);

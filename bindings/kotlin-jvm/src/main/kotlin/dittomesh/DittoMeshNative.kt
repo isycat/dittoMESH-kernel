@@ -615,6 +615,16 @@ class DittoMeshNative(libraryPath: Path) : AutoCloseable {
     val dmRigidWorldAddSphere: MethodHandle = downcall("dm_rigid_world_add_sphere", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT))
     val dmRigidWorldStep: MethodHandle = downcall("dm_rigid_world_step", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_INT))
     val dmRigidWorldGetPose: MethodHandle = downcall("dm_rigid_world_get_pose", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS))
+    val dmMeshCreateUvSphere: MethodHandle = downcall("dm_mesh_create_uv_sphere", FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT))
+    val dmMeshCreateCylinder: MethodHandle = downcall("dm_mesh_create_cylinder", FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT))
+    val dmMeshCreateCone: MethodHandle = downcall("dm_mesh_create_cone", FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT))
+    val dmMeshCreateCapsule: MethodHandle = downcall("dm_mesh_create_capsule", FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT))
+    val dmMeshCreateBezierTube: MethodHandle = downcall("dm_mesh_create_bezier_tube", FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT))
+    val dmMeshCreateMetaballs: MethodHandle = downcall("dm_mesh_create_metaballs", FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT))
+    val dmMeshDual: MethodHandle = downcall("dm_mesh_dual", FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG))
+    val dmMeshTransferData: MethodHandle = downcall("dm_mesh_transfer_data", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT, ValueLayout.JAVA_FLOAT))
+    val dmMeshApplyTransform: MethodHandle = downcall("dm_mesh_apply_transform", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG))
+    val dmClothSetSelfCollision: MethodHandle = downcall("dm_cloth_set_self_collision", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_FLOAT))
 
     override fun close() {
         arena.close()

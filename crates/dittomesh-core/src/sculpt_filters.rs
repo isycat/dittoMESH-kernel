@@ -195,7 +195,7 @@ pub fn apply_mesh_filter(
     iterations: u32,
 ) -> u32 {
     let vc = geom.vertex_count();
-    if vc == 0 || iterations == 0 {
+    if vc == 0 || iterations == 0 || !strength.is_finite() {
         return 0;
     }
     if let Some(u) = undo {

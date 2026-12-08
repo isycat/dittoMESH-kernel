@@ -4032,6 +4032,113 @@ pub unsafe extern "C" fn dm_rigid_world_get_pose(
     1
 }
 
+// ============================================================================
+// Additional Primitives, Curves/NURBS/Metaballs, Data Transfer & Dual Mesh
+// ============================================================================
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mesh_create_uv_sphere(scene: *mut DmScene, radius: f32, segments: u32, rings: u32) -> u64 {
+    if scene.is_null() { return DM_INVALID_MESH_ID; }
+    unsafe { (*scene).inner.add_mesh(dittomesh_core::primitives::make_uv_sphere(radius, segments, rings)) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mesh_create_cylinder(scene: *mut DmScene, radius: f32, depth: f32, vertices: u32, cap_ends: u32) -> u64 {
+    if scene.is_null() { return DM_INVALID_MESH_ID; }
+    unsafe { (*scene).inner.add_mesh(dittomesh_core::primitives::make_cylinder(radius, depth, vertices, cap_ends != 0)) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mesh_create_cone(scene: *mut DmScene, radius_bottom: f32, radius_top: f32, depth: f32, vertices: u32, cap_ends: u32) -> u64 {
+    if scene.is_null() { return DM_INVALID_MESH_ID; }
+    unsafe { (*scene).inner.add_mesh(dittomesh_core::primitives::make_cone(radius_bottom, radius_top, depth, vertices, cap_ends != 0)) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mesh_create_capsule(scene: *mut DmScene, radius: f32, height: f32, segments: u32, hemi_rings: u32) -> u64 {
+    if scene.is_null() { return DM_INVALID_MESH_ID; }
+    unsafe { (*scene).inner.add_mesh(dittomesh_core::primitives::make_capsule(radius, height, segments, hemi_rings)) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mesh_create_bezier_tube(
+    scene: *mut DmScene,
+    points_xyz: *const f32,
+    point_count: u32,
+    cyclic: u32,
+    samples_per_seg: u32,
+    radius: f32,
+    sides: u32,
+    fill_caps: u32,
+) -> u64 {
+    if scene.is_null() || points_xyz.is_null() || point_count < 2 { return DM_INVALID_MESH_ID; }
+    let raw = unsafe { slice::from_raw_parts(points_xyz, point_count as usize * 3) };
+    let pts: Vec<[f32; 3]> = raw.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect();
+    let spline = dittomesh_core::BezierSpline3D::from_catmull_points(&pts, cyclic != 0);
+    let mesh = spline.to_tube_mesh(samples_per_seg, radius, sides, fill_caps != 0);
+    unsafe { (*scene).inner.add_mesh(mesh) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mesh_create_metaballs(
+    scene: *mut DmScene,
+    balls_xyzr: *const f32,
+    ball_count: u32,
+    threshold: f32,
+    voxel_size: f32,
+) -> u64 {
+    if scene.is_null() || balls_xyzr.is_null() || ball_count == 0 { return DM_INVALID_MESH_ID; }
+    let raw = unsafe { slice::from_raw_parts(balls_xyzr, ball_count as usize * 4) };
+    let mut field = dittomesh_core::MetaballField::new(threshold);
+    for c in raw.chunks_exact(4) {
+        let neg = c[3] < 0.0;
+        field.add_ball([c[0], c[1], c[2]], c[3].abs(), neg);
+    }
+    let mesh = field.to_mesh(voxel_size);
+    unsafe { (*scene).inner.add_mesh(mesh) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mesh_dual(scene: *mut DmScene, mesh_id: u64) -> u64 {
+    if scene.is_null() { return DM_INVALID_MESH_ID; }
+    let Some(src) = (unsafe { (*scene).inner.get(mesh_id) }) else { return DM_INVALID_MESH_ID; };
+    let dual = dittomesh_core::dual_mesh(src);
+    unsafe { (*scene).inner.add_mesh(dual) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mesh_transfer_data(
+    scene: *mut DmScene,
+    source_id: u64,
+    target_id: u64,
+    flags: u32,
+    max_distance: f32,
+) -> u32 {
+    if scene.is_null() || source_id == target_id { return 0; }
+    let inner = unsafe { &mut (*scene).inner };
+    let Some(src) = inner.get(source_id).cloned() else { return 0; };
+    let Some(dst) = inner.get_mut(target_id) else { return 0; };
+    let max_d = if max_distance > 0.0 && max_distance.is_finite() { Some(max_distance) } else { None };
+    dittomesh_core::transfer_mesh_data(&src, dst, dittomesh_core::DataTransferFlags(flags), max_d)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mesh_apply_transform(scene: *mut DmScene, mesh_id: u64) -> i32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    dittomesh_core::apply_mesh_transform(mesh);
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_cloth_set_self_collision(sim: *mut DmClothSim, enabled: u32, self_thickness: f32) -> i32 {
+    if sim.is_null() { return 0; }
+    let p = unsafe { &mut (*sim).inner.params };
+    p.enable_self_collision = enabled != 0;
+    p.self_thickness = self_thickness.max(1e-4);
+    1
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

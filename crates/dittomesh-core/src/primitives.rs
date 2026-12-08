@@ -228,6 +228,314 @@ pub fn make_torus(major_radius: f32, minor_radius: f32, major_segs: u32, minor_s
     Mesh::from_polygons("Torus", &verts, &offsets, &flat)
 }
 
+/// Builds a quad plane in the XZ plane with clean UV0.
+pub fn make_plane(size: f32) -> Mesh {
+    make_grid(size.max(1e-4), size.max(1e-4), 1, 1)
+}
+
+/// Builds a circular disk/ngon or triangle-fan circle in the XZ plane (`fill_type`: 0=none/fan, 1=ngon, 2=trifan).
+pub fn make_circle(radius: f32, vertices: u32, fill_ngon: bool) -> Mesh {
+    let n = vertices.clamp(3, 256) as usize;
+    let r = radius.max(1e-4);
+    let mut verts = Vec::with_capacity(n + 1);
+    let mut uvs = Vec::with_capacity(n + 1);
+    for i in 0..n {
+        let a = (i as f32 / n as f32) * TAU;
+        let (sa, ca) = a.sin_cos();
+        verts.push([ca * r, 0.0, sa * r]);
+        uvs.push([0.5 + 0.5 * ca, 0.5 + 0.5 * sa]);
+    }
+    let mut offsets = vec![0u32];
+    let mut flat = Vec::new();
+    if fill_ngon {
+        // CCW from +Y: reverse angle order
+        for i in (0..n).rev() {
+            flat.push(i as u32);
+        }
+        offsets.push(flat.len() as u32);
+    } else {
+        let center = n as u32;
+        verts.push([0.0, 0.0, 0.0]);
+        uvs.push([0.5, 0.5]);
+        for i in 0..n {
+            let ni = (i + 1) % n;
+            flat.extend_from_slice(&[center, ni as u32, i as u32]);
+            offsets.push(flat.len() as u32);
+        }
+    }
+    let mut mesh = Mesh::from_polygons("Circle", &verts, &offsets, &flat);
+    if let AttrColumn::Vec2(col) =
+        mesh.attrs.ensure_column(AttrDomain::Vertex, semantic::UV0, AttrType::Vec2, verts.len())
+    {
+        *col = uvs;
+    }
+    mesh
+}
+
+/// Builds a standard Blender UV Sphere (`segments` meridians x `rings` latitudes) with clean poles and UV0.
+pub fn make_uv_sphere(radius: f32, segments: u32, rings: u32) -> Mesh {
+    let segs = segments.clamp(3, 256) as usize;
+    let rgs = rings.clamp(3, 128) as usize;
+    let r = radius.max(1e-4);
+    let mut verts = Vec::with_capacity(2 + (rgs - 1) * segs);
+    let mut uvs = Vec::with_capacity(2 + (rgs - 1) * segs);
+
+    // Top pole (0) and bottom pole (1)
+    verts.push([0.0, r, 0.0]);
+    uvs.push([0.5, 1.0]);
+    verts.push([0.0, -r, 0.0]);
+    uvs.push([0.5, 0.0]);
+
+    for ri in 1..rgs {
+        let v = 1.0 - (ri as f32 / rgs as f32);
+        let phi = (ri as f32 / rgs as f32) * std::f32::consts::PI;
+        let (sp, cp) = phi.sin_cos();
+        for si in 0..segs {
+            let u = si as f32 / segs as f32;
+            let theta = u * TAU;
+            let (st, ct) = theta.sin_cos();
+            verts.push([r * sp * ct, r * cp, r * sp * st]);
+            uvs.push([u, v]);
+        }
+    }
+
+    let mut offsets = vec![0u32];
+    let mut flat = Vec::new();
+    let ring_start = |ri: usize| -> u32 { (2 + (ri - 1) * segs) as u32 };
+
+    // Top cap triangles
+    for si in 0..segs {
+        let nsi = (si + 1) % segs;
+        flat.extend_from_slice(&[0, ring_start(1) + nsi as u32, ring_start(1) + si as u32]);
+        offsets.push(flat.len() as u32);
+    }
+    // Middle quads
+    for ri in 1..(rgs - 1) {
+        let r0 = ring_start(ri);
+        let r1 = ring_start(ri + 1);
+        for si in 0..segs {
+            let nsi = (si + 1) % segs;
+            flat.extend_from_slice(&[r0 + si as u32, r0 + nsi as u32, r1 + nsi as u32, r1 + si as u32]);
+            offsets.push(flat.len() as u32);
+        }
+    }
+    // Bottom cap triangles
+    let last_r = ring_start(rgs - 1);
+    for si in 0..segs {
+        let nsi = (si + 1) % segs;
+        flat.extend_from_slice(&[1, last_r + si as u32, last_r + nsi as u32]);
+        offsets.push(flat.len() as u32);
+    }
+
+    let mut mesh = Mesh::from_polygons("UvSphere", &verts, &offsets, &flat);
+    if let AttrColumn::Vec2(col) =
+        mesh.attrs.ensure_column(AttrDomain::Vertex, semantic::UV0, AttrType::Vec2, verts.len())
+    {
+        *col = uvs;
+    }
+    mesh
+}
+
+/// Builds a cylinder or truncated cone/frustum along Y (`radius_bottom`, `radius_top`, `depth`, `vertices`, `cap_ends`).
+pub fn make_cone(radius_bottom: f32, radius_top: f32, depth: f32, vertices: u32, cap_ends: bool) -> Mesh {
+    let segs = vertices.clamp(3, 256) as usize;
+    let rb = radius_bottom.max(0.0);
+    let rt = radius_top.max(0.0);
+    let hy = depth.max(1e-4) * 0.5;
+    let mut verts = Vec::new();
+    let mut uvs = Vec::new();
+    let mut offsets = vec![0u32];
+    let mut flat = Vec::new();
+
+    if rb <= 1e-6 && rt <= 1e-6 {
+        return make_cube(depth.max(1e-4));
+    }
+
+    if rt <= 1e-6 {
+        // Pointed cone: bottom ring + apex
+        let apex = segs as u32;
+        for i in 0..segs {
+            let u = i as f32 / segs as f32;
+            let (s, c) = (u * TAU).sin_cos();
+            verts.push([c * rb, -hy, s * rb]);
+            uvs.push([u, 0.0]);
+        }
+        verts.push([0.0, hy, 0.0]);
+        uvs.push([0.5, 1.0]);
+        for i in 0..segs {
+            let ni = (i + 1) % segs;
+            flat.extend_from_slice(&[i as u32, apex, ni as u32]);
+            offsets.push(flat.len() as u32);
+        }
+        if cap_ends {
+            let bc = verts.len() as u32;
+            verts.push([0.0, -hy, 0.0]);
+            uvs.push([0.5, 0.5]);
+            for i in 0..segs {
+                let ni = (i + 1) % segs;
+                flat.extend_from_slice(&[bc, i as u32, ni as u32]);
+                offsets.push(flat.len() as u32);
+            }
+        }
+    } else if rb <= 1e-6 {
+        // Inverted cone: top ring + bottom apex
+        let apex = segs as u32;
+        for i in 0..segs {
+            let u = i as f32 / segs as f32;
+            let (s, c) = (u * TAU).sin_cos();
+            verts.push([c * rt, hy, s * rt]);
+            uvs.push([u, 1.0]);
+        }
+        verts.push([0.0, -hy, 0.0]);
+        uvs.push([0.5, 0.0]);
+        for i in 0..segs {
+            let ni = (i + 1) % segs;
+            flat.extend_from_slice(&[i as u32, ni as u32, apex]);
+            offsets.push(flat.len() as u32);
+        }
+        if cap_ends {
+            let tc = verts.len() as u32;
+            verts.push([0.0, hy, 0.0]);
+            uvs.push([0.5, 0.5]);
+            for i in 0..segs {
+                let ni = (i + 1) % segs;
+                flat.extend_from_slice(&[tc, ni as u32, i as u32]);
+                offsets.push(flat.len() as u32);
+            }
+        }
+    } else {
+        // Cylinder or Frustum
+        for i in 0..segs {
+            let u = i as f32 / segs as f32;
+            let (s, c) = (u * TAU).sin_cos();
+            verts.push([c * rb, -hy, s * rb]);
+            uvs.push([u, 0.0]);
+        }
+        for i in 0..segs {
+            let u = i as f32 / segs as f32;
+            let (s, c) = (u * TAU).sin_cos();
+            verts.push([c * rt, hy, s * rt]);
+            uvs.push([u, 1.0]);
+        }
+        for i in 0..segs {
+            let ni = (i + 1) % segs;
+            let b0 = i as u32;
+            let b1 = ni as u32;
+            let t0 = (segs + i) as u32;
+            let t1 = (segs + ni) as u32;
+            flat.extend_from_slice(&[b0, t0, t1, b1]);
+            offsets.push(flat.len() as u32);
+        }
+        if cap_ends {
+            let bc = verts.len() as u32;
+            verts.push([0.0, -hy, 0.0]);
+            uvs.push([0.5, 0.5]);
+            let tc = verts.len() as u32;
+            verts.push([0.0, hy, 0.0]);
+            uvs.push([0.5, 0.5]);
+            for i in 0..segs {
+                let ni = (i + 1) % segs;
+                flat.extend_from_slice(&[bc, i as u32, ni as u32]);
+                offsets.push(flat.len() as u32);
+                flat.extend_from_slice(&[tc, (segs + ni) as u32, (segs + i) as u32]);
+                offsets.push(flat.len() as u32);
+            }
+        }
+    }
+
+    let mut mesh = Mesh::from_polygons("Cone", &verts, &offsets, &flat);
+    if let AttrColumn::Vec2(col) =
+        mesh.attrs.ensure_column(AttrDomain::Vertex, semantic::UV0, AttrType::Vec2, verts.len())
+    {
+        *col = uvs;
+    }
+    mesh
+}
+
+/// Builds a cylinder along Y (`radius`, `depth`, `vertices`, `cap_ends`) with clean UV0.
+pub fn make_cylinder(radius: f32, depth: f32, vertices: u32, cap_ends: bool) -> Mesh {
+    let mut m = make_cone(radius.max(1e-4), radius.max(1e-4), depth, vertices, cap_ends);
+    m.name = "Cylinder".into();
+    m
+}
+
+/// Builds a watertight capsule along Y (`radius`, cylinder body `height`, `segments`, hemisphere `rings`).
+pub fn make_capsule(radius: f32, height: f32, segments: u32, hemi_rings: u32) -> Mesh {
+    let segs = segments.clamp(3, 128) as usize;
+    let hr = hemi_rings.clamp(2, 32) as usize;
+    let r = radius.max(1e-4);
+    let half_h = height.max(0.0) * 0.5;
+    let mut verts = Vec::new();
+    let mut uvs = Vec::new();
+
+    // Top pole (0), Bottom pole (1)
+    verts.push([0.0, half_h + r, 0.0]);
+    uvs.push([0.5, 1.0]);
+    verts.push([0.0, -half_h - r, 0.0]);
+    uvs.push([0.5, 0.0]);
+
+    let mut ring_starts = Vec::new();
+    // Upper hemisphere rings (1..=hr)
+    for ri in 1..=hr {
+        let phi = (ri as f32 / hr as f32) * (std::f32::consts::FRAC_PI_2);
+        let (sp, cp) = phi.sin_cos();
+        let y = half_h + r * cp;
+        let v = 1.0 - 0.35 * (ri as f32 / hr as f32);
+        ring_starts.push(verts.len() as u32);
+        for si in 0..segs {
+            let u = si as f32 / segs as f32;
+            let (st, ct) = (u * TAU).sin_cos();
+            verts.push([r * sp * ct, y, r * sp * st]);
+            uvs.push([u, v]);
+        }
+    }
+    // Lower hemisphere rings (0..hr)
+    for ri in 0..hr {
+        let phi = std::f32::consts::FRAC_PI_2 + (ri as f32 / hr as f32) * std::f32::consts::FRAC_PI_2;
+        let (sp, cp) = phi.sin_cos();
+        let y = -half_h + r * cp;
+        let v = 0.35 * (1.0 - ri as f32 / hr as f32);
+        ring_starts.push(verts.len() as u32);
+        for si in 0..segs {
+            let u = si as f32 / segs as f32;
+            let (st, ct) = (u * TAU).sin_cos();
+            verts.push([r * sp * ct, y, r * sp * st]);
+            uvs.push([u, v]);
+        }
+    }
+
+    let mut offsets = vec![0u32];
+    let mut flat = Vec::new();
+    let first_r = ring_starts[0];
+    for si in 0..segs {
+        let nsi = (si + 1) % segs;
+        flat.extend_from_slice(&[0, first_r + nsi as u32, first_r + si as u32]);
+        offsets.push(flat.len() as u32);
+    }
+    for w in ring_starts.windows(2) {
+        let (r0, r1) = (w[0], w[1]);
+        for si in 0..segs {
+            let nsi = (si + 1) % segs;
+            flat.extend_from_slice(&[r0 + si as u32, r0 + nsi as u32, r1 + nsi as u32, r1 + si as u32]);
+            offsets.push(flat.len() as u32);
+        }
+    }
+    let last_r = *ring_starts.last().unwrap();
+    for si in 0..segs {
+        let nsi = (si + 1) % segs;
+        flat.extend_from_slice(&[1, last_r + si as u32, last_r + nsi as u32]);
+        offsets.push(flat.len() as u32);
+    }
+
+    let mut mesh = Mesh::from_polygons("Capsule", &verts, &offsets, &flat);
+    if let AttrColumn::Vec2(col) =
+        mesh.attrs.ensure_column(AttrDomain::Vertex, semantic::UV0, AttrType::Vec2, verts.len())
+    {
+        *col = uvs;
+    }
+    mesh
+}
+
 #[inline]
 fn normalize_scaled(p: [f32; 3], radius: f32) -> [f32; 3] {
     let len = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt().max(1e-12);

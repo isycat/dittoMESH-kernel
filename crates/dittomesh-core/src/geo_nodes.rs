@@ -21,6 +21,9 @@ use std::f32::consts::TAU;
 
 use crate::attr::{AttrColumn, AttrDomain, AttrType, semantic};
 use crate::boolean::{BooleanOp, mesh_boolean};
+use crate::curves::{BezierSpline3D, MetaballField, NurbsSurface3D};
+use crate::data_transfer::{DataTransferFlags, dual_mesh, transfer_mesh_data};
+use crate::edit_b5::TriangulateMethod;
 use crate::geometry::GeometryStore;
 use crate::menu_ops::shade_faces;
 use crate::primitives;
@@ -63,9 +66,23 @@ pub enum GeoNodeOp {
     PrimitiveGrid { width: f32, depth: f32, cols: u32, rows: u32 },
     PrimitiveIcosphere { radius: f32, subdivisions: u32 },
     PrimitiveTorus { major_radius: f32, minor_radius: f32, major_segs: u32, minor_segs: u32 },
+    PrimitiveUvSphere { radius: f32, segments: u32, rings: u32 },
+    PrimitiveCylinder { radius: f32, depth: f32, vertices: u32, cap_ends: bool },
+    PrimitiveCone { radius_bottom: f32, radius_top: f32, depth: f32, vertices: u32, cap_ends: bool },
+    PrimitiveCapsule { radius: f32, height: f32, segments: u32, hemi_rings: u32 },
     CurveLine { start: [f32; 3], end: [f32; 3], count: u32 },
     CurveCircle { radius: f32, resolution: u32 },
     CurveHelix { radius: f32, height: f32, turns: f32, resolution: u32 },
+    CurveBezier { spline: BezierSpline3D, samples_per_segment: u32 },
+    NurbsSurface { surface: NurbsSurface3D, res_u: u32, res_v: u32 },
+    MetaballMesh { field: MetaballField, voxel_size: f32 },
+    DualMesh { input: GeoNodeId },
+    TransferData { source: GeoNodeId, target: GeoNodeId, flags: u32, max_distance: Option<f32> },
+    ConvexHull { input: GeoNodeId },
+    Triangulate { input: GeoNodeId },
+    Solidify { input: GeoNodeId, thickness: f32, offset: f32 },
+    FlipFaces { input: GeoNodeId },
+    MeshToPoints { input: GeoNodeId },
     CurveToMesh {
         curve: GeoNodeId,
         profile_radius: f32,
@@ -149,11 +166,24 @@ impl GeoNodeOp {
             | GeoNodeOp::PrimitiveGrid { .. }
             | GeoNodeOp::PrimitiveIcosphere { .. }
             | GeoNodeOp::PrimitiveTorus { .. }
+            | GeoNodeOp::PrimitiveUvSphere { .. }
+            | GeoNodeOp::PrimitiveCylinder { .. }
+            | GeoNodeOp::PrimitiveCone { .. }
+            | GeoNodeOp::PrimitiveCapsule { .. }
             | GeoNodeOp::CurveLine { .. }
             | GeoNodeOp::CurveCircle { .. }
-            | GeoNodeOp::CurveHelix { .. } => Vec::new(),
+            | GeoNodeOp::CurveHelix { .. }
+            | GeoNodeOp::CurveBezier { .. }
+            | GeoNodeOp::NurbsSurface { .. }
+            | GeoNodeOp::MetaballMesh { .. } => Vec::new(),
             GeoNodeOp::CurveToMesh { curve, .. } => vec![*curve],
-            GeoNodeOp::Transform { input, .. }
+            GeoNodeOp::DualMesh { input }
+            | GeoNodeOp::ConvexHull { input }
+            | GeoNodeOp::Triangulate { input }
+            | GeoNodeOp::Solidify { input, .. }
+            | GeoNodeOp::FlipFaces { input }
+            | GeoNodeOp::MeshToPoints { input }
+            | GeoNodeOp::Transform { input, .. }
             | GeoNodeOp::SetPositionOffset { input, .. }
             | GeoNodeOp::SetPositionNoise { input, .. }
             | GeoNodeOp::SubdivideMesh { input, .. }
@@ -165,6 +195,7 @@ impl GeoNodeOp {
             | GeoNodeOp::DistributePointsOnFaces { input, .. } => vec![*input],
             GeoNodeOp::JoinGeometry(ids) => ids.clone(),
             GeoNodeOp::Boolean { a, b, .. } => vec![*a, *b],
+            GeoNodeOp::TransferData { source, target, .. } => vec![*source, *target],
             GeoNodeOp::InstanceOnPoints { points, instance, .. } => vec![*points, *instance],
         }
     }
@@ -309,6 +340,75 @@ impl GeoNodeGraph {
                     (*minor_segs).clamp(3, 128),
                 )),
             ),
+            GeoNodeOp::PrimitiveUvSphere { radius, segments, rings } => Ok(GeoValue::Mesh(
+                primitives::make_uv_sphere(radius.max(1e-4), *segments, *rings),
+            )),
+            GeoNodeOp::PrimitiveCylinder { radius, depth, vertices, cap_ends } => Ok(GeoValue::Mesh(
+                primitives::make_cylinder(radius.max(1e-4), depth.max(1e-4), *vertices, *cap_ends),
+            )),
+            GeoNodeOp::PrimitiveCone { radius_bottom, radius_top, depth, vertices, cap_ends } => Ok(GeoValue::Mesh(
+                primitives::make_cone(*radius_bottom, *radius_top, depth.max(1e-4), *vertices, *cap_ends),
+            )),
+            GeoNodeOp::PrimitiveCapsule { radius, height, segments, hemi_rings } => Ok(GeoValue::Mesh(
+                primitives::make_capsule(radius.max(1e-4), height.max(0.0), *segments, *hemi_rings),
+            )),
+            GeoNodeOp::CurveBezier { spline, samples_per_segment } => {
+                let pts = spline.sample(*samples_per_segment).into_iter().map(|s| s.pos).collect();
+                Ok(GeoValue::Curve { points: pts, cyclic: spline.cyclic })
+            }
+            GeoNodeOp::NurbsSurface { surface, res_u, res_v } => {
+                Ok(GeoValue::Mesh(surface.to_mesh(*res_u, *res_v)))
+            }
+            GeoNodeOp::MetaballMesh { field, voxel_size } => {
+                Ok(GeoValue::Mesh(field.to_mesh(*voxel_size)))
+            }
+            GeoNodeOp::DualMesh { input } => {
+                let src = self.get_cached(*input)?.clone().into_mesh();
+                Ok(GeoValue::Mesh(dual_mesh(&src)))
+            }
+            GeoNodeOp::TransferData { source, target, flags, max_distance } => {
+                let src = self.get_cached(*source)?.clone().into_mesh();
+                let mut dst = self.get_cached(*target)?.clone().into_mesh();
+                transfer_mesh_data(&src, &mut dst, DataTransferFlags(*flags), *max_distance);
+                Ok(GeoValue::Mesh(dst))
+            }
+            GeoNodeOp::ConvexHull { input } => {
+                let mut out = self.get_cached(*input)?.clone().into_mesh();
+                let _ = out.convex_hull();
+                Ok(GeoValue::Mesh(out))
+            }
+            GeoNodeOp::Triangulate { input } => {
+                let mut out = self.get_cached(*input)?.clone().into_mesh();
+                let _ = out.triangulate_faces(TriangulateMethod::Beauty);
+                Ok(GeoValue::Mesh(out))
+            }
+            GeoNodeOp::Solidify { input, thickness, offset } => {
+                let mut out = self.get_cached(*input)?.clone().into_mesh();
+                let _ = out.solidify(*thickness, *offset);
+                Ok(GeoValue::Mesh(out))
+            }
+            GeoNodeOp::FlipFaces { input } => {
+                let mut out = self.get_cached(*input)?.clone().into_mesh();
+                let _ = out.flip_normals();
+                Ok(GeoValue::Mesh(out))
+            }
+            GeoNodeOp::MeshToPoints { input } => {
+                let src = self.get_cached(*input)?.clone().into_mesh();
+                let vc = src.geom.vertex_count();
+                let mut pc = PointCloud::default();
+                pc.positions.reserve(vc);
+                pc.normals.reserve(vc);
+                pc.rotations.reserve(vc);
+                pc.scales.reserve(vc);
+                for i in 0..vc {
+                    let n = norm3([src.geom.nx[i], src.geom.ny[i], src.geom.nz[i]]);
+                    pc.positions.push([src.geom.px[i], src.geom.py[i], src.geom.pz[i]]);
+                    pc.normals.push(n);
+                    pc.rotations.push(quat_from_two_vectors([0.0, 1.0, 0.0], n));
+                    pc.scales.push([1.0; 3]);
+                }
+                Ok(GeoValue::Points(pc))
+            }
             GeoNodeOp::CurveLine { start, end, count } => {
                 let n = (*count).clamp(2, 1024) as usize;
                 let mut pts = Vec::with_capacity(n);
