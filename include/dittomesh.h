@@ -693,6 +693,55 @@ DmMeshId dm_cad_ingest_tessellation(
 DmCadFaceRef dm_cad_provenance_of_face(const DmScene* scene, DmMeshId mesh_id, uint32_t mesh_face);
 uint32_t dm_cad_select_by_face(DmScene* scene, DmMeshId mesh_id, uint64_t body_id, uint32_t cad_face_id);
 
+/* --- Zero-Dep Scene Interchange (glTF 2.0 GLB / USD ASCII / FBX ASCII) & OpenEXR/PNG --- */
+void dm_bytes_free(uint8_t* ptr, size_t len);
+uint8_t* dm_io_export_glb_scene(const DmScene* scene, DmMeshId mesh_id, const DmSkeleton* skel, size_t* out_len);
+DmMeshId dm_io_import_glb_scene(DmScene* scene, const uint8_t* bytes, size_t len, DmSkeleton** out_skel);
+uint8_t* dm_io_export_usda(const DmScene* scene, DmMeshId mesh_id, const DmSkeleton* skel, size_t* out_len);
+DmMeshId dm_io_import_usda(DmScene* scene, const uint8_t* bytes, size_t len, DmSkeleton** out_skel);
+uint8_t* dm_io_export_fbx_ascii(const DmScene* scene, DmMeshId mesh_id, const DmSkeleton* skel, size_t* out_len);
+DmMeshId dm_io_import_fbx_ascii(DmScene* scene, const uint8_t* bytes, size_t len, DmSkeleton** out_skel);
+uint8_t* dm_mat_stack_export_exr(const DmMaterialStack* stack, uint32_t use_half_f16, size_t* out_len);
+uint8_t* dm_mat_stack_export_png(const DmMaterialStack* stack, uint32_t channel_idx, uint32_t bits16, uint32_t srgb, size_t* out_len);
+
+/* --- Bezier F-Curve & NLA Multi-Track Animation Engine --- */
+typedef struct DmNlaStack DmNlaStack;
+DmNlaStack* dm_nla_create(void);
+void dm_nla_destroy(DmNlaStack* stack);
+uint32_t dm_nla_add_track(DmNlaStack* stack, const char* name);
+int32_t dm_nla_add_fcurve_strip(DmNlaStack* stack, uint32_t track_idx, float start_frame, float end_frame, uint32_t blend_mode, float influence, const char* data_path, const float* frames, const float* values, uint32_t key_count);
+float dm_nla_evaluate_scalar(const DmNlaStack* stack, float frame, const char* data_path);
+uint32_t dm_nla_apply_to_shape_keys(const DmNlaStack* stack, DmScene* scene, DmMeshId mesh_id, float frame);
+
+/* --- General Procedural Geometry Nodes DAG VM --- */
+typedef struct DmGeoGraph DmGeoGraph;
+DmGeoGraph* dm_geo_graph_create(void);
+void dm_geo_graph_destroy(DmGeoGraph* g);
+uint32_t dm_geo_graph_add_cube(DmGeoGraph* g, float size);
+uint32_t dm_geo_graph_add_icosphere(DmGeoGraph* g, float radius, uint32_t subdivisions);
+uint32_t dm_geo_graph_add_curve_helix(DmGeoGraph* g, float radius, float height, float turns, uint32_t resolution);
+uint32_t dm_geo_graph_add_curve_to_mesh(DmGeoGraph* g, uint32_t curve_node, float profile_radius, uint32_t profile_sides, uint32_t fill_caps);
+uint32_t dm_geo_graph_add_set_position_noise(DmGeoGraph* g, uint32_t input, float scale, float amplitude, uint32_t octaves, uint32_t seed, uint32_t along_normal);
+uint32_t dm_geo_graph_add_distribute_points(DmGeoGraph* g, uint32_t input, uint32_t count, float min_distance, uint32_t seed);
+uint32_t dm_geo_graph_add_instance_on_points(DmGeoGraph* g, uint32_t points, uint32_t instance, uint32_t align_to_normal, float scale_min, float scale_max, uint32_t random_yaw, uint32_t seed);
+void dm_geo_graph_set_output(DmGeoGraph* g, uint32_t node_id);
+DmMeshId dm_geo_graph_evaluate_into_scene(DmGeoGraph* g, DmScene* scene);
+
+/* --- XPBD Cloth / Soft-Body & 3D Rigid-Body Physics Solvers --- */
+typedef struct DmClothSim DmClothSim;
+typedef struct DmRigidWorld DmRigidWorld;
+DmClothSim* dm_cloth_create(const DmScene* scene, DmMeshId mesh_id, uint32_t use_pressure, float pressure, float stretch_compliance, float bend_compliance);
+void dm_cloth_destroy(DmClothSim* sim);
+uint32_t dm_cloth_pin_y_above(DmClothSim* sim, const DmScene* scene, DmMeshId mesh_id, float y_min);
+int32_t dm_cloth_set_wind(DmClothSim* sim, float wx, float wy, float wz, float drag);
+int32_t dm_cloth_step(DmClothSim* sim, DmScene* scene, DmMeshId mesh_id, float dt, uint32_t substeps, uint32_t has_sphere, float cx, float cy, float cz, float radius, uint32_t has_ground, float ground_y);
+DmRigidWorld* dm_rigid_world_create(float gravity_y, uint32_t has_ground, float ground_y);
+void dm_rigid_world_destroy(DmRigidWorld* w);
+uint32_t dm_rigid_world_add_sphere(DmRigidWorld* w, float x, float y, float z, float radius, float mass, float restitution, float friction);
+uint32_t dm_rigid_world_add_box(DmRigidWorld* w, float x, float y, float z, float hx, float hy, float hz, float mass, float restitution, float friction);
+int32_t dm_rigid_world_step(DmRigidWorld* w, float dt, uint32_t substeps);
+int32_t dm_rigid_world_get_pose(const DmRigidWorld* w, uint32_t body_idx, float* out_pos3, float* out_quat4);
+
 #ifdef __cplusplus
 }
 #endif

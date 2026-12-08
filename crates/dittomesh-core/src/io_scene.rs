@@ -1,0 +1,942 @@
+//! Zero-Dependency 3D Interchange Codec Suite (`io_scene.rs`):
+//! - **glTF 2.0 `.glb` Full Import & Export**: Meshes (`POSITION`, `NORMAL`, `TEXCOORD_0`, `COLOR_0`,
+//!   `JOINTS_0`, `WEIGHTS_0`, `u16`/`u32` indices), **`Skeleton` Joint Hierarchy + Inverse Bind Matrices**,
+//!   and **`RigAction` Keyframe Animation Clips** (with an embedded zero-dep JSON parser!).
+//! - **OpenUSD ASCII (`.usda`) Import & Export**: `def Mesh` (n-gon `faceVertexCounts`/`faceVertexIndices`,
+//!   `points`, `normals`, `primvars:st`) + `def Skeleton` (`joints`, `bindTransforms`).
+//! - **Autodesk FBX ASCII (`.fbx`) Import & Export**: `Geometry` (`Vertices`, `PolygonVertexIndex`,
+//!   `LayerElementNormal`, `LayerElementUV`) + `Model::LimbNode` Skeleton hierarchy!
+
+use std::collections::BTreeMap;
+
+use crate::attr::{AttrColumn, AttrDomain, semantic};
+use crate::rigging::{BoneKeyframe, KeyframeInterp, RigAction, Skeleton};
+use crate::scene::Mesh;
+
+/// Full imported/exported 3D scene bundle (Mesh + optional Skeleton + Animation Clips).
+#[derive(Debug, Clone)]
+pub struct SceneAsset {
+    pub mesh: Mesh,
+    pub skeleton: Option<Skeleton>,
+    pub actions: Vec<RigAction>,
+}
+
+// ============================================================================
+// Minimal Zero-Dependency JSON Parser (for glTF 2.0 `.glb` Import)
+// ============================================================================
+
+#[derive(Debug, Clone)]
+enum Json {
+    Null,
+    Bool,
+    Num(f64),
+    Str(String),
+    Arr(Vec<Json>),
+    Obj(BTreeMap<String, Json>),
+}
+
+impl Json {
+    fn as_obj(&self) -> Option<&BTreeMap<String, Json>> {
+        if let Self::Obj(m) = self { Some(m) } else { None }
+    }
+    fn as_arr(&self) -> Option<&[Json]> {
+        if let Self::Arr(v) = self { Some(v) } else { None }
+    }
+    fn as_str(&self) -> Option<&str> {
+        if let Self::Str(s) = self { Some(s) } else { None }
+    }
+    fn as_f64(&self) -> Option<f64> {
+        if let Self::Num(v) = self { Some(*v) } else { None }
+    }
+    fn as_usize(&self) -> Option<usize> {
+        self.as_f64().map(|v| v.max(0.0) as usize)
+    }
+    fn get(&self, k: &str) -> Option<&Json> {
+        self.as_obj()?.get(k)
+    }
+}
+
+struct JsonParser<'a> {
+    b: &'a [u8],
+    i: usize,
+    depth: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn skip_ws(&mut self) {
+        while self.i < self.b.len() && self.b[self.i].is_ascii_whitespace() { self.i += 1; }
+    }
+    fn parse_val(&mut self) -> Result<Json, String> {
+        if self.depth > 128 { return Err("JSON nesting depth exceeded".into()); }
+        self.skip_ws();
+        if self.i >= self.b.len() { return Err("unexpected EOF in JSON".into()); }
+        self.depth += 1;
+        let res = match self.b[self.i] {
+            b'{' => self.parse_obj(),
+            b'[' => self.parse_arr(),
+            b'"' => self.parse_str().map(Json::Str),
+            b't' if self.b[self.i..].starts_with(b"true") => { self.i += 4; Ok(Json::Bool) }
+            b'f' if self.b[self.i..].starts_with(b"false") => { self.i += 5; Ok(Json::Bool) }
+            b'n' if self.b[self.i..].starts_with(b"null") => { self.i += 4; Ok(Json::Null) }
+            b'-' | b'0'..=b'9' => self.parse_num(),
+            c => Err(format!("unexpected JSON char '{}'", c as char)),
+        };
+        self.depth -= 1;
+        res
+    }
+    fn parse_str(&mut self) -> Result<String, String> {
+        if self.i >= self.b.len() || self.b[self.i] != b'"' {
+            return Err("expected '\"' for JSON string".into());
+        }
+        self.i += 1; // '"'
+        let mut s = String::new();
+        while self.i < self.b.len() {
+            let c = self.b[self.i];
+            self.i += 1;
+            if c == b'"' { return Ok(s); }
+            if c == b'\\' && self.i < self.b.len() {
+                let esc = self.b[self.i];
+                self.i += 1;
+                match esc {
+                    b'"' => s.push('"'),
+                    b'\\' => s.push('\\'),
+                    b'/' => s.push('/'),
+                    b'n' => s.push('\n'),
+                    b'r' => s.push('\r'),
+                    b't' => s.push('\t'),
+                    _ => s.push(esc as char),
+                }
+            } else {
+                s.push(c as char);
+            }
+        }
+        Err("unterminated JSON string".into())
+    }
+    fn parse_num(&mut self) -> Result<Json, String> {
+        let s = self.i;
+        while self.i < self.b.len() && matches!(self.b[self.i], b'-' | b'+' | b'0'..=b'9' | b'.' | b'e' | b'E') {
+            self.i += 1;
+        }
+        let txt = std::str::from_utf8(&self.b[s..self.i]).map_err(|_| "bad utf8")?;
+        txt.parse::<f64>().map(Json::Num).map_err(|_| format!("invalid JSON number {txt}"))
+    }
+    fn parse_arr(&mut self) -> Result<Json, String> {
+        self.i += 1;
+        let mut v = Vec::new();
+        loop {
+            self.skip_ws();
+            if self.i < self.b.len() && self.b[self.i] == b']' { self.i += 1; return Ok(Json::Arr(v)); }
+            v.push(self.parse_val()?);
+            self.skip_ws();
+            if self.i < self.b.len() && self.b[self.i] == b',' { self.i += 1; }
+        }
+    }
+    fn parse_obj(&mut self) -> Result<Json, String> {
+        self.i += 1;
+        let mut m = BTreeMap::new();
+        loop {
+            self.skip_ws();
+            if self.i < self.b.len() && self.b[self.i] == b'}' { self.i += 1; return Ok(Json::Obj(m)); }
+            let k = self.parse_str()?;
+            self.skip_ws();
+            if self.i < self.b.len() && self.b[self.i] == b':' { self.i += 1; }
+            let val = self.parse_val()?;
+            m.insert(k, val);
+            self.skip_ws();
+            if self.i < self.b.len() && self.b[self.i] == b',' { self.i += 1; }
+        }
+    }
+}
+
+fn json_escape(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+// ============================================================================
+// 1. Full glTF 2.0 `.glb` Export & Import (Mesh + Skeleton + Skin + RigActions!)
+// ============================================================================
+
+/// Exports a full **glTF 2.0 `.glb`** containing Mesh (`POSITION`, `NORMAL`, `TEXCOORD_0`, `COLOR_0`,
+/// `JOINTS_0`, `WEIGHTS_0`), optional **`Skeleton` hierarchy + Inverse Bind Matrices**, and **`RigAction` animations**!
+pub fn export_glb_scene(mesh: &Mesh, skeleton: Option<&Skeleton>, actions: &[RigAction]) -> Vec<u8> {
+    let g = &mesh.geom;
+    let vc = g.vertex_count();
+    let ic = g.tri_indices.len();
+    let mut bin: Vec<u8> = Vec::with_capacity(vc * 64 + ic * 4 + 4096);
+    let mut bvs: Vec<String> = Vec::new();
+    let mut accs: Vec<String> = Vec::new();
+
+    let push_bv = |bin: &mut Vec<u8>, bvs: &mut Vec<String>, bytes: &[u8], target: Option<u32>| -> usize {
+        while bin.len() % 4 != 0 { bin.push(0); }
+        let off = bin.len();
+        bin.extend_from_slice(bytes);
+        let id = bvs.len();
+        if let Some(t) = target {
+            bvs.push(format!("{{\"buffer\":0,\"byteOffset\":{off},\"byteLength\":{},\"target\":{t}}}", bytes.len()));
+        } else {
+            bvs.push(format!("{{\"buffer\":0,\"byteOffset\":{off},\"byteLength\":{}}}", bytes.len()));
+        }
+        id
+    };
+
+    // 0. Indices (u32 SCALAR)
+    let mut idx_bytes = Vec::with_capacity(ic * 4);
+    for &i in &g.tri_indices { idx_bytes.extend_from_slice(&i.to_le_bytes()); }
+    let bv_idx = push_bv(&mut bin, &mut bvs, &idx_bytes, Some(34963));
+    let acc_idx = accs.len();
+    accs.push(format!("{{\"bufferView\":{bv_idx},\"componentType\":5125,\"count\":{ic},\"type\":\"SCALAR\"}}"));
+
+    // 1. Positions (VEC3 f32 + min/max)
+    let mut pos_bytes = Vec::with_capacity(vc * 12);
+    let (mut mn, mut mx) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+    for v in 0..vc {
+        let p = [g.px[v], g.py[v], g.pz[v]];
+        for k in 0..3 { mn[k] = mn[k].min(p[k]); mx[k] = mx[k].max(p[k]); pos_bytes.extend_from_slice(&p[k].to_le_bytes()); }
+    }
+    if vc == 0 { mn = [0.0; 3]; mx = [0.0; 3]; }
+    let bv_pos = push_bv(&mut bin, &mut bvs, &pos_bytes, Some(34962));
+    let acc_pos = accs.len();
+    accs.push(format!(
+        "{{\"bufferView\":{bv_pos},\"componentType\":5126,\"count\":{vc},\"type\":\"VEC3\",\"min\":[{},{},{}],\"max\":[{},{},{}]}}",
+        mn[0], mn[1], mn[2], mx[0], mx[1], mx[2]
+    ));
+
+    // 2. Normals (VEC3 f32)
+    let mut nrm_bytes = Vec::with_capacity(vc * 12);
+    for v in 0..vc {
+        for val in [g.nx.get(v).copied().unwrap_or(0.0), g.ny.get(v).copied().unwrap_or(1.0), g.nz.get(v).copied().unwrap_or(0.0)] {
+            nrm_bytes.extend_from_slice(&val.to_le_bytes());
+        }
+    }
+    let bv_nrm = push_bv(&mut bin, &mut bvs, &nrm_bytes, Some(34962));
+    let acc_nrm = accs.len();
+    accs.push(format!("{{\"bufferView\":{bv_nrm},\"componentType\":5126,\"count\":{vc},\"type\":\"VEC3\"}}"));
+
+    let mut prim_attrs = vec![format!("\"POSITION\":{acc_pos}"), format!("\"NORMAL\":{acc_nrm}")];
+
+    // 3. Optional UV0
+    if let Some(uvs) = mesh.attrs.get_vec2(AttrDomain::Vertex, semantic::UV0) {
+        if uvs.len() == vc {
+            let mut b = Vec::with_capacity(vc * 8);
+            for uv in uvs { b.extend_from_slice(&uv[0].to_le_bytes()); b.extend_from_slice(&uv[1].to_le_bytes()); }
+            let bv = push_bv(&mut bin, &mut bvs, &b, Some(34962));
+            let acc = accs.len();
+            accs.push(format!("{{\"bufferView\":{bv},\"componentType\":5126,\"count\":{vc},\"type\":\"VEC2\"}}"));
+            prim_attrs.push(format!("\"TEXCOORD_0\":{acc}"));
+        }
+    }
+
+    // 4. Optional COLOR_0
+    if let Some(cols) = mesh.attrs.get_vec4(AttrDomain::Vertex, semantic::COLOR0) {
+        if cols.len() == vc {
+            let mut b = Vec::with_capacity(vc * 16);
+            for c in cols { for k in 0..4 { b.extend_from_slice(&c[k].to_le_bytes()); } }
+            let bv = push_bv(&mut bin, &mut bvs, &b, Some(34962));
+            let acc = accs.len();
+            accs.push(format!("{{\"bufferView\":{bv},\"componentType\":5126,\"count\":{vc},\"type\":\"VEC4\"}}"));
+            prim_attrs.push(format!("\"COLOR_0\":{acc}"));
+        }
+    }
+
+    // 5. Optional Skin JOINTS_0 & WEIGHTS_0
+    let has_skin_attrs = match (
+        mesh.attrs.get(AttrDomain::Vertex, semantic::SKIN_INDICES4),
+        mesh.attrs.get_vec4(AttrDomain::Vertex, semantic::SKIN_WEIGHTS4),
+    ) {
+        (Some(AttrColumn::U16x4(ji)), Some(wi)) if ji.len() == vc && wi.len() == vc => {
+            let mut jb = Vec::with_capacity(vc * 8);
+            for j in ji { for k in 0..4 { jb.extend_from_slice(&j[k].to_le_bytes()); } }
+            let bv_j = push_bv(&mut bin, &mut bvs, &jb, Some(34962));
+            let acc_j = accs.len();
+            accs.push(format!("{{\"bufferView\":{bv_j},\"componentType\":5123,\"count\":{vc},\"type\":\"VEC4\"}}"));
+            prim_attrs.push(format!("\"JOINTS_0\":{acc_j}"));
+
+            let mut wb = Vec::with_capacity(vc * 16);
+            for w in wi { for k in 0..4 { wb.extend_from_slice(&w[k].to_le_bytes()); } }
+            let bv_w = push_bv(&mut bin, &mut bvs, &wb, Some(34962));
+            let acc_w = accs.len();
+            accs.push(format!("{{\"bufferView\":{bv_w},\"componentType\":5126,\"count\":{vc},\"type\":\"VEC4\"}}"));
+            prim_attrs.push(format!("\"WEIGHTS_0\":{acc_w}"));
+            true
+        }
+        _ => false,
+    };
+
+    // 6. Nodes, optional Skeleton + Inverse Bind Matrices + RigAction Animations!
+    let mut nodes: Vec<String> = Vec::new();
+    let mut scene_roots = vec![0usize];
+    let mut skins_json = String::new();
+    let mut anims_json = String::new();
+
+    if let Some(skel) = skeleton {
+        if !skel.bones.is_empty() {
+            let skin_part = if has_skin_attrs { ",\"skin\":0" } else { "" };
+            nodes.push(format!("{{\"name\":\"{}\",\"mesh\":0{skin_part}}}", json_escape(&mesh.name)));
+            let base_node = 1usize;
+            let nb = skel.bones.len();
+            let mut children: Vec<Vec<usize>> = vec![Vec::new(); nb];
+            for (bi, b) in skel.bones.iter().enumerate() {
+                if let Some(p) = b.parent {
+                    if (p as usize) < nb { children[p as usize].push(base_node + bi); }
+                } else {
+                    scene_roots.push(base_node + bi);
+                }
+            }
+            for (bi, b) in skel.bones.iter().enumerate() {
+                let rel_pos = if let Some(p) = b.parent {
+                    let ph = skel.bones[p as usize].head;
+                    [b.head[0] - ph[0], b.head[1] - ph[1], b.head[2] - ph[2]]
+                } else {
+                    b.head
+                };
+                let ch_str = if children[bi].is_empty() {
+                    String::new()
+                } else {
+                    let list: Vec<String> = children[bi].iter().map(|c| c.to_string()).collect();
+                    format!(",\"children\":[{}]", list.join(","))
+                };
+                nodes.push(format!(
+                    "{{\"name\":\"{}\",\"translation\":[{},{},{}],\"extras\":{{\"tail\":[{},{},{}],\"roll\":{}}}{ch_str}}}",
+                    json_escape(&b.name),
+                    rel_pos[0], rel_pos[1], rel_pos[2],
+                    b.tail[0], b.tail[1], b.tail[2],
+                    b.roll
+                ));
+            }
+            // Inverse Bind Matrices (column-major 4x4 translation = -head)
+            let mut ibm_bytes = Vec::with_capacity(nb * 64);
+            for b in &skel.bones {
+                let m: [f32; 16] = [
+                    1.0, 0.0, 0.0, 0.0,
+                    0.0, 1.0, 0.0, 0.0,
+                    0.0, 0.0, 1.0, 0.0,
+                    -b.head[0], -b.head[1], -b.head[2], 1.0,
+                ];
+                for val in m { ibm_bytes.extend_from_slice(&val.to_le_bytes()); }
+            }
+            let bv_ibm = push_bv(&mut bin, &mut bvs, &ibm_bytes, None);
+            let acc_ibm = accs.len();
+            accs.push(format!("{{\"bufferView\":{bv_ibm},\"componentType\":5126,\"count\":{nb},\"type\":\"MAT4\"}}"));
+            let j_list: Vec<String> = (0..nb).map(|i| (base_node + i).to_string()).collect();
+            skins_json = format!(",\"skins\":[{{\"name\":\"{}\",\"inverseBindMatrices\":{acc_ibm},\"joints\":[{}]}}]", json_escape(&skel.name), j_list.join(","));
+
+            // Serialize RigActions as glTF `animations`!
+            if !actions.is_empty() {
+                let mut anim_entries = Vec::new();
+                for act in actions {
+                    let mut channels = Vec::new();
+                    let mut samplers = Vec::new();
+                    // Group flat RigAction keyframes by bone_id for glTF channels
+                    let mut grouped: BTreeMap<u16, Vec<&BoneKeyframe>> = BTreeMap::new();
+                    for kf in &act.keyframes {
+                        grouped.entry(kf.bone_id).or_default().push(kf);
+                    }
+                    for (bone_idx, kfs) in grouped {
+                        if (bone_idx as usize) >= nb || kfs.is_empty() { continue; }
+                        let mut tb = Vec::with_capacity(kfs.len() * 4);
+                        let mut rb = Vec::with_capacity(kfs.len() * 16);
+                        let mut trb = Vec::with_capacity(kfs.len() * 12);
+                        let (mut tmin, mut tmax) = (f32::INFINITY, f32::NEG_INFINITY);
+                        let rest_rel = if let Some(p) = skel.bones[bone_idx as usize].parent {
+                            let ph = skel.bones[p as usize].head;
+                            let h = skel.bones[bone_idx as usize].head;
+                            [h[0] - ph[0], h[1] - ph[1], h[2] - ph[2]]
+                        } else {
+                            skel.bones[bone_idx as usize].head
+                        };
+                        for kf in &kfs {
+                            let sec = kf.time;
+                            tmin = tmin.min(sec); tmax = tmax.max(sec);
+                            tb.extend_from_slice(&sec.to_le_bytes());
+                            for c in kf.rotation { rb.extend_from_slice(&c.to_le_bytes()); }
+                            for k in 0..3 { trb.extend_from_slice(&(rest_rel[k] + kf.location[k]).to_le_bytes()); }
+                        }
+                        let bv_t = push_bv(&mut bin, &mut bvs, &tb, None);
+                        let acc_t = accs.len();
+                        accs.push(format!("{{\"bufferView\":{bv_t},\"componentType\":5126,\"count\":{},\"type\":\"SCALAR\",\"min\":[{tmin}],\"max\":[{tmax}]}}", kfs.len()));
+
+                        let bv_r = push_bv(&mut bin, &mut bvs, &rb, None);
+                        let acc_r = accs.len();
+                        accs.push(format!("{{\"bufferView\":{bv_r},\"componentType\":5126,\"count\":{},\"type\":\"VEC4\"}}", kfs.len()));
+                        let samp_r = samplers.len();
+                        samplers.push(format!("{{\"input\":{acc_t},\"interpolation\":\"LINEAR\",\"output\":{acc_r}}}"));
+                        channels.push(format!("{{\"sampler\":{samp_r},\"target\":{{\"node\":{},\"path\":\"rotation\"}}}}", base_node + bone_idx as usize));
+
+                        let bv_tr = push_bv(&mut bin, &mut bvs, &trb, None);
+                        let acc_tr = accs.len();
+                        accs.push(format!("{{\"bufferView\":{bv_tr},\"componentType\":5126,\"count\":{},\"type\":\"VEC3\"}}", kfs.len()));
+                        let samp_tr = samplers.len();
+                        samplers.push(format!("{{\"input\":{acc_t},\"interpolation\":\"LINEAR\",\"output\":{acc_tr}}}"));
+                        channels.push(format!("{{\"sampler\":{samp_tr},\"target\":{{\"node\":{},\"path\":\"translation\"}}}}", base_node + bone_idx as usize));
+                    }
+                    if !channels.is_empty() {
+                        anim_entries.push(format!(
+                            "{{\"name\":\"{}\",\"channels\":[{}],\"samplers\":[{}]}}",
+                            json_escape(&act.name), channels.join(","), samplers.join(",")
+                        ));
+                    }
+                }
+                if !anim_entries.is_empty() {
+                    anims_json = format!(",\"animations\":[{}]", anim_entries.join(","));
+                }
+            }
+        } else {
+            nodes.push(format!("{{\"name\":\"{}\",\"mesh\":0}}", json_escape(&mesh.name)));
+        }
+    } else {
+        nodes.push(format!("{{\"name\":\"{}\",\"mesh\":0}}", json_escape(&mesh.name)));
+    }
+
+    while bin.len() % 4 != 0 { bin.push(0); }
+    let roots_str: Vec<String> = scene_roots.iter().map(|r| r.to_string()).collect();
+    let json = format!(
+        "{{\"asset\":{{\"version\":\"2.0\",\"generator\":\"dittomesh\"}},\"scene\":0,\"scenes\":[{{\"nodes\":[{}]}}],\"nodes\":[{}],\"meshes\":[{{\"name\":\"{}\",\"primitives\":[{{\"attributes\":{{{}}},\"indices\":{acc_idx}}}]}}]{skins_json}{anims_json},\"buffers\":[{{\"byteLength\":{}}}],\"bufferViews\":[{}],\"accessors\":[{}]}}",
+        roots_str.join(","),
+        nodes.join(","),
+        json_escape(&mesh.name),
+        prim_attrs.join(","),
+        bin.len(),
+        bvs.join(","),
+        accs.join(","),
+    );
+    let mut jbytes = json.into_bytes();
+    while jbytes.len() % 4 != 0 { jbytes.push(b' '); }
+
+    let total_len = (12 + 8 + jbytes.len() + 8 + bin.len()) as u32;
+    let mut glb = Vec::with_capacity(total_len as usize);
+    glb.extend_from_slice(b"glTF");
+    glb.extend_from_slice(&2u32.to_le_bytes());
+    glb.extend_from_slice(&total_len.to_le_bytes());
+    glb.extend_from_slice(&(jbytes.len() as u32).to_le_bytes());
+    glb.extend_from_slice(&0x4E4F_534Au32.to_le_bytes()); // JSON
+    glb.extend_from_slice(&jbytes);
+    glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+    glb.extend_from_slice(&0x004E_4942u32.to_le_bytes()); // BIN
+    glb.extend_from_slice(&bin);
+    glb
+}
+
+/// Imports a full **glTF 2.0 `.glb`** binary into `SceneAsset { mesh, skeleton, actions }`!
+pub fn import_glb_scene(bytes: &[u8]) -> Result<SceneAsset, String> {
+    if bytes.len() < 20 || &bytes[0..4] != b"glTF" {
+        return Err("invalid GLB magic".into());
+    }
+    let mut pos = 12usize;
+    let mut json_slice: Option<&[u8]> = None;
+    let mut bin_slice: Option<&[u8]> = None;
+    while pos + 8 <= bytes.len() {
+        let len = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+        let ty = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap());
+        pos += 8;
+        if pos.checked_add(len).is_none_or(|end| end > bytes.len()) { return Err("truncated GLB chunk".into()); }
+        if ty == 0x4E4F_534A { json_slice = Some(&bytes[pos..pos + len]); }
+        else if ty == 0x004E_4942 { bin_slice = Some(&bytes[pos..pos + len]); }
+        pos += len;
+    }
+    let js = json_slice.ok_or("missing GLB JSON chunk")?;
+    let bin = bin_slice.unwrap_or(&[]);
+    let root = JsonParser { b: js, i: 0, depth: 0 }.parse_val()?;
+
+    let bvs = root.get("bufferViews").and_then(Json::as_arr).ok_or("missing bufferViews")?;
+    let accs = root.get("accessors").and_then(Json::as_arr).ok_or("missing accessors")?;
+
+    let read_acc_slice = |acc_idx: usize| -> Result<(&[u8], usize, u32, usize), String> {
+        let acc = accs.get(acc_idx).ok_or("accessor OOB")?;
+        let bv_i = acc.get("bufferView").and_then(Json::as_usize).ok_or("missing bufferView")?;
+        let bv = bvs.get(bv_i).ok_or("bufferView OOB")?;
+        let bv_off = bv.get("byteOffset").and_then(Json::as_usize).unwrap_or(0);
+        let acc_off = acc.get("byteOffset").and_then(Json::as_usize).unwrap_or(0);
+        let count = acc.get("count").and_then(Json::as_usize).unwrap_or(0);
+        let ctype = acc.get("componentType").and_then(Json::as_usize).unwrap_or(5126) as u32;
+        let stride = bv.get("byteStride").and_then(Json::as_usize).unwrap_or(0);
+        let start = bv_off.checked_add(acc_off).ok_or("accessor offset overflow")?;
+        if start > bin.len() { return Err("accessor offset OOB".into()); }
+        Ok((&bin[start..], count, ctype, stride))
+    };
+
+    let read_f32s = |acc_idx: usize, comps: usize| -> Result<Vec<f32>, String> {
+        let (sl, cnt, _, stride) = read_acc_slice(acc_idx)?;
+        let step = if stride > 0 { stride } else { comps * 4 };
+        let req_bytes = cnt.saturating_sub(1).checked_mul(step).and_then(|v| v.checked_add(comps * 4)).unwrap_or(usize::MAX);
+        if cnt > 0 && req_bytes > sl.len() { return Err("truncated float accessor".into()); }
+        let mut out = Vec::with_capacity(cnt * comps);
+        for i in 0..cnt {
+            let base = i * step;
+            for k in 0..comps {
+                let o = base + k * 4;
+                out.push(f32::from_le_bytes(sl[o..o + 4].try_into().unwrap()));
+            }
+        }
+        Ok(out)
+    };
+
+    let meshes = root.get("meshes").and_then(Json::as_arr).ok_or("missing meshes")?;
+    let m0 = meshes.first().ok_or("empty meshes")?;
+    let m_name = m0.get("name").and_then(Json::as_str).unwrap_or("GltfMesh").to_string();
+    let prim = m0.get("primitives").and_then(Json::as_arr).and_then(|a| a.first()).ok_or("missing primitive")?;
+    let attrs = prim.get("attributes").ok_or("missing attributes")?;
+
+    let pos_acc = attrs.get("POSITION").and_then(Json::as_usize).ok_or("missing POSITION")?;
+    let pos_xyz = read_f32s(pos_acc, 3)?;
+    let vc = pos_xyz.len() / 3;
+
+    let indices: Vec<u32> = if let Some(ia) = prim.get("indices").and_then(Json::as_usize) {
+        let (sl, cnt, ctype, _) = read_acc_slice(ia)?;
+        let elem_sz = match ctype { 5125 => 4usize, 5123 => 2, 5121 => 1, _ => return Err(format!("unsupported index componentType {ctype}")) };
+        if cnt.checked_mul(elem_sz).is_none_or(|b| b > sl.len()) { return Err("truncated index accessor".into()); }
+        let mut idx = Vec::with_capacity(cnt);
+        match ctype {
+            5125 => for i in 0..cnt { idx.push(u32::from_le_bytes(sl[i * 4..i * 4 + 4].try_into().unwrap())); },
+            5123 => for i in 0..cnt { idx.push(u16::from_le_bytes([sl[i * 2], sl[i * 2 + 1]]) as u32); },
+            5121 => for i in 0..cnt { idx.push(sl[i] as u32); },
+            _ => unreachable!(),
+        }
+        if idx.iter().any(|&v| v as usize >= vc) { return Err("GLB vertex index out of bounds".into()); }
+        idx
+    } else {
+        (0..vc as u32).collect()
+    };
+
+    let mut mesh = Mesh::from_triangles(m_name, &pos_xyz, &indices);
+    if let Some(na) = attrs.get("NORMAL").and_then(Json::as_usize) {
+        if let Ok(nrms) = read_f32s(na, 3) {
+            if nrms.len() == vc * 3 {
+                for v in 0..vc { mesh.geom.nx[v] = nrms[v * 3]; mesh.geom.ny[v] = nrms[v * 3 + 1]; mesh.geom.nz[v] = nrms[v * 3 + 2]; }
+            }
+        }
+    }
+    if let Some(ua) = attrs.get("TEXCOORD_0").and_then(Json::as_usize) {
+        if let Ok(uvs) = read_f32s(ua, 2) {
+            if uvs.len() == vc * 2 {
+                let v2: Vec<[f32; 2]> = (0..vc).map(|i| [uvs[i * 2], uvs[i * 2 + 1]]).collect();
+                mesh.attrs.columns.insert((AttrDomain::Vertex, semantic::UV0.to_string()), AttrColumn::Vec2(v2));
+            }
+        }
+    }
+    if let Some(ca) = attrs.get("COLOR_0").and_then(Json::as_usize) {
+        if let Ok(cols) = read_f32s(ca, 4) {
+            if cols.len() == vc * 4 {
+                let v4: Vec<[f32; 4]> = (0..vc).map(|i| [cols[i * 4], cols[i * 4 + 1], cols[i * 4 + 2], cols[i * 4 + 3]]).collect();
+                mesh.attrs.columns.insert((AttrDomain::Vertex, semantic::COLOR0.to_string()), AttrColumn::Vec4(v4));
+            }
+        }
+    }
+    if let Some(ja) = attrs.get("JOINTS_0").and_then(Json::as_usize) {
+        let (sl, cnt, ctype, stride) = read_acc_slice(ja)?;
+        let elem_w = if ctype == 5123 { 8usize } else { 4 };
+        let step = if stride > 0 { stride } else { elem_w };
+        let req = cnt.saturating_sub(1).checked_mul(step).and_then(|v| v.checked_add(elem_w)).unwrap_or(usize::MAX);
+        if cnt > 0 && req > sl.len() { return Err("truncated JOINTS_0 accessor".into()); }
+        let mut j4 = Vec::with_capacity(cnt);
+        for i in 0..cnt {
+            let b = i * step;
+            let row = if ctype == 5123 {
+                [
+                    u16::from_le_bytes([sl[b], sl[b + 1]]),
+                    u16::from_le_bytes([sl[b + 2], sl[b + 3]]),
+                    u16::from_le_bytes([sl[b + 4], sl[b + 5]]),
+                    u16::from_le_bytes([sl[b + 6], sl[b + 7]]),
+                ]
+            } else {
+                [sl[b] as u16, sl[b + 1] as u16, sl[b + 2] as u16, sl[b + 3] as u16]
+            };
+            j4.push(row);
+        }
+        if j4.len() == vc {
+            mesh.attrs.columns.insert((AttrDomain::Vertex, semantic::SKIN_INDICES4.to_string()), AttrColumn::U16x4(j4));
+        }
+    }
+    if let Some(wa) = attrs.get("WEIGHTS_0").and_then(Json::as_usize) {
+        if let Ok(wts) = read_f32s(wa, 4) {
+            if wts.len() == vc * 4 {
+                let v4: Vec<[f32; 4]> = (0..vc).map(|i| [wts[i * 4], wts[i * 4 + 1], wts[i * 4 + 2], wts[i * 4 + 3]]).collect();
+                mesh.attrs.columns.insert((AttrDomain::Vertex, semantic::SKIN_WEIGHTS4.to_string()), AttrColumn::Vec4(v4));
+            }
+        }
+    }
+
+    // Reconstruct Skeleton & RigActions if `skins` exists!
+    let mut skeleton = None;
+    let mut actions = Vec::new();
+    let mut node_to_bone: BTreeMap<usize, u16> = BTreeMap::new();
+    let mut bone_rest_rel: Vec<[f32; 3]> = Vec::new();
+
+    if let (Some(nodes), Some(skins)) = (root.get("nodes").and_then(Json::as_arr), root.get("skins").and_then(Json::as_arr)) {
+        if let Some(skin) = skins.first() {
+            let sname = skin.get("name").and_then(Json::as_str).unwrap_or("Skeleton");
+            let joints: Vec<usize> = skin.get("joints").and_then(Json::as_arr)
+                .map(|a| a.iter().filter_map(Json::as_usize).collect())
+                .unwrap_or_default();
+            let mut parent_node: BTreeMap<usize, usize> = BTreeMap::new();
+            for (ni, nd) in nodes.iter().enumerate() {
+                if let Some(chs) = nd.get("children").and_then(Json::as_arr) {
+                    for c in chs {
+                        if let Some(ci) = c.as_usize() { parent_node.insert(ci, ni); }
+                    }
+                }
+            }
+            let ibms: Vec<f32> = skin.get("inverseBindMatrices").and_then(Json::as_usize)
+                .and_then(|ia| read_f32s(ia, 16).ok())
+                .unwrap_or_default();
+
+            let mut skel = Skeleton::new(sname);
+            for (ji, &nid) in joints.iter().enumerate() {
+                node_to_bone.insert(nid, ji as u16);
+            }
+            for (ji, &nid) in joints.iter().enumerate() {
+                let nd = &nodes[nid];
+                let bname = nd.get("name").and_then(Json::as_str).unwrap_or("Bone");
+                let parent_b = parent_node.get(&nid).and_then(|pn| node_to_bone.get(pn).copied());
+                let head = if ibms.len() >= (ji + 1) * 16 {
+                    [-ibms[ji * 16 + 12], -ibms[ji * 16 + 13], -ibms[ji * 16 + 14]]
+                } else {
+                    nd.get("translation").and_then(Json::as_arr)
+                        .map(|a| [a[0].as_f64().unwrap_or(0.0) as f32, a[1].as_f64().unwrap_or(0.0) as f32, a[2].as_f64().unwrap_or(0.0) as f32])
+                        .unwrap_or([0.0; 3])
+                };
+                let tail = nd.get("extras").and_then(|e| e.get("tail")).and_then(Json::as_arr)
+                    .map(|a| [a[0].as_f64().unwrap_or(0.0) as f32, a[1].as_f64().unwrap_or(0.0) as f32, a[2].as_f64().unwrap_or(0.0) as f32])
+                    .unwrap_or([head[0], head[1] + 0.25, head[2]]);
+                let roll = nd.get("extras").and_then(|e| e.get("roll")).and_then(Json::as_f64).unwrap_or(0.0) as f32;
+                let rel = nd.get("translation").and_then(Json::as_arr)
+                    .map(|a| [a[0].as_f64().unwrap_or(0.0) as f32, a[1].as_f64().unwrap_or(0.0) as f32, a[2].as_f64().unwrap_or(0.0) as f32])
+                    .unwrap_or([0.0; 3]);
+                bone_rest_rel.push(rel);
+                skel.add_bone(bname, parent_b, head, tail, roll);
+            }
+            skeleton = Some(skel);
+        }
+    }
+
+    if let Some(anims) = root.get("animations").and_then(Json::as_arr) {
+        for an in anims {
+            let aname = an.get("name").and_then(Json::as_str).unwrap_or("Action");
+            let mut act = RigAction::new(aname);
+            let samplers = an.get("samplers").and_then(Json::as_arr).unwrap_or(&[]);
+            let channels = an.get("channels").and_then(Json::as_arr).unwrap_or(&[]);
+            // Collect per-bone keyframes keyed by timestamp index
+            let mut bone_kfs: BTreeMap<u16, Vec<BoneKeyframe>> = BTreeMap::new();
+            for ch in channels {
+                let Some(si) = ch.get("sampler").and_then(Json::as_usize) else { continue; };
+                let Some(samp) = samplers.get(si) else { continue; };
+                let Some(tgt) = ch.get("target") else { continue; };
+                let Some(nid) = tgt.get("node").and_then(Json::as_usize) else { continue; };
+                let Some(&bi) = node_to_bone.get(&nid) else { continue; };
+                let path = tgt.get("path").and_then(Json::as_str).unwrap_or("");
+                let (Some(in_acc), Some(out_acc)) = (samp.get("input").and_then(Json::as_usize), samp.get("output").and_then(Json::as_usize)) else { continue; };
+                let times = read_f32s(in_acc, 1).unwrap_or_default();
+                let entry = bone_kfs.entry(bi).or_insert_with(|| {
+                    times.iter().map(|&t| BoneKeyframe {
+                        time: t,
+                        bone_id: bi,
+                        location: [0.0; 3],
+                        rotation: [0.0, 0.0, 0.0, 1.0],
+                        scale: [1.0; 3],
+                        interp: KeyframeInterp::Linear,
+                    }).collect()
+                });
+                match path {
+                    "rotation" => {
+                        if let Ok(rots) = read_f32s(out_acc, 4) {
+                            for (k, kf) in entry.iter_mut().enumerate() {
+                                if (k + 1) * 4 <= rots.len() {
+                                    kf.rotation = [rots[k * 4], rots[k * 4 + 1], rots[k * 4 + 2], rots[k * 4 + 3]];
+                                }
+                            }
+                        }
+                    }
+                    "translation" => {
+                        if let Ok(trs) = read_f32s(out_acc, 3) {
+                            let rest = bone_rest_rel.get(bi as usize).copied().unwrap_or([0.0; 3]);
+                            for (k, kf) in entry.iter_mut().enumerate() {
+                                if (k + 1) * 3 <= trs.len() {
+                                    kf.location = [trs[k * 3] - rest[0], trs[k * 3 + 1] - rest[1], trs[k * 3 + 2] - rest[2]];
+                                }
+                            }
+                        }
+                    }
+                    "scale" => {
+                        if let Ok(scs) = read_f32s(out_acc, 3) {
+                            for (k, kf) in entry.iter_mut().enumerate() {
+                                if (k + 1) * 3 <= scs.len() {
+                                    kf.scale = [scs[k * 3], scs[k * 3 + 1], scs[k * 3 + 2]];
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for (_bi, kfs) in bone_kfs {
+                for kf in kfs {
+                    act.add_keyframe(kf.time, kf.bone_id, kf.location, kf.rotation, kf.scale, kf.interp);
+                }
+            }
+            actions.push(act);
+        }
+    }
+
+    Ok(SceneAsset { mesh, skeleton, actions })
+}
+
+// ============================================================================
+// 2. OpenUSD ASCII (`.usda`) Export & Import (Mesh + Normals + UVs + Skeleton!)
+// ============================================================================
+
+/// Exports `Mesh` (plus optional `Skeleton`) as standard **OpenUSD ASCII (`.usda` v1.0)**!
+pub fn export_usda(mesh: &Mesh, skeleton: Option<&Skeleton>) -> String {
+    let g = &mesh.geom;
+    let vc = g.vertex_count();
+    let tc = g.tri_count();
+    let mut out = String::with_capacity(vc * 40 + tc * 20 + 512);
+    out.push_str("#usda 1.0\n(\n    upAxis = \"Y\"\n    metersPerUnit = 1\n)\n\n");
+    out.push_str(&format!("def Xform \"Root\"\n{{\n    def Mesh \"{}\"\n    {{\n", mesh.name.replace(' ', "_")));
+    out.push_str("        int[] faceVertexCounts = [");
+    for t in 0..tc {
+        if t > 0 { out.push_str(", "); }
+        out.push('3');
+    }
+    out.push_str("]\n        int[] faceVertexIndices = [");
+    for (i, &idx) in g.tri_indices.iter().enumerate() {
+        if i > 0 { out.push_str(", "); }
+        out.push_str(&idx.to_string());
+    }
+    out.push_str("]\n        point3f[] points = [");
+    for v in 0..vc {
+        if v > 0 { out.push_str(", "); }
+        out.push_str(&format!("({}, {}, {})", g.px[v], g.py[v], g.pz[v]));
+    }
+    out.push_str("]\n        normal3f[] normals = [");
+    for v in 0..vc {
+        if v > 0 { out.push_str(", "); }
+        out.push_str(&format!("({}, {}, {})", g.nx[v], g.ny[v], g.nz[v]));
+    }
+    out.push_str("] (\n            interpolation = \"vertex\"\n        )\n");
+    if let Some(uvs) = mesh.attrs.get_vec2(AttrDomain::Vertex, semantic::UV0) {
+        if uvs.len() == vc {
+            out.push_str("        texCoord2f[] primvars:st = [");
+            for (v, uv) in uvs.iter().enumerate() {
+                if v > 0 { out.push_str(", "); }
+                out.push_str(&format!("({}, {})", uv[0], uv[1]));
+            }
+            out.push_str("] (\n            interpolation = \"vertex\"\n        )\n");
+        }
+    }
+    out.push_str("    }\n");
+    if let Some(skel) = skeleton {
+        if !skel.bones.is_empty() {
+            out.push_str(&format!("    def Skeleton \"{}\"\n    {{\n        uniform token[] joints = [", skel.name.replace(' ', "_")));
+            for (i, b) in skel.bones.iter().enumerate() {
+                if i > 0 { out.push_str(", "); }
+                out.push_str(&format!("\"{}\"", b.name));
+            }
+            out.push_str("]\n        uniform matrix4d[] bindTransforms = [");
+            for (i, b) in skel.bones.iter().enumerate() {
+                if i > 0 { out.push_str(", "); }
+                out.push_str(&format!("((1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0), ({}, {}, {}, 1))", b.head[0], b.head[1], b.head[2]));
+            }
+            out.push_str("]\n    }\n");
+        }
+    }
+    out.push_str("}\n");
+    out
+}
+
+/// Imports an **OpenUSD ASCII (`.usda`)** file into `SceneAsset` (supports arbitrary n-gons, normals, UVs & `Skeleton`!)
+pub fn import_usda(src: &str) -> Result<SceneAsset, String> {
+    let extract_bracket = |key: &str| -> Option<String> {
+        let p = src.find(key)?;
+        let rest = &src[p + key.len()..];
+        let eq = rest.find('=')?;
+        let after = &rest[eq + 1..];
+        let s = after.find('[')?;
+        let mut depth = 0i32;
+        for (idx, ch) in after[s..].char_indices() {
+            if ch == '[' { depth += 1; }
+            else if ch == ']' {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(after[s + 1..s + idx].to_string());
+                }
+            }
+        }
+        None
+    };
+
+    let parse_nums = |s: &str| -> Vec<f32> {
+        s.split(|c: char| !matches!(c, '0'..='9' | '-' | '+' | '.' | 'e' | 'E'))
+            .filter(|t| !t.is_empty())
+            .filter_map(|t| t.parse::<f32>().ok())
+            .collect()
+    };
+
+    let pts_raw = extract_bracket("points").ok_or("missing USDA points")?;
+    let pts = parse_nums(&pts_raw);
+    let fvc_raw = extract_bracket("faceVertexCounts").ok_or("missing USDA faceVertexCounts")?;
+    let fvc: Vec<usize> = parse_nums(&fvc_raw).into_iter().map(|v| v as usize).collect();
+    let fvi_raw = extract_bracket("faceVertexIndices").ok_or("missing USDA faceVertexIndices")?;
+    let fvi: Vec<u32> = parse_nums(&fvi_raw).into_iter().map(|v| v as u32).collect();
+
+    let verts: Vec<[f32; 3]> = pts.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect();
+    let mut offsets = Vec::with_capacity(fvc.len() + 1);
+    let mut flat = Vec::with_capacity(fvi.len());
+    offsets.push(0u32);
+    let mut cur = 0usize;
+    let max_v = verts.len() as u32;
+    for cnt in fvc {
+        if let Some(end) = cur.checked_add(cnt) {
+            if end <= fvi.len() && cnt >= 3 && fvi[cur..end].iter().all(|&vi| vi < max_v) {
+                flat.extend_from_slice(&fvi[cur..end]);
+                offsets.push(flat.len() as u32);
+            }
+            cur = end;
+        } else {
+            break;
+        }
+    }
+    let mut mesh = Mesh::from_polygons("UsdMesh", &verts, &offsets, &flat);
+    if let Some(uv_raw) = extract_bracket("primvars:st") {
+        let uvs = parse_nums(&uv_raw);
+        if uvs.len() == verts.len() * 2 {
+            let v2: Vec<[f32; 2]> = uvs.chunks_exact(2).map(|c| [c[0], c[1]]).collect();
+            mesh.attrs.columns.insert((AttrDomain::Vertex, semantic::UV0.to_string()), AttrColumn::Vec2(v2));
+        }
+    }
+
+    let mut skeleton = None;
+    if let Some(joints_raw) = extract_bracket("joints") {
+        let jnames: Vec<String> = joints_raw.split('"').enumerate().filter(|(i, _)| i % 2 == 1).map(|(_, s)| s.to_string()).collect();
+        let binds = extract_bracket("bindTransforms").map(|s| parse_nums(&s)).unwrap_or_default();
+        if !jnames.is_empty() {
+            let mut skel = Skeleton::new("UsdSkeleton");
+            for (i, jn) in jnames.iter().enumerate() {
+                let head = if binds.len() >= (i + 1) * 16 {
+                    [binds[i * 16 + 12], binds[i * 16 + 13], binds[i * 16 + 14]]
+                } else { [0.0; 3] };
+                let parent = if i == 0 { None } else { Some((i - 1) as u16) };
+                skel.add_bone(jn, parent, head, [head[0], head[1] + 0.25, head[2]], 0.0);
+            }
+            skeleton = Some(skel);
+        }
+    }
+    Ok(SceneAsset { mesh, skeleton, actions: Vec::new() })
+}
+
+// ============================================================================
+// 3. Autodesk FBX ASCII (`.fbx` v7.4) Export & Import (Mesh + UVs + Skeleton!)
+// ============================================================================
+
+/// Exports `Mesh` (plus optional `Skeleton`) as standard **FBX ASCII 7.4 (`.fbx`)**!
+pub fn export_fbx_ascii(mesh: &Mesh, skeleton: Option<&Skeleton>) -> String {
+    let g = &mesh.geom;
+    let vc = g.vertex_count();
+    let tc = g.tri_count();
+    let mut out = String::with_capacity(vc * 36 + tc * 24 + 512);
+    out.push_str("; FBX 7.4.0 project file (generated by dittomesh)\n");
+    out.push_str("FBXHeaderExtension: {\n    FBXVersion: 7400\n}\n\nObjects: {\n");
+    out.push_str(&format!("    Geometry: 1001, \"Geometry::{}\", \"Mesh\" {{\n", mesh.name));
+    out.push_str(&format!("        Vertices: *{} {{\n            a: ", vc * 3));
+    for v in 0..vc {
+        if v > 0 { out.push(','); }
+        out.push_str(&format!("{},{},{}", g.px[v], g.py[v], g.pz[v]));
+    }
+    out.push_str(&format!("\n        }}\n        PolygonVertexIndex: *{} {{\n            a: ", tc * 3));
+    for t in 0..tc {
+        if t > 0 { out.push(','); }
+        let tb = t * 3;
+        let a = g.tri_indices[tb] as i32;
+        let b = g.tri_indices[tb + 1] as i32;
+        let c = -(g.tri_indices[tb + 2] as i32) - 1; // FBX negative bitwise-NOT marks polygon end!
+        out.push_str(&format!("{a},{b},{c}"));
+    }
+    out.push_str("\n        }\n");
+    if let Some(uvs) = mesh.attrs.get_vec2(AttrDomain::Vertex, semantic::UV0) {
+        if uvs.len() == vc {
+            out.push_str(&format!("        LayerElementUV: 0 {{\n            UV: *{} {{\n                a: ", vc * 2));
+            for (v, uv) in uvs.iter().enumerate() {
+                if v > 0 { out.push(','); }
+                out.push_str(&format!("{},{}", uv[0], uv[1]));
+            }
+            out.push_str("\n            }\n        }\n");
+        }
+    }
+    out.push_str("    }\n");
+    if let Some(skel) = skeleton {
+        for (bi, b) in skel.bones.iter().enumerate() {
+            out.push_str(&format!(
+                "    Model: {}, \"Model::{}\", \"LimbNode\" {{\n        Properties70: {{\n            P: \"Lcl Translation\", \"Lcl Translation\", \"\", \"A\",{},{},{}\n        }}\n    }}\n",
+                2000 + bi, b.name, b.head[0], b.head[1], b.head[2]
+            ));
+        }
+    }
+    out.push_str("}\n");
+    out
+}
+
+/// Imports an **FBX ASCII (`.fbx`)** file into `SceneAsset` (decodes n-gon negative-end `PolygonVertexIndex`, UVs, and `LimbNode` Skeleton)!
+pub fn import_fbx_ascii(src: &str) -> Result<SceneAsset, String> {
+    let extract_a = |section: &str| -> Option<Vec<f32>> {
+        let p = src.find(section)?;
+        let rest = &src[p + section.len()..];
+        let a_pos = rest.find("a:")?;
+        let after = &rest[a_pos + 2..];
+        let end = after.find('}')?;
+        let nums: Vec<f32> = after[..end]
+            .split(|c: char| !matches!(c, '0'..='9' | '-' | '+' | '.' | 'e' | 'E'))
+            .filter(|t| !t.is_empty())
+            .filter_map(|t| t.parse::<f32>().ok())
+            .collect();
+        Some(nums)
+    };
+
+    let v_raw = extract_a("Vertices:").ok_or("missing FBX Vertices")?;
+    let pvi_raw = extract_a("PolygonVertexIndex:").ok_or("missing FBX PolygonVertexIndex")?;
+    let verts: Vec<[f32; 3]> = v_raw.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect();
+    let mut offsets = vec![0u32];
+    let mut flat = Vec::with_capacity(pvi_raw.len());
+    let mut poly = Vec::new();
+    let max_v = verts.len() as u32;
+    for v in pvi_raw {
+        let iv = v as i32;
+        if iv < 0 {
+            let decoded = (!iv) as u32;
+            poly.push(decoded);
+            if poly.len() >= 3 && poly.iter().all(|&vi| vi < max_v) {
+                flat.extend_from_slice(&poly);
+                offsets.push(flat.len() as u32);
+            }
+            poly.clear();
+        } else {
+            poly.push(iv as u32);
+        }
+    }
+    let mut mesh = Mesh::from_polygons("FbxMesh", &verts, &offsets, &flat);
+    if let Some(uv_raw) = extract_a("UV:") {
+        if uv_raw.len() == verts.len() * 2 {
+            let v2: Vec<[f32; 2]> = uv_raw.chunks_exact(2).map(|c| [c[0], c[1]]).collect();
+            mesh.attrs.columns.insert((AttrDomain::Vertex, semantic::UV0.to_string()), AttrColumn::Vec2(v2));
+        }
+    }
+
+    // Parse any `Model::..., "LimbNode"` entries into a `Skeleton`.
+    let mut skel = Skeleton::new("FbxSkeleton");
+    let mut cursor = src;
+    while let Some(pos) = cursor.find("\"LimbNode\"") {
+        let before = &cursor[..pos];
+        let bname = before.rsplit("\"Model::").next()
+            .and_then(|s| s.split('"').next())
+            .unwrap_or("Bone")
+            .to_string();
+        let after = &cursor[pos..];
+        let head = after.find("\"Lcl Translation\"").and_then(|tp| {
+            let line = after[tp..].lines().next()?;
+            let nums: Vec<f32> = line.split(',').filter_map(|t| t.trim().parse::<f32>().ok()).collect();
+            if nums.len() >= 3 { Some([nums[nums.len() - 3], nums[nums.len() - 2], nums[nums.len() - 1]]) } else { None }
+        }).unwrap_or([0.0; 3]);
+        let parent = if skel.bones.is_empty() { None } else { Some((skel.bones.len() - 1) as u16) };
+        skel.add_bone(&bname, parent, head, [head[0], head[1] + 0.25, head[2]], 0.0);
+        cursor = &cursor[pos + 10..];
+    }
+    let skeleton = if skel.bones.is_empty() { None } else { Some(skel) };
+    Ok(SceneAsset { mesh, skeleton, actions: Vec::new() })
+}

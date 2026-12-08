@@ -1,0 +1,947 @@
+//! General Procedural Geometry Nodes DAG VM (`geo_nodes.rs`).
+//!
+//! Zero-dependency Blender Geometry Nodes-compatible procedural evaluation engine:
+//! - **First-class Geometry Types**: `Mesh`, `PointCloud` (positions, normals, rotations, scales),
+//!   and `Curve` (polylines / cyclic loops).
+//! - **22 Procedural Nodes**:
+//!   - Primitives: `ExternalMesh`, `PrimitiveCube`, `PrimitiveGrid`, `PrimitiveIcosphere`,
+//!     `PrimitiveTorus`, `CurveLine`, `CurveCircle`, `CurveHelix`.
+//!   - Mesh Ops: `Transform`, `SetPositionOffset`, `SetPositionNoise` (3D fBm along normal or XYZ),
+//!     `JoinGeometry`, `Boolean` (`Union`/`Difference`/`Intersect`/`Slice`), `SubdivideMesh`,
+//!     `ExtrudeMesh`, `VoxelRemesh`, `MergeByDistance`, `SetShadeSmooth`, `DeleteGeometryByAxis`,
+//!     `CurveToMesh` (parallel-transport Rotation-Minimizing Frame sweep!).
+//!   - Scatter & Instancing: `DistributePointsOnFaces` (triangle-area CDF + spatial-hash Poisson-disk
+//!     minimum-distance filtering) & `InstanceOnPoints` (normal alignment + randomized scale/yaw +
+//!     full `RealizeInstances` mesh merging!).
+//! - **Cycle-Safe DAG Execution & Incremental Generation Caching**: detects cycles cleanly without
+//!   panicking and caches upstream node outputs across downstream parameter edits.
+
+use std::collections::HashMap;
+use std::f32::consts::TAU;
+
+use crate::attr::{AttrColumn, AttrDomain, AttrType, semantic};
+use crate::boolean::{BooleanOp, mesh_boolean};
+use crate::geometry::GeometryStore;
+use crate::menu_ops::shade_faces;
+use crate::primitives;
+use crate::rigging::{quat_from_axis_angle, quat_from_two_vectors, quat_mul, quat_norm, quat_rotate};
+use crate::scene::Mesh;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct GeoNodeId(pub u32);
+
+#[derive(Debug, Clone, Default)]
+pub struct PointCloud {
+    pub positions: Vec<[f32; 3]>,
+    pub normals: Vec<[f32; 3]>,
+    pub rotations: Vec<[f32; 4]>,
+    pub scales: Vec<[f32; 3]>,
+}
+
+#[derive(Debug, Clone)]
+pub enum GeoValue {
+    Mesh(Mesh),
+    Points(PointCloud),
+    Curve { points: Vec<[f32; 3]>, cyclic: bool },
+}
+
+impl GeoValue {
+    pub fn into_mesh(self) -> Mesh {
+        match self {
+            GeoValue::Mesh(m) => m,
+            GeoValue::Points(_) | GeoValue::Curve { .. } => {
+                Mesh::from_parts("Empty", GeometryStore::with_capacity(0, 0), None)
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum GeoNodeOp {
+    ExternalMesh(Mesh),
+    PrimitiveCube { size: f32 },
+    PrimitiveGrid { width: f32, depth: f32, cols: u32, rows: u32 },
+    PrimitiveIcosphere { radius: f32, subdivisions: u32 },
+    PrimitiveTorus { major_radius: f32, minor_radius: f32, major_segs: u32, minor_segs: u32 },
+    CurveLine { start: [f32; 3], end: [f32; 3], count: u32 },
+    CurveCircle { radius: f32, resolution: u32 },
+    CurveHelix { radius: f32, height: f32, turns: f32, resolution: u32 },
+    CurveToMesh {
+        curve: GeoNodeId,
+        profile_radius: f32,
+        profile_sides: u32,
+        fill_caps: bool,
+    },
+    Transform {
+        input: GeoNodeId,
+        translate: [f32; 3],
+        rotate_euler: [f32; 3],
+        scale: [f32; 3],
+    },
+    SetPositionOffset {
+        input: GeoNodeId,
+        offset: [f32; 3],
+    },
+    SetPositionNoise {
+        input: GeoNodeId,
+        scale: f32,
+        amplitude: f32,
+        octaves: u32,
+        seed: u32,
+        along_normal: bool,
+    },
+    JoinGeometry(Vec<GeoNodeId>),
+    Boolean {
+        a: GeoNodeId,
+        b: GeoNodeId,
+        op: BooleanOp,
+    },
+    SubdivideMesh {
+        input: GeoNodeId,
+        levels: u32,
+    },
+    ExtrudeMesh {
+        input: GeoNodeId,
+        offset: f32,
+    },
+    VoxelRemesh {
+        input: GeoNodeId,
+        voxel_size: f32,
+        smooth_iters: u32,
+    },
+    MergeByDistance {
+        input: GeoNodeId,
+        threshold: f32,
+    },
+    SetShadeSmooth {
+        input: GeoNodeId,
+        smooth: bool,
+    },
+    DeleteGeometryByAxis {
+        input: GeoNodeId,
+        axis: u8,
+        min: f32,
+        max: f32,
+        invert: bool,
+    },
+    DistributePointsOnFaces {
+        input: GeoNodeId,
+        count: u32,
+        min_distance: f32,
+        seed: u32,
+    },
+    InstanceOnPoints {
+        points: GeoNodeId,
+        instance: GeoNodeId,
+        align_to_normal: bool,
+        scale_min: f32,
+        scale_max: f32,
+        random_yaw: bool,
+        seed: u32,
+    },
+}
+
+impl GeoNodeOp {
+    fn dependencies(&self) -> Vec<GeoNodeId> {
+        match self {
+            GeoNodeOp::ExternalMesh(_)
+            | GeoNodeOp::PrimitiveCube { .. }
+            | GeoNodeOp::PrimitiveGrid { .. }
+            | GeoNodeOp::PrimitiveIcosphere { .. }
+            | GeoNodeOp::PrimitiveTorus { .. }
+            | GeoNodeOp::CurveLine { .. }
+            | GeoNodeOp::CurveCircle { .. }
+            | GeoNodeOp::CurveHelix { .. } => Vec::new(),
+            GeoNodeOp::CurveToMesh { curve, .. } => vec![*curve],
+            GeoNodeOp::Transform { input, .. }
+            | GeoNodeOp::SetPositionOffset { input, .. }
+            | GeoNodeOp::SetPositionNoise { input, .. }
+            | GeoNodeOp::SubdivideMesh { input, .. }
+            | GeoNodeOp::ExtrudeMesh { input, .. }
+            | GeoNodeOp::VoxelRemesh { input, .. }
+            | GeoNodeOp::MergeByDistance { input, .. }
+            | GeoNodeOp::SetShadeSmooth { input, .. }
+            | GeoNodeOp::DeleteGeometryByAxis { input, .. }
+            | GeoNodeOp::DistributePointsOnFaces { input, .. } => vec![*input],
+            GeoNodeOp::JoinGeometry(ids) => ids.clone(),
+            GeoNodeOp::Boolean { a, b, .. } => vec![*a, *b],
+            GeoNodeOp::InstanceOnPoints { points, instance, .. } => vec![*points, *instance],
+        }
+    }
+}
+
+struct GeoNodeEntry {
+    op: GeoNodeOp,
+    version: u64,
+}
+
+struct CachedNode {
+    sig: u64,
+    value: GeoValue,
+}
+
+#[derive(Default)]
+pub struct GeoNodeGraph {
+    nodes: Vec<GeoNodeEntry>,
+    output: Option<GeoNodeId>,
+    version_counter: u64,
+    cache: HashMap<u32, CachedNode>,
+}
+
+impl GeoNodeGraph {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn add_node(&mut self, op: GeoNodeOp) -> GeoNodeId {
+        self.version_counter += 1;
+        let id = GeoNodeId(self.nodes.len() as u32);
+        self.nodes.push(GeoNodeEntry { op, version: self.version_counter });
+        id
+    }
+
+    pub fn set_node(&mut self, id: GeoNodeId, op: GeoNodeOp) -> bool {
+        let idx = id.0 as usize;
+        if idx >= self.nodes.len() {
+            return false;
+        }
+        self.version_counter += 1;
+        self.nodes[idx].op = op;
+        self.nodes[idx].version = self.version_counter;
+        self.cache.remove(&id.0);
+        true
+    }
+
+    pub fn set_output(&mut self, id: GeoNodeId) {
+        self.output = Some(id);
+    }
+
+    pub fn node_count(&self) -> usize {
+        self.nodes.len()
+    }
+
+    pub fn clear_cache(&mut self) {
+        self.cache.clear();
+    }
+
+    /// Evaluates the configured output node as a `Mesh` (detecting cycles & missing nodes safely).
+    pub fn evaluate_output(&mut self) -> Result<Mesh, String> {
+        let out_id = self.output.ok_or_else(|| "GeoNodeGraph has no output node set".to_string())?;
+        let val = self.evaluate_node(out_id)?;
+        Ok(val.into_mesh())
+    }
+
+    /// Evaluates any node ID, using cycle-safe topological sort and per-node signature caching.
+    pub fn evaluate_node(&mut self, target: GeoNodeId) -> Result<GeoValue, String> {
+        if (target.0 as usize) >= self.nodes.len() {
+            return Err(format!("GeoNodeId {} out of bounds", target.0));
+        }
+        let mut state = vec![0u8; self.nodes.len()]; // 0=unvisited, 1=visiting, 2=done
+        let mut order = Vec::new();
+        self.topo_dfs(target, &mut state, &mut order)?;
+
+        let mut sigs: HashMap<u32, u64> = HashMap::with_capacity(order.len());
+        for &id in &order {
+            let entry = &self.nodes[id.0 as usize];
+            let mut h = entry.version.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            for dep in entry.op.dependencies() {
+                let ds = sigs.get(&dep.0).copied().unwrap_or(0);
+                h ^= ds.wrapping_add(0x517c_c1b7_2722_0a95).wrapping_add(h << 6).wrapping_add(h >> 2);
+            }
+            sigs.insert(id.0, h);
+
+            if let Some(cached) = self.cache.get(&id.0) {
+                if cached.sig == h {
+                    continue;
+                }
+            }
+            let val = self.exec_node(id)?;
+            self.cache.insert(id.0, CachedNode { sig: h, value: val });
+        }
+
+        self.cache
+            .get(&target.0)
+            .map(|c| c.value.clone())
+            .ok_or_else(|| "Internal GeoNodeGraph cache miss".to_string())
+    }
+
+    fn topo_dfs(&self, id: GeoNodeId, state: &mut [u8], order: &mut Vec<GeoNodeId>) -> Result<(), String> {
+        let idx = id.0 as usize;
+        if idx >= self.nodes.len() {
+            return Err(format!("GeoNodeId {} out of bounds", id.0));
+        }
+        match state[idx] {
+            1 => return Err(format!("Cycle detected in GeoNodeGraph at node {}", id.0)),
+            2 => return Ok(()),
+            _ => {}
+        }
+        state[idx] = 1;
+        for dep in self.nodes[idx].op.dependencies() {
+            self.topo_dfs(dep, state, order)?;
+        }
+        state[idx] = 2;
+        order.push(id);
+        Ok(())
+    }
+
+    fn get_cached(&self, id: GeoNodeId) -> Result<&GeoValue, String> {
+        self.cache
+            .get(&id.0)
+            .map(|c| &c.value)
+            .ok_or_else(|| format!("Missing evaluated input node {}", id.0))
+    }
+
+    fn exec_node(&self, id: GeoNodeId) -> Result<GeoValue, String> {
+        match &self.nodes[id.0 as usize].op {
+            GeoNodeOp::ExternalMesh(m) => Ok(GeoValue::Mesh(m.clone())),
+            GeoNodeOp::PrimitiveCube { size } => Ok(GeoValue::Mesh(primitives::make_cube(size.max(1e-4)))),
+            GeoNodeOp::PrimitiveGrid { width, depth, cols, rows } => Ok(GeoValue::Mesh(
+                primitives::make_grid(width.max(1e-4), depth.max(1e-4), (*cols).clamp(1, 256), (*rows).clamp(1, 256)),
+            )),
+            GeoNodeOp::PrimitiveIcosphere { radius, subdivisions } => Ok(GeoValue::Mesh(
+                primitives::make_icosphere(radius.max(1e-4), (*subdivisions).min(5)),
+            )),
+            GeoNodeOp::PrimitiveTorus { major_radius, minor_radius, major_segs, minor_segs } => Ok(
+                GeoValue::Mesh(primitives::make_torus(
+                    major_radius.max(1e-4),
+                    minor_radius.max(1e-4),
+                    (*major_segs).clamp(3, 128),
+                    (*minor_segs).clamp(3, 128),
+                )),
+            ),
+            GeoNodeOp::CurveLine { start, end, count } => {
+                let n = (*count).clamp(2, 1024) as usize;
+                let mut pts = Vec::with_capacity(n);
+                for i in 0..n {
+                    let t = i as f32 / (n - 1) as f32;
+                    pts.push([
+                        start[0] + (end[0] - start[0]) * t,
+                        start[1] + (end[1] - start[1]) * t,
+                        start[2] + (end[2] - start[2]) * t,
+                    ]);
+                }
+                Ok(GeoValue::Curve { points: pts, cyclic: false })
+            }
+            GeoNodeOp::CurveCircle { radius, resolution } => {
+                let n = (*resolution).clamp(3, 1024) as usize;
+                let r = radius.max(1e-4);
+                let mut pts = Vec::with_capacity(n);
+                for i in 0..n {
+                    let a = (i as f32 / n as f32) * TAU;
+                    pts.push([a.cos() * r, 0.0, a.sin() * r]);
+                }
+                Ok(GeoValue::Curve { points: pts, cyclic: true })
+            }
+            GeoNodeOp::CurveHelix { radius, height, turns, resolution } => {
+                let n = (*resolution).clamp(4, 2048) as usize;
+                let r = radius.max(1e-4);
+                let mut pts = Vec::with_capacity(n);
+                for i in 0..n {
+                    let t = i as f32 / (n - 1) as f32;
+                    let a = t * (*turns) * TAU;
+                    pts.push([a.cos() * r, t * (*height), a.sin() * r]);
+                }
+                Ok(GeoValue::Curve { points: pts, cyclic: false })
+            }
+            GeoNodeOp::CurveToMesh { curve, profile_radius, profile_sides, fill_caps } => {
+                let GeoValue::Curve { points, cyclic } = self.get_cached(*curve)? else {
+                    return Err("CurveToMesh expects a Curve input".to_string());
+                };
+                Ok(GeoValue::Mesh(sweep_curve_to_mesh(
+                    points,
+                    *cyclic,
+                    profile_radius.max(1e-4),
+                    (*profile_sides).clamp(3, 64) as usize,
+                    *fill_caps,
+                )))
+            }
+            GeoNodeOp::Transform { input, translate, rotate_euler, scale } => {
+                let q = euler_xyz_to_quat(*rotate_euler);
+                match self.get_cached(*input)? {
+                    GeoValue::Mesh(m) => {
+                        let mut out = m.clone();
+                        for i in 0..out.geom.vertex_count() {
+                            let p = [
+                                out.geom.px[i] * scale[0],
+                                out.geom.py[i] * scale[1],
+                                out.geom.pz[i] * scale[2],
+                            ];
+                            let rp = quat_rotate(q, p);
+                            out.geom.px[i] = rp[0] + translate[0];
+                            out.geom.py[i] = rp[1] + translate[1];
+                            out.geom.pz[i] = rp[2] + translate[2];
+                        }
+                        out.geom.recompute_normals_full();
+                        out.geom.recompute_aabb();
+                        Ok(GeoValue::Mesh(out))
+                    }
+                    GeoValue::Points(pc) => {
+                        let mut out = pc.clone();
+                        for i in 0..out.positions.len() {
+                            let p = [
+                                out.positions[i][0] * scale[0],
+                                out.positions[i][1] * scale[1],
+                                out.positions[i][2] * scale[2],
+                            ];
+                            let rp = quat_rotate(q, p);
+                            out.positions[i] = [rp[0] + translate[0], rp[1] + translate[1], rp[2] + translate[2]];
+                            out.normals[i] = norm3(quat_rotate(q, out.normals[i]));
+                            out.rotations[i] = quat_norm(quat_mul(q, out.rotations[i]));
+                            out.scales[i] = [
+                                out.scales[i][0] * scale[0],
+                                out.scales[i][1] * scale[1],
+                                out.scales[i][2] * scale[2],
+                            ];
+                        }
+                        Ok(GeoValue::Points(out))
+                    }
+                    GeoValue::Curve { points, cyclic } => {
+                        let pts = points
+                            .iter()
+                            .map(|p| {
+                                let sp = [p[0] * scale[0], p[1] * scale[1], p[2] * scale[2]];
+                                let rp = quat_rotate(q, sp);
+                                [rp[0] + translate[0], rp[1] + translate[1], rp[2] + translate[2]]
+                            })
+                            .collect();
+                        Ok(GeoValue::Curve { points: pts, cyclic: *cyclic })
+                    }
+                }
+            }
+            GeoNodeOp::SetPositionOffset { input, offset } => {
+                let mut out = self.get_cached(*input)?.clone().into_mesh();
+                for i in 0..out.geom.vertex_count() {
+                    out.geom.px[i] += offset[0];
+                    out.geom.py[i] += offset[1];
+                    out.geom.pz[i] += offset[2];
+                }
+                out.geom.recompute_aabb();
+                Ok(GeoValue::Mesh(out))
+            }
+            GeoNodeOp::SetPositionNoise { input, scale, amplitude, octaves, seed, along_normal } => {
+                let mut out = self.get_cached(*input)?.clone().into_mesh();
+                out.geom.recompute_normals_full();
+                let sc = scale.max(1e-4);
+                let oct = (*octaves).clamp(1, 8);
+                for i in 0..out.geom.vertex_count() {
+                    let p = [out.geom.px[i] * sc, out.geom.py[i] * sc, out.geom.pz[i] * sc];
+                    if *along_normal {
+                        let d = fbm3(p, oct, *seed) * (*amplitude);
+                        out.geom.px[i] += out.geom.nx[i] * d;
+                        out.geom.py[i] += out.geom.ny[i] * d;
+                        out.geom.pz[i] += out.geom.nz[i] * d;
+                    } else {
+                        out.geom.px[i] += fbm3(p, oct, *seed) * (*amplitude);
+                        out.geom.py[i] += fbm3([p[0] + 17.3, p[1] + 31.7, p[2] + 5.1], oct, *seed) * (*amplitude);
+                        out.geom.pz[i] += fbm3([p[0] - 23.1, p[1] + 11.9, p[2] + 41.3], oct, *seed) * (*amplitude);
+                    }
+                }
+                out.geom.recompute_normals_full();
+                out.geom.recompute_aabb();
+                Ok(GeoValue::Mesh(out))
+            }
+            GeoNodeOp::JoinGeometry(ids) => {
+                let mut meshes = Vec::new();
+                let mut points = PointCloud::default();
+                let mut has_points = false;
+                for &gid in ids {
+                    match self.get_cached(gid)? {
+                        GeoValue::Mesh(m) => meshes.push(m),
+                        GeoValue::Points(pc) => {
+                            has_points = true;
+                            points.positions.extend_from_slice(&pc.positions);
+                            points.normals.extend_from_slice(&pc.normals);
+                            points.rotations.extend_from_slice(&pc.rotations);
+                            points.scales.extend_from_slice(&pc.scales);
+                        }
+                        GeoValue::Curve { .. } => {}
+                    }
+                }
+                if meshes.is_empty() && has_points {
+                    Ok(GeoValue::Points(points))
+                } else {
+                    Ok(GeoValue::Mesh(join_meshes(&meshes)))
+                }
+            }
+            GeoNodeOp::Boolean { a, b, op } => {
+                let mut ma = self.get_cached(*a)?.clone().into_mesh();
+                let mb = self.get_cached(*b)?.clone().into_mesh();
+                let _ = mesh_boolean(
+                    &mut ma.geom,
+                    &mut ma.topo,
+                    &mut ma.attrs,
+                    &mut ma.pbvh,
+                    &mut ma.dirty,
+                    None,
+                    &mb.geom,
+                    *op,
+                );
+                Ok(GeoValue::Mesh(ma))
+            }
+            GeoNodeOp::SubdivideMesh { input, levels } => {
+                let mut out = self.get_cached(*input)?.clone().into_mesh();
+                let lv = (*levels).min(4);
+                if lv > 0 {
+                    let _ = out.subdivide_catmull_clark(lv);
+                }
+                Ok(GeoValue::Mesh(out))
+            }
+            GeoNodeOp::ExtrudeMesh { input, offset } => {
+                let mut out = self.get_cached(*input)?.clone().into_mesh();
+                out.ensure_topology();
+                let f_cnt = out.topo.as_ref().map(|t| t.face_alive.len()).unwrap_or(0);
+                out.attrs.face_select.resize(f_cnt, true);
+                let _ = out.extrude_selected_faces([0.0; 3], *offset);
+                Ok(GeoValue::Mesh(out))
+            }
+            GeoNodeOp::VoxelRemesh { input, voxel_size, smooth_iters } => {
+                let mut out = self.get_cached(*input)?.clone().into_mesh();
+                let _ = out.voxel_remesh(voxel_size.max(1e-3), (*smooth_iters).min(16));
+                Ok(GeoValue::Mesh(out))
+            }
+            GeoNodeOp::MergeByDistance { input, threshold } => {
+                let mut out = self.get_cached(*input)?.clone().into_mesh();
+                let _ = out.merge_vertices_by_distance(threshold.max(1e-6));
+                Ok(GeoValue::Mesh(out))
+            }
+            GeoNodeOp::SetShadeSmooth { input, smooth } => {
+                let mut out = self.get_cached(*input)?.clone().into_mesh();
+                let _ = shade_faces(&mut out, *smooth);
+                Ok(GeoValue::Mesh(out))
+            }
+            GeoNodeOp::DeleteGeometryByAxis { input, axis, min, max, invert } => {
+                let src = self.get_cached(*input)?.clone().into_mesh();
+                Ok(GeoValue::Mesh(delete_tris_by_axis(&src, (*axis).min(2) as usize, *min, *max, *invert)))
+            }
+            GeoNodeOp::DistributePointsOnFaces { input, count, min_distance, seed } => {
+                let src = self.get_cached(*input)?.clone().into_mesh();
+                Ok(GeoValue::Points(distribute_points_on_faces(
+                    &src,
+                    (*count).min(200_000),
+                    min_distance.max(0.0),
+                    *seed,
+                )))
+            }
+            GeoNodeOp::InstanceOnPoints {
+                points,
+                instance,
+                align_to_normal,
+                scale_min,
+                scale_max,
+                random_yaw,
+                seed,
+            } => {
+                let GeoValue::Points(pc) = self.get_cached(*points)? else {
+                    return Err("InstanceOnPoints expects Points input".to_string());
+                };
+                let inst = self.get_cached(*instance)?.clone().into_mesh();
+                Ok(GeoValue::Mesh(realize_instances(
+                    pc,
+                    &inst,
+                    *align_to_normal,
+                    *scale_min,
+                    *scale_max,
+                    *random_yaw,
+                    *seed,
+                )))
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Geometry Nodes Algorithms (Sweep, Join, Poisson Scatter, Instance Realize)
+// ============================================================================
+
+fn sweep_curve_to_mesh(
+    pts: &[[f32; 3]],
+    cyclic: bool,
+    radius: f32,
+    sides: usize,
+    fill_caps: bool,
+) -> Mesh {
+    let n = pts.len();
+    if n < 2 || sides < 3 {
+        return Mesh::from_parts("CurveMesh", GeometryStore::with_capacity(0, 0), None);
+    }
+    let mut verts: Vec<[f32; 3]> = Vec::with_capacity(n * sides + 2);
+    let mut tangents: Vec<[f32; 3]> = Vec::with_capacity(n);
+    for i in 0..n {
+        let prev = if i == 0 {
+            if cyclic { pts[n - 1] } else { pts[0] }
+        } else {
+            pts[i - 1]
+        };
+        let next = if i + 1 == n {
+            if cyclic { pts[0] } else { pts[n - 1] }
+        } else {
+            pts[i + 1]
+        };
+        tangents.push(norm3(sub3(next, prev)));
+    }
+    // Parallel-transport (Rotation-Minimizing Frame) normal along curve!
+    let t0 = tangents[0];
+    let up_ref = if t0[1].abs() < 0.9 { [0.0, 1.0, 0.0] } else { [1.0, 0.0, 0.0] };
+    let mut normal = norm3(cross3(t0, up_ref));
+    let mut binormal = norm3(cross3(t0, normal));
+    for i in 0..n {
+        if i > 0 {
+            let q = quat_from_two_vectors(tangents[i - 1], tangents[i]);
+            normal = norm3(quat_rotate(q, normal));
+            binormal = norm3(cross3(tangents[i], normal));
+        }
+        let c = pts[i];
+        for s in 0..sides {
+            let ang = (s as f32 / sides as f32) * TAU;
+            let (sa, ca) = ang.sin_cos();
+            verts.push([
+                c[0] + (normal[0] * ca + binormal[0] * sa) * radius,
+                c[1] + (normal[1] * ca + binormal[1] * sa) * radius,
+                c[2] + (normal[2] * ca + binormal[2] * sa) * radius,
+            ]);
+        }
+    }
+    let mut offsets = vec![0u32];
+    let mut flat = Vec::new();
+    let segs = if cyclic { n } else { n - 1 };
+    for i in 0..segs {
+        let ni = (i + 1) % n;
+        for s in 0..sides {
+            let ns = (s + 1) % sides;
+            let a = (i * sides + s) as u32;
+            let b = (i * sides + ns) as u32;
+            let c = (ni * sides + ns) as u32;
+            let d = (ni * sides + s) as u32;
+            flat.extend_from_slice(&[a, b, c, d]);
+            offsets.push(flat.len() as u32);
+        }
+    }
+    if fill_caps && !cyclic {
+        // Start cap (reversed winding)
+        for s in (0..sides).rev() {
+            flat.push(s as u32);
+        }
+        offsets.push(flat.len() as u32);
+        // End cap
+        let base = (n - 1) * sides;
+        for s in 0..sides {
+            flat.push((base + s) as u32);
+        }
+        offsets.push(flat.len() as u32);
+    }
+    Mesh::from_polygons("CurveMesh", &verts, &offsets, &flat)
+}
+
+fn join_meshes(meshes: &[&Mesh]) -> Mesh {
+    let total_v: usize = meshes.iter().map(|m| m.geom.vertex_count()).sum();
+    let total_t: usize = meshes.iter().map(|m| m.geom.tri_count()).sum();
+    let mut geom = GeometryStore::with_capacity(total_v, total_t);
+    let mut uvs: Vec<[f32; 2]> = Vec::with_capacity(total_v);
+    let mut any_uv = false;
+    for m in meshes {
+        let base = geom.vertex_count() as u32;
+        let vc = m.geom.vertex_count();
+        geom.px.extend_from_slice(&m.geom.px);
+        geom.py.extend_from_slice(&m.geom.py);
+        geom.pz.extend_from_slice(&m.geom.pz);
+        geom.nx.extend_from_slice(&m.geom.nx);
+        geom.ny.extend_from_slice(&m.geom.ny);
+        geom.nz.extend_from_slice(&m.geom.nz);
+        for &idx in &m.geom.tri_indices {
+            geom.tri_indices.push(idx + base);
+        }
+        if let Some(AttrColumn::Vec2(uv_col)) = m.attrs.get(AttrDomain::Vertex, semantic::UV0) {
+            if uv_col.len() == vc {
+                any_uv = true;
+                uvs.extend_from_slice(uv_col);
+                continue;
+            }
+        }
+        uvs.resize(uvs.len() + vc, [0.0, 0.0]);
+    }
+    let tc = geom.tri_count();
+    geom.tri_to_face = (0..tc as u32).collect();
+    geom.recompute_aabb();
+    let mut out = Mesh::from_parts("JoinedGeometry", geom, None);
+    if any_uv {
+        if let AttrColumn::Vec2(col) =
+            out.attrs.ensure_column(AttrDomain::Vertex, semantic::UV0, AttrType::Vec2, total_v)
+        {
+            *col = uvs;
+        }
+    }
+    out
+}
+
+fn delete_tris_by_axis(src: &Mesh, axis: usize, min: f32, max: f32, invert: bool) -> Mesh {
+    let tc = src.geom.tri_count();
+    let mut remap = vec![u32::MAX; src.geom.vertex_count()];
+    let mut geom = GeometryStore::with_capacity(0, 0);
+    for t in 0..tc {
+        let a = src.geom.tri_indices[t * 3] as usize;
+        let b = src.geom.tri_indices[t * 3 + 1] as usize;
+        let c = src.geom.tri_indices[t * 3 + 2] as usize;
+        let p = [
+            (src.geom.px[a] + src.geom.px[b] + src.geom.px[c]) / 3.0,
+            (src.geom.py[a] + src.geom.py[b] + src.geom.py[c]) / 3.0,
+            (src.geom.pz[a] + src.geom.pz[b] + src.geom.pz[c]) / 3.0,
+        ];
+        let in_range = p[axis] >= min && p[axis] <= max;
+        let delete = if invert { !in_range } else { in_range };
+        if delete {
+            continue;
+        }
+        for &vi in &[a, b, c] {
+            if remap[vi] == u32::MAX {
+                let ni = geom.vertex_count() as u32;
+                remap[vi] = ni;
+                geom.px.push(src.geom.px[vi]);
+                geom.py.push(src.geom.py[vi]);
+                geom.pz.push(src.geom.pz[vi]);
+                geom.nx.push(src.geom.nx[vi]);
+                geom.ny.push(src.geom.ny[vi]);
+                geom.nz.push(src.geom.nz[vi]);
+            }
+            geom.tri_indices.push(remap[vi]);
+        }
+    }
+    geom.tri_to_face = (0..geom.tri_count() as u32).collect();
+    geom.recompute_aabb();
+    Mesh::from_parts("FilteredGeometry", geom, None)
+}
+
+fn distribute_points_on_faces(src: &Mesh, count: u32, min_distance: f32, seed: u32) -> PointCloud {
+    let tc = src.geom.tri_count();
+    let mut pc = PointCloud::default();
+    if tc == 0 || count == 0 {
+        return pc;
+    }
+    let mut cdf = Vec::with_capacity(tc);
+    let mut total_area = 0.0f64;
+    for t in 0..tc {
+        let a = src.geom.tri_indices[t * 3] as usize;
+        let b = src.geom.tri_indices[t * 3 + 1] as usize;
+        let c = src.geom.tri_indices[t * 3 + 2] as usize;
+        let pa = [src.geom.px[a], src.geom.py[a], src.geom.pz[a]];
+        let pb = [src.geom.px[b], src.geom.py[b], src.geom.pz[b]];
+        let pc_v = [src.geom.px[c], src.geom.py[c], src.geom.pz[c]];
+        let cr = cross3(sub3(pb, pa), sub3(pc_v, pa));
+        total_area += 0.5 * (cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2]).sqrt() as f64;
+        cdf.push(total_area);
+    }
+    if total_area <= 1e-12 {
+        return pc;
+    }
+
+    let mut rng = XorShift64::new(seed as u64 ^ 0x9e37_79b9_7f4a_7c15);
+    let use_poisson = min_distance > 1e-5;
+    let cell_size = min_distance.max(1e-4);
+    let min_d2 = min_distance * min_distance;
+    let mut grid: HashMap<(i32, i32, i32), Vec<usize>> = HashMap::new();
+    let max_attempts = if use_poisson { (count as usize).saturating_mul(12).min(500_000) } else { count as usize };
+
+    for _ in 0..max_attempts {
+        if pc.positions.len() >= count as usize {
+            break;
+        }
+        let r_area = rng.next_f64() * total_area;
+        let t = cdf.partition_point(|&v| v < r_area).min(tc - 1);
+        let a = src.geom.tri_indices[t * 3] as usize;
+        let b = src.geom.tri_indices[t * 3 + 1] as usize;
+        let c = src.geom.tri_indices[t * 3 + 2] as usize;
+        let r1 = rng.next_f32().sqrt();
+        let r2 = rng.next_f32();
+        let wa = 1.0 - r1;
+        let wb = r1 * (1.0 - r2);
+        let wc = r1 * r2;
+        let pos = [
+            src.geom.px[a] * wa + src.geom.px[b] * wb + src.geom.px[c] * wc,
+            src.geom.py[a] * wa + src.geom.py[b] * wb + src.geom.py[c] * wc,
+            src.geom.pz[a] * wa + src.geom.pz[b] * wb + src.geom.pz[c] * wc,
+        ];
+        if use_poisson {
+            let cx = (pos[0] / cell_size).floor() as i32;
+            let cy = (pos[1] / cell_size).floor() as i32;
+            let cz = (pos[2] / cell_size).floor() as i32;
+            let mut too_close = false;
+            'check: for dx in -1..=1 {
+                for dy in -1..=1 {
+                    for dz in -1..=1 {
+                        if let Some(bucket) = grid.get(&(cx + dx, cy + dy, cz + dz)) {
+                            for &oi in bucket {
+                                let d = sub3(pos, pc.positions[oi]);
+                                if d[0] * d[0] + d[1] * d[1] + d[2] * d[2] < min_d2 {
+                                    too_close = true;
+                                    break 'check;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if too_close {
+                continue;
+            }
+            let idx = pc.positions.len();
+            grid.entry((cx, cy, cz)).or_default().push(idx);
+        }
+        let pa = [src.geom.px[a], src.geom.py[a], src.geom.pz[a]];
+        let pb = [src.geom.px[b], src.geom.py[b], src.geom.pz[b]];
+        let pv = [src.geom.px[c], src.geom.py[c], src.geom.pz[c]];
+        let n = norm3(cross3(sub3(pb, pa), sub3(pv, pa)));
+        pc.positions.push(pos);
+        pc.normals.push(n);
+        pc.rotations.push(quat_from_two_vectors([0.0, 1.0, 0.0], n));
+        pc.scales.push([1.0, 1.0, 1.0]);
+    }
+    pc
+}
+
+fn realize_instances(
+    pc: &PointCloud,
+    instance: &Mesh,
+    align_to_normal: bool,
+    scale_min: f32,
+    scale_max: f32,
+    random_yaw: bool,
+    seed: u32,
+) -> Mesh {
+    let np = pc.positions.len();
+    let iv = instance.geom.vertex_count();
+    let it = instance.geom.tri_count();
+    if np == 0 || iv == 0 || it == 0 {
+        return Mesh::from_parts("RealizedInstances", GeometryStore::with_capacity(0, 0), None);
+    }
+    let mut geom = GeometryStore::with_capacity(np * iv, np * it);
+    let mut rng = XorShift64::new(seed as u64 ^ 0x517c_c1b7_2722_0a95);
+    let s_lo = scale_min.min(scale_max).max(1e-4);
+    let s_hi = scale_max.max(scale_min).max(1e-4);
+    for pi in 0..np {
+        let base = geom.vertex_count() as u32;
+        let pos = pc.positions[pi];
+        let s_rand = s_lo + (s_hi - s_lo) * rng.next_f32();
+        let sc = [pc.scales[pi][0] * s_rand, pc.scales[pi][1] * s_rand, pc.scales[pi][2] * s_rand];
+        let mut q = if align_to_normal {
+            quat_from_two_vectors([0.0, 1.0, 0.0], pc.normals[pi])
+        } else {
+            pc.rotations[pi]
+        };
+        if random_yaw {
+            let yaw = quat_from_axis_angle([0.0, 1.0, 0.0], rng.next_f32() * TAU);
+            q = quat_norm(quat_mul(q, yaw));
+        }
+        for vi in 0..iv {
+            let p = [instance.geom.px[vi] * sc[0], instance.geom.py[vi] * sc[1], instance.geom.pz[vi] * sc[2]];
+            let rp = quat_rotate(q, p);
+            let rn = norm3(quat_rotate(q, [instance.geom.nx[vi], instance.geom.ny[vi], instance.geom.nz[vi]]));
+            geom.px.push(rp[0] + pos[0]);
+            geom.py.push(rp[1] + pos[1]);
+            geom.pz.push(rp[2] + pos[2]);
+            geom.nx.push(rn[0]);
+            geom.ny.push(rn[1]);
+            geom.nz.push(rn[2]);
+        }
+        for &idx in &instance.geom.tri_indices {
+            geom.tri_indices.push(idx + base);
+        }
+    }
+    geom.tri_to_face = (0..geom.tri_count() as u32).collect();
+    geom.recompute_aabb();
+    Mesh::from_parts("RealizedInstances", geom, None)
+}
+
+// ============================================================================
+// Math & Noise Helpers
+// ============================================================================
+
+struct XorShift64(u64);
+impl XorShift64 {
+    fn new(seed: u64) -> Self {
+        Self(if seed == 0 { 0xdead_beef_cafe_babe } else { seed })
+    }
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+    fn next_f32(&mut self) -> f32 {
+        ((self.next_u64() >> 40) as f32) / 16_777_216.0
+    }
+    fn next_f64(&mut self) -> f64 {
+        ((self.next_u64() >> 11) as f64) / ((1u64 << 53) as f64)
+    }
+}
+
+fn sub3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+fn norm3(a: [f32; 3]) -> [f32; 3] {
+    let l = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
+    if l > 1e-12 { [a[0] / l, a[1] / l, a[2] / l] } else { [0.0, 1.0, 0.0] }
+}
+
+fn euler_xyz_to_quat(e: [f32; 3]) -> [f32; 4] {
+    let qx = quat_from_axis_angle([1.0, 0.0, 0.0], e[0]);
+    let qy = quat_from_axis_angle([0.0, 1.0, 0.0], e[1]);
+    let qz = quat_from_axis_angle([0.0, 0.0, 1.0], e[2]);
+    quat_norm(quat_mul(qz, quat_mul(qy, qx)))
+}
+
+fn hash3(x: i32, y: i32, z: i32, seed: u32) -> f32 {
+    let mut h = (x as u32).wrapping_mul(0x27d4_eb2d)
+        ^ (y as u32).wrapping_mul(0x85eb_ca6b)
+        ^ (z as u32).wrapping_mul(0xc2b2_ae35)
+        ^ seed.wrapping_mul(0x1656_67b1);
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x2c1b_3c6d);
+    h ^= h >> 12;
+    ((h & 0x00ff_ffff) as f32 / 16_777_215.0) * 2.0 - 1.0
+}
+
+fn value_noise_3d(p: [f32; 3], seed: u32) -> f32 {
+    let ix = p[0].floor() as i32;
+    let iy = p[1].floor() as i32;
+    let iz = p[2].floor() as i32;
+    let fx = p[0] - ix as f32;
+    let fy = p[1] - iy as f32;
+    let fz = p[2] - iz as f32;
+    let ux = fx * fx * (3.0 - 2.0 * fx);
+    let uy = fy * fy * (3.0 - 2.0 * fy);
+    let uz = fz * fz * (3.0 - 2.0 * fz);
+    let mut c = [0.0f32; 8];
+    for dz in 0..2 {
+        for dy in 0..2 {
+            for dx in 0..2 {
+                c[dz * 4 + dy * 2 + dx] = hash3(ix + dx as i32, iy + dy as i32, iz + dz as i32, seed);
+            }
+        }
+    }
+    let x00 = c[0] + (c[1] - c[0]) * ux;
+    let x10 = c[2] + (c[3] - c[2]) * ux;
+    let x01 = c[4] + (c[5] - c[4]) * ux;
+    let x11 = c[6] + (c[7] - c[6]) * ux;
+    let y0 = x00 + (x10 - x00) * uy;
+    let y1 = x01 + (x11 - x01) * uy;
+    y0 + (y1 - y0) * uz
+}
+
+fn fbm3(mut p: [f32; 3], octaves: u32, seed: u32) -> f32 {
+    let mut sum = 0.0f32;
+    let mut amp = 0.5f32;
+    let mut norm = 0.0f32;
+    for o in 0..octaves {
+        sum += value_noise_3d(p, seed.wrapping_add(o * 97)) * amp;
+        norm += amp;
+        p = [p[0] * 2.03, p[1] * 2.03, p[2] * 2.03];
+        amp *= 0.5;
+    }
+    if norm > 1e-6 { sum / norm } else { 0.0 }
+}

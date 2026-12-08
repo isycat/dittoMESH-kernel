@@ -3506,6 +3506,532 @@ pub unsafe extern "C" fn dm_uv_randomize_islands(scene: *mut DmScene, mesh_id: u
     mesh.uv_randomize_islands([off_u, off_v], max_rot_rad, [scale_min, scale_max], seed) as u32
 }
 
+// ============================================================================
+// Zero-Dep Scene Interchange (glTF 2.0 GLB / USD ASCII / FBX ASCII) & EXR/PNG
+// ============================================================================
+
+fn into_boxed_c_bytes(mut v: Vec<u8>, out_len: *mut usize) -> *mut u8 {
+    if v.is_empty() {
+        if !out_len.is_null() { unsafe { *out_len = 0; } }
+        return std::ptr::null_mut();
+    }
+    v.shrink_to_fit();
+    let len = v.len();
+    let boxed = v.into_boxed_slice();
+    let ptr = Box::into_raw(boxed) as *mut u8;
+    if !out_len.is_null() {
+        unsafe { *out_len = len; }
+    }
+    ptr
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_bytes_free(ptr: *mut u8, len: usize) {
+    if ptr.is_null() || len == 0 { return; }
+    let s = std::ptr::slice_from_raw_parts_mut(ptr, len);
+    unsafe { drop(Box::from_raw(s)); }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_io_export_glb_scene(
+    scene: *const DmScene,
+    mesh_id: u64,
+    skel: *const DmSkeleton,
+    out_len: *mut usize,
+) -> *mut u8 {
+    if scene.is_null() { return std::ptr::null_mut(); }
+    let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return std::ptr::null_mut(); };
+    let skel_ref = if skel.is_null() { None } else { Some(unsafe { &(*skel).inner }) };
+    let bytes = dittomesh_core::io_scene::export_glb_scene(mesh, skel_ref, &[]);
+    into_boxed_c_bytes(bytes, out_len)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_io_import_glb_scene(
+    scene: *mut DmScene,
+    bytes: *const u8,
+    len: usize,
+    out_skel: *mut *mut DmSkeleton,
+) -> u64 {
+    if scene.is_null() || bytes.is_null() || len == 0 { return DM_INVALID_MESH_ID; }
+    let slice = unsafe { slice::from_raw_parts(bytes, len) };
+    let Ok(asset) = dittomesh_core::io_scene::import_glb_scene(slice) else { return DM_INVALID_MESH_ID; };
+    if !out_skel.is_null() {
+        let sk_ptr = asset.skeleton.map(|s| Box::into_raw(Box::new(DmSkeleton { inner: s }))).unwrap_or(std::ptr::null_mut());
+        unsafe { *out_skel = sk_ptr; }
+    }
+    unsafe { (*scene).inner.add_mesh(asset.mesh) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_io_export_usda(
+    scene: *const DmScene,
+    mesh_id: u64,
+    skel: *const DmSkeleton,
+    out_len: *mut usize,
+) -> *mut u8 {
+    if scene.is_null() { return std::ptr::null_mut(); }
+    let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return std::ptr::null_mut(); };
+    let skel_ref = if skel.is_null() { None } else { Some(unsafe { &(*skel).inner }) };
+    let text = dittomesh_core::io_scene::export_usda(mesh, skel_ref);
+    into_boxed_c_bytes(text.into_bytes(), out_len)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_io_import_usda(
+    scene: *mut DmScene,
+    bytes: *const u8,
+    len: usize,
+    out_skel: *mut *mut DmSkeleton,
+) -> u64 {
+    if scene.is_null() || bytes.is_null() || len == 0 { return DM_INVALID_MESH_ID; }
+    let Ok(text) = std::str::from_utf8(unsafe { slice::from_raw_parts(bytes, len) }) else { return DM_INVALID_MESH_ID; };
+    let Ok(asset) = dittomesh_core::io_scene::import_usda(text) else { return DM_INVALID_MESH_ID; };
+    if !out_skel.is_null() {
+        let sk_ptr = asset.skeleton.map(|s| Box::into_raw(Box::new(DmSkeleton { inner: s }))).unwrap_or(std::ptr::null_mut());
+        unsafe { *out_skel = sk_ptr; }
+    }
+    unsafe { (*scene).inner.add_mesh(asset.mesh) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_io_export_fbx_ascii(
+    scene: *const DmScene,
+    mesh_id: u64,
+    skel: *const DmSkeleton,
+    out_len: *mut usize,
+) -> *mut u8 {
+    if scene.is_null() { return std::ptr::null_mut(); }
+    let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return std::ptr::null_mut(); };
+    let skel_ref = if skel.is_null() { None } else { Some(unsafe { &(*skel).inner }) };
+    let text = dittomesh_core::io_scene::export_fbx_ascii(mesh, skel_ref);
+    into_boxed_c_bytes(text.into_bytes(), out_len)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_io_import_fbx_ascii(
+    scene: *mut DmScene,
+    bytes: *const u8,
+    len: usize,
+    out_skel: *mut *mut DmSkeleton,
+) -> u64 {
+    if scene.is_null() || bytes.is_null() || len == 0 { return DM_INVALID_MESH_ID; }
+    let Ok(text) = std::str::from_utf8(unsafe { slice::from_raw_parts(bytes, len) }) else { return DM_INVALID_MESH_ID; };
+    let Ok(asset) = dittomesh_core::io_scene::import_fbx_ascii(text) else { return DM_INVALID_MESH_ID; };
+    if !out_skel.is_null() {
+        let sk_ptr = asset.skeleton.map(|s| Box::into_raw(Box::new(DmSkeleton { inner: s }))).unwrap_or(std::ptr::null_mut());
+        unsafe { *out_skel = sk_ptr; }
+    }
+    unsafe { (*scene).inner.add_mesh(asset.mesh) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mat_stack_export_exr(
+    stack: *const DmMaterialStack,
+    use_half_f16: u32,
+    out_len: *mut usize,
+) -> *mut u8 {
+    if stack.is_null() { return std::ptr::null_mut(); }
+    let depth = if use_half_f16 != 0 {
+        dittomesh_core::ColorDepth::F16Half
+    } else {
+        dittomesh_core::ColorDepth::F32Float
+    };
+    let bytes = dittomesh_core::image_io::encode_exr_pbr_set(unsafe { &(*stack).inner.composite }, depth);
+    into_boxed_c_bytes(bytes, out_len)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mat_stack_export_png(
+    stack: *const DmMaterialStack,
+    channel_idx: u32,
+    bits16: u32,
+    srgb: u32,
+    out_len: *mut usize,
+) -> *mut u8 {
+    if stack.is_null() { return std::ptr::null_mut(); }
+    let out_set = unsafe { &(*stack).inner.composite };
+    let tex = match channel_idx {
+        1 => &out_set.metallic,
+        2 => &out_set.roughness,
+        3 => &out_set.height,
+        4 => &out_set.normal,
+        5 => &out_set.emissive,
+        6 => &out_set.ao,
+        _ => &out_set.base_color,
+    };
+    let bytes = dittomesh_core::image_io::encode_png(tex, bits16 != 0, srgb != 0);
+    into_boxed_c_bytes(bytes, out_len)
+}
+
+// ============================================================================
+// Bézier F-Curve & NLA Multi-Track Animation Engine (DmNlaStack)
+// ============================================================================
+
+pub struct DmNlaStack {
+    pub inner: dittomesh_core::NlaStack,
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn dm_nla_create() -> *mut DmNlaStack {
+    Box::into_raw(Box::new(DmNlaStack { inner: dittomesh_core::NlaStack::new() }))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_nla_destroy(stack: *mut DmNlaStack) {
+    if !stack.is_null() {
+        unsafe { drop(Box::from_raw(stack)); }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_nla_add_track(stack: *mut DmNlaStack, name: *const std::os::raw::c_char) -> u32 {
+    if stack.is_null() { return u32::MAX; }
+    let n = if name.is_null() { "Track" } else { unsafe { std::ffi::CStr::from_ptr(name).to_str().unwrap_or("Track") } };
+    unsafe { (*stack).inner.add_track(n) as u32 }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_nla_add_fcurve_strip(
+    stack: *mut DmNlaStack,
+    track_idx: u32,
+    start_frame: f32,
+    end_frame: f32,
+    blend_mode: u32,
+    influence: f32,
+    data_path: *const std::os::raw::c_char,
+    frames: *const f32,
+    values: *const f32,
+    key_count: u32,
+) -> i32 {
+    if stack.is_null() || data_path.is_null() || frames.is_null() || values.is_null() || key_count == 0 {
+        return 0;
+    }
+    let st = unsafe { &mut (*stack).inner };
+    let Some(track) = st.tracks.get_mut(track_idx as usize) else { return 0; };
+    let path = unsafe { std::ffi::CStr::from_ptr(data_path).to_str().unwrap_or("value") };
+    let fs = unsafe { slice::from_raw_parts(frames, key_count as usize) };
+    let vs = unsafe { slice::from_raw_parts(values, key_count as usize) };
+    let mut fc = dittomesh_core::FCurve::new(path, 0);
+    for i in 0..key_count as usize {
+        fc.add_bezier(fs[i], vs[i]);
+    }
+    let mut strip = dittomesh_core::NlaStrip::new(path, start_frame, end_frame);
+    strip.influence = influence;
+    strip.blend_mode = match blend_mode {
+        1 => dittomesh_core::NlaBlendMode::Add,
+        2 => dittomesh_core::NlaBlendMode::Subtract,
+        3 => dittomesh_core::NlaBlendMode::Multiply,
+        4 => dittomesh_core::NlaBlendMode::Combine,
+        _ => dittomesh_core::NlaBlendMode::Replace,
+    };
+    strip.fcurves.push(fc);
+    track.strips.push(strip);
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_nla_evaluate_scalar(
+    stack: *const DmNlaStack,
+    frame: f32,
+    data_path: *const std::os::raw::c_char,
+) -> f32 {
+    if stack.is_null() || data_path.is_null() { return 0.0; }
+    let path = unsafe { std::ffi::CStr::from_ptr(data_path).to_str().unwrap_or("") };
+    let map = unsafe { (*stack).inner.evaluate_fcurves(frame) };
+    map.get(path).copied().unwrap_or(0.0)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_nla_apply_to_shape_keys(
+    stack: *const DmNlaStack,
+    scene: *mut DmScene,
+    mesh_id: u64,
+    frame: f32,
+) -> u32 {
+    if stack.is_null() || scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    let updated = unsafe { (*stack).inner.apply_to_shape_keys(frame, &mut mesh.shape_keys) };
+    if updated > 0 {
+        let _ = mesh.evaluate_shape_keys();
+    }
+    updated
+}
+
+// ============================================================================
+// General Procedural Geometry Nodes DAG VM (DmGeoGraph)
+// ============================================================================
+
+pub struct DmGeoGraph {
+    pub inner: dittomesh_core::GeoNodeGraph,
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn dm_geo_graph_create() -> *mut DmGeoGraph {
+    Box::into_raw(Box::new(DmGeoGraph { inner: dittomesh_core::GeoNodeGraph::new() }))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_geo_graph_destroy(g: *mut DmGeoGraph) {
+    if !g.is_null() {
+        unsafe { drop(Box::from_raw(g)); }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_geo_graph_add_cube(g: *mut DmGeoGraph, size: f32) -> u32 {
+    if g.is_null() { return u32::MAX; }
+    unsafe { (*g).inner.add_node(dittomesh_core::GeoNodeOp::PrimitiveCube { size }).0 }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_geo_graph_add_icosphere(g: *mut DmGeoGraph, radius: f32, subdivisions: u32) -> u32 {
+    if g.is_null() { return u32::MAX; }
+    unsafe { (*g).inner.add_node(dittomesh_core::GeoNodeOp::PrimitiveIcosphere { radius, subdivisions }).0 }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_geo_graph_add_curve_helix(g: *mut DmGeoGraph, radius: f32, height: f32, turns: f32, resolution: u32) -> u32 {
+    if g.is_null() { return u32::MAX; }
+    unsafe { (*g).inner.add_node(dittomesh_core::GeoNodeOp::CurveHelix { radius, height, turns, resolution }).0 }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_geo_graph_add_curve_to_mesh(g: *mut DmGeoGraph, curve_node: u32, profile_radius: f32, profile_sides: u32, fill_caps: u32) -> u32 {
+    if g.is_null() { return u32::MAX; }
+    unsafe {
+        (*g).inner.add_node(dittomesh_core::GeoNodeOp::CurveToMesh {
+            curve: dittomesh_core::GeoNodeId(curve_node),
+            profile_radius,
+            profile_sides,
+            fill_caps: fill_caps != 0,
+        }).0
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_geo_graph_add_set_position_noise(g: *mut DmGeoGraph, input: u32, scale: f32, amplitude: f32, octaves: u32, seed: u32, along_normal: u32) -> u32 {
+    if g.is_null() { return u32::MAX; }
+    unsafe {
+        (*g).inner.add_node(dittomesh_core::GeoNodeOp::SetPositionNoise {
+            input: dittomesh_core::GeoNodeId(input),
+            scale,
+            amplitude,
+            octaves,
+            seed,
+            along_normal: along_normal != 0,
+        }).0
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_geo_graph_add_distribute_points(g: *mut DmGeoGraph, input: u32, count: u32, min_distance: f32, seed: u32) -> u32 {
+    if g.is_null() { return u32::MAX; }
+    unsafe {
+        (*g).inner.add_node(dittomesh_core::GeoNodeOp::DistributePointsOnFaces {
+            input: dittomesh_core::GeoNodeId(input),
+            count,
+            min_distance,
+            seed,
+        }).0
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_geo_graph_add_instance_on_points(
+    g: *mut DmGeoGraph,
+    points: u32,
+    instance: u32,
+    align_to_normal: u32,
+    scale_min: f32,
+    scale_max: f32,
+    random_yaw: u32,
+    seed: u32,
+) -> u32 {
+    if g.is_null() { return u32::MAX; }
+    unsafe {
+        (*g).inner.add_node(dittomesh_core::GeoNodeOp::InstanceOnPoints {
+            points: dittomesh_core::GeoNodeId(points),
+            instance: dittomesh_core::GeoNodeId(instance),
+            align_to_normal: align_to_normal != 0,
+            scale_min,
+            scale_max,
+            random_yaw: random_yaw != 0,
+            seed,
+        }).0
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_geo_graph_set_output(g: *mut DmGeoGraph, node_id: u32) {
+    if !g.is_null() {
+        unsafe { (*g).inner.set_output(dittomesh_core::GeoNodeId(node_id)); }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_geo_graph_evaluate_into_scene(g: *mut DmGeoGraph, scene: *mut DmScene) -> u64 {
+    if g.is_null() || scene.is_null() { return DM_INVALID_MESH_ID; }
+    let Ok(mesh) = (unsafe { (*g).inner.evaluate_output() }) else { return DM_INVALID_MESH_ID; };
+    unsafe { (*scene).inner.add_mesh(mesh) }
+}
+
+// ============================================================================
+// XPBD Cloth / Soft-Body & 3D Rigid-Body Physics Solvers
+// ============================================================================
+
+pub struct DmClothSim {
+    pub inner: dittomesh_core::ClothSim,
+}
+
+pub struct DmRigidWorld {
+    pub inner: dittomesh_core::RigidBodyWorld,
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_cloth_create(
+    scene: *const DmScene,
+    mesh_id: u64,
+    use_pressure: u32,
+    pressure: f32,
+    stretch_compliance: f32,
+    bend_compliance: f32,
+) -> *mut DmClothSim {
+    if scene.is_null() { return std::ptr::null_mut(); }
+    let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return std::ptr::null_mut(); };
+    let mut params = dittomesh_core::ClothParams::default();
+    params.use_pressure = use_pressure != 0;
+    params.pressure = pressure;
+    params.stretch_compliance = stretch_compliance.max(0.0);
+    params.bend_compliance = bend_compliance.max(0.0);
+    Box::into_raw(Box::new(DmClothSim { inner: dittomesh_core::ClothSim::from_mesh(mesh, params) }))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_cloth_destroy(sim: *mut DmClothSim) {
+    if !sim.is_null() {
+        unsafe { drop(Box::from_raw(sim)); }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_cloth_pin_y_above(sim: *mut DmClothSim, scene: *const DmScene, mesh_id: u64, y_min: f32) -> u32 {
+    if sim.is_null() || scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return 0; };
+    unsafe { (*sim).inner.pin_y_above(mesh, y_min) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_cloth_set_wind(sim: *mut DmClothSim, wx: f32, wy: f32, wz: f32, drag: f32) -> i32 {
+    if sim.is_null() { return 0; }
+    let p = unsafe { &mut (*sim).inner.params };
+    p.wind = [wx, wy, wz];
+    p.wind_drag = drag;
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_cloth_step(
+    sim: *mut DmClothSim,
+    scene: *mut DmScene,
+    mesh_id: u64,
+    dt: f32,
+    substeps: u32,
+    has_sphere: u32,
+    cx: f32,
+    cy: f32,
+    cz: f32,
+    radius: f32,
+    has_ground: u32,
+    ground_y: f32,
+) -> i32 {
+    if sim.is_null() || scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    let mut cols = Vec::new();
+    if has_ground != 0 {
+        cols.push(dittomesh_core::Collider::Plane { origin: [0.0, ground_y, 0.0], normal: [0.0, 1.0, 0.0], friction: 0.4 });
+    }
+    if has_sphere != 0 {
+        cols.push(dittomesh_core::Collider::Sphere { center: [cx, cy, cz], radius, friction: 0.35 });
+    }
+    unsafe { (*sim).inner.step(mesh, &cols, dt, substeps); }
+    1
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn dm_rigid_world_create(gravity_y: f32, has_ground: u32, ground_y: f32) -> *mut DmRigidWorld {
+    let mut w = dittomesh_core::RigidBodyWorld::new();
+    w.gravity = [0.0, gravity_y, 0.0];
+    w.ground_y = if has_ground != 0 { Some(ground_y) } else { None };
+    Box::into_raw(Box::new(DmRigidWorld { inner: w }))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_rigid_world_destroy(w: *mut DmRigidWorld) {
+    if !w.is_null() {
+        unsafe { drop(Box::from_raw(w)); }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_rigid_world_add_sphere(
+    w: *mut DmRigidWorld,
+    x: f32,
+    y: f32,
+    z: f32,
+    radius: f32,
+    mass: f32,
+    restitution: f32,
+    friction: f32,
+) -> u32 {
+    if w.is_null() { return u32::MAX; }
+    unsafe { (*w).inner.add_body(dittomesh_core::RigidBody::new_sphere([x, y, z], radius, mass, restitution, friction)) as u32 }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_rigid_world_add_box(
+    w: *mut DmRigidWorld,
+    x: f32,
+    y: f32,
+    z: f32,
+    hx: f32,
+    hy: f32,
+    hz: f32,
+    mass: f32,
+    restitution: f32,
+    friction: f32,
+) -> u32 {
+    if w.is_null() { return u32::MAX; }
+    unsafe { (*w).inner.add_body(dittomesh_core::RigidBody::new_box([x, y, z], [hx, hy, hz], mass, restitution, friction)) as u32 }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_rigid_world_step(w: *mut DmRigidWorld, dt: f32, substeps: u32) -> i32 {
+    if w.is_null() { return 0; }
+    unsafe { (*w).inner.step(dt, substeps); }
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_rigid_world_get_pose(
+    w: *const DmRigidWorld,
+    body_idx: u32,
+    out_pos3: *mut f32,
+    out_quat4: *mut f32,
+) -> i32 {
+    if w.is_null() { return 0; }
+    let Some(b) = (unsafe { (&(*w).inner.bodies).get(body_idx as usize) }) else { return 0; };
+    if !out_pos3.is_null() {
+        let p = unsafe { slice::from_raw_parts_mut(out_pos3, 3) };
+        p.copy_from_slice(&b.pos);
+    }
+    if !out_quat4.is_null() {
+        let q = unsafe { slice::from_raw_parts_mut(out_quat4, 4) };
+        q.copy_from_slice(&b.rot);
+    }
+    1
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3643,6 +4169,47 @@ mod tests {
             assert_eq!(dm_select_convert(scene, id, 1, 0, 1), 128);
             assert!(dm_select_linked_flat_faces(scene, sph, 0, 0.5, 0) >= 1);
             assert!(dm_select_similar(scene, sph, 2, 21, 0, 0.1) >= 1);
+
+            // Verify glTF GLB + USD + FBX + GeoNodes + NLA + Cloth + RigidBody over C ABI!
+            let mut glb_len = 0usize;
+            let glb_ptr = dm_io_export_glb_scene(scene, sph, std::ptr::null(), &mut glb_len);
+            assert!(!glb_ptr.is_null() && glb_len > 64);
+            let reimp = dm_io_import_glb_scene(scene, glb_ptr, glb_len, std::ptr::null_mut());
+            assert_ne!(reimp, DM_INVALID_MESH_ID);
+            dm_bytes_free(glb_ptr, glb_len);
+
+            let gg = dm_geo_graph_create();
+            let g_sph = dm_geo_graph_add_icosphere(gg, 1.0, 2);
+            let g_pts = dm_geo_graph_add_distribute_points(gg, g_sph, 20, 0.2, 7);
+            let g_box = dm_geo_graph_add_cube(gg, 0.15);
+            let g_inst = dm_geo_graph_add_instance_on_points(gg, g_pts, g_box, 1, 0.8, 1.2, 1, 9);
+            dm_geo_graph_set_output(gg, g_inst);
+            let proc_id = dm_geo_graph_evaluate_into_scene(gg, scene);
+            assert_ne!(proc_id, DM_INVALID_MESH_ID);
+            dm_geo_graph_destroy(gg);
+
+            let nla = dm_nla_create();
+            let tr = dm_nla_add_track(nla, std::ptr::null());
+            let p_c = std::ffi::CString::new("smile").unwrap();
+            let fs = [0.0f32, 10.0];
+            let vs = [0.0f32, 1.0];
+            assert_eq!(dm_nla_add_fcurve_strip(nla, tr, 0.0, 10.0, 0, 1.0, p_c.as_ptr(), fs.as_ptr(), vs.as_ptr(), 2), 1);
+            let sv = dm_nla_evaluate_scalar(nla, 5.0, p_c.as_ptr());
+            assert!((sv - 0.5).abs() < 0.05);
+            dm_nla_destroy(nla);
+
+            let cloth = dm_cloth_create(scene, sph, 1, 1.0, 1e-4, 1e-2);
+            assert!(!cloth.is_null());
+            assert_eq!(dm_cloth_step(cloth, scene, sph, 0.016, 4, 0, 0.0, 0.0, 0.0, 0.0, 1, -2.0), 1);
+            dm_cloth_destroy(cloth);
+
+            let rw = dm_rigid_world_create(-9.81, 1, 0.0);
+            let rb = dm_rigid_world_add_sphere(rw, 0.0, 2.0, 0.0, 0.5, 1.0, 0.5, 0.4);
+            assert_eq!(dm_rigid_world_step(rw, 0.1, 4), 1);
+            let mut rpos = [0.0f32; 3];
+            assert_eq!(dm_rigid_world_get_pose(rw, rb, rpos.as_mut_ptr(), std::ptr::null_mut()), 1);
+            assert!(rpos[1] < 2.0);
+            dm_rigid_world_destroy(rw);
 
             dm_scene_destroy(scene);
         }

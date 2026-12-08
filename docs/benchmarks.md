@@ -81,13 +81,25 @@ Measured on a **100K-Quad Grid** (`100,489 verts / 100K faces / 200K edges`) and
 | --- | ---: | ---: | ---: |
 | Morton PBVH build + `vert_tris` CSR | 5.22 ms | 36.52–39.34 ms | 154.09–158.99 ms |
 | Quantized AVX2 BVH8 build (`TriPacket8`) | 2.13–3.49 ms | **13.73–17.42 ms** | **54.78–69.32 ms** |
-| **Calculate Smooth Normals (16-core Zig CSR)** | **0.339 ms** | **3.642 ms** | **13.556 ms** |
-| Quantized AVX2 BVH8 Raycast (1,000/1,000 watertight hits) | **0.153–0.212 µs/ray** | **0.510–0.608 µs/ray** | **0.694–0.781 µs/ray** |
-| Sculpt Draw dab (radius 0.6 + exact normals) | **155–162 µs** (6,171–6,442/s) | **327–342 µs** (2,923–3,055/s) | **542–612 µs** (1,634–1,847/s) |
-| Dirty-range 48B `moonshine` GPU pack | **45.1–47.0 µs** | **422–644 µs** | **698–953 µs** |
-| Sculpt Undo / Redo (`O(touched)`) | **119–159 µs** | **529–669 µs** | **1.48–2.01 ms** |
-| Sculpt Inflate + X-Symmetry (radius 1.5) | **495–571 µs** | **1.76–1.94 ms** | **5.59–6.16 ms** |
-| Sculpt Smooth (CSR Zig) | **234–272 µs** | **379–581 µs** | **1.38–1.40 ms** |
+| **Calculate Smooth Normals (16-core Zig CSR)** | **0.203 ms** | **2.088 ms** | **11.758 ms** |
+| Quantized AVX2 BVH8 Raycast (1,000/1,000 watertight hits) | **0.153–0.222 µs/ray** | **0.496–0.608 µs/ray** | **0.694–0.781 µs/ray** |
+| Sculpt Draw dab (radius 0.6 + exact normals) | **155–162 µs** (6,171–6,442/s) | **327–348 µs** (2,870–3,055/s) | **542–612 µs** (1,634–1,847/s) |
+| Dirty-range 48B `moonshine` GPU pack | **45.1–53.3 µs** | **422–687 µs** | **684–953 µs** |
+| Sculpt Undo / Redo (`O(touched)`) | **119–159 µs** | **529–669 µs** | **1.41–2.01 ms** |
+| Sculpt Inflate + X-Symmetry (radius 1.5) | **435–571 µs** | **1.76–1.95 ms** | **5.56–6.16 ms** |
+| Sculpt Smooth (CSR Zig) | **209–272 µs** | **379–581 µs** | **1.38–1.44 ms** |
 
-- **Parallel Zig LBS Skinning (100,489 verts):** **136.5–141.6 µs/frame (710–736 M-verts/sec)**
-- **Parallel Zig DQS Skinning (100,489 verts):** **226.7–234.0 µs/frame (429–443 M-verts/sec)**
+- **Parallel Zig LBS Skinning (100,489 verts):** **136.5–179.3 µs/frame (560–736 M-verts/sec)**
+- **Parallel Zig DQS Skinning (100,489 verts):** **226.7–249.6 µs/frame (403–443 M-verts/sec)**
+
+### Zero-Dep Image/EXR Codecs, glTF/USD/FBX Interchange, F-Curve/NLA, Geometry Nodes & Physics (Release)
+
+| Workload | Measured Release Time | Notes |
+| --- | ---: | --- |
+| **1K 16-bit PNG Encode / Decode (`image_io.rs`)** | **35.32 ms / 28.28 ms** | 1024×1024 RGBA16, zero-dep RFC 1951 DEFLATE/INFLATE |
+| **512×512 Multi-Channel OpenEXR f16 (`image_io.rs`)** | **13.19 ms / 9.16 ms** | 20 PBR + custom HDR channels (10.49 MB) |
+| **glTF 2.0 `.glb` Export / Import (`io_scene.rs`)** | **0.43 ms / 0.51 ms** | 20.5K tris + `Skeleton` + Skin Weights (0.74 MB) |
+| **Bézier F-Curve + Multi-Track NLA (`animation.rs`)** | **0.88 ms / 10,000 evals** | **0.09 µs/eval** (exact Newton-Raphson + bisection) |
+| **Geometry Nodes DAG (`geo_nodes.rs`)** | **2.28 ms** | 20.5K-tri fBm + 1,000 Poisson points + realize 12,000 tris |
+| **XPBD Cloth + Sphere Collider (`physics.rs`)** | **0.182 ms / frame** | 40×40 (1,681 verts), 4 substeps (~5,500 FPS) |
+| **RigidBodyWorld (`physics.rs`)** | **0.014 ms / frame** | 64 dynamic spheres, 4 substeps (~70,000 FPS) |
