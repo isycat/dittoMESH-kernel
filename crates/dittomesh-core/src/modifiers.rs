@@ -271,7 +271,9 @@ fn apply_single_modifier(modifier: &Modifier, mesh: &mut Mesh) {
                     mesh.mirror_mesh(*axis, *bisect, *weld_threshold);
                 }
                 Modifier::Solidify { thickness, offset } => {
-                    mesh.solidify(*thickness, *offset);
+                    if thickness.is_finite() && offset.is_finite() {
+                        mesh.solidify(*thickness, *offset);
+                    }
                 }
                 Modifier::Bevel {
                     width,
@@ -282,17 +284,19 @@ fn apply_single_modifier(modifier: &Modifier, mesh: &mut Mesh) {
                     use_weights,
                     miter,
                 } => {
-                    mesh.ensure_topology();
-                    mesh.attrs.edge_select.clear_all();
-                    mesh.bevel_edges_b5(
-                        *width,
-                        *segments,
-                        *profile,
-                        *clamp_overlap,
-                        *angle_limit_rad,
-                        *use_weights,
-                        *miter,
-                    );
+                    if width.is_finite() && *width > 1e-6 && profile.is_finite() && angle_limit_rad.is_finite() {
+                        mesh.ensure_topology();
+                        mesh.attrs.edge_select.clear_all();
+                        mesh.bevel_edges_b5(
+                            *width,
+                            *segments,
+                            *profile,
+                            *clamp_overlap,
+                            *angle_limit_rad,
+                            *use_weights,
+                            *miter,
+                        );
+                    }
                 }
                 Modifier::Array {
                     count,
@@ -334,14 +338,17 @@ fn apply_single_modifier(modifier: &Modifier, mesh: &mut Mesh) {
                     mesh.geom.recompute_normals_full();
                 }
                 Modifier::WeightedNormal { keep_sharp: _ } => {
-                    // Area-weighted face normals already computed by `recompute_normals_full`.
-                    mesh.geom.recompute_normals_full();
+                    mesh.compute_weighted_normals(crate::menu_ops::WeightedNormalMode::AreaAndAngle, 1.0);
                 }
                 Modifier::Shrinkwrap { target, offset } => {
-                    apply_shrinkwrap(mesh, target, *offset);
+                    if offset.is_finite() {
+                        apply_shrinkwrap(mesh, target, *offset);
+                    }
                 }
                 Modifier::SimpleDeform { mode, factor, axis } => {
-                    apply_simple_deform(mesh, *mode, *factor, *axis);
+                    if factor.is_finite() {
+                        apply_simple_deform(mesh, *mode, *factor, *axis);
+                    }
                 }
                 Modifier::Lattice { dims, min, max, offsets } => {
                     apply_lattice_ffd(mesh, *dims, *min, *max, offsets);
@@ -503,6 +510,9 @@ fn apply_shrinkwrap(mesh: &mut Mesh, target: &GeometryStore, offset: f32) {
 }
 
 fn apply_simple_deform(mesh: &mut Mesh, mode: SimpleDeformMode, factor: f32, axis: u32) {
+    if !factor.is_finite() || mesh.geom.vertex_count() == 0 {
+        return;
+    }
     let bb = mesh.geom.recompute_aabb();
     let ax = axis.min(2) as usize;
     let span = (bb.max[ax] - bb.min[ax]).max(1e-6);

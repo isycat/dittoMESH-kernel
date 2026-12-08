@@ -59,6 +59,22 @@ class NativeDittoScene : AutoCloseable {
     fun undo(meshId: ULong): Boolean = dm_mesh_undo(scene, meshId) == 1
     fun redo(meshId: ULong): Boolean = dm_mesh_redo(scene, meshId) == 1
 
+    fun createUvSphere(radius: Float = 1f, segments: UInt = 32u, rings: UInt = 16u): ULong =
+        dm_mesh_create_uv_sphere(scene, radius, segments, rings)
+    fun createCylinder(radius: Float = 1f, depth: Float = 2f, vertices: UInt = 32u, capEnds: Boolean = true): ULong =
+        dm_mesh_create_cylinder(scene, radius, depth, vertices, if (capEnds) 1u else 0u)
+    fun createCone(radiusBottom: Float = 1f, radiusTop: Float = 0f, depth: Float = 2f, vertices: UInt = 32u, capEnds: Boolean = true): ULong =
+        dm_mesh_create_cone(scene, radiusBottom, radiusTop, depth, vertices, if (capEnds) 1u else 0u)
+    fun createCapsule(radius: Float = 0.5f, height: Float = 1f, segments: UInt = 24u, hemiRings: UInt = 8u): ULong =
+        dm_mesh_create_capsule(scene, radius, height, segments, hemiRings)
+    fun dualMesh(meshId: ULong): ULong = dm_mesh_dual(scene, meshId)
+    fun transferData(sourceId: ULong, targetId: ULong, flags: UInt = 0x3Fu, maxDistance: Float = 0f): UInt =
+        dm_mesh_transfer_data(scene, sourceId, targetId, flags, maxDistance)
+    fun applyTransform(meshId: ULong): Boolean = dm_mesh_apply_transform(scene, meshId) == 1
+    fun recomputeNormalsFull(meshId: ULong): Boolean = dm_normals_recompute_full(scene, meshId) == 1
+    fun uvUnwrapSlim(meshId: ULong, iterations: UInt = 10u, margin: Float = 0.02f): UInt =
+        dm_uv_unwrap_slim(scene, meshId, iterations, margin)
+
     override fun close() {
         dm_scene_destroy(scene)
     }

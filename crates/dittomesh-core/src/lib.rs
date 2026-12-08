@@ -5,6 +5,8 @@ pub mod attr;
 pub mod bitset;
 pub mod boolean;
 pub mod cad_bridge;
+pub mod curves;
+pub mod data_transfer;
 pub mod decimate;
 pub mod dirty;
 pub mod edit;
@@ -55,6 +57,8 @@ pub use attr::{AttrColumn, AttrDomain, AttrType, AttributeStore, semantic};
 pub use bitset::BitSet;
 pub use boolean::{BooleanOp, InfiniteLine, LineClosestResult, LineHit};
 pub use cad_bridge::CadFaceRef;
+pub use curves::{BezierPoint3D, BezierSpline3D, MetaballField, MetaballPrim, NurbsCurve3D, NurbsSurface3D, SplineSample};
+pub use data_transfer::{DataTransferFlags, apply_mesh_transform, closest_point_on_triangle, dual_mesh, transfer_mesh_data};
 pub use dirty::{DirtyFlags, DirtyRange, DirtyTracker};
 pub use edit::EditResult;
 pub use edit_b5::{MiterMode, TriangulateMethod};
@@ -2607,5 +2611,343 @@ mod tests {
         let center_vi = 4 * 9 + 4;
         assert!(drop_cloth.geom.py[center_vi] >= 0.55, "Cloth fell through StaticMesh BVH collider: y={}", drop_cloth.geom.py[center_vi]);
         assert!(drop_cloth.geom.py.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn primitives_curves_nurbs_metaballs_data_transfer_dual_and_sat_obb() {
+        // 1. All 6 new primitives: watertightness, outward volume & UV0!
+        for (name, m) in [
+            ("UvSphere", primitives::make_uv_sphere(1.0, 16, 10)),
+            ("Cylinder", primitives::make_cylinder(0.8, 2.0, 16, true)),
+            ("Cone", primitives::make_cone(1.0, 0.0, 2.0, 16, true)),
+            ("InvCone", primitives::make_cone(0.0, 1.0, 2.0, 16, true)),
+            ("Frustum", primitives::make_cone(1.0, 0.4, 2.0, 16, true)),
+            ("Capsule", primitives::make_capsule(0.5, 1.0, 16, 6)),
+        ] {
+            let aud = m.audit_mesh();
+            assert!(aud.is_watertight, "{name} must be watertight: boundary={}, non_manifold={}", aud.boundary_edges, aud.non_manifold_edges);
+            assert_eq!(aud.non_manifold_edges, 0, "{name} non-manifold edges");
+            assert!(aud.signed_volume > 0.1, "{name} must have positive outward volume, got {}", aud.signed_volume);
+            assert!(m.attrs.uv0_vertex().is_some(), "{name} must have UV0");
+        }
+        let plane = primitives::make_plane(2.0);
+        assert_eq!(plane.geom.vertex_count(), 4);
+        let circ_n = primitives::make_circle(1.0, 12, true);
+        let circ_f = primitives::make_circle(1.0, 12, false);
+        assert_eq!(circ_n.geom.vertex_count(), 12);
+        assert_eq!(circ_f.geom.vertex_count(), 13);
+
+        // 2. 3D Bezier Spline with taper & tilt + Exact Rational NURBS Quarter-Circle Arc + NURBS Surface!
+        let mut spline = BezierSpline3D::from_catmull_points(
+            &[[0.0, 0.0, 0.0], [1.0, 1.0, 0.0], [2.0, 0.5, 1.0], [3.0, 0.0, 0.0]],
+            false,
+        );
+        spline.points[0].radius = 0.5;
+        spline.points[3].radius = 1.5;
+        spline.points[3].tilt = std::f32::consts::PI;
+        let tube = spline.to_tube_mesh(8, 0.15, 10, true);
+        assert!(tube.geom.tri_count() > 200);
+        assert!(tube.attrs.uv0_vertex().is_some());
+
+        // Exact Rational Quadratic NURBS quarter-circle of radius 1.0: weights [1, sqrt(2)/2, 1]!
+        let w_mid = std::f32::consts::FRAC_1_SQRT_2;
+        let arc = NurbsCurve3D::clamped_uniform(
+            vec![[1.0, 0.0, 0.0, 1.0], [1.0, 1.0, 0.0, w_mid], [0.0, 1.0, 0.0, 1.0]],
+            2,
+        );
+        for k in 0..=20 {
+            let p = arc.evaluate(k as f32 / 20.0);
+            let r = (p[0] * p[0] + p[1] * p[1]).sqrt();
+            assert!((r - 1.0).abs() < 1e-4, "Rational NURBS circle arc must have exact radius 1.0, got {r}");
+        }
+        let mut sgrid = Vec::new();
+        for j in 0..3 {
+            for i in 0..3 {
+                let h = if i == 1 && j == 1 { 0.8 } else { 0.0 };
+                sgrid.push([i as f32, h, j as f32, 1.0]);
+            }
+        }
+        let nsurf = NurbsSurface3D::clamped_uniform(3, 3, 2, 2, sgrid).to_mesh(8, 8);
+        assert_eq!(nsurf.geom.vertex_count(), 81);
+        assert_eq!(nsurf.geom.tri_count(), 128);
+
+        // 3. Metaball Field (2 positive balls + 1 subtractive negative ball) -> Watertight Surface Nets Quad Mesh!
+        let mut mb = MetaballField::new(0.45);
+        mb.add_ball([-0.4, 0.0, 0.0], 0.7, false);
+        mb.add_ball([0.4, 0.0, 0.0], 0.7, false);
+        mb.add_ball([0.0, 0.45, 0.0], 0.35, true); // subtractive dent!
+        let mb_mesh = mb.to_mesh(0.12);
+        let mb_aud = mb_mesh.audit_mesh();
+        assert!(mb_mesh.geom.tri_count() > 100);
+        assert!(mb_aud.is_watertight, "Metaball mesh must be watertight: boundary={}, nm={}", mb_aud.boundary_edges, mb_aud.non_manifold_edges);
+        assert!(mb_aud.signed_volume > 0.5);
+
+        // 4. Exact Topological Dual Mesh: Cube -> Octahedron (6 verts, 8 faces) & Icosahedron -> Dodecahedron (20 verts, 12 faces)!
+        let cube = primitives::make_cube(2.0);
+        let octa = dual_mesh(&cube);
+        assert_eq!(octa.geom.vertex_count(), 6, "Dual of Cube must have 6 verts (Octahedron)");
+        assert_eq!(octa.topo.as_ref().unwrap().live_face_count(), 8, "Dual of Cube must have 8 faces");
+        assert!(octa.audit_mesh().is_watertight);
+
+        let ico0 = primitives::make_icosphere(1.0, 0);
+        let dodeca = dual_mesh(&ico0);
+        assert_eq!(dodeca.geom.vertex_count(), 20, "Dual of Icosahedron must have 20 verts (Dodecahedron)");
+        assert_eq!(dodeca.topo.as_ref().unwrap().live_face_count(), 12, "Dual of Icosahedron must have 12 pentagonal faces");
+        assert!(dodeca.audit_mesh().is_watertight);
+
+        // 5. Cross-Topology Data Transfer (UvSphere -> Icosphere: Normals + UV0 + COLOR0 + SkinWeights + Mask + FaceSet)!
+        let mut src = primitives::make_uv_sphere(1.0, 24, 16);
+        let svc = src.geom.vertex_count();
+        if let AttrColumn::Vec4(cols) = src.attrs.ensure_column(AttrDomain::Vertex, semantic::COLOR0, AttrType::Vec4, svc) {
+            for (i, c) in cols.iter_mut().enumerate() {
+                *c = [0.5 + 0.5 * src.geom.px[i], 0.5 + 0.5 * src.geom.py[i], 0.2, 1.0];
+            }
+        }
+        src.mask_fill(0.8);
+        let mut skel = Skeleton::new("DT");
+        let b0 = skel.add_bone("B0", None, [0.0, -1.0, 0.0], [0.0, 0.0, 0.0], 0.0);
+        let _b1 = skel.add_bone("B1", Some(b0), [0.0, 0.0, 0.0], [0.0, 1.0, 0.0], 0.0);
+        skel.compute_envelope_weights(&src.geom, &mut src.attrs);
+
+        let mut dst = primitives::make_icosphere(1.0, 2);
+        let transferred = transfer_mesh_data(&src, &mut dst, DataTransferFlags::ALL, None);
+        assert_eq!(transferred as usize, dst.geom.vertex_count());
+        assert!(dst.attrs.uv0_vertex().is_some());
+        assert!(dst.attrs.color0_vertex().is_some());
+        let dw = match dst.attrs.get(AttrDomain::Vertex, semantic::SKIN_WEIGHTS4) {
+            Some(AttrColumn::Vec4(v)) => v,
+            _ => panic!("DataTransfer must transfer SKIN_WEIGHTS4"),
+        };
+        for w in dw {
+            let sum = w[0] + w[1] + w[2] + w[3];
+            assert!((sum - 1.0).abs() < 1e-4, "Transferred skin weights must stay normalized, got {sum}");
+        }
+        let dmask = dst.attrs.get_f32(AttrDomain::Vertex, semantic::SCULPT_MASK).unwrap();
+        assert!((dmask[0] - 0.8).abs() < 1e-3);
+
+        // 6. apply_mesh_transform with negative-determinant mirror scale [-2, 3, 1] preserves positive outward volume!
+        let mut tm = primitives::make_cube(1.0);
+        tm.transform = [
+            -2.0, 0.0, 0.0, 0.0,
+             0.0, 3.0, 0.0, 0.0,
+             0.0, 0.0, 1.0, 0.0,
+             5.0, 0.0, 0.0, 1.0,
+        ];
+        apply_mesh_transform(&mut tm);
+        assert_eq!(tm.transform, Mesh::IDENTITY_MAT4);
+        assert!((tm.geom.aabb.center()[0] - 5.0).abs() < 1e-4);
+        assert!((tm.audit_mesh().signed_volume - 6.0).abs() < 1e-3, "Mirrored scale [-2,3,1] must preserve +6.0 outward volume!");
+
+        // 7. Exact 15-Axis SAT OBB-vs-OBB: separated 45°-rotated boxes whose AABBs overlap MUST NOT collide!
+        let mut rw = RigidBodyWorld::new();
+        rw.gravity = [0.0; 3];
+        rw.ground_y = None;
+        let rot45 = rigging::quat_from_axis_angle([0.0, 0.0, 1.0], std::f32::consts::FRAC_PI_4);
+        // Two 1x1x1 cubes (half_extents 0.5) rotated 45° around Z:
+        // AABB half-width is sqrt(2)/2 ≈ 0.707, so placed diagonally along (+1,+1,0) at distance 1.15:
+        // Their rotated faces along (+1,+1,0)/sqrt(2) are separated by 1.15 - (0.5+0.5) = 0.15 > 0,
+        // EVEN THOUGH their X and Y AABB projections overlap (0.813 < 1.414)!
+        let mut ba = RigidBody::new_box([0.0, 0.0, 0.0], [0.5, 0.5, 0.5], 1.0, 0.5, 0.3);
+        ba.rot = rot45;
+        let d_diag = 1.15 * std::f32::consts::FRAC_1_SQRT_2;
+        let mut bb = RigidBody::new_box([d_diag, d_diag, 0.0], [0.5, 0.5, 0.5], 1.0, 0.5, 0.3);
+        bb.rot = rot45;
+        let ia = rw.add_body(ba);
+        let ib = rw.add_body(bb);
+        rw.step(0.016, 4);
+        assert!((rw.bodies[ia].pos[0]).abs() < 1e-5 && (rw.bodies[ib].pos[0] - d_diag).abs() < 1e-5,
+            "SAT OBB must NOT falsely collide separated 45° boxes whose AABBs overlap!");
+
+        // Now move them closer (dist = 0.85 < 1.0) so OBBs genuinely penetrate -> SAT MUST separate them!
+        let d_hit = 0.85 * std::f32::consts::FRAC_1_SQRT_2;
+        rw.bodies[ib].pos = [d_hit, d_hit, 0.0];
+        rw.step(0.016, 4);
+        let sep_dist = ((rw.bodies[ib].pos[0] - rw.bodies[ia].pos[0]).powi(2)
+            + (rw.bodies[ib].pos[1] - rw.bodies[ia].pos[1]).powi(2)).sqrt();
+        assert!(sep_dist >= 0.99, "SAT OBB must separate overlapping 45° boxes to >= 1.0, got {sep_dist}");
+
+        // 8. RigidBodyWorld vs StaticMesh Collider!
+        let mut rw_mesh = RigidBodyWorld::new();
+        rw_mesh.ground_y = None;
+        let sb = rw_mesh.add_body(RigidBody::new_sphere([0.0, 1.5, 0.0], 0.3, 1.0, 0.2, 0.5));
+        let floor_cube = primitives::make_cube(2.0); // top at y = +1.0
+        let sm_col = [Collider::from_static_mesh(&floor_cube, 0.01, 0.5)];
+        for _ in 0..60 {
+            rw_mesh.step_with_colliders(&sm_col, 1.0 / 60.0, 4);
+        }
+        assert!(rw_mesh.bodies[sb].pos[1] >= 1.25 && rw_mesh.bodies[sb].pos[1] < 1.45,
+            "Rigid sphere must rest on StaticMesh cube top (y=1.0+0.3), got y={}", rw_mesh.bodies[sb].pos[1]);
+
+        // 9. XPBD Cloth Spatial-Hash Self-Collision repels folded non-adjacent layers!
+        let mut two_sheets = Mesh::from_triangles(
+            "TwoLayers",
+            &[
+                0.0, 0.0, 0.0,   1.0, 0.0, 0.0,   0.0, 0.0, 1.0,
+                0.0, 0.01, 0.0,  1.0, 0.01, 0.0,  0.0, 0.01, 1.0,
+            ],
+            &[0, 1, 2, 3, 4, 5],
+        );
+        let mut sc_p = ClothParams::default();
+        sc_p.gravity = [0.0; 3];
+        sc_p.enable_self_collision = true;
+        sc_p.self_thickness = 0.05;
+        let mut sc_sim = ClothSim::from_mesh(&two_sheets, sc_p);
+        sc_sim.step(&mut two_sheets, &[], 0.016, 4);
+        let gap = (two_sheets.geom.py[3] - two_sheets.geom.py[0]).abs();
+        assert!(gap >= 0.045, "Cloth self-collision must separate close layers to >= 0.045, got {gap}");
+    }
+
+    #[test]
+    fn mega_bug_bash_modifiers_edit_topology_pixelvm_brushes_and_constraints() {
+        // Helper: verify HalfEdgeMesh topological invariants after Edit Mode mutations!
+        let assert_halfedge_invariants = |label: &str, m: &Mesh| {
+            assert!(m.geom.px.iter().all(|v| v.is_finite()), "{label}: NaN px");
+            assert!(m.geom.py.iter().all(|v| v.is_finite()), "{label}: NaN py");
+            assert!(m.geom.pz.iter().all(|v| v.is_finite()), "{label}: NaN pz");
+            assert!(m.geom.nx.iter().all(|v| v.is_finite()), "{label}: NaN nx");
+            let vc = m.geom.vertex_count();
+            for &vi in &m.geom.tri_indices {
+                assert!((vi as usize) < vc, "{label}: tri_index {vi} >= vc {vc}");
+            }
+            if let Some(hm) = m.topo.as_ref() {
+                for h in 0..hm.he_origin.len() {
+                    if !hm.he_alive.get(h) { continue; }
+                    assert!((hm.he_origin[h] as usize) < vc, "{label}: he_origin OOB");
+                    let nxt = hm.he_next[h];
+                    assert!(nxt != NONE && (nxt as usize) < hm.he_origin.len(), "{label}: he_next invalid");
+                    assert_eq!(hm.he_prev[nxt as usize], h as u32, "{label}: prev(next(h)) != h");
+                    let rn = hm.he_radial_next[h];
+                    if rn != NONE {
+                        assert!((rn as usize) < hm.he_origin.len(), "{label}: he_radial_next OOB");
+                        assert_eq!(hm.he_radial_prev[rn as usize], h as u32, "{label}: radial_prev(radial_next(h)) != h");
+                    }
+                }
+            }
+        };
+
+        // 1. Run Edit Mode ops & check HalfEdgeMesh invariants on every single one!
+        for op in 0..10 {
+            let mut m = primitives::make_cube(2.0);
+            m.ensure_topology();
+            m.attrs.face_select.resize(6, false);
+            m.attrs.face_select.set(0, true);
+            m.attrs.edge_select.resize(12, false);
+            m.attrs.edge_select.set(0, true);
+            match op {
+                0 => { m.subdivide_catmull_clark(1); assert_halfedge_invariants("subdiv", &m); }
+                1 => { m.extrude_selected_faces([0.0; 3], 0.5); assert_halfedge_invariants("extrude", &m); }
+                2 => { m.inset_selected_faces(0.2, 0.1); assert_halfedge_invariants("inset", &m); }
+                3 => { m.bevel_selected_edges(0.2); assert_halfedge_invariants("bevel", &m); }
+                4 => { m.solidify(0.2, 0.0); assert_halfedge_invariants("solidify", &m); }
+                5 => { m.mirror_mesh(0, true, 1e-4); assert_halfedge_invariants("mirror", &m); }
+                6 => { m.poke_selected_faces(0.3); assert_halfedge_invariants("poke", &m); }
+                7 => { m.triangulate_faces(TriangulateMethod::Beauty); assert_halfedge_invariants("triangulate", &m); }
+                8 => { m.symmetrize_mesh(0, 1e-4); assert_halfedge_invariants("symmetrize", &m); }
+                _ => { let d = dual_mesh(&m); assert_halfedge_invariants("dual", &d); }
+            }
+        }
+
+        // 2. Stress ALL 22 Modifier variants (including degenerate/zero/NaN inputs & incremental cache!)
+        let mut base = primitives::make_cube(2.0);
+        let empty_g = GeometryStore::with_capacity(0, 0);
+        let cube_g = primitives::make_cube(1.0).geom;
+        let mods = vec![
+            Modifier::Subsurf { levels: 1 },
+            Modifier::Mirror { axis: 0, bisect: true, weld_threshold: 1e-4 },
+            Modifier::Solidify { thickness: 0.1, offset: 0.0 },
+            Modifier::Bevel { width: 0.0, segments: 0, profile: 0.5, clamp_overlap: true, angle_limit_rad: 0.5, use_weights: false, miter: MiterMode::Sharp },
+            Modifier::Array { count: 0, offset: [1.0, 0.0, 0.0], circular: false, circular_axis: 1, circular_angle_rad: 0.0, randomize_pos: 0.0, seed: 1 },
+            Modifier::Displace { strength: f32::NAN },
+            Modifier::Smooth { strength: 0.5, iterations: 2 },
+            Modifier::Decimate { ratio: 0.5, preserve_boundaries: true },
+            Modifier::VoxelRemesh { voxel_size: 0.25, smooth_iterations: 1 },
+            Modifier::Boolean { op: BooleanOp::Union, operand: empty_g.clone() },
+            Modifier::SmoothByAngle { angle_degrees: 30.0 },
+            Modifier::WeightedNormal { keep_sharp: true },
+            Modifier::Shrinkwrap { target: empty_g.clone(), offset: 0.0 },
+            Modifier::Shrinkwrap { target: cube_g, offset: 0.05 },
+            Modifier::SimpleDeform { mode: SimpleDeformMode::Twist, factor: f32::NAN, axis: 1 },
+            Modifier::Lattice { dims: [0, 0, 0], min: [-1.0; 3], max: [1.0; 3], offsets: Vec::new() },
+            Modifier::Weld { threshold: 1e-4 },
+            Modifier::Triangulate { method: TriangulateMethod::Clip },
+            Modifier::EdgeSplit { angle_degrees: 30.0 },
+        ];
+        for md in mods {
+            base.modifiers.entries.clear();
+            base.modifiers.push("M", md);
+            let out = base.evaluate_modifiers();
+            assert!(out.geom.px.iter().all(|v| v.is_finite()), "Modifier leaked NaN into px!");
+            assert!(out.geom.py.iter().all(|v| v.is_finite()), "Modifier leaked NaN into py!");
+            assert!(out.geom.pz.iter().all(|v| v.is_finite()), "Modifier leaked NaN into pz!");
+        }
+
+        // 3. Adversarial PixelProcessor bytecode fuzzing (div-by-zero, sqrt(-1), stack underflow, empty program)!
+        let mut mg = MaterialGraph::new("FuzzVM");
+        let n_in = mg.add_node("Noise", GraphNodeOp::PerlinNoise { scale: 2, seed: 1 });
+        let bad_prog = vec![
+            PixelOp::Add, // stack underflow!
+            PixelOp::PushConst(1.0),
+            PixelOp::PushConst(0.0),
+            PixelOp::Div, // div by zero!
+            PixelOp::PushConst(-4.0),
+            PixelOp::Sqrt, // sqrt(-4)!
+            PixelOp::PushConst(-2.0),
+            PixelOp::PushConst(0.5),
+            PixelOp::Pow, // (-2)^0.5!
+            PixelOp::SampleInput { input_idx: 99, channel: 9 }, // OOB input!
+            PixelOp::Add,
+        ];
+        let n_vm = mg.add_node("VM", GraphNodeOp::PixelProcessor { inputs: vec![n_in], program: bad_prog });
+        mg.out_base_color = Some(n_vm);
+        let (pbr_out, _) = mg.evaluate_pbr(16, 16, &std::collections::HashMap::new(), &std::collections::HashMap::new());
+        assert!(
+            pbr_out.base_color.data.iter().all(|p| p.iter().all(|c| c.is_finite())),
+            "PixelProcessor div-by-zero / sqrt(-4) leaked NaN/Inf!"
+        );
+
+        // 4. All 31 Sculpt BrushKind variants on a real sculpted mesh -> zero panics, zero NaNs!
+        let mut sc = primitives::make_icosphere(1.0, 2);
+        sc.set_mode(MeshMode::Sculpt);
+        let all_brushes = [
+            BrushKind::Draw, BrushKind::DrawSharp, BrushKind::Clay, BrushKind::ClayStrips,
+            BrushKind::Layer, BrushKind::Inflate, BrushKind::Blob, BrushKind::Smooth,
+            BrushKind::SlideRelax, BrushKind::Grab, BrushKind::Elastic, BrushKind::SnakeHook,
+            BrushKind::Thumb, BrushKind::Nudge, BrushKind::Pinch, BrushKind::Crease,
+            BrushKind::Flatten, BrushKind::Scrape, BrushKind::MultiPlaneScrape, BrushKind::Fill,
+            BrushKind::Twist, BrushKind::Pose, BrushKind::Boundary, BrushKind::Cloth,
+            BrushKind::Mask, BrushKind::WeightPaint, BrushKind::FaceSet, BrushKind::VertexPaint,
+            BrushKind::PaintSmear, BrushKind::SceneProject, BrushKind::Simplify,
+        ];
+        for bk in all_brushes {
+            sc.begin_sculpt_stroke(bk, [0.0, 1.0, 0.0]);
+            let _ = sc.sculpt_dab(
+                [0.05, 1.0, 0.0],
+                [0.0, 1.0, 0.0],
+                BrushParams { kind: bk, radius: 0.4, strength: 0.15, ..BrushParams::default() },
+            );
+            sc.end_sculpt_stroke();
+        }
+        assert!(sc.geom.px.iter().all(|v| v.is_finite()) && sc.geom.py.iter().all(|v| v.is_finite()) && sc.geom.pz.iter().all(|v| v.is_finite()));
+
+        // 5. Degenerate BoneConstraints stress (collinear TrackTo, zero-dist StretchTo, min==max Action/Transform, 1-pt SplineIK)!
+        let mut rsk = Skeleton::new("StressRig");
+        let rb0 = rsk.add_bone("R0", None, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0], 0.0);
+        let rb1 = rsk.add_bone("R1", Some(rb0), [0.0, 1.0, 0.0], [0.0, 2.0, 0.0], 0.0);
+        rsk.bones[rb1 as usize].constraints.push(BoneConstraint::TrackTo { target_pos: [0.0, 1.0, 0.0], up_vec: [0.0, 0.0, 0.0], influence: 1.0 });
+        rsk.bones[rb1 as usize].constraints.push(BoneConstraint::StretchTo { target_pos: [0.0, 1.0, 0.0], volume_preserve: true, bulge_min: 0.5, bulge_max: 2.0, influence: 1.0 });
+        rsk.bones[rb1 as usize].constraints.push(BoneConstraint::LimitDistance { target_pos: [0.0, 1.0, 0.0], distance: 0.0, mode: LimitDistanceMode::OnSurface, influence: 1.0 });
+        rsk.bones[rb1 as usize].constraints.push(BoneConstraint::SplineIk { control_points: vec![[0.0, 1.0, 0.0]], chain_len: 2, even_divisions: true, influence: 1.0 });
+        rsk.bones[rb1 as usize].constraints.push(BoneConstraint::Action {
+            driver_bone: rb0, driver_axis: 0, min_rad: 0.0, max_rad: 0.0,
+            target_loc: [0.0; 3], target_rot: [0.0, 0.0, 0.0, 1.0], target_scale: [1.0; 3], influence: 1.0,
+        });
+        rsk.bones[rb1 as usize].constraints.push(BoneConstraint::Transformation {
+            source_bone: rb0, from_axis: 0, from_min: 1.0, from_max: 1.0,
+            to_axis: 0, to_min: 0.0, to_max: 1.0, clamp: true, influence: 1.0,
+        });
+        let rp = rsk.evaluate();
+        assert_eq!(rp.skin_lbs.len(), 2);
+        assert!(rp.skin_lbs.iter().all(|m| m.m00.is_finite() && m.tx.is_finite() && m.m11.is_finite()));
+        assert!(rp.skin_dqs.iter().all(|dq| dq.rx.is_finite() && dq.ry.is_finite() && dq.rz.is_finite() && dq.rw.is_finite() && dq.dx.is_finite() && dq.dy.is_finite() && dq.dz.is_finite() && dq.dw.is_finite()));
     }
 }

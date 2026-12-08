@@ -329,6 +329,22 @@ class DittoScene(private val native: DittoMeshNative) : AutoCloseable {
     fun uvRandomizeIslands(meshId: Long, offU: Float, offV: Float, maxRotRad: Float, scaleMin: Float, scaleMax: Float, seed: Int): Int =
         native.dmUvRandomizeIslands.invokeExact(scenePtr, meshId, offU, offV, maxRotRad, scaleMin, scaleMax, seed) as Int
 
+    // --- Primitives, Curves/Metaballs, Dual Mesh, Data Transfer, Transforms & Interchange ---
+    fun createUvSphere(radius: Float = 1f, segments: Int = 32, rings: Int = 16): Long =
+        native.dmMeshCreateUvSphere.invokeExact(scenePtr, radius, segments, rings) as Long
+    fun createCylinder(radius: Float = 1f, depth: Float = 2f, vertices: Int = 32, capEnds: Boolean = true): Long =
+        native.dmMeshCreateCylinder.invokeExact(scenePtr, radius, depth, vertices, if (capEnds) 1 else 0) as Long
+    fun createCone(radiusBottom: Float = 1f, radiusTop: Float = 0f, depth: Float = 2f, vertices: Int = 32, capEnds: Boolean = true): Long =
+        native.dmMeshCreateCone.invokeExact(scenePtr, radiusBottom, radiusTop, depth, vertices, if (capEnds) 1 else 0) as Long
+    fun createCapsule(radius: Float = 0.5f, height: Float = 1f, segments: Int = 24, hemiRings: Int = 8): Long =
+        native.dmMeshCreateCapsule.invokeExact(scenePtr, radius, height, segments, hemiRings) as Long
+    fun dualMesh(meshId: Long): Long =
+        native.dmMeshDual.invokeExact(scenePtr, meshId) as Long
+    fun transferData(sourceId: Long, targetId: Long, flags: Int = 0x3F, maxDistance: Float = 0f): Int =
+        native.dmMeshTransferData.invokeExact(scenePtr, sourceId, targetId, flags, maxDistance) as Int
+    fun applyTransform(meshId: Long): Boolean =
+        (native.dmMeshApplyTransform.invokeExact(scenePtr, meshId) as Int) != 0
+
     override fun close() {
         native.dmSceneDestroy.invokeExact(scenePtr)
         scratchArena.close()

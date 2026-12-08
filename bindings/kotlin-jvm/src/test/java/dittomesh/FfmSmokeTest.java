@@ -269,6 +269,19 @@ public final class FfmSmokeTest {
             if (pos3.get(ValueLayout.JAVA_FLOAT, 4L) >= 2.0f) throw new AssertionError("rigid sphere did not fall");
             rwDestroy.invokeExact(rw);
 
+            // Verify new Primitives + Dual Mesh + Cross-Topology Data Transfer over Java 21 FFM!
+            MethodHandle mkCap = linker.downcallHandle(lib.find("dm_mesh_create_capsule").orElseThrow(),
+                FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
+            MethodHandle mkDual = linker.downcallHandle(lib.find("dm_mesh_dual").orElseThrow(),
+                FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG));
+            MethodHandle xfer = linker.downcallHandle(lib.find("dm_mesh_transfer_data").orElseThrow(),
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT, ValueLayout.JAVA_FLOAT));
+            long capId = (long) mkCap.invokeExact(scene, 0.5f, 1.0f, 12, 4);
+            long dualId = (long) mkDual.invokeExact(scene, capId);
+            if (capId == 0L || dualId == 0L) throw new AssertionError("capsule or dual_mesh failed");
+            int xferCnt = (int) xfer.invokeExact(scene, capId, dualId, 0x3F, 0.0f);
+            if (xferCnt <= 0) throw new AssertionError("data transfer returned 0");
+
             sceneDestroy.invokeExact(scene);
 
             System.out.printf("JAVA 21 FFM ZERO-COPY OK: verts=%d tris=%d mod=%d dirtyRanges=%d maxY=%.4f skel+graph+hdr_custom+split+select+glb+geonodes+physics=OK%n",
