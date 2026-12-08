@@ -4345,6 +4345,273 @@ pub unsafe extern "C" fn dm_gp_to_render_mesh(
     unsafe { (*scene).inner.add_mesh(mesh) }
 }
 
+// ============================================================================
+// Frontend Viewport Engine (Multi-Object Raycast, Zero-Copy Edit Overlay,
+// Interactive Gizmo Drag Session & Screen-Space Box/Circle/Lasso Picking)
+// ============================================================================
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DmSceneRayHit {
+    pub mesh_id: u64,
+    pub hit: DmRayHit,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DmEditOverlayView {
+    pub edge_pairs: *const u32,
+    pub edge_flags: *const u8,
+    pub edge_count: u32,
+    pub _pad0: u32,
+    pub vert_select_words: *const u64,
+    pub vert_select_word_count: u32,
+    pub face_select_word_count: u32,
+    pub face_select_words: *const u64,
+    pub uv0_xy: *const f32,
+    pub color0_rgba: *const f32,
+    pub sculpt_mask: *const f32,
+    pub face_set: *const i32,
+    pub vertex_count: u32,
+    pub face_count: u32,
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_scene_mesh_ids(scene: *const DmScene, out_ids: *mut u64, max_count: u32) -> u32 {
+    if scene.is_null() || out_ids.is_null() || max_count == 0 { return 0; }
+    let ids = unsafe { (*scene).inner.mesh_ids() };
+    let n = ids.len().min(max_count as usize);
+    unsafe { std::ptr::copy_nonoverlapping(ids.as_ptr(), out_ids, n); }
+    n as u32
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_scene_duplicate_mesh(scene: *mut DmScene, mesh_id: u64) -> u64 {
+    if scene.is_null() { return DM_INVALID_MESH_ID; }
+    unsafe { (*scene).inner.duplicate_mesh(mesh_id).unwrap_or(DM_INVALID_MESH_ID) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mesh_set_transform(scene: *mut DmScene, mesh_id: u64, mat4: *const f32) -> i32 {
+    if scene.is_null() || mat4.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    let m = unsafe { slice::from_raw_parts(mat4, 16) };
+    if !m.iter().all(|v| v.is_finite()) { return 0; }
+    mesh.transform.copy_from_slice(m);
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mesh_get_transform(scene: *const DmScene, mesh_id: u64, out_mat4: *mut f32) -> i32 {
+    if scene.is_null() || out_mat4.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return 0; };
+    unsafe { std::ptr::copy_nonoverlapping(mesh.transform.as_ptr(), out_mat4, 16); }
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mesh_set_visible(scene: *mut DmScene, mesh_id: u64, visible: u32) -> i32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.visible = visible != 0;
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_scene_raycast(
+    scene: *mut DmScene,
+    ox: f32, oy: f32, oz: f32,
+    dx: f32, dy: f32, dz: f32,
+    t_max: f32,
+) -> DmSceneRayHit {
+    if scene.is_null() { return DmSceneRayHit::default(); }
+    let Some(sh) = (unsafe { (*scene).inner.raycast_scene([ox, oy, oz], [dx, dy, dz], t_max) }) else {
+        return DmSceneRayHit::default();
+    };
+    DmSceneRayHit {
+        mesh_id: sh.mesh_id,
+        hit: DmRayHit {
+            t: sh.hit.t,
+            u: sh.hit.u,
+            v: sh.hit.v,
+            tri_index: sh.hit.tri_index,
+            face_index: sh.hit.face_index,
+            hit: 1,
+            pos_x: sh.hit.position[0],
+            pos_y: sh.hit.position[1],
+            pos_z: sh.hit.position[2],
+            norm_x: sh.hit.normal[0],
+            norm_y: sh.hit.normal[1],
+            norm_z: sh.hit.normal[2],
+        },
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mesh_sync_edit_overlay(
+    scene: *mut DmScene,
+    mesh_id: u64,
+    out_view: *mut DmEditOverlayView,
+) -> i32 {
+    if scene.is_null() || out_view.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    let mut overlay = std::mem::take(&mut mesh.edit_overlay);
+    overlay.sync(mesh);
+    mesh.edit_overlay = overlay;
+
+    let vc = mesh.geom.vertex_count();
+    let fc = mesh.topo.as_ref().map(|t| t.face_alive.len()).unwrap_or(mesh.geom.tri_count());
+    let vs_words = mesh.attrs.vert_select.as_words();
+    let fs_words = mesh.attrs.face_select.as_words();
+    let uv_ptr = mesh.attrs.uv0_vertex().filter(|s| s.len() == vc).map_or(std::ptr::null(), |s| s.as_ptr().cast::<f32>());
+    let col_ptr = mesh.attrs.color0_vertex().filter(|s| s.len() == vc).map_or(std::ptr::null(), |s| s.as_ptr().cast::<f32>());
+    let mask_ptr = mesh.attrs.sculpt_mask().filter(|s| s.len() == vc).map_or(std::ptr::null(), |s| s.as_ptr());
+    let fset_ptr = mesh.attrs.get_i32(AttrDomain::Face, dittomesh_core::attr::semantic::FACE_SET).map_or(std::ptr::null(), |s| s.as_ptr());
+
+    unsafe {
+        *out_view = DmEditOverlayView {
+            edge_pairs: mesh.edit_overlay.edge_pairs.as_ptr(),
+            edge_flags: mesh.edit_overlay.edge_flags.as_ptr(),
+            edge_count: mesh.edit_overlay.edge_flags.len() as u32,
+            _pad0: 0,
+            vert_select_words: vs_words.as_ptr(),
+            vert_select_word_count: vs_words.len() as u32,
+            face_select_word_count: fs_words.len() as u32,
+            face_select_words: fs_words.as_ptr(),
+            uv0_xy: uv_ptr,
+            color0_rgba: col_ptr,
+            sculpt_mask: mask_ptr,
+            face_set: fset_ptr,
+            vertex_count: vc as u32,
+            face_count: fc as u32,
+        };
+    }
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_edit_begin_transform(scene: *mut DmScene, mesh_id: u64) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    let mut sess = std::mem::take(&mut mesh.transform_session);
+    let cnt = sess.begin(mesh);
+    mesh.transform_session = sess;
+    cnt
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_edit_update_transform(scene: *mut DmScene, mesh_id: u64, delta_mat4: *const f32) -> u32 {
+    if scene.is_null() || delta_mat4.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    let mut m = [0.0f32; 16];
+    m.copy_from_slice(unsafe { slice::from_raw_parts(delta_mat4, 16) });
+    let mut sess = std::mem::take(&mut mesh.transform_session);
+    let cnt = sess.update(mesh, &m);
+    mesh.transform_session = sess;
+    cnt
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_edit_end_transform(scene: *mut DmScene, mesh_id: u64) -> i32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    let mut sess = std::mem::take(&mut mesh.transform_session);
+    let ok = sess.end(mesh);
+    mesh.transform_session = sess;
+    i32::from(ok)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_edit_cancel_transform(scene: *mut DmScene, mesh_id: u64) -> i32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    let mut sess = std::mem::take(&mut mesh.transform_session);
+    let ok = sess.cancel(mesh);
+    mesh.transform_session = sess;
+    i32::from(ok)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_select_box_ndc(
+    scene: *mut DmScene,
+    mesh_id: u64,
+    view_proj16: *const f32,
+    domain: u32,
+    min_x: f32, min_y: f32,
+    max_x: f32, max_y: f32,
+    op_mode: u32,
+    xray: u32,
+) -> u32 {
+    if scene.is_null() || view_proj16.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    let mut vp = [0.0f32; 16];
+    vp.copy_from_slice(unsafe { slice::from_raw_parts(view_proj16, 16) });
+    dittomesh_core::select_in_screen_box(
+        mesh,
+        &vp,
+        dittomesh_core::SelectionDomain::from_u32(domain),
+        [min_x, min_y],
+        [max_x, max_y],
+        dittomesh_core::SelectOpMode::from_u32(op_mode),
+        xray != 0,
+    )
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_select_circle_ndc(
+    scene: *mut DmScene,
+    mesh_id: u64,
+    view_proj16: *const f32,
+    domain: u32,
+    cx: f32, cy: f32,
+    radius_ndc: f32,
+    aspect: f32,
+    op_mode: u32,
+    xray: u32,
+) -> u32 {
+    if scene.is_null() || view_proj16.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    let mut vp = [0.0f32; 16];
+    vp.copy_from_slice(unsafe { slice::from_raw_parts(view_proj16, 16) });
+    dittomesh_core::select_in_screen_circle(
+        mesh,
+        &vp,
+        dittomesh_core::SelectionDomain::from_u32(domain),
+        [cx, cy],
+        radius_ndc,
+        aspect,
+        dittomesh_core::SelectOpMode::from_u32(op_mode),
+        xray != 0,
+    )
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_select_lasso_ndc(
+    scene: *mut DmScene,
+    mesh_id: u64,
+    view_proj16: *const f32,
+    domain: u32,
+    poly_xy: *const f32,
+    point_count: u32,
+    op_mode: u32,
+    xray: u32,
+) -> u32 {
+    if scene.is_null() || view_proj16.is_null() || poly_xy.is_null() || point_count < 3 { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    let mut vp = [0.0f32; 16];
+    vp.copy_from_slice(unsafe { slice::from_raw_parts(view_proj16, 16) });
+    let raw = unsafe { slice::from_raw_parts(poly_xy, point_count as usize * 2) };
+    let poly: Vec<[f32; 2]> = raw.chunks_exact(2).map(|c| [c[0], c[1]]).collect();
+    dittomesh_core::select_in_screen_lasso(
+        mesh,
+        &vp,
+        dittomesh_core::SelectionDomain::from_u32(domain),
+        &poly,
+        dittomesh_core::SelectOpMode::from_u32(op_mode),
+        xray != 0,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4523,6 +4790,31 @@ mod tests {
             assert_eq!(dm_rigid_world_get_pose(rw, rb, rpos.as_mut_ptr(), std::ptr::null_mut()), 1);
             assert!(rpos[1] < 2.0);
             dm_rigid_world_destroy(rw);
+
+            // Verify Frontend Viewport FFI: multi-object scene raycast, edit overlay, gizmo drag session & screen picking!
+            let dup = dm_scene_duplicate_mesh(scene, sph);
+            assert_ne!(dup, DM_INVALID_MESH_ID);
+            assert!(dm_scene_mesh_count(scene) >= 4);
+            let tx_far: [f32; 16] = [1.0, 0.0, 0.0, 0.0,  0.0, 1.0, 0.0, 0.0,  0.0, 0.0, 1.0, 0.0,  25.0, 0.0, 0.0, 1.0];
+            assert_eq!(dm_mesh_set_transform(scene, dup, tx_far.as_ptr()), 1);
+            let s_hit = dm_scene_raycast(scene, 25.0, 0.0, 5.0, 0.0, 0.0, -1.0, 20.0);
+            assert_eq!(s_hit.hit.hit, 1);
+            assert_eq!(s_hit.mesh_id, dup);
+            assert_eq!(dm_mesh_set_visible(scene, dup, 0), 1);
+            let s_miss = dm_scene_raycast(scene, 25.0, 0.0, 5.0, 0.0, 0.0, -1.0, 20.0);
+            assert_eq!(s_miss.hit.hit, 0);
+            let id16: [f32; 16] = [1.0, 0.0, 0.0, 0.0,  0.0, 1.0, 0.0, 0.0,  0.0, 0.0, 1.0, 0.0,  0.0, 0.0, 0.0, 1.0];
+            assert!(dm_select_box_ndc(scene, sph, id16.as_ptr(), 0, -1.0, -1.0, 1.0, 1.0, 0, 1) > 0);
+            let mut ov = std::mem::zeroed::<DmEditOverlayView>();
+            assert_eq!(dm_mesh_sync_edit_overlay(scene, sph, &mut ov), 1);
+            assert!(ov.edge_count > 0 && !ov.edge_pairs.is_null() && !ov.edge_flags.is_null());
+            assert!(dm_edit_begin_transform(scene, sph) > 0);
+            let dtx: [f32; 16] = [1.0, 0.0, 0.0, 0.0,  0.0, 1.0, 0.0, 0.0,  0.0, 0.0, 1.0, 0.0,  0.0, 0.25, 0.0, 1.0];
+            assert!(dm_edit_update_transform(scene, sph, dtx.as_ptr()) > 0);
+            assert_eq!(dm_edit_cancel_transform(scene, sph), 1);
+            assert!(dm_edit_begin_transform(scene, sph) > 0);
+            assert!(dm_edit_update_transform(scene, sph, dtx.as_ptr()) > 0);
+            assert_eq!(dm_edit_end_transform(scene, sph), 1);
 
             dm_scene_destroy(scene);
         }

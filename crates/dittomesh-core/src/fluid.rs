@@ -39,6 +39,10 @@ pub struct SmokeGrid3D {
     tmp_scalar: Vec<f32>,
     div: Vec<f32>,
     pressure: Vec<f32>,
+    wx: Vec<f32>,
+    wy: Vec<f32>,
+    wz: Vec<f32>,
+    wmag: Vec<f32>,
 }
 
 impl SmokeGrid3D {
@@ -78,6 +82,10 @@ impl SmokeGrid3D {
             tmp_scalar: vec![0.0; n],
             div: vec![0.0; n],
             pressure: vec![0.0; n],
+            wx: vec![0.0; n],
+            wy: vec![0.0; n],
+            wz: vec![0.0; n],
+            wmag: vec![0.0; n],
         }
     }
 
@@ -161,12 +169,12 @@ impl SmokeGrid3D {
             self.vy[i] += f_buoy * dt;
         }
 
-        // 2. Vorticity Confinement for sharp swirling turbulence!
+        // 2. Vorticity Confinement for sharp swirling turbulence (zero per-frame heap allocations!)
         if self.vorticity > 1e-4 {
-            let mut wx = vec![0.0f32; n];
-            let mut wy = vec![0.0f32; n];
-            let mut wz = vec![0.0f32; n];
-            let mut wmag = vec![0.0f32; n];
+            self.wx.fill(0.0);
+            self.wy.fill(0.0);
+            self.wz.fill(0.0);
+            self.wmag.fill(0.0);
             for z in 1..(nz - 1) {
                 for y in 1..(ny - 1) {
                     for x in 1..(nx - 1) {
@@ -178,10 +186,10 @@ impl SmokeGrid3D {
                             - (self.vz[self.idx(x + 1, y, z)] - self.vz[self.idx(x - 1, y, z)]));
                         let dw_z = 0.5 * ((self.vy[self.idx(x + 1, y, z)] - self.vy[self.idx(x - 1, y, z)])
                             - (self.vx[self.idx(x, y + 1, z)] - self.vx[self.idx(x, y - 1, z)]));
-                        wx[i] = dw_x;
-                        wy[i] = dw_y;
-                        wz[i] = dw_z;
-                        wmag[i] = (dw_x * dw_x + dw_y * dw_y + dw_z * dw_z).sqrt();
+                        self.wx[i] = dw_x;
+                        self.wy[i] = dw_y;
+                        self.wz[i] = dw_z;
+                        self.wmag[i] = (dw_x * dw_x + dw_y * dw_y + dw_z * dw_z).sqrt();
                     }
                 }
             }
@@ -191,15 +199,15 @@ impl SmokeGrid3D {
                     for x in 1..(nx - 1) {
                         let i = self.idx(x, y, z);
                         if self.solid[i] != 0 { continue; }
-                        let gx = 0.5 * (wmag[self.idx(x + 1, y, z)] - wmag[self.idx(x - 1, y, z)]);
-                        let gy = 0.5 * (wmag[self.idx(x, y + 1, z)] - wmag[self.idx(x, y - 1, z)]);
-                        let gz = 0.5 * (wmag[self.idx(x, y, z + 1)] - wmag[self.idx(x, y, z - 1)]);
+                        let gx = 0.5 * (self.wmag[self.idx(x + 1, y, z)] - self.wmag[self.idx(x - 1, y, z)]);
+                        let gy = 0.5 * (self.wmag[self.idx(x, y + 1, z)] - self.wmag[self.idx(x, y - 1, z)]);
+                        let gz = 0.5 * (self.wmag[self.idx(x, y, z + 1)] - self.wmag[self.idx(x, y, z - 1)]);
                         let gl = (gx * gx + gy * gy + gz * gz).sqrt();
                         if gl > 1e-5 {
                             let (nx_v, ny_v, nz_v) = (gx / gl, gy / gl, gz / gl);
-                            self.vx[i] += eps * (ny_v * wz[i] - nz_v * wy[i]) * dt;
-                            self.vy[i] += eps * (nz_v * wx[i] - nx_v * wz[i]) * dt;
-                            self.vz[i] += eps * (nx_v * wy[i] - ny_v * wx[i]) * dt;
+                            self.vx[i] += eps * (ny_v * self.wz[i] - nz_v * self.wy[i]) * dt;
+                            self.vy[i] += eps * (nz_v * self.wx[i] - nx_v * self.wz[i]) * dt;
+                            self.vz[i] += eps * (nx_v * self.wy[i] - ny_v * self.wx[i]) * dt;
                         }
                     }
                 }

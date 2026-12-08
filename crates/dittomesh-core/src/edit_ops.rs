@@ -705,7 +705,8 @@ pub fn recalculate_normals_outside(
     finalize_edit(geom, topo, attrs, pbvh, dirty)
 }
 
-/// Applies a 4x4 column-major transform matrix to selected vertices (or the entire mesh via Zig 8-wide SIMD if none selected).
+/// Applies a 4x4 column-major transform matrix to selected vertices in true O(touched)
+/// (or the entire mesh via Zig 8-wide SIMD if none selected), with O(touched) delta undo!
 pub fn transform_selected_mat4(
     geom: &mut GeometryStore,
     topo: Option<&HalfEdgeMesh>,
@@ -715,9 +716,12 @@ pub fn transform_selected_mat4(
     undo: Option<&mut UndoStack>,
     mat4: &[f32; 16],
 ) -> u32 {
-    push_undo("Transform", geom, &topo.cloned(), attrs, undo);
+    if !mat4.iter().all(|v| v.is_finite()) {
+        return 0;
+    }
     let selected = edit::collect_selected_vertices(geom.vertex_count(), topo, attrs);
-    let count = if selected.is_empty() {
+    if selected.is_empty() {
+        push_undo("Transform", geom, &topo.cloned(), attrs, undo);
         let n = geom.vertex_count();
         if n > 0 {
             unsafe {
@@ -730,27 +734,42 @@ pub fn transform_selected_mat4(
                 );
             }
         }
-        n as u32
-    } else {
-        for &v in &selected {
-            let i = v as usize;
-            let x = geom.px[i];
-            let y = geom.py[i];
-            let z = geom.pz[i];
-            geom.px[i] = mat4[0] * x + mat4[4] * y + mat4[8] * z + mat4[12];
-            geom.py[i] = mat4[1] * x + mat4[5] * y + mat4[9] * z + mat4[13];
-            geom.pz[i] = mat4[2] * x + mat4[6] * y + mat4[10] * z + mat4[14];
-        }
-        selected.len() as u32
-    };
-    geom.recompute_normals_full();
-    geom.recompute_aabb();
+        geom.recompute_normals_full();
+        geom.recompute_aabb();
+        pbvh.invalidate();
+        dirty.mark_all_dirty(n as u32);
+        return n as u32;
+    }
+    if let Some(u) = undo {
+        let positions: Vec<[f32; 3]> = selected
+            .iter()
+            .map(|&v| {
+                let i = v as usize;
+                [geom.px[i], geom.py[i], geom.pz[i]]
+            })
+            .collect();
+        u.push(UndoEntry::VertexPositionsDelta {
+            label: "Transform",
+            verts: selected.clone(),
+            positions,
+        });
+    }
+    for &v in &selected {
+        let i = v as usize;
+        let x = geom.px[i];
+        let y = geom.py[i];
+        let z = geom.pz[i];
+        geom.px[i] = mat4[0] * x + mat4[4] * y + mat4[8] * z + mat4[12];
+        geom.py[i] = mat4[1] * x + mat4[5] * y + mat4[9] * z + mat4[13];
+        geom.pz[i] = mat4[2] * x + mat4[6] * y + mat4[10] * z + mat4[14];
+    }
     pbvh.invalidate();
-    dirty.mark_all_dirty(geom.vertex_count() as u32);
-    count
+    geom.update_touched_vertices_local(&selected, dirty);
+    selected.len() as u32
 }
 
-/// Proportional Editing (Soft Selection) translate with Euclidean or Geodesic/Connected Dijkstra falloff!
+/// Proportional Editing (Soft Selection) translate with Spatial-Hash O(S + N_local) Euclidean
+/// or Dijkstra Geodesic/Connected falloff + O(touched) normal/GPU/undo updates!
 #[allow(clippy::too_many_arguments)]
 pub fn proportional_translate(
     geom: &mut GeometryStore,
@@ -764,24 +783,27 @@ pub fn proportional_translate(
     falloff: FalloffCurve,
     connected_only: bool,
 ) -> u32 {
-    let selected = edit::collect_selected_vertices(geom.vertex_count(), topo, attrs);
-    if selected.is_empty() || radius <= 1e-6 {
+    if !radius.is_finite() || radius <= 1e-6 || !delta.iter().all(|v| v.is_finite()) {
         return 0;
     }
-    push_undo("Proportional Translate", geom, &topo.cloned(), attrs, undo);
+    let selected = edit::collect_selected_vertices(geom.vertex_count(), topo, attrs);
+    if selected.is_empty() {
+        return 0;
+    }
     let vc = geom.vertex_count();
+    let mut touched_verts: Vec<u32> = Vec::new();
+    let mut touched_weights: Vec<f32> = Vec::new();
 
-    let mut weights = vec![0.0f32; vc];
     if connected_only {
         geom.ensure_adjacency();
-        let mut dist = vec![f32::INFINITY; vc];
+        let mut dist: HashMap<u32, f32> = HashMap::with_capacity(selected.len() * 4);
         let mut heap: BinaryHeap<DistNode> = BinaryHeap::new();
         for &v in &selected {
-            dist[v as usize] = 0.0;
+            dist.insert(v, 0.0);
             heap.push(DistNode { dist: 0.0, v });
         }
         while let Some(DistNode { dist: d, v }) = heap.pop() {
-            if d > dist[v as usize] || d >= radius {
+            if d > dist.get(&v).copied().unwrap_or(f32::INFINITY) || d >= radius {
                 continue;
             }
             let pv = geom.vertex_pos(v);
@@ -789,52 +811,139 @@ pub fn proportional_translate(
                 let pn = geom.vertex_pos(nb);
                 let edge_len = ((pn[0] - pv[0]).powi(2) + (pn[1] - pv[1]).powi(2) + (pn[2] - pv[2]).powi(2)).sqrt();
                 let nd = d + edge_len;
-                if nd < dist[nb as usize] && nd < radius {
-                    dist[nb as usize] = nd;
+                if nd < radius && nd < dist.get(&nb).copied().unwrap_or(f32::INFINITY) {
+                    dist.insert(nb, nd);
                     heap.push(DistNode { dist: nd, v: nb });
                 }
             }
         }
-        for v in 0..vc {
-            if dist[v] < radius {
-                weights[v] = eval_falloff(dist[v] / radius, falloff);
+        for (v, d) in dist {
+            if d < radius {
+                let w = eval_falloff(d / radius, falloff);
+                if w > 0.0 {
+                    touched_verts.push(v);
+                    touched_weights.push(w);
+                }
             }
         }
     } else {
-        // Compute Euclidean distance to nearest selected vertex (using centroid fast-path or direct check).
-        let sel_pos: Vec<[f32; 3]> = selected.iter().map(|&v| geom.vertex_pos(v)).collect();
+        // 16-Core Flat Chained Spatial-Hash Grid of selected vertices (zero per-bucket Vecs, zero SipHash!) + AABB cull!
+        let inv_r = 1.0 / radius;
         let r2 = radius * radius;
-        for v in 0..vc {
-            let p = [geom.px[v], geom.py[v], geom.pz[v]];
-            let mut min_d2 = f32::INFINITY;
-            for sp in &sel_pos {
-                let d2 = (p[0] - sp[0]).powi(2) + (p[1] - sp[1]).powi(2) + (p[2] - sp[2]).powi(2);
-                if d2 < min_d2 {
-                    min_d2 = d2;
+        let mut smin = [f32::INFINITY; 3];
+        let mut smax = [f32::NEG_INFINITY; 3];
+        let table_len = (selected.len() * 2).next_power_of_two().max(64);
+        let mask = table_len - 1;
+        let mut heads = vec![NONE; table_len];
+        let mut next = vec![NONE; selected.len()];
+        let mut sel_pts: Vec<[f32; 3]> = Vec::with_capacity(selected.len());
+
+        #[inline(always)]
+        fn cell_slot(cx: i32, cy: i32, cz: i32, mask: usize) -> usize {
+            let h = (cx as u32).wrapping_mul(73_856_093)
+                ^ (cy as u32).wrapping_mul(19_349_663)
+                ^ (cz as u32).wrapping_mul(83_492_791);
+            (h as usize) & mask
+        }
+
+        for (si, &v) in selected.iter().enumerate() {
+            let p = geom.vertex_pos(v);
+            for k in 0..3 {
+                smin[k] = smin[k].min(p[k]);
+                smax[k] = smax[k].max(p[k]);
+            }
+            sel_pts.push(p);
+            let slot = cell_slot(
+                (p[0] * inv_r).floor() as i32,
+                (p[1] * inv_r).floor() as i32,
+                (p[2] * inv_r).floor() as i32,
+                mask,
+            );
+            next[si] = heads[slot];
+            heads[slot] = si as u32;
+        }
+        let bmin = [smin[0] - radius, smin[1] - radius, smin[2] - radius];
+        let bmax = [smax[0] + radius, smax[1] + radius, smax[2] + radius];
+        let mut weights = vec![0.0f32; vc];
+        let w_ptr = weights.as_mut_ptr() as usize;
+        let px_s = &geom.px;
+        let py_s = &geom.py;
+        let pz_s = &geom.pz;
+        crate::pool::parallel_for(vc, 2048, |start, end| {
+            let dst = w_ptr as *mut f32;
+            for v in start..end {
+                let px = px_s[v];
+                let py = py_s[v];
+                let pz = pz_s[v];
+                if px < bmin[0] || px > bmax[0] || py < bmin[1] || py > bmax[1] || pz < bmin[2] || pz > bmax[2] {
+                    continue;
+                }
+                let cx = (px * inv_r).floor() as i32;
+                let cy = (py * inv_r).floor() as i32;
+                let cz = (pz * inv_r).floor() as i32;
+                let mut min_d2 = r2;
+                for dz in -1..=1 {
+                    for dy in -1..=1 {
+                        for dx in -1..=1 {
+                            let mut cur = heads[cell_slot(cx + dx, cy + dy, cz + dz, mask)];
+                            while cur != NONE {
+                                let ci = cur as usize;
+                                let sp = sel_pts[ci];
+                                let ex = px - sp[0];
+                                let ey = py - sp[1];
+                                let ez = pz - sp[2];
+                                let d2 = ex * ex + ey * ey + ez * ez;
+                                if d2 < min_d2 {
+                                    min_d2 = d2;
+                                }
+                                cur = next[ci];
+                            }
+                        }
+                    }
+                }
+                if min_d2 < r2 {
+                    let w = eval_falloff(min_d2.sqrt() * inv_r, falloff);
+                    if w > 0.0 {
+                        unsafe { *dst.add(v) = w; }
+                    }
                 }
             }
-            if min_d2 < r2 {
-                weights[v] = eval_falloff(min_d2.sqrt() / radius, falloff);
+        });
+        for (v, &w) in weights.iter().enumerate() {
+            if w > 0.0 {
+                touched_verts.push(v as u32);
+                touched_weights.push(w);
             }
         }
     }
 
-    let mut moved = 0u32;
-    for v in 0..vc {
-        let w = weights[v];
-        if w > 0.0 {
-            geom.px[v] += delta[0] * w;
-            geom.py[v] += delta[1] * w;
-            geom.pz[v] += delta[2] * w;
-            moved += 1;
-        }
+    if touched_verts.is_empty() {
+        return 0;
+    }
+    if let Some(u) = undo {
+        let positions: Vec<[f32; 3]> = touched_verts
+            .iter()
+            .map(|&v| {
+                let i = v as usize;
+                [geom.px[i], geom.py[i], geom.pz[i]]
+            })
+            .collect();
+        u.push(UndoEntry::VertexPositionsDelta {
+            label: "Proportional Translate",
+            verts: touched_verts.clone(),
+            positions,
+        });
+    }
+    for (&v, &w) in touched_verts.iter().zip(touched_weights.iter()) {
+        let i = v as usize;
+        geom.px[i] += delta[0] * w;
+        geom.py[i] += delta[1] * w;
+        geom.pz[i] += delta[2] * w;
     }
 
-    geom.recompute_normals_full();
-    geom.recompute_aabb();
     pbvh.invalidate();
-    dirty.mark_all_dirty(vc as u32);
-    moved
+    geom.update_touched_vertices_local(&touched_verts, dirty);
+    touched_verts.len() as u32
 }
 
 /// Topological Selection Tools: Grow (Select More) and Shrink (Select Less) vertex selections.

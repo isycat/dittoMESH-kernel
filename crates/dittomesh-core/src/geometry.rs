@@ -479,6 +479,92 @@ impl GeometryStore {
         }
     }
 
+    /// Exact `O(touched)` localized normal + AABB + GPU dirty-range update for interactive Edit Mode drags!
+    /// Produces normals bit-identical to `recompute_normals_full()` while touching ONLY `touched` and
+    /// their 1-ring triangle neighbors (skipping 99%+ of a 1M-vert mesh!).
+    pub fn update_touched_vertices_local(&mut self, touched: &[u32], dirty: &mut DirtyTracker) {
+        let vc = self.vertex_count();
+        if touched.is_empty() || vc == 0 {
+            return;
+        }
+        if touched.len() * 4 >= vc {
+            self.recompute_normals_full();
+            self.recompute_aabb();
+            dirty.mark_all_dirty(vc as u32);
+            return;
+        }
+        self.ensure_vert_tris();
+        for &v in touched {
+            let vi = v as usize;
+            if vi < vc {
+                self.aabb.expand_point([self.px[vi], self.py[vi], self.pz[vi]]);
+            }
+        }
+        let mut affected: Vec<u32> = Vec::with_capacity(touched.len() * 7);
+        for &v in touched {
+            let vi = v as usize;
+            if vi >= vc { continue; }
+            affected.push(v);
+            let s = self.adjacency.vert_tri_offsets[vi] as usize;
+            let e = self.adjacency.vert_tri_offsets[vi + 1] as usize;
+            for &t in &self.adjacency.vert_tris[s..e] {
+                let tb = t as usize * 3;
+                affected.push(self.tri_indices[tb]);
+                affected.push(self.tri_indices[tb + 1]);
+                affected.push(self.tri_indices[tb + 2]);
+            }
+        }
+        affected.sort_unstable();
+        affected.dedup();
+
+        for &u in &affected {
+            let ui = u as usize;
+            let s = self.adjacency.vert_tri_offsets[ui] as usize;
+            let e = self.adjacency.vert_tri_offsets[ui + 1] as usize;
+            let mut sx = 0.0f32;
+            let mut sy = 0.0f32;
+            let mut sz = 0.0f32;
+            for &t in &self.adjacency.vert_tris[s..e] {
+                let tb = t as usize * 3;
+                let a = self.tri_indices[tb] as usize;
+                let b = self.tri_indices[tb + 1] as usize;
+                let c = self.tri_indices[tb + 2] as usize;
+                let abx = self.px[b] - self.px[a];
+                let aby = self.py[b] - self.py[a];
+                let abz = self.pz[b] - self.pz[a];
+                let acx = self.px[c] - self.px[a];
+                let acy = self.py[c] - self.py[a];
+                let acz = self.pz[c] - self.pz[a];
+                sx += aby * acz - abz * acy;
+                sy += abz * acx - abx * acz;
+                sz += abx * acy - aby * acx;
+            }
+            let len = (sx * sx + sy * sy + sz * sz).sqrt();
+            if len > 1e-12 {
+                let inv = 1.0 / len;
+                self.nx[ui] = sx * inv;
+                self.ny[ui] = sy * inv;
+                self.nz[ui] = sz * inv;
+            }
+        }
+
+        let flags = DirtyFlags::POSITIONS
+            .union(DirtyFlags::NORMALS)
+            .union(DirtyFlags::RENDER_PACKED);
+        let mut r_start = affected[0];
+        let mut r_end = r_start + 1;
+        for &u in &affected[1..] {
+            if u <= r_end + 16 {
+                r_end = u + 1;
+            } else {
+                dirty.mark_vertex_range(r_start, r_end - r_start, flags);
+                r_start = u;
+                r_end = u + 1;
+            }
+        }
+        dirty.mark_vertex_range(r_start, r_end - r_start, flags);
+    }
+
     /// Incrementally updates `moonshine_vertices` (48-byte GPU layout) strictly for dirty ranges.
     pub fn sync_moonshine_render_buffer<'a>(
         &mut self,

@@ -38,6 +38,12 @@ pub enum UndoEntry {
         label: &'static str,
         leaves: Vec<LeafScalarDelta>,
     },
+    /// Localized O(modified) Edit Mode vertex position delta (avoids cloning 100+ MB topology on gizmo drag!).
+    VertexPositionsDelta {
+        label: &'static str,
+        verts: Vec<u32>,
+        positions: Vec<[f32; 3]>,
+    },
     /// Full state snapshot used for topology-changing edit operations (extrude, subdivide, bevel, delete).
     FullSnapshot {
         label: &'static str,
@@ -55,6 +61,9 @@ impl UndoEntry {
             }
             Self::SculptMask { leaves, .. } => {
                 leaves.iter().map(|l| l.count as usize * 4 + 32).sum()
+            }
+            Self::VertexPositionsDelta { verts, positions, .. } => {
+                verts.len() * 4 + positions.len() * 12 + 48
             }
             Self::FullSnapshot { geom, .. } => {
                 geom.vertex_count() * 24 + geom.tri_indices.len() * 4
@@ -215,6 +224,20 @@ fn apply_and_invert(
                 dirty.mark_attribute_dirty(DirtyFlags::MASK, Some(DirtyRange::new(leaf.start, leaf.count)));
             }
             UndoEntry::SculptMask { label, leaves }
+        }
+        UndoEntry::VertexPositionsDelta { label, verts, mut positions } => {
+            let vc = geom.vertex_count();
+            for (k, &v) in verts.iter().enumerate() {
+                let vi = v as usize;
+                if vi < vc && k < positions.len() {
+                    std::mem::swap(&mut geom.px[vi], &mut positions[k][0]);
+                    std::mem::swap(&mut geom.py[vi], &mut positions[k][1]);
+                    std::mem::swap(&mut geom.pz[vi], &mut positions[k][2]);
+                }
+            }
+            pbvh.invalidate();
+            geom.update_touched_vertices_local(&verts, dirty);
+            UndoEntry::VertexPositionsDelta { label, verts, positions }
         }
         UndoEntry::FullSnapshot {
             label,

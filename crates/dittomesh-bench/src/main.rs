@@ -650,6 +650,255 @@ fn bench_codecs_animation_geonodes_and_physics() {
     println!("  3D FLIP/PIC Liquid ({n_part} particles on 16^3 grid): {flip_ms:.3} ms / frame");
 }
 
+fn bench_frontend_edit_rigging_and_booleans() {
+    use dittomesh_core::{
+        BooleanOp, DataTransferFlags, EditOverlayCache, EditTransformSession, FalloffCurve,
+        KeyframeInterp, MiterMode, NlaStack, NlaStrip, RigAction, RigidBody, RigidBodyWorld,
+        Scene, SelectOpMode, SelectionDomain, Skeleton, boolean, dual_mesh,
+        select_in_screen_box, transfer_mesh_data,
+    };
+
+    println!("\n=== Frontend Interactive Editing, Booleans, Full Rig Frame & Viewport Benchmarks ===");
+
+    // 1. 1M-Vertex Edit Mode Gizmo Drag (O(touched) normals + partial GPU upload!)
+    let mut big = primitives::make_sculpt_grid(10.0, 10.0, 1000, 1000);
+    big.geom.ensure_vert_tris();
+    big.sync_moonshine_render_buffer();
+    big.clear_gpu_dirty_ranges();
+    big.attrs.vert_select.resize(big.geom.vertex_count(), false);
+    for i in 500_000..500_100 {
+        big.attrs.vert_select.set(i, true);
+    }
+    let mut sess = EditTransformSession::default();
+    sess.begin(&big);
+    let mut drag_ms_total = 0.0f64;
+    let mut dirty_cnt_sum = 0usize;
+    for step in 1..=20 {
+        let dy = step as f32 * 0.01;
+        let m: [f32; 16] = [
+            1.0, 0.0, 0.0, 0.0,  0.0, 1.0, 0.0, 0.0,  0.0, 0.0, 1.0, 0.0,  0.0, dy, 0.0, 1.0,
+        ];
+        let t = Instant::now();
+        sess.update(&mut big, &m);
+        big.sync_moonshine_render_buffer();
+        drag_ms_total += t.elapsed().as_secs_f64() * 1e3;
+        dirty_cnt_sum += big.dirty.gpu_dirty_ranges().len();
+        big.clear_gpu_dirty_ranges();
+    }
+    sess.end(&mut big);
+    println!(
+        "  1M-Vert Edit Gizmo Drag (100 verts, O(touched) normals + GPU pack): {:.3} ms / frame (avg {} dirty ranges)",
+        drag_ms_total / 20.0,
+        dirty_cnt_sum / 20
+    );
+
+    // 2. 100K-Vertex Proportional Edit (Spatial-Hash O(S + N_local))
+    let mut prop_m = primitives::make_sculpt_grid(10.0, 10.0, 316, 316);
+    prop_m.geom.ensure_vert_tris();
+    prop_m.attrs.vert_select.resize(prop_m.geom.vertex_count(), false);
+    for i in 48_000..49_000 {
+        prop_m.attrs.vert_select.set(i, true);
+    }
+    let t_prop = Instant::now();
+    let prop_moved = prop_m.proportional_translate([0.0, 0.25, 0.0], 0.8, FalloffCurve::Smooth, false);
+    let prop_ms = t_prop.elapsed().as_secs_f64() * 1e3;
+    println!("  100K-Vert Proportional Edit (1,000 selected, r=0.8 spatial-hash): {prop_ms:.3} ms ({prop_moved} verts moved)");
+
+    // 3. Edit Mode Modeling Ops (Extrude, Inset, Bevel 5.2, Loop Cut, Merge-by-Distance)
+    let mut ed_grid = primitives::make_grid(4.0, 4.0, 64, 64);
+    ed_grid.ensure_topology();
+    let fc = ed_grid.topo.as_ref().unwrap().face_alive.len();
+    ed_grid.attrs.face_select.resize(fc, false);
+    for f in 100..356 {
+        if f < fc { ed_grid.attrs.face_select.set(f, true); }
+    }
+    let t_ext = Instant::now();
+    let ext_r = ed_grid.extrude_selected_faces([0.0, 0.2, 0.0], 0.0);
+    let ext_ms = t_ext.elapsed().as_secs_f64() * 1e3;
+    let t_ins = Instant::now();
+    let ins_r = ed_grid.inset_selected_faces(0.02, 0.01);
+    let ins_ms = t_ins.elapsed().as_secs_f64() * 1e3;
+
+    let mut bev_m = primitives::make_grid(4.0, 4.0, 32, 32);
+    bev_m.ensure_topology();
+    let ec = bev_m.topo.as_ref().unwrap().edge_alive.len();
+    bev_m.attrs.edge_select.resize(ec, false);
+    for e in 100..356 {
+        if e < ec { bev_m.attrs.edge_select.set(e, true); }
+    }
+    let t_bev = Instant::now();
+    let bev_r = bev_m.bevel_edges_b5(0.02, 2, 0.5, true, 0.0, false, MiterMode::Sharp);
+    let bev_ms = t_bev.elapsed().as_secs_f64() * 1e3;
+
+    let mut lc_m = primitives::make_grid(4.0, 4.0, 64, 64);
+    lc_m.ensure_topology();
+    let t_lc = Instant::now();
+    let lc_r = lc_m.loop_cut(100, 0.0);
+    let lc_ms = t_lc.elapsed().as_secs_f64() * 1e3;
+
+    let mut mbd_m = primitives::make_grid(10.0, 10.0, 316, 316);
+    mbd_m.ensure_topology();
+    let t_mbd = Instant::now();
+    let mbd_r = mbd_m.merge_vertices_by_distance(0.035);
+    let mbd_ms = t_mbd.elapsed().as_secs_f64() * 1e3;
+    println!("  Edit Mode Ops: Extrude(256f)={ext_ms:.2}ms ({}f), Inset(256f)={ins_ms:.2}ms ({}f), Bevel5.2(256e,2seg)={bev_ms:.2}ms ({}f), LoopCut(64x64)={lc_ms:.2}ms ({}f), MergeByDist(100Kv->{})={mbd_ms:.2}ms",
+        ext_r.face_count, ins_r.face_count, bev_r.face_count, lc_r.face_count, mbd_r.vert_count);
+
+    // 4. Manifold Booleans (Union & Difference on 2x 5,120-tri spheres)
+    let mut sph_a = primitives::make_icosphere(1.0, 4);
+    let mut sph_a2 = sph_a.clone();
+    let mut sph_b = primitives::make_icosphere(1.0, 4);
+    for x in &mut sph_b.geom.px { *x += 0.7; }
+    let t_bu = Instant::now();
+    boolean::mesh_boolean(&mut sph_a.geom, &mut sph_a.topo, &mut sph_a.attrs, &mut sph_a.pbvh, &mut sph_a.dirty, None, &sph_b.geom, BooleanOp::Union);
+    let bu_ms = t_bu.elapsed().as_secs_f64() * 1e3;
+    let t_bd = Instant::now();
+    boolean::mesh_boolean(&mut sph_a2.geom, &mut sph_a2.topo, &mut sph_a2.attrs, &mut sph_a2.pbvh, &mut sph_a2.dirty, None, &sph_b.geom, BooleanOp::Difference);
+    let bd_ms = t_bd.elapsed().as_secs_f64() * 1e3;
+    println!("  Manifold Boolean (2x 5,120-tri spheres): Union={bu_ms:.2} ms ({} tris), Difference={bd_ms:.2} ms ({} tris)",
+        sph_a.geom.tri_count(), sph_a2.geom.tri_count());
+
+    // 5. 20-Bone Geodesic Bone Heat + Full 60-Bone Animated Character Frame Budget!
+    let mut char_m = primitives::make_icosphere(1.5, 5); // 10,242 verts / 20,480 tris
+    let mut heat_skel = Skeleton::new("HeatRig20");
+    let mut parent = None;
+    for i in 0..20 {
+        let y0 = -1.5 + i as f32 * 0.15;
+        let b = heat_skel.add_bone(format!("Bone_{i}"), parent, [0.0, y0, 0.0], [0.0, y0 + 0.15, 0.0], 0.0);
+        parent = Some(b);
+    }
+    let t_heat = Instant::now();
+    heat_skel.compute_heat_weights(&mut char_m.geom, &mut char_m.attrs, 6);
+    let heat_ms = t_heat.elapsed().as_secs_f64() * 1e3;
+    println!("  Geodesic Bone Heat (20 bones on 20.5K-tri mesh): {heat_ms:.2} ms");
+
+    let mut skel60 = Skeleton::new("HeroRig60");
+    let mut p60 = None;
+    for i in 0..60 {
+        let y0 = -1.5 + (i % 15) as f32 * 0.2;
+        let x0 = ((i / 15) as f32 - 1.5) * 0.3;
+        let b = skel60.add_bone(format!("B_{i}"), p60, [x0, y0, 0.0], [x0, y0 + 0.2, 0.0], 0.0);
+        p60 = if i % 15 == 14 { None } else { Some(b) };
+    }
+    skel60.compute_envelope_weights(&char_m.geom, &mut char_m.attrs);
+    char_m.capture_skin_rest_pose();
+    let mut act = RigAction::new("RunCycle");
+    for b in 0..60u16 {
+        for k in 0..10 {
+            let t = k as f32 * 5.0;
+            let ang = (t * 0.1 + b as f32 * 0.05).sin() * 0.25;
+            act.add_keyframe(t, b, [0.0, 0.0, 0.0], [0.0, 0.0, (ang * 0.5).sin(), (ang * 0.5).cos()], [1.0; 3], KeyframeInterp::Linear);
+        }
+    }
+    let mut nla = NlaStack::new();
+    let tr = nla.add_track("Base");
+    let mut st = NlaStrip::new("Run", 0.0, 50.0);
+    st.rig_action = Some(act);
+    nla.tracks[tr].strips.push(st);
+    let (mut t_nla, mut t_eval, mut t_skin, mut t_nrm, mut t_gpu) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    for f in 0..20 {
+        let frame = f as f32 * 2.0 + 1.0;
+        let a = Instant::now();
+        nla.apply_to_skeleton(frame, &mut skel60);
+        let b = Instant::now();
+        let pose = skel60.evaluate();
+        let c = Instant::now();
+        char_m.evaluate_skin_dqs(&pose.skin_dqs);
+        let d = Instant::now();
+        char_m.geom.recompute_normals_full();
+        let e = Instant::now();
+        char_m.dirty.mark_all_dirty(char_m.geom.vertex_count() as u32);
+        char_m.sync_moonshine_render_buffer();
+        char_m.clear_gpu_dirty_ranges();
+        let end = Instant::now();
+        t_nla += (b - a).as_secs_f64() * 1e3;
+        t_eval += (c - b).as_secs_f64() * 1e3;
+        t_skin += (d - c).as_secs_f64() * 1e3;
+        t_nrm += (e - d).as_secs_f64() * 1e3;
+        t_gpu += (end - e).as_secs_f64() * 1e3;
+    }
+    let total_rig = (t_nla + t_eval + t_skin + t_nrm + t_gpu) / 20.0;
+    println!("  Full 60-Bone Character Frame (20.5K tris): {total_rig:.3} ms total (NLA={:.3} + Eval={:.3} + DQS={:.3} + Normals={:.3} + GPU48B={:.3} ms)",
+        t_nla / 20.0, t_eval / 20.0, t_skin / 20.0, t_nrm / 20.0, t_gpu / 20.0);
+
+    // 6. Cross-Topology Data Transfer & Dual Mesh (20.5K tris)
+    let mut src_dt = primitives::make_icosphere(1.0, 5);
+    src_dt.uv_smart_project(1.15, 0.02);
+    let mut dst_dt = primitives::make_icosphere(1.0, 5);
+    let t_dt = Instant::now();
+    let xferred = transfer_mesh_data(&src_dt, &mut dst_dt, DataTransferFlags::ALL, None);
+    let dt_ms = t_dt.elapsed().as_secs_f64() * 1e3;
+    let t_dual = Instant::now();
+    let dual_m = dual_mesh(&src_dt);
+    let dual_ms = t_dual.elapsed().as_secs_f64() * 1e3;
+    println!("  Data Transfer (20.5K -> 20.5K tris): {dt_ms:.2} ms ({xferred} verts) | Dual Mesh (20.5K tris): {dual_ms:.2} ms ({} verts)", dual_m.geom.vertex_count());
+
+    // 7. 500-Body Spatial-Hash RigidBodyWorld
+    let mut rw500 = RigidBodyWorld::new();
+    for i in 0..500 {
+        let gx = (i % 10) as f32 * 0.7 - 3.5;
+        let gy = 0.6 + ((i / 100) as f32) * 0.75;
+        let gz = ((i / 10) % 10) as f32 * 0.7 - 3.5;
+        rw500.add_body(RigidBody::new_sphere([gx, gy, gz], 0.3, 1.0, 0.3, 0.5));
+    }
+    let t_rb500 = Instant::now();
+    for _ in 0..10 {
+        rw500.step(1.0 / 60.0, 4);
+    }
+    let rb500_ms = t_rb500.elapsed().as_secs_f64() * 1e3 / 10.0;
+    println!("  500-Body RigidBodyWorld (Spatial-Hash Broadphase, 4 substeps): {rb500_ms:.3} ms / frame");
+
+    // 8. Viewport Screen-Space Box Select (100K verts, xray=true & xray=false), Multi-Object Scene Raycast, Edit Overlay Cache Sync
+    let mut pick_m = primitives::make_sculpt_grid(4.0, 4.0, 316, 316);
+    pick_m.ensure_ray_bvh();
+    // Simple orthographic view_proj viewing from +Y down onto XZ
+    let vp_ortho: [f32; 16] = [
+        0.5, 0.0, 0.0, 0.0,
+        0.0, 0.0, -0.1, 0.0,
+        0.0, 0.5, 0.0, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ];
+    let t_bx_x = Instant::now();
+    let cnt_x = select_in_screen_box(&mut pick_m, &vp_ortho, SelectionDomain::Vertex, [-0.5, -0.5], [0.5, 0.5], SelectOpMode::Replace, true);
+    let bx_x_ms = t_bx_x.elapsed().as_secs_f64() * 1e3;
+    let t_bx_occ = Instant::now();
+    let cnt_occ = select_in_screen_box(&mut pick_m, &vp_ortho, SelectionDomain::Vertex, [-0.5, -0.5], [0.5, 0.5], SelectOpMode::Replace, false);
+    let bx_occ_ms = t_bx_occ.elapsed().as_secs_f64() * 1e3;
+
+    let mut scene = Scene::new();
+    for i in 0..10 {
+        let mut sm = primitives::make_icosphere(1.0, 5); // 20.5K tris each -> 205K tris total!
+        sm.transform[12] = i as f32 * 3.0;
+        sm.ensure_ray_bvh();
+        scene.add_mesh(sm);
+    }
+    let t_sray = Instant::now();
+    let mut s_hits = 0u32;
+    for r in 0..1000 {
+        let x = (r % 10) as f32 * 3.0 + ((r / 10) as f32 * 0.01 - 0.5);
+        if scene.raycast_scene([x, 0.0, 5.0], [0.0, 0.0, -1.0], 50.0).is_some() {
+            s_hits += 1;
+        }
+    }
+    let sray_us = t_sray.elapsed().as_secs_f64() * 1e6 / 1000.0;
+
+    let mut ov_m = primitives::make_grid(4.0, 4.0, 316, 316);
+    ov_m.ensure_topology();
+    let mut ov_cache = EditOverlayCache::default();
+    let t_ov_cold = Instant::now();
+    ov_cache.sync(&ov_m);
+    let ov_cold_ms = t_ov_cold.elapsed().as_secs_f64() * 1e3;
+    let t_ov_hot = Instant::now();
+    for _ in 0..1000 {
+        ov_cache.sync(&ov_m);
+    }
+    let ov_hot_us = t_ov_hot.elapsed().as_secs_f64() * 1e6 / 1000.0;
+    black_box(ov_cache.edge_flags.len());
+    println!("  Viewport Box Select (100Kv): xray={bx_x_ms:.3} ms ({cnt_x}v), occluded={bx_occ_ms:.3} ms ({cnt_occ}v)");
+    println!("  Multi-Object Scene Raycast (10x 20.5K-tri meshes = 205K tris): {sray_us:.2} us / ray ({s_hits}/1000 hits)");
+    println!("  EditOverlayCache Sync (100Kv / {} edges): cold={ov_cold_ms:.2} ms, cached={ov_hot_us:.3} us / frame", ov_cache.edge_flags.len());
+}
+
 fn main() {
     println!(
         "dittomesh Benchmark Suite (Rust + Zig AVX2/SIMD, ABI v{}, threads={})",
@@ -662,4 +911,5 @@ fn main() {
     bench_subdivision_and_skinning();
     bench_uv_paint_and_weights();
     bench_codecs_animation_geonodes_and_physics();
+    bench_frontend_edit_rigging_and_booleans();
 }

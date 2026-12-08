@@ -469,49 +469,53 @@ impl RigAction {
         self.keyframes.sort_by(|a, b| a.time.total_cmp(&b.time));
     }
 
-    /// Evaluates this action at `time` and applies interpolated TRS onto `skeleton`!
+    /// Evaluates this action at `time` in single-pass `O(K + B)` time (zero per-bone allocations)
+    /// and applies interpolated TRS onto `skeleton`.
     pub fn apply_to_skeleton(&self, skeleton: &mut Skeleton, time: f32, weight: f32) -> u32 {
         let w = weight.clamp(0.0, 1.0);
-        if w <= 1e-6 || self.keyframes.is_empty() {
+        if w <= 1e-6 || self.keyframes.is_empty() || !time.is_finite() {
             return 0;
         }
+        let nb = skeleton.bones.len();
+        // Single-pass O(K) bracket search: keyframes are sorted by ascending `time`.
+        let mut before: Vec<Option<&BoneKeyframe>> = vec![None; nb];
+        let mut after: Vec<Option<&BoneKeyframe>> = vec![None; nb];
+        for k in &self.keyframes {
+            let bi = k.bone_id as usize;
+            if bi >= nb { continue; }
+            if k.time <= time {
+                before[bi] = Some(k);
+            } else if after[bi].is_none() {
+                after[bi] = Some(k);
+            }
+        }
         let mut applied = 0u32;
-        for bi in 0..skeleton.bones.len() {
-            let bid = bi as u16;
-            let keys: Vec<&BoneKeyframe> = self.keyframes.iter().filter(|k| k.bone_id == bid).collect();
-            if keys.is_empty() { continue; }
-            let (loc, rot, scl) = if time <= keys[0].time || keys.len() == 1 {
-                (keys[0].location, keys[0].rotation, keys[0].scale)
-            } else if time >= keys[keys.len() - 1].time {
-                let last = keys[keys.len() - 1];
-                (last.location, last.rotation, last.scale)
-            } else {
-                let mut res = (keys[0].location, keys[0].rotation, keys[0].scale);
-                for pair in keys.windows(2) {
-                    let (a, b) = (pair[0], pair[1]);
-                    if time >= a.time && time <= b.time {
-                        let raw_u = ((time - a.time) / (b.time - a.time).max(1e-6)).clamp(0.0, 1.0);
-                        let u = match a.interp {
-                            KeyframeInterp::Step => 0.0,
-                            KeyframeInterp::Linear => raw_u,
-                            KeyframeInterp::SmoothStep => raw_u * raw_u * (3.0 - 2.0 * raw_u),
-                        };
-                        let l = [
+        for bi in 0..nb {
+            let (loc, rot, scl) = match (before[bi], after[bi]) {
+                (None, None) => continue,
+                (Some(a), None) => (a.location, a.rotation, a.scale),
+                (None, Some(b)) => (b.location, b.rotation, b.scale),
+                (Some(a), Some(b)) => {
+                    let raw_u = ((time - a.time) / (b.time - a.time).max(1e-6)).clamp(0.0, 1.0);
+                    let u = match a.interp {
+                        KeyframeInterp::Step => 0.0,
+                        KeyframeInterp::Linear => raw_u,
+                        KeyframeInterp::SmoothStep => raw_u * raw_u * (3.0 - 2.0 * raw_u),
+                    };
+                    (
+                        [
                             a.location[0] + (b.location[0] - a.location[0]) * u,
                             a.location[1] + (b.location[1] - a.location[1]) * u,
                             a.location[2] + (b.location[2] - a.location[2]) * u,
-                        ];
-                        let r = quat_slerp(a.rotation, b.rotation, u);
-                        let s = [
+                        ],
+                        quat_slerp(a.rotation, b.rotation, u),
+                        [
                             a.scale[0] + (b.scale[0] - a.scale[0]) * u,
                             a.scale[1] + (b.scale[1] - a.scale[1]) * u,
                             a.scale[2] + (b.scale[2] - a.scale[2]) * u,
-                        ];
-                        res = (l, r, s);
-                        break;
-                    }
+                        ],
+                    )
                 }
-                res
             };
             let bone = &mut skeleton.bones[bi];
             for k in 0..3 {

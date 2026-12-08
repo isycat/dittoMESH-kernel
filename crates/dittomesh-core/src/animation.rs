@@ -666,19 +666,34 @@ impl NlaStack {
     }
 
     /// Evaluates all active `RigAction` strips bottom-to-top with full `NlaBlendMode`
-    /// (`Replace`, `Add`, `Subtract`, `Multiply`, `Combine`) onto `skeleton` pose transforms!
+    /// (`Replace`, `Add`, `Subtract`, `Multiply`, `Combine`) onto `skeleton` pose transforms
+    /// in single-pass O(K + B) time (zero per-bone Vec allocations!).
     pub fn apply_to_skeleton(&self, frame: f32, skeleton: &mut Skeleton) -> u32 {
         let n_bones = skeleton.bones.len();
         if n_bones == 0 {
             return 0;
         }
         let mut applied_bones = vec![false; n_bones];
+        let mut prev_kf: Vec<Option<&BoneKeyframe>> = vec![None; n_bones];
+        let mut next_kf: Vec<Option<&BoneKeyframe>> = vec![None; n_bones];
         for ti in self.active_track_indices() {
             for strip in &self.tracks[ti].strips {
                 let Some(ref action) = strip.rig_action else { continue; };
                 let Some((local_t, w)) = strip.sample_time_and_weight(frame) else { continue; };
+                prev_kf.fill(None);
+                next_kf.fill(None);
+                // Single O(K) pass over sorted action keyframes to find bracketing keys for ALL bones!
+                for kf in &action.keyframes {
+                    let bi = kf.bone_id as usize;
+                    if bi >= n_bones { continue; }
+                    if kf.time <= local_t {
+                        prev_kf[bi] = Some(kf);
+                    } else if next_kf[bi].is_none() {
+                        next_kf[bi] = Some(kf);
+                    }
+                }
                 for bi in 0..n_bones {
-                    let Some((loc, rot, scl)) = sample_rig_action_bone(action, bi as u16, local_t) else {
+                    let Some((loc, rot, scl)) = interp_bracket_keys(prev_kf[bi], next_kf[bi], local_t) else {
                         continue;
                     };
                     applied_bones[bi] = true;
@@ -724,25 +739,14 @@ impl NlaStack {
     }
 }
 
-fn sample_rig_action_bone(
-    action: &RigAction,
-    bone_id: u16,
+#[inline]
+fn interp_bracket_keys(
+    prev: Option<&BoneKeyframe>,
+    next: Option<&BoneKeyframe>,
     time: f32,
 ) -> Option<([f32; 3], [f32; 4], [f32; 3])> {
-    let keys: Vec<&BoneKeyframe> = action.keyframes.iter().filter(|k| k.bone_id == bone_id).collect();
-    if keys.is_empty() {
-        return None;
-    }
-    if time <= keys[0].time || keys.len() == 1 {
-        return Some((keys[0].location, quat_norm(keys[0].rotation), keys[0].scale));
-    }
-    let last = keys[keys.len() - 1];
-    if time >= last.time {
-        return Some((last.location, quat_norm(last.rotation), last.scale));
-    }
-    for pair in keys.windows(2) {
-        let (a, b) = (pair[0], pair[1]);
-        if time >= a.time && time <= b.time {
+    match (prev, next) {
+        (Some(a), Some(b)) => {
             let raw_u = ((time - a.time) / (b.time - a.time).max(1e-6)).clamp(0.0, 1.0);
             let u = match a.interp {
                 KeyframeInterp::Step => 0.0,
@@ -760,8 +764,10 @@ fn sample_rig_action_bone(
                 a.scale[1] + (b.scale[1] - a.scale[1]) * u,
                 a.scale[2] + (b.scale[2] - a.scale[2]) * u,
             ];
-            return Some((loc, rot, scl));
+            Some((loc, rot, scl))
         }
+        (Some(a), None) => Some((a.location, quat_norm(a.rotation), a.scale)),
+        (None, Some(b)) => Some((b.location, quat_norm(b.rotation), b.scale)),
+        (None, None) => None,
     }
-    None
 }

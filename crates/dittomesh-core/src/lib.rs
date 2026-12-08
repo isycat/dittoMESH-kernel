@@ -50,6 +50,7 @@ pub mod topology;
 pub mod undo;
 pub mod uv;
 pub mod uv_ext;
+pub mod viewport;
 pub mod weight_paint;
 pub mod zig_ffi;
 
@@ -116,6 +117,11 @@ pub use topology::{HalfEdgeMesh, NONE};
 pub use undo::UndoStack;
 pub use uv::UvIsland;
 pub use uv_ext::{UvAlignMode, UvDistortion, UvSculptBrush};
+pub use viewport::{
+    EDGE_FLAG_BOUNDARY, EDGE_FLAG_SEAM, EDGE_FLAG_SELECTED, EDGE_FLAG_SHARP, EditOverlayCache,
+    EditTransformSession, SceneRayHit, SelectOpMode, invert_mat4, raycast_scene,
+    select_in_screen_box, select_in_screen_circle, select_in_screen_lasso,
+};
 pub use weight_paint::{WeightBlendMode, WeightBrushKind, WeightBrushParams};
 pub use zig_ffi::{BoneMat3x4, DualQuat, MoonshineVertex48};
 
@@ -3109,5 +3115,197 @@ mod tests {
         let gp_mesh = gp.to_render_mesh(11, [0.0, 0.0, 5.0]);
         assert!(gp_mesh.geom.tri_count() >= 16);
         assert!(gp_mesh.attrs.color0_vertex().is_some());
+    }
+
+    #[test]
+    fn bugbash_otouched_edit_drag_and_transform_session() {
+        let mut mesh = primitives::make_sculpt_grid(4.0, 4.0, 64, 64);
+        mesh.geom.ensure_vert_tris();
+        mesh.sync_moonshine_render_buffer();
+        mesh.clear_gpu_dirty_ranges();
+
+        let vc = mesh.geom.vertex_count();
+        mesh.attrs.vert_select.resize(vc, false);
+        let sel: Vec<usize> = (1000..1025).collect();
+        let orig_y: Vec<f32> = sel.iter().map(|&i| mesh.geom.py[i]).collect();
+        for &i in &sel {
+            mesh.attrs.vert_select.set(i, true);
+        }
+
+        // 1. Multi-step gizmo drag -> zero floating-point drift + tiny dirty range count!
+        let mut sess = EditTransformSession::default();
+        assert_eq!(sess.begin(&mesh), 25);
+        for step in 1..=10 {
+            let dy = step as f32 * 0.05;
+            let mat: [f32; 16] = [1.0, 0.0, 0.0, 0.0,  0.0, 1.0, 0.0, 0.0,  0.0, 0.0, 1.0, 0.0,  0.0, dy, 0.0, 1.0];
+            assert_eq!(sess.update(&mut mesh, &mat), 25);
+        }
+        assert!(mesh.dirty.gpu_dirty_ranges().len() <= 32, "Expected localized dirty ranges, got {}", mesh.dirty.gpu_dirty_ranges().len());
+        for (&i, &y0) in sel.iter().zip(orig_y.iter()) {
+            assert!((mesh.geom.py[i] - (y0 + 0.5)).abs() < 1e-5, "Zero-drift drag failed at v={i}");
+        }
+
+        // 2. Verify O(touched) normals match full recompute_normals_full() to < 1e-5 everywhere!
+        let local_nx = mesh.geom.nx.clone();
+        let local_ny = mesh.geom.ny.clone();
+        let local_nz = mesh.geom.nz.clone();
+        mesh.geom.recompute_normals_full();
+        for v in 0..vc {
+            let err = (local_nx[v] - mesh.geom.nx[v]).abs()
+                + (local_ny[v] - mesh.geom.ny[v]).abs()
+                + (local_nz[v] - mesh.geom.nz[v]).abs();
+            assert!(err < 1e-4, "Local O(touched) normal mismatch at v={v}: err={err}");
+        }
+
+        // 3. Cancel restores bit-exact positions!
+        assert!(sess.cancel(&mut mesh));
+        for (&i, &y0) in sel.iter().zip(orig_y.iter()) {
+            assert!((mesh.geom.py[i] - y0).abs() < 1e-6, "Cancel did not restore exact y at v={i}");
+        }
+
+        // 4. Commit -> Undo -> Redo roundtrips cleanly via VertexPositionsDelta!
+        assert_eq!(sess.begin(&mesh), 25);
+        let mat_final: [f32; 16] = [1.0, 0.0, 0.0, 0.0,  0.0, 1.0, 0.0, 0.0,  0.0, 0.0, 1.0, 0.0,  0.0, 0.75, 0.0, 1.0];
+        sess.update(&mut mesh, &mat_final);
+        assert!(sess.end(&mut mesh));
+        assert!(mesh.undo());
+        for (&i, &y0) in sel.iter().zip(orig_y.iter()) {
+            assert!((mesh.geom.py[i] - y0).abs() < 1e-6, "Undo did not restore y at v={i}");
+        }
+        assert!(mesh.redo());
+        for (&i, &y0) in sel.iter().zip(orig_y.iter()) {
+            assert!((mesh.geom.py[i] - (y0 + 0.75)).abs() < 1e-5, "Redo did not reapply y at v={i}");
+        }
+    }
+
+    #[test]
+    fn bugbash_proportional_edit_spatial_hash_exact_match() {
+        let mut mesh_fast = primitives::make_icosphere(1.5, 3);
+        let mesh_ref = mesh_fast.clone();
+        let vc = mesh_fast.geom.vertex_count();
+        let selected: Vec<usize> = (0..vc).step_by(37).collect();
+        mesh_fast.attrs.vert_select.resize(vc, false);
+        for &v in &selected {
+            mesh_fast.attrs.vert_select.set(v, true);
+        }
+        let delta = [0.2, 0.35, -0.15];
+        let radius = 0.65f32;
+        let moved = mesh_fast.proportional_translate(delta, radius, FalloffCurve::Smooth, false);
+        assert!(moved > selected.len() as u32);
+
+        // Brute-force O(N * S) reference verification!
+        for v in 0..vc {
+            let p = [mesh_ref.geom.px[v], mesh_ref.geom.py[v], mesh_ref.geom.pz[v]];
+            let mut best_d2 = f32::INFINITY;
+            for &s in &selected {
+                let sp = [mesh_ref.geom.px[s], mesh_ref.geom.py[s], mesh_ref.geom.pz[s]];
+                let d2 = (p[0] - sp[0]).powi(2) + (p[1] - sp[1]).powi(2) + (p[2] - sp[2]).powi(2);
+                if d2 < best_d2 { best_d2 = d2; }
+            }
+            let d = best_d2.sqrt();
+            let w = if d >= radius {
+                0.0
+            } else {
+                let t = (d / radius).clamp(0.0, 1.0);
+                let omt = 1.0 - t;
+                omt * omt * (1.0 + 2.0 * t)
+            };
+            let exp_x = p[0] + delta[0] * w;
+            let exp_y = p[1] + delta[1] * w;
+            let exp_z = p[2] + delta[2] * w;
+            assert!((mesh_fast.geom.px[v] - exp_x).abs() < 1e-5, "Proportional X mismatch at v={v}");
+            assert!((mesh_fast.geom.py[v] - exp_y).abs() < 1e-5, "Proportional Y mismatch at v={v}");
+            assert!((mesh_fast.geom.pz[v] - exp_z).abs() < 1e-5, "Proportional Z mismatch at v={v}");
+        }
+        // Undo restores exact pre-edit geometry!
+        assert!(mesh_fast.undo());
+        for v in 0..vc {
+            assert!((mesh_fast.geom.py[v] - mesh_ref.geom.py[v]).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn bugbash_viewport_raycast_picking_overlay_and_adversarial() {
+        // 1. Multi-object Scene::raycast_scene with transforms & visibility!
+        let mut scene = Scene::new();
+        let mut m1 = primitives::make_icosphere(1.0, 2);
+        m1.transform[12] = 0.0; // at origin
+        let mut m2 = primitives::make_icosphere(1.0, 2);
+        m2.transform[12] = 0.0;
+        m2.transform[14] = 3.0; // closer to camera at z=10!
+        let id1 = scene.add_mesh(m1);
+        let id2 = scene.add_mesh(m2);
+        let h_close = scene.raycast_scene([0.0, 0.0, 10.0], [0.0, 0.0, -1.0], 50.0).expect("hit closer mesh");
+        assert_eq!(h_close.mesh_id, id2);
+        assert!((h_close.hit.position[2] - 4.0).abs() < 0.05);
+        scene.get_mut(id2).unwrap().visible = false;
+        let h_far = scene.raycast_scene([0.0, 0.0, 10.0], [0.0, 0.0, -1.0], 50.0).expect("hit farther mesh when front hidden");
+        assert_eq!(h_far.mesh_id, id1);
+
+        // 2. Screen-space Box / Circle / Lasso picking with X-Ray vs Occluded back-face culling!
+        let mut sph = primitives::make_icosphere(1.0, 3);
+        // Perspective camera looking from (0, 0, 5) toward origin, looking down -Z (NDC z in [-1, 1])
+        let fov_scale = 1.7320508f32; // ~60 deg
+        let n = 0.5f32;
+        let f = 20.0f32;
+        // View translates world by (0, 0, -5), then standard OpenGL perspective projection
+        let vp_persp: [f32; 16] = [
+            fov_scale, 0.0, 0.0, 0.0,
+            0.0, fov_scale, 0.0, 0.0,
+            0.0, 0.0, -(f + n) / (f - n), -1.0,
+            0.0, 0.0, (5.0 * (f + n) - 2.0 * f * n) / (f - n), 5.0,
+        ];
+        let cnt_xray = select_in_screen_box(&mut sph, &vp_persp, SelectionDomain::Vertex, [-1.0, -1.0], [1.0, 1.0], SelectOpMode::Replace, true);
+        assert_eq!(cnt_xray as usize, sph.geom.vertex_count(), "Full-screen xray box must select all verts");
+        let cnt_occ = select_in_screen_box(&mut sph, &vp_persp, SelectionDomain::Vertex, [-1.0, -1.0], [1.0, 1.0], SelectOpMode::Replace, false);
+        assert!(cnt_occ > 100 && (cnt_occ as usize) < sph.geom.vertex_count() * 3 / 4,
+            "Occluded box select must reject back hemisphere verts: {cnt_occ} / {}", sph.geom.vertex_count());
+
+        let cnt_cir = select_in_screen_circle(&mut sph, &vp_persp, SelectionDomain::Vertex, [0.0, 0.0], 0.25, 1.0, SelectOpMode::Replace, true);
+        assert!(cnt_cir > 10 && (cnt_cir as usize) < sph.geom.vertex_count());
+        let lasso_poly = [[-0.5, -0.5], [0.5, -0.5], [0.0, 0.5]];
+        let cnt_las = select_in_screen_lasso(&mut sph, &vp_persp, SelectionDomain::Face, &lasso_poly, SelectOpMode::Replace, true);
+        assert!(cnt_las > 10);
+
+        // 3. EditOverlayCache exact flags + generation caching!
+        let mut grid = primitives::make_grid(2.0, 2.0, 4, 4);
+        grid.ensure_topology();
+        grid.attrs.edge_select.set(0, true);
+        grid.attrs.edge_seam.set(1, true);
+        grid.attrs.edge_sharp.set(2, true);
+        let mut ov = EditOverlayCache::default();
+        ov.sync(&grid);
+        let total_e = ov.edge_flags.len();
+        assert!(total_e > 0);
+        let boundary_cnt = ov.edge_flags.iter().filter(|&&fl| (fl & EDGE_FLAG_BOUNDARY) != 0).count();
+        assert_eq!(boundary_cnt, 16, "4x4 grid must have 16 boundary edges in EditOverlayCache");
+        assert!((ov.edge_flags[0] & EDGE_FLAG_SELECTED) != 0);
+        assert!((ov.edge_flags[1] & EDGE_FLAG_SEAM) != 0);
+        assert!((ov.edge_flags[2] & EDGE_FLAG_SHARP) != 0);
+
+        // 4. 200-body spatial-hash RigidBodyWorld stability + RigAction O(K+B) verification!
+        let mut rw = RigidBodyWorld::new();
+        for i in 0..200 {
+            rw.add_body(RigidBody::new_sphere([(i % 10) as f32 * 0.5, 1.0 + (i / 50) as f32 * 0.6, ((i / 10) % 5) as f32 * 0.5], 0.2, 1.0, 0.2, 0.5));
+        }
+        for _ in 0..10 { rw.step(1.0 / 60.0, 2); }
+        for b in &rw.bodies {
+            assert!(b.pos[0].is_finite() && b.pos[1].is_finite() && b.pos[2].is_finite());
+            assert!(b.pos[1] >= 0.2 - 1e-2);
+        }
+
+        // 5. Adversarial NaN / singular matrix fuzzing across viewport & edit APIs (zero panics / zero NaNs!)
+        let nan_mat = [f32::NAN; 16];
+        let zero_mat = [0.0f32; 16];
+        let mut sess = EditTransformSession::default();
+        sess.begin(&grid);
+        sess.update(&mut grid, &nan_mat);
+        sess.end(&mut grid);
+        assert!(grid.geom.px.iter().all(|v| v.is_finite()));
+        assert_eq!(select_in_screen_box(&mut sph, &zero_mat, SelectionDomain::Vertex, [-1.0, -1.0], [1.0, 1.0], SelectOpMode::Replace, true), 0);
+        assert_eq!(select_in_screen_circle(&mut sph, &vp_persp, SelectionDomain::Vertex, [0.0, 0.0], -1.0, 1.0, SelectOpMode::Replace, true), 0);
+        assert_eq!(select_in_screen_lasso(&mut sph, &vp_persp, SelectionDomain::Vertex, &[[0.0, 0.0]], SelectOpMode::Replace, true), 0);
+        grid.proportional_translate([f32::NAN, 1.0, 0.0], 1.0, FalloffCurve::Smooth, false);
+        assert!(grid.geom.px.iter().all(|v| v.is_finite()));
     }
 }

@@ -105,5 +105,23 @@ Measured on a **100K-Quad Grid** (`100,489 verts / 100K faces / 200K edges`) and
 | **RigidBodyWorld (`physics.rs`)** | **0.014 ms / frame** | 64 dynamic spheres, 4 substeps (~70,000 FPS) |
 | **Binary FBX 7.4 Export / Import (`io_scene.rs`)** | **1.43 ms / 5.22 ms** | 20.5K tris + `Skeleton` + zlib arrays (0.49 MB) |
 | **XPBD Hair Dynamics (`hair.rs`)** | **0.323 ms / frame** | 500 strands × 8 pts = 4,000 nodes, 4 substeps (~3,100 FPS) |
-| **3D Navier-Stokes Smoke Grid (`fluid.rs`)** | **3.637 ms / frame** | 24×32×24 = 18.4K voxels, vorticity + 10 proj iters (~275 FPS) |
-| **3D FLIP/PIC Liquid (`fluid.rs`)** | **0.200 ms / frame** | 847 particles on 16³ grid (~5,000 FPS) |
+| **3D Navier-Stokes Smoke Grid (`fluid.rs`)** | **3.24–3.36 ms / frame** | 24×32×24 = 18.4K voxels, zero-alloc vorticity + 10 proj iters (~300 FPS) |
+| **3D FLIP/PIC Liquid (`fluid.rs`)** | **0.167–0.203 ms / frame** | 847 particles on 16³ grid (~5,000+ FPS) |
+
+### Frontend Interactive Editing, Booleans, Full 60-Bone Character Frame & Viewport Picking (Release)
+
+| Workload | Measured Release Time | Notes |
+| --- | ---: | --- |
+| **1M-Vert Edit Gizmo Drag (`EditTransformSession`)** | **0.019–0.035 ms / frame** | 100 selected verts on 1M-vert mesh: zero-drift drag + `O(touched)` normals + 48B GPU pack (**avg 3 dirty ranges!**) |
+| **100K-Vert Proportional Edit (`proportional_translate`)** | **5.68 ms** | 1,000 selected verts, `r=0.8`, 16,856 verts moved (16-core flat chained spatial-hash + `O(touched)` normals/undo) |
+| **Edit Mode Ops (Extrude / Inset / Bevel 5.2 / LoopCut)** | **1.44–1.89 / 1.08–1.23 / 0.66–0.95 / 0.88–1.28 ms** | Extrude 256f, Inset 256f, Bevel 5.2 (256e, 2 seg), LoopCut (64×64 grid) |
+| **Merge by Distance (`100K → 50.2K verts`)** | **70.89 ms** | Flat chained spatial-hash welding 50,244 real vertices + full `HalfEdgeMesh` rebuild |
+| **Manifold Booleans (2× 5,120-tri spheres)** | **Union 44.9–76.1 ms / Diff 34.1–43.9 ms** | Exact coplanar tie-breaking + T-junction manifold healing |
+| **20-Bone Geodesic Bone Heat (20.5K tris)** | **37.66–39.70 ms** | AVX2 BVH8 line-of-sight visibility + cotangent SSOR-PCG diffusion |
+| **Full 60-Bone Animated Character Frame (20.5K tris)** | **0.362–0.872 ms / frame** | End-to-end: `NLA(0.004ms) + Eval(0.008ms) + DQS(0.147ms) + Normals(0.067ms) + GPU48B(0.135ms)` (**1,150–2,760 FPS!**) |
+| **Cross-Topology Data Transfer (`20.5K → 20.5K tris`)** | **2.77–3.51 ms** | Spatial-grid nearest-surface barycentric Normals + UV0 + Color + Weights + Mask + FaceSet |
+| **Topological Dual Mesh (`20.5K tris`)** | **20.31–20.42 ms** | Full manifold dual polygonization |
+| **500-Body `RigidBodyWorld` (4 substeps)** | **0.594–0.679 ms / frame** | Spatial-hash $O(N)$ broadphase + sequential impulses (**~1,500 FPS!**) |
+| **Viewport Box Select (`100K verts`, 16 cores)** | **0.208–0.237 ms (X-Ray) / 0.270–0.309 ms (Occluded)** | Exact per-pixel perspective/ortho `RayBvh` occlusion culling |
+| **Multi-Object `Scene::raycast_scene` (10× 20.5K = 205K tris)** | **0.71–0.88 µs / ray** | Full 4×4 inverse-transform world-space picking (**1.1M–1.4M rays/sec**) |
+| **Zero-Copy `EditOverlayCache::sync` (`100K verts / 200K edges`)** | **1.10–1.41 ms cold / 1.18–1.23 µs cached** | Contiguous wireframe `edge_pairs` + `edge_flags` (`SELECTED \| SEAM \| SHARP \| BOUNDARY`) |

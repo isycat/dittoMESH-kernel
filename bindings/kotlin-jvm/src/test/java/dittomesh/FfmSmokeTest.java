@@ -328,10 +328,75 @@ public final class FfmSmokeTest {
             gpDestroy.invokeExact(gp);
             if (gpMesh == 0L) throw new AssertionError("gp render mesh failed");
 
+            // Verify Frontend Viewport APIs over Java 21 FFM: Scene Raycast, Edit Overlay, Gizmo Drag Session & Box Select!
+            StructLayout rayHitLayout = MemoryLayout.structLayout(
+                ValueLayout.JAVA_FLOAT.withName("t"), ValueLayout.JAVA_FLOAT.withName("u"), ValueLayout.JAVA_FLOAT.withName("v"),
+                ValueLayout.JAVA_INT.withName("tri_index"), ValueLayout.JAVA_INT.withName("face_index"), ValueLayout.JAVA_INT.withName("hit"),
+                ValueLayout.JAVA_FLOAT.withName("pos_x"), ValueLayout.JAVA_FLOAT.withName("pos_y"), ValueLayout.JAVA_FLOAT.withName("pos_z"),
+                ValueLayout.JAVA_FLOAT.withName("norm_x"), ValueLayout.JAVA_FLOAT.withName("norm_y"), ValueLayout.JAVA_FLOAT.withName("norm_z")
+            );
+            StructLayout sceneRayHitLayout = MemoryLayout.structLayout(
+                ValueLayout.JAVA_LONG.withName("mesh_id"),
+                rayHitLayout.withName("hit")
+            );
+            StructLayout editOverlayLayout = MemoryLayout.structLayout(
+                ValueLayout.ADDRESS.withName("edge_pairs"), ValueLayout.ADDRESS.withName("edge_flags"),
+                ValueLayout.JAVA_INT.withName("edge_count"), ValueLayout.JAVA_INT.withName("_pad0"),
+                ValueLayout.ADDRESS.withName("vert_select_words"), ValueLayout.JAVA_INT.withName("vert_select_word_count"),
+                ValueLayout.JAVA_INT.withName("face_select_word_count"), ValueLayout.ADDRESS.withName("face_select_words"),
+                ValueLayout.ADDRESS.withName("uv0_xy"), ValueLayout.ADDRESS.withName("color0_rgba"),
+                ValueLayout.ADDRESS.withName("sculpt_mask"), ValueLayout.ADDRESS.withName("face_set"),
+                ValueLayout.JAVA_INT.withName("vertex_count"), ValueLayout.JAVA_INT.withName("face_count")
+            );
+            MethodHandle dupMesh = linker.downcallHandle(lib.find("dm_scene_duplicate_mesh").orElseThrow(),
+                FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG));
+            MethodHandle setXform = linker.downcallHandle(lib.find("dm_mesh_set_transform").orElseThrow(),
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.ADDRESS));
+            MethodHandle sceneRay = linker.downcallHandle(lib.find("dm_scene_raycast").orElseThrow(),
+                FunctionDescriptor.of(sceneRayHitLayout, ValueLayout.ADDRESS,
+                    ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT,
+                    ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT));
+            MethodHandle syncOverlay = linker.downcallHandle(lib.find("dm_mesh_sync_edit_overlay").orElseThrow(),
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.ADDRESS));
+            MethodHandle selBox = linker.downcallHandle(lib.find("dm_select_box_ndc").orElseThrow(),
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.ADDRESS,
+                    ValueLayout.JAVA_INT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT,
+                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
+            MethodHandle begTx = linker.downcallHandle(lib.find("dm_edit_begin_transform").orElseThrow(),
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG));
+            MethodHandle updTx = linker.downcallHandle(lib.find("dm_edit_update_transform").orElseThrow(),
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.ADDRESS));
+            MethodHandle endTx = linker.downcallHandle(lib.find("dm_edit_end_transform").orElseThrow(),
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG));
+
+            long dupId = (long) dupMesh.invokeExact(scene, capId);
+            if (dupId == 0L) throw new AssertionError("duplicate_mesh failed");
+            MemorySegment xform = arena.allocateArray(ValueLayout.JAVA_FLOAT, new float[]{
+                1,0,0,0,  0,1,0,0,  0,0,1,0,  50f,0f,0f,1f
+            });
+            if ((int) setXform.invokeExact(scene, dupId, xform) != 1) throw new AssertionError("set_transform failed");
+            MemorySegment sHit = (MemorySegment) sceneRay.invokeExact((SegmentAllocator) arena, scene, 50f, 0f, 5f, 0f, 0f, -1f, 20f);
+            if (sHit.get(ValueLayout.JAVA_LONG, 0L) != dupId || sHit.get(ValueLayout.JAVA_INT, 8L + 20L) != 1)
+                throw new AssertionError("scene_raycast did not hit translated duplicate");
+            MemorySegment idMat = arena.allocateArray(ValueLayout.JAVA_FLOAT, new float[]{
+                1,0,0,0,  0,1,0,0,  0,0,1,0,  0,0,0,1
+            });
+            int boxPicked = (int) selBox.invokeExact(scene, capId, idMat, 0, -1f, -1f, 1f, 1f, 0, 1);
+            if (boxPicked <= 0) throw new AssertionError("select_box_ndc picked 0 verts");
+            MemorySegment overlay = arena.allocate(editOverlayLayout);
+            if ((int) syncOverlay.invokeExact(scene, capId, overlay) != 1) throw new AssertionError("sync_edit_overlay failed");
+            if (overlay.get(ValueLayout.JAVA_INT, 16L) <= 0) throw new AssertionError("edit_overlay edge_count == 0");
+            if ((int) begTx.invokeExact(scene, capId) <= 0) throw new AssertionError("edit_begin_transform failed");
+            MemorySegment deltaTx = arena.allocateArray(ValueLayout.JAVA_FLOAT, new float[]{
+                1,0,0,0,  0,1,0,0,  0,0,1,0,  0f,0.5f,0f,1f
+            });
+            if ((int) updTx.invokeExact(scene, capId, deltaTx) <= 0) throw new AssertionError("edit_update_transform failed");
+            if ((int) endTx.invokeExact(scene, capId) != 1) throw new AssertionError("edit_end_transform failed");
+
             sceneDestroy.invokeExact(scene);
 
-            System.out.printf("JAVA 21 FFM ZERO-COPY OK: verts=%d tris=%d mod=%d dirtyRanges=%d maxY=%.4f skel+graph+hdr+split+select+glb+fbxbin+geonodes+physics+hair+fluid+gp=OK%n",
-                vCount, tCount, modVerts, dirtyCount, maxY);
+            System.out.printf("JAVA 21 FFM ZERO-COPY OK: verts=%d tris=%d mod=%d dirtyRanges=%d maxY=%.4f viewport(ray+overlay+gizmo+box=%d)=OK%n",
+                vCount, tCount, modVerts, dirtyCount, maxY, boxPicked);
         }
     }
 }
