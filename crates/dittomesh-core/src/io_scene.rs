@@ -13,12 +13,13 @@ use crate::attr::{AttrColumn, AttrDomain, semantic};
 use crate::rigging::{BoneKeyframe, KeyframeInterp, RigAction, Skeleton};
 use crate::scene::Mesh;
 
-/// Full imported/exported 3D scene bundle (Mesh + optional Skeleton + Animation Clips).
+/// Full imported/exported 3D scene bundle (Mesh + optional Skeleton + Animation Clips + Material Names).
 #[derive(Debug, Clone)]
 pub struct SceneAsset {
     pub mesh: Mesh,
     pub skeleton: Option<Skeleton>,
     pub actions: Vec<RigAction>,
+    pub material_names: Vec<String>,
 }
 
 // ============================================================================
@@ -676,7 +677,7 @@ pub fn import_glb_scene(bytes: &[u8]) -> Result<SceneAsset, String> {
         }
     }
 
-    Ok(SceneAsset { mesh, skeleton, actions })
+    Ok(SceneAsset { mesh, skeleton, actions, material_names: Vec::new() })
 }
 
 // ============================================================================
@@ -819,7 +820,7 @@ pub fn import_usda(src: &str) -> Result<SceneAsset, String> {
             skeleton = Some(skel);
         }
     }
-    Ok(SceneAsset { mesh, skeleton, actions: Vec::new() })
+    Ok(SceneAsset { mesh, skeleton, actions: Vec::new(), material_names: Vec::new() })
 }
 
 // ============================================================================
@@ -938,7 +939,7 @@ pub fn import_fbx_ascii(src: &str) -> Result<SceneAsset, String> {
         cursor = &cursor[pos + 10..];
     }
     let skeleton = if skel.bones.is_empty() { None } else { Some(skel) };
-    Ok(SceneAsset { mesh, skeleton, actions: Vec::new() })
+    Ok(SceneAsset { mesh, skeleton, actions: Vec::new(), material_names: Vec::new() })
 }
 
 // ============================================================================
@@ -1252,8 +1253,93 @@ fn fbx_read_node(b: &[u8], pos: &mut usize, is_64: bool, depth: usize) -> Result
     Ok(Some(FbxNode { name, props, children }))
 }
 
-/// Imports a **Kaydara FBX Binary 7.4 / 7.5+ (`.fbx`)** file (both uncompressed & zlib-compressed arrays!)
-/// into `SceneAsset` (Mesh + UVs + `LimbNode` `Skeleton`)!
+fn fbx_mat4_mul(a: &[f64; 16], b: &[f64; 16]) -> [f64; 16] {
+    let mut out = [0.0f64; 16];
+    for c in 0..4 {
+        for r in 0..4 {
+            out[c * 4 + r] = a[r] * b[c * 4]
+                + a[4 + r] * b[c * 4 + 1]
+                + a[8 + r] * b[c * 4 + 2]
+                + a[12 + r] * b[c * 4 + 3];
+        }
+    }
+    out
+}
+
+fn fbx_mat4_identity() -> [f64; 16] {
+    [
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ]
+}
+
+fn fbx_mat4_euler_xyz_deg(deg: [f64; 3]) -> [f64; 16] {
+    let (rx, ry, rz) = (deg[0].to_radians(), deg[1].to_radians(), deg[2].to_radians());
+    let (sx, cx) = rx.sin_cos();
+    let (sy, cy) = ry.sin_cos();
+    let (sz, cz) = rz.sin_cos();
+    let mx = [1.0, 0.0, 0.0, 0.0,  0.0, cx, sx, 0.0,  0.0, -sx, cx, 0.0,  0.0, 0.0, 0.0, 1.0];
+    let my = [cy, 0.0, -sy, 0.0,  0.0, 1.0, 0.0, 0.0,  sy, 0.0, cy, 0.0,  0.0, 0.0, 0.0, 1.0];
+    let mz = [cz, sz, 0.0, 0.0,  -sz, cz, 0.0, 0.0,  0.0, 0.0, 1.0, 0.0,  0.0, 0.0, 0.0, 1.0];
+    fbx_mat4_mul(&mz, &fbx_mat4_mul(&my, &mx))
+}
+
+fn fbx_mat4_trs(t: [f64; 3], pre_r: [f64; 3], lcl_r: [f64; 3], s: [f64; 3]) -> [f64; 16] {
+    let mt = [1.0, 0.0, 0.0, 0.0,  0.0, 1.0, 0.0, 0.0,  0.0, 0.0, 1.0, 0.0,  t[0], t[1], t[2], 1.0];
+    let mr_pre = fbx_mat4_euler_xyz_deg(pre_r);
+    let mr_lcl = fbx_mat4_euler_xyz_deg(lcl_r);
+    let ms = [s[0], 0.0, 0.0, 0.0,  0.0, s[1], 0.0, 0.0,  0.0, 0.0, s[2], 0.0,  0.0, 0.0, 0.0, 1.0];
+    fbx_mat4_mul(&mt, &fbx_mat4_mul(&mr_pre, &fbx_mat4_mul(&mr_lcl, &ms)))
+}
+
+fn fbx_mat4_point(m: &[f64; 16], p: [f64; 3]) -> [f32; 3] {
+    [
+        (m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12]) as f32,
+        (m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13]) as f32,
+        (m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14]) as f32,
+    ]
+}
+
+fn fbx_prop_f64_triple(pn: &FbxNode) -> Option<[f64; 3]> {
+    let mut vals = Vec::new();
+    for p in &pn.props {
+        match *p {
+            FbxProp::F64(v) => vals.push(v),
+            FbxProp::I32(v) => vals.push(v as f64),
+            _ => {}
+        }
+    }
+    if vals.len() >= 3 {
+        let n = vals.len();
+        Some([vals[n - 3], vals[n - 2], vals[n - 1]])
+    } else {
+        None
+    }
+}
+
+fn fbx_node_id(n: &FbxNode) -> i64 {
+    match n.props.first() {
+        Some(FbxProp::I64(id)) => *id,
+        Some(FbxProp::I32(id)) => *id as i64,
+        _ => 0,
+    }
+}
+
+fn fbx_clean_name(n: &FbxNode, fallback: &str) -> String {
+    n.props
+        .get(1)
+        .and_then(|p| if let FbxProp::Str(s) = p { Some(s.split('\0').next().unwrap_or(fallback).to_string()) } else { None })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| fallback.to_string())
+}
+
+/// Imports a **Kaydara FBX Binary 7.4 / 7.5+ (`.fbx`)** file (uncompressed & zlib-compressed arrays!)
+/// into `SceneAsset`: supports multi-mesh `Geometry`, full `Model` transform hierarchy + `GlobalSettings`
+/// `UpAxis` conversion, corner-accurate `LayerElementUV` (`ByPolygonVertex`/`ByControlPoint` × `Direct`/`IndexToDirect`),
+/// multi-slot `Material` / `LayerElementMaterial` (`MATERIAL_SLOT`), `Connections` `LimbNode` `Skeleton`
+/// hierarchy, and `Deformer`/`Cluster` skin weights (`SKIN_INDICES4` + `SKIN_WEIGHTS4`).
 pub fn import_fbx_binary(bytes: &[u8]) -> Result<SceneAsset, String> {
     if bytes.len() < 27 || &bytes[0..23] != FBX_BIN_MAGIC {
         return Err("invalid FBX binary magic header".into());
@@ -1267,85 +1353,440 @@ pub fn import_fbx_binary(bytes: &[u8]) -> Result<SceneAsset, String> {
         roots.push(node);
     }
 
-    let mut verts: Vec<[f32; 3]> = Vec::new();
-    let mut pvi: Vec<i32> = Vec::new();
-    let mut uvs: Vec<[f32; 2]> = Vec::new();
-    let mut skel = Skeleton::new("FbxBinSkeleton");
+    // 1. Read GlobalSettings UpAxis (2 = Z-up -> convert to Y-up via Rx(-90°)).
+    let mut up_axis = 1i32;
+    if let Some(gs) = roots.iter().find(|n| n.name == "GlobalSettings") {
+        if let Some(p70) = gs.children.iter().find(|n| n.name == "Properties70") {
+            for pn in &p70.children {
+                if matches!(pn.props.first(), Some(FbxProp::Str(s)) if s == "UpAxis") {
+                    if let Some(FbxProp::I32(v)) = pn.props.last() {
+                        up_axis = *v;
+                    }
+                }
+            }
+        }
+    }
+    let axis_fix = if up_axis == 2 {
+        fbx_mat4_euler_xyz_deg([-90.0, 0.0, 0.0])
+    } else {
+        fbx_mat4_identity()
+    };
+
+    // 2. Parse Connections ("OO", child_id, parent_id).
+    let mut child_to_parents: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
+    let mut parent_to_children: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
+    if let Some(conns) = roots.iter().find(|n| n.name == "Connections") {
+        for c in &conns.children {
+            if c.name == "C" && c.props.len() >= 3 {
+                let is_oo = matches!(c.props.first(), Some(FbxProp::Str(s)) if s == "OO");
+                if !is_oo { continue; }
+                let cid = match c.props[1] { FbxProp::I64(v) => v, FbxProp::I32(v) => v as i64, _ => continue };
+                let pid = match c.props[2] { FbxProp::I64(v) => v, FbxProp::I32(v) => v as i64, _ => continue };
+                child_to_parents.entry(cid).or_default().push(pid);
+                parent_to_children.entry(pid).or_default().push(cid);
+            }
+        }
+    }
+
+    // 3. Index Objects: Models, Geometries, Materials, Skins, Clusters.
+    #[derive(Clone)]
+    struct FbxModelInfo {
+        name: String,
+        kind: String,
+        lcl_mat: [f64; 16],
+        geom_mat: [f64; 16],
+    }
+    struct FbxClusterInfo {
+        id: i64,
+        indexes: Vec<i32>,
+        weights: Vec<f64>,
+        transform_link: Option<[f64; 16]>,
+    }
+
+    let mut models: BTreeMap<i64, FbxModelInfo> = BTreeMap::new();
+    let mut model_order: Vec<i64> = Vec::new();
+    let mut geometries: Vec<&FbxNode> = Vec::new();
+    let mut material_id_to_slot: BTreeMap<i64, usize> = BTreeMap::new();
+    let mut material_names: Vec<String> = Vec::new();
+    let mut skin_ids: std::collections::BTreeSet<i64> = std::collections::BTreeSet::new();
+    let mut clusters: BTreeMap<i64, FbxClusterInfo> = BTreeMap::new();
 
     if let Some(objs) = roots.iter().find(|n| n.name == "Objects") {
         for ch in &objs.children {
-            if ch.name == "Geometry" && verts.is_empty() {
-                for gch in &ch.children {
-                    match gch.name.as_str() {
-                        "Vertices" => {
-                            if let Some(FbxProp::ArrF64(a)) = gch.props.first() {
-                                verts = a.chunks_exact(3).map(|c| [c[0] as f32, c[1] as f32, c[2] as f32]).collect();
-                            }
-                        }
-                        "PolygonVertexIndex" => {
-                            if let Some(FbxProp::ArrI32(a)) = gch.props.first() {
-                                pvi = a.clone();
-                            }
-                        }
-                        "LayerElementUV" => {
-                            if let Some(uv_n) = gch.children.iter().find(|n| n.name == "UV") {
-                                if let Some(FbxProp::ArrF64(a)) = uv_n.props.first() {
-                                    uvs = a.chunks_exact(2).map(|c| [c[0] as f32, c[1] as f32]).collect();
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
+            match ch.name.as_str() {
+                "Geometry" => {
+                    geometries.push(ch);
                 }
-            } else if ch.name == "Model" {
-                let is_limb = ch.props.iter().any(|p| matches!(p, FbxProp::Str(s) if s == "LimbNode"));
-                if is_limb {
-                    let bname = ch.props.get(1)
-                        .and_then(|p| if let FbxProp::Str(s) = p { Some(s.split('\0').next().unwrap_or("Bone").to_string()) } else { None })
-                        .unwrap_or_else(|| "Bone".into());
-                    let mut head = [0.0f32; 3];
+                "Material" => {
+                    let id = fbx_node_id(ch);
+                    let mname = fbx_clean_name(ch, "Material");
+                    let slot = material_names.len();
+                    material_names.push(mname);
+                    if id != 0 { material_id_to_slot.insert(id, slot); }
+                }
+                "Model" => {
+                    let id = fbx_node_id(ch);
+                    let mname = fbx_clean_name(ch, "Model");
+                    let kind = ch.props.get(2)
+                        .and_then(|p| if let FbxProp::Str(s) = p { Some(s.clone()) } else { None })
+                        .unwrap_or_default();
+                    let mut lcl_t = [0.0f64; 3];
+                    let mut pre_r = [0.0f64; 3];
+                    let mut lcl_r = [0.0f64; 3];
+                    let mut lcl_s = [1.0f64; 3];
+                    let mut geo_t = [0.0f64; 3];
+                    let mut geo_r = [0.0f64; 3];
+                    let mut geo_s = [1.0f64; 3];
                     if let Some(p70) = ch.children.iter().find(|n| n.name == "Properties70") {
                         for pn in &p70.children {
-                            if matches!(pn.props.first(), Some(FbxProp::Str(s)) if s == "Lcl Translation") {
-                                let fs: Vec<f32> = pn.props.iter().filter_map(|p| if let FbxProp::F64(v) = p { Some(*v as f32) } else { None }).collect();
-                                if fs.len() >= 3 {
-                                    head = [fs[fs.len() - 3], fs[fs.len() - 2], fs[fs.len() - 1]];
+                            let Some(FbxProp::Str(pname)) = pn.props.first() else { continue; };
+                            if let Some(v) = fbx_prop_f64_triple(pn) {
+                                match pname.as_str() {
+                                    "Lcl Translation" => lcl_t = v,
+                                    "PreRotation" => pre_r = v,
+                                    "Lcl Rotation" => lcl_r = v,
+                                    "Lcl Scaling" => lcl_s = v,
+                                    "GeometricTranslation" => geo_t = v,
+                                    "GeometricRotation" => geo_r = v,
+                                    "GeometricScaling" => geo_s = v,
+                                    _ => {}
                                 }
                             }
                         }
                     }
-                    let parent = if skel.bones.is_empty() { None } else { Some((skel.bones.len() - 1) as u16) };
-                    skel.add_bone(&bname, parent, head, [head[0], head[1] + 0.25, head[2]], 0.0);
+                    let info = FbxModelInfo {
+                        name: mname,
+                        kind,
+                        lcl_mat: fbx_mat4_trs(lcl_t, pre_r, lcl_r, lcl_s),
+                        geom_mat: fbx_mat4_trs(geo_t, [0.0; 3], geo_r, geo_s),
+                    };
+                    models.insert(id, info);
+                    model_order.push(id);
                 }
+                "Deformer" => {
+                    let id = fbx_node_id(ch);
+                    let kind = ch.props.get(2)
+                        .and_then(|p| if let FbxProp::Str(s) = p { Some(s.as_str()) } else { None })
+                        .unwrap_or("");
+                    if kind == "Skin" {
+                        skin_ids.insert(id);
+                    } else if kind == "Cluster" {
+                        let mut indexes = Vec::new();
+                        let mut weights = Vec::new();
+                        let mut transform_link = None;
+                        for dc in &ch.children {
+                            match dc.name.as_str() {
+                                "Indexes" => if let Some(FbxProp::ArrI32(a)) = dc.props.first() { indexes = a.clone(); },
+                                "Weights" => if let Some(FbxProp::ArrF64(a)) = dc.props.first() { weights = a.clone(); },
+                                "TransformLink" => if let Some(FbxProp::ArrF64(a)) = dc.props.first() {
+                                    if a.len() == 16 {
+                                        let mut m = [0.0f64; 16];
+                                        m.copy_from_slice(a);
+                                        transform_link = Some(m);
+                                    }
+                                },
+                                _ => {}
+                            }
+                        }
+                        clusters.insert(id, FbxClusterInfo { id, indexes, weights, transform_link });
+                    }
+                }
+                _ => {}
             }
         }
     }
 
-    if verts.is_empty() {
-        return Err("no Geometry Vertices found in binary FBX".into());
+    fn compute_model_world(
+        id: i64,
+        models: &BTreeMap<i64, FbxModelInfo>,
+        child_to_parents: &BTreeMap<i64, Vec<i64>>,
+        cache: &mut BTreeMap<i64, [f64; 16]>,
+        depth: usize,
+    ) -> [f64; 16] {
+        if let Some(&m) = cache.get(&id) { return m; }
+        if depth > 64 { return fbx_mat4_identity(); }
+        let Some(info) = models.get(&id) else { return fbx_mat4_identity(); };
+        let parent_m = child_to_parents
+            .get(&id)
+            .and_then(|ps| ps.iter().copied().find(|pid| models.contains_key(pid)))
+            .map(|pid| compute_model_world(pid, models, child_to_parents, cache, depth + 1))
+            .unwrap_or_else(fbx_mat4_identity);
+        let w = fbx_mat4_mul(&parent_m, &info.lcl_mat);
+        cache.insert(id, w);
+        w
     }
-    let max_v = verts.len() as u32;
-    let mut offsets = vec![0u32];
-    let mut flat = Vec::with_capacity(pvi.len());
-    let mut poly = Vec::new();
-    for iv in pvi {
-        if iv < 0 {
-            poly.push((!iv) as u32);
-            if poly.len() >= 3 && poly.iter().all(|&vi| vi < max_v) {
-                flat.extend_from_slice(&poly);
-                offsets.push(flat.len() as u32);
+
+    let mut world_cache: BTreeMap<i64, [f64; 16]> = BTreeMap::new();
+
+    // 4. Build merged multi-mesh geometry, corner UVs, vertex UVs, and per-face Material IDs!
+    let mut all_verts: Vec<[f32; 3]> = Vec::new();
+    let mut offsets: Vec<u32> = vec![0u32];
+    let mut flat: Vec<u32> = Vec::new();
+    let mut corner_uvs: Vec<[f32; 2]> = Vec::new();
+    let mut has_any_uv = false;
+    let mut face_mat_ids: Vec<i32> = Vec::new();
+    let mut geom_vert_base: BTreeMap<i64, (usize, usize)> = BTreeMap::new();
+
+    for gnode in &geometries {
+        let gid = fbx_node_id(gnode);
+        let mut raw_verts: Vec<[f64; 3]> = Vec::new();
+        let mut pvi: Vec<i32> = Vec::new();
+        let mut uv_raw: Vec<[f32; 2]> = Vec::new();
+        let mut uv_idx: Vec<i32> = Vec::new();
+        let mut uv_mapping = String::new();
+        let mut uv_ref = String::new();
+        let mut mat_indices: Vec<i32> = Vec::new();
+        let mut mat_mapping = String::new();
+
+        for gch in &gnode.children {
+            match gch.name.as_str() {
+                "Vertices" => {
+                    if let Some(FbxProp::ArrF64(a)) = gch.props.first() {
+                        raw_verts = a.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect();
+                    }
+                }
+                "PolygonVertexIndex" => {
+                    if let Some(FbxProp::ArrI32(a)) = gch.props.first() {
+                        pvi = a.clone();
+                    }
+                }
+                "LayerElementUV" if uv_raw.is_empty() => {
+                    for sc in &gch.children {
+                        match sc.name.as_str() {
+                            "MappingInformationType" => if let Some(FbxProp::Str(s)) = sc.props.first() { uv_mapping = s.clone(); },
+                            "ReferenceInformationType" => if let Some(FbxProp::Str(s)) = sc.props.first() { uv_ref = s.clone(); },
+                            "UV" => if let Some(FbxProp::ArrF64(a)) = sc.props.first() {
+                                uv_raw = a.chunks_exact(2).map(|c| [c[0] as f32, c[1] as f32]).collect();
+                            },
+                            "UVIndex" => if let Some(FbxProp::ArrI32(a)) = sc.props.first() { uv_idx = a.clone(); },
+                            _ => {}
+                        }
+                    }
+                }
+                "LayerElementMaterial" if mat_indices.is_empty() => {
+                    for sc in &gch.children {
+                        match sc.name.as_str() {
+                            "MappingInformationType" => if let Some(FbxProp::Str(s)) = sc.props.first() { mat_mapping = s.clone(); },
+                            "Materials" => if let Some(FbxProp::ArrI32(a)) = sc.props.first() { mat_indices = a.clone(); },
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
             }
-            poly.clear();
+        }
+        if raw_verts.is_empty() || pvi.is_empty() {
+            continue;
+        }
+
+        let owner_model_id = child_to_parents
+            .get(&gid)
+            .and_then(|ps| ps.iter().copied().find(|pid| models.contains_key(pid)));
+        let xform = if let Some(mid) = owner_model_id {
+            let wm = compute_model_world(mid, &models, &child_to_parents, &mut world_cache, 0);
+            let gm = models[&mid].geom_mat;
+            fbx_mat4_mul(&axis_fix, &fbx_mat4_mul(&wm, &gm))
         } else {
-            poly.push(iv as u32);
+            axis_fix
+        };
+        let model_mats: Vec<i32> = owner_model_id
+            .and_then(|mid| parent_to_children.get(&mid))
+            .map(|ch_ids| {
+                ch_ids
+                    .iter()
+                    .filter_map(|cid| material_id_to_slot.get(cid).map(|&s| s as i32))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let v_base = all_verts.len();
+        for p in &raw_verts {
+            all_verts.push(fbx_mat4_point(&xform, *p));
+        }
+        geom_vert_base.insert(gid, (v_base, raw_verts.len()));
+
+        let max_local = raw_verts.len() as u32;
+        if !uv_raw.is_empty() {
+            has_any_uv = true;
+        }
+        let mut poly: Vec<u32> = Vec::with_capacity(8);
+        let mut poly_uvs: Vec<[f32; 2]> = Vec::with_capacity(8);
+        let mut local_poly_idx = 0usize;
+
+        for (pv_i, &iv) in pvi.iter().enumerate() {
+            let is_end = iv < 0;
+            let local_vi = if is_end { (!iv) as u32 } else { iv as u32 };
+            let uv_pt = if !uv_raw.is_empty() {
+                let by_cp = uv_mapping == "ByControlPoint";
+                let idx_to_dir = uv_ref == "IndexToDirect" && !uv_idx.is_empty();
+                let lookup = if by_cp {
+                    if idx_to_dir {
+                        uv_idx.get(local_vi as usize).copied().unwrap_or(-1)
+                    } else {
+                        local_vi as i32
+                    }
+                } else if idx_to_dir {
+                    uv_idx.get(pv_i).copied().unwrap_or(-1)
+                } else {
+                    pv_i as i32
+                };
+                if lookup >= 0 && (lookup as usize) < uv_raw.len() {
+                    uv_raw[lookup as usize]
+                } else {
+                    [0.0, 0.0]
+                }
+            } else {
+                [0.0, 0.0]
+            };
+
+            poly.push(local_vi);
+            poly_uvs.push(uv_pt);
+
+            if is_end {
+                if poly.len() >= 3 && poly.iter().all(|&vi| vi < max_local) {
+                    for &vi in &poly {
+                        flat.push((v_base as u32) + vi);
+                    }
+                    corner_uvs.extend_from_slice(&poly_uvs);
+                    offsets.push(flat.len() as u32);
+
+                    let local_slot = if mat_mapping == "AllSame" {
+                        mat_indices.first().copied().unwrap_or(0)
+                    } else {
+                        mat_indices.get(local_poly_idx).copied().unwrap_or(0)
+                    };
+                    let global_slot = model_mats
+                        .get(local_slot.max(0) as usize)
+                        .copied()
+                        .unwrap_or(local_slot.max(0));
+                    face_mat_ids.push(global_slot);
+                }
+                poly.clear();
+                poly_uvs.clear();
+                local_poly_idx += 1;
+            }
         }
     }
-    let mut mesh = Mesh::from_polygons("FbxBinMesh", &verts, &offsets, &flat);
-    if uvs.len() == verts.len() {
-        mesh.attrs.columns.insert((AttrDomain::Vertex, semantic::UV0.to_string()), AttrColumn::Vec2(uvs));
+
+    if all_verts.is_empty() {
+        return Err("no Geometry Vertices found in binary FBX".into());
     }
+    let mut mesh = Mesh::from_polygons("FbxBinMesh", &all_verts, &offsets, &flat);
+    if has_any_uv && corner_uvs.len() == flat.len() {
+        let mut vert_uvs = vec![[0.0f32; 2]; all_verts.len()];
+        let mut seen = vec![false; all_verts.len()];
+        for (&vi, &uv) in flat.iter().zip(corner_uvs.iter()) {
+            let idx = vi as usize;
+            if idx < vert_uvs.len() && !seen[idx] {
+                vert_uvs[idx] = uv;
+                seen[idx] = true;
+            }
+        }
+        mesh.attrs.columns.insert((AttrDomain::Corner, semantic::UV0.to_string()), AttrColumn::Vec2(corner_uvs));
+        mesh.attrs.columns.insert((AttrDomain::Vertex, semantic::UV0.to_string()), AttrColumn::Vec2(vert_uvs));
+    }
+    if !face_mat_ids.is_empty() && face_mat_ids.len() == mesh.topo.as_ref().map_or(0, |t| t.face_alive.len()) {
+        mesh.attrs.columns.insert((AttrDomain::Face, semantic::MATERIAL_SLOT.to_string()), AttrColumn::I32(face_mat_ids));
+    }
+
+    // 5. Build real Skeleton hierarchy from LimbNode models + Connections!
+    let mut skel = Skeleton::new("FbxBinSkeleton");
+    let limb_ids: Vec<i64> = model_order
+        .iter()
+        .copied()
+        .filter(|id| models.get(id).is_some_and(|m| m.kind == "LimbNode"))
+        .collect();
+    if !limb_ids.is_empty() {
+        let mut bone_bind_world: BTreeMap<i64, [f64; 16]> = BTreeMap::new();
+        for cl in clusters.values() {
+            if let Some(tl) = cl.transform_link {
+                if let Some(ch_ids) = parent_to_children.get(&cl.id) {
+                    for &cid in ch_ids {
+                        if models.get(&cid).is_some_and(|m| m.kind == "LimbNode") {
+                            bone_bind_world.entry(cid).or_insert(tl);
+                        }
+                    }
+                }
+            }
+        }
+        let limb_set: std::collections::BTreeSet<i64> = limb_ids.iter().copied().collect();
+        let mut bone_id_map: BTreeMap<i64, u16> = BTreeMap::new();
+        let mut head_by_id: BTreeMap<i64, [f32; 3]> = BTreeMap::new();
+        for &lid in &limb_ids {
+            let m = bone_bind_world.get(&lid).copied().unwrap_or_else(|| {
+                compute_model_world(lid, &models, &child_to_parents, &mut world_cache, 0)
+            });
+            let w = fbx_mat4_mul(&axis_fix, &m);
+            head_by_id.insert(lid, [w[12] as f32, w[13] as f32, w[14] as f32]);
+        }
+
+        let mut remaining = limb_ids.clone();
+        let mut guard = remaining.len() + 2;
+        while !remaining.is_empty() && guard > 0 {
+            guard -= 1;
+            let mut next_rem = Vec::new();
+            for lid in remaining {
+                let parent_limb = child_to_parents
+                    .get(&lid)
+                    .and_then(|ps| ps.iter().copied().find(|pid| limb_set.contains(pid)));
+                if let Some(pl) = parent_limb {
+                    if !bone_id_map.contains_key(&pl) && guard > 1 {
+                        next_rem.push(lid);
+                        continue;
+                    }
+                }
+                let parent_idx = parent_limb.and_then(|pl| bone_id_map.get(&pl).copied());
+                let head = head_by_id[&lid];
+                let tail = parent_to_children
+                    .get(&lid)
+                    .and_then(|chs| chs.iter().copied().find(|c| limb_set.contains(c)))
+                    .and_then(|c| head_by_id.get(&c).copied())
+                    .filter(|t| {
+                        let d2 = (t[0] - head[0]).powi(2) + (t[1] - head[1]).powi(2) + (t[2] - head[2]).powi(2);
+                        d2 > 1e-6
+                    })
+                    .unwrap_or([head[0], head[1] + 0.25, head[2]]);
+                let bidx = skel.add_bone(&models[&lid].name, parent_idx, head, tail, 0.0);
+                bone_id_map.insert(lid, bidx);
+            }
+            remaining = next_rem;
+        }
+
+        // 6. Populate real Deformer/Cluster skin weights -> SparseWeightTable -> GPU Top-4!
+        let mut sw = crate::rigging::SparseWeightTable::new(all_verts.len());
+        let mut any_weights = false;
+        for cl in clusters.values() {
+            if cl.indexes.is_empty() || cl.weights.is_empty() { continue; }
+            let Some(bone_id) = parent_to_children
+                .get(&cl.id)
+                .and_then(|chs| chs.iter().find_map(|c| bone_id_map.get(c).copied()))
+            else { continue; };
+            let geom_base = child_to_parents
+                .get(&cl.id)
+                .and_then(|ps| ps.iter().copied().find(|p| skin_ids.contains(p)))
+                .and_then(|sid| child_to_parents.get(&sid))
+                .and_then(|ps| ps.iter().find_map(|gid| geom_vert_base.get(gid).copied()))
+                .unwrap_or((0, all_verts.len()));
+            let n = cl.indexes.len().min(cl.weights.len());
+            for k in 0..n {
+                let vi = cl.indexes[k];
+                let w = cl.weights[k] as f32;
+                if vi >= 0 && (vi as usize) < geom_base.1 && w.is_finite() && w > 1e-6 {
+                    let gv = geom_base.0 + (vi as usize);
+                    let prev = sw.get_weight(gv, bone_id);
+                    sw.set_weight(gv, bone_id, (prev + w).min(1.0));
+                    any_weights = true;
+                }
+            }
+        }
+        if any_weights {
+            sw.normalize_all();
+            sw.bake_to_gpu_top4(&mut mesh.attrs);
+        }
+    }
+
     let skeleton = if skel.bones.is_empty() { None } else { Some(skel) };
-    Ok(SceneAsset { mesh, skeleton, actions: Vec::new() })
+    Ok(SceneAsset { mesh, skeleton, actions: Vec::new(), material_names })
 }
 
 /// Auto-detects **Binary FBX 7.4/7.5+** vs **ASCII FBX** and imports into `SceneAsset`!

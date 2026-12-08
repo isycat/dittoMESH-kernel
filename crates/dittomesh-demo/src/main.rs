@@ -127,10 +127,18 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
         'W' => [0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b11011, 0b10001],
         'Y' => [0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100],
         '0' => [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110],
+        'X' => [0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001],
         '1' => [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
         '2' => [0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111],
         '3' => [0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110],
         '4' => [0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010],
+        '5' => [0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110],
+        '6' => [0b01110, 0b10000, 0b11110, 0b10001, 0b10001, 0b10001, 0b01110],
+        '7' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000],
+        '8' => [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110],
+        '9' => [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00001, 0b01110],
+        '(' => [0b00010, 0b00100, 0b01000, 0b01000, 0b01000, 0b00100, 0b00010],
+        ')' => [0b01000, 0b00100, 0b00010, 0b00010, 0b00010, 0b00100, 0b01000],
         '+' => [0b00000, 0b00100, 0b00100, 0b11111, 0b00100, 0b00100, 0b00000],
         '.' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b01100, 0b01100],
         '-' => [0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000],
@@ -651,15 +659,23 @@ fn blit_tex_tile(dst: &mut [u8], full_w: u32, src: &Tex2D, ox: u32, oy: u32, tw:
 
 fn main() {
     let mut out_dir = PathBuf::from("demo-out");
+    let mut witchy_dir: Option<PathBuf> = None;
     let args: Vec<String> = std::env::args().collect();
     let mut i = 1;
     while i < args.len() {
         if args[i] == "--out" && i + 1 < args.len() {
             out_dir = PathBuf::from(&args[i + 1]);
             i += 2;
+        } else if args[i] == "--witchy" && i + 1 < args.len() {
+            witchy_dir = Some(PathBuf::from(&args[i + 1]));
+            i += 2;
         } else {
             i += 1;
         }
+    }
+    if let Some(wroot) = witchy_dir {
+        run_witchy_creatures_showcase(&wroot, &out_dir);
+        return;
     }
     fs::create_dir_all(&out_dir).expect("create output directory");
 
@@ -1043,4 +1059,382 @@ fn main() {
     println!("  4-Panel Render : {} ({full_w}x{full_h} RGBA8 PNG)", quad_path.display());
     println!("  PBR Channels   : {} ({cw}x{ch} 8-Channel Sheet PNG)", sheet_path.display());
     println!("  3D Asset (glTF): {} ({:.1} KB GLB)", glb_path.display(), glb_bytes.len() as f64 / 1024.0);
+}
+
+struct CreatureMatSet {
+    base_color: Tex2D,
+    normal: Option<Tex2D>,
+    aorm: Option<Tex2D>,
+    emissive: Option<Tex2D>,
+}
+
+fn load_tex_png(path: &std::path::Path, is_srgb: bool) -> Result<Tex2D, String> {
+    let bytes = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    dittomesh_core::image_io::decode_png(&bytes, is_srgb)
+}
+
+fn render_creature_panel(
+    mesh: &Mesh,
+    tri_uvs: &[[f32; 2]],
+    face_mats: Option<&[i32]>,
+    mat_slots: &[&CreatureMatSet],
+    width: u32,
+    height: u32,
+) -> Vec<u8> {
+    let bb = mesh.geom.aabb;
+    let center = [
+        0.5 * (bb.min[0] + bb.max[0]),
+        0.5 * (bb.min[1] + bb.max[1]),
+        0.5 * (bb.min[2] + bb.max[2]),
+    ];
+    let ext = [
+        (bb.max[0] - bb.min[0]).max(1e-3),
+        (bb.max[1] - bb.min[1]).max(1e-3),
+        (bb.max[2] - bb.min[2]).max(1e-3),
+    ];
+    let radius = 0.5 * (ext[0] * ext[0] + ext[1] * ext[1] + ext[2] * ext[2]).sqrt();
+    let fov_deg = 36.0f32;
+    let dist = radius / (fov_deg * 0.5).to_radians().tan() * 1.15;
+    // Hero 3/4 front-right slightly elevated studio view
+    let cam_pos = [
+        center[0] + dist * 0.62,
+        center[1] + dist * 0.28,
+        center[2] + dist * 0.78,
+    ];
+    let cam_target = [center[0], center[1] - ext[1] * 0.03, center[2]];
+
+    let fwd = normalize3([cam_target[0] - cam_pos[0], cam_target[1] - cam_pos[1], cam_target[2] - cam_pos[2]]);
+    let right = normalize3(cross3(fwd, [0.0, 1.0, 0.0]));
+    let up = cross3(right, fwd);
+    let aspect = width as f32 / height as f32;
+    let half_h = (fov_deg * 0.5).to_radians().tan();
+    let half_w = half_h * aspect;
+    let ao_dist = radius * 0.35;
+    let ao_eps = radius * 0.002;
+
+    let key_dir = normalize3([0.55, 0.72, 0.58]);
+    let fill_dir = normalize3([-0.75, 0.30, 0.55]);
+    let rim_dir = normalize3([-0.25, 0.55, -0.80]);
+    let ao_dirs: [[f32; 3]; 8] = [
+        normalize3([0.52, 0.52, 0.68]),
+        normalize3([-0.52, 0.52, 0.68]),
+        normalize3([0.52, -0.52, 0.68]),
+        normalize3([-0.52, -0.52, 0.68]),
+        normalize3([0.80, 0.00, 0.60]),
+        normalize3([-0.80, 0.00, 0.60]),
+        normalize3([0.00, 0.80, 0.60]),
+        normalize3([0.00, -0.80, 0.60]),
+    ];
+
+    let mut out = vec![0u8; (width * height * 4) as usize];
+    let out_p = out.as_mut_ptr() as usize;
+    let wu = width as usize;
+    let hu = height as usize;
+    let t_max = dist * 4.0;
+
+    parallel_for(hu, 8, |y_beg, y_end| unsafe {
+        let dst = out_p as *mut u8;
+        for y in y_beg..y_end {
+            for x in 0..wu {
+                let mut acc = [0.0f32; 3];
+                const SUB: [[f32; 2]; 4] = [[0.25, 0.35], [0.75, 0.15], [0.25, 0.85], [0.75, 0.65]];
+                for s in &SUB {
+                    let u = ((x as f32 + s[0]) / width as f32) * 2.0 - 1.0;
+                    let v = 1.0 - ((y as f32 + s[1]) / height as f32) * 2.0;
+                    let dir = normalize3([
+                        fwd[0] + right[0] * (u * half_w) + up[0] * (v * half_h),
+                        fwd[1] + right[1] * (u * half_w) + up[1] * (v * half_h),
+                        fwd[2] + right[2] * (u * half_w) + up[2] * (v * half_h),
+                    ]);
+                    let col = if let Some(h) = mesh.ray_bvh.raycast(&mesh.geom, cam_pos, dir, t_max) {
+                        let ti = h.tri_index as usize;
+                        let tb = ti * 3;
+                        let ia = mesh.geom.tri_indices[tb] as usize;
+                        let ib = mesh.geom.tri_indices[tb + 1] as usize;
+                        let ic = mesh.geom.tri_indices[tb + 2] as usize;
+                        let w1 = h.u;
+                        let w2 = h.v;
+                        let w0 = (1.0 - w1 - w2).max(0.0);
+
+                        let mut n = normalize3([
+                            mesh.geom.nx[ia] * w0 + mesh.geom.nx[ib] * w1 + mesh.geom.nx[ic] * w2,
+                            mesh.geom.ny[ia] * w0 + mesh.geom.ny[ib] * w1 + mesh.geom.ny[ic] * w2,
+                            mesh.geom.nz[ia] * w0 + mesh.geom.nz[ib] * w1 + mesh.geom.nz[ic] * w2,
+                        ]);
+                        if dot3(n, dir) > 0.0 { n = [-n[0], -n[1], -n[2]]; }
+
+                        let uv0 = tri_uvs[tb];
+                        let uv1 = tri_uvs[tb + 1];
+                        let uv2 = tri_uvs[tb + 2];
+                        let uv_u = uv0[0] * w0 + uv1[0] * w1 + uv2[0] * w2;
+                        // FBX/Blender V=0 is bottom; decoded PNG row 0 is top -> sample at (u, 1 - v).
+                        let uv_v = 1.0 - (uv0[1] * w0 + uv1[1] * w1 + uv2[1] * w2);
+
+                        let face_id = mesh.geom.tri_to_face.get(ti).copied().unwrap_or(0) as usize;
+                        let slot = face_mats
+                            .and_then(|fm| fm.get(face_id).copied())
+                            .unwrap_or(0)
+                            .max(0) as usize;
+                        let mat = mat_slots[slot.min(mat_slots.len() - 1)];
+
+                        let albedo = mat.base_color.sample_clamp(uv_u, uv_v);
+                        let (tex_ao, rough, metal) = if let Some(ref aorm) = mat.aorm {
+                            let s = aorm.sample_clamp(uv_u, uv_v);
+                            (s[0].clamp(0.0, 1.0), s[1].clamp(0.08, 0.98), s[2].clamp(0.0, 1.0))
+                        } else {
+                            (1.0, 0.55, 0.0)
+                        };
+                        let emissive = mat
+                            .emissive
+                            .as_ref()
+                            .map(|e| e.sample_clamp(uv_u, uv_v))
+                            .unwrap_or([0.0; 4]);
+
+                        // Compute tangent frame + apply tangent-space Normal map
+                        let ref_v = if n[1].abs() < 0.9 { [0.0, 1.0, 0.0] } else { [1.0, 0.0, 0.0] };
+                        let tan_u = normalize3(cross3(ref_v, n));
+                        let tan_v = cross3(n, tan_u);
+                        let sn = if let Some(ref nmap) = mat.normal {
+                            let tn = nmap.sample_clamp(uv_u, uv_v);
+                            let tx = (tn[0] * 2.0 - 1.0) * 0.55;
+                            let ty = (tn[1] * 2.0 - 1.0) * 0.55;
+                            let tz = (tn[2] * 2.0 - 1.0).max(0.25);
+                            normalize3([
+                                tan_u[0] * tx + tan_v[0] * ty + n[0] * tz,
+                                tan_u[1] * tx + tan_v[1] * ty + n[1] * tz,
+                                tan_u[2] * tx + tan_v[2] * ty + n[2] * tz,
+                            ])
+                        } else {
+                            n
+                        };
+
+                        let ao_orig = [h.position[0] + n[0] * ao_eps, h.position[1] + n[1] * ao_eps, h.position[2] + n[2] * ao_eps];
+                        let mut occ = 0.0f32;
+                        for ad in &ao_dirs {
+                            let rdir = normalize3([
+                                tan_u[0] * ad[0] + tan_v[0] * ad[1] + n[0] * ad[2],
+                                tan_u[1] * ad[0] + tan_v[1] * ad[1] + n[1] * ad[2],
+                                tan_u[2] * ad[0] + tan_v[2] * ad[1] + n[2] * ad[2],
+                            ]);
+                            if mesh.ray_bvh.any_hit(ao_orig, rdir, ao_dist) {
+                                occ += 1.0;
+                            }
+                        }
+                        let ray_ao = 1.0 - 0.45 * (occ / 8.0);
+                        let comb_ao = (ray_ao * (0.50 + 0.50 * tex_ao)).clamp(0.18, 1.0);
+                        let view_dir = [-dir[0], -dir[1], -dir[2]];
+                        let ndv = dot3(sn, view_dir).clamp(0.02, 1.0);
+                        let f0 = [
+                            0.04 + (albedo[0] - 0.04) * metal,
+                            0.04 + (albedo[1] - 0.04) * metal,
+                            0.04 + (albedo[2] - 0.04) * metal,
+                        ];
+                        let fres = (1.0 - ndv).powf(5.0);
+                        let spec_pow = (2.0 / (rough * rough * rough * rough).max(0.005) - 2.0).clamp(6.0, 160.0);
+                        let spec_norm = (spec_pow + 8.0) / 28.0;
+                        let mut rgb = [0.0f32; 3];
+                        let lights = [
+                            (key_dir, [1.45, 1.40, 1.32]),
+                            (fill_dir, [0.48, 0.56, 0.72]),
+                            (rim_dir, [0.65, 0.78, 1.05]),
+                        ];
+                        for &(ldir, lcol) in &lights {
+                            // Soft wrapped diffuse to flatter stylized hand-painted creatures!
+                            let ndl_raw = dot3(sn, ldir);
+                            let ndl = ((ndl_raw + 0.25) / 1.25).clamp(0.0, 1.0);
+                            let hv = normalize3([ldir[0] + view_dir[0], ldir[1] + view_dir[1], ldir[2] + view_dir[2]]);
+                            let ndh = dot3(sn, hv).max(0.0);
+                            let sp = ndh.powf(spec_pow) * spec_norm * ndl_raw.max(0.0);
+                            for k in 0..3 {
+                                let fk = f0[k] + (1.0 - f0[k]) * fres;
+                                let diff = albedo[k] * (1.0 - metal) * ndl;
+                                rgb[k] += (diff + fk * sp * 0.25) * lcol[k] * comb_ao;
+                            }
+                        }
+                        for k in 0..3 {
+                            rgb[k] += albedo[k] * (1.0 - metal) * 0.26 * comb_ao + emissive[k] * 1.8;
+                        }
+                        rgb
+                    } else {
+                        let bg_t = (y as f32 / height as f32).clamp(0.0, 1.0);
+                        [0.055 + 0.055 * (1.0 - bg_t), 0.068 + 0.065 * (1.0 - bg_t), 0.095 + 0.095 * (1.0 - bg_t)]
+                    };
+                    acc[0] += col[0];
+                    acc[1] += col[1];
+                    acc[2] += col[2];
+                }
+                let r = srgb_u8(acc[0] * 0.25);
+                let g = srgb_u8(acc[1] * 0.25);
+                let b = srgb_u8(acc[2] * 0.25);
+                let p = dst.add((y * wu + x) * 4);
+                *p = r; *p.add(1) = g; *p.add(2) = b; *p.add(3) = 255;
+            }
+        }
+    });
+    out
+}
+
+fn run_witchy_creatures_showcase(creatures_root: &std::path::Path, out_dir: &std::path::Path) {
+    use dittomesh_core::{EditTransformSession, io_scene};
+
+    fs::create_dir_all(out_dir).expect("create output dir");
+    let t_all = Instant::now();
+    println!("=== dittomesh Real Production Asset Stress Test & Showcase (Witchy Creatures) ===");
+    println!("Source: {}", creatures_root.display());
+
+    struct CreatureSpec<'a> {
+        label: &'a str,
+        rel_dir: &'a str,
+        fbx: &'a str,
+        main_prefix: &'a str,
+        acc_prefix: Option<(&'a str, &'a str)>, // (material_name_substr, file_prefix)
+    }
+
+    let specs = [
+        CreatureSpec { label: "SPIRIT DEER (4K+16B)", rel_dir: "spirit_creatures\\spiritdeer", fbx: "spiritdeer.fbx", main_prefix: "spiritdeer_main", acc_prefix: None },
+        CreatureSpec { label: "BUMBLEBEAR (7 MESHES)", rel_dir: "bumblebear", fbx: "bumlebear.fbx", main_prefix: "bumlebear_main", acc_prefix: Some(("access", "bumlebear_accessories")) },
+        CreatureSpec { label: "KINDLEKAT (5 MESHES)", rel_dir: "kindlekat", fbx: "kindlekat.fbx", main_prefix: "kindlekat_main", acc_prefix: Some(("access", "kindlekat_accessories")) },
+        CreatureSpec { label: "ROCKCRAB (3 MESHES)", rel_dir: "elemental\\rockcrab", fbx: "rockcrab.fbx", main_prefix: "rockcrab_MI_rockcrab", acc_prefix: None },
+        CreatureSpec { label: "PEACOCK (2 MATS)", rel_dir: "peacock", fbx: "peacock.fbx", main_prefix: "peacock_main", acc_prefix: Some(("tail", "peacock_tail")) },
+        CreatureSpec { label: "TREX SKELLING", rel_dir: "skellings\\trex", fbx: "trex.fbx", main_prefix: "trex_main", acc_prefix: None },
+    ];
+
+    let pw = 512u32;
+    let ph = 512u32;
+    let full_w = pw * 3;
+    let full_h = ph * 2;
+    let mut sheet = vec![24u8; (full_w * full_h * 4) as usize];
+
+    for (idx, sp) in specs.iter().enumerate() {
+        let dir = creatures_root.join(sp.rel_dir);
+        let fbx_path = dir.join(sp.fbx);
+        let fbx_bytes = fs::read(&fbx_path).unwrap_or_else(|e| panic!("failed to read {}: {e}", fbx_path.display()));
+        let t_fbx = Instant::now();
+        let mut asset = io_scene::import_fbx_binary(&fbx_bytes)
+            .unwrap_or_else(|e| panic!("import_fbx_binary({}) failed: {e}", fbx_path.display()));
+        let fbx_ms = t_fbx.elapsed().as_secs_f64() * 1e3;
+
+        let t_png = Instant::now();
+        let load_mat = |prefix: &str| -> CreatureMatSet {
+            let bc = load_tex_png(&dir.join(format!("{prefix}_BaseColor.png")), true)
+                .unwrap_or_else(|e| panic!("BaseColor PNG failed for {prefix}: {e}"));
+            let nrm = load_tex_png(&dir.join(format!("{prefix}_Normal.png")), false).ok();
+            let aorm = load_tex_png(&dir.join(format!("{prefix}_AORM.png")), false).ok();
+            let emi = load_tex_png(&dir.join(format!("{prefix}_Emissive.png")), true).ok();
+            CreatureMatSet { base_color: bc, normal: nrm, aorm, emissive: emi }
+        };
+        let main_mat = load_mat(sp.main_prefix);
+        let acc_mat = sp.acc_prefix.map(|(_, pfx)| load_mat(pfx));
+        let png_ms = t_png.elapsed().as_secs_f64() * 1e3;
+
+        // Map FBX material_names -> slot textures cleanly
+        let mut slot_refs: Vec<&CreatureMatSet> = Vec::new();
+        if asset.material_names.is_empty() {
+            slot_refs.push(&main_mat);
+        } else {
+            for mname in &asset.material_names {
+                let lower = mname.to_lowercase();
+                if let (Some((sub, _)), Some(am)) = (sp.acc_prefix, &acc_mat) {
+                    if lower.contains(sub) {
+                        slot_refs.push(am);
+                        continue;
+                    }
+                }
+                slot_refs.push(&main_mat);
+            }
+        }
+
+        let mesh = &mut asset.mesh;
+        mesh.ensure_ray_bvh();
+        let vc = mesh.geom.vertex_count();
+        let tc = mesh.geom.tri_count();
+        let bones = asset.skeleton.as_ref().map_or(0, |s| s.bones.len());
+        let has_weights = mesh.attrs.get(AttrDomain::Vertex, semantic::SKIN_WEIGHTS4).is_some();
+        let audit = mesh.audit_mesh();
+
+        // Kernel Stress Tests on Real Asset:
+        // 1) Raycast benchmark (1000 rays)
+        let bb = mesh.geom.aabb;
+        let ctr = [0.5 * (bb.min[0] + bb.max[0]), 0.5 * (bb.min[1] + bb.max[1]), 0.5 * (bb.min[2] + bb.max[2])];
+        let rad = 0.5 * ((bb.max[0] - bb.min[0]).powi(2) + (bb.max[1] - bb.min[1]).powi(2) + (bb.max[2] - bb.min[2]).powi(2)).sqrt();
+        let t_ray = Instant::now();
+        let mut rhits = 0u32;
+        for r in 0..1000 {
+            let ang = r as f32 * 0.006283;
+            let o = [ctr[0] + ang.cos() * rad * 2.0, ctr[1], ctr[2] + ang.sin() * rad * 2.0];
+            let d = [-ang.cos(), 0.0, -ang.sin()];
+            if mesh.ray_bvh.raycast(&mesh.geom, o, d, rad * 5.0).is_some() { rhits += 1; }
+        }
+        let ray_us = t_ray.elapsed().as_secs_f64() * 1e6 / 1000.0;
+
+        // 2) Render beauty panel BEFORE destructive tests (using original rest pose & exact corner UVs!)
+        let tri_uvs = mesh.extract_triangle_uvs();
+        let face_mats = mesh.attrs.get_i32(AttrDomain::Face, semantic::MATERIAL_SLOT);
+        let t_ren = Instant::now();
+        let panel = render_creature_panel(mesh, &tri_uvs, face_mats, &slot_refs, pw, ph);
+        let ren_ms = t_ren.elapsed().as_secs_f64() * 1e3;
+
+        // 3) O(touched) Edit Gizmo Drag + Undo/Redo roundtrip!
+        mesh.geom.ensure_vert_tris();
+        mesh.attrs.vert_select.resize(vc, false);
+        for v in 0..vc.min(64) { mesh.attrs.vert_select.set(v, true); }
+        let mut sess = EditTransformSession::default();
+        sess.begin(mesh);
+        let t_drag = Instant::now();
+        let dmat: [f32; 16] = [1.0, 0.0, 0.0, 0.0,  0.0, 1.0, 0.0, 0.0,  0.0, 0.0, 1.0, 0.0,  0.0, 1.0, 0.0, 1.0];
+        sess.update(mesh, &dmat);
+        let drag_us = t_drag.elapsed().as_secs_f64() * 1e6;
+        sess.cancel(mesh);
+
+        // 4) Real FBX Skeleton + Cluster Skin Weights -> Zig DQS Skinning frame test!
+        let skin_ms = if let (Some(skel), true) = (asset.skeleton.as_mut(), has_weights) {
+            let mut m_skin = mesh.clone();
+            m_skin.capture_skin_rest_pose();
+            if skel.bones.len() > 2 {
+                skel.bones[1].pose_rotation = dittomesh_core::rigging::quat_from_axis_angle([0.0, 0.0, 1.0], 0.25);
+            }
+            let t_sk = Instant::now();
+            let pose = skel.evaluate();
+            m_skin.evaluate_skin_dqs(&pose.skin_dqs);
+            m_skin.geom.recompute_normals_full();
+            let ms = t_sk.elapsed().as_secs_f64() * 1e3;
+            assert!(m_skin.geom.px.iter().all(|v| v.is_finite()), "NaN after DQS skinning {}", sp.label);
+            ms
+        } else {
+            0.0
+        };
+
+        // 5) glTF 2.0 .glb Export -> Re-Import roundtrip!
+        let t_glb = Instant::now();
+        let glb = io_scene::export_glb_scene(mesh, asset.skeleton.as_ref(), &[]);
+        let reimp = io_scene::import_glb_scene(&glb).expect("GLB roundtrip on creature");
+        let glb_ms = t_glb.elapsed().as_secs_f64() * 1e3;
+        assert_eq!(reimp.mesh.geom.vertex_count(), vc);
+        assert_eq!(reimp.mesh.geom.tri_count(), tc);
+
+        println!(
+            "  [{}/6] {:22} | verts={:6} tris={:6} bones={:2} weights={} mats={:?}",
+            idx + 1, sp.label, vc, tc, bones, has_weights, asset.material_names
+        );
+        println!(
+            "        FBX={fbx_ms:.1}ms PNG({}x{})={png_ms:.1}ms Ray={ray_us:.2}us({rhits}/1k) Drag64v={drag_us:.1}us DQS+Nrm={skin_ms:.2}ms GLB-RT={glb_ms:.1}ms Render={ren_ms:.1}ms | bnd_e={} nm_e={}",
+            main_mat.base_color.width, main_mat.base_color.height, audit.boundary_edges, audit.non_manifold_edges
+        );
+
+        let col_i = (idx as u32) % 3;
+        let row_i = (idx as u32) / 3;
+        let ox = col_i * pw;
+        let oy = row_i * ph;
+        for y in 0..ph {
+            let so = (y * pw * 4) as usize;
+            let doff = (((oy + y) * full_w + ox) * 4) as usize;
+            sheet[doff..doff + (pw * 4) as usize].copy_from_slice(&panel[so..so + (pw * 4) as usize]);
+        }
+        draw_label(&mut sheet, full_w, full_h, ox + 12, oy + 12, sp.label, 2);
+    }
+
+    let out_png = out_dir.join("witchy_creatures_showcase.png");
+    fs::write(&out_png, encode_png_rgba8(full_w, full_h, &sheet)).expect("write witchy_creatures_showcase.png");
+    println!("\n=== Witchy Creatures Showcase Complete in {:.2} ms ===", t_all.elapsed().as_secs_f64() * 1e3);
+    println!("  Contact Sheet: {} ({full_w}x{full_h} RGBA8 PNG)", out_png.display());
 }
