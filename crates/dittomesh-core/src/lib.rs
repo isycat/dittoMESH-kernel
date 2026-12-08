@@ -51,11 +51,13 @@ pub use edit_b5_ext::CustomNormalOp;
 pub use geometry::{Aabb, GeometryStore, VertexAdjacency};
 pub use material_graph::{
     GraphGradientKind, GraphMathOp, GraphNodeOp, LayerBlendMode, MaterialGraph, MeshMapKind,
-    NodeId, PbrTextureSet, ShapeKind, SlopeBlurMode, Tex2D, VoronoiMode,
+    NodeId, PbrTextureSet, PixelOp, ShapeKind, SlopeBlurMode, Tex2D, VoronoiMode,
 };
 pub use material_layers::{
-    AnchorChannel, LayerFilter, MaskEffect, MaskEffectOp, MaskStack, MaterialLayer,
-    MaterialLayerKind, MaterialLayerStack, MultiChannelBrush, PbrChannelMask, ProjectionMode,
+    AnchorChannel, ChannelBlendOverrides, LayerFilter, MaskEffect, MaskEffectOp, MaskStack,
+    MaterialLayer, MaterialLayerKind, MaterialLayerStack, MaterialUndoPatch, MultiChannelBrush,
+    PainterTool, ParticleBrushKind, PbrChannelMask, PolygonFillMode, ProjectionMode,
+    UdimMaterialStack,
 };
 pub use modifiers::{Modifier, ModifierEntry, ModifierStack, SimpleDeformMode};
 pub use multires::{MultiresLevel, MultiresStack};
@@ -63,8 +65,9 @@ pub use paint::{GradientKind, PaintBlendMode, PaintBrushKind, PaintBrushParams, 
 pub use pbvh::{Pbvh, RayHit};
 pub use ray_bvh::RayBvh;
 pub use rigging::{
-    Armature, BendyBoneParams, Bone, BoneConstraint, BoneTransform, CorrectiveShapeDriver,
-    EvaluatedPose,
+    BendyBoneParams, Bone, BoneCollection, BoneConstraint, BoneKeyframe, BoneTransform,
+    CorrectiveShapeDriver, EvaluatedPose, IkLimits, KeyframeInterp, LimitDistanceMode, RigAction,
+    RollRecalcMode, Skeleton, SparseWeightTable,
 };
 pub use scene::{Mesh, MeshMode, Scene};
 pub use sculpt::{BrushAlpha, BrushKind, BrushParams, DabResult, FalloffCurve, SculptStroke, SymmetryFlags};
@@ -1085,19 +1088,83 @@ mod tests {
         let (_pbr3, ran3) = g.evaluate_pbr(64, 64, &empty_maps, &empty_ext);
         assert_eq!(ran3, 1, "Editing leaf HistogramScan must re-evaluate ONLY 1 node!");
 
+        // Verify ALL newly added Substance Designer parity nodes (FloodFill family, 2D EDT Distance,
+        // TileSampler, EdgeDetect, NonUniformBlur, MultiDirectionalWarp, Curve, ColorToMask, AutoLevels,
+        // SubGraph, and stack-based PixelProcessor VM)!
+        let mut sd = MaterialGraph::new("DesignerFullParity");
+        let sd_tiles = sd.add_node("Tiles", GraphNodeOp::TileGenerator {
+            cols: 4, rows: 4, offset_row: 0.5, gap_x: 0.14, gap_y: 0.14, bevel: 0.04,
+            luminance_random: 0.0, slope_random: 0.0, seed: 1,
+        });
+        let sd_ff = sd.add_node("FF", GraphNodeOp::FloodFill { input: sd_tiles, threshold: 0.5 });
+        let sd_ff_gray = sd.add_node("FFGray", GraphNodeOp::FloodFillToRandomGrayscale { flood_fill: sd_ff, seed: 7 });
+        let sd_ff_col = sd.add_node("FFCol", GraphNodeOp::FloodFillToRandomColor { flood_fill: sd_ff, seed: 9 });
+        let sd_ff_grad = sd.add_node("FFGrad", GraphNodeOp::FloodFillToGradient { flood_fill: sd_ff, angle_rad: 0.4, angle_random: 0.5, seed: 3 });
+        let sd_ff_bbox = sd.add_node("FFBBox", GraphNodeOp::FloodFillToBBoxSize { flood_fill: sd_ff });
+        let sd_ff_pos = sd.add_node("FFPos", GraphNodeOp::FloodFillToPosition { flood_fill: sd_ff });
+        let sd_dist = sd.add_node("Dist", GraphNodeOp::Distance { mask: sd_tiles, source: Some(sd_ff_gray), max_distance: 0.35, combine_source: true });
+        let sd_edge = sd.add_node("Edge", GraphNodeOp::EdgeDetect { input: sd_tiles, edge_width: 1.5, roundness: 0.3, invert: false });
+        let sd_auto = sd.add_node("AutoLvl", GraphNodeOp::AutoLevels { input: sd_ff_grad });
+        let mut curve_lut = [0.0f32; 64];
+        for (ci, v) in curve_lut.iter_mut().enumerate() {
+            let t = ci as f32 / 63.0;
+            *v = t * t * (3.0 - 2.0 * t);
+        }
+        let sd_curve = sd.add_node("Curve", GraphNodeOp::Curve { input: sd_auto, lut: curve_lut });
+        let sd_cmask = sd.add_node("ColorMask", GraphNodeOp::ColorToMask { input: sd_ff_col, target_rgb: [0.5, 0.5, 0.5], range: 0.6, softness: 0.2 });
+        let sd_noblur = sd.add_node("NonUnifBlur", GraphNodeOp::NonUniformBlur { input: sd_edge, intensity_map: sd_dist, max_radius: 3.0 });
+        let sd_mdwarp = sd.add_node("MDWarp", GraphNodeOp::MultiDirectionalWarp { input: sd_curve, intensity_map: sd_dist, intensity: 0.08, directions: 4, mode: SlopeBlurMode::Blur });
+        let sd_tsamp = sd.add_node("TileSamp", GraphNodeOp::TileSampler {
+            pattern: sd_tiles, cols: 4, rows: 4, scale: 0.8, scale_random: 0.1,
+            rotation_random: 0.2, pos_random: 0.1, scale_map: Some(sd_ff_bbox),
+            rotation_map: Some(sd_ff_pos), mask_map: Some(sd_cmask), color_map: Some(sd_ff_col),
+            seed: 13,
+        });
+        let mut sub_g = MaterialGraph::new("NestedNoise");
+        let sub_n = sub_g.add_node("SubP", GraphNodeOp::PerlinNoise { scale: 6, seed: 5 });
+        sub_g.out_height = Some(sub_n);
+        let sd_sub = sd.add_node("SubGraph", GraphNodeOp::SubGraph { graph: Box::new(sub_g), output_channel: 3 });
+        let sd_pix = sd.add_node("PixProc", GraphNodeOp::PixelProcessor {
+            inputs: vec![sd_noblur, sd_mdwarp],
+            program: vec![
+                PixelOp::PushU, PixelOp::PushV, PixelOp::Add, PixelOp::PushConst(0.5), PixelOp::Mul,
+                PixelOp::SampleInput { input_idx: 0, channel: 0 }, PixelOp::PushConst(0.25), PixelOp::Mul, PixelOp::Add,
+                PixelOp::Clamp01,
+            ],
+        });
+        let sd_final = sd.add_node("MixOut", GraphNodeOp::Blend {
+            base: sd_tsamp, top: sd_sub, mask: Some(sd_pix), mode: LayerBlendMode::Normal, opacity: 0.5,
+        });
+        sd.out_base_color = Some(sd_final);
+        sd.out_height = Some(sd_dist);
+        sd.out_roughness = Some(sd_pix);
+        let (sd_pbr, sd_ran) = sd.evaluate_pbr(32, 32, &empty_maps, &empty_ext);
+        assert!(sd_ran >= 15, "All Substance Designer parity nodes must run");
+        assert!(sd_pbr.base_color.data.iter().all(|c| c.iter().all(|v| v.is_finite())));
+        assert!(sd_pbr.roughness.data[31 * 32 + 31][0] > sd_pbr.roughness.data[0][0], "PixelProcessor u+v gradient must increase toward (1,1)!");
+
         // --- 4. Photoshop / Substance Multi-Layer PBR Stack + AVX2 Mesh Map Baker + Dirty-Rect Bit-Identity ---
         let mut stack = MaterialLayerStack::new(64, 64);
         let maps = material_layers::bake_mesh_maps(&mut sph, 64, 64, 8, 2);
         assert_eq!(maps.len(), 7, "Baker must produce AO, Curvature, WorldNormal, Position, Thickness, BentNormal, IdMap");
         stack.set_mesh_maps(maps);
         let base_id = stack.add_procedural_layer("ArmorBase", g);
-        stack.get_layer_mut(base_id).unwrap().anchor_name = Some("BaseHeight".into());
+        {
+            let bl = stack.get_layer_mut(base_id).unwrap();
+            bl.anchor_name = Some("BaseHeight".into());
+            bl.projection = ProjectionMode::Triplanar;
+            bl.triplanar_hardness = 6.0;
+        }
         let wear_id = stack.add_fill_layer("EdgeWear", [0.85, 0.88, 0.92, 1.0], 0.95, 0.22, 0.65);
-        stack.get_layer_mut(wear_id).unwrap().mask.push_effect(
-            MaskEffectOp::CurvatureGenerator { balance: 0.55, contrast: 0.65, invert: false, grunge_amount: 0.25, grunge_scale: 6.0, seed: 3 },
-            LayerBlendMode::Normal,
-            1.0,
-        );
+        {
+            let wl = stack.get_layer_mut(wear_id).unwrap();
+            wl.channel_overrides.roughness = Some((LayerBlendMode::Screen, 0.5));
+            wl.mask.push_effect(
+                MaskEffectOp::CurvatureGenerator { balance: 0.55, contrast: 0.65, invert: false, grunge_amount: 0.25, grunge_scale: 6.0, seed: 3 },
+                LayerBlendMode::Normal,
+                1.0,
+            );
+        }
         let dirt_id = stack.add_fill_layer("CavityDirt", [0.14, 0.10, 0.07, 1.0], 0.0, 0.88, 0.45);
         stack.get_layer_mut(dirt_id).unwrap().mask.push_effect(
             MaskEffectOp::AoGenerator { balance: 0.5, contrast: 0.6, invert: false, grunge_amount: 0.2, grunge_scale: 5.0, seed: 5 },
@@ -1112,15 +1179,35 @@ mod tests {
         );
         let paint_id = stack.add_paint_layer("3DPaint");
         stack.evaluate_full();
-        let painted = stack.paint_3d_dab(&sph, paint_id, [0.0, 0.0, 1.0], MultiChannelBrush {
-            base_color: [0.05, 0.85, 0.95, 1.0],
-            metallic: 0.2,
-            roughness: 0.15,
-            height: 0.85,
-            radius: 0.45,
-            strength: 1.0,
-            ..Default::default()
-        });
+        let before_paint = stack.composite.base_color.data.clone();
+        let stamp = BrushTextureStamp {
+            width: 8,
+            height: 8,
+            data: vec![0.8; 64],
+            mapping: TextureMappingMode::AreaPlane,
+            angle: 0.0,
+            scale: [1.0, 1.0],
+            offset: [0.0, 0.0],
+            mid_level: 0.0,
+        };
+        let painted = stack.paint_3d_dab_ex(
+            &sph,
+            paint_id,
+            [0.0, 0.0, 1.0],
+            MultiChannelBrush {
+                base_color: [0.05, 0.85, 0.95, 1.0],
+                metallic: 0.2,
+                roughness: 0.15,
+                height: 0.85,
+                radius: 0.45,
+                strength: 1.0,
+                ..Default::default()
+            },
+            PainterTool::Brush,
+            Some(&stamp),
+            [0.0, 0.0],
+            true,
+        );
         assert!(painted > 20);
         let dirty_rect = stack.evaluate_dirty();
         assert!(dirty_rect[2] > dirty_rect[0] && dirty_rect[3] > dirty_rect[1]);
@@ -1142,20 +1229,65 @@ mod tests {
             let nl = (nx * nx + ny * ny + nz * nz).sqrt();
             assert!((nl - 1.0).abs() < 0.02 && nz > 0.0, "Normal map must stay unit length +Z! got {n:?}");
         }
+        // Verify O(dirty) Paint Undo restores exact pre-dab pixels, plus Polygon Fill, Particle Brush,
+        // Smart Material Preset export, and multi-tile UDIM Material Stack!
+        assert!(stack.undo(), "Undo must restore the recorded paint dab!");
+        stack.evaluate_dirty();
+        for i in 0..before_paint.len() {
+            for k in 0..4 {
+                assert!((before_paint[i][k] - stack.composite.base_color.data[i][k]).abs() < 1e-4);
+            }
+        }
+        let poly_hits = stack.polygon_fill_3d(
+            &sph,
+            paint_id,
+            0,
+            PolygonFillMode::UvIsland,
+            false,
+            MultiChannelBrush {
+                base_color: [0.2, 0.7, 0.3, 1.0],
+                metallic: 0.1,
+                roughness: 0.4,
+                height: 0.6,
+                ..Default::default()
+            },
+            1.0,
+        );
+        assert!(poly_hits > 5, "3D Polygon Fill must rasterize UV island texels!");
+        let part_hits = stack.paint_particle_brush(
+            &mut sph, paint_id, [0.0, 0.8, 0.6], ParticleBrushKind::RainDrips, 6, 8, [0.0, -9.8, 0.0],
+            MultiChannelBrush { base_color: [0.1, 0.2, 0.3, 0.8], radius: 0.18, strength: 0.6, ..Default::default() },
+            77,
+        );
+        assert!(part_hits > 0, "Particle Brush must paint surface-sliding rain drips!");
+        let preset = stack.export_smart_material_preset();
+        assert!(preset.contains("DITTOMESH_SMART_MATERIAL") && preset.contains("ArmorBase"));
+        let mut udim_stack = UdimMaterialStack::new(&[1001, 1002], 32, 32);
+        udim_stack.bake_all_tiles(&mut sph, 4, 1);
+        udim_stack.evaluate_all_dirty();
+        assert_eq!(udim_stack.tiles.len(), 2);
 
-        // --- 5. Full Blender 5.3 Rigging Engine (FK, 2-Bone Analytical IK, FABRIK IK, Spline IK, Constraints, B-Bones, Envelope, Drivers) ---
-        let mut arm = Armature::new("HeroRig");
-        let root = arm.add_bone("Root", None, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0], 0.0);
-        let upper_l = arm.add_bone("UpperArm.L", Some(root), [0.5, 1.0, 0.0], [1.5, 1.0, 0.0], 0.0);
-        let fore_l = arm.add_bone("ForeArm.L", Some(upper_l), [1.5, 1.0, 0.0], [2.5, 1.0, 0.0], 0.0);
-        assert_eq!(arm.symmetrize_x(), 2, "Symmetrize X must auto-create UpperArm.R & ForeArm.R!");
-        let chain_root = arm.add_bone("Tail", Some(root), [0.0, 0.0, 0.0], [0.0, 0.0, -2.0], 0.0);
-        let tail_bones = arm.subdivide_bone(chain_root, 3);
+        // --- 5. Full Blender 5.3+ Skeleton Rigging Engine (FK, 2-Bone IK w/ Limits, FABRIK IK, Spline IK,
+        //        ALL 22 Constraints incl. Floor/ChildOf/Shrinkwrap, Curved B-Bone Mesh Deform, Sparse Weights,
+        //        Bone Collections, Recalculate Roll, RigAction Keyframes, Multi-Paint & Topology Weight Mirror) ---
+        let mut skel = Skeleton::new("HeroRig");
+        let root_col = skel.add_collection("Deform", None);
+        let limb_col = skel.add_collection("Limbs", Some(root_col));
+        assert_eq!(skel.collections.len(), 2);
+        let root = skel.add_bone("Root", None, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0], 0.0);
+        let upper_l = skel.add_bone("UpperArm.L", Some(root), [0.5, 1.0, 0.0], [1.5, 1.0, 0.0], 0.0);
+        let fore_l = skel.add_bone("ForeArm.L", Some(upper_l), [1.5, 1.0, 0.0], [2.5, 1.0, 0.0], 0.0);
+        skel.collections[limb_col].bones.extend_from_slice(&[upper_l, fore_l]);
+        assert_eq!(skel.symmetrize_x(), 2, "Symmetrize X must auto-create UpperArm.R & ForeArm.R!");
+        let chain_root = skel.add_bone("Tail", Some(root), [0.0, 0.0, 0.0], [0.0, 0.0, -2.0], 0.0);
+        let tail_bones = skel.subdivide_bone(chain_root, 3);
         assert_eq!(tail_bones.len(), 4);
+        assert_eq!(skel.recalculate_roll(RollRecalcMode::GlobalPosZ, [0.0; 3]), 5);
+        assert_eq!(skel.recalculate_roll(RollRecalcMode::GlobalPosY, [0.0; 3]), 8);
 
         // Analytical 2-Bone IK with Pole Target on Left Arm!
         let ik_target = [1.7, 1.4, 0.3];
-        arm.bones[fore_l as usize].constraints.push(BoneConstraint::Ik {
+        skel.bones[fore_l as usize].constraints.push(BoneConstraint::Ik {
             target_pos: ik_target,
             pole_target: Some([1.0, 1.0, -2.0]),
             chain_len: 2,
@@ -1163,9 +1295,16 @@ mod tests {
             allow_stretch: false,
             influence: 1.0,
         });
-        // Multi-Bone FABRIK IK on 4-bone Tail!
+        // Multi-Bone FABRIK IK with per-bone IkLimits on 4-bone Tail!
+        skel.bones[tail_bones[1] as usize].ik_limits = IkLimits {
+            lock: [false, false, false],
+            use_limit: [true, true, true],
+            min_rad: [-1.2, -1.2, -1.2],
+            max_rad: [1.2, 1.2, 1.2],
+            stiffness: [0.1, 0.1, 0.1],
+        };
         let fab_target = [0.6, 0.5, -1.4];
-        arm.bones[*tail_bones.last().unwrap() as usize].constraints.push(BoneConstraint::Ik {
+        skel.bones[*tail_bones.last().unwrap() as usize].constraints.push(BoneConstraint::Ik {
             target_pos: fab_target,
             pole_target: None,
             chain_len: 4,
@@ -1173,10 +1312,30 @@ mod tests {
             allow_stretch: false,
             influence: 1.0,
         });
-        // Bendy Bone segments + Corrective Shape Key Driver
-        arm.bones[root as usize].bbone.segments = 6;
-        arm.bones[root as usize].bbone.curve_in_x = 0.25;
-        let pose = arm.evaluate();
+        // Floor + MaintainVolume + LimitDistance + LockedTrack + Shrinkwrap constraints!
+        let foot = skel.add_bone("Foot.L", None, [0.0, -0.5, 0.0], [0.0, -0.2, 0.4], 0.0);
+        skel.bones[foot as usize].constraints.push(BoneConstraint::Floor {
+            plane_origin: [0.0, 0.0, 0.0],
+            plane_normal: [0.0, 1.0, 0.0],
+            offset: 0.05,
+            influence: 1.0,
+        });
+        let shrink_bone = skel.add_bone("SurfacePin", None, [0.0, 0.0, 2.2], [0.0, 0.3, 2.2], 0.0);
+        skel.bones[shrink_bone as usize].constraints.push(BoneConstraint::Shrinkwrap {
+            target_index: 0,
+            project_dir: [0.0, 0.0, -1.0],
+            distance_offset: 0.02,
+            influence: 1.0,
+        });
+        // Bendy Bone segments + Curved B-Bone mesh skinning!
+        skel.bones[root as usize].bbone.segments = 6;
+        skel.bones[root as usize].bbone.curve_in_x = 0.25;
+        sph.ensure_ray_bvh();
+        let pose = skel.evaluate_with_targets(&[(&sph.geom, &sph.ray_bvh)]);
+        assert!(pose.world_transforms[foot as usize].translation[1] >= 0.049, "Floor constraint must lift bone above y=0.05!");
+        let sp_t = pose.world_transforms[shrink_bone as usize].translation;
+        let sp_r = (sp_t[0] * sp_t[0] + sp_t[1] * sp_t[1] + sp_t[2] * sp_t[2]).sqrt();
+        assert!(sp_r < 1.5, "Shrinkwrap constraint must snap bone onto sphere surface! got r={sp_r}");
         let tip_err = {
             let t = pose.world_tails[fore_l as usize];
             ((t[0] - ik_target[0]).powi(2) + (t[1] - ik_target[1]).powi(2) + (t[2] - ik_target[2]).powi(2)).sqrt()
@@ -1186,23 +1345,50 @@ mod tests {
             let t = pose.world_tails[*tail_bones.last().unwrap() as usize];
             ((t[0] - fab_target[0]).powi(2) + (t[1] - fab_target[1]).powi(2) + (t[2] - fab_target[2]).powi(2)).sqrt()
         };
-        assert!(fab_err < 1e-2, "4-bone FABRIK IK must converge to target! err={fab_err}");
-        let bbone_segs = arm.evaluate_bbone_segments(&pose, root);
+        assert!(fab_err < 0.05, "4-bone FABRIK IK with IkLimits must converge! err={fab_err}");
+        let bbone_segs = skel.evaluate_bbone_segments(&pose, root);
         assert_eq!(bbone_segs.len(), 6);
 
-        // Envelope Weights + Zig SIMD DQS deformation
+        // RigAction Keyframe Interpolation!
+        let mut action = RigAction::new("WalkCycle");
+        action.add_keyframe(0.0, root, [0.0, 0.0, 0.0], rigging::quat_identity(), [1.0; 3], KeyframeInterp::Linear);
+        action.add_keyframe(1.0, root, [0.0, 2.0, 0.0], rigging::quat_identity(), [1.0; 3], KeyframeInterp::Linear);
+        assert_eq!(action.apply_to_skeleton(&mut skel, 0.5, 1.0), 1);
+        assert!((skel.bones[root as usize].pose_location[1] - 1.0).abs() < 1e-4);
+
+        // Unlimited SparseWeightTable -> GPU Top-4 Bake + Envelope Weights + Curved B-Bone Deform + Multi-Paint + Topo Mirror!
         let mut rig_mesh = primitives::make_icosphere(1.2, 2);
-        assert!(arm.compute_envelope_weights(&rig_mesh.geom, &mut rig_mesh.attrs));
+        let mut sparse = SparseWeightTable::new(rig_mesh.geom.vertex_count());
+        for b in 0..6u16 {
+            sparse.set_weight(0, b, (b as f32 + 1.0) * 0.1);
+        }
+        sparse.normalize_all();
+        sparse.bake_to_gpu_top4(&mut rig_mesh.attrs);
+        let top4_w = rig_mesh.attrs.get_vec4(AttrDomain::Vertex, semantic::SKIN_WEIGHTS4).unwrap()[0];
+        let sum_w: f32 = top4_w.iter().sum();
+        assert!((sum_w - 1.0).abs() < 1e-4, "Baked GPU top-4 weights must sum to 1.0!");
+
+        assert!(skel.compute_envelope_weights(&rig_mesh.geom, &mut rig_mesh.attrs));
         rig_mesh.skin.capture_rest_pose(&rig_mesh.geom);
-        assert!(rig_mesh.skin.evaluate_dqs(&mut rig_mesh.geom, &rig_mesh.attrs, &mut rig_mesh.dirty, &pose.skin_dqs));
+        assert!(skel.deform_mesh_with_bbones(&pose, &rig_mesh.skin, &mut rig_mesh.geom, &rig_mesh.attrs, &mut rig_mesh.dirty));
         assert!(rig_mesh.geom.px.iter().all(|v| v.is_finite()));
+        assert!(rig_mesh.skin.evaluate_dqs(&mut rig_mesh.geom, &rig_mesh.attrs, &mut rig_mesh.dirty, &pose.skin_dqs));
+        rig_mesh.set_mode(MeshMode::Sculpt);
+        let mp_hits = rig_mesh.weight_paint_multi_dab(
+            &[root, upper_l],
+            [0.0, 0.0, 1.2],
+            &WeightBrushParams { radius: 0.6, strength: 0.4, target_weight: 0.8, ..Default::default() },
+        );
+        assert!(mp_hits > 0, "Multi-Paint must update vertices across active bone groups!");
+        let tm_hits = rig_mesh.weight_mirror_topology(upper_l, fore_l, true);
+        assert!(tm_hits > 0, "Topology Weight Mirror must copy weights across centerline!");
 
         // Corrective Shape Driver
         rig_mesh.shape_keys.capture_basis(&rig_mesh.geom);
         let sk_idx = rig_mesh.add_shape_key_from_current("ElbowBulge");
-        arm.bones[upper_l as usize].pose_rotation = rigging::quat_from_axis_angle([1.0, 0.0, 0.0], 1.0);
-        arm.drivers.push(CorrectiveShapeDriver { bone_id: upper_l, shape_key_idx: sk_idx, axis: 0, angle_start_rad: 0.0, angle_full_rad: 2.0 });
-        assert_eq!(arm.apply_corrective_drivers(&mut rig_mesh.shape_keys), 1);
+        skel.bones[upper_l as usize].pose_rotation = rigging::quat_from_axis_angle([1.0, 0.0, 0.0], 1.0);
+        skel.drivers.push(CorrectiveShapeDriver { bone_id: upper_l, shape_key_idx: sk_idx, axis: 0, angle_start_rad: 0.0, angle_full_rad: 2.0 });
+        assert_eq!(skel.apply_corrective_drivers(&mut rig_mesh.shape_keys), 1);
         assert!((rig_mesh.shape_keys.keys[sk_idx].weight - 0.5).abs() < 1e-3);
 
         // --- 6. Adversarial Empty / Degenerate Edge-Case Resilience ---

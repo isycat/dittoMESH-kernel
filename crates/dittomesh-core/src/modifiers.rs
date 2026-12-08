@@ -2,7 +2,7 @@
 //! Subsurf, Mirror, Solidify, Bevel (5.2 clamp/angle/weights/miter), Array (5.0 linear/circular/randomize),
 //! Displace, Smooth, Decimate, VoxelRemesh, Boolean (Manifold), SmoothByAngle (5.0), WeightedNormal,
 //! Shrinkwrap (AVX2 RayBvh), SimpleDeform (Twist/Bend/Taper/Stretch), Lattice FFD (5.0),
-//! Armature (Zig SIMD LBS/DQS), Weld, Triangulate, EdgeSplit, Screw, CurveToTube (5.0), ScatterOnSurface (5.0).
+//! Skeleton (Zig SIMD LBS/DQS), Weld, Triangulate, EdgeSplit, Screw, CurveToTube (5.0), ScatterOnSurface (5.0).
 
 use crate::boolean::BooleanOp;
 use crate::edit_b5::{MiterMode, TriangulateMethod};
@@ -101,12 +101,12 @@ pub enum Modifier {
         /// Control-point displacement offsets (`nx * ny * nz` entries).
         offsets: Vec<[f32; 3]>,
     },
-    /// Zig SIMD Linear Blend Skinning Armature modifier.
-    ArmatureLbs {
+    /// Zig SIMD Linear Blend Skinning Skeleton modifier.
+    SkeletonLbs {
         bones: Vec<BoneMat3x4>,
     },
-    /// Zig SIMD Dual Quaternion Skinning Armature modifier.
-    ArmatureDqs {
+    /// Zig SIMD Dual Quaternion Skinning Skeleton modifier.
+    SkeletonDqs {
         bones: Vec<DualQuat>,
     },
     /// O(N) Spatial-Hash Weld / Merge-by-Distance modifier.
@@ -346,10 +346,10 @@ fn apply_single_modifier(modifier: &Modifier, mesh: &mut Mesh) {
                 Modifier::Lattice { dims, min, max, offsets } => {
                     apply_lattice_ffd(mesh, *dims, *min, *max, offsets);
                 }
-                Modifier::ArmatureLbs { bones } => {
+                Modifier::SkeletonLbs { bones } => {
                     mesh.evaluate_skin_lbs(bones);
                 }
-                Modifier::ArmatureDqs { bones } => {
+                Modifier::SkeletonDqs { bones } => {
                     mesh.evaluate_skin_dqs(bones);
                 }
                 Modifier::Weld { threshold } => {

@@ -141,9 +141,60 @@ public final class FfmSmokeTest {
 
             int undone = (int) undo.invokeExact(scene, meshId);
             if (undone != 1) throw new AssertionError("undo failed");
+
+            // Verify Skeleton + MaterialGraph + MaterialStack over Java 21 FFM!
+            MethodHandle skelCreate = linker.downcallHandle(lib.find("dm_skeleton_create").orElseThrow(),
+                FunctionDescriptor.of(ValueLayout.ADDRESS));
+            MethodHandle skelDestroy = linker.downcallHandle(lib.find("dm_skeleton_destroy").orElseThrow(),
+                FunctionDescriptor.ofVoid(ValueLayout.ADDRESS));
+            MethodHandle skelAddBone = linker.downcallHandle(lib.find("dm_skeleton_add_bone").orElseThrow(),
+                FunctionDescriptor.of(ValueLayout.JAVA_SHORT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT,
+                    ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT,
+                    ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT));
+            MethodHandle skelEnv = linker.downcallHandle(lib.find("dm_skeleton_compute_envelope_weights").orElseThrow(),
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG));
+            MethodHandle skelSkin = linker.downcallHandle(lib.find("dm_skeleton_evaluate_and_skin").orElseThrow(),
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT));
+
+            MemorySegment skel = (MemorySegment) skelCreate.invokeExact();
+            short b0 = (short) skelAddBone.invokeExact(skel, -1, 0f, 0f, 0f, 0f, 1f, 0f, 0f);
+            short b1 = (short) skelAddBone.invokeExact(skel, (int) b0, 0f, 1f, 0f, 0f, 2f, 0f, 0f);
+            if (b0 != 0 || b1 != 1) throw new AssertionError("skeleton bone ids mismatch");
+            if ((int) skelEnv.invokeExact(skel, scene, meshId) != 1) throw new AssertionError("envelope weights failed");
+            if ((int) skelSkin.invokeExact(skel, scene, meshId, 1) != 1) throw new AssertionError("skeleton DQS skin failed");
+            skelDestroy.invokeExact(skel);
+
+            MethodHandle mgCreate = linker.downcallHandle(lib.find("dm_mat_graph_create").orElseThrow(),
+                FunctionDescriptor.of(ValueLayout.ADDRESS));
+            MethodHandle mgDestroy = linker.downcallHandle(lib.find("dm_mat_graph_destroy").orElseThrow(),
+                FunctionDescriptor.ofVoid(ValueLayout.ADDRESS));
+            MethodHandle mgPerlin = linker.downcallHandle(lib.find("dm_mat_graph_add_perlin").orElseThrow(),
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
+            MethodHandle mgOut = linker.downcallHandle(lib.find("dm_mat_graph_set_outputs").orElseThrow(),
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
+            MethodHandle msCreate = linker.downcallHandle(lib.find("dm_mat_stack_create").orElseThrow(),
+                FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
+            MethodHandle msDestroy = linker.downcallHandle(lib.find("dm_mat_stack_destroy").orElseThrow(),
+                FunctionDescriptor.ofVoid(ValueLayout.ADDRESS));
+            MethodHandle msAddGraph = linker.downcallHandle(lib.find("dm_mat_stack_add_procedural_layer_from_graph").orElseThrow(),
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS));
+            MethodHandle msEval = linker.downcallHandle(lib.find("dm_mat_stack_evaluate_dirty").orElseThrow(),
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
+
+            MemorySegment mg = (MemorySegment) mgCreate.invokeExact();
+            int nPerlin = (int) mgPerlin.invokeExact(mg, 4, 42);
+            if ((int) mgOut.invokeExact(mg, nPerlin, -1, -1, nPerlin, -1, -1, -1) != 1) throw new AssertionError("mat_graph set_outputs failed");
+            MemorySegment ms = (MemorySegment) msCreate.invokeExact(32, 32);
+            int gl = (int) msAddGraph.invokeExact(ms, mg);
+            if (gl <= 0) throw new AssertionError("mat_stack add_procedural_layer_from_graph failed");
+            if ((int) msEval.invokeExact(ms) != 1) throw new AssertionError("mat_stack evaluate_dirty failed");
+            msDestroy.invokeExact(ms);
+            mgDestroy.invokeExact(mg);
+
             sceneDestroy.invokeExact(scene);
 
-            System.out.printf("JAVA 21 FFM ZERO-COPY OK: verts=%d tris=%d mod=%d dirtyRanges=%d maxY=%.4f%n",
+            System.out.printf("JAVA 21 FFM ZERO-COPY OK: verts=%d tris=%d mod=%d dirtyRanges=%d maxY=%.4f skel+graph+stack=OK%n",
                 vCount, tCount, modVerts, dirtyCount, maxY);
         }
     }

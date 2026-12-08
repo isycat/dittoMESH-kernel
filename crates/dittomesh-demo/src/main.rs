@@ -10,7 +10,7 @@
 //!      - Layer 2: Chrome Edge-Wear Fill Layer w/ Curvature + Grunge Smart Mask
 //!      - Layer 3: Crevice Grime Fill Layer w/ Baked AO Smart Mask
 //!      - Layer 4: Multi-Channel 3D Projection Paint Layer (Visor Emissive + Gold Crest + Armor Stripes)
-//!   6. Full Armature Rigging (Hierarchical Bones + Analytical 2-Bone IK + Heat Weights + Zig SIMD DQS Pose)
+//!   6. Full Skeleton Rigging (Hierarchical Bones + Analytical 2-Bone IK + Heat Weights + Zig SIMD DQS Pose)
 //!   7. Multi-Threaded AVX2 BVH8 Physically-Based Raytracer -> `showcase_quad.png`, `pbr_channels.png`, `demo_asset.glb`!
 
 use std::fs;
@@ -23,13 +23,13 @@ use dittomesh_core::material_graph::{
     GraphNodeOp, LayerBlendMode, MaterialGraph, MeshMapKind, PbrTextureSet, SlopeBlurMode, Tex2D,
 };
 use dittomesh_core::material_layers::{
-    MaskEffectOp, MaterialLayerStack, MultiChannelBrush, PbrChannelMask, bake_mesh_maps,
+    MaskEffectOp, MaterialLayerStack, MultiChannelBrush, PbrChannelMask, ProjectionMode,
+    bake_mesh_maps,
 };
 use dittomesh_core::pool::parallel_for;
 use dittomesh_core::{
-    Armature, BoneConstraint, BrushKind, BrushParams, FalloffCurve, Mesh, MeshMode,
-    SculptPrimitiveKind, SymmetryFlags, WeightBlendMode, WeightBrushKind, WeightBrushParams,
-    primitives,
+    BoneConstraint, BrushKind, BrushParams, FalloffCurve, Mesh, MeshMode, SculptPrimitiveKind,
+    Skeleton, SymmetryFlags, WeightBlendMode, WeightBrushKind, WeightBrushParams, primitives,
 };
 
 // ============================================================================
@@ -741,9 +741,15 @@ fn main() {
     let mut stack = MaterialLayerStack::new(512, 512);
     stack.set_mesh_maps(baked_maps);
 
-    // Layer 1: Substance Designer Procedural Forged Titanium Plate Graph!
+    // Layer 1: Substance Designer Procedural Forged Titanium Plate Graph (3D Triplanar Projected!)
     let base_l = stack.add_procedural_layer("ForgedTitaniumGraph", build_titanium_plate_graph());
-    stack.get_layer_mut(base_l).unwrap().anchor_name = Some("TitaniumPanels".into());
+    {
+        let bl = stack.get_layer_mut(base_l).unwrap();
+        bl.anchor_name = Some("TitaniumPanels".into());
+        bl.projection = ProjectionMode::Triplanar;
+        bl.projection_tiling = 1.15;
+        bl.triplanar_hardness = 6.0;
+    }
 
     // Layer 2: Scratched Chrome Edge Wear (Fill Layer + Curvature & 3D Grunge Smart Mask!)
     let wear_l = stack.add_fill_layer("ChromeEdgeWear", [0.84, 0.87, 0.92, 1.0], 0.98, 0.16, 0.62);
@@ -775,25 +781,30 @@ fn main() {
         0.85,
     );
 
-    // Layer 4: Multi-Channel 3D Projection Paint Layer (Glowing Cyan Visor + Gold Crown Trim + Crimson Stripes!)
+    // Layer 4: Multi-Channel 3D Projection Paint Layer (Ray-snapped Glowing Cyan Visor + Gold Crown + Crimson Stripes!)
+    mesh.ensure_ray_bvh();
     let paint_l = stack.add_paint_layer("HeroPaint");
-    // Glowing cybernetic visor band (BaseColor + Emissive + Glossy Roughness=0.10!)
-    for i in 0..24 {
-        let t = i as f32 / 23.0;
-        let ang = t * 0.90;
-        let vx = ang.sin() * 0.80;
-        let vz = ang.cos() * 0.84;
-        let vy = 0.28 + t * t * 0.08;
-        stack.paint_3d_dab(&mesh, paint_l, [vx, vy, vz], MultiChannelBrush {
+    // Glowing cybernetic visor band (raycast onto exact sculpted visor groove surface!)
+    for i in 0..28 {
+        let t = i as f32 / 27.0;
+        let ang = t * 0.92;
+        let vy = 0.30 + t * t * 0.06;
+        let ro = [ang.sin() * 2.5, vy, ang.cos() * 2.5];
+        let rd = [-ang.sin(), 0.0, -ang.cos()];
+        let center = mesh
+            .raycast(ro, rd, 4.0)
+            .map(|h| h.position)
+            .unwrap_or([ang.sin() * 0.72, vy, ang.cos() * 0.72]);
+        stack.paint_3d_dab(&mesh, paint_l, center, MultiChannelBrush {
             channels: PbrChannelMask::ALL,
-            base_color: [0.02, 0.82, 0.98, 1.0],
-            metallic: 0.15,
-            roughness: 0.10,
-            height: 0.35,
-            emissive: [0.05, 0.85, 1.15],
-            radius: 0.115,
+            base_color: [0.02, 0.88, 1.0, 1.0],
+            metallic: 0.12,
+            roughness: 0.08,
+            height: 0.32,
+            emissive: [0.08, 0.92, 1.25],
+            radius: 0.13,
             strength: 1.0,
-            falloff: FalloffCurve::Sharp,
+            falloff: FalloffCurve::Smooth,
             symmetry: SymmetryFlags::X,
         });
     }
@@ -846,14 +857,14 @@ fn main() {
         t_mat.elapsed().as_secs_f64() * 1e3
     );
 
-    // Stage 6: Full Blender 5.3 Rigging (Armature + Analytical 2-Bone IK + Heat/Paint Weights + DQS!)
+    // Stage 6: Full Blender 5.3 Rigging (Skeleton + Analytical 2-Bone IK + Heat/Paint Weights + DQS!)
     let t_rig = Instant::now();
-    let mut arm = Armature::new("SentinelRig");
-    let b_chest = arm.add_bone("Chest", None, [0.0, -1.32, 0.0], [0.0, -0.78, 0.0], 0.0);
-    let b_neck = arm.add_bone("Neck", Some(b_chest), [0.0, -0.78, 0.0], [0.0, -0.20, 0.0], 0.0);
-    let b_head = arm.add_bone("Head", Some(b_neck), [0.0, -0.20, 0.0], [0.0, 1.10, 0.0], 0.0);
+    let mut skel = Skeleton::new("SentinelRig");
+    let b_chest = skel.add_bone("Chest", None, [0.0, -1.32, 0.0], [0.0, -0.78, 0.0], 0.0);
+    let b_neck = skel.add_bone("Neck", Some(b_chest), [0.0, -0.78, 0.0], [0.0, -0.20, 0.0], 0.0);
+    let b_head = skel.add_bone("Head", Some(b_neck), [0.0, -0.20, 0.0], [0.0, 1.10, 0.0], 0.0);
     // Analytical 2-Bone IK turning & tilting the helmet smoothly toward an off-axis target!
-    arm.bones[b_head as usize].constraints.push(BoneConstraint::Ik {
+    skel.bones[b_head as usize].constraints.push(BoneConstraint::Ik {
         target_pos: [-0.46, 0.96, 0.34],
         pole_target: Some([0.0, 0.2, 2.0]),
         chain_len: 2,
@@ -894,7 +905,7 @@ fn main() {
     let glb_bytes = export_glb(&mesh);
     fs::write(&glb_path, &glb_bytes).expect("write demo_asset.glb");
 
-    // Stage 7: Raytrace Panels 1, 2, 4 in Rest Pose, then evaluate Armature IK + Zig SIMD DQS for Panel 3!
+    // Stage 7: Raytrace Panels 1, 2, 4 in Rest Pose, then evaluate Skeleton IK + Zig SIMD DQS for Panel 3!
     let t_bvh = Instant::now();
     mesh.ensure_ray_bvh();
     let bvh1_ms = t_bvh.elapsed().as_secs_f64() * 1e3;
@@ -912,14 +923,14 @@ fn main() {
     let ren1_ms = t_ren1.elapsed().as_secs_f64() * 1e3;
 
     let t_ik = Instant::now();
-    let pose = arm.evaluate();
+    let pose = skel.evaluate();
     mesh.skin.evaluate_dqs(&mut mesh.geom, &mesh.attrs, &mut mesh.dirty, &pose.skin_dqs);
     mesh.ray_bvh.invalidate();
     mesh.geom.recompute_normals_full();
     mesh.geom.recompute_aabb();
     let ik_dqs_ms = t_ik.elapsed().as_secs_f64() * 1e3;
     println!(
-        "  [6] Armature 2-Bone IK + Weight Paint + Zig SIMD DQS Pose: {:.2} ms (IK+DQS={:.2} ms)",
+        "  [6] Skeleton 2-Bone IK + Weight Paint + Zig SIMD DQS Pose: {:.2} ms (IK+DQS={:.2} ms)",
         rig_setup_ms + ik_dqs_ms, ik_dqs_ms
     );
 
@@ -967,7 +978,7 @@ fn main() {
     }
     draw_label(&mut quad, full_w, full_h, 14, 14, "1. WATERTIGHT SCULPT + AO", 2);
     draw_label(&mut quad, full_w, full_h, pw + 14, 14, "2. LAYERED PBR + SMART MASKS", 2);
-    draw_label(&mut quad, full_w, full_h, 14, ph + 14, "3. ARMATURE IK + WEIGHTS + DQS", 2);
+    draw_label(&mut quad, full_w, full_h, 14, ph + 14, "3. SKELETON IK + WEIGHTS + DQS", 2);
     draw_label(&mut quad, full_w, full_h, pw + 14, ph + 14, "4. SINGLE-SEAM SLIM UV + WIRE", 2);
 
     // Stitch 1024x512 4x2 PBR Channel Contact Sheet (`pbr_channels.png`)!

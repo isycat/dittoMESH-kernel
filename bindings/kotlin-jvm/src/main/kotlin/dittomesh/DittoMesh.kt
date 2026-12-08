@@ -203,20 +203,33 @@ class DittoScene(private val native: DittoMeshNative) : AutoCloseable {
     fun weightNormalizeAll(meshId: Long, lockActiveGroup: Int = -1): Int =
         native.dmWeightNormalizeAll.invokeExact(scenePtr, meshId, lockActiveGroup) as Int
 
-    fun createArmature(): MemorySegment = native.dmArmatureCreate.invokeExact() as MemorySegment
-    fun destroyArmature(armPtr: MemorySegment) { native.dmArmatureDestroy.invokeExact(armPtr) }
-    fun armatureAddBone(
-        armPtr: MemorySegment, parentOrNeg1: Int,
+    fun createSkeleton(): MemorySegment = native.dmSkeletonCreate.invokeExact() as MemorySegment
+    fun destroySkeleton(skelPtr: MemorySegment) { native.dmSkeletonDestroy.invokeExact(skelPtr) }
+    fun skeletonAddBone(
+        skelPtr: MemorySegment, parentOrNeg1: Int,
         hx: Float, hy: Float, hz: Float, tx: Float, ty: Float, tz: Float, roll: Float = 0f,
-    ): Short = native.dmArmatureAddBone.invokeExact(armPtr, parentOrNeg1, hx, hy, hz, tx, ty, tz, roll) as Short
-    fun armatureComputeEnvelopeWeights(armPtr: MemorySegment, meshId: Long): Boolean =
-        (native.dmArmatureComputeEnvelopeWeights.invokeExact(armPtr, scenePtr, meshId) as Int) != 0
-    fun armatureEvaluateAndSkin(armPtr: MemorySegment, meshId: Long, useDqs: Boolean = true): Boolean =
-        (native.dmArmatureEvaluateAndSkin.invokeExact(armPtr, scenePtr, meshId, if (useDqs) 1 else 0) as Int) != 0
+    ): Short = native.dmSkeletonAddBone.invokeExact(skelPtr, parentOrNeg1, hx, hy, hz, tx, ty, tz, roll) as Short
+    fun skeletonRecalculateRoll(skelPtr: MemorySegment, mode: Int, cx: Float = 0f, cy: Float = 0f, cz: Float = 0f): Int =
+        native.dmSkeletonRecalculateRoll.invokeExact(skelPtr, mode, cx, cy, cz) as Int
+    fun skeletonComputeEnvelopeWeights(skelPtr: MemorySegment, meshId: Long): Boolean =
+        (native.dmSkeletonComputeEnvelopeWeights.invokeExact(skelPtr, scenePtr, meshId) as Int) != 0
+    fun skeletonEvaluateAndSkin(skelPtr: MemorySegment, meshId: Long, useDqs: Boolean = true): Boolean =
+        (native.dmSkeletonEvaluateAndSkin.invokeExact(skelPtr, scenePtr, meshId, if (useDqs) 1 else 0) as Int) != 0
+    fun skeletonDeformBBones(skelPtr: MemorySegment, meshId: Long): Boolean =
+        (native.dmSkeletonDeformBBones.invokeExact(skelPtr, scenePtr, meshId) as Int) != 0
+
+    fun createMaterialGraph(): MemorySegment = native.dmMatGraphCreate.invokeExact() as MemorySegment
+    fun destroyMaterialGraph(graphPtr: MemorySegment) { native.dmMatGraphDestroy.invokeExact(graphPtr) }
 
     fun createMaterialStack(width: Int, height: Int): MemorySegment =
         native.dmMatStackCreate.invokeExact(width, height) as MemorySegment
     fun destroyMaterialStack(stackPtr: MemorySegment) { native.dmMatStackDestroy.invokeExact(stackPtr) }
+    fun addProceduralLayerFromGraph(stackPtr: MemorySegment, graphPtr: MemorySegment): Int =
+        native.dmMatStackAddProceduralLayerFromGraph.invokeExact(stackPtr, graphPtr) as Int
+    fun setMaterialLayerProjection(stackPtr: MemorySegment, layerId: Int, projMode: Int, tiling: Float = 1f, hardness: Float = 4f): Boolean =
+        (native.dmMatStackSetLayerProjection.invokeExact(stackPtr, layerId, projMode, tiling, hardness) as Int) != 0
+    fun undoMaterialStack(stackPtr: MemorySegment): Boolean =
+        (native.dmMatStackUndo.invokeExact(stackPtr) as Int) != 0
     fun bakeMaterialMeshMaps(stackPtr: MemorySegment, meshId: Long, aoRays: Int = 16, seamDilationPx: Int = 4): Boolean =
         (native.dmMatStackBakeMeshMaps.invokeExact(stackPtr, scenePtr, meshId, aoRays, seamDilationPx) as Int) != 0
     fun evaluateMaterialStack(stackPtr: MemorySegment): Boolean =
