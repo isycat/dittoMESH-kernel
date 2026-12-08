@@ -310,18 +310,48 @@ impl GeometryStore {
         self.aabb
     }
 
-    /// Full mesh area-weighted normal recomputation via Zig SIMD kernel.
+    /// Full mesh area-weighted normal recomputation via 16-core Zig SIMD kernel.
     pub fn recompute_normals_full(&mut self) {
         let n = self.vertex_count();
         self.nx.resize(n, 0.0);
         self.ny.resize(n, 0.0);
         self.nz.resize(n, 0.0);
+        if n == 0 || self.tri_indices.is_empty() {
+            self.nx.fill(0.0);
+            self.ny.fill(0.0);
+            self.nz.fill(0.0);
+            return;
+        }
+        if self.adjacency.vert_tris_valid && n >= 4096 {
+            let px_p = self.px.as_ptr() as usize;
+            let py_p = self.py.as_ptr() as usize;
+            let pz_p = self.pz.as_ptr() as usize;
+            let tri_p = self.tri_indices.as_ptr() as usize;
+            let off_p = self.adjacency.vert_tri_offsets.as_ptr() as usize;
+            let vt_p = self.adjacency.vert_tris.as_ptr() as usize;
+            let nx_p = self.nx.as_mut_ptr() as usize;
+            let ny_p = self.ny.as_mut_ptr() as usize;
+            let nz_p = self.nz.as_mut_ptr() as usize;
+            parallel_for(n, 4096, |s, e| unsafe {
+                dm_zig_recompute_normals_range_csr(
+                    px_p as *const f32,
+                    py_p as *const f32,
+                    pz_p as *const f32,
+                    tri_p as *const u32,
+                    off_p as *const u32,
+                    vt_p as *const u32,
+                    nx_p as *mut f32,
+                    ny_p as *mut f32,
+                    nz_p as *mut f32,
+                    s,
+                    e - s,
+                );
+            });
+            return;
+        }
         self.nx.fill(0.0);
         self.ny.fill(0.0);
         self.nz.fill(0.0);
-        if n == 0 || self.tri_indices.is_empty() {
-            return;
-        }
         unsafe {
             dm_zig_accum_tri_normals(
                 self.px.as_ptr(),
@@ -333,12 +363,28 @@ impl GeometryStore {
                 self.ny.as_mut_ptr(),
                 self.nz.as_mut_ptr(),
             );
-            dm_zig_normalize_normals_range(
-                self.nx.as_mut_ptr(),
-                self.ny.as_mut_ptr(),
-                self.nz.as_mut_ptr(),
-                n,
-            );
+        }
+        if n >= 16_384 {
+            let nx_p = self.nx.as_mut_ptr() as usize;
+            let ny_p = self.ny.as_mut_ptr() as usize;
+            let nz_p = self.nz.as_mut_ptr() as usize;
+            parallel_for(n, 8192, |s, e| unsafe {
+                dm_zig_normalize_normals_range(
+                    (nx_p as *mut f32).add(s),
+                    (ny_p as *mut f32).add(s),
+                    (nz_p as *mut f32).add(s),
+                    e - s,
+                );
+            });
+        } else {
+            unsafe {
+                dm_zig_normalize_normals_range(
+                    self.nx.as_mut_ptr(),
+                    self.ny.as_mut_ptr(),
+                    self.nz.as_mut_ptr(),
+                    n,
+                );
+            }
         }
     }
 

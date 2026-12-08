@@ -299,6 +299,36 @@ class DittoScene(private val native: DittoMeshNative) : AutoCloseable {
     fun selectMirror(meshId: Long, domain: Int, axis: Int = 0, extend: Boolean = true): Int =
         native.dmSelectMirror.invokeExact(scenePtr, meshId, domain, axis, if (extend) 1 else 0) as Int
 
+    // --- Blender 5.3 Menu Algorithms (Normals, Clean Up, Topology, Sculpt/UV Menus) ---
+    fun recomputeNormalsFull(meshId: Long): Boolean =
+        (native.dmNormalsRecomputeFull.invokeExact(scenePtr, meshId) as Int) != 0
+    fun computeWeightedNormals(meshId: Long, mode: Int = 2, weightPower: Float = 1f): Int =
+        native.dmNormalsWeighted.invokeExact(scenePtr, meshId, mode, weightPower) as Int
+    fun smoothNormals(meshId: Long, factor: Float = 0.5f, iterations: Int = 1): Int =
+        native.dmNormalsSmooth.invokeExact(scenePtr, meshId, factor, iterations) as Int
+    fun spherizeNormals(meshId: Long, cx: Float, cy: Float, cz: Float, factor: Float = 1f): Int =
+        native.dmNormalsSpherize.invokeExact(scenePtr, meshId, cx, cy, cz, factor) as Int
+    fun shadeAutoSmooth(meshId: Long, angleRad: Float = 0.5236f): Int =
+        native.dmShadeAutoSmooth.invokeExact(scenePtr, meshId, angleRad) as Int
+    fun makePlanarFaces(meshId: Long, factor: Float = 0.5f, iterations: Int = 4): Int =
+        native.dmCleanMakePlanarFaces.invokeExact(scenePtr, meshId, factor, iterations) as Int
+    fun snapToSymmetry(meshId: Long, axis: Int = 0, threshold: Float = 0.01f, factor: Float = 1f, posToNeg: Boolean = false): Int =
+        native.dmMeshSnapToSymmetry.invokeExact(scenePtr, meshId, axis, threshold, factor, if (posToNeg) 1 else 0) as Int
+    fun setOrigin(meshId: Long, mode: Int = 0): Boolean =
+        (native.dmMeshSetOrigin.invokeExact(scenePtr, meshId, mode) as Int) != 0
+    fun rotateEdge(meshId: Long, edgeId: Int, cw: Boolean = true): Boolean =
+        (native.dmEdgeRotate.invokeExact(scenePtr, meshId, edgeId, if (cw) 1 else 0) as Int) != 0
+    fun beautifyFill(meshId: Long, maxAngleRad: Float = 0.7854f, maxPasses: Int = 4): Int =
+        native.dmFaceBeautifyFill.invokeExact(scenePtr, meshId, maxAngleRad, maxPasses) as Int
+    fun selectSideOfActive(meshId: Long, domain: Int, activeIdx: Int, axis: Int = 0, positiveSide: Boolean = true, threshold: Float = 1e-4f): Int =
+        native.dmSelectSideOfActive.invokeExact(scenePtr, meshId, domain, activeIdx, axis, if (positiveSide) 1 else 0, threshold) as Int
+    fun maskSharpen(meshId: Long, contrast: Float = 1f): Int =
+        native.dmSculptMaskSharpen.invokeExact(scenePtr, meshId, contrast) as Int
+    fun faceSetFromMasked(meshId: Long, threshold: Float = 0.5f, newFaceSetId: Int = 1): Int =
+        native.dmSculptFaceSetFromMasked.invokeExact(scenePtr, meshId, threshold, newFaceSetId) as Int
+    fun uvRandomizeIslands(meshId: Long, offU: Float, offV: Float, maxRotRad: Float, scaleMin: Float, scaleMax: Float, seed: Int): Int =
+        native.dmUvRandomizeIslands.invokeExact(scenePtr, meshId, offU, offV, maxRotRad, scaleMin, scaleMax, seed) as Int
+
     override fun close() {
         native.dmSceneDestroy.invokeExact(scenePtr)
         scratchArena.close()

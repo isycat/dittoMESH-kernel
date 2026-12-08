@@ -3367,6 +3367,145 @@ pub unsafe extern "C" fn dm_mesh_get_selected_indices(
     indices.len() as u32
 }
 
+// ============================================================================
+// Complete Blender 5.3 Menu Algorithm Suite (C ABI for ditto3D)
+// ============================================================================
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_normals_recompute_full(scene: *mut DmScene, mesh_id: u64) -> i32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.geom.recompute_normals_full();
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_normals_recalculate_inside(scene: *mut DmScene, mesh_id: u64) -> EditResult {
+    if scene.is_null() { return EditResult::default(); }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return EditResult::default(); };
+    mesh.recalculate_normals_inside()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_normals_weighted(scene: *mut DmScene, mesh_id: u64, mode: u32, weight_power: f32) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.compute_weighted_normals(dittomesh_core::WeightedNormalMode::from_u32(mode), weight_power)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_normals_smooth(scene: *mut DmScene, mesh_id: u64, factor: f32, iterations: u32) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.smooth_normals(factor, iterations)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_normals_spherize(scene: *mut DmScene, mesh_id: u64, cx: f32, cy: f32, cz: f32, factor: f32) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.spherize_normals([cx, cy, cz], factor)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_shade_auto_smooth(scene: *mut DmScene, mesh_id: u64, angle_rad: f32) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.shade_auto_smooth(angle_rad)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_clean_delete_loose(scene: *mut DmScene, mesh_id: u64) -> EditResult {
+    if scene.is_null() { return EditResult::default(); }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return EditResult::default(); };
+    mesh.delete_loose()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_clean_make_planar_faces(scene: *mut DmScene, mesh_id: u64, factor: f32, iterations: u32) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.make_planar_faces(factor, iterations)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mesh_snap_to_symmetry(scene: *mut DmScene, mesh_id: u64, axis: u32, threshold: f32, factor: f32, pos_to_neg: u32) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.snap_to_symmetry(axis, threshold, factor, pos_to_neg != 0)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mesh_split_selection(scene: *mut DmScene, mesh_id: u64) -> EditResult {
+    if scene.is_null() { return EditResult::default(); }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return EditResult::default(); };
+    mesh.split_selection()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mesh_merge_at_center(scene: *mut DmScene, mesh_id: u64) -> EditResult {
+    if scene.is_null() { return EditResult::default(); }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return EditResult::default(); };
+    mesh.merge_selected_at_center()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mesh_set_origin(scene: *mut DmScene, mesh_id: u64, mode: u32) -> i32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.set_origin(dittomesh_core::OriginMode::from_u32(mode));
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_edge_rotate(scene: *mut DmScene, mesh_id: u64, edge_id: u32, cw: u32) -> i32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    if mesh.rotate_edge(edge_id, cw != 0) { 1 } else { 0 }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_face_beautify_fill(scene: *mut DmScene, mesh_id: u64, max_angle_rad: f32, max_passes: u32) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.beautify_fill(max_angle_rad, max_passes)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_edge_unsubdivide(scene: *mut DmScene, mesh_id: u64, iterations: u32) -> EditResult {
+    if scene.is_null() { return EditResult::default(); }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return EditResult::default(); };
+    mesh.unsubdivide(iterations)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_select_side_of_active(scene: *mut DmScene, mesh_id: u64, domain: u32, active_idx: u32, axis: u32, positive_side: u32, threshold: f32) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.select_side_of_active(dittomesh_core::SelectionDomain::from_u32(domain), active_idx, axis, positive_side != 0, threshold)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_sculpt_mask_sharpen(scene: *mut DmScene, mesh_id: u64, contrast: f32) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.mask_sharpen(contrast)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_sculpt_face_set_from_masked(scene: *mut DmScene, mesh_id: u64, threshold: f32, new_face_set_id: i32) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.face_set_from_masked(threshold, new_face_set_id)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_uv_randomize_islands(scene: *mut DmScene, mesh_id: u64, off_u: f32, off_v: f32, max_rot_rad: f32, scale_min: f32, scale_max: f32, seed: u32) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.uv_randomize_islands([off_u, off_v], max_rot_rad, [scale_min, scale_max], seed) as u32
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

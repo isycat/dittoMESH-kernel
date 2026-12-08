@@ -33,6 +33,13 @@ fn bench_sculpt_scale(label: &str, cols: u32, rows: u32) {
     mesh.clear_gpu_dirty_ranges();
     println!("  Initial full 48B Moonshine vertex pack: {full_sync_ms:.2} ms");
 
+    // 0. Full Smooth Normal Calculation (16-core Zig AVX2 CSR)
+    let t_nrm = Instant::now();
+    mesh.geom.recompute_normals_full();
+    let nrm_ms = t_nrm.elapsed().as_secs_f64() * 1e3;
+    black_box(mesh.geom.ny[0]);
+    println!("  Calculate Smooth Normals (16-core Zig CSR, {vc} verts / {tc} tris): {nrm_ms:.3} ms ({:.1} M-tris/sec)", (tc as f64 / 1e6) / (nrm_ms / 1e3));
+
     // 1. Exact AVX2 BVH8 + TriPacket8 build & Raycast benchmark (1000 rays)
     let t_rbvh = Instant::now();
     mesh.ensure_ray_bvh();
@@ -471,6 +478,39 @@ fn bench_uv_paint_and_weights() {
     let cl = hi_sph.closest_point_to_line(dittomesh_core::InfiniteLine::new([2.5, 0.0, 0.0], [0.0, 1.0, 0.0])).unwrap();
     let cl_ms = t_cl.elapsed().as_secs_f64() * 1e3;
     println!("  Closest-Point-to-Line (16-core exact vs 20.5K tris, d={:.4}): {cl_ms:.3} ms", cl.distance);
+
+    println!("\n=== Calculate Normals & Blender 5.3 Menu Algorithms (100K Mesh) ===");
+    let mut nrm_mesh = primitives::make_sculpt_grid(10.0, 10.0, 316, 316); // 100K verts, 200K tris
+    let t_ncold = Instant::now();
+    nrm_mesh.geom.recompute_normals_full();
+    let ncold_ms = t_ncold.elapsed().as_secs_f64() * 1e3;
+    println!("  Calculate Smooth Normals (cold scatter Zig SIMD, 100K verts / 200K tris): {ncold_ms:.3} ms");
+
+    let t_wnrm = Instant::now();
+    nrm_mesh.compute_weighted_normals(dittomesh_core::WeightedNormalMode::AreaAndAngle, 1.0);
+    let wnrm_ms = t_wnrm.elapsed().as_secs_f64() * 1e3;
+    println!("  Calculate Weighted Normals (Area*Angle, 100K verts / 200K tris): {wnrm_ms:.3} ms");
+
+    let mut recalc_sph = primitives::make_icosphere(1.0, 5); // 20.5K tris watertight
+    let t_recalc = Instant::now();
+    recalc_sph.recalculate_normals_outside();
+    let recalc_ms = t_recalc.elapsed().as_secs_f64() * 1e3;
+    println!("  Recalculate Normals Outside (Shift+N, 20.5K tris): {recalc_ms:.3} ms");
+
+    let t_plan = Instant::now();
+    sel_mesh.make_planar_faces(0.5, 2);
+    let plan_ms = t_plan.elapsed().as_secs_f64() * 1e3;
+    println!("  Clean Up: Make Planar Faces (100K quads, 2 iters): {plan_ms:.3} ms");
+
+    let t_sym = Instant::now();
+    let sym_cnt = nrm_mesh.snap_to_symmetry(0, 0.02, 1.0, false);
+    let sym_ms = t_sym.elapsed().as_secs_f64() * 1e3;
+    println!("  Snap to Symmetry (100K verts -> {sym_cnt} snapped): {sym_ms:.3} ms");
+
+    let t_beau = Instant::now();
+    let bflips = hi_sph.beautify_fill(45.0f32.to_radians(), 2);
+    let beau_ms = t_beau.elapsed().as_secs_f64() * 1e3;
+    println!("  Face -> Beautify Fill (Delaunay edge flip, 20.5K tris, {bflips} flips): {beau_ms:.3} ms");
 }
 
 fn main() {

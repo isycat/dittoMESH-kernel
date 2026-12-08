@@ -16,11 +16,11 @@ cargo run --release -p dittomesh-bench
 | Weight Quantize (100K mesh, 4 steps) | 15.38 ms | **0.14–0.17 ms** | **90.5–109.9× faster** |
 | Weight Levels (100K mesh) | 11.85 ms | **0.13–0.14 ms** | **84.6–91.2× faster** |
 | Weight Normalize All (100K mesh) | 7.30 ms | **0.08–0.11 ms** | **66.4–91.3× faster** |
-| SLIM Minimum-Stretch Unwrap (20,480 tris, 10 iters, Global SSOR-PCG) | 855.55 ms | **97.00 ms** | **8.8× faster** |
+| SLIM Minimum-Stretch Unwrap (20,480 tris, 10 iters, Global SSOR-PCG) | 855.55 ms | **85.28 ms** | **10.0× faster** |
 | Skeleton LBS Skinning (100K verts) | 6.553 ms/frame | **0.141–0.174 ms/frame** | **37.7–46.5× faster** |
 | 4M-vert Grid Generation | 2,625.32 ms | **69.87–74.58 ms** | **35.2–37.6× faster** |
 | 1M-vert Grid Generation | 621.35 ms | **15.92–18.52 ms** | **33.6–39.0× faster** |
-| SLIM Minimum-Stretch Unwrap (5,120 tris, 10 iters, Global SSOR-PCG) | 131.15 ms | **19.01 ms** | **6.9× faster** |
+| SLIM Minimum-Stretch Unwrap (5,120 tris, 10 iters, Global SSOR-PCG) | 131.15 ms | **18.29 ms** | **7.2× faster** |
 | Weight Smooth (100K mesh, 3 iters) | 19.75 ms | **0.54–0.57 ms** | **34.6–36.6× faster** |
 | 100K-vert Grid Generation | 49.97 ms | **1.83–2.06 ms** | **24.3–27.3× faster** |
 | QEM Decimate (20,480 → 5,120 tris, 75%) | 53.19 ms | **2.40–3.05 ms** | **17.4–22.2× faster** |
@@ -61,12 +61,27 @@ Measured on a **100K-Quad Grid** (`100,489 verts / 100K faces / 200K edges`) and
 | **Infinite-Line All-Hits Intersect (`-∞..+∞`)** | 1,000 lines vs 20.5K tris (2,000 hits) | **0.921 ms (0.92 µs/line)** |
 | **Watertight Ear-Clipped Planar Split** | 20.5K tris → 10,494 + 10,494 tris | **2.148 ms** |
 
+## Calculate Normals & Blender 5.3 Menu Algorithms Breakdown
+
+| Operation | Mesh Scale | `dittomesh` (Release) | Throughput |
+| --- | --- | ---: | ---: |
+| **Calculate Smooth Normals (16-core Zig CSR)** | 100K verts / 200K tris | **0.339 ms** | **589.5 M-tris/sec** |
+| **Calculate Smooth Normals (16-core Zig CSR)** | 1M verts / 2M tris | **3.642 ms** | **549.1 M-tris/sec** |
+| **Calculate Smooth Normals (16-core Zig CSR)** | 4M verts / 8M tris | **13.556 ms** | **590.1 M-tris/sec** |
+| **Calculate Smooth Normals (cold scatter Zig SIMD)** | 100K verts / 200K tris | **0.813 ms** | **245.6 M-tris/sec** |
+| **Calculate Weighted Normals (`Area × Angle`)** | 100K verts / 200K tris | **6.316 ms** | — |
+| **Recalculate Normals Outside (`Shift+N`)** | 20.5K tris watertight | **12.186 ms** | — |
+| **Clean Up: Make Planar Faces (2 iters)** | 100K quads | **10.532 ms** | — |
+| **Face → Beautify Fill (Delaunay edge flip)** | 20.5K tris | **10.725 ms** | — |
+| **Mesh → Snap to Symmetry** | 100K verts | **39.647 ms** | — |
+
 ## Sculpting, Dirty-Range Streaming & Skinning Breakdown
 
 | Metric | 100K Verts / 200K Tris | 1M Verts / 2M Tris | 4M Verts / 8M Tris |
 | --- | ---: | ---: | ---: |
 | Morton PBVH build + `vert_tris` CSR | 5.22 ms | 36.52–39.34 ms | 154.09–158.99 ms |
-| Quantized AVX2 BVH8 + `TriPacket8` build | 2.13–2.14 ms | **13.73–14.81 ms** | **54.78–59.71 ms** |
+| Quantized AVX2 BVH8 build (`TriPacket8`) | 2.13–3.49 ms | **13.73–17.42 ms** | **54.78–69.32 ms** |
+| **Calculate Smooth Normals (16-core Zig CSR)** | **0.339 ms** | **3.642 ms** | **13.556 ms** |
 | Quantized AVX2 BVH8 Raycast (1,000/1,000 watertight hits) | **0.153–0.212 µs/ray** | **0.510–0.608 µs/ray** | **0.694–0.781 µs/ray** |
 | Sculpt Draw dab (radius 0.6 + exact normals) | **155–162 µs** (6,171–6,442/s) | **327–342 µs** (2,923–3,055/s) | **542–612 µs** (1,634–1,847/s) |
 | Dirty-range 48B `moonshine` GPU pack | **45.1–47.0 µs** | **422–644 µs** | **698–953 µs** |

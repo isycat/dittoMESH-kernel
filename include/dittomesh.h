@@ -658,6 +658,27 @@ uint32_t dm_select_similar(DmScene* scene, DmMeshId mesh_id, uint32_t domain, ui
 uint32_t dm_select_by_trait(DmScene* scene, DmMeshId mesh_id, uint32_t kind, float param);
 uint32_t dm_mesh_get_selected_indices(const DmScene* scene, DmMeshId mesh_id, uint32_t domain, uint32_t* out_indices, uint32_t max_count);
 
+/* --- Complete Blender 5.3 Menu Algorithm Suite (Normals, Clean Up, Shading, Topology, Sculpt/UV Menus) --- */
+int32_t dm_normals_recompute_full(DmScene* scene, DmMeshId mesh_id);
+DmEditResult dm_normals_recalculate_inside(DmScene* scene, DmMeshId mesh_id);
+uint32_t dm_normals_weighted(DmScene* scene, DmMeshId mesh_id, uint32_t mode, float weight_power);
+uint32_t dm_normals_smooth(DmScene* scene, DmMeshId mesh_id, float factor, uint32_t iterations);
+uint32_t dm_normals_spherize(DmScene* scene, DmMeshId mesh_id, float cx, float cy, float cz, float factor);
+uint32_t dm_shade_auto_smooth(DmScene* scene, DmMeshId mesh_id, float angle_rad);
+DmEditResult dm_clean_delete_loose(DmScene* scene, DmMeshId mesh_id);
+uint32_t dm_clean_make_planar_faces(DmScene* scene, DmMeshId mesh_id, float factor, uint32_t iterations);
+uint32_t dm_mesh_snap_to_symmetry(DmScene* scene, DmMeshId mesh_id, uint32_t axis, float threshold, float factor, uint32_t pos_to_neg);
+DmEditResult dm_mesh_split_selection(DmScene* scene, DmMeshId mesh_id);
+DmEditResult dm_mesh_merge_at_center(DmScene* scene, DmMeshId mesh_id);
+int32_t dm_mesh_set_origin(DmScene* scene, DmMeshId mesh_id, uint32_t mode);
+int32_t dm_edge_rotate(DmScene* scene, DmMeshId mesh_id, uint32_t edge_id, uint32_t cw);
+uint32_t dm_face_beautify_fill(DmScene* scene, DmMeshId mesh_id, float max_angle_rad, uint32_t max_passes);
+DmEditResult dm_edge_unsubdivide(DmScene* scene, DmMeshId mesh_id, uint32_t iterations);
+uint32_t dm_select_side_of_active(DmScene* scene, DmMeshId mesh_id, uint32_t domain, uint32_t active_idx, uint32_t axis, uint32_t positive_side, float threshold);
+uint32_t dm_sculpt_mask_sharpen(DmScene* scene, DmMeshId mesh_id, float contrast);
+uint32_t dm_sculpt_face_set_from_masked(DmScene* scene, DmMeshId mesh_id, float threshold, int32_t new_face_set_id);
+uint32_t dm_uv_randomize_islands(DmScene* scene, DmMeshId mesh_id, float off_u, float off_v, float max_rot_rad, float scale_min, float scale_max, uint32_t seed);
+
 /* --- CAD Provenance Bridge (dittoCAD) --- */
 DmMeshId dm_cad_ingest_tessellation(
     DmScene* scene,

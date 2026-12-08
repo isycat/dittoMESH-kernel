@@ -523,6 +523,64 @@ class DittoMeshNative(libraryPath: Path) : AutoCloseable {
         FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT),
     )
 
+    // --- Complete Blender 5.3 Menu Algorithm Suite ---
+    val dmNormalsRecomputeFull: MethodHandle = downcall(
+        "dm_normals_recompute_full",
+        FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG),
+    )
+    val dmNormalsWeighted: MethodHandle = downcall(
+        "dm_normals_weighted",
+        FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT, ValueLayout.JAVA_FLOAT),
+    )
+    val dmNormalsSmooth: MethodHandle = downcall(
+        "dm_normals_smooth",
+        FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_INT),
+    )
+    val dmNormalsSpherize: MethodHandle = downcall(
+        "dm_normals_spherize",
+        FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT),
+    )
+    val dmShadeAutoSmooth: MethodHandle = downcall(
+        "dm_shade_auto_smooth",
+        FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.JAVA_FLOAT),
+    )
+    val dmCleanMakePlanarFaces: MethodHandle = downcall(
+        "dm_clean_make_planar_faces",
+        FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_INT),
+    )
+    val dmMeshSnapToSymmetry: MethodHandle = downcall(
+        "dm_mesh_snap_to_symmetry",
+        FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_INT),
+    )
+    val dmMeshSetOrigin: MethodHandle = downcall(
+        "dm_mesh_set_origin",
+        FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT),
+    )
+    val dmEdgeRotate: MethodHandle = downcall(
+        "dm_edge_rotate",
+        FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT),
+    )
+    val dmFaceBeautifyFill: MethodHandle = downcall(
+        "dm_face_beautify_fill",
+        FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_INT),
+    )
+    val dmSelectSideOfActive: MethodHandle = downcall(
+        "dm_select_side_of_active",
+        FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_FLOAT),
+    )
+    val dmSculptMaskSharpen: MethodHandle = downcall(
+        "dm_sculpt_mask_sharpen",
+        FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.JAVA_FLOAT),
+    )
+    val dmSculptFaceSetFromMasked: MethodHandle = downcall(
+        "dm_sculpt_face_set_from_masked",
+        FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_INT),
+    )
+    val dmUvRandomizeIslands: MethodHandle = downcall(
+        "dm_uv_randomize_islands",
+        FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_INT),
+    )
+
     override fun close() {
         arena.close()
     }
