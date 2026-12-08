@@ -513,6 +513,107 @@ fn bench_uv_paint_and_weights() {
     println!("  Face -> Beautify Fill (Delaunay edge flip, 20.5K tris, {bflips} flips): {beau_ms:.3} ms");
 }
 
+fn bench_codecs_animation_geonodes_and_physics() {
+    use dittomesh_core::{
+        ClothParams, ClothSim, Collider, ColorDepth, FCurve, GeoNodeGraph, GeoNodeOp,
+        NlaBlendMode, NlaStack, NlaStrip, PbrTextureSet, RigidBody, RigidBodyWorld, Skeleton,
+        Tex2D, image_io, io_scene,
+    };
+    println!("\n=== Image/EXR Codecs, glTF/USD/FBX, F-Curve/NLA, GeoNodes & Physics ===");
+
+    // 1. 1K (1024x1024) PNG 16-bit & OpenEXR f16/f32 Multi-Channel PBR Codecs
+    let tex1k = Tex2D::new(1024, 1024, [0.4, 0.7, 1.5, 1.0]);
+    let t0 = Instant::now();
+    let png16 = image_io::encode_png(&tex1k, true, false);
+    let png_enc_ms = t0.elapsed().as_secs_f64() * 1e3;
+    let t1 = Instant::now();
+    let dec_png = image_io::decode_png(&png16, false).unwrap();
+    let png_dec_ms = t1.elapsed().as_secs_f64() * 1e3;
+    println!("  1K 16-bit PNG encode / decode ({}x{}, {:.2} MB): {png_enc_ms:.2} ms / {png_dec_ms:.2} ms", dec_png.width, dec_png.height, png16.len() as f64 / 1e6);
+
+    let mut pbr512 = PbrTextureSet::new(512, 512);
+    pbr512.custom.insert("subsurface".into(), Tex2D::new(512, 512, [2.0, 0.3, 0.1, 1.0]));
+    let t2 = Instant::now();
+    let exr = image_io::encode_exr_pbr_set(&pbr512, ColorDepth::F16Half);
+    let exr_enc_ms = t2.elapsed().as_secs_f64() * 1e3;
+    let t3 = Instant::now();
+    let (_, _, chs) = image_io::decode_exr_channels(&exr).unwrap();
+    let exr_dec_ms = t3.elapsed().as_secs_f64() * 1e3;
+    println!("  512x512 Multi-Channel OpenEXR f16 ({} channels, {:.2} MB): {exr_enc_ms:.2} ms / {exr_dec_ms:.2} ms", chs.len(), exr.len() as f64 / 1e6);
+
+    // 2. glTF 2.0 GLB full Mesh + Skeleton export + import (20.5K tris)
+    let mut sph = primitives::make_icosphere(1.0, 5);
+    let mut skel = Skeleton::new("BenchRig");
+    let r = skel.add_bone("Root", None, [0.0, -1.0, 0.0], [0.0, 0.0, 0.0], 0.0);
+    let _t = skel.add_bone("Top", Some(r), [0.0, 0.0, 0.0], [0.0, 1.0, 0.0], 0.0);
+    skel.compute_envelope_weights(&sph.geom, &mut sph.attrs);
+    let t4 = Instant::now();
+    let glb = io_scene::export_glb_scene(&sph, Some(&skel), &[]);
+    let glb_exp_ms = t4.elapsed().as_secs_f64() * 1e3;
+    let t5 = Instant::now();
+    let asset = io_scene::import_glb_scene(&glb).unwrap();
+    let glb_imp_ms = t5.elapsed().as_secs_f64() * 1e3;
+    println!("  glTF 2.0 .glb Export / Import (20.5K tris + Skeleton, {:.2} MB): {glb_exp_ms:.2} ms / {glb_imp_ms:.2} ms (verts={})", glb.len() as f64 / 1e6, asset.mesh.geom.vertex_count());
+
+    // 3. Bezier F-Curve + Multi-Track NLA Evaluation (10,000 samples)
+    let mut nla = NlaStack::new();
+    let tr = nla.add_track("Main");
+    let mut fc = FCurve::new("ch", 0);
+    fc.add_bezier(0.0, 0.0);
+    fc.add_bezier(30.0, 1.0);
+    fc.add_bezier(60.0, 0.2);
+    let mut strip = NlaStrip::new("S", 0.0, 60.0);
+    strip.blend_mode = NlaBlendMode::Replace;
+    strip.fcurves.push(fc);
+    nla.tracks[tr].strips.push(strip);
+    let t6 = Instant::now();
+    let mut acc = 0.0f32;
+    for i in 0..10_000 {
+        let m = nla.evaluate_fcurves((i % 600) as f32 * 0.1);
+        acc += m.get("ch").copied().unwrap_or(0.0);
+    }
+    let nla_ms = t6.elapsed().as_secs_f64() * 1e3;
+    println!("  Bezier F-Curve + NLA (10,000 evals, sum={acc:.1}): {nla_ms:.2} ms ({:.2} us/eval)", nla_ms * 1000.0 / 10_000.0);
+
+    // 4. Geometry Nodes DAG: 20.5K-tri Displaced Sphere -> 1,000 Poisson Points -> 1,000 Realized Cubes!
+    let mut gg = GeoNodeGraph::new();
+    let base = gg.add_node(GeoNodeOp::PrimitiveIcosphere { radius: 4.0, subdivisions: 4 });
+    let noisy = gg.add_node(GeoNodeOp::SetPositionNoise { input: base, scale: 0.8, amplitude: 0.2, octaves: 3, seed: 7, along_normal: true });
+    let pts = gg.add_node(GeoNodeOp::DistributePointsOnFaces { input: noisy, count: 1000, min_distance: 0.25, seed: 42 });
+    let cube = gg.add_node(GeoNodeOp::PrimitiveCube { size: 0.12 });
+    let inst = gg.add_node(GeoNodeOp::InstanceOnPoints { points: pts, instance: cube, align_to_normal: true, scale_min: 0.7, scale_max: 1.3, random_yaw: true, seed: 9 });
+    gg.set_output(inst);
+    let t7 = Instant::now();
+    let out_geo = gg.evaluate_output().unwrap();
+    let geo_ms = t7.elapsed().as_secs_f64() * 1e3;
+    println!("  Geometry Nodes (Poisson scatter + realize {} tris): {geo_ms:.2} ms", out_geo.geom.tri_count());
+
+    // 5. XPBD Cloth (40x40 = 1,681 verts, 4 substeps) & RigidBodyWorld (64 bodies, 4 substeps)
+    let mut cloth_m = primitives::make_grid(2.0, 2.0, 40, 40);
+    for y in &mut cloth_m.geom.py { *y += 1.2; }
+    let mut cloth = ClothSim::from_mesh(&cloth_m, ClothParams::default());
+    let col = [Collider::Sphere { center: [0.0, 0.0, 0.0], radius: 0.65, friction: 0.4 }];
+    let t8 = Instant::now();
+    for _ in 0..10 {
+        cloth.step(&mut cloth_m, &col, 1.0 / 60.0, 4);
+    }
+    let cloth_frame_ms = t8.elapsed().as_secs_f64() * 1e3 / 10.0;
+    println!("  XPBD Cloth (40x40 = 1,681 verts, 4 substeps + sphere collider): {cloth_frame_ms:.3} ms / frame");
+
+    let mut rw = RigidBodyWorld::new();
+    for i in 0..64 {
+        let x = (i % 8) as f32 * 1.1 - 3.85;
+        let z = (i / 8) as f32 * 1.1 - 3.85;
+        rw.add_body(RigidBody::new_sphere([x, 1.5 + (i % 4) as f32 * 0.6, z], 0.4, 1.0, 0.5, 0.4));
+    }
+    let t9 = Instant::now();
+    for _ in 0..60 {
+        rw.step(1.0 / 60.0, 4);
+    }
+    let rigid_frame_ms = t9.elapsed().as_secs_f64() * 1e3 / 60.0;
+    println!("  RigidBodyWorld (64 dynamic spheres, 4 substeps): {rigid_frame_ms:.3} ms / frame");
+}
+
 fn main() {
     println!(
         "dittomesh Benchmark Suite (Rust + Zig AVX2/SIMD, ABI v{}, threads={})",
@@ -524,4 +625,5 @@ fn main() {
     bench_sculpt_scale("4M-Vertex Sculpt Mesh", 2000, 2000);
     bench_subdivision_and_skinning();
     bench_uv_paint_and_weights();
+    bench_codecs_animation_geonodes_and_physics();
 }

@@ -581,6 +581,41 @@ class DittoMeshNative(libraryPath: Path) : AutoCloseable {
         FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_INT),
     )
 
+    // --- Scene Interchange (GLB / USD / FBX), OpenEXR/PNG, NLA, Geometry Nodes, XPBD Cloth & Rigid Physics ---
+    val dmBytesFree: MethodHandle = downcall(
+        "dm_bytes_free",
+        FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_LONG),
+    )
+    val dmIoExportGlbScene: MethodHandle = downcall(
+        "dm_io_export_glb_scene",
+        FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.ADDRESS),
+    )
+    val dmIoImportGlbScene: MethodHandle = downcall(
+        "dm_io_import_glb_scene",
+        FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.ADDRESS),
+    )
+    val dmGeoGraphCreate: MethodHandle = downcall("dm_geo_graph_create", FunctionDescriptor.of(ValueLayout.ADDRESS))
+    val dmGeoGraphDestroy: MethodHandle = downcall("dm_geo_graph_destroy", FunctionDescriptor.ofVoid(ValueLayout.ADDRESS))
+    val dmGeoGraphAddCube: MethodHandle = downcall("dm_geo_graph_add_cube", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_FLOAT))
+    val dmGeoGraphAddIcosphere: MethodHandle = downcall("dm_geo_graph_add_icosphere", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_INT))
+    val dmGeoGraphAddDistributePoints: MethodHandle = downcall("dm_geo_graph_add_distribute_points", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_INT))
+    val dmGeoGraphAddInstanceOnPoints: MethodHandle = downcall("dm_geo_graph_add_instance_on_points", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT))
+    val dmGeoGraphSetOutput: MethodHandle = downcall("dm_geo_graph_set_output", FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_INT))
+    val dmGeoGraphEvaluateIntoScene: MethodHandle = downcall("dm_geo_graph_evaluate_into_scene", FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.ADDRESS))
+    val dmNlaCreate: MethodHandle = downcall("dm_nla_create", FunctionDescriptor.of(ValueLayout.ADDRESS))
+    val dmNlaDestroy: MethodHandle = downcall("dm_nla_destroy", FunctionDescriptor.ofVoid(ValueLayout.ADDRESS))
+    val dmNlaAddTrack: MethodHandle = downcall("dm_nla_add_track", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS))
+    val dmNlaAddFCurveStrip: MethodHandle = downcall("dm_nla_add_fcurve_strip", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_INT, ValueLayout.JAVA_FLOAT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT))
+    val dmNlaEvaluateScalar: MethodHandle = downcall("dm_nla_evaluate_scalar", FunctionDescriptor.of(ValueLayout.JAVA_FLOAT, ValueLayout.ADDRESS, ValueLayout.JAVA_FLOAT, ValueLayout.ADDRESS))
+    val dmClothCreate: MethodHandle = downcall("dm_cloth_create", FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT))
+    val dmClothDestroy: MethodHandle = downcall("dm_cloth_destroy", FunctionDescriptor.ofVoid(ValueLayout.ADDRESS))
+    val dmClothStep: MethodHandle = downcall("dm_cloth_step", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_INT, ValueLayout.JAVA_FLOAT))
+    val dmRigidWorldCreate: MethodHandle = downcall("dm_rigid_world_create", FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_INT, ValueLayout.JAVA_FLOAT))
+    val dmRigidWorldDestroy: MethodHandle = downcall("dm_rigid_world_destroy", FunctionDescriptor.ofVoid(ValueLayout.ADDRESS))
+    val dmRigidWorldAddSphere: MethodHandle = downcall("dm_rigid_world_add_sphere", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT))
+    val dmRigidWorldStep: MethodHandle = downcall("dm_rigid_world_step", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_INT))
+    val dmRigidWorldGetPose: MethodHandle = downcall("dm_rigid_world_get_pose", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS))
+
     override fun close() {
         arena.close()
     }

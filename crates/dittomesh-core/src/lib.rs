@@ -1,5 +1,6 @@
 //! `dittomesh-core`: Ultra-fast, zero-GC mesh editing & sculpting kernel (Rust + Zig SIMD).
 
+pub mod animation;
 pub mod attr;
 pub mod bitset;
 pub mod boolean;
@@ -11,8 +12,11 @@ pub mod edit_advanced;
 pub mod edit_b5;
 pub mod edit_b5_ext;
 pub mod edit_ops;
+pub mod geo_nodes;
 pub mod geometry;
+pub mod image_io;
 pub mod io;
+pub mod io_scene;
 pub mod material_graph;
 pub mod material_layers;
 pub mod menu_ops;
@@ -20,6 +24,7 @@ pub mod modifiers;
 pub mod multires;
 pub mod paint;
 pub mod pbvh;
+pub mod physics;
 pub mod pool;
 pub mod primitives;
 pub mod ray_bvh;
@@ -42,6 +47,10 @@ pub mod uv_ext;
 pub mod weight_paint;
 pub mod zig_ffi;
 
+pub use animation::{
+    CycleMode, FCurve, FCurveInterp, FCurveKey, FModifier, HandleType, NlaBlendMode,
+    NlaExtrapolation, NlaStack, NlaStrip, NlaTrack,
+};
 pub use attr::{AttrColumn, AttrDomain, AttrType, AttributeStore, semantic};
 pub use bitset::BitSet;
 pub use boolean::{BooleanOp, InfiniteLine, LineClosestResult, LineHit};
@@ -50,7 +59,9 @@ pub use dirty::{DirtyFlags, DirtyRange, DirtyTracker};
 pub use edit::EditResult;
 pub use edit_b5::{MiterMode, TriangulateMethod};
 pub use edit_b5_ext::CustomNormalOp;
+pub use geo_nodes::{GeoNodeGraph, GeoNodeId, GeoNodeOp, GeoValue, PointCloud};
 pub use geometry::{Aabb, GeometryStore, VertexAdjacency};
+pub use io_scene::SceneAsset;
 pub use material_graph::{
     ColorDepth, ColorSpace, GraphGradientKind, GraphMathOp, GraphNodeOp, LayerBlendMode,
     MaterialGraph, MeshMapKind, NodeId, PbrTextureSet, PixelOp, ShapeKind, SlopeBlurMode, Tex2D,
@@ -67,6 +78,7 @@ pub use modifiers::{Modifier, ModifierEntry, ModifierStack, SimpleDeformMode};
 pub use multires::{MultiresLevel, MultiresStack};
 pub use paint::{GradientKind, PaintBlendMode, PaintBrushKind, PaintBrushParams, TextureTile, UdimTextureSet};
 pub use pbvh::{Pbvh, RayHit};
+pub use physics::{ClothParams, ClothSim, Collider, RigidBody, RigidBodyWorld, RigidShape};
 pub use ray_bvh::RayBvh;
 pub use rigging::{
     BendyBoneParams, Bone, BoneCollection, BoneConstraint, BoneKeyframe, BoneTransform,
@@ -2014,5 +2026,586 @@ mod tests {
         assert!(sm.face_set_extract(7).is_some());
         assert_eq!(sm.uv_rip_corners(&[0, 1, 2], [0.1, 0.1]), 3);
         assert!(sm.uv_randomize_islands([0.1, 0.1], 0.5, [0.8, 1.2], 42) >= 1);
+    }
+
+    #[test]
+    fn image_io_roundtrip_png_exr_hdr_tga() {
+        // 1. 8-bit & 16-bit PNG roundtrip with gradients + alpha
+        let mut tex = Tex2D::new(37, 29, [0.0, 0.0, 0.0, 1.0]);
+        for y in 0..29 {
+            for x in 0..37 {
+                let u = x as f32 / 36.0;
+                let v = y as f32 / 28.0;
+                tex.data[(y * 37 + x) as usize] = [u, v, 0.5 * (u + v), 0.25 + 0.75 * u];
+            }
+        }
+        let png8 = image_io::encode_png(&tex, false, false);
+        let dec8 = image_io::decode_png(&png8, false).expect("decode 8-bit PNG");
+        assert_eq!((dec8.width, dec8.height), (37, 29));
+        for (a, b) in tex.data.iter().zip(dec8.data.iter()) {
+            for k in 0..4 {
+                assert!((a[k] - b[k]).abs() < 0.015, "8b PNG mismatch: {} vs {}", a[k], b[k]);
+            }
+        }
+
+        let png16 = image_io::encode_png(&tex, true, false);
+        let dec16 = image_io::decode_png(&png16, false).expect("decode 16-bit PNG");
+        assert_eq!((dec16.width, dec16.height), (37, 29));
+        for (a, b) in tex.data.iter().zip(dec16.data.iter()) {
+            for k in 0..4 {
+                assert!((a[k] - b[k]).abs() < 1e-4, "16b PNG precision mismatch: {} vs {}", a[k], b[k]);
+            }
+        }
+
+        // Also test decoding an existing real compressed PNG if present in demo-out!
+        if let Ok(real_png) = std::fs::read("demo-out/showcase_quad.png") {
+            let dec_real = image_io::decode_png(&real_png, true).expect("decode real showcase_quad.png");
+            assert!(dec_real.width >= 256 && dec_real.height >= 256);
+        }
+
+        // 2. OpenEXR 16-bit Half & 32-bit Float HDR with unclamped >1.0 and <0.0 values + Custom Channels!
+        let mut hdr_tex = Tex2D::new(16, 12, [0.0; 4]);
+        for y in 0..12 {
+            for x in 0..16 {
+                hdr_tex.data[(y * 16 + x) as usize] = [-0.75 + x as f32 * 0.35, 4.25 - y as f32 * 0.2, 0.001, 1.0];
+            }
+        }
+        let exr32 = image_io::encode_exr_tex2d(&hdr_tex, false);
+        let dec_exr32 = image_io::decode_exr_tex2d(&exr32).expect("decode f32 EXR");
+        for (a, b) in hdr_tex.data.iter().zip(dec_exr32.data.iter()) {
+            for k in 0..4 {
+                assert!((a[k] - b[k]).abs() < 1e-6, "EXR f32 mismatch: {} vs {}", a[k], b[k]);
+            }
+        }
+        let exr16 = image_io::encode_exr_tex2d(&hdr_tex, true);
+        let dec_exr16 = image_io::decode_exr_tex2d(&exr16).expect("decode f16 EXR");
+        for (a, b) in hdr_tex.data.iter().zip(dec_exr16.data.iter()) {
+            for k in 0..4 {
+                assert!((a[k] - b[k]).abs() < 0.01, "EXR f16 mismatch: {} vs {}", a[k], b[k]);
+            }
+        }
+        let mut pbr = PbrTextureSet::new(8, 8);
+        pbr.custom.insert("subsurface".into(), Tex2D::new(8, 8, [3.5, -0.25, 0.8, 1.0]));
+        let exr_pbr = image_io::encode_exr_pbr_set(&pbr, ColorDepth::F32Float);
+        let (ew, eh, chs) = image_io::decode_exr_channels(&exr_pbr).expect("decode multi-channel PBR EXR");
+        assert_eq!((ew, eh), (8, 8));
+        assert!((chs["subsurface.R"][0] - 3.5).abs() < 1e-6);
+        assert!((chs["subsurface.G"][0] - (-0.25)).abs() < 1e-6);
+        assert!(chs.contains_key("roughness.Y") && chs.contains_key("metallic.Y"));
+
+        // 3. Radiance HDR (.hdr) RGBE roundtrip preserving HDR values > 1.0
+        let mut rgbe_tex = Tex2D::new(12, 8, [0.0; 4]);
+        for y in 0..8 {
+            for x in 0..12 {
+                rgbe_tex.data[(y * 12 + x) as usize] = [0.05 + x as f32, 0.25 + y as f32 * 0.5, 12.5, 1.0];
+            }
+        }
+        let hdr_bytes = image_io::encode_hdr_rgbe(&rgbe_tex);
+        let dec_hdr = image_io::decode_hdr_rgbe(&hdr_bytes).expect("decode Radiance HDR");
+        assert_eq!((dec_hdr.width, dec_hdr.height), (12, 8));
+        for (a, b) in rgbe_tex.data.iter().zip(dec_hdr.data.iter()) {
+            let max_c = a[0].max(a[1]).max(a[2]);
+            let rgbe_half_lsb = 2.0f32.powi(max_c.log2().floor() as i32 + 1) / 256.0;
+            for k in 0..3 {
+                assert!((a[k] - b[k]).abs() <= rgbe_half_lsb + 1e-4, "HDR mismatch: {} vs {} (lsb={rgbe_half_lsb})", a[k], b[k]);
+            }
+        }
+
+        // 4. TGA 32-bit roundtrip
+        let tga_bytes = image_io::encode_tga(&tex, false);
+        let dec_tga = image_io::decode_tga(&tga_bytes, false).expect("decode TGA");
+        assert_eq!((dec_tga.width, dec_tga.height), (37, 29));
+        for (a, b) in tex.data.iter().zip(dec_tga.data.iter()) {
+            for k in 0..4 {
+                assert!((a[k] - b[k]).abs() < 0.015, "TGA mismatch: {} vs {}", a[k], b[k]);
+            }
+        }
+    }
+
+    #[test]
+    fn io_scene_glb_usd_fbx_full_roundtrips() {
+        // Build a skinned, UV-mapped, vertex-colored mesh + 3-bone Skeleton + RigAction clip!
+        let mut mesh = primitives::make_grid(2.0, 2.0, 3, 3);
+        let vc = mesh.geom.vertex_count();
+        if let AttrColumn::Vec4(cols) = mesh.attrs.ensure_column(AttrDomain::Vertex, semantic::COLOR0, AttrType::Vec4, vc) {
+            for (i, c) in cols.iter_mut().enumerate() {
+                *c = [i as f32 / vc as f32, 0.5, 0.25, 1.0];
+            }
+        }
+        let mut skel = Skeleton::new("HeroRig");
+        let root = skel.add_bone("Root", None, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0], 0.0);
+        let spine = skel.add_bone("Spine", Some(root), [0.0, 1.0, 0.0], [0.0, 2.0, 0.0], 0.0);
+        let _head = skel.add_bone("Head", Some(spine), [0.0, 2.0, 0.0], [0.0, 2.6, 0.0], 0.0);
+        skel.compute_envelope_weights(&mesh.geom, &mut mesh.attrs);
+
+        let mut act = RigAction::new("Wave");
+        act.add_keyframe(0.0, spine, [0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0], [1.0; 3], KeyframeInterp::Linear);
+        act.add_keyframe(1.0, spine, [0.1, 0.2, 0.0], rigging::quat_from_axis_angle([0.0, 0.0, 1.0], 0.5), [1.0; 3], KeyframeInterp::Linear);
+
+        // 1. glTF 2.0 .glb roundtrip (Mesh + UVs + Colors + Skin Weights + Skeleton + Action!)
+        let glb = io_scene::export_glb_scene(&mesh, Some(&skel), &[act.clone()]);
+        assert_eq!(&glb[0..4], b"glTF");
+        let asset = io_scene::import_glb_scene(&glb).expect("import GLB scene");
+        assert_eq!(asset.mesh.geom.vertex_count(), vc);
+        assert_eq!(asset.mesh.geom.tri_count(), mesh.geom.tri_count());
+        assert!(asset.mesh.attrs.uv0_vertex().is_some(), "GLB import must preserve UV0");
+        assert!(asset.mesh.attrs.color0_vertex().is_some(), "GLB import must preserve COLOR0");
+        assert!(asset.mesh.attrs.get(AttrDomain::Vertex, semantic::SKIN_WEIGHTS4).is_some(), "GLB import must preserve SKIN_WEIGHTS4");
+        let imp_skel = asset.skeleton.expect("GLB import must restore Skeleton");
+        assert_eq!(imp_skel.bones.len(), 3);
+        assert_eq!(imp_skel.bones[1].name, "Spine");
+        assert_eq!(imp_skel.bones[1].parent, Some(0));
+        assert_eq!(asset.actions.len(), 1);
+        assert!(asset.actions[0].keyframes.len() >= 2);
+
+        // 2. OpenUSD ASCII (.usda) roundtrip
+        let usda = io_scene::export_usda(&mesh, Some(&skel));
+        assert!(usda.contains("#usda 1.0") && usda.contains("def Skeleton"));
+        let usd_asset = io_scene::import_usda(&usda).expect("import USDA");
+        assert_eq!(usd_asset.mesh.geom.vertex_count(), vc);
+        assert_eq!(usd_asset.mesh.geom.tri_count(), mesh.geom.tri_count());
+        assert!(usd_asset.skeleton.is_some());
+        assert_eq!(usd_asset.skeleton.unwrap().bones.len(), 3);
+
+        // 3. Autodesk FBX ASCII (.fbx) roundtrip
+        let fbx = io_scene::export_fbx_ascii(&mesh, Some(&skel));
+        assert!(fbx.contains("FBXHeaderExtension") && fbx.contains("LimbNode"));
+        let fbx_asset = io_scene::import_fbx_ascii(&fbx).expect("import FBX ASCII");
+        assert_eq!(fbx_asset.mesh.geom.vertex_count(), vc);
+        assert_eq!(fbx_asset.mesh.geom.tri_count(), mesh.geom.tri_count());
+        assert!(fbx_asset.skeleton.is_some());
+        assert_eq!(fbx_asset.skeleton.unwrap().bones.len(), 3);
+    }
+
+    #[test]
+    fn animation_bezier_fcurve_and_nla_multi_track() {
+        // 1. Exact cubic Bezier Newton-Raphson inversion check against parametric formula
+        let p0 = [0.0f32, 0.0];
+        let p1 = [2.0f32, 1.5];
+        let p2 = [8.0f32, -0.5];
+        let p3 = [10.0f32, 2.0];
+        for step in 0..=20 {
+            let t = step as f32 / 20.0;
+            let u = 1.0 - t;
+            let bx = u * u * u * p0[0] + 3.0 * u * u * t * p1[0] + 3.0 * u * t * t * p2[0] + t * t * t * p3[0];
+            let by = u * u * u * p0[1] + 3.0 * u * u * t * p1[1] + 3.0 * u * t * t * p2[1] + t * t * t * p3[1];
+            let eval_y = animation::eval_cubic_bezier_segment(p0, p1, p2, p3, bx);
+            assert!((eval_y - by).abs() < 1e-4, "Bezier Newton inversion mismatch at t={t}: {eval_y} vs {by}");
+        }
+
+        // 2. FCurve + AutoClamped + Cycles RepeatOffset + Limits + Stepped
+        let mut fc = FCurve::new("height", 0);
+        fc.add_bezier(0.0, 0.0);
+        fc.add_bezier(10.0, 2.0);
+        fc.modifiers.push(FModifier::Cycles { before: CycleMode::None, after: CycleMode::RepeatOffset });
+        let at_20 = fc.evaluate(20.0);
+        assert!((at_20 - 4.0).abs() < 1e-3, "RepeatOffset at 20 must be 4.0, got {at_20}");
+        fc.modifiers.push(FModifier::Limits { min_y: Some(0.0), max_y: Some(3.0) });
+        assert!((fc.evaluate(20.0) - 3.0).abs() < 1e-4);
+
+        // 3. Multi-track NLA Stack driving ShapeKeyStack & Skeleton Pose (Replace + Add + Solo!)
+        let mut nla = NlaStack::new();
+        let t0 = nla.add_track("Base");
+        let t1 = nla.add_track("Additive");
+
+        let mut base_fc = FCurve::new("Smile", 0);
+        base_fc.add_key(FCurveKey::new(0.0, 0.0, FCurveInterp::Linear));
+        base_fc.add_key(FCurveKey::new(10.0, 0.6, FCurveInterp::Linear));
+        let mut s0 = NlaStrip::new("BaseSmile", 0.0, 10.0);
+        s0.fcurves.push(base_fc);
+        nla.tracks[t0].strips.push(s0);
+
+        let mut add_fc = FCurve::new("Smile", 0);
+        add_fc.add_key(FCurveKey::new(0.0, 0.25, FCurveInterp::Constant));
+        let mut s1 = NlaStrip::new("Boost", 0.0, 10.0);
+        s1.blend_mode = NlaBlendMode::Add;
+        s1.fcurves.push(add_fc);
+        nla.tracks[t1].strips.push(s1);
+
+        let mut mesh = primitives::make_cube(2.0);
+        mesh.shape_keys.capture_basis(&mesh.geom);
+        mesh.geom.py[0] += 1.0;
+        let _ = mesh.add_shape_key_from_current("Smile");
+        mesh.geom.py[0] -= 1.0;
+
+        assert_eq!(nla.apply_to_shape_keys(5.0, &mut mesh.shape_keys), 1);
+        assert!((mesh.shape_keys.keys[0].weight - 0.55).abs() < 1e-4, "Expected 0.30 + 0.25 = 0.55, got {}", mesh.shape_keys.keys[0].weight);
+
+        // Solo track 0 -> additive track 1 ignored!
+        nla.tracks[t0].solo = true;
+        assert_eq!(nla.apply_to_shape_keys(5.0, &mut mesh.shape_keys), 1);
+        assert!((mesh.shape_keys.keys[0].weight - 0.30).abs() < 1e-4);
+
+        // NLA Skeleton Pose blending (Replace + Add)!
+        let mut skel = Skeleton::new("AnimRig");
+        let b0 = skel.add_bone("Root", None, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0], 0.0);
+        let mut a_base = RigAction::new("Idle");
+        a_base.add_keyframe(0.0, b0, [0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0], [1.0; 3], KeyframeInterp::Linear);
+        a_base.add_keyframe(10.0, b0, [1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0], [1.0; 3], KeyframeInterp::Linear);
+        let mut a_add = RigAction::new("Bounce");
+        a_add.add_keyframe(0.0, b0, [0.0, 0.5, 0.0], [0.0, 0.0, 0.0, 1.0], [1.0; 3], KeyframeInterp::Linear);
+        let mut nla_rig = NlaStack::new();
+        let rt0 = nla_rig.add_track("Base");
+        let rt1 = nla_rig.add_track("Layer");
+        let mut rs0 = NlaStrip::new("IdleStrip", 0.0, 10.0);
+        rs0.rig_action = Some(a_base);
+        nla_rig.tracks[rt0].strips.push(rs0);
+        let mut rs1 = NlaStrip::new("BounceStrip", 0.0, 10.0);
+        rs1.blend_mode = NlaBlendMode::Add;
+        rs1.rig_action = Some(a_add);
+        nla_rig.tracks[rt1].strips.push(rs1);
+        assert_eq!(nla_rig.apply_to_skeleton(5.0, &mut skel), 1);
+        assert!((skel.bones[0].pose_location[0] - 0.5).abs() < 1e-4);
+        assert!((skel.bones[0].pose_location[1] - 0.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn geo_nodes_procedural_scatter_sweep_and_cycle_guard() {
+        let mut g = GeoNodeGraph::new();
+        let terrain = g.add_node(GeoNodeOp::PrimitiveIcosphere { radius: 2.0, subdivisions: 2 });
+        let displaced = g.add_node(GeoNodeOp::SetPositionNoise {
+            input: terrain,
+            scale: 1.5,
+            amplitude: 0.15,
+            octaves: 3,
+            seed: 1337,
+            along_normal: true,
+        });
+        let pts = g.add_node(GeoNodeOp::DistributePointsOnFaces {
+            input: displaced,
+            count: 40,
+            min_distance: 0.35,
+            seed: 42,
+        });
+        // Verify Poisson-disk minimum distance directly on PointCloud!
+        let GeoValue::Points(pc) = g.evaluate_node(pts).expect("eval scatter points") else {
+            panic!("expected Points");
+        };
+        assert!(pc.positions.len() >= 10, "expected >= 10 Poisson points, got {}", pc.positions.len());
+        for i in 0..pc.positions.len() {
+            for j in (i + 1)..pc.positions.len() {
+                let d2 = (pc.positions[i][0] - pc.positions[j][0]).powi(2)
+                    + (pc.positions[i][1] - pc.positions[j][1]).powi(2)
+                    + (pc.positions[i][2] - pc.positions[j][2]).powi(2);
+                assert!(d2.sqrt() >= 0.35 - 1e-4, "Poisson min_distance violated: {}", d2.sqrt());
+            }
+        }
+
+        let spire = g.add_node(GeoNodeOp::PrimitiveCube { size: 0.2 });
+        let scattered = g.add_node(GeoNodeOp::InstanceOnPoints {
+            points: pts,
+            instance: spire,
+            align_to_normal: true,
+            scale_min: 0.8,
+            scale_max: 1.3,
+            random_yaw: true,
+            seed: 99,
+        });
+        let helix = g.add_node(GeoNodeOp::CurveHelix { radius: 2.5, height: 1.5, turns: 2.0, resolution: 48 });
+        let tube = g.add_node(GeoNodeOp::CurveToMesh {
+            curve: helix,
+            profile_radius: 0.08,
+            profile_sides: 8,
+            fill_caps: true,
+        });
+        let joined = g.add_node(GeoNodeOp::JoinGeometry(vec![displaced, scattered, tube]));
+        g.set_output(joined);
+        let mesh = g.evaluate_output().expect("evaluate full GeoNodeGraph");
+        assert!(mesh.geom.vertex_count() > 200);
+        assert!(mesh.geom.tri_count() > 300);
+        assert!(mesh.geom.px.iter().all(|v| v.is_finite()));
+
+        // Verify cycle detection never panics or stack-overflows!
+        let mut cyc = GeoNodeGraph::new();
+        let a = cyc.add_node(GeoNodeOp::PrimitiveCube { size: 1.0 });
+        let b = cyc.add_node(GeoNodeOp::SetPositionOffset { input: a, offset: [1.0, 0.0, 0.0] });
+        cyc.set_node(a, GeoNodeOp::SetPositionOffset { input: b, offset: [0.0, 1.0, 0.0] });
+        cyc.set_output(b);
+        assert!(cyc.evaluate_output().is_err(), "Cycle in GeoNodeGraph must return Err");
+    }
+
+    #[test]
+    fn physics_cloth_softbody_and_rigid_world() {
+        // 1. XPBD Cloth falling & draping cleanly over a Sphere collider (zero penetration!)
+        let mut cloth_mesh = primitives::make_grid(2.0, 2.0, 12, 12);
+        for y in &mut cloth_mesh.geom.py { *y += 1.25; }
+        let mut cloth = ClothSim::from_mesh(&cloth_mesh, ClothParams::default());
+        let sphere_col = [Collider::Sphere { center: [0.0, 0.0, 0.0], radius: 0.65, friction: 0.4 }];
+        for _ in 0..50 {
+            cloth.step(&mut cloth_mesh, &sphere_col, 1.0 / 60.0, 6);
+        }
+        let mut min_dist = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for i in 0..cloth_mesh.geom.vertex_count() {
+            let p = [cloth_mesh.geom.px[i], cloth_mesh.geom.py[i], cloth_mesh.geom.pz[i]];
+            assert!(p[0].is_finite() && p[1].is_finite() && p[2].is_finite());
+            let d = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
+            min_dist = min_dist.min(d);
+            min_y = min_y.min(p[1]);
+            max_y = max_y.max(p[1]);
+        }
+        assert!(min_dist >= 0.65 - 1e-3, "Cloth penetrated sphere collider: min_dist={min_dist}");
+        assert!(min_y < 0.55 && max_y > 0.64, "Cloth did not drape over sphere: y in [{min_y}, {max_y}]");
+
+        // 2. Pinned curtain + Wind pushes free edge along +Z while keeping pinned vertices fixed!
+        let mut curtain = primitives::make_grid(2.0, 2.0, 8, 8);
+        // Rotate grid into XY vertical plane (y from 0..2)
+        for i in 0..curtain.geom.vertex_count() {
+            curtain.geom.py[i] = curtain.geom.pz[i] + 1.0;
+            curtain.geom.pz[i] = 0.0;
+        }
+        let mut c_params = ClothParams::default();
+        c_params.wind = [0.0, 0.0, 12.0];
+        c_params.wind_drag = 0.8;
+        let mut csim = ClothSim::from_mesh(&curtain, c_params);
+        let pinned = csim.pin_y_above(&curtain, 1.95);
+        assert_eq!(pinned, 9);
+        for _ in 0..30 {
+            csim.step(&mut curtain, &[], 1.0 / 60.0, 4);
+        }
+        let mut max_z = 0.0f32;
+        for i in 0..curtain.geom.vertex_count() {
+            if csim.inv_mass[i] == 0.0 {
+                assert!(curtain.geom.pz[i].abs() < 1e-6, "Pinned vertex moved!");
+            } else {
+                max_z = max_z.max(curtain.geom.pz[i]);
+            }
+        }
+        assert!(max_z > 0.15, "Wind did not billow curtain: max_z={max_z}");
+
+        // 3. Soft-Body Pressurized Ball maintains volume on ground bounce!
+        let mut ball = primitives::make_icosphere(0.5, 2);
+        for y in &mut ball.geom.py { *y += 1.2; }
+        let mut sb_params = ClothParams::default();
+        sb_params.use_pressure = true;
+        sb_params.pressure = 1.0;
+        sb_params.volume_compliance = 1e-5;
+        let mut sb = ClothSim::from_mesh(&ball, sb_params);
+        let v0 = sb.rest_volume();
+        let floor = [Collider::Plane { origin: [0.0, 0.0, 0.0], normal: [0.0, 1.0, 0.0], friction: 0.4 }];
+        for _ in 0..45 {
+            sb.step(&mut ball, &floor, 1.0 / 60.0, 6);
+        }
+        let v1 = sb.current_volume(&ball);
+        assert!((v1 - v0).abs() / v0 < 0.08, "Soft-body lost volume: {v0} -> {v1}");
+        assert!(ball.geom.py.iter().all(|&y| y >= -0.01));
+
+        // 4. RigidBodyWorld: sphere bounce + tilted box tumbling + head-on sphere collision!
+        let mut world = RigidBodyWorld::new();
+        let s_a = world.add_body(RigidBody::new_sphere([0.0, 2.0, 0.0], 0.5, 1.0, 0.6, 0.5));
+        let mut tilted_box = RigidBody::new_box([3.0, 1.8, 0.0], [0.4, 0.4, 0.4], 2.0, 0.2, 0.6);
+        tilted_box.rot = rigging::quat_from_axis_angle([0.0, 0.0, 1.0], 0.6);
+        let b_idx = world.add_body(tilted_box);
+        let mut hit_l = RigidBody::new_sphere([-2.0, 0.5, 3.0], 0.5, 1.0, 0.9, 0.0);
+        hit_l.vel = [4.0, 0.0, 0.0];
+        let mut hit_r = RigidBody::new_sphere([0.0, 0.5, 3.0], 0.5, 1.0, 0.9, 0.0);
+        hit_r.vel = [0.0, 0.0, 0.0];
+        let il = world.add_body(hit_l);
+        let ir = world.add_body(hit_r);
+
+        for _ in 0..120 {
+            world.step(1.0 / 60.0, 6);
+        }
+        assert!(world.bodies[s_a].pos[1] >= 0.49 && world.bodies[s_a].pos[1] < 2.0);
+        assert!(world.bodies[b_idx].pos[1] >= 0.35 && world.bodies[b_idx].pos[1] < 1.2);
+        assert!(world.bodies[ir].vel[0] > 1.5, "Head-on sphere collision failed to transfer momentum: {}", world.bodies[ir].vel[0]);
+        assert!(world.bodies[il].vel[0] < world.bodies[ir].vel[0]);
+    }
+
+    #[test]
+    fn adversarial_bug_bash_empty_degenerate_nan_and_corrupt_inputs() {
+        // 1. Empty 0-vertex mesh through EVERY major kernel pipeline — ZERO panics!
+        let mut empty = Mesh::from_parts("Empty", GeometryStore::with_capacity(0, 0), None);
+        empty.geom.recompute_normals_full();
+        let _ = empty.recalculate_normals_inside();
+        let _ = empty.compute_weighted_normals(WeightedNormalMode::AreaAndAngle, 1.0);
+        let _ = empty.smooth_normals(0.5, 2);
+        let _ = empty.spherize_normals([0.0; 3], 1.0);
+        let _ = empty.shade_auto_smooth(0.5);
+        let _ = empty.delete_loose();
+        let _ = empty.make_planar_faces(0.5, 2);
+        let _ = empty.snap_to_symmetry(0, 0.01, 1.0, false);
+        let _ = empty.separate_by_loose_parts();
+        let _ = empty.separate_by_material();
+        let _ = empty.beautify_fill(0.5, 2);
+        let _ = empty.unsubdivide(1);
+        let _ = empty.uv_unwrap_slim(3, 0.02);
+        let _ = empty.uv_unwrap_lscm(0.02, 2);
+        let _ = empty.uv_smart_project(1.0, 0.02);
+        let _ = empty.voxel_remesh(0.2, 1);
+        let _ = empty.decimate_qem(0.5, true);
+        let _ = empty.subdivide_catmull_clark(1);
+        let _ = empty.select_by_trait(SelectTraitKind::BoundaryRim, 0.0);
+        let _ = empty.select_similar(SelectionDomain::Face, SelectSimilarKind::FaceArea, CompareOp::Equal, 0.1);
+        let _ = empty.planar_split([0.0; 3], [0.0, 1.0, 0.0], true);
+        let _ = empty.infinite_line_intersect(InfiniteLine::new([0.0; 3], [0.0, 1.0, 0.0]));
+        let mut empty_cloth = ClothSim::from_mesh(&empty, ClothParams::default());
+        empty_cloth.step(&mut empty, &[], 0.016, 4);
+        let glb_empty = io_scene::export_glb_scene(&empty, None, &[]);
+        let _ = io_scene::import_glb_scene(&glb_empty);
+
+        // 2. Degenerate zero-area triangle & NaN/Inf brush inputs — ZERO panics, ZERO NaN leaks!
+        let mut degen = Mesh::from_triangles("Degen", &[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], &[0, 1, 2]);
+        degen.geom.recompute_normals_full();
+        assert!(degen.geom.nx.iter().all(|v| v.is_finite()));
+        let _ = degen.uv_unwrap_slim(2, 0.02);
+        let _ = degen.uv_unwrap_lscm(0.02, 2);
+        let _ = degen.compute_weighted_normals(WeightedNormalMode::AreaAndAngle, 1.0);
+        let _ = degen.beautify_fill(0.5, 2);
+        let mut degen_cloth = ClothSim::from_mesh(&degen, ClothParams::default());
+        degen_cloth.step(&mut degen, &[], f32::NAN, 4);
+        degen_cloth.step(&mut degen, &[], -1.0, 4);
+        degen_cloth.step(&mut degen, &[], 0.016, 4);
+        assert!(degen.geom.px.iter().all(|v| v.is_finite()));
+
+        // Zero-length bone in Skeleton + Geodesic Heat + Envelope + Evaluation!
+        let mut zero_skel = Skeleton::new("ZeroBones");
+        let zb = zero_skel.add_bone("Zero", None, [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], 0.0);
+        zero_skel.bones[zb as usize].pose_location = [0.1, 0.2, 0.3];
+        let mut cube = primitives::make_cube(2.0);
+        zero_skel.compute_envelope_weights(&cube.geom, &mut cube.attrs);
+        zero_skel.compute_heat_weights(&mut cube.geom, &mut cube.attrs, 4);
+        let pose = zero_skel.evaluate();
+        assert_eq!(pose.skin_lbs.len(), 1);
+        assert!(pose.skin_lbs[0].m00.is_finite());
+
+        // NaN inputs to FCurve & RigidBodyWorld!
+        let mut nan_fc = FCurve::new("x", 0);
+        nan_fc.add_bezier(f32::NAN, 1.0);
+        nan_fc.add_bezier(0.0, f32::INFINITY);
+        nan_fc.add_bezier(0.0, 1.0);
+        assert!(nan_fc.evaluate(f32::NAN).is_finite());
+        let mut rw = RigidBodyWorld::new();
+        rw.add_body(RigidBody::new_sphere([0.0, 1.0, 0.0], 0.0, 0.0, 2.0, -1.0));
+        rw.step(f32::NAN, 4);
+        rw.step(-0.5, 4);
+        rw.step(0.016, 0);
+        assert!(rw.bodies[0].pos[1].is_finite());
+
+        // 3. Corrupted / truncated / garbage binary streams into ALL decoders — ZERO panics!
+        let corrupt_samples: &[&[u8]] = &[
+            &[],
+            &[0u8; 4],
+            &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0xFF, 0xFF],
+            &[0x76, 0x2F, 0x31, 0x01, 0x02, 0x00, 0x00, 0x00, 0xFF, 0x00, 0x00],
+            b"glTF\x02\x00\x00\x00\x20\x00\x00\x00\x04\x00\x00\x00JSON{bad",
+            b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 999999 +X 999999\n\x00\x00",
+            &[0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 32, 0],
+            b"#usda 1.0\ndef Mesh \"X\" { point3f[] points = [(0,0,0),(1,0,0),(0,1,0)] int[] faceVertexCounts = [3] int[] faceVertexIndices = [999999, 0, 1] }",
+            b"FBXHeaderExtension: { }\nGeometry: 1, \"Geometry::\", \"Mesh\" { Vertices: *9 { a: 0,0,0,1,0,0,0,1,0 } PolygonVertexIndex: *3 { a: 9999,0,-2 } }",
+            b"glTF\x02\x00\x00\x00\x80\x00\x00\x00\x68\x00\x00\x00JSON{\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":999999999}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0}}]}]}",
+            &[0x76, 0x2F, 0x31, 0x01, 0x02, 0x00, 0x00, 0x00, b'a', 0, b'b', 0, 0xFF, 0xFF, 0xFF, 0xFF],
+        ];
+        for &bad in corrupt_samples {
+            assert!(image_io::decode_png(bad, false).is_err());
+            assert!(image_io::decode_exr_channels(bad).is_err());
+            assert!(image_io::decode_hdr_rgbe(bad).is_err());
+            assert!(image_io::decode_tga(bad, false).is_err());
+            assert!(io_scene::import_glb_scene(bad).is_err());
+            if let Ok(s) = std::str::from_utf8(bad) {
+                let _ = io_scene::import_usda(s);
+                let _ = io_scene::import_fbx_ascii(s);
+            }
+        }
+        // Deeply nested JSON (256 levels) inside GLB must fail gracefully without stack overflow!
+        let mut deep_json = Vec::new();
+        deep_json.extend(std::iter::repeat(b'[').take(256));
+        deep_json.extend(std::iter::repeat(b']').take(256));
+        let mut deep_glb = Vec::new();
+        deep_glb.extend_from_slice(b"glTF");
+        deep_glb.extend_from_slice(&2u32.to_le_bytes());
+        deep_glb.extend_from_slice(&((12 + 8 + deep_json.len()) as u32).to_le_bytes());
+        deep_glb.extend_from_slice(&(deep_json.len() as u32).to_le_bytes());
+        deep_glb.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
+        deep_glb.extend_from_slice(&deep_json);
+        assert!(io_scene::import_glb_scene(&deep_glb).is_err());
+    }
+
+    #[test]
+    fn adversarial_bug_bash_older_subsystems_and_cycles() {
+        // 1. Sculpt with NaN center, NaN normal, zero radius -> MUST NOT poison mesh with NaNs!
+        let mut sm = primitives::make_sculpt_grid(2.0, 2.0, 8, 8);
+        sm.set_mode(MeshMode::Sculpt);
+        let nan_params = BrushParams {
+            kind: BrushKind::Draw,
+            radius: 0.0,
+            strength: 0.5,
+            ..BrushParams::default()
+        };
+        sm.begin_sculpt_stroke(BrushKind::Draw, [f32::NAN, 0.0, 0.0]);
+        let _ = sm.sculpt_dab([f32::NAN, f32::INFINITY, 0.0], [0.0, 0.0, 0.0], nan_params);
+        let _ = sm.sculpt_dab([0.0, 0.0, 0.0], [f32::NAN, 1.0, 0.0], BrushParams { radius: 0.5, strength: f32::NAN, ..BrushParams::default() });
+        sm.end_sculpt_stroke();
+        assert!(sm.geom.px.iter().all(|v| v.is_finite()), "Sculpt NaN input poisoned px!");
+        assert!(sm.geom.py.iter().all(|v| v.is_finite()), "Sculpt NaN input poisoned py!");
+        assert!(sm.geom.pz.iter().all(|v| v.is_finite()), "Sculpt NaN input poisoned pz!");
+
+        // 2. Boolean on disjoint cubes (Union must keep BOTH!), empty mesh B, and zero-normal planar_split!
+        let mut ca = primitives::make_cube(1.0);
+        let mut cb = primitives::make_cube(1.0);
+        for x in &mut cb.geom.px { *x += 5.0; }
+        cb.geom.recompute_aabb();
+        let ures = ca.mesh_boolean(&cb.geom, BooleanOp::Union);
+        assert!(ures.tri_count >= 24, "Disjoint Union must keep both cubes (24+ tris), got {}", ures.tri_count);
+        let empty_geom = GeometryStore::with_capacity(0, 0);
+        let _ = ca.mesh_boolean(&empty_geom, BooleanOp::Difference);
+        assert!(ca.geom.px.iter().all(|v| v.is_finite()));
+        let split_zero = ca.planar_split([0.0; 3], [0.0, 0.0, 0.0], true);
+        assert!(split_zero.0.geom.px.iter().all(|v| v.is_finite()));
+        assert!(split_zero.1.geom.px.iter().all(|v| v.is_finite()));
+
+        // 3. UV SLIM & LSCM on closed seamless sphere + 2-component disjoint mesh -> finite UVs, zero panics!
+        let mut closed_sph = primitives::make_icosphere(1.0, 2);
+        let _ = closed_sph.uv_unwrap_slim(3, 0.02);
+        if let Some(uvs) = closed_sph.attrs.uv0_vertex() {
+            assert!(uvs.iter().all(|u| u[0].is_finite() && u[1].is_finite()), "Closed-sphere SLIM produced non-finite UVs!");
+        }
+        let _ = closed_sph.uv_unwrap_lscm(0.02, 2);
+        if let Some(uvs) = closed_sph.attrs.uv0_vertex() {
+            assert!(uvs.iter().all(|u| u[0].is_finite() && u[1].is_finite()), "Closed-sphere LSCM produced non-finite UVs!");
+        }
+
+        // 4. MaterialLayerStack box projection & 3D dab with invalid layer ID & zero basis -> no panic, no NaN!
+        let mut ms = MaterialLayerStack::new(16, 16);
+        let pl = ms.add_paint_layer("P");
+        let _ = ms.paint_3d_box_projection(
+            &closed_sph,
+            9999, // invalid layer ID!
+            [0.0; 3], [0.0; 3], [0.0; 3], [0.0; 3], [0.0; 3], 0.0,
+            MultiChannelBrush::default(),
+        );
+        let _ = ms.paint_3d_box_projection(
+            &closed_sph,
+            pl,
+            [f32::NAN; 3], [0.0; 3], [0.0; 3], [0.0; 3], [0.0; 3], 0.0,
+            MultiChannelBrush::default(),
+        );
+        ms.evaluate_dirty();
+        assert!(ms.composite.base_color.data.iter().all(|p| p.iter().all(|c| c.is_finite())));
+
+        // 5. Skeleton with malicious parent cycle & OOB parent index -> MUST NOT infinite-loop or panic!
+        let mut cyc_skel = Skeleton::new("Cyclic");
+        let a = cyc_skel.add_bone("A", None, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0], 0.0);
+        let b = cyc_skel.add_bone("B", Some(a), [0.0, 1.0, 0.0], [0.0, 2.0, 0.0], 0.0);
+        cyc_skel.bones[a as usize].parent = Some(b); // cycle A <-> B!
+        let _c = cyc_skel.add_bone("C", Some(999), [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], 0.0); // OOB parent!
+        let cyc_pose = cyc_skel.evaluate();
+        assert_eq!(cyc_pose.skin_lbs.len(), 3);
+        assert!(cyc_pose.skin_lbs.iter().all(|m| m.m00.is_finite() && m.tx.is_finite()));
+
+        // 6. XPBD Cloth colliding with AVX2 BVH StaticMesh Collider (triangulated Cube)!
+        let mut drop_cloth = primitives::make_grid(2.0, 2.0, 8, 8);
+        for y in &mut drop_cloth.geom.py { *y += 1.2; }
+        let static_cube = primitives::make_cube(1.2);
+        let mesh_col = [Collider::from_static_mesh(&static_cube, 0.02, 0.5)];
+        let mut csim = ClothSim::from_mesh(&drop_cloth, ClothParams::default());
+        for _ in 0..40 {
+            csim.step(&mut drop_cloth, &mesh_col, 1.0 / 60.0, 4);
+        }
+        // Center cloth vertex (x=0, z=0) must rest on top of the cube (+0.6) instead of falling through!
+        let center_vi = 4 * 9 + 4;
+        assert!(drop_cloth.geom.py[center_vi] >= 0.55, "Cloth fell through StaticMesh BVH collider: y={}", drop_cloth.geom.py[center_vi]);
+        assert!(drop_cloth.geom.py.iter().all(|v| v.is_finite()));
     }
 }

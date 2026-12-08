@@ -229,9 +229,49 @@ public final class FfmSmokeTest {
             int rimVerts = (int) selConvert.invokeExact(scene, meshId, 1, 0, 1);
             if (rimVerts != 256) throw new AssertionError("Expected 256 rim verts, got " + rimVerts);
 
+            // Verify GLB Roundtrip + Geometry Nodes + NLA + RigidBody Physics over Java 21 FFM!
+            MethodHandle expGlb = linker.downcallHandle(lib.find("dm_io_export_glb_scene").orElseThrow(),
+                FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.ADDRESS));
+            MethodHandle impGlb = linker.downcallHandle(lib.find("dm_io_import_glb_scene").orElseThrow(),
+                FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.ADDRESS));
+            MethodHandle freeBytes = linker.downcallHandle(lib.find("dm_bytes_free").orElseThrow(),
+                FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_LONG));
+            MemorySegment glbLen = arena.allocate(ValueLayout.JAVA_LONG);
+            MemorySegment glbPtr = (MemorySegment) expGlb.invokeExact(scene, meshId, MemorySegment.NULL, glbLen);
+            long glbSize = glbLen.get(ValueLayout.JAVA_LONG, 0L);
+            if (glbPtr.equals(MemorySegment.NULL) || glbSize < 128) throw new AssertionError("GLB export failed");
+            long glbMesh = (long) impGlb.invokeExact(scene, glbPtr, glbSize, MemorySegment.NULL);
+            freeBytes.invokeExact(glbPtr, glbSize);
+            if (glbMesh == 0L) throw new AssertionError("GLB import failed");
+
+            MethodHandle ggCreate = linker.downcallHandle(lib.find("dm_geo_graph_create").orElseThrow(), FunctionDescriptor.of(ValueLayout.ADDRESS));
+            MethodHandle ggDestroy = linker.downcallHandle(lib.find("dm_geo_graph_destroy").orElseThrow(), FunctionDescriptor.ofVoid(ValueLayout.ADDRESS));
+            MethodHandle ggSph = linker.downcallHandle(lib.find("dm_geo_graph_add_icosphere").orElseThrow(), FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_INT));
+            MethodHandle ggSetOut = linker.downcallHandle(lib.find("dm_geo_graph_set_output").orElseThrow(), FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
+            MethodHandle ggEval = linker.downcallHandle(lib.find("dm_geo_graph_evaluate_into_scene").orElseThrow(), FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.ADDRESS));
+            MemorySegment gg = (MemorySegment) ggCreate.invokeExact();
+            int gn = (int) ggSph.invokeExact(gg, 1.0f, 2);
+            ggSetOut.invokeExact(gg, gn);
+            long geoMesh = (long) ggEval.invokeExact(gg, scene);
+            ggDestroy.invokeExact(gg);
+            if (geoMesh == 0L) throw new AssertionError("GeoNodes eval failed");
+
+            MethodHandle rwCreate = linker.downcallHandle(lib.find("dm_rigid_world_create").orElseThrow(), FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_INT, ValueLayout.JAVA_FLOAT));
+            MethodHandle rwDestroy = linker.downcallHandle(lib.find("dm_rigid_world_destroy").orElseThrow(), FunctionDescriptor.ofVoid(ValueLayout.ADDRESS));
+            MethodHandle rwAddSph = linker.downcallHandle(lib.find("dm_rigid_world_add_sphere").orElseThrow(), FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT));
+            MethodHandle rwStep = linker.downcallHandle(lib.find("dm_rigid_world_step").orElseThrow(), FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_INT));
+            MethodHandle rwPose = linker.downcallHandle(lib.find("dm_rigid_world_get_pose").orElseThrow(), FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS));
+            MemorySegment rw = (MemorySegment) rwCreate.invokeExact(-9.81f, 1, 0.0f);
+            int rb = (int) rwAddSph.invokeExact(rw, 0f, 2.0f, 0f, 0.5f, 1.0f, 0.5f, 0.4f);
+            if ((int) rwStep.invokeExact(rw, 0.1f, 4) != 1) throw new AssertionError("rigid step failed");
+            MemorySegment pos3 = arena.allocate(12L);
+            if ((int) rwPose.invokeExact(rw, rb, pos3, MemorySegment.NULL) != 1) throw new AssertionError("rigid get_pose failed");
+            if (pos3.get(ValueLayout.JAVA_FLOAT, 4L) >= 2.0f) throw new AssertionError("rigid sphere did not fall");
+            rwDestroy.invokeExact(rw);
+
             sceneDestroy.invokeExact(scene);
 
-            System.out.printf("JAVA 21 FFM ZERO-COPY OK: verts=%d tris=%d mod=%d dirtyRanges=%d maxY=%.4f skel+graph+hdr_custom+split+select=OK%n",
+            System.out.printf("JAVA 21 FFM ZERO-COPY OK: verts=%d tris=%d mod=%d dirtyRanges=%d maxY=%.4f skel+graph+hdr_custom+split+select+glb+geonodes+physics=OK%n",
                 vCount, tCount, modVerts, dirtyCount, maxY);
         }
     }

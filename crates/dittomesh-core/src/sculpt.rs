@@ -188,10 +188,17 @@ impl SculptStroke {
         normal_hint: [f32; 3],
         params: BrushParams,
     ) -> DabResult {
-        if !pbvh.valid || geom.vertex_count() == 0 || params.radius <= 1e-6 {
+        if !pbvh.valid
+            || geom.vertex_count() == 0
+            || !params.radius.is_finite()
+            || params.radius <= 1e-6
+            || !params.strength.is_finite()
+            || !center.iter().all(|v| v.is_finite())
+            || !normal_hint.iter().all(|v| v.is_finite())
+        {
             return DabResult::default();
         }
-        if !self.active {
+        if !self.active || !self.start_center.iter().all(|v| v.is_finite()) {
             self.begin(params.kind, center);
         }
 

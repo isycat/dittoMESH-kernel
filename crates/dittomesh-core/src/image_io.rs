@@ -1,0 +1,870 @@
+//! Zero-Dependency Production Image & HDR Texture Codecs (`image_io.rs`).
+//!
+//! Supports full round-trip encode & decode with ZERO third-party crates:
+//! - **PNG (8-bit & 16-bit RGBA/RGB/Grayscale)**: RFC 1950 zlib + full RFC 1951 DEFLATE/INFLATE
+//!   (stored, fixed Huffman, AND dynamic Huffman blocks!), all 5 PNG scanline filters (`None`/`Sub`/`Up`/`Average`/`Paeth`),
+//!   exact IEEE CRC32 & Adler32!
+//! - **OpenEXR (`.exr` Scanline Uncompressed `HALF` 16-bit IEEE 754 & `FLOAT` 32-bit HDR)**:
+//!   supports arbitrary RGBA + **arbitrary named Custom Channels** (e.g. `subsurface.R`, `anisotropy.X`, `coat`, `mask_id`)
+//!   directly round-tripping `Tex2D` and `PbrTextureSet`!
+//! - **Radiance HDR (`.hdr` RGBE)** & **TGA (24/32-bit uncompressed & RLE)**!
+
+use std::collections::BTreeMap;
+
+use crate::material_graph::{ColorDepth, PbrTextureSet, Tex2D, f16_to_f32, f32_to_f16, linear_to_srgb, srgb_to_linear};
+
+// ============================================================================
+// CRC32 + Adler32 + Full RFC 1951 INFLATE / Zlib Encode-Decode
+// ============================================================================
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            crc = if (crc & 1) != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+        }
+    }
+    !crc
+}
+
+fn adler32(data: &[u8]) -> u32 {
+    let (mut s1, mut s2) = (1u32, 0u32);
+    for &b in data {
+        s1 = (s1 + b as u32) % 65521;
+        s2 = (s2 + s1) % 65521;
+    }
+    (s2 << 16) | s1
+}
+
+/// Fast zlib wrapper using stored DEFLATE blocks (100% RFC 1950/1951 compliant, instant encode, readable by every PNG viewer!).
+fn zlib_encode_stored(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len() + raw.len() / 65535 * 5 + 16);
+    out.push(0x78);
+    out.push(0x01);
+    let mut pos = 0usize;
+    if raw.is_empty() {
+        out.extend_from_slice(&[1, 0, 0, 0xFF, 0xFF]);
+    } else {
+        while pos < raw.len() {
+            let chunk = (raw.len() - pos).min(65535);
+            let is_last = pos + chunk >= raw.len();
+            out.push(if is_last { 1 } else { 0 });
+            let len = chunk as u16;
+            let nlen = !len;
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&nlen.to_le_bytes());
+            out.extend_from_slice(&raw[pos..pos + chunk]);
+            pos += chunk;
+        }
+    }
+    out.extend_from_slice(&adler32(raw).to_be_bytes());
+    out
+}
+
+struct BitReader<'a> {
+    data: &'a [u8],
+    byte_pos: usize,
+    bit_buf: u64,
+    bit_cnt: u32,
+}
+
+impl<'a> BitReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, byte_pos: 0, bit_buf: 0, bit_cnt: 0 }
+    }
+    #[inline]
+    fn fill(&mut self) {
+        while self.bit_cnt <= 56 && self.byte_pos < self.data.len() {
+            self.bit_buf |= (self.data[self.byte_pos] as u64) << self.bit_cnt;
+            self.byte_pos += 1;
+            self.bit_cnt += 8;
+        }
+    }
+    #[inline]
+    fn read_bits(&mut self, n: u32) -> Result<u32, String> {
+        if n == 0 { return Ok(0); }
+        self.fill();
+        if self.bit_cnt < n {
+            return Err("unexpected EOF in deflate stream".into());
+        }
+        let val = (self.bit_buf & ((1u64 << n) - 1)) as u32;
+        self.bit_buf >>= n;
+        self.bit_cnt -= n;
+        Ok(val)
+    }
+    fn align_byte(&mut self) {
+        let drop = self.bit_cnt & 7;
+        self.bit_buf >>= drop;
+        self.bit_cnt -= drop;
+    }
+    fn read_u16_le(&mut self) -> Result<u16, String> {
+        self.align_byte();
+        let lo = self.read_bits(8)? as u16;
+        let hi = self.read_bits(8)? as u16;
+        Ok(lo | (hi << 8))
+    }
+}
+
+struct HuffTree {
+    counts: [u16; 16],
+    symbols: Vec<u16>,
+}
+
+impl HuffTree {
+    fn from_lengths(lengths: &[u8]) -> Result<Self, String> {
+        let mut counts = [0u16; 16];
+        for &l in lengths {
+            if l as usize >= 16 { return Err("invalid huffman length".into()); }
+            if l > 0 { counts[l as usize] += 1; }
+        }
+        let mut offs = [0u16; 16];
+        let mut sum = 0u16;
+        for bits in 1..16 {
+            offs[bits] = sum;
+            sum = sum.saturating_add(counts[bits]);
+        }
+        let mut symbols = vec![0u16; sum as usize];
+        for (sym, &l) in lengths.iter().enumerate() {
+            if l > 0 {
+                let o = offs[l as usize] as usize;
+                symbols[o] = sym as u16;
+                offs[l as usize] += 1;
+            }
+        }
+        Ok(Self { counts, symbols })
+    }
+
+    fn decode(&self, br: &mut BitReader<'_>) -> Result<u16, String> {
+        let mut code = 0i32;
+        let mut first = 0i32;
+        let mut index = 0i32;
+        for len in 1..16 {
+            code |= br.read_bits(1)? as i32;
+            let count = self.counts[len] as i32;
+            if code - count < first {
+                return Ok(self.symbols[(index + (code - first)) as usize]);
+            }
+            index += count;
+            first = (first + count) << 1;
+            code <<= 1;
+        }
+        Err("invalid huffman code in deflate stream".into())
+    }
+}
+
+/// Complete RFC 1950 + RFC 1951 zlib INFLATE decoder (handles Stored, Fixed Huffman, AND Dynamic Huffman blocks!).
+pub fn zlib_decode(data: &[u8]) -> Result<Vec<u8>, String> {
+    if data.len() < 6 { return Err("zlib stream too short".into()); }
+    let cmf = data[0];
+    let flg = data[1];
+    if (cmf & 0x0F) != 8 || (((cmf as u16) << 8 | flg as u16) % 31) != 0 {
+        return Err("invalid zlib header".into());
+    }
+    let start = if (flg & 0x20) != 0 { 6 } else { 2 };
+    if start > data.len() - 4 { return Err("truncated zlib payload".into()); }
+    let mut br = BitReader::new(&data[start..data.len() - 4]);
+    let mut out = Vec::new();
+
+    const LEN_BASE: [u16; 29] = [
+        3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
+        35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258,
+    ];
+    const LEN_EXTRA: [u32; 29] = [
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
+        3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+    ];
+    const DIST_BASE: [u16; 30] = [
+        1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193,
+        257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+    ];
+    const DIST_EXTRA: [u32; 30] = [
+        0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6,
+        7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13,
+    ];
+    const CL_ORDER: [usize; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+
+    loop {
+        let bfinal = br.read_bits(1)?;
+        let btype = br.read_bits(2)?;
+        match btype {
+            0 => {
+                let len = br.read_u16_le()?;
+                let nlen = br.read_u16_le()?;
+                if len != !nlen { return Err("deflate stored length mismatch".into()); }
+                out.reserve(len as usize);
+                for _ in 0..len {
+                    out.push(br.read_bits(8)? as u8);
+                }
+            }
+            1 | 2 => {
+                let (lit_tree, dist_tree) = if btype == 1 {
+                    let mut ll = [0u8; 288];
+                    for i in 0..=143 { ll[i] = 8; }
+                    for i in 144..=255 { ll[i] = 9; }
+                    for i in 256..=279 { ll[i] = 7; }
+                    for i in 280..=287 { ll[i] = 8; }
+                    let dl = [5u8; 32];
+                    (HuffTree::from_lengths(&ll)?, HuffTree::from_lengths(&dl)?)
+                } else {
+                    let hlit = br.read_bits(5)? as usize + 257;
+                    let hdist = br.read_bits(5)? as usize + 1;
+                    let hclen = br.read_bits(4)? as usize + 4;
+                    let mut cl_lens = [0u8; 19];
+                    for i in 0..hclen {
+                        cl_lens[CL_ORDER[i]] = br.read_bits(3)? as u8;
+                    }
+                    let cl_tree = HuffTree::from_lengths(&cl_lens)?;
+                    let total = hlit + hdist;
+                    let mut lens = Vec::with_capacity(total);
+                    while lens.len() < total {
+                        let sym = cl_tree.decode(&mut br)?;
+                        match sym {
+                            0..=15 => lens.push(sym as u8),
+                            16 => {
+                                let prev = *lens.last().ok_or("invalid repeat 16")?;
+                                let rep = br.read_bits(2)? as usize + 3;
+                                for _ in 0..rep { lens.push(prev); }
+                            }
+                            17 => {
+                                let rep = br.read_bits(3)? as usize + 3;
+                                for _ in 0..rep { lens.push(0); }
+                            }
+                            18 => {
+                                let rep = br.read_bits(7)? as usize + 11;
+                                for _ in 0..rep { lens.push(0); }
+                            }
+                            _ => return Err("invalid code length symbol".into()),
+                        }
+                    }
+                    lens.truncate(total);
+                    (HuffTree::from_lengths(&lens[..hlit])?, HuffTree::from_lengths(&lens[hlit..])?)
+                };
+
+                loop {
+                    let sym = lit_tree.decode(&mut br)?;
+                    if sym < 256 {
+                        out.push(sym as u8);
+                    } else if sym == 256 {
+                        break;
+                    } else {
+                        let li = (sym - 257) as usize;
+                        if li >= 29 { return Err("invalid length symbol".into()); }
+                        let length = LEN_BASE[li] as usize + br.read_bits(LEN_EXTRA[li])? as usize;
+                        let di = dist_tree.decode(&mut br)? as usize;
+                        if di >= 30 { return Err("invalid distance symbol".into()); }
+                        let dist = DIST_BASE[di] as usize + br.read_bits(DIST_EXTRA[di])? as usize;
+                        if dist == 0 || dist > out.len() { return Err("invalid back-reference distance".into()); }
+                        for _ in 0..length {
+                            let b = out[out.len() - dist];
+                            out.push(b);
+                        }
+                    }
+                }
+            }
+            _ => return Err("invalid deflate block type".into()),
+        }
+        if bfinal != 0 { break; }
+    }
+    Ok(out)
+}
+
+// ============================================================================
+// 1. PNG Encoder & Decoder (8-bit AND 16-bit RGBA/RGB/Grayscale!)
+// ============================================================================
+
+fn png_push_chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    let start = out.len();
+    out.extend_from_slice(tag);
+    out.extend_from_slice(data);
+    let c = crc32(&out[start..]);
+    out.extend_from_slice(&c.to_be_bytes());
+}
+
+/// Encodes `Tex2D` as a standard **PNG** in either **8-bit RGBA** or **16-bit UNORM RGBA** (`bit_depth_16 = true`)!
+pub fn encode_png(tex: &Tex2D, bit_depth_16: bool, srgb: bool) -> Vec<u8> {
+    let w = tex.width.max(1);
+    let h = tex.height.max(1);
+    let bpc = if bit_depth_16 { 2usize } else { 1usize };
+    let stride = w as usize * 4 * bpc;
+    let mut raw = Vec::with_capacity((stride + 1) * h as usize);
+
+    if bit_depth_16 {
+        let u16s = tex.pack_rgba16_unorm(srgb);
+        for y in 0..h as usize {
+            raw.push(0); // Filter None
+            let row = y * w as usize * 4;
+            for i in 0..(w as usize * 4) {
+                raw.extend_from_slice(&u16s[row + i].to_be_bytes());
+            }
+        }
+    } else {
+        let u8s = tex.pack_rgba8_dithered(srgb, true);
+        for y in 0..h as usize {
+            raw.push(0);
+            let row = y * w as usize * 4;
+            raw.extend_from_slice(&u8s[row..row + w as usize * 4]);
+        }
+    }
+
+    let mut out = Vec::with_capacity(raw.len() + 128);
+    out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    let mut ihdr = [0u8; 13];
+    ihdr[0..4].copy_from_slice(&w.to_be_bytes());
+    ihdr[4..8].copy_from_slice(&h.to_be_bytes());
+    ihdr[8] = if bit_depth_16 { 16 } else { 8 };
+    ihdr[9] = 6; // RGBA
+    png_push_chunk(&mut out, b"IHDR", &ihdr);
+    let z = zlib_encode_stored(&raw);
+    png_push_chunk(&mut out, b"IDAT", &z);
+    png_push_chunk(&mut out, b"IEND", &[]);
+    out
+}
+
+#[inline]
+fn paeth(a: u8, b: u8, c: u8) -> u8 {
+    let (ai, bi, ci) = (a as i32, b as i32, c as i32);
+    let p = ai + bi - ci;
+    let pa = (p - ai).abs();
+    let pb = (p - bi).abs();
+    let pc = (p - ci).abs();
+    if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
+}
+
+/// Decodes an 8-bit or 16-bit PNG (Gray, Gray+Alpha, RGB, RGBA, all 5 scanline filters) into linear/sRGB `Tex2D`!
+pub fn decode_png(bytes: &[u8], decode_srgb: bool) -> Result<Tex2D, String> {
+    if bytes.len() < 33 || &bytes[0..8] != b"\x89PNG\r\n\x1a\n" {
+        return Err("invalid PNG signature".into());
+    }
+    let mut pos = 8usize;
+    let (mut w, mut h, mut bit_depth, mut color_type) = (0u32, 0u32, 0u8, 0u8);
+    let mut idat = Vec::new();
+    while pos + 12 <= bytes.len() {
+        let len = u32::from_be_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+        let tag = &bytes[pos + 4..pos + 8];
+        let Some(chunk_end) = pos.checked_add(12).and_then(|v| v.checked_add(len)) else { break; };
+        if chunk_end > bytes.len() { break; }
+        let payload = &bytes[pos + 8..pos + 8 + len];
+        match tag {
+            b"IHDR" if len >= 13 => {
+                w = u32::from_be_bytes(payload[0..4].try_into().unwrap());
+                h = u32::from_be_bytes(payload[4..8].try_into().unwrap());
+                bit_depth = payload[8];
+                color_type = payload[9];
+            }
+            b"IDAT" => idat.extend_from_slice(payload),
+            b"IEND" => break,
+            _ => {}
+        }
+        pos = chunk_end;
+    }
+    if w == 0 || h == 0 || w > 32768 || h > 32768 || (bit_depth != 8 && bit_depth != 16) {
+        return Err(format!("unsupported PNG geometry/depth: {w}x{h} {bit_depth}b"));
+    }
+    let ch = match color_type {
+        0 => 1usize,
+        2 => 3usize,
+        4 => 2usize,
+        6 => 4usize,
+        _ => return Err(format!("unsupported PNG color type {color_type}")),
+    };
+    let bpp = ch * (bit_depth as usize / 8);
+    let stride = w as usize * bpp;
+    let raw = zlib_decode(&idat)?;
+    if raw.len() < h as usize * (stride + 1) {
+        return Err("truncated PNG scanlines".into());
+    }
+
+    let mut recon = vec![0u8; h as usize * stride];
+    for y in 0..h as usize {
+        let filt = raw[y * (stride + 1)];
+        let src = &raw[y * (stride + 1) + 1..y * (stride + 1) + 1 + stride];
+        let row_off = y * stride;
+        for x in 0..stride {
+            let a = if x >= bpp { recon[row_off + x - bpp] } else { 0 };
+            let b = if y > 0 { recon[row_off - stride + x] } else { 0 };
+            let c = if x >= bpp && y > 0 { recon[row_off - stride + x - bpp] } else { 0 };
+            let v = match filt {
+                0 => src[x],
+                1 => src[x].wrapping_add(a),
+                2 => src[x].wrapping_add(b),
+                3 => src[x].wrapping_add(((a as u16 + b as u16) >> 1) as u8),
+                4 => src[x].wrapping_add(paeth(a, b, c)),
+                _ => return Err(format!("invalid PNG filter {filt}")),
+            };
+            recon[row_off + x] = v;
+        }
+    }
+
+    let mut out = Tex2D::new(w, h, [0.0, 0.0, 0.0, 1.0]);
+    let conv = |v: f32| if decode_srgb { srgb_to_linear(v) } else { v };
+    for p in 0..(w as usize * h as usize) {
+        let base = p * bpp;
+        let sample = |c: usize| -> f32 {
+            if bit_depth == 16 {
+                u16::from_be_bytes([recon[base + c * 2], recon[base + c * 2 + 1]]) as f32 / 65535.0
+            } else {
+                recon[base + c] as f32 / 255.0
+            }
+        };
+        out.data[p] = match color_type {
+            0 => { let g = conv(sample(0)); [g, g, g, 1.0] }
+            4 => { let g = conv(sample(0)); [g, g, g, sample(1)] }
+            2 => [conv(sample(0)), conv(sample(1)), conv(sample(2)), 1.0],
+            6 => [conv(sample(0)), conv(sample(1)), conv(sample(2)), sample(3)],
+            _ => [0.0, 0.0, 0.0, 1.0],
+        };
+    }
+    Ok(out)
+}
+
+// ============================================================================
+// 2. OpenEXR (`.exr`) 16-bit Half-Float & 32-bit Float HDR + Arbitrary Custom Channels!
+// ============================================================================
+
+/// Encodes one or more named channels (`BTreeMap<String, Vec<f32>>` of `width * height` floats) into a standard
+/// **OpenEXR 2.0** scanline file (`use_half_float = true` -> `HALF` 16f, `false` -> `FLOAT` 32f)!
+/// Readable by Blender, Nuke, Houdini, Photoshop, and `decode_exr_channels`!
+pub fn encode_exr_channels(
+    width: u32,
+    height: u32,
+    channels: &BTreeMap<String, Vec<f32>>,
+    use_half_float: bool,
+) -> Vec<u8> {
+    let w = width.max(1);
+    let h = height.max(1);
+    let npix = (w as usize) * (h as usize);
+    let ptype: i32 = if use_half_float { 1 } else { 2 }; // 1 = HALF, 2 = FLOAT
+    let bpp: usize = if use_half_float { 2 } else { 4 };
+
+    let mut out = Vec::with_capacity(npix * channels.len() * bpp + 512);
+    // EXR Magic (0x01312f76 LE) + Version 2 (single-part scanline)
+    out.extend_from_slice(&[0x76, 0x2F, 0x31, 0x01, 0x02, 0x00, 0x00, 0x00]);
+
+    let write_attr = |buf: &mut Vec<u8>, name: &str, ty: &str, val: &[u8]| {
+        buf.extend_from_slice(name.as_bytes()); buf.push(0);
+        buf.extend_from_slice(ty.as_bytes()); buf.push(0);
+        buf.extend_from_slice(&(val.len() as i32).to_le_bytes());
+        buf.extend_from_slice(val);
+    };
+
+    // 1. `channels` attribute (alphabetically sorted by BTreeMap, required by OpenEXR spec!)
+    let mut ch_list = Vec::new();
+    for name in channels.keys() {
+        ch_list.extend_from_slice(name.as_bytes());
+        ch_list.push(0);
+        ch_list.extend_from_slice(&ptype.to_le_bytes());
+        ch_list.extend_from_slice(&[0, 0, 0, 0]); // pLinear=0 + 3 reserved
+        ch_list.extend_from_slice(&1i32.to_le_bytes()); // xSampling
+        ch_list.extend_from_slice(&1i32.to_le_bytes()); // ySampling
+    }
+    ch_list.push(0); // End of chlist
+    write_attr(&mut out, "channels", "chlist", &ch_list);
+
+    // 2. Required standard EXR header attributes
+    write_attr(&mut out, "compression", "compression", &[0u8]); // NO_COMPRESSION
+    let mut bbox = [0u8; 16];
+    bbox[0..4].copy_from_slice(&0i32.to_le_bytes());
+    bbox[4..8].copy_from_slice(&0i32.to_le_bytes());
+    bbox[8..12].copy_from_slice(&(w as i32 - 1).to_le_bytes());
+    bbox[12..16].copy_from_slice(&(h as i32 - 1).to_le_bytes());
+    write_attr(&mut out, "dataWindow", "box2i", &bbox);
+    write_attr(&mut out, "displayWindow", "box2i", &bbox);
+    write_attr(&mut out, "lineOrder", "lineOrder", &[0u8]); // INCREASING_Y
+    write_attr(&mut out, "pixelAspectRatio", "float", &1.0f32.to_le_bytes());
+    let zero_v2 = [0u8; 8];
+    write_attr(&mut out, "screenWindowCenter", "v2f", &zero_v2);
+    write_attr(&mut out, "screenWindowWidth", "float", &1.0f32.to_le_bytes());
+    out.push(0); // End of header
+
+    // 3. Scanline offset table (`h` u64 byte offsets)
+    let line_payload_bytes = (w as usize) * channels.len() * bpp;
+    let line_block_bytes = 8 + line_payload_bytes;
+    let first_line_off = (out.len() + (h as usize) * 8) as u64;
+    for y in 0..h as u64 {
+        out.extend_from_slice(&(first_line_off + y * line_block_bytes as u64).to_le_bytes());
+    }
+
+    // 4. Scanline data blocks (y: i32, payload_size: i32, then channel-planar scanline data in alphabetical order!)
+    for y in 0..h as usize {
+        out.extend_from_slice(&(y as i32).to_le_bytes());
+        out.extend_from_slice(&(line_payload_bytes as i32).to_le_bytes());
+        let row = y * w as usize;
+        for vals in channels.values() {
+            for x in 0..w as usize {
+                let v = vals.get(row + x).copied().unwrap_or(0.0);
+                if use_half_float {
+                    out.extend_from_slice(&f32_to_f16(v).to_le_bytes());
+                } else {
+                    out.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Encodes a single `Tex2D` (RGBA) directly as an OpenEXR 16-bit half-float or 32-bit float HDR image!
+pub fn encode_exr_tex2d(tex: &Tex2D, use_half_float: bool) -> Vec<u8> {
+    let n = tex.data.len();
+    let mut r = Vec::with_capacity(n);
+    let mut g = Vec::with_capacity(n);
+    let mut b = Vec::with_capacity(n);
+    let mut a = Vec::with_capacity(n);
+    for px in &tex.data {
+        r.push(px[0]); g.push(px[1]); b.push(px[2]); a.push(px[3]);
+    }
+    let mut ch = BTreeMap::new();
+    ch.insert("A".to_string(), a);
+    ch.insert("B".to_string(), b);
+    ch.insert("G".to_string(), g);
+    ch.insert("R".to_string(), r);
+    encode_exr_channels(tex.width, tex.height, &ch, use_half_float)
+}
+
+/// Encodes an entire `PbrTextureSet` — **including ALL arbitrary Custom Channels** — into a single Multi-Channel OpenEXR!
+pub fn encode_exr_pbr_set(set: &PbrTextureSet, depth: ColorDepth) -> Vec<u8> {
+    let use_half = matches!(depth, ColorDepth::F16Half);
+    let w = set.base_color.width;
+    let h = set.base_color.height;
+    let mut ch = BTreeMap::new();
+    fn push_rgba(ch: &mut BTreeMap<String, Vec<f32>>, prefix: &str, tex: &Tex2D) {
+        let n = tex.data.len();
+        let (mut r, mut g, mut b, mut a) = (Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n));
+        for px in &tex.data { r.push(px[0]); g.push(px[1]); b.push(px[2]); a.push(px[3]); }
+        if prefix.is_empty() {
+            ch.insert("R".into(), r); ch.insert("G".into(), g); ch.insert("B".into(), b); ch.insert("A".into(), a);
+        } else {
+            ch.insert(format!("{prefix}.R"), r); ch.insert(format!("{prefix}.G"), g);
+            ch.insert(format!("{prefix}.B"), b); ch.insert(format!("{prefix}.A"), a);
+        }
+    }
+    push_rgba(&mut ch, "", &set.base_color);
+    push_rgba(&mut ch, "normal", &set.normal);
+    push_rgba(&mut ch, "emissive", &set.emissive);
+    ch.insert("metallic.Y".into(), set.metallic.data.iter().map(|p| p[0]).collect());
+    ch.insert("roughness.Y".into(), set.roughness.data.iter().map(|p| p[0]).collect());
+    ch.insert("height.Y".into(), set.height.data.iter().map(|p| p[0]).collect());
+    ch.insert("ao.Y".into(), set.ao.data.iter().map(|p| p[0]).collect());
+    for (name, ctex) in &set.custom {
+        push_rgba(&mut ch, name, ctex);
+    }
+    encode_exr_channels(w, h, &ch, use_half)
+}
+
+/// Decodes a scanline uncompressed OpenEXR (`.exr`, `HALF` 16f or `FLOAT` 32f, arbitrary custom channels)!
+pub fn decode_exr_channels(bytes: &[u8]) -> Result<(u32, u32, BTreeMap<String, Vec<f32>>), String> {
+    if bytes.len() < 16 || &bytes[0..4] != &[0x76, 0x2F, 0x31, 0x01] {
+        return Err("invalid OpenEXR magic".into());
+    }
+    let mut pos = 8usize;
+    let read_cstr = |b: &[u8], p: &mut usize| -> Result<String, String> {
+        let s = *p;
+        while *p < b.len() && b[*p] != 0 { *p += 1; }
+        if *p >= b.len() { return Err("unterminated EXR string".into()); }
+        let out = String::from_utf8_lossy(&b[s..*p]).to_string();
+        *p += 1;
+        Ok(out)
+    };
+
+    let mut ch_meta: Vec<(String, i32)> = Vec::new();
+    let mut data_win = [0i32; 4];
+    let mut compression = 0u8;
+
+    while pos < bytes.len() {
+        if bytes[pos] == 0 { pos += 1; break; }
+        let name = read_cstr(bytes, &mut pos)?;
+        let _ty = read_cstr(bytes, &mut pos)?;
+        if pos + 4 > bytes.len() { return Err("truncated EXR attr size".into()); }
+        let sz_i = i32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap());
+        if sz_i < 0 { return Err("negative EXR attr size".into()); }
+        let sz = sz_i as usize;
+        pos += 4;
+        if pos.checked_add(sz).is_none_or(|end| end > bytes.len()) { return Err("truncated EXR attr payload".into()); }
+        let val = &bytes[pos..pos + sz];
+        match name.as_str() {
+            "channels" => {
+                let mut cp = 0usize;
+                while cp < val.len() && val[cp] != 0 {
+                    let cname = read_cstr(val, &mut cp)?;
+                    if cp + 16 > val.len() { break; }
+                    let ptype = i32::from_le_bytes(val[cp..cp + 4].try_into().unwrap());
+                    cp += 16;
+                    ch_meta.push((cname, ptype));
+                }
+            }
+            "dataWindow" if sz >= 16 => {
+                for k in 0..4 { data_win[k] = i32::from_le_bytes(val[k * 4..k * 4 + 4].try_into().unwrap()); }
+            }
+            "compression" if sz >= 1 => compression = val[0],
+            _ => {}
+        }
+        pos += sz;
+    }
+    if compression != 0 {
+        return Err(format!("EXR compression mode {compression} not supported (use uncompressed scanline)"));
+    }
+    let w64 = (data_win[2] as i64) - (data_win[0] as i64) + 1;
+    let h64 = (data_win[3] as i64) - (data_win[1] as i64) + 1;
+    if w64 <= 0 || h64 <= 0 || w64 > 32768 || h64 > 32768 || ch_meta.is_empty() {
+        return Err("empty or invalid EXR dimensions or channels".into());
+    }
+    let (w, h) = (w64 as u32, h64 as u32);
+    let npix = (w as usize) * (h as usize);
+    let mut out_chs: Vec<Vec<f32>> = vec![vec![0.0f32; npix]; ch_meta.len()];
+
+    if pos.checked_add((h as usize) * 8).is_none_or(|end| end > bytes.len()) { return Err("truncated EXR offset table".into()); }
+    for row_i in 0..h as usize {
+        let off = u64::from_le_bytes(bytes[pos + row_i * 8..pos + row_i * 8 + 8].try_into().unwrap()) as usize;
+        if off.checked_add(8).is_none_or(|end| end > bytes.len()) { return Err("truncated EXR scanline header".into()); }
+        let y_coord = (i32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()) as i64) - (data_win[1] as i64);
+        let payload_i = i32::from_le_bytes(bytes[off + 4..off + 8].try_into().unwrap());
+        if payload_i < 0 { return Err("negative EXR scanline payload".into()); }
+        let payload_sz = payload_i as usize;
+        if y_coord < 0 || y_coord >= h as i64 || off.checked_add(8).and_then(|v| v.checked_add(payload_sz)).is_none_or(|end| end > bytes.len()) {
+            return Err("invalid EXR scanline bounds".into());
+        }
+        let mut dp = off + 8;
+        let row_base = (y_coord as usize) * (w as usize);
+        for (ci, &(_, ptype)) in ch_meta.iter().enumerate() {
+            match ptype {
+                1 => { // HALF
+                    for x in 0..w as usize {
+                        let bits = u16::from_le_bytes([bytes[dp], bytes[dp + 1]]);
+                        out_chs[ci][row_base + x] = f16_to_f32(bits);
+                        dp += 2;
+                    }
+                }
+                2 => { // FLOAT
+                    for x in 0..w as usize {
+                        out_chs[ci][row_base + x] = f32::from_le_bytes(bytes[dp..dp + 4].try_into().unwrap());
+                        dp += 4;
+                    }
+                }
+                0 => { // UINT
+                    for x in 0..w as usize {
+                        out_chs[ci][row_base + x] = u32::from_le_bytes(bytes[dp..dp + 4].try_into().unwrap()) as f32;
+                        dp += 4;
+                    }
+                }
+                _ => return Err(format!("unknown EXR pixel type {ptype}")),
+            }
+        }
+    }
+
+    let mut map = BTreeMap::new();
+    for ((name, _), data) in ch_meta.into_iter().zip(out_chs.into_iter()) {
+        map.insert(name, data);
+    }
+    Ok((w, h, map))
+}
+
+/// Decodes RGBA channels from an OpenEXR file directly into an HDR `Tex2D`!
+pub fn decode_exr_tex2d(bytes: &[u8]) -> Result<Tex2D, String> {
+    let (w, h, ch) = decode_exr_channels(bytes)?;
+    let n = (w as usize) * (h as usize);
+    let r = ch.get("R").or_else(|| ch.get("Y"));
+    let g = ch.get("G").or(r);
+    let b = ch.get("B").or(r);
+    let a = ch.get("A");
+    let mut tex = Tex2D::new(w, h, [0.0, 0.0, 0.0, 1.0]);
+    for i in 0..n {
+        tex.data[i] = [
+            r.and_then(|v| v.get(i).copied()).unwrap_or(0.0),
+            g.and_then(|v| v.get(i).copied()).unwrap_or(0.0),
+            b.and_then(|v| v.get(i).copied()).unwrap_or(0.0),
+            a.and_then(|v| v.get(i).copied()).unwrap_or(1.0),
+        ];
+    }
+    Ok(tex)
+}
+
+// ============================================================================
+// 3. Radiance HDR (`.hdr` RGBE) & TGA (24/32-bit)
+// ============================================================================
+
+/// Encodes an unclamped HDR `Tex2D` into **Radiance `.hdr` (RGBE)** format!
+pub fn encode_hdr_rgbe(tex: &Tex2D) -> Vec<u8> {
+    let mut out = format!("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y {} +X {}\n", tex.height, tex.width).into_bytes();
+    out.reserve(tex.data.len() * 4);
+    for px in &tex.data {
+        let r = px[0].max(0.0);
+        let g = px[1].max(0.0);
+        let b = px[2].max(0.0);
+        let max_c = r.max(g).max(b);
+        if max_c < 1e-32 {
+            out.extend_from_slice(&[0, 0, 0, 0]);
+        } else {
+            let exp = max_c.log2().floor() as i32 + 1;
+            let scale = 2.0f32.powi(-exp) * 256.0;
+            out.push((r * scale).clamp(0.0, 255.0) as u8);
+            out.push((g * scale).clamp(0.0, 255.0) as u8);
+            out.push((b * scale).clamp(0.0, 255.0) as u8);
+            out.push((exp + 128).clamp(0, 255) as u8);
+        }
+    }
+    out
+}
+
+/// Decodes both uncompressed AND New-Style RLE **Radiance `.hdr` (RGBE)** images into unclamped HDR `Tex2D`!
+pub fn decode_hdr_rgbe(bytes: &[u8]) -> Result<Tex2D, String> {
+    let mut pos = 0usize;
+    let mut w = 0u32;
+    let mut h = 0u32;
+    let mut past_blank = false;
+    while pos < bytes.len() {
+        let line_start = pos;
+        while pos < bytes.len() && bytes[pos] != b'\n' { pos += 1; }
+        let line = String::from_utf8_lossy(&bytes[line_start..pos]).trim().to_string();
+        if pos < bytes.len() { pos += 1; }
+        if !past_blank {
+            if line.is_empty() { past_blank = true; }
+            continue;
+        }
+        let toks: Vec<&str> = line.split_whitespace().collect();
+        if toks.len() >= 4 {
+            h = toks[1].parse().unwrap_or(0);
+            w = toks[3].parse().unwrap_or(0);
+        }
+        break;
+    }
+    if w == 0 || h == 0 || w > 32768 || h > 32768 {
+        return Err("invalid Radiance HDR dimensions".into());
+    }
+    let mut tex = Tex2D::new(w, h, [0.0, 0.0, 0.0, 1.0]);
+    let mut scan = vec![[0u8; 4]; w as usize];
+    for y in 0..h as usize {
+        if pos + 4 > bytes.len() {
+            return Err("truncated Radiance HDR scanline".into());
+        }
+        let is_new_rle = w >= 8
+            && w <= 0x7fff
+            && bytes[pos] == 2
+            && bytes[pos + 1] == 2
+            && (((bytes[pos + 2] as u32) << 8) | bytes[pos + 3] as u32) == w;
+        if is_new_rle {
+            pos += 4;
+            for ch in 0..4 {
+                let mut x = 0usize;
+                while x < w as usize {
+                    if pos >= bytes.len() { return Err("truncated HDR RLE stream".into()); }
+                    let code = bytes[pos];
+                    pos += 1;
+                    if code > 128 {
+                        let count = (code - 128) as usize;
+                        if pos >= bytes.len() || x + count > w as usize { return Err("invalid HDR RLE run".into()); }
+                        let val = bytes[pos];
+                        pos += 1;
+                        for k in 0..count { scan[x + k][ch] = val; }
+                        x += count;
+                    } else {
+                        let count = code as usize;
+                        if count == 0 || pos + count > bytes.len() || x + count > w as usize { return Err("invalid HDR RLE literal".into()); }
+                        for k in 0..count { scan[x + k][ch] = bytes[pos + k]; }
+                        pos += count;
+                        x += count;
+                    }
+                }
+            }
+        } else {
+            if pos + (w as usize) * 4 > bytes.len() {
+                return Err("truncated uncompressed Radiance HDR scanline".into());
+            }
+            for x in 0..w as usize {
+                scan[x] = [bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]];
+                pos += 4;
+            }
+        }
+        let row_base = y * w as usize;
+        for (x, b) in scan.iter().enumerate() {
+            if b[3] == 0 {
+                tex.data[row_base + x] = [0.0, 0.0, 0.0, 1.0];
+            } else {
+                let f = 2.0f32.powi(b[3] as i32 - 128 - 8);
+                tex.data[row_base + x] = [(b[0] as f32 + 0.5) * f, (b[1] as f32 + 0.5) * f, (b[2] as f32 + 0.5) * f, 1.0];
+            }
+        }
+    }
+    Ok(tex)
+}
+
+/// Encodes `Tex2D` as a standard 32-bit uncompressed **TGA** (BGRA, top-left origin)!
+pub fn encode_tga(tex: &Tex2D, srgb: bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(18 + tex.data.len() * 4);
+    let mut hdr = [0u8; 18];
+    hdr[2] = 2; // uncompressed true-color
+    hdr[12..14].copy_from_slice(&(tex.width as u16).to_le_bytes());
+    hdr[14..16].copy_from_slice(&(tex.height as u16).to_le_bytes());
+    hdr[16] = 32;
+    hdr[17] = 0x28; // top-left origin + 8-bit alpha
+    out.extend_from_slice(&hdr);
+    for px in &tex.data {
+        let c = |v: f32| {
+            let x = if srgb { linear_to_srgb(v.clamp(0.0, 1.0)) } else { v.clamp(0.0, 1.0) };
+            (x * 255.0 + 0.5) as u8
+        };
+        out.extend_from_slice(&[c(px[2]), c(px[1]), c(px[0]), (px[3].clamp(0.0, 1.0) * 255.0 + 0.5) as u8]);
+    }
+    out
+}
+
+/// Decodes a 24-bit or 32-bit uncompressed (Type 2) OR RLE (Type 10) **TGA** into `Tex2D`!
+pub fn decode_tga(bytes: &[u8], decode_srgb: bool) -> Result<Tex2D, String> {
+    if bytes.len() < 18 || (bytes[2] != 2 && bytes[2] != 10) { return Err("unsupported TGA header".into()); }
+    let is_rle = bytes[2] == 10;
+    let id_len = bytes[0] as usize;
+    let w = u16::from_le_bytes([bytes[12], bytes[13]]) as u32;
+    let h = u16::from_le_bytes([bytes[14], bytes[15]]) as u32;
+    let bpp = bytes[16] as usize / 8;
+    let top_origin = (bytes[17] & 0x20) != 0;
+    let start = 18 + id_len;
+    if (bpp != 3 && bpp != 4) || w == 0 || h == 0 || w > 32768 || h > 32768 || start > bytes.len() {
+        return Err("invalid or truncated TGA payload".into());
+    }
+    let total_pix = (w as usize) * (h as usize);
+    let mut raw = Vec::with_capacity(total_pix * bpp);
+    if !is_rle {
+        if start + total_pix * bpp > bytes.len() {
+            return Err("truncated uncompressed TGA payload".into());
+        }
+        raw.extend_from_slice(&bytes[start..start + total_pix * bpp]);
+    } else {
+        let mut p = start;
+        while raw.len() < total_pix * bpp {
+            if p >= bytes.len() { return Err("truncated RLE TGA".into()); }
+            let hdr = bytes[p];
+            p += 1;
+            let count = (hdr & 0x7F) as usize + 1;
+            if (hdr & 0x80) != 0 {
+                if p + bpp > bytes.len() { return Err("truncated RLE TGA packet".into()); }
+                for _ in 0..count {
+                    if raw.len() + bpp <= total_pix * bpp {
+                        raw.extend_from_slice(&bytes[p..p + bpp]);
+                    }
+                }
+                p += bpp;
+            } else {
+                let nbytes = count * bpp;
+                if p + nbytes > bytes.len() { return Err("truncated RLE TGA raw packet".into()); }
+                let take = nbytes.min(total_pix * bpp - raw.len());
+                raw.extend_from_slice(&bytes[p..p + take]);
+                p += nbytes;
+            }
+        }
+    }
+    let mut tex = Tex2D::new(w, h, [0.0, 0.0, 0.0, 1.0]);
+    let conv = |v: f32| if decode_srgb { srgb_to_linear(v) } else { v };
+    for y in 0..h as usize {
+        let dst_y = if top_origin { y } else { h as usize - 1 - y };
+        for x in 0..w as usize {
+            let off = (y * w as usize + x) * bpp;
+            let b = conv(raw[off] as f32 / 255.0);
+            let g = conv(raw[off + 1] as f32 / 255.0);
+            let r = conv(raw[off + 2] as f32 / 255.0);
+            let a = if bpp == 4 { raw[off + 3] as f32 / 255.0 } else { 1.0 };
+            tex.data[dst_y * w as usize + x] = [r, g, b, a];
+        }
+    }
+    Ok(tex)
+}

@@ -75,6 +75,31 @@ pub struct Mesh {
     pub undo: UndoStack,
 }
 
+impl Clone for Mesh {
+    fn clone(&self) -> Self {
+        Self {
+            name: self.name.clone(),
+            mode: self.mode,
+            transform: self.transform,
+            visible: self.visible,
+            geom: self.geom.clone(),
+            topo: self.topo.clone(),
+            attrs: self.attrs.clone(),
+            pbvh: Pbvh::default(),
+            ray_bvh: RayBvh::default(),
+            stroke: SculptStroke::default(),
+            stroke_runner: StrokeRunner::new(StrokeConfig::default()),
+            multires: self.multires.clone(),
+            sculpt_layers: self.sculpt_layers.clone(),
+            shape_keys: self.shape_keys.clone(),
+            modifiers: self.modifiers.clone(),
+            skin: self.skin.clone(),
+            dirty: DirtyTracker::default(),
+            undo: UndoStack::default(),
+        }
+    }
+}
+
 impl Mesh {
     pub const IDENTITY_MAT4: [f32; 16] = [
         1.0, 0.0, 0.0, 0.0,
