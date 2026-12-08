@@ -15,6 +15,7 @@ pub mod geometry;
 pub mod io;
 pub mod material_graph;
 pub mod material_layers;
+pub mod menu_ops;
 pub mod modifiers;
 pub mod multires;
 pub mod paint;
@@ -61,6 +62,7 @@ pub use material_layers::{
     MultiChannelBrush, PainterTool, ParticleBrushKind, PbrChannelMask, PolygonFillMode,
     ProjectionMode, UdimMaterialStack,
 };
+pub use menu_ops::{OriginMode, SortElementsMode, WeightedNormalMode};
 pub use modifiers::{Modifier, ModifierEntry, ModifierStack, SimpleDeformMode};
 pub use multires::{MultiresLevel, MultiresStack};
 pub use paint::{GradientKind, PaintBlendMode, PaintBrushKind, PaintBrushParams, TextureTile, UdimTextureSet};
@@ -1865,5 +1867,152 @@ mod tests {
         base_box.mesh_boolean(&top_box.geom, BooleanOp::Union);
         let aud_u = base_box.audit_mesh();
         assert!((aud_u.signed_volume - 16.0).abs() < 0.1, "Flush coplanar union of two 2x2x2 cubes must have volume 16.0, got {:.3}!", aud_u.signed_volume);
+    }
+
+    #[test]
+    fn all_blender5_menu_ops_normals_cleanup_topology_sculpt_and_uv() {
+        // 1. Normals & Shading Menu: Recalculate Inside, Weighted Normals, Smooth Normals, Spherize Normals, Shade Smooth/Flat/AutoSmooth
+        let mut cube = primitives::make_cube(2.0);
+        assert!(cube.audit_mesh().signed_volume > 7.9);
+        cube.recalculate_normals_inside();
+        assert!(cube.audit_mesh().signed_volume < -7.9, "Recalculate Inside must invert closed volume negative!");
+        cube.recalculate_normals_outside();
+        assert!(cube.audit_mesh().signed_volume > 7.9);
+        assert_eq!(cube.compute_weighted_normals(WeightedNormalMode::AreaAndAngle, 1.0), 8);
+        assert_eq!(cube.smooth_normals(0.5, 2), 8);
+        assert_eq!(cube.spherize_normals([0.0, 0.0, 0.0], 1.0), 8);
+        assert_eq!(cube.shade_faces(true), 6);
+        assert_eq!(cube.shade_auto_smooth(60.0f32.to_radians()), 12);
+
+        // 2. Clean Up: Delete Loose & Make Planar Faces
+        let mut loose = primitives::make_cube(2.0);
+        loose.geom.push_vertex([10.0, 10.0, 10.0]); // loose orphan vertex
+        loose.geom.push_vertex([11.0, 10.0, 10.0]);
+        loose.topo = None;
+        let dl = loose.delete_loose();
+        assert_eq!(dl.vert_count, 8, "Delete Loose must remove orphan vertices!");
+
+        let mut warped = primitives::make_grid(2.0, 2.0, 2, 2);
+        warped.geom.py[4] = 0.4; // pull center vertex out of plane -> all 4 quads become twisted non-planar saddles!
+        assert!(warped.make_planar_faces(0.8, 16) >= 4);
+        // Verify quad 0 `(0,3,4,1)` is now planar: signed tetrahedron volume of its 4 corners must be ~0!
+        let p = |i: usize| [warped.geom.px[i], warped.geom.py[i], warped.geom.pz[i]];
+        let (p0, p1, p2, p3) = (p(0), p(3), p(4), p(1));
+        let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+        let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+        let e3 = [p3[0] - p0[0], p3[1] - p0[1], p3[2] - p0[2]];
+        let det = e1[0] * (e2[1] * e3[2] - e2[2] * e3[1])
+            - e1[1] * (e2[0] * e3[2] - e2[2] * e3[0])
+            + e1[2] * (e2[0] * e3[1] - e2[1] * e3[0]);
+        assert!(det.abs() < 0.02, "Make Planar Faces must flatten twisted quad to coplanar (det={det:.5})!");
+
+        // 3. Snap to Symmetry, Split Selection, Separate by Loose Parts & by Material, Merge at Center
+        let mut asym = primitives::make_cube(2.0);
+        asym.geom.px[0] -= 0.04; // slightly break X symmetry on one corner
+        assert!(asym.snap_to_symmetry(0, 0.15, 1.0, true) >= 4);
+        let mut split_m = primitives::make_grid(2.0, 2.0, 2, 2);
+        split_m.ensure_topology();
+        split_m.attrs.face_select.set(0, true);
+        let sp_res = split_m.split_selection();
+        assert!(sp_res.vert_count > 9, "Split Selection must duplicate boundary verts of selected face!");
+        let parts = split_m.separate_by_loose_parts();
+        assert_eq!(parts.len(), 2, "After Split Selection, Separate by Loose Parts must produce 2 shells!");
+
+        let mut mat_m = primitives::make_grid(2.0, 2.0, 2, 2);
+        if let AttrColumn::U32(mc) = mat_m.attrs.ensure_column(AttrDomain::Face, semantic::MATERIAL_SLOT, AttrType::U32, 4) {
+            mc[0] = 0; mc[1] = 0; mc[2] = 1; mc[3] = 1;
+        }
+        assert_eq!(mat_m.separate_by_material().len(), 2);
+
+        let mut merge_m = primitives::make_grid(2.0, 2.0, 2, 2);
+        merge_m.ensure_topology();
+        merge_m.attrs.vert_select.set(0, true);
+        merge_m.attrs.vert_select.set(1, true);
+        let mres = merge_m.merge_selected_at_center();
+        assert_eq!(mres.vert_count, 8, "Merge at Center of 2 verts must reduce 9 -> 8 verts!");
+
+        // 4. Bend, Flatten to Plane, Sort Elements, Set Origin
+        let mut bar = primitives::make_grid(4.0, 1.0, 8, 2);
+        assert_eq!(bar.bend_selected([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], std::f32::consts::FRAC_PI_2), 27);
+        assert!(bar.geom.py.iter().copied().fold(0.0f32, f32::max) > 0.3, "Bend must curve bar upward in +Y!");
+        assert_eq!(bar.flatten_selected_to_plane([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], 1.0), 27);
+        assert!(bar.geom.py.iter().all(|&y| y.abs() < 1e-4));
+        assert_eq!(bar.sort_elements(SelectionDomain::Vertex, SortElementsMode::ViewAxis, [1.0, 0.0, 0.0], 1), 27);
+        assert!(bar.geom.px[0] <= bar.geom.px[26]);
+
+        let mut off_cube = primitives::make_cube(2.0);
+        for x in &mut off_cube.geom.px { *x += 5.0; }
+        for y in &mut off_cube.geom.py { *y += 3.0; }
+        let org = off_cube.set_origin(OriginMode::CenterOfMassVolume);
+        assert!((org[0] - 5.0).abs() < 1e-3 && (org[1] - 3.0).abs() < 1e-3);
+        assert!(off_cube.geom.aabb.center()[0].abs() < 1e-3);
+
+        // 5. Vertex/Edge/Face/Select Menus: Extrude Verts, Connect Pairs, Blend/Propagate Shape, Rotate Edge, Beautify Fill, Un-Subdivide, Side of Active
+        let mut ev = primitives::make_cube(2.0);
+        ev.ensure_topology();
+        ev.attrs.vert_select.set(0, true);
+        let ev_res = ev.extrude_selected_vertices([0.0, 1.0, 0.0]);
+        assert_eq!(ev_res.vert_count, 9);
+
+        let mut quad1 = primitives::make_grid(2.0, 2.0, 1, 1);
+        quad1.ensure_topology();
+        quad1.attrs.vert_select.set(0, true);
+        quad1.attrs.vert_select.set(3, true); // opposite diagonal corners of quad!
+        let cp = quad1.connect_vertex_pairs();
+        assert_eq!(cp.face_count, 2, "Connect Vertex Pairs across quad diagonal must split 1 quad into 2 tris!");
+
+        let mut sk_m = primitives::make_cube(2.0);
+        sk_m.shape_keys.capture_basis(&sk_m.geom);
+        sk_m.geom.py[0] += 1.0;
+        let k0 = sk_m.add_shape_key_from_current("Tall");
+        sk_m.geom.py[0] -= 1.0;
+        assert_eq!(sk_m.blend_from_shape(k0, 0.5, false), 8);
+        assert!((sk_m.geom.py[0] - (-0.5)).abs() < 1e-3);
+        assert_eq!(sk_m.propagate_to_shapes(), 8);
+
+        // Rotate Edge + Beautify Fill on a stretched quad split along its LONG skinny diagonal!
+        let mut skinny = Mesh::from_triangles("Skinny", &[
+            0.0, 0.0, 0.0,   4.0, 0.0, 0.0,   4.0, 0.5, 0.0,   0.0, 0.5, 0.0,
+        ], &[0, 1, 2, 0, 2, 3]); // diagonal (0,2) vs shorter (1,3) — both same length on rectangle, skew it!
+        skinny.geom.px[2] = 1.0; // diamond-like quad: diagonal (0,2) = sqrt(1.25), (1,3) = sqrt(16.25)! Wait: flip to bad diag (1,3) first!
+        let mut bad_quad = Mesh::from_triangles("BadQuad", &[
+            0.0, 0.0, 0.0,   2.0, 0.0, 0.0,   2.0, 0.25, 0.0,   0.0, 0.25, 0.0,
+        ], &[0, 1, 3, 1, 2, 3]);
+        // Skew vertex 2 left so (0,2) is much shorter than (1,3):
+        bad_quad.geom.px[2] = 0.5;
+        bad_quad.geom.py[2] = 0.5;
+        bad_quad.geom.px[1] = 2.0;
+        bad_quad.geom.py[1] = 0.0;
+        bad_quad.geom.px[3] = -1.5;
+        bad_quad.geom.py[3] = 0.5;
+        assert!(bad_quad.beautify_fill(45.0f32.to_radians(), 4) >= 1, "Beautify Fill must flip skinny diagonal to Delaunay!");
+        bad_quad.ensure_topology();
+        let shared_e = (0..bad_quad.topo.as_ref().unwrap().edge_v0.len() as u32)
+            .find(|&e| {
+                let hm = bad_quad.topo.as_ref().unwrap();
+                let a = hm.edge_v0[e as usize];
+                let b = hm.edge_v1[e as usize];
+                (a == 0 && b == 2) || (a == 2 && b == 0)
+            })
+            .unwrap();
+        assert!(bad_quad.rotate_edge(shared_e, true));
+
+        let mut g8 = primitives::make_grid(4.0, 4.0, 6, 6);
+        let unsub = g8.unsubdivide(1);
+        assert!(unsub.face_count < 36, "Un-Subdivide must reduce 36 quads -> {}, got {}", unsub.face_count, unsub.face_count);
+
+        let mut side_m = primitives::make_grid(4.0, 4.0, 4, 4);
+        assert!(side_m.select_side_of_active(SelectionDomain::Vertex, 12, 0, true, 1e-4) == 15);
+
+        // 6. Sculpt Mask Sharpen, Face Set from Masked + Extract, UV Rip & Randomize Islands
+        let mut sm = primitives::make_grid(2.0, 2.0, 4, 4);
+        sm.mask_fill(0.75);
+        assert_eq!(sm.mask_sharpen(2.0), 25);
+        let m_val = sm.attrs.get_f32(AttrDomain::Vertex, semantic::SCULPT_MASK).unwrap()[0];
+        assert!(m_val > 0.99, "Mask Sharpen must push 0.75 -> 1.0, got {m_val}");
+        assert_eq!(sm.face_set_from_masked(0.5, 7), 16);
+        assert!(sm.face_set_extract(7).is_some());
+        assert_eq!(sm.uv_rip_corners(&[0, 1, 2], [0.1, 0.1]), 3);
+        assert!(sm.uv_randomize_islands([0.1, 0.1], 0.5, [0.8, 1.2], 42) >= 1);
     }
 }

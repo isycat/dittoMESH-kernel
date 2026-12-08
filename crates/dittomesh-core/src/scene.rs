@@ -2062,6 +2062,132 @@ impl Mesh {
         }
     }
 
+    // --- Complete Blender 5.3 Menu Algorithm Suite (`menu_ops.rs`) ---
+
+    pub fn recalculate_normals_inside(&mut self) -> EditResult {
+        crate::menu_ops::recalculate_normals_inside(self)
+    }
+
+    pub fn compute_weighted_normals(&mut self, mode: crate::menu_ops::WeightedNormalMode, weight_power: f32) -> u32 {
+        crate::menu_ops::compute_weighted_normals(self, mode, weight_power)
+    }
+
+    pub fn smooth_normals(&mut self, factor: f32, iterations: u32) -> u32 {
+        crate::menu_ops::smooth_normals(self, factor, iterations)
+    }
+
+    pub fn spherize_normals(&mut self, center: [f32; 3], factor: f32) -> u32 {
+        crate::menu_ops::spherize_normals(self, center, factor)
+    }
+
+    pub fn shade_faces(&mut self, smooth: bool) -> u32 {
+        crate::menu_ops::shade_faces(self, smooth)
+    }
+
+    pub fn shade_auto_smooth(&mut self, angle_rad: f32) -> u32 {
+        crate::menu_ops::shade_auto_smooth(self, angle_rad)
+    }
+
+    pub fn delete_loose(&mut self) -> EditResult {
+        crate::menu_ops::delete_loose(self)
+    }
+
+    pub fn make_planar_faces(&mut self, factor: f32, iterations: u32) -> u32 {
+        crate::menu_ops::make_planar_faces(self, factor, iterations)
+    }
+
+    pub fn snap_to_symmetry(&mut self, axis: u32, threshold: f32, factor: f32, positive_to_negative: bool) -> u32 {
+        crate::menu_ops::snap_to_symmetry(self, axis, threshold, factor, positive_to_negative)
+    }
+
+    pub fn split_selection(&mut self) -> EditResult {
+        crate::menu_ops::split_selection(self)
+    }
+
+    pub fn separate_by_loose_parts(&self) -> Vec<Mesh> {
+        crate::menu_ops::separate_by_loose_parts(self)
+    }
+
+    pub fn separate_by_material(&self) -> Vec<Mesh> {
+        crate::menu_ops::separate_by_material(self)
+    }
+
+    pub fn merge_selected_at_center(&mut self) -> EditResult {
+        crate::menu_ops::merge_selected_at_center(self)
+    }
+
+    pub fn merge_selected_at_point(&mut self, target: [f32; 3]) -> EditResult {
+        crate::menu_ops::merge_selected_at_point(self, target)
+    }
+
+    pub fn bend_selected(&mut self, pivot: [f32; 3], tangent_axis: [f32; 3], normal_axis: [f32; 3], angle_rad: f32) -> u32 {
+        crate::menu_ops::bend_selected(self, pivot, tangent_axis, normal_axis, angle_rad)
+    }
+
+    pub fn flatten_selected_to_plane(&mut self, plane_origin: [f32; 3], plane_normal: [f32; 3], factor: f32) -> u32 {
+        crate::menu_ops::flatten_selected_to_plane(self, plane_origin, plane_normal, factor)
+    }
+
+    pub fn sort_elements(&mut self, domain: crate::selection::SelectionDomain, mode: crate::menu_ops::SortElementsMode, axis_or_cursor: [f32; 3], seed: u32) -> u32 {
+        crate::menu_ops::sort_elements(self, domain, mode, axis_or_cursor, seed)
+    }
+
+    pub fn set_origin(&mut self, mode: crate::menu_ops::OriginMode) -> [f32; 3] {
+        crate::menu_ops::set_origin(self, mode)
+    }
+
+    pub fn extrude_selected_vertices(&mut self, offset: [f32; 3]) -> EditResult {
+        crate::menu_ops::extrude_selected_vertices(self, offset)
+    }
+
+    pub fn connect_vertex_pairs(&mut self) -> EditResult {
+        crate::menu_ops::connect_vertex_pairs(self)
+    }
+
+    pub fn blend_from_shape(&mut self, key_index: usize, factor: f32, add_mode: bool) -> u32 {
+        crate::menu_ops::blend_from_shape(self, key_index, factor, add_mode)
+    }
+
+    pub fn propagate_to_shapes(&mut self) -> u32 {
+        crate::menu_ops::propagate_to_shapes(self)
+    }
+
+    pub fn rotate_edge(&mut self, edge_id: u32, cw: bool) -> bool {
+        crate::menu_ops::rotate_edge(self, edge_id, cw)
+    }
+
+    pub fn beautify_fill(&mut self, max_angle_rad: f32, max_passes: u32) -> u32 {
+        crate::menu_ops::beautify_fill(self, max_angle_rad, max_passes)
+    }
+
+    pub fn unsubdivide(&mut self, iterations: u32) -> EditResult {
+        crate::menu_ops::unsubdivide(self, iterations)
+    }
+
+    pub fn select_side_of_active(&mut self, domain: crate::selection::SelectionDomain, active_idx: u32, axis: u32, positive_side: bool, threshold: f32) -> u32 {
+        crate::menu_ops::select_side_of_active(self, domain, active_idx, axis, positive_side, threshold)
+    }
+
+    pub fn mask_sharpen(&mut self, contrast: f32) -> u32 {
+        crate::menu_ops::mask_sharpen(self, contrast)
+    }
+
+    pub fn face_set_from_masked(&mut self, threshold: f32, new_face_set_id: i32) -> u32 {
+        crate::menu_ops::face_set_from_masked(self, threshold, new_face_set_id)
+    }
+
+    pub fn face_set_extract(&self, face_set_id: i32) -> Option<Mesh> {
+        crate::menu_ops::face_set_extract(self, face_set_id)
+    }
+
+    pub fn uv_rip_corners(&mut self, selected_corners: &[u32], delta_uv: [f32; 2]) -> usize {
+        crate::menu_ops::uv_rip_corners(self, selected_corners, delta_uv)
+    }
+
+    pub fn uv_randomize_islands(&mut self, max_offset: [f32; 2], max_rot_rad: f32, scale_range: [f32; 2], seed: u32) -> usize {
+        crate::menu_ops::uv_randomize_islands(self, max_offset, max_rot_rad, scale_range, seed)
+    }
+
     // --- Zero-Copy Render Sync (moonshine 48B layout + raw SoA) ---
 
     pub fn sync_moonshine_render_buffer(&mut self) -> &[DirtyRange] {
