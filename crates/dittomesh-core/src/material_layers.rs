@@ -1600,6 +1600,155 @@ impl MaterialLayerStack {
         hits
     }
 
+    /// **3D Hard-Edged Oriented Box / Decal Projection Paint**: projects a crisp 3D rectangle/box
+    /// `(origin, right_axis, up_axis, fwd_axis, half_extents)` directly from 3D world space onto UV texels
+    /// via exact barycentric triangle rasterization (with optional front-face normal gating `dot(N, fwd) >= min_ndotf`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint_3d_box_projection(
+        &mut self,
+        mesh: &Mesh,
+        layer_id: u32,
+        origin: [f32; 3],
+        right_axis: [f32; 3],
+        up_axis: [f32; 3],
+        fwd_axis: [f32; 3],
+        half_extents: [f32; 3],
+        min_ndotf: f32,
+        brush: MultiChannelBrush,
+    ) -> u32 {
+        let w = self.width;
+        let h = self.height;
+        let wu = w as usize;
+        let wf = w as f32;
+        let hf = h as f32;
+        let tc = mesh.geom.tri_count();
+        if tc == 0 { return 0; }
+        let corner_uvs = mesh.attrs.get_vec2(AttrDomain::Corner, semantic::UV0).filter(|u| u.len() == tc * 3);
+        let vert_uvs = mesh.attrs.get_vec2(AttrDomain::Vertex, semantic::UV0);
+        if corner_uvs.is_none() && vert_uvs.is_none() { return 0; }
+        let Some(layer) = self.get_layer_mut(layer_id) else { return 0; };
+        let MaterialLayerKind::Paint { channels, paint_alpha } = &mut layer.kind else { return 0; };
+
+        let r_ax = normalize3(right_axis);
+        let u_ax = normalize3(up_axis);
+        let f_ax = normalize3(fwd_axis);
+        let g = &mesh.geom;
+        let mut hits = 0u32;
+        let (mut min_x, mut min_y, mut max_x, mut max_y) = (w, h, 0u32, 0u32);
+
+        for t in 0..tc {
+            let tb = t * 3;
+            let (a, b, c) = (g.tri_indices[tb] as usize, g.tri_indices[tb + 1] as usize, g.tri_indices[tb + 2] as usize);
+            let uvs = if let Some(cu) = corner_uvs {
+                [cu[tb], cu[tb + 1], cu[tb + 2]]
+            } else if let Some(vu) = vert_uvs {
+                if a >= vu.len() || b >= vu.len() || c >= vu.len() { continue; }
+                [vu[a], vu[b], vu[c]]
+            } else { continue; };
+
+            let p0 = [uvs[0][0].rem_euclid(1.0) * wf, uvs[0][1].rem_euclid(1.0) * hf];
+            let p1 = [uvs[1][0].rem_euclid(1.0) * wf, uvs[1][1].rem_euclid(1.0) * hf];
+            let p2 = [uvs[2][0].rem_euclid(1.0) * wf, uvs[2][1].rem_euclid(1.0) * hf];
+            let denom = (p1[1] - p2[1]) * (p0[0] - p2[0]) + (p2[0] - p1[0]) * (p0[1] - p2[1]);
+            if denom.abs() < 1e-8 { continue; }
+            let inv_d = 1.0 / denom;
+            let x0 = (p0[0].min(p1[0]).min(p2[0]).floor() as i32 - 1).clamp(0, w as i32 - 1) as u32;
+            let x1 = (p0[0].max(p1[0]).max(p2[0]).ceil() as i32 + 1).clamp(0, w as i32 - 1) as u32;
+            let y0 = (p0[1].min(p1[1]).min(p2[1]).floor() as i32 - 1).clamp(0, h as i32 - 1) as u32;
+            let y1 = (p0[1].max(p1[1]).max(p2[1]).ceil() as i32 + 1).clamp(0, h as i32 - 1) as u32;
+            let dl0_dx = (p1[1] - p2[1]) * inv_d;
+            let dl1_dx = (p2[1] - p0[1]) * inv_d;
+            let dl0_dy = (p2[0] - p1[0]) * inv_d;
+            let dl1_dy = (p0[0] - p2[0]) * inv_d;
+            // Analytic world-space-per-texel gradient (fwidth) for silky 1-texel anti-aliased hard edges!
+            let lax = (g.px[a] - origin[0]) * r_ax[0] + (g.py[a] - origin[1]) * r_ax[1] + (g.pz[a] - origin[2]) * r_ax[2];
+            let lbx = (g.px[b] - origin[0]) * r_ax[0] + (g.py[b] - origin[1]) * r_ax[1] + (g.pz[b] - origin[2]) * r_ax[2];
+            let lcx = (g.px[c] - origin[0]) * r_ax[0] + (g.py[c] - origin[1]) * r_ax[1] + (g.pz[c] - origin[2]) * r_ax[2];
+            let dlx_dx = (lax - lcx) * dl0_dx + (lbx - lcx) * dl1_dx;
+            let dlx_dy = (lax - lcx) * dl0_dy + (lbx - lcx) * dl1_dy;
+            let aa_x = (dlx_dx * dlx_dx + dlx_dy * dlx_dy).sqrt().max(1e-4);
+
+            let lay = (g.px[a] - origin[0]) * u_ax[0] + (g.py[a] - origin[1]) * u_ax[1] + (g.pz[a] - origin[2]) * u_ax[2];
+            let lby = (g.px[b] - origin[0]) * u_ax[0] + (g.py[b] - origin[1]) * u_ax[1] + (g.pz[b] - origin[2]) * u_ax[2];
+            let lcy = (g.px[c] - origin[0]) * u_ax[0] + (g.py[c] - origin[1]) * u_ax[1] + (g.pz[c] - origin[2]) * u_ax[2];
+            let dly_dx = (lay - lcy) * dl0_dx + (lby - lcy) * dl1_dx;
+            let dly_dy = (lay - lcy) * dl0_dy + (lby - lcy) * dl1_dy;
+            let aa_y = (dly_dx * dly_dx + dly_dy * dly_dy).sqrt().max(1e-4);
+
+            let fx0 = x0 as f32 + 0.5;
+            for py in y0..=y1 {
+                let fy = py as f32 + 0.5;
+                let mut l0 = (p1[1] - p2[1]) * (fx0 - p2[0]) * inv_d + dl0_dy * (fy - p2[1]);
+                let mut l1 = (p2[1] - p0[1]) * (fx0 - p2[0]) * inv_d + dl1_dy * (fy - p2[1]);
+                let row = py as usize * wu;
+                for px in x0..=x1 {
+                    let l2 = 1.0 - l0 - l1;
+                    if l0 >= -1e-4 && l1 >= -1e-4 && l2 >= -1e-4 {
+                        let wx = g.px[a] * l0 + g.px[b] * l1 + g.px[c] * l2 - origin[0];
+                        let wy = g.py[a] * l0 + g.py[b] * l1 + g.py[c] * l2 - origin[1];
+                        let wz = g.pz[a] * l0 + g.pz[b] * l1 + g.pz[c] * l2 - origin[2];
+                        let lx = wx * r_ax[0] + wy * r_ax[1] + wz * r_ax[2];
+                        let ly = wx * u_ax[0] + wy * u_ax[1] + wz * u_ax[2];
+                        let lz = wx * f_ax[0] + wy * f_ax[1] + wz * f_ax[2];
+                        let cov_x = ((half_extents[0] - lx.abs()) / aa_x + 0.5).clamp(0.0, 1.0);
+                        let cov_y = ((half_extents[1] - ly.abs()) / aa_y + 0.5).clamp(0.0, 1.0);
+                        let cov = cov_x * cov_y;
+                        if cov > 1e-4 && lz.abs() <= half_extents[2] {
+                            let nx = g.nx[a] * l0 + g.nx[b] * l1 + g.nx[c] * l2;
+                            let ny = g.ny[a] * l0 + g.ny[b] * l1 + g.ny[c] * l2;
+                            let nz = g.nz[a] * l0 + g.nz[b] * l1 + g.nz[c] * l2;
+                            let ndf = nx * f_ax[0] + ny * f_ax[1] + nz * f_ax[2];
+                            if ndf >= min_ndotf {
+                                let idx = row + px as usize;
+                                let wt = (brush.strength * cov).clamp(0.0, 1.0);
+                                let cur_a = paint_alpha.data[idx][0];
+                                let new_a = (cur_a + wt * (1.0 - cur_a)).clamp(0.0, 1.0);
+                                let bw = if new_a > 1e-6 { (wt / new_a).clamp(0.0, 1.0) } else { wt };
+                                paint_alpha.data[idx] = [new_a, new_a, new_a, 1.0];
+                                if brush.channels.contains(PbrChannelMask::BASE_COLOR) {
+                                    let col = &mut channels.base_color.data[idx];
+                                    for k in 0..3 { col[k] += (brush.base_color[k] - col[k]) * bw; }
+                                    col[3] = 1.0;
+                                }
+                                if brush.channels.contains(PbrChannelMask::METALLIC) {
+                                    let m = &mut channels.metallic.data[idx];
+                                    let v = m[0] + (brush.metallic - m[0]) * bw;
+                                    *m = [v, v, v, 1.0];
+                                }
+                                if brush.channels.contains(PbrChannelMask::ROUGHNESS) {
+                                    let r = &mut channels.roughness.data[idx];
+                                    let v = r[0] + (brush.roughness - r[0]) * bw;
+                                    *r = [v, v, v, 1.0];
+                                }
+                                if brush.channels.contains(PbrChannelMask::HEIGHT) {
+                                    let hh = &mut channels.height.data[idx];
+                                    let v = hh[0] + (brush.height - hh[0]) * bw;
+                                    *hh = [v, v, v, 1.0];
+                                }
+                                if brush.channels.contains(PbrChannelMask::EMISSIVE) {
+                                    let em = &mut channels.emissive.data[idx];
+                                    for k in 0..3 { em[k] += (brush.emissive[k] - em[k]) * bw; }
+                                    em[3] = 1.0;
+                                }
+                                hits += 1;
+                                min_x = min_x.min(px);
+                                min_y = min_y.min(py);
+                                max_x = max_x.max(px + 1);
+                                max_y = max_y.max(py + 1);
+                            }
+                        }
+                    }
+                    l0 += dl0_dx;
+                    l1 += dl1_dx;
+                }
+            }
+        }
+        if hits > 0 {
+            self.mark_dirty_rect(min_x, min_y, max_x.min(w), max_y.min(h));
+        }
+        hits
+    }
+
     /// Extended Substance Painter 3D Brush Tool: supports **Brush, Eraser, Smudge, Clone**,
     /// **2D Alpha Stencil Stamp**, stroke rotation, and O(dirty) automatic undo snapshot!
     #[allow(clippy::too_many_arguments)]

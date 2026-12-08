@@ -434,8 +434,8 @@ fn render_panel(
                             }
                             PanelShader::UvCheckerWire => {
                                 // Crisp UV calibration checkerboard + subtle topology wireframe!
-                                let su = (uv[0] * 16.0).floor() as i32;
-                                let sv = (uv[1] * 16.0).floor() as i32;
+                                let su = (uv[0] * 24.0).floor() as i32;
+                                let sv = (uv[1] * 24.0).floor() as i32;
                                 let checker = ((su + sv) & 1) == 0;
                                 let hue_u = uv[0].clamp(0.0, 1.0);
                                 let hue_v = uv[1].clamp(0.0, 1.0);
@@ -720,11 +720,12 @@ fn main() {
             }
         }
     }
-    let slim_islands = mesh.uv_unwrap_slim(24, 0.025);
+    let slim_islands = mesh.uv_unwrap_slim(12, 0.025);
     let dist = mesh.uv_compute_distortion();
     let mean_angle_stretch = dist.iter().map(|d| d.angle_stretch).sum::<f32>() / dist.len().max(1) as f32;
+    let mean_area_stretch = dist.iter().map(|d| d.area_stretch).sum::<f32>() / dist.len().max(1) as f32;
     println!(
-        "  [3] Clean Artist-Seam Tutte + Blender 5 SLIM UV ({back_seams} seam edges -> {slim_islands} clean islands): {:.2} ms (angle stretch={mean_angle_stretch:.3})",
+        "  [3] Clean Artist-Seam Tutte + Blender 5 SLIM UV ({back_seams} seam edges -> {slim_islands} clean islands): {:.2} ms (angle={mean_angle_stretch:.4}, area={mean_area_stretch:.4})",
         t_uv.elapsed().as_secs_f64() * 1e3
     );
 
@@ -851,6 +852,30 @@ fn main() {
         falloff: FalloffCurve::Smooth,
         symmetry: SymmetryFlags::X,
     });
+    // Hard-edged thin vertical calibration rectangle painted in 3D all the way down the front center of the face!
+    // (Verifies exact 3D-to-UV projection mapping, uniform texel density, and zero UV shearing across the face!)
+    stack.paint_3d_box_projection(
+        &mesh,
+        paint_l,
+        [0.0, 0.20, 0.60],
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0],
+        [0.042, 0.95, 0.85],
+        0.15,
+        MultiChannelBrush {
+            channels: PbrChannelMask::ALL,
+            base_color: [1.0, 0.36, 0.02, 1.0],
+            metallic: 0.05,
+            roughness: 0.25,
+            height: 0.62,
+            emissive: [0.22, 0.06, 0.0],
+            radius: 0.05,
+            strength: 1.0,
+            falloff: FalloffCurve::Constant,
+            symmetry: SymmetryFlags::NONE,
+        },
+    );
     stack.evaluate_full();
     println!(
         "  [5] Layered PBR Stack (Substance Graph + 2 Smart Masks + Multi-Channel 3D Paint + RNM): {:.2} ms",

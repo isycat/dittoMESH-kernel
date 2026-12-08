@@ -364,8 +364,8 @@ impl Tex2D {
     pub fn sample_clamp(&self, u: f32, v: f32) -> [f32; 4] {
         let w = self.width as i32;
         let h = self.height as i32;
-        let fu = u.clamp(0.0, 1.0) * (w as f32 - 1.0);
-        let fv = v.clamp(0.0, 1.0) * (h as f32 - 1.0);
+        let fu = (u.clamp(0.0, 1.0) * w as f32 - 0.5).clamp(0.0, (w - 1) as f32);
+        let fv = (v.clamp(0.0, 1.0) * h as f32 - 0.5).clamp(0.0, (h - 1) as f32);
         let x0 = (fu.floor() as i32).clamp(0, w - 1);
         let y0 = (fv.floor() as i32).clamp(0, h - 1);
         let x1 = (x0 + 1).min(w - 1);
