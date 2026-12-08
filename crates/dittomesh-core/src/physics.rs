@@ -805,9 +805,59 @@ impl RigidBodyWorld {
                 }
             }
 
-            // 4. Pairwise dynamic body contacts (Sphere-Sphere, Sphere-Box, exact 15-Axis SAT OBB-OBB!).
-            for i in 0..n_bodies {
-                for j in (i + 1)..n_bodies {
+            // 4. Pairwise dynamic body contacts: O(N) Spatial-Hash Broadphase for > 16 bodies!
+            if n_bodies <= 16 {
+                for i in 0..n_bodies {
+                    for j in (i + 1)..n_bodies {
+                        if self.bodies[i].inv_mass <= 0.0 && self.bodies[j].inv_mass <= 0.0 {
+                            continue;
+                        }
+                        let (left, right) = self.bodies.split_at_mut(j);
+                        let a = &mut left[i];
+                        let b = &mut right[0];
+                        if let Some((cp, n, pen)) = detect_pair_contact(a, b) {
+                            resolve_pair_contact(a, b, cp, n, pen);
+                        }
+                    }
+                }
+            } else {
+                let mut max_r = 0.05f32;
+                for b in &self.bodies {
+                    let r = match b.shape {
+                        RigidShape::Sphere { radius } => radius,
+                        RigidShape::Box { half_extents } => len3(half_extents),
+                    };
+                    if r > max_r { max_r = r; }
+                }
+                let cell = max_r * 2.1;
+                let inv_c = 1.0 / cell;
+                let mut bgrid: HashMap<(i32, i32, i32), Vec<usize>> = HashMap::with_capacity(n_bodies);
+                let mut coords: Vec<(i32, i32, i32)> = Vec::with_capacity(n_bodies);
+                for (i, b) in self.bodies.iter().enumerate() {
+                    let c = (
+                        (b.pos[0] * inv_c).floor() as i32,
+                        (b.pos[1] * inv_c).floor() as i32,
+                        (b.pos[2] * inv_c).floor() as i32,
+                    );
+                    coords.push(c);
+                    bgrid.entry(c).or_default().push(i);
+                }
+                let mut cand_pairs: Vec<(usize, usize)> = Vec::with_capacity(n_bodies * 4);
+                for (i, &(cx, cy, cz)) in coords.iter().enumerate() {
+                    for dz in -1..=1 {
+                        for dy in -1..=1 {
+                            for dx in -1..=1 {
+                                let Some(bucket) = bgrid.get(&(cx + dx, cy + dy, cz + dz)) else { continue; };
+                                for &j in bucket {
+                                    if j > i {
+                                        cand_pairs.push((i, j));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                for (i, j) in cand_pairs {
                     if self.bodies[i].inv_mass <= 0.0 && self.bodies[j].inv_mass <= 0.0 {
                         continue;
                     }

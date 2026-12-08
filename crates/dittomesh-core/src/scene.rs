@@ -73,6 +73,8 @@ pub struct Mesh {
     pub skin: SkinData,
     pub dirty: DirtyTracker,
     pub undo: UndoStack,
+    pub transform_session: crate::viewport::EditTransformSession,
+    pub edit_overlay: crate::viewport::EditOverlayCache,
 }
 
 impl Clone for Mesh {
@@ -96,6 +98,8 @@ impl Clone for Mesh {
             skin: self.skin.clone(),
             dirty: DirtyTracker::default(),
             undo: UndoStack::default(),
+            transform_session: crate::viewport::EditTransformSession::default(),
+            edit_overlay: crate::viewport::EditOverlayCache::default(),
         }
     }
 }
@@ -149,6 +153,8 @@ impl Mesh {
             skin: SkinData::default(),
             dirty,
             undo: UndoStack::default(),
+            transform_session: crate::viewport::EditTransformSession::default(),
+            edit_overlay: crate::viewport::EditOverlayCache::default(),
         }
     }
 
@@ -2234,7 +2240,7 @@ impl Mesh {
 #[derive(Debug, Default)]
 pub struct Scene {
     next_id: u64,
-    meshes: BTreeMap<u64, Mesh>,
+    pub meshes: BTreeMap<u64, Mesh>,
     pub active_mesh: Option<u64>,
 }
 
@@ -2282,5 +2288,14 @@ impl Scene {
 
     pub fn mesh_ids(&self) -> Vec<u64> {
         self.meshes.keys().copied().collect()
+    }
+
+    pub fn duplicate_mesh(&mut self, id: u64) -> Option<u64> {
+        let copy = self.meshes.get(&id)?.clone();
+        Some(self.add_mesh(copy))
+    }
+
+    pub fn raycast_scene(&mut self, origin: [f32; 3], dir: [f32; 3], t_max: f32) -> Option<crate::viewport::SceneRayHit> {
+        crate::viewport::raycast_scene(self, origin, dir, t_max)
     }
 }

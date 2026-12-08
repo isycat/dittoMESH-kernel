@@ -775,6 +775,45 @@ void dm_gp_destroy(DmGreasePencil* gp);
 int32_t dm_gp_add_stroke(DmGreasePencil* gp, int32_t frame_number, const float* pts_xyzp, uint32_t point_count, float line_width, uint32_t cyclic, float r, float g, float b, float a);
 DmMeshId dm_gp_to_render_mesh(const DmGreasePencil* gp, DmScene* scene, int32_t frame_number, float cam_x, float cam_y, float cam_z);
 
+/* --- Frontend Viewport Engine (Multi-Object Raycast, Zero-Copy Edit Overlay, Gizmo Drag, Box/Circle/Lasso Pick) --- */
+typedef struct DmSceneRayHit {
+    DmMeshId mesh_id;
+    DmRayHit hit;
+} DmSceneRayHit;
+
+typedef struct DmEditOverlayView {
+    const uint32_t* edge_pairs;
+    const uint8_t* edge_flags; /* bit0=selected, bit1=seam, bit2=sharp, bit3=boundary */
+    uint32_t edge_count;
+    uint32_t _pad0;
+    const uint64_t* vert_select_words;
+    uint32_t vert_select_word_count;
+    uint32_t face_select_word_count;
+    const uint64_t* face_select_words;
+    const float* uv0_xy;
+    const float* color0_rgba;
+    const float* sculpt_mask;
+    const int32_t* face_set;
+    uint32_t vertex_count;
+    uint32_t face_count;
+} DmEditOverlayView;
+
+uint32_t dm_scene_mesh_count(const DmScene* scene);
+uint32_t dm_scene_mesh_ids(const DmScene* scene, DmMeshId* out_ids, uint32_t max_count);
+DmMeshId dm_scene_duplicate_mesh(DmScene* scene, DmMeshId mesh_id);
+int32_t dm_mesh_set_transform(DmScene* scene, DmMeshId mesh_id, const float* mat4_col_major);
+int32_t dm_mesh_get_transform(const DmScene* scene, DmMeshId mesh_id, float* out_mat4_col_major);
+int32_t dm_mesh_set_visible(DmScene* scene, DmMeshId mesh_id, uint32_t visible);
+DmSceneRayHit dm_scene_raycast(DmScene* scene, float ox, float oy, float oz, float dx, float dy, float dz, float t_max);
+int32_t dm_mesh_sync_edit_overlay(DmScene* scene, DmMeshId mesh_id, DmEditOverlayView* out_view);
+uint32_t dm_edit_begin_transform(DmScene* scene, DmMeshId mesh_id);
+uint32_t dm_edit_update_transform(DmScene* scene, DmMeshId mesh_id, const float* delta_mat4);
+int32_t dm_edit_end_transform(DmScene* scene, DmMeshId mesh_id);
+int32_t dm_edit_cancel_transform(DmScene* scene, DmMeshId mesh_id);
+uint32_t dm_select_box_ndc(DmScene* scene, DmMeshId mesh_id, const float* view_proj16, uint32_t domain, float min_x, float min_y, float max_x, float max_y, uint32_t op_mode, uint32_t xray);
+uint32_t dm_select_circle_ndc(DmScene* scene, DmMeshId mesh_id, const float* view_proj16, uint32_t domain, float cx, float cy, float radius_ndc, float aspect, uint32_t op_mode, uint32_t xray);
+uint32_t dm_select_lasso_ndc(DmScene* scene, DmMeshId mesh_id, const float* view_proj16, uint32_t domain, const float* poly_xy, uint32_t point_count, uint32_t op_mode, uint32_t xray);
+
 #ifdef __cplusplus
 }
 #endif

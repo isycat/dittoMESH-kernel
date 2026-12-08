@@ -642,6 +642,23 @@ class DittoMeshNative(libraryPath: Path) : AutoCloseable {
     val dmGpAddStroke: MethodHandle = downcall("dm_gp_add_stroke", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_INT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT))
     val dmGpToRenderMesh: MethodHandle = downcall("dm_gp_to_render_mesh", FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT))
 
+    // --- Frontend Viewport Engine (Multi-Object Raycast, Zero-Copy Edit Overlay, Gizmo Drag, Box/Circle/Lasso Pick) ---
+    val dmSceneMeshCount: MethodHandle = downcall("dm_scene_mesh_count", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS))
+    val dmSceneMeshIds: MethodHandle = downcall("dm_scene_mesh_ids", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT))
+    val dmSceneDuplicateMesh: MethodHandle = downcall("dm_scene_duplicate_mesh", FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG))
+    val dmMeshSetTransform: MethodHandle = downcall("dm_mesh_set_transform", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.ADDRESS))
+    val dmMeshGetTransform: MethodHandle = downcall("dm_mesh_get_transform", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.ADDRESS))
+    val dmMeshSetVisible: MethodHandle = downcall("dm_mesh_set_visible", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT))
+    val dmSceneRaycast: MethodHandle = downcall("dm_scene_raycast", FunctionDescriptor.of(SCENE_RAY_HIT_LAYOUT, ValueLayout.ADDRESS, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT))
+    val dmMeshSyncEditOverlay: MethodHandle = downcall("dm_mesh_sync_edit_overlay", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.ADDRESS))
+    val dmEditBeginTransform: MethodHandle = downcall("dm_edit_begin_transform", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG))
+    val dmEditUpdateTransform: MethodHandle = downcall("dm_edit_update_transform", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.ADDRESS))
+    val dmEditEndTransform: MethodHandle = downcall("dm_edit_end_transform", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG))
+    val dmEditCancelTransform: MethodHandle = downcall("dm_edit_cancel_transform", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG))
+    val dmSelectBoxNdc: MethodHandle = downcall("dm_select_box_ndc", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT))
+    val dmSelectCircleNdc: MethodHandle = downcall("dm_select_circle_ndc", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT))
+    val dmSelectLassoNdc: MethodHandle = downcall("dm_select_lasso_ndc", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT))
+
     override fun close() {
         arena.close()
     }
@@ -706,6 +723,28 @@ class DittoMeshNative(libraryPath: Path) : AutoCloseable {
             ValueLayout.JAVA_LONG.withName("geometry_generation"),
             ValueLayout.JAVA_LONG.withName("topology_generation"),
             ValueLayout.JAVA_LONG.withName("attribute_generation"),
+        )
+
+        val SCENE_RAY_HIT_LAYOUT: StructLayout = MemoryLayout.structLayout(
+            ValueLayout.JAVA_LONG.withName("mesh_id"),
+            RAY_HIT_LAYOUT.withName("hit"),
+        )
+
+        val EDIT_OVERLAY_VIEW_LAYOUT: StructLayout = MemoryLayout.structLayout(
+            ValueLayout.ADDRESS.withName("edge_pairs"),
+            ValueLayout.ADDRESS.withName("edge_flags"),
+            ValueLayout.JAVA_INT.withName("edge_count"),
+            ValueLayout.JAVA_INT.withName("_pad0"),
+            ValueLayout.ADDRESS.withName("vert_select_words"),
+            ValueLayout.JAVA_INT.withName("vert_select_word_count"),
+            ValueLayout.JAVA_INT.withName("face_select_word_count"),
+            ValueLayout.ADDRESS.withName("face_select_words"),
+            ValueLayout.ADDRESS.withName("uv0_xy"),
+            ValueLayout.ADDRESS.withName("color0_rgba"),
+            ValueLayout.ADDRESS.withName("sculpt_mask"),
+            ValueLayout.ADDRESS.withName("face_set"),
+            ValueLayout.JAVA_INT.withName("vertex_count"),
+            ValueLayout.JAVA_INT.withName("face_count"),
         )
     }
 }

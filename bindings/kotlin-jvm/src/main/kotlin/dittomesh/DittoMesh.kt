@@ -36,6 +36,31 @@ data class RayHit(
     val normX: Float, val normY: Float, val normZ: Float,
 )
 
+data class SceneRayHit(
+    val meshId: Long,
+    val hit: RayHit,
+)
+
+/**
+ * Zero-copy native view into a mesh's Edit/Sculpt/UV overlay buffers (wireframes, edge flags,
+ * packed selection bitsets, UV0, vertex colors, sculpt mask, and face-set IDs).
+ */
+class EditOverlayView(
+    val edgePairs: MemorySegment,
+    val edgeFlags: MemorySegment,
+    val edgeCount: Int,
+    val vertSelectWords: MemorySegment,
+    val vertSelectWordCount: Int,
+    val faceSelectWords: MemorySegment,
+    val faceSelectWordCount: Int,
+    val uv0Xy: MemorySegment?,
+    val color0Rgba: MemorySegment?,
+    val sculptMask: MemorySegment?,
+    val faceSet: MemorySegment?,
+    val vertexCount: Int,
+    val faceCount: Int,
+)
+
 /**
  * Zero-copy native view into a mesh's off-heap buffers.
  *
@@ -61,6 +86,8 @@ class DittoScene(private val native: DittoMeshNative) : AutoCloseable {
     private val scenePtr: MemorySegment = native.dmSceneCreate.invokeExact() as MemorySegment
     private val scratchArena: Arena = Arena.ofConfined()
     private val viewStruct: MemorySegment = scratchArena.allocate(DittoMeshNative.RENDER_VIEW_LAYOUT)
+    private val overlayStruct: MemorySegment = scratchArena.allocate(DittoMeshNative.EDIT_OVERLAY_VIEW_LAYOUT)
+    private val mat4Buf: MemorySegment = scratchArena.allocate(64L)
     private val brushStruct: MemorySegment = scratchArena.allocate(DittoMeshNative.BRUSH_PARAMS_LAYOUT)
 
     companion object {
@@ -344,6 +371,143 @@ class DittoScene(private val native: DittoMeshNative) : AutoCloseable {
         native.dmMeshTransferData.invokeExact(scenePtr, sourceId, targetId, flags, maxDistance) as Int
     fun applyTransform(meshId: Long): Boolean =
         (native.dmMeshApplyTransform.invokeExact(scenePtr, meshId) as Int) != 0
+
+    // --- Multi-Object Scene, Zero-Copy Edit Overlays, Interactive Gizmo Drag & Screen-Space Picking ---
+    fun sceneMeshCount(): Int = native.dmSceneMeshCount.invokeExact(scenePtr) as Int
+
+    fun sceneMeshIds(): LongArray {
+        val count = sceneMeshCount()
+        if (count == 0) return LongArray(0)
+        val buf = scratchArena.allocate(count.toLong() * 8L)
+        val written = native.dmSceneMeshIds.invokeExact(scenePtr, buf, count) as Int
+        return LongArray(written) { i -> buf.get(ValueLayout.JAVA_LONG, i.toLong() * 8L) }
+    }
+
+    fun duplicateMesh(meshId: Long): Long = native.dmSceneDuplicateMesh.invokeExact(scenePtr, meshId) as Long
+
+    fun setTransform(meshId: Long, mat4ColMajor: FloatArray): Boolean {
+        require(mat4ColMajor.size == 16)
+        for (i in 0 until 16) mat4Buf.set(ValueLayout.JAVA_FLOAT, i.toLong() * 4L, mat4ColMajor[i])
+        return (native.dmMeshSetTransform.invokeExact(scenePtr, meshId, mat4Buf) as Int) != 0
+    }
+
+    fun getTransform(meshId: Long): FloatArray? {
+        val ok = (native.dmMeshGetTransform.invokeExact(scenePtr, meshId, mat4Buf) as Int) != 0
+        if (!ok) return null
+        return FloatArray(16) { i -> mat4Buf.get(ValueLayout.JAVA_FLOAT, i.toLong() * 4L) }
+    }
+
+    fun setVisible(meshId: Long, visible: Boolean): Boolean =
+        (native.dmMeshSetVisible.invokeExact(scenePtr, meshId, if (visible) 1 else 0) as Int) != 0
+
+    fun raycastScene(
+        ox: Float, oy: Float, oz: Float,
+        dx: Float, dy: Float, dz: Float,
+        tMax: Float = 1e6f,
+    ): SceneRayHit? {
+        val res = native.dmSceneRaycast.invokeExact(
+            scratchArena as java.lang.foreign.SegmentAllocator,
+            scenePtr, ox, oy, oz, dx, dy, dz, tMax,
+        ) as MemorySegment
+        val hitFlag = res.get(ValueLayout.JAVA_INT, 8L + 20L)
+        if (hitFlag == 0) return null
+        val mid = res.get(ValueLayout.JAVA_LONG, 0L)
+        return SceneRayHit(
+            meshId = mid,
+            hit = RayHit(
+                t = res.get(ValueLayout.JAVA_FLOAT, 8L + 0L),
+                triIndex = res.get(ValueLayout.JAVA_INT, 8L + 12L),
+                faceIndex = res.get(ValueLayout.JAVA_INT, 8L + 16L),
+                posX = res.get(ValueLayout.JAVA_FLOAT, 8L + 24L),
+                posY = res.get(ValueLayout.JAVA_FLOAT, 8L + 28L),
+                posZ = res.get(ValueLayout.JAVA_FLOAT, 8L + 32L),
+                normX = res.get(ValueLayout.JAVA_FLOAT, 8L + 36L),
+                normY = res.get(ValueLayout.JAVA_FLOAT, 8L + 40L),
+                normZ = res.get(ValueLayout.JAVA_FLOAT, 8L + 44L),
+            ),
+        )
+    }
+
+    fun syncEditOverlay(meshId: Long): EditOverlayView {
+        val ok = (native.dmMeshSyncEditOverlay.invokeExact(scenePtr, meshId, overlayStruct) as Int)
+        check(ok == 1) { "Failed to sync edit overlay for mesh $meshId" }
+        val edgeCount = overlayStruct.get(ValueLayout.JAVA_INT, 16L)
+        val vsWords = overlayStruct.get(ValueLayout.JAVA_INT, 32L)
+        val fsWords = overlayStruct.get(ValueLayout.JAVA_INT, 36L)
+        val vCount = overlayStruct.get(ValueLayout.JAVA_INT, 80L)
+        val fCount = overlayStruct.get(ValueLayout.JAVA_INT, 84L)
+        val uvRaw = overlayStruct.get(ValueLayout.ADDRESS, 48L)
+        val colRaw = overlayStruct.get(ValueLayout.ADDRESS, 56L)
+        val maskRaw = overlayStruct.get(ValueLayout.ADDRESS, 64L)
+        val fsetRaw = overlayStruct.get(ValueLayout.ADDRESS, 72L)
+        return EditOverlayView(
+            edgePairs = overlayStruct.get(ValueLayout.ADDRESS, 0L).reinterpret(edgeCount.toLong() * 8L),
+            edgeFlags = overlayStruct.get(ValueLayout.ADDRESS, 8L).reinterpret(edgeCount.toLong()),
+            edgeCount = edgeCount,
+            vertSelectWords = overlayStruct.get(ValueLayout.ADDRESS, 24L).reinterpret(vsWords.toLong() * 8L),
+            vertSelectWordCount = vsWords,
+            faceSelectWords = overlayStruct.get(ValueLayout.ADDRESS, 40L).reinterpret(fsWords.toLong() * 8L),
+            faceSelectWordCount = fsWords,
+            uv0Xy = if (uvRaw.address() == 0L) null else uvRaw.reinterpret(vCount.toLong() * 8L),
+            color0Rgba = if (colRaw.address() == 0L) null else colRaw.reinterpret(vCount.toLong() * 16L),
+            sculptMask = if (maskRaw.address() == 0L) null else maskRaw.reinterpret(vCount.toLong() * 4L),
+            faceSet = if (fsetRaw.address() == 0L) null else fsetRaw.reinterpret(fCount.toLong() * 4L),
+            vertexCount = vCount,
+            faceCount = fCount,
+        )
+    }
+
+    fun beginTransformDrag(meshId: Long): Int =
+        native.dmEditBeginTransform.invokeExact(scenePtr, meshId) as Int
+
+    fun updateTransformDrag(meshId: Long, deltaMat4ColMajor: FloatArray): Int {
+        require(deltaMat4ColMajor.size == 16)
+        for (i in 0 until 16) mat4Buf.set(ValueLayout.JAVA_FLOAT, i.toLong() * 4L, deltaMat4ColMajor[i])
+        return native.dmEditUpdateTransform.invokeExact(scenePtr, meshId, mat4Buf) as Int
+    }
+
+    fun endTransformDrag(meshId: Long): Boolean =
+        (native.dmEditEndTransform.invokeExact(scenePtr, meshId) as Int) != 0
+
+    fun cancelTransformDrag(meshId: Long): Boolean =
+        (native.dmEditCancelTransform.invokeExact(scenePtr, meshId) as Int) != 0
+
+    fun selectBoxNdc(
+        meshId: Long, viewProjColMajor: FloatArray, domain: Int,
+        minX: Float, minY: Float, maxX: Float, maxY: Float,
+        opMode: Int = 0, xray: Boolean = true,
+    ): Int {
+        require(viewProjColMajor.size == 16)
+        for (i in 0 until 16) mat4Buf.set(ValueLayout.JAVA_FLOAT, i.toLong() * 4L, viewProjColMajor[i])
+        return native.dmSelectBoxNdc.invokeExact(
+            scenePtr, meshId, mat4Buf, domain, minX, minY, maxX, maxY, opMode, if (xray) 1 else 0,
+        ) as Int
+    }
+
+    fun selectCircleNdc(
+        meshId: Long, viewProjColMajor: FloatArray, domain: Int,
+        cx: Float, cy: Float, radiusNdc: Float, aspect: Float = 1f,
+        opMode: Int = 0, xray: Boolean = true,
+    ): Int {
+        require(viewProjColMajor.size == 16)
+        for (i in 0 until 16) mat4Buf.set(ValueLayout.JAVA_FLOAT, i.toLong() * 4L, viewProjColMajor[i])
+        return native.dmSelectCircleNdc.invokeExact(
+            scenePtr, meshId, mat4Buf, domain, cx, cy, radiusNdc, aspect, opMode, if (xray) 1 else 0,
+        ) as Int
+    }
+
+    fun selectLassoNdc(
+        meshId: Long, viewProjColMajor: FloatArray, domain: Int,
+        polyXy: FloatArray, opMode: Int = 0, xray: Boolean = true,
+    ): Int {
+        require(viewProjColMajor.size == 16 && polyXy.size >= 6 && polyXy.size % 2 == 0)
+        for (i in 0 until 16) mat4Buf.set(ValueLayout.JAVA_FLOAT, i.toLong() * 4L, viewProjColMajor[i])
+        val polyBuf = scratchArena.allocate(polyXy.size.toLong() * 4L)
+        for (i in polyXy.indices) polyBuf.set(ValueLayout.JAVA_FLOAT, i.toLong() * 4L, polyXy[i])
+        return native.dmSelectLassoNdc.invokeExact(
+            scenePtr, meshId, mat4Buf, domain, polyBuf, polyXy.size / 2, opMode, if (xray) 1 else 0,
+        ) as Int
+    }
 
     override fun close() {
         native.dmSceneDestroy.invokeExact(scenePtr)

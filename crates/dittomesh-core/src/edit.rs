@@ -744,7 +744,8 @@ pub fn delete_selected_faces(
     finish_topo_edit(geom, topo, attrs, pbvh, dirty)
 }
 
-/// Translates, scales, and rotates all selected vertices (or vertices of selected faces/edges) in O(selected).
+/// Translates all selected vertices (or vertices of selected faces/edges) in true O(touched)
+/// with exact localized 1-ring normals and coalesced GPU dirty ranges!
 pub fn translate_selected(
     geom: &mut GeometryStore,
     topo: Option<&HalfEdgeMesh>,
@@ -753,6 +754,9 @@ pub fn translate_selected(
     dirty: &mut DirtyTracker,
     delta: [f32; 3],
 ) -> u32 {
+    if !delta.iter().all(|v| v.is_finite()) {
+        return 0;
+    }
     let verts = collect_selected_vertices(geom.vertex_count(), topo, attrs);
     if verts.is_empty() {
         return 0;
@@ -763,10 +767,8 @@ pub fn translate_selected(
         geom.py[i] += delta[1];
         geom.pz[i] += delta[2];
     }
-    geom.recompute_normals_full();
-    geom.recompute_aabb();
     pbvh.invalidate();
-    dirty.mark_all_dirty(geom.vertex_count() as u32);
+    geom.update_touched_vertices_local(&verts, dirty);
     verts.len() as u32
 }
 
@@ -781,7 +783,7 @@ pub fn merge_vertices_by_distance(
     threshold: f32,
 ) -> EditResult {
     let n = geom.vertex_count();
-    if n == 0 || threshold <= 0.0 {
+    if n == 0 || !threshold.is_finite() || threshold <= 0.0 {
         return EditResult {
             vert_count: n as u32,
             edge_count: topo.live_edge_count() as u32,
@@ -789,13 +791,6 @@ pub fn merge_vertices_by_distance(
             tri_count: geom.tri_count() as u32,
         };
     }
-    push_topo_undo("Merge By Distance", geom, &Some(topo.clone()), attrs, undo);
-
-    let inv_cell = 1.0 / threshold;
-    let thresh_sq = threshold * threshold;
-    let mut grid: HashMap<(i32, i32, i32), Vec<u32>> = HashMap::with_capacity(n);
-    let mut remap: Vec<u32> = vec![NONE; n];
-    let mut new_geom = GeometryStore::with_capacity(n, geom.tri_count());
 
     // Only keep vertices referenced by at least one live face (automatically strips orphans).
     let mut used = crate::bitset::BitSet::new(n);
@@ -807,28 +802,51 @@ pub fn merge_vertices_by_distance(
         }
     }
 
+    // Flat chained spatial hash (zero per-bucket Vec allocs, zero SipHash!).
+    let inv_cell = 1.0 / threshold;
+    let thresh_sq = threshold * threshold;
+    let table_len = (n * 2).next_power_of_two().max(64);
+    let mask = table_len - 1;
+    let mut heads = vec![NONE; table_len];
+    let mut next_in_bucket: Vec<u32> = Vec::with_capacity(n);
+    let mut remap: Vec<u32> = vec![NONE; n];
+    let mut new_px: Vec<f32> = Vec::with_capacity(n);
+    let mut new_py: Vec<f32> = Vec::with_capacity(n);
+    let mut new_pz: Vec<f32> = Vec::with_capacity(n);
+    let mut merged_count = 0usize;
+
+    #[inline(always)]
+    fn cell_slot(cx: i32, cy: i32, cz: i32, mask: usize) -> usize {
+        let h = (cx as u32).wrapping_mul(73_856_093)
+            ^ (cy as u32).wrapping_mul(19_349_663)
+            ^ (cz as u32).wrapping_mul(83_492_791);
+        (h as usize) & mask
+    }
+
     for v_u32 in used.iter_ones() {
         let v = v_u32 as usize;
-        let p = [geom.px[v], geom.py[v], geom.pz[v]];
-        let cx = (p[0] * inv_cell).floor() as i32;
-        let cy = (p[1] * inv_cell).floor() as i32;
-        let cz = (p[2] * inv_cell).floor() as i32;
+        let px = geom.px[v];
+        let py = geom.py[v];
+        let pz = geom.pz[v];
+        let cx = (px * inv_cell).floor() as i32;
+        let cy = (py * inv_cell).floor() as i32;
+        let cz = (pz * inv_cell).floor() as i32;
 
         let mut found = NONE;
-        'search: for dx in -1..=1 {
+        'search: for dz in -1..=1 {
             for dy in -1..=1 {
-                for dz in -1..=1 {
-                    if let Some(bucket) = grid.get(&(cx + dx, cy + dy, cz + dz)) {
-                        for &cand in bucket {
-                            let ci = cand as usize;
-                            let ex = new_geom.px[ci] - p[0];
-                            let ey = new_geom.py[ci] - p[1];
-                            let ez = new_geom.pz[ci] - p[2];
-                            if ex * ex + ey * ey + ez * ez <= thresh_sq {
-                                found = cand;
-                                break 'search;
-                            }
+                for dx in -1..=1 {
+                    let mut cand = heads[cell_slot(cx + dx, cy + dy, cz + dz, mask)];
+                    while cand != NONE {
+                        let ci = cand as usize;
+                        let ex = new_px[ci] - px;
+                        let ey = new_py[ci] - py;
+                        let ez = new_pz[ci] - pz;
+                        if ex * ex + ey * ey + ez * ez <= thresh_sq {
+                            found = cand;
+                            break 'search;
                         }
+                        cand = next_in_bucket[ci];
                     }
                 }
             }
@@ -836,11 +854,33 @@ pub fn merge_vertices_by_distance(
 
         if found != NONE {
             remap[v] = found;
+            merged_count += 1;
         } else {
-            let nv = new_geom.push_vertex(p);
+            let nv = new_px.len() as u32;
+            new_px.push(px);
+            new_py.push(py);
+            new_pz.push(pz);
+            let slot = cell_slot(cx, cy, cz, mask);
+            next_in_bucket.push(heads[slot]);
+            heads[slot] = nv;
             remap[v] = nv;
-            grid.entry((cx, cy, cz)).or_default().push(nv);
         }
+    }
+
+    // Fast path: nothing welded and no orphan vertices stripped -> zero topology rebuild!
+    if merged_count == 0 && new_px.len() == n {
+        return EditResult {
+            vert_count: n as u32,
+            edge_count: topo.live_edge_count() as u32,
+            face_count: topo.live_face_count() as u32,
+            tri_count: geom.tri_count() as u32,
+        };
+    }
+
+    push_topo_undo("Merge By Distance", geom, &Some(topo.clone()), attrs, undo);
+    let mut new_geom = GeometryStore::with_capacity(new_px.len(), geom.tri_count());
+    for i in 0..new_px.len() {
+        new_geom.push_vertex([new_px[i], new_py[i], new_pz[i]]);
     }
 
     let mut new_topo = HalfEdgeMesh::new(new_geom.vertex_count());
