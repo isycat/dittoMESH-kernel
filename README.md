@@ -10,11 +10,11 @@ Ultra-fast, zero-GC mesh editing, sculpting, painting, weight-painting, rigging,
 | **Weight Quantize (100K mesh, 4 steps)** | 15.38 ms | **0.14–0.17 ms** | **90.5–109.9× faster** |
 | **Weight Levels (100K mesh)** | 11.85 ms | **0.13–0.14 ms** | **84.6–91.2× faster** |
 | **Weight Normalize All (100K mesh)** | 7.30 ms | **0.08–0.11 ms** | **66.4–91.3× faster** |
-| **SLIM Minimum-Stretch Unwrap (20,480 tris, 10 iters)** | 855.55 ms | **8.40–15.40 ms** | **55.6–101.9× faster** |
+| **SLIM Minimum-Stretch Unwrap (20,480 tris, 10 iters, Global SSOR-PCG)** | 855.55 ms | **97.00 ms** | **8.8× faster** |
 | **Skeleton LBS Skinning (100K verts)** | 6.553 ms/frame | **0.141–0.174 ms/frame** | **37.7–46.5× faster** |
 | **4M-vert Grid Generation** | 2,625.32 ms | **69.87–74.58 ms** | **35.2–37.6× faster** |
 | **1M-vert Grid Generation** | 621.35 ms | **15.92–18.52 ms** | **33.6–39.0× faster** |
-| **SLIM Minimum-Stretch Unwrap (5,120 tris, 10 iters)** | 131.15 ms | **2.47–4.16 ms** | **31.5–53.1× faster** |
+| **SLIM Minimum-Stretch Unwrap (5,120 tris, 10 iters, Global SSOR-PCG)** | 131.15 ms | **19.01 ms** | **6.9× faster** |
 | **Weight Smooth (100K mesh, 3 iters)** | 19.75 ms | **0.54–0.57 ms** | **34.6–36.6× faster** |
 | **100K-vert Grid Generation** | 49.97 ms | **1.83–2.06 ms** | **24.3–27.3× faster** |
 | **QEM Decimate (20,480 → 5,120 tris, 75%)** | 53.19 ms | **2.40–3.05 ms** | **17.4–22.2× faster** |
