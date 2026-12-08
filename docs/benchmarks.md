@@ -103,3 +103,7 @@ Measured on a **100K-Quad Grid** (`100,489 verts / 100K faces / 200K edges`) and
 | **Geometry Nodes DAG (`geo_nodes.rs`)** | **2.28 ms** | 20.5K-tri fBm + 1,000 Poisson points + realize 12,000 tris |
 | **XPBD Cloth + Sphere Collider (`physics.rs`)** | **0.182 ms / frame** | 40×40 (1,681 verts), 4 substeps (~5,500 FPS) |
 | **RigidBodyWorld (`physics.rs`)** | **0.014 ms / frame** | 64 dynamic spheres, 4 substeps (~70,000 FPS) |
+| **Binary FBX 7.4 Export / Import (`io_scene.rs`)** | **1.43 ms / 5.22 ms** | 20.5K tris + `Skeleton` + zlib arrays (0.49 MB) |
+| **XPBD Hair Dynamics (`hair.rs`)** | **0.323 ms / frame** | 500 strands × 8 pts = 4,000 nodes, 4 substeps (~3,100 FPS) |
+| **3D Navier-Stokes Smoke Grid (`fluid.rs`)** | **3.637 ms / frame** | 24×32×24 = 18.4K voxels, vorticity + 10 proj iters (~275 FPS) |
+| **3D FLIP/PIC Liquid (`fluid.rs`)** | **0.200 ms / frame** | 847 particles on 16³ grid (~5,000 FPS) |

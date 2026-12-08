@@ -282,9 +282,55 @@ public final class FfmSmokeTest {
             int xferCnt = (int) xfer.invokeExact(scene, capId, dualId, 0x3F, 0.0f);
             if (xferCnt <= 0) throw new AssertionError("data transfer returned 0");
 
+            // Verify Binary FBX 7.4 + Hair Groom/XPBD + 3D Smoke Fluid + Grease Pencil v3 over Java 21 FFM!
+            MethodHandle expFbxBin = linker.downcallHandle(lib.find("dm_io_export_fbx_binary").orElseThrow(),
+                FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.ADDRESS));
+            MethodHandle impFbxAuto = linker.downcallHandle(lib.find("dm_io_import_fbx_auto").orElseThrow(),
+                FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.ADDRESS));
+            MemorySegment fbxLen = arena.allocate(ValueLayout.JAVA_LONG);
+            MemorySegment fbxPtr = (MemorySegment) expFbxBin.invokeExact(scene, capId, MemorySegment.NULL, fbxLen);
+            long fbxSize = fbxLen.get(ValueLayout.JAVA_LONG, 0L);
+            if (fbxPtr.equals(MemorySegment.NULL) || fbxSize < 64) throw new AssertionError("FBX binary export failed");
+            long fbxMesh = (long) impFbxAuto.invokeExact(scene, fbxPtr, fbxSize, MemorySegment.NULL);
+            freeBytes.invokeExact(fbxPtr, fbxSize);
+            if (fbxMesh == 0L) throw new AssertionError("FBX binary import failed");
+
+            MethodHandle hairScatter = linker.downcallHandle(lib.find("dm_hair_scatter_on_mesh").orElseThrow(),
+                FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_INT));
+            MethodHandle hairStep = linker.downcallHandle(lib.find("dm_hair_step_physics").orElseThrow(),
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_INT));
+            MethodHandle hairRibbon = linker.downcallHandle(lib.find("dm_hair_to_ribbon_mesh").orElseThrow(),
+                FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT));
+            MethodHandle hairDestroy = linker.downcallHandle(lib.find("dm_hair_destroy").orElseThrow(), FunctionDescriptor.ofVoid(ValueLayout.ADDRESS));
+            MemorySegment hair = (MemorySegment) hairScatter.invokeExact(scene, capId, 24, 6, 0.4f, 0.01f, 0.002f, 7);
+            if ((int) hairStep.invokeExact(hair, 0f, -9.81f, 0f, 1f, 0f, 0f, 0.3f, 0.05f, 0.016f, 2) != 1) throw new AssertionError("hair physics failed");
+            long hairMesh = (long) hairRibbon.invokeExact(hair, scene, 0f, 0f, 5f);
+            hairDestroy.invokeExact(hair);
+            if (hairMesh == 0L) throw new AssertionError("hair ribbon mesh failed");
+
+            MethodHandle smkCreate = linker.downcallHandle(lib.find("dm_smoke_create").orElseThrow(), FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
+            MethodHandle smkEmit = linker.downcallHandle(lib.find("dm_smoke_add_emitter").orElseThrow(), FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT));
+            MethodHandle smkStep = linker.downcallHandle(lib.find("dm_smoke_step").orElseThrow(), FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_INT));
+            MethodHandle smkDestroy = linker.downcallHandle(lib.find("dm_smoke_destroy").orElseThrow(), FunctionDescriptor.ofVoid(ValueLayout.ADDRESS));
+            MemorySegment smk = (MemorySegment) smkCreate.invokeExact(10, 10, 10);
+            if ((int) smkEmit.invokeExact(smk, 0.5f, 0.3f, 0.5f, 0.2f, 2.0f, 3.0f, 0f, 0.5f, 0f) != 1) throw new AssertionError("smoke emit failed");
+            if ((int) smkStep.invokeExact(smk, 0.05f, 8) != 1) throw new AssertionError("smoke step failed");
+            smkDestroy.invokeExact(smk);
+
+            MethodHandle gpCreate = linker.downcallHandle(lib.find("dm_gp_create").orElseThrow(), FunctionDescriptor.of(ValueLayout.ADDRESS));
+            MethodHandle gpAdd = linker.downcallHandle(lib.find("dm_gp_add_stroke").orElseThrow(), FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_INT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT));
+            MethodHandle gpMeshFn = linker.downcallHandle(lib.find("dm_gp_to_render_mesh").orElseThrow(), FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT));
+            MethodHandle gpDestroy = linker.downcallHandle(lib.find("dm_gp_destroy").orElseThrow(), FunctionDescriptor.ofVoid(ValueLayout.ADDRESS));
+            MemorySegment gp = (MemorySegment) gpCreate.invokeExact();
+            MemorySegment pts = arena.allocateArray(ValueLayout.JAVA_FLOAT, new float[]{0f, 0f, 0f, 1f, 1f, 0.5f, 0f, 0.8f, 2f, 0f, 0f, 0.4f});
+            if ((int) gpAdd.invokeExact(gp, 1, pts, 3, 0.05f, 0, 1f, 0.2f, 0.1f, 1f) != 1) throw new AssertionError("gp add stroke failed");
+            long gpMesh = (long) gpMeshFn.invokeExact(gp, scene, 1, 0f, 0f, 5f);
+            gpDestroy.invokeExact(gp);
+            if (gpMesh == 0L) throw new AssertionError("gp render mesh failed");
+
             sceneDestroy.invokeExact(scene);
 
-            System.out.printf("JAVA 21 FFM ZERO-COPY OK: verts=%d tris=%d mod=%d dirtyRanges=%d maxY=%.4f skel+graph+hdr_custom+split+select+glb+geonodes+physics=OK%n",
+            System.out.printf("JAVA 21 FFM ZERO-COPY OK: verts=%d tris=%d mod=%d dirtyRanges=%d maxY=%.4f skel+graph+hdr+split+select+glb+fbxbin+geonodes+physics+hair+fluid+gp=OK%n",
                 vCount, tCount, modVerts, dirtyCount, maxY);
         }
     }

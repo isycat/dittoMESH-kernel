@@ -612,6 +612,42 @@ fn bench_codecs_animation_geonodes_and_physics() {
     }
     let rigid_frame_ms = t9.elapsed().as_secs_f64() * 1e3 / 60.0;
     println!("  RigidBodyWorld (64 dynamic spheres, 4 substeps): {rigid_frame_ms:.3} ms / frame");
+
+    // 6. Binary FBX 7.4, Hair Groom/XPBD, 3D Smoke Grid, FLIP Liquid & Grease Pencil v3
+    let t10 = Instant::now();
+    let fbx_b = io_scene::export_fbx_binary(&sph, Some(&skel));
+    let fbx_exp_ms = t10.elapsed().as_secs_f64() * 1e3;
+    let t11 = Instant::now();
+    let fbx_imp = io_scene::import_fbx_binary(&fbx_b).unwrap();
+    let fbx_imp_ms = t11.elapsed().as_secs_f64() * 1e3;
+    println!("  Binary FBX 7.4 Export / Import (20.5K tris + Skeleton, {:.2} MB): {fbx_exp_ms:.2} ms / {fbx_imp_ms:.2} ms (verts={})", fbx_b.len() as f64 / 1e6, fbx_imp.mesh.geom.vertex_count());
+
+    let mut hair = dittomesh_core::HairGroom::scatter_on_mesh(&sph, 500, 8, 0.5, 0.01, 0.002, 7);
+    let t12 = Instant::now();
+    for _ in 0..10 {
+        hair.step_physics(&[], [0.0, -9.81, 0.0], [1.5, 0.0, 0.0], 0.25, 0.04, 1.0 / 60.0, 4);
+    }
+    let hair_ms = t12.elapsed().as_secs_f64() * 1e3 / 10.0;
+    println!("  XPBD Hair Dynamics (500 strands x 8 pts = 4,000 nodes, 4 substeps): {hair_ms:.3} ms / frame");
+
+    let mut smoke = dittomesh_core::SmokeGrid3D::new(24, 32, 24);
+    smoke.add_sphere_emitter([0.5, 0.25, 0.5], 0.15, 2.0, 3.0, [0.0, 0.4, 0.0]);
+    let t13 = Instant::now();
+    for _ in 0..5 {
+        smoke.step(0.05, 10);
+    }
+    let smoke_ms = t13.elapsed().as_secs_f64() * 1e3 / 5.0;
+    println!("  3D Navier-Stokes Smoke Grid (24x32x24 = 18.4K voxels, 10 proj iters): {smoke_ms:.3} ms / frame");
+
+    let mut flip = dittomesh_core::FlipLiquidSim::new(16, 16, 16, [0.0; 3], [2.0; 3]);
+    flip.emit_block([0.4, 0.8, 0.4], [1.6, 1.6, 1.6], 0.12);
+    let n_part = flip.positions.len();
+    let t14 = Instant::now();
+    for _ in 0..5 {
+        flip.step(1.0 / 60.0, 0.9, 10);
+    }
+    let flip_ms = t14.elapsed().as_secs_f64() * 1e3 / 5.0;
+    println!("  3D FLIP/PIC Liquid ({n_part} particles on 16^3 grid): {flip_ms:.3} ms / frame");
 }
 
 fn main() {

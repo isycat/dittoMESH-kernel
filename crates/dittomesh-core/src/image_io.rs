@@ -38,7 +38,7 @@ fn adler32(data: &[u8]) -> u32 {
 }
 
 /// Fast zlib wrapper using stored DEFLATE blocks (100% RFC 1950/1951 compliant, instant encode, readable by every PNG viewer!).
-fn zlib_encode_stored(raw: &[u8]) -> Vec<u8> {
+pub fn zlib_encode_stored(raw: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(raw.len() + raw.len() / 65535 * 5 + 16);
     out.push(0x78);
     out.push(0x01);

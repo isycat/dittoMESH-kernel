@@ -4139,6 +4139,212 @@ pub unsafe extern "C" fn dm_cloth_set_self_collision(sim: *mut DmClothSim, enabl
     1
 }
 
+// ============================================================================
+// Binary FBX 7.4, Hair Grooming/XPBD, 3D Smoke/FLIP Fluid, Grease Pencil & Point Cache
+// ============================================================================
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_io_export_fbx_binary(
+    scene: *const DmScene,
+    mesh_id: u64,
+    skel: *const DmSkeleton,
+    out_len: *mut usize,
+) -> *mut u8 {
+    if scene.is_null() { return std::ptr::null_mut(); }
+    let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return std::ptr::null_mut(); };
+    let skel_ref = if skel.is_null() { None } else { Some(unsafe { &(*skel).inner }) };
+    let bytes = dittomesh_core::io_scene::export_fbx_binary(mesh, skel_ref);
+    into_boxed_c_bytes(bytes, out_len)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_io_import_fbx_auto(
+    scene: *mut DmScene,
+    bytes: *const u8,
+    len: usize,
+    out_skel: *mut *mut DmSkeleton,
+) -> u64 {
+    if scene.is_null() || bytes.is_null() || len == 0 { return DM_INVALID_MESH_ID; }
+    let sl = unsafe { slice::from_raw_parts(bytes, len) };
+    let Ok(asset) = dittomesh_core::io_scene::import_fbx_auto(sl) else { return DM_INVALID_MESH_ID; };
+    if !out_skel.is_null() {
+        let sk_ptr = asset.skeleton.map(|s| Box::into_raw(Box::new(DmSkeleton { inner: s }))).unwrap_or(std::ptr::null_mut());
+        unsafe { *out_skel = sk_ptr; }
+    }
+    unsafe { (*scene).inner.add_mesh(asset.mesh) }
+}
+
+pub struct DmHairGroom {
+    pub inner: dittomesh_core::HairGroom,
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_hair_scatter_on_mesh(
+    scene: *const DmScene,
+    mesh_id: u64,
+    strand_count: u32,
+    points_per_strand: u32,
+    length: f32,
+    root_radius: f32,
+    tip_radius: f32,
+    seed: u32,
+) -> *mut DmHairGroom {
+    if scene.is_null() { return std::ptr::null_mut(); }
+    let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return std::ptr::null_mut(); };
+    Box::into_raw(Box::new(DmHairGroom {
+        inner: dittomesh_core::HairGroom::scatter_on_mesh(mesh, strand_count, points_per_strand, length, root_radius, tip_radius, seed),
+    }))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_hair_destroy(h: *mut DmHairGroom) {
+    if !h.is_null() { unsafe { drop(Box::from_raw(h)); } }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_hair_groom_brush(
+    h: *mut DmHairGroom,
+    kind: u32,
+    cx: f32, cy: f32, cz: f32,
+    dx: f32, dy: f32, dz: f32,
+    radius: f32,
+    strength: f32,
+) -> u32 {
+    if h.is_null() { return 0; }
+    let bk = match kind {
+        1 => dittomesh_core::GroomBrushKind::Smooth,
+        2 => dittomesh_core::GroomBrushKind::Puff,
+        3 => dittomesh_core::GroomBrushKind::GrowShrink,
+        4 => dittomesh_core::GroomBrushKind::Cut,
+        5 => dittomesh_core::GroomBrushKind::Pinch,
+        6 => dittomesh_core::GroomBrushKind::Twist,
+        _ => dittomesh_core::GroomBrushKind::Comb,
+    };
+    unsafe { (*h).inner.apply_groom_brush(bk, [cx, cy, cz], [dx, dy, dz], radius, strength) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_hair_step_physics(
+    h: *mut DmHairGroom,
+    gx: f32, gy: f32, gz: f32,
+    wx: f32, wy: f32, wz: f32,
+    stiffness: f32,
+    damping: f32,
+    dt: f32,
+    substeps: u32,
+) -> i32 {
+    if h.is_null() { return 0; }
+    unsafe { (*h).inner.step_physics(&[], [gx, gy, gz], [wx, wy, wz], stiffness, damping, dt, substeps); }
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_hair_to_ribbon_mesh(
+    h: *const DmHairGroom,
+    scene: *mut DmScene,
+    cam_x: f32, cam_y: f32, cam_z: f32,
+) -> u64 {
+    if h.is_null() || scene.is_null() { return DM_INVALID_MESH_ID; }
+    let mesh = unsafe { (*h).inner.to_ribbon_mesh([cam_x, cam_y, cam_z]) };
+    unsafe { (*scene).inner.add_mesh(mesh) }
+}
+
+pub struct DmSmokeGrid {
+    pub inner: dittomesh_core::SmokeGrid3D,
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn dm_smoke_create(nx: u32, ny: u32, nz: u32) -> *mut DmSmokeGrid {
+    Box::into_raw(Box::new(DmSmokeGrid { inner: dittomesh_core::SmokeGrid3D::new(nx as usize, ny as usize, nz as usize) }))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_smoke_destroy(s: *mut DmSmokeGrid) {
+    if !s.is_null() { unsafe { drop(Box::from_raw(s)); } }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_smoke_add_emitter(
+    s: *mut DmSmokeGrid,
+    cx: f32, cy: f32, cz: f32,
+    radius: f32,
+    density: f32,
+    temp: f32,
+    vx: f32, vy: f32, vz: f32,
+) -> i32 {
+    if s.is_null() { return 0; }
+    unsafe { (*s).inner.add_sphere_emitter([cx, cy, cz], radius, density, temp, [vx, vy, vz]); }
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_smoke_step(s: *mut DmSmokeGrid, dt: f32, pressure_iters: u32) -> i32 {
+    if s.is_null() { return 0; }
+    unsafe { (*s).inner.step(dt, pressure_iters); }
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_smoke_extract_mesh(
+    s: *const DmSmokeGrid,
+    scene: *mut DmScene,
+    iso_threshold: f32,
+    min_x: f32, min_y: f32, min_z: f32,
+    max_x: f32, max_y: f32, max_z: f32,
+) -> u64 {
+    if s.is_null() || scene.is_null() { return DM_INVALID_MESH_ID; }
+    let mesh = unsafe { (*s).inner.extract_isosurface_mesh(iso_threshold, [min_x, min_y, min_z], [max_x, max_y, max_z]) };
+    unsafe { (*scene).inner.add_mesh(mesh) }
+}
+
+pub struct DmGreasePencil {
+    pub inner: dittomesh_core::GreasePencilObject,
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn dm_gp_create() -> *mut DmGreasePencil {
+    Box::into_raw(Box::new(DmGreasePencil { inner: dittomesh_core::GreasePencilObject::new("GPencil") }))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_gp_destroy(gp: *mut DmGreasePencil) {
+    if !gp.is_null() { unsafe { drop(Box::from_raw(gp)); } }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_gp_add_stroke(
+    gp: *mut DmGreasePencil,
+    frame_number: i32,
+    pts_xyzp: *const f32,
+    point_count: u32,
+    line_width: f32,
+    cyclic: u32,
+    r: f32, g: f32, b: f32, a: f32,
+) -> i32 {
+    if gp.is_null() || pts_xyzp.is_null() || point_count < 2 { return 0; }
+    let obj = unsafe { &mut (*gp).inner };
+    if obj.layers.is_empty() { obj.add_layer("Lines"); }
+    let raw = unsafe { slice::from_raw_parts(pts_xyzp, point_count as usize * 4) };
+    let mut st = dittomesh_core::GpStroke::new(line_width, cyclic != 0);
+    for c in raw.chunks_exact(4) {
+        st.push([c[0], c[1], c[2]], c[3], [r, g, b, a]);
+    }
+    obj.layers[0].ensure_frame(frame_number).strokes.push(st);
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_gp_to_render_mesh(
+    gp: *const DmGreasePencil,
+    scene: *mut DmScene,
+    frame_number: i32,
+    cam_x: f32, cam_y: f32, cam_z: f32,
+) -> u64 {
+    if gp.is_null() || scene.is_null() { return DM_INVALID_MESH_ID; }
+    let mesh = unsafe { (*gp).inner.to_render_mesh(frame_number, [cam_x, cam_y, cam_z]) };
+    unsafe { (*scene).inner.add_mesh(mesh) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

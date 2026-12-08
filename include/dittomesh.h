@@ -754,6 +754,27 @@ uint32_t dm_mesh_transfer_data(DmScene* scene, DmMeshId source_id, DmMeshId targ
 int32_t dm_mesh_apply_transform(DmScene* scene, DmMeshId mesh_id);
 int32_t dm_cloth_set_self_collision(DmClothSim* sim, uint32_t enabled, float self_thickness);
 
+/* --- Binary FBX 7.4, Hair Grooming/XPBD, 3D Smoke/Fluid & Grease Pencil v3 --- */
+uint8_t* dm_io_export_fbx_binary(const DmScene* scene, DmMeshId mesh_id, const DmSkeleton* skel, size_t* out_len);
+DmMeshId dm_io_import_fbx_auto(DmScene* scene, const uint8_t* bytes, size_t len, DmSkeleton** out_skel);
+typedef struct DmHairGroom DmHairGroom;
+DmHairGroom* dm_hair_scatter_on_mesh(const DmScene* scene, DmMeshId mesh_id, uint32_t strand_count, uint32_t points_per_strand, float length, float root_radius, float tip_radius, uint32_t seed);
+void dm_hair_destroy(DmHairGroom* h);
+uint32_t dm_hair_groom_brush(DmHairGroom* h, uint32_t kind, float cx, float cy, float cz, float dx, float dy, float dz, float radius, float strength);
+int32_t dm_hair_step_physics(DmHairGroom* h, float gx, float gy, float gz, float wx, float wy, float wz, float stiffness, float damping, float dt, uint32_t substeps);
+DmMeshId dm_hair_to_ribbon_mesh(const DmHairGroom* h, DmScene* scene, float cam_x, float cam_y, float cam_z);
+typedef struct DmSmokeGrid DmSmokeGrid;
+DmSmokeGrid* dm_smoke_create(uint32_t nx, uint32_t ny, uint32_t nz);
+void dm_smoke_destroy(DmSmokeGrid* s);
+int32_t dm_smoke_add_emitter(DmSmokeGrid* s, float cx, float cy, float cz, float radius, float density, float temp, float vx, float vy, float vz);
+int32_t dm_smoke_step(DmSmokeGrid* s, float dt, uint32_t pressure_iters);
+DmMeshId dm_smoke_extract_mesh(const DmSmokeGrid* s, DmScene* scene, float iso_threshold, float min_x, float min_y, float min_z, float max_x, float max_y, float max_z);
+typedef struct DmGreasePencil DmGreasePencil;
+DmGreasePencil* dm_gp_create(void);
+void dm_gp_destroy(DmGreasePencil* gp);
+int32_t dm_gp_add_stroke(DmGreasePencil* gp, int32_t frame_number, const float* pts_xyzp, uint32_t point_count, float line_width, uint32_t cyclic, float r, float g, float b, float a);
+DmMeshId dm_gp_to_render_mesh(const DmGreasePencil* gp, DmScene* scene, int32_t frame_number, float cam_x, float cam_y, float cam_z);
+
 #ifdef __cplusplus
 }
 #endif

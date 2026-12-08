@@ -14,8 +14,11 @@ pub mod edit_advanced;
 pub mod edit_b5;
 pub mod edit_b5_ext;
 pub mod edit_ops;
+pub mod fluid;
 pub mod geo_nodes;
 pub mod geometry;
+pub mod grease_pencil;
+pub mod hair;
 pub mod image_io;
 pub mod io;
 pub mod io_scene;
@@ -27,6 +30,7 @@ pub mod multires;
 pub mod paint;
 pub mod pbvh;
 pub mod physics;
+pub mod point_cache;
 pub mod pool;
 pub mod primitives;
 pub mod ray_bvh;
@@ -63,8 +67,11 @@ pub use dirty::{DirtyFlags, DirtyRange, DirtyTracker};
 pub use edit::EditResult;
 pub use edit_b5::{MiterMode, TriangulateMethod};
 pub use edit_b5_ext::CustomNormalOp;
+pub use fluid::{FlipLiquidSim, SmokeGrid3D};
 pub use geo_nodes::{GeoNodeGraph, GeoNodeId, GeoNodeOp, GeoValue, PointCloud};
 pub use geometry::{Aabb, GeometryStore, VertexAdjacency};
+pub use grease_pencil::{GpFrame, GpLayer, GpModifier, GpPoint, GpStroke, GreasePencilObject};
+pub use hair::{GroomBrushKind, HairGroom, HairStrand};
 pub use io_scene::SceneAsset;
 pub use material_graph::{
     ColorDepth, ColorSpace, GraphGradientKind, GraphMathOp, GraphNodeOp, LayerBlendMode,
@@ -83,6 +90,7 @@ pub use multires::{MultiresLevel, MultiresStack};
 pub use paint::{GradientKind, PaintBlendMode, PaintBrushKind, PaintBrushParams, TextureTile, UdimTextureSet};
 pub use pbvh::{Pbvh, RayHit};
 pub use physics::{ClothParams, ClothSim, Collider, RigidBody, RigidBodyWorld, RigidShape};
+pub use point_cache::MeshPointCache;
 pub use ray_bvh::RayBvh;
 pub use rigging::{
     BendyBoneParams, Bone, BoneCollection, BoneConstraint, BoneKeyframe, BoneTransform,
@@ -2949,5 +2957,157 @@ mod tests {
         assert_eq!(rp.skin_lbs.len(), 2);
         assert!(rp.skin_lbs.iter().all(|m| m.m00.is_finite() && m.tx.is_finite() && m.m11.is_finite()));
         assert!(rp.skin_dqs.iter().all(|dq| dq.rx.is_finite() && dq.ry.is_finite() && dq.rz.is_finite() && dq.rw.is_finite() && dq.dx.is_finite() && dq.dy.is_finite() && dq.dz.is_finite() && dq.dw.is_finite()));
+    }
+
+    #[test]
+    fn binary_fbx_point_cache_hair_fluid_grease_pencil_and_adversarial_fuzz() {
+        // 1. Binary FBX 7.4 Roundtrip (zlib-compressed arrays + UVs + 3-bone Skeleton) + Corrupt Fuzz!
+        let mesh = primitives::make_grid(2.0, 2.0, 4, 4);
+        let mut skel = Skeleton::new("FbxRig");
+        let b0 = skel.add_bone("Hips", None, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0], 0.0);
+        let b1 = skel.add_bone("Chest", Some(b0), [0.0, 1.0, 0.0], [0.0, 2.0, 0.0], 0.0);
+        let _b2 = skel.add_bone("Head", Some(b1), [0.0, 2.0, 0.0], [0.0, 2.5, 0.0], 0.0);
+        let fbx_bin = io_scene::export_fbx_binary(&mesh, Some(&skel));
+        assert!(fbx_bin.starts_with(b"Kaydara FBX Binary  \0\x1a\0"));
+        let fbx_asset = io_scene::import_fbx_auto(&fbx_bin).expect("import binary FBX 7.4");
+        assert_eq!(fbx_asset.mesh.geom.vertex_count(), mesh.geom.vertex_count());
+        assert_eq!(fbx_asset.mesh.geom.tri_count(), mesh.geom.tri_count());
+        assert!(fbx_asset.mesh.attrs.uv0_vertex().is_some());
+        assert_eq!(fbx_asset.skeleton.expect("binary FBX skeleton").bones.len(), 3);
+
+        // Corrupt binary FBX payloads -> clean Err, ZERO panics / OOM!
+        let mut bad_fbx = b"Kaydara FBX Binary  \0\x1a\0".to_vec();
+        bad_fbx.extend_from_slice(&7400u32.to_le_bytes());
+        bad_fbx.extend_from_slice(&[0xFF; 20]);
+        assert!(io_scene::import_fbx_binary(&bad_fbx).is_err());
+        assert!(io_scene::import_fbx_binary(b"Kaydara FBX Binary  \0\x1a\0\xE8\x1C\0\0").is_err());
+
+        // 2. MDD & PC2 Animated Point Cache Roundtrips + Fractional Interpolation + Corrupt Fuzz!
+        let mut anim_m = primitives::make_cube(1.0);
+        let mut cache = MeshPointCache::new(anim_m.geom.vertex_count(), 24.0);
+        for f in 0..5 {
+            for y in &mut anim_m.geom.py { *y += 0.2; }
+            assert!(cache.record_frame(&anim_m, f as f32 * 0.1));
+        }
+        let mdd = cache.export_mdd();
+        let mdd_dec = MeshPointCache::import_mdd(&mdd).expect("decode MDD");
+        assert_eq!(mdd_dec.frame_count(), 5);
+        assert_eq!(mdd_dec.vertex_count, anim_m.geom.vertex_count());
+
+        let pc2 = cache.export_pc2();
+        let pc2_dec = MeshPointCache::import_pc2(&pc2, 24.0).expect("decode PC2");
+        assert_eq!(pc2_dec.frame_count(), 5);
+
+        let mut playback = primitives::make_cube(1.0);
+        assert!(mdd_dec.apply_at_time(&mut playback, 0.15)); // exact midpoint between frame 1 and frame 2!
+        let expected_y = 0.5 * (cache.frames[1][0][1] + cache.frames[2][0][1]);
+        assert!((playback.geom.py[0] - expected_y).abs() < 1e-4);
+
+        // Corrupt MDD/PC2 -> clean Err!
+        assert!(MeshPointCache::import_mdd(&[0x7F, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x10]).is_err());
+        assert!(MeshPointCache::import_pc2(b"POINTCACHE2\0\x01\0\0\0\xFF\xFF\xFF\x7F\0\0\0\0\0\0\x80\x3F\x10\0\0\0", 24.0).is_err());
+
+        // 3. Hair Grooming (all 7 brushes + clump/curl/children + follow scalp + XPBD physics + ribbon mesh)!
+        let mut scalp = primitives::make_uv_sphere(0.8, 16, 10);
+        let mut hair = HairGroom::scatter_on_mesh(&scalp, 32, 6, 0.5, 0.015, 0.003, 42);
+        assert_eq!(hair.strands.len(), 32);
+        let orig_len = hair.strands[0].total_length();
+        // Comb preserves exact strand length!
+        let _ = hair.apply_groom_brush(GroomBrushKind::Comb, [0.0, 0.9, 0.0], [0.4, 0.0, 0.0], 2.0, 0.8);
+        assert!((hair.strands[0].total_length() - orig_len).abs() < 1e-3, "Comb must preserve strand length!");
+        for bk in [GroomBrushKind::Smooth, GroomBrushKind::Puff, GroomBrushKind::GrowShrink, GroomBrushKind::Pinch, GroomBrushKind::Twist, GroomBrushKind::Cut] {
+            let _ = hair.apply_groom_brush(bk, [0.0, 0.9, 0.0], [0.0, 1.0, 0.0], 1.5, 0.5);
+        }
+        // NaN brush guard!
+        assert_eq!(hair.apply_groom_brush(GroomBrushKind::Comb, [f32::NAN; 3], [0.0; 3], 1.0, 1.0), 0);
+        hair.apply_clump(0.5, 4);
+        hair.apply_curl(0.02, 2.0);
+        let dense = hair.generate_children(2, 0.02, 7);
+        assert_eq!(dense.strands.len(), 32 * 3);
+
+        // Scalp translation -> follow_deformed_mesh moves hair roots cleanly!
+        let r0_before = hair.strands[0].points[0][1];
+        for y in &mut scalp.geom.py { *y += 1.0; }
+        hair.follow_deformed_mesh(&scalp);
+        assert!((hair.strands[0].points[0][1] - (r0_before + 1.0)).abs() < 1e-3);
+
+        // XPBD Hair Physics with Sphere collider -> roots pinned, tips collide cleanly, zero NaNs!
+        let root_fixed = hair.strands[0].points[0];
+        let h_col = [Collider::Sphere { center: [0.0, 1.0, 0.0], radius: 0.75, friction: 0.2 }];
+        for _ in 0..15 {
+            hair.step_physics(&h_col, [0.0, -9.81, 0.0], [2.0, 0.0, 0.0], 0.2, 0.05, 1.0 / 60.0, 4);
+        }
+        assert!((hair.strands[0].points[0][1] - root_fixed[1]).abs() < 1e-5, "Hair root must stay pinned!");
+        for s in &hair.strands {
+            for &p in &s.points {
+                assert!(p[0].is_finite() && p[1].is_finite() && p[2].is_finite());
+            }
+        }
+        let rib = hair.to_ribbon_mesh([0.0, 1.0, 5.0]);
+        assert!(rib.geom.tri_count() > 200);
+        assert!(rib.attrs.uv0_vertex().is_some());
+
+        // 4. 3D Navier-Stokes SmokeGrid3D + FLIP/PIC Liquid Simulation!
+        let mut smoke = SmokeGrid3D::new(14, 18, 14);
+        smoke.add_solid_sphere([0.5, 0.6, 0.5], 0.12);
+        smoke.add_sphere_emitter([0.5, 0.25, 0.5], 0.16, 2.5, 4.0, [0.0, 0.4, 0.0]);
+        let (mass0, com0) = smoke.density_center_of_mass();
+        assert!(mass0 > 1.0);
+        for _ in 0..12 {
+            smoke.add_sphere_emitter([0.5, 0.25, 0.5], 0.14, 0.5, 3.0, [0.0, 0.3, 0.0]);
+            smoke.step(0.06, 12);
+        }
+        let (mass1, com1) = smoke.density_center_of_mass();
+        assert!(mass1 > 1.0 && com1[1] > com0[1], "Hot smoke must rise: com_y {} -> {}", com0[1], com1[1]);
+        assert!(smoke.density.iter().all(|v| v.is_finite()));
+        let sm_mesh = smoke.extract_isosurface_mesh(0.25, [-1.0; 3], [1.0; 3]);
+        assert!(sm_mesh.geom.tri_count() > 20);
+
+        let mut flip = FlipLiquidSim::new(12, 12, 12, [0.0, 0.0, 0.0], [2.0, 2.0, 2.0]);
+        flip.emit_block([0.6, 1.0, 0.6], [1.4, 1.6, 1.4], 0.2);
+        assert!(flip.positions.len() >= 27);
+        let avg_y0: f32 = flip.positions.iter().map(|p| p[1]).sum::<f32>() / flip.positions.len() as f32;
+        for _ in 0..20 {
+            flip.step(1.0 / 60.0, 0.9, 10);
+        }
+        let avg_y1: f32 = flip.positions.iter().map(|p| p[1]).sum::<f32>() / flip.positions.len() as f32;
+        assert!(avg_y1 < avg_y0 - 0.1, "FLIP liquid must fall under gravity: {avg_y0} -> {avg_y1}");
+        for &p in &flip.positions {
+            assert!(p[0] >= 0.0 && p[0] <= 2.0 && p[1] >= 0.0 && p[1] <= 2.0 && p[2] >= 0.0 && p[2] <= 2.0);
+        }
+        let liq_mesh = flip.extract_surface_mesh(0.22, 0.14);
+        assert!(liq_mesh.geom.tri_count() > 40);
+        assert!(liq_mesh.audit_mesh().is_watertight);
+
+        // 5. Grease Pencil v3 (RDP Simplify, Catmull-Rom Subdivide, Splitting Erase, Build+Mirror Modifiers, Mesh Render)!
+        let mut st = GpStroke::new(0.06, false);
+        for i in 0..11 {
+            st.push([i as f32 * 0.2, 0.0, 0.0], 1.0, [1.0, 0.3, 0.1, 1.0]);
+        }
+        let split_strokes = st.erase_sphere([1.0, 0.0, 0.0], 0.25);
+        assert_eq!(split_strokes.len(), 2, "Erasing middle of stroke must split into 2 clean sub-strokes!");
+        st.simplify_rdp(0.01);
+        assert_eq!(st.points.len(), 2, "RDP simplify on collinear 11-pt line must collapse to 2 endpoints!");
+        st.subdivide(3);
+        assert_eq!(st.points.len(), 5);
+
+        let mut gp = GreasePencilObject::new("Sketch");
+        let l0 = gp.add_layer("Ink");
+        let mut closed = GpStroke::new(0.04, true);
+        closed.fill_color = Some([0.2, 0.6, 0.9, 0.8]);
+        for &[x, y] in &[[0.2, 0.0], [1.2, 0.0], [1.2, 1.0], [0.2, 1.0]] {
+            closed.push([x, y, 0.0], 1.0, [0.1, 0.1, 0.1, 1.0]);
+        }
+        gp.layers[l0].ensure_frame(1).strokes.push(closed);
+        gp.modifiers.push(GpModifier::Mirror { axis: 0 });
+        gp.modifiers.push(GpModifier::Build { start_frame: 1, length: 10 });
+        let f5 = gp.evaluate_frame(5);
+        let f11 = gp.evaluate_frame(11);
+        let pts5: usize = f5.iter().map(|s| s.points.len()).sum();
+        let pts11: usize = f11.iter().map(|s| s.points.len()).sum();
+        assert!(pts5 < pts11 && pts11 == 8, "Build + Mirror must progressively reveal 8 mirrored pts: f5={pts5}, f11={pts11}");
+        let gp_mesh = gp.to_render_mesh(11, [0.0, 0.0, 5.0]);
+        assert!(gp_mesh.geom.tri_count() >= 16);
+        assert!(gp_mesh.attrs.color0_vertex().is_some());
     }
 }
