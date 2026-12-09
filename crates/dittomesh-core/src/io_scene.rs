@@ -677,7 +677,19 @@ pub fn import_glb_scene(bytes: &[u8]) -> Result<SceneAsset, String> {
         }
     }
 
-    Ok(SceneAsset { mesh, skeleton, actions, material_names: Vec::new() })
+    let mut material_names = Vec::new();
+    if let Some(mats) = root.get("materials").and_then(Json::as_arr) {
+        for (mi, m) in mats.iter().enumerate() {
+            let mname = m
+                .get("name")
+                .and_then(Json::as_str)
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| format!("Material_{mi}"));
+            material_names.push(mname);
+        }
+    }
+    mesh.material_names = material_names.clone();
+    Ok(SceneAsset { mesh, skeleton, actions, material_names })
 }
 
 // ============================================================================
@@ -1785,6 +1797,7 @@ pub fn import_fbx_binary(bytes: &[u8]) -> Result<SceneAsset, String> {
         }
     }
 
+    mesh.material_names = material_names.clone();
     let skeleton = if skel.bones.is_empty() { None } else { Some(skel) };
     Ok(SceneAsset { mesh, skeleton, actions: Vec::new(), material_names })
 }

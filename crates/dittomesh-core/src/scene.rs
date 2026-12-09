@@ -65,6 +65,7 @@ pub struct Mesh {
     pub pbvh: Pbvh,
     pub ray_bvh: RayBvh,
     pub stroke: SculptStroke,
+    pub pending_dyntopo_undo: bool,
     pub stroke_runner: StrokeRunner,
     pub multires: MultiresStack,
     pub sculpt_layers: SculptLayerStack,
@@ -73,8 +74,11 @@ pub struct Mesh {
     pub skin: SkinData,
     pub dirty: DirtyTracker,
     pub undo: UndoStack,
+    pub material_names: Vec<String>,
     pub transform_session: crate::viewport::EditTransformSession,
     pub edit_overlay: crate::viewport::EditOverlayCache,
+    pub surface_cache: crate::viewport::SurfaceRenderCache,
+    pub uv_overlay: crate::viewport::UvOverlayCache,
 }
 
 impl Clone for Mesh {
@@ -90,6 +94,7 @@ impl Clone for Mesh {
             pbvh: Pbvh::default(),
             ray_bvh: RayBvh::default(),
             stroke: SculptStroke::default(),
+            pending_dyntopo_undo: false,
             stroke_runner: StrokeRunner::new(StrokeConfig::default()),
             multires: self.multires.clone(),
             sculpt_layers: self.sculpt_layers.clone(),
@@ -98,8 +103,11 @@ impl Clone for Mesh {
             skin: self.skin.clone(),
             dirty: DirtyTracker::default(),
             undo: UndoStack::default(),
+            material_names: self.material_names.clone(),
             transform_session: crate::viewport::EditTransformSession::default(),
             edit_overlay: crate::viewport::EditOverlayCache::default(),
+            surface_cache: crate::viewport::SurfaceRenderCache::default(),
+            uv_overlay: crate::viewport::UvOverlayCache::default(),
         }
     }
 }
@@ -145,6 +153,7 @@ impl Mesh {
             pbvh: Pbvh::new(),
             ray_bvh: RayBvh::new(),
             stroke: SculptStroke::default(),
+            pending_dyntopo_undo: false,
             stroke_runner: StrokeRunner::new(StrokeConfig::default()),
             multires: MultiresStack::default(),
             sculpt_layers: SculptLayerStack::default(),
@@ -153,9 +162,39 @@ impl Mesh {
             skin: SkinData::default(),
             dirty,
             undo: UndoStack::default(),
+            material_names: Vec::new(),
             transform_session: crate::viewport::EditTransformSession::default(),
             edit_overlay: crate::viewport::EditOverlayCache::default(),
+            surface_cache: crate::viewport::SurfaceRenderCache::default(),
+            uv_overlay: crate::viewport::UvOverlayCache::default(),
         }
+    }
+
+    /// Pushes a named full-state snapshot onto this mesh's undo stack.
+    pub fn push_undo_snapshot(&mut self, label: &'static str) {
+        self.undo.push(crate::undo::UndoEntry::FullSnapshot {
+            label,
+            geom: self.geom.clone(),
+            topo: self.topo.clone(),
+            attrs: self.attrs.clone(),
+        });
+    }
+
+    /// Computes exact local-space AABB `(min, max)` via Zig SIMD.
+    pub fn local_bounds(&self) -> ([f32; 3], [f32; 3]) {
+        let vc = self.geom.vertex_count();
+        if vc == 0 {
+            return ([0.0; 3], [0.0; 3]);
+        }
+        let r = unsafe {
+            crate::zig_ffi::dm_zig_compute_aabb_range(
+                self.geom.px.as_ptr(),
+                self.geom.py.as_ptr(),
+                self.geom.pz.as_ptr(),
+                vc,
+            )
+        };
+        ([r.min_x, r.min_y, r.min_z], [r.max_x, r.max_y, r.max_z])
     }
 
     /// Constructs a mesh from indexed polygons (triangles, quads, arbitrary n-gons).
@@ -220,6 +259,7 @@ impl Mesh {
                 do_morton,
             );
             if do_morton {
+                self.ray_bvh.invalidate();
                 self.dirty.mark_all_dirty(self.geom.vertex_count() as u32);
             }
         }
@@ -261,6 +301,10 @@ impl Mesh {
     pub fn begin_sculpt_stroke(&mut self, kind: BrushKind, start_center: [f32; 3]) {
         self.ensure_pbvh(true);
         self.stroke.begin(kind, start_center);
+        if self.pending_dyntopo_undo {
+            self.stroke.dyntopo_snapshot_pushed = true;
+            self.pending_dyntopo_undo = false;
+        }
     }
 
     pub fn sculpt_dab(
@@ -293,7 +337,7 @@ impl Mesh {
         spacing_ratio: f32,
     ) -> DabResult {
         self.ensure_pbvh(true);
-        self.stroke.stroke_to(
+        let r = self.stroke.stroke_to(
             &mut self.geom,
             &mut self.attrs,
             &mut self.pbvh,
@@ -302,10 +346,15 @@ impl Mesh {
             normal_hint,
             params,
             spacing_ratio,
-        )
+        );
+        if r.modified_vertices > 0 {
+            self.ray_bvh.invalidate();
+        }
+        r
     }
 
     pub fn end_sculpt_stroke(&mut self) {
+        self.pending_dyntopo_undo = false;
         self.stroke.end(&mut self.undo);
         if self.multires.is_active() {
             self.multires.sync_from_active_geom(&self.geom);
@@ -358,7 +407,18 @@ impl Mesh {
     }
 
     pub fn dyntopo_refine_in_sphere(&mut self, center: [f32; 3], radius: f32, detail_size: f32) -> u32 {
-        remesh::dyntopo_refine_in_sphere(
+        // Capture ONE pre-dyntopo FullSnapshot per stroke (whether called before begin_sculpt_stroke
+        // or mid-stroke) so Ctrl+Z atomically restores exact pre-stroke topology & geometry!
+        if self.stroke.active {
+            if !self.stroke.dyntopo_snapshot_pushed {
+                self.push_undo_snapshot("Sculpt Stroke");
+                self.stroke.dyntopo_snapshot_pushed = true;
+            }
+        } else if !self.pending_dyntopo_undo {
+            self.push_undo_snapshot("Sculpt Stroke");
+            self.pending_dyntopo_undo = true;
+        }
+        let ops = remesh::dyntopo_refine_in_sphere(
             &mut self.geom,
             &mut self.topo,
             &mut self.attrs,
@@ -367,7 +427,12 @@ impl Mesh {
             center,
             radius,
             detail_size,
-        )
+        );
+        if ops > 0 {
+            self.ray_bvh.invalidate();
+            self.stroke.on_topology_changed();
+        }
+        ops
     }
 
     pub fn decimate_qem(&mut self, target_ratio: f32, preserve_boundaries: bool) -> EditResult {
@@ -410,6 +475,21 @@ impl Mesh {
     pub fn subdivide_catmull_clark(&mut self, levels: u32) -> EditResult {
         self.ray_bvh.invalidate();
         subdiv::subdivide_catmull_clark_fast(
+            &mut self.geom,
+            &mut self.topo,
+            &mut self.attrs,
+            &mut self.pbvh,
+            &mut self.dirty,
+            Some(&mut self.undo),
+            levels,
+        )
+    }
+
+    /// Exact shape-preserving linear / simple subdivision (splits every face at exact edge/face midpoints
+    /// without rounding or shrinking the mesh — a Cube stays a sharp Cube!).
+    pub fn subdivide_simple(&mut self, levels: u32) -> EditResult {
+        self.ray_bvh.invalidate();
+        subdiv::subdivide_simple(
             &mut self.geom,
             &mut self.topo,
             &mut self.attrs,
@@ -924,29 +1004,39 @@ impl Mesh {
     // --- Undo / Redo ---
 
     pub fn undo(&mut self) -> bool {
+        self.pending_dyntopo_undo = false;
         if self.stroke.active {
             self.stroke.end(&mut self.undo);
         }
-        self.undo.undo(
+        let ok = self.undo.undo(
             &mut self.geom,
             &mut self.topo,
             &mut self.attrs,
             &mut self.pbvh,
             &mut self.dirty,
-        )
+        );
+        if ok {
+            self.ray_bvh.invalidate();
+        }
+        ok
     }
 
     pub fn redo(&mut self) -> bool {
+        self.pending_dyntopo_undo = false;
         if self.stroke.active {
             self.stroke.end(&mut self.undo);
         }
-        self.undo.redo(
+        let ok = self.undo.redo(
             &mut self.geom,
             &mut self.topo,
             &mut self.attrs,
             &mut self.pbvh,
             &mut self.dirty,
-        )
+        );
+        if ok {
+            self.ray_bvh.invalidate();
+        }
+        ok
     }
 
     // --- Skinning & Rigging ---

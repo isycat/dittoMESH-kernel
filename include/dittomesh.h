@@ -290,6 +290,7 @@ int32_t dm_edit_clear_selection(DmScene* scene, DmMeshId mesh_id, uint32_t domai
 int32_t dm_edit_select_all(DmScene* scene, DmMeshId mesh_id, uint32_t domain);
 int32_t dm_edit_set_selected(DmScene* scene, DmMeshId mesh_id, uint32_t domain, uint32_t index, uint32_t selected);
 DmEditResult dm_edit_subdivide_catmull_clark(DmScene* scene, DmMeshId mesh_id, uint32_t levels);
+DmEditResult dm_edit_subdivide_simple(DmScene* scene, DmMeshId mesh_id, uint32_t levels);
 DmEditResult dm_edit_extrude_selected_faces(DmScene* scene, DmMeshId mesh_id, float ox, float oy, float oz, float dist_along_normal);
 DmEditResult dm_edit_inset_selected_faces(DmScene* scene, DmMeshId mesh_id, float thickness, float depth);
 DmEditResult dm_edit_bevel_selected_edges(DmScene* scene, DmMeshId mesh_id, float width);
@@ -813,6 +814,118 @@ int32_t dm_edit_cancel_transform(DmScene* scene, DmMeshId mesh_id);
 uint32_t dm_select_box_ndc(DmScene* scene, DmMeshId mesh_id, const float* view_proj16, uint32_t domain, float min_x, float min_y, float max_x, float max_y, uint32_t op_mode, uint32_t xray);
 uint32_t dm_select_circle_ndc(DmScene* scene, DmMeshId mesh_id, const float* view_proj16, uint32_t domain, float cx, float cy, float radius_ndc, float aspect, uint32_t op_mode, uint32_t xray);
 uint32_t dm_select_lasso_ndc(DmScene* scene, DmMeshId mesh_id, const float* view_proj16, uint32_t domain, const float* poly_xy, uint32_t point_count, uint32_t op_mode, uint32_t xray);
+
+/* --- Diagnostics, Seam-Split Surface Render, Seam-Clean 2D UV Overlay, Fast PNG Decode --- */
+typedef struct DmSurfaceRenderView {
+    const DmMoonshineVertex48* moonshine_vertices;
+    const uint32_t* tri_indices;
+    const uint32_t* tri_material_slots;
+    uint32_t vertex_count;
+    uint32_t tri_count;
+    uint32_t material_count;
+    uint32_t _pad0;
+    float bounds_min[3];
+    float bounds_max[3];
+    uint64_t geometry_generation;
+    uint64_t topology_generation;
+    uint64_t attribute_generation;
+} DmSurfaceRenderView;
+
+typedef struct DmUvOverlayView {
+    const float* uv_edge_pairs; /* [u0, v0, u1, v1, ...] */
+    const uint8_t* uv_edge_flags;
+    uint32_t edge_count;
+    uint32_t _pad0;
+} DmUvOverlayView;
+
+typedef struct DmMeshStats {
+    uint32_t vertex_count;
+    uint32_t edge_count;
+    uint32_t face_count;
+    uint32_t tri_count;
+    uint32_t boundary_edges;
+    uint32_t non_manifold_edges;
+    uint32_t degenerate_tris;
+    uint32_t is_watertight;
+    float surface_area;
+    float signed_volume;
+    uint32_t material_count;
+    uint32_t _pad0;
+} DmMeshStats;
+
+typedef struct DmBoneInfo {
+    int32_t parent;
+    float head[3];
+    float tail[3];
+    float roll;
+    float pose_location[3];
+    float pose_rotation[4];
+    float pose_scale[3];
+    uint32_t deform;
+    uint32_t connected;
+} DmBoneInfo;
+
+uint32_t dm_last_error_len(void);
+uint32_t dm_last_error_copy(uint8_t* out_utf8, uint32_t cap);
+
+int32_t dm_mesh_sync_surface_render_view(DmScene* scene, DmMeshId mesh_id, DmSurfaceRenderView* out_view);
+int32_t dm_mesh_sync_uv_overlay(DmScene* scene, DmMeshId mesh_id, DmUvOverlayView* out_view);
+uint32_t dm_mesh_material_count(const DmScene* scene, DmMeshId mesh_id);
+uint32_t dm_mesh_material_name(const DmScene* scene, DmMeshId mesh_id, uint32_t slot_idx, uint8_t* out_utf8, uint32_t cap);
+
+uint8_t* dm_image_decode_png_rgba8(const uint8_t* png_bytes, size_t png_len, uint32_t* out_width, uint32_t* out_height, size_t* out_byte_len);
+float* dm_image_decode_png_rgba32f(const uint8_t* png_bytes, size_t png_len, uint32_t srgb_to_linear, uint32_t* out_width, uint32_t* out_height, size_t* out_float_len);
+void dm_floats_free(float* ptr, size_t float_len);
+
+uint32_t dm_mesh_get_name(const DmScene* scene, DmMeshId mesh_id, uint8_t* out_utf8, uint32_t cap);
+int32_t dm_mesh_set_name(DmScene* scene, DmMeshId mesh_id, const uint8_t* name_utf8, size_t name_len);
+int32_t dm_mesh_get_bounds(const DmScene* scene, DmMeshId mesh_id, float* out_min3, float* out_max3);
+int32_t dm_mesh_audit_stats(const DmScene* scene, DmMeshId mesh_id, DmMeshStats* out_stats);
+uint32_t dm_mesh_undo_count(const DmScene* scene, DmMeshId mesh_id);
+uint32_t dm_mesh_redo_count(const DmScene* scene, DmMeshId mesh_id);
+uint32_t dm_mesh_undo_label(const DmScene* scene, DmMeshId mesh_id, uint32_t idx, uint8_t* out_utf8, uint32_t cap);
+uint32_t dm_mesh_redo_label(const DmScene* scene, DmMeshId mesh_id, uint32_t idx, uint8_t* out_utf8, uint32_t cap);
+int32_t dm_mesh_clear_undo(DmScene* scene, DmMeshId mesh_id);
+uint32_t dm_mesh_pick_vertex_ndc(const DmScene* scene, DmMeshId mesh_id, const float* view_proj16, float ndc_x, float ndc_y, float max_ndc_dist);
+uint32_t dm_mesh_pick_edge_ndc(DmScene* scene, DmMeshId mesh_id, const float* view_proj16, float ndc_x, float ndc_y, float max_ndc_dist);
+int32_t dm_edit_set_edge_seam(DmScene* scene, DmMeshId mesh_id, uint32_t edge_id, uint32_t seam);
+int32_t dm_edit_set_edge_sharp(DmScene* scene, DmMeshId mesh_id, uint32_t edge_id, uint32_t sharp);
+int32_t dm_edit_set_edge_crease(DmScene* scene, DmMeshId mesh_id, uint32_t edge_id, float crease);
+
+uint32_t dm_skeleton_bone_count(const DmSkeleton* skel);
+int32_t dm_skeleton_get_bone_info(const DmSkeleton* skel, uint32_t bone_idx, DmBoneInfo* out_info);
+uint32_t dm_skeleton_get_bone_name(const DmSkeleton* skel, uint32_t bone_idx, uint8_t* out_utf8, uint32_t cap);
+int32_t dm_skeleton_set_bone_name(DmSkeleton* skel, uint32_t bone_idx, const uint8_t* name_utf8, size_t name_len);
+uint32_t dm_skeleton_eval_world_bones(const DmSkeleton* skel, float* out_heads_xyz, float* out_tails_xyz, uint32_t max_bones);
+int32_t dm_nla_add_bone_strip(DmNlaStack* stack, uint32_t track_idx, float start_frame, float end_frame, uint32_t blend_mode, float influence, uint16_t bone_id, const float* times, const float* locs_xyz, const float* rots_xyzw, const float* scales_xyz, uint32_t key_count);
+uint32_t dm_nla_apply_to_skeleton(const DmNlaStack* stack, DmSkeleton* skel, float frame);
+
+uint32_t dm_modifier_count(const DmScene* scene, DmMeshId mesh_id);
+uint32_t dm_modifier_get_info(const DmScene* scene, DmMeshId mesh_id, uint32_t idx, uint32_t* out_kind, uint32_t* out_enabled, uint8_t* out_name_utf8, uint32_t name_cap);
+int32_t dm_modifier_set_enabled(DmScene* scene, DmMeshId mesh_id, uint32_t idx, uint32_t enabled);
+int32_t dm_modifier_remove(DmScene* scene, DmMeshId mesh_id, uint32_t idx);
+int32_t dm_modifier_move(DmScene* scene, DmMeshId mesh_id, uint32_t from_idx, uint32_t to_idx);
+uint32_t dm_modifier_add_subsurf(DmScene* scene, DmMeshId mesh_id, uint32_t levels);
+uint32_t dm_modifier_add_mirror(DmScene* scene, DmMeshId mesh_id, uint32_t axis, uint32_t bisect, float weld_threshold);
+uint32_t dm_modifier_add_solidify(DmScene* scene, DmMeshId mesh_id, float thickness, float offset);
+uint32_t dm_modifier_add_bevel(DmScene* scene, DmMeshId mesh_id, float width, uint32_t segments, float profile);
+uint32_t dm_modifier_add_decimate(DmScene* scene, DmMeshId mesh_id, float ratio, uint32_t preserve_boundaries);
+uint32_t dm_modifier_add_voxel_remesh(DmScene* scene, DmMeshId mesh_id, float voxel_size, uint32_t smooth_iters);
+uint32_t dm_modifier_add_smooth(DmScene* scene, DmMeshId mesh_id, float strength, uint32_t iterations);
+uint32_t dm_modifier_add_array(DmScene* scene, DmMeshId mesh_id, uint32_t count, float ox, float oy, float oz);
+DmEditResult dm_modifier_apply_all(DmScene* scene, DmMeshId mesh_id);
+
+uint32_t dm_mat_stack_layer_count(const DmMaterialStack* stack);
+uint32_t dm_mat_stack_layer_info(const DmMaterialStack* stack, uint32_t idx, uint32_t* out_id, uint32_t* out_kind, uint32_t* out_visible, float* out_opacity, uint32_t* out_blend, uint32_t* out_channels, uint8_t* out_name_utf8, uint32_t name_cap);
+int32_t dm_mat_stack_remove_layer(DmMaterialStack* stack, uint32_t layer_id);
+int32_t dm_mat_stack_move_layer(DmMaterialStack* stack, uint32_t from_idx, uint32_t to_idx);
+int32_t dm_mat_stack_load_png_into_paint_layer(DmMaterialStack* stack, uint32_t layer_id, uint32_t channel_id, const uint8_t* png_bytes, size_t png_len, uint32_t srgb_to_linear);
+uint32_t dm_mat_stack_paint_2d_dab(DmMaterialStack* stack, uint32_t layer_id, float u, float v, uint32_t channel_mask, float r, float g, float b, float a, float metallic, float roughness, float height, float radius_uv, float strength, uint32_t falloff, uint32_t record_undo);
+uint32_t dm_mat_stack_pack_channel_rgba8(const DmMaterialStack* stack, uint32_t channel_id, uint32_t srgb, uint8_t* out_rgba8, uint32_t out_cap);
+int32_t dm_mat_stack_dirty_rect(const DmMaterialStack* stack, uint32_t* out_rect4);
+
+uint8_t* dm_scene_export_d3d(const DmScene* scene, const DmSkeleton* skel, size_t* out_len);
+uint32_t dm_scene_import_d3d(DmScene* scene, const uint8_t* bytes, size_t len, DmMeshId* out_mesh_ids, uint32_t max_ids, DmSkeleton** out_skel);
 
 #ifdef __cplusplus
 }
