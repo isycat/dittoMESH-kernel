@@ -299,6 +299,18 @@ impl AttributeStore {
         self.columns.remove(&(domain, name.to_string()))
     }
 
+    pub fn set_column(&mut self, domain: AttrDomain, name: &str, col: AttrColumn) {
+        self.columns.insert((domain, name.to_string()), col);
+    }
+
+    #[inline]
+    pub fn get_u32(&self, domain: AttrDomain, name: &str) -> Option<&[u32]> {
+        match self.get(domain, name)? {
+            AttrColumn::U32(v) => Some(v),
+            _ => None,
+        }
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = (AttrDomain, &str, &AttrColumn)> {
         self.columns.iter().map(|((d, n), c)| (*d, n.as_str(), c))
     }

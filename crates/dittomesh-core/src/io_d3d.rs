@@ -1,0 +1,500 @@
+//! Native multi-object `.d3d` binary scene archive (`io_d3d.rs`).
+//!
+//! Losslessly saves and restores an entire `Scene` (every mesh's name, transform, visibility,
+//! mode, positions, topology polygons, vertex/corner UV0, vertex COLOR0, face MATERIAL_SLOT,
+//! material names, edge seams/sharpness/creases, skin weights) plus an optional `Skeleton`.
+
+use crate::attr::{AttrColumn, AttrDomain, semantic};
+use crate::rigging::{Bone, Skeleton};
+use crate::scene::{Mesh, MeshMode, Scene};
+use crate::topology::NONE;
+
+const D3D_MAGIC: &[u8; 8] = b"D3D1\0\0\0\0";
+const D3D_VERSION: u32 = 1;
+
+fn write_u8(out: &mut Vec<u8>, v: u8) {
+    out.push(v);
+}
+fn write_u16(out: &mut Vec<u8>, v: u16) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+fn write_i32(out: &mut Vec<u8>, v: i32) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+fn write_u32(out: &mut Vec<u8>, v: u32) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+fn write_f32(out: &mut Vec<u8>, v: f32) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+fn write_str(out: &mut Vec<u8>, s: &str) {
+    let b = s.as_bytes();
+    write_u32(out, b.len() as u32);
+    out.extend_from_slice(b);
+}
+
+struct Reader<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, pos: 0 }
+    }
+    fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
+        if self.pos + n > self.data.len() {
+            return Err(format!("unexpected EOF in .d3d at byte {}", self.pos));
+        }
+        let s = &self.data[self.pos..self.pos + n];
+        self.pos += n;
+        Ok(s)
+    }
+    fn read_u8(&mut self) -> Result<u8, String> {
+        Ok(self.take(1)?[0])
+    }
+    fn read_u16(&mut self) -> Result<u16, String> {
+        Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap()))
+    }
+    fn read_i32(&mut self) -> Result<i32, String> {
+        Ok(i32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+    }
+    fn read_u32(&mut self) -> Result<u32, String> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+    }
+    fn read_f32(&mut self) -> Result<f32, String> {
+        Ok(f32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+    }
+    fn read_str(&mut self) -> Result<String, String> {
+        let len = self.read_u32()? as usize;
+        let b = self.take(len)?;
+        std::str::from_utf8(b)
+            .map(|s| s.to_string())
+            .map_err(|_| "invalid UTF-8 string in .d3d".to_string())
+    }
+}
+
+/// Serializes every mesh in `scene` and an optional `skeleton` into a `.d3d` binary archive.
+pub fn export_d3d_scene(scene: &Scene, skeleton: Option<&Skeleton>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(64 * 1024);
+    out.extend_from_slice(D3D_MAGIC);
+    write_u32(&mut out, D3D_VERSION);
+    write_u32(&mut out, scene.meshes.len() as u32);
+    write_u8(&mut out, u8::from(skeleton.is_some()));
+
+    for mesh in scene.meshes.values() {
+        write_mesh(&mut out, mesh);
+    }
+    if let Some(skel) = skeleton {
+        write_skeleton(&mut out, skel);
+    }
+    out
+}
+
+fn write_mesh(out: &mut Vec<u8>, mesh: &Mesh) {
+    write_str(out, &mesh.name);
+    for &m in &mesh.transform {
+        write_f32(out, m);
+    }
+    write_u8(out, u8::from(mesh.visible));
+    write_u32(out, mesh.mode as u32);
+
+    // Material names
+    write_u32(out, mesh.material_names.len() as u32);
+    for mn in &mesh.material_names {
+        write_str(out, mn);
+    }
+
+    // Vertices
+    let vc = mesh.geom.vertex_count();
+    write_u32(out, vc as u32);
+    for i in 0..vc {
+        write_f32(out, mesh.geom.px[i]);
+        write_f32(out, mesh.geom.py[i]);
+        write_f32(out, mesh.geom.pz[i]);
+    }
+
+    // Polygons (prefer HalfEdgeMesh faces to preserve quads/n-gons + corner UVs; else triangles)
+    let mut face_offsets: Vec<u32> = vec![0];
+    let mut face_verts: Vec<u32> = Vec::new();
+    let mut face_mat_slots: Vec<u32> = Vec::new();
+    let mut corner_uvs_out: Vec<[f32; 2]> = Vec::new();
+    let has_corner_uv = mesh.attrs.uv0_corner().is_some();
+    let fslots = mesh.attrs.get_u32(AttrDomain::Face, semantic::MATERIAL_SLOT);
+
+    if let Some(hm) = mesh.topo.as_ref() {
+        let corner_uvs = mesh.attrs.uv0_corner();
+        for f in hm.face_alive.iter_ones() {
+            let start = hm.face_first_he[f as usize];
+            if start == NONE {
+                continue;
+            }
+            let mut he = start;
+            let mut guard = 0usize;
+            let mut count = 0usize;
+            loop {
+                face_verts.push(hm.he_origin[he as usize]);
+                if let Some(cuv) = corner_uvs {
+                    corner_uvs_out.push(cuv.get(he as usize).copied().unwrap_or([0.0, 0.0]));
+                }
+                count += 1;
+                he = hm.he_next[he as usize];
+                guard += 1;
+                if he == start || he == NONE || guard > 1024 {
+                    break;
+                }
+            }
+            if count >= 3 {
+                face_offsets.push(face_verts.len() as u32);
+                let ms = fslots.and_then(|s| s.get(f as usize).copied()).unwrap_or(0);
+                face_mat_slots.push(ms);
+            } else {
+                face_verts.truncate(*face_offsets.last().unwrap() as usize);
+                if has_corner_uv {
+                    corner_uvs_out.truncate(*face_offsets.last().unwrap() as usize);
+                }
+            }
+        }
+    } else {
+        let tc = mesh.geom.tri_count();
+        face_verts.reserve(tc * 3);
+        face_offsets.reserve(tc + 1);
+        face_mat_slots.reserve(tc);
+        let tri_uvs = if has_corner_uv { Some(mesh.extract_triangle_uvs()) } else { None };
+        for t in 0..tc {
+            face_verts.push(mesh.geom.tri_indices[t * 3]);
+            face_verts.push(mesh.geom.tri_indices[t * 3 + 1]);
+            face_verts.push(mesh.geom.tri_indices[t * 3 + 2]);
+            face_offsets.push(face_verts.len() as u32);
+            let f = mesh.geom.tri_to_face.get(t).copied().unwrap_or(t as u32) as usize;
+            face_mat_slots.push(fslots.and_then(|s| s.get(f).copied()).unwrap_or(0));
+            if let Some(ref tu) = tri_uvs {
+                corner_uvs_out.push(tu[t * 3]);
+                corner_uvs_out.push(tu[t * 3 + 1]);
+                corner_uvs_out.push(tu[t * 3 + 2]);
+            }
+        }
+    }
+
+    let fc = face_offsets.len().saturating_sub(1);
+    write_u32(out, fc as u32);
+    for &o in &face_offsets {
+        write_u32(out, o);
+    }
+    write_u32(out, face_verts.len() as u32);
+    for &v in &face_verts {
+        write_u32(out, v);
+    }
+
+    // Face material slots
+    let has_mats = face_mat_slots.iter().any(|&s| s != 0);
+    write_u8(out, u8::from(has_mats));
+    if has_mats {
+        for &ms in &face_mat_slots {
+            write_u32(out, ms);
+        }
+    }
+
+    // Vertex UV0
+    let vuv = mesh.attrs.uv0_vertex().filter(|s| s.len() == vc);
+    write_u8(out, u8::from(vuv.is_some()));
+    if let Some(uvs) = vuv {
+        for &uv in uvs {
+            write_f32(out, uv[0]);
+            write_f32(out, uv[1]);
+        }
+    }
+
+    // Corner UV0 (aligned with face_verts order)
+    let write_cuv = has_corner_uv && corner_uvs_out.len() == face_verts.len();
+    write_u8(out, u8::from(write_cuv));
+    if write_cuv {
+        for &uv in &corner_uvs_out {
+            write_f32(out, uv[0]);
+            write_f32(out, uv[1]);
+        }
+    }
+
+    // Vertex Color0
+    let vcol = mesh.attrs.color0_vertex().filter(|s| s.len() == vc);
+    write_u8(out, u8::from(vcol.is_some()));
+    if let Some(cols) = vcol {
+        for &c in cols {
+            for ch in c {
+                write_f32(out, ch);
+            }
+        }
+    }
+
+    // Skin weights (top-4 GPU attributes)
+    let skin_idx = match mesh.attrs.get(AttrDomain::Vertex, semantic::SKIN_INDICES4) {
+        Some(AttrColumn::U16x4(v)) if v.len() == vc => Some(v),
+        _ => None,
+    };
+    let skin_wgt = match mesh.attrs.get(AttrDomain::Vertex, semantic::SKIN_WEIGHTS4) {
+        Some(AttrColumn::Vec4(v)) if v.len() == vc => Some(v),
+        _ => None,
+    };
+    let has_skin = skin_idx.is_some() && skin_wgt.is_some();
+    write_u8(out, u8::from(has_skin));
+    if let (Some(si), Some(sw)) = (skin_idx, skin_wgt) {
+        for i in 0..vc {
+            for k in 0..4 {
+                write_u16(out, si[i][k]);
+            }
+            for k in 0..4 {
+                write_f32(out, sw[i][k]);
+            }
+        }
+    }
+
+    // Edge tags (seams, sharp, creases) keyed by sorted vertex pair (v0, v1)
+    let mut edge_tags: Vec<(u32, u32, u8, f32)> = Vec::new();
+    if let Some(hm) = mesh.topo.as_ref() {
+        let creases = mesh.attrs.get_f32(AttrDomain::Edge, semantic::EDGE_CREASE);
+        for e in hm.edge_alive.iter_ones() {
+            let ei = e as usize;
+            let seam = mesh.attrs.edge_seam.get(ei);
+            let sharp = mesh.attrs.edge_sharp.get(ei);
+            let crease = creases.and_then(|c| c.get(ei).copied()).unwrap_or(0.0);
+            if seam || sharp || crease > 0.0 {
+                let a = hm.edge_v0[ei];
+                let b = hm.edge_v1[ei];
+                let flags = u8::from(seam) | (u8::from(sharp) << 1);
+                edge_tags.push((a.min(b), a.max(b), flags, crease));
+            }
+        }
+    }
+    write_u32(out, edge_tags.len() as u32);
+    for (a, b, flags, crease) in edge_tags {
+        write_u32(out, a);
+        write_u32(out, b);
+        write_u8(out, flags);
+        write_f32(out, crease);
+    }
+}
+
+fn write_skeleton(out: &mut Vec<u8>, skel: &Skeleton) {
+    write_str(out, &skel.name);
+    write_u32(out, skel.bones.len() as u32);
+    for b in &skel.bones {
+        write_str(out, &b.name);
+        write_i32(out, b.parent.map_or(-1, |p| p as i32));
+        write_u8(out, u8::from(b.connected) | (u8::from(b.deform) << 1));
+        for v in b.head { write_f32(out, v); }
+        for v in b.tail { write_f32(out, v); }
+        write_f32(out, b.roll);
+        for v in b.pose_location { write_f32(out, v); }
+        for v in b.pose_rotation { write_f32(out, v); }
+        for v in b.pose_scale { write_f32(out, v); }
+    }
+}
+
+/// Imports a `.d3d` binary scene archive into `scene`, returning `(loaded_mesh_ids, optional_skeleton)`.
+pub fn import_d3d_scene(scene: &mut Scene, bytes: &[u8]) -> Result<(Vec<u64>, Option<Skeleton>), String> {
+    let mut r = Reader::new(bytes);
+    let magic = r.take(8)?;
+    if magic != D3D_MAGIC {
+        return Err("invalid .d3d file header".into());
+    }
+    let version = r.read_u32()?;
+    if version != D3D_VERSION {
+        return Err(format!("unsupported .d3d version {version}"));
+    }
+    let mesh_count = r.read_u32()? as usize;
+    let has_skel = r.read_u8()? != 0;
+
+    let mut ids = Vec::with_capacity(mesh_count);
+    for _ in 0..mesh_count {
+        let mesh = read_mesh(&mut r)?;
+        ids.push(scene.add_mesh(mesh));
+    }
+    let skel = if has_skel { Some(read_skeleton(&mut r)?) } else { None };
+    Ok((ids, skel))
+}
+
+fn read_mesh(r: &mut Reader<'_>) -> Result<Mesh, String> {
+    let name = r.read_str()?;
+    let mut transform = [0.0f32; 16];
+    for m in &mut transform {
+        *m = r.read_f32()?;
+    }
+    let visible = r.read_u8()? != 0;
+    let mode_u32 = r.read_u32()?;
+    let mode = match mode_u32 {
+        1 => MeshMode::Edit,
+        2 => MeshMode::Sculpt,
+        3 => MeshMode::UvEdit,
+        4 => MeshMode::Paint,
+        5 => MeshMode::WeightPaint,
+        _ => MeshMode::Object,
+    };
+
+    let mat_count = r.read_u32()? as usize;
+    let mut material_names = Vec::with_capacity(mat_count);
+    for _ in 0..mat_count {
+        material_names.push(r.read_str()?);
+    }
+
+    let vc = r.read_u32()? as usize;
+    let mut positions = Vec::with_capacity(vc);
+    for _ in 0..vc {
+        positions.push([r.read_f32()?, r.read_f32()?, r.read_f32()?]);
+    }
+
+    let fc = r.read_u32()? as usize;
+    let mut face_offsets = Vec::with_capacity(fc + 1);
+    for _ in 0..=fc {
+        face_offsets.push(r.read_u32()?);
+    }
+    let fv_len = r.read_u32()? as usize;
+    let mut face_verts = Vec::with_capacity(fv_len);
+    for _ in 0..fv_len {
+        face_verts.push(r.read_u32()?);
+    }
+
+    let mut mesh = Mesh::from_polygons(&name, &positions, &face_offsets, &face_verts);
+    mesh.transform = transform;
+    mesh.visible = visible;
+    mesh.mode = mode;
+    mesh.material_names = material_names;
+
+    // Face material slots
+    let has_mats = r.read_u8()? != 0;
+    if has_mats {
+        let mut slots = Vec::with_capacity(fc);
+        for _ in 0..fc {
+            slots.push(r.read_u32()?);
+        }
+        let target_fc = mesh.topo.as_ref().map(|t| t.total_face_slots()).unwrap_or(fc);
+        slots.resize(target_fc, 0);
+        mesh.attrs.set_column(AttrDomain::Face, semantic::MATERIAL_SLOT, AttrColumn::U32(slots));
+    }
+
+    // Vertex UV0
+    if r.read_u8()? != 0 {
+        let mut uvs = Vec::with_capacity(vc);
+        for _ in 0..vc {
+            uvs.push([r.read_f32()?, r.read_f32()?]);
+        }
+        mesh.attrs.set_column(AttrDomain::Vertex, semantic::UV0, AttrColumn::Vec2(uvs));
+    }
+
+    // Corner UV0
+    if r.read_u8()? != 0 {
+        let mut cuvs = Vec::with_capacity(fv_len);
+        for _ in 0..fv_len {
+            cuvs.push([r.read_f32()?, r.read_f32()?]);
+        }
+        if let Some(hm) = mesh.topo.as_ref() {
+            let mut by_he = vec![[0.0f32; 2]; hm.total_corner_slots()];
+            let mut cur = 0usize;
+            for f in hm.face_alive.iter_ones() {
+                let start = hm.face_first_he[f as usize];
+                if start == NONE {
+                    continue;
+                }
+                let mut he = start;
+                let mut guard = 0usize;
+                loop {
+                    if cur < cuvs.len() && (he as usize) < by_he.len() {
+                        by_he[he as usize] = cuvs[cur];
+                    }
+                    cur += 1;
+                    he = hm.he_next[he as usize];
+                    guard += 1;
+                    if he == start || he == NONE || guard > 1024 {
+                        break;
+                    }
+                }
+            }
+            mesh.attrs.set_column(AttrDomain::Corner, semantic::UV0, AttrColumn::Vec2(by_he));
+        }
+    }
+
+    // Vertex Color0
+    if r.read_u8()? != 0 {
+        let mut cols = Vec::with_capacity(vc);
+        for _ in 0..vc {
+            cols.push([r.read_f32()?, r.read_f32()?, r.read_f32()?, r.read_f32()?]);
+        }
+        mesh.attrs.set_column(AttrDomain::Vertex, semantic::COLOR0, AttrColumn::Vec4(cols));
+    }
+
+    // Skin weights
+    if r.read_u8()? != 0 {
+        let mut si = Vec::with_capacity(vc);
+        let mut sw = Vec::with_capacity(vc);
+        for _ in 0..vc {
+            si.push([r.read_u16()?, r.read_u16()?, r.read_u16()?, r.read_u16()?]);
+            sw.push([r.read_f32()?, r.read_f32()?, r.read_f32()?, r.read_f32()?]);
+        }
+        mesh.attrs.set_column(AttrDomain::Vertex, semantic::SKIN_INDICES4, AttrColumn::U16x4(si));
+        mesh.attrs.set_column(AttrDomain::Vertex, semantic::SKIN_WEIGHTS4, AttrColumn::Vec4(sw));
+    }
+
+    // Edge tags
+    let tag_count = r.read_u32()? as usize;
+    if tag_count > 0 {
+        let mut tags = std::collections::HashMap::with_capacity(tag_count);
+        for _ in 0..tag_count {
+            let a = r.read_u32()?;
+            let b = r.read_u32()?;
+            let fl = r.read_u8()?;
+            let cr = r.read_f32()?;
+            tags.insert((a.min(b), a.max(b)), (fl, cr));
+        }
+        mesh.ensure_topology();
+        if let Some(hm) = mesh.topo.as_ref() {
+            let ec = hm.total_edge_slots();
+            mesh.attrs.edge_seam.resize(ec, false);
+            mesh.attrs.edge_sharp.resize(ec, false);
+            let mut creases = vec![0.0f32; ec];
+            let mut any_crease = false;
+            for e in hm.edge_alive.iter_ones() {
+                let ei = e as usize;
+                let key = (hm.edge_v0[ei].min(hm.edge_v1[ei]), hm.edge_v0[ei].max(hm.edge_v1[ei]));
+                if let Some(&(fl, cr)) = tags.get(&key) {
+                    if (fl & 1) != 0 { mesh.attrs.edge_seam.set(ei, true); }
+                    if (fl & 2) != 0 { mesh.attrs.edge_sharp.set(ei, true); }
+                    if cr > 0.0 {
+                        creases[ei] = cr;
+                        any_crease = true;
+                    }
+                }
+            }
+            if any_crease {
+                mesh.attrs.set_column(AttrDomain::Edge, semantic::EDGE_CREASE, AttrColumn::F32(creases));
+            }
+        }
+    }
+
+    mesh.dirty.mark_all_dirty(mesh.geom.vertex_count() as u32);
+    Ok(mesh)
+}
+
+fn read_skeleton(r: &mut Reader<'_>) -> Result<Skeleton, String> {
+    let name = r.read_str()?;
+    let bone_count = r.read_u32()? as usize;
+    let mut skel = Skeleton::new(name);
+    for _ in 0..bone_count {
+        let bname = r.read_str()?;
+        let parent_i32 = r.read_i32()?;
+        let parent = if parent_i32 < 0 { None } else { Some(parent_i32 as u16) };
+        let flags = r.read_u8()?;
+        let head = [r.read_f32()?, r.read_f32()?, r.read_f32()?];
+        let tail = [r.read_f32()?, r.read_f32()?, r.read_f32()?];
+        let roll = r.read_f32()?;
+        let pose_location = [r.read_f32()?, r.read_f32()?, r.read_f32()?];
+        let pose_rotation = [r.read_f32()?, r.read_f32()?, r.read_f32()?, r.read_f32()?];
+        let pose_scale = [r.read_f32()?, r.read_f32()?, r.read_f32()?];
+        let id = skel.add_bone(bname, parent, head, tail, roll);
+        let b: &mut Bone = &mut skel.bones[id as usize];
+        b.connected = (flags & 1) != 0;
+        b.deform = (flags & 2) != 0;
+        b.pose_location = pose_location;
+        b.pose_rotation = pose_rotation;
+        b.pose_scale = pose_scale;
+    }
+    Ok(skel)
+}

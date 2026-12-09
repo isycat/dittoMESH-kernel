@@ -184,6 +184,328 @@ impl EditOverlayCache {
     }
 }
 
+/// Cached seam-split 48-byte GPU surface render buffers + per-triangle material slots + cached AABB.
+///
+/// Unlike vertex-indexed `DmRenderView`, this preserves exact `AttrDomain::Corner` UV seams
+/// (splitting vertices only where adjacent faces have different UVs) and exposes per-triangle
+/// material slots for multi-material FBX/GLB assets. When only vertex positions/normals change
+/// (sculpting, gizmo drag, skinning), the seam mapping is reused in O(V) without re-hashing.
+#[derive(Debug, Clone, Default)]
+pub struct SurfaceRenderCache {
+    pub vertices: Vec<crate::zig_ffi::MoonshineVertex48>,
+    pub source_verts: Vec<u32>,
+    pub tri_indices: Vec<u32>,
+    pub tri_material_slots: Vec<u32>,
+    pub bounds_min: [f32; 3],
+    pub bounds_max: [f32; 3],
+    cached_geom_gen: u64,
+    cached_topo_gen: u64,
+    cached_attr_gen: u64,
+    cached_tri_count: usize,
+}
+
+impl SurfaceRenderCache {
+    pub fn invalidate(&mut self) {
+        self.cached_geom_gen = u64::MAX;
+        self.cached_topo_gen = u64::MAX;
+        self.cached_attr_gen = u64::MAX;
+    }
+
+    pub fn sync(&mut self, mesh: &mut Mesh) {
+        mesh.sync_moonshine_render_buffer();
+        let ggen = mesh.dirty.geometry_generation;
+        let tgen = mesh.dirty.topology_generation;
+        let agen = mesh.dirty.attribute_generation;
+        let tc = mesh.geom.tri_count();
+        let vc = mesh.geom.vertex_count();
+
+        if self.cached_geom_gen == ggen
+            && self.cached_topo_gen == tgen
+            && self.cached_attr_gen == agen
+            && self.cached_tri_count == tc
+            && (tc == 0 || !self.vertices.is_empty())
+        {
+            return;
+        }
+
+        // Update cached local AABB via Zig SIMD.
+        if vc > 0 {
+            let aabb = unsafe {
+                crate::zig_ffi::dm_zig_compute_aabb_range(
+                    mesh.geom.px.as_ptr(),
+                    mesh.geom.py.as_ptr(),
+                    mesh.geom.pz.as_ptr(),
+                    vc,
+                )
+            };
+            self.bounds_min = [aabb.min_x, aabb.min_y, aabb.min_z];
+            self.bounds_max = [aabb.max_x, aabb.max_y, aabb.max_z];
+        } else {
+            self.bounds_min = [0.0; 3];
+            self.bounds_max = [0.0; 3];
+        }
+
+        // Fast path: only geometry moved (sculpt / transform drag / skinning) -> reuse seam split!
+        if self.cached_topo_gen == tgen
+            && self.cached_attr_gen == agen
+            && self.cached_tri_count == tc
+            && !self.source_verts.is_empty()
+            && self.source_verts.len() == self.vertices.len()
+        {
+            let src_mv = &mesh.geom.moonshine_vertices;
+            for (dst, &sv) in self.vertices.iter_mut().zip(self.source_verts.iter()) {
+                let s = src_mv[sv as usize];
+                dst.px = s.px;
+                dst.py = s.py;
+                dst.pz = s.pz;
+                dst.oct_normal = s.oct_normal;
+                dst.snorm8_tangent = s.snorm8_tangent;
+                dst.unorm8_color = s.unorm8_color;
+            }
+            self.cached_geom_gen = ggen;
+            return;
+        }
+
+        // Full topology/attribute rebuild.
+        self.vertices.clear();
+        self.source_verts.clear();
+        self.tri_indices.clear();
+        self.tri_material_slots.clear();
+
+        if tc > 0 {
+            let src_mv = &mesh.geom.moonshine_vertices;
+            let has_corner_uv = mesh.attrs.uv0_corner().is_some();
+            if !has_corner_uv {
+                self.vertices.extend_from_slice(src_mv);
+                self.source_verts.extend(0..vc as u32);
+                self.tri_indices.extend_from_slice(&mesh.geom.tri_indices);
+            } else {
+                let tri_uvs = mesh.extract_triangle_uvs();
+                let mut map: std::collections::HashMap<(u32, u32, u32), u32> =
+                    std::collections::HashMap::with_capacity(vc + vc / 4);
+                self.vertices.reserve(vc + vc / 4);
+                self.source_verts.reserve(vc + vc / 4);
+                self.tri_indices.reserve(tc * 3);
+                for c in 0..(tc * 3) {
+                    let vi = mesh.geom.tri_indices[c];
+                    let uv = tri_uvs[c];
+                    let key = (vi, uv[0].to_bits(), uv[1].to_bits());
+                    let out_idx = *map.entry(key).or_insert_with(|| {
+                        let idx = self.vertices.len() as u32;
+                        let mut v = src_mv[vi as usize];
+                        v.uv0_u = uv[0];
+                        v.uv0_v = uv[1];
+                        self.vertices.push(v);
+                        self.source_verts.push(vi);
+                        idx
+                    });
+                    self.tri_indices.push(out_idx);
+                }
+            }
+
+            // Per-triangle material slot array.
+            self.tri_material_slots.resize(tc, 0);
+            if let Some(fslots) = mesh
+                .attrs
+                .get_u32(crate::attr::AttrDomain::Face, crate::attr::semantic::MATERIAL_SLOT)
+            {
+                for t in 0..tc {
+                    let f = mesh.geom.tri_to_face.get(t).copied().unwrap_or(t as u32) as usize;
+                    if f < fslots.len() {
+                        self.tri_material_slots[t] = fslots[f];
+                    }
+                }
+            }
+        }
+
+        self.cached_geom_gen = ggen;
+        self.cached_topo_gen = tgen;
+        self.cached_attr_gen = agen;
+        self.cached_tri_count = tc;
+    }
+}
+
+/// Cached seam-clean 2D UV wireframe edge pairs `(u0, v0, u1, v1)` for the 2D UV editor.
+///
+/// Uses `AttrDomain::Corner` UVs directly around each polygon face so seam boundaries never
+/// stretch across the UV tile.
+#[derive(Debug, Clone, Default)]
+pub struct UvOverlayCache {
+    /// Flat `[u0, v0, u1, v1, ...]` (`edge_count * 4` floats).
+    pub uv_edge_pairs: Vec<f32>,
+    /// Per-segment flag byte (`EDGE_FLAG_SELECTED | EDGE_FLAG_SEAM | EDGE_FLAG_SHARP | EDGE_FLAG_BOUNDARY`).
+    pub uv_edge_flags: Vec<u8>,
+    cached_topo_gen: u64,
+    cached_attr_gen: u64,
+}
+
+impl UvOverlayCache {
+    pub fn invalidate(&mut self) {
+        self.cached_topo_gen = u64::MAX;
+        self.cached_attr_gen = u64::MAX;
+    }
+
+    pub fn sync(&mut self, mesh: &Mesh) {
+        let tgen = mesh.dirty.topology_generation;
+        let agen = mesh.dirty.attribute_generation;
+        if self.cached_topo_gen == tgen && self.cached_attr_gen == agen && !self.uv_edge_pairs.is_empty() {
+            return;
+        }
+        self.uv_edge_pairs.clear();
+        self.uv_edge_flags.clear();
+
+        let corner_uvs = mesh.attrs.uv0_corner();
+        let vert_uvs = mesh.attrs.uv0_vertex();
+        if corner_uvs.is_none() && vert_uvs.is_none() {
+            self.cached_topo_gen = tgen;
+            self.cached_attr_gen = agen;
+            return;
+        }
+
+        if let Some(hm) = mesh.topo.as_ref() {
+            let fc = hm.live_face_count();
+            self.uv_edge_pairs.reserve(fc * 16);
+            self.uv_edge_flags.reserve(fc * 4);
+            for f in hm.face_alive.iter_ones() {
+                let start = hm.face_first_he[f as usize];
+                if start == crate::topology::NONE {
+                    continue;
+                }
+                let mut he = start;
+                let mut guard = 0usize;
+                loop {
+                    let next = hm.he_next[he as usize];
+                    let uv0 = corner_uvs
+                        .and_then(|c| c.get(he as usize).copied())
+                        .or_else(|| vert_uvs.and_then(|v| v.get(hm.he_origin[he as usize] as usize).copied()))
+                        .unwrap_or([0.0, 0.0]);
+                    let uv1 = corner_uvs
+                        .and_then(|c| c.get(next as usize).copied())
+                        .or_else(|| vert_uvs.and_then(|v| v.get(hm.he_origin[next as usize] as usize).copied()))
+                        .unwrap_or([0.0, 0.0]);
+                    self.uv_edge_pairs.extend_from_slice(&[uv0[0], uv0[1], uv1[0], uv1[1]]);
+                    let e = hm.he_edge[he as usize];
+                    let mut fl = 0u8;
+                    if e != crate::topology::NONE {
+                        let ei = e as usize;
+                        if mesh.attrs.edge_select.get(ei) { fl |= EDGE_FLAG_SELECTED; }
+                        if mesh.attrs.edge_seam.get(ei) { fl |= EDGE_FLAG_SEAM; }
+                        if mesh.attrs.edge_sharp.get(ei) { fl |= EDGE_FLAG_SHARP; }
+                        if hm.edge_radial_count(e) == 1 { fl |= EDGE_FLAG_BOUNDARY; }
+                    }
+                    self.uv_edge_flags.push(fl);
+                    he = next;
+                    guard += 1;
+                    if he == start || he == crate::topology::NONE || guard > 1024 {
+                        break;
+                    }
+                }
+            }
+        } else {
+            let tc = mesh.geom.tri_count();
+            let tri_uvs = mesh.extract_triangle_uvs();
+            self.uv_edge_pairs.reserve(tc * 12);
+            self.uv_edge_flags.reserve(tc * 3);
+            for t in 0..tc {
+                let u0 = tri_uvs[t * 3];
+                let u1 = tri_uvs[t * 3 + 1];
+                let u2 = tri_uvs[t * 3 + 2];
+                self.uv_edge_pairs.extend_from_slice(&[
+                    u0[0], u0[1], u1[0], u1[1],
+                    u1[0], u1[1], u2[0], u2[1],
+                    u2[0], u2[1], u0[0], u0[1],
+                ]);
+                self.uv_edge_flags.extend_from_slice(&[0, 0, 0]);
+            }
+        }
+        self.cached_topo_gen = tgen;
+        self.cached_attr_gen = agen;
+    }
+}
+
+/// Picks the closest projected mesh vertex to `(ndc_x, ndc_y)` within `max_ndc_dist`.
+/// Returns `(vertex_index, ndc_distance)`.
+pub fn pick_vertex_ndc(
+    mesh: &Mesh,
+    view_proj: &[f32; 16],
+    ndc_x: f32,
+    ndc_y: f32,
+    max_ndc_dist: f32,
+) -> Option<(u32, f32)> {
+    if !view_proj.iter().all(|v| v.is_finite()) || !ndc_x.is_finite() || !ndc_y.is_finite() || max_ndc_dist <= 0.0 {
+        return None;
+    }
+    let mvp = mul_mat4(view_proj, &mesh.transform);
+    let max_d2 = max_ndc_dist * max_ndc_dist;
+    let mut best: Option<(u32, f32, f32)> = None; // (idx, dist2, depth)
+    for v in 0..mesh.geom.vertex_count() {
+        let Some(p) = project_clip(&mvp, [mesh.geom.px[v], mesh.geom.py[v], mesh.geom.pz[v]]) else {
+            continue;
+        };
+        let dx = p[0] - ndc_x;
+        let dy = p[1] - ndc_y;
+        let d2 = dx * dx + dy * dy;
+        if d2 <= max_d2 {
+            let better = match best {
+                None => true,
+                Some((_, bd2, bz)) => d2 < bd2 - 1e-6 || ((d2 - bd2).abs() <= 1e-6 && p[2] < bz),
+            };
+            if better {
+                best = Some((v as u32, d2, p[2]));
+            }
+        }
+    }
+    best.map(|(v, d2, _)| (v, d2.sqrt()))
+}
+
+/// Picks the closest projected mesh edge to `(ndc_x, ndc_y)` within `max_ndc_dist`.
+/// Returns `(edge_index_or_overlay_idx, ndc_distance)`.
+pub fn pick_edge_ndc(
+    mesh: &mut Mesh,
+    view_proj: &[f32; 16],
+    ndc_x: f32,
+    ndc_y: f32,
+    max_ndc_dist: f32,
+) -> Option<(u32, f32)> {
+    if !view_proj.iter().all(|v| v.is_finite()) || !ndc_x.is_finite() || !ndc_y.is_finite() || max_ndc_dist <= 0.0 {
+        return None;
+    }
+    mesh.ensure_topology();
+    let Some(hm) = mesh.topo.as_ref() else { return None; };
+    let mvp = mul_mat4(view_proj, &mesh.transform);
+    let max_d2 = max_ndc_dist * max_ndc_dist;
+    let mut best: Option<(u32, f32, f32)> = None;
+    for e in hm.edge_alive.iter_ones() {
+        let ei = e as usize;
+        let v0 = hm.edge_v0[ei] as usize;
+        let v1 = hm.edge_v1[ei] as usize;
+        let Some(a) = project_clip(&mvp, [mesh.geom.px[v0], mesh.geom.py[v0], mesh.geom.pz[v0]]) else { continue; };
+        let Some(b) = project_clip(&mvp, [mesh.geom.px[v1], mesh.geom.py[v1], mesh.geom.pz[v1]]) else { continue; };
+        let abx = b[0] - a[0];
+        let aby = b[1] - a[1];
+        let ab2 = abx * abx + aby * aby;
+        let t = if ab2 > 1e-12 {
+            (((ndc_x - a[0]) * abx + (ndc_y - a[1]) * aby) / ab2).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let px = a[0] + abx * t;
+        let py = a[1] + aby * t;
+        let pz = a[2] + (b[2] - a[2]) * t;
+        let d2 = (px - ndc_x) * (px - ndc_x) + (py - ndc_y) * (py - ndc_y);
+        if d2 <= max_d2 {
+            let better = match best {
+                None => true,
+                Some((_, bd2, bz)) => d2 < bd2 - 1e-6 || ((d2 - bd2).abs() <= 1e-6 && pz < bz),
+            };
+            if better {
+                best = Some((e, d2, pz));
+            }
+        }
+    }
+    best.map(|(e, d2, _)| (e, d2.sqrt()))
+}
+
 /// Multi-object scene raycast result in world space.
 #[derive(Debug, Clone, Copy)]
 pub struct SceneRayHit {

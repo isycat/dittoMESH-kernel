@@ -54,6 +54,15 @@ pub enum UndoEntry {
 }
 
 impl UndoEntry {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::SculptPositions { label, .. }
+            | Self::SculptMask { label, .. }
+            | Self::VertexPositionsDelta { label, .. }
+            | Self::FullSnapshot { label, .. } => label,
+        }
+    }
+
     pub fn approx_bytes(&self) -> usize {
         match self {
             Self::SculptPositions { leaves, .. } => {
@@ -105,6 +114,18 @@ impl UndoStack {
     #[inline]
     pub fn redo_len(&self) -> usize {
         self.redo.len()
+    }
+
+    /// Label of undo entry `idx` (`0` = oldest, `undo_len() - 1` = next to undo).
+    #[inline]
+    pub fn undo_label(&self, idx: usize) -> Option<&'static str> {
+        self.undo.get(idx).map(UndoEntry::label)
+    }
+
+    /// Label of redo entry `idx` (`0` = oldest, `redo_len() - 1` = next to redo).
+    #[inline]
+    pub fn redo_label(&self, idx: usize) -> Option<&'static str> {
+        self.redo.get(idx).map(UndoEntry::label)
     }
 
     pub fn clear(&mut self) {

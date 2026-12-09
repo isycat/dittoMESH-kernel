@@ -1453,6 +1453,201 @@ impl MaterialLayerStack {
         id
     }
 
+    /// Removes a top-level layer by `layer_id`, returning `true` if removed.
+    pub fn remove_layer(&mut self, layer_id: u32) -> bool {
+        let Some(pos) = self.layers.iter().position(|l| l.id == layer_id) else {
+            return false;
+        };
+        self.layers.remove(pos);
+        self.invalidate_layer_caches();
+        self.mark_full_dirty();
+        true
+    }
+
+    /// Reorders a top-level layer from `from_idx` to `to_idx`.
+    pub fn move_layer(&mut self, from_idx: usize, to_idx: usize) -> bool {
+        if from_idx >= self.layers.len() || to_idx >= self.layers.len() {
+            return false;
+        }
+        if from_idx == to_idx {
+            return true;
+        }
+        let item = self.layers.remove(from_idx);
+        self.layers.insert(to_idx, item);
+        self.invalidate_layer_caches();
+        self.mark_full_dirty();
+        true
+    }
+
+    /// Copies (bilinearly resampling if dimensions differ) an existing `Tex2D` image into a `Paint`
+    /// layer channel (`0=BaseColor, 1=Metallic, 2=Roughness, 3=Height, 4=Normal, 5=AO, 6=Emissive`)
+    /// and marks the paint layer opaque (`paint_alpha = 1.0`), enabling painting directly on top of
+    /// imported hand-painted textures!
+    pub fn load_tex_into_paint_layer(&mut self, layer_id: u32, channel_id: u32, src: &Tex2D) -> bool {
+        let w = self.width;
+        let h = self.height;
+        let Some(layer) = self.get_layer_mut(layer_id) else {
+            return false;
+        };
+        let MaterialLayerKind::Paint { channels, paint_alpha } = &mut layer.kind else {
+            return false;
+        };
+        let dst = match channel_id {
+            0 => &mut channels.base_color,
+            1 => &mut channels.metallic,
+            2 => &mut channels.roughness,
+            3 => &mut channels.height,
+            4 => &mut channels.normal,
+            5 => &mut channels.ao,
+            6 => &mut channels.emissive,
+            _ => return false,
+        };
+        if src.width == w && src.height == h {
+            dst.data.copy_from_slice(&src.data);
+        } else {
+            for y in 0..h {
+                let v = (y as f32 + 0.5) / h as f32;
+                for x in 0..w {
+                    let u = (x as f32 + 0.5) / w as f32;
+                    dst.data[(y * w + x) as usize] = src.sample_clamp(u, v);
+                }
+            }
+        }
+        for px in &mut paint_alpha.data {
+            *px = [1.0, 1.0, 1.0, 1.0];
+        }
+        layer.cache_dirty = true;
+        self.mark_full_dirty();
+        true
+    }
+
+    /// Direct 2D UV canvas multi-channel brush dab (for painting inside the 2D UV editor panel).
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint_2d_dab(
+        &mut self,
+        layer_id: u32,
+        u: f32,
+        v: f32,
+        brush: MultiChannelBrush,
+        radius_uv: f32,
+        record_undo: bool,
+    ) -> u32 {
+        if !u.is_finite() || !v.is_finite() || !radius_uv.is_finite() || radius_uv <= 0.0 {
+            return 0;
+        }
+        let w = self.width;
+        let h = self.height;
+        let cx = u.clamp(0.0, 1.0) * w as f32;
+        let cy = (1.0 - v.clamp(0.0, 1.0)) * h as f32;
+        let rx = (radius_uv * w as f32).max(1.0);
+        let ry = (radius_uv * h as f32).max(1.0);
+        let x0 = ((cx - rx).floor() as i32).clamp(0, w as i32 - 1) as u32;
+        let y0 = ((cy - ry).floor() as i32).clamp(0, h as i32 - 1) as u32;
+        let x1 = ((cx + rx).ceil() as i32).clamp(0, w as i32) as u32;
+        let y1 = ((cy + ry).ceil() as i32).clamp(0, h as i32) as u32;
+        if x0 >= x1 || y0 >= y1 {
+            return 0;
+        }
+        if record_undo {
+            if let Some(layer) = self.get_layer_mut(layer_id) {
+                if let MaterialLayerKind::Paint { channels, paint_alpha } = &layer.kind {
+                    let rw = (x1 - x0) as usize;
+                    let rh = (y1 - y0) as usize;
+                    let cap = rw * rh;
+                    let mut ppa = Vec::with_capacity(cap);
+                    let mut pbc = Vec::with_capacity(cap);
+                    let mut pmt = Vec::with_capacity(cap);
+                    let mut prg = Vec::with_capacity(cap);
+                    let mut pht = Vec::with_capacity(cap);
+                    let mut pem = Vec::with_capacity(cap);
+                    for py in y0..y1 {
+                        for px in x0..x1 {
+                            let idx = (py * w + px) as usize;
+                            ppa.push(paint_alpha.data[idx]);
+                            pbc.push(channels.base_color.data[idx]);
+                            pmt.push(channels.metallic.data[idx]);
+                            prg.push(channels.roughness.data[idx]);
+                            pht.push(channels.height.data[idx]);
+                            pem.push(channels.emissive.data[idx]);
+                        }
+                    }
+                    self.undo_stack.push(MaterialUndoPatch {
+                        layer_id,
+                        is_mask: false,
+                        rect: [x0, y0, x1, y1],
+                        prev_alpha: ppa,
+                        prev_bc: pbc,
+                        prev_mt: pmt,
+                        prev_rg: prg,
+                        prev_ht: pht,
+                        prev_em: pem,
+                        prev_custom: BTreeMap::new(),
+                    });
+                    self.redo_stack.clear();
+                }
+            }
+        }
+        let Some(layer) = self.get_layer_mut(layer_id) else {
+            return 0;
+        };
+        let MaterialLayerKind::Paint { channels, paint_alpha } = &mut layer.kind else {
+            return 0;
+        };
+        let mut painted = 0u32;
+        let inv_rx = 1.0 / rx;
+        let inv_ry = 1.0 / ry;
+        let strength = brush.strength.clamp(0.0, 1.0);
+        for py in y0..y1 {
+            let dy = (py as f32 + 0.5 - cy) * inv_ry;
+            for px in x0..x1 {
+                let dx = (px as f32 + 0.5 - cx) * inv_rx;
+                let d = (dx * dx + dy * dy).sqrt();
+                if d > 1.0 {
+                    continue;
+                }
+                let a = (eval_falloff_curve(brush.falloff, d) * strength).clamp(0.0, 1.0);
+                if a <= 1e-6 {
+                    continue;
+                }
+                let idx = (py * w + px) as usize;
+                let old_a = paint_alpha.data[idx][0];
+                let new_a = old_a + a * (1.0 - old_a);
+                paint_alpha.data[idx] = [new_a, new_a, new_a, 1.0];
+                let blend = |cur: [f32; 4], tgt: [f32; 4]| -> [f32; 4] {
+                    [
+                        cur[0] + (tgt[0] - cur[0]) * a,
+                        cur[1] + (tgt[1] - cur[1]) * a,
+                        cur[2] + (tgt[2] - cur[2]) * a,
+                        cur[3] + (tgt[3] - cur[3]) * a,
+                    ]
+                };
+                if brush.channels.contains(PbrChannelMask::BASE_COLOR) {
+                    channels.base_color.data[idx] = blend(channels.base_color.data[idx], brush.base_color);
+                }
+                if brush.channels.contains(PbrChannelMask::METALLIC) {
+                    let m = brush.metallic;
+                    channels.metallic.data[idx] = blend(channels.metallic.data[idx], [m, m, m, 1.0]);
+                }
+                if brush.channels.contains(PbrChannelMask::ROUGHNESS) {
+                    let r = brush.roughness;
+                    channels.roughness.data[idx] = blend(channels.roughness.data[idx], [r, r, r, 1.0]);
+                }
+                if brush.channels.contains(PbrChannelMask::HEIGHT) {
+                    let ht = brush.height;
+                    channels.height.data[idx] = blend(channels.height.data[idx], [ht, ht, ht, 1.0]);
+                }
+                if brush.channels.contains(PbrChannelMask::EMISSIVE) {
+                    let em = brush.emissive;
+                    channels.emissive.data[idx] = blend(channels.emissive.data[idx], [em[0], em[1], em[2], 1.0]);
+                }
+                painted += 1;
+            }
+        }
+        layer.cache_dirty = true;
+        self.mark_dirty_rect(x0, y0, x1, y1);
+        painted
+    }
+
     pub fn add_procedural_layer(&mut self, name: impl Into<String>, graph: MaterialGraph) -> u32 {
         let id = self.next_id;
         self.next_id += 1;

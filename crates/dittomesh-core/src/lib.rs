@@ -21,6 +21,7 @@ pub mod grease_pencil;
 pub mod hair;
 pub mod image_io;
 pub mod io;
+pub mod io_d3d;
 pub mod io_scene;
 pub mod material_graph;
 pub mod material_layers;
@@ -119,8 +120,9 @@ pub use uv::UvIsland;
 pub use uv_ext::{UvAlignMode, UvDistortion, UvSculptBrush};
 pub use viewport::{
     EDGE_FLAG_BOUNDARY, EDGE_FLAG_SEAM, EDGE_FLAG_SELECTED, EDGE_FLAG_SHARP, EditOverlayCache,
-    EditTransformSession, SceneRayHit, SelectOpMode, invert_mat4, raycast_scene,
-    select_in_screen_box, select_in_screen_circle, select_in_screen_lasso,
+    EditTransformSession, SceneRayHit, SelectOpMode, SurfaceRenderCache, UvOverlayCache,
+    invert_mat4, pick_edge_ndc, pick_vertex_ndc, raycast_scene, select_in_screen_box,
+    select_in_screen_circle, select_in_screen_lasso,
 };
 pub use weight_paint::{WeightBlendMode, WeightBrushKind, WeightBrushParams};
 pub use zig_ffi::{BoneMat3x4, DualQuat, MoonshineVertex48};

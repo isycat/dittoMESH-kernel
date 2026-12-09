@@ -20,6 +20,34 @@ pub const DM_ABI_VERSION: u32 = 1;
 pub const DM_INVALID_MESH_ID: u64 = 0;
 pub const DM_NO_HIT: u32 = 0xFFFF_FFFF;
 
+std::thread_local! {
+    static LAST_ERROR: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+fn set_last_error(msg: impl Into<String>) {
+    LAST_ERROR.with(|e| *e.borrow_mut() = msg.into());
+}
+
+fn clear_last_error() {
+    LAST_ERROR.with(|e| e.borrow_mut().clear());
+}
+
+unsafe fn copy_utf8_to_c(src: &str, out: *mut u8, cap: u32) -> u32 {
+    let bytes = src.as_bytes();
+    if out.is_null() || cap == 0 {
+        return bytes.len() as u32;
+    }
+    let max_copy = (cap as usize).saturating_sub(1);
+    let n = bytes.len().min(max_copy);
+    unsafe {
+        if n > 0 {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), out, n);
+        }
+        *out.add(n) = 0;
+    }
+    n as u32
+}
+
 pub struct DmScene {
     inner: Scene,
 }
@@ -1662,6 +1690,7 @@ pub unsafe extern "C" fn dm_uv_unwrap_lscm(scene: *mut DmScene, mesh_id: u64, ma
 pub unsafe extern "C" fn dm_uv_smart_project(scene: *mut DmScene, mesh_id: u64, angle_limit_rad: f32, margin: f32) -> u32 {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.push_undo_snapshot("Smart UV Project");
     mesh.uv_smart_project(angle_limit_rad, margin)
 }
 
@@ -1669,6 +1698,7 @@ pub unsafe extern "C" fn dm_uv_smart_project(scene: *mut DmScene, mesh_id: u64, 
 pub unsafe extern "C" fn dm_uv_relax(scene: *mut DmScene, mesh_id: u64, iterations: u32) -> u32 {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.push_undo_snapshot("Relax UVs");
     mesh.uv_relax_minimize_stretch(iterations)
 }
 
@@ -1744,6 +1774,7 @@ pub unsafe extern "C" fn dm_edit_offset_edge_loop_slide(scene: *mut DmScene, mes
 pub unsafe extern "C" fn dm_edit_smooth_vertices(scene: *mut DmScene, mesh_id: u64, factor: f32, iterations: u32) -> u32 {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.push_undo_snapshot("Smooth Vertices");
     mesh.edit_smooth_vertices(factor, iterations, [true, true, true])
 }
 
@@ -1751,6 +1782,7 @@ pub unsafe extern "C" fn dm_edit_smooth_vertices(scene: *mut DmScene, mesh_id: u
 pub unsafe extern "C" fn dm_edit_laplacian_smooth(scene: *mut DmScene, mesh_id: u64, lambda: f32, iterations: u32, preserve_volume: u32) -> u32 {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.push_undo_snapshot("Laplacian Smooth");
     mesh.edit_laplacian_smooth(lambda, iterations, preserve_volume != 0)
 }
 
@@ -1778,6 +1810,7 @@ pub unsafe extern "C" fn dm_edit_custom_normals(
 pub unsafe extern "C" fn dm_uv_unwrap_slim(scene: *mut DmScene, mesh_id: u64, iterations: u32, margin: f32) -> u32 {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.push_undo_snapshot("SLIM UV Unwrap");
     mesh.uv_unwrap_slim(iterations, margin) as u32
 }
 
@@ -1799,6 +1832,7 @@ pub unsafe extern "C" fn dm_uv_follow_active_quads(scene: *mut DmScene, mesh_id:
 pub unsafe extern "C" fn dm_uv_auto_seams(scene: *mut DmScene, mesh_id: u64, angle_deg: f32) -> u32 {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.push_undo_snapshot("Auto UV Seams");
     mesh.uv_auto_seams(angle_deg)
 }
 
@@ -1806,6 +1840,7 @@ pub unsafe extern "C" fn dm_uv_auto_seams(scene: *mut DmScene, mesh_id: u64, ang
 pub unsafe extern "C" fn dm_uv_seams_from_islands(scene: *mut DmScene, mesh_id: u64) -> u32 {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.push_undo_snapshot("Seams From Islands");
     mesh.uv_seams_from_islands()
 }
 
@@ -1813,6 +1848,7 @@ pub unsafe extern "C" fn dm_uv_seams_from_islands(scene: *mut DmScene, mesh_id: 
 pub unsafe extern "C" fn dm_uv_pack_udim(scene: *mut DmScene, mesh_id: u64, tile_count: u32, margin: f32) -> u32 {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.push_undo_snapshot("Pack UVs");
     mesh.uv_pack_udim(tile_count, margin) as u32
 }
 
@@ -3553,9 +3589,15 @@ pub unsafe extern "C" fn dm_io_import_glb_scene(
     len: usize,
     out_skel: *mut *mut DmSkeleton,
 ) -> u64 {
-    if scene.is_null() || bytes.is_null() || len == 0 { return DM_INVALID_MESH_ID; }
+    if scene.is_null() || bytes.is_null() || len == 0 {
+        set_last_error("dm_io_import_glb_scene: null scene or empty input buffer");
+        return DM_INVALID_MESH_ID;
+    }
     let slice = unsafe { slice::from_raw_parts(bytes, len) };
-    let Ok(asset) = dittomesh_core::io_scene::import_glb_scene(slice) else { return DM_INVALID_MESH_ID; };
+    let asset = match dittomesh_core::io_scene::import_glb_scene(slice) {
+        Ok(a) => { clear_last_error(); a }
+        Err(e) => { set_last_error(format!("GLB import failed: {e}")); return DM_INVALID_MESH_ID; }
+    };
     if !out_skel.is_null() {
         let sk_ptr = asset.skeleton.map(|s| Box::into_raw(Box::new(DmSkeleton { inner: s }))).unwrap_or(std::ptr::null_mut());
         unsafe { *out_skel = sk_ptr; }
@@ -4164,9 +4206,15 @@ pub unsafe extern "C" fn dm_io_import_fbx_auto(
     len: usize,
     out_skel: *mut *mut DmSkeleton,
 ) -> u64 {
-    if scene.is_null() || bytes.is_null() || len == 0 { return DM_INVALID_MESH_ID; }
+    if scene.is_null() || bytes.is_null() || len == 0 {
+        set_last_error("dm_io_import_fbx_auto: null scene or empty input buffer");
+        return DM_INVALID_MESH_ID;
+    }
     let sl = unsafe { slice::from_raw_parts(bytes, len) };
-    let Ok(asset) = dittomesh_core::io_scene::import_fbx_auto(sl) else { return DM_INVALID_MESH_ID; };
+    let asset = match dittomesh_core::io_scene::import_fbx_auto(sl) {
+        Ok(a) => { clear_last_error(); a }
+        Err(e) => { set_last_error(format!("FBX import failed: {e}")); return DM_INVALID_MESH_ID; }
+    };
     if !out_skel.is_null() {
         let sk_ptr = asset.skeleton.map(|s| Box::into_raw(Box::new(DmSkeleton { inner: s }))).unwrap_or(std::ptr::null_mut());
         unsafe { *out_skel = sk_ptr; }
@@ -4612,6 +4660,962 @@ pub unsafe extern "C" fn dm_select_lasso_ndc(
     )
 }
 
+// ============================================================================
+// Frontend Gap-Closure APIs:
+// Diagnostics, Seam-Split Surface Render View, Seam-Clean 2D UV Overlay,
+// Fast Native PNG Decode, Skeleton Introspection & NLA Bone Playback,
+// Mesh Metadata/Bounds/Audit/Undo/Element Picking, Modifier Stack,
+// Material Stack Frontend Bridge, and Multi-Object `.d3d` Scene Archive
+// ============================================================================
+
+/// Returns the UTF-8 byte length of the last error on the calling thread (`0` if none).
+#[unsafe(no_mangle)]
+pub extern "C" fn dm_last_error_len() -> u32 {
+    LAST_ERROR.with(|e| e.borrow().len() as u32)
+}
+
+/// Copies the thread-local last error message (NUL-terminated) into `out_utf8`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_last_error_copy(out_utf8: *mut u8, cap: u32) -> u32 {
+    LAST_ERROR.with(|e| unsafe { copy_utf8_to_c(&e.borrow(), out_utf8, cap) })
+}
+
+/// Zero-copy seam-split 48-byte GPU render view preserving exact corner UVs & per-triangle material slots.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DmSurfaceRenderView {
+    pub moonshine_vertices: *const MoonshineVertex48,
+    pub tri_indices: *const u32,
+    pub tri_material_slots: *const u32,
+    pub vertex_count: u32,
+    pub tri_count: u32,
+    pub material_count: u32,
+    pub _pad0: u32,
+    pub bounds_min: [f32; 3],
+    pub bounds_max: [f32; 3],
+    pub geometry_generation: u64,
+    pub topology_generation: u64,
+    pub attribute_generation: u64,
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mesh_sync_surface_render_view(
+    scene: *mut DmScene,
+    mesh_id: u64,
+    out_view: *mut DmSurfaceRenderView,
+) -> i32 {
+    if scene.is_null() || out_view.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    let mut cache = std::mem::take(&mut mesh.surface_cache);
+    cache.sync(mesh);
+    mesh.surface_cache = cache;
+    let sc = &mesh.surface_cache;
+    unsafe {
+        *out_view = DmSurfaceRenderView {
+            moonshine_vertices: sc.vertices.as_ptr(),
+            tri_indices: sc.tri_indices.as_ptr(),
+            tri_material_slots: sc.tri_material_slots.as_ptr(),
+            vertex_count: sc.vertices.len() as u32,
+            tri_count: (sc.tri_indices.len() / 3) as u32,
+            material_count: mesh.material_names.len() as u32,
+            _pad0: 0,
+            bounds_min: sc.bounds_min,
+            bounds_max: sc.bounds_max,
+            geometry_generation: mesh.dirty.geometry_generation,
+            topology_generation: mesh.dirty.topology_generation,
+            attribute_generation: mesh.dirty.attribute_generation,
+        };
+    }
+    1
+}
+
+/// Zero-copy seam-clean 2D UV wireframe overlay (`uv_edge_pairs` holds `[u0, v0, u1, v1]` per segment).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DmUvOverlayView {
+    pub uv_edge_pairs: *const f32,
+    pub uv_edge_flags: *const u8,
+    pub edge_count: u32,
+    pub _pad0: u32,
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mesh_sync_uv_overlay(
+    scene: *mut DmScene,
+    mesh_id: u64,
+    out_view: *mut DmUvOverlayView,
+) -> i32 {
+    if scene.is_null() || out_view.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    let mut uv_ov = std::mem::take(&mut mesh.uv_overlay);
+    uv_ov.sync(mesh);
+    mesh.uv_overlay = uv_ov;
+    unsafe {
+        *out_view = DmUvOverlayView {
+            uv_edge_pairs: mesh.uv_overlay.uv_edge_pairs.as_ptr(),
+            uv_edge_flags: mesh.uv_overlay.uv_edge_flags.as_ptr(),
+            edge_count: mesh.uv_overlay.uv_edge_flags.len() as u32,
+            _pad0: 0,
+        };
+    }
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mesh_material_count(scene: *const DmScene, mesh_id: u64) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return 0; };
+    mesh.material_names.len() as u32
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mesh_material_name(
+    scene: *const DmScene,
+    mesh_id: u64,
+    slot_idx: u32,
+    out_utf8: *mut u8,
+    cap: u32,
+) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return 0; };
+    let Some(name) = mesh.material_names.get(slot_idx as usize) else { return 0; };
+    unsafe { copy_utf8_to_c(name, out_utf8, cap) }
+}
+
+// --- Fast Native 8-bit & 16-bit PNG Decode ---
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_image_decode_png_rgba8(
+    png_bytes: *const u8,
+    png_len: usize,
+    out_width: *mut u32,
+    out_height: *mut u32,
+    out_byte_len: *mut usize,
+) -> *mut u8 {
+    if png_bytes.is_null() || png_len == 0 {
+        set_last_error("dm_image_decode_png_rgba8: empty input");
+        return std::ptr::null_mut();
+    }
+    let sl = unsafe { slice::from_raw_parts(png_bytes, png_len) };
+    let tex = match dittomesh_core::image_io::decode_png(sl, false) {
+        Ok(t) => { clear_last_error(); t }
+        Err(e) => { set_last_error(format!("PNG decode failed: {e}")); return std::ptr::null_mut(); }
+    };
+    if !out_width.is_null() { unsafe { *out_width = tex.width; } }
+    if !out_height.is_null() { unsafe { *out_height = tex.height; } }
+    let rgba8 = tex.pack_rgba8_dithered(false, false);
+    into_boxed_c_bytes(rgba8, out_byte_len)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_image_decode_png_rgba32f(
+    png_bytes: *const u8,
+    png_len: usize,
+    srgb_to_linear: u32,
+    out_width: *mut u32,
+    out_height: *mut u32,
+    out_float_len: *mut usize,
+) -> *mut f32 {
+    if png_bytes.is_null() || png_len == 0 {
+        set_last_error("dm_image_decode_png_rgba32f: empty input");
+        return std::ptr::null_mut();
+    }
+    let sl = unsafe { slice::from_raw_parts(png_bytes, png_len) };
+    let tex = match dittomesh_core::image_io::decode_png(sl, srgb_to_linear != 0) {
+        Ok(t) => { clear_last_error(); t }
+        Err(e) => { set_last_error(format!("PNG decode failed: {e}")); return std::ptr::null_mut(); }
+    };
+    if !out_width.is_null() { unsafe { *out_width = tex.width; } }
+    if !out_height.is_null() { unsafe { *out_height = tex.height; } }
+    let mut flat = Vec::with_capacity(tex.data.len() * 4);
+    for px in &tex.data {
+        flat.extend_from_slice(px);
+    }
+    let boxed = flat.into_boxed_slice();
+    let flen = boxed.len();
+    if !out_float_len.is_null() { unsafe { *out_float_len = flen; } }
+    Box::into_raw(boxed) as *mut f32
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_floats_free(ptr: *mut f32, float_len: usize) {
+    if !ptr.is_null() && float_len > 0 {
+        unsafe {
+            let sl = std::ptr::slice_from_raw_parts_mut(ptr, float_len);
+            drop(Box::from_raw(sl));
+        }
+    }
+}
+
+// --- Mesh Metadata, Bounds, Audit Stats, Undo Introspection, Element Picking & Edge Tags ---
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mesh_get_name(
+    scene: *const DmScene,
+    mesh_id: u64,
+    out_utf8: *mut u8,
+    cap: u32,
+) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return 0; };
+    unsafe { copy_utf8_to_c(&mesh.name, out_utf8, cap) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mesh_set_name(
+    scene: *mut DmScene,
+    mesh_id: u64,
+    name_utf8: *const u8,
+    name_len: usize,
+) -> i32 {
+    if scene.is_null() || name_utf8.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    let Ok(s) = std::str::from_utf8(unsafe { slice::from_raw_parts(name_utf8, name_len) }) else { return 0; };
+    mesh.name = s.to_string();
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mesh_get_bounds(
+    scene: *const DmScene,
+    mesh_id: u64,
+    out_min3: *mut f32,
+    out_max3: *mut f32,
+) -> i32 {
+    if scene.is_null() || out_min3.is_null() || out_max3.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return 0; };
+    let (mn, mx) = mesh.local_bounds();
+    unsafe {
+        std::ptr::copy_nonoverlapping(mn.as_ptr(), out_min3, 3);
+        std::ptr::copy_nonoverlapping(mx.as_ptr(), out_max3, 3);
+    }
+    1
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DmMeshStats {
+    pub vertex_count: u32,
+    pub edge_count: u32,
+    pub face_count: u32,
+    pub tri_count: u32,
+    pub boundary_edges: u32,
+    pub non_manifold_edges: u32,
+    pub degenerate_tris: u32,
+    pub is_watertight: u32,
+    pub surface_area: f32,
+    pub signed_volume: f32,
+    pub material_count: u32,
+    pub _pad0: u32,
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mesh_audit_stats(
+    scene: *const DmScene,
+    mesh_id: u64,
+    out_stats: *mut DmMeshStats,
+) -> i32 {
+    if scene.is_null() || out_stats.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return 0; };
+    let a = dittomesh_core::sculpt_layers::audit_mesh(&mesh.geom);
+    let (ec, fc) = mesh
+        .topo
+        .as_ref()
+        .map(|t| (t.live_edge_count() as u32, t.live_face_count() as u32))
+        .unwrap_or((a.tri_count * 3 / 2, a.tri_count));
+    unsafe {
+        *out_stats = DmMeshStats {
+            vertex_count: a.vertex_count,
+            edge_count: ec,
+            face_count: fc,
+            tri_count: a.tri_count,
+            boundary_edges: a.boundary_edges,
+            non_manifold_edges: a.non_manifold_edges,
+            degenerate_tris: a.degenerate_tris,
+            is_watertight: u32::from(a.is_watertight),
+            surface_area: a.surface_area,
+            signed_volume: a.signed_volume,
+            material_count: mesh.material_names.len() as u32,
+            _pad0: 0,
+        };
+    }
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mesh_undo_count(scene: *const DmScene, mesh_id: u64) -> u32 {
+    if scene.is_null() { return 0; }
+    unsafe { (*scene).inner.get(mesh_id).map_or(0, |m| m.undo.undo_len() as u32) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mesh_redo_count(scene: *const DmScene, mesh_id: u64) -> u32 {
+    if scene.is_null() { return 0; }
+    unsafe { (*scene).inner.get(mesh_id).map_or(0, |m| m.undo.redo_len() as u32) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mesh_undo_label(
+    scene: *const DmScene,
+    mesh_id: u64,
+    idx: u32,
+    out_utf8: *mut u8,
+    cap: u32,
+) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return 0; };
+    let Some(label) = mesh.undo.undo_label(idx as usize) else { return 0; };
+    unsafe { copy_utf8_to_c(label, out_utf8, cap) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mesh_redo_label(
+    scene: *const DmScene,
+    mesh_id: u64,
+    idx: u32,
+    out_utf8: *mut u8,
+    cap: u32,
+) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return 0; };
+    let Some(label) = mesh.undo.redo_label(idx as usize) else { return 0; };
+    unsafe { copy_utf8_to_c(label, out_utf8, cap) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mesh_clear_undo(scene: *mut DmScene, mesh_id: u64) -> i32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.undo.clear();
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mesh_pick_vertex_ndc(
+    scene: *const DmScene,
+    mesh_id: u64,
+    view_proj16: *const f32,
+    ndc_x: f32,
+    ndc_y: f32,
+    max_ndc_dist: f32,
+) -> u32 {
+    if scene.is_null() || view_proj16.is_null() { return DM_NO_HIT; }
+    let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return DM_NO_HIT; };
+    let mut vp = [0.0f32; 16];
+    vp.copy_from_slice(unsafe { slice::from_raw_parts(view_proj16, 16) });
+    dittomesh_core::pick_vertex_ndc(mesh, &vp, ndc_x, ndc_y, max_ndc_dist)
+        .map_or(DM_NO_HIT, |(v, _)| v)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mesh_pick_edge_ndc(
+    scene: *mut DmScene,
+    mesh_id: u64,
+    view_proj16: *const f32,
+    ndc_x: f32,
+    ndc_y: f32,
+    max_ndc_dist: f32,
+) -> u32 {
+    if scene.is_null() || view_proj16.is_null() { return DM_NO_HIT; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return DM_NO_HIT; };
+    let mut vp = [0.0f32; 16];
+    vp.copy_from_slice(unsafe { slice::from_raw_parts(view_proj16, 16) });
+    dittomesh_core::pick_edge_ndc(mesh, &vp, ndc_x, ndc_y, max_ndc_dist)
+        .map_or(DM_NO_HIT, |(e, _)| e)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_edit_set_edge_seam(
+    scene: *mut DmScene,
+    mesh_id: u64,
+    edge_id: u32,
+    seam: u32,
+) -> i32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.ensure_topology();
+    let ec = mesh.topo.as_ref().map_or(0, |t| t.total_edge_slots());
+    if (edge_id as usize) >= ec { return 0; }
+    mesh.push_undo_snapshot("Toggle Seam");
+    mesh.attrs.edge_seam.resize(ec, false);
+    mesh.attrs.edge_seam.set(edge_id as usize, seam != 0);
+    mesh.dirty.attribute_generation += 1;
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_edit_set_edge_sharp(
+    scene: *mut DmScene,
+    mesh_id: u64,
+    edge_id: u32,
+    sharp: u32,
+) -> i32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.ensure_topology();
+    let ec = mesh.topo.as_ref().map_or(0, |t| t.total_edge_slots());
+    if (edge_id as usize) >= ec { return 0; }
+    mesh.push_undo_snapshot("Toggle Sharp Edge");
+    mesh.attrs.edge_sharp.resize(ec, false);
+    mesh.attrs.edge_sharp.set(edge_id as usize, sharp != 0);
+    mesh.dirty.attribute_generation += 1;
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_edit_set_edge_crease(
+    scene: *mut DmScene,
+    mesh_id: u64,
+    edge_id: u32,
+    crease: f32,
+) -> i32 {
+    if scene.is_null() || !crease.is_finite() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.ensure_topology();
+    let ec = mesh.topo.as_ref().map_or(0, |t| t.total_edge_slots());
+    if (edge_id as usize) >= ec { return 0; }
+    mesh.push_undo_snapshot("Set Edge Crease");
+    let mut vals = mesh
+        .attrs
+        .get_f32(AttrDomain::Edge, dittomesh_core::semantic::EDGE_CREASE)
+        .map(|s| s.to_vec())
+        .unwrap_or_else(|| vec![0.0f32; ec]);
+    vals.resize(ec, 0.0);
+    vals[edge_id as usize] = crease.clamp(0.0, 1.0);
+    mesh.attrs.set_column(AttrDomain::Edge, dittomesh_core::semantic::EDGE_CREASE, dittomesh_core::AttrColumn::F32(vals));
+    mesh.dirty.attribute_generation += 1;
+    1
+}
+
+// --- Skeleton Introspection & NLA Bone Playback ---
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DmBoneInfo {
+    pub parent: i32,
+    pub head: [f32; 3],
+    pub tail: [f32; 3],
+    pub roll: f32,
+    pub pose_location: [f32; 3],
+    pub pose_rotation: [f32; 4],
+    pub pose_scale: [f32; 3],
+    pub deform: u32,
+    pub connected: u32,
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_skeleton_bone_count(skel: *const DmSkeleton) -> u32 {
+    if skel.is_null() { return 0; }
+    unsafe { (*skel).inner.bones.len() as u32 }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_skeleton_get_bone_info(
+    skel: *const DmSkeleton,
+    bone_idx: u32,
+    out_info: *mut DmBoneInfo,
+) -> i32 {
+    if skel.is_null() || out_info.is_null() { return 0; }
+    let Some(b) = unsafe { &(*skel).inner }.bones.get(bone_idx as usize) else { return 0; };
+    unsafe {
+        *out_info = DmBoneInfo {
+            parent: b.parent.map_or(-1, |p| p as i32),
+            head: b.head,
+            tail: b.tail,
+            roll: b.roll,
+            pose_location: b.pose_location,
+            pose_rotation: b.pose_rotation,
+            pose_scale: b.pose_scale,
+            deform: u32::from(b.deform),
+            connected: u32::from(b.connected),
+        };
+    }
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_skeleton_get_bone_name(
+    skel: *const DmSkeleton,
+    bone_idx: u32,
+    out_utf8: *mut u8,
+    cap: u32,
+) -> u32 {
+    if skel.is_null() { return 0; }
+    let Some(b) = unsafe { &(*skel).inner }.bones.get(bone_idx as usize) else { return 0; };
+    unsafe { copy_utf8_to_c(&b.name, out_utf8, cap) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_skeleton_set_bone_name(
+    skel: *mut DmSkeleton,
+    bone_idx: u32,
+    name_utf8: *const u8,
+    name_len: usize,
+) -> i32 {
+    if skel.is_null() || name_utf8.is_null() { return 0; }
+    let Some(b) = unsafe { &mut (*skel).inner }.bones.get_mut(bone_idx as usize) else { return 0; };
+    let Ok(s) = std::str::from_utf8(unsafe { slice::from_raw_parts(name_utf8, name_len) }) else { return 0; };
+    b.name = s.to_string();
+    1
+}
+
+/// Evaluates the skeleton's current pose + constraints/IK and writes posed world-space bone heads and tails
+/// (`max_bones * 3` floats each) for viewport bone overlay & pose gizmo rendering.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_skeleton_eval_world_bones(
+    skel: *const DmSkeleton,
+    out_heads_xyz: *mut f32,
+    out_tails_xyz: *mut f32,
+    max_bones: u32,
+) -> u32 {
+    if skel.is_null() { return 0; }
+    let sk = unsafe { &(*skel).inner };
+    let pose = sk.evaluate();
+    let n = pose.world_transforms.len().min(max_bones as usize);
+    for i in 0..n {
+        let h = pose.world_transforms[i].translation;
+        let t = pose.world_tails[i];
+        if !out_heads_xyz.is_null() {
+            unsafe { std::ptr::copy_nonoverlapping(h.as_ptr(), out_heads_xyz.add(i * 3), 3); }
+        }
+        if !out_tails_xyz.is_null() {
+            unsafe { std::ptr::copy_nonoverlapping(t.as_ptr(), out_tails_xyz.add(i * 3), 3); }
+        }
+    }
+    n as u32
+}
+
+/// Adds a bone TRS keyframe animation clip (`RigAction`) strip onto an NLA track.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn dm_nla_add_bone_strip(
+    stack: *mut DmNlaStack,
+    track_idx: u32,
+    start_frame: f32,
+    end_frame: f32,
+    blend_mode: u32,
+    influence: f32,
+    bone_id: u16,
+    times: *const f32,
+    locs_xyz: *const f32,
+    rots_xyzw: *const f32,
+    scales_xyz: *const f32,
+    key_count: u32,
+) -> i32 {
+    if stack.is_null() || times.is_null() || key_count == 0 { return 0; }
+    let st = unsafe { &mut (*stack).inner };
+    if (track_idx as usize) >= st.tracks.len() { return 0; }
+    let k = key_count as usize;
+    let ts = unsafe { slice::from_raw_parts(times, k) };
+    let ls = if locs_xyz.is_null() { None } else { Some(unsafe { slice::from_raw_parts(locs_xyz, k * 3) }) };
+    let rs = if rots_xyzw.is_null() { None } else { Some(unsafe { slice::from_raw_parts(rots_xyzw, k * 4) }) };
+    let ss = if scales_xyz.is_null() { None } else { Some(unsafe { slice::from_raw_parts(scales_xyz, k * 3) }) };
+    let mut act = dittomesh_core::RigAction::new("BoneStrip");
+    for i in 0..k {
+        let loc = ls.map_or([0.0; 3], |a| [a[i * 3], a[i * 3 + 1], a[i * 3 + 2]]);
+        let rot = rs.map_or([0.0, 0.0, 0.0, 1.0], |a| [a[i * 4], a[i * 4 + 1], a[i * 4 + 2], a[i * 4 + 3]]);
+        let scl = ss.map_or([1.0; 3], |a| [a[i * 3], a[i * 3 + 1], a[i * 3 + 2]]);
+        act.add_keyframe(ts[i], bone_id, loc, rot, scl, dittomesh_core::KeyframeInterp::Linear);
+    }
+    let bm = match blend_mode {
+        1 => dittomesh_core::NlaBlendMode::Add,
+        2 => dittomesh_core::NlaBlendMode::Subtract,
+        3 => dittomesh_core::NlaBlendMode::Combine,
+        _ => dittomesh_core::NlaBlendMode::Replace,
+    };
+    let mut strip = dittomesh_core::NlaStrip::new("BoneStrip", start_frame, end_frame);
+    strip.blend_mode = bm;
+    strip.influence = influence;
+    strip.rig_action = Some(act);
+    st.tracks[track_idx as usize].strips.push(strip);
+    1
+}
+
+/// Applies all active NLA tracks at `frame` directly onto `skel`'s pose TRS!
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_nla_apply_to_skeleton(
+    stack: *const DmNlaStack,
+    skel: *mut DmSkeleton,
+    frame: f32,
+) -> u32 {
+    if stack.is_null() || skel.is_null() { return 0; }
+    unsafe { (*stack).inner.apply_to_skeleton(frame, &mut (*skel).inner) }
+}
+
+// --- Modifier Stack FFI ---
+
+fn modifier_kind_code(m: &dittomesh_core::Modifier) -> u32 {
+    use dittomesh_core::Modifier;
+    match m {
+        Modifier::Subsurf { .. } => 0,
+        Modifier::Mirror { .. } => 1,
+        Modifier::Solidify { .. } => 2,
+        Modifier::Bevel { .. } => 3,
+        Modifier::Array { .. } => 4,
+        Modifier::Displace { .. } => 5,
+        Modifier::Smooth { .. } => 6,
+        Modifier::Decimate { .. } => 7,
+        Modifier::VoxelRemesh { .. } => 8,
+        Modifier::Boolean { .. } => 9,
+        Modifier::SmoothByAngle { .. } => 10,
+        Modifier::WeightedNormal { .. } => 11,
+        Modifier::Shrinkwrap { .. } => 12,
+        Modifier::SimpleDeform { .. } => 13,
+        Modifier::Lattice { .. } => 14,
+        Modifier::SkeletonLbs { .. } => 15,
+        Modifier::SkeletonDqs { .. } => 16,
+        Modifier::Weld { .. } => 17,
+        Modifier::Triangulate { .. } => 18,
+        Modifier::EdgeSplit { .. } => 19,
+        Modifier::Screw { .. } => 20,
+        Modifier::CurveToTube { .. } => 21,
+        Modifier::ScatterOnSurface { .. } => 22,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_modifier_count(scene: *const DmScene, mesh_id: u64) -> u32 {
+    if scene.is_null() { return 0; }
+    unsafe { (*scene).inner.get(mesh_id).map_or(0, |m| m.modifiers.entries.len() as u32) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_modifier_get_info(
+    scene: *const DmScene,
+    mesh_id: u64,
+    idx: u32,
+    out_kind: *mut u32,
+    out_enabled: *mut u32,
+    out_name_utf8: *mut u8,
+    name_cap: u32,
+) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return 0; };
+    let Some(entry) = mesh.modifiers.entries.get(idx as usize) else { return 0; };
+    if !out_kind.is_null() { unsafe { *out_kind = modifier_kind_code(&entry.modifier); } }
+    if !out_enabled.is_null() { unsafe { *out_enabled = u32::from(entry.enabled); } }
+    unsafe { copy_utf8_to_c(&entry.name, out_name_utf8, name_cap) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_modifier_set_enabled(scene: *mut DmScene, mesh_id: u64, idx: u32, enabled: u32) -> i32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    if (idx as usize) >= mesh.modifiers.entries.len() { return 0; }
+    mesh.modifiers.set_enabled(idx as usize, enabled != 0);
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_modifier_remove(scene: *mut DmScene, mesh_id: u64, idx: u32) -> i32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    i32::from(mesh.modifiers.remove(idx as usize).is_some())
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_modifier_move(scene: *mut DmScene, mesh_id: u64, from_idx: u32, to_idx: u32) -> i32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    let (fi, ti) = (from_idx as usize, to_idx as usize);
+    let len = mesh.modifiers.entries.len();
+    if fi >= len || ti >= len { return 0; }
+    if fi != ti {
+        let e = mesh.modifiers.entries.remove(fi);
+        mesh.modifiers.entries.insert(ti, e);
+        mesh.modifiers.invalidate_from(fi.min(ti));
+    }
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_modifier_add_subsurf(scene: *mut DmScene, mesh_id: u64, levels: u32) -> u32 {
+    if scene.is_null() { return u32::MAX; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return u32::MAX; };
+    mesh.modifiers.push("Subdivision", dittomesh_core::Modifier::Subsurf { levels: levels.clamp(1, 5) }) as u32
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_modifier_add_mirror(scene: *mut DmScene, mesh_id: u64, axis: u32, bisect: u32, weld_threshold: f32) -> u32 {
+    if scene.is_null() { return u32::MAX; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return u32::MAX; };
+    mesh.modifiers.push("Mirror", dittomesh_core::Modifier::Mirror { axis: axis.min(2), bisect: bisect != 0, weld_threshold }) as u32
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_modifier_add_solidify(scene: *mut DmScene, mesh_id: u64, thickness: f32, offset: f32) -> u32 {
+    if scene.is_null() { return u32::MAX; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return u32::MAX; };
+    mesh.modifiers.push("Solidify", dittomesh_core::Modifier::Solidify { thickness, offset }) as u32
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_modifier_add_bevel(scene: *mut DmScene, mesh_id: u64, width: f32, segments: u32, profile: f32) -> u32 {
+    if scene.is_null() { return u32::MAX; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return u32::MAX; };
+    mesh.modifiers.push("Bevel", dittomesh_core::Modifier::Bevel {
+        width,
+        segments: segments.max(1),
+        profile,
+        clamp_overlap: true,
+        angle_limit_rad: 0.523_598_8,
+        use_weights: false,
+        miter: dittomesh_core::MiterMode::Sharp,
+    }) as u32
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_modifier_add_decimate(scene: *mut DmScene, mesh_id: u64, ratio: f32, preserve_boundaries: u32) -> u32 {
+    if scene.is_null() { return u32::MAX; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return u32::MAX; };
+    mesh.modifiers.push("Decimate", dittomesh_core::Modifier::Decimate { ratio, preserve_boundaries: preserve_boundaries != 0 }) as u32
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_modifier_add_voxel_remesh(scene: *mut DmScene, mesh_id: u64, voxel_size: f32, smooth_iters: u32) -> u32 {
+    if scene.is_null() { return u32::MAX; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return u32::MAX; };
+    mesh.modifiers.push("Voxel Remesh", dittomesh_core::Modifier::VoxelRemesh { voxel_size, smooth_iterations: smooth_iters }) as u32
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_modifier_add_smooth(scene: *mut DmScene, mesh_id: u64, strength: f32, iterations: u32) -> u32 {
+    if scene.is_null() { return u32::MAX; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return u32::MAX; };
+    mesh.modifiers.push("Smooth", dittomesh_core::Modifier::Smooth { strength, iterations }) as u32
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_modifier_add_array(scene: *mut DmScene, mesh_id: u64, count: u32, ox: f32, oy: f32, oz: f32) -> u32 {
+    if scene.is_null() { return u32::MAX; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return u32::MAX; };
+    mesh.modifiers.push("Array", dittomesh_core::Modifier::Array {
+        count: count.max(1),
+        offset: [ox, oy, oz],
+        circular: false,
+        circular_axis: 1,
+        circular_angle_rad: std::f32::consts::TAU,
+        randomize_pos: 0.0,
+        seed: 0,
+    }) as u32
+}
+
+/// Evaluates all enabled modifiers on `mesh_id`, commits the result onto `mesh_id` as 1 undo step,
+/// and clears the modifier stack.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_modifier_apply_all(scene: *mut DmScene, mesh_id: u64) -> EditResult {
+    if scene.is_null() { return EditResult::default(); }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return EditResult::default(); };
+    if mesh.modifiers.entries.is_empty() {
+        return EditResult {
+            vert_count: mesh.geom.vertex_count() as u32,
+            edge_count: mesh.topo.as_ref().map_or(0, |t| t.live_edge_count() as u32),
+            face_count: mesh.topo.as_ref().map_or(mesh.geom.tri_count() as u32, |t| t.live_face_count() as u32),
+            tri_count: mesh.geom.tri_count() as u32,
+        };
+    }
+    mesh.push_undo_snapshot("Apply Modifiers");
+    let mut stack = std::mem::take(&mut mesh.modifiers);
+    let (eval, _) = stack.evaluate_cached(mesh);
+    mesh.geom = eval.geom;
+    mesh.topo = eval.topo;
+    mesh.attrs = eval.attrs;
+    mesh.pbvh.invalidate();
+    mesh.ray_bvh.invalidate();
+    mesh.dirty.mark_all_dirty(mesh.geom.vertex_count() as u32);
+    EditResult {
+        vert_count: mesh.geom.vertex_count() as u32,
+        edge_count: mesh.topo.as_ref().map_or(0, |t| t.live_edge_count() as u32),
+        face_count: mesh.topo.as_ref().map_or(mesh.geom.tri_count() as u32, |t| t.live_face_count() as u32),
+        tri_count: mesh.geom.tri_count() as u32,
+    }
+}
+
+// --- MaterialLayerStack Frontend Bridge ---
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mat_stack_layer_count(stack: *const DmMaterialStack) -> u32 {
+    if stack.is_null() { return 0; }
+    unsafe { (*stack).inner.layers.len() as u32 }
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn dm_mat_stack_layer_info(
+    stack: *const DmMaterialStack,
+    idx: u32,
+    out_id: *mut u32,
+    out_kind: *mut u32,
+    out_visible: *mut u32,
+    out_opacity: *mut f32,
+    out_blend: *mut u32,
+    out_channels: *mut u32,
+    out_name_utf8: *mut u8,
+    name_cap: u32,
+) -> u32 {
+    if stack.is_null() { return 0; }
+    let Some(layer) = unsafe { &(*stack).inner }.layers.get(idx as usize) else { return 0; };
+    let kind_code = match layer.kind {
+        dittomesh_core::MaterialLayerKind::Fill { .. } => 0u32,
+        dittomesh_core::MaterialLayerKind::Paint { .. } => 1u32,
+        dittomesh_core::MaterialLayerKind::ProceduralGraph { .. } => 2u32,
+        dittomesh_core::MaterialLayerKind::Adjustment { .. } => 3u32,
+        dittomesh_core::MaterialLayerKind::Group { .. } => 4u32,
+    };
+    if !out_id.is_null() { unsafe { *out_id = layer.id; } }
+    if !out_kind.is_null() { unsafe { *out_kind = kind_code; } }
+    if !out_visible.is_null() { unsafe { *out_visible = u32::from(layer.visible); } }
+    if !out_opacity.is_null() { unsafe { *out_opacity = layer.opacity; } }
+    if !out_blend.is_null() { unsafe { *out_blend = layer.blend_mode as u32; } }
+    if !out_channels.is_null() { unsafe { *out_channels = layer.channels.0; } }
+    unsafe { copy_utf8_to_c(&layer.name, out_name_utf8, name_cap) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mat_stack_remove_layer(stack: *mut DmMaterialStack, layer_id: u32) -> i32 {
+    if stack.is_null() { return 0; }
+    i32::from(unsafe { (*stack).inner.remove_layer(layer_id) })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mat_stack_move_layer(stack: *mut DmMaterialStack, from_idx: u32, to_idx: u32) -> i32 {
+    if stack.is_null() { return 0; }
+    i32::from(unsafe { (*stack).inner.move_layer(from_idx as usize, to_idx as usize) })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mat_stack_load_png_into_paint_layer(
+    stack: *mut DmMaterialStack,
+    layer_id: u32,
+    channel_id: u32,
+    png_bytes: *const u8,
+    png_len: usize,
+    srgb_to_linear: u32,
+) -> i32 {
+    if stack.is_null() || png_bytes.is_null() || png_len == 0 { return 0; }
+    let sl = unsafe { slice::from_raw_parts(png_bytes, png_len) };
+    let tex = match dittomesh_core::image_io::decode_png(sl, srgb_to_linear != 0) {
+        Ok(t) => { clear_last_error(); t }
+        Err(e) => { set_last_error(format!("PNG decode failed: {e}")); return 0; }
+    };
+    i32::from(unsafe { (*stack).inner.load_tex_into_paint_layer(layer_id, channel_id, &tex) })
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn dm_mat_stack_paint_2d_dab(
+    stack: *mut DmMaterialStack,
+    layer_id: u32,
+    u: f32,
+    v: f32,
+    channel_mask: u32,
+    r: f32, g: f32, b: f32, a: f32,
+    metallic: f32, roughness: f32, height: f32,
+    radius_uv: f32,
+    strength: f32,
+    falloff: u32,
+    record_undo: u32,
+) -> u32 {
+    if stack.is_null() { return 0; }
+    let brush = dittomesh_core::MultiChannelBrush {
+        channels: dittomesh_core::PbrChannelMask(channel_mask),
+        base_color: [r, g, b, a],
+        metallic,
+        roughness,
+        height,
+        emissive: [0.0; 3],
+        radius: radius_uv,
+        strength,
+        falloff: falloff_from_u32(falloff),
+        symmetry: SymmetryFlags::NONE,
+        front_face_normal: None,
+        front_face_min_dot: 0.05,
+    };
+    unsafe { (*stack).inner.paint_2d_dab(layer_id, u, v, brush, radius_uv, record_undo != 0) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mat_stack_pack_channel_rgba8(
+    stack: *const DmMaterialStack,
+    channel_id: u32,
+    srgb: u32,
+    out_rgba8: *mut u8,
+    out_cap: u32,
+) -> u32 {
+    if stack.is_null() || out_rgba8.is_null() { return 0; }
+    let st = unsafe { &(*stack).inner };
+    let tex = match channel_id {
+        0 => &st.composite.base_color,
+        1 => &st.composite.metallic,
+        2 => &st.composite.roughness,
+        3 => &st.composite.height,
+        4 => &st.composite.normal,
+        5 => &st.composite.ao,
+        6 => &st.composite.emissive,
+        _ => return 0,
+    };
+    let packed = tex.pack_rgba8_dithered(srgb != 0, false);
+    let n = packed.len().min(out_cap as usize);
+    unsafe { std::ptr::copy_nonoverlapping(packed.as_ptr(), out_rgba8, n); }
+    n as u32
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mat_stack_dirty_rect(
+    stack: *const DmMaterialStack,
+    out_rect4: *mut u32,
+) -> i32 {
+    if stack.is_null() || out_rect4.is_null() { return 0; }
+    let Some(r) = (unsafe { (*stack).inner.dirty_rect }) else { return 0; };
+    unsafe { std::ptr::copy_nonoverlapping(r.as_ptr(), out_rect4, 4); }
+    1
+}
+
+// --- Multi-Object Native `.d3d` Binary Scene Archive ---
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_scene_export_d3d(
+    scene: *const DmScene,
+    skel: *const DmSkeleton,
+    out_len: *mut usize,
+) -> *mut u8 {
+    if scene.is_null() { return std::ptr::null_mut(); }
+    let skel_ref = if skel.is_null() { None } else { Some(unsafe { &(*skel).inner }) };
+    let bytes = dittomesh_core::io_d3d::export_d3d_scene(unsafe { &(*scene).inner }, skel_ref);
+    into_boxed_c_bytes(bytes, out_len)
+}
+
+/// Imports a multi-object `.d3d` archive into `scene`. Writes loaded mesh IDs into `out_mesh_ids`
+/// (up to `max_ids`) and returns total loaded mesh count (`0` on failure, check `dm_last_error`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_scene_import_d3d(
+    scene: *mut DmScene,
+    bytes: *const u8,
+    len: usize,
+    out_mesh_ids: *mut u64,
+    max_ids: u32,
+    out_skel: *mut *mut DmSkeleton,
+) -> u32 {
+    if scene.is_null() || bytes.is_null() || len == 0 {
+        set_last_error("dm_scene_import_d3d: null scene or empty input");
+        return 0;
+    }
+    let sl = unsafe { slice::from_raw_parts(bytes, len) };
+    let (ids, skel) = match dittomesh_core::io_d3d::import_d3d_scene(unsafe { &mut (*scene).inner }, sl) {
+        Ok(res) => { clear_last_error(); res }
+        Err(e) => { set_last_error(format!(".d3d import failed: {e}")); return 0; }
+    };
+    if !out_skel.is_null() {
+        let sk_ptr = skel.map(|s| Box::into_raw(Box::new(DmSkeleton { inner: s }))).unwrap_or(std::ptr::null_mut());
+        unsafe { *out_skel = sk_ptr; }
+    }
+    if !out_mesh_ids.is_null() && max_ids > 0 {
+        let n = ids.len().min(max_ids as usize);
+        unsafe { std::ptr::copy_nonoverlapping(ids.as_ptr(), out_mesh_ids, n); }
+    }
+    ids.len() as u32
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4816,6 +5820,225 @@ mod tests {
             assert!(dm_edit_update_transform(scene, sph, dtx.as_ptr()) > 0);
             assert_eq!(dm_edit_end_transform(scene, sph), 1);
 
+            dm_scene_destroy(scene);
+        }
+    }
+
+    #[test]
+    fn ffi_frontend_gap_closure_suite() {
+        unsafe {
+            let scene = dm_scene_create();
+            assert!(!scene.is_null());
+
+            // 1. Thread-local error diagnostics on bad import
+            let bad = b"not a valid glb";
+            assert_eq!(dm_io_import_glb_scene(scene, bad.as_ptr(), bad.len(), std::ptr::null_mut()), DM_INVALID_MESH_ID);
+            let elen = dm_last_error_len();
+            assert!(elen > 5);
+            let mut ebuf = vec![0u8; elen as usize + 1];
+            let copied = dm_last_error_copy(ebuf.as_mut_ptr(), ebuf.len() as u32);
+            let estr = std::str::from_utf8(&ebuf[..copied as usize]).unwrap();
+            assert!(estr.contains("GLB"), "unexpected error: {estr}");
+
+            // 2. Mesh metadata, bounds, audit stats, seam-split SurfaceRenderView & seam-clean UV overlay
+            let cube = dm_mesh_create_cube(scene, 2.0);
+            let cname = b"HeroCube";
+            assert_eq!(dm_mesh_set_name(scene, cube, cname.as_ptr(), cname.len()), 1);
+            let mut nbuf = [0u8; 64];
+            let nlen = dm_mesh_get_name(scene, cube, nbuf.as_mut_ptr(), nbuf.len() as u32);
+            assert_eq!(&nbuf[..nlen as usize], cname);
+
+            let (mut bmin, mut bmax) = ([0.0f32; 3], [0.0f32; 3]);
+            assert_eq!(dm_mesh_get_bounds(scene, cube, bmin.as_mut_ptr(), bmax.as_mut_ptr()), 1);
+            assert!((bmin[0] + 1.0).abs() < 1e-4 && (bmax[0] - 1.0).abs() < 1e-4);
+
+            let mut stats = DmMeshStats::default();
+            assert_eq!(dm_mesh_audit_stats(scene, cube, &mut stats), 1);
+            assert_eq!(stats.vertex_count, 8);
+            assert_eq!(stats.tri_count, 12);
+            assert_eq!(stats.is_watertight, 1);
+            assert!((stats.surface_area - 24.0).abs() < 0.05);
+            assert!((stats.signed_volume.abs() - 8.0).abs() < 0.05);
+
+            // Add corner-domain UVs with distinct seam values + multi-material slots to test seam split!
+            {
+                let m = (*scene).inner.get_mut(cube).unwrap();
+                m.ensure_topology();
+                let hm = m.topo.as_ref().unwrap();
+                let cc = hm.total_corner_slots();
+                let mut cuvs = vec![[0.0f32; 2]; cc];
+                for f in hm.face_alive.iter_ones() {
+                    let start = hm.face_first_he[f as usize];
+                    let mut he = start;
+                    let mut k = 0;
+                    loop {
+                        cuvs[he as usize] = [f as f32 * 0.1 + (k % 2) as f32 * 0.05, (k / 2) as f32 * 0.05];
+                        he = hm.he_next[he as usize];
+                        k += 1;
+                        if he == start || k > 8 { break; }
+                    }
+                }
+                m.attrs.set_column(AttrDomain::Corner, dittomesh_core::semantic::UV0, dittomesh_core::AttrColumn::Vec2(cuvs));
+                let fc = hm.total_face_slots();
+                let mut mslots = vec![0u32; fc];
+                if fc >= 2 { mslots[1] = 1; }
+                m.attrs.set_column(AttrDomain::Face, dittomesh_core::semantic::MATERIAL_SLOT, dittomesh_core::AttrColumn::U32(mslots));
+                m.material_names = vec!["BodyMat".into(), "TrimMat".into()];
+                m.dirty.attribute_generation += 1;
+            }
+
+            let mut sv = std::mem::zeroed::<DmSurfaceRenderView>();
+            assert_eq!(dm_mesh_sync_surface_render_view(scene, cube, &mut sv), 1);
+            assert!(sv.vertex_count > 8, "corner UV seams must split GPU vertices (got {})", sv.vertex_count);
+            assert_eq!(sv.tri_count, 12);
+            assert_eq!(sv.material_count, 2);
+            assert!(!sv.tri_material_slots.is_null());
+            let slots_sl = slice::from_raw_parts(sv.tri_material_slots, sv.tri_count as usize);
+            assert!(slots_sl.contains(&0) && slots_sl.contains(&1));
+
+            assert_eq!(dm_mesh_material_count(scene, cube), 2);
+            let mlen = dm_mesh_material_name(scene, cube, 1, nbuf.as_mut_ptr(), nbuf.len() as u32);
+            assert_eq!(&nbuf[..mlen as usize], b"TrimMat");
+
+            let mut uv_ov = std::mem::zeroed::<DmUvOverlayView>();
+            assert_eq!(dm_mesh_sync_uv_overlay(scene, cube, &mut uv_ov), 1);
+            assert_eq!(uv_ov.edge_count, 24, "6 quads x 4 half-edges = 24 UV edges");
+            assert!(!uv_ov.uv_edge_pairs.is_null());
+
+            // 3. Element picking + manual edge tags + Undo/Redo label chain
+            let id16: [f32; 16] = [1.0, 0.0, 0.0, 0.0,  0.0, 1.0, 0.0, 0.0,  0.0, 0.0, 1.0, 0.0,  0.0, 0.0, 0.0, 1.0];
+            let pv = dm_mesh_pick_vertex_ndc(scene, cube, id16.as_ptr(), 1.0, 1.0, 0.5);
+            assert_ne!(pv, DM_NO_HIT);
+            let pe = dm_mesh_pick_edge_ndc(scene, cube, id16.as_ptr(), 1.0, 0.0, 0.5);
+            assert_ne!(pe, DM_NO_HIT);
+            assert_eq!(dm_edit_set_edge_seam(scene, cube, pe, 1), 1);
+            assert_eq!(dm_edit_set_edge_sharp(scene, cube, pe, 1), 1);
+            assert_eq!(dm_edit_set_edge_crease(scene, cube, pe, 0.75), 1);
+            assert_eq!(dm_mesh_undo_count(scene, cube), 3);
+            let ulen = dm_mesh_undo_label(scene, cube, 2, nbuf.as_mut_ptr(), nbuf.len() as u32);
+            assert_eq!(&nbuf[..ulen as usize], b"Set Edge Crease");
+            assert_eq!(dm_mesh_undo(scene, cube), 1);
+            assert_eq!(dm_mesh_redo_count(scene, cube), 1);
+            let rlen = dm_mesh_redo_label(scene, cube, 0, nbuf.as_mut_ptr(), nbuf.len() as u32);
+            assert_eq!(&nbuf[..rlen as usize], b"Set Edge Crease");
+            assert_eq!(dm_mesh_redo(scene, cube), 1);
+
+            // 4. Modifier Stack FFI (add, inspect, reorder, toggle, apply_all + undo!)
+            let m0 = dm_modifier_add_subsurf(scene, cube, 1);
+            let m1 = dm_modifier_add_smooth(scene, cube, 0.3, 1);
+            assert_eq!(m0, 0);
+            assert_eq!(m1, 1);
+            assert_eq!(dm_modifier_count(scene, cube), 2);
+            let (mut mk, mut me) = (0u32, 0u32);
+            let mnl = dm_modifier_get_info(scene, cube, 0, &mut mk, &mut me, nbuf.as_mut_ptr(), nbuf.len() as u32);
+            assert_eq!(mk, 0);
+            assert_eq!(me, 1);
+            assert_eq!(&nbuf[..mnl as usize], b"Subdivision");
+            assert_eq!(dm_modifier_move(scene, cube, 1, 0), 1);
+            assert_eq!(dm_modifier_set_enabled(scene, cube, 0, 0), 1);
+            let applied = dm_modifier_apply_all(scene, cube);
+            assert!(applied.vert_count > 8);
+            assert_eq!(dm_modifier_count(scene, cube), 0);
+            assert_eq!(dm_mesh_undo(scene, cube), 1);
+            assert_eq!(dm_mesh_audit_stats(scene, cube, &mut stats), 1);
+            assert_eq!(stats.vertex_count, 8, "undoing Apply Modifiers must restore 8-vert cube");
+
+            // 5. Skeleton introspection + world bones + NLA apply_to_skeleton
+            let skel = dm_skeleton_create();
+            let b0 = dm_skeleton_add_bone(skel, -1, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0);
+            let b1 = dm_skeleton_add_bone(skel, b0 as i32, 0.0, 1.0, 0.0, 0.0, 2.0, 0.0, 0.0);
+            let bn = b"SpineUpper";
+            assert_eq!(dm_skeleton_set_bone_name(skel, b1 as u32, bn.as_ptr(), bn.len()), 1);
+            assert_eq!(dm_skeleton_bone_count(skel), 2);
+            let bnl = dm_skeleton_get_bone_name(skel, b1 as u32, nbuf.as_mut_ptr(), nbuf.len() as u32);
+            assert_eq!(&nbuf[..bnl as usize], bn);
+            let mut binfo = DmBoneInfo::default();
+            assert_eq!(dm_skeleton_get_bone_info(skel, b1 as u32, &mut binfo), 1);
+            assert_eq!(binfo.parent, 0);
+            let (mut heads, mut tails) = ([0.0f32; 6], [0.0f32; 6]);
+            assert_eq!(dm_skeleton_eval_world_bones(skel, heads.as_mut_ptr(), tails.as_mut_ptr(), 2), 2);
+            assert!((tails[4] - 2.0).abs() < 1e-3);
+
+            let nla = dm_nla_create();
+            let tr = dm_nla_add_track(nla, std::ptr::null());
+            let fs = [0.0f32, 10.0];
+            let locs = [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0];
+            assert_eq!(
+                dm_nla_add_bone_strip(
+                    nla, tr, 0.0, 10.0, 0, 1.0, b1,
+                    fs.as_ptr(), locs.as_ptr(), std::ptr::null(), std::ptr::null(), 2
+                ),
+                1
+            );
+            assert!(dm_nla_apply_to_skeleton(nla, skel, 5.0) >= 1);
+            assert_eq!(dm_skeleton_get_bone_info(skel, b1 as u32, &mut binfo), 1);
+            assert!((binfo.pose_location[0] - 0.5).abs() < 0.05);
+            dm_nla_destroy(nla);
+
+            // 6. MaterialStack frontend bridge + native PNG decode
+            let ms = dm_mat_stack_create(32, 32);
+            let fl = dm_mat_stack_add_fill_layer(ms, 0.2, 0.4, 0.8, 1.0, 0.0, 0.5, 0.5);
+            let pl = dm_mat_stack_add_paint_layer(ms);
+            assert_eq!(dm_mat_stack_layer_count(ms), 2);
+            let (mut lid, mut lkind, mut lvis, mut lop, mut lbl, mut lch) = (0, 0, 0, 0.0, 0, 0);
+            assert!(dm_mat_stack_layer_info(ms, 1, &mut lid, &mut lkind, &mut lvis, &mut lop, &mut lbl, &mut lch, nbuf.as_mut_ptr(), nbuf.len() as u32) > 0);
+            assert_eq!(lid, pl);
+            assert_eq!(lkind, 1);
+            assert!(dm_mat_stack_paint_2d_dab(ms, pl, 0.5, 0.5, 0xFF, 1.0, 0.1, 0.1, 1.0, 0.0, 0.2, 0.8, 0.25, 1.0, 0, 1) > 0);
+            let mut drect = [0u32; 4];
+            assert_eq!(dm_mat_stack_dirty_rect(ms, drect.as_mut_ptr()), 1);
+            assert!(drect[2] > drect[0] && drect[3] > drect[1]);
+            assert_eq!(dm_mat_stack_evaluate_dirty(ms), 1);
+            let mut rgba8 = vec![0u8; 32 * 32 * 4];
+            assert_eq!(dm_mat_stack_pack_channel_rgba8(ms, 0, 1, rgba8.as_mut_ptr(), rgba8.len() as u32), 32 * 32 * 4);
+            // Export PNG -> decode via native PNG FFI -> load back into paint layer!
+            let mut png_len = 0usize;
+            let png_ptr = dm_mat_stack_export_png(ms, 0, 0, 1, &mut png_len);
+            assert!(!png_ptr.is_null() && png_len > 32);
+            let (mut pw, mut ph, mut pblen, mut pflen) = (0u32, 0u32, 0usize, 0usize);
+            let dec8 = dm_image_decode_png_rgba8(png_ptr, png_len, &mut pw, &mut ph, &mut pblen);
+            assert!(!dec8.is_null() && pw == 32 && ph == 32 && pblen == 32 * 32 * 4);
+            dm_bytes_free(dec8, pblen);
+            let decf = dm_image_decode_png_rgba32f(png_ptr, png_len, 1, &mut pw, &mut ph, &mut pflen);
+            assert!(!decf.is_null() && pflen == 32 * 32 * 4);
+            dm_floats_free(decf, pflen);
+            assert_eq!(dm_mat_stack_load_png_into_paint_layer(ms, pl, 0, png_ptr, png_len, 1), 1);
+            dm_bytes_free(png_ptr, png_len);
+            assert_eq!(dm_mat_stack_move_layer(ms, 1, 0), 1);
+            assert_eq!(dm_mat_stack_remove_layer(ms, fl), 1);
+            assert_eq!(dm_mat_stack_layer_count(ms), 1);
+            dm_mat_stack_destroy(ms);
+
+            // 7. Multi-object `.d3d` scene archive roundtrip!
+            let sph = dm_mesh_create_icosphere(scene, 1.0, 1);
+            let sname = b"CompanionSphere";
+            assert_eq!(dm_mesh_set_name(scene, sph, sname.as_ptr(), sname.len()), 1);
+            let tx: [f32; 16] = [1.0, 0.0, 0.0, 0.0,  0.0, 1.0, 0.0, 0.0,  0.0, 0.0, 1.0, 0.0,  5.0, 2.0, -3.0, 1.0];
+            assert_eq!(dm_mesh_set_transform(scene, sph, tx.as_ptr()), 1);
+            assert_eq!(dm_mesh_set_visible(scene, sph, 0), 1);
+
+            let mut d3d_len = 0usize;
+            let d3d_ptr = dm_scene_export_d3d(scene, skel, &mut d3d_len);
+            assert!(!d3d_ptr.is_null() && d3d_len > 64);
+
+            let scene2 = dm_scene_create();
+            let mut loaded_ids = [0u64; 8];
+            let mut skel2: *mut DmSkeleton = std::ptr::null_mut();
+            let loaded_n = dm_scene_import_d3d(scene2, d3d_ptr, d3d_len, loaded_ids.as_mut_ptr(), 8, &mut skel2);
+            dm_bytes_free(d3d_ptr, d3d_len);
+            assert_eq!(loaded_n, 2);
+            assert!(!skel2.is_null());
+            assert_eq!(dm_skeleton_bone_count(skel2), 2);
+            let nlen0 = dm_mesh_get_name(scene2, loaded_ids[0], nbuf.as_mut_ptr(), nbuf.len() as u32);
+            assert_eq!(&nbuf[..nlen0 as usize], cname);
+            assert_eq!(dm_mesh_material_count(scene2, loaded_ids[0]), 2);
+            let mut tx2 = [0.0f32; 16];
+            assert_eq!(dm_mesh_get_transform(scene2, loaded_ids[1], tx2.as_mut_ptr()), 1);
+            assert!((tx2[12] - 5.0).abs() < 1e-4 && (tx2[13] - 2.0).abs() < 1e-4 && (tx2[14] + 3.0).abs() < 1e-4);
+
+            dm_skeleton_destroy(skel);
+            dm_skeleton_destroy(skel2);
+            dm_scene_destroy(scene2);
             dm_scene_destroy(scene);
         }
     }

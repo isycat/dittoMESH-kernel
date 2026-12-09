@@ -73,8 +73,11 @@ pub struct Mesh {
     pub skin: SkinData,
     pub dirty: DirtyTracker,
     pub undo: UndoStack,
+    pub material_names: Vec<String>,
     pub transform_session: crate::viewport::EditTransformSession,
     pub edit_overlay: crate::viewport::EditOverlayCache,
+    pub surface_cache: crate::viewport::SurfaceRenderCache,
+    pub uv_overlay: crate::viewport::UvOverlayCache,
 }
 
 impl Clone for Mesh {
@@ -98,8 +101,11 @@ impl Clone for Mesh {
             skin: self.skin.clone(),
             dirty: DirtyTracker::default(),
             undo: UndoStack::default(),
+            material_names: self.material_names.clone(),
             transform_session: crate::viewport::EditTransformSession::default(),
             edit_overlay: crate::viewport::EditOverlayCache::default(),
+            surface_cache: crate::viewport::SurfaceRenderCache::default(),
+            uv_overlay: crate::viewport::UvOverlayCache::default(),
         }
     }
 }
@@ -153,9 +159,39 @@ impl Mesh {
             skin: SkinData::default(),
             dirty,
             undo: UndoStack::default(),
+            material_names: Vec::new(),
             transform_session: crate::viewport::EditTransformSession::default(),
             edit_overlay: crate::viewport::EditOverlayCache::default(),
+            surface_cache: crate::viewport::SurfaceRenderCache::default(),
+            uv_overlay: crate::viewport::UvOverlayCache::default(),
         }
+    }
+
+    /// Pushes a named full-state snapshot onto this mesh's undo stack.
+    pub fn push_undo_snapshot(&mut self, label: &'static str) {
+        self.undo.push(crate::undo::UndoEntry::FullSnapshot {
+            label,
+            geom: self.geom.clone(),
+            topo: self.topo.clone(),
+            attrs: self.attrs.clone(),
+        });
+    }
+
+    /// Computes exact local-space AABB `(min, max)` via Zig SIMD.
+    pub fn local_bounds(&self) -> ([f32; 3], [f32; 3]) {
+        let vc = self.geom.vertex_count();
+        if vc == 0 {
+            return ([0.0; 3], [0.0; 3]);
+        }
+        let r = unsafe {
+            crate::zig_ffi::dm_zig_compute_aabb_range(
+                self.geom.px.as_ptr(),
+                self.geom.py.as_ptr(),
+                self.geom.pz.as_ptr(),
+                vc,
+            )
+        };
+        ([r.min_x, r.min_y, r.min_z], [r.max_x, r.max_y, r.max_z])
     }
 
     /// Constructs a mesh from indexed polygons (triangles, quads, arbitrary n-gons).
