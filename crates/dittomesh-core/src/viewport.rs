@@ -245,7 +245,7 @@ impl SurfaceRenderCache {
             self.bounds_max = [0.0; 3];
         }
 
-        // Fast path: only geometry moved (sculpt / transform drag / skinning) -> reuse seam split!
+        // Fast path: only geometry moved (sculpt / transform drag / skinning) -> reuse seam+crease split!
         if self.cached_topo_gen == tgen
             && self.cached_attr_gen == agen
             && self.cached_tri_count == tc
@@ -258,15 +258,15 @@ impl SurfaceRenderCache {
                 dst.px = s.px;
                 dst.py = s.py;
                 dst.pz = s.pz;
-                dst.oct_normal = s.oct_normal;
                 dst.snorm8_tangent = s.snorm8_tangent;
                 dst.unorm8_color = s.unorm8_color;
             }
+            recompute_split_normals(&mut self.vertices, &self.tri_indices);
             self.cached_geom_gen = ggen;
             return;
         }
 
-        // Full topology/attribute rebuild.
+        // Full topology/attribute rebuild with UV-seam + 45-degree auto-smooth crease normal splitting.
         self.vertices.clear();
         self.source_verts.clear();
         self.tri_indices.clear();
@@ -275,32 +275,44 @@ impl SurfaceRenderCache {
         if tc > 0 {
             let src_mv = &mesh.geom.moonshine_vertices;
             let has_corner_uv = mesh.attrs.uv0_corner().is_some();
-            if !has_corner_uv {
-                self.vertices.extend_from_slice(src_mv);
-                self.source_verts.extend(0..vc as u32);
-                self.tri_indices.extend_from_slice(&mesh.geom.tri_indices);
+            let tri_uvs = if has_corner_uv {
+                mesh.extract_triangle_uvs()
             } else {
-                let tri_uvs = mesh.extract_triangle_uvs();
-                let mut map: std::collections::HashMap<(u32, u32, u32), u32> =
-                    std::collections::HashMap::with_capacity(vc + vc / 4);
-                self.vertices.reserve(vc + vc / 4);
-                self.source_verts.reserve(vc + vc / 4);
-                self.tri_indices.reserve(tc * 3);
-                for c in 0..(tc * 3) {
-                    let vi = mesh.geom.tri_indices[c];
-                    let uv = tri_uvs[c];
-                    let key = (vi, uv[0].to_bits(), uv[1].to_bits());
-                    let out_idx = *map.entry(key).or_insert_with(|| {
-                        let idx = self.vertices.len() as u32;
-                        let mut v = src_mv[vi as usize];
-                        v.uv0_u = uv[0];
-                        v.uv0_v = uv[1];
-                        self.vertices.push(v);
-                        self.source_verts.push(vi);
-                        idx
-                    });
-                    self.tri_indices.push(out_idx);
-                }
+                Vec::new()
+            };
+            let corner_normals = compute_auto_smooth_corner_normals(
+                &mesh.geom.px,
+                &mesh.geom.py,
+                &mesh.geom.pz,
+                &mesh.geom.tri_indices,
+                vc,
+            );
+            let mut map: std::collections::HashMap<(u32, u32, u32, u32), u32> =
+                std::collections::HashMap::with_capacity(vc + vc / 2);
+            self.vertices.reserve(vc + vc / 2);
+            self.source_verts.reserve(vc + vc / 2);
+            self.tri_indices.reserve(tc * 3);
+            for c in 0..(tc * 3) {
+                let vi = mesh.geom.tri_indices[c];
+                let uv = if has_corner_uv {
+                    tri_uvs[c]
+                } else {
+                    let s = src_mv[vi as usize];
+                    [s.uv0_u, s.uv0_v]
+                };
+                let oct = corner_normals[c];
+                let key = (vi, uv[0].to_bits(), uv[1].to_bits(), oct);
+                let out_idx = *map.entry(key).or_insert_with(|| {
+                    let idx = self.vertices.len() as u32;
+                    let mut v = src_mv[vi as usize];
+                    v.uv0_u = uv[0];
+                    v.uv0_v = uv[1];
+                    v.oct_normal = oct;
+                    self.vertices.push(v);
+                    self.source_verts.push(vi);
+                    idx
+                });
+                self.tri_indices.push(out_idx);
             }
 
             // Per-triangle material slot array (supports both U32 and I32 face slot columns).
@@ -332,6 +344,160 @@ impl SurfaceRenderCache {
         self.cached_topo_gen = tgen;
         self.cached_attr_gen = agen;
         self.cached_tri_count = tc;
+    }
+}
+
+#[inline]
+fn pack_oct_normal(nx: f32, ny: f32, nz: f32) -> u32 {
+    let sum = nx.abs() + ny.abs() + nz.abs();
+    if sum <= 1e-8 {
+        return 0;
+    }
+    let mut ox = nx / sum;
+    let mut oy = ny / sum;
+    if nz < 0.0 {
+        let sx = if ox >= 0.0 { 1.0 } else { -1.0 };
+        let sy = if oy >= 0.0 { 1.0 } else { -1.0 };
+        let tx = (1.0 - oy.abs()) * sx;
+        let ty = (1.0 - ox.abs()) * sy;
+        ox = tx;
+        oy = ty;
+    }
+    let ix = (ox.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+    let iy = (oy.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+    (ix as u16 as u32) | ((iy as u16 as u32) << 16)
+}
+
+/// Computes per-corner octahedral normals with a 45-degree auto-smooth crease threshold using flat CSR adjacency.
+fn compute_auto_smooth_corner_normals(
+    px: &[f32],
+    py: &[f32],
+    pz: &[f32],
+    tri_indices: &[u32],
+    vc: usize,
+) -> Vec<u32> {
+    const CREASE_COS: f32 = 0.70710678; // cos(45 deg)
+    let tc = tri_indices.len() / 3;
+    let mut tri_unit = vec![[0.0f32; 3]; tc];
+    let mut tri_area_n = vec![[0.0f32; 3]; tc];
+    let mut counts = vec![0u32; vc];
+
+    for t in 0..tc {
+        let i0 = tri_indices[t * 3] as usize;
+        let i1 = tri_indices[t * 3 + 1] as usize;
+        let i2 = tri_indices[t * 3 + 2] as usize;
+        if i0 < vc { counts[i0] += 1; }
+        if i1 < vc { counts[i1] += 1; }
+        if i2 < vc { counts[i2] += 1; }
+        if i0 >= vc || i1 >= vc || i2 >= vc {
+            continue;
+        }
+        let e1x = px[i1] - px[i0];
+        let e1y = py[i1] - py[i0];
+        let e1z = pz[i1] - pz[i0];
+        let e2x = px[i2] - px[i0];
+        let e2y = py[i2] - py[i0];
+        let e2z = pz[i2] - pz[i0];
+        let cx = e1y * e2z - e1z * e2y;
+        let cy = e1z * e2x - e1x * e2z;
+        let cz = e1x * e2y - e1y * e2x;
+        tri_area_n[t] = [cx, cy, cz];
+        let len = (cx * cx + cy * cy + cz * cz).sqrt();
+        if len > 1e-12 {
+            let inv = 1.0 / len;
+            tri_unit[t] = [cx * inv, cy * inv, cz * inv];
+        }
+    }
+
+    let mut offsets = vec![0u32; vc + 1];
+    for v in 0..vc {
+        offsets[v + 1] = offsets[v] + counts[v];
+    }
+    let mut csr_tris = vec![0u32; offsets[vc] as usize];
+    let mut cursor = offsets[..vc].to_vec();
+    for t in 0..tc {
+        for k in 0..3 {
+            let vi = tri_indices[t * 3 + k] as usize;
+            if vi < vc {
+                let pos = cursor[vi] as usize;
+                csr_tris[pos] = t as u32;
+                cursor[vi] += 1;
+            }
+        }
+    }
+
+    let mut out = vec![0u32; tc * 3];
+    for t in 0..tc {
+        let fn_t = tri_unit[t];
+        for k in 0..3 {
+            let c = t * 3 + k;
+            let vi = tri_indices[c] as usize;
+            if vi >= vc {
+                continue;
+            }
+            let start = offsets[vi] as usize;
+            let end = offsets[vi + 1] as usize;
+            let mut sx = 0.0f32;
+            let mut sy = 0.0f32;
+            let mut sz = 0.0f32;
+            for &ot in &csr_tris[start..end] {
+                let ot_idx = ot as usize;
+                let on = tri_unit[ot_idx];
+                let dot = fn_t[0] * on[0] + fn_t[1] * on[1] + fn_t[2] * on[2];
+                if dot >= CREASE_COS {
+                    let an = tri_area_n[ot_idx];
+                    sx += an[0];
+                    sy += an[1];
+                    sz += an[2];
+                }
+            }
+            let len = (sx * sx + sy * sy + sz * sz).sqrt();
+            if len > 1e-12 {
+                let inv = 1.0 / len;
+                out[c] = pack_oct_normal(sx * inv, sy * inv, sz * inv);
+            } else {
+                out[c] = pack_oct_normal(fn_t[0], fn_t[1], fn_t[2]);
+            }
+        }
+    }
+    out
+}
+
+/// Fast O(V + T) normal recomputation directly over already crease-split render vertices.
+fn recompute_split_normals(verts: &mut [crate::zig_ffi::MoonshineVertex48], tri_indices: &[u32]) {
+    let n = verts.len();
+    let mut accum = vec![[0.0f32; 3]; n];
+    for tri in tri_indices.chunks_exact(3) {
+        let i0 = tri[0] as usize;
+        let i1 = tri[1] as usize;
+        let i2 = tri[2] as usize;
+        if i0 >= n || i1 >= n || i2 >= n {
+            continue;
+        }
+        let v0 = verts[i0];
+        let v1 = verts[i1];
+        let v2 = verts[i2];
+        let e1x = v1.px - v0.px;
+        let e1y = v1.py - v0.py;
+        let e1z = v1.pz - v0.pz;
+        let e2x = v2.px - v0.px;
+        let e2y = v2.py - v0.py;
+        let e2z = v2.pz - v0.pz;
+        let cx = e1y * e2z - e1z * e2y;
+        let cy = e1z * e2x - e1x * e2z;
+        let cz = e1x * e2y - e1y * e2x;
+        for idx in [i0, i1, i2] {
+            accum[idx][0] += cx;
+            accum[idx][1] += cy;
+            accum[idx][2] += cz;
+        }
+    }
+    for (v, a) in verts.iter_mut().zip(accum.iter()) {
+        let len = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
+        if len > 1e-12 {
+            let inv = 1.0 / len;
+            v.oct_normal = pack_oct_normal(a[0] * inv, a[1] * inv, a[2] * inv);
+        }
     }
 }
 
