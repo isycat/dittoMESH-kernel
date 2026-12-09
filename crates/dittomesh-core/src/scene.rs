@@ -256,6 +256,7 @@ impl Mesh {
                 do_morton,
             );
             if do_morton {
+                self.ray_bvh.invalidate();
                 self.dirty.mark_all_dirty(self.geom.vertex_count() as u32);
             }
         }

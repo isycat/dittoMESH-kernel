@@ -489,6 +489,31 @@ pub unsafe extern "C" fn dm_mesh_raycast(
     }
 }
 
+fn world_to_local_sculpt(mesh: &Mesh, pos: [f32; 3], norm: [f32; 3], radius: f32) -> ([f32; 3], [f32; 3], f32) {
+    if mesh.transform == Mesh::IDENTITY_MAT4 {
+        return (pos, norm, radius);
+    }
+    let Some(inv) = dittomesh_core::invert_mat4(&mesh.transform) else {
+        return (pos, norm, radius);
+    };
+    let lp = [
+        inv[0] * pos[0] + inv[4] * pos[1] + inv[8] * pos[2] + inv[12],
+        inv[1] * pos[0] + inv[5] * pos[1] + inv[9] * pos[2] + inv[13],
+        inv[2] * pos[0] + inv[6] * pos[1] + inv[10] * pos[2] + inv[14],
+    ];
+    let rx = inv[0] * norm[0] + inv[4] * norm[1] + inv[8] * norm[2];
+    let ry = inv[1] * norm[0] + inv[5] * norm[1] + inv[9] * norm[2];
+    let rz = inv[2] * norm[0] + inv[6] * norm[1] + inv[10] * norm[2];
+    let nl = (rx * rx + ry * ry + rz * rz).sqrt();
+    let ln = if nl > 1e-12 { [rx / nl, ry / nl, rz / nl] } else { norm };
+    // Average linear scale of inverse transform for brush radius conversion.
+    let sx = (inv[0] * inv[0] + inv[1] * inv[1] + inv[2] * inv[2]).sqrt();
+    let sy = (inv[4] * inv[4] + inv[5] * inv[5] + inv[6] * inv[6]).sqrt();
+    let sz = (inv[8] * inv[8] + inv[9] * inv[9] + inv[10] * inv[10]).sqrt();
+    let avg_s = (sx + sy + sz) * (1.0 / 3.0);
+    (lp, ln, radius * avg_s)
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_sculpt_begin_stroke(
     scene: *mut DmScene,
@@ -505,7 +530,8 @@ pub unsafe extern "C" fn dm_sculpt_begin_stroke(
         return 0;
     };
     let params = BrushParams::from(DmBrushParams { kind: brush_kind, ..Default::default() });
-    mesh.begin_sculpt_stroke(params.kind, [cx, cy, cz]);
+    let (lp, _, _) = world_to_local_sculpt(mesh, [cx, cy, cz], [0.0, 1.0, 0.0], 1.0);
+    mesh.begin_sculpt_stroke(params.kind, lp);
     1
 }
 
@@ -527,8 +553,10 @@ pub unsafe extern "C" fn dm_sculpt_dab(
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else {
         return DabResult::default();
     };
-    let p = BrushParams::from(unsafe { *params });
-    mesh.sculpt_dab([cx, cy, cz], [nx, ny, nz], p)
+    let mut p = BrushParams::from(unsafe { *params });
+    let (lp, ln, lr) = world_to_local_sculpt(mesh, [cx, cy, cz], [nx, ny, nz], p.radius);
+    p.radius = lr;
+    mesh.sculpt_dab(lp, ln, p)
 }
 
 #[unsafe(no_mangle)]
@@ -550,8 +578,10 @@ pub unsafe extern "C" fn dm_sculpt_stroke_to(
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else {
         return DabResult::default();
     };
-    let p = BrushParams::from(unsafe { *params });
-    mesh.sculpt_stroke_to([tx, ty, tz], [nx, ny, nz], p, spacing_ratio)
+    let mut p = BrushParams::from(unsafe { *params });
+    let (lp, ln, lr) = world_to_local_sculpt(mesh, [tx, ty, tz], [nx, ny, nz], p.radius);
+    p.radius = lr;
+    mesh.sculpt_stroke_to(lp, ln, p, spacing_ratio)
 }
 
 #[unsafe(no_mangle)]
@@ -6039,6 +6069,35 @@ mod tests {
             dm_skeleton_destroy(skel);
             dm_skeleton_destroy(skel2);
             dm_scene_destroy(scene2);
+
+            // 8. Regression: raycast -> Sculpt mode (Morton reorder) -> transformed sculpt stroke -> raycast + SurfaceRenderView sync!
+            let tsph = dm_mesh_create_icosphere(scene, 1.0, 3);
+            let moved: [f32; 16] = [1.0, 0.0, 0.0, 0.0,  0.0, 1.0, 0.0, 0.0,  0.0, 0.0, 1.0, 0.0,  40.0, 0.0, 0.0, 1.0];
+            assert_eq!(dm_mesh_set_transform(scene, tsph, moved.as_ptr()), 1);
+            let h0 = dm_scene_raycast(scene, 40.0, 0.0, 5.0, 0.0, 0.0, -1.0, 20.0);
+            assert_eq!(h0.hit.hit, 1);
+            assert_eq!(h0.mesh_id, tsph);
+            let mut srv_before = std::mem::zeroed::<DmSurfaceRenderView>();
+            assert_eq!(dm_mesh_sync_surface_render_view(scene, tsph, &mut srv_before), 1);
+            let z_max_before = srv_before.bounds_max[2];
+
+            assert_eq!(dm_mesh_set_mode(scene, tsph, 2), 1); // Morton reorder on >64 verts
+            assert_eq!(dm_sculpt_begin_stroke(scene, tsph, 0, h0.hit.pos_x, h0.hit.pos_y, h0.hit.pos_z), 1);
+            let bp = DmBrushParams { kind: 0, falloff: 0, radius: 0.45, strength: 0.35, ..Default::default() };
+            let dr = dm_sculpt_dab(scene, tsph, h0.hit.pos_x, h0.hit.pos_y, h0.hit.pos_z, h0.hit.norm_x, h0.hit.norm_y, h0.hit.norm_z, &bp);
+            assert!(dr.modified_vertices > 10, "transformed mesh sculpt must modify vertices (got {})", dr.modified_vertices);
+            let sr = dm_sculpt_stroke_to(scene, tsph, h0.hit.pos_x + 0.3, h0.hit.pos_y + 0.2, h0.hit.pos_z, h0.hit.norm_x, h0.hit.norm_y, h0.hit.norm_z, &bp, 0.15);
+            assert!(sr.modified_vertices > 10);
+            assert_eq!(dm_sculpt_end_stroke(scene, tsph), 1);
+
+            let mut srv_after = std::mem::zeroed::<DmSurfaceRenderView>();
+            assert_eq!(dm_mesh_sync_surface_render_view(scene, tsph, &mut srv_after), 1);
+            assert!(srv_after.bounds_max[2] > z_max_before + 0.2, "SurfaceRenderView must reflect sculpted bulge!");
+            // Verify raycast hits the NEW sculpted bulge (closer t)!
+            let h1 = dm_scene_raycast(scene, 40.0, 0.0, 5.0, 0.0, 0.0, -1.0, 20.0);
+            assert_eq!(h1.hit.hit, 1);
+            assert!(h1.hit.t < h0.hit.t - 0.15, "raycast after sculpt must hit closer sculpted surface!");
+
             dm_scene_destroy(scene);
         }
     }
