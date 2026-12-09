@@ -1608,3 +1608,178 @@ fn build_quad_twins(quads: &[u32]) -> Vec<u32> {
     }
     twins
 }
+
+/// Exact shape-preserving linear / simple subdivision (`levels` iterations).
+///
+/// Splits every polygon/quad at exact edge midpoints and face centroids (or every triangle
+/// 1-to-4 at exact edge midpoints) WITHOUT moving existing vertices or rounding corners.
+/// A sharp Cube stays an exact sharp Cube with identical AABB, volume, and surface area.
+pub fn subdivide_simple(
+    geom: &mut GeometryStore,
+    topo: &mut Option<HalfEdgeMesh>,
+    attrs: &mut AttributeStore,
+    pbvh: &mut Pbvh,
+    dirty: &mut DirtyTracker,
+    undo: Option<&mut UndoStack>,
+    levels: u32,
+) -> EditResult {
+    if levels == 0 {
+        let fc = topo.as_ref().map_or(geom.tri_count(), |t| t.live_face_count()) as u32;
+        return EditResult {
+            vert_count: geom.vertex_count() as u32,
+            edge_count: topo.as_ref().map_or(0, |t| t.live_edge_count() as u32),
+            face_count: fc,
+            tri_count: geom.tri_count() as u32,
+        };
+    }
+
+    if let Some(u) = undo {
+        u.push(UndoEntry::FullSnapshot {
+            label: "Subdivide",
+            geom: geom.clone(),
+            topo: topo.clone(),
+            attrs: attrs.clone(),
+        });
+    }
+
+    for _ in 0..levels {
+        if let Some(hm) = topo.as_ref() {
+            let vc = geom.vertex_count();
+            let mut new_pos: Vec<[f32; 3]> = (0..vc)
+                .map(|i| [geom.px[i], geom.py[i], geom.pz[i]])
+                .collect();
+            let mut edge_mid: std::collections::HashMap<(u32, u32), u32> =
+                std::collections::HashMap::with_capacity(hm.live_edge_count() * 2);
+            let mut face_offsets: Vec<u32> = Vec::with_capacity(hm.live_face_count() * 4 + 1);
+            let mut face_verts: Vec<u32> = Vec::with_capacity(hm.live_face_count() * 16);
+            face_offsets.push(0);
+
+            let mut verts: Vec<u32> = Vec::with_capacity(8);
+            for f in hm.face_alive.iter_ones() {
+                hm.face_vertices(f, &mut verts);
+                let k = verts.len();
+                if k < 3 {
+                    continue;
+                }
+                let mut cx = 0.0f32;
+                let mut cy = 0.0f32;
+                let mut cz = 0.0f32;
+                for &v in &verts {
+                    let p = new_pos[v as usize];
+                    cx += p[0];
+                    cy += p[1];
+                    cz += p[2];
+                }
+                let inv_k = 1.0 / (k as f32);
+                let fc_idx = new_pos.len() as u32;
+                new_pos.push([cx * inv_k, cy * inv_k, cz * inv_k]);
+
+                let mut mids = Vec::with_capacity(k);
+                for i in 0..k {
+                    let a = verts[i];
+                    let b = verts[(i + 1) % k];
+                    let key = if a < b { (a, b) } else { (b, a) };
+                    let m = *edge_mid.entry(key).or_insert_with(|| {
+                        let pa = new_pos[a as usize];
+                        let pb = new_pos[b as usize];
+                        let id = new_pos.len() as u32;
+                        new_pos.push([
+                            0.5 * (pa[0] + pb[0]),
+                            0.5 * (pa[1] + pb[1]),
+                            0.5 * (pa[2] + pb[2]),
+                        ]);
+                        id
+                    });
+                    mids.push(m);
+                }
+
+                for i in 0..k {
+                    let prev_m = mids[(i + k - 1) % k];
+                    let cur_v = verts[i];
+                    let cur_m = mids[i];
+                    face_verts.push(cur_v);
+                    face_verts.push(cur_m);
+                    face_verts.push(fc_idx);
+                    face_verts.push(prev_m);
+                    face_offsets.push(face_verts.len() as u32);
+                }
+            }
+
+            let nvc = new_pos.len();
+            let mut next_geom = GeometryStore::with_capacity(nvc, face_verts.len() * 2);
+            for p in &new_pos {
+                next_geom.push_vertex(*p);
+            }
+            let next_topo = HalfEdgeMesh::from_polygons(nvc, &face_offsets, &face_verts);
+            next_topo.extract_triangles(&mut next_geom);
+            next_geom.recompute_normals_full();
+            next_geom.recompute_aabb();
+            *geom = next_geom;
+            *topo = Some(next_topo);
+        } else {
+            // Triangle mesh path: exact 1-to-4 midpoint split preserving CCW winding and surface shape.
+            let vc = geom.vertex_count();
+            let tc = geom.tri_count();
+            let mut new_pos: Vec<[f32; 3]> = (0..vc)
+                .map(|i| [geom.px[i], geom.py[i], geom.pz[i]])
+                .collect();
+            let mut edge_mid: std::collections::HashMap<(u32, u32), u32> =
+                std::collections::HashMap::with_capacity(tc * 2);
+            let mut new_tris: Vec<u32> = Vec::with_capacity(tc * 12);
+            let mut new_t2f: Vec<u32> = Vec::with_capacity(tc * 4);
+
+            for t in 0..tc {
+                let a = geom.tri_indices[t * 3];
+                let b = geom.tri_indices[t * 3 + 1];
+                let c = geom.tri_indices[t * 3 + 2];
+                let mut get_mid = |u: u32, v: u32| -> u32 {
+                    let key = if u < v { (u, v) } else { (v, u) };
+                    *edge_mid.entry(key).or_insert_with(|| {
+                        let pu = new_pos[u as usize];
+                        let pv = new_pos[v as usize];
+                        let id = new_pos.len() as u32;
+                        new_pos.push([
+                            0.5 * (pu[0] + pv[0]),
+                            0.5 * (pu[1] + pv[1]),
+                            0.5 * (pu[2] + pv[2]),
+                        ]);
+                        id
+                    })
+                };
+                let m0 = get_mid(a, b);
+                let m1 = get_mid(b, c);
+                let m2 = get_mid(c, a);
+                new_tris.extend_from_slice(&[a, m0, m2, m0, b, m1, m2, m1, c, m0, m1, m2]);
+                let base_f = (new_t2f.len()) as u32;
+                new_t2f.extend_from_slice(&[base_f, base_f + 1, base_f + 2, base_f + 3]);
+            }
+
+            let nvc = new_pos.len();
+            let mut next_geom = GeometryStore::with_capacity(nvc, new_tris.len());
+            for p in &new_pos {
+                next_geom.push_vertex(*p);
+            }
+            next_geom.tri_indices = new_tris;
+            next_geom.tri_to_face = new_t2f;
+            next_geom.recompute_normals_full();
+            next_geom.recompute_aabb();
+            *geom = next_geom;
+        }
+    }
+
+    let vc = geom.vertex_count();
+    let tc = geom.tri_count();
+    let (ec, fc, cc) = topo.as_ref().map_or((0, tc, tc * 3), |t| {
+        (t.total_edge_slots(), t.total_face_slots(), t.total_corner_slots())
+    });
+    attrs.resize_domains(vc, ec, fc, cc);
+    pbvh.invalidate();
+    dirty.mark_all_dirty(vc as u32);
+
+    EditResult {
+        vert_count: vc as u32,
+        edge_count: topo.as_ref().map_or(0, |t| t.live_edge_count() as u32),
+        face_count: topo.as_ref().map_or(tc as u32, |t| t.live_face_count() as u32),
+        tri_count: tc as u32,
+    }
+}

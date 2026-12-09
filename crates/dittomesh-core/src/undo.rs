@@ -196,9 +196,13 @@ fn apply_and_invert(
         UndoEntry::SculptPositions { label, mut leaves } => {
             let mut ranges = Vec::with_capacity(leaves.len());
             let mut dirty_tris = Vec::new();
+            let vc = geom.vertex_count();
             for leaf in &mut leaves {
                 let s = leaf.start as usize;
                 let e = s + leaf.count as usize;
+                if e > vc || leaf.px.len() < (e - s) || leaf.py.len() < (e - s) || leaf.pz.len() < (e - s) {
+                    continue;
+                }
                 // Swap current positions with saved delta in-place -> zero extra allocation!
                 for k in 0..(e - s) {
                     std::mem::swap(&mut geom.px[s + k], &mut leaf.px[k]);
@@ -239,6 +243,9 @@ fn apply_and_invert(
             for leaf in &mut leaves {
                 let s = leaf.start as usize;
                 let cnt = leaf.count as usize;
+                if s + cnt > mask.len() || leaf.values.len() < cnt {
+                    continue;
+                }
                 for k in 0..cnt {
                     std::mem::swap(&mut mask[s + k], &mut leaf.values[k]);
                 }

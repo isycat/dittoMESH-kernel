@@ -736,74 +736,126 @@ pub fn dyntopo_refine_in_sphere(
     radius: f32,
     detail_size: f32,
 ) -> u32 {
-    if geom.tri_indices.is_empty() || detail_size <= 1e-5 || radius <= 1e-5 {
+    if geom.tri_indices.is_empty()
+        || !detail_size.is_finite()
+        || !radius.is_finite()
+        || !center.iter().all(|v| v.is_finite())
+        || detail_size <= 1e-5
+        || radius <= 1e-5
+    {
         return 0;
     }
     let r2 = radius * radius;
     let max_edge_sq = (detail_size * 1.4) * (detail_size * 1.4);
     let min_edge_sq = (detail_size * 0.45) * (detail_size * 0.45);
 
-    // 1. Subdivide long edges touching the brush sphere (longest-edge midpoint split, conformal with neighbors!).
-    let mut split_edges: HashMap<(u32, u32), u32> = HashMap::new();
-    let tc = geom.tri_count();
-    let mut candidate_tris: Vec<usize> = Vec::new();
-
-    if pbvh.valid {
-        let mut hit_leaves = Vec::new();
-        pbvh.query_sphere(center, radius, &mut hit_leaves);
-        let mut seen = HashSet::new();
-        for li in hit_leaves {
-            for &tid in pbvh.leaf_tris_slice(li as usize) {
-                if seen.insert(tid) {
-                    candidate_tris.push(tid as usize);
-                }
-            }
-        }
-    } else {
-        candidate_tris.extend(0..tc);
-    }
-
     let edge_key = |a: u32, b: u32| if a < b { (a, b) } else { (b, a) };
+    let vpos = |g: &GeometryStore, v: u32| [g.px[v as usize], g.py[v as usize], g.pz[v as usize]];
     let dist_sq = |g: &GeometryStore, a: u32, b: u32| {
         let dx = g.px[a as usize] - g.px[b as usize];
         let dy = g.py[a as usize] - g.py[b as usize];
         let dz = g.pz[a as usize] - g.pz[b as usize];
         dx * dx + dy * dy + dz * dz
     };
-    let in_sphere = |g: &GeometryStore, v: u32| {
-        let dx = g.px[v as usize] - center[0];
-        let dy = g.py[v as usize] - center[1];
-        let dz = g.pz[v as usize] - center[2];
-        dx * dx + dy * dy + dz * dz <= r2
+    let tri_hits_sphere = |g: &GeometryStore, a: u32, b: u32, c: u32| -> bool {
+        point_triangle_dist_sq(center, vpos(g, a), vpos(g, b), vpos(g, c)) <= r2
+    };
+    let tri_normal_raw = |p0: [f32; 3], p1: [f32; 3], p2: [f32; 3]| -> [f32; 3] {
+        let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+        let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+        [
+            e1[1] * e2[2] - e1[2] * e2[1],
+            e1[2] * e2[0] - e1[0] * e2[2],
+            e1[0] * e2[1] - e1[1] * e2[0],
+        ]
+    };
+    let tri_quality = |p0: [f32; 3], p1: [f32; 3], p2: [f32; 3]| -> f32 {
+        let n = tri_normal_raw(p0, p1, p2);
+        let area2 = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+        let l01 = {
+            let d = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+            d[0] * d[0] + d[1] * d[1] + d[2] * d[2]
+        };
+        let l12 = {
+            let d = [p2[0] - p1[0], p2[1] - p1[1], p2[2] - p1[2]];
+            d[0] * d[0] + d[1] * d[1] + d[2] * d[2]
+        };
+        let l20 = {
+            let d = [p0[0] - p2[0], p0[1] - p2[1], p0[2] - p2[2]];
+            d[0] * d[0] + d[1] * d[1] + d[2] * d[2]
+        };
+        let denom = (l01 + l12 + l20).max(1e-20);
+        area2 / denom
     };
 
-    for &t in &candidate_tris {
-        let base = t * 3;
-        let tri = [geom.tri_indices[base], geom.tri_indices[base + 1], geom.tri_indices[base + 2]];
-        if !(in_sphere(geom, tri[0]) || in_sphere(geom, tri[1]) || in_sphere(geom, tri[2])) {
-            continue;
-        }
-        for e in 0..3 {
-            let a = tri[e];
-            let b = tri[(e + 1) % 3];
-            if dist_sq(geom, a, b) > max_edge_sq {
-                let k = edge_key(a, b);
-                split_edges.entry(k).or_insert_with(|| {
-                    let mid = [
-                        0.5 * (geom.px[a as usize] + geom.px[b as usize]),
-                        0.5 * (geom.py[a as usize] + geom.py[b as usize]),
-                        0.5 * (geom.pz[a as usize] + geom.pz[b as usize]),
-                    ];
-                    geom.push_vertex(mid)
-                });
+    // 1. Subdivide long edges on ANY triangle intersecting the brush sphere (up to 2 passes for coarse primitives).
+    //    All 8 split bitmasks preserve exact CCW orientation and emit zero T-junctions.
+    let mut ops_done = 0u32;
+    let max_split_passes = if geom.tri_count() < 256 { 2 } else { 1 };
+    for _pass in 0..max_split_passes {
+        let tc = geom.tri_count();
+        let mut split_edges: HashMap<(u32, u32), u32> = HashMap::new();
+
+        if pbvh.valid && tc >= 512 {
+            let mut hit_leaves = Vec::new();
+            pbvh.query_sphere(center, radius * 1.5, &mut hit_leaves);
+            let mut seen = HashSet::new();
+            for li in hit_leaves {
+                for &tid in pbvh.leaf_tris_slice(li as usize) {
+                    if !seen.insert(tid) {
+                        continue;
+                    }
+                    let base = tid as usize * 3;
+                    let a = geom.tri_indices[base];
+                    let b = geom.tri_indices[base + 1];
+                    let c = geom.tri_indices[base + 2];
+                    if !tri_hits_sphere(geom, a, b, c) {
+                        continue;
+                    }
+                    for (u, v) in [(a, b), (b, c), (c, a)] {
+                        if dist_sq(geom, u, v) > max_edge_sq {
+                            split_edges.entry(edge_key(u, v)).or_insert_with(|| {
+                                let mid = [
+                                    0.5 * (geom.px[u as usize] + geom.px[v as usize]),
+                                    0.5 * (geom.py[u as usize] + geom.py[v as usize]),
+                                    0.5 * (geom.pz[u as usize] + geom.pz[v as usize]),
+                                ];
+                                geom.push_vertex(mid)
+                            });
+                        }
+                    }
+                }
+            }
+        } else {
+            for t in 0..tc {
+                let base = t * 3;
+                let a = geom.tri_indices[base];
+                let b = geom.tri_indices[base + 1];
+                let c = geom.tri_indices[base + 2];
+                if !tri_hits_sphere(geom, a, b, c) {
+                    continue;
+                }
+                for (u, v) in [(a, b), (b, c), (c, a)] {
+                    if dist_sq(geom, u, v) > max_edge_sq {
+                        split_edges.entry(edge_key(u, v)).or_insert_with(|| {
+                            let mid = [
+                                0.5 * (geom.px[u as usize] + geom.px[v as usize]),
+                                0.5 * (geom.py[u as usize] + geom.py[v as usize]),
+                                0.5 * (geom.pz[u as usize] + geom.pz[v as usize]),
+                            ];
+                            geom.push_vertex(mid)
+                        });
+                    }
+                }
             }
         }
-    }
 
-    let mut ops_done = split_edges.len() as u32;
+        if split_edges.is_empty() {
+            break;
+        }
+        ops_done += split_edges.len() as u32;
 
-    if !split_edges.is_empty() {
-        // Conformally split EVERY triangle sharing any split edge (1-to-2, 1-to-3, or 1-to-4 -> zero T-junctions!).
+        // Conformally split EVERY triangle sharing any split edge (verified CCW for all 8 masks!).
         let mut new_tris: Vec<u32> = Vec::with_capacity(geom.tri_indices.len() + split_edges.len() * 12);
         for t in 0..tc {
             let base = t * 3;
@@ -815,43 +867,239 @@ pub fn dyntopo_refine_in_sphere(
             let mca = split_edges.get(&edge_key(c, a)).copied();
             match (mab, mbc, mca) {
                 (None, None, None) => new_tris.extend_from_slice(&[a, b, c]),
-                (Some(m), None, None) => new_tris.extend_from_slice(&[a, m, c, m, b, c]),
-                (None, Some(m), None) => new_tris.extend_from_slice(&[a, b, m, a, m, c]),
-                (None, None, Some(m)) => new_tris.extend_from_slice(&[a, b, m, m, b, c]),
-                (Some(m0), Some(m1), None) => new_tris.extend_from_slice(&[a, m0, c, m0, b, m1, m0, m1, c]),
-                (Some(m0), None, Some(m2)) => new_tris.extend_from_slice(&[a, m0, m2, m0, b, c, m0, c, m2]),
-                (None, Some(m1), Some(m2)) => new_tris.extend_from_slice(&[a, b, m2, m2, b, m1, m2, m1, c]),
+                // 1 edge split: both child triangles strictly preserve a->b->c CCW winding.
+                (Some(m0), None, None) => new_tris.extend_from_slice(&[a, m0, c, m0, b, c]),
+                (None, Some(m1), None) => new_tris.extend_from_slice(&[a, b, m1, a, m1, c]),
+                (None, None, Some(m2)) => new_tris.extend_from_slice(&[a, b, m2, b, c, m2]),
+                // 2 edges split: pick shorter diagonal of the quad while preserving strict CCW winding.
+                (Some(m0), Some(m1), None) => {
+                    new_tris.extend_from_slice(&[m0, b, m1]);
+                    if dist_sq(geom, a, m1) <= dist_sq(geom, m0, c) {
+                        new_tris.extend_from_slice(&[a, m0, m1, a, m1, c]);
+                    } else {
+                        new_tris.extend_from_slice(&[a, m0, c, m0, m1, c]);
+                    }
+                }
+                (Some(m0), None, Some(m2)) => {
+                    new_tris.extend_from_slice(&[a, m0, m2]);
+                    if dist_sq(geom, m0, c) <= dist_sq(geom, b, m2) {
+                        new_tris.extend_from_slice(&[m0, b, c, m0, c, m2]);
+                    } else {
+                        new_tris.extend_from_slice(&[m0, b, m2, b, c, m2]);
+                    }
+                }
+                (None, Some(m1), Some(m2)) => {
+                    new_tris.extend_from_slice(&[m2, m1, c]);
+                    if dist_sq(geom, a, m1) <= dist_sq(geom, b, m2) {
+                        new_tris.extend_from_slice(&[a, b, m1, a, m1, m2]);
+                    } else {
+                        new_tris.extend_from_slice(&[a, b, m2, b, m1, m2]);
+                    }
+                }
+                // 3 edges split: 4 congruent CCW sub-triangles.
                 (Some(m0), Some(m1), Some(m2)) => {
                     new_tris.extend_from_slice(&[a, m0, m2, m0, b, m1, m2, m1, c, m0, m1, m2]);
                 }
             }
         }
         geom.tri_indices = new_tris;
+        pbvh.invalidate();
     }
 
-    // 2. Collapse overly short edges inside sphere (independent matching so no vertex collapses twice per pass).
-    let mut collapse_map: HashMap<u32, u32> = HashMap::new();
-    let mut locked: HashSet<u32> = HashSet::new();
-    let cur_tc = geom.tri_count();
-    for t in 0..cur_tc {
-        let base = t * 3;
-        let tri = [geom.tri_indices[base], geom.tri_indices[base + 1], geom.tri_indices[base + 2]];
-        if !(in_sphere(geom, tri[0]) || in_sphere(geom, tri[1]) || in_sphere(geom, tri[2])) {
-            continue;
+    // 2. Manifold Delaunay / Quality Edge-Flip pass inside the brush sphere (eliminates sliver triangles!).
+    {
+        let cur_tc = geom.tri_count();
+        let mut edge_tris: HashMap<(u32, u32), Vec<(usize, u32, bool)>> = HashMap::new();
+        for t in 0..cur_tc {
+            let base = t * 3;
+            let a = geom.tri_indices[base];
+            let b = geom.tri_indices[base + 1];
+            let c = geom.tri_indices[base + 2];
+            for (u, v, opp) in [(a, b, c), (b, c, a), (c, a, b)] {
+                let k = edge_key(u, v);
+                edge_tris.entry(k).or_default().push((t, opp, u < v));
+            }
         }
-        for e in 0..3 {
-            let a = tri[e];
-            let b = tri[(e + 1) % 3];
-            if !locked.contains(&a) && !locked.contains(&b) && dist_sq(geom, a, b) < min_edge_sq {
+        let mut flipped_tri = vec![false; cur_tc];
+        let mut new_edges: HashSet<(u32, u32)> = HashSet::new();
+        for (&(u, v), inc) in &edge_tris {
+            if inc.len() != 2 {
+                continue;
+            }
+            let (t0, c, fwd0) = inc[0];
+            let (t1, d, fwd1) = inc[1];
+            if t0 == t1 || c == d || fwd0 == fwd1 || flipped_tri[t0] || flipped_tri[t1] {
+                continue;
+            }
+            // Orient so t0 = (a, b, c) and t1 = (b, a, d).
+            let (a, b) = if fwd0 { (u, v) } else { (v, u) };
+            if !(tri_hits_sphere(geom, a, b, c) || tri_hits_sphere(geom, b, a, d)) {
+                continue;
+            }
+            let cd_key = edge_key(c, d);
+            if edge_tris.contains_key(&cd_key) || new_edges.contains(&cd_key) {
+                continue;
+            }
+            let (pa, pb, pc, pd) = (vpos(geom, a), vpos(geom, b), vpos(geom, c), vpos(geom, d));
+            let n0 = tri_normal_raw(pa, pb, pc);
+            let n1 = tri_normal_raw(pb, pa, pd);
+            let l0 = (n0[0] * n0[0] + n0[1] * n0[1] + n0[2] * n0[2]).sqrt();
+            let l1 = (n1[0] * n1[0] + n1[1] * n1[1] + n1[2] * n1[2]).sqrt();
+            if l0 < 1e-12 || l1 < 1e-12 {
+                continue;
+            }
+            let u0 = [n0[0] / l0, n0[1] / l0, n0[2] / l0];
+            let u1 = [n1[0] / l1, n1[1] / l1, n1[2] / l1];
+            // Preserve hard/sharp feature edges (do not flip across >35° creases!).
+            if dot3(u0, u1) < 0.82 {
+                continue;
+            }
+            let old_q = tri_quality(pa, pb, pc).min(tri_quality(pb, pa, pd));
+            let new_q = tri_quality(pa, pd, pc).min(tri_quality(pd, pb, pc));
+            if new_q <= old_q * 1.15 {
+                continue;
+            }
+            // Verify both flipped triangles preserve outward CCW orientation.
+            let nn0 = tri_normal_raw(pa, pd, pc);
+            let nn1 = tri_normal_raw(pd, pb, pc);
+            let nl0 = (nn0[0] * nn0[0] + nn0[1] * nn0[1] + nn0[2] * nn0[2]).sqrt();
+            let nl1 = (nn1[0] * nn1[0] + nn1[1] * nn1[1] + nn1[2] * nn1[2]).sqrt();
+            if nl0 < 1e-12 || nl1 < 1e-12 {
+                continue;
+            }
+            let avg_n = [u0[0] + u1[0], u0[1] + u1[1], u0[2] + u1[2]];
+            let al = (avg_n[0] * avg_n[0] + avg_n[1] * avg_n[1] + avg_n[2] * avg_n[2]).sqrt().max(1e-12);
+            let an = [avg_n[0] / al, avg_n[1] / al, avg_n[2] / al];
+            if dot3([nn0[0] / nl0, nn0[1] / nl0, nn0[2] / nl0], an) < 0.7
+                || dot3([nn1[0] / nl1, nn1[1] / nl1, nn1[2] / nl1], an) < 0.7
+            {
+                continue;
+            }
+            geom.tri_indices[t0 * 3] = a;
+            geom.tri_indices[t0 * 3 + 1] = d;
+            geom.tri_indices[t0 * 3 + 2] = c;
+            geom.tri_indices[t1 * 3] = d;
+            geom.tri_indices[t1 * 3 + 1] = b;
+            geom.tri_indices[t1 * 3 + 2] = c;
+            flipped_tri[t0] = true;
+            flipped_tri[t1] = true;
+            new_edges.insert(cd_key);
+            ops_done += 1;
+        }
+    }
+
+    // 3. Strictly Manifold, Link-Condition & Normal-Flip-Guarded Edge Collapse inside sphere.
+    let mut collapse_map: HashMap<u32, u32> = HashMap::new();
+    {
+        let cur_tc = geom.tri_count();
+        let vc = geom.vertex_count();
+        let mut edge_use: HashMap<(u32, u32), u32> = HashMap::with_capacity(cur_tc * 2);
+        let mut neighbors: Vec<Vec<u32>> = vec![Vec::new(); vc];
+        let mut vert_tris: Vec<Vec<usize>> = vec![Vec::new(); vc];
+        for t in 0..cur_tc {
+            let base = t * 3;
+            let tri = [geom.tri_indices[base], geom.tri_indices[base + 1], geom.tri_indices[base + 2]];
+            for i in 0..3 {
+                let u = tri[i];
+                let v = tri[(i + 1) % 3];
+                *edge_use.entry(edge_key(u, v)).or_insert(0) += 1;
+                if !neighbors[u as usize].contains(&v) {
+                    neighbors[u as usize].push(v);
+                }
+                if !neighbors[v as usize].contains(&u) {
+                    neighbors[v as usize].push(u);
+                }
+                vert_tris[u as usize].push(t);
+            }
+        }
+        let mut boundary_vert = vec![false; vc];
+        for (&(u, v), &cnt) in &edge_use {
+            if cnt != 2 {
+                boundary_vert[u as usize] = true;
+                boundary_vert[v as usize] = true;
+            }
+        }
+
+        let mut locked = vec![false; vc];
+        for t in 0..cur_tc {
+            let base = t * 3;
+            let tri = [geom.tri_indices[base], geom.tri_indices[base + 1], geom.tri_indices[base + 2]];
+            if !tri_hits_sphere(geom, tri[0], tri[1], tri[2]) {
+                continue;
+            }
+            for e in 0..3 {
+                let a = tri[e];
+                let b = tri[(e + 1) % 3];
+                if locked[a as usize]
+                    || locked[b as usize]
+                    || boundary_vert[a as usize]
+                    || boundary_vert[b as usize]
+                    || dist_sq(geom, a, b) >= min_edge_sq
+                {
+                    continue;
+                }
+                if edge_use.get(&edge_key(a, b)).copied().unwrap_or(0) != 2 {
+                    continue;
+                }
+                // Exact Link Condition: |N(a) ∩ N(b)| MUST equal 2 for a closed manifold interior edge!
+                let common = neighbors[a as usize]
+                    .iter()
+                    .filter(|nb| neighbors[b as usize].contains(nb))
+                    .count();
+                if common != 2 {
+                    continue;
+                }
+                // Lock 1-ring of a and b too so simultaneous collapses cannot violate Link Condition!
+                if neighbors[a as usize].iter().any(|&nb| locked[nb as usize])
+                    || neighbors[b as usize].iter().any(|&nb| locked[nb as usize])
+                {
+                    continue;
+                }
                 let mid = [
                     0.5 * (geom.px[a as usize] + geom.px[b as usize]),
                     0.5 * (geom.py[a as usize] + geom.py[b as usize]),
                     0.5 * (geom.pz[a as usize] + geom.pz[b as usize]),
                 ];
+                // Normal-flip & degenerate-area guard on EVERY surviving incident triangle!
+                let mut safe = true;
+                for &ti in vert_tris[a as usize].iter().chain(vert_tris[b as usize].iter()) {
+                    let tb = ti * 3;
+                    let t0 = geom.tri_indices[tb];
+                    let t1 = geom.tri_indices[tb + 1];
+                    let t2 = geom.tri_indices[tb + 2];
+                    let has_a = t0 == a || t1 == a || t2 == a;
+                    let has_b = t0 == b || t1 == b || t2 == b;
+                    if has_a && has_b {
+                        continue; // This triangle collapses away.
+                    }
+                    let op0 = vpos(geom, t0);
+                    let op1 = vpos(geom, t1);
+                    let op2 = vpos(geom, t2);
+                    let on = tri_normal_raw(op0, op1, op2);
+                    let ol = (on[0] * on[0] + on[1] * on[1] + on[2] * on[2]).sqrt();
+                    let np0 = if t0 == a || t0 == b { mid } else { op0 };
+                    let np1 = if t1 == a || t1 == b { mid } else { op1 };
+                    let np2 = if t2 == a || t2 == b { mid } else { op2 };
+                    let nn = tri_normal_raw(np0, np1, np2);
+                    let nl = (nn[0] * nn[0] + nn[1] * nn[1] + nn[2] * nn[2]).sqrt();
+                    if nl < 1e-12 || (ol > 1e-12 && dot3(on, nn) / (ol * nl) < 0.5) {
+                        safe = false;
+                        break;
+                    }
+                }
+                if !safe {
+                    continue;
+                }
                 geom.set_vertex_pos(a, mid);
                 collapse_map.insert(b, a);
-                locked.insert(a);
-                locked.insert(b);
+                locked[a as usize] = true;
+                locked[b as usize] = true;
+                for &nb in &neighbors[a as usize] {
+                    locked[nb as usize] = true;
+                }
+                for &nb in &neighbors[b as usize] {
+                    locked[nb as usize] = true;
+                }
                 ops_done += 1;
             }
         }
@@ -866,6 +1114,40 @@ pub fn dyntopo_refine_in_sphere(
             if a != b && b != c && c != a {
                 filtered.extend_from_slice(&[a, b, c]);
             }
+        }
+        // Compact away unreferenced collapsed vertices so geom has zero orphan dead vertices.
+        let old_vc = geom.vertex_count();
+        let mut used = vec![false; old_vc];
+        for &vi in &filtered {
+            used[vi as usize] = true;
+        }
+        let mut remap = vec![u32::MAX; old_vc];
+        let mut new_to_old = Vec::with_capacity(old_vc);
+        for old_i in 0..old_vc {
+            if used[old_i] {
+                remap[old_i] = new_to_old.len() as u32;
+                new_to_old.push(old_i as u32);
+            }
+        }
+        if new_to_old.len() < old_vc {
+            let mut npx = Vec::with_capacity(new_to_old.len());
+            let mut npy = Vec::with_capacity(new_to_old.len());
+            let mut npz = Vec::with_capacity(new_to_old.len());
+            for &oi in &new_to_old {
+                npx.push(geom.px[oi as usize]);
+                npy.push(geom.py[oi as usize]);
+                npz.push(geom.pz[oi as usize]);
+            }
+            geom.px = npx;
+            geom.py = npy;
+            geom.pz = npz;
+            geom.nx.resize(new_to_old.len(), 0.0);
+            geom.ny.resize(new_to_old.len(), 1.0);
+            geom.nz.resize(new_to_old.len(), 0.0);
+            for vi in &mut filtered {
+                *vi = remap[*vi as usize];
+            }
+            attrs.permute_vertices(&new_to_old);
         }
         geom.tri_indices = filtered;
     }

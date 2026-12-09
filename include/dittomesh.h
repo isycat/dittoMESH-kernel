@@ -290,6 +290,7 @@ int32_t dm_edit_clear_selection(DmScene* scene, DmMeshId mesh_id, uint32_t domai
 int32_t dm_edit_select_all(DmScene* scene, DmMeshId mesh_id, uint32_t domain);
 int32_t dm_edit_set_selected(DmScene* scene, DmMeshId mesh_id, uint32_t domain, uint32_t index, uint32_t selected);
 DmEditResult dm_edit_subdivide_catmull_clark(DmScene* scene, DmMeshId mesh_id, uint32_t levels);
+DmEditResult dm_edit_subdivide_simple(DmScene* scene, DmMeshId mesh_id, uint32_t levels);
 DmEditResult dm_edit_extrude_selected_faces(DmScene* scene, DmMeshId mesh_id, float ox, float oy, float oz, float dist_along_normal);
 DmEditResult dm_edit_inset_selected_faces(DmScene* scene, DmMeshId mesh_id, float thickness, float depth);
 DmEditResult dm_edit_bevel_selected_edges(DmScene* scene, DmMeshId mesh_id, float width);

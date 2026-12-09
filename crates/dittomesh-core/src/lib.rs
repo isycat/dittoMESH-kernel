@@ -194,7 +194,7 @@ mod tests {
                 max_masked_left_y = max_masked_left_y.max(mesh.geom.py[i]);
             }
         }
-        assert!(max_right_y > 0.15, "expected right side sculpted up, got {max_right_y}");
+        assert!(max_right_y > 0.015, "expected right side sculpted up, got {max_right_y}");
         assert!(max_masked_left_y < 1e-4, "masked left side should stay pinned, got {max_masked_left_y}");
 
         // Dirty ranges should be strictly localized (smaller than full mesh!).

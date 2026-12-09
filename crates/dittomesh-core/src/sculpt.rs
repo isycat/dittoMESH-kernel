@@ -131,6 +131,8 @@ pub struct SculptStroke {
     grab_leaves: Vec<Vec<u32>>,
     /// Reusable scratch buffer for sphere AABB queries (zero per-dab heap alloc).
     query_scratch: Vec<u32>,
+    /// True once Dyntopo modified topology during this stroke (pre-stroke FullSnapshot is already on UndoStack).
+    pub dyntopo_snapshot_pushed: bool,
 }
 
 /// Summary returned from a sculpt dab.
@@ -150,6 +152,15 @@ impl SculptStroke {
         self.saved_pos_leaves.clear();
         self.saved_mask_leaves.clear();
         self.grab_leaves.clear();
+        self.dyntopo_snapshot_pushed = false;
+    }
+
+    /// Clears per-leaf stroke snapshots when topology changes mid-stroke (e.g. Dyntopo refine)
+    /// so stale vertex indices can never be applied during undo or subsequent Grab/Elastic dabs.
+    pub fn on_topology_changed(&mut self) {
+        self.saved_pos_leaves.clear();
+        self.saved_mask_leaves.clear();
+        self.grab_leaves.clear();
     }
 
     /// Commits the stroke's O(touched) delta to the undo stack and resets stroke buffers.
@@ -158,22 +169,28 @@ impl SculptStroke {
             return;
         }
         self.active = false;
-        if !self.saved_pos_leaves.is_empty() {
-            let leaves: Vec<LeafPosDelta> = self.saved_pos_leaves.drain().map(|(_, v)| v).collect();
-            undo.push(UndoEntry::SculptPositions {
-                label: "Sculpt Stroke",
-                leaves,
-            });
-        } else if !self.saved_mask_leaves.is_empty() {
-            let leaves: Vec<LeafScalarDelta> =
-                self.saved_mask_leaves.drain().map(|(_, v)| v).collect();
-            undo.push(UndoEntry::SculptMask {
-                label: "Sculpt Mask",
-                leaves,
-            });
+        if !self.dyntopo_snapshot_pushed {
+            if !self.saved_pos_leaves.is_empty() {
+                let leaves: Vec<LeafPosDelta> = self.saved_pos_leaves.drain().map(|(_, v)| v).collect();
+                undo.push(UndoEntry::SculptPositions {
+                    label: "Sculpt Stroke",
+                    leaves,
+                });
+            } else if !self.saved_mask_leaves.is_empty() {
+                let leaves: Vec<LeafScalarDelta> =
+                    self.saved_mask_leaves.drain().map(|(_, v)| v).collect();
+                undo.push(UndoEntry::SculptMask {
+                    label: "Sculpt Mask",
+                    leaves,
+                });
+            }
+        } else {
+            self.saved_pos_leaves.clear();
+            self.saved_mask_leaves.clear();
         }
         self.grab_leaves.clear();
         self.kind = None;
+        self.dyntopo_snapshot_pushed = false;
     }
 
     /// Applies one sculpt dab at `center` (with optional symmetry passes) using Zig 8-wide SIMD
@@ -459,6 +476,8 @@ impl SculptStroke {
             } else {
                 params.strength
             };
+            // Radius-proportional displacement for surface-sculpting brushes (matches Clay's scale).
+            let disp_strength = signed_strength * params.radius * 0.22;
 
             let results = dispatch_leaves_parallel(
                 geom,
@@ -474,6 +493,7 @@ impl SculptStroke {
                 area_norm,
                 params,
                 signed_strength,
+                disp_strength,
             );
 
             for (idx, res) in results.into_iter().enumerate() {
@@ -532,11 +552,27 @@ impl SculptStroke {
         let step = (params.radius * spacing_ratio.max(0.05)).max(1e-4);
         let steps = ((dist / step).ceil() as usize).clamp(1, 64);
 
+        // Normalize displacement per dab by spacing so dragging smoothly builds clay without exploding.
+        let mut step_params = params;
+        let spacing_scale = (spacing_ratio.clamp(0.05, 1.0) / 0.25).clamp(0.25, 1.0);
+        if matches!(
+            params.kind,
+            BrushKind::Draw
+                | BrushKind::DrawSharp
+                | BrushKind::Inflate
+                | BrushKind::Blob
+                | BrushKind::Crease
+                | BrushKind::Clay
+                | BrushKind::ClayStrips
+        ) {
+            step_params.strength *= spacing_scale;
+        }
+
         let mut agg = DabResult::default();
         for s in 1..=steps {
             let t = s as f32 / steps as f32;
             let p = [from[0] + dx * t, from[1] + dy * t, from[2] + dz * t];
-            let r = self.apply_dab(geom, attrs, pbvh, dirty, p, normal_hint, params);
+            let r = self.apply_dab(geom, attrs, pbvh, dirty, p, normal_hint, step_params);
             agg.touched_leaves += r.touched_leaves;
             agg.modified_vertices += r.modified_vertices;
         }
@@ -687,6 +723,7 @@ fn dispatch_leaves_parallel(
     area_norm: [f32; 3],
     params: BrushParams,
     signed_strength: f32,
+    disp_strength: f32,
 ) -> Vec<ZigAabbResult> {
     let r2 = params.radius * params.radius;
     let mask_ptr_addr = attrs
@@ -831,7 +868,7 @@ fn dispatch_leaves_parallel(
                             px, py, pz, mask, cnt,
                             center[0], center[1], center[2],
                             area_norm[0], area_norm[1], area_norm[2],
-                            r2, signed_strength, params.falloff as u32,
+                            r2, disp_strength, params.falloff as u32,
                         )
                     }
                 }
@@ -884,7 +921,7 @@ fn dispatch_leaves_parallel(
                     center[1],
                     center[2],
                     r2,
-                    signed_strength,
+                    disp_strength,
                     params.falloff as u32,
                 ),
                 BrushKind::Clay | BrushKind::ClayStrips => {
@@ -994,8 +1031,8 @@ fn dispatch_leaves_parallel(
                     area_norm[1],
                     area_norm[2],
                     r2,
-                    params.secondary * params.strength.abs(),
-                    -signed_strength,
+                    params.secondary * params.strength.abs().min(1.0) * 0.35,
+                    -disp_strength,
                     params.falloff as u32,
                 ),
                 BrushKind::DrawSharp => dm_zig_sculpt_pinch_crease(
@@ -1003,15 +1040,15 @@ fn dispatch_leaves_parallel(
                     center[0], center[1], center[2],
                     area_norm[0], area_norm[1], area_norm[2],
                     r2,
-                    0.35 * params.strength.abs(),
-                    -signed_strength,
+                    0.25 * params.strength.abs().min(1.0),
+                    -disp_strength,
                     FalloffCurve::Sharp as u32,
                 ),
                 BrushKind::Blob => dm_zig_sculpt_draw(
                     px, py, pz, mask, cnt,
                     center[0], center[1], center[2],
                     area_norm[0], area_norm[1], area_norm[2],
-                    r2, signed_strength, FalloffCurve::Sphere as u32,
+                    r2, disp_strength, FalloffCurve::Sphere as u32,
                 ),
                 BrushKind::Layer => {
                     // Height-capped clay layer from stroke-start `orig`!
@@ -1021,9 +1058,9 @@ fn dispatch_leaves_parallel(
                         orig.px.as_ptr(), orig.py.as_ptr(), orig.pz.as_ptr(),
                         mask, cnt,
                         center[0], center[1], center[2],
-                        area_norm[0] * signed_strength,
-                        area_norm[1] * signed_strength,
-                        area_norm[2] * signed_strength,
+                        area_norm[0] * disp_strength,
+                        area_norm[1] * disp_strength,
+                        area_norm[2] * disp_strength,
                         r2, 1.0, params.falloff as u32,
                     )
                 }

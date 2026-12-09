@@ -126,6 +126,7 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
         'V' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100],
         'W' => [0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b11011, 0b10001],
         'Y' => [0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100],
+        'Z' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b11111],
         '0' => [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110],
         'X' => [0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001],
         '1' => [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
@@ -660,6 +661,7 @@ fn blit_tex_tile(dst: &mut [u8], full_w: u32, src: &Tex2D, ox: u32, oy: u32, tw:
 fn main() {
     let mut out_dir = PathBuf::from("demo-out");
     let mut witchy_dir: Option<PathBuf> = None;
+    let mut sculpt_proof = false;
     let args: Vec<String> = std::env::args().collect();
     let mut i = 1;
     while i < args.len() {
@@ -669,9 +671,16 @@ fn main() {
         } else if args[i] == "--witchy" && i + 1 < args.len() {
             witchy_dir = Some(PathBuf::from(&args[i + 1]));
             i += 2;
+        } else if args[i] == "--sculpt-proof" {
+            sculpt_proof = true;
+            i += 1;
         } else {
             i += 1;
         }
+    }
+    if sculpt_proof {
+        run_sculpt_proof(&out_dir);
+        return;
     }
     if let Some(wroot) = witchy_dir {
         run_witchy_creatures_showcase(&wroot, &out_dir);
@@ -1437,4 +1446,204 @@ fn run_witchy_creatures_showcase(creatures_root: &std::path::Path, out_dir: &std
     fs::write(&out_png, encode_png_rgba8(full_w, full_h, &sheet)).expect("write witchy_creatures_showcase.png");
     println!("\n=== Witchy Creatures Showcase Complete in {:.2} ms ===", t_all.elapsed().as_secs_f64() * 1e3);
     println!("  Contact Sheet: {} ({full_w}x{full_h} RGBA8 PNG)", out_png.display());
+}
+
+fn render_clay_panel(mesh: &mut Mesh, width: u32, height: u32, show_edges: bool) -> Vec<u8> {
+    mesh.ensure_ray_bvh();
+    let cam_pos = [3.15f32, 2.35, 3.35];
+    let cam_target = [0.0f32, 0.0, 0.0];
+    let fwd = normalize3([cam_target[0] - cam_pos[0], cam_target[1] - cam_pos[1], cam_target[2] - cam_pos[2]]);
+    let right = normalize3(cross3(fwd, [0.0, 1.0, 0.0]));
+    let up = cross3(right, fwd);
+    let aspect = width as f32 / height as f32;
+    let half_h = (34.0f32 * 0.5).to_radians().tan();
+    let half_w = half_h * aspect;
+
+    let key_dir = normalize3([0.55, 0.78, 0.50]);
+    let fill_dir = normalize3([-0.72, 0.28, 0.62]);
+    let rim_dir = normalize3([-0.30, 0.50, -0.82]);
+
+    let mut out = vec![0u8; (width * height * 4) as usize];
+    let out_p = out.as_mut_ptr() as usize;
+    let wu = width as usize;
+    let hu = height as usize;
+
+    parallel_for(hu, 8, |y_beg, y_end| unsafe {
+        let dst = out_p as *mut u8;
+        for y in y_beg..y_end {
+            for x in 0..wu {
+                let mut acc = [0.0f32; 3];
+                const SUB: [[f32; 2]; 4] = [[0.25, 0.35], [0.75, 0.15], [0.25, 0.85], [0.75, 0.65]];
+                for s in &SUB {
+                    let u = ((x as f32 + s[0]) / width as f32) * 2.0 - 1.0;
+                    let v = 1.0 - ((y as f32 + s[1]) / height as f32) * 2.0;
+                    let dir = normalize3([
+                        fwd[0] + right[0] * (u * half_w) + up[0] * (v * half_h),
+                        fwd[1] + right[1] * (u * half_w) + up[1] * (v * half_h),
+                        fwd[2] + right[2] * (u * half_w) + up[2] * (v * half_h),
+                    ]);
+                    let col = if let Some(h) = mesh.ray_bvh.raycast(&mesh.geom, cam_pos, dir, 20.0) {
+                        let ti = h.tri_index as usize;
+                        let tb = ti * 3;
+                        let ia = mesh.geom.tri_indices[tb] as usize;
+                        let ib = mesh.geom.tri_indices[tb + 1] as usize;
+                        let ic = mesh.geom.tri_indices[tb + 2] as usize;
+                        let w1 = h.u;
+                        let w2 = h.v;
+                        let w0 = (1.0 - w1 - w2).max(0.0);
+
+                        // Flat-vs-smooth blend: preserve crisp corners on raw/subdivided cube while shading smooth clay.
+                        let p0 = [mesh.geom.px[ia], mesh.geom.py[ia], mesh.geom.pz[ia]];
+                        let p1 = [mesh.geom.px[ib], mesh.geom.py[ib], mesh.geom.pz[ib]];
+                        let p2 = [mesh.geom.px[ic], mesh.geom.py[ic], mesh.geom.pz[ic]];
+                        let fn_ = normalize3(cross3(
+                            [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]],
+                            [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]],
+                        ));
+                        let cn = |vi: usize| -> [f32; 3] {
+                            let vn = [mesh.geom.nx[vi], mesh.geom.ny[vi], mesh.geom.nz[vi]];
+                            if dot3(fn_, vn) < 0.766 { fn_ } else { vn }
+                        };
+                        let na = cn(ia);
+                        let nb = cn(ib);
+                        let nc = cn(ic);
+                        let mut n = normalize3([
+                            na[0] * w0 + nb[0] * w1 + nc[0] * w2,
+                            na[1] * w0 + nb[1] * w1 + nc[1] * w2,
+                            na[2] * w0 + nb[2] * w1 + nc[2] * w2,
+                        ]);
+                        if dot3(n, dir) > 0.0 {
+                            n = [-n[0], -n[1], -n[2]];
+                        }
+                        let view = [-dir[0], -dir[1], -dir[2]];
+                        let ndl_key = dot3(n, key_dir).max(0.0);
+                        let ndl_fill = dot3(n, fill_dir).max(0.0);
+                        let ndl_rim = (1.0 - dot3(n, view).max(0.0)).powf(2.5) * dot3(n, rim_dir).max(0.15);
+                        let h_vec = normalize3([key_dir[0] + view[0], key_dir[1] + view[1], key_dir[2] + view[2]]);
+                        let spec = dot3(n, h_vec).max(0.0).powf(28.0) * 0.22;
+
+                        // Neutral warm studio clay (no purple tint!)
+                        let base = [0.64f32, 0.62, 0.59];
+                        let mut c = [
+                            base[0] * (0.20 + 0.72 * ndl_key + 0.24 * ndl_fill) + 0.18 * ndl_rim + spec,
+                            base[1] * (0.20 + 0.70 * ndl_key + 0.26 * ndl_fill) + 0.20 * ndl_rim + spec,
+                            base[2] * (0.22 + 0.66 * ndl_key + 0.30 * ndl_fill) + 0.24 * ndl_rim + spec,
+                        ];
+                        if show_edges {
+                            let min_b = w0.min(w1).min(w2);
+                            if min_b < 0.018 {
+                                let k = (min_b / 0.018).clamp(0.0, 1.0);
+                                for ch in 0..3 {
+                                    c[ch] = c[ch] * (0.55 + 0.45 * k);
+                                }
+                            }
+                        }
+                        c
+                    } else {
+                        let bg_t = (y as f32 / height as f32).clamp(0.0, 1.0);
+                        [0.095 + 0.025 * (1.0 - bg_t), 0.100 + 0.025 * (1.0 - bg_t), 0.110 + 0.028 * (1.0 - bg_t)]
+                    };
+                    acc[0] += col[0];
+                    acc[1] += col[1];
+                    acc[2] += col[2];
+                }
+                let off = (y * wu + x) * 4;
+                for ch in 0..3 {
+                    let lin = (acc[ch] * 0.25).clamp(0.0, 1.0);
+                    let srgb = (lin / (lin + 0.82) * 1.45).clamp(0.0, 1.0).powf(1.0 / 2.2);
+                    *dst.add(off + ch) = (srgb * 255.0).round() as u8;
+                }
+                *dst.add(off + 3) = 255;
+            }
+        }
+    });
+    out
+}
+
+fn run_sculpt_proof(out_dir: &PathBuf) {
+    fs::create_dir_all(out_dir).expect("create output directory");
+    let pw = 512u32;
+    let ph = 512u32;
+    let full_w = pw * 3;
+    let mut sheet = vec![0u8; (full_w * ph * 4) as usize];
+
+    // Panel 1: Simple Subdivide (exact sharp cube, zero rounding!)
+    let mut cube_sub = primitives::make_cube(2.0);
+    cube_sub.subdivide_simple(2);
+    let a_sub = cube_sub.audit_mesh();
+    println!(
+        "Panel 1 [Simple Subdivide]: verts={} tris={} watertight={} vol={:.4} area={:.4}",
+        a_sub.vertex_count, a_sub.tri_count, a_sub.is_watertight, a_sub.signed_volume, a_sub.surface_area
+    );
+    let p1 = render_clay_panel(&mut cube_sub, pw, ph, true);
+
+    // Panel 2: Dyntopo Sculpt on raw 8-vertex Cube (Draw + Clay + Inflate + Smooth strokes!)
+    let mut cube = primitives::make_cube(2.0);
+    cube.set_mode(MeshMode::Sculpt);
+    let strokes: [(BrushKind, f32, f32, [f32; 3], [f32; 3], [f32; 3]); 4] = [
+        // 1. Draw curved ridge on +Z face
+        (BrushKind::Draw, 0.52, 0.65, [-0.55, -0.35, 5.0], [0.55, 0.40, 5.0], [0.0, 0.0, -1.0]),
+        // 2. Clay build-up on +X face
+        (BrushKind::Clay, 0.48, 0.70, [5.0, -0.45, -0.35], [5.0, 0.45, 0.35], [-1.0, 0.0, 0.0]),
+        // 3. Inflate dome on +Y top face
+        (BrushKind::Inflate, 0.50, 0.60, [-0.30, 5.0, -0.25], [0.30, 5.0, 0.25], [0.0, -1.0, 0.0]),
+        // 4. Smooth pass across +Z ridge
+        (BrushKind::Smooth, 0.55, 0.45, [-0.50, -0.30, 5.0], [0.50, 0.35, 5.0], [0.0, 0.0, -1.0]),
+    ];
+    for (kind, radius, strength, start_o, end_o, dir) in strokes {
+        let detail = (radius * 0.16).clamp(0.04, 0.12);
+        if let Some(h0) = cube.raycast(start_o, dir, 20.0) {
+            cube.dyntopo_refine_in_sphere(h0.position, radius, detail);
+            cube.begin_sculpt_stroke(kind, h0.position);
+            let params = BrushParams { kind, radius, strength, falloff: FalloffCurve::Smooth, ..Default::default() };
+            cube.sculpt_dab(h0.position, h0.normal, params);
+            for step in 1..=12 {
+                let t = step as f32 / 12.0;
+                let ro = [
+                    start_o[0] + (end_o[0] - start_o[0]) * t,
+                    start_o[1] + (end_o[1] - start_o[1]) * t,
+                    start_o[2] + (end_o[2] - start_o[2]) * t,
+                ];
+                if let Some(h) = cube.raycast(ro, dir, 20.0) {
+                    cube.dyntopo_refine_in_sphere(h.position, radius, detail);
+                    cube.sculpt_stroke_to(h.position, h.normal, params, 0.15);
+                }
+            }
+            cube.end_sculpt_stroke();
+        }
+    }
+    let a_sc = cube.audit_mesh();
+    println!(
+        "Panel 2 [Dyntopo Sculpt]:   verts={} tris={} bnd={} nm={} degen={} watertight={} undo_steps={}",
+        a_sc.vertex_count, a_sc.tri_count, a_sc.boundary_edges, a_sc.non_manifold_edges, a_sc.degenerate_tris, a_sc.is_watertight, cube.undo.undo_len()
+    );
+    let p2 = render_clay_panel(&mut cube, pw, ph, false);
+
+    // Panel 3: After Ctrl+Z (undo all 4 strokes back to exact 8-vertex Cube!)
+    while cube.undo() {}
+    let a_un = cube.audit_mesh();
+    println!(
+        "Panel 3 [After Ctrl+Z]:     verts={} tris={} watertight={} vol={:.4} area={:.4}",
+        a_un.vertex_count, a_un.tri_count, a_un.is_watertight, a_un.signed_volume, a_un.surface_area
+    );
+    let p3 = render_clay_panel(&mut cube, pw, ph, true);
+
+    let panels = [
+        (&p1, "1. SIMPLE SUBDIVIDE"),
+        (&p2, "2. DYNTOPO SCULPT"),
+        (&p3, "3. AFTER CTRL-Z UNDO"),
+    ];
+    for (idx, (panel, label)) in panels.iter().enumerate() {
+        let ox = idx as u32 * pw;
+        for y in 0..ph {
+            let so = (y * pw * 4) as usize;
+            let doff = ((y * full_w + ox) * 4) as usize;
+            sheet[doff..doff + (pw * 4) as usize].copy_from_slice(&panel[so..so + (pw * 4) as usize]);
+        }
+        draw_label(&mut sheet, full_w, ph, ox + 14, 14, label, 2);
+    }
+
+    let out_png = out_dir.join("dyntopo_sculpt_proof.png");
+    fs::write(&out_png, encode_png_rgba8(full_w, ph, &sheet)).expect("write dyntopo_sculpt_proof.png");
+    println!("Wrote {}", out_png.display());
 }

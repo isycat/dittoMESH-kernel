@@ -765,7 +765,9 @@ pub unsafe extern "C" fn dm_mesh_dyntopo_refine(
 ) -> u32 {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
-    mesh.dyntopo_refine_in_sphere([cx, cy, cz], radius, detail_size)
+    let (lp, _, lr) = world_to_local_sculpt(mesh, [cx, cy, cz], [0.0, 1.0, 0.0], radius);
+    let scale_ratio = if radius > 1e-8 { lr / radius } else { 1.0 };
+    mesh.dyntopo_refine_in_sphere(lp, lr, detail_size * scale_ratio)
 }
 
 #[unsafe(no_mangle)]
@@ -870,6 +872,21 @@ pub unsafe extern "C" fn dm_edit_subdivide_catmull_clark(
         return EditResult::default();
     };
     mesh.subdivide_catmull_clark(levels)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_edit_subdivide_simple(
+    scene: *mut DmScene,
+    mesh_id: u64,
+    levels: u32,
+) -> EditResult {
+    if scene.is_null() {
+        return EditResult::default();
+    }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else {
+        return EditResult::default();
+    };
+    mesh.subdivide_simple(levels)
 }
 
 #[unsafe(no_mangle)]
@@ -6092,11 +6109,136 @@ mod tests {
 
             let mut srv_after = std::mem::zeroed::<DmSurfaceRenderView>();
             assert_eq!(dm_mesh_sync_surface_render_view(scene, tsph, &mut srv_after), 1);
-            assert!(srv_after.bounds_max[2] > z_max_before + 0.2, "SurfaceRenderView must reflect sculpted bulge!");
+            assert!(srv_after.bounds_max[2] > z_max_before + 0.03, "SurfaceRenderView must reflect sculpted bulge (before={}, after={})!", z_max_before, srv_after.bounds_max[2]);
             // Verify raycast hits the NEW sculpted bulge (closer t)!
             let h1 = dm_scene_raycast(scene, 40.0, 0.0, 5.0, 0.0, 0.0, -1.0, 20.0);
             assert_eq!(h1.hit.hit, 1);
-            assert!(h1.hit.t < h0.hit.t - 0.15, "raycast after sculpt must hit closer sculpted surface!");
+            assert!(h1.hit.t < h0.hit.t - 0.02, "raycast after sculpt must hit closer sculpted surface!");
+
+            dm_scene_destroy(scene);
+        }
+    }
+
+    #[test]
+    fn ffi_dyntopo_cube_sculpt_undo_and_simple_subdiv() {
+        unsafe {
+            let audit_of = |scene: *const DmScene, mesh_id: u64| -> DmMeshStats {
+                let mut s = DmMeshStats::default();
+                assert_eq!(dm_mesh_audit_stats(scene, mesh_id, &mut s), 1);
+                s
+            };
+            let scene = dm_scene_create();
+            let cube = dm_mesh_create_cube(scene, 2.0);
+            assert_eq!(audit_of(scene, cube).vertex_count, 8);
+
+            // 1. Simple (linear) subdivide MUST preserve exact cube bounds, volume, and sharp planar shape!
+            let s1 = dm_edit_subdivide_simple(scene, cube, 1);
+            assert_eq!(s1.vert_count, 26);
+            assert_eq!(s1.face_count, 24);
+            let mut srv_sub = std::mem::zeroed::<DmSurfaceRenderView>();
+            assert_eq!(dm_mesh_sync_surface_render_view(scene, cube, &mut srv_sub), 1);
+            for a in 0..3 {
+                assert!((srv_sub.bounds_min[a] + 1.0).abs() < 1e-5, "subdivide_simple changed min bound!");
+                assert!((srv_sub.bounds_max[a] - 1.0).abs() < 1e-5, "subdivide_simple changed max bound!");
+            }
+            // Every vertex of a subdivided [-1,1]^3 cube must lie on the boundary max(|x|,|y|,|z|) == 1.0!
+            let m_ref = (*scene).inner.get(cube).unwrap();
+            for i in 0..m_ref.geom.vertex_count() {
+                let mx = m_ref.geom.px[i].abs().max(m_ref.geom.py[i].abs()).max(m_ref.geom.pz[i].abs());
+                assert!((mx - 1.0).abs() < 1e-5, "subdivide_simple moved vertex off cube surface: max={}", mx);
+            }
+            let audit_sub = audit_of(scene, cube);
+            assert_eq!(audit_sub.boundary_edges, 0);
+            assert_eq!(audit_sub.non_manifold_edges, 0);
+            assert_eq!(audit_sub.is_watertight, 1);
+            assert!((audit_sub.signed_volume - 8.0).abs() < 1e-3, "cube volume must stay 8.0, got {}", audit_sub.signed_volume);
+            assert!((audit_sub.surface_area - 24.0).abs() < 1e-3, "cube area must stay 24.0, got {}", audit_sub.surface_area);
+
+            // Undo simple subdivide back to the raw 8-vertex cube!
+            assert_eq!(dm_mesh_undo(scene, cube), 1);
+            assert_eq!(audit_of(scene, cube).vertex_count, 8);
+
+            // 2. Reproduce Ditto3dInteractionController's EXACT dyntopo sculpt sequence on the raw 8-vert Cube:
+            //    setMode(Sculpt) -> dyntopo_refine (before beginStroke!) -> beginStroke -> dab -> 8x (dyntopo_refine + strokeTo) -> endStroke
+            assert_eq!(dm_mesh_set_mode(scene, cube, 2), 1);
+            let brushes = [
+                (0u32, 0.55f32, 0.50f32, -0.45f32, 0.45f32, 0.25f32), // Draw across +Z face
+                (1u32, 0.50f32, 0.55f32, -0.40f32, 0.40f32, -0.25f32), // Clay across +Z face
+                (2u32, 0.45f32, 0.45f32, 0.0f32, 0.0f32, 0.0f32),      // Smooth center
+            ];
+            for (stroke_i, &(kind, radius, strength, x0, x1, y_off)) in brushes.iter().enumerate() {
+                let detail = (radius * 0.16).clamp(0.03, 0.14);
+                let h_start = dm_scene_raycast(scene, x0, y_off, 5.0, 0.0, 0.0, -1.0, 20.0);
+                assert_eq!(h_start.hit.hit, 1, "raycast start hit failed on stroke {}", stroke_i);
+
+                // Match frontend order: refine right BEFORE beginStroke, then beginStroke, then dab!
+                dm_mesh_dyntopo_refine(scene, cube, h_start.hit.pos_x, h_start.hit.pos_y, h_start.hit.pos_z, radius, detail);
+                assert_eq!(dm_sculpt_begin_stroke(scene, cube, kind, h_start.hit.pos_x, h_start.hit.pos_y, h_start.hit.pos_z), 1);
+                let bp = DmBrushParams { kind, falloff: 0, radius, strength, ..Default::default() };
+                dm_sculpt_dab(scene, cube, h_start.hit.pos_x, h_start.hit.pos_y, h_start.hit.pos_z, h_start.hit.norm_x, h_start.hit.norm_y, h_start.hit.norm_z, &bp);
+
+                for step in 1..=8 {
+                    let t = step as f32 / 8.0;
+                    let sx = x0 + (x1 - x0) * t;
+                    let sy = y_off + 0.12 * (t * std::f32::consts::PI).sin();
+                    let h = dm_scene_raycast(scene, sx, sy, 5.0, 0.0, 0.0, -1.0, 20.0);
+                    assert_eq!(h.hit.hit, 1, "raycast failed at stroke {} step {}", stroke_i, step);
+                    dm_mesh_dyntopo_refine(scene, cube, h.hit.pos_x, h.hit.pos_y, h.hit.pos_z, radius, detail);
+                    dm_sculpt_stroke_to(scene, cube, h.hit.pos_x, h.hit.pos_y, h.hit.pos_z, h.hit.norm_x, h.hit.norm_y, h.hit.norm_z, &bp, 0.15);
+                }
+                assert_eq!(dm_sculpt_end_stroke(scene, cube), 1);
+
+                // Every single stroke must leave a 100% watertight, manifold, non-spikey mesh!
+                let audit = audit_of(scene, cube);
+                assert_eq!(audit.boundary_edges, 0, "stroke {} created boundary holes!", stroke_i);
+                assert_eq!(audit.non_manifold_edges, 0, "stroke {} created non-manifold edges!", stroke_i);
+                assert_eq!(audit.degenerate_tris, 0, "stroke {} created degenerate triangles!", stroke_i);
+                assert_eq!(audit.is_watertight, 1, "stroke {} broke watertightness!", stroke_i);
+            }
+
+            // Verify displacement is smooth & bounded (no spikes shooting > 0.6 units off the [-1,1] cube!)
+            let m_sculpt = (*scene).inner.get(cube).unwrap();
+            assert!(m_sculpt.geom.vertex_count() > 80, "dyntopo must have refined the cube!");
+            let mut max_z = f32::NEG_INFINITY;
+            let mut inverted_tris = 0u32;
+            for t in 0..m_sculpt.geom.tri_count() {
+                let a = m_sculpt.geom.tri_indices[t * 3] as usize;
+                let b = m_sculpt.geom.tri_indices[t * 3 + 1] as usize;
+                let c = m_sculpt.geom.tri_indices[t * 3 + 2] as usize;
+                let p0 = [m_sculpt.geom.px[a], m_sculpt.geom.py[a], m_sculpt.geom.pz[a]];
+                let p1 = [m_sculpt.geom.px[b], m_sculpt.geom.py[b], m_sculpt.geom.pz[b]];
+                let p2 = [m_sculpt.geom.px[c], m_sculpt.geom.py[c], m_sculpt.geom.pz[c]];
+                max_z = max_z.max(p0[2]).max(p1[2]).max(p2[2]);
+                let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+                let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+                let fn_ = [
+                    e1[1] * e2[2] - e1[2] * e2[1],
+                    e1[2] * e2[0] - e1[0] * e2[2],
+                    e1[0] * e2[1] - e1[1] * e2[0],
+                ];
+                let vn = [
+                    m_sculpt.geom.nx[a] + m_sculpt.geom.nx[b] + m_sculpt.geom.nx[c],
+                    m_sculpt.geom.ny[a] + m_sculpt.geom.ny[b] + m_sculpt.geom.ny[c],
+                    m_sculpt.geom.nz[a] + m_sculpt.geom.nz[b] + m_sculpt.geom.nz[c],
+                ];
+                if fn_[0] * vn[0] + fn_[1] * vn[1] + fn_[2] * vn[2] < 0.0 {
+                    inverted_tris += 1;
+                }
+            }
+            assert!(max_z > 1.04 && max_z < 1.65, "sculpted displacement must be smooth & bounded (max_z={})", max_z);
+            assert_eq!(inverted_tris, 0, "dyntopo sculpt must have ZERO inverted triangles!");
+
+            // 3. Pressing Ctrl+Z 3 times MUST cleanly undo all 3 strokes (1 undo step per stroke!) back to the exact 8-vert Cube!
+            assert_eq!(dm_mesh_undo_count(scene, cube), 3, "expected exactly 1 undo step per dyntopo stroke");
+            assert_eq!(dm_mesh_undo(scene, cube), 1);
+            assert_eq!(audit_of(scene, cube).is_watertight, 1);
+            assert_eq!(dm_mesh_undo(scene, cube), 1);
+            assert_eq!(audit_of(scene, cube).is_watertight, 1);
+            assert_eq!(dm_mesh_undo(scene, cube), 1);
+            assert_eq!(audit_of(scene, cube).vertex_count, 8, "3rd undo must restore exact 8-vertex cube!");
+            let audit_restored = audit_of(scene, cube);
+            assert_eq!(audit_restored.is_watertight, 1);
+            assert!((audit_restored.signed_volume - 8.0).abs() < 1e-3, "restored cube volume must be 8.0, got {}", audit_restored.signed_volume);
 
             dm_scene_destroy(scene);
         }
