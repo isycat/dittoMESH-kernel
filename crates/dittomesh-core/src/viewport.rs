@@ -303,7 +303,7 @@ impl SurfaceRenderCache {
                 }
             }
 
-            // Per-triangle material slot array.
+            // Per-triangle material slot array (supports both U32 and I32 face slot columns).
             self.tri_material_slots.resize(tc, 0);
             if let Some(fslots) = mesh
                 .attrs
@@ -313,6 +313,16 @@ impl SurfaceRenderCache {
                     let f = mesh.geom.tri_to_face.get(t).copied().unwrap_or(t as u32) as usize;
                     if f < fslots.len() {
                         self.tri_material_slots[t] = fslots[f];
+                    }
+                }
+            } else if let Some(fslots) = mesh
+                .attrs
+                .get_i32(crate::attr::AttrDomain::Face, crate::attr::semantic::MATERIAL_SLOT)
+            {
+                for t in 0..tc {
+                    let f = mesh.geom.tri_to_face.get(t).copied().unwrap_or(t as u32) as usize;
+                    if f < fslots.len() {
+                        self.tri_material_slots[t] = fslots[f].max(0) as u32;
                     }
                 }
             }
