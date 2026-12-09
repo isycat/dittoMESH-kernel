@@ -202,6 +202,7 @@ pub struct SurfaceRenderCache {
     cached_topo_gen: u64,
     cached_attr_gen: u64,
     cached_tri_count: usize,
+    cached_smooth_sculpt: bool,
 }
 
 impl SurfaceRenderCache {
@@ -218,11 +219,13 @@ impl SurfaceRenderCache {
         let agen = mesh.dirty.attribute_generation;
         let tc = mesh.geom.tri_count();
         let vc = mesh.geom.vertex_count();
+        let smooth_sculpt = mesh.mode == crate::MeshMode::Sculpt;
 
         if self.cached_geom_gen == ggen
             && self.cached_topo_gen == tgen
             && self.cached_attr_gen == agen
             && self.cached_tri_count == tc
+            && self.cached_smooth_sculpt == smooth_sculpt
             && (tc == 0 || !self.vertices.is_empty())
         {
             return;
@@ -249,6 +252,7 @@ impl SurfaceRenderCache {
         if self.cached_topo_gen == tgen
             && self.cached_attr_gen == agen
             && self.cached_tri_count == tc
+            && self.cached_smooth_sculpt == smooth_sculpt
             && !self.source_verts.is_empty()
             && self.source_verts.len() == self.vertices.len()
         {
@@ -280,12 +284,16 @@ impl SurfaceRenderCache {
             } else {
                 Vec::new()
             };
+            // In Sculpt mode use fully smooth area-weighted normals so organic clay strokes never facet;
+            // in Object/Edit modes split across 45-degree auto-smooth creases for crisp hard edges.
+            let crease_cos = if smooth_sculpt { -1.1 } else { 0.70710678 };
             let corner_normals = compute_auto_smooth_corner_normals(
                 &mesh.geom.px,
                 &mesh.geom.py,
                 &mesh.geom.pz,
                 &mesh.geom.tri_indices,
                 vc,
+                crease_cos,
             );
             let mut map: std::collections::HashMap<(u32, u32, u32, u32), u32> =
                 std::collections::HashMap::with_capacity(vc + vc / 2);
@@ -344,6 +352,7 @@ impl SurfaceRenderCache {
         self.cached_topo_gen = tgen;
         self.cached_attr_gen = agen;
         self.cached_tri_count = tc;
+        self.cached_smooth_sculpt = smooth_sculpt;
     }
 }
 
@@ -368,15 +377,15 @@ fn pack_oct_normal(nx: f32, ny: f32, nz: f32) -> u32 {
     (ix as u16 as u32) | ((iy as u16 as u32) << 16)
 }
 
-/// Computes per-corner octahedral normals with a 45-degree auto-smooth crease threshold using flat CSR adjacency.
+/// Computes per-corner octahedral normals with configurable crease cosine threshold using flat CSR adjacency.
 fn compute_auto_smooth_corner_normals(
     px: &[f32],
     py: &[f32],
     pz: &[f32],
     tri_indices: &[u32],
     vc: usize,
+    crease_cos: f32,
 ) -> Vec<u32> {
-    const CREASE_COS: f32 = 0.70710678; // cos(45 deg)
     let tc = tri_indices.len() / 3;
     let mut tri_unit = vec![[0.0f32; 3]; tc];
     let mut tri_area_n = vec![[0.0f32; 3]; tc];
@@ -444,7 +453,7 @@ fn compute_auto_smooth_corner_normals(
                 let ot_idx = ot as usize;
                 let on = tri_unit[ot_idx];
                 let dot = fn_t[0] * on[0] + fn_t[1] * on[1] + fn_t[2] * on[2];
-                if dot >= CREASE_COS {
+                if dot >= crease_cos {
                     let an = tri_area_n[ot_idx];
                     sx += an[0];
                     sy += an[1];
