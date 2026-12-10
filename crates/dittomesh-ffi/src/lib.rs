@@ -814,6 +814,7 @@ pub unsafe extern "C" fn dm_edit_clear_selection(scene: *mut DmScene, mesh_id: u
         AttrDomain::Face => mesh.attrs.face_select.clear_all(),
         _ => {}
     }
+    mesh.dirty.attribute_generation = mesh.dirty.attribute_generation.wrapping_add(1);
     1
 }
 
@@ -825,12 +826,22 @@ pub unsafe extern "C" fn dm_edit_select_all(scene: *mut DmScene, mesh_id: u64, d
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else {
         return 0;
     };
+    mesh.ensure_topology();
+    if let Some(hm) = mesh.topo.as_ref() {
+        mesh.attrs.resize_domains(
+            mesh.geom.vertex_count(),
+            hm.total_edge_slots(),
+            hm.total_face_slots(),
+            hm.total_corner_slots(),
+        );
+    }
     match domain_from_u32(domain) {
         AttrDomain::Vertex => mesh.attrs.vert_select.set_all(),
         AttrDomain::Edge => mesh.attrs.edge_select.set_all(),
         AttrDomain::Face => mesh.attrs.face_select.set_all(),
         _ => {}
     }
+    mesh.dirty.attribute_generation = mesh.dirty.attribute_generation.wrapping_add(1);
     1
 }
 
@@ -848,6 +859,15 @@ pub unsafe extern "C" fn dm_edit_set_selected(
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else {
         return 0;
     };
+    mesh.ensure_topology();
+    if let Some(hm) = mesh.topo.as_ref() {
+        mesh.attrs.resize_domains(
+            mesh.geom.vertex_count(),
+            hm.total_edge_slots(),
+            hm.total_face_slots(),
+            hm.total_corner_slots(),
+        );
+    }
     let idx = index as usize;
     let val = selected != 0;
     match domain_from_u32(domain) {
@@ -856,7 +876,34 @@ pub unsafe extern "C" fn dm_edit_set_selected(
         AttrDomain::Face if idx < mesh.attrs.face_select.len() => mesh.attrs.face_select.set(idx, val),
         _ => return 0,
     }
+    mesh.dirty.attribute_generation = mesh.dirty.attribute_generation.wrapping_add(1);
     1
+}
+
+/// Returns zero-copy pointer to `mesh.geom.tri_to_face` (`u32` face index per triangle) and writes its length to `out_count`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mesh_tri_to_face(
+    scene: *const DmScene,
+    mesh_id: u64,
+    out_count: *mut u32,
+) -> *const u32 {
+    if scene.is_null() {
+        if !out_count.is_null() {
+            unsafe { *out_count = 0; }
+        }
+        return std::ptr::null();
+    }
+    let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else {
+        if !out_count.is_null() {
+            unsafe { *out_count = 0; }
+        }
+        return std::ptr::null();
+    };
+    let len = mesh.geom.tri_to_face.len();
+    if !out_count.is_null() {
+        unsafe { *out_count = len as u32; }
+    }
+    if len == 0 { std::ptr::null() } else { mesh.geom.tri_to_face.as_ptr() }
 }
 
 #[unsafe(no_mangle)]
@@ -2577,6 +2624,153 @@ pub unsafe extern "C" fn dm_mat_stack_add_fill_layer(
     let st = unsafe { &mut (*stack).inner };
     let idx = st.layers.len();
     st.add_fill_layer(format!("Fill {idx}"), [r, g, b, a], metallic, roughness, height)
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn dm_mat_stack_set_fill_values(
+    stack: *mut DmMaterialStack,
+    layer_id: u32,
+    r: f32,
+    g: f32,
+    b: f32,
+    a: f32,
+    metallic: f32,
+    roughness: f32,
+    height: f32,
+    em_r: f32,
+    em_g: f32,
+    em_b: f32,
+) -> i32 {
+    if stack.is_null() { return 0; }
+    let st = unsafe { &mut (*stack).inner };
+    if st.set_fill_values(layer_id, [r, g, b, a], metallic, roughness, height, [em_r, em_g, em_b]) { 1 } else { 0 }
+}
+
+/// Converts packed RGBA8 ARGB/RGBA buffers (`tex_w * tex_h * 4`) into a native `PbrTextureSet`.
+unsafe fn pbr_maps_from_argb_ptrs(
+    tex_w: u32,
+    tex_h: u32,
+    base_argb: *const i32,
+    aorm_argb: *const i32,
+    emissive_argb: *const i32,
+) -> Option<dittomesh_core::PbrTextureSet> {
+    if tex_w == 0 || tex_h == 0 || base_argb.is_null() {
+        return None;
+    }
+    let count = (tex_w as usize).checked_mul(tex_h as usize)?;
+    let mut set = dittomesh_core::PbrTextureSet::new(tex_w, tex_h);
+    let inv = 1.0 / 255.0;
+    let bc_slice = unsafe { slice::from_raw_parts(base_argb, count) };
+    for (i, &px) in bc_slice.iter().enumerate() {
+        let r = (((px >> 16) & 0xFF) as f32 * inv).powf(2.2);
+        let g = (((px >> 8) & 0xFF) as f32 * inv).powf(2.2);
+        let b = ((px & 0xFF) as f32 * inv).powf(2.2);
+        set.base_color.data[i] = [r, g, b, 1.0];
+    }
+    if !aorm_argb.is_null() {
+        let aorm_slice = unsafe { slice::from_raw_parts(aorm_argb, count) };
+        for (i, &px) in aorm_slice.iter().enumerate() {
+            let ao = ((px >> 16) & 0xFF) as f32 * inv;
+            let rg = ((px >> 8) & 0xFF) as f32 * inv;
+            let mt = (px & 0xFF) as f32 * inv;
+            set.ao.data[i] = [ao, ao, ao, 1.0];
+            set.roughness.data[i] = [rg, rg, rg, 1.0];
+            set.metallic.data[i] = [mt, mt, mt, 1.0];
+        }
+    }
+    if !emissive_argb.is_null() {
+        let em_slice = unsafe { slice::from_raw_parts(emissive_argb, count) };
+        for (i, &px) in em_slice.iter().enumerate() {
+            let r = ((px >> 16) & 0xFF) as f32 * inv;
+            let g = ((px >> 8) & 0xFF) as f32 * inv;
+            let b = (px & 0xFF) as f32 * inv;
+            set.emissive.data[i] = [r, g, b, 1.0];
+        }
+    }
+    Some(set)
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn dm_mat_stack_set_fill_pbr_maps(
+    stack: *mut DmMaterialStack,
+    layer_id: u32,
+    tex_w: u32,
+    tex_h: u32,
+    base_argb: *const i32,
+    aorm_argb: *const i32,
+    emissive_argb: *const i32,
+) -> i32 {
+    if stack.is_null() { return 0; }
+    let st = unsafe { &mut (*stack).inner };
+    let maps = unsafe { pbr_maps_from_argb_ptrs(tex_w, tex_h, base_argb, aorm_argb, emissive_argb) };
+    if st.set_fill_pbr_maps(layer_id, maps) { 1 } else { 0 }
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn dm_mat_stack_paint_3d_material_dab(
+    stack: *mut DmMaterialStack,
+    scene: *const DmScene,
+    mesh_id: u64,
+    layer_id: u32,
+    cx: f32,
+    cy: f32,
+    cz: f32,
+    channel_mask: u32,
+    r: f32,
+    g: f32,
+    b: f32,
+    a: f32,
+    metallic: f32,
+    roughness: f32,
+    height: f32,
+    radius: f32,
+    strength: f32,
+    falloff: u32,
+    symmetry: u32,
+    sym_ox: f32,
+    sym_oy: f32,
+    sym_oz: f32,
+    radial_count: u32,
+    radial_axis: u32,
+    eraser: u32,
+    tiling: f32,
+    tex_w: u32,
+    tex_h: u32,
+    base_argb: *const i32,
+    aorm_argb: *const i32,
+    emissive_argb: *const i32,
+) -> u32 {
+    if stack.is_null() || scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return 0; };
+    let st = unsafe { &mut (*stack).inner };
+    let maps = unsafe { pbr_maps_from_argb_ptrs(tex_w, tex_h, base_argb, aorm_argb, emissive_argb) };
+    st.paint_3d_material_dab(
+        mesh,
+        layer_id,
+        [cx, cy, cz],
+        dittomesh_core::MultiChannelBrush {
+            channels: dittomesh_core::PbrChannelMask(channel_mask),
+            base_color: [r, g, b, a],
+            metallic,
+            roughness,
+            height,
+            emissive: [0.0; 3],
+            radius,
+            strength,
+            falloff: falloff_from_u32(falloff),
+            symmetry: SymmetryFlags(symmetry),
+            ..Default::default()
+        },
+        maps.as_ref(),
+        tiling,
+        [sym_ox, sym_oy, sym_oz],
+        radial_count,
+        radial_axis,
+        eraser != 0,
+    )
 }
 
 #[unsafe(no_mangle)]
@@ -6256,6 +6450,83 @@ mod tests {
             assert_eq!(audit_restored.is_watertight, 1);
             assert!((audit_restored.signed_volume - 8.0).abs() < 1e-3, "restored cube volume must be 8.0, got {}", audit_restored.signed_volume);
 
+            dm_scene_destroy(scene);
+        }
+    }
+
+    #[test]
+    fn ffi_selection_dissolve_tri_to_face_and_material_paint_suite() {
+        unsafe {
+            let scene = dm_scene_create();
+            let ico = dm_mesh_create_icosphere(scene, 1.0, 2);
+            assert!(ico > 0);
+            assert_eq!(dm_mesh_set_mode(scene, ico, 1), 1);
+
+            // 1. Fresh single-click selection on vert/edge/face must resize bitsets & bump attribute_generation.
+            let gen0 = (*scene).inner.get(ico).unwrap().dirty.attribute_generation;
+            assert_eq!(dm_edit_set_selected(scene, ico, 0, 5, 1), 1);
+            assert_eq!(dm_edit_set_selected(scene, ico, 1, 7, 1), 1);
+            assert_eq!(dm_edit_set_selected(scene, ico, 2, 0, 1), 1);
+            assert_eq!(dm_edit_set_selected(scene, ico, 2, 1, 1), 1);
+            let gen1 = (*scene).inner.get(ico).unwrap().dirty.attribute_generation;
+            assert!(gen1 > gen0, "dm_edit_set_selected must bump attribute_generation");
+
+            // 2. Dissolve adjacent faces into an n-gon & verify tri_to_face maps every triangle cleanly.
+            let m = (*scene).inner.get(ico).unwrap();
+            let topo = m.topo.as_ref().unwrap();
+            let mut adj_pair = None;
+            for e in topo.edge_alive.iter_ones() {
+                if topo.edge_radial_count(e) == 2 {
+                    let (f0, f1) = topo.edge_incident_faces(e);
+                    if f0 != u32::MAX && f1 != u32::MAX && f0 != f1 {
+                        adj_pair = Some((f0, f1));
+                        break;
+                    }
+                }
+            }
+            let (f0, f1) = adj_pair.expect("icosphere has adjacent faces");
+            dm_edit_clear_selection(scene, ico, 2);
+            dm_edit_set_selected(scene, ico, 2, f0, 1);
+            dm_edit_set_selected(scene, ico, 2, f1, 1);
+            let res = dm_edit_dissolve_selected_faces(scene, ico);
+            assert!(res.face_count < res.tri_count, "dissolved quad must have fewer faces than triangles");
+            let mut t2f_count = 0u32;
+            let t2f_ptr = dm_mesh_tri_to_face(scene, ico, &mut t2f_count);
+            assert!(!t2f_ptr.is_null());
+            assert_eq!(t2f_count, res.tri_count);
+            let t2f = std::slice::from_raw_parts(t2f_ptr, t2f_count as usize);
+            assert!(t2f.iter().all(|&f| f < res.face_count), "all tri_to_face entries must be valid face IDs");
+
+            // 3. Material stack fill values, fill PBR maps, and 3D PBR material dab with radial/origin symmetry.
+            let _ = dm_uv_smart_project(scene, ico, 66.0, 0.02);
+            let stack = dm_mat_stack_create(64, 64);
+            let fill_id = dm_mat_stack_add_fill_layer(stack, 0.5, 0.5, 0.5, 1.0, 0.8, 0.3, 0.0);
+            assert!(fill_id > 0);
+            assert_eq!(dm_mat_stack_set_fill_values(stack, fill_id, 0.9, 0.2, 0.1, 1.0, 0.9, 0.2, 0.5, 0.0, 0.0, 0.0), 1);
+
+            let tex_base = vec![0xFF2288EEu32 as i32; 16 * 16];
+            let tex_aorm = vec![0xFF0040E0u32 as i32; 16 * 16];
+            let tex_em = vec![0xFF000000u32 as i32; 16 * 16];
+            assert_eq!(
+                dm_mat_stack_set_fill_pbr_maps(stack, fill_id, 16, 16, tex_base.as_ptr(), tex_aorm.as_ptr(), tex_em.as_ptr()),
+                1
+            );
+            let paint_id = dm_mat_stack_add_paint_layer(stack);
+            let painted = dm_mat_stack_paint_3d_material_dab(
+                stack, scene, ico, paint_id,
+                0.0, 0.0, 1.0,
+                0x1F,
+                0.1, 0.9, 0.2, 1.0, 0.2, 0.4, 0.5,
+                0.5, 1.0, 0,
+                1, 0.0, 0.0, 0.0,
+                2, 1,
+                0, 2.0,
+                16, 16,
+                tex_base.as_ptr(), tex_aorm.as_ptr(), tex_em.as_ptr(),
+            );
+            assert!(painted > 0, "3D material dab on UV-unwrapped icosphere must paint pixels");
+            assert_eq!(dm_mat_stack_evaluate_dirty(stack), 1);
+            dm_mat_stack_destroy(stack);
             dm_scene_destroy(scene);
         }
     }

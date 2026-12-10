@@ -362,7 +362,7 @@ pub fn bevel_selected_vertices(
     finalize(geom, topo, attrs, pbvh, dirty)
 }
 
-/// Dissolves selected manifold edges by merging the two adjacent faces across each dissolved edge into one n-gon!
+/// Dissolves selected manifold edges by merging connected face clusters across dissolved edges into clean n-gons!
 pub fn dissolve_selected_edges(
     geom: &mut GeometryStore,
     topo: &mut HalfEdgeMesh,
@@ -374,7 +374,7 @@ pub fn dissolve_selected_edges(
     let selected: Vec<u32> = attrs
         .edge_select
         .iter_ones()
-        .filter(|&e| topo.edge_alive.get(e as usize))
+        .filter(|&e| topo.edge_alive.get(e as usize) && topo.edge_radial_count(e) == 2)
         .collect();
     if selected.is_empty() {
         return EditResult {
@@ -385,26 +385,73 @@ pub fn dissolve_selected_edges(
         };
     }
     push_undo("Dissolve Edges", geom, &Some(topo.clone()), attrs, undo);
-    let mut r0 = Vec::with_capacity(8);
-    let mut r1 = Vec::with_capacity(8);
 
-    for e in selected {
-        if !topo.edge_alive.get(e as usize) || topo.edge_radial_count(e) != 2 {
-            continue;
+    // Group faces connected across dissolved edges via union-find so dissolving a grid/ring
+    // of edges cancels all interior edges cleanly with zero dangling slit edges.
+    let face_cap = topo.face_alive.len();
+    let mut parent: Vec<u32> = (0..face_cap as u32).collect();
+    fn uf_find(p: &mut [u32], mut x: u32) -> u32 {
+        while p[x as usize] != x {
+            p[x as usize] = p[p[x as usize] as usize];
+            x = p[x as usize];
         }
+        x
+    }
+    let mut touched_faces: HashSet<u32> = HashSet::new();
+    for &e in &selected {
         let (f0, f1) = topo.edge_incident_faces(e);
         if f0 == NONE || f1 == NONE || f0 == f1 {
             continue;
         }
-        let v0 = topo.edge_v0[e as usize];
-        let v1 = topo.edge_v1[e as usize];
-        topo.face_vertices(f0, &mut r0);
-        topo.face_vertices(f1, &mut r1);
-        if let Some(merged) = merge_two_face_loops(&r0, &r1, v0, v1) {
-            topo.delete_face(f0);
-            topo.delete_face(f1);
-            topo.add_face(&merged);
+        touched_faces.insert(f0);
+        touched_faces.insert(f1);
+        let r0 = uf_find(&mut parent, f0);
+        let r1 = uf_find(&mut parent, f1);
+        if r0 != r1 {
+            parent[r1 as usize] = r0;
         }
+    }
+    if touched_faces.is_empty() {
+        attrs.edge_select.clear_all();
+        return finalize(geom, topo, attrs, pbvh, dirty);
+    }
+
+    let mut clusters: HashMap<u32, Vec<u32>> = HashMap::new();
+    for &f in &touched_faces {
+        let r = uf_find(&mut parent, f);
+        clusters.entry(r).or_default().push(f);
+    }
+
+    let mut new_polys: Vec<Vec<u32>> = Vec::new();
+    let mut ring = Vec::with_capacity(8);
+    let mut delete_list: Vec<u32> = Vec::new();
+    for faces in clusters.values() {
+        if faces.len() < 2 {
+            continue;
+        }
+        let mut dir_edges: HashSet<(u32, u32)> = HashSet::new();
+        for &f in faces {
+            topo.face_vertices(f, &mut ring);
+            let n = ring.len();
+            for i in 0..n {
+                let a = ring[i];
+                let b = ring[(i + 1) % n];
+                if !dir_edges.remove(&(b, a)) {
+                    dir_edges.insert((a, b));
+                }
+            }
+        }
+        let stitched = crate::edit_b5::stitch_boundary_loops(&dir_edges);
+        if !stitched.is_empty() {
+            delete_list.extend(faces.iter().copied());
+            new_polys.extend(stitched);
+        }
+    }
+    for f in delete_list {
+        topo.delete_face(f);
+    }
+    for poly in new_polys {
+        topo.add_face(&poly);
     }
     attrs.edge_select.clear_all();
     finalize(geom, topo, attrs, pbvh, dirty)
@@ -860,28 +907,4 @@ pub fn checker_deselect_vertices(attrs: &mut AttributeStore, nth: u32) -> u32 {
         }
     }
     deselected
-}
-
-fn merge_two_face_loops(r0: &[u32], r1: &[u32], v0: u32, v1: u32) -> Option<Vec<u32>> {
-    let k0 = r0.len();
-    let k1 = r1.len();
-    let i0 = (0..k0).find(|&i| {
-        let a = r0[i];
-        let b = r0[(i + 1) % k0];
-        (a == v0 && b == v1) || (a == v1 && b == v0)
-    })?;
-    let ea = r0[i0];
-    let eb = r0[(i0 + 1) % k0];
-    let i1 = (0..k1).find(|&i| r1[i] == eb && r1[(i + 1) % k1] == ea)?;
-
-    let mut merged = Vec::with_capacity(k0 + k1 - 2);
-    // Walk r0 starting from `eb` around to `ea` (skipping shared edge `ea -> eb`).
-    for step in 1..k0 {
-        merged.push(r0[(i0 + step) % k0]);
-    }
-    // Walk r1 starting from `ea` around to `eb` (skipping shared edge `eb -> ea`).
-    for step in 2..k1 {
-        merged.push(r1[(i1 + step) % k1]);
-    }
-    (merged.len() >= 3).then_some(merged)
 }

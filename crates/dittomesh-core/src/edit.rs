@@ -350,6 +350,7 @@ pub fn extrude_selected_faces(
     for f in new_cap_faces {
         attrs.face_select.set(f as usize, true);
     }
+    dirty.attribute_generation = dirty.attribute_generation.wrapping_add(1);
     res
 }
 

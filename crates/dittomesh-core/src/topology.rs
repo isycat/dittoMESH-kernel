@@ -838,9 +838,17 @@ impl HalfEdgeMesh {
             if k < 3 {
                 continue;
             }
+            let fi = f as usize;
+            if k > 4 {
+                tri_buf.clear();
+                triangulate_ngon_orthonormal(geom, &poly, [fnx[fi], fny[fi], fnz[fi]], &mut tri_buf);
+                let tri_count = tri_buf.len() / 3;
+                geom.tri_indices.extend_from_slice(&tri_buf);
+                geom.tri_to_face.resize(geom.tri_to_face.len() + tri_count, f);
+                continue;
+            }
             scratch_ring.resize(k, 0);
             tri_buf.resize((k - 2) * 3, 0);
-            let fi = f as usize;
             let tri_count = unsafe {
                 dm_zig_triangulate_ngon(
                     geom.px.as_ptr(),
@@ -948,5 +956,113 @@ impl HalfEdgeMesh {
         }
 
         result
+    }
+}
+
+/// Robust orthonormal-plane best-angle ear-clipping triangulator for arbitrary concave/curved n-gons.
+fn triangulate_ngon_orthonormal(geom: &GeometryStore, poly: &[u32], normal: [f32; 3], out: &mut Vec<u32>) {
+    let k = poly.len();
+    if k < 3 {
+        return;
+    }
+    let nlen = (normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]).sqrt();
+    let n = if nlen > 1e-12 {
+        [normal[0] / nlen, normal[1] / nlen, normal[2] / nlen]
+    } else {
+        [0.0, 1.0, 0.0]
+    };
+    let ref_v = if n[1].abs() < 0.9 { [0.0f32, 1.0, 0.0] } else { [1.0f32, 0.0, 0.0] };
+    let ux = ref_v[1] * n[2] - ref_v[2] * n[1];
+    let uy = ref_v[2] * n[0] - ref_v[0] * n[2];
+    let uz = ref_v[0] * n[1] - ref_v[1] * n[0];
+    let ulen = (ux * ux + uy * uy + uz * uz).sqrt().max(1e-12);
+    let u = [ux / ulen, uy / ulen, uz / ulen];
+    let v = [
+        n[1] * u[2] - n[2] * u[1],
+        n[2] * u[0] - n[0] * u[2],
+        n[0] * u[1] - n[1] * u[0],
+    ];
+    let mut pts: Vec<[f32; 2]> = Vec::with_capacity(k);
+    for &vi in poly {
+        let p = geom.vertex_pos(vi);
+        pts.push([p[0] * u[0] + p[1] * u[1] + p[2] * u[2], p[0] * v[0] + p[1] * v[1] + p[2] * v[2]]);
+    }
+    let mut signed_area = 0.0f32;
+    for i in 0..k {
+        let a = pts[i];
+        let b = pts[(i + 1) % k];
+        signed_area += a[0] * b[1] - b[0] * a[1];
+    }
+    let orient = if signed_area >= 0.0 { 1.0f32 } else { -1.0f32 };
+
+    let mut ring: Vec<usize> = (0..k).collect();
+    while ring.len() > 3 {
+        let m = ring.len();
+        let mut best_ear: Option<(usize, f32)> = None;
+        for i in 0..m {
+            let prev = ring[(i + m - 1) % m];
+            let curr = ring[i];
+            let next = ring[(i + 1) % m];
+            let a = pts[prev];
+            let b = pts[curr];
+            let c = pts[next];
+            let cross = ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])) * orient;
+            if cross <= 1e-10 {
+                continue;
+            }
+            let mut inside = false;
+            for &oj in &ring {
+                if oj == prev || oj == curr || oj == next {
+                    continue;
+                }
+                let p = pts[oj];
+                let c0 = ((b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])) * orient;
+                let c1 = ((c[0] - b[0]) * (p[1] - b[1]) - (c[1] - b[1]) * (p[0] - b[0])) * orient;
+                let c2 = ((a[0] - c[0]) * (p[1] - c[1]) - (a[1] - c[1]) * (p[0] - c[0])) * orient;
+                if c0 >= -1e-7 && c1 >= -1e-7 && c2 >= -1e-7 {
+                    inside = true;
+                    break;
+                }
+            }
+            if inside {
+                continue;
+            }
+            let ab = (b[0] - a[0]).hypot(b[1] - a[1]);
+            let bc = (c[0] - b[0]).hypot(c[1] - b[1]);
+            let ca = (a[0] - c[0]).hypot(a[1] - c[1]);
+            let score = cross / ((ab + bc + ca).powi(2) + 1e-12);
+            if best_ear.is_none_or(|(_, bs)| score > bs) {
+                best_ear = Some((i, score));
+            }
+        }
+        let chosen = if let Some((idx, _)) = best_ear {
+            idx
+        } else {
+            let mut best_i = 0usize;
+            let mut best_c = f32::NEG_INFINITY;
+            for i in 0..m {
+                let a = pts[ring[(i + m - 1) % m]];
+                let b = pts[ring[i]];
+                let c = pts[ring[(i + 1) % m]];
+                let cross = ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])) * orient;
+                if cross > best_c {
+                    best_c = cross;
+                    best_i = i;
+                }
+            }
+            best_i
+        };
+        let prev = ring[(chosen + m - 1) % m];
+        let curr = ring[chosen];
+        let next = ring[(chosen + 1) % m];
+        out.push(poly[prev]);
+        out.push(poly[curr]);
+        out.push(poly[next]);
+        ring.remove(chosen);
+    }
+    if ring.len() == 3 {
+        out.push(poly[ring[0]]);
+        out.push(poly[ring[1]]);
+        out.push(poly[ring[2]]);
     }
 }

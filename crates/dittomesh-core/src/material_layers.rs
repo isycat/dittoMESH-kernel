@@ -1095,6 +1095,8 @@ pub enum MaterialLayerKind {
         tiling: f32,
         /// Optional uniform fill values for user-defined custom channels!
         custom: BTreeMap<String, [f32; 4]>,
+        /// Optional evaluated PBR texture set (e.g. from a `.dittomat` material) tiled across the fill layer.
+        maps: Option<Box<PbrTextureSet>>,
     },
     Paint {
         channels: PbrTextureSet,
@@ -1277,6 +1279,195 @@ impl MaterialLayerStack {
         self.invalidate_layer_caches();
     }
 
+    /// Updates uniform PBR values on an existing `Fill` layer (BaseColor, Metallic, Roughness, Height, Emissive).
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_fill_values(
+        &mut self,
+        layer_id: u32,
+        base_color: [f32; 4],
+        metallic: f32,
+        roughness: f32,
+        height: f32,
+        emissive: [f32; 3],
+    ) -> bool {
+        let Some(layer) = self.get_layer_mut(layer_id) else { return false; };
+        if let MaterialLayerKind::Fill {
+            base_color: bc,
+            metallic: mt,
+            roughness: rg,
+            height: ht,
+            emissive: em,
+            ..
+        } = &mut layer.kind
+        {
+            *bc = base_color;
+            *mt = metallic;
+            *rg = roughness;
+            *ht = height;
+            *em = emissive;
+            layer.cache_dirty = true;
+            self.mark_full_dirty();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Assigns (or clears when `None`) a full evaluated multi-channel PBR texture set onto a `Fill` layer.
+    pub fn set_fill_pbr_maps(&mut self, layer_id: u32, pbr_maps: Option<PbrTextureSet>) -> bool {
+        let Some(layer) = self.get_layer_mut(layer_id) else { return false; };
+        if let MaterialLayerKind::Fill { maps, .. } = &mut layer.kind {
+            *maps = pbr_maps.map(Box::new);
+            layer.cache_dirty = true;
+            self.mark_full_dirty();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Paints a 3D brush dab onto a `Paint` layer by sampling a full multi-channel PBR material (`maps`)
+    /// at each affected texel's tiled UV, with configurable mirror symmetry origin and radial symmetry.
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint_3d_material_dab(
+        &mut self,
+        mesh: &Mesh,
+        layer_id: u32,
+        center: [f32; 3],
+        brush: MultiChannelBrush,
+        maps: Option<&PbrTextureSet>,
+        tiling: f32,
+        sym_origin: [f32; 3],
+        radial_count: u32,
+        radial_axis: u32,
+        eraser: bool,
+    ) -> u32 {
+        let w = self.width;
+        let h = self.height;
+        let wu = w as usize;
+        let inv_w = 1.0 / w.max(1) as f32;
+        let inv_h = 1.0 / h.max(1) as f32;
+        let tile = tiling.max(0.05);
+        let Some(layer) = self.get_layer_mut(layer_id) else { return 0; };
+        let MaterialLayerKind::Paint { channels, paint_alpha } = &mut layer.kind else { return 0; };
+
+        let mut centers: Vec<[f32; 3]> = Vec::with_capacity(16);
+        let base_rel = [center[0] - sym_origin[0], center[1] - sym_origin[1], center[2] - sym_origin[2]];
+        let rad_n = radial_count.clamp(1, 16);
+        for ri in 0..rad_n {
+            let ang = (ri as f32) * std::f32::consts::TAU / (rad_n as f32);
+            let (sa, ca) = ang.sin_cos();
+            let rot = match radial_axis {
+                0 => [base_rel[0], base_rel[1] * ca - base_rel[2] * sa, base_rel[1] * sa + base_rel[2] * ca],
+                2 => [base_rel[0] * ca - base_rel[1] * sa, base_rel[0] * sa + base_rel[1] * ca, base_rel[2]],
+                _ => [base_rel[0] * ca + base_rel[2] * sa, base_rel[1], -base_rel[0] * sa + base_rel[2] * ca],
+            };
+            let mut mirrored = vec![rot];
+            if brush.symmetry.0 & SymmetryFlags::X.0 != 0 {
+                let n = mirrored.len();
+                for i in 0..n { mirrored.push([-mirrored[i][0], mirrored[i][1], mirrored[i][2]]); }
+            }
+            if brush.symmetry.0 & SymmetryFlags::Y.0 != 0 {
+                let n = mirrored.len();
+                for i in 0..n { mirrored.push([mirrored[i][0], -mirrored[i][1], mirrored[i][2]]); }
+            }
+            if brush.symmetry.0 & SymmetryFlags::Z.0 != 0 {
+                let n = mirrored.len();
+                for i in 0..n { mirrored.push([mirrored[i][0], mirrored[i][1], -mirrored[i][2]]); }
+            }
+            for m in mirrored {
+                centers.push([m[0] + sym_origin[0], m[1] + sym_origin[1], m[2] + sym_origin[2]]);
+            }
+        }
+
+        let mut total_hits = 0u32;
+        let mut union_rect: Option<[u32; 4]> = None;
+        for cpos in centers {
+            let (hits, rect) = rasterize_3d_dab_generic(
+                &mesh.geom,
+                &mesh.attrs,
+                w,
+                h,
+                cpos,
+                brush.radius,
+                brush.strength,
+                brush.falloff,
+                SymmetryFlags::NONE,
+                None,
+                0.0,
+                |idx, wt| {
+                    if eraser {
+                        let cur_a = paint_alpha.data[idx][0];
+                        let next_a = (cur_a * (1.0 - wt)).clamp(0.0, 1.0);
+                        paint_alpha.data[idx] = [next_a, next_a, next_a, 1.0];
+                        return;
+                    }
+                    let eff_wt = (wt * brush.base_color[3].clamp(0.0, 1.0)).clamp(0.0, 1.0);
+                    let cur_a = paint_alpha.data[idx][0];
+                    let new_a = (cur_a + eff_wt * (1.0 - cur_a)).clamp(0.0, 1.0);
+                    let bw = if new_a > 1e-6 { (eff_wt / new_a).clamp(0.0, 1.0) } else { eff_wt };
+                    paint_alpha.data[idx] = [new_a, new_a, new_a, 1.0];
+
+                    let (bc, mt, rg, ht, em) = if let Some(m) = maps {
+                        let px_x = idx % wu;
+                        let px_y = idx / wu;
+                        let u = ((px_x as f32 + 0.5) * inv_w * tile).rem_euclid(1.0);
+                        let v = ((px_y as f32 + 0.5) * inv_h * tile).rem_euclid(1.0);
+                        let sbc = m.base_color.sample_wrap(u, v);
+                        let smt = m.metallic.sample_wrap(u, v)[0];
+                        let srg = m.roughness.sample_wrap(u, v)[0];
+                        let sht = m.height.sample_wrap(u, v)[0];
+                        let sem = m.emissive.sample_wrap(u, v);
+                        (sbc, smt, srg, sht, [sem[0], sem[1], sem[2]])
+                    } else {
+                        (brush.base_color, brush.metallic, brush.roughness, brush.height, brush.emissive)
+                    };
+
+                    if brush.channels.contains(PbrChannelMask::BASE_COLOR) {
+                        let c = &mut channels.base_color.data[idx];
+                        c[0] += (bc[0] - c[0]) * bw;
+                        c[1] += (bc[1] - c[1]) * bw;
+                        c[2] += (bc[2] - c[2]) * bw;
+                        c[3] = 1.0;
+                    }
+                    if brush.channels.contains(PbrChannelMask::METALLIC) {
+                        let v = channels.metallic.data[idx][0] + (mt - channels.metallic.data[idx][0]) * bw;
+                        channels.metallic.data[idx] = [v, v, v, 1.0];
+                    }
+                    if brush.channels.contains(PbrChannelMask::ROUGHNESS) {
+                        let v = channels.roughness.data[idx][0] + (rg - channels.roughness.data[idx][0]) * bw;
+                        channels.roughness.data[idx] = [v, v, v, 1.0];
+                    }
+                    if brush.channels.contains(PbrChannelMask::HEIGHT) {
+                        let v = channels.height.data[idx][0] + (ht - channels.height.data[idx][0]) * bw;
+                        channels.height.data[idx] = [v, v, v, 1.0];
+                    }
+                    if brush.channels.contains(PbrChannelMask::EMISSIVE) {
+                        let c = &mut channels.emissive.data[idx];
+                        c[0] += (em[0] - c[0]) * bw;
+                        c[1] += (em[1] - c[1]) * bw;
+                        c[2] += (em[2] - c[2]) * bw;
+                        c[3] = 1.0;
+                    }
+                },
+            );
+            total_hits = total_hits.saturating_add(hits);
+            if let Some([x0, y0, x1, y1]) = rect {
+                union_rect = Some(match union_rect {
+                    Some([ax0, ay0, ax1, ay1]) => [ax0.min(x0), ay0.min(y0), ax1.max(x1), ay1.max(y1)],
+                    None => [x0, y0, x1, y1],
+                });
+            }
+        }
+        if let Some([x0, y0, x1, y1]) = union_rect {
+            if let Some(l) = self.get_layer_mut(layer_id) {
+                l.cache_dirty = true;
+            }
+            self.mark_dirty_rect(x0, y0, x1, y1);
+        }
+        total_hits
+    }
+
     /// Sets a custom channel's fill value on a `Fill` layer.
     pub fn set_fill_custom_channel(&mut self, layer_id: u32, name: impl Into<String>, value: [f32; 4]) -> bool {
         let Some(layer) = self.get_layer_mut(layer_id) else { return false; };
@@ -1408,6 +1599,7 @@ impl MaterialLayerStack {
                 projection: ProjectionMode::Uv,
                 tiling: 1.0,
                 custom: BTreeMap::new(),
+                maps: None,
             },
             mask: MaskStack::default(),
             filters: Vec::new(),
@@ -2728,19 +2920,49 @@ fn composite_layer_into(
     let proj_t = layer.projection_tiling;
 
     match &mut layer.kind {
-        MaterialLayerKind::Fill { base_color, metallic, roughness, height, emissive, custom, .. } => {
+        MaterialLayerKind::Fill { base_color, metallic, roughness, height, emissive, custom, maps, .. } => {
             if layer.cache_dirty || layer.cached_pbr.is_none() {
-                let mut layer_bc = Tex2D::new(w, h, *base_color);
-                for flt in &layer.filters {
-                    layer_bc = flt.apply(&layer_bc);
-                }
                 let mut pbr = PbrTextureSet::new(w, h);
-                pbr.base_color = layer_bc;
+                if let Some(src_maps) = maps.as_deref() {
+                    let tile = proj_t.max(0.05);
+                    let inv_w = 1.0 / w.max(1) as f32;
+                    let inv_h = 1.0 / h.max(1) as f32;
+                    let n = (w * h) as usize;
+                    for i in 0..n {
+                        let px_x = i % wu;
+                        let px_y = i / wu;
+                        let u = ((px_x as f32 + 0.5) * inv_w * tile).rem_euclid(1.0);
+                        let v = ((px_y as f32 + 0.5) * inv_h * tile).rem_euclid(1.0);
+                        pbr.base_color.data[i] = src_maps.base_color.sample_wrap(u, v);
+                        pbr.metallic.data[i] = src_maps.metallic.sample_wrap(u, v);
+                        pbr.roughness.data[i] = src_maps.roughness.sample_wrap(u, v);
+                        pbr.height.data[i] = src_maps.height.sample_wrap(u, v);
+                        pbr.emissive.data[i] = src_maps.emissive.sample_wrap(u, v);
+                    }
+                    for flt in &layer.filters {
+                        pbr.base_color = flt.apply(&pbr.base_color);
+                    }
+                } else {
+                    let mut layer_bc = Tex2D::new(w, h, *base_color);
+                    for flt in &layer.filters {
+                        layer_bc = flt.apply(&layer_bc);
+                    }
+                    pbr.base_color = layer_bc;
+                    pbr.metallic = Tex2D::new_gray(w, h, *metallic);
+                    pbr.roughness = Tex2D::new_gray(w, h, *roughness);
+                    pbr.height = Tex2D::new_gray(w, h, *height);
+                    pbr.emissive = Tex2D::new(w, h, [emissive[0], emissive[1], emissive[2], 1.0]);
+                }
                 layer.cached_pbr = Some(pbr);
                 layer.cache_dirty = false;
             }
             let mk = layer.cached_mask.as_ref().unwrap();
-            let lbc = &layer.cached_pbr.as_ref().unwrap().base_color;
+            let lpbr = layer.cached_pbr.as_ref().unwrap();
+            let lbc = &lpbr.base_color;
+            let lmt = &lpbr.metallic;
+            let lrg = &lpbr.roughness;
+            let lht = &lpbr.height;
+            let lem = &lpbr.emissive;
             if let Some(anc) = &layer.anchor_name {
                 let mut anc_custom = BTreeMap::new();
                 for (cn, &cv) in custom.iter() {
@@ -2751,9 +2973,9 @@ fn composite_layer_into(
                     AnchorSnapshot {
                         mask: mk.clone(),
                         base_color: lbc.clone(),
-                        height: Tex2D::new_gray(w, h, *height),
-                        roughness: Tex2D::new_gray(w, h, *roughness),
-                        metallic: Tex2D::new_gray(w, h, *metallic),
+                        height: lht.clone(),
+                        roughness: lrg.clone(),
+                        metallic: lmt.clone(),
                         custom: anc_custom,
                     },
                 );
@@ -2763,7 +2985,6 @@ fn composite_layer_into(
             let rg_p = dst.roughness.data.as_mut_ptr() as usize;
             let ht_p = dst.height.data.as_mut_ptr() as usize;
             let em_p = dst.emissive.data.as_mut_ptr() as usize;
-            let (m_val, r_val, h_val, e_val) = (*metallic, *roughness, *height, *emissive);
             let (bc_m, bc_o) = ov.base_color.unwrap_or((mode, op));
             let (mt_m, mt_o) = ov.metallic.unwrap_or((mode, op));
             let (rg_m, rg_o) = ov.roughness.unwrap_or((mode, op));
@@ -2785,16 +3006,16 @@ fn composite_layer_into(
                             *dbc.add(i) = blend_layer_rgba_ex(*dbc.add(i), lbc.data[i], bc_o * mv, bc_m, hdr_mode);
                         }
                         if ch.contains(PbrChannelMask::METALLIC) {
-                            *dmt.add(i) = blend_layer_rgba_ex(*dmt.add(i), [m_val, m_val, m_val, 1.0], mt_o * mv, mt_m, false);
+                            *dmt.add(i) = blend_layer_rgba_ex(*dmt.add(i), lmt.data[i], mt_o * mv, mt_m, false);
                         }
                         if ch.contains(PbrChannelMask::ROUGHNESS) {
-                            *drg.add(i) = blend_layer_rgba_ex(*drg.add(i), [r_val, r_val, r_val, 1.0], rg_o * mv, rg_m, false);
+                            *drg.add(i) = blend_layer_rgba_ex(*drg.add(i), lrg.data[i], rg_o * mv, rg_m, false);
                         }
                         if ch.contains(PbrChannelMask::HEIGHT) {
-                            *dht.add(i) = blend_layer_rgba_ex(*dht.add(i), [h_val, h_val, h_val, 1.0], ht_o * mv, ht_m, hdr_mode);
+                            *dht.add(i) = blend_layer_rgba_ex(*dht.add(i), lht.data[i], ht_o * mv, ht_m, hdr_mode);
                         }
                         if ch.contains(PbrChannelMask::EMISSIVE) {
-                            *dem.add(i) = blend_layer_rgba_ex(*dem.add(i), [e_val[0], e_val[1], e_val[2], 1.0], em_o * mv, em_m, true);
+                            *dem.add(i) = blend_layer_rgba_ex(*dem.add(i), lem.data[i], em_o * mv, em_m, true);
                         }
                     }
                 }
