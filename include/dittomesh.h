@@ -665,6 +665,7 @@ DmEditResult dm_normals_recalculate_inside(DmScene* scene, DmMeshId mesh_id);
 uint32_t dm_normals_weighted(DmScene* scene, DmMeshId mesh_id, uint32_t mode, float weight_power);
 uint32_t dm_normals_smooth(DmScene* scene, DmMeshId mesh_id, float factor, uint32_t iterations);
 uint32_t dm_normals_spherize(DmScene* scene, DmMeshId mesh_id, float cx, float cy, float cz, float factor);
+uint32_t dm_shade_faces(DmScene* scene, DmMeshId mesh_id, uint32_t smooth);
 uint32_t dm_shade_auto_smooth(DmScene* scene, DmMeshId mesh_id, float angle_rad);
 DmEditResult dm_clean_delete_loose(DmScene* scene, DmMeshId mesh_id);
 uint32_t dm_clean_make_planar_faces(DmScene* scene, DmMeshId mesh_id, float factor, uint32_t iterations);
