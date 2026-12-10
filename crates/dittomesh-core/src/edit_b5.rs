@@ -54,19 +54,18 @@ fn rebuild_from_polys(
     let mut offsets = Vec::with_capacity(polys.len() + 1);
     let mut corners = Vec::new();
     offsets.push(0);
-    for (fi, poly) in polys.iter().enumerate() {
+    for poly in &polys {
         if poly.len() < 3 {
             continue;
         }
         corners.extend_from_slice(poly);
         offsets.push(corners.len() as u32);
-        for k in 1..(poly.len() - 1) {
-            ng.push_triangle(poly[0], poly[k], poly[k + 1], fi as u32);
-        }
     }
+    let nt = HalfEdgeMesh::from_polygons(ng.vertex_count(), &offsets, &corners);
+    // Use robust orthonormal ear-clipping triangulation and exact `tri_to_face` matching `nt`'s face IDs.
+    nt.extract_triangles(&mut ng);
     ng.recompute_normals_full();
     ng.recompute_aabb();
-    let nt = HalfEdgeMesh::from_polygons(ng.vertex_count(), &offsets, &corners);
     let res = EditResult {
         vert_count: ng.vertex_count() as u32,
         edge_count: nt.live_edge_count() as u32,
@@ -1073,10 +1072,27 @@ pub fn dissolve_selected_vertices(
             }
         }
     }
-    keep_polys.extend(stitch_boundary_loops(&dir_edges));
+    let mut avg_n = [0.0f32; 3];
+    for p in &touched_polys {
+        let pn = poly_normal(&positions, p);
+        avg_n[0] += pn[0];
+        avg_n[1] += pn[1];
+        avg_n[2] += pn[2];
+    }
+    for lp in stitch_boundary_loops(&dir_edges) {
+        let ln = poly_normal(&positions, &lp);
+        if dot3(ln, avg_n) >= -1e-4 {
+            keep_polys.push(lp);
+        }
+    }
 
-    // Compact live vertices.
-    compact_and_rebuild(geom, topo, attrs, pbvh, dirty, positions, keep_polys)
+    // Compact live vertices and clear stale selection bits.
+    let res = compact_and_rebuild(geom, topo, attrs, pbvh, dirty, positions, keep_polys);
+    attrs.vert_select.clear_all();
+    attrs.edge_select.clear_all();
+    attrs.face_select.clear_all();
+    dirty.attribute_generation += 1;
+    res
 }
 
 /// Blender **Dissolve Faces**: merges contiguous clusters of selected faces into single n-gons!
@@ -1109,6 +1125,7 @@ pub fn dissolve_selected_faces(
     let mut keep_polys = Vec::new();
     let mut dir_edges: HashSet<(u32, u32)> = HashSet::new();
     let mut ring = Vec::with_capacity(8);
+    let mut avg_n = [0.0f32; 3];
     for f in topo.face_alive.iter_ones() {
         topo.face_vertices(f, &mut ring);
         if ring.len() < 3 {
@@ -1117,6 +1134,10 @@ pub fn dissolve_selected_faces(
         if !sel.contains(&f) {
             keep_polys.push(ring.clone());
         } else {
+            let pn = poly_normal(&positions, &ring);
+            avg_n[0] += pn[0];
+            avg_n[1] += pn[1];
+            avg_n[2] += pn[2];
             let n = ring.len();
             for i in 0..n {
                 let a = ring[i];
@@ -1127,8 +1148,19 @@ pub fn dissolve_selected_faces(
             }
         }
     }
-    keep_polys.extend(stitch_boundary_loops(&dir_edges));
-    compact_and_rebuild(geom, topo, attrs, pbvh, dirty, positions, keep_polys)
+    for lp in stitch_boundary_loops(&dir_edges) {
+        let ln = poly_normal(&positions, &lp);
+        // Reject reverse-wound interior hole loops when a ring of faces is dissolved.
+        if dot3(ln, avg_n) >= -1e-4 {
+            keep_polys.push(lp);
+        }
+    }
+    let res = compact_and_rebuild(geom, topo, attrs, pbvh, dirty, positions, keep_polys);
+    attrs.vert_select.clear_all();
+    attrs.edge_select.clear_all();
+    attrs.face_select.clear_all();
+    dirty.attribute_generation += 1;
+    res
 }
 
 /// Blender **Collapse Edges**: collapses every selected edge to its midpoint and cleans degenerate faces!

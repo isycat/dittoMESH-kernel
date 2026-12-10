@@ -1380,12 +1380,14 @@ impl MaterialLayerStack {
             }
         }
 
+        let tri_uvs = mesh.extract_triangle_uvs();
         let mut total_hits = 0u32;
         let mut union_rect: Option<[u32; 4]> = None;
         for cpos in centers {
             let (hits, rect) = rasterize_3d_dab_generic(
                 &mesh.geom,
                 &mesh.attrs,
+                Some(&tri_uvs),
                 w,
                 h,
                 cpos,
@@ -1460,10 +1462,11 @@ impl MaterialLayerStack {
             }
         }
         if let Some([x0, y0, x1, y1]) = union_rect {
+            let padded = dilate_paint_layer_rect(channels, paint_alpha, w, h, [x0, y0, x1, y1], 2);
             if let Some(l) = self.get_layer_mut(layer_id) {
                 l.cache_dirty = true;
             }
-            self.mark_dirty_rect(x0, y0, x1, y1);
+            self.mark_dirty_rect(padded[0], padded[1], padded[2], padded[3]);
         }
         total_hits
     }
@@ -1501,9 +1504,11 @@ impl MaterialLayerStack {
         let Some(layer) = self.get_layer_mut(layer_id) else { return 0; };
         let MaterialLayerKind::Paint { channels, paint_alpha } = &mut layer.kind else { return 0; };
         let ctex = channels.custom.entry(channel_name.to_string()).or_insert_with(|| Tex2D::new(w, h, def_val));
+        let tri_uvs = mesh.extract_triangle_uvs();
         let (hits, rect) = rasterize_3d_dab_generic(
             &mesh.geom,
             &mesh.attrs,
+            Some(&tri_uvs),
             w,
             h,
             center,
@@ -1944,9 +1949,11 @@ impl MaterialLayerStack {
         let Some(layer) = self.get_layer_mut(layer_id) else { return 0; };
         let MaterialLayerKind::Paint { channels, paint_alpha } = &mut layer.kind else { return 0; };
 
+        let tri_uvs = mesh.extract_triangle_uvs();
         let (hits, rect) = rasterize_3d_dab_generic(
             &mesh.geom,
             &mesh.attrs,
+            Some(&tri_uvs),
             w,
             h,
             center,
@@ -2177,10 +2184,12 @@ impl MaterialLayerStack {
 
         // O(dirty) zero-full-clone undo capture: saves ONLY the pixels actually modified by this dab!
         let mut undo_saved: HashMap<usize, ([f32; 4], [f32; 4], [f32; 4], [f32; 4], [f32; 4], [f32; 4])> = HashMap::new();
+        let tri_uvs = mesh.extract_triangle_uvs();
         let inv_r = 1.0 / brush.radius.max(1e-5);
         let (hits, rect) = rasterize_3d_dab_generic(
             &mesh.geom,
             &mesh.attrs,
+            Some(&tri_uvs),
             w,
             h,
             center,
@@ -2673,9 +2682,11 @@ impl MaterialLayerStack {
         layer.mask.enabled = true;
         let bmp = layer.mask.bitmap.get_or_insert_with(|| Tex2D::new_gray(w, h, 0.0));
         let tv = target_value.clamp(0.0, 1.0);
+        let tri_uvs = mesh.extract_triangle_uvs();
         let (hits, rect) = rasterize_3d_dab_generic(
             &mesh.geom,
             &mesh.attrs,
+            Some(&tri_uvs),
             w,
             h,
             center,
@@ -3277,9 +3288,117 @@ fn eval_falloff_curve(curve: FalloffCurve, d_norm: f32) -> f32 {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn dilate_paint_layer_rect(
+    channels: &mut PbrTextureSet,
+    paint_alpha: &mut Tex2D,
+    w: u32,
+    h: u32,
+    rect: [u32; 4],
+    passes: u32,
+) -> [u32; 4] {
+    if w == 0 || h == 0 || passes == 0 {
+        return rect;
+    }
+    let wu = w as usize;
+    let hu = h as usize;
+    let mut rx0 = rect[0];
+    let mut ry0 = rect[1];
+    let mut rx1 = rect[2].min(w);
+    let mut ry1 = rect[3].min(h);
+    let mut writes: Vec<(usize, f32, [f32; 4], [f32; 4], [f32; 4], [f32; 4], [f32; 4])> = Vec::new();
+    for _ in 0..passes {
+        let sx0 = rx0.saturating_sub(1) as usize;
+        let sy0 = ry0.saturating_sub(1) as usize;
+        let sx1 = (rx1 + 1).min(w) as usize;
+        let sy1 = (ry1 + 1).min(h) as usize;
+        writes.clear();
+        for py in sy0..sy1 {
+            let row = py * wu;
+            for px in sx0..sx1 {
+                let idx = row + px;
+                if paint_alpha.data[idx][0] > 1e-4 {
+                    continue;
+                }
+                let mut sum_a = 0.0f32;
+                let mut bc = [0.0f32; 4];
+                let mut mt = 0.0f32;
+                let mut rg = 0.0f32;
+                let mut ht = 0.0f32;
+                let mut em = [0.0f32; 4];
+                let mut cnt = 0.0f32;
+                for dy in -1i32..=1 {
+                    let ny = py as i32 + dy;
+                    if ny < 0 || ny >= hu as i32 {
+                        continue;
+                    }
+                    let nrow = ny as usize * wu;
+                    for dx in -1i32..=1 {
+                        if dx == 0 && dy == 0 {
+                            continue;
+                        }
+                        let nx = px as i32 + dx;
+                        if nx < 0 || nx >= wu as i32 {
+                            continue;
+                        }
+                        let ni = nrow + nx as usize;
+                        let na = paint_alpha.data[ni][0];
+                        if na > 1e-4 {
+                            sum_a += na;
+                            let c = channels.base_color.data[ni];
+                            bc[0] += c[0];
+                            bc[1] += c[1];
+                            bc[2] += c[2];
+                            mt += channels.metallic.data[ni][0];
+                            rg += channels.roughness.data[ni][0];
+                            ht += channels.height.data[ni][0];
+                            let e = channels.emissive.data[ni];
+                            em[0] += e[0];
+                            em[1] += e[1];
+                            em[2] += e[2];
+                            cnt += 1.0;
+                        }
+                    }
+                }
+                if cnt > 0.0 {
+                    let inv = 1.0 / cnt;
+                    writes.push((
+                        idx,
+                        sum_a * inv,
+                        [bc[0] * inv, bc[1] * inv, bc[2] * inv, 1.0],
+                        [mt * inv, mt * inv, mt * inv, 1.0],
+                        [rg * inv, rg * inv, rg * inv, 1.0],
+                        [ht * inv, ht * inv, ht * inv, 1.0],
+                        [em[0] * inv, em[1] * inv, em[2] * inv, 1.0],
+                    ));
+                }
+            }
+        }
+        if writes.is_empty() {
+            break;
+        }
+        for &(idx, a, bc, mt, rg, ht, em) in &writes {
+            paint_alpha.data[idx] = [a, a, a, 1.0];
+            channels.base_color.data[idx] = bc;
+            channels.metallic.data[idx] = mt;
+            channels.roughness.data[idx] = rg;
+            channels.height.data[idx] = ht;
+            channels.emissive.data[idx] = em;
+            let px = (idx % wu) as u32;
+            let py = (idx / wu) as u32;
+            rx0 = rx0.min(px);
+            ry0 = ry0.min(py);
+            rx1 = rx1.max(px + 1);
+            ry1 = ry1.max(py + 1);
+        }
+    }
+    [rx0, ry0, rx1.min(w), ry1.min(h)]
+}
+
+#[allow(clippy::too_many_arguments)]
 fn rasterize_3d_dab_generic<F: FnMut(usize, f32)>(
     geom: &GeometryStore,
     attrs: &crate::attr::AttributeStore,
+    precomputed_tri_uvs: Option<&[[f32; 2]]>,
     w: u32,
     h: u32,
     center: [f32; 3],
@@ -3295,7 +3414,9 @@ fn rasterize_3d_dab_generic<F: FnMut(usize, f32)>(
     if tc == 0 || !center[0].is_finite() || !center[1].is_finite() || !center[2].is_finite() || !radius.is_finite() || !strength.is_finite() {
         return (0, None);
     }
-    let corner_uvs = attrs.get_vec2(AttrDomain::Corner, semantic::UV0).filter(|u| u.len() == tc * 3);
+    let corner_uvs = precomputed_tri_uvs
+        .filter(|u| u.len() == tc * 3)
+        .or_else(|| attrs.get_vec2(AttrDomain::Corner, semantic::UV0).filter(|u| u.len() == tc * 3));
     let vert_uvs = attrs.get_vec2(AttrDomain::Vertex, semantic::UV0);
     if corner_uvs.is_none() && vert_uvs.is_none() {
         return (0, None);

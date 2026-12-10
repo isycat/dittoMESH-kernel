@@ -1635,26 +1635,32 @@ impl Mesh {
     }
 
     pub fn uv_unwrap_lscm(&mut self, margin: f32, relax_iters: u32) -> u32 {
+        self.push_undo_snapshot("Unwrap (LSCM)");
         uv::uv_unwrap_lscm(&self.geom, self.topo.as_ref(), &mut self.attrs, &mut self.dirty, margin, relax_iters)
     }
 
     pub fn uv_smart_project(&mut self, angle_limit_rad: f32, margin: f32) -> u32 {
+        self.push_undo_snapshot("Smart UV Project");
         uv::uv_smart_project(&self.geom, &mut self.attrs, &mut self.dirty, angle_limit_rad, margin)
     }
 
     pub fn uv_project_box(&mut self, scale: f32) {
+        self.push_undo_snapshot("Cube Projection");
         uv::uv_project_box(&self.geom, &mut self.attrs, &mut self.dirty, scale);
     }
 
     pub fn uv_project_cylindrical(&mut self) {
+        self.push_undo_snapshot("Cylinder Projection");
         uv::uv_project_cylindrical(&self.geom, &mut self.attrs, &mut self.dirty);
     }
 
     pub fn uv_project_spherical(&mut self) {
+        self.push_undo_snapshot("Sphere Projection");
         uv::uv_project_spherical(&self.geom, &mut self.attrs, &mut self.dirty);
     }
 
     pub fn uv_relax_minimize_stretch(&mut self, iterations: u32) -> u32 {
+        self.push_undo_snapshot("Relax UVs");
         uv::uv_relax_minimize_stretch(&mut self.geom, &mut self.attrs, &mut self.dirty, iterations)
     }
 
@@ -1886,36 +1892,244 @@ impl Mesh {
     // --- Full Blender 5.3+ Auto & Manual UV Engine ---
 
     pub fn uv_unwrap_slim(&mut self, iterations: u32, margin: f32) -> usize {
+        self.push_undo_snapshot("Unwrap (SLIM)");
         uv_ext::uv_unwrap_slim(&self.geom, self.topo.as_ref(), &mut self.attrs, &mut self.dirty, iterations, margin)
     }
 
     pub fn uv_lightmap_pack(&mut self, margin: f32) -> usize {
+        self.push_undo_snapshot("Lightmap Pack");
         uv_ext::uv_lightmap_pack(&self.geom, &mut self.attrs, &mut self.dirty, margin)
     }
 
     pub fn uv_follow_active_quads(&mut self, active_face: u32) -> usize {
+        self.push_undo_snapshot("Follow Active Quads");
         self.ensure_topology();
         uv_ext::uv_follow_active_quads(&self.geom, self.topo.as_ref().unwrap(), &mut self.attrs, &mut self.dirty, active_face)
     }
 
     pub fn uv_project_from_view(&mut self, view_proj: &[f32; 16], scale_to_bounds: bool) -> usize {
+        self.push_undo_snapshot("Project from View");
         uv_ext::uv_project_from_view(&self.geom, &mut self.attrs, &mut self.dirty, view_proj, scale_to_bounds)
     }
 
     pub fn uv_reset(&mut self) -> usize {
+        self.push_undo_snapshot("Reset UVs");
         uv_ext::uv_reset(&self.geom, &mut self.attrs, &mut self.dirty)
     }
 
     pub fn uv_auto_seams(&mut self, angle_deg: f32) -> u32 {
+        self.push_undo_snapshot("Auto Seams");
         self.ensure_topology();
-        uv_ext::uv_auto_seams(&self.geom, self.topo.as_ref().unwrap(), &mut self.attrs, angle_deg)
+        let n = uv_ext::uv_auto_seams(&self.geom, self.topo.as_ref().unwrap(), &mut self.attrs, angle_deg);
+        self.dirty.attribute_generation += 1;
+        n
+    }
+
+    pub fn uv_mark_selected_edges_seam(&mut self, seam: bool) -> u32 {
+        self.ensure_topology();
+        let ec = self.topo.as_ref().map_or(0, |t| t.total_edge_slots());
+        let selected: Vec<u32> = self.attrs.edge_select.iter_ones().filter(|&e| (e as usize) < ec).collect();
+        if selected.is_empty() {
+            return 0;
+        }
+        self.push_undo_snapshot(if seam { "Mark Seam" } else { "Clear Seam" });
+        self.attrs.edge_seam.resize(ec, false);
+        for e in &selected {
+            self.attrs.edge_seam.set(*e as usize, seam);
+        }
+        self.dirty.attribute_generation += 1;
+        selected.len() as u32
+    }
+
+    pub fn uv_select_island_at(&mut self, u: f32, v: f32, additive: bool) -> u32 {
+        let tc = self.geom.tri_count();
+        if tc == 0 {
+            return 0;
+        }
+        let uvs = self.extract_triangle_uvs();
+        let islands = uv_connected_tri_islands(&uvs, tc);
+        let mut best_tri: Option<usize> = None;
+        let mut best_d2 = f32::INFINITY;
+        for t in 0..tc {
+            let a = uvs[t * 3];
+            let b = uvs[t * 3 + 1];
+            let c = uvs[t * 3 + 2];
+            if point_in_tri_2d([u, v], a, b, c) {
+                best_tri = Some(t);
+                best_d2 = 0.0;
+                break;
+            }
+            let cx = (a[0] + b[0] + c[0]) / 3.0;
+            let cy = (a[1] + b[1] + c[1]) / 3.0;
+            let d2 = (u - cx).powi(2) + (v - cy).powi(2);
+            if d2 < best_d2 {
+                best_d2 = d2;
+                best_tri = Some(t);
+            }
+        }
+        let mut sel = self.uv_selected_tris_mut(tc);
+        if !additive {
+            sel.fill(0);
+        }
+        if let Some(hit_t) = best_tri {
+            if best_d2 <= 0.015 {
+                let target_island = islands[hit_t];
+                let toggle_off = additive && sel[hit_t] != 0;
+                for (t, &isl) in islands.iter().enumerate() {
+                    if isl == target_island {
+                        sel[t] = if toggle_off { 0 } else { 1 };
+                    }
+                }
+            }
+        }
+        let count = sel.iter().filter(|&&x| x != 0).count() as u32;
+        self.attrs.columns.insert((crate::attr::AttrDomain::Mesh, "uv_tri_select".to_string()), crate::attr::AttrColumn::U32(sel));
+        self.dirty.attribute_generation += 1;
+        count
+    }
+
+    pub fn uv_select_box(&mut self, min_u: f32, min_v: f32, max_u: f32, max_v: f32, op: u32) -> u32 {
+        let tc = self.geom.tri_count();
+        if tc == 0 {
+            return 0;
+        }
+        let uvs = self.extract_triangle_uvs();
+        let islands = uv_connected_tri_islands(&uvs, tc);
+        let mut hit_islands: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        for t in 0..tc {
+            for k in 0..3 {
+                let p = uvs[t * 3 + k];
+                if p[0] >= min_u && p[0] <= max_u && p[1] >= min_v && p[1] <= max_v {
+                    hit_islands.insert(islands[t]);
+                    break;
+                }
+            }
+        }
+        let mut sel = self.uv_selected_tris_mut(tc);
+        if op == 0 {
+            sel.fill(0);
+        }
+        for (t, &isl) in islands.iter().enumerate() {
+            if hit_islands.contains(&isl) {
+                sel[t] = if op == 2 { 0 } else { 1 };
+            }
+        }
+        let count = sel.iter().filter(|&&x| x != 0).count() as u32;
+        self.attrs.columns.insert((crate::attr::AttrDomain::Mesh, "uv_tri_select".to_string()), crate::attr::AttrColumn::U32(sel));
+        self.dirty.attribute_generation += 1;
+        count
+    }
+
+    pub fn uv_transform_selected(&mut self, du: f32, dv: f32, rot_rad: f32, scale_u: f32, scale_v: f32, record_undo: bool) -> u32 {
+        let tc = self.geom.tri_count();
+        if tc == 0 {
+            return 0;
+        }
+        let sel = self.uv_selected_tris_mut(tc);
+        let selected_corners: Vec<u32> = (0..tc)
+            .filter(|&t| sel[t] != 0)
+            .flat_map(|t| [(t * 3) as u32, (t * 3 + 1) as u32, (t * 3 + 2) as u32])
+            .collect();
+        if selected_corners.is_empty() {
+            return 0;
+        }
+        if record_undo {
+            self.push_undo_snapshot("Transform UVs");
+        }
+        let uvs = self.extract_triangle_uvs();
+        let mut sum = [0.0f32; 2];
+        for &c in &selected_corners {
+            let p = uvs[c as usize];
+            sum[0] += p[0];
+            sum[1] += p[1];
+        }
+        let inv = 1.0 / selected_corners.len() as f32;
+        let pivot = [sum[0] * inv, sum[1] * inv];
+        uv_ext::uv_transform(&self.geom, &mut self.attrs, &mut self.dirty, &selected_corners, pivot, [du, dv], rot_rad, [scale_u, scale_v], 0.0) as u32
+    }
+
+    pub fn uv_orient_selected(&mut self) -> u32 {
+        let tc = self.geom.tri_count();
+        if tc == 0 {
+            return 0;
+        }
+        self.push_undo_snapshot("Orient UV Islands");
+        let mut uvs = self.extract_triangle_uvs();
+        let islands = uv_connected_tri_islands(&uvs, tc);
+        let sel = self.uv_selected_tris_mut(tc);
+        let any_sel = sel.iter().any(|&x| x != 0);
+        let mut by_island: std::collections::HashMap<u32, Vec<usize>> = std::collections::HashMap::new();
+        for t in 0..tc {
+            if !any_sel || sel[t] != 0 {
+                by_island.entry(islands[t]).or_default().push(t);
+            }
+        }
+        for tris in by_island.values() {
+            let mut mean = [0.0f32; 2];
+            let mut n = 0.0f32;
+            for &t in tris {
+                for k in 0..3 {
+                    let p = uvs[t * 3 + k];
+                    mean[0] += p[0];
+                    mean[1] += p[1];
+                    n += 1.0;
+                }
+            }
+            if n < 3.0 {
+                continue;
+            }
+            mean[0] /= n;
+            mean[1] /= n;
+            let (mut xx, mut xy, mut yy) = (0.0f32, 0.0f32, 0.0f32);
+            for &t in tris {
+                for k in 0..3 {
+                    let dx = uvs[t * 3 + k][0] - mean[0];
+                    let dy = uvs[t * 3 + k][1] - mean[1];
+                    xx += dx * dx;
+                    xy += dx * dy;
+                    yy += dy * dy;
+                }
+            }
+            let angle = 0.5 * (2.0 * xy).atan2(xx - yy);
+            let (s, c) = (-angle).sin_cos();
+            for &t in tris {
+                for k in 0..3 {
+                    let p = uvs[t * 3 + k];
+                    let dx = p[0] - mean[0];
+                    let dy = p[1] - mean[1];
+                    uvs[t * 3 + k] = [mean[0] + dx * c - dy * s, mean[1] + dx * s + dy * c];
+                }
+            }
+        }
+        let vc = self.geom.vertex_count();
+        let mut v_uvs = vec![[0.0f32; 2]; vc];
+        for t in 0..tc {
+            for k in 0..3 {
+                let vi = self.geom.tri_indices[t * 3 + k] as usize;
+                if vi < vc {
+                    v_uvs[vi] = uvs[t * 3 + k];
+                }
+            }
+        }
+        self.attrs.columns.insert((crate::attr::AttrDomain::Corner, crate::attr::semantic::UV0.to_string()), crate::attr::AttrColumn::Vec2(uvs));
+        self.attrs.columns.insert((crate::attr::AttrDomain::Vertex, crate::attr::semantic::UV0.to_string()), crate::attr::AttrColumn::Vec2(v_uvs));
+        self.dirty.mark_attribute_dirty(crate::dirty::DirtyFlags::UVS.union(crate::dirty::DirtyFlags::RENDER_PACKED), None);
+        by_island.len() as u32
+    }
+
+    fn uv_selected_tris_mut(&self, tc: usize) -> Vec<u32> {
+        let mut out = self.attrs.get_u32(crate::attr::AttrDomain::Mesh, "uv_tri_select").map(|s| s.to_vec()).unwrap_or_default();
+        out.resize(tc, 0);
+        out
     }
 
     pub fn uv_average_islands_scale(&mut self) -> usize {
+        self.push_undo_snapshot("Equalize Texel Density");
         uv_ext::uv_average_islands_scale(&self.geom, self.topo.as_ref(), &mut self.attrs, &mut self.dirty)
     }
 
     pub fn uv_pack_udim(&mut self, tile_count: u32, margin: f32) -> usize {
+        self.push_undo_snapshot("Pack UV Islands");
         uv_ext::uv_pack_udim(&self.geom, self.topo.as_ref(), &mut self.attrs, &mut self.dirty, tile_count, margin)
     }
 
@@ -2335,6 +2549,13 @@ impl Mesh {
         }
         let corner_uvs = self.attrs.uv0_corner();
         let vert_uvs = self.attrs.uv0_vertex();
+        // Triangle-corner UV layout (`len == tc * 3`, written by `uv_smart_project`, `uv_unwrap_slim`, `uv_unwrap_lscm`, etc.)
+        // maps 1:1 with `geom.tri_indices` — never index it by HalfEdge ID!
+        if let Some(cuv) = corner_uvs {
+            if cuv.len() == tc * 3 {
+                return cuv.to_vec();
+            }
+        }
         if let (Some(cuv), Some(topo)) = (corner_uvs, self.topo.as_ref()) {
             let mut face_verts = Vec::with_capacity(8);
             let mut face_hes = Vec::with_capacity(8);
@@ -2457,4 +2678,42 @@ impl Scene {
     pub fn raycast_scene(&mut self, origin: [f32; 3], dir: [f32; 3], t_max: f32) -> Option<crate::viewport::SceneRayHit> {
         crate::viewport::raycast_scene(self, origin, dir, t_max)
     }
+}
+
+fn point_in_tri_2d(p: [f32; 2], a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> bool {
+    let c0 = (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]);
+    let c1 = (c[0] - b[0]) * (p[1] - b[1]) - (c[1] - b[1]) * (p[0] - b[0]);
+    let c2 = (a[0] - c[0]) * (p[1] - c[1]) - (a[1] - c[1]) * (p[0] - c[0]);
+    let has_neg = c0 < -1e-6 || c1 < -1e-6 || c2 < -1e-6;
+    let has_pos = c0 > 1e-6 || c1 > 1e-6 || c2 > 1e-6;
+    !(has_neg && has_pos)
+}
+
+fn uv_connected_tri_islands(uvs: &[[f32; 2]], tc: usize) -> Vec<u32> {
+    let mut parent: Vec<u32> = (0..tc as u32).collect();
+    fn uf_find(p: &mut [u32], mut x: u32) -> u32 {
+        while p[x as usize] != x {
+            p[x as usize] = p[p[x as usize] as usize];
+            x = p[x as usize];
+        }
+        x
+    }
+    let quant = |uv: [f32; 2]| -> (i32, i32) { ((uv[0] * 10000.0).round() as i32, (uv[1] * 10000.0).round() as i32) };
+    let mut owner: std::collections::HashMap<(i32, i32), u32> = std::collections::HashMap::with_capacity(tc * 2);
+    for t in 0..tc {
+        let tu = t as u32;
+        for k in 0..3 {
+            let key = quant(uvs[t * 3 + k]);
+            if let Some(&other) = owner.get(&key) {
+                let r0 = uf_find(&mut parent, tu);
+                let r1 = uf_find(&mut parent, other);
+                if r0 != r1 {
+                    parent[r1 as usize] = r0;
+                }
+            } else {
+                owner.insert(key, tu);
+            }
+        }
+    }
+    (0..tc as u32).map(|t| uf_find(&mut parent, t)).collect()
 }
