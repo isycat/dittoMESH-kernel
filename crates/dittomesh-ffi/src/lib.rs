@@ -5282,6 +5282,81 @@ pub unsafe extern "C" fn dm_mesh_pick_edge_ndc(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_uv_project_box(scene: *mut DmScene, mesh_id: u64, scale: f32) -> i32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.uv_project_box(scale);
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_uv_project_cylindrical(scene: *mut DmScene, mesh_id: u64) -> i32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.uv_project_cylindrical();
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_uv_project_spherical(scene: *mut DmScene, mesh_id: u64) -> i32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.uv_project_spherical();
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_uv_reset(scene: *mut DmScene, mesh_id: u64) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.uv_reset() as u32
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_uv_mark_selected_seams(scene: *mut DmScene, mesh_id: u64, seam: i32) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.uv_mark_selected_edges_seam(seam != 0)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_uv_select_island_at(scene: *mut DmScene, mesh_id: u64, u: f32, v: f32, additive: i32) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.uv_select_island_at(u, v, additive != 0)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_uv_select_box(scene: *mut DmScene, mesh_id: u64, min_u: f32, min_v: f32, max_u: f32, max_v: f32, op: u32) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.uv_select_box(min_u, min_v, max_u, max_v, op)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_uv_transform_selected(
+    scene: *mut DmScene,
+    mesh_id: u64,
+    du: f32,
+    dv: f32,
+    rot_rad: f32,
+    scale_u: f32,
+    scale_v: f32,
+    record_undo: i32,
+) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.uv_transform_selected(du, dv, rot_rad, scale_u, scale_v, record_undo != 0)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_uv_orient_selected(scene: *mut DmScene, mesh_id: u64) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.uv_orient_selected()
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_edit_set_edge_seam(
     scene: *mut DmScene,
     mesh_id: u64,
@@ -6526,6 +6601,77 @@ mod tests {
             );
             assert!(painted > 0, "3D material dab on UV-unwrapped icosphere must paint pixels");
             assert_eq!(dm_mat_stack_evaluate_dirty(stack), 1);
+
+            // 4. Verify 3D paint lands at the EXACT SurfaceRenderView UV of the clicked front vertex,
+            // NOT at the opposite/back vertex, and UV select/transform/undo work end-to-end.
+            let sph = dm_mesh_create_icosphere(scene, 1.0, 3);
+            let islands = dm_uv_smart_project(scene, sph, 0.95, 0.02);
+            assert!(islands >= 6, "icosphere smart project should produce non-overlapping islands, got {islands}");
+            let mut sv = std::mem::zeroed::<DmSurfaceRenderView>();
+            assert_eq!(dm_mesh_sync_surface_render_view(scene, sph, &mut sv), 1);
+            let verts = std::slice::from_raw_parts(sv.moonshine_vertices, sv.vertex_count as usize);
+            let front_v = verts.iter().max_by(|a, b| a.pz.partial_cmp(&b.pz).unwrap()).unwrap();
+            let back_v = verts.iter().min_by(|a, b| a.pz.partial_cmp(&b.pz).unwrap()).unwrap();
+
+            let pstack = dm_mat_stack_create(128, 128);
+            let _f = dm_mat_stack_add_fill_layer(pstack, 0.5, 0.5, 0.5, 1.0, 0.0, 0.5, 0.0);
+            let pl = dm_mat_stack_add_paint_layer(pstack);
+            let hits = dm_mat_stack_paint_3d_material_dab(
+                pstack, scene, sph, pl,
+                front_v.px, front_v.py, front_v.pz,
+                0x01,
+                1.0, 0.05, 0.05, 1.0, 0.0, 0.5, 0.5,
+                0.28, 1.0, 0,
+                0, 0.0, 0.0, 0.0,
+                1, 1,
+                0, 1.0,
+                0, 0,
+                std::ptr::null(), std::ptr::null(), std::ptr::null(),
+            );
+            assert!(hits > 0, "dab at front vertex must hit pixels");
+            assert_eq!(dm_mat_stack_evaluate_dirty(pstack), 1);
+            let mut rgba = vec![0u8; 128 * 128 * 4];
+            let written = dm_mat_stack_pack_channel_rgba8(pstack, 0, 1, rgba.as_mut_ptr(), rgba.len() as u32);
+            assert_eq!(written as usize, rgba.len());
+            let sample_px = |u: f32, v: f32| -> [u8; 3] {
+                let x = ((u.rem_euclid(1.0) * 128.0) as usize).min(127);
+                let y = ((v.rem_euclid(1.0) * 128.0) as usize).min(127);
+                let o = (y * 128 + x) * 4;
+                [rgba[o], rgba[o + 1], rgba[o + 2]]
+            };
+            let front_rgb = sample_px(front_v.uv0_u, front_v.uv0_v);
+            let back_rgb = sample_px(back_v.uv0_u, back_v.uv0_v);
+            assert!(front_rgb[0] > 200 && front_rgb[1] < 120, "front vertex must be painted red, got {front_rgb:?}");
+            assert!((back_rgb[0] as i32 - back_rgb[2] as i32).abs() < 15, "back vertex must stay neutral grey, got {back_rgb:?}");
+
+            // 5. Verify UV island select + transform + orient + undo round-trip.
+            let sel_tris = dm_uv_select_island_at(scene, sph, front_v.uv0_u, front_v.uv0_v, 0);
+            assert!(sel_tris > 0, "clicking UV island must select triangles");
+            let moved = dm_uv_transform_selected(scene, sph, 0.05, 0.0, 0.0, 1.0, 1.0, 1);
+            assert!(moved > 0, "transforming selected UV island must move corners");
+            let _ = dm_uv_orient_selected(scene, sph);
+            assert_eq!(dm_mesh_undo(scene, sph), 1, "UV orient must be undoable");
+            assert_eq!(dm_mesh_undo(scene, sph), 1, "UV transform must be undoable");
+
+            // 6. Verify dissolving a multi-face patch produces a clean, raycast-selectable n-gon
+            // without stale selection or inverted fan triangles.
+            let dsph = dm_mesh_create_icosphere(scene, 1.0, 2);
+            let hit_before = dm_mesh_raycast(scene, dsph, 0.0, 0.0, 5.0, 0.0, 0.0, -1.0, 100.0);
+            assert_eq!(hit_before.hit, 1);
+            let mut t2f_count = 0u32;
+            let t2f_ptr = dm_mesh_tri_to_face(scene, dsph, &mut t2f_count);
+            assert!(!t2f_ptr.is_null() && hit_before.tri_index < t2f_count);
+            let seed_face = *t2f_ptr.add(hit_before.tri_index as usize);
+            let faces_before = t2f_count;
+            assert_eq!(dm_edit_set_selected(scene, dsph, 2, seed_face, 1), 1);
+            assert!(dm_select_more(scene, dsph, 2, 1) > 1, "select_more should grow face patch");
+            let dissolved = dm_edit_dissolve_selected_faces(scene, dsph);
+            assert!(dissolved.face_count > 0 && dissolved.face_count < faces_before, "dissolving contiguous face patch must reduce face count, got {}", dissolved.face_count);
+            let hit_after = dm_mesh_raycast(scene, dsph, 0.0, 0.0, 5.0, 0.0, 0.0, -1.0, 100.0);
+            assert_eq!(hit_after.hit, 1, "dissolved n-gon must still be raycastable");
+            assert!(hit_after.norm_z > 0.5, "dissolved n-gon normal must face outward (+Z), got nz={}", hit_after.norm_z);
+
+            dm_mat_stack_destroy(pstack);
             dm_mat_stack_destroy(stack);
             dm_scene_destroy(scene);
         }

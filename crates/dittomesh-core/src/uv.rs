@@ -653,7 +653,11 @@ pub fn uv_smart_project(
                             let nt = (entry >> 16) as usize;
                             if visited[nt] == 0 {
                                 let nna = tri_na[nt];
-                                if nna[0] * seed_n[0] + nna[1] * seed_n[1] + nna[2] * seed_n[2] >= cos_lim {
+                                let avg_len = (snx * snx + sny * sny + snz * snz).sqrt().max(1e-12);
+                                let avg_dot = (nna[0] * snx + nna[1] * sny + nna[2] * snz) / avg_len;
+                                if nna[0] * seed_n[0] + nna[1] * seed_n[1] + nna[2] * seed_n[2] >= cos_lim
+                                    && avg_dot >= cos_lim.max(0.45)
+                                {
                                     visited[nt] = 1;
                                     q.push(nt as u32);
                                 }
@@ -719,7 +723,11 @@ pub fn uv_smart_project(
                             let nt = (entry >> 32) as usize;
                             if visited[nt] == 0 {
                                 let nna = tri_na[nt];
-                                if nna[0] * seed_n[0] + nna[1] * seed_n[1] + nna[2] * seed_n[2] >= cos_lim {
+                                let avg_len = (snx * snx + sny * sny + snz * snz).sqrt().max(1e-12);
+                                let avg_dot = (nna[0] * snx + nna[1] * sny + nna[2] * snz) / avg_len;
+                                if nna[0] * seed_n[0] + nna[1] * seed_n[1] + nna[2] * seed_n[2] >= cos_lim
+                                    && avg_dot >= cos_lim.max(0.45)
+                                {
                                     visited[nt] = 1;
                                     q.push(nt as u32);
                                 }
@@ -757,7 +765,7 @@ pub fn uv_smart_project(
             let my_n = island_n[idx];
             let my_len = islands_tris[idx].len();
             let mut best_nb = None;
-            let mut best_dot = 0.15f32;
+            let mut best_dot = cos_lim.max(0.5);
             for &ti in &islands_tris[idx] {
                 let tb = ti as usize * 3;
                 let a = idx_slice[tb];

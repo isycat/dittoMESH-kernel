@@ -678,7 +678,40 @@ impl UvOverlayCache {
             return;
         }
 
-        if let Some(hm) = mesh.topo.as_ref() {
+        let tc = mesh.geom.tri_count();
+        let use_tri_corner = corner_uvs.is_some_and(|c| c.len() == tc * 3) || mesh.topo.is_none();
+        if use_tri_corner {
+            let tri_uvs = mesh.extract_triangle_uvs();
+            let topo_ref = mesh.topo.as_ref();
+            let uv_sel = mesh.attrs.get_u32(crate::attr::AttrDomain::Mesh, "uv_tri_select");
+            self.uv_edge_pairs.reserve(tc * 12);
+            self.uv_edge_flags.reserve(tc * 3);
+            for t in 0..tc {
+                let tb = t * 3;
+                let tri_selected = uv_sel.and_then(|s| s.get(t).copied()).unwrap_or(0) != 0;
+                let verts = [
+                    mesh.geom.tri_indices[tb],
+                    mesh.geom.tri_indices[tb + 1],
+                    mesh.geom.tri_indices[tb + 2],
+                ];
+                let uvs = [tri_uvs[tb], tri_uvs[tb + 1], tri_uvs[tb + 2]];
+                for k in 0..3 {
+                    let nk = (k + 1) % 3;
+                    self.uv_edge_pairs.extend_from_slice(&[uvs[k][0], uvs[k][1], uvs[nk][0], uvs[nk][1]]);
+                    let mut fl = if tri_selected { EDGE_FLAG_SELECTED } else { 0u8 };
+                    if let Some(hm) = topo_ref {
+                        if let Some(e) = hm.find_edge(verts[k], verts[nk]) {
+                            let ei = e as usize;
+                            if mesh.attrs.edge_select.get(ei) { fl |= EDGE_FLAG_SELECTED; }
+                            if mesh.attrs.edge_seam.get(ei) { fl |= EDGE_FLAG_SEAM; }
+                            if mesh.attrs.edge_sharp.get(ei) { fl |= EDGE_FLAG_SHARP; }
+                            if hm.edge_radial_count(e) == 1 { fl |= EDGE_FLAG_BOUNDARY; }
+                        }
+                    }
+                    self.uv_edge_flags.push(fl);
+                }
+            }
+        } else if let Some(hm) = mesh.topo.as_ref() {
             let fc = hm.live_face_count();
             self.uv_edge_pairs.reserve(fc * 16);
             self.uv_edge_flags.reserve(fc * 4);

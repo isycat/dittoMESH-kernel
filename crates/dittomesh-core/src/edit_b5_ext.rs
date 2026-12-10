@@ -35,19 +35,17 @@ fn rebuild_from_polys(
     let mut offsets = Vec::with_capacity(polys.len() + 1);
     let mut corners = Vec::new();
     offsets.push(0);
-    for (fi, poly) in polys.iter().enumerate() {
+    for poly in &polys {
         if poly.len() < 3 {
             continue;
         }
         corners.extend_from_slice(poly);
         offsets.push(corners.len() as u32);
-        for k in 1..(poly.len() - 1) {
-            ng.push_triangle(poly[0], poly[k], poly[k + 1], fi as u32);
-        }
     }
+    let nt = HalfEdgeMesh::from_polygons(ng.vertex_count(), &offsets, &corners);
+    nt.extract_triangles(&mut ng);
     ng.recompute_normals_full();
     ng.recompute_aabb();
-    let nt = HalfEdgeMesh::from_polygons(ng.vertex_count(), &offsets, &corners);
     let res = EditResult {
         vert_count: ng.vertex_count() as u32,
         edge_count: nt.live_edge_count() as u32,
