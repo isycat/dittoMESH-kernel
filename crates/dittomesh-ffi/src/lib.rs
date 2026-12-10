@@ -3458,8 +3458,24 @@ pub unsafe extern "C" fn dm_mesh_get_selected_indices(
 pub unsafe extern "C" fn dm_normals_recompute_full(scene: *mut DmScene, mesh_id: u64) -> i32 {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    if let dittomesh_core::AttrColumn::U32(col) = mesh.attrs.ensure_column(
+        dittomesh_core::AttrDomain::Mesh,
+        "use_custom_normals",
+        dittomesh_core::AttrType::U32,
+        1,
+    ) {
+        col[0] = 0;
+    }
     mesh.geom.recompute_normals_full();
+    mesh.dirty.attribute_generation += 1;
     1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_shade_faces(scene: *mut DmScene, mesh_id: u64, smooth: u32) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.shade_faces(smooth != 0)
 }
 
 #[unsafe(no_mangle)]

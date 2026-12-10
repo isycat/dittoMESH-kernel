@@ -242,6 +242,10 @@ pub fn compute_weighted_normals(mesh: &mut Mesh, mode: WeightedNormalMode, weigh
             }
         }
     });
+    if let AttrColumn::U32(col) = mesh.attrs.ensure_column(AttrDomain::Mesh, "use_custom_normals", AttrType::U32, 1) {
+        col[0] = 1;
+    }
+    mesh.dirty.attribute_generation += 1;
     mesh.dirty.mark_vertex_range(0, vc as u32, DirtyFlags::NORMALS.union(DirtyFlags::RENDER_PACKED));
     vc as u32
 }
@@ -286,6 +290,10 @@ pub fn smooth_normals(mesh: &mut Mesh, factor: f32, iterations: u32) -> u32 {
         mesh.geom.ny.copy_from_slice(&ny);
         mesh.geom.nz.copy_from_slice(&nz);
     }
+    if let AttrColumn::U32(col) = mesh.attrs.ensure_column(AttrDomain::Mesh, "use_custom_normals", AttrType::U32, 1) {
+        col[0] = 1;
+    }
+    mesh.dirty.attribute_generation += 1;
     mesh.dirty.mark_vertex_range(0, vc as u32, DirtyFlags::NORMALS.union(DirtyFlags::RENDER_PACKED));
     count
 }
@@ -309,6 +317,10 @@ pub fn spherize_normals(mesh: &mut Mesh, center: [f32; 3], factor: f32) -> u32 {
         mesh.geom.nz[v] = n[2];
         cnt += 1;
     }
+    if let AttrColumn::U32(col) = mesh.attrs.ensure_column(AttrDomain::Mesh, "use_custom_normals", AttrType::U32, 1) {
+        col[0] = 1;
+    }
+    mesh.dirty.attribute_generation += 1;
     mesh.dirty.mark_vertex_range(0, vc as u32, DirtyFlags::NORMALS.union(DirtyFlags::RENDER_PACKED));
     cnt
 }
@@ -329,6 +341,13 @@ pub fn shade_faces(mesh: &mut Mesh, smooth: bool) -> u32 {
             }
         }
     }
+    if let AttrColumn::U32(col) = mesh.attrs.ensure_column(AttrDomain::Mesh, "use_custom_normals", AttrType::U32, 1) {
+        col[0] = 0;
+    }
+    if let AttrColumn::F32(col) = mesh.attrs.ensure_column(AttrDomain::Mesh, "auto_smooth_cos", AttrType::F32, 1) {
+        col[0] = if smooth { -1.1 } else { 1.1 };
+    }
+    mesh.dirty.attribute_generation += 1;
     mesh.dirty.mark_vertex_range(0, mesh.geom.vertex_count() as u32, DirtyFlags::NORMALS.union(DirtyFlags::RENDER_PACKED));
     updated
 }
@@ -336,6 +355,10 @@ pub fn shade_faces(mesh: &mut Mesh, smooth: bool) -> u32 {
 /// **Object/Face → Shade Auto Smooth (by Angle)**: marks faces smooth and marks sharp edges above `angle_rad`!
 pub fn shade_auto_smooth(mesh: &mut Mesh, angle_rad: f32) -> u32 {
     shade_faces(mesh, true);
+    if let AttrColumn::F32(col) = mesh.attrs.ensure_column(AttrDomain::Mesh, "auto_smooth_cos", AttrType::F32, 1) {
+        col[0] = angle_rad.clamp(0.0, std::f32::consts::PI).cos();
+    }
+    mesh.dirty.attribute_generation += 1;
     mesh.mark_sharp_by_angle(angle_rad)
 }
 

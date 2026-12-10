@@ -203,6 +203,7 @@ pub struct SurfaceRenderCache {
     cached_attr_gen: u64,
     cached_tri_count: usize,
     cached_smooth_sculpt: bool,
+    is_identity: bool,
 }
 
 impl SurfaceRenderCache {
@@ -231,7 +232,73 @@ impl SurfaceRenderCache {
             return;
         }
 
-        // Update cached local AABB via Zig SIMD.
+        // O(touched) fast path for smooth sculpt / drag when topology & attributes are unchanged.
+        if self.cached_topo_gen == tgen
+            && self.cached_attr_gen == agen
+            && self.cached_tri_count == tc
+            && self.cached_smooth_sculpt == smooth_sculpt
+            && !self.source_verts.is_empty()
+            && self.source_verts.len() == self.vertices.len()
+        {
+            let src_mv = &mesh.geom.moonshine_vertices;
+            let dirty_ranges = mesh.dirty.gpu_dirty_ranges();
+            let touched: usize = dirty_ranges.iter().map(|r| r.count as usize).sum();
+            if smooth_sculpt && self.is_identity && touched > 0 && touched < vc / 2 {
+                for r in dirty_ranges {
+                    let s = (r.start as usize).min(vc);
+                    let e = (s + r.count as usize).min(vc);
+                    self.vertices[s..e].copy_from_slice(&src_mv[s..e]);
+                    for v in &src_mv[s..e] {
+                        self.bounds_min[0] = self.bounds_min[0].min(v.px);
+                        self.bounds_min[1] = self.bounds_min[1].min(v.py);
+                        self.bounds_min[2] = self.bounds_min[2].min(v.pz);
+                        self.bounds_max[0] = self.bounds_max[0].max(v.px);
+                        self.bounds_max[1] = self.bounds_max[1].max(v.py);
+                        self.bounds_max[2] = self.bounds_max[2].max(v.pz);
+                    }
+                }
+                self.cached_geom_gen = ggen;
+                return;
+            }
+
+            if vc > 0 {
+                let aabb = unsafe {
+                    crate::zig_ffi::dm_zig_compute_aabb_range(
+                        mesh.geom.px.as_ptr(),
+                        mesh.geom.py.as_ptr(),
+                        mesh.geom.pz.as_ptr(),
+                        vc,
+                    )
+                };
+                self.bounds_min = [aabb.min_x, aabb.min_y, aabb.min_z];
+                self.bounds_max = [aabb.max_x, aabb.max_y, aabb.max_z];
+            }
+            if smooth_sculpt {
+                for (dst, &sv) in self.vertices.iter_mut().zip(self.source_verts.iter()) {
+                    let s = src_mv[sv as usize];
+                    dst.px = s.px;
+                    dst.py = s.py;
+                    dst.pz = s.pz;
+                    dst.oct_normal = s.oct_normal;
+                    dst.snorm8_tangent = s.snorm8_tangent;
+                    dst.unorm8_color = s.unorm8_color;
+                }
+            } else {
+                for (dst, &sv) in self.vertices.iter_mut().zip(self.source_verts.iter()) {
+                    let s = src_mv[sv as usize];
+                    dst.px = s.px;
+                    dst.py = s.py;
+                    dst.pz = s.pz;
+                    dst.snorm8_tangent = s.snorm8_tangent;
+                    dst.unorm8_color = s.unorm8_color;
+                }
+                recompute_split_normals(&mut self.vertices, &self.tri_indices);
+            }
+            self.cached_geom_gen = ggen;
+            return;
+        }
+
+        // Update cached local AABB via Zig SIMD for full rebuilds.
         if vc > 0 {
             let aabb = unsafe {
                 crate::zig_ffi::dm_zig_compute_aabb_range(
@@ -248,79 +315,100 @@ impl SurfaceRenderCache {
             self.bounds_max = [0.0; 3];
         }
 
-        // Fast path: only geometry moved (sculpt / transform drag / skinning) -> reuse seam+crease split!
-        if self.cached_topo_gen == tgen
-            && self.cached_attr_gen == agen
-            && self.cached_tri_count == tc
-            && self.cached_smooth_sculpt == smooth_sculpt
-            && !self.source_verts.is_empty()
-            && self.source_verts.len() == self.vertices.len()
-        {
-            let src_mv = &mesh.geom.moonshine_vertices;
-            for (dst, &sv) in self.vertices.iter_mut().zip(self.source_verts.iter()) {
-                let s = src_mv[sv as usize];
-                dst.px = s.px;
-                dst.py = s.py;
-                dst.pz = s.pz;
-                dst.snorm8_tangent = s.snorm8_tangent;
-                dst.unorm8_color = s.unorm8_color;
-            }
-            recompute_split_normals(&mut self.vertices, &self.tri_indices);
-            self.cached_geom_gen = ggen;
-            return;
-        }
-
         // Full topology/attribute rebuild with UV-seam + 45-degree auto-smooth crease normal splitting.
         self.vertices.clear();
         self.source_verts.clear();
         self.tri_indices.clear();
         self.tri_material_slots.clear();
+        self.is_identity = false;
 
         if tc > 0 {
             let src_mv = &mesh.geom.moonshine_vertices;
             let has_corner_uv = mesh.attrs.uv0_corner().is_some();
-            let tri_uvs = if has_corner_uv {
-                mesh.extract_triangle_uvs()
+            if smooth_sculpt && !has_corner_uv {
+                // Direct 1:1 identity path for smooth sculpting (0 hashing, O(V) memcpy!).
+                self.vertices.extend_from_slice(src_mv);
+                self.source_verts.extend(0..(vc as u32));
+                self.tri_indices.extend_from_slice(&mesh.geom.tri_indices);
+                self.is_identity = true;
             } else {
-                Vec::new()
-            };
-            // In Sculpt mode use fully smooth area-weighted normals so organic clay strokes never facet;
-            // in Object/Edit modes split across 45-degree auto-smooth creases for crisp hard edges.
-            let crease_cos = if smooth_sculpt { -1.1 } else { 0.70710678 };
-            let corner_normals = compute_auto_smooth_corner_normals(
-                &mesh.geom.px,
-                &mesh.geom.py,
-                &mesh.geom.pz,
-                &mesh.geom.tri_indices,
-                vc,
-                crease_cos,
-            );
-            let mut map: std::collections::HashMap<(u32, u32, u32, u32), u32> =
-                std::collections::HashMap::with_capacity(vc + vc / 2);
-            self.vertices.reserve(vc + vc / 2);
-            self.source_verts.reserve(vc + vc / 2);
-            self.tri_indices.reserve(tc * 3);
-            for c in 0..(tc * 3) {
-                let vi = mesh.geom.tri_indices[c];
-                let uv = if has_corner_uv {
-                    tri_uvs[c]
+                let tri_uvs = if has_corner_uv {
+                    mesh.extract_triangle_uvs()
                 } else {
-                    let s = src_mv[vi as usize];
-                    [s.uv0_u, s.uv0_v]
+                    Vec::new()
                 };
-                let oct = corner_normals[c];
-                let key = (vi, uv[0].to_bits(), uv[1].to_bits(), oct);
-                let out_idx = *map.entry(key).or_insert_with(|| {
-                    let idx = self.vertices.len() as u32;
-                    let mut v = src_mv[vi as usize];
-                    v.uv0_u = uv[0];
-                    v.uv0_v = uv[1];
-                    v.oct_normal = oct;
-                    self.vertices.push(v);
-                    self.source_verts.push(vi);
-                    idx
-                });
-                self.tri_indices.push(out_idx);
+                let use_custom = !smooth_sculpt
+                    && mesh
+                        .attrs
+                        .get_u32(crate::attr::AttrDomain::Mesh, "use_custom_normals")
+                        .and_then(|c| c.first().copied())
+                        .unwrap_or(0)
+                        != 0;
+                let corner_normals = if use_custom && mesh.geom.nx.len() >= vc {
+                    (0..(tc * 3))
+                        .map(|c| {
+                            let vi = mesh.geom.tri_indices[c] as usize;
+                            if vi < vc {
+                                pack_oct_normal(mesh.geom.nx[vi], mesh.geom.ny[vi], mesh.geom.nz[vi])
+                            } else {
+                                pack_oct_normal(0.0, 1.0, 0.0)
+                            }
+                        })
+                        .collect()
+                } else {
+                    let crease_cos = if smooth_sculpt {
+                        -1.1
+                    } else {
+                        mesh.attrs
+                            .get_f32(crate::attr::AttrDomain::Mesh, "auto_smooth_cos")
+                            .and_then(|c| c.first().copied())
+                            .unwrap_or(0.70710678)
+                    };
+                    let face_smooth = if smooth_sculpt {
+                        None
+                    } else {
+                        mesh.attrs.get_u32(crate::attr::AttrDomain::Face, "face_smooth")
+                    };
+                    compute_auto_smooth_corner_normals(
+                        &mesh.geom.px,
+                        &mesh.geom.py,
+                        &mesh.geom.pz,
+                        &mesh.geom.tri_indices,
+                        &mesh.geom.tri_to_face,
+                        face_smooth,
+                        vc,
+                        crease_cos,
+                    )
+                };
+                let mut map: std::collections::HashMap<(u32, u32, u32, u32), u32> =
+                    std::collections::HashMap::with_capacity(vc + vc / 2);
+                self.vertices.reserve(vc + vc / 2);
+                self.source_verts.reserve(vc + vc / 2);
+                self.tri_indices.reserve(tc * 3);
+                for c in 0..(tc * 3) {
+                    let vi = mesh.geom.tri_indices[c];
+                    let uv = if has_corner_uv {
+                        tri_uvs[c]
+                    } else {
+                        let s = src_mv[vi as usize];
+                        [s.uv0_u, s.uv0_v]
+                    };
+                    let oct = corner_normals[c];
+                    let key = (vi, uv[0].to_bits(), uv[1].to_bits(), oct);
+                    let out_idx = *map.entry(key).or_insert_with(|| {
+                        let idx = self.vertices.len() as u32;
+                        let mut v = src_mv[vi as usize];
+                        v.uv0_u = uv[0];
+                        v.uv0_v = uv[1];
+                        v.oct_normal = oct;
+                        self.vertices.push(v);
+                        self.source_verts.push(vi);
+                        idx
+                    });
+                    self.tri_indices.push(out_idx);
+                }
+                self.is_identity = self.vertices.len() == vc
+                    && self.source_verts.iter().enumerate().all(|(i, &sv)| sv == i as u32);
             }
 
             // Per-triangle material slot array (supports both U32 and I32 face slot columns).
@@ -383,6 +471,8 @@ fn compute_auto_smooth_corner_normals(
     py: &[f32],
     pz: &[f32],
     tri_indices: &[u32],
+    tri_to_face: &[u32],
+    face_smooth: Option<&[u32]>,
     vc: usize,
     crease_cos: f32,
 ) -> Vec<u32> {
@@ -438,6 +528,19 @@ fn compute_auto_smooth_corner_normals(
     let mut out = vec![0u32; tc * 3];
     for t in 0..tc {
         let fn_t = tri_unit[t];
+        let is_flat = face_smooth
+            .map(|fs| {
+                let f = tri_to_face.get(t).copied().unwrap_or(t as u32) as usize;
+                f < fs.len() && fs[f] == 0
+            })
+            .unwrap_or(false);
+        if is_flat || crease_cos > 1.0 {
+            let flat_oct = pack_oct_normal(fn_t[0], fn_t[1], fn_t[2]);
+            out[t * 3] = flat_oct;
+            out[t * 3 + 1] = flat_oct;
+            out[t * 3 + 2] = flat_oct;
+            continue;
+        }
         for k in 0..3 {
             let c = t * 3 + k;
             let vi = tri_indices[c] as usize;
