@@ -2671,12 +2671,14 @@ unsafe fn pbr_maps_from_argb_ptrs(
     if !aorm_argb.is_null() {
         let aorm_slice = unsafe { slice::from_raw_parts(aorm_argb, count) };
         for (i, &px) in aorm_slice.iter().enumerate() {
+            let ht = (((px as u32) >> 24) & 0xFF) as f32 * inv;
             let ao = ((px >> 16) & 0xFF) as f32 * inv;
             let rg = ((px >> 8) & 0xFF) as f32 * inv;
             let mt = (px & 0xFF) as f32 * inv;
             set.ao.data[i] = [ao, ao, ao, 1.0];
             set.roughness.data[i] = [rg, rg, rg, 1.0];
             set.metallic.data[i] = [mt, mt, mt, 1.0];
+            set.height.data[i] = [ht, ht, ht, 1.0];
         }
     }
     if !emissive_argb.is_null() {
@@ -3045,6 +3047,78 @@ pub unsafe extern "C" fn dm_mat_stack_paint_particle_brush(
         },
         seed,
     )
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mat_stack_begin_paint_stroke(
+    stack: *mut DmMaterialStack,
+    layer_id: u32,
+) -> i32 {
+    if stack.is_null() { return 0; }
+    if unsafe { (*stack).inner.begin_paint_stroke(layer_id) } { 1 } else { 0 }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mat_stack_end_paint_stroke(stack: *mut DmMaterialStack) -> i32 {
+    if stack.is_null() { return 0; }
+    if unsafe { (*stack).inner.end_paint_stroke() } { 1 } else { 0 }
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn dm_mat_stack_pack_dirty_pbr(
+    stack: *mut DmMaterialStack,
+    out_base_argb: *mut u32,
+    out_aorm_argb: *mut u32,
+    out_normal_argb: *mut u32,
+    out_emissive_argb: *mut u32,
+    pixel_cap: u32,
+    full_repack: u32,
+    out_rect4: *mut u32,
+) -> i32 {
+    if stack.is_null() || out_base_argb.is_null() || out_aorm_argb.is_null() { return 0; }
+    let st = unsafe { &mut (*stack).inner };
+    let cap = pixel_cap as usize;
+    let base_slice = unsafe { std::slice::from_raw_parts_mut(out_base_argb, cap) };
+    let aorm_slice = unsafe { std::slice::from_raw_parts_mut(out_aorm_argb, cap) };
+    let normal_slice = if out_normal_argb.is_null() {
+        None
+    } else {
+        Some(unsafe { std::slice::from_raw_parts_mut(out_normal_argb, cap) })
+    };
+    let emissive_slice = if out_emissive_argb.is_null() {
+        None
+    } else {
+        Some(unsafe { std::slice::from_raw_parts_mut(out_emissive_argb, cap) })
+    };
+    let rect = st.pack_dirty_pbr_argb_flipped(base_slice, aorm_slice, normal_slice, emissive_slice, full_repack != 0);
+    if !out_rect4.is_null() {
+        unsafe { std::ptr::copy_nonoverlapping(rect.as_ptr(), out_rect4, 4); }
+    }
+    if rect[2] > 0 && rect[3] > 0 { 1 } else { 0 }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mat_stack_pack_dirty_base_aorm(
+    stack: *mut DmMaterialStack,
+    out_base_argb: *mut u32,
+    out_aorm_argb: *mut u32,
+    pixel_cap: u32,
+    full_repack: u32,
+    out_rect4: *mut u32,
+) -> i32 {
+    unsafe {
+        dm_mat_stack_pack_dirty_pbr(
+            stack,
+            out_base_argb,
+            out_aorm_argb,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            pixel_cap,
+            full_repack,
+            out_rect4,
+        )
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -6616,6 +6690,23 @@ mod tests {
             let pstack = dm_mat_stack_create(128, 128);
             let _f = dm_mat_stack_add_fill_layer(pstack, 0.5, 0.5, 0.5, 1.0, 0.0, 0.5, 0.0);
             let pl = dm_mat_stack_add_paint_layer(pstack);
+            let mut base_argb = vec![0u32; 128 * 128];
+            let mut aorm_argb = vec![0u32; 128 * 128];
+            let mut dirty_rect = [0u32; 4];
+            assert_eq!(
+                dm_mat_stack_pack_dirty_base_aorm(
+                    pstack,
+                    base_argb.as_mut_ptr(),
+                    aorm_argb.as_mut_ptr(),
+                    (128 * 128) as u32,
+                    1,
+                    dirty_rect.as_mut_ptr(),
+                ),
+                1
+            );
+            assert_eq!(dirty_rect, [0, 0, 128, 128]);
+
+            assert_eq!(dm_mat_stack_begin_paint_stroke(pstack, pl), 1);
             let hits = dm_mat_stack_paint_3d_material_dab(
                 pstack, scene, sph, pl,
                 front_v.px, front_v.py, front_v.pz,
@@ -6629,20 +6720,116 @@ mod tests {
                 std::ptr::null(), std::ptr::null(), std::ptr::null(),
             );
             assert!(hits > 0, "dab at front vertex must hit pixels");
-            assert_eq!(dm_mat_stack_evaluate_dirty(pstack), 1);
-            let mut rgba = vec![0u8; 128 * 128 * 4];
-            let written = dm_mat_stack_pack_channel_rgba8(pstack, 0, 1, rgba.as_mut_ptr(), rgba.len() as u32);
-            assert_eq!(written as usize, rgba.len());
-            let sample_px = |u: f32, v: f32| -> [u8; 3] {
+            assert_eq!(dm_mat_stack_end_paint_stroke(pstack), 1);
+            let mut dab_rect = [0u32; 4];
+            assert_eq!(
+                dm_mat_stack_pack_dirty_base_aorm(
+                    pstack,
+                    base_argb.as_mut_ptr(),
+                    aorm_argb.as_mut_ptr(),
+                    (128 * 128) as u32,
+                    0,
+                    dab_rect.as_mut_ptr(),
+                ),
+                1
+            );
+            assert!(
+                dab_rect[2] > 0 && dab_rect[3] > 0 && (dab_rect[2] < 128 || dab_rect[3] < 128),
+                "incremental dirty pack must only touch local dab sub-rect, got {dab_rect:?}"
+            );
+            let sample_argb = |u: f32, v: f32, buf: &[u32]| -> [u8; 3] {
                 let x = ((u.rem_euclid(1.0) * 128.0) as usize).min(127);
-                let y = ((v.rem_euclid(1.0) * 128.0) as usize).min(127);
-                let o = (y * 128 + x) * 4;
-                [rgba[o], rgba[o + 1], rgba[o + 2]]
+                let y = (((1.0 - v.rem_euclid(1.0)) * 128.0) as usize).min(127);
+                let px = buf[y * 128 + x];
+                [((px >> 16) & 0xFF) as u8, ((px >> 8) & 0xFF) as u8, (px & 0xFF) as u8]
             };
-            let front_rgb = sample_px(front_v.uv0_u, front_v.uv0_v);
-            let back_rgb = sample_px(back_v.uv0_u, back_v.uv0_v);
+            let front_rgb = sample_argb(front_v.uv0_u, front_v.uv0_v, &base_argb);
+            let back_rgb = sample_argb(back_v.uv0_u, back_v.uv0_v, &base_argb);
             assert!(front_rgb[0] > 200 && front_rgb[1] < 120, "front vertex must be painted red, got {front_rgb:?}");
             assert!((back_rgb[0] as i32 - back_rgb[2] as i32).abs() < 15, "back vertex must stay neutral grey, got {back_rgb:?}");
+
+            // Verify pixel-exact Paint Stroke Undo & Redo!
+            assert_eq!(dm_mat_stack_undo(pstack), 1, "paint stroke undo must succeed");
+            assert_eq!(
+                dm_mat_stack_pack_dirty_base_aorm(
+                    pstack,
+                    base_argb.as_mut_ptr(),
+                    aorm_argb.as_mut_ptr(),
+                    (128 * 128) as u32,
+                    0,
+                    dab_rect.as_mut_ptr(),
+                ),
+                1
+            );
+            let undone_rgb = sample_argb(front_v.uv0_u, front_v.uv0_v, &base_argb);
+            assert!(
+                (undone_rgb[0] as i32 - undone_rgb[2] as i32).abs() < 15,
+                "undone front vertex must revert to neutral grey, got {undone_rgb:?}"
+            );
+            assert_eq!(dm_mat_stack_redo(pstack), 1, "paint stroke redo must succeed");
+            assert_eq!(
+                dm_mat_stack_pack_dirty_base_aorm(
+                    pstack,
+                    base_argb.as_mut_ptr(),
+                    aorm_argb.as_mut_ptr(),
+                    (128 * 128) as u32,
+                    0,
+                    dab_rect.as_mut_ptr(),
+                ),
+                1
+            );
+            let redone_rgb = sample_argb(front_v.uv0_u, front_v.uv0_v, &base_argb);
+            assert!(
+                redone_rgb[0] > 200 && redone_rgb[1] < 120,
+                "redone front vertex must restore red paint, got {redone_rgb:?}"
+            );
+
+            // Verify 3D triplanar material painting produces real Height->Normal bumps AND zero white seam freeze!
+            let mut pat_base = vec![0i32; 32 * 32];
+            let mut pat_aorm = vec![0i32; 32 * 32];
+            for py in 0..32 {
+                for px in 0..32 {
+                    let stripe = if (px / 4) % 2 == 0 { 1 } else { 0 };
+                    let bc = if stripe != 0 { 0xFF8C5A34u32 } else { 0xFF3A2212u32 };
+                    let ht = if stripe != 0 { 230u32 } else { 30u32 };
+                    pat_base[py * 32 + px] = bc as i32;
+                    pat_aorm[py * 32 + px] = ((ht << 24) | (255u32 << 16) | (150u32 << 8)) as i32;
+                }
+            }
+            let pat_hits = dm_mat_stack_paint_3d_material_dab(
+                pstack, scene, sph, pl,
+                front_v.px, front_v.py, front_v.pz,
+                0x1F,
+                1.0, 1.0, 1.0, 1.0, 0.0, 0.5, 0.5,
+                0.45, 1.0, 0,
+                0, 0.0, 0.0, 0.0,
+                1, 1,
+                0, 2.0,
+                32, 32,
+                pat_base.as_ptr(), pat_aorm.as_ptr(), std::ptr::null(),
+            );
+            assert!(pat_hits > 0, "material pattern dab must hit pixels");
+            let mut normal_argb = vec![0u32; 128 * 128];
+            let mut em_argb = vec![0u32; 128 * 128];
+            assert_eq!(
+                dm_mat_stack_pack_dirty_pbr(
+                    pstack,
+                    base_argb.as_mut_ptr(),
+                    aorm_argb.as_mut_ptr(),
+                    normal_argb.as_mut_ptr(),
+                    em_argb.as_mut_ptr(),
+                    (128 * 128) as u32,
+                    1,
+                    dab_rect.as_mut_ptr(),
+                ),
+                1
+            );
+            let bumped_px = normal_argb.iter().filter(|&&px| {
+                let nx = ((px >> 16) & 0xFF) as i32;
+                let ny = ((px >> 8) & 0xFF) as i32;
+                (nx - 128).abs() > 10 || (ny - 128).abs() > 10
+            }).count();
+            assert!(bumped_px > 20, "painting material height map must synthesize non-flat tangent normals, got {bumped_px}");
 
             // 5. Verify UV island select + transform + orient + undo round-trip.
             let sel_tris = dm_uv_select_island_at(scene, sph, front_v.uv0_u, front_v.uv0_v, 0);

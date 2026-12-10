@@ -39,6 +39,10 @@ impl RayBvh {
         self.valid = false;
     }
 
+    pub fn is_valid(&self) -> bool {
+        self.valid && !self.packets.is_empty() && self.root != ZIG_NO_HIT
+    }
+
     /// Parallel O(T) zero-copy 2-pass radix Morton-bitplane quantized `Bvh8` + Level-4 LCA `root_grid` build.
     pub fn build(&mut self, geom: &GeometryStore) {
         let tc = geom.tri_count();
@@ -301,6 +305,68 @@ impl RayBvh {
                 t_max,
             ) != 0
         }
+    }
+
+    /// Collects all triangle indices whose BVH8 leaf packet overlaps sphere `(center, radius)` in O(log N + k).
+    /// Returns `false` if the BVH is not built/valid so callers can fall back cleanly.
+    pub fn query_sphere(&self, center: [f32; 3], radius: f32, out_tris: &mut Vec<u32>) -> bool {
+        out_tris.clear();
+        if !self.valid || self.packets.is_empty() || self.root == ZIG_NO_HIT {
+            return false;
+        }
+        let r2 = radius * radius;
+        if (self.root & LEAF_BIT) != 0 {
+            let p_idx = (self.root & !LEAF_BIT) as usize;
+            if let Some(pkt) = self.packets.get(p_idx) {
+                for &tid in &pkt.tri_id {
+                    if tid != ZIG_NO_HIT {
+                        out_tris.push(tid);
+                    }
+                }
+            }
+            return true;
+        }
+
+        let mut stack = [0u32; 128];
+        let mut sp = 1usize;
+        stack[0] = self.root;
+        while sp > 0 {
+            sp -= 1;
+            let n_idx = stack[sp] as usize;
+            let Some(node) = self.nodes.get(n_idx) else { continue; };
+            let (ox, oy, oz) = (node.origin_x, node.origin_y, node.origin_z);
+            let (sx, sy, sz) = (node.scale_x, node.scale_y, node.scale_z);
+            for lane in 0..8 {
+                let ch = node.child[lane];
+                if ch == ZIG_NO_HIT { continue; }
+                let min_x = ox + node.qmin_x[lane] as f32 * sx;
+                let max_x = ox + node.qmax_x[lane] as f32 * sx;
+                let min_y = oy + node.qmin_y[lane] as f32 * sy;
+                let max_y = oy + node.qmax_y[lane] as f32 * sy;
+                let min_z = oz + node.qmin_z[lane] as f32 * sz;
+                let max_z = oz + node.qmax_z[lane] as f32 * sz;
+
+                let dx = if center[0] < min_x { min_x - center[0] } else if center[0] > max_x { center[0] - max_x } else { 0.0 };
+                let dy = if center[1] < min_y { min_y - center[1] } else if center[1] > max_y { center[1] - max_y } else { 0.0 };
+                let dz = if center[2] < min_z { min_z - center[2] } else if center[2] > max_z { center[2] - max_z } else { 0.0 };
+                if dx * dx + dy * dy + dz * dz > r2 { continue; }
+
+                if (ch & LEAF_BIT) != 0 {
+                    let p_idx = (ch & !LEAF_BIT) as usize;
+                    if let Some(pkt) = self.packets.get(p_idx) {
+                        for &tid in &pkt.tri_id {
+                            if tid != ZIG_NO_HIT {
+                                out_tris.push(tid);
+                            }
+                        }
+                    }
+                } else if sp < stack.len() {
+                    stack[sp] = ch;
+                    sp += 1;
+                }
+            }
+        }
+        true
     }
 
     #[inline]
@@ -828,5 +894,55 @@ pub fn parallel_radix_sort_pairs(pairs: &mut Vec<(u32, u32)>) {
         });
 
         std::mem::swap(pairs, &mut scratch);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::primitives::make_icosphere;
+
+    #[test]
+    fn query_sphere_visits_local_subset_and_matches_bruteforce() {
+        let mut mesh = make_icosphere(1.0, 5); // 20,480 triangles
+        mesh.ensure_ray_bvh();
+        let center = [0.0f32, 0.0, 1.0];
+        let radius = 0.08f32;
+        let mut cand = Vec::new();
+        assert!(mesh.ray_bvh.query_sphere(center, radius, &mut cand));
+        assert!(
+            cand.len() < mesh.geom.tri_count() / 20,
+            "BVH sphere query must prune >95% of triangles, got {} of {}",
+            cand.len(),
+            mesh.geom.tri_count()
+        );
+
+        let r2 = radius * radius;
+        let g = &mesh.geom;
+        let mut brute_hits = 0usize;
+        for t in 0..g.tri_count() {
+            let tb = t * 3;
+            let (a, b, c) = (
+                g.tri_indices[tb] as usize,
+                g.tri_indices[tb + 1] as usize,
+                g.tri_indices[tb + 2] as usize,
+            );
+            let minx = g.px[a].min(g.px[b]).min(g.px[c]);
+            let maxx = g.px[a].max(g.px[b]).max(g.px[c]);
+            let miny = g.py[a].min(g.py[b]).min(g.py[c]);
+            let maxy = g.py[a].max(g.py[b]).max(g.py[c]);
+            let minz = g.pz[a].min(g.pz[b]).min(g.pz[c]);
+            let maxz = g.pz[a].max(g.pz[b]).max(g.pz[c]);
+            let dx = (center[0] - center[0].clamp(minx, maxx)).abs();
+            let dy = (center[1] - center[1].clamp(miny, maxy)).abs();
+            let dz = (center[2] - center[2].clamp(minz, maxz)).abs();
+            if dx * dx + dy * dy + dz * dz <= r2 {
+                brute_hits += 1;
+                assert!(
+                    cand.contains(&(t as u32)),
+                    "BVH query_sphere missed intersecting triangle {t}"
+                );
+            }
+        }
+        assert!(brute_hits > 0);
     }
 }
