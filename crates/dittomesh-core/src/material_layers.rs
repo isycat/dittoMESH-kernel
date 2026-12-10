@@ -1187,6 +1187,14 @@ struct ActivePaintStrokeUndo {
     saved: HashMap<usize, SavedPaintPixel>,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct StrokeTangentFrame {
+    last_pos: [f32; 3],
+    tangent: [f32; 3],
+    bitangent: [f32; 3],
+    uv_offset: [f32; 2],
+}
+
 /// Complete Photoshop / Substance Painter / Substance Designer Layered PBR Material Stack
 /// with **16-bit/32-bit HDR color depths**, **ACEScg/Rec.2020/sRGB color spaces**, and **arbitrary Custom Channels**!
 #[derive(Debug, Clone)]
@@ -1220,6 +1228,8 @@ pub struct MaterialLayerStack {
     uv_gutter_key: (usize, usize, u64),
     /// Active multi-dab interactive paint stroke recorder (flushed into one atomic `MaterialUndoPatch` on stroke end).
     stroke_undo: Option<ActivePaintStrokeUndo>,
+    /// Per-symmetry-copy parallel-transported brush tangent frames for seamless brush-relative pattern wrapping.
+    stroke_tangents: Vec<StrokeTangentFrame>,
     /// O(dirty) Undo / Redo history stacks for interactive painting & mask strokes!
     pub undo_stack: Vec<MaterialUndoPatch>,
     pub redo_stack: Vec<MaterialUndoPatch>,
@@ -1247,6 +1257,7 @@ impl MaterialLayerStack {
             uv_gutter_source: Vec::new(),
             uv_gutter_key: (0, 0, 0),
             stroke_undo: None,
+            stroke_tangents: Vec::new(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
         }
@@ -1420,6 +1431,7 @@ impl MaterialLayerStack {
         if !is_paint {
             return false;
         }
+        self.stroke_tangents.clear();
         self.stroke_undo = Some(ActivePaintStrokeUndo {
             layer_id,
             rect: None,
@@ -1430,6 +1442,7 @@ impl MaterialLayerStack {
 
     /// Finalizes the active interactive paint stroke into a single O(dirty) undo patch.
     pub fn end_paint_stroke(&mut self) -> bool {
+        self.stroke_tangents.clear();
         let Some(stroke) = self.stroke_undo.take() else { return false; };
         let Some([x0, y0, x1, y1]) = stroke.rect else { return false; };
         if stroke.saved.is_empty() || x0 >= x1 || y0 >= y1 {
@@ -1695,22 +1708,28 @@ impl MaterialLayerStack {
         self.sync_uv_gutter(mesh);
         let w = self.width;
         let h = self.height;
-        let world_scale = tiling.max(0.05) * 0.65;
+        let ext = mesh.geom.aabb.extent();
+        let obj_size = ext[0].max(ext[1]).max(ext[2]);
+        let ref_size = if obj_size.is_finite() && obj_size > 1e-3 { obj_size } else { 2.0 };
+        let pattern_scale = tiling.max(0.05) / (ref_size * 0.75);
         let mut stroke_undo = if self.stroke_undo.as_ref().map(|u| u.layer_id) == Some(layer_id) {
             self.stroke_undo.take()
         } else {
             None
         };
+        let mut stroke_tangents = std::mem::take(&mut self.stroke_tangents);
         let Some(layer) = self.get_layer_mut(layer_id) else {
             if stroke_undo.is_some() {
                 self.stroke_undo = stroke_undo;
             }
+            self.stroke_tangents = stroke_tangents;
             return 0;
         };
         let MaterialLayerKind::Paint { channels, paint_alpha } = &mut layer.kind else {
             if stroke_undo.is_some() {
                 self.stroke_undo = stroke_undo;
             }
+            self.stroke_tangents = stroke_tangents;
             return 0;
         };
 
@@ -1747,9 +1766,23 @@ impl MaterialLayerStack {
         let has_corner_uvs = mesh.attrs.get_vec2(AttrDomain::Corner, semantic::UV0).is_some_and(|u| u.len() == tc * 3);
         let fallback_uvs = if has_corner_uvs { None } else { Some(mesh.extract_triangle_uvs()) };
         let bvh_ref = mesh.ray_bvh.is_valid().then_some(&mesh.ray_bvh);
+        let reset_frames = stroke_tangents.len() != centers.len();
+        if reset_frames {
+            stroke_tangents.clear();
+        }
         let mut total_hits = 0u32;
         let mut union_rect: Option<[u32; 4]> = None;
-        for cpos in centers {
+        for (ci, cpos) in centers.into_iter().enumerate() {
+            let local_n = estimate_local_surface_normal(&mesh.geom, bvh_ref, cpos, brush.radius);
+            let frame = if ci < stroke_tangents.len() {
+                let next = advance_tangent_frame(stroke_tangents[ci], cpos, local_n, pattern_scale);
+                stroke_tangents[ci] = next;
+                next
+            } else {
+                let init = init_tangent_frame(cpos, local_n);
+                stroke_tangents.push(init);
+                init
+            };
             let (hits, rect) = rasterize_3d_dab_generic(
                 &mesh.geom,
                 &mesh.attrs,
@@ -1764,7 +1797,7 @@ impl MaterialLayerStack {
                 SymmetryFlags::NONE,
                 brush.front_face_normal,
                 brush.front_face_min_dot,
-                |idx, wt, world_pos, world_nrm| {
+                |idx, wt, world_pos, _world_nrm| {
                     if let Some(su) = &mut stroke_undo {
                         su.saved.entry(idx).or_insert((
                             paint_alpha.data[idx],
@@ -1788,7 +1821,7 @@ impl MaterialLayerStack {
                     paint_alpha.data[idx] = [new_a, new_a, new_a, 1.0];
 
                     let (bc, mt, rg, ht, em) = if let Some(m) = maps {
-                        sample_pbr_triplanar(m, world_pos, world_nrm, world_scale)
+                        sample_pbr_tangent_wrap(m, world_pos, frame, pattern_scale)
                     } else {
                         (brush.base_color, brush.metallic, brush.roughness, brush.height, brush.emissive)
                     };
@@ -1843,6 +1876,7 @@ impl MaterialLayerStack {
         }
         if stroke_undo.is_some() {
             self.stroke_undo = stroke_undo;
+            self.stroke_tangents = stroke_tangents;
         }
         total_hits
     }
@@ -3738,51 +3772,119 @@ fn eval_falloff_curve(curve: FalloffCurve, d_norm: f32) -> f32 {
     }
 }
 
-/// Seamless 3D triplanar PBR material sampling in world space so painted patterns flow across
-/// UV island seams with zero discontinuities and uniform real-world scale.
 #[inline]
-fn sample_pbr_triplanar(
+fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn estimate_local_surface_normal(
+    geom: &GeometryStore,
+    ray_bvh: Option<&crate::ray_bvh::RayBvh>,
+    center: [f32; 3],
+    radius: f32,
+) -> [f32; 3] {
+    let tc = geom.tri_count();
+    let probe_r = radius.clamp(0.02, 0.35);
+    let r2 = probe_r * probe_r;
+    let mut cand: Vec<u32> = Vec::new();
+    let use_bvh = ray_bvh.is_some_and(|bvh| bvh.query_sphere(center, probe_r, &mut cand));
+    let n_iter = if use_bvh { cand.len() } else { tc };
+    let mut sum = [0.0f32; 3];
+    for i in 0..n_iter {
+        let t = if use_bvh { cand[i] as usize } else { i };
+        if t >= tc { continue; }
+        let tb = t * 3;
+        for k in 0..3 {
+            let v = geom.tri_indices[tb + k] as usize;
+            let dx = geom.px[v] - center[0];
+            let dy = geom.py[v] - center[1];
+            let dz = geom.pz[v] - center[2];
+            let d2 = dx * dx + dy * dy + dz * dz;
+            if d2 <= r2 {
+                let w = 1.0 / (d2 + 1e-4);
+                sum[0] += geom.nx[v] * w;
+                sum[1] += geom.ny[v] * w;
+                sum[2] += geom.nz[v] * w;
+            }
+        }
+    }
+    let len = (sum[0] * sum[0] + sum[1] * sum[1] + sum[2] * sum[2]).sqrt();
+    if len > 1e-5 {
+        [sum[0] / len, sum[1] / len, sum[2] / len]
+    } else {
+        [0.0, 0.0, 1.0]
+    }
+}
+
+fn init_tangent_frame(pos: [f32; 3], normal: [f32; 3]) -> StrokeTangentFrame {
+    let n = normalize3(normal);
+    let up = if n[1].abs() < 0.92 { [0.0, 1.0, 0.0] } else { [0.0, 0.0, 1.0] };
+    let t = normalize3(cross3(up, n));
+    let b = normalize3(cross3(n, t));
+    StrokeTangentFrame {
+        last_pos: pos,
+        tangent: t,
+        bitangent: b,
+        uv_offset: [0.0, 0.0],
+    }
+}
+
+/// Parallel-transports the brush tangent frame along the curved surface from `prev` to `(pos, normal)`
+/// and advances the relative UV offset by the geodesic step so patterns stay razor-sharp, seamless
+/// across UV island seams, and continuous across every dab without world-alignment or triplanar ghosting.
+fn advance_tangent_frame(
+    prev: StrokeTangentFrame,
+    pos: [f32; 3],
+    normal: [f32; 3],
+    scale: f32,
+) -> StrokeTangentFrame {
+    let n = normalize3(normal);
+    let proj = dot3(prev.tangent, n);
+    let raw_t = [
+        prev.tangent[0] - n[0] * proj,
+        prev.tangent[1] - n[1] * proj,
+        prev.tangent[2] - n[2] * proj,
+    ];
+    let t_len = (raw_t[0] * raw_t[0] + raw_t[1] * raw_t[1] + raw_t[2] * raw_t[2]).sqrt();
+    let t = if t_len > 1e-4 {
+        [raw_t[0] / t_len, raw_t[1] / t_len, raw_t[2] / t_len]
+    } else {
+        let up = if n[1].abs() < 0.92 { [0.0, 1.0, 0.0] } else { [0.0, 0.0, 1.0] };
+        normalize3(cross3(up, n))
+    };
+    let b = normalize3(cross3(n, t));
+    let dp = [pos[0] - prev.last_pos[0], pos[1] - prev.last_pos[1], pos[2] - prev.last_pos[2]];
+    let t_mid = normalize3([prev.tangent[0] + t[0], prev.tangent[1] + t[1], prev.tangent[2] + t[2]]);
+    let b_mid = normalize3([prev.bitangent[0] + b[0], prev.bitangent[1] + b[1], prev.bitangent[2] + b[2]]);
+    StrokeTangentFrame {
+        last_pos: pos,
+        tangent: t,
+        bitangent: b,
+        uv_offset: [
+            prev.uv_offset[0] + dot3(dp, t_mid) * scale,
+            prev.uv_offset[1] + dot3(dp, b_mid) * scale,
+        ],
+    }
+}
+
+/// Brush-relative tangent-wrap PBR material sampling (Substance Painter `Tangent | Wrap` projection):
+/// single crisp sample per texel, continuous across UV seams and curved strokes, never world-locked.
+#[inline]
+fn sample_pbr_tangent_wrap(
     m: &PbrTextureSet,
     pos: [f32; 3],
-    nrm: [f32; 3],
+    frame: StrokeTangentFrame,
     scale: f32,
 ) -> ([f32; 4], f32, f32, f32, [f32; 3]) {
-    let ax = nrm[0].abs();
-    let ay = nrm[1].abs();
-    let az = nrm[2].abs();
-    let mut wx = ax * ax; wx *= wx;
-    let mut wy = ay * ay; wy *= wy;
-    let mut wz = az * az; wz *= wz;
-    let sum = (wx + wy + wz).max(1e-6);
-    wx /= sum;
-    wy /= sum;
-    wz /= sum;
-
-    let mut bc = [0.0f32; 4];
-    let mut mt = 0.0f32;
-    let mut rg = 0.0f32;
-    let mut ht = 0.0f32;
-    let mut em = [0.0f32; 3];
-
-    let mut acc = |u: f32, v: f32, w: f32| {
-        if w < 0.01 { return; }
-        let sbc = m.base_color.sample_wrap(u, v);
-        bc[0] += sbc[0] * w;
-        bc[1] += sbc[1] * w;
-        bc[2] += sbc[2] * w;
-        mt += m.metallic.sample_wrap(u, v)[0] * w;
-        rg += m.roughness.sample_wrap(u, v)[0] * w;
-        ht += m.height.sample_wrap(u, v)[0] * w;
-        let sem = m.emissive.sample_wrap(u, v);
-        em[0] += sem[0] * w;
-        em[1] += sem[1] * w;
-        em[2] += sem[2] * w;
-    };
-    acc(pos[2] * scale, pos[1] * scale, wx);
-    acc(pos[0] * scale, pos[2] * scale, wy);
-    acc(pos[0] * scale, pos[1] * scale, wz);
-    bc[3] = 1.0;
-    (bc, mt, rg, ht, em)
+    let rel = [pos[0] - frame.last_pos[0], pos[1] - frame.last_pos[1], pos[2] - frame.last_pos[2]];
+    let u = (frame.uv_offset[0] + dot3(rel, frame.tangent) * scale).rem_euclid(1.0);
+    let v = (frame.uv_offset[1] + dot3(rel, frame.bitangent) * scale).rem_euclid(1.0);
+    let bc = m.base_color.sample_wrap(u, v);
+    let mt = m.metallic.sample_wrap(u, v)[0];
+    let rg = m.roughness.sample_wrap(u, v)[0];
+    let ht = m.height.sample_wrap(u, v)[0];
+    let sem = m.emissive.sample_wrap(u, v);
+    (bc, mt, rg, ht, [sem[0], sem[1], sem[2]])
 }
 
 #[allow(clippy::too_many_arguments)]
