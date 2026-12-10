@@ -1178,6 +1178,15 @@ impl Default for MultiChannelBrush {
     }
 }
 
+type SavedPaintPixel = ([f32; 4], [f32; 4], [f32; 4], [f32; 4], [f32; 4], [f32; 4]);
+
+#[derive(Debug, Clone)]
+struct ActivePaintStrokeUndo {
+    layer_id: u32,
+    rect: Option<[u32; 4]>,
+    saved: HashMap<usize, SavedPaintPixel>,
+}
+
 /// Complete Photoshop / Substance Painter / Substance Designer Layered PBR Material Stack
 /// with **16-bit/32-bit HDR color depths**, **ACEScg/Rec.2020/sRGB color spaces**, and **arbitrary Custom Channels**!
 #[derive(Debug, Clone)]
@@ -1203,6 +1212,10 @@ pub struct MaterialLayerStack {
     next_id: u32,
     /// Pending dirty rect `(x0, y0, x1, y1)` for O(dirty) sub-millisecond incremental compositing!
     pub dirty_rect: Option<[u32; 4]>,
+    /// Union of composited dirty rects since the last GPU/pack readback, enabling O(dirty) partial texture upload.
+    pub last_eval_rect: Option<[u32; 4]>,
+    /// Active multi-dab interactive paint stroke recorder (flushed into one atomic `MaterialUndoPatch` on stroke end).
+    stroke_undo: Option<ActivePaintStrokeUndo>,
     /// O(dirty) Undo / Redo history stacks for interactive painting & mask strokes!
     pub undo_stack: Vec<MaterialUndoPatch>,
     pub redo_stack: Vec<MaterialUndoPatch>,
@@ -1226,9 +1239,150 @@ impl MaterialLayerStack {
             height_normal_strength: 2.2,
             next_id: 1,
             dirty_rect: Some([0, 0, w, h]),
+            last_eval_rect: Some([0, 0, w, h]),
+            stroke_undo: None,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
         }
+    }
+
+    /// Starts an atomic interactive paint stroke on `layer_id` so every dab before `end_paint_stroke()`
+    /// collapses into a single O(dirty) `MaterialUndoPatch`.
+    pub fn begin_paint_stroke(&mut self, layer_id: u32) -> bool {
+        if self.stroke_undo.is_some() {
+            self.end_paint_stroke();
+        }
+        let is_paint = self.get_layer_mut(layer_id)
+            .map(|l| matches!(l.kind, MaterialLayerKind::Paint { .. }))
+            .unwrap_or(false);
+        if !is_paint {
+            return false;
+        }
+        self.stroke_undo = Some(ActivePaintStrokeUndo {
+            layer_id,
+            rect: None,
+            saved: HashMap::new(),
+        });
+        true
+    }
+
+    /// Finalizes the active interactive paint stroke into a single O(dirty) undo patch.
+    pub fn end_paint_stroke(&mut self) -> bool {
+        let Some(stroke) = self.stroke_undo.take() else { return false; };
+        let Some([x0, y0, x1, y1]) = stroke.rect else { return false; };
+        if stroke.saved.is_empty() || x0 >= x1 || y0 >= y1 {
+            return false;
+        }
+        let wu = self.width as usize;
+        let Some(layer) = self.get_layer_mut(stroke.layer_id) else { return false; };
+        let MaterialLayerKind::Paint { channels, paint_alpha } = &layer.kind else { return false; };
+        let cap = ((x1 - x0) * (y1 - y0)) as usize;
+        let (mut ppa, mut pbc, mut pmt, mut prg, mut pht, mut pem) = (
+            Vec::with_capacity(cap), Vec::with_capacity(cap), Vec::with_capacity(cap),
+            Vec::with_capacity(cap), Vec::with_capacity(cap), Vec::with_capacity(cap),
+        );
+        let mut p_custom: BTreeMap<String, Vec<[f32; 4]>> = BTreeMap::new();
+        for (cname, ctex) in &channels.custom {
+            let mut v = Vec::with_capacity(cap);
+            for y in y0..y1 {
+                let row = y as usize * wu;
+                for x in x0..x1 {
+                    v.push(ctex.data[row + x as usize]);
+                }
+            }
+            p_custom.insert(cname.clone(), v);
+        }
+        for y in y0..y1 {
+            let row = y as usize * wu;
+            for x in x0..x1 {
+                let i = row + x as usize;
+                if let Some(&(pa, bc, mt, rg, ht, em)) = stroke.saved.get(&i) {
+                    ppa.push(pa); pbc.push(bc); pmt.push(mt);
+                    prg.push(rg); pht.push(ht); pem.push(em);
+                } else {
+                    ppa.push(paint_alpha.data[i]);
+                    pbc.push(channels.base_color.data[i]);
+                    pmt.push(channels.metallic.data[i]);
+                    prg.push(channels.roughness.data[i]);
+                    pht.push(channels.height.data[i]);
+                    pem.push(channels.emissive.data[i]);
+                }
+            }
+        }
+        self.undo_stack.push(MaterialUndoPatch {
+            layer_id: stroke.layer_id,
+            is_mask: false,
+            rect: [x0, y0, x1, y1],
+            prev_alpha: ppa,
+            prev_bc: pbc,
+            prev_mt: pmt,
+            prev_rg: prg,
+            prev_ht: pht,
+            prev_em: pem,
+            prev_custom: p_custom,
+        });
+        self.redo_stack.clear();
+        true
+    }
+
+    /// Evaluates any pending dirty region and packs ONLY the changed sub-rect directly into caller-owned
+    /// top-down `0xAARRGGBB` BaseColor (sRGB) and AORM (linear AO/Roughness/Metallic) buffers with zero heap allocations.
+    /// Returns the flipped top-down dirty rect `[x, y, width, height]` ready for partial `glTexSubImage2D`.
+    pub fn pack_dirty_base_aorm_argb_flipped(
+        &mut self,
+        out_base: &mut [u32],
+        out_aorm: &mut [u32],
+        full_repack: bool,
+    ) -> [u32; 4] {
+        let w = self.width;
+        let h = self.height;
+        let needed = (w as usize) * (h as usize);
+        if out_base.len() < needed || out_aorm.len() < needed {
+            return [0, 0, 0, 0];
+        }
+        if self.dirty_rect.is_some() {
+            self.evaluate_dirty();
+        }
+        let [x0, y0, x1, y1] = if full_repack {
+            self.last_eval_rect = None;
+            [0, 0, w, h]
+        } else {
+            let Some(r) = self.last_eval_rect.take() else {
+                return [0, 0, 0, 0];
+            };
+            r
+        };
+        let x0 = x0.min(w);
+        let y0 = y0.min(h);
+        let x1 = x1.min(w);
+        let y1 = y1.min(h);
+        if x0 >= x1 || y0 >= y1 {
+            return [0, 0, 0, 0];
+        }
+        let wu = w as usize;
+        let bc_data = &self.composite.base_color.data;
+        let ao_data = &self.composite.ao.data;
+        let rg_data = &self.composite.roughness.data;
+        let mt_data = &self.composite.metallic.data;
+        for y in y0..y1 {
+            let src_row = y as usize * wu;
+            let dst_row = (h - 1 - y) as usize * wu;
+            for x in x0..x1 {
+                let xu = x as usize;
+                let si = src_row + xu;
+                let di = dst_row + xu;
+                let bc = bc_data[si];
+                let r = linear_to_srgb_u8(bc[0]);
+                let g = linear_to_srgb_u8(bc[1]);
+                let b = linear_to_srgb_u8(bc[2]);
+                out_base[di] = 0xFF00_0000 | (r << 16) | (g << 8) | b;
+                let ao = linear_to_u8(ao_data[si][0]);
+                let rg = linear_to_u8(rg_data[si][0]);
+                let mt = linear_to_u8(mt_data[si][0]);
+                out_aorm[di] = 0xFF00_0000 | (ao << 16) | (rg << 8) | mt;
+            }
+        }
+        [x0, h - y1, x1 - x0, y1 - y0]
     }
 
     /// Creates a stack configured for explicit bit depth (`U16Unorm`, `F16Half`, `F32Float`, etc.) and color space (`AcesCg`, etc.).
@@ -1348,8 +1502,23 @@ impl MaterialLayerStack {
         let inv_w = 1.0 / w.max(1) as f32;
         let inv_h = 1.0 / h.max(1) as f32;
         let tile = tiling.max(0.05);
-        let Some(layer) = self.get_layer_mut(layer_id) else { return 0; };
-        let MaterialLayerKind::Paint { channels, paint_alpha } = &mut layer.kind else { return 0; };
+        let mut stroke_undo = if self.stroke_undo.as_ref().map(|u| u.layer_id) == Some(layer_id) {
+            self.stroke_undo.take()
+        } else {
+            None
+        };
+        let Some(layer) = self.get_layer_mut(layer_id) else {
+            if stroke_undo.is_some() {
+                self.stroke_undo = stroke_undo;
+            }
+            return 0;
+        };
+        let MaterialLayerKind::Paint { channels, paint_alpha } = &mut layer.kind else {
+            if stroke_undo.is_some() {
+                self.stroke_undo = stroke_undo;
+            }
+            return 0;
+        };
 
         let mut centers: Vec<[f32; 3]> = Vec::with_capacity(16);
         let base_rel = [center[0] - sym_origin[0], center[1] - sym_origin[1], center[2] - sym_origin[2]];
@@ -1380,14 +1549,18 @@ impl MaterialLayerStack {
             }
         }
 
-        let tri_uvs = mesh.extract_triangle_uvs();
+        let tc = mesh.geom.tri_count();
+        let has_corner_uvs = mesh.attrs.get_vec2(AttrDomain::Corner, semantic::UV0).is_some_and(|u| u.len() == tc * 3);
+        let fallback_uvs = if has_corner_uvs { None } else { Some(mesh.extract_triangle_uvs()) };
+        let bvh_ref = mesh.ray_bvh.is_valid().then_some(&mesh.ray_bvh);
         let mut total_hits = 0u32;
         let mut union_rect: Option<[u32; 4]> = None;
         for cpos in centers {
             let (hits, rect) = rasterize_3d_dab_generic(
                 &mesh.geom,
                 &mesh.attrs,
-                Some(&tri_uvs),
+                fallback_uvs.as_deref(),
+                bvh_ref,
                 w,
                 h,
                 cpos,
@@ -1398,6 +1571,16 @@ impl MaterialLayerStack {
                 None,
                 0.0,
                 |idx, wt| {
+                    if let Some(su) = &mut stroke_undo {
+                        su.saved.entry(idx).or_insert((
+                            paint_alpha.data[idx],
+                            channels.base_color.data[idx],
+                            channels.metallic.data[idx],
+                            channels.roughness.data[idx],
+                            channels.height.data[idx],
+                            channels.emissive.data[idx],
+                        ));
+                    }
                     if eraser {
                         let cur_a = paint_alpha.data[idx][0];
                         let next_a = (cur_a * (1.0 - wt)).clamp(0.0, 1.0);
@@ -1462,11 +1645,33 @@ impl MaterialLayerStack {
             }
         }
         if let Some([x0, y0, x1, y1]) = union_rect {
-            let padded = dilate_paint_layer_rect(channels, paint_alpha, w, h, [x0, y0, x1, y1], 2);
+            let padded = dilate_paint_layer_rect(
+                channels,
+                paint_alpha,
+                w,
+                h,
+                [x0, y0, x1, y1],
+                2,
+                stroke_undo.as_mut().map(|u| &mut u.saved),
+            );
+            if let Some(su) = &mut stroke_undo {
+                su.rect = Some(match su.rect {
+                    Some([ax0, ay0, ax1, ay1]) => [
+                        ax0.min(padded[0]),
+                        ay0.min(padded[1]),
+                        ax1.max(padded[2]),
+                        ay1.max(padded[3]),
+                    ],
+                    None => padded,
+                });
+            }
             if let Some(l) = self.get_layer_mut(layer_id) {
                 l.cache_dirty = true;
             }
             self.mark_dirty_rect(padded[0], padded[1], padded[2], padded[3]);
+        }
+        if stroke_undo.is_some() {
+            self.stroke_undo = stroke_undo;
         }
         total_hits
     }
@@ -1504,11 +1709,15 @@ impl MaterialLayerStack {
         let Some(layer) = self.get_layer_mut(layer_id) else { return 0; };
         let MaterialLayerKind::Paint { channels, paint_alpha } = &mut layer.kind else { return 0; };
         let ctex = channels.custom.entry(channel_name.to_string()).or_insert_with(|| Tex2D::new(w, h, def_val));
-        let tri_uvs = mesh.extract_triangle_uvs();
+        let tc = mesh.geom.tri_count();
+        let has_corner_uvs = mesh.attrs.get_vec2(AttrDomain::Corner, semantic::UV0).is_some_and(|u| u.len() == tc * 3);
+        let fallback_uvs = if has_corner_uvs { None } else { Some(mesh.extract_triangle_uvs()) };
+        let bvh_ref = mesh.ray_bvh.is_valid().then_some(&mesh.ray_bvh);
         let (hits, rect) = rasterize_3d_dab_generic(
             &mesh.geom,
             &mesh.attrs,
-            Some(&tri_uvs),
+            fallback_uvs.as_deref(),
+            bvh_ref,
             w,
             h,
             center,
@@ -1949,11 +2158,15 @@ impl MaterialLayerStack {
         let Some(layer) = self.get_layer_mut(layer_id) else { return 0; };
         let MaterialLayerKind::Paint { channels, paint_alpha } = &mut layer.kind else { return 0; };
 
-        let tri_uvs = mesh.extract_triangle_uvs();
+        let tc = mesh.geom.tri_count();
+        let has_corner_uvs = mesh.attrs.get_vec2(AttrDomain::Corner, semantic::UV0).is_some_and(|u| u.len() == tc * 3);
+        let fallback_uvs = if has_corner_uvs { None } else { Some(mesh.extract_triangle_uvs()) };
+        let bvh_ref = mesh.ray_bvh.is_valid().then_some(&mesh.ray_bvh);
         let (hits, rect) = rasterize_3d_dab_generic(
             &mesh.geom,
             &mesh.attrs,
-            Some(&tri_uvs),
+            fallback_uvs.as_deref(),
+            bvh_ref,
             w,
             h,
             center,
@@ -2183,13 +2396,17 @@ impl MaterialLayerStack {
         let MaterialLayerKind::Paint { channels, paint_alpha } = &mut layer.kind else { return 0; };
 
         // O(dirty) zero-full-clone undo capture: saves ONLY the pixels actually modified by this dab!
-        let mut undo_saved: HashMap<usize, ([f32; 4], [f32; 4], [f32; 4], [f32; 4], [f32; 4], [f32; 4])> = HashMap::new();
-        let tri_uvs = mesh.extract_triangle_uvs();
+        let mut undo_saved: HashMap<usize, SavedPaintPixel> = HashMap::new();
+        let tc = mesh.geom.tri_count();
+        let has_corner_uvs = mesh.attrs.get_vec2(AttrDomain::Corner, semantic::UV0).is_some_and(|u| u.len() == tc * 3);
+        let fallback_uvs = if has_corner_uvs { None } else { Some(mesh.extract_triangle_uvs()) };
+        let bvh_ref = mesh.ray_bvh.is_valid().then_some(&mesh.ray_bvh);
         let inv_r = 1.0 / brush.radius.max(1e-5);
         let (hits, rect) = rasterize_3d_dab_generic(
             &mesh.geom,
             &mesh.attrs,
-            Some(&tri_uvs),
+            fallback_uvs.as_deref(),
+            bvh_ref,
             w,
             h,
             center,
@@ -2682,11 +2899,15 @@ impl MaterialLayerStack {
         layer.mask.enabled = true;
         let bmp = layer.mask.bitmap.get_or_insert_with(|| Tex2D::new_gray(w, h, 0.0));
         let tv = target_value.clamp(0.0, 1.0);
-        let tri_uvs = mesh.extract_triangle_uvs();
+        let tc = mesh.geom.tri_count();
+        let has_corner_uvs = mesh.attrs.get_vec2(AttrDomain::Corner, semantic::UV0).is_some_and(|u| u.len() == tc * 3);
+        let fallback_uvs = if has_corner_uvs { None } else { Some(mesh.extract_triangle_uvs()) };
+        let bvh_ref = mesh.ray_bvh.is_valid().then_some(&mesh.ray_bvh);
         let (hits, rect) = rasterize_3d_dab_generic(
             &mesh.geom,
             &mesh.attrs,
-            Some(&tri_uvs),
+            fallback_uvs.as_deref(),
+            bvh_ref,
             w,
             h,
             center,
@@ -2824,8 +3045,33 @@ impl MaterialLayerStack {
             combine_nrm(0, pad_rows);
         }
 
+        self.last_eval_rect = Some(match self.last_eval_rect {
+            Some([ax0, ay0, ax1, ay1]) => [
+                ax0.min(pad_rect[0]),
+                ay0.min(pad_rect[1]),
+                ax1.max(pad_rect[2]),
+                ay1.max(pad_rect[3]),
+            ],
+            None => pad_rect,
+        });
         rect
     }
+}
+
+#[inline]
+fn linear_to_srgb_u8(v: f32) -> u32 {
+    let x = v.clamp(0.0, 1.0);
+    let s = if x <= 0.003_130_8 {
+        x * 12.92
+    } else {
+        1.055 * x.powf(1.0 / 2.4) - 0.055
+    };
+    (s * 255.0 + 0.5).clamp(0.0, 255.0) as u32
+}
+
+#[inline]
+fn linear_to_u8(v: f32) -> u32 {
+    (v.clamp(0.0, 1.0) * 255.0 + 0.5).clamp(0.0, 255.0) as u32
 }
 
 /// Samples a `Tex2D` seamlessly via 3D **Triplanar**, **Planar**, **Cylindrical**, or **Spherical** projection
@@ -3295,6 +3541,7 @@ fn dilate_paint_layer_rect(
     h: u32,
     rect: [u32; 4],
     passes: u32,
+    mut saved_undo: Option<&mut HashMap<usize, SavedPaintPixel>>,
 ) -> [u32; 4] {
     if w == 0 || h == 0 || passes == 0 {
         return rect;
@@ -3377,6 +3624,16 @@ fn dilate_paint_layer_rect(
             break;
         }
         for &(idx, a, bc, mt, rg, ht, em) in &writes {
+            if let Some(saved) = saved_undo.as_deref_mut() {
+                saved.entry(idx).or_insert((
+                    paint_alpha.data[idx],
+                    channels.base_color.data[idx],
+                    channels.metallic.data[idx],
+                    channels.roughness.data[idx],
+                    channels.height.data[idx],
+                    channels.emissive.data[idx],
+                ));
+            }
             paint_alpha.data[idx] = [a, a, a, 1.0];
             channels.base_color.data[idx] = bc;
             channels.metallic.data[idx] = mt;
@@ -3399,6 +3656,7 @@ fn rasterize_3d_dab_generic<F: FnMut(usize, f32)>(
     geom: &GeometryStore,
     attrs: &crate::attr::AttributeStore,
     precomputed_tri_uvs: Option<&[[f32; 2]]>,
+    ray_bvh: Option<&crate::ray_bvh::RayBvh>,
     w: u32,
     h: u32,
     center: [f32; 3],
@@ -3447,11 +3705,16 @@ fn rasterize_3d_dab_generic<F: FnMut(usize, f32)>(
     let mut min_y = h;
     let mut max_x = 0u32;
     let mut max_y = 0u32;
+    let mut cand_tris: Vec<u32> = Vec::new();
 
     for sym in signs {
         let sc = [center[0] * sym[0], center[1] * sym[1], center[2] * sym[2]];
         let sn = front_face_normal.map(|n| normalize3([n[0] * sym[0], n[1] * sym[1], n[2] * sym[2]]));
-        for t in 0..tc {
+        let use_bvh = ray_bvh.is_some_and(|bvh| bvh.query_sphere(sc, r, &mut cand_tris));
+        let tri_count_iter = if use_bvh { cand_tris.len() } else { tc };
+        for iter_i in 0..tri_count_iter {
+            let t = if use_bvh { cand_tris[iter_i] as usize } else { iter_i };
+            if t >= tc { continue; }
             let tb = t * 3;
             let (a, b, c) = (geom.tri_indices[tb] as usize, geom.tri_indices[tb + 1] as usize, geom.tri_indices[tb + 2] as usize);
             let minx = geom.px[a].min(geom.px[b]).min(geom.px[c]);
