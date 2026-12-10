@@ -480,6 +480,8 @@ fn compute_auto_smooth_corner_normals(
     let mut tri_unit = vec![[0.0f32; 3]; tc];
     let mut tri_area_n = vec![[0.0f32; 3]; tc];
     let mut counts = vec![0u32; vc];
+    let mut face_tri_counts: Vec<u32> = Vec::new();
+    let mut face_accum_n: Vec<[f32; 3]> = Vec::new();
 
     for t in 0..tc {
         let i0 = tri_indices[t * 3] as usize;
@@ -505,6 +507,32 @@ fn compute_auto_smooth_corner_normals(
         if len > 1e-12 {
             let inv = 1.0 / len;
             tri_unit[t] = [cx * inv, cy * inv, cz * inv];
+        }
+        if let Some(&fid) = tri_to_face.get(t) {
+            let f = fid as usize;
+            if f >= face_tri_counts.len() {
+                face_tri_counts.resize(f + 1, 0);
+                face_accum_n.resize(f + 1, [0.0; 3]);
+            }
+            face_tri_counts[f] += 1;
+            face_accum_n[f][0] += cx;
+            face_accum_n[f][1] += cy;
+            face_accum_n[f][2] += cz;
+        }
+    }
+    // Triangles sharing a single n-gon face (`face_tri_counts[f] > 2`) use the face's unified Newell normal
+    // so dissolved n-gons shade cleanly as one planar face instead of creased internal chords.
+    for t in 0..tc {
+        if let Some(&fid) = tri_to_face.get(t) {
+            let f = fid as usize;
+            if f < face_tri_counts.len() && face_tri_counts[f] > 2 {
+                let fn_acc = face_accum_n[f];
+                let flen = (fn_acc[0] * fn_acc[0] + fn_acc[1] * fn_acc[1] + fn_acc[2] * fn_acc[2]).sqrt();
+                if flen > 1e-12 {
+                    let inv = 1.0 / flen;
+                    tri_unit[t] = [fn_acc[0] * inv, fn_acc[1] * inv, fn_acc[2] * inv];
+                }
+            }
         }
     }
 
@@ -734,16 +762,18 @@ pub fn pick_vertex_ndc(
         let dy = p[1] - ndc_y;
         let d2 = dx * dx + dy * dy;
         if d2 <= max_d2 {
+            // Strongly prefer front-most (nearest depth) candidates so clicks never select through to the back of a mesh.
+            let score = p[2] * 4.0 + d2.sqrt();
             let better = match best {
                 None => true,
-                Some((_, bd2, bz)) => d2 < bd2 - 1e-6 || ((d2 - bd2).abs() <= 1e-6 && p[2] < bz),
+                Some((_, bscore, _)) => score < bscore,
             };
             if better {
-                best = Some((v as u32, d2, p[2]));
+                best = Some((v as u32, score, d2.sqrt()));
             }
         }
     }
-    best.map(|(v, d2, _)| (v, d2.sqrt()))
+    best.map(|(v, _, dist)| (v, dist))
 }
 
 /// Picks the closest projected mesh edge to `(ndc_x, ndc_y)` within `max_ndc_dist`.
@@ -782,16 +812,17 @@ pub fn pick_edge_ndc(
         let pz = a[2] + (b[2] - a[2]) * t;
         let d2 = (px - ndc_x) * (px - ndc_x) + (py - ndc_y) * (py - ndc_y);
         if d2 <= max_d2 {
+            let score = pz * 4.0 + d2.sqrt();
             let better = match best {
                 None => true,
-                Some((_, bd2, bz)) => d2 < bd2 - 1e-6 || ((d2 - bd2).abs() <= 1e-6 && pz < bz),
+                Some((_, bscore, _)) => score < bscore,
             };
             if better {
-                best = Some((e, d2, pz));
+                best = Some((e, score, d2.sqrt()));
             }
         }
     }
-    best.map(|(e, d2, _)| (e, d2.sqrt()))
+    best.map(|(e, _, dist)| (e, dist))
 }
 
 /// Multi-object scene raycast result in world space.
@@ -964,8 +995,14 @@ where
                         let dist = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
                         if dist > 1e-4 {
                             let dir = [d[0] / dist, d[1] / dist, d[2] / dist];
-                            if rbvh.any_hit(eye, dir, dist - 1e-3) {
-                                continue;
+                            if let Some(hit) = rbvh.raycast(&mesh.geom, eye, dir, dist - 1e-3) {
+                                let ti = hit.tri_index as usize;
+                                let h0 = mesh.geom.tri_indices[ti * 3] as usize;
+                                let h1 = mesh.geom.tri_indices[ti * 3 + 1] as usize;
+                                let h2 = mesh.geom.tri_indices[ti * 3 + 2] as usize;
+                                if h0 != i && h1 != i && h2 != i {
+                                    continue;
+                                }
                             }
                         }
                     }
@@ -1006,8 +1043,16 @@ where
                     let eye = project_point(inv, [ndc[0], ndc[1], -1.0]);
                     let d = [p[0] - eye[0], p[1] - eye[1], p[2] - eye[2]];
                     let dist = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
-                    if dist > 1e-4 && rbvh.any_hit(eye, [d[0] / dist, d[1] / dist, d[2] / dist], dist - 1e-3) {
-                        continue;
+                    if dist > 1e-4 {
+                        if let Some(hit) = rbvh.raycast(geom, eye, [d[0] / dist, d[1] / dist, d[2] / dist], dist - 1e-3) {
+                            let ti = hit.tri_index as usize;
+                            let h0 = geom.tri_indices[ti * 3] as usize;
+                            let h1 = geom.tri_indices[ti * 3 + 1] as usize;
+                            let h2 = geom.tri_indices[ti * 3 + 2] as usize;
+                            if h0 != a && h1 != a && h2 != a && h0 != b && h1 != b && h2 != b {
+                                continue;
+                            }
+                        }
                     }
                 }
                 hits[ei] = 1;
@@ -1048,8 +1093,12 @@ where
                     let eye = project_point(inv, [ndc[0], ndc[1], -1.0]);
                     let d = [p[0] - eye[0], p[1] - eye[1], p[2] - eye[2]];
                     let dist = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
-                    if dist > 1e-4 && rbvh.any_hit(eye, [d[0] / dist, d[1] / dist, d[2] / dist], dist - 1e-3) {
-                        continue;
+                    if dist > 1e-4 {
+                        if let Some(hit) = rbvh.raycast(geom, eye, [d[0] / dist, d[1] / dist, d[2] / dist], dist - 1e-3) {
+                            if hit.face_index != f {
+                                continue;
+                            }
+                        }
                     }
                 }
                 hits[f as usize] = 1;

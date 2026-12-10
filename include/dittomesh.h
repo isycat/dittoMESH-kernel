@@ -924,6 +924,10 @@ int32_t dm_mat_stack_load_png_into_paint_layer(DmMaterialStack* stack, uint32_t 
 uint32_t dm_mat_stack_paint_2d_dab(DmMaterialStack* stack, uint32_t layer_id, float u, float v, uint32_t channel_mask, float r, float g, float b, float a, float metallic, float roughness, float height, float radius_uv, float strength, uint32_t falloff, uint32_t record_undo);
 uint32_t dm_mat_stack_pack_channel_rgba8(const DmMaterialStack* stack, uint32_t channel_id, uint32_t srgb, uint8_t* out_rgba8, uint32_t out_cap);
 int32_t dm_mat_stack_dirty_rect(const DmMaterialStack* stack, uint32_t* out_rect4);
+const uint32_t* dm_mesh_tri_to_face(const DmScene* scene, DmMeshId mesh_id, uint32_t* out_count);
+int32_t dm_mat_stack_set_fill_values(DmMaterialStack* stack, uint32_t layer_id, float r, float g, float b, float a, float metallic, float roughness, float height, float em_r, float em_g, float em_b);
+int32_t dm_mat_stack_set_fill_pbr_maps(DmMaterialStack* stack, uint32_t layer_id, uint32_t tex_w, uint32_t tex_h, const int32_t* base_argb, const int32_t* aorm_argb, const int32_t* emissive_argb);
+uint32_t dm_mat_stack_paint_3d_material_dab(DmMaterialStack* stack, const DmScene* scene, DmMeshId mesh_id, uint32_t layer_id, float cx, float cy, float cz, uint32_t channel_mask, float r, float g, float b, float a, float metallic, float roughness, float height, float radius, float strength, uint32_t falloff, uint32_t symmetry, float sym_ox, float sym_oy, float sym_oz, uint32_t radial_count, uint32_t radial_axis, uint32_t eraser, float tiling, uint32_t tex_w, uint32_t tex_h, const int32_t* base_argb, const int32_t* aorm_argb, const int32_t* emissive_argb);
 
 uint8_t* dm_scene_export_d3d(const DmScene* scene, const DmSkeleton* skel, size_t* out_len);
 uint32_t dm_scene_import_d3d(DmScene* scene, const uint8_t* bytes, size_t len, DmMeshId* out_mesh_ids, uint32_t max_ids, DmSkeleton** out_skel);

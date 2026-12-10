@@ -974,6 +974,53 @@ pub fn inset_faces_ex(
 // 4. Dissolve Vertices/Faces, Collapse Edges, Rip, Rip Fill, Edge Split
 // ============================================================================
 
+/// Stitches cancelled directed boundary half-edges into closed polygon loops,
+/// handling pinch vertices with multiple outgoing edges cleanly without dropping loops.
+pub(crate) fn stitch_boundary_loops(dir_edges: &HashSet<(u32, u32)>) -> Vec<Vec<u32>> {
+    let mut adj: HashMap<u32, Vec<u32>> = HashMap::new();
+    for &(a, b) in dir_edges {
+        adj.entry(a).or_default().push(b);
+    }
+    for outs in adj.values_mut() {
+        outs.sort_unstable();
+    }
+    let mut used: HashSet<(u32, u32)> = HashSet::with_capacity(dir_edges.len());
+    let mut keys: Vec<u32> = adj.keys().copied().collect();
+    keys.sort_unstable();
+    let mut loops = Vec::new();
+    for start in keys {
+        loop {
+            let first_next = adj
+                .get(&start)
+                .and_then(|outs| outs.iter().copied().find(|&b| !used.contains(&(start, b))));
+            let Some(mut next) = first_next else { break };
+            let mut loop_v = vec![start];
+            used.insert((start, next));
+            let mut cur = next;
+            let mut steps = 0usize;
+            let limit = dir_edges.len() + 1;
+            while cur != start && steps < limit {
+                loop_v.push(cur);
+                let Some(n) = adj
+                    .get(&cur)
+                    .and_then(|outs| outs.iter().copied().find(|&b| !used.contains(&(cur, b))))
+                else {
+                    break;
+                };
+                used.insert((cur, n));
+                cur = n;
+                next = n;
+                steps += 1;
+            }
+            let _ = next;
+            if cur == start && loop_v.len() >= 3 {
+                loops.push(loop_v);
+            }
+        }
+    }
+    loops
+}
+
 /// Blender **Dissolve Vertices**: merges all faces incident to each selected vertex into a single n-gon!
 pub fn dissolve_selected_vertices(
     geom: &mut GeometryStore,
@@ -1026,31 +1073,7 @@ pub fn dissolve_selected_vertices(
             }
         }
     }
-    // Stitch remaining directed edges into closed outer loops!
-    let mut next_map: HashMap<u32, u32> = HashMap::new();
-    for &(a, b) in &dir_edges {
-        next_map.insert(a, b);
-    }
-    let mut visited: HashSet<u32> = HashSet::new();
-    for &start in next_map.keys() {
-        if visited.contains(&start) {
-            continue;
-        }
-        let mut loop_v = Vec::new();
-        let mut cur = start;
-        while !visited.contains(&cur) {
-            visited.insert(cur);
-            loop_v.push(cur);
-            if let Some(&nx) = next_map.get(&cur) {
-                cur = nx;
-            } else {
-                break;
-            }
-        }
-        if loop_v.len() >= 3 && cur == start {
-            keep_polys.push(loop_v);
-        }
-    }
+    keep_polys.extend(stitch_boundary_loops(&dir_edges));
 
     // Compact live vertices.
     compact_and_rebuild(geom, topo, attrs, pbvh, dirty, positions, keep_polys)
@@ -1104,30 +1127,7 @@ pub fn dissolve_selected_faces(
             }
         }
     }
-    let mut next_map: HashMap<u32, u32> = HashMap::new();
-    for &(a, b) in &dir_edges {
-        next_map.insert(a, b);
-    }
-    let mut visited: HashSet<u32> = HashSet::new();
-    for &start in next_map.keys() {
-        if visited.contains(&start) {
-            continue;
-        }
-        let mut loop_v = Vec::new();
-        let mut cur = start;
-        while !visited.contains(&cur) {
-            visited.insert(cur);
-            loop_v.push(cur);
-            if let Some(&nx) = next_map.get(&cur) {
-                cur = nx;
-            } else {
-                break;
-            }
-        }
-        if loop_v.len() >= 3 && cur == start {
-            keep_polys.push(loop_v);
-        }
-    }
+    keep_polys.extend(stitch_boundary_loops(&dir_edges));
     compact_and_rebuild(geom, topo, attrs, pbvh, dirty, positions, keep_polys)
 }
 
