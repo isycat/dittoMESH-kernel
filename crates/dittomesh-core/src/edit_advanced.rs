@@ -853,9 +853,15 @@ pub fn join_mesh(dst: &mut Mesh, src: &Mesh) -> EditResult {
 
 /// Edge Ring selection (`Ctrl+Alt+Click`): walks across parallel opposite edges of quad strips!
 pub fn select_edge_ring(topo: &HalfEdgeMesh, attrs: &mut AttributeStore, start_edge: u32) -> u32 {
-    if (start_edge as usize) >= topo.edge_alive.len() || !topo.edge_alive.get(start_edge as usize) {
+    let start_edge = if (start_edge as usize) < topo.edge_alive.len() && topo.edge_alive.get(start_edge as usize) {
+        start_edge
+    } else if let Some(sel_e) = attrs.edge_select.iter_ones().find(|&e| (e as usize) < topo.edge_alive.len() && topo.edge_alive.get(e as usize)) {
+        sel_e
+    } else if let Some(first_e) = topo.edge_alive.iter_ones().next() {
+        first_e
+    } else {
         return 0;
-    }
+    };
     let mut visited_e = HashSet::new();
     let mut visited_f = HashSet::new();
     let mut queue = VecDeque::new();

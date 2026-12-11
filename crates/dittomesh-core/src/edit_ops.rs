@@ -1085,9 +1085,15 @@ pub fn select_coplanar_faces(
     seed_face: u32,
     max_angle_rad: f32,
 ) -> u32 {
-    if (seed_face as usize) >= topo.face_alive.len() || !topo.face_alive.get(seed_face as usize) {
+    let seed_face = if (seed_face as usize) < topo.face_alive.len() && topo.face_alive.get(seed_face as usize) {
+        seed_face
+    } else if let Some(sel_f) = attrs.face_select.iter_ones().find(|&f| (f as usize) < topo.face_alive.len() && topo.face_alive.get(f as usize)) {
+        sel_f
+    } else if let Some(first_f) = topo.face_alive.iter_ones().next() {
+        first_f
+    } else {
         return 0;
-    }
+    };
     let (_, _, _, fnx, fny, fnz) = topo.compute_face_centroids_normals(geom);
     let sn = [fnx[seed_face as usize], fny[seed_face as usize], fnz[seed_face as usize]];
     let cos_lim = max_angle_rad.cos();

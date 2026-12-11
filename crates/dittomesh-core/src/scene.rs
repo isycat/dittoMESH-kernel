@@ -785,7 +785,9 @@ impl Mesh {
 
     pub fn select_coplanar_faces(&mut self, seed_face: u32, max_angle_rad: f32) -> u32 {
         self.ensure_topology();
-        edit_ops::select_coplanar_faces(&self.geom, self.topo.as_ref().unwrap(), &mut self.attrs, seed_face, max_angle_rad)
+        let n = edit_ops::select_coplanar_faces(&self.geom, self.topo.as_ref().unwrap(), &mut self.attrs, seed_face, max_angle_rad);
+        self.dirty.attribute_generation += 1;
+        n
     }
 
     // --- Sculpt Filters, Auto-Masking, Cloth, Mask Extract/Slice & Gestures ---
@@ -985,16 +987,22 @@ impl Mesh {
 
     pub fn select_edge_ring(&mut self, start_edge: u32) -> u32 {
         self.ensure_topology();
-        edit_advanced::select_edge_ring(self.topo.as_ref().unwrap(), &mut self.attrs, start_edge)
+        let n = edit_advanced::select_edge_ring(self.topo.as_ref().unwrap(), &mut self.attrs, start_edge);
+        self.dirty.attribute_generation += 1;
+        n
     }
 
     pub fn select_faces_by_sides(&mut self, min_sides: u32, max_sides: u32) -> u32 {
         self.ensure_topology();
-        edit_advanced::select_faces_by_sides(self.topo.as_ref().unwrap(), &mut self.attrs, min_sides, max_sides)
+        let n = edit_advanced::select_faces_by_sides(self.topo.as_ref().unwrap(), &mut self.attrs, min_sides, max_sides);
+        self.dirty.attribute_generation += 1;
+        n
     }
 
     pub fn checker_deselect_vertices(&mut self, nth: u32) -> u32 {
-        edit_advanced::checker_deselect_vertices(&mut self.attrs, nth)
+        let n = edit_advanced::checker_deselect_vertices(&mut self.attrs, nth);
+        self.dirty.attribute_generation += 1;
+        n
     }
 
     pub fn evaluate_modifiers(&self) -> Mesh {
