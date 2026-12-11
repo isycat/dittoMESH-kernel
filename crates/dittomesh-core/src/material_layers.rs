@@ -1590,38 +1590,57 @@ impl MaterialLayerStack {
         let mt_data = &self.composite.metallic.data;
         let nrm_data = &self.composite.normal.data;
         let em_data = &self.composite.emissive.data;
-        for y in y0..y1 {
-            let src_row = y as usize * wu;
-            let dst_row = (h - 1 - y) as usize * wu;
-            for x in x0..x1 {
-                let xu = x as usize;
-                let si = src_row + xu;
-                let di = dst_row + xu;
-                let bc = bc_data[si];
-                let r = linear_to_srgb_u8(bc[0]);
-                let g = linear_to_srgb_u8(bc[1]);
-                let b = linear_to_srgb_u8(bc[2]);
-                out_base[di] = 0xFF00_0000 | (r << 16) | (g << 8) | b;
-                let ao = linear_to_u8(ao_data[si][0]);
-                let rg = linear_to_u8(rg_data[si][0]);
-                let mt = linear_to_u8(mt_data[si][0]);
-                out_aorm[di] = 0xFF00_0000 | (ao << 16) | (rg << 8) | mt;
-                if let Some(n_out) = out_normal.as_deref_mut() {
-                    let n = nrm_data[si];
-                    let nx = linear_to_u8(n[0]);
-                    // Invert green channel when flipping V top-down so tangent bitangent matches `uv.y = 1 - v`.
-                    let ny = linear_to_u8(1.0 - n[1]);
-                    let nz = linear_to_u8(n[2]);
-                    n_out[di] = 0xFF00_0000 | (nx << 16) | (ny << 8) | nz;
-                }
-                if let Some(e_out) = out_emissive.as_deref_mut() {
-                    let em = em_data[si];
-                    let er = linear_to_srgb_u8(em[0]);
-                    let eg = linear_to_srgb_u8(em[1]);
-                    let eb = linear_to_srgb_u8(em[2]);
-                    e_out[di] = 0xFF00_0000 | (er << 16) | (eg << 8) | eb;
+        let srgb_lut = linear_to_srgb_lut();
+        let rows = (y1 - y0) as usize;
+        let dirty_px = rows * (x1 - x0) as usize;
+        let base_p = out_base.as_mut_ptr() as usize;
+        let aorm_p = out_aorm.as_mut_ptr() as usize;
+        let nrm_p = out_normal.as_deref_mut().map_or(0usize, |s| s.as_mut_ptr() as usize);
+        let em_p = out_emissive.as_deref_mut().map_or(0usize, |s| s.as_mut_ptr() as usize);
+        let pack_rows = |r0: usize, r1: usize| unsafe {
+            let db = base_p as *mut u32;
+            let da = aorm_p as *mut u32;
+            let dn = nrm_p as *mut u32;
+            let de = em_p as *mut u32;
+            for ry in r0..r1 {
+                let y = y0 + ry as u32;
+                let src_row = y as usize * wu;
+                let dst_row = (h - 1 - y) as usize * wu;
+                for x in x0..x1 {
+                    let xu = x as usize;
+                    let si = src_row + xu;
+                    let di = dst_row + xu;
+                    let bc = bc_data[si];
+                    let r = linear_to_srgb_lut_u8(srgb_lut, bc[0]);
+                    let g = linear_to_srgb_lut_u8(srgb_lut, bc[1]);
+                    let b = linear_to_srgb_lut_u8(srgb_lut, bc[2]);
+                    *db.add(di) = 0xFF00_0000 | (r << 16) | (g << 8) | b;
+                    let ao = linear_to_u8(ao_data[si][0]);
+                    let rg = linear_to_u8(rg_data[si][0]);
+                    let mt = linear_to_u8(mt_data[si][0]);
+                    *da.add(di) = 0xFF00_0000 | (ao << 16) | (rg << 8) | mt;
+                    if !dn.is_null() {
+                        let n = nrm_data[si];
+                        let nx = linear_to_u8(n[0]);
+                        // Invert green channel when flipping V top-down so tangent bitangent matches `uv.y = 1 - v`.
+                        let ny = linear_to_u8(1.0 - n[1]);
+                        let nz = linear_to_u8(n[2]);
+                        *dn.add(di) = 0xFF00_0000 | (nx << 16) | (ny << 8) | nz;
+                    }
+                    if !de.is_null() {
+                        let em = em_data[si];
+                        let er = linear_to_srgb_lut_u8(srgb_lut, em[0]);
+                        let eg = linear_to_srgb_lut_u8(srgb_lut, em[1]);
+                        let eb = linear_to_srgb_lut_u8(srgb_lut, em[2]);
+                        *de.add(di) = 0xFF00_0000 | (er << 16) | (eg << 8) | eb;
+                    }
                 }
             }
+        };
+        if dirty_px >= 2_048 {
+            parallel_for(rows, 8, pack_rows);
+        } else {
+            pack_rows(0, rows);
         }
         [x0, h - y1, x1 - x0, y1 - y0]
     }
@@ -3405,16 +3424,29 @@ impl MaterialLayerStack {
             if is_full { h } else { (dy1 + pad_px_margin).min(h) },
         ];
         // Pre-pad Height into UV gutters BEFORE Scharr normal synthesis so UV borders never create fake normal cliffs.
-        if has_gutter {
-            for y in pad_rect[1]..pad_rect[3] {
-                let row = y as usize * wu;
-                for x in pad_rect[0]..pad_rect[2] {
-                    let i = row + x as usize;
-                    let src = self.uv_gutter_source[i];
-                    if src != u32::MAX {
-                        self.composite.height.data[i] = self.composite.height.data[src as usize];
+        // Gutter targets (uv_gutter_source[i] != u32::MAX) always read strictly from interior texels (uv_gutter_source[s] == u32::MAX).
+        let pad_rows = (pad_rect[3] - pad_rect[1]) as usize;
+        let pad_px = pad_rows * (pad_rect[2] - pad_rect[0]) as usize;
+        if has_gutter && pad_px > 0 {
+            let gutter_ref = &self.uv_gutter_source;
+            let ht_pad_p = self.composite.height.data.as_mut_ptr() as usize;
+            let pre_pad = |r0: usize, r1: usize| unsafe {
+                let dht = ht_pad_p as *mut [f32; 4];
+                for ry in r0..r1 {
+                    let row = (pad_rect[1] as usize + ry) * wu;
+                    for x in (pad_rect[0] as usize)..(pad_rect[2] as usize) {
+                        let i = row + x;
+                        let src = gutter_ref[i];
+                        if src != u32::MAX {
+                            *dht.add(i) = *dht.add(src as usize);
+                        }
                     }
                 }
+            };
+            if pad_px >= 4_096 {
+                parallel_for(pad_rows, 8, pre_pad);
+            } else {
+                pre_pad(0, pad_rows);
             }
         }
         // Synthesize and RNM-combine height normals STRICTLY inside `rect` (never outside where `normal` wasn't reset!).
@@ -3442,22 +3474,42 @@ impl MaterialLayerStack {
             combine_nrm(0, rows);
         }
         // Post-composite 6-pixel UV seam gutter padding across all PBR channels (always fresh on every dab/edit/undo).
-        if has_gutter {
-            for y in pad_rect[1]..pad_rect[3] {
-                let row = y as usize * wu;
-                for x in pad_rect[0]..pad_rect[2] {
-                    let i = row + x as usize;
-                    let src = self.uv_gutter_source[i];
-                    if src != u32::MAX {
-                        let s = src as usize;
-                        self.composite.base_color.data[i] = self.composite.base_color.data[s];
-                        self.composite.metallic.data[i] = self.composite.metallic.data[s];
-                        self.composite.roughness.data[i] = self.composite.roughness.data[s];
-                        self.composite.ao.data[i] = self.composite.ao.data[s];
-                        self.composite.normal.data[i] = self.composite.normal.data[s];
-                        self.composite.emissive.data[i] = self.composite.emissive.data[s];
+        if has_gutter && pad_px > 0 {
+            let gutter_ref = &self.uv_gutter_source;
+            let bc_pad_p = self.composite.base_color.data.as_mut_ptr() as usize;
+            let mt_pad_p = self.composite.metallic.data.as_mut_ptr() as usize;
+            let rg_pad_p = self.composite.roughness.data.as_mut_ptr() as usize;
+            let ao_pad_p = self.composite.ao.data.as_mut_ptr() as usize;
+            let nr_pad_p = self.composite.normal.data.as_mut_ptr() as usize;
+            let em_pad_p = self.composite.emissive.data.as_mut_ptr() as usize;
+            let post_pad = |r0: usize, r1: usize| unsafe {
+                let dbc = bc_pad_p as *mut [f32; 4];
+                let dmt = mt_pad_p as *mut [f32; 4];
+                let drg = rg_pad_p as *mut [f32; 4];
+                let dao = ao_pad_p as *mut [f32; 4];
+                let dnr = nr_pad_p as *mut [f32; 4];
+                let dem = em_pad_p as *mut [f32; 4];
+                for ry in r0..r1 {
+                    let row = (pad_rect[1] as usize + ry) * wu;
+                    for x in (pad_rect[0] as usize)..(pad_rect[2] as usize) {
+                        let i = row + x;
+                        let src = gutter_ref[i];
+                        if src != u32::MAX {
+                            let s = src as usize;
+                            *dbc.add(i) = *dbc.add(s);
+                            *dmt.add(i) = *dmt.add(s);
+                            *drg.add(i) = *drg.add(s);
+                            *dao.add(i) = *dao.add(s);
+                            *dnr.add(i) = *dnr.add(s);
+                            *dem.add(i) = *dem.add(s);
+                        }
                     }
                 }
+            };
+            if pad_px >= 4_096 {
+                parallel_for(pad_rows, 8, post_pad);
+            } else {
+                post_pad(0, pad_rows);
             }
         }
 
@@ -3474,15 +3526,29 @@ impl MaterialLayerStack {
     }
 }
 
+const SRGB_LUT_MAX: usize = 4096;
+
+fn linear_to_srgb_lut() -> &'static [u8; SRGB_LUT_MAX + 1] {
+    static LUT: std::sync::OnceLock<[u8; SRGB_LUT_MAX + 1]> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut table = [0u8; SRGB_LUT_MAX + 1];
+        for (i, slot) in table.iter_mut().enumerate() {
+            let x = i as f32 / SRGB_LUT_MAX as f32;
+            let s = if x <= 0.003_130_8 {
+                x * 12.92
+            } else {
+                1.055 * x.powf(1.0 / 2.4) - 0.055
+            };
+            *slot = (s * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+        }
+        table
+    })
+}
+
 #[inline]
-fn linear_to_srgb_u8(v: f32) -> u32 {
-    let x = v.clamp(0.0, 1.0);
-    let s = if x <= 0.003_130_8 {
-        x * 12.92
-    } else {
-        1.055 * x.powf(1.0 / 2.4) - 0.055
-    };
-    (s * 255.0 + 0.5).clamp(0.0, 255.0) as u32
+fn linear_to_srgb_lut_u8(lut: &[u8; SRGB_LUT_MAX + 1], v: f32) -> u32 {
+    let idx = (v.clamp(0.0, 1.0) * SRGB_LUT_MAX as f32 + 0.5) as usize;
+    lut[idx.min(SRGB_LUT_MAX)] as u32
 }
 
 #[inline]
@@ -3594,65 +3660,7 @@ fn composite_layer_into(
 
     match &mut layer.kind {
         MaterialLayerKind::Fill { base_color, metallic, roughness, height, emissive, custom, maps, .. } => {
-            if layer.cache_dirty || layer.cached_pbr.is_none() {
-                let mut pbr = PbrTextureSet::new(w, h);
-                if let Some(src_maps) = maps.as_deref() {
-                    let tile = proj_t.max(0.05);
-                    let inv_w = 1.0 / w.max(1) as f32;
-                    let inv_h = 1.0 / h.max(1) as f32;
-                    let n = (w * h) as usize;
-                    for i in 0..n {
-                        let px_x = i % wu;
-                        let px_y = i / wu;
-                        let u = ((px_x as f32 + 0.5) * inv_w * tile).rem_euclid(1.0);
-                        let v = ((px_y as f32 + 0.5) * inv_h * tile).rem_euclid(1.0);
-                        pbr.base_color.data[i] = src_maps.base_color.sample_wrap(u, v);
-                        pbr.metallic.data[i] = src_maps.metallic.sample_wrap(u, v);
-                        pbr.roughness.data[i] = src_maps.roughness.sample_wrap(u, v);
-                        pbr.height.data[i] = src_maps.height.sample_wrap(u, v);
-                        pbr.emissive.data[i] = src_maps.emissive.sample_wrap(u, v);
-                    }
-                    for flt in &layer.filters {
-                        pbr.base_color = flt.apply(&pbr.base_color);
-                    }
-                } else {
-                    let mut layer_bc = Tex2D::new(w, h, *base_color);
-                    for flt in &layer.filters {
-                        layer_bc = flt.apply(&layer_bc);
-                    }
-                    pbr.base_color = layer_bc;
-                    pbr.metallic = Tex2D::new_gray(w, h, *metallic);
-                    pbr.roughness = Tex2D::new_gray(w, h, *roughness);
-                    pbr.height = Tex2D::new_gray(w, h, *height);
-                    pbr.emissive = Tex2D::new(w, h, [emissive[0], emissive[1], emissive[2], 1.0]);
-                }
-                layer.cached_pbr = Some(pbr);
-                layer.cache_dirty = false;
-            }
             let mk = layer.cached_mask.as_ref().unwrap();
-            let lpbr = layer.cached_pbr.as_ref().unwrap();
-            let lbc = &lpbr.base_color;
-            let lmt = &lpbr.metallic;
-            let lrg = &lpbr.roughness;
-            let lht = &lpbr.height;
-            let lem = &lpbr.emissive;
-            if let Some(anc) = &layer.anchor_name {
-                let mut anc_custom = BTreeMap::new();
-                for (cn, &cv) in custom.iter() {
-                    anc_custom.insert(cn.clone(), Tex2D::new(w, h, cv));
-                }
-                anchors.insert(
-                    anc.clone(),
-                    AnchorSnapshot {
-                        mask: mk.clone(),
-                        base_color: lbc.clone(),
-                        height: lht.clone(),
-                        roughness: lrg.clone(),
-                        metallic: lmt.clone(),
-                        custom: anc_custom,
-                    },
-                );
-            }
             let bc_p = dst.base_color.data.as_mut_ptr() as usize;
             let mt_p = dst.metallic.data.as_mut_ptr() as usize;
             let rg_p = dst.roughness.data.as_mut_ptr() as usize;
@@ -3663,40 +3671,156 @@ fn composite_layer_into(
             let (rg_m, rg_o) = ov.roughness.unwrap_or((mode, op));
             let (ht_m, ht_o) = ov.height.unwrap_or((mode, op));
             let (em_m, em_o) = ov.emissive.unwrap_or((LayerBlendMode::Add, op));
-            let run_fill = |r0: usize, r1: usize| unsafe {
-                let dbc = bc_p as *mut [f32; 4];
-                let dmt = mt_p as *mut [f32; 4];
-                let drg = rg_p as *mut [f32; 4];
-                let dht = ht_p as *mut [f32; 4];
-                let dem = em_p as *mut [f32; 4];
-                for ry in r0..r1 {
-                    let row = (y0 as usize + ry) * wu;
-                    for x in (x0 as usize)..(x1 as usize) {
-                        let i = row + x;
-                        let mv = mk.data[i][0];
-                        if mv <= 1e-6 { continue; }
-                        if ch.contains(PbrChannelMask::BASE_COLOR) {
-                            *dbc.add(i) = blend_layer_rgba_ex(*dbc.add(i), lbc.data[i], bc_o * mv, bc_m, hdr_mode);
-                        }
-                        if ch.contains(PbrChannelMask::METALLIC) {
-                            *dmt.add(i) = blend_layer_rgba_ex(*dmt.add(i), lmt.data[i], mt_o * mv, mt_m, false);
-                        }
-                        if ch.contains(PbrChannelMask::ROUGHNESS) {
-                            *drg.add(i) = blend_layer_rgba_ex(*drg.add(i), lrg.data[i], rg_o * mv, rg_m, false);
-                        }
-                        if ch.contains(PbrChannelMask::HEIGHT) {
-                            *dht.add(i) = blend_layer_rgba_ex(*dht.add(i), lht.data[i], ht_o * mv, ht_m, hdr_mode);
-                        }
-                        if ch.contains(PbrChannelMask::EMISSIVE) {
-                            *dem.add(i) = blend_layer_rgba_ex(*dem.add(i), lem.data[i], em_o * mv, em_m, true);
+            // Zero-allocation fast path for uniform Fill layers (no texture maps, no filters, no anchor):
+            // skips allocating 5×16 MB Tex2D buffers on every live color/roughness/metallic drag tick!
+            if maps.is_none() && layer.filters.is_empty() && layer.anchor_name.is_none() {
+                layer.cache_dirty = false;
+                let u_bc = *base_color;
+                let u_mt = [*metallic, *metallic, *metallic, 1.0];
+                let u_rg = [*roughness, *roughness, *roughness, 1.0];
+                let u_ht = [*height, *height, *height, 1.0];
+                let u_em = [emissive[0], emissive[1], emissive[2], 1.0];
+                let run_uniform_fill = |r0: usize, r1: usize| unsafe {
+                    let dbc = bc_p as *mut [f32; 4];
+                    let dmt = mt_p as *mut [f32; 4];
+                    let drg = rg_p as *mut [f32; 4];
+                    let dht = ht_p as *mut [f32; 4];
+                    let dem = em_p as *mut [f32; 4];
+                    for ry in r0..r1 {
+                        let row = (y0 as usize + ry) * wu;
+                        for x in (x0 as usize)..(x1 as usize) {
+                            let i = row + x;
+                            let mv = mk.data[i][0];
+                            if mv <= 1e-6 { continue; }
+                            if ch.contains(PbrChannelMask::BASE_COLOR) {
+                                *dbc.add(i) = blend_layer_rgba_ex(*dbc.add(i), u_bc, bc_o * mv, bc_m, hdr_mode);
+                            }
+                            if ch.contains(PbrChannelMask::METALLIC) {
+                                *dmt.add(i) = blend_layer_rgba_ex(*dmt.add(i), u_mt, mt_o * mv, mt_m, false);
+                            }
+                            if ch.contains(PbrChannelMask::ROUGHNESS) {
+                                *drg.add(i) = blend_layer_rgba_ex(*drg.add(i), u_rg, rg_o * mv, rg_m, false);
+                            }
+                            if ch.contains(PbrChannelMask::HEIGHT) {
+                                *dht.add(i) = blend_layer_rgba_ex(*dht.add(i), u_ht, ht_o * mv, ht_m, hdr_mode);
+                            }
+                            if ch.contains(PbrChannelMask::EMISSIVE) {
+                                *dem.add(i) = blend_layer_rgba_ex(*dem.add(i), u_em, em_o * mv, em_m, true);
+                            }
                         }
                     }
+                };
+                if dirty_px >= 2_048 {
+                    parallel_for(rows, 8, run_uniform_fill);
+                } else {
+                    run_uniform_fill(0, rows);
                 }
-            };
-            if dirty_px >= 2_048 {
-                parallel_for(rows, 8, run_fill);
             } else {
-                run_fill(0, rows);
+                if layer.cache_dirty || layer.cached_pbr.is_none() {
+                    let mut pbr = PbrTextureSet::new(w, h);
+                    if let Some(src_maps) = maps.as_deref() {
+                        let tile = proj_t.max(0.05);
+                        let inv_w = 1.0 / w.max(1) as f32;
+                        let inv_h = 1.0 / h.max(1) as f32;
+                        let n = (w * h) as usize;
+                        let pbc_p = pbr.base_color.data.as_mut_ptr() as usize;
+                        let pmt_p = pbr.metallic.data.as_mut_ptr() as usize;
+                        let prg_p = pbr.roughness.data.as_mut_ptr() as usize;
+                        let pht_p = pbr.height.data.as_mut_ptr() as usize;
+                        let pem_p = pbr.emissive.data.as_mut_ptr() as usize;
+                        parallel_for(n, 4096, |s, e| unsafe {
+                            let dbc = pbc_p as *mut [f32; 4];
+                            let dmt = pmt_p as *mut [f32; 4];
+                            let drg = prg_p as *mut [f32; 4];
+                            let dht = pht_p as *mut [f32; 4];
+                            let dem = pem_p as *mut [f32; 4];
+                            for i in s..e {
+                                let px_x = i % wu;
+                                let px_y = i / wu;
+                                let u = ((px_x as f32 + 0.5) * inv_w * tile).rem_euclid(1.0);
+                                let v = ((px_y as f32 + 0.5) * inv_h * tile).rem_euclid(1.0);
+                                *dbc.add(i) = src_maps.base_color.sample_wrap(u, v);
+                                *dmt.add(i) = src_maps.metallic.sample_wrap(u, v);
+                                *drg.add(i) = src_maps.roughness.sample_wrap(u, v);
+                                *dht.add(i) = src_maps.height.sample_wrap(u, v);
+                                *dem.add(i) = src_maps.emissive.sample_wrap(u, v);
+                            }
+                        });
+                        for flt in &layer.filters {
+                            pbr.base_color = flt.apply(&pbr.base_color);
+                        }
+                    } else {
+                        let mut layer_bc = Tex2D::new(w, h, *base_color);
+                        for flt in &layer.filters {
+                            layer_bc = flt.apply(&layer_bc);
+                        }
+                        pbr.base_color = layer_bc;
+                        pbr.metallic = Tex2D::new_gray(w, h, *metallic);
+                        pbr.roughness = Tex2D::new_gray(w, h, *roughness);
+                        pbr.height = Tex2D::new_gray(w, h, *height);
+                        pbr.emissive = Tex2D::new(w, h, [emissive[0], emissive[1], emissive[2], 1.0]);
+                    }
+                    layer.cached_pbr = Some(pbr);
+                    layer.cache_dirty = false;
+                }
+                let lpbr = layer.cached_pbr.as_ref().unwrap();
+                let lbc = &lpbr.base_color;
+                let lmt = &lpbr.metallic;
+                let lrg = &lpbr.roughness;
+                let lht = &lpbr.height;
+                let lem = &lpbr.emissive;
+                if let Some(anc) = &layer.anchor_name {
+                    let mut anc_custom = BTreeMap::new();
+                    for (cn, &cv) in custom.iter() {
+                        anc_custom.insert(cn.clone(), Tex2D::new(w, h, cv));
+                    }
+                    anchors.insert(
+                        anc.clone(),
+                        AnchorSnapshot {
+                            mask: mk.clone(),
+                            base_color: lbc.clone(),
+                            height: lht.clone(),
+                            roughness: lrg.clone(),
+                            metallic: lmt.clone(),
+                            custom: anc_custom,
+                        },
+                    );
+                }
+                let run_fill = |r0: usize, r1: usize| unsafe {
+                    let dbc = bc_p as *mut [f32; 4];
+                    let dmt = mt_p as *mut [f32; 4];
+                    let drg = rg_p as *mut [f32; 4];
+                    let dht = ht_p as *mut [f32; 4];
+                    let dem = em_p as *mut [f32; 4];
+                    for ry in r0..r1 {
+                        let row = (y0 as usize + ry) * wu;
+                        for x in (x0 as usize)..(x1 as usize) {
+                            let i = row + x;
+                            let mv = mk.data[i][0];
+                            if mv <= 1e-6 { continue; }
+                            if ch.contains(PbrChannelMask::BASE_COLOR) {
+                                *dbc.add(i) = blend_layer_rgba_ex(*dbc.add(i), lbc.data[i], bc_o * mv, bc_m, hdr_mode);
+                            }
+                            if ch.contains(PbrChannelMask::METALLIC) {
+                                *dmt.add(i) = blend_layer_rgba_ex(*dmt.add(i), lmt.data[i], mt_o * mv, mt_m, false);
+                            }
+                            if ch.contains(PbrChannelMask::ROUGHNESS) {
+                                *drg.add(i) = blend_layer_rgba_ex(*drg.add(i), lrg.data[i], rg_o * mv, rg_m, false);
+                            }
+                            if ch.contains(PbrChannelMask::HEIGHT) {
+                                *dht.add(i) = blend_layer_rgba_ex(*dht.add(i), lht.data[i], ht_o * mv, ht_m, hdr_mode);
+                            }
+                            if ch.contains(PbrChannelMask::EMISSIVE) {
+                                *dem.add(i) = blend_layer_rgba_ex(*dem.add(i), lem.data[i], em_o * mv, em_m, true);
+                            }
+                        }
+                    }
+                };
+                if dirty_px >= 2_048 {
+                    parallel_for(rows, 8, run_fill);
+                } else {
+                    run_fill(0, rows);
+                }
             }
             for (cname, &cval) in custom.iter() {
                 if let Some(dtex) = dst.custom.get_mut(cname) {
