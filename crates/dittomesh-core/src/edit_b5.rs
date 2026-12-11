@@ -647,6 +647,20 @@ pub fn loop_cut_multi(
     cuts: u32,
     offset: f32,
 ) -> EditResult {
+    let start_edge = if (start_edge as usize) < topo.edge_alive.len() && topo.edge_alive.get(start_edge as usize) {
+        start_edge
+    } else if let Some(sel_e) = attrs.edge_select.iter_ones().find(|&e| (e as usize) < topo.edge_alive.len() && topo.edge_alive.get(e as usize)) {
+        sel_e
+    } else if let Some(first_e) = topo.edge_alive.iter_ones().next() {
+        first_e
+    } else {
+        return EditResult {
+            vert_count: geom.vertex_count() as u32,
+            edge_count: topo.live_edge_count() as u32,
+            face_count: topo.live_face_count() as u32,
+            tri_count: geom.tri_count() as u32,
+        };
+    };
     let n_cuts = cuts.clamp(1, 64);
     if let Some(u) = undo {
         u.push(UndoEntry::FullSnapshot {
