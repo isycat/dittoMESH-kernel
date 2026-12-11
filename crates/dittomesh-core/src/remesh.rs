@@ -788,6 +788,24 @@ pub fn dyntopo_refine_in_sphere(
         area2 / denom
     };
 
+    // Preserve exact Corner UV0 across all Dyntopo splits, flips, and collapses so painting never breaks.
+    let mut corner_uvs: Option<Vec<[f32; 2]>> = attrs
+        .get_vec2(crate::attr::AttrDomain::Corner, crate::attr::semantic::UV0)
+        .filter(|u| u.len() == geom.tri_count() * 3)
+        .map(|u| u.to_vec())
+        .or_else(|| {
+            attrs
+                .get_vec2(crate::attr::AttrDomain::Vertex, crate::attr::semantic::UV0)
+                .filter(|vu| vu.len() == geom.vertex_count())
+                .map(|vu| {
+                    let mut cu = Vec::with_capacity(geom.tri_indices.len());
+                    for &vi in &geom.tri_indices {
+                        cu.push(vu[vi as usize]);
+                    }
+                    cu
+                })
+        });
+
     // 1. Subdivide long edges on ANY triangle intersecting the brush sphere (up to 2 passes for coarse primitives).
     //    All 8 split bitmasks preserve exact CCW orientation and emit zero T-junctions.
     let mut ops_done = 0u32;
@@ -855,8 +873,16 @@ pub fn dyntopo_refine_in_sphere(
         }
         ops_done += split_edges.len() as u32;
 
-        // Conformally split EVERY triangle sharing any split edge (verified CCW for all 8 masks!).
+        // Conformally split EVERY triangle sharing any split edge (verified CCW for all 8 masks!),
+        // interpolating per-triangle corner UVs in lockstep so UV seams never tear.
         let mut new_tris: Vec<u32> = Vec::with_capacity(geom.tri_indices.len() + split_edges.len() * 12);
+        let mut new_uvs: Vec<[f32; 2]> = if corner_uvs.is_some() {
+            Vec::with_capacity(geom.tri_indices.len() + split_edges.len() * 12)
+        } else {
+            Vec::new()
+        };
+        let old_uvs = corner_uvs.as_deref();
+        let mid_uv = |p: [f32; 2], q: [f32; 2]| [0.5 * (p[0] + q[0]), 0.5 * (p[1] + q[1])];
         for t in 0..tc {
             let base = t * 3;
             let a = geom.tri_indices[base];
@@ -865,44 +891,75 @@ pub fn dyntopo_refine_in_sphere(
             let mab = split_edges.get(&edge_key(a, b)).copied();
             let mbc = split_edges.get(&edge_key(b, c)).copied();
             let mca = split_edges.get(&edge_key(c, a)).copied();
+            let (ua, ub, uc) = old_uvs.map_or(([0.0; 2], [0.0; 2], [0.0; 2]), |u| (u[base], u[base + 1], u[base + 2]));
+            let um0 = mid_uv(ua, ub);
+            let um1 = mid_uv(ub, uc);
+            let um2 = mid_uv(uc, ua);
             match (mab, mbc, mca) {
-                (None, None, None) => new_tris.extend_from_slice(&[a, b, c]),
+                (None, None, None) => {
+                    new_tris.extend_from_slice(&[a, b, c]);
+                    if old_uvs.is_some() { new_uvs.extend_from_slice(&[ua, ub, uc]); }
+                }
                 // 1 edge split: both child triangles strictly preserve a->b->c CCW winding.
-                (Some(m0), None, None) => new_tris.extend_from_slice(&[a, m0, c, m0, b, c]),
-                (None, Some(m1), None) => new_tris.extend_from_slice(&[a, b, m1, a, m1, c]),
-                (None, None, Some(m2)) => new_tris.extend_from_slice(&[a, b, m2, b, c, m2]),
+                (Some(m0), None, None) => {
+                    new_tris.extend_from_slice(&[a, m0, c, m0, b, c]);
+                    if old_uvs.is_some() { new_uvs.extend_from_slice(&[ua, um0, uc, um0, ub, uc]); }
+                }
+                (None, Some(m1), None) => {
+                    new_tris.extend_from_slice(&[a, b, m1, a, m1, c]);
+                    if old_uvs.is_some() { new_uvs.extend_from_slice(&[ua, ub, um1, ua, um1, uc]); }
+                }
+                (None, None, Some(m2)) => {
+                    new_tris.extend_from_slice(&[a, b, m2, b, c, m2]);
+                    if old_uvs.is_some() { new_uvs.extend_from_slice(&[ua, ub, um2, ub, uc, um2]); }
+                }
                 // 2 edges split: pick shorter diagonal of the quad while preserving strict CCW winding.
                 (Some(m0), Some(m1), None) => {
                     new_tris.extend_from_slice(&[m0, b, m1]);
+                    if old_uvs.is_some() { new_uvs.extend_from_slice(&[um0, ub, um1]); }
                     if dist_sq(geom, a, m1) <= dist_sq(geom, m0, c) {
                         new_tris.extend_from_slice(&[a, m0, m1, a, m1, c]);
+                        if old_uvs.is_some() { new_uvs.extend_from_slice(&[ua, um0, um1, ua, um1, uc]); }
                     } else {
                         new_tris.extend_from_slice(&[a, m0, c, m0, m1, c]);
+                        if old_uvs.is_some() { new_uvs.extend_from_slice(&[ua, um0, uc, um0, um1, uc]); }
                     }
                 }
                 (Some(m0), None, Some(m2)) => {
                     new_tris.extend_from_slice(&[a, m0, m2]);
+                    if old_uvs.is_some() { new_uvs.extend_from_slice(&[ua, um0, um2]); }
                     if dist_sq(geom, m0, c) <= dist_sq(geom, b, m2) {
                         new_tris.extend_from_slice(&[m0, b, c, m0, c, m2]);
+                        if old_uvs.is_some() { new_uvs.extend_from_slice(&[um0, ub, uc, um0, uc, um2]); }
                     } else {
                         new_tris.extend_from_slice(&[m0, b, m2, b, c, m2]);
+                        if old_uvs.is_some() { new_uvs.extend_from_slice(&[um0, ub, um2, ub, uc, um2]); }
                     }
                 }
                 (None, Some(m1), Some(m2)) => {
                     new_tris.extend_from_slice(&[m2, m1, c]);
+                    if old_uvs.is_some() { new_uvs.extend_from_slice(&[um2, um1, uc]); }
                     if dist_sq(geom, a, m1) <= dist_sq(geom, b, m2) {
                         new_tris.extend_from_slice(&[a, b, m1, a, m1, m2]);
+                        if old_uvs.is_some() { new_uvs.extend_from_slice(&[ua, ub, um1, ua, um1, um2]); }
                     } else {
                         new_tris.extend_from_slice(&[a, b, m2, b, m1, m2]);
+                        if old_uvs.is_some() { new_uvs.extend_from_slice(&[ua, ub, um2, ub, um1, um2]); }
                     }
                 }
                 // 3 edges split: 4 congruent CCW sub-triangles.
                 (Some(m0), Some(m1), Some(m2)) => {
                     new_tris.extend_from_slice(&[a, m0, m2, m0, b, m1, m2, m1, c, m0, m1, m2]);
+                    if old_uvs.is_some() {
+                        new_uvs.extend_from_slice(&[ua, um0, um2, um0, ub, um1, um2, um1, uc, um0, um1, um2]);
+                    }
                 }
             }
         }
         geom.tri_indices = new_tris;
+        if corner_uvs.is_some() {
+            corner_uvs = Some(new_uvs);
+        }
         pbvh.invalidate();
     }
 
@@ -975,12 +1032,48 @@ pub fn dyntopo_refine_in_sphere(
             {
                 continue;
             }
+            // Guard UV seams: never flip across a UV seam, and swap exact corner UVs on interior flips.
+            let uv_swap = if let Some(cuv) = corner_uvs.as_ref() {
+                let find_uv = |ti: usize, target_v: u32| -> Option<[f32; 2]> {
+                    let b0 = ti * 3;
+                    for k in 0..3 {
+                        if geom.tri_indices[b0 + k] == target_v {
+                            return Some(cuv[b0 + k]);
+                        }
+                    }
+                    None
+                };
+                let (Some(ua0), Some(ub0), Some(uc0), Some(ua1), Some(ub1), Some(ud1)) = (
+                    find_uv(t0, a), find_uv(t0, b), find_uv(t0, c),
+                    find_uv(t1, a), find_uv(t1, b), find_uv(t1, d),
+                ) else {
+                    continue;
+                };
+                let seam = (ua0[0] - ua1[0]).abs() > 1e-4
+                    || (ua0[1] - ua1[1]).abs() > 1e-4
+                    || (ub0[0] - ub1[0]).abs() > 1e-4
+                    || (ub0[1] - ub1[1]).abs() > 1e-4;
+                if seam {
+                    continue;
+                }
+                Some(([ua0, ud1, uc0], [ud1, ub0, uc0]))
+            } else {
+                None
+            };
             geom.tri_indices[t0 * 3] = a;
             geom.tri_indices[t0 * 3 + 1] = d;
             geom.tri_indices[t0 * 3 + 2] = c;
             geom.tri_indices[t1 * 3] = d;
             geom.tri_indices[t1 * 3 + 1] = b;
             geom.tri_indices[t1 * 3 + 2] = c;
+            if let (Some(cuv), Some((u0_new, u1_new))) = (corner_uvs.as_mut(), uv_swap) {
+                cuv[t0 * 3] = u0_new[0];
+                cuv[t0 * 3 + 1] = u0_new[1];
+                cuv[t0 * 3 + 2] = u0_new[2];
+                cuv[t1 * 3] = u1_new[0];
+                cuv[t1 * 3 + 1] = u1_new[1];
+                cuv[t1 * 3 + 2] = u1_new[2];
+            }
             flipped_tri[t0] = true;
             flipped_tri[t1] = true;
             new_edges.insert(cd_key);
@@ -990,6 +1083,7 @@ pub fn dyntopo_refine_in_sphere(
 
     // 3. Strictly Manifold, Link-Condition & Normal-Flip-Guarded Edge Collapse inside sphere.
     let mut collapse_map: HashMap<u32, u32> = HashMap::new();
+    let mut collapse_uv: HashMap<u32, [f32; 2]> = HashMap::new();
     {
         let cur_tc = geom.tri_count();
         let vc = geom.vertex_count();
@@ -1017,6 +1111,21 @@ pub fn dyntopo_refine_in_sphere(
             if cnt != 2 {
                 boundary_vert[u as usize] = true;
                 boundary_vert[v as usize] = true;
+            }
+        }
+        // Protect UV seam vertices from collapse so UV island boundaries never tear or bridge across islands.
+        let mut first_vert_uv: Vec<Option<[f32; 2]>> = vec![None; vc];
+        if let Some(cuv) = corner_uvs.as_ref() {
+            for (ci, &vi) in geom.tri_indices.iter().enumerate() {
+                let vu = vi as usize;
+                let u = cuv[ci];
+                if let Some(prev) = first_vert_uv[vu] {
+                    if (prev[0] - u[0]).abs() > 1e-4 || (prev[1] - u[1]).abs() > 1e-4 {
+                        boundary_vert[vu] = true;
+                    }
+                } else {
+                    first_vert_uv[vu] = Some(u);
+                }
             }
         }
 
@@ -1091,6 +1200,11 @@ pub fn dyntopo_refine_in_sphere(
                     continue;
                 }
                 geom.set_vertex_pos(a, mid);
+                if let (Some(ua), Some(ub)) = (first_vert_uv[a as usize], first_vert_uv[b as usize]) {
+                    let um = [0.5 * (ua[0] + ub[0]), 0.5 * (ua[1] + ub[1])];
+                    collapse_uv.insert(a, um);
+                    collapse_uv.insert(b, um);
+                }
                 collapse_map.insert(b, a);
                 locked[a as usize] = true;
                 locked[b as usize] = true;
@@ -1107,13 +1221,29 @@ pub fn dyntopo_refine_in_sphere(
 
     if !collapse_map.is_empty() {
         let mut filtered: Vec<u32> = Vec::with_capacity(geom.tri_indices.len());
-        for tri in geom.tri_indices.chunks_exact(3) {
+        let mut filtered_uvs: Vec<[f32; 2]> = if corner_uvs.is_some() {
+            Vec::with_capacity(geom.tri_indices.len())
+        } else {
+            Vec::new()
+        };
+        let old_uvs = corner_uvs.as_deref();
+        for (ti, tri) in geom.tri_indices.chunks_exact(3).enumerate() {
             let a = collapse_map.get(&tri[0]).copied().unwrap_or(tri[0]);
             let b = collapse_map.get(&tri[1]).copied().unwrap_or(tri[1]);
             let c = collapse_map.get(&tri[2]).copied().unwrap_or(tri[2]);
             if a != b && b != c && c != a {
                 filtered.extend_from_slice(&[a, b, c]);
+                if let Some(cuv) = old_uvs {
+                    let tb = ti * 3;
+                    for k in 0..3 {
+                        let uv = collapse_uv.get(&tri[k]).copied().unwrap_or(cuv[tb + k]);
+                        filtered_uvs.push(uv);
+                    }
+                }
             }
+        }
+        if corner_uvs.is_some() {
+            corner_uvs = Some(filtered_uvs);
         }
         // Compact away unreferenced collapsed vertices so geom has zero orphan dead vertices.
         let old_vc = geom.vertex_count();
@@ -1159,6 +1289,22 @@ pub fn dyntopo_refine_in_sphere(
         geom.recompute_aabb();
         *topo = None; // Sculpting dense mode; lazily rebuilt if entering Edit Mode.
         attrs.resize_domains(geom.vertex_count(), 0, geom.tri_count(), geom.tri_indices.len());
+        if let Some(cuv) = corner_uvs {
+            if cuv.len() == geom.tri_indices.len() {
+                let mut vuv = vec![[0.0f32; 2]; geom.vertex_count()];
+                for (ci, &vi) in geom.tri_indices.iter().enumerate() {
+                    vuv[vi as usize] = cuv[ci];
+                }
+                attrs.columns.insert(
+                    (crate::attr::AttrDomain::Corner, crate::attr::semantic::UV0.to_string()),
+                    crate::attr::AttrColumn::Vec2(cuv),
+                );
+                attrs.columns.insert(
+                    (crate::attr::AttrDomain::Vertex, crate::attr::semantic::UV0.to_string()),
+                    crate::attr::AttrColumn::Vec2(vuv),
+                );
+            }
+        }
         pbvh.invalidate();
         dirty.mark_all_dirty(geom.vertex_count() as u32);
     }

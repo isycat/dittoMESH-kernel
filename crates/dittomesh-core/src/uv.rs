@@ -903,30 +903,12 @@ pub fn uv_smart_project(
         build_boxes(0, num_active);
     }
 
-    // 5. Shelf-pack island bounding boxes into [0, 1]^2 (typically < 1 us).
-    boxes.sort_by(|a, b| b.h.partial_cmp(&a.h).unwrap_or(std::cmp::Ordering::Equal));
+    // 5. Tight Skyline UV Packer with 90-degree rotation & width sweep (eliminates top/right gaps!).
     let m = margin.max(0.0);
-    let total_area: f32 = boxes.iter().map(|b| (b.w + m) * (b.h + m)).sum();
-    let max_w = boxes.iter().map(|b| b.w).fold(0.0f32, f32::max);
-    let target_w = total_area.sqrt().max(max_w) * 1.1;
-
-    let mut placed: Vec<(f32, f32)> = Vec::with_capacity(boxes.len());
-    let (mut cur_x, mut cur_y, mut row_h, mut pack_w, mut pack_h) = (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32);
-    for b in &boxes {
-        if cur_x > 0.0 && cur_x + b.w > target_w {
-            cur_x = 0.0;
-            cur_y += row_h + m;
-            row_h = 0.0;
-        }
-        placed.push((cur_x, cur_y));
-        cur_x += b.w + m;
-        row_h = row_h.max(b.h);
-        pack_w = pack_w.max(cur_x);
-        pack_h = pack_h.max(cur_y + row_h);
-    }
     let pad = (m * 0.5).min(0.05);
     let usable = (1.0 - 2.0 * pad).max(1e-5);
-    let norm_scale = (usable / pack_w.max(1e-5)).min(usable / pack_h.max(1e-5));
+    let dims: Vec<(f32, f32)> = boxes.iter().map(|b| (b.w, b.h)).collect();
+    let (placed, norm_scale) = pack_boxes_tight(&dims, m, usable, usable);
 
     // 6. Single fused final projection + pack write into Corner UVs + Vertex UV/Island sync!
     let mut corner_uvs = vec![[0.0f32; 2]; tc * 3];
@@ -938,12 +920,9 @@ pub fn uv_smart_project(
             let cuv = unsafe { std::slice::from_raw_parts_mut(cuv_ptr as *mut [f32; 2], tc * 3) };
             for bi in start..end {
                 let b = &boxes[bi];
-                let (plx, ply) = placed[bi];
+                let (plx, ply, rot90) = placed[bi];
                 let s = b.td_scale * norm_scale;
-                let su = [b.u_ax[0] * s, b.u_ax[1] * s, b.u_ax[2] * s];
-                let sv = [b.v_ax[0] * s, b.v_ax[1] * s, b.v_ax[2] * s];
-                let off_u = pad + plx * norm_scale - b.min_u * s;
-                let off_v = pad + ply * norm_scale - b.min_v * s;
+                let bh = b.h * norm_scale;
                 for &ti in &islands_tris[b.orig_idx] {
                     let tb = ti as usize * 3;
                     for k in 0..3 {
@@ -951,10 +930,13 @@ pub fn uv_smart_project(
                         let x = px[vu];
                         let y = py[vu];
                         let z = pz[vu];
-                        cuv[tb + k] = [
-                            off_u + x * su[0] + y * su[1] + z * su[2],
-                            off_v + x * sv[0] + y * sv[1] + z * sv[2],
-                        ];
+                        let lu = (x * b.u_ax[0] + y * b.u_ax[1] + z * b.u_ax[2] - b.min_u) * s;
+                        let lv = (x * b.v_ax[0] + y * b.v_ax[1] + z * b.v_ax[2] - b.min_v) * s;
+                        cuv[tb + k] = if rot90 {
+                            [pad + plx + (bh - lv), pad + ply + lu]
+                        } else {
+                            [pad + plx + lu, pad + ply + lv]
+                        };
                     }
                 }
             }
@@ -973,12 +955,9 @@ pub fn uv_smart_project(
     } else {
         for (bi, b) in boxes.iter().enumerate() {
             let nid = bi as u32;
-            let (plx, ply) = placed[bi];
+            let (plx, ply, rot90) = placed[bi];
             let s = b.td_scale * norm_scale;
-            let su = [b.u_ax[0] * s, b.u_ax[1] * s, b.u_ax[2] * s];
-            let sv = [b.v_ax[0] * s, b.v_ax[1] * s, b.v_ax[2] * s];
-            let off_u = pad + plx * norm_scale - b.min_u * s;
-            let off_v = pad + ply * norm_scale - b.min_v * s;
+            let bh = b.h * norm_scale;
             for &ti in &islands_tris[b.orig_idx] {
                 let tb = ti as usize * 3;
                 for k in 0..3 {
@@ -986,10 +965,13 @@ pub fn uv_smart_project(
                     let x = px[vu];
                     let y = py[vu];
                     let z = pz[vu];
-                    let uv = [
-                        off_u + x * su[0] + y * su[1] + z * su[2],
-                        off_v + x * sv[0] + y * sv[1] + z * sv[2],
-                    ];
+                    let lu = (x * b.u_ax[0] + y * b.u_ax[1] + z * b.u_ax[2] - b.min_u) * s;
+                    let lv = (x * b.v_ax[0] + y * b.v_ax[1] + z * b.v_ax[2] - b.min_v) * s;
+                    let uv = if rot90 {
+                        [pad + plx + (bh - lv), pad + ply + lu]
+                    } else {
+                        [pad + plx + lu, pad + ply + lv]
+                    };
                     corner_uvs[tb + k] = uv;
                     v_uvs[vu] = uv;
                     island_ids[vu] = nid;
@@ -1060,51 +1042,31 @@ pub fn uv_pack_corner_islands(
     if boxes.is_empty() {
         return false;
     }
-    boxes.sort_by(|a, b| b.h.partial_cmp(&a.h).unwrap_or(std::cmp::Ordering::Equal));
-    let total_area: f32 = boxes.iter().map(|b| (b.w + margin) * (b.h + margin)).sum();
-    let target_w = total_area.sqrt().max(boxes.iter().map(|b| b.w).fold(0.0f32, f32::max)) * 1.1;
-
-    let mut placed: Vec<(usize, f32, f32)> = Vec::with_capacity(boxes.len());
-    let mut cur_x = 0.0f32;
-    let mut cur_y = 0.0f32;
-    let mut row_h = 0.0f32;
-    let mut pack_w = 0.0f32;
-    let mut pack_h = 0.0f32;
-    let m = margin.max(0.0);
-
-    for b in &boxes {
-        if cur_x > 0.0 && cur_x + b.w > target_w {
-            cur_x = 0.0;
-            cur_y += row_h + m;
-            row_h = 0.0;
-        }
-        placed.push((b.idx, cur_x, cur_y));
-        cur_x += b.w + m;
-        row_h = row_h.max(b.h);
-        pack_w = pack_w.max(cur_x);
-        pack_h = pack_h.max(cur_y + row_h);
-    }
-
     let reg_w = (region_max[0] - region_min[0]).max(1e-5);
     let reg_h = (region_max[1] - region_min[1]).max(1e-5);
+    let m = margin.max(0.0);
     let pad = (m * 0.5).min(0.05);
     let usable_w = (reg_w - 2.0 * pad).max(1e-5);
     let usable_h = (reg_h - 2.0 * pad).max(1e-5);
-    let norm_scale = (usable_w / pack_w.max(1e-5)).min(usable_h / pack_h.max(1e-5));
+    let dims: Vec<(f32, f32)> = boxes.iter().map(|b| (b.w, b.h)).collect();
+    let (placed, norm_scale) = pack_boxes_tight(&dims, m, usable_w, usable_h);
 
-    for (bi, &(_, px, py)) in placed.iter().enumerate() {
+    for (bi, &(px, py, rot90)) in placed.iter().enumerate() {
         let b = &boxes[bi];
         let isl = &islands[b.idx];
+        let s = b.td_scale * norm_scale;
+        let bh = b.h * norm_scale;
         for &ti in &isl.tris {
             let tb = ti as usize * 3;
             for k in 0..3 {
                 let uv = corner_uvs[tb + k];
-                let lu = (uv[0] - b.min_u) * b.td_scale;
-                let lv = (uv[1] - b.min_v) * b.td_scale;
-                corner_uvs[tb + k] = [
-                    region_min[0] + pad + (px + lu) * norm_scale,
-                    region_min[1] + pad + (py + lv) * norm_scale,
-                ];
+                let lu = (uv[0] - b.min_u) * s;
+                let lv = (uv[1] - b.min_v) * s;
+                corner_uvs[tb + k] = if rot90 {
+                    [region_min[0] + pad + px + (bh - lv), region_min[1] + pad + py + lu]
+                } else {
+                    [region_min[0] + pad + px + lu, region_min[1] + pad + py + lv]
+                };
             }
         }
     }
@@ -1234,47 +1196,29 @@ pub fn uv_pack_islands_to_region(
         return false;
     }
 
-    // Sort tallest first for tight shelf packing!
-    boxes.sort_by(|a, b| b.h.partial_cmp(&a.h).unwrap_or(std::cmp::Ordering::Equal));
-    let total_area: f32 = boxes.iter().map(|b| (b.w + margin) * (b.h + margin)).sum();
-    let target_w = total_area.sqrt().max(boxes.iter().map(|b| b.w).fold(0.0f32, f32::max)) * 1.1;
-
-    let mut placed: Vec<(usize, f32, f32)> = Vec::with_capacity(boxes.len());
-    let mut cur_x = 0.0f32;
-    let mut cur_y = 0.0f32;
-    let mut row_h = 0.0f32;
-    let mut pack_w = 0.0f32;
-    let mut pack_h = 0.0f32;
-    let m = margin.max(0.0);
-
-    for b in &boxes {
-        if cur_x > 0.0 && cur_x + b.w > target_w {
-            cur_x = 0.0;
-            cur_y += row_h + m;
-            row_h = 0.0;
-        }
-        placed.push((b.idx, cur_x, cur_y));
-        cur_x += b.w + m;
-        row_h = row_h.max(b.h);
-        pack_w = pack_w.max(cur_x);
-        pack_h = pack_h.max(cur_y + row_h);
-    }
-
     let reg_w = (region_max[0] - region_min[0]).max(1e-5);
     let reg_h = (region_max[1] - region_min[1]).max(1e-5);
-    let norm_scale = (reg_w / pack_w.max(1e-5)).min(reg_h / pack_h.max(1e-5));
+    let m = margin.max(0.0);
+    let pad = (m * 0.5).min(0.05);
+    let usable_w = (reg_w - 2.0 * pad).max(1e-5);
+    let usable_h = (reg_h - 2.0 * pad).max(1e-5);
+    let dims: Vec<(f32, f32)> = boxes.iter().map(|b| (b.w, b.h)).collect();
+    let (placed, norm_scale) = pack_boxes_tight(&dims, m, usable_w, usable_h);
 
-    for (bi, &(_, px, py)) in placed.iter().enumerate() {
+    for (bi, &(px, py, rot90)) in placed.iter().enumerate() {
         let b = &boxes[bi];
         let isl = &islands[b.idx];
+        let s = b.td_scale * norm_scale;
+        let bh = b.h * norm_scale;
         for &v in &isl.verts {
             let uv = uvs[v as usize];
-            let lu = (uv[0] - b.min_u) * b.td_scale;
-            let lv = (uv[1] - b.min_v) * b.td_scale;
-            uvs[v as usize] = [
-                region_min[0] + (px + lu) * norm_scale,
-                region_min[1] + (py + lv) * norm_scale,
-            ];
+            let lu = (uv[0] - b.min_u) * s;
+            let lv = (uv[1] - b.min_v) * s;
+            uvs[v as usize] = if rot90 {
+                [region_min[0] + pad + px + (bh - lv), region_min[1] + pad + py + lu]
+            } else {
+                [region_min[0] + pad + px + lu, region_min[1] + pad + py + lv]
+            };
         }
     }
 
@@ -1325,6 +1269,166 @@ pub fn uv_relax_minimize_stretch(
     }
     dirty.mark_attribute_dirty(DirtyFlags::UVS.union(DirtyFlags::RENDER_PACKED), None);
     moved
+}
+
+/// Tight Skyline Bottom-Left UV Packer with 90-degree island rotation & binary-search scale maximization.
+/// Guarantees exact inter-island UV `margin` and fills `[0..usable_w] × [0..usable_h]` tightly with zero giant top/right gaps!
+pub(crate) fn pack_boxes_tight(
+    dims: &[(f32, f32)],
+    margin: f32,
+    usable_w: f32,
+    usable_h: f32,
+) -> (Vec<(f32, f32, bool)>, f32) {
+    let n = dims.len();
+    if n == 0 {
+        return (Vec::new(), 1.0);
+    }
+    let m = margin.max(0.0);
+    let mut order: Vec<usize> = (0..n).collect();
+    // Sort by longest side descending (tie-break by area descending) for tightest skyline fill.
+    order.sort_by(|&a, &b| {
+        let la = dims[a].0.max(dims[a].1);
+        let lb = dims[b].0.max(dims[b].1);
+        lb.partial_cmp(&la)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| (dims[b].0 * dims[b].1).partial_cmp(&(dims[a].0 * dims[a].1)).unwrap_or(std::cmp::Ordering::Equal))
+    });
+
+    // Try packing all boxes scaled by `scale` inside `usable_w × usable_h` with exact UV margin `m`.
+    let try_pack = |scale: f32| -> Option<Vec<(f32, f32, bool)>> {
+        let bin_w = usable_w + m;
+        let bin_h = usable_h + m;
+        // Piecewise-constant skyline segments `(x, width, y)` covering `[0, bin_w]`.
+        let mut sky: Vec<(f32, f32, f32)> = vec![(0.0, bin_w, 0.0)];
+        let mut out = vec![(0.0f32, 0.0f32, false); n];
+
+        for &idx in &order {
+            let (rw0, rh0) = dims[idx];
+            let cand_orients = [
+                (rw0 * scale + m, rh0 * scale + m, false),
+                (rh0 * scale + m, rw0 * scale + m, true),
+            ];
+            let mut best_y = f32::INFINITY;
+            let mut best_x = 0.0f32;
+            let mut best_si = usize::MAX;
+            let mut best_w = 0.0f32;
+            let mut best_h = 0.0f32;
+            let mut best_rot = false;
+
+            for &(bw, bh, rot) in &cand_orients {
+                if bw > bin_w + 1e-5 || bh > bin_h + 1e-5 {
+                    continue;
+                }
+                for si in 0..sky.len() {
+                    let sx = sky[si].0;
+                    if sx + bw > bin_w + 1e-5 {
+                        break;
+                    }
+                    let mut max_y = sky[si].2;
+                    let mut rem = bw;
+                    let mut k = si;
+                    while rem > 1e-6 && k < sky.len() {
+                        max_y = max_y.max(sky[k].2);
+                        rem -= sky[k].1;
+                        k += 1;
+                    }
+                    if rem > 1e-4 {
+                        continue;
+                    }
+                    let top_y = max_y + bh;
+                    if top_y <= bin_h + 1e-5 && (top_y < best_y - 1e-6 || ((top_y - best_y).abs() <= 1e-6 && sx < best_x)) {
+                        best_y = top_y;
+                        best_x = sx;
+                        best_si = si;
+                        best_w = bw;
+                        best_h = bh;
+                        best_rot = rot;
+                    }
+                }
+            }
+            if best_si == usize::MAX {
+                return None;
+            }
+            let place_y = best_y - best_h;
+            out[idx] = (best_x, place_y, best_rot);
+
+            // Insert new skyline segment `(best_x, best_w, best_y)` and trim/merge overlapped segments.
+            let end_x = best_x + best_w;
+            sky.insert(best_si, (best_x, best_w, best_y));
+            let i = best_si + 1;
+            while i < sky.len() {
+                let seg_end = sky[i].0 + sky[i].1;
+                if seg_end <= end_x + 1e-6 {
+                    sky.remove(i);
+                } else {
+                    let overlap = end_x - sky[i].0;
+                    if overlap > 0.0 {
+                        sky[i].0 += overlap;
+                        sky[i].1 -= overlap;
+                    }
+                    break;
+                }
+            }
+            // Merge adjacent equal-height segments.
+            let mut j = 0;
+            while j + 1 < sky.len() {
+                if (sky[j].2 - sky[j + 1].2).abs() < 1e-6 {
+                    sky[j].1 += sky[j + 1].1;
+                    sky.remove(j + 1);
+                } else {
+                    j += 1;
+                }
+            }
+        }
+        Some(out)
+    };
+
+    let area_sum: f32 = dims.iter().map(|&(w, h)| w * h).sum::<f32>().max(1e-10);
+    let max_dim = dims.iter().map(|&(w, h)| w.min(h)).fold(1e-5f32, f32::max);
+    let mut hi = ((usable_w * usable_h) / area_sum).sqrt().min(usable_w.max(usable_h) / max_dim);
+    let mut lo = 0.0f32;
+    let mut best_placed: Option<Vec<(f32, f32, bool)>> = None;
+    let mut best_scale = hi * 0.1;
+
+    // Bracket upper bound safely if initial hi actually fits (e.g. single tiny box).
+    if let Some(p) = try_pack(hi) {
+        best_placed = Some(p);
+        best_scale = hi;
+        lo = hi;
+    } else {
+        // Find a guaranteed feasible `lo` quickly.
+        let mut s = hi * 0.5;
+        for _ in 0..24 {
+            if let Some(p) = try_pack(s) {
+                lo = s;
+                best_placed = Some(p);
+                best_scale = s;
+                break;
+            }
+            hi = s;
+            s *= 0.5;
+        }
+    }
+
+    // 14 iterations of binary search -> < 0.01% of exact optimal packing scale!
+    for _ in 0..14 {
+        let mid = 0.5 * (lo + hi);
+        if mid <= lo + 1e-7 {
+            break;
+        }
+        if let Some(p) = try_pack(mid) {
+            lo = mid;
+            best_scale = mid;
+            best_placed = Some(p);
+        } else {
+            hi = mid;
+        }
+    }
+
+    match best_placed {
+        Some(p) => (p, best_scale),
+        None => (vec![(0.0, 0.0, false); n], 1.0),
+    }
 }
 
 #[inline]

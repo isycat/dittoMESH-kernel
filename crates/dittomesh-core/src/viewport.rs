@@ -166,16 +166,45 @@ impl EditOverlayCache {
                 self.edge_flags.push(f);
             }
         } else {
-            // Fast triangle wireframe fallback when HalfEdgeMesh isn't promoted yet.
+            // Fast polygon-preserving wireframe fallback when HalfEdgeMesh isn't promoted yet:
+            // skips internal quad/n-gon triangulation diagonals shared within the same `tri_to_face` ID!
             let tc = mesh.geom.tri_count();
-            self.edge_pairs.reserve(tc * 6);
-            self.edge_flags.reserve(tc * 3);
+            let has_poly_faces = mesh.geom.tri_to_face.len() == tc
+                && mesh.geom.tri_to_face.iter().enumerate().any(|(i, &f)| i > 0 && f == mesh.geom.tri_to_face[i - 1]);
+            let mut internal_diags: std::collections::HashSet<(u32, u32, u32)> = std::collections::HashSet::new();
+            if has_poly_faces {
+                let mut seen: std::collections::HashSet<(u32, u32, u32)> = std::collections::HashSet::with_capacity(tc * 2);
+                for t in 0..tc {
+                    let f = mesh.geom.tri_to_face[t];
+                    let tri = [mesh.geom.tri_indices[t * 3], mesh.geom.tri_indices[t * 3 + 1], mesh.geom.tri_indices[t * 3 + 2]];
+                    for k in 0..3 {
+                        let a = tri[k];
+                        let b = tri[(k + 1) % 3];
+                        let key = if a < b { (f, a, b) } else { (f, b, a) };
+                        if !seen.insert(key) {
+                            internal_diags.insert(key);
+                        }
+                    }
+                }
+            }
+            self.edge_pairs.reserve(tc * 4);
+            self.edge_flags.reserve(tc * 2);
             for t in 0..tc {
-                let a = mesh.geom.tri_indices[t * 3];
-                let b = mesh.geom.tri_indices[t * 3 + 1];
-                let c = mesh.geom.tri_indices[t * 3 + 2];
-                self.edge_pairs.extend_from_slice(&[a, b, b, c, c, a]);
-                self.edge_flags.extend_from_slice(&[0, 0, 0]);
+                let f = mesh.geom.tri_to_face.get(t).copied().unwrap_or(t as u32);
+                let tri = [mesh.geom.tri_indices[t * 3], mesh.geom.tri_indices[t * 3 + 1], mesh.geom.tri_indices[t * 3 + 2]];
+                for k in 0..3 {
+                    let a = tri[k];
+                    let b = tri[(k + 1) % 3];
+                    if has_poly_faces {
+                        let key = if a < b { (f, a, b) } else { (f, b, a) };
+                        if internal_diags.contains(&key) {
+                            continue;
+                        }
+                    }
+                    self.edge_pairs.push(a);
+                    self.edge_pairs.push(b);
+                    self.edge_flags.push(0);
+                }
             }
         }
         self.cached_topo_gen = tgen;
@@ -235,9 +264,11 @@ impl SurfaceRenderCache {
             return;
         }
 
-        // O(touched) fast path for smooth sculpt / drag when topology & attributes are unchanged.
+        // O(touched) fast path for smooth sculpt / mask / drag when topology & UVs are unchanged.
+        let attr_only_mask_or_color = self.cached_attr_gen == agen
+            || (smooth_sculpt && !mesh.dirty.flags.contains(crate::dirty::DirtyFlags::UVS));
         if self.cached_topo_gen == tgen
-            && self.cached_attr_gen == agen
+            && attr_only_mask_or_color
             && self.cached_tri_count == tc
             && self.cached_smooth_sculpt == smooth_sculpt
             && !self.source_verts.is_empty()
@@ -262,6 +293,7 @@ impl SurfaceRenderCache {
                         }
                     }
                     self.cached_geom_gen = ggen;
+                    self.cached_attr_gen = agen;
                     return;
                 } else if self.vert_to_render_head.len() == vc {
                     for r in dirty_ranges {
@@ -289,6 +321,7 @@ impl SurfaceRenderCache {
                         }
                     }
                     self.cached_geom_gen = ggen;
+                    self.cached_attr_gen = agen;
                     return;
                 }
             }
@@ -327,6 +360,7 @@ impl SurfaceRenderCache {
                 recompute_split_normals(&mut self.vertices, &self.tri_indices);
             }
             self.cached_geom_gen = ggen;
+            self.cached_attr_gen = agen;
             return;
         }
 
@@ -761,10 +795,31 @@ impl UvOverlayCache {
             let tri_uvs = mesh.extract_triangle_uvs();
             let topo_ref = mesh.topo.as_ref();
             let uv_sel = mesh.attrs.get_u32(crate::attr::AttrDomain::Mesh, "uv_tri_select");
+            // Detect internal triangulation diagonals of quads/n-gons so the 2D UV view stays quad-first!
+            let has_poly_faces = topo_ref.is_none()
+                && mesh.geom.tri_to_face.len() == tc
+                && mesh.geom.tri_to_face.iter().enumerate().any(|(i, &f)| i > 0 && f == mesh.geom.tri_to_face[i - 1]);
+            let mut internal_diags: std::collections::HashSet<(u32, u32, u32)> = std::collections::HashSet::new();
+            if has_poly_faces {
+                let mut seen: std::collections::HashSet<(u32, u32, u32)> = std::collections::HashSet::with_capacity(tc * 2);
+                for t in 0..tc {
+                    let f = mesh.geom.tri_to_face[t];
+                    let vs = [mesh.geom.tri_indices[t * 3], mesh.geom.tri_indices[t * 3 + 1], mesh.geom.tri_indices[t * 3 + 2]];
+                    for k in 0..3 {
+                        let a = vs[k];
+                        let b = vs[(k + 1) % 3];
+                        let key = if a < b { (f, a, b) } else { (f, b, a) };
+                        if !seen.insert(key) {
+                            internal_diags.insert(key);
+                        }
+                    }
+                }
+            }
             self.uv_edge_pairs.reserve(tc * 12);
             self.uv_edge_flags.reserve(tc * 3);
             for t in 0..tc {
                 let tb = t * 3;
+                let f = mesh.geom.tri_to_face.get(t).copied().unwrap_or(t as u32);
                 let tri_selected = uv_sel.and_then(|s| s.get(t).copied()).unwrap_or(0) != 0;
                 let verts = [
                     mesh.geom.tri_indices[tb],
@@ -774,16 +829,31 @@ impl UvOverlayCache {
                 let uvs = [tri_uvs[tb], tri_uvs[tb + 1], tri_uvs[tb + 2]];
                 for k in 0..3 {
                     let nk = (k + 1) % 3;
+                    let (va, vb) = (verts[k], verts[nk]);
+                    let topo_edge = if let Some(hm) = topo_ref {
+                        let e = hm.find_edge(va, vb);
+                        if e.is_none() {
+                            // Internal triangulation diagonal of a quad/n-gon face — omit from UV wireframe.
+                            continue;
+                        }
+                        e
+                    } else {
+                        if has_poly_faces {
+                            let key = if va < vb { (f, va, vb) } else { (f, vb, va) };
+                            if internal_diags.contains(&key) {
+                                continue;
+                            }
+                        }
+                        None
+                    };
                     self.uv_edge_pairs.extend_from_slice(&[uvs[k][0], uvs[k][1], uvs[nk][0], uvs[nk][1]]);
                     let mut fl = if tri_selected { EDGE_FLAG_SELECTED } else { 0u8 };
-                    if let Some(hm) = topo_ref {
-                        if let Some(e) = hm.find_edge(verts[k], verts[nk]) {
-                            let ei = e as usize;
-                            if mesh.attrs.edge_select.get(ei) { fl |= EDGE_FLAG_SELECTED; }
-                            if mesh.attrs.edge_seam.get(ei) { fl |= EDGE_FLAG_SEAM; }
-                            if mesh.attrs.edge_sharp.get(ei) { fl |= EDGE_FLAG_SHARP; }
-                            if hm.edge_radial_count(e) == 1 { fl |= EDGE_FLAG_BOUNDARY; }
-                        }
+                    if let (Some(hm), Some(e)) = (topo_ref, topo_edge) {
+                        let ei = e as usize;
+                        if mesh.attrs.edge_select.get(ei) { fl |= EDGE_FLAG_SELECTED; }
+                        if mesh.attrs.edge_seam.get(ei) { fl |= EDGE_FLAG_SEAM; }
+                        if mesh.attrs.edge_sharp.get(ei) { fl |= EDGE_FLAG_SHARP; }
+                        if hm.edge_radial_count(e) == 1 { fl |= EDGE_FLAG_BOUNDARY; }
                     }
                     self.uv_edge_flags.push(fl);
                 }

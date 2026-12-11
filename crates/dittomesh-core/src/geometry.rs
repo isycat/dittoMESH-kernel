@@ -675,6 +675,32 @@ impl GeometryStore {
                     );
                 }
             }
+            if let Some(mask) = attrs.sculpt_mask().filter(|m| m.len() == n) {
+                for i in start..(start + count) {
+                    let m = mask[i].clamp(0.0, 1.0);
+                    if m > 0.001 {
+                        let mv = &mut self.moonshine_vertices[i];
+                        let c = mv.unorm8_color;
+                        let mut r = (c & 0xFF) as f32 * (1.0 / 255.0);
+                        let mut g = ((c >> 8) & 0xFF) as f32 * (1.0 / 255.0);
+                        let mut b = ((c >> 16) & 0xFF) as f32 * (1.0 / 255.0);
+                        if r > 0.98 && g > 0.98 && b > 0.98 {
+                            r = 0.71;
+                            g = 0.72;
+                            b = 0.74;
+                        }
+                        let k = m * 0.85;
+                        let nr = (r + (0.17 - r) * k).clamp(0.0, 1.0);
+                        let ng = (g + (0.16 - g) * k).clamp(0.0, 1.0);
+                        let nb = (b + (0.27 - b) * k).clamp(0.0, 1.0);
+                        let a = (c >> 24) & 0xFF;
+                        mv.unorm8_color = ((nr * 255.0).round() as u32)
+                            | (((ng * 255.0).round() as u32) << 8)
+                            | (((nb * 255.0).round() as u32) << 16)
+                            | (a << 24);
+                    }
+                }
+            }
         }
         ranges
     }

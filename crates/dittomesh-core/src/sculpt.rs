@@ -229,6 +229,30 @@ impl SculptStroke {
             geom.ensure_vert_tris();
         }
 
+        // True Simultaneous Symmetry: when multiple symmetry transforms are active, every pass reads the
+        // EXACT SAME pre-dab vertex positions and accumulates symmetric deltas (averaged where overlapping),
+        // rather than mutating one side in place before evaluating the other side!
+        let simultaneous_sym = sym_transforms.len() > 1
+            && !matches!(
+                params.kind,
+                BrushKind::VertexPaint
+                    | BrushKind::PaintSmear
+                    | BrushKind::Cloth
+                    | BrushKind::MultiPlaneScrape
+                    | BrushKind::SceneProject
+                    | BrushKind::Simplify
+                    | BrushKind::FaceSet
+                    | BrushKind::Mask
+                    | BrushKind::WeightPaint
+            );
+        let base_snapshot = if simultaneous_sym {
+            Some((geom.px.clone(), geom.py.clone(), geom.pz.clone()))
+        } else {
+            None
+        };
+        let mut sym_accum: HashMap<u32, (Vec<f32>, Vec<f32>, Vec<f32>, Vec<u16>)> = HashMap::new();
+        let mut sym_touched_leaves: Vec<u32> = Vec::new();
+
         for (pass_idx, xform) in sym_transforms.iter().copied().enumerate() {
             let c = apply_sym(xform, center);
             let n_hint = apply_sym(xform, normal_hint);
@@ -496,13 +520,102 @@ impl SculptStroke {
                 disp_strength,
             );
 
-            for (idx, res) in results.into_iter().enumerate() {
-                let li = hit_leaves[idx];
+            if let Some((ref bpx, ref bpy, ref bpz)) = base_snapshot {
+                for (idx, res) in results.into_iter().enumerate() {
+                    let li = hit_leaves[idx];
+                    let leaf = pbvh.leaves[li as usize];
+                    let s = leaf.vert_start as usize;
+                    let cnt = leaf.vert_count as usize;
+                    if res.modified_count > 0 {
+                        let entry = sym_accum.entry(li).or_insert_with(|| {
+                            sym_touched_leaves.push(li);
+                            (vec![0.0; cnt], vec![0.0; cnt], vec![0.0; cnt], vec![0u16; cnt])
+                        });
+                        for k in 0..cnt {
+                            let vi = s + k;
+                            let dx = geom.px[vi] - bpx[vi];
+                            let dy = geom.py[vi] - bpy[vi];
+                            let dz = geom.pz[vi] - bpz[vi];
+                            if dx != 0.0 || dy != 0.0 || dz != 0.0 {
+                                entry.0[k] += dx;
+                                entry.1[k] += dy;
+                                entry.2[k] += dz;
+                                entry.3[k] = entry.3[k].saturating_add(1);
+                            }
+                        }
+                        // Restore pre-dab coordinates so subsequent symmetry passes read the exact same surface.
+                        geom.px[s..s + cnt].copy_from_slice(&bpx[s..s + cnt]);
+                        geom.py[s..s + cnt].copy_from_slice(&bpy[s..s + cnt]);
+                        geom.pz[s..s + cnt].copy_from_slice(&bpz[s..s + cnt]);
+                    }
+                }
+            } else {
+                for (idx, res) in results.into_iter().enumerate() {
+                    let li = hit_leaves[idx];
+                    let leaf = pbvh.leaves[li as usize];
+                    if res.modified_count > 0 {
+                        total_modified += res.modified_count;
+                        // Expand leaf AABB to cover cross-leaf boundary triangles in `leaf_tris` so PBVH raycasts are 100% exact!
+                        let mut aabb = Aabb::from_zig(res);
+                        let v_start = leaf.vert_start as usize;
+                        let v_end = v_start + leaf.vert_count as usize;
+                        for &t in pbvh.leaf_tris_slice(li as usize) {
+                            let base = t as usize * 3;
+                            for c in 0..3 {
+                                let vi = geom.tri_indices[base + c] as usize;
+                                if vi < v_start || vi >= v_end {
+                                    aabb.expand_point([geom.px[vi], geom.py[vi], geom.pz[vi]]);
+                                }
+                            }
+                        }
+                        pbvh.set_leaf_aabb(li as usize, aabb);
+                        dirty_ranges.push(DirtyRange::new(leaf.vert_start, leaf.vert_count));
+                        dirty.mark_vertex_range(
+                            leaf.vert_start,
+                            leaf.vert_count,
+                            DirtyFlags::POSITIONS
+                                .union(DirtyFlags::NORMALS)
+                                .union(DirtyFlags::RENDER_PACKED),
+                        );
+                        dirty_tris.extend_from_slice(pbvh.leaf_tris_slice(li as usize));
+                    }
+                }
+            }
+        }
+
+        if let Some((ref bpx, ref bpy, ref bpz)) = base_snapshot {
+            for li in sym_touched_leaves {
+                let Some((adx, ady, adz, acnt)) = sym_accum.get(&li) else { continue; };
                 let leaf = pbvh.leaves[li as usize];
-                if res.modified_count > 0 {
-                    total_modified += res.modified_count;
-                    // Update leaf AABB (merged with any boundary triangle expansion during next full rebuild).
-                    pbvh.set_leaf_aabb(li as usize, Aabb::from_zig(res));
+                let s = leaf.vert_start as usize;
+                let cnt = leaf.vert_count as usize;
+                let mut leaf_mod = 0u32;
+                let mut aabb = Aabb::EMPTY;
+                for k in 0..cnt {
+                    let vi = s + k;
+                    let c_hits = acnt[k];
+                    if c_hits > 0 {
+                        let inv = 1.0 / c_hits as f32;
+                        geom.px[vi] = bpx[vi] + adx[k] * inv;
+                        geom.py[vi] = bpy[vi] + ady[k] * inv;
+                        geom.pz[vi] = bpz[vi] + adz[k] * inv;
+                        leaf_mod += 1;
+                    }
+                    aabb.expand_point([geom.px[vi], geom.py[vi], geom.pz[vi]]);
+                }
+                if leaf_mod > 0 {
+                    total_modified += leaf_mod;
+                    let v_end = s + cnt;
+                    for &t in pbvh.leaf_tris_slice(li as usize) {
+                        let base = t as usize * 3;
+                        for ci in 0..3 {
+                            let vi = geom.tri_indices[base + ci] as usize;
+                            if vi < s || vi >= v_end {
+                                aabb.expand_point([geom.px[vi], geom.py[vi], geom.pz[vi]]);
+                            }
+                        }
+                    }
+                    pbvh.set_leaf_aabb(li as usize, aabb);
                     dirty_ranges.push(DirtyRange::new(leaf.vert_start, leaf.vert_count));
                     dirty.mark_vertex_range(
                         leaf.vert_start,

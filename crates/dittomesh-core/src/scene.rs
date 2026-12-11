@@ -233,9 +233,14 @@ impl Mesh {
     }
 
     /// Ensures the compact Half-Edge + Radial topology is materialized (lazy promotion for Edit Mode).
+    /// Preserves quad & n-gon faces recorded in `geom.tri_to_face` instead of shattering them into triangles!
     pub fn ensure_topology(&mut self) -> &mut HalfEdgeMesh {
         if self.topo.is_none() {
-            let t = HalfEdgeMesh::from_triangles(self.geom.vertex_count(), &self.geom.tri_indices);
+            let t = if let Some((offsets, verts)) = reconstruct_polygons_from_tri_to_face(&self.geom) {
+                HalfEdgeMesh::from_polygons(self.geom.vertex_count(), &offsets, &verts)
+            } else {
+                HalfEdgeMesh::from_triangles(self.geom.vertex_count(), &self.geom.tri_indices)
+            };
             self.attrs.resize_domains(
                 self.geom.vertex_count(),
                 t.total_edge_slots(),
@@ -292,6 +297,12 @@ impl Mesh {
     }
 
     pub fn raycast(&mut self, origin: [f32; 3], dir: [f32; 3], t_max: f32) -> Option<RayHit> {
+        if self.ray_bvh.is_valid() {
+            return self.ray_bvh.raycast(&self.geom, origin, dir, t_max);
+        }
+        if self.pbvh.valid && !self.pbvh.leaves.is_empty() {
+            return self.pbvh.raycast(&self.geom, origin, dir, t_max);
+        }
         self.ensure_ray_bvh();
         self.ray_bvh.raycast(&self.geom, origin, dir, t_max)
     }
@@ -757,30 +768,42 @@ impl Mesh {
     }
 
     pub fn select_more_vertices(&mut self) -> u32 {
-        edit_ops::select_more_vertices(&mut self.geom, &mut self.attrs)
+        let n = edit_ops::select_more_vertices(&mut self.geom, &mut self.attrs);
+        self.dirty.attribute_generation = self.dirty.attribute_generation.wrapping_add(1);
+        n
     }
 
     pub fn select_less_vertices(&mut self) -> u32 {
-        edit_ops::select_less_vertices(&mut self.geom, &mut self.attrs)
+        let n = edit_ops::select_less_vertices(&mut self.geom, &mut self.attrs);
+        self.dirty.attribute_generation = self.dirty.attribute_generation.wrapping_add(1);
+        n
     }
 
     pub fn select_shortest_path(&mut self, start_vert: u32, end_vert: u32) -> Vec<u32> {
-        edit_ops::select_shortest_path(&mut self.geom, &mut self.attrs, start_vert, end_vert)
+        let r = edit_ops::select_shortest_path(&mut self.geom, &mut self.attrs, start_vert, end_vert);
+        self.dirty.attribute_generation = self.dirty.attribute_generation.wrapping_add(1);
+        r
     }
 
     pub fn select_boundary_edges(&mut self) -> u32 {
         self.ensure_topology();
-        edit_ops::select_boundary_edges(self.topo.as_ref().unwrap(), &mut self.attrs)
+        let n = edit_ops::select_boundary_edges(self.topo.as_ref().unwrap(), &mut self.attrs);
+        self.dirty.attribute_generation = self.dirty.attribute_generation.wrapping_add(1);
+        n
     }
 
     pub fn select_non_manifold_edges(&mut self) -> u32 {
         self.ensure_topology();
-        edit_ops::select_non_manifold_edges(self.topo.as_ref().unwrap(), &mut self.attrs)
+        let n = edit_ops::select_non_manifold_edges(self.topo.as_ref().unwrap(), &mut self.attrs);
+        self.dirty.attribute_generation = self.dirty.attribute_generation.wrapping_add(1);
+        n
     }
 
     pub fn mark_sharp_by_angle(&mut self, angle_rad: f32) -> u32 {
         self.ensure_topology();
-        edit_ops::mark_sharp_by_angle(&self.geom, self.topo.as_ref().unwrap(), &mut self.attrs, angle_rad)
+        let n = edit_ops::mark_sharp_by_angle(&self.geom, self.topo.as_ref().unwrap(), &mut self.attrs, angle_rad);
+        self.dirty.attribute_generation = self.dirty.attribute_generation.wrapping_add(1);
+        n
     }
 
     pub fn select_coplanar_faces(&mut self, seed_face: u32, max_angle_rad: f32) -> u32 {
@@ -1562,12 +1585,16 @@ impl Mesh {
 
     pub fn select_sharp_edges(&mut self, angle_rad: f32) -> u32 {
         self.ensure_topology();
-        edit_b5::select_sharp_edges(&self.geom, self.topo.as_ref().unwrap(), &mut self.attrs, angle_rad)
+        let n = edit_b5::select_sharp_edges(&self.geom, self.topo.as_ref().unwrap(), &mut self.attrs, angle_rad);
+        self.dirty.attribute_generation = self.dirty.attribute_generation.wrapping_add(1);
+        n
     }
 
     pub fn select_edge_loop_smart(&mut self, start_edge: u32, stop_at_seams: bool, stop_at_sharp: bool) -> Vec<u32> {
         self.ensure_topology();
-        edit_b5::select_edge_loop_smart(self.topo.as_ref().unwrap(), &mut self.attrs, start_edge, stop_at_seams, stop_at_sharp)
+        let r = edit_b5::select_edge_loop_smart(self.topo.as_ref().unwrap(), &mut self.attrs, start_edge, stop_at_seams, stop_at_sharp);
+        self.dirty.attribute_generation = self.dirty.attribute_generation.wrapping_add(1);
+        r
     }
 
     pub fn mesh_boolean(&mut self, operand: &GeometryStore, op: BooleanOp) -> EditResult {
@@ -2229,17 +2256,23 @@ impl Mesh {
         mode: crate::selection::SelectConvertMode,
     ) -> u32 {
         self.ensure_topology();
-        crate::selection::convert_selection(self.topo.as_ref().unwrap(), &mut self.attrs, from, to, mode)
+        let n = crate::selection::convert_selection(self.topo.as_ref().unwrap(), &mut self.attrs, from, to, mode);
+        self.dirty.attribute_generation = self.dirty.attribute_generation.wrapping_add(1);
+        n
     }
 
     pub fn select_region_boundary_loop(&mut self) -> u32 {
         self.ensure_topology();
-        crate::selection::select_region_boundary_loop(self.topo.as_ref().unwrap(), &mut self.attrs)
+        let n = crate::selection::select_region_boundary_loop(self.topo.as_ref().unwrap(), &mut self.attrs);
+        self.dirty.attribute_generation = self.dirty.attribute_generation.wrapping_add(1);
+        n
     }
 
     pub fn select_loop_inner_region(&mut self, pick_smaller: bool) -> u32 {
         self.ensure_topology();
-        crate::selection::select_loop_inner_region(self.topo.as_ref().unwrap(), &mut self.attrs, pick_smaller)
+        let n = crate::selection::select_loop_inner_region(self.topo.as_ref().unwrap(), &mut self.attrs, pick_smaller);
+        self.dirty.attribute_generation = self.dirty.attribute_generation.wrapping_add(1);
+        n
     }
 
     pub fn select_edge_chain(
@@ -2251,7 +2284,7 @@ impl Mesh {
         stop_at_sharp: bool,
     ) -> Vec<u32> {
         self.ensure_topology();
-        crate::selection::select_edge_chain(
+        let r = crate::selection::select_edge_chain(
             &self.geom,
             self.topo.as_ref().unwrap(),
             &mut self.attrs,
@@ -2260,41 +2293,51 @@ impl Mesh {
             stop_at_junctions,
             stop_at_seams,
             stop_at_sharp,
-        )
+        );
+        self.dirty.attribute_generation = self.dirty.attribute_generation.wrapping_add(1);
+        r
     }
 
     pub fn select_edge_loop(&mut self, start_edge: u32, stop_at_seams: bool, stop_at_sharp: bool) -> Vec<u32> {
         self.ensure_topology();
-        crate::selection::select_edge_loop(
+        let r = crate::selection::select_edge_loop(
             &self.geom,
             self.topo.as_ref().unwrap(),
             &mut self.attrs,
             start_edge,
             stop_at_seams,
             stop_at_sharp,
-        )
+        );
+        self.dirty.attribute_generation = self.dirty.attribute_generation.wrapping_add(1);
+        r
     }
 
     pub fn select_edge_ring_nth(&mut self, start_edge: u32, step_nth: u32, offset: u32) -> Vec<u32> {
         self.ensure_topology();
-        crate::selection::select_edge_ring(self.topo.as_ref().unwrap(), &mut self.attrs, start_edge, step_nth, offset)
+        let r = crate::selection::select_edge_ring(self.topo.as_ref().unwrap(), &mut self.attrs, start_edge, step_nth, offset);
+        self.dirty.attribute_generation = self.dirty.attribute_generation.wrapping_add(1);
+        r
     }
 
     pub fn select_face_loop(&mut self, start_face: u32, guide_edge: u32) -> Vec<u32> {
         self.ensure_topology();
-        crate::selection::select_face_loop(self.topo.as_ref().unwrap(), &mut self.attrs, start_face, guide_edge)
+        let r = crate::selection::select_face_loop(self.topo.as_ref().unwrap(), &mut self.attrs, start_face, guide_edge);
+        self.dirty.attribute_generation = self.dirty.attribute_generation.wrapping_add(1);
+        r
     }
 
     pub fn select_linked_flat_faces(&mut self, seed_face: u32, max_angle_rad: f32, coplanar_only: bool) -> u32 {
         self.ensure_topology();
-        crate::selection::select_linked_flat_faces(
+        let n = crate::selection::select_linked_flat_faces(
             &self.geom,
             self.topo.as_ref().unwrap(),
             &mut self.attrs,
             seed_face,
             max_angle_rad,
             coplanar_only,
-        )
+        );
+        self.dirty.attribute_generation = self.dirty.attribute_generation.wrapping_add(1);
+        n
     }
 
     pub fn select_linked_delimited(
@@ -2305,7 +2348,7 @@ impl Mesh {
         normal_angle_rad: f32,
     ) -> u32 {
         self.ensure_topology();
-        crate::selection::select_linked_delimited(
+        let n = crate::selection::select_linked_delimited(
             &self.geom,
             self.topo.as_ref().unwrap(),
             &mut self.attrs,
@@ -2313,41 +2356,51 @@ impl Mesh {
             seed,
             delimit,
             normal_angle_rad,
-        )
+        );
+        self.dirty.attribute_generation = self.dirty.attribute_generation.wrapping_add(1);
+        n
     }
 
     pub fn select_shortest_path_edge(&mut self, start_edge: u32, end_edge: u32, topology_distance: bool) -> Vec<u32> {
         self.ensure_topology();
-        crate::selection::select_shortest_path_edge(
+        let r = crate::selection::select_shortest_path_edge(
             &self.geom,
             self.topo.as_ref().unwrap(),
             &mut self.attrs,
             start_edge,
             end_edge,
             topology_distance,
-        )
+        );
+        self.dirty.attribute_generation = self.dirty.attribute_generation.wrapping_add(1);
+        r
     }
 
     pub fn select_shortest_path_face(&mut self, start_face: u32, end_face: u32, fill_region: bool) -> Vec<u32> {
         self.ensure_topology();
-        crate::selection::select_shortest_path_face(
+        let r = crate::selection::select_shortest_path_face(
             &self.geom,
             self.topo.as_ref().unwrap(),
             &mut self.attrs,
             start_face,
             end_face,
             fill_region,
-        )
+        );
+        self.dirty.attribute_generation = self.dirty.attribute_generation.wrapping_add(1);
+        r
     }
 
     pub fn select_more(&mut self, domain: crate::selection::SelectionDomain, face_step: bool) -> u32 {
         self.ensure_topology();
-        crate::selection::select_more(self.topo.as_ref().unwrap(), &mut self.attrs, domain, face_step)
+        let n = crate::selection::select_more(self.topo.as_ref().unwrap(), &mut self.attrs, domain, face_step);
+        self.dirty.attribute_generation = self.dirty.attribute_generation.wrapping_add(1);
+        n
     }
 
     pub fn select_less(&mut self, domain: crate::selection::SelectionDomain, face_step: bool) -> u32 {
         self.ensure_topology();
-        crate::selection::select_less(self.topo.as_ref().unwrap(), &mut self.attrs, domain, face_step)
+        let n = crate::selection::select_less(self.topo.as_ref().unwrap(), &mut self.attrs, domain, face_step);
+        self.dirty.attribute_generation = self.dirty.attribute_generation.wrapping_add(1);
+        n
     }
 
     pub fn select_checker_deselect(
@@ -2358,27 +2411,37 @@ impl Mesh {
         offset: u32,
     ) -> u32 {
         self.ensure_topology();
-        crate::selection::select_checker_deselect(self.topo.as_ref().unwrap(), &mut self.attrs, domain, keep_nth, skip, offset)
+        let n = crate::selection::select_checker_deselect(self.topo.as_ref().unwrap(), &mut self.attrs, domain, keep_nth, skip, offset);
+        self.dirty.attribute_generation = self.dirty.attribute_generation.wrapping_add(1);
+        n
     }
 
     pub fn select_all(&mut self, domain: crate::selection::SelectionDomain, select: bool) -> u32 {
         self.ensure_topology();
-        crate::selection::select_all(self.topo.as_ref().unwrap(), &mut self.attrs, domain, select)
+        let n = crate::selection::select_all(self.topo.as_ref().unwrap(), &mut self.attrs, domain, select);
+        self.dirty.attribute_generation = self.dirty.attribute_generation.wrapping_add(1);
+        n
     }
 
     pub fn select_invert(&mut self, domain: crate::selection::SelectionDomain) -> u32 {
         self.ensure_topology();
-        crate::selection::select_invert(self.topo.as_ref().unwrap(), &mut self.attrs, domain)
+        let n = crate::selection::select_invert(self.topo.as_ref().unwrap(), &mut self.attrs, domain);
+        self.dirty.attribute_generation = self.dirty.attribute_generation.wrapping_add(1);
+        n
     }
 
     pub fn select_random(&mut self, domain: crate::selection::SelectionDomain, ratio: f32, seed: u32) -> u32 {
         self.ensure_topology();
-        crate::selection::select_random(self.topo.as_ref().unwrap(), &mut self.attrs, domain, ratio, seed)
+        let n = crate::selection::select_random(self.topo.as_ref().unwrap(), &mut self.attrs, domain, ratio, seed);
+        self.dirty.attribute_generation = self.dirty.attribute_generation.wrapping_add(1);
+        n
     }
 
     pub fn select_mirror(&mut self, domain: crate::selection::SelectionDomain, axis: u32, extend: bool) -> u32 {
         self.ensure_topology();
-        crate::selection::select_mirror(&self.geom, self.topo.as_ref().unwrap(), &mut self.attrs, domain, axis, extend)
+        let n = crate::selection::select_mirror(&self.geom, self.topo.as_ref().unwrap(), &mut self.attrs, domain, axis, extend);
+        self.dirty.attribute_generation = self.dirty.attribute_generation.wrapping_add(1);
+        n
     }
 
     pub fn select_similar(
@@ -2389,12 +2452,16 @@ impl Mesh {
         threshold: f32,
     ) -> u32 {
         self.ensure_topology();
-        crate::selection::select_similar(&self.geom, self.topo.as_ref().unwrap(), &mut self.attrs, domain, kind, compare, threshold)
+        let n = crate::selection::select_similar(&self.geom, self.topo.as_ref().unwrap(), &mut self.attrs, domain, kind, compare, threshold);
+        self.dirty.attribute_generation = self.dirty.attribute_generation.wrapping_add(1);
+        n
     }
 
     pub fn select_by_trait(&mut self, kind: crate::selection::SelectTraitKind, param: f32) -> u32 {
         self.ensure_topology();
-        crate::selection::select_by_trait(&self.geom, self.topo.as_ref().unwrap(), &mut self.attrs, kind, param)
+        let n = crate::selection::select_by_trait(&self.geom, self.topo.as_ref().unwrap(), &mut self.attrs, kind, param);
+        self.dirty.attribute_generation = self.dirty.attribute_generation.wrapping_add(1);
+        n
     }
 
     pub fn selected_indices(&self, domain: crate::selection::SelectionDomain) -> Vec<u32> {
@@ -2508,7 +2575,9 @@ impl Mesh {
     }
 
     pub fn select_side_of_active(&mut self, domain: crate::selection::SelectionDomain, active_idx: u32, axis: u32, positive_side: bool, threshold: f32) -> u32 {
-        crate::menu_ops::select_side_of_active(self, domain, active_idx, axis, positive_side, threshold)
+        let n = crate::menu_ops::select_side_of_active(self, domain, active_idx, axis, positive_side, threshold);
+        self.dirty.attribute_generation = self.dirty.attribute_generation.wrapping_add(1);
+        n
     }
 
     pub fn mask_sharpen(&mut self, contrast: f32) -> u32 {
@@ -2724,4 +2793,96 @@ fn uv_connected_tri_islands(uvs: &[[f32; 2]], tc: usize) -> Vec<u32> {
         }
     }
     (0..tc as u32).map(|t| uf_find(&mut parent, t)).collect()
+}
+
+/// Reconstructs quad & n-gon polygon loops from `geom.tri_to_face` so promoting a Catmull-Clark or
+/// polygon mesh into `HalfEdgeMesh` keeps pure quads instead of shattering them into triangles!
+fn reconstruct_polygons_from_tri_to_face(geom: &GeometryStore) -> Option<(Vec<u32>, Vec<u32>)> {
+    let tc = geom.tri_count();
+    if tc == 0 || geom.tri_to_face.len() != tc {
+        return None;
+    }
+    let max_fid = geom.tri_to_face.iter().copied().max().unwrap_or(0) as usize;
+    if max_fid + 1 >= tc {
+        // Every triangle already has its own distinct face ID -> no quads/n-gons to reconstruct.
+        return None;
+    }
+    let mut face_tris: Vec<Vec<usize>> = vec![Vec::new(); max_fid + 1];
+    for t in 0..tc {
+        face_tris[geom.tri_to_face[t] as usize].push(t);
+    }
+    let mut offsets: Vec<u32> = Vec::with_capacity(max_fid + 2);
+    let mut verts: Vec<u32> = Vec::with_capacity(tc * 3);
+    offsets.push(0);
+    let mut next_map: std::collections::HashMap<u32, u32> = std::collections::HashMap::with_capacity(8);
+    let mut edge_set: std::collections::HashSet<(u32, u32)> = std::collections::HashSet::with_capacity(12);
+
+    for tris in &face_tris {
+        if tris.is_empty() {
+            continue;
+        }
+        if tris.len() == 1 {
+            let tb = tris[0] * 3;
+            verts.extend_from_slice(&geom.tri_indices[tb..tb + 3]);
+            offsets.push(verts.len() as u32);
+            continue;
+        }
+        // Cancel internal diagonals `(a, b)` paired with `(b, a)` within the same polygon face.
+        edge_set.clear();
+        for &t in tris {
+            let tb = t * 3;
+            let tri = [geom.tri_indices[tb], geom.tri_indices[tb + 1], geom.tri_indices[tb + 2]];
+            for k in 0..3 {
+                let a = tri[k];
+                let b = tri[(k + 1) % 3];
+                if !edge_set.remove(&(b, a)) {
+                    edge_set.insert((a, b));
+                }
+            }
+        }
+        let boundary_len = edge_set.len();
+        if boundary_len < 3 {
+            for &t in tris {
+                let tb = t * 3;
+                verts.extend_from_slice(&geom.tri_indices[tb..tb + 3]);
+                offsets.push(verts.len() as u32);
+            }
+            continue;
+        }
+        next_map.clear();
+        let mut simple = true;
+        let mut start = 0u32;
+        for &(a, b) in &edge_set {
+            start = a;
+            if next_map.insert(a, b).is_some() {
+                simple = false;
+                break;
+            }
+        }
+        if simple {
+            let base_len = verts.len();
+            let mut cur = start;
+            let mut ok = true;
+            for _ in 0..boundary_len {
+                verts.push(cur);
+                if let Some(&nx) = next_map.get(&cur) {
+                    cur = nx;
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok && cur == start {
+                offsets.push(verts.len() as u32);
+                continue;
+            }
+            verts.truncate(base_len);
+        }
+        for &t in tris {
+            let tb = t * 3;
+            verts.extend_from_slice(&geom.tri_indices[tb..tb + 3]);
+            offsets.push(verts.len() as u32);
+        }
+    }
+    Some((offsets, verts))
 }

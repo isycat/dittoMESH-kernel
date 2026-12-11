@@ -96,7 +96,12 @@ impl DirtyTracker {
     }
 
     pub fn mark_attribute_dirty(&mut self, flags: DirtyFlags, range: Option<DirtyRange>) {
-        self.flags = self.flags.union(flags);
+        let eff = if flags.contains(DirtyFlags::MASK) || flags.contains(DirtyFlags::COLORS_PAINT) {
+            flags.union(DirtyFlags::RENDER_PACKED)
+        } else {
+            flags
+        };
+        self.flags = self.flags.union(eff);
         self.attribute_generation = self.attribute_generation.wrapping_add(1);
         if let Some(r) = range {
             if r.count > 0 {
