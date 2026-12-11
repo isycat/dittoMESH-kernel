@@ -1760,6 +1760,65 @@ pub unsafe extern "C" fn dm_sculpt_layer_evaluate(scene: *mut DmScene, mesh_id: 
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_sculpt_layer_set_muted(scene: *mut DmScene, mesh_id: u64, layer_idx: u32, muted: u32) -> i32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    i32::from(mesh.sculpt_layers.set_muted(layer_idx as usize, muted != 0))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_sculpt_layer_merge_down(scene: *mut DmScene, mesh_id: u64, layer_idx: u32) -> i32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    if !mesh.sculpt_layers.merge_down(layer_idx as usize) {
+        return 0;
+    }
+    i32::from(mesh.sculpt_layer_evaluate())
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_sculpt_layer_bake_all(scene: *mut DmScene, mesh_id: u64) -> i32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    i32::from(mesh.sculpt_layers.bake_all(&mut mesh.geom, &mut mesh.pbvh, &mut mesh.dirty))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_sculpt_mask_by_face_set(scene: *mut DmScene, mesh_id: u64, face_set_id: i32, value: f32) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    dittomesh_core::sculpt_layers::mask_by_face_set(&mesh.geom, &mut mesh.attrs, &mut mesh.dirty, face_set_id, value)
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn dm_sculpt_topology_rake(
+    scene: *mut DmScene,
+    mesh_id: u64,
+    cx: f32,
+    cy: f32,
+    cz: f32,
+    dx: f32,
+    dy: f32,
+    dz: f32,
+    radius: f32,
+    strength: f32,
+) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    dittomesh_core::sculpt_layers::sculpt_topology_rake(
+        &mut mesh.geom,
+        &mesh.attrs,
+        &mut mesh.pbvh,
+        &mut mesh.dirty,
+        [cx, cy, cz],
+        [dx, dy, dz],
+        radius,
+        strength,
+    )
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_sculpt_mask_by_cavity(scene: *mut DmScene, mesh_id: u64, factor: f32, invert: u32) -> u32 {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
@@ -6018,6 +6077,167 @@ pub unsafe extern "C" fn dm_mat_stack_clear_layer_filters(
     st.invalidate_layer_caches();
     st.mark_full_dirty();
     1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mat_stack_rename_layer(
+    stack: *mut DmMaterialStack,
+    layer_id: u32,
+    name_utf8: *const u8,
+    name_len: usize,
+) -> i32 {
+    if stack.is_null() || name_utf8.is_null() || name_len == 0 { return 0; }
+    let st = unsafe { &mut (*stack).inner };
+    let Some(layer) = st.get_layer_mut(layer_id) else { return 0; };
+    let bytes = unsafe { slice::from_raw_parts(name_utf8, name_len) };
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            layer.name = trimmed.to_string();
+            return 1;
+        }
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mat_stack_has_mask(stack: *const DmMaterialStack, layer_id: u32) -> i32 {
+    if stack.is_null() { return 0; }
+    let st = unsafe { &(*stack).inner };
+    st.layers.iter().find(|l| l.id == layer_id).map_or(0, |l| i32::from(l.mask.enabled))
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn dm_mat_stack_add_mask_world_normal(
+    stack: *mut DmMaterialStack,
+    layer_id: u32,
+    dx: f32,
+    dy: f32,
+    dz: f32,
+    balance: f32,
+    contrast: f32,
+) -> i32 {
+    if stack.is_null() { return 0; }
+    let st = unsafe { &mut (*stack).inner };
+    let Some(layer) = st.get_layer_mut(layer_id) else { return 0; };
+    layer.mask.push_effect(
+        dittomesh_core::MaskEffectOp::WorldNormalGenerator {
+            direction: [dx, dy, dz],
+            balance: balance.clamp(0.0, 1.0),
+            contrast: contrast.clamp(0.01, 0.99),
+        },
+        dittomesh_core::LayerBlendMode::Normal,
+        1.0,
+    );
+    st.invalidate_layer_caches();
+    st.mark_full_dirty();
+    1
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn dm_mat_stack_add_mask_position(
+    stack: *mut DmMaterialStack,
+    layer_id: u32,
+    axis: u32,
+    min_val: f32,
+    max_val: f32,
+    invert: u32,
+) -> i32 {
+    if stack.is_null() { return 0; }
+    let st = unsafe { &mut (*stack).inner };
+    let Some(layer) = st.get_layer_mut(layer_id) else { return 0; };
+    layer.mask.push_effect(
+        dittomesh_core::MaskEffectOp::PositionGenerator {
+            axis: (axis as u8).min(2),
+            min_val,
+            max_val,
+            invert: invert != 0,
+        },
+        dittomesh_core::LayerBlendMode::Normal,
+        1.0,
+    );
+    st.invalidate_layer_caches();
+    st.mark_full_dirty();
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mat_stack_set_anchor(
+    stack: *mut DmMaterialStack,
+    layer_id: u32,
+    name_utf8: *const u8,
+    name_len: usize,
+) -> i32 {
+    if stack.is_null() { return 0; }
+    let st = unsafe { &mut (*stack).inner };
+    let Some(layer) = st.get_layer_mut(layer_id) else { return 0; };
+    if name_utf8.is_null() || name_len == 0 {
+        layer.anchor_name = None;
+    } else {
+        let bytes = unsafe { slice::from_raw_parts(name_utf8, name_len) };
+        layer.anchor_name = std::str::from_utf8(bytes).ok().map(|s| s.to_string());
+    }
+    st.invalidate_layer_caches();
+    st.mark_full_dirty();
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mat_stack_set_brush_alpha(
+    stack: *mut DmMaterialStack,
+    width: u32,
+    height: u32,
+    data_ptr: *const f32,
+    angle_rad: f32,
+) -> i32 {
+    if stack.is_null() { return 0; }
+    let st = unsafe { &mut (*stack).inner };
+    st.brush_angle_rad = angle_rad;
+    if data_ptr.is_null() || width == 0 || height == 0 {
+        st.brush_alpha = None;
+    } else {
+        let count = (width as usize).saturating_mul(height as usize);
+        let data = unsafe { slice::from_raw_parts(data_ptr, count) }.to_vec();
+        st.brush_alpha = Some(dittomesh_core::sculpt_b5_ext::BrushTextureStamp::new(width, height, data));
+    }
+    1
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn dm_mat_stack_paint_3d_smudge(
+    stack: *mut DmMaterialStack,
+    scene: *const DmScene,
+    mesh_id: u64,
+    layer_id: u32,
+    px: f32,
+    py: f32,
+    pz: f32,
+    cx: f32,
+    cy: f32,
+    cz: f32,
+    radius: f32,
+    strength: f32,
+    falloff: u32,
+) -> u32 {
+    if stack.is_null() || scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return 0; };
+    let f = falloff_from_u32(falloff);
+    unsafe { (*stack).inner.paint_3d_smudge_dab(mesh, layer_id, [px, py, pz], [cx, cy, cz], radius, strength, f) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mat_stack_export_packed_png(
+    stack: *const DmMaterialStack,
+    preset_code: u32,
+    out_len: *mut usize,
+) -> *mut u8 {
+    if stack.is_null() { return std::ptr::null_mut(); }
+    let tex = unsafe { (*stack).inner.build_packed_export_tex(preset_code) };
+    let bytes = dittomesh_core::image_io::encode_png(&tex, false, false);
+    into_boxed_c_bytes(bytes, out_len)
 }
 
 #[unsafe(no_mangle)]
