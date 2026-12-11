@@ -198,6 +198,9 @@ pub struct SurfaceRenderCache {
     pub tri_material_slots: Vec<u32>,
     pub bounds_min: [f32; 3],
     pub bounds_max: [f32; 3],
+    /// Intrusive per-mesh-vertex linked list into `self.vertices` for O(touched) UV-seamed sculpt updates.
+    vert_to_render_head: Vec<u32>,
+    vert_to_render_next: Vec<u32>,
     cached_geom_gen: u64,
     cached_topo_gen: u64,
     cached_attr_gen: u64,
@@ -243,22 +246,51 @@ impl SurfaceRenderCache {
             let src_mv = &mesh.geom.moonshine_vertices;
             let dirty_ranges = mesh.dirty.gpu_dirty_ranges();
             let touched: usize = dirty_ranges.iter().map(|r| r.count as usize).sum();
-            if smooth_sculpt && self.is_identity && touched > 0 && touched < vc / 2 {
-                for r in dirty_ranges {
-                    let s = (r.start as usize).min(vc);
-                    let e = (s + r.count as usize).min(vc);
-                    self.vertices[s..e].copy_from_slice(&src_mv[s..e]);
-                    for v in &src_mv[s..e] {
-                        self.bounds_min[0] = self.bounds_min[0].min(v.px);
-                        self.bounds_min[1] = self.bounds_min[1].min(v.py);
-                        self.bounds_min[2] = self.bounds_min[2].min(v.pz);
-                        self.bounds_max[0] = self.bounds_max[0].max(v.px);
-                        self.bounds_max[1] = self.bounds_max[1].max(v.py);
-                        self.bounds_max[2] = self.bounds_max[2].max(v.pz);
+            if smooth_sculpt && touched > 0 && touched < vc / 2 {
+                if self.is_identity {
+                    for r in dirty_ranges {
+                        let s = (r.start as usize).min(vc);
+                        let e = (s + r.count as usize).min(vc);
+                        self.vertices[s..e].copy_from_slice(&src_mv[s..e]);
+                        for v in &src_mv[s..e] {
+                            self.bounds_min[0] = self.bounds_min[0].min(v.px);
+                            self.bounds_min[1] = self.bounds_min[1].min(v.py);
+                            self.bounds_min[2] = self.bounds_min[2].min(v.pz);
+                            self.bounds_max[0] = self.bounds_max[0].max(v.px);
+                            self.bounds_max[1] = self.bounds_max[1].max(v.py);
+                            self.bounds_max[2] = self.bounds_max[2].max(v.pz);
+                        }
                     }
+                    self.cached_geom_gen = ggen;
+                    return;
+                } else if self.vert_to_render_head.len() == vc {
+                    for r in dirty_ranges {
+                        let s = (r.start as usize).min(vc);
+                        let e = (s + r.count as usize).min(vc);
+                        for vi in s..e {
+                            let src = src_mv[vi];
+                            self.bounds_min[0] = self.bounds_min[0].min(src.px);
+                            self.bounds_min[1] = self.bounds_min[1].min(src.py);
+                            self.bounds_min[2] = self.bounds_min[2].min(src.pz);
+                            self.bounds_max[0] = self.bounds_max[0].max(src.px);
+                            self.bounds_max[1] = self.bounds_max[1].max(src.py);
+                            self.bounds_max[2] = self.bounds_max[2].max(src.pz);
+                            let mut rv = self.vert_to_render_head[vi];
+                            while rv != u32::MAX {
+                                let dst = &mut self.vertices[rv as usize];
+                                dst.px = src.px;
+                                dst.py = src.py;
+                                dst.pz = src.pz;
+                                dst.oct_normal = src.oct_normal;
+                                dst.snorm8_tangent = src.snorm8_tangent;
+                                dst.unorm8_color = src.unorm8_color;
+                                rv = self.vert_to_render_next[rv as usize];
+                            }
+                        }
+                    }
+                    self.cached_geom_gen = ggen;
+                    return;
                 }
-                self.cached_geom_gen = ggen;
-                return;
             }
 
             if vc > 0 {
@@ -320,6 +352,8 @@ impl SurfaceRenderCache {
         self.source_verts.clear();
         self.tri_indices.clear();
         self.tri_material_slots.clear();
+        self.vert_to_render_head.clear();
+        self.vert_to_render_next.clear();
         self.is_identity = false;
 
         if tc > 0 {
@@ -331,6 +365,49 @@ impl SurfaceRenderCache {
                 self.source_verts.extend(0..(vc as u32));
                 self.tri_indices.extend_from_slice(&mesh.geom.tri_indices);
                 self.is_identity = true;
+            } else if smooth_sculpt && has_corner_uv {
+                // Zero-HashMap linear-array UV-seam dedup for smooth sculpt / Dyntopo:
+                // skips auto-smooth normal recomputation completely (reuses src_mv smooth oct_normal)
+                // and populates vert_to_render_head/next for O(touched) follow-up sculpt dabs.
+                let tri_uvs = mesh.extract_triangle_uvs();
+                self.vert_to_render_head.resize(vc, u32::MAX);
+                self.vertices.reserve(vc + vc / 4);
+                self.source_verts.reserve(vc + vc / 4);
+                self.vert_to_render_next.reserve(vc + vc / 4);
+                self.tri_indices.reserve(tc * 3);
+                for c in 0..(tc * 3) {
+                    let vi = mesh.geom.tri_indices[c];
+                    let vu = vi as usize;
+                    let uv = tri_uvs[c];
+                    let u_bits = uv[0].to_bits();
+                    let v_bits = uv[1].to_bits();
+                    let mut found = u32::MAX;
+                    let mut cur = self.vert_to_render_head[vu];
+                    while cur != u32::MAX {
+                        let rv = &self.vertices[cur as usize];
+                        if rv.uv0_u.to_bits() == u_bits && rv.uv0_v.to_bits() == v_bits {
+                            found = cur;
+                            break;
+                        }
+                        cur = self.vert_to_render_next[cur as usize];
+                    }
+                    let out_idx = if found != u32::MAX {
+                        found
+                    } else {
+                        let idx = self.vertices.len() as u32;
+                        let mut v = src_mv[vu];
+                        v.uv0_u = uv[0];
+                        v.uv0_v = uv[1];
+                        self.vertices.push(v);
+                        self.source_verts.push(vi);
+                        self.vert_to_render_next.push(self.vert_to_render_head[vu]);
+                        self.vert_to_render_head[vu] = idx;
+                        idx
+                    };
+                    self.tri_indices.push(out_idx);
+                }
+                self.is_identity = self.vertices.len() == vc
+                    && self.source_verts.iter().enumerate().all(|(i, &sv)| sv == i as u32);
             } else {
                 let tri_uvs = if has_corner_uv {
                     mesh.extract_triangle_uvs()

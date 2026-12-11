@@ -2064,6 +2064,100 @@ impl MaterialLayerStack {
         id
     }
 
+    /// Duplicates a top-level layer (including its paint maps & mask stack) directly above the source layer.
+    pub fn duplicate_layer(&mut self, layer_id: u32) -> Option<u32> {
+        let pos = self.layers.iter().position(|l| l.id == layer_id)?;
+        let mut cloned = self.layers[pos].clone();
+        let new_id = self.next_id;
+        self.next_id += 1;
+        cloned.id = new_id;
+        cloned.name = format!("{} Copy", cloned.name);
+        cloned.cached_mask = None;
+        cloned.cached_pbr = None;
+        cloned.cache_dirty = true;
+        self.layers.insert(pos + 1, cloned);
+        self.invalidate_layer_caches();
+        self.mark_full_dirty();
+        Some(new_id)
+    }
+
+    /// Samples composited PBR channels `(r, g, b, metallic, roughness, height)` at a 3D world point on `mesh`.
+    pub fn sample_pbr_at_world(&self, mesh: &Mesh, pos: [f32; 3]) -> Option<[f32; 6]> {
+        let tc = mesh.geom.tri_count();
+        if tc == 0 || self.width == 0 || self.height == 0 {
+            return None;
+        }
+        let uv_corner = mesh.attrs.uv0_corner();
+        let tri_uvs = if uv_corner.is_some() { mesh.extract_triangle_uvs() } else { Vec::new() };
+        let mut best_d2 = f32::MAX;
+        let mut best_uv = [0.0f32; 2];
+        let mut found = false;
+        for t in 0..tc {
+            let i0 = mesh.geom.tri_indices[t * 3] as usize;
+            let i1 = mesh.geom.tri_indices[t * 3 + 1] as usize;
+            let i2 = mesh.geom.tri_indices[t * 3 + 2] as usize;
+            let a = [mesh.geom.px[i0], mesh.geom.py[i0], mesh.geom.pz[i0]];
+            let b = [mesh.geom.px[i1], mesh.geom.py[i1], mesh.geom.pz[i1]];
+            let c = [mesh.geom.px[i2], mesh.geom.py[i2], mesh.geom.pz[i2]];
+            let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+            let ac = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+            let ap = [pos[0] - a[0], pos[1] - a[1], pos[2] - a[2]];
+            let d00 = ab[0] * ab[0] + ab[1] * ab[1] + ab[2] * ab[2];
+            let d01 = ab[0] * ac[0] + ab[1] * ac[1] + ab[2] * ac[2];
+            let d11 = ac[0] * ac[0] + ac[1] * ac[1] + ac[2] * ac[2];
+            let d20 = ap[0] * ab[0] + ap[1] * ab[1] + ap[2] * ab[2];
+            let d21 = ap[0] * ac[0] + ap[1] * ac[1] + ap[2] * ac[2];
+            let denom = d00 * d11 - d01 * d01;
+            if denom.abs() < 1e-12 {
+                continue;
+            }
+            let v = ((d11 * d20 - d01 * d21) / denom).clamp(0.0, 1.0);
+            let w = ((d00 * d21 - d01 * d20) / denom).clamp(0.0, 1.0);
+            let (v, w) = if v + w > 1.0 {
+                let s = v + w;
+                (v / s, w / s)
+            } else {
+                (v, w)
+            };
+            let u = 1.0 - v - w;
+            let qx = a[0] * u + b[0] * v + c[0] * w;
+            let qy = a[1] * u + b[1] * v + c[1] * w;
+            let qz = a[2] * u + b[2] * v + c[2] * w;
+            let dx = pos[0] - qx;
+            let dy = pos[1] - qy;
+            let dz = pos[2] - qz;
+            let d2 = dx * dx + dy * dy + dz * dz;
+            if d2 < best_d2 {
+                best_d2 = d2;
+                let (uv0, uv1, uv2) = if !tri_uvs.is_empty() {
+                    (tri_uvs[t * 3], tri_uvs[t * 3 + 1], tri_uvs[t * 3 + 2])
+                } else {
+                    (
+                        [mesh.geom.moonshine_vertices[i0].uv0_u, mesh.geom.moonshine_vertices[i0].uv0_v],
+                        [mesh.geom.moonshine_vertices[i1].uv0_u, mesh.geom.moonshine_vertices[i1].uv0_v],
+                        [mesh.geom.moonshine_vertices[i2].uv0_u, mesh.geom.moonshine_vertices[i2].uv0_v],
+                    )
+                };
+                best_uv = [
+                    uv0[0] * u + uv1[0] * v + uv2[0] * w,
+                    uv0[1] * u + uv1[1] * v + uv2[1] * w,
+                ];
+                found = true;
+            }
+        }
+        if !found {
+            return None;
+        }
+        let px = ((best_uv[0].rem_euclid(1.0) * self.width as f32) as usize).min(self.width as usize - 1);
+        let py = ((best_uv[1].rem_euclid(1.0) * self.height as f32) as usize).min(self.height as usize - 1);
+        let idx = py * self.width as usize + px;
+        let bc = self.composite.base_color.data[idx];
+        let met = self.composite.metallic.data[idx][0];
+        let rough = self.composite.roughness.data[idx][0];
+        let h = self.composite.height.data[idx][0];
+        Some([bc[0], bc[1], bc[2], met, rough, h])
+    }
+
     /// Removes a top-level layer by `layer_id`, returning `true` if removed.
     pub fn remove_layer(&mut self, layer_id: u32) -> bool {
         let Some(pos) = self.layers.iter().position(|l| l.id == layer_id) else {

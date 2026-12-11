@@ -5884,6 +5884,70 @@ pub unsafe extern "C" fn dm_mat_stack_remove_layer(stack: *mut DmMaterialStack, 
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mat_stack_duplicate_layer(stack: *mut DmMaterialStack, layer_id: u32) -> u32 {
+    if stack.is_null() { return 0; }
+    unsafe { (*stack).inner.duplicate_layer(layer_id).unwrap_or(0) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mat_stack_add_mask_fill(stack: *mut DmMaterialStack, layer_id: u32, white: i32) -> i32 {
+    if stack.is_null() { return 0; }
+    let st = unsafe { &mut (*stack).inner };
+    let (w, h) = (st.width, st.height);
+    let Some(layer) = st.get_layer_mut(layer_id) else { return 0; };
+    layer.mask = if white != 0 {
+        dittomesh_core::MaskStack::white(w, h)
+    } else {
+        dittomesh_core::MaskStack::black(w, h)
+    };
+    st.invalidate_layer_caches();
+    st.mark_full_dirty();
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mat_stack_invert_mask(stack: *mut DmMaterialStack, layer_id: u32) -> i32 {
+    if stack.is_null() { return 0; }
+    let st = unsafe { &mut (*stack).inner };
+    let Some(layer) = st.get_layer_mut(layer_id) else { return 0; };
+    if !layer.mask.enabled {
+        return 0;
+    }
+    layer.mask.invert_final = !layer.mask.invert_final;
+    st.invalidate_layer_caches();
+    st.mark_full_dirty();
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mat_stack_clear_mask(stack: *mut DmMaterialStack, layer_id: u32) -> i32 {
+    if stack.is_null() { return 0; }
+    let st = unsafe { &mut (*stack).inner };
+    let Some(layer) = st.get_layer_mut(layer_id) else { return 0; };
+    layer.mask = dittomesh_core::MaskStack::default();
+    st.invalidate_layer_caches();
+    st.mark_full_dirty();
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mat_stack_sample_pbr_at_world(
+    stack: *const DmMaterialStack,
+    scene: *const DmScene,
+    mesh_id: u64,
+    px: f32,
+    py: f32,
+    pz: f32,
+    out_pbr6: *mut f32,
+) -> i32 {
+    if stack.is_null() || scene.is_null() || out_pbr6.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return 0; };
+    let Some(vals) = (unsafe { (*stack).inner.sample_pbr_at_world(mesh, [px, py, pz]) }) else { return 0; };
+    unsafe { std::ptr::copy_nonoverlapping(vals.as_ptr(), out_pbr6, 6); }
+    1
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mat_stack_move_layer(stack: *mut DmMaterialStack, from_idx: u32, to_idx: u32) -> i32 {
     if stack.is_null() { return 0; }
     i32::from(unsafe { (*stack).inner.move_layer(from_idx as usize, to_idx as usize) })
