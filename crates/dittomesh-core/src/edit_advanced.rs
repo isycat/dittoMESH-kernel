@@ -447,14 +447,27 @@ pub fn dissolve_selected_edges(
             new_polys.extend(stitched);
         }
     }
-    for f in delete_list {
-        topo.delete_face(f);
+    let deleted_set: HashSet<u32> = delete_list.into_iter().collect();
+    let positions: Vec<[f32; 3]> = (0..geom.vertex_count())
+        .map(|i| [geom.px[i], geom.py[i], geom.pz[i]])
+        .collect();
+    let mut keep_polys: Vec<Vec<u32>> = Vec::with_capacity(topo.live_face_count());
+    for f in topo.face_alive.iter_ones() {
+        if deleted_set.contains(&f) {
+            continue;
+        }
+        topo.face_vertices(f, &mut ring);
+        if ring.len() >= 3 {
+            keep_polys.push(ring.clone());
+        }
     }
-    for poly in new_polys {
-        topo.add_face(&poly);
-    }
+    keep_polys.extend(new_polys);
+    let res = crate::edit_b5::compact_and_rebuild(geom, topo, attrs, pbvh, dirty, positions, keep_polys);
+    attrs.vert_select.clear_all();
     attrs.edge_select.clear_all();
-    finalize(geom, topo, attrs, pbvh, dirty)
+    attrs.face_select.clear_all();
+    dirty.attribute_generation += 1;
+    res
 }
 
 /// Limited Dissolve: automatically dissolves all interior edges whose dihedral angle <= `max_angle_rad`!

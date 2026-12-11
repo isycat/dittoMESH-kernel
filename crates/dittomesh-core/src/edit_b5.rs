@@ -1095,7 +1095,7 @@ pub fn dissolve_selected_vertices(
     res
 }
 
-/// Blender **Dissolve Faces**: merges contiguous clusters of selected faces into single n-gons!
+/// Blender **Dissolve Faces**: merges contiguous clusters of selected faces into clean single n-gons!
 pub fn dissolve_selected_faces(
     geom: &mut GeometryStore,
     topo: &mut HalfEdgeMesh,
@@ -1123,9 +1123,29 @@ pub fn dissolve_selected_faces(
     }
     let (positions, _) = extract_polys(geom, topo);
     let mut keep_polys = Vec::new();
-    let mut dir_edges: HashSet<(u32, u32)> = HashSet::new();
+
+    // Cluster selected faces by shared edges so disjoint face regions compute independent winding normals.
+    let face_cap = topo.face_alive.len();
+    let mut parent: Vec<u32> = (0..face_cap as u32).collect();
+    fn uf_find(p: &mut [u32], mut x: u32) -> u32 {
+        while p[x as usize] != x {
+            p[x as usize] = p[p[x as usize] as usize];
+            x = p[x as usize];
+        }
+        x
+    }
+    for e in topo.edge_alive.iter_ones() {
+        let (f0, f1) = topo.edge_incident_faces(e);
+        if f0 != NONE && f1 != NONE && sel.contains(&f0) && sel.contains(&f1) {
+            let r0 = uf_find(&mut parent, f0);
+            let r1 = uf_find(&mut parent, f1);
+            if r0 != r1 {
+                parent[r1 as usize] = r0;
+            }
+        }
+    }
+    let mut clusters: HashMap<u32, Vec<u32>> = HashMap::new();
     let mut ring = Vec::with_capacity(8);
-    let mut avg_n = [0.0f32; 3];
     for f in topo.face_alive.iter_ones() {
         topo.face_vertices(f, &mut ring);
         if ring.len() < 3 {
@@ -1134,6 +1154,22 @@ pub fn dissolve_selected_faces(
         if !sel.contains(&f) {
             keep_polys.push(ring.clone());
         } else {
+            let r = uf_find(&mut parent, f);
+            clusters.entry(r).or_default().push(f);
+        }
+    }
+    for faces in clusters.values() {
+        if faces.len() == 1 {
+            topo.face_vertices(faces[0], &mut ring);
+            if ring.len() >= 3 {
+                keep_polys.push(ring.clone());
+            }
+            continue;
+        }
+        let mut dir_edges: HashSet<(u32, u32)> = HashSet::new();
+        let mut avg_n = [0.0f32; 3];
+        for &f in faces {
+            topo.face_vertices(f, &mut ring);
             let pn = poly_normal(&positions, &ring);
             avg_n[0] += pn[0];
             avg_n[1] += pn[1];
@@ -1147,12 +1183,12 @@ pub fn dissolve_selected_faces(
                 }
             }
         }
-    }
-    for lp in stitch_boundary_loops(&dir_edges) {
-        let ln = poly_normal(&positions, &lp);
-        // Reject reverse-wound interior hole loops when a ring of faces is dissolved.
-        if dot3(ln, avg_n) >= -1e-4 {
-            keep_polys.push(lp);
+        for lp in stitch_boundary_loops(&dir_edges) {
+            let ln = poly_normal(&positions, &lp);
+            // Reject reverse-wound interior hole loops when a ring of faces is dissolved.
+            if dot3(ln, avg_n) >= -1e-4 {
+                keep_polys.push(lp);
+            }
         }
     }
     let res = compact_and_rebuild(geom, topo, attrs, pbvh, dirty, positions, keep_polys);
@@ -2187,7 +2223,7 @@ pub fn select_edge_loop_smart(
     loop_edges
 }
 
-fn compact_and_rebuild(
+pub(crate) fn compact_and_rebuild(
     geom: &mut GeometryStore,
     topo: &mut HalfEdgeMesh,
     attrs: &mut AttributeStore,
