@@ -3482,7 +3482,8 @@ pub unsafe extern "C" fn dm_skeleton_compute_heat_weights(
 ) -> i32 {
     if skel.is_null() || scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
-    if unsafe { (*skel).inner.compute_heat_weights(&mut mesh.geom, &mut mesh.attrs, diffusion_strength) } { 1 } else { 0 }
+    let ok = unsafe { (*skel).inner.compute_heat_weights(&mut mesh.geom, &mut mesh.attrs, diffusion_strength) };
+    if ok { mesh.skin.capture_rest_pose(&mesh.geom); 1 } else { 0 }
 }
 
 #[unsafe(no_mangle)]
@@ -5931,6 +5932,157 @@ pub unsafe extern "C" fn dm_mat_stack_clear_mask(stack: *mut DmMaterialStack, la
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mat_stack_add_mask_noise(
+    stack: *mut DmMaterialStack,
+    layer_id: u32,
+    scale: f32,
+    balance: f32,
+    contrast: f32,
+    seed: u32,
+) -> i32 {
+    if stack.is_null() { return 0; }
+    let st = unsafe { &mut (*stack).inner };
+    let Some(layer) = st.get_layer_mut(layer_id) else { return 0; };
+    layer.mask.push_effect(
+        dittomesh_core::MaskEffectOp::TriplanarNoise {
+            scale: scale.max(0.1),
+            octaves: 4,
+            balance: balance.clamp(0.0, 1.0),
+            contrast: contrast.clamp(0.01, 0.99),
+            seed,
+        },
+        dittomesh_core::LayerBlendMode::Normal,
+        1.0,
+    );
+    st.invalidate_layer_caches();
+    st.mark_full_dirty();
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mat_stack_add_layer_filter(
+    stack: *mut DmMaterialStack,
+    layer_id: u32,
+    filter_kind: u32,
+    p0: f32,
+    p1: f32,
+    p2: f32,
+) -> i32 {
+    if stack.is_null() { return 0; }
+    let st = unsafe { &mut (*stack).inner };
+    let Some(layer) = st.get_layer_mut(layer_id) else { return 0; };
+    let filter = match filter_kind {
+        0 => dittomesh_core::LayerFilter::Levels {
+            in_low: p0.clamp(0.0, 0.95),
+            in_mid: p1.clamp(0.05, 0.95),
+            in_high: p2.clamp(0.05, 1.0),
+            out_low: 0.0,
+            out_high: 1.0,
+        },
+        1 => dittomesh_core::LayerFilter::Hsl {
+            hue_shift: p0,
+            saturation: p1,
+            lightness: p2,
+        },
+        2 => dittomesh_core::LayerFilter::Blur { radius: p0.clamp(0.5, 16.0) },
+        3 => dittomesh_core::LayerFilter::Sharpen { intensity: p0.clamp(0.0, 4.0) },
+        _ => dittomesh_core::LayerFilter::Invert,
+    };
+    layer.filters.push(filter);
+    st.invalidate_layer_caches();
+    st.mark_full_dirty();
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mat_stack_set_brush_alignment(
+    stack: *mut DmMaterialStack,
+    alignment_mode: u32,
+) -> i32 {
+    if stack.is_null() { return 0; }
+    unsafe {
+        (*stack).inner.brush_alignment = dittomesh_core::material_layers::BrushAlignment::from_u32(alignment_mode);
+    }
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mat_stack_clear_layer_filters(
+    stack: *mut DmMaterialStack,
+    layer_id: u32,
+) -> i32 {
+    if stack.is_null() { return 0; }
+    let st = unsafe { &mut (*stack).inner };
+    let Some(layer) = st.get_layer_mut(layer_id) else { return 0; };
+    layer.filters.clear();
+    st.invalidate_layer_caches();
+    st.mark_full_dirty();
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mesh_connect_vertex_pairs(
+    scene: *mut DmScene,
+    mesh_id: u64,
+) -> EditResult {
+    if scene.is_null() { return EditResult::default(); }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return EditResult::default(); };
+    mesh.connect_vertex_pairs()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mesh_mask_sharpen(
+    scene: *mut DmScene,
+    mesh_id: u64,
+    contrast: f32,
+) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.mask_sharpen(contrast)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mesh_cloth_filter(
+    scene: *mut DmScene,
+    mesh_id: u64,
+    force_kind: u32,
+    strength: f32,
+    substeps: u32,
+) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    let kind = match force_kind {
+        1 => dittomesh_core::sculpt_filters::ClothForceKind::Inflate,
+        2 => dittomesh_core::sculpt_filters::ClothForceKind::Expand,
+        3 => dittomesh_core::sculpt_filters::ClothForceKind::Pinch,
+        _ => dittomesh_core::sculpt_filters::ClothForceKind::Gravity,
+    };
+    let c = mesh.geom.aabb.center();
+    let r = mesh.geom.aabb.extent().into_iter().fold(1.0f32, f32::max) * 2.0;
+    mesh.cloth_sim_step(kind, c, [0.0, -1.0, 0.0], r, strength, substeps.clamp(1, 12))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_uv_mirror_selected(
+    scene: *mut DmScene,
+    mesh_id: u64,
+    axis: u32,
+) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    let (su, sv) = if axis == 1 { (1.0f32, -1.0f32) } else { (-1.0f32, 1.0f32) };
+    let moved = mesh.uv_transform_selected(0.0, 0.0, 0.0, su, sv, true);
+    if moved > 0 {
+        return moved;
+    }
+    // When no UV island is explicitly selected, mirror all islands (matching uv_orient_selected UX).
+    let tc = mesh.geom.tri_count();
+    if tc == 0 { return 0; }
+    let _ = mesh.uv_select_box(-1e6, -1e6, 1e6, 1e6, 0);
+    mesh.uv_transform_selected(0.0, 0.0, 0.0, su, sv, true)
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mat_stack_sample_pbr_at_world(
     stack: *const DmMaterialStack,
     scene: *const DmScene,
@@ -6924,6 +7076,257 @@ mod tests {
 
             dm_mat_stack_destroy(pstack);
             dm_mat_stack_destroy(stack);
+            dm_scene_destroy(scene);
+        }
+    }
+
+    #[test]
+    fn round3_pbvh_raycast_fast_path_sculpt_mask_visual_and_zero_hashmap_paint_undo() {
+        unsafe {
+            let scene = dm_scene_create();
+            // 1. Subdiv-5 icosphere = 20,480 tris: sculpt 20 dabs + 20 raycasts must stay on PBVH without rebuilding RayBvh.
+            let sph = dm_mesh_create_icosphere(scene, 1.0, 5);
+            dm_mesh_set_mode(scene, sph, 2); // Sculpt
+            let t0 = std::time::Instant::now();
+            dm_sculpt_begin_stroke(scene, sph, 0, 0.0, 0.0, 1.0);
+            for i in 0..20 {
+                let x = -0.3 + i as f32 * 0.03;
+                let hit = dm_mesh_raycast(scene, sph, x, 0.0, 4.0, 0.0, 0.0, -1.0, 50.0);
+                assert_eq!(hit.hit, 1, "PBVH raycast must hit sculpted sphere at step {i}");
+                let params = DmBrushParams {
+                    kind: 0, // Draw
+                    falloff: 0,
+                    radius: 0.25,
+                    strength: 0.35,
+                    secondary: 0.5,
+                    invert: 0,
+                    symmetry: 0,
+                    radial_x: 1,
+                    radial_y: 1,
+                    radial_z: 1,
+                };
+                let _ = dm_sculpt_dab(scene, sph, hit.pos_x, hit.pos_y, hit.pos_z, hit.norm_x, hit.norm_y, hit.norm_z, &params);
+            }
+            dm_sculpt_end_stroke(scene, sph);
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            // Verify RayBvh was NOT rebuilt during the sculpt stroke!
+            assert!(!(*scene).inner.get(sph).unwrap().ray_bvh.is_valid(), "sculpt raycasts must use live PBVH instead of rebuilding RayBvh");
+            assert!(elapsed_ms < 500.0, "20 sculpt dabs + 20 raycasts on 20k-tri sphere took {elapsed_ms:.2} ms");
+
+            // 2. Sculpt Mask must visibly darken packed vertex colors (`unorm8_color`).
+            let mask_params = DmBrushParams {
+                kind: 11, // Mask
+                falloff: 0,
+                radius: 0.6,
+                strength: 1.0,
+                secondary: 1.0,
+                invert: 0,
+                symmetry: 0,
+                radial_x: 1,
+                radial_y: 1,
+                radial_z: 1,
+            };
+            dm_sculpt_begin_stroke(scene, sph, 11, 0.0, 0.0, 1.0);
+            let mr = dm_sculpt_dab(scene, sph, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, &mask_params);
+            dm_sculpt_end_stroke(scene, sph);
+            assert!(mr.modified_vertices > 0, "Mask brush must modify vertices");
+            let mut sview: DmSurfaceRenderView = std::mem::zeroed();
+            assert_eq!(dm_mesh_sync_surface_render_view(scene, sph, &mut sview), 1);
+            let verts = std::slice::from_raw_parts(sview.moonshine_vertices, sview.vertex_count as usize);
+            let darkened = verts.iter().filter(|v| (v.unorm8_color & 0xFF) < 120).count();
+            assert!(darkened > 0, "Sculpt mask must visibly darken vertex colors in MoonshineVertex48, got 0 darkened");
+            assert!(dm_mesh_mask_sharpen(scene, sph, 0.5) > 0);
+            assert!(dm_mesh_cloth_filter(scene, sph, 1, 0.1, 1) > 0);
+
+            // 3. Round 3 Material Layer Filter + Triplanar Noise Mask + Zero-HashMap Paint Stroke Undo!
+            let cube = dm_mesh_create_cube(scene, 2.0);
+            assert!(dm_uv_smart_project(scene, cube, 1.0, 0.02) > 0);
+            assert_eq!(dm_select_all(scene, cube, 2, 1), 6);
+            assert!(dm_uv_mirror_selected(scene, cube, 0) > 0);
+
+            let stack = dm_mat_stack_create(128, 128);
+            let fill_id = dm_mat_stack_add_fill_layer(stack, 0.5, 0.5, 0.5, 1.0, 0.0, 0.5, 0.0);
+            assert_eq!(dm_mat_stack_add_mask_noise(stack, fill_id, 4.0, 0.5, 0.5, 7), 1);
+            assert_eq!(dm_mat_stack_add_layer_filter(stack, fill_id, 1, 0.1, 0.2, 0.0), 1);
+            assert_eq!(dm_mat_stack_clear_layer_filters(stack, fill_id), 1);
+
+            let paint_id = dm_mat_stack_add_paint_layer(stack);
+            assert_eq!(dm_mat_stack_begin_paint_stroke(stack, paint_id), 1);
+            let painted = dm_mat_stack_paint_3d_material_dab(
+                stack, scene, cube, paint_id,
+                0.0, 0.0, 1.0,
+                0x1F,
+                1.0, 0.1, 0.1, 1.0,
+                0.0, 0.4, 0.5,
+                0.8, 1.0, 0, 0,
+                0.0, 0.0, 0.0, 1, 1, 0,
+                1.0, 0, 0,
+                std::ptr::null(), std::ptr::null(), std::ptr::null(),
+            );
+            assert!(painted > 0);
+            assert_eq!(dm_mat_stack_end_paint_stroke(stack), 1);
+            assert_eq!(dm_mat_stack_undo(stack), 1, "Zero-HashMap paint stroke must undo cleanly");
+
+            dm_mat_stack_destroy(stack);
+            dm_scene_destroy(scene);
+        }
+    }
+
+    #[test]
+    fn round3_dyntopo_uv_preserve_simultaneous_symmetry_tight_pack_and_zero_normal_frame() {
+        unsafe {
+            let scene = dm_scene_create();
+
+            // 1. Dyntopo UV preservation: smart-project -> dyntopo refine -> ZERO (0,0) corners & UVs preserved!
+            let sph = dm_mesh_create_icosphere(scene, 1.0, 2);
+            let islands = dm_uv_smart_project(scene, sph, 0.95, 0.02);
+            assert!(islands >= 6);
+            let tris_before = (*scene).inner.get(sph).unwrap().geom.tri_count();
+            let ops = dm_mesh_dyntopo_refine(scene, sph, 0.0, 0.0, 1.0, 0.65, 0.08);
+            assert!(ops > 0, "dyntopo must split edges on subdiv-2 icosphere");
+            let m_after = (*scene).inner.get(sph).unwrap();
+            assert!(m_after.geom.tri_count() > tris_before);
+            let cuv = m_after
+                .attrs
+                .get_vec2(dittomesh_core::AttrDomain::Corner, dittomesh_core::attr::semantic::UV0)
+                .expect("Corner UV0 must remain present after Dyntopo");
+            assert_eq!(cuv.len(), m_after.geom.tri_count() * 3);
+            let zero_corners = cuv.iter().filter(|u| u[0] == 0.0 && u[1] == 0.0).count();
+            assert_eq!(zero_corners, 0, "Dyntopo must never leave (0,0) fallback UV corners");
+
+            // 2. Tight Skyline UV packing fills UV space without giant top/right gaps!
+            let packed = dm_uv_pack_udim(scene, sph, 1, 0.02);
+            assert!(packed >= 1);
+            let cuv_packed = (*scene).inner.get(sph).unwrap()
+                .attrs
+                .get_vec2(dittomesh_core::AttrDomain::Corner, dittomesh_core::attr::semantic::UV0)
+                .unwrap();
+            let (mut min_u, mut max_u, mut min_v, mut max_v) = (1.0f32, 0.0f32, 1.0f32, 0.0f32);
+            for u in cuv_packed {
+                min_u = min_u.min(u[0]); max_u = max_u.max(u[0]);
+                min_v = min_v.min(u[1]); max_v = max_v.max(u[1]);
+            }
+            let span_u = max_u - min_u;
+            let span_v = max_v - min_v;
+            assert!(
+                span_u > 0.78 && span_v > 0.78,
+                "Tight skyline packing must fill both axes (got span_u={span_u:.3}, span_v={span_v:.3})"
+            );
+
+            // 3. True Simultaneous Sculpt Symmetry (Smooth + Draw across X=0 mirror plane)!
+            let sym_mesh = dm_mesh_create_sculpt_grid(scene, 2.0, 2.0, 16, 16);
+            assert_eq!(dm_mesh_set_mode(scene, sym_mesh, 2), 1);
+            let draw_sym = DmBrushParams {
+                kind: 0, // Draw
+                falloff: 0,
+                radius: 0.65,
+                strength: 0.6,
+                secondary: 0.5,
+                invert: 0,
+                symmetry: 1, // X mirror
+                radial_x: 1, radial_y: 1, radial_z: 1,
+            };
+            dm_sculpt_begin_stroke(scene, sym_mesh, 0, 0.2, 0.0, 0.0);
+            dm_sculpt_dab(scene, sym_mesh, 0.2, 0.0, 0.0, 0.0, 1.0, 0.0, &draw_sym);
+            dm_sculpt_end_stroke(scene, sym_mesh);
+            let smooth_sym = DmBrushParams { kind: 4, ..draw_sym }; // Smooth
+            dm_sculpt_begin_stroke(scene, sym_mesh, 4, 0.15, 0.0, 0.0);
+            for _ in 0..4 {
+                dm_sculpt_dab(scene, sym_mesh, 0.15, 0.0, 0.0, 0.0, 1.0, 0.0, &smooth_sym);
+            }
+            dm_sculpt_end_stroke(scene, sym_mesh);
+            let gm = &(*scene).inner.get(sym_mesh).unwrap().geom;
+            // Every vertex on the X=0 mirror plane must remain on X=0 (zero asymmetric drift!).
+            let mut center_verts = 0usize;
+            for i in 0..gm.vertex_count() {
+                if gm.px[i].abs() < 0.05 && gm.pz[i].abs() < 0.9 {
+                    assert!(
+                        gm.px[i].abs() < 1e-4,
+                        "Mirror-plane vertex drifted asymmetrically to x={}", gm.px[i]
+                    );
+                    center_verts += 1;
+                }
+            }
+            assert!(center_verts > 0, "expected vertices on X=0 mirror plane");
+
+            // 4. Zero 6px normal-map rectangular frame artifact & zero-drift BrushAligned + alignment modes!
+            let pstack = dm_mat_stack_create(128, 128);
+            let _f = dm_mat_stack_add_fill_layer(pstack, 0.7, 0.7, 0.7, 1.0, 0.0, 0.5, 0.5);
+            let pl = dm_mat_stack_add_paint_layer(pstack);
+            let mut pat_base = vec![0i32; 16 * 16];
+            let mut pat_aorm = vec![0i32; 16 * 16];
+            for py in 0..16 {
+                for px in 0..16 {
+                    let bright = if (px / 4 + py / 4) % 2 == 0 { 1 } else { 0 };
+                    pat_base[py * 16 + px] = (if bright != 0 { 0xFFEEEEEEu32 } else { 0xFF222222u32 }) as i32;
+                    let ht = if bright != 0 { 220u32 } else { 40u32 };
+                    pat_aorm[py * 16 + px] = ((ht << 24) | (255u32 << 16) | (128u32 << 8)) as i32;
+                }
+            }
+            // Test all 4 alignment modes (`BrushAligned`, `ModelAligned`, `WorldAligned`, `Uv`).
+            for mode in 0u32..=3u32 {
+                assert_eq!(dm_mat_stack_set_brush_alignment(pstack, mode), 1);
+                assert_eq!(dm_mat_stack_begin_paint_stroke(pstack, pl), 1);
+                let hits = dm_mat_stack_paint_3d_material_dab(
+                    pstack, scene, sph, pl,
+                    0.0, 0.0, 1.0,
+                    0x1F,
+                    0.05, 0.05, 0.05, 1.0, 0.0, 0.5, 0.5,
+                    0.25, 0.9, 0, 0,
+                    0.0, 0.0, 0.0, 1, 1, 0,
+                    2.0, 16, 16,
+                    pat_base.as_ptr(), pat_aorm.as_ptr(), std::ptr::null(),
+                );
+                assert!(hits > 0, "alignment mode {mode} must paint texels");
+                assert_eq!(dm_mat_stack_evaluate_dirty(pstack), 1);
+                assert_eq!(dm_mat_stack_end_paint_stroke(pstack), 1);
+            }
+
+            // Repeated uniform-height black-dot dabs must produce ZERO normal perturbations anywhere!
+            let clean_stack = dm_mat_stack_create(128, 128);
+            let _cf = dm_mat_stack_add_fill_layer(clean_stack, 0.72, 0.72, 0.75, 1.0, 0.0, 0.48, 0.5);
+            let cpl = dm_mat_stack_add_paint_layer(clean_stack);
+            assert_eq!(dm_mat_stack_evaluate_dirty(clean_stack), 1);
+            for _ in 0..8 {
+                let _ = dm_mat_stack_paint_3d_material_dab(
+                    clean_stack, scene, sph, cpl,
+                    0.0, 0.0, 1.0,
+                    0x1F,
+                    0.05, 0.05, 0.05, 1.0, 0.0, 0.48, 0.5,
+                    0.22, 0.9, 0, 0,
+                    0.0, 0.0, 0.0, 1, 1, 0,
+                    1.0, 0, 0,
+                    std::ptr::null(), std::ptr::null(), std::ptr::null(),
+                );
+                assert_eq!(dm_mat_stack_evaluate_dirty(clean_stack), 1);
+            }
+            let mut nrm_buf = vec![0u32; 128 * 128];
+            let mut bc_buf = vec![0u32; 128 * 128];
+            let mut aorm_buf = vec![0u32; 128 * 128];
+            let mut em_buf = vec![0u32; 128 * 128];
+            let mut drect = [0u32; 4];
+            assert_eq!(
+                dm_mat_stack_pack_dirty_pbr(
+                    clean_stack,
+                    bc_buf.as_mut_ptr(),
+                    aorm_buf.as_mut_ptr(),
+                    nrm_buf.as_mut_ptr(),
+                    em_buf.as_mut_ptr(),
+                    (128 * 128) as u32,
+                    1,
+                    drect.as_mut_ptr(),
+                ),
+                1
+            );
+            let rogue_normals = nrm_buf.iter().filter(|&&px| {
+                let nx = ((px >> 16) & 0xFF) as i32;
+                let ny = ((px >> 8) & 0xFF) as i32;
+                (nx - 128).abs() > 2 || (ny - 128).abs() > 2
+            }).count();
+            assert_eq!(rogue_normals, 0, "Uniform-height repeated dabs must produce ZERO normal-map artifacts");
+
+            dm_mat_stack_destroy(clean_stack);
+            dm_mat_stack_destroy(pstack);
             dm_scene_destroy(scene);
         }
     }

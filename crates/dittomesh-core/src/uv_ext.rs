@@ -1242,7 +1242,6 @@ pub fn uv_pack_udim(
             h: f32,
         }
         let mut boxes = Vec::with_capacity(bin.len());
-        let mut total_box_area = 0.0f32;
         for &isl in bin {
             let (mut minu, mut minv, mut maxu, mut maxv) = (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
             for &t in &isl.tris {
@@ -1255,38 +1254,27 @@ pub fn uv_pack_udim(
             }
             let w = (maxu - minu).max(1e-4);
             let h = (maxv - minv).max(1e-4);
-            total_box_area += w * h;
             boxes.push(Boxed { isl, min_u: minu, min_v: minv, w, h });
         }
-        boxes.sort_by(|a, b| b.h.total_cmp(&a.h));
-        let row_target = (total_box_area.sqrt() * 1.15).max(1e-4);
-        let mut cx = 0.0f32;
-        let mut cy = 0.0f32;
-        let mut row_h = 0.0f32;
-        let mut placed = Vec::with_capacity(boxes.len());
-        let pad = margin * row_target;
-        for b in &boxes {
-            if cx > 0.0 && cx + b.w > row_target {
-                cx = 0.0;
-                cy += row_h + pad;
-                row_h = 0.0;
-            }
-            placed.push((cx, cy));
-            cx += b.w + pad;
-            row_h = row_h.max(b.h);
-        }
-        let max_ext = (cy + row_h).max(row_target).max(1e-4);
-        let scale = (1.0 - 2.0 * margin).max(0.1) / max_ext;
+        let m = margin.max(0.0);
+        let pad = (m * 0.5).min(0.05);
+        let usable = (1.0 - 2.0 * pad).max(1e-5);
+        let dims: Vec<(f32, f32)> = boxes.iter().map(|b| (b.w, b.h)).collect();
+        let (placed, scale) = uv::pack_boxes_tight(&dims, m, usable, usable);
 
-        for (b, (px, py)) in boxes.iter().zip(placed.iter()) {
+        for (b, &(px, py, rot90)) in boxes.iter().zip(placed.iter()) {
+            let bh = b.h * scale;
             for &t in &b.isl.tris {
                 let tb = t as usize * 3;
                 for k in 0..3 {
                     let uv = corner_uvs[tb + k];
-                    corner_uvs[tb + k] = [
-                        u_off + margin + (px + (uv[0] - b.min_u)) * scale,
-                        v_off + margin + (py + (uv[1] - b.min_v)) * scale,
-                    ];
+                    let lu = (uv[0] - b.min_u) * scale;
+                    let lv = (uv[1] - b.min_v) * scale;
+                    corner_uvs[tb + k] = if rot90 {
+                        [u_off + pad + px + (bh - lv), v_off + pad + py + lu]
+                    } else {
+                        [u_off + pad + px + lu, v_off + pad + py + lv]
+                    };
                 }
             }
         }

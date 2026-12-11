@@ -1737,6 +1737,8 @@ mod tests {
 
         // Triangulated cube (12 tris, 2 coplanar tris per side):
         let mut tri_cube = primitives::make_cube(2.0);
+        let tc = tri_cube.geom.tri_count() as u32;
+        tri_cube.geom.tri_to_face = (0..tc).collect();
         tri_cube.topo = None;
         tri_cube.ensure_topology();
         // Linked Flat Faces from face 0 must select exact 2 coplanar tris on that side!

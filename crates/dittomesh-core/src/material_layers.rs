@@ -1184,15 +1184,41 @@ type SavedPaintPixel = ([f32; 4], [f32; 4], [f32; 4], [f32; 4], [f32; 4], [f32; 
 struct ActivePaintStrokeUndo {
     layer_id: u32,
     rect: Option<[u32; 4]>,
-    saved: HashMap<usize, SavedPaintPixel>,
+    touched: Vec<u64>,
+    entries: Vec<(usize, SavedPaintPixel)>,
+}
+
+/// Material / brush texture projection alignment mode (set per-material in Designer and overridable per-brush).
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BrushAlignment {
+    /// Anchored ONCE at stroke start (fixed tangent plane for the entire mouse-hold — zero drift!).
+    BrushAligned = 0,
+    /// Seamless 3D triplanar in model-local coordinates (sticks to the mesh, zero UV seams).
+    #[default]
+    ModelAligned = 1,
+    /// Seamless 3D triplanar in world coordinates (continuous across multiple scene objects).
+    WorldAligned = 2,
+    /// Direct UV-space sampling `(u * tiling, v * tiling)`.
+    Uv = 3,
+}
+
+impl BrushAlignment {
+    pub fn from_u32(v: u32) -> Self {
+        match v {
+            0 => Self::BrushAligned,
+            2 => Self::WorldAligned,
+            3 => Self::Uv,
+            _ => Self::ModelAligned,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
-struct StrokeTangentFrame {
-    last_pos: [f32; 3],
+struct StrokeAnchorFrame {
+    origin: [f32; 3],
     tangent: [f32; 3],
     bitangent: [f32; 3],
-    uv_offset: [f32; 2],
 }
 
 /// Complete Photoshop / Substance Painter / Substance Designer Layered PBR Material Stack
@@ -1228,8 +1254,10 @@ pub struct MaterialLayerStack {
     uv_gutter_key: (usize, usize, u64),
     /// Active multi-dab interactive paint stroke recorder (flushed into one atomic `MaterialUndoPatch` on stroke end).
     stroke_undo: Option<ActivePaintStrokeUndo>,
-    /// Per-symmetry-copy parallel-transported brush tangent frames for seamless brush-relative pattern wrapping.
-    stroke_tangents: Vec<StrokeTangentFrame>,
+    /// Per-symmetry-copy FIXED stroke-start tangent anchors for zero-drift `BrushAligned` strokes.
+    stroke_anchors: Vec<StrokeAnchorFrame>,
+    /// Active material/brush alignment mode (`BrushAligned`, `ModelAligned`, `WorldAligned`, `Uv`).
+    pub brush_alignment: BrushAlignment,
     /// O(dirty) Undo / Redo history stacks for interactive painting & mask strokes!
     pub undo_stack: Vec<MaterialUndoPatch>,
     pub redo_stack: Vec<MaterialUndoPatch>,
@@ -1257,7 +1285,8 @@ impl MaterialLayerStack {
             uv_gutter_source: Vec::new(),
             uv_gutter_key: (0, 0, 0),
             stroke_undo: None,
-            stroke_tangents: Vec::new(),
+            stroke_anchors: Vec::new(),
+            brush_alignment: BrushAlignment::ModelAligned,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
         }
@@ -1431,24 +1460,28 @@ impl MaterialLayerStack {
         if !is_paint {
             return false;
         }
-        self.stroke_tangents.clear();
+        let total_px = (self.width as usize) * (self.height as usize);
+        let words = (total_px + 63) >> 6;
+        self.stroke_anchors.clear();
         self.stroke_undo = Some(ActivePaintStrokeUndo {
             layer_id,
             rect: None,
-            saved: HashMap::new(),
+            touched: vec![0u64; words],
+            entries: Vec::with_capacity(4096),
         });
         true
     }
 
     /// Finalizes the active interactive paint stroke into a single O(dirty) undo patch.
     pub fn end_paint_stroke(&mut self) -> bool {
-        self.stroke_tangents.clear();
+        self.stroke_anchors.clear();
         let Some(stroke) = self.stroke_undo.take() else { return false; };
         let Some([x0, y0, x1, y1]) = stroke.rect else { return false; };
-        if stroke.saved.is_empty() || x0 >= x1 || y0 >= y1 {
+        if stroke.entries.is_empty() || x0 >= x1 || y0 >= y1 {
             return false;
         }
         let wu = self.width as usize;
+        let rw = (x1 - x0) as usize;
         let Some(layer) = self.get_layer_mut(stroke.layer_id) else { return false; };
         let MaterialLayerKind::Paint { channels, paint_alpha } = &layer.kind else { return false; };
         let cap = ((x1 - x0) * (y1 - y0)) as usize;
@@ -1471,17 +1504,25 @@ impl MaterialLayerStack {
             let row = y as usize * wu;
             for x in x0..x1 {
                 let i = row + x as usize;
-                if let Some(&(pa, bc, mt, rg, ht, em)) = stroke.saved.get(&i) {
-                    ppa.push(pa); pbc.push(bc); pmt.push(mt);
-                    prg.push(rg); pht.push(ht); pem.push(em);
-                } else {
-                    ppa.push(paint_alpha.data[i]);
-                    pbc.push(channels.base_color.data[i]);
-                    pmt.push(channels.metallic.data[i]);
-                    prg.push(channels.roughness.data[i]);
-                    pht.push(channels.height.data[i]);
-                    pem.push(channels.emissive.data[i]);
-                }
+                ppa.push(paint_alpha.data[i]);
+                pbc.push(channels.base_color.data[i]);
+                pmt.push(channels.metallic.data[i]);
+                prg.push(channels.roughness.data[i]);
+                pht.push(channels.height.data[i]);
+                pem.push(channels.emissive.data[i]);
+            }
+        }
+        for (i, (pa, bc, mt, rg, ht, em)) in stroke.entries {
+            let x = (i % wu) as u32;
+            let y = (i / wu) as u32;
+            if x >= x0 && x < x1 && y >= y0 && y < y1 {
+                let dst = (y - y0) as usize * rw + (x - x0) as usize;
+                ppa[dst] = pa;
+                pbc[dst] = bc;
+                pmt[dst] = mt;
+                prg[dst] = rg;
+                pht[dst] = ht;
+                pem[dst] = em;
             }
         }
         self.undo_stack.push(MaterialUndoPatch {
@@ -1709,27 +1750,34 @@ impl MaterialLayerStack {
         let w = self.width;
         let h = self.height;
         let ext = mesh.geom.aabb.extent();
+        let aabb_center = mesh.geom.aabb.center();
         let obj_size = ext[0].max(ext[1]).max(ext[2]);
         let ref_size = if obj_size.is_finite() && obj_size > 1e-3 { obj_size } else { 2.0 };
         let pattern_scale = tiling.max(0.05) / (ref_size * 0.75);
+        let world_scale = tiling.max(0.05) * 0.5;
+        let uv_tiling = tiling.max(0.05);
+        let alignment = self.brush_alignment;
+        let inv_w = 1.0 / w.max(1) as f32;
+        let inv_h = 1.0 / h.max(1) as f32;
+        let wu = w as usize;
         let mut stroke_undo = if self.stroke_undo.as_ref().map(|u| u.layer_id) == Some(layer_id) {
             self.stroke_undo.take()
         } else {
             None
         };
-        let mut stroke_tangents = std::mem::take(&mut self.stroke_tangents);
+        let mut stroke_anchors = std::mem::take(&mut self.stroke_anchors);
         let Some(layer) = self.get_layer_mut(layer_id) else {
             if stroke_undo.is_some() {
                 self.stroke_undo = stroke_undo;
             }
-            self.stroke_tangents = stroke_tangents;
+            self.stroke_anchors = stroke_anchors;
             return 0;
         };
         let MaterialLayerKind::Paint { channels, paint_alpha } = &mut layer.kind else {
             if stroke_undo.is_some() {
                 self.stroke_undo = stroke_undo;
             }
-            self.stroke_tangents = stroke_tangents;
+            self.stroke_anchors = stroke_anchors;
             return 0;
         };
 
@@ -1766,21 +1814,21 @@ impl MaterialLayerStack {
         let has_corner_uvs = mesh.attrs.get_vec2(AttrDomain::Corner, semantic::UV0).is_some_and(|u| u.len() == tc * 3);
         let fallback_uvs = if has_corner_uvs { None } else { Some(mesh.extract_triangle_uvs()) };
         let bvh_ref = mesh.ray_bvh.is_valid().then_some(&mesh.ray_bvh);
-        let reset_frames = stroke_tangents.len() != centers.len();
+        let reset_frames = stroke_anchors.len() != centers.len();
         if reset_frames {
-            stroke_tangents.clear();
+            stroke_anchors.clear();
         }
         let mut total_hits = 0u32;
         let mut union_rect: Option<[u32; 4]> = None;
         for (ci, cpos) in centers.into_iter().enumerate() {
-            let local_n = estimate_local_surface_normal(&mesh.geom, bvh_ref, cpos, brush.radius);
-            let frame = if ci < stroke_tangents.len() {
-                let next = advance_tangent_frame(stroke_tangents[ci], cpos, local_n, pattern_scale);
-                stroke_tangents[ci] = next;
-                next
+            // Capture an IMMUTABLE stroke-start tangent frame ONCE per symmetry copy so BrushAligned
+            // NEVER drifts or slides during the same brushstroke / mouse-hold!
+            let anchor = if ci < stroke_anchors.len() {
+                stroke_anchors[ci]
             } else {
-                let init = init_tangent_frame(cpos, local_n);
-                stroke_tangents.push(init);
+                let local_n = estimate_local_surface_normal(&mesh.geom, bvh_ref, cpos, brush.radius);
+                let init = init_anchor_frame(cpos, local_n);
+                stroke_anchors.push(init);
                 init
             };
             let (hits, rect) = rasterize_3d_dab_generic(
@@ -1797,16 +1845,21 @@ impl MaterialLayerStack {
                 SymmetryFlags::NONE,
                 brush.front_face_normal,
                 brush.front_face_min_dot,
-                |idx, wt, world_pos, _world_nrm| {
+                |idx, wt, world_pos, world_nrm| {
                     if let Some(su) = &mut stroke_undo {
-                        su.saved.entry(idx).or_insert((
-                            paint_alpha.data[idx],
-                            channels.base_color.data[idx],
-                            channels.metallic.data[idx],
-                            channels.roughness.data[idx],
-                            channels.height.data[idx],
-                            channels.emissive.data[idx],
-                        ));
+                        let w_idx = idx >> 6;
+                        let bit = 1u64 << (idx & 63);
+                        if w_idx < su.touched.len() && (su.touched[w_idx] & bit) == 0 {
+                            su.touched[w_idx] |= bit;
+                            su.entries.push((idx, (
+                                paint_alpha.data[idx],
+                                channels.base_color.data[idx],
+                                channels.metallic.data[idx],
+                                channels.roughness.data[idx],
+                                channels.height.data[idx],
+                                channels.emissive.data[idx],
+                            )));
+                        }
                     }
                     if eraser {
                         let cur_a = paint_alpha.data[idx][0];
@@ -1821,7 +1874,32 @@ impl MaterialLayerStack {
                     paint_alpha.data[idx] = [new_a, new_a, new_a, 1.0];
 
                     let (bc, mt, rg, ht, em) = if let Some(m) = maps {
-                        sample_pbr_tangent_wrap(m, world_pos, frame, pattern_scale)
+                        match alignment {
+                            BrushAlignment::BrushAligned => sample_pbr_stroke_anchor(m, world_pos, anchor, pattern_scale),
+                            BrushAlignment::ModelAligned => {
+                                let local_p = [
+                                    world_pos[0] - aabb_center[0],
+                                    world_pos[1] - aabb_center[1],
+                                    world_pos[2] - aabb_center[2],
+                                ];
+                                sample_pbr_triplanar(m, local_p, world_nrm, pattern_scale)
+                            }
+                            BrushAlignment::WorldAligned => sample_pbr_triplanar(m, world_pos, world_nrm, world_scale),
+                            BrushAlignment::Uv => {
+                                let u = (((idx % wu) as f32 + 0.5) * inv_w * uv_tiling).rem_euclid(1.0);
+                                let v = (((idx / wu) as f32 + 0.5) * inv_h * uv_tiling).rem_euclid(1.0);
+                                (
+                                    m.base_color.sample_wrap(u, v),
+                                    m.metallic.sample_wrap(u, v)[0],
+                                    m.roughness.sample_wrap(u, v)[0],
+                                    m.height.sample_wrap(u, v)[0],
+                                    {
+                                        let sem = m.emissive.sample_wrap(u, v);
+                                        [sem[0], sem[1], sem[2]]
+                                    },
+                                )
+                            }
+                        }
                     } else {
                         (brush.base_color, brush.metallic, brush.roughness, brush.height, brush.emissive)
                     };
@@ -1876,7 +1954,7 @@ impl MaterialLayerStack {
         }
         if stroke_undo.is_some() {
             self.stroke_undo = stroke_undo;
-            self.stroke_tangents = stroke_tangents;
+            self.stroke_anchors = stroke_anchors;
         }
         total_hits
     }
@@ -3242,12 +3320,18 @@ impl MaterialLayerStack {
     /// - Composites ONLY `[dx0..dx1, dy0..dy1]` across 16 cores
     /// - Runs Scharr Height-to-Normal + RNM combine ONLY on `[dx0-1..dx1+1, dy0-1..dy1+1]`!
     pub fn evaluate_dirty(&mut self) -> [u32; 4] {
-        let Some([dx0, dy0, dx1, dy1]) = self.dirty_rect.take() else {
+        let Some([raw_x0, raw_y0, raw_x1, raw_y1]) = self.dirty_rect.take() else {
             return [0, 0, 0, 0];
         };
         let w = self.width;
         let h = self.height;
-        let is_full = dx0 == 0 && dy0 == 0 && dx1 == w && dy1 == h;
+        let is_full = raw_x0 == 0 && raw_y0 == 0 && raw_x1 == w && raw_y1 == h;
+        // Expand composite rect by 1 px for Scharr height-to-normal so `combine_nrm` runs on the EXACT
+        // same freshly initialized region (never double-blending stale normals in a rectangular frame!).
+        let dx0 = if is_full { 0 } else { raw_x0.saturating_sub(1) };
+        let dy0 = if is_full { 0 } else { raw_y0.saturating_sub(1) };
+        let dx1 = if is_full { w } else { (raw_x1 + 1).min(w) };
+        let dy1 = if is_full { h } else { (raw_y1 + 1).min(h) };
 
         let mut anchors: HashMap<String, AnchorSnapshot> = HashMap::new();
         let mesh_maps = &self.mesh_maps;
@@ -3311,9 +3395,9 @@ impl MaterialLayerStack {
             composite_layer_into(layer, &mut self.composite, rect, mesh_maps, &mut anchors, hdr_mode, custom_specs);
         }
 
-        // Expand dirty rect for height-to-normal + 6-pixel UV seam gutter padding.
+        // Expand dirty rect for 6-pixel UV seam gutter padding (only touches empty gutter texels!).
         let has_gutter = self.uv_gutter_source.len() == (w as usize) * (h as usize);
-        let pad_px_margin = if has_gutter { 6u32 } else { 1u32 };
+        let pad_px_margin = if has_gutter { 6u32 } else { 0u32 };
         let pad_rect = [
             if is_full { 0 } else { dx0.saturating_sub(pad_px_margin) },
             if is_full { 0 } else { dy0.saturating_sub(pad_px_margin) },
@@ -3333,30 +3417,29 @@ impl MaterialLayerStack {
                 }
             }
         }
+        // Synthesize and RNM-combine height normals STRICTLY inside `rect` (never outside where `normal` wasn't reset!).
         eval_height_to_normal_rect(
             &self.composite.height,
             &mut self.scratch_height_nrm,
-            pad_rect,
+            rect,
             self.height_normal_strength,
         );
         let nr_p2 = self.composite.normal.data.as_mut_ptr() as usize;
         let hn_ref = &self.scratch_height_nrm;
-        let pad_rows = (pad_rect[3] - pad_rect[1]) as usize;
-        let pad_px = pad_rows * (pad_rect[2] - pad_rect[0]) as usize;
         let combine_nrm = |r0: usize, r1: usize| unsafe {
             let dnr = nr_p2 as *mut [f32; 4];
             for ry in r0..r1 {
-                let row = (pad_rect[1] as usize + ry) * wu;
-                for x in (pad_rect[0] as usize)..(pad_rect[2] as usize) {
+                let row = (rect[1] as usize + ry) * wu;
+                for x in (rect[0] as usize)..(rect[2] as usize) {
                     let i = row + x;
                     *dnr.add(i) = blend_normal_rnm(*dnr.add(i), hn_ref.data[i], 1.0);
                 }
             }
         };
-        if pad_px >= 2_048 {
-            parallel_for(pad_rows, 8, combine_nrm);
+        if dirty_px >= 2_048 {
+            parallel_for(rows, 8, combine_nrm);
         } else {
-            combine_nrm(0, pad_rows);
+            combine_nrm(0, rows);
         }
         // Post-composite 6-pixel UV seam gutter padding across all PBR channels (always fresh on every dab/edit/undo).
         if has_gutter {
@@ -3910,75 +3993,74 @@ fn estimate_local_surface_normal(
     }
 }
 
-fn init_tangent_frame(pos: [f32; 3], normal: [f32; 3]) -> StrokeTangentFrame {
+fn init_anchor_frame(pos: [f32; 3], normal: [f32; 3]) -> StrokeAnchorFrame {
     let n = normalize3(normal);
     let up = if n[1].abs() < 0.92 { [0.0, 1.0, 0.0] } else { [0.0, 0.0, 1.0] };
     let t = normalize3(cross3(up, n));
     let b = normalize3(cross3(n, t));
-    StrokeTangentFrame {
-        last_pos: pos,
+    StrokeAnchorFrame {
+        origin: pos,
         tangent: t,
         bitangent: b,
-        uv_offset: [0.0, 0.0],
     }
 }
 
-/// Parallel-transports the brush tangent frame along the curved surface from `prev` to `(pos, normal)`
-/// and advances the relative UV offset by the geodesic step so patterns stay razor-sharp, seamless
-/// across UV island seams, and continuous across every dab without world-alignment or triplanar ghosting.
-fn advance_tangent_frame(
-    prev: StrokeTangentFrame,
-    pos: [f32; 3],
-    normal: [f32; 3],
-    scale: f32,
-) -> StrokeTangentFrame {
-    let n = normalize3(normal);
-    let proj = dot3(prev.tangent, n);
-    let raw_t = [
-        prev.tangent[0] - n[0] * proj,
-        prev.tangent[1] - n[1] * proj,
-        prev.tangent[2] - n[2] * proj,
-    ];
-    let t_len = (raw_t[0] * raw_t[0] + raw_t[1] * raw_t[1] + raw_t[2] * raw_t[2]).sqrt();
-    let t = if t_len > 1e-4 {
-        [raw_t[0] / t_len, raw_t[1] / t_len, raw_t[2] / t_len]
-    } else {
-        let up = if n[1].abs() < 0.92 { [0.0, 1.0, 0.0] } else { [0.0, 0.0, 1.0] };
-        normalize3(cross3(up, n))
-    };
-    let b = normalize3(cross3(n, t));
-    let dp = [pos[0] - prev.last_pos[0], pos[1] - prev.last_pos[1], pos[2] - prev.last_pos[2]];
-    let t_mid = normalize3([prev.tangent[0] + t[0], prev.tangent[1] + t[1], prev.tangent[2] + t[2]]);
-    let b_mid = normalize3([prev.bitangent[0] + b[0], prev.bitangent[1] + b[1], prev.bitangent[2] + b[2]]);
-    StrokeTangentFrame {
-        last_pos: pos,
-        tangent: t,
-        bitangent: b,
-        uv_offset: [
-            prev.uv_offset[0] + dot3(dp, t_mid) * scale,
-            prev.uv_offset[1] + dot3(dp, b_mid) * scale,
-        ],
-    }
-}
-
-/// Brush-relative tangent-wrap PBR material sampling (Substance Painter `Tangent | Wrap` projection):
-/// single crisp sample per texel, continuous across UV seams and curved strokes, never world-locked.
+/// Fixed-anchor brush-aligned sampling: anchored ONCE at mouse-down so dragging back and forth
+/// or holding the mouse during one brushstroke NEVER drifts or slides!
 #[inline]
-fn sample_pbr_tangent_wrap(
+fn sample_pbr_stroke_anchor(
     m: &PbrTextureSet,
     pos: [f32; 3],
-    frame: StrokeTangentFrame,
+    anchor: StrokeAnchorFrame,
     scale: f32,
 ) -> ([f32; 4], f32, f32, f32, [f32; 3]) {
-    let rel = [pos[0] - frame.last_pos[0], pos[1] - frame.last_pos[1], pos[2] - frame.last_pos[2]];
-    let u = (frame.uv_offset[0] + dot3(rel, frame.tangent) * scale).rem_euclid(1.0);
-    let v = (frame.uv_offset[1] + dot3(rel, frame.bitangent) * scale).rem_euclid(1.0);
+    let rel = [pos[0] - anchor.origin[0], pos[1] - anchor.origin[1], pos[2] - anchor.origin[2]];
+    let u = (dot3(rel, anchor.tangent) * scale).rem_euclid(1.0);
+    let v = (dot3(rel, anchor.bitangent) * scale).rem_euclid(1.0);
     let bc = m.base_color.sample_wrap(u, v);
     let mt = m.metallic.sample_wrap(u, v)[0];
     let rg = m.roughness.sample_wrap(u, v)[0];
     let ht = m.height.sample_wrap(u, v)[0];
     let sem = m.emissive.sample_wrap(u, v);
     (bc, mt, rg, ht, [sem[0], sem[1], sem[2]])
+}
+
+/// Seamless 3D triplanar PBR sampling (for Model-Aligned or World-Aligned materials — zero UV seams, zero stroke drift).
+#[inline]
+fn sample_pbr_triplanar(
+    m: &PbrTextureSet,
+    pos: [f32; 3],
+    nrm: [f32; 3],
+    scale: f32,
+) -> ([f32; 4], f32, f32, f32, [f32; 3]) {
+    let n = normalize3(nrm);
+    let wx = n[0].abs().powi(4);
+    let wy = n[1].abs().powi(4);
+    let wz = n[2].abs().powi(4);
+    let inv = 1.0 / (wx + wy + wz).max(1e-6);
+    let ux = (pos[2] * scale).rem_euclid(1.0);
+    let vx = (pos[1] * scale).rem_euclid(1.0);
+    let uy = (pos[0] * scale).rem_euclid(1.0);
+    let vy = (pos[2] * scale).rem_euclid(1.0);
+    let uz = (pos[0] * scale).rem_euclid(1.0);
+    let vz = (pos[1] * scale).rem_euclid(1.0);
+    let mix4 = |tex: &Tex2D| -> [f32; 4] {
+        let cx = tex.sample_wrap(ux, vx);
+        let cy = tex.sample_wrap(uy, vy);
+        let cz = tex.sample_wrap(uz, vz);
+        [
+            (cx[0] * wx + cy[0] * wy + cz[0] * wz) * inv,
+            (cx[1] * wx + cy[1] * wy + cz[1] * wz) * inv,
+            (cx[2] * wx + cy[2] * wy + cz[2] * wz) * inv,
+            (cx[3] * wx + cy[3] * wy + cz[3] * wz) * inv,
+        ]
+    };
+    let bc = mix4(&m.base_color);
+    let mt = mix4(&m.metallic)[0];
+    let rg = mix4(&m.roughness)[0];
+    let ht = mix4(&m.height)[0];
+    let em = mix4(&m.emissive);
+    (bc, mt, rg, ht, [em[0], em[1], em[2]])
 }
 
 #[allow(clippy::too_many_arguments)]
