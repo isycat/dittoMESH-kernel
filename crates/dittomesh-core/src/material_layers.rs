@@ -2621,7 +2621,7 @@ impl MaterialLayerStack {
             visible: true,
             opacity: 1.0,
             blend_mode: LayerBlendMode::Normal,
-            channels: PbrChannelMask::ALL_SURFACE,
+            channels: PbrChannelMask::ALL,
             channel_overrides: ChannelBlendOverrides::default(),
             projection: ProjectionMode::Uv,
             triplanar_hardness: 4.0,
@@ -4771,6 +4771,7 @@ fn composite_layer_into(
                         let prg_p = pbr.roughness.data.as_mut_ptr() as usize;
                         let pht_p = pbr.height.data.as_mut_ptr() as usize;
                         let pem_p = pbr.emissive.data.as_mut_ptr() as usize;
+                        let em_off = *emissive;
                         parallel_for(n, 4096, |s, e| unsafe {
                             let dbc = pbc_p as *mut [f32; 4];
                             let dmt = pmt_p as *mut [f32; 4];
@@ -4816,7 +4817,8 @@ fn composite_layer_into(
                                                     *dmt.add(i) = mix_t(&src_maps.metallic);
                                                     *drg.add(i) = mix_t(&src_maps.roughness);
                                                     *dht.add(i) = mix_t(&src_maps.height);
-                                                    *dem.add(i) = mix_t(&src_maps.emissive);
+                                                    let em_s = mix_t(&src_maps.emissive);
+                                                    *dem.add(i) = [em_s[0] + em_off[0], em_s[1] + em_off[1], em_s[2] + em_off[2], 1.0];
                                                     continue;
                                                 }
                                                 ProjectionMode::Planar | ProjectionMode::Cylindrical | ProjectionMode::Spherical => {
@@ -4840,7 +4842,8 @@ fn composite_layer_into(
                                                     *dmt.add(i) = sample_tex2d_seamless(&src_maps.metallic, u, v, edge_blend);
                                                     *drg.add(i) = sample_tex2d_seamless(&src_maps.roughness, u, v, edge_blend);
                                                     *dht.add(i) = sample_tex2d_seamless(&src_maps.height, u, v, edge_blend);
-                                                    *dem.add(i) = sample_tex2d_seamless(&src_maps.emissive, u, v, edge_blend);
+                                                    let em_s = sample_tex2d_seamless(&src_maps.emissive, u, v, edge_blend);
+                                                    *dem.add(i) = [em_s[0] + em_off[0], em_s[1] + em_off[1], em_s[2] + em_off[2], 1.0];
                                                     continue;
                                                 }
                                                 ProjectionMode::Uv => {}
@@ -4855,7 +4858,8 @@ fn composite_layer_into(
                                 *dmt.add(i) = sample_tex2d_seamless(&src_maps.metallic, u, v, edge_blend);
                                 *drg.add(i) = sample_tex2d_seamless(&src_maps.roughness, u, v, edge_blend);
                                 *dht.add(i) = sample_tex2d_seamless(&src_maps.height, u, v, edge_blend);
-                                *dem.add(i) = sample_tex2d_seamless(&src_maps.emissive, u, v, edge_blend);
+                                let em_s = sample_tex2d_seamless(&src_maps.emissive, u, v, edge_blend);
+                                *dem.add(i) = [em_s[0] + em_off[0], em_s[1] + em_off[1], em_s[2] + em_off[2], 1.0];
                             }
                         });
                         for flt in &layer.filters {
