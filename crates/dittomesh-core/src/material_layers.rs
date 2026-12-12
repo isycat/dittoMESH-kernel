@@ -21,12 +21,13 @@ use crate::geometry::GeometryStore;
 use crate::material_graph::{
     ColorDepth, ColorSpace, LayerBlendMode, MaterialGraph, MeshMapKind, PbrTextureSet,
     SlopeBlurMode, Tex2D, blend_layer_rgba_ex, blend_normal_rnm, eval_gaussian_blur,
-    eval_gradient_map, eval_height_to_normal_rect, eval_histogram_scan, eval_hsl, eval_invert,
-    eval_levels, eval_perlin, eval_sharpen, eval_slope_blur, fbm_3d,
+    eval_gradient_map, eval_height_to_normal_and_blend_rnm_rects, eval_histogram_scan, eval_hsl,
+    eval_invert, eval_levels, eval_perlin, eval_sharpen, eval_slope_blur, fbm_3d,
 };
 use crate::paint_tile_engine::{
-    DIRTY_TILE_SHIFT, DirtyTileGrid, PACK_CH_ALL, PACK_CH_AORM, PACK_CH_BASE, PACK_CH_EMISSIVE,
-    PACK_CH_NORMAL, RibbonScratch, bin_ribbon_triangles_by_uv_tile, pack_channels_for_pbr_mask,
+    BelowLayerCache, BelowTilePx, DIRTY_TILE_SHIFT, DirtyTileGrid, PACK_CH_ALL, PACK_CH_AORM,
+    PACK_CH_BASE, PACK_CH_EMISSIVE, PACK_CH_NORMAL, RibbonScratch, UndoPixelEntry,
+    bin_ribbon_triangles_by_uv_tile, pack_channels_for_pbr_mask,
 };
 use crate::pool::parallel_for;
 use crate::ray_bvh::RayBvh;
@@ -1482,6 +1483,11 @@ pub struct MaterialLayerStack {
     seam_pairs_by_tile: Vec<Vec<u32>>,
     /// Reusable zero-allocation scratch buffers for multi-threaded tile-binned 3D ribbon painting.
     ribbon_scratch: RibbonScratch,
+    /// Lazy per-tile cache of flattened layers strictly below `last_edited_layer_id` (O(1) compositing!).
+    below_cache: Option<BelowLayerCache>,
+    last_edited_layer_id: Option<u32>,
+    /// Counter of layer-compositing passes executed by `evaluate_dirty` (for O(1) work-count tests).
+    last_eval_layer_passes: u32,
     /// Non-destructive projected 3D brush stroke records for lossless resolution/UV/UDIM re-projection!
     pub recorded_strokes: Vec<RecordedPaintStroke>,
     active_recorded_stroke: Option<RecordedPaintStroke>,
@@ -1545,6 +1551,9 @@ impl MaterialLayerStack {
             last_eval_channels: PACK_CH_ALL,
             seam_pairs_by_tile: Vec::new(),
             ribbon_scratch: RibbonScratch::default(),
+            below_cache: None,
+            last_edited_layer_id: None,
+            last_eval_layer_passes: 0,
             recorded_strokes: Vec::new(),
             active_recorded_stroke: None,
             replaying_strokes: false,
@@ -2196,58 +2205,103 @@ impl MaterialLayerStack {
         let nrm_p = if pack_nrm { out_normal.as_deref_mut().map_or(0usize, |s| s.as_mut_ptr() as usize) } else { 0usize };
         let em_p = if pack_em { out_emissive.as_deref_mut().map_or(0usize, |s| s.as_mut_ptr() as usize) } else { 0usize };
 
+        let pack_row = |y: u32, x0: u32, x1: u32| unsafe {
+            let db = base_p as *mut u32;
+            let da = aorm_p as *mut u32;
+            let dn = nrm_p as *mut u32;
+            let de = em_p as *mut u32;
+            let src_row = y as usize * wu;
+            let dst_row = (h - 1 - y) as usize * wu;
+            if pack_base && !pack_aorm && !pack_nrm && !pack_em {
+                for x in (x0 as usize)..(x1 as usize) {
+                    let bc = bc_data[src_row + x];
+                    let r = linear_to_srgb_lut_u8(srgb_lut, bc[0]);
+                    let g = linear_to_srgb_lut_u8(srgb_lut, bc[1]);
+                    let b = linear_to_srgb_lut_u8(srgb_lut, bc[2]);
+                    *db.add(dst_row + x) = 0xFF00_0000 | (r << 16) | (g << 8) | b;
+                }
+            } else if pack_base && pack_aorm && pack_nrm && !pack_em {
+                for x in (x0 as usize)..(x1 as usize) {
+                    let si = src_row + x;
+                    let di = dst_row + x;
+                    let bc = bc_data[si];
+                    *db.add(di) = 0xFF00_0000
+                        | (linear_to_srgb_lut_u8(srgb_lut, bc[0]) << 16)
+                        | (linear_to_srgb_lut_u8(srgb_lut, bc[1]) << 8)
+                        | linear_to_srgb_lut_u8(srgb_lut, bc[2]);
+                    *da.add(di) = 0xFF00_0000
+                        | (linear_to_u8(ao_data[si][0]) << 16)
+                        | (linear_to_u8(rg_data[si][0]) << 8)
+                        | linear_to_u8(mt_data[si][0]);
+                    let n = nrm_data[si];
+                    *dn.add(di) = 0xFF00_0000
+                        | (linear_to_u8(n[0]) << 16)
+                        | (linear_to_u8(1.0 - n[1]) << 8)
+                        | linear_to_u8(n[2]);
+                }
+            } else {
+                for x in (x0 as usize)..(x1 as usize) {
+                    let si = src_row + x;
+                    let di = dst_row + x;
+                    if !db.is_null() {
+                        let bc = bc_data[si];
+                        *db.add(di) = 0xFF00_0000
+                            | (linear_to_srgb_lut_u8(srgb_lut, bc[0]) << 16)
+                            | (linear_to_srgb_lut_u8(srgb_lut, bc[1]) << 8)
+                            | linear_to_srgb_lut_u8(srgb_lut, bc[2]);
+                    }
+                    if !da.is_null() {
+                        *da.add(di) = 0xFF00_0000
+                            | (linear_to_u8(ao_data[si][0]) << 16)
+                            | (linear_to_u8(rg_data[si][0]) << 8)
+                            | linear_to_u8(mt_data[si][0]);
+                    }
+                    if !dn.is_null() {
+                        let n = nrm_data[si];
+                        *dn.add(di) = 0xFF00_0000
+                            | (linear_to_u8(n[0]) << 16)
+                            | (linear_to_u8(1.0 - n[1]) << 8)
+                            | linear_to_u8(n[2]);
+                    }
+                    if !de.is_null() {
+                        let em = em_data[si];
+                        *de.add(di) = 0xFF00_0000
+                            | (linear_to_srgb_lut_u8(srgb_lut, em[0]) << 16)
+                            | (linear_to_srgb_lut_u8(srgb_lut, em[1]) << 8)
+                            | linear_to_srgb_lut_u8(srgb_lut, em[2]);
+                    }
+                }
+            }
+        };
+
+        let mut total_rows = 0usize;
+        let mut total_px = 0usize;
+        let mut prefix: Vec<(usize, usize, [u32; 4])> = Vec::with_capacity(rects.len());
         for (ri, &[x0, y0, x1, y1]) in rects.iter().enumerate() {
             let rows = (y1 - y0) as usize;
-            let dirty_px = rows * (x1 - x0) as usize;
-            let pack_rows = |r0: usize, r1: usize| unsafe {
-                let db = base_p as *mut u32;
-                let da = aorm_p as *mut u32;
-                let dn = nrm_p as *mut u32;
-                let de = em_p as *mut u32;
-                for ry in r0..r1 {
-                    let y = y0 + ry as u32;
-                    let src_row = y as usize * wu;
-                    let dst_row = (h - 1 - y) as usize * wu;
-                    for x in x0..x1 {
-                        let xu = x as usize;
-                        let si = src_row + xu;
-                        let di = dst_row + xu;
-                        if !db.is_null() {
-                            let bc = bc_data[si];
-                            let r = linear_to_srgb_lut_u8(srgb_lut, bc[0]);
-                            let g = linear_to_srgb_lut_u8(srgb_lut, bc[1]);
-                            let b = linear_to_srgb_lut_u8(srgb_lut, bc[2]);
-                            *db.add(di) = 0xFF00_0000 | (r << 16) | (g << 8) | b;
-                        }
-                        if !da.is_null() {
-                            let ao = linear_to_u8(ao_data[si][0]);
-                            let rg = linear_to_u8(rg_data[si][0]);
-                            let mt = linear_to_u8(mt_data[si][0]);
-                            *da.add(di) = 0xFF00_0000 | (ao << 16) | (rg << 8) | mt;
-                        }
-                        if !dn.is_null() {
-                            let n = nrm_data[si];
-                            let nx = linear_to_u8(n[0]);
-                            let ny = linear_to_u8(1.0 - n[1]);
-                            let nz = linear_to_u8(n[2]);
-                            *dn.add(di) = 0xFF00_0000 | (nx << 16) | (ny << 8) | nz;
-                        }
-                        if !de.is_null() {
-                            let em = em_data[si];
-                            let er = linear_to_srgb_lut_u8(srgb_lut, em[0]);
-                            let eg = linear_to_srgb_lut_u8(srgb_lut, em[1]);
-                            let eb = linear_to_srgb_lut_u8(srgb_lut, em[2]);
-                            *de.add(di) = 0xFF00_0000 | (er << 16) | (eg << 8) | eb;
+            total_px += rows * (x1 - x0) as usize;
+            prefix.push((total_rows, total_rows + rows, [x0, y0, x1, y1]));
+            total_rows += rows;
+            out_rects[ri] = [x0, h - y1, x1 - x0, y1 - y0];
+        }
+        if total_px >= 4_096 {
+            parallel_for(total_rows, 8, |g0, g1| {
+                for &(s, e, r) in &prefix {
+                    let lo = g0.max(s);
+                    let hi = g1.min(e);
+                    if lo < hi {
+                        for gi in lo..hi {
+                            pack_row(r[1] + (gi - s) as u32, r[0], r[2]);
                         }
                     }
                 }
-            };
-            if dirty_px >= 2_048 {
-                parallel_for(rows, 8, pack_rows);
-            } else {
-                pack_rows(0, rows);
+            });
+        } else {
+            for &(_, _, r) in &prefix {
+                for y in r[1]..r[3] {
+                    pack_row(y, r[0], r[2]);
+                }
             }
-            out_rects[ri] = [x0, h - y1, x1 - x0, y1 - y0];
         }
         (rects.len() as u32, ch_mask)
     }
@@ -2764,7 +2818,12 @@ impl MaterialLayerStack {
 
         let tc = mesh.geom.tri_count();
         let corner_uvs = mesh.attrs.get_vec2(AttrDomain::Corner, semantic::UV0).filter(|u| u.len() == tc * 3);
-        let fallback_uvs = if corner_uvs.is_some() { None } else { Some(mesh.extract_triangle_uvs()) };
+        let vert_uvs = mesh.attrs.get_vec2(AttrDomain::Vertex, semantic::UV0);
+        let fallback_uvs = if corner_uvs.is_some() || vert_uvs.is_some() {
+            None
+        } else {
+            Some(mesh.extract_triangle_uvs())
+        };
         let bvh_ref = mesh.ray_bvh.is_valid().then_some(&mesh.ray_bvh);
         let group_slices: Vec<&[[f32; 3]]> = sym_groups.iter().map(|v| v.as_slice()).collect();
 
@@ -2820,9 +2879,16 @@ impl MaterialLayerStack {
         };
 
         let num_active = scratch.active_tiles.len();
-        let mut tile_hits = vec![0u32; num_active];
-        let mut tile_undos: Vec<Vec<(usize, ([f32; 4], [f32; 4], [f32; 4], [f32; 4], [f32; 4], [f32; 4]))>> =
-            if stroke_undo.is_some() { vec![Vec::new(); num_active] } else { Vec::new() };
+        scratch.tile_hits.clear();
+        scratch.tile_hits.resize(num_active, 0u32);
+        if stroke_undo.is_some() {
+            if scratch.tile_undos.len() < num_active {
+                scratch.tile_undos.resize_with(num_active, Vec::new);
+            }
+            for u in &mut scratch.tile_undos[..num_active] {
+                u.clear();
+            }
+        }
 
         let pa_p = paint_alpha.data.as_mut_ptr() as usize;
         let bc_p = channels.base_color.data.as_mut_ptr() as usize;
@@ -2830,13 +2896,12 @@ impl MaterialLayerStack {
         let rg_p = channels.roughness.data.as_mut_ptr() as usize;
         let ht_p = channels.height.data.as_mut_ptr() as usize;
         let em_p = channels.emissive.data.as_mut_ptr() as usize;
-        let th_p = tile_hits.as_mut_ptr() as usize;
-        let tu_p = if stroke_undo.is_some() { tile_undos.as_mut_ptr() as usize } else { 0usize };
+        let th_p = scratch.tile_hits.as_mut_ptr() as usize;
+        let tu_p = if stroke_undo.is_some() { scratch.tile_undos.as_mut_ptr() as usize } else { 0usize };
         let su_touched_ro: &[u64] = stroke_undo.as_ref().map_or(&[], |u| u.touched.as_slice());
 
         let geom = &mesh.geom;
         let effective_cu = fallback_uvs.as_deref().filter(|u| u.len() == tc * 3).or(corner_uvs);
-        let vert_uvs = mesh.attrs.get_vec2(AttrDomain::Vertex, semantic::UV0);
         let active_ref = &scratch.active_tiles;
         let bins_ref = &scratch.tile_bins;
         let anchors_ref = &stroke_anchors;
@@ -2850,6 +2915,8 @@ impl MaterialLayerStack {
         let has_rg = brush.channels.contains(PbrChannelMask::ROUGHNESS);
         let has_ht = brush.channels.contains(PbrChannelMask::HEIGHT);
         let has_em = brush.channels.contains(PbrChannelMask::EMISSIVE);
+        let need_nrm_interp = eff_front_face.is_some()
+            || (maps.is_some() && matches!(alignment, BrushAlignment::ModelAligned | BrushAlignment::WorldAligned));
 
         let run_tiles = |ts: usize, te: usize| unsafe {
             let pa_ptr = pa_p as *mut [f32; 4];
@@ -2859,7 +2926,7 @@ impl MaterialLayerStack {
             let ht_ptr = ht_p as *mut [f32; 4];
             let em_ptr = em_p as *mut [f32; 4];
             let hits_ptr = th_p as *mut u32;
-            let undos_ptr = tu_p as *mut Vec<(usize, ([f32; 4], [f32; 4], [f32; 4], [f32; 4], [f32; 4], [f32; 4]))>;
+            let undos_ptr = tu_p as *mut Vec<UndoPixelEntry>;
 
             for ti in ts..te {
                 let (tile_id, bin_s, bin_e) = active_ref[ti];
@@ -2869,8 +2936,8 @@ impl MaterialLayerStack {
                 let ty1 = (ty0 + 64).min(h) - 1;
                 let mut local_hits = 0u32;
                 let mut local_seen = [0u64; 64];
-                let local_undo = if !undos_ptr.is_null() { Some(&mut *undos_ptr.add(ti)) } else { None };
-                let mut undo_buf = local_undo;
+                let mut undo_buf = if !undos_ptr.is_null() { Some(&mut *undos_ptr.add(ti)) } else { None };
+                let mut local_dabs = [([0.0f32; 3], 0u16); 64];
 
                 for bi in bin_s..bin_e {
                     let t = bins_ref[bi].1 as usize;
@@ -2880,6 +2947,56 @@ impl MaterialLayerStack {
                         geom.tri_indices[tb + 1] as usize,
                         geom.tri_indices[tb + 2] as usize,
                     );
+                    let (ax, ay, az) = (geom.px[a], geom.py[a], geom.pz[a]);
+                    let (bx, by, bz) = (geom.px[b], geom.py[b], geom.pz[b]);
+                    let (cx, cy, cz) = (geom.px[c], geom.py[c], geom.pz[c]);
+                    let tmin_x = ax.min(bx).min(cx) - r;
+                    let tmax_x = ax.max(bx).max(cx) + r;
+                    let tmin_y = ay.min(by).min(cy) - r;
+                    let tmax_y = ay.max(by).max(cy) + r;
+                    let tmin_z = az.min(bz).min(cz) - r;
+                    let tmax_z = az.max(bz).max(cz) + r;
+
+                    let (anx, any, anz) = (geom.nx[a], geom.ny[a], geom.nz[a]);
+                    let (bnx, bny, bnz) = (geom.nx[b], geom.ny[b], geom.nz[b]);
+                    let (cnx, cny, cnz) = (geom.nx[c], geom.ny[c], geom.nz[c]);
+
+                    let mut local_cnt = 0usize;
+                    let mut local_overflow = false;
+                    for gi in 0..groups_ref.len() {
+                        let (gmin, gmax) = bounds_ref[gi];
+                        if tmax_x < gmin[0] || tmin_x > gmax[0]
+                            || tmax_y < gmin[1] || tmin_y > gmax[1]
+                            || tmax_z < gmin[2] || tmin_z > gmax[2]
+                        {
+                            continue;
+                        }
+                        if let Some(fnrm) = normals_ref[gi] {
+                            let da = anx * fnrm[0] + any * fnrm[1] + anz * fnrm[2];
+                            let db = bnx * fnrm[0] + bny * fnrm[1] + bnz * fnrm[2];
+                            let dc = cnx * fnrm[0] + cny * fnrm[1] + cnz * fnrm[2];
+                            if da.max(db).max(dc) < eff_front_dot {
+                                continue;
+                            }
+                        }
+                        for &cpos in &groups_ref[gi] {
+                            if cpos[0] >= tmin_x && cpos[0] <= tmax_x
+                                && cpos[1] >= tmin_y && cpos[1] <= tmax_y
+                                && cpos[2] >= tmin_z && cpos[2] <= tmax_z
+                            {
+                                if local_cnt < local_dabs.len() {
+                                    local_dabs[local_cnt] = (cpos, gi as u16);
+                                    local_cnt += 1;
+                                } else {
+                                    local_overflow = true;
+                                }
+                            }
+                        }
+                    }
+                    if local_cnt == 0 && !local_overflow {
+                        continue;
+                    }
+
                     let uvs = if let Some(cu) = effective_cu {
                         [cu[tb], cu[tb + 1], cu[tb + 2]]
                     } else if let Some(vu) = vert_uvs {
@@ -2902,46 +3019,45 @@ impl MaterialLayerStack {
                     let dl0_dy = (p2[0] - p1[0]) * inv_d;
                     let dl1_dy = (p0[0] - p2[0]) * inv_d;
                     let fx0 = x0 as f32 + 0.5;
-                    let (ax, ay, az) = (geom.px[a], geom.py[a], geom.pz[a]);
-                    let (bx, by, bz) = (geom.px[b], geom.py[b], geom.pz[b]);
-                    let (cx, cy, cz) = (geom.px[c], geom.py[c], geom.pz[c]);
-                    let (anx, any, anz) = (geom.nx[a], geom.ny[a], geom.nz[a]);
-                    let (bnx, bny, bnz) = (geom.nx[b], geom.ny[b], geom.nz[b]);
-                    let (cnx, cny, cnz) = (geom.nx[c], geom.ny[c], geom.nz[c]);
+                    let ac_x = ax - cx;
+                    let ac_y = ay - cy;
+                    let ac_z = az - cz;
+                    let bc_x = bx - cx;
+                    let bc_y = by - cy;
+                    let bc_z = bz - cz;
+                    let dwx_dx = dl0_dx * ac_x + dl1_dx * bc_x;
+                    let dwy_dx = dl0_dx * ac_y + dl1_dx * bc_y;
+                    let dwz_dx = dl0_dx * ac_z + dl1_dx * bc_z;
+                    let an_c_x = anx - cnx;
+                    let an_c_y = any - cny;
+                    let an_c_z = anz - cnz;
+                    let bn_c_x = bnx - cnx;
+                    let bn_c_y = bny - cny;
+                    let bn_c_z = bnz - cnz;
+                    let dnx_dx = dl0_dx * an_c_x + dl1_dx * bn_c_x;
+                    let dny_dx = dl0_dx * an_c_y + dl1_dx * bn_c_y;
+                    let dnz_dx = dl0_dx * an_c_z + dl1_dx * bn_c_z;
 
                     for py in y0..=y1 {
                         let fy = py as f32 + 0.5;
                         let mut l0 = (p1[1] - p2[1]) * (fx0 - p2[0]) * inv_d + dl0_dy * (fy - p2[1]);
                         let mut l1 = (p2[1] - p0[1]) * (fx0 - p2[0]) * inv_d + dl1_dy * (fy - p2[1]);
+                        let mut wx = cx + ac_x * l0 + bc_x * l1;
+                        let mut wy = cy + ac_y * l0 + bc_y * l1;
+                        let mut wz = cz + ac_z * l0 + bc_z * l1;
+                        let mut nx = cnx + an_c_x * l0 + bn_c_x * l1;
+                        let mut ny = cny + an_c_y * l0 + bn_c_y * l1;
+                        let mut nz = cnz + an_c_z * l0 + bn_c_z * l1;
                         let row = py as usize * wu;
                         let ly_tile = (py - ty0) as usize;
                         for px in x0..=x1 {
                             let l2 = 1.0 - l0 - l1;
                             if l0 >= -1e-4 && l1 >= -1e-4 && l2 >= -1e-4 {
-                                let wx = ax * l0 + bx * l1 + cx * l2;
-                                let wy = ay * l0 + by * l1 + cy * l2;
-                                let wz = az * l0 + bz * l1 + cz * l2;
-                                let nx = anx * l0 + bnx * l1 + cnx * l2;
-                                let ny = any * l0 + bny * l1 + cny * l2;
-                                let nz = anz * l0 + bnz * l1 + cnz * l2;
-
                                 let mut rem = 1.0f32;
                                 let mut hit_anchor_idx = 0usize;
-                                for gi in 0..groups_ref.len() {
-                                    let (gmin, gmax) = bounds_ref[gi];
-                                    if wx < gmin[0] || wx > gmax[0] || wy < gmin[1] || wy > gmax[1] || wz < gmin[2] || wz > gmax[2] {
-                                        continue;
-                                    }
-                                    let mut normal_w = 1.0f32;
-                                    if let Some(fnrm) = normals_ref[gi] {
-                                        let nd = nx * fnrm[0] + ny * fnrm[1] + nz * fnrm[2];
-                                        if nd < eff_front_dot {
-                                            continue;
-                                        }
-                                        normal_w = ((nd - eff_front_dot) / 0.15).clamp(0.0, 1.0);
-                                    }
-                                    let anchor = anchors_ref[gi];
-                                    for &cpos in &groups_ref[gi] {
+                                if !local_overflow {
+                                    for di in 0..local_cnt {
+                                        let (cpos, gi_u16) = local_dabs[di];
                                         let dx = wx - cpos[0];
                                         let dy = wy - cpos[1];
                                         let dz = wz - cpos[2];
@@ -2949,11 +3065,21 @@ impl MaterialLayerStack {
                                         if d2 >= r2 {
                                             continue;
                                         }
+                                        let gi = gi_u16 as usize;
+                                        let mut normal_w = 1.0f32;
+                                        if let Some(fnrm) = normals_ref[gi] {
+                                            let nd = nx * fnrm[0] + ny * fnrm[1] + nz * fnrm[2];
+                                            if nd < eff_front_dot {
+                                                continue;
+                                            }
+                                            normal_w = ((nd - eff_front_dot) / 0.15).clamp(0.0, 1.0);
+                                        }
                                         let mut wt = eval_falloff_curve(brush.falloff, d2.sqrt() * inv_r) * brush.strength * normal_w;
                                         if wt <= 1e-6 {
                                             continue;
                                         }
                                         if let Some(stamp) = alpha_ref {
+                                            let anchor = anchors_ref[gi];
                                             let lx = (dx * anchor.tangent[0] + dy * anchor.tangent[1] + dz * anchor.tangent[2]) * inv_diam;
                                             let ly = (dx * anchor.bitangent[0] + dy * anchor.bitangent[1] + dz * anchor.bitangent[2]) * inv_diam;
                                             let rx = lx * ang_c - ly * ang_s;
@@ -2971,8 +3097,54 @@ impl MaterialLayerStack {
                                             break;
                                         }
                                     }
-                                    if rem <= 1e-4 {
-                                        break;
+                                } else {
+                                    for gi in 0..groups_ref.len() {
+                                        let (gmin, gmax) = bounds_ref[gi];
+                                        if wx < gmin[0] || wx > gmax[0] || wy < gmin[1] || wy > gmax[1] || wz < gmin[2] || wz > gmax[2] {
+                                            continue;
+                                        }
+                                        let mut normal_w = 1.0f32;
+                                        if let Some(fnrm) = normals_ref[gi] {
+                                            let nd = nx * fnrm[0] + ny * fnrm[1] + nz * fnrm[2];
+                                            if nd < eff_front_dot {
+                                                continue;
+                                            }
+                                            normal_w = ((nd - eff_front_dot) / 0.15).clamp(0.0, 1.0);
+                                        }
+                                        let anchor = anchors_ref[gi];
+                                        for &cpos in &groups_ref[gi] {
+                                            let dx = wx - cpos[0];
+                                            let dy = wy - cpos[1];
+                                            let dz = wz - cpos[2];
+                                            let d2 = dx * dx + dy * dy + dz * dz;
+                                            if d2 >= r2 {
+                                                continue;
+                                            }
+                                            let mut wt = eval_falloff_curve(brush.falloff, d2.sqrt() * inv_r) * brush.strength * normal_w;
+                                            if wt <= 1e-6 {
+                                                continue;
+                                            }
+                                            if let Some(stamp) = alpha_ref {
+                                                let lx = (dx * anchor.tangent[0] + dy * anchor.tangent[1] + dz * anchor.tangent[2]) * inv_diam;
+                                                let ly = (dx * anchor.bitangent[0] + dy * anchor.bitangent[1] + dz * anchor.bitangent[2]) * inv_diam;
+                                                let rx = lx * ang_c - ly * ang_s;
+                                                let ry = lx * ang_s + ly * ang_c;
+                                                let am = stamp.sample(rx + 0.5, ry + 0.5).clamp(0.0, 1.0);
+                                                if am <= 1e-4 {
+                                                    continue;
+                                                }
+                                                wt *= am;
+                                            }
+                                            let step_w = if eraser { wt.clamp(0.0, 1.0) } else { (wt * alpha_factor).clamp(0.0, 1.0) };
+                                            rem *= 1.0 - step_w;
+                                            hit_anchor_idx = gi;
+                                            if rem <= 1e-4 {
+                                                break;
+                                            }
+                                        }
+                                        if rem <= 1e-4 {
+                                            break;
+                                        }
                                     }
                                 }
 
@@ -3074,6 +3246,14 @@ impl MaterialLayerStack {
                             }
                             l0 += dl0_dx;
                             l1 += dl1_dx;
+                            wx += dwx_dx;
+                            wy += dwy_dx;
+                            wz += dwz_dx;
+                            if need_nrm_interp {
+                                nx += dnx_dx;
+                                ny += dny_dx;
+                                nz += dnz_dx;
+                            }
                         }
                     }
                 }
@@ -3091,7 +3271,7 @@ impl MaterialLayerStack {
         let ch_bits = pack_channels_for_pbr_mask(brush.channels, eraser);
         let mut union_rect: Option<[u32; 4]> = None;
         for ti in 0..num_active {
-            let h_cnt = tile_hits[ti];
+            let h_cnt = scratch.tile_hits[ti];
             if h_cnt == 0 {
                 continue;
             }
@@ -3106,6 +3286,7 @@ impl MaterialLayerStack {
         }
         if total_hits > 0 {
             self.dirty_channels |= ch_bits;
+            self.note_layer_edit(layer_id);
             if let Some([x0, y0, x1, y1]) = union_rect {
                 self.dirty_rect = Some(match self.dirty_rect {
                     Some([ax0, ay0, ax1, ay1]) => [ax0.min(x0), ay0.min(y0), ax1.max(x1), ay1.max(y1)],
@@ -3116,7 +3297,7 @@ impl MaterialLayerStack {
                         Some([ax0, ay0, ax1, ay1]) => [ax0.min(x0), ay0.min(y0), ax1.max(x1), ay1.max(y1)],
                         None => [x0, y0, x1, y1],
                     });
-                    for bucket in &mut tile_undos {
+                    for bucket in &mut scratch.tile_undos[..num_active] {
                         for entry in bucket.drain(..) {
                             let idx = entry.0;
                             let w_idx = idx >> 6;
@@ -3301,6 +3482,10 @@ impl MaterialLayerStack {
         self.dirty_rect = Some([0, 0, self.width, self.height]);
         self.dirty_tiles.mark_all();
         self.dirty_channels = PACK_CH_ALL;
+        self.last_edited_layer_id = None;
+        if let Some(bc) = &mut self.below_cache {
+            bc.invalidate();
+        }
     }
 
     pub fn mark_dirty_rect(&mut self, x0: u32, y0: u32, x1: u32, y1: u32) {
@@ -3321,6 +3506,29 @@ impl MaterialLayerStack {
         });
         self.dirty_tiles.mark_rect(nx0, ny0, nx1, ny1);
         self.dirty_channels |= channels;
+        self.last_edited_layer_id = None;
+        if let Some(bc) = &mut self.below_cache {
+            bc.invalidate();
+        }
+    }
+
+    #[inline]
+    fn note_layer_edit(&mut self, layer_id: u32) {
+        match self.last_edited_layer_id {
+            Some(prev) if prev == layer_id => {}
+            _ => {
+                if let Some(bc) = &mut self.below_cache {
+                    if bc.active_layer_id != layer_id {
+                        bc.invalidate();
+                    }
+                }
+                self.last_edited_layer_id = Some(layer_id);
+            }
+        }
+    }
+
+    pub fn last_eval_layer_pass_count(&self) -> u32 {
+        self.last_eval_layer_passes
     }
 
     pub fn dirty_tile_count(&self) -> u32 {
@@ -4837,7 +5045,12 @@ impl MaterialLayerStack {
 
         let tc = mesh.geom.tri_count();
         let corner_uvs = mesh.attrs.get_vec2(AttrDomain::Corner, semantic::UV0).filter(|u| u.len() == tc * 3);
-        let fallback_uvs = if corner_uvs.is_some() { None } else { Some(mesh.extract_triangle_uvs()) };
+        let vert_uvs = mesh.attrs.get_vec2(AttrDomain::Vertex, semantic::UV0);
+        let fallback_uvs = if corner_uvs.is_some() || vert_uvs.is_some() {
+            None
+        } else {
+            Some(mesh.extract_triangle_uvs())
+        };
         let bvh_ref = mesh.ray_bvh.is_valid().then_some(&mesh.ray_bvh);
         let group_slices: Vec<&[[f32; 3]]> = sym_groups.iter().map(|v| v.as_slice()).collect();
 
@@ -4905,12 +5118,12 @@ impl MaterialLayerStack {
             return 0;
         }
 
-        let mut tile_hits = vec![0u32; num_active];
+        scratch.tile_hits.clear();
+        scratch.tile_hits.resize(num_active, 0u32);
         let bmp_p = bmp.data.as_mut_ptr() as usize;
-        let th_p = tile_hits.as_mut_ptr() as usize;
+        let th_p = scratch.tile_hits.as_mut_ptr() as usize;
         let geom = &mesh.geom;
         let effective_cu = fallback_uvs.as_deref().filter(|u| u.len() == tc * 3).or(corner_uvs);
-        let vert_uvs = mesh.attrs.get_vec2(AttrDomain::Vertex, semantic::UV0);
         let active_ref = &scratch.active_tiles;
         let bins_ref = &scratch.tile_bins;
         let anchors_ref = &stroke_anchors;
@@ -4918,10 +5131,12 @@ impl MaterialLayerStack {
         let bounds_ref = &group_bounds;
         let normals_ref = &group_normals;
         let alpha_ref = brush_alpha.as_ref();
+        let need_nrm_interp = front_face.is_some();
 
         let run_tiles = |ts: usize, te: usize| unsafe {
             let bmp_ptr = bmp_p as *mut [f32; 4];
             let hits_ptr = th_p as *mut u32;
+            let mut local_dabs = [([0.0f32; 3], 0u16); 64];
             for ti in ts..te {
                 let (tile_id, bin_s, bin_e) = active_ref[ti];
                 let tx0 = (tile_id % tile_cols) << DIRTY_TILE_SHIFT;
@@ -4938,6 +5153,55 @@ impl MaterialLayerStack {
                         geom.tri_indices[tb + 1] as usize,
                         geom.tri_indices[tb + 2] as usize,
                     );
+                    let (ax, ay, az) = (geom.px[a], geom.py[a], geom.pz[a]);
+                    let (bx, by, bz) = (geom.px[b], geom.py[b], geom.pz[b]);
+                    let (cx, cy, cz) = (geom.px[c], geom.py[c], geom.pz[c]);
+                    let tmin_x = ax.min(bx).min(cx) - r;
+                    let tmax_x = ax.max(bx).max(cx) + r;
+                    let tmin_y = ay.min(by).min(cy) - r;
+                    let tmax_y = ay.max(by).max(cy) + r;
+                    let tmin_z = az.min(bz).min(cz) - r;
+                    let tmax_z = az.max(bz).max(cz) + r;
+                    let (anx, any, anz) = (geom.nx[a], geom.ny[a], geom.nz[a]);
+                    let (bnx, bny, bnz) = (geom.nx[b], geom.ny[b], geom.nz[b]);
+                    let (cnx, cny, cnz) = (geom.nx[c], geom.ny[c], geom.nz[c]);
+
+                    let mut local_cnt = 0usize;
+                    let mut local_overflow = false;
+                    for gi in 0..groups_ref.len() {
+                        let (gmin, gmax) = bounds_ref[gi];
+                        if tmax_x < gmin[0] || tmin_x > gmax[0]
+                            || tmax_y < gmin[1] || tmin_y > gmax[1]
+                            || tmax_z < gmin[2] || tmin_z > gmax[2]
+                        {
+                            continue;
+                        }
+                        if let Some(fnrm) = normals_ref[gi] {
+                            let da = anx * fnrm[0] + any * fnrm[1] + anz * fnrm[2];
+                            let db = bnx * fnrm[0] + bny * fnrm[1] + bnz * fnrm[2];
+                            let dc = cnx * fnrm[0] + cny * fnrm[1] + cnz * fnrm[2];
+                            if da.max(db).max(dc) < 0.05 {
+                                continue;
+                            }
+                        }
+                        for &cpos in &groups_ref[gi] {
+                            if cpos[0] >= tmin_x && cpos[0] <= tmax_x
+                                && cpos[1] >= tmin_y && cpos[1] <= tmax_y
+                                && cpos[2] >= tmin_z && cpos[2] <= tmax_z
+                            {
+                                if local_cnt < local_dabs.len() {
+                                    local_dabs[local_cnt] = (cpos, gi as u16);
+                                    local_cnt += 1;
+                                } else {
+                                    local_overflow = true;
+                                }
+                            }
+                        }
+                    }
+                    if local_cnt == 0 && !local_overflow {
+                        continue;
+                    }
+
                     let uvs = if let Some(cu) = effective_cu {
                         [cu[tb], cu[tb + 1], cu[tb + 2]]
                     } else if let Some(vu) = vert_uvs {
@@ -4960,44 +5224,31 @@ impl MaterialLayerStack {
                     let dl0_dy = (p2[0] - p1[0]) * inv_d;
                     let dl1_dy = (p0[0] - p2[0]) * inv_d;
                     let fx0 = x0 as f32 + 0.5;
-                    let (ax, ay, az) = (geom.px[a], geom.py[a], geom.pz[a]);
-                    let (bx, by, bz) = (geom.px[b], geom.py[b], geom.pz[b]);
-                    let (cx, cy, cz) = (geom.px[c], geom.py[c], geom.pz[c]);
-                    let (anx, any, anz) = (geom.nx[a], geom.ny[a], geom.nz[a]);
-                    let (bnx, bny, bnz) = (geom.nx[b], geom.ny[b], geom.nz[b]);
-                    let (cnx, cny, cnz) = (geom.nx[c], geom.ny[c], geom.nz[c]);
+                    let (ac_x, ac_y, ac_z) = (ax - cx, ay - cy, az - cz);
+                    let (bc_x, bc_y, bc_z) = (bx - cx, by - cy, bz - cz);
+                    let (dwx_dx, dwy_dx, dwz_dx) = (dl0_dx * ac_x + dl1_dx * bc_x, dl0_dx * ac_y + dl1_dx * bc_y, dl0_dx * ac_z + dl1_dx * bc_z);
+                    let (an_c_x, an_c_y, an_c_z) = (anx - cnx, any - cny, anz - cnz);
+                    let (bn_c_x, bn_c_y, bn_c_z) = (bnx - cnx, bny - cny, bnz - cnz);
+                    let (dnx_dx, dny_dx, dnz_dx) = (dl0_dx * an_c_x + dl1_dx * bn_c_x, dl0_dx * an_c_y + dl1_dx * bn_c_y, dl0_dx * an_c_z + dl1_dx * bn_c_z);
 
                     for py in y0..=y1 {
                         let fy = py as f32 + 0.5;
                         let mut l0 = (p1[1] - p2[1]) * (fx0 - p2[0]) * inv_d + dl0_dy * (fy - p2[1]);
                         let mut l1 = (p2[1] - p0[1]) * (fx0 - p2[0]) * inv_d + dl1_dy * (fy - p2[1]);
+                        let mut wx = cx + ac_x * l0 + bc_x * l1;
+                        let mut wy = cy + ac_y * l0 + bc_y * l1;
+                        let mut wz = cz + ac_z * l0 + bc_z * l1;
+                        let mut nx = cnx + an_c_x * l0 + bn_c_x * l1;
+                        let mut ny = cny + an_c_y * l0 + bn_c_y * l1;
+                        let mut nz = cnz + an_c_z * l0 + bn_c_z * l1;
                         let row = py as usize * wu;
                         for px in x0..=x1 {
                             let l2 = 1.0 - l0 - l1;
                             if l0 >= -1e-4 && l1 >= -1e-4 && l2 >= -1e-4 {
-                                let wx = ax * l0 + bx * l1 + cx * l2;
-                                let wy = ay * l0 + by * l1 + cy * l2;
-                                let wz = az * l0 + bz * l1 + cz * l2;
-                                let nx = anx * l0 + bnx * l1 + cnx * l2;
-                                let ny = any * l0 + bny * l1 + cny * l2;
-                                let nz = anz * l0 + bnz * l1 + cnz * l2;
-
                                 let mut rem = 1.0f32;
-                                for gi in 0..groups_ref.len() {
-                                    let (gmin, gmax) = bounds_ref[gi];
-                                    if wx < gmin[0] || wx > gmax[0] || wy < gmin[1] || wy > gmax[1] || wz < gmin[2] || wz > gmax[2] {
-                                        continue;
-                                    }
-                                    let mut normal_w = 1.0f32;
-                                    if let Some(fnrm) = normals_ref[gi] {
-                                        let nd = nx * fnrm[0] + ny * fnrm[1] + nz * fnrm[2];
-                                        if nd < 0.05 {
-                                            continue;
-                                        }
-                                        normal_w = ((nd - 0.05) / 0.15).clamp(0.0, 1.0);
-                                    }
-                                    let anchor = anchors_ref[gi];
-                                    for &cpos in &groups_ref[gi] {
+                                if !local_overflow {
+                                    for di in 0..local_cnt {
+                                        let (cpos, gi_u16) = local_dabs[di];
                                         let dx = wx - cpos[0];
                                         let dy = wy - cpos[1];
                                         let dz = wz - cpos[2];
@@ -5005,11 +5256,21 @@ impl MaterialLayerStack {
                                         if d2 >= r2 {
                                             continue;
                                         }
+                                        let gi = gi_u16 as usize;
+                                        let mut normal_w = 1.0f32;
+                                        if let Some(fnrm) = normals_ref[gi] {
+                                            let nd = nx * fnrm[0] + ny * fnrm[1] + nz * fnrm[2];
+                                            if nd < 0.05 {
+                                                continue;
+                                            }
+                                            normal_w = ((nd - 0.05) / 0.15).clamp(0.0, 1.0);
+                                        }
                                         let mut wt = eval_falloff_curve(falloff, d2.sqrt() * inv_r) * strength * normal_w;
                                         if wt <= 1e-6 {
                                             continue;
                                         }
                                         if let Some(stamp) = alpha_ref {
+                                            let anchor = anchors_ref[gi];
                                             let lx = (dx * anchor.tangent[0] + dy * anchor.tangent[1] + dz * anchor.tangent[2]) * inv_diam;
                                             let ly = (dx * anchor.bitangent[0] + dy * anchor.bitangent[1] + dz * anchor.bitangent[2]) * inv_diam;
                                             let rx = lx * ang_c - ly * ang_s;
@@ -5025,8 +5286,52 @@ impl MaterialLayerStack {
                                             break;
                                         }
                                     }
-                                    if rem <= 1e-4 {
-                                        break;
+                                } else {
+                                    for gi in 0..groups_ref.len() {
+                                        let (gmin, gmax) = bounds_ref[gi];
+                                        if wx < gmin[0] || wx > gmax[0] || wy < gmin[1] || wy > gmax[1] || wz < gmin[2] || wz > gmax[2] {
+                                            continue;
+                                        }
+                                        let mut normal_w = 1.0f32;
+                                        if let Some(fnrm) = normals_ref[gi] {
+                                            let nd = nx * fnrm[0] + ny * fnrm[1] + nz * fnrm[2];
+                                            if nd < 0.05 {
+                                                continue;
+                                            }
+                                            normal_w = ((nd - 0.05) / 0.15).clamp(0.0, 1.0);
+                                        }
+                                        let anchor = anchors_ref[gi];
+                                        for &cpos in &groups_ref[gi] {
+                                            let dx = wx - cpos[0];
+                                            let dy = wy - cpos[1];
+                                            let dz = wz - cpos[2];
+                                            let d2 = dx * dx + dy * dy + dz * dz;
+                                            if d2 >= r2 {
+                                                continue;
+                                            }
+                                            let mut wt = eval_falloff_curve(falloff, d2.sqrt() * inv_r) * strength * normal_w;
+                                            if wt <= 1e-6 {
+                                                continue;
+                                            }
+                                            if let Some(stamp) = alpha_ref {
+                                                let lx = (dx * anchor.tangent[0] + dy * anchor.tangent[1] + dz * anchor.tangent[2]) * inv_diam;
+                                                let ly = (dx * anchor.bitangent[0] + dy * anchor.bitangent[1] + dz * anchor.bitangent[2]) * inv_diam;
+                                                let rx = lx * ang_c - ly * ang_s;
+                                                let ry = lx * ang_s + ly * ang_c;
+                                                let am = stamp.sample(rx + 0.5, ry + 0.5).clamp(0.0, 1.0);
+                                                if am <= 1e-4 {
+                                                    continue;
+                                                }
+                                                wt *= am;
+                                            }
+                                            rem *= 1.0 - wt.clamp(0.0, 1.0);
+                                            if rem <= 1e-4 {
+                                                break;
+                                            }
+                                        }
+                                        if rem <= 1e-4 {
+                                            break;
+                                        }
                                     }
                                 }
                                 let comb_w = (1.0 - rem).clamp(0.0, 1.0);
@@ -5040,6 +5345,14 @@ impl MaterialLayerStack {
                             }
                             l0 += dl0_dx;
                             l1 += dl1_dx;
+                            wx += dwx_dx;
+                            wy += dwy_dx;
+                            wz += dwz_dx;
+                            if need_nrm_interp {
+                                nx += dnx_dx;
+                                ny += dny_dx;
+                                nz += dnz_dx;
+                            }
                         }
                     }
                 }
@@ -5056,7 +5369,7 @@ impl MaterialLayerStack {
         let mut total_hits = 0u32;
         let mut union_rect: Option<[u32; 4]> = None;
         for ti in 0..num_active {
-            let h_cnt = tile_hits[ti];
+            let h_cnt = scratch.tile_hits[ti];
             if h_cnt == 0 {
                 continue;
             }
@@ -5078,6 +5391,7 @@ impl MaterialLayerStack {
             self.mark_full_dirty();
         } else if total_hits > 0 {
             self.dirty_channels |= layer_ch_bits;
+            self.note_layer_edit(layer_id);
             if let Some([x0, y0, x1, y1]) = union_rect {
                 self.dirty_rect = Some(match self.dirty_rect {
                     Some([ax0, ay0, ax1, ay1]) => [ax0.min(x0), ay0.min(y0), ax1.max(x1), ay1.max(y1)],
@@ -5175,84 +5489,235 @@ impl MaterialLayerStack {
         let mut anchors: HashMap<String, AnchorSnapshot> = HashMap::new();
         let mesh_maps = &self.mesh_maps;
         let wu = w as usize;
-        let bc_p = self.composite.base_color.data.as_mut_ptr() as usize;
-        let mt_p = self.composite.metallic.data.as_mut_ptr() as usize;
-        let rg_p = self.composite.roughness.data.as_mut_ptr() as usize;
-        let ht_p = self.composite.height.data.as_mut_ptr() as usize;
-        let nr_p = self.composite.normal.data.as_mut_ptr() as usize;
-        let ao_p = self.composite.ao.data.as_mut_ptr() as usize;
-        let em_p = self.composite.emissive.data.as_mut_ptr() as usize;
-        let baked_ao = mesh_maps.get(&MeshMapKind::AmbientOcclusion);
-        let baked_tn = mesh_maps.get(&MeshMapKind::TangentNormal);
-
-        for &[dx0, dy0, dx1, dy1] in &comp_rects {
-            let rows = (dy1 - dy0) as usize;
-            let dirty_px = rows * (dx1 - dx0) as usize;
-            let init_rows = |r0: usize, r1: usize| unsafe {
-                let dbc = bc_p as *mut [f32; 4];
-                let dmt = mt_p as *mut [f32; 4];
-                let drg = rg_p as *mut [f32; 4];
-                let dht = ht_p as *mut [f32; 4];
-                let dnr = nr_p as *mut [f32; 4];
-                let dao = ao_p as *mut [f32; 4];
-                let dem = em_p as *mut [f32; 4];
-                for ry in r0..r1 {
-                    let row = (dy0 as usize + ry) * wu;
-                    for x in (dx0 as usize)..(dx1 as usize) {
-                        let i = row + x;
-                        *dbc.add(i) = [0.5, 0.5, 0.5, 1.0];
-                        *dmt.add(i) = [0.0, 0.0, 0.0, 1.0];
-                        *drg.add(i) = [0.5, 0.5, 0.5, 1.0];
-                        *dht.add(i) = [0.5, 0.5, 0.5, 1.0];
-                        if need_normal {
-                            *dnr.add(i) = baked_tn.map(|t| t.data[i]).unwrap_or([0.5, 0.5, 1.0, 1.0]);
-                        }
-                        *dao.add(i) = baked_ao.map(|t| t.data[i]).unwrap_or([1.0, 1.0, 1.0, 1.0]);
-                        *dem.add(i) = [0.0, 0.0, 0.0, 1.0];
-                    }
-                }
-            };
-            if dirty_px >= 2_048 {
-                parallel_for(rows, 8, init_rows);
-            } else {
-                init_rows(0, rows);
-            }
-            for (cname, spec) in &self.custom_channels {
-                let ctex = self.composite.custom.entry(cname.clone()).or_insert_with(|| Tex2D::new(w, h, spec.default_value));
-                let dv = spec.default_value;
-                for y in dy0..dy1 {
-                    let row = y as usize * wu;
-                    for x in dx0..dx1 {
-                        ctex.data[row + x as usize] = dv;
-                    }
-                }
-            }
-        }
-
         let hdr_mode = self.hdr_unclamped;
         let udim_cols = self.udim_cols;
         let udim_rows = self.udim_rows;
         let custom_specs = &self.custom_channels;
-        for layer in &mut self.layers {
-            for &rect in &comp_rects {
-                composite_layer_into(
-                    layer,
+        let ch_gate = if is_full { PACK_CH_ALL } else { eval_channels };
+
+        let below_eligible = !is_full
+            && self.layers.len() >= 2
+            && custom_specs.is_empty()
+            && !self.layers.iter().any(|l| {
+                l.anchor_name.is_some()
+                    || matches!(l.kind, MaterialLayerKind::Adjustment { .. } | MaterialLayerKind::Group { .. })
+                    || l.mask.effects.iter().any(|fx| matches!(fx.op, MaskEffectOp::AnchorRef { .. }))
+            });
+        let edit_idx_opt = if below_eligible {
+            self.last_edited_layer_id
+                .and_then(|eid| self.layers.iter().position(|l| l.id == eid).map(|idx| (eid, idx)))
+                .filter(|&(_, idx)| idx >= 1)
+        } else {
+            None
+        };
+
+        let mut layer_passes = 0u32;
+        if let Some((edit_id, edit_idx)) = edit_idx_opt {
+            let top_fast = edit_idx == self.layers.len() - 1 && {
+                let top = &self.layers[edit_idx];
+                top.visible
+                    && top.opacity > 1e-6
+                    && top.blend_mode == LayerBlendMode::Normal
+                    && top.channel_overrides.base_color.is_none()
+                    && top.channel_overrides.metallic.is_none()
+                    && top.channel_overrides.roughness.is_none()
+                    && top.channel_overrides.height.is_none()
+                    && top.channel_overrides.normal.is_none()
+                    && top.channel_overrides.ao.is_none()
+                    && top.channel_overrides.emissive.is_none()
+                    && matches!(top.kind, MaterialLayerKind::Paint { .. })
+                    && (!top.mask.enabled || (top.mask.effects.is_empty() && !top.mask.invert_final && top.mask.bitmap.is_some()))
+            };
+
+            // Case A (Zero-Alloc 2-Layer Register Fast Path): Layer 0 is a simple uniform Fill and Layer 1 is top Normal Paint!
+            let uniform_base_fill = if edit_idx == 1 && top_fast {
+                let l0 = &self.layers[0];
+                if l0.visible
+                    && l0.opacity >= 1.0 - 1e-6
+                    && l0.blend_mode == LayerBlendMode::Normal
+                    && !l0.mask.enabled
+                    && l0.filters.is_empty()
+                    && l0.channel_overrides.base_color.is_none()
+                    && l0.channel_overrides.metallic.is_none()
+                    && l0.channel_overrides.roughness.is_none()
+                    && l0.channel_overrides.height.is_none()
+                    && l0.channel_overrides.emissive.is_none()
+                {
+                    if let MaterialLayerKind::Fill { base_color, metallic, roughness, height, emissive, maps: None, .. } = &l0.kind {
+                        let ch0 = l0.channels;
+                        Some(BelowTilePx {
+                            bc: if ch0.contains(PbrChannelMask::BASE_COLOR) { [base_color[0], base_color[1], base_color[2]] } else { [0.5, 0.5, 0.5] },
+                            mt: if ch0.contains(PbrChannelMask::METALLIC) { *metallic } else { 0.0 },
+                            rg: if ch0.contains(PbrChannelMask::ROUGHNESS) { *roughness } else { 0.5 },
+                            ht: if ch0.contains(PbrChannelMask::HEIGHT) { *height } else { 0.5 },
+                            ao: 1.0,
+                            nr: [0.5, 0.5, 1.0],
+                            em: if ch0.contains(PbrChannelMask::EMISSIVE) { *emissive } else { [0.0, 0.0, 0.0] },
+                        })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            if let Some(fill_px) = uniform_base_fill {
+                let top = &mut self.layers[edit_idx];
+                top.cache_dirty = false;
+                let mask_ref = if top.mask.enabled { top.mask.bitmap.as_ref() } else { None };
+                let MaterialLayerKind::Paint { channels, paint_alpha } = &top.kind else { unreachable!() };
+                fused_uniform_fill_and_blend_normal_paint(
                     &mut self.composite,
-                    rect,
-                    udim_cols,
-                    udim_rows,
+                    fill_px,
                     mesh_maps,
-                    &mut anchors,
+                    channels,
+                    paint_alpha,
+                    mask_ref,
+                    &comp_rects,
+                    top.channels,
+                    top.opacity,
                     hdr_mode,
-                    custom_specs,
+                    ch_gate,
                 );
+                layer_passes = 1;
+            } else {
+                // Case B (Sparse 64×64 Cache-Line-Packed BelowLayerCache): O(1) layers for 3..N layer stacks!
+                let recreate = match &self.below_cache {
+                    Some(bc) => bc.width != w || bc.height != h,
+                    None => true,
+                };
+                if recreate {
+                    self.below_cache = Some(BelowLayerCache::new(w, h, edit_id, edit_idx));
+                } else if let Some(bc) = &mut self.below_cache {
+                    if bc.active_layer_id != edit_id || bc.active_layer_idx != edit_idx {
+                        bc.active_layer_id = edit_id;
+                        bc.active_layer_idx = edit_idx;
+                        bc.invalidate();
+                    }
+                }
+                let bc = self.below_cache.as_mut().unwrap();
+                let mut missing_grid = DirtyTileGrid::new(w, h);
+                let mut missing_ids: Vec<u32> = Vec::new();
+                for &[dx0, dy0, dx1, dy1] in &comp_rects {
+                    let tx0 = dx0 >> DIRTY_TILE_SHIFT;
+                    let ty0 = dy0 >> DIRTY_TILE_SHIFT;
+                    let tx1 = (dx1 - 1) >> DIRTY_TILE_SHIFT;
+                    let ty1 = (dy1 - 1) >> DIRTY_TILE_SHIFT;
+                    for ty in ty0..=ty1 {
+                        for tx in tx0..=tx1 {
+                            if !bc.valid_tiles.is_tile_dirty(tx, ty) {
+                                missing_grid.mark_tile(tx, ty);
+                                bc.valid_tiles.mark_tile(tx, ty);
+                                missing_ids.push(ty * bc.cols + tx);
+                            }
+                        }
+                    }
+                }
+                if !missing_ids.is_empty() {
+                    let mut miss_rects: Vec<[u32; 4]> = Vec::new();
+                    missing_grid.collect_merged_rects(&mut miss_rects);
+                    init_pbr_rects(&mut self.composite, &miss_rects, mesh_maps, PACK_CH_ALL);
+                    for layer in &mut self.layers[..edit_idx] {
+                        for &rect in &miss_rects {
+                            composite_layer_into(
+                                layer,
+                                &mut self.composite,
+                                rect,
+                                udim_cols,
+                                udim_rows,
+                                mesh_maps,
+                                &mut anchors,
+                                hdr_mode,
+                                custom_specs,
+                                PACK_CH_ALL,
+                            );
+                        }
+                    }
+                    snapshot_below_tiles(bc, &self.composite, &missing_ids);
+                }
+
+                if top_fast {
+                    let top = &mut self.layers[edit_idx];
+                    top.cache_dirty = false;
+                    let mask_ref = if top.mask.enabled { top.mask.bitmap.as_ref() } else { None };
+                    let MaterialLayerKind::Paint { channels, paint_alpha } = &top.kind else { unreachable!() };
+                    fused_sparse_below_and_blend_normal_paint(
+                        &mut self.composite,
+                        bc,
+                        channels,
+                        paint_alpha,
+                        mask_ref,
+                        &comp_rects,
+                        top.channels,
+                        top.opacity,
+                        hdr_mode,
+                        ch_gate,
+                    );
+                    layer_passes = 1;
+                } else {
+                    restore_sparse_below_rects(&mut self.composite, bc, &comp_rects, ch_gate);
+                    for layer in &mut self.layers[edit_idx..] {
+                        layer_passes += 1;
+                        for &rect in &comp_rects {
+                            composite_layer_into(
+                                layer,
+                                &mut self.composite,
+                                rect,
+                                udim_cols,
+                                udim_rows,
+                                mesh_maps,
+                                &mut anchors,
+                                hdr_mode,
+                                custom_specs,
+                                ch_gate,
+                            );
+                        }
+                    }
+                }
+            }
+        } else {
+            init_pbr_rects(&mut self.composite, &comp_rects, mesh_maps, ch_gate);
+            if !custom_specs.is_empty() {
+                for &[dx0, dy0, dx1, dy1] in &comp_rects {
+                    for (cname, spec) in custom_specs {
+                        let ctex = self.composite.custom.entry(cname.clone()).or_insert_with(|| Tex2D::new(w, h, spec.default_value));
+                        let dv = spec.default_value;
+                        for y in dy0..dy1 {
+                            let row = y as usize * wu;
+                            for x in dx0..dx1 {
+                                ctex.data[row + x as usize] = dv;
+                            }
+                        }
+                    }
+                }
+            }
+            for layer in &mut self.layers {
+                layer_passes += 1;
+                for &rect in &comp_rects {
+                    composite_layer_into(
+                        layer,
+                        &mut self.composite,
+                        rect,
+                        udim_cols,
+                        udim_rows,
+                        mesh_maps,
+                        &mut anchors,
+                        hdr_mode,
+                        custom_specs,
+                        ch_gate,
+                    );
+                }
             }
         }
+        self.last_eval_layer_passes = layer_passes;
 
-        // O(dirty_seams) 3D Cross-Seam Edge Blending across paired UV seam texels!
+        // O(dirty_seams) 3D Cross-Seam Edge Blending across paired UV seam texels (strictly on dirty channels)!
         let seam_margin = self.seam_blend_px.min(8);
         if seam_margin > 0 && !self.uv_seam_pairs.is_empty() && self.uv_inside_mask.len() == (w as usize) * (h as usize) {
-            self.apply_3d_seam_blend_tiles(&eval_tiles, is_full, seam_margin);
+            self.apply_3d_seam_blend_tiles(&eval_tiles, is_full, seam_margin, ch_gate);
         }
 
         let has_gutter = self.uv_gutter_source.len() == (w as usize) * (h as usize);
@@ -5302,33 +5767,12 @@ impl MaterialLayerStack {
                     }
                 }
             }
-            for &rect in &comp_rects {
-                eval_height_to_normal_rect(
-                    &self.composite.height,
-                    &mut self.scratch_height_nrm,
-                    rect,
-                    self.height_normal_strength,
-                );
-                let rows = (rect[3] - rect[1]) as usize;
-                let dirty_px = rows * (rect[2] - rect[0]) as usize;
-                let nr_p2 = self.composite.normal.data.as_mut_ptr() as usize;
-                let hn_ref = &self.scratch_height_nrm;
-                let combine_nrm = |r0: usize, r1: usize| unsafe {
-                    let dnr = nr_p2 as *mut [f32; 4];
-                    for ry in r0..r1 {
-                        let row = (rect[1] as usize + ry) * wu;
-                        for x in (rect[0] as usize)..(rect[2] as usize) {
-                            let i = row + x;
-                            *dnr.add(i) = blend_normal_rnm(*dnr.add(i), hn_ref.data[i], 1.0);
-                        }
-                    }
-                };
-                if dirty_px >= 2_048 {
-                    parallel_for(rows, 8, combine_nrm);
-                } else {
-                    combine_nrm(0, rows);
-                }
-            }
+            eval_height_to_normal_and_blend_rnm_rects(
+                &self.composite.height,
+                &mut self.composite.normal,
+                &comp_rects,
+                self.height_normal_strength,
+            );
             if seam_margin > 0 && !self.uv_seam_pairs.is_empty() && self.uv_inside_mask.len() == (w as usize) * (h as usize) {
                 self.apply_3d_normal_seam_blend_tiles(&eval_tiles, is_full);
             }
@@ -5393,8 +5837,12 @@ impl MaterialLayerStack {
         union_comp
     }
 
-    /// O(dirty_seams) 3D Cross-Seam Edge Blending using `seam_pairs_by_tile` spatial index!
-    fn apply_3d_seam_blend_tiles(&mut self, eval_tiles: &DirtyTileGrid, is_full: bool, radius_px: u32) {
+    /// O(dirty_seams) 3D Cross-Seam Edge Blending using `seam_pairs_by_tile` spatial index (channel-gated)!
+    fn apply_3d_seam_blend_tiles(&mut self, eval_tiles: &DirtyTileGrid, is_full: bool, radius_px: u32, ch_gate: u32) {
+        let do_bc = (ch_gate & PACK_CH_BASE) != 0;
+        let do_aorm = (ch_gate & PACK_CH_AORM) != 0;
+        let do_ht = (ch_gate & PACK_CH_NORMAL) != 0;
+        let do_em = (ch_gate & PACK_CH_EMISSIVE) != 0;
         let w = self.width as i32;
         let h = self.height as i32;
         let wu = self.width as usize;
@@ -5475,11 +5923,13 @@ impl MaterialLayerStack {
                 if px_a >= 0 && px_a < w && py_a >= 0 && py_a < h && (px_a / tile_w) == txa && (py_a / tile_h) == tya {
                     let idx = py_a as usize * wu + px_a as usize;
                     if step == 0 || inside[idx] != 0 {
-                        blend4(&mut self.composite.base_color.data[idx], mid_bc, wt);
-                        blend4(&mut self.composite.metallic.data[idx], mid_mt, wt);
-                        blend4(&mut self.composite.roughness.data[idx], mid_rg, wt);
-                        blend4(&mut self.composite.height.data[idx], mid_ht, wt);
-                        blend4(&mut self.composite.emissive.data[idx], mid_em, wt);
+                        if do_bc { blend4(&mut self.composite.base_color.data[idx], mid_bc, wt); }
+                        if do_aorm {
+                            blend4(&mut self.composite.metallic.data[idx], mid_mt, wt);
+                            blend4(&mut self.composite.roughness.data[idx], mid_rg, wt);
+                        }
+                        if do_ht { blend4(&mut self.composite.height.data[idx], mid_ht, wt); }
+                        if do_em { blend4(&mut self.composite.emissive.data[idx], mid_em, wt); }
                     }
                 }
                 let px_b = (bx0 as f32 + pair.in_b[0] * fs).round() as i32;
@@ -5487,11 +5937,13 @@ impl MaterialLayerStack {
                 if px_b >= 0 && px_b < w && py_b >= 0 && py_b < h && (px_b / tile_w) == txb && (py_b / tile_h) == tyb {
                     let idx = py_b as usize * wu + px_b as usize;
                     if step == 0 || inside[idx] != 0 {
-                        blend4(&mut self.composite.base_color.data[idx], mid_bc, wt);
-                        blend4(&mut self.composite.metallic.data[idx], mid_mt, wt);
-                        blend4(&mut self.composite.roughness.data[idx], mid_rg, wt);
-                        blend4(&mut self.composite.height.data[idx], mid_ht, wt);
-                        blend4(&mut self.composite.emissive.data[idx], mid_em, wt);
+                        if do_bc { blend4(&mut self.composite.base_color.data[idx], mid_bc, wt); }
+                        if do_aorm {
+                            blend4(&mut self.composite.metallic.data[idx], mid_mt, wt);
+                            blend4(&mut self.composite.roughness.data[idx], mid_rg, wt);
+                        }
+                        if do_ht { blend4(&mut self.composite.height.data[idx], mid_ht, wt); }
+                        if do_em { blend4(&mut self.composite.emissive.data[idx], mid_em, wt); }
                     }
                 }
             }
@@ -5781,6 +6233,8 @@ impl MaterialLayerStack {
         self.last_eval_tiles.mark_all();
         self.dirty_channels = PACK_CH_ALL;
         self.last_eval_channels = PACK_CH_ALL;
+        self.below_cache = None;
+        self.last_edited_layer_id = None;
         self.seam_pairs_by_tile.clear();
         self.composite = PbrTextureSet::new(nw, nh);
         self.scratch_height_nrm = Tex2D::new(nw, nh, [0.5, 0.5, 1.0, 1.0]);
@@ -5976,6 +6430,509 @@ fn project_tex2d(
     out
 }
 
+fn init_pbr_rects(
+    dst: &mut PbrTextureSet,
+    rects: &[[u32; 4]],
+    mesh_maps: &HashMap<MeshMapKind, Tex2D>,
+    ch_gate: u32,
+) {
+    let wu = dst.base_color.width as usize;
+    let need_base = (ch_gate & PACK_CH_BASE) != 0;
+    let need_aorm = (ch_gate & PACK_CH_AORM) != 0;
+    let need_normal = (ch_gate & PACK_CH_NORMAL) != 0;
+    let need_emissive = (ch_gate & PACK_CH_EMISSIVE) != 0;
+    let bc_p = dst.base_color.data.as_mut_ptr() as usize;
+    let mt_p = dst.metallic.data.as_mut_ptr() as usize;
+    let rg_p = dst.roughness.data.as_mut_ptr() as usize;
+    let ht_p = dst.height.data.as_mut_ptr() as usize;
+    let nr_p = dst.normal.data.as_mut_ptr() as usize;
+    let ao_p = dst.ao.data.as_mut_ptr() as usize;
+    let em_p = dst.emissive.data.as_mut_ptr() as usize;
+    let baked_ao = mesh_maps.get(&MeshMapKind::AmbientOcclusion);
+    let baked_tn = mesh_maps.get(&MeshMapKind::TangentNormal);
+
+    for &[dx0, dy0, dx1, dy1] in rects {
+        let rows = (dy1 - dy0) as usize;
+        let dirty_px = rows * (dx1 - dx0) as usize;
+        let init_rows = |r0: usize, r1: usize| unsafe {
+            let dbc = bc_p as *mut [f32; 4];
+            let dmt = mt_p as *mut [f32; 4];
+            let drg = rg_p as *mut [f32; 4];
+            let dht = ht_p as *mut [f32; 4];
+            let dnr = nr_p as *mut [f32; 4];
+            let dao = ao_p as *mut [f32; 4];
+            let dem = em_p as *mut [f32; 4];
+            for ry in r0..r1 {
+                let row = (dy0 as usize + ry) * wu;
+                for x in (dx0 as usize)..(dx1 as usize) {
+                    let i = row + x;
+                    if need_base {
+                        *dbc.add(i) = [0.5, 0.5, 0.5, 1.0];
+                    }
+                    if need_aorm {
+                        *dmt.add(i) = [0.0, 0.0, 0.0, 1.0];
+                        *drg.add(i) = [0.5, 0.5, 0.5, 1.0];
+                        *dao.add(i) = baked_ao.map(|t| t.data[i]).unwrap_or([1.0, 1.0, 1.0, 1.0]);
+                    }
+                    if need_normal {
+                        *dht.add(i) = [0.5, 0.5, 0.5, 1.0];
+                        *dnr.add(i) = baked_tn.map(|t| t.data[i]).unwrap_or([0.5, 0.5, 1.0, 1.0]);
+                    }
+                    if need_emissive {
+                        *dem.add(i) = [0.0, 0.0, 0.0, 1.0];
+                    }
+                }
+            }
+        };
+        if dirty_px >= 4_096 {
+            parallel_for(rows, 8, init_rows);
+        } else {
+            init_rows(0, rows);
+        }
+    }
+}
+
+fn snapshot_below_tiles(bc: &mut BelowLayerCache, src: &PbrTextureSet, tile_ids: &[u32]) {
+    let w = bc.width;
+    let h = bc.height;
+    let wu = w as usize;
+    let cols = bc.cols;
+    for &tid in tile_ids {
+        let tx0 = (tid % cols) << DIRTY_TILE_SHIFT;
+        let ty0 = (tid / cols) << DIRTY_TILE_SHIFT;
+        let tx1 = (tx0 + 64).min(w);
+        let ty1 = (ty0 + 64).min(h);
+        let slot = bc.tiles[tid as usize].get_or_insert_with(|| Box::new([BelowTilePx::default(); 4096]));
+        for y in ty0..ty1 {
+            let src_row = y as usize * wu;
+            let tile_row = ((y - ty0) as usize) << 6;
+            for x in tx0..tx1 {
+                let si = src_row + x as usize;
+                let ti = tile_row + (x - tx0) as usize;
+                let b = src.base_color.data[si];
+                let n = src.normal.data[si];
+                let e = src.emissive.data[si];
+                slot[ti] = BelowTilePx {
+                    bc: [b[0], b[1], b[2]],
+                    mt: src.metallic.data[si][0],
+                    rg: src.roughness.data[si][0],
+                    ht: src.height.data[si][0],
+                    ao: src.ao.data[si][0],
+                    nr: [n[0], n[1], n[2]],
+                    em: [e[0], e[1], e[2]],
+                };
+            }
+        }
+    }
+}
+
+fn restore_sparse_below_rects(dst: &mut PbrTextureSet, bc: &BelowLayerCache, rects: &[[u32; 4]], ch_gate: u32) {
+    let wu = dst.base_color.width as usize;
+    let cols = bc.cols as usize;
+    let do_bc = (ch_gate & PACK_CH_BASE) != 0;
+    let do_aorm = (ch_gate & PACK_CH_AORM) != 0;
+    let do_nrm = (ch_gate & PACK_CH_NORMAL) != 0;
+    let do_em = (ch_gate & PACK_CH_EMISSIVE) != 0;
+    for &[dx0, dy0, dx1, dy1] in rects {
+        for y in (dy0 as usize)..(dy1 as usize) {
+            let ty = y >> 6;
+            let ly = (y & 63) << 6;
+            let row = y * wu;
+            let mut x = dx0 as usize;
+            let x_end = dx1 as usize;
+            while x < x_end {
+                let tx = x >> 6;
+                let seg_end = (((tx + 1) << 6)).min(x_end);
+                if let Some(tile) = bc.tiles[ty * cols + tx].as_deref() {
+                    for px in x..seg_end {
+                        let p = tile[ly + (px & 63)];
+                        let i = row + px;
+                        if do_bc { dst.base_color.data[i] = [p.bc[0], p.bc[1], p.bc[2], 1.0]; }
+                        if do_aorm {
+                            dst.metallic.data[i] = [p.mt, p.mt, p.mt, 1.0];
+                            dst.roughness.data[i] = [p.rg, p.rg, p.rg, 1.0];
+                            dst.ao.data[i] = [p.ao, p.ao, p.ao, 1.0];
+                        }
+                        if do_nrm {
+                            dst.height.data[i] = [p.ht, p.ht, p.ht, 1.0];
+                            dst.normal.data[i] = [p.nr[0], p.nr[1], p.nr[2], 1.0];
+                        }
+                        if do_em { dst.emissive.data[i] = [p.em[0], p.em[1], p.em[2], 1.0]; }
+                    }
+                }
+                x = seg_end;
+            }
+        }
+    }
+}
+
+/// Zero-alloc register fast path for 2-layer stack (`Uniform Fill` + top `Normal Paint`)!
+#[allow(clippy::too_many_arguments)]
+fn fused_uniform_fill_and_blend_normal_paint(
+    dst: &mut PbrTextureSet,
+    fill_px: BelowTilePx,
+    mesh_maps: &HashMap<MeshMapKind, Tex2D>,
+    layer_ch: &PbrTextureSet,
+    paint_alpha: &Tex2D,
+    mask: Option<&Tex2D>,
+    rects: &[[u32; 4]],
+    ch: PbrChannelMask,
+    opacity: f32,
+    hdr_mode: bool,
+    ch_gate: u32,
+) {
+    let wu = dst.base_color.width as usize;
+    let do_bc = (ch_gate & PACK_CH_BASE) != 0;
+    let do_aorm = (ch_gate & PACK_CH_AORM) != 0;
+    let do_nrm = (ch_gate & PACK_CH_NORMAL) != 0;
+    let do_em = (ch_gate & PACK_CH_EMISSIVE) != 0;
+    let ch_bc = do_bc && ch.contains(PbrChannelMask::BASE_COLOR);
+    let ch_mt = do_aorm && ch.contains(PbrChannelMask::METALLIC);
+    let ch_rg = do_aorm && ch.contains(PbrChannelMask::ROUGHNESS);
+    let ch_ao = do_aorm && ch.contains(PbrChannelMask::AO);
+    let ch_ht = do_nrm && ch.contains(PbrChannelMask::HEIGHT);
+    let ch_nr = do_nrm && ch.contains(PbrChannelMask::NORMAL);
+    let ch_em = do_em && ch.contains(PbrChannelMask::EMISSIVE);
+
+    let bc_p = dst.base_color.data.as_mut_ptr() as usize;
+    let mt_p = dst.metallic.data.as_mut_ptr() as usize;
+    let rg_p = dst.roughness.data.as_mut_ptr() as usize;
+    let ht_p = dst.height.data.as_mut_ptr() as usize;
+    let nr_p = dst.normal.data.as_mut_ptr() as usize;
+    let ao_p = dst.ao.data.as_mut_ptr() as usize;
+    let em_p = dst.emissive.data.as_mut_ptr() as usize;
+
+    let baked_ao = mesh_maps.get(&MeshMapKind::AmbientOcclusion).map(|t| t.data.as_slice());
+    let baked_tn = mesh_maps.get(&MeshMapKind::TangentNormal).map(|t| t.data.as_slice());
+    let s_bc = &layer_ch.base_color.data;
+    let s_mt = &layer_ch.metallic.data;
+    let s_rg = &layer_ch.roughness.data;
+    let s_ht = &layer_ch.height.data;
+    let s_nr = &layer_ch.normal.data;
+    let s_ao = &layer_ch.ao.data;
+    let s_em = &layer_ch.emissive.data;
+    let pa_data = &paint_alpha.data;
+    let mk_data = mask.map(|m| m.data.as_slice());
+
+    let f_bc = [fill_px.bc[0], fill_px.bc[1], fill_px.bc[2], 1.0];
+    let f_mt = [fill_px.mt, fill_px.mt, fill_px.mt, 1.0];
+    let f_rg = [fill_px.rg, fill_px.rg, fill_px.rg, 1.0];
+    let f_ht = [fill_px.ht, fill_px.ht, fill_px.ht, 1.0];
+    let f_em = [fill_px.em[0], fill_px.em[1], fill_px.em[2], 1.0];
+
+    let process_row = |y: usize, x0: usize, x1: usize| unsafe {
+        let dbc = bc_p as *mut [f32; 4];
+        let dmt = mt_p as *mut [f32; 4];
+        let drg = rg_p as *mut [f32; 4];
+        let dht = ht_p as *mut [f32; 4];
+        let dnr = nr_p as *mut [f32; 4];
+        let dao = ao_p as *mut [f32; 4];
+        let dem = em_p as *mut [f32; 4];
+        let row = y * wu;
+        for x in x0..x1 {
+            let i = row + x;
+            let ea = pa_data[i][0];
+            let mv = mk_data.map_or(1.0, |m| m[i][0]);
+            let a = (ea * mv).clamp(0.0, 1.0) * opacity;
+            if a <= 1e-6 {
+                if do_bc { *dbc.add(i) = f_bc; }
+                if do_aorm {
+                    *dmt.add(i) = f_mt;
+                    *drg.add(i) = f_rg;
+                    *dao.add(i) = baked_ao.map_or([1.0, 1.0, 1.0, 1.0], |t| t[i]);
+                }
+                if do_nrm {
+                    *dht.add(i) = f_ht;
+                    *dnr.add(i) = baked_tn.map_or([0.5, 0.5, 1.0, 1.0], |t| t[i]);
+                }
+                if do_em { *dem.add(i) = f_em; }
+                continue;
+            }
+            if do_bc {
+                *dbc.add(i) = if ch_bc {
+                    let top = s_bc[i];
+                    if hdr_mode {
+                        [f_bc[0] + (top[0] - f_bc[0]) * a, f_bc[1] + (top[1] - f_bc[1]) * a, f_bc[2] + (top[2] - f_bc[2]) * a, 1.0]
+                    } else {
+                        [
+                            (f_bc[0] + (top[0] - f_bc[0]) * a).clamp(0.0, 1.0),
+                            (f_bc[1] + (top[1] - f_bc[1]) * a).clamp(0.0, 1.0),
+                            (f_bc[2] + (top[2] - f_bc[2]) * a).clamp(0.0, 1.0),
+                            1.0,
+                        ]
+                    }
+                } else {
+                    f_bc
+                };
+            }
+            if do_aorm {
+                *dmt.add(i) = if ch_mt {
+                    let v = (fill_px.mt + (s_mt[i][0] - fill_px.mt) * a).clamp(0.0, 1.0);
+                    [v, v, v, 1.0]
+                } else {
+                    f_mt
+                };
+                *drg.add(i) = if ch_rg {
+                    let v = (fill_px.rg + (s_rg[i][0] - fill_px.rg) * a).clamp(0.0, 1.0);
+                    [v, v, v, 1.0]
+                } else {
+                    f_rg
+                };
+                let ba = baked_ao.map_or([1.0, 1.0, 1.0, 1.0], |t| t[i]);
+                *dao.add(i) = if ch_ao {
+                    blend_layer_rgba_ex(ba, s_ao[i], a, LayerBlendMode::Multiply, false)
+                } else {
+                    ba
+                };
+            }
+            if do_nrm {
+                *dht.add(i) = if ch_ht {
+                    let v = fill_px.ht + (s_ht[i][0] - fill_px.ht) * a;
+                    let vc = if hdr_mode { v } else { v.clamp(0.0, 1.0) };
+                    [vc, vc, vc, 1.0]
+                } else {
+                    f_ht
+                };
+                let bn = baked_tn.map_or([0.5, 0.5, 1.0, 1.0], |t| t[i]);
+                *dnr.add(i) = if ch_nr {
+                    blend_normal_rnm(bn, s_nr[i], a)
+                } else {
+                    bn
+                };
+            }
+            if do_em {
+                *dem.add(i) = if ch_em {
+                    let te = s_em[i];
+                    [(f_em[0] + te[0] * a).max(0.0), (f_em[1] + te[1] * a).max(0.0), (f_em[2] + te[2] * a).max(0.0), 1.0]
+                } else {
+                    f_em
+                };
+            }
+        }
+    };
+
+    let mut total_rows = 0usize;
+    let mut total_px = 0usize;
+    let mut prefix: Vec<(usize, usize, [u32; 4])> = Vec::with_capacity(rects.len());
+    for &rect in rects {
+        let r = (rect[3] - rect[1]) as usize;
+        if r > 0 {
+            total_px += r * (rect[2] - rect[0]) as usize;
+            prefix.push((total_rows, total_rows + r, rect));
+            total_rows += r;
+        }
+    }
+    if total_px >= 4_096 {
+        parallel_for(total_rows, 8, |g0, g1| {
+            for &(s, e, rect) in &prefix {
+                let lo = g0.max(s);
+                let hi = g1.min(e);
+                if lo < hi {
+                    let x0 = rect[0] as usize;
+                    let x1 = rect[2] as usize;
+                    for gi in lo..hi {
+                        process_row(rect[1] as usize + (gi - s), x0, x1);
+                    }
+                }
+            }
+        });
+    } else {
+        for &(_, _, rect) in &prefix {
+            let x0 = rect[0] as usize;
+            let x1 = rect[2] as usize;
+            for y in (rect[1] as usize)..(rect[3] as usize) {
+                process_row(y, x0, x1);
+            }
+        }
+    }
+}
+
+/// Fused single-pass `dst[i] = lerp(sparse_below[i], layer[i], alpha)` strictly on `ch_gate` channels across all `rects`!
+#[allow(clippy::too_many_arguments)]
+fn fused_sparse_below_and_blend_normal_paint(
+    dst: &mut PbrTextureSet,
+    bc: &BelowLayerCache,
+    layer_ch: &PbrTextureSet,
+    paint_alpha: &Tex2D,
+    mask: Option<&Tex2D>,
+    rects: &[[u32; 4]],
+    ch: PbrChannelMask,
+    opacity: f32,
+    hdr_mode: bool,
+    ch_gate: u32,
+) {
+    let wu = dst.base_color.width as usize;
+    let cols = bc.cols as usize;
+    let do_bc = (ch_gate & PACK_CH_BASE) != 0;
+    let do_aorm = (ch_gate & PACK_CH_AORM) != 0;
+    let do_nrm = (ch_gate & PACK_CH_NORMAL) != 0;
+    let do_em = (ch_gate & PACK_CH_EMISSIVE) != 0;
+    let ch_bc = do_bc && ch.contains(PbrChannelMask::BASE_COLOR);
+    let ch_mt = do_aorm && ch.contains(PbrChannelMask::METALLIC);
+    let ch_rg = do_aorm && ch.contains(PbrChannelMask::ROUGHNESS);
+    let ch_ao = do_aorm && ch.contains(PbrChannelMask::AO);
+    let ch_ht = do_nrm && ch.contains(PbrChannelMask::HEIGHT);
+    let ch_nr = do_nrm && ch.contains(PbrChannelMask::NORMAL);
+    let ch_em = do_em && ch.contains(PbrChannelMask::EMISSIVE);
+
+    let bc_p = dst.base_color.data.as_mut_ptr() as usize;
+    let mt_p = dst.metallic.data.as_mut_ptr() as usize;
+    let rg_p = dst.roughness.data.as_mut_ptr() as usize;
+    let ht_p = dst.height.data.as_mut_ptr() as usize;
+    let nr_p = dst.normal.data.as_mut_ptr() as usize;
+    let ao_p = dst.ao.data.as_mut_ptr() as usize;
+    let em_p = dst.emissive.data.as_mut_ptr() as usize;
+
+    let s_bc = &layer_ch.base_color.data;
+    let s_mt = &layer_ch.metallic.data;
+    let s_rg = &layer_ch.roughness.data;
+    let s_ht = &layer_ch.height.data;
+    let s_nr = &layer_ch.normal.data;
+    let s_ao = &layer_ch.ao.data;
+    let s_em = &layer_ch.emissive.data;
+    let pa_data = &paint_alpha.data;
+    let mk_data = mask.map(|m| m.data.as_slice());
+
+    let process_row = |y: usize, x0: usize, x1: usize| unsafe {
+        let dbc = bc_p as *mut [f32; 4];
+        let dmt = mt_p as *mut [f32; 4];
+        let drg = rg_p as *mut [f32; 4];
+        let dht = ht_p as *mut [f32; 4];
+        let dnr = nr_p as *mut [f32; 4];
+        let dao = ao_p as *mut [f32; 4];
+        let dem = em_p as *mut [f32; 4];
+        let row = y * wu;
+        let ty = y >> 6;
+        let ly = (y & 63) << 6;
+        let mut x = x0;
+        while x < x1 {
+            let tx = x >> 6;
+            let seg_end = ((tx + 1) << 6).min(x1);
+            let Some(tile) = bc.tiles[ty * cols + tx].as_deref() else {
+                x = seg_end;
+                continue;
+            };
+            for px in x..seg_end {
+                let p = tile[ly + (px & 63)];
+                let i = row + px;
+                let ea = pa_data[i][0];
+                let mv = mk_data.map_or(1.0, |m| m[i][0]);
+                let a = (ea * mv).clamp(0.0, 1.0) * opacity;
+                if a <= 1e-6 {
+                    if do_bc { *dbc.add(i) = [p.bc[0], p.bc[1], p.bc[2], 1.0]; }
+                    if do_aorm {
+                        *dmt.add(i) = [p.mt, p.mt, p.mt, 1.0];
+                        *drg.add(i) = [p.rg, p.rg, p.rg, 1.0];
+                        *dao.add(i) = [p.ao, p.ao, p.ao, 1.0];
+                    }
+                    if do_nrm {
+                        *dht.add(i) = [p.ht, p.ht, p.ht, 1.0];
+                        *dnr.add(i) = [p.nr[0], p.nr[1], p.nr[2], 1.0];
+                    }
+                    if do_em { *dem.add(i) = [p.em[0], p.em[1], p.em[2], 1.0]; }
+                    continue;
+                }
+                if do_bc {
+                    *dbc.add(i) = if ch_bc {
+                        let top = s_bc[i];
+                        if hdr_mode {
+                            [p.bc[0] + (top[0] - p.bc[0]) * a, p.bc[1] + (top[1] - p.bc[1]) * a, p.bc[2] + (top[2] - p.bc[2]) * a, 1.0]
+                        } else {
+                            [
+                                (p.bc[0] + (top[0] - p.bc[0]) * a).clamp(0.0, 1.0),
+                                (p.bc[1] + (top[1] - p.bc[1]) * a).clamp(0.0, 1.0),
+                                (p.bc[2] + (top[2] - p.bc[2]) * a).clamp(0.0, 1.0),
+                                1.0,
+                            ]
+                        }
+                    } else {
+                        [p.bc[0], p.bc[1], p.bc[2], 1.0]
+                    };
+                }
+                if do_aorm {
+                    *dmt.add(i) = if ch_mt {
+                        let v = (p.mt + (s_mt[i][0] - p.mt) * a).clamp(0.0, 1.0);
+                        [v, v, v, 1.0]
+                    } else {
+                        [p.mt, p.mt, p.mt, 1.0]
+                    };
+                    *drg.add(i) = if ch_rg {
+                        let v = (p.rg + (s_rg[i][0] - p.rg) * a).clamp(0.0, 1.0);
+                        [v, v, v, 1.0]
+                    } else {
+                        [p.rg, p.rg, p.rg, 1.0]
+                    };
+                    let ba = [p.ao, p.ao, p.ao, 1.0];
+                    *dao.add(i) = if ch_ao {
+                        blend_layer_rgba_ex(ba, s_ao[i], a, LayerBlendMode::Multiply, false)
+                    } else {
+                        ba
+                    };
+                }
+                if do_nrm {
+                    *dht.add(i) = if ch_ht {
+                        let v = p.ht + (s_ht[i][0] - p.ht) * a;
+                        let vc = if hdr_mode { v } else { v.clamp(0.0, 1.0) };
+                        [vc, vc, vc, 1.0]
+                    } else {
+                        [p.ht, p.ht, p.ht, 1.0]
+                    };
+                    let bn = [p.nr[0], p.nr[1], p.nr[2], 1.0];
+                    *dnr.add(i) = if ch_nr {
+                        blend_normal_rnm(bn, s_nr[i], a)
+                    } else {
+                        bn
+                    };
+                }
+                if do_em {
+                    *dem.add(i) = if ch_em {
+                        let te = s_em[i];
+                        [(p.em[0] + te[0] * a).max(0.0), (p.em[1] + te[1] * a).max(0.0), (p.em[2] + te[2] * a).max(0.0), 1.0]
+                    } else {
+                        [p.em[0], p.em[1], p.em[2], 1.0]
+                    };
+                }
+            }
+            x = seg_end;
+        }
+    };
+
+    let mut total_rows = 0usize;
+    let mut total_px = 0usize;
+    let mut prefix: Vec<(usize, usize, [u32; 4])> = Vec::with_capacity(rects.len());
+    for &rect in rects {
+        let r = (rect[3] - rect[1]) as usize;
+        if r > 0 {
+            total_px += r * (rect[2] - rect[0]) as usize;
+            prefix.push((total_rows, total_rows + r, rect));
+            total_rows += r;
+        }
+    }
+    if total_px >= 4_096 {
+        parallel_for(total_rows, 8, |g0, g1| {
+            for &(s, e, rect) in &prefix {
+                let lo = g0.max(s);
+                let hi = g1.min(e);
+                if lo < hi {
+                    let x0 = rect[0] as usize;
+                    let x1 = rect[2] as usize;
+                    for gi in lo..hi {
+                        process_row(rect[1] as usize + (gi - s), x0, x1);
+                    }
+                }
+            }
+        });
+    } else {
+        for &(_, _, rect) in &prefix {
+            let x0 = rect[0] as usize;
+            let x1 = rect[2] as usize;
+            for y in (rect[1] as usize)..(rect[3] as usize) {
+                process_row(y, x0, x1);
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn composite_layer_into(
     layer: &mut MaterialLayer,
@@ -5987,6 +6944,7 @@ fn composite_layer_into(
     anchors: &mut HashMap<String, AnchorSnapshot>,
     hdr_mode: bool,
     custom_specs: &BTreeMap<String, CustomChannelSpec>,
+    ch_gate: u32,
 ) {
     if !layer.visible || layer.opacity <= 1e-6 {
         return;
@@ -6010,6 +6968,11 @@ fn composite_layer_into(
         layer.cached_mask = None;
     }
     let ch = layer.channels;
+    let do_bc = (ch_gate & PACK_CH_BASE) != 0 && ch.contains(PbrChannelMask::BASE_COLOR);
+    let do_mt = (ch_gate & PACK_CH_AORM) != 0 && ch.contains(PbrChannelMask::METALLIC);
+    let do_rg = (ch_gate & PACK_CH_AORM) != 0 && ch.contains(PbrChannelMask::ROUGHNESS);
+    let do_ht = (ch_gate & PACK_CH_NORMAL) != 0 && ch.contains(PbrChannelMask::HEIGHT);
+    let do_em = (ch_gate & PACK_CH_EMISSIVE) != 0 && ch.contains(PbrChannelMask::EMISSIVE);
     let op = layer.opacity;
     let mode = layer.blend_mode;
     let ov = layer.channel_overrides.clone();
@@ -6061,19 +7024,19 @@ fn composite_layer_into(
                             let i = row + x;
                             let mv = mk.map_or(1.0, |m| m.data[i][0]);
                             if mv <= 1e-6 { continue; }
-                            if ch.contains(PbrChannelMask::BASE_COLOR) {
+                            if do_bc {
                                 *dbc.add(i) = blend_layer_rgba_ex(*dbc.add(i), u_bc, bc_o * mv, bc_m, hdr_mode);
                             }
-                            if ch.contains(PbrChannelMask::METALLIC) {
+                            if do_mt {
                                 *dmt.add(i) = blend_layer_rgba_ex(*dmt.add(i), u_mt, mt_o * mv, mt_m, false);
                             }
-                            if ch.contains(PbrChannelMask::ROUGHNESS) {
+                            if do_rg {
                                 *drg.add(i) = blend_layer_rgba_ex(*drg.add(i), u_rg, rg_o * mv, rg_m, false);
                             }
-                            if ch.contains(PbrChannelMask::HEIGHT) {
+                            if do_ht {
                                 *dht.add(i) = blend_layer_rgba_ex(*dht.add(i), u_ht, ht_o * mv, ht_m, hdr_mode);
                             }
-                            if ch.contains(PbrChannelMask::EMISSIVE) {
+                            if do_em {
                                 *dem.add(i) = blend_layer_rgba_ex(*dem.add(i), u_em, em_o * mv, em_m, true);
                             }
                         }
@@ -6246,19 +7209,19 @@ fn composite_layer_into(
                             let i = row + x;
                             let mv = mk.map_or(1.0, |m| m.data[i][0]);
                             if mv <= 1e-6 { continue; }
-                            if ch.contains(PbrChannelMask::BASE_COLOR) {
+                            if do_bc {
                                 *dbc.add(i) = blend_layer_rgba_ex(*dbc.add(i), lbc.data[i], bc_o * mv, bc_m, hdr_mode);
                             }
-                            if ch.contains(PbrChannelMask::METALLIC) {
+                            if do_mt {
                                 *dmt.add(i) = blend_layer_rgba_ex(*dmt.add(i), lmt.data[i], mt_o * mv, mt_m, false);
                             }
-                            if ch.contains(PbrChannelMask::ROUGHNESS) {
+                            if do_rg {
                                 *drg.add(i) = blend_layer_rgba_ex(*drg.add(i), lrg.data[i], rg_o * mv, rg_m, false);
                             }
-                            if ch.contains(PbrChannelMask::HEIGHT) {
+                            if do_ht {
                                 *dht.add(i) = blend_layer_rgba_ex(*dht.add(i), lht.data[i], ht_o * mv, ht_m, hdr_mode);
                             }
-                            if ch.contains(PbrChannelMask::EMISSIVE) {
+                            if do_em {
                                 *dem.add(i) = blend_layer_rgba_ex(*dem.add(i), lem.data[i], em_o * mv, em_m, true);
                             }
                         }
@@ -6302,7 +7265,7 @@ fn composite_layer_into(
                     },
                 );
             }
-            blend_pbr_into(dst, channels, Some(paint_alpha), mask_ref, rect, ch, op, mode, &ov, hdr_mode, custom_specs);
+            blend_pbr_into(dst, channels, Some(paint_alpha), mask_ref, rect, ch, op, mode, &ov, hdr_mode, custom_specs, ch_gate);
         }
         MaterialLayerKind::ProceduralGraph { graph } => {
             if layer.cache_dirty || layer.cached_pbr.is_none() {
@@ -6339,7 +7302,7 @@ fn composite_layer_into(
                     },
                 );
             }
-            blend_pbr_into(dst, pbr, None, mask_ref, rect, ch, op, mode, &ov, hdr_mode, custom_specs);
+            blend_pbr_into(dst, pbr, None, mask_ref, rect, ch, op, mode, &ov, hdr_mode, custom_specs, ch_gate);
         }
         MaterialLayerKind::Adjustment { filter } => {
             layer.cache_dirty = false;
@@ -6360,14 +7323,14 @@ fn composite_layer_into(
             layer.cache_dirty = false;
             if *pass_through {
                 for child in children.iter_mut() {
-                    composite_layer_into(child, dst, rect, udim_cols, udim_rows, mesh_maps, anchors, hdr_mode, custom_specs);
+                    composite_layer_into(child, dst, rect, udim_cols, udim_rows, mesh_maps, anchors, hdr_mode, custom_specs, ch_gate);
                 }
             } else {
                 let mut isolated = dst.clone();
                 for child in children.iter_mut() {
-                    composite_layer_into(child, &mut isolated, rect, udim_cols, udim_rows, mesh_maps, anchors, hdr_mode, custom_specs);
+                    composite_layer_into(child, &mut isolated, rect, udim_cols, udim_rows, mesh_maps, anchors, hdr_mode, custom_specs, ch_gate);
                 }
-                blend_pbr_into(dst, &isolated, None, mask_ref, rect, ch, op, mode, &ov, hdr_mode, custom_specs);
+                blend_pbr_into(dst, &isolated, None, mask_ref, rect, ch, op, mode, &ov, hdr_mode, custom_specs, ch_gate);
             }
         }
     }
@@ -6386,6 +7349,7 @@ fn blend_pbr_into(
     ov: &ChannelBlendOverrides,
     hdr_mode: bool,
     custom_specs: &BTreeMap<String, CustomChannelSpec>,
+    ch_gate: u32,
 ) {
     let [x0, y0, x1, y1] = rect;
     let wu = dst.base_color.width as usize;
@@ -6407,6 +7371,14 @@ fn blend_pbr_into(
     let (ao_m, ao_o) = ov.ao.unwrap_or((LayerBlendMode::Multiply, opacity));
     let (em_m, em_o) = ov.emissive.unwrap_or((LayerBlendMode::Add, opacity));
 
+    let do_bc = (ch_gate & PACK_CH_BASE) != 0 && ch.contains(PbrChannelMask::BASE_COLOR);
+    let do_mt = (ch_gate & PACK_CH_AORM) != 0 && ch.contains(PbrChannelMask::METALLIC);
+    let do_rg = (ch_gate & PACK_CH_AORM) != 0 && ch.contains(PbrChannelMask::ROUGHNESS);
+    let do_ht = (ch_gate & PACK_CH_NORMAL) != 0 && ch.contains(PbrChannelMask::HEIGHT);
+    let do_nr = (ch_gate & PACK_CH_NORMAL) != 0 && ch.contains(PbrChannelMask::NORMAL);
+    let do_ao = (ch_gate & PACK_CH_AORM) != 0 && ch.contains(PbrChannelMask::AO);
+    let do_em = (ch_gate & PACK_CH_EMISSIVE) != 0 && ch.contains(PbrChannelMask::EMISSIVE);
+
     let run_blend = |r0: usize, r1: usize| unsafe {
         let dbc = bc_p as *mut [f32; 4];
         let dmt = mt_p as *mut [f32; 4];
@@ -6423,25 +7395,25 @@ fn blend_pbr_into(
                 let mv = mask.map_or(1.0, |m| m.data[i][0]);
                 let base_a = (mv * ea).clamp(0.0, 1.0);
                 if base_a <= 1e-6 { continue; }
-                if ch.contains(PbrChannelMask::BASE_COLOR) {
+                if do_bc {
                     *dbc.add(i) = blend_layer_rgba_ex(*dbc.add(i), src.base_color.data[i], bc_o * base_a, bc_m, hdr_mode);
                 }
-                if ch.contains(PbrChannelMask::METALLIC) {
+                if do_mt {
                     *dmt.add(i) = blend_layer_rgba_ex(*dmt.add(i), src.metallic.data[i], mt_o * base_a, mt_m, false);
                 }
-                if ch.contains(PbrChannelMask::ROUGHNESS) {
+                if do_rg {
                     *drg.add(i) = blend_layer_rgba_ex(*drg.add(i), src.roughness.data[i], rg_o * base_a, rg_m, false);
                 }
-                if ch.contains(PbrChannelMask::HEIGHT) {
+                if do_ht {
                     *dht.add(i) = blend_layer_rgba_ex(*dht.add(i), src.height.data[i], ht_o * base_a, ht_m, hdr_mode);
                 }
-                if ch.contains(PbrChannelMask::NORMAL) {
+                if do_nr {
                     *dnr.add(i) = blend_normal_rnm(*dnr.add(i), src.normal.data[i], nr_o * base_a);
                 }
-                if ch.contains(PbrChannelMask::AO) {
+                if do_ao {
                     *dao.add(i) = blend_layer_rgba_ex(*dao.add(i), src.ao.data[i], ao_o * base_a, ao_m, false);
                 }
-                if ch.contains(PbrChannelMask::EMISSIVE) {
+                if do_em {
                     *dem.add(i) = blend_layer_rgba_ex(*dem.add(i), src.emissive.data[i], em_o * base_a, em_m, true);
                 }
             }

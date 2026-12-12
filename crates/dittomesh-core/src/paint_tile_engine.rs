@@ -274,6 +274,74 @@ impl DirtyTileGrid {
     }
 }
 
+pub type UndoPixelEntry = (usize, ([f32; 4], [f32; 4], [f32; 4], [f32; 4], [f32; 4], [f32; 4]));
+
+/// Cache-line-friendly packed pixel for a sparse 64×64 below-stack tile (52 bytes/px, 1 L1 line!).
+#[derive(Debug, Clone, Copy)]
+#[repr(C)]
+pub struct BelowTilePx {
+    pub bc: [f32; 3],
+    pub mt: f32,
+    pub rg: f32,
+    pub ht: f32,
+    pub ao: f32,
+    pub nr: [f32; 3],
+    pub em: [f32; 3],
+}
+
+impl Default for BelowTilePx {
+    fn default() -> Self {
+        Self {
+            bc: [0.5, 0.5, 0.5],
+            mt: 0.0,
+            rg: 0.5,
+            ht: 0.5,
+            ao: 1.0,
+            nr: [0.5, 0.5, 1.0],
+            em: [0.0, 0.0, 0.0],
+        }
+    }
+}
+
+/// Sparse per-tile cache of the flattened layer stack strictly BELOW `active_layer_id`.
+/// Allocates ONLY touched 64×64 tiles (~212 KB/tile vs 448 MB full 2K PbrTextureSet!),
+/// reducing multi-layer compositing from `O(L × touched_px)` to `O(1 × touched_px)`!
+#[derive(Debug, Clone)]
+pub struct BelowLayerCache {
+    pub width: u32,
+    pub height: u32,
+    pub cols: u32,
+    pub rows: u32,
+    pub active_layer_id: u32,
+    pub active_layer_idx: usize,
+    pub valid_tiles: DirtyTileGrid,
+    pub tiles: Vec<Option<Box<[BelowTilePx; 4096]>>>,
+}
+
+impl BelowLayerCache {
+    pub fn new(width: u32, height: u32, active_layer_id: u32, active_layer_idx: usize) -> Self {
+        let valid_tiles = DirtyTileGrid::new(width, height);
+        let cols = valid_tiles.cols;
+        let rows = valid_tiles.rows;
+        let total = (cols as usize) * (rows as usize);
+        Self {
+            width,
+            height,
+            cols,
+            rows,
+            active_layer_id,
+            active_layer_idx,
+            valid_tiles,
+            tiles: vec![None; total],
+        }
+    }
+
+    #[inline]
+    pub fn invalidate(&mut self) {
+        self.valid_tiles.clear();
+    }
+}
+
 /// Reusable zero-allocation scratch buffers for multi-threaded tile-binned 3D ribbon painting.
 #[derive(Debug, Default, Clone)]
 pub struct RibbonScratch {
@@ -282,6 +350,8 @@ pub struct RibbonScratch {
     pub query_buf: Vec<u32>,
     pub tile_bins: Vec<(u32, u32)>,
     pub active_tiles: Vec<(u32, usize, usize)>,
+    pub tile_hits: Vec<u32>,
+    pub tile_undos: Vec<Vec<UndoPixelEntry>>,
 }
 
 /// Bins all mesh triangles overlapping a ribbon of 3D brush spheres (`centers`, `radius`)
@@ -558,5 +628,79 @@ mod tests {
             }
         }
         assert!(max_diff < 1e-3, "Tiled ribbon must match sequential dabs identically (max_diff={max_diff})");
+    }
+
+    #[test]
+    fn below_cache_keeps_layer_passes_constant_and_matches_full_eval() {
+        let mut mesh = make_uv_sphere(1.0, 32, 20);
+        mesh.ensure_ray_bvh();
+        let brush = MultiChannelBrush {
+            channels: PbrChannelMask(
+                PbrChannelMask::BASE_COLOR.0
+                    | PbrChannelMask::METALLIC.0
+                    | PbrChannelMask::ROUGHNESS.0
+                    | PbrChannelMask::HEIGHT.0,
+            ),
+            base_color: [0.85, 0.20, 0.45, 1.0],
+            metallic: 0.35,
+            roughness: 0.25,
+            height: 0.72,
+            radius: 0.22,
+            strength: 0.80,
+            falloff: FalloffCurve::Smooth,
+            ..Default::default()
+        };
+        let pts = [[0.0f32, 0.0, 1.0], [0.06, 0.02, 0.998], [0.12, 0.04, 0.992]];
+
+        let run_case = |extra_layers: usize| -> (u32, f32) {
+            let mut stack = MaterialLayerStack::new(256, 256);
+            stack.add_fill_layer("Base", [0.75, 0.75, 0.78, 1.0], 0.0, 0.5, 0.5);
+            for li in 0..extra_layers {
+                let lid = stack.add_paint_layer(&format!("Mid{li}"));
+                let mb = MultiChannelBrush {
+                    channels: PbrChannelMask(PbrChannelMask::BASE_COLOR.0 | PbrChannelMask::ROUGHNESS.0),
+                    base_color: [0.2 + 0.03 * li as f32, 0.4, 0.7, 1.0],
+                    roughness: 0.6,
+                    radius: 0.35,
+                    strength: 0.4,
+                    ..Default::default()
+                };
+                stack.paint_3d_material_dab(&mesh, lid, [0.05, 0.0, 0.998], mb, None, 1.0, [0.0; 3], 1, 1, false);
+            }
+            let top = stack.add_paint_layer("Top");
+            stack.evaluate_dirty();
+
+            // First stroke populates sparse below-tiles; second stroke hits them O(1).
+            stack.paint_3d_material_ribbon(&mesh, top, &pts, brush, None, 1.0, [0.0; 3], 1, 1, false);
+            stack.evaluate_dirty();
+            stack.paint_3d_material_ribbon(&mesh, top, &pts, brush, None, 1.0, [0.0; 3], 1, 1, false);
+            stack.evaluate_dirty();
+            let passes = stack.last_eval_layer_pass_count();
+
+            let mut reference = stack.clone();
+            reference.evaluate_full();
+            let mut max_diff = 0.0f32;
+            for (a, b) in stack.composite.base_color.data.iter().zip(reference.composite.base_color.data.iter()) {
+                for k in 0..3 {
+                    max_diff = max_diff.max((a[k] - b[k]).abs());
+                }
+            }
+            for (a, b) in stack.composite.normal.data.iter().zip(reference.composite.normal.data.iter()) {
+                for k in 0..3 {
+                    max_diff = max_diff.max((a[k] - b[k]).abs());
+                }
+            }
+            for (a, b) in stack.composite.roughness.data.iter().zip(reference.composite.roughness.data.iter()) {
+                max_diff = max_diff.max((a[0] - b[0]).abs());
+            }
+            (passes, max_diff)
+        };
+
+        let (passes_2, diff_2) = run_case(0);
+        let (passes_16, diff_16) = run_case(14);
+        assert_eq!(passes_2, 1, "2-layer stack should composite in 1 fused pass");
+        assert_eq!(passes_16, 1, "16-layer stack should still composite in 1 fused pass via sparse below-cache");
+        assert!(diff_2 < 1e-4, "2-layer fused eval must match evaluate_full (max_diff={diff_2})");
+        assert!(diff_16 < 1e-4, "16-layer sparse below-cache eval must match evaluate_full (max_diff={diff_16})");
     }
 }

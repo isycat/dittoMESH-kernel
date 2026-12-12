@@ -2358,35 +2358,143 @@ pub fn eval_height_to_normal_rect(src: &Tex2D, dst: &mut Tex2D, rect: [u32; 4], 
     let [x0, y0, x1, y1] = rect;
     if x0 >= x1 || y0 >= y1 { return; }
     let w = src.width as usize;
+    let h = src.height as usize;
     let rows = (y1 - y0) as usize;
+    let dirty_px = rows * (x1 - x0) as usize;
     let dst_p = dst.data.as_mut_ptr() as usize;
+    let src_data = &src.data;
     let st = strength * 0.25;
-    parallel_for(rows, 8, |r0, r1| unsafe {
+    let run_rows = |r0: usize, r1: usize| unsafe {
         let dptr = dst_p as *mut [f32; 4];
         for ry in r0..r1 {
             let y = y0 as usize + ry;
-            let iy = y as i32;
+            let ym1 = if y == 0 { h - 1 } else { y - 1 };
+            let yp1 = if y + 1 >= h { 0 } else { y + 1 };
+            let row_m = ym1 * w;
             let row = y * w;
+            let row_p = yp1 * w;
             for x in (x0 as usize)..(x1 as usize) {
-                let ix = x as i32;
-                let tl = src.get_wrap(ix - 1, iy - 1)[0];
-                let t = src.get_wrap(ix, iy - 1)[0];
-                let tr = src.get_wrap(ix + 1, iy - 1)[0];
-                let l = src.get_wrap(ix - 1, iy)[0];
-                let r = src.get_wrap(ix + 1, iy)[0];
-                let bl = src.get_wrap(ix - 1, iy + 1)[0];
-                let b = src.get_wrap(ix, iy + 1)[0];
-                let br = src.get_wrap(ix + 1, iy + 1)[0];
+                let xm1 = if x == 0 { w - 1 } else { x - 1 };
+                let xp1 = if x + 1 >= w { 0 } else { x + 1 };
+                let tl = src_data[row_m + xm1][0];
+                let t = src_data[row_m + x][0];
+                let tr = src_data[row_m + xp1][0];
+                let l = src_data[row + xm1][0];
+                let r = src_data[row + xp1][0];
+                let bl = src_data[row_p + xm1][0];
+                let b = src_data[row_p + x][0];
+                let br = src_data[row_p + xp1][0];
                 let dx = (3.0 * tr + 10.0 * r + 3.0 * br) - (3.0 * tl + 10.0 * l + 3.0 * bl);
                 let dy = (3.0 * bl + 10.0 * b + 3.0 * br) - (3.0 * tl + 10.0 * t + 3.0 * tr);
                 let nx = -dx * st;
                 let ny = -dy * st;
-                let nz = 1.0f32;
-                let len = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-6);
-                *dptr.add(row + x) = [nx / len * 0.5 + 0.5, ny / len * 0.5 + 0.5, nz / len * 0.5 + 0.5, 1.0];
+                let inv_len = 1.0 / (nx * nx + ny * ny + 1.0).sqrt().max(1e-6);
+                *dptr.add(row + x) = [nx * inv_len * 0.5 + 0.5, ny * inv_len * 0.5 + 0.5, inv_len * 0.5 + 0.5, 1.0];
             }
         }
-    });
+    };
+    if dirty_px >= 4_096 {
+        parallel_for(rows, 8, run_rows);
+    } else {
+        run_rows(0, rows);
+    }
+}
+
+/// Fused zero-division Scharr 3x3 Height-to-Normal + RNM blend directly into `dst_normal` over `rects`
+/// in ONE pass (skips flat-height texels with zero `sqrt`/write and avoids `scratch_height_nrm` DRAM traffic!).
+pub fn eval_height_to_normal_and_blend_rnm_rects(src: &Tex2D, dst_normal: &mut Tex2D, rects: &[[u32; 4]], strength: f32) {
+    let w = src.width as usize;
+    let h = src.height as usize;
+    if w == 0 || h == 0 || rects.is_empty() {
+        return;
+    }
+    let src_data = &src.data;
+    let dst_p = dst_normal.data.as_mut_ptr() as usize;
+    let st = strength * 0.25;
+    let total_rows: usize = rects.iter().map(|r| (r[3] - r[1]) as usize).sum();
+    let total_px: usize = rects.iter().map(|r| ((r[2] - r[0]) as usize) * ((r[3] - r[1]) as usize)).sum();
+    if total_px == 0 {
+        return;
+    }
+
+    let process_row = |y: usize, x0: usize, x1: usize, dptr: *mut [f32; 4]| unsafe {
+        let ym1 = if y == 0 { h - 1 } else { y - 1 };
+        let yp1 = if y + 1 >= h { 0 } else { y + 1 };
+        let row_m = ym1 * w;
+        let row = y * w;
+        let row_p = yp1 * w;
+        for x in x0..x1 {
+            let xm1 = if x == 0 { w - 1 } else { x - 1 };
+            let xp1 = if x + 1 >= w { 0 } else { x + 1 };
+            let tl = src_data[row_m + xm1][0];
+            let tr = src_data[row_m + xp1][0];
+            let l = src_data[row + xm1][0];
+            let r = src_data[row + xp1][0];
+            let bl = src_data[row_p + xm1][0];
+            let br = src_data[row_p + xp1][0];
+            let dx = (3.0 * tr + 10.0 * r + 3.0 * br) - (3.0 * tl + 10.0 * l + 3.0 * bl);
+            let t = src_data[row_m + x][0];
+            let b = src_data[row_p + x][0];
+            let dy = (3.0 * bl + 10.0 * b + 3.0 * br) - (3.0 * tl + 10.0 * t + 3.0 * tr);
+            if dx.abs() <= 1e-7 && dy.abs() <= 1e-7 {
+                continue;
+            }
+            let nx = -dx * st;
+            let ny = -dy * st;
+            let inv_len = 1.0 / (nx * nx + ny * ny + 1.0).sqrt().max(1e-6);
+            let ux = -nx * inv_len;
+            let uy = -ny * inv_len;
+            let uz = inv_len;
+            let base = *dptr.add(row + x);
+            let tx = base[0] * 2.0 - 1.0;
+            let ty = base[1] * 2.0 - 1.0;
+            let tz = (base[2] * 2.0 - 1.0) + 1.0;
+            let inv_tz = 1.0 / tz.max(1e-5);
+            let dot = tx * ux + ty * uy + tz * uz;
+            let scale = dot * inv_tz;
+            let rx = tx * scale - ux;
+            let ry = ty * scale - uy;
+            let rz = (tz * scale - uz).max(0.05);
+            let inv_rl = 0.5 / (rx * rx + ry * ry + rz * rz).sqrt().max(1e-6);
+            *dptr.add(row + x) = [rx * inv_rl + 0.5, ry * inv_rl + 0.5, rz * inv_rl + 0.5, base[3]];
+        }
+    };
+
+    if total_px >= 4_096 {
+        let mut prefix: Vec<(usize, usize, [u32; 4])> = Vec::with_capacity(rects.len());
+        let mut acc = 0usize;
+        for &rect in rects {
+            let r = (rect[3] - rect[1]) as usize;
+            if r > 0 {
+                prefix.push((acc, acc + r, rect));
+                acc += r;
+            }
+        }
+        parallel_for(total_rows, 8, |g0, g1| {
+            let dptr = dst_p as *mut [f32; 4];
+            for &(s, e, rect) in &prefix {
+                let lo = g0.max(s);
+                let hi = g1.min(e);
+                if lo < hi {
+                    let x0 = rect[0] as usize;
+                    let x1 = rect[2] as usize;
+                    for gi in lo..hi {
+                        let y = rect[1] as usize + (gi - s);
+                        process_row(y, x0, x1, dptr);
+                    }
+                }
+            }
+        });
+    } else {
+        let dptr = dst_p as *mut [f32; 4];
+        for &rect in rects {
+            let x0 = rect[0] as usize;
+            let x1 = rect[2] as usize;
+            for y in (rect[1] as usize)..(rect[3] as usize) {
+                process_row(y, x0, x1, dptr);
+            }
+        }
+    }
 }
 
 // ============================================================================
