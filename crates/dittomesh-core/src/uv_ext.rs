@@ -1192,6 +1192,75 @@ pub fn uv_average_islands_scale(
     islands.len()
 }
 
+/// Extracts UV islands by UV-coordinate continuity in `corner_uvs` so `Smart Project`, `Box/Cyl/Sph`,
+/// and imported GLB/FBX/OBJ meshes without explicit `edge_seam` flags still pack cleanly across UDIM tiles!
+fn extract_uv_islands_from_corners(geom: &GeometryStore, corner_uvs: &[[f32; 2]]) -> Vec<UvIsland> {
+    let tc = geom.tri_count();
+    if tc == 0 || corner_uvs.len() != tc * 3 {
+        return Vec::new();
+    }
+    let mut edge_to_tris: HashMap<(u32, u32), Vec<(u32, [f32; 2], [f32; 2])>> = HashMap::with_capacity(tc * 2);
+    for t in 0..tc {
+        let tb = t * 3;
+        let v = [geom.tri_indices[tb], geom.tri_indices[tb + 1], geom.tri_indices[tb + 2]];
+        let u = [corner_uvs[tb], corner_uvs[tb + 1], corner_uvs[tb + 2]];
+        for e in 0..3 {
+            let e1 = (e + 1) % 3;
+            let (a, b, ua, ub) = if v[e] < v[e1] { (v[e], v[e1], u[e], u[e1]) } else { (v[e1], v[e], u[e1], u[e]) };
+            edge_to_tris.entry((a, b)).or_default().push((t as u32, ua, ub));
+        }
+    }
+    let mut adj: Vec<Vec<u32>> = vec![Vec::new(); tc];
+    for list in edge_to_tris.values() {
+        for i in 0..list.len() {
+            for j in (i + 1)..list.len() {
+                let (t0, u0a, u0b) = list[i];
+                let (t1, u1a, u1b) = list[j];
+                let diff = (u0a[0] - u1a[0]).abs() + (u0a[1] - u1a[1]).abs() + (u0b[0] - u1b[0]).abs() + (u0b[1] - u1b[1]).abs();
+                if diff < 2e-3 {
+                    adj[t0 as usize].push(t1);
+                    adj[t1 as usize].push(t0);
+                }
+            }
+        }
+    }
+    let mut visited = vec![false; tc];
+    let mut islands = Vec::new();
+    for start in 0..tc {
+        if visited[start] { continue; }
+        let mut tris = Vec::new();
+        let mut vert_set = HashSet::new();
+        let mut area_3d = 0.0f32;
+        let mut q = VecDeque::new();
+        visited[start] = true;
+        q.push_back(start as u32);
+        while let Some(ti) = q.pop_front() {
+            tris.push(ti);
+            let tb = ti as usize * 3;
+            let (a, b, c) = (geom.tri_indices[tb] as usize, geom.tri_indices[tb + 1] as usize, geom.tri_indices[tb + 2] as usize);
+            vert_set.insert(a as u32);
+            vert_set.insert(b as u32);
+            vert_set.insert(c as u32);
+            let e1 = [geom.px[b] - geom.px[a], geom.py[b] - geom.py[a], geom.pz[b] - geom.pz[a]];
+            let e2 = [geom.px[c] - geom.px[a], geom.py[c] - geom.py[a], geom.pz[c] - geom.pz[a]];
+            let cx = e1[1] * e2[2] - e1[2] * e2[1];
+            let cy = e1[2] * e2[0] - e1[0] * e2[2];
+            let cz = e1[0] * e2[1] - e1[1] * e2[0];
+            area_3d += 0.5 * (cx * cx + cy * cy + cz * cz).sqrt();
+            for &nt in &adj[ti as usize] {
+                if !visited[nt as usize] {
+                    visited[nt as usize] = true;
+                    q.push_back(nt);
+                }
+            }
+        }
+        let mut verts: Vec<u32> = vert_set.into_iter().collect();
+        verts.sort_unstable();
+        islands.push(UvIsland { id: islands.len() as u32, tris, verts, area_3d });
+    }
+    islands
+}
+
 /// **UDIM Multi-Tile Packing**: distributes UV islands across `tile_count` UDIM tiles (`1001 .. 1001 + tile_count - 1`)
 /// with uniform texel density and margin!
 pub fn uv_pack_udim(
@@ -1203,11 +1272,13 @@ pub fn uv_pack_udim(
     margin: f32,
 ) -> usize {
     let tiles = tile_count.max(1) as usize;
-    let islands = uv::extract_uv_islands(geom, topo, attrs);
+    let mut corner_uvs = ensure_corner_uvs(geom, attrs);
+    let seam_islands = uv::extract_uv_islands(geom, topo, attrs);
+    let uv_islands = extract_uv_islands_from_corners(geom, &corner_uvs);
+    let islands = if uv_islands.len() > seam_islands.len() { uv_islands } else { seam_islands };
     if islands.is_empty() {
         return 0;
     }
-    let mut corner_uvs = ensure_corner_uvs(geom, attrs);
 
     // Sort islands by descending 3D area and balance across `tiles` bins (longest-processing-time bin packing).
     let mut order: Vec<usize> = (0..islands.len()).collect();

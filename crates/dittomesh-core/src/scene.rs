@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::attr::AttributeStore;
+use crate::attr::{AttrColumn, AttrDomain, AttributeStore, semantic};
 use crate::boolean::{self, BooleanOp};
 use crate::cad_bridge::{self, CadFaceRef};
 use crate::decimate;
@@ -2590,6 +2590,118 @@ impl Mesh {
 
     pub fn face_set_extract(&self, face_set_id: i32) -> Option<Mesh> {
         crate::menu_ops::face_set_extract(self, face_set_id)
+    }
+
+    /// Assigns selected Edit Mode faces (or faces whose vertices are selected) to `group_id`.
+    /// When `group_id <= 0`, allocates `max_existing_group_id + 1`. Returns `(assigned_group_id, face_count)`.
+    pub fn assign_face_group_from_selection(&mut self, group_id: i32) -> (i32, u32) {
+        self.ensure_topology();
+        let fc = self.topo.as_ref().map_or(0, |t| t.face_alive.len()).max(self.geom.tri_count());
+        if fc == 0 {
+            return (0, 0);
+        }
+        let existing_max = self
+            .attrs
+            .get_i32(AttrDomain::Face, semantic::FACE_SET)
+            .map(|s| s.iter().copied().max().unwrap_or(0))
+            .unwrap_or(0);
+        let target_id = if group_id > 0 { group_id } else { existing_max.max(0) + 1 };
+        let mut fsets = self
+            .attrs
+            .get_i32(AttrDomain::Face, semantic::FACE_SET)
+            .map(|s| s.to_vec())
+            .unwrap_or_else(|| vec![0i32; fc]);
+        if fsets.len() < fc {
+            fsets.resize(fc, 0);
+        }
+        let mut assigned = 0u32;
+        if self.attrs.face_select.count_ones() > 0 {
+            for f in self.attrs.face_select.iter_ones() {
+                let fu = f as usize;
+                if fu < fsets.len() {
+                    fsets[fu] = target_id;
+                    assigned += 1;
+                }
+            }
+        } else if self.attrs.vert_select.count_ones() > 0 {
+            if let Some(hm) = self.topo.as_ref() {
+                let mut ring = Vec::with_capacity(8);
+                for f in hm.face_alive.iter_ones() {
+                    hm.face_vertices(f, &mut ring);
+                    if !ring.is_empty() && ring.iter().all(|&v| self.attrs.vert_select.get(v as usize)) {
+                        let fu = f as usize;
+                        if fu < fsets.len() {
+                            fsets[fu] = target_id;
+                            assigned += 1;
+                        }
+                    }
+                }
+            }
+        }
+        if assigned > 0 {
+            self.attrs.columns.insert(
+                (AttrDomain::Face, semantic::FACE_SET.to_string()),
+                AttrColumn::I32(fsets),
+            );
+            self.dirty.attribute_generation = self.dirty.attribute_generation.wrapping_add(1);
+        }
+        (target_id, assigned)
+    }
+
+    /// Returns sorted `(group_id, face_count)` across all live faces on this mesh.
+    pub fn list_face_groups(&self) -> Vec<(i32, u32)> {
+        let mut counts: std::collections::BTreeMap<i32, u32> = std::collections::BTreeMap::new();
+        let fsets = self.attrs.get_i32(AttrDomain::Face, semantic::FACE_SET);
+        if let Some(hm) = self.topo.as_ref() {
+            for f in hm.face_alive.iter_ones() {
+                let gid = fsets.and_then(|s| s.get(f as usize).copied()).unwrap_or(0);
+                *counts.entry(gid).or_insert(0) += 1;
+            }
+        } else {
+            let tc = self.geom.tri_count();
+            for t in 0..tc {
+                let fid = self.geom.tri_to_face.get(t).copied().unwrap_or(t as u32) as usize;
+                let gid = fsets.and_then(|s| s.get(fid).copied()).unwrap_or(0);
+                *counts.entry(gid).or_insert(0) += 1;
+            }
+        }
+        counts.into_iter().collect()
+    }
+
+    /// Selects all live faces belonging to `group_id` in Edit Mode.
+    pub fn select_face_group(&mut self, group_id: i32, additive: bool) -> u32 {
+        self.ensure_topology();
+        let Some(hm) = self.topo.as_ref() else { return 0; };
+        let fc = hm.face_alive.len();
+        self.attrs.face_select.resize(fc, false);
+        if !additive {
+            self.attrs.face_select.clear_all();
+        }
+        let fsets = self.attrs.get_i32(AttrDomain::Face, semantic::FACE_SET).map(|s| s.to_vec());
+        let mut selected = 0u32;
+        for f in hm.face_alive.iter_ones() {
+            let gid = fsets.as_ref().and_then(|s| s.get(f as usize).copied()).unwrap_or(0);
+            if gid == group_id {
+                self.attrs.face_select.set(f as usize, true);
+                selected += 1;
+            }
+        }
+        self.dirty.attribute_generation = self.dirty.attribute_generation.wrapping_add(1);
+        selected
+    }
+
+    /// Returns the Face Group ID (`FACE_SET`) of `tri_index`.
+    pub fn face_group_at_tri(&self, tri_index: usize) -> i32 {
+        let fid = self.geom.tri_to_face.get(tri_index).copied().unwrap_or(tri_index as u32) as usize;
+        self.attrs
+            .get_i32(AttrDomain::Face, semantic::FACE_SET)
+            .and_then(|s| s.get(fid).copied())
+            .unwrap_or(0)
+    }
+
+    /// Detects the active `(udim_cols, udim_rows)` UDIM tile grid from this mesh's UV0 coordinates.
+    pub fn detect_udim_grid(&self) -> (u32, u32) {
+        crate::material_layers::detect_mesh_udim_grid(self)
     }
 
     pub fn uv_rip_corners(&mut self, selected_corners: &[u32], delta_uv: [f32; 2]) -> usize {

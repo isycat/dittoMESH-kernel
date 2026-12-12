@@ -2669,7 +2669,16 @@ pub unsafe extern "C" fn dm_mat_stack_bake_mesh_maps(
     if stack.is_null() || scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     let st = unsafe { &mut (*stack).inner };
-    let maps = dittomesh_core::material_layers::bake_mesh_maps(mesh, st.width, st.height, ao_rays, seam_dilation_px);
+    st.sync_uv_gutter(mesh);
+    let maps = dittomesh_core::material_layers::bake_mesh_maps_udim(
+        mesh,
+        st.width,
+        st.height,
+        st.udim_cols,
+        st.udim_rows,
+        ao_rays,
+        seam_dilation_px,
+    );
     st.set_mesh_maps(maps);
     1
 }
@@ -3049,6 +3058,7 @@ pub unsafe extern "C" fn dm_mat_stack_polygon_fill_3d(
         0 => dittomesh_core::PolygonFillMode::Triangle,
         1 => dittomesh_core::PolygonFillMode::Face,
         2 => dittomesh_core::PolygonFillMode::UvIsland,
+        4 => dittomesh_core::PolygonFillMode::FaceGroup,
         _ => dittomesh_core::PolygonFillMode::ConnectedMesh,
     };
     st.polygon_fill_3d(
@@ -6458,6 +6468,278 @@ pub unsafe extern "C" fn dm_scene_import_d3d(
     ids.len() as u32
 }
 
+// ============================================================================
+// Face Groups, Multi-Tile UDIMs, Seamless UV Tiling & Crack-Free Displacement
+// ============================================================================
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mat_stack_create_udim(
+    tile_w: u32,
+    tile_h: u32,
+    udim_cols: u32,
+    udim_rows: u32,
+) -> *mut DmMaterialStack {
+    Box::into_raw(Box::new(DmMaterialStack {
+        inner: dittomesh_core::MaterialLayerStack::new_udim(tile_w, tile_h, udim_cols, udim_rows),
+    }))
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn dm_mat_stack_set_layer_uv_transform(
+    stack: *mut DmMaterialStack,
+    layer_id: u32,
+    proj_mode: u32,
+    tiling: f32,
+    offset_u: f32,
+    offset_v: f32,
+    rotation_rad: f32,
+    triplanar_hardness: f32,
+    tile_edge_blend: f32,
+) -> i32 {
+    if stack.is_null() { return 0; }
+    let st = unsafe { &mut (*stack).inner };
+    let mode = match proj_mode {
+        1 => dittomesh_core::ProjectionMode::Triplanar,
+        2 => dittomesh_core::ProjectionMode::Planar,
+        3 => dittomesh_core::ProjectionMode::Cylindrical,
+        4 => dittomesh_core::ProjectionMode::Spherical,
+        _ => dittomesh_core::ProjectionMode::Uv,
+    };
+    i32::from(st.set_layer_uv_transform(
+        layer_id,
+        mode,
+        tiling,
+        offset_u,
+        offset_v,
+        rotation_rad,
+        triplanar_hardness,
+        tile_edge_blend,
+    ))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mat_stack_set_active_face_group(
+    stack: *mut DmMaterialStack,
+    enabled: u32,
+    group_id: i32,
+) -> i32 {
+    if stack.is_null() { return 0; }
+    let st = unsafe { &mut (*stack).inner };
+    st.active_face_group = if enabled != 0 { Some(group_id) } else { None };
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mat_stack_set_seam_blend(
+    stack: *mut DmMaterialStack,
+    seam_blend_px: u32,
+) -> i32 {
+    if stack.is_null() { return 0; }
+    let st = unsafe { &mut (*stack).inner };
+    st.seam_blend_px = seam_blend_px.min(8);
+    st.mark_full_dirty();
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mat_stack_add_mask_face_group(
+    stack: *mut DmMaterialStack,
+    layer_id: u32,
+    group_id: i32,
+    feather_px: f32,
+) -> i32 {
+    if stack.is_null() { return 0; }
+    let st = unsafe { &mut (*stack).inner };
+    let Some(layer) = st.get_layer_mut(layer_id) else { return 0; };
+    layer.mask.push_effect(
+        dittomesh_core::MaskEffectOp::FaceGroupSelect { group_id, feather_px },
+        dittomesh_core::LayerBlendMode::Normal,
+        1.0,
+    );
+    st.invalidate_layer_caches();
+    st.mark_full_dirty();
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mat_stack_displace_mesh(
+    stack: *mut DmMaterialStack,
+    scene: *mut DmScene,
+    mesh_id: u64,
+    strength: f32,
+    midlevel: f32,
+) -> u32 {
+    if stack.is_null() || scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    let st = unsafe { &mut (*stack).inner };
+    st.sync_uv_gutter(mesh);
+    if st.dirty_rect.is_some() {
+        st.evaluate_dirty();
+    }
+    st.displace_mesh_from_height(mesh, strength, midlevel)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mat_stack_export_udim_tile_png(
+    stack: *const DmMaterialStack,
+    channel_code: u32,
+    tile_u: u32,
+    tile_v: u32,
+    out_ptr: *mut u8,
+    out_cap: usize,
+) -> usize {
+    if stack.is_null() { return 0; }
+    let st = unsafe { &(*stack).inner };
+    let Some(tex) = st.extract_udim_tile_tex(channel_code, tile_u, tile_v) else { return 0; };
+    let srgb = channel_code == 0 || channel_code == 6;
+    let bytes = dittomesh_core::image_io::encode_png(&tex, false, srgb);
+    if !out_ptr.is_null() && out_cap >= bytes.len() {
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_ptr, bytes.len()); }
+    }
+    bytes.len()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mesh_detect_udim_grid(
+    scene: *const DmScene,
+    mesh_id: u64,
+    out_cols: *mut u32,
+    out_rows: *mut u32,
+) -> i32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return 0; };
+    let (cols, rows) = mesh.detect_udim_grid();
+    if !out_cols.is_null() { unsafe { *out_cols = cols; } }
+    if !out_rows.is_null() { unsafe { *out_rows = rows; } }
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mesh_assign_face_group_from_selection(
+    scene: *mut DmScene,
+    mesh_id: u64,
+    group_id: i32,
+    out_assigned_id: *mut i32,
+) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    let (assigned_id, count) = mesh.assign_face_group_from_selection(group_id);
+    if !out_assigned_id.is_null() { unsafe { *out_assigned_id = assigned_id; } }
+    count
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mesh_list_face_groups(
+    scene: *const DmScene,
+    mesh_id: u64,
+    out_ids: *mut i32,
+    out_counts: *mut u32,
+    cap: u32,
+) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return 0; };
+    let groups = mesh.list_face_groups();
+    if !out_ids.is_null() && !out_counts.is_null() && cap > 0 {
+        let n = groups.len().min(cap as usize);
+        for (i, &(gid, cnt)) in groups.iter().take(n).enumerate() {
+            unsafe {
+                *out_ids.add(i) = gid;
+                *out_counts.add(i) = cnt;
+            }
+        }
+    }
+    groups.len() as u32
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mesh_select_face_group(
+    scene: *mut DmScene,
+    mesh_id: u64,
+    group_id: i32,
+    additive: u32,
+) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.select_face_group(group_id, additive != 0)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mesh_face_group_at_tri(
+    scene: *const DmScene,
+    mesh_id: u64,
+    tri_index: u32,
+) -> i32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return 0; };
+    mesh.face_group_at_tri(tri_index as usize)
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn dm_mat_stack_paint_2d_udim(
+    stack: *mut DmMaterialStack,
+    layer_id: u32,
+    u: f32,
+    v: f32,
+    channel_mask: u32,
+    r: f32,
+    g: f32,
+    b: f32,
+    metallic: f32,
+    roughness: f32,
+    height: f32,
+    radius_uv: f32,
+    strength: f32,
+    falloff: u32,
+    eraser: u32,
+    paint_mask: u32,
+    mask_value: f32,
+) -> u32 {
+    if stack.is_null() { return 0; }
+    let st = unsafe { &mut (*stack).inner };
+    let brush = dittomesh_core::MultiChannelBrush {
+        channels: dittomesh_core::PbrChannelMask(channel_mask),
+        base_color: [r, g, b, 1.0],
+        metallic,
+        roughness,
+        height,
+        strength,
+        falloff: match falloff {
+            1 => dittomesh_core::FalloffCurve::Sphere,
+            2 => dittomesh_core::FalloffCurve::Root,
+            3 => dittomesh_core::FalloffCurve::Sharp,
+            4 => dittomesh_core::FalloffCurve::Linear,
+            5 => dittomesh_core::FalloffCurve::Constant,
+            _ => dittomesh_core::FalloffCurve::Smooth,
+        },
+        ..Default::default()
+    };
+    st.paint_2d_udim_dab(layer_id, u, v, brush, radius_uv, eraser != 0, paint_mask != 0, mask_value)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mat_stack_reproject_strokes(
+    stack: *mut DmMaterialStack,
+    scene: *mut DmScene,
+    mesh_id: u64,
+    new_tile_w: u32,
+    new_tile_h: u32,
+    new_cols: u32,
+    new_rows: u32,
+) -> u32 {
+    if stack.is_null() || scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    let st = unsafe { &mut (*stack).inner };
+    st.reproject_strokes(mesh, new_tile_w, new_tile_h, new_cols, new_rows)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mat_stack_stroke_count(stack: *const DmMaterialStack) -> u32 {
+    if stack.is_null() { return 0; }
+    unsafe { (*stack).inner.recorded_strokes.len() as u32 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7547,6 +7829,110 @@ mod tests {
 
             dm_mat_stack_destroy(clean_stack);
             dm_mat_stack_destroy(pstack);
+            dm_scene_destroy(scene);
+        }
+    }
+
+    #[test]
+    fn face_groups_udim_seamless_blending_displacement_and_exact_select_through() {
+        unsafe {
+            let scene = dm_scene_create();
+            let sph = dm_mesh_create_icosphere(scene, 1.0, 2);
+            assert!(dm_uv_smart_project(scene, sph, 0.95, 0.02) >= 6);
+            // Pack into 2 UDIM tiles (1001 & 1002) and verify detection!
+            assert!(dm_uv_pack_udim(scene, sph, 2, 0.02) >= 2);
+            let (mut cols, mut rows) = (0u32, 0u32);
+            assert_eq!(dm_mesh_detect_udim_grid(scene, sph, &mut cols, &mut rows), 1);
+            assert_eq!(cols, 2, "UDIM pack into 2 tiles must detect 2 columns");
+            assert_eq!(rows, 1);
+
+            // Exact 100%-coverage Select-Through (X-Ray) on Box, Circle, and Lasso!
+            let id16: [f32; 16] = [
+                1.0, 0.0, 0.0, 0.0,
+                0.0, 1.0, 0.0, 0.0,
+                0.0, 0.0, 1.0, 0.0,
+                0.0, 0.0, 0.0, 1.0,
+            ];
+            let total_faces = (*scene).inner.get(sph).unwrap().geom.tri_count() as u32;
+            let box_all = dm_select_box_ndc(scene, sph, id16.as_ptr(), 2, -1.5, -1.5, 1.5, 1.5, 0, 1);
+            assert_eq!(box_all, total_faces, "X-Ray box select must include 100% of faces (including occluded back faces)");
+            let box_front = dm_select_box_ndc(scene, sph, id16.as_ptr(), 2, -1.5, -1.5, 1.5, 1.5, 0, 0);
+            assert!(box_front < total_faces && box_front > 0, "Non-X-Ray must occlude back faces");
+            let circ_all = dm_select_circle_ndc(scene, sph, id16.as_ptr(), 2, 0.0, 0.0, 2.0, 1.0, 0, 1);
+            assert_eq!(circ_all, total_faces, "X-Ray brush/circle select must include 100% of faces");
+            let lasso = [-1.5f32, -1.5, 1.5, -1.5, 1.5, 1.5, -1.5, 1.5];
+            let lasso_all = dm_select_lasso_ndc(scene, sph, id16.as_ptr(), 2, lasso.as_ptr(), 4, 0, 1);
+            assert_eq!(lasso_all, total_faces, "X-Ray lasso select must include 100% of faces");
+
+            // Face Groups: select top half -> assign new Face Group -> list & select back!
+            let top_sel = dm_select_box_ndc(scene, sph, id16.as_ptr(), 2, -1.5, 0.05, 1.5, 1.5, 0, 1);
+            assert!(top_sel > 0 && top_sel < total_faces);
+            let mut new_gid = 0i32;
+            let assigned = dm_mesh_assign_face_group_from_selection(scene, sph, 0, &mut new_gid);
+            assert_eq!(assigned, top_sel);
+            assert!(new_gid >= 1);
+            let mut gids = [0i32; 8];
+            let mut gcnts = [0u32; 8];
+            let n_groups = dm_mesh_list_face_groups(scene, sph, gids.as_mut_ptr(), gcnts.as_mut_ptr(), 8);
+            assert_eq!(n_groups, 2, "Mesh must now have default group 0 and new top group");
+            assert_eq!(dm_mesh_select_face_group(scene, sph, new_gid, 0), assigned);
+
+            // Multi-Tile UDIM Material Stack + Seamless UV Tiling + Face Group Mask & Isolation + Crack-Free Displacement!
+            let ustack = dm_mat_stack_create_udim(128, 128, cols, rows);
+            assert_eq!(dm_mat_stack_bake_mesh_maps(ustack, scene, sph, 8, 4), 1);
+            let _f0 = dm_mat_stack_add_fill_layer(ustack, 0.6, 0.6, 0.6, 1.0, 0.0, 0.5, 0.5);
+            let f1 = dm_mat_stack_add_fill_layer(ustack, 0.9, 0.2, 0.1, 1.0, 0.2, 0.3, 0.85);
+            assert_eq!(dm_mat_stack_add_mask_face_group(ustack, f1, new_gid, 2.0), 1);
+            assert_eq!(dm_mat_stack_set_layer_uv_transform(ustack, f1, 1, 3.0, 0.1, 0.2, 0.5, 4.0, 0.2), 1);
+            assert_eq!(dm_mat_stack_set_seam_blend(ustack, 3), 1);
+
+            let pl = dm_mat_stack_add_paint_layer(ustack);
+            // Isolate painting strictly to `new_gid`, then polygon-fill by FaceGroup!
+            assert_eq!(dm_mat_stack_set_active_face_group(ustack, 1, new_gid), 1);
+            let filled = dm_mat_stack_polygon_fill_3d(
+                ustack, scene, sph, pl, 0, 4, 0, 0x1F,
+                0.1, 0.8, 0.2, 1.0, 0.0, 0.4, 0.7, 1.0,
+            );
+            assert!(filled > 0, "PolygonFill FaceGroup must fill texels");
+            assert_eq!(dm_mat_stack_evaluate_dirty(ustack), 1);
+
+            // Verify both UDIM tiles (1001 & 1002) export valid non-empty PNGs!
+            let sz0 = dm_mat_stack_export_udim_tile_png(ustack, 0, 0, 0, std::ptr::null_mut(), 0);
+            let sz1 = dm_mat_stack_export_udim_tile_png(ustack, 0, 1, 0, std::ptr::null_mut(), 0);
+            assert!(sz0 > 64 && sz1 > 64, "Both UDIM tiles 1001 & 1002 must export PNGs (got {sz0}, {sz1})");
+
+            // Crack-free height displacement across UDIMs & UV seams!
+            let moved = dm_mat_stack_displace_mesh(ustack, scene, sph, 0.12, 0.5);
+            assert!(moved > 0, "Crack-free height displacement must displace mesh vertices");
+
+            // 2D Texture Map UDIM painting + Non-Destructive Projected 3D Stroke Recording & Re-Projection!
+            assert!(
+                dm_mat_stack_paint_2d_udim(
+                    ustack, pl, 1.5, 0.5, 0x1F,
+                    0.2, 0.4, 0.9, 0.0, 0.4, 0.6,
+                    0.08, 0.9, 0, 0, 0, 1.0,
+                ) > 0,
+                "2D UDIM paint dab on tile 1002 must paint pixels"
+            );
+            assert_eq!(dm_mat_stack_begin_paint_stroke(ustack, pl), 1);
+            assert!(
+                dm_mat_stack_paint_3d_material_dab(
+                    ustack, scene, sph, pl,
+                    0.0, 0.0, 1.0, 0x1F,
+                    0.95, 0.1, 0.1, 1.0, 0.0, 0.35, 0.6,
+                    0.35, 0.9, 0, 0,
+                    0.0, 0.0, 0.0, 1, 1, 0,
+                    1.0, 0, 0,
+                    std::ptr::null(), std::ptr::null(), std::ptr::null(),
+                ) > 0
+            );
+            assert_eq!(dm_mat_stack_end_paint_stroke(ustack), 1);
+            assert_eq!(dm_mat_stack_stroke_count(ustack), 1, "Projected 3D stroke must be recorded");
+            // Re-project recorded 3D strokes onto higher resolution (256x256 per UDIM tile)!
+            let replayed = dm_mat_stack_reproject_strokes(ustack, scene, sph, 256, 256, cols, rows);
+            assert!(replayed >= 1, "Re-projection must replay recorded 3D brush strokes onto new resolution/UDIMs");
+
+            dm_mat_stack_destroy(ustack);
             dm_scene_destroy(scene);
         }
     }
