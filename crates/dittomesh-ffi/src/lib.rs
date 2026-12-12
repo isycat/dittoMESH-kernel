@@ -5111,6 +5111,7 @@ pub unsafe extern "C" fn dm_mesh_sync_surface_render_view(
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     let mut cache = std::mem::take(&mut mesh.surface_cache);
     cache.sync(mesh);
+    mesh.clear_gpu_dirty_ranges();
     mesh.surface_cache = cache;
     let sc = &mesh.surface_cache;
     unsafe {
@@ -5130,6 +5131,40 @@ pub unsafe extern "C" fn dm_mesh_sync_surface_render_view(
         };
     }
     1
+}
+
+/// Consumes coalesced render-vertex dirty ranges from `SurfaceRenderCache` for partial GPU VBO upload.
+/// Returns `-1` when a full VBO upload is required, `0` when clean, or `count > 0` written to `out_ranges`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mesh_surface_consume_dirty_ranges(
+    scene: *mut DmScene,
+    mesh_id: u64,
+    out_ranges: *mut DirtyRange,
+    max_ranges: u32,
+) -> i32 {
+    if scene.is_null() { return -1; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return -1; };
+    let sc = &mut mesh.surface_cache;
+    if sc.dirty_render_full {
+        sc.dirty_render_full = false;
+        sc.dirty_render_ranges.clear();
+        return -1;
+    }
+    if sc.dirty_render_ranges.is_empty() {
+        return 0;
+    }
+    if out_ranges.is_null() || sc.dirty_render_ranges.len() > max_ranges as usize {
+        sc.dirty_render_ranges.clear();
+        return -1;
+    }
+    let count = sc.dirty_render_ranges.len();
+    for (i, r) in sc.dirty_render_ranges.iter().enumerate() {
+        unsafe {
+            *out_ranges.add(i) = DirtyRange { start: r.start, count: r.count };
+        }
+    }
+    sc.dirty_render_ranges.clear();
+    count as i32
 }
 
 /// Zero-copy seam-clean 2D UV wireframe overlay (`uv_edge_pairs` holds `[u0, v0, u1, v1]` per segment).

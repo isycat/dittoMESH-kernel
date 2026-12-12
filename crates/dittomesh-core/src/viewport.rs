@@ -234,6 +234,9 @@ pub struct SurfaceRenderCache {
     /// Intrusive per-mesh-vertex linked list into `self.vertices` for O(touched) UV-seamed sculpt updates.
     vert_to_render_head: Vec<u32>,
     vert_to_render_next: Vec<u32>,
+    /// Coalesced render-vertex ranges modified since the last GPU VBO upload (`dirty_render_full` overrides).
+    pub dirty_render_ranges: Vec<crate::dirty::DirtyRange>,
+    pub dirty_render_full: bool,
     cached_geom_gen: u64,
     cached_topo_gen: u64,
     cached_attr_gen: u64,
@@ -247,6 +250,8 @@ impl SurfaceRenderCache {
         self.cached_geom_gen = u64::MAX;
         self.cached_topo_gen = u64::MAX;
         self.cached_attr_gen = u64::MAX;
+        self.dirty_render_full = true;
+        self.dirty_render_ranges.clear();
     }
 
     pub fn sync(&mut self, mesh: &mut Mesh) {
@@ -286,7 +291,14 @@ impl SurfaceRenderCache {
                     for r in dirty_ranges {
                         let s = (r.start as usize).min(vc);
                         let e = (s + r.count as usize).min(vc);
+                        if e <= s {
+                            continue;
+                        }
                         self.vertices[s..e].copy_from_slice(&src_mv[s..e]);
+                        if !self.dirty_render_full {
+                            self.dirty_render_ranges
+                                .push(crate::dirty::DirtyRange::new(s as u32, (e - s) as u32));
+                        }
                         for v in &src_mv[s..e] {
                             self.bounds_min[0] = self.bounds_min[0].min(v.px);
                             self.bounds_min[1] = self.bounds_min[1].min(v.py);
@@ -294,6 +306,14 @@ impl SurfaceRenderCache {
                             self.bounds_max[0] = self.bounds_max[0].max(v.px);
                             self.bounds_max[1] = self.bounds_max[1].max(v.py);
                             self.bounds_max[2] = self.bounds_max[2].max(v.pz);
+                        }
+                    }
+                    if !self.dirty_render_full {
+                        crate::dirty::DirtyTracker::coalesce_ranges(&mut self.dirty_render_ranges);
+                        let dirty_total: usize = self.dirty_render_ranges.iter().map(|r| r.count as usize).sum();
+                        if dirty_total >= self.vertices.len() / 2 {
+                            self.dirty_render_full = true;
+                            self.dirty_render_ranges.clear();
                         }
                     }
                     self.cached_geom_gen = ggen;
@@ -320,8 +340,19 @@ impl SurfaceRenderCache {
                                 dst.oct_normal = src.oct_normal;
                                 dst.snorm8_tangent = src.snorm8_tangent;
                                 dst.unorm8_color = src.unorm8_color;
+                                if !self.dirty_render_full {
+                                    self.dirty_render_ranges.push(crate::dirty::DirtyRange::new(rv, 1));
+                                }
                                 rv = self.vert_to_render_next[rv as usize];
                             }
+                        }
+                    }
+                    if !self.dirty_render_full {
+                        crate::dirty::DirtyTracker::coalesce_ranges(&mut self.dirty_render_ranges);
+                        let dirty_total: usize = self.dirty_render_ranges.iter().map(|r| r.count as usize).sum();
+                        if dirty_total >= self.vertices.len() / 2 {
+                            self.dirty_render_full = true;
+                            self.dirty_render_ranges.clear();
                         }
                     }
                     self.cached_geom_gen = ggen;
@@ -363,6 +394,8 @@ impl SurfaceRenderCache {
                 }
                 recompute_split_normals(&mut self.vertices, &self.tri_indices, &self.normal_groups, self.normal_group_count);
             }
+            self.dirty_render_full = true;
+            self.dirty_render_ranges.clear();
             self.cached_geom_gen = ggen;
             self.cached_attr_gen = agen;
             return;
@@ -560,6 +593,8 @@ impl SurfaceRenderCache {
             }
         }
 
+        self.dirty_render_full = true;
+        self.dirty_render_ranges.clear();
         self.cached_geom_gen = ggen;
         self.cached_topo_gen = tgen;
         self.cached_attr_gen = agen;
