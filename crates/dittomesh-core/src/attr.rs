@@ -123,17 +123,16 @@ impl AttrColumn {
         }
     }
 
-    /// Reorders elements according to `old_to_new` permutation (used when PBVH Morton-sorts vertices).
+    /// Reorders or compacts elements according to `new_to_old` (used by PBVH Morton sorting and Dyntopo compaction).
+    /// Uses bounds-safe lookup so grown/compacted vertex buffers never panic across FFI.
     pub fn permute(&mut self, new_to_old: &[u32]) {
         macro_rules! perm {
             ($vec:expr) => {{
-                if $vec.len() == new_to_old.len() {
-                    let mut out = Vec::with_capacity($vec.len());
-                    for &old_i in new_to_old {
-                        out.push($vec[old_i as usize]);
-                    }
-                    *$vec = out;
+                let mut out = Vec::with_capacity(new_to_old.len());
+                for &old_i in new_to_old {
+                    out.push($vec.get(old_i as usize).copied().unwrap_or_default());
                 }
+                *$vec = out;
             }};
         }
         match self {

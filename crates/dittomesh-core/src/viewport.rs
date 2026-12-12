@@ -227,6 +227,10 @@ pub struct SurfaceRenderCache {
     pub tri_material_slots: Vec<u32>,
     pub bounds_min: [f32; 3],
     pub bounds_max: [f32; 3],
+    /// Per-render-vertex smoothing group id: vertices split ONLY by UV seams share the same group
+    /// so fast geometry updates never introduce hard shading creases across smooth UV seams.
+    normal_groups: Vec<u32>,
+    normal_group_count: usize,
     /// Intrusive per-mesh-vertex linked list into `self.vertices` for O(touched) UV-seamed sculpt updates.
     vert_to_render_head: Vec<u32>,
     vert_to_render_next: Vec<u32>,
@@ -357,7 +361,7 @@ impl SurfaceRenderCache {
                     dst.snorm8_tangent = s.snorm8_tangent;
                     dst.unorm8_color = s.unorm8_color;
                 }
-                recompute_split_normals(&mut self.vertices, &self.tri_indices);
+                recompute_split_normals(&mut self.vertices, &self.tri_indices, &self.normal_groups, self.normal_group_count);
             }
             self.cached_geom_gen = ggen;
             self.cached_attr_gen = agen;
@@ -384,6 +388,8 @@ impl SurfaceRenderCache {
         // Full topology/attribute rebuild with UV-seam + 45-degree auto-smooth crease normal splitting.
         self.vertices.clear();
         self.source_verts.clear();
+        self.normal_groups.clear();
+        self.normal_group_count = 0;
         self.tri_indices.clear();
         self.tri_material_slots.clear();
         self.vert_to_render_head.clear();
@@ -493,8 +499,11 @@ impl SurfaceRenderCache {
                 };
                 let mut map: std::collections::HashMap<(u32, u32, u32, u32), u32> =
                     std::collections::HashMap::with_capacity(vc + vc / 2);
+                let mut ngroup_map: std::collections::HashMap<(u32, u32), u32> =
+                    std::collections::HashMap::with_capacity(vc + vc / 4);
                 self.vertices.reserve(vc + vc / 2);
                 self.source_verts.reserve(vc + vc / 2);
+                self.normal_groups.reserve(vc + vc / 2);
                 self.tri_indices.reserve(tc * 3);
                 for c in 0..(tc * 3) {
                     let vi = mesh.geom.tri_indices[c];
@@ -512,12 +521,16 @@ impl SurfaceRenderCache {
                         v.uv0_u = uv[0];
                         v.uv0_v = uv[1];
                         v.oct_normal = oct;
+                        let ng_next = ngroup_map.len() as u32;
+                        let ng = *ngroup_map.entry((vi, oct)).or_insert(ng_next);
                         self.vertices.push(v);
                         self.source_verts.push(vi);
+                        self.normal_groups.push(ng);
                         idx
                     });
                     self.tri_indices.push(out_idx);
                 }
+                self.normal_group_count = ngroup_map.len();
                 self.is_identity = self.vertices.len() == vc
                     && self.source_verts.iter().enumerate().all(|(i, &sv)| sv == i as u32);
             }
@@ -714,10 +727,17 @@ fn compute_auto_smooth_corner_normals(
     out
 }
 
-/// Fast O(V + T) normal recomputation directly over already crease-split render vertices.
-fn recompute_split_normals(verts: &mut [crate::zig_ffi::MoonshineVertex48], tri_indices: &[u32]) {
+/// Fast O(V + T) normal recomputation preserving hard auto-smooth creases while keeping smooth UV seams welded.
+fn recompute_split_normals(
+    verts: &mut [crate::zig_ffi::MoonshineVertex48],
+    tri_indices: &[u32],
+    normal_groups: &[u32],
+    group_count: usize,
+) {
     let n = verts.len();
-    let mut accum = vec![[0.0f32; 3]; n];
+    let use_groups = normal_groups.len() == n && group_count > 0;
+    let accum_len = if use_groups { group_count } else { n };
+    let mut accum = vec![[0.0f32; 3]; accum_len];
     for tri in tri_indices.chunks_exact(3) {
         let i0 = tri[0] as usize;
         let i1 = tri[1] as usize;
@@ -738,12 +758,17 @@ fn recompute_split_normals(verts: &mut [crate::zig_ffi::MoonshineVertex48], tri_
         let cy = e1z * e2x - e1x * e2z;
         let cz = e1x * e2y - e1y * e2x;
         for idx in [i0, i1, i2] {
-            accum[idx][0] += cx;
-            accum[idx][1] += cy;
-            accum[idx][2] += cz;
+            let g = if use_groups { normal_groups[idx] as usize } else { idx };
+            if g < accum_len {
+                accum[g][0] += cx;
+                accum[g][1] += cy;
+                accum[g][2] += cz;
+            }
         }
     }
-    for (v, a) in verts.iter_mut().zip(accum.iter()) {
+    for (i, v) in verts.iter_mut().enumerate() {
+        let g = if use_groups { normal_groups[i] as usize } else { i };
+        let a = accum[g.min(accum_len - 1)];
         let len = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
         if len > 1e-12 {
             let inv = 1.0 / len;
