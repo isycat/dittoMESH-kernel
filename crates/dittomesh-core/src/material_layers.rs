@@ -1639,6 +1639,7 @@ impl MaterialLayerStack {
         struct SeamEdgeHalf {
             p0: [f32; 2],
             p1: [f32; 2],
+            opp: [f32; 2],
             dir: [f32; 2],
             inward: [f32; 2],
         }
@@ -1702,7 +1703,13 @@ impl MaterialLayerStack {
                 if nrm[0] * to_opp[0] + nrm[1] * to_opp[1] < 0.0 {
                     nrm = [-nrm[0], -nrm[1]];
                 }
-                let half = SeamEdgeHalf { p0: ep0, p1: ep1, dir: [edx / elen, edy / elen], inward: nrm };
+                let half = SeamEdgeHalf {
+                    p0: ep0,
+                    p1: ep1,
+                    opp: pts[opp],
+                    dir: [edx / elen, edy / elen],
+                    inward: nrm,
+                };
                 if let Some(other) = edge_map.remove(&key) {
                     let diff0 = (other.p0[0] - half.p0[0]).abs() + (other.p0[1] - half.p0[1]).abs();
                     let diff1 = (other.p1[0] - half.p1[0]).abs() + (other.p1[1] - half.p1[1]).abs();
@@ -1710,19 +1717,37 @@ impl MaterialLayerStack {
                         let len_a = ((other.p1[0] - other.p0[0]).hypot(other.p1[1] - other.p0[1])).max(1.0);
                         let len_b = ((half.p1[0] - half.p0[0]).hypot(half.p1[1] - half.p0[1])).max(1.0);
                         let steps = (len_a.max(len_b).ceil() as usize).clamp(1, 512);
-                        for s in 0..=steps {
-                            let frac = s as f32 / steps as f32;
-                            let ax = ((other.p0[0] + (other.p1[0] - other.p0[0]) * frac + other.inward[0] * 0.5).floor() as i32)
-                                .clamp(0, w as i32 - 1) as usize;
-                            let ay = ((other.p0[1] + (other.p1[1] - other.p0[1]) * frac + other.inward[1] * 0.5).floor() as i32)
-                                .clamp(0, h as i32 - 1) as usize;
-                            let bx = ((half.p0[0] + (half.p1[0] - half.p0[0]) * frac + half.inward[0] * 0.5).floor() as i32)
-                                .clamp(0, w as i32 - 1) as usize;
-                            let by = ((half.p0[1] + (half.p1[1] - half.p0[1]) * frac + half.inward[1] * 0.5).floor() as i32)
-                                .clamp(0, h as i32 - 1) as usize;
+                        let cen_a = [
+                            (other.p0[0] + other.p1[0] + other.opp[0]) * (1.0 / 3.0),
+                            (other.p0[1] + other.p1[1] + other.opp[1]) * (1.0 / 3.0),
+                        ];
+                        let cen_b = [
+                            (half.p0[0] + half.p1[0] + half.opp[0]) * (1.0 / 3.0),
+                            (half.p0[1] + half.p1[1] + half.opp[1]) * (1.0 / 3.0),
+                        ];
+                        for s in 0..steps {
+                            let frac = (s as f32 + 0.5) / steps as f32;
+                            let ea = [
+                                other.p0[0] + (other.p1[0] - other.p0[0]) * frac,
+                                other.p0[1] + (other.p1[1] - other.p0[1]) * frac,
+                            ];
+                            let eb = [
+                                half.p0[0] + (half.p1[0] - half.p0[0]) * frac,
+                                half.p0[1] + (half.p1[1] - half.p0[1]) * frac,
+                            ];
+                            let da = [cen_a[0] - ea[0], cen_a[1] - ea[1]];
+                            let da_len = da[0].hypot(da[1]).max(1e-5);
+                            let step_a = da_len.min(0.6);
+                            let db = [cen_b[0] - eb[0], cen_b[1] - eb[1]];
+                            let db_len = db[0].hypot(db[1]).max(1e-5);
+                            let step_b = db_len.min(0.6);
+                            let ax = ((ea[0] + da[0] / da_len * step_a).floor() as i32).clamp(0, w as i32 - 1) as usize;
+                            let ay = ((ea[1] + da[1] / da_len * step_a).floor() as i32).clamp(0, h as i32 - 1) as usize;
+                            let bx = ((eb[0] + db[0] / db_len * step_b).floor() as i32).clamp(0, w as i32 - 1) as usize;
+                            let by = ((eb[1] + db[1] / db_len * step_b).floor() as i32).clamp(0, h as i32 - 1) as usize;
                             let idx_a = ay * wu + ax;
                             let idx_b = by * wu + bx;
-                            if idx_a != idx_b {
+                            if idx_a != idx_b && inside[idx_a] != 0 && inside[idx_b] != 0 {
                                 seam_pairs.push(UvSeamPair {
                                     idx_a: idx_a as u32,
                                     idx_b: idx_b as u32,
@@ -4106,6 +4131,9 @@ impl MaterialLayerStack {
         for pair in pairs {
             let ia = pair.idx_a as usize;
             let ib = pair.idx_b as usize;
+            if inside[ia] == 0 || inside[ib] == 0 {
+                continue;
+            }
             let ax0 = (ia % wu) as i32;
             let ay0 = (ia / wu) as i32;
             let bx0 = (ib % wu) as i32;
@@ -4113,7 +4141,7 @@ impl MaterialLayerStack {
             if !is_full {
                 let in_a = ax0 >= rx0 as i32 - rad && ax0 <= rx1 as i32 + rad && ay0 >= ry0 as i32 - rad && ay0 <= ry1 as i32 + rad;
                 let in_b = bx0 >= rx0 as i32 - rad && bx0 <= rx1 as i32 + rad && by0 >= ry0 as i32 - rad && by0 <= ry1 as i32 + rad;
-                if !in_a && !in_b {
+                if !in_a || !in_b {
                     continue;
                 }
             }
@@ -4173,9 +4201,13 @@ impl MaterialLayerStack {
         let wu = self.width as usize;
         let [rx0, ry0, rx1, ry1] = rect;
         let rad = radius_px.clamp(1, 8) as i32;
+        let inside = &self.uv_inside_mask;
         for pair in &self.uv_seam_pairs {
             let ia = pair.idx_a as usize;
             let ib = pair.idx_b as usize;
+            if inside[ia] == 0 || inside[ib] == 0 {
+                continue;
+            }
             if !is_full {
                 let ax = (ia % wu) as i32;
                 let ay = (ia / wu) as i32;
@@ -4183,7 +4215,7 @@ impl MaterialLayerStack {
                 let by = (ib / wu) as i32;
                 let in_a = ax >= rx0 as i32 - rad && ax <= rx1 as i32 + rad && ay >= ry0 as i32 - rad && ay <= ry1 as i32 + rad;
                 let in_b = bx >= rx0 as i32 - rad && bx <= rx1 as i32 + rad && by >= ry0 as i32 - rad && by <= ry1 as i32 + rad;
-                if !in_a && !in_b {
+                if !in_a || !in_b {
                     continue;
                 }
             }
