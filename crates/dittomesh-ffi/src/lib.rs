@@ -6792,6 +6792,172 @@ pub unsafe extern "C" fn dm_mat_stack_set_brush_symmetry_frame(
 }
 
 #[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn dm_mat_stack_paint_3d_material_ribbon(
+    stack: *mut DmMaterialStack,
+    scene: *mut DmScene,
+    mesh_id: u64,
+    layer_id: u32,
+    points_xyz: *const f32,
+    point_count: u32,
+    channel_mask: u32,
+    r: f32,
+    g: f32,
+    b: f32,
+    a: f32,
+    metallic: f32,
+    roughness: f32,
+    height: f32,
+    radius: f32,
+    strength: f32,
+    falloff: u32,
+    symmetry: u32,
+    sym_ox: f32,
+    sym_oy: f32,
+    sym_oz: f32,
+    radial_count: u32,
+    radial_axis: u32,
+    eraser: u32,
+    tiling: f32,
+    tex_w: u32,
+    tex_h: u32,
+    base_argb: *const i32,
+    aorm_argb: *const i32,
+    emissive_argb: *const i32,
+) -> u32 {
+    if stack.is_null() || scene.is_null() || points_xyz.is_null() || point_count == 0 {
+        return 0;
+    }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.ensure_ray_bvh();
+    let st = unsafe { &mut (*stack).inner };
+    let n = (point_count as usize).min(256);
+    let raw = unsafe { std::slice::from_raw_parts(points_xyz, n * 3) };
+    let mut pts = Vec::with_capacity(n);
+    for i in 0..n {
+        pts.push([raw[i * 3], raw[i * 3 + 1], raw[i * 3 + 2]]);
+    }
+    let maps = unsafe { pbr_maps_from_argb_ptrs(tex_w, tex_h, base_argb, aorm_argb, emissive_argb) };
+    st.paint_3d_material_ribbon(
+        mesh,
+        layer_id,
+        &pts,
+        dittomesh_core::MultiChannelBrush {
+            channels: dittomesh_core::PbrChannelMask(channel_mask),
+            base_color: [r, g, b, a],
+            metallic,
+            roughness,
+            height,
+            emissive: st.brush_emissive,
+            radius,
+            strength,
+            falloff: falloff_from_u32(falloff),
+            symmetry: SymmetryFlags(symmetry),
+            ..Default::default()
+        },
+        maps.as_ref(),
+        tiling,
+        [sym_ox, sym_oy, sym_oz],
+        radial_count,
+        radial_axis,
+        eraser != 0,
+    )
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn dm_mat_stack_paint_mask_3d_ribbon(
+    stack: *mut DmMaterialStack,
+    scene: *mut DmScene,
+    mesh_id: u64,
+    layer_id: u32,
+    points_xyz: *const f32,
+    point_count: u32,
+    target_value: f32,
+    radius: f32,
+    strength: f32,
+    falloff: u32,
+    symmetry: u32,
+) -> u32 {
+    if stack.is_null() || scene.is_null() || points_xyz.is_null() || point_count == 0 {
+        return 0;
+    }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.ensure_ray_bvh();
+    let st = unsafe { &mut (*stack).inner };
+    let n = (point_count as usize).min(256);
+    let raw = unsafe { std::slice::from_raw_parts(points_xyz, n * 3) };
+    let mut pts = Vec::with_capacity(n);
+    for i in 0..n {
+        pts.push([raw[i * 3], raw[i * 3 + 1], raw[i * 3 + 2]]);
+    }
+    st.paint_mask_3d_ribbon(
+        mesh,
+        layer_id,
+        &pts,
+        target_value,
+        radius,
+        strength,
+        falloff_from_u32(falloff),
+        SymmetryFlags(symmetry),
+    )
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn dm_mat_stack_pack_dirty_pbr_tiles_argb_flipped(
+    stack: *mut DmMaterialStack,
+    out_base_argb: *mut i32,
+    out_aorm_argb: *mut i32,
+    out_normal_argb: *mut i32,
+    out_emissive_argb: *mut i32,
+    pixel_cap: u32,
+    full_repack: i32,
+    out_rects_xywh: *mut i32,
+    max_rects: u32,
+    out_channel_mask: *mut i32,
+) -> i32 {
+    if stack.is_null() || out_base_argb.is_null() || out_aorm_argb.is_null() || out_rects_xywh.is_null() || max_rects == 0 {
+        return 0;
+    }
+    let st = unsafe { &mut (*stack).inner };
+    let cap = pixel_cap as usize;
+    let base_s = unsafe { std::slice::from_raw_parts_mut(out_base_argb as *mut u32, cap) };
+    let aorm_s = unsafe { std::slice::from_raw_parts_mut(out_aorm_argb as *mut u32, cap) };
+    let nrm_s = if out_normal_argb.is_null() {
+        None
+    } else {
+        Some(unsafe { std::slice::from_raw_parts_mut(out_normal_argb as *mut u32, cap) })
+    };
+    let em_s = if out_emissive_argb.is_null() {
+        None
+    } else {
+        Some(unsafe { std::slice::from_raw_parts_mut(out_emissive_argb as *mut u32, cap) })
+    };
+    let mr = (max_rects as usize).min(256);
+    let mut rects_buf = vec![[0u32; 4]; mr];
+    let (cnt, ch_mask) = st.pack_dirty_pbr_tiles_argb_flipped(
+        base_s,
+        aorm_s,
+        nrm_s,
+        em_s,
+        &mut rects_buf,
+        full_repack != 0,
+    );
+    let out_r = unsafe { std::slice::from_raw_parts_mut(out_rects_xywh, (cnt as usize) * 4) };
+    for i in 0..(cnt as usize) {
+        out_r[i * 4] = rects_buf[i][0] as i32;
+        out_r[i * 4 + 1] = rects_buf[i][1] as i32;
+        out_r[i * 4 + 2] = rects_buf[i][2] as i32;
+        out_r[i * 4 + 3] = rects_buf[i][3] as i32;
+    }
+    if !out_channel_mask.is_null() {
+        unsafe { *out_channel_mask = ch_mask as i32; }
+    }
+    cnt as i32
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mat_stack_stroke_count(stack: *const DmMaterialStack) -> u32 {
     if stack.is_null() { return 0; }
     unsafe { (*stack).inner.recorded_strokes.len() as u32 }

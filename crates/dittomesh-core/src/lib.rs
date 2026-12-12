@@ -29,6 +29,7 @@ pub mod menu_ops;
 pub mod modifiers;
 pub mod multires;
 pub mod paint;
+pub mod paint_tile_engine;
 pub mod pbvh;
 pub mod physics;
 pub mod point_cache;
