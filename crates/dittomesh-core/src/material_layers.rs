@@ -1258,6 +1258,10 @@ pub struct MaterialLayerStack {
     stroke_anchors: Vec<StrokeAnchorFrame>,
     /// Active material/brush alignment mode (`BrushAligned`, `ModelAligned`, `WorldAligned`, `Uv`).
     pub brush_alignment: BrushAlignment,
+    /// Optional Substance-style 2D grayscale brush alpha stencil modulated onto 3D paint dabs.
+    pub brush_alpha: Option<BrushTextureStamp>,
+    /// Tangent-plane rotation angle (radians) for `brush_alpha` stamping.
+    pub brush_angle_rad: f32,
     /// O(dirty) Undo / Redo history stacks for interactive painting & mask strokes!
     pub undo_stack: Vec<MaterialUndoPatch>,
     pub redo_stack: Vec<MaterialUndoPatch>,
@@ -1287,6 +1291,8 @@ impl MaterialLayerStack {
             stroke_undo: None,
             stroke_anchors: Vec::new(),
             brush_alignment: BrushAlignment::ModelAligned,
+            brush_alpha: None,
+            brush_angle_rad: 0.0,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
         }
@@ -1785,6 +1791,10 @@ impl MaterialLayerStack {
             None
         };
         let mut stroke_anchors = std::mem::take(&mut self.stroke_anchors);
+        let brush_alpha = self.brush_alpha.clone();
+        let brush_angle = self.brush_angle_rad;
+        let inv_diam = 0.5 / brush.radius.max(1e-5);
+        let (ang_s, ang_c) = brush_angle.sin_cos();
         let Some(layer) = self.get_layer_mut(layer_id) else {
             if stroke_undo.is_some() {
                 self.stroke_undo = stroke_undo;
@@ -1880,6 +1890,19 @@ impl MaterialLayerStack {
                             )));
                         }
                     }
+                    let mut alpha_mul = 1.0f32;
+                    if let Some(ref stamp) = brush_alpha {
+                        let rel = [world_pos[0] - cpos[0], world_pos[1] - cpos[1], world_pos[2] - cpos[2]];
+                        let lx = (rel[0] * anchor.tangent[0] + rel[1] * anchor.tangent[1] + rel[2] * anchor.tangent[2]) * inv_diam;
+                        let ly = (rel[0] * anchor.bitangent[0] + rel[1] * anchor.bitangent[1] + rel[2] * anchor.bitangent[2]) * inv_diam;
+                        let rx = lx * ang_c - ly * ang_s;
+                        let ry = lx * ang_s + ly * ang_c;
+                        alpha_mul = stamp.sample(rx + 0.5, ry + 0.5).clamp(0.0, 1.0);
+                        if alpha_mul <= 1e-4 {
+                            return;
+                        }
+                    }
+                    let wt = (wt * alpha_mul).clamp(0.0, 1.0);
                     if eraser {
                         let cur_a = paint_alpha.data[idx][0];
                         let next_a = (cur_a * (1.0 - wt)).clamp(0.0, 1.0);
@@ -1976,6 +1999,67 @@ impl MaterialLayerStack {
             self.stroke_anchors = stroke_anchors;
         }
         total_hits
+    }
+
+    /// 3D **Smudge** paint dab: samples average PBR channels around `prev_pos` and blends them smoothly
+    /// into `cur_pos` on `layer_id` (Substance Painter Smudge tool).
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint_3d_smudge_dab(
+        &mut self,
+        mesh: &Mesh,
+        layer_id: u32,
+        prev_pos: [f32; 3],
+        cur_pos: [f32; 3],
+        radius: f32,
+        strength: f32,
+        falloff: FalloffCurve,
+    ) -> u32 {
+        let Some([r, g, b, mt, rg, ht]) = self.sample_pbr_at_world(mesh, prev_pos) else {
+            return 0;
+        };
+        let brush = MultiChannelBrush {
+            channels: PbrChannelMask::ALL_SURFACE,
+            base_color: [r, g, b, 1.0],
+            metallic: mt,
+            roughness: rg,
+            height: ht,
+            emissive: [0.0; 3],
+            radius,
+            strength: (strength * 0.65).clamp(0.02, 0.95),
+            falloff,
+            symmetry: SymmetryFlags::NONE,
+            front_face_normal: None,
+            front_face_min_dot: 0.05,
+        };
+        self.paint_3d_material_dab(mesh, layer_id, cur_pos, brush, None, 1.0, [0.0; 3], 1, 1, false)
+    }
+
+    /// Builds a channel-packed export texture for major game engines & pipelines:
+    /// - `0` = **Unreal Engine ORM** (`R = AO`, `G = Roughness`, `B = Metallic`, `A = 1`)
+    /// - `1` = **Unity HDRP/URP MaskMap** (`R = Metallic`, `G = AO`, `B = 0.5`, `A = 1 - Roughness`)
+    /// - `2` = **glTF MetallicRoughness** (`R = 1`, `G = Roughness`, `B = Metallic`, `A = 1`)
+    pub fn build_packed_export_tex(&self, preset_code: u32) -> Tex2D {
+        let w = self.width;
+        let h = self.height;
+        let mut out = Tex2D::new(w, h, [1.0, 1.0, 1.0, 1.0]);
+        let ao = &self.composite.ao.data;
+        let rg = &self.composite.roughness.data;
+        let mt = &self.composite.metallic.data;
+        let dst_p = out.data.as_mut_ptr() as usize;
+        parallel_for(out.data.len(), 4096, |s, e| unsafe {
+            let dst = dst_p as *mut [f32; 4];
+            for i in s..e {
+                let a = ao[i][0].clamp(0.0, 1.0);
+                let r = rg[i][0].clamp(0.0, 1.0);
+                let m = mt[i][0].clamp(0.0, 1.0);
+                *dst.add(i) = match preset_code {
+                    1 => [m, a, 0.5, (1.0 - r).clamp(0.0, 1.0)],
+                    2 => [1.0, r, m, 1.0],
+                    _ => [a, r, m, 1.0],
+                };
+            }
+        });
+        out
     }
 
     /// Sets a custom channel's fill value on a `Fill` layer.
