@@ -227,6 +227,10 @@ pub struct SurfaceRenderCache {
     pub tri_material_slots: Vec<u32>,
     pub bounds_min: [f32; 3],
     pub bounds_max: [f32; 3],
+    /// Per-render-vertex smoothing group id: vertices split ONLY by UV seams share the same group
+    /// so fast geometry updates never introduce hard shading creases across smooth UV seams.
+    normal_groups: Vec<u32>,
+    normal_group_count: usize,
     /// Intrusive per-mesh-vertex linked list into `self.vertices` for O(touched) UV-seamed sculpt updates.
     vert_to_render_head: Vec<u32>,
     vert_to_render_next: Vec<u32>,
@@ -357,7 +361,7 @@ impl SurfaceRenderCache {
                     dst.snorm8_tangent = s.snorm8_tangent;
                     dst.unorm8_color = s.unorm8_color;
                 }
-                recompute_split_normals(&mut self.vertices, &self.tri_indices);
+                recompute_split_normals(&mut self.vertices, &self.tri_indices, &self.normal_groups, self.normal_group_count);
             }
             self.cached_geom_gen = ggen;
             self.cached_attr_gen = agen;
@@ -384,6 +388,8 @@ impl SurfaceRenderCache {
         // Full topology/attribute rebuild with UV-seam + 45-degree auto-smooth crease normal splitting.
         self.vertices.clear();
         self.source_verts.clear();
+        self.normal_groups.clear();
+        self.normal_group_count = 0;
         self.tri_indices.clear();
         self.tri_material_slots.clear();
         self.vert_to_render_head.clear();
@@ -493,8 +499,11 @@ impl SurfaceRenderCache {
                 };
                 let mut map: std::collections::HashMap<(u32, u32, u32, u32), u32> =
                     std::collections::HashMap::with_capacity(vc + vc / 2);
+                let mut ngroup_map: std::collections::HashMap<(u32, u32), u32> =
+                    std::collections::HashMap::with_capacity(vc + vc / 4);
                 self.vertices.reserve(vc + vc / 2);
                 self.source_verts.reserve(vc + vc / 2);
+                self.normal_groups.reserve(vc + vc / 2);
                 self.tri_indices.reserve(tc * 3);
                 for c in 0..(tc * 3) {
                     let vi = mesh.geom.tri_indices[c];
@@ -512,12 +521,16 @@ impl SurfaceRenderCache {
                         v.uv0_u = uv[0];
                         v.uv0_v = uv[1];
                         v.oct_normal = oct;
+                        let ng_next = ngroup_map.len() as u32;
+                        let ng = *ngroup_map.entry((vi, oct)).or_insert(ng_next);
                         self.vertices.push(v);
                         self.source_verts.push(vi);
+                        self.normal_groups.push(ng);
                         idx
                     });
                     self.tri_indices.push(out_idx);
                 }
+                self.normal_group_count = ngroup_map.len();
                 self.is_identity = self.vertices.len() == vc
                     && self.source_verts.iter().enumerate().all(|(i, &sv)| sv == i as u32);
             }
@@ -714,10 +727,17 @@ fn compute_auto_smooth_corner_normals(
     out
 }
 
-/// Fast O(V + T) normal recomputation directly over already crease-split render vertices.
-fn recompute_split_normals(verts: &mut [crate::zig_ffi::MoonshineVertex48], tri_indices: &[u32]) {
+/// Fast O(V + T) normal recomputation preserving hard auto-smooth creases while keeping smooth UV seams welded.
+fn recompute_split_normals(
+    verts: &mut [crate::zig_ffi::MoonshineVertex48],
+    tri_indices: &[u32],
+    normal_groups: &[u32],
+    group_count: usize,
+) {
     let n = verts.len();
-    let mut accum = vec![[0.0f32; 3]; n];
+    let use_groups = normal_groups.len() == n && group_count > 0;
+    let accum_len = if use_groups { group_count } else { n };
+    let mut accum = vec![[0.0f32; 3]; accum_len];
     for tri in tri_indices.chunks_exact(3) {
         let i0 = tri[0] as usize;
         let i1 = tri[1] as usize;
@@ -738,12 +758,17 @@ fn recompute_split_normals(verts: &mut [crate::zig_ffi::MoonshineVertex48], tri_
         let cy = e1z * e2x - e1x * e2z;
         let cz = e1x * e2y - e1y * e2x;
         for idx in [i0, i1, i2] {
-            accum[idx][0] += cx;
-            accum[idx][1] += cy;
-            accum[idx][2] += cz;
+            let g = if use_groups { normal_groups[idx] as usize } else { idx };
+            if g < accum_len {
+                accum[g][0] += cx;
+                accum[g][1] += cy;
+                accum[g][2] += cz;
+            }
         }
     }
-    for (v, a) in verts.iter_mut().zip(accum.iter()) {
+    for (i, v) in verts.iter_mut().enumerate() {
+        let g = if use_groups { normal_groups[i] as usize } else { i };
+        let a = accum[g.min(accum_len - 1)];
         let len = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
         if len > 1e-12 {
             let inv = 1.0 / len;
@@ -1064,7 +1089,153 @@ pub fn raycast_scene(scene: &mut Scene, origin: [f32; 3], dir: [f32; 3], t_max: 
     best
 }
 
-/// Projects mesh elements through `view_proj * mesh.transform` and selects those inside NDC box `[min_ndc, max_ndc]`.
+/// Exact 2D NDC selection geometry supporting analytic point, segment, and polygon intersection
+/// so zero tiny or large elements are ever skipped when selecting.
+#[derive(Clone)]
+enum ScreenShape<'a> {
+    Box { lo: [f32; 2], hi: [f32; 2] },
+    Circle { center: [f32; 2], r2: f32, aspect: f32 },
+    Lasso { poly: &'a [[f32; 2]], bmin: [f32; 2], bmax: [f32; 2] },
+}
+
+impl<'a> ScreenShape<'a> {
+    #[inline]
+    fn sample_interior_point(&self) -> [f32; 2] {
+        match *self {
+            Self::Box { lo, hi } => [0.5 * (lo[0] + hi[0]), 0.5 * (lo[1] + hi[1])],
+            Self::Circle { center, .. } => center,
+            Self::Lasso { poly, .. } => poly[0],
+        }
+    }
+
+    #[inline]
+    fn contains_point(&self, p: [f32; 2]) -> bool {
+        match *self {
+            Self::Box { lo, hi } => p[0] >= lo[0] && p[0] <= hi[0] && p[1] >= lo[1] && p[1] <= hi[1],
+            Self::Circle { center, r2, aspect, .. } => {
+                let dx = (p[0] - center[0]) * aspect;
+                let dy = p[1] - center[1];
+                dx * dx + dy * dy <= r2
+            }
+            Self::Lasso { poly, bmin, bmax } => {
+                p[0] >= bmin[0] && p[0] <= bmax[0] && p[1] >= bmin[1] && p[1] <= bmax[1] && point_in_poly_2d(p, poly)
+            }
+        }
+    }
+
+    #[inline]
+    fn intersects_segment(&self, a: [f32; 2], b: [f32; 2]) -> bool {
+        if self.contains_point(a) || self.contains_point(b) {
+            return true;
+        }
+        match *self {
+            Self::Box { lo, hi } => segment_intersects_aabb_2d(a, b, lo, hi),
+            Self::Circle { center, r2, aspect, .. } => {
+                let ax = (a[0] - center[0]) * aspect;
+                let ay = a[1] - center[1];
+                let bx = (b[0] - center[0]) * aspect;
+                let by = b[1] - center[1];
+                let abx = bx - ax;
+                let aby = by - ay;
+                let ab2 = abx * abx + aby * aby;
+                let t = if ab2 > 1e-12 { (-(ax * abx + ay * aby) / ab2).clamp(0.0, 1.0) } else { 0.0 };
+                let cx = ax + abx * t;
+                let cy = ay + aby * t;
+                cx * cx + cy * cy <= r2
+            }
+            Self::Lasso { poly, bmin, bmax } => {
+                let smin_x = a[0].min(b[0]);
+                let smax_x = a[0].max(b[0]);
+                let smin_y = a[1].min(b[1]);
+                let smax_y = a[1].max(b[1]);
+                if smax_x < bmin[0] || smin_x > bmax[0] || smax_y < bmin[1] || smin_y > bmax[1] {
+                    return false;
+                }
+                let n = poly.len();
+                for i in 0..n {
+                    let p0 = poly[i];
+                    let p1 = poly[(i + 1) % n];
+                    if segments_intersect_2d(a, b, p0, p1) {
+                        return true;
+                    }
+                }
+                false
+            }
+        }
+    }
+
+    fn intersects_polygon(&self, pts: &[[f32; 2]]) -> bool {
+        if pts.is_empty() {
+            return false;
+        }
+        for &p in pts {
+            if self.contains_point(p) {
+                return true;
+            }
+        }
+        let n = pts.len();
+        for i in 0..n {
+            if self.intersects_segment(pts[i], pts[(i + 1) % n]) {
+                return true;
+            }
+        }
+        // Also catch the case where the entire selection shape lies strictly inside a large face!
+        n >= 3 && point_in_poly_2d(self.sample_interior_point(), pts)
+    }
+}
+
+/// Exact Liang-Barsky 2D segment vs AABB intersection test.
+#[inline]
+fn segment_intersects_aabb_2d(a: [f32; 2], b: [f32; 2], lo: [f32; 2], hi: [f32; 2]) -> bool {
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    let mut t0 = 0.0f32;
+    let mut t1 = 1.0f32;
+    let checks = [(-dx, a[0] - lo[0]), (dx, hi[0] - a[0]), (-dy, a[1] - lo[1]), (dy, hi[1] - a[1])];
+    for (p, q) in checks {
+        if p.abs() < 1e-12 {
+            if q < 0.0 {
+                return false;
+            }
+        } else {
+            let r = q / p;
+            if p < 0.0 {
+                if r > t1 { return false; }
+                if r > t0 { t0 = r; }
+            } else {
+                if r < t0 { return false; }
+                if r < t1 { t1 = r; }
+            }
+        }
+    }
+    t0 <= t1
+}
+
+#[inline]
+fn orient2d(a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> f32 {
+    (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+}
+
+#[inline]
+fn segments_intersect_2d(a: [f32; 2], b: [f32; 2], c: [f32; 2], d: [f32; 2]) -> bool {
+    let o1 = orient2d(a, b, c);
+    let o2 = orient2d(a, b, d);
+    let o3 = orient2d(c, d, a);
+    let o4 = orient2d(c, d, b);
+    if (o1 > 0.0 && o2 < 0.0 || o1 < 0.0 && o2 > 0.0) && (o3 > 0.0 && o4 < 0.0 || o3 < 0.0 && o4 > 0.0) {
+        return true;
+    }
+    let on_seg = |p: [f32; 2], q: [f32; 2], r: [f32; 2]| -> bool {
+        r[0] >= p[0].min(q[0]) - 1e-6 && r[0] <= p[0].max(q[0]) + 1e-6
+            && r[1] >= p[1].min(q[1]) - 1e-6 && r[1] <= p[1].max(q[1]) + 1e-6
+    };
+    (o1.abs() < 1e-6 && on_seg(a, b, c))
+        || (o2.abs() < 1e-6 && on_seg(a, b, d))
+        || (o3.abs() < 1e-6 && on_seg(c, d, a))
+        || (o4.abs() < 1e-6 && on_seg(c, d, b))
+}
+
+/// Projects mesh elements through `view_proj * mesh.transform` and selects ALL elements intersecting NDC box `[min_ndc, max_ndc]`.
 #[allow(clippy::too_many_arguments)]
 pub fn select_in_screen_box(
     mesh: &mut Mesh,
@@ -1077,13 +1248,10 @@ pub fn select_in_screen_box(
 ) -> u32 {
     let lo = [min_ndc[0].min(max_ndc[0]), min_ndc[1].min(max_ndc[1])];
     let hi = [min_ndc[0].max(max_ndc[0]), min_ndc[1].max(max_ndc[1])];
-    select_screen_predicate(mesh, view_proj, domain, op, xray, |ndc| {
-        ndc[0] >= lo[0] && ndc[0] <= hi[0] && ndc[1] >= lo[1] && ndc[1] <= hi[1]
-    })
+    select_screen_shape(mesh, view_proj, domain, op, xray, &ScreenShape::Box { lo, hi })
 }
 
-/// Selects elements whose projected NDC position lies inside the screen circle `(center_ndc, radius_ndc)`
-/// (accounting for viewport `aspect = width / height`).
+/// Selects ALL elements intersecting the screen circle `(center_ndc, radius_ndc)` (accounting for viewport `aspect`).
 #[allow(clippy::too_many_arguments)]
 pub fn select_in_screen_circle(
     mesh: &mut Mesh,
@@ -1100,16 +1268,12 @@ pub fn select_in_screen_circle(
     {
         return 0;
     }
-    let r2 = radius_ndc * radius_ndc;
     let asp = aspect.max(1e-4);
-    select_screen_predicate(mesh, view_proj, domain, op, xray, |ndc| {
-        let dx = (ndc[0] - center_ndc[0]) * asp;
-        let dy = ndc[1] - center_ndc[1];
-        dx * dx + dy * dy <= r2
-    })
+    let shape = ScreenShape::Circle { center: center_ndc, r2: radius_ndc * radius_ndc, aspect: asp };
+    select_screen_shape(mesh, view_proj, domain, op, xray, &shape)
 }
 
-/// Selects elements whose projected NDC position lies inside the arbitrary 2D lasso polygon `poly_ndc`.
+/// Selects ALL elements intersecting the arbitrary 2D lasso polygon `poly_ndc`.
 pub fn select_in_screen_lasso(
     mesh: &mut Mesh,
     view_proj: &[f32; 16],
@@ -1127,25 +1291,18 @@ pub fn select_in_screen_lasso(
         bmin[0] = bmin[0].min(p[0]); bmin[1] = bmin[1].min(p[1]);
         bmax[0] = bmax[0].max(p[0]); bmax[1] = bmax[1].max(p[1]);
     }
-    select_screen_predicate(mesh, view_proj, domain, op, xray, |ndc| {
-        if ndc[0] < bmin[0] || ndc[0] > bmax[0] || ndc[1] < bmin[1] || ndc[1] > bmax[1] {
-            return false;
-        }
-        point_in_poly_2d(ndc, poly_ndc)
-    })
+    let shape = ScreenShape::Lasso { poly: poly_ndc, bmin, bmax };
+    select_screen_shape(mesh, view_proj, domain, op, xray, &shape)
 }
 
-fn select_screen_predicate<F>(
+fn select_screen_shape(
     mesh: &mut Mesh,
     view_proj: &[f32; 16],
     domain: SelectionDomain,
     op: SelectOpMode,
     xray: bool,
-    pred: F,
-) -> u32
-where
-    F: Fn([f32; 2]) -> bool + Sync,
-{
+    shape: &ScreenShape<'_>,
+) -> u32 {
     if !view_proj.iter().all(|v| v.is_finite()) {
         return 0;
     }
@@ -1168,7 +1325,7 @@ where
                 for i in s..e {
                     let p = [px[i], py[i], pz[i]];
                     let Some(ndc) = project_clip(&mvp, p) else { continue; };
-                    if !pred([ndc[0], ndc[1]]) { continue; }
+                    if !shape.contains_point([ndc[0], ndc[1]]) { continue; }
                     if let Some(ref inv) = inv_mvp {
                         let eye = project_point(inv, [ndc[0], ndc[1], -1.0]);
                         let d = [p[0] - eye[0], p[1] - eye[1], p[2] - eye[2]];
@@ -1212,14 +1369,16 @@ where
                 let ei = e as usize;
                 let a = hm.edge_v0[ei] as usize;
                 let b = hm.edge_v1[ei] as usize;
-                let p = [
-                    0.5 * (geom.px[a] + geom.px[b]),
-                    0.5 * (geom.py[a] + geom.py[b]),
-                    0.5 * (geom.pz[a] + geom.pz[b]),
-                ];
-                let Some(ndc) = project_clip(&mvp, p) else { continue; };
-                if !pred([ndc[0], ndc[1]]) { continue; }
+                let pa = [geom.px[a], geom.py[a], geom.pz[a]];
+                let pb = [geom.px[b], geom.py[b], geom.pz[b]];
+                let Some(na) = project_clip(&mvp, pa) else { continue; };
+                let Some(nb) = project_clip(&mvp, pb) else { continue; };
+                if !shape.intersects_segment([na[0], na[1]], [nb[0], nb[1]]) {
+                    continue;
+                }
                 if let Some(ref inv) = inv_mvp {
+                    let p = [0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1]), 0.5 * (pa[2] + pb[2])];
+                    let Some(ndc) = project_clip(&mvp, p) else { continue; };
                     let eye = project_point(inv, [ndc[0], ndc[1], -1.0]);
                     let d = [p[0] - eye[0], p[1] - eye[1], p[2] - eye[2]];
                     let dist = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
@@ -1257,20 +1416,34 @@ where
             let geom = &mesh.geom;
             let rbvh = &mesh.ray_bvh;
             let mut ring = Vec::with_capacity(8);
+            let mut proj_ring: Vec<[f32; 2]> = Vec::with_capacity(8);
             for f in hm.face_alive.iter_ones() {
                 hm.face_vertices(f, &mut ring);
                 if ring.is_empty() { continue; }
+                proj_ring.clear();
                 let mut p = [0.0f32; 3];
+                let mut all_valid = true;
                 for &v in &ring {
                     let vi = v as usize;
-                    p[0] += geom.px[vi]; p[1] += geom.py[vi]; p[2] += geom.pz[vi];
+                    let vp = [geom.px[vi], geom.py[vi], geom.pz[vi]];
+                    p[0] += vp[0]; p[1] += vp[1]; p[2] += vp[2];
+                    if let Some(ndc) = project_clip(&mvp, vp) {
+                        proj_ring.push([ndc[0], ndc[1]]);
+                    } else {
+                        all_valid = false;
+                    }
                 }
                 let inv_n = 1.0 / ring.len() as f32;
                 p = [p[0] * inv_n, p[1] * inv_n, p[2] * inv_n];
-                let Some(ndc) = project_clip(&mvp, p) else { continue; };
-                if !pred([ndc[0], ndc[1]]) { continue; }
+                let Some(c_ndc) = project_clip(&mvp, p) else { continue; };
+                let inside_shape = if all_valid && !proj_ring.is_empty() {
+                    shape.contains_point([c_ndc[0], c_ndc[1]]) || shape.intersects_polygon(&proj_ring)
+                } else {
+                    shape.contains_point([c_ndc[0], c_ndc[1]])
+                };
+                if !inside_shape { continue; }
                 if let Some(ref inv) = inv_mvp {
-                    let eye = project_point(inv, [ndc[0], ndc[1], -1.0]);
+                    let eye = project_point(inv, [c_ndc[0], c_ndc[1], -1.0]);
                     let d = [p[0] - eye[0], p[1] - eye[1], p[2] - eye[2]];
                     let dist = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
                     if dist > 1e-4 {

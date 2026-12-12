@@ -49,6 +49,129 @@ fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     ]
 }
 
+/// Detects the active UDIM grid `(tile_cols, tile_rows)` occupied by `mesh`'s UV0 triangles.
+/// Returns `(1, 1)` for standard single-tile meshes, or `(cols, rows)` up to `(10, 4)` for multi-tile UDIM assets.
+pub fn detect_mesh_udim_grid(mesh: &Mesh) -> (u32, u32) {
+    let tc = mesh.geom.tri_count();
+    if tc == 0 {
+        return (1, 1);
+    }
+    let corner_uvs = mesh.attrs.get_vec2(AttrDomain::Corner, semantic::UV0).filter(|u| u.len() == tc * 3);
+    let vert_uvs = mesh.attrs.get_vec2(AttrDomain::Vertex, semantic::UV0);
+    let mut max_u = 0i32;
+    let mut max_v = 0i32;
+    for t in 0..tc {
+        let tb = t * 3;
+        let uvs = if let Some(cu) = corner_uvs {
+            [cu[tb], cu[tb + 1], cu[tb + 2]]
+        } else if let Some(vu) = vert_uvs {
+            let (a, b, c) = (
+                mesh.geom.tri_indices[tb] as usize,
+                mesh.geom.tri_indices[tb + 1] as usize,
+                mesh.geom.tri_indices[tb + 2] as usize,
+            );
+            if a >= vu.len() || b >= vu.len() || c >= vu.len() {
+                continue;
+            }
+            [vu[a], vu[b], vu[c]]
+        } else {
+            continue;
+        };
+        let mu = (uvs[0][0] + uvs[1][0] + uvs[2][0]) * (1.0 / 3.0);
+        let mv = (uvs[0][1] + uvs[1][1] + uvs[2][1]) * (1.0 / 3.0);
+        if mu.is_finite() && mv.is_finite() {
+            max_u = max_u.max((mu.floor() as i32).clamp(0, 9));
+            max_v = max_v.max((mv.floor() as i32).clamp(0, 3));
+        }
+    }
+    ((max_u + 1) as u32, (max_v + 1) as u32)
+}
+
+/// Maps a triangle's 3 UV coordinates into pixel coordinates inside a `(tile_cols × tile_rows)` UDIM atlas.
+/// Single-tile stacks (`1 × 1`) keep standard wrapping; multi-tile UDIM stacks isolate each tile cleanly.
+#[inline]
+pub fn tri_uvs_to_atlas_px(uvs: [[f32; 2]; 3], w: u32, h: u32, tile_cols: u32, tile_rows: u32) -> [[f32; 2]; 3] {
+    let cols = tile_cols.max(1);
+    let rows = tile_rows.max(1);
+    if cols == 1 && rows == 1 {
+        let wf = w as f32;
+        let hf = h as f32;
+        return [
+            [uvs[0][0].rem_euclid(1.0) * wf, uvs[0][1].rem_euclid(1.0) * hf],
+            [uvs[1][0].rem_euclid(1.0) * wf, uvs[1][1].rem_euclid(1.0) * hf],
+            [uvs[2][0].rem_euclid(1.0) * wf, uvs[2][1].rem_euclid(1.0) * hf],
+        ];
+    }
+    let tile_w = (w / cols).max(1) as f32;
+    let tile_h = (h / rows).max(1) as f32;
+    let mu = (uvs[0][0] + uvs[1][0] + uvs[2][0]) * (1.0 / 3.0);
+    let mv = (uvs[0][1] + uvs[1][1] + uvs[2][1]) * (1.0 / 3.0);
+    let tu = (mu.floor() as i32).clamp(0, cols as i32 - 1) as f32;
+    let tv = (mv.floor() as i32).clamp(0, rows as i32 - 1) as f32;
+    let map_pt = |uv: [f32; 2]| -> [f32; 2] {
+        let lu = (uv[0] - tu).clamp(0.0, 1.0);
+        let lv = (uv[1] - tv).clamp(0.0, 1.0);
+        [(tu + lu) * tile_w, (tv + lv) * tile_h]
+    };
+    [map_pt(uvs[0]), map_pt(uvs[1]), map_pt(uvs[2])]
+}
+
+#[inline]
+fn uv_to_atlas_px(uv: [f32; 2], w: u32, h: u32, tile_cols: u32, tile_rows: u32) -> (usize, usize) {
+    let cols = tile_cols.max(1);
+    let rows = tile_rows.max(1);
+    if cols == 1 && rows == 1 {
+        let px = ((uv[0].rem_euclid(1.0) * w as f32) as usize).min(w as usize - 1);
+        let py = ((uv[1].rem_euclid(1.0) * h as f32) as usize).min(h as usize - 1);
+        return (px, py);
+    }
+    let tile_w = (w / cols).max(1) as f32;
+    let tile_h = (h / rows).max(1) as f32;
+    let tu = (uv[0].floor() as i32).clamp(0, cols as i32 - 1) as f32;
+    let tv = (uv[1].floor() as i32).clamp(0, rows as i32 - 1) as f32;
+    let lu = (uv[0] - tu).clamp(0.0, 0.999_99);
+    let lv = (uv[1] - tv).clamp(0.0, 0.999_99);
+    let px = (((tu + lu) * tile_w) as usize).min(w as usize - 1);
+    let py = (((tv + lv) * tile_h) as usize).min(h as usize - 1);
+    (px, py)
+}
+
+#[inline]
+fn smoothstep01(t: f32) -> f32 {
+    let x = t.clamp(0.0, 1.0);
+    x * x * (3.0 - 2.0 * x)
+}
+
+/// Seamless texture sampling with configurable Hermite tile-edge crossfade (`edge_blend` in `0..0.45`).
+/// Eliminates visible rectangular tile grid seams even on non-tileable textures.
+#[inline]
+fn sample_tex2d_seamless(tex: &Tex2D, u: f32, v: f32, edge_blend: f32) -> [f32; 4] {
+    if edge_blend <= 1e-4 {
+        return tex.sample_wrap(u, v);
+    }
+    let b = edge_blend.clamp(0.0, 0.45);
+    let fu = u.rem_euclid(1.0);
+    let fv = v.rem_euclid(1.0);
+    let du = fu.min(1.0 - fu);
+    let dv = fv.min(1.0 - fv);
+    let wu = if du < b { 0.5 * (1.0 - smoothstep01(du / b)) } else { 0.0 };
+    let wv = if dv < b { 0.5 * (1.0 - smoothstep01(dv / b)) } else { 0.0 };
+    let c00 = tex.sample_wrap(fu, fv);
+    if wu <= 1e-5 && wv <= 1e-5 {
+        return c00;
+    }
+    let c10 = if wu > 1e-5 { tex.sample_wrap(fu + 0.5, fv) } else { c00 };
+    let c01 = if wv > 1e-5 { tex.sample_wrap(fu, fv + 0.5) } else { c00 };
+    let c11 = if wu > 1e-5 && wv > 1e-5 { tex.sample_wrap(fu + 0.5, fv + 0.5) } else { c00 };
+    let mut out = [0.0f32; 4];
+    for k in 0..4 {
+        let a = c00[k] * (1.0 - wu) + c10[k] * wu;
+        let c = c01[k] * (1.0 - wu) + c11[k] * wu;
+        out[k] = a * (1.0 - wv) + c * wv;
+    }
+    out
+}
+
 /// Fast frontier morphological dilation on a `Tex2D` given a binary UV coverage buffer `cov` (`1` = covered).
 pub fn dilate_tex2d(tex: &mut Tex2D, coverage: &[u8], margin_px: u32) {
     dilate_tex2d_batch(&mut [tex], coverage, margin_px);
@@ -207,6 +330,19 @@ pub fn bake_mesh_maps(
     ao_rays: u32,
     seam_dilation_px: u32,
 ) -> HashMap<MeshMapKind, Tex2D> {
+    bake_mesh_maps_udim(mesh, width, height, 1, 1, ao_rays, seam_dilation_px)
+}
+
+/// Multi-Tile UDIM Mesh Map Baker: bakes all 7 mesh maps across a `(udim_cols × udim_rows)` UDIM atlas!
+pub fn bake_mesh_maps_udim(
+    mesh: &mut Mesh,
+    width: u32,
+    height: u32,
+    udim_cols: u32,
+    udim_rows: u32,
+    ao_rays: u32,
+    seam_dilation_px: u32,
+) -> HashMap<MeshMapKind, Tex2D> {
     mesh.geom.ensure_adjacency();
     mesh.geom.recompute_aabb();
     mesh.ensure_ray_bvh();
@@ -281,8 +417,7 @@ pub fn bake_mesh_maps(
         inv_d: f32,
         x0: u32, x1: u32, y0: u32, y1: u32,
     }
-    let wf = w as f32;
-    let hf = h as f32;
+    let _ = (w, h);
     let mut btris = Vec::with_capacity(tc);
     for t in 0..tc {
         let tb = t * 3;
@@ -295,9 +430,7 @@ pub fn bake_mesh_maps(
         } else {
             continue;
         };
-        let p0 = [uvs[0][0].rem_euclid(1.0) * wf, uvs[0][1].rem_euclid(1.0) * hf];
-        let p1 = [uvs[1][0].rem_euclid(1.0) * wf, uvs[1][1].rem_euclid(1.0) * hf];
-        let p2 = [uvs[2][0].rem_euclid(1.0) * wf, uvs[2][1].rem_euclid(1.0) * hf];
+        let [p0, p1, p2] = tri_uvs_to_atlas_px(uvs, w, h, udim_cols, udim_rows);
         let denom = (p1[1] - p2[1]) * (p0[0] - p2[0]) + (p2[0] - p1[0]) * (p0[1] - p2[1]);
         if denom.abs() < 1e-8 { continue; }
         let fid = g.tri_to_face.get(t).copied().unwrap_or(t as u32) as usize;
@@ -700,6 +833,7 @@ pub enum PolygonFillMode {
     Face = 1,
     UvIsland = 2,
     ConnectedMesh = 3,
+    FaceGroup = 4,
 }
 
 #[repr(u32)]
@@ -844,6 +978,8 @@ pub enum MaskEffectOp {
     },
     /// 1-Click Color Selection mask against baked `IdMap`.
     IdColorSelect { target_color: [f32; 3], tolerance: f32 },
+    /// Non-destructive Face Group (`FACE_SET`) mask against baked `IdMap` with optional edge feathering (`feather_px`).
+    FaceGroupSelect { group_id: i32, feather_px: f32 },
     /// Filter applied directly to the mask (`Levels`, `HistogramScan`, `Blur`, `SlopeBlur`, `Invert`).
     Filter(LayerFilter),
 }
@@ -1078,6 +1214,23 @@ fn eval_mask_generator(
                 }
             });
         }
+        MaskEffectOp::FaceGroupSelect { group_id, feather_px } => {
+            let idm = mesh_maps.get(&MeshMapKind::IdMap);
+            let target = id_to_color(*group_id as u32);
+            let tol = 0.03f32;
+            parallel_for(n, 4096, |s, e| unsafe {
+                let dst = dst_p as *mut [f32; 4];
+                for i in s..e {
+                    let c = idm.map(|m| m.data[i]).unwrap_or([0.0; 4]);
+                    let d = (c[0] - target[0]).abs() + (c[1] - target[1]).abs() + (c[2] - target[2]).abs();
+                    let v = if d <= tol { 1.0 } else { 0.0 };
+                    *dst.add(i) = [v, v, v, 1.0];
+                }
+            });
+            if *feather_px > 0.25 {
+                out = eval_gaussian_blur(&out, feather_px.clamp(0.25, 24.0));
+            }
+        }
         MaskEffectOp::Filter(_) => {}
     }
     out
@@ -1129,6 +1282,12 @@ pub struct MaterialLayer {
     pub projection: ProjectionMode,
     pub triplanar_hardness: f32,
     pub projection_tiling: f32,
+    /// UV offset `(u, v)` applied to Fill & procedural projection coordinates.
+    pub uv_offset: [f32; 2],
+    /// UV rotation (radians) applied to Fill & procedural projection coordinates.
+    pub uv_rotation_rad: f32,
+    /// Seamless tile-edge Hermite crossfade width (`0.0..0.45`) eliminating rectangular tile borders.
+    pub tile_edge_blend: f32,
     pub kind: MaterialLayerKind,
     pub mask: MaskStack,
     pub filters: Vec<LayerFilter>,
@@ -1221,12 +1380,50 @@ struct StrokeAnchorFrame {
     bitangent: [f32; 3],
 }
 
+/// Compact Substance-Painter-grade projected 3D brush stroke record (`12 bytes/dab`).
+/// Enables lossless resolution changes (`512 -> 1K -> 2K -> 4K`), UDIM repacking, and UV re-unwrapping
+/// by cleanly re-projecting every recorded 3D stroke onto the updated UV layout!
+#[derive(Debug, Clone)]
+pub struct RecordedPaintStroke {
+    pub layer_id: u32,
+    pub brush: MultiChannelBrush,
+    pub alignment: BrushAlignment,
+    pub tiling: f32,
+    pub sym_origin: [f32; 3],
+    pub radial_count: u32,
+    pub radial_axis: u32,
+    pub eraser: bool,
+    pub face_group: Option<i32>,
+    pub brush_alpha: Option<BrushTextureStamp>,
+    pub brush_angle_rad: f32,
+    pub maps: Option<std::sync::Arc<PbrTextureSet>>,
+    pub dabs: Vec<[f32; 3]>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct UvSeamPair {
+    idx_a: u32,
+    idx_b: u32,
+    dir_a: [f32; 2],
+    in_a: [f32; 2],
+    dir_b: [f32; 2],
+    in_b: [f32; 2],
+}
+
 /// Complete Photoshop / Substance Painter / Substance Designer Layered PBR Material Stack
-/// with **16-bit/32-bit HDR color depths**, **ACEScg/Rec.2020/sRGB color spaces**, and **arbitrary Custom Channels**!
+/// with **16-bit/32-bit HDR color depths**, **ACEScg/Rec.2020/sRGB color spaces**, **Multi-Tile UDIMs**,
+/// **Face Group isolation/masking**, **3D cross-seam edge blending**, and **arbitrary Custom Channels**!
 #[derive(Debug, Clone)]
 pub struct MaterialLayerStack {
     pub width: u32,
     pub height: u32,
+    /// Active UDIM atlas grid `(udim_cols × udim_rows)` where each tile has size `(width/udim_cols, height/udim_rows)`.
+    pub udim_cols: u32,
+    pub udim_rows: u32,
+    /// Optional Face Group (`FACE_SET`) filter isolating 3D paint/mask/smudge strokes to one group.
+    pub active_face_group: Option<i32>,
+    /// 3D cross-seam edge feathering radius in texels (`0 = off`, default `2`, max `8`).
+    pub seam_blend_px: u32,
     /// Target export/working color depth (`U8Srgb`, `U8Linear`, `U16Unorm`, `F16Half`, `F32Float`).
     pub color_depth: ColorDepth,
     /// Working color space (`LinearSrgb`, `Srgb`, `AcesCg`, `LinearRec2020`).
@@ -1251,6 +1448,8 @@ pub struct MaterialLayerStack {
     /// Cached 6-pixel UV seam gutter source map (`u32::MAX` = interior UV texel or distant empty gutter;
     /// otherwise nearest interior UV texel index to copy from after compositing, eliminating all UV seam lines).
     uv_gutter_source: Vec<u32>,
+    uv_inside_mask: Vec<u8>,
+    uv_seam_pairs: Vec<UvSeamPair>,
     uv_gutter_key: (usize, usize, u64),
     /// Active multi-dab interactive paint stroke recorder (flushed into one atomic `MaterialUndoPatch` on stroke end).
     stroke_undo: Option<ActivePaintStrokeUndo>,
@@ -1262,6 +1461,10 @@ pub struct MaterialLayerStack {
     pub brush_alpha: Option<BrushTextureStamp>,
     /// Tangent-plane rotation angle (radians) for `brush_alpha` stamping.
     pub brush_angle_rad: f32,
+    /// Non-destructive projected 3D brush stroke records for lossless resolution/UV/UDIM re-projection!
+    pub recorded_strokes: Vec<RecordedPaintStroke>,
+    active_recorded_stroke: Option<RecordedPaintStroke>,
+    replaying_strokes: bool,
     /// O(dirty) Undo / Redo history stacks for interactive painting & mask strokes!
     pub undo_stack: Vec<MaterialUndoPatch>,
     pub redo_stack: Vec<MaterialUndoPatch>,
@@ -1269,11 +1472,22 @@ pub struct MaterialLayerStack {
 
 impl MaterialLayerStack {
     pub fn new(width: u32, height: u32) -> Self {
-        let w = width.max(1);
-        let h = height.max(1);
+        Self::new_udim(width, height, 1, 1)
+    }
+
+    /// Creates a multi-tile UDIM Material Layer Stack with `(cols × rows)` tiles of `(tile_w × tile_h)` each.
+    pub fn new_udim(tile_w: u32, tile_h: u32, cols: u32, rows: u32) -> Self {
+        let udim_cols = cols.clamp(1, 10);
+        let udim_rows = rows.clamp(1, 4);
+        let w = tile_w.max(1) * udim_cols;
+        let h = tile_h.max(1) * udim_rows;
         Self {
             width: w,
             height: h,
+            udim_cols,
+            udim_rows,
+            active_face_group: None,
+            seam_blend_px: 2,
             color_depth: ColorDepth::F16Half,
             color_space: ColorSpace::LinearSrgb,
             hdr_unclamped: true,
@@ -1287,15 +1501,89 @@ impl MaterialLayerStack {
             dirty_rect: Some([0, 0, w, h]),
             last_eval_rect: Some([0, 0, w, h]),
             uv_gutter_source: Vec::new(),
+            uv_inside_mask: Vec::new(),
+            uv_seam_pairs: Vec::new(),
             uv_gutter_key: (0, 0, 0),
             stroke_undo: None,
             stroke_anchors: Vec::new(),
             brush_alignment: BrushAlignment::ModelAligned,
             brush_alpha: None,
             brush_angle_rad: 0.0,
+            recorded_strokes: Vec::new(),
+            active_recorded_stroke: None,
+            replaying_strokes: false,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
         }
+    }
+
+    pub fn tile_width(&self) -> u32 {
+        (self.width / self.udim_cols.max(1)).max(1)
+    }
+
+    pub fn tile_height(&self) -> u32 {
+        (self.height / self.udim_rows.max(1)).max(1)
+    }
+
+    /// Updates projection, UV tiling, offset, rotation, triplanar blend hardness, and seamless tile-edge blend.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_layer_uv_transform(
+        &mut self,
+        layer_id: u32,
+        projection: ProjectionMode,
+        tiling: f32,
+        offset_u: f32,
+        offset_v: f32,
+        rotation_rad: f32,
+        triplanar_hardness: f32,
+        tile_edge_blend: f32,
+    ) -> bool {
+        let Some(layer) = self.get_layer_mut(layer_id) else {
+            return false;
+        };
+        layer.projection = projection;
+        layer.projection_tiling = tiling.clamp(0.05, 64.0);
+        layer.uv_offset = [offset_u, offset_v];
+        layer.uv_rotation_rad = rotation_rad;
+        layer.triplanar_hardness = triplanar_hardness.clamp(0.5, 16.0);
+        layer.tile_edge_blend = tile_edge_blend.clamp(0.0, 0.45);
+        if let MaterialLayerKind::Fill { projection: fp, tiling: ft, .. } = &mut layer.kind {
+            *fp = projection;
+            *ft = layer.projection_tiling;
+        }
+        layer.cache_dirty = true;
+        self.mark_full_dirty();
+        true
+    }
+
+    /// Extracts a single UDIM tile `(tile_u, tile_v)` from a composited channel (`0=BaseColor, 1=Metallic,
+    /// 2=Roughness, 3=Height, 4=Normal, 5=AO, 6=Emissive`) for standard `<name>.1001.png` UDIM export.
+    pub fn extract_udim_tile_tex(&self, channel_code: u32, tile_u: u32, tile_v: u32) -> Option<Tex2D> {
+        if tile_u >= self.udim_cols || tile_v >= self.udim_rows {
+            return None;
+        }
+        let src = match channel_code {
+            0 => &self.composite.base_color,
+            1 => &self.composite.metallic,
+            2 => &self.composite.roughness,
+            3 => &self.composite.height,
+            4 => &self.composite.normal,
+            5 => &self.composite.ao,
+            6 => &self.composite.emissive,
+            _ => return None,
+        };
+        let tw = self.tile_width();
+        let th = self.tile_height();
+        let ox = tile_u * tw;
+        let oy = tile_v * th;
+        let wu = self.width as usize;
+        let mut out = Tex2D::new(tw, th, [0.0, 0.0, 0.0, 1.0]);
+        for y in 0..th {
+            let src_off = (oy + y) as usize * wu + ox as usize;
+            let dst_off = (y * tw) as usize;
+            out.data[dst_off..dst_off + tw as usize].copy_from_slice(&src.data[src_off..src_off + tw as usize]);
+        }
+        Some(out)
     }
 
     /// Builds and caches a 6-pixel outward UV seam gutter source map for `mesh` so every UV island
@@ -1337,13 +1625,27 @@ impl MaterialLayerStack {
         self.uv_gutter_key = key;
         let w = self.width;
         let h = self.height;
+        let cols = self.udim_cols.max(1);
+        let rows = self.udim_rows.max(1);
+        let tile_w = self.tile_width() as i32;
+        let tile_h = self.tile_height() as i32;
         let wu = w as usize;
         let hu = h as usize;
-        let wf = w as f32;
-        let hf = h as f32;
 
         let mut inside = vec![0u8; total];
         let g = &mesh.geom;
+        // Track undirected 3D edges -> first triangle's UV edge & inward normal to detect all 3D UV seams!
+        #[derive(Clone, Copy)]
+        struct SeamEdgeHalf {
+            p0: [f32; 2],
+            p1: [f32; 2],
+            opp: [f32; 2],
+            dir: [f32; 2],
+            inward: [f32; 2],
+        }
+        let mut edge_map: HashMap<(u32, u32), SeamEdgeHalf> = HashMap::with_capacity(tc * 2);
+        let mut seam_pairs: Vec<UvSeamPair> = Vec::new();
+
         for t in 0..tc {
             let tb = t * 3;
             let uvs = if let Some(cu) = uv_slice {
@@ -1355,9 +1657,7 @@ impl MaterialLayerStack {
             } else {
                 continue;
             };
-            let p0 = [uvs[0][0].rem_euclid(1.0) * wf, uvs[0][1].rem_euclid(1.0) * hf];
-            let p1 = [uvs[1][0].rem_euclid(1.0) * wf, uvs[1][1].rem_euclid(1.0) * hf];
-            let p2 = [uvs[2][0].rem_euclid(1.0) * wf, uvs[2][1].rem_euclid(1.0) * hf];
+            let [p0, p1, p2] = tri_uvs_to_atlas_px(uvs, w, h, cols, rows);
             let denom = (p1[1] - p2[1]) * (p0[0] - p2[0]) + (p2[0] - p1[0]) * (p0[1] - p2[1]);
             if denom.abs() < 1e-8 { continue; }
             let inv_d = 1.0 / denom;
@@ -1384,28 +1684,109 @@ impl MaterialLayerStack {
                     l1 += dl1_dx;
                 }
             }
+
+            // Record 3D seam edge pairings (catches both intra-tile UV seams AND cross-UDIM-tile seams!).
+            let verts = [g.tri_indices[tb], g.tri_indices[tb + 1], g.tri_indices[tb + 2]];
+            let pts = [p0, p1, p2];
+            for e in 0..3 {
+                let e1 = (e + 1) % 3;
+                let opp = (e + 2) % 3;
+                let (va, vb) = (verts[e], verts[e1]);
+                let (ep0, ep1) = if va < vb { (pts[e], pts[e1]) } else { (pts[e1], pts[e]) };
+                let key = if va < vb { (va, vb) } else { (vb, va) };
+                let edx = ep1[0] - ep0[0];
+                let edy = ep1[1] - ep0[1];
+                let elen = (edx * edx + edy * edy).sqrt().max(1e-5);
+                let mut nrm = [-edy / elen, edx / elen];
+                let mid = [(ep0[0] + ep1[0]) * 0.5, (ep0[1] + ep1[1]) * 0.5];
+                let to_opp = [pts[opp][0] - mid[0], pts[opp][1] - mid[1]];
+                if nrm[0] * to_opp[0] + nrm[1] * to_opp[1] < 0.0 {
+                    nrm = [-nrm[0], -nrm[1]];
+                }
+                let half = SeamEdgeHalf {
+                    p0: ep0,
+                    p1: ep1,
+                    opp: pts[opp],
+                    dir: [edx / elen, edy / elen],
+                    inward: nrm,
+                };
+                if let Some(other) = edge_map.remove(&key) {
+                    let diff0 = (other.p0[0] - half.p0[0]).abs() + (other.p0[1] - half.p0[1]).abs();
+                    let diff1 = (other.p1[0] - half.p1[0]).abs() + (other.p1[1] - half.p1[1]).abs();
+                    if diff0 > 0.75 || diff1 > 0.75 {
+                        let len_a = ((other.p1[0] - other.p0[0]).hypot(other.p1[1] - other.p0[1])).max(1.0);
+                        let len_b = ((half.p1[0] - half.p0[0]).hypot(half.p1[1] - half.p0[1])).max(1.0);
+                        let steps = (len_a.max(len_b).ceil() as usize).clamp(1, 512);
+                        let cen_a = [
+                            (other.p0[0] + other.p1[0] + other.opp[0]) * (1.0 / 3.0),
+                            (other.p0[1] + other.p1[1] + other.opp[1]) * (1.0 / 3.0),
+                        ];
+                        let cen_b = [
+                            (half.p0[0] + half.p1[0] + half.opp[0]) * (1.0 / 3.0),
+                            (half.p0[1] + half.p1[1] + half.opp[1]) * (1.0 / 3.0),
+                        ];
+                        for s in 0..steps {
+                            let frac = (s as f32 + 0.5) / steps as f32;
+                            let ea = [
+                                other.p0[0] + (other.p1[0] - other.p0[0]) * frac,
+                                other.p0[1] + (other.p1[1] - other.p0[1]) * frac,
+                            ];
+                            let eb = [
+                                half.p0[0] + (half.p1[0] - half.p0[0]) * frac,
+                                half.p0[1] + (half.p1[1] - half.p0[1]) * frac,
+                            ];
+                            let da = [cen_a[0] - ea[0], cen_a[1] - ea[1]];
+                            let da_len = da[0].hypot(da[1]).max(1e-5);
+                            let step_a = da_len.min(0.6);
+                            let db = [cen_b[0] - eb[0], cen_b[1] - eb[1]];
+                            let db_len = db[0].hypot(db[1]).max(1e-5);
+                            let step_b = db_len.min(0.6);
+                            let ax = ((ea[0] + da[0] / da_len * step_a).floor() as i32).clamp(0, w as i32 - 1) as usize;
+                            let ay = ((ea[1] + da[1] / da_len * step_a).floor() as i32).clamp(0, h as i32 - 1) as usize;
+                            let bx = ((eb[0] + db[0] / db_len * step_b).floor() as i32).clamp(0, w as i32 - 1) as usize;
+                            let by = ((eb[1] + db[1] / db_len * step_b).floor() as i32).clamp(0, h as i32 - 1) as usize;
+                            let idx_a = ay * wu + ax;
+                            let idx_b = by * wu + bx;
+                            if idx_a != idx_b && inside[idx_a] != 0 && inside[idx_b] != 0 {
+                                seam_pairs.push(UvSeamPair {
+                                    idx_a: idx_a as u32,
+                                    idx_b: idx_b as u32,
+                                    dir_a: other.dir,
+                                    in_a: other.inward,
+                                    dir_b: half.dir,
+                                    in_b: half.inward,
+                                });
+                            }
+                        }
+                    }
+                } else {
+                    edge_map.insert(key, half);
+                }
+            }
         }
 
-        // 6-pass 8-connected BFS from interior UV island borders outward into empty gutter.
+        // 6-pass 8-connected BFS from interior UV island borders outward into empty gutter (strictly per UDIM tile!).
         let mut gutter_src = vec![u32::MAX; total];
         let mut frontier: Vec<u32> = Vec::new();
         let mut next_frontier: Vec<u32> = Vec::new();
         for py in 0..hu {
             let row = py * wu;
+            let ty = (py as i32) / tile_h;
             for px in 0..wu {
                 let idx = row + px;
                 if inside[idx] == 0 {
                     continue;
                 }
+                let tx = (px as i32) / tile_w;
                 let mut has_gutter_nb = false;
                 for dy in -1i32..=1 {
                     let ny = py as i32 + dy;
-                    if ny < 0 || ny >= hu as i32 { continue; }
+                    if ny < 0 || ny >= hu as i32 || (ny / tile_h) != ty { continue; }
                     let nrow = ny as usize * wu;
                     for dx in -1i32..=1 {
                         if dx == 0 && dy == 0 { continue; }
                         let nx = px as i32 + dx;
-                        if nx < 0 || nx >= wu as i32 { continue; }
+                        if nx < 0 || nx >= wu as i32 || (nx / tile_w) != tx { continue; }
                         if inside[nrow + nx as usize] == 0 {
                             has_gutter_nb = true;
                             break;
@@ -1428,6 +1809,8 @@ impl MaterialLayerStack {
                 }
                 let cx = (ci % wu) as i32;
                 let cy = (ci / wu) as i32;
+                let tx = cx / tile_w;
+                let ty = cy / tile_h;
                 // Prefer cardinal neighbors first (distance 1), then diagonals (distance sqrt(2)).
                 const OFFSETS: [(i32, i32); 8] = [
                     (-1, 0), (1, 0), (0, -1), (0, 1),
@@ -1437,6 +1820,9 @@ impl MaterialLayerStack {
                     let nx = cx + dx;
                     let ny = cy + dy;
                     if nx < 0 || nx >= wu as i32 || ny < 0 || ny >= hu as i32 {
+                        continue;
+                    }
+                    if (nx / tile_w) != tx || (ny / tile_h) != ty {
                         continue;
                     }
                     let ni = ny as usize * wu + nx as usize;
@@ -1451,6 +1837,8 @@ impl MaterialLayerStack {
             }
             std::mem::swap(&mut frontier, &mut next_frontier);
         }
+        self.uv_inside_mask = inside;
+        self.uv_seam_pairs = seam_pairs;
         self.uv_gutter_source = gutter_src;
     }
 
@@ -1469,6 +1857,7 @@ impl MaterialLayerStack {
         let total_px = (self.width as usize) * (self.height as usize);
         let words = (total_px + 63) >> 6;
         self.stroke_anchors.clear();
+        self.active_recorded_stroke = None;
         self.stroke_undo = Some(ActivePaintStrokeUndo {
             layer_id,
             rect: None,
@@ -1481,6 +1870,11 @@ impl MaterialLayerStack {
     /// Finalizes the active interactive paint stroke into a single O(dirty) undo patch.
     pub fn end_paint_stroke(&mut self) -> bool {
         self.stroke_anchors.clear();
+        if let Some(rec) = self.active_recorded_stroke.take() {
+            if !self.replaying_strokes && !rec.dabs.is_empty() {
+                self.recorded_strokes.push(rec);
+            }
+        }
         let Some(stroke) = self.stroke_undo.take() else { return false; };
         let Some([x0, y0, x1, y1]) = stroke.rect else { return false; };
         if stroke.entries.is_empty() || x0 >= x1 || y0 >= y1 {
@@ -1772,8 +2166,38 @@ impl MaterialLayerStack {
         eraser: bool,
     ) -> u32 {
         self.sync_uv_gutter(mesh);
+        if !self.replaying_strokes {
+            if let Some(rec) = &mut self.active_recorded_stroke {
+                if rec.layer_id == layer_id {
+                    rec.dabs.push(center);
+                }
+            } else if self.stroke_undo.as_ref().map(|u| u.layer_id) == Some(layer_id) {
+                self.active_recorded_stroke = Some(RecordedPaintStroke {
+                    layer_id,
+                    brush,
+                    alignment: self.brush_alignment,
+                    tiling,
+                    sym_origin,
+                    radial_count,
+                    radial_axis,
+                    eraser,
+                    face_group: self.active_face_group,
+                    brush_alpha: self.brush_alpha.clone(),
+                    brush_angle_rad: self.brush_angle_rad,
+                    maps: maps.map(|m| std::sync::Arc::new(m.clone())),
+                    dabs: vec![center],
+                });
+            }
+        }
         let w = self.width;
         let h = self.height;
+        let udim_cols = self.udim_cols;
+        let udim_rows = self.udim_rows;
+        let face_group_filter = self.active_face_group;
+        let tile_w = self.tile_width();
+        let tile_h = self.tile_height();
+        let inv_tw = 1.0 / tile_w as f32;
+        let inv_th = 1.0 / tile_h as f32;
         let ext = mesh.geom.aabb.extent();
         let aabb_center = mesh.geom.aabb.center();
         let obj_size = ext[0].max(ext[1]).max(ext[2]);
@@ -1782,8 +2206,6 @@ impl MaterialLayerStack {
         let world_scale = tiling.max(0.05) * 0.5;
         let uv_tiling = tiling.max(0.05);
         let alignment = self.brush_alignment;
-        let inv_w = 1.0 / w.max(1) as f32;
-        let inv_h = 1.0 / h.max(1) as f32;
         let wu = w as usize;
         let mut stroke_undo = if self.stroke_undo.as_ref().map(|u| u.layer_id) == Some(layer_id) {
             self.stroke_undo.take()
@@ -1867,6 +2289,9 @@ impl MaterialLayerStack {
                 bvh_ref,
                 w,
                 h,
+                udim_cols,
+                udim_rows,
+                face_group_filter,
                 cpos,
                 brush.radius,
                 brush.strength,
@@ -1928,8 +2353,10 @@ impl MaterialLayerStack {
                             }
                             BrushAlignment::WorldAligned => sample_pbr_triplanar(m, world_pos, world_nrm, world_scale),
                             BrushAlignment::Uv => {
-                                let u = (((idx % wu) as f32 + 0.5) * inv_w * uv_tiling).rem_euclid(1.0);
-                                let v = (((idx / wu) as f32 + 0.5) * inv_h * uv_tiling).rem_euclid(1.0);
+                                let lx = (idx % wu) % (tile_w as usize);
+                                let ly = (idx / wu) % (tile_h as usize);
+                                let u = ((lx as f32 + 0.5) * inv_tw * uv_tiling).rem_euclid(1.0);
+                                let v = ((ly as f32 + 0.5) * inv_th * uv_tiling).rem_euclid(1.0);
                                 (
                                     m.base_color.sample_wrap(u, v),
                                     m.metallic.sample_wrap(u, v)[0],
@@ -2091,6 +2518,9 @@ impl MaterialLayerStack {
     ) -> u32 {
         let w = self.width;
         let h = self.height;
+        let udim_cols = self.udim_cols;
+        let udim_rows = self.udim_rows;
+        let face_group_filter = self.active_face_group;
         let def_val = self.custom_channels.get(channel_name).map(|s| s.default_value).unwrap_or([0.0, 0.0, 0.0, 1.0]);
         let Some(layer) = self.get_layer_mut(layer_id) else { return 0; };
         let MaterialLayerKind::Paint { channels, paint_alpha } = &mut layer.kind else { return 0; };
@@ -2106,6 +2536,9 @@ impl MaterialLayerStack {
             bvh_ref,
             w,
             h,
+            udim_cols,
+            udim_rows,
+            face_group_filter,
             center,
             radius,
             strength,
@@ -2190,6 +2623,9 @@ impl MaterialLayerStack {
             projection: ProjectionMode::Uv,
             triplanar_hardness: 4.0,
             projection_tiling: 1.0,
+            uv_offset: [0.0, 0.0],
+            uv_rotation_rad: 0.0,
+            tile_edge_blend: 0.0,
             kind: MaterialLayerKind::Fill {
                 base_color,
                 metallic,
@@ -2230,6 +2666,9 @@ impl MaterialLayerStack {
             projection: ProjectionMode::Uv,
             triplanar_hardness: 4.0,
             projection_tiling: 1.0,
+            uv_offset: [0.0, 0.0],
+            uv_rotation_rad: 0.0,
+            tile_edge_blend: 0.0,
             kind: MaterialLayerKind::Paint {
                 channels: pbr,
                 paint_alpha: Tex2D::new_gray(self.width, self.height, 0.0),
@@ -2329,8 +2768,7 @@ impl MaterialLayerStack {
         if !found {
             return None;
         }
-        let px = ((best_uv[0].rem_euclid(1.0) * self.width as f32) as usize).min(self.width as usize - 1);
-        let py = ((best_uv[1].rem_euclid(1.0) * self.height as f32) as usize).min(self.height as usize - 1);
+        let (px, py) = uv_to_atlas_px(best_uv, self.width, self.height, self.udim_cols, self.udim_rows);
         let idx = py * self.width as usize + px;
         let bc = self.composite.base_color.data[idx];
         let met = self.composite.metallic.data[idx][0];
@@ -2548,6 +2986,9 @@ impl MaterialLayerStack {
             projection: ProjectionMode::Uv,
             triplanar_hardness: 4.0,
             projection_tiling: 1.0,
+            uv_offset: [0.0, 0.0],
+            uv_rotation_rad: 0.0,
+            tile_edge_blend: 0.0,
             kind: MaterialLayerKind::ProceduralGraph { graph },
             mask: MaskStack::default(),
             filters: Vec::new(),
@@ -2574,6 +3015,9 @@ impl MaterialLayerStack {
             projection: ProjectionMode::Uv,
             triplanar_hardness: 4.0,
             projection_tiling: 1.0,
+            uv_offset: [0.0, 0.0],
+            uv_rotation_rad: 0.0,
+            tile_edge_blend: 0.0,
             kind: MaterialLayerKind::Adjustment { filter },
             mask: MaskStack::default(),
             filters: Vec::new(),
@@ -2600,6 +3044,9 @@ impl MaterialLayerStack {
             projection: ProjectionMode::Uv,
             triplanar_hardness: 4.0,
             projection_tiling: 1.0,
+            uv_offset: [0.0, 0.0],
+            uv_rotation_rad: 0.0,
+            tile_edge_blend: 0.0,
             kind: MaterialLayerKind::Group { children, pass_through },
             mask: MaskStack::default(),
             filters: Vec::new(),
@@ -2635,6 +3082,9 @@ impl MaterialLayerStack {
     ) -> u32 {
         let w = self.width;
         let h = self.height;
+        let udim_cols = self.udim_cols;
+        let udim_rows = self.udim_rows;
+        let face_group_filter = self.active_face_group;
         let Some(layer) = self.get_layer_mut(layer_id) else { return 0; };
         let MaterialLayerKind::Paint { channels, paint_alpha } = &mut layer.kind else { return 0; };
 
@@ -2649,6 +3099,9 @@ impl MaterialLayerStack {
             bvh_ref,
             w,
             h,
+            udim_cols,
+            udim_rows,
+            face_group_filter,
             center,
             brush.radius,
             brush.strength,
@@ -2715,9 +3168,9 @@ impl MaterialLayerStack {
     ) -> u32 {
         let w = self.width;
         let h = self.height;
+        let udim_cols = self.udim_cols;
+        let udim_rows = self.udim_rows;
         let wu = w as usize;
-        let wf = w as f32;
-        let hf = h as f32;
         let tc = mesh.geom.tri_count();
         if tc == 0 { return 0; }
         let corner_uvs = mesh.attrs.get_vec2(AttrDomain::Corner, semantic::UV0).filter(|u| u.len() == tc * 3);
@@ -2743,9 +3196,7 @@ impl MaterialLayerStack {
                 [vu[a], vu[b], vu[c]]
             } else { continue; };
 
-            let p0 = [uvs[0][0].rem_euclid(1.0) * wf, uvs[0][1].rem_euclid(1.0) * hf];
-            let p1 = [uvs[1][0].rem_euclid(1.0) * wf, uvs[1][1].rem_euclid(1.0) * hf];
-            let p2 = [uvs[2][0].rem_euclid(1.0) * wf, uvs[2][1].rem_euclid(1.0) * hf];
+            let [p0, p1, p2] = tri_uvs_to_atlas_px(uvs, w, h, udim_cols, udim_rows);
             let denom = (p1[1] - p2[1]) * (p0[0] - p2[0]) + (p2[0] - p1[0]) * (p0[1] - p2[1]);
             if denom.abs() < 1e-8 { continue; }
             let inv_d = 1.0 / denom;
@@ -2862,6 +3313,9 @@ impl MaterialLayerStack {
     ) -> u32 {
         let w = self.width;
         let h = self.height;
+        let udim_cols = self.udim_cols;
+        let udim_rows = self.udim_rows;
+        let face_group_filter = self.active_face_group;
         let wu = w as usize;
         let hu = h as usize;
         let snapshot_bc = if matches!(tool, PainterTool::Smudge | PainterTool::Clone) {
@@ -2889,6 +3343,9 @@ impl MaterialLayerStack {
             bvh_ref,
             w,
             h,
+            udim_cols,
+            udim_rows,
+            face_group_filter,
             center,
             brush.radius,
             brush.strength,
@@ -3212,12 +3669,24 @@ impl MaterialLayerStack {
                 }
                 q
             }
+            PolygonFillMode::FaceGroup => {
+                let face_sets = mesh.attrs.get_i32(AttrDomain::Face, semantic::FACE_SET);
+                let seed_fid = g.tri_to_face.get(seed_tri).copied().unwrap_or(seed_tri as u32) as usize;
+                let target_gid = face_sets.and_then(|fs| fs.get(seed_fid).copied()).unwrap_or(0);
+                (0..tc)
+                    .filter(|&t| {
+                        let fid = g.tri_to_face.get(t).copied().unwrap_or(t as u32) as usize;
+                        face_sets.and_then(|fs| fs.get(fid).copied()).unwrap_or(0) == target_gid
+                    })
+                    .collect()
+            }
         };
 
+        self.sync_uv_gutter(mesh);
         let w = self.width;
         let h = self.height;
-        let wf = w as f32;
-        let hf = h as f32;
+        let udim_cols = self.udim_cols;
+        let udim_rows = self.udim_rows;
         let wu = w as usize;
         let corner_uvs = mesh.attrs.get_vec2(AttrDomain::Corner, semantic::UV0).filter(|u| u.len() == tc * 3);
         let vert_uvs = mesh.attrs.get_vec2(AttrDomain::Vertex, semantic::UV0);
@@ -3234,9 +3703,7 @@ impl MaterialLayerStack {
                 if a >= vu.len() || b >= vu.len() || c >= vu.len() { continue; }
                 [vu[a], vu[b], vu[c]]
             } else { continue; };
-            let p0 = [uvs[0][0].rem_euclid(1.0) * wf, uvs[0][1].rem_euclid(1.0) * hf];
-            let p1 = [uvs[1][0].rem_euclid(1.0) * wf, uvs[1][1].rem_euclid(1.0) * hf];
-            let p2 = [uvs[2][0].rem_euclid(1.0) * wf, uvs[2][1].rem_euclid(1.0) * hf];
+            let [p0, p1, p2] = tri_uvs_to_atlas_px(uvs, w, h, udim_cols, udim_rows);
             let denom = (p1[1] - p2[1]) * (p0[0] - p2[0]) + (p2[0] - p1[0]) * (p0[1] - p2[1]);
             if denom.abs() < 1e-8 { continue; }
             let inv_d = 1.0 / denom;
@@ -3373,8 +3840,12 @@ impl MaterialLayerStack {
         falloff: FalloffCurve,
         symmetry: SymmetryFlags,
     ) -> u32 {
+        self.sync_uv_gutter(mesh);
         let w = self.width;
         let h = self.height;
+        let udim_cols = self.udim_cols;
+        let udim_rows = self.udim_rows;
+        let face_group_filter = self.active_face_group;
         let Some(layer) = self.get_layer_mut(layer_id) else { return 0; };
         layer.mask.enabled = true;
         let bmp = layer.mask.bitmap.get_or_insert_with(|| Tex2D::new_gray(w, h, 0.0));
@@ -3390,6 +3861,9 @@ impl MaterialLayerStack {
             bvh_ref,
             w,
             h,
+            udim_cols,
+            udim_rows,
+            face_group_filter,
             center,
             radius,
             strength,
@@ -3493,9 +3967,28 @@ impl MaterialLayerStack {
 
         let rect = [dx0, dy0, dx1, dy1];
         let hdr_mode = self.hdr_unclamped;
+        let udim_cols = self.udim_cols;
+        let udim_rows = self.udim_rows;
         let custom_specs = &self.custom_channels;
         for layer in &mut self.layers {
-            composite_layer_into(layer, &mut self.composite, rect, mesh_maps, &mut anchors, hdr_mode, custom_specs);
+            composite_layer_into(
+                layer,
+                &mut self.composite,
+                rect,
+                udim_cols,
+                udim_rows,
+                mesh_maps,
+                &mut anchors,
+                hdr_mode,
+                custom_specs,
+            );
+        }
+
+        // 3D Cross-Seam Edge Blending: smoothly averages & feathers paired texels across UV island seams
+        // and UDIM tile boundaries BEFORE height-to-normal synthesis & gutter padding!
+        let seam_margin = self.seam_blend_px.min(8);
+        if seam_margin > 0 && !self.uv_seam_pairs.is_empty() && self.uv_inside_mask.len() == (w as usize) * (h as usize) {
+            self.apply_3d_seam_blend(rect, is_full, seam_margin);
         }
 
         // Expand dirty rect for 6-pixel UV seam gutter padding (only touches empty gutter texels!).
@@ -3557,6 +4050,11 @@ impl MaterialLayerStack {
         } else {
             combine_nrm(0, rows);
         }
+        // Re-oriented tangent-space normal stitching across 3D UV seams (eliminates bump/height lighting creases
+        // even across 90°/180° rotated UV islands and UDIM tile boundaries!).
+        if seam_margin > 0 && !self.uv_seam_pairs.is_empty() && self.uv_inside_mask.len() == (w as usize) * (h as usize) {
+            self.apply_3d_normal_seam_blend(rect, is_full, seam_margin);
+        }
         // Post-composite 6-pixel UV seam gutter padding across all PBR channels (always fresh on every dab/edit/undo).
         if has_gutter && pad_px > 0 {
             let gutter_ref = &self.uv_gutter_source;
@@ -3607,6 +4105,453 @@ impl MaterialLayerStack {
             None => pad_rect,
         });
         rect
+    }
+
+    /// 3D Cross-Seam Edge Blending: averages & feathers Albedo, Metallic, Roughness, Height, and Emissive
+    /// across paired 3D UV seam texels (including across UDIM tile boundaries!) before normal synthesis.
+    fn apply_3d_seam_blend(&mut self, rect: [u32; 4], is_full: bool, radius_px: u32) {
+        let w = self.width as i32;
+        let h = self.height as i32;
+        let wu = self.width as usize;
+        let tile_w = self.tile_width() as i32;
+        let tile_h = self.tile_height() as i32;
+        let [rx0, ry0, rx1, ry1] = rect;
+        let rad = radius_px.clamp(1, 8) as i32;
+        let inv_rad = 1.0 / (rad as f32 + 0.5);
+        let inside = &self.uv_inside_mask;
+        let pairs = &self.uv_seam_pairs;
+
+        #[inline]
+        fn blend4(dst: &mut [f32; 4], target: [f32; 4], w: f32) {
+            for k in 0..3 {
+                dst[k] += (target[k] - dst[k]) * w;
+            }
+        }
+
+        for pair in pairs {
+            let ia = pair.idx_a as usize;
+            let ib = pair.idx_b as usize;
+            if inside[ia] == 0 || inside[ib] == 0 {
+                continue;
+            }
+            let ax0 = (ia % wu) as i32;
+            let ay0 = (ia / wu) as i32;
+            let bx0 = (ib % wu) as i32;
+            let by0 = (ib / wu) as i32;
+            if !is_full {
+                let in_a = ax0 >= rx0 as i32 - rad && ax0 <= rx1 as i32 + rad && ay0 >= ry0 as i32 - rad && ay0 <= ry1 as i32 + rad;
+                let in_b = bx0 >= rx0 as i32 - rad && bx0 <= rx1 as i32 + rad && by0 >= ry0 as i32 - rad && by0 <= ry1 as i32 + rad;
+                if !in_a || !in_b {
+                    continue;
+                }
+            }
+            let mid_bc = [
+                0.5 * (self.composite.base_color.data[ia][0] + self.composite.base_color.data[ib][0]),
+                0.5 * (self.composite.base_color.data[ia][1] + self.composite.base_color.data[ib][1]),
+                0.5 * (self.composite.base_color.data[ia][2] + self.composite.base_color.data[ib][2]),
+                1.0,
+            ];
+            let mid_mt = [0.5 * (self.composite.metallic.data[ia][0] + self.composite.metallic.data[ib][0]); 4];
+            let mid_rg = [0.5 * (self.composite.roughness.data[ia][0] + self.composite.roughness.data[ib][0]); 4];
+            let mid_ht = [0.5 * (self.composite.height.data[ia][0] + self.composite.height.data[ib][0]); 4];
+            let mid_em = [
+                0.5 * (self.composite.emissive.data[ia][0] + self.composite.emissive.data[ib][0]),
+                0.5 * (self.composite.emissive.data[ia][1] + self.composite.emissive.data[ib][1]),
+                0.5 * (self.composite.emissive.data[ia][2] + self.composite.emissive.data[ib][2]),
+                1.0,
+            ];
+            let txa = ax0 / tile_w;
+            let tya = ay0 / tile_h;
+            let txb = bx0 / tile_w;
+            let tyb = by0 / tile_h;
+            for step in 0..=rad {
+                let wt = if step == 0 { 1.0 } else { smoothstep01(1.0 - step as f32 * inv_rad) * 0.85 };
+                let fs = step as f32;
+                let px_a = (ax0 as f32 + pair.in_a[0] * fs).round() as i32;
+                let py_a = (ay0 as f32 + pair.in_a[1] * fs).round() as i32;
+                if px_a >= 0 && px_a < w && py_a >= 0 && py_a < h && (px_a / tile_w) == txa && (py_a / tile_h) == tya {
+                    let idx = py_a as usize * wu + px_a as usize;
+                    if step == 0 || inside[idx] != 0 {
+                        blend4(&mut self.composite.base_color.data[idx], mid_bc, wt);
+                        blend4(&mut self.composite.metallic.data[idx], mid_mt, wt);
+                        blend4(&mut self.composite.roughness.data[idx], mid_rg, wt);
+                        blend4(&mut self.composite.height.data[idx], mid_ht, wt);
+                        blend4(&mut self.composite.emissive.data[idx], mid_em, wt);
+                    }
+                }
+                let px_b = (bx0 as f32 + pair.in_b[0] * fs).round() as i32;
+                let py_b = (by0 as f32 + pair.in_b[1] * fs).round() as i32;
+                if px_b >= 0 && px_b < w && py_b >= 0 && py_b < h && (px_b / tile_w) == txb && (py_b / tile_h) == tyb {
+                    let idx = py_b as usize * wu + px_b as usize;
+                    if step == 0 || inside[idx] != 0 {
+                        blend4(&mut self.composite.base_color.data[idx], mid_bc, wt);
+                        blend4(&mut self.composite.metallic.data[idx], mid_mt, wt);
+                        blend4(&mut self.composite.roughness.data[idx], mid_rg, wt);
+                        blend4(&mut self.composite.height.data[idx], mid_ht, wt);
+                        blend4(&mut self.composite.emissive.data[idx], mid_em, wt);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Re-oriented tangent-space normal stitching across 3D UV seams so bump/height displacement normals
+    /// match continuously even across 90°/180° rotated UV islands and UDIM boundaries.
+    fn apply_3d_normal_seam_blend(&mut self, rect: [u32; 4], is_full: bool, radius_px: u32) {
+        let wu = self.width as usize;
+        let [rx0, ry0, rx1, ry1] = rect;
+        let rad = radius_px.clamp(1, 8) as i32;
+        let inside = &self.uv_inside_mask;
+        for pair in &self.uv_seam_pairs {
+            let ia = pair.idx_a as usize;
+            let ib = pair.idx_b as usize;
+            if inside[ia] == 0 || inside[ib] == 0 {
+                continue;
+            }
+            if !is_full {
+                let ax = (ia % wu) as i32;
+                let ay = (ia / wu) as i32;
+                let bx = (ib % wu) as i32;
+                let by = (ib / wu) as i32;
+                let in_a = ax >= rx0 as i32 - rad && ax <= rx1 as i32 + rad && ay >= ry0 as i32 - rad && ay <= ry1 as i32 + rad;
+                let in_b = bx >= rx0 as i32 - rad && bx <= rx1 as i32 + rad && by >= ry0 as i32 - rad && by <= ry1 as i32 + rad;
+                if !in_a || !in_b {
+                    continue;
+                }
+            }
+            let na = self.composite.normal.data[ia];
+            let nb = self.composite.normal.data[ib];
+            let (ax, ay) = (na[0] * 2.0 - 1.0, na[1] * 2.0 - 1.0);
+            let (bx, by) = (nb[0] * 2.0 - 1.0, nb[1] * 2.0 - 1.0);
+            // Project both tangent normals into the shared 3D seam frame `(edge_dir, across_seam)`!
+            let ta = ax * pair.dir_a[0] + ay * pair.dir_a[1];
+            let ba = ax * pair.in_a[0] + ay * pair.in_a[1];
+            let tb = bx * pair.dir_b[0] + by * pair.dir_b[1];
+            let bb = -(bx * pair.in_b[0] + by * pair.in_b[1]);
+            let t_mid = 0.5 * (ta + tb);
+            let b_mid = 0.5 * (ba + bb);
+            // Re-project back into island A's and island B's UV tangent frames.
+            let nax = (t_mid * pair.dir_a[0] + b_mid * pair.in_a[0]).clamp(-0.98, 0.98);
+            let nay = (t_mid * pair.dir_a[1] + b_mid * pair.in_a[1]).clamp(-0.98, 0.98);
+            let naz = (1.0 - nax * nax - nay * nay).max(0.01).sqrt();
+            self.composite.normal.data[ia] = [nax * 0.5 + 0.5, nay * 0.5 + 0.5, naz * 0.5 + 0.5, 1.0];
+
+            let nbx = (t_mid * pair.dir_b[0] - b_mid * pair.in_b[0]).clamp(-0.98, 0.98);
+            let nby = (t_mid * pair.dir_b[1] - b_mid * pair.in_b[1]).clamp(-0.98, 0.98);
+            let nbz = (1.0 - nbx * nbx - nby * nby).max(0.01).sqrt();
+            self.composite.normal.data[ib] = [nbx * 0.5 + 0.5, nby * 0.5 + 0.5, nbz * 0.5 + 0.5, 1.0];
+        }
+    }
+
+    /// **Crack-Free Seamless Geometric Height Displacement**: displaces mesh vertices along their smooth normals
+    /// using the composited Height map (supporting multi-tile UDIMs!). Averages Height samples AND normals across
+    /// all incident UV corners AND any coincident 3D seam-split vertices so UV seams NEVER crack, step, or pinch!
+    pub fn displace_mesh_from_height(&self, mesh: &mut Mesh, strength: f32, midlevel: f32) -> u32 {
+        let vc = mesh.geom.vertex_count();
+        let tc = mesh.geom.tri_count();
+        if vc == 0 || tc == 0 || !strength.is_finite() || strength.abs() < 1e-6 {
+            return 0;
+        }
+        let corner_uvs = mesh.attrs.get_vec2(AttrDomain::Corner, semantic::UV0).filter(|u| u.len() == tc * 3);
+        let vert_uvs = mesh.attrs.get_vec2(AttrDomain::Vertex, semantic::UV0);
+        let cols = self.udim_cols.max(1);
+        let rows = self.udim_rows.max(1);
+        let tile_w = self.tile_width() as f32;
+        let tile_h = self.tile_height() as f32;
+        let w = self.width as f32;
+        let h = self.height as f32;
+
+        // Bilinear height sample strictly inside each UDIM tile!
+        let sample_height = |uv: [f32; 2]| -> f32 {
+            if cols == 1 && rows == 1 {
+                return self.composite.height.sample_wrap(uv[0], uv[1])[0];
+            }
+            let tu = (uv[0].floor() as i32).clamp(0, cols as i32 - 1) as f32;
+            let tv = (uv[1].floor() as i32).clamp(0, rows as i32 - 1) as f32;
+            let lu = (uv[0] - tu).clamp(0.0005, 0.9995);
+            let lv = (uv[1] - tv).clamp(0.0005, 0.9995);
+            let au = (tu + lu) * tile_w / w;
+            let av = (tv + lv) * tile_h / h;
+            self.composite.height.sample_clamp(au, av)[0]
+        };
+
+        // Accumulate height & normal per quantized 3D world position so even split UV-seam vertices
+        // receive the EXACT SAME displacement vector (mathematically guaranteed 0 cracks!).
+        #[inline]
+        fn quant_pos(x: f32, y: f32, z: f32) -> (i64, i64, i64) {
+            (
+                (x as f64 * 10_000.0).round() as i64,
+                (y as f64 * 10_000.0).round() as i64,
+                (z as f64 * 10_000.0).round() as i64,
+            )
+        }
+        let mut pos_acc: HashMap<(i64, i64, i64), (f64, u32, [f64; 3])> = HashMap::with_capacity(vc);
+        for t in 0..tc {
+            let tb = t * 3;
+            for k in 0..3 {
+                let v = mesh.geom.tri_indices[tb + k] as usize;
+                let uv = if let Some(cu) = corner_uvs {
+                    cu[tb + k]
+                } else if let Some(vu) = vert_uvs {
+                    if v >= vu.len() { continue; }
+                    vu[v]
+                } else {
+                    continue;
+                };
+                let hv = sample_height(uv) as f64;
+                let key = quant_pos(mesh.geom.px[v], mesh.geom.py[v], mesh.geom.pz[v]);
+                let entry = pos_acc.entry(key).or_insert((0.0, 0, [0.0; 3]));
+                entry.0 += hv;
+                entry.1 += 1;
+                entry.2[0] += mesh.geom.nx[v] as f64;
+                entry.2[1] += mesh.geom.ny[v] as f64;
+                entry.2[2] += mesh.geom.nz[v] as f64;
+            }
+        }
+        let mut moved = 0u32;
+        for v in 0..vc {
+            let key = quant_pos(mesh.geom.px[v], mesh.geom.py[v], mesh.geom.pz[v]);
+            let Some(&(h_sum, cnt, n_sum)) = pos_acc.get(&key) else { continue; };
+            if cnt == 0 { continue; }
+            let avg_h = (h_sum / cnt as f64) as f32;
+            let disp = (avg_h - midlevel) * strength;
+            let nlen = (n_sum[0] * n_sum[0] + n_sum[1] * n_sum[1] + n_sum[2] * n_sum[2]).sqrt();
+            if nlen > 1e-8 && disp.abs() > 1e-7 {
+                let nx = (n_sum[0] / nlen) as f32;
+                let ny = (n_sum[1] / nlen) as f32;
+                let nz = (n_sum[2] / nlen) as f32;
+                mesh.geom.px[v] += nx * disp;
+                mesh.geom.py[v] += ny * disp;
+                mesh.geom.pz[v] += nz * disp;
+                moved += 1;
+            }
+        }
+        if moved > 0 {
+            mesh.geom.recompute_normals_full();
+            mesh.geom.recompute_aabb();
+            mesh.dirty.mark_all_dirty(vc as u32);
+            mesh.ray_bvh.invalidate();
+        }
+        moved
+    }
+
+    /// Multi-Tile UDIM **2D Texture Canvas Dab** (supports painting Paint layers, Eraser, OR Layer Masks
+    /// directly inside the 2D Texture Map pane with `u in [0..udim_cols]`, `v in [0..udim_rows]`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint_2d_udim_dab(
+        &mut self,
+        layer_id: u32,
+        u: f32,
+        v: f32,
+        brush: MultiChannelBrush,
+        radius_uv: f32,
+        eraser: bool,
+        paint_mask: bool,
+        mask_value: f32,
+    ) -> u32 {
+        if !u.is_finite() || !v.is_finite() || !radius_uv.is_finite() || radius_uv <= 0.0 {
+            return 0;
+        }
+        let w = self.width;
+        let h = self.height;
+        let tw = self.tile_width() as f32;
+        let th = self.tile_height() as f32;
+        let cx = (u.clamp(0.0, self.udim_cols as f32) * tw).clamp(0.0, w as f32);
+        let cy = (v.clamp(0.0, self.udim_rows as f32) * th).clamp(0.0, h as f32);
+        let rx = (radius_uv * tw).max(1.0);
+        let ry = (radius_uv * th).max(1.0);
+        let x0 = ((cx - rx).floor() as i32).clamp(0, w as i32 - 1) as u32;
+        let y0 = ((cy - ry).floor() as i32).clamp(0, h as i32 - 1) as u32;
+        let x1 = ((cx + rx).ceil() as i32).clamp(0, w as i32) as u32;
+        let y1 = ((cy + ry).ceil() as i32).clamp(0, h as i32) as u32;
+        if x0 >= x1 || y0 >= y1 {
+            return 0;
+        }
+        let Some(layer) = self.get_layer_mut(layer_id) else { return 0; };
+        let inv_rx = 1.0 / rx;
+        let inv_ry = 1.0 / ry;
+        let strength = brush.strength.clamp(0.0, 1.0);
+        let mut painted = 0u32;
+        if paint_mask {
+            layer.mask.enabled = true;
+            let bmp = layer.mask.bitmap.get_or_insert_with(|| Tex2D::new_gray(w, h, 0.0));
+            let target = mask_value.clamp(0.0, 1.0);
+            for py in y0..y1 {
+                let dy = (py as f32 + 0.5 - cy) * inv_ry;
+                for px in x0..x1 {
+                    let dx = (px as f32 + 0.5 - cx) * inv_rx;
+                    let d = (dx * dx + dy * dy).sqrt();
+                    if d > 1.0 { continue; }
+                    let a = (eval_falloff_curve(brush.falloff, d) * strength).clamp(0.0, 1.0);
+                    if a <= 1e-6 { continue; }
+                    let idx = (py * w + px) as usize;
+                    let next = (bmp.data[idx][0] + (target - bmp.data[idx][0]) * a).clamp(0.0, 1.0);
+                    bmp.data[idx] = [next, next, next, 1.0];
+                    painted += 1;
+                }
+            }
+            layer.cache_dirty = true;
+        } else if let MaterialLayerKind::Paint { channels, paint_alpha } = &mut layer.kind {
+            for py in y0..y1 {
+                let dy = (py as f32 + 0.5 - cy) * inv_ry;
+                for px in x0..x1 {
+                    let dx = (px as f32 + 0.5 - cx) * inv_rx;
+                    let d = (dx * dx + dy * dy).sqrt();
+                    if d > 1.0 { continue; }
+                    let a = (eval_falloff_curve(brush.falloff, d) * strength).clamp(0.0, 1.0);
+                    if a <= 1e-6 { continue; }
+                    let idx = (py * w + px) as usize;
+                    if eraser {
+                        let na = (paint_alpha.data[idx][0] * (1.0 - a)).clamp(0.0, 1.0);
+                        paint_alpha.data[idx] = [na, na, na, 1.0];
+                    } else {
+                        let old_a = paint_alpha.data[idx][0];
+                        let new_a = (old_a + a * (1.0 - old_a)).clamp(0.0, 1.0);
+                        let bw = if new_a > 1e-6 { (a / new_a).clamp(0.0, 1.0) } else { a };
+                        paint_alpha.data[idx] = [new_a, new_a, new_a, 1.0];
+                        if brush.channels.contains(PbrChannelMask::BASE_COLOR) {
+                            let c = &mut channels.base_color.data[idx];
+                            for k in 0..3 { c[k] += (brush.base_color[k] - c[k]) * bw; }
+                            c[3] = 1.0;
+                        }
+                        if brush.channels.contains(PbrChannelMask::METALLIC) {
+                            let v = channels.metallic.data[idx][0] + (brush.metallic - channels.metallic.data[idx][0]) * bw;
+                            channels.metallic.data[idx] = [v, v, v, 1.0];
+                        }
+                        if brush.channels.contains(PbrChannelMask::ROUGHNESS) {
+                            let v = channels.roughness.data[idx][0] + (brush.roughness - channels.roughness.data[idx][0]) * bw;
+                            channels.roughness.data[idx] = [v, v, v, 1.0];
+                        }
+                        if brush.channels.contains(PbrChannelMask::HEIGHT) {
+                            let v = channels.height.data[idx][0] + (brush.height - channels.height.data[idx][0]) * bw;
+                            channels.height.data[idx] = [v, v, v, 1.0];
+                        }
+                        if brush.channels.contains(PbrChannelMask::EMISSIVE) {
+                            let em = &mut channels.emissive.data[idx];
+                            for k in 0..3 { em[k] += (brush.emissive[k] - em[k]) * bw; }
+                            em[3] = 1.0;
+                        }
+                    }
+                    painted += 1;
+                }
+            }
+            layer.cache_dirty = true;
+        }
+        if painted > 0 {
+            self.mark_dirty_rect(x0, y0, x1, y1);
+        }
+        painted
+    }
+
+    /// **Substance Painter Non-Destructive Stroke Re-Projection**: resizes the stack to `(new_tile_w, new_tile_h)`
+    /// across `(new_cols × new_rows)` UDIM tiles, re-syncs UV gutters & 3D seam pairs, re-bakes mesh maps if any
+    /// existed, and replays EVERY recorded 3D brush stroke onto the new UVs / UDIMs / resolution with ZERO loss!
+    pub fn reproject_strokes(
+        &mut self,
+        mesh: &mut Mesh,
+        new_tile_w: u32,
+        new_tile_h: u32,
+        new_cols: u32,
+        new_rows: u32,
+    ) -> u32 {
+        let cols = new_cols.clamp(1, 10);
+        let rows = new_rows.clamp(1, 4);
+        let nw = new_tile_w.max(16) * cols;
+        let nh = new_tile_h.max(16) * rows;
+        self.udim_cols = cols;
+        self.udim_rows = rows;
+        self.width = nw;
+        self.height = nh;
+        self.composite = PbrTextureSet::new(nw, nh);
+        self.scratch_height_nrm = Tex2D::new(nw, nh, [0.5, 0.5, 1.0, 1.0]);
+        for (cname, spec) in &self.custom_channels {
+            self.composite.custom.insert(cname.clone(), Tex2D::new(nw, nh, spec.default_value));
+        }
+
+        fn resample_tex(src: &Tex2D, nw: u32, nh: u32) -> Tex2D {
+            if src.width == nw && src.height == nh {
+                return src.clone();
+            }
+            let mut dst = Tex2D::new(nw, nh, [0.0, 0.0, 0.0, 1.0]);
+            for y in 0..nh {
+                let v = (y as f32 + 0.5) / nh as f32;
+                for x in 0..nw {
+                    let u = (x as f32 + 0.5) / nw as f32;
+                    dst.data[(y * nw + x) as usize] = src.sample_clamp(u, v);
+                }
+            }
+            dst
+        }
+
+        fn resize_layers(layers: &mut [MaterialLayer], custom: &BTreeMap<String, CustomChannelSpec>, nw: u32, nh: u32) {
+            for l in layers.iter_mut() {
+                if let Some(ref bmp) = l.mask.bitmap {
+                    l.mask.bitmap = Some(resample_tex(bmp, nw, nh));
+                }
+                match &mut l.kind {
+                    MaterialLayerKind::Paint { channels, paint_alpha } => {
+                        let mut pbr = PbrTextureSet::new(nw, nh);
+                        for (cname, spec) in custom {
+                            pbr.custom.insert(cname.clone(), Tex2D::new(nw, nh, spec.default_value));
+                        }
+                        *channels = pbr;
+                        *paint_alpha = Tex2D::new_gray(nw, nh, 0.0);
+                    }
+                    MaterialLayerKind::Group { children, .. } => resize_layers(children, custom, nw, nh),
+                    _ => {}
+                }
+                l.cached_mask = None;
+                l.cached_pbr = None;
+                l.cache_dirty = true;
+            }
+        }
+        resize_layers(&mut self.layers, &self.custom_channels, nw, nh);
+        self.uv_gutter_key = (0, 0, 0);
+        self.sync_uv_gutter(mesh);
+        if !self.mesh_maps.is_empty() {
+            let maps = bake_mesh_maps_udim(mesh, nw, nh, cols, rows, 8, 4);
+            self.set_mesh_maps(maps);
+        }
+
+        let strokes = self.recorded_strokes.clone();
+        let saved_align = self.brush_alignment;
+        let saved_alpha = self.brush_alpha.clone();
+        let saved_angle = self.brush_angle_rad;
+        let saved_fg = self.active_face_group;
+        self.replaying_strokes = true;
+        let mut replayed_dabs = 0u32;
+        for st in &strokes {
+            self.brush_alignment = st.alignment;
+            self.brush_alpha = st.brush_alpha.clone();
+            self.brush_angle_rad = st.brush_angle_rad;
+            self.active_face_group = st.face_group;
+            self.stroke_anchors.clear();
+            for &pos in &st.dabs {
+                self.paint_3d_material_dab(
+                    mesh,
+                    st.layer_id,
+                    pos,
+                    st.brush,
+                    st.maps.as_deref(),
+                    st.tiling,
+                    st.sym_origin,
+                    st.radial_count,
+                    st.radial_axis,
+                    st.eraser,
+                );
+                replayed_dabs += 1;
+            }
+            self.stroke_anchors.clear();
+        }
+        self.replaying_strokes = false;
+        self.brush_alignment = saved_align;
+        self.brush_alpha = saved_alpha;
+        self.brush_angle_rad = saved_angle;
+        self.active_face_group = saved_fg;
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.evaluate_full();
+        replayed_dabs
     }
 }
 
@@ -3716,6 +4661,8 @@ fn composite_layer_into(
     layer: &mut MaterialLayer,
     dst: &mut PbrTextureSet,
     rect: [u32; 4],
+    udim_cols: u32,
+    udim_rows: u32,
     mesh_maps: &HashMap<MeshMapKind, Tex2D>,
     anchors: &mut HashMap<String, AnchorSnapshot>,
     hdr_mode: bool,
@@ -3741,6 +4688,9 @@ fn composite_layer_into(
     let proj = layer.projection;
     let tri_h = layer.triplanar_hardness;
     let proj_t = layer.projection_tiling;
+    let uv_off = layer.uv_offset;
+    let uv_rot = layer.uv_rotation_rad;
+    let edge_blend = layer.tile_edge_blend;
 
     match &mut layer.kind {
         MaterialLayerKind::Fill { base_color, metallic, roughness, height, emissive, custom, maps, .. } => {
@@ -3804,8 +4754,14 @@ fn composite_layer_into(
                     let mut pbr = PbrTextureSet::new(w, h);
                     if let Some(src_maps) = maps.as_deref() {
                         let tile = proj_t.max(0.05);
-                        let inv_w = 1.0 / w.max(1) as f32;
-                        let inv_h = 1.0 / h.max(1) as f32;
+                        let tw = (w / udim_cols.max(1)).max(1) as usize;
+                        let th = (h / udim_rows.max(1)).max(1) as usize;
+                        let inv_tw = 1.0 / tw as f32;
+                        let inv_th = 1.0 / th as f32;
+                        let (rs, rc) = uv_rot.sin_cos();
+                        let pos_map = mesh_maps.get(&MeshMapKind::Position);
+                        let nrm_map = mesh_maps.get(&MeshMapKind::WorldNormal);
+                        let hard = tri_h.clamp(0.5, 16.0);
                         let n = (w * h) as usize;
                         let pbc_p = pbr.base_color.data.as_mut_ptr() as usize;
                         let pmt_p = pbr.metallic.data.as_mut_ptr() as usize;
@@ -3818,16 +4774,85 @@ fn composite_layer_into(
                             let drg = prg_p as *mut [f32; 4];
                             let dht = pht_p as *mut [f32; 4];
                             let dem = pem_p as *mut [f32; 4];
+                            let xform_uv = |raw_u: f32, raw_v: f32| -> (f32, f32) {
+                                let cu = raw_u - 0.5;
+                                let cv = raw_v - 0.5;
+                                let ru = (cu * rc - cv * rs) * tile + 0.5 + uv_off[0];
+                                let rv = (cu * rs + cv * rc) * tile + 0.5 + uv_off[1];
+                                (ru, rv)
+                            };
                             for i in s..e {
-                                let px_x = i % wu;
-                                let px_y = i / wu;
-                                let u = ((px_x as f32 + 0.5) * inv_w * tile).rem_euclid(1.0);
-                                let v = ((px_y as f32 + 0.5) * inv_h * tile).rem_euclid(1.0);
-                                *dbc.add(i) = src_maps.base_color.sample_wrap(u, v);
-                                *dmt.add(i) = src_maps.metallic.sample_wrap(u, v);
-                                *drg.add(i) = src_maps.roughness.sample_wrap(u, v);
-                                *dht.add(i) = src_maps.height.sample_wrap(u, v);
-                                *dem.add(i) = src_maps.emissive.sample_wrap(u, v);
+                                if proj != ProjectionMode::Uv {
+                                    if let Some(pm) = pos_map {
+                                        let p = pm.data[i];
+                                        if p[3] >= 0.5 {
+                                            match proj {
+                                                ProjectionMode::Triplanar => {
+                                                    let nw = nrm_map
+                                                        .map(|nm| [nm.data[i][0] * 2.0 - 1.0, nm.data[i][1] * 2.0 - 1.0, nm.data[i][2] * 2.0 - 1.0])
+                                                        .unwrap_or([0.0, 1.0, 0.0]);
+                                                    let wx = nw[0].abs().powf(hard);
+                                                    let wy = nw[1].abs().powf(hard);
+                                                    let wz = nw[2].abs().powf(hard);
+                                                    let inv = 1.0 / (wx + wy + wz).max(1e-6);
+                                                    let (ux, vx) = xform_uv(p[2], p[1]);
+                                                    let (uy, vy) = xform_uv(p[0], p[2]);
+                                                    let (uz, vz) = xform_uv(p[0], p[1]);
+                                                    let mix_t = |tex: &Tex2D| -> [f32; 4] {
+                                                        let cx = sample_tex2d_seamless(tex, ux, vx, edge_blend);
+                                                        let cy = sample_tex2d_seamless(tex, uy, vy, edge_blend);
+                                                        let cz = sample_tex2d_seamless(tex, uz, vz, edge_blend);
+                                                        [
+                                                            (cx[0] * wx + cy[0] * wy + cz[0] * wz) * inv,
+                                                            (cx[1] * wx + cy[1] * wy + cz[1] * wz) * inv,
+                                                            (cx[2] * wx + cy[2] * wy + cz[2] * wz) * inv,
+                                                            1.0,
+                                                        ]
+                                                    };
+                                                    *dbc.add(i) = mix_t(&src_maps.base_color);
+                                                    *dmt.add(i) = mix_t(&src_maps.metallic);
+                                                    *drg.add(i) = mix_t(&src_maps.roughness);
+                                                    *dht.add(i) = mix_t(&src_maps.height);
+                                                    *dem.add(i) = mix_t(&src_maps.emissive);
+                                                    continue;
+                                                }
+                                                ProjectionMode::Planar | ProjectionMode::Cylindrical | ProjectionMode::Spherical => {
+                                                    let (bu, bv) = match proj {
+                                                        ProjectionMode::Planar => (p[0], p[1]),
+                                                        ProjectionMode::Cylindrical => (
+                                                            (p[2] - 0.5).atan2(p[0] - 0.5) / std::f32::consts::TAU + 0.5,
+                                                            p[1],
+                                                        ),
+                                                        _ => {
+                                                            let (dx, dy, dz) = (p[0] - 0.5, p[1] - 0.5, p[2] - 0.5);
+                                                            let r = (dx * dx + dy * dy + dz * dz).sqrt().max(1e-6);
+                                                            (
+                                                                dz.atan2(dx) / std::f32::consts::TAU + 0.5,
+                                                                (dy / r).clamp(-1.0, 1.0).asin() / std::f32::consts::PI + 0.5,
+                                                            )
+                                                        }
+                                                    };
+                                                    let (u, v) = xform_uv(bu, bv);
+                                                    *dbc.add(i) = sample_tex2d_seamless(&src_maps.base_color, u, v, edge_blend);
+                                                    *dmt.add(i) = sample_tex2d_seamless(&src_maps.metallic, u, v, edge_blend);
+                                                    *drg.add(i) = sample_tex2d_seamless(&src_maps.roughness, u, v, edge_blend);
+                                                    *dht.add(i) = sample_tex2d_seamless(&src_maps.height, u, v, edge_blend);
+                                                    *dem.add(i) = sample_tex2d_seamless(&src_maps.emissive, u, v, edge_blend);
+                                                    continue;
+                                                }
+                                                ProjectionMode::Uv => {}
+                                            }
+                                        }
+                                    }
+                                }
+                                let lx = (i % wu) % tw;
+                                let ly = (i / wu) % th;
+                                let (u, v) = xform_uv((lx as f32 + 0.5) * inv_tw, (ly as f32 + 0.5) * inv_th);
+                                *dbc.add(i) = sample_tex2d_seamless(&src_maps.base_color, u, v, edge_blend);
+                                *dmt.add(i) = sample_tex2d_seamless(&src_maps.metallic, u, v, edge_blend);
+                                *drg.add(i) = sample_tex2d_seamless(&src_maps.roughness, u, v, edge_blend);
+                                *dht.add(i) = sample_tex2d_seamless(&src_maps.height, u, v, edge_blend);
+                                *dem.add(i) = sample_tex2d_seamless(&src_maps.emissive, u, v, edge_blend);
                             }
                         });
                         for flt in &layer.filters {
@@ -3999,13 +5024,13 @@ fn composite_layer_into(
             layer.cache_dirty = false;
             if *pass_through {
                 for child in children.iter_mut() {
-                    composite_layer_into(child, dst, rect, mesh_maps, anchors, hdr_mode, custom_specs);
+                    composite_layer_into(child, dst, rect, udim_cols, udim_rows, mesh_maps, anchors, hdr_mode, custom_specs);
                 }
             } else {
                 let mk = layer.cached_mask.as_ref().unwrap();
                 let mut isolated = dst.clone();
                 for child in children.iter_mut() {
-                    composite_layer_into(child, &mut isolated, rect, mesh_maps, anchors, hdr_mode, custom_specs);
+                    composite_layer_into(child, &mut isolated, rect, udim_cols, udim_rows, mesh_maps, anchors, hdr_mode, custom_specs);
                 }
                 blend_pbr_into(dst, &isolated, None, mk, rect, ch, op, mode, &ov, hdr_mode, custom_specs);
             }
@@ -4279,6 +5304,9 @@ fn rasterize_3d_dab_generic<F: FnMut(usize, f32, [f32; 3], [f32; 3])>(
     ray_bvh: Option<&crate::ray_bvh::RayBvh>,
     w: u32,
     h: u32,
+    udim_cols: u32,
+    udim_rows: u32,
+    face_group_filter: Option<i32>,
     center: [f32; 3],
     radius: f32,
     strength: f32,
@@ -4299,11 +5327,14 @@ fn rasterize_3d_dab_generic<F: FnMut(usize, f32, [f32; 3], [f32; 3])>(
     if corner_uvs.is_none() && vert_uvs.is_none() {
         return (0, None);
     }
+    let face_sets = if face_group_filter.is_some() {
+        attrs.get_i32(AttrDomain::Face, semantic::FACE_SET)
+    } else {
+        None
+    };
     let r = radius.max(1e-5);
     let r2 = r * r;
     let inv_r = 1.0 / r;
-    let wf = w as f32;
-    let hf = h as f32;
     let wu = w as usize;
 
     let mut signs = vec![[1.0f32, 1.0, 1.0]];
@@ -4335,6 +5366,13 @@ fn rasterize_3d_dab_generic<F: FnMut(usize, f32, [f32; 3], [f32; 3])>(
         for iter_i in 0..tri_count_iter {
             let t = if use_bvh { cand_tris[iter_i] as usize } else { iter_i };
             if t >= tc { continue; }
+            if let Some(target_gid) = face_group_filter {
+                let fid = geom.tri_to_face.get(t).copied().unwrap_or(t as u32) as usize;
+                let gid = face_sets.and_then(|fs| fs.get(fid).copied()).unwrap_or(0);
+                if gid != target_gid {
+                    continue;
+                }
+            }
             let tb = t * 3;
             let (a, b, c) = (geom.tri_indices[tb] as usize, geom.tri_indices[tb + 1] as usize, geom.tri_indices[tb + 2] as usize);
             let minx = geom.px[a].min(geom.px[b]).min(geom.px[c]);
@@ -4364,9 +5402,7 @@ fn rasterize_3d_dab_generic<F: FnMut(usize, f32, [f32; 3], [f32; 3])>(
                 [vu[a], vu[b], vu[c]]
             } else { continue; };
 
-            let p0 = [uvs[0][0].rem_euclid(1.0) * wf, uvs[0][1].rem_euclid(1.0) * hf];
-            let p1 = [uvs[1][0].rem_euclid(1.0) * wf, uvs[1][1].rem_euclid(1.0) * hf];
-            let p2 = [uvs[2][0].rem_euclid(1.0) * wf, uvs[2][1].rem_euclid(1.0) * hf];
+            let [p0, p1, p2] = tri_uvs_to_atlas_px(uvs, w, h, udim_cols, udim_rows);
             let denom = (p1[1] - p2[1]) * (p0[0] - p2[0]) + (p2[0] - p1[0]) * (p0[1] - p2[1]);
             if denom.abs() < 1e-8 { continue; }
             let inv_d = 1.0 / denom;
