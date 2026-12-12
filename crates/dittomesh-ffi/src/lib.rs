@@ -2827,7 +2827,7 @@ pub unsafe extern "C" fn dm_mat_stack_paint_3d_material_dab(
             metallic,
             roughness,
             height,
-            emissive: [0.0; 3],
+            emissive: st.brush_emissive,
             radius,
             strength,
             falloff: falloff_from_u32(falloff),
@@ -2992,7 +2992,7 @@ pub unsafe extern "C" fn dm_mat_stack_paint_3d_dab(
             metallic,
             roughness,
             height,
-            emissive: [0.0; 3],
+            emissive: st.brush_emissive,
             radius,
             strength,
             falloff: falloff_from_u32(falloff),
@@ -3030,7 +3030,7 @@ pub unsafe extern "C" fn dm_mat_stack_paint_3d_dab_ex(
             metallic,
             roughness,
             height,
-            emissive: [0.0; 3],
+            emissive: st.brush_emissive,
             radius,
             strength,
             falloff: falloff_from_u32(falloff),
@@ -3073,6 +3073,7 @@ pub unsafe extern "C" fn dm_mat_stack_polygon_fill_3d(
             metallic,
             roughness,
             height,
+            emissive: st.brush_emissive,
             ..Default::default()
         },
         mask_value,
@@ -3110,6 +3111,7 @@ pub unsafe extern "C" fn dm_mat_stack_paint_particle_brush(
             metallic,
             roughness,
             height,
+            emissive: st.brush_emissive,
             radius,
             strength,
             ..Default::default()
@@ -6369,13 +6371,14 @@ pub unsafe extern "C" fn dm_mat_stack_paint_2d_dab(
     record_undo: u32,
 ) -> u32 {
     if stack.is_null() { return 0; }
+    let st = unsafe { &mut (*stack).inner };
     let brush = dittomesh_core::MultiChannelBrush {
         channels: dittomesh_core::PbrChannelMask(channel_mask),
         base_color: [r, g, b, a],
         metallic,
         roughness,
         height,
-        emissive: [0.0; 3],
+        emissive: st.brush_emissive,
         radius: radius_uv,
         strength,
         falloff: falloff_from_u32(falloff),
@@ -6383,7 +6386,7 @@ pub unsafe extern "C" fn dm_mat_stack_paint_2d_dab(
         front_face_normal: None,
         front_face_min_dot: 0.05,
     };
-    unsafe { (*stack).inner.paint_2d_dab(layer_id, u, v, brush, radius_uv, record_undo != 0) }
+    st.paint_2d_dab(layer_id, u, v, brush, radius_uv, record_undo != 0)
 }
 
 #[unsafe(no_mangle)]
@@ -6704,6 +6707,7 @@ pub unsafe extern "C" fn dm_mat_stack_paint_2d_udim(
         metallic,
         roughness,
         height,
+        emissive: st.brush_emissive,
         strength,
         falloff: match falloff {
             1 => dittomesh_core::FalloffCurve::Sphere,
@@ -6732,6 +6736,19 @@ pub unsafe extern "C" fn dm_mat_stack_reproject_strokes(
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     let st = unsafe { &mut (*stack).inner };
     st.reproject_strokes(mesh, new_tile_w, new_tile_h, new_cols, new_rows)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mat_stack_set_brush_emissive(
+    stack: *mut DmMaterialStack,
+    r: f32,
+    g: f32,
+    b: f32,
+) -> i32 {
+    if stack.is_null() { return 0; }
+    let st = unsafe { &mut (*stack).inner };
+    st.brush_emissive = [r.max(0.0), g.max(0.0), b.max(0.0)];
+    1
 }
 
 #[unsafe(no_mangle)]

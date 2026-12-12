@@ -1461,6 +1461,8 @@ pub struct MaterialLayerStack {
     pub brush_alpha: Option<BrushTextureStamp>,
     /// Tangent-plane rotation angle (radians) for `brush_alpha` stamping.
     pub brush_angle_rad: f32,
+    /// Active brush emissive RGB color (used by 3D/2D/PolygonFill/Particle painting when `PbrChannelMask::EMISSIVE` is set).
+    pub brush_emissive: [f32; 3],
     /// Non-destructive projected 3D brush stroke records for lossless resolution/UV/UDIM re-projection!
     pub recorded_strokes: Vec<RecordedPaintStroke>,
     active_recorded_stroke: Option<RecordedPaintStroke>,
@@ -1509,6 +1511,7 @@ impl MaterialLayerStack {
             brush_alignment: BrushAlignment::ModelAligned,
             brush_alpha: None,
             brush_angle_rad: 0.0,
+            brush_emissive: [0.0; 3],
             recorded_strokes: Vec::new(),
             active_recorded_stroke: None,
             replaying_strokes: false,
