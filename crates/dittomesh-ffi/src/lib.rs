@@ -6752,6 +6752,46 @@ pub unsafe extern "C" fn dm_mat_stack_set_brush_emissive(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mat_stack_set_brush_front_face(
+    stack: *mut DmMaterialStack,
+    enabled: i32,
+    nx: f32,
+    ny: f32,
+    nz: f32,
+) -> i32 {
+    if stack.is_null() { return 0; }
+    let st = unsafe { &mut (*stack).inner };
+    if enabled == 0 {
+        st.brush_front_face = None;
+    } else {
+        let len = (nx * nx + ny * ny + nz * nz).sqrt();
+        st.brush_front_face = if len > 1e-6 {
+            Some([nx / len, ny / len, nz / len])
+        } else {
+            None
+        };
+    }
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mat_stack_set_brush_symmetry_frame(
+    stack: *mut DmMaterialStack,
+    ox: f32,
+    oy: f32,
+    oz: f32,
+    radial_count: u32,
+    radial_axis: u32,
+) -> i32 {
+    if stack.is_null() { return 0; }
+    let st = unsafe { &mut (*stack).inner };
+    st.brush_sym_origin = [ox, oy, oz];
+    st.brush_radial_count = radial_count.clamp(1, 16);
+    st.brush_radial_axis = radial_axis;
+    1
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mat_stack_stroke_count(stack: *const DmMaterialStack) -> u32 {
     if stack.is_null() { return 0; }
     unsafe { (*stack).inner.recorded_strokes.len() as u32 }

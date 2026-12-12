@@ -331,8 +331,9 @@ pub fn make_uv_sphere(radius: f32, segments: u32, rings: u32) -> Mesh {
     if let AttrColumn::Vec2(col) =
         mesh.attrs.ensure_column(AttrDomain::Vertex, semantic::UV0, AttrType::Vec2, verts.len())
     {
-        *col = uvs;
+        *col = uvs.clone();
     }
+    assign_unwrapped_corner_uvs(&mut mesh, &uvs);
     mesh
 }
 
@@ -447,8 +448,9 @@ pub fn make_cone(radius_bottom: f32, radius_top: f32, depth: f32, vertices: u32,
     if let AttrColumn::Vec2(col) =
         mesh.attrs.ensure_column(AttrDomain::Vertex, semantic::UV0, AttrType::Vec2, verts.len())
     {
-        *col = uvs;
+        *col = uvs.clone();
     }
+    assign_unwrapped_corner_uvs(&mut mesh, &uvs);
     mesh
 }
 
@@ -531,9 +533,68 @@ pub fn make_capsule(radius: f32, height: f32, segments: u32, hemi_rings: u32) ->
     if let AttrColumn::Vec2(col) =
         mesh.attrs.ensure_column(AttrDomain::Vertex, semantic::UV0, AttrType::Vec2, verts.len())
     {
-        *col = uvs;
+        *col = uvs.clone();
     }
+    assign_unwrapped_corner_uvs(&mut mesh, &uvs);
     mesh
+}
+
+/// Writes per-corner UV0 unwrapped across the `u = 1.0 -> 0.0` meridian seam (with polar corners
+/// centered on their triangle base) so closing strips never fold backward across the whole texture.
+fn assign_unwrapped_corner_uvs(mesh: &mut Mesh, vert_uvs: &[[f32; 2]]) {
+    let tc = mesh.geom.tri_count();
+    let mut corner_uvs = Vec::with_capacity(tc * 3);
+    for t in 0..tc {
+        let tb = t * 3;
+        let idx = [
+            mesh.geom.tri_indices[tb] as usize,
+            mesh.geom.tri_indices[tb + 1] as usize,
+            mesh.geom.tri_indices[tb + 2] as usize,
+        ];
+        let mut tri_uv = [vert_uvs[idx[0]], vert_uvs[idx[1]], vert_uvs[idx[2]]];
+        let mut on_axis = [false; 3];
+        for k in 0..3 {
+            let vi = idx[k];
+            let r2 = mesh.geom.px[vi] * mesh.geom.px[vi] + mesh.geom.pz[vi] * mesh.geom.pz[vi];
+            on_axis[k] = r2 < 1e-8;
+        }
+        let mut min_u = f32::INFINITY;
+        let mut max_u = f32::NEG_INFINITY;
+        for k in 0..3 {
+            if !on_axis[k] {
+                min_u = min_u.min(tri_uv[k][0]);
+                max_u = max_u.max(tri_uv[k][0]);
+            }
+        }
+        if max_u - min_u > 0.5 {
+            for k in 0..3 {
+                if !on_axis[k] && tri_uv[k][0] < 0.5 {
+                    tri_uv[k][0] += 1.0;
+                }
+            }
+        }
+        for k in 0..3 {
+            if on_axis[k] {
+                let mut sum = 0.0f32;
+                let mut cnt = 0.0f32;
+                for j in 0..3 {
+                    if !on_axis[j] {
+                        sum += tri_uv[j][0];
+                        cnt += 1.0;
+                    }
+                }
+                if cnt > 0.0 {
+                    tri_uv[k][0] = sum / cnt;
+                }
+            }
+        }
+        corner_uvs.extend_from_slice(&tri_uv);
+    }
+    if let AttrColumn::Vec2(col) =
+        mesh.attrs.ensure_column(AttrDomain::Corner, semantic::UV0, AttrType::Vec2, tc * 3)
+    {
+        *col = corner_uvs;
+    }
 }
 
 #[inline]
