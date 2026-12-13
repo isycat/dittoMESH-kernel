@@ -703,4 +703,69 @@ mod tests {
         assert!(diff_2 < 1e-4, "2-layer fused eval must match evaluate_full (max_diff={diff_2})");
         assert!(diff_16 < 1e-4, "16-layer sparse below-cache eval must match evaluate_full (max_diff={diff_16})");
     }
+
+    #[test]
+    fn below_cache_repaint_on_filled_black_layer_never_corrupts_surrounding_64px_tiles() {
+        let mut mesh = make_uv_sphere(1.0, 32, 20);
+        mesh.ensure_ray_bvh();
+        let mut stack = MaterialLayerStack::new(512, 512);
+        // Layer 0: default grey fill; Layer 1: intermediate paint; Layer 2: completely filled black paint layer (triggers Case B BelowLayerCache).
+        stack.add_fill_layer("BaseGrey", [0.75, 0.75, 0.78, 1.0], 0.0, 0.5, 0.5);
+        let _mid = stack.add_paint_layer("Mid");
+        let black_layer = stack.add_paint_layer("BlackTop");
+        let black_fill = MultiChannelBrush {
+            channels: PbrChannelMask::ALL,
+            base_color: [0.0, 0.0, 0.0, 1.0],
+            metallic: 0.0,
+            roughness: 1.0,
+            height: 0.5,
+            radius: 1.0,
+            strength: 1.0,
+            ..Default::default()
+        };
+        stack.polygon_fill_3d(&mesh, black_layer, 0, crate::material_layers::PolygonFillMode::ConnectedMesh, false, black_fill, 1.0);
+        stack.evaluate_dirty();
+
+        // Now paint a small stroke with Height enabled (triggers ±1px normal expansion into neighbor 64×64 tiles)
+        // and another stroke with BaseColor-only (tests ch_gate preservation on neighbor channels).
+        let dab_with_height = MultiChannelBrush {
+            channels: PbrChannelMask(PbrChannelMask::BASE_COLOR.0 | PbrChannelMask::HEIGHT.0),
+            base_color: [0.0, 0.0, 0.0, 1.0],
+            roughness: 1.0,
+            height: 0.5,
+            radius: 0.14,
+            strength: 0.85,
+            falloff: FalloffCurve::Smooth,
+            ..Default::default()
+        };
+        stack.paint_3d_material_ribbon(&mesh, black_layer, &[[0.0, 0.0, 1.0]], dab_with_height, None, 1.0, [0.0; 3], 1, 1, false);
+        stack.evaluate_dirty();
+
+        let dab_base_only = MultiChannelBrush {
+            channels: PbrChannelMask::BASE_COLOR,
+            base_color: [0.0, 0.0, 0.0, 1.0],
+            roughness: 1.0,
+            radius: 0.14,
+            strength: 0.85,
+            falloff: FalloffCurve::Smooth,
+            ..Default::default()
+        };
+        stack.paint_3d_material_ribbon(&mesh, black_layer, &[[0.6, 0.2, 0.77]], dab_base_only, None, 1.0, [0.0; 3], 1, 1, false);
+        stack.evaluate_dirty();
+
+        let mut reference = stack.clone();
+        reference.evaluate_full();
+        let mut max_bc_diff = 0.0f32;
+        let mut max_rg_diff = 0.0f32;
+        for (a, b) in stack.composite.base_color.data.iter().zip(reference.composite.base_color.data.iter()) {
+            for k in 0..3 {
+                max_bc_diff = max_bc_diff.max((a[k] - b[k]).abs());
+            }
+        }
+        for (a, b) in stack.composite.roughness.data.iter().zip(reference.composite.roughness.data.iter()) {
+            max_rg_diff = max_rg_diff.max((a[0] - b[0]).abs());
+        }
+        assert!(max_bc_diff < 1e-4, "Repainting black layer leaked grey 64px tiles (max_bc_diff={max_bc_diff})");
+        assert!(max_rg_diff < 1e-4, "Repainting black layer corrupted roughness on 64px tiles (max_rg_diff={max_rg_diff})");
+    }
 }

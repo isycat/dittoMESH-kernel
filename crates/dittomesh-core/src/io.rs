@@ -194,6 +194,73 @@ pub fn import_stl_binary(name: impl Into<String>, bytes: &[u8]) -> Option<Mesh> 
     Some(Mesh::from_parts(name, g, None))
 }
 
+/// Imports an **ASCII STL** text buffer with spatial-hash vertex welding into a watertight `Mesh`.
+pub fn import_stl_ascii(name: impl Into<String>, text: &str) -> Option<Mesh> {
+    use std::collections::HashMap;
+    let mut g = GeometryStore::with_capacity(256, 256);
+    let mut weld: HashMap<(i32, i32, i32), u32> = HashMap::new();
+    let inv = 1e4f32;
+    let mut loop_ids = [0u32; 3];
+    let mut loop_count = 0usize;
+    let mut tri_id = 0u32;
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        let mut parts = line.split_whitespace();
+        let Some(tag) = parts.next() else {
+            continue;
+        };
+        if tag.eq_ignore_ascii_case("vertex") {
+            let x: f32 = parts.next()?.parse().ok()?;
+            let y: f32 = parts.next()?.parse().ok()?;
+            let z: f32 = parts.next()?.parse().ok()?;
+            let key = ((x * inv).round() as i32, (y * inv).round() as i32, (z * inv).round() as i32);
+            let id = *weld.entry(key).or_insert_with(|| g.push_vertex([x, y, z]));
+            if loop_count < 3 {
+                loop_ids[loop_count] = id;
+                loop_count += 1;
+            }
+            if loop_count == 3 {
+                if loop_ids[0] != loop_ids[1] && loop_ids[1] != loop_ids[2] && loop_ids[2] != loop_ids[0] {
+                    g.push_triangle(loop_ids[0], loop_ids[1], loop_ids[2], tri_id);
+                    tri_id += 1;
+                }
+                loop_count = 0;
+            }
+        } else if tag.eq_ignore_ascii_case("endloop") || tag.eq_ignore_ascii_case("endfacet") {
+            loop_count = 0;
+        }
+    }
+    if g.tri_count() == 0 {
+        return None;
+    }
+    g.recompute_normals_full();
+    g.recompute_aabb();
+    Some(Mesh::from_parts(name, g, None))
+}
+
+/// Auto-detects **Binary STL** vs **ASCII STL** and imports into a watertight `Mesh`.
+pub fn import_stl_auto(name: impl Into<String>, bytes: &[u8]) -> Option<Mesh> {
+    let label = name.into();
+    // Exact binary STL size check first (some binary STLs start their 80-byte header with "solid").
+    if bytes.len() >= 84 {
+        let tc = u32::from_le_bytes(bytes[80..84].try_into().ok()?) as usize;
+        if let Some(expected) = tc.checked_mul(50).and_then(|n| n.checked_add(84))
+            && bytes.len() == expected
+            && tc > 0
+        {
+            return import_stl_binary(label, bytes);
+        }
+    }
+    if let Ok(text) = std::str::from_utf8(bytes)
+        && text.trim_start().to_ascii_lowercase().starts_with("solid")
+        && let Some(mesh) = import_stl_ascii(label.clone(), text)
+    {
+        return Some(mesh);
+    }
+    import_stl_binary(label, bytes)
+}
+
 /// Exports a `Mesh` to a self-contained **glTF 2.0 Binary (`.glb`)** buffer (positions, normals, optional UV0, u32 indices).
 pub fn export_glb(mesh: &Mesh) -> Vec<u8> {
     use crate::attr::{AttrColumn, AttrDomain, semantic};

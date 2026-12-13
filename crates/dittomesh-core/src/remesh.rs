@@ -736,6 +736,40 @@ pub fn dyntopo_refine_in_sphere(
     radius: f32,
     detail_size: f32,
 ) -> u32 {
+    dyntopo_refine_in_sphere_ex(geom, topo, attrs, pbvh, dirty, center, radius, detail_size, true, 0.45, 2)
+}
+
+/// Collapse-only Dynamic Topology simplification inside brush sphere `(center, radius)`:
+/// collapses edges shorter than `detail_size * 1.15` over multiple passes without ever splitting,
+/// reliably removing stubborn high-detail spikes and dense micro-clusters (even across UV seams).
+#[allow(clippy::too_many_arguments)]
+pub fn dyntopo_simplify_in_sphere(
+    geom: &mut GeometryStore,
+    topo: &mut Option<HalfEdgeMesh>,
+    attrs: &mut AttributeStore,
+    pbvh: &mut Pbvh,
+    dirty: &mut DirtyTracker,
+    center: [f32; 3],
+    radius: f32,
+    detail_size: f32,
+) -> u32 {
+    dyntopo_refine_in_sphere_ex(geom, topo, attrs, pbvh, dirty, center, radius, detail_size, false, 1.15, 4)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dyntopo_refine_in_sphere_ex(
+    geom: &mut GeometryStore,
+    topo: &mut Option<HalfEdgeMesh>,
+    attrs: &mut AttributeStore,
+    pbvh: &mut Pbvh,
+    dirty: &mut DirtyTracker,
+    center: [f32; 3],
+    radius: f32,
+    detail_size: f32,
+    allow_split: bool,
+    collapse_scale: f32,
+    collapse_passes: usize,
+) -> u32 {
     if geom.tri_indices.is_empty()
         || !detail_size.is_finite()
         || !radius.is_finite()
@@ -747,7 +781,7 @@ pub fn dyntopo_refine_in_sphere(
     }
     let r2 = radius * radius;
     let max_edge_sq = (detail_size * 1.4) * (detail_size * 1.4);
-    let min_edge_sq = (detail_size * 0.45) * (detail_size * 0.45);
+    let min_edge_sq = (detail_size * collapse_scale) * (detail_size * collapse_scale);
 
     let edge_key = |a: u32, b: u32| if a < b { (a, b) } else { (b, a) };
     let vpos = |g: &GeometryStore, v: u32| [g.px[v as usize], g.py[v as usize], g.pz[v as usize]];
@@ -809,7 +843,7 @@ pub fn dyntopo_refine_in_sphere(
     // 1. Subdivide long edges on ANY triangle intersecting the brush sphere (up to 2 passes for coarse primitives).
     //    All 8 split bitmasks preserve exact CCW orientation and emit zero T-junctions.
     let mut ops_done = 0u32;
-    let max_split_passes = if geom.tri_count() < 256 { 2 } else { 1 };
+    let max_split_passes = if !allow_split { 0 } else if geom.tri_count() < 256 { 2 } else { 1 };
     for _pass in 0..max_split_passes {
         let tc = geom.tri_count();
         let mut split_edges: HashMap<(u32, u32), u32> = HashMap::new();
@@ -1081,145 +1115,164 @@ pub fn dyntopo_refine_in_sphere(
         }
     }
 
-    // 3. Strictly Manifold, Link-Condition & Normal-Flip-Guarded Edge Collapse inside sphere.
-    let mut collapse_map: HashMap<u32, u32> = HashMap::new();
-    let mut collapse_uv: HashMap<u32, [f32; 2]> = HashMap::new();
-    {
-        let cur_tc = geom.tri_count();
-        let vc = geom.vertex_count();
-        let mut edge_use: HashMap<(u32, u32), u32> = HashMap::with_capacity(cur_tc * 2);
-        let mut neighbors: Vec<Vec<u32>> = vec![Vec::new(); vc];
-        let mut vert_tris: Vec<Vec<usize>> = vec![Vec::new(); vc];
-        for t in 0..cur_tc {
-            let base = t * 3;
-            let tri = [geom.tri_indices[base], geom.tri_indices[base + 1], geom.tri_indices[base + 2]];
-            for i in 0..3 {
-                let u = tri[i];
-                let v = tri[(i + 1) % 3];
-                *edge_use.entry(edge_key(u, v)).or_insert(0) += 1;
-                if !neighbors[u as usize].contains(&v) {
-                    neighbors[u as usize].push(v);
-                }
-                if !neighbors[v as usize].contains(&u) {
-                    neighbors[v as usize].push(u);
-                }
-                vert_tris[u as usize].push(t);
-            }
-        }
-        let mut boundary_vert = vec![false; vc];
-        for (&(u, v), &cnt) in &edge_use {
-            if cnt != 2 {
-                boundary_vert[u as usize] = true;
-                boundary_vert[v as usize] = true;
-            }
-        }
-        // Protect UV seam vertices from collapse so UV island boundaries never tear or bridge across islands.
-        let mut first_vert_uv: Vec<Option<[f32; 2]>> = vec![None; vc];
-        if let Some(cuv) = corner_uvs.as_ref() {
-            for (ci, &vi) in geom.tri_indices.iter().enumerate() {
-                let vu = vi as usize;
-                let u = cuv[ci];
-                if let Some(prev) = first_vert_uv[vu] {
-                    if (prev[0] - u[0]).abs() > 1e-4 || (prev[1] - u[1]).abs() > 1e-4 {
-                        boundary_vert[vu] = true;
+    // 3. Strictly Manifold, Link-Condition Edge Collapse inside sphere (multi-pass so dense spikes melt cleanly).
+    for _cpass in 0..collapse_passes.max(1) {
+        let mut collapse_map: HashMap<u32, u32> = HashMap::new();
+        let mut collapse_uv: HashMap<u32, [f32; 2]> = HashMap::new();
+        let mut pass_ops = 0u32;
+        {
+            let cur_tc = geom.tri_count();
+            let vc = geom.vertex_count();
+            let mut edge_use: HashMap<(u32, u32), u32> = HashMap::with_capacity(cur_tc * 2);
+            let mut neighbors: Vec<Vec<u32>> = vec![Vec::new(); vc];
+            let mut vert_tris: Vec<Vec<usize>> = vec![Vec::new(); vc];
+            for t in 0..cur_tc {
+                let base = t * 3;
+                let tri = [geom.tri_indices[base], geom.tri_indices[base + 1], geom.tri_indices[base + 2]];
+                for i in 0..3 {
+                    let u = tri[i];
+                    let v = tri[(i + 1) % 3];
+                    *edge_use.entry(edge_key(u, v)).or_insert(0) += 1;
+                    if !neighbors[u as usize].contains(&v) {
+                        neighbors[u as usize].push(v);
                     }
-                } else {
-                    first_vert_uv[vu] = Some(u);
+                    if !neighbors[v as usize].contains(&u) {
+                        neighbors[v as usize].push(u);
+                    }
+                    vert_tris[u as usize].push(t);
                 }
             }
-        }
+            let mut boundary_vert = vec![false; vc];
+            for (&(u, v), &cnt) in &edge_use {
+                if cnt != 2 {
+                    boundary_vert[u as usize] = true;
+                    boundary_vert[v as usize] = true;
+                }
+            }
+            // Track UV seam vertices separately so interior vertices can still collapse INTO a seam
+            // vertex (and short seam edges can collapse along the seam) without making spikes indestructible.
+            let mut uv_seam_vert = vec![false; vc];
+            let mut first_vert_uv: Vec<Option<[f32; 2]>> = vec![None; vc];
+            if let Some(cuv) = corner_uvs.as_ref() {
+                for (ci, &vi) in geom.tri_indices.iter().enumerate() {
+                    let vu = vi as usize;
+                    let u = cuv[ci];
+                    if let Some(prev) = first_vert_uv[vu] {
+                        if (prev[0] - u[0]).abs() > 1e-4 || (prev[1] - u[1]).abs() > 1e-4 {
+                            uv_seam_vert[vu] = true;
+                        }
+                    } else {
+                        first_vert_uv[vu] = Some(u);
+                    }
+                }
+            }
 
-        let mut locked = vec![false; vc];
-        for t in 0..cur_tc {
-            let base = t * 3;
-            let tri = [geom.tri_indices[base], geom.tri_indices[base + 1], geom.tri_indices[base + 2]];
-            if !tri_hits_sphere(geom, tri[0], tri[1], tri[2]) {
-                continue;
-            }
-            for e in 0..3 {
-                let a = tri[e];
-                let b = tri[(e + 1) % 3];
-                if locked[a as usize]
-                    || locked[b as usize]
-                    || boundary_vert[a as usize]
-                    || boundary_vert[b as usize]
-                    || dist_sq(geom, a, b) >= min_edge_sq
-                {
+            let mut locked = vec![false; vc];
+            for t in 0..cur_tc {
+                let base = t * 3;
+                let tri = [geom.tri_indices[base], geom.tri_indices[base + 1], geom.tri_indices[base + 2]];
+                if !tri_hits_sphere(geom, tri[0], tri[1], tri[2]) {
                     continue;
                 }
-                if edge_use.get(&edge_key(a, b)).copied().unwrap_or(0) != 2 {
-                    continue;
-                }
-                // Exact Link Condition: |N(a) ∩ N(b)| MUST equal 2 for a closed manifold interior edge!
-                let common = neighbors[a as usize]
-                    .iter()
-                    .filter(|nb| neighbors[b as usize].contains(nb))
-                    .count();
-                if common != 2 {
-                    continue;
-                }
-                // Lock 1-ring of a and b too so simultaneous collapses cannot violate Link Condition!
-                if neighbors[a as usize].iter().any(|&nb| locked[nb as usize])
-                    || neighbors[b as usize].iter().any(|&nb| locked[nb as usize])
-                {
-                    continue;
-                }
-                let mid = [
-                    0.5 * (geom.px[a as usize] + geom.px[b as usize]),
-                    0.5 * (geom.py[a as usize] + geom.py[b as usize]),
-                    0.5 * (geom.pz[a as usize] + geom.pz[b as usize]),
-                ];
-                // Normal-flip & degenerate-area guard on EVERY surviving incident triangle!
-                let mut safe = true;
-                for &ti in vert_tris[a as usize].iter().chain(vert_tris[b as usize].iter()) {
-                    let tb = ti * 3;
-                    let t0 = geom.tri_indices[tb];
-                    let t1 = geom.tri_indices[tb + 1];
-                    let t2 = geom.tri_indices[tb + 2];
-                    let has_a = t0 == a || t1 == a || t2 == a;
-                    let has_b = t0 == b || t1 == b || t2 == b;
-                    if has_a && has_b {
-                        continue; // This triangle collapses away.
+                for e in 0..3 {
+                    let raw_a = tri[e];
+                    let raw_b = tri[(e + 1) % 3];
+                    let d2 = dist_sq(geom, raw_a, raw_b);
+                    if locked[raw_a as usize]
+                        || locked[raw_b as usize]
+                        || boundary_vert[raw_a as usize]
+                        || boundary_vert[raw_b as usize]
+                        || d2 >= min_edge_sq
+                    {
+                        continue;
                     }
-                    let op0 = vpos(geom, t0);
-                    let op1 = vpos(geom, t1);
-                    let op2 = vpos(geom, t2);
-                    let on = tri_normal_raw(op0, op1, op2);
-                    let ol = (on[0] * on[0] + on[1] * on[1] + on[2] * on[2]).sqrt();
-                    let np0 = if t0 == a || t0 == b { mid } else { op0 };
-                    let np1 = if t1 == a || t1 == b { mid } else { op1 };
-                    let np2 = if t2 == a || t2 == b { mid } else { op2 };
-                    let nn = tri_normal_raw(np0, np1, np2);
-                    let nl = (nn[0] * nn[0] + nn[1] * nn[1] + nn[2] * nn[2]).sqrt();
-                    if nl < 1e-12 || (ol > 1e-12 && dot3(on, nn) / (ol * nl) < 0.5) {
-                        safe = false;
-                        break;
+                    if edge_use.get(&edge_key(raw_a, raw_b)).copied().unwrap_or(0) != 2 {
+                        continue;
                     }
+                    // Exact Link Condition: |N(a) ∩ N(b)| MUST equal 2 for a closed manifold interior edge!
+                    let common = neighbors[raw_a as usize]
+                        .iter()
+                        .filter(|nb| neighbors[raw_b as usize].contains(nb))
+                        .count();
+                    if common != 2 {
+                        continue;
+                    }
+                    // Lock 1-ring of a and b too so simultaneous collapses cannot violate Link Condition!
+                    if neighbors[raw_a as usize].iter().any(|&nb| locked[nb as usize])
+                        || neighbors[raw_b as usize].iter().any(|&nb| locked[nb as usize])
+                    {
+                        continue;
+                    }
+                    // If one endpoint sits on a UV seam, keep the seam vertex (a) and collapse the interior
+                    // vertex (b) onto it so UV islands never tear while spikes near seams collapse cleanly.
+                    let seam_a = uv_seam_vert[raw_a as usize];
+                    let seam_b = uv_seam_vert[raw_b as usize];
+                    let (a, b) = if seam_b && !seam_a { (raw_b, raw_a) } else { (raw_a, raw_b) };
+                    let target_pos = if seam_a != seam_b {
+                        vpos(geom, a)
+                    } else {
+                        [
+                            0.5 * (geom.px[a as usize] + geom.px[b as usize]),
+                            0.5 * (geom.py[a as usize] + geom.py[b as usize]),
+                            0.5 * (geom.pz[a as usize] + geom.pz[b as usize]),
+                        ]
+                    };
+                    // Normal-flip guard: reject true fold-overs on healthy triangles while allowing steep
+                    // pinched spikes and near-degenerate micro-triangles to collapse cleanly!
+                    let mut safe = true;
+                    for &ti in vert_tris[a as usize].iter().chain(vert_tris[b as usize].iter()) {
+                        let tb = ti * 3;
+                        let t0 = geom.tri_indices[tb];
+                        let t1 = geom.tri_indices[tb + 1];
+                        let t2 = geom.tri_indices[tb + 2];
+                        let has_a = t0 == a || t1 == a || t2 == a;
+                        let has_b = t0 == b || t1 == b || t2 == b;
+                        if has_a && has_b {
+                            continue;
+                        }
+                        let op0 = vpos(geom, t0);
+                        let op1 = vpos(geom, t1);
+                        let op2 = vpos(geom, t2);
+                        let on = tri_normal_raw(op0, op1, op2);
+                        let ol = (on[0] * on[0] + on[1] * on[1] + on[2] * on[2]).sqrt();
+                        let np0 = if t0 == a || t0 == b { target_pos } else { op0 };
+                        let np1 = if t1 == a || t1 == b { target_pos } else { op1 };
+                        let np2 = if t2 == a || t2 == b { target_pos } else { op2 };
+                        let nn = tri_normal_raw(np0, np1, np2);
+                        let nl = (nn[0] * nn[0] + nn[1] * nn[1] + nn[2] * nn[2]).sqrt();
+                        if nl < 1e-12 || (ol > 1e-6 && dot3(on, nn) / (ol * nl) < -0.2) {
+                            safe = false;
+                            break;
+                        }
+                    }
+                    if !safe {
+                        continue;
+                    }
+                    geom.set_vertex_pos(a, target_pos);
+                    if !seam_a && !seam_b {
+                        if let (Some(ua), Some(ub)) = (first_vert_uv[a as usize], first_vert_uv[b as usize]) {
+                            let um = [0.5 * (ua[0] + ub[0]), 0.5 * (ua[1] + ub[1])];
+                            collapse_uv.insert(a, um);
+                            collapse_uv.insert(b, um);
+                        }
+                    }
+                    collapse_map.insert(b, a);
+                    locked[a as usize] = true;
+                    locked[b as usize] = true;
+                    for &nb in &neighbors[a as usize] {
+                        locked[nb as usize] = true;
+                    }
+                    for &nb in &neighbors[b as usize] {
+                        locked[nb as usize] = true;
+                    }
+                    pass_ops += 1;
+                    ops_done += 1;
                 }
-                if !safe {
-                    continue;
-                }
-                geom.set_vertex_pos(a, mid);
-                if let (Some(ua), Some(ub)) = (first_vert_uv[a as usize], first_vert_uv[b as usize]) {
-                    let um = [0.5 * (ua[0] + ub[0]), 0.5 * (ua[1] + ub[1])];
-                    collapse_uv.insert(a, um);
-                    collapse_uv.insert(b, um);
-                }
-                collapse_map.insert(b, a);
-                locked[a as usize] = true;
-                locked[b as usize] = true;
-                for &nb in &neighbors[a as usize] {
-                    locked[nb as usize] = true;
-                }
-                for &nb in &neighbors[b as usize] {
-                    locked[nb as usize] = true;
-                }
-                ops_done += 1;
             }
         }
-    }
-
-    if !collapse_map.is_empty() {
+        if collapse_map.is_empty() || pass_ops == 0 {
+            break;
+        }
         let mut filtered: Vec<u32> = Vec::with_capacity(geom.tri_indices.len());
         let mut filtered_uvs: Vec<[f32; 2]> = if corner_uvs.is_some() {
             Vec::with_capacity(geom.tri_indices.len())
@@ -1245,7 +1298,6 @@ pub fn dyntopo_refine_in_sphere(
         if corner_uvs.is_some() {
             corner_uvs = Some(filtered_uvs);
         }
-        // Compact away unreferenced collapsed vertices so geom has zero orphan dead vertices.
         let old_vc = geom.vertex_count();
         let mut used = vec![false; old_vc];
         for &vi in &filtered {
@@ -1409,4 +1461,45 @@ fn ray_x_triangle_intersect(ry: f32, rz: f32, a: [f32; 3], b: [f32; 3], c: [f32;
     }
     let sign = if det < 0.0 { 1 } else { -1 };
     Some((a[0] + u * (b[0] - a[0]) + v * (c[0] - a[0]), sign))
+}
+
+#[cfg(test)]
+mod spike_tests {
+    use crate::primitives::make_uv_sphere;
+    use crate::sculpt::{BrushKind, BrushParams, FalloffCurve};
+
+    #[test]
+    fn simplify_brush_collapses_steep_high_detail_spike_on_uv_seam() {
+        let mut mesh = make_uv_sphere(1.0, 24, 16);
+        // Refine a tiny high-detail region right on the UV seam (x=1, y=0, z=0) and pull a steep spike.
+        let center = [1.0f32, 0.0, 0.0];
+        let _ = mesh.dyntopo_refine_in_sphere(center, 0.25, 0.03);
+        let before_verts = mesh.geom.vertex_count();
+        for i in 0..before_verts {
+            let dx = mesh.geom.px[i] - center[0];
+            let dy = mesh.geom.py[i] - center[1];
+            let dz = mesh.geom.pz[i] - center[2];
+            let d = (dx * dx + dy * dy + dz * dz).sqrt();
+            if d < 0.12 {
+                let lift = (1.0 - d / 0.12).powi(2) * 0.25;
+                mesh.geom.px[i] += lift;
+            }
+        }
+        mesh.geom.recompute_normals_full();
+        let params = BrushParams {
+            kind: BrushKind::Simplify,
+            radius: 0.30,
+            strength: 0.8,
+            falloff: FalloffCurve::Smooth,
+            secondary: 0.18,
+            ..Default::default()
+        };
+        let res = mesh.sculpt_dab([1.15, 0.0, 0.0], [1.0, 0.0, 0.0], params);
+        assert!(res.modified_vertices > 0, "Simplify brush must collapse dense spike vertices");
+        assert!(
+            mesh.geom.vertex_count() < before_verts,
+            "Simplify brush must actually reduce vertex count (before={before_verts}, after={})",
+            mesh.geom.vertex_count()
+        );
+    }
 }
