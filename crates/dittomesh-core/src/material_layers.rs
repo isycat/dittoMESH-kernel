@@ -1,4 +1,4 @@
-﻿//! Photoshop & Substance Painter Multi-Channel Layered PBR Engine + AVX2 Mesh Map Baker (`material_layers.rs`).
+//! Photoshop & Substance Painter Multi-Channel Layered PBR Engine + AVX2 Mesh Map Baker (`material_layers.rs`).
 //!
 //! Covers full layered non-destructive PBR texturing:
 //! - **AVX2 BVH8 Mesh Map Baker (`bake_mesh_maps`)**: Ambient Occlusion, Curvature, World Normal,
@@ -1454,6 +1454,7 @@ pub struct MaterialLayerStack {
     /// otherwise nearest interior UV texel index to copy from after compositing, eliminating all UV seam lines).
     uv_gutter_source: Vec<u32>,
     uv_inside_mask: Vec<u8>,
+    uv_strict_inside: Vec<u8>,
     uv_seam_pairs: Vec<UvSeamPair>,
     uv_gutter_key: (usize, usize, u64),
     /// Active multi-dab interactive paint stroke recorder (flushed into one atomic `MaterialUndoPatch` on stroke end).
@@ -1533,6 +1534,7 @@ impl MaterialLayerStack {
             last_eval_rect: Some([0, 0, w, h]),
             uv_gutter_source: Vec::new(),
             uv_inside_mask: Vec::new(),
+            uv_strict_inside: Vec::new(),
             uv_seam_pairs: Vec::new(),
             uv_gutter_key: (0, 0, 0),
             stroke_undo: None,
@@ -1583,7 +1585,7 @@ impl MaterialLayerStack {
         triplanar_hardness: f32,
         tile_edge_blend: f32,
     ) -> bool {
-        let Some(layer) = self.get_layer_mut(layer_id) else {
+        let Some(layer) = find_layer_mut(&mut self.layers, layer_id) else {
             return false;
         };
         layer.projection = projection;
@@ -1678,6 +1680,7 @@ impl MaterialLayerStack {
         let hu = h as usize;
 
         let mut inside = vec![0u8; total];
+        let mut strict_inside = vec![0u8; total];
         let g = &mesh.geom;
         // Track undirected 3D edges -> first triangle's UV edge & inward normal to detect all 3D UV seams!
         #[derive(Clone, Copy)]
@@ -1714,6 +1717,11 @@ impl MaterialLayerStack {
             let dl1_dx = (p2[1] - p0[1]) * inv_d;
             let dl0_dy = (p2[0] - p1[0]) * inv_d;
             let dl1_dy = (p0[0] - p2[0]) * inv_d;
+            let dl2_dx = -(dl0_dx + dl1_dx);
+            let dl2_dy = -(dl0_dy + dl1_dy);
+            let pad0 = 0.75 * (dl0_dx.abs() + dl0_dy.abs());
+            let pad1 = 0.75 * (dl1_dx.abs() + dl1_dy.abs());
+            let pad2 = 0.75 * (dl2_dx.abs() + dl2_dy.abs());
             let fx0 = x0 as f32 + 0.5;
             for py in y0..=y1 {
                 let fy = py as f32 + 0.5;
@@ -1723,6 +1731,9 @@ impl MaterialLayerStack {
                 for px in x0..=x1 {
                     let l2 = 1.0 - l0 - l1;
                     if l0 >= -1e-4 && l1 >= -1e-4 && l2 >= -1e-4 {
+                        strict_inside[row + px as usize] = 1;
+                        inside[row + px as usize] = 1;
+                    } else if l0 >= -pad0 && l1 >= -pad1 && l2 >= -pad2 {
                         inside[row + px as usize] = 1;
                     }
                     l0 += dl0_dx;
@@ -1792,7 +1803,7 @@ impl MaterialLayerStack {
                             let by = ((eb[1] + db[1] / db_len * step_b).floor() as i32).clamp(0, h as i32 - 1) as usize;
                             let idx_a = ay * wu + ax;
                             let idx_b = by * wu + bx;
-                            if idx_a != idx_b && inside[idx_a] != 0 && inside[idx_b] != 0 {
+                            if idx_a != idx_b && strict_inside[idx_a] != 0 && strict_inside[idx_b] != 0 {
                                 seam_pairs.push(UvSeamPair {
                                     idx_a: idx_a as u32,
                                     idx_b: idx_b as u32,
@@ -1898,6 +1909,7 @@ impl MaterialLayerStack {
             }
         }
         self.uv_inside_mask = inside;
+        self.uv_strict_inside = strict_inside;
         self.uv_seam_pairs = seam_pairs;
         self.seam_pairs_by_tile = pairs_by_tile;
         self.uv_gutter_source = gutter_src;
@@ -2365,7 +2377,7 @@ impl MaterialLayerStack {
         height: f32,
         emissive: [f32; 3],
     ) -> bool {
-        let Some(layer) = self.get_layer_mut(layer_id) else { return false; };
+        let Some(layer) = find_layer_mut(&mut self.layers, layer_id) else { return false; };
         if let MaterialLayerKind::Fill {
             base_color: bc,
             metallic: mt,
@@ -2390,7 +2402,7 @@ impl MaterialLayerStack {
 
     /// Assigns (or clears when `None`) a full evaluated multi-channel PBR texture set onto a `Fill` layer.
     pub fn set_fill_pbr_maps(&mut self, layer_id: u32, pbr_maps: Option<PbrTextureSet>) -> bool {
-        let Some(layer) = self.get_layer_mut(layer_id) else { return false; };
+        let Some(layer) = find_layer_mut(&mut self.layers, layer_id) else { return false; };
         if let MaterialLayerKind::Fill { maps, .. } = &mut layer.kind {
             *maps = pbr_maps.map(Box::new);
             layer.cache_dirty = true;
@@ -2471,7 +2483,8 @@ impl MaterialLayerStack {
         let (ang_s, ang_c) = brush_angle.sin_cos();
         let eff_front_face = brush.front_face_normal.or(self.brush_front_face);
         let eff_front_dot = if brush.front_face_normal.is_some() { brush.front_face_min_dot } else { 0.05 };
-        let Some(layer) = self.get_layer_mut(layer_id) else {
+        let strict_inside_ref = self.uv_strict_inside.as_slice();
+        let Some(layer) = find_layer_mut(&mut self.layers, layer_id) else {
             if stroke_undo.is_some() {
                 self.stroke_undo = stroke_undo;
             }
@@ -2541,6 +2554,7 @@ impl MaterialLayerStack {
                 &mesh.attrs,
                 fallback_uvs.as_deref(),
                 bvh_ref,
+                strict_inside_ref,
                 w,
                 h,
                 udim_cols,
@@ -2865,7 +2879,9 @@ impl MaterialLayerStack {
         }
 
         let tile_cols = self.dirty_tiles.cols;
-        let Some(layer) = self.get_layer_mut(layer_id) else {
+        let strict_p = self.uv_strict_inside.as_ptr() as usize;
+        let strict_len = self.uv_strict_inside.len();
+        let Some(layer) = find_layer_mut(&mut self.layers, layer_id) else {
             self.ribbon_scratch = scratch;
             self.stroke_undo = stroke_undo;
             self.stroke_anchors = stroke_anchors;
@@ -2919,6 +2935,7 @@ impl MaterialLayerStack {
             || (maps.is_some() && matches!(alignment, BrushAlignment::ModelAligned | BrushAlignment::WorldAligned));
 
         let run_tiles = |ts: usize, te: usize| unsafe {
+            let strict_ptr = strict_p as *const u8;
             let pa_ptr = pa_p as *mut [f32; 4];
             let bc_ptr = bc_p as *mut [f32; 4];
             let mt_ptr = mt_p as *mut [f32; 4];
@@ -2936,6 +2953,7 @@ impl MaterialLayerStack {
                 let ty1 = (ty0 + 64).min(h) - 1;
                 let mut local_hits = 0u32;
                 let mut local_seen = [0u64; 64];
+                let mut border_written = [0u64; 64];
                 let mut undo_buf = if !undos_ptr.is_null() { Some(&mut *undos_ptr.add(ti)) } else { None };
                 let mut local_dabs = [([0.0f32; 3], 0u16); 64];
 
@@ -3018,6 +3036,11 @@ impl MaterialLayerStack {
                     let dl1_dx = (p2[1] - p0[1]) * inv_d;
                     let dl0_dy = (p2[0] - p1[0]) * inv_d;
                     let dl1_dy = (p0[0] - p2[0]) * inv_d;
+                    let dl2_dx = -(dl0_dx + dl1_dx);
+                    let dl2_dy = -(dl0_dy + dl1_dy);
+                    let pad0 = 0.75 * (dl0_dx.abs() + dl0_dy.abs());
+                    let pad1 = 0.75 * (dl1_dx.abs() + dl1_dy.abs());
+                    let pad2 = 0.75 * (dl2_dx.abs() + dl2_dy.abs());
                     let fx0 = x0 as f32 + 0.5;
                     let ac_x = ax - cx;
                     let ac_y = ay - cy;
@@ -3052,79 +3075,61 @@ impl MaterialLayerStack {
                         let ly_tile = (py - ty0) as usize;
                         for px in x0..=x1 {
                             let l2 = 1.0 - l0 - l1;
-                            if l0 >= -1e-4 && l1 >= -1e-4 && l2 >= -1e-4 {
-                                let mut rem = 1.0f32;
-                                let mut hit_anchor_idx = 0usize;
-                                if !local_overflow {
-                                    for di in 0..local_cnt {
-                                        let (cpos, gi_u16) = local_dabs[di];
-                                        let dx = wx - cpos[0];
-                                        let dy = wy - cpos[1];
-                                        let dz = wz - cpos[2];
-                                        let d2 = dx * dx + dy * dy + dz * dz;
-                                        if d2 >= r2 {
-                                            continue;
-                                        }
-                                        let gi = gi_u16 as usize;
-                                        let mut normal_w = 1.0f32;
-                                        if let Some(fnrm) = normals_ref[gi] {
-                                            let nd = nx * fnrm[0] + ny * fnrm[1] + nz * fnrm[2];
-                                            if nd < eff_front_dot {
-                                                continue;
-                                            }
-                                            normal_w = ((nd - eff_front_dot) / 0.15).clamp(0.0, 1.0);
-                                        }
-                                        let mut wt = eval_falloff_curve(brush.falloff, d2.sqrt() * inv_r) * brush.strength * normal_w;
-                                        if wt <= 1e-6 {
-                                            continue;
-                                        }
-                                        if let Some(stamp) = alpha_ref {
-                                            let anchor = anchors_ref[gi];
-                                            let lx = (dx * anchor.tangent[0] + dy * anchor.tangent[1] + dz * anchor.tangent[2]) * inv_diam;
-                                            let ly = (dx * anchor.bitangent[0] + dy * anchor.bitangent[1] + dz * anchor.bitangent[2]) * inv_diam;
-                                            let rx = lx * ang_c - ly * ang_s;
-                                            let ry = lx * ang_s + ly * ang_c;
-                                            let am = stamp.sample(rx + 0.5, ry + 0.5).clamp(0.0, 1.0);
-                                            if am <= 1e-4 {
-                                                continue;
-                                            }
-                                            wt *= am;
-                                        }
-                                        let step_w = if eraser { wt.clamp(0.0, 1.0) } else { (wt * alpha_factor).clamp(0.0, 1.0) };
-                                        rem *= 1.0 - step_w;
-                                        hit_anchor_idx = gi;
-                                        if rem <= 1e-4 {
-                                            break;
-                                        }
-                                    }
-                                } else {
-                                    for gi in 0..groups_ref.len() {
-                                        let (gmin, gmax) = bounds_ref[gi];
-                                        if wx < gmin[0] || wx > gmax[0] || wy < gmin[1] || wy > gmax[1] || wz < gmin[2] || wz > gmax[2] {
-                                            continue;
-                                        }
-                                        let mut normal_w = 1.0f32;
-                                        if let Some(fnrm) = normals_ref[gi] {
-                                            let nd = nx * fnrm[0] + ny * fnrm[1] + nz * fnrm[2];
-                                            if nd < eff_front_dot {
-                                                continue;
-                                            }
-                                            normal_w = ((nd - eff_front_dot) / 0.15).clamp(0.0, 1.0);
-                                        }
-                                        let anchor = anchors_ref[gi];
-                                        for &cpos in &groups_ref[gi] {
-                                            let dx = wx - cpos[0];
-                                            let dy = wy - cpos[1];
-                                            let dz = wz - cpos[2];
+                            let is_strict = l0 >= -1e-4 && l1 >= -1e-4 && l2 >= -1e-4;
+                            let is_border = !is_strict && l0 >= -pad0 && l1 >= -pad1 && l2 >= -pad2;
+                            if is_strict || is_border {
+                                let idx = row + px as usize;
+                                let lx_tile = (px - tx0) as usize;
+                                let lbit = 1u64 << lx_tile;
+                                let skip_border = is_border
+                                    && ((idx < strict_len && *strict_ptr.add(idx) != 0)
+                                        || (border_written[ly_tile] & lbit) != 0);
+                                if !skip_border {
+                                    let (ewx, ewy, ewz, enx, eny, enz) = if is_strict {
+                                        (wx, wy, wz, nx, ny, nz)
+                                    } else {
+                                        let cl0 = l0.max(0.0);
+                                        let cl1 = l1.max(0.0);
+                                        let cl2 = l2.max(0.0);
+                                        let inv_s = 1.0 / (cl0 + cl1 + cl2).max(1e-8);
+                                        let bl0 = cl0 * inv_s;
+                                        let bl1 = cl1 * inv_s;
+                                        (
+                                            cx + ac_x * bl0 + bc_x * bl1,
+                                            cy + ac_y * bl0 + bc_y * bl1,
+                                            cz + ac_z * bl0 + bc_z * bl1,
+                                            cnx + an_c_x * bl0 + bn_c_x * bl1,
+                                            cny + an_c_y * bl0 + bn_c_y * bl1,
+                                            cnz + an_c_z * bl0 + bn_c_z * bl1,
+                                        )
+                                    };
+                                    let mut rem = 1.0f32;
+                                    let mut hit_anchor_idx = 0usize;
+                                    if !local_overflow {
+                                        for di in 0..local_cnt {
+                                            let (cpos, gi_u16) = local_dabs[di];
+                                            let dx = ewx - cpos[0];
+                                            let dy = ewy - cpos[1];
+                                            let dz = ewz - cpos[2];
                                             let d2 = dx * dx + dy * dy + dz * dz;
                                             if d2 >= r2 {
                                                 continue;
+                                            }
+                                            let gi = gi_u16 as usize;
+                                            let mut normal_w = 1.0f32;
+                                            if let Some(fnrm) = normals_ref[gi] {
+                                                let nd = enx * fnrm[0] + eny * fnrm[1] + enz * fnrm[2];
+                                                if nd < eff_front_dot {
+                                                    continue;
+                                                }
+                                                normal_w = ((nd - eff_front_dot) / 0.15).clamp(0.0, 1.0);
                                             }
                                             let mut wt = eval_falloff_curve(brush.falloff, d2.sqrt() * inv_r) * brush.strength * normal_w;
                                             if wt <= 1e-6 {
                                                 continue;
                                             }
                                             if let Some(stamp) = alpha_ref {
+                                                let anchor = anchors_ref[gi];
                                                 let lx = (dx * anchor.tangent[0] + dy * anchor.tangent[1] + dz * anchor.tangent[2]) * inv_diam;
                                                 let ly = (dx * anchor.bitangent[0] + dy * anchor.bitangent[1] + dz * anchor.bitangent[2]) * inv_diam;
                                                 let rx = lx * ang_c - ly * ang_s;
@@ -3142,104 +3147,150 @@ impl MaterialLayerStack {
                                                 break;
                                             }
                                         }
-                                        if rem <= 1e-4 {
-                                            break;
-                                        }
-                                    }
-                                }
-
-                                let comb_w = (1.0 - rem).clamp(0.0, 1.0);
-                                if comb_w > 1e-6 {
-                                    let idx = row + px as usize;
-                                    if let Some(ref mut ub) = undo_buf {
-                                        let lx_tile = (px - tx0) as usize;
-                                        let lbit = 1u64 << lx_tile;
-                                        if (local_seen[ly_tile] & lbit) == 0 {
-                                            let w_idx = idx >> 6;
-                                            let bit = 1u64 << (idx & 63);
-                                            if w_idx < su_touched_ro.len() && (su_touched_ro[w_idx] & bit) == 0 {
-                                                local_seen[ly_tile] |= lbit;
-                                                ub.push((idx, (
-                                                    *pa_ptr.add(idx),
-                                                    *bc_ptr.add(idx),
-                                                    *mt_ptr.add(idx),
-                                                    *rg_ptr.add(idx),
-                                                    *ht_ptr.add(idx),
-                                                    *em_ptr.add(idx),
-                                                )));
-                                            }
-                                        }
-                                    }
-                                    local_hits += 1;
-                                    if eraser {
-                                        let cur_a = (*pa_ptr.add(idx))[0];
-                                        let next_a = (cur_a * (1.0 - comb_w)).clamp(0.0, 1.0);
-                                        *pa_ptr.add(idx) = [next_a, next_a, next_a, 1.0];
                                     } else {
-                                        let cur_a = (*pa_ptr.add(idx))[0];
-                                        let new_a = (cur_a + comb_w * (1.0 - cur_a)).clamp(0.0, 1.0);
-                                        let bw = if new_a > 1e-6 { (comb_w / new_a).clamp(0.0, 1.0) } else { comb_w };
-                                        *pa_ptr.add(idx) = [new_a, new_a, new_a, 1.0];
-                                        let (bc, mt, rg, ht, em) = if let Some(m) = maps {
-                                            match alignment {
-                                                BrushAlignment::BrushAligned => {
-                                                    sample_pbr_stroke_anchor(m, [wx, wy, wz], anchors_ref[hit_anchor_idx], pattern_scale)
+                                        for gi in 0..groups_ref.len() {
+                                            let (gmin, gmax) = bounds_ref[gi];
+                                            if ewx < gmin[0] || ewx > gmax[0] || ewy < gmin[1] || ewy > gmax[1] || ewz < gmin[2] || ewz > gmax[2] {
+                                                continue;
+                                            }
+                                            let mut normal_w = 1.0f32;
+                                            if let Some(fnrm) = normals_ref[gi] {
+                                                let nd = enx * fnrm[0] + eny * fnrm[1] + enz * fnrm[2];
+                                                if nd < eff_front_dot {
+                                                    continue;
                                                 }
-                                                BrushAlignment::ModelAligned => sample_pbr_triplanar(
-                                                    m,
-                                                    [wx - aabb_center[0], wy - aabb_center[1], wz - aabb_center[2]],
-                                                    [nx, ny, nz],
-                                                    pattern_scale,
-                                                ),
-                                                BrushAlignment::WorldAligned => {
-                                                    sample_pbr_triplanar(m, [wx, wy, wz], [nx, ny, nz], world_scale)
+                                                normal_w = ((nd - eff_front_dot) / 0.15).clamp(0.0, 1.0);
+                                            }
+                                            let anchor = anchors_ref[gi];
+                                            for &cpos in &groups_ref[gi] {
+                                                let dx = ewx - cpos[0];
+                                                let dy = ewy - cpos[1];
+                                                let dz = ewz - cpos[2];
+                                                let d2 = dx * dx + dy * dy + dz * dz;
+                                                if d2 >= r2 {
+                                                    continue;
                                                 }
-                                                BrushAlignment::Uv => {
-                                                    let lx = (idx % wu) % (tile_w as usize);
-                                                    let ly = (idx / wu) % (tile_h as usize);
-                                                    let u = ((lx as f32 + 0.5) * inv_tw * uv_tiling).rem_euclid(1.0);
-                                                    let v = ((ly as f32 + 0.5) * inv_th * uv_tiling).rem_euclid(1.0);
-                                                    let sem = m.emissive.sample_wrap(u, v);
-                                                    (
-                                                        m.base_color.sample_wrap(u, v),
-                                                        m.metallic.sample_wrap(u, v)[0],
-                                                        m.roughness.sample_wrap(u, v)[0],
-                                                        m.height.sample_wrap(u, v)[0],
-                                                        [sem[0], sem[1], sem[2]],
-                                                    )
+                                                let mut wt = eval_falloff_curve(brush.falloff, d2.sqrt() * inv_r) * brush.strength * normal_w;
+                                                if wt <= 1e-6 {
+                                                    continue;
+                                                }
+                                                if let Some(stamp) = alpha_ref {
+                                                    let lx = (dx * anchor.tangent[0] + dy * anchor.tangent[1] + dz * anchor.tangent[2]) * inv_diam;
+                                                    let ly = (dx * anchor.bitangent[0] + dy * anchor.bitangent[1] + dz * anchor.bitangent[2]) * inv_diam;
+                                                    let rx = lx * ang_c - ly * ang_s;
+                                                    let ry = lx * ang_s + ly * ang_c;
+                                                    let am = stamp.sample(rx + 0.5, ry + 0.5).clamp(0.0, 1.0);
+                                                    if am <= 1e-4 {
+                                                        continue;
+                                                    }
+                                                    wt *= am;
+                                                }
+                                                let step_w = if eraser { wt.clamp(0.0, 1.0) } else { (wt * alpha_factor).clamp(0.0, 1.0) };
+                                                rem *= 1.0 - step_w;
+                                                hit_anchor_idx = gi;
+                                                if rem <= 1e-4 {
+                                                    break;
                                                 }
                                             }
+                                            if rem <= 1e-4 {
+                                                break;
+                                            }
+                                        }
+                                    }
+
+                                    let comb_w = (1.0 - rem).clamp(0.0, 1.0);
+                                    if comb_w > 1e-6 {
+                                        if is_border {
+                                            border_written[ly_tile] |= lbit;
+                                        }
+                                        if let Some(ref mut ub) = undo_buf {
+                                            if (local_seen[ly_tile] & lbit) == 0 {
+                                                let w_idx = idx >> 6;
+                                                let bit = 1u64 << (idx & 63);
+                                                if w_idx < su_touched_ro.len() && (su_touched_ro[w_idx] & bit) == 0 {
+                                                    local_seen[ly_tile] |= lbit;
+                                                    ub.push((idx, (
+                                                        *pa_ptr.add(idx),
+                                                        *bc_ptr.add(idx),
+                                                        *mt_ptr.add(idx),
+                                                        *rg_ptr.add(idx),
+                                                        *ht_ptr.add(idx),
+                                                        *em_ptr.add(idx),
+                                                    )));
+                                                }
+                                            }
+                                        }
+                                        local_hits += 1;
+                                        if eraser {
+                                            let cur_a = (*pa_ptr.add(idx))[0];
+                                            let next_a = (cur_a * (1.0 - comb_w)).clamp(0.0, 1.0);
+                                            *pa_ptr.add(idx) = [next_a, next_a, next_a, 1.0];
                                         } else {
-                                            (brush.base_color, brush.metallic, brush.roughness, brush.height, brush.emissive)
-                                        };
-                                        if has_base {
-                                            let c = &mut *bc_ptr.add(idx);
-                                            c[0] += (bc[0] - c[0]) * bw;
-                                            c[1] += (bc[1] - c[1]) * bw;
-                                            c[2] += (bc[2] - c[2]) * bw;
-                                            c[3] = 1.0;
-                                        }
-                                        if has_mt {
-                                            let cur = (*mt_ptr.add(idx))[0];
-                                            let v = cur + (mt - cur) * bw;
-                                            *mt_ptr.add(idx) = [v, v, v, 1.0];
-                                        }
-                                        if has_rg {
-                                            let cur = (*rg_ptr.add(idx))[0];
-                                            let v = cur + (rg - cur) * bw;
-                                            *rg_ptr.add(idx) = [v, v, v, 1.0];
-                                        }
-                                        if has_ht {
-                                            let cur = (*ht_ptr.add(idx))[0];
-                                            let v = cur + (ht - cur) * bw;
-                                            *ht_ptr.add(idx) = [v, v, v, 1.0];
-                                        }
-                                        if has_em {
-                                            let c = &mut *em_ptr.add(idx);
-                                            c[0] += (em[0] - c[0]) * bw;
-                                            c[1] += (em[1] - c[1]) * bw;
-                                            c[2] += (em[2] - c[2]) * bw;
-                                            c[3] = 1.0;
+                                            let cur_a = (*pa_ptr.add(idx))[0];
+                                            let new_a = (cur_a + comb_w * (1.0 - cur_a)).clamp(0.0, 1.0);
+                                            let bw = if new_a > 1e-6 { (comb_w / new_a).clamp(0.0, 1.0) } else { comb_w };
+                                            *pa_ptr.add(idx) = [new_a, new_a, new_a, 1.0];
+                                            let (bc, mt, rg, ht, em) = if let Some(m) = maps {
+                                                match alignment {
+                                                    BrushAlignment::BrushAligned => {
+                                                        sample_pbr_stroke_anchor(m, [ewx, ewy, ewz], anchors_ref[hit_anchor_idx], pattern_scale)
+                                                    }
+                                                    BrushAlignment::ModelAligned => sample_pbr_triplanar(
+                                                        m,
+                                                        [ewx - aabb_center[0], ewy - aabb_center[1], ewz - aabb_center[2]],
+                                                        [enx, eny, enz],
+                                                        pattern_scale,
+                                                    ),
+                                                    BrushAlignment::WorldAligned => {
+                                                        sample_pbr_triplanar(m, [ewx, ewy, ewz], [enx, eny, enz], world_scale)
+                                                    }
+                                                    BrushAlignment::Uv => {
+                                                        let lx = (idx % wu) % (tile_w as usize);
+                                                        let ly = (idx / wu) % (tile_h as usize);
+                                                        let u = ((lx as f32 + 0.5) * inv_tw * uv_tiling).rem_euclid(1.0);
+                                                        let v = ((ly as f32 + 0.5) * inv_th * uv_tiling).rem_euclid(1.0);
+                                                        let sem = m.emissive.sample_wrap(u, v);
+                                                        (
+                                                            m.base_color.sample_wrap(u, v),
+                                                            m.metallic.sample_wrap(u, v)[0],
+                                                            m.roughness.sample_wrap(u, v)[0],
+                                                            m.height.sample_wrap(u, v)[0],
+                                                            [sem[0], sem[1], sem[2]],
+                                                        )
+                                                    }
+                                                }
+                                            } else {
+                                                (brush.base_color, brush.metallic, brush.roughness, brush.height, brush.emissive)
+                                            };
+                                            if has_base {
+                                                let c = &mut *bc_ptr.add(idx);
+                                                c[0] += (bc[0] - c[0]) * bw;
+                                                c[1] += (bc[1] - c[1]) * bw;
+                                                c[2] += (bc[2] - c[2]) * bw;
+                                                c[3] = 1.0;
+                                            }
+                                            if has_mt {
+                                                let cur = (*mt_ptr.add(idx))[0];
+                                                let v = cur + (mt - cur) * bw;
+                                                *mt_ptr.add(idx) = [v, v, v, 1.0];
+                                            }
+                                            if has_rg {
+                                                let cur = (*rg_ptr.add(idx))[0];
+                                                let v = cur + (rg - cur) * bw;
+                                                *rg_ptr.add(idx) = [v, v, v, 1.0];
+                                            }
+                                            if has_ht {
+                                                let cur = (*ht_ptr.add(idx))[0];
+                                                let v = cur + (ht - cur) * bw;
+                                                *ht_ptr.add(idx) = [v, v, v, 1.0];
+                                            }
+                                            if has_em {
+                                                let c = &mut *em_ptr.add(idx);
+                                                c[0] += (em[0] - c[0]) * bw;
+                                                c[1] += (em[1] - c[1]) * bw;
+                                                c[2] += (em[2] - c[2]) * bw;
+                                                c[3] = 1.0;
+                                            }
                                         }
                                     }
                                 }
@@ -3385,7 +3436,7 @@ impl MaterialLayerStack {
 
     /// Sets a custom channel's fill value on a `Fill` layer.
     pub fn set_fill_custom_channel(&mut self, layer_id: u32, name: impl Into<String>, value: [f32; 4]) -> bool {
-        let Some(layer) = self.get_layer_mut(layer_id) else { return false; };
+        let Some(layer) = find_layer_mut(&mut self.layers, layer_id) else { return false; };
         if let MaterialLayerKind::Fill { custom, .. } = &mut layer.kind {
             custom.insert(name.into(), value);
             layer.cache_dirty = true;
@@ -3416,7 +3467,8 @@ impl MaterialLayerStack {
         let udim_rows = self.udim_rows;
         let face_group_filter = self.active_face_group;
         let def_val = self.custom_channels.get(channel_name).map(|s| s.default_value).unwrap_or([0.0, 0.0, 0.0, 1.0]);
-        let Some(layer) = self.get_layer_mut(layer_id) else { return 0; };
+        let strict_inside_ref = self.uv_strict_inside.as_slice();
+        let Some(layer) = find_layer_mut(&mut self.layers, layer_id) else { return 0; };
         let MaterialLayerKind::Paint { channels, paint_alpha } = &mut layer.kind else { return 0; };
         let ctex = channels.custom.entry(channel_name.to_string()).or_insert_with(|| Tex2D::new(w, h, def_val));
         let tc = mesh.geom.tri_count();
@@ -3428,6 +3480,7 @@ impl MaterialLayerStack {
             &mesh.attrs,
             fallback_uvs.as_deref(),
             bvh_ref,
+            strict_inside_ref,
             w,
             h,
             udim_cols,
@@ -3747,7 +3800,7 @@ impl MaterialLayerStack {
     pub fn load_tex_into_paint_layer(&mut self, layer_id: u32, channel_id: u32, src: &Tex2D) -> bool {
         let w = self.width;
         let h = self.height;
-        let Some(layer) = self.get_layer_mut(layer_id) else {
+        let Some(layer) = find_layer_mut(&mut self.layers, layer_id) else {
             return false;
         };
         let MaterialLayerKind::Paint { channels, paint_alpha } = &mut layer.kind else {
@@ -3848,7 +3901,7 @@ impl MaterialLayerStack {
                 }
             }
         }
-        let Some(layer) = self.get_layer_mut(layer_id) else {
+        let Some(layer) = find_layer_mut(&mut self.layers, layer_id) else {
             return 0;
         };
         let MaterialLayerKind::Paint { channels, paint_alpha } = &mut layer.kind else {
@@ -3997,16 +4050,7 @@ impl MaterialLayerStack {
     }
 
     pub fn get_layer_mut(&mut self, id: u32) -> Option<&mut MaterialLayer> {
-        fn find(list: &mut [MaterialLayer], id: u32) -> Option<&mut MaterialLayer> {
-            for l in list.iter_mut() {
-                if l.id == id { return Some(l); }
-                if let MaterialLayerKind::Group { children, .. } = &mut l.kind {
-                    if let Some(found) = find(children, id) { return Some(found); }
-                }
-            }
-            None
-        }
-        find(&mut self.layers, id)
+        find_layer_mut(&mut self.layers, id)
     }
 
     /// Multi-channel 3D-to-2D projection brush dab onto a `Paint` layer (paints ALL enabled PBR channels at once!).
@@ -4022,7 +4066,8 @@ impl MaterialLayerStack {
         let udim_cols = self.udim_cols;
         let udim_rows = self.udim_rows;
         let face_group_filter = self.active_face_group;
-        let Some(layer) = self.get_layer_mut(layer_id) else { return 0; };
+        let strict_inside_ref = self.uv_strict_inside.as_slice();
+        let Some(layer) = find_layer_mut(&mut self.layers, layer_id) else { return 0; };
         let MaterialLayerKind::Paint { channels, paint_alpha } = &mut layer.kind else { return 0; };
 
         let tc = mesh.geom.tri_count();
@@ -4034,6 +4079,7 @@ impl MaterialLayerStack {
             &mesh.attrs,
             fallback_uvs.as_deref(),
             bvh_ref,
+            strict_inside_ref,
             w,
             h,
             udim_cols,
@@ -4113,7 +4159,7 @@ impl MaterialLayerStack {
         let corner_uvs = mesh.attrs.get_vec2(AttrDomain::Corner, semantic::UV0).filter(|u| u.len() == tc * 3);
         let vert_uvs = mesh.attrs.get_vec2(AttrDomain::Vertex, semantic::UV0);
         if corner_uvs.is_none() && vert_uvs.is_none() { return 0; }
-        let Some(layer) = self.get_layer_mut(layer_id) else { return 0; };
+        let Some(layer) = find_layer_mut(&mut self.layers, layer_id) else { return 0; };
         let MaterialLayerKind::Paint { channels, paint_alpha } = &mut layer.kind else { return 0; };
 
         let r_ax = normalize3(right_axis);
@@ -4263,7 +4309,8 @@ impl MaterialLayerStack {
         } else {
             None
         };
-        let Some(layer) = self.get_layer_mut(layer_id) else { return 0; };
+        let strict_inside_ref = self.uv_strict_inside.as_slice();
+        let Some(layer) = find_layer_mut(&mut self.layers, layer_id) else { return 0; };
         let MaterialLayerKind::Paint { channels, paint_alpha } = &mut layer.kind else { return 0; };
 
         // O(dirty) zero-full-clone undo capture: saves ONLY the pixels actually modified by this dab!
@@ -4278,6 +4325,7 @@ impl MaterialLayerStack {
             &mesh.attrs,
             fallback_uvs.as_deref(),
             bvh_ref,
+            strict_inside_ref,
             w,
             h,
             udim_cols,
@@ -4627,7 +4675,7 @@ impl MaterialLayerStack {
         let wu = w as usize;
         let corner_uvs = mesh.attrs.get_vec2(AttrDomain::Corner, semantic::UV0).filter(|u| u.len() == tc * 3);
         let vert_uvs = mesh.attrs.get_vec2(AttrDomain::Vertex, semantic::UV0);
-        let Some(layer) = self.get_layer_mut(layer_id) else { return 0; };
+        let Some(layer) = find_layer_mut(&mut self.layers, layer_id) else { return 0; };
         let mut filled = 0u32;
         let (mut min_x, mut min_y, mut max_x, mut max_y) = (w, h, 0u32, 0u32);
 
@@ -4808,7 +4856,8 @@ impl MaterialLayerStack {
             None
         };
 
-        let Some(layer) = self.get_layer_mut(layer_id) else {
+        let strict_inside_ref = self.uv_strict_inside.as_slice();
+        let Some(layer) = find_layer_mut(&mut self.layers, layer_id) else {
             self.stroke_anchors = stroke_anchors;
             return 0;
         };
@@ -4881,6 +4930,7 @@ impl MaterialLayerStack {
                 &mesh.attrs,
                 fallback_uvs.as_deref(),
                 bvh_ref,
+                strict_inside_ref,
                 w,
                 h,
                 udim_cols,
@@ -5082,7 +5132,9 @@ impl MaterialLayerStack {
         }
 
         let tile_cols = self.dirty_tiles.cols;
-        let Some(layer) = self.get_layer_mut(layer_id) else {
+        let strict_p = self.uv_strict_inside.as_ptr() as usize;
+        let strict_len = self.uv_strict_inside.len();
+        let Some(layer) = find_layer_mut(&mut self.layers, layer_id) else {
             self.ribbon_scratch = scratch;
             self.stroke_anchors = stroke_anchors;
             return 0;
@@ -5134,6 +5186,7 @@ impl MaterialLayerStack {
         let need_nrm_interp = front_face.is_some();
 
         let run_tiles = |ts: usize, te: usize| unsafe {
+            let strict_ptr = strict_p as *const u8;
             let bmp_ptr = bmp_p as *mut [f32; 4];
             let hits_ptr = th_p as *mut u32;
             let mut local_dabs = [([0.0f32; 3], 0u16); 64];
@@ -5144,6 +5197,7 @@ impl MaterialLayerStack {
                 let tx1 = (tx0 + 64).min(w) - 1;
                 let ty1 = (ty0 + 64).min(h) - 1;
                 let mut local_hits = 0u32;
+                let mut border_written = [0u64; 64];
 
                 for bi in bin_s..bin_e {
                     let t = bins_ref[bi].1 as usize;
@@ -5223,6 +5277,11 @@ impl MaterialLayerStack {
                     let dl1_dx = (p2[1] - p0[1]) * inv_d;
                     let dl0_dy = (p2[0] - p1[0]) * inv_d;
                     let dl1_dy = (p0[0] - p2[0]) * inv_d;
+                    let dl2_dx = -(dl0_dx + dl1_dx);
+                    let dl2_dy = -(dl0_dy + dl1_dy);
+                    let pad0 = 0.75 * (dl0_dx.abs() + dl0_dy.abs());
+                    let pad1 = 0.75 * (dl1_dx.abs() + dl1_dy.abs());
+                    let pad2 = 0.75 * (dl2_dx.abs() + dl2_dy.abs());
                     let fx0 = x0 as f32 + 0.5;
                     let (ac_x, ac_y, ac_z) = (ax - cx, ay - cy, az - cz);
                     let (bc_x, bc_y, bc_z) = (bx - cx, by - cy, bz - cz);
@@ -5242,78 +5301,63 @@ impl MaterialLayerStack {
                         let mut ny = cny + an_c_y * l0 + bn_c_y * l1;
                         let mut nz = cnz + an_c_z * l0 + bn_c_z * l1;
                         let row = py as usize * wu;
+                        let ly_tile = (py - ty0) as usize;
                         for px in x0..=x1 {
                             let l2 = 1.0 - l0 - l1;
-                            if l0 >= -1e-4 && l1 >= -1e-4 && l2 >= -1e-4 {
-                                let mut rem = 1.0f32;
-                                if !local_overflow {
-                                    for di in 0..local_cnt {
-                                        let (cpos, gi_u16) = local_dabs[di];
-                                        let dx = wx - cpos[0];
-                                        let dy = wy - cpos[1];
-                                        let dz = wz - cpos[2];
-                                        let d2 = dx * dx + dy * dy + dz * dz;
-                                        if d2 >= r2 {
-                                            continue;
-                                        }
-                                        let gi = gi_u16 as usize;
-                                        let mut normal_w = 1.0f32;
-                                        if let Some(fnrm) = normals_ref[gi] {
-                                            let nd = nx * fnrm[0] + ny * fnrm[1] + nz * fnrm[2];
-                                            if nd < 0.05 {
-                                                continue;
-                                            }
-                                            normal_w = ((nd - 0.05) / 0.15).clamp(0.0, 1.0);
-                                        }
-                                        let mut wt = eval_falloff_curve(falloff, d2.sqrt() * inv_r) * strength * normal_w;
-                                        if wt <= 1e-6 {
-                                            continue;
-                                        }
-                                        if let Some(stamp) = alpha_ref {
-                                            let anchor = anchors_ref[gi];
-                                            let lx = (dx * anchor.tangent[0] + dy * anchor.tangent[1] + dz * anchor.tangent[2]) * inv_diam;
-                                            let ly = (dx * anchor.bitangent[0] + dy * anchor.bitangent[1] + dz * anchor.bitangent[2]) * inv_diam;
-                                            let rx = lx * ang_c - ly * ang_s;
-                                            let ry = lx * ang_s + ly * ang_c;
-                                            let am = stamp.sample(rx + 0.5, ry + 0.5).clamp(0.0, 1.0);
-                                            if am <= 1e-4 {
-                                                continue;
-                                            }
-                                            wt *= am;
-                                        }
-                                        rem *= 1.0 - wt.clamp(0.0, 1.0);
-                                        if rem <= 1e-4 {
-                                            break;
-                                        }
-                                    }
-                                } else {
-                                    for gi in 0..groups_ref.len() {
-                                        let (gmin, gmax) = bounds_ref[gi];
-                                        if wx < gmin[0] || wx > gmax[0] || wy < gmin[1] || wy > gmax[1] || wz < gmin[2] || wz > gmax[2] {
-                                            continue;
-                                        }
-                                        let mut normal_w = 1.0f32;
-                                        if let Some(fnrm) = normals_ref[gi] {
-                                            let nd = nx * fnrm[0] + ny * fnrm[1] + nz * fnrm[2];
-                                            if nd < 0.05 {
-                                                continue;
-                                            }
-                                            normal_w = ((nd - 0.05) / 0.15).clamp(0.0, 1.0);
-                                        }
-                                        let anchor = anchors_ref[gi];
-                                        for &cpos in &groups_ref[gi] {
-                                            let dx = wx - cpos[0];
-                                            let dy = wy - cpos[1];
-                                            let dz = wz - cpos[2];
+                            let is_strict = l0 >= -1e-4 && l1 >= -1e-4 && l2 >= -1e-4;
+                            let is_border = !is_strict && l0 >= -pad0 && l1 >= -pad1 && l2 >= -pad2;
+                            if is_strict || is_border {
+                                let idx = row + px as usize;
+                                let lx_tile = (px - tx0) as usize;
+                                let lbit = 1u64 << lx_tile;
+                                let skip_border = is_border
+                                    && ((idx < strict_len && *strict_ptr.add(idx) != 0)
+                                        || (border_written[ly_tile] & lbit) != 0);
+                                if !skip_border {
+                                    let (ewx, ewy, ewz, enx, eny, enz) = if is_strict {
+                                        (wx, wy, wz, nx, ny, nz)
+                                    } else {
+                                        let cl0 = l0.max(0.0);
+                                        let cl1 = l1.max(0.0);
+                                        let cl2 = l2.max(0.0);
+                                        let inv_s = 1.0 / (cl0 + cl1 + cl2).max(1e-8);
+                                        let bl0 = cl0 * inv_s;
+                                        let bl1 = cl1 * inv_s;
+                                        (
+                                            cx + ac_x * bl0 + bc_x * bl1,
+                                            cy + ac_y * bl0 + bc_y * bl1,
+                                            cz + ac_z * bl0 + bc_z * bl1,
+                                            cnx + an_c_x * bl0 + bn_c_x * bl1,
+                                            cny + an_c_y * bl0 + bn_c_y * bl1,
+                                            cnz + an_c_z * bl0 + bn_c_z * bl1,
+                                        )
+                                    };
+                                    let mut rem = 1.0f32;
+                                    if !local_overflow {
+                                        for di in 0..local_cnt {
+                                            let (cpos, gi_u16) = local_dabs[di];
+                                            let dx = ewx - cpos[0];
+                                            let dy = ewy - cpos[1];
+                                            let dz = ewz - cpos[2];
                                             let d2 = dx * dx + dy * dy + dz * dz;
                                             if d2 >= r2 {
                                                 continue;
+                                            }
+                                            let gi = gi_u16 as usize;
+                                            let mut normal_w = 1.0f32;
+                                            if let Some(fnrm) = normals_ref[gi] {
+                                                let nd = enx * fnrm[0] + eny * fnrm[1] + enz * fnrm[2];
+                                                if nd < 0.05 {
+                                                    continue;
+                                                }
+                                                normal_w = ((nd - 0.05) / 0.15).clamp(0.0, 1.0);
                                             }
                                             let mut wt = eval_falloff_curve(falloff, d2.sqrt() * inv_r) * strength * normal_w;
                                             if wt <= 1e-6 {
                                                 continue;
                                             }
                                             if let Some(stamp) = alpha_ref {
+                                                let anchor = anchors_ref[gi];
                                                 let lx = (dx * anchor.tangent[0] + dy * anchor.tangent[1] + dz * anchor.tangent[2]) * inv_diam;
                                                 let ly = (dx * anchor.bitangent[0] + dy * anchor.bitangent[1] + dz * anchor.bitangent[2]) * inv_diam;
                                                 let rx = lx * ang_c - ly * ang_s;
@@ -5329,18 +5373,64 @@ impl MaterialLayerStack {
                                                 break;
                                             }
                                         }
-                                        if rem <= 1e-4 {
-                                            break;
+                                    } else {
+                                        for gi in 0..groups_ref.len() {
+                                            let (gmin, gmax) = bounds_ref[gi];
+                                            if ewx < gmin[0] || ewx > gmax[0] || ewy < gmin[1] || ewy > gmax[1] || ewz < gmin[2] || ewz > gmax[2] {
+                                                continue;
+                                            }
+                                            let mut normal_w = 1.0f32;
+                                            if let Some(fnrm) = normals_ref[gi] {
+                                                let nd = enx * fnrm[0] + eny * fnrm[1] + enz * fnrm[2];
+                                                if nd < 0.05 {
+                                                    continue;
+                                                }
+                                                normal_w = ((nd - 0.05) / 0.15).clamp(0.0, 1.0);
+                                            }
+                                            let anchor = anchors_ref[gi];
+                                            for &cpos in &groups_ref[gi] {
+                                                let dx = ewx - cpos[0];
+                                                let dy = ewy - cpos[1];
+                                                let dz = ewz - cpos[2];
+                                                let d2 = dx * dx + dy * dy + dz * dz;
+                                                if d2 >= r2 {
+                                                    continue;
+                                                }
+                                                let mut wt = eval_falloff_curve(falloff, d2.sqrt() * inv_r) * strength * normal_w;
+                                                if wt <= 1e-6 {
+                                                    continue;
+                                                }
+                                                if let Some(stamp) = alpha_ref {
+                                                    let lx = (dx * anchor.tangent[0] + dy * anchor.tangent[1] + dz * anchor.tangent[2]) * inv_diam;
+                                                    let ly = (dx * anchor.bitangent[0] + dy * anchor.bitangent[1] + dz * anchor.bitangent[2]) * inv_diam;
+                                                    let rx = lx * ang_c - ly * ang_s;
+                                                    let ry = lx * ang_s + ly * ang_c;
+                                                    let am = stamp.sample(rx + 0.5, ry + 0.5).clamp(0.0, 1.0);
+                                                    if am <= 1e-4 {
+                                                        continue;
+                                                    }
+                                                    wt *= am;
+                                                }
+                                                rem *= 1.0 - wt.clamp(0.0, 1.0);
+                                                if rem <= 1e-4 {
+                                                    break;
+                                                }
+                                            }
+                                            if rem <= 1e-4 {
+                                                break;
+                                            }
                                         }
                                     }
-                                }
-                                let comb_w = (1.0 - rem).clamp(0.0, 1.0);
-                                if comb_w > 1e-6 {
-                                    let idx = row + px as usize;
-                                    let cur = (*bmp_ptr.add(idx))[0];
-                                    let v = (cur + (tv - cur) * comb_w).clamp(0.0, 1.0);
-                                    *bmp_ptr.add(idx) = [v, v, v, 1.0];
-                                    local_hits += 1;
+                                    let comb_w = (1.0 - rem).clamp(0.0, 1.0);
+                                    if comb_w > 1e-6 {
+                                        if is_border {
+                                            border_written[ly_tile] |= lbit;
+                                        }
+                                        let cur = (*bmp_ptr.add(idx))[0];
+                                        let v = (cur + (tv - cur) * comb_w).clamp(0.0, 1.0);
+                                        *bmp_ptr.add(idx) = [v, v, v, 1.0];
+                                        local_hits += 1;
+                                    }
                                 }
                             }
                             l0 += dl0_dx;
@@ -5873,34 +5963,22 @@ impl MaterialLayerStack {
             eval_tiles.collect_dirty_tile_indices(&mut dirty_ids);
             for tid in dirty_ids {
                 if let Some(bucket) = self.seam_pairs_by_tile.get(tid as usize) {
-                    for &pi in bucket {
-                        let pair = self.uv_seam_pairs[pi as usize];
-                        let ia = pair.idx_a as usize;
-                        let ib = pair.idx_b as usize;
-                        let ta_x = ((ia % wu) as u32) >> DIRTY_TILE_SHIFT;
-                        let ta_y = ((ia / wu) as u32) >> DIRTY_TILE_SHIFT;
-                        let tb_x = ((ib % wu) as u32) >> DIRTY_TILE_SHIFT;
-                        let tb_y = ((ib / wu) as u32) >> DIRTY_TILE_SHIFT;
-                        let ta_id = (ta_y as usize * tcols + ta_x as usize) as u32;
-                        if tid == ta_id && eval_tiles.is_tile_dirty(tb_x, tb_y) {
-                            pair_indices.push(pi);
-                        }
-                    }
+                    pair_indices.extend_from_slice(bucket);
                 }
             }
+            pair_indices.sort_unstable();
+            pair_indices.dedup();
         }
+        let _ = tcols;
 
-        for pi in pair_indices {
+        let mut snapshots: Vec<(u32, [f32; 4], [f32; 4], [f32; 4], [f32; 4], [f32; 4])> = Vec::with_capacity(pair_indices.len());
+        for &pi in &pair_indices {
             let pair = self.uv_seam_pairs[pi as usize];
             let ia = pair.idx_a as usize;
             let ib = pair.idx_b as usize;
             if inside[ia] == 0 || inside[ib] == 0 {
                 continue;
             }
-            let ax0 = (ia % wu) as i32;
-            let ay0 = (ia / wu) as i32;
-            let bx0 = (ib % wu) as i32;
-            let by0 = (ib / wu) as i32;
             let mid_bc = [
                 0.5 * (self.composite.base_color.data[ia][0] + self.composite.base_color.data[ib][0]),
                 0.5 * (self.composite.base_color.data[ia][1] + self.composite.base_color.data[ib][1]),
@@ -5916,12 +5994,23 @@ impl MaterialLayerStack {
                 0.5 * (self.composite.emissive.data[ia][2] + self.composite.emissive.data[ib][2]),
                 1.0,
             ];
+            snapshots.push((pi, mid_bc, mid_mt, mid_rg, mid_ht, mid_em));
+        }
+
+        for (pi, mid_bc, mid_mt, mid_rg, mid_ht, mid_em) in snapshots {
+            let pair = self.uv_seam_pairs[pi as usize];
+            let ia = pair.idx_a as usize;
+            let ib = pair.idx_b as usize;
+            let ax0 = (ia % wu) as i32;
+            let ay0 = (ia / wu) as i32;
+            let bx0 = (ib % wu) as i32;
+            let by0 = (ib / wu) as i32;
             let txa = ax0 / tile_w;
             let tya = ay0 / tile_h;
             let txb = bx0 / tile_w;
             let tyb = by0 / tile_h;
             for step in 0..=rad {
-                let wt = if step == 0 { 1.0 } else { smoothstep01(1.0 - step as f32 * inv_rad) * 0.85 };
+                let wt = if step == 0 { 0.5 } else { smoothstep01(1.0 - step as f32 * inv_rad) * 0.25 };
                 let fs = step as f32;
                 let px_a = (ax0 as f32 + pair.in_a[0] * fs).round() as i32;
                 let py_a = (ay0 as f32 + pair.in_a[1] * fs).round() as i32;
@@ -5935,6 +6024,7 @@ impl MaterialLayerStack {
                         }
                         if do_ht { blend4(&mut self.composite.height.data[idx], mid_ht, wt); }
                         if do_em { blend4(&mut self.composite.emissive.data[idx], mid_em, wt); }
+                        self.last_eval_tiles.mark_rect(px_a as u32, py_a as u32, px_a as u32 + 1, py_a as u32 + 1);
                     }
                 }
                 let px_b = (bx0 as f32 + pair.in_b[0] * fs).round() as i32;
@@ -5949,6 +6039,7 @@ impl MaterialLayerStack {
                         }
                         if do_ht { blend4(&mut self.composite.height.data[idx], mid_ht, wt); }
                         if do_em { blend4(&mut self.composite.emissive.data[idx], mid_em, wt); }
+                        self.last_eval_tiles.mark_rect(px_b as u32, py_b as u32, px_b as u32 + 1, py_b as u32 + 1);
                     }
                 }
             }
@@ -5960,6 +6051,7 @@ impl MaterialLayerStack {
         let wu = self.width as usize;
         let inside = &self.uv_inside_mask;
         let tcols = eval_tiles.cols as usize;
+        let _ = tcols;
         let mut pair_indices: Vec<u32> = Vec::new();
         if is_full || self.seam_pairs_by_tile.is_empty() {
             pair_indices.extend(0..self.uv_seam_pairs.len() as u32);
@@ -5968,21 +6060,11 @@ impl MaterialLayerStack {
             eval_tiles.collect_dirty_tile_indices(&mut dirty_ids);
             for tid in dirty_ids {
                 if let Some(bucket) = self.seam_pairs_by_tile.get(tid as usize) {
-                    for &pi in bucket {
-                        let pair = self.uv_seam_pairs[pi as usize];
-                        let ia = pair.idx_a as usize;
-                        let ib = pair.idx_b as usize;
-                        let ta_x = ((ia % wu) as u32) >> DIRTY_TILE_SHIFT;
-                        let ta_y = ((ia / wu) as u32) >> DIRTY_TILE_SHIFT;
-                        let tb_x = ((ib % wu) as u32) >> DIRTY_TILE_SHIFT;
-                        let tb_y = ((ib / wu) as u32) >> DIRTY_TILE_SHIFT;
-                        let ta_id = (ta_y as usize * tcols + ta_x as usize) as u32;
-                        if tid == ta_id && eval_tiles.is_tile_dirty(tb_x, tb_y) {
-                            pair_indices.push(pi);
-                        }
-                    }
+                    pair_indices.extend_from_slice(bucket);
                 }
             }
+            pair_indices.sort_unstable();
+            pair_indices.dedup();
         }
         for pi in pair_indices {
             let pair = self.uv_seam_pairs[pi as usize];
@@ -6010,6 +6092,8 @@ impl MaterialLayerStack {
             let nby = (t_mid * pair.dir_b[1] - b_mid * pair.in_b[1]).clamp(-0.98, 0.98);
             let nbz = (1.0 - nbx * nbx - nby * nby).max(0.01).sqrt();
             self.composite.normal.data[ib] = [nbx * 0.5 + 0.5, nby * 0.5 + 0.5, nbz * 0.5 + 0.5, 1.0];
+            self.last_eval_tiles.mark_rect((ia % wu) as u32, (ia / wu) as u32, (ia % wu) as u32 + 1, (ia / wu) as u32 + 1);
+            self.last_eval_tiles.mark_rect((ib % wu) as u32, (ib / wu) as u32, (ib % wu) as u32 + 1, (ib / wu) as u32 + 1);
         }
     }
 
@@ -6137,7 +6221,7 @@ impl MaterialLayerStack {
         if x0 >= x1 || y0 >= y1 {
             return 0;
         }
-        let Some(layer) = self.get_layer_mut(layer_id) else { return 0; };
+        let Some(layer) = find_layer_mut(&mut self.layers, layer_id) else { return 0; };
         let inv_rx = 1.0 / rx;
         let inv_ry = 1.0 / ry;
         let strength = brush.strength.clamp(0.0, 1.0);
@@ -7682,12 +7766,27 @@ fn sample_pbr_triplanar(
     (bc, mt, rg, ht, [em[0], em[1], em[2]])
 }
 
+fn find_layer_mut(list: &mut [MaterialLayer], id: u32) -> Option<&mut MaterialLayer> {
+    for l in list.iter_mut() {
+        if l.id == id {
+            return Some(l);
+        }
+        if let MaterialLayerKind::Group { children, .. } = &mut l.kind {
+            if let Some(found) = find_layer_mut(children, id) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 fn rasterize_3d_dab_generic<F: FnMut(usize, f32, [f32; 3], [f32; 3])>(
     geom: &GeometryStore,
     attrs: &crate::attr::AttributeStore,
     precomputed_tri_uvs: Option<&[[f32; 2]]>,
     ray_bvh: Option<&crate::ray_bvh::RayBvh>,
+    strict_inside: &[u8],
     w: u32,
     h: u32,
     udim_cols: u32,
@@ -7743,6 +7842,8 @@ fn rasterize_3d_dab_generic<F: FnMut(usize, f32, [f32; 3], [f32; 3])>(
     let mut max_x = 0u32;
     let mut max_y = 0u32;
     let mut cand_tris: Vec<u32> = Vec::new();
+    let mut border_seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let has_strict_mask = strict_inside.len() == (w as usize) * (h as usize);
 
     for sym in signs {
         let sc = [center[0] * sym[0], center[1] * sym[1], center[2] * sym[2]];
@@ -7800,6 +7901,11 @@ fn rasterize_3d_dab_generic<F: FnMut(usize, f32, [f32; 3], [f32; 3])>(
             let dl1_dx = (p2[1] - p0[1]) * inv_d;
             let dl0_dy = (p2[0] - p1[0]) * inv_d;
             let dl1_dy = (p0[0] - p2[0]) * inv_d;
+            let dl2_dx = -(dl0_dx + dl1_dx);
+            let dl2_dy = -(dl0_dy + dl1_dy);
+            let pad0 = 0.75 * (dl0_dx.abs() + dl0_dy.abs());
+            let pad1 = 0.75 * (dl1_dx.abs() + dl1_dy.abs());
+            let pad2 = 0.75 * (dl2_dx.abs() + dl2_dy.abs());
             let fx0 = x0 as f32 + 0.5;
             for py in y0..=y1 {
                 let fy = py as f32 + 0.5;
@@ -7808,15 +7914,32 @@ fn rasterize_3d_dab_generic<F: FnMut(usize, f32, [f32; 3], [f32; 3])>(
                 let row = py as usize * wu;
                 for px in x0..=x1 {
                     let l2 = 1.0 - l0 - l1;
-                    if l0 >= -1e-4 && l1 >= -1e-4 && l2 >= -1e-4 {
-                        let wx = geom.px[a] * l0 + geom.px[b] * l1 + geom.px[c] * l2;
-                        let wy = geom.py[a] * l0 + geom.py[b] * l1 + geom.py[c] * l2;
-                        let wz = geom.pz[a] * l0 + geom.pz[b] * l1 + geom.pz[c] * l2;
+                    let is_strict = l0 >= -1e-4 && l1 >= -1e-4 && l2 >= -1e-4;
+                    let is_border = !is_strict && has_strict_mask && l0 >= -pad0 && l1 >= -pad1 && l2 >= -pad2;
+                    if is_strict || is_border {
+                        let idx = row + px as usize;
+                        if is_border && (strict_inside[idx] != 0 || border_seen.contains(&idx)) {
+                            l0 += dl0_dx;
+                            l1 += dl1_dx;
+                            continue;
+                        }
+                        let (bl0, bl1, bl2) = if is_strict {
+                            (l0, l1, l2)
+                        } else {
+                            let cl0 = l0.max(0.0);
+                            let cl1 = l1.max(0.0);
+                            let cl2 = l2.max(0.0);
+                            let inv_s = 1.0 / (cl0 + cl1 + cl2).max(1e-8);
+                            (cl0 * inv_s, cl1 * inv_s, cl2 * inv_s)
+                        };
+                        let wx = geom.px[a] * bl0 + geom.px[b] * bl1 + geom.px[c] * bl2;
+                        let wy = geom.py[a] * bl0 + geom.py[b] * bl1 + geom.py[c] * bl2;
+                        let wz = geom.pz[a] * bl0 + geom.pz[b] * bl1 + geom.pz[c] * bl2;
                         let d2 = (wx - sc[0]).powi(2) + (wy - sc[1]).powi(2) + (wz - sc[2]).powi(2);
                         if d2 < r2 {
-                            let nx = geom.nx[a] * l0 + geom.nx[b] * l1 + geom.nx[c] * l2;
-                            let ny = geom.ny[a] * l0 + geom.ny[b] * l1 + geom.ny[c] * l2;
-                            let nz = geom.nz[a] * l0 + geom.nz[b] * l1 + geom.nz[c] * l2;
+                            let nx = geom.nx[a] * bl0 + geom.nx[b] * bl1 + geom.nx[c] * bl2;
+                            let ny = geom.ny[a] * bl0 + geom.ny[b] * bl1 + geom.ny[c] * bl2;
+                            let nz = geom.nz[a] * bl0 + geom.nz[b] * bl1 + geom.nz[c] * bl2;
                             let mut normal_w = 1.0f32;
                             if let Some(fnrm) = sn {
                                 let nd = nx * fnrm[0] + ny * fnrm[1] + nz * fnrm[2];
@@ -7830,7 +7953,10 @@ fn rasterize_3d_dab_generic<F: FnMut(usize, f32, [f32; 3], [f32; 3])>(
                             }
                             let wt = (eval_falloff_curve(falloff, d2.sqrt() * inv_r) * strength * normal_w).clamp(0.0, 1.0);
                             if wt > 1e-6 {
-                                write_pixel(row + px as usize, wt, [wx, wy, wz], [nx, ny, nz]);
+                                if is_border {
+                                    border_seen.insert(idx);
+                                }
+                                write_pixel(idx, wt, [wx, wy, wz], [nx, ny, nz]);
                                 hits += 1;
                                 min_x = min_x.min(px);
                                 min_y = min_y.min(py);

@@ -768,4 +768,56 @@ mod tests {
         assert!(max_bc_diff < 1e-4, "Repainting black layer leaked grey 64px tiles (max_bc_diff={max_bc_diff})");
         assert!(max_rg_diff < 1e-4, "Repainting black layer corrupted roughness on 64px tiles (max_rg_diff={max_rg_diff})");
     }
+
+    #[test]
+    fn smooth_emissive_stroke_across_diagonal_uv_seam_has_no_dark_notch() {
+        use crate::attr::{semantic, AttrColumn, AttrDomain, AttrType};
+        use crate::Mesh;
+
+        let mut mesh = Mesh::from_triangles(
+            "SeamPlane",
+            &[
+                0.0, 0.0, 0.0,
+                1.0, 0.0, 0.0,
+                1.0, 1.0, 0.0,
+                0.0, 1.0, 0.0,
+            ],
+            &[0, 1, 2, 0, 2, 3],
+        );
+        // Separate the two triangles into two disjoint UV islands sharing diagonal edge (0, 2) as a UV seam!
+        let corner_uvs = vec![
+            [0.10, 0.15], [0.42, 0.15], [0.42, 0.47],
+            [0.56, 0.52], [0.88, 0.84], [0.56, 0.84],
+        ];
+        if let AttrColumn::Vec2(v) = mesh.attrs.ensure_column(AttrDomain::Corner, semantic::UV0, AttrType::Vec2, corner_uvs.len()) {
+            v.copy_from_slice(&corner_uvs);
+        }
+        mesh.ensure_ray_bvh();
+
+        let mut stack = MaterialLayerStack::new(256, 256);
+        stack.add_fill_layer("Dark", [0.05, 0.05, 0.05, 1.0], 0.0, 0.9, 0.5);
+        let em_layer = stack.add_paint_layer("Glow");
+        stack.evaluate_dirty();
+
+        let brush = MultiChannelBrush {
+            channels: PbrChannelMask::EMISSIVE,
+            emissive: [1.0, 0.85, 0.4],
+            radius: 0.35,
+            strength: 1.0,
+            falloff: FalloffCurve::Smooth,
+            ..Default::default()
+        };
+        let hits = stack.paint_3d_material_ribbon(&mesh, em_layer, &[[0.5, 0.5, 0.0]], brush, None, 1.0, [0.0; 3], 1, 1, false);
+        assert!(hits > 0);
+        stack.evaluate_dirty();
+
+        // Sample right at the seam midpoint (t=0.5 along diagonal edge 0->2) on BOTH UV islands via bilinear sample!
+        let uv_a = [0.26f32, 0.31f32];
+        let uv_b = [0.72f32, 0.68f32];
+        let em_a = stack.composite.emissive.sample_wrap(uv_a[0], uv_a[1]);
+        let em_b = stack.composite.emissive.sample_wrap(uv_b[0], uv_b[1]);
+        assert!(em_a[0] > 0.92, "Island A seam edge must not dip dark under bilinear sampling (got {:?})", em_a);
+        assert!(em_b[0] > 0.92, "Island B seam edge must not dip dark under bilinear sampling (got {:?})", em_b);
+        assert!((em_a[0] - em_b[0]).abs() < 0.05, "Seam sides must match smoothly: A={:?}, B={:?}", em_a, em_b);
+    }
 }
