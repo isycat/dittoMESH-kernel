@@ -609,23 +609,25 @@ impl SurfaceRenderCache {
 
 #[inline]
 fn pack_oct_normal(nx: f32, ny: f32, nz: f32) -> u32 {
+    // Y-fold octahedral encoding bit-compatible with `zig/math.zig::packOctahedral` and `moonshine.render.MeshData`.
     let sum = nx.abs() + ny.abs() + nz.abs();
     if sum <= 1e-8 {
         return 0;
     }
-    let mut ox = nx / sum;
-    let mut oy = ny / sum;
-    if nz < 0.0 {
+    let inv_s = 1.0 / sum;
+    let mut ox = nx * inv_s;
+    let mut oz = nz * inv_s;
+    if ny * inv_s < 0.0 {
         let sx = if ox >= 0.0 { 1.0 } else { -1.0 };
-        let sy = if oy >= 0.0 { 1.0 } else { -1.0 };
-        let tx = (1.0 - oy.abs()) * sx;
-        let ty = (1.0 - ox.abs()) * sy;
+        let sz = if oz >= 0.0 { 1.0 } else { -1.0 };
+        let tx = (1.0 - oz.abs()) * sx;
+        let tz = (1.0 - ox.abs()) * sz;
         ox = tx;
-        oy = ty;
+        oz = tz;
     }
     let ix = (ox.clamp(-1.0, 1.0) * 32767.0).round() as i16;
-    let iy = (oy.clamp(-1.0, 1.0) * 32767.0).round() as i16;
-    (ix as u16 as u32) | ((iy as u16 as u32) << 16)
+    let iz = (oz.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+    (ix as u16 as u32) | ((iz as u16 as u32) << 16)
 }
 
 /// Computes per-corner octahedral normals with configurable crease cosine threshold using flat CSR adjacency.
@@ -1004,24 +1006,48 @@ pub fn pick_vertex_ndc(
         return None;
     }
     let mvp = mul_mat4(view_proj, &mesh.transform);
+    let inv_mvp = invert_mat4(&mvp);
     let max_d2 = max_ndc_dist * max_ndc_dist;
-    let mut best: Option<(u32, f32, f32)> = None; // (idx, dist2, depth)
+    let mut best: Option<(u32, f32, f32)> = None; // (idx, score, ndc_dist)
     for v in 0..mesh.geom.vertex_count() {
-        let Some(p) = project_clip(&mvp, [mesh.geom.px[v], mesh.geom.py[v], mesh.geom.pz[v]]) else {
+        let pos = [mesh.geom.px[v], mesh.geom.py[v], mesh.geom.pz[v]];
+        let Some(p) = project_clip(&mvp, pos) else {
             continue;
         };
         let dx = p[0] - ndc_x;
         let dy = p[1] - ndc_y;
         let d2 = dx * dx + dy * dy;
         if d2 <= max_d2 {
-            // Strongly prefer front-most (nearest depth) candidates so clicks never select through to the back of a mesh.
-            let score = p[2] * 4.0 + d2.sqrt();
+            // Penalize occluded back-face vertices heavily when BVH is available, while ranking
+            // visible front vertices primarily by true screen distance (with tiny depth tie-break).
+            let mut occluded = false;
+            if let Some(ref inv) = inv_mvp {
+                if mesh.ray_bvh.is_valid() {
+                    let eye = project_point(inv, [p[0], p[1], -1.0]);
+                    let d = [pos[0] - eye[0], pos[1] - eye[1], pos[2] - eye[2]];
+                    let dist = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+                    if dist > 1e-4 {
+                        let dir = [d[0] / dist, d[1] / dist, d[2] / dist];
+                        if let Some(hit) = mesh.ray_bvh.raycast(&mesh.geom, eye, dir, dist - 1e-3) {
+                            let ti = hit.tri_index as usize;
+                            let h0 = mesh.geom.tri_indices[ti * 3] as usize;
+                            let h1 = mesh.geom.tri_indices[ti * 3 + 1] as usize;
+                            let h2 = mesh.geom.tri_indices[ti * 3 + 2] as usize;
+                            if h0 != v && h1 != v && h2 != v {
+                                occluded = true;
+                            }
+                        }
+                    }
+                }
+            }
+            let ndc_dist = d2.sqrt();
+            let score = ndc_dist + p[2] * 0.005 + if occluded { 10.0 } else { 0.0 };
             let better = match best {
                 None => true,
                 Some((_, bscore, _)) => score < bscore,
             };
             if better {
-                best = Some((v as u32, score, d2.sqrt()));
+                best = Some((v as u32, score, ndc_dist));
             }
         }
     }

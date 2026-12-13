@@ -791,8 +791,9 @@ impl PbrChannelMask {
     pub const NORMAL: Self = Self(1 << 4);
     pub const AO: Self = Self(1 << 5);
     pub const EMISSIVE: Self = Self(1 << 6);
+    pub const OPACITY: Self = Self(1 << 7);
     pub const ALL_SURFACE: Self = Self((1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4));
-    pub const ALL: Self = Self(0x7F);
+    pub const ALL: Self = Self(0xFF);
 
     #[inline]
     pub const fn contains(self, other: Self) -> bool {
@@ -2230,14 +2231,15 @@ impl MaterialLayerStack {
                     let r = linear_to_srgb_lut_u8(srgb_lut, bc[0]);
                     let g = linear_to_srgb_lut_u8(srgb_lut, bc[1]);
                     let b = linear_to_srgb_lut_u8(srgb_lut, bc[2]);
-                    *db.add(dst_row + x) = 0xFF00_0000 | (r << 16) | (g << 8) | b;
+                    let a = linear_to_u8(bc[3]);
+                    *db.add(dst_row + x) = (a << 24) | (r << 16) | (g << 8) | b;
                 }
             } else if pack_base && pack_aorm && pack_nrm && !pack_em {
                 for x in (x0 as usize)..(x1 as usize) {
                     let si = src_row + x;
                     let di = dst_row + x;
                     let bc = bc_data[si];
-                    *db.add(di) = 0xFF00_0000
+                    *db.add(di) = (linear_to_u8(bc[3]) << 24)
                         | (linear_to_srgb_lut_u8(srgb_lut, bc[0]) << 16)
                         | (linear_to_srgb_lut_u8(srgb_lut, bc[1]) << 8)
                         | linear_to_srgb_lut_u8(srgb_lut, bc[2]);
@@ -2257,7 +2259,7 @@ impl MaterialLayerStack {
                     let di = dst_row + x;
                     if !db.is_null() {
                         let bc = bc_data[si];
-                        *db.add(di) = 0xFF00_0000
+                        *db.add(di) = (linear_to_u8(bc[3]) << 24)
                             | (linear_to_srgb_lut_u8(srgb_lut, bc[0]) << 16)
                             | (linear_to_srgb_lut_u8(srgb_lut, bc[1]) << 8)
                             | linear_to_srgb_lut_u8(srgb_lut, bc[2]);
@@ -2925,8 +2927,9 @@ impl MaterialLayerStack {
         let bounds_ref = &group_bounds;
         let normals_ref = &group_normals;
         let alpha_ref = brush_alpha.as_ref();
-        let alpha_factor = brush.base_color[3].clamp(0.0, 1.0);
         let has_base = brush.channels.contains(PbrChannelMask::BASE_COLOR);
+        let has_op = brush.channels.contains(PbrChannelMask::OPACITY);
+        let alpha_factor = if has_op { 1.0 } else { brush.base_color[3].clamp(0.0, 1.0) };
         let has_mt = brush.channels.contains(PbrChannelMask::METALLIC);
         let has_rg = brush.channels.contains(PbrChannelMask::ROUGHNESS);
         let has_ht = brush.channels.contains(PbrChannelMask::HEIGHT);
@@ -2953,7 +2956,7 @@ impl MaterialLayerStack {
                 let ty1 = (ty0 + 64).min(h) - 1;
                 let mut local_hits = 0u32;
                 let mut local_seen = [0u64; 64];
-                let mut border_written = [0u64; 64];
+                let mut pixel_written = [0u64; 64];
                 let mut undo_buf = if !undos_ptr.is_null() { Some(&mut *undos_ptr.add(ti)) } else { None };
                 let mut local_dabs = [([0.0f32; 3], 0u16); 64];
 
@@ -3081,10 +3084,9 @@ impl MaterialLayerStack {
                                 let idx = row + px as usize;
                                 let lx_tile = (px - tx0) as usize;
                                 let lbit = 1u64 << lx_tile;
-                                let skip_border = is_border
-                                    && ((idx < strict_len && *strict_ptr.add(idx) != 0)
-                                        || (border_written[ly_tile] & lbit) != 0);
-                                if !skip_border {
+                                let skip_pixel = (pixel_written[ly_tile] & lbit) != 0
+                                    || (is_border && idx < strict_len && *strict_ptr.add(idx) != 0);
+                                if !skip_pixel {
                                     let (ewx, ewy, ewz, enx, eny, enz) = if is_strict {
                                         (wx, wy, wz, nx, ny, nz)
                                     } else {
@@ -3200,9 +3202,7 @@ impl MaterialLayerStack {
 
                                     let comb_w = (1.0 - rem).clamp(0.0, 1.0);
                                     if comb_w > 1e-6 {
-                                        if is_border {
-                                            border_written[ly_tile] |= lbit;
-                                        }
+                                        pixel_written[ly_tile] |= lbit;
                                         if let Some(ref mut ub) = undo_buf {
                                             if (local_seen[ly_tile] & lbit) == 0 {
                                                 let w_idx = idx >> 6;
@@ -3262,12 +3262,18 @@ impl MaterialLayerStack {
                                             } else {
                                                 (brush.base_color, brush.metallic, brush.roughness, brush.height, brush.emissive)
                                             };
-                                            if has_base {
+                                            if has_base || has_op {
                                                 let c = &mut *bc_ptr.add(idx);
-                                                c[0] += (bc[0] - c[0]) * bw;
-                                                c[1] += (bc[1] - c[1]) * bw;
-                                                c[2] += (bc[2] - c[2]) * bw;
-                                                c[3] = 1.0;
+                                                if has_base {
+                                                    c[0] += (bc[0] - c[0]) * bw;
+                                                    c[1] += (bc[1] - c[1]) * bw;
+                                                    c[2] += (bc[2] - c[2]) * bw;
+                                                }
+                                                if has_op {
+                                                    c[3] += (brush.base_color[3].clamp(0.0, 1.0) - c[3]) * bw;
+                                                } else if has_base {
+                                                    c[3] = 1.0;
+                                                }
                                             }
                                             if has_mt {
                                                 let cur = (*mt_ptr.add(idx))[0];
@@ -4377,10 +4383,16 @@ impl MaterialLayerStack {
                         let new_a = (cur_a + wt * (1.0 - cur_a)).clamp(0.0, 1.0);
                         let bw = if new_a > 1e-6 { (wt / new_a).clamp(0.0, 1.0) } else { wt };
                         paint_alpha.data[idx] = [new_a, new_a, new_a, 1.0];
-                        if brush.channels.contains(PbrChannelMask::BASE_COLOR) {
+                        if brush.channels.contains(PbrChannelMask::BASE_COLOR) || brush.channels.contains(PbrChannelMask::OPACITY) {
                             let c = &mut channels.base_color.data[idx];
-                            for k in 0..3 { c[k] += (brush.base_color[k] - c[k]) * bw; }
-                            c[3] = 1.0;
+                            if brush.channels.contains(PbrChannelMask::BASE_COLOR) {
+                                for k in 0..3 { c[k] += (brush.base_color[k] - c[k]) * bw; }
+                            }
+                            if brush.channels.contains(PbrChannelMask::OPACITY) {
+                                c[3] += (brush.base_color[3].clamp(0.0, 1.0) - c[3]) * bw;
+                            } else {
+                                c[3] = 1.0;
+                            }
                         }
                         if brush.channels.contains(PbrChannelMask::METALLIC) {
                             let m = &mut channels.metallic.data[idx];
@@ -5197,7 +5209,7 @@ impl MaterialLayerStack {
                 let tx1 = (tx0 + 64).min(w) - 1;
                 let ty1 = (ty0 + 64).min(h) - 1;
                 let mut local_hits = 0u32;
-                let mut border_written = [0u64; 64];
+                let mut pixel_written = [0u64; 64];
 
                 for bi in bin_s..bin_e {
                     let t = bins_ref[bi].1 as usize;
@@ -5310,10 +5322,9 @@ impl MaterialLayerStack {
                                 let idx = row + px as usize;
                                 let lx_tile = (px - tx0) as usize;
                                 let lbit = 1u64 << lx_tile;
-                                let skip_border = is_border
-                                    && ((idx < strict_len && *strict_ptr.add(idx) != 0)
-                                        || (border_written[ly_tile] & lbit) != 0);
-                                if !skip_border {
+                                let skip_pixel = (pixel_written[ly_tile] & lbit) != 0
+                                    || (is_border && idx < strict_len && *strict_ptr.add(idx) != 0);
+                                if !skip_pixel {
                                     let (ewx, ewy, ewz, enx, eny, enz) = if is_strict {
                                         (wx, wy, wz, nx, ny, nz)
                                     } else {
@@ -5423,9 +5434,7 @@ impl MaterialLayerStack {
                                     }
                                     let comb_w = (1.0 - rem).clamp(0.0, 1.0);
                                     if comb_w > 1e-6 {
-                                        if is_border {
-                                            border_written[ly_tile] |= lbit;
-                                        }
+                                        pixel_written[ly_tile] |= lbit;
                                         let cur = (*bmp_ptr.add(idx))[0];
                                         let v = (cur + (tv - cur) * comb_w).clamp(0.0, 1.0);
                                         *bmp_ptr.add(idx) = [v, v, v, 1.0];
@@ -6263,10 +6272,16 @@ impl MaterialLayerStack {
                         let new_a = (old_a + a * (1.0 - old_a)).clamp(0.0, 1.0);
                         let bw = if new_a > 1e-6 { (a / new_a).clamp(0.0, 1.0) } else { a };
                         paint_alpha.data[idx] = [new_a, new_a, new_a, 1.0];
-                        if brush.channels.contains(PbrChannelMask::BASE_COLOR) {
+                        if brush.channels.contains(PbrChannelMask::BASE_COLOR) || brush.channels.contains(PbrChannelMask::OPACITY) {
                             let c = &mut channels.base_color.data[idx];
-                            for k in 0..3 { c[k] += (brush.base_color[k] - c[k]) * bw; }
-                            c[3] = 1.0;
+                            if brush.channels.contains(PbrChannelMask::BASE_COLOR) {
+                                for k in 0..3 { c[k] += (brush.base_color[k] - c[k]) * bw; }
+                            }
+                            if brush.channels.contains(PbrChannelMask::OPACITY) {
+                                c[3] += (brush.base_color[3].clamp(0.0, 1.0) - c[3]) * bw;
+                            } else {
+                                c[3] = 1.0;
+                            }
                         }
                         if brush.channels.contains(PbrChannelMask::METALLIC) {
                             let v = channels.metallic.data[idx][0] + (brush.metallic - channels.metallic.data[idx][0]) * bw;
@@ -7130,6 +7145,7 @@ fn composite_layer_into(
     }
     let ch = layer.channels;
     let do_bc = (ch_gate & PACK_CH_BASE) != 0 && ch.contains(PbrChannelMask::BASE_COLOR);
+    let do_op = (ch_gate & PACK_CH_BASE) != 0 && ch.contains(PbrChannelMask::OPACITY);
     let do_mt = (ch_gate & PACK_CH_AORM) != 0 && ch.contains(PbrChannelMask::METALLIC);
     let do_rg = (ch_gate & PACK_CH_AORM) != 0 && ch.contains(PbrChannelMask::ROUGHNESS);
     let do_ht = (ch_gate & PACK_CH_NORMAL) != 0 && ch.contains(PbrChannelMask::HEIGHT);
@@ -7185,8 +7201,19 @@ fn composite_layer_into(
                             let i = row + x;
                             let mv = mk.map_or(1.0, |m| m.data[i][0]);
                             if mv <= 1e-6 { continue; }
-                            if do_bc {
-                                *dbc.add(i) = blend_layer_rgba_ex(*dbc.add(i), u_bc, bc_o * mv, bc_m, hdr_mode);
+                            if do_bc || do_op {
+                                let cur = *dbc.add(i);
+                                let mut next = if do_bc {
+                                    blend_layer_rgba_ex(cur, [u_bc[0], u_bc[1], u_bc[2], 1.0], bc_o * mv, bc_m, hdr_mode)
+                                } else {
+                                    cur
+                                };
+                                next[3] = if do_op {
+                                    (cur[3] + (u_bc[3] - cur[3]) * (bc_o * mv)).clamp(0.0, 1.0)
+                                } else {
+                                    cur[3]
+                                };
+                                *dbc.add(i) = next;
                             }
                             if do_mt {
                                 *dmt.add(i) = blend_layer_rgba_ex(*dmt.add(i), u_mt, mt_o * mv, mt_m, false);
@@ -7533,6 +7560,7 @@ fn blend_pbr_into(
     let (em_m, em_o) = ov.emissive.unwrap_or((LayerBlendMode::Add, opacity));
 
     let do_bc = (ch_gate & PACK_CH_BASE) != 0 && ch.contains(PbrChannelMask::BASE_COLOR);
+    let do_op = (ch_gate & PACK_CH_BASE) != 0 && ch.contains(PbrChannelMask::OPACITY);
     let do_mt = (ch_gate & PACK_CH_AORM) != 0 && ch.contains(PbrChannelMask::METALLIC);
     let do_rg = (ch_gate & PACK_CH_AORM) != 0 && ch.contains(PbrChannelMask::ROUGHNESS);
     let do_ht = (ch_gate & PACK_CH_NORMAL) != 0 && ch.contains(PbrChannelMask::HEIGHT);
@@ -7556,8 +7584,20 @@ fn blend_pbr_into(
                 let mv = mask.map_or(1.0, |m| m.data[i][0]);
                 let base_a = (mv * ea).clamp(0.0, 1.0);
                 if base_a <= 1e-6 { continue; }
-                if do_bc {
-                    *dbc.add(i) = blend_layer_rgba_ex(*dbc.add(i), src.base_color.data[i], bc_o * base_a, bc_m, hdr_mode);
+                if do_bc || do_op {
+                    let sbc = src.base_color.data[i];
+                    let cur = *dbc.add(i);
+                    let mut next = if do_bc {
+                        blend_layer_rgba_ex(cur, [sbc[0], sbc[1], sbc[2], 1.0], bc_o * base_a, bc_m, hdr_mode)
+                    } else {
+                        cur
+                    };
+                    next[3] = if do_op {
+                        (cur[3] + (sbc[3] - cur[3]) * (bc_o * base_a)).clamp(0.0, 1.0)
+                    } else {
+                        cur[3]
+                    };
+                    *dbc.add(i) = next;
                 }
                 if do_mt {
                     *dmt.add(i) = blend_layer_rgba_ex(*dmt.add(i), src.metallic.data[i], mt_o * base_a, mt_m, false);
@@ -7842,10 +7882,11 @@ fn rasterize_3d_dab_generic<F: FnMut(usize, f32, [f32; 3], [f32; 3])>(
     let mut max_x = 0u32;
     let mut max_y = 0u32;
     let mut cand_tris: Vec<u32> = Vec::new();
-    let mut border_seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let mut pixel_seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
     let has_strict_mask = strict_inside.len() == (w as usize) * (h as usize);
 
     for sym in signs {
+        pixel_seen.clear();
         let sc = [center[0] * sym[0], center[1] * sym[1], center[2] * sym[2]];
         let sn = front_face_normal.map(|n| normalize3([n[0] * sym[0], n[1] * sym[1], n[2] * sym[2]]));
         let use_bvh = ray_bvh.is_some_and(|bvh| bvh.query_sphere(sc, r, &mut cand_tris));
@@ -7918,7 +7959,7 @@ fn rasterize_3d_dab_generic<F: FnMut(usize, f32, [f32; 3], [f32; 3])>(
                     let is_border = !is_strict && has_strict_mask && l0 >= -pad0 && l1 >= -pad1 && l2 >= -pad2;
                     if is_strict || is_border {
                         let idx = row + px as usize;
-                        if is_border && (strict_inside[idx] != 0 || border_seen.contains(&idx)) {
+                        if pixel_seen.contains(&idx) || (is_border && strict_inside[idx] != 0) {
                             l0 += dl0_dx;
                             l1 += dl1_dx;
                             continue;
@@ -7953,9 +7994,7 @@ fn rasterize_3d_dab_generic<F: FnMut(usize, f32, [f32; 3], [f32; 3])>(
                             }
                             let wt = (eval_falloff_curve(falloff, d2.sqrt() * inv_r) * strength * normal_w).clamp(0.0, 1.0);
                             if wt > 1e-6 {
-                                if is_border {
-                                    border_seen.insert(idx);
-                                }
+                                pixel_seen.insert(idx);
                                 write_pixel(idx, wt, [wx, wy, wz], [nx, ny, nz]);
                                 hits += 1;
                                 min_x = min_x.min(px);

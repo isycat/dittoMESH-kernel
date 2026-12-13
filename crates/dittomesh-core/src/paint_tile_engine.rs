@@ -820,4 +820,65 @@ mod tests {
         assert!(em_b[0] > 0.92, "Island B seam edge must not dip dark under bilinear sampling (got {:?})", em_b);
         assert!((em_a[0] - em_b[0]).abs() < 0.05, "Seam sides must match smoothly: A={:?}, B={:?}", em_a, em_b);
     }
+
+    #[test]
+    fn smooth_sphere_paint_has_no_shared_vertex_speckles() {
+        let mut mesh = crate::primitives::make_uv_sphere(1.0, 32, 16);
+        mesh.ensure_ray_bvh();
+        let mut stack = MaterialLayerStack::new(512, 512);
+        stack.add_fill_layer("White", [0.85, 0.85, 0.88, 1.0], 0.0, 0.5, 0.5);
+        let paint_layer = stack.add_paint_layer("Dark");
+        stack.evaluate_dirty();
+
+        // Low-strength smooth brush: any double/6x-painted shared UV vertex or edge creates an obvious dark speckle!
+        let brush = MultiChannelBrush {
+            channels: PbrChannelMask::BASE_COLOR,
+            base_color: [0.05, 0.05, 0.05, 1.0],
+            radius: 0.45,
+            strength: 0.25,
+            falloff: FalloffCurve::Smooth,
+            ..Default::default()
+        };
+        let hits = stack.paint_3d_material_ribbon(
+            &mesh,
+            paint_layer,
+            &[[0.0, 0.0, 1.0], [0.15, 0.12, 0.98], [0.28, 0.24, 0.93]],
+            brush,
+            None,
+            1.0,
+            [0.0; 3],
+            1,
+            1,
+            false,
+        );
+        assert!(hits > 100);
+        stack.evaluate_dirty();
+
+        let w = 512usize;
+        let h = 512usize;
+        let data = &stack.composite.base_color.data;
+        let mut max_speckle = 0.0f32;
+        for y in 4..(h - 4) {
+            for x in 4..(w - 4) {
+                let c = data[y * w + x][0];
+                let n_avg = 0.25
+                    * (data[y * w + (x - 1)][0]
+                        + data[y * w + (x + 1)][0]
+                        + data[(y - 1) * w + x][0]
+                        + data[(y + 1) * w + x][0]);
+                // Isolated dark dot (c much lower than all 4 neighbors).
+                let all_brighter = data[y * w + (x - 1)][0] > c + 0.05
+                    && data[y * w + (x + 1)][0] > c + 0.05
+                    && data[(y - 1) * w + x][0] > c + 0.05
+                    && data[(y + 1) * w + x][0] > c + 0.05;
+                if all_brighter {
+                    max_speckle = max_speckle.max(n_avg - c);
+                }
+            }
+        }
+        assert!(
+            max_speckle < 0.03,
+            "Found isolated dark speckle dot on smoothly painted UV sphere (max_speckle={max_speckle:.4})"
+        );
+    }
 }
