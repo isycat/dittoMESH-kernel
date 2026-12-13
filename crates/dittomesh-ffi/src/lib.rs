@@ -345,6 +345,42 @@ pub unsafe extern "C" fn dm_mesh_import_obj(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mesh_import_stl(
+    scene: *mut DmScene,
+    stl_bytes: *const u8,
+    byte_len: usize,
+) -> u64 {
+    if scene.is_null() || stl_bytes.is_null() || byte_len == 0 {
+        return DM_INVALID_MESH_ID;
+    }
+    let bytes = unsafe { slice::from_raw_parts(stl_bytes, byte_len) };
+    let Some(mesh) = io::import_stl_auto("StlMesh", bytes) else {
+        return DM_INVALID_MESH_ID;
+    };
+    unsafe { (*scene).inner.add_mesh(mesh) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mesh_export_stl(
+    scene: *const DmScene,
+    mesh_id: u64,
+    out_len: *mut usize,
+) -> *mut u8 {
+    if scene.is_null() || out_len.is_null() {
+        return std::ptr::null_mut();
+    }
+    let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else {
+        unsafe { *out_len = 0 };
+        return std::ptr::null_mut();
+    };
+    let bytes = io::export_stl_binary(&mesh.geom);
+    let len = bytes.len();
+    let boxed = bytes.into_boxed_slice();
+    unsafe { *out_len = len };
+    Box::into_raw(boxed) as *mut u8
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mesh_set_mode(scene: *mut DmScene, mesh_id: u64, mode: u32) -> i32 {
     if scene.is_null() {
         return 0;

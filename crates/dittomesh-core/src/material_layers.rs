@@ -5617,6 +5617,10 @@ impl MaterialLayerStack {
                     }
                 }
                 if !missing_ids.is_empty() {
+                    // Snapshot & restore live self.composite across miss_rects so populating BelowLayerCache
+                    // NEVER wipes surrounding pixels in (miss_rects \ comp_rects) or untouched channels
+                    // outside ch_gate (e.g. BaseColor-only brush strokes or ±1px normal expansion).
+                    let saved_composite = save_composite_tiles(&self.composite, bc.width, bc.height, bc.cols, &missing_ids);
                     let mut miss_rects: Vec<[u32; 4]> = Vec::new();
                     missing_grid.collect_merged_rects(&mut miss_rects);
                     init_pbr_rects(&mut self.composite, &miss_rects, mesh_maps, PACK_CH_ALL);
@@ -5637,6 +5641,7 @@ impl MaterialLayerStack {
                         }
                     }
                     snapshot_below_tiles(bc, &self.composite, &missing_ids);
+                    restore_composite_tiles(&mut self.composite, bc.width, bc.height, bc.cols, &missing_ids, &saved_composite);
                 }
 
                 if top_fast {
@@ -6488,6 +6493,78 @@ fn init_pbr_rects(
             parallel_for(rows, 8, init_rows);
         } else {
             init_rows(0, rows);
+        }
+    }
+}
+
+fn save_composite_tiles(
+    src: &PbrTextureSet,
+    w: u32,
+    h: u32,
+    cols: u32,
+    tile_ids: &[u32],
+) -> Vec<Box<[BelowTilePx; 4096]>> {
+    let wu = w as usize;
+    let mut saved = Vec::with_capacity(tile_ids.len());
+    for &tid in tile_ids {
+        let tx0 = (tid % cols) << DIRTY_TILE_SHIFT;
+        let ty0 = (tid / cols) << DIRTY_TILE_SHIFT;
+        let tx1 = (tx0 + 64).min(w);
+        let ty1 = (ty0 + 64).min(h);
+        let mut buf = Box::new([BelowTilePx::default(); 4096]);
+        for y in ty0..ty1 {
+            let src_row = y as usize * wu;
+            let tile_row = ((y - ty0) as usize) << 6;
+            for x in tx0..tx1 {
+                let si = src_row + x as usize;
+                let ti = tile_row + (x - tx0) as usize;
+                let b = src.base_color.data[si];
+                let n = src.normal.data[si];
+                let e = src.emissive.data[si];
+                buf[ti] = BelowTilePx {
+                    bc: [b[0], b[1], b[2]],
+                    mt: src.metallic.data[si][0],
+                    rg: src.roughness.data[si][0],
+                    ht: src.height.data[si][0],
+                    ao: src.ao.data[si][0],
+                    nr: [n[0], n[1], n[2]],
+                    em: [e[0], e[1], e[2]],
+                };
+            }
+        }
+        saved.push(buf);
+    }
+    saved
+}
+
+fn restore_composite_tiles(
+    dst: &mut PbrTextureSet,
+    w: u32,
+    h: u32,
+    cols: u32,
+    tile_ids: &[u32],
+    saved: &[Box<[BelowTilePx; 4096]>],
+) {
+    let wu = w as usize;
+    for (&tid, buf) in tile_ids.iter().zip(saved.iter()) {
+        let tx0 = (tid % cols) << DIRTY_TILE_SHIFT;
+        let ty0 = (tid / cols) << DIRTY_TILE_SHIFT;
+        let tx1 = (tx0 + 64).min(w);
+        let ty1 = (ty0 + 64).min(h);
+        for y in ty0..ty1 {
+            let dst_row = y as usize * wu;
+            let tile_row = ((y - ty0) as usize) << 6;
+            for x in tx0..tx1 {
+                let di = dst_row + x as usize;
+                let p = buf[tile_row + (x - tx0) as usize];
+                dst.base_color.data[di] = [p.bc[0], p.bc[1], p.bc[2], 1.0];
+                dst.metallic.data[di] = [p.mt, p.mt, p.mt, 1.0];
+                dst.roughness.data[di] = [p.rg, p.rg, p.rg, 1.0];
+                dst.height.data[di] = [p.ht, p.ht, p.ht, 1.0];
+                dst.ao.data[di] = [p.ao, p.ao, p.ao, 1.0];
+                dst.normal.data[di] = [p.nr[0], p.nr[1], p.nr[2], 1.0];
+                dst.emissive.data[di] = [p.em[0], p.em[1], p.em[2], 1.0];
+            }
         }
     }
 }

@@ -324,6 +324,9 @@ impl Mesh {
         normal_hint: [f32; 3],
         params: BrushParams,
     ) -> DabResult {
+        if params.kind == BrushKind::Simplify {
+            return self.apply_simplify_dab(center, params);
+        }
         self.ensure_pbvh(true);
         let r = self.stroke.apply_dab(
             &mut self.geom,
@@ -347,6 +350,9 @@ impl Mesh {
         params: BrushParams,
         spacing_ratio: f32,
     ) -> DabResult {
+        if params.kind == BrushKind::Simplify {
+            return self.apply_simplify_dab(target_center, params);
+        }
         self.ensure_pbvh(true);
         let r = self.stroke.stroke_to(
             &mut self.geom,
@@ -415,6 +421,40 @@ impl Mesh {
             voxel_size,
             smooth_iterations,
         )
+    }
+
+    fn apply_simplify_dab(&mut self, center: [f32; 3], params: BrushParams) -> DabResult {
+        if self.stroke.active {
+            if !self.stroke.dyntopo_snapshot_pushed {
+                self.push_undo_snapshot("Simplify Stroke");
+                self.stroke.dyntopo_snapshot_pushed = true;
+            }
+        } else if !self.pending_dyntopo_undo {
+            self.push_undo_snapshot("Simplify Stroke");
+            self.pending_dyntopo_undo = true;
+        }
+        let target_edge = if params.secondary > 1e-4 {
+            params.secondary
+        } else {
+            (params.radius * (0.25 + 0.35 * params.strength.clamp(0.05, 1.0))).max(0.02)
+        };
+        let ops = remesh::dyntopo_simplify_in_sphere(
+            &mut self.geom,
+            &mut self.topo,
+            &mut self.attrs,
+            &mut self.pbvh,
+            &mut self.dirty,
+            center,
+            params.radius,
+            target_edge,
+        );
+        if ops > 0 {
+            self.ray_bvh.invalidate();
+        }
+        DabResult {
+            modified_vertices: ops,
+            ..DabResult::default()
+        }
     }
 
     pub fn dyntopo_refine_in_sphere(&mut self, center: [f32; 3], radius: f32, detail_size: f32) -> u32 {
