@@ -123,6 +123,10 @@ pub struct SculptStroke {
     pub last_center: [f32; 3],
     /// Optional 2D brush alpha stencil applied during `Draw` strokes.
     pub alpha_stencil: Option<BrushAlpha>,
+    /// World/local symmetry origin around which planar mirroring and radial rotations operate.
+    pub sym_origin: [f32; 3],
+    /// Brush falloff hardness `[0, 1]` packed into Zig SIMD `evalFalloff` (`0` = soft taper, `1` = hard plateau).
+    pub falloff_hardness: f32,
     /// Original pre-stroke leaf positions (keyed by leaf_index -> used both for Grab/Elastic and Undo!).
     saved_pos_leaves: HashMap<u32, LeafPosDelta>,
     /// Original pre-stroke mask leaf snapshots.
@@ -253,11 +257,39 @@ impl SculptStroke {
         let mut sym_accum: HashMap<u32, (Vec<f32>, Vec<f32>, Vec<f32>, Vec<u16>)> = HashMap::new();
         let mut sym_touched_leaves: Vec<u32> = Vec::new();
 
+        let mesh_ext = geom.aabb.extent();
+        let mesh_diag = (mesh_ext[0] * mesh_ext[0] + mesh_ext[1] * mesh_ext[1] + mesh_ext[2] * mesh_ext[2])
+            .sqrt()
+            .max(1e-3);
+        let falloff_code = (params.falloff as u32)
+            | (((self.falloff_hardness.clamp(0.0, 1.0) * 255.0).round() as u32) << 8);
+        let sym_o = self.sym_origin;
+
         for (pass_idx, xform) in sym_transforms.iter().copied().enumerate() {
-            let c = apply_sym(xform, center);
-            let n_hint = apply_sym(xform, normal_hint);
-            let start_c = apply_sym(xform, self.start_center);
-            let last_c = apply_sym(xform, self.last_center);
+            let xform_pt = |p: [f32; 3]| -> [f32; 3] {
+                let rel = [p[0] - sym_o[0], p[1] - sym_o[1], p[2] - sym_o[2]];
+                let r = apply_sym(xform, rel);
+                [r[0] + sym_o[0], r[1] + sym_o[1], r[2] + sym_o[2]]
+            };
+            let c_raw = xform_pt(center);
+            let n_raw = apply_sym(xform, normal_hint);
+            let (c, n_hint) = if pass_idx > 0 {
+                project_symmetry_point_pbvh(geom, pbvh, c_raw, n_raw, mesh_diag, params.radius)
+            } else {
+                (c_raw, n_raw)
+            };
+            let start_c_raw = xform_pt(self.start_center);
+            let last_c_raw = xform_pt(self.last_center);
+            let start_c = if pass_idx > 0 {
+                project_symmetry_point_pbvh(geom, pbvh, start_c_raw, n_raw, mesh_diag, params.radius).0
+            } else {
+                start_c_raw
+            };
+            let last_c = if pass_idx > 0 {
+                project_symmetry_point_pbvh(geom, pbvh, last_c_raw, n_raw, mesh_diag, params.radius).0
+            } else {
+                last_c_raw
+            };
 
             // For Grab/Elastic/Layer/Pose, reuse the initial leaf set captured at stroke start!
             let hit_leaves: Vec<u32> = if matches!(params.kind, BrushKind::Grab | BrushKind::Elastic | BrushKind::Pose) {
@@ -442,7 +474,7 @@ impl SculptStroke {
                             params.radius * params.radius,
                             target_val,
                             params.strength,
-                            params.falloff as u32,
+                            falloff_code,
                         )
                     };
                     if m > 0 {
@@ -516,6 +548,7 @@ impl SculptStroke {
                 area_pos,
                 area_norm,
                 params,
+                falloff_code,
                 signed_strength,
                 disp_strength,
             );
@@ -835,6 +868,7 @@ fn dispatch_leaves_parallel(
     area_pos: [f32; 3],
     area_norm: [f32; 3],
     params: BrushParams,
+    falloff_code: u32,
     signed_strength: f32,
     disp_strength: f32,
 ) -> Vec<ZigAabbResult> {
@@ -894,7 +928,7 @@ fn dispatch_leaves_parallel(
                             center[2],
                             r2,
                             params.strength,
-                            params.falloff as u32,
+                            falloff_code,
                         )
                     } else {
                         dm_zig_sculpt_smooth_vert_tris(
@@ -915,7 +949,7 @@ fn dispatch_leaves_parallel(
                             center[2],
                             r2,
                             params.strength,
-                            params.falloff as u32,
+                            falloff_code,
                         )
                     }
                 };
@@ -973,7 +1007,7 @@ fn dispatch_leaves_parallel(
                             area_norm[0], area_norm[1], area_norm[2],
                             tan[0], tan[1], tan[2],
                             bit[0], bit[1], bit[2],
-                            params.radius, signed_strength, params.falloff as u32,
+                            params.radius, signed_strength, falloff_code,
                             alpha.data.as_ptr(), alpha.width, alpha.height,
                         )
                     } else {
@@ -981,7 +1015,7 @@ fn dispatch_leaves_parallel(
                             px, py, pz, mask, cnt,
                             center[0], center[1], center[2],
                             area_norm[0], area_norm[1], area_norm[2],
-                            r2, disp_strength, params.falloff as u32,
+                            r2, disp_strength, falloff_code,
                         )
                     }
                 }
@@ -1009,7 +1043,7 @@ fn dispatch_leaves_parallel(
                             px, py, pz, mask, cnt,
                             center[0], center[1], center[2],
                             dx / len, dy / len, dz / len,
-                            r2, len * params.strength.abs(), params.falloff as u32,
+                            r2, len * params.strength.abs(), falloff_code,
                         )
                     } else {
                         ZigAabbResult::default()
@@ -1019,7 +1053,7 @@ fn dispatch_leaves_parallel(
                     px, py, pz, mask, cnt,
                     center[0], center[1], center[2],
                     area_norm[0], area_norm[1], area_norm[2],
-                    r2, signed_strength, params.falloff as u32,
+                    r2, signed_strength, falloff_code,
                 ),
                 BrushKind::Inflate => dm_zig_sculpt_inflate(
                     px,
@@ -1035,7 +1069,7 @@ fn dispatch_leaves_parallel(
                     center[2],
                     r2,
                     disp_strength,
-                    params.falloff as u32,
+                    falloff_code,
                 ),
                 BrushKind::Clay | BrushKind::ClayStrips => {
                     let offset = signed_strength * params.radius * 0.25;
@@ -1061,7 +1095,7 @@ fn dispatch_leaves_parallel(
                         area_norm[2],
                         r2,
                         params.strength.abs().min(1.0),
-                        params.falloff as u32,
+                        falloff_code,
                         3,
                     )
                 }
@@ -1088,7 +1122,7 @@ fn dispatch_leaves_parallel(
                         area_norm[2],
                         r2,
                         params.strength.abs().min(1.0),
-                        params.falloff as u32,
+                        falloff_code,
                         mode,
                     )
                 }
@@ -1111,7 +1145,7 @@ fn dispatch_leaves_parallel(
                         center[2] - start_center[2],
                         r2,
                         params.strength.abs().min(1.0),
-                        params.falloff as u32,
+                        falloff_code,
                     )
                 }
                 BrushKind::Pinch => dm_zig_sculpt_pinch_crease(
@@ -1129,7 +1163,7 @@ fn dispatch_leaves_parallel(
                     r2,
                     signed_strength,
                     0.0,
-                    params.falloff as u32,
+                    falloff_code,
                 ),
                 BrushKind::Crease => dm_zig_sculpt_pinch_crease(
                     px,
@@ -1146,7 +1180,7 @@ fn dispatch_leaves_parallel(
                     r2,
                     params.secondary * params.strength.abs().min(1.0) * 0.35,
                     -disp_strength,
-                    params.falloff as u32,
+                    falloff_code,
                 ),
                 BrushKind::DrawSharp => dm_zig_sculpt_pinch_crease(
                     px, py, pz, mask, cnt,
@@ -1174,7 +1208,7 @@ fn dispatch_leaves_parallel(
                         area_norm[0] * disp_strength,
                         area_norm[1] * disp_strength,
                         area_norm[2] * disp_strength,
-                        r2, 1.0, params.falloff as u32,
+                        r2, 1.0, falloff_code,
                     )
                 }
                 BrushKind::Thumb | BrushKind::Nudge => {
@@ -1192,7 +1226,7 @@ fn dispatch_leaves_parallel(
                             px, py, pz, mask, cnt,
                             center[0], center[1], center[2],
                             tx / len, ty / len, tz / len,
-                            r2, len * params.strength.abs(), params.falloff as u32,
+                            r2, len * params.strength.abs(), falloff_code,
                         )
                     } else {
                         ZigAabbResult::default()
@@ -1217,7 +1251,7 @@ fn dispatch_leaves_parallel(
                             px, py, pz, mask, cnt,
                             pivot[0], pivot[1], pivot[2],
                             ax / alen, ay / alen, az / alen,
-                            r2 * 2.25, angle, params.falloff as u32,
+                            r2 * 2.25, angle, falloff_code,
                         )
                     } else {
                         ZigAabbResult::default()
@@ -1332,4 +1366,133 @@ pub fn mask_grow_or_shrink(
         mask.copy_from_slice(&tmp);
     }
     dirty.mark_attribute_dirty(DirtyFlags::MASK, None);
+}
+
+/// Projects a mirrored or radially rotated sculpt point `raw_pt` onto the nearest matching outer
+/// surface skin along `±dir` using the live PBVH, so asymmetric puffy/indented geometry still
+/// receives clean symmetric sculpting (matching Substance/Blender surface-projected symmetry).
+fn project_symmetry_point_pbvh(
+    geom: &GeometryStore,
+    pbvh: &Pbvh,
+    raw_pt: [f32; 3],
+    dir: [f32; 3],
+    mesh_diag: f32,
+    brush_radius: f32,
+) -> ([f32; 3], [f32; 3]) {
+    let dlen = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
+    if dlen < 1e-5 {
+        return (raw_pt, dir);
+    }
+    let dn = [dir[0] / dlen, dir[1] / dlen, dir[2] / dlen];
+    let neg_dn = [-dn[0], -dn[1], -dn[2]];
+    let span = (mesh_diag * 0.6).max(brush_radius * 4.0);
+    let max_snap = span * 0.85;
+    let eps = (mesh_diag * 1e-4).max(1e-5);
+
+    let mut best_pos = raw_pt;
+    let mut best_nrm = dn;
+    let mut best_dist = max_snap;
+
+    let mut consider = |hit: crate::pbvh::RayHit| {
+        let dot = hit.normal[0] * dn[0] + hit.normal[1] * dn[1] + hit.normal[2] * dn[2];
+        if dot < -0.05 {
+            return;
+        }
+        let dx = hit.position[0] - raw_pt[0];
+        let dy = hit.position[1] - raw_pt[1];
+        let dz = hit.position[2] - raw_pt[2];
+        let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+        if dist < best_dist {
+            best_dist = dist;
+            best_pos = hit.position;
+            let nl = (hit.normal[0] * hit.normal[0] + hit.normal[1] * hit.normal[1] + hit.normal[2] * hit.normal[2]).sqrt();
+            best_nrm = if nl > 1e-5 { [hit.normal[0] / nl, hit.normal[1] / nl, hit.normal[2] / nl] } else { dn };
+        }
+    };
+
+    let o_out = [raw_pt[0] - dn[0] * eps, raw_pt[1] - dn[1] * eps, raw_pt[2] - dn[2] * eps];
+    if let Some(h) = pbvh.raycast(geom, o_out, dn, span) {
+        consider(h);
+    }
+    let o_in = [raw_pt[0] + dn[0] * eps, raw_pt[1] + dn[1] * eps, raw_pt[2] + dn[2] * eps];
+    if let Some(h) = pbvh.raycast(geom, o_in, neg_dn, span) {
+        consider(h);
+    }
+    let o_far = [raw_pt[0] + dn[0] * span, raw_pt[1] + dn[1] * span, raw_pt[2] + dn[2] * span];
+    if let Some(h) = pbvh.raycast(geom, o_far, neg_dn, span * 2.0) {
+        consider(h);
+    }
+    if best_dist < max_snap && best_dist > brush_radius * 0.2 {
+        (best_pos, best_nrm)
+    } else {
+        (raw_pt, best_nrm)
+    }
+}
+
+#[cfg(test)]
+mod sculpt_symmetry_tests {
+    use super::*;
+    use crate::primitives::make_uv_sphere;
+
+    #[test]
+    fn puffy_asymmetric_y_mirror_sculpt_hits_outer_skin() {
+        let mut mesh = make_uv_sphere(1.0, 48, 32);
+        for v in 0..mesh.geom.vertex_count() {
+            if mesh.geom.py[v] > 0.1 {
+                mesh.geom.px[v] *= 1.28;
+                mesh.geom.py[v] *= 1.28;
+                mesh.geom.pz[v] *= 1.28;
+            }
+        }
+        mesh.geom.recompute_normals_full();
+        mesh.geom.recompute_aabb();
+        mesh.ensure_pbvh(true);
+        let before_y = mesh.geom.py.clone();
+
+        let params = BrushParams {
+            kind: BrushKind::Draw,
+            radius: 0.12, // much smaller than 0.28 puff!
+            strength: 0.8,
+            symmetry: SymmetryFlags::Y,
+            ..Default::default()
+        };
+        mesh.sculpt_dab([0.0, -0.5, 0.866], [0.0, -0.5, 0.866], params);
+
+        let top_moved = (0..mesh.geom.vertex_count())
+            .filter(|&v| before_y[v] > 0.3 && (mesh.geom.py[v] - before_y[v]).abs() > 1e-4)
+            .count();
+        let max_top_disp = (0..mesh.geom.vertex_count())
+            .filter(|&v| before_y[v] > 0.3)
+            .map(|v| (mesh.geom.py[v] - before_y[v]).abs())
+            .fold(0.0f32, f32::max);
+        assert!(top_moved >= 2 && max_top_disp > 0.005, "Y-mirror sculpt must project onto puffy top skin, moved {top_moved}, max_disp={max_top_disp}");
+    }
+
+    #[test]
+    fn radial_sculpt_6_fold_hits_all_6_sectors() {
+        let mut mesh = make_uv_sphere(1.0, 36, 20);
+        mesh.ensure_pbvh(true);
+        let before_x = mesh.geom.px.clone();
+        let before_z = mesh.geom.pz.clone();
+
+        let params = BrushParams {
+            kind: BrushKind::Draw,
+            radius: 0.18,
+            strength: 0.8,
+            radial_symmetry: [1, 6, 1],
+            ..Default::default()
+        };
+        mesh.sculpt_dab([0.0, 0.0, 1.0], [0.0, 0.0, 1.0], params);
+
+        let mut hit_sectors = [false; 6];
+        for v in 0..mesh.geom.vertex_count() {
+            let moved = (mesh.geom.px[v] - before_x[v]).hypot(mesh.geom.pz[v] - before_z[v]);
+            if moved > 1e-4 {
+                let ang = mesh.geom.px[v].atan2(mesh.geom.pz[v]).rem_euclid(TAU);
+                let sec = (((ang + TAU / 12.0).rem_euclid(TAU)) / (TAU / 6.0)) as usize % 6;
+                hit_sectors[sec] = true;
+            }
+        }
+        assert!(hit_sectors.iter().all(|&h| h), "6-fold radial sculpt must hit all 6 sectors: {hit_sectors:?}");
+    }
 }

@@ -23,6 +23,45 @@ pub const EDGE_FLAG_SELECTED: u8 = 1 << 0;
 pub const EDGE_FLAG_SEAM: u8 = 1 << 1;
 pub const EDGE_FLAG_SHARP: u8 = 1 << 2;
 pub const EDGE_FLAG_BOUNDARY: u8 = 1 << 3;
+pub const EDGE_FLAG_UV_CUT: u8 = 1 << 4;
+
+/// Collects every undirected 3D edge `(min(a,b), max(a,b))` shared by two triangles whose corner
+/// UV0 coordinates are discontinuous (active UV island seam boundary), so both 3D and 2D viewports
+/// display UV island cuts even when explicit `attrs.edge_seam` flags weren't manually set.
+fn collect_uv_cut_edges(mesh: &Mesh) -> std::collections::HashSet<(u32, u32)> {
+    let mut cuts = std::collections::HashSet::new();
+    let tc = mesh.geom.tri_count();
+    let Some(cu) = mesh.attrs.get_vec2(crate::attr::AttrDomain::Corner, crate::attr::semantic::UV0) else {
+        return cuts;
+    };
+    if cu.len() != tc * 3 {
+        return cuts;
+    }
+    let mut seen: std::collections::HashMap<(u32, u32), ([f32; 2], [f32; 2])> =
+        std::collections::HashMap::with_capacity(tc * 2);
+    for t in 0..tc {
+        let tb = t * 3;
+        let v = [mesh.geom.tri_indices[tb], mesh.geom.tri_indices[tb + 1], mesh.geom.tri_indices[tb + 2]];
+        let u = [cu[tb], cu[tb + 1], cu[tb + 2]];
+        for k in 0..3 {
+            let nk = (k + 1) % 3;
+            let (key, ua, ub) = if v[k] < v[nk] {
+                ((v[k], v[nk]), u[k], u[nk])
+            } else {
+                ((v[nk], v[k]), u[nk], u[k])
+            };
+            if let Some(&(oa, ob)) = seen.get(&key) {
+                let d = (oa[0] - ua[0]).abs() + (oa[1] - ua[1]).abs() + (ob[0] - ub[0]).abs() + (ob[1] - ub[1]).abs();
+                if d > 1e-4 {
+                    cuts.insert(key);
+                }
+            } else {
+                seen.insert(key, (ua, ub));
+            }
+        }
+    }
+    cuts
+}
 
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -155,18 +194,23 @@ impl EditOverlayCache {
         }
         self.edge_pairs.clear();
         self.edge_flags.clear();
+        let uv_cuts = collect_uv_cut_edges(mesh);
         if let Some(hm) = mesh.topo.as_ref() {
             self.edge_pairs.reserve(ec * 2);
             self.edge_flags.reserve(ec);
             for e in hm.edge_alive.iter_ones() {
                 let ei = e as usize;
-                self.edge_pairs.push(hm.edge_v0[ei]);
-                self.edge_pairs.push(hm.edge_v1[ei]);
+                let a = hm.edge_v0[ei];
+                let b = hm.edge_v1[ei];
+                self.edge_pairs.push(a);
+                self.edge_pairs.push(b);
                 let mut f = 0u8;
                 if mesh.attrs.edge_select.get(ei) { f |= EDGE_FLAG_SELECTED; }
                 if mesh.attrs.edge_seam.get(ei) { f |= EDGE_FLAG_SEAM; }
                 if mesh.attrs.edge_sharp.get(ei) { f |= EDGE_FLAG_SHARP; }
                 if hm.edge_radial_count(e) == 1 { f |= EDGE_FLAG_BOUNDARY; }
+                let key = if a < b { (a, b) } else { (b, a) };
+                if uv_cuts.contains(&key) { f |= EDGE_FLAG_UV_CUT; }
                 self.edge_flags.push(f);
             }
         } else {
@@ -207,7 +251,8 @@ impl EditOverlayCache {
                     }
                     self.edge_pairs.push(a);
                     self.edge_pairs.push(b);
-                    self.edge_flags.push(0);
+                    let key = if a < b { (a, b) } else { (b, a) };
+                    self.edge_flags.push(if uv_cuts.contains(&key) { EDGE_FLAG_UV_CUT } else { 0 });
                 }
             }
         }
@@ -856,6 +901,7 @@ impl UvOverlayCache {
         }
 
         let tc = mesh.geom.tri_count();
+        let uv_cuts = collect_uv_cut_edges(mesh);
         let use_tri_corner = corner_uvs.is_some_and(|c| c.len() == tc * 3) || mesh.topo.is_none();
         if use_tri_corner {
             let tri_uvs = mesh.extract_triangle_uvs();
@@ -914,6 +960,8 @@ impl UvOverlayCache {
                     self.uv_edge_pairs.extend_from_slice(&[uvs[k][0], uvs[k][1], uvs[nk][0], uvs[nk][1]]);
                     let verts_selected = mesh.attrs.vert_select.get(va as usize) && mesh.attrs.vert_select.get(vb as usize);
                     let mut fl = if face_selected || verts_selected { EDGE_FLAG_SELECTED } else { 0u8 };
+                    let uv_key = if va < vb { (va, vb) } else { (vb, va) };
+                    if uv_cuts.contains(&uv_key) { fl |= EDGE_FLAG_UV_CUT; }
                     if let (Some(hm), Some(e)) = (topo_ref, topo_edge) {
                         let ei = e as usize;
                         if mesh.attrs.edge_select.get(ei) { fl |= EDGE_FLAG_SELECTED; }

@@ -186,6 +186,38 @@ pub fn uv_unwrap_slim(
         if nt == 0 {
             continue;
         }
+        // Detect closed genus-0 island with zero boundary/seam edges and auto-cut a clean back-side
+        // geodesic seam so SLIM/Tutte always has a topological disk boundary with zero foldovers!
+        let mut edge_use_count: HashMap<(u32, u32), u32> = HashMap::with_capacity(nt * 2);
+        for &gt in &island.tris {
+            let tb = gt as usize * 3;
+            let vs = [geom.tri_indices[tb], geom.tri_indices[tb + 1], geom.tri_indices[tb + 2]];
+            for e in 0..3 {
+                let va = vs[e];
+                let vb = vs[(e + 1) % 3];
+                let key = if va < vb { (va, vb) } else { (vb, va) };
+                if !seam_edges.contains(&key) {
+                    *edge_use_count.entry(key).or_insert(0) += 1;
+                }
+            }
+        }
+        let has_open_edge = edge_use_count.values().any(|&c| c == 1)
+            || edge_use_count.len() < (nt * 3) / 2;
+        if !has_open_edge {
+            let cut_edges = crate::uv_pack_pro::cut_closed_island_geodesic_seam(geom, &island.tris);
+            if let Some(hm) = topo {
+                attrs.edge_seam.resize(hm.total_edge_slots(), false);
+            }
+            for (a, b) in cut_edges {
+                let key = if a < b { (a, b) } else { (b, a) };
+                seam_edges.insert(key);
+                if let Some(hm) = topo {
+                    if let Some(eid) = hm.find_edge(a, b) {
+                        attrs.edge_seam.set(eid as usize, true);
+                    }
+                }
+            }
+        }
         let n_corners = nt * 3;
         let mut uf: Vec<u32> = (0..n_corners as u32).collect();
 
@@ -1126,6 +1158,39 @@ pub fn uv_auto_seams(geom: &GeometryStore, topo: &HalfEdgeMesh, attrs: &mut Attr
             }
         }
     }
+    // For smooth organic closed shells (spheres, sculpts) where sharp-angle detection leaves
+    // closed seam-free components, auto-cut a clean back-side (-Z) geodesic seam per closed island!
+    let islands = uv::extract_uv_islands(geom, Some(topo), attrs);
+    for isl in &islands {
+        let mut edge_counts: HashMap<(u32, u32), u32> = HashMap::with_capacity(isl.tris.len() * 2);
+        let mut has_seam = false;
+        for &gt in &isl.tris {
+            let tb = gt as usize * 3;
+            let vs = [geom.tri_indices[tb], geom.tri_indices[tb + 1], geom.tri_indices[tb + 2]];
+            for k in 0..3 {
+                let (a, b) = (vs[k], vs[(k + 1) % 3]);
+                if let Some(eid) = topo.find_edge(a, b) {
+                    if attrs.edge_seam.get(eid as usize) {
+                        has_seam = true;
+                        continue;
+                    }
+                }
+                let key = if a < b { (a, b) } else { (b, a) };
+                *edge_counts.entry(key).or_insert(0) += 1;
+            }
+        }
+        let has_boundary = edge_counts.values().any(|&c| c == 1);
+        if !has_seam && !has_boundary {
+            for (a, b) in crate::uv_pack_pro::cut_closed_island_geodesic_seam(geom, &isl.tris) {
+                if let Some(eid) = topo.find_edge(a, b) {
+                    if !attrs.edge_seam.get(eid as usize) {
+                        attrs.edge_seam.set(eid as usize, true);
+                        marked += 1;
+                    }
+                }
+            }
+        }
+    }
     marked
 }
 
@@ -1133,18 +1198,21 @@ pub fn uv_auto_seams(geom: &GeometryStore, topo: &HalfEdgeMesh, attrs: &mut Attr
 // 3. UDIM Multi-Tile Packing, Average Islands Scale & UV Distortion Heatmap
 // ============================================================================
 
-/// Equalizes texel density (2D UV area / 3D surface area) across all UV islands!
+/// Equalizes texel density (2D UV area / 3D surface area) across all UV islands while keeping
+/// every island strictly inside its existing UDIM tile (never overflowing into unauthorized tiles!).
 pub fn uv_average_islands_scale(
     geom: &GeometryStore,
     topo: Option<&HalfEdgeMesh>,
     attrs: &mut AttributeStore,
     dirty: &mut DirtyTracker,
 ) -> usize {
-    let islands = uv::extract_uv_islands(geom, topo, attrs);
+    let mut corner_uvs = ensure_corner_uvs(geom, attrs);
+    let seam_islands = uv::extract_uv_islands(geom, topo, attrs);
+    let uv_islands = extract_uv_islands_from_corners(geom, &corner_uvs);
+    let islands = if uv_islands.len() > seam_islands.len() { uv_islands } else { seam_islands };
     if islands.is_empty() {
         return 0;
     }
-    let mut corner_uvs = ensure_corner_uvs(geom, attrs);
 
     let mut total_3d = 0.0f32;
     let mut total_2d = 0.0f32;
@@ -1164,6 +1232,7 @@ pub fn uv_average_islands_scale(
         return islands.len();
     }
     let target_ratio = total_2d / total_3d;
+    const TILE_PAD: f32 = 0.005;
 
     for (ii, isl) in islands.iter().enumerate() {
         if isl_2d[ii] <= 1e-10 || isl.area_3d <= 1e-10 {
@@ -1171,20 +1240,40 @@ pub fn uv_average_islands_scale(
         }
         let s = ((isl.area_3d * target_ratio) / isl_2d[ii]).sqrt().clamp(0.1, 10.0);
         let (mut cu, mut cv, mut cnt) = (0.0f32, 0.0f32, 0.0f32);
+        let (mut minu, mut minv, mut maxu, mut maxv) = (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
         for &t in &isl.tris {
             let tb = t as usize * 3;
             for k in 0..3 {
-                cu += corner_uvs[tb + k][0];
-                cv += corner_uvs[tb + k][1];
-                cnt += 1.0;
+                let p = corner_uvs[tb + k];
+                cu += p[0]; cv += p[1]; cnt += 1.0;
+                minu = minu.min(p[0]); minv = minv.min(p[1]);
+                maxu = maxu.max(p[0]); maxv = maxv.max(p[1]);
             }
         }
         cu /= cnt; cv /= cnt;
+        let tile_u = cu.floor().max(0.0);
+        let tile_v = cv.floor().max(0.0);
+        // Clamp scale so the scaled island still fits inside its own UDIM tile [tile, tile + 1).
+        let max_span = 1.0 - 2.0 * TILE_PAD;
+        let w = (maxu - minu).max(1e-5);
+        let h = (maxv - minv).max(1e-5);
+        let safe_s = s.min(max_span / w).min(max_span / h);
+        let new_min_u = cu + (minu - cu) * safe_s;
+        let new_max_u = cu + (maxu - cu) * safe_s;
+        let new_min_v = cv + (minv - cv) * safe_s;
+        let new_max_v = cv + (maxv - cv) * safe_s;
+        let mut shift_u = 0.0f32;
+        if new_min_u < tile_u + TILE_PAD { shift_u = (tile_u + TILE_PAD) - new_min_u; }
+        else if new_max_u > tile_u + 1.0 - TILE_PAD { shift_u = (tile_u + 1.0 - TILE_PAD) - new_max_u; }
+        let mut shift_v = 0.0f32;
+        if new_min_v < tile_v + TILE_PAD { shift_v = (tile_v + TILE_PAD) - new_min_v; }
+        else if new_max_v > tile_v + 1.0 - TILE_PAD { shift_v = (tile_v + 1.0 - TILE_PAD) - new_max_v; }
+
         for &t in &isl.tris {
             let tb = t as usize * 3;
             for k in 0..3 {
-                corner_uvs[tb + k][0] = cu + (corner_uvs[tb + k][0] - cu) * s;
-                corner_uvs[tb + k][1] = cv + (corner_uvs[tb + k][1] - cv) * s;
+                corner_uvs[tb + k][0] = cu + (corner_uvs[tb + k][0] - cu) * safe_s + shift_u;
+                corner_uvs[tb + k][1] = cv + (corner_uvs[tb + k][1] - cv) * safe_s + shift_v;
             }
         }
     }
@@ -1296,56 +1385,48 @@ pub fn uv_pack_udim(
         tile_area[best_tile] += islands[idx].area_3d;
     }
 
-    // Shelf-pack each tile into `[u_tile, v_tile] .. [u_tile + 1, v_tile + 1]`.
+    // RizomUV-grade exact-shape raster nesting inside each UDIM tile `[u_tile, v_tile] .. [u_tile + 1, v_tile + 1]`.
     for (ti, bin) in tile_bins.iter().enumerate() {
         if bin.is_empty() {
             continue;
         }
         let u_off = (ti % 10) as f32;
         let v_off = (ti / 10) as f32;
-
-        // Compute island UV bboxes.
-        struct Boxed<'a> {
-            isl: &'a UvIsland,
-            min_u: f32,
-            min_v: f32,
-            w: f32,
-            h: f32,
-        }
-        let mut boxes = Vec::with_capacity(bin.len());
-        for &isl in bin {
-            let (mut minu, mut minv, mut maxu, mut maxv) = (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
-            for &t in &isl.tris {
-                let tb = t as usize * 3;
-                for k in 0..3 {
-                    let uv = corner_uvs[tb + k];
-                    minu = minu.min(uv[0]); minv = minv.min(uv[1]);
-                    maxu = maxu.max(uv[0]); maxv = maxv.max(uv[1]);
-                }
-            }
-            let w = (maxu - minu).max(1e-4);
-            let h = (maxv - minv).max(1e-4);
-            boxes.push(Boxed { isl, min_u: minu, min_v: minv, w, h });
-        }
         let m = margin.max(0.0);
         let pad = (m * 0.5).min(0.05);
         let usable = (1.0 - 2.0 * pad).max(1e-5);
-        let dims: Vec<(f32, f32)> = boxes.iter().map(|b| (b.w, b.h)).collect();
-        let (placed, scale) = uv::pack_boxes_tight(&dims, m, usable, usable);
-
-        for (b, &(px, py, rot90)) in boxes.iter().zip(placed.iter()) {
-            let bh = b.h * scale;
-            for &t in &b.isl.tris {
+        let td_scales: Vec<f32> = bin
+            .iter()
+            .map(|isl| {
+                let mut area_uv = 0.0f32;
+                for &t in &isl.tris {
+                    let tb = t as usize * 3;
+                    let (a, b, c) = (corner_uvs[tb], corner_uvs[tb + 1], corner_uvs[tb + 2]);
+                    area_uv += 0.5 * ((b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1])).abs();
+                }
+                if area_uv > 1e-10 && isl.area_3d > 1e-10 {
+                    (isl.area_3d / area_uv).sqrt()
+                } else {
+                    1.0
+                }
+            })
+            .collect();
+        let (placed, scale) = crate::uv_pack_pro::pack_islands_exact_raster(
+            bin,
+            &td_scales,
+            &corner_uvs,
+            m,
+            usable,
+            usable,
+        );
+        let base_u = u_off + pad;
+        let base_v = v_off + pad;
+        for ((isl, &td), p) in bin.iter().zip(td_scales.iter()).zip(placed.iter()) {
+            let s = td * scale;
+            for &t in &isl.tris {
                 let tb = t as usize * 3;
                 for k in 0..3 {
-                    let uv = corner_uvs[tb + k];
-                    let lu = (uv[0] - b.min_u) * scale;
-                    let lv = (uv[1] - b.min_v) * scale;
-                    corner_uvs[tb + k] = if rot90 {
-                        [u_off + pad + px + (bh - lv), v_off + pad + py + lu]
-                    } else {
-                        [u_off + pad + px + lu, v_off + pad + py + lv]
-                    };
+                    corner_uvs[tb + k] = p.transform_uv(corner_uvs[tb + k], s, base_u, base_v);
                 }
             }
         }
