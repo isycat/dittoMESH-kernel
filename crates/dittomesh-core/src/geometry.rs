@@ -490,7 +490,7 @@ impl GeometryStore {
         if touched.len() * 4 >= vc {
             self.recompute_normals_full();
             self.recompute_aabb();
-            dirty.mark_all_dirty(vc as u32);
+            dirty.mark_positions_all_dirty(vc as u32);
             return;
         }
         self.ensure_vert_tris();

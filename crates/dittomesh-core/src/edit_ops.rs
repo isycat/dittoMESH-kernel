@@ -737,7 +737,7 @@ pub fn transform_selected_mat4(
         geom.recompute_normals_full();
         geom.recompute_aabb();
         pbvh.invalidate();
-        dirty.mark_all_dirty(n as u32);
+        dirty.mark_positions_all_dirty(n as u32);
         return n as u32;
     }
     if let Some(u) = undo {

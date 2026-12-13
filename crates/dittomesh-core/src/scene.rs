@@ -775,7 +775,7 @@ impl Mesh {
     }
 
     pub fn transform_selected_mat4(&mut self, mat4: &[f32; 16]) -> u32 {
-        edit_ops::transform_selected_mat4(
+        let count = edit_ops::transform_selected_mat4(
             &mut self.geom,
             self.topo.as_ref(),
             &self.attrs,
@@ -783,7 +783,11 @@ impl Mesh {
             &mut self.dirty,
             Some(&mut self.undo),
             mat4,
-        )
+        );
+        if count > 0 {
+            self.ray_bvh.invalidate();
+        }
+        count
     }
 
     pub fn proportional_translate(

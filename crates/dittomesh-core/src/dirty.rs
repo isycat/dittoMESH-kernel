@@ -82,6 +82,21 @@ impl DirtyTracker {
         self.geometry_generation = self.geometry_generation.wrapping_add(1);
     }
 
+    pub fn mark_positions_all_dirty(&mut self, vertex_count: u32) {
+        self.flags = self.flags.union(
+            DirtyFlags::POSITIONS
+                .union(DirtyFlags::NORMALS)
+                .union(DirtyFlags::RENDER_PACKED),
+        );
+        self.vertex_ranges.clear();
+        if vertex_count > 0 {
+            self.vertex_ranges.push(DirtyRange::new(0, vertex_count));
+        }
+        self.gpu_ranges.clear();
+        self.gpu_full_upload = true;
+        self.geometry_generation = self.geometry_generation.wrapping_add(1);
+    }
+
     pub fn mark_all_dirty(&mut self, vertex_count: u32) {
         self.flags = DirtyFlags::ALL;
         self.vertex_ranges.clear();

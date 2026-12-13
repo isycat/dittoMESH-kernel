@@ -52,12 +52,16 @@ pub struct EditTransformSession {
 
 impl EditTransformSession {
     pub fn begin(&mut self, mesh: &Mesh) -> u32 {
-        let verts = collect_selected_vertices(mesh.geom.vertex_count(), mesh.topo.as_ref(), &mesh.attrs);
+        let mut verts = collect_selected_vertices(mesh.geom.vertex_count(), mesh.topo.as_ref(), &mesh.attrs);
         if verts.is_empty() {
-            self.active = false;
-            self.verts.clear();
-            self.rest_positions.clear();
-            return 0;
+            let vc = mesh.geom.vertex_count();
+            if vc == 0 {
+                self.active = false;
+                self.verts.clear();
+                self.rest_positions.clear();
+                return 0;
+            }
+            verts = (0..vc as u32).collect();
         }
         self.rest_positions.clear();
         self.rest_positions.reserve(verts.len());
