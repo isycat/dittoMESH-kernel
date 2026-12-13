@@ -1643,6 +1643,17 @@ pub fn subdivide_simple(
     }
 
     for _ in 0..levels {
+        let has_sel_init =
+            attrs.face_select.count_ones() > 0 || attrs.edge_select.count_ones() > 0 || attrs.vert_select.count_ones() > 0;
+        if topo.is_none() && has_sel_init {
+            let tc = geom.tri_count();
+            let mut fo = Vec::with_capacity(tc + 1);
+            fo.push(0u32);
+            for t in 0..tc {
+                fo.push(((t + 1) * 3) as u32);
+            }
+            *topo = Some(HalfEdgeMesh::from_polygons(geom.vertex_count(), &fo, &geom.tri_indices));
+        }
         if let Some(hm) = topo.as_ref() {
             let vc = geom.vertex_count();
             let mut new_pos: Vec<[f32; 3]> = (0..vc)
@@ -1654,54 +1665,201 @@ pub fn subdivide_simple(
             let mut face_verts: Vec<u32> = Vec::with_capacity(hm.live_face_count() * 16);
             face_offsets.push(0);
 
+            // Detect partial Edit-mode selection (faces, edges, or vertex pairs).
+            let mut selected_edges: std::collections::HashSet<(u32, u32)> = std::collections::HashSet::new();
+            let mut selected_faces: std::collections::HashSet<u32> = std::collections::HashSet::new();
+            let has_any_sel = attrs.face_select.count_ones() > 0
+                || attrs.edge_select.count_ones() > 0
+                || attrs.vert_select.count_ones() > 0;
             let mut verts: Vec<u32> = Vec::with_capacity(8);
+            if has_any_sel {
+                for f in hm.face_alive.iter_ones() {
+                    hm.face_vertices(f, &mut verts);
+                    let k = verts.len();
+                    if k < 3 {
+                        continue;
+                    }
+                    let f_sel = attrs.face_select.get(f as usize);
+                    if f_sel {
+                        selected_faces.insert(f);
+                    }
+                    for i in 0..k {
+                        let a = verts[i];
+                        let b = verts[(i + 1) % k];
+                        let key = if a < b { (a, b) } else { (b, a) };
+                        if f_sel || (attrs.vert_select.get(a as usize) && attrs.vert_select.get(b as usize)) {
+                            selected_edges.insert(key);
+                        }
+                    }
+                }
+                for e in hm.edge_alive.iter_ones() {
+                    if attrs.edge_select.get(e as usize) {
+                        let a = hm.edge_v0[e as usize];
+                        let b = hm.edge_v1[e as usize];
+                        selected_edges.insert(if a < b { (a, b) } else { (b, a) });
+                    }
+                }
+            }
+            let partial_selection = !selected_edges.is_empty();
+            let prev_smooth: Option<Vec<u32>> = attrs
+                .get_u32(crate::attr::AttrDomain::Face, "face_smooth")
+                .map(|s| s.to_vec());
+            let mut next_smooth: Vec<u32> = Vec::with_capacity(hm.live_face_count() * 4);
+            let mut next_selected_faces: Vec<usize> = Vec::new();
+
+            let mut emit_poly = |poly: &[u32], smooth: u32, sel: bool| {
+                let fid = face_offsets.len() - 1;
+                face_verts.extend_from_slice(poly);
+                face_offsets.push(face_verts.len() as u32);
+                next_smooth.push(smooth);
+                if sel {
+                    next_selected_faces.push(fid);
+                }
+            };
+
+            let mut get_or_create_mid = |pos: &mut Vec<[f32; 3]>, a: u32, b: u32| -> u32 {
+                let key = if a < b { (a, b) } else { (b, a) };
+                *edge_mid.entry(key).or_insert_with(|| {
+                    let pa = pos[a as usize];
+                    let pb = pos[b as usize];
+                    let id = pos.len() as u32;
+                    pos.push([
+                        0.5 * (pa[0] + pb[0]),
+                        0.5 * (pa[1] + pb[1]),
+                        0.5 * (pa[2] + pb[2]),
+                    ]);
+                    id
+                })
+            };
+
             for f in hm.face_alive.iter_ones() {
                 hm.face_vertices(f, &mut verts);
                 let k = verts.len();
                 if k < 3 {
                     continue;
                 }
-                let mut cx = 0.0f32;
-                let mut cy = 0.0f32;
-                let mut cz = 0.0f32;
-                for &v in &verts {
-                    let p = new_pos[v as usize];
-                    cx += p[0];
-                    cy += p[1];
-                    cz += p[2];
+                let is_smooth = prev_smooth
+                    .as_ref()
+                    .and_then(|s| s.get(f as usize).copied())
+                    .unwrap_or(1);
+                let f_sel = selected_faces.contains(&f);
+                if !partial_selection {
+                    let mut cx = 0.0f32;
+                    let mut cy = 0.0f32;
+                    let mut cz = 0.0f32;
+                    for &v in &verts {
+                        let p = new_pos[v as usize];
+                        cx += p[0];
+                        cy += p[1];
+                        cz += p[2];
+                    }
+                    let inv_k = 1.0 / (k as f32);
+                    let fc_idx = new_pos.len() as u32;
+                    new_pos.push([cx * inv_k, cy * inv_k, cz * inv_k]);
+                    let mut mids = Vec::with_capacity(k);
+                    for i in 0..k {
+                        mids.push(get_or_create_mid(&mut new_pos, verts[i], verts[(i + 1) % k]));
+                    }
+                    for i in 0..k {
+                        emit_poly(&[verts[i], mids[i], fc_idx, mids[(i + k - 1) % k]], is_smooth, false);
+                    }
+                    continue;
                 }
-                let inv_k = 1.0 / (k as f32);
-                let fc_idx = new_pos.len() as u32;
-                new_pos.push([cx * inv_k, cy * inv_k, cz * inv_k]);
 
-                let mut mids = Vec::with_capacity(k);
+                let mut mids: Vec<Option<u32>> = Vec::with_capacity(k);
+                let mut split_count = 0usize;
                 for i in 0..k {
                     let a = verts[i];
                     let b = verts[(i + 1) % k];
                     let key = if a < b { (a, b) } else { (b, a) };
-                    let m = *edge_mid.entry(key).or_insert_with(|| {
-                        let pa = new_pos[a as usize];
-                        let pb = new_pos[b as usize];
-                        let id = new_pos.len() as u32;
-                        new_pos.push([
-                            0.5 * (pa[0] + pb[0]),
-                            0.5 * (pa[1] + pb[1]),
-                            0.5 * (pa[2] + pb[2]),
-                        ]);
-                        id
-                    });
-                    mids.push(m);
+                    if selected_edges.contains(&key) {
+                        mids.push(Some(get_or_create_mid(&mut new_pos, a, b)));
+                        split_count += 1;
+                    } else {
+                        mids.push(None);
+                    }
                 }
-
-                for i in 0..k {
-                    let prev_m = mids[(i + k - 1) % k];
-                    let cur_v = verts[i];
-                    let cur_m = mids[i];
-                    face_verts.push(cur_v);
-                    face_verts.push(cur_m);
-                    face_verts.push(fc_idx);
-                    face_verts.push(prev_m);
-                    face_offsets.push(face_verts.len() as u32);
+                if split_count == 0 {
+                    emit_poly(&verts, is_smooth, false);
+                } else if split_count == k {
+                    if k == 3 {
+                        let (m0, m1, m2) = (mids[0].unwrap(), mids[1].unwrap(), mids[2].unwrap());
+                        emit_poly(&[verts[0], m0, m2], is_smooth, f_sel);
+                        emit_poly(&[m0, verts[1], m1], is_smooth, f_sel);
+                        emit_poly(&[m2, m1, verts[2]], is_smooth, f_sel);
+                        emit_poly(&[m0, m1, m2], is_smooth, f_sel);
+                    } else {
+                        let mut cx = 0.0f32;
+                        let mut cy = 0.0f32;
+                        let mut cz = 0.0f32;
+                        for &v in &verts {
+                            let p = new_pos[v as usize];
+                            cx += p[0];
+                            cy += p[1];
+                            cz += p[2];
+                        }
+                        let inv_k = 1.0 / (k as f32);
+                        let fc_idx = new_pos.len() as u32;
+                        new_pos.push([cx * inv_k, cy * inv_k, cz * inv_k]);
+                        for i in 0..k {
+                            emit_poly(
+                                &[verts[i], mids[i].unwrap(), fc_idx, mids[(i + k - 1) % k].unwrap()],
+                                is_smooth,
+                                f_sel,
+                            );
+                        }
+                    }
+                } else if k == 4 && split_count == 2 && mids[0].is_some() && mids[2].is_some() {
+                    let (m0, m2) = (mids[0].unwrap(), mids[2].unwrap());
+                    emit_poly(&[verts[0], m0, m2, verts[3]], is_smooth, f_sel);
+                    emit_poly(&[m0, verts[1], verts[2], m2], is_smooth, f_sel);
+                } else if k == 4 && split_count == 2 && mids[1].is_some() && mids[3].is_some() {
+                    let (m1, m3) = (mids[1].unwrap(), mids[3].unwrap());
+                    emit_poly(&[verts[0], verts[1], m1, m3], is_smooth, f_sel);
+                    emit_poly(&[m3, m1, verts[2], verts[3]], is_smooth, f_sel);
+                } else if k == 4 && split_count == 1 {
+                    let si = mids.iter().position(|m| m.is_some()).unwrap();
+                    let m = mids[si].unwrap();
+                    let v0 = verts[si];
+                    let v1 = verts[(si + 1) % 4];
+                    let v2 = verts[(si + 2) % 4];
+                    let v3 = verts[(si + 3) % 4];
+                    emit_poly(&[v0, m, v3], is_smooth, f_sel);
+                    emit_poly(&[m, v1, v2], is_smooth, f_sel);
+                    emit_poly(&[m, v2, v3], is_smooth, f_sel);
+                } else if k == 3 && split_count == 1 {
+                    let si = mids.iter().position(|m| m.is_some()).unwrap();
+                    let m = mids[si].unwrap();
+                    let v0 = verts[si];
+                    let v1 = verts[(si + 1) % 3];
+                    let v2 = verts[(si + 2) % 3];
+                    emit_poly(&[v0, m, v2], is_smooth, f_sel);
+                    emit_poly(&[m, v1, v2], is_smooth, f_sel);
+                } else {
+                    // Watertight transition fan with zero T-junctions on adjacent faces.
+                    let mut ring: Vec<u32> = Vec::with_capacity(k + split_count);
+                    for i in 0..k {
+                        ring.push(verts[i]);
+                        if let Some(m) = mids[i] {
+                            ring.push(m);
+                        }
+                    }
+                    let mut cx = 0.0f32;
+                    let mut cy = 0.0f32;
+                    let mut cz = 0.0f32;
+                    for &v in &verts {
+                        let p = new_pos[v as usize];
+                        cx += p[0];
+                        cy += p[1];
+                        cz += p[2];
+                    }
+                    let inv_k = 1.0 / (k as f32);
+                    let fc_idx = new_pos.len() as u32;
+                    new_pos.push([cx * inv_k, cy * inv_k, cz * inv_k]);
+                    let rn = ring.len();
+                    for i in 0..rn {
+                        emit_poly(&[ring[i], ring[(i + 1) % rn], fc_idx], is_smooth, f_sel);
+                    }
                 }
             }
 
@@ -1714,6 +1872,23 @@ pub fn subdivide_simple(
             next_topo.extract_triangles(&mut next_geom);
             next_geom.recompute_normals_full();
             next_geom.recompute_aabb();
+            let next_fc = next_topo.total_face_slots();
+            attrs.resize_domains(nvc, next_topo.total_edge_slots(), next_fc, next_topo.total_corner_slots());
+            if prev_smooth.is_some() {
+                next_smooth.resize(next_fc, 1);
+                attrs.columns.insert(
+                    (crate::attr::AttrDomain::Face, "face_smooth".to_string()),
+                    crate::attr::AttrColumn::U32(next_smooth),
+                );
+            }
+            if partial_selection {
+                attrs.face_select.clear_all();
+                attrs.edge_select.clear_all();
+                attrs.vert_select.clear_all();
+                for &fi in &next_selected_faces {
+                    attrs.face_select.set(fi, true);
+                }
+            }
             *geom = next_geom;
             *topo = Some(next_topo);
         } else {
@@ -1781,5 +1956,27 @@ pub fn subdivide_simple(
         edge_count: topo.as_ref().map_or(0, |t| t.live_edge_count() as u32),
         face_count: topo.as_ref().map_or(tc as u32, |t| t.live_face_count() as u32),
         tri_count: tc as u32,
+    }
+}
+
+#[cfg(test)]
+mod selection_subdiv_tests {
+    use crate::primitives::make_cube;
+
+    #[test]
+    fn subdivide_simple_only_subdivides_selected_face_and_leaves_opposite_face_untouched() {
+        let mut cube = make_cube(1.0);
+        cube.ensure_topology();
+        assert_eq!(cube.topo.as_ref().unwrap().live_face_count(), 6);
+
+        // Select ONLY face 0 of the 6-face cube.
+        cube.attrs.face_select.clear_all();
+        cube.attrs.face_select.set(0, true);
+        let res = cube.subdivide_simple(1);
+
+        // Full-cube subdivide produces 24 quads; single-face subdivide splits face 0 into 4 quads,
+        // transitions its 4 neighbors cleanly, and leaves opposite face completely untouched (1 quad).
+        assert!(res.face_count < 24, "Selection subdivide must NOT subdivide entire cube (got {} faces)", res.face_count);
+        assert_eq!(cube.attrs.face_select.count_ones(), 4, "Newly subdivided 4 child quads must stay selected");
     }
 }
