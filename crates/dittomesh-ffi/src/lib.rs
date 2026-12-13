@@ -2816,6 +2816,16 @@ pub unsafe extern "C" fn dm_mat_stack_destroy(stack: *mut DmMaterialStack) {
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mat_stack_sync_uv_gutter(
+    stack: *mut DmMaterialStack, scene: *const DmScene, mesh_id: u64,
+) -> i32 {
+    if stack.is_null() || scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return 0; };
+    unsafe { (*stack).inner.sync_uv_gutter(mesh) };
+    1
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mat_stack_bake_mesh_maps(
     stack: *mut DmMaterialStack, scene: *mut DmScene, mesh_id: u64, ao_rays: u32, seam_dilation_px: u32,
 ) -> i32 {

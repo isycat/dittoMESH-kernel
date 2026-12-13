@@ -1731,6 +1731,7 @@ impl MaterialLayerStack {
             let pad1 = 0.75 * (dl1_dx.abs() + dl1_dy.abs());
             let pad2 = 0.75 * (dl2_dx.abs() + dl2_dy.abs());
             let fx0 = x0 as f32 + 0.5;
+            let mut hit_strict = false;
             for py in y0..=y1 {
                 let fy = py as f32 + 0.5;
                 let mut l0 = (p1[1] - p2[1]) * (fx0 - p2[0]) * inv_d + dl0_dy * (fy - p2[1]);
@@ -1741,12 +1742,19 @@ impl MaterialLayerStack {
                     if l0 >= -1e-4 && l1 >= -1e-4 && l2 >= -1e-4 {
                         strict_inside[row + px as usize] = 1;
                         inside[row + px as usize] = 1;
+                        hit_strict = true;
                     } else if l0 >= -pad0 && l1 >= -pad1 && l2 >= -pad2 {
                         inside[row + px as usize] = 1;
                     }
                     l0 += dl0_dx;
                     l1 += dl1_dx;
                 }
+            }
+            if !hit_strict {
+                let cx = (((p0[0] + p1[0] + p2[0]) * (1.0 / 3.0)).floor() as i32).clamp(0, w as i32 - 1) as usize;
+                let cy = (((p0[1] + p1[1] + p2[1]) * (1.0 / 3.0)).floor() as i32).clamp(0, h as i32 - 1) as usize;
+                strict_inside[cy * wu + cx] = 1;
+                inside[cy * wu + cx] = 1;
             }
 
             // Record 3D seam edge pairings (catches both intra-tile UV seams AND cross-UDIM-tile seams!).
@@ -1829,7 +1837,8 @@ impl MaterialLayerStack {
             }
         }
 
-        // 6-pass 8-connected BFS from interior UV island borders outward into empty gutter (strictly per UDIM tile!).
+        // 8-pass 8-connected BFS strictly from `strict_inside` UV island borders outward into EVERY
+        // exterior/gutter pixel (strictly per UDIM tile!), so PolygonFill, Paint, and Mask never leak grey seams.
         let mut gutter_src = vec![u32::MAX; total];
         let mut frontier: Vec<u32> = Vec::new();
         let mut next_frontier: Vec<u32> = Vec::new();
@@ -1838,7 +1847,7 @@ impl MaterialLayerStack {
             let ty = (py as i32) / tile_h;
             for px in 0..wu {
                 let idx = row + px;
-                if inside[idx] == 0 {
+                if strict_inside[idx] == 0 {
                     continue;
                 }
                 let tx = (px as i32) / tile_w;
@@ -1851,7 +1860,7 @@ impl MaterialLayerStack {
                         if dx == 0 && dy == 0 { continue; }
                         let nx = px as i32 + dx;
                         if nx < 0 || nx >= wu as i32 || (nx / tile_w) != tx { continue; }
-                        if inside[nrow + nx as usize] == 0 {
+                        if strict_inside[nrow + nx as usize] == 0 {
                             has_gutter_nb = true;
                             break;
                         }
@@ -1863,11 +1872,11 @@ impl MaterialLayerStack {
                 }
             }
         }
-        for _pass in 0..6 {
+        for _pass in 0..8 {
             next_frontier.clear();
             for &cur in &frontier {
                 let ci = cur as usize;
-                let root_src = if inside[ci] != 0 { cur } else { gutter_src[ci] };
+                let root_src = if strict_inside[ci] != 0 { cur } else { gutter_src[ci] };
                 if root_src == u32::MAX {
                     continue;
                 }
@@ -1890,7 +1899,7 @@ impl MaterialLayerStack {
                         continue;
                     }
                     let ni = ny as usize * wu + nx as usize;
-                    if inside[ni] == 0 && gutter_src[ni] == u32::MAX {
+                    if strict_inside[ni] == 0 && gutter_src[ni] == u32::MAX {
                         gutter_src[ni] = root_src;
                         next_frontier.push(ni as u32);
                     }
@@ -3215,7 +3224,7 @@ impl MaterialLayerStack {
                                 let lx_tile = (px - tx0) as usize;
                                 let lbit = 1u64 << lx_tile;
                                 let skip_pixel = (pixel_written[ly_tile] & lbit) != 0
-                                    || (border_pass && idx < strict_len && *strict_ptr.add(idx) != 0);
+                                    || (border_pass && (idx >= strict_len || *strict_ptr.add(idx) == 0));
                                 if !skip_pixel {
                                     let (ewx, ewy, ewz, enx, eny, enz) = if is_strict {
                                         (wx, wy, wz, nx, ny, nz)
@@ -4973,74 +4982,83 @@ impl MaterialLayerStack {
             let x1 = (p0[0].max(p1[0]).max(p2[0]).ceil() as i32).clamp(0, w as i32 - 1) as u32;
             let y0 = (p0[1].min(p1[1]).min(p2[1]).floor() as i32).clamp(0, h as i32 - 1) as u32;
             let y1 = (p0[1].max(p1[1]).max(p2[1]).ceil() as i32).clamp(0, h as i32 - 1) as u32;
+            let mut write_px = |px: u32, py: u32| {
+                let idx = py as usize * wu + px as usize;
+                if fill_mask {
+                    layer.mask.enabled = true;
+                    let bmp = layer.mask.bitmap.get_or_insert_with(|| Tex2D::new_gray(w, h, 0.0));
+                    let wd = idx >> 6;
+                    let bit = 1u64 << (idx & 63);
+                    if (mask_touched[wd] & bit) == 0 {
+                        mask_touched[wd] |= bit;
+                        mask_undo_entries.push((idx, bmp.data[idx]));
+                    }
+                    let mv = mask_value.clamp(0.0, 1.0);
+                    bmp.data[idx] = [mv, mv, mv, 1.0];
+                    layer.cache_dirty = true;
+                } else if let MaterialLayerKind::Paint { channels, paint_alpha } = &mut layer.kind {
+                    if let Some(su) = &mut stroke_undo {
+                        let wd = idx >> 6;
+                        let bit = 1u64 << (idx & 63);
+                        if (su.touched[wd] & bit) == 0 {
+                            su.touched[wd] |= bit;
+                            su.entries.push((
+                                idx,
+                                (
+                                    paint_alpha.data[idx],
+                                    channels.base_color.data[idx],
+                                    channels.metallic.data[idx],
+                                    channels.roughness.data[idx],
+                                    channels.height.data[idx],
+                                    channels.emissive.data[idx],
+                                ),
+                            ));
+                        }
+                    }
+                    let pa_v = if brush.channels.contains(PbrChannelMask::OPACITY) {
+                        brush.base_color[3].clamp(0.0, 1.0)
+                    } else {
+                        1.0
+                    };
+                    paint_alpha.data[idx] = [pa_v, pa_v, pa_v, 1.0];
+                    if brush.channels.contains(PbrChannelMask::BASE_COLOR) {
+                        channels.base_color.data[idx] = [brush.base_color[0], brush.base_color[1], brush.base_color[2], 1.0];
+                    }
+                    if brush.channels.contains(PbrChannelMask::METALLIC) {
+                        channels.metallic.data[idx] = [brush.metallic, brush.metallic, brush.metallic, 1.0];
+                    }
+                    if brush.channels.contains(PbrChannelMask::ROUGHNESS) {
+                        channels.roughness.data[idx] = [brush.roughness, brush.roughness, brush.roughness, 1.0];
+                    }
+                    if brush.channels.contains(PbrChannelMask::HEIGHT) {
+                        channels.height.data[idx] = [brush.height, brush.height, brush.height, 1.0];
+                    }
+                    if brush.channels.contains(PbrChannelMask::EMISSIVE) {
+                        channels.emissive.data[idx] = [brush.emissive[0], brush.emissive[1], brush.emissive[2], 1.0];
+                    }
+                    layer.cache_dirty = true;
+                }
+                filled += 1;
+                min_x = min_x.min(px); min_y = min_y.min(py);
+                max_x = max_x.max(px + 1); max_y = max_y.max(py + 1);
+            };
+            let mut hit_any_tri = false;
             for py in y0..=y1 {
                 let fy = py as f32 + 0.5;
-                let row = py as usize * wu;
                 for px in x0..=x1 {
                     let fx = px as f32 + 0.5;
                     let l0 = ((p1[1] - p2[1]) * (fx - p2[0]) + (p2[0] - p1[0]) * (fy - p2[1])) * inv_d;
                     let l1 = ((p2[1] - p0[1]) * (fx - p2[0]) + (p0[0] - p2[0]) * (fy - p2[1])) * inv_d;
                     let l2 = 1.0 - l0 - l1;
                     if l0 < -1e-4 || l1 < -1e-4 || l2 < -1e-4 { continue; }
-                    let idx = row + px as usize;
-                    if fill_mask {
-                        layer.mask.enabled = true;
-                        let bmp = layer.mask.bitmap.get_or_insert_with(|| Tex2D::new_gray(w, h, 0.0));
-                        let wd = idx >> 6;
-                        let bit = 1u64 << (idx & 63);
-                        if (mask_touched[wd] & bit) == 0 {
-                            mask_touched[wd] |= bit;
-                            mask_undo_entries.push((idx, bmp.data[idx]));
-                        }
-                        let mv = mask_value.clamp(0.0, 1.0);
-                        bmp.data[idx] = [mv, mv, mv, 1.0];
-                        layer.cache_dirty = true;
-                    } else if let MaterialLayerKind::Paint { channels, paint_alpha } = &mut layer.kind {
-                        if let Some(su) = &mut stroke_undo {
-                            let wd = idx >> 6;
-                            let bit = 1u64 << (idx & 63);
-                            if (su.touched[wd] & bit) == 0 {
-                                su.touched[wd] |= bit;
-                                su.entries.push((
-                                    idx,
-                                    (
-                                        paint_alpha.data[idx],
-                                        channels.base_color.data[idx],
-                                        channels.metallic.data[idx],
-                                        channels.roughness.data[idx],
-                                        channels.height.data[idx],
-                                        channels.emissive.data[idx],
-                                    ),
-                                ));
-                            }
-                        }
-                        let pa_v = if brush.channels.contains(PbrChannelMask::OPACITY) {
-                            brush.base_color[3].clamp(0.0, 1.0)
-                        } else {
-                            1.0
-                        };
-                        paint_alpha.data[idx] = [pa_v, pa_v, pa_v, 1.0];
-                        if brush.channels.contains(PbrChannelMask::BASE_COLOR) {
-                            channels.base_color.data[idx] = [brush.base_color[0], brush.base_color[1], brush.base_color[2], 1.0];
-                        }
-                        if brush.channels.contains(PbrChannelMask::METALLIC) {
-                            channels.metallic.data[idx] = [brush.metallic, brush.metallic, brush.metallic, 1.0];
-                        }
-                        if brush.channels.contains(PbrChannelMask::ROUGHNESS) {
-                            channels.roughness.data[idx] = [brush.roughness, brush.roughness, brush.roughness, 1.0];
-                        }
-                        if brush.channels.contains(PbrChannelMask::HEIGHT) {
-                            channels.height.data[idx] = [brush.height, brush.height, brush.height, 1.0];
-                        }
-                        if brush.channels.contains(PbrChannelMask::EMISSIVE) {
-                            channels.emissive.data[idx] = [brush.emissive[0], brush.emissive[1], brush.emissive[2], 1.0];
-                        }
-                        layer.cache_dirty = true;
-                    }
-                    filled += 1;
-                    min_x = min_x.min(px); min_y = min_y.min(py);
-                    max_x = max_x.max(px + 1); max_y = max_y.max(py + 1);
+                    hit_any_tri = true;
+                    write_px(px, py);
                 }
+            }
+            if !hit_any_tri {
+                let cx = (((p0[0] + p1[0] + p2[0]) * (1.0 / 3.0)).floor() as i32).clamp(0, w as i32 - 1) as u32;
+                let cy = (((p0[1] + p1[1] + p2[1]) * (1.0 / 3.0)).floor() as i32).clamp(0, h as i32 - 1) as u32;
+                write_px(cx, cy);
             }
         }
         if filled > 0 {
@@ -5770,7 +5788,7 @@ impl MaterialLayerStack {
                                 let lx_tile = (px - tx0) as usize;
                                 let lbit = 1u64 << lx_tile;
                                 let skip_pixel = (pixel_written[ly_tile] & lbit) != 0
-                                    || (border_pass && idx < strict_len && *strict_ptr.add(idx) != 0);
+                                    || (border_pass && (idx >= strict_len || *strict_ptr.add(idx) == 0));
                                 if !skip_pixel {
                                     let (ewx, ewy, ewz, enx, eny, enz) = if is_strict {
                                         (wx, wy, wz, nx, ny, nz)
@@ -6304,7 +6322,7 @@ impl MaterialLayerStack {
         }
 
         let has_gutter = self.uv_gutter_source.len() == (w as usize) * (h as usize);
-        let pad_px_margin = if has_gutter { 6u32 } else { 0u32 };
+        let pad_px_margin = if has_gutter { 8u32 } else { 0u32 };
         let mut pad_rects: Vec<[u32; 4]> = Vec::with_capacity(comp_rects.len());
         let mut union_pad = [w, h, 0u32, 0u32];
         for &[dx0, dy0, dx1, dy1] in &comp_rects {
@@ -8404,6 +8422,8 @@ fn rasterize_3d_dab_generic<F: FnMut(usize, f32, [f32; 3], [f32; 3])>(
         let sn = front_face_normal.map(|n| normalize3([n[0] * sym[0], n[1] * sym[1], n[2] * sym[2]]));
         let use_bvh = ray_bvh.is_some_and(|bvh| bvh.query_sphere(sc, r, &mut cand_tris));
         let tri_count_iter = if use_bvh { cand_tris.len() } else { tc };
+        for pass in 0..2 {
+        let border_pass = pass == 1;
         for iter_i in 0..tri_count_iter {
             let t = if use_bvh { cand_tris[iter_i] as usize } else { iter_i };
             if t >= tc { continue; }
@@ -8470,9 +8490,10 @@ fn rasterize_3d_dab_generic<F: FnMut(usize, f32, [f32; 3], [f32; 3])>(
                     let l2 = 1.0 - l0 - l1;
                     let is_strict = l0 >= -1e-4 && l1 >= -1e-4 && l2 >= -1e-4;
                     let is_border = !is_strict && has_strict_mask && l0 >= -pad0 && l1 >= -pad1 && l2 >= -pad2;
-                    if is_strict || is_border {
+                    let hit_pass = if border_pass { is_border } else { is_strict };
+                    if hit_pass {
                         let idx = row + px as usize;
-                        if pixel_seen.contains(&idx) || (is_border && strict_inside[idx] != 0) {
+                        if pixel_seen.contains(&idx) || (border_pass && strict_inside[idx] == 0) {
                             l0 += dl0_dx;
                             l1 += dl1_dx;
                             continue;
@@ -8521,6 +8542,7 @@ fn rasterize_3d_dab_generic<F: FnMut(usize, f32, [f32; 3], [f32; 3])>(
                     l1 += dl1_dx;
                 }
             }
+        }
         }
     }
     let rect = if hits > 0 { Some([min_x, min_y, max_x.min(w), max_y.min(h)]) } else { None };
@@ -8822,5 +8844,139 @@ mod symmetry_and_artifact_tests {
         stack.evaluate_dirty();
         let red_after_undo2 = stack.composite.base_color.data.iter().filter(|c| c[0] > 0.6 && c[2] < 0.4).count();
         assert_eq!(red_after_undo2, red_px);
+    }
+
+    #[test]
+    fn diagnose_smart_project_uv_seam_bleed() {
+        let mut mesh = make_uv_sphere(1.0, 48, 32);
+        mesh.uv_smart_project(0.95, 0.02);
+        mesh.ensure_ray_bvh();
+        let corner_uvs = mesh.attrs.get_vec2(AttrDomain::Corner, semantic::UV0).unwrap().to_vec();
+        let tc = mesh.geom.tri_count();
+
+        let sample_bilinear = |tex: &Tex2D, u: f32, v: f32| -> [f32; 4] {
+            let fx = u.rem_euclid(1.0) * tex.width as f32 - 0.5;
+            let fy = v.rem_euclid(1.0) * tex.height as f32 - 0.5;
+            let x0 = (fx.floor() as i32).rem_euclid(tex.width as i32) as usize;
+            let y0 = (fy.floor() as i32).rem_euclid(tex.height as i32) as usize;
+            let x1 = (x0 + 1) % tex.width as usize;
+            let y1 = (y0 + 1) % tex.height as usize;
+            let tx = fx - fx.floor();
+            let ty = fy - fy.floor();
+            let c00 = tex.data[y0 * tex.width as usize + x0];
+            let c10 = tex.data[y0 * tex.width as usize + x1];
+            let c01 = tex.data[y1 * tex.width as usize + x0];
+            let c11 = tex.data[y1 * tex.width as usize + x1];
+            let mut out = [0.0f32; 4];
+            for k in 0..4 {
+                let a = c00[k] + (c10[k] - c00[k]) * tx;
+                let b = c01[k] + (c11[k] - c01[k]) * tx;
+                out[k] = a + (b - a) * ty;
+            }
+            out
+        };
+
+        let check_all_tri_edges = |label: &str, stack: &MaterialLayerStack| {
+            let mut max_lum = 0.0f32;
+            let mut bad_samples = 0usize;
+            for t in 0..tc {
+                let tb = t * 3;
+                let uvs = [corner_uvs[tb], corner_uvs[tb + 1], corner_uvs[tb + 2]];
+                for e in 0..3 {
+                    let a = uvs[e];
+                    let b = uvs[(e + 1) % 3];
+                    for s in 0..=4 {
+                        let f = s as f32 * 0.25;
+                        let u = a[0] + (b[0] - a[0]) * f;
+                        let v = a[1] + (b[1] - a[1]) * f;
+                        let c = sample_bilinear(&stack.composite.base_color, u, v);
+                        let lum = (c[0] + c[1] + c[2]) / 3.0;
+                        if lum > max_lum { max_lum = lum; }
+                        if lum > 0.15 { bad_samples += 1; }
+                    }
+                }
+            }
+            eprintln!("[SEAM DIAG {label}] max_lum={max_lum:.4}, bad_samples={bad_samples}");
+            (max_lum, bad_samples)
+        };
+
+        // Case A: Polygon fill whole mesh black
+        let mut stack_a = MaterialLayerStack::new(512, 512);
+        stack_a.add_fill_layer("Base", [0.75, 0.75, 0.75, 1.0], 0.0, 0.5, 0.5);
+        let pid_a = stack_a.add_paint_layer("Paint");
+        stack_a.evaluate_full();
+        let black = MultiChannelBrush {
+            channels: PbrChannelMask::ALL_SURFACE,
+            base_color: [0.02, 0.02, 0.02, 1.0],
+            radius: 3.0,
+            strength: 1.0,
+            falloff: FalloffCurve::Constant,
+            ..Default::default()
+        };
+        stack_a.polygon_fill_3d(&mesh, pid_a, 0, PolygonFillMode::ConnectedMesh, false, black, 1.0);
+        stack_a.evaluate_dirty();
+        let (max_a, bad_a) = check_all_tri_edges("PolygonFill", &stack_a);
+
+        // Case B: 3D Paint ribbon covering whole mesh black
+        let mut stack_b = MaterialLayerStack::new(512, 512);
+        stack_b.add_fill_layer("Base", [0.75, 0.75, 0.75, 1.0], 0.0, 0.5, 0.5);
+        let pid_b = stack_b.add_paint_layer("Paint");
+        stack_b.evaluate_full();
+        stack_b.paint_3d_material_ribbon(&mesh, pid_b, &[[0.0, 0.0, 0.0]], black, None, 1.0, [0.0; 3], 1, 1, false);
+        stack_b.evaluate_dirty();
+        let (max_b, bad_b) = check_all_tri_edges("PaintRibbon-Full", &stack_b);
+
+        // Case C: Realistic interactive multi-stroke paint (26 directions around sphere)
+        let mut stack_c = MaterialLayerStack::new(512, 512);
+        stack_c.add_fill_layer("Base", [0.75, 0.75, 0.75, 1.0], 0.0, 0.5, 0.5);
+        let pid_c = stack_c.add_paint_layer("Paint");
+        stack_c.evaluate_full();
+        let soft_black = MultiChannelBrush {
+            channels: PbrChannelMask::ALL_SURFACE,
+            base_color: [0.02, 0.02, 0.02, 1.0],
+            radius: 1.35,
+            strength: 1.0,
+            falloff: FalloffCurve::Smooth,
+            ..Default::default()
+        };
+        for ix in -1..=1 {
+            for iy in -1..=1 {
+                for iz in -1..=1 {
+                    if ix == 0 && iy == 0 && iz == 0 { continue; }
+                    let p = normalize3([ix as f32, iy as f32, iz as f32]);
+                    stack_c.paint_3d_material_ribbon(&mesh, pid_c, &[p], soft_black, None, 1.0, [0.0; 3], 1, 1, false);
+                    stack_c.evaluate_dirty();
+                }
+            }
+        }
+        let (max_c, bad_c) = check_all_tri_edges("PaintRibbon-MultiStroke", &stack_c);
+
+        // Case D: Sub-pixel dense sculpted mesh (128x96 = 24,576 tris!) smart-projected + PolygonFill & PaintRibbon
+        let mut dense = make_uv_sphere(1.0, 96, 64);
+        dense.uv_smart_project(0.95, 0.02);
+        dense.ensure_ray_bvh();
+        let dense_uvs = dense.attrs.get_vec2(AttrDomain::Corner, semantic::UV0).unwrap().to_vec();
+        let mut stack_d = MaterialLayerStack::new(512, 512);
+        stack_d.add_fill_layer("Base", [0.75, 0.75, 0.75, 1.0], 0.0, 0.5, 0.5);
+        let pid_d = stack_d.add_paint_layer("Paint");
+        stack_d.evaluate_full();
+        stack_d.polygon_fill_3d(&dense, pid_d, 0, PolygonFillMode::ConnectedMesh, false, black, 1.0);
+        stack_d.evaluate_dirty();
+        let mut max_d = 0.0f32;
+        for t in 0..dense.geom.tri_count() {
+            let tb = t * 3;
+            for e in 0..3 {
+                let a = dense_uvs[tb + e];
+                let b = dense_uvs[tb + (e + 1) % 3];
+                let c = sample_bilinear(&stack_d.composite.base_color, 0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1]));
+                max_d = max_d.max((c[0] + c[1] + c[2]) / 3.0);
+            }
+        }
+        eprintln!("[SEAM DIAG Dense-12K-PolygonFill] max_lum={max_d:.4}");
+
+        assert!(max_a < 0.05 && bad_a == 0, "PolygonFill leaked grey UV seam! max_lum={max_a}, bad={bad_a}");
+        assert!(max_b < 0.05 && bad_b == 0, "PaintRibbon-Full leaked grey UV seam! max_lum={max_b}, bad={bad_b}");
+        assert!(max_c < 0.05 && bad_c == 0, "PaintRibbon-MultiStroke leaked grey UV seam! max_lum={max_c}, bad={bad_c}");
+        assert!(max_d < 0.05, "Dense 12K sculpted mesh leaked grey UV seam! max_lum={max_d}");
     }
 }

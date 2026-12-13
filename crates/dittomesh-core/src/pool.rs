@@ -4,6 +4,15 @@
 //! for back-to-back parallel passes without burning SMT/Turbo headroom during serial sections, and
 //! skips `done_lock` unless the calling thread actually sleeps.
 
+#[cfg(target_arch = "wasm32")]
+pub fn parallel_for<F: Fn(usize, usize) + Sync>(total: usize, _min_chunk: usize, f: F) {
+    if total > 0 {
+        f(0, total);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+mod native_pool {
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 
@@ -173,3 +182,7 @@ impl WorkerPool {
         }
     }
 }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub use native_pool::parallel_for;
