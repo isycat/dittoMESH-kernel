@@ -1461,6 +1461,37 @@ pub unsafe extern "C" fn dm_cad_ingest_tessellation(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mesh_set_vertex_colors(
+    scene: *mut DmScene,
+    mesh_id: u64,
+    rgba_floats: *const f32,
+    vert_count: u32,
+) -> i32 {
+    if scene.is_null() || rgba_floats.is_null() {
+        return 0;
+    }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else {
+        return 0;
+    };
+    let expected = mesh.geom.vertex_count();
+    if vert_count as usize != expected {
+        return 0;
+    }
+    let raw = unsafe { slice::from_raw_parts(rgba_floats, expected * 4) };
+    let mut cols = Vec::with_capacity(expected);
+    for chunk in raw.chunks_exact(4) {
+        cols.push([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    }
+    mesh.attrs.set_column(
+        dittomesh_core::attr::AttrDomain::Vertex,
+        dittomesh_core::attr::semantic::COLOR0,
+        dittomesh_core::attr::AttrColumn::Vec4(cols),
+    );
+    mesh.dirty.attribute_generation = mesh.dirty.attribute_generation.wrapping_add(1);
+    1
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_cad_provenance_of_face(
     scene: *const DmScene,
     mesh_id: u64,
