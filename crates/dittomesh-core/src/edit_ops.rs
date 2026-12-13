@@ -485,10 +485,13 @@ pub fn tris_to_quads(
     }
     candidates.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
 
+    let old_face_smooth: Option<Vec<u32>> = attrs
+        .get_u32(crate::attr::AttrDomain::Face, "face_smooth")
+        .map(|s| s.to_vec());
     let mut consumed = HashSet::new();
     let mut r0 = Vec::with_capacity(4);
     let mut r1 = Vec::with_capacity(4);
-    let mut quads_to_add: Vec<[u32; 4]> = Vec::new();
+    let mut quads_to_add: Vec<([u32; 4], u32)> = Vec::new();
     let mut faces_to_delete: Vec<u32> = Vec::new();
 
     for (_, e, f0, f1) in candidates {
@@ -515,21 +518,44 @@ pub fn tris_to_quads(
         } else {
             [opp0, v1, opp1, v0]
         };
+        let smooth_val = old_face_smooth
+            .as_ref()
+            .map(|fs| {
+                let s0 = fs.get(f0 as usize).copied().unwrap_or(1);
+                let s1 = fs.get(f1 as usize).copied().unwrap_or(1);
+                if s0 != 0 || s1 != 0 { 1u32 } else { 0u32 }
+            })
+            .unwrap_or(1u32);
         consumed.insert(f0);
         consumed.insert(f1);
         faces_to_delete.push(f0);
         faces_to_delete.push(f1);
-        quads_to_add.push(quad);
+        quads_to_add.push((quad, smooth_val));
     }
 
     for f in faces_to_delete {
         topo.delete_face(f);
     }
-    for q in quads_to_add {
-        topo.add_face(&q);
+    let mut added_smooth: Vec<(u32, u32)> = Vec::with_capacity(quads_to_add.len());
+    for (q, smooth_val) in quads_to_add {
+        let nf = topo.add_face(&q);
+        added_smooth.push((nf, smooth_val));
     }
 
-    finalize_edit(geom, topo, attrs, pbvh, dirty)
+    let res = finalize_edit(geom, topo, attrs, pbvh, dirty);
+    if let Some(mut fs) = old_face_smooth {
+        fs.resize(topo.total_face_slots(), 1);
+        for (nf, sv) in added_smooth {
+            if (nf as usize) < fs.len() {
+                fs[nf as usize] = sv;
+            }
+        }
+        attrs.columns.insert(
+            (crate::attr::AttrDomain::Face, "face_smooth".to_string()),
+            crate::attr::AttrColumn::U32(fs),
+        );
+    }
+    res
 }
 
 /// Pokes all selected faces by splitting each face into triangles around its centroid + optional normal offset.

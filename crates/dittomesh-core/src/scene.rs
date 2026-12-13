@@ -245,7 +245,7 @@ impl Mesh {
                 self.geom.vertex_count(),
                 t.total_edge_slots(),
                 t.total_face_slots(),
-                t.total_corner_slots(),
+                self.geom.tri_indices.len().max(t.total_corner_slots()),
             );
             self.topo = Some(t);
         }
@@ -291,16 +291,18 @@ impl Mesh {
     // --- Raycasting (AVX2 BVH4 + 8-wide TriPacket8) ---
 
     pub fn ensure_ray_bvh(&mut self) {
-        if !self.ray_bvh.valid {
+        if !self.ray_bvh.valid
+            || self.ray_bvh.built_geom_gen != self.dirty.geometry_generation
+            || self.ray_bvh.built_topo_gen != self.dirty.topology_generation
+        {
             self.ray_bvh.build(&self.geom);
+            self.ray_bvh.built_geom_gen = self.dirty.geometry_generation;
+            self.ray_bvh.built_topo_gen = self.dirty.topology_generation;
         }
     }
 
     pub fn raycast(&mut self, origin: [f32; 3], dir: [f32; 3], t_max: f32) -> Option<RayHit> {
-        if self.ray_bvh.is_valid() {
-            return self.ray_bvh.raycast(&self.geom, origin, dir, t_max);
-        }
-        if self.pbvh.valid && !self.pbvh.leaves.is_empty() {
+        if self.mode == MeshMode::Sculpt && self.pbvh.valid && !self.pbvh.leaves.is_empty() {
             return self.pbvh.raycast(&self.geom, origin, dir, t_max);
         }
         self.ensure_ray_bvh();
@@ -721,6 +723,7 @@ impl Mesh {
     }
 
     pub fn tris_to_quads(&mut self, max_angle_rad: f32) -> EditResult {
+        self.ray_bvh.invalidate();
         self.ensure_topology();
         let topo = self.topo.as_mut().unwrap();
         edit_ops::tris_to_quads(
@@ -2049,6 +2052,9 @@ impl Mesh {
         let mut sel = self.uv_selected_tris_mut(tc);
         if !additive {
             sel.fill(0);
+            self.attrs.vert_select.clear_all();
+            self.attrs.edge_select.clear_all();
+            self.attrs.face_select.clear_all();
         }
         if let Some(hit_t) = best_tri {
             if best_d2 <= 0.015 {
@@ -2061,9 +2067,9 @@ impl Mesh {
                 }
             }
         }
+        self.apply_uv_tri_selection_to_faces(&sel);
         let count = sel.iter().filter(|&&x| x != 0).count() as u32;
-        self.attrs.columns.insert((crate::attr::AttrDomain::Mesh, "uv_tri_select".to_string()), crate::attr::AttrColumn::U32(sel));
-        self.dirty.attribute_generation += 1;
+        self.dirty.attribute_generation = self.dirty.attribute_generation.wrapping_add(1);
         count
     }
 
@@ -2087,15 +2093,18 @@ impl Mesh {
         let mut sel = self.uv_selected_tris_mut(tc);
         if op == 0 {
             sel.fill(0);
+            self.attrs.vert_select.clear_all();
+            self.attrs.edge_select.clear_all();
+            self.attrs.face_select.clear_all();
         }
         for (t, &isl) in islands.iter().enumerate() {
             if hit_islands.contains(&isl) {
                 sel[t] = if op == 2 { 0 } else { 1 };
             }
         }
+        self.apply_uv_tri_selection_to_faces(&sel);
         let count = sel.iter().filter(|&&x| x != 0).count() as u32;
-        self.attrs.columns.insert((crate::attr::AttrDomain::Mesh, "uv_tri_select".to_string()), crate::attr::AttrColumn::U32(sel));
-        self.dirty.attribute_generation += 1;
+        self.dirty.attribute_generation = self.dirty.attribute_generation.wrapping_add(1);
         count
     }
 
@@ -2169,14 +2178,47 @@ impl Mesh {
                     yy += dy * dy;
                 }
             }
+            let tile_u = mean[0].floor();
+            let tile_v = mean[1].floor();
             let angle = 0.5 * (2.0 * xy).atan2(xx - yy);
             let (s, c) = (-angle).sin_cos();
+            let (mut min_u, mut max_u) = (f32::INFINITY, f32::NEG_INFINITY);
+            let (mut min_v, mut max_v) = (f32::INFINITY, f32::NEG_INFINITY);
             for &t in tris {
                 for k in 0..3 {
                     let p = uvs[t * 3 + k];
                     let dx = p[0] - mean[0];
                     let dy = p[1] - mean[1];
-                    uvs[t * 3 + k] = [mean[0] + dx * c - dy * s, mean[1] + dx * s + dy * c];
+                    let nu = mean[0] + dx * c - dy * s;
+                    let nv = mean[1] + dx * s + dy * c;
+                    uvs[t * 3 + k] = [nu, nv];
+                    min_u = min_u.min(nu);
+                    max_u = max_u.max(nu);
+                    min_v = min_v.min(nv);
+                    max_v = max_v.max(nv);
+                }
+            }
+            // Keep oriented islands inside their original UDIM tile so orienting never spills into a new tile.
+            let shift_u = if max_u > tile_u + 1.0 && (max_u - min_u) <= 1.0 {
+                (tile_u + 1.0) - max_u
+            } else if min_u < tile_u && (max_u - min_u) <= 1.0 {
+                tile_u - min_u
+            } else {
+                0.0
+            };
+            let shift_v = if max_v > tile_v + 1.0 && (max_v - min_v) <= 1.0 {
+                (tile_v + 1.0) - max_v
+            } else if min_v < tile_v && (max_v - min_v) <= 1.0 {
+                tile_v - min_v
+            } else {
+                0.0
+            };
+            if shift_u != 0.0 || shift_v != 0.0 {
+                for &t in tris {
+                    for k in 0..3 {
+                        uvs[t * 3 + k][0] += shift_u;
+                        uvs[t * 3 + k][1] += shift_v;
+                    }
                 }
             }
         }
@@ -2196,9 +2238,44 @@ impl Mesh {
         by_island.len() as u32
     }
 
+    fn apply_uv_tri_selection_to_faces(&mut self, sel: &[u32]) {
+        let max_face = sel
+            .iter()
+            .enumerate()
+            .map(|(t, _)| self.geom.tri_to_face.get(t).copied().unwrap_or(t as u32) as usize)
+            .max()
+            .map(|m| m + 1)
+            .unwrap_or(0);
+        if self.attrs.face_select.len() < max_face {
+            self.attrs.face_select.resize(max_face, false);
+        }
+        self.attrs.face_select.clear_all();
+        for (t, &flag) in sel.iter().enumerate() {
+            if flag != 0 {
+                let f = self.geom.tri_to_face.get(t).copied().unwrap_or(t as u32) as usize;
+                self.attrs.face_select.set(f, true);
+            }
+        }
+    }
+
     fn uv_selected_tris_mut(&self, tc: usize) -> Vec<u32> {
-        let mut out = self.attrs.get_u32(crate::attr::AttrDomain::Mesh, "uv_tri_select").map(|s| s.to_vec()).unwrap_or_default();
-        out.resize(tc, 0);
+        let mut out = vec![0u32; tc];
+        let has_face_sel = self.attrs.face_select.count_ones() > 0;
+        let has_vert_sel = self.attrs.vert_select.count_ones() > 0;
+        for (t, slot) in out.iter_mut().enumerate().take(tc) {
+            let f = self.geom.tri_to_face.get(t).copied().unwrap_or(t as u32) as usize;
+            if has_face_sel && self.attrs.face_select.get(f) {
+                *slot = 1;
+            } else if !has_face_sel && has_vert_sel {
+                let tb = t * 3;
+                let a = self.geom.tri_indices[tb] as usize;
+                let b = self.geom.tri_indices[tb + 1] as usize;
+                let c = self.geom.tri_indices[tb + 2] as usize;
+                if self.attrs.vert_select.get(a) && self.attrs.vert_select.get(b) && self.attrs.vert_select.get(c) {
+                    *slot = 1;
+                }
+            }
+        }
         out
     }
 

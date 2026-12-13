@@ -27,6 +27,8 @@ pub struct RayBvh {
     pub packets: Vec<TriPacket8>,
     pub root: u32,
     face_map: FaceMapMode,
+    pub built_geom_gen: u64,
+    pub built_topo_gen: u64,
     pub valid: bool,
 }
 
@@ -37,6 +39,10 @@ impl RayBvh {
 
     pub fn invalidate(&mut self) {
         self.valid = false;
+    }
+
+    pub fn is_valid_for(&self, geom_gen: u64, topo_gen: u64) -> bool {
+        self.is_valid() && self.built_geom_gen == geom_gen && self.built_topo_gen == topo_gen
     }
 
     pub fn is_valid(&self) -> bool {
