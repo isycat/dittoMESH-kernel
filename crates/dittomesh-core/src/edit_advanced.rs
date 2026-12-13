@@ -422,7 +422,11 @@ pub fn dissolve_selected_edges(
         clusters.entry(r).or_default().push(f);
     }
 
+    let old_face_smooth: Option<Vec<u32>> = attrs
+        .get_u32(crate::attr::AttrDomain::Face, "face_smooth")
+        .map(|s| s.to_vec());
     let mut new_polys: Vec<Vec<u32>> = Vec::new();
+    let mut new_poly_smooth: Vec<u32> = Vec::new();
     let mut ring = Vec::with_capacity(8);
     let mut delete_list: Vec<u32> = Vec::new();
     for faces in clusters.values() {
@@ -443,8 +447,18 @@ pub fn dissolve_selected_edges(
         }
         let stitched = crate::edit_b5::stitch_boundary_loops(&dir_edges);
         if !stitched.is_empty() {
+            let cluster_smooth = old_face_smooth
+                .as_ref()
+                .map(|fs| {
+                    let smooth_cnt = faces.iter().filter(|&&f| fs.get(f as usize).copied().unwrap_or(1) != 0).count();
+                    if smooth_cnt * 2 >= faces.len() { 1u32 } else { 0u32 }
+                })
+                .unwrap_or(1u32);
             delete_list.extend(faces.iter().copied());
-            new_polys.extend(stitched);
+            for poly in stitched {
+                new_polys.push(poly);
+                new_poly_smooth.push(cluster_smooth);
+            }
         }
     }
     let deleted_set: HashSet<u32> = delete_list.into_iter().collect();
@@ -452,6 +466,7 @@ pub fn dissolve_selected_edges(
         .map(|i| [geom.px[i], geom.py[i], geom.pz[i]])
         .collect();
     let mut keep_polys: Vec<Vec<u32>> = Vec::with_capacity(topo.live_face_count());
+    let mut keep_smooth: Vec<u32> = Vec::with_capacity(topo.live_face_count());
     for f in topo.face_alive.iter_ones() {
         if deleted_set.contains(&f) {
             continue;
@@ -459,10 +474,23 @@ pub fn dissolve_selected_edges(
         topo.face_vertices(f, &mut ring);
         if ring.len() >= 3 {
             keep_polys.push(ring.clone());
+            if let Some(ref fs) = old_face_smooth {
+                keep_smooth.push(fs.get(f as usize).copied().unwrap_or(1));
+            }
         }
     }
     keep_polys.extend(new_polys);
+    if old_face_smooth.is_some() {
+        keep_smooth.extend(new_poly_smooth);
+    }
     let res = crate::edit_b5::compact_and_rebuild(geom, topo, attrs, pbvh, dirty, positions, keep_polys);
+    if old_face_smooth.is_some() {
+        keep_smooth.resize(topo.total_face_slots(), 1);
+        attrs.columns.insert(
+            (crate::attr::AttrDomain::Face, "face_smooth".to_string()),
+            crate::attr::AttrColumn::U32(keep_smooth),
+        );
+    }
     attrs.vert_select.clear_all();
     attrs.edge_select.clear_all();
     attrs.face_select.clear_all();

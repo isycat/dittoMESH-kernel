@@ -253,12 +253,17 @@ impl AttributeStore {
         self.face_hide.resize(face_count, false);
         self.uv_pinned.resize(corner_count, false);
 
-        for (&(domain, _), col) in &mut self.columns {
+        for ((domain, name), col) in &mut self.columns {
             match domain {
                 AttrDomain::Vertex => col.resize(vert_count),
                 AttrDomain::Edge => col.resize(edge_count),
                 AttrDomain::Face => col.resize(face_count),
-                AttrDomain::Corner => col.resize(corner_count),
+                AttrDomain::Corner => {
+                    // Triangle-corner UV0 (`len == tri_count * 3`) must never be truncated to half-edge count on quad meshes.
+                    if !(name == semantic::UV0 && col.len() > corner_count) {
+                        col.resize(corner_count);
+                    }
+                }
                 AttrDomain::Mesh => {}
             }
         }

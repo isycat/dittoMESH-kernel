@@ -783,6 +783,29 @@ fn dyntopo_refine_in_sphere_ex(
     let max_edge_sq = (detail_size * 1.4) * (detail_size * 1.4);
     let min_edge_sq = (detail_size * collapse_scale) * (detail_size * collapse_scale);
 
+    // Snapshot multi-triangle (quad / n-gon) faces so untouched quads survive local Dyntopo refinement.
+    let init_tc = geom.tri_count();
+    let mut orig_poly_face: HashMap<[u32; 3], u32> = HashMap::new();
+    let mut orig_face_tri_count: HashMap<u32, u32> = HashMap::new();
+    if geom.tri_to_face.len() == init_tc {
+        let mut counts: HashMap<u32, u32> = HashMap::new();
+        for &fid in &geom.tri_to_face {
+            *counts.entry(fid).or_insert(0) += 1;
+        }
+        if counts.values().any(|&c| c > 1) {
+            for t in 0..init_tc {
+                let fid = geom.tri_to_face[t];
+                if counts.get(&fid).copied().unwrap_or(0) > 1 {
+                    let mut key = [geom.tri_indices[t * 3], geom.tri_indices[t * 3 + 1], geom.tri_indices[t * 3 + 2]];
+                    key.sort_unstable();
+                    orig_poly_face.insert(key, fid);
+                }
+            }
+            orig_face_tri_count = counts;
+        }
+    }
+    let mut compacted_new_to_old: Option<Vec<u32>> = None;
+
     let edge_key = |a: u32, b: u32| if a < b { (a, b) } else { (b, a) };
     let vpos = |g: &GeometryStore, v: u32| [g.px[v as usize], g.py[v as usize], g.pz[v as usize]];
     let dist_sq = |g: &GeometryStore, a: u32, b: u32| {
@@ -1330,17 +1353,61 @@ fn dyntopo_refine_in_sphere_ex(
                 *vi = remap[*vi as usize];
             }
             attrs.permute_vertices(&new_to_old);
+            compacted_new_to_old = Some(new_to_old);
         }
         geom.tri_indices = filtered;
     }
 
     if ops_done > 0 {
-        geom.tri_to_face = (0..geom.tri_count() as u32).collect();
+        let final_tc = geom.tri_count();
+        if orig_poly_face.is_empty() {
+            geom.tri_to_face = (0..final_tc as u32).collect();
+        } else {
+            let map_back = |v: u32| -> u32 {
+                compacted_new_to_old.as_ref().and_then(|m| m.get(v as usize).copied()).unwrap_or(v)
+            };
+            let mut matched_fid: Vec<Option<u32>> = vec![None; final_tc];
+            let mut surviving_counts: HashMap<u32, u32> = HashMap::new();
+            for t in 0..final_tc {
+                let mut key = [
+                    map_back(geom.tri_indices[t * 3]),
+                    map_back(geom.tri_indices[t * 3 + 1]),
+                    map_back(geom.tri_indices[t * 3 + 2]),
+                ];
+                key.sort_unstable();
+                if let Some(&fid) = orig_poly_face.get(&key) {
+                    matched_fid[t] = Some(fid);
+                    *surviving_counts.entry(fid).or_insert(0) += 1;
+                }
+            }
+            let mut fid_remap: HashMap<u32, u32> = HashMap::new();
+            let mut next_fid = 0u32;
+            let mut rebuilt = Vec::with_capacity(final_tc);
+            for slot in matched_fid {
+                let assigned = match slot {
+                    Some(old_fid) if surviving_counts.get(&old_fid) == orig_face_tri_count.get(&old_fid) => {
+                        *fid_remap.entry(old_fid).or_insert_with(|| {
+                            let id = next_fid;
+                            next_fid += 1;
+                            id
+                        })
+                    }
+                    _ => {
+                        let id = next_fid;
+                        next_fid += 1;
+                        id
+                    }
+                };
+                rebuilt.push(assigned);
+            }
+            geom.tri_to_face = rebuilt;
+        }
         geom.invalidate_adjacency();
         geom.recompute_normals_full();
         geom.recompute_aabb();
-        *topo = None; // Sculpting dense mode; lazily rebuilt if entering Edit Mode.
-        attrs.resize_domains(geom.vertex_count(), 0, geom.tri_count(), geom.tri_indices.len());
+        *topo = None; // Sculpting dense mode; lazily rebuilt preserving untouched quads if entering Edit Mode.
+        let face_slots = geom.tri_to_face.iter().copied().max().map(|m| m as usize + 1).unwrap_or(final_tc);
+        attrs.resize_domains(geom.vertex_count(), 0, face_slots, geom.tri_indices.len());
         if let Some(cuv) = corner_uvs {
             if cuv.len() == geom.tri_indices.len() {
                 let mut vuv = vec![[0.0f32; 2]; geom.vertex_count()];

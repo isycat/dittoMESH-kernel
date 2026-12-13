@@ -683,12 +683,12 @@ fn compute_auto_smooth_corner_normals(
             face_accum_n[f][2] += cz;
         }
     }
-    // Triangles sharing a single n-gon face (`face_tri_counts[f] > 2`) use the face's unified Newell normal
-    // so dissolved n-gons shade cleanly as one planar face instead of creased internal chords.
+    // Triangles sharing a single quad or n-gon face (`face_tri_counts[f] > 1`) use the face's unified Newell normal
+    // so quads and dissolved n-gons shade cleanly as one planar face instead of creased internal diagonals.
     for t in 0..tc {
         if let Some(&fid) = tri_to_face.get(t) {
             let f = fid as usize;
-            if f < face_tri_counts.len() && face_tri_counts[f] > 2 {
+            if f < face_tri_counts.len() && face_tri_counts[f] > 1 {
                 let fn_acc = face_accum_n[f];
                 let flen = (fn_acc[0] * fn_acc[0] + fn_acc[1] * fn_acc[1] + fn_acc[2] * fn_acc[2]).sqrt();
                 if flen > 1e-12 {
@@ -858,7 +858,6 @@ impl UvOverlayCache {
         if use_tri_corner {
             let tri_uvs = mesh.extract_triangle_uvs();
             let topo_ref = mesh.topo.as_ref();
-            let uv_sel = mesh.attrs.get_u32(crate::attr::AttrDomain::Mesh, "uv_tri_select");
             // Detect internal triangulation diagonals of quads/n-gons so the 2D UV view stays quad-first!
             let has_poly_faces = topo_ref.is_none()
                 && mesh.geom.tri_to_face.len() == tc
@@ -884,7 +883,7 @@ impl UvOverlayCache {
             for t in 0..tc {
                 let tb = t * 3;
                 let f = mesh.geom.tri_to_face.get(t).copied().unwrap_or(t as u32);
-                let tri_selected = uv_sel.and_then(|s| s.get(t).copied()).unwrap_or(0) != 0;
+                let face_selected = mesh.attrs.face_select.get(f as usize);
                 let verts = [
                     mesh.geom.tri_indices[tb],
                     mesh.geom.tri_indices[tb + 1],
@@ -911,7 +910,8 @@ impl UvOverlayCache {
                         None
                     };
                     self.uv_edge_pairs.extend_from_slice(&[uvs[k][0], uvs[k][1], uvs[nk][0], uvs[nk][1]]);
-                    let mut fl = if tri_selected { EDGE_FLAG_SELECTED } else { 0u8 };
+                    let verts_selected = mesh.attrs.vert_select.get(va as usize) && mesh.attrs.vert_select.get(vb as usize);
+                    let mut fl = if face_selected || verts_selected { EDGE_FLAG_SELECTED } else { 0u8 };
                     if let (Some(hm), Some(e)) = (topo_ref, topo_edge) {
                         let ei = e as usize;
                         if mesh.attrs.edge_select.get(ei) { fl |= EDGE_FLAG_SELECTED; }
@@ -944,8 +944,16 @@ impl UvOverlayCache {
                         .or_else(|| vert_uvs.and_then(|v| v.get(hm.he_origin[next as usize] as usize).copied()))
                         .unwrap_or([0.0, 0.0]);
                     self.uv_edge_pairs.extend_from_slice(&[uv0[0], uv0[1], uv1[0], uv1[1]]);
+                    let va = hm.he_origin[he as usize] as usize;
+                    let vb = hm.he_origin[next as usize] as usize;
                     let e = hm.he_edge[he as usize];
-                    let mut fl = 0u8;
+                    let mut fl = if mesh.attrs.face_select.get(f as usize)
+                        || (mesh.attrs.vert_select.get(va) && mesh.attrs.vert_select.get(vb))
+                    {
+                        EDGE_FLAG_SELECTED
+                    } else {
+                        0u8
+                    };
                     if e != crate::topology::NONE {
                         let ei = e as usize;
                         if mesh.attrs.edge_select.get(ei) { fl |= EDGE_FLAG_SELECTED; }
@@ -1482,15 +1490,48 @@ fn select_screen_shape(
                 };
                 if !inside_shape { continue; }
                 if let Some(ref inv) = inv_mvp {
-                    let eye = project_point(inv, [c_ndc[0], c_ndc[1], -1.0]);
-                    let d = [p[0] - eye[0], p[1] - eye[1], p[2] - eye[2]];
-                    let dist = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
-                    if dist > 1e-4 {
-                        if let Some(hit) = rbvh.raycast(geom, eye, [d[0] / dist, d[1] / dist, d[2] / dist], dist - 1e-3) {
-                            if hit.face_index != f {
-                                continue;
+                    let is_visible_pt = |pt: [f32; 3], ndc_xy: [f32; 2], vert_id: Option<u32>| -> bool {
+                        let eye = project_point(inv, [ndc_xy[0], ndc_xy[1], -1.0]);
+                        let d = [pt[0] - eye[0], pt[1] - eye[1], pt[2] - eye[2]];
+                        let dist = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+                        if dist <= 1e-4 {
+                            return true;
+                        }
+                        let Some(hit) = rbvh.raycast(geom, eye, [d[0] / dist, d[1] / dist, d[2] / dist], dist - 1e-3) else {
+                            return true;
+                        };
+                        if hit.face_index == f {
+                            return true;
+                        }
+                        let ti = hit.tri_index as usize;
+                        let tb = ti * 3;
+                        if tb + 2 < geom.tri_indices.len() {
+                            let h0 = geom.tri_indices[tb];
+                            let h1 = geom.tri_indices[tb + 1];
+                            let h2 = geom.tri_indices[tb + 2];
+                            if let Some(vid) = vert_id {
+                                if h0 == vid || h1 == vid || h2 == vid {
+                                    return true;
+                                }
+                            } else if ring.contains(&h0) || ring.contains(&h1) || ring.contains(&h2) {
+                                return true;
                             }
                         }
+                        false
+                    };
+                    let mut visible = is_visible_pt(p, [c_ndc[0], c_ndc[1]], None);
+                    if !visible && all_valid {
+                        for (ci, &v) in ring.iter().enumerate() {
+                            let vi = v as usize;
+                            let vp = [geom.px[vi], geom.py[vi], geom.pz[vi]];
+                            if is_visible_pt(vp, proj_ring[ci], Some(v)) {
+                                visible = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !visible {
+                        continue;
                     }
                 }
                 hits[f as usize] = 1;
