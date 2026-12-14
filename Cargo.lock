@@ -26,3 +26,10 @@ version = "0.1.0"
 dependencies = [
  "dittomesh-core",
 ]
+
+[[package]]
+name = "dittomesh-wasm"
+version = "0.1.0"
+dependencies = [
+ "dittomesh-ffi",
+]
