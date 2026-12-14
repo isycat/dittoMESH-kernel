@@ -1490,8 +1490,9 @@ pub unsafe extern "C" fn dm_cad_ingest_tessellation(
     let tris = unsafe { slice::from_raw_parts(tri_indices, tri_count as usize * 3) };
     let cad_faces = unsafe { slice::from_raw_parts(tri_cad_face_ids, tri_count as usize) };
 
-    let mut mesh = Mesh::from_triangles("CadBody", pos, tris);
+    let mut mesh = Mesh::from_parts("CadBody", dittomesh_core::geometry::GeometryStore::default(), None);
     mesh.ingest_cad_tessellation(body_id, pos, norms, tris, cad_faces);
+    mesh.ray_bvh.invalidate();
     unsafe { (*scene).inner.add_mesh(mesh) }
 }
 
@@ -2813,6 +2814,15 @@ pub unsafe extern "C" fn dm_mat_stack_destroy(stack: *mut DmMaterialStack) {
     if !stack.is_null() {
         drop(unsafe { Box::from_raw(stack) });
     }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mat_stack_bake_vertex_colors(
+    stack: *mut DmMaterialStack, scene: *const DmScene, mesh_id: u64, layer_id: u32,
+) -> i32 {
+    if stack.is_null() || scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return 0; };
+    if unsafe { (*stack).inner.bake_vertex_colors_to_layer(mesh, layer_id) } { 1 } else { 0 }
 }
 
 #[unsafe(no_mangle)]

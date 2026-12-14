@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/dittomesh-core",
     "crates/dittomesh-ffi",
+    "crates/dittomesh-wasm",
     "crates/dittomesh-bench",
     "crates/dittomesh-demo",
 ]

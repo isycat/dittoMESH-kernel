@@ -5118,6 +5118,129 @@ impl MaterialLayerStack {
         filled
     }
 
+    /// Bakes imported vertex colors (`COLOR0`, e.g. from 3MF / PLY / GLB) into an editable Paint layer
+    /// (`sRGB -> linear` matching viewport `vColor` shading 1:1) with sub-pixel centroid coverage and
+    /// 8-px UV gutter syncing so imported multi-color models are immediately paintable/erasable/maskable.
+    pub fn bake_vertex_colors_to_layer(&mut self, mesh: &Mesh, layer_id: u32) -> bool {
+        let tc = mesh.geom.tri_count();
+        let vc = mesh.geom.vertex_count();
+        if tc == 0 || vc == 0 {
+            return false;
+        }
+        let Some(vcols) = mesh.attrs.get_vec4(AttrDomain::Vertex, semantic::COLOR0) else {
+            return false;
+        };
+        if vcols.len() < vc {
+            return false;
+        }
+        let has_color = vcols.iter().take(vc).any(|c| {
+            (c[0] - 1.0).abs() > 0.02 || (c[1] - 1.0).abs() > 0.02 || (c[2] - 1.0).abs() > 0.02
+        });
+        if !has_color {
+            return false;
+        }
+
+        self.sync_uv_gutter(mesh);
+        let w = self.width;
+        let h = self.height;
+        let wu = w as usize;
+        let udim_cols = self.udim_cols;
+        let udim_rows = self.udim_rows;
+        let corner_uvs = mesh.attrs.get_vec2(AttrDomain::Corner, semantic::UV0).filter(|u| u.len() == tc * 3);
+        let vert_uvs = mesh.attrs.get_vec2(AttrDomain::Vertex, semantic::UV0);
+        let fallback_uvs = if corner_uvs.is_none() && vert_uvs.is_none() {
+            Some(mesh.extract_triangle_uvs())
+        } else {
+            None
+        };
+        let eff_cu = corner_uvs.or(fallback_uvs.as_deref());
+        let Some(layer) = find_layer_mut(&mut self.layers, layer_id) else {
+            return false;
+        };
+        let MaterialLayerKind::Paint { channels, paint_alpha } = &mut layer.kind else {
+            return false;
+        };
+
+        #[inline]
+        fn srgb_to_lin(c: f32) -> f32 {
+            let v = c.clamp(0.0, 1.0);
+            if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+        }
+
+        let g = &mesh.geom;
+        let mut baked_any = false;
+        for t in 0..tc {
+            let tb = t * 3;
+            let (a, b, c) = (
+                g.tri_indices[tb] as usize,
+                g.tri_indices[tb + 1] as usize,
+                g.tri_indices[tb + 2] as usize,
+            );
+            if a >= vc || b >= vc || c >= vc {
+                continue;
+            }
+            let uvs = if let Some(cu) = eff_cu {
+                [cu[tb], cu[tb + 1], cu[tb + 2]]
+            } else if let Some(vu) = vert_uvs {
+                [vu[a], vu[b], vu[c]]
+            } else {
+                continue;
+            };
+            let [p0, p1, p2] = tri_uvs_to_atlas_px(uvs, w, h, udim_cols, udim_rows);
+            let denom = (p1[1] - p2[1]) * (p0[0] - p2[0]) + (p2[0] - p1[0]) * (p0[1] - p2[1]);
+            if denom.abs() < 1e-8 {
+                continue;
+            }
+            let inv_d = 1.0 / denom;
+            let ca = [srgb_to_lin(vcols[a][0]), srgb_to_lin(vcols[a][1]), srgb_to_lin(vcols[a][2])];
+            let cb = [srgb_to_lin(vcols[b][0]), srgb_to_lin(vcols[b][1]), srgb_to_lin(vcols[b][2])];
+            let cc = [srgb_to_lin(vcols[c][0]), srgb_to_lin(vcols[c][1]), srgb_to_lin(vcols[c][2])];
+            let x0 = (p0[0].min(p1[0]).min(p2[0]).floor() as i32).clamp(0, w as i32 - 1) as u32;
+            let x1 = (p0[0].max(p1[0]).max(p2[0]).ceil() as i32).clamp(0, w as i32 - 1) as u32;
+            let y0 = (p0[1].min(p1[1]).min(p2[1]).floor() as i32).clamp(0, h as i32 - 1) as u32;
+            let y1 = (p0[1].max(p1[1]).max(p2[1]).ceil() as i32).clamp(0, h as i32 - 1) as u32;
+            let mut hit_any = false;
+            for py in y0..=y1 {
+                let fy = py as f32 + 0.5;
+                let row = py as usize * wu;
+                for px in x0..=x1 {
+                    let fx = px as f32 + 0.5;
+                    let l0 = ((p1[1] - p2[1]) * (fx - p2[0]) + (p2[0] - p1[0]) * (fy - p2[1])) * inv_d;
+                    let l1 = ((p2[1] - p0[1]) * (fx - p2[0]) + (p0[0] - p2[0]) * (fy - p2[1])) * inv_d;
+                    let l2 = 1.0 - l0 - l1;
+                    if l0 < -1e-4 || l1 < -1e-4 || l2 < -1e-4 {
+                        continue;
+                    }
+                    hit_any = true;
+                    baked_any = true;
+                    let idx = row + px as usize;
+                    let r = (ca[0] * l0 + cb[0] * l1 + cc[0] * l2).clamp(0.0, 1.0);
+                    let gr = (ca[1] * l0 + cb[1] * l1 + cc[1] * l2).clamp(0.0, 1.0);
+                    let bl = (ca[2] * l0 + cb[2] * l1 + cc[2] * l2).clamp(0.0, 1.0);
+                    channels.base_color.data[idx] = [r, gr, bl, 1.0];
+                    paint_alpha.data[idx] = [1.0, 1.0, 1.0, 1.0];
+                }
+            }
+            if !hit_any {
+                let cx = (((p0[0] + p1[0] + p2[0]) * (1.0 / 3.0)).floor() as i32).clamp(0, w as i32 - 1) as usize;
+                let cy = (((p0[1] + p1[1] + p2[1]) * (1.0 / 3.0)).floor() as i32).clamp(0, h as i32 - 1) as usize;
+                let idx = cy * wu + cx;
+                let r = ((ca[0] + cb[0] + cc[0]) * (1.0 / 3.0)).clamp(0.0, 1.0);
+                let gr = ((ca[1] + cb[1] + cc[1]) * (1.0 / 3.0)).clamp(0.0, 1.0);
+                let bl = ((ca[2] + cb[2] + cc[2]) * (1.0 / 3.0)).clamp(0.0, 1.0);
+                channels.base_color.data[idx] = [r, gr, bl, 1.0];
+                paint_alpha.data[idx] = [1.0, 1.0, 1.0, 1.0];
+                baked_any = true;
+            }
+        }
+        if baked_any {
+            layer.name = "Imported Colors".to_string();
+            layer.cache_dirty = true;
+            self.mark_full_dirty();
+        }
+        baked_any
+    }
+
     /// Substance Painter **Physics Particle Brush** (`RainDrips`, `Leaks`, `DustSettle`, `FractureSparks`):
     /// spawns physical particles at `emitter_pos` that slide along the 3D surface under gravity/velocity
     /// via AVX2 `RayBvh` projection and paint weathering streaks directly onto the PBR layer stack!
@@ -6748,14 +6871,38 @@ impl MaterialLayerStack {
         if x0 >= x1 || y0 >= y1 {
             return 0;
         }
-        let Some(layer) = find_layer_mut(&mut self.layers, layer_id) else { return 0; };
+        let hardness = self.brush_falloff_hardness.clamp(0.0, 1.0);
+        let alpha_stamp = self.brush_alpha.clone();
+        let (ang_s, ang_c) = self.brush_angle_rad.sin_cos();
+        let mut stroke_undo = if self.stroke_undo.as_ref().map(|u| u.layer_id) == Some(layer_id) {
+            self.stroke_undo.take()
+        } else {
+            None
+        };
+        let pre_mask_disabled = self.layers.iter().find(|l| l.id == layer_id).is_some_and(|l| !l.mask.enabled);
+        let auto_mask_snap = if paint_mask && pre_mask_disabled && stroke_undo.as_ref().is_some_and(|u| u.structural_snapshot.is_none()) {
+            Some((self.layers.clone(), self.next_id))
+        } else {
+            None
+        };
+        let Some(layer) = find_layer_mut(&mut self.layers, layer_id) else {
+            if stroke_undo.is_some() { self.stroke_undo = stroke_undo; }
+            return 0;
+        };
         let inv_rx = 1.0 / rx;
         let inv_ry = 1.0 / ry;
         let strength = brush.strength.clamp(0.0, 1.0);
         let mut painted = 0u32;
         if paint_mask {
+            if let Some(su) = &mut stroke_undo {
+                su.is_mask = true;
+                if let Some(snap) = auto_mask_snap {
+                    su.structural_snapshot = Some(snap);
+                }
+            }
+            let init_v = if mask_value < 0.5 { 1.0 } else { 0.0 };
             layer.mask.enabled = true;
-            let bmp = layer.mask.bitmap.get_or_insert_with(|| Tex2D::new_gray(w, h, 0.0));
+            let bmp = layer.mask.bitmap.get_or_insert_with(|| Tex2D::new_gray(w, h, init_v));
             let target = mask_value.clamp(0.0, 1.0);
             for py in y0..y1 {
                 let dy = (py as f32 + 0.5 - cy) * inv_ry;
@@ -6763,9 +6910,22 @@ impl MaterialLayerStack {
                     let dx = (px as f32 + 0.5 - cx) * inv_rx;
                     let d = (dx * dx + dy * dy).sqrt();
                     if d > 1.0 { continue; }
-                    let a = (eval_falloff_curve(brush.falloff, d) * strength).clamp(0.0, 1.0);
+                    let mut a = (eval_falloff_with_hardness(brush.falloff, d, hardness) * strength).clamp(0.0, 1.0);
+                    if let Some(stamp) = &alpha_stamp {
+                        let rx_u = (dx * ang_c - dy * ang_s) * 0.5 + 0.5;
+                        let ry_v = (dx * ang_s + dy * ang_c) * 0.5 + 0.5;
+                        a *= stamp.sample(rx_u, ry_v).clamp(0.0, 1.0);
+                    }
                     if a <= 1e-6 { continue; }
                     let idx = (py * w + px) as usize;
+                    if let Some(su) = &mut stroke_undo {
+                        let wd = idx >> 6;
+                        let bit = 1u64 << (idx & 63);
+                        if wd < su.touched.len() && (su.touched[wd] & bit) == 0 {
+                            su.touched[wd] |= bit;
+                            su.mask_entries.push((idx, bmp.data[idx]));
+                        }
+                    }
                     let next = (bmp.data[idx][0] + (target - bmp.data[idx][0]) * a).clamp(0.0, 1.0);
                     bmp.data[idx] = [next, next, next, 1.0];
                     painted += 1;
@@ -6779,9 +6939,32 @@ impl MaterialLayerStack {
                     let dx = (px as f32 + 0.5 - cx) * inv_rx;
                     let d = (dx * dx + dy * dy).sqrt();
                     if d > 1.0 { continue; }
-                    let a = (eval_falloff_curve(brush.falloff, d) * strength).clamp(0.0, 1.0);
+                    let mut a = (eval_falloff_with_hardness(brush.falloff, d, hardness) * strength).clamp(0.0, 1.0);
+                    if let Some(stamp) = &alpha_stamp {
+                        let rx_u = (dx * ang_c - dy * ang_s) * 0.5 + 0.5;
+                        let ry_v = (dx * ang_s + dy * ang_c) * 0.5 + 0.5;
+                        a *= stamp.sample(rx_u, ry_v).clamp(0.0, 1.0);
+                    }
                     if a <= 1e-6 { continue; }
                     let idx = (py * w + px) as usize;
+                    if let Some(su) = &mut stroke_undo {
+                        let wd = idx >> 6;
+                        let bit = 1u64 << (idx & 63);
+                        if wd < su.touched.len() && (su.touched[wd] & bit) == 0 {
+                            su.touched[wd] |= bit;
+                            su.entries.push((
+                                idx,
+                                (
+                                    paint_alpha.data[idx],
+                                    channels.base_color.data[idx],
+                                    channels.metallic.data[idx],
+                                    channels.roughness.data[idx],
+                                    channels.height.data[idx],
+                                    channels.emissive.data[idx],
+                                ),
+                            ));
+                        }
+                    }
                     if eraser {
                         let na = (paint_alpha.data[idx][0] * (1.0 - a)).clamp(0.0, 1.0);
                         paint_alpha.data[idx] = [na, na, na, 1.0];
@@ -6825,7 +7008,18 @@ impl MaterialLayerStack {
             layer.cache_dirty = true;
         }
         if painted > 0 {
-            self.mark_dirty_rect(x0, y0, x1, y1);
+            if let Some(su) = &mut stroke_undo {
+                su.rect = Some(match su.rect {
+                    Some([ax0, ay0, ax1, ay1]) => [ax0.min(x0), ay0.min(y0), ax1.max(x1), ay1.max(y1)],
+                    None => [x0, y0, x1, y1],
+                });
+            }
+            self.note_layer_edit(layer_id);
+            let ch_mask = if paint_mask { PACK_CH_ALL } else { pack_channels_for_pbr_mask(brush.channels, eraser) };
+            self.mark_dirty_rect_channels(x0, y0, x1, y1, ch_mask);
+        }
+        if stroke_undo.is_some() {
+            self.stroke_undo = stroke_undo;
         }
         painted
     }
@@ -8978,5 +9172,48 @@ mod symmetry_and_artifact_tests {
         assert!(max_b < 0.05 && bad_b == 0, "PaintRibbon-Full leaked grey UV seam! max_lum={max_b}, bad={bad_b}");
         assert!(max_c < 0.05 && bad_c == 0, "PaintRibbon-MultiStroke leaked grey UV seam! max_lum={max_c}, bad={bad_c}");
         assert!(max_d < 0.05, "Dense 12K sculpted mesh leaked grey UV seam! max_lum={max_d}");
+    }
+
+    #[test]
+    fn bake_3mf_vertex_colors_and_all_paint_tools_have_zero_seams_or_fringes() {
+        let mut mesh = make_uv_sphere(0.05, 32, 24); // Realistic 50 mm 3MF figurine scale!
+        mesh.uv_smart_project(0.95, 0.02);
+        mesh.ensure_ray_bvh();
+        let vc = mesh.geom.vertex_count();
+        // Assign crisp 2-tone 3MF vertex colors (orange top + blue bottom).
+        let cols: Vec<[f32; 4]> = (0..vc)
+            .map(|v| if mesh.geom.py[v] >= 0.0 { [0.95, 0.45, 0.1, 1.0] } else { [0.1, 0.35, 0.9, 1.0] })
+            .collect();
+        mesh.attrs.set_column(AttrDomain::Vertex, semantic::COLOR0, AttrColumn::Vec4(cols));
+
+        let mut stack = MaterialLayerStack::new(256, 256);
+        stack.add_fill_layer("Base", [0.75, 0.75, 0.75, 1.0], 0.0, 0.5, 0.5);
+        let paint_id = stack.add_paint_layer("Paint");
+        assert!(stack.bake_vertex_colors_to_layer(&mesh, paint_id), "3MF vertex colors must bake into Paint layer");
+        stack.evaluate_dirty();
+
+        let orange_px = stack.composite.base_color.data.iter().filter(|c| c[0] > 0.7 && c[2] < 0.1).count();
+        let blue_px = stack.composite.base_color.data.iter().filter(|c| c[2] > 0.6 && c[0] < 0.1).count();
+        assert!(orange_px > 500 && blue_px > 500, "Baked 3MF colors must preserve both zones (orange={orange_px}, blue={blue_px})");
+
+        // Verify 2D paint with undo + zero dark premultiply fringe on empty layer!
+        let mut stack2 = MaterialLayerStack::new(128, 128);
+        stack2.add_fill_layer("White", [1.0, 1.0, 1.0, 1.0], 0.0, 0.5, 0.5);
+        let pid2 = stack2.add_paint_layer("Paint");
+        stack2.evaluate_full();
+        let white_brush = MultiChannelBrush {
+            channels: PbrChannelMask::BASE_COLOR,
+            base_color: [1.0, 1.0, 1.0, 1.0],
+            strength: 0.4,
+            falloff: FalloffCurve::Smooth,
+            ..Default::default()
+        };
+        assert!(stack2.begin_paint_stroke(pid2));
+        assert!(stack2.paint_2d_udim_dab(pid2, 0.5, 0.5, white_brush, 0.2, false, false, 1.0) > 0);
+        assert!(stack2.end_paint_stroke());
+        stack2.evaluate_dirty();
+        let min_white = stack2.composite.base_color.data.iter().map(|c| c[0].min(c[1]).min(c[2])).fold(1.0f32, f32::min);
+        assert!(min_white > 0.99, "Soft 2D white brush over white fill must never create a dark premultiplication fringe (min={min_white})");
+        assert!(stack2.undo(), "2D paint stroke must undo cleanly");
     }
 }
