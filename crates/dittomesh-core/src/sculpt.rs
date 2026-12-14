@@ -665,7 +665,11 @@ impl SculptStroke {
         if total_modified > 0 {
             pbvh.refit_hierarchy();
             DirtyTracker::coalesce_ranges(&mut dirty_ranges);
-            geom.recompute_normals_for_ranges(&dirty_ranges, &dirty_tris);
+            let boundary_ranges = geom.recompute_normals_for_ranges(&dirty_ranges, &dirty_tris);
+            let nrm_flags = DirtyFlags::NORMALS.union(DirtyFlags::RENDER_PACKED);
+            for br in boundary_ranges {
+                dirty.mark_vertex_range(br.start, br.count, nrm_flags);
+            }
         }
 
         self.last_center = center;
@@ -1494,5 +1498,37 @@ mod sculpt_symmetry_tests {
             }
         }
         assert!(hit_sectors.iter().all(|&h| h), "6-fold radial sculpt must hit all 6 sectors: {hit_sectors:?}");
+    }
+
+    #[test]
+    fn sculpt_dab_normals_match_full_recompute_across_pbvh_boundaries() {
+        let mut mesh = crate::primitives::make_icosphere(1.0, 4); // 5,120 tris -> multiple PBVH leaves
+        mesh.geom.recompute_normals_full();
+        mesh.ensure_pbvh(true);
+        assert!(mesh.pbvh.leaves.len() >= 4, "Expected multiple PBVH leaves to test cross-leaf normal boundaries");
+        let params = BrushParams {
+            kind: BrushKind::Draw,
+            radius: 0.35,
+            strength: 0.9,
+            ..Default::default()
+        };
+        mesh.sculpt_dab([0.0, 0.0, 1.0], [0.0, 0.0, 1.0], params);
+        let inc_nx = mesh.geom.nx.clone();
+        let inc_ny = mesh.geom.ny.clone();
+        let inc_nz = mesh.geom.nz.clone();
+
+        mesh.geom.recompute_normals_full();
+        let mut max_err = 0.0f32;
+        for v in 0..mesh.geom.vertex_count() {
+            let err = (inc_nx[v] - mesh.geom.nx[v])
+                .abs()
+                .max((inc_ny[v] - mesh.geom.ny[v]).abs())
+                .max((inc_nz[v] - mesh.geom.nz[v]).abs());
+            max_err = max_err.max(err);
+        }
+        assert!(
+            max_err < 1e-5,
+            "Localized sculpt normals must match full recompute bit-identically across PBVH leaf boundaries! max_err={max_err}"
+        );
     }
 }

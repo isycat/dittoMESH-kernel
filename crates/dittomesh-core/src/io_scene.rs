@@ -10,16 +10,19 @@
 use std::collections::BTreeMap;
 
 use crate::attr::{AttrColumn, AttrDomain, semantic};
+use crate::image_io;
+use crate::material_graph::{PbrTextureSet, Tex2D};
 use crate::rigging::{BoneKeyframe, KeyframeInterp, RigAction, Skeleton};
 use crate::scene::Mesh;
 
-/// Full imported/exported 3D scene bundle (Mesh + optional Skeleton + Animation Clips + Material Names).
+/// Full imported/exported 3D scene bundle (Mesh + optional Skeleton + Animation Clips + Material Names + PBR Textures).
 #[derive(Debug, Clone)]
 pub struct SceneAsset {
     pub mesh: Mesh,
     pub skeleton: Option<Skeleton>,
     pub actions: Vec<RigAction>,
     pub material_names: Vec<String>,
+    pub pbr_textures: Option<PbrTextureSet>,
 }
 
 // ============================================================================
@@ -160,6 +163,18 @@ fn json_escape(s: &str) -> String {
 /// Exports a full **glTF 2.0 `.glb`** containing Mesh (`POSITION`, `NORMAL`, `TEXCOORD_0`, `COLOR_0`,
 /// `JOINTS_0`, `WEIGHTS_0`), optional **`Skeleton` hierarchy + Inverse Bind Matrices**, and **`RigAction` animations**!
 pub fn export_glb_scene(mesh: &Mesh, skeleton: Option<&Skeleton>, actions: &[RigAction]) -> Vec<u8> {
+    export_glb_scene_with_pbr(mesh, skeleton, actions, None, false)
+}
+
+/// Exports a full **glTF 2.0 `.glb`** with optional embedded PBR textures (`baseColor`, `metallicRoughness` + `occlusion`,
+/// `normal`, `emissive`). When `use_webp` is true, embeds RFC 9649 lossless WebP images using Khronos `EXT_texture_webp`!
+pub fn export_glb_scene_with_pbr(
+    mesh: &Mesh,
+    skeleton: Option<&Skeleton>,
+    actions: &[RigAction],
+    pbr: Option<&PbrTextureSet>,
+    use_webp: bool,
+) -> Vec<u8> {
     let g = &mesh.geom;
     let vc = g.vertex_count();
     let ic = g.tri_indices.len();
@@ -388,10 +403,74 @@ pub fn export_glb_scene(mesh: &Mesh, skeleton: Option<&Skeleton>, actions: &[Rig
         nodes.push(format!("{{\"name\":\"{}\",\"mesh\":0}}", json_escape(&mesh.name)));
     }
 
+    // 7. Optional embedded PBR textures (glTF 2.0 PNG or Khronos `EXT_texture_webp`!)
+    let mut extensions_json = String::new();
+    let mut materials_json = String::new();
+    let mut textures_json = String::new();
+    let mut images_json = String::new();
+    let mut prim_mat_suffix = String::new();
+
+    if let Some(set) = pbr {
+        let mime = if use_webp { "image/webp" } else { "image/png" };
+        let encode_img = |tex: &Tex2D, srgb: bool| -> Vec<u8> {
+            if use_webp {
+                image_io::encode_webp_lossless(tex, srgb)
+            } else {
+                image_io::encode_png(tex, false, srgb)
+            }
+        };
+        let mut img_entries: Vec<String> = Vec::new();
+        let mut tex_entries: Vec<String> = Vec::new();
+        let mut push_tex = |bin: &mut Vec<u8>, bvs: &mut Vec<String>, tex: &Tex2D, srgb: bool| -> usize {
+            let encoded = encode_img(tex, srgb);
+            let bv = push_bv(bin, bvs, &encoded, None);
+            let img_idx = img_entries.len();
+            img_entries.push(format!("{{\"bufferView\":{bv},\"mimeType\":\"{mime}\"}}"));
+            let tex_idx = tex_entries.len();
+            if use_webp {
+                tex_entries.push(format!("{{\"extensions\":{{\"EXT_texture_webp\":{{\"source\":{img_idx}}}}}}}"));
+            } else {
+                tex_entries.push(format!("{{\"source\":{img_idx}}}"));
+            }
+            tex_idx
+        };
+
+        let bc_tex = push_tex(&mut bin, &mut bvs, &set.base_color, true);
+        // glTF standard ORM packing: R = AO, G = Roughness, B = Metallic, A = 1
+        let mut orm = Tex2D::new(set.roughness.width, set.roughness.height, [1.0, 0.5, 0.0, 1.0]);
+        for i in 0..orm.data.len() {
+            let ao = set.ao.data.get(i).map_or(1.0, |p| p[0]);
+            let rg = set.roughness.data.get(i).map_or(0.5, |p| p[0]);
+            let mt = set.metallic.data.get(i).map_or(0.0, |p| p[0]);
+            orm.data[i] = [ao, rg, mt, 1.0];
+        }
+        let orm_tex = push_tex(&mut bin, &mut bvs, &orm, false);
+        let nrm_tex = push_tex(&mut bin, &mut bvs, &set.normal, false);
+        let has_emissive = set.emissive.data.iter().any(|p| p[0] > 1e-3 || p[1] > 1e-3 || p[2] > 1e-3);
+        let em_part = if has_emissive {
+            let em_tex = push_tex(&mut bin, &mut bvs, &set.emissive, true);
+            format!(",\"emissiveTexture\":{{\"index\":{em_tex}}},\"emissiveFactor\":[1,1,1]")
+        } else {
+            String::new()
+        };
+
+        let mat_name = mesh.material_names.first().map(|s| s.as_str()).unwrap_or("Material");
+        if use_webp {
+            extensions_json = ",\"extensionsUsed\":[\"EXT_texture_webp\"],\"extensionsRequired\":[\"EXT_texture_webp\"]".to_string();
+        }
+        images_json = format!(",\"images\":[{}]", img_entries.join(","));
+        textures_json = format!(",\"textures\":[{}]", tex_entries.join(","));
+        materials_json = format!(
+            ",\"materials\":[{{\"name\":\"{}\",\"pbrMetallicRoughness\":{{\"baseColorTexture\":{{\"index\":{bc_tex}}},\"metallicRoughnessTexture\":{{\"index\":{orm_tex}}},\"metallicFactor\":1,\"roughnessFactor\":1}},\"occlusionTexture\":{{\"index\":{orm_tex}}},\"normalTexture\":{{\"index\":{nrm_tex}}}{em_part}}}]",
+            json_escape(mat_name)
+        );
+        prim_mat_suffix = ",\"material\":0".to_string();
+    }
+
     while bin.len() % 4 != 0 { bin.push(0); }
     let roots_str: Vec<String> = scene_roots.iter().map(|r| r.to_string()).collect();
     let json = format!(
-        "{{\"asset\":{{\"version\":\"2.0\",\"generator\":\"dittomesh\"}},\"scene\":0,\"scenes\":[{{\"nodes\":[{}]}}],\"nodes\":[{}],\"meshes\":[{{\"name\":\"{}\",\"primitives\":[{{\"attributes\":{{{}}},\"indices\":{acc_idx}}}]}}]{skins_json}{anims_json},\"buffers\":[{{\"byteLength\":{}}}],\"bufferViews\":[{}],\"accessors\":[{}]}}",
+        "{{\"asset\":{{\"version\":\"2.0\",\"generator\":\"dittomesh\"}}{extensions_json},\"scene\":0,\"scenes\":[{{\"nodes\":[{}]}}],\"nodes\":[{}],\"meshes\":[{{\"name\":\"{}\",\"primitives\":[{{\"attributes\":{{{}}},\"indices\":{acc_idx}{prim_mat_suffix}}}]}}]{materials_json}{textures_json}{images_json}{skins_json}{anims_json},\"buffers\":[{{\"byteLength\":{}}}],\"bufferViews\":[{}],\"accessors\":[{}]}}",
         roots_str.join(","),
         nodes.join(","),
         json_escape(&mesh.name),
@@ -678,6 +757,38 @@ pub fn import_glb_scene(bytes: &[u8]) -> Result<SceneAsset, String> {
     }
 
     let mut material_names = Vec::new();
+    let mut pbr_textures: Option<PbrTextureSet> = None;
+    let gltf_textures = root.get("textures").and_then(Json::as_arr);
+    let gltf_images = root.get("images").and_then(Json::as_arr);
+
+    let decode_gltf_tex = |tex_idx: usize, decode_srgb: bool| -> Option<Tex2D> {
+        let tex_obj = gltf_textures?.get(tex_idx)?;
+        // Resolve Khronos `EXT_texture_webp` first, falling back to standard `source`.
+        let img_idx = tex_obj
+            .get("extensions")
+            .and_then(|e| e.get("EXT_texture_webp"))
+            .and_then(|w| w.get("source"))
+            .and_then(Json::as_usize)
+            .or_else(|| tex_obj.get("source").and_then(Json::as_usize))?;
+        let img_obj = gltf_images?.get(img_idx)?;
+        let bv_i = img_obj.get("bufferView").and_then(Json::as_usize)?;
+        let bv = bvs.get(bv_i)?;
+        let off = bv.get("byteOffset").and_then(Json::as_usize).unwrap_or(0);
+        let len = bv.get("byteLength").and_then(Json::as_usize)?;
+        let end = off.checked_add(len)?;
+        if end > bin.len() {
+            return None;
+        }
+        let img_bytes = &bin[off..end];
+        if image_io::is_webp(img_bytes) {
+            image_io::decode_webp(img_bytes, decode_srgb).ok()
+        } else if img_bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+            image_io::decode_png(img_bytes, decode_srgb).ok()
+        } else {
+            None
+        }
+    };
+
     if let Some(mats) = root.get("materials").and_then(Json::as_arr) {
         for (mi, m) in mats.iter().enumerate() {
             let mname = m
@@ -687,9 +798,71 @@ pub fn import_glb_scene(bytes: &[u8]) -> Result<SceneAsset, String> {
                 .unwrap_or_else(|| format!("Material_{mi}"));
             material_names.push(mname);
         }
+        if let Some(m0) = mats.first() {
+            let pbr_obj = m0.get("pbrMetallicRoughness");
+            let bc = pbr_obj
+                .and_then(|p| p.get("baseColorTexture"))
+                .and_then(|t| t.get("index"))
+                .and_then(Json::as_usize)
+                .and_then(|ti| decode_gltf_tex(ti, true));
+            let mr = pbr_obj
+                .and_then(|p| p.get("metallicRoughnessTexture"))
+                .and_then(|t| t.get("index"))
+                .and_then(Json::as_usize)
+                .and_then(|ti| decode_gltf_tex(ti, false));
+            let occ = m0
+                .get("occlusionTexture")
+                .and_then(|t| t.get("index"))
+                .and_then(Json::as_usize)
+                .and_then(|ti| decode_gltf_tex(ti, false));
+            let nrm = m0
+                .get("normalTexture")
+                .and_then(|t| t.get("index"))
+                .and_then(Json::as_usize)
+                .and_then(|ti| decode_gltf_tex(ti, false));
+            let em = m0
+                .get("emissiveTexture")
+                .and_then(|t| t.get("index"))
+                .and_then(Json::as_usize)
+                .and_then(|ti| decode_gltf_tex(ti, true));
+
+            if let Some(ref sample) = bc.as_ref().or(mr.as_ref()).or(nrm.as_ref()).or(em.as_ref()) {
+                let mut set = PbrTextureSet::new(sample.width, sample.height);
+                if let Some(t) = bc {
+                    set.base_color = t;
+                }
+                if let Some(ref mtex) = mr {
+                    let mut mt = Tex2D::new(mtex.width, mtex.height, [0.0, 0.0, 0.0, 1.0]);
+                    let mut rg = Tex2D::new(mtex.width, mtex.height, [0.5, 0.5, 0.5, 1.0]);
+                    for i in 0..mtex.data.len() {
+                        let r_val = mtex.data[i][1];
+                        let m_val = mtex.data[i][2];
+                        rg.data[i] = [r_val, r_val, r_val, 1.0];
+                        mt.data[i] = [m_val, m_val, m_val, 1.0];
+                    }
+                    set.metallic = mt;
+                    set.roughness = rg;
+                }
+                if let Some(ref otex) = occ {
+                    let mut ao = Tex2D::new(otex.width, otex.height, [1.0, 1.0, 1.0, 1.0]);
+                    for i in 0..otex.data.len() {
+                        let a_val = otex.data[i][0];
+                        ao.data[i] = [a_val, a_val, a_val, 1.0];
+                    }
+                    set.ao = ao;
+                }
+                if let Some(t) = nrm {
+                    set.normal = t;
+                }
+                if let Some(t) = em {
+                    set.emissive = t;
+                }
+                pbr_textures = Some(set);
+            }
+        }
     }
     mesh.material_names = material_names.clone();
-    Ok(SceneAsset { mesh, skeleton, actions, material_names })
+    Ok(SceneAsset { mesh, skeleton, actions, material_names, pbr_textures })
 }
 
 // ============================================================================
@@ -832,7 +1005,7 @@ pub fn import_usda(src: &str) -> Result<SceneAsset, String> {
             skeleton = Some(skel);
         }
     }
-    Ok(SceneAsset { mesh, skeleton, actions: Vec::new(), material_names: Vec::new() })
+    Ok(SceneAsset { mesh, skeleton, actions: Vec::new(), material_names: Vec::new(), pbr_textures: None })
 }
 
 // ============================================================================
@@ -951,7 +1124,7 @@ pub fn import_fbx_ascii(src: &str) -> Result<SceneAsset, String> {
         cursor = &cursor[pos + 10..];
     }
     let skeleton = if skel.bones.is_empty() { None } else { Some(skel) };
-    Ok(SceneAsset { mesh, skeleton, actions: Vec::new(), material_names: Vec::new() })
+    Ok(SceneAsset { mesh, skeleton, actions: Vec::new(), material_names: Vec::new(), pbr_textures: None })
 }
 
 // ============================================================================
@@ -1799,7 +1972,7 @@ pub fn import_fbx_binary(bytes: &[u8]) -> Result<SceneAsset, String> {
 
     mesh.material_names = material_names.clone();
     let skeleton = if skel.bones.is_empty() { None } else { Some(skel) };
-    Ok(SceneAsset { mesh, skeleton, actions: Vec::new(), material_names })
+    Ok(SceneAsset { mesh, skeleton, actions: Vec::new(), material_names, pbr_textures: None })
 }
 
 /// Auto-detects **Binary FBX 7.4/7.5+** vs **ASCII FBX** and imports into `SceneAsset`!
@@ -1809,5 +1982,48 @@ pub fn import_fbx_auto(bytes: &[u8]) -> Result<SceneAsset, String> {
     } else {
         let s = std::str::from_utf8(bytes).map_err(|_| "invalid UTF-8 in ASCII FBX")?;
         import_fbx_ascii(s)
+    }
+}
+
+#[cfg(test)]
+mod webp_glb_tests {
+    use super::*;
+
+    #[test]
+    fn glb_ext_texture_webp_and_png_pbr_roundtrip() {
+        let mesh = crate::primitives::make_cube(1.0);
+        let mut set = PbrTextureSet::new(16, 16);
+        for i in 0..set.base_color.data.len() {
+            set.base_color.data[i] = [0.8, 0.25, 0.1, 1.0];
+            set.metallic.data[i] = [0.75, 0.75, 0.75, 1.0];
+            set.roughness.data[i] = [0.35, 0.35, 0.35, 1.0];
+            set.ao.data[i] = [0.9, 0.9, 0.9, 1.0];
+            set.normal.data[i] = [0.5, 0.5, 1.0, 1.0];
+            set.emissive.data[i] = [0.4, 0.1, 0.05, 1.0];
+        }
+
+        // 1. Khronos EXT_texture_webp GLB roundtrip!
+        let glb_webp = export_glb_scene_with_pbr(&mesh, None, &[], Some(&set), true);
+        let json_len = u32::from_le_bytes(glb_webp[12..16].try_into().unwrap()) as usize;
+        let json_str = std::str::from_utf8(&glb_webp[20..20 + json_len]).unwrap();
+        assert!(json_str.contains("EXT_texture_webp"), "GLB must declare EXT_texture_webp");
+        assert!(json_str.contains("image/webp"), "GLB must embed image/webp bufferViews");
+
+        let reimp_webp = import_glb_scene(&glb_webp).expect("import WebP GLB");
+        let tex_w = reimp_webp.pbr_textures.expect("decoded WebP PBR texture set");
+        assert_eq!((tex_w.base_color.width, tex_w.base_color.height), (16, 16));
+        assert!((tex_w.base_color.data[0][0] - 0.8).abs() < 0.015);
+        assert!((tex_w.metallic.data[0][0] - 0.75).abs() < 0.015);
+        assert!((tex_w.roughness.data[0][0] - 0.35).abs() < 0.015);
+        assert!((tex_w.ao.data[0][0] - 0.9).abs() < 0.015);
+        assert!((tex_w.emissive.data[0][0] - 0.4).abs() < 0.015);
+
+        // 2. Standard PNG GLB fallback roundtrip!
+        let glb_png = export_glb_scene_with_pbr(&mesh, None, &[], Some(&set), false);
+        let reimp_png = import_glb_scene(&glb_png).expect("import PNG GLB");
+        let tex_p = reimp_png.pbr_textures.expect("decoded PNG PBR texture set");
+        assert!((tex_p.base_color.data[0][0] - 0.8).abs() < 0.015);
+        assert!((tex_p.metallic.data[0][0] - 0.75).abs() < 0.015);
+        assert!((tex_p.roughness.data[0][0] - 0.35).abs() < 0.015);
     }
 }

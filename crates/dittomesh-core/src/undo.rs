@@ -234,7 +234,11 @@ fn apply_and_invert(
                 pbvh.refit_hierarchy();
             }
             DirtyTracker::coalesce_ranges(&mut ranges);
-            geom.recompute_normals_for_ranges(&ranges, &dirty_tris);
+            let boundary_ranges = geom.recompute_normals_for_ranges(&ranges, &dirty_tris);
+            let nrm_flags = DirtyFlags::NORMALS.union(DirtyFlags::RENDER_PACKED);
+            for br in boundary_ranges {
+                dirty.mark_vertex_range(br.start, br.count, nrm_flags);
+            }
             UndoEntry::SculptPositions { label, leaves }
         }
         UndoEntry::SculptMask { label, mut leaves } => {

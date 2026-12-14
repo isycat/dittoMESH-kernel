@@ -4,7 +4,7 @@ use crate::attr::{AttrDomain, AttributeStore, semantic};
 use crate::dirty::{DirtyFlags, DirtyRange, DirtyTracker};
 use crate::pool::parallel_for;
 use crate::zig_ffi::{
-    MoonshineVertex48, ZigAabbResult, dm_zig_accum_tri_normals, dm_zig_accum_tri_normals_subset,
+    MoonshineVertex48, ZigAabbResult, dm_zig_accum_tri_normals,
     dm_zig_compute_aabb_range, dm_zig_normalize_normals_range, dm_zig_pack_moonshine_vertices,
     dm_zig_recompute_normals_range_csr,
 };
@@ -388,95 +388,116 @@ impl GeometryStore {
         }
     }
 
-    /// Localized O(dirty) normal recomputation for a list of dirty vertex ranges and their incident triangles.
-    /// Never touches untouched vertices or triangles!
-    pub fn recompute_normals_for_ranges(&mut self, ranges: &[DirtyRange], dirty_tris: &[u32]) {
-        if ranges.is_empty() || dirty_tris.is_empty() {
-            return;
+    /// Localized O(dirty) normal recomputation for a list of dirty vertex ranges and their incident triangles,
+    /// ALSO expanding to include any 1-ring boundary vertices across PBVH leaf boundaries so sculpted regions
+    /// never exhibit stale-normal staircase seam lines!
+    /// Returns any newly-touched boundary vertex ranges (outside the input `ranges`) so callers can mark them dirty.
+    pub fn recompute_normals_for_ranges(&mut self, ranges: &[DirtyRange], dirty_tris: &[u32]) -> Vec<DirtyRange> {
+        let vc = self.vertex_count();
+        if ranges.is_empty() || dirty_tris.is_empty() || vc == 0 {
+            return Vec::new();
         }
+        // Always ensure vertex->triangle CSR adjacency so the lock-free exact CSR path is used
+        // (never leaving adjacent-leaf boundary normals un-normalized or stale).
+        self.ensure_vert_tris();
+
+        // Collect all topological 1-ring boundary vertices adjacent to ANY vertex in `ranges`
+        // (using `adjacency.vert_tris`, NOT just `dirty_tris`, because a triangle crossing a PBVH leaf
+        // boundary may be owned by the adjacent untouched leaf!).
+        let mut boundary_verts: Vec<u32> = Vec::new();
+        let is_in_ranges = |v: u32| -> bool {
+            ranges
+                .binary_search_by(|r| {
+                    if v < r.start {
+                        std::cmp::Ordering::Greater
+                    } else if v >= r.end() {
+                        std::cmp::Ordering::Less
+                    } else {
+                        std::cmp::Ordering::Equal
+                    }
+                })
+                .is_ok()
+        };
         for r in ranges {
-            let s = r.start as usize;
-            let e = (r.end() as usize).min(self.nx.len());
-            self.nx[s..e].fill(0.0);
-            self.ny[s..e].fill(0.0);
-            self.nz[s..e].fill(0.0);
-        }
-        // Zero any boundary vertices of dirty_tris that lie outside `ranges`? No: for vertices outside
-        // `ranges`, we must NOT corrupt their normal by double-adding! So only accumulate into vertices
-        // inside `ranges` — OR collect the 1-ring extended vertices. Even simpler and faster:
-        // Notice `dm_zig_accum_tri_normals_subset` adds to all 3 corners of each dirty_tri.
-        // To guarantee 100% exact normals with ZERO drift on boundary vertices outside `ranges`,
-        // we compute exact normals for every vertex in `ranges` by clearing `ranges`, accumulating
-        // ONLY for vertices in `ranges` (or clearing the unique boundary vertices too).
-        // Wait: if we save/restore or use vertex->tri CSR directly per vertex in `ranges`, it's O(k) and 100% lock-free!
-        if self.adjacency.vert_tris_valid {
-            let vc = self.vertex_count();
-            let px_p = self.px.as_ptr() as usize;
-            let py_p = self.py.as_ptr() as usize;
-            let pz_p = self.pz.as_ptr() as usize;
-            let tri_p = self.tri_indices.as_ptr() as usize;
-            let off_p = self.adjacency.vert_tri_offsets.as_ptr() as usize;
-            let vt_p = self.adjacency.vert_tris.as_ptr() as usize;
-            let nx_p = self.nx.as_mut_ptr() as usize;
-            let ny_p = self.ny.as_mut_ptr() as usize;
-            let nz_p = self.nz.as_mut_ptr() as usize;
-
-            // Split large coalesced dirty ranges into 1024-vertex chunks for multi-core Zig recompute!
-            let mut chunks: Vec<(usize, usize)> = Vec::with_capacity(ranges.len() * 2);
-            for r in ranges {
-                let mut s = r.start as usize;
-                let end = (r.end() as usize).min(vc);
-                while s < end {
-                    let c = (end - s).min(1024);
-                    chunks.push((s, c));
-                    s += c;
-                }
-            }
-
-            parallel_for(chunks.len(), 4, |beg, end| {
-                for &(s, c) in &chunks[beg..end] {
-                    unsafe {
-                        dm_zig_recompute_normals_range_csr(
-                            px_p as *const f32,
-                            py_p as *const f32,
-                            pz_p as *const f32,
-                            tri_p as *const u32,
-                            off_p as *const u32,
-                            vt_p as *const u32,
-                            nx_p as *mut f32,
-                            ny_p as *mut f32,
-                            nz_p as *mut f32,
-                            s,
-                            c,
-                        );
+            let s = (r.start as usize).min(vc);
+            let e = (r.end() as usize).min(vc);
+            for vi in s..e {
+                let ts = self.adjacency.vert_tri_offsets[vi] as usize;
+                let te = self.adjacency.vert_tri_offsets[vi + 1] as usize;
+                for &t in &self.adjacency.vert_tris[ts..te] {
+                    let tb = t as usize * 3;
+                    if tb + 2 >= self.tri_indices.len() {
+                        continue;
+                    }
+                    for k in 0..3 {
+                        let u = self.tri_indices[tb + k];
+                        if (u as usize) < vc && !is_in_ranges(u) {
+                            boundary_verts.push(u);
+                        }
                     }
                 }
-            });
-        } else {
-            unsafe {
-                dm_zig_accum_tri_normals_subset(
-                    self.px.as_ptr(),
-                    self.py.as_ptr(),
-                    self.pz.as_ptr(),
-                    self.tri_indices.as_ptr(),
-                    dirty_tris.as_ptr(),
-                    dirty_tris.len(),
-                    self.nx.as_mut_ptr(),
-                    self.ny.as_mut_ptr(),
-                    self.nz.as_mut_ptr(),
-                );
-                for r in ranges {
-                    let s = r.start as usize;
-                    let e = (r.end() as usize).min(self.nx.len());
-                    dm_zig_normalize_normals_range(
-                        self.nx.as_mut_ptr().add(s),
-                        self.ny.as_mut_ptr().add(s),
-                        self.nz.as_mut_ptr().add(s),
-                        e - s,
+            }
+        }
+        let mut boundary_ranges: Vec<DirtyRange> = Vec::new();
+        if !boundary_verts.is_empty() {
+            boundary_verts.sort_unstable();
+            boundary_verts.dedup();
+            let mut rs = boundary_verts[0];
+            let mut re = rs + 1;
+            for &v in &boundary_verts[1..] {
+                if v == re {
+                    re += 1;
+                } else {
+                    boundary_ranges.push(DirtyRange::new(rs, re - rs));
+                    rs = v;
+                    re = v + 1;
+                }
+            }
+            boundary_ranges.push(DirtyRange::new(rs, re - rs));
+        }
+
+        let px_p = self.px.as_ptr() as usize;
+        let py_p = self.py.as_ptr() as usize;
+        let pz_p = self.pz.as_ptr() as usize;
+        let tri_p = self.tri_indices.as_ptr() as usize;
+        let off_p = self.adjacency.vert_tri_offsets.as_ptr() as usize;
+        let vt_p = self.adjacency.vert_tris.as_ptr() as usize;
+        let nx_p = self.nx.as_mut_ptr() as usize;
+        let ny_p = self.ny.as_mut_ptr() as usize;
+        let nz_p = self.nz.as_mut_ptr() as usize;
+
+        // Split all ranges (interior + 1-ring boundary) into 1024-vertex chunks for multi-core Zig recompute!
+        let mut chunks: Vec<(usize, usize)> = Vec::with_capacity((ranges.len() + boundary_ranges.len()) * 2);
+        for r in ranges.iter().chain(boundary_ranges.iter()) {
+            let mut s = r.start as usize;
+            let end = (r.end() as usize).min(vc);
+            while s < end {
+                let c = (end - s).min(1024);
+                chunks.push((s, c));
+                s += c;
+            }
+        }
+
+        parallel_for(chunks.len(), 4, |beg, end| {
+            for &(s, c) in &chunks[beg..end] {
+                unsafe {
+                    dm_zig_recompute_normals_range_csr(
+                        px_p as *const f32,
+                        py_p as *const f32,
+                        pz_p as *const f32,
+                        tri_p as *const u32,
+                        off_p as *const u32,
+                        vt_p as *const u32,
+                        nx_p as *mut f32,
+                        ny_p as *mut f32,
+                        nz_p as *mut f32,
+                        s,
+                        c,
                     );
                 }
             }
-        }
+        });
+        boundary_ranges
     }
 
     /// Exact `O(touched)` localized normal + AABB + GPU dirty-range update for interactive Edit Mode drags!

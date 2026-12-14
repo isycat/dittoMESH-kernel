@@ -54,6 +54,7 @@ pub mod uv;
 pub mod uv_ext;
 pub mod uv_pack_pro;
 pub mod viewport;
+pub mod webp_io;
 pub mod weight_paint;
 pub mod zig_ffi;
 
@@ -76,6 +77,7 @@ pub use geo_nodes::{GeoNodeGraph, GeoNodeId, GeoNodeOp, GeoValue, PointCloud};
 pub use geometry::{Aabb, GeometryStore, VertexAdjacency};
 pub use grease_pencil::{GpFrame, GpLayer, GpModifier, GpPoint, GpStroke, GreasePencilObject};
 pub use hair::{GroomBrushKind, HairGroom, HairStrand};
+pub use image_io::{decode_webp, encode_webp_lossless, is_webp};
 pub use io_scene::SceneAsset;
 pub use material_graph::{
     ColorDepth, ColorSpace, GraphGradientKind, GraphMathOp, GraphNodeOp, LayerBlendMode,

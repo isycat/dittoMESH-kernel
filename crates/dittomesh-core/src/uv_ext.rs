@@ -165,6 +165,92 @@ pub fn uv_unwrap_slim(
     let island_count = islands.len();
     let mut corner_uvs = vec![[0.0f32; 2]; tc * 3];
 
+    // Pre-pass: auto-cut closed shells (genus-0 with curvature-cone branches, or genus >= 1 tori/handles)
+    // and non-disk open shells (open pipes/sleeves with >= 2 boundary loops) into guaranteed topological disks!
+    for island in &islands {
+        let nt = island.tris.len();
+        if nt == 0 {
+            continue;
+        }
+        let mut edge_use_count: HashMap<(u32, u32), u32> = HashMap::with_capacity(nt * 2);
+        let mut vert_set: HashSet<u32> = HashSet::with_capacity(nt);
+        let mut has_interior_seam = false;
+        for &gt in &island.tris {
+            let tb = gt as usize * 3;
+            let vs = [geom.tri_indices[tb], geom.tri_indices[tb + 1], geom.tri_indices[tb + 2]];
+            for e in 0..3 {
+                let va = vs[e];
+                let vb = vs[(e + 1) % 3];
+                vert_set.insert(va);
+                let key = if va < vb { (va, vb) } else { (vb, va) };
+                if seam_edges.contains(&key) {
+                    has_interior_seam = true;
+                } else {
+                    *edge_use_count.entry(key).or_insert(0) += 1;
+                }
+            }
+        }
+        let has_open_edge = edge_use_count.values().any(|&c| c == 1) || has_interior_seam;
+        let euler_chi = vert_set.len() as isize - edge_use_count.len() as isize + nt as isize;
+        if !has_open_edge || (!has_interior_seam && euler_chi <= 0) {
+            let cut_edges = crate::uv_pack_pro::cut_closed_island_geodesic_seam(geom, &island.tris);
+            if let Some(hm) = topo {
+                attrs.edge_seam.resize(hm.total_edge_slots(), false);
+            }
+            for (a, b) in cut_edges {
+                let key = if a < b { (a, b) } else { (b, a) };
+                seam_edges.insert(key);
+                if let Some(hm) = topo {
+                    if let Some(eid) = hm.find_edge(a, b) {
+                        attrs.edge_seam.set(eid as usize, true);
+                    }
+                }
+            }
+        }
+    }
+
+    // Solve all islands in parallel across CPU cores!
+    let island_results: Vec<Vec<[f32; 2]>> = if islands.len() >= 2 {
+        let slots: Vec<std::sync::Mutex<Vec<[f32; 2]>>> = (0..islands.len()).map(|_| std::sync::Mutex::new(Vec::new())).collect();
+        crate::pool::parallel_for(islands.len(), 1, |s, e| {
+            for idx in s..e {
+                let solved = solve_slim_island(geom, &islands[idx], &seam_edges, &attrs.uv_pinned, iterations);
+                *slots[idx].lock().unwrap() = solved;
+            }
+        });
+        slots.into_iter().map(|m| m.into_inner().unwrap()).collect()
+    } else {
+        islands
+            .iter()
+            .map(|isl| solve_slim_island(geom, isl, &seam_edges, &attrs.uv_pinned, iterations))
+            .collect()
+    };
+
+    for (island, isl_uvs) in islands.iter().zip(island_results.iter()) {
+        for (lt, &gt) in island.tris.iter().enumerate() {
+            let tb = gt as usize * 3;
+            let lb = lt * 3;
+            if lb + 2 < isl_uvs.len() {
+                corner_uvs[tb] = isl_uvs[lb];
+                corner_uvs[tb + 1] = isl_uvs[lb + 1];
+                corner_uvs[tb + 2] = isl_uvs[lb + 2];
+            }
+        }
+    }
+
+    // Pack all islands cleanly in TRUE CORNER DOMAIN (zero seam clobbering, zero island overlap!).
+    uv::uv_pack_corner_islands(geom, &islands, &mut corner_uvs, margin, [0.0, 0.0], [1.0, 1.0], true);
+    store_corner_uvs(geom, attrs, dirty, corner_uvs);
+    island_count
+}
+
+fn solve_slim_island(
+    geom: &GeometryStore,
+    island: &UvIsland,
+    seam_edges: &HashSet<(u32, u32)>,
+    uv_pinned: &crate::bitset::BitSet,
+    iterations: u32,
+) -> Vec<[f32; 2]> {
     fn uf_find(parent: &mut [u32], mut x: u32) -> u32 {
         while parent[x as usize] != x {
             let p = parent[x as usize];
@@ -181,94 +267,61 @@ pub fn uv_unwrap_slim(
         }
     }
 
-    for island in &islands {
-        let nt = island.tris.len();
-        if nt == 0 {
-            continue;
-        }
-        // Detect closed genus-0 island with zero boundary/seam edges and auto-cut a clean back-side
-        // geodesic seam so SLIM/Tutte always has a topological disk boundary with zero foldovers!
-        let mut edge_use_count: HashMap<(u32, u32), u32> = HashMap::with_capacity(nt * 2);
-        for &gt in &island.tris {
-            let tb = gt as usize * 3;
-            let vs = [geom.tri_indices[tb], geom.tri_indices[tb + 1], geom.tri_indices[tb + 2]];
-            for e in 0..3 {
-                let va = vs[e];
-                let vb = vs[(e + 1) % 3];
-                let key = if va < vb { (va, vb) } else { (vb, va) };
-                if !seam_edges.contains(&key) {
-                    *edge_use_count.entry(key).or_insert(0) += 1;
-                }
-            }
-        }
-        let has_open_edge = edge_use_count.values().any(|&c| c == 1)
-            || edge_use_count.len() < (nt * 3) / 2;
-        if !has_open_edge {
-            let cut_edges = crate::uv_pack_pro::cut_closed_island_geodesic_seam(geom, &island.tris);
-            if let Some(hm) = topo {
-                attrs.edge_seam.resize(hm.total_edge_slots(), false);
-            }
-            for (a, b) in cut_edges {
-                let key = if a < b { (a, b) } else { (b, a) };
-                seam_edges.insert(key);
-                if let Some(hm) = topo {
-                    if let Some(eid) = hm.find_edge(a, b) {
-                        attrs.edge_seam.set(eid as usize, true);
-                    }
-                }
-            }
-        }
-        let n_corners = nt * 3;
-        let mut uf: Vec<u32> = (0..n_corners as u32).collect();
+    let nt = island.tris.len();
+    if nt == 0 {
+        return Vec::new();
+    }
+    let n_corners = nt * 3;
+    let mut uf: Vec<u32> = (0..n_corners as u32).collect();
 
-        // Stitch corners across shared NON-SEAM undirected edges within this island.
-        let mut edge_map: HashMap<(u32, u32), (u32, u32)> = HashMap::with_capacity(nt * 2);
-        for (lt, &gt) in island.tris.iter().enumerate() {
-            let tb = gt as usize * 3;
-            let vs = [geom.tri_indices[tb], geom.tri_indices[tb + 1], geom.tri_indices[tb + 2]];
-            for e in 0..3 {
-                let va = vs[e];
-                let vb = vs[(e + 1) % 3];
-                let key = if va < vb { (va, vb) } else { (vb, va) };
-                if seam_edges.contains(&key) {
-                    continue;
-                }
-                let ca = (lt * 3 + e) as u32;
-                let cb = (lt * 3 + (e + 1) % 3) as u32;
-                let pair = if va < vb { (ca, cb) } else { (cb, ca) };
-                if let Some(&(pa, pb)) = edge_map.get(&key) {
-                    uf_union(&mut uf, pa, pair.0);
-                    uf_union(&mut uf, pb, pair.1);
-                } else {
-                    edge_map.insert(key, pair);
-                }
+    // Stitch corners across shared NON-SEAM undirected edges within this island.
+    let mut edge_map: HashMap<(u32, u32), (u32, u32)> = HashMap::with_capacity(nt * 2);
+    for (lt, &gt) in island.tris.iter().enumerate() {
+        let tb = gt as usize * 3;
+        let vs = [geom.tri_indices[tb], geom.tri_indices[tb + 1], geom.tri_indices[tb + 2]];
+        for e in 0..3 {
+            let va = vs[e];
+            let vb = vs[(e + 1) % 3];
+            let key = if va < vb { (va, vb) } else { (vb, va) };
+            if seam_edges.contains(&key) {
+                continue;
+            }
+            let ca = (lt * 3 + e) as u32;
+            let cb = (lt * 3 + (e + 1) % 3) as u32;
+            let pair = if va < vb { (ca, cb) } else { (cb, ca) };
+            if let Some(&(pa, pb)) = edge_map.get(&key) {
+                uf_union(&mut uf, pa, pair.0);
+                uf_union(&mut uf, pb, pair.1);
+            } else {
+                edge_map.insert(key, pair);
             }
         }
+    }
 
-        // Compress UF roots into dense local UV vertex IDs `0..nl`.
-        let mut root_to_lid = vec![u32::MAX; n_corners];
-        let mut corner_lid = vec![0u32; n_corners];
-        let mut lid_to_global: Vec<u32> = Vec::with_capacity(island.verts.len() + 32);
-        let mut local_pinned: Vec<bool> = Vec::with_capacity(island.verts.len() + 32);
-        for (lt, &gt) in island.tris.iter().enumerate() {
-            let tb = gt as usize * 3;
-            for k in 0..3 {
-                let lc = lt * 3 + k;
-                let root = uf_find(&mut uf, lc as u32) as usize;
-                let lid = if root_to_lid[root] == u32::MAX {
-                    let id = lid_to_global.len() as u32;
-                    root_to_lid[root] = id;
-                    let gv = geom.tri_indices[tb + k];
-                    lid_to_global.push(gv);
-                    local_pinned.push(attrs.uv_pinned.get(gv as usize));
-                    id
-                } else {
-                    root_to_lid[root]
-                };
-                corner_lid[lc] = lid;
-            }
+    // Compress UF roots into dense local UV vertex IDs `0..nl`.
+    let mut root_to_lid = vec![u32::MAX; n_corners];
+    let mut corner_lid = vec![0u32; n_corners];
+    let mut lid_to_global: Vec<u32> = Vec::with_capacity(island.verts.len() + 32);
+    let mut local_pinned: Vec<bool> = Vec::with_capacity(island.verts.len() + 32);
+    for (lt, &gt) in island.tris.iter().enumerate() {
+        let tb = gt as usize * 3;
+        for k in 0..3 {
+            let lc = lt * 3 + k;
+            let root = uf_find(&mut uf, lc as u32) as usize;
+            let lid = if root_to_lid[root] == u32::MAX {
+                let id = lid_to_global.len() as u32;
+                root_to_lid[root] = id;
+                let gv = geom.tri_indices[tb + k];
+                lid_to_global.push(gv);
+                local_pinned.push(uv_pinned.get(gv as usize));
+                id
+            } else {
+                root_to_lid[root]
+            };
+            corner_lid[lc] = lid;
         }
-        let nl = lid_to_global.len();
+    }
+    let nl = lid_to_global.len();
 
         // Build local RefTri table (exact 2D shape-function gradients `d[0..3]` & cotangent products `c[i][j] = A * (d_i . d_j)`).
         struct RefTri {
@@ -876,19 +929,14 @@ pub fn uv_unwrap_slim(
             }
         }
 
-        for (lt, &gt) in island.tris.iter().enumerate() {
-            let tb = gt as usize * 3;
-            for k in 0..3 {
-                let p = uv[corner_lid[lt * 3 + k] as usize];
-                corner_uvs[tb + k] = [p[0] as f32, p[1] as f32];
-            }
+    let mut out = vec![[0.0f32; 2]; nt * 3];
+    for lt in 0..nt {
+        for k in 0..3 {
+            let p = uv[corner_lid[lt * 3 + k] as usize];
+            out[lt * 3 + k] = [p[0] as f32, p[1] as f32];
         }
     }
-
-    // Pack all islands cleanly in TRUE CORNER DOMAIN (zero seam clobbering, zero island overlap!).
-    uv::uv_pack_corner_islands(geom, &islands, &mut corner_uvs, margin, [0.0, 0.0], [1.0, 1.0], true);
-    store_corner_uvs(geom, attrs, dirty, corner_uvs);
-    island_count
+    out
 }
 
 // ============================================================================
