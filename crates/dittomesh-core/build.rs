@@ -48,7 +48,8 @@ fn main() {
     }
 
     let prebuilt = workspace_root.join("zig-out").join(lib_filename);
-    if prebuilt.is_file()
+    if target_arch != "wasm32"
+        && prebuilt.is_file()
         && let Ok(meta) = prebuilt.metadata()
         && let Ok(modified) = meta.modified()
         && modified >= newest_zig_src
