@@ -749,6 +749,7 @@ int32_t dm_rigid_world_get_pose(const DmRigidWorld* w, uint32_t body_idx, float*
 
 /* --- Additional Primitives, Curves/NURBS/Metaballs, Data Transfer, Dual Mesh & Cloth Self-Collision --- */
 DmMeshId dm_mesh_create_uv_sphere(DmScene* scene, float radius, uint32_t segments, uint32_t rings);
+DmMeshId dm_mesh_create_quad_sphere(DmScene* scene, float radius, uint32_t subdivisions);
 DmMeshId dm_mesh_create_cylinder(DmScene* scene, float radius, float depth, uint32_t vertices, uint32_t cap_ends);
 DmMeshId dm_mesh_create_cone(DmScene* scene, float radius_bottom, float radius_top, float depth, uint32_t vertices, uint32_t cap_ends);
 DmMeshId dm_mesh_create_capsule(DmScene* scene, float radius, float height, uint32_t segments, uint32_t hemi_rings);
