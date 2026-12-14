@@ -14,6 +14,9 @@
 //!     `Levels`, `HistogramScan`, `Blur`, `Invert`).
 //!   - **Incremental Dirty-Rect Compositing**: painting on a 20-layer PBR stack re-composites ONLY the dirty pixels!
 
+#[path = "paint_archive.rs"]
+mod paint_archive;
+
 use std::collections::{BTreeMap, HashMap};
 
 use crate::attr::{AttrColumn, AttrDomain, semantic};

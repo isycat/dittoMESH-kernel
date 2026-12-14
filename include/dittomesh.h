@@ -520,6 +520,9 @@ int32_t dm_mat_graph_set_outputs(
 /* --- Photoshop / Substance Painter & Designer Multi-Layer PBR Material Stack & Baker --- */
 typedef struct DmMaterialStack DmMaterialStack;
 DmMaterialStack* dm_mat_stack_create(uint32_t width, uint32_t height);
+/* Release serialized bytes with dm_bytes_free. The returned stack is owned by the caller. */
+uint8_t* dm_mat_stack_serialize(const DmMaterialStack* stack, size_t* out_len);
+DmMaterialStack* dm_mat_stack_deserialize(const DmScene* scene, uint64_t mesh_id, const uint8_t* bytes, size_t len);
 void dm_mat_stack_destroy(DmMaterialStack* stack);
 int32_t dm_mat_stack_bake_mesh_maps(DmMaterialStack* stack, DmScene* scene, DmMeshId mesh_id, uint32_t ao_rays, uint32_t seam_dilation_px);
 uint32_t dm_mat_stack_add_fill_layer(DmMaterialStack* stack, float r, float g, float b, float a, float metallic, float roughness, float height);

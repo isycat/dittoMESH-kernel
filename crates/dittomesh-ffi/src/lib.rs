@@ -8569,3 +8569,85 @@ mod tests {
         }
     }
 }
+
+// Paint archives are independent of mesh handles. On restore the current mesh supplies the UV gutter.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mat_stack_serialize(stack: *const DmMaterialStack, out_len: *mut usize) -> *mut u8 {
+    clear_last_error();
+    if out_len.is_null() { return std::ptr::null_mut(); }
+    unsafe { *out_len = 0 };
+    let Some(stack) = (unsafe { stack.as_ref() }) else {
+        set_last_error("Missing material stack");
+        return std::ptr::null_mut();
+    };
+    into_boxed_c_bytes(stack.inner.to_archive(), out_len)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mat_stack_deserialize(
+    scene: *const DmScene, mesh_id: u64, bytes: *const u8, len: usize,
+) -> *mut DmMaterialStack {
+    clear_last_error();
+    let Some(mesh) = (unsafe { scene.as_ref() }).and_then(|s| s.inner.get(mesh_id)) else {
+        set_last_error("Missing paint mesh");
+        return std::ptr::null_mut();
+    };
+    if bytes.is_null() || len > isize::MAX as usize {
+        set_last_error("Missing paint archive");
+        return std::ptr::null_mut();
+    }
+    let data = unsafe { slice::from_raw_parts(bytes, len) };
+    match dittomesh_core::MaterialLayerStack::from_archive(data) {
+        Ok(mut inner) => {
+            inner.sync_uv_gutter(mesh);
+            Box::into_raw(Box::new(DmMaterialStack { inner }))
+        }
+        Err(msg) => {
+            set_last_error(msg);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[cfg(test)]
+mod paint_archive_tests {
+    use super::*;
+
+    #[test]
+    fn paint_archive_ffi_roundtrip_rebinds_to_mesh_and_replays_strokes() {
+        unsafe {
+            let scene = dm_scene_create();
+            let id = dm_mesh_create_cube(scene, 2.0);
+            dm_uv_smart_project(scene, id, 0.95, 0.02);
+            let stack = dm_mat_stack_create(32, 32);
+            let layer = dm_mat_stack_add_paint_layer(stack);
+            assert_eq!(dm_mat_stack_sync_uv_gutter(stack, scene, id), 1);
+            assert_eq!(dm_mat_stack_begin_paint_stroke(stack, layer), 1);
+            let points = [0.0, 0.0, 1.0, 0.2, 0.0, 1.0];
+            let hits = dm_mat_stack_paint_3d_material_ribbon(
+                stack, scene, id, layer, points.as_ptr(), 2, 31, 0.8, 0.2, 0.4, 1.0,
+                0.1, 0.3, 0.5, 0.75, 1.0, 0, 0, 0., 0., 0., 1, 1, 0, 1.0, 0, 0,
+                std::ptr::null(), std::ptr::null(), std::ptr::null(),
+            );
+            assert!(hits > 0);
+            assert_eq!(dm_mat_stack_end_paint_stroke(stack), 1);
+            dm_mat_stack_evaluate_dirty(stack);
+            let mut size = 0;
+            let bytes = dm_mat_stack_serialize(stack, &mut size);
+            assert!(!bytes.is_null() && size > 24);
+            let other = dm_mesh_create_cube(scene, 2.0);
+            dm_uv_smart_project(scene, other, 0.95, 0.02);
+            assert!(dm_mat_stack_deserialize(scene, other, bytes, size - 1).is_null());
+            let restored = dm_mat_stack_deserialize(scene, other, bytes, size);
+            dm_bytes_free(bytes, size);
+            assert!(!restored.is_null());
+            dm_mat_stack_evaluate_dirty(restored);
+            assert_eq!((*stack).inner.composite.base_color.data, (*restored).inner.composite.base_color.data);
+            assert_eq!(dm_mat_stack_stroke_count(restored), 1);
+            assert!(dm_mat_stack_reproject_strokes(restored, scene, other, 64, 64, 1, 1) > 0);
+            dm_mat_stack_destroy(stack);
+            dm_mat_stack_destroy(restored);
+            dm_scene_destroy(scene);
+        }
+    }
+}
