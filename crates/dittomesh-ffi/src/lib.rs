@@ -4168,6 +4168,23 @@ pub unsafe extern "C" fn dm_io_export_glb_scene(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_io_export_glb_scene_pbr(
+    scene: *const DmScene,
+    mesh_id: u64,
+    skel: *const DmSkeleton,
+    stack: *const DmMaterialStack,
+    use_webp: u32,
+    out_len: *mut usize,
+) -> *mut u8 {
+    if scene.is_null() { return std::ptr::null_mut(); }
+    let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return std::ptr::null_mut(); };
+    let skel_ref = if skel.is_null() { None } else { Some(unsafe { &(*skel).inner }) };
+    let pbr_ref = if stack.is_null() { None } else { Some(unsafe { &(*stack).inner.composite }) };
+    let bytes = dittomesh_core::io_scene::export_glb_scene_with_pbr(mesh, skel_ref, &[], pbr_ref, use_webp != 0);
+    into_boxed_c_bytes(bytes, out_len)
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_io_import_glb_scene(
     scene: *mut DmScene,
     bytes: *const u8,
@@ -4288,6 +4305,28 @@ pub unsafe extern "C" fn dm_mat_stack_export_png(
         _ => &out_set.base_color,
     };
     let bytes = dittomesh_core::image_io::encode_png(tex, bits16 != 0, srgb != 0);
+    into_boxed_c_bytes(bytes, out_len)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mat_stack_export_webp(
+    stack: *const DmMaterialStack,
+    channel_idx: u32,
+    srgb: u32,
+    out_len: *mut usize,
+) -> *mut u8 {
+    if stack.is_null() { return std::ptr::null_mut(); }
+    let out_set = unsafe { &(*stack).inner.composite };
+    let tex = match channel_idx {
+        1 => &out_set.metallic,
+        2 => &out_set.roughness,
+        3 => &out_set.height,
+        4 => &out_set.normal,
+        5 => &out_set.emissive,
+        6 => &out_set.ao,
+        _ => &out_set.base_color,
+    };
+    let bytes = dittomesh_core::image_io::encode_webp_lossless(tex, srgb != 0);
     into_boxed_c_bytes(bytes, out_len)
 }
 

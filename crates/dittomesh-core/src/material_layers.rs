@@ -3520,7 +3520,7 @@ impl MaterialLayerStack {
     }
 
     /// 3D **Smudge** paint dab: samples average PBR channels around `prev_pos` and blends them smoothly
-    /// into `cur_pos` on `layer_id` (Substance Painter Smudge tool).
+    /// into `cur_pos` on `layer_id` (Substance Painter Smudge tool), honoring `brush_front_face`.
     #[allow(clippy::too_many_arguments)]
     pub fn paint_3d_smudge_dab(
         &mut self,
@@ -3531,6 +3531,37 @@ impl MaterialLayerStack {
         radius: f32,
         strength: f32,
         falloff: FalloffCurve,
+    ) -> u32 {
+        self.paint_3d_smudge_dab_ex(
+            mesh,
+            layer_id,
+            prev_pos,
+            cur_pos,
+            radius,
+            strength,
+            falloff,
+            SymmetryFlags::NONE,
+            [0.0; 3],
+            1,
+            1,
+        )
+    }
+
+    /// 3D **Smudge** paint dab with full planar + radial symmetry and front-face inheritance.
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint_3d_smudge_dab_ex(
+        &mut self,
+        mesh: &Mesh,
+        layer_id: u32,
+        prev_pos: [f32; 3],
+        cur_pos: [f32; 3],
+        radius: f32,
+        strength: f32,
+        falloff: FalloffCurve,
+        symmetry: SymmetryFlags,
+        sym_origin: [f32; 3],
+        radial_count: u32,
+        radial_axis: u32,
     ) -> u32 {
         let Some([r, g, b, mt, rg, ht]) = self.sample_pbr_at_world(mesh, prev_pos) else {
             return 0;
@@ -3545,11 +3576,22 @@ impl MaterialLayerStack {
             radius,
             strength: (strength * 0.65).clamp(0.02, 0.95),
             falloff,
-            symmetry: SymmetryFlags::NONE,
-            front_face_normal: None,
+            symmetry,
+            front_face_normal: self.brush_front_face,
             front_face_min_dot: 0.05,
         };
-        self.paint_3d_material_dab(mesh, layer_id, cur_pos, brush, None, 1.0, [0.0; 3], 1, 1, false)
+        self.paint_3d_material_dab(
+            mesh,
+            layer_id,
+            cur_pos,
+            brush,
+            None,
+            1.0,
+            sym_origin,
+            radial_count,
+            radial_axis,
+            false,
+        )
     }
 
     /// Builds a channel-packed export texture for major game engines & pipelines:
@@ -5118,24 +5160,38 @@ impl MaterialLayerStack {
         filled
     }
 
-    /// Bakes imported vertex colors (`COLOR0`, e.g. from 3MF / PLY / GLB) into an editable Paint layer
-    /// (`sRGB -> linear` matching viewport `vColor` shading 1:1) with sub-pixel centroid coverage and
-    /// 8-px UV gutter syncing so imported multi-color models are immediately paintable/erasable/maskable.
+    /// Bakes imported face-corner or vertex colors (`COLOR0`, e.g. from 3MF / PLY / GLB) into an editable
+    /// Paint layer (`sRGB -> linear` matching viewport `vColor` shading 1:1) with sub-pixel centroid coverage
+    /// and 8-px UV gutter syncing so imported multi-color models are immediately paintable/erasable/maskable.
+    /// Prefers `AttrDomain::Corner` `COLOR0` when present so per-triangle 3MF boundaries stay razor-sharp.
     pub fn bake_vertex_colors_to_layer(&mut self, mesh: &Mesh, layer_id: u32) -> bool {
         let tc = mesh.geom.tri_count();
         let vc = mesh.geom.vertex_count();
         if tc == 0 || vc == 0 {
             return false;
         }
-        let Some(vcols) = mesh.attrs.get_vec4(AttrDomain::Vertex, semantic::COLOR0) else {
-            return false;
-        };
-        if vcols.len() < vc {
+        let corner_cols = mesh
+            .attrs
+            .get_vec4(AttrDomain::Corner, semantic::COLOR0)
+            .filter(|c| c.len() == tc * 3);
+        let vert_cols = mesh
+            .attrs
+            .get_vec4(AttrDomain::Vertex, semantic::COLOR0)
+            .filter(|c| c.len() >= vc);
+        if corner_cols.is_none() && vert_cols.is_none() {
             return false;
         }
-        let has_color = vcols.iter().take(vc).any(|c| {
-            (c[0] - 1.0).abs() > 0.02 || (c[1] - 1.0).abs() > 0.02 || (c[2] - 1.0).abs() > 0.02
-        });
+        let has_color = if let Some(cc) = corner_cols {
+            cc.iter().any(|c| {
+                (c[0] - 1.0).abs() > 0.02 || (c[1] - 1.0).abs() > 0.02 || (c[2] - 1.0).abs() > 0.02
+            })
+        } else if let Some(vc_slice) = vert_cols {
+            vc_slice.iter().take(vc).any(|c| {
+                (c[0] - 1.0).abs() > 0.02 || (c[1] - 1.0).abs() > 0.02 || (c[2] - 1.0).abs() > 0.02
+            })
+        } else {
+            false
+        };
         if !has_color {
             return false;
         }
@@ -5192,9 +5248,15 @@ impl MaterialLayerStack {
                 continue;
             }
             let inv_d = 1.0 / denom;
-            let ca = [srgb_to_lin(vcols[a][0]), srgb_to_lin(vcols[a][1]), srgb_to_lin(vcols[a][2])];
-            let cb = [srgb_to_lin(vcols[b][0]), srgb_to_lin(vcols[b][1]), srgb_to_lin(vcols[b][2])];
-            let cc = [srgb_to_lin(vcols[c][0]), srgb_to_lin(vcols[c][1]), srgb_to_lin(vcols[c][2])];
+            let (raw_a, raw_b, raw_c) = if let Some(cc) = corner_cols {
+                (cc[tb], cc[tb + 1], cc[tb + 2])
+            } else {
+                let vcols = vert_cols.unwrap();
+                (vcols[a], vcols[b], vcols[c])
+            };
+            let ca = [srgb_to_lin(raw_a[0]), srgb_to_lin(raw_a[1]), srgb_to_lin(raw_a[2])];
+            let cb = [srgb_to_lin(raw_b[0]), srgb_to_lin(raw_b[1]), srgb_to_lin(raw_b[2])];
+            let cc = [srgb_to_lin(raw_c[0]), srgb_to_lin(raw_c[1]), srgb_to_lin(raw_c[2])];
             let x0 = (p0[0].min(p1[0]).min(p2[0]).floor() as i32).clamp(0, w as i32 - 1) as u32;
             let x1 = (p0[0].max(p1[0]).max(p2[0]).ceil() as i32).clamp(0, w as i32 - 1) as u32;
             let y0 = (p0[1].min(p1[1]).min(p2[1]).floor() as i32).clamp(0, h as i32 - 1) as u32;
@@ -6135,28 +6197,6 @@ impl MaterialLayerStack {
             Some(_) => false,
             None => eval_tiles.is_full(),
         };
-        // When cross-seam blending is enabled, also include partner seam tiles BEFORE recompositing so
-        // both sides of every touched seam are freshly recomposited from layers (strictly idempotent,
-        // never re-smearing un-recomposited tiles across subsequent strokes).
-        if !is_full && self.seam_blend_px > 0 && !self.seam_pairs_by_tile.is_empty() {
-            let wu_t = w as usize;
-            let tcols = eval_tiles.cols as usize;
-            let mut dirty_ids: Vec<u32> = Vec::new();
-            eval_tiles.collect_dirty_tile_indices(&mut dirty_ids);
-            for tid in dirty_ids {
-                if let Some(bucket) = self.seam_pairs_by_tile.get(tid as usize) {
-                    for &pi in bucket {
-                        let pair = self.uv_seam_pairs[pi as usize];
-                        for idx in [pair.idx_a as usize, pair.idx_b as usize] {
-                            let tx = ((idx % wu_t) >> DIRTY_TILE_SHIFT) as u32;
-                            let ty = ((idx / wu_t) >> DIRTY_TILE_SHIFT) as u32;
-                            let ptid = ty * (tcols as u32) + tx;
-                            eval_tiles.mark_tile_index(ptid);
-                        }
-                    }
-                }
-            }
-        }
         let any_proc_normal = self.layers.iter().any(|l| {
             matches!(l.kind, MaterialLayerKind::ProceduralGraph { .. } | MaterialLayerKind::Group { .. })
         });
@@ -6165,6 +6205,50 @@ impl MaterialLayerStack {
         let need_aorm = is_full || (eval_channels & PACK_CH_AORM) != 0;
         let need_emissive = is_full || (eval_channels & PACK_CH_EMISSIVE) != 0;
 
+        // When height/normal synthesis runs incrementally, expand `legacy_rect` by ±1 px into `eval_tiles`
+        // BEFORE collecting strictly-disjoint tile rects so 3×3 Scharr neighbors across 64-px tile borders
+        // are always freshly recomposited without ever creating overlapping `comp_rects`!
+        if !is_full && need_normal {
+            if let Some([lx0, ly0, lx1, ly1]) = legacy_rect {
+                eval_tiles.mark_rect(
+                    lx0.saturating_sub(1),
+                    ly0.saturating_sub(1),
+                    (lx1 + 1).min(w),
+                    (ly1 + 1).min(h),
+                );
+            }
+        }
+        // When cross-seam blending or normal synthesis is active, also include partner seam tiles (plus
+        // seam_blend_px + 1 Scharr halo!) BEFORE recompositing so BOTH sides of every touched seam are
+        // freshly recomposited from layers and get full 8-px UV gutter padding (strictly idempotent!).
+        let mut seam_active_tiles = false;
+        if !is_full && (self.seam_blend_px > 0 || need_normal) && !self.seam_pairs_by_tile.is_empty() {
+            let wu_t = w as usize;
+            let halo = self.seam_blend_px.min(8) + if need_normal { 1 } else { 0 };
+            let mut dirty_ids: Vec<u32> = Vec::new();
+            eval_tiles.collect_dirty_tile_indices(&mut dirty_ids);
+            for tid in dirty_ids {
+                if let Some(bucket) = self.seam_pairs_by_tile.get(tid as usize) {
+                    if !bucket.is_empty() {
+                        seam_active_tiles = true;
+                    }
+                    for &pi in bucket {
+                        let pair = self.uv_seam_pairs[pi as usize];
+                        for idx in [pair.idx_a as usize, pair.idx_b as usize] {
+                            let px = (idx % wu_t) as u32;
+                            let py = (idx / wu_t) as u32;
+                            eval_tiles.mark_rect(
+                                px.saturating_sub(halo),
+                                py.saturating_sub(halo),
+                                (px + halo + 1).min(w),
+                                (py + halo + 1).min(h),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
         let mut raw_rects: Vec<[u32; 4]> = Vec::new();
         eval_tiles.collect_merged_rects(&mut raw_rects);
         if raw_rects.is_empty() {
@@ -6172,9 +6256,20 @@ impl MaterialLayerStack {
         }
         let mut comp_rects: Vec<[u32; 4]> = Vec::with_capacity(raw_rects.len());
         let mut union_comp = [w, h, 0u32, 0u32];
+        // Expand `legacy_rect` by ±1 px for Scharr normal halos BEFORE intersecting with strictly-disjoint
+        // tile rects `raw_rects`, so `comp_rects` NEVER overlap (preventing double-RNM blending & data races!).
+        let eff_legacy = legacy_rect.map(|[lx0, ly0, lx1, ly1]| {
+            if !is_full && need_normal {
+                [lx0.saturating_sub(1), ly0.saturating_sub(1), (lx1 + 1).min(w), (ly1 + 1).min(h)]
+            } else {
+                [lx0, ly0, lx1, ly1]
+            }
+        });
         for &[rx0, ry0, rx1, ry1] in &raw_rects {
-            let (cx0, cy0, cx1, cy1) = if let Some([lx0, ly0, lx1, ly1]) = legacy_rect {
-                if !is_full {
+            // Never clip tiles against `legacy_rect` when cross-seam partner tiles were expanded,
+            // so EVERY seam pixel in both original and partner tiles is freshly recomposited from layers!
+            let (cx0, cy0, cx1, cy1) = if let Some([lx0, ly0, lx1, ly1]) = eff_legacy {
+                if !is_full && !seam_active_tiles {
                     (rx0.max(lx0), ry0.max(ly0), rx1.min(lx1), ry1.min(ly1))
                 } else {
                     (rx0, ry0, rx1, ry1)
@@ -6185,16 +6280,7 @@ impl MaterialLayerStack {
             if cx0 >= cx1 || cy0 >= cy1 {
                 continue;
             }
-            let r = if is_full || !need_normal {
-                [cx0, cy0, cx1, cy1]
-            } else {
-                [
-                    cx0.saturating_sub(1),
-                    cy0.saturating_sub(1),
-                    (cx1 + 1).min(w),
-                    (cy1 + 1).min(h),
-                ]
-            };
+            let r = [cx0, cy0, cx1, cy1];
             union_comp[0] = union_comp[0].min(r[0]);
             union_comp[1] = union_comp[1].min(r[1]);
             union_comp[2] = union_comp[2].max(r[2]);
@@ -6497,7 +6583,7 @@ impl MaterialLayerStack {
                 &comp_rects,
                 self.height_normal_strength,
             );
-            if seam_margin > 0 && !self.uv_seam_pairs.is_empty() && self.uv_inside_mask.len() == (w as usize) * (h as usize) {
+            if !self.uv_seam_pairs.is_empty() && self.uv_inside_mask.len() == (w as usize) * (h as usize) {
                 self.apply_3d_normal_seam_blend_tiles(&eval_tiles, is_full);
             }
         }
@@ -6608,6 +6694,17 @@ impl MaterialLayerStack {
             if inside[ia] == 0 || inside[ib] == 0 {
                 continue;
             }
+            // Only blend seam pairs whose BOTH endpoints were freshly recomposited in `eval_tiles`
+            // (prevents 2nd-hop untouched tiles from ever drifting across incremental strokes!).
+            if !is_full {
+                let txa = ((ia % wu) >> DIRTY_TILE_SHIFT) as u32;
+                let tya = ((ia / wu) >> DIRTY_TILE_SHIFT) as u32;
+                let txb = ((ib % wu) >> DIRTY_TILE_SHIFT) as u32;
+                let tyb = ((ib / wu) >> DIRTY_TILE_SHIFT) as u32;
+                if !eval_tiles.is_tile_dirty(txa, tya) || !eval_tiles.is_tile_dirty(txb, tyb) {
+                    continue;
+                }
+            }
             let mid_bc = [
                 0.5 * (self.composite.base_color.data[ia][0] + self.composite.base_color.data[ib][0]),
                 0.5 * (self.composite.base_color.data[ia][1] + self.composite.base_color.data[ib][1]),
@@ -6628,7 +6725,9 @@ impl MaterialLayerStack {
 
         // Accumulate deduplicated per-pixel weighted blend targets so overlapping seam samples never
         // overwrite each other in loop order or smear high-contrast stroke edges.
-        let mut accum: HashMap<usize, ([f32; 3], f32, f32, f32, [f32; 3], f32)> = HashMap::with_capacity(snapshots.len() * 2);
+        // `step == 0` (exact paired 3D seam texels) converges to exact C0 continuity (`blend_w = 1.0`),
+        // while interior `step >= 1` gently feathers without smearing parallel stroke edges.
+        let mut accum: HashMap<usize, ([f32; 3], f32, f32, f32, [f32; 3], f32, f32)> = HashMap::with_capacity(snapshots.len() * 2);
         for (pi, mid_bc, mid_mt, mid_rg, mid_ht, mid_em) in snapshots {
             let pair = self.uv_seam_pairs[pi as usize];
             let ia = pair.idx_a as usize;
@@ -6647,14 +6746,14 @@ impl MaterialLayerStack {
             ];
             for (ex0, ey0, tx0, ty0, inward) in endpoints {
                 for step in 0..=rad {
-                    let wt = if step == 0 { 0.5 } else { smoothstep01(1.0 - step as f32 * inv_rad) * 0.2 };
+                    let wt = if step == 0 { 1.0 } else { smoothstep01(1.0 - step as f32 * inv_rad) * 0.25 };
                     let fs = step as f32;
                     let px = (ex0 as f32 + inward[0] * fs).round() as i32;
                     let py = (ey0 as f32 + inward[1] * fs).round() as i32;
                     if px >= 0 && px < w && py >= 0 && py < h && (px / tile_w) == tx0 && (py / tile_h) == ty0 {
                         let idx = py as usize * wu + px as usize;
                         if step == 0 || inside[idx] != 0 {
-                            let e = accum.entry(idx).or_insert(([0.0; 3], 0.0, 0.0, 0.0, [0.0; 3], 0.0));
+                            let e = accum.entry(idx).or_insert(([0.0; 3], 0.0, 0.0, 0.0, [0.0; 3], 0.0, 0.0));
                             e.0[0] += mid_bc[0] * wt;
                             e.0[1] += mid_bc[1] * wt;
                             e.0[2] += mid_bc[2] * wt;
@@ -6665,15 +6764,18 @@ impl MaterialLayerStack {
                             e.4[1] += mid_em[1] * wt;
                             e.4[2] += mid_em[2] * wt;
                             e.5 += wt;
+                            if wt > e.6 {
+                                e.6 = wt;
+                            }
                         }
                     }
                 }
             }
         }
-        for (idx, (bc_s, mt_s, rg_s, ht_s, em_s, w_sum)) in accum {
+        for (idx, (bc_s, mt_s, rg_s, ht_s, em_s, w_sum, max_wt)) in accum {
             if w_sum <= 1e-6 { continue; }
             let inv_w = 1.0 / w_sum;
-            let blend_w = w_sum.min(0.5);
+            let blend_w = max_wt.clamp(0.0, 1.0);
             if do_bc {
                 blend4(&mut self.composite.base_color.data[idx], [bc_s[0] * inv_w, bc_s[1] * inv_w, bc_s[2] * inv_w, 1.0], blend_w);
             }
@@ -6723,6 +6825,13 @@ impl MaterialLayerStack {
             if inside[ia] == 0 || inside[ib] == 0 {
                 continue;
             }
+            let a_dirty = is_full
+                || eval_tiles.is_tile_dirty(((ia % wu) >> DIRTY_TILE_SHIFT) as u32, ((ia / wu) >> DIRTY_TILE_SHIFT) as u32);
+            let b_dirty = is_full
+                || eval_tiles.is_tile_dirty(((ib % wu) >> DIRTY_TILE_SHIFT) as u32, ((ib / wu) >> DIRTY_TILE_SHIFT) as u32);
+            if !a_dirty && !b_dirty {
+                continue;
+            }
             let na = self.composite.normal.data[ia];
             let nb = self.composite.normal.data[ib];
             let (ax, ay) = (na[0] * 2.0 - 1.0, na[1] * 2.0 - 1.0);
@@ -6731,19 +6840,28 @@ impl MaterialLayerStack {
             let ba = ax * pair.in_a[0] + ay * pair.in_a[1];
             let tb = bx * pair.dir_b[0] + by * pair.dir_b[1];
             let bb = -(bx * pair.in_b[0] + by * pair.in_b[1]);
-            let t_mid = 0.5 * (ta + tb);
-            let b_mid = 0.5 * (ba + bb);
-            let nax = (t_mid * pair.dir_a[0] + b_mid * pair.in_a[0]).clamp(-0.98, 0.98);
-            let nay = (t_mid * pair.dir_a[1] + b_mid * pair.in_a[1]).clamp(-0.98, 0.98);
-            let naz = (1.0 - nax * nax - nay * nay).max(0.01).sqrt();
-            self.composite.normal.data[ia] = [nax * 0.5 + 0.5, nay * 0.5 + 0.5, naz * 0.5 + 0.5, 1.0];
-
-            let nbx = (t_mid * pair.dir_b[0] - b_mid * pair.in_b[0]).clamp(-0.98, 0.98);
-            let nby = (t_mid * pair.dir_b[1] - b_mid * pair.in_b[1]).clamp(-0.98, 0.98);
-            let nbz = (1.0 - nbx * nbx - nby * nby).max(0.01).sqrt();
-            self.composite.normal.data[ib] = [nbx * 0.5 + 0.5, nby * 0.5 + 0.5, nbz * 0.5 + 0.5, 1.0];
-            self.last_eval_tiles.mark_rect((ia % wu) as u32, (ia / wu) as u32, (ia % wu) as u32 + 1, (ia / wu) as u32 + 1);
-            self.last_eval_tiles.mark_rect((ib % wu) as u32, (ib / wu) as u32, (ib % wu) as u32 + 1, (ib / wu) as u32 + 1);
+            // When only one endpoint was freshly recomposited (2nd-hop partner tile), mirror the untouched
+            // already-stitched neighbor normal instead of re-averaging it so incremental eval is 100% idempotent!
+            let (t_mid, b_mid) = match (a_dirty, b_dirty) {
+                (true, true) => (0.5 * (ta + tb), 0.5 * (ba + bb)),
+                (true, false) => (tb, bb),
+                (false, true) => (ta, ba),
+                (false, false) => continue,
+            };
+            if a_dirty {
+                let nax = (t_mid * pair.dir_a[0] + b_mid * pair.in_a[0]).clamp(-0.98, 0.98);
+                let nay = (t_mid * pair.dir_a[1] + b_mid * pair.in_a[1]).clamp(-0.98, 0.98);
+                let naz = (1.0 - nax * nax - nay * nay).max(0.01).sqrt();
+                self.composite.normal.data[ia] = [nax * 0.5 + 0.5, nay * 0.5 + 0.5, naz * 0.5 + 0.5, 1.0];
+                self.last_eval_tiles.mark_rect((ia % wu) as u32, (ia / wu) as u32, (ia % wu) as u32 + 1, (ia / wu) as u32 + 1);
+            }
+            if b_dirty {
+                let nbx = (t_mid * pair.dir_b[0] - b_mid * pair.in_b[0]).clamp(-0.98, 0.98);
+                let nby = (t_mid * pair.dir_b[1] - b_mid * pair.in_b[1]).clamp(-0.98, 0.98);
+                let nbz = (1.0 - nbx * nbx - nby * nby).max(0.01).sqrt();
+                self.composite.normal.data[ib] = [nbx * 0.5 + 0.5, nby * 0.5 + 0.5, nbz * 0.5 + 0.5, 1.0];
+                self.last_eval_tiles.mark_rect((ib % wu) as u32, (ib / wu) as u32, (ib % wu) as u32 + 1, (ib / wu) as u32 + 1);
+            }
         }
     }
 
@@ -9215,5 +9333,89 @@ mod symmetry_and_artifact_tests {
         let min_white = stack2.composite.base_color.data.iter().map(|c| c[0].min(c[1]).min(c[2])).fold(1.0f32, f32::min);
         assert!(min_white > 0.99, "Soft 2D white brush over white fill must never create a dark premultiplication fringe (min={min_white})");
         assert!(stack2.undo(), "2D paint stroke must undo cleanly");
+    }
+
+    #[test]
+    fn seam_blend_partner_tiles_stay_idempotent_with_fresh_gutters() {
+        let mut mesh = make_uv_sphere(1.0, 24, 16);
+        mesh.uv_smart_project(0.95, 0.02);
+        mesh.ensure_ray_bvh();
+
+        let mut stack = MaterialLayerStack::new(256, 256);
+        stack.seam_blend_px = 2;
+        stack.add_fill_layer("Base", [0.8, 0.8, 0.8, 1.0], 0.0, 0.5, 0.5);
+        let pid = stack.add_paint_layer("Paint");
+        stack.sync_uv_gutter(&mesh);
+        stack.evaluate_full();
+
+        let brush = MultiChannelBrush {
+            channels: PbrChannelMask::BASE_COLOR.union(PbrChannelMask::HEIGHT),
+            base_color: [0.05, 0.25, 0.85, 1.0],
+            height: 0.85,
+            radius: 0.35,
+            strength: 0.8,
+            falloff: FalloffCurve::Smooth,
+            ..Default::default()
+        };
+        // Repeatedly dab on a seam location using incremental `evaluate_dirty`!
+        for _ in 0..4 {
+            stack.paint_3d_material_ribbon(&mesh, pid, &[[0.7, 0.7, 0.0]], brush, None, 1.0, [0.0; 3], 1, 1, false);
+            stack.evaluate_dirty();
+        }
+        let inc_bc = stack.composite.base_color.data.clone();
+        let inc_nr = stack.composite.normal.data.clone();
+
+        // Compare against a fresh full evaluation — must match with zero cumulative seam drift or stale gutters!
+        stack.evaluate_full();
+        let max_bc_diff = inc_bc
+            .iter()
+            .zip(stack.composite.base_color.data.iter())
+            .map(|(a, b)| (a[0] - b[0]).abs().max((a[1] - b[1]).abs()).max((a[2] - b[2]).abs()))
+            .fold(0.0f32, f32::max);
+        let max_nr_diff = inc_nr
+            .iter()
+            .zip(stack.composite.normal.data.iter())
+            .map(|(a, b)| (a[0] - b[0]).abs().max((a[1] - b[1]).abs()).max((a[2] - b[2]).abs()))
+            .fold(0.0f32, f32::max);
+        assert!(max_bc_diff < 1e-4, "Partner seam tiles & gutters drifted during incremental paint! max_bc_diff={max_bc_diff}");
+        assert!(max_nr_diff < 1e-3, "Partner seam normal maps drifted during incremental paint! max_nr_diff={max_nr_diff}");
+    }
+
+    #[test]
+    fn bake_corner_colors_preserves_sharp_3mf_triangle_boundaries() {
+        let mut geom = GeometryStore::default();
+        // Two triangles sharing edge (1, 2): tri 0 = (0,1,2), tri 1 = (1,3,2).
+        geom.px = vec![0.0, 1.0, 0.0, 1.0];
+        geom.py = vec![0.0, 0.0, 1.0, 1.0];
+        geom.pz = vec![0.0, 0.0, 0.0, 0.0];
+        geom.tri_indices = vec![0, 1, 2, 1, 3, 2];
+        let mut mesh = Mesh::from_parts("Sharp3MF", geom, None);
+        mesh.attrs.set_column(
+            AttrDomain::Corner,
+            semantic::UV0,
+            AttrColumn::Vec2(vec![
+                [0.1, 0.1], [0.9, 0.1], [0.1, 0.9],
+                [0.9, 0.1], [0.9, 0.9], [0.1, 0.9],
+            ]),
+        );
+        // Tri 0 pure red, Tri 1 pure blue — even though they share vertices 1 & 2!
+        mesh.attrs.set_column(
+            AttrDomain::Corner,
+            semantic::COLOR0,
+            AttrColumn::Vec4(vec![
+                [1.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 1.0],
+                [0.0, 0.0, 1.0, 1.0], [0.0, 0.0, 1.0, 1.0], [0.0, 0.0, 1.0, 1.0],
+            ]),
+        );
+        let mut stack = MaterialLayerStack::new(128, 128);
+        stack.add_fill_layer("Base", [0.5, 0.5, 0.5, 1.0], 0.0, 0.5, 0.5);
+        let pid = stack.add_paint_layer("Imported");
+        assert!(stack.bake_vertex_colors_to_layer(&mesh, pid));
+        stack.evaluate_full();
+        // Interior of tri 0 near (0.25, 0.25) must be pure red; interior of tri 1 near (0.75, 0.75) pure blue!
+        let c0 = stack.composite.base_color.data[32 * 128 + 32];
+        let c1 = stack.composite.base_color.data[96 * 128 + 96];
+        assert!(c0[0] > 0.95 && c0[2] < 0.01, "Tri 0 must stay pure red without vertex-averaging bleed: {c0:?}");
+        assert!(c1[2] > 0.95 && c1[0] < 0.01, "Tri 1 must stay pure blue without vertex-averaging bleed: {c1:?}");
     }
 }

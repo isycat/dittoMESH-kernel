@@ -12,6 +12,7 @@
 use std::collections::BTreeMap;
 
 use crate::material_graph::{ColorDepth, PbrTextureSet, Tex2D, f16_to_f32, f32_to_f16, linear_to_srgb, srgb_to_linear};
+pub use crate::webp_io::{decode_webp, encode_webp_lossless, is_webp};
 
 // ============================================================================
 // CRC32 + Adler32 + Full RFC 1951 INFLATE / Zlib Encode-Decode

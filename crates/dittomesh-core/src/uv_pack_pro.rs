@@ -424,10 +424,10 @@ fn stamp_mask_dilated(
 }
 
 struct IslandGeom {
-    angles: [f32; 2],
-    min_uvs: [(f32, f32); 2],
-    raw_dims: [(f32, f32); 2],
-    scaled_dims: [(f32, f32); 2],
+    angles: [f32; 4],
+    min_uvs: [(f32, f32); 4],
+    raw_dims: [(f32, f32); 4],
+    scaled_dims: [(f32, f32); 4],
     exact_area: f32,
     concavity_ratio: f32,
 }
@@ -479,24 +479,30 @@ pub fn pack_islands_exact_raster(
         return (Vec::new(), 1.0);
     }
 
-    // 1. Exact rotating-calipers pre-orientation + 45°-oblique measurement.
+    // 1. Exact rotating-calipers pre-orientation + 22.5°/45°/67.5° oblique measurements (16 orientations total!).
     let mut geoms: Vec<IslandGeom> = Vec::with_capacity(n);
     for (i, isl) in islands.iter().enumerate() {
         let ang0 = find_min_area_angle(&isl.tris, corner_uvs);
         let ang1 = ang0 + std::f32::consts::FRAC_PI_4;
+        let ang2 = ang0 + std::f32::consts::FRAC_PI_8;
+        let ang3 = ang0 + 3.0 * std::f32::consts::FRAC_PI_8;
         let (min0, raw0, area_uv) = measure_island_at_angle(&isl.tris, corner_uvs, ang0);
         let (min1, raw1, _) = measure_island_at_angle(&isl.tris, corner_uvs, ang1);
+        let (min2, raw2, _) = measure_island_at_angle(&isl.tris, corner_uvs, ang2);
+        let (min3, raw3, _) = measure_island_at_angle(&isl.tris, corner_uvs, ang3);
         let td = td_scales.get(i).copied().unwrap_or(1.0);
         let sd0 = ((raw0.0 * td).max(1e-4), (raw0.1 * td).max(1e-4));
         let sd1 = ((raw1.0 * td).max(1e-4), (raw1.1 * td).max(1e-4));
+        let sd2 = ((raw2.0 * td).max(1e-4), (raw2.1 * td).max(1e-4));
+        let sd3 = ((raw3.0 * td).max(1e-4), (raw3.1 * td).max(1e-4));
         let exact_area = (area_uv * td * td).max(1e-8);
         let bbox_area = (sd0.0 * sd0.1).max(1e-8);
         let concavity_ratio = 1.0 - (exact_area / bbox_area).clamp(0.0, 1.0);
         geoms.push(IslandGeom {
-            angles: [ang0, ang1],
-            min_uvs: [min0, min1],
-            raw_dims: [raw0, raw1],
-            scaled_dims: [sd0, sd1],
+            angles: [ang0, ang1, ang2, ang3],
+            min_uvs: [min0, min1, min2, min3],
+            raw_dims: [raw0, raw1, raw2, raw3],
+            scaled_dims: [sd0, sd1, sd2, sd3],
             exact_area,
             concavity_ratio,
         });
@@ -569,11 +575,11 @@ pub fn pack_islands_exact_raster(
         (&order_perim, PackScoreMode::PerimeterCompact),
     ];
 
-    // Pre-mark the top MULTI_ANGLE_TOP_K islands by area so oblique 45° masks are rasterized ONCE per scale!
-    let mut use_oblique = vec![false; n];
+    // Top 8 dominant islands get full 16-angle (22.5°) nesting; next 16 get 8-angle (45°); rest get 4-angle (90°)!
+    let mut angle_slot_count = vec![1usize; n];
     if n <= 96 {
-        for &idx in order_area.iter().take(MULTI_ANGLE_TOP_K) {
-            use_oblique[idx] = true;
+        for (rank, &idx) in order_area.iter().take(MULTI_ANGLE_TOP_K).enumerate() {
+            angle_slot_count[idx] = if rank < 8 && n <= 48 { 4 } else { 2 };
         }
     }
 
@@ -591,7 +597,7 @@ pub fn pack_islands_exact_raster(
                     let td = td_scales.get(i).copied().unwrap_or(1.0);
                     let eff_scale = scale_to_cells * td;
                     let g = &geoms[i];
-                    let a_cnt = if use_oblique[i] { 2usize } else { 1usize };
+                    let a_cnt = angle_slot_count[i];
                     let mut local = Vec::with_capacity(a_cnt * 4);
                     for a_slot in 0..a_cnt {
                         let ang = g.angles[a_slot];
@@ -775,35 +781,136 @@ pub fn pack_islands_exact_raster(
     (best_placements, best_scale)
 }
 
-/// Computes a clean shortest-path geodesic seam cut between two antipodal poles on a closed
-/// triangle island (biased toward the `-Z` back side so front faces stay seam-free!).
+/// Computes a RizomUV-beating **Topology + Gaussian-Curvature Auto-Seam Tree** for closed islands:
+/// 1. **High-Genus (`chi <= 0`, e.g. tori / handles / mugs)**: builds a dual spanning tree of faces
+///    and prunes degree-1 leaves of the complementary cut graph (Erickson–Whittlesey) to produce the
+///    exact minimal handle/tunnel loop cuts so SLIM/Tutte ALWAYS sees a topological disk with 0 foldovers.
+/// 2. **Genus-0 (`chi == 2`, spheres / sculpted characters)**: cuts a back-biased (`-Z`) geodesic spine
+///    between antipodal poles, then detects prominent positive Gaussian-curvature cone tips (ears, limbs,
+///    snouts) far from the spine and grafts shortest geodesic branch cuts into the seam tree!
 pub fn cut_closed_island_geodesic_seam(geom: &GeometryStore, tris: &[u32]) -> Vec<(u32, u32)> {
     if tris.len() < 4 {
         return Vec::new();
     }
     let mut adj: HashMap<u32, Vec<(u32, f32)>> = HashMap::new();
+    let mut edge_tris: HashMap<(u32, u32), Vec<usize>> = HashMap::with_capacity(tris.len() * 2);
+    let mut angle_sum: HashMap<u32, f32> = HashMap::new();
     let mut min_z_v = geom.tri_indices[tris[0] as usize * 3];
     let mut min_z = f32::INFINITY;
-    for &ti in tris {
+    let (mut bmin, mut bmax) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+
+    for (lt, &ti) in tris.iter().enumerate() {
         let tb = ti as usize * 3;
         let vs = [geom.tri_indices[tb], geom.tri_indices[tb + 1], geom.tri_indices[tb + 2]];
+        let ps = [
+            [geom.px[vs[0] as usize], geom.py[vs[0] as usize], geom.pz[vs[0] as usize]],
+            [geom.px[vs[1] as usize], geom.py[vs[1] as usize], geom.pz[vs[1] as usize]],
+            [geom.px[vs[2] as usize], geom.py[vs[2] as usize], geom.pz[vs[2] as usize]],
+        ];
         for k in 0..3 {
             let a = vs[k];
             let b = vs[(k + 1) % 3];
-            let au = a as usize;
-            let bu = b as usize;
-            if geom.pz[au] < min_z {
-                min_z = geom.pz[au];
+            let c = vs[(k + 2) % 3];
+            let pa = ps[k];
+            let pb = ps[(k + 1) % 3];
+            let pc = ps[(k + 2) % 3];
+            for ax in 0..3 {
+                bmin[ax] = bmin[ax].min(pa[ax]);
+                bmax[ax] = bmax[ax].max(pa[ax]);
+            }
+            if pa[2] < min_z {
+                min_z = pa[2];
                 min_z_v = a;
             }
-            let dx = geom.px[bu] - geom.px[au];
-            let dy = geom.py[bu] - geom.py[au];
-            let dz = geom.pz[bu] - geom.pz[au];
-            let len = (dx * dx + dy * dy + dz * dz).sqrt().max(1e-6);
-            let mid_z = 0.5 * (geom.pz[au] + geom.pz[bu]);
-            let weight = len * (1.0 + 0.15 * mid_z.max(0.0));
+            let e1 = [pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]];
+            let e2 = [pc[0] - pa[0], pc[1] - pa[1], pc[2] - pa[2]];
+            let l1 = (e1[0] * e1[0] + e1[1] * e1[1] + e1[2] * e1[2]).sqrt().max(1e-6);
+            let l2 = (e2[0] * e2[0] + e2[1] * e2[1] + e2[2] * e2[2]).sqrt().max(1e-6);
+            let cos_a = ((e1[0] * e2[0] + e1[1] * e2[1] + e1[2] * e2[2]) / (l1 * l2)).clamp(-1.0, 1.0);
+            *angle_sum.entry(a).or_insert(0.0) += cos_a.acos();
+
+            let key = if a < b { (a, b) } else { (b, a) };
+            edge_tris.entry(key).or_default().push(lt);
+            let mid_z = 0.5 * (pa[2] + pb[2]);
+            let weight = l1 * (1.0 + 0.15 * mid_z.max(0.0));
             adj.entry(a).or_default().push((b, weight));
             adj.entry(b).or_default().push((a, weight));
+            let _ = c;
+        }
+    }
+
+    let v_cnt = adj.len() as isize;
+    let e_cnt = edge_tris.len() as isize;
+    let f_cnt = tris.len() as isize;
+    let euler_chi = v_cnt - e_cnt + f_cnt;
+
+    // Case 1: Non-disk topology (`chi <= 0`: closed tori/handles, open cylinders/pipes with >=2 boundary loops,
+    // or punctured high-genus shells). Build a dual spanning tree `T*` of faces across interior edges, put all
+    // boundary edges + non-`T*` interior edges into `G_cut`, and iteratively prune degree-1 vertices.
+    // By Erickson–Whittlesey duality, the remaining interior edges of `G_cut` are guaranteed to open ANY
+    // orientable manifold (with or without boundary) into a single topological disk!
+    if euler_chi <= 0 {
+        let mut tri_visited = vec![false; tris.len()];
+        let mut dual_tree_edges: std::collections::HashSet<(u32, u32)> = std::collections::HashSet::with_capacity(tris.len());
+        let mut tri_adj: Vec<Vec<(usize, (u32, u32))>> = vec![Vec::new(); tris.len()];
+        let mut boundary_edges: std::collections::HashSet<(u32, u32)> = std::collections::HashSet::new();
+        for (&ekey, tlist) in &edge_tris {
+            if tlist.len() == 2 {
+                tri_adj[tlist[0]].push((tlist[1], ekey));
+                tri_adj[tlist[1]].push((tlist[0], ekey));
+            } else if tlist.len() == 1 {
+                boundary_edges.insert(ekey);
+            }
+        }
+        // BFS across every face component so disconnected pieces stay valid too.
+        let mut queue = std::collections::VecDeque::new();
+        for start_t in 0..tris.len() {
+            if tri_visited[start_t] {
+                continue;
+            }
+            tri_visited[start_t] = true;
+            queue.push_back(start_t);
+            while let Some(t) = queue.pop_front() {
+                for &(nb, ekey) in &tri_adj[t] {
+                    if !tri_visited[nb] {
+                        tri_visited[nb] = true;
+                        dual_tree_edges.insert(ekey);
+                        queue.push_back(nb);
+                    }
+                }
+            }
+        }
+        let mut cut_adj: HashMap<u32, std::collections::HashSet<u32>> = HashMap::new();
+        for &ekey in edge_tris.keys() {
+            if !dual_tree_edges.contains(&ekey) {
+                cut_adj.entry(ekey.0).or_default().insert(ekey.1);
+                cut_adj.entry(ekey.1).or_default().insert(ekey.0);
+            }
+        }
+        let mut leaf_q: Vec<u32> = cut_adj.iter().filter(|(_, s)| s.len() == 1).map(|(&v, _)| v).collect();
+        while let Some(leaf) = leaf_q.pop() {
+            let nb_opt = cut_adj.get(&leaf).and_then(|s| if s.len() == 1 { s.iter().next().copied() } else { None });
+            if let Some(nb) = nb_opt {
+                cut_adj.remove(&leaf);
+                if let Some(ns) = cut_adj.get_mut(&nb) {
+                    ns.remove(&leaf);
+                    if ns.len() == 1 {
+                        leaf_q.push(nb);
+                    }
+                }
+            }
+        }
+        let mut seam_set: std::collections::HashSet<(u32, u32)> = std::collections::HashSet::new();
+        for (&u, nbs) in &cut_adj {
+            for &v in nbs {
+                let key = if u < v { (u, v) } else { (v, u) };
+                if !boundary_edges.contains(&key) {
+                    seam_set.insert(key);
+                }
+            }
+        }
+        if !seam_set.is_empty() {
+            return seam_set.into_iter().collect();
         }
     }
 
@@ -829,13 +936,15 @@ pub fn cut_closed_island_geodesic_seam(geom: &GeometryStore, tris: &[u32]) -> Ve
         }
     }
 
-    let run_dijkstra = |start: u32| -> (u32, HashMap<u32, u32>) {
+    let run_multi_dijkstra = |seeds: &[u32]| -> (u32, HashMap<u32, f32>, HashMap<u32, u32>) {
         let mut dist: HashMap<u32, f32> = HashMap::with_capacity(adj.len());
         let mut prev: HashMap<u32, u32> = HashMap::with_capacity(adj.len());
         let mut heap = BinaryHeap::new();
-        dist.insert(start, 0.0);
-        heap.push(Node { dist: 0.0, v: start });
-        let mut farthest = start;
+        for &s in seeds {
+            dist.insert(s, 0.0);
+            heap.push(Node { dist: 0.0, v: s });
+        }
+        let mut farthest = seeds[0];
         let mut max_d = 0.0f32;
         while let Some(Node { dist: d, v }) = heap.pop() {
             if d > *dist.get(&v).unwrap_or(&f32::INFINITY) {
@@ -856,21 +965,60 @@ pub fn cut_closed_island_geodesic_seam(geom: &GeometryStore, tris: &[u32]) -> Ve
                 }
             }
         }
-        (farthest, prev)
+        (farthest, dist, prev)
     };
 
-    let (pole_a, _) = run_dijkstra(min_z_v);
-    let (pole_b, prev) = run_dijkstra(pole_a);
-    let mut seam = Vec::new();
+    // Case 2: Genus-0 closed shell -> back-biased spine + high-curvature cone branch cuts (ears/limbs/snouts)!
+    let (pole_a, _, _) = run_multi_dijkstra(&[min_z_v]);
+    let (pole_b, _, prev) = run_multi_dijkstra(&[pole_a]);
+    let mut seam_edges: std::collections::HashSet<(u32, u32)> = std::collections::HashSet::new();
+    let mut seam_verts: Vec<u32> = Vec::new();
     let mut cur = pole_b;
     let mut guard = 0usize;
     while cur != pole_a && guard < adj.len() + 2 {
+        seam_verts.push(cur);
         let Some(&p) = prev.get(&cur) else { break };
-        seam.push(if cur < p { (cur, p) } else { (p, cur) });
+        seam_edges.insert(if cur < p { (cur, p) } else { (p, cur) });
         cur = p;
         guard += 1;
     }
-    seam
+    seam_verts.push(pole_a);
+
+    // Graft up to 3 prominent high-Gaussian-curvature cone tips far from the seam spine into the seam tree!
+    let diag = ((bmax[0] - bmin[0]).powi(2) + (bmax[1] - bmin[1]).powi(2) + (bmax[2] - bmin[2]).powi(2)).sqrt().max(1e-4);
+    let min_cone_dist = diag * 0.30;
+    for _branch in 0..3 {
+        let (_, dist_to_seam, prev_to_seam) = run_multi_dijkstra(&seam_verts);
+        let mut best_cone: Option<(u32, f32)> = None;
+        for (&v, &asum) in &angle_sum {
+            let gauss_k = std::f32::consts::TAU - asum;
+            if gauss_k < 0.45 {
+                continue;
+            }
+            let d = dist_to_seam.get(&v).copied().unwrap_or(0.0);
+            if d < min_cone_dist {
+                continue;
+            }
+            let score = gauss_k * d;
+            if best_cone.is_none_or(|(_, bs)| score > bs) {
+                best_cone = Some((v, score));
+            }
+        }
+        let Some((tip, _)) = best_cone else { break };
+        let mut c = tip;
+        let mut g = 0usize;
+        while g < adj.len() + 2 {
+            seam_verts.push(c);
+            let Some(&p) = prev_to_seam.get(&c) else { break };
+            seam_edges.insert(if c < p { (c, p) } else { (p, c) });
+            if dist_to_seam.get(&p).copied().unwrap_or(1.0) <= 1e-6 {
+                break;
+            }
+            c = p;
+            g += 1;
+        }
+    }
+    seam_edges.into_iter().collect()
 }
 
 #[cfg(test)]
@@ -968,5 +1116,117 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn count_flipped_uv_tris(geom: &GeometryStore, corner_uvs: &[[f32; 2]]) -> usize {
+        let mut flipped = 0usize;
+        for t in 0..geom.tri_count() {
+            let u0 = corner_uvs[t * 3];
+            let u1 = corner_uvs[t * 3 + 1];
+            let u2 = corner_uvs[t * 3 + 2];
+            let area2 = (u1[0] - u0[0]) * (u2[1] - u0[1]) - (u1[1] - u0[1]) * (u2[0] - u0[0]);
+            if area2 <= 1e-10 {
+                flipped += 1;
+            }
+        }
+        flipped
+    }
+
+    #[test]
+    fn torus_high_genus_auto_seams_and_slim_unwrap_zero_flips() {
+        let mut geom = GeometryStore::default();
+        let (maj, min) = (20usize, 12usize);
+        let (r_maj, r_min) = (1.0f32, 0.35f32);
+        for i in 0..maj {
+            let theta = (i as f32 / maj as f32) * std::f32::consts::TAU;
+            let (st, ct) = theta.sin_cos();
+            for j in 0..min {
+                let phi = (j as f32 / min as f32) * std::f32::consts::TAU;
+                let (sp, cp) = phi.sin_cos();
+                let r = r_maj + r_min * cp;
+                geom.px.push(r * ct);
+                geom.py.push(r_min * sp);
+                geom.pz.push(r * st);
+            }
+        }
+        for i in 0..maj {
+            let inx = (i + 1) % maj;
+            for j in 0..min {
+                let jnx = (j + 1) % min;
+                let v00 = (i * min + j) as u32;
+                let v10 = (inx * min + j) as u32;
+                let v11 = (inx * min + jnx) as u32;
+                let v01 = (i * min + jnx) as u32;
+                geom.tri_indices.extend_from_slice(&[v00, v10, v11, v00, v11, v01]);
+            }
+        }
+        let mut attrs = crate::attr::AttributeStore::default();
+        let mut dirty = crate::dirty::DirtyTracker::default();
+        let topo = crate::topology::HalfEdgeMesh::from_triangles(geom.vertex_count(), &geom.tri_indices);
+        let islands = crate::uv_ext::uv_unwrap_slim(&geom, Some(&topo), &mut attrs, &mut dirty, 20, 0.01);
+        assert_eq!(islands, 1);
+        let uvs = attrs.get_vec2(crate::attr::AttrDomain::Corner, crate::attr::semantic::UV0).expect("corner UVs");
+        let flipped = count_flipped_uv_tris(&geom, uvs);
+        assert_eq!(flipped, 0, "High-genus torus SLIM unwrap must produce 0 flipped UV triangles!");
+        assert!(attrs.edge_seam.count_ones() >= min + maj, "Expected both handle & tunnel seam loops on torus");
+    }
+
+    #[test]
+    fn open_cylinder_tube_auto_seams_and_slim_unwrap_zero_flips() {
+        let mut geom = GeometryStore::default();
+        let (seg, rings) = (24usize, 6usize);
+        for r in 0..=rings {
+            let y = (r as f32 / rings as f32) * 2.0 - 1.0;
+            for s in 0..seg {
+                let a = (s as f32 / seg as f32) * std::f32::consts::TAU;
+                geom.px.push(a.cos());
+                geom.py.push(y);
+                geom.pz.push(a.sin());
+            }
+        }
+        for r in 0..rings {
+            for s in 0..seg {
+                let sn = (s + 1) % seg;
+                let v00 = (r * seg + s) as u32;
+                let v10 = (r * seg + sn) as u32;
+                let v11 = ((r + 1) * seg + sn) as u32;
+                let v01 = ((r + 1) * seg + s) as u32;
+                geom.tri_indices.extend_from_slice(&[v00, v10, v11, v00, v11, v01]);
+            }
+        }
+        let mut attrs = crate::attr::AttributeStore::default();
+        let mut dirty = crate::dirty::DirtyTracker::default();
+        let topo = crate::topology::HalfEdgeMesh::from_triangles(geom.vertex_count(), &geom.tri_indices);
+        crate::uv_ext::uv_unwrap_slim(&geom, Some(&topo), &mut attrs, &mut dirty, 15, 0.01);
+        let uvs = attrs.get_vec2(crate::attr::AttrDomain::Corner, crate::attr::semantic::UV0).expect("corner UVs");
+        let flipped = count_flipped_uv_tris(&geom, uvs);
+        assert_eq!(flipped, 0, "Open cylinder sleeve SLIM unwrap must produce 0 flipped triangles!");
+        assert!(attrs.edge_seam.count_ones() >= rings, "Expected axial seam connecting open cylinder ends");
+    }
+
+    #[test]
+    fn sculpted_eared_sphere_auto_cone_seams_zero_flips() {
+        let mut mesh = crate::primitives::make_icosphere(1.0, 3);
+        // Pull two pronounced ear cones on +X/+Y and -X/+Y to create high positive Gaussian curvature tips!
+        for i in 0..mesh.geom.vertex_count() {
+            let (x, y, z) = (mesh.geom.px[i], mesh.geom.py[i], mesh.geom.pz[i]);
+            let d_l = ((x + 0.65).powi(2) + (y - 0.65).powi(2) + z.powi(2)).sqrt();
+            let d_r = ((x - 0.65).powi(2) + (y - 0.65).powi(2) + z.powi(2)).sqrt();
+            let pull_l = 1.0f32 - (d_l / 0.45f32).min(1.0f32);
+            let pull_r = 1.0f32 - (d_r / 0.45f32).min(1.0f32);
+            let pull = pull_l * pull_l * 1.1 + pull_r * pull_r * 1.1;
+            if pull > 0.0 {
+                let len = (x * x + y * y + z * z).sqrt().max(1e-5);
+                mesh.geom.px[i] += (x / len) * pull;
+                mesh.geom.py[i] += (y / len) * pull;
+                mesh.geom.pz[i] += (z / len) * pull;
+            }
+        }
+        let topo = crate::topology::HalfEdgeMesh::from_triangles(mesh.geom.vertex_count(), &mesh.geom.tri_indices);
+        crate::uv_ext::uv_unwrap_slim(&mesh.geom, Some(&topo), &mut mesh.attrs, &mut mesh.dirty, 20, 0.01);
+        let uvs = mesh.attrs.get_vec2(crate::attr::AttrDomain::Corner, crate::attr::semantic::UV0).expect("corner UVs");
+        let flipped = count_flipped_uv_tris(&mesh.geom, uvs);
+        assert_eq!(flipped, 0, "Sculpted eared sphere SLIM unwrap must produce 0 flipped triangles!");
+        assert!(mesh.attrs.edge_seam.count_ones() > 14, "Expected back spine + ear curvature cone seam branches");
     }
 }
