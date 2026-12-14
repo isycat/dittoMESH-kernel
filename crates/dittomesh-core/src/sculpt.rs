@@ -227,7 +227,7 @@ impl SculptStroke {
         let mut total_leaves = 0u32;
         let mut total_modified = 0u32;
         let mut dirty_ranges: Vec<DirtyRange> = Vec::new();
-        let mut dirty_tris: Vec<u32> = Vec::new();
+        let mut dirty_boundary_verts: Vec<u32> = Vec::new();
 
         if !matches!(params.kind, BrushKind::Mask | BrushKind::WeightPaint | BrushKind::FaceSet) {
             geom.ensure_vert_tris();
@@ -588,19 +588,14 @@ impl SculptStroke {
                     let leaf = pbvh.leaves[li as usize];
                     if res.modified_count > 0 {
                         total_modified += res.modified_count;
-                        // Expand leaf AABB to cover cross-leaf boundary triangles in `leaf_tris` so PBVH raycasts are 100% exact!
+                        // Expand leaf AABB using precomputed O(perimeter) 1-ring boundary vertices!
                         let mut aabb = Aabb::from_zig(res);
-                        let v_start = leaf.vert_start as usize;
-                        let v_end = v_start + leaf.vert_count as usize;
-                        for &t in pbvh.leaf_tris_slice(li as usize) {
-                            let base = t as usize * 3;
-                            for c in 0..3 {
-                                let vi = geom.tri_indices[base + c] as usize;
-                                if vi < v_start || vi >= v_end {
-                                    aabb.expand_point([geom.px[vi], geom.py[vi], geom.pz[vi]]);
-                                }
-                            }
+                        let bnd = pbvh.leaf_boundary_verts_slice(li as usize);
+                        for &vi in bnd {
+                            let v = vi as usize;
+                            aabb.expand_point([geom.px[v], geom.py[v], geom.pz[v]]);
                         }
+                        dirty_boundary_verts.extend_from_slice(bnd);
                         pbvh.set_leaf_aabb(li as usize, aabb);
                         dirty_ranges.push(DirtyRange::new(leaf.vert_start, leaf.vert_count));
                         dirty.mark_vertex_range(
@@ -610,7 +605,6 @@ impl SculptStroke {
                                 .union(DirtyFlags::NORMALS)
                                 .union(DirtyFlags::RENDER_PACKED),
                         );
-                        dirty_tris.extend_from_slice(pbvh.leaf_tris_slice(li as usize));
                     }
                 }
             }
@@ -638,16 +632,12 @@ impl SculptStroke {
                 }
                 if leaf_mod > 0 {
                     total_modified += leaf_mod;
-                    let v_end = s + cnt;
-                    for &t in pbvh.leaf_tris_slice(li as usize) {
-                        let base = t as usize * 3;
-                        for ci in 0..3 {
-                            let vi = geom.tri_indices[base + ci] as usize;
-                            if vi < s || vi >= v_end {
-                                aabb.expand_point([geom.px[vi], geom.py[vi], geom.pz[vi]]);
-                            }
-                        }
+                    let bnd = pbvh.leaf_boundary_verts_slice(li as usize);
+                    for &vi in bnd {
+                        let v = vi as usize;
+                        aabb.expand_point([geom.px[v], geom.py[v], geom.pz[v]]);
                     }
+                    dirty_boundary_verts.extend_from_slice(bnd);
                     pbvh.set_leaf_aabb(li as usize, aabb);
                     dirty_ranges.push(DirtyRange::new(leaf.vert_start, leaf.vert_count));
                     dirty.mark_vertex_range(
@@ -657,7 +647,6 @@ impl SculptStroke {
                             .union(DirtyFlags::NORMALS)
                             .union(DirtyFlags::RENDER_PACKED),
                     );
-                    dirty_tris.extend_from_slice(pbvh.leaf_tris_slice(li as usize));
                 }
             }
         }
@@ -665,7 +654,11 @@ impl SculptStroke {
         if total_modified > 0 {
             pbvh.refit_hierarchy();
             DirtyTracker::coalesce_ranges(&mut dirty_ranges);
-            let boundary_ranges = geom.recompute_normals_for_ranges(&dirty_ranges, &dirty_tris);
+            let boundary_ranges = geom.recompute_normals_for_ranges_with_boundary(
+                &dirty_ranges,
+                &[],
+                Some(&dirty_boundary_verts),
+            );
             let nrm_flags = DirtyFlags::NORMALS.union(DirtyFlags::RENDER_PACKED);
             for br in boundary_ranges {
                 dirty.mark_vertex_range(br.start, br.count, nrm_flags);

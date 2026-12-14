@@ -86,7 +86,12 @@ pub fn parallel_for<F: Fn(usize, usize) + Sync>(total: usize, min_chunk: usize, 
     }
 
     static CALLER_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    let _caller_guard = CALLER_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap();
+    let Ok(_caller_guard) = CALLER_LOCK.get_or_init(|| Mutex::new(())).try_lock() else {
+        // Pool is already busy with another concurrent or outer parallel_for: run inline immediately
+        // instead of stalling interactive threads or deadlocking on nested calls.
+        f(0, total);
+        return;
+    };
 
     let chunk = (total / (pool.num_threads * 2)).max(min_chunk).max(1);
     let job = Job {

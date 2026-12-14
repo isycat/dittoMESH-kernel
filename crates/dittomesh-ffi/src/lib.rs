@@ -292,6 +292,18 @@ pub unsafe extern "C" fn dm_mesh_create_icosphere(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mesh_create_quad_sphere(
+    scene: *mut DmScene,
+    radius: f32,
+    subdivisions: u32,
+) -> u64 {
+    if scene.is_null() {
+        return DM_INVALID_MESH_ID;
+    }
+    unsafe { (*scene).inner.add_mesh(primitives::make_quad_sphere(radius, subdivisions)) }
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mesh_create_torus(
     scene: *mut DmScene,
     major_radius: f32,
@@ -1524,6 +1536,63 @@ pub unsafe extern "C" fn dm_mesh_set_vertex_colors(
         dittomesh_core::attr::AttrColumn::Vec4(cols),
     );
     mesh.dirty.attribute_generation = mesh.dirty.attribute_generation.wrapping_add(1);
+    1
+}
+
+/// Sets per-triangle-corner RGBA colors (`3 * tri_count` corners) so multi-color 3MF triangle
+/// boundaries stay razor-sharp when baked into Paint layers (also syncs averaged vertex colors).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mesh_set_corner_colors(
+    scene: *mut DmScene,
+    mesh_id: u64,
+    rgba_floats: *const f32,
+    corner_count: u32,
+) -> i32 {
+    if scene.is_null() || rgba_floats.is_null() {
+        return 0;
+    }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else {
+        return 0;
+    };
+    let expected = mesh.geom.tri_count() * 3;
+    if corner_count as usize != expected || expected == 0 {
+        return 0;
+    }
+    let raw = unsafe { slice::from_raw_parts(rgba_floats, expected * 4) };
+    let mut corner_cols = Vec::with_capacity(expected);
+    for chunk in raw.chunks_exact(4) {
+        corner_cols.push([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    }
+    let vc = mesh.geom.vertex_count();
+    let mut vsum = vec![[0.0f32; 4]; vc];
+    let mut vcnt = vec![0u32; vc];
+    for (ci, &col) in corner_cols.iter().enumerate() {
+        let v = mesh.geom.tri_indices[ci] as usize;
+        if v < vc {
+            for k in 0..4 {
+                vsum[v][k] += col[k];
+            }
+            vcnt[v] += 1;
+        }
+    }
+    let mut vert_cols = vec![[1.0f32; 4]; vc];
+    for v in 0..vc {
+        if vcnt[v] > 0 {
+            let inv = 1.0 / vcnt[v] as f32;
+            vert_cols[v] = [vsum[v][0] * inv, vsum[v][1] * inv, vsum[v][2] * inv, vsum[v][3] * inv];
+        }
+    }
+    mesh.attrs.set_column(
+        dittomesh_core::attr::AttrDomain::Corner,
+        dittomesh_core::attr::semantic::COLOR0,
+        dittomesh_core::attr::AttrColumn::Vec4(corner_cols),
+    );
+    mesh.attrs.set_column(
+        dittomesh_core::attr::AttrDomain::Vertex,
+        dittomesh_core::attr::semantic::COLOR0,
+        dittomesh_core::attr::AttrColumn::Vec4(vert_cols),
+    );
+    mesh.dirty.mark_attribute_dirty(dittomesh_core::dirty::DirtyFlags::COLORS_PAINT, None);
     1
 }
 
@@ -5374,9 +5443,36 @@ pub unsafe extern "C" fn dm_mesh_surface_consume_dirty_ranges(
     if sc.dirty_render_ranges.is_empty() {
         return 0;
     }
-    if out_ranges.is_null() || sc.dirty_render_ranges.len() > max_ranges as usize {
+    if out_ranges.is_null() || max_ranges == 0 {
         sc.dirty_render_ranges.clear();
         return -1;
+    }
+    let max_r = max_ranges as usize;
+    if sc.dirty_render_ranges.len() > max_r {
+        // Greedily merge the closest adjacent dirty ranges until within `max_ranges` instead of
+        // unnecessarily falling back to a full VBO upload when boundary normals scatter tiny ranges.
+        dittomesh_core::dirty::DirtyTracker::coalesce_ranges(&mut sc.dirty_render_ranges);
+        while sc.dirty_render_ranges.len() > max_r {
+            let mut best_i = 0usize;
+            let mut best_gap = u32::MAX;
+            for i in 0..(sc.dirty_render_ranges.len() - 1) {
+                let gap = sc.dirty_render_ranges[i + 1]
+                    .start
+                    .saturating_sub(sc.dirty_render_ranges[i].end());
+                if gap < best_gap {
+                    best_gap = gap;
+                    best_i = i;
+                }
+            }
+            let next = sc.dirty_render_ranges.remove(best_i + 1);
+            let cur = &mut sc.dirty_render_ranges[best_i];
+            cur.count = next.end().max(cur.end()) - cur.start;
+        }
+        let merged_total: usize = sc.dirty_render_ranges.iter().map(|r| r.count as usize).sum();
+        if merged_total >= sc.vertices.len() / 2 {
+            sc.dirty_render_ranges.clear();
+            return -1;
+        }
     }
     let count = sc.dirty_render_ranges.len();
     for (i, r) in sc.dirty_render_ranges.iter().enumerate() {
@@ -8420,6 +8516,55 @@ mod tests {
             assert!(replayed >= 1, "Re-projection must replay recorded 3D brush strokes onto new resolution/UDIMs");
 
             dm_mat_stack_destroy(ustack);
+            dm_scene_destroy(scene);
+        }
+    }
+
+    #[test]
+    fn consecutive_sculpt_dabs_stay_localized_for_partial_vbo_upload() {
+        unsafe {
+            let scene = dm_scene_create();
+            let id = dm_mesh_create_cube(scene, 2.0);
+            assert!(dm_edit_subdivide_catmull_clark(scene, id, 6).vert_count > 0);
+            assert_eq!(dm_mesh_set_mode(scene, id, 2), 1); // MeshMode::Sculpt
+            let mut view = std::mem::zeroed::<DmSurfaceRenderView>();
+            assert_eq!(dm_mesh_sync_surface_render_view(scene, id, &mut view), 1);
+            assert!(view.vertex_count >= 24_000, "Expected >= 24k verts, got {}", view.vertex_count);
+            let mut buf = [DirtyRange::default(); 32];
+            // Initial rebuild consumes full VBO upload (-1).
+            let init_cnt = dm_mesh_surface_consume_dirty_ranges(scene, id, buf.as_mut_ptr(), 32);
+            assert_eq!(init_cnt, -1);
+
+            let bp = DmBrushParams {
+                kind: 0,
+                radius: 0.22,
+                strength: 0.35,
+                falloff: 0,
+                invert: 0,
+                secondary: 0.0,
+                symmetry: 0,
+                radial_x: 1,
+                radial_y: 1,
+                radial_z: 1,
+            };
+            assert_eq!(dm_sculpt_begin_stroke(scene, id, 0, 0.0, 0.0, 1.0), 1);
+            for step in 0..20usize {
+                let angle = (step as f32) * 0.06;
+                let px = angle.sin();
+                let pz = angle.cos();
+                dm_sculpt_stroke_to(scene, id, px, 0.0, pz, px, 0.0, pz, &bp, 0.15);
+                assert_eq!(dm_mesh_sync_surface_render_view(scene, id, &mut view), 1);
+                let cnt = dm_mesh_surface_consume_dirty_ranges(scene, id, buf.as_mut_ptr(), 32);
+                assert!(cnt > 0, "Dab {step} fell back to full VBO upload (cnt={cnt}) instead of localized dirty ranges!");
+                let dab_dirty: u32 = buf[..cnt as usize].iter().map(|r| r.count).sum();
+                assert!(dab_dirty > 0, "Dab {step} should report touched vertices");
+                assert!(
+                    dab_dirty < view.vertex_count / 4,
+                    "Dab {step} dirty vertices ({dab_dirty}) must stay below {}",
+                    view.vertex_count / 4
+                );
+            }
+            dm_sculpt_end_stroke(scene, id);
             dm_scene_destroy(scene);
         }
     }

@@ -74,6 +74,9 @@ pub struct Pbvh {
     pub leaf_max_z: Vec<f32>,
     /// Flat per-leaf incident triangle list for exact raycasting and localized normal updates.
     pub leaf_tris: Vec<u32>,
+    /// Precomputed 1-ring exterior boundary vertices per leaf (O(perimeter) normal updates across PBVH borders!).
+    pub leaf_boundary_verts: Vec<u32>,
+    pub leaf_boundary_offsets: Vec<u32>,
     /// Flat binary hierarchy built over contiguous leaf ranges (speeds up culling when leaf_count > 64).
     nodes: Vec<BvhNode>,
     pub valid: bool,
@@ -128,6 +131,16 @@ impl Pbvh {
         let leaf = self.leaves[leaf_idx];
         let s = leaf.tri_offset as usize;
         &self.leaf_tris[s..s + leaf.tri_count as usize]
+    }
+
+    #[inline]
+    pub fn leaf_boundary_verts_slice(&self, leaf_idx: usize) -> &[u32] {
+        if leaf_idx + 1 >= self.leaf_boundary_offsets.len() {
+            return &[];
+        }
+        let s = self.leaf_boundary_offsets[leaf_idx] as usize;
+        let e = self.leaf_boundary_offsets[leaf_idx + 1] as usize;
+        &self.leaf_boundary_verts[s..e]
     }
 
     /// Rebuilds the PBVH with optional O(N) Morton-Z-curve spatial vertex reordering so each leaf is
@@ -200,11 +213,17 @@ impl Pbvh {
         self.leaf_tris.resize(offsets[leaf_count] as usize, 0);
         let mut cursors = offsets[..leaf_count].to_vec();
 
+        // Precompute each leaf's deduplicated 1-ring exterior boundary vertices ONCE at PBVH build time
+        // so sculpt dabs update cross-leaf normals in O(perimeter) instead of scanning every interior vertex!
+        let mut per_leaf_bnd: Vec<Vec<u32>> = vec![Vec::new(); leaf_count];
         for t in 0..tri_total {
             let base = t * 3;
-            let la = (geom.tri_indices[base] as usize) / leaf_size;
-            let lb = (geom.tri_indices[base + 1] as usize) / leaf_size;
-            let lc = (geom.tri_indices[base + 2] as usize) / leaf_size;
+            let va = geom.tri_indices[base];
+            let vb = geom.tri_indices[base + 1];
+            let vc = geom.tri_indices[base + 2];
+            let la = (va as usize) / leaf_size;
+            let lb = (vb as usize) / leaf_size;
+            let lc = (vc as usize) / leaf_size;
             let tu = t as u32;
             self.leaf_tris[cursors[la] as usize] = tu;
             cursors[la] += 1;
@@ -216,6 +235,21 @@ impl Pbvh {
                 self.leaf_tris[cursors[lc] as usize] = tu;
                 cursors[lc] += 1;
             }
+            if la != lb || la != lc {
+                if lb != la { per_leaf_bnd[la].push(vb); per_leaf_bnd[lb].push(va); }
+                if lc != la { per_leaf_bnd[la].push(vc); per_leaf_bnd[lc].push(va); }
+                if lc != lb { per_leaf_bnd[lb].push(vc); per_leaf_bnd[lc].push(vb); }
+            }
+        }
+        self.leaf_boundary_verts.clear();
+        self.leaf_boundary_offsets.clear();
+        self.leaf_boundary_offsets.reserve(leaf_count + 1);
+        self.leaf_boundary_offsets.push(0);
+        for bnd in &mut per_leaf_bnd {
+            bnd.sort_unstable();
+            bnd.dedup();
+            self.leaf_boundary_verts.extend_from_slice(bnd);
+            self.leaf_boundary_offsets.push(self.leaf_boundary_verts.len() as u32);
         }
 
         self.leaves.resize(

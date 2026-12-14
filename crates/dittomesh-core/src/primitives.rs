@@ -626,3 +626,195 @@ fn get_mid(
     cache.insert(key, id);
     id
 }
+
+/// Builds a pole-free **Quad Sphere** (watertight all-quad cube-sphere using Everitt–Nowell equal-area
+/// projection) with exact analytical sphere normals and isotropic tileable corner UVs:
+/// - Zero polar pinch, zero radial triangle fan, and zero tangent singularity at `+Y`/`-Y` poles!
+/// - Continuous C0 tileable UVs across all 4 equatorial faces (`u in [0, 2]`) and front-to-poles (`+Z <-> ±Y`).
+/// Ideal for Material Preview spheres and isotropic sculpting/painting.
+pub fn make_quad_sphere(radius: f32, subdivisions: u32) -> Mesh {
+    let n = subdivisions.clamp(2, 64) as usize;
+    let r = radius.max(1e-4);
+
+    let faces: [([f32; 3], [f32; 3], [f32; 3], f32, f32); 6] = [
+        ([0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], 0.0, 0.25),   // +Z Front
+        ([1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0], 0.5, 0.25),  // +X Right
+        ([0.0, 0.0, -1.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], 1.0, 0.25), // -Z Back
+        ([-1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0], 1.5, 0.25),  // -X Left
+        ([0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, -1.0], 0.0, 0.75),  // +Y Top
+        ([0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], 0.0, -0.25), // -Y Bottom
+    ];
+
+    let mut vert_map: HashMap<(i32, i32, i32), u32> = HashMap::with_capacity(6 * n * n + 2);
+    let mut verts: Vec<[f32; 3]> = Vec::with_capacity(6 * n * n + 2);
+    let mut vert_uvs: Vec<[f32; 2]> = Vec::with_capacity(6 * n * n + 2);
+    let mut offsets: Vec<u32> = Vec::with_capacity(6 * n * n + 1);
+    let mut flat: Vec<u32> = Vec::with_capacity(6 * n * n * 4);
+    let mut quad_vids: Vec<[u32; 4]> = Vec::with_capacity(6 * n * n);
+    let mut quad_uvs: Vec<[[f32; 2]; 4]> = Vec::with_capacity(6 * n * n);
+    offsets.push(0);
+
+    let inv_n = 1.0 / n as f32;
+    for &(nf, rf, uf, u0, v0) in &faces {
+        let mut grid_vid = vec![0u32; (n + 1) * (n + 1)];
+        let mut grid_uv = vec![[0.0f32; 2]; (n + 1) * (n + 1)];
+        for iy in 0..=n {
+            let fy = iy as f32 * inv_n;
+            let ty = fy * 2.0 - 1.0;
+            for ix in 0..=n {
+                let fx = ix as f32 * inv_n;
+                let tx = fx * 2.0 - 1.0;
+                let cx = nf[0] + rf[0] * tx + uf[0] * ty;
+                let cy = nf[1] + rf[1] * tx + uf[1] * ty;
+                let cz = nf[2] + rf[2] * tx + uf[2] * ty;
+                let key = (
+                    (cx * n as f32).round() as i32,
+                    (cy * n as f32).round() as i32,
+                    (cz * n as f32).round() as i32,
+                );
+                let uv = [u0 + fx * 0.5, v0 + fy * 0.5];
+                let vid = *vert_map.entry(key).or_insert_with(|| {
+                    let x2 = cx * cx;
+                    let y2 = cy * cy;
+                    let z2 = cz * cz;
+                    let sx = cx * (1.0 - 0.5 * y2 - 0.5 * z2 + (y2 * z2) / 3.0).max(0.0).sqrt();
+                    let sy = cy * (1.0 - 0.5 * z2 - 0.5 * x2 + (z2 * x2) / 3.0).max(0.0).sqrt();
+                    let sz = cz * (1.0 - 0.5 * x2 - 0.5 * y2 + (x2 * y2) / 3.0).max(0.0).sqrt();
+                    let id = verts.len() as u32;
+                    verts.push([sx * r, sy * r, sz * r]);
+                    vert_uvs.push(uv);
+                    id
+                });
+                grid_vid[iy * (n + 1) + ix] = vid;
+                grid_uv[iy * (n + 1) + ix] = uv;
+            }
+        }
+        for iy in 0..n {
+            for ix in 0..n {
+                let i00 = iy * (n + 1) + ix;
+                let i10 = i00 + 1;
+                let i11 = i00 + (n + 1) + 1;
+                let i01 = i00 + (n + 1);
+                let qv = [grid_vid[i00], grid_vid[i10], grid_vid[i11], grid_vid[i01]];
+                let qu = [grid_uv[i00], grid_uv[i10], grid_uv[i11], grid_uv[i01]];
+                flat.extend_from_slice(&qv);
+                offsets.push(flat.len() as u32);
+                quad_vids.push(qv);
+                quad_uvs.push(qu);
+            }
+        }
+    }
+
+    let mut mesh = Mesh::from_polygons("QuadSphere", &verts, &offsets, &flat);
+    for i in 0..mesh.geom.vertex_count() {
+        let len = (mesh.geom.px[i].powi(2) + mesh.geom.py[i].powi(2) + mesh.geom.pz[i].powi(2)).sqrt().max(1e-12);
+        mesh.geom.nx[i] = mesh.geom.px[i] / len;
+        mesh.geom.ny[i] = mesh.geom.py[i] / len;
+        mesh.geom.nz[i] = mesh.geom.pz[i] / len;
+    }
+    // Bind exact corner UVs matching `topo.extract_triangles` diagonal split order!
+    let tc = mesh.geom.tri_count();
+    let mut tri_corner_uvs = vec![[0.0f32; 2]; tc * 3];
+    for t in 0..tc {
+        let fid = mesh.geom.tri_to_face[t] as usize;
+        let qv = quad_vids[fid];
+        let qu = quad_uvs[fid];
+        for k in 0..3 {
+            let vid = mesh.geom.tri_indices[t * 3 + k];
+            let pos = qv.iter().position(|&v| v == vid).unwrap_or(0);
+            tri_corner_uvs[t * 3 + k] = qu[pos];
+        }
+    }
+    if let AttrColumn::Vec2(col) =
+        mesh.attrs.ensure_column(AttrDomain::Vertex, semantic::UV0, AttrType::Vec2, verts.len())
+    {
+        *col = vert_uvs;
+    }
+    if let AttrColumn::Vec2(col) =
+        mesh.attrs.ensure_column(AttrDomain::Corner, semantic::UV0, AttrType::Vec2, tri_corner_uvs.len())
+    {
+        *col = tri_corner_uvs;
+    }
+    mesh
+}
+
+#[cfg(test)]
+mod sphere_uv_tests {
+    use super::*;
+
+    #[test]
+    fn quad_sphere_eliminates_uv_sphere_pole_singularity_and_keeps_uniform_texel_density() {
+        let mut qs = make_quad_sphere(1.15, 16);
+        let tc = qs.geom.tri_count();
+        assert_eq!(tc, 6 * 16 * 16 * 2);
+        let uvs = qs.attrs.uv0_corner().expect("quad sphere corner UVs");
+        assert_eq!(uvs.len(), tc * 3);
+
+        // 1. Verify outward 3D winding, consistent UV orientation (0 flipped UV tris), and uniform texel density!
+        let mut min_td = f32::INFINITY;
+        let mut max_td = 0.0f32;
+        for t in 0..tc {
+            let tb = t * 3;
+            let (a, b, c) = (
+                qs.geom.tri_indices[tb] as usize,
+                qs.geom.tri_indices[tb + 1] as usize,
+                qs.geom.tri_indices[tb + 2] as usize,
+            );
+            let p0 = [qs.geom.px[a], qs.geom.py[a], qs.geom.pz[a]];
+            let p1 = [qs.geom.px[b], qs.geom.py[b], qs.geom.pz[b]];
+            let p2 = [qs.geom.px[c], qs.geom.py[c], qs.geom.pz[c]];
+            let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+            let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+            let n = [
+                e1[1] * e2[2] - e1[2] * e2[1],
+                e1[2] * e2[0] - e1[0] * e2[2],
+                e1[0] * e2[1] - e1[1] * e2[0],
+            ];
+            let cen = [(p0[0] + p1[0] + p2[0]) / 3.0, (p0[1] + p1[1] + p2[1]) / 3.0, (p0[2] + p1[2] + p2[2]) / 3.0];
+            assert!(n[0] * cen[0] + n[1] * cen[1] + n[2] * cen[2] > 0.0, "Tri {t} must face outward");
+
+            let area3d = 0.5 * (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+            let u0 = uvs[tb];
+            let u1 = uvs[tb + 1];
+            let u2 = uvs[tb + 2];
+            let area_uv = 0.5 * ((u1[0] - u0[0]) * (u2[1] - u0[1]) - (u1[1] - u0[1]) * (u2[0] - u0[0]));
+            assert!(area_uv > 1e-8, "QuadSphere tri {t} must have positive non-flipped UV area, got {area_uv}");
+            let td = (area_uv / area3d.max(1e-12)).sqrt();
+            min_td = min_td.min(td);
+            max_td = max_td.max(td);
+        }
+        assert!(
+            max_td / min_td < 1.35,
+            "QuadSphere texel density ratio must stay uniform everywhere (< 1.35x), got {:.2}x",
+            max_td / min_td
+        );
+
+        // 2. Verify zero UV seam discontinuity at the +Y and -Y poles!
+        let mut sc = crate::viewport::SurfaceRenderCache::default();
+        sc.sync(&mut qs);
+        let pole_verts: Vec<usize> = (0..qs.geom.vertex_count())
+            .filter(|&v| qs.geom.px[v].abs() < 1e-4 && qs.geom.pz[v].abs() < 1e-4)
+            .collect();
+        assert_eq!(pole_verts.len(), 2, "Expected exact +Y and -Y pole vertices");
+        for &pv in &pole_verts {
+            let rv_cnt = sc.source_verts.iter().filter(|&&sv| sv as usize == pv).count();
+            assert_eq!(rv_cnt, 1, "QuadSphere pole vertex {pv} must have ZERO UV seam splits (got {rv_cnt})");
+        }
+
+        // 3. Contrast: verify UV Sphere preserves exact lat-long tool semantics (no flipped UV tris, exact pole normal).
+        let mut uvsph = make_uv_sphere(1.15, 48, 32);
+        let uv_c = uvsph.attrs.uv0_corner().expect("uv sphere corner UVs");
+        for t in 0..uvsph.geom.tri_count() {
+            let u0 = uv_c[t * 3];
+            let u1 = uv_c[t * 3 + 1];
+            let u2 = uv_c[t * 3 + 2];
+            let area_uv = (u1[0] - u0[0]) * (u2[1] - u0[1]) - (u1[1] - u0[1]) * (u2[0] - u0[0]);
+            assert!(area_uv < -1e-9, "UV sphere tri {t} must keep consistent non-folded UV orientation");
+        }
+        let mut sc2 = crate::viewport::SurfaceRenderCache::default();
+        sc2.sync(&mut uvsph);
+        // Pole vertex 0 has 48 split UV corners on a lat-long UV sphere — confirming why Material Preview needs QuadSphere!
+        let pole0_splits = sc2.source_verts.iter().filter(|&&sv| sv == 0).count();
+        assert_eq!(pole0_splits, 48);
+    }
+}

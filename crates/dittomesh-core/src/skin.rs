@@ -129,6 +129,23 @@ impl SkinData {
         if idx.len() != n || wts.len() != n {
             return false;
         }
+        // Guard against out-of-bounds bone indices (e.g. after deleting a bone from the skeleton).
+        let max_bone = idx
+            .iter()
+            .zip(wts.iter())
+            .flat_map(|(bi, bw)| (0..4).filter_map(|k| if bw[k] > 0.0 { Some(bi[k] as usize) } else { None }))
+            .max()
+            .unwrap_or(0);
+        let padded_bones;
+        let eff_bones: &[BoneMat3x4] = if max_bone >= bones.len() {
+            let mut v = Vec::with_capacity(max_bone + 1);
+            v.extend_from_slice(bones);
+            v.resize(max_bone + 1, BoneMat3x4::IDENTITY);
+            padded_bones = v;
+            &padded_bones
+        } else {
+            bones
+        };
 
         let rpx = self.rest_px.as_ptr() as usize;
         let rpy = self.rest_py.as_ptr() as usize;
@@ -138,7 +155,7 @@ impl SkinData {
         let rnz = self.rest_nz.as_ptr() as usize;
         let idx_p = idx.as_ptr() as usize;
         let wts_p = wts.as_ptr() as usize;
-        let bones_p = bones.as_ptr() as usize;
+        let bones_p = eff_bones.as_ptr() as usize;
         let opx = geom.px.as_mut_ptr() as usize;
         let opy = geom.py.as_mut_ptr() as usize;
         let opz = geom.pz.as_mut_ptr() as usize;
@@ -175,6 +192,7 @@ impl SkinData {
                 }
             }
         });
+        geom.recompute_aabb();
         dirty.mark_vertex_range(
             0,
             n as u32,
@@ -207,6 +225,22 @@ impl SkinData {
         if idx.len() != n || wts.len() != n {
             return false;
         }
+        let max_bone = idx
+            .iter()
+            .zip(wts.iter())
+            .flat_map(|(bi, bw)| (0..4).filter_map(|k| if bw[k] > 0.0 { Some(bi[k] as usize) } else { None }))
+            .max()
+            .unwrap_or(0);
+        let padded_bones;
+        let eff_bones: &[DualQuat] = if max_bone >= bones.len() {
+            let mut v = Vec::with_capacity(max_bone + 1);
+            v.extend_from_slice(bones);
+            v.resize(max_bone + 1, DualQuat::IDENTITY);
+            padded_bones = v;
+            &padded_bones
+        } else {
+            bones
+        };
 
         let rpx = self.rest_px.as_ptr() as usize;
         let rpy = self.rest_py.as_ptr() as usize;
@@ -216,7 +250,7 @@ impl SkinData {
         let rnz = self.rest_nz.as_ptr() as usize;
         let idx_p = idx.as_ptr() as usize;
         let wts_p = wts.as_ptr() as usize;
-        let bones_p = bones.as_ptr() as usize;
+        let bones_p = eff_bones.as_ptr() as usize;
         let opx = geom.px.as_mut_ptr() as usize;
         let opy = geom.py.as_mut_ptr() as usize;
         let opz = geom.pz.as_mut_ptr() as usize;
@@ -253,6 +287,7 @@ impl SkinData {
                 }
             }
         });
+        geom.recompute_aabb();
         dirty.mark_vertex_range(
             0,
             n as u32,
@@ -353,15 +388,6 @@ impl SkinData {
             }
         });
 
-        // If a connected mesh has ZERO visible vertices (e.g., bones placed completely outside), fall back to nearest bone.
-        let any_visible = target_bone.iter().any(|&b| b != u32::MAX);
-        if !any_visible {
-            for v in 0..vc {
-                target_bone[v] = fallback_bone[v];
-                h_diag[v] = 1.0 / (fallback_d2[v].max(min_d2) as f64);
-            }
-        }
-
         // 3. Build CSR clamped cotangent Laplacian `L_cot` + heat diagonal `H` (strict M-matrix: all weights in [0, 1]!).
         let mut adj_lists: Vec<Vec<u32>> = vec![Vec::new(); vc];
         for t in 0..tc {
@@ -372,6 +398,41 @@ impl SkinData {
                 let v = tri[(k + 1) % 3];
                 adj_lists[u as usize].push(v);
                 adj_lists[v as usize].push(u);
+            }
+        }
+        // Per-component visibility fallback: if ANY disconnected component (e.g. eyeball, floating armor,
+        // or multi-part pebble monster piece) has ZERO line-of-sight visible vertices, bind that component
+        // via nearest bone so it never receives all-zero weights while preserving visibility isolation elsewhere!
+        let mut comp_visited = vec![false; vc];
+        let mut comp_verts: Vec<usize> = Vec::new();
+        let mut comp_queue: Vec<usize> = Vec::new();
+        for start in 0..vc {
+            if comp_visited[start] {
+                continue;
+            }
+            comp_verts.clear();
+            comp_queue.clear();
+            comp_visited[start] = true;
+            comp_queue.push(start);
+            let mut comp_has_vis = false;
+            while let Some(u) = comp_queue.pop() {
+                comp_verts.push(u);
+                if target_bone[u] != u32::MAX {
+                    comp_has_vis = true;
+                }
+                for &nb in &adj_lists[u] {
+                    let nbu = nb as usize;
+                    if !comp_visited[nbu] {
+                        comp_visited[nbu] = true;
+                        comp_queue.push(nbu);
+                    }
+                }
+            }
+            if !comp_has_vis {
+                for &u in &comp_verts {
+                    target_bone[u] = fallback_bone[u];
+                    h_diag[u] = 1.0 / (fallback_d2[u].max(min_d2) as f64);
+                }
             }
         }
         let mut row_ptr = Vec::with_capacity(vc + 1);
@@ -633,4 +694,53 @@ fn point_to_segment_closest(p: [f32; 3], a: [f32; 3], b: [f32; 3]) -> (f32, [f32
     let dy = p[1] - c[1];
     let dz = p[2] - c[2];
     (dx * dx + dy * dy + dz * dz, c)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_weights_binds_occluded_disconnected_component_and_updates_aabb_safely() {
+        let sph_main = crate::primitives::make_icosphere(1.0, 2);
+        let sph_sat = crate::primitives::make_icosphere(0.4, 1);
+        let mut geom = GeometryStore::default();
+        let main_vc = sph_main.geom.vertex_count();
+        for i in 0..main_vc {
+            geom.px.push(sph_main.geom.px[i]);
+            geom.py.push(sph_main.geom.py[i]);
+            geom.pz.push(sph_main.geom.pz[i]);
+        }
+        geom.tri_indices.extend_from_slice(&sph_main.geom.tri_indices);
+        for i in 0..sph_sat.geom.vertex_count() {
+            geom.px.push(sph_sat.geom.px[i] + 4.0);
+            geom.py.push(sph_sat.geom.py[i]);
+            geom.pz.push(sph_sat.geom.pz[i]);
+        }
+        for &idx in &sph_sat.geom.tri_indices {
+            geom.tri_indices.push(idx + main_vc as u32);
+        }
+        geom.recompute_normals_full();
+        let mut attrs = AttributeStore::default();
+        let bones = [
+            ([0.0, -0.5, 0.0], [0.0, 0.5, 0.0]),
+            ([2.0, -0.2, 0.0], [2.0, 0.2, 0.0]),
+        ];
+        assert!(SkinData::compute_automatic_weights(&mut geom, &mut attrs, &bones, 6));
+        let Some(AttrColumn::Vec4(wts)) = attrs.get(AttrDomain::Vertex, semantic::SKIN_WEIGHTS4) else {
+            panic!("expected SKIN_WEIGHTS4");
+        };
+        for v in main_vc..geom.vertex_count() {
+            let s: f32 = wts[v].iter().sum();
+            assert!((s - 1.0).abs() < 1e-4, "Disconnected satellite vert {v} must be bound cleanly (sum={s})");
+        }
+
+        let mut skin = SkinData::default();
+        skin.capture_rest_pose(&geom);
+        let mut dirty = DirtyTracker::default();
+        let mut shifted = BoneMat3x4::IDENTITY;
+        shifted.tx = 10.0;
+        assert!(skin.evaluate_lbs(&mut geom, &attrs, &mut dirty, &[shifted]));
+        assert!(geom.aabb.max[0] > 9.5, "LBS deformation must update geom.aabb (got max_x={})", geom.aabb.max[0]);
+    }
 }

@@ -1011,6 +1011,8 @@ impl UvOverlayCache {
                         if mesh.attrs.edge_sharp.get(ei) { fl |= EDGE_FLAG_SHARP; }
                         if hm.edge_radial_count(e) == 1 { fl |= EDGE_FLAG_BOUNDARY; }
                     }
+                    let uv_key = if va < vb { (va as u32, vb as u32) } else { (vb as u32, va as u32) };
+                    if uv_cuts.contains(&uv_key) { fl |= EDGE_FLAG_UV_CUT; }
                     self.uv_edge_flags.push(fl);
                     he = next;
                     guard += 1;
@@ -1028,12 +1030,18 @@ impl UvOverlayCache {
                 let u0 = tri_uvs[t * 3];
                 let u1 = tri_uvs[t * 3 + 1];
                 let u2 = tri_uvs[t * 3 + 2];
+                let vs = [mesh.geom.tri_indices[t * 3], mesh.geom.tri_indices[t * 3 + 1], mesh.geom.tri_indices[t * 3 + 2]];
                 self.uv_edge_pairs.extend_from_slice(&[
                     u0[0], u0[1], u1[0], u1[1],
                     u1[0], u1[1], u2[0], u2[1],
                     u2[0], u2[1], u0[0], u0[1],
                 ]);
-                self.uv_edge_flags.extend_from_slice(&[0, 0, 0]);
+                for k in 0..3 {
+                    let a = vs[k];
+                    let b = vs[(k + 1) % 3];
+                    let key = if a < b { (a, b) } else { (b, a) };
+                    self.uv_edge_flags.push(if uv_cuts.contains(&key) { EDGE_FLAG_UV_CUT } else { 0 });
+                }
             }
         }
         self.cached_topo_gen = tgen;
