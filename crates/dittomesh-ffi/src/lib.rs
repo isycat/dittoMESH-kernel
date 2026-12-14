@@ -1956,6 +1956,38 @@ pub unsafe extern "C" fn dm_sculpt_layer_bake_all(scene: *mut DmScene, mesh_id: 
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_sculpt_layer_remove(scene: *mut DmScene, mesh_id: u64, layer_idx: u32) -> i32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    if mesh.sculpt_layers.active_layer != Some(layer_idx as usize) {
+        mesh.sculpt_layer_record_active();
+    }
+    if !mesh.sculpt_layers.remove_layer(layer_idx as usize) {
+        return 0;
+    }
+    i32::from(mesh.sculpt_layer_evaluate())
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_sculpt_layer_move(scene: *mut DmScene, mesh_id: u64, from_idx: u32, to_idx: u32) -> i32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.sculpt_layer_record_active();
+    if !mesh.sculpt_layers.move_layer(from_idx as usize, to_idx as usize) {
+        return 0;
+    }
+    i32::from(mesh.sculpt_layer_evaluate())
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_sculpt_layer_set_active(scene: *mut DmScene, mesh_id: u64, layer_idx: u32) -> i32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.sculpt_layer_record_active();
+    i32::from(mesh.sculpt_layers.set_active_layer(layer_idx as usize))
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_sculpt_mask_by_face_set(scene: *mut DmScene, mesh_id: u64, face_set_id: i32, value: f32) -> u32 {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
@@ -8647,6 +8679,63 @@ mod paint_archive_tests {
             assert!(dm_mat_stack_reproject_strokes(restored, scene, other, 64, 64, 1, 1) > 0);
             dm_mat_stack_destroy(stack);
             dm_mat_stack_destroy(restored);
+            dm_scene_destroy(scene);
+        }
+    }
+
+    #[test]
+    fn sculpt_layer_remove_move_and_set_active_update_stack_and_geometry() {
+        unsafe {
+            let scene = dm_scene_create();
+            let id = dm_mesh_create_cube(scene, 2.0);
+            let l0 = dm_sculpt_layer_add(scene, id, b"Layer A".as_ptr(), 7);
+            assert_eq!(l0, 0);
+            {
+                let mesh = (*scene).inner.get_mut(id).unwrap();
+                mesh.geom.py[0] += 1.0;
+            }
+            assert_eq!(dm_sculpt_layer_record_active(scene, id), 1);
+
+            let l1 = dm_sculpt_layer_add(scene, id, b"Layer B".as_ptr(), 7);
+            assert_eq!(l1, 1);
+            {
+                let mesh = (*scene).inner.get_mut(id).unwrap();
+                mesh.geom.py[0] += 2.0;
+            }
+            assert_eq!(dm_sculpt_layer_record_active(scene, id), 1);
+
+            // Reorder Layer B (1) -> 0: active layer follows Layer B to index 0
+            assert_eq!(dm_sculpt_layer_move(scene, id, 1, 0), 1);
+            {
+                let mesh = (*scene).inner.get(id).unwrap();
+                assert_eq!(mesh.sculpt_layers.layers[0].name, "Layer B");
+                assert_eq!(mesh.sculpt_layers.layers[1].name, "Layer A");
+                assert_eq!(mesh.sculpt_layers.active_layer, Some(0));
+            }
+
+            // Switch active back to Layer A (index 1), then delete Layer B (index 0)
+            assert_eq!(dm_sculpt_layer_set_active(scene, id, 1), 1);
+            assert_eq!(dm_sculpt_layer_remove(scene, id, 0), 1);
+            {
+                let mesh = (*scene).inner.get(id).unwrap();
+                assert_eq!(mesh.sculpt_layers.layers.len(), 1);
+                assert_eq!(mesh.sculpt_layers.layers[0].name, "Layer A");
+                assert_eq!(mesh.sculpt_layers.active_layer, Some(0));
+                // Base + Layer A (+1.0) remains; Layer B (+2.0) was discarded!
+                let base_y = mesh.sculpt_layers.base_py[0];
+                assert!((mesh.geom.py[0] - (base_y + 1.0)).abs() < 1e-4);
+            }
+
+            // Deleting the last remaining layer restores base geometry cleanly
+            assert_eq!(dm_sculpt_layer_remove(scene, id, 0), 1);
+            {
+                let mesh = (*scene).inner.get(id).unwrap();
+                assert!(mesh.sculpt_layers.layers.is_empty());
+                assert_eq!(mesh.sculpt_layers.active_layer, None);
+                let base_y = mesh.sculpt_layers.base_py[0];
+                assert!((mesh.geom.py[0] - base_y).abs() < 1e-4);
+            }
+
             dm_scene_destroy(scene);
         }
     }

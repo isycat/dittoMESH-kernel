@@ -282,6 +282,7 @@ record!(MultiChannelBrush {
 record!(RecordedPaintStroke {
     layer_id,
     brush,
+    hardness,
     alignment,
     tiling,
     sym_origin,
