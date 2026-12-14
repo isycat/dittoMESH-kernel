@@ -88,7 +88,88 @@ pub fn export_d3d_scene(scene: &Scene, skeleton: Option<&Skeleton>) -> Vec<u8> {
     if let Some(skel) = skeleton {
         write_skeleton(&mut out, skel);
     }
+    write_triangle_uvs(&mut out, scene);
     out
+}
+
+// A projected UV set can split the two sides of a quad diagonal. The original polygon record has
+// only one UV per corner and the importer may choose another diagonal. Keep the polygon data for
+// older readers, then preserve the exact triangle order and seam splits in an optional trailer.
+const TRIANGLE_UV_MAGIC: &[u8; 8] = b"D3DTRIUV";
+
+fn projected_uvs(mesh: &Mesh) -> Option<&[[f32; 2]]> {
+    let uv = mesh.attrs.uv0_corner()?;
+    let topo = mesh.topo.as_ref()?;
+    let geom = &mesh.geom;
+    (uv.len() == geom.tri_indices.len()
+        && geom.tri_count() != topo.live_face_count()
+        && geom.tri_to_face.len() == geom.tri_count()
+        && geom.tri_to_face.iter().all(|&face| {
+            (face as usize) < topo.total_face_slots() && topo.face_first_he[face as usize] != NONE
+        }))
+        .then_some(uv)
+}
+
+fn write_triangle_uvs(out: &mut Vec<u8>, scene: &Scene) {
+    let count = scene.meshes.values().filter(|mesh| projected_uvs(mesh).is_some()).count();
+    if count == 0 { return; }
+    out.extend_from_slice(TRIANGLE_UV_MAGIC);
+    write_u32(out, count as u32);
+    for (ordinal, mesh) in scene.meshes.values().enumerate() {
+        let Some(uv) = projected_uvs(mesh) else { continue; };
+        let topo = mesh.topo.as_ref().unwrap();
+        let mut face_ids = vec![NONE; topo.total_face_slots()];
+        for (i, face) in topo.face_alive.iter_ones().enumerate() {
+            face_ids[face as usize] = i as u32;
+        }
+        write_u32(out, ordinal as u32);
+        write_u32(out, mesh.geom.tri_count() as u32);
+        for (tri, indices) in mesh.geom.tri_indices.chunks_exact(3).enumerate() {
+            write_u32(out, face_ids[mesh.geom.tri_to_face[tri] as usize]);
+            for (j, &vertex) in indices.iter().enumerate() {
+                write_u32(out, vertex);
+                for value in uv[3 * tri + j] { write_f32(out, value); }
+            }
+        }
+    }
+}
+
+fn read_triangle_uvs(r: &mut Reader<'_>, meshes: &mut [Mesh]) -> Result<(), String> {
+    if !r.data[r.pos..].starts_with(TRIANGLE_UV_MAGIC) { return Ok(()); }
+    r.take(TRIANGLE_UV_MAGIC.len())?;
+    let count = r.read_u32()? as usize;
+    if count > meshes.len() { return Err("invalid UV mesh count".into()); }
+    let mut previous = None;
+    for _ in 0..count {
+        let ordinal = r.read_u32()? as usize;
+        if previous.is_some_and(|p| p >= ordinal) { return Err("invalid UV mesh order".into()); }
+        previous = Some(ordinal);
+        let mesh = meshes.get_mut(ordinal).ok_or("missing UV mesh")?;
+        let topo = mesh.topo.as_ref().ok_or("missing UV topology")?;
+        let tc = r.read_u32()? as usize;
+        if tc != mesh.geom.tri_count() { return Err("invalid UV triangle count".into()); }
+        let mut uv = Vec::with_capacity(tc * 3);
+        for t in 0..tc {
+            let face = r.read_u32()?;
+            let start = *topo.face_first_he.get(face as usize).ok_or("invalid UV face")?;
+            if start == NONE { return Err("empty UV face".into()); }
+            mesh.geom.tri_to_face[t] = face;
+            for index in &mut mesh.geom.tri_indices[3 * t..3 * t + 3] {
+                let v = r.read_u32()?;
+                let mut he = start;
+                while topo.he_origin[he as usize] != v {
+                    he = topo.he_next[he as usize];
+                    if he == start || he == NONE { return Err("invalid UV triangle vertex".into()); }
+                }
+                *index = v;
+                uv.push([r.read_f32()?, r.read_f32()?]);
+            }
+        }
+        mesh.attrs.set_column(AttrDomain::Corner, semantic::UV0, AttrColumn::Vec2(uv));
+        mesh.geom.adjacency = Default::default();
+        mesh.geom.recompute_normals_full();
+    }
+    Ok(())
 }
 
 fn write_mesh(out: &mut Vec<u8>, mesh: &Mesh) {
@@ -123,7 +204,23 @@ fn write_mesh(out: &mut Vec<u8>, mesh: &Mesh) {
     let fslots = mesh.attrs.get_u32(AttrDomain::Face, semantic::MATERIAL_SLOT);
 
     if let Some(hm) = mesh.topo.as_ref() {
-        let corner_uvs = mesh.attrs.uv0_corner();
+        let projected = projected_uvs(mesh).map(|uv| {
+            let mut corners = vec![[0.0; 2]; hm.total_corner_slots()];
+            for (t, indices) in mesh.geom.tri_indices.chunks_exact(3).enumerate() {
+                let face = mesh.geom.tri_to_face[t] as usize;
+                let start = hm.face_first_he[face];
+                let mut he = start;
+                while he != NONE {
+                    if let Some(i) = indices.iter().position(|&v| v == hm.he_origin[he as usize]) {
+                        corners[he as usize] = uv[3 * t + i];
+                    }
+                    he = hm.he_next[he as usize];
+                    if he == start { break; }
+                }
+            }
+            corners
+        });
+        let corner_uvs = projected.as_deref().or_else(|| mesh.attrs.uv0_corner());
         for f in hm.face_alive.iter_ones() {
             let start = hm.face_first_he[f as usize];
             if start == NONE {
@@ -304,13 +401,13 @@ pub fn import_d3d_scene(scene: &mut Scene, bytes: &[u8]) -> Result<(Vec<u64>, Op
     let mesh_count = r.read_u32()? as usize;
     let has_skel = r.read_u8()? != 0;
 
-    let mut ids = Vec::with_capacity(mesh_count);
+    let mut meshes = Vec::new();
     for _ in 0..mesh_count {
-        let mesh = read_mesh(&mut r)?;
-        ids.push(scene.add_mesh(mesh));
+        meshes.push(read_mesh(&mut r)?);
     }
     let skel = if has_skel { Some(read_skeleton(&mut r)?) } else { None };
-    Ok((ids, skel))
+    read_triangle_uvs(&mut r, &mut meshes)?;
+    Ok((meshes.into_iter().map(|mesh| scene.add_mesh(mesh)).collect(), skel))
 }
 
 fn read_mesh(r: &mut Reader<'_>) -> Result<Mesh, String> {
@@ -497,4 +594,29 @@ fn read_skeleton(r: &mut Reader<'_>) -> Result<Skeleton, String> {
         b.pose_scale = pose_scale;
     }
     Ok(skel)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn projected_quad_uvs_survive_scene_roundtrip() {
+        let mut mesh = crate::primitives::make_cube(2.0);
+        mesh.subdivide_catmull_clark(4);
+        mesh.ensure_topology();
+        mesh.uv_smart_project(0.95, 0.02);
+        let mut scene = Scene::new();
+        let id = scene.add_mesh(mesh);
+        let bytes = export_d3d_scene(&scene, None);
+        let mut loaded = Scene::new();
+        let (ids, _) = import_d3d_scene(&mut loaded, &bytes).unwrap();
+        let a = scene.get(id).unwrap();
+        let b = loaded.get(ids[0]).unwrap();
+        assert_eq!(a.geom.tri_indices, b.geom.tri_indices);
+        assert_eq!(a.extract_triangle_uvs(), b.extract_triangle_uvs());
+        assert_eq!(bytes, export_d3d_scene(&loaded, None));
+        assert!(import_d3d_scene(&mut loaded, &bytes[..bytes.len()-1]).is_err());
+        assert_eq!(loaded.meshes.len(), 1);
+    }
 }
