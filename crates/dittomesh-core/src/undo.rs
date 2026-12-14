@@ -219,7 +219,7 @@ fn apply_and_invert(
                         )
                     };
                     pbvh.set_leaf_aabb(leaf.leaf_index as usize, crate::geometry::Aabb::from_zig(r));
-                    dirty_tris.extend_from_slice(pbvh.leaf_tris_slice(leaf.leaf_index as usize));
+                    dirty_tris.extend_from_slice(pbvh.leaf_boundary_verts_slice(leaf.leaf_index as usize));
                 }
                 ranges.push(DirtyRange::new(leaf.start, leaf.count));
                 dirty.mark_vertex_range(
@@ -234,7 +234,11 @@ fn apply_and_invert(
                 pbvh.refit_hierarchy();
             }
             DirtyTracker::coalesce_ranges(&mut ranges);
-            let boundary_ranges = geom.recompute_normals_for_ranges(&ranges, &dirty_tris);
+            let boundary_ranges = geom.recompute_normals_for_ranges_with_boundary(
+                &ranges,
+                &[],
+                if pbvh.valid { Some(&dirty_tris) } else { None },
+            );
             let nrm_flags = DirtyFlags::NORMALS.union(DirtyFlags::RENDER_PACKED);
             for br in boundary_ranges {
                 dirty.mark_vertex_range(br.start, br.count, nrm_flags);

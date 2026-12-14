@@ -388,23 +388,27 @@ impl GeometryStore {
         }
     }
 
-    /// Localized O(dirty) normal recomputation for a list of dirty vertex ranges and their incident triangles,
-    /// ALSO expanding to include any 1-ring boundary vertices across PBVH leaf boundaries so sculpted regions
-    /// never exhibit stale-normal staircase seam lines!
-    /// Returns any newly-touched boundary vertex ranges (outside the input `ranges`) so callers can mark them dirty.
+    /// Localized O(dirty) normal recomputation for a list of dirty vertex ranges, optionally also
+    /// recomputing precomputed 1-ring exterior boundary vertices `extra_boundary_verts` (from `Pbvh`).
+    /// Returns coalesced boundary ranges outside `ranges` so callers can mark them dirty for GPU upload.
     pub fn recompute_normals_for_ranges(&mut self, ranges: &[DirtyRange], dirty_tris: &[u32]) -> Vec<DirtyRange> {
+        self.recompute_normals_for_ranges_with_boundary(ranges, dirty_tris, None)
+    }
+
+    /// O(dirty + perimeter) normal recomputation using precomputed PBVH leaf boundary vertices when available.
+    pub fn recompute_normals_for_ranges_with_boundary(
+        &mut self,
+        ranges: &[DirtyRange],
+        dirty_tris: &[u32],
+        precomputed_boundary: Option<&[u32]>,
+    ) -> Vec<DirtyRange> {
         let vc = self.vertex_count();
-        if ranges.is_empty() || dirty_tris.is_empty() || vc == 0 {
+        if ranges.is_empty() || (dirty_tris.is_empty() && precomputed_boundary.is_none()) || vc == 0 {
             return Vec::new();
         }
-        // Always ensure vertex->triangle CSR adjacency so the lock-free exact CSR path is used
-        // (never leaving adjacent-leaf boundary normals un-normalized or stale).
+        // Always ensure vertex->triangle CSR adjacency so the lock-free exact CSR path is used.
         self.ensure_vert_tris();
 
-        // Collect all topological 1-ring boundary vertices adjacent to ANY vertex in `ranges`
-        // (using `adjacency.vert_tris`, NOT just `dirty_tris`, because a triangle crossing a PBVH leaf
-        // boundary may be owned by the adjacent untouched leaf!).
-        let mut boundary_verts: Vec<u32> = Vec::new();
         let is_in_ranges = |v: u32| -> bool {
             ranges
                 .binary_search_by(|r| {
@@ -418,21 +422,39 @@ impl GeometryStore {
                 })
                 .is_ok()
         };
-        for r in ranges {
-            let s = (r.start as usize).min(vc);
-            let e = (r.end() as usize).min(vc);
-            for vi in s..e {
-                let ts = self.adjacency.vert_tri_offsets[vi] as usize;
-                let te = self.adjacency.vert_tri_offsets[vi + 1] as usize;
-                for &t in &self.adjacency.vert_tris[ts..te] {
-                    let tb = t as usize * 3;
-                    if tb + 2 >= self.tri_indices.len() {
-                        continue;
-                    }
-                    for k in 0..3 {
-                        let u = self.tri_indices[tb + k];
-                        if (u as usize) < vc && !is_in_ranges(u) {
-                            boundary_verts.push(u);
+
+        let mut boundary_verts: Vec<u32> = Vec::new();
+        if let Some(ext) = precomputed_boundary {
+            boundary_verts.reserve(ext.len());
+            for &u in ext {
+                if (u as usize) < vc && !is_in_ranges(u) {
+                    boundary_verts.push(u);
+                }
+            }
+        } else {
+            for r in ranges {
+                let rs = r.start;
+                let re = r.end();
+                let s = (rs as usize).min(vc);
+                let e = (re as usize).min(vc);
+                for vi in s..e {
+                    let ts = self.adjacency.vert_tri_offsets[vi] as usize;
+                    let te = self.adjacency.vert_tri_offsets[vi + 1] as usize;
+                    for &t in &self.adjacency.vert_tris[ts..te] {
+                        let tb = t as usize * 3;
+                        if tb + 2 >= self.tri_indices.len() {
+                            continue;
+                        }
+                        let u0 = self.tri_indices[tb];
+                        let u1 = self.tri_indices[tb + 1];
+                        let u2 = self.tri_indices[tb + 2];
+                        for u in [u0, u1, u2] {
+                            if u >= rs && u < re {
+                                continue;
+                            }
+                            if (u as usize) < vc && !is_in_ranges(u) {
+                                boundary_verts.push(u);
+                            }
                         }
                     }
                 }
@@ -445,8 +467,8 @@ impl GeometryStore {
             let mut rs = boundary_verts[0];
             let mut re = rs + 1;
             for &v in &boundary_verts[1..] {
-                if v == re {
-                    re += 1;
+                if v <= re + 16 {
+                    re = v + 1;
                 } else {
                     boundary_ranges.push(DirtyRange::new(rs, re - rs));
                     rs = v;
@@ -466,37 +488,67 @@ impl GeometryStore {
         let ny_p = self.ny.as_mut_ptr() as usize;
         let nz_p = self.nz.as_mut_ptr() as usize;
 
-        // Split all ranges (interior + 1-ring boundary) into 1024-vertex chunks for multi-core Zig recompute!
-        let mut chunks: Vec<(usize, usize)> = Vec::with_capacity((ranges.len() + boundary_ranges.len()) * 2);
-        for r in ranges.iter().chain(boundary_ranges.iter()) {
-            let mut s = r.start as usize;
-            let end = (r.end() as usize).min(vc);
-            while s < end {
-                let c = (end - s).min(1024);
-                chunks.push((s, c));
-                s += c;
-            }
-        }
+        let total_verts: usize = ranges
+            .iter()
+            .chain(boundary_ranges.iter())
+            .map(|r| (r.end() as usize).min(vc).saturating_sub(r.start as usize))
+            .sum();
 
-        parallel_for(chunks.len(), 4, |beg, end| {
-            for &(s, c) in &chunks[beg..end] {
-                unsafe {
-                    dm_zig_recompute_normals_range_csr(
-                        px_p as *const f32,
-                        py_p as *const f32,
-                        pz_p as *const f32,
-                        tri_p as *const u32,
-                        off_p as *const u32,
-                        vt_p as *const u32,
-                        nx_p as *mut f32,
-                        ny_p as *mut f32,
-                        nz_p as *mut f32,
-                        s,
-                        c,
-                    );
+        if total_verts < 2048 {
+            for r in ranges.iter().chain(boundary_ranges.iter()) {
+                let s = (r.start as usize).min(vc);
+                let c = (r.end() as usize).min(vc).saturating_sub(s);
+                if c > 0 {
+                    unsafe {
+                        dm_zig_recompute_normals_range_csr(
+                            px_p as *const f32,
+                            py_p as *const f32,
+                            pz_p as *const f32,
+                            tri_p as *const u32,
+                            off_p as *const u32,
+                            vt_p as *const u32,
+                            nx_p as *mut f32,
+                            ny_p as *mut f32,
+                            nz_p as *mut f32,
+                            s,
+                            c,
+                        );
+                    }
                 }
             }
-        });
+        } else {
+            // Split large coalesced dirty ranges into 1024-vertex chunks for multi-core Zig recompute!
+            let mut chunks: Vec<(usize, usize)> = Vec::with_capacity((ranges.len() + boundary_ranges.len()) * 2);
+            for r in ranges.iter().chain(boundary_ranges.iter()) {
+                let mut s = r.start as usize;
+                let end = (r.end() as usize).min(vc);
+                while s < end {
+                    let c = (end - s).min(1024);
+                    chunks.push((s, c));
+                    s += c;
+                }
+            }
+
+            parallel_for(chunks.len(), 4, |beg, end| {
+                for &(s, c) in &chunks[beg..end] {
+                    unsafe {
+                        dm_zig_recompute_normals_range_csr(
+                            px_p as *const f32,
+                            py_p as *const f32,
+                            pz_p as *const f32,
+                            tri_p as *const u32,
+                            off_p as *const u32,
+                            vt_p as *const u32,
+                            nx_p as *mut f32,
+                            ny_p as *mut f32,
+                            nz_p as *mut f32,
+                            s,
+                            c,
+                        );
+                    }
+                }
+            });
+        }
         boundary_ranges
     }
 

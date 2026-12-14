@@ -349,8 +349,9 @@ fn mask_fits(occ: &[[u64; RASTER_WORDS]; RASTER_GRID], mask: &IslandMask, ox: us
     true
 }
 
-/// Stamps `mask` onto `occ_dilated` at `(ox, oy)` with exact `margin_cells` separable bitwise dilation
-/// (runs ONLY ONCE per placed island — exact Minkowski separation with zero double-dilation!).
+/// Stamps `mask` onto `occ_dilated` at `(ox, oy)` with exact **Euclidean disk** bitwise dilation
+/// (eliminating `sqrt(2)` square-corner bloat around diagonal wedges while preserving exact `margin_cells`
+/// Euclidean separation with zero double-dilation!).
 fn stamp_mask_dilated(
     occ_dilated: &mut [[u64; RASTER_WORDS]; RASTER_GRID],
     mask: &IslandMask,
@@ -370,9 +371,34 @@ fn stamp_mask_dilated(
     let last_word = (grid_w - 1) >> 6;
     let last_mask = if (grid_w & 63) == 0 { !0u64 } else { (1u64 << (grid_w & 63)) - 1 };
 
-    let mut h_dil = vec![[0u64; RASTER_WORDS]; mask.h];
+    let dilate_row_1 = |row: &mut [u64; RASTER_WORDS]| {
+        let r0 = row[0];
+        let r1 = row[1];
+        let r2 = row[2];
+        let r3 = row[3];
+        let r4 = row[4];
+        row[0] = r0 | (r0 << 1) | (r0 >> 1) | (r1 << 63);
+        row[1] = r1 | (r1 << 1) | (r0 >> 63) | (r1 >> 1) | (r2 << 63);
+        row[2] = r2 | (r2 << 1) | (r1 >> 63) | (r2 >> 1) | (r3 << 63);
+        row[3] = r3 | (r3 << 1) | (r2 >> 63) | (r3 >> 1) | (r4 << 63);
+        row[4] = r4 | (r4 << 1) | (r3 >> 63) | (r4 >> 1);
+        row[last_word] &= last_mask;
+        for w in (last_word + 1)..RASTER_WORDS {
+            row[w] = 0;
+        }
+    };
+
+    // Precompute exact horizontal disk radius `rx(dy) = floor(sqrt(r^2 - dy^2))` for each `dy = 0..=r`.
+    let r = margin_cells.min(16);
+    let r2 = (r * r) as i32;
+    let mut rx_for_dy = [0usize; 17];
+    for dy in 0..=r {
+        let rem = (r2 - (dy * dy) as i32).max(0) as f32;
+        rx_for_dy[dy] = rem.sqrt().floor() as usize;
+    }
+
     for my in 0..mask.h {
-        let mut row = [0u64; RASTER_WORDS];
+        let mut base_row = [0u64; RASTER_WORDS];
         let mbase = my * wpr;
         for mw in 0..wpr {
             let bits = mrows[mbase + mw];
@@ -380,39 +406,28 @@ fn stamp_mask_dilated(
                 continue;
             }
             let tw = wshift + mw;
-            row[tw] |= bits << bshift;
+            base_row[tw] |= bits << bshift;
             if bshift > 0 && tw + 1 < RASTER_WORDS {
-                row[tw + 1] |= bits >> inv_shift;
+                base_row[tw + 1] |= bits >> inv_shift;
             }
         }
-        for _ in 0..margin_cells {
-            let r0 = row[0];
-            let r1 = row[1];
-            let r2 = row[2];
-            let r3 = row[3];
-            let r4 = row[4];
-            row[0] = r0 | (r0 << 1) | (r0 >> 1) | (r1 << 63);
-            row[1] = r1 | (r1 << 1) | (r0 >> 63) | (r1 >> 1) | (r2 << 63);
-            row[2] = r2 | (r2 << 1) | (r1 >> 63) | (r2 >> 1) | (r3 << 63);
-            row[3] = r3 | (r3 << 1) | (r2 >> 63) | (r3 >> 1) | (r4 << 63);
-            row[4] = r4 | (r4 << 1) | (r3 >> 63) | (r4 >> 1);
-            row[last_word] &= last_mask;
-            for w in (last_word + 1)..RASTER_WORDS {
-                row[w] = 0;
-            }
-        }
-        h_dil[my] = row;
-    }
-
-    for my in 0..mask.h {
-        let row = h_dil[my];
-        if (row[0] | row[1] | row[2] | row[3] | row[4]) == 0 {
+        if (base_row[0] | base_row[1] | base_row[2] | base_row[3] | base_row[4]) == 0 {
             continue;
         }
+        // Build progressive horizontal dilations `h_step[0..=r]` ONCE per row (O(r) shifts!).
+        let mut h_step = [[0u64; RASTER_WORDS]; 17];
+        h_step[0] = base_row;
+        for k in 1..=r {
+            let mut next = h_step[k - 1];
+            dilate_row_1(&mut next);
+            h_step[k] = next;
+        }
         let cy = oy + my;
-        let y0 = cy.saturating_sub(margin_cells).max(min_y);
-        let y1 = (cy + margin_cells + 1).min(max_y_excl);
+        let y0 = cy.saturating_sub(r).max(min_y);
+        let y1 = (cy + r + 1).min(max_y_excl);
         for dst_y in y0..y1 {
+            let dy = dst_y.abs_diff(cy);
+            let row = h_step[rx_for_dy[dy]];
             let dst = &mut occ_dilated[dst_y];
             dst[0] |= row[0];
             dst[1] |= row[1];
@@ -458,6 +473,8 @@ enum PackScoreMode {
     SquareEnvelope,
     BottomLeftTight,
     PerimeterCompact,
+    BoundingArea,
+    DiagonalGravity,
 }
 
 /// **Beyond-RizomUV Parallel Multi-Angle Exact-Shape Bitset Nesting Packer**:
@@ -566,11 +583,23 @@ pub fn pack_islands_exact_raster(
         pb.total_cmp(&pa)
     });
 
-    let strategies: [(&[usize], PackScoreMode); 6] = [
+    let mut order_bbox: Vec<usize> = (0..n).collect();
+    order_bbox.sort_by(|&a, &b| {
+        let ba = geoms[a].scaled_dims[0].0 * geoms[a].scaled_dims[0].1;
+        let bb = geoms[b].scaled_dims[0].0 * geoms[b].scaled_dims[0].1;
+        bb.total_cmp(&ba)
+    });
+
+    // Race 10 complementary (ordering, objective) strategies in parallel on the shared L1-cached bitmasks!
+    let strategies: [(&[usize], PackScoreMode); 10] = [
+        (&order_area, PackScoreMode::BoundingArea),
         (&order_area, PackScoreMode::SquareEnvelope),
+        (&order_area, PackScoreMode::DiagonalGravity),
         (&order_area, PackScoreMode::BottomLeftTight),
+        (&order_bbox, PackScoreMode::BoundingArea),
         (&order_span, PackScoreMode::SquareEnvelope),
-        (&order_concave, PackScoreMode::BottomLeftTight),
+        (&order_concave, PackScoreMode::BoundingArea),
+        (&order_concave, PackScoreMode::DiagonalGravity),
         (&order_concave, PackScoreMode::PerimeterCompact),
         (&order_perim, PackScoreMode::PerimeterCompact),
     ];
@@ -664,14 +693,31 @@ pub fn pack_islands_exact_raster(
                         let max_x = grid_w - mask.w;
                         let max_y = grid_h - mask.h;
                         if rank == 0 {
-                            let score = mask.w.max(mask.h) * 8 + mask.w + mask.h;
+                            // Prefer orientation whose solid mass hugs the bottom-left (0, 0) corner so
+                            // concave cavities (L-shapes/wedges) open UP-RIGHT into the packable canvas!
+                            let mut corner_moment = 0usize;
+                            let mut total_bits = 1usize;
+                            for ry in 0..mask.h {
+                                let row_off = ry * mask.words_per_row;
+                                for rw in 0..mask.words_per_row {
+                                    let mut bits = mask.rows[row_off + rw];
+                                    while bits != 0 {
+                                        let tz = bits.trailing_zeros() as usize;
+                                        let cx = (rw << 6) + tz;
+                                        corner_moment += cx + ry;
+                                        total_bits += 1;
+                                        bits &= bits - 1;
+                                    }
+                                }
+                            }
+                            let score = mask.w.max(mask.h) * 8 + (corner_moment * 4) / total_bits;
                             if score < best_score {
                                 best_score = score;
                                 placed_here = Some((0, 0, ci));
                             }
                             continue;
                         }
-                        let step = if mask.w > 72 && mask.h > 72 { 2 } else { 1 };
+                        let step = if mask.w > 96 && mask.h > 96 { 2 } else { 1 };
                         for oy in (0..=max_y).step_by(step) {
                             let nh = used_h.max(oy + mask.h);
                             let min_nw = used_w.max(mask.w);
@@ -679,6 +725,8 @@ pub fn pack_islands_exact_raster(
                                 PackScoreMode::SquareEnvelope => min_nw.max(nh) * 16 + oy * 2,
                                 PackScoreMode::BottomLeftTight => (oy + mask.h) * 8 + oy,
                                 PackScoreMode::PerimeterCompact => (min_nw + nh) * 8 + oy,
+                                PackScoreMode::BoundingArea => min_nw * nh * 2 + oy,
+                                PackScoreMode::DiagonalGravity => (min_nw + nh) * 4 + oy * 2,
                             };
                             if row_lb >= best_score {
                                 break;
@@ -689,6 +737,8 @@ pub fn pack_islands_exact_raster(
                                     PackScoreMode::SquareEnvelope => nw.max(nh) * 16 + oy * 2 + ox,
                                     PackScoreMode::BottomLeftTight => (oy + mask.h) * 8 + oy + ox,
                                     PackScoreMode::PerimeterCompact => (nw + nh) * 8 + oy + ox,
+                                    PackScoreMode::BoundingArea => nw * nh * 2 + oy + ox,
+                                    PackScoreMode::DiagonalGravity => (nw + nh) * 4 + (ox + oy) * 2 + oy,
                                 };
                                 if score >= best_score {
                                     break;

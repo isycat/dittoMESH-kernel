@@ -33,6 +33,26 @@ try {
     } finally { api.dm_skeleton_destroy(skeleton); }
     check(api.dm_scene_remove_mesh(scene,mesh), "remove");
     check(api.dm_scene_mesh_count(scene) === 0, "empty scene");
+    const preview = api.dm_mesh_create_quad_sphere(scene, 1.15, 16);
+    check(preview !== 0n && api.dm_mesh_sync_surface_render_view(scene, preview, ptr), "material preview surface");
+    const memory = new DataView(api.memory.buffer);
+    const vertices = memory.getUint32(ptr, true);
+    const indices = memory.getUint32(ptr + 4, true);
+    const triangles = memory.getUint32(ptr + 16, true);
+    check(triangles === 3072, "material preview triangle count");
+    let orientation = 0;
+    for (let face = 0; face < triangles; face++) {
+        const uv = [];
+        for (let corner = 0; corner < 3; corner++) {
+            const index = memory.getUint32(indices + 4 * (3 * face + corner), true);
+            const offset = vertices + 48 * index + 24;
+            uv.push([memory.getFloat32(offset, true), memory.getFloat32(offset + 4, true)]);
+        }
+        const [a, b, c] = uv;
+        const area = (b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1]);
+        orientation ||= Math.sign(area);
+        check(Math.abs(area) > 0 && Math.sign(area) === orientation, "degenerate or flipped material preview UV");
+    }
     print(symbols.length + " C ABI entry points verified");
 } finally {
     api.dm_wasm_free(ptr,80);
