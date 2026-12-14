@@ -572,6 +572,41 @@ pub unsafe extern "C" fn dm_sculpt_begin_stroke(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_sculpt_set_symmetry_origin(
+    scene: *mut DmScene,
+    mesh_id: u64,
+    ox: f32,
+    oy: f32,
+    oz: f32,
+) -> i32 {
+    if scene.is_null() {
+        return 0;
+    }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else {
+        return 0;
+    };
+    let (lo, _, _) = world_to_local_sculpt(mesh, [ox, oy, oz], [0.0, 1.0, 0.0], 1.0);
+    mesh.stroke.sym_origin = lo;
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_sculpt_set_falloff_hardness(
+    scene: *mut DmScene,
+    mesh_id: u64,
+    hardness: f32,
+) -> i32 {
+    if scene.is_null() {
+        return 0;
+    }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else {
+        return 0;
+    };
+    mesh.stroke.falloff_hardness = hardness.clamp(0.0, 1.0);
+    1
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_sculpt_dab(
     scene: *mut DmScene,
     mesh_id: u64,
@@ -2234,6 +2269,57 @@ pub unsafe extern "C" fn dm_weight_paint_dab(
     mesh.weight_paint_dab([cx, cy, cz], [nx, ny, nz], [0.0; 3], &params)
 }
 
+/// Writes a Blender-style weight-paint heatmap (`0.0` blue -> `0.25` cyan -> `0.5` green -> `0.75` yellow -> `1.0` red)
+/// for `group_id >= 0` into the mesh's `COLOR0` vertex attribute, or resets `COLOR0` to neutral white when `group_id < 0`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_weight_preview_to_color0(
+    scene: *mut DmScene,
+    mesh_id: u64,
+    group_id: i32,
+) -> i32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    let vc = mesh.geom.vertex_count();
+    if vc == 0 { return 0; }
+    let mut colors = vec![[1.0f32, 1.0, 1.0, 1.0]; vc];
+    if group_id >= 0 {
+        let gid = group_id as u16;
+        let bones = match mesh.attrs.get(dittomesh_core::AttrDomain::Vertex, dittomesh_core::semantic::SKIN_INDICES4) {
+            Some(dittomesh_core::AttrColumn::U16x4(b)) => Some(b.as_slice()),
+            _ => None,
+        };
+        let weights = mesh.attrs.get_vec4(dittomesh_core::AttrDomain::Vertex, dittomesh_core::semantic::SKIN_WEIGHTS4);
+        for v in 0..vc {
+            let w = match (bones, weights) {
+                (Some(b), Some(ws)) if v < b.len() && v < ws.len() => {
+                    dittomesh_core::weight_paint::get_vertex_group_weight(b, ws, v, gid).clamp(0.0, 1.0)
+                }
+                _ => 0.0,
+            };
+            colors[v] = if w < 0.25 {
+                let t = w * 4.0;
+                [0.04, 0.14 + 0.66 * t, 0.72 + 0.20 * t, 1.0]
+            } else if w < 0.5 {
+                let t = (w - 0.25) * 4.0;
+                [0.04 + 0.08 * t, 0.80 + 0.10 * t, 0.92 - 0.68 * t, 1.0]
+            } else if w < 0.75 {
+                let t = (w - 0.5) * 4.0;
+                [0.12 + 0.86 * t, 0.90 - 0.04 * t, 0.24 - 0.16 * t, 1.0]
+            } else {
+                let t = (w - 0.75) * 4.0;
+                [0.98, 0.86 - 0.74 * t, 0.08, 1.0]
+            };
+        }
+    }
+    mesh.attrs.set_column(
+        dittomesh_core::AttrDomain::Vertex,
+        dittomesh_core::semantic::COLOR0,
+        dittomesh_core::AttrColumn::Vec4(colors),
+    );
+    mesh.dirty.attribute_generation = mesh.dirty.attribute_generation.wrapping_add(1);
+    1
+}
+
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn dm_weight_paint_gradient(
@@ -3257,6 +3343,15 @@ pub unsafe extern "C" fn dm_mat_stack_pack_dirty_base_aorm(
             out_rect4,
         )
     }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mat_stack_push_undo_snapshot(stack: *mut DmMaterialStack) -> i32 {
+    if stack.is_null() {
+        return 0;
+    }
+    unsafe { (*stack).inner.push_structural_undo_snapshot() };
+    1
 }
 
 #[unsafe(no_mangle)]
@@ -6873,6 +6968,14 @@ pub unsafe extern "C" fn dm_mat_stack_set_brush_front_face(
             None
         };
     }
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mat_stack_set_brush_hardness(stack: *mut DmMaterialStack, hardness: f32) -> i32 {
+    if stack.is_null() { return 0; }
+    let st = unsafe { &mut (*stack).inner };
+    st.brush_falloff_hardness = hardness.clamp(0.0, 1.0);
     1
 }
 

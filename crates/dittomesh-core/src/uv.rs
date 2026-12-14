@@ -1003,10 +1003,6 @@ pub fn uv_pack_corner_islands(
     }
     struct BoxInfo {
         idx: usize,
-        min_u: f32,
-        min_v: f32,
-        w: f32,
-        h: f32,
         td_scale: f32,
     }
     let mut boxes = Vec::with_capacity(islands.len());
@@ -1014,20 +1010,12 @@ pub fn uv_pack_corner_islands(
         if isl.tris.is_empty() {
             continue;
         }
-        let (mut min_u, mut min_v) = (f32::INFINITY, f32::INFINITY);
-        let (mut max_u, mut max_v) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
         let mut area_uv = 0.0f32;
         for &ti in &isl.tris {
             let tb = ti as usize * 3;
             let a = corner_uvs[tb];
             let b = corner_uvs[tb + 1];
             let c = corner_uvs[tb + 2];
-            for p in [a, b, c] {
-                min_u = min_u.min(p[0]);
-                min_v = min_v.min(p[1]);
-                max_u = max_u.max(p[0]);
-                max_v = max_v.max(p[1]);
-            }
             area_uv += 0.5 * ((b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1])).abs();
         }
         let td_scale = if equalize_texel_density && area_uv > 1e-10 && isl.area_3d > 1e-10 {
@@ -1035,9 +1023,7 @@ pub fn uv_pack_corner_islands(
         } else {
             1.0
         };
-        let w = ((max_u - min_u) * td_scale).max(1e-4);
-        let h = ((max_v - min_v) * td_scale).max(1e-4);
-        boxes.push(BoxInfo { idx, min_u, min_v, w, h, td_scale });
+        boxes.push(BoxInfo { idx, td_scale });
     }
     if boxes.is_empty() {
         return false;
@@ -1048,76 +1034,131 @@ pub fn uv_pack_corner_islands(
     let pad = (m * 0.5).min(0.05);
     let usable_w = (reg_w - 2.0 * pad).max(1e-5);
     let usable_h = (reg_h - 2.0 * pad).max(1e-5);
-    let dims: Vec<(f32, f32)> = boxes.iter().map(|b| (b.w, b.h)).collect();
-    let (placed, norm_scale) = pack_boxes_tight(&dims, m, usable_w, usable_h);
+    let isl_refs: Vec<&UvIsland> = boxes.iter().map(|b| &islands[b.idx]).collect();
+    let td_scales: Vec<f32> = boxes.iter().map(|b| b.td_scale).collect();
+    let (placed, norm_scale) = crate::uv_pack_pro::pack_islands_exact_raster(
+        &isl_refs,
+        &td_scales,
+        corner_uvs,
+        m,
+        usable_w,
+        usable_h,
+    );
 
-    for (bi, &(px, py, rot90)) in placed.iter().enumerate() {
+    for (bi, p) in placed.iter().enumerate() {
         let b = &boxes[bi];
         let isl = &islands[b.idx];
         let s = b.td_scale * norm_scale;
-        let bh = b.h * norm_scale;
+        let base_u = region_min[0] + pad;
+        let base_v = region_min[1] + pad;
         for &ti in &isl.tris {
             let tb = ti as usize * 3;
             for k in 0..3 {
-                let uv = corner_uvs[tb + k];
-                let lu = (uv[0] - b.min_u) * s;
-                let lv = (uv[1] - b.min_v) * s;
-                corner_uvs[tb + k] = if rot90 {
-                    [region_min[0] + pad + px + (bh - lv), region_min[1] + pad + py + lu]
-                } else {
-                    [region_min[0] + pad + px + lu, region_min[1] + pad + py + lv]
-                };
+                corner_uvs[tb + k] = p.transform_uv(corner_uvs[tb + k], s, base_u, base_v);
             }
         }
     }
     true
 }
 
-/// **Box / Triplanar UV Projection**.
+/// **Box / Triplanar UV Projection** (writes seam-clean per-corner UVs by dominant triangle normal + vertex sync).
 pub fn uv_project_box(geom: &GeometryStore, attrs: &mut AttributeStore, dirty: &mut DirtyTracker, scale: f32) {
     let vc = geom.vertex_count();
+    let tc = geom.tri_count();
     let s = if scale.abs() > 1e-6 { scale } else { 1.0 };
-    let uvs: Vec<[f32; 2]> = (0..vc)
-        .map(|v| {
-            let ax = geom.nx[v].abs();
-            let ay = geom.ny[v].abs();
-            let az = geom.nz[v].abs();
-            if ax >= ay && ax >= az {
-                [geom.pz[v] * s, geom.py[v] * s]
-            } else if ay >= ax && ay >= az {
-                [geom.px[v] * s, geom.pz[v] * s]
+    let mut corner_uvs = vec![[0.0f32; 2]; tc * 3];
+    let mut vert_uvs = vec![[0.0f32; 2]; vc];
+    let c = geom.aabb.center();
+    let ext = geom.aabb.extent();
+    let span = ext[0].max(ext[1]).max(ext[2]).max(1e-5);
+    let inv_span = s / span;
+    for t in 0..tc {
+        let tb = t * 3;
+        let (a, b, d) = (
+            geom.tri_indices[tb] as usize,
+            geom.tri_indices[tb + 1] as usize,
+            geom.tri_indices[tb + 2] as usize,
+        );
+        let e1 = [geom.px[b] - geom.px[a], geom.py[b] - geom.py[a], geom.pz[b] - geom.pz[a]];
+        let e2 = [geom.px[d] - geom.px[a], geom.py[d] - geom.py[a], geom.pz[d] - geom.pz[a]];
+        let fnx = (e1[1] * e2[2] - e1[2] * e2[1]).abs();
+        let fny = (e1[2] * e2[0] - e1[0] * e2[2]).abs();
+        let fnz = (e1[0] * e2[1] - e1[1] * e2[0]).abs();
+        for (k, &vi) in [a, b, d].iter().enumerate() {
+            let px = (geom.px[vi] - c[0]) * inv_span + 0.5;
+            let py = (geom.py[vi] - c[1]) * inv_span + 0.5;
+            let pz = (geom.pz[vi] - c[2]) * inv_span + 0.5;
+            let uv = if fnx >= fny && fnx >= fnz {
+                [pz, py]
+            } else if fny >= fnx && fny >= fnz {
+                [px, pz]
             } else {
-                [geom.px[v] * s, geom.py[v] * s]
-            }
-        })
-        .collect();
-    attrs.columns.insert((AttrDomain::Vertex, semantic::UV0.to_string()), AttrColumn::Vec2(uvs));
+                [px, py]
+            };
+            corner_uvs[tb + k] = uv;
+            vert_uvs[vi] = uv;
+        }
+    }
+    attrs.columns.insert((AttrDomain::Corner, semantic::UV0.to_string()), AttrColumn::Vec2(corner_uvs));
+    attrs.columns.insert((AttrDomain::Vertex, semantic::UV0.to_string()), AttrColumn::Vec2(vert_uvs));
     dirty.mark_attribute_dirty(DirtyFlags::UVS.union(DirtyFlags::RENDER_PACKED), None);
 }
 
-/// **Cylindrical UV Projection** around Y axis.
+/// Fixes longitude dateline wrap-around (`|du| > 0.5`) on a triangle's 3 UV corners so cylindrical and
+/// spherical projections never smear triangles backward across `[0..1]`.
+fn unwrap_dateline_tri(uvs: &mut [[f32; 2]; 3]) {
+    let u0 = uvs[0][0];
+    let u1 = uvs[1][0];
+    let u2 = uvs[2][0];
+    let span = u0.max(u1).max(u2) - u0.min(u1).min(u2);
+    if span > 0.5 {
+        for p in uvs.iter_mut() {
+            if p[0] < 0.25 {
+                p[0] += 1.0;
+            }
+        }
+    }
+}
+
+/// **Cylindrical UV Projection** around Y axis (seam-clean Corner UVs with dateline unwrap + vertex sync).
 pub fn uv_project_cylindrical(geom: &GeometryStore, attrs: &mut AttributeStore, dirty: &mut DirtyTracker) {
     let vc = geom.vertex_count();
+    let tc = geom.tri_count();
     let bb = geom.aabb;
     let h = (bb.max[1] - bb.min[1]).max(1e-6);
     let cx = 0.5 * (bb.min[0] + bb.max[0]);
     let cz = 0.5 * (bb.min[2] + bb.max[2]);
-    let uvs: Vec<[f32; 2]> = (0..vc)
+    let vert_uvs: Vec<[f32; 2]> = (0..vc)
         .map(|v| {
             let u = (geom.pz[v] - cz).atan2(geom.px[v] - cx) / std::f32::consts::TAU + 0.5;
             let vv = (geom.py[v] - bb.min[1]) / h;
             [u, vv]
         })
         .collect();
-    attrs.columns.insert((AttrDomain::Vertex, semantic::UV0.to_string()), AttrColumn::Vec2(uvs));
+    let mut corner_uvs = vec![[0.0f32; 2]; tc * 3];
+    for t in 0..tc {
+        let tb = t * 3;
+        let mut tri = [
+            vert_uvs[geom.tri_indices[tb] as usize],
+            vert_uvs[geom.tri_indices[tb + 1] as usize],
+            vert_uvs[geom.tri_indices[tb + 2] as usize],
+        ];
+        unwrap_dateline_tri(&mut tri);
+        corner_uvs[tb] = tri[0];
+        corner_uvs[tb + 1] = tri[1];
+        corner_uvs[tb + 2] = tri[2];
+    }
+    attrs.columns.insert((AttrDomain::Corner, semantic::UV0.to_string()), AttrColumn::Vec2(corner_uvs));
+    attrs.columns.insert((AttrDomain::Vertex, semantic::UV0.to_string()), AttrColumn::Vec2(vert_uvs));
     dirty.mark_attribute_dirty(DirtyFlags::UVS.union(DirtyFlags::RENDER_PACKED), None);
 }
 
-/// **Spherical UV Projection** around bounding-box center.
+/// **Spherical UV Projection** around bounding-box center (seam-clean Corner UVs with dateline unwrap + vertex sync).
 pub fn uv_project_spherical(geom: &GeometryStore, attrs: &mut AttributeStore, dirty: &mut DirtyTracker) {
     let vc = geom.vertex_count();
+    let tc = geom.tri_count();
     let c = geom.aabb.center();
-    let uvs: Vec<[f32; 2]> = (0..vc)
+    let vert_uvs: Vec<[f32; 2]> = (0..vc)
         .map(|v| {
             let dx = geom.px[v] - c[0];
             let dy = geom.py[v] - c[1];
@@ -1128,7 +1169,21 @@ pub fn uv_project_spherical(geom: &GeometryStore, attrs: &mut AttributeStore, di
             [u, vv]
         })
         .collect();
-    attrs.columns.insert((AttrDomain::Vertex, semantic::UV0.to_string()), AttrColumn::Vec2(uvs));
+    let mut corner_uvs = vec![[0.0f32; 2]; tc * 3];
+    for t in 0..tc {
+        let tb = t * 3;
+        let mut tri = [
+            vert_uvs[geom.tri_indices[tb] as usize],
+            vert_uvs[geom.tri_indices[tb + 1] as usize],
+            vert_uvs[geom.tri_indices[tb + 2] as usize],
+        ];
+        unwrap_dateline_tri(&mut tri);
+        corner_uvs[tb] = tri[0];
+        corner_uvs[tb + 1] = tri[1];
+        corner_uvs[tb + 2] = tri[2];
+    }
+    attrs.columns.insert((AttrDomain::Corner, semantic::UV0.to_string()), AttrColumn::Vec2(corner_uvs));
+    attrs.columns.insert((AttrDomain::Vertex, semantic::UV0.to_string()), AttrColumn::Vec2(vert_uvs));
     dirty.mark_attribute_dirty(DirtyFlags::UVS.union(DirtyFlags::RENDER_PACKED), None);
 }
 

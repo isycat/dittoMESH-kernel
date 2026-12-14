@@ -52,6 +52,7 @@ pub mod topology;
 pub mod undo;
 pub mod uv;
 pub mod uv_ext;
+pub mod uv_pack_pro;
 pub mod viewport;
 pub mod weight_paint;
 pub mod zig_ffi;

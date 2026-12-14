@@ -17,11 +17,25 @@ pub const FALLOFF_LINEAR: u32 = 4;
 pub const FALLOFF_CONSTANT: u32 = 5;
 
 /// Evaluates 8 brush falloff weights in SIMD for `dist_sq` in `[0, radius_sq]`.
+/// Bits `0..7` of `curve` select `FalloffCurve`; bits `8..15` optionally encode hardness `0..255` (`0.0..1.0`).
 /// Values with `dist_sq >= radius_sq` evaluate strictly to `0.0`.
 pub inline fn evalFalloff8(dist_sq: V8, inv_radius_sq: V8, curve: u32) V8 {
-    const t_sq = @min(ONE8, dist_sq * inv_radius_sq);
-    const inside: B8 = t_sq < ONE8;
-    const raw: V8 = switch (curve) {
+    const raw_t_sq = @min(ONE8, dist_sq * inv_radius_sq);
+    const inside: B8 = raw_t_sq < ONE8;
+    const base_curve = curve & 0xFF;
+    const hard_u8 = (curve >> 8) & 0xFF;
+    const t_sq: V8 = if (hard_u8 == 0)
+        raw_t_sq
+    else if (hard_u8 >= 254)
+        ZERO8
+    else blk: {
+        const h: V8 = @splat(@as(f32, @floatFromInt(hard_u8)) * (1.0 / 255.0));
+        const inv_span: V8 = @splat(1.0 / (1.0 - @as(f32, @floatFromInt(hard_u8)) * (1.0 / 255.0)));
+        const t = @sqrt(@max(ZERO8, raw_t_sq));
+        const t_eff = @max(ZERO8, (t - h) * inv_span);
+        break :blk t_eff * t_eff;
+    };
+    const raw: V8 = switch (base_curve) {
         FALLOFF_SPHERE => @sqrt(@max(ZERO8, ONE8 - t_sq)),
         FALLOFF_ROOT => blk: {
             const t = @sqrt(@max(ZERO8, t_sq));
@@ -45,9 +59,21 @@ pub inline fn evalFalloff8(dist_sq: V8, inv_radius_sq: V8, curve: u32) V8 {
 
 /// Scalar brush falloff for tail elements (< 8 vertices).
 pub inline fn evalFalloffScalar(dist_sq: f32, inv_radius_sq: f32, curve: u32) f32 {
-    const t_sq = dist_sq * inv_radius_sq;
-    if (t_sq >= 1.0) return 0.0;
-    return switch (curve) {
+    const raw_t_sq = dist_sq * inv_radius_sq;
+    if (raw_t_sq >= 1.0) return 0.0;
+    const base_curve = curve & 0xFF;
+    const hard_u8 = (curve >> 8) & 0xFF;
+    const t_sq: f32 = if (hard_u8 == 0)
+        raw_t_sq
+    else if (hard_u8 >= 254)
+        0.0
+    else blk: {
+        const h = @as(f32, @floatFromInt(hard_u8)) * (1.0 / 255.0);
+        const t = @sqrt(@max(0.0, raw_t_sq));
+        const t_eff = @max(0.0, (t - h) / (1.0 - h));
+        break :blk t_eff * t_eff;
+    };
+    return switch (base_curve) {
         FALLOFF_SPHERE => @sqrt(@max(0.0, 1.0 - t_sq)),
         FALLOFF_ROOT => 1.0 - @sqrt(@sqrt(@max(0.0, t_sq))),
         FALLOFF_SHARP => blk: {
