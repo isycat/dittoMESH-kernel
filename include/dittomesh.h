@@ -368,6 +368,12 @@ uint32_t dm_sculpt_layer_add(DmScene* scene, DmMeshId mesh_id, const char* name_
 int32_t dm_sculpt_layer_record_active(DmScene* scene, DmMeshId mesh_id);
 int32_t dm_sculpt_layer_set_strength(DmScene* scene, DmMeshId mesh_id, uint32_t layer_idx, float strength);
 int32_t dm_sculpt_layer_evaluate(DmScene* scene, DmMeshId mesh_id);
+int32_t dm_sculpt_layer_set_muted(DmScene* scene, DmMeshId mesh_id, uint32_t layer_idx, uint32_t muted);
+int32_t dm_sculpt_layer_merge_down(DmScene* scene, DmMeshId mesh_id, uint32_t layer_idx);
+int32_t dm_sculpt_layer_bake_all(DmScene* scene, DmMeshId mesh_id);
+int32_t dm_sculpt_layer_remove(DmScene* scene, DmMeshId mesh_id, uint32_t layer_idx);
+int32_t dm_sculpt_layer_move(DmScene* scene, DmMeshId mesh_id, uint32_t from_idx, uint32_t to_idx);
+int32_t dm_sculpt_layer_set_active(DmScene* scene, DmMeshId mesh_id, uint32_t layer_idx);
 uint32_t dm_sculpt_mask_by_cavity(DmScene* scene, DmMeshId mesh_id, float factor, uint32_t invert);
 uint32_t dm_sculpt_mask_by_normal(DmScene* scene, DmMeshId mesh_id, float nx, float ny, float nz, float power);
 uint32_t dm_sculpt_transform(

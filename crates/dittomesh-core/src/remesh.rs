@@ -1263,7 +1263,13 @@ fn dyntopo_refine_in_sphere_ex(
                         let np2 = if t2 == a || t2 == b { target_pos } else { op2 };
                         let nn = tri_normal_raw(np0, np1, np2);
                         let nl = (nn[0] * nn[0] + nn[1] * nn[1] + nn[2] * nn[2]).sqrt();
-                        if nl < 1e-12 || (ol > 1e-6 && dot3(on, nn) / (ol * nl) < -0.2) {
+                        // Strict fold-over & needle-sliver guard: never flip a triangle past ~75° or crush a healthy tri into a spike!
+                        let old_q = tri_quality(op0, op1, op2);
+                        let new_q = tri_quality(np0, np1, np2);
+                        if nl < 1e-12
+                            || (ol > 1e-6 && dot3(on, nn) / (ol * nl) < 0.25)
+                            || (old_q >= 0.08 && new_q < 0.04)
+                        {
                             safe = false;
                             break;
                         }

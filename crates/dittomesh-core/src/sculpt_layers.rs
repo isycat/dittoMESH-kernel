@@ -105,6 +105,51 @@ impl SculptLayerStack {
         true
     }
 
+    pub fn set_active_layer(&mut self, idx: usize) -> bool {
+        if idx >= self.layers.len() {
+            return false;
+        }
+        self.active_layer = Some(idx);
+        true
+    }
+
+    /// Removes layer `idx` without baking its deltas into base or neighboring layers.
+    pub fn remove_layer(&mut self, idx: usize) -> bool {
+        if idx >= self.layers.len() {
+            return false;
+        }
+        self.layers.remove(idx);
+        self.active_layer = if self.layers.is_empty() {
+            None
+        } else {
+            match self.active_layer {
+                Some(a) if a == idx => Some(idx.min(self.layers.len() - 1)),
+                Some(a) if a > idx => Some(a - 1),
+                other => other,
+            }
+        };
+        true
+    }
+
+    /// Reorders layer `from_idx` to `to_idx`, keeping `active_layer` tracking the same layer.
+    pub fn move_layer(&mut self, from_idx: usize, to_idx: usize) -> bool {
+        if from_idx >= self.layers.len() || to_idx >= self.layers.len() {
+            return false;
+        }
+        if from_idx == to_idx {
+            return true;
+        }
+        let layer = self.layers.remove(from_idx);
+        self.layers.insert(to_idx, layer);
+        self.active_layer = match self.active_layer {
+            Some(a) if a == from_idx => Some(to_idx),
+            Some(a) if from_idx < to_idx && a > from_idx && a <= to_idx => Some(a - 1),
+            Some(a) if from_idx > to_idx && a >= to_idx && a < from_idx => Some(a + 1),
+            other => other,
+        };
+        true
+    }
+
     /// Merges layer `idx` into `idx - 1` (or into base if `idx == 0`) with its current strength.
     pub fn merge_down(&mut self, idx: usize) -> bool {
         if idx >= self.layers.len() {

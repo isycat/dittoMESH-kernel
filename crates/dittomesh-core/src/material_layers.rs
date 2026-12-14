@@ -1400,6 +1400,7 @@ struct StrokeAnchorFrame {
 pub struct RecordedPaintStroke {
     pub layer_id: u32,
     pub brush: MultiChannelBrush,
+    pub hardness: f32,
     pub alignment: BrushAlignment,
     pub tiling: f32,
     pub sym_origin: [f32; 3],
@@ -2542,6 +2543,7 @@ impl MaterialLayerStack {
                 self.active_recorded_stroke = Some(RecordedPaintStroke {
                     layer_id,
                     brush,
+                    hardness: self.brush_falloff_hardness,
                     alignment: self.brush_alignment,
                     tiling,
                     sym_origin,
@@ -2830,6 +2832,7 @@ impl MaterialLayerStack {
                 self.active_recorded_stroke = Some(RecordedPaintStroke {
                     layer_id,
                     brush,
+                    hardness: self.brush_falloff_hardness,
                     alignment: self.brush_alignment,
                     tiling,
                     sym_origin,
@@ -3098,9 +3101,9 @@ impl MaterialLayerStack {
                 let mut pixel_written = [0u64; 64];
                 let mut undo_buf = if !undos_ptr.is_null() { Some(&mut *undos_ptr.add(ti)) } else { None };
                 let mut local_dabs = [([0.0f32; 3], 0u16); 64];
+                let _ = (strict_ptr, strict_len);
 
-                for pass in 0..2 {
-                let border_pass = pass == 1;
+                // Single strict pass only: never lets a neighbor triangle reach across an internal shared edge.
                 for bi in bin_s..bin_e {
                     let t = bins_ref[bi].1 as usize;
                     let tb = t * 3;
@@ -3180,11 +3183,6 @@ impl MaterialLayerStack {
                     let dl1_dx = (p2[1] - p0[1]) * inv_d;
                     let dl0_dy = (p2[0] - p1[0]) * inv_d;
                     let dl1_dy = (p0[0] - p2[0]) * inv_d;
-                    let dl2_dx = -(dl0_dx + dl1_dx);
-                    let dl2_dy = -(dl0_dy + dl1_dy);
-                    let pad0 = 0.75 * (dl0_dx.abs() + dl0_dy.abs());
-                    let pad1 = 0.75 * (dl1_dx.abs() + dl1_dy.abs());
-                    let pad2 = 0.75 * (dl2_dx.abs() + dl2_dy.abs());
                     let fx0 = x0 as f32 + 0.5;
                     let ac_x = ax - cx;
                     let ac_y = ay - cy;
@@ -3195,6 +3193,13 @@ impl MaterialLayerStack {
                     let dwx_dx = dl0_dx * ac_x + dl1_dx * bc_x;
                     let dwy_dx = dl0_dx * ac_y + dl1_dx * bc_y;
                     let dwz_dx = dl0_dx * ac_z + dl1_dx * bc_z;
+                    let dwx_dy = dl0_dy * ac_x + dl1_dy * bc_x;
+                    let dwy_dy = dl0_dy * ac_y + dl1_dy * bc_y;
+                    let dwz_dy = dl0_dy * ac_z + dl1_dy * bc_z;
+                    let texel_world = (dwx_dx * dwx_dx + dwy_dx * dwy_dx + dwz_dx * dwz_dx)
+                        .max(dwx_dy * dwx_dy + dwy_dy * dwy_dy + dwz_dy * dwz_dy)
+                        .sqrt();
+                    let tri_hardness = hardness.min((1.0 - texel_world * 1.25 * inv_r).clamp(0.0, 0.995));
                     let an_c_x = anx - cnx;
                     let an_c_y = any - cny;
                     let an_c_z = anz - cnz;
@@ -3219,34 +3224,12 @@ impl MaterialLayerStack {
                         let ly_tile = (py - ty0) as usize;
                         for px in x0..=x1 {
                             let l2 = 1.0 - l0 - l1;
-                            let is_strict = l0 >= -1e-4 && l1 >= -1e-4 && l2 >= -1e-4;
-                            let is_border = !is_strict && l0 >= -pad0 && l1 >= -pad1 && l2 >= -pad2;
-                            let hit_pass = if border_pass { is_border } else { is_strict };
-                            if hit_pass {
+                            if l0 >= -1e-4 && l1 >= -1e-4 && l2 >= -1e-4 {
                                 let idx = row + px as usize;
                                 let lx_tile = (px - tx0) as usize;
                                 let lbit = 1u64 << lx_tile;
-                                let skip_pixel = (pixel_written[ly_tile] & lbit) != 0
-                                    || (border_pass && (idx >= strict_len || *strict_ptr.add(idx) == 0));
-                                if !skip_pixel {
-                                    let (ewx, ewy, ewz, enx, eny, enz) = if is_strict {
-                                        (wx, wy, wz, nx, ny, nz)
-                                    } else {
-                                        let cl0 = l0.max(0.0);
-                                        let cl1 = l1.max(0.0);
-                                        let cl2 = l2.max(0.0);
-                                        let inv_s = 1.0 / (cl0 + cl1 + cl2).max(1e-8);
-                                        let bl0 = cl0 * inv_s;
-                                        let bl1 = cl1 * inv_s;
-                                        (
-                                            cx + ac_x * bl0 + bc_x * bl1,
-                                            cy + ac_y * bl0 + bc_y * bl1,
-                                            cz + ac_z * bl0 + bc_z * bl1,
-                                            cnx + an_c_x * bl0 + bn_c_x * bl1,
-                                            cny + an_c_y * bl0 + bn_c_y * bl1,
-                                            cnz + an_c_z * bl0 + bn_c_z * bl1,
-                                        )
-                                    };
+                                if (pixel_written[ly_tile] & lbit) == 0 {
+                                    let (ewx, ewy, ewz, enx, eny, enz) = (wx, wy, wz, nx, ny, nz);
                                     let mut rem = 1.0f32;
                                     let mut hit_anchor_idx = 0usize;
                                     if !local_overflow {
@@ -3268,7 +3251,7 @@ impl MaterialLayerStack {
                                                 }
                                                 normal_w = ((nd - eff_front_dot) / 0.15).clamp(0.0, 1.0);
                                             }
-                                            let mut wt = eval_falloff_with_hardness(brush.falloff, d2.sqrt() * inv_r, hardness) * brush.strength * normal_w;
+                                            let mut wt = eval_falloff_with_hardness(brush.falloff, d2.sqrt() * inv_r, tri_hardness) * brush.strength * normal_w;
                                             if wt <= 1e-6 {
                                                 continue;
                                             }
@@ -3314,7 +3297,7 @@ impl MaterialLayerStack {
                                                 if d2 >= r2 {
                                                     continue;
                                                 }
-                                                let mut wt = eval_falloff_with_hardness(brush.falloff, d2.sqrt() * inv_r, hardness) * brush.strength * normal_w;
+                                                let mut wt = eval_falloff_with_hardness(brush.falloff, d2.sqrt() * inv_r, tri_hardness) * brush.strength * normal_w;
                                                 if wt <= 1e-6 {
                                                     continue;
                                                 }
@@ -3455,7 +3438,6 @@ impl MaterialLayerStack {
                             }
                         }
                     }
-                }
                 }
                 *hits_ptr.add(ti) = local_hits;
             }
@@ -5860,9 +5842,8 @@ impl MaterialLayerStack {
                 let ty1 = (ty0 + 64).min(h) - 1;
                 let mut local_hits = 0u32;
                 let mut pixel_written = [0u64; 64];
+                let _ = (strict_ptr, strict_len);
 
-                for pass in 0..2 {
-                let border_pass = pass == 1;
                 for bi in bin_s..bin_e {
                     let t = bins_ref[bi].1 as usize;
                     let tb = t * 3;
@@ -5941,15 +5922,15 @@ impl MaterialLayerStack {
                     let dl1_dx = (p2[1] - p0[1]) * inv_d;
                     let dl0_dy = (p2[0] - p1[0]) * inv_d;
                     let dl1_dy = (p0[0] - p2[0]) * inv_d;
-                    let dl2_dx = -(dl0_dx + dl1_dx);
-                    let dl2_dy = -(dl0_dy + dl1_dy);
-                    let pad0 = 0.75 * (dl0_dx.abs() + dl0_dy.abs());
-                    let pad1 = 0.75 * (dl1_dx.abs() + dl1_dy.abs());
-                    let pad2 = 0.75 * (dl2_dx.abs() + dl2_dy.abs());
                     let fx0 = x0 as f32 + 0.5;
                     let (ac_x, ac_y, ac_z) = (ax - cx, ay - cy, az - cz);
                     let (bc_x, bc_y, bc_z) = (bx - cx, by - cy, bz - cz);
                     let (dwx_dx, dwy_dx, dwz_dx) = (dl0_dx * ac_x + dl1_dx * bc_x, dl0_dx * ac_y + dl1_dx * bc_y, dl0_dx * ac_z + dl1_dx * bc_z);
+                    let (dwx_dy, dwy_dy, dwz_dy) = (dl0_dy * ac_x + dl1_dy * bc_x, dl0_dy * ac_y + dl1_dy * bc_y, dl0_dy * ac_z + dl1_dy * bc_z);
+                    let texel_world = (dwx_dx * dwx_dx + dwy_dx * dwy_dx + dwz_dx * dwz_dx)
+                        .max(dwx_dy * dwx_dy + dwy_dy * dwy_dy + dwz_dy * dwz_dy)
+                        .sqrt();
+                    let tri_hardness = hardness.min((1.0 - texel_world * 1.25 * inv_r).clamp(0.0, 0.995));
                     let (an_c_x, an_c_y, an_c_z) = (anx - cnx, any - cny, anz - cnz);
                     let (bn_c_x, bn_c_y, bn_c_z) = (bnx - cnx, bny - cny, bnz - cnz);
                     let (dnx_dx, dny_dx, dnz_dx) = (dl0_dx * an_c_x + dl1_dx * bn_c_x, dl0_dx * an_c_y + dl1_dx * bn_c_y, dl0_dx * an_c_z + dl1_dx * bn_c_z);
@@ -5968,34 +5949,12 @@ impl MaterialLayerStack {
                         let ly_tile = (py - ty0) as usize;
                         for px in x0..=x1 {
                             let l2 = 1.0 - l0 - l1;
-                            let is_strict = l0 >= -1e-4 && l1 >= -1e-4 && l2 >= -1e-4;
-                            let is_border = !is_strict && l0 >= -pad0 && l1 >= -pad1 && l2 >= -pad2;
-                            let hit_pass = if border_pass { is_border } else { is_strict };
-                            if hit_pass {
+                            if l0 >= -1e-4 && l1 >= -1e-4 && l2 >= -1e-4 {
                                 let idx = row + px as usize;
                                 let lx_tile = (px - tx0) as usize;
                                 let lbit = 1u64 << lx_tile;
-                                let skip_pixel = (pixel_written[ly_tile] & lbit) != 0
-                                    || (border_pass && (idx >= strict_len || *strict_ptr.add(idx) == 0));
-                                if !skip_pixel {
-                                    let (ewx, ewy, ewz, enx, eny, enz) = if is_strict {
-                                        (wx, wy, wz, nx, ny, nz)
-                                    } else {
-                                        let cl0 = l0.max(0.0);
-                                        let cl1 = l1.max(0.0);
-                                        let cl2 = l2.max(0.0);
-                                        let inv_s = 1.0 / (cl0 + cl1 + cl2).max(1e-8);
-                                        let bl0 = cl0 * inv_s;
-                                        let bl1 = cl1 * inv_s;
-                                        (
-                                            cx + ac_x * bl0 + bc_x * bl1,
-                                            cy + ac_y * bl0 + bc_y * bl1,
-                                            cz + ac_z * bl0 + bc_z * bl1,
-                                            cnx + an_c_x * bl0 + bn_c_x * bl1,
-                                            cny + an_c_y * bl0 + bn_c_y * bl1,
-                                            cnz + an_c_z * bl0 + bn_c_z * bl1,
-                                        )
-                                    };
+                                if (pixel_written[ly_tile] & lbit) == 0 {
+                                    let (ewx, ewy, ewz, enx, eny, enz) = (wx, wy, wz, nx, ny, nz);
                                     let mut rem = 1.0f32;
                                     if !local_overflow {
                                         for di in 0..local_cnt {
@@ -6016,7 +5975,7 @@ impl MaterialLayerStack {
                                                 }
                                                 normal_w = ((nd - 0.05) / 0.15).clamp(0.0, 1.0);
                                             }
-                                            let mut wt = eval_falloff_with_hardness(falloff, d2.sqrt() * inv_r, hardness) * strength * normal_w;
+                                            let mut wt = eval_falloff_with_hardness(falloff, d2.sqrt() * inv_r, tri_hardness) * strength * normal_w;
                                             if wt <= 1e-6 {
                                                 continue;
                                             }
@@ -6060,7 +6019,7 @@ impl MaterialLayerStack {
                                                 if d2 >= r2 {
                                                     continue;
                                                 }
-                                                let mut wt = eval_falloff_with_hardness(falloff, d2.sqrt() * inv_r, hardness) * strength * normal_w;
+                                                let mut wt = eval_falloff_with_hardness(falloff, d2.sqrt() * inv_r, tri_hardness) * strength * normal_w;
                                                 if wt <= 1e-6 {
                                                     continue;
                                                 }
@@ -6107,7 +6066,6 @@ impl MaterialLayerStack {
                             }
                         }
                     }
-                }
                 }
                 *hits_ptr.add(ti) = local_hits;
             }
@@ -7228,6 +7186,7 @@ impl MaterialLayerStack {
         let saved_align = self.brush_alignment;
         let saved_alpha = self.brush_alpha.clone();
         let saved_angle = self.brush_angle_rad;
+        let saved_hardness = self.brush_falloff_hardness;
         let saved_fg = self.active_face_group;
         self.replaying_strokes = true;
         let mut replayed_dabs = 0u32;
@@ -7235,13 +7194,14 @@ impl MaterialLayerStack {
             self.brush_alignment = st.alignment;
             self.brush_alpha = st.brush_alpha.clone();
             self.brush_angle_rad = st.brush_angle_rad;
+            self.brush_falloff_hardness = st.hardness;
             self.active_face_group = st.face_group;
             self.stroke_anchors.clear();
-            for &pos in &st.dabs {
-                self.paint_3d_material_dab(
+            if !st.dabs.is_empty() {
+                self.paint_3d_material_ribbon(
                     mesh,
                     st.layer_id,
-                    pos,
+                    &st.dabs,
                     st.brush,
                     st.maps.as_deref(),
                     st.tiling,
@@ -7250,7 +7210,7 @@ impl MaterialLayerStack {
                     st.radial_axis,
                     st.eraser,
                 );
-                replayed_dabs += 1;
+                replayed_dabs += st.dabs.len() as u32;
             }
             self.stroke_anchors.clear();
         }
@@ -7258,6 +7218,7 @@ impl MaterialLayerStack {
         self.brush_alignment = saved_align;
         self.brush_alpha = saved_alpha;
         self.brush_angle_rad = saved_angle;
+        self.brush_falloff_hardness = saved_hardness;
         self.active_face_group = saved_fg;
         self.undo_stack.clear();
         self.redo_stack.clear();
@@ -8729,7 +8690,7 @@ fn rasterize_3d_dab_generic<F: FnMut(usize, f32, [f32; 3], [f32; 3])>(
     let mut max_y = 0u32;
     let mut cand_tris: Vec<u32> = Vec::new();
     let mut pixel_seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
-    let has_strict_mask = strict_inside.len() == (w as usize) * (h as usize);
+    let _ = strict_inside;
 
     for sym in signs {
         pixel_seen.clear();
@@ -8737,8 +8698,6 @@ fn rasterize_3d_dab_generic<F: FnMut(usize, f32, [f32; 3], [f32; 3])>(
         let sn = front_face_normal.map(|n| normalize3([n[0] * sym[0], n[1] * sym[1], n[2] * sym[2]]));
         let use_bvh = ray_bvh.is_some_and(|bvh| bvh.query_sphere(sc, r, &mut cand_tris));
         let tri_count_iter = if use_bvh { cand_tris.len() } else { tc };
-        for pass in 0..2 {
-        let border_pass = pass == 1;
         for iter_i in 0..tri_count_iter {
             let t = if use_bvh { cand_tris[iter_i] as usize } else { iter_i };
             if t >= tc { continue; }
@@ -8790,11 +8749,6 @@ fn rasterize_3d_dab_generic<F: FnMut(usize, f32, [f32; 3], [f32; 3])>(
             let dl1_dx = (p2[1] - p0[1]) * inv_d;
             let dl0_dy = (p2[0] - p1[0]) * inv_d;
             let dl1_dy = (p0[0] - p2[0]) * inv_d;
-            let dl2_dx = -(dl0_dx + dl1_dx);
-            let dl2_dy = -(dl0_dy + dl1_dy);
-            let pad0 = 0.75 * (dl0_dx.abs() + dl0_dy.abs());
-            let pad1 = 0.75 * (dl1_dx.abs() + dl1_dy.abs());
-            let pad2 = 0.75 * (dl2_dx.abs() + dl2_dy.abs());
             let fx0 = x0 as f32 + 0.5;
             for py in y0..=y1 {
                 let fy = py as f32 + 0.5;
@@ -8803,25 +8757,14 @@ fn rasterize_3d_dab_generic<F: FnMut(usize, f32, [f32; 3], [f32; 3])>(
                 let row = py as usize * wu;
                 for px in x0..=x1 {
                     let l2 = 1.0 - l0 - l1;
-                    let is_strict = l0 >= -1e-4 && l1 >= -1e-4 && l2 >= -1e-4;
-                    let is_border = !is_strict && has_strict_mask && l0 >= -pad0 && l1 >= -pad1 && l2 >= -pad2;
-                    let hit_pass = if border_pass { is_border } else { is_strict };
-                    if hit_pass {
+                    if l0 >= -1e-4 && l1 >= -1e-4 && l2 >= -1e-4 {
                         let idx = row + px as usize;
-                        if pixel_seen.contains(&idx) || (border_pass && strict_inside[idx] == 0) {
+                        if pixel_seen.contains(&idx) {
                             l0 += dl0_dx;
                             l1 += dl1_dx;
                             continue;
                         }
-                        let (bl0, bl1, bl2) = if is_strict {
-                            (l0, l1, l2)
-                        } else {
-                            let cl0 = l0.max(0.0);
-                            let cl1 = l1.max(0.0);
-                            let cl2 = l2.max(0.0);
-                            let inv_s = 1.0 / (cl0 + cl1 + cl2).max(1e-8);
-                            (cl0 * inv_s, cl1 * inv_s, cl2 * inv_s)
-                        };
+                        let (bl0, bl1, bl2) = (l0, l1, l2);
                         let wx = geom.px[a] * bl0 + geom.px[b] * bl1 + geom.px[c] * bl2;
                         let wy = geom.py[a] * bl0 + geom.py[b] * bl1 + geom.py[c] * bl2;
                         let wz = geom.pz[a] * bl0 + geom.pz[b] * bl1 + geom.pz[c] * bl2;
@@ -8857,7 +8800,6 @@ fn rasterize_3d_dab_generic<F: FnMut(usize, f32, [f32; 3], [f32; 3])>(
                     l1 += dl1_dx;
                 }
             }
-        }
         }
     }
     let rect = if hits > 0 { Some([min_x, min_y, max_x.min(w), max_y.min(h)]) } else { None };
