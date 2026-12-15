@@ -942,6 +942,77 @@ uint32_t dm_mat_stack_paint_3d_material_dab(DmMaterialStack* stack, const DmScen
 uint8_t* dm_scene_export_d3d(const DmScene* scene, const DmSkeleton* skel, size_t* out_len);
 uint32_t dm_scene_import_d3d(DmScene* scene, const uint8_t* bytes, size_t len, DmMeshId* out_mesh_ids, uint32_t max_ids, DmSkeleton** out_skel);
 
+/* Cross-platform Vulkan/Metal hardware 3D viewport renderer (dittomesh-gpu via wgpu). */
+typedef struct DmGpuContext DmGpuContext;
+
+typedef struct DmGpuMaterialSlot {
+    uint64_t base_tex_key;
+    uint64_t aorm_tex_key;
+    uint64_t emissive_tex_key;
+    uint64_t normal_tex_key;
+    int32_t udim_cols;
+    int32_t udim_rows;
+} DmGpuMaterialSlot;
+
+typedef struct DmGpuMeshDraw {
+    DmMeshId mesh_id;
+    uint32_t selected;
+    float opacity;
+    const DmGpuMaterialSlot* slots_ptr;
+    uint32_t slot_count;
+    uint32_t _pad;
+} DmGpuMeshDraw;
+
+typedef struct DmGpuFrameDesc {
+    uint32_t width;
+    uint32_t height;
+    float view_proj[16];
+    float camera_pos[3];
+    uint32_t camera_ortho;
+    float camera_view_dir[3];
+    float camera_distance;
+    float camera_right[3];
+    float grid_minor_step;
+    float camera_up[3];
+    float grid_fade_radius;
+    float grid_half_size[2];
+    float grid_center_xz[2];
+    int32_t shading_mode;
+    int32_t channel_solo;
+    uint32_t show_grid;
+    uint32_t bloom;
+    float top_color[4];
+    float bottom_color[4];
+    float outline_color[4];
+    float grid_line_color[4];
+    float grid_axis_x_color[4];
+    float grid_axis_z_color[4];
+} DmGpuFrameDesc;
+
+typedef struct DmGpuOverlayDesc {
+    const float* depth_line_verts;
+    const float* overlay_line_verts;
+    const float* depth_point_verts;
+    const float* overlay_point_verts;
+    const float* sym_plane_verts;
+    uint32_t depth_line_vert_count;
+    uint32_t overlay_line_vert_count;
+    uint32_t depth_point_vert_count;
+    uint32_t overlay_point_vert_count;
+    uint32_t sym_plane_vert_count;
+    uint32_t _pad;
+} DmGpuOverlayDesc;
+
+DmGpuContext* dm_gpu_create(void);
+void dm_gpu_destroy(DmGpuContext* gpu);
+uint32_t dm_gpu_backend_name(const DmGpuContext* gpu, uint8_t* out_utf8, uint32_t cap);
+int32_t dm_gpu_sync_mesh(DmGpuContext* gpu, DmScene* scene, DmMeshId mesh_id);
+void dm_gpu_remove_mesh(DmGpuContext* gpu, DmMeshId mesh_id);
+int32_t dm_gpu_upload_texture_bgra(DmGpuContext* gpu, uint64_t tex_key, uint32_t width, uint32_t height, const uint32_t* pixels_argb, uint64_t revision);
+int32_t dm_gpu_upload_texture_rect_bgra(DmGpuContext* gpu, uint64_t tex_key, uint32_t full_width, uint32_t full_height, uint32_t x, uint32_t y, uint32_t rw, uint32_t rh, const uint32_t* full_pixels_argb, uint64_t revision);
+void dm_gpu_remove_texture(DmGpuContext* gpu, uint64_t tex_key);
+int32_t dm_gpu_render_frame(DmGpuContext* gpu, DmScene* scene, const DmGpuFrameDesc* frame_desc, const DmGpuMeshDraw* meshes, uint32_t mesh_count, const DmGpuOverlayDesc* overlays, uint8_t* out_bgra, uint32_t out_cap);
+
 #ifdef __cplusplus
 }
 #endif

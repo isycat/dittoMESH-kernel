@@ -1,0 +1,17 @@
+[package]
+name = "dittomesh-gpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Cross-platform Vulkan/Metal hardware 3D viewport renderer for dittomesh via wgpu"
+
+[lib]
+name = "dittomesh_gpu"
+path = "src/lib.rs"
+
+[dependencies]
+dittomesh-core = { path = "../dittomesh-core" }
+bytemuck = { version = "1", features = ["derive"] }
+pollster = "0.4"
+wgpu = { version = "24", default-features = false, features = ["wgc", "metal", "wgsl"] }

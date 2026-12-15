@@ -12,3 +12,6 @@ crate-type = ["cdylib", "staticlib", "rlib"]
 
 [dependencies]
 dittomesh-core = { path = "../dittomesh-core" }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+dittomesh-gpu = { path = "../dittomesh-gpu" }
