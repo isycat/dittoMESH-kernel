@@ -79,12 +79,14 @@ pub struct GpuOverlayDesc {
     pub overlay_point_verts: *const f32,
     /// Depth-tested symmetry plane triangles: 12 floats per vertex `[x, y, z, nx, ny, nz, u, v, r, g, b, a]`.
     pub sym_plane_verts: *const f32,
+    /// Depth-tested translucent overlay triangles (selected faces): 7 floats per vertex `[x, y, z, r, g, b, a]`.
+    pub depth_tri_verts: *const f32,
     pub depth_line_vert_count: u32,
     pub overlay_line_vert_count: u32,
     pub depth_point_vert_count: u32,
     pub overlay_point_vert_count: u32,
     pub sym_plane_vert_count: u32,
-    pub _pad: u32,
+    pub depth_tri_vert_count: u32,
 }
 
 impl Default for GpuOverlayDesc {
@@ -95,12 +97,13 @@ impl Default for GpuOverlayDesc {
             depth_point_verts: std::ptr::null(),
             overlay_point_verts: std::ptr::null(),
             sym_plane_verts: std::ptr::null(),
+            depth_tri_verts: std::ptr::null(),
             depth_line_vert_count: 0,
             overlay_line_vert_count: 0,
             depth_point_vert_count: 0,
             overlay_point_vert_count: 0,
             sym_plane_vert_count: 0,
-            _pad: 0,
+            depth_tri_vert_count: 0,
         }
     }
 }
@@ -170,10 +173,13 @@ pub struct GpuViewport {
     depth_points_vbo: DynamicVertexBuffer,
     overlay_points_vbo: DynamicVertexBuffer,
     sym_planes_vbo: DynamicVertexBuffer,
+    depth_tris_vbo: DynamicVertexBuffer,
 }
 
 impl GpuViewport {
     pub fn new() -> Result<Self, String> {
+        static INIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
             backends: wgpu::Backends::VULKAN | wgpu::Backends::METAL,
             ..Default::default()
@@ -252,6 +258,7 @@ impl GpuViewport {
             depth_points_vbo: DynamicVertexBuffer::new(),
             overlay_points_vbo: DynamicVertexBuffer::new(),
             sym_planes_vbo: DynamicVertexBuffer::new(),
+            depth_tris_vbo: DynamicVertexBuffer::new(),
         })
     }
 
@@ -602,7 +609,7 @@ impl GpuViewport {
             bottom_color: desc.bottom_color,
         };
         self.queue.write_buffer(&self.backdrop_ubo, 0, bytemuck::bytes_of(&backdrop_u));
-        let backdrop_bg = single_ubo_bg(&self.device, &self.pipelines.uniform_bgl, &self.backdrop_ubo);
+        let backdrop_bg = single_ubo_bg(&self.device, &self.pipelines.backdrop_bgl, &self.backdrop_ubo);
 
         let grid_bg = if desc.show_grid != 0 {
             let fwd = [
@@ -642,7 +649,7 @@ impl GpuViewport {
                 axis_z_color: desc.grid_axis_z_color,
             };
             self.queue.write_buffer(&self.grid_ubo, 0, bytemuck::bytes_of(&grid_u));
-            Some(single_ubo_bg(&self.device, &self.pipelines.uniform_bgl, &self.grid_ubo))
+            Some(single_ubo_bg(&self.device, &self.pipelines.grid_bgl, &self.grid_ubo))
         } else {
             None
         };
@@ -658,7 +665,7 @@ impl GpuViewport {
             };
             self.queue.write_buffer(&self.outline_comp_ubo, 0, bytemuck::bytes_of(&oc_u));
             Some((
-                single_ubo_bg(&self.device, &self.pipelines.uniform_bgl, &self.outline_mask_ubo),
+                single_ubo_bg(&self.device, &self.pipelines.outline_mask_bgl, &self.outline_mask_ubo),
                 tex_sample_bg(
                     &self.device,
                     &self.pipelines.tex_sample_bgl,
@@ -735,20 +742,22 @@ impl GpuViewport {
         };
         self.queue.write_buffer(&self.overlay_depth_ubo, 0, bytemuck::bytes_of(&ov_depth_u));
         self.queue.write_buffer(&self.overlay_top_ubo, 0, bytemuck::bytes_of(&ov_top_u));
-        let ov_depth_bg = single_ubo_bg(&self.device, &self.pipelines.uniform_bgl, &self.overlay_depth_ubo);
-        let ov_top_bg = single_ubo_bg(&self.device, &self.pipelines.uniform_bgl, &self.overlay_top_ubo);
+        let ov_depth_bg = single_ubo_bg(&self.device, &self.pipelines.overlay_bgl, &self.overlay_depth_ubo);
+        let ov_top_bg = single_ubo_bg(&self.device, &self.pipelines.overlay_bgl, &self.overlay_top_ubo);
 
         let depth_line_bytes = float_slice_bytes(overlays.depth_line_verts, overlays.depth_line_vert_count, 7);
         let overlay_line_bytes = float_slice_bytes(overlays.overlay_line_verts, overlays.overlay_line_vert_count, 7);
         let depth_point_bytes = float_slice_bytes(overlays.depth_point_verts, overlays.depth_point_vert_count, 10);
         let overlay_point_bytes = float_slice_bytes(overlays.overlay_point_verts, overlays.overlay_point_vert_count, 10);
         let sym_plane_bytes = float_slice_bytes(overlays.sym_plane_verts, overlays.sym_plane_vert_count, 12);
+        let depth_tri_bytes = float_slice_bytes(overlays.depth_tri_verts, overlays.depth_tri_vert_count, 7);
 
         self.depth_lines_vbo.upload(&self.device, &self.queue, "vbo_depth_lines", depth_line_bytes);
         self.overlay_lines_vbo.upload(&self.device, &self.queue, "vbo_overlay_lines", overlay_line_bytes);
         self.depth_points_vbo.upload(&self.device, &self.queue, "vbo_depth_points", depth_point_bytes);
         self.overlay_points_vbo.upload(&self.device, &self.queue, "vbo_overlay_points", overlay_point_bytes);
         self.sym_planes_vbo.upload(&self.device, &self.queue, "vbo_sym_planes", sym_plane_bytes);
+        self.depth_tris_vbo.upload(&self.device, &self.queue, "vbo_depth_tris", depth_tri_bytes);
 
         // 5. Encode render passes.
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -933,7 +942,15 @@ impl GpuViewport {
                 pass.draw(0..3, 0..1);
             }
 
-            // 3f. Depth-tested overlays (symmetry planes, wireframe/edit edges, vertex dots).
+            // 3f. Depth-tested overlays (selected faces, symmetry planes, wireframe/edit edges, vertex dots).
+            if overlays.depth_tri_vert_count > 0 {
+                if let Some(ref vbo) = self.depth_tris_vbo.buf {
+                    pass.set_pipeline(&self.pipelines.tri_depth);
+                    pass.set_bind_group(0, &ov_depth_bg, &[]);
+                    pass.set_vertex_buffer(0, vbo.slice(..depth_tri_bytes.len() as u64));
+                    pass.draw(0..overlays.depth_tri_vert_count, 0..1);
+                }
+            }
             if overlays.sym_plane_vert_count > 0 {
                 if let Some(ref vbo) = self.sym_planes_vbo.buf {
                     pass.set_pipeline(&self.pipelines.sym_plane);
@@ -1180,6 +1197,70 @@ mod tests {
             max_step = max_step.max((l1 - l0).abs());
         }
         assert!(max_step < 14, "Top-down SculptClay must shade smoothly without discontinuity (max_step={max_step})");
+    }
+
+    #[test]
+    fn vulkan_or_metal_renders_grid_and_edit_overlays() {
+        let mut gpu = GpuViewport::new().expect("Expected Vulkan or Metal GPU adapter");
+        let mut scene = Scene::new();
+        let cube_id = scene.add_mesh(dittomesh_core::primitives::make_cube(1.8));
+        let (w, h) = (160u32, 120u32);
+        let eye = [2.5f32, 2.0, 3.0];
+        let view_proj = look_at_persp(eye, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0], w as f32 / h as f32);
+        let desc = GpuFrameDesc {
+            width: w,
+            height: h,
+            view_proj,
+            camera_pos: eye,
+            camera_ortho: 0,
+            camera_view_dir: norm(eye),
+            camera_distance: 4.3,
+            camera_right: [1.0, 0.0, 0.0],
+            grid_minor_step: 1.0,
+            camera_up: [0.0, 1.0, 0.0],
+            grid_fade_radius: 10.0,
+            grid_half_size: [0.55, 0.4142],
+            grid_center_xz: [0.0, 0.0],
+            shading_mode: 0,
+            channel_solo: 0,
+            show_grid: 1,
+            bloom: 1,
+            top_color: [0.07, 0.07, 0.09, 1.0],
+            bottom_color: [0.05, 0.05, 0.07, 1.0],
+            outline_color: [0.74, 0.69, 0.95, 1.0],
+            grid_line_color: [0.5, 0.5, 0.55, 1.0],
+            grid_axis_x_color: [0.9, 0.33, 0.3, 1.0],
+            grid_axis_z_color: [0.42, 0.61, 0.96, 1.0],
+        };
+        let draw = GpuMeshDraw {
+            mesh_id: cube_id,
+            selected: 0,
+            opacity: 1.0,
+            slots_ptr: std::ptr::null(),
+            slot_count: 0,
+            _pad: 0,
+        };
+        let tris: [f32; 21] = [
+            -0.9, 0.9, 0.9, 1.0, 0.2, 0.8, 0.5,
+             0.9, 0.9, 0.9, 1.0, 0.2, 0.8, 0.5,
+             0.9,-0.9, 0.9, 1.0, 0.2, 0.8, 0.5,
+        ];
+        let lines: [f32; 14] = [
+            -0.9, 0.9, 0.9, 1.0, 0.2, 0.8, 1.0,
+             0.9, 0.9, 0.9, 1.0, 0.2, 0.8, 1.0,
+        ];
+        let overlays = GpuOverlayDesc {
+            depth_line_verts: lines.as_ptr(),
+            depth_line_vert_count: 2,
+            depth_tri_verts: tris.as_ptr(),
+            depth_tri_vert_count: 3,
+            ..Default::default()
+        };
+        let mut pixels = vec![0u8; (w * h * 4) as usize];
+        let written = gpu
+            .render_frame(&mut scene, &desc, &[draw], &overlays, &mut pixels)
+            .expect("Vulkan/Metal grid + overlay render_frame failed");
+        assert_eq!(written, pixels.len());
     }
 
     fn look_at_persp(eye: [f32; 3], target: [f32; 3], up: [f32; 3], aspect: f32) -> [f32; 16] {

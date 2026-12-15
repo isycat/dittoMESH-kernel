@@ -995,12 +995,13 @@ typedef struct DmGpuOverlayDesc {
     const float* depth_point_verts;
     const float* overlay_point_verts;
     const float* sym_plane_verts;
+    const float* depth_tri_verts;
     uint32_t depth_line_vert_count;
     uint32_t overlay_line_vert_count;
     uint32_t depth_point_vert_count;
     uint32_t overlay_point_vert_count;
     uint32_t sym_plane_vert_count;
-    uint32_t _pad;
+    uint32_t depth_tri_vert_count;
 } DmGpuOverlayDesc;
 
 DmGpuContext* dm_gpu_create(void);

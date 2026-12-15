@@ -154,14 +154,14 @@ fn sym_vbuf_layout() -> wgpu::VertexBufferLayout<'static> {
     }
 }
 
-fn uniform_entry(binding: u32, visibility: wgpu::ShaderStages) -> wgpu::BindGroupLayoutEntry {
+fn uniform_entry(binding: u32, visibility: wgpu::ShaderStages, min_size: Option<u64>) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
         visibility,
         ty: wgpu::BindingType::Buffer {
             ty: wgpu::BufferBindingType::Uniform,
             has_dynamic_offset: false,
-            min_binding_size: None,
+            min_binding_size: min_size.and_then(std::num::NonZeroU64::new),
         },
         count: None,
     }
@@ -205,7 +205,10 @@ fn additive_blend() -> wgpu::BlendState {
 }
 
 pub struct GpuPipelines {
-    pub uniform_bgl: wgpu::BindGroupLayout,
+    pub backdrop_bgl: wgpu::BindGroupLayout,
+    pub grid_bgl: wgpu::BindGroupLayout,
+    pub outline_mask_bgl: wgpu::BindGroupLayout,
+    pub overlay_bgl: wgpu::BindGroupLayout,
     pub mesh_bgl: wgpu::BindGroupLayout,
     pub tex_sample_bgl: wgpu::BindGroupLayout,
 
@@ -217,6 +220,7 @@ pub struct GpuPipelines {
     pub outline_comp: wgpu::RenderPipeline,
     pub line_depth: wgpu::RenderPipeline,
     pub line_overlay: wgpu::RenderPipeline,
+    pub tri_depth: wgpu::RenderPipeline,
     pub point_depth: wgpu::RenderPipeline,
     pub point_overlay: wgpu::RenderPipeline,
     pub sym_plane: wgpu::RenderPipeline,
@@ -227,14 +231,26 @@ pub struct GpuPipelines {
 
 impl GpuPipelines {
     pub fn new(device: &wgpu::Device, sample_count: u32) -> Self {
-        let uniform_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("bgl_uniform"),
-            entries: &[uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT)],
+        let backdrop_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("bgl_backdrop"),
+            entries: &[uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT, Some(32))],
+        });
+        let grid_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("bgl_grid"),
+            entries: &[uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT, Some(192))],
+        });
+        let outline_mask_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("bgl_outline_mask"),
+            entries: &[uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT, Some(64))],
+        });
+        let overlay_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("bgl_overlay"),
+            entries: &[uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT, Some(96))],
         });
         let mesh_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("bgl_mesh"),
             entries: &[
-                uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT),
+                uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT, Some(160)),
                 sampler_entry(1),
                 tex2d_entry(2),
                 tex2d_entry(3),
@@ -245,15 +261,30 @@ impl GpuPipelines {
         let tex_sample_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("bgl_tex_sample"),
             entries: &[
-                uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT),
+                uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT, None),
                 sampler_entry(1),
                 tex2d_entry(2),
             ],
         });
 
-        let uniform_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("pl_uniform"),
-            bind_group_layouts: &[&uniform_bgl],
+        let backdrop_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("pl_backdrop"),
+            bind_group_layouts: &[&backdrop_bgl],
+            push_constant_ranges: &[],
+        });
+        let grid_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("pl_grid"),
+            bind_group_layouts: &[&grid_bgl],
+            push_constant_ranges: &[],
+        });
+        let outline_mask_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("pl_outline_mask"),
+            bind_group_layouts: &[&outline_mask_bgl],
+            push_constant_ranges: &[],
+        });
+        let overlay_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("pl_overlay"),
+            bind_group_layouts: &[&overlay_bgl],
             push_constant_ranges: &[],
         });
         let mesh_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -283,7 +314,7 @@ impl GpuPipelines {
 
         let backdrop = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("pipe_backdrop"),
-            layout: Some(&uniform_layout),
+            layout: Some(&backdrop_layout),
             vertex: wgpu::VertexState {
                 module: &backdrop_mod,
                 entry_point: Some("vs_main"),
@@ -393,7 +424,7 @@ impl GpuPipelines {
 
         let grid = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("pipe_grid"),
-            layout: Some(&uniform_layout),
+            layout: Some(&grid_layout),
             vertex: wgpu::VertexState {
                 module: &grid_mod,
                 entry_point: Some("vs_main"),
@@ -425,7 +456,7 @@ impl GpuPipelines {
 
         let outline_mask = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("pipe_outline_mask"),
-            layout: Some(&uniform_layout),
+            layout: Some(&outline_mask_layout),
             vertex: wgpu::VertexState {
                 module: &outline_mod,
                 entry_point: Some("vs_mask"),
@@ -484,7 +515,7 @@ impl GpuPipelines {
         let line_depth = create_overlay_pipeline(
             device,
             "pipe_line_depth",
-            &uniform_layout,
+            &overlay_layout,
             &overlay_mod,
             "vs_line",
             "fs_line",
@@ -496,7 +527,7 @@ impl GpuPipelines {
         let line_overlay = create_overlay_pipeline(
             device,
             "pipe_line_overlay",
-            &uniform_layout,
+            &overlay_layout,
             &overlay_mod,
             "vs_line",
             "fs_line",
@@ -508,7 +539,7 @@ impl GpuPipelines {
         let point_depth = create_overlay_pipeline(
             device,
             "pipe_point_depth",
-            &uniform_layout,
+            &overlay_layout,
             &overlay_mod,
             "vs_point",
             "fs_point",
@@ -520,7 +551,7 @@ impl GpuPipelines {
         let point_overlay = create_overlay_pipeline(
             device,
             "pipe_point_overlay",
-            &uniform_layout,
+            &overlay_layout,
             &overlay_mod,
             "vs_point",
             "fs_point",
@@ -532,11 +563,23 @@ impl GpuPipelines {
         let sym_plane = create_overlay_pipeline(
             device,
             "pipe_sym_plane",
-            &uniform_layout,
+            &overlay_layout,
             &overlay_mod,
             "vs_sym",
             "fs_sym",
             sym_vbuf_layout(),
+            wgpu::PrimitiveTopology::TriangleList,
+            wgpu::CompareFunction::LessEqual,
+            msaa,
+        );
+        let tri_depth = create_overlay_pipeline(
+            device,
+            "pipe_tri_depth",
+            &overlay_layout,
+            &overlay_mod,
+            "vs_line",
+            "fs_line",
+            line_vbuf_layout(),
             wgpu::PrimitiveTopology::TriangleList,
             wgpu::CompareFunction::LessEqual,
             msaa,
@@ -633,7 +676,10 @@ impl GpuPipelines {
         });
 
         Self {
-            uniform_bgl,
+            backdrop_bgl,
+            grid_bgl,
+            outline_mask_bgl,
+            overlay_bgl,
             mesh_bgl,
             tex_sample_bgl,
             backdrop,
@@ -644,6 +690,7 @@ impl GpuPipelines {
             outline_comp,
             line_depth,
             line_overlay,
+            tri_depth,
             point_depth,
             point_overlay,
             sym_plane,
