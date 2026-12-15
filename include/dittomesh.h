@@ -740,6 +740,10 @@ uint32_t dm_geo_graph_add_distribute_points(DmGeoGraph* g, uint32_t input, uint3
 uint32_t dm_geo_graph_add_instance_on_points(DmGeoGraph* g, uint32_t points, uint32_t instance, uint32_t align_to_normal, float scale_min, float scale_max, uint32_t random_yaw, uint32_t seed);
 void dm_geo_graph_set_output(DmGeoGraph* g, uint32_t node_id);
 DmMeshId dm_geo_graph_evaluate_into_scene(DmGeoGraph* g, DmScene* scene);
+DmMeshId dm_geo_graph_eval_bytecode(
+    DmScene* scene, DmMeshId target_mesh_id, uint32_t node_count,
+    const uint32_t* kinds, const uint32_t* in0s, const uint32_t* in1s,
+    const float* params, uint32_t output_idx);
 
 /* --- XPBD Cloth / Soft-Body & 3D Rigid-Body Physics Solvers --- */
 typedef struct DmClothSim DmClothSim;

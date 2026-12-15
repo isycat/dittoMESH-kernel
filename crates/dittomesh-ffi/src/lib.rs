@@ -4678,6 +4678,218 @@ pub unsafe extern "C" fn dm_geo_graph_evaluate_into_scene(g: *mut DmGeoGraph, sc
     unsafe { (*scene).inner.add_mesh(mesh) }
 }
 
+const GEO_BYTECODE_PARAM_STRIDE: usize = 9;
+
+fn build_geo_node_op(
+    kind: u32,
+    in0: u32,
+    in1: u32,
+    p: &[f32],
+) -> Option<dittomesh_core::GeoNodeOp> {
+    use dittomesh_core::{BooleanOp, GeoNodeId, GeoNodeOp};
+    let f = |i: usize, def: f32| {
+        let v = p.get(i).copied().unwrap_or(def);
+        if v.is_finite() { v } else { def }
+    };
+    let u = |i: usize, def: u32, lo: u32, hi: u32| (f(i, def as f32).round() as i64).clamp(lo as i64, hi as i64) as u32;
+    let id0 = GeoNodeId(in0);
+    let id1 = GeoNodeId(in1);
+    match kind {
+        0 => Some(GeoNodeOp::PrimitiveCube { size: f(0, 2.0).clamp(0.05, 100.0) }),
+        1 => Some(GeoNodeOp::PrimitiveIcosphere {
+            radius: f(0, 1.0).clamp(0.05, 100.0),
+            subdivisions: u(1, 2, 0, 5),
+        }),
+        2 => Some(GeoNodeOp::PrimitiveUvSphere {
+            radius: f(0, 1.0).clamp(0.05, 100.0),
+            segments: u(1, 24, 3, 96),
+            rings: u(2, 16, 3, 64),
+        }),
+        3 => Some(GeoNodeOp::PrimitiveCylinder {
+            radius: f(0, 1.0).clamp(0.05, 100.0),
+            depth: f(1, 2.0).clamp(0.05, 100.0),
+            vertices: u(2, 24, 3, 96),
+            cap_ends: f(3, 1.0) >= 0.5,
+        }),
+        4 => Some(GeoNodeOp::PrimitiveCone {
+            radius_bottom: f(0, 1.0).clamp(0.0, 100.0),
+            radius_top: f(1, 0.0).clamp(0.0, 100.0),
+            depth: f(2, 2.0).clamp(0.05, 100.0),
+            vertices: u(3, 24, 3, 96),
+            cap_ends: f(4, 1.0) >= 0.5,
+        }),
+        5 => Some(GeoNodeOp::PrimitiveTorus {
+            major_radius: f(0, 1.0).clamp(0.05, 100.0),
+            minor_radius: f(1, 0.35).clamp(0.02, 50.0),
+            major_segs: u(2, 28, 3, 96),
+            minor_segs: u(3, 16, 3, 64),
+        }),
+        6 => Some(GeoNodeOp::PrimitiveGrid {
+            width: f(0, 4.0).clamp(0.1, 100.0),
+            depth: f(1, 4.0).clamp(0.1, 100.0),
+            cols: u(2, 16, 1, 96),
+            rows: u(3, 16, 1, 96),
+        }),
+        7 => Some(GeoNodeOp::PrimitiveCapsule {
+            radius: f(0, 0.6).clamp(0.05, 50.0),
+            height: f(1, 1.6).clamp(0.05, 100.0),
+            segments: u(2, 24, 4, 64),
+            hemi_rings: u(3, 8, 2, 32),
+        }),
+        10 => Some(GeoNodeOp::CurveLine {
+            start: [f(0, 0.0), f(1, 0.0), f(2, 0.0)],
+            end: [f(3, 0.0), f(4, 2.5), f(5, 0.0)],
+            count: u(6, 16, 2, 256),
+        }),
+        11 => Some(GeoNodeOp::CurveCircle {
+            radius: f(0, 1.2).clamp(0.05, 100.0),
+            resolution: u(1, 32, 3, 256),
+        }),
+        12 => Some(GeoNodeOp::CurveHelix {
+            radius: f(0, 0.8).clamp(0.05, 100.0),
+            height: f(1, 2.4).clamp(0.05, 100.0),
+            turns: f(2, 3.0).clamp(0.25, 24.0),
+            resolution: u(3, 48, 4, 256),
+        }),
+        20 => Some(GeoNodeOp::Transform {
+            input: id0,
+            translate: [f(0, 0.0), f(1, 0.0), f(2, 0.0)],
+            rotate_euler: [f(3, 0.0).to_radians(), f(4, 0.0).to_radians(), f(5, 0.0).to_radians()],
+            scale: [f(6, 1.0).clamp(0.01, 50.0), f(7, 1.0).clamp(0.01, 50.0), f(8, 1.0).clamp(0.01, 50.0)],
+        }),
+        21 => Some(GeoNodeOp::SetPositionNoise {
+            input: id0,
+            scale: f(0, 2.5).clamp(0.05, 50.0),
+            amplitude: f(1, 0.25).clamp(-10.0, 10.0),
+            octaves: u(2, 3, 1, 8),
+            seed: u(3, 1, 0, 1_000_000),
+            along_normal: f(4, 1.0) >= 0.5,
+        }),
+        22 => Some(GeoNodeOp::SubdivideMesh { input: id0, levels: u(0, 1, 1, 3) }),
+        23 => Some(GeoNodeOp::Solidify {
+            input: id0,
+            thickness: f(0, 0.08).clamp(0.002, 5.0),
+            offset: f(1, 0.0).clamp(-1.0, 1.0),
+        }),
+        24 => Some(GeoNodeOp::ExtrudeMesh { input: id0, offset: f(0, 0.2).clamp(-5.0, 5.0) }),
+        25 => Some(GeoNodeOp::VoxelRemesh {
+            input: id0,
+            voxel_size: f(0, 0.12).clamp(0.02, 2.0),
+            smooth_iters: u(1, 2, 0, 12),
+        }),
+        26 => Some(GeoNodeOp::MergeByDistance { input: id0, threshold: f(0, 0.02).clamp(0.0, 2.0) }),
+        27 => Some(GeoNodeOp::DualMesh { input: id0 }),
+        28 => Some(GeoNodeOp::ConvexHull { input: id0 }),
+        29 => Some(GeoNodeOp::Triangulate { input: id0 }),
+        30 => Some(GeoNodeOp::SetShadeSmooth { input: id0, smooth: f(0, 1.0) >= 0.5 }),
+        31 => Some(GeoNodeOp::DeleteGeometryByAxis {
+            input: id0,
+            axis: u(0, 1, 0, 2) as u8,
+            min: f(1, -10.0),
+            max: f(2, 0.0),
+            invert: f(3, 0.0) >= 0.5,
+        }),
+        32 => Some(GeoNodeOp::CurveToMesh {
+            curve: id0,
+            profile_radius: f(0, 0.14).clamp(0.005, 10.0),
+            profile_sides: u(1, 12, 3, 48),
+            fill_caps: f(2, 1.0) >= 0.5,
+        }),
+        33 => Some(GeoNodeOp::MeshToPoints { input: id0 }),
+        34 => Some(GeoNodeOp::DistributePointsOnFaces {
+            input: id0,
+            count: u(0, 24, 1, 512),
+            min_distance: f(1, 0.15).clamp(0.0, 10.0),
+            seed: u(2, 7, 0, 1_000_000),
+        }),
+        40 => {
+            let mut list = Vec::with_capacity(2);
+            if in0 != u32::MAX { list.push(id0); }
+            if in1 != u32::MAX { list.push(id1); }
+            Some(GeoNodeOp::JoinGeometry(list))
+        }
+        41 => {
+            let op = match u(0, 0, 0, 2) {
+                1 => BooleanOp::Difference,
+                2 => BooleanOp::Intersect,
+                _ => BooleanOp::Union,
+            };
+            Some(GeoNodeOp::Boolean { a: id0, b: id1, op })
+        }
+        42 => Some(GeoNodeOp::InstanceOnPoints {
+            points: id0,
+            instance: id1,
+            align_to_normal: f(0, 1.0) >= 0.5,
+            scale_min: f(1, 0.6).clamp(0.02, 20.0),
+            scale_max: f(2, 1.3).clamp(0.02, 20.0),
+            random_yaw: f(3, 1.0) >= 0.5,
+            seed: u(4, 7, 0, 1_000_000),
+        }),
+        _ => None,
+    }
+}
+
+/// Evaluates an entire flat-encoded Geometry Nodes DAG atomically into `target_mesh_id` (updating it in-place
+/// when `target_mesh_id != 0` and present in `scene`, or spawning a new mesh otherwise).
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn dm_geo_graph_eval_bytecode(
+    scene: *mut DmScene,
+    target_mesh_id: u64,
+    node_count: u32,
+    kinds: *const u32,
+    in0s: *const u32,
+    in1s: *const u32,
+    params: *const f32,
+    output_idx: u32,
+) -> u64 {
+    clear_last_error();
+    if scene.is_null() || node_count == 0 || kinds.is_null() || in0s.is_null() || in1s.is_null() || params.is_null() {
+        return DM_INVALID_MESH_ID;
+    }
+    let count = (node_count as usize).min(256);
+    let kinds_sl = unsafe { std::slice::from_raw_parts(kinds, count) };
+    let in0_sl = unsafe { std::slice::from_raw_parts(in0s, count) };
+    let in1_sl = unsafe { std::slice::from_raw_parts(in1s, count) };
+    let params_sl = unsafe { std::slice::from_raw_parts(params, count * GEO_BYTECODE_PARAM_STRIDE) };
+
+    let mut graph = dittomesh_core::GeoNodeGraph::new();
+    for i in 0..count {
+        let p = &params_sl[i * GEO_BYTECODE_PARAM_STRIDE..(i + 1) * GEO_BYTECODE_PARAM_STRIDE];
+        let op = match build_geo_node_op(kinds_sl[i], in0_sl[i], in1_sl[i], p) {
+            Some(op) => op,
+            None => {
+                set_last_error(&format!("Unknown geo node kind {}", kinds_sl[i]));
+                return DM_INVALID_MESH_ID;
+            }
+        };
+        graph.add_node(op);
+    }
+    let out_id = if (output_idx as usize) < count { output_idx } else { (count - 1) as u32 };
+    graph.set_output(dittomesh_core::GeoNodeId(out_id));
+    let mesh = match graph.evaluate_output() {
+        Ok(m) => m,
+        Err(e) => {
+            set_last_error(&e);
+            return DM_INVALID_MESH_ID;
+        }
+    };
+    let sc = unsafe { &mut (*scene).inner };
+    if target_mesh_id != DM_INVALID_MESH_ID {
+        if let Some(existing) = sc.get_mut(target_mesh_id) {
+            existing.geom = mesh.geom;
+            existing.topo = mesh.topo;
+            existing.attrs = mesh.attrs;
+            existing.pbvh.invalidate();
+            existing.ray_bvh.invalidate();
+            existing.surface_cache.invalidate();
+            existing.dirty.mark_all_dirty(existing.geom.vertex_count() as u32);
+            return target_mesh_id;
+        }
+    }
+    sc.add_mesh(mesh)
+}
+
 // ============================================================================
 // XPBD Cloth / Soft-Body & 3D Rigid-Body Physics Solvers
 // ============================================================================
@@ -8857,6 +9069,84 @@ mod tests {
             let mut final_view = std::mem::zeroed::<DmSurfaceRenderView>();
             assert_eq!(dm_mesh_sync_surface_render_view(scene, cube, &mut final_view), 1);
             assert_eq!(final_view.tri_count, 12);
+
+            dm_scene_destroy(scene);
+        }
+    }
+
+    #[test]
+    fn geo_graph_eval_bytecode_supports_live_inplace_update_and_combiners() {
+        unsafe {
+            let scene = dm_scene_create();
+            // Build: [0] Icosphere(1.2, 2) -> [1] SetPositionNoise(0, scale=2.5, amp=0.25) -> [2] DualMesh(1)
+            let kinds = [1u32, 21u32, 27u32];
+            let in0s = [u32::MAX, 0u32, 1u32];
+            let in1s = [u32::MAX, u32::MAX, u32::MAX];
+            let mut params = [0.0f32; 3 * GEO_BYTECODE_PARAM_STRIDE];
+            params[0] = 1.2;
+            params[1] = 2.0;
+            params[GEO_BYTECODE_PARAM_STRIDE] = 2.5;
+            params[GEO_BYTECODE_PARAM_STRIDE + 1] = 0.25;
+            params[GEO_BYTECODE_PARAM_STRIDE + 2] = 3.0;
+            params[GEO_BYTECODE_PARAM_STRIDE + 3] = 1.0;
+            params[GEO_BYTECODE_PARAM_STRIDE + 4] = 1.0;
+
+            let id = dm_geo_graph_eval_bytecode(
+                scene,
+                DM_INVALID_MESH_ID,
+                3,
+                kinds.as_ptr(),
+                in0s.as_ptr(),
+                in1s.as_ptr(),
+                params.as_ptr(),
+                2,
+            );
+            assert_ne!(id, DM_INVALID_MESH_ID);
+            let mut v1 = std::mem::zeroed::<DmSurfaceRenderView>();
+            assert_eq!(dm_mesh_sync_surface_render_view(scene, id, &mut v1), 1);
+            assert!(v1.tri_count > 100);
+
+            // Live in-place update: switch output to [0] Icosphere with subdiv 3 on the SAME mesh_id!
+            params[1] = 3.0;
+            let same_id = dm_geo_graph_eval_bytecode(
+                scene,
+                id,
+                3,
+                kinds.as_ptr(),
+                in0s.as_ptr(),
+                in1s.as_ptr(),
+                params.as_ptr(),
+                0,
+            );
+            assert_eq!(same_id, id, "live evaluation must update target mesh in-place without spawning duplicates");
+            let mut v2 = std::mem::zeroed::<DmSurfaceRenderView>();
+            assert_eq!(dm_mesh_sync_surface_render_view(scene, id, &mut v2), 1);
+            assert_ne!(v2.tri_count, v1.tri_count);
+            assert_ne!(v2.geometry_generation, v1.geometry_generation);
+
+            // Boolean Difference combiner: Cube(2.0) - Icosphere(1.25, 2)
+            let bkinds = [0u32, 1u32, 41u32];
+            let bin0s = [u32::MAX, u32::MAX, 0u32];
+            let bin1s = [u32::MAX, u32::MAX, 1u32];
+            let mut bparams = [0.0f32; 3 * GEO_BYTECODE_PARAM_STRIDE];
+            bparams[0] = 2.0;
+            bparams[GEO_BYTECODE_PARAM_STRIDE] = 1.25;
+            bparams[GEO_BYTECODE_PARAM_STRIDE + 1] = 2.0;
+            bparams[2 * GEO_BYTECODE_PARAM_STRIDE] = 1.0; // Difference
+            let bid = dm_geo_graph_eval_bytecode(
+                scene,
+                id,
+                3,
+                bkinds.as_ptr(),
+                bin0s.as_ptr(),
+                bin1s.as_ptr(),
+                bparams.as_ptr(),
+                2,
+            );
+            assert_eq!(bid, id);
+            let mut v3 = std::mem::zeroed::<DmSurfaceRenderView>();
+            assert_eq!(dm_mesh_sync_surface_render_view(scene, id, &mut v3), 1);
+            assert!(v3.tri_count > 20);
 
             dm_scene_destroy(scene);
         }
