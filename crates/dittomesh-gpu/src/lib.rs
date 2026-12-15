@@ -111,6 +111,9 @@ impl Default for GpuOverlayDesc {
 struct DynamicVertexBuffer {
     buf: Option<wgpu::Buffer>,
     cap_bytes: u64,
+    last_len: usize,
+    last_digest: u128,
+    upload_count: u64,
 }
 
 impl DynamicVertexBuffer {
@@ -118,12 +121,19 @@ impl DynamicVertexBuffer {
         Self {
             buf: None,
             cap_bytes: 0,
+            last_len: 0,
+            last_digest: 0,
+            upload_count: 0,
         }
     }
 
     fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, label: &str, bytes: &[u8]) -> Option<&wgpu::Buffer> {
         if bytes.is_empty() {
             return None;
+        }
+        let digest = content_digest_128(bytes);
+        if self.buf.is_some() && self.last_len == bytes.len() && self.last_digest == digest {
+            return self.buf.as_ref();
         }
         let needed = bytes.len() as u64;
         if needed > self.cap_bytes || self.buf.is_none() {
@@ -139,9 +149,32 @@ impl DynamicVertexBuffer {
         }
         if let Some(ref buf) = self.buf {
             queue.write_buffer(buf, 0, bytes);
+            self.last_len = bytes.len();
+            self.last_digest = digest;
+            self.upload_count += 1;
         }
         self.buf.as_ref()
     }
+}
+
+struct TargetBindGroups {
+    outline_comp_bg: wgpu::BindGroup,
+    blur_h_bg: wgpu::BindGroup,
+    blur_v_bg: wgpu::BindGroup,
+    bloom_comp_bg: wgpu::BindGroup,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct MeshBgKey {
+    base: (u64, u64),
+    aorm: (u64, u64),
+    emissive: (u64, u64),
+    normal: (u64, u64),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct EmissiveBgKey {
+    emissive: (u64, u64),
 }
 
 pub struct GpuViewport {
@@ -152,8 +185,10 @@ pub struct GpuViewport {
     pipelines: GpuPipelines,
     defaults: DefaultTextures,
     targets: Option<FrameTargets>,
+    target_bgs: Option<TargetBindGroups>,
     meshes: HashMap<u64, GpuMeshBuffers>,
     textures: HashMap<u64, GpuTextureEntry>,
+    next_tex_alloc_gen: u64,
 
     backdrop_ubo: wgpu::Buffer,
     grid_ubo: wgpu::Buffer,
@@ -165,8 +200,17 @@ pub struct GpuViewport {
     blur_v_ubo: wgpu::Buffer,
     bloom_comp_ubo: wgpu::Buffer,
 
+    backdrop_bg: wgpu::BindGroup,
+    grid_bg: wgpu::BindGroup,
+    outline_mask_bg: wgpu::BindGroup,
+    overlay_depth_bg: wgpu::BindGroup,
+    overlay_top_bg: wgpu::BindGroup,
+
     mesh_ubos: Vec<wgpu::Buffer>,
+    mesh_bgs: Vec<Option<(MeshBgKey, wgpu::BindGroup)>>,
     emissive_ubos: Vec<wgpu::Buffer>,
+    emissive_bgs: Vec<Option<(EmissiveBgKey, wgpu::BindGroup)>>,
+    mesh_bg_create_count: u64,
 
     depth_lines_vbo: DynamicVertexBuffer,
     overlay_lines_vbo: DynamicVertexBuffer,
@@ -232,6 +276,12 @@ impl GpuViewport {
         let blur_v_ubo = create_uniform_buf(&device, "ubo_blur_v", std::mem::size_of::<BlurUniforms>());
         let bloom_comp_ubo = create_uniform_buf(&device, "ubo_bloom_comp", std::mem::size_of::<BlurUniforms>());
 
+        let backdrop_bg = single_ubo_bg(&device, &pipelines.backdrop_bgl, &backdrop_ubo);
+        let grid_bg = single_ubo_bg(&device, &pipelines.grid_bgl, &grid_ubo);
+        let outline_mask_bg = single_ubo_bg(&device, &pipelines.outline_mask_bgl, &outline_mask_ubo);
+        let overlay_depth_bg = single_ubo_bg(&device, &pipelines.overlay_bgl, &overlay_depth_ubo);
+        let overlay_top_bg = single_ubo_bg(&device, &pipelines.overlay_bgl, &overlay_top_ubo);
+
         Ok(Self {
             device,
             queue,
@@ -240,8 +290,10 @@ impl GpuViewport {
             pipelines,
             defaults,
             targets: None,
+            target_bgs: None,
             meshes: HashMap::new(),
             textures: HashMap::new(),
+            next_tex_alloc_gen: 1,
             backdrop_ubo,
             grid_ubo,
             outline_mask_ubo,
@@ -251,8 +303,16 @@ impl GpuViewport {
             blur_h_ubo,
             blur_v_ubo,
             bloom_comp_ubo,
+            backdrop_bg,
+            grid_bg,
+            outline_mask_bg,
+            overlay_depth_bg,
+            overlay_top_bg,
             mesh_ubos: Vec::new(),
+            mesh_bgs: Vec::new(),
             emissive_ubos: Vec::new(),
+            emissive_bgs: Vec::new(),
+            mesh_bg_create_count: 0,
             depth_lines_vbo: DynamicVertexBuffer::new(),
             overlay_lines_vbo: DynamicVertexBuffer::new(),
             depth_points_vbo: DynamicVertexBuffer::new(),
@@ -260,6 +320,21 @@ impl GpuViewport {
             sym_planes_vbo: DynamicVertexBuffer::new(),
             depth_tris_vbo: DynamicVertexBuffer::new(),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn overlay_upload_count(&self) -> u64 {
+        self.depth_lines_vbo.upload_count
+            + self.overlay_lines_vbo.upload_count
+            + self.depth_points_vbo.upload_count
+            + self.overlay_points_vbo.upload_count
+            + self.sym_planes_vbo.upload_count
+            + self.depth_tris_vbo.upload_count
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mesh_bg_create_count(&self) -> u64 {
+        self.mesh_bg_create_count
     }
 
     pub fn backend_name(&self) -> &str {
@@ -310,6 +385,8 @@ impl GpuViewport {
                 view_formats: &[],
             });
             let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            let alloc_gen = self.next_tex_alloc_gen;
+            self.next_tex_alloc_gen = self.next_tex_alloc_gen.wrapping_add(1).max(1);
             self.textures.insert(
                 tex_key,
                 GpuTextureEntry {
@@ -318,6 +395,7 @@ impl GpuViewport {
                     width,
                     height,
                     revision,
+                    alloc_gen,
                 },
             );
         }
@@ -421,13 +499,45 @@ impl GpuViewport {
             return Err(format!("Output buffer too small: need {expected_bytes}, got {}", out_bgra.len()));
         }
 
-        // 1. Ensure frame targets match requested dimensions.
+        // 1. Ensure frame targets and resize-dependent bind groups match requested dimensions.
         let need_resize = self
             .targets
             .as_ref()
             .is_none_or(|t| t.width != w || t.height != h);
         if need_resize {
-            self.targets = Some(FrameTargets::new(&self.device, w, h, self.sample_count));
+            let new_targets = FrameTargets::new(&self.device, w, h, self.sample_count);
+            let new_bgs = TargetBindGroups {
+                outline_comp_bg: tex_sample_bg(
+                    &self.device,
+                    &self.pipelines.tex_sample_bgl,
+                    &self.outline_comp_ubo,
+                    &self.defaults.linear_sampler,
+                    &new_targets.outline_mask_view,
+                ),
+                blur_h_bg: tex_sample_bg(
+                    &self.device,
+                    &self.pipelines.tex_sample_bgl,
+                    &self.blur_h_ubo,
+                    &self.defaults.linear_sampler,
+                    &new_targets.bloom_a_view,
+                ),
+                blur_v_bg: tex_sample_bg(
+                    &self.device,
+                    &self.pipelines.tex_sample_bgl,
+                    &self.blur_v_ubo,
+                    &self.defaults.linear_sampler,
+                    &new_targets.bloom_b_view,
+                ),
+                bloom_comp_bg: tex_sample_bg(
+                    &self.device,
+                    &self.pipelines.tex_sample_bgl,
+                    &self.bloom_comp_ubo,
+                    &self.defaults.linear_sampler,
+                    &new_targets.bloom_a_view,
+                ),
+            };
+            self.targets = Some(new_targets);
+            self.target_bgs = Some(new_bgs);
         }
 
         // 2. Sync all referenced meshes from Scene into resident GPU VBOs/IBOs.
@@ -437,9 +547,9 @@ impl GpuViewport {
             }
         }
 
-        // 3. Gather per-draw-call mesh bind groups (one per mesh * material run).
-        let mut draw_batches: Vec<(u64, u32, u32, wgpu::BindGroup)> = Vec::new();
-        let mut emissive_batches: Vec<(u64, u32, u32, wgpu::BindGroup)> = Vec::new();
+        // 3. Gather per-draw-call mesh bind group indices (cached by UBO slot + texture view generations).
+        let mut draw_batches: Vec<(u64, u32, u32, usize)> = Vec::new();
+        let mut emissive_batches: Vec<(u64, u32, u32, usize)> = Vec::new();
         let mut any_selected = false;
         let mut any_emissive = false;
 
@@ -480,6 +590,9 @@ impl GpuViewport {
                 }
 
                 ensure_ubo_pool(&self.device, &mut self.mesh_ubos, ubo_idx + 1, "ubo_mesh", std::mem::size_of::<MeshUniforms>());
+                if self.mesh_bgs.len() < self.mesh_ubos.len() {
+                    self.mesh_bgs.resize_with(self.mesh_ubos.len(), || None);
+                }
                 let mesh_u = MeshUniforms {
                     view_proj: desc.view_proj,
                     camera_view_dir_ortho: [
@@ -516,45 +629,55 @@ impl GpuViewport {
                 };
                 self.queue.write_buffer(&self.mesh_ubos[ubo_idx], 0, bytemuck::bytes_of(&mesh_u));
 
-                let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("bg_mesh"),
-                    layout: &self.pipelines.mesh_bgl,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: self.mesh_ubos[ubo_idx].as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::Sampler(&self.defaults.linear_sampler),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: wgpu::BindingResource::TextureView(
-                                &base_entry.unwrap_or(&self.defaults.white).view,
-                            ),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 3,
-                            resource: wgpu::BindingResource::TextureView(
-                                &aorm_entry.unwrap_or(&self.defaults.aorm).view,
-                            ),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 4,
-                            resource: wgpu::BindingResource::TextureView(
-                                &em_entry.unwrap_or(&self.defaults.black).view,
-                            ),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 5,
-                            resource: wgpu::BindingResource::TextureView(
-                                &norm_entry.unwrap_or(&self.defaults.flat_normal).view,
-                            ),
-                        },
-                    ],
-                });
-                draw_batches.push((d.mesh_id, run.first_index, run.index_count, bg));
+                let bg_key = MeshBgKey {
+                    base: base_entry.map_or((0, 0), |e| (slot_cfg.base_tex_key, e.alloc_gen)),
+                    aorm: aorm_entry.map_or((0, 0), |e| (slot_cfg.aorm_tex_key, e.alloc_gen)),
+                    emissive: em_entry.map_or((0, 0), |e| (slot_cfg.emissive_tex_key, e.alloc_gen)),
+                    normal: norm_entry.map_or((0, 0), |e| (slot_cfg.normal_tex_key, e.alloc_gen)),
+                };
+                if !matches!(self.mesh_bgs[ubo_idx], Some((k, _)) if k == bg_key) {
+                    let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("bg_mesh"),
+                        layout: &self.pipelines.mesh_bgl,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: self.mesh_ubos[ubo_idx].as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: wgpu::BindingResource::Sampler(&self.defaults.linear_sampler),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: wgpu::BindingResource::TextureView(
+                                    &base_entry.unwrap_or(&self.defaults.white).view,
+                                ),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: wgpu::BindingResource::TextureView(
+                                    &aorm_entry.unwrap_or(&self.defaults.aorm).view,
+                                ),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 4,
+                                resource: wgpu::BindingResource::TextureView(
+                                    &em_entry.unwrap_or(&self.defaults.black).view,
+                                ),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 5,
+                                resource: wgpu::BindingResource::TextureView(
+                                    &norm_entry.unwrap_or(&self.defaults.flat_normal).view,
+                                ),
+                            },
+                        ],
+                    });
+                    self.mesh_bgs[ubo_idx] = Some((bg_key, bg));
+                    self.mesh_bg_create_count += 1;
+                }
+                draw_batches.push((d.mesh_id, run.first_index, run.index_count, ubo_idx));
                 ubo_idx += 1;
 
                 if want_bloom {
@@ -565,6 +688,9 @@ impl GpuViewport {
                         "ubo_emissive",
                         std::mem::size_of::<EmissiveUniforms>(),
                     );
+                    if self.emissive_bgs.len() < self.emissive_ubos.len() {
+                        self.emissive_bgs.resize_with(self.emissive_ubos.len(), || None);
+                    }
                     let em_u = EmissiveUniforms {
                         view_proj: desc.view_proj,
                         flags: [
@@ -575,43 +701,51 @@ impl GpuViewport {
                         ],
                     };
                     self.queue.write_buffer(&self.emissive_ubos[em_ubo_idx], 0, bytemuck::bytes_of(&em_u));
-                    let em_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("bg_emissive"),
-                        layout: &self.pipelines.tex_sample_bgl,
-                        entries: &[
-                            wgpu::BindGroupEntry {
-                                binding: 0,
-                                resource: self.emissive_ubos[em_ubo_idx].as_entire_binding(),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 1,
-                                resource: wgpu::BindingResource::Sampler(&self.defaults.linear_sampler),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 2,
-                                resource: wgpu::BindingResource::TextureView(
-                                    &em_entry.unwrap_or(&self.defaults.black).view,
-                                ),
-                            },
-                        ],
-                    });
-                    emissive_batches.push((d.mesh_id, run.first_index, run.index_count, em_bg));
+                    let em_key = EmissiveBgKey {
+                        emissive: em_entry.map_or((0, 0), |e| (slot_cfg.emissive_tex_key, e.alloc_gen)),
+                    };
+                    if !matches!(self.emissive_bgs[em_ubo_idx], Some((k, _)) if k == em_key) {
+                        let em_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: Some("bg_emissive"),
+                            layout: &self.pipelines.tex_sample_bgl,
+                            entries: &[
+                                wgpu::BindGroupEntry {
+                                    binding: 0,
+                                    resource: self.emissive_ubos[em_ubo_idx].as_entire_binding(),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 1,
+                                    resource: wgpu::BindingResource::Sampler(&self.defaults.linear_sampler),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 2,
+                                    resource: wgpu::BindingResource::TextureView(
+                                        &em_entry.unwrap_or(&self.defaults.black).view,
+                                    ),
+                                },
+                            ],
+                        });
+                        self.emissive_bgs[em_ubo_idx] = Some((em_key, em_bg));
+                        self.mesh_bg_create_count += 1;
+                    }
+                    emissive_batches.push((d.mesh_id, run.first_index, run.index_count, em_ubo_idx));
                     em_ubo_idx += 1;
                 }
             }
         }
 
-        // 4. Upload frame-level uniforms and overlay vertex buffers.
+        // 4. Upload frame-level uniforms and overlay vertex buffers (static bind groups are cached).
         let targets = self.targets.as_ref().expect("FrameTargets initialized");
+        let target_bgs = self.target_bgs.as_ref().expect("TargetBindGroups initialized");
 
         let backdrop_u = BackdropUniforms {
             top_color: desc.top_color,
             bottom_color: desc.bottom_color,
         };
         self.queue.write_buffer(&self.backdrop_ubo, 0, bytemuck::bytes_of(&backdrop_u));
-        let backdrop_bg = single_ubo_bg(&self.device, &self.pipelines.backdrop_bgl, &self.backdrop_ubo);
 
-        let grid_bg = if desc.show_grid != 0 {
+        let draw_grid = desc.show_grid != 0;
+        if draw_grid {
             let fwd = [
                 -desc.camera_view_dir[0],
                 -desc.camera_view_dir[1],
@@ -649,12 +783,9 @@ impl GpuViewport {
                 axis_z_color: desc.grid_axis_z_color,
             };
             self.queue.write_buffer(&self.grid_ubo, 0, bytemuck::bytes_of(&grid_u));
-            Some(single_ubo_bg(&self.device, &self.pipelines.grid_bgl, &self.grid_ubo))
-        } else {
-            None
-        };
+        }
 
-        let outline_mask_bg = if any_selected {
+        if any_selected {
             let om_u = OutlineMaskUniforms {
                 view_proj: desc.view_proj,
             };
@@ -664,22 +795,10 @@ impl GpuViewport {
                 texel_size: [1.0 / (w as f32), 1.0 / (h as f32), 0.0, 0.0],
             };
             self.queue.write_buffer(&self.outline_comp_ubo, 0, bytemuck::bytes_of(&oc_u));
-            Some((
-                single_ubo_bg(&self.device, &self.pipelines.outline_mask_bgl, &self.outline_mask_ubo),
-                tex_sample_bg(
-                    &self.device,
-                    &self.pipelines.tex_sample_bgl,
-                    &self.outline_comp_ubo,
-                    &self.defaults.linear_sampler,
-                    &targets.outline_mask_view,
-                ),
-            ))
-        } else {
-            None
-        };
+        }
 
         let do_bloom = want_bloom && any_emissive && !emissive_batches.is_empty();
-        let bloom_bgs = if do_bloom {
+        if do_bloom {
             let step_x = 1.0 / (targets.bloom_w as f32);
             let step_y = 1.0 / (targets.bloom_h as f32);
             self.queue.write_buffer(
@@ -703,32 +822,7 @@ impl GpuViewport {
                     step_intensity: [0.0, 0.0, 0.65, 0.0],
                 }),
             );
-            Some((
-                tex_sample_bg(
-                    &self.device,
-                    &self.pipelines.tex_sample_bgl,
-                    &self.blur_h_ubo,
-                    &self.defaults.linear_sampler,
-                    &targets.bloom_a_view,
-                ),
-                tex_sample_bg(
-                    &self.device,
-                    &self.pipelines.tex_sample_bgl,
-                    &self.blur_v_ubo,
-                    &self.defaults.linear_sampler,
-                    &targets.bloom_b_view,
-                ),
-                tex_sample_bg(
-                    &self.device,
-                    &self.pipelines.tex_sample_bgl,
-                    &self.bloom_comp_ubo,
-                    &self.defaults.linear_sampler,
-                    &targets.bloom_a_view,
-                ),
-            ))
-        } else {
-            None
-        };
+        }
 
         let ov_depth_u = OverlayUniforms {
             view_proj: desc.view_proj,
@@ -742,8 +836,6 @@ impl GpuViewport {
         };
         self.queue.write_buffer(&self.overlay_depth_ubo, 0, bytemuck::bytes_of(&ov_depth_u));
         self.queue.write_buffer(&self.overlay_top_ubo, 0, bytemuck::bytes_of(&ov_top_u));
-        let ov_depth_bg = single_ubo_bg(&self.device, &self.pipelines.overlay_bgl, &self.overlay_depth_ubo);
-        let ov_top_bg = single_ubo_bg(&self.device, &self.pipelines.overlay_bgl, &self.overlay_top_ubo);
 
         let depth_line_bytes = float_slice_bytes(overlays.depth_line_verts, overlays.depth_line_vert_count, 7);
         let overlay_line_bytes = float_slice_bytes(overlays.overlay_line_verts, overlays.overlay_line_vert_count, 7);
@@ -765,7 +857,7 @@ impl GpuViewport {
         });
 
         // Pass 1: Selection outline mask.
-        if let Some((ref mask_bg, _)) = outline_mask_bg {
+        if any_selected {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("pass_outline_mask"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -780,7 +872,7 @@ impl GpuViewport {
                 ..Default::default()
             });
             pass.set_pipeline(&self.pipelines.outline_mask);
-            pass.set_bind_group(0, mask_bg, &[]);
+            pass.set_bind_group(0, &self.outline_mask_bg, &[]);
             for d in draws {
                 if d.selected == 0 {
                     continue;
@@ -794,13 +886,13 @@ impl GpuViewport {
         }
 
         // Pass 2: Quarter-res HDR emissive bloom + 2 ping-pong separable blur iterations.
-        if let Some((ref blur_h_bg, ref blur_v_bg, _)) = bloom_bgs {
+        if do_bloom {
             {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("pass_bloom_emissive"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                         view: &targets.bloom_a_view,
-                            resolve_target: None,
+                        resolve_target: None,
                         ops: wgpu::Operations {
                             load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                             store: wgpu::StoreOp::Store,
@@ -817,12 +909,12 @@ impl GpuViewport {
                     ..Default::default()
                 });
                 pass.set_pipeline(&self.pipelines.bloom_emissive);
-                for (mesh_id, first_index, index_count, bg) in &emissive_batches {
-                    if let Some(mb) = self.meshes.get(mesh_id) {
+                for &(mesh_id, first_index, index_count, bg_idx) in &emissive_batches {
+                    if let (Some(mb), Some((_, bg))) = (self.meshes.get(&mesh_id), self.emissive_bgs[bg_idx].as_ref()) {
                         pass.set_bind_group(0, bg, &[]);
                         pass.set_vertex_buffer(0, mb.vertex_buf.slice(..));
                         pass.set_index_buffer(mb.index_buf.slice(..), wgpu::IndexFormat::Uint32);
-                        pass.draw_indexed(*first_index..(*first_index + *index_count), 0, 0..1);
+                        pass.draw_indexed(first_index..(first_index + index_count), 0, 0..1);
                     }
                 }
             }
@@ -832,7 +924,7 @@ impl GpuViewport {
                         label: Some("pass_bloom_blur_h"),
                         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                             view: &targets.bloom_b_view,
-                                    resolve_target: None,
+                            resolve_target: None,
                             ops: wgpu::Operations {
                                 load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                                 store: wgpu::StoreOp::Store,
@@ -842,7 +934,7 @@ impl GpuViewport {
                         ..Default::default()
                     });
                     pass.set_pipeline(&self.pipelines.bloom_blur);
-                    pass.set_bind_group(0, blur_h_bg, &[]);
+                    pass.set_bind_group(0, &target_bgs.blur_h_bg, &[]);
                     pass.draw(0..3, 0..1);
                 }
                 {
@@ -850,7 +942,7 @@ impl GpuViewport {
                         label: Some("pass_bloom_blur_v"),
                         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                             view: &targets.bloom_a_view,
-                                    resolve_target: None,
+                            resolve_target: None,
                             ops: wgpu::Operations {
                                 load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                                 store: wgpu::StoreOp::Store,
@@ -860,7 +952,7 @@ impl GpuViewport {
                         ..Default::default()
                     });
                     pass.set_pipeline(&self.pipelines.bloom_blur);
-                    pass.set_bind_group(0, blur_v_bg, &[]);
+                    pass.set_bind_group(0, &target_bgs.blur_v_bg, &[]);
                     pass.draw(0..3, 0..1);
                 }
             }
@@ -900,7 +992,7 @@ impl GpuViewport {
 
             // 3a. Backdrop gradient.
             pass.set_pipeline(&self.pipelines.backdrop);
-            pass.set_bind_group(0, &backdrop_bg, &[]);
+            pass.set_bind_group(0, &self.backdrop_bg, &[]);
             pass.draw(0..3, 0..1);
 
             // 3b. Meshes (unless pure Wireframe mode = 2).
@@ -911,34 +1003,34 @@ impl GpuViewport {
                     &self.pipelines.mesh_opaque
                 };
                 pass.set_pipeline(mesh_pipe);
-                for (mesh_id, first_index, index_count, bg) in &draw_batches {
-                    if let Some(mb) = self.meshes.get(mesh_id) {
+                for &(mesh_id, first_index, index_count, bg_idx) in &draw_batches {
+                    if let (Some(mb), Some((_, bg))) = (self.meshes.get(&mesh_id), self.mesh_bgs[bg_idx].as_ref()) {
                         pass.set_bind_group(0, bg, &[]);
                         pass.set_vertex_buffer(0, mb.vertex_buf.slice(..));
                         pass.set_index_buffer(mb.index_buf.slice(..), wgpu::IndexFormat::Uint32);
-                        pass.draw_indexed(*first_index..(*first_index + *index_count), 0, 0..1);
+                        pass.draw_indexed(first_index..(first_index + index_count), 0, 0..1);
                     }
                 }
             }
 
             // 3c. Depth-tested adaptive world ground grid.
-            if let Some(ref gbg) = grid_bg {
+            if draw_grid {
                 pass.set_pipeline(&self.pipelines.grid);
-                pass.set_bind_group(0, gbg, &[]);
+                pass.set_bind_group(0, &self.grid_bg, &[]);
                 pass.draw(0..3, 0..1);
             }
 
             // 3d. Additive HDR emissive bloom composite.
-            if let Some((_, _, ref comp_bg)) = bloom_bgs {
+            if do_bloom {
                 pass.set_pipeline(&self.pipelines.bloom_comp);
-                pass.set_bind_group(0, comp_bg, &[]);
+                pass.set_bind_group(0, &target_bgs.bloom_comp_bg, &[]);
                 pass.draw(0..3, 0..1);
             }
 
             // 3e. Anti-aliased selection silhouette outline.
-            if let Some((_, ref comp_bg)) = outline_mask_bg {
+            if any_selected {
                 pass.set_pipeline(&self.pipelines.outline_comp);
-                pass.set_bind_group(0, comp_bg, &[]);
+                pass.set_bind_group(0, &target_bgs.outline_comp_bg, &[]);
                 pass.draw(0..3, 0..1);
             }
 
@@ -946,7 +1038,7 @@ impl GpuViewport {
             if overlays.depth_tri_vert_count > 0 {
                 if let Some(ref vbo) = self.depth_tris_vbo.buf {
                     pass.set_pipeline(&self.pipelines.tri_depth);
-                    pass.set_bind_group(0, &ov_depth_bg, &[]);
+                    pass.set_bind_group(0, &self.overlay_depth_bg, &[]);
                     pass.set_vertex_buffer(0, vbo.slice(..depth_tri_bytes.len() as u64));
                     pass.draw(0..overlays.depth_tri_vert_count, 0..1);
                 }
@@ -954,7 +1046,7 @@ impl GpuViewport {
             if overlays.sym_plane_vert_count > 0 {
                 if let Some(ref vbo) = self.sym_planes_vbo.buf {
                     pass.set_pipeline(&self.pipelines.sym_plane);
-                    pass.set_bind_group(0, &ov_depth_bg, &[]);
+                    pass.set_bind_group(0, &self.overlay_depth_bg, &[]);
                     pass.set_vertex_buffer(0, vbo.slice(..sym_plane_bytes.len() as u64));
                     pass.draw(0..overlays.sym_plane_vert_count, 0..1);
                 }
@@ -962,7 +1054,7 @@ impl GpuViewport {
             if overlays.depth_line_vert_count > 0 {
                 if let Some(ref vbo) = self.depth_lines_vbo.buf {
                     pass.set_pipeline(&self.pipelines.line_depth);
-                    pass.set_bind_group(0, &ov_depth_bg, &[]);
+                    pass.set_bind_group(0, &self.overlay_depth_bg, &[]);
                     pass.set_vertex_buffer(0, vbo.slice(..depth_line_bytes.len() as u64));
                     pass.draw(0..overlays.depth_line_vert_count, 0..1);
                 }
@@ -970,7 +1062,7 @@ impl GpuViewport {
             if overlays.depth_point_vert_count > 0 {
                 if let Some(ref vbo) = self.depth_points_vbo.buf {
                     pass.set_pipeline(&self.pipelines.point_depth);
-                    pass.set_bind_group(0, &ov_depth_bg, &[]);
+                    pass.set_bind_group(0, &self.overlay_depth_bg, &[]);
                     pass.set_vertex_buffer(0, vbo.slice(..depth_point_bytes.len() as u64));
                     pass.draw(0..overlays.depth_point_vert_count, 0..1);
                 }
@@ -980,7 +1072,7 @@ impl GpuViewport {
             if overlays.overlay_line_vert_count > 0 {
                 if let Some(ref vbo) = self.overlay_lines_vbo.buf {
                     pass.set_pipeline(&self.pipelines.line_overlay);
-                    pass.set_bind_group(0, &ov_top_bg, &[]);
+                    pass.set_bind_group(0, &self.overlay_top_bg, &[]);
                     pass.set_vertex_buffer(0, vbo.slice(..overlay_line_bytes.len() as u64));
                     pass.draw(0..overlays.overlay_line_vert_count, 0..1);
                 }
@@ -988,7 +1080,7 @@ impl GpuViewport {
             if overlays.overlay_point_vert_count > 0 {
                 if let Some(ref vbo) = self.overlay_points_vbo.buf {
                     pass.set_pipeline(&self.pipelines.point_overlay);
-                    pass.set_bind_group(0, &ov_top_bg, &[]);
+                    pass.set_bind_group(0, &self.overlay_top_bg, &[]);
                     pass.set_vertex_buffer(0, vbo.slice(..overlay_point_bytes.len() as u64));
                     pass.draw(0..overlays.overlay_point_vert_count, 0..1);
                 }
@@ -1100,6 +1192,22 @@ fn tex_sample_bg(
             },
         ],
     })
+}
+
+fn content_digest_128(bytes: &[u8]) -> u128 {
+    let mut h1: u64 = 0xcbf29ce484222325 ^ (bytes.len() as u64);
+    let mut h2: u64 = 0x84222325cbf29ce4 ^ ((bytes.len() as u64).rotate_left(32));
+    let mut chunks = bytes.chunks_exact(8);
+    for c in &mut chunks {
+        let word = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+        h1 = (h1 ^ word).wrapping_mul(0x100000001b3);
+        h2 = (h2 ^ word.rotate_left(17)).wrapping_mul(0x9e3779b185ebca87);
+    }
+    for &b in chunks.remainder() {
+        h1 = (h1 ^ (b as u64)).wrapping_mul(0x100000001b3);
+        h2 = (h2 ^ ((b as u64) << 7)).wrapping_mul(0x9e3779b185ebca87);
+    }
+    ((h1 as u128) << 64) | (h2 as u128)
 }
 
 fn float_slice_bytes<'a>(ptr: *const f32, vert_count: u32, floats_per_vert: usize) -> &'a [u8] {
@@ -1346,6 +1454,77 @@ mod tests {
             .render_frame(&mut scene, &desc, &[draw], &overlays, &mut pixels)
             .expect("Vulkan/Metal grid + overlay render_frame failed");
         assert_eq!(written, pixels.len());
+        assert_eq!(gpu.overlay_upload_count(), 2, "First frame must upload depth_lines and depth_tris once each");
+
+        // Orbit the camera across 9 more frames with identical static overlays: zero redundant VBO uploads.
+        for step in 1..10 {
+            let angle = (step as f32) * 0.2;
+            let orbit_eye = [2.5 * angle.cos() + 3.0 * angle.sin(), 2.0, 3.0 * angle.cos() - 2.5 * angle.sin()];
+            let orbit_desc = GpuFrameDesc {
+                view_proj: look_at_persp(orbit_eye, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0], w as f32 / h as f32),
+                camera_pos: orbit_eye,
+                camera_view_dir: norm(orbit_eye),
+                ..desc
+            };
+            gpu.render_frame(&mut scene, &orbit_desc, &[draw], &overlays, &mut pixels)
+                .expect("Orbit render_frame failed");
+        }
+        assert_eq!(
+            gpu.overlay_upload_count(),
+            2,
+            "Camera-only orbits with unchanged overlay vertices must skip redundant VBO uploads"
+        );
+
+        // Mutating an overlay vertex must trigger an upload on the changed VBO only.
+        let mut updated_lines = lines;
+        updated_lines[0] = -0.85;
+        let updated_overlays = GpuOverlayDesc {
+            depth_line_verts: updated_lines.as_ptr(),
+            ..overlays
+        };
+        gpu.render_frame(&mut scene, &desc, &[draw], &updated_overlays, &mut pixels)
+            .expect("Updated overlay render_frame failed");
+        assert_eq!(
+            gpu.overlay_upload_count(),
+            3,
+            "Changing only depth_lines must re-upload depth_lines while keeping depth_tris cached"
+        );
+        // Across all 11 frames (initial + 9 orbits + 1 overlay edit), mesh + emissive bind groups
+        // were allocated ONLY ONCE on frame 1 (zero descriptor churn per steady-state frame).
+        assert_eq!(
+            gpu.mesh_bg_create_count(),
+            2,
+            "1 mesh + 1 emissive bind group should be created once on frame 1 and reused across all 10 follow-up frames"
+        );
+
+        // Uploading a new texture + updating it in-place must allocate 1 bind group on first attach,
+        // 0 on in-place pixel update, and 1 when resized to new dimensions.
+        let tex_a = vec![0xFF4488CCu32; 16];
+        assert!(gpu.upload_texture_bgra(7, 4, 4, &tex_a, 1));
+        let slot = GpuMaterialSlot {
+            base_tex_key: 7,
+            ..Default::default()
+        };
+        let tex_draw = GpuMeshDraw {
+            slots_ptr: &slot,
+            slot_count: 1,
+            ..draw
+        };
+        gpu.render_frame(&mut scene, &desc, &[tex_draw], &updated_overlays, &mut pixels)
+            .expect("Textured frame 1 failed");
+        assert_eq!(gpu.mesh_bg_create_count(), 3, "Attaching new base texture updates mesh bind group once");
+
+        let tex_a_updated = vec![0xFFCC8844u32; 16];
+        assert!(gpu.upload_texture_bgra(7, 4, 4, &tex_a_updated, 2));
+        gpu.render_frame(&mut scene, &desc, &[tex_draw], &updated_overlays, &mut pixels)
+            .expect("Textured frame 2 failed");
+        assert_eq!(gpu.mesh_bg_create_count(), 3, "In-place pixel update reuses the same TextureView and BindGroup");
+
+        let tex_resized = vec![0xFF22AA66u32; 64];
+        assert!(gpu.upload_texture_bgra(7, 8, 8, &tex_resized, 3));
+        gpu.render_frame(&mut scene, &desc, &[tex_draw], &updated_overlays, &mut pixels)
+            .expect("Resized texture frame failed");
+        assert_eq!(gpu.mesh_bg_create_count(), 4, "Texture resize allocates new TextureView and refreshes BindGroup");
     }
 
     fn look_at_persp(eye: [f32; 3], target: [f32; 3], up: [f32; 3], aspect: f32) -> [f32; 16] {
