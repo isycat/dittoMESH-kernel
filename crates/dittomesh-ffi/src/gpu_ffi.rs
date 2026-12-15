@@ -1,0 +1,142 @@
+//! C ABI exports for `dittomesh-gpu` (Vulkan on Windows/Linux, Metal on macOS/iOS).
+
+use std::slice;
+
+use dittomesh_gpu::{GpuFrameDesc, GpuMeshDraw, GpuOverlayDesc, GpuViewport};
+
+use crate::{DmScene, clear_last_error, copy_utf8_to_c, set_last_error};
+
+pub struct DmGpuContext {
+    inner: GpuViewport,
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn dm_gpu_create() -> *mut DmGpuContext {
+    clear_last_error();
+    match GpuViewport::new() {
+        Ok(inner) => Box::into_raw(Box::new(DmGpuContext { inner })),
+        Err(err) => {
+            set_last_error(err);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_gpu_destroy(gpu: *mut DmGpuContext) {
+    if !gpu.is_null() {
+        unsafe { drop(Box::from_raw(gpu)) };
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_gpu_backend_name(gpu: *const DmGpuContext, out_utf8: *mut u8, cap: u32) -> u32 {
+    if gpu.is_null() {
+        return 0;
+    }
+    let name = unsafe { (*gpu).inner.backend_name() };
+    unsafe { copy_utf8_to_c(name, out_utf8, cap) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_gpu_sync_mesh(gpu: *mut DmGpuContext, scene: *mut DmScene, mesh_id: u64) -> i32 {
+    if gpu.is_null() || scene.is_null() {
+        return 0;
+    }
+    let ok = unsafe { (*gpu).inner.sync_mesh(&mut (*scene).inner, mesh_id) };
+    i32::from(ok)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_gpu_remove_mesh(gpu: *mut DmGpuContext, mesh_id: u64) {
+    if !gpu.is_null() {
+        unsafe { (*gpu).inner.remove_mesh(mesh_id) };
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_gpu_upload_texture_bgra(
+    gpu: *mut DmGpuContext,
+    tex_key: u64,
+    width: u32,
+    height: u32,
+    pixels_argb: *const u32,
+    revision: u64,
+) -> i32 {
+    if gpu.is_null() || pixels_argb.is_null() || width == 0 || height == 0 {
+        return 0;
+    }
+    let count = (width as usize).saturating_mul(height as usize);
+    let pixels = unsafe { slice::from_raw_parts(pixels_argb, count) };
+    i32::from(unsafe { (*gpu).inner.upload_texture_bgra(tex_key, width, height, pixels, revision) })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_gpu_upload_texture_rect_bgra(
+    gpu: *mut DmGpuContext,
+    tex_key: u64,
+    full_width: u32,
+    full_height: u32,
+    x: u32,
+    y: u32,
+    rw: u32,
+    rh: u32,
+    full_pixels_argb: *const u32,
+    revision: u64,
+) -> i32 {
+    if gpu.is_null() || full_pixels_argb.is_null() || full_width == 0 || full_height == 0 {
+        return 0;
+    }
+    let count = (full_width as usize).saturating_mul(full_height as usize);
+    let pixels = unsafe { slice::from_raw_parts(full_pixels_argb, count) };
+    i32::from(unsafe {
+        (*gpu)
+            .inner
+            .upload_texture_rect_bgra(tex_key, full_width, full_height, x, y, rw, rh, pixels, revision)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_gpu_remove_texture(gpu: *mut DmGpuContext, tex_key: u64) {
+    if !gpu.is_null() {
+        unsafe { (*gpu).inner.remove_texture(tex_key) };
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_gpu_render_frame(
+    gpu: *mut DmGpuContext,
+    scene: *mut DmScene,
+    frame_desc: *const GpuFrameDesc,
+    meshes: *const GpuMeshDraw,
+    mesh_count: u32,
+    overlays: *const GpuOverlayDesc,
+    out_bgra: *mut u8,
+    out_cap: u32,
+) -> i32 {
+    clear_last_error();
+    if gpu.is_null() || scene.is_null() || frame_desc.is_null() || out_bgra.is_null() {
+        set_last_error("dm_gpu_render_frame: null required argument");
+        return -1;
+    }
+    let desc = unsafe { &*frame_desc };
+    let draws: &[GpuMeshDraw] = if meshes.is_null() || mesh_count == 0 {
+        &[]
+    } else {
+        unsafe { slice::from_raw_parts(meshes, mesh_count as usize) }
+    };
+    let default_ov = GpuOverlayDesc::default();
+    let ov = if overlays.is_null() {
+        &default_ov
+    } else {
+        unsafe { &*overlays }
+    };
+    let out_buf = unsafe { slice::from_raw_parts_mut(out_bgra, out_cap as usize) };
+    match unsafe { (*gpu).inner.render_frame(&mut (*scene).inner, desc, draws, ov, out_buf) } {
+        Ok(written) => written as i32,
+        Err(err) => {
+            set_last_error(err);
+            -1
+        }
+    }
+}

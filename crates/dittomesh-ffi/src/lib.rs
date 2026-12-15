@@ -7,6 +7,9 @@
 
 #![allow(clippy::missing_safety_doc)]
 
+#[cfg(not(target_arch = "wasm32"))]
+mod gpu_ffi;
+
 use std::slice;
 
 use dittomesh_core::{
