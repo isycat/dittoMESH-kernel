@@ -156,12 +156,24 @@ pub struct ModifierEntry {
 #[derive(Debug, Clone, Default)]
 pub struct ModifierStack {
     pub entries: Vec<ModifierEntry>,
+    /// Monotonic revision bumped on every stack mutation so render caches detect modifier edits in O(1).
+    pub revision: u64,
     /// Beyond-Blender per-slot incremental cache: editing modifier `k` only re-evaluates `k..N`!
     cache_base_gen: u64,
-    cached_slots: Vec<Option<GeometryStore>>,
+    cached_slots: Vec<Option<(GeometryStore, crate::attr::AttributeStore)>>,
 }
 
 impl ModifierStack {
+    #[inline]
+    pub fn has_enabled(&self) -> bool {
+        self.entries.iter().any(|e| e.enabled)
+    }
+
+    #[inline]
+    fn bump_revision(&mut self) {
+        self.revision = self.revision.wrapping_add(1).max(1);
+    }
+
     pub fn push(&mut self, name: impl Into<String>, modifier: Modifier) -> usize {
         let idx = self.entries.len();
         self.entries.push(ModifierEntry {
@@ -170,6 +182,7 @@ impl ModifierStack {
             modifier,
         });
         self.cached_slots.push(None);
+        self.bump_revision();
         idx
     }
 
@@ -185,17 +198,52 @@ impl ModifierStack {
         }
     }
 
+    pub fn clear(&mut self) {
+        if !self.entries.is_empty() {
+            self.entries.clear();
+            self.cached_slots.clear();
+            self.bump_revision();
+        }
+    }
+
     pub fn set_enabled(&mut self, idx: usize, enabled: bool) {
         if let Some(e) = self.entries.get_mut(idx) {
-            e.enabled = enabled;
-            self.invalidate_from(idx);
+            if e.enabled != enabled {
+                e.enabled = enabled;
+                self.invalidate_from(idx);
+            }
         }
+    }
+
+    pub fn replace_slot(&mut self, idx: usize, name: impl Into<String>, enabled: bool, modifier: Modifier) -> bool {
+        let Some(e) = self.entries.get_mut(idx) else {
+            return false;
+        };
+        e.name = name.into();
+        e.enabled = enabled;
+        e.modifier = modifier;
+        self.invalidate_from(idx);
+        true
+    }
+
+    pub fn move_entry(&mut self, from_idx: usize, to_idx: usize) -> bool {
+        let len = self.entries.len();
+        if from_idx >= len || to_idx >= len {
+            return false;
+        }
+        if from_idx != to_idx {
+            let entry = self.entries.remove(from_idx);
+            self.entries.insert(to_idx, entry);
+            self.invalidate_from(from_idx.min(to_idx));
+        }
+        true
     }
 
     pub fn invalidate_from(&mut self, idx: usize) {
         for slot in self.cached_slots.iter_mut().skip(idx) {
             *slot = None;
         }
+        self.bump_revision();
     }
 
     /// Incremental evaluation: reuses cached slot `k - 1` whenever base generation matches and
@@ -218,9 +266,9 @@ impl ModifierStack {
         out.skin = base.skin.clone();
 
         for i in (0..self.entries.len()).rev() {
-            if let Some(ref g) = self.cached_slots[i] {
+            if let Some((ref g, ref attrs)) = self.cached_slots[i] {
                 out = Mesh::from_parts(format!("{}_Eval", base.name), g.clone(), None);
-                out.attrs = base.attrs.clone();
+                out.attrs = attrs.clone();
                 out.skin = base.skin.clone();
                 start_idx = i + 1;
                 break;
@@ -234,9 +282,19 @@ impl ModifierStack {
                 apply_single_modifier(&entry.modifier, &mut out);
                 executed += 1;
             }
-            self.cached_slots[i] = Some(out.geom.clone());
+            self.cached_slots[i] = Some((out.geom.clone(), out.attrs.clone()));
         }
         (out, executed)
+    }
+
+    /// Applies one modifier at `idx` directly onto `mesh` and removes that slot from the stack.
+    pub fn apply_entry_in_place(&mut self, idx: usize, mesh: &mut Mesh) -> bool {
+        let Some(entry) = self.remove(idx) else {
+            return false;
+        };
+        apply_single_modifier(&entry.modifier, mesh);
+        self.invalidate_from(0);
+        true
     }
 
     /// Evaluates the entire enabled modifier stack non-destructively, returning a new evaluated `Mesh`.

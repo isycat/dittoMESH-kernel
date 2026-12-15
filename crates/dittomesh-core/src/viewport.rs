@@ -289,6 +289,7 @@ pub struct SurfaceRenderCache {
     cached_geom_gen: u64,
     cached_topo_gen: u64,
     cached_attr_gen: u64,
+    cached_mod_rev: u64,
     cached_tri_count: usize,
     cached_smooth_sculpt: bool,
     is_identity: bool,
@@ -299,8 +300,47 @@ impl SurfaceRenderCache {
         self.cached_geom_gen = u64::MAX;
         self.cached_topo_gen = u64::MAX;
         self.cached_attr_gen = u64::MAX;
+        self.cached_mod_rev = u64::MAX;
         self.dirty_render_full = true;
         self.dirty_render_ranges.clear();
+    }
+
+    /// Syncs the GPU surface buffer, evaluating enabled `ModifierStack` entries non-destructively
+    /// via per-slot incremental caching when present and snapping back cleanly when disabled/removed.
+    pub fn sync_with_modifiers(&mut self, mesh: &mut Mesh) {
+        if !mesh.modifiers.has_enabled() {
+            if self.cached_mod_rev != 0 {
+                self.invalidate();
+                self.cached_mod_rev = 0;
+            }
+            self.sync(mesh);
+            return;
+        }
+        let mod_rev = mesh.modifiers.revision.max(1);
+        let eval_ggen = mesh.dirty.geometry_generation ^ mod_rev.rotate_left(29);
+        let eval_tgen = mesh.dirty.topology_generation ^ mod_rev.rotate_left(13);
+        let base_agen = mesh.dirty.attribute_generation;
+        let smooth_sculpt = mesh.mode == crate::MeshMode::Sculpt;
+        if self.cached_mod_rev == mod_rev
+            && self.cached_geom_gen == eval_ggen
+            && self.cached_topo_gen == eval_tgen
+            && self.cached_attr_gen == base_agen
+            && self.cached_smooth_sculpt == smooth_sculpt
+            && !self.vertices.is_empty()
+        {
+            return;
+        }
+        let mut stack = std::mem::take(&mut mesh.modifiers);
+        let (mut eval, _) = stack.evaluate_cached(mesh);
+        mesh.modifiers = stack;
+        eval.mode = mesh.mode;
+        eval.material_names = mesh.material_names.clone();
+        eval.dirty.geometry_generation = eval_ggen;
+        eval.dirty.topology_generation = eval_tgen;
+        eval.dirty.attribute_generation = base_agen;
+        self.invalidate();
+        self.sync(&mut eval);
+        self.cached_mod_rev = mod_rev;
     }
 
     pub fn sync(&mut self, mesh: &mut Mesh) {
