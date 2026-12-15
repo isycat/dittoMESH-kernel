@@ -79,12 +79,14 @@ pub struct GpuOverlayDesc {
     pub overlay_point_verts: *const f32,
     /// Depth-tested symmetry plane triangles: 12 floats per vertex `[x, y, z, nx, ny, nz, u, v, r, g, b, a]`.
     pub sym_plane_verts: *const f32,
+    /// Depth-tested translucent overlay triangles (selected faces): 7 floats per vertex `[x, y, z, r, g, b, a]`.
+    pub depth_tri_verts: *const f32,
     pub depth_line_vert_count: u32,
     pub overlay_line_vert_count: u32,
     pub depth_point_vert_count: u32,
     pub overlay_point_vert_count: u32,
     pub sym_plane_vert_count: u32,
-    pub _pad: u32,
+    pub depth_tri_vert_count: u32,
 }
 
 impl Default for GpuOverlayDesc {
@@ -95,12 +97,13 @@ impl Default for GpuOverlayDesc {
             depth_point_verts: std::ptr::null(),
             overlay_point_verts: std::ptr::null(),
             sym_plane_verts: std::ptr::null(),
+            depth_tri_verts: std::ptr::null(),
             depth_line_vert_count: 0,
             overlay_line_vert_count: 0,
             depth_point_vert_count: 0,
             overlay_point_vert_count: 0,
             sym_plane_vert_count: 0,
-            _pad: 0,
+            depth_tri_vert_count: 0,
         }
     }
 }
@@ -170,6 +173,7 @@ pub struct GpuViewport {
     depth_points_vbo: DynamicVertexBuffer,
     overlay_points_vbo: DynamicVertexBuffer,
     sym_planes_vbo: DynamicVertexBuffer,
+    depth_tris_vbo: DynamicVertexBuffer,
 }
 
 impl GpuViewport {
@@ -252,6 +256,7 @@ impl GpuViewport {
             depth_points_vbo: DynamicVertexBuffer::new(),
             overlay_points_vbo: DynamicVertexBuffer::new(),
             sym_planes_vbo: DynamicVertexBuffer::new(),
+            depth_tris_vbo: DynamicVertexBuffer::new(),
         })
     }
 
@@ -743,12 +748,14 @@ impl GpuViewport {
         let depth_point_bytes = float_slice_bytes(overlays.depth_point_verts, overlays.depth_point_vert_count, 10);
         let overlay_point_bytes = float_slice_bytes(overlays.overlay_point_verts, overlays.overlay_point_vert_count, 10);
         let sym_plane_bytes = float_slice_bytes(overlays.sym_plane_verts, overlays.sym_plane_vert_count, 12);
+        let depth_tri_bytes = float_slice_bytes(overlays.depth_tri_verts, overlays.depth_tri_vert_count, 7);
 
         self.depth_lines_vbo.upload(&self.device, &self.queue, "vbo_depth_lines", depth_line_bytes);
         self.overlay_lines_vbo.upload(&self.device, &self.queue, "vbo_overlay_lines", overlay_line_bytes);
         self.depth_points_vbo.upload(&self.device, &self.queue, "vbo_depth_points", depth_point_bytes);
         self.overlay_points_vbo.upload(&self.device, &self.queue, "vbo_overlay_points", overlay_point_bytes);
         self.sym_planes_vbo.upload(&self.device, &self.queue, "vbo_sym_planes", sym_plane_bytes);
+        self.depth_tris_vbo.upload(&self.device, &self.queue, "vbo_depth_tris", depth_tri_bytes);
 
         // 5. Encode render passes.
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -933,7 +940,15 @@ impl GpuViewport {
                 pass.draw(0..3, 0..1);
             }
 
-            // 3f. Depth-tested overlays (symmetry planes, wireframe/edit edges, vertex dots).
+            // 3f. Depth-tested overlays (selected faces, symmetry planes, wireframe/edit edges, vertex dots).
+            if overlays.depth_tri_vert_count > 0 {
+                if let Some(ref vbo) = self.depth_tris_vbo.buf {
+                    pass.set_pipeline(&self.pipelines.tri_depth);
+                    pass.set_bind_group(0, &ov_depth_bg, &[]);
+                    pass.set_vertex_buffer(0, vbo.slice(..depth_tri_bytes.len() as u64));
+                    pass.draw(0..overlays.depth_tri_vert_count, 0..1);
+                }
+            }
             if overlays.sym_plane_vert_count > 0 {
                 if let Some(ref vbo) = self.sym_planes_vbo.buf {
                     pass.set_pipeline(&self.pipelines.sym_plane);

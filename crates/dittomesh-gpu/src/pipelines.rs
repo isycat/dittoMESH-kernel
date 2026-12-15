@@ -217,6 +217,7 @@ pub struct GpuPipelines {
     pub outline_comp: wgpu::RenderPipeline,
     pub line_depth: wgpu::RenderPipeline,
     pub line_overlay: wgpu::RenderPipeline,
+    pub tri_depth: wgpu::RenderPipeline,
     pub point_depth: wgpu::RenderPipeline,
     pub point_overlay: wgpu::RenderPipeline,
     pub sym_plane: wgpu::RenderPipeline,
@@ -541,6 +542,18 @@ impl GpuPipelines {
             wgpu::CompareFunction::LessEqual,
             msaa,
         );
+        let tri_depth = create_overlay_pipeline(
+            device,
+            "pipe_tri_depth",
+            &uniform_layout,
+            &overlay_mod,
+            "vs_line",
+            "fs_line",
+            line_vbuf_layout(),
+            wgpu::PrimitiveTopology::TriangleList,
+            wgpu::CompareFunction::LessEqual,
+            msaa,
+        );
 
         let bloom_emissive = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("pipe_bloom_emissive"),
@@ -644,6 +657,7 @@ impl GpuPipelines {
             outline_comp,
             line_depth,
             line_overlay,
+            tri_depth,
             point_depth,
             point_overlay,
             sym_plane,
