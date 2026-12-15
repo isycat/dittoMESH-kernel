@@ -1200,6 +1200,91 @@ mod tests {
     }
 
     #[test]
+    fn vulkan_or_metal_sculpt_mask_boundary_has_zero_white_halo() {
+        let mut gpu = GpuViewport::new().expect("Expected Vulkan or Metal GPU adapter");
+        let mut scene = Scene::new();
+        let mut sph = dittomesh_core::primitives::make_icosphere(1.2, 3);
+        sph.set_mode(dittomesh_core::MeshMode::Sculpt);
+        let vc = sph.geom.vertex_count();
+        let sphere_id = scene.add_mesh(sph);
+
+        let (w, h) = (160u32, 160u32);
+        let eye = [0.0f32, 0.0, 3.2];
+        let view_proj = look_at_persp(eye, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0], 1.0);
+        let desc = GpuFrameDesc {
+            width: w,
+            height: h,
+            view_proj,
+            camera_pos: eye,
+            camera_ortho: 0,
+            camera_view_dir: [0.0, 0.0, 1.0],
+            camera_distance: 3.2,
+            camera_right: [1.0, 0.0, 0.0],
+            grid_minor_step: 1.0,
+            camera_up: [0.0, 1.0, 0.0],
+            grid_fade_radius: 10.0,
+            grid_half_size: [0.4142, 0.4142],
+            grid_center_xz: [0.0, 0.0],
+            shading_mode: 4, // SculptClay
+            channel_solo: 0,
+            show_grid: 0,
+            bloom: 0,
+            top_color: [0.07, 0.07, 0.09, 1.0],
+            bottom_color: [0.05, 0.05, 0.07, 1.0],
+            outline_color: [0.74, 0.69, 0.95, 1.0],
+            grid_line_color: [0.5, 0.5, 0.55, 1.0],
+            grid_axis_x_color: [0.9, 0.33, 0.3, 1.0],
+            grid_axis_z_color: [0.42, 0.61, 0.96, 1.0],
+        };
+        let draw = GpuMeshDraw {
+            mesh_id: sphere_id,
+            selected: 0,
+            opacity: 1.0,
+            slots_ptr: std::ptr::null(),
+            slot_count: 0,
+            _pad: 0,
+        };
+        // Render unmasked baseline first to capture exact maximum unmasked clay brightness.
+        let mut base_px = vec![0u8; (w * h * 4) as usize];
+        gpu.render_frame(&mut scene, &desc, &[draw], &GpuOverlayDesc::default(), &mut base_px)
+            .expect("baseline render failed");
+
+        // Mask the right hemisphere (x >= 0.0) to 1.0 and leave left hemisphere unmasked (0.0).
+        {
+            let m = scene.get_mut(sphere_id).unwrap();
+            let px_x = m.geom.px.clone();
+            let mask = m.attrs.ensure_sculpt_mask(vc);
+            for v in 0..vc {
+                mask[v] = if px_x[v] >= 0.0 { 1.0 } else { 0.0 };
+            }
+            m.dirty.mark_attribute_dirty(dittomesh_core::dirty::DirtyFlags::MASK, None);
+        }
+        let mut masked_px = vec![0u8; (w * h * 4) as usize];
+        gpu.render_frame(&mut scene, &desc, &[draw], &GpuOverlayDesc::default(), &mut masked_px)
+            .expect("masked render failed");
+
+        // NO pixel anywhere on the masked render may become brighter than its unmasked baseline!
+        let mut max_overshoot = 0i32;
+        let mut masked_darker_count = 0usize;
+        for i in (0..base_px.len()).step_by(4) {
+            let b_luma = (base_px[i] as i32 + base_px[i + 1] as i32 + base_px[i + 2] as i32) / 3;
+            let m_luma = (masked_px[i] as i32 + masked_px[i + 1] as i32 + masked_px[i + 2] as i32) / 3;
+            max_overshoot = max_overshoot.max(m_luma - b_luma);
+            if b_luma > 60 && m_luma + 30 < b_luma {
+                masked_darker_count += 1;
+            }
+        }
+        assert!(
+            max_overshoot <= 4,
+            "Sculpt mask boundary must NEVER create a bright white halo (max_overshoot={max_overshoot})"
+        );
+        assert!(
+            masked_darker_count > 1000,
+            "Masked hemisphere must visibly darken in Vulkan/Metal render (darkened={masked_darker_count})"
+        );
+    }
+
+    #[test]
     fn vulkan_or_metal_renders_grid_and_edit_overlays() {
         let mut gpu = GpuViewport::new().expect("Expected Vulkan or Metal GPU adapter");
         let mut scene = Scene::new();

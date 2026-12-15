@@ -102,7 +102,11 @@ fn vs_main(in: VsIn) -> VsOut {
     var out: VsOut;
     out.world_pos = in.a_pos;
     out.vert_normal = decode_oct(in.a_oct_normal);
-    out.color = in.a_color.rgb;
+    var vc = in.a_color.rgb;
+    if (vc.r > 0.98 && vc.g > 0.98 && vc.b > 0.98) {
+        vc = vec3<f32>(0.71, 0.72, 0.74);
+    }
+    out.color = vc;
     out.uv = in.a_uv0;
     var clip = u_mesh.view_proj * vec4<f32>(in.a_pos, 1.0);
     clip.z = (clip.z + clip.w) * 0.5;
@@ -311,9 +315,6 @@ fn fs_main(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0)
     var ndotv = max(0.0, raw_ndotv);
 
     var base = in.color;
-    if (base.r > 0.98 && base.g > 0.98 && base.b > 0.98) {
-        base = vec3<f32>(0.71, 0.72, 0.74);
-    }
     var ao = 1.0;
     var rough = 0.48;
     var metal = 0.0;

@@ -762,10 +762,11 @@ impl GeometryStore {
                             g = 0.72;
                             b = 0.74;
                         }
-                        let k = m * 0.85;
-                        let nr = (r + (0.17 - r) * k).clamp(0.0, 1.0);
-                        let ng = (g + (0.16 - g) * k).clamp(0.0, 1.0);
-                        let nb = (b + (0.27 - b) * k).clamp(0.0, 1.0);
+                        // Perceptually linear charcoal-slate darkening so partial masks read truthfully and m=1 stays legible.
+                        let shade = (1.0 - 0.88 * m).max(0.12);
+                        let nr = (r * r * shade * (1.0 - 0.05 * m)).sqrt().clamp(0.0, 1.0);
+                        let ng = (g * g * shade * (1.0 - 0.02 * m)).sqrt().clamp(0.0, 1.0);
+                        let nb = (b * b * shade * (1.0 + 0.06 * m)).sqrt().clamp(0.0, 1.0);
                         let a = (c >> 24) & 0xFF;
                         mv.unorm8_color = ((nr * 255.0).round() as u32)
                             | (((ng * 255.0).round() as u32) << 8)
