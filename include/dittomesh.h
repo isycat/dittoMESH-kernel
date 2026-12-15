@@ -287,6 +287,8 @@ uint32_t dm_mesh_dyntopo_refine(DmScene* scene, DmMeshId mesh_id, float cx, floa
 DmEditResult dm_mesh_decimate_qem(DmScene* scene, DmMeshId mesh_id, float target_ratio, uint32_t preserve_boundaries);
 uint32_t dm_multires_add_level(DmScene* scene, DmMeshId mesh_id);
 int32_t dm_multires_switch_level(DmScene* scene, DmMeshId mesh_id, uint32_t target_level);
+uint32_t dm_multires_level_count(const DmScene* scene, DmMeshId mesh_id);
+uint32_t dm_multires_active_level(const DmScene* scene, DmMeshId mesh_id);
 
 /* --- Selection & Mesh Editing --- */
 int32_t dm_edit_clear_selection(DmScene* scene, DmMeshId mesh_id, uint32_t domain);
@@ -365,6 +367,21 @@ DmEditResult dm_mesh_boolean(DmScene* scene, DmMeshId mesh_a, DmMeshId mesh_b, u
 uint32_t dm_shapekey_add_from_current(DmScene* scene, DmMeshId mesh_id, const char* name_utf8, size_t name_len);
 int32_t dm_shapekey_set_weight(DmScene* scene, DmMeshId mesh_id, uint32_t key_idx, float weight);
 int32_t dm_shapekey_evaluate(DmScene* scene, DmMeshId mesh_id);
+int32_t dm_shapekey_capture_basis(DmScene* scene, DmMeshId mesh_id);
+int32_t dm_shapekey_reset_to_basis(DmScene* scene, DmMeshId mesh_id);
+uint32_t dm_shapekey_count(const DmScene* scene, DmMeshId mesh_id);
+int32_t dm_shapekey_set_muted(DmScene* scene, DmMeshId mesh_id, uint32_t key_idx, uint32_t muted);
+int32_t dm_shapekey_remove(DmScene* scene, DmMeshId mesh_id, uint32_t key_idx);
+uint32_t dm_shapekey_bake_mix(DmScene* scene, DmMeshId mesh_id, const char* name_utf8, size_t name_len);
+int32_t dm_shapekey_get_info(
+    const DmScene* scene,
+    DmMeshId mesh_id,
+    uint32_t key_idx,
+    float* out_weight,
+    uint32_t* out_muted,
+    uint8_t* out_name_utf8,
+    size_t name_cap
+);
 
 /* --- Beyond-Blender 5: Sculpt Layers, Procedural Masks, UV Engine & Audit --- */
 uint32_t dm_sculpt_layer_add(DmScene* scene, DmMeshId mesh_id, const char* name_utf8, size_t name_len);

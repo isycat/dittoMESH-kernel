@@ -919,6 +919,20 @@ pub unsafe extern "C" fn dm_multires_switch_level(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_multires_level_count(scene: *const DmScene, mesh_id: u64) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return 0; };
+    mesh.multires.level_count()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_multires_active_level(scene: *const DmScene, mesh_id: u64) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return 0; };
+    mesh.multires.active_level
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_edit_clear_selection(scene: *mut DmScene, mesh_id: u64, domain: u32) -> i32 {
     if scene.is_null() {
         return 0;
@@ -1930,6 +1944,99 @@ pub unsafe extern "C" fn dm_shapekey_evaluate(scene: *mut DmScene, mesh_id: u64)
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     i32::from(mesh.evaluate_shape_keys())
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_shapekey_capture_basis(scene: *mut DmScene, mesh_id: u64) -> i32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.shape_keys.capture_basis(&mesh.geom);
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_shapekey_reset_to_basis(scene: *mut DmScene, mesh_id: u64) -> i32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    i32::from(mesh.shape_keys.reset_to_basis(&mut mesh.geom, &mut mesh.pbvh, &mut mesh.dirty))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_shapekey_count(scene: *const DmScene, mesh_id: u64) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return 0; };
+    mesh.shape_keys.keys.len() as u32
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_shapekey_set_muted(
+    scene: *mut DmScene,
+    mesh_id: u64,
+    key_idx: u32,
+    muted: u32,
+) -> i32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    if !mesh.shape_keys.set_muted(key_idx as usize, muted != 0) {
+        return 0;
+    }
+    i32::from(mesh.evaluate_shape_keys())
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_shapekey_remove(scene: *mut DmScene, mesh_id: u64, key_idx: u32) -> i32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    if !mesh.shape_keys.remove_key(key_idx as usize) {
+        return 0;
+    }
+    mesh.evaluate_shape_keys();
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_shapekey_bake_mix(
+    scene: *mut DmScene,
+    mesh_id: u64,
+    name_utf8: *const u8,
+    name_len: usize,
+) -> u32 {
+    if scene.is_null() { return u32::MAX; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return u32::MAX; };
+    let name = if name_utf8.is_null() || name_len == 0 {
+        "Mix"
+    } else {
+        let bytes = unsafe { slice::from_raw_parts(name_utf8, name_len) };
+        std::str::from_utf8(bytes).unwrap_or("Mix")
+    };
+    mesh.shape_keys.bake_mix_to_new_key(name).map_or(u32::MAX, |i| i as u32)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_shapekey_get_info(
+    scene: *const DmScene,
+    mesh_id: u64,
+    key_idx: u32,
+    out_weight: *mut f32,
+    out_muted: *mut u32,
+    out_name_utf8: *mut u8,
+    name_cap: usize,
+) -> i32 {
+    if scene.is_null() { return -1; }
+    let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return -1; };
+    let Some(key) = mesh.shape_keys.keys.get(key_idx as usize) else { return -1; };
+    if !out_weight.is_null() {
+        unsafe { *out_weight = key.weight; }
+    }
+    if !out_muted.is_null() {
+        unsafe { *out_muted = u32::from(key.muted); }
+    }
+    let bytes = key.name.as_bytes();
+    let copy_len = bytes.len().min(name_cap);
+    if !out_name_utf8.is_null() && copy_len > 0 {
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_name_utf8, copy_len); }
+    }
+    copy_len as i32
 }
 
 #[unsafe(no_mangle)]
@@ -9286,6 +9393,63 @@ mod paint_archive_tests {
                 let base_y = mesh.sculpt_layers.base_py[0];
                 assert!((mesh.geom.py[0] - base_y).abs() < 1e-4);
             }
+
+            dm_scene_destroy(scene);
+        }
+    }
+
+    #[test]
+    fn multires_queries_and_shapekey_lifecycle_round_trip_cleanly() {
+        unsafe {
+            let scene = dm_scene_create();
+            let id = dm_mesh_create_cube(scene, 2.0);
+
+            // Multires queries track added levels and active level switches.
+            assert_eq!(dm_multires_level_count(scene, id), 0);
+            assert_eq!(dm_multires_active_level(scene, id), 0);
+            let lvl1 = dm_multires_add_level(scene, id);
+            assert_eq!(lvl1, 1);
+            // levels contains Level 0 (base) + Level 1 = 2 total levels.
+            assert_eq!(dm_multires_level_count(scene, id), 2);
+            assert_eq!(dm_multires_active_level(scene, id), 1);
+            assert_eq!(dm_multires_switch_level(scene, id, 0), 1);
+            assert_eq!(dm_multires_active_level(scene, id), 0);
+
+            // Shape keys capture basis, blend, mute, bake mix, and remove cleanly.
+            let sk_mesh = dm_mesh_create_cube(scene, 2.0);
+            assert_eq!(dm_shapekey_capture_basis(scene, sk_mesh), 1);
+            let base_y = (*scene).inner.get(sk_mesh).unwrap().geom.py[0];
+            (*scene).inner.get_mut(sk_mesh).unwrap().geom.py[0] = base_y + 2.0;
+            let k0 = dm_shapekey_add_from_current(scene, sk_mesh, b"Smile".as_ptr(), 5);
+            assert_eq!(k0, 0);
+            assert_eq!(dm_shapekey_count(scene, sk_mesh), 1);
+
+            assert_eq!(dm_shapekey_set_weight(scene, sk_mesh, 0, 0.5), 1);
+            assert_eq!(dm_shapekey_evaluate(scene, sk_mesh), 1);
+            let y_half = (*scene).inner.get(sk_mesh).unwrap().geom.py[0];
+            assert!((y_half - (base_y + 1.0)).abs() < 1e-4);
+
+            let mut w = 0.0f32;
+            let mut muted = 99u32;
+            let mut buf = [0u8; 32];
+            let nlen = dm_shapekey_get_info(scene, sk_mesh, 0, &mut w, &mut muted, buf.as_mut_ptr(), buf.len());
+            assert_eq!(nlen, 5);
+            assert_eq!(&buf[..5], b"Smile");
+            assert!((w - 0.5).abs() < 1e-4);
+            assert_eq!(muted, 0);
+
+            let baked = dm_shapekey_bake_mix(scene, sk_mesh, b"HalfSmile".as_ptr(), 9);
+            assert_eq!(baked, 1);
+            assert_eq!(dm_shapekey_count(scene, sk_mesh), 2);
+
+            assert_eq!(dm_shapekey_set_muted(scene, sk_mesh, 0, 1), 1);
+            let y_muted = (*scene).inner.get(sk_mesh).unwrap().geom.py[0];
+            assert!((y_muted - base_y).abs() < 1e-4);
+
+            assert_eq!(dm_shapekey_remove(scene, sk_mesh, 1), 1);
+            assert_eq!(dm_shapekey_remove(scene, sk_mesh, 0), 1);
+            assert_eq!(dm_shapekey_count(scene, sk_mesh), 0);
+            assert_eq!(dm_shapekey_reset_to_basis(scene, sk_mesh), 1);
 
             dm_scene_destroy(scene);
         }
