@@ -76,6 +76,38 @@ impl ShapeKeyStack {
         true
     }
 
+    pub fn set_muted(&mut self, idx: usize, muted: bool) -> bool {
+        let Some(k) = self.keys.get_mut(idx) else {
+            return false;
+        };
+        k.muted = muted;
+        true
+    }
+
+    pub fn remove_key(&mut self, idx: usize) -> bool {
+        if idx >= self.keys.len() {
+            return false;
+        }
+        self.keys.remove(idx);
+        true
+    }
+
+    /// Resets `geom` to stored Basis positions without modifying key weights.
+    pub fn reset_to_basis(&self, geom: &mut GeometryStore, pbvh: &mut Pbvh, dirty: &mut DirtyTracker) -> bool {
+        let vc = self.basis_px.len();
+        if vc == 0 || vc != geom.vertex_count() {
+            return false;
+        }
+        geom.px.copy_from_slice(&self.basis_px);
+        geom.py.copy_from_slice(&self.basis_py);
+        geom.pz.copy_from_slice(&self.basis_pz);
+        geom.recompute_normals_full();
+        geom.recompute_aabb();
+        pbvh.invalidate();
+        dirty.mark_all_dirty(vc as u32);
+        true
+    }
+
     /// Evaluates Basis + weighted sum of all unmuted Shape Keys in parallel directly into `geom`!
     pub fn evaluate(&self, geom: &mut GeometryStore, pbvh: &mut Pbvh, dirty: &mut DirtyTracker) -> bool {
         let vc = self.basis_px.len();
