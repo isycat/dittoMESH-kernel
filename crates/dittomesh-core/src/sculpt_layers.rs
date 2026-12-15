@@ -362,10 +362,7 @@ pub fn sculpt_topology_rake(
     let old_px = geom.px.clone();
     let old_py = geom.py.clone();
     let old_pz = geom.pz.clone();
-    let mask = match attrs.get(AttrDomain::Vertex, semantic::SCULPT_MASK) {
-        Some(AttrColumn::F32(m)) if m.len() == vc => Some(m.as_slice()),
-        _ => None,
-    };
+    let mask = attrs.active_sculpt_mask().filter(|m| m.len() == vc);
 
     let mut moved = 0u32;
     for v in 0..vc {

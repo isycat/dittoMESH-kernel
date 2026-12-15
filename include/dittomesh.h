@@ -267,6 +267,9 @@ int32_t dm_sculpt_set_alpha_stencil(DmScene* scene, DmMeshId mesh_id, const floa
 int32_t dm_sculpt_mask_clear(DmScene* scene, DmMeshId mesh_id);
 int32_t dm_sculpt_mask_invert(DmScene* scene, DmMeshId mesh_id);
 int32_t dm_sculpt_mask_smooth(DmScene* scene, DmMeshId mesh_id, uint32_t iterations);
+int32_t dm_sculpt_mask_grow_shrink(DmScene* scene, DmMeshId mesh_id, uint32_t grow, uint32_t iterations);
+int32_t dm_sculpt_set_mask_enabled(DmScene* scene, DmMeshId mesh_id, uint32_t enabled);
+int32_t dm_sculpt_get_mask_enabled(const DmScene* scene, DmMeshId mesh_id);
 uint32_t dm_sculpt_mesh_filter(DmScene* scene, DmMeshId mesh_id, uint32_t filter_kind, float strength, uint32_t iterations);
 uint32_t dm_sculpt_cloth_step(
     DmScene* scene, DmMeshId mesh_id, uint32_t force_kind,

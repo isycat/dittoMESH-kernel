@@ -335,7 +335,7 @@ impl SculptStroke {
                 if params.kind == BrushKind::PaintSmear {
                     geom.ensure_adjacency();
                 }
-                let mask_copy = attrs.sculpt_mask().map(|m| m.to_vec());
+                let mask_copy = attrs.active_sculpt_mask().map(|m| m.to_vec());
                 if let Some(AttrColumn::Vec4(cols)) = attrs.get_mut(AttrDomain::Vertex, semantic::COLOR0) {
                     for &li in &hit_leaves {
                         let leaf = pbvh.leaves[li as usize];
@@ -451,6 +451,9 @@ impl SculptStroke {
                 } else {
                     params.secondary.clamp(0.0, 1.0).max(if params.kind == BrushKind::Mask { 1.0 } else { 0.0 })
                 };
+                if params.kind == BrushKind::Mask {
+                    attrs.set_mask_enabled(true);
+                }
                 let mask_slice = attrs.ensure_sculpt_mask(n);
                 for &li in &hit_leaves {
                     let leaf = pbvh.leaves[li as usize];
@@ -871,7 +874,7 @@ fn dispatch_leaves_parallel(
 ) -> Vec<ZigAabbResult> {
     let r2 = params.radius * params.radius;
     let mask_ptr_addr = attrs
-        .sculpt_mask()
+        .active_sculpt_mask()
         .filter(|m| m.len() == geom.vertex_count())
         .map_or(0usize, |m| m.as_ptr() as usize);
 
@@ -1309,11 +1312,13 @@ pub fn mask_clear(attrs: &mut AttributeStore, vert_count: usize, dirty: &mut Dir
 }
 
 pub fn mask_fill(attrs: &mut AttributeStore, vert_count: usize, value: f32, dirty: &mut DirtyTracker) {
+    attrs.set_mask_enabled(true);
     attrs.ensure_sculpt_mask(vert_count).fill(value.clamp(0.0, 1.0));
     dirty.mark_attribute_dirty(DirtyFlags::MASK, None);
 }
 
 pub fn mask_invert(attrs: &mut AttributeStore, vert_count: usize, dirty: &mut DirtyTracker) {
+    attrs.set_mask_enabled(true);
     for v in attrs.ensure_sculpt_mask(vert_count) {
         *v = (1.0 - *v).clamp(0.0, 1.0);
     }
@@ -1321,6 +1326,7 @@ pub fn mask_invert(attrs: &mut AttributeStore, vert_count: usize, dirty: &mut Di
 }
 
 pub fn mask_smooth(geom: &mut GeometryStore, attrs: &mut AttributeStore, iterations: u32, dirty: &mut DirtyTracker) {
+    attrs.set_mask_enabled(true);
     let vc = geom.vertex_count();
     geom.ensure_adjacency();
     let mask = attrs.ensure_sculpt_mask(vc);
@@ -1347,6 +1353,7 @@ pub fn mask_grow_or_shrink(
     iterations: u32,
     dirty: &mut DirtyTracker,
 ) {
+    attrs.set_mask_enabled(true);
     let vc = geom.vertex_count();
     geom.ensure_adjacency();
     let mask = attrs.ensure_sculpt_mask(vc);
@@ -1647,5 +1654,60 @@ mod sculpt_symmetry_tests {
         }
         assert!(lums[0] <= 0.74 && lums[1] <= 0.74, "Near-zero mask must never jump bright white: {lums:?}");
         assert!(lums[5] < 0.35 && lums[5] > 0.18, "Full mask should be legible dark charcoal-slate: {lums:?}");
+    }
+
+    #[test]
+    fn sculpt_mask_toggle_bypasses_without_losing_data_and_grow_shrink_works() {
+        let mut mesh = crate::primitives::make_icosphere(1.0, 2);
+        mesh.set_mode(crate::MeshMode::Sculpt);
+        mesh.ensure_pbvh(true);
+        let vc = mesh.geom.vertex_count();
+        {
+            let mask = mesh.attrs.ensure_sculpt_mask(vc);
+            mask[0] = 1.0;
+        }
+        // Grow expands the single masked vertex into its 1-ring, Shrink contracts it back.
+        mesh.mask_grow(1);
+        let grown = mesh.attrs.sculpt_mask().unwrap().iter().filter(|&&v| v > 0.5).count();
+        assert!(grown > 1, "mask_grow must expand masked region, got {grown}");
+        mesh.mask_shrink(1);
+        let shrunk = mesh.attrs.sculpt_mask().unwrap().iter().filter(|&&v| v > 0.5).count();
+        assert!(shrunk < grown, "mask_shrink must contract masked region: shrunk={shrunk}, grown={grown}");
+
+        // Fill mask to 1.0, then disable it -> rendering clears darkening AND sculpting moves vertices freely!
+        mesh.mask_fill(1.0);
+        mesh.sync_moonshine_render_buffer();
+        assert!((mesh.moonshine_vertices()[0].unorm8_color & 0xFF) < 120, "enabled full mask must darken vertices");
+
+        mesh.set_mask_enabled(false);
+        assert!(!mesh.is_mask_enabled());
+        mesh.sync_moonshine_render_buffer();
+        assert_eq!(mesh.moonshine_vertices()[0].unorm8_color, 0xFFFF_FFFF, "disabled mask must render unmasked");
+
+        let before = mesh.geom.pz.clone();
+        mesh.begin_sculpt_stroke(BrushKind::Draw, [0.0, 0.0, 1.0]);
+        mesh.sculpt_dab(
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0],
+            BrushParams { kind: BrushKind::Draw, radius: 0.6, strength: 0.8, ..Default::default() },
+        );
+        mesh.end_sculpt_stroke();
+        let moved_disabled = (0..vc).filter(|&v| (mesh.geom.pz[v] - before[v]).abs() > 1e-4).count();
+        assert!(moved_disabled > 5, "disabled mask must allow sculpting without clearing mask data");
+
+        // Re-enable mask -> exact mask data is still 1.0 and blocks further sculpting + restores darkening!
+        mesh.set_mask_enabled(true);
+        mesh.sync_moonshine_render_buffer();
+        assert!((mesh.moonshine_vertices()[0].unorm8_color & 0xFF) < 120, "re-enabled mask must restore darkening");
+        let after_reenable = mesh.geom.pz.clone();
+        mesh.begin_sculpt_stroke(BrushKind::Draw, [0.0, 0.0, 1.0]);
+        mesh.sculpt_dab(
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0],
+            BrushParams { kind: BrushKind::Draw, radius: 0.6, strength: 0.8, ..Default::default() },
+        );
+        mesh.end_sculpt_stroke();
+        let moved_reenabled = (0..vc).filter(|&v| (mesh.geom.pz[v] - after_reenable[v]).abs() > 1e-6).count();
+        assert_eq!(moved_reenabled, 0, "re-enabled mask must immediately block sculpting again");
     }
 }

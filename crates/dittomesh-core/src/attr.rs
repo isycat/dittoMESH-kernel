@@ -220,6 +220,8 @@ pub struct AttributeStore {
     pub edge_sharp: BitSet,
     /// Pinned UV corners (ready for live interactive UV relaxation/unwrap).
     pub uv_pinned: BitSet,
+    /// When `true`, `sculpt_mask` is temporarily bypassed (neither rendered nor blocking brushes) without clearing its data.
+    pub mask_disabled: bool,
 }
 
 impl AttributeStore {
@@ -234,6 +236,7 @@ impl AttributeStore {
             edge_seam: BitSet::new(edge_count),
             edge_sharp: BitSet::new(edge_count),
             uv_pinned: BitSet::new(corner_count),
+            mask_disabled: false,
         }
     }
 
@@ -358,6 +361,22 @@ impl AttributeStore {
             AttrColumn::F32(v) => Some(v.as_slice()),
             _ => None,
         }
+    }
+
+    #[inline]
+    pub fn is_mask_enabled(&self) -> bool {
+        !self.mask_disabled
+    }
+
+    #[inline]
+    pub fn set_mask_enabled(&mut self, enabled: bool) {
+        self.mask_disabled = !enabled;
+    }
+
+    /// Returns `sculpt_mask` only while masking is enabled; `None` when temporarily bypassed.
+    #[inline]
+    pub fn active_sculpt_mask(&self) -> Option<&[f32]> {
+        if self.mask_disabled { None } else { self.sculpt_mask() }
     }
 
     #[inline]

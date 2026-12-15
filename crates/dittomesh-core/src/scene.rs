@@ -410,6 +410,17 @@ impl Mesh {
         crate::sculpt::mask_grow_or_shrink(&mut self.geom, &mut self.attrs, false, iterations, &mut self.dirty);
     }
 
+    pub fn set_mask_enabled(&mut self, enabled: bool) {
+        if self.attrs.is_mask_enabled() != enabled {
+            self.attrs.set_mask_enabled(enabled);
+            self.dirty.mark_attribute_dirty(crate::dirty::DirtyFlags::MASK, None);
+        }
+    }
+
+    pub fn is_mask_enabled(&self) -> bool {
+        self.attrs.is_mask_enabled()
+    }
+
     // --- Remeshing, Dyntopo, Decimation & Multiresolution ---
 
     pub fn voxel_remesh(&mut self, voxel_size: f32, smooth_iterations: u32) -> EditResult {

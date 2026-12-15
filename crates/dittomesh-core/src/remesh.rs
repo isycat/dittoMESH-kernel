@@ -863,6 +863,7 @@ fn dyntopo_refine_in_sphere_ex(
                 })
         });
     // Preserve & interpolate Sculpt Mask across every Dyntopo split, flip, and collapse so masked clay stays locked.
+    let mask_active = attrs.is_mask_enabled();
     let mut vert_mask: Option<Vec<f32>> = attrs
         .sculpt_mask()
         .filter(|m| m.len() == geom.vertex_count())
@@ -893,9 +894,11 @@ fn dyntopo_refine_in_sphere_ex(
                         continue;
                     }
                     for (u, v) in [(a, b), (b, c), (c, a)] {
-                        if let Some(ref vm) = vert_mask {
-                            if vm[u as usize] >= 0.99 && vm[v as usize] >= 0.99 {
-                                continue;
+                        if mask_active {
+                            if let Some(ref vm) = vert_mask {
+                                if vm[u as usize] >= 0.99 && vm[v as usize] >= 0.99 {
+                                    continue;
+                                }
                             }
                         }
                         if dist_sq(geom, u, v) > max_edge_sq {
@@ -926,9 +929,11 @@ fn dyntopo_refine_in_sphere_ex(
                     continue;
                 }
                 for (u, v) in [(a, b), (b, c), (c, a)] {
-                    if let Some(ref vm) = vert_mask {
-                        if vm[u as usize] >= 0.99 && vm[v as usize] >= 0.99 {
-                            continue;
+                    if mask_active {
+                        if let Some(ref vm) = vert_mask {
+                            if vm[u as usize] >= 0.99 && vm[v as usize] >= 0.99 {
+                                continue;
+                            }
                         }
                     }
                     if dist_sq(geom, u, v) > max_edge_sq {
@@ -1075,13 +1080,15 @@ fn dyntopo_refine_in_sphere_ex(
             if !(tri_hits_sphere(geom, a, b, c) || tri_hits_sphere(geom, b, a, d)) {
                 continue;
             }
-            if let Some(ref vm) = vert_mask {
-                let (ma, mb, mc, md) = (vm[a as usize], vm[b as usize], vm[c as usize], vm[d as usize]);
-                if (ma >= 0.99 && mb >= 0.99)
-                    || (ma - mb).abs() > 0.25
-                    || (mc - md).abs() > 0.25
-                {
-                    continue;
+            if mask_active {
+                if let Some(ref vm) = vert_mask {
+                    let (ma, mb, mc, md) = (vm[a as usize], vm[b as usize], vm[c as usize], vm[d as usize]);
+                    if (ma >= 0.99 && mb >= 0.99)
+                        || (ma - mb).abs() > 0.25
+                        || (mc - md).abs() > 0.25
+                    {
+                        continue;
+                    }
                 }
             }
             let cd_key = edge_key(c, d);
@@ -1234,9 +1241,11 @@ fn dyntopo_refine_in_sphere_ex(
                 for e in 0..3 {
                     let raw_a = tri[e];
                     let raw_b = tri[(e + 1) % 3];
-                    if let Some(ref vm) = vert_mask {
-                        if vm[raw_a as usize] > 0.01 || vm[raw_b as usize] > 0.01 {
-                            continue;
+                    if mask_active {
+                        if let Some(ref vm) = vert_mask {
+                            if vm[raw_a as usize] > 0.01 || vm[raw_b as usize] > 0.01 {
+                                continue;
+                            }
                         }
                     }
                     let d2 = dist_sq(geom, raw_a, raw_b);
