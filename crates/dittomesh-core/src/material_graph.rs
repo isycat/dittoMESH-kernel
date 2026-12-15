@@ -326,6 +326,28 @@ impl Tex2D {
         }
     }
 
+    pub fn empty(width: u32, height: u32) -> Self {
+        Self {
+            width: width.max(1),
+            height: height.max(1),
+            data: Vec::new(),
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.data.is_empty()
+    }
+
+    #[inline]
+    pub fn ensure_allocated(&mut self, fill: [f32; 4]) {
+        let needed = (self.width as usize) * (self.height as usize);
+        if self.data.len() != needed {
+            self.data.clear();
+            self.data.resize(needed, fill);
+        }
+    }
+
     pub fn new_gray(width: u32, height: u32, v: f32) -> Self {
         Self::new(width, height, [v, v, v, 1.0])
     }
@@ -533,15 +555,34 @@ pub struct PbrTextureSet {
 }
 
 impl PbrTextureSet {
+    pub const DEFAULT_NORMAL: [f32; 4] = [0.5, 0.5, 1.0, 1.0];
+    pub const DEFAULT_AO: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
+    pub const DEFAULT_EMISSIVE: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
+
     pub fn new(width: u32, height: u32) -> Self {
         Self {
             base_color: Tex2D::new(width, height, [0.5, 0.5, 0.5, 1.0]),
             metallic: Tex2D::new_gray(width, height, 0.0),
             roughness: Tex2D::new_gray(width, height, 0.5),
             height: Tex2D::new_gray(width, height, 0.5),
-            normal: Tex2D::new(width, height, [0.5, 0.5, 1.0, 1.0]),
-            ao: Tex2D::new_gray(width, height, 1.0),
-            emissive: Tex2D::new(width, height, [0.0, 0.0, 0.0, 1.0]),
+            normal: Tex2D::new(width, height, Self::DEFAULT_NORMAL),
+            ao: Tex2D::new(width, height, Self::DEFAULT_AO),
+            emissive: Tex2D::new(width, height, Self::DEFAULT_EMISSIVE),
+            custom: BTreeMap::new(),
+        }
+    }
+
+    /// Allocates only the channels actively painted by default (`base_color`, `metallic`, `roughness`, `height`);
+    /// leaves `normal`, `ao`, and `emissive` empty until imported or painted with `PbrChannelMask::EMISSIVE`.
+    pub fn new_for_paint(width: u32, height: u32) -> Self {
+        Self {
+            base_color: Tex2D::new(width, height, [0.5, 0.5, 0.5, 1.0]),
+            metallic: Tex2D::new_gray(width, height, 0.0),
+            roughness: Tex2D::new_gray(width, height, 0.5),
+            height: Tex2D::new_gray(width, height, 0.5),
+            normal: Tex2D::empty(width, height),
+            ao: Tex2D::empty(width, height),
+            emissive: Tex2D::empty(width, height),
             custom: BTreeMap::new(),
         }
     }

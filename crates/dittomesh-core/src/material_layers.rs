@@ -1006,8 +1006,8 @@ pub struct MaskEffect {
 pub struct MaskStack {
     pub enabled: bool,
     pub invert_final: bool,
-    /// Optional paintable mask bitmap (`0.0 = hidden`, `1.0 = visible`).
-    pub bitmap: Option<Tex2D>,
+    /// Optional paintable mask bitmap (`0.0 = hidden`, `1.0 = visible`), CoW-shared across structural undo snapshots.
+    pub bitmap: Option<std::sync::Arc<Tex2D>>,
     /// Ordered Smart Mask generators & modifiers stacked non-destructively.
     pub effects: Vec<MaskEffect>,
 }
@@ -1017,7 +1017,7 @@ impl MaskStack {
         Self {
             enabled: true,
             invert_final: false,
-            bitmap: Some(Tex2D::new_gray(w, h, 0.0)),
+            bitmap: Some(std::sync::Arc::new(Tex2D::new_gray(w, h, 0.0))),
             effects: Vec::new(),
         }
     }
@@ -1026,7 +1026,7 @@ impl MaskStack {
         Self {
             enabled: true,
             invert_final: false,
-            bitmap: Some(Tex2D::new_gray(w, h, 1.0)),
+            bitmap: Some(std::sync::Arc::new(Tex2D::new_gray(w, h, 1.0))),
             effects: Vec::new(),
         }
     }
@@ -1048,7 +1048,8 @@ impl MaskStack {
         }
         let mut mask = self
             .bitmap
-            .clone()
+            .as_deref()
+            .cloned()
             .unwrap_or_else(|| Tex2D::new_gray(w, h, if self.effects.is_empty() { 1.0 } else { 0.0 }));
 
         for fx in &self.effects {
@@ -1259,12 +1260,12 @@ pub enum MaterialLayerKind {
         /// Optional uniform fill values for user-defined custom channels!
         custom: BTreeMap<String, [f32; 4]>,
         /// Optional evaluated PBR texture set (e.g. from a `.dittomat` material) tiled across the fill layer.
-        maps: Option<Box<PbrTextureSet>>,
+        maps: Option<std::sync::Arc<PbrTextureSet>>,
     },
     Paint {
-        channels: PbrTextureSet,
+        channels: std::sync::Arc<PbrTextureSet>,
         /// Per-pixel paint opacity mask (`0.0 = untouched`, `1.0 = painted`).
-        paint_alpha: Tex2D,
+        paint_alpha: std::sync::Arc<Tex2D>,
     },
     ProceduralGraph {
         graph: MaterialGraph,
@@ -1307,6 +1308,72 @@ pub struct MaterialLayer {
     cached_mask: Option<Tex2D>,
     cached_pbr: Option<PbrTextureSet>,
     cache_dirty: bool,
+}
+
+impl MaterialLayer {
+    /// Structural copy that drops rebuildable derived caches (`cached_mask`, `cached_pbr`) and shares
+    /// immutable paint/mask/fill buffers via `Arc` copy-on-write (zero pixel allocations).
+    pub(crate) fn clone_for_undo(&self) -> Self {
+        let kind = match &self.kind {
+            MaterialLayerKind::Group { children, pass_through } => MaterialLayerKind::Group {
+                children: children.iter().map(Self::clone_for_undo).collect(),
+                pass_through: *pass_through,
+            },
+            other => other.clone(),
+        };
+        Self {
+            id: self.id,
+            name: self.name.clone(),
+            visible: self.visible,
+            opacity: self.opacity,
+            blend_mode: self.blend_mode,
+            channels: self.channels,
+            channel_overrides: self.channel_overrides.clone(),
+            projection: self.projection,
+            triplanar_hardness: self.triplanar_hardness,
+            projection_tiling: self.projection_tiling,
+            uv_offset: self.uv_offset,
+            uv_rotation_rad: self.uv_rotation_rad,
+            tile_edge_blend: self.tile_edge_blend,
+            kind,
+            mask: self.mask.clone(),
+            filters: self.filters.clone(),
+            anchor_name: self.anchor_name.clone(),
+            cached_mask: None,
+            cached_pbr: None,
+            cache_dirty: true,
+        }
+    }
+
+    pub(crate) fn strip_derived_caches(&mut self) {
+        self.cached_mask = None;
+        self.cached_pbr = None;
+        self.cache_dirty = true;
+        if let MaterialLayerKind::Group { children, .. } = &mut self.kind {
+            for child in children {
+                child.strip_derived_caches();
+            }
+        }
+    }
+}
+
+fn clone_layers_for_undo(layers: &[MaterialLayer]) -> Vec<MaterialLayer> {
+    layers.iter().map(MaterialLayer::clone_for_undo).collect()
+}
+
+fn strip_layers_derived_caches(layers: &mut [MaterialLayer]) {
+    for layer in layers {
+        layer.strip_derived_caches();
+    }
+}
+
+#[inline]
+fn read_emissive_or_default(tex: &Tex2D, idx: usize) -> [f32; 4] {
+    if tex.data.is_empty() {
+        PbrTextureSet::DEFAULT_EMISSIVE
+    } else {
+        tex.data[idx]
+    }
 }
 
 /// Multi-Channel 3D Paint Brush Parameters (paints BaseColor, Metallic, Roughness, Height, Emissive in ONE stroke!).
@@ -1450,8 +1517,6 @@ pub struct MaterialLayerStack {
     pub mesh_maps: HashMap<MeshMapKind, Tex2D>,
     /// Final composited PBR output (updated in full OR incrementally via `composite_dirty`!).
     pub composite: PbrTextureSet,
-    /// Scratch buffer for dirty-rect Scharr height-to-normal synthesis (avoids 4 MB allocation per dab!).
-    scratch_height_nrm: Tex2D,
     /// Height-to-Normal strength applied when synthesizing tangent normals from composited Height.
     pub height_normal_strength: f32,
     next_id: u32,
@@ -1538,7 +1603,6 @@ impl MaterialLayerStack {
             layers: Vec::new(),
             mesh_maps: HashMap::new(),
             composite: PbrTextureSet::new(w, h),
-            scratch_height_nrm: Tex2D::new(w, h, [0.5, 0.5, 1.0, 1.0]),
             height_normal_strength: 4.5,
             next_id: 1,
             dirty_rect: Some([0, 0, w, h]),
@@ -1951,7 +2015,7 @@ impl MaterialLayerStack {
             prev_ht: Vec::new(),
             prev_em: Vec::new(),
             prev_custom: BTreeMap::new(),
-            snapshot_layers: Some((self.layers.clone(), self.next_id)),
+            snapshot_layers: Some((clone_layers_for_undo(&self.layers), self.next_id)),
         });
         if self.undo_stack.len() > MAX_STRUCTURAL_UNDO {
             let excess = self.undo_stack.len() - MAX_STRUCTURAL_UNDO;
@@ -2060,9 +2124,11 @@ impl MaterialLayerStack {
         let Some(layer) = self.get_layer_mut(stroke.layer_id) else { return false; };
         let MaterialLayerKind::Paint { channels, paint_alpha } = &layer.kind else { return false; };
         let cap = ((x1 - x0) * (y1 - y0)) as usize;
+        let has_em = !channels.emissive.data.is_empty();
         let (mut ppa, mut pbc, mut pmt, mut prg, mut pht, mut pem) = (
             Vec::with_capacity(cap), Vec::with_capacity(cap), Vec::with_capacity(cap),
-            Vec::with_capacity(cap), Vec::with_capacity(cap), Vec::with_capacity(cap),
+            Vec::with_capacity(cap), Vec::with_capacity(cap),
+            if has_em { Vec::with_capacity(cap) } else { Vec::new() },
         );
         let mut p_custom: BTreeMap<String, Vec<[f32; 4]>> = BTreeMap::new();
         for (cname, ctex) in &channels.custom {
@@ -2084,7 +2150,9 @@ impl MaterialLayerStack {
                 pmt.push(channels.metallic.data[i]);
                 prg.push(channels.roughness.data[i]);
                 pht.push(channels.height.data[i]);
-                pem.push(channels.emissive.data[i]);
+                if has_em {
+                    pem.push(channels.emissive.data[i]);
+                }
             }
         }
         for (i, (pa, bc, mt, rg, ht, em)) in stroke.entries {
@@ -2097,7 +2165,9 @@ impl MaterialLayerStack {
                 pmt[dst] = mt;
                 prg[dst] = rg;
                 pht[dst] = ht;
-                pem[dst] = em;
+                if has_em {
+                    pem[dst] = em;
+                }
             }
         }
         self.undo_stack.push(MaterialUndoPatch {
@@ -2459,7 +2529,7 @@ impl MaterialLayerStack {
             for l in list.iter_mut() {
                 match &mut l.kind {
                     MaterialLayerKind::Paint { channels, .. } => {
-                        channels.custom.entry(cname.to_string()).or_insert_with(|| Tex2D::new(w, h, def));
+                        std::sync::Arc::make_mut(channels).custom.entry(cname.to_string()).or_insert_with(|| Tex2D::new(w, h, def));
                     }
                     MaterialLayerKind::Group { children, .. } => init_layers(children, cname, def, w, h),
                     _ => {}
@@ -2508,7 +2578,7 @@ impl MaterialLayerStack {
     pub fn set_fill_pbr_maps(&mut self, layer_id: u32, pbr_maps: Option<PbrTextureSet>) -> bool {
         let Some(layer) = find_layer_mut(&mut self.layers, layer_id) else { return false; };
         if let MaterialLayerKind::Fill { maps, .. } = &mut layer.kind {
-            *maps = pbr_maps.map(Box::new);
+            *maps = pbr_maps.map(std::sync::Arc::new);
             layer.cache_dirty = true;
             self.mark_full_dirty();
             true
@@ -2603,6 +2673,11 @@ impl MaterialLayerStack {
             self.stroke_anchors = stroke_anchors;
             return 0;
         };
+        let channels = std::sync::Arc::make_mut(channels);
+        let paint_alpha = std::sync::Arc::make_mut(paint_alpha);
+        if !eraser && brush.channels.contains(PbrChannelMask::EMISSIVE) {
+            channels.emissive.ensure_allocated(PbrTextureSet::DEFAULT_EMISSIVE);
+        }
 
         let mut centers: Vec<[f32; 3]> = Vec::with_capacity(16);
         let base_rel = [center[0] - sym_origin[0], center[1] - sym_origin[1], center[2] - sym_origin[2]];
@@ -2684,7 +2759,7 @@ impl MaterialLayerStack {
                                 channels.metallic.data[idx],
                                 channels.roughness.data[idx],
                                 channels.height.data[idx],
-                                channels.emissive.data[idx],
+                                read_emissive_or_default(&channels.emissive, idx),
                             )));
                         }
                     }
@@ -3036,6 +3111,11 @@ impl MaterialLayerStack {
             self.stroke_anchors = stroke_anchors;
             return 0;
         };
+        let channels = std::sync::Arc::make_mut(channels);
+        let paint_alpha = std::sync::Arc::make_mut(paint_alpha);
+        if !eraser && brush.channels.contains(PbrChannelMask::EMISSIVE) {
+            channels.emissive.ensure_allocated(PbrTextureSet::DEFAULT_EMISSIVE);
+        }
 
         let num_active = scratch.active_tiles.len();
         scratch.tile_hits.clear();
@@ -3054,7 +3134,7 @@ impl MaterialLayerStack {
         let mt_p = channels.metallic.data.as_mut_ptr() as usize;
         let rg_p = channels.roughness.data.as_mut_ptr() as usize;
         let ht_p = channels.height.data.as_mut_ptr() as usize;
-        let em_p = channels.emissive.data.as_mut_ptr() as usize;
+        let em_p = if channels.emissive.data.is_empty() { 0usize } else { channels.emissive.data.as_mut_ptr() as usize };
         let th_p = scratch.tile_hits.as_mut_ptr() as usize;
         let tu_p = if stroke_undo.is_some() { scratch.tile_undos.as_mut_ptr() as usize } else { 0usize };
         let su_touched_ro: &[u64] = stroke_undo.as_ref().map_or(&[], |u| u.touched.as_slice());
@@ -3340,7 +3420,7 @@ impl MaterialLayerStack {
                                                         *mt_ptr.add(idx),
                                                         *rg_ptr.add(idx),
                                                         *ht_ptr.add(idx),
-                                                        *em_ptr.add(idx),
+                                                        if em_ptr.is_null() { PbrTextureSet::DEFAULT_EMISSIVE } else { *em_ptr.add(idx) },
                                                     )));
                                                 }
                                             }
@@ -3643,6 +3723,8 @@ impl MaterialLayerStack {
         let strict_inside_ref = self.uv_strict_inside.as_slice();
         let Some(layer) = find_layer_mut(&mut self.layers, layer_id) else { return 0; };
         let MaterialLayerKind::Paint { channels, paint_alpha } = &mut layer.kind else { return 0; };
+        let channels = std::sync::Arc::make_mut(channels);
+        let paint_alpha = std::sync::Arc::make_mut(paint_alpha);
         let ctex = channels.custom.entry(channel_name.to_string()).or_insert_with(|| Tex2D::new(w, h, def_val));
         let tc = mesh.geom.tri_count();
         let has_corner_uvs = mesh.attrs.get_vec2(AttrDomain::Corner, semantic::UV0).is_some_and(|u| u.len() == tc * 3);
@@ -3814,7 +3896,7 @@ impl MaterialLayerStack {
     pub fn add_paint_layer(&mut self, name: impl Into<String>) -> u32 {
         let id = self.next_id;
         self.next_id += 1;
-        let mut pbr = PbrTextureSet::new(self.width, self.height);
+        let mut pbr = PbrTextureSet::new_for_paint(self.width, self.height);
         for (cname, spec) in &self.custom_channels {
             pbr.custom.insert(cname.clone(), Tex2D::new(self.width, self.height, spec.default_value));
         }
@@ -3833,8 +3915,8 @@ impl MaterialLayerStack {
             uv_rotation_rad: 0.0,
             tile_edge_blend: 0.0,
             kind: MaterialLayerKind::Paint {
-                channels: pbr,
-                paint_alpha: Tex2D::new_gray(self.width, self.height, 0.0),
+                channels: std::sync::Arc::new(pbr),
+                paint_alpha: std::sync::Arc::new(Tex2D::new_gray(self.width, self.height, 0.0)),
             },
             mask: MaskStack::default(),
             filters: Vec::new(),
@@ -3850,14 +3932,11 @@ impl MaterialLayerStack {
     /// Duplicates a top-level layer (including its paint maps & mask stack) directly above the source layer.
     pub fn duplicate_layer(&mut self, layer_id: u32) -> Option<u32> {
         let pos = self.layers.iter().position(|l| l.id == layer_id)?;
-        let mut cloned = self.layers[pos].clone();
+        let mut cloned = self.layers[pos].clone_for_undo();
         let new_id = self.next_id;
         self.next_id += 1;
         cloned.id = new_id;
         cloned.name = format!("{} Copy", cloned.name);
-        cloned.cached_mask = None;
-        cloned.cached_pbr = None;
-        cloned.cache_dirty = true;
         self.layers.insert(pos + 1, cloned);
         self.invalidate_layer_caches();
         self.mark_full_dirty();
@@ -3979,14 +4058,25 @@ impl MaterialLayerStack {
         let MaterialLayerKind::Paint { channels, paint_alpha } = &mut layer.kind else {
             return false;
         };
+        let channels = std::sync::Arc::make_mut(channels);
+        let paint_alpha = std::sync::Arc::make_mut(paint_alpha);
         let dst = match channel_id {
             0 => &mut channels.base_color,
             1 => &mut channels.metallic,
             2 => &mut channels.roughness,
             3 => &mut channels.height,
-            4 => &mut channels.normal,
-            5 => &mut channels.ao,
-            6 => &mut channels.emissive,
+            4 => {
+                channels.normal.ensure_allocated(PbrTextureSet::DEFAULT_NORMAL);
+                &mut channels.normal
+            }
+            5 => {
+                channels.ao.ensure_allocated(PbrTextureSet::DEFAULT_AO);
+                &mut channels.ao
+            }
+            6 => {
+                channels.emissive.ensure_allocated(PbrTextureSet::DEFAULT_EMISSIVE);
+                &mut channels.emissive
+            }
             _ => return false,
         };
         if src.width == w && src.height == h {
@@ -4041,12 +4131,13 @@ impl MaterialLayerStack {
                     let rw = (x1 - x0) as usize;
                     let rh = (y1 - y0) as usize;
                     let cap = rw * rh;
+                    let has_em = !channels.emissive.data.is_empty() || brush.channels.contains(PbrChannelMask::EMISSIVE);
                     let mut ppa = Vec::with_capacity(cap);
                     let mut pbc = Vec::with_capacity(cap);
                     let mut pmt = Vec::with_capacity(cap);
                     let mut prg = Vec::with_capacity(cap);
                     let mut pht = Vec::with_capacity(cap);
-                    let mut pem = Vec::with_capacity(cap);
+                    let mut pem = if has_em { Vec::with_capacity(cap) } else { Vec::new() };
                     for py in y0..y1 {
                         for px in x0..x1 {
                             let idx = (py * w + px) as usize;
@@ -4055,7 +4146,9 @@ impl MaterialLayerStack {
                             pmt.push(channels.metallic.data[idx]);
                             prg.push(channels.roughness.data[idx]);
                             pht.push(channels.height.data[idx]);
-                            pem.push(channels.emissive.data[idx]);
+                            if has_em {
+                                pem.push(read_emissive_or_default(&channels.emissive, idx));
+                            }
                         }
                     }
                     self.undo_stack.push(MaterialUndoPatch {
@@ -4081,6 +4174,11 @@ impl MaterialLayerStack {
         let MaterialLayerKind::Paint { channels, paint_alpha } = &mut layer.kind else {
             return 0;
         };
+        let channels = std::sync::Arc::make_mut(channels);
+        let paint_alpha = std::sync::Arc::make_mut(paint_alpha);
+        if brush.channels.contains(PbrChannelMask::EMISSIVE) {
+            channels.emissive.ensure_allocated(PbrTextureSet::DEFAULT_EMISSIVE);
+        }
         let mut painted = 0u32;
         let inv_rx = 1.0 / rx;
         let inv_ry = 1.0 / ry;
@@ -4243,6 +4341,11 @@ impl MaterialLayerStack {
         let strict_inside_ref = self.uv_strict_inside.as_slice();
         let Some(layer) = find_layer_mut(&mut self.layers, layer_id) else { return 0; };
         let MaterialLayerKind::Paint { channels, paint_alpha } = &mut layer.kind else { return 0; };
+        let channels = std::sync::Arc::make_mut(channels);
+        let paint_alpha = std::sync::Arc::make_mut(paint_alpha);
+        if brush.channels.contains(PbrChannelMask::EMISSIVE) {
+            channels.emissive.ensure_allocated(PbrTextureSet::DEFAULT_EMISSIVE);
+        }
 
         let tc = mesh.geom.tri_count();
         let has_corner_uvs = mesh.attrs.get_vec2(AttrDomain::Corner, semantic::UV0).is_some_and(|u| u.len() == tc * 3);
@@ -4335,6 +4438,11 @@ impl MaterialLayerStack {
         if corner_uvs.is_none() && vert_uvs.is_none() { return 0; }
         let Some(layer) = find_layer_mut(&mut self.layers, layer_id) else { return 0; };
         let MaterialLayerKind::Paint { channels, paint_alpha } = &mut layer.kind else { return 0; };
+        let channels = std::sync::Arc::make_mut(channels);
+        let paint_alpha = std::sync::Arc::make_mut(paint_alpha);
+        if brush.channels.contains(PbrChannelMask::EMISSIVE) {
+            channels.emissive.ensure_allocated(PbrTextureSet::DEFAULT_EMISSIVE);
+        }
 
         let r_ax = normalize3(right_axis);
         let u_ax = normalize3(up_axis);
@@ -4486,6 +4594,11 @@ impl MaterialLayerStack {
         let strict_inside_ref = self.uv_strict_inside.as_slice();
         let Some(layer) = find_layer_mut(&mut self.layers, layer_id) else { return 0; };
         let MaterialLayerKind::Paint { channels, paint_alpha } = &mut layer.kind else { return 0; };
+        let channels = std::sync::Arc::make_mut(channels);
+        let paint_alpha = std::sync::Arc::make_mut(paint_alpha);
+        if matches!(tool, PainterTool::Brush) && brush.channels.contains(PbrChannelMask::EMISSIVE) {
+            channels.emissive.ensure_allocated(PbrTextureSet::DEFAULT_EMISSIVE);
+        }
 
         // O(dirty) zero-full-clone undo capture: saves ONLY the pixels actually modified by this dab!
         let mut undo_saved: HashMap<usize, SavedPaintPixel> = HashMap::new();
@@ -4526,7 +4639,7 @@ impl MaterialLayerStack {
                         channels.metallic.data[idx],
                         channels.roughness.data[idx],
                         channels.height.data[idx],
-                        channels.emissive.data[idx],
+                        read_emissive_or_default(&channels.emissive, idx),
                     ));
                 }
                 match tool {
@@ -4591,9 +4704,11 @@ impl MaterialLayerStack {
                 let rw = (x1 - x0) as usize;
                 let rh = (y1 - y0) as usize;
                 let cap = rw * rh;
+                let has_em = !channels.emissive.data.is_empty();
                 let (mut ppa, mut pbc, mut pmt, mut prg, mut pht, mut pem) = (
                     Vec::with_capacity(cap), Vec::with_capacity(cap), Vec::with_capacity(cap),
-                    Vec::with_capacity(cap), Vec::with_capacity(cap), Vec::with_capacity(cap),
+                    Vec::with_capacity(cap), Vec::with_capacity(cap),
+                    if has_em { Vec::with_capacity(cap) } else { Vec::new() },
                 );
                 let mut p_custom: BTreeMap<String, Vec<[f32; 4]>> = BTreeMap::new();
                 for (cname, ctex) in &channels.custom {
@@ -4612,14 +4727,15 @@ impl MaterialLayerStack {
                         let i = row + x as usize;
                         if let Some(&(pa, bc, mt, rg, ht, em)) = undo_saved.get(&i) {
                             ppa.push(pa); pbc.push(bc); pmt.push(mt);
-                            prg.push(rg); pht.push(ht); pem.push(em);
+                            prg.push(rg); pht.push(ht);
+                            if has_em { pem.push(em); }
                         } else {
                             ppa.push(paint_alpha.data[i]);
                             pbc.push(channels.base_color.data[i]);
                             pmt.push(channels.metallic.data[i]);
                             prg.push(channels.roughness.data[i]);
                             pht.push(channels.height.data[i]);
-                            pem.push(channels.emissive.data[i]);
+                            if has_em { pem.push(channels.emissive.data[i]); }
                         }
                     }
                 }
@@ -4640,7 +4756,8 @@ impl MaterialLayerStack {
     pub fn undo(&mut self) -> bool {
         let Some(patch) = self.undo_stack.pop() else { return false; };
         if let Some((prev_layers, prev_next_id)) = patch.snapshot_layers {
-            let cur_layers = std::mem::replace(&mut self.layers, prev_layers);
+            let mut cur_layers = std::mem::replace(&mut self.layers, prev_layers);
+            strip_layers_derived_caches(&mut cur_layers);
             let cur_next_id = std::mem::replace(&mut self.next_id, prev_next_id);
             self.redo_stack.push(MaterialUndoPatch {
                 layer_id: patch.layer_id,
@@ -4667,7 +4784,9 @@ impl MaterialLayerStack {
         let Some(layer) = self.get_layer_mut(patch.layer_id) else { return false; };
         if patch.is_mask {
             layer.mask.enabled = true;
-            let bmp = layer.mask.bitmap.get_or_insert_with(|| Tex2D::new_gray(w_u32, h, 0.0));
+            let bmp = std::sync::Arc::make_mut(
+                layer.mask.bitmap.get_or_insert_with(|| std::sync::Arc::new(Tex2D::new_gray(w_u32, h, 0.0))),
+            );
             let cap = ((x1 - x0) * (y1 - y0)) as usize;
             let mut rmask = Vec::with_capacity(cap);
             let mut k = 0usize;
@@ -4700,10 +4819,18 @@ impl MaterialLayerStack {
             return true;
         }
         if let MaterialLayerKind::Paint { channels, paint_alpha } = &mut layer.kind {
+            let channels = std::sync::Arc::make_mut(channels);
+            let paint_alpha = std::sync::Arc::make_mut(paint_alpha);
             let cap = ((x1 - x0) * (y1 - y0)) as usize;
+            let restore_em = !patch.prev_em.is_empty();
+            if restore_em {
+                channels.emissive.ensure_allocated(PbrTextureSet::DEFAULT_EMISSIVE);
+            }
+            let track_em = restore_em || !channels.emissive.data.is_empty();
             let (mut rpa, mut rbc, mut rmt, mut rrg, mut rht, mut rem) = (
                 Vec::with_capacity(cap), Vec::with_capacity(cap), Vec::with_capacity(cap),
-                Vec::with_capacity(cap), Vec::with_capacity(cap), Vec::with_capacity(cap),
+                Vec::with_capacity(cap), Vec::with_capacity(cap),
+                if track_em { Vec::with_capacity(cap) } else { Vec::new() },
             );
             let mut r_custom: BTreeMap<String, Vec<[f32; 4]>> = BTreeMap::new();
             for (cname, prev_vals) in &patch.prev_custom {
@@ -4729,13 +4856,20 @@ impl MaterialLayerStack {
                     let i = row + x as usize;
                     rpa.push(paint_alpha.data[i]); rbc.push(channels.base_color.data[i]);
                     rmt.push(channels.metallic.data[i]); rrg.push(channels.roughness.data[i]);
-                    rht.push(channels.height.data[i]); rem.push(channels.emissive.data[i]);
+                    rht.push(channels.height.data[i]);
                     paint_alpha.data[i] = patch.prev_alpha[k];
                     channels.base_color.data[i] = patch.prev_bc[k];
                     channels.metallic.data[i] = patch.prev_mt[k];
                     channels.roughness.data[i] = patch.prev_rg[k];
                     channels.height.data[i] = patch.prev_ht[k];
-                    channels.emissive.data[i] = patch.prev_em[k];
+                    if track_em {
+                        rem.push(channels.emissive.data[i]);
+                        channels.emissive.data[i] = if restore_em {
+                            patch.prev_em[k]
+                        } else {
+                            PbrTextureSet::DEFAULT_EMISSIVE
+                        };
+                    }
                     k += 1;
                 }
             }
@@ -4755,7 +4889,8 @@ impl MaterialLayerStack {
     pub fn redo(&mut self) -> bool {
         let Some(patch) = self.redo_stack.pop() else { return false; };
         if let Some((next_layers, next_id)) = patch.snapshot_layers {
-            let cur_layers = std::mem::replace(&mut self.layers, next_layers);
+            let mut cur_layers = std::mem::replace(&mut self.layers, next_layers);
+            strip_layers_derived_caches(&mut cur_layers);
             let cur_next_id = std::mem::replace(&mut self.next_id, next_id);
             self.undo_stack.push(MaterialUndoPatch {
                 layer_id: patch.layer_id,
@@ -4782,7 +4917,9 @@ impl MaterialLayerStack {
         let Some(layer) = self.get_layer_mut(patch.layer_id) else { return false; };
         if patch.is_mask {
             layer.mask.enabled = true;
-            let bmp = layer.mask.bitmap.get_or_insert_with(|| Tex2D::new_gray(w_u32, h, 0.0));
+            let bmp = std::sync::Arc::make_mut(
+                layer.mask.bitmap.get_or_insert_with(|| std::sync::Arc::new(Tex2D::new_gray(w_u32, h, 0.0))),
+            );
             let cap = ((x1 - x0) * (y1 - y0)) as usize;
             let mut umask = Vec::with_capacity(cap);
             let mut k = 0usize;
@@ -4815,10 +4952,18 @@ impl MaterialLayerStack {
             return true;
         }
         if let MaterialLayerKind::Paint { channels, paint_alpha } = &mut layer.kind {
+            let channels = std::sync::Arc::make_mut(channels);
+            let paint_alpha = std::sync::Arc::make_mut(paint_alpha);
             let cap = ((x1 - x0) * (y1 - y0)) as usize;
+            let restore_em = !patch.prev_em.is_empty();
+            if restore_em {
+                channels.emissive.ensure_allocated(PbrTextureSet::DEFAULT_EMISSIVE);
+            }
+            let track_em = restore_em || !channels.emissive.data.is_empty();
             let (mut upa, mut ubc, mut umt, mut urg, mut uht, mut uem) = (
                 Vec::with_capacity(cap), Vec::with_capacity(cap), Vec::with_capacity(cap),
-                Vec::with_capacity(cap), Vec::with_capacity(cap), Vec::with_capacity(cap),
+                Vec::with_capacity(cap), Vec::with_capacity(cap),
+                if track_em { Vec::with_capacity(cap) } else { Vec::new() },
             );
             let mut u_custom: BTreeMap<String, Vec<[f32; 4]>> = BTreeMap::new();
             for (cname, next_vals) in &patch.prev_custom {
@@ -4844,13 +4989,20 @@ impl MaterialLayerStack {
                     let i = row + x as usize;
                     upa.push(paint_alpha.data[i]); ubc.push(channels.base_color.data[i]);
                     umt.push(channels.metallic.data[i]); urg.push(channels.roughness.data[i]);
-                    uht.push(channels.height.data[i]); uem.push(channels.emissive.data[i]);
+                    uht.push(channels.height.data[i]);
                     paint_alpha.data[i] = patch.prev_alpha[k];
                     channels.base_color.data[i] = patch.prev_bc[k];
                     channels.metallic.data[i] = patch.prev_mt[k];
                     channels.roughness.data[i] = patch.prev_rg[k];
                     channels.height.data[i] = patch.prev_ht[k];
-                    channels.emissive.data[i] = patch.prev_em[k];
+                    if track_em {
+                        uem.push(channels.emissive.data[i]);
+                        channels.emissive.data[i] = if restore_em {
+                            patch.prev_em[k]
+                        } else {
+                            PbrTextureSet::DEFAULT_EMISSIVE
+                        };
+                    }
                     k += 1;
                 }
             }
@@ -5013,7 +5165,9 @@ impl MaterialLayerStack {
                 let idx = py as usize * wu + px as usize;
                 if fill_mask {
                     layer.mask.enabled = true;
-                    let bmp = layer.mask.bitmap.get_or_insert_with(|| Tex2D::new_gray(w, h, 0.0));
+                    let bmp = std::sync::Arc::make_mut(
+                        layer.mask.bitmap.get_or_insert_with(|| std::sync::Arc::new(Tex2D::new_gray(w, h, 0.0))),
+                    );
                     let wd = idx >> 6;
                     let bit = 1u64 << (idx & 63);
                     if (mask_touched[wd] & bit) == 0 {
@@ -5024,6 +5178,11 @@ impl MaterialLayerStack {
                     bmp.data[idx] = [mv, mv, mv, 1.0];
                     layer.cache_dirty = true;
                 } else if let MaterialLayerKind::Paint { channels, paint_alpha } = &mut layer.kind {
+                    let channels = std::sync::Arc::make_mut(channels);
+                    let paint_alpha = std::sync::Arc::make_mut(paint_alpha);
+                    if brush.channels.contains(PbrChannelMask::EMISSIVE) {
+                        channels.emissive.ensure_allocated(PbrTextureSet::DEFAULT_EMISSIVE);
+                    }
                     if let Some(su) = &mut stroke_undo {
                         let wd = idx >> 6;
                         let bit = 1u64 << (idx & 63);
@@ -5037,7 +5196,7 @@ impl MaterialLayerStack {
                                     channels.metallic.data[idx],
                                     channels.roughness.data[idx],
                                     channels.height.data[idx],
-                                    channels.emissive.data[idx],
+                                    read_emissive_or_default(&channels.emissive, idx),
                                 ),
                             ));
                         }
@@ -5201,6 +5360,8 @@ impl MaterialLayerStack {
         let MaterialLayerKind::Paint { channels, paint_alpha } = &mut layer.kind else {
             return false;
         };
+        let channels = std::sync::Arc::make_mut(channels);
+        let paint_alpha = std::sync::Arc::make_mut(paint_alpha);
 
         #[inline]
         fn srgb_to_lin(c: f32) -> f32 {
@@ -5421,7 +5582,7 @@ impl MaterialLayerStack {
         let was_disabled = !layer.mask.enabled;
         let mut full_dirty = was_disabled;
         if let Some(baked) = baked_smart {
-            layer.mask.bitmap = Some(baked);
+            layer.mask.bitmap = Some(std::sync::Arc::new(baked));
             layer.mask.effects.clear();
             layer.mask.invert_final = false;
             full_dirty = true;
@@ -5433,7 +5594,9 @@ impl MaterialLayerStack {
             full_dirty = true;
         }
         let tv = if layer.mask.invert_final { 1.0 - tv_raw } else { tv_raw };
-        let bmp = layer.mask.bitmap.get_or_insert_with(|| Tex2D::new_gray(w, h, init_fill));
+        let bmp = std::sync::Arc::make_mut(
+            layer.mask.bitmap.get_or_insert_with(|| std::sync::Arc::new(Tex2D::new_gray(w, h, init_fill))),
+        );
 
         let mut centers: Vec<[f32; 3]> = Vec::with_capacity(16);
         let base_rel = [center[0] - sym_origin[0], center[1] - sym_origin[1], center[2] - sym_origin[2]];
@@ -5740,7 +5903,7 @@ impl MaterialLayerStack {
         if let Some(su) = &mut stroke_undo {
             su.is_mask = true;
             if (pre_mask_disabled || baked_smart.is_some()) && su.structural_snapshot.is_none() {
-                su.structural_snapshot = Some((self.layers.clone(), self.next_id));
+                su.structural_snapshot = Some((clone_layers_for_undo(&self.layers), self.next_id));
             }
         }
         let Some(layer) = find_layer_mut(&mut self.layers, layer_id) else {
@@ -5754,7 +5917,7 @@ impl MaterialLayerStack {
         let was_disabled = !layer.mask.enabled;
         let mut full_dirty = was_disabled;
         if let Some(baked) = baked_smart {
-            layer.mask.bitmap = Some(baked);
+            layer.mask.bitmap = Some(std::sync::Arc::new(baked));
             layer.mask.effects.clear();
             layer.mask.invert_final = false;
             full_dirty = true;
@@ -5764,7 +5927,7 @@ impl MaterialLayerStack {
         let init_fill = if was_disabled && tv_raw < 0.5 { 1.0 } else { 0.0 };
         if was_disabled {
             // Auto-created mask starts full white (1.0) when erasing/hiding, or empty black (0.0) when revealing.
-            layer.mask.bitmap = Some(Tex2D::new_gray(w, h, init_fill));
+            layer.mask.bitmap = Some(std::sync::Arc::new(Tex2D::new_gray(w, h, init_fill)));
             layer.mask.effects.clear();
             layer.mask.invert_final = false;
             full_dirty = true;
@@ -5773,7 +5936,9 @@ impl MaterialLayerStack {
         }
         let tv = if layer.mask.invert_final { 1.0 - tv_raw } else { tv_raw };
         let layer_ch_bits = pack_channels_for_pbr_mask(layer.channels, false) | PACK_CH_BASE;
-        let bmp = layer.mask.bitmap.get_or_insert_with(|| Tex2D::new_gray(w, h, init_fill));
+        let bmp = std::sync::Arc::make_mut(
+            layer.mask.bitmap.get_or_insert_with(|| std::sync::Arc::new(Tex2D::new_gray(w, h, init_fill))),
+        );
 
         let num_active = scratch.active_tiles.len();
         if num_active == 0 {
@@ -6333,7 +6498,7 @@ impl MaterialLayerStack {
             if let Some(fill_px) = uniform_base_fill {
                 let top = &mut self.layers[edit_idx];
                 top.cache_dirty = false;
-                let mask_ref = if top.mask.enabled { top.mask.bitmap.as_ref() } else { None };
+                let mask_ref = if top.mask.enabled { top.mask.bitmap.as_deref() } else { None };
                 let MaterialLayerKind::Paint { channels, paint_alpha } = &top.kind else { unreachable!() };
                 fused_uniform_fill_and_blend_normal_paint(
                     &mut self.composite,
@@ -6413,7 +6578,7 @@ impl MaterialLayerStack {
                 if top_fast {
                     let top = &mut self.layers[edit_idx];
                     top.cache_dirty = false;
-                    let mask_ref = if top.mask.enabled { top.mask.bitmap.as_ref() } else { None };
+                    let mask_ref = if top.mask.enabled { top.mask.bitmap.as_deref() } else { None };
                     let MaterialLayerKind::Paint { channels, paint_alpha } = &top.kind else { unreachable!() };
                     fused_sparse_below_and_blend_normal_paint(
                         &mut self.composite,
@@ -6960,7 +7125,7 @@ impl MaterialLayerStack {
         };
         let pre_mask_disabled = self.layers.iter().find(|l| l.id == layer_id).is_some_and(|l| !l.mask.enabled);
         let auto_mask_snap = if paint_mask && pre_mask_disabled && stroke_undo.as_ref().is_some_and(|u| u.structural_snapshot.is_none()) {
-            Some((self.layers.clone(), self.next_id))
+            Some((clone_layers_for_undo(&self.layers), self.next_id))
         } else {
             None
         };
@@ -6981,7 +7146,9 @@ impl MaterialLayerStack {
             }
             let init_v = if mask_value < 0.5 { 1.0 } else { 0.0 };
             layer.mask.enabled = true;
-            let bmp = layer.mask.bitmap.get_or_insert_with(|| Tex2D::new_gray(w, h, init_v));
+            let bmp = std::sync::Arc::make_mut(
+                layer.mask.bitmap.get_or_insert_with(|| std::sync::Arc::new(Tex2D::new_gray(w, h, init_v))),
+            );
             let target = mask_value.clamp(0.0, 1.0);
             for py in y0..y1 {
                 let dy = (py as f32 + 0.5 - cy) * inv_ry;
@@ -7012,6 +7179,11 @@ impl MaterialLayerStack {
             }
             layer.cache_dirty = true;
         } else if let MaterialLayerKind::Paint { channels, paint_alpha } = &mut layer.kind {
+            let channels = std::sync::Arc::make_mut(channels);
+            let paint_alpha = std::sync::Arc::make_mut(paint_alpha);
+            if !eraser && brush.channels.contains(PbrChannelMask::EMISSIVE) {
+                channels.emissive.ensure_allocated(PbrTextureSet::DEFAULT_EMISSIVE);
+            }
             for py in y0..y1 {
                 let dy = (py as f32 + 0.5 - cy) * inv_ry;
                 for px in x0..x1 {
@@ -7039,7 +7211,7 @@ impl MaterialLayerStack {
                                     channels.metallic.data[idx],
                                     channels.roughness.data[idx],
                                     channels.height.data[idx],
-                                    channels.emissive.data[idx],
+                                    read_emissive_or_default(&channels.emissive, idx),
                                 ),
                             ));
                         }
@@ -7132,7 +7304,6 @@ impl MaterialLayerStack {
         self.last_edited_layer_id = None;
         self.seam_pairs_by_tile.clear();
         self.composite = PbrTextureSet::new(nw, nh);
-        self.scratch_height_nrm = Tex2D::new(nw, nh, [0.5, 0.5, 1.0, 1.0]);
         for (cname, spec) in &self.custom_channels {
             self.composite.custom.insert(cname.clone(), Tex2D::new(nw, nh, spec.default_value));
         }
@@ -7155,16 +7326,16 @@ impl MaterialLayerStack {
         fn resize_layers(layers: &mut [MaterialLayer], custom: &BTreeMap<String, CustomChannelSpec>, nw: u32, nh: u32) {
             for l in layers.iter_mut() {
                 if let Some(ref bmp) = l.mask.bitmap {
-                    l.mask.bitmap = Some(resample_tex(bmp, nw, nh));
+                    l.mask.bitmap = Some(std::sync::Arc::new(resample_tex(bmp, nw, nh)));
                 }
                 match &mut l.kind {
                     MaterialLayerKind::Paint { channels, paint_alpha } => {
-                        let mut pbr = PbrTextureSet::new(nw, nh);
+                        let mut pbr = PbrTextureSet::new_for_paint(nw, nh);
                         for (cname, spec) in custom {
                             pbr.custom.insert(cname.clone(), Tex2D::new(nw, nh, spec.default_value));
                         }
-                        *channels = pbr;
-                        *paint_alpha = Tex2D::new_gray(nw, nh, 0.0);
+                        *channels = std::sync::Arc::new(pbr);
+                        *paint_alpha = std::sync::Arc::new(Tex2D::new_gray(nw, nh, 0.0));
                     }
                     MaterialLayerKind::Group { children, .. } => resize_layers(children, custom, nw, nh),
                     _ => {}
@@ -7559,10 +7730,10 @@ fn fused_uniform_fill_and_blend_normal_paint(
     let ch_bc = do_bc && ch.contains(PbrChannelMask::BASE_COLOR);
     let ch_mt = do_aorm && ch.contains(PbrChannelMask::METALLIC);
     let ch_rg = do_aorm && ch.contains(PbrChannelMask::ROUGHNESS);
-    let ch_ao = do_aorm && ch.contains(PbrChannelMask::AO);
+    let ch_ao = do_aorm && ch.contains(PbrChannelMask::AO) && !layer_ch.ao.data.is_empty();
     let ch_ht = do_nrm && ch.contains(PbrChannelMask::HEIGHT);
-    let ch_nr = do_nrm && ch.contains(PbrChannelMask::NORMAL);
-    let ch_em = do_em && ch.contains(PbrChannelMask::EMISSIVE);
+    let ch_nr = do_nrm && ch.contains(PbrChannelMask::NORMAL) && !layer_ch.normal.data.is_empty();
+    let ch_em = do_em && ch.contains(PbrChannelMask::EMISSIVE) && !layer_ch.emissive.data.is_empty();
 
     let bc_p = dst.base_color.data.as_mut_ptr() as usize;
     let mt_p = dst.metallic.data.as_mut_ptr() as usize;
@@ -7740,10 +7911,10 @@ fn fused_sparse_below_and_blend_normal_paint(
     let ch_bc = do_bc && ch.contains(PbrChannelMask::BASE_COLOR);
     let ch_mt = do_aorm && ch.contains(PbrChannelMask::METALLIC);
     let ch_rg = do_aorm && ch.contains(PbrChannelMask::ROUGHNESS);
-    let ch_ao = do_aorm && ch.contains(PbrChannelMask::AO);
+    let ch_ao = do_aorm && ch.contains(PbrChannelMask::AO) && !layer_ch.ao.data.is_empty();
     let ch_ht = do_nrm && ch.contains(PbrChannelMask::HEIGHT);
-    let ch_nr = do_nrm && ch.contains(PbrChannelMask::NORMAL);
-    let ch_em = do_em && ch.contains(PbrChannelMask::EMISSIVE);
+    let ch_nr = do_nrm && ch.contains(PbrChannelMask::NORMAL) && !layer_ch.normal.data.is_empty();
+    let ch_em = do_em && ch.contains(PbrChannelMask::EMISSIVE) && !layer_ch.emissive.data.is_empty();
 
     let bc_p = dst.base_color.data.as_mut_ptr() as usize;
     let mt_p = dst.metallic.data.as_mut_ptr() as usize;
@@ -7954,7 +8125,7 @@ fn composite_layer_into(
     let uv_rot = layer.uv_rotation_rad;
     let edge_blend = layer.tile_edge_blend;
     let mask_ref: Option<&Tex2D> = if direct_bitmap {
-        layer.mask.bitmap.as_ref()
+        layer.mask.bitmap.as_deref()
     } else if layer.mask.enabled {
         layer.cached_mask.as_ref()
     } else {
@@ -8238,7 +8409,7 @@ fn composite_layer_into(
                 anchors.insert(
                     anc.clone(),
                     AnchorSnapshot {
-                        mask: paint_alpha.clone(),
+                        mask: (**paint_alpha).clone(),
                         base_color: channels.base_color.clone(),
                         height: channels.height.clone(),
                         roughness: channels.roughness.clone(),
@@ -8358,9 +8529,9 @@ fn blend_pbr_into(
     let do_mt = (ch_gate & PACK_CH_AORM) != 0 && ch.contains(PbrChannelMask::METALLIC);
     let do_rg = (ch_gate & PACK_CH_AORM) != 0 && ch.contains(PbrChannelMask::ROUGHNESS);
     let do_ht = (ch_gate & PACK_CH_NORMAL) != 0 && ch.contains(PbrChannelMask::HEIGHT);
-    let do_nr = (ch_gate & PACK_CH_NORMAL) != 0 && ch.contains(PbrChannelMask::NORMAL);
-    let do_ao = (ch_gate & PACK_CH_AORM) != 0 && ch.contains(PbrChannelMask::AO);
-    let do_em = (ch_gate & PACK_CH_EMISSIVE) != 0 && ch.contains(PbrChannelMask::EMISSIVE);
+    let do_nr = (ch_gate & PACK_CH_NORMAL) != 0 && ch.contains(PbrChannelMask::NORMAL) && !src.normal.data.is_empty();
+    let do_ao = (ch_gate & PACK_CH_AORM) != 0 && ch.contains(PbrChannelMask::AO) && !src.ao.data.is_empty();
+    let do_em = (ch_gate & PACK_CH_EMISSIVE) != 0 && ch.contains(PbrChannelMask::EMISSIVE) && !src.emissive.data.is_empty();
 
     let run_blend = |r0: usize, r1: usize| unsafe {
         let dbc = bc_p as *mut [f32; 4];
@@ -9362,5 +9533,115 @@ mod symmetry_and_artifact_tests {
         let c1 = stack.composite.base_color.data[96 * 128 + 96];
         assert!(c0[0] > 0.95 && c0[2] < 0.01, "Tri 0 must stay pure red without vertex-averaging bleed: {c0:?}");
         assert!(c1[2] > 0.95 && c1[0] < 0.01, "Tri 1 must stay pure blue without vertex-averaging bleed: {c1:?}");
+    }
+
+    #[test]
+    fn paint_stack_lazy_channels_and_cow_structural_undo_stay_bounded() {
+        let mut stack = MaterialLayerStack::new(128, 128);
+        stack.add_fill_layer("Base", [0.2, 0.2, 0.2, 1.0], 0.0, 0.5, 0.5);
+        let pid = stack.add_paint_layer("Paint");
+        stack.evaluate_full();
+
+        // 1. Untouched normal/ao/emissive stay 0 bytes (lazy) on creation and non-emissive 2D paint.
+        let non_em_brush = MultiChannelBrush {
+            channels: PbrChannelMask::BASE_COLOR.union(PbrChannelMask::ROUGHNESS),
+            base_color: [0.9, 0.1, 0.2, 1.0],
+            roughness: 0.25,
+            strength: 1.0,
+            ..Default::default()
+        };
+        assert!(stack.begin_paint_stroke(pid));
+        assert!(stack.paint_2d_udim_dab(pid, 0.5, 0.5, non_em_brush, 0.1, false, false, 1.0) > 0);
+        assert!(stack.end_paint_stroke());
+        stack.evaluate_dirty();
+
+        let (orig_ch_ptr, orig_pa_ptr) = {
+            let layer = stack.get_layer_mut(pid).unwrap();
+            layer.mask = MaskStack::white(128, 128);
+            let MaterialLayerKind::Paint { channels, paint_alpha } = &layer.kind else {
+                panic!("expected Paint layer");
+            };
+            assert_eq!(channels.normal.data.capacity(), 0, "untouched normal must stay unallocated");
+            assert_eq!(channels.ao.data.capacity(), 0, "untouched ao must stay unallocated");
+            assert_eq!(channels.emissive.data.capacity(), 0, "untouched emissive must stay unallocated");
+            (std::sync::Arc::clone(channels), std::sync::Arc::clone(paint_alpha))
+        };
+        let orig_mask_ptr = std::sync::Arc::clone(
+            stack.get_layer_mut(pid).unwrap().mask.bitmap.as_ref().unwrap(),
+        );
+        // Last undo patch must also omit prev_em when emissive was never allocated.
+        assert!(stack.undo_stack.last().unwrap().prev_em.is_empty());
+
+        // 2. Archive round-trip preserves lazy empty channels at 0 bytes.
+        let archived = stack.to_archive();
+        let restored = MaterialLayerStack::from_archive(&archived).unwrap();
+        assert_eq!(restored.to_archive(), archived);
+        if let MaterialLayerKind::Paint { channels, .. } = &restored.layers[1].kind {
+            assert_eq!(channels.normal.data.capacity(), 0);
+            assert_eq!(channels.ao.data.capacity(), 0);
+            assert_eq!(channels.emissive.data.capacity(), 0);
+        } else {
+            panic!("expected Paint layer after restore");
+        }
+
+        // 3. Ten structural undo snapshots share Arcs in O(1) with 0 duplicated pixel buffers and stripped caches.
+        for _ in 0..10 {
+            stack.push_structural_undo_snapshot();
+        }
+        for patch in stack.undo_stack.iter().rev().take(10) {
+            let (snap_layers, _) = patch.snapshot_layers.as_ref().expect("structural snapshot");
+            for layer in snap_layers {
+                assert!(layer.cached_mask.is_none());
+                assert!(layer.cached_pbr.is_none());
+            }
+            let paint_snap = &snap_layers[1];
+            assert!(std::sync::Arc::ptr_eq(
+                paint_snap.mask.bitmap.as_ref().unwrap(),
+                &orig_mask_ptr,
+            ));
+            let MaterialLayerKind::Paint { channels, paint_alpha } = &paint_snap.kind else {
+                panic!("expected Paint layer in snapshot");
+            };
+            assert!(std::sync::Arc::ptr_eq(channels, &orig_ch_ptr));
+            assert!(std::sync::Arc::ptr_eq(paint_alpha, &orig_pa_ptr));
+        }
+
+        // 4. Painting with EMISSIVE lazily allocates emissive only, detaches CoW cleanly, and undoes/redoes/archives.
+        let em_brush = MultiChannelBrush {
+            channels: PbrChannelMask::EMISSIVE,
+            emissive: [0.0, 2.5, 0.5],
+            strength: 1.0,
+            ..Default::default()
+        };
+        assert!(stack.begin_paint_stroke(pid));
+        assert!(stack.paint_2d_udim_dab(pid, 0.5, 0.5, em_brush, 0.08, false, false, 1.0) > 0);
+        assert!(stack.end_paint_stroke());
+        stack.evaluate_dirty();
+
+        let center_idx = 64 * 128 + 64;
+        assert!(stack.composite.emissive.data[center_idx][1] > 1.5, "emissive stroke must render");
+        if let MaterialLayerKind::Paint { channels, .. } = &stack.layers[1].kind {
+            assert_eq!(channels.normal.data.capacity(), 0, "normal stays lazy even after emissive paint");
+            assert_eq!(channels.ao.data.capacity(), 0, "ao stays lazy even after emissive paint");
+            assert_eq!(channels.emissive.data.len(), 128 * 128, "emissive materialized on demand");
+            assert!(!std::sync::Arc::ptr_eq(channels, &orig_ch_ptr), "CoW detached live layer from undo snapshot");
+        }
+        assert_eq!(orig_ch_ptr.emissive.data.capacity(), 0, "undo snapshot stayed immutable");
+
+        // Archive round-trip preserves painted emissive while keeping normal/ao lazy.
+        let em_bytes = stack.to_archive();
+        let em_restored = MaterialLayerStack::from_archive(&em_bytes).unwrap();
+        if let MaterialLayerKind::Paint { channels, .. } = &em_restored.layers[1].kind {
+            assert_eq!(channels.normal.data.capacity(), 0);
+            assert_eq!(channels.ao.data.capacity(), 0);
+            assert!(channels.emissive.data[center_idx][1] > 1.5);
+        }
+
+        assert!(stack.undo());
+        stack.evaluate_dirty();
+        assert!(stack.composite.emissive.data[center_idx][1] < 1e-4, "emissive undo must restore default");
+        assert!(stack.redo());
+        stack.evaluate_dirty();
+        assert!(stack.composite.emissive.data[center_idx][1] > 1.5, "emissive redo must restore glow");
     }
 }
