@@ -730,6 +730,38 @@ pub unsafe extern "C" fn dm_sculpt_mask_smooth(scene: *mut DmScene, mesh_id: u64
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_sculpt_mask_grow_shrink(
+    scene: *mut DmScene,
+    mesh_id: u64,
+    grow: u32,
+    iterations: u32,
+) -> i32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    if grow != 0 {
+        mesh.mask_grow(iterations.max(1));
+    } else {
+        mesh.mask_shrink(iterations.max(1));
+    }
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_sculpt_set_mask_enabled(scene: *mut DmScene, mesh_id: u64, enabled: u32) -> i32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.set_mask_enabled(enabled != 0);
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_sculpt_get_mask_enabled(scene: *const DmScene, mesh_id: u64) -> i32 {
+    if scene.is_null() { return 1; }
+    let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return 1; };
+    if mesh.is_mask_enabled() { 1 } else { 0 }
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_sculpt_mesh_filter(
     scene: *mut DmScene,
     mesh_id: u64,

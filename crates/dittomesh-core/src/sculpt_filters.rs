@@ -207,7 +207,7 @@ pub fn apply_mesh_filter(
         });
     }
 
-    let mask_slice = attrs.sculpt_mask().filter(|m| m.len() == vc);
+    let mask_slice = attrs.active_sculpt_mask().filter(|m| m.len() == vc);
     let mask_p = mask_slice.map_or(0usize, |m| m.as_ptr() as usize);
 
     match kind {
@@ -388,7 +388,7 @@ pub fn cloth_sim_step(
     }
 
     // Collect active vertices and their incident edges + rest lengths.
-    let mask_slice = attrs.sculpt_mask().filter(|m| m.len() == vc);
+    let mask_slice = attrs.active_sculpt_mask().filter(|m| m.len() == vc);
     let r2 = if radius > 0.0 { radius * radius } else { f32::INFINITY };
     let mut inv_mass = vec![0.0f32; vc];
     let mut active_verts = Vec::new();

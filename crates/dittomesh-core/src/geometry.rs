@@ -748,7 +748,7 @@ impl GeometryStore {
                     );
                 }
             }
-            if let Some(mask) = attrs.sculpt_mask().filter(|m| m.len() == n) {
+            if let Some(mask) = attrs.active_sculpt_mask().filter(|m| m.len() == n) {
                 for i in start..(start + count) {
                     let m = mask[i].clamp(0.0, 1.0);
                     if m > 0.001 {
