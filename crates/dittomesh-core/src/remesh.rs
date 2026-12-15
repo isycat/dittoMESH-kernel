@@ -862,6 +862,11 @@ fn dyntopo_refine_in_sphere_ex(
                     cu
                 })
         });
+    // Preserve & interpolate Sculpt Mask across every Dyntopo split, flip, and collapse so masked clay stays locked.
+    let mut vert_mask: Option<Vec<f32>> = attrs
+        .sculpt_mask()
+        .filter(|m| m.len() == geom.vertex_count())
+        .map(|m| m.to_vec());
 
     // 1. Subdivide long edges on ANY triangle intersecting the brush sphere (up to 2 passes for coarse primitives).
     //    All 8 split bitmasks preserve exact CCW orientation and emit zero T-junctions.
@@ -888,6 +893,11 @@ fn dyntopo_refine_in_sphere_ex(
                         continue;
                     }
                     for (u, v) in [(a, b), (b, c), (c, a)] {
+                        if let Some(ref vm) = vert_mask {
+                            if vm[u as usize] >= 0.99 && vm[v as usize] >= 0.99 {
+                                continue;
+                            }
+                        }
                         if dist_sq(geom, u, v) > max_edge_sq {
                             split_edges.entry(edge_key(u, v)).or_insert_with(|| {
                                 let mid = [
@@ -895,7 +905,12 @@ fn dyntopo_refine_in_sphere_ex(
                                     0.5 * (geom.py[u as usize] + geom.py[v as usize]),
                                     0.5 * (geom.pz[u as usize] + geom.pz[v as usize]),
                                 ];
-                                geom.push_vertex(mid)
+                                let vid = geom.push_vertex(mid);
+                                if let Some(ref mut vm) = vert_mask {
+                                    let mm = 0.5 * (vm[u as usize] + vm[v as usize]);
+                                    vm.push(mm);
+                                }
+                                vid
                             });
                         }
                     }
@@ -911,6 +926,11 @@ fn dyntopo_refine_in_sphere_ex(
                     continue;
                 }
                 for (u, v) in [(a, b), (b, c), (c, a)] {
+                    if let Some(ref vm) = vert_mask {
+                        if vm[u as usize] >= 0.99 && vm[v as usize] >= 0.99 {
+                            continue;
+                        }
+                    }
                     if dist_sq(geom, u, v) > max_edge_sq {
                         split_edges.entry(edge_key(u, v)).or_insert_with(|| {
                             let mid = [
@@ -918,7 +938,12 @@ fn dyntopo_refine_in_sphere_ex(
                                 0.5 * (geom.py[u as usize] + geom.py[v as usize]),
                                 0.5 * (geom.pz[u as usize] + geom.pz[v as usize]),
                             ];
-                            geom.push_vertex(mid)
+                            let vid = geom.push_vertex(mid);
+                            if let Some(ref mut vm) = vert_mask {
+                                let mm = 0.5 * (vm[u as usize] + vm[v as usize]);
+                                vm.push(mm);
+                            }
+                            vid
                         });
                     }
                 }
@@ -1049,6 +1074,15 @@ fn dyntopo_refine_in_sphere_ex(
             let (a, b) = if fwd0 { (u, v) } else { (v, u) };
             if !(tri_hits_sphere(geom, a, b, c) || tri_hits_sphere(geom, b, a, d)) {
                 continue;
+            }
+            if let Some(ref vm) = vert_mask {
+                let (ma, mb, mc, md) = (vm[a as usize], vm[b as usize], vm[c as usize], vm[d as usize]);
+                if (ma >= 0.99 && mb >= 0.99)
+                    || (ma - mb).abs() > 0.25
+                    || (mc - md).abs() > 0.25
+                {
+                    continue;
+                }
             }
             let cd_key = edge_key(c, d);
             if edge_tris.contains_key(&cd_key) || new_edges.contains(&cd_key) {
@@ -1200,6 +1234,11 @@ fn dyntopo_refine_in_sphere_ex(
                 for e in 0..3 {
                     let raw_a = tri[e];
                     let raw_b = tri[(e + 1) % 3];
+                    if let Some(ref vm) = vert_mask {
+                        if vm[raw_a as usize] > 0.01 || vm[raw_b as usize] > 0.01 {
+                            continue;
+                        }
+                    }
                     let d2 = dist_sq(geom, raw_a, raw_b);
                     if locked[raw_a as usize]
                         || locked[raw_b as usize]
@@ -1359,6 +1398,9 @@ fn dyntopo_refine_in_sphere_ex(
                 *vi = remap[*vi as usize];
             }
             attrs.permute_vertices(&new_to_old);
+            if let Some(ref mut vm) = vert_mask {
+                *vm = new_to_old.iter().map(|&oi| vm.get(oi as usize).copied().unwrap_or(0.0)).collect();
+            }
             compacted_new_to_old = Some(new_to_old);
         }
         geom.tri_indices = filtered;
@@ -1414,6 +1456,14 @@ fn dyntopo_refine_in_sphere_ex(
         *topo = None; // Sculpting dense mode; lazily rebuilt preserving untouched quads if entering Edit Mode.
         let face_slots = geom.tri_to_face.iter().copied().max().map(|m| m as usize + 1).unwrap_or(final_tc);
         attrs.resize_domains(geom.vertex_count(), 0, face_slots, geom.tri_indices.len());
+        if let Some(vm) = vert_mask {
+            if vm.len() == geom.vertex_count() {
+                attrs.columns.insert(
+                    (crate::attr::AttrDomain::Vertex, crate::attr::semantic::SCULPT_MASK.to_string()),
+                    crate::attr::AttrColumn::F32(vm),
+                );
+            }
+        }
         if let Some(cuv) = corner_uvs {
             if cuv.len() == geom.tri_indices.len() {
                 let mut vuv = vec![[0.0f32; 2]; geom.vertex_count()];

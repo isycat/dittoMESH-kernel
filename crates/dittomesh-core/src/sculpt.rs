@@ -1524,4 +1524,128 @@ mod sculpt_symmetry_tests {
             "Localized sculpt normals must match full recompute bit-identically across PBVH leaf boundaries! max_err={max_err}"
         );
     }
+
+    #[test]
+    fn sculpt_mask_blocks_all_brushes_and_survives_dyntopo_refinement() {
+        let mut mesh = crate::primitives::make_icosphere(1.0, 3);
+        mesh.set_mode(crate::MeshMode::Sculpt);
+        mesh.ensure_pbvh(true);
+        let vc0 = mesh.geom.vertex_count();
+        {
+            let mask = mesh.attrs.ensure_sculpt_mask(vc0);
+            for v in 0..vc0 {
+                mask[v] = if mesh.geom.px[v] >= 0.0 { 1.0 } else { 0.0 };
+            }
+        }
+
+        // 1. Dyntopo refinement inside the fully masked hemisphere must not split/move masked clay or zero mask!
+        let ops_masked = mesh.dyntopo_refine_in_sphere([1.0, 0.0, 0.0], 0.45, 0.05);
+        assert_eq!(ops_masked, 0, "Dyntopo must not split/collapse fully masked geometry");
+
+        // 2. Dyntopo across the mask boundary must interpolate mask > 0 on split boundary edges (never 0!).
+        let _ops_boundary = mesh.dyntopo_refine_in_sphere([0.0, 0.0, 1.0], 0.55, 0.06);
+        mesh.ensure_pbvh(true);
+        let vc = mesh.geom.vertex_count();
+        let mask_after = mesh.attrs.sculpt_mask().expect("sculpt_mask must survive dyntopo").to_vec();
+        assert_eq!(mask_after.len(), vc, "sculpt_mask length must stay in sync with vertex count");
+        let deeply_masked: Vec<usize> = (0..vc).filter(|&v| mask_after[v] >= 0.99).collect();
+        assert!(deeply_masked.len() > 20, "expected masked vertices to survive dyntopo");
+        let any_boundary_interp = (0..vc).any(|v| mask_after[v] > 0.1 && mask_after[v] < 0.9);
+        assert!(any_boundary_interp, "boundary dyntopo splits must interpolate mask instead of zeroing");
+
+        let saved_px = mesh.geom.px.clone();
+        let saved_py = mesh.geom.py.clone();
+        let saved_pz = mesh.geom.pz.clone();
+
+        // 3. Sculpt across the boundary with Draw, Clay, Inflate, Smooth, Grab, Elastic, Crease, Flatten, Twist, TopologyRake.
+        let brushes = [
+            BrushKind::Draw,
+            BrushKind::Clay,
+            BrushKind::Inflate,
+            BrushKind::Smooth,
+            BrushKind::Grab,
+            BrushKind::Elastic,
+            BrushKind::Crease,
+            BrushKind::Flatten,
+            BrushKind::Twist,
+            BrushKind::SlideRelax,
+        ];
+        for kind in brushes {
+            let params = BrushParams {
+                kind,
+                radius: 0.8,
+                strength: 0.9,
+                secondary: 0.4,
+                ..Default::default()
+            };
+            mesh.begin_sculpt_stroke(kind, [0.0, 0.0, 1.0]);
+            mesh.sculpt_dab([0.15, 0.1, 1.05], [0.0, 0.0, 1.0], params);
+            mesh.end_sculpt_stroke();
+        }
+        mesh.sculpt_topology_rake([0.0, 0.0, 1.0], [1.0, 0.0, 0.0], 0.8, 0.8);
+
+        let max_masked_disp = deeply_masked
+            .iter()
+            .map(|&v| {
+                let dx = mesh.geom.px[v] - saved_px[v];
+                let dy = mesh.geom.py[v] - saved_py[v];
+                let dz = mesh.geom.pz[v] - saved_pz[v];
+                (dx * dx + dy * dy + dz * dz).sqrt()
+            })
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_masked_disp < 1e-6,
+            "Fully masked vertices must have ZERO displacement across all brushes & rake! max_disp={max_masked_disp}"
+        );
+
+        let max_unmasked_disp = (0..vc)
+            .filter(|&v| mask_after[v] < 0.01)
+            .map(|v| {
+                let dx = mesh.geom.px[v] - saved_px[v];
+                let dy = mesh.geom.py[v] - saved_py[v];
+                let dz = mesh.geom.pz[v] - saved_pz[v];
+                (dx * dx + dy * dy + dz * dz).sqrt()
+            })
+            .fold(0.0f32, f32::max);
+        assert!(max_unmasked_disp > 0.05, "Unmasked side must still sculpt freely, got {max_unmasked_disp}");
+    }
+
+    #[test]
+    fn sculpt_mask_vertex_colors_are_monotonic_without_white_halo() {
+        let mut mesh = crate::primitives::make_grid(2.0, 2.0, 4, 1);
+        let vc = mesh.geom.vertex_count();
+        {
+            let mask = mesh.attrs.ensure_sculpt_mask(vc);
+            let samples = [0.0f32, 0.01, 0.25, 0.5, 0.75, 1.0];
+            for (i, v) in mask.iter_mut().enumerate() {
+                *v = samples[i % samples.len()];
+            }
+        }
+        mesh.dirty.mark_attribute_dirty(DirtyFlags::MASK, None);
+        mesh.sync_moonshine_render_buffer();
+        let verts = mesh.moonshine_vertices();
+
+        // Simulate vs_main's default white -> clay remap BEFORE rasterizer interpolation.
+        let vs_rgb = |c: u32| -> [f32; 3] {
+            let r = (c & 0xFF) as f32 / 255.0;
+            let g = ((c >> 8) & 0xFF) as f32 / 255.0;
+            let b = ((c >> 16) & 0xFF) as f32 / 255.0;
+            if r > 0.98 && g > 0.98 && b > 0.98 {
+                [0.71, 0.72, 0.74]
+            } else {
+                [r, g, b]
+            }
+        };
+        let lum = |rgb: [f32; 3]| 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+
+        let lums: Vec<f32> = (0..6).map(|i| lum(vs_rgb(verts[i].unorm8_color))).collect();
+        for w in lums.windows(2) {
+            assert!(
+                w[1] <= w[0] + 1e-4,
+                "Sculpt mask luminance must decrease monotonically with zero white overshoot: {lums:?}"
+            );
+        }
+        assert!(lums[0] <= 0.74 && lums[1] <= 0.74, "Near-zero mask must never jump bright white: {lums:?}");
+        assert!(lums[5] < 0.35 && lums[5] > 0.18, "Full mask should be legible dark charcoal-slate: {lums:?}");
+    }
 }
