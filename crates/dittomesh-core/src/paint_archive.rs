@@ -226,16 +226,47 @@ macro_rules! record {
     }
 }
 
-record!(PbrTextureSet {
-    base_color,
-    metallic,
-    roughness,
-    height,
-    normal,
-    ao,
-    emissive,
-    custom
-});
+impl Codec for PbrTextureSet {
+    fn put(&self, out: &mut Vec<u8>) {
+        self.base_color.put(out);
+        self.metallic.put(out);
+        self.roughness.put(out);
+        self.height.put(out);
+        put_tex_or_default(&self.normal, PbrTextureSet::DEFAULT_NORMAL, out);
+        put_tex_or_default(&self.ao, PbrTextureSet::DEFAULT_AO, out);
+        put_tex_or_default(&self.emissive, PbrTextureSet::DEFAULT_EMISSIVE, out);
+        self.custom.put(out);
+    }
+    fn get(r: &mut Reader<'_>) -> Result<Self> {
+        r.nested(|r| {
+            Ok(Self {
+                base_color: Codec::get(r)?,
+                metallic: Codec::get(r)?,
+                roughness: Codec::get(r)?,
+                height: Codec::get(r)?,
+                normal: Codec::get(r)?,
+                ao: Codec::get(r)?,
+                emissive: Codec::get(r)?,
+                custom: Codec::get(r)?,
+            })
+        })
+    }
+}
+
+fn get_paint_pbr(r: &mut Reader<'_>) -> Result<PbrTextureSet> {
+    r.nested(|r| {
+        Ok(PbrTextureSet {
+            base_color: Codec::get(r)?,
+            metallic: Codec::get(r)?,
+            roughness: Codec::get(r)?,
+            height: Codec::get(r)?,
+            normal: get_tex_or_lazy(r, PbrTextureSet::DEFAULT_NORMAL)?,
+            ao: get_tex_or_lazy(r, PbrTextureSet::DEFAULT_AO)?,
+            emissive: get_tex_or_lazy(r, PbrTextureSet::DEFAULT_EMISSIVE)?,
+            custom: Codec::get(r)?,
+        })
+    })
+}
 record!(CustomChannelSpec {
     name,
     default_value,
@@ -339,13 +370,88 @@ tagged!(LayerFilter {
     6 => GradientMap { stops },
     7 => Invert,
 });
-tagged!(MaterialLayerKind {
-    0 => Fill { base_color, metallic, roughness, height, emissive, projection, tiling, custom, maps },
-    1 => Paint { channels, paint_alpha },
-    2 => ProceduralGraph { graph },
-    3 => Adjustment { filter },
-    4 => Group { children, pass_through },
-});
+impl Codec for MaterialLayerKind {
+    fn put(&self, out: &mut Vec<u8>) {
+        match self {
+            Self::Fill {
+                base_color,
+                metallic,
+                roughness,
+                height,
+                emissive,
+                projection,
+                tiling,
+                custom,
+                maps,
+            } => {
+                out.push(0);
+                base_color.put(out);
+                metallic.put(out);
+                roughness.put(out);
+                height.put(out);
+                emissive.put(out);
+                projection.put(out);
+                tiling.put(out);
+                custom.put(out);
+                maps.put(out);
+            }
+            Self::Paint {
+                channels,
+                paint_alpha,
+            } => {
+                out.push(1);
+                channels.put(out);
+                paint_alpha.put(out);
+            }
+            Self::ProceduralGraph { graph } => {
+                out.push(2);
+                graph.put(out);
+            }
+            Self::Adjustment { filter } => {
+                out.push(3);
+                filter.put(out);
+            }
+            Self::Group {
+                children,
+                pass_through,
+            } => {
+                out.push(4);
+                children.put(out);
+                pass_through.put(out);
+            }
+        }
+    }
+    fn get(r: &mut Reader<'_>) -> Result<Self> {
+        match u8::get(r)? {
+            0 => Ok(Self::Fill {
+                base_color: Codec::get(r)?,
+                metallic: Codec::get(r)?,
+                roughness: Codec::get(r)?,
+                height: Codec::get(r)?,
+                emissive: Codec::get(r)?,
+                projection: Codec::get(r)?,
+                tiling: Codec::get(r)?,
+                custom: Codec::get(r)?,
+                maps: Codec::get(r)?,
+            }),
+            1 => Ok(Self::Paint {
+                channels: std::sync::Arc::new(get_paint_pbr(r)?),
+                paint_alpha: Codec::get(r)?,
+            }),
+            2 => Ok(Self::ProceduralGraph {
+                graph: Codec::get(r)?,
+            }),
+            3 => Ok(Self::Adjustment {
+                filter: Codec::get(r)?,
+            }),
+            4 => Ok(Self::Group {
+                children: Codec::get(r)?,
+                pass_through: Codec::get(r)?,
+            }),
+            _ => Err(INVALID),
+        }
+    }
+}
 tagged!(GraphNodeOp {
     0 => UniformColor { color },
     1 => PerlinNoise { scale, seed },
@@ -543,6 +649,49 @@ fn pixels(width: u32, height: u32) -> Result<usize> {
         return Err(INVALID);
     }
     Ok(n)
+}
+
+fn put_tex_or_default(tex: &Tex2D, default_fill: [f32; 4], out: &mut Vec<u8>) {
+    if tex.data.is_empty() {
+        tex.width.put(out);
+        tex.height.put(out);
+        let len = (tex.width as usize) * (tex.height as usize);
+        len.put(out);
+        default_fill.put(out);
+    } else {
+        tex.put(out);
+    }
+}
+
+fn get_tex_or_lazy(r: &mut Reader<'_>, default_fill: [f32; 4]) -> Result<Tex2D> {
+    let width = u32::get(r)?;
+    let height = u32::get(r)?;
+    let len = pixels(width, height)?;
+    let n = usize::get(r)?;
+    if n == 0 || n > len {
+        return Err(INVALID);
+    }
+    let color: [f32; 4] = Codec::get(r)?;
+    if n == len && color.map(f32::to_bits) == default_fill.map(f32::to_bits) {
+        return Ok(Tex2D::empty(width, height));
+    }
+    r.charge(len * 16)?;
+    let mut data = Vec::new();
+    data.try_reserve_exact(len).map_err(|_| LARGE)?;
+    data.resize(n, color);
+    while data.len() < len {
+        let run = usize::get(r)?;
+        if run == 0 || run > len - data.len() {
+            return Err(INVALID);
+        }
+        let px = Codec::get(r)?;
+        data.resize(data.len() + run, px);
+    }
+    Ok(Tex2D {
+        width,
+        height,
+        data,
+    })
 }
 
 impl Codec for Tex2D {
@@ -867,8 +1016,8 @@ mod tests {
             paint_alpha,
         } = &mut stack.layers[1].kind
         {
-            channels.base_color.data[3] = [0.8, -0.0, 7.5, 1.];
-            paint_alpha.data[3] = [1.; 4];
+            std::sync::Arc::make_mut(channels).base_color.data[3] = [0.8, -0.0, 7.5, 1.];
+            std::sync::Arc::make_mut(paint_alpha).data[3] = [1.; 4];
         }
         let bytes = stack.to_archive();
         let mut copy = MaterialLayerStack::from_archive(&bytes).unwrap();
