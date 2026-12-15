@@ -262,6 +262,7 @@ pub struct GpuTextureEntry {
     pub width: u32,
     pub height: u32,
     pub revision: u64,
+    pub alloc_gen: u64,
 }
 
 pub struct DefaultTextures {
@@ -341,6 +342,7 @@ fn create_1x1_bgra(device: &wgpu::Device, queue: &wgpu::Queue, label: &str, bgra
         width: 1,
         height: 1,
         revision: 0,
+        alloc_gen: 0,
     }
 }
 
