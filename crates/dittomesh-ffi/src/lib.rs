@@ -4960,14 +4960,28 @@ pub unsafe extern "C" fn dm_geo_graph_eval_bytecode(
     let in1_sl = unsafe { std::slice::from_raw_parts(in1s, count) };
     let params_sl = unsafe { std::slice::from_raw_parts(params, count * GEO_BYTECODE_PARAM_STRIDE) };
 
+    let sc_ref = unsafe { &(*scene).inner };
     let mut graph = dittomesh_core::GeoNodeGraph::new();
     for i in 0..count {
         let p = &params_sl[i * GEO_BYTECODE_PARAM_STRIDE..(i + 1) * GEO_BYTECODE_PARAM_STRIDE];
-        let op = match build_geo_node_op(kinds_sl[i], in0_sl[i], in1_sl[i], p) {
-            Some(op) => op,
-            None => {
-                set_last_error(&format!("Unknown geo node kind {}", kinds_sl[i]));
-                return DM_INVALID_MESH_ID;
+        let op = if kinds_sl[i] == 29 {
+            let src_id = ((p[0].max(0.0) as u64) & 0xFFFF)
+                | (((p[1].max(0.0) as u64) & 0xFFFF) << 16)
+                | (((p[2].max(0.0) as u64) & 0xFFFF) << 32);
+            match sc_ref.get(src_id) {
+                Some(src_mesh) => dittomesh_core::GeoNodeOp::ExternalMesh(src_mesh.clone()),
+                None => {
+                    set_last_error(&format!("Scene mesh {src_id} not found for SceneObject node"));
+                    return DM_INVALID_MESH_ID;
+                }
+            }
+        } else {
+            match build_geo_node_op(kinds_sl[i], in0_sl[i], in1_sl[i], p) {
+                Some(op) => op,
+                None => {
+                    set_last_error(&format!("Unknown geo node kind {}", kinds_sl[i]));
+                    return DM_INVALID_MESH_ID;
+                }
             }
         };
         graph.add_node(op);
@@ -9254,6 +9268,30 @@ mod tests {
             let mut v3 = std::mem::zeroed::<DmSurfaceRenderView>();
             assert_eq!(dm_mesh_sync_surface_render_view(scene, id, &mut v3), 1);
             assert!(v3.tri_count > 20);
+
+            // SceneObject input node (kind 29): clone existing scene cube -> DualMesh (Cube -> Octahedron)
+            let src_cube = dm_mesh_create_cube(scene, 2.0);
+            let skinds = [29u32, 27u32];
+            let sin0s = [u32::MAX, 0u32];
+            let sin1s = [u32::MAX, u32::MAX];
+            let mut sparams = [0.0f32; 2 * GEO_BYTECODE_PARAM_STRIDE];
+            sparams[0] = (src_cube & 0xFFFF) as f32;
+            sparams[1] = ((src_cube >> 16) & 0xFFFF) as f32;
+            sparams[2] = ((src_cube >> 32) & 0xFFFF) as f32;
+            let dual_id = dm_geo_graph_eval_bytecode(
+                scene,
+                DM_INVALID_MESH_ID,
+                2,
+                skinds.as_ptr(),
+                sin0s.as_ptr(),
+                sin1s.as_ptr(),
+                sparams.as_ptr(),
+                1,
+            );
+            assert_ne!(dual_id, DM_INVALID_MESH_ID);
+            let mut v4 = std::mem::zeroed::<DmSurfaceRenderView>();
+            assert_eq!(dm_mesh_sync_surface_render_view(scene, dual_id, &mut v4), 1);
+            assert!(v4.tri_count >= 8);
 
             dm_scene_destroy(scene);
         }
