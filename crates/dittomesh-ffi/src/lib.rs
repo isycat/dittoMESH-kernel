@@ -5467,10 +5467,11 @@ pub unsafe extern "C" fn dm_mesh_sync_surface_render_view(
     if scene.is_null() || out_view.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     let mut cache = std::mem::take(&mut mesh.surface_cache);
-    cache.sync(mesh);
+    cache.sync_with_modifiers(mesh);
     mesh.clear_gpu_dirty_ranges();
     mesh.surface_cache = cache;
     let sc = &mesh.surface_cache;
+    let mod_salt = mesh.modifiers.revision;
     unsafe {
         *out_view = DmSurfaceRenderView {
             moonshine_vertices: sc.vertices.as_ptr(),
@@ -5482,8 +5483,8 @@ pub unsafe extern "C" fn dm_mesh_sync_surface_render_view(
             _pad0: 0,
             bounds_min: sc.bounds_min,
             bounds_max: sc.bounds_max,
-            geometry_generation: mesh.dirty.geometry_generation,
-            topology_generation: mesh.dirty.topology_generation,
+            geometry_generation: mesh.dirty.geometry_generation ^ mod_salt.rotate_left(29),
+            topology_generation: mesh.dirty.topology_generation ^ mod_salt.rotate_left(13),
             attribute_generation: mesh.dirty.attribute_generation,
         };
     }
@@ -6214,15 +6215,177 @@ pub unsafe extern "C" fn dm_modifier_remove(scene: *mut DmScene, mesh_id: u64, i
 pub unsafe extern "C" fn dm_modifier_move(scene: *mut DmScene, mesh_id: u64, from_idx: u32, to_idx: u32) -> i32 {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
-    let (fi, ti) = (from_idx as usize, to_idx as usize);
-    let len = mesh.modifiers.entries.len();
-    if fi >= len || ti >= len { return 0; }
-    if fi != ti {
-        let e = mesh.modifiers.entries.remove(fi);
-        mesh.modifiers.entries.insert(ti, e);
-        mesh.modifiers.invalidate_from(fi.min(ti));
-    }
+    i32::from(mesh.modifiers.move_entry(from_idx as usize, to_idx as usize))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_modifier_clear(scene: *mut DmScene, mesh_id: u64) -> i32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.modifiers.clear();
     1
+}
+
+fn build_modifier_from_params(
+    kind: u32,
+    p0: f32,
+    p1: f32,
+    p2: f32,
+    p3: f32,
+    p4: f32,
+    p5: f32,
+    p6: f32,
+    p7: f32,
+) -> Option<(&'static str, dittomesh_core::Modifier)> {
+    use dittomesh_core::{MiterMode, Modifier, SimpleDeformMode, TriangulateMethod};
+    let finite = |v: f32, def: f32| if v.is_finite() { v } else { def };
+    match kind {
+        0 => Some(("Subdivision", Modifier::Subsurf {
+            levels: (finite(p0, 1.0).round() as i32).clamp(1, 5) as u32,
+        })),
+        1 => Some(("Mirror", Modifier::Mirror {
+            axis: (finite(p0, 0.0).round() as i32).clamp(0, 2) as u32,
+            bisect: finite(p1, 1.0) >= 0.5,
+            weld_threshold: finite(p2, 0.001).max(0.0),
+        })),
+        2 => Some(("Solidify", Modifier::Solidify {
+            thickness: finite(p0, 0.04).clamp(0.0005, 10.0),
+            offset: finite(p1, 0.0).clamp(-1.0, 1.0),
+        })),
+        3 => Some(("Bevel", Modifier::Bevel {
+            width: finite(p0, 0.04).clamp(0.0005, 5.0),
+            segments: (finite(p1, 2.0).round() as i32).clamp(1, 16) as u32,
+            profile: finite(p2, 0.5).clamp(0.0, 1.0),
+            clamp_overlap: finite(p3, 1.0) >= 0.5,
+            angle_limit_rad: finite(p4, 30.0).clamp(0.0, 180.0).to_radians(),
+            use_weights: false,
+            miter: MiterMode::Sharp,
+        })),
+        4 => Some(("Array", Modifier::Array {
+            count: (finite(p0, 3.0).round() as i32).clamp(1, 64) as u32,
+            offset: [finite(p1, 2.2), finite(p2, 0.0), finite(p3, 0.0)],
+            circular: finite(p4, 0.0) >= 0.5,
+            circular_axis: (finite(p5, 1.0).round() as i32).clamp(0, 2) as u32,
+            circular_angle_rad: finite(p6, 360.0).clamp(1.0, 360.0).to_radians(),
+            randomize_pos: finite(p7, 0.0).clamp(0.0, 10.0),
+            seed: 1,
+        })),
+        5 => Some(("Displace", Modifier::Displace {
+            strength: finite(p0, 0.1).clamp(-5.0, 5.0),
+        })),
+        6 => Some(("Smooth", Modifier::Smooth {
+            strength: finite(p0, 0.5).clamp(0.01, 1.0),
+            iterations: (finite(p1, 3.0).round() as i32).clamp(1, 50) as u32,
+        })),
+        7 => Some(("Decimate", Modifier::Decimate {
+            ratio: finite(p0, 0.5).clamp(0.05, 0.99),
+            preserve_boundaries: finite(p1, 1.0) >= 0.5,
+        })),
+        8 => Some(("Voxel Remesh", Modifier::VoxelRemesh {
+            voxel_size: finite(p0, 0.08).clamp(0.005, 2.0),
+            smooth_iterations: (finite(p1, 2.0).round() as i32).clamp(0, 16) as u32,
+        })),
+        10 => Some(("Smooth by Angle", Modifier::SmoothByAngle {
+            angle_degrees: finite(p0, 30.0).clamp(0.0, 180.0),
+        })),
+        11 => Some(("Weighted Normal", Modifier::WeightedNormal {
+            keep_sharp: finite(p0, 1.0) >= 0.5,
+        })),
+        13 => {
+            let mode = match (finite(p0, 0.0).round() as i32).clamp(0, 3) {
+                1 => SimpleDeformMode::Bend,
+                2 => SimpleDeformMode::Taper,
+                3 => SimpleDeformMode::Stretch,
+                _ => SimpleDeformMode::Twist,
+            };
+            Some(("Simple Deform", Modifier::SimpleDeform {
+                mode,
+                factor: finite(p1, 0.75).clamp(-6.283_185, 6.283_185),
+                axis: (finite(p2, 1.0).round() as i32).clamp(0, 2) as u32,
+            }))
+        }
+        17 => Some(("Weld", Modifier::Weld {
+            threshold: finite(p0, 0.01).clamp(0.0, 2.0),
+        })),
+        18 => {
+            let method = match (finite(p0, 2.0).round() as i32).clamp(0, 2) {
+                0 => TriangulateMethod::Fixed,
+                1 => TriangulateMethod::Clip,
+                _ => TriangulateMethod::Beauty,
+            };
+            Some(("Triangulate", Modifier::Triangulate { method }))
+        }
+        19 => Some(("Edge Split", Modifier::EdgeSplit {
+            angle_degrees: finite(p0, 30.0).clamp(0.0, 180.0),
+        })),
+        20 => Some(("Screw", Modifier::Screw {
+            angle_rad: finite(p0, 360.0).clamp(1.0, 1440.0).to_radians(),
+            screw_offset: finite(p1, 0.0).clamp(-20.0, 20.0),
+            steps: (finite(p2, 16.0).round() as i32).clamp(3, 128) as u32,
+            axis: (finite(p3, 1.0).round() as i32).clamp(0, 2) as u32,
+        })),
+        _ => None,
+    }
+}
+
+/// Adds (`idx == u32::MAX`) or updates-in-place (`idx < count`) a modifier slot with per-slot cache preservation.
+/// Returns the slot index on success, or `-1` on invalid arguments.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn dm_modifier_set_slot(
+    scene: *mut DmScene,
+    mesh_id: u64,
+    idx: u32,
+    kind: u32,
+    enabled: u32,
+    p0: f32,
+    p1: f32,
+    p2: f32,
+    p3: f32,
+    p4: f32,
+    p5: f32,
+    p6: f32,
+    p7: f32,
+) -> i32 {
+    if scene.is_null() { return -1; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return -1; };
+    let Some((name, modifier)) = build_modifier_from_params(kind, p0, p1, p2, p3, p4, p5, p6, p7) else {
+        return -1;
+    };
+    if idx == u32::MAX {
+        let new_idx = mesh.modifiers.push(name, modifier);
+        if enabled == 0 {
+            mesh.modifiers.set_enabled(new_idx, false);
+        }
+        new_idx as i32
+    } else if mesh.modifiers.replace_slot(idx as usize, name, enabled != 0, modifier) {
+        idx as i32
+    } else {
+        -1
+    }
+}
+
+/// Applies the single modifier at `idx` onto `mesh_id`'s base geometry as 1 undo step and removes that slot.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_modifier_apply_at(scene: *mut DmScene, mesh_id: u64, idx: u32) -> EditResult {
+    if scene.is_null() { return EditResult::default(); }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return EditResult::default(); };
+    if (idx as usize) >= mesh.modifiers.entries.len() {
+        return EditResult::default();
+    }
+    mesh.push_undo_snapshot("Apply Modifier");
+    let mut stack = std::mem::take(&mut mesh.modifiers);
+    stack.apply_entry_in_place(idx as usize, mesh);
+    mesh.modifiers = stack;
+    mesh.pbvh.invalidate();
+    mesh.ray_bvh.invalidate();
+    mesh.dirty.mark_all_dirty(mesh.geom.vertex_count() as u32);
+    EditResult {
+        vert_count: mesh.geom.vertex_count() as u32,
+        edge_count: mesh.topo.as_ref().map_or(0, |t| t.live_edge_count() as u32),
+        face_count: mesh.topo.as_ref().map_or(mesh.geom.tri_count() as u32, |t| t.live_face_count() as u32),
+        tri_count: mesh.geom.tri_count() as u32,
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -8632,6 +8795,69 @@ mod tests {
                 );
             }
             dm_sculpt_end_stroke(scene, id);
+            dm_scene_destroy(scene);
+        }
+    }
+
+    #[test]
+    fn live_modifier_stack_evaluates_non_destructively_in_render_view() {
+        unsafe {
+            let scene = dm_scene_create();
+            let cube = dm_mesh_create_cube(scene, 2.0);
+            let mut base_view = std::mem::zeroed::<DmSurfaceRenderView>();
+            assert_eq!(dm_mesh_sync_surface_render_view(scene, cube, &mut base_view), 1);
+            assert_eq!(base_view.tri_count, 12);
+
+            // 1. Add Subdivision (level 1) via universal dm_modifier_set_slot: live view updates, base mesh stays 8 verts / 12 tris!
+            let s0 = dm_modifier_set_slot(scene, cube, u32::MAX, 0, 1, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+            assert_eq!(s0, 0);
+            let mut sub_view = std::mem::zeroed::<DmSurfaceRenderView>();
+            assert_eq!(dm_mesh_sync_surface_render_view(scene, cube, &mut sub_view), 1);
+            assert!(sub_view.tri_count > 12, "live Subsurf must multiply rendered triangles: {}", sub_view.tri_count);
+            assert_ne!(sub_view.geometry_generation, base_view.geometry_generation);
+            assert_eq!((*scene).inner.get(cube).unwrap().geom.vertex_count(), 8, "base cube must stay untouched");
+
+            // 2. Add Array (count=3, offset_x=2.5): live view triples tris & expands bounds_max[0].
+            let s1 = dm_modifier_set_slot(scene, cube, u32::MAX, 4, 1, 3.0, 2.5, 0.0, 0.0, 0.0, 1.0, 360.0, 0.0);
+            assert_eq!(s1, 1);
+            let mut arr_view = std::mem::zeroed::<DmSurfaceRenderView>();
+            assert_eq!(dm_mesh_sync_surface_render_view(scene, cube, &mut arr_view), 1);
+            assert_eq!(arr_view.tri_count, sub_view.tri_count * 3);
+            assert!(arr_view.bounds_max[0] > base_view.bounds_max[0] + 4.0);
+
+            // 3. Edit slot 1 in-place (count=2): updates live view while reusing slot 0 cache.
+            assert_eq!(dm_modifier_set_slot(scene, cube, 1, 4, 1, 2.0, 2.5, 0.0, 0.0, 0.0, 1.0, 360.0, 0.0), 1);
+            let mut arr2_view = std::mem::zeroed::<DmSurfaceRenderView>();
+            assert_eq!(dm_mesh_sync_surface_render_view(scene, cube, &mut arr2_view), 1);
+            assert_eq!(arr2_view.tri_count, sub_view.tri_count * 2);
+
+            // 4. Toggle both modifiers off: live view snaps back cleanly to base cube (12 tris).
+            assert_eq!(dm_modifier_set_enabled(scene, cube, 0, 0), 1);
+            assert_eq!(dm_modifier_set_enabled(scene, cube, 1, 0), 1);
+            let mut off_view = std::mem::zeroed::<DmSurfaceRenderView>();
+            assert_eq!(dm_mesh_sync_surface_render_view(scene, cube, &mut off_view), 1);
+            assert_eq!(off_view.tri_count, 12);
+            assert_ne!(off_view.geometry_generation, arr2_view.geometry_generation);
+
+            // 5. Re-enable and Apply ONLY slot 0 (Subsurf): base mesh commits Subsurf, slot 1 (Array) remains live!
+            assert_eq!(dm_modifier_set_enabled(scene, cube, 0, 1), 1);
+            assert_eq!(dm_modifier_set_enabled(scene, cube, 1, 1), 1);
+            let applied = dm_modifier_apply_at(scene, cube, 0);
+            assert!(applied.tri_count > 12);
+            assert_eq!(dm_modifier_count(scene, cube), 1);
+            let mut post_apply_view = std::mem::zeroed::<DmSurfaceRenderView>();
+            assert_eq!(dm_mesh_sync_surface_render_view(scene, cube, &mut post_apply_view), 1);
+            assert_eq!(post_apply_view.tri_count, applied.tri_count * 2);
+
+            // 6. Undo Apply restores 8-vertex base cube cleanly, and Clear removes all modifiers.
+            assert_eq!(dm_mesh_undo(scene, cube), 1);
+            assert_eq!((*scene).inner.get(cube).unwrap().geom.vertex_count(), 8);
+            assert_eq!(dm_modifier_clear(scene, cube), 1);
+            assert_eq!(dm_modifier_count(scene, cube), 0);
+            let mut final_view = std::mem::zeroed::<DmSurfaceRenderView>();
+            assert_eq!(dm_mesh_sync_surface_render_view(scene, cube, &mut final_view), 1);
+            assert_eq!(final_view.tri_count, 12);
+
             dm_scene_destroy(scene);
         }
     }

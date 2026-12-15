@@ -919,6 +919,11 @@ uint32_t dm_modifier_get_info(const DmScene* scene, DmMeshId mesh_id, uint32_t i
 int32_t dm_modifier_set_enabled(DmScene* scene, DmMeshId mesh_id, uint32_t idx, uint32_t enabled);
 int32_t dm_modifier_remove(DmScene* scene, DmMeshId mesh_id, uint32_t idx);
 int32_t dm_modifier_move(DmScene* scene, DmMeshId mesh_id, uint32_t from_idx, uint32_t to_idx);
+int32_t dm_modifier_clear(DmScene* scene, DmMeshId mesh_id);
+int32_t dm_modifier_set_slot(
+    DmScene* scene, DmMeshId mesh_id, uint32_t idx, uint32_t kind, uint32_t enabled,
+    float p0, float p1, float p2, float p3, float p4, float p5, float p6, float p7);
+DmEditResult dm_modifier_apply_at(DmScene* scene, DmMeshId mesh_id, uint32_t idx);
 uint32_t dm_modifier_add_subsurf(DmScene* scene, DmMeshId mesh_id, uint32_t levels);
 uint32_t dm_modifier_add_mirror(DmScene* scene, DmMeshId mesh_id, uint32_t axis, uint32_t bisect, float weld_threshold);
 uint32_t dm_modifier_add_solidify(DmScene* scene, DmMeshId mesh_id, float thickness, float offset);
