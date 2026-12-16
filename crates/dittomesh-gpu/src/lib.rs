@@ -448,13 +448,10 @@ impl GpuViewport {
         if full_pixels_argb.len() < (full_width as usize) * (full_height as usize) {
             return false;
         }
-        let mut scratch = Vec::with_capacity((rw as usize) * (rh as usize) * 4);
         let fw = full_width as usize;
-        for row in y..(y + rh) {
-            let start = (row as usize) * fw + (x as usize);
-            let slice = &full_pixels_argb[start..start + (rw as usize)];
-            scratch.extend_from_slice(bytemuck::cast_slice(slice));
-        }
+        let first_px = (y as usize) * fw + (x as usize);
+        let last_px = ((y + rh - 1) as usize) * fw + ((x + rw) as usize);
+        let raw = bytemuck::cast_slice::<u32, u8>(&full_pixels_argb[first_px..last_px]);
         self.queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &entry.texture,
@@ -462,10 +459,10 @@ impl GpuViewport {
                 origin: wgpu::Origin3d { x, y, z: 0 },
                 aspect: wgpu::TextureAspect::All,
             },
-            &scratch,
+            raw,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(rw * 4),
+                bytes_per_row: if rh > 1 { Some(full_width * 4) } else { None },
                 rows_per_image: Some(rh),
             },
             wgpu::Extent3d {
