@@ -7944,6 +7944,45 @@ pub unsafe extern "C" fn dm_mat_stack_export_mtlx(
     into_boxed_c_bytes(xml.into_bytes(), out_len)
 }
 
+/// Exports `mesh_id` (optionally painted via `stack`) as a Bambu Studio-compatible multi-color `.3mf` ZIP archive.
+/// Writes `paint_color` MMU segmentation codes, `<m:colorgroup>`, `Metadata/project_settings.config`
+/// (`filament_colour`), and `Metadata/model_settings.config`. Caller frees returned bytes via `dm_free_bytes`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mesh_export_3mf(
+    scene: *const DmScene,
+    mesh_id: u64,
+    stack: *const DmMaterialStack,
+    model_name: *const std::ffi::c_char,
+    max_colors: u32,
+    scale_to_mm: f32,
+    max_subdiv: u32,
+    out_len: *mut usize,
+) -> *mut u8 {
+    if scene.is_null() || out_len.is_null() {
+        return std::ptr::null_mut();
+    }
+    let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else {
+        return std::ptr::null_mut();
+    };
+    let stack_ref = if stack.is_null() { None } else { Some(unsafe { &(*stack).inner }) };
+    let name = if model_name.is_null() {
+        mesh.name.clone()
+    } else {
+        unsafe { std::ffi::CStr::from_ptr(model_name) }
+            .to_str()
+            .unwrap_or(&mesh.name)
+            .to_string()
+    };
+    let opts = dittomesh_core::export_3mf::ThreeMfExportOptions {
+        max_colors: if max_colors == 0 { 8 } else { max_colors },
+        scale_to_mm: if scale_to_mm > 0.0 { scale_to_mm } else { 1000.0 },
+        max_subdiv,
+        model_name: name,
+    };
+    let bytes = dittomesh_core::export_3mf::export_painted_3mf(mesh, stack_ref, &opts);
+    into_boxed_c_bytes(bytes, out_len)
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mat_stack_stroke_count(stack: *const DmMaterialStack) -> u32 {
     if stack.is_null() { return 0; }

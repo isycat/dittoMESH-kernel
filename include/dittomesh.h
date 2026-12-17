@@ -1117,6 +1117,7 @@ uint32_t dm_mat_stack_paint_mask_3d_ribbon(DmMaterialStack* stack, const DmScene
 int32_t dm_mat_stack_pack_dirty_pbr_tiles_argb_flipped(DmMaterialStack* stack, int32_t* out_base_argb, int32_t* out_aorm_argb, int32_t* out_normal_argb, int32_t* out_emissive_argb, uint32_t pixel_cap, int32_t full_repack, int32_t* out_rects_xywh, uint32_t max_rects, int32_t* out_channel_mask);
 int32_t dm_mat_stack_pack_openpbr_lobes_argb_flipped(const DmMaterialStack* stack, int32_t* out_openpbr_argb, int32_t* out_base_argb, uint32_t pixel_cap, const int32_t* rects_xywh, uint32_t rect_count);
 uint8_t* dm_mat_stack_export_mtlx(const DmMaterialStack* stack, const char* material_name, size_t* out_len);
+uint8_t* dm_mesh_export_3mf(const DmScene* scene, DmMeshId mesh_id, const DmMaterialStack* stack, const char* model_name, uint32_t max_colors, float scale_to_mm, uint32_t max_subdiv, size_t* out_len);
 uint32_t dm_mat_stack_stroke_count(const DmMaterialStack* stack);
 
 #ifdef __cplusplus
