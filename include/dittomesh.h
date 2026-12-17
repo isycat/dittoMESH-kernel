@@ -979,6 +979,7 @@ typedef struct DmGpuMaterialSlot {
     uint64_t aorm_tex_key;
     uint64_t emissive_tex_key;
     uint64_t normal_tex_key;
+    uint64_t openpbr_tex_key;
     int32_t udim_cols;
     int32_t udim_rows;
 } DmGpuMaterialSlot;
@@ -1114,6 +1115,8 @@ int32_t dm_mat_stack_set_brush_symmetry_frame(DmMaterialStack* stack, float ox, 
 uint32_t dm_mat_stack_paint_3d_material_ribbon(DmMaterialStack* stack, const DmScene* scene, DmMeshId mesh_id, uint32_t layer_id, const float* points_xyz, uint32_t point_count, uint32_t channel_mask, float r, float g, float b, float a, float metallic, float roughness, float height, float radius, float strength, uint32_t falloff, uint32_t symmetry, float sym_ox, float sym_oy, float sym_oz, uint32_t radial_count, uint32_t radial_axis, uint32_t eraser, float tiling, uint32_t tex_w, uint32_t tex_h, const int32_t* base_argb, const int32_t* aorm_argb, const int32_t* emissive_argb);
 uint32_t dm_mat_stack_paint_mask_3d_ribbon(DmMaterialStack* stack, const DmScene* scene, DmMeshId mesh_id, uint32_t layer_id, const float* points_xyz, uint32_t point_count, float target_value, float radius, float strength, uint32_t falloff, uint32_t symmetry);
 int32_t dm_mat_stack_pack_dirty_pbr_tiles_argb_flipped(DmMaterialStack* stack, int32_t* out_base_argb, int32_t* out_aorm_argb, int32_t* out_normal_argb, int32_t* out_emissive_argb, uint32_t pixel_cap, int32_t full_repack, int32_t* out_rects_xywh, uint32_t max_rects, int32_t* out_channel_mask);
+int32_t dm_mat_stack_pack_openpbr_lobes_argb_flipped(const DmMaterialStack* stack, int32_t* out_openpbr_argb, int32_t* out_base_argb, uint32_t pixel_cap, const int32_t* rects_xywh, uint32_t rect_count);
+uint8_t* dm_mat_stack_export_mtlx(const DmMaterialStack* stack, const char* material_name, size_t* out_len);
 uint32_t dm_mat_stack_stroke_count(const DmMaterialStack* stack);
 
 #ifdef __cplusplus

@@ -58,7 +58,7 @@ struct MeshUniforms {
     camera_pos_opacity: vec4<f32>,
     // x = has_base_color, y = has_aorm, z = has_emissive, w = has_normal
     tex_flags: vec4<i32>,
-    // x = udim_cols, y = udim_rows, z = 0, w = 0
+    // x = udim_cols, y = udim_rows, z = has_openpbr_lobes, w = 0
     udim_grid: vec4<i32>,
 }
 
@@ -68,6 +68,7 @@ struct MeshUniforms {
 @group(0) @binding(3) var u_aorm_tex: texture_2d<f32>;
 @group(0) @binding(4) var u_emissive_tex: texture_2d<f32>;
 @group(0) @binding(5) var u_normal_tex: texture_2d<f32>;
+@group(0) @binding(6) var u_openpbr_tex: texture_2d<f32>;
 
 struct VsIn {
     @location(0) a_pos: vec3<f32>,
@@ -213,32 +214,99 @@ fn env_brdf_approx(rough: f32, ndotv: f32) -> vec2<f32> {
     return vec2<f32>(-1.04, 1.04) * a004 + r.zw;
 }
 
-fn eval_open_pbr_light(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, radiance: vec3<f32>, base_lin: vec3<f32>, rough: f32, metal: f32) -> vec3<f32> {
-    let ndotl = max(dot(n, l), 0.0);
-    if (ndotl <= 1e-5) {
-        return vec3<f32>(0.0);
-    }
+fn d_charlie(ndoth: f32, rough: f32) -> f32 {
+    let r = clamp(rough, 0.08, 1.0);
+    let inv_r = 1.0 / (r * r);
+    let sin2h = max(1.0 - ndoth * ndoth, 0.0078125);
+    return (2.0 + inv_r) * pow(sin2h, inv_r * 0.5) / (2.0 * 3.14159265);
+}
+
+fn v_neubelt(ndotv: f32, ndotl: f32) -> f32 {
+    return 1.0 / max(4.0 * (ndotl + ndotv - ndotl * ndotv), 1e-4);
+}
+
+// OpenPBR Surface v1.0 full layered evaluator:
+// Fuzz/Sheen (§6.6) over Coat dielectric + darkening (§6.4) over Metal/Dielectric+Subsurface (§6.3) base slab.
+fn eval_open_pbr_light(
+    n: vec3<f32>,
+    v: vec3<f32>,
+    l: vec3<f32>,
+    radiance: vec3<f32>,
+    base_lin: vec3<f32>,
+    rough: f32,
+    metal: f32,
+    coat_w: f32,
+    coat_r: f32,
+    fuzz_w: f32,
+    sss_w: f32,
+) -> vec3<f32> {
+    let raw_ndotl = dot(n, l);
+    let ndotl = max(raw_ndotl, 0.0);
     let ndotv = max(dot(n, v), 1e-4);
-    let h = normalize(v + l);
-    let ndoth = max(dot(n, h), 0.0);
-    let vdoth = max(dot(v, h), 0.0);
-    let r = clamp(rough, 0.045, 1.0);
-    let a = r * r;
-    let a2 = a * a;
-    let f0 = mix(vec3<f32>(0.04), base_lin, metal);
-    let f = f_open_pbr(vdoth, f0, metal);
-    let d = d_ggx(ndoth, a2);
-    let vis = v_smith_ggx_correlated(ndotv, ndotl, a2);
-    let ab_v = env_brdf_approx(r, ndotv);
-    let ab_l = env_brdf_approx(r, ndotl);
-    let e_ss = clamp(ab_v.x + ab_v.y, 0.08, 1.0);
-    let multi_scatter = vec3<f32>(1.0) + f0 * (1.0 / e_ss - 1.0);
-    let spec = (d * vis) * f * multi_scatter;
-    let e_spec_v = clamp(f0 * ab_v.x + vec3<f32>(ab_v.y), vec3<f32>(0.0), vec3<f32>(1.0));
-    let e_spec_l = clamp(f0 * ab_l.x + vec3<f32>(ab_l.y), vec3<f32>(0.0), vec3<f32>(1.0));
-    let kd = (vec3<f32>(1.0) - max(e_spec_v, e_spec_l)) * (1.0 - metal);
-    let diff = kd * base_lin * eval_eon_diffuse(ndotl, ndotv, dot(v, l), r);
-    return (diff + spec) * radiance * ndotl;
+
+    // Coat internal multiple-reflection darkening (OpenPBR §6.4.2, coat IOR = 1.5 -> K_r = 0.5733).
+    let k_r = 0.573333;
+    let base_dark = base_lin * (1.0 - k_r) / max(vec3<f32>(1.0) - k_r * base_lin, vec3<f32>(1e-3));
+    let base_under = mix(base_lin, base_dark, coat_w * 0.85);
+
+    var slab = vec3<f32>(0.0);
+    if (ndotl > 1e-5) {
+        let h = normalize(v + l);
+        let ndoth = max(dot(n, h), 0.0);
+        let vdoth = max(dot(v, h), 0.0);
+        let r = clamp(rough, 0.045, 1.0);
+        let a = r * r;
+        let a2 = a * a;
+        let f0 = mix(vec3<f32>(0.04), base_under, metal);
+        let f = f_open_pbr(vdoth, f0, metal);
+        let d = d_ggx(ndoth, a2);
+        let vis = v_smith_ggx_correlated(ndotv, ndotl, a2);
+        let ab_v = env_brdf_approx(r, ndotv);
+        let ab_l = env_brdf_approx(r, ndotl);
+        let e_ss = clamp(ab_v.x + ab_v.y, 0.08, 1.0);
+        let multi_scatter = vec3<f32>(1.0) + f0 * (1.0 / e_ss - 1.0);
+        let spec = (d * vis) * f * multi_scatter;
+        let e_spec_v = clamp(f0 * ab_v.x + vec3<f32>(ab_v.y), vec3<f32>(0.0), vec3<f32>(1.0));
+        let e_spec_l = clamp(f0 * ab_l.x + vec3<f32>(ab_l.y), vec3<f32>(0.0), vec3<f32>(1.0));
+        let kd = (vec3<f32>(1.0) - max(e_spec_v, e_spec_l)) * (1.0 - metal);
+        let eon_diff = kd * base_under * eval_eon_diffuse(ndotl, ndotv, dot(v, l), r) * ndotl;
+        let base_direct = (eon_diff * (1.0 - sss_w) + spec * ndotl);
+
+        // Coat dielectric GGX layer (§6.4, IOR = 1.5 -> F0 = 0.04).
+        if (coat_w > 1e-4) {
+            let cr = clamp(coat_r, 0.045, 1.0);
+            let ca = cr * cr;
+            let ca2 = ca * ca;
+            let u = 1.0 - vdoth;
+            let u2 = u * u;
+            let f_coat = 0.04 + 0.96 * (u2 * u2 * u);
+            let coat_spec = d_ggx(ndoth, ca2) * v_smith_ggx_correlated(ndotv, ndotl, ca2) * f_coat;
+            slab = base_direct * (1.0 - coat_w * f_coat) + vec3<f32>(coat_w * coat_spec * ndotl);
+        } else {
+            slab = base_direct;
+        }
+
+        // Fuzz / Sheen layer (§6.6, Charlie NDF + Neubelt visibility) above Coat.
+        if (fuzz_w > 1e-4) {
+            let fuzz_col = mix(vec3<f32>(1.0), base_lin * 0.65 + vec3<f32>(0.35), 0.35);
+            let e_fuzz = clamp(0.18 + 0.55 * pow(1.0 - ndotv, 2.2), 0.0, 0.85);
+            let fuzz_brdf = d_charlie(ndoth, 0.5) * v_neubelt(ndotv, ndotl);
+            slab = slab * (1.0 - fuzz_w * e_fuzz) + fuzz_col * (fuzz_w * fuzz_brdf * ndotl);
+        }
+    }
+
+    // Subsurface scattering (§6.3): wrapped diffuse across terminator + warm backlit transmission.
+    if (sss_w > 1e-4 && metal < 0.999) {
+        let wrap = 0.55 * sss_w;
+        let ndotl_wrap = clamp((raw_ndotl + wrap) / ((1.0 + wrap) * (1.0 + wrap)), 0.0, 1.0);
+        let sss_tint = mix(base_under, pow(max(base_under, vec3<f32>(1e-4)), vec3<f32>(0.75)) * vec3<f32>(1.18, 0.86, 0.74), 0.55);
+        let back = pow(clamp(dot(v, -l), 0.0, 1.0), 3.0) * 0.25 * sss_w;
+        let coat_att = 1.0 - coat_w * 0.04;
+        let sss_contrib = (1.0 - metal) * sss_w * coat_att * sss_tint * (ndotl_wrap * 0.318309886 + back * 0.318309886);
+        slab = slab + sss_contrib;
+    }
+
+    return slab * radiance;
 }
 
 fn eval_studio_dome(dir: vec3<f32>) -> vec3<f32> {
@@ -336,11 +404,15 @@ fn fs_main(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0)
     let aorm_sample = textureSampleGrad(u_aorm_tex, u_sampler, sample_uv, grad_x, grad_y);
     let emissive_sample = textureSampleGrad(u_emissive_tex, u_sampler, sample_uv, grad_x, grad_y);
     let normal_sample = textureSampleGrad(u_normal_tex, u_sampler, sample_uv, grad_x, grad_y);
+    let openpbr_sample = textureSampleGrad(u_openpbr_tex, u_sampler, sample_uv, grad_x, grad_y);
 
     var tex_alpha = 1.0;
     if (u_mesh.tex_flags.x != 0) {
         base = base_sample.rgb;
         tex_alpha = base_sample.a;
+    }
+    if (tex_alpha < 0.01) {
+        discard;
     }
     if (u_mesh.tex_flags.y != 0) {
         ao = aorm_sample.r;
@@ -356,6 +428,16 @@ fn fs_main(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0)
             n = perturb_normal(n, dp1, dp2, duv1, duv2, map_n);
             ndotv = max(0.0, dot(n, view_dir));
         }
+    }
+    var coat_w = 0.0;
+    var coat_r = 0.1;
+    var fuzz_w = 0.0;
+    var sss_w = 0.0;
+    if (u_mesh.udim_grid.z != 0) {
+        coat_w = clamp(openpbr_sample.r, 0.0, 1.0);
+        coat_r = clamp(openpbr_sample.g, 0.045, 1.0);
+        fuzz_w = clamp(openpbr_sample.b, 0.0, 1.0);
+        sss_w = clamp(openpbr_sample.a, 0.0, 1.0);
     }
 
     let solo = i32(round(u_mesh.camera_up_solo.w));
@@ -398,12 +480,15 @@ fn fs_main(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0)
         return vec4<f32>(clamp(linear_to_srgb(pbr_neutral_tone_map(hdr_simple)), vec3<f32>(0.0), vec3<f32>(1.0)), tex_alpha * opacity);
     }
 
-    let direct = eval_open_pbr_light(n, view_dir, KEY_LIGHT_DIR, vec3<f32>(2.45, 2.42, 2.38), base_lin, rough, metal)
-        + eval_open_pbr_light(n, view_dir, FILL_LIGHT_DIR, vec3<f32>(0.78, 0.82, 0.90), base_lin, rough, metal)
-        + eval_open_pbr_light(n, view_dir, RIM_LIGHT_DIR, vec3<f32>(0.52, 0.55, 0.62), base_lin, rough, metal);
+    let direct = eval_open_pbr_light(n, view_dir, KEY_LIGHT_DIR, vec3<f32>(2.45, 2.42, 2.38), base_lin, rough, metal, coat_w, coat_r, fuzz_w, sss_w)
+        + eval_open_pbr_light(n, view_dir, FILL_LIGHT_DIR, vec3<f32>(0.78, 0.82, 0.90), base_lin, rough, metal, coat_w, coat_r, fuzz_w, sss_w)
+        + eval_open_pbr_light(n, view_dir, RIM_LIGHT_DIR, vec3<f32>(0.52, 0.55, 0.62), base_lin, rough, metal, coat_w, coat_r, fuzz_w, sss_w);
 
     let r_clamped = clamp(rough, 0.045, 1.0);
-    let f0 = mix(vec3<f32>(0.04), base_lin, metal);
+    let k_r_ibl = 0.573333;
+    let base_dark_ibl = base_lin * (1.0 - k_r_ibl) / max(vec3<f32>(1.0) - k_r_ibl * base_lin, vec3<f32>(1e-3));
+    let base_ibl_albedo = mix(base_lin, base_dark_ibl, coat_w * 0.85);
+    let f0 = mix(vec3<f32>(0.04), base_ibl_albedo, metal);
     let env_ab = env_brdf_approx(r_clamped, ndotv);
     let spec_brdf = max(f0 * env_ab.x + vec3<f32>(env_ab.y), vec3<f32>(0.0));
     let kd_ibl = max(vec3<f32>(1.0) - spec_brdf, vec3<f32>(0.0)) * (1.0 - metal);
@@ -413,7 +498,23 @@ fn fs_main(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0)
     let spec_dir = normalize(mix(n, refl_dir, smoothness * (sqrt(smoothness) + r_clamped)));
     let prefilt = eval_studio_ibl(spec_dir, n, r_clamped);
     let spec_occ = clamp(pow(ndotv + ao, exp2(-16.0 * r_clamped - 1.0)) - 1.0 + ao, 0.0, 1.0);
-    let ibl = kd_ibl * base_lin * irrad * ao + spec_brdf * prefilt * spec_occ;
+    var ibl = kd_ibl * base_ibl_albedo * irrad * ao + spec_brdf * prefilt * spec_occ;
+
+    if (coat_w > 1e-4) {
+        let cr = clamp(coat_r, 0.045, 1.0);
+        let coat_ab = env_brdf_approx(cr, ndotv);
+        let coat_env_f = clamp(0.04 * coat_ab.x + coat_ab.y, 0.0, 1.0);
+        let coat_smooth = clamp(1.0 - cr, 0.0, 1.0);
+        let coat_dir = normalize(mix(n, refl_dir, coat_smooth * (sqrt(coat_smooth) + cr)));
+        let coat_prefilt = eval_studio_ibl(coat_dir, n, cr);
+        let coat_occ = clamp(pow(ndotv + ao, exp2(-16.0 * cr - 1.0)) - 1.0 + ao, 0.0, 1.0);
+        ibl = ibl * (1.0 - coat_w * coat_env_f) + vec3<f32>(coat_w * coat_env_f) * coat_prefilt * coat_occ;
+    }
+    if (fuzz_w > 1e-4) {
+        let fuzz_col = mix(vec3<f32>(1.0), base_lin * 0.65 + vec3<f32>(0.35), 0.35);
+        let e_fuzz = clamp(0.18 + 0.55 * pow(1.0 - ndotv, 2.2), 0.0, 0.85);
+        ibl = ibl * (1.0 - fuzz_w * e_fuzz) + fuzz_col * (fuzz_w * e_fuzz) * irrad * ao;
+    }
 
     let hdr = direct * (0.25 + 0.75 * ao) + ibl + em_lin * 2.4;
     let lit = linear_to_srgb(pbr_neutral_tone_map(hdr));

@@ -256,6 +256,7 @@ impl GpuPipelines {
                 tex2d_entry(3),
                 tex2d_entry(4),
                 tex2d_entry(5),
+                tex2d_entry(6),
             ],
         });
         let tex_sample_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
