@@ -73,7 +73,7 @@ pub fn compute_auto_mask(
     }
     let vc = geom.vertex_count();
     let mut out = attrs
-        .sculpt_mask()
+        .active_sculpt_mask()
         .filter(|m| m.len() == vc)
         .map_or_else(|| vec![0.0f32; vc], |m| m.to_vec());
 
@@ -113,21 +113,39 @@ pub fn compute_auto_mask(
     }
 
     // 3. Face-Set auto-mask: protect vertices not belonging to `active_face_set`.
-    if flags.0 & AutoMaskFlags::FACE_SETS.0 != 0
-        && let Some(AttrColumn::U32(fsets)) = attrs.get(AttrDomain::Face, semantic::FACE_SET)
-    {
+    if flags.0 & AutoMaskFlags::FACE_SETS.0 != 0 {
         let mut allowed = BitSet::new(vc);
-        for (ti, tri) in geom.tri_indices.chunks_exact(3).enumerate() {
-            let fi = geom.tri_to_face.get(ti).copied().unwrap_or(ti as u32) as usize;
-            if fsets.get(fi).copied().unwrap_or(0) == active_face_set {
-                allowed.set(tri[0] as usize, true);
-                allowed.set(tri[1] as usize, true);
-                allowed.set(tri[2] as usize, true);
+        let mut has_face_sets = false;
+        match attrs.get(AttrDomain::Face, semantic::FACE_SET) {
+            Some(AttrColumn::I32(fsets)) => {
+                has_face_sets = true;
+                for (ti, tri) in geom.tri_indices.chunks_exact(3).enumerate() {
+                    let fi = geom.tri_to_face.get(ti).copied().unwrap_or(ti as u32) as usize;
+                    if fsets.get(fi).copied().unwrap_or(0) as u32 == active_face_set {
+                        allowed.set(tri[0] as usize, true);
+                        allowed.set(tri[1] as usize, true);
+                        allowed.set(tri[2] as usize, true);
+                    }
+                }
             }
+            Some(AttrColumn::U32(fsets)) => {
+                has_face_sets = true;
+                for (ti, tri) in geom.tri_indices.chunks_exact(3).enumerate() {
+                    let fi = geom.tri_to_face.get(ti).copied().unwrap_or(ti as u32) as usize;
+                    if fsets.get(fi).copied().unwrap_or(0) == active_face_set {
+                        allowed.set(tri[0] as usize, true);
+                        allowed.set(tri[1] as usize, true);
+                        allowed.set(tri[2] as usize, true);
+                    }
+                }
+            }
+            _ => {}
         }
-        for v in 0..vc {
-            if !allowed.get(v) {
-                out[v] = 1.0;
+        if has_face_sets {
+            for v in 0..vc {
+                if !allowed.get(v) {
+                    out[v] = 1.0;
+                }
             }
         }
     }
@@ -542,7 +560,7 @@ pub fn apply_color_filter(
             c.fill([1.0, 1.0, 1.0, 1.0]);
         }
     }
-    let mask_copy: Option<Vec<f32>> = attrs.sculpt_mask().filter(|m| m.len() == vc).map(|m| m.to_vec());
+    let mask_copy: Option<Vec<f32>> = attrs.active_sculpt_mask().filter(|m| m.len() == vc).map(|m| m.to_vec());
 
     if kind == ColorFilterKind::Smooth {
         geom.ensure_adjacency();

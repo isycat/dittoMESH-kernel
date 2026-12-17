@@ -13,10 +13,10 @@ mod gpu_ffi;
 use std::slice;
 
 use dittomesh_core::{
-    AttrDomain, BoneMat3x4, BooleanOp, BrushAlpha, BrushKind, BrushParams, ClothForceKind,
-    DabResult, DirtyRange, DualQuat, EditResult, FalloffCurve, Mesh, MeshFilterKind, MeshMode,
-    MoonshineVertex48, Scene, SculptPrimitiveKind, SymmetryFlags, TriangulateMethod, io,
-    primitives, skin::SkinData, zig_abi_version,
+    AttrDomain, AutoMaskFlags, BoneMat3x4, BooleanOp, BrushAlpha, BrushKind, BrushParams,
+    ClothForceKind, ColorFilterKind, DabResult, DirtyRange, DualQuat, EditResult, FalloffCurve,
+    Mesh, MeshFilterKind, MeshMode, MoonshineVertex48, Scene, SculptPrimitiveKind, SymmetryFlags,
+    TriangulateMethod, io, primitives, skin::SkinData, undo::UndoEntry, zig_abi_version,
 };
 
 pub const DM_ABI_VERSION: u32 = 1;
@@ -762,6 +762,21 @@ pub unsafe extern "C" fn dm_sculpt_get_mask_enabled(scene: *const DmScene, mesh_
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_sculpt_set_auto_mask(scene: *mut DmScene, mesh_id: u64, flags: u32) -> i32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.set_auto_mask_flags(AutoMaskFlags(flags));
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_sculpt_get_auto_mask(scene: *const DmScene, mesh_id: u64) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return 0; };
+    mesh.auto_mask_flags().0
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_sculpt_mesh_filter(
     scene: *mut DmScene,
     mesh_id: u64,
@@ -803,6 +818,29 @@ pub unsafe extern "C" fn dm_sculpt_cloth_step(
         _ => ClothForceKind::Gravity,
     };
     mesh.cloth_sim_step(fk, [cx, cy, cz], [dx, dy, dz], radius, strength, substeps)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_sculpt_color_filter(
+    scene: *mut DmScene,
+    mesh_id: u64,
+    filter_kind: u32,
+    r: f32,
+    g: f32,
+    b: f32,
+    a: f32,
+    strength: f32,
+) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    let ck = match filter_kind {
+        1 => ColorFilterKind::Brightness,
+        2 => ColorFilterKind::Contrast,
+        3 => ColorFilterKind::Saturation,
+        4 => ColorFilterKind::Smooth,
+        _ => ColorFilterKind::Fill,
+    };
+    mesh.apply_color_filter(ck, [r, g, b, a], strength)
 }
 
 #[unsafe(no_mangle)]
@@ -5253,6 +5291,12 @@ pub unsafe extern "C" fn dm_mesh_transfer_data(
     let inner = unsafe { &mut (*scene).inner };
     let Some(src) = inner.get(source_id).cloned() else { return 0; };
     let Some(dst) = inner.get_mut(target_id) else { return 0; };
+    dst.undo.push(UndoEntry::FullSnapshot {
+        label: "Data Transfer",
+        geom: dst.geom.clone(),
+        topo: dst.topo.clone(),
+        attrs: dst.attrs.clone(),
+    });
     let max_d = if max_distance > 0.0 && max_distance.is_finite() { Some(max_distance) } else { None };
     dittomesh_core::transfer_mesh_data(&src, dst, dittomesh_core::DataTransferFlags(flags), max_d)
 }
@@ -9591,6 +9635,69 @@ mod paint_archive_tests {
             assert_eq!(dm_shapekey_remove(scene, sk_mesh, 0), 1);
             assert_eq!(dm_shapekey_count(scene, sk_mesh), 0);
             assert_eq!(dm_shapekey_reset_to_basis(scene, sk_mesh), 1);
+
+            dm_scene_destroy(scene);
+        }
+    }
+
+    #[test]
+    fn sculpt_auto_mask_cloth_color_filters_and_data_transfer_ffi_work_end_to_end() {
+        unsafe {
+            let scene = dm_scene_create();
+            let grid = (*scene).inner.add_mesh(primitives::make_grid(2.0, 2.0, 4, 4));
+            assert_eq!(dm_sculpt_get_auto_mask(scene, grid), 0);
+
+            // Enable BOUNDARY_EDGES auto-mask (1 << 3 = 8) and sculpt across the whole plane.
+            assert_eq!(dm_sculpt_set_auto_mask(scene, grid, AutoMaskFlags::BOUNDARY_EDGES.0), 1);
+            assert_eq!(dm_sculpt_get_auto_mask(scene, grid), AutoMaskFlags::BOUNDARY_EDGES.0);
+
+            let before_y = (*scene).inner.get(grid).unwrap().geom.py.clone();
+            let params = DmBrushParams {
+                kind: 0, // Draw
+                falloff: 0,
+                radius: 3.0,
+                strength: 0.5,
+                secondary: 0.0,
+                invert: 0,
+                symmetry: 0,
+                radial_x: 0,
+                radial_y: 0,
+                radial_z: 0,
+            };
+            dm_sculpt_dab(scene, grid, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, &params);
+            dm_sculpt_end_stroke(scene, grid);
+
+            let mesh = (*scene).inner.get(grid).unwrap();
+            let mut moved_interior = 0usize;
+            let mut moved_boundary = 0usize;
+            for v in 0..mesh.geom.vertex_count() {
+                let x = mesh.geom.px[v].abs();
+                let z = mesh.geom.pz[v].abs();
+                let is_boundary = x > 0.99 || z > 0.99;
+                let dy = (mesh.geom.py[v] - before_y[v]).abs();
+                if is_boundary && dy > 1e-5 { moved_boundary += 1; }
+                if !is_boundary && dy > 1e-4 { moved_interior += 1; }
+            }
+            assert_eq!(moved_boundary, 0, "BOUNDARY_EDGES auto-mask must keep all perimeter vertices pinned");
+            assert!(moved_interior > 0, "Interior vertices must still sculpt freely");
+
+            // Cloth filter (Inflate) and Color filter (Fill -> Brightness) + Undo.
+            assert!(dm_sculpt_cloth_step(scene, grid, 1, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.25, 3) > 0);
+            assert!(dm_sculpt_color_filter(scene, grid, 0, 0.2, 0.6, 0.9, 1.0, 1.0) > 0);
+            assert!(dm_sculpt_color_filter(scene, grid, 1, 0.2, 0.0, 0.0, 0.0, 1.0) > 0);
+            let c_after = (*scene).inner.get(grid).unwrap().attrs.color0_vertex().unwrap()[0];
+            assert!((c_after[0] - 0.4).abs() < 1e-3, "expected Fill(0.2) + Brightness(+0.2) ~= 0.4, got {:?}", c_after);
+            assert_eq!(dm_mesh_undo(scene, grid), 1);
+            let c_undone = (*scene).inner.get(grid).unwrap().attrs.color0_vertex().unwrap()[0];
+            assert!((c_undone[0] - 0.2).abs() < 1e-3, "undo should revert Brightness filter back to Fill(0.2)");
+
+            // Cross-topology Data Transfer from colored grid -> denser 6x6 plane + Undo.
+            let target = (*scene).inner.add_mesh(primitives::make_grid(2.0, 2.0, 6, 6));
+            let matched = dm_mesh_transfer_data(scene, grid, target, 0x3F, 0.0);
+            assert_eq!(matched as usize, (*scene).inner.get(target).unwrap().geom.vertex_count());
+            let tc0 = (*scene).inner.get(target).unwrap().attrs.color0_vertex().unwrap()[0];
+            assert!((tc0[0] - 0.2).abs() < 1e-2 && (tc0[2] - 0.9).abs() < 1e-2, "transferred COLOR0 mismatch: {:?}", tc0);
+            assert_eq!(dm_mesh_undo(scene, target), 1);
 
             dm_scene_destroy(scene);
         }

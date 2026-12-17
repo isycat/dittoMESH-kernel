@@ -127,6 +127,8 @@ pub struct SculptStroke {
     pub sym_origin: [f32; 3],
     /// Brush falloff hardness `[0, 1]` packed into Zig SIMD `evalFalloff` (`0` = soft taper, `1` = hard plateau).
     pub falloff_hardness: f32,
+    /// Active Sculpt Auto-Masking bitmask (`AutoMaskFlags`: Topology, Front Faces, Face Sets, Boundary, Cavity).
+    pub auto_mask_flags: crate::sculpt_filters::AutoMaskFlags,
     /// Original pre-stroke leaf positions (keyed by leaf_index -> used both for Grab/Elastic and Undo!).
     saved_pos_leaves: HashMap<u32, LeafPosDelta>,
     /// Original pre-stroke mask leaf snapshots.
@@ -313,6 +315,25 @@ impl SculptStroke {
             }
             total_leaves += hit_leaves.len() as u32;
 
+            let effective_auto_mask: Option<Vec<f32>> = if self.auto_mask_flags.0 != 0
+                && !matches!(params.kind, BrushKind::Mask | BrushKind::FaceSet)
+            {
+                let seed_vert = closest_vertex_in_leaves(geom, pbvh, &hit_leaves, c);
+                let active_face_set = seed_vert
+                    .map(|sv| seed_vertex_face_set(geom, attrs, sv))
+                    .unwrap_or(0);
+                crate::sculpt_filters::compute_auto_mask(
+                    geom,
+                    attrs,
+                    self.auto_mask_flags,
+                    seed_vert,
+                    n_hint,
+                    active_face_set,
+                )
+            } else {
+                None
+            };
+
             // VertexPaint & PaintSmear brushes: paint or smear RGBA `COLOR0` layer directly on PBVH leaves!
             if matches!(params.kind, BrushKind::VertexPaint | BrushKind::PaintSmear) {
                 let vc = geom.vertex_count();
@@ -335,7 +356,9 @@ impl SculptStroke {
                 if params.kind == BrushKind::PaintSmear {
                     geom.ensure_adjacency();
                 }
-                let mask_copy = attrs.active_sculpt_mask().map(|m| m.to_vec());
+                let mask_copy = effective_auto_mask
+                    .clone()
+                    .or_else(|| attrs.active_sculpt_mask().map(|m| m.to_vec()));
                 if let Some(AttrColumn::Vec4(cols)) = attrs.get_mut(AttrDomain::Vertex, semantic::COLOR0) {
                     for &li in &hit_leaves {
                         let leaf = pbvh.leaves[li as usize];
@@ -541,6 +564,7 @@ impl SculptStroke {
             let results = dispatch_leaves_parallel(
                 geom,
                 attrs,
+                effective_auto_mask.as_deref(),
                 pbvh,
                 &hit_leaves,
                 &self.saved_pos_leaves,
@@ -851,6 +875,46 @@ fn sample_area(
     }
 }
 
+fn closest_vertex_in_leaves(
+    geom: &GeometryStore,
+    pbvh: &Pbvh,
+    hit_leaves: &[u32],
+    center: [f32; 3],
+) -> Option<u32> {
+    let mut best_v: Option<u32> = None;
+    let mut best_d2 = f32::INFINITY;
+    for &li in hit_leaves {
+        let leaf = pbvh.leaves[li as usize];
+        let s = leaf.vert_start as usize;
+        let cnt = leaf.vert_count as usize;
+        for v in s..(s + cnt) {
+            let dx = geom.px[v] - center[0];
+            let dy = geom.py[v] - center[1];
+            let dz = geom.pz[v] - center[2];
+            let d2 = dx * dx + dy * dy + dz * dz;
+            if d2 < best_d2 {
+                best_d2 = d2;
+                best_v = Some(v as u32);
+            }
+        }
+    }
+    best_v
+}
+
+fn seed_vertex_face_set(geom: &mut GeometryStore, attrs: &AttributeStore, seed_vert: u32) -> u32 {
+    geom.ensure_vert_tris();
+    let tris = geom.adjacency.tris_of(seed_vert);
+    let Some(&ti) = tris.first() else {
+        return 0;
+    };
+    let fi = geom.tri_to_face.get(ti as usize).copied().unwrap_or(ti) as usize;
+    match attrs.get(AttrDomain::Face, semantic::FACE_SET) {
+        Some(AttrColumn::I32(fsets)) => fsets.get(fi).copied().unwrap_or(0) as u32,
+        Some(AttrColumn::U32(fsets)) => fsets.get(fi).copied().unwrap_or(0),
+        _ => 0,
+    }
+}
+
 /// Lock-free parallel leaf dispatcher over disjoint PBVH vertex ranges.
 /// Because PBVH leaves partition `[0..vertex_count)` into strictly non-overlapping intervals,
 /// parallel workers write to disjoint sub-slices with ZERO locks and ZERO atomics.
@@ -858,6 +922,7 @@ fn sample_area(
 fn dispatch_leaves_parallel(
     geom: &mut GeometryStore,
     attrs: &AttributeStore,
+    override_mask: Option<&[f32]>,
     pbvh: &Pbvh,
     hit_leaves: &[u32],
     saved_pos: &HashMap<u32, LeafPosDelta>,
@@ -873,8 +938,8 @@ fn dispatch_leaves_parallel(
     disp_strength: f32,
 ) -> Vec<ZigAabbResult> {
     let r2 = params.radius * params.radius;
-    let mask_ptr_addr = attrs
-        .active_sculpt_mask()
+    let mask_ptr_addr = override_mask
+        .or_else(|| attrs.active_sculpt_mask())
         .filter(|m| m.len() == geom.vertex_count())
         .map_or(0usize, |m| m.as_ptr() as usize);
 

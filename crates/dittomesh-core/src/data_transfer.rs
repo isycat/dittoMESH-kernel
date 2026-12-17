@@ -199,7 +199,7 @@ pub fn transfer_mesh_data(
         }
     }
 
-    // 2. UV0
+    // 2. UV0 (supports Vertex UV0 and Corner UV0 fallback with exact barycentric corner interpolation)
     if (flags.0 & DataTransferFlags::UV0) != 0 {
         if let Some(src_uvs) = source.attrs.uv0_vertex().map(|s| s.to_vec()) {
             if src_uvs.len() == svc {
@@ -218,10 +218,28 @@ pub fn transfer_mesh_data(
                     }
                 }
             }
+        } else if let Some(AttrColumn::Vec2(src_cuvs)) = source.attrs.get(AttrDomain::Corner, semantic::UV0) {
+            if src_cuvs.len() == stc * 3 {
+                let src_cuvs = src_cuvs.clone();
+                if let AttrColumn::Vec2(dst) =
+                    target.attrs.ensure_column(AttrDomain::Vertex, semantic::UV0, AttrType::Vec2, tvc)
+                {
+                    for (vi, h) in hits.iter().enumerate() {
+                        let Some((t, w)) = *h else { continue; };
+                        let u0 = src_cuvs[t * 3];
+                        let u1 = src_cuvs[t * 3 + 1];
+                        let u2 = src_cuvs[t * 3 + 2];
+                        dst[vi] = [
+                            u0[0] * w[0] + u1[0] * w[1] + u2[0] * w[2],
+                            u0[1] * w[0] + u1[1] * w[1] + u2[1] * w[2],
+                        ];
+                    }
+                }
+            }
         }
     }
 
-    // 3. COLOR0
+    // 3. COLOR0 (supports Vertex COLOR0 and Corner COLOR0 fallback)
     if (flags.0 & DataTransferFlags::COLOR0) != 0 {
         if let Some(src_cols) = source.attrs.color0_vertex().map(|s| s.to_vec()) {
             if src_cols.len() == svc {
@@ -236,6 +254,25 @@ pub fn transfer_mesh_data(
                         let mut out = [0.0f32; 4];
                         for k in 0..4 {
                             out[k] = src_cols[a][k] * w[0] + src_cols[b][k] * w[1] + src_cols[c][k] * w[2];
+                        }
+                        dst[vi] = out;
+                    }
+                }
+            }
+        } else if let Some(AttrColumn::Vec4(src_ccols)) = source.attrs.get(AttrDomain::Corner, semantic::COLOR0) {
+            if src_ccols.len() == stc * 3 {
+                let src_ccols = src_ccols.clone();
+                if let AttrColumn::Vec4(dst) =
+                    target.attrs.ensure_column(AttrDomain::Vertex, semantic::COLOR0, AttrType::Vec4, tvc)
+                {
+                    for (vi, h) in hits.iter().enumerate() {
+                        let Some((t, w)) = *h else { continue; };
+                        let c0 = src_ccols[t * 3];
+                        let c1 = src_ccols[t * 3 + 1];
+                        let c2 = src_ccols[t * 3 + 2];
+                        let mut out = [0.0f32; 4];
+                        for k in 0..4 {
+                            out[k] = c0[k] * w[0] + c1[k] * w[1] + c2[k] * w[2];
                         }
                         dst[vi] = out;
                     }
