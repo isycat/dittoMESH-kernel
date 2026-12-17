@@ -2507,6 +2507,68 @@ impl MaterialLayerStack {
         (rects.len() as u32, ch_mask)
     }
 
+    /// Packs registered OpenPBR secondary-lobe custom channels (`Coat`, `Coat Roughness`, `Sheen`/`Fuzz`, `Subsurface`)
+    /// into a Y-flipped ARGB `u32` buffer (`A=subsurface, R=coat_weight, G=coat_roughness, B=fuzz_weight`) over `rects`,
+    /// and optionally writes `Opacity` into `out_base`'s alpha byte. Returns `false` in O(1) when no OpenPBR lobe
+    /// custom channels are registered on this stack.
+    pub fn pack_openpbr_lobes_argb_flipped(
+        &self,
+        out_openpbr: &mut [u32],
+        mut out_base: Option<&mut [u32]>,
+        rects: &[[u32; 4]],
+    ) -> bool {
+        let find = |names: &[&str]| -> Option<&[ [f32; 4] ]> {
+            self.composite.custom.iter().find_map(|(k, v)| {
+                let kl = k.to_ascii_lowercase();
+                if names.iter().any(|&n| kl == n) { Some(v.data.as_slice()) } else { None }
+            })
+        };
+        let coat = find(&["coat", "clearcoat"]);
+        let coat_r = find(&["coat_roughness", "coat roughness", "clearcoat_roughness"]);
+        let fuzz = find(&["sheen", "fuzz"]);
+        let sss = find(&["subsurface"]);
+        let opacity = find(&["opacity"]);
+        if coat.is_none() && coat_r.is_none() && fuzz.is_none() && sss.is_none() && opacity.is_none() {
+            return false;
+        }
+        let w = self.width;
+        let h = self.height;
+        let wu = w as usize;
+        let needed = wu * (h as usize);
+        if out_openpbr.len() < needed {
+            return false;
+        }
+        let has_lobes = coat.is_some() || coat_r.is_some() || fuzz.is_some() || sss.is_some();
+        for &[rx0, ry0, rx1, ry1] in rects {
+            let x0 = rx0.min(w) as usize;
+            let x1 = rx1.min(w) as usize;
+            let y0 = ry0.min(h);
+            let y1 = ry1.min(h);
+            for y in y0..y1 {
+                let src_row = (y as usize) * wu;
+                let dst_row = ((h - 1 - y) as usize) * wu;
+                for x in x0..x1 {
+                    let si = src_row + x;
+                    let di = dst_row + x;
+                    if has_lobes {
+                        let cw = coat.map_or(0u32, |d| linear_to_u8(d[si][0]));
+                        let cr = coat_r.map_or(26u32, |d| linear_to_u8(d[si][0])); // default 0.10
+                        let fw = fuzz.map_or(0u32, |d| linear_to_u8(d[si][0]));
+                        let sw = sss.map_or(0u32, |d| linear_to_u8(d[si][0]));
+                        out_openpbr[di] = (sw << 24) | (cw << 16) | (cr << 8) | fw;
+                    }
+                    if let (Some(op_d), Some(base_s)) = (opacity, out_base.as_deref_mut()) {
+                        if di < base_s.len() {
+                            let a = linear_to_u8(op_d[si][0]);
+                            base_s[di] = (a << 24) | (base_s[di] & 0x00FF_FFFF);
+                        }
+                    }
+                }
+            }
+        }
+        has_lobes
+    }
+
     /// Creates a stack configured for explicit bit depth (`U16Unorm`, `F16Half`, `F32Float`, etc.) and color space (`AcesCg`, etc.).
     pub fn new_with_color(width: u32, height: u32, color_depth: ColorDepth, color_space: ColorSpace) -> Self {
         let mut s = Self::new(width, height);

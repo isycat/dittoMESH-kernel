@@ -435,7 +435,25 @@ pub fn export_glb_scene_with_pbr(
             tex_idx
         };
 
-        let bc_tex = push_tex(&mut bin, &mut bvs, &set.base_color, true);
+        let find_custom = |names: &[&str]| -> Option<&Tex2D> {
+            set.custom.iter().find_map(|(k, v)| {
+                let kl = k.to_ascii_lowercase();
+                if names.iter().any(|&n| kl == n) { Some(v) } else { None }
+            })
+        };
+        let opacity_custom = find_custom(&["opacity"]);
+        let mut base_for_glb = set.base_color.clone();
+        let mut has_alpha = false;
+        for (i, p) in base_for_glb.data.iter_mut().enumerate() {
+            if let Some(op) = opacity_custom {
+                let a = op.data.get(i).map_or(p[3], |o| o[0]).clamp(0.0, 1.0);
+                p[3] = a;
+            }
+            if p[3] < 0.995 {
+                has_alpha = true;
+            }
+        }
+        let bc_tex = push_tex(&mut bin, &mut bvs, &base_for_glb, true);
         // glTF standard ORM packing: R = AO, G = Roughness, B = Metallic, A = 1
         let mut orm = Tex2D::new(set.roughness.width, set.roughness.height, [1.0, 0.5, 0.0, 1.0]);
         for i in 0..orm.data.len() {
@@ -454,14 +472,65 @@ pub fn export_glb_scene_with_pbr(
             String::new()
         };
 
-        let mat_name = mesh.material_names.first().map(|s| s.as_str()).unwrap_or("Material");
+        let mut used_exts: Vec<&str> = Vec::new();
+        let mut req_exts: Vec<&str> = Vec::new();
         if use_webp {
-            extensions_json = ",\"extensionsUsed\":[\"EXT_texture_webp\"],\"extensionsRequired\":[\"EXT_texture_webp\"]".to_string();
+            used_exts.push("EXT_texture_webp");
+            req_exts.push("EXT_texture_webp");
+        }
+        let mut mat_exts: Vec<String> = Vec::new();
+        if let Some(coat_tex_data) = find_custom(&["coat", "clearcoat"]) {
+            if coat_tex_data.data.iter().any(|p| p[0] > 1e-3) {
+                used_exts.push("KHR_materials_clearcoat");
+                let cc_tex = push_tex(&mut bin, &mut bvs, coat_tex_data, false);
+                let mut cc_fields = format!("\"clearcoatFactor\":1,\"clearcoatTexture\":{{\"index\":{cc_tex}}}");
+                if let Some(cr_data) = find_custom(&["coat_roughness", "coat roughness", "clearcoat_roughness"]) {
+                    let mut cr_g = Tex2D::new(cr_data.width, cr_data.height, [0.0, 0.1, 0.0, 1.0]);
+                    for (dst, src) in cr_g.data.iter_mut().zip(cr_data.data.iter()) {
+                        let v = src[0].clamp(0.0, 1.0);
+                        *dst = [v, v, v, 1.0];
+                    }
+                    let cr_tex = push_tex(&mut bin, &mut bvs, &cr_g, false);
+                    cc_fields.push_str(&format!(
+                        ",\"clearcoatRoughnessFactor\":1,\"clearcoatRoughnessTexture\":{{\"index\":{cr_tex}}}"
+                    ));
+                } else {
+                    cc_fields.push_str(",\"clearcoatRoughnessFactor\":0.1");
+                }
+                mat_exts.push(format!("\"KHR_materials_clearcoat\":{{{cc_fields}}}"));
+            }
+        }
+        if let Some(sheen_data) = find_custom(&["sheen", "fuzz"]) {
+            if sheen_data.data.iter().any(|p| p[0] > 1e-3) {
+                used_exts.push("KHR_materials_sheen");
+                let sh_tex = push_tex(&mut bin, &mut bvs, sheen_data, true);
+                mat_exts.push(format!(
+                    "\"KHR_materials_sheen\":{{\"sheenColorFactor\":[1,1,1],\"sheenRoughnessFactor\":0.5,\"sheenColorTexture\":{{\"index\":{sh_tex}}}}}"
+                ));
+            }
+        }
+        let mat_ext_part = if mat_exts.is_empty() {
+            String::new()
+        } else {
+            format!(",\"extensions\":{{{}}}", mat_exts.join(","))
+        };
+        let alpha_part = if has_alpha { ",\"alphaMode\":\"BLEND\"" } else { "" };
+
+        let mat_name = mesh.material_names.first().map(|s| s.as_str()).unwrap_or("Material");
+        if !used_exts.is_empty() {
+            let u_json: Vec<String> = used_exts.iter().map(|e| format!("\"{e}\"")).collect();
+            let r_part = if req_exts.is_empty() {
+                String::new()
+            } else {
+                let r_json: Vec<String> = req_exts.iter().map(|e| format!("\"{e}\"")).collect();
+                format!(",\"extensionsRequired\":[{}]", r_json.join(","))
+            };
+            extensions_json = format!(",\"extensionsUsed\":[{}]{r_part}", u_json.join(","));
         }
         images_json = format!(",\"images\":[{}]", img_entries.join(","));
         textures_json = format!(",\"textures\":[{}]", tex_entries.join(","));
         materials_json = format!(
-            ",\"materials\":[{{\"name\":\"{}\",\"pbrMetallicRoughness\":{{\"baseColorTexture\":{{\"index\":{bc_tex}}},\"metallicRoughnessTexture\":{{\"index\":{orm_tex}}},\"metallicFactor\":1,\"roughnessFactor\":1}},\"occlusionTexture\":{{\"index\":{orm_tex}}},\"normalTexture\":{{\"index\":{nrm_tex}}}{em_part}}}]",
+            ",\"materials\":[{{\"name\":\"{}\",\"pbrMetallicRoughness\":{{\"baseColorTexture\":{{\"index\":{bc_tex}}},\"metallicRoughnessTexture\":{{\"index\":{orm_tex}}},\"metallicFactor\":1,\"roughnessFactor\":1}},\"occlusionTexture\":{{\"index\":{orm_tex}}},\"normalTexture\":{{\"index\":{nrm_tex}}}{em_part}{alpha_part}{mat_ext_part}}}]",
             json_escape(mat_name)
         );
         prim_mat_suffix = ",\"material\":0".to_string();
@@ -856,6 +925,62 @@ pub fn import_glb_scene(bytes: &[u8]) -> Result<SceneAsset, String> {
                 }
                 if let Some(t) = em {
                     set.emissive = t;
+                }
+                if let Some(exts) = m0.get("extensions") {
+                    if let Some(cc) = exts.get("KHR_materials_clearcoat") {
+                        let cf = cc.get("clearcoatFactor").and_then(Json::as_f64).map_or(0.0, |v| v as f32);
+                        if let Some(ct) = cc
+                            .get("clearcoatTexture")
+                            .and_then(|t| t.get("index"))
+                            .and_then(Json::as_usize)
+                            .and_then(|ti| decode_gltf_tex(ti, false))
+                        {
+                            let mut coat = Tex2D::new(ct.width, ct.height, [0.0, 0.0, 0.0, 1.0]);
+                            for (dst, src) in coat.data.iter_mut().zip(ct.data.iter()) {
+                                let v = (src[0] * cf).clamp(0.0, 1.0);
+                                *dst = [v, v, v, 1.0];
+                            }
+                            set.custom.insert("coat".to_string(), coat);
+                        } else if cf > 1e-4 {
+                            set.custom.insert("coat".to_string(), Tex2D::new(set.base_color.width, set.base_color.height, [cf, cf, cf, 1.0]));
+                        }
+                        let crf = cc.get("clearcoatRoughnessFactor").and_then(Json::as_f64).map_or(0.1, |v| v as f32);
+                        if let Some(crt) = cc
+                            .get("clearcoatRoughnessTexture")
+                            .and_then(|t| t.get("index"))
+                            .and_then(Json::as_usize)
+                            .and_then(|ti| decode_gltf_tex(ti, false))
+                        {
+                            let mut cr = Tex2D::new(crt.width, crt.height, [0.1, 0.1, 0.1, 1.0]);
+                            for (dst, src) in cr.data.iter_mut().zip(crt.data.iter()) {
+                                let v = (src[1] * crf).clamp(0.0, 1.0);
+                                *dst = [v, v, v, 1.0];
+                            }
+                            set.custom.insert("coat_roughness".to_string(), cr);
+                        }
+                    }
+                    if let Some(sh) = exts.get("KHR_materials_sheen") {
+                        if let Some(st) = sh
+                            .get("sheenColorTexture")
+                            .and_then(|t| t.get("index"))
+                            .and_then(Json::as_usize)
+                            .and_then(|ti| decode_gltf_tex(ti, true))
+                        {
+                            let mut sheen = Tex2D::new(st.width, st.height, [0.0, 0.0, 0.0, 1.0]);
+                            for (dst, src) in sheen.data.iter_mut().zip(st.data.iter()) {
+                                let v = src[0].max(src[1]).max(src[2]).clamp(0.0, 1.0);
+                                *dst = [v, v, v, 1.0];
+                            }
+                            set.custom.insert("sheen".to_string(), sheen);
+                        }
+                    }
+                }
+                if m0.get("alphaMode").and_then(Json::as_str).is_some_and(|m| m != "OPAQUE") {
+                    let mut op = Tex2D::new(set.base_color.width, set.base_color.height, [1.0, 1.0, 1.0, 1.0]);
+                    for (dst, src) in op.data.iter_mut().zip(set.base_color.data.iter()) {
+                        *dst = [src[3], src[3], src[3], 1.0];
+                    }
+                    set.custom.insert("opacity".to_string(), op);
                 }
                 pbr_textures = Some(set);
             }
@@ -1985,6 +2110,269 @@ pub fn import_fbx_auto(bytes: &[u8]) -> Result<SceneAsset, String> {
     }
 }
 
+// ============================================================================
+// 5. Academy Software Foundation MaterialX v1.39 OpenPBR Surface v1.0 (`.mtlx`)
+// ============================================================================
+
+/// Typed OpenPBR Surface v1.0 material descriptor for MaterialX (`.mtlx`) interchange.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OpenPbrMaterialDesc {
+    pub name: String,
+    pub base_weight: f32,
+    pub base_color: [f32; 3],
+    pub base_metalness: f32,
+    pub base_diffuse_roughness: f32,
+    pub specular_weight: f32,
+    pub specular_color: [f32; 3],
+    pub specular_roughness: f32,
+    pub specular_ior: f32,
+    pub coat_weight: f32,
+    pub coat_roughness: f32,
+    pub coat_ior: f32,
+    pub coat_darkening: f32,
+    pub fuzz_weight: f32,
+    pub fuzz_roughness: f32,
+    pub fuzz_color: [f32; 3],
+    pub subsurface_weight: f32,
+    pub subsurface_color: [f32; 3],
+    pub emission_luminance: f32,
+    pub emission_color: [f32; 3],
+    pub geometry_opacity: f32,
+}
+
+impl Default for OpenPbrMaterialDesc {
+    fn default() -> Self {
+        Self {
+            name: "OpenPBR_Material".to_string(),
+            base_weight: 1.0,
+            base_color: [0.8, 0.8, 0.8],
+            base_metalness: 0.0,
+            base_diffuse_roughness: 0.0,
+            specular_weight: 1.0,
+            specular_color: [1.0, 1.0, 1.0],
+            specular_roughness: 0.3,
+            specular_ior: 1.5,
+            coat_weight: 0.0,
+            coat_roughness: 0.1,
+            coat_ior: 1.5,
+            coat_darkening: 1.0,
+            fuzz_weight: 0.0,
+            fuzz_roughness: 0.5,
+            fuzz_color: [1.0, 1.0, 1.0],
+            subsurface_weight: 0.0,
+            subsurface_color: [0.8, 0.8, 0.8],
+            emission_luminance: 0.0,
+            emission_color: [1.0, 1.0, 1.0],
+            geometry_opacity: 1.0,
+        }
+    }
+}
+
+impl OpenPbrMaterialDesc {
+    /// Summarizes a composited `PbrTextureSet` (plus OpenPBR custom channels) into an `OpenPbrMaterialDesc`.
+    pub fn from_pbr_set(name: impl Into<String>, set: &PbrTextureSet) -> Self {
+        let mean_rgb = |tex: &Tex2D, fallback: [f32; 3]| -> [f32; 3] {
+            if tex.data.is_empty() {
+                return fallback;
+            }
+            let mut acc = [0.0f64; 3];
+            for p in &tex.data {
+                acc[0] += p[0] as f64;
+                acc[1] += p[1] as f64;
+                acc[2] += p[2] as f64;
+            }
+            let inv = 1.0 / tex.data.len() as f64;
+            [(acc[0] * inv) as f32, (acc[1] * inv) as f32, (acc[2] * inv) as f32]
+        };
+        let mean_scalar = |tex: &Tex2D, ch: usize, fallback: f32| -> f32 {
+            if tex.data.is_empty() {
+                return fallback;
+            }
+            let sum: f64 = tex.data.iter().map(|p| p[ch] as f64).sum();
+            (sum / tex.data.len() as f64) as f32
+        };
+        let custom_scalar = |names: &[&str], fallback: f32| -> f32 {
+            set.custom
+                .iter()
+                .find(|(k, _)| {
+                    let kl = k.to_ascii_lowercase();
+                    names.iter().any(|&n| kl == n)
+                })
+                .map_or(fallback, |(_, t)| mean_scalar(t, 0, fallback))
+        };
+        let bc = mean_rgb(&set.base_color, [0.5, 0.5, 0.5]);
+        let em = mean_rgb(&set.emissive, [0.0, 0.0, 0.0]);
+        let em_lum = em[0].max(em[1]).max(em[2]);
+        let em_col = if em_lum > 1e-5 { [em[0] / em_lum, em[1] / em_lum, em[2] / em_lum] } else { [1.0, 1.0, 1.0] };
+        let rough = mean_scalar(&set.roughness, 0, 0.48);
+        let opacity = custom_scalar(&["opacity"], mean_scalar(&set.base_color, 3, 1.0));
+        Self {
+            name: name.into(),
+            base_weight: 1.0,
+            base_color: bc,
+            base_metalness: mean_scalar(&set.metallic, 0, 0.0).clamp(0.0, 1.0),
+            base_diffuse_roughness: rough.clamp(0.0, 1.0),
+            specular_weight: 1.0,
+            specular_color: [1.0, 1.0, 1.0],
+            specular_roughness: rough.clamp(0.0, 1.0),
+            specular_ior: 1.5,
+            coat_weight: custom_scalar(&["coat", "clearcoat"], 0.0).clamp(0.0, 1.0),
+            coat_roughness: custom_scalar(&["coat_roughness", "coat roughness", "clearcoat_roughness"], 0.1).clamp(0.0, 1.0),
+            coat_ior: 1.5,
+            coat_darkening: 1.0,
+            fuzz_weight: custom_scalar(&["sheen", "fuzz"], 0.0).clamp(0.0, 1.0),
+            fuzz_roughness: 0.5,
+            fuzz_color: [1.0, 1.0, 1.0],
+            subsurface_weight: custom_scalar(&["subsurface"], 0.0).clamp(0.0, 1.0),
+            subsurface_color: bc,
+            emission_luminance: em_lum.max(0.0),
+            emission_color: em_col,
+            geometry_opacity: opacity.clamp(0.0, 1.0),
+        }
+    }
+}
+
+fn xml_escape_attr(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Exports an `OpenPbrMaterialDesc` as a standard MaterialX v1.39 `<open_pbr_surface>` (`.mtlx`) XML document.
+pub fn export_openpbr_materialx(desc: &OpenPbrMaterialDesc) -> String {
+    let safe_name = xml_escape_attr(&desc.name.replace(' ', "_"));
+    let shader_name = format!("SR_{safe_name}");
+    format!(
+        "<?xml version=\"1.0\"?>\n\
+<materialx version=\"1.39\">\n\
+  <open_pbr_surface name=\"{shader_name}\" type=\"surfaceshader\">\n\
+    <input name=\"base_weight\" type=\"float\" value=\"{:.6}\" />\n\
+    <input name=\"base_color\" type=\"color3\" value=\"{:.6}, {:.6}, {:.6}\" />\n\
+    <input name=\"base_metalness\" type=\"float\" value=\"{:.6}\" />\n\
+    <input name=\"base_diffuse_roughness\" type=\"float\" value=\"{:.6}\" />\n\
+    <input name=\"specular_weight\" type=\"float\" value=\"{:.6}\" />\n\
+    <input name=\"specular_color\" type=\"color3\" value=\"{:.6}, {:.6}, {:.6}\" />\n\
+    <input name=\"specular_roughness\" type=\"float\" value=\"{:.6}\" />\n\
+    <input name=\"specular_ior\" type=\"float\" value=\"{:.6}\" />\n\
+    <input name=\"coat_weight\" type=\"float\" value=\"{:.6}\" />\n\
+    <input name=\"coat_roughness\" type=\"float\" value=\"{:.6}\" />\n\
+    <input name=\"coat_ior\" type=\"float\" value=\"{:.6}\" />\n\
+    <input name=\"coat_darkening\" type=\"float\" value=\"{:.6}\" />\n\
+    <input name=\"fuzz_weight\" type=\"float\" value=\"{:.6}\" />\n\
+    <input name=\"fuzz_roughness\" type=\"float\" value=\"{:.6}\" />\n\
+    <input name=\"fuzz_color\" type=\"color3\" value=\"{:.6}, {:.6}, {:.6}\" />\n\
+    <input name=\"subsurface_weight\" type=\"float\" value=\"{:.6}\" />\n\
+    <input name=\"subsurface_color\" type=\"color3\" value=\"{:.6}, {:.6}, {:.6}\" />\n\
+    <input name=\"emission_luminance\" type=\"float\" value=\"{:.6}\" />\n\
+    <input name=\"emission_color\" type=\"color3\" value=\"{:.6}, {:.6}, {:.6}\" />\n\
+    <input name=\"geometry_opacity\" type=\"float\" value=\"{:.6}\" />\n\
+  </open_pbr_surface>\n\
+  <surfacematerial name=\"{safe_name}\" type=\"material\">\n\
+    <input name=\"surfaceshader\" type=\"surfaceshader\" nodename=\"{shader_name}\" />\n\
+  </surfacematerial>\n\
+</materialx>\n",
+        desc.base_weight,
+        desc.base_color[0], desc.base_color[1], desc.base_color[2],
+        desc.base_metalness,
+        desc.base_diffuse_roughness,
+        desc.specular_weight,
+        desc.specular_color[0], desc.specular_color[1], desc.specular_color[2],
+        desc.specular_roughness,
+        desc.specular_ior,
+        desc.coat_weight,
+        desc.coat_roughness,
+        desc.coat_ior,
+        desc.coat_darkening,
+        desc.fuzz_weight,
+        desc.fuzz_roughness,
+        desc.fuzz_color[0], desc.fuzz_color[1], desc.fuzz_color[2],
+        desc.subsurface_weight,
+        desc.subsurface_color[0], desc.subsurface_color[1], desc.subsurface_color[2],
+        desc.emission_luminance,
+        desc.emission_color[0], desc.emission_color[1], desc.emission_color[2],
+        desc.geometry_opacity,
+    )
+}
+
+/// Imports a MaterialX v1.39 `<open_pbr_surface>` (`.mtlx`) document into `OpenPbrMaterialDesc`.
+pub fn import_openpbr_materialx(xml: &str) -> Result<OpenPbrMaterialDesc, String> {
+    let start = xml
+        .find("<open_pbr_surface")
+        .ok_or_else(|| "MaterialX document does not contain <open_pbr_surface>".to_string())?;
+    let end = xml[start..]
+        .find("</open_pbr_surface>")
+        .map(|off| start + off)
+        .ok_or_else(|| "Unclosed <open_pbr_surface> element".to_string())?;
+    let block = &xml[start..end];
+
+    let extract_attr = |tag: &str, attr: &str| -> Option<String> {
+        let needle = format!("{attr}=\"");
+        let pos = tag.find(&needle)? + needle.len();
+        let rest = &tag[pos..];
+        let close = rest.find('"')?;
+        Some(rest[..close].to_string())
+    };
+    let parse_f32 = |s: &str| -> Option<f32> { s.trim().parse::<f32>().ok() };
+    let parse_vec3 = |s: &str| -> Option<[f32; 3]> {
+        let parts: Vec<f32> = s.split(',').filter_map(|p| p.trim().parse::<f32>().ok()).collect();
+        if parts.len() == 3 { Some([parts[0], parts[1], parts[2]]) } else { None }
+    };
+
+    let mut desc = OpenPbrMaterialDesc::default();
+    if let Some(mat_pos) = xml.find("<surfacematerial") {
+        let mat_tag_end = xml[mat_pos..].find('>').map_or(xml.len(), |o| mat_pos + o);
+        if let Some(n) = extract_attr(&xml[mat_pos..mat_tag_end], "name") {
+            desc.name = n;
+        }
+    }
+
+    let mut cursor = 0usize;
+    while let Some(rel) = block[cursor..].find("<input") {
+        let tag_start = cursor + rel;
+        let Some(rel_end) = block[tag_start..].find('>') else {
+            break;
+        };
+        let tag = &block[tag_start..tag_start + rel_end];
+        cursor = tag_start + rel_end + 1;
+        let (Some(name), Some(val)) = (extract_attr(tag, "name"), extract_attr(tag, "value")) else {
+            continue;
+        };
+        match name.as_str() {
+            "base_weight" => if let Some(v) = parse_f32(&val) { desc.base_weight = v; },
+            "base_color" => if let Some(v) = parse_vec3(&val) { desc.base_color = v; },
+            "base_metalness" => if let Some(v) = parse_f32(&val) { desc.base_metalness = v; },
+            "base_diffuse_roughness" => if let Some(v) = parse_f32(&val) { desc.base_diffuse_roughness = v; },
+            "specular_weight" => if let Some(v) = parse_f32(&val) { desc.specular_weight = v; },
+            "specular_color" => if let Some(v) = parse_vec3(&val) { desc.specular_color = v; },
+            "specular_roughness" => if let Some(v) = parse_f32(&val) { desc.specular_roughness = v; },
+            "specular_ior" => if let Some(v) = parse_f32(&val) { desc.specular_ior = v; },
+            "coat_weight" => if let Some(v) = parse_f32(&val) { desc.coat_weight = v; },
+            "coat_roughness" => if let Some(v) = parse_f32(&val) { desc.coat_roughness = v; },
+            "coat_ior" => if let Some(v) = parse_f32(&val) { desc.coat_ior = v; },
+            "coat_darkening" => if let Some(v) = parse_f32(&val) { desc.coat_darkening = v; },
+            "fuzz_weight" => if let Some(v) = parse_f32(&val) { desc.fuzz_weight = v; },
+            "fuzz_roughness" => if let Some(v) = parse_f32(&val) { desc.fuzz_roughness = v; },
+            "fuzz_color" => if let Some(v) = parse_vec3(&val) { desc.fuzz_color = v; },
+            "subsurface_weight" => if let Some(v) = parse_f32(&val) { desc.subsurface_weight = v; },
+            "subsurface_color" => if let Some(v) = parse_vec3(&val) { desc.subsurface_color = v; },
+            "emission_luminance" => if let Some(v) = parse_f32(&val) { desc.emission_luminance = v; },
+            "emission_color" => if let Some(v) = parse_vec3(&val) { desc.emission_color = v; },
+            "geometry_opacity" => if let Some(v) = parse_f32(&val) { desc.geometry_opacity = v; },
+            _ => {}
+        }
+    }
+    Ok(desc)
+}
+
 #[cfg(test)]
 mod webp_glb_tests {
     use super::*;
@@ -2025,5 +2413,63 @@ mod webp_glb_tests {
         assert!((tex_p.base_color.data[0][0] - 0.8).abs() < 0.015);
         assert!((tex_p.metallic.data[0][0] - 0.75).abs() < 0.015);
         assert!((tex_p.roughness.data[0][0] - 0.35).abs() < 0.015);
+    }
+
+    #[test]
+    fn glb_openpbr_clearcoat_sheen_and_opacity_roundtrip() {
+        let mesh = crate::primitives::make_cube(1.0);
+        let mut set = PbrTextureSet::new(8, 8);
+        for p in &mut set.base_color.data {
+            *p = [0.6, 0.2, 0.15, 1.0];
+        }
+        set.custom.insert("Coat".into(), Tex2D::new(8, 8, [0.85, 0.85, 0.85, 1.0]));
+        set.custom.insert("Coat Roughness".into(), Tex2D::new(8, 8, [0.15, 0.15, 0.15, 1.0]));
+        set.custom.insert("Sheen".into(), Tex2D::new(8, 8, [0.7, 0.7, 0.7, 1.0]));
+        set.custom.insert("Opacity".into(), Tex2D::new(8, 8, [0.5, 0.5, 0.5, 1.0]));
+
+        let glb = export_glb_scene_with_pbr(&mesh, None, &[], Some(&set), false);
+        let json_len = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+        let json_str = std::str::from_utf8(&glb[20..20 + json_len]).unwrap();
+        assert!(json_str.contains("KHR_materials_clearcoat"));
+        assert!(json_str.contains("KHR_materials_sheen"));
+        assert!(json_str.contains("\"alphaMode\":\"BLEND\""));
+
+        let imported = import_glb_scene(&glb).expect("import OpenPBR GLB");
+        let tex = imported.pbr_textures.expect("decoded OpenPBR textures");
+        assert!((tex.custom["coat"].data[0][0] - 0.85).abs() < 0.02);
+        assert!((tex.custom["coat_roughness"].data[0][0] - 0.15).abs() < 0.02);
+        assert!((tex.custom["sheen"].data[0][0] - 0.7).abs() < 0.02);
+        assert!((tex.custom["opacity"].data[0][0] - 0.5).abs() < 0.02);
+    }
+
+    #[test]
+    fn materialx_openpbr_surface_v1_roundtrip() {
+        let mut set = PbrTextureSet::new(4, 4);
+        for i in 0..16 {
+            set.base_color.data[i] = [0.72, 0.31, 0.18, 1.0];
+            set.metallic.data[i] = [0.25, 0.25, 0.25, 1.0];
+            set.roughness.data[i] = [0.42, 0.42, 0.42, 1.0];
+            set.emissive.data[i] = [0.6, 0.3, 0.0, 1.0];
+        }
+        set.custom.insert("Coat".into(), Tex2D::new(4, 4, [0.9, 0.9, 0.9, 1.0]));
+        set.custom.insert("Sheen".into(), Tex2D::new(4, 4, [0.4, 0.4, 0.4, 1.0]));
+        set.custom.insert("Subsurface".into(), Tex2D::new(4, 4, [0.65, 0.65, 0.65, 1.0]));
+        set.custom.insert("Opacity".into(), Tex2D::new(4, 4, [0.8, 0.8, 0.8, 1.0]));
+
+        let desc = OpenPbrMaterialDesc::from_pbr_set("Lacquered Jade", &set);
+        let xml = export_openpbr_materialx(&desc);
+        assert!(xml.contains("<materialx version=\"1.39\">"));
+        assert!(xml.contains("<open_pbr_surface"));
+
+        let parsed = import_openpbr_materialx(&xml).expect("parse OpenPBR MaterialX");
+        assert_eq!(parsed.name, "Lacquered_Jade");
+        assert!((parsed.base_color[0] - 0.72).abs() < 1e-4);
+        assert!((parsed.base_metalness - 0.25).abs() < 1e-4);
+        assert!((parsed.specular_roughness - 0.42).abs() < 1e-4);
+        assert!((parsed.coat_weight - 0.9).abs() < 1e-4);
+        assert!((parsed.fuzz_weight - 0.4).abs() < 1e-4);
+        assert!((parsed.subsurface_weight - 0.65).abs() < 1e-4);
+        assert!((parsed.emission_luminance - 0.6).abs() < 1e-4);
+        assert!((parsed.geometry_opacity - 0.8).abs() < 1e-4);
     }
 }

@@ -7880,6 +7880,70 @@ pub unsafe extern "C" fn dm_mat_stack_pack_dirty_pbr_tiles_argb_flipped(
     cnt as i32
 }
 
+/// Packs OpenPBR secondary-lobe custom channels (`Coat`, `Coat Roughness`, `Sheen`/`Fuzz`, `Subsurface`)
+/// into `out_openpbr_argb` (`A=subsurface, R=coat, G=coat_roughness, B=fuzz`) over the dirty `rects_xywh`
+/// returned by `dm_mat_stack_pack_dirty_pbr_tiles_argb_flipped`, and writes `Opacity` into `out_base_argb`'s alpha.
+/// Returns `1` if any OpenPBR secondary-lobe channel is active, `0` otherwise.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mat_stack_pack_openpbr_lobes_argb_flipped(
+    stack: *const DmMaterialStack,
+    out_openpbr_argb: *mut i32,
+    out_base_argb: *mut i32,
+    pixel_cap: u32,
+    rects_xywh: *const i32,
+    rect_count: u32,
+) -> i32 {
+    if stack.is_null() || out_openpbr_argb.is_null() || rects_xywh.is_null() || rect_count == 0 {
+        return 0;
+    }
+    let st = unsafe { &(*stack).inner };
+    let cap = pixel_cap as usize;
+    let lobe_s = unsafe { std::slice::from_raw_parts_mut(out_openpbr_argb as *mut u32, cap) };
+    let base_s = if out_base_argb.is_null() {
+        None
+    } else {
+        Some(unsafe { std::slice::from_raw_parts_mut(out_base_argb as *mut u32, cap) })
+    };
+    let rc = (rect_count as usize).min(256);
+    let raw_r = unsafe { std::slice::from_raw_parts(rects_xywh, rc * 4) };
+    let mut rects = Vec::with_capacity(rc);
+    for i in 0..rc {
+        let x = raw_r[i * 4].max(0) as u32;
+        let y = raw_r[i * 4 + 1].max(0) as u32;
+        let rw = raw_r[i * 4 + 2].max(0) as u32;
+        let rh = raw_r[i * 4 + 3].max(0) as u32;
+        if rw > 0 && rh > 0 {
+            // Convert Y-flipped output rect back to stack Y coordinates.
+            let sy1 = st.height.saturating_sub(y);
+            let sy0 = sy1.saturating_sub(rh);
+            rects.push([x, sy0, (x + rw).min(st.width), sy1]);
+        }
+    }
+    i32::from(st.pack_openpbr_lobes_argb_flipped(lobe_s, base_s, &rects))
+}
+
+/// Exports the composited MaterialLayerStack as a MaterialX v1.39 `<open_pbr_surface>` (`.mtlx`) UTF-8 XML buffer.
+/// Caller frees the returned buffer with `dm_free_bytes`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mat_stack_export_mtlx(
+    stack: *const DmMaterialStack,
+    material_name: *const std::ffi::c_char,
+    out_len: *mut usize,
+) -> *mut u8 {
+    if stack.is_null() || out_len.is_null() {
+        return std::ptr::null_mut();
+    }
+    let st = unsafe { &(*stack).inner };
+    let name = if material_name.is_null() {
+        "OpenPBR_Material"
+    } else {
+        unsafe { std::ffi::CStr::from_ptr(material_name) }.to_str().unwrap_or("OpenPBR_Material")
+    };
+    let desc = dittomesh_core::io_scene::OpenPbrMaterialDesc::from_pbr_set(name, &st.composite);
+    let xml = dittomesh_core::io_scene::export_openpbr_materialx(&desc);
+    into_boxed_c_bytes(xml.into_bytes(), out_len)
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mat_stack_stroke_count(stack: *const DmMaterialStack) -> u32 {
     if stack.is_null() { return 0; }

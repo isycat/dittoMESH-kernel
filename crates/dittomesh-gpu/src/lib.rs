@@ -23,6 +23,7 @@ pub struct GpuMaterialSlot {
     pub aorm_tex_key: u64,
     pub emissive_tex_key: u64,
     pub normal_tex_key: u64,
+    pub openpbr_tex_key: u64,
     pub udim_cols: i32,
     pub udim_rows: i32,
 }
@@ -170,6 +171,7 @@ struct MeshBgKey {
     aorm: (u64, u64),
     emissive: (u64, u64),
     normal: (u64, u64),
+    openpbr: (u64, u64),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -581,6 +583,7 @@ impl GpuViewport {
                 let aorm_entry = self.textures.get(&slot_cfg.aorm_tex_key);
                 let em_entry = self.textures.get(&slot_cfg.emissive_tex_key);
                 let norm_entry = self.textures.get(&slot_cfg.normal_tex_key);
+                let openpbr_entry = self.textures.get(&slot_cfg.openpbr_tex_key);
 
                 if em_entry.is_some() {
                     any_emissive = true;
@@ -622,7 +625,12 @@ impl GpuViewport {
                         i32::from(em_entry.is_some()),
                         i32::from(norm_entry.is_some()),
                     ],
-                    udim_grid: [slot_cfg.udim_cols.max(1), slot_cfg.udim_rows.max(1), 0, 0],
+                    udim_grid: [
+                        slot_cfg.udim_cols.max(1),
+                        slot_cfg.udim_rows.max(1),
+                        i32::from(openpbr_entry.is_some()),
+                        0,
+                    ],
                 };
                 self.queue.write_buffer(&self.mesh_ubos[ubo_idx], 0, bytemuck::bytes_of(&mesh_u));
 
@@ -631,6 +639,7 @@ impl GpuViewport {
                     aorm: aorm_entry.map_or((0, 0), |e| (slot_cfg.aorm_tex_key, e.alloc_gen)),
                     emissive: em_entry.map_or((0, 0), |e| (slot_cfg.emissive_tex_key, e.alloc_gen)),
                     normal: norm_entry.map_or((0, 0), |e| (slot_cfg.normal_tex_key, e.alloc_gen)),
+                    openpbr: openpbr_entry.map_or((0, 0), |e| (slot_cfg.openpbr_tex_key, e.alloc_gen)),
                 };
                 if !matches!(self.mesh_bgs[ubo_idx], Some((k, _)) if k == bg_key) {
                     let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -667,6 +676,12 @@ impl GpuViewport {
                                 binding: 5,
                                 resource: wgpu::BindingResource::TextureView(
                                     &norm_entry.unwrap_or(&self.defaults.flat_normal).view,
+                                ),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 6,
+                                resource: wgpu::BindingResource::TextureView(
+                                    &openpbr_entry.unwrap_or(&self.defaults.black).view,
                                 ),
                             },
                         ],
@@ -1522,6 +1537,157 @@ mod tests {
         gpu.render_frame(&mut scene, &desc, &[tex_draw], &updated_overlays, &mut pixels)
             .expect("Resized texture frame failed");
         assert_eq!(gpu.mesh_bg_create_count(), 4, "Texture resize allocates new TextureView and refreshes BindGroup");
+    }
+
+    #[test]
+    fn vulkan_or_metal_openpbr_secondary_lobes_coat_fuzz_sss_and_opacity() {
+        let mut gpu = GpuViewport::new().expect("Expected Vulkan or Metal GPU adapter");
+        let mut scene = Scene::new();
+        let sph = scene.add_mesh(dittomesh_core::primitives::make_quad_sphere(1.0, 4));
+        let w = 160u32;
+        let h = 160u32;
+        let eye = [0.0f32, 0.0, 3.0];
+        let desc = GpuFrameDesc {
+            width: w,
+            height: h,
+            view_proj: look_at_persp(eye, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0], 1.0),
+            camera_pos: eye,
+            camera_ortho: 0,
+            camera_view_dir: [0.0, 0.0, 1.0],
+            camera_distance: 3.0,
+            camera_right: [1.0, 0.0, 0.0],
+            grid_minor_step: 0.25,
+            camera_up: [0.0, 1.0, 0.0],
+            grid_fade_radius: 10.0,
+            grid_half_size: [10.0, 10.0],
+            grid_center_xz: [0.0, 0.0],
+            shading_mode: 0,
+            channel_solo: 0,
+            show_grid: 0,
+            bloom: 0,
+            top_color: [0.02, 0.02, 0.03, 1.0],
+            bottom_color: [0.02, 0.02, 0.03, 1.0],
+            outline_color: [0.0; 4],
+            grid_line_color: [0.0; 4],
+            grid_axis_x_color: [0.0; 4],
+            grid_axis_z_color: [0.0; 4],
+        };
+        let ov = GpuOverlayDesc::default();
+
+        // Matte terracotta base (rough=0.95, metal=0.0)
+        let base_px = vec![0xFFB04433u32; 16];
+        let aorm_px = vec![0xFFFFF200u32; 16]; // AO=1, Rough=242/255 (~0.95), Metal=0
+        assert!(gpu.upload_texture_bgra(10, 4, 4, &base_px, 1));
+        assert!(gpu.upload_texture_bgra(11, 4, 4, &aorm_px, 1));
+
+        let render_with_lobes = |gpu: &mut GpuViewport, scene: &mut Scene, base_key: u64, openpbr_key: u64| {
+            let slot = GpuMaterialSlot {
+                base_tex_key: base_key,
+                aorm_tex_key: 11,
+                openpbr_tex_key: openpbr_key,
+                udim_cols: 1,
+                udim_rows: 1,
+                ..Default::default()
+            };
+            let draw = GpuMeshDraw {
+                mesh_id: sph,
+                selected: 0,
+                opacity: 1.0,
+                slots_ptr: &slot,
+                slot_count: 1,
+                _pad: 0,
+            };
+            let mut buf = vec![0u8; (w * h * 4) as usize];
+            gpu.render_frame(scene, &desc, &[draw], &ov, &mut buf).expect("render failed");
+            buf
+        };
+        let luma_at = |buf: &[u8], x: u32, y: u32| -> f32 {
+            let o = ((y * w + x) * 4) as usize;
+            0.2126 * buf[o + 2] as f32 + 0.7152 * buf[o + 1] as f32 + 0.0722 * buf[o] as f32
+        };
+
+        let bare = render_with_lobes(&mut gpu, &mut scene, 10, 0);
+
+        // 1. Coat (R=255, G=16 (~0.06 rough), B=0, A=0): sharp coat highlight peak must exceed bare matte sphere!
+        let coat_px = vec![0x00FF1000u32; 16];
+        assert!(gpu.upload_texture_bgra(12, 4, 4, &coat_px, 1));
+        let coated = render_with_lobes(&mut gpu, &mut scene, 10, 12);
+        let mut bare_peak = 0.0f32;
+        let mut coat_peak = 0.0f32;
+        for y in 20..(h - 20) {
+            for x in 20..(w - 20) {
+                bare_peak = bare_peak.max(luma_at(&bare, x, y));
+                coat_peak = coat_peak.max(luma_at(&coated, x, y));
+            }
+        }
+        assert!(
+            coat_peak > bare_peak + 20.0,
+            "OpenPBR coat must produce crisp specular highlight above matte base (coat_peak={coat_peak}, bare_peak={bare_peak})"
+        );
+
+        // 2. Fuzz / Sheen (R=0, G=0, B=255, A=0): grazing rim must brighten visibly over bare matte sphere.
+        let fuzz_px = vec![0x000000FFu32; 16];
+        assert!(gpu.upload_texture_bgra(13, 4, 4, &fuzz_px, 1));
+        let fuzzed = render_with_lobes(&mut gpu, &mut scene, 10, 13);
+        let mut bare_rim = 0.0f32;
+        let mut fuzz_rim = 0.0f32;
+        let cx = w as f32 * 0.5;
+        let cy = h as f32 * 0.5;
+        let mut rim_n = 0u32;
+        for y in 0..h {
+            for x in 0..w {
+                let r = ((x as f32 - cx).hypot(y as f32 - cy)) / (w as f32 * 0.5);
+                if (0.58..=0.66).contains(&r) {
+                    bare_rim += luma_at(&bare, x, y);
+                    fuzz_rim += luma_at(&fuzzed, x, y);
+                    rim_n += 1;
+                }
+            }
+        }
+        assert!(rim_n > 50);
+        assert!(
+            fuzz_rim / rim_n as f32 > bare_rim / rim_n as f32 + 4.0,
+            "OpenPBR fuzz/sheen must brighten grazing rim (fuzz={}, bare={})",
+            fuzz_rim / rim_n as f32,
+            bare_rim / rim_n as f32,
+        );
+
+        // 3. Subsurface (R=0, G=0, B=0, A=255): shadow terminator (bottom-right) must receive warm wrapped light.
+        let sss_px = vec![0xFF000000u32; 16];
+        assert!(gpu.upload_texture_bgra(14, 4, 4, &sss_px, 1));
+        let sss_img = render_with_lobes(&mut gpu, &mut scene, 10, 14);
+        let mut bare_shadow = 0.0f32;
+        let mut sss_shadow = 0.0f32;
+        let mut sh_n = 0u32;
+        for y in (h / 2 + 10)..(h / 2 + 45) {
+            for x in (w / 2 + 10)..(w / 2 + 45) {
+                let r = ((x as f32 - cx).hypot(y as f32 - cy)) / (w as f32 * 0.5);
+                if r < 0.62 {
+                    bare_shadow += luma_at(&bare, x, y);
+                    sss_shadow += luma_at(&sss_img, x, y);
+                    sh_n += 1;
+                }
+            }
+        }
+        assert!(sh_n > 50);
+        assert!(
+            sss_shadow / sh_n as f32 > bare_shadow / sh_n as f32 + 3.0,
+            "OpenPBR subsurface must warmly wrap light into shadow terminator (sss={}, bare={})",
+            sss_shadow / sh_n as f32,
+            bare_shadow / sh_n as f32,
+        );
+
+        // 4. Opacity cutout (alpha = 0 in base_color): center pixel must discard to dark backdrop!
+        let cutout_px = vec![0x00B04433u32; 16];
+        assert!(gpu.upload_texture_bgra(15, 4, 4, &cutout_px, 1));
+        let cutout = render_with_lobes(&mut gpu, &mut scene, 15, 0);
+        let center_bare = luma_at(&bare, w / 2, h / 2);
+        let center_cutout = luma_at(&cutout, w / 2, h / 2);
+        assert!(center_bare > 40.0);
+        assert!(
+            center_cutout < 12.0,
+            "OpenPBR geometry_opacity=0 must discard to backdrop (center_cutout={center_cutout}, center_bare={center_bare})"
+        );
     }
 
     fn look_at_persp(eye: [f32; 3], target: [f32; 3], up: [f32; 3], aspect: f32) -> [f32; 16] {
