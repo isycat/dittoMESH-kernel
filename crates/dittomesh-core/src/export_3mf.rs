@@ -23,8 +23,9 @@ use crate::scene::Mesh;
 const MAX_AMS_SLOTS: u32 = 16;
 const DEFAULT_FILAMENT_RGB: [u8; 3] = [200, 200, 204];
 const NEAR_DUP_DIST_SQ: f64 = 64.0;
-const BAMBU_APP_NAME: &str = "BambuStudio-01.09.07.52";
-const BAMBU_VERSION: &str = "01.09.07.52";
+const BAMBU_APP_NAME: &str = "BambuStudio-02.00.02.01";
+const BAMBU_VERSION: &str = "02.00.02.01";
+const BAMBU_PLATE_CENTER_MM: f32 = 128.0;
 
 /// Configuration for Bambu Studio / multi-color 3MF export.
 #[derive(Debug, Clone)]
@@ -671,13 +672,15 @@ fn package_3mf_zip(
     scale_to_mm: f32,
 ) -> Vec<u8> {
     let escaped_name = xml_escape(model_name);
+    let (item_tx, item_ty, item_tz) = compute_plate_placement_mm(positions, scale_to_mm);
     let content_types = build_content_types_xml();
     let root_rels = build_root_rels_xml();
     let model_rels = build_model_rels_xml();
     let object_model = build_object_model_xml(positions, tris, tri_slots, palette, scale_to_mm);
-    let root_model = build_root_model_xml(&escaped_name);
-    let model_settings = build_model_settings_xml(&escaped_name);
+    let root_model = build_root_model_xml(&escaped_name, item_tx, item_ty, item_tz);
+    let model_settings = build_model_settings_xml(&escaped_name, tris.len());
     let project_settings = build_project_settings_json(palette);
+    let slice_info = build_slice_info_xml();
 
     let mut zip = ZipWriter::new();
     zip.add_stored("[Content_Types].xml", content_types.as_bytes());
@@ -687,7 +690,33 @@ fn package_3mf_zip(
     zip.add_stored("3D/3dmodel.model", root_model.as_bytes());
     zip.add_stored("Metadata/model_settings.config", model_settings.as_bytes());
     zip.add_stored("Metadata/project_settings.config", project_settings.as_bytes());
+    zip.add_stored("Metadata/slice_info.config", slice_info.as_bytes());
     zip.finish()
+}
+
+/// Centers the Z-up millimeter bounding box on a 256×256 mm build plate with its bottom resting at `z = 0`.
+fn compute_plate_placement_mm(positions: &[[f32; 3]], scale_to_mm: f32) -> (f32, f32, f32) {
+    if positions.is_empty() {
+        return (BAMBU_PLATE_CENTER_MM, BAMBU_PLATE_CENTER_MM, 0.0);
+    }
+    let (mut min_x, mut max_x) = (f32::INFINITY, f32::NEG_INFINITY);
+    let (mut min_y, mut max_y) = (f32::INFINITY, f32::NEG_INFINITY);
+    let mut min_z = f32::INFINITY;
+    for p in positions {
+        let x = p[0] * scale_to_mm;
+        let y = -p[2] * scale_to_mm;
+        let z = p[1] * scale_to_mm;
+        if x < min_x { min_x = x; }
+        if x > max_x { max_x = x; }
+        if y < min_y { min_y = y; }
+        if y > max_y { max_y = y; }
+        if z < min_z { min_z = z; }
+    }
+    (
+        BAMBU_PLATE_CENTER_MM - 0.5 * (min_x + max_x),
+        BAMBU_PLATE_CENTER_MM - 0.5 * (min_y + max_y),
+        -min_z,
+    )
 }
 
 fn build_content_types_xml() -> String {
@@ -733,7 +762,9 @@ fn build_object_model_xml(
          xmlns=\"http://schemas.microsoft.com/3dmanufacturing/core/2015/02\" \
          xmlns:m=\"http://schemas.microsoft.com/3dmanufacturing/material/2015/02\" \
          xmlns:p=\"http://schemas.microsoft.com/3dmanufacturing/production/2015/06\" \
-         xmlns:BambuStudio=\"http://schemas.bambulab.com/package/2021\">\n\
+         xmlns:BambuStudio=\"http://schemas.bambulab.com/package/2021\" \
+         requiredextensions=\"p\">\n\
+         \x20<metadata name=\"BambuStudio:3mfVersion\">1</metadata>\n\
          \x20<resources>\n\
          \x20\x20<m:colorgroup id=\"1\">\n",
     );
@@ -782,7 +813,7 @@ fn build_object_model_xml(
     xml
 }
 
-fn build_root_model_xml(escaped_name: &str) -> String {
+fn build_root_model_xml(escaped_name: &str, tx: f32, ty: f32, tz: f32) -> String {
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
          <model unit=\"millimeter\" xml:lang=\"en-US\" \
@@ -804,25 +835,29 @@ fn build_root_model_xml(escaped_name: &str) -> String {
          \x20</resources>\n\
          \x20<build p:UUID=\"00000004-0000-0000-0000-000000000004\">\n\
          \x20\x20<item objectid=\"2\" p:UUID=\"00000005-0000-0000-0000-000000000005\" \
-         transform=\"1 0 0 0 1 0 0 0 1 0 0 0\" printable=\"1\"/>\n\
+         transform=\"1 0 0 0 1 0 0 0 1 {tx:.5} {ty:.5} {tz:.5}\" printable=\"1\"/>\n\
          \x20</build>\n\
          </model>\n"
     )
 }
 
-fn build_model_settings_xml(escaped_name: &str) -> String {
+fn build_model_settings_xml(escaped_name: &str, face_count: usize) -> String {
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
          <config>\n\
          \x20<object id=\"2\">\n\
          \x20\x20<metadata key=\"name\" value=\"{escaped_name}\"/>\n\
          \x20\x20<metadata key=\"extruder\" value=\"1\"/>\n\
+         \x20\x20<metadata face_count=\"{face_count}\"/>\n\
          \x20\x20<part id=\"1\" subtype=\"normal_part\">\n\
          \x20\x20\x20<metadata key=\"name\" value=\"{escaped_name}\"/>\n\
          \x20\x20\x20<metadata key=\"matrix\" value=\"1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1\"/>\n\
          \x20\x20\x20<metadata key=\"source_file\" value=\"{escaped_name}.3mf\"/>\n\
          \x20\x20\x20<metadata key=\"source_object_id\" value=\"0\"/>\n\
          \x20\x20\x20<metadata key=\"source_volume_id\" value=\"0\"/>\n\
+         \x20\x20\x20<metadata key=\"source_offset_x\" value=\"0\"/>\n\
+         \x20\x20\x20<metadata key=\"source_offset_y\" value=\"0\"/>\n\
+         \x20\x20\x20<metadata key=\"source_offset_z\" value=\"0\"/>\n\
          \x20\x20\x20<metadata key=\"extruder\" value=\"1\"/>\n\
          \x20\x20</part>\n\
          \x20</object>\n\
@@ -840,26 +875,89 @@ fn build_model_settings_xml(escaped_name: &str) -> String {
     )
 }
 
+fn build_slice_info_xml() -> String {
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <config>\n\
+         \x20<header>\n\
+         \x20\x20<header_item key=\"X-BBL-Client-Type\" value=\"slicer\"/>\n\
+         \x20\x20<header_item key=\"X-BBL-Client-Version\" value=\"{BAMBU_VERSION}\"/>\n\
+         \x20</header>\n\
+         </config>\n"
+    )
+}
+
+fn json_str_array(value: &str, count: usize) -> String {
+    vec![format!("\"{value}\""); count].join(", ")
+}
+
 fn build_project_settings_json(palette: &[[u8; 3]]) -> String {
+    let n = palette.len().max(1);
     let colours: Vec<String> = palette
         .iter()
         .map(|c| format!("\"#{:02X}{:02X}{:02X}\"", c[0], c[1], c[2]))
         .collect();
-    let types: Vec<&str> = vec!["\"PLA\""; palette.len()];
-    let settings: Vec<&str> = vec!["\"Bambu PLA Basic @BBL X1C\""; palette.len()];
-    let vendors: Vec<&str> = vec!["\"Bambu Lab\""; palette.len()];
+    let mut flush_matrix = Vec::with_capacity(n * n);
+    for i in 0..n {
+        for j in 0..n {
+            flush_matrix.push(if i == j { "\"0\"" } else { "\"280\"" });
+        }
+    }
+    let flush_vector = json_str_array("140", n * 2);
     format!(
         "{{\n\
+         \x20 \"cool_plate_temp\": [{}],\n\
+         \x20 \"cool_plate_temp_initial_layer\": [{}],\n\
+         \x20 \"eng_plate_temp\": [{}],\n\
+         \x20 \"eng_plate_temp_initial_layer\": [{}],\n\
          \x20 \"filament_colour\": [{}],\n\
-         \x20 \"filament_type\": [{}],\n\
+         \x20 \"filament_density\": [{}],\n\
+         \x20 \"filament_diameter\": [{}],\n\
+         \x20 \"filament_end_gcode\": [{}],\n\
+         \x20 \"filament_ids\": [{}],\n\
+         \x20 \"filament_scarf_seam_type\": [{}],\n\
          \x20 \"filament_settings_id\": [{}],\n\
+         \x20 \"filament_type\": [{}],\n\
          \x20 \"filament_vendor\": [{}],\n\
+         \x20 \"flush_volumes_matrix\": [{}],\n\
+         \x20 \"flush_volumes_vector\": [{}],\n\
+         \x20 \"hot_plate_temp\": [{}],\n\
+         \x20 \"hot_plate_temp_initial_layer\": [{}],\n\
+         \x20 \"nozzle_diameter\": \"0.4\",\n\
+         \x20 \"nozzle_temperature\": [{}],\n\
+         \x20 \"nozzle_temperature_initial_layer\": [{}],\n\
+         \x20 \"print_settings_id\": \"0.20mm Standard @BBL X1C\",\n\
+         \x20 \"printable_area\": [\"0x0\", \"256x0\", \"256x256\", \"0x256\"],\n\
+         \x20 \"printable_height\": \"256\",\n\
+         \x20 \"printer_model\": \"Bambu Lab X1 Carbon\",\n\
+         \x20 \"printer_settings_id\": \"Bambu Lab X1 Carbon 0.4 nozzle\",\n\
+         \x20 \"printer_technology\": \"FFF\",\n\
+         \x20 \"printer_variant\": \"0.4\",\n\
+         \x20 \"textured_plate_temp\": [{}],\n\
+         \x20 \"textured_plate_temp_initial_layer\": [{}],\n\
          \x20 \"version\": \"{BAMBU_VERSION}\"\n\
          }}\n",
+        json_str_array("35", n),
+        json_str_array("35", n),
+        json_str_array("55", n),
+        json_str_array("55", n),
         colours.join(", "),
-        types.join(", "),
-        settings.join(", "),
-        vendors.join(", "),
+        json_str_array("1.24", n),
+        json_str_array("1.75", n),
+        json_str_array(" ", n),
+        json_str_array("", n),
+        json_str_array("none", n),
+        json_str_array("Bambu PLA Basic @BBL X1C", n),
+        json_str_array("PLA", n),
+        json_str_array("Bambu Lab", n),
+        flush_matrix.join(", "),
+        flush_vector,
+        json_str_array("55", n),
+        json_str_array("55", n),
+        json_str_array("220", n),
+        json_str_array("220", n),
+        json_str_array("55", n),
+        json_str_array("55", n),
     )
 }
 
@@ -1055,12 +1153,15 @@ mod tests {
         assert!(entries.contains_key("3D/Objects/object_1.model"));
         assert!(entries.contains_key("Metadata/model_settings.config"));
         assert!(entries.contains_key("Metadata/project_settings.config"));
+        assert!(entries.contains_key("Metadata/slice_info.config"));
 
         let root_xml = &entries["3D/3dmodel.model"];
         assert!(root_xml.contains("BambuStudio:3mfVersion"));
         assert!(root_xml.contains("/3D/Objects/object_1.model"));
+        assert!(root_xml.contains("128.00000 128.00000 50.00000"), "sphere of radius 50mm should sit at plate center z=0: {root_xml}");
 
         let obj_xml = &entries["3D/Objects/object_1.model"];
+        assert!(obj_xml.contains("<metadata name=\"BambuStudio:3mfVersion\">1</metadata>"));
         assert!(obj_xml.contains("<m:colorgroup id=\"1\">"));
         assert!(obj_xml.contains("paint_color=\"8\""), "slot 2 triangles must carry paint_color=\"8\"");
         assert!(obj_xml.contains("paint_color=\"0C\""), "slot 3 triangles must carry paint_color=\"0C\"");
@@ -1068,6 +1169,9 @@ mod tests {
         let proj_json = &entries["Metadata/project_settings.config"];
         assert!(proj_json.contains("\"filament_colour\""));
         assert!(proj_json.contains("\"filament_type\""));
+        assert!(proj_json.contains("\"flush_volumes_matrix\""));
+        assert!(proj_json.contains("\"textured_plate_temp_initial_layer\""));
+        assert!(proj_json.contains("\"printer_settings_id\""));
     }
 
     #[test]
