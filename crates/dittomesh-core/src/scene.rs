@@ -922,7 +922,21 @@ impl Mesh {
         )
     }
 
+    pub fn set_auto_mask_flags(&mut self, flags: AutoMaskFlags) {
+        self.stroke.auto_mask_flags = flags;
+    }
+
+    pub fn auto_mask_flags(&self) -> AutoMaskFlags {
+        self.stroke.auto_mask_flags
+    }
+
     pub fn apply_color_filter(&mut self, kind: ColorFilterKind, param: [f32; 4], strength: f32) -> u32 {
+        self.undo.push(crate::undo::UndoEntry::FullSnapshot {
+            label: "Color Filter",
+            geom: self.geom.clone(),
+            topo: None,
+            attrs: self.attrs.clone(),
+        });
         sculpt_filters::apply_color_filter(&mut self.geom, &mut self.attrs, &mut self.dirty, kind, param, strength)
     }
 

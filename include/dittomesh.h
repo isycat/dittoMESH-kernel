@@ -270,11 +270,17 @@ int32_t dm_sculpt_mask_smooth(DmScene* scene, DmMeshId mesh_id, uint32_t iterati
 int32_t dm_sculpt_mask_grow_shrink(DmScene* scene, DmMeshId mesh_id, uint32_t grow, uint32_t iterations);
 int32_t dm_sculpt_set_mask_enabled(DmScene* scene, DmMeshId mesh_id, uint32_t enabled);
 int32_t dm_sculpt_get_mask_enabled(const DmScene* scene, DmMeshId mesh_id);
+int32_t dm_sculpt_set_auto_mask(DmScene* scene, DmMeshId mesh_id, uint32_t flags);
+uint32_t dm_sculpt_get_auto_mask(const DmScene* scene, DmMeshId mesh_id);
 uint32_t dm_sculpt_mesh_filter(DmScene* scene, DmMeshId mesh_id, uint32_t filter_kind, float strength, uint32_t iterations);
 uint32_t dm_sculpt_cloth_step(
     DmScene* scene, DmMeshId mesh_id, uint32_t force_kind,
     float cx, float cy, float cz, float dx, float dy, float dz,
     float radius, float strength, uint32_t substeps
+);
+uint32_t dm_sculpt_color_filter(
+    DmScene* scene, DmMeshId mesh_id, uint32_t filter_kind,
+    float r, float g, float b, float a, float strength
 );
 uint32_t dm_sculpt_box_mask(DmScene* scene, DmMeshId mesh_id, float min_x, float min_y, float min_z, float max_x, float max_y, float max_z, float value);
 uint32_t dm_sculpt_line_project(DmScene* scene, DmMeshId mesh_id, float ox, float oy, float oz, float nx, float ny, float nz);
