@@ -7,7 +7,6 @@
 use crate::boolean::BooleanOp;
 use crate::edit_b5::{MiterMode, TriangulateMethod};
 use crate::geometry::GeometryStore;
-use crate::ray_bvh::RayBvh;
 use crate::scene::Mesh;
 use crate::sculpt_filters::MeshFilterKind;
 use crate::zig_ffi::{BoneMat3x4, DualQuat};
@@ -82,10 +81,11 @@ pub enum Modifier {
     WeightedNormal {
         keep_sharp: bool,
     },
-    /// Shrinkwrap projection onto target mesh via quantized AVX2 RayBvh.
+    /// Shrinkwrap projection onto target mesh via 16-core nearest-surface or bidirectional RayBvh.
     Shrinkwrap {
         target: GeometryStore,
         offset: f32,
+        mode: u32,
     },
     /// Twist / Bend / Taper / Stretch procedural deformer.
     SimpleDeform {
@@ -398,9 +398,14 @@ fn apply_single_modifier(modifier: &Modifier, mesh: &mut Mesh) {
                 Modifier::WeightedNormal { keep_sharp: _ } => {
                     mesh.compute_weighted_normals(crate::menu_ops::WeightedNormalMode::AreaAndAngle, 1.0);
                 }
-                Modifier::Shrinkwrap { target, offset } => {
-                    if offset.is_finite() {
-                        apply_shrinkwrap(mesh, target, *offset);
+                Modifier::Shrinkwrap { target, offset, mode } => {
+                    if offset.is_finite() && target.tri_count() > 0 {
+                        crate::retopo::shrinkwrap_vertices(
+                            mesh,
+                            target,
+                            *offset,
+                            crate::retopo::ShrinkwrapMode::from_u32(*mode),
+                        );
                     }
                 }
                 Modifier::SimpleDeform { mode, factor, axis } => {
@@ -528,43 +533,6 @@ fn apply_array_modifier(
     mesh.pbvh.invalidate();
     mesh.ray_bvh.invalidate();
     mesh.dirty.mark_all_dirty(mesh.geom.vertex_count() as u32);
-}
-
-fn apply_shrinkwrap(mesh: &mut Mesh, target: &GeometryStore, offset: f32) {
-    if target.tri_count() == 0 {
-        return;
-    }
-    let mut bvh = RayBvh::new();
-    bvh.build(target);
-    let vc = mesh.geom.vertex_count();
-    let max_d = mesh.geom.recompute_aabb().extent().iter().copied().fold(10.0f32, f32::max) * 4.0;
-    for v in 0..vc {
-        let p = [mesh.geom.px[v], mesh.geom.py[v], mesh.geom.pz[v]];
-        let n = [mesh.geom.nx[v], mesh.geom.ny[v], mesh.geom.nz[v]];
-        let dirs = [[-n[0], -n[1], -n[2]], n];
-        let mut best_pos: Option<[f32; 3]> = None;
-        let mut best_n = n;
-        let mut best_d = f32::INFINITY;
-        for d in dirs {
-            if let Some(hit) = bvh.raycast(target, p, d, max_d)
-                && hit.t < best_d
-            {
-                best_d = hit.t;
-                best_pos = Some(hit.position);
-                best_n = hit.normal;
-            }
-        }
-        if let Some(hp) = best_pos {
-            mesh.geom.px[v] = hp[0] + best_n[0] * offset;
-            mesh.geom.py[v] = hp[1] + best_n[1] * offset;
-            mesh.geom.pz[v] = hp[2] + best_n[2] * offset;
-        }
-    }
-    mesh.geom.recompute_normals_full();
-    mesh.geom.recompute_aabb();
-    mesh.pbvh.invalidate();
-    mesh.ray_bvh.invalidate();
-    mesh.dirty.mark_all_dirty(vc as u32);
 }
 
 fn apply_simple_deform(mesh: &mut Mesh, mode: SimpleDeformMode, factor: f32, axis: u32) {

@@ -32,13 +32,13 @@ impl DataTransferFlags {
     pub const ALL: Self = Self(0x3F);
 }
 
-struct ClosestTriHit {
-    tri: usize,
-    bary: [f32; 3],
+pub(crate) struct ClosestTriHit {
+    pub(crate) tri: usize,
+    pub(crate) bary: [f32; 3],
 }
 
 /// Fast uniform spatial hash over source triangles for $O(1)$ local nearest-surface queries.
-struct TriSpatialIndex<'a> {
+pub(crate) struct TriSpatialIndex<'a> {
     geom: &'a GeometryStore,
     cell: f32,
     grid: HashMap<(i32, i32, i32), Vec<u32>>,
@@ -46,7 +46,7 @@ struct TriSpatialIndex<'a> {
 }
 
 impl<'a> TriSpatialIndex<'a> {
-    fn build(geom: &'a GeometryStore) -> Self {
+    pub(crate) fn build(geom: &'a GeometryStore) -> Self {
         let tc = geom.tri_count();
         let ext = geom.aabb.extent();
         let diag = (ext[0] * ext[0] + ext[1] * ext[1] + ext[2] * ext[2]).sqrt().max(1e-3);
@@ -79,7 +79,7 @@ impl<'a> TriSpatialIndex<'a> {
         Self { geom, cell, grid, all_tris: tc }
     }
 
-    fn nearest(&self, p: [f32; 3], max_dist: Option<f32>) -> Option<ClosestTriHit> {
+    pub(crate) fn nearest(&self, p: [f32; 3], max_dist: Option<f32>) -> Option<ClosestTriHit> {
         if self.all_tris == 0 {
             return None;
         }
