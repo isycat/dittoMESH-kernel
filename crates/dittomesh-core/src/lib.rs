@@ -9,6 +9,7 @@ pub mod curves;
 pub mod data_transfer;
 pub mod decimate;
 pub mod dirty;
+pub mod dittomat;
 pub mod edit;
 pub mod edit_advanced;
 pub mod edit_b5;

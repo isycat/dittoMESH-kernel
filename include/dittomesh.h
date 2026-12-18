@@ -1154,6 +1154,68 @@ uint8_t* dm_mat_stack_export_mtlx(const DmMaterialStack* stack, const char* mate
 uint8_t* dm_mesh_export_3mf(const DmScene* scene, DmMeshId mesh_id, const DmMaterialStack* stack, const char* model_name, uint32_t max_colors, float scale_to_mm, uint32_t max_subdiv, size_t* out_len);
 uint32_t dm_mat_stack_stroke_count(const DmMaterialStack* stack);
 
+/* --- 16-Core Procedural .dittomat Layer-Stack Evaluator with Bounded DAG Cache --- */
+typedef struct DmDittoMatEvaluator DmDittoMatEvaluator;
+
+typedef struct DmDittoMatCustomSlot {
+    uint32_t channel_index;
+    float value;
+} DmDittoMatCustomSlot;
+
+typedef struct DmDittoMatEvalLayer {
+    uint32_t kind;
+    uint32_t blend_mode;
+    uint32_t generator;
+    uint32_t mask_kind;
+    uint32_t enable_flags;
+    uint32_t mask_invert;
+    float opacity;
+    float base_r;
+    float base_g;
+    float base_b;
+    float roughness;
+    float metallic;
+    float height;
+    float emissive;
+    float scale;
+    float mask_balance;
+    float mask_contrast;
+    uint32_t custom_offset;
+    uint32_t custom_count;
+    uint32_t _pad;
+} DmDittoMatEvalLayer;
+
+typedef struct DmDittoMatEvalStats {
+    uint64_t cache_hits;
+    uint64_t prefix_layers_reused;
+    uint64_t patterns_computed;
+    uint64_t patterns_reused;
+    uint64_t layers_blended;
+    uint64_t packs_computed;
+} DmDittoMatEvalStats;
+
+DmDittoMatEvaluator* dm_dittomat_eval_create(void);
+void dm_dittomat_eval_destroy(DmDittoMatEvaluator* eval);
+void dm_dittomat_eval_clear_cache(DmDittoMatEvaluator* eval);
+int32_t dm_dittomat_eval_stats(const DmDittoMatEvaluator* eval, DmDittoMatEvalStats* out_stats);
+void dm_dittomat_eval_reset_stats(DmDittoMatEvaluator* eval);
+int32_t dm_dittomat_eval_stack(
+    DmDittoMatEvaluator* eval,
+    uint32_t size,
+    const DmDittoMatEvalLayer* layers_ptr,
+    uint32_t layer_count,
+    const float* custom_defaults_ptr,
+    uint32_t custom_count,
+    const DmDittoMatCustomSlot* custom_slots_ptr,
+    uint32_t custom_slot_count,
+    const int32_t* role_indices_5,
+    int32_t solo_custom_idx,
+    uint32_t* out_base_argb,
+    uint32_t* out_aorm_argb,
+    uint32_t* out_emissive_argb,
+    uint32_t* out_normal_argb,
+    uint32_t* out_openpbr_argb);
+
 #ifdef __cplusplus
 }
 #endif
