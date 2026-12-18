@@ -114,6 +114,7 @@ pub use rigging::{
 };
 pub use scene::{Mesh, MeshMode, Scene};
 pub use sculpt::{BrushAlpha, BrushKind, BrushParams, DabResult, FalloffCurve, SculptStroke, SymmetryFlags};
+pub use sculpt_b5_ext::{alpha_stamp_preset, vdm_preset};
 pub use sculpt_b5::{
     BoundaryDeformMode, CurveLut, DyntopoMode, SculptPrimitiveKind, StrokeConfig, StrokeMode,
     StrokeRunner, TabletInput,

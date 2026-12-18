@@ -1313,6 +1313,75 @@ uint32_t dm_snap_query(
     float max_dist,
     float* out_pos_nrm6);
 
+/* Full Sculpt Asset Toolkit APIs (D3D-37) */
+DmEditResult dm_sculpt_lasso_trim(
+    DmScene* scene,
+    uint64_t mesh_id,
+    const float* poly_uv,
+    uint32_t point_count,
+    float ux, float uy, float uz,
+    float vx, float vy, float vz,
+    uint32_t invert);
+int32_t dm_sculpt_compute_pivot(
+    const DmScene* scene,
+    uint64_t mesh_id,
+    uint32_t mode,
+    uint32_t active_vert,
+    float sx, float sy, float sz,
+    float* out_xyz3);
+uint32_t dm_sculpt_dab_vdm_preset(
+    DmScene* scene,
+    uint64_t mesh_id,
+    uint32_t preset_id,
+    float cx, float cy, float cz,
+    float nx, float ny, float nz,
+    float dx, float dy, float dz,
+    float radius,
+    float strength,
+    float angle,
+    uint32_t invert);
+uint32_t dm_sculpt_dab_textured_preset(
+    DmScene* scene,
+    uint64_t mesh_id,
+    uint32_t preset_id,
+    uint32_t mapping_mode,
+    float cx, float cy, float cz,
+    float nx, float ny, float nz,
+    float dx, float dy, float dz,
+    float radius,
+    float strength,
+    float angle,
+    float scale,
+    uint32_t invert);
+uint32_t dm_sculpt_multi_plane_scrape(
+    DmScene* scene,
+    uint64_t mesh_id,
+    float cx, float cy, float cz,
+    float nx, float ny, float nz,
+    float dx, float dy, float dz,
+    float radius,
+    float strength,
+    float plane_angle_rad,
+    uint32_t invert);
+uint32_t dm_sculpt_boundary_deform(
+    DmScene* scene,
+    uint64_t mesh_id,
+    float cx, float cy, float cz,
+    float nx, float ny, float nz,
+    float dx, float dy, float dz,
+    float radius,
+    float strength,
+    uint32_t mode);
+uint32_t dm_sculpt_scene_project(
+    DmScene* scene,
+    uint64_t mesh_id,
+    uint64_t target_id,
+    float cx, float cy, float cz,
+    float dx, float dy, float dz,
+    float radius,
+    float strength,
+    float max_dist);
+
 #ifdef __cplusplus
 }
 #endif

@@ -909,3 +909,141 @@ fn symmetry_sign_list(sym: SymmetryFlags) -> Vec<[f32; 3]> {
     }
     out
 }
+
+/// Generates a built-in procedural 3D tangent-space VDM stamp (`0=Horn`, `1=Ear`, `2=Scale`, `3=Rivet`).
+pub fn vdm_preset(preset_id: u32, size: u32) -> VdmStamp {
+    let n = size.clamp(16, 128) as usize;
+    let mut vecs = vec![[0.0f32; 3]; n * n];
+    for y in 0..n {
+        let v = (y as f32 / (n - 1) as f32) * 2.0 - 1.0;
+        for x in 0..n {
+            let u = (x as f32 / (n - 1) as f32) * 2.0 - 1.0;
+            let r2 = u * u + v * v;
+            if r2 >= 1.0 {
+                continue;
+            }
+            let r = r2.sqrt();
+            let env = (1.0 - r2) * (1.0 - r2);
+            vecs[y * n + x] = match preset_id {
+                // 0: Curved overhanging horn (strong tangential hook along +T + upward normal!)
+                0 => {
+                    let h = env * 1.1;
+                    let overhang = env * (1.0 - r * 0.4) * 0.65;
+                    [overhang, v * env * 0.15, h]
+                }
+                // 1: Organic ear shell (outer raised helix ridge + inner concave cup)
+                1 => {
+                    let ring = (-(r - 0.55).powi(2) * 18.0).exp() * (0.5 + 0.5 * u).clamp(0.15, 1.0);
+                    let cup = (-(r * r) * 8.0).exp() * -0.45;
+                    [u * ring * 0.35, v * ring * 0.25, (ring * 0.85 + cup) * env]
+                }
+                // 2: Overlapping armor/reptile scale (lifted overhanging front lip)
+                2 => {
+                    let lip = ((v + 0.35).clamp(0.0, 1.0)) * env;
+                    [0.0, lip * 0.55, lip * 0.8]
+                }
+                // 3: Hard-surface raised rivet with recessed collar groove
+                _ => {
+                    let dome = if r < 0.55 { (1.0 - (r / 0.55).powi(2)).sqrt() * 0.75 } else { 0.0 };
+                    let groove = (-(r - 0.68).powi(2) * 65.0).exp() * -0.35;
+                    [u * groove * 0.2, v * groove * 0.2, (dome + groove) * (1.0 - r2).clamp(0.0, 1.0)]
+                }
+            };
+        }
+    }
+    VdmStamp::new(n as u32, n as u32, vecs)
+}
+
+/// Generates a built-in procedural 2D Stencil / Rake / Tiled alpha stamp (`0=RakeLines`, `1=Scales`, `2=Pores`, `3=BrickTile`).
+pub fn alpha_stamp_preset(
+    preset_id: u32,
+    size: u32,
+    mapping: TextureMappingMode,
+    angle: f32,
+    scale: f32,
+) -> BrushTextureStamp {
+    let n = size.clamp(16, 128) as usize;
+    let mut data = vec![0.0f32; n * n];
+    for y in 0..n {
+        let vf = y as f32 / (n - 1) as f32;
+        let v = vf * 2.0 - 1.0;
+        for x in 0..n {
+            let uf = x as f32 / (n - 1) as f32;
+            let u = uf * 2.0 - 1.0;
+            let r2 = u * u + v * v;
+            let mask = if mapping == TextureMappingMode::Tiled { 1.0 } else { (1.0 - r2).clamp(0.0, 1.0) };
+            let val = match preset_id {
+                // 0: Parallel claw / chisel rake grooves perpendicular to stroke direction
+                0 => (0.5 + 0.5 * (vf * std::f32::consts::TAU * 5.0).sin()) * mask,
+                // 1: Diamond / reptile scales
+                1 => {
+                    let sx = (uf * 4.0).fract() - 0.5;
+                    let sy = (vf * 4.0 + if ((uf * 4.0).floor() as i32) % 2 == 0 { 0.0 } else { 0.5 }).fract() - 0.5;
+                    (1.0 - (sx.abs() + sy.abs()) * 2.0).clamp(0.0, 1.0) * mask
+                }
+                // 2: Organic skin pores (multi-frequency cellular dots)
+                2 => {
+                    let gx = (uf * 7.0).sin() * (vf * 7.0).cos();
+                    let gy = ((uf + vf) * 11.0).sin() * ((uf - vf) * 11.0).cos();
+                    ((gx * gy).abs() * 1.4).clamp(0.0, 1.0) * mask
+                }
+                // 3: Beveled brick / tile relief
+                _ => {
+                    let row = (vf * 4.0).floor() as i32;
+                    let bx = (uf * 3.0 + if row % 2 == 0 { 0.0 } else { 0.5 }).fract();
+                    let by = (vf * 4.0).fract();
+                    let edge = bx.min(1.0 - bx).min(by.min(1.0 - by));
+                    (edge * 8.0).clamp(0.0, 1.0) * mask
+                }
+            };
+            data[y * n + x] = val;
+        }
+    }
+    let s = scale.clamp(0.2, 8.0);
+    BrushTextureStamp {
+        width: n as u32,
+        height: n as u32,
+        data,
+        mapping,
+        angle,
+        scale: [s, s],
+        offset: [0.0, 0.0],
+        mid_level: 0.0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::primitives::make_sculpt_grid;
+
+    #[test]
+    fn vdm_horn_creates_tangential_overhang_and_rake_stencil_carves_grooves() {
+        let mut grid = make_sculpt_grid(4.0, 4.0, 24, 24);
+        grid.ensure_pbvh(false);
+        let before_x = grid.geom.px.clone();
+        let before_y = grid.geom.py.clone();
+        let vdm = vdm_preset(0, 32);
+        let params = BrushParams {
+            radius: 1.0,
+            strength: 0.8,
+            falloff: FalloffCurve::Smooth,
+            ..BrushParams::default()
+        };
+        let r_vdm = grid.sculpt_dab_vdm([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0], params, &vdm);
+        assert!(r_vdm.modified_vertices > 20);
+        let max_dx = (0..grid.geom.vertex_count())
+            .map(|i| (grid.geom.px[i] - before_x[i]).abs())
+            .fold(0.0f32, f32::max);
+        let max_dy = (0..grid.geom.vertex_count())
+            .map(|i| (grid.geom.py[i] - before_y[i]).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_dx > 0.05 && max_dy > 0.1, "VDM horn must displace both tangentially ({max_dx}) and normally ({max_dy})");
+
+        let mut grid2 = make_sculpt_grid(4.0, 4.0, 24, 24);
+        grid2.ensure_pbvh(false);
+        let stamp = alpha_stamp_preset(0, 32, TextureMappingMode::Rake, 0.0, 1.0);
+        let r_tex = grid2.sculpt_dab_textured([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0], params, &stamp);
+        assert!(r_tex.modified_vertices > 20);
+    }
+}
