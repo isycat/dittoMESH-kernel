@@ -1218,6 +1218,41 @@ int32_t dm_dittomat_eval_stack(
     uint32_t* out_normal_argb,
     uint32_t* out_openpbr_argb);
 
+/* Surface-snapped Retopology & Empty Mesh creation (D3D-33) */
+uint64_t dm_scene_create_empty_mesh(DmScene* scene);
+int32_t dm_retopo_snap_point(
+    const DmScene* scene,
+    uint64_t target_id,
+    float x,
+    float y,
+    float z,
+    float offset,
+    float* out_pos_nrm6);
+DmEditResult dm_retopo_add_quad(
+    DmScene* scene,
+    uint64_t mesh_id,
+    uint64_t target_id,
+    const float* corners12,
+    float weld_radius,
+    float offset);
+DmEditResult dm_retopo_extrude_edge(
+    DmScene* scene,
+    uint64_t mesh_id,
+    uint64_t target_id,
+    float x,
+    float y,
+    float z,
+    float weld_radius,
+    float offset);
+uint32_t dm_retopo_snap_relax(
+    DmScene* scene,
+    uint64_t mesh_id,
+    uint64_t target_id,
+    float offset,
+    float relax_strength,
+    uint32_t iterations,
+    uint32_t selected_only);
+
 #ifdef __cplusplus
 }
 #endif

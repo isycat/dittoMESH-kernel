@@ -39,6 +39,7 @@ pub mod pool;
 pub mod primitives;
 pub mod ray_bvh;
 pub mod remesh;
+pub mod retopo;
 pub mod rigging;
 pub mod scene;
 pub mod sculpt;
@@ -70,6 +71,10 @@ pub use boolean::{BooleanOp, InfiniteLine, LineClosestResult, LineHit};
 pub use cad_bridge::CadFaceRef;
 pub use curves::{BezierPoint3D, BezierSpline3D, MetaballField, MetaballPrim, NurbsCurve3D, NurbsSurface3D, SplineSample};
 pub use data_transfer::{DataTransferFlags, apply_mesh_transform, closest_point_on_triangle, dual_mesh, transfer_mesh_data};
+pub use retopo::{
+    ShrinkwrapMode, retopo_add_quad, retopo_extrude_boundary_edge, retopo_snap_and_relax,
+    shrinkwrap_vertices, snap_point_to_surface,
+};
 pub use dirty::{DirtyFlags, DirtyRange, DirtyTracker};
 pub use edit::EditResult;
 pub use edit_b5::{MiterMode, TriangulateMethod};
@@ -2888,8 +2893,8 @@ mod tests {
             Modifier::Boolean { op: BooleanOp::Union, operand: empty_g.clone() },
             Modifier::SmoothByAngle { angle_degrees: 30.0 },
             Modifier::WeightedNormal { keep_sharp: true },
-            Modifier::Shrinkwrap { target: empty_g.clone(), offset: 0.0 },
-            Modifier::Shrinkwrap { target: cube_g, offset: 0.05 },
+            Modifier::Shrinkwrap { target: empty_g.clone(), offset: 0.0, mode: 0 },
+            Modifier::Shrinkwrap { target: cube_g, offset: 0.05, mode: 0 },
             Modifier::SimpleDeform { mode: SimpleDeformMode::Twist, factor: f32::NAN, axis: 1 },
             Modifier::Lattice { dims: [0, 0, 0], min: [-1.0; 3], max: [1.0; 3], offsets: Vec::new() },
             Modifier::Weld { threshold: 1e-4 },

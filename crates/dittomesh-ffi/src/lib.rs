@@ -6830,10 +6830,25 @@ pub unsafe extern "C" fn dm_modifier_set_slot(
     p7: f32,
 ) -> i32 {
     if scene.is_null() { return -1; }
-    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return -1; };
-    let Some((name, modifier)) = build_modifier_from_params(kind, p0, p1, p2, p3, p4, p5, p6, p7) else {
-        return -1;
+    let (name, modifier) = if kind == 21 {
+        let target_id = if p0.is_finite() && p0 > 0.0 { p0.round() as u64 } else { 0 };
+        let offset = if p1.is_finite() { p1.clamp(-5.0, 5.0) } else { 0.0 };
+        let mode = if p2.is_finite() { (p2.round() as i32).clamp(0, 1) as u32 } else { 0 };
+        let target_geom = if target_id != 0 && target_id != mesh_id {
+            unsafe { (*scene).inner.get(target_id) }
+                .map(|tm| tm.geom.clone())
+                .unwrap_or_default()
+        } else {
+            dittomesh_core::GeometryStore::default()
+        };
+        ("Shrinkwrap", dittomesh_core::Modifier::Shrinkwrap { target: target_geom, offset, mode })
+    } else {
+        let Some(built) = build_modifier_from_params(kind, p0, p1, p2, p3, p4, p5, p6, p7) else {
+            return -1;
+        };
+        built
     };
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return -1; };
     if idx == u32::MAX {
         let new_idx = mesh.modifiers.push(name, modifier);
         if enabled == 0 {
@@ -6868,6 +6883,134 @@ pub unsafe extern "C" fn dm_modifier_apply_at(scene: *mut DmScene, mesh_id: u64,
         face_count: mesh.topo.as_ref().map_or(mesh.geom.tri_count() as u32, |t| t.live_face_count() as u32),
         tri_count: mesh.geom.tri_count() as u32,
     }
+}
+
+/// Creates a clean empty mesh object in the scene (e.g. for starting a fresh retopology cage).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_scene_create_empty_mesh(scene: *mut DmScene) -> u64 {
+    if scene.is_null() {
+        return 0;
+    }
+    let mesh = dittomesh_core::Mesh::from_parts("Retopo", dittomesh_core::GeometryStore::default(), None);
+    unsafe { (*scene).inner.add_mesh(mesh) }
+}
+
+/// Snaps a 3D point onto the nearest point on `target_id` offset by `offset`, writing `[px, py, pz, nx, ny, nz]`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_retopo_snap_point(
+    scene: *const DmScene,
+    target_id: u64,
+    x: f32,
+    y: f32,
+    z: f32,
+    offset: f32,
+    out_pos_nrm6: *mut f32,
+) -> i32 {
+    if scene.is_null() || out_pos_nrm6.is_null() {
+        return 0;
+    }
+    let Some(target) = (unsafe { (*scene).inner.get(target_id) }) else {
+        return 0;
+    };
+    let Some((pos, nrm)) = dittomesh_core::snap_point_to_surface(&target.geom, [x, y, z], offset) else {
+        return 0;
+    };
+    let out = unsafe { std::slice::from_raw_parts_mut(out_pos_nrm6, 6) };
+    out[0] = pos[0];
+    out[1] = pos[1];
+    out[2] = pos[2];
+    out[3] = nrm[0];
+    out[4] = nrm[1];
+    out[5] = nrm[2];
+    1
+}
+
+/// Adds a surface-snapped, auto-welded quad to `mesh_id` from 4 corners (`corners12`), snapping to `target_id` if nonzero.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_retopo_add_quad(
+    scene: *mut DmScene,
+    mesh_id: u64,
+    target_id: u64,
+    corners12: *const f32,
+    weld_radius: f32,
+    offset: f32,
+) -> EditResult {
+    if scene.is_null() || corners12.is_null() {
+        return EditResult::default();
+    }
+    let sc = unsafe { &mut (*scene).inner };
+    let c = unsafe { std::slice::from_raw_parts(corners12, 12) };
+    let corners = [
+        [c[0], c[1], c[2]],
+        [c[3], c[4], c[5]],
+        [c[6], c[7], c[8]],
+        [c[9], c[10], c[11]],
+    ];
+    let target_geom = if target_id != 0 && target_id != mesh_id {
+        sc.get(target_id).map(|m| m.geom.clone())
+    } else {
+        None
+    };
+    let Some(mesh) = sc.get_mut(mesh_id) else {
+        return EditResult::default();
+    };
+    mesh.push_undo_snapshot("Retopo Add Quad");
+    dittomesh_core::retopo_add_quad(mesh, target_geom.as_ref(), corners, weld_radius, offset)
+}
+
+/// Extrudes a surface-snapped quad from the nearest open boundary edge of `mesh_id` toward `(x, y, z)`.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn dm_retopo_extrude_edge(
+    scene: *mut DmScene,
+    mesh_id: u64,
+    target_id: u64,
+    x: f32,
+    y: f32,
+    z: f32,
+    weld_radius: f32,
+    offset: f32,
+) -> EditResult {
+    if scene.is_null() {
+        return EditResult::default();
+    }
+    let sc = unsafe { &mut (*scene).inner };
+    let target_geom = if target_id != 0 && target_id != mesh_id {
+        sc.get(target_id).map(|m| m.geom.clone())
+    } else {
+        None
+    };
+    let Some(mesh) = sc.get_mut(mesh_id) else {
+        return EditResult::default();
+    };
+    mesh.push_undo_snapshot("Retopo Extrude Edge");
+    dittomesh_core::retopo_extrude_boundary_edge(mesh, target_geom.as_ref(), [x, y, z], weld_radius, offset)
+}
+
+/// Snaps vertices of `mesh_id` onto `target_id` with optional tangential Laplacian relaxation (`relax_strength > 0`).
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn dm_retopo_snap_relax(
+    scene: *mut DmScene,
+    mesh_id: u64,
+    target_id: u64,
+    offset: f32,
+    relax_strength: f32,
+    iterations: u32,
+    selected_only: u32,
+) -> u32 {
+    if scene.is_null() || target_id == 0 || target_id == mesh_id {
+        return 0;
+    }
+    let sc = unsafe { &mut (*scene).inner };
+    let Some(target_geom) = sc.get(target_id).map(|m| m.geom.clone()) else {
+        return 0;
+    };
+    let Some(mesh) = sc.get_mut(mesh_id) else {
+        return 0;
+    };
+    mesh.push_undo_snapshot(if relax_strength > 1e-4 { "Retopo Relax" } else { "Retopo Snap" });
+    dittomesh_core::retopo_snap_and_relax(mesh, &target_geom, offset, relax_strength, iterations, selected_only != 0)
 }
 
 #[unsafe(no_mangle)]
