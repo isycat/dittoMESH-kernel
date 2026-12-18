@@ -1253,6 +1253,38 @@ uint32_t dm_retopo_snap_relax(
     uint32_t iterations,
     uint32_t selected_only);
 
+/* Incremental Procedural Material Graph Evaluator (D3D-34, 46 Substance Designer nodes) */
+typedef struct DmMatGraphRunner DmMatGraphRunner;
+
+typedef struct DmMatGraphNodeDesc {
+    uint32_t kind;
+    int32_t inputs[5];
+    float params[12];
+} DmMatGraphNodeDesc;
+
+typedef struct DmMatGraphEvalStats {
+    uint64_t cache_hits;
+    uint64_t nodes_evaluated;
+    uint64_t nodes_reused;
+    uint64_t packs_computed;
+} DmMatGraphEvalStats;
+
+DmMatGraphRunner* dm_mat_graph_eval_create(void);
+void dm_mat_graph_eval_destroy(DmMatGraphRunner* runner);
+void dm_mat_graph_eval_clear_cache(DmMatGraphRunner* runner);
+int32_t dm_mat_graph_eval_stats(const DmMatGraphRunner* runner, DmMatGraphEvalStats* out_stats);
+void dm_mat_graph_eval_reset_stats(DmMatGraphRunner* runner);
+int32_t dm_mat_graph_eval_sync(
+    DmMatGraphRunner* runner,
+    uint32_t size,
+    const DmMatGraphNodeDesc* nodes_ptr,
+    uint32_t node_count,
+    const int32_t* outputs_7,
+    uint32_t* out_base_argb,
+    uint32_t* out_aorm_argb,
+    uint32_t* out_emissive_argb,
+    uint32_t* out_normal_argb);
+
 #ifdef __cplusplus
 }
 #endif
