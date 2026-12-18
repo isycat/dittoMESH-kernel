@@ -1413,6 +1413,73 @@ uint64_t dm_metaball_field_mesh(
     float threshold,
     float voxel_size);
 
+/* Full Paint Depth APIs (D3D-38) */
+uint32_t dm_mat_stack_layer_hierarchy(
+    const DmMaterialStack* stack,
+    uint32_t idx,
+    uint32_t* out_depth,
+    uint32_t* out_parent_id,
+    uint8_t* out_anchor_utf8,
+    uint32_t anchor_cap);
+uint32_t dm_mat_stack_add_group_layer(
+    DmMaterialStack* stack,
+    const uint8_t* name_utf8,
+    size_t name_len,
+    uint32_t pass_through);
+int32_t dm_mat_stack_group_move_layer(
+    DmMaterialStack* stack,
+    uint32_t layer_id,
+    uint32_t group_id);
+int32_t dm_mat_stack_add_mask_anchor_ref(
+    DmMaterialStack* stack,
+    uint32_t layer_id,
+    const uint8_t* anchor_utf8,
+    size_t anchor_len,
+    uint32_t channel_code,
+    float levels_lo,
+    float levels_hi,
+    uint32_t invert,
+    uint32_t blend_mode,
+    float opacity);
+uint32_t dm_mat_stack_paint_3d_clone(
+    DmMaterialStack* stack,
+    const DmScene* scene,
+    uint64_t mesh_id,
+    uint32_t layer_id,
+    float sx, float sy, float sz,
+    float dx, float dy, float dz,
+    float radius,
+    float strength,
+    uint32_t falloff,
+    uint32_t symmetry_mask);
+uint32_t dm_mat_stack_paint_3d_stencil(
+    DmMaterialStack* stack,
+    const DmScene* scene,
+    uint64_t mesh_id,
+    uint32_t layer_id,
+    float cx, float cy, float cz,
+    float rx, float ry, float rz,
+    float ux, float uy, float uz,
+    float stencil_scale,
+    float stencil_angle_rad,
+    uint32_t pattern_code,
+    uint32_t stencil_w,
+    uint32_t stencil_h,
+    const uint8_t* stencil_rgba,
+    uint32_t channel_mask,
+    float r, float g, float b,
+    float metallic,
+    float roughness,
+    float height,
+    float radius,
+    float strength,
+    uint32_t falloff,
+    uint32_t symmetry_mask);
+uint32_t dm_mat_stack_import_mtlx(
+    DmMaterialStack* stack,
+    const uint8_t* xml_utf8,
+    size_t xml_len);
+
 #ifdef __cplusplus
 }
 #endif

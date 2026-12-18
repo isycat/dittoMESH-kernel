@@ -7571,7 +7571,7 @@ pub unsafe extern "C" fn dm_modifier_apply_all(scene: *mut DmScene, mesh_id: u64
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mat_stack_layer_count(stack: *const DmMaterialStack) -> u32 {
     if stack.is_null() { return 0; }
-    unsafe { (*stack).inner.layers.len() as u32 }
+    unsafe { (*stack).inner.flat_layer_count() as u32 }
 }
 
 #[unsafe(no_mangle)]
@@ -7589,7 +7589,7 @@ pub unsafe extern "C" fn dm_mat_stack_layer_info(
     name_cap: u32,
 ) -> u32 {
     if stack.is_null() { return 0; }
-    let Some(layer) = unsafe { &(*stack).inner }.layers.get(idx as usize) else { return 0; };
+    let Some((layer, _, _)) = unsafe { &(*stack).inner }.flat_layer_at(idx as usize) else { return 0; };
     let kind_code = match layer.kind {
         dittomesh_core::MaterialLayerKind::Fill { .. } => 0u32,
         dittomesh_core::MaterialLayerKind::Paint { .. } => 1u32,
@@ -8729,6 +8729,211 @@ pub unsafe extern "C" fn dm_mesh_export_3mf(
 pub unsafe extern "C" fn dm_mat_stack_stroke_count(stack: *const DmMaterialStack) -> u32 {
     if stack.is_null() { return 0; }
     unsafe { (*stack).inner.recorded_strokes.len() as u32 }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mat_stack_layer_hierarchy(
+    stack: *const DmMaterialStack,
+    idx: u32,
+    out_depth: *mut u32,
+    out_parent_id: *mut u32,
+    out_anchor_utf8: *mut u8,
+    anchor_cap: u32,
+) -> u32 {
+    if stack.is_null() { return 0; }
+    let Some((layer, depth, parent_id)) = unsafe { &(*stack).inner }.flat_layer_at(idx as usize) else {
+        return 0;
+    };
+    if !out_depth.is_null() { unsafe { *out_depth = depth; } }
+    if !out_parent_id.is_null() { unsafe { *out_parent_id = parent_id; } }
+    match layer.anchor_name.as_deref() {
+        Some(anchor) => unsafe { copy_utf8_to_c(anchor, out_anchor_utf8, anchor_cap) },
+        None => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mat_stack_add_group_layer(
+    stack: *mut DmMaterialStack,
+    name_utf8: *const u8,
+    name_len: usize,
+    pass_through: u32,
+) -> u32 {
+    if stack.is_null() { return 0; }
+    let name = if !name_utf8.is_null() && name_len > 0 {
+        let bytes = unsafe { std::slice::from_raw_parts(name_utf8, name_len) };
+        String::from_utf8_lossy(bytes).trim().to_string()
+    } else {
+        "Group".to_string()
+    };
+    unsafe { (*stack).inner.add_group_layer(if name.is_empty() { "Group".into() } else { name }, Vec::new(), pass_through != 0) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mat_stack_group_move_layer(
+    stack: *mut DmMaterialStack,
+    layer_id: u32,
+    group_id: u32,
+) -> i32 {
+    if stack.is_null() { return 0; }
+    i32::from(unsafe { (*stack).inner.move_layer_into_group(layer_id, group_id) })
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn dm_mat_stack_add_mask_anchor_ref(
+    stack: *mut DmMaterialStack,
+    layer_id: u32,
+    anchor_utf8: *const u8,
+    anchor_len: usize,
+    channel_code: u32,
+    levels_lo: f32,
+    levels_hi: f32,
+    invert: u32,
+    blend_mode: u32,
+    opacity: f32,
+) -> i32 {
+    if stack.is_null() || anchor_utf8.is_null() || anchor_len == 0 { return 0; }
+    let bytes = unsafe { std::slice::from_raw_parts(anchor_utf8, anchor_len) };
+    let Ok(name) = std::str::from_utf8(bytes) else { return 0; };
+    let st = unsafe { &mut (*stack).inner };
+    let Some(layer) = st.get_layer_mut(layer_id) else { return 0; };
+    let channel = match channel_code {
+        1 => dittomesh_core::AnchorChannel::BaseColor,
+        2 => dittomesh_core::AnchorChannel::Height,
+        3 => dittomesh_core::AnchorChannel::Roughness,
+        4 => dittomesh_core::AnchorChannel::Metallic,
+        _ => dittomesh_core::AnchorChannel::Mask,
+    };
+    layer.mask.push_effect(
+        dittomesh_core::MaskEffectOp::AnchorRef {
+            anchor_name: name.to_string(),
+            channel,
+            levels_lo,
+            levels_hi,
+            invert: invert != 0,
+        },
+        dittomesh_core::LayerBlendMode::from_u32(blend_mode),
+        opacity.clamp(0.0, 1.0),
+    );
+    st.invalidate_layer_caches();
+    st.mark_full_dirty();
+    1
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn dm_mat_stack_paint_3d_clone(
+    stack: *mut DmMaterialStack,
+    scene: *const DmScene,
+    mesh_id: u64,
+    layer_id: u32,
+    sx: f32, sy: f32, sz: f32,
+    dx: f32, dy: f32, dz: f32,
+    radius: f32,
+    strength: f32,
+    falloff: u32,
+    symmetry_mask: u32,
+) -> u32 {
+    if stack.is_null() || scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return 0; };
+    let st = unsafe { &mut (*stack).inner };
+    let sym = dittomesh_core::SymmetryFlags(symmetry_mask);
+    let sym_origin = st.brush_sym_origin;
+    let radial_count = st.brush_radial_count;
+    let radial_axis = st.brush_radial_axis;
+    st.paint_3d_clone_dab(
+        mesh,
+        layer_id,
+        [sx, sy, sz],
+        [dx, dy, dz],
+        radius,
+        strength,
+        falloff_from_u32(falloff),
+        sym,
+        sym_origin,
+        radial_count,
+        radial_axis,
+    )
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn dm_mat_stack_paint_3d_stencil(
+    stack: *mut DmMaterialStack,
+    scene: *const DmScene,
+    mesh_id: u64,
+    layer_id: u32,
+    cx: f32, cy: f32, cz: f32,
+    rx: f32, ry: f32, rz: f32,
+    ux: f32, uy: f32, uz: f32,
+    stencil_scale: f32,
+    stencil_angle_rad: f32,
+    pattern_code: u32,
+    stencil_w: u32,
+    stencil_h: u32,
+    stencil_rgba: *const u8,
+    channel_mask: u32,
+    r: f32, g: f32, b: f32,
+    metallic: f32,
+    roughness: f32,
+    height: f32,
+    radius: f32,
+    strength: f32,
+    falloff: u32,
+    symmetry_mask: u32,
+) -> u32 {
+    if stack.is_null() || scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return 0; };
+    let st = unsafe { &mut (*stack).inner };
+    let rgba_slice = if !stencil_rgba.is_null() && stencil_w > 0 && stencil_h > 0 {
+        let len = (stencil_w as usize)
+            .saturating_mul(stencil_h as usize)
+            .saturating_mul(4);
+        Some(unsafe { std::slice::from_raw_parts(stencil_rgba, len) })
+    } else {
+        None
+    };
+    let brush = dittomesh_core::MultiChannelBrush {
+        channels: dittomesh_core::PbrChannelMask(channel_mask),
+        base_color: [r, g, b, 1.0],
+        metallic,
+        roughness,
+        height,
+        emissive: st.brush_emissive,
+        radius,
+        strength,
+        falloff: falloff_from_u32(falloff),
+        symmetry: dittomesh_core::SymmetryFlags(symmetry_mask),
+        front_face_normal: st.brush_front_face,
+        front_face_min_dot: 0.05,
+    };
+    st.paint_3d_stencil_dab(
+        mesh,
+        layer_id,
+        [cx, cy, cz],
+        [rx, ry, rz],
+        [ux, uy, uz],
+        stencil_scale,
+        stencil_angle_rad,
+        pattern_code,
+        stencil_w,
+        stencil_h,
+        rgba_slice,
+        brush,
+    )
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mat_stack_import_mtlx(
+    stack: *mut DmMaterialStack,
+    xml_utf8: *const u8,
+    xml_len: usize,
+) -> u32 {
+    if stack.is_null() || xml_utf8.is_null() || xml_len == 0 { return 0; }
+    let bytes = unsafe { std::slice::from_raw_parts(xml_utf8, xml_len) };
+    let Ok(xml) = std::str::from_utf8(bytes) else { return 0; };
+    unsafe { (*stack).inner.import_openpbr_materialx_layer(xml).unwrap_or(0) }
 }
 
 #[cfg(test)]
