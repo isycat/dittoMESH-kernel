@@ -1382,6 +1382,36 @@ uint32_t dm_sculpt_scene_project(
     float strength,
     float max_dist);
 
+/* Curves/Splines, Rational NURBS & Metaballs APIs (D3D-36) */
+uint64_t dm_curve_bezier_mesh(
+    DmScene* scene,
+    uint64_t target_mesh_id,
+    const float* points_xyzrt,
+    uint32_t point_count,
+    uint32_t cyclic,
+    uint32_t samples_per_seg,
+    float base_radius,
+    uint32_t sides,
+    uint32_t profile_kind,
+    uint32_t fill_caps);
+uint64_t dm_nurbs_surface_mesh(
+    DmScene* scene,
+    uint64_t target_mesh_id,
+    uint32_t nu,
+    uint32_t nv,
+    uint32_t degree_u,
+    uint32_t degree_v,
+    const float* grid_xyzw,
+    uint32_t res_u,
+    uint32_t res_v);
+uint64_t dm_metaball_field_mesh(
+    DmScene* scene,
+    uint64_t target_mesh_id,
+    const float* prims_f32_10,
+    uint32_t prim_count,
+    float threshold,
+    float voxel_size);
+
 #ifdef __cplusplus
 }
 #endif

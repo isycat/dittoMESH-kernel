@@ -7321,6 +7321,129 @@ pub unsafe extern "C" fn dm_sculpt_scene_project(
     mesh.sculpt_scene_project_dab(&target_clone, [cx, cy, cz], [dx, dy, dz], params, max_dist.max(0.05)).modified_vertices
 }
 
+fn upsert_generated_mesh(scene: &mut dittomesh_core::Scene, target_mesh_id: u64, generated: dittomesh_core::Mesh) -> u64 {
+    if target_mesh_id != 0
+        && let Some(existing) = scene.get_mut(target_mesh_id)
+    {
+        existing.geom = generated.geom;
+        existing.topo = generated.topo;
+        existing.attrs = generated.attrs;
+        existing.pbvh.invalidate();
+        existing.ray_bvh.invalidate();
+        existing.dirty.mark_all_dirty(existing.geom.vertex_count() as u32);
+        return target_mesh_id;
+    }
+    scene.add_mesh(generated)
+}
+
+/// Evaluates a 3D Cubic Bézier Spline with per-point `[x, y, z, radius, tilt]` and bevel profile
+/// (`0=Circle, 1=Square, 2=Ribbon, 3=Star`) into a quad mesh with UV0. Updates `target_mesh_id` if non-zero.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn dm_curve_bezier_mesh(
+    scene: *mut DmScene,
+    target_mesh_id: u64,
+    points_xyzrt: *const f32,
+    point_count: u32,
+    cyclic: u32,
+    samples_per_seg: u32,
+    base_radius: f32,
+    sides: u32,
+    profile_kind: u32,
+    fill_caps: u32,
+) -> u64 {
+    if scene.is_null() || points_xyzrt.is_null() || point_count < 2 {
+        return DM_INVALID_MESH_ID;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(points_xyzrt, (point_count as usize) * 5) };
+    let mut spline = dittomesh_core::BezierSpline3D::new(cyclic != 0);
+    for c in slice.chunks_exact(5) {
+        let mut pt = dittomesh_core::BezierPoint3D::new([c[0], c[1], c[2]], [c[0], c[1], c[2]], [c[0], c[1], c[2]]);
+        pt.radius = c[3].max(0.02);
+        pt.tilt = c[4];
+        spline.points.push(pt);
+    }
+    spline.recompute_auto_handles();
+    let r = base_radius.max(0.005);
+    let sps = samples_per_seg.clamp(2, 64);
+    let mesh = match profile_kind {
+        1 => spline.sweep_profile(sps, &[[-r, -r], [r, -r], [r, r], [-r, r]], fill_caps != 0),
+        2 => spline.sweep_profile(sps, &[[-r, -r * 0.18], [r, -r * 0.18], [r, r * 0.18], [-r, r * 0.18]], fill_caps != 0),
+        3 => {
+            let mut star = Vec::with_capacity(10);
+            for i in 0..10 {
+                let a = (i as f32 / 10.0) * std::f32::consts::TAU;
+                let rad = if i % 2 == 0 { r } else { r * 0.45 };
+                star.push([a.cos() * rad, a.sin() * rad]);
+            }
+            spline.sweep_profile(sps, &star, fill_caps != 0)
+        }
+        _ => spline.to_tube_mesh(sps, r, sides.clamp(3, 64), fill_caps != 0),
+    };
+    upsert_generated_mesh(unsafe { &mut (*scene).inner }, target_mesh_id, mesh)
+}
+
+/// Evaluates a rational tensor-product NURBS surface (`nu * nv` control points `[x, y, z, w]`)
+/// into a smooth quad mesh with continuous UV0. Updates `target_mesh_id` if non-zero.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn dm_nurbs_surface_mesh(
+    scene: *mut DmScene,
+    target_mesh_id: u64,
+    nu: u32,
+    nv: u32,
+    degree_u: u32,
+    degree_v: u32,
+    grid_xyzw: *const f32,
+    res_u: u32,
+    res_v: u32,
+) -> u64 {
+    if scene.is_null() || grid_xyzw.is_null() || nu < 2 || nv < 2 {
+        return DM_INVALID_MESH_ID;
+    }
+    let total = (nu as usize) * (nv as usize);
+    let slice = unsafe { std::slice::from_raw_parts(grid_xyzw, total * 4) };
+    let grid: Vec<[f32; 4]> = slice.chunks_exact(4).map(|c| [c[0], c[1], c[2], c[3].max(0.05)]).collect();
+    let du = (degree_u as usize).clamp(1, (nu as usize) - 1);
+    let dv = (degree_v as usize).clamp(1, (nv as usize) - 1);
+    let surf = dittomesh_core::NurbsSurface3D::clamped_uniform(nu as usize, nv as usize, du, dv, grid);
+    let mesh = surf.to_mesh(res_u.clamp(2, 64), res_v.clamp(2, 64));
+    upsert_generated_mesh(unsafe { &mut (*scene).inner }, target_mesh_id, mesh)
+}
+
+/// Evaluates an additive/subtractive Metaball implicit field (`prims_f32_10`: 10 floats per primitive:
+/// `[kind(0=Ball,1=Capsule,2=Ellipsoid), ax, ay, az, bx, by, bz, radius, _, negative_flag]`) via Dual Surface Nets.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn dm_metaball_field_mesh(
+    scene: *mut DmScene,
+    target_mesh_id: u64,
+    prims_f32_10: *const f32,
+    prim_count: u32,
+    threshold: f32,
+    voxel_size: f32,
+) -> u64 {
+    if scene.is_null() || prims_f32_10.is_null() || prim_count == 0 {
+        return DM_INVALID_MESH_ID;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(prims_f32_10, (prim_count as usize) * 10) };
+    let mut field = dittomesh_core::MetaballField::new(threshold);
+    for c in slice.chunks_exact(10) {
+        let kind = c[0].round() as u32;
+        let a = [c[1], c[2], c[3]];
+        let b = [c[4], c[5], c[6]];
+        let rad = c[7].max(0.05);
+        let neg = c[9] > 0.5;
+        match kind {
+            1 => field.add_capsule(a, b, rad, neg),
+            2 => field.add_ellipsoid(a, [b[0].max(0.05), b[1].max(0.05), b[2].max(0.05)], neg),
+            _ => field.add_ball(a, rad, neg),
+        }
+    }
+    let mesh = field.to_mesh(voxel_size.clamp(0.02, 1.0));
+    upsert_generated_mesh(unsafe { &mut (*scene).inner }, target_mesh_id, mesh)
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_modifier_add_subsurf(scene: *mut DmScene, mesh_id: u64, levels: u32) -> u32 {
     if scene.is_null() { return u32::MAX; }
