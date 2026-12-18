@@ -3938,6 +3938,183 @@ impl MaterialLayerStack {
         )
     }
 
+    /// 3D **Clone Stamp** dab: samples composited PBR channels at `src_pos` and stamps them onto `dst_pos`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint_3d_clone_dab(
+        &mut self,
+        mesh: &Mesh,
+        layer_id: u32,
+        src_pos: [f32; 3],
+        dst_pos: [f32; 3],
+        radius: f32,
+        strength: f32,
+        falloff: FalloffCurve,
+        symmetry: SymmetryFlags,
+        sym_origin: [f32; 3],
+        radial_count: u32,
+        radial_axis: u32,
+    ) -> u32 {
+        self.evaluate_dirty();
+        let Some([r, g, b, mt, rg, ht]) = self.sample_pbr_at_world(mesh, src_pos) else {
+            return 0;
+        };
+        let brush = MultiChannelBrush {
+            channels: PbrChannelMask::ALL_SURFACE,
+            base_color: [r, g, b, 1.0],
+            metallic: mt,
+            roughness: rg,
+            height: ht,
+            emissive: [0.0; 3],
+            radius,
+            strength: strength.clamp(0.02, 1.0),
+            falloff,
+            symmetry,
+            front_face_normal: self.brush_front_face,
+            front_face_min_dot: 0.05,
+        };
+        self.paint_3d_material_dab(
+            mesh,
+            layer_id,
+            dst_pos,
+            brush,
+            None,
+            1.0,
+            sym_origin,
+            radial_count,
+            radial_axis,
+            false,
+        )
+    }
+
+    /// 3D **2D Stencil Projection** dab: projects a 2D RGBA image (or built-in stencil pattern when `stencil_rgba`
+    /// is empty) in camera-aligned `(cam_right, cam_up)` space onto `layer_id` inside `radius`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint_3d_stencil_dab(
+        &mut self,
+        mesh: &Mesh,
+        layer_id: u32,
+        center: [f32; 3],
+        cam_right: [f32; 3],
+        cam_up: [f32; 3],
+        stencil_scale: f32,
+        stencil_angle_rad: f32,
+        pattern_code: u32,
+        stencil_w: u32,
+        stencil_h: u32,
+        stencil_rgba: Option<&[u8]>,
+        brush: MultiChannelBrush,
+    ) -> u32 {
+        let w = self.width;
+        let h = self.height;
+        let udim_cols = self.udim_cols;
+        let udim_rows = self.udim_rows;
+        let face_group_filter = self.active_face_group;
+        let strict_inside_ref = self.uv_strict_inside.as_slice();
+        let Some(layer) = find_layer_mut(&mut self.layers, layer_id) else {
+            return 0;
+        };
+        let MaterialLayerKind::Paint { channels, paint_alpha } = &mut layer.kind else {
+            return 0;
+        };
+        let channels = std::sync::Arc::make_mut(channels);
+        let paint_alpha = std::sync::Arc::make_mut(paint_alpha);
+        if brush.channels.contains(PbrChannelMask::EMISSIVE) {
+            channels.emissive.ensure_allocated(PbrTextureSet::DEFAULT_EMISSIVE);
+        }
+        let tc = mesh.geom.tri_count();
+        let has_corner_uvs = mesh.attrs.get_vec2(AttrDomain::Corner, semantic::UV0).is_some_and(|u| u.len() == tc * 3);
+        let fallback_uvs = if has_corner_uvs { None } else { Some(mesh.extract_triangle_uvs()) };
+        let bvh_ref = mesh.ray_bvh.is_valid().then_some(&mesh.ray_bvh);
+        let right = normalize3(cam_right);
+        let up = normalize3(cam_up);
+        let inv_scale = 1.0 / stencil_scale.max(1e-3);
+        let (sa, ca) = stencil_angle_rad.sin_cos();
+        let rgba_valid = stencil_rgba.filter(|b| stencil_w > 0 && stencil_h > 0 && b.len() >= (stencil_w * stencil_h * 4) as usize);
+
+        let (hits, rect) = rasterize_3d_dab_generic(
+            &mesh.geom,
+            &mesh.attrs,
+            fallback_uvs.as_deref(),
+            bvh_ref,
+            strict_inside_ref,
+            w,
+            h,
+            udim_cols,
+            udim_rows,
+            face_group_filter,
+            center,
+            brush.radius,
+            brush.strength,
+            brush.falloff,
+            brush.symmetry,
+            brush.front_face_normal,
+            brush.front_face_min_dot,
+            |idx, w_falloff, pos, _nrm| {
+                let d = [pos[0] - center[0], pos[1] - center[1], pos[2] - center[2]];
+                let px_u = (d[0] * right[0] + d[1] * right[1] + d[2] * right[2]) * inv_scale;
+                let px_v = (d[0] * up[0] + d[1] * up[1] + d[2] * up[2]) * inv_scale;
+                let u = (px_u * ca - px_v * sa) + 0.5;
+                let v = (px_u * sa + px_v * ca) + 0.5;
+                let (sr, sg, sb, mask_a) = if let Some(bytes) = rgba_valid {
+                    if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
+                        return;
+                    }
+                    let sx = ((u * stencil_w as f32) as u32).min(stencil_w - 1);
+                    let sy = (((1.0 - v) * stencil_h as f32) as u32).min(stencil_h - 1);
+                    let off = ((sy * stencil_w + sx) * 4) as usize;
+                    (
+                        bytes[off] as f32 / 255.0,
+                        bytes[off + 1] as f32 / 255.0,
+                        bytes[off + 2] as f32 / 255.0,
+                        bytes[off + 3] as f32 / 255.0,
+                    )
+                } else {
+                    let pat = eval_procedural_stencil(pattern_code, u, v);
+                    (brush.base_color[0], brush.base_color[1], brush.base_color[2], pat)
+                };
+                let a = (w_falloff * mask_a).clamp(0.0, 1.0);
+                if a <= 1e-5 {
+                    return;
+                }
+                let old_a = paint_alpha.data[idx][0];
+                let new_a = old_a + a * (1.0 - old_a);
+                paint_alpha.data[idx] = [new_a, new_a, new_a, 1.0];
+                let mix4 = |cur: [f32; 4], tgt: [f32; 4]| -> [f32; 4] {
+                    [
+                        cur[0] + (tgt[0] - cur[0]) * a,
+                        cur[1] + (tgt[1] - cur[1]) * a,
+                        cur[2] + (tgt[2] - cur[2]) * a,
+                        cur[3] + (tgt[3] - cur[3]) * a,
+                    ]
+                };
+                if brush.channels.contains(PbrChannelMask::BASE_COLOR) {
+                    channels.base_color.data[idx] = mix4(channels.base_color.data[idx], [sr, sg, sb, 1.0]);
+                }
+                if brush.channels.contains(PbrChannelMask::METALLIC) {
+                    let m = brush.metallic;
+                    channels.metallic.data[idx] = mix4(channels.metallic.data[idx], [m, m, m, 1.0]);
+                }
+                if brush.channels.contains(PbrChannelMask::ROUGHNESS) {
+                    let r = brush.roughness;
+                    channels.roughness.data[idx] = mix4(channels.roughness.data[idx], [r, r, r, 1.0]);
+                }
+                if brush.channels.contains(PbrChannelMask::HEIGHT) {
+                    let ht = (0.5 + (brush.height - 0.5) * mask_a).clamp(0.0, 1.0);
+                    channels.height.data[idx] = mix4(channels.height.data[idx], [ht, ht, ht, 1.0]);
+                }
+                if brush.channels.contains(PbrChannelMask::EMISSIVE) {
+                    let em = brush.emissive;
+                    channels.emissive.data[idx] = mix4(channels.emissive.data[idx], [em[0], em[1], em[2], 1.0]);
+                }
+            },
+        );
+        if let Some([x0, y0, x1, y1]) = rect {
+            layer.cache_dirty = true;
+            self.mark_dirty_rect(x0, y0, x1, y1);
+        }
+        hits
+    }
+
     /// Builds a channel-packed export texture for major game engines & pipelines:
     /// - `0` = **Unreal Engine ORM** (`R = AO`, `G = Roughness`, `B = Metallic`, `A = 1`)
     /// - `1` = **Unity HDRP/URP MaskMap** (`R = Metallic`, `G = AO`, `B = 0.5`, `A = 1 - Roughness`)
@@ -4277,14 +4454,16 @@ impl MaterialLayerStack {
             let d2 = dx * dx + dy * dy + dz * dz;
             if d2 < best_d2 {
                 best_d2 = d2;
-                let (uv0, uv1, uv2) = if !tri_uvs.is_empty() {
+                let (uv0, uv1, uv2) = if tri_uvs.len() >= t * 3 + 3 {
                     (tri_uvs[t * 3], tri_uvs[t * 3 + 1], tri_uvs[t * 3 + 2])
-                } else {
+                } else if mesh.geom.moonshine_vertices.len() > i0.max(i1).max(i2) {
                     (
                         [mesh.geom.moonshine_vertices[i0].uv0_u, mesh.geom.moonshine_vertices[i0].uv0_v],
                         [mesh.geom.moonshine_vertices[i1].uv0_u, mesh.geom.moonshine_vertices[i1].uv0_v],
                         [mesh.geom.moonshine_vertices[i2].uv0_u, mesh.geom.moonshine_vertices[i2].uv0_v],
                     )
+                } else {
+                    continue;
                 };
                 best_uv = [
                     uv0[0] * u + uv1[0] * v + uv2[0] * w,
@@ -4305,15 +4484,102 @@ impl MaterialLayerStack {
         Some([bc[0], bc[1], bc[2], met, rough, h])
     }
 
-    /// Removes a top-level layer by `layer_id`, returning `true` if removed.
+    /// Removes a layer by `layer_id` (recursing into nested `Group` folders), returning `true` if removed.
     pub fn remove_layer(&mut self, layer_id: u32) -> bool {
-        let Some(pos) = self.layers.iter().position(|l| l.id == layer_id) else {
+        if !remove_layer_recursive(&mut self.layers, layer_id) {
             return false;
-        };
-        self.layers.remove(pos);
+        }
         self.invalidate_layer_caches();
         self.mark_full_dirty();
         true
+    }
+
+    /// Moves `layer_id` into `group_id` (or back to the top-level root when `group_id == 0`).
+    /// Prevents moving a group into itself or one of its own descendants.
+    pub fn move_layer_into_group(&mut self, layer_id: u32, group_id: u32) -> bool {
+        if layer_id == group_id {
+            return false;
+        }
+        if group_id != 0 {
+            let Some(src) = find_layer_ref(&self.layers, layer_id) else {
+                return false;
+            };
+            if layer_contains_id(src, group_id) {
+                return false;
+            }
+            if !matches!(
+                find_layer_ref(&self.layers, group_id).map(|l| &l.kind),
+                Some(MaterialLayerKind::Group { .. })
+            ) {
+                return false;
+            }
+        }
+        let Some(extracted) = take_layer_recursive(&mut self.layers, layer_id) else {
+            return false;
+        };
+        if group_id == 0 {
+            self.layers.push(extracted);
+        } else if let Some(MaterialLayerKind::Group { children, .. }) =
+            find_layer_mut(&mut self.layers, group_id).map(|g| &mut g.kind)
+        {
+            children.push(extracted);
+        } else {
+            self.layers.push(extracted);
+            return false;
+        }
+        self.invalidate_layer_caches();
+        self.mark_full_dirty();
+        true
+    }
+
+    /// Total flattened layer count including nested `Group` children (parent before children).
+    pub fn flat_layer_count(&self) -> usize {
+        count_layers_recursive(&self.layers)
+    }
+
+    /// Returns `(layer, depth, parent_group_id)` for flattened index `idx` (`parent_group_id == 0` at root).
+    pub fn flat_layer_at(&self, idx: usize) -> Option<(&MaterialLayer, u32, u32)> {
+        let mut rem = idx;
+        find_flat_layer(&self.layers, 0, 0, &mut rem)
+    }
+
+    /// Imports an OpenPBR MaterialX (`.mtlx`) XML document as a new named Fill layer on this stack.
+    pub fn import_openpbr_materialx_layer(&mut self, xml: &str) -> Result<u32, String> {
+        let desc = crate::io_scene::import_openpbr_materialx(xml)?;
+        let name = if desc.name.trim().is_empty() {
+            "MaterialX".to_string()
+        } else {
+            desc.name.clone()
+        };
+        let id = self.add_fill_layer(
+            name,
+            [
+                desc.base_color[0].clamp(0.0, 1.0),
+                desc.base_color[1].clamp(0.0, 1.0),
+                desc.base_color[2].clamp(0.0, 1.0),
+                desc.geometry_opacity.clamp(0.0, 1.0),
+            ],
+            desc.base_metalness.clamp(0.0, 1.0),
+            desc.specular_roughness.clamp(0.02, 1.0),
+            0.5,
+        );
+        if let Some(layer) = self.get_layer_mut(id) {
+            if let MaterialLayerKind::Fill { emissive, .. } = &mut layer.kind {
+                let lum = desc.emission_luminance.max(0.0);
+                *emissive = [
+                    desc.emission_color[0] * lum,
+                    desc.emission_color[1] * lum,
+                    desc.emission_color[2] * lum,
+                ];
+                if lum > 1e-4 {
+                    layer.channels = PbrChannelMask(layer.channels.0 | PbrChannelMask::EMISSIVE.0);
+                }
+            }
+            layer.cache_dirty = true;
+        }
+        self.invalidate_layer_caches();
+        self.mark_full_dirty();
+        Ok(id)
     }
 
     /// Reorders a top-level layer from `from_idx` to `to_idx`.
@@ -9351,6 +9617,127 @@ fn find_layer_mut(list: &mut [MaterialLayer], id: u32) -> Option<&mut MaterialLa
     None
 }
 
+fn find_layer_ref(list: &[MaterialLayer], id: u32) -> Option<&MaterialLayer> {
+    for l in list {
+        if l.id == id {
+            return Some(l);
+        }
+        if let MaterialLayerKind::Group { children, .. } = &l.kind {
+            if let Some(found) = find_layer_ref(children, id) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn layer_contains_id(layer: &MaterialLayer, target_id: u32) -> bool {
+    if layer.id == target_id {
+        return true;
+    }
+    if let MaterialLayerKind::Group { children, .. } = &layer.kind {
+        return children.iter().any(|c| layer_contains_id(c, target_id));
+    }
+    false
+}
+
+fn remove_layer_recursive(list: &mut Vec<MaterialLayer>, id: u32) -> bool {
+    if let Some(pos) = list.iter().position(|l| l.id == id) {
+        list.remove(pos);
+        return true;
+    }
+    for l in list.iter_mut() {
+        if let MaterialLayerKind::Group { children, .. } = &mut l.kind {
+            if remove_layer_recursive(children, id) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn take_layer_recursive(list: &mut Vec<MaterialLayer>, id: u32) -> Option<MaterialLayer> {
+    if let Some(pos) = list.iter().position(|l| l.id == id) {
+        return Some(list.remove(pos));
+    }
+    for l in list.iter_mut() {
+        if let MaterialLayerKind::Group { children, .. } = &mut l.kind {
+            if let Some(found) = take_layer_recursive(children, id) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn count_layers_recursive(list: &[MaterialLayer]) -> usize {
+    let mut n = 0;
+    for l in list {
+        n += 1;
+        if let MaterialLayerKind::Group { children, .. } = &l.kind {
+            n += count_layers_recursive(children);
+        }
+    }
+    n
+}
+
+fn find_flat_layer<'a>(
+    list: &'a [MaterialLayer],
+    depth: u32,
+    parent_id: u32,
+    rem: &mut usize,
+) -> Option<(&'a MaterialLayer, u32, u32)> {
+    for l in list {
+        if *rem == 0 {
+            return Some((l, depth, parent_id));
+        }
+        *rem -= 1;
+        if let MaterialLayerKind::Group { children, .. } = &l.kind {
+            if let Some(found) = find_flat_layer(children, depth + 1, l.id, rem) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn eval_procedural_stencil(pattern_code: u32, u: f32, v: f32) -> f32 {
+    let fu = u.rem_euclid(1.0);
+    let fv = v.rem_euclid(1.0);
+    match pattern_code {
+        1 => {
+            // Slotted vents
+            let cell_v = (fv * 6.0).fract();
+            if (0.15..=0.85).contains(&fu) && (0.25..=0.75).contains(&cell_v) { 1.0 } else { 0.0 }
+        }
+        2 => {
+            // Hex / grid holes
+            let gx = (fu * 4.0).fract() - 0.5;
+            let gy = (fv * 4.0).fract() - 0.5;
+            let d = (gx * gx + gy * gy).sqrt();
+            1.0 - smoothstep01((d - 0.28) / 0.08)
+        }
+        3 => {
+            // Rivet studs
+            let gx = (fu * 5.0).fract() - 0.5;
+            let gy = (fv * 5.0).fract() - 0.5;
+            let d = (gx * gx + gy * gy).sqrt();
+            1.0 - smoothstep01((d - 0.18) / 0.06)
+        }
+        4 => {
+            // Diagonal hazard stripes
+            let stripe = ((fu + fv) * 6.0).fract();
+            if stripe < 0.5 { 1.0 } else { 0.0 }
+        }
+        _ => {
+            // Crisp checker stencil
+            let cx = ((fu * 4.0).floor() as i32) & 1;
+            let cy = ((fv * 4.0).floor() as i32) & 1;
+            if (cx ^ cy) == 0 { 1.0 } else { 0.0 }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn rasterize_3d_dab_generic<F: FnMut(usize, f32, [f32; 3], [f32; 3])>(
     geom: &GeometryStore,
@@ -10372,5 +10759,79 @@ mod symmetry_and_artifact_tests {
             .filter(|px| (px[0] - 0.5).abs() > 0.04 || (px[1] - 0.5).abs() > 0.04)
             .count();
         assert!(live_non_flat > 200, "Composite normal must carry baked high-poly TangentNormal");
+    }
+
+    #[test]
+    fn paint_depth_clone_stencil_groups_anchor_and_mtlx_import() {
+        let mut mesh = crate::primitives::make_grid(2.0, 2.0, 4, 4);
+        mesh.uv_smart_project(0.95, 0.02);
+        mesh.ensure_ray_bvh();
+        let mut stack = MaterialLayerStack::new(64, 64);
+
+        // 1. Base fill + Paint layer + Clone Stamp + 2D Stencil projection
+        let base_id = stack.add_fill_layer("Base", [0.1, 0.2, 0.8, 1.0], 0.0, 0.5, 0.5);
+        let paint_id = stack.add_paint_layer("Paint");
+        let stencil_brush = MultiChannelBrush {
+            channels: PbrChannelMask::ALL_SURFACE,
+            base_color: [0.95, 0.2, 0.1, 1.0],
+            metallic: 0.9,
+            roughness: 0.2,
+            height: 0.9,
+            emissive: [0.0; 3],
+            radius: 0.6,
+            strength: 1.0,
+            falloff: FalloffCurve::Constant,
+            symmetry: SymmetryFlags::NONE,
+            front_face_normal: None,
+            front_face_min_dot: 0.0,
+        };
+        let stencil_hits = stack.paint_3d_stencil_dab(
+            &mesh, paint_id, [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0],
+            1.0, 0.0, 0, 0, 0, None, stencil_brush,
+        );
+        assert!(stencil_hits > 0, "2D stencil dab must stamp pixels onto mesh");
+
+        let clone_hits = stack.paint_3d_clone_dab(
+            &mesh, paint_id, [-0.5, 0.0, 0.0], [0.5, 0.0, 0.0],
+            0.35, 1.0, FalloffCurve::Smooth, SymmetryFlags::NONE, [0.0; 3], 1, 1,
+        );
+        assert!(clone_hits > 0, "Clone stamp dab must transfer PBR pixels");
+
+        // 2. Nested Layer Groups + Move into/out of group + Flattened listing
+        let group_id = stack.add_group_layer("Folder", Vec::new(), true);
+        assert!(stack.move_layer_into_group(paint_id, group_id));
+        assert!(!stack.move_layer_into_group(group_id, group_id));
+        assert_eq!(stack.flat_layer_count(), 3);
+        let (child, depth, parent) = stack.flat_layer_at(2).expect("Nested child");
+        assert_eq!(child.id, paint_id);
+        assert_eq!(depth, 1);
+        assert_eq!(parent, group_id);
+
+        // 3. Anchor Point reference mask
+        stack.get_layer_mut(base_id).unwrap().anchor_name = Some("BaseAnchor".into());
+        stack.get_layer_mut(paint_id).unwrap().mask.push_effect(
+            MaskEffectOp::AnchorRef {
+                anchor_name: "BaseAnchor".into(),
+                channel: AnchorChannel::BaseColor,
+                levels_lo: 0.0,
+                levels_hi: 1.0,
+                invert: false,
+            },
+            LayerBlendMode::Normal,
+            1.0,
+        );
+        stack.evaluate_full();
+
+        // 4. MaterialX .mtlx import
+        let mtlx = crate::io_scene::export_openpbr_materialx(&crate::io_scene::OpenPbrMaterialDesc {
+            name: "ImportedGold".into(),
+            base_color: [0.95, 0.78, 0.25],
+            base_metalness: 1.0,
+            specular_roughness: 0.18,
+            ..Default::default()
+        });
+        let imported_id = stack.import_openpbr_materialx_layer(&mtlx).expect("MaterialX import");
+        assert_eq!(stack.flat_layer_count(), 4);
+        assert_eq!(stack.get_layer_mut(imported_id).unwrap().name, "ImportedGold");
     }
 }
