@@ -7106,6 +7106,221 @@ pub unsafe extern "C" fn dm_snap_query(
     hit.kind
 }
 
+/// Lasso Trim (`D3D-37`): removes geometry projecting inside `poly_uv` (2 floats per point) onto `(axis_u, axis_v)`.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn dm_sculpt_lasso_trim(
+    scene: *mut DmScene,
+    mesh_id: u64,
+    poly_uv: *const f32,
+    point_count: u32,
+    ux: f32, uy: f32, uz: f32,
+    vx: f32, vy: f32, vz: f32,
+    invert: u32,
+) -> EditResult {
+    if scene.is_null() || poly_uv.is_null() || point_count < 3 {
+        return EditResult::default();
+    }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else {
+        return EditResult::default();
+    };
+    let slice = unsafe { std::slice::from_raw_parts(poly_uv, (point_count as usize) * 2) };
+    let pts: Vec<[f32; 2]> = slice.chunks_exact(2).map(|c| [c[0], c[1]]).collect();
+    mesh.lasso_trim(&pts, [ux, uy, uz], [vx, vy, vz], invert != 0)
+}
+
+/// Computes Sculpt Mode pivot (`0=Origin, 1=UnmaskedCenter, 2=MaskBorder, 3=ActiveVertex, 4=SurfacePoint`).
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn dm_sculpt_compute_pivot(
+    scene: *const DmScene,
+    mesh_id: u64,
+    mode: u32,
+    active_vert: u32,
+    sx: f32, sy: f32, sz: f32,
+    out_xyz3: *mut f32,
+) -> i32 {
+    if scene.is_null() || out_xyz3.is_null() {
+        return 0;
+    }
+    let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else {
+        return 0;
+    };
+    let pm = match mode {
+        1 => dittomesh_core::SculptPivotMode::UnmaskedCenter,
+        2 => dittomesh_core::SculptPivotMode::MaskBorder,
+        3 => dittomesh_core::SculptPivotMode::ActiveVertex,
+        4 => dittomesh_core::SculptPivotMode::SurfacePoint,
+        _ => dittomesh_core::SculptPivotMode::Origin,
+    };
+    let active = if active_vert == u32::MAX { None } else { Some(active_vert) };
+    let p = mesh.compute_sculpt_pivot(pm, active, [sx, sy, sz]);
+    let out = unsafe { std::slice::from_raw_parts_mut(out_xyz3, 3) };
+    out.copy_from_slice(&p);
+    1
+}
+
+/// Applies a procedural 3D tangent-space VDM stamp preset (`0=Horn, 1=Ear, 2=Scale, 3=Rivet`).
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn dm_sculpt_dab_vdm_preset(
+    scene: *mut DmScene,
+    mesh_id: u64,
+    preset_id: u32,
+    cx: f32, cy: f32, cz: f32,
+    nx: f32, ny: f32, nz: f32,
+    dx: f32, dy: f32, dz: f32,
+    radius: f32,
+    strength: f32,
+    angle: f32,
+    invert: u32,
+) -> u32 {
+    if scene.is_null() {
+        return 0;
+    }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else {
+        return 0;
+    };
+    let mut stamp = dittomesh_core::vdm_preset(preset_id, 48);
+    stamp.angle = angle;
+    let params = dittomesh_core::BrushParams {
+        radius: radius.max(1e-4),
+        strength: strength.clamp(0.0, 2.0),
+        invert: if invert != 0 { 1 } else { 0 },
+        ..dittomesh_core::BrushParams::default()
+    };
+    mesh.sculpt_dab_vdm([cx, cy, cz], [nx, ny, nz], [dx, dy, dz], params, &stamp).modified_vertices
+}
+
+/// Applies a 2D Stencil / Rake / Tiled textured sculpt dab (`preset_id: 0..3`, `mapping: 0..4`).
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn dm_sculpt_dab_textured_preset(
+    scene: *mut DmScene,
+    mesh_id: u64,
+    preset_id: u32,
+    mapping_mode: u32,
+    cx: f32, cy: f32, cz: f32,
+    nx: f32, ny: f32, nz: f32,
+    dx: f32, dy: f32, dz: f32,
+    radius: f32,
+    strength: f32,
+    angle: f32,
+    scale: f32,
+    invert: u32,
+) -> u32 {
+    if scene.is_null() {
+        return 0;
+    }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else {
+        return 0;
+    };
+    let mapping = match mapping_mode {
+        1 => dittomesh_core::TextureMappingMode::ViewPlane,
+        2 => dittomesh_core::TextureMappingMode::Tiled,
+        3 => dittomesh_core::TextureMappingMode::Stencil,
+        4 => dittomesh_core::TextureMappingMode::Rake,
+        _ => dittomesh_core::TextureMappingMode::AreaPlane,
+    };
+    let stamp = dittomesh_core::alpha_stamp_preset(preset_id, 48, mapping, angle, scale);
+    let params = dittomesh_core::BrushParams {
+        radius: radius.max(1e-4),
+        strength: strength.clamp(0.0, 2.0),
+        invert: if invert != 0 { 1 } else { 0 },
+        ..dittomesh_core::BrushParams::default()
+    };
+    mesh.sculpt_dab_textured([cx, cy, cz], [nx, ny, nz], [dx, dy, dz], params, &stamp).modified_vertices
+}
+
+/// Multi-Plane Scrape hard-surface bevel ridge dab (`plane_angle_rad` in `(0.1..2.9)`).
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn dm_sculpt_multi_plane_scrape(
+    scene: *mut DmScene,
+    mesh_id: u64,
+    cx: f32, cy: f32, cz: f32,
+    nx: f32, ny: f32, nz: f32,
+    dx: f32, dy: f32, dz: f32,
+    radius: f32,
+    strength: f32,
+    plane_angle_rad: f32,
+    invert: u32,
+) -> u32 {
+    if scene.is_null() {
+        return 0;
+    }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else {
+        return 0;
+    };
+    let params = dittomesh_core::BrushParams {
+        radius: radius.max(1e-4),
+        strength: strength.clamp(0.0, 2.0),
+        invert: if invert != 0 { 1 } else { 0 },
+        ..dittomesh_core::BrushParams::default()
+    };
+    mesh.sculpt_multi_plane_scrape_dab([cx, cy, cz], [nx, ny, nz], [dx, dy, dz], plane_angle_rad, params).modified_vertices
+}
+
+/// Boundary Deform brush (`0=Bend, 1=Twist, 2=Expand, 3=Inflate, 4=Smooth`).
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn dm_sculpt_boundary_deform(
+    scene: *mut DmScene,
+    mesh_id: u64,
+    cx: f32, cy: f32, cz: f32,
+    nx: f32, ny: f32, nz: f32,
+    dx: f32, dy: f32, dz: f32,
+    radius: f32,
+    strength: f32,
+    mode: u32,
+) -> u32 {
+    if scene.is_null() {
+        return 0;
+    }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else {
+        return 0;
+    };
+    let bmode = match mode {
+        1 => dittomesh_core::BoundaryDeformMode::Twist,
+        2 => dittomesh_core::BoundaryDeformMode::Expand,
+        3 => dittomesh_core::BoundaryDeformMode::Inflate,
+        4 => dittomesh_core::BoundaryDeformMode::Smooth,
+        _ => dittomesh_core::BoundaryDeformMode::Bend,
+    };
+    mesh.sculpt_boundary_deform([cx, cy, cz], [nx, ny, nz], [dx, dy, dz], radius.max(1e-4), strength.clamp(0.0, 2.0), bmode)
+}
+
+/// Scene Project brush: projects sculpted vertices onto `target_id` along `(dx, dy, dz)` (or vertex normals if zero).
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn dm_sculpt_scene_project(
+    scene: *mut DmScene,
+    mesh_id: u64,
+    target_id: u64,
+    cx: f32, cy: f32, cz: f32,
+    dx: f32, dy: f32, dz: f32,
+    radius: f32,
+    strength: f32,
+    max_dist: f32,
+) -> u32 {
+    if scene.is_null() || target_id == 0 || target_id == mesh_id {
+        return 0;
+    }
+    let sc = unsafe { &mut (*scene).inner };
+    let Some(target_clone) = sc.get(target_id).cloned() else {
+        return 0;
+    };
+    let Some(mesh) = sc.get_mut(mesh_id) else {
+        return 0;
+    };
+    let params = dittomesh_core::BrushParams {
+        radius: radius.max(1e-4),
+        strength: strength.clamp(0.0, 1.0),
+        ..dittomesh_core::BrushParams::default()
+    };
+    mesh.sculpt_scene_project_dab(&target_clone, [cx, cy, cz], [dx, dy, dz], params, max_dist.max(0.05)).modified_vertices
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_modifier_add_subsurf(scene: *mut DmScene, mesh_id: u64, levels: u32) -> u32 {
     if scene.is_null() { return u32::MAX; }

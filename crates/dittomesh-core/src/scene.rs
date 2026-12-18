@@ -1222,6 +1222,7 @@ impl Mesh {
             tmp_bvh.build(&target.geom);
             &tmp_bvh
         };
+        self.ensure_pbvh(false);
         self.ray_bvh.invalidate();
         sculpt_b5::sculpt_scene_project_dab(
             &mut self.geom,
@@ -1245,6 +1246,7 @@ impl Mesh {
         plane_angle_rad: f32,
         params: BrushParams,
     ) -> DabResult {
+        self.ensure_pbvh(false);
         self.ray_bvh.invalidate();
         sculpt_b5::sculpt_multi_plane_scrape_dab(
             &mut self.geom,
@@ -1810,11 +1812,13 @@ impl Mesh {
     // --- Full Blender 5.3+ Sculpt Mode Extensions (Alpha/VDM, Pivot, Transform, Mask Extract/Slice, Line Project, Dyntopo Flood Fill) ---
 
     pub fn sculpt_dab_textured(&mut self, center: [f32; 3], normal: [f32; 3], stroke_dir: [f32; 3], params: BrushParams, stamp: &BrushTextureStamp) -> DabResult {
+        self.ensure_pbvh(false);
         self.ray_bvh.invalidate();
         sculpt_b5_ext::sculpt_dab_textured(&mut self.geom, &mut self.pbvh, &self.attrs, &mut self.dirty, center, normal, stroke_dir, params, stamp)
     }
 
     pub fn sculpt_dab_vdm(&mut self, center: [f32; 3], normal: [f32; 3], stroke_dir: [f32; 3], params: BrushParams, vdm: &VdmStamp) -> DabResult {
+        self.ensure_pbvh(false);
         self.ray_bvh.invalidate();
         sculpt_b5_ext::sculpt_dab_vdm(&mut self.geom, &mut self.pbvh, &self.attrs, &mut self.dirty, center, normal, stroke_dir, params, vdm)
     }
