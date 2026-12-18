@@ -3138,6 +3138,110 @@ pub unsafe extern "C" fn dm_mat_stack_bake_mesh_maps(
     1
 }
 
+/// High-Poly -> Low-Poly Mesh Map Baker (Tangent Normal, AO, Curvature, World Normal, Bent Normal,
+/// Thickness, Position, Material ID) across 16 cores.
+/// Pass `high_mesh_id == 0` or `high_mesh_id == low_mesh_id` to self-bake from `low_mesh_id`.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn dm_mat_stack_bake_from_highpoly(
+    stack: *mut DmMaterialStack,
+    scene: *mut DmScene,
+    low_mesh_id: u64,
+    high_mesh_id: u64,
+    cage_extrusion: f32,
+    ao_rays: u32,
+    seam_dilation_px: u32,
+    map_mask: u32,
+    flip_green: u32,
+) -> i32 {
+    if stack.is_null() || scene.is_null() {
+        return 0;
+    }
+    let sc = unsafe { &mut (*scene).inner };
+    let st = unsafe { &mut (*stack).inner };
+
+    // Prepare low-poly mesh acceleration structures + UV gutter.
+    {
+        let Some(low) = sc.get_mut(low_mesh_id) else {
+            return 0;
+        };
+        low.geom.ensure_adjacency();
+        low.geom.recompute_aabb();
+        low.ensure_ray_bvh();
+        st.sync_uv_gutter(low);
+    }
+
+    // Prepare distinct high-poly mesh acceleration structures when requested.
+    let use_high = high_mesh_id != 0 && high_mesh_id != low_mesh_id;
+    if use_high {
+        let Some(high) = sc.get_mut(high_mesh_id) else {
+            return 0;
+        };
+        high.geom.recompute_normals_full();
+        high.geom.recompute_aabb();
+        high.ensure_ray_bvh();
+    }
+
+    let Some(low) = sc.get(low_mesh_id) else {
+        return 0;
+    };
+    let high_target = if use_high {
+        sc.get(high_mesh_id).map(|hm| (&hm.geom, &hm.ray_bvh))
+    } else {
+        None
+    };
+
+    let mask = if map_mask == 0 {
+        dittomesh_core::material_layers::BAKE_MAP_ALL
+    } else {
+        map_mask
+    };
+    let maps = dittomesh_core::material_layers::bake_from_highpoly_udim(
+        low,
+        high_target,
+        st.width,
+        st.height,
+        st.udim_cols,
+        st.udim_rows,
+        cage_extrusion.max(1e-3),
+        ao_rays.max(1),
+        seam_dilation_px,
+        mask,
+        flip_green != 0,
+    );
+    let baked_count = maps.len() as i32;
+    if (mask & dittomesh_core::material_layers::BAKE_MAP_TANGENT_NORMAL) != 0 {
+        st.normal_flip_green = flip_green != 0;
+    }
+    if mask == dittomesh_core::material_layers::BAKE_MAP_ALL {
+        st.set_mesh_maps(maps);
+    } else {
+        st.merge_mesh_maps(maps);
+    }
+    baked_count
+}
+
+/// Returns `1` if the stack currently holds a baked map for `map_bit` (`0=TangentNormal, 1=AO, 2=Curvature, 3=WorldNormal, 4=BentNormal, 5=Thickness, 6=Position, 7=IdMap`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mat_stack_has_baked_map(stack: *const DmMaterialStack, map_index: u32) -> i32 {
+    if stack.is_null() {
+        return 0;
+    }
+    let kind = match map_index {
+        0 => dittomesh_core::MeshMapKind::TangentNormal,
+        1 => dittomesh_core::MeshMapKind::AmbientOcclusion,
+        2 => dittomesh_core::MeshMapKind::Curvature,
+        3 => dittomesh_core::MeshMapKind::WorldNormal,
+        4 => dittomesh_core::MeshMapKind::BentNormal,
+        5 => dittomesh_core::MeshMapKind::Thickness,
+        6 => dittomesh_core::MeshMapKind::Position,
+        7 => dittomesh_core::MeshMapKind::IdMap,
+        _ => return 0,
+    };
+    let st = unsafe { &(*stack).inner };
+    i32::from(st.mesh_maps.contains_key(&kind))
+}
+
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn dm_mat_stack_add_fill_layer(

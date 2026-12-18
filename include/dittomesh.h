@@ -1153,6 +1153,8 @@ int32_t dm_mat_stack_pack_openpbr_lobes_argb_flipped(const DmMaterialStack* stac
 uint8_t* dm_mat_stack_export_mtlx(const DmMaterialStack* stack, const char* material_name, size_t* out_len);
 uint8_t* dm_mesh_export_3mf(const DmScene* scene, DmMeshId mesh_id, const DmMaterialStack* stack, const char* model_name, uint32_t max_colors, float scale_to_mm, uint32_t max_subdiv, size_t* out_len);
 uint32_t dm_mat_stack_stroke_count(const DmMaterialStack* stack);
+int32_t dm_mat_stack_bake_from_highpoly(DmMaterialStack* stack, DmScene* scene, DmMeshId low_mesh_id, DmMeshId high_mesh_id, float cage_extrusion, uint32_t ao_rays, uint32_t seam_dilation_px, uint32_t map_mask, uint32_t flip_green);
+int32_t dm_mat_stack_has_baked_map(const DmMaterialStack* stack, uint32_t map_index);
 
 /* --- 16-Core Procedural .dittomat Layer-Stack Evaluator with Bounded DAG Cache --- */
 typedef struct DmDittoMatEvaluator DmDittoMatEvaluator;

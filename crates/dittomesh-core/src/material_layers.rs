@@ -330,6 +330,16 @@ fn build_hemisphere_dirs(count: u32) -> Vec<[f32; 3]> {
         .collect()
 }
 
+pub const BAKE_MAP_TANGENT_NORMAL: u32 = 1 << 0;
+pub const BAKE_MAP_AO: u32 = 1 << 1;
+pub const BAKE_MAP_CURVATURE: u32 = 1 << 2;
+pub const BAKE_MAP_WORLD_NORMAL: u32 = 1 << 3;
+pub const BAKE_MAP_BENT_NORMAL: u32 = 1 << 4;
+pub const BAKE_MAP_THICKNESS: u32 = 1 << 5;
+pub const BAKE_MAP_POSITION: u32 = 1 << 6;
+pub const BAKE_MAP_ID: u32 = 1 << 7;
+pub const BAKE_MAP_ALL: u32 = 0xFF;
+
 /// Bakes the full Substance Painter / Designer Mesh Map Suite in parallel using `dittomesh`'s AVX2 BVH8 raycaster!
 /// Produces: `AmbientOcclusion`, `Curvature`, `WorldNormal`, `Position`, `Thickness`, `BentNormal`, `IdMap`.
 pub fn bake_mesh_maps(
@@ -355,6 +365,89 @@ pub fn bake_mesh_maps_udim(
     mesh.geom.ensure_adjacency();
     mesh.geom.recompute_aabb();
     mesh.ensure_ray_bvh();
+    bake_mesh_maps_udim_with_target(mesh, None, width, height, udim_cols, udim_rows, ao_rays, seam_dilation_px)
+}
+
+/// High-Poly -> Low-Poly **Complete Mesh Map Suite Baker** (Tangent Normal + AO + Curvature +
+/// World Normal + Bent Normal + Thickness + Position + Material ID) across 16 cores.
+///
+/// When `high_target` is `Some((high_geom, high_bvh))`, Tangent Normal cage rays and AO/BentNormal/
+/// Thickness rays cast directly against the high-poly mesh so sculpted detail drives live viewport
+/// normals and Smart Masks. `map_mask` selects which `BAKE_MAP_*` outputs to include.
+#[allow(clippy::too_many_arguments)]
+pub fn bake_from_highpoly_udim(
+    low_mesh: &Mesh,
+    high_target: Option<(&GeometryStore, &RayBvh)>,
+    width: u32,
+    height: u32,
+    udim_cols: u32,
+    udim_rows: u32,
+    cage_extrusion: f32,
+    ao_rays: u32,
+    seam_dilation_px: u32,
+    map_mask: u32,
+    flip_green: bool,
+) -> HashMap<MeshMapKind, Tex2D> {
+    let mut maps = if (map_mask & !BAKE_MAP_TANGENT_NORMAL) != 0 {
+        let mut baked = bake_mesh_maps_udim_with_target(
+            low_mesh,
+            high_target,
+            width,
+            height,
+            udim_cols,
+            udim_rows,
+            ao_rays,
+            seam_dilation_px,
+        );
+        let retain = |k: MeshMapKind| match k {
+            MeshMapKind::AmbientOcclusion => (map_mask & BAKE_MAP_AO) != 0,
+            MeshMapKind::Curvature => (map_mask & BAKE_MAP_CURVATURE) != 0,
+            MeshMapKind::WorldNormal => (map_mask & BAKE_MAP_WORLD_NORMAL) != 0,
+            MeshMapKind::BentNormal => (map_mask & BAKE_MAP_BENT_NORMAL) != 0,
+            MeshMapKind::Thickness => (map_mask & BAKE_MAP_THICKNESS) != 0,
+            MeshMapKind::Position => (map_mask & BAKE_MAP_POSITION) != 0,
+            MeshMapKind::IdMap => (map_mask & BAKE_MAP_ID) != 0,
+            _ => true,
+        };
+        baked.retain(|&k, _| retain(k));
+        baked
+    } else {
+        HashMap::new()
+    };
+
+    if (map_mask & BAKE_MAP_TANGENT_NORMAL) != 0 {
+        let tn = if let Some((high_geom, high_bvh)) = high_target {
+            bake_tangent_normal_from_highpoly_udim(
+                low_mesh,
+                high_geom,
+                high_bvh,
+                width,
+                height,
+                udim_cols,
+                udim_rows,
+                cage_extrusion,
+                seam_dilation_px,
+                flip_green,
+            )
+        } else {
+            Tex2D::new(width.max(1), height.max(1), [0.5, 0.5, 1.0, 1.0])
+        };
+        maps.insert(MeshMapKind::TangentNormal, tn);
+    }
+    maps
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bake_mesh_maps_udim_with_target(
+    mesh: &Mesh,
+    ray_target: Option<(&GeometryStore, &RayBvh)>,
+    width: u32,
+    height: u32,
+    udim_cols: u32,
+    udim_rows: u32,
+    ao_rays: u32,
+    seam_dilation_px: u32,
+) -> HashMap<MeshMapKind, Tex2D> {
 
     let vc = mesh.geom.vertex_count();
     let tc = mesh.geom.tri_count();
@@ -545,7 +638,7 @@ pub fn bake_mesh_maps_udim(
     let thk_p = map_thick.data.as_mut_ptr() as usize;
     let bnt_p = map_bent.data.as_mut_ptr() as usize;
     let id_p = map_id.data.as_mut_ptr() as usize;
-    let bvh = &mesh.ray_bvh;
+    let (ray_geom, bvh) = ray_target.unwrap_or((&mesh.geom, &mesh.ray_bvh));
 
     parallel_for(h as usize, 8, |y0, y1| unsafe {
         let dao = ao_p as *mut [f32; 4];
@@ -611,7 +704,7 @@ pub fn bake_mesh_maps_udim(
                         tu[1] * d[0] + tv[1] * d[1] - n[1] * d[2],
                         tu[2] * d[0] + tv[2] * d[1] - n[2] * d[2],
                     ]);
-                    let dist = bvh.raycast(g, in_orig, rdir, diag).map(|hit| hit.t).unwrap_or(diag);
+                    let dist = bvh.raycast(ray_geom, in_orig, rdir, diag).map(|hit| hit.t).unwrap_or(diag);
                     t_sum += (dist / diag).clamp(0.0, 1.0);
                 }
                 let thk = (t_sum / thick_dirs.len() as f32).clamp(0.0, 1.0);
@@ -659,20 +752,67 @@ pub fn bake_tangent_normal_from_highpoly(
     cage_extrusion: f32,
     seam_dilation_px: u32,
 ) -> Tex2D {
+    bake_tangent_normal_from_highpoly_udim(
+        low_mesh,
+        high_geom,
+        high_bvh,
+        width,
+        height,
+        1,
+        1,
+        cage_extrusion,
+        seam_dilation_px,
+        false,
+    )
+}
+
+/// 16-Core UDIM High-Poly -> Low-Poly **Tangent-Space Normal Map Baker** using AVX2 BVH8 cage raycasting!
+#[allow(clippy::too_many_arguments)]
+pub fn bake_tangent_normal_from_highpoly_udim(
+    low_mesh: &Mesh,
+    high_geom: &GeometryStore,
+    high_bvh: &RayBvh,
+    width: u32,
+    height: u32,
+    udim_cols: u32,
+    udim_rows: u32,
+    cage_extrusion: f32,
+    seam_dilation_px: u32,
+    flip_green: bool,
+) -> Tex2D {
     let w = width.max(1);
     let h = height.max(1);
+    let wu = w as usize;
+    let n_px = wu * (h as usize);
     let tc = low_mesh.geom.tri_count();
     let g = &low_mesh.geom;
     let mut out = Tex2D::new(w, h, [0.5, 0.5, 1.0, 1.0]);
-    let mut cov = vec![0u8; (w as usize) * (h as usize)];
+    let mut g_pos = vec![[0.0f32; 3]; n_px];
+    let mut g_nrm = vec![[0.0f32, 1.0, 0.0]; n_px];
+    let mut g_tan = vec![[1.0f32, 0.0, 0.0]; n_px];
+    let mut cov = vec![0u8; n_px];
     let corner_uvs = low_mesh.attrs.get_vec2(AttrDomain::Corner, semantic::UV0).filter(|u| u.len() == tc * 3);
     let vert_uvs = low_mesh.attrs.get_vec2(AttrDomain::Vertex, semantic::UV0);
 
-    let wf = w as f32;
-    let hf = h as f32;
-    let wu = w as usize;
-    let max_ray = cage_extrusion.max(1e-3) * 2.5;
+    struct NormalBakeTri {
+        pa: [f32; 3],
+        pb: [f32; 3],
+        pc: [f32; 3],
+        na: [f32; 3],
+        nb: [f32; 3],
+        nc: [f32; 3],
+        tri_t: [f32; 3],
+        p0: [f32; 2],
+        p1: [f32; 2],
+        p2: [f32; 2],
+        inv_d: f32,
+        x0: u32,
+        x1: u32,
+        y0: u32,
+        y1: u32,
+    }
 
+    let mut tris = Vec::with_capacity(tc);
     for t in 0..tc {
         let tb = t * 3;
         let (a, b, c) = (g.tri_indices[tb] as usize, g.tri_indices[tb + 1] as usize, g.tri_indices[tb + 2] as usize);
@@ -681,15 +821,12 @@ pub fn bake_tangent_normal_from_highpoly(
         } else if let Some(vu) = vert_uvs {
             if a >= vu.len() || b >= vu.len() || c >= vu.len() { continue; }
             [vu[a], vu[b], vu[c]]
-        } else { continue; };
-        let p0 = [uvs[0][0].rem_euclid(1.0) * wf, uvs[0][1].rem_euclid(1.0) * hf];
-        let p1 = [uvs[1][0].rem_euclid(1.0) * wf, uvs[1][1].rem_euclid(1.0) * hf];
-        let p2 = [uvs[2][0].rem_euclid(1.0) * wf, uvs[2][1].rem_euclid(1.0) * hf];
+        } else {
+            continue;
+        };
+        let [p0, p1, p2] = tri_uvs_to_atlas_px(uvs, w, h, udim_cols, udim_rows);
         let denom = (p1[1] - p2[1]) * (p0[0] - p2[0]) + (p2[0] - p1[0]) * (p0[1] - p2[1]);
         if denom.abs() < 1e-8 { continue; }
-        let inv_d = 1.0 / denom;
-
-        // Per-triangle MikkTSpace-compatible UV tangent frame `(T, B)`
         let e1 = [g.px[b] - g.px[a], g.py[b] - g.py[a], g.pz[b] - g.pz[a]];
         let e2 = [g.px[c] - g.px[a], g.py[c] - g.py[a], g.pz[c] - g.pz[a]];
         let du1 = uvs[1][0] - uvs[0][0];
@@ -703,35 +840,98 @@ pub fn bake_tangent_normal_from_highpoly(
             inv_f * (dv2 * e1[1] - dv1 * e2[1]),
             inv_f * (dv2 * e1[2] - dv1 * e2[2]),
         ];
+        tris.push(NormalBakeTri {
+            pa: [g.px[a], g.py[a], g.pz[a]],
+            pb: [g.px[b], g.py[b], g.pz[b]],
+            pc: [g.px[c], g.py[c], g.pz[c]],
+            na: [g.nx[a], g.ny[a], g.nz[a]],
+            nb: [g.nx[b], g.ny[b], g.nz[b]],
+            nc: [g.nx[c], g.ny[c], g.nz[c]],
+            tri_t,
+            p0,
+            p1,
+            p2,
+            inv_d: 1.0 / denom,
+            x0: (p0[0].min(p1[0]).min(p2[0]).floor() as i32).clamp(0, w as i32 - 1) as u32,
+            x1: (p0[0].max(p1[0]).max(p2[0]).ceil() as i32).clamp(0, w as i32 - 1) as u32,
+            y0: (p0[1].min(p1[1]).min(p2[1]).floor() as i32).clamp(0, h as i32 - 1) as u32,
+            y1: (p0[1].max(p1[1]).max(p2[1]).ceil() as i32).clamp(0, h as i32 - 1) as u32,
+        });
+    }
 
-        let x0 = (p0[0].min(p1[0]).min(p2[0]).floor() as i32).clamp(0, w as i32 - 1) as u32;
-        let x1 = (p0[0].max(p1[0]).max(p2[0]).ceil() as i32).clamp(0, w as i32 - 1) as u32;
-        let y0 = (p0[1].min(p1[1]).min(p2[1]).floor() as i32).clamp(0, h as i32 - 1) as u32;
-        let y1 = (p0[1].max(p1[1]).max(p2[1]).ceil() as i32).clamp(0, h as i32 - 1) as u32;
+    // 1. Rasterize low-poly UV G-Buffer in 16-core horizontal bands.
+    let band_h = 16usize;
+    let n_bands = (h as usize).div_ceil(band_h);
+    let gp_p = g_pos.as_mut_ptr() as usize;
+    let gn_p = g_nrm.as_mut_ptr() as usize;
+    let gt_p = g_tan.as_mut_ptr() as usize;
+    let cv_p = cov.as_mut_ptr() as usize;
+    parallel_for(n_bands, 1, |b0, b1| unsafe {
+        let dpos = gp_p as *mut [f32; 3];
+        let dnrm = gn_p as *mut [f32; 3];
+        let dtan = gt_p as *mut [f32; 3];
+        let dcov = cv_p as *mut u8;
+        let band_y0 = (b0 * band_h) as u32;
+        let band_y1 = ((b1 * band_h).min(h as usize)).saturating_sub(1) as u32;
+        for tri in &tris {
+            if tri.y1 < band_y0 || tri.y0 > band_y1 {
+                continue;
+            }
+            let ry0 = tri.y0.max(band_y0);
+            let ry1 = tri.y1.min(band_y1);
+            for py in ry0..=ry1 {
+                let fy = py as f32 + 0.5;
+                let row = (py as usize) * wu;
+                for px in tri.x0..=tri.x1 {
+                    let fx = px as f32 + 0.5;
+                    let l0 = ((tri.p1[1] - tri.p2[1]) * (fx - tri.p2[0]) + (tri.p2[0] - tri.p1[0]) * (fy - tri.p2[1])) * tri.inv_d;
+                    let l1 = ((tri.p2[1] - tri.p0[1]) * (fx - tri.p2[0]) + (tri.p0[0] - tri.p2[0]) * (fy - tri.p2[1])) * tri.inv_d;
+                    let l2 = 1.0 - l0 - l1;
+                    if l0 < -1e-4 || l1 < -1e-4 || l2 < -1e-4 {
+                        continue;
+                    }
+                    let idx = row + px as usize;
+                    *dcov.add(idx) = 1;
+                    *dpos.add(idx) = [
+                        tri.pa[0] * l0 + tri.pb[0] * l1 + tri.pc[0] * l2,
+                        tri.pa[1] * l0 + tri.pb[1] * l1 + tri.pc[1] * l2,
+                        tri.pa[2] * l0 + tri.pb[2] * l1 + tri.pc[2] * l2,
+                    ];
+                    *dnrm.add(idx) = normalize3([
+                        tri.na[0] * l0 + tri.nb[0] * l1 + tri.nc[0] * l2,
+                        tri.na[1] * l0 + tri.nb[1] * l1 + tri.nc[1] * l2,
+                        tri.na[2] * l0 + tri.nb[2] * l1 + tri.nc[2] * l2,
+                    ]);
+                    *dtan.add(idx) = tri.tri_t;
+                }
+            }
+        }
+    });
 
-        for py in y0..=y1 {
-            let fy = py as f32 + 0.5;
-            for px in x0..=x1 {
-                let fx = px as f32 + 0.5;
-                let l0 = ((p1[1] - p2[1]) * (fx - p2[0]) + (p2[0] - p1[0]) * (fy - p2[1])) * inv_d;
-                let l1 = ((p2[1] - p0[1]) * (fx - p2[0]) + (p0[0] - p2[0]) * (fy - p2[1])) * inv_d;
-                let l2 = 1.0 - l0 - l1;
-                if l0 < -1e-4 || l1 < -1e-4 || l2 < -1e-4 { continue; }
-                let idx = py as usize * wu + px as usize;
-                cov[idx] = 1;
-                let pos = [
-                    g.px[a] * l0 + g.px[b] * l1 + g.px[c] * l2,
-                    g.py[a] * l0 + g.py[b] * l1 + g.py[c] * l2,
-                    g.pz[a] * l0 + g.pz[b] * l1 + g.pz[c] * l2,
-                ];
-                let n = normalize3([
-                    g.nx[a] * l0 + g.nx[b] * l1 + g.nx[c] * l2,
-                    g.ny[a] * l0 + g.ny[b] * l1 + g.ny[c] * l2,
-                    g.nz[a] * l0 + g.nz[b] * l1 + g.nz[c] * l2,
-                ]);
-                let orig = [pos[0] + n[0] * cage_extrusion, pos[1] + n[1] * cage_extrusion, pos[2] + n[2] * cage_extrusion];
+    // 2. Cast cage rays against high-poly BVH across 16 cores.
+    let cage = cage_extrusion.max(1e-3);
+    let max_ray = cage * 2.5;
+    let out_p = out.data.as_mut_ptr() as usize;
+    let y_sign = if flip_green { -1.0f32 } else { 1.0f32 };
+    parallel_for(h as usize, 8, |y0, y1| unsafe {
+        let dout = out_p as *mut [f32; 4];
+        for y in y0..y1 {
+            let row = y * wu;
+            for x in 0..wu {
+                let idx = row + x;
+                if cov[idx] == 0 {
+                    continue;
+                }
+                let pos = g_pos[idx];
+                let n = g_nrm[idx];
+                let tri_t = g_tan[idx];
+                let orig = [pos[0] + n[0] * cage, pos[1] + n[1] * cage, pos[2] + n[2] * cage];
                 let dir = [-n[0], -n[1], -n[2]];
-                if let Some(hit) = high_bvh.raycast(high_geom, orig, dir, max_ray) {
+                let hit = high_bvh.raycast(high_geom, orig, dir, max_ray).or_else(|| {
+                    let back_orig = [pos[0] - n[0] * (cage * 0.5), pos[1] - n[1] * (cage * 0.5), pos[2] - n[2] * (cage * 0.5)];
+                    high_bvh.raycast(high_geom, back_orig, n, max_ray)
+                });
+                if let Some(hit) = hit {
                     let htb = hit.tri_index as usize * 3;
                     let (ha, hb, hc) = (
                         high_geom.tri_indices[htb] as usize,
@@ -746,7 +946,6 @@ pub fn bake_tangent_normal_from_highpoly(
                         high_geom.ny[ha] * hw0 + high_geom.ny[hb] * hw1 + high_geom.ny[hc] * hw2,
                         high_geom.nz[ha] * hw0 + high_geom.nz[hb] * hw1 + high_geom.nz[hc] * hw2,
                     ]);
-                    // Gram-Schmidt orthogonalize T against N
                     let ndt = n[0] * tri_t[0] + n[1] * tri_t[1] + n[2] * tri_t[2];
                     let t_orth = {
                         let rx = tri_t[0] - n[0] * ndt;
@@ -761,14 +960,14 @@ pub fn bake_tangent_normal_from_highpoly(
                     };
                     let b_orth = cross3(n, t_orth);
                     let tx = hn[0] * t_orth[0] + hn[1] * t_orth[1] + hn[2] * t_orth[2];
-                    let ty = hn[0] * b_orth[0] + hn[1] * b_orth[1] + hn[2] * b_orth[2];
+                    let ty = (hn[0] * b_orth[0] + hn[1] * b_orth[1] + hn[2] * b_orth[2]) * y_sign;
                     let tz = (hn[0] * n[0] + hn[1] * n[1] + hn[2] * n[2]).max(0.0);
                     let tn = normalize3([tx, ty, tz]);
-                    out.data[idx] = [tn[0] * 0.5 + 0.5, tn[1] * 0.5 + 0.5, tn[2] * 0.5 + 0.5, 1.0];
+                    *dout.add(idx) = [tn[0] * 0.5 + 0.5, tn[1] * 0.5 + 0.5, tn[2] * 0.5 + 0.5, 1.0];
                 }
             }
         }
-    }
+    });
     dilate_tex2d(&mut out, &cov, seam_dilation_px);
     out
 }
@@ -1506,6 +1705,8 @@ pub struct MaterialLayerStack {
     pub active_face_group: Option<i32>,
     /// 3D cross-seam edge feathering radius in texels (`0 = off`, default `2`, max `8`).
     pub seam_blend_px: u32,
+    /// When true, baked tangent normals use DirectX (`-Y` green) handedness during seam stitching.
+    pub normal_flip_green: bool,
     /// Target export/working color depth (`U8Srgb`, `U8Linear`, `U16Unorm`, `F16Half`, `F32Float`).
     pub color_depth: ColorDepth,
     /// Working color space (`LinearSrgb`, `Srgb`, `AcesCg`, `LinearRec2020`).
@@ -1599,6 +1800,7 @@ impl MaterialLayerStack {
             udim_rows,
             active_face_group: None,
             seam_blend_px: 0,
+            normal_flip_green: false,
             color_depth: ColorDepth::F16Half,
             color_space: ColorSpace::LinearSrgb,
             hdr_unclamped: true,
@@ -3860,6 +4062,13 @@ impl MaterialLayerStack {
 
     pub fn set_mesh_maps(&mut self, maps: HashMap<MeshMapKind, Tex2D>) {
         self.mesh_maps = maps;
+        self.invalidate_layer_caches();
+    }
+
+    pub fn merge_mesh_maps(&mut self, maps: HashMap<MeshMapKind, Tex2D>) {
+        for (k, v) in maps {
+            self.mesh_maps.insert(k, v);
+        }
         self.invalidate_layer_caches();
     }
 
@@ -7253,10 +7462,11 @@ impl MaterialLayerStack {
             if !a_dirty && !b_dirty {
                 continue;
             }
+            let y_sign = if self.normal_flip_green { -1.0f32 } else { 1.0f32 };
             let na = self.composite.normal.data[ia];
             let nb = self.composite.normal.data[ib];
-            let (ax, ay) = (na[0] * 2.0 - 1.0, na[1] * 2.0 - 1.0);
-            let (bx, by) = (nb[0] * 2.0 - 1.0, nb[1] * 2.0 - 1.0);
+            let (ax, ay) = (na[0] * 2.0 - 1.0, (na[1] * 2.0 - 1.0) * y_sign);
+            let (bx, by) = (nb[0] * 2.0 - 1.0, (nb[1] * 2.0 - 1.0) * y_sign);
             let ta = ax * pair.dir_a[0] + ay * pair.dir_a[1];
             let ba = ax * pair.in_a[0] + ay * pair.in_a[1];
             let tb = bx * pair.dir_b[0] + by * pair.dir_b[1];
@@ -7273,14 +7483,14 @@ impl MaterialLayerStack {
                 let nax = (t_mid * pair.dir_a[0] + b_mid * pair.in_a[0]).clamp(-0.98, 0.98);
                 let nay = (t_mid * pair.dir_a[1] + b_mid * pair.in_a[1]).clamp(-0.98, 0.98);
                 let naz = (1.0 - nax * nax - nay * nay).max(0.01).sqrt();
-                self.composite.normal.data[ia] = [nax * 0.5 + 0.5, nay * 0.5 + 0.5, naz * 0.5 + 0.5, 1.0];
+                self.composite.normal.data[ia] = [nax * 0.5 + 0.5, (nay * y_sign) * 0.5 + 0.5, naz * 0.5 + 0.5, 1.0];
                 self.last_eval_tiles.mark_rect((ia % wu) as u32, (ia / wu) as u32, (ia % wu) as u32 + 1, (ia / wu) as u32 + 1);
             }
             if b_dirty {
                 let nbx = (t_mid * pair.dir_b[0] - b_mid * pair.in_b[0]).clamp(-0.98, 0.98);
                 let nby = (t_mid * pair.dir_b[1] - b_mid * pair.in_b[1]).clamp(-0.98, 0.98);
                 let nbz = (1.0 - nbx * nbx - nby * nby).max(0.01).sqrt();
-                self.composite.normal.data[ib] = [nbx * 0.5 + 0.5, nby * 0.5 + 0.5, nbz * 0.5 + 0.5, 1.0];
+                self.composite.normal.data[ib] = [nbx * 0.5 + 0.5, (nby * y_sign) * 0.5 + 0.5, nbz * 0.5 + 0.5, 1.0];
                 self.last_eval_tiles.mark_rect((ib % wu) as u32, (ib / wu) as u32, (ib % wu) as u32 + 1, (ib / wu) as u32 + 1);
             }
         }
@@ -10080,5 +10290,87 @@ mod symmetry_and_artifact_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn highpoly_to_lowpoly_bake_produces_all_maps_and_flips_directx_green() {
+        let mut low = crate::primitives::make_icosphere(1.0, 2);
+        low.uv_smart_project(0.65, 0.02);
+        low.geom.ensure_adjacency();
+        low.geom.recompute_aabb();
+        low.ensure_ray_bvh();
+
+        let mut high = crate::primitives::make_icosphere(1.0, 4);
+        // Sculpt deterministic ridge ripples onto high-poly so its surface normals deviate from low-poly!
+        for i in 0..high.geom.vertex_count() {
+            let x = high.geom.px[i];
+            let y = high.geom.py[i];
+            let z = high.geom.pz[i];
+            let bump = 1.0 + 0.08 * (x * 8.0).sin() * (y * 8.0).cos();
+            high.geom.px[i] = x * bump;
+            high.geom.py[i] = y * bump;
+            high.geom.pz[i] = z * bump;
+        }
+        high.geom.recompute_normals_full();
+        high.geom.recompute_aabb();
+        high.ensure_ray_bvh();
+
+        let maps_gl = bake_from_highpoly_udim(
+            &low,
+            Some((&high.geom, &high.ray_bvh)),
+            64,
+            64,
+            1,
+            1,
+            0.25,
+            8,
+            4,
+            BAKE_MAP_ALL,
+            false,
+        );
+        assert_eq!(maps_gl.len(), 8, "Expected all 8 baked maps (TangentNormal + 7 mesh maps)");
+        let tn_gl = maps_gl.get(&MeshMapKind::TangentNormal).expect("Missing TangentNormal");
+        let non_flat = tn_gl
+            .data
+            .iter()
+            .filter(|px| (px[0] - 0.5).abs() > 0.04 || (px[1] - 0.5).abs() > 0.04)
+            .count();
+        assert!(non_flat > 200, "High-poly ridges must produce detailed non-flat tangent normals, got {non_flat}");
+
+        let maps_dx = bake_from_highpoly_udim(
+            &low,
+            Some((&high.geom, &high.ray_bvh)),
+            64,
+            64,
+            1,
+            1,
+            0.25,
+            8,
+            4,
+            BAKE_MAP_TANGENT_NORMAL,
+            true,
+        );
+        assert_eq!(maps_dx.len(), 1, "Mask filter must bake only TangentNormal");
+        let tn_dx = maps_dx.get(&MeshMapKind::TangentNormal).expect("Missing DX TangentNormal");
+        let flipped_ok = tn_gl
+            .data
+            .iter()
+            .zip(tn_dx.data.iter())
+            .filter(|(a, _)| (a[1] - 0.5).abs() > 0.05)
+            .all(|(a, b)| ((a[1] + b[1]) - 1.0).abs() < 0.02);
+        assert!(flipped_ok, "DirectX flip_green must invert tangent normal green channel around 0.5");
+
+        // Verify MaterialLayerStack composites baked TangentNormal + AO straight into live PBR output!
+        let mut stack = MaterialLayerStack::new(64, 64);
+        stack.set_mesh_maps(maps_gl);
+        stack.evaluate_full();
+        let live_non_flat = stack
+            .composite
+            .normal
+            .data
+            .iter()
+            .filter(|px| (px[0] - 0.5).abs() > 0.04 || (px[1] - 0.5).abs() > 0.04)
+            .count();
+        assert!(live_non_flat > 200, "Composite normal must carry baked high-poly TangentNormal");
     }
 }
