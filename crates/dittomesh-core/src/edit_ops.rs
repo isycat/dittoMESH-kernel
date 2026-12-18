@@ -444,6 +444,134 @@ pub fn bridge_edge_loops(
     finalize_edit(geom, topo, attrs, pbvh, dirty)
 }
 
+/// Automatically extracts two disjoint edge loops from `attrs.edge_select` (or open boundary loops
+/// when no edges are selected) and bridges them with `segments` quad rings!
+pub fn bridge_selected_edge_loops(
+    geom: &mut GeometryStore,
+    topo: &mut HalfEdgeMesh,
+    attrs: &mut AttributeStore,
+    pbvh: &mut Pbvh,
+    dirty: &mut DirtyTracker,
+    undo: Option<&mut UndoStack>,
+    segments: u32,
+) -> EditResult {
+    let mut candidate_edges: Vec<u32> = attrs
+        .edge_select
+        .iter_ones()
+        .filter(|&e| (e as usize) < topo.edge_alive.len() && topo.edge_alive.get(e as usize))
+        .collect();
+    if candidate_edges.is_empty() {
+        candidate_edges = topo
+            .edge_alive
+            .iter_ones()
+            .filter(|&e| topo.edge_radial_count(e) == 1)
+            .collect();
+    }
+    if candidate_edges.len() < 6 {
+        return EditResult {
+            vert_count: geom.vertex_count() as u32,
+            edge_count: topo.live_edge_count() as u32,
+            face_count: topo.live_face_count() as u32,
+            tri_count: geom.tri_count() as u32,
+        };
+    }
+
+    let mut adj: HashMap<u32, Vec<u32>> = HashMap::new();
+    for &e in &candidate_edges {
+        let a = topo.edge_v0[e as usize];
+        let b = topo.edge_v1[e as usize];
+        adj.entry(a).or_default().push(b);
+        adj.entry(b).or_default().push(a);
+    }
+
+    let mut visited: HashSet<u32> = HashSet::new();
+    let mut loops: Vec<Vec<u32>> = Vec::new();
+    let mut starts: Vec<u32> = adj.keys().copied().collect();
+    starts.sort_unstable();
+    for start in starts {
+        if visited.contains(&start) {
+            continue;
+        }
+        let mut chain = vec![start];
+        visited.insert(start);
+        let mut prev = NONE;
+        let mut cur = start;
+        loop {
+            let next = adj
+                .get(&cur)
+                .and_then(|nbs| nbs.iter().copied().find(|&nb| nb != prev && !visited.contains(&nb)));
+            let Some(nx) = next else { break };
+            visited.insert(nx);
+            chain.push(nx);
+            prev = cur;
+            cur = nx;
+        }
+        if chain.len() >= 3 {
+            loops.push(chain);
+        }
+    }
+
+    if loops.len() < 2 {
+        return EditResult {
+            vert_count: geom.vertex_count() as u32,
+            edge_count: topo.live_edge_count() as u32,
+            face_count: topo.live_face_count() as u32,
+            tri_count: geom.tri_count() as u32,
+        };
+    }
+
+    let mut pair: Option<(usize, usize)> = None;
+    for i in 0..loops.len() {
+        for j in (i + 1)..loops.len() {
+            if loops[i].len() == loops[j].len() {
+                pair = Some((i, j));
+                break;
+            }
+        }
+        if pair.is_some() {
+            break;
+        }
+    }
+    let (ia, ib) = pair.unwrap_or((0, 1));
+    if loops[ia].len() == loops[ib].len() {
+        return bridge_edge_loops(geom, topo, attrs, pbvh, dirty, undo, &loops[ia], &loops[ib], segments);
+    }
+
+    push_undo("Bridge Edge Loops", geom, &Some(topo.clone()), attrs, undo);
+    let (la, lb) = if loops[ia].len() >= loops[ib].len() {
+        (&loops[ia], &loops[ib])
+    } else {
+        (&loops[ib], &loops[ia])
+    };
+    let ka = la.len();
+    let kb = lb.len();
+    let mut best_b = 0usize;
+    let mut best_d = f32::INFINITY;
+    let pa0 = geom.vertex_pos(la[0]);
+    for (j, &vb) in lb.iter().enumerate() {
+        let pb = geom.vertex_pos(vb);
+        let d = (pa0[0] - pb[0]).powi(2) + (pa0[1] - pb[1]).powi(2) + (pa0[2] - pb[2]).powi(2);
+        if d < best_d {
+            best_d = d;
+            best_b = j;
+        }
+    }
+    let mut prev_j = 0usize;
+    for i in 0..ka {
+        let ni = (i + 1) % ka;
+        let next_j = ((i + 1) * kb / ka) % kb;
+        let b0 = lb[(best_b + prev_j) % kb];
+        let b1 = lb[(best_b + next_j) % kb];
+        if b0 == b1 {
+            topo.add_face(&[la[i], la[ni], b0]);
+        } else {
+            topo.add_face(&[la[i], la[ni], b1, b0]);
+        }
+        prev_j = next_j;
+    }
+    finalize_edit(geom, topo, attrs, pbvh, dirty)
+}
+
 /// Converts coplanar adjacent triangle pairs into clean quads (`max_angle_rad` = max dihedral normal angle).
 pub fn tris_to_quads(
     geom: &mut GeometryStore,

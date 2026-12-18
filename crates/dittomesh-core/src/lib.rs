@@ -73,8 +73,9 @@ pub use cad_bridge::CadFaceRef;
 pub use curves::{BezierPoint3D, BezierSpline3D, MetaballField, MetaballPrim, NurbsCurve3D, NurbsSurface3D, SplineSample};
 pub use data_transfer::{DataTransferFlags, apply_mesh_transform, closest_point_on_triangle, dual_mesh, transfer_mesh_data};
 pub use retopo::{
-    ShrinkwrapMode, retopo_add_quad, retopo_extrude_boundary_edge, retopo_snap_and_relax,
-    shrinkwrap_vertices, snap_point_to_surface,
+    SNAP_MASK_EDGE, SNAP_MASK_FACE, SNAP_MASK_VERTEX, ShrinkwrapMode, SnapHit, retopo_add_quad,
+    retopo_extrude_boundary_edge, retopo_snap_and_relax, shrinkwrap_vertices,
+    snap_point_to_surface, snap_query_scene,
 };
 pub use dirty::{DirtyFlags, DirtyRange, DirtyTracker};
 pub use edit::EditResult;

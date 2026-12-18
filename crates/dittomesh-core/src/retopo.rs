@@ -459,6 +459,119 @@ pub fn retopo_snap_and_relax(
     touched
 }
 
+/// Exact scene geometry snap result (`kind`: `1` = Vertex, `2` = Edge, `4` = Face).
+#[derive(Debug, Clone, Copy)]
+pub struct SnapHit {
+    pub position: [f32; 3],
+    pub normal: [f32; 3],
+    pub kind: u32,
+    pub mesh_id: u64,
+}
+
+pub const SNAP_MASK_VERTEX: u32 = 1;
+pub const SNAP_MASK_EDGE: u32 = 2;
+pub const SNAP_MASK_FACE: u32 = 4;
+
+#[inline]
+fn closest_point_on_segment(p: [f32; 3], a: [f32; 3], b: [f32; 3]) -> ([f32; 3], f32) {
+    let ab = sub3(b, a);
+    let len2 = dot3(ab, ab);
+    if len2 <= 1e-12 {
+        return (a, 0.0);
+    }
+    let t = (dot3(sub3(p, a), ab) / len2).clamp(0.0, 1.0);
+    ([a[0] + ab[0] * t, a[1] + ab[1] * t, a[2] + ab[2] * t], t)
+}
+
+#[inline]
+fn aabb_dist_sq(min: [f32; 3], max: [f32; 3], p: [f32; 3]) -> f32 {
+    let mut d2 = 0.0f32;
+    for i in 0..3 {
+        if p[i] < min[i] {
+            let d = min[i] - p[i];
+            d2 += d * d;
+        } else if p[i] > max[i] {
+            let d = p[i] - max[i];
+            d2 += d * d;
+        }
+    }
+    d2
+}
+
+/// Exact O(1)-local spatial-index Vertex / Edge / Face snap query across all visible meshes in `scene`
+/// (excluding `ignore_mesh_id` when non-zero). Uses AABB distance culling before building local spatial queries.
+pub fn snap_query_scene(
+    scene: &crate::scene::Scene,
+    ignore_mesh_id: u64,
+    point: [f32; 3],
+    snap_mask: u32,
+    max_dist: f32,
+) -> Option<SnapHit> {
+    if snap_mask == 0 || max_dist <= 0.0 {
+        return None;
+    }
+    let mut best_d2 = max_dist * max_dist;
+    let mut best_hit: Option<SnapHit> = None;
+
+    for (&id, mesh) in &scene.meshes {
+        if !mesh.visible || (ignore_mesh_id != 0 && id == ignore_mesh_id) {
+            continue;
+        }
+        let geom = &mesh.geom;
+        if geom.tri_count() == 0 {
+            continue;
+        }
+        if aabb_dist_sq(geom.aabb.min, geom.aabb.max, point) > best_d2 {
+            continue;
+        }
+        let index = TriSpatialIndex::build(geom);
+        let Some(hit) = index.nearest(point, None) else { continue };
+        let t = hit.tri;
+        let a = geom.tri_indices[t * 3] as usize;
+        let b = geom.tri_indices[t * 3 + 1] as usize;
+        let c = geom.tri_indices[t * 3 + 2] as usize;
+        let pa = [geom.px[a], geom.py[a], geom.pz[a]];
+        let pb = [geom.px[b], geom.py[b], geom.pz[b]];
+        let pc = [geom.px[c], geom.py[c], geom.pz[c]];
+        let face_nrm = normalize3(cross3(sub3(pb, pa), sub3(pc, pa)));
+
+        if (snap_mask & SNAP_MASK_VERTEX) != 0 {
+            for &(vi, vp) in &[(a, pa), (b, pb), (c, pc)] {
+                let d2 = dist_sq3(point, vp);
+                if d2 < best_d2 {
+                    best_d2 = d2;
+                    let vn = [geom.nx[vi], geom.ny[vi], geom.nz[vi]];
+                    let nrm = if dot3(vn, vn) > 1e-8 { normalize3(vn) } else { face_nrm };
+                    best_hit = Some(SnapHit { position: vp, normal: nrm, kind: SNAP_MASK_VERTEX, mesh_id: id });
+                }
+            }
+        }
+        if (snap_mask & SNAP_MASK_EDGE) != 0 {
+            for &(e0, e1) in &[(pa, pb), (pb, pc), (pc, pa)] {
+                let (mut ep, param) = closest_point_on_segment(point, e0, e1);
+                // Magnetic edge midpoint snap within 12% of midpoint.
+                if (param - 0.5).abs() < 0.12 {
+                    ep = [(e0[0] + e1[0]) * 0.5, (e0[1] + e1[1]) * 0.5, (e0[2] + e1[2]) * 0.5];
+                }
+                let d2 = dist_sq3(point, ep);
+                if d2 < best_d2 {
+                    best_d2 = d2;
+                    best_hit = Some(SnapHit { position: ep, normal: face_nrm, kind: SNAP_MASK_EDGE, mesh_id: id });
+                }
+            }
+        }
+        if (snap_mask & SNAP_MASK_FACE) != 0 {
+            let (fp, _) = eval_tri_hit(geom, t, hit.bary, 0.0);
+            let d2 = dist_sq3(point, fp);
+            if d2 < best_d2 {
+                best_d2 = d2;
+                best_hit = Some(SnapHit { position: fp, normal: face_nrm, kind: SNAP_MASK_FACE, mesh_id: id });
+            }
+        }
+    }
+    best_hit
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -523,5 +636,46 @@ mod tests {
                 assert!((r - 1.02).abs() < 0.04, "Shrinkwrap {mode:?} vert {v} missed sphere: r={r}");
             }
         }
+    }
+
+    #[test]
+    fn snap_query_hits_vertex_edge_and_face_and_bridges_open_loops() {
+        let mut scene = crate::scene::Scene::new();
+        let mut cube = crate::primitives::make_cube(2.0);
+        cube.geom.recompute_aabb();
+        let cube_id = scene.add_mesh(cube);
+
+        // Vertex snap near corner (1, 1, 1)
+        let vhit = snap_query_scene(&scene, 0, [1.05, 0.96, 1.04], SNAP_MASK_VERTEX, 0.5).expect("vertex snap");
+        assert_eq!(vhit.kind, SNAP_MASK_VERTEX);
+        assert!((vhit.position[0] - 1.0).abs() < 1e-4 && (vhit.position[1] - 1.0).abs() < 1e-4);
+
+        // Edge midpoint snap near top-front edge (0.03, 1.02, 1.01) -> snaps to exact midpoint (0, 1, 1)
+        let ehit = snap_query_scene(&scene, 0, [0.03, 1.02, 1.01], SNAP_MASK_EDGE, 0.5).expect("edge snap");
+        assert_eq!(ehit.kind, SNAP_MASK_EDGE);
+        assert!(ehit.position[0].abs() < 1e-4 && (ehit.position[1] - 1.0).abs() < 1e-4);
+
+        // Face snap above top face (0.2, 1.15, -0.3) -> snaps to (0.2, 1.0, -0.3)
+        let fhit = snap_query_scene(&scene, 0, [0.2, 1.15, -0.3], SNAP_MASK_FACE, 0.5).expect("face snap");
+        assert_eq!(fhit.kind, SNAP_MASK_FACE);
+        assert!((fhit.position[1] - 1.0).abs() < 1e-4 && (fhit.normal[1] - 1.0).abs() < 1e-4);
+
+        // Ignoring cube_id returns None
+        assert!(snap_query_scene(&scene, cube_id, [1.0, 1.0, 1.0], SNAP_MASK_VERTEX, 0.5).is_none());
+
+        // Bridge two disjoint open quad loops automatically with 2 segments -> adds 8 quad faces!
+        let mut g = GeometryStore::with_capacity(8, 4);
+        for p in [
+            [-1.0, -1.0, 0.0], [1.0, -1.0, 0.0], [1.0, 1.0, 0.0], [-1.0, 1.0, 0.0],
+            [-1.0, -1.0, 2.0], [1.0, -1.0, 2.0], [1.0, 1.0, 2.0], [-1.0, 1.0, 2.0],
+        ] {
+            g.push_vertex(p);
+        }
+        let topo = HalfEdgeMesh::from_polygons(8, &[0, 4, 8], &[0, 1, 2, 3, 4, 5, 6, 7]);
+        let mut bm = Mesh::from_parts("BridgeTwoQuads", g, Some(topo));
+        let before_faces = bm.topo.as_ref().unwrap().live_face_count() as u32;
+        let res = bm.bridge_selected_edge_loops(2);
+        assert_eq!(before_faces, 2);
+        assert_eq!(res.face_count, 2 + 8, "2 segments x 4 sides = 8 new bridge quads");
     }
 }
