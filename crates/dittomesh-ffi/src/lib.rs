@@ -7014,6 +7014,98 @@ pub unsafe extern "C" fn dm_retopo_snap_relax(
     dittomesh_core::retopo_snap_and_relax(mesh, &target_geom, offset, relax_strength, iterations, selected_only != 0)
 }
 
+/// Interactive Knife Polyline Cut (`D3D-35`): cuts active mesh along `point_count` 3D points with view direction `(vx, vy, vz)`.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn dm_edit_knife_cut_polyline(
+    scene: *mut DmScene,
+    mesh_id: u64,
+    points_xyz: *const f32,
+    point_count: u32,
+    vx: f32,
+    vy: f32,
+    vz: f32,
+) -> EditResult {
+    if scene.is_null() || points_xyz.is_null() || point_count < 2 {
+        return EditResult::default();
+    }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else {
+        return EditResult::default();
+    };
+    let slice = unsafe { std::slice::from_raw_parts(points_xyz, (point_count as usize) * 3) };
+    let pts: Vec<[f32; 3]> = slice.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect();
+    mesh.knife_cut_polyline(&pts, [vx, vy, vz])
+}
+
+/// Interactive Vertex Slide (`D3D-35`, `GG` in Vertex mode): slides selected vertices along connected edges.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn dm_edit_vertex_slide(
+    scene: *mut DmScene,
+    mesh_id: u64,
+    factor: f32,
+    gx: f32,
+    gy: f32,
+    gz: f32,
+    clamp: u32,
+) -> u32 {
+    if scene.is_null() {
+        return 0;
+    }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else {
+        return 0;
+    };
+    mesh.vertex_slide_ex(factor, [gx, gy, gz], clamp != 0)
+}
+
+/// Interactive Bridge Edge Loops (`D3D-35`): automatically detects and bridges two selected or open boundary loops.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_edit_bridge_selected_loops(
+    scene: *mut DmScene,
+    mesh_id: u64,
+    segments: u32,
+) -> EditResult {
+    if scene.is_null() {
+        return EditResult::default();
+    }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else {
+        return EditResult::default();
+    };
+    mesh.bridge_selected_edge_loops(segments.clamp(1, 32))
+}
+
+/// Exact Scene Snap Query (`D3D-35`): snaps `(px, py, pz)` to nearest Vertex (`1`), Edge (`2`), or Face (`4`)
+/// across visible scene meshes (excluding `ignore_mesh_id`). Writes `[x, y, z, nx, ny, nz]` into `out_pos_nrm6`.
+/// Returns hit kind (`1`, `2`, `4`) or `0` if no hit within `max_dist`.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn dm_snap_query(
+    scene: *const DmScene,
+    ignore_mesh_id: u64,
+    px: f32,
+    py: f32,
+    pz: f32,
+    snap_mask: u32,
+    max_dist: f32,
+    out_pos_nrm6: *mut f32,
+) -> u32 {
+    if scene.is_null() || out_pos_nrm6.is_null() {
+        return 0;
+    }
+    let sc = unsafe { &(*scene).inner };
+    let Some(hit) = dittomesh_core::snap_query_scene(sc, ignore_mesh_id, [px, py, pz], snap_mask, max_dist) else {
+        return 0;
+    };
+    let out = unsafe { std::slice::from_raw_parts_mut(out_pos_nrm6, 6) };
+    out[0] = hit.position[0];
+    out[1] = hit.position[1];
+    out[2] = hit.position[2];
+    out[3] = hit.normal[0];
+    out[4] = hit.normal[1];
+    out[5] = hit.normal[2];
+    hit.kind
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_modifier_add_subsurf(scene: *mut DmScene, mesh_id: u64, levels: u32) -> u32 {
     if scene.is_null() { return u32::MAX; }

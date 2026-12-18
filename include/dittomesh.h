@@ -1285,6 +1285,34 @@ int32_t dm_mat_graph_eval_sync(
     uint32_t* out_emissive_argb,
     uint32_t* out_normal_argb);
 
+/* Interactive Modeling & Snapping APIs (D3D-35) */
+DmEditResult dm_edit_knife_cut_polyline(
+    DmScene* scene,
+    uint64_t mesh_id,
+    const float* points_xyz,
+    uint32_t point_count,
+    float vx,
+    float vy,
+    float vz);
+uint32_t dm_edit_vertex_slide(
+    DmScene* scene,
+    uint64_t mesh_id,
+    float factor,
+    float gx,
+    float gy,
+    float gz,
+    uint32_t clamp);
+DmEditResult dm_edit_bridge_selected_loops(DmScene* scene, uint64_t mesh_id, uint32_t segments);
+uint32_t dm_snap_query(
+    const DmScene* scene,
+    uint64_t ignore_mesh_id,
+    float px,
+    float py,
+    float pz,
+    uint32_t snap_mask,
+    float max_dist,
+    float* out_pos_nrm6);
+
 #ifdef __cplusplus
 }
 #endif

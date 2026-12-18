@@ -718,6 +718,7 @@ impl Mesh {
     }
 
     pub fn bridge_edge_loops(&mut self, loop_a: &[u32], loop_b: &[u32], segments: u32) -> EditResult {
+        self.ray_bvh.invalidate();
         self.ensure_topology();
         let topo = self.topo.as_mut().unwrap();
         edit_ops::bridge_edge_loops(
@@ -729,6 +730,21 @@ impl Mesh {
             Some(&mut self.undo),
             loop_a,
             loop_b,
+            segments,
+        )
+    }
+
+    pub fn bridge_selected_edge_loops(&mut self, segments: u32) -> EditResult {
+        self.ray_bvh.invalidate();
+        self.ensure_topology();
+        let topo = self.topo.as_mut().unwrap();
+        edit_ops::bridge_selected_edge_loops(
+            &mut self.geom,
+            topo,
+            &mut self.attrs,
+            &mut self.pbvh,
+            &mut self.dirty,
+            Some(&mut self.undo),
             segments,
         )
     }
