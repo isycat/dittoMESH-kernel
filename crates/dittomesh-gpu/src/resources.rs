@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::mem::size_of;
+use std::sync::mpsc;
 
 use bytemuck::{Pod, Zeroable};
 use dittomesh_core::zig_ffi::MoonshineVertex48;
@@ -100,6 +101,15 @@ pub struct GpuMeshBuffers {
     pub attr_gen: u64,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GpuMeshSyncStats {
+    pub vbo_bytes: u64,
+    pub ibo_bytes: u64,
+    pub partial_vbo_upload: bool,
+    pub full_vbo_upload: bool,
+    pub ibo_upload: bool,
+}
+
 impl GpuMeshBuffers {
     pub fn sync_from_mesh(
         cache: &mut HashMap<u64, GpuMeshBuffers>,
@@ -107,12 +117,14 @@ impl GpuMeshBuffers {
         queue: &wgpu::Queue,
         mesh_id: u64,
         mesh: &mut Mesh,
-    ) {
+    ) -> GpuMeshSyncStats {
+        let mut stats = GpuMeshSyncStats::default();
         let mut sc = std::mem::take(&mut mesh.surface_cache);
-        sc.sync(mesh);
+        sc.sync_with_modifiers(mesh);
         mesh.clear_gpu_dirty_ranges();
-        let ggen = mesh.dirty.geometry_generation;
-        let tgen = mesh.dirty.topology_generation;
+        let mod_salt = mesh.modifiers.revision;
+        let ggen = mesh.dirty.geometry_generation ^ mod_salt.rotate_left(29);
+        let tgen = mesh.dirty.topology_generation ^ mod_salt.rotate_left(13);
         let agen = mesh.dirty.attribute_generation;
 
         let vert_count = sc.vertices.len() as u32;
@@ -137,7 +149,7 @@ impl GpuMeshBuffers {
             sc.dirty_render_ranges.clear();
             mesh.surface_cache = sc;
             cache.remove(&mesh_id);
-            return;
+            return stats;
         }
 
         let vert_raw: &[u8] = unsafe {
@@ -160,6 +172,11 @@ impl GpuMeshBuffers {
                 contents: idx_raw,
                 usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
             });
+
+            stats.vbo_bytes = vert_bytes_len;
+            stats.ibo_bytes = idx_raw.len() as u64;
+            stats.full_vbo_upload = true;
+            stats.ibo_upload = true;
 
             cache.insert(
                 mesh_id,
@@ -186,11 +203,16 @@ impl GpuMeshBuffers {
                         if end > start {
                             let byte_off = (start * stride) as u64;
                             let byte_end = end * stride;
-                            queue.write_buffer(&entry.vertex_buf, byte_off, &vert_raw[byte_off as usize..byte_end]);
+                            let slice = &vert_raw[byte_off as usize..byte_end];
+                            queue.write_buffer(&entry.vertex_buf, byte_off, slice);
+                            stats.vbo_bytes += slice.len() as u64;
+                            stats.partial_vbo_upload = true;
                         }
                     }
                 } else {
                     queue.write_buffer(&entry.vertex_buf, 0, vert_raw);
+                    stats.vbo_bytes = vert_bytes_len;
+                    stats.full_vbo_upload = true;
                 }
                 entry.geom_gen = ggen;
             }
@@ -199,6 +221,7 @@ impl GpuMeshBuffers {
         sc.dirty_render_full = false;
         sc.dirty_render_ranges.clear();
         mesh.surface_cache = sc;
+        stats
     }
 }
 
@@ -346,6 +369,68 @@ fn create_1x1_bgra(device: &wgpu::Device, queue: &wgpu::Queue, label: &str, bgra
     }
 }
 
+pub const READBACK_RING_LEN: usize = 2;
+
+pub enum ReadbackState {
+    Idle,
+    Pending(mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>),
+    Ready,
+}
+
+pub struct ReadbackSlot {
+    pub buf: wgpu::Buffer,
+    pub state: ReadbackState,
+    pub frame_seq: u64,
+}
+
+impl ReadbackSlot {
+    pub fn is_idle(&self) -> bool {
+        matches!(self.state, ReadbackState::Idle)
+    }
+
+    pub fn is_ready(&self) -> bool {
+        matches!(self.state, ReadbackState::Ready)
+    }
+
+    pub fn is_pending(&self) -> bool {
+        matches!(self.state, ReadbackState::Pending(_))
+    }
+
+    pub fn try_advance(&mut self) -> Result<bool, String> {
+        let next = match &self.state {
+            ReadbackState::Pending(rx) => match rx.try_recv() {
+                Ok(Ok(())) => Some(Ok(())),
+                Ok(Err(e)) => Some(Err(format!("GPU readback map failed: {e}"))),
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(mpsc::TryRecvError::Disconnected) => Some(Err("GPU readback channel closed".to_string())),
+            },
+            _ => return Ok(self.is_ready()),
+        };
+        if let Some(res) = next {
+            match res {
+                Ok(()) => {
+                    self.state = ReadbackState::Ready;
+                    Ok(true)
+                }
+                Err(msg) => {
+                    self.state = ReadbackState::Idle;
+                    Err(msg)
+                }
+            }
+        } else {
+            Ok(false)
+        }
+    }
+
+    pub fn discard_if_ready(&mut self) {
+        if matches!(self.state, ReadbackState::Ready) {
+            self.buf.unmap();
+            self.state = ReadbackState::Idle;
+            self.frame_seq = 0;
+        }
+    }
+}
+
 pub struct FrameTargets {
     pub width: u32,
     pub height: u32,
@@ -365,7 +450,7 @@ pub struct FrameTargets {
     pub bloom_b_view: wgpu::TextureView,
     pub _bloom_depth: wgpu::Texture,
     pub bloom_depth_view: wgpu::TextureView,
-    pub readback_buf: wgpu::Buffer,
+    pub readback_slots: [ReadbackSlot; READBACK_RING_LEN],
     pub readback_bytes_per_row: u32,
 }
 
@@ -479,11 +564,20 @@ impl FrameTargets {
         let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
         let unpadded = w * 4;
         let readback_bytes_per_row = unpadded.div_ceil(align) * align;
-        let readback_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("viewport_readback_staging"),
-            size: (readback_bytes_per_row as u64) * (h as u64),
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
+        let readback_size = (readback_bytes_per_row as u64) * (h as u64);
+        let readback_slots = std::array::from_fn(|i| ReadbackSlot {
+            buf: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(if i == 0 {
+                    "viewport_readback_staging_0"
+                } else {
+                    "viewport_readback_staging_1"
+                }),
+                size: readback_size,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            }),
+            state: ReadbackState::Idle,
+            frame_seq: 0,
         });
 
         Self {
@@ -505,8 +599,32 @@ impl FrameTargets {
             bloom_b_view,
             _bloom_depth: bloom_depth,
             bloom_depth_view,
-            readback_buf,
+            readback_slots,
             readback_bytes_per_row,
         }
+    }
+
+    pub fn copy_ready_slot_to_bgra(&mut self, slot_idx: usize, out_bgra: &mut [u8]) -> usize {
+        let expected_bytes = (self.width as usize) * (self.height as usize) * 4;
+        let slot = &mut self.readback_slots[slot_idx];
+        debug_assert!(slot.is_ready());
+        let slice = slot.buf.slice(..);
+        let mapped = slice.get_mapped_range();
+        let row_bytes = (self.width as usize) * 4;
+        let padded_row = self.readback_bytes_per_row as usize;
+        if row_bytes == padded_row {
+            out_bgra[..expected_bytes].copy_from_slice(&mapped[..expected_bytes]);
+        } else {
+            for y in 0..(self.height as usize) {
+                let src = &mapped[y * padded_row..y * padded_row + row_bytes];
+                let dst = &mut out_bgra[y * row_bytes..(y + 1) * row_bytes];
+                dst.copy_from_slice(src);
+            }
+        }
+        drop(mapped);
+        slot.buf.unmap();
+        slot.state = ReadbackState::Idle;
+        slot.frame_seq = 0;
+        expected_bytes
     }
 }

@@ -13,7 +13,7 @@ use pipelines::GpuPipelines;
 use resources::{
     BackdropUniforms, BlurUniforms, COLOR_FORMAT, DefaultTextures, EmissiveUniforms, FrameTargets,
     GpuMeshBuffers, GpuTextureEntry, GridUniforms, MeshUniforms, OutlineCompUniforms,
-    OutlineMaskUniforms, OverlayUniforms,
+    OutlineMaskUniforms, OverlayUniforms, READBACK_RING_LEN, ReadbackState,
 };
 
 #[repr(C)]
@@ -109,10 +109,38 @@ impl Default for GpuOverlayDesc {
     }
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GpuOverlayGenerations {
+    pub depth_lines_gen: u64,
+    pub overlay_lines_gen: u64,
+    pub depth_points_gen: u64,
+    pub overlay_points_gen: u64,
+    pub sym_planes_gen: u64,
+    pub depth_tris_gen: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GpuViewportStats {
+    pub frames_submitted: u64,
+    pub frames_read_back: u64,
+    pub blocking_wait_count: u64,
+    pub vbo_bytes_uploaded: u64,
+    pub vbo_partial_uploads: u64,
+    pub vbo_full_uploads: u64,
+    pub ibo_uploads: u64,
+    pub overlay_hash_bytes: u64,
+    pub overlay_upload_bytes: u64,
+    pub overlay_upload_count: u64,
+    pub mesh_bg_creates: u64,
+}
+
 struct DynamicVertexBuffer {
     buf: Option<wgpu::Buffer>,
     cap_bytes: u64,
     last_len: usize,
+    last_gen: u64,
     last_digest: u128,
     upload_count: u64,
 }
@@ -123,19 +151,40 @@ impl DynamicVertexBuffer {
             buf: None,
             cap_bytes: 0,
             last_len: 0,
+            last_gen: 0,
             last_digest: 0,
             upload_count: 0,
         }
     }
 
-    fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, label: &str, bytes: &[u8]) -> Option<&wgpu::Buffer> {
+    /// Uploads vertex bytes into the resident GPU buffer. When `generation != 0` matches the
+    /// previously uploaded `(generation, len)`, skips both CPU hashing and `write_buffer` in O(1).
+    /// Returns `(hashed_bytes, uploaded_bytes, did_upload)`.
+    fn upload(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        label: &str,
+        bytes: &[u8],
+        generation: u64,
+    ) -> (u64, u64, bool) {
         if bytes.is_empty() {
-            return None;
+            self.last_len = 0;
+            self.last_gen = 0;
+            return (0, 0, false);
         }
-        let digest = content_digest_128(bytes);
-        if self.buf.is_some() && self.last_len == bytes.len() && self.last_digest == digest {
-            return self.buf.as_ref();
+        if generation != 0 && self.buf.is_some() && self.last_len == bytes.len() && self.last_gen == generation {
+            return (0, 0, false);
         }
+        let (hashed_bytes, digest) = if generation == 0 {
+            let d = content_digest_128(bytes);
+            if self.buf.is_some() && self.last_len == bytes.len() && self.last_gen == 0 && self.last_digest == d {
+                return (bytes.len() as u64, 0, false);
+            }
+            (bytes.len() as u64, d)
+        } else {
+            (0, 0)
+        };
         let needed = bytes.len() as u64;
         if needed > self.cap_bytes || self.buf.is_none() {
             let cap = needed.next_power_of_two().max(4096);
@@ -151,10 +200,12 @@ impl DynamicVertexBuffer {
         if let Some(ref buf) = self.buf {
             queue.write_buffer(buf, 0, bytes);
             self.last_len = bytes.len();
+            self.last_gen = generation;
             self.last_digest = digest;
             self.upload_count += 1;
+            return (hashed_bytes, needed, true);
         }
-        self.buf.as_ref()
+        (hashed_bytes, 0, false)
     }
 }
 
@@ -220,6 +271,11 @@ pub struct GpuViewport {
     overlay_points_vbo: DynamicVertexBuffer,
     sym_planes_vbo: DynamicVertexBuffer,
     depth_tris_vbo: DynamicVertexBuffer,
+    overlay_gens: GpuOverlayGenerations,
+    stats: GpuViewportStats,
+    next_frame_seq: u64,
+    #[cfg(test)]
+    defer_async_poll_for_test: bool,
 }
 
 impl GpuViewport {
@@ -321,7 +377,27 @@ impl GpuViewport {
             overlay_points_vbo: DynamicVertexBuffer::new(),
             sym_planes_vbo: DynamicVertexBuffer::new(),
             depth_tris_vbo: DynamicVertexBuffer::new(),
+            overlay_gens: GpuOverlayGenerations::default(),
+            stats: GpuViewportStats::default(),
+            next_frame_seq: 1,
+            #[cfg(test)]
+            defer_async_poll_for_test: false,
         })
+    }
+
+    pub fn set_overlay_generations(&mut self, gens: GpuOverlayGenerations) {
+        self.overlay_gens = gens;
+    }
+
+    pub fn stats(&self) -> GpuViewportStats {
+        let mut s = self.stats;
+        s.mesh_bg_creates = self.mesh_bg_create_count;
+        s
+    }
+
+    pub fn reset_stats(&mut self) {
+        self.stats = GpuViewportStats::default();
+        self.mesh_bg_create_count = 0;
     }
 
     #[cfg(test)]
@@ -348,8 +424,22 @@ impl GpuViewport {
             self.meshes.remove(&mesh_id);
             return false;
         };
-        GpuMeshBuffers::sync_from_mesh(&mut self.meshes, &self.device, &self.queue, mesh_id, mesh);
+        let sync_stats = GpuMeshBuffers::sync_from_mesh(&mut self.meshes, &self.device, &self.queue, mesh_id, mesh);
+        self.record_mesh_sync_stats(sync_stats);
         self.meshes.contains_key(&mesh_id)
+    }
+
+    fn record_mesh_sync_stats(&mut self, s: resources::GpuMeshSyncStats) {
+        self.stats.vbo_bytes_uploaded += s.vbo_bytes;
+        if s.partial_vbo_upload {
+            self.stats.vbo_partial_uploads += 1;
+        }
+        if s.full_vbo_upload {
+            self.stats.vbo_full_uploads += 1;
+        }
+        if s.ibo_upload {
+            self.stats.ibo_uploads += 1;
+        }
     }
 
     pub fn remove_mesh(&mut self, mesh_id: u64) {
@@ -481,8 +571,9 @@ impl GpuViewport {
         self.textures.remove(&tex_key);
     }
 
-    /// Renders a full frame (backdrop, PBR/sculpt meshes, grid, bloom, selection outline, overlays)
-    /// into `out_bgra` (length >= `width * height * 4`). Returns bytes written.
+    /// Renders a full frame synchronously into `out_bgra` (length >= `width * height * 4`).
+    /// Drains any previously queued async readback slots first so switching between interactive
+    /// pipelined drags and synchronous screenshots/settles is always safe.
     pub fn render_frame(
         &mut self,
         scene: &mut Scene,
@@ -497,52 +588,284 @@ impl GpuViewport {
         if out_bgra.len() < expected_bytes {
             return Err(format!("Output buffer too small: need {expected_bytes}, got {}", out_bgra.len()));
         }
+        self.ensure_targets(w, h);
+        self.drain_and_discard_pending_slots()?;
+        self.encode_and_submit_to_slot(scene, desc, draws, overlays, 0)?;
+        self.wait_for_slot_ready(0)?;
+        let written = self
+            .targets
+            .as_mut()
+            .expect("FrameTargets initialized")
+            .copy_ready_slot_to_bgra(0, out_bgra);
+        self.stats.frames_read_back += 1;
+        Ok(written)
+    }
 
-        // 1. Ensure frame targets and resize-dependent bind groups match requested dimensions.
+    /// Interactive double-buffered async render: harvests any completed staging slot into `out_bgra`
+    /// without blocking, submits the new frame into an idle staging slot, and arms `map_async(Read)`
+    /// so CPU and GPU overlap during continuous orbits, sculpt strokes, and Edit-mode drags.
+    ///
+    /// Returns `expected_bytes` when a finished frame was copied into `out_bgra`, or `0` on the
+    /// initial frame while the first GPU copy is still in flight (caller retains previous bitmap).
+    /// Blocks (`blocking_wait_count += 1`) ONLY if both staging slots are simultaneously occupied.
+    pub fn render_frame_pipelined(
+        &mut self,
+        scene: &mut Scene,
+        desc: &GpuFrameDesc,
+        draws: &[GpuMeshDraw],
+        overlays: &GpuOverlayDesc,
+        out_bgra: &mut [u8],
+    ) -> Result<usize, String> {
+        let w = desc.width.max(1);
+        let h = desc.height.max(1);
+        let expected_bytes = (w as usize) * (h as usize) * 4;
+        if out_bgra.len() < expected_bytes {
+            return Err(format!("Output buffer too small: need {expected_bytes}, got {}", out_bgra.len()));
+        }
+        self.ensure_targets(w, h);
+
+        #[cfg(test)]
+        let skip_poll = self.defer_async_poll_for_test;
+        #[cfg(not(test))]
+        let skip_poll = false;
+
+        if !skip_poll {
+            self.device.poll(wgpu::Maintain::Poll);
+            self.advance_pending_slots()?;
+        }
+
+        // 1. Harvest the newest already-ready slot without blocking (discard any older ready slot).
+        let mut bytes_written = 0usize;
+        if let Some(targets) = self.targets.as_mut() {
+            let newest_ready = (0..READBACK_RING_LEN)
+                .filter(|&i| targets.readback_slots[i].is_ready())
+                .max_by_key(|&i| targets.readback_slots[i].frame_seq);
+            if let Some(idx) = newest_ready {
+                bytes_written = targets.copy_ready_slot_to_bgra(idx, out_bgra);
+                self.stats.frames_read_back += 1;
+                for i in 0..READBACK_RING_LEN {
+                    if i != idx {
+                        targets.readback_slots[i].discard_if_ready();
+                    }
+                }
+            }
+        }
+
+        // 2. Pick an idle staging slot; ONLY block-wait if both slots are still occupied (backpressure).
+        let idle_slot = self
+            .targets
+            .as_ref()
+            .and_then(|t| (0..READBACK_RING_LEN).find(|&i| t.readback_slots[i].is_idle()));
+        let submit_slot = match idle_slot {
+            Some(idx) => idx,
+            None => {
+                let oldest = self
+                    .targets
+                    .as_ref()
+                    .and_then(|t| {
+                        (0..READBACK_RING_LEN)
+                            .filter(|&i| t.readback_slots[i].is_pending())
+                            .min_by_key(|&i| t.readback_slots[i].frame_seq)
+                    })
+                    .unwrap_or(0);
+                self.wait_for_slot_ready(oldest)?;
+                if bytes_written == 0 {
+                    bytes_written = self
+                        .targets
+                        .as_mut()
+                        .expect("FrameTargets initialized")
+                        .copy_ready_slot_to_bgra(oldest, out_bgra);
+                    self.stats.frames_read_back += 1;
+                } else if let Some(targets) = self.targets.as_mut() {
+                    targets.readback_slots[oldest].discard_if_ready();
+                }
+                oldest
+            }
+        };
+
+        // 3. Encode and submit the new frame into `submit_slot` and arm non-blocking map_async.
+        self.encode_and_submit_to_slot(scene, desc, draws, overlays, submit_slot)?;
+        if !skip_poll {
+            self.device.poll(wgpu::Maintain::Poll);
+        }
+        Ok(bytes_written)
+    }
+
+    /// Flushes any in-flight pipelined readback slot, copying the latest completed frame into
+    /// `out_bgra` and unmapping all staging slots. Returns bytes written (`0` if nothing pending).
+    pub fn flush_readback(&mut self, out_bgra: &mut [u8]) -> Result<usize, String> {
+        let Some(targets) = self.targets.as_ref() else {
+            return Ok(0);
+        };
+        let expected_bytes = (targets.width as usize) * (targets.height as usize) * 4;
+        if out_bgra.len() < expected_bytes {
+            return Err(format!("Output buffer too small: need {expected_bytes}, got {}", out_bgra.len()));
+        }
+        let has_any = targets.readback_slots.iter().any(|s| !s.is_idle());
+        if !has_any {
+            return Ok(0);
+        }
+
+        self.device.poll(wgpu::Maintain::Poll);
+        self.advance_pending_slots()?;
+
+        let newest = self
+            .targets
+            .as_ref()
+            .and_then(|t| {
+                (0..READBACK_RING_LEN)
+                    .filter(|&i| !t.readback_slots[i].is_idle())
+                    .max_by_key(|&i| t.readback_slots[i].frame_seq)
+            });
+        let Some(newest_idx) = newest else {
+            return Ok(0);
+        };
+
+        if self.targets.as_ref().is_some_and(|t| t.readback_slots[newest_idx].is_pending()) {
+            self.wait_for_slot_ready(newest_idx)?;
+        }
+        let written = self
+            .targets
+            .as_mut()
+            .expect("FrameTargets initialized")
+            .copy_ready_slot_to_bgra(newest_idx, out_bgra);
+        self.stats.frames_read_back += 1;
+
+        // Clean up any older slot that was also in flight.
+        self.drain_and_discard_pending_slots()?;
+        Ok(written)
+    }
+
+    fn advance_pending_slots(&mut self) -> Result<(), String> {
+        if let Some(targets) = self.targets.as_mut() {
+            for slot in &mut targets.readback_slots {
+                slot.try_advance()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn wait_for_slot_ready(&mut self, slot_idx: usize) -> Result<(), String> {
+        let is_pending = self
+            .targets
+            .as_ref()
+            .is_some_and(|t| t.readback_slots[slot_idx].is_pending());
+        if !is_pending {
+            return Ok(());
+        }
+        self.stats.blocking_wait_count += 1;
+        self.device.poll(wgpu::Maintain::Wait);
+        let targets = self.targets.as_mut().expect("FrameTargets initialized");
+        let prev = std::mem::replace(&mut targets.readback_slots[slot_idx].state, ReadbackState::Idle);
+        if let ReadbackState::Pending(rx) = prev {
+            rx.recv()
+                .map_err(|e| format!("GPU readback channel closed: {e}"))?
+                .map_err(|e| format!("GPU readback map failed: {e}"))?;
+            targets.readback_slots[slot_idx].state = ReadbackState::Ready;
+        }
+        // Opportunistically advance the sibling slot if the same Wait completed it too.
+        for i in 0..READBACK_RING_LEN {
+            if i != slot_idx {
+                let _ = targets.readback_slots[i].try_advance();
+            }
+        }
+        Ok(())
+    }
+
+    fn drain_and_discard_pending_slots(&mut self) -> Result<(), String> {
+        let any_pending = self
+            .targets
+            .as_ref()
+            .is_some_and(|t| t.readback_slots.iter().any(|s| s.is_pending()));
+        if any_pending {
+            self.device.poll(wgpu::Maintain::Poll);
+            let _ = self.advance_pending_slots();
+            let still_pending = self
+                .targets
+                .as_ref()
+                .is_some_and(|t| t.readback_slots.iter().any(|s| s.is_pending()));
+            if still_pending {
+                self.device.poll(wgpu::Maintain::Wait);
+                if let Some(targets) = self.targets.as_mut() {
+                    for slot in &mut targets.readback_slots {
+                        if let ReadbackState::Pending(rx) = std::mem::replace(&mut slot.state, ReadbackState::Idle) {
+                            if matches!(rx.recv(), Ok(Ok(()))) {
+                                slot.buf.unmap();
+                            }
+                            slot.frame_seq = 0;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(targets) = self.targets.as_mut() {
+            for slot in &mut targets.readback_slots {
+                slot.discard_if_ready();
+            }
+        }
+        Ok(())
+    }
+
+    fn ensure_targets(&mut self, w: u32, h: u32) {
         let need_resize = self
             .targets
             .as_ref()
             .is_none_or(|t| t.width != w || t.height != h);
-        if need_resize {
-            let new_targets = FrameTargets::new(&self.device, w, h, self.sample_count);
-            let new_bgs = TargetBindGroups {
-                outline_comp_bg: tex_sample_bg(
-                    &self.device,
-                    &self.pipelines.tex_sample_bgl,
-                    &self.outline_comp_ubo,
-                    &self.defaults.linear_sampler,
-                    &new_targets.outline_mask_view,
-                ),
-                blur_h_bg: tex_sample_bg(
-                    &self.device,
-                    &self.pipelines.tex_sample_bgl,
-                    &self.blur_h_ubo,
-                    &self.defaults.linear_sampler,
-                    &new_targets.bloom_a_view,
-                ),
-                blur_v_bg: tex_sample_bg(
-                    &self.device,
-                    &self.pipelines.tex_sample_bgl,
-                    &self.blur_v_ubo,
-                    &self.defaults.linear_sampler,
-                    &new_targets.bloom_b_view,
-                ),
-                bloom_comp_bg: tex_sample_bg(
-                    &self.device,
-                    &self.pipelines.tex_sample_bgl,
-                    &self.bloom_comp_ubo,
-                    &self.defaults.linear_sampler,
-                    &new_targets.bloom_a_view,
-                ),
-            };
-            self.targets = Some(new_targets);
-            self.target_bgs = Some(new_bgs);
+        if !need_resize {
+            return;
         }
+        let _ = self.drain_and_discard_pending_slots();
+        let new_targets = FrameTargets::new(&self.device, w, h, self.sample_count);
+        let new_bgs = TargetBindGroups {
+            outline_comp_bg: tex_sample_bg(
+                &self.device,
+                &self.pipelines.tex_sample_bgl,
+                &self.outline_comp_ubo,
+                &self.defaults.linear_sampler,
+                &new_targets.outline_mask_view,
+            ),
+            blur_h_bg: tex_sample_bg(
+                &self.device,
+                &self.pipelines.tex_sample_bgl,
+                &self.blur_h_ubo,
+                &self.defaults.linear_sampler,
+                &new_targets.bloom_a_view,
+            ),
+            blur_v_bg: tex_sample_bg(
+                &self.device,
+                &self.pipelines.tex_sample_bgl,
+                &self.blur_v_ubo,
+                &self.defaults.linear_sampler,
+                &new_targets.bloom_b_view,
+            ),
+            bloom_comp_bg: tex_sample_bg(
+                &self.device,
+                &self.pipelines.tex_sample_bgl,
+                &self.bloom_comp_ubo,
+                &self.defaults.linear_sampler,
+                &new_targets.bloom_a_view,
+            ),
+        };
+        self.targets = Some(new_targets);
+        self.target_bgs = Some(new_bgs);
+    }
+
+    fn encode_and_submit_to_slot(
+        &mut self,
+        scene: &mut Scene,
+        desc: &GpuFrameDesc,
+        draws: &[GpuMeshDraw],
+        overlays: &GpuOverlayDesc,
+        slot_idx: usize,
+    ) -> Result<(), String> {
+        let w = desc.width.max(1);
+        let h = desc.height.max(1);
 
         // 2. Sync all referenced meshes from Scene into resident GPU VBOs/IBOs.
         for d in draws {
             if let Some(mesh) = scene.get_mut(d.mesh_id) {
-                GpuMeshBuffers::sync_from_mesh(&mut self.meshes, &self.device, &self.queue, d.mesh_id, mesh);
+                let s = GpuMeshBuffers::sync_from_mesh(&mut self.meshes, &self.device, &self.queue, d.mesh_id, mesh);
+                self.record_mesh_sync_stats(s);
             }
         }
 
@@ -856,12 +1179,22 @@ impl GpuViewport {
         let sym_plane_bytes = float_slice_bytes(overlays.sym_plane_verts, overlays.sym_plane_vert_count, 12);
         let depth_tri_bytes = float_slice_bytes(overlays.depth_tri_verts, overlays.depth_tri_vert_count, 7);
 
-        self.depth_lines_vbo.upload(&self.device, &self.queue, "vbo_depth_lines", depth_line_bytes);
-        self.overlay_lines_vbo.upload(&self.device, &self.queue, "vbo_overlay_lines", overlay_line_bytes);
-        self.depth_points_vbo.upload(&self.device, &self.queue, "vbo_depth_points", depth_point_bytes);
-        self.overlay_points_vbo.upload(&self.device, &self.queue, "vbo_overlay_points", overlay_point_bytes);
-        self.sym_planes_vbo.upload(&self.device, &self.queue, "vbo_sym_planes", sym_plane_bytes);
-        self.depth_tris_vbo.upload(&self.device, &self.queue, "vbo_depth_tris", depth_tri_bytes);
+        let gens = self.overlay_gens;
+        let uploads = [
+            self.depth_lines_vbo.upload(&self.device, &self.queue, "vbo_depth_lines", depth_line_bytes, gens.depth_lines_gen),
+            self.overlay_lines_vbo.upload(&self.device, &self.queue, "vbo_overlay_lines", overlay_line_bytes, gens.overlay_lines_gen),
+            self.depth_points_vbo.upload(&self.device, &self.queue, "vbo_depth_points", depth_point_bytes, gens.depth_points_gen),
+            self.overlay_points_vbo.upload(&self.device, &self.queue, "vbo_overlay_points", overlay_point_bytes, gens.overlay_points_gen),
+            self.sym_planes_vbo.upload(&self.device, &self.queue, "vbo_sym_planes", sym_plane_bytes, gens.sym_planes_gen),
+            self.depth_tris_vbo.upload(&self.device, &self.queue, "vbo_depth_tris", depth_tri_bytes, gens.depth_tris_gen),
+        ];
+        for (hashed, uploaded, did_upload) in uploads {
+            self.stats.overlay_hash_bytes += hashed;
+            self.stats.overlay_upload_bytes += uploaded;
+            if did_upload {
+                self.stats.overlay_upload_count += 1;
+            }
+        }
 
         // 5. Encode render passes.
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -988,7 +1321,11 @@ impl GpuViewport {
                             b: desc.top_color[2] as f64,
                             a: 1.0,
                         }),
-                        store: wgpu::StoreOp::Store,
+                        store: if resolve_target.is_some() {
+                            wgpu::StoreOp::Discard
+                        } else {
+                            wgpu::StoreOp::Store
+                        },
                     },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
@@ -1099,7 +1436,7 @@ impl GpuViewport {
             }
         }
 
-        // 6. Copy resolved BGRA8 color texture to staging buffer and read back with zero swizzle.
+        // 6. Copy resolved BGRA8 color texture into the chosen staging slot and arm async map.
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
                 texture: &targets.resolve_color,
@@ -1108,7 +1445,7 @@ impl GpuViewport {
                 aspect: wgpu::TextureAspect::All,
             },
             wgpu::TexelCopyBufferInfo {
-                buffer: &targets.readback_buf,
+                buffer: &targets.readback_slots[slot_idx].buf,
                 layout: wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(targets.readback_bytes_per_row),
@@ -1124,32 +1461,26 @@ impl GpuViewport {
 
         self.queue.submit(Some(encoder.finish()));
 
-        let slice = targets.readback_buf.slice(..);
+        let seq = self.next_frame_seq;
+        self.next_frame_seq = self.next_frame_seq.wrapping_add(1).max(1);
+        self.stats.frames_submitted += 1;
+
+        let targets_mut = self.targets.as_mut().expect("FrameTargets initialized");
+        let slot = &mut targets_mut.readback_slots[slot_idx];
         let (tx, rx) = mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |res| {
+        slot.buf.slice(..).map_async(wgpu::MapMode::Read, move |res| {
             let _ = tx.send(res);
         });
-        self.device.poll(wgpu::Maintain::Wait);
-        rx.recv()
-            .map_err(|e| format!("GPU readback channel closed: {e}"))?
-            .map_err(|e| format!("GPU readback map failed: {e}"))?;
+        slot.state = ReadbackState::Pending(rx);
+        slot.frame_seq = seq;
 
-        let mapped = slice.get_mapped_range();
-        let row_bytes = (w as usize) * 4;
-        let padded_row = targets.readback_bytes_per_row as usize;
-        if row_bytes == padded_row {
-            out_bgra[..expected_bytes].copy_from_slice(&mapped[..expected_bytes]);
-        } else {
-            for y in 0..(h as usize) {
-                let src = &mapped[y * padded_row..y * padded_row + row_bytes];
-                let dst = &mut out_bgra[y * row_bytes..(y + 1) * row_bytes];
-                dst.copy_from_slice(src);
-            }
-        }
-        drop(mapped);
-        targets.readback_buf.unmap();
+        Ok(())
+    }
+}
 
-        Ok(expected_bytes)
+impl Drop for GpuViewport {
+    fn drop(&mut self) {
+        let _ = self.drain_and_discard_pending_slots();
     }
 }
 
@@ -1688,6 +2019,275 @@ mod tests {
             center_cutout < 12.0,
             "OpenPBR geometry_opacity=0 must discard to backdrop (center_cutout={center_cutout}, center_bare={center_bare})"
         );
+    }
+
+    fn test_frame_desc(w: u32, h: u32, eye: [f32; 3]) -> GpuFrameDesc {
+        let target = [0.0f32, 0.0, 0.0];
+        let up = [0.0f32, 1.0, 0.0];
+        let view_proj = look_at_persp(eye, target, up, w as f32 / h as f32);
+        let dir = norm([eye[0] - target[0], eye[1] - target[1], eye[2] - target[2]]);
+        let right = norm(cross(up, dir));
+        let cam_up = cross(dir, right);
+        GpuFrameDesc {
+            width: w,
+            height: h,
+            view_proj,
+            camera_pos: eye,
+            camera_ortho: 0,
+            camera_view_dir: dir,
+            camera_distance: dot(eye, eye).sqrt(),
+            camera_right: right,
+            grid_minor_step: 1.0,
+            camera_up: cam_up,
+            grid_fade_radius: 10.0,
+            grid_half_size: [10.0, 10.0],
+            grid_center_xz: [0.0, 0.0],
+            shading_mode: 0,
+            channel_solo: 0,
+            show_grid: 0,
+            bloom: 0,
+            top_color: [0.05, 0.05, 0.07, 1.0],
+            bottom_color: [0.05, 0.05, 0.07, 1.0],
+            outline_color: [0.55, 0.45, 0.95, 1.0],
+            grid_line_color: [0.3, 0.3, 0.35, 1.0],
+            grid_axis_x_color: [0.9, 0.25, 0.25, 1.0],
+            grid_axis_z_color: [0.25, 0.45, 0.9, 1.0],
+        }
+    }
+
+    #[test]
+    fn partial_vbo_streaming_sculpt_and_edit_drag_upload_only_dirty_ranges() {
+        use dittomesh_core::{BrushKind, BrushParams, FalloffCurve, MeshMode};
+        let mut gpu = GpuViewport::new().expect("Expected Vulkan or Metal GPU adapter");
+        let mut scene = Scene::new();
+        // subdiv 5 => 10,242 verts (~491 KB VBO, 20 PBVH leaves of 512 verts).
+        let mut sphere = dittomesh_core::primitives::make_icosphere(1.0, 5);
+        sphere.set_mode(MeshMode::Sculpt);
+        let mesh_id = scene.add_mesh(sphere);
+
+        let desc = test_frame_desc(128, 128, [0.0, 0.0, 3.2]);
+        let draws = [GpuMeshDraw {
+            mesh_id,
+            selected: 0,
+            opacity: 1.0,
+            slots_ptr: std::ptr::null(),
+            slot_count: 0,
+            _pad: 0,
+        }];
+        let mut out = vec![0u8; 128 * 128 * 4];
+        let ov = GpuOverlayDesc::default();
+
+        // Warmup initial full upload.
+        gpu.render_frame(&mut scene, &desc, &draws, &ov, &mut out).unwrap();
+        let initial_vbo_bytes = gpu.stats().vbo_bytes_uploaded;
+        assert!(initial_vbo_bytes >= 10_000 * 48, "Expected >= 10,000 verts uploaded, got {initial_vbo_bytes}");
+        assert_eq!(gpu.stats().ibo_uploads, 1);
+
+        // 1. Sculpt dab touching a small radius => strictly partial VBO upload, 0 IBO uploads!
+        gpu.reset_stats();
+        let bp = BrushParams {
+            kind: BrushKind::Draw,
+            falloff: FalloffCurve::Smooth,
+            radius: 0.12,
+            strength: 0.35,
+            ..Default::default()
+        };
+        {
+            let m = scene.get_mut(mesh_id).unwrap();
+            let p = [0.577_350_26_f32, 0.577_350_26, 0.577_350_26];
+            m.begin_sculpt_stroke(BrushKind::Draw, p);
+            let dab = m.sculpt_dab(p, p, bp);
+            assert!(
+                dab.modified_vertices > 0 && dab.modified_vertices < 500,
+                "Expected localized dab, touched={}",
+                dab.modified_vertices
+            );
+        }
+        gpu.render_frame(&mut scene, &desc, &draws, &ov, &mut out).unwrap();
+        let s_sculpt = gpu.stats();
+        assert_eq!(s_sculpt.vbo_partial_uploads, 1, "Sculpt dab must use partial VBO upload");
+        assert_eq!(s_sculpt.vbo_full_uploads, 0, "Sculpt dab must not trigger full VBO upload");
+        assert_eq!(s_sculpt.ibo_uploads, 0, "Sculpt dab must not re-upload IBO");
+        assert!(
+            s_sculpt.vbo_bytes_uploaded > 0 && s_sculpt.vbo_bytes_uploaded < initial_vbo_bytes / 5,
+            "Expected partial sculpt VBO bytes < 20% of full ({initial_vbo_bytes}), got {}",
+            s_sculpt.vbo_bytes_uploaded
+        );
+
+        // 2. Edit-mode drag of 4 vertices => strictly partial VBO upload, 0 IBO uploads!
+        {
+            let m = scene.get_mut(mesh_id).unwrap();
+            m.set_mode(MeshMode::Edit);
+            m.attrs.vert_select.resize(m.geom.vertex_count(), false);
+            for v in 0..4 {
+                m.attrs.vert_select.set(v, true);
+            }
+        }
+        // One mode-transition sync so Edit-mode split-normal cache is established.
+        gpu.render_frame(&mut scene, &desc, &draws, &ov, &mut out).unwrap();
+        let edit_full_bytes = gpu.stats().vbo_bytes_uploaded.max(initial_vbo_bytes);
+        gpu.reset_stats();
+        {
+            let m = scene.get_mut(mesh_id).unwrap();
+            let mut sess = std::mem::take(&mut m.transform_session);
+            assert_eq!(sess.begin(m), 4);
+            let mat: [f32; 16] = [
+                1.0, 0.0, 0.0, 0.0,
+                0.0, 1.0, 0.0, 0.0,
+                0.0, 0.0, 1.0, 0.0,
+                0.05, 0.08, 0.0, 1.0,
+            ];
+            assert_eq!(sess.update(m, &mat), 4);
+            m.transform_session = sess;
+        }
+        gpu.render_frame(&mut scene, &desc, &draws, &ov, &mut out).unwrap();
+        let s_edit = gpu.stats();
+        assert_eq!(s_edit.vbo_partial_uploads, 1, "Edit drag must use partial VBO upload");
+        assert_eq!(s_edit.vbo_full_uploads, 0, "Edit drag must not trigger full VBO upload");
+        assert_eq!(s_edit.ibo_uploads, 0, "Edit drag must not re-upload IBO");
+        assert!(
+            s_edit.vbo_bytes_uploaded > 0 && s_edit.vbo_bytes_uploaded < edit_full_bytes / 5,
+            "Expected partial edit VBO bytes < 20% of full ({edit_full_bytes}), got {}",
+            s_edit.vbo_bytes_uploaded
+        );
+    }
+
+    #[test]
+    fn cached_overlay_generations_skip_cpu_hashing_and_uploads_on_orbit() {
+        let mut gpu = GpuViewport::new().expect("Expected Vulkan or Metal GPU adapter");
+        let mut scene = Scene::new();
+        let mesh_id = scene.add_mesh(dittomesh_core::primitives::make_icosphere(1.0, 2));
+        let draws = [GpuMeshDraw {
+            mesh_id,
+            selected: 1,
+            opacity: 1.0,
+            slots_ptr: std::ptr::null(),
+            slot_count: 0,
+            _pad: 0,
+        }];
+        let mut line_verts = Vec::with_capacity(400 * 7);
+        for i in 0..200 {
+            let x = (i as f32) * 0.005 - 0.5;
+            line_verts.extend_from_slice(&[x, -0.5, 0.0, 0.8, 0.4, 1.0, 1.0]);
+            line_verts.extend_from_slice(&[x, 0.5, 0.0, 0.8, 0.4, 1.0, 1.0]);
+        }
+        let ov = GpuOverlayDesc {
+            depth_line_verts: line_verts.as_ptr(),
+            depth_line_vert_count: 400,
+            ..Default::default()
+        };
+        gpu.set_overlay_generations(GpuOverlayGenerations {
+            depth_lines_gen: 0x1234_5678,
+            ..Default::default()
+        });
+        let mut out = vec![0u8; 128 * 128 * 4];
+        let desc0 = test_frame_desc(128, 128, [0.0, 0.0, 3.2]);
+        gpu.render_frame(&mut scene, &desc0, &draws, &ov, &mut out).unwrap();
+
+        gpu.reset_stats();
+        for step in 1..=10 {
+            let angle = (step as f32) * 0.15;
+            let eye = [angle.sin() * 3.2, 0.4, angle.cos() * 3.2];
+            let desc = test_frame_desc(128, 128, eye);
+            gpu.render_frame(&mut scene, &desc, &draws, &ov, &mut out).unwrap();
+        }
+        let st = gpu.stats();
+        assert_eq!(st.vbo_bytes_uploaded, 0, "Orbit must upload 0 VBO bytes");
+        assert_eq!(st.ibo_uploads, 0, "Orbit must upload 0 IBOs");
+        assert_eq!(st.overlay_hash_bytes, 0, "Cached overlay generation must hash 0 bytes");
+        assert_eq!(st.overlay_upload_bytes, 0, "Cached overlay generation must upload 0 bytes");
+        assert_eq!(st.overlay_upload_count, 0, "Cached overlay generation must perform 0 uploads");
+        assert_eq!(st.mesh_bg_creates, 0, "Orbit must create 0 new bind groups");
+    }
+
+    #[test]
+    fn pipelined_async_readback_zero_wait_steady_state_and_delayed_backpressure_stall_recovery() {
+        let mut gpu = GpuViewport::new().expect("Expected Vulkan or Metal GPU adapter");
+        let mut scene = Scene::new();
+        let mesh_id = scene.add_mesh(dittomesh_core::primitives::make_icosphere(1.0, 2));
+        let draws = [GpuMeshDraw {
+            mesh_id,
+            selected: 0,
+            opacity: 1.0,
+            slots_ptr: std::ptr::null(),
+            slot_count: 0,
+            _pad: 0,
+        }];
+        let ov = GpuOverlayDesc::default();
+        let w = 128u32;
+        let h = 128u32;
+        let expected = (w * h * 4) as usize;
+        let mut out = vec![0u8; expected];
+
+        // 1. Steady-state interactive pipelined stream: allow each GPU copy to finish asynchronously
+        // between submits without Maintain::Wait, proving 0 blocking waits!
+        gpu.reset_stats();
+        let mut delivered = 0usize;
+        for step in 0..6 {
+            let angle = (step as f32) * 0.2;
+            let desc = test_frame_desc(w, h, [angle.sin() * 3.2, 0.2, angle.cos() * 3.2]);
+            let written = gpu.render_frame_pipelined(&mut scene, &desc, &draws, &ov, &mut out).unwrap();
+            if written == expected {
+                delivered += 1;
+                let center = ((h / 2) * w + (w / 2)) as usize * 4;
+                assert!(
+                    out[center] > 20 || out[center + 1] > 20 || out[center + 2] > 20,
+                    "Pipelined frame must render lit sphere at center"
+                );
+            }
+            // Non-blocking poll spin (capped) to emulate CPU work between interactive frames.
+            for _ in 0..200 {
+                gpu.device.poll(wgpu::Maintain::Poll);
+                gpu.advance_pending_slots().unwrap();
+                if gpu.targets.as_ref().is_some_and(|t| t.readback_slots.iter().any(|s| s.is_ready())) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+        assert!(delivered >= 4, "Expected steady-state pipelined frames delivered without blocking, got {delivered}");
+        assert_eq!(
+            gpu.stats().blocking_wait_count,
+            0,
+            "Steady-state pipelined streaming must have 0 blocking waits"
+        );
+        let flushed = gpu.flush_readback(&mut out).unwrap();
+        assert_eq!(flushed, expected, "flush_readback must deliver the final in-flight frame");
+
+        // 2. Delayed readback backpressure test: keep BOTH staging slots Pending so the 3rd submit
+        // must stall exactly once (blocking_wait_count == 1), read back valid pixels, and stay sound!
+        gpu.reset_stats();
+        gpu.defer_async_poll_for_test = true;
+        let desc = test_frame_desc(w, h, [0.0, 0.0, 3.2]);
+        let w1 = gpu.render_frame_pipelined(&mut scene, &desc, &draws, &ov, &mut out).unwrap();
+        assert_eq!(w1, 0, "Frame 1 enters slot 0 with nothing ready yet");
+        assert_eq!(gpu.stats().blocking_wait_count, 0);
+
+        let w2 = gpu.render_frame_pipelined(&mut scene, &desc, &draws, &ov, &mut out).unwrap();
+        assert_eq!(w2, 0, "Frame 2 enters slot 1 while slot 0 is still delayed");
+        assert_eq!(gpu.stats().blocking_wait_count, 0);
+
+        out.fill(0);
+        let w3 = gpu.render_frame_pipelined(&mut scene, &desc, &draws, &ov, &mut out).unwrap();
+        assert_eq!(w3, expected, "Frame 3 with both slots occupied must wait & return oldest completed slot");
+        assert_eq!(
+            gpu.stats().blocking_wait_count,
+            1,
+            "Delayed double-slot occupation must register exactly 1 blocking wait"
+        );
+        let center = ((h / 2) * w + (w / 2)) as usize * 4;
+        assert!(
+            out[center] > 20 || out[center + 1] > 20 || out[center + 2] > 20,
+            "Backpressure-recovered frame must contain valid lit sphere pixels"
+        );
+
+        // 3. Mid-flight resize while a staging slot is still Pending must safely drain & reallocate.
+        gpu.defer_async_poll_for_test = false;
+        let desc_resized = test_frame_desc(160, 120, [0.0, 0.0, 3.2]);
+        let mut out_resized = vec![0u8; 160 * 120 * 4];
+        gpu.render_frame_pipelined(&mut scene, &desc_resized, &draws, &ov, &mut out_resized).unwrap();
+        let flushed_resized = gpu.flush_readback(&mut out_resized).unwrap();
+        assert_eq!(flushed_resized, 160 * 120 * 4);
     }
 
     fn look_at_persp(eye: [f32; 3], target: [f32; 3], up: [f32; 3], aspect: f32) -> [f32; 16] {
