@@ -2,7 +2,9 @@
 
 use std::slice;
 
-use dittomesh_gpu::{GpuFrameDesc, GpuMeshDraw, GpuOverlayDesc, GpuViewport};
+use dittomesh_gpu::{
+    GpuFrameDesc, GpuMeshDraw, GpuOverlayDesc, GpuOverlayGenerations, GpuViewport, GpuViewportStats,
+};
 
 use crate::{DmScene, clear_last_error, copy_utf8_to_c, set_last_error};
 
@@ -138,5 +140,96 @@ pub unsafe extern "C" fn dm_gpu_render_frame(
             set_last_error(err);
             -1
         }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_gpu_set_overlay_generations(
+    gpu: *mut DmGpuContext,
+    gens: *const GpuOverlayGenerations,
+) {
+    if gpu.is_null() || gens.is_null() {
+        return;
+    }
+    unsafe { (*gpu).inner.set_overlay_generations(*gens) };
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_gpu_render_frame_pipelined(
+    gpu: *mut DmGpuContext,
+    scene: *mut DmScene,
+    frame_desc: *const GpuFrameDesc,
+    meshes: *const GpuMeshDraw,
+    mesh_count: u32,
+    overlays: *const GpuOverlayDesc,
+    out_bgra: *mut u8,
+    out_cap: u32,
+) -> i32 {
+    clear_last_error();
+    if gpu.is_null() || scene.is_null() || frame_desc.is_null() || out_bgra.is_null() {
+        set_last_error("dm_gpu_render_frame_pipelined: null required argument");
+        return -1;
+    }
+    let desc = unsafe { &*frame_desc };
+    let draws: &[GpuMeshDraw] = if meshes.is_null() || mesh_count == 0 {
+        &[]
+    } else {
+        unsafe { slice::from_raw_parts(meshes, mesh_count as usize) }
+    };
+    let default_ov = GpuOverlayDesc::default();
+    let ov = if overlays.is_null() {
+        &default_ov
+    } else {
+        unsafe { &*overlays }
+    };
+    let out_buf = unsafe { slice::from_raw_parts_mut(out_bgra, out_cap as usize) };
+    match unsafe { (*gpu).inner.render_frame_pipelined(&mut (*scene).inner, desc, draws, ov, out_buf) } {
+        Ok(written) => written as i32,
+        Err(err) => {
+            set_last_error(err);
+            -1
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_gpu_flush_readback(
+    gpu: *mut DmGpuContext,
+    out_bgra: *mut u8,
+    out_cap: u32,
+) -> i32 {
+    clear_last_error();
+    if gpu.is_null() || out_bgra.is_null() {
+        set_last_error("dm_gpu_flush_readback: null required argument");
+        return -1;
+    }
+    let out_buf = unsafe { slice::from_raw_parts_mut(out_bgra, out_cap as usize) };
+    match unsafe { (*gpu).inner.flush_readback(out_buf) } {
+        Ok(written) => written as i32,
+        Err(err) => {
+            set_last_error(err);
+            -1
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_gpu_get_stats(
+    gpu: *const DmGpuContext,
+    out_stats: *mut GpuViewportStats,
+) -> i32 {
+    if gpu.is_null() || out_stats.is_null() {
+        return 0;
+    }
+    unsafe {
+        *out_stats = (*gpu).inner.stats();
+    }
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_gpu_reset_stats(gpu: *mut DmGpuContext) {
+    if !gpu.is_null() {
+        unsafe { (*gpu).inner.reset_stats() };
     }
 }

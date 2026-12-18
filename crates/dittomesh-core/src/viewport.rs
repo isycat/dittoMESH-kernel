@@ -280,9 +280,14 @@ pub struct SurfaceRenderCache {
     /// so fast geometry updates never introduce hard shading creases across smooth UV seams.
     normal_groups: Vec<u32>,
     normal_group_count: usize,
-    /// Intrusive per-mesh-vertex linked list into `self.vertices` for O(touched) UV-seamed sculpt updates.
+    /// Intrusive per-mesh-vertex linked list into `self.vertices` for O(touched) UV-seamed & Edit-mode updates.
     vert_to_render_head: Vec<u32>,
     vert_to_render_next: Vec<u32>,
+    /// Lazy CSR adjacency for O(touched) Edit-mode split-normal recomputation (`normal_group -> tris/verts`).
+    group_tri_offsets: Vec<u32>,
+    group_tris: Vec<u32>,
+    group_vert_offsets: Vec<u32>,
+    group_verts: Vec<u32>,
     /// Coalesced render-vertex ranges modified since the last GPU VBO upload (`dirty_render_full` overrides).
     pub dirty_render_ranges: Vec<crate::dirty::DirtyRange>,
     pub dirty_render_full: bool,
@@ -375,8 +380,8 @@ impl SurfaceRenderCache {
             let src_mv = &mesh.geom.moonshine_vertices;
             let dirty_ranges = mesh.dirty.gpu_dirty_ranges();
             let touched: usize = dirty_ranges.iter().map(|r| r.count as usize).sum();
-            if smooth_sculpt && touched > 0 && touched < vc / 2 {
-                if self.is_identity {
+            if touched > 0 && touched < vc / 2 {
+                if smooth_sculpt && self.is_identity {
                     for r in dirty_ranges {
                         let s = (r.start as usize).min(vc);
                         let e = (s + r.count as usize).min(vc);
@@ -408,7 +413,7 @@ impl SurfaceRenderCache {
                     self.cached_geom_gen = ggen;
                     self.cached_attr_gen = agen;
                     return;
-                } else if self.vert_to_render_head.len() == vc {
+                } else if smooth_sculpt && self.vert_to_render_head.len() == vc {
                     for r in dirty_ranges {
                         let s = (r.start as usize).min(vc);
                         let e = (s + r.count as usize).min(vc);
@@ -444,6 +449,11 @@ impl SurfaceRenderCache {
                             self.dirty_render_ranges.clear();
                         }
                     }
+                    self.cached_geom_gen = ggen;
+                    self.cached_attr_gen = agen;
+                    return;
+                } else if !smooth_sculpt && self.vert_to_render_head.len() == vc {
+                    self.sync_local_edit_dirty_ranges(src_mv, dirty_ranges, vc);
                     self.cached_geom_gen = ggen;
                     self.cached_attr_gen = agen;
                     return;
@@ -516,6 +526,10 @@ impl SurfaceRenderCache {
         self.tri_material_slots.clear();
         self.vert_to_render_head.clear();
         self.vert_to_render_next.clear();
+        self.group_tri_offsets.clear();
+        self.group_tris.clear();
+        self.group_vert_offsets.clear();
+        self.group_verts.clear();
         self.is_identity = false;
 
         if tc > 0 {
@@ -623,6 +637,8 @@ impl SurfaceRenderCache {
                     std::collections::HashMap::with_capacity(vc + vc / 2);
                 let mut ngroup_map: std::collections::HashMap<(u32, u32), u32> =
                     std::collections::HashMap::with_capacity(vc + vc / 4);
+                self.vert_to_render_head.resize(vc, u32::MAX);
+                self.vert_to_render_next.reserve(vc + vc / 2);
                 self.vertices.reserve(vc + vc / 2);
                 self.source_verts.reserve(vc + vc / 2);
                 self.normal_groups.reserve(vc + vc / 2);
@@ -648,6 +664,9 @@ impl SurfaceRenderCache {
                         self.vertices.push(v);
                         self.source_verts.push(vi);
                         self.normal_groups.push(ng);
+                        let vu = vi as usize;
+                        self.vert_to_render_next.push(self.vert_to_render_head[vu]);
+                        self.vert_to_render_head[vu] = idx;
                         idx
                     });
                     self.tri_indices.push(out_idx);
@@ -689,6 +708,202 @@ impl SurfaceRenderCache {
         self.cached_attr_gen = agen;
         self.cached_tri_count = tc;
         self.cached_smooth_sculpt = smooth_sculpt;
+    }
+
+    fn ensure_split_normal_csr(&mut self) {
+        let n = self.vertices.len();
+        let use_groups = self.normal_groups.len() == n && self.normal_group_count > 0;
+        let gcount = if use_groups { self.normal_group_count } else { n };
+        if self.group_tri_offsets.len() == gcount + 1 && self.group_vert_offsets.len() == gcount + 1 {
+            return;
+        }
+        let mut v_counts = vec![0u32; gcount];
+        for i in 0..n {
+            let g = if use_groups { self.normal_groups[i] as usize } else { i };
+            if g < gcount {
+                v_counts[g] += 1;
+            }
+        }
+        self.group_vert_offsets.clear();
+        self.group_vert_offsets.reserve(gcount + 1);
+        let mut sum = 0u32;
+        for &c in &v_counts {
+            self.group_vert_offsets.push(sum);
+            sum += c;
+        }
+        self.group_vert_offsets.push(sum);
+        self.group_verts.resize(sum as usize, 0);
+        let mut v_cur = self.group_vert_offsets[..gcount].to_vec();
+        for i in 0..n {
+            let g = if use_groups { self.normal_groups[i] as usize } else { i };
+            if g < gcount {
+                self.group_verts[v_cur[g] as usize] = i as u32;
+                v_cur[g] += 1;
+            }
+        }
+
+        let mut t_counts = vec![0u32; gcount];
+        for tri in self.tri_indices.chunks_exact(3) {
+            let i0 = tri[0] as usize;
+            let i1 = tri[1] as usize;
+            let i2 = tri[2] as usize;
+            if i0 >= n || i1 >= n || i2 >= n {
+                continue;
+            }
+            for idx in [i0, i1, i2] {
+                let g = if use_groups { self.normal_groups[idx] as usize } else { idx };
+                if g < gcount {
+                    t_counts[g] += 1;
+                }
+            }
+        }
+        self.group_tri_offsets.clear();
+        self.group_tri_offsets.reserve(gcount + 1);
+        let mut t_sum = 0u32;
+        for &c in &t_counts {
+            self.group_tri_offsets.push(t_sum);
+            t_sum += c;
+        }
+        self.group_tri_offsets.push(t_sum);
+        self.group_tris.resize(t_sum as usize, 0);
+        let mut t_cur = self.group_tri_offsets[..gcount].to_vec();
+        for (ti, tri) in self.tri_indices.chunks_exact(3).enumerate() {
+            let i0 = tri[0] as usize;
+            let i1 = tri[1] as usize;
+            let i2 = tri[2] as usize;
+            if i0 >= n || i1 >= n || i2 >= n {
+                continue;
+            }
+            for idx in [i0, i1, i2] {
+                let g = if use_groups { self.normal_groups[idx] as usize } else { idx };
+                if g < gcount {
+                    self.group_tris[t_cur[g] as usize] = ti as u32;
+                    t_cur[g] += 1;
+                }
+            }
+        }
+    }
+
+    fn sync_local_edit_dirty_ranges(
+        &mut self,
+        src_mv: &[crate::zig_ffi::MoonshineVertex48],
+        dirty_ranges: &[crate::dirty::DirtyRange],
+        vc: usize,
+    ) {
+        let n = self.vertices.len();
+        let use_groups = self.normal_groups.len() == n && self.normal_group_count > 0;
+        let gcount = if use_groups { self.normal_group_count } else { n };
+        let mut touched_groups: Vec<u32> = Vec::new();
+        for r in dirty_ranges {
+            let s = (r.start as usize).min(vc);
+            let e = (s + r.count as usize).min(vc);
+            for vi in s..e {
+                let src = src_mv[vi];
+                self.bounds_min[0] = self.bounds_min[0].min(src.px);
+                self.bounds_min[1] = self.bounds_min[1].min(src.py);
+                self.bounds_min[2] = self.bounds_min[2].min(src.pz);
+                self.bounds_max[0] = self.bounds_max[0].max(src.px);
+                self.bounds_max[1] = self.bounds_max[1].max(src.py);
+                self.bounds_max[2] = self.bounds_max[2].max(src.pz);
+                let mut rv = self.vert_to_render_head[vi];
+                while rv != u32::MAX {
+                    let rvu = rv as usize;
+                    let dst = &mut self.vertices[rvu];
+                    let pos_changed = dst.px.to_bits() != src.px.to_bits()
+                        || dst.py.to_bits() != src.py.to_bits()
+                        || dst.pz.to_bits() != src.pz.to_bits();
+                    let attr_changed = dst.snorm8_tangent != src.snorm8_tangent
+                        || dst.unorm8_color != src.unorm8_color;
+                    if pos_changed || attr_changed {
+                        dst.px = src.px;
+                        dst.py = src.py;
+                        dst.pz = src.pz;
+                        dst.snorm8_tangent = src.snorm8_tangent;
+                        dst.unorm8_color = src.unorm8_color;
+                        if !self.dirty_render_full {
+                            self.dirty_render_ranges.push(crate::dirty::DirtyRange::new(rv, 1));
+                        }
+                        if pos_changed {
+                            let g = if use_groups { self.normal_groups[rvu] } else { rv };
+                            if (g as usize) < gcount {
+                                touched_groups.push(g);
+                            }
+                        }
+                    }
+                    rv = self.vert_to_render_next[rvu];
+                }
+            }
+        }
+        touched_groups.sort_unstable();
+        touched_groups.dedup();
+        self.ensure_split_normal_csr();
+
+        let mut affected_groups: Vec<u32> = Vec::with_capacity(touched_groups.len() * 4);
+        for &g in &touched_groups {
+            let gu = g as usize;
+            let ts = self.group_tri_offsets[gu] as usize;
+            let te = self.group_tri_offsets[gu + 1] as usize;
+            for &ti in &self.group_tris[ts..te] {
+                let b = (ti as usize) * 3;
+                for k in 0..3 {
+                    let rvu = self.tri_indices[b + k] as usize;
+                    if rvu < n {
+                        let g2 = if use_groups { self.normal_groups[rvu] } else { rvu as u32 };
+                        if (g2 as usize) < gcount {
+                            affected_groups.push(g2);
+                        }
+                    }
+                }
+            }
+        }
+        affected_groups.sort_unstable();
+        affected_groups.dedup();
+
+        for &g in &affected_groups {
+            let gu = g as usize;
+            let ts = self.group_tri_offsets[gu] as usize;
+            let te = self.group_tri_offsets[gu + 1] as usize;
+            let mut ax = 0.0f32;
+            let mut ay = 0.0f32;
+            let mut az = 0.0f32;
+            for &ti in &self.group_tris[ts..te] {
+                let b = (ti as usize) * 3;
+                let v0 = self.vertices[self.tri_indices[b] as usize];
+                let v1 = self.vertices[self.tri_indices[b + 1] as usize];
+                let v2 = self.vertices[self.tri_indices[b + 2] as usize];
+                let e1x = v1.px - v0.px;
+                let e1y = v1.py - v0.py;
+                let e1z = v1.pz - v0.pz;
+                let e2x = v2.px - v0.px;
+                let e2y = v2.py - v0.py;
+                let e2z = v2.pz - v0.pz;
+                ax += e1y * e2z - e1z * e2y;
+                ay += e1z * e2x - e1x * e2z;
+                az += e1x * e2y - e1y * e2x;
+            }
+            let len = (ax * ax + ay * ay + az * az).sqrt();
+            if len > 1e-12 {
+                let inv = 1.0 / len;
+                let oct = pack_oct_normal(ax * inv, ay * inv, az * inv);
+                let vs = self.group_vert_offsets[gu] as usize;
+                let ve = self.group_vert_offsets[gu + 1] as usize;
+                for &rv in &self.group_verts[vs..ve] {
+                    self.vertices[rv as usize].oct_normal = oct;
+                    if !self.dirty_render_full {
+                        self.dirty_render_ranges.push(crate::dirty::DirtyRange::new(rv, 1));
+                    }
+                }
+            }
+        }
+
+        if !self.dirty_render_full {
+            crate::dirty::DirtyTracker::coalesce_ranges(&mut self.dirty_render_ranges);
+            let dirty_total: usize = self.dirty_render_ranges.iter().map(|r| r.count as usize).sum();
+            if dirty_total >= n / 2 {
+                self.dirty_render_full = true;
+                self.dirty_render_ranges.clear();
+            }
+        }
     }
 }
 
@@ -1812,4 +2027,57 @@ pub fn invert_mat4(m: &[f32; 16]) -> Option<[f32; 16]> {
         out[i] = (inv[i] * inv_det) as f32;
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod surface_cache_tests {
+    use super::*;
+    use crate::primitives::make_icosphere;
+    use crate::MeshMode;
+
+    #[test]
+    fn edit_mode_local_drag_emits_partial_dirty_ranges_with_exact_split_normals() {
+        let mut mesh = make_icosphere(1.0, 3);
+        mesh.set_mode(MeshMode::Edit);
+        let mut sc = std::mem::take(&mut mesh.surface_cache);
+        sc.sync(&mut mesh);
+        mesh.clear_gpu_dirty_ranges();
+        sc.dirty_render_full = false;
+        sc.dirty_render_ranges.clear();
+        mesh.surface_cache = sc;
+
+        let total_verts = mesh.surface_cache.vertices.len();
+        assert!(total_verts >= 600);
+
+        // Select 3 vertices and drag them via EditTransformSession.
+        mesh.attrs.vert_select.resize(mesh.geom.vertex_count(), false);
+        for v in [0usize, 1, 2] {
+            mesh.attrs.vert_select.set(v, true);
+        }
+        let mut sess = EditTransformSession::default();
+        assert_eq!(sess.begin(&mesh), 3);
+        let delta: [f32; 16] = [
+            1.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            0.15, 0.25, -0.1, 1.0,
+        ];
+        assert_eq!(sess.update(&mut mesh, &delta), 3);
+
+        let mut sc = std::mem::take(&mut mesh.surface_cache);
+        sc.sync(&mut mesh);
+        assert!(!sc.dirty_render_full, "Local edit drag must not trigger full VBO upload");
+        let dirty_count: usize = sc.dirty_render_ranges.iter().map(|r| r.count as usize).sum();
+        assert!(dirty_count > 0 && dirty_count < total_verts / 5, "Expected localized dirty verts, got {dirty_count}/{total_verts}");
+
+        // Compare incremental split normals against a fresh full recompute_split_normals!
+        let mut reference = sc.vertices.clone();
+        recompute_split_normals(&mut reference, &sc.tri_indices, &sc.normal_groups, sc.normal_group_count);
+        for (i, (got, want)) in sc.vertices.iter().zip(reference.iter()).enumerate() {
+            assert_eq!(got.px.to_bits(), want.px.to_bits(), "px mismatch at render vert {i}");
+            assert_eq!(got.py.to_bits(), want.py.to_bits(), "py mismatch at render vert {i}");
+            assert_eq!(got.pz.to_bits(), want.pz.to_bits(), "pz mismatch at render vert {i}");
+            assert_eq!(got.oct_normal, want.oct_normal, "oct_normal mismatch at render vert {i}");
+        }
+    }
 }

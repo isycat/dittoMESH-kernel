@@ -1040,6 +1040,29 @@ typedef struct DmGpuOverlayDesc {
     uint32_t depth_tri_vert_count;
 } DmGpuOverlayDesc;
 
+typedef struct DmGpuOverlayGenerations {
+    uint64_t depth_lines_gen;
+    uint64_t overlay_lines_gen;
+    uint64_t depth_points_gen;
+    uint64_t overlay_points_gen;
+    uint64_t sym_planes_gen;
+    uint64_t depth_tris_gen;
+} DmGpuOverlayGenerations;
+
+typedef struct DmGpuViewportStats {
+    uint64_t frames_submitted;
+    uint64_t frames_read_back;
+    uint64_t blocking_wait_count;
+    uint64_t vbo_bytes_uploaded;
+    uint64_t vbo_partial_uploads;
+    uint64_t vbo_full_uploads;
+    uint64_t ibo_uploads;
+    uint64_t overlay_hash_bytes;
+    uint64_t overlay_upload_bytes;
+    uint64_t overlay_upload_count;
+    uint64_t mesh_bg_creates;
+} DmGpuViewportStats;
+
 DmGpuContext* dm_gpu_create(void);
 void dm_gpu_destroy(DmGpuContext* gpu);
 uint32_t dm_gpu_backend_name(const DmGpuContext* gpu, uint8_t* out_utf8, uint32_t cap);
@@ -1049,6 +1072,11 @@ int32_t dm_gpu_upload_texture_bgra(DmGpuContext* gpu, uint64_t tex_key, uint32_t
 int32_t dm_gpu_upload_texture_rect_bgra(DmGpuContext* gpu, uint64_t tex_key, uint32_t full_width, uint32_t full_height, uint32_t x, uint32_t y, uint32_t rw, uint32_t rh, const uint32_t* full_pixels_argb, uint64_t revision);
 void dm_gpu_remove_texture(DmGpuContext* gpu, uint64_t tex_key);
 int32_t dm_gpu_render_frame(DmGpuContext* gpu, DmScene* scene, const DmGpuFrameDesc* frame_desc, const DmGpuMeshDraw* meshes, uint32_t mesh_count, const DmGpuOverlayDesc* overlays, uint8_t* out_bgra, uint32_t out_cap);
+void dm_gpu_set_overlay_generations(DmGpuContext* gpu, const DmGpuOverlayGenerations* gens);
+int32_t dm_gpu_render_frame_pipelined(DmGpuContext* gpu, DmScene* scene, const DmGpuFrameDesc* frame_desc, const DmGpuMeshDraw* meshes, uint32_t mesh_count, const DmGpuOverlayDesc* overlays, uint8_t* out_bgra, uint32_t out_cap);
+int32_t dm_gpu_flush_readback(DmGpuContext* gpu, uint8_t* out_bgra, uint32_t out_cap);
+int32_t dm_gpu_get_stats(const DmGpuContext* gpu, DmGpuViewportStats* out_stats);
+void dm_gpu_reset_stats(DmGpuContext* gpu);
 
 /* --- Additional C ABI Exports for Full Native Parity (STL, Sculpt, UV, Material Stack, UDIM, Face Groups) --- */
 DmMeshId dm_mesh_import_stl(DmScene* scene, const uint8_t* stl_bytes, size_t byte_len);
