@@ -6248,6 +6248,25 @@ pub unsafe extern "C" fn dm_mesh_audit_stats(
     1
 }
 
+/// One-click 3D-Print Manifold Repair (`D3D-39`): merges duplicate vertices within `weld_eps`,
+/// deletes loose geometry, fills open boundary holes (up to 64 sides), and recalculates outward normals.
+/// Returns `1` if the repaired mesh is watertight (`boundary_edges == 0 && non_manifold_edges == 0`), else `0`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mesh_repair_manifold(scene: *mut DmScene, mesh_id: u64, weld_eps: f32) -> i32 {
+    if scene.is_null() {
+        return 0;
+    }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else {
+        return 0;
+    };
+    let eps = weld_eps.clamp(1e-6, 0.1);
+    mesh.merge_vertices_by_distance(eps);
+    mesh.delete_loose();
+    mesh.fill_holes(64);
+    mesh.recalculate_normals_outside();
+    i32::from(dittomesh_core::sculpt_layers::audit_mesh(&mesh.geom).is_watertight)
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mesh_undo_count(scene: *const DmScene, mesh_id: u64) -> u32 {
     if scene.is_null() { return 0; }

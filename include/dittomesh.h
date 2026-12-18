@@ -922,6 +922,7 @@ uint32_t dm_mesh_get_name(const DmScene* scene, DmMeshId mesh_id, uint8_t* out_u
 int32_t dm_mesh_set_name(DmScene* scene, DmMeshId mesh_id, const uint8_t* name_utf8, size_t name_len);
 int32_t dm_mesh_get_bounds(const DmScene* scene, DmMeshId mesh_id, float* out_min3, float* out_max3);
 int32_t dm_mesh_audit_stats(const DmScene* scene, DmMeshId mesh_id, DmMeshStats* out_stats);
+int32_t dm_mesh_repair_manifold(DmScene* scene, DmMeshId mesh_id, float weld_eps);
 uint32_t dm_mesh_undo_count(const DmScene* scene, DmMeshId mesh_id);
 uint32_t dm_mesh_redo_count(const DmScene* scene, DmMeshId mesh_id);
 uint32_t dm_mesh_undo_label(const DmScene* scene, DmMeshId mesh_id, uint32_t idx, uint8_t* out_utf8, uint32_t cap);
