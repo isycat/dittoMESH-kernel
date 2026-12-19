@@ -3,9 +3,11 @@ name = "dittomesh-wasm"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+description = "WebAssembly bindings for dittoMESH-kernel"
 
 [lib]
 crate-type = ["cdylib"]
 
 [dependencies]
-dittomesh-ffi = { path = "../dittomesh-ffi" }
+dittomesh-ffi = { version = "0.1.0", path = "../dittomesh-ffi" }
