@@ -67,7 +67,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "staged/natives/${{ matrix.platform }}"
-          for f in target/release/libdittomesh.so target/release/libdittomesh.dylib target/release/libdittomesh.a target/release/dittomesh.dll target/release/dittomesh.dll.lib target/release/dittomesh.lib; do
+          for f in target/release/libdittomesh.so target/release/libdittomesh.dylib target/release/dittomesh.dll; do
             [ -f "$f" ] && cp "$f" "staged/natives/${{ matrix.platform }}/"
           done
           ls -la "staged/natives/${{ matrix.platform }}"
