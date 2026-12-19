@@ -1,0 +1,165 @@
+name: Publish
+
+# Builds native dittomesh-ffi libraries on Linux, Windows and macOS and publishes
+# com.isycat:dittomesh-kernel:<version> (fat native JAR + C header) to https://repo.isycat.com.
+#
+# Automatic:
+#   - push to dev/main       -> publishes <Cargo.toml version>-SNAPSHOT
+#   - push tag release-<ver> -> publishes <ver>
+# Manual: workflow_dispatch with explicit version and visibility.
+
+on:
+  push:
+    branches: [ dev, main ]
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+    tags:
+      - 'release-[0-9]+.[0-9]+.[0-9]+'
+      - 'release-[0-9]+.[0-9]+.[0-9]+[0-9A-Za-z-]+'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version to publish (e.g. 0.1.0 or 0.1.0-SNAPSHOT)'
+        required: true
+        type: string
+      visibility:
+        description: 'public: repo.isycat.com; private: repo.isycat.com/private'
+        required: false
+        type: choice
+        default: public
+        options:
+          - public
+          - private
+
+concurrency:
+  group: publish-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  natives:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            platform: linux-x86_64
+          - os: windows-latest
+            platform: windows-x86_64
+          - os: macos-latest
+            platform: macos-aarch64
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.16.0
+
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+
+      - name: Build dittomesh-ffi release libraries
+        run: cargo build --release -p dittomesh-ffi
+
+      - name: Stage native binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "staged/natives/${{ matrix.platform }}"
+          for f in target/release/libdittomesh.so target/release/libdittomesh.dylib target/release/libdittomesh.a target/release/dittomesh.dll target/release/dittomesh.dll.lib target/release/dittomesh.lib; do
+            [ -f "$f" ] && cp "$f" "staged/natives/${{ matrix.platform }}/"
+          done
+          ls -la "staged/natives/${{ matrix.platform }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: natives-${{ matrix.platform }}
+          path: staged/natives/${{ matrix.platform }}
+          retention-days: 1
+
+  publish:
+    needs: natives
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: natives-*
+          path: bundle/natives
+
+      - name: Assemble JAR and publish to repo.isycat.com
+        env:
+          ISYCAT_REPO_MASTER_TOKEN: ${{ secrets.ISYCAT_REPO_MASTER_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_VISIBILITY: ${{ inputs.visibility }}
+        run: |
+          set -euo pipefail
+          if [ -z "$ISYCAT_REPO_MASTER_TOKEN" ]; then
+            echo "::error::ISYCAT_REPO_MASTER_TOKEN secret is not set"
+            exit 1
+          fi
+
+          mkdir -p bundle/include
+          cp include/dittomesh.h bundle/include/
+          # Normalize artifact directories (natives-linux-x86_64 -> linux-x86_64)
+          for d in bundle/natives/natives-*; do
+            [ -d "$d" ] && mv "$d" "${d/natives-/}"
+          done
+          find bundle -type f
+
+          BASE_VER=$(grep -m1 '^version = ' Cargo.toml | sed 's/version = "\(.*\)"//')
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            CLEAN_VERSION="${INPUT_VERSION#release-}"
+            VISIBILITY="${INPUT_VISIBILITY:-public}"
+          elif [ "$REF_TYPE" = "tag" ]; then
+            CLEAN_VERSION="${REF_NAME#release-}"
+            VISIBILITY="public"
+          else
+            CLEAN_VERSION="${BASE_VER}-SNAPSHOT"
+            VISIBILITY="public"
+          fi
+
+          if [ "$VISIBILITY" = "private" ]; then
+            REPO_URL="https://repo.isycat.com/private"
+          else
+            REPO_URL="https://repo.isycat.com"
+          fi
+
+          jar cf "dittomesh-kernel-${CLEAN_VERSION}.jar" -C bundle .
+
+          cat > settings.xml <<'EOF'
+          <settings>
+            <servers>
+              <server>
+                <id>isycat</id>
+                <configuration>
+                  <httpHeaders>
+                    <property>
+                      <name>Authorization</name>
+                      <value>Bearer ${env.ISYCAT_REPO_MASTER_TOKEN}</value>
+                    </property>
+                  </httpHeaders>
+                </configuration>
+              </server>
+            </servers>
+          </settings>
+          EOF
+
+          echo "Publishing com.isycat:dittomesh-kernel:${CLEAN_VERSION} to ${REPO_URL}"
+          mvn -B -s settings.xml deploy:deploy-file             -DrepositoryId=isycat             -Durl="${REPO_URL}"             -DgroupId=com.isycat             -DartifactId=dittomesh-kernel             -Dversion="${CLEAN_VERSION}"             -Dpackaging=jar             -Dfile="dittomesh-kernel-${CLEAN_VERSION}.jar"             -DgeneratePom=true
