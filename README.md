@@ -1,4 +1,4 @@
-# dittomesh
+# dittoMESH-kernel
 
 Ultra-fast, zero-GC mesh editing, sculpting, painting, weight-painting, rigging, layered PBR material (Substance Designer + Painter), and UV kernel in **Rust + Zig AVX2/SIMD** exposing a zero-copy C ABI ([`include/dittomesh.h`](include/dittomesh.h)), native Rust crate (`dittomesh-core`), first-class **Kotlin JVM** (Java 21+ FFM `MemorySegment`), and **Kotlin Native** (`cinterop`) bindings for `ditto3D`, `moonshine`, and `dittoCAD`.
 
