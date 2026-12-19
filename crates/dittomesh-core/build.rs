@@ -101,6 +101,10 @@ fn main() {
         .arg("--global-cache-dir")
         .arg(&zig_global_cache);
 
+    if target_os != "windows" && target_arch != "wasm32" {
+        cmd.arg("-fPIC");
+    }
+
     if let Ok(mcpu) = env::var("DITTOMESH_CPU") {
         cmd.arg(format!("-mcpu={mcpu}"));
     } else if target_arch == "x86_64" && target_os != "macos" {
