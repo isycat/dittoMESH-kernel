@@ -41,7 +41,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
             platform: linux-x86_64
           - os: windows-latest
             platform: windows-x86_64
@@ -70,6 +70,13 @@ jobs:
           for f in target/release/libdittomesh.so target/release/libdittomesh.dylib target/release/dittomesh.dll; do
             [ -f "$f" ] && cp "$f" "staged/natives/${{ matrix.platform }}/"
           done
+          if [ -f "staged/natives/${{ matrix.platform }}/libdittomesh.so" ]; then
+            BAD=$(objdump -p "staged/natives/${{ matrix.platform }}/libdittomesh.so" | grep -oE 'GLIBC_2\.[0-9]+' | sort -Vu | awk -F. '$2 > 39')
+            if [ -n "$BAD" ]; then
+              echo "::error::libdittomesh.so requires glibc newer than Ubuntu 24.04 (2.39): $BAD"
+              exit 1
+            fi
+          fi
           ls -la "staged/natives/${{ matrix.platform }}"
 
       - uses: actions/upload-artifact@v4
