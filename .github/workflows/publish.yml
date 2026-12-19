@@ -1,12 +1,12 @@
 name: Publish
 
-# Builds native dittomesh-ffi libraries on Linux, Windows and macOS and publishes
-# com.isycat:dittomesh-kernel:<version> (fat native JAR + C header) to https://repo.isycat.com.
-#
-# Automatic:
-#   - push to dev/main       -> publishes <Cargo.toml version>-SNAPSHOT
-#   - push tag release-<ver> -> publishes <ver>
-# Manual: workflow_dispatch with explicit version and visibility.
+# Publishes dittoMESH-kernel:
+#   - Push to dev/main      -> Maven <ver>-SNAPSHOT (Kotlin/JVM FFM bindings + Linux/Windows/macOS natives + header)
+#                              to https://repo.isycat.com ONLY (never spams crates.io).
+#   - Push tag release-<v>  -> Immutable Maven <v> to https://repo.isycat.com
+#                              AND publishes Rust crates (dittomesh-core, dittomesh-gpu, dittomesh-ffi, dittomesh-wasm)
+#                              at <v> to crates.io.
+#   - Manual workflow_dispatch -> Explicit Maven version & public/private visibility.
 
 on:
   push:
@@ -78,7 +78,7 @@ jobs:
           path: staged/natives/${{ matrix.platform }}
           retention-days: 1
 
-  publish:
+  publish-maven:
     needs: natives
     runs-on: ubuntu-latest
     permissions:
@@ -91,12 +91,32 @@ jobs:
           java-version: '21'
           distribution: 'temurin'
 
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.14'
+
       - uses: actions/download-artifact@v4
         with:
           pattern: natives-*
           path: bundle/natives
 
-      - name: Assemble JAR and publish to repo.isycat.com
+      - name: Prepare staged natives directory
+        run: |
+          set -euo pipefail
+          for d in bundle/natives/natives-*; do
+            [ -d "$d" ] && mv "$d" "${d/natives-/}"
+          done
+          find bundle/natives -type f
+
+      - name: Compile Kotlin/JVM bindings and run FFM smoke test
+        working-directory: bindings/kotlin-jvm
+        run: |
+          set -euo pipefail
+          gradle testClasses
+          java --enable-native-access=ALL-UNNAMED             -cp build/classes/java/test:build/classes/kotlin/main             dittomesh.FfmSmokeTest             "$GITHUB_WORKSPACE/bundle/natives/linux-x86_64/libdittomesh.so"
+
+      - name: Publish com.isycat:dittomesh-kernel to repo.isycat.com
+        working-directory: bindings/kotlin-jvm
         env:
           ISYCAT_REPO_MASTER_TOKEN: ${{ secrets.ISYCAT_REPO_MASTER_TOKEN }}
           EVENT_NAME: ${{ github.event_name }}
@@ -111,15 +131,7 @@ jobs:
             exit 1
           fi
 
-          mkdir -p bundle/include
-          cp include/dittomesh.h bundle/include/
-          # Normalize artifact directories (natives-linux-x86_64 -> linux-x86_64)
-          for d in bundle/natives/natives-*; do
-            [ -d "$d" ] && mv "$d" "${d/natives-/}"
-          done
-          find bundle -type f
-
-          BASE_VER=$(awk -F'"' '/^version = /{print $2; exit}' Cargo.toml)
+          BASE_VER=$(awk -F'"' '/^version = /{print $2; exit}' "$GITHUB_WORKSPACE/Cargo.toml")
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
             CLEAN_VERSION="${INPUT_VERSION#release-}"
             VISIBILITY="${INPUT_VISIBILITY:-public}"
@@ -131,31 +143,74 @@ jobs:
             VISIBILITY="public"
           fi
 
-          if [ "$VISIBILITY" = "private" ]; then
-            REPO_URL="https://repo.isycat.com/private"
-          else
-            REPO_URL="https://repo.isycat.com"
+          if [ "$VISIBILITY" = "private" ]; then REPO=IsycatPrivate; else REPO=Isycat; fi
+          echo "Publishing com.isycat:dittomesh-kernel:${CLEAN_VERSION} to ${REPO}"
+          gradle "-PpublishVersion=${CLEAN_VERSION}"                  "-PnativesDir=$GITHUB_WORKSPACE/bundle/natives"                  "publishAllPublicationsTo${REPO}Repository"
+
+  publish-crates:
+    # Tag-only! Never spams crates.io on main pushes.
+    if: startsWith(github.ref, 'refs/tags/release-')
+    needs: publish-maven
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # crates.io Trusted Publishing (keyless OIDC)
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.16.0
+
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+
+      - name: Authenticate to crates.io (Trusted Publishing if ISYCAT_CRATES_TOKEN unset)
+        id: crates_auth
+        if: ${{ env.HAS_STATIC_TOKEN == 'false' }}
+        env:
+          HAS_STATIC_TOKEN: ${{ secrets.ISYCAT_CRATES_TOKEN != '' || secrets.CARGO_REGISTRY_TOKEN != '' }}
+        uses: rust-lang/crates-io-auth-action@v1
+
+      - name: Publish workspace crates to crates.io
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.ISYCAT_CRATES_TOKEN || secrets.CARGO_REGISTRY_TOKEN || steps.crates_auth.outputs.token }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          CLEAN_VERSION="${REF_NAME#release-}"
+          if [ -z "$CARGO_REGISTRY_TOKEN" ]; then
+            echo "::error::No crates.io credentials available. Link Trusted Publishing on crates.io or set CARGO_REGISTRY_TOKEN."
+            exit 1
           fi
 
-          jar cf "dittomesh-kernel-${CLEAN_VERSION}.jar" -C bundle .
+          # Sync workspace & internal path dependency versions to tag version
+          python3 - "$CLEAN_VERSION" <<'PY'
+          import pathlib, re, sys
+          ver = sys.argv[1]
+          root = pathlib.Path("Cargo.toml")
+          root.write_text(re.sub(r'(?m)^version = "[^"]+"', f'version = "{ver}"', root.read_text(), count=1))
+          for rel in ["crates/dittomesh-gpu/Cargo.toml", "crates/dittomesh-ffi/Cargo.toml", "crates/dittomesh-wasm/Cargo.toml"]:
+              p = pathlib.Path(rel)
+              txt = re.sub(r'(dittomesh-[a-z]+\s*=\s*\{\s*version\s*=\s*)"[^"]+"', rf'\1"{ver}"', p.read_text())
+              p.write_text(txt)
+          PY
 
-          cat > settings.xml <<'EOF'
-          <settings>
-            <servers>
-              <server>
-                <id>isycat</id>
-                <configuration>
-                  <httpHeaders>
-                    <property>
-                      <name>Authorization</name>
-                      <value>Bearer ${env.ISYCAT_REPO_MASTER_TOKEN}</value>
-                    </property>
-                  </httpHeaders>
-                </configuration>
-              </server>
-            </servers>
-          </settings>
-          EOF
+          # Copy zig/ into crates/dittomesh-core/zig so the published crate tarball is self-contained
+          cp -r zig crates/dittomesh-core/zig
 
-          echo "Publishing com.isycat:dittomesh-kernel:${CLEAN_VERSION} to ${REPO_URL}"
-          mvn -B -s settings.xml deploy:deploy-file             -DrepositoryId=isycat             -Durl="${REPO_URL}"             -DgroupId=com.isycat             -DartifactId=dittomesh-kernel             -Dversion="${CLEAN_VERSION}"             -Dpackaging=jar             -Dfile="dittomesh-kernel-${CLEAN_VERSION}.jar"             -DgeneratePom=true
+          publish_crate() {
+            local crate="$1"
+            echo "=== Publishing ${crate} ${CLEAN_VERSION} ==="
+            if cargo publish -p "$crate" --allow-dirty; then
+              echo "Published ${crate} ${CLEAN_VERSION}"
+              sleep 25
+            else
+              echo "Check if ${crate} ${CLEAN_VERSION} was already published"
+              exit 1
+            fi
+          }
+
+          publish_crate dittomesh-core
+          publish_crate dittomesh-gpu
+          publish_crate dittomesh-ffi
+          publish_crate dittomesh-wasm

@@ -110,7 +110,7 @@ class DittoScene(private val native: DittoMeshNative) : AutoCloseable {
     }
 
     fun beginSculptStroke(meshId: Long, kind: BrushKind, cx: Float, cy: Float, cz: Float) {
-        val _ = native.dmSculptBeginStroke.invokeExact(scenePtr, meshId, kind.code, cx, cy, cz) as Int
+        native.dmSculptBeginStroke.invokeExact(scenePtr, meshId, kind.code, cx, cy, cz) as Int
     }
 
     fun sculptDab(
@@ -149,7 +149,7 @@ class DittoScene(private val native: DittoMeshNative) : AutoCloseable {
     }
 
     fun endSculptStroke(meshId: Long) {
-        val _ = native.dmSculptEndStroke.invokeExact(scenePtr, meshId) as Int
+        native.dmSculptEndStroke.invokeExact(scenePtr, meshId) as Int
     }
 
     fun syncRenderView(meshId: Long): ZeroCopyRenderView {
@@ -189,7 +189,7 @@ class DittoScene(private val native: DittoMeshNative) : AutoCloseable {
     }
 
     fun clearGpuDirtyRanges(meshId: Long) {
-        val _ = native.dmMeshClearGpuDirtyRanges.invokeExact(scenePtr, meshId) as Int
+        native.dmMeshClearGpuDirtyRanges.invokeExact(scenePtr, meshId) as Int
     }
 
     fun undo(meshId: Long): Boolean = (native.dmMeshUndo.invokeExact(scenePtr, meshId) as Int) != 0

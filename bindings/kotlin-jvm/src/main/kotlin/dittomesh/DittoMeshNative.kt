@@ -643,7 +643,6 @@ class DittoMeshNative(libraryPath: Path) : AutoCloseable {
     val dmGpToRenderMesh: MethodHandle = downcall("dm_gp_to_render_mesh", FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT))
 
     // --- Frontend Viewport Engine (Multi-Object Raycast, Zero-Copy Edit Overlay, Gizmo Drag, Box/Circle/Lasso Pick) ---
-    val dmSceneMeshCount: MethodHandle = downcall("dm_scene_mesh_count", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS))
     val dmSceneMeshIds: MethodHandle = downcall("dm_scene_mesh_ids", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT))
     val dmSceneDuplicateMesh: MethodHandle = downcall("dm_scene_duplicate_mesh", FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG))
     val dmMeshSetTransform: MethodHandle = downcall("dm_mesh_set_transform", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.ADDRESS))

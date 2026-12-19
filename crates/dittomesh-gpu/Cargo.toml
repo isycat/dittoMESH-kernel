@@ -11,7 +11,7 @@ name = "dittomesh_gpu"
 path = "src/lib.rs"
 
 [dependencies]
-dittomesh-core = { path = "../dittomesh-core" }
+dittomesh-core = { version = "0.1.0", path = "../dittomesh-core" }
 bytemuck = { version = "1", features = ["derive"] }
 pollster = "0.4"
 wgpu = { version = "24", default-features = false, features = ["wgc", "metal", "wgsl"] }
