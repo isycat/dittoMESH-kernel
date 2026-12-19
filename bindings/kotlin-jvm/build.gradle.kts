@@ -55,7 +55,7 @@ publishing {
                 url.set("https://github.com/isycat/dittoMESH-kernel")
                 licenses {
                     license {
-                        name.set("MIT OR Apache-2.0")
+                        name.set("AGPL-3.0-only")
                         url.set("https://opensource.org/licenses/MIT")
                     }
                 }
