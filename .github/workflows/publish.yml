@@ -119,7 +119,7 @@ jobs:
           done
           find bundle -type f
 
-          BASE_VER=$(grep -m1 '^version = ' Cargo.toml | sed 's/version = "\(.*\)"//')
+          BASE_VER=$(awk -F'"' '/^version = /{print $2; exit}' Cargo.toml)
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
             CLEAN_VERSION="${INPUT_VERSION#release-}"
             VISIBILITY="${INPUT_VISIBILITY:-public}"
