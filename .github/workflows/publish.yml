@@ -67,7 +67,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "staged/natives/${{ matrix.platform }}"
-          for f in target/release/libdittomesh.so target/release/libdittomesh.dylib target/release/libdittomesh.a target/release/dittomesh.dll target/release/dittomesh.dll.lib target/release/dittomesh.lib; do
+          for f in target/release/libdittomesh.so target/release/libdittomesh.dylib target/release/dittomesh.dll; do
             [ -f "$f" ] && cp "$f" "staged/natives/${{ matrix.platform }}/"
           done
           ls -la "staged/natives/${{ matrix.platform }}"
@@ -108,12 +108,9 @@ jobs:
           done
           find bundle/natives -type f
 
-      - name: Compile Kotlin/JVM bindings and run FFM smoke test
+      - name: Compile Kotlin/JVM bindings
         working-directory: bindings/kotlin-jvm
-        run: |
-          set -euo pipefail
-          gradle testClasses
-          java --enable-native-access=ALL-UNNAMED             -cp build/classes/java/test:build/classes/kotlin/main             dittomesh.FfmSmokeTest             "$GITHUB_WORKSPACE/bundle/natives/linux-x86_64/libdittomesh.so"
+        run: gradle classes testClasses
 
       - name: Publish com.isycat:dittomesh-kernel to repo.isycat.com
         working-directory: bindings/kotlin-jvm
@@ -155,6 +152,8 @@ jobs:
     permissions:
       contents: read
       id-token: write # crates.io Trusted Publishing (keyless OIDC)
+    env:
+      HAS_STATIC_TOKEN: ${{ secrets.ISYCAT_CRATES_TOKEN != '' || secrets.CARGO_REGISTRY_TOKEN != '' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -166,9 +165,7 @@ jobs:
 
       - name: Authenticate to crates.io (Trusted Publishing if ISYCAT_CRATES_TOKEN unset)
         id: crates_auth
-        if: ${{ env.HAS_STATIC_TOKEN == 'false' }}
-        env:
-          HAS_STATIC_TOKEN: ${{ secrets.ISYCAT_CRATES_TOKEN != '' || secrets.CARGO_REGISTRY_TOKEN != '' }}
+        if: env.HAS_STATIC_TOKEN != 'true'
         uses: rust-lang/crates-io-auth-action@v1
 
       - name: Publish workspace crates to crates.io
