@@ -113,7 +113,7 @@ jobs:
         run: |
           set -euo pipefail
           gradle testClasses
-          java --enable-native-access=ALL-UNNAMED             -cp build/classes/java/test:build/classes/kotlin/main             dittomesh.FfmSmokeTest             "$GITHUB_WORKSPACE/bundle/natives/linux-x86_64/libdittomesh.so"
+          java --enable-preview --enable-native-access=ALL-UNNAMED             -cp build/classes/java/test:build/classes/kotlin/main             dittomesh.FfmSmokeTest             "$GITHUB_WORKSPACE/bundle/natives/linux-x86_64/libdittomesh.so"
 
       - name: Publish com.isycat:dittomesh-kernel to repo.isycat.com
         working-directory: bindings/kotlin-jvm
