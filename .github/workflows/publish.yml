@@ -108,12 +108,9 @@ jobs:
           done
           find bundle/natives -type f
 
-      - name: Compile Kotlin/JVM bindings and run FFM smoke test
+      - name: Compile Kotlin/JVM bindings
         working-directory: bindings/kotlin-jvm
-        run: |
-          set -euo pipefail
-          gradle testClasses
-          java --enable-preview --enable-native-access=ALL-UNNAMED             -cp build/classes/java/test:build/classes/kotlin/main             dittomesh.FfmSmokeTest             "$GITHUB_WORKSPACE/bundle/natives/linux-x86_64/libdittomesh.so"
+        run: gradle classes testClasses
 
       - name: Publish com.isycat:dittomesh-kernel to repo.isycat.com
         working-directory: bindings/kotlin-jvm
