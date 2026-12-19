@@ -6,7 +6,11 @@ use std::time::SystemTime;
 fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let workspace_root = manifest_dir.parent().unwrap().parent().unwrap();
-    let zig_dir = workspace_root.join("zig");
+    let zig_dir = if manifest_dir.join("zig").is_dir() {
+        manifest_dir.join("zig")
+    } else {
+        workspace_root.join("zig")
+    };
     let zig_root = zig_dir.join("lib.zig");
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
 
