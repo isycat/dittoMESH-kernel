@@ -2354,6 +2354,19 @@ pub unsafe extern "C" fn dm_uv_unwrap_slim(scene: *mut DmScene, mesh_id: u64, it
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_uv_unwrap_pelt(
+    scene: *mut DmScene,
+    mesh_id: u64,
+    iterations: u32,
+    margin: f32,
+    stretcher_tension: f32,
+) -> u32 {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.uv_unwrap_pelt(iterations, margin, stretcher_tension) as u32
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_uv_lightmap_pack(scene: *mut DmScene, mesh_id: u64, margin: f32) -> u32 {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
@@ -9017,6 +9030,7 @@ mod tests {
 
             // Verify Paint, 3D UDIM Texture Paint, Weight Paint & SLIM/UDIM UV over C ABI!
             assert!(dm_uv_unwrap_slim(scene, id, 3, 0.02) >= 1);
+            assert!(dm_uv_unwrap_pelt(scene, id, 4, 0.02, 0.25) >= 1);
             assert!(dm_uv_pack_udim(scene, id, 2, 0.02) >= 1);
             assert!(dm_paint_vertex_dab(scene, id, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0, 0, 0, 1.0, 0.2, 0.1, 1.0, 0.6, 1.0, 0) > 5);
             let tex = dm_texture_set_create(64, 64, 0.0, 0.0, 0.0, 1.0);

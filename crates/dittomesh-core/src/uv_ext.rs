@@ -244,12 +244,182 @@ pub fn uv_unwrap_slim(
     island_count
 }
 
+/// **RizomUV-Grade Pelt Unwrap** for organic characters, creatures, garments & sculpts:
+/// 1. Respects user-marked seams; auto-cuts any closed or high-genus shell using a back/underside-biased
+///    geodesic **Pelt Seam Tree** (spine + up to 6 curvature-cone extremity branch cuts + handle loops)
+///    and writes those seams back to `attrs.edge_seam` so they are live & editable in 3D.
+/// 2. Maps each pelt's outer seam perimeter arc-length-uniformly onto a circular **Pelt Stretcher Hoop**
+///    and solves an exact bijective `f64` Tutte harmonic interior (mathematically guaranteed 0 foldovers).
+/// 3. Relaxes via global Symmetric-Dirichlet SLIM PCG with controllable `stretcher_tension` (`0.0` =
+///    free-boundary natural organic pelt, `1.0` = taut circular stretcher hoop), aligns `+Y` upright,
+///    and packs all pelts cleanly with exact-shape concave multi-angle nesting!
+pub fn uv_unwrap_pelt(
+    geom: &GeometryStore,
+    topo: Option<&HalfEdgeMesh>,
+    attrs: &mut AttributeStore,
+    dirty: &mut DirtyTracker,
+    iterations: u32,
+    margin: f32,
+    stretcher_tension: f32,
+) -> usize {
+    let tc = geom.tri_count();
+    let vc = geom.vertex_count();
+    if tc == 0 || vc == 0 {
+        return 0;
+    }
+    let tension = stretcher_tension.clamp(0.0, 1.0) as f64;
+    let mut seam_edges: HashSet<(u32, u32)> = HashSet::new();
+    if let Some(hm) = topo {
+        for e in attrs.edge_seam.iter_ones() {
+            let eu = e as usize;
+            if hm.edge_alive.get(eu) {
+                let a = hm.edge_v0[eu];
+                let b = hm.edge_v1[eu];
+                seam_edges.insert(if a < b { (a, b) } else { (b, a) });
+            }
+        }
+    }
+
+    let islands = uv::extract_uv_islands(geom, topo, attrs);
+    let island_count = islands.len();
+    let mut corner_uvs = vec![[0.0f32; 2]; tc * 3];
+
+    // Cut back/underside-biased Pelt Seam Trees on any closed or non-disk shell!
+    for island in &islands {
+        let nt = island.tris.len();
+        if nt == 0 {
+            continue;
+        }
+        let mut edge_use_count: HashMap<(u32, u32), u32> = HashMap::with_capacity(nt * 2);
+        let mut vert_set: HashSet<u32> = HashSet::with_capacity(nt);
+        let mut has_interior_seam = false;
+        for &gt in &island.tris {
+            let tb = gt as usize * 3;
+            let vs = [geom.tri_indices[tb], geom.tri_indices[tb + 1], geom.tri_indices[tb + 2]];
+            for e in 0..3 {
+                let va = vs[e];
+                let vb = vs[(e + 1) % 3];
+                vert_set.insert(va);
+                let key = if va < vb { (va, vb) } else { (vb, va) };
+                if seam_edges.contains(&key) {
+                    has_interior_seam = true;
+                } else {
+                    *edge_use_count.entry(key).or_insert(0) += 1;
+                }
+            }
+        }
+        let has_open_edge = edge_use_count.values().any(|&c| c == 1) || has_interior_seam;
+        let euler_chi = vert_set.len() as isize - edge_use_count.len() as isize + nt as isize;
+        if !has_open_edge || (!has_interior_seam && euler_chi <= 0) {
+            let cut_edges = crate::uv_pack_pro::cut_pelt_seam_tree(geom, &island.tris);
+            if let Some(hm) = topo {
+                attrs.edge_seam.resize(hm.total_edge_slots(), false);
+            }
+            for (a, b) in cut_edges {
+                let key = if a < b { (a, b) } else { (b, a) };
+                seam_edges.insert(key);
+                if let Some(hm) = topo {
+                    if let Some(eid) = hm.find_edge(a, b) {
+                        attrs.edge_seam.set(eid as usize, true);
+                    }
+                }
+            }
+        }
+    }
+
+    let island_results: Vec<Vec<[f32; 2]>> = if islands.len() >= 2 {
+        let slots: Vec<std::sync::Mutex<Vec<[f32; 2]>>> = (0..islands.len()).map(|_| std::sync::Mutex::new(Vec::new())).collect();
+        crate::pool::parallel_for(islands.len(), 1, |s, e| {
+            for idx in s..e {
+                let solved = solve_slim_island_with_options(
+                    geom,
+                    &islands[idx],
+                    &seam_edges,
+                    &attrs.uv_pinned,
+                    iterations,
+                    tension,
+                    true,
+                );
+                *slots[idx].lock().unwrap() = solved;
+            }
+        });
+        slots.into_iter().map(|m| m.into_inner().unwrap()).collect()
+    } else {
+        islands
+            .iter()
+            .map(|isl| solve_slim_island_with_options(geom, isl, &seam_edges, &attrs.uv_pinned, iterations, tension, true))
+            .collect()
+    };
+
+    for (island, isl_uvs) in islands.iter().zip(island_results.iter()) {
+        for (lt, &gt) in island.tris.iter().enumerate() {
+            let tb = gt as usize * 3;
+            let lb = lt * 3;
+            if lb + 2 < isl_uvs.len() {
+                corner_uvs[tb] = isl_uvs[lb];
+                corner_uvs[tb + 1] = isl_uvs[lb + 1];
+                corner_uvs[tb + 2] = isl_uvs[lb + 2];
+            }
+        }
+    }
+
+    if islands.len() == 1 {
+        // Keep a single upright pelt centered & upright inside `[pad, 1 - pad]^2` (never tilted at a random diagonal!).
+        let pad = (margin.max(0.0) * 0.5).min(0.05);
+        let usable = (1.0 - 2.0 * pad).max(1e-5);
+        let (mut minu, mut minv, mut maxu, mut maxv) = (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+        for &uv in &corner_uvs {
+            minu = minu.min(uv[0]);
+            minv = minv.min(uv[1]);
+            maxu = maxu.max(uv[0]);
+            maxv = maxv.max(uv[1]);
+        }
+        let w = (maxu - minu).max(1e-5);
+        let h = (maxv - minv).max(1e-5);
+        let s = (usable / w).min(usable / h);
+        let ox = pad + 0.5 * (usable - w * s);
+        let oy = pad + 0.5 * (usable - h * s);
+        for uv in &mut corner_uvs {
+            uv[0] = ox + (uv[0] - minu) * s;
+            uv[1] = oy + (uv[1] - minv) * s;
+        }
+    } else {
+        uv::uv_pack_corner_islands(geom, &islands, &mut corner_uvs, margin, [0.0, 0.0], [1.0, 1.0], true);
+    }
+    store_corner_uvs(geom, attrs, dirty, corner_uvs);
+    island_count
+}
+
 fn solve_slim_island(
     geom: &GeometryStore,
     island: &UvIsland,
     seam_edges: &HashSet<(u32, u32)>,
     uv_pinned: &crate::bitset::BitSet,
     iterations: u32,
+) -> Vec<[f32; 2]> {
+    solve_slim_island_with_options(geom, island, seam_edges, uv_pinned, iterations, 0.0, false)
+}
+
+pub(crate) fn solve_slim_island_free(geom: &GeometryStore, tris: &[u32], iterations: u32) -> Vec<[f32; 2]> {
+    let isl = UvIsland {
+        id: 0,
+        tris: tris.to_vec(),
+        verts: Vec::new(),
+        area_3d: 0.0,
+    };
+    let empty_seams = HashSet::new();
+    let empty_pins = crate::bitset::BitSet::new(0);
+    solve_slim_island_with_options(geom, &isl, &empty_seams, &empty_pins, iterations, 0.0, false)
+}
+
+fn solve_slim_island_with_options(
+    geom: &GeometryStore,
+    island: &UvIsland,
+    seam_edges: &HashSet<(u32, u32)>,
+    uv_pinned: &crate::bitset::BitSet,
+    iterations: u32,
+    hoop_tension: f64,
+    align_upright: bool,
 ) -> Vec<[f32; 2]> {
     fn uf_find(parent: &mut [u32], mut x: u32) -> u32 {
         while parent[x as usize] != x {
@@ -455,9 +625,9 @@ fn solve_slim_island(
 
         // Step 1: Exact `f64` Conjugate-Gradient Tutte Harmonic Disk Initialization (0 foldovers, fully converged!).
         let mut uv = vec![[0.0f64; 2]; nl];
+        let mut is_outer = vec![false; nl];
         let mut has_bijective_init = false;
         if best_loop.len() >= 3 {
-            let mut is_outer = vec![false; nl];
             let mut cum = vec![0.0f64; best_loop.len()];
             let mut perim = 0.0f64;
             for i in 0..best_loop.len() {
@@ -550,7 +720,7 @@ fn solve_slim_island(
             }
             let tol_x = (b2_x * 1e-10).max(1e-20);
             let tol_y = (b2_y * 1e-10).max(1e-20);
-            let max_cg = (nl / 4).clamp(60, 220);
+            let max_cg = if nl > 60_000 { 48 } else { (nl / 4).clamp(60, 220) };
             for _ in 0..max_cg {
                 let (mut pap_x, mut pap_y) = (0.0f64, 0.0f64);
                 for i in 0..nl {
@@ -616,7 +786,18 @@ fn solve_slim_island(
                     p[0] = -p[0];
                 }
             }
-            has_bijective_init = true;
+            // Verify every non-degenerate triangle has positive UV Jacobian determinant before enabling
+            // the hard flip barrier (so a single sliver never freezes SLIM at iteration 0!).
+            has_bijective_init = ref_tris.iter().all(|rt| {
+                let u0 = uv[rt.lv[0] as usize];
+                let u1 = uv[rt.lv[1] as usize];
+                let u2 = uv[rt.lv[2] as usize];
+                let j00 = u0[0] * rt.d[0][0] + u1[0] * rt.d[1][0] + u2[0] * rt.d[2][0];
+                let j01 = u0[0] * rt.d[0][1] + u1[0] * rt.d[1][1] + u2[0] * rt.d[2][1];
+                let j10 = u0[1] * rt.d[0][0] + u1[1] * rt.d[1][0] + u2[1] * rt.d[2][0];
+                let j11 = u0[1] * rt.d[0][1] + u1[1] * rt.d[1][1] + u2[1] * rt.d[2][1];
+                j00 * j11 - j01 * j10 > 1e-14
+            });
         } else {
             let (mut anx, mut any, mut anz) = (0.0f64, 0.0f64, 0.0f64);
             for &t in &island.tris {
@@ -667,8 +848,13 @@ fn solve_slim_island(
             }
         }
         let pin_uv = uv.clone();
+        let hoop_w = if hoop_tension > 1e-4 {
+            (total_area_3d / nl.max(1) as f64) * 28.0 * hoop_tension * hoop_tension
+        } else {
+            0.0
+        };
 
-        // Helper: exact Symmetric-Dirichlet energy `sum A_t * 0.5 * (s1^2 + s2^2 + s1^-2 + s2^-2)`.
+        // Helper: exact Symmetric-Dirichlet energy + optional Pelt Stretcher Hoop spring energy.
         let compute_energy = |cur_uv: &[[f64; 2]]| -> f64 {
             let mut e = 0.0f64;
             for rt in &ref_tris {
@@ -688,6 +874,15 @@ fn solve_slim_island(
                 // Exact identity: s1^2 + s2^2 == ||J||_F^2 and s1^-2 + s2^-2 == ||J||_F^2 / det(J)^2!
                 e += rt.area * 0.5 * frob2 * (1.0 + inv_det2);
             }
+            if hoop_w > 0.0 {
+                for i in 0..nl {
+                    if is_outer[i] {
+                        let dx = cur_uv[i][0] - pin_uv[i][0];
+                        let dy = cur_uv[i][1] - pin_uv[i][1];
+                        e += 0.5 * hoop_w * (dx * dx + dy * dy);
+                    }
+                }
+            }
             e
         };
 
@@ -705,10 +900,11 @@ fn solve_slim_island(
         let prox_mu = (total_area_3d / nl.max(1) as f64) * 1e-4;
         let pin_w = (total_area_3d / nl.max(1) as f64) * 1e5;
         // With 2x2 Block-SSOR preconditioning, inexact SLIM PCG converges in ~12-25 iterations!
-        let max_pcg = if nl > 3000 { 32 } else { 24 };
+        let max_pcg = if nl > 60_000 { 12 } else if nl > 3000 { 32 } else { 24 };
+        let max_outer = if nl > 60_000 { iterations.clamp(1, 6) } else { iterations.clamp(1, 30) };
         let mut cur_energy = compute_energy(&uv);
 
-        for _ in 0..iterations.clamp(1, 30) {
+        for _ in 0..max_outer {
             a_blocks.fill([0.0, 0.0, 0.0]);
             rhs.fill([0.0, 0.0]);
 
@@ -755,6 +951,12 @@ fn solve_slim_island(
                 dslot[2] += prox_mu;
                 rhs[i][0] += prox_mu * uv[i][0];
                 rhs[i][1] += prox_mu * uv[i][1];
+                if hoop_w > 0.0 && is_outer[i] {
+                    dslot[0] += hoop_w;
+                    dslot[2] += hoop_w;
+                    rhs[i][0] += hoop_w * pin_uv[i][0];
+                    rhs[i][1] += hoop_w * pin_uv[i][1];
+                }
                 if local_pinned[i] {
                     dslot[0] += pin_w;
                     dslot[2] += pin_w;
@@ -928,6 +1130,41 @@ fn solve_slim_island(
                 break;
             }
         }
+
+    if align_upright && !ref_tris.is_empty() {
+        let (mut gy_u, mut gy_v) = (0.0f64, 0.0f64);
+        for rt in &ref_tris {
+            let (i0, i1, i2) = (rt.lv[0] as usize, rt.lv[1] as usize, rt.lv[2] as usize);
+            let u0 = uv[i0];
+            let u1 = uv[i1];
+            let u2 = uv[i2];
+            let du1 = [u1[0] - u0[0], u1[1] - u0[1]];
+            let du2 = [u2[0] - u0[0], u2[1] - u0[1]];
+            let det2 = du1[0] * du2[1] - du1[1] * du2[0];
+            if det2.abs() < 1e-12 {
+                continue;
+            }
+            let y0 = geom.py[lid_to_global[i0] as usize] as f64;
+            let y1 = geom.py[lid_to_global[i1] as usize] as f64;
+            let y2 = geom.py[lid_to_global[i2] as usize] as f64;
+            let dy1 = y1 - y0;
+            let dy2 = y2 - y0;
+            let inv_d = rt.area / det2;
+            gy_u += (dy1 * du2[1] - dy2 * du1[1]) * inv_d;
+            gy_v += (du1[0] * dy2 - du2[0] * dy1) * inv_d;
+        }
+        let gnorm = (gy_u * gy_u + gy_v * gy_v).sqrt();
+        if gnorm > 1e-10 {
+            let rot = std::f64::consts::FRAC_PI_2 - gy_v.atan2(gy_u);
+            let (sr, cr) = rot.sin_cos();
+            for p in &mut uv {
+                let u = p[0];
+                let v = p[1];
+                p[0] = u * cr - v * sr;
+                p[1] = u * sr + v * cr;
+            }
+        }
+    }
 
     let mut out = vec![[0.0f32; 2]; nt * 3];
     for lt in 0..nt {
@@ -1433,14 +1670,16 @@ pub fn uv_pack_udim(
         tile_area[best_tile] += islands[idx].area_3d;
     }
 
-    // RizomUV-grade exact-shape raster nesting inside each UDIM tile `[u_tile, v_tile] .. [u_tile + 1, v_tile + 1]`.
+    // RizomUV-grade exact-shape raster nesting inside each UDIM tile `[u_tile, v_tile] .. [u_tile + 1, v_tile + 1]`,
+    // equalizing texel density globally across ALL active UDIM tiles (`global_scale = min(tile_scales)`)!
+    let mut tile_results: Vec<(usize, Vec<f32>, Vec<crate::uv_pack_pro::IslandPlacement>, f32, f32)> = Vec::with_capacity(tiles);
+    let mut global_scale = f32::INFINITY;
     for (ti, bin) in tile_bins.iter().enumerate() {
         if bin.is_empty() {
             continue;
         }
-        let u_off = (ti % 10) as f32;
-        let v_off = (ti / 10) as f32;
-        let m = margin.max(0.0);
+        let safe_margin_cap = 0.18 / (bin.len() as f32).sqrt().max(1.0);
+        let m = margin.max(0.0).min(safe_margin_cap);
         let pad = (m * 0.5).min(0.05);
         let usable = (1.0 - 2.0 * pad).max(1e-5);
         let td_scales: Vec<f32> = bin
@@ -1467,14 +1706,29 @@ pub fn uv_pack_udim(
             usable,
             usable,
         );
+        if scale > 1e-6 {
+            global_scale = global_scale.min(scale);
+        }
+        tile_results.push((ti, td_scales, placed, scale, pad));
+    }
+
+    for (ti, td_scales, placed, tile_scale, pad) in tile_results {
+        let bin = &tile_bins[ti];
+        let u_off = (ti % 10) as f32;
+        let v_off = (ti / 10) as f32;
+        let eff_scale = if tiles > 1 && global_scale.is_finite() { global_scale } else { tile_scale };
+        let ratio = if tile_scale > 1e-6 { eff_scale / tile_scale } else { 1.0 };
         let base_u = u_off + pad;
         let base_v = v_off + pad;
         for ((isl, &td), p) in bin.iter().zip(td_scales.iter()).zip(placed.iter()) {
-            let s = td * scale;
+            let mut p_scaled = *p;
+            p_scaled.tx *= ratio;
+            p_scaled.ty *= ratio;
+            let s = td * eff_scale;
             for &t in &isl.tris {
                 let tb = t as usize * 3;
                 for k in 0..3 {
-                    corner_uvs[tb + k] = p.transform_uv(corner_uvs[tb + k], s, base_u, base_v);
+                    corner_uvs[tb + k] = p_scaled.transform_uv(corner_uvs[tb + k], s, base_u, base_v);
                 }
             }
         }

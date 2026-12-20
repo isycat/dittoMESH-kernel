@@ -2023,6 +2023,19 @@ impl Mesh {
         uv_ext::uv_unwrap_slim(&self.geom, self.topo.as_ref(), &mut self.attrs, &mut self.dirty, iterations, margin)
     }
 
+    pub fn uv_unwrap_pelt(&mut self, iterations: u32, margin: f32, stretcher_tension: f32) -> usize {
+        self.push_undo_snapshot("Unwrap (Pelt)");
+        uv_ext::uv_unwrap_pelt(
+            &self.geom,
+            self.topo.as_ref(),
+            &mut self.attrs,
+            &mut self.dirty,
+            iterations,
+            margin,
+            stretcher_tension,
+        )
+    }
+
     pub fn uv_lightmap_pack(&mut self, margin: f32) -> usize {
         self.push_undo_snapshot("Lightmap Pack");
         uv_ext::uv_lightmap_pack(&self.geom, &mut self.attrs, &mut self.dirty, margin)

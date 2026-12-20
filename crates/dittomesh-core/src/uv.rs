@@ -514,7 +514,8 @@ pub fn uv_smart_project(
     if tc == 0 || vc == 0 {
         return 0;
     }
-    let cos_lim = angle_limit_rad.cos();
+    let cos_lim = angle_limit_rad.clamp(0.05, 1.55).cos();
+    let fold_cos = cos_lim.max(0.15);
 
     // 1. Precompute packed triangle normals + areas `[nx, ny, nz, area]` and edge-bucket counts.
     let idx_slice = &geom.tri_indices;
@@ -600,6 +601,52 @@ pub fn uv_smart_project(
     let mut csr32: Vec<u32> = Vec::new();
     let mut csr64: Vec<u64> = Vec::new();
 
+    // 2a. Order seeds by area-weighted 26-direction cubic-octahedral normal density (dominant flat/axis-aligned
+    // surfaces ALWAYS seed first instead of arbitrary triangle 0!).
+    let seed_order: Vec<usize> = if tc < 100_000 {
+        const DIRS: [[f32; 3]; 26] = [
+            // 6 cardinal axes
+            [1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, -1.0],
+            // 12 45-degree bevel axes (1/sqrt(2) = 0.70710678)
+            [0.70710678, 0.70710678, 0.0], [-0.70710678, 0.70710678, 0.0],
+            [0.70710678, -0.70710678, 0.0], [-0.70710678, -0.70710678, 0.0],
+            [0.70710678, 0.0, 0.70710678], [-0.70710678, 0.0, 0.70710678],
+            [0.70710678, 0.0, -0.70710678], [-0.70710678, 0.0, -0.70710678],
+            [0.0, 0.70710678, 0.70710678], [0.0, -0.70710678, 0.70710678],
+            [0.0, 0.70710678, -0.70710678], [0.0, -0.70710678, -0.70710678],
+            // 8 corner axes (1/sqrt(3) = 0.57735027)
+            [0.57735027, 0.57735027, 0.57735027], [-0.57735027, 0.57735027, 0.57735027],
+            [0.57735027, -0.57735027, 0.57735027], [-0.57735027, -0.57735027, 0.57735027],
+            [0.57735027, 0.57735027, -0.57735027], [-0.57735027, 0.57735027, -0.57735027],
+            [0.57735027, -0.57735027, -0.57735027], [-0.57735027, -0.57735027, -0.57735027],
+        ];
+        let mut bin_area = [0.0f32; 26];
+        let mut tri_bin = vec![0u8; tc];
+        for t in 0..tc {
+            let na = tri_na[t];
+            let mut best_b = 0usize;
+            let mut best_d = f32::NEG_INFINITY;
+            for (bi, d) in DIRS.iter().enumerate() {
+                let dot = na[0] * d[0] + na[1] * d[1] + na[2] * d[2];
+                if dot > best_d {
+                    best_d = dot;
+                    best_b = bi;
+                }
+            }
+            tri_bin[t] = best_b as u8;
+            bin_area[best_b] += na[3];
+        }
+        let mut order: Vec<usize> = (0..tc).collect();
+        order.sort_unstable_by(|&a, &b| {
+            let ba = bin_area[tri_bin[a] as usize];
+            let bb = bin_area[tri_bin[b] as usize];
+            bb.total_cmp(&ba).then_with(|| tri_na[b][3].total_cmp(&tri_na[a][3]))
+        });
+        order
+    } else {
+        (0..tc).collect()
+    };
+
     if compact_u32 {
         csr32.resize(tc * 3, 0);
         for t in 0..tc {
@@ -615,7 +662,7 @@ pub fn uv_smart_project(
                 csr32[pos] = hi | t_hi;
             }
         }
-        for start in 0..tc {
+        for &start in &seed_order {
             if visited[start] != 0 {
                 continue;
             }
@@ -656,7 +703,7 @@ pub fn uv_smart_project(
                                 let avg_len = (snx * snx + sny * sny + snz * snz).sqrt().max(1e-12);
                                 let avg_dot = (nna[0] * snx + nna[1] * sny + nna[2] * snz) / avg_len;
                                 if nna[0] * seed_n[0] + nna[1] * seed_n[1] + nna[2] * seed_n[2] >= cos_lim
-                                    && avg_dot >= cos_lim.max(0.45)
+                                    && avg_dot >= fold_cos
                                 {
                                     visited[nt] = 1;
                                     q.push(nt as u32);
@@ -700,7 +747,7 @@ pub fn uv_smart_project(
                 5
             }
         };
-        for start in 0..tc {
+        for &start in &seed_order {
             if visited[start] != 0 {
                 continue;
             }
@@ -745,7 +792,7 @@ pub fn uv_smart_project(
                                     let avg_len = (snx * snx + sny * sny + snz * snz).sqrt().max(1e-12);
                                     let avg_dot = (nna[0] * snx + nna[1] * sny + nna[2] * snz) / avg_len;
                                     nna[0] * seed_n[0] + nna[1] * seed_n[1] + nna[2] * seed_n[2] >= cos_lim
-                                        && avg_dot >= cos_lim.max(0.45)
+                                        && avg_dot >= fold_cos
                                 };
                                 if accept {
                                     visited[nt] = 1;
@@ -762,9 +809,8 @@ pub fn uv_smart_project(
         }
     }
 
-    // 3. Absorb tiny outlier fragments (<= 8 tris) into their best-aligned neighboring island
-    // (only allocates `tri_island` when needed!).
-    if tc >= 200 && islands_tris.len() > 8 {
+    // 3. Smooth jagged staircase seams (2 majority-neighbor passes) and absorb tiny outlier fragments!
+    if tc >= 64 && islands_tris.len() > 1 {
         let mut tri_island = vec![0u32; tc];
         for (iid, tris) in islands_tris.iter().enumerate() {
             for &ti in tris {
@@ -778,78 +824,169 @@ pub fn uv_smart_project(
                 [s[0] / nl, s[1] / nl, s[2] / nl]
             })
             .collect();
-        let absorb_limit = if tc >= 100_000 { (tc / 2048).clamp(8, 256) } else { 8 };
-        for idx in 0..islands_tris.len() {
-            if islands_tris[idx].is_empty() || islands_tris[idx].len() > absorb_limit {
-                continue;
-            }
-            let my_n = island_n[idx];
-            let my_len = islands_tris[idx].len();
-            let mut best_nb = None;
-            let mut best_dot = if tc >= 100_000 { -0.25 } else { cos_lim.max(0.5) };
-            for &ti in &islands_tris[idx] {
-                let tb = ti as usize * 3;
+
+        // 3a. 2-pass staircase seam smoothing: reassign any border triangle whose >=2 edge-neighbors
+        // belong to the same compatible neighboring chart.
+        let smooth_dot_min = fold_cos.max(0.20);
+        let mut moves: Vec<(usize, u32)> = Vec::new();
+        for _pass in 0..2 {
+            moves.clear();
+            for t in 0..tc {
+                let cur = tri_island[t];
+                let tb = t * 3;
                 let a = idx_slice[tb];
                 let b = idx_slice[tb + 1];
                 let c = idx_slice[tb + 2];
+                let mut nbs = [u32::MAX; 3];
+                let mut n_cnt = 0usize;
                 for (u, v) in [(a, b), (b, c), (c, a)] {
                     let (lo, hi) = if u < v { (u as usize, v) } else { (v as usize, u) };
                     let s = deg[lo] as usize;
                     let e = deg[lo + 1] as usize;
+                    let mut found = u32::MAX;
                     if compact_u32 {
                         for &entry in &csr32[s..e] {
                             if (entry & 0xFFFF) == hi {
-                                let ni = tri_island[(entry >> 16) as usize] as usize;
-                                if ni != idx && islands_tris[ni].len() > my_len {
-                                    let d = dot3(my_n, island_n[ni]);
-                                    if d > best_dot { best_dot = d; best_nb = Some(ni); }
+                                let nt = (entry >> 16) as usize;
+                                if nt != t {
+                                    found = tri_island[nt];
+                                    break;
                                 }
                             }
                         }
                     } else {
                         for &entry in &csr64[s..e] {
                             if (entry as u32) == hi {
-                                let ni = tri_island[(entry >> 32) as usize] as usize;
-                                if ni != idx && islands_tris[ni].len() > my_len {
-                                    let d = dot3(my_n, island_n[ni]);
-                                    if d > best_dot { best_dot = d; best_nb = Some(ni); }
+                                let nt = (entry >> 32) as usize;
+                                if nt != t {
+                                    found = tri_island[nt];
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if found != u32::MAX {
+                        nbs[n_cnt] = found;
+                        n_cnt += 1;
+                    }
+                }
+                if n_cnt < 2 {
+                    continue;
+                }
+                let maj = if nbs[0] == nbs[1] {
+                    nbs[0]
+                } else if n_cnt == 3 && (nbs[0] == nbs[2] || nbs[1] == nbs[2]) {
+                    nbs[2]
+                } else {
+                    u32::MAX
+                };
+                if maj != u32::MAX && maj != cur {
+                    let na = tri_na[t];
+                    let tn = [na[0], na[1], na[2]];
+                    if dot3(tn, island_n[maj as usize]) >= smooth_dot_min {
+                        moves.push((t, maj));
+                    }
+                }
+            }
+            if moves.is_empty() {
+                break;
+            }
+            for &(t, dst) in &moves {
+                tri_island[t] = dst;
+            }
+        }
+        if !moves.is_empty() || tc >= 200 {
+            for tris in &mut islands_tris {
+                tris.clear();
+            }
+            islands_area.fill(0.0);
+            island_nsum.fill([0.0; 3]);
+            for t in 0..tc {
+                let iid = tri_island[t] as usize;
+                islands_tris[iid].push(t as u32);
+                let na = tri_na[t];
+                islands_area[iid] += na[3];
+                island_nsum[iid][0] += na[0] * na[3];
+                island_nsum[iid][1] += na[1] * na[3];
+                island_nsum[iid][2] += na[2] * na[3];
+            }
+            for (iid, s) in island_nsum.iter().enumerate() {
+                let nl = (s[0] * s[0] + s[1] * s[1] + s[2] * s[2]).sqrt().max(1e-12);
+                island_n[iid] = [s[0] / nl, s[1] / nl, s[2] / nl];
+            }
+        }
+
+        // 3b. Absorb tiny outlier fragments into their best-aligned neighboring island.
+        if tc >= 200 && islands_tris.len() > 8 {
+            let absorb_limit = if tc >= 100_000 { (tc / 1024).clamp(16, 512) } else { 12 };
+            for idx in 0..islands_tris.len() {
+                if islands_tris[idx].is_empty() || islands_tris[idx].len() > absorb_limit {
+                    continue;
+                }
+                let my_n = island_n[idx];
+                let my_len = islands_tris[idx].len();
+                let mut best_nb = None;
+                let mut best_dot = if tc >= 100_000 { -0.15 } else { fold_cos };
+                for &ti in &islands_tris[idx] {
+                    let tb = ti as usize * 3;
+                    let a = idx_slice[tb];
+                    let b = idx_slice[tb + 1];
+                    let c = idx_slice[tb + 2];
+                    for (u, v) in [(a, b), (b, c), (c, a)] {
+                        let (lo, hi) = if u < v { (u as usize, v) } else { (v as usize, u) };
+                        let s = deg[lo] as usize;
+                        let e = deg[lo + 1] as usize;
+                        if compact_u32 {
+                            for &entry in &csr32[s..e] {
+                                if (entry & 0xFFFF) == hi {
+                                    let ni = tri_island[(entry >> 16) as usize] as usize;
+                                    if ni != idx && islands_tris[ni].len() > my_len {
+                                        let d = dot3(my_n, island_n[ni]);
+                                        if d > best_dot {
+                                            best_dot = d;
+                                            best_nb = Some(ni);
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            for &entry in &csr64[s..e] {
+                                if (entry as u32) == hi {
+                                    let ni = tri_island[(entry >> 32) as usize] as usize;
+                                    if ni != idx && islands_tris[ni].len() > my_len {
+                                        let d = dot3(my_n, island_n[ni]);
+                                        if d > best_dot {
+                                            best_dot = d;
+                                            best_nb = Some(ni);
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
                 }
-            }
-            if let Some(target) = best_nb {
-                let moved = std::mem::take(&mut islands_tris[idx]);
-                let moved_area = islands_area[idx];
-                let moved_ns = island_nsum[idx];
-                islands_area[idx] = 0.0;
-                for &ti in &moved {
-                    tri_island[ti as usize] = target as u32;
+                if let Some(target) = best_nb {
+                    let moved = std::mem::take(&mut islands_tris[idx]);
+                    let moved_area = islands_area[idx];
+                    let moved_ns = island_nsum[idx];
+                    islands_area[idx] = 0.0;
+                    for &ti in &moved {
+                        tri_island[ti as usize] = target as u32;
+                    }
+                    islands_tris[target].extend(moved);
+                    islands_area[target] += moved_area;
+                    island_nsum[target][0] += moved_ns[0];
+                    island_nsum[target][1] += moved_ns[1];
+                    island_nsum[target][2] += moved_ns[2];
+                    let s = island_nsum[target];
+                    let nl = (s[0] * s[0] + s[1] * s[1] + s[2] * s[2]).sqrt().max(1e-12);
+                    island_n[target] = [s[0] / nl, s[1] / nl, s[2] / nl];
                 }
-                islands_tris[target].extend(moved);
-                islands_area[target] += moved_area;
-                island_nsum[target][0] += moved_ns[0];
-                island_nsum[target][1] += moved_ns[1];
-                island_nsum[target][2] += moved_ns[2];
-                let s = island_nsum[target];
-                let nl = (s[0] * s[0] + s[1] * s[1] + s[2] * s[2]).sqrt().max(1e-12);
-                island_n[target] = [s[0] / nl, s[1] / nl, s[2] / nl];
             }
         }
     }
 
-    // 4. Compact active islands and compute planar tangent basis + projected bounds + UV area in ONE register-only pass!
-    struct SmartBox {
-        orig_idx: usize,
-        u_ax: [f32; 3],
-        v_ax: [f32; 3],
-        min_u: f32,
-        min_v: f32,
-        w: f32,
-        h: f32,
-        td_scale: f32,
-    }
+    // 4. Build final UvIsland list + hybrid Planar / Curved-SLIM projection per chart!
     let active_indices: Vec<usize> = (0..islands_tris.len())
         .filter(|&i| !islands_tris[i].is_empty())
         .collect();
@@ -858,146 +995,118 @@ pub fn uv_smart_project(
         return 0;
     }
 
-    let mut boxes: Vec<SmartBox> = (0..num_active)
-        .map(|_| SmartBox {
-            orig_idx: 0,
-            u_ax: [1.0, 0.0, 0.0],
-            v_ax: [0.0, 1.0, 0.0],
-            min_u: 0.0,
-            min_v: 0.0,
-            w: 1e-4,
-            h: 1e-4,
-            td_scale: 1.0,
-        })
-        .collect();
-    let boxes_ptr = boxes.as_mut_ptr() as usize;
-    let build_boxes = |start: usize, end: usize| {
-        let out = unsafe { std::slice::from_raw_parts_mut(boxes_ptr as *mut SmartBox, num_active) };
-        for ai in start..end {
-            let orig_idx = active_indices[ai];
-            let s = island_nsum[orig_idx];
-            let nl = (s[0] * s[0] + s[1] * s[1] + s[2] * s[2]).sqrt().max(1e-12);
-            let n = [s[0] / nl, s[1] / nl, s[2] / nl];
-            let (u_ax, v_ax) = tangent_basis(n);
-            let (mut min_u, mut min_v) = (f32::INFINITY, f32::INFINITY);
-            let (mut max_u, mut max_v) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
-            let mut area_uv = 0.0f32;
-            for &ti in &islands_tris[orig_idx] {
-                let tu = ti as usize;
-                let na = tri_na[tu];
-                area_uv += na[3] * (na[0] * n[0] + na[1] * n[1] + na[2] * n[2]).abs();
-                let tb = tu * 3;
+    let mut corner_uvs = vec![[0.0f32; 2]; tc * 3];
+    let mut final_islands: Vec<UvIsland> = Vec::with_capacity(num_active);
+    let mut curved_candidates: Vec<usize> = Vec::new();
+
+    for (new_id, &orig_idx) in active_indices.iter().enumerate() {
+        let tris = std::mem::take(&mut islands_tris[orig_idx]);
+        let a3d = islands_area[orig_idx];
+        let s = island_nsum[orig_idx];
+        let nl = (s[0] * s[0] + s[1] * s[1] + s[2] * s[2]).sqrt().max(1e-12);
+        let n = [s[0] / nl, s[1] / nl, s[2] / nl];
+        let (u_ax, v_ax) = tangent_basis(n);
+        let mut area_uv = 0.0f32;
+        let mut pos_tris = 0usize;
+        let mut neg_tris = 0usize;
+        for &ti in &tris {
+            let tb = ti as usize * 3;
+            let mut p2 = [[0.0f32; 2]; 3];
+            for k in 0..3 {
+                let vu = idx_slice[tb + k] as usize;
+                let x = px[vu];
+                let y = py[vu];
+                let z = pz[vu];
+                p2[k] = [
+                    x * u_ax[0] + y * u_ax[1] + z * u_ax[2],
+                    x * v_ax[0] + y * v_ax[1] + z * v_ax[2],
+                ];
+                corner_uvs[tb + k] = p2[k];
+            }
+            let signed = 0.5 * ((p2[1][0] - p2[0][0]) * (p2[2][1] - p2[0][1]) - (p2[2][0] - p2[0][0]) * (p2[1][1] - p2[0][1]));
+            area_uv += signed.abs();
+            if signed > 1e-10 {
+                pos_tris += 1;
+            } else if signed < -1e-10 {
+                neg_tris += 1;
+            }
+        }
+        // Flip U if majority winding was clockwise so every planar chart has positive UV orientation.
+        if neg_tris > pos_tris {
+            for &ti in &tris {
+                let tb = ti as usize * 3;
                 for k in 0..3 {
-                    let vu = idx_slice[tb + k] as usize;
-                    let x = px[vu];
-                    let y = py[vu];
-                    let z = pz[vu];
-                    let u = x * u_ax[0] + y * u_ax[1] + z * u_ax[2];
-                    let v = x * v_ax[0] + y * v_ax[1] + z * v_ax[2];
-                    min_u = min_u.min(u);
-                    min_v = min_v.min(v);
-                    max_u = max_u.max(u);
-                    max_v = max_v.max(v);
+                    corner_uvs[tb + k][0] = -corner_uvs[tb + k][0];
                 }
             }
-            let a3d = islands_area[orig_idx];
-            let td_scale = if area_uv > 1e-10 && a3d > 1e-10 {
-                (a3d / area_uv).sqrt()
-            } else {
-                1.0
-            };
-            out[ai] = SmartBox {
-                orig_idx,
-                u_ax,
-                v_ax,
-                min_u,
-                min_v,
-                w: ((max_u - min_u) * td_scale).max(1e-4),
-                h: ((max_v - min_v) * td_scale).max(1e-4),
-                td_scale,
-            };
         }
-    };
-    if tc >= 32_768 && num_active >= 4 {
-        crate::pool::parallel_for(num_active, 2, build_boxes);
-    } else {
-        build_boxes(0, num_active);
+        let flipped = pos_tris.min(neg_tris);
+        // Curved/organic charts where planar projection folds or foreshortens badly get automatic SLIM unfold!
+        if tc < 100_000 && tris.len() >= 6 && tris.len() <= 8_192 && (flipped > 0 || (a3d > 1e-8 && area_uv < a3d * 0.72)) {
+            curved_candidates.push(new_id);
+        }
+        final_islands.push(UvIsland {
+            id: new_id as u32,
+            tris,
+            verts: Vec::new(),
+            area_3d: a3d,
+        });
     }
 
-    // 5. Tight Skyline UV Packer with adaptive safe margin so high island counts never shrink to sub-pixel specks.
-    let safe_margin_cap = 0.18 / (num_active as f32).sqrt().max(1.0);
-    let m = margin.max(0.0).min(safe_margin_cap);
-    let pad = (m * 0.5).min(0.05);
-    let usable = (1.0 - 2.0 * pad).max(1e-5);
-    let dims: Vec<(f32, f32)> = boxes.iter().map(|b| (b.w, b.h)).collect();
-    let (placed, norm_scale) = pack_boxes_tight(&dims, m, usable, usable);
-
-    // 6. Single fused final projection + pack write into Corner UVs + Vertex UV/Island sync!
-    let mut corner_uvs = vec![[0.0f32; 2]; tc * 3];
-    let mut v_uvs = vec![[0.0f32; 2]; vc];
-    let mut island_ids = vec![0u32; vc];
-    if tc >= 32_768 && boxes.len() >= 4 {
-        let cuv_ptr = corner_uvs.as_mut_ptr() as usize;
-        crate::pool::parallel_for(boxes.len(), 2, |start, end| {
-            let cuv = unsafe { std::slice::from_raw_parts_mut(cuv_ptr as *mut [f32; 2], tc * 3) };
-            for bi in start..end {
-                let b = &boxes[bi];
-                let (plx, ply, rot90) = placed[bi];
-                let s = b.td_scale * norm_scale;
-                let bh = b.h * norm_scale;
-                for &ti in &islands_tris[b.orig_idx] {
-                    let tb = ti as usize * 3;
-                    for k in 0..3 {
-                        let vu = idx_slice[tb + k] as usize;
-                        let x = px[vu];
-                        let y = py[vu];
-                        let z = pz[vu];
-                        let lu = (x * b.u_ax[0] + y * b.u_ax[1] + z * b.u_ax[2] - b.min_u) * s;
-                        let lv = (x * b.v_ax[0] + y * b.v_ax[1] + z * b.v_ax[2] - b.min_v) * s;
-                        cuv[tb + k] = if rot90 {
-                            [pad + plx + (bh - lv), pad + ply + lu]
-                        } else {
-                            [pad + plx + lu, pad + ply + lv]
-                        };
+    if !curved_candidates.is_empty() {
+        let slots: Vec<std::sync::Mutex<Option<Vec<[f32; 2]>>>> = (0..curved_candidates.len())
+            .map(|_| std::sync::Mutex::new(None))
+            .collect();
+        crate::pool::parallel_for(curved_candidates.len(), 1, |start, end| {
+            for ci in start..end {
+                let isl = &final_islands[curved_candidates[ci]];
+                let unfolded = crate::uv_ext::solve_slim_island_free(geom, &isl.tris, 8);
+                if unfolded.len() == isl.tris.len() * 3 {
+                    let mut valid = true;
+                    let mut area = 0.0f32;
+                    for lt in 0..isl.tris.len() {
+                        let a = unfolded[lt * 3];
+                        let b = unfolded[lt * 3 + 1];
+                        let c = unfolded[lt * 3 + 2];
+                        if !a[0].is_finite() || !a[1].is_finite() || !b[0].is_finite() || !b[1].is_finite() || !c[0].is_finite() || !c[1].is_finite() {
+                            valid = false;
+                            break;
+                        }
+                        area += 0.5 * ((b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1])).abs();
+                    }
+                    if valid && area > 1e-8 {
+                        *slots[ci].lock().unwrap() = Some(unfolded);
                     }
                 }
             }
         });
-        for (new_id, b) in boxes.iter().enumerate() {
-            let nid = new_id as u32;
-            for &ti in &islands_tris[b.orig_idx] {
-                let tb = ti as usize * 3;
-                for k in 0..3 {
-                    let vu = idx_slice[tb + k] as usize;
-                    v_uvs[vu] = corner_uvs[tb + k];
-                    island_ids[vu] = nid;
+        for (ci, slot) in slots.into_iter().enumerate() {
+            if let Some(unfolded) = slot.into_inner().unwrap() {
+                let isl = &final_islands[curved_candidates[ci]];
+                for (lt, &gt) in isl.tris.iter().enumerate() {
+                    let tb = gt as usize * 3;
+                    corner_uvs[tb] = unfolded[lt * 3];
+                    corner_uvs[tb + 1] = unfolded[lt * 3 + 1];
+                    corner_uvs[tb + 2] = unfolded[lt * 3 + 2];
                 }
             }
         }
-    } else {
-        for (bi, b) in boxes.iter().enumerate() {
-            let nid = bi as u32;
-            let (plx, ply, rot90) = placed[bi];
-            let s = b.td_scale * norm_scale;
-            let bh = b.h * norm_scale;
-            for &ti in &islands_tris[b.orig_idx] {
-                let tb = ti as usize * 3;
-                for k in 0..3 {
-                    let vu = idx_slice[tb + k] as usize;
-                    let x = px[vu];
-                    let y = py[vu];
-                    let z = pz[vu];
-                    let lu = (x * b.u_ax[0] + y * b.u_ax[1] + z * b.u_ax[2] - b.min_u) * s;
-                    let lv = (x * b.v_ax[0] + y * b.v_ax[1] + z * b.v_ax[2] - b.min_v) * s;
-                    let uv = if rot90 {
-                        [pad + plx + (bh - lv), pad + ply + lu]
-                    } else {
-                        [pad + plx + lu, pad + ply + lv]
-                    };
-                    corner_uvs[tb + k] = uv;
-                    v_uvs[vu] = uv;
-                    island_ids[vu] = nid;
-                }
+    }
+
+    // 5. RizomUV-Grade Exact-Shape Multi-Angle Concave Packing (rotating calipers + 16 angles + ContactNest + GLS)!
+    uv_pack_corner_islands(geom, &final_islands, &mut corner_uvs, margin, [0.0, 0.0], [1.0, 1.0], true);
+
+    // 6. Sync Corner UVs, Vertex UVs & Island IDs!
+    let mut v_uvs = vec![[0.0f32; 2]; vc];
+    let mut island_ids = vec![0u32; vc];
+    for isl in &final_islands {
+        let nid = isl.id;
+        for &ti in &isl.tris {
+            let tb = ti as usize * 3;
+            for k in 0..3 {
+                let vu = idx_slice[tb + k] as usize;
+                v_uvs[vu] = corner_uvs[tb + k];
+                island_ids[vu] = nid;
             }
         }
     }
@@ -1006,7 +1115,7 @@ pub fn uv_smart_project(
     attrs.columns.insert((AttrDomain::Vertex, semantic::UV0.to_string()), AttrColumn::Vec2(v_uvs));
     attrs.columns.insert((AttrDomain::Vertex, semantic::UV_ISLAND.to_string()), AttrColumn::U32(island_ids));
     dirty.mark_attribute_dirty(DirtyFlags::UVS.union(DirtyFlags::RENDER_PACKED), None);
-    num_active as u32
+    final_islands.len() as u32
 }
 
 /// Packs multi-island **Corner-Domain** UVs cleanly into `[region_min, region_max]` without
@@ -1052,7 +1161,8 @@ pub fn uv_pack_corner_islands(
     }
     let reg_w = (region_max[0] - region_min[0]).max(1e-5);
     let reg_h = (region_max[1] - region_min[1]).max(1e-5);
-    let m = margin.max(0.0);
+    let safe_margin_cap = 0.18 * reg_w.min(reg_h) / (boxes.len() as f32).sqrt().max(1.0);
+    let m = margin.max(0.0).min(safe_margin_cap);
     let pad = (m * 0.5).min(0.05);
     let usable_w = (reg_w - 2.0 * pad).max(1e-5);
     let usable_h = (reg_h - 2.0 * pad).max(1e-5);
@@ -1275,7 +1385,8 @@ pub fn uv_pack_islands_to_region(
 
     let reg_w = (region_max[0] - region_min[0]).max(1e-5);
     let reg_h = (region_max[1] - region_min[1]).max(1e-5);
-    let m = margin.max(0.0);
+    let safe_margin_cap = 0.18 * reg_w.min(reg_h) / (boxes.len() as f32).sqrt().max(1.0);
+    let m = margin.max(0.0).min(safe_margin_cap);
     let pad = (m * 0.5).min(0.05);
     let usable_w = (reg_w - 2.0 * pad).max(1e-5);
     let usable_h = (reg_h - 2.0 * pad).max(1e-5);

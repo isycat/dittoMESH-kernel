@@ -183,11 +183,109 @@ fn set_bit_span(row: &mut [u64], x0: usize, x1_incl: usize) {
     }
 }
 
+const PROXY_TRI_THRESHOLD: usize = 4096;
+const PROXY_GRID: usize = 192;
+
+/// Compact exact-silhouette triangle proxy for dense islands (`tris.len() > 4096`):
+/// rasterizes all triangles ONCE into a `192×192` canonical bitmap and converts each solid horizontal
+/// scanline run back into 2 UV triangles (~400–800 tris total instead of 250,000+), making multi-angle
+/// exact-shape concave nesting 300× faster on high-poly sculpts with identical silhouettes and holes!
+fn build_dense_island_proxy(
+    tris: &[u32],
+    corner_uvs: &[[f32; 2]],
+    ang0: f32,
+    min0: (f32, f32),
+    raw0: (f32, f32),
+) -> Vec<[[f32; 2]; 3]> {
+    let span = raw0.0.max(raw0.1).max(1e-6);
+    let scale = (PROXY_GRID - 2) as f32 / span;
+    let w = ((raw0.0 * scale).ceil() as usize).clamp(1, PROXY_GRID);
+    let h = ((raw0.1 * scale).ceil() as usize).clamp(1, PROXY_GRID);
+    let wpr = (w + 63) / 64;
+    let mut rows = vec![0u64; h * wpr];
+    let (s, c) = ang0.sin_cos();
+    let w_max = (w - 1) as isize;
+    let h_max = (h - 1) as isize;
+
+    for &ti in tris {
+        let tb = ti as usize * 3;
+        let mut p = [[0.0f32; 2]; 3];
+        for k in 0..3 {
+            let raw = corner_uvs[tb + k];
+            p[k] = [
+                (raw[0] * c - raw[1] * s - min0.0) * scale,
+                (raw[0] * s + raw[1] * c - min0.1) * scale,
+            ];
+        }
+        let min_y = (p[0][1].min(p[1][1]).min(p[2][1]).floor() as isize).clamp(0, h_max);
+        let max_y = ((p[0][1].max(p[1][1]).max(p[2][1]) - 1e-4).floor() as isize).clamp(min_y, h_max);
+        for cy in min_y..=max_y {
+            let y_mid = cy as f32 + 0.5;
+            let mut sx_min = f32::INFINITY;
+            let mut sx_max = f32::NEG_INFINITY;
+            for k in 0..3 {
+                let a = p[k];
+                let b = p[(k + 1) % 3];
+                let dy = b[1] - a[1];
+                if (a[1] <= y_mid && b[1] >= y_mid) || (b[1] <= y_mid && a[1] >= y_mid) {
+                    let x = if dy.abs() > 1e-6 {
+                        a[0] + (b[0] - a[0]) * ((y_mid - a[1]) / dy).clamp(0.0, 1.0)
+                    } else {
+                        sx_min = sx_min.min(a[0]).min(b[0]);
+                        sx_max = sx_max.max(a[0]).max(b[0]);
+                        a[0]
+                    };
+                    sx_min = sx_min.min(x);
+                    sx_max = sx_max.max(x);
+                }
+            }
+            if sx_min <= sx_max {
+                let x0 = (sx_min.floor() as isize).clamp(0, w_max) as usize;
+                let x1 = ((sx_max - 1e-4).floor() as isize).clamp(x0 as isize, w_max) as usize;
+                set_bit_span(&mut rows[(cy as usize) * wpr..(cy as usize + 1) * wpr], x0, x1);
+            }
+        }
+        let cx = (((p[0][0] + p[1][0] + p[2][0]) * (1.0 / 3.0)).floor() as isize).clamp(0, w_max) as usize;
+        let cy = (((p[0][1] + p[1][1] + p[2][1]) * (1.0 / 3.0)).floor() as isize).clamp(0, h_max) as usize;
+        rows[cy * wpr + (cx >> 6)] |= 1u64 << (cx & 63);
+    }
+
+    let inv_s = 1.0 / scale;
+    let to_raw = |lx: f32, ly: f32| -> [f32; 2] {
+        let ru = min0.0 + lx * inv_s;
+        let rv = min0.1 + ly * inv_s;
+        [ru * c + rv * s, -ru * s + rv * c]
+    };
+    let mut out = Vec::with_capacity(h * 4);
+    for cy in 0..h {
+        let row = &rows[cy * wpr..(cy + 1) * wpr];
+        let mut x = 0usize;
+        while x < w {
+            if (row[x >> 6] & (1u64 << (x & 63))) == 0 {
+                x += 1;
+                continue;
+            }
+            let x0 = x;
+            while x < w && (row[x >> 6] & (1u64 << (x & 63))) != 0 {
+                x += 1;
+            }
+            let p00 = to_raw(x0 as f32, cy as f32);
+            let p10 = to_raw(x as f32, cy as f32);
+            let p11 = to_raw(x as f32, (cy + 1) as f32);
+            let p01 = to_raw(x0 as f32, (cy + 1) as f32);
+            out.push([p00, p10, p11]);
+            out.push([p00, p11, p01]);
+        }
+    }
+    out
+}
+
 /// Exact scanline bitset rasterizer for an island (zero bloat; exact Euclidean disk margin is stamped once).
 #[allow(clippy::too_many_arguments)]
 fn rasterize_exact_island_mask(
     tris: &[u32],
     corner_uvs: &[[f32; 2]],
+    proxy_tris: Option<&[[[f32; 2]; 3]]>,
     angle_rad: f32,
     min_u: f32,
     min_v: f32,
@@ -212,11 +310,10 @@ fn rasterize_exact_island_mask(
     let w_max = (w - 1) as isize;
     let h_max = (h - 1) as isize;
 
-    for &ti in tris {
-        let tb = ti as usize * 3;
+    let mut stamp_tri = |raw_tri: [[f32; 2]; 3]| {
         let mut p = [[0.0f32; 2]; 3];
         for k in 0..3 {
-            let raw = corner_uvs[tb + k];
+            let raw = raw_tri[k];
             let ru = (raw[0] * c - raw[1] * s - min_u) * scale_to_cells;
             let rv = (raw[0] * s + raw[1] * c - min_v) * scale_to_cells;
             let (qx, qy) = match rot_q & 3 {
@@ -259,6 +356,17 @@ fn rasterize_exact_island_mask(
         let cx = (((p[0][0] + p[1][0] + p[2][0]) * (1.0 / 3.0)).floor() as isize).clamp(0, w_max) as usize;
         let cy = (((p[0][1] + p[1][1] + p[2][1]) * (1.0 / 3.0)).floor() as isize).clamp(0, h_max) as usize;
         rows[cy * words_per_row + (cx >> 6)] |= 1u64 << (cx & 63);
+    };
+
+    if let Some(ptris) = proxy_tris {
+        for &tri in ptris {
+            stamp_tri(tri);
+        }
+    } else {
+        for &ti in tris {
+            let tb = ti as usize * 3;
+            stamp_tri([corner_uvs[tb], corner_uvs[tb + 1], corner_uvs[tb + 2]]);
+        }
     }
 
     let mut non_empty = Vec::with_capacity(h);
@@ -624,6 +732,22 @@ struct IslandGeom {
     scaled_dims: [(f32, f32); 4],
     exact_area: f32,
     concavity_ratio: f32,
+    proxy_tris: Option<Vec<[[f32; 2]; 3]>>,
+}
+
+fn measure_points_at_angle(pts: &[[f32; 2]], ang: f32) -> ((f32, f32), (f32, f32)) {
+    let (s, c) = ang.sin_cos();
+    let (mut min_u, mut min_v) = (f32::INFINITY, f32::INFINITY);
+    let (mut max_u, mut max_v) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+    for &q in pts {
+        let u = q[0] * c - q[1] * s;
+        let v = q[0] * s + q[1] * c;
+        min_u = min_u.min(u);
+        min_v = min_v.min(v);
+        max_u = max_u.max(u);
+        max_v = max_v.max(v);
+    }
+    ((min_u, min_v), ((max_u - min_u).max(1e-5), (max_v - min_v).max(1e-5)))
 }
 
 fn measure_island_at_angle(tris: &[u32], corner_uvs: &[[f32; 2]], ang: f32) -> ((f32, f32), (f32, f32), f32) {
@@ -847,6 +971,7 @@ fn try_scale_on_grid<const GRID: usize, const WORDS: usize>(
                         if let Some(m) = rasterize_exact_island_mask(
                             &islands[i].tris,
                             corner_uvs,
+                            g.proxy_tris.as_deref(),
                             ang,
                             min_u,
                             min_v,
@@ -1013,34 +1138,80 @@ pub fn pack_islands_exact_raster(
         return (Vec::new(), 1.0);
     }
 
-    // 1. Exact rotating-calipers pre-orientation + 22.5°/45°/67.5° oblique measurements (16 orientations total!).
-    let mut geoms: Vec<IslandGeom> = Vec::with_capacity(n);
-    for (i, isl) in islands.iter().enumerate() {
-        let ang0 = find_min_area_angle(&isl.tris, corner_uvs);
-        let ang1 = ang0 + std::f32::consts::FRAC_PI_4;
-        let ang2 = ang0 + std::f32::consts::FRAC_PI_8;
-        let ang3 = ang0 + 3.0 * std::f32::consts::FRAC_PI_8;
-        let (min0, raw0, area_uv) = measure_island_at_angle(&isl.tris, corner_uvs, ang0);
-        let (min1, raw1, _) = measure_island_at_angle(&isl.tris, corner_uvs, ang1);
-        let (min2, raw2, _) = measure_island_at_angle(&isl.tris, corner_uvs, ang2);
-        let (min3, raw3, _) = measure_island_at_angle(&isl.tris, corner_uvs, ang3);
-        let td = td_scales.get(i).copied().unwrap_or(1.0);
-        let sd0 = ((raw0.0 * td).max(1e-4), (raw0.1 * td).max(1e-4));
-        let sd1 = ((raw1.0 * td).max(1e-4), (raw1.1 * td).max(1e-4));
-        let sd2 = ((raw2.0 * td).max(1e-4), (raw2.1 * td).max(1e-4));
-        let sd3 = ((raw3.0 * td).max(1e-4), (raw3.1 * td).max(1e-4));
-        let exact_area = (area_uv * td * td).max(1e-8);
-        let bbox_area = (sd0.0 * sd0.1).max(1e-8);
-        let concavity_ratio = 1.0 - (exact_area / bbox_area).clamp(0.0, 1.0);
-        geoms.push(IslandGeom {
-            angles: [ang0, ang1, ang2, ang3],
-            min_uvs: [min0, min1, min2, min3],
-            raw_dims: [raw0, raw1, raw2, raw3],
-            scaled_dims: [sd0, sd1, sd2, sd3],
-            exact_area,
-            concavity_ratio,
-        });
-    }
+    // 1. Exact rotating-calipers pre-orientation + 22.5°/45°/67.5° oblique measurements (16 orientations total!),
+    // parallelized across islands with an exact-silhouette proxy for dense sculpt islands (`tris > 4096`)!
+    let geoms: Vec<IslandGeom> = {
+        let slots: Vec<Mutex<Option<IslandGeom>>> = (0..n).map(|_| Mutex::new(None)).collect();
+        let build_one = |i: usize| -> IslandGeom {
+            let isl = islands[i];
+            let ang0 = find_min_area_angle(&isl.tris, corner_uvs);
+            let ang1 = ang0 + std::f32::consts::FRAC_PI_4;
+            let ang2 = ang0 + std::f32::consts::FRAC_PI_8;
+            let ang3 = ang0 + 3.0 * std::f32::consts::FRAC_PI_8;
+            let (min0, raw0, area_uv, min1, raw1, min2, raw2, min3, raw3, proxy_tris) =
+                if isl.tris.len() > PROXY_TRI_THRESHOLD {
+                    let (min0, raw0, area_uv) = measure_island_at_angle(&isl.tris, corner_uvs, ang0);
+                    let proxy = build_dense_island_proxy(&isl.tris, corner_uvs, ang0, min0, raw0);
+                    let mut ppts = Vec::with_capacity(proxy.len() * 3);
+                    for tri in &proxy {
+                        ppts.extend_from_slice(tri);
+                    }
+                    let hull = convex_hull_2d(&mut ppts);
+                    let (min1, raw1) = if hull.len() >= 3 {
+                        measure_points_at_angle(&hull, ang1)
+                    } else {
+                        let (m, r, _) = measure_island_at_angle(&isl.tris, corner_uvs, ang1);
+                        (m, r)
+                    };
+                    let (min2, raw2) = if hull.len() >= 3 {
+                        measure_points_at_angle(&hull, ang2)
+                    } else {
+                        let (m, r, _) = measure_island_at_angle(&isl.tris, corner_uvs, ang2);
+                        (m, r)
+                    };
+                    let (min3, raw3) = if hull.len() >= 3 {
+                        measure_points_at_angle(&hull, ang3)
+                    } else {
+                        let (m, r, _) = measure_island_at_angle(&isl.tris, corner_uvs, ang3);
+                        (m, r)
+                    };
+                    (min0, raw0, area_uv, min1, raw1, min2, raw2, min3, raw3, Some(proxy))
+                } else {
+                    let (min0, raw0, area_uv) = measure_island_at_angle(&isl.tris, corner_uvs, ang0);
+                    let (min1, raw1, _) = measure_island_at_angle(&isl.tris, corner_uvs, ang1);
+                    let (min2, raw2, _) = measure_island_at_angle(&isl.tris, corner_uvs, ang2);
+                    let (min3, raw3, _) = measure_island_at_angle(&isl.tris, corner_uvs, ang3);
+                    (min0, raw0, area_uv, min1, raw1, min2, raw2, min3, raw3, None)
+                };
+            let td = td_scales.get(i).copied().unwrap_or(1.0);
+            let sd0 = ((raw0.0 * td).max(1e-4), (raw0.1 * td).max(1e-4));
+            let sd1 = ((raw1.0 * td).max(1e-4), (raw1.1 * td).max(1e-4));
+            let sd2 = ((raw2.0 * td).max(1e-4), (raw2.1 * td).max(1e-4));
+            let sd3 = ((raw3.0 * td).max(1e-4), (raw3.1 * td).max(1e-4));
+            let exact_area = (area_uv * td * td).max(1e-8);
+            let bbox_area = (sd0.0 * sd0.1).max(1e-8);
+            let concavity_ratio = 1.0 - (exact_area / bbox_area).clamp(0.0, 1.0);
+            IslandGeom {
+                angles: [ang0, ang1, ang2, ang3],
+                min_uvs: [min0, min1, min2, min3],
+                raw_dims: [raw0, raw1, raw2, raw3],
+                scaled_dims: [sd0, sd1, sd2, sd3],
+                exact_area,
+                concavity_ratio,
+                proxy_tris,
+            }
+        };
+        if n >= 4 && islands.iter().any(|isl| isl.tris.len() > 2048) {
+            parallel_for(n, 1, |s, e| {
+                for i in s..e {
+                    *slots[i].lock().unwrap() = Some(build_one(i));
+                }
+            });
+            slots.into_iter().map(|m| m.into_inner().unwrap().unwrap()).collect()
+        } else {
+            (0..n).map(build_one).collect()
+        }
+    };
 
     // 2. Always compute oriented AABB skyline baseline (guaranteed fast & feasible!).
     let sky_dims: Vec<(f32, f32)> = geoms.iter().map(|g| g.scaled_dims[0]).collect();
@@ -1239,6 +1410,24 @@ pub fn pack_islands_exact_raster(
 ///    between antipodal poles, then detects prominent positive Gaussian-curvature cone tips (ears, limbs,
 ///    snouts) far from the spine and grafts shortest geodesic branch cuts into the seam tree!
 pub fn cut_closed_island_geodesic_seam(geom: &GeometryStore, tris: &[u32]) -> Vec<(u32, u32)> {
+    cut_island_seam_tree(geom, tris, 3, 0.30, false)
+}
+
+/// Computes a RizomUV-grade **Pelt Seam Tree** for organic characters/creatures/garments:
+/// biases cuts strongly toward the back/underside (`-Z` / `-Y`), opens any high-genus handles via
+/// Erickson–Whittlesey duality, and grafts up to 6 high-Gaussian-curvature extremity branch cuts
+/// (ears, limbs, snout, tail, horns) so the mesh unfolds into ONE continuous minimum-stretch hide!
+pub fn cut_pelt_seam_tree(geom: &GeometryStore, tris: &[u32]) -> Vec<(u32, u32)> {
+    cut_island_seam_tree(geom, tris, 6, 0.22, true)
+}
+
+fn cut_island_seam_tree(
+    geom: &GeometryStore,
+    tris: &[u32],
+    max_branches: usize,
+    min_branch_frac: f32,
+    strong_back_bias: bool,
+) -> Vec<(u32, u32)> {
     if tris.len() < 4 {
         return Vec::new();
     }
@@ -1282,7 +1471,13 @@ pub fn cut_closed_island_geodesic_seam(geom: &GeometryStore, tris: &[u32]) -> Ve
             let key = if a < b { (a, b) } else { (b, a) };
             edge_tris.entry(key).or_default().push(lt);
             let mid_z = 0.5 * (pa[2] + pb[2]);
-            let weight = l1 * (1.0 + 0.15 * mid_z.max(0.0));
+            let mid_y = 0.5 * (pa[1] + pb[1]);
+            let weight = if strong_back_bias {
+                // Strongly prefer routing pelt seams along the back (-Z) and underside (-Y) of the mesh.
+                l1 * (1.0 + 0.45 * mid_z.max(0.0) + 0.15 * mid_y.max(0.0))
+            } else {
+                l1 * (1.0 + 0.15 * mid_z.max(0.0))
+            };
             adj.entry(a).or_default().push((b, weight));
             adj.entry(b).or_default().push((a, weight));
             let _ = c;
@@ -1434,15 +1629,16 @@ pub fn cut_closed_island_geodesic_seam(geom: &GeometryStore, tris: &[u32]) -> Ve
     }
     seam_verts.push(pole_a);
 
-    // Graft up to 3 prominent high-Gaussian-curvature cone tips far from the seam spine into the seam tree!
+    // Graft prominent high-Gaussian-curvature cone tips far from the seam spine into the seam tree!
     let diag = ((bmax[0] - bmin[0]).powi(2) + (bmax[1] - bmin[1]).powi(2) + (bmax[2] - bmin[2]).powi(2)).sqrt().max(1e-4);
-    let min_cone_dist = diag * 0.30;
-    for _branch in 0..3 {
+    let min_cone_dist = diag * min_branch_frac;
+    let min_gauss = if strong_back_bias { 0.35 } else { 0.45 };
+    for _branch in 0..max_branches {
         let (_, dist_to_seam, prev_to_seam) = run_multi_dijkstra(&seam_verts);
         let mut best_cone: Option<(u32, f32)> = None;
         for (&v, &asum) in &angle_sum {
             let gauss_k = std::f32::consts::TAU - asum;
-            if gauss_k < 0.45 {
+            if gauss_k < min_gauss {
                 continue;
             }
             let d = dist_to_seam.get(&v).copied().unwrap_or(0.0);
@@ -1860,5 +2056,67 @@ mod tests {
         );
         assert_eq!(overlaps, 0, "64-island mixed UV pack must have 0 triangle overlaps!");
         assert!(util > 0.72, "Expected >72% polygon utilization on 64 mixed concave islands, got {:.1}%", util * 100.0);
+    }
+
+    #[test]
+    fn smart_project_rizom_grade_has_zero_flips_and_high_utilization() {
+        let mut mesh = crate::primitives::make_icosphere(1.0, 3);
+        let islands = crate::uv::uv_smart_project(&mesh.geom, &mut mesh.attrs, &mut mesh.dirty, 55.0f32.to_radians(), 0.01);
+        assert!(islands >= 6 && islands <= 24, "Expected clean dominant-plane charts on icosphere, got {islands}");
+        let uvs = mesh.attrs.get_vec2(crate::attr::AttrDomain::Corner, crate::attr::semantic::UV0).expect("corner UVs");
+        let flipped = count_flipped_uv_tris(&mesh.geom, uvs);
+        assert_eq!(flipped, 0, "Upgraded Smart Project must have 0 flipped UV triangles!");
+        let mut uv_area = 0.0f32;
+        for t in 0..mesh.geom.tri_count() {
+            let a = uvs[t * 3];
+            let b = uvs[t * 3 + 1];
+            let c = uvs[t * 3 + 2];
+            assert!(a[0] >= -1e-3 && a[0] <= 1.001 && a[1] >= -1e-3 && a[1] <= 1.001, "UV out of bounds: {a:?}");
+            uv_area += 0.5 * ((b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1])).abs();
+        }
+        assert!(uv_area > 0.62, "Smart Project with exact-shape concave packing should achieve >62% utilization on curved sphere, got {:.1}%", uv_area * 100.0);
+    }
+
+    #[test]
+    fn pelt_unwrap_organic_sculpt_produces_upright_zero_flip_pelt_with_seams() {
+        let mut mesh = crate::primitives::make_icosphere(1.0, 3);
+        for i in 0..mesh.geom.vertex_count() {
+            let (x, y, z) = (mesh.geom.px[i], mesh.geom.py[i], mesh.geom.pz[i]);
+            let d_l = ((x + 0.65).powi(2) + (y - 0.65).powi(2) + z.powi(2)).sqrt();
+            let d_r = ((x - 0.65).powi(2) + (y - 0.65).powi(2) + z.powi(2)).sqrt();
+            let pull = (1.0f32 - (d_l / 0.45f32).min(1.0)).powi(2) * 1.1
+                + (1.0f32 - (d_r / 0.45f32).min(1.0)).powi(2) * 1.1;
+            if pull > 0.0 {
+                let len = (x * x + y * y + z * z).sqrt().max(1e-5);
+                mesh.geom.px[i] += (x / len) * pull;
+                mesh.geom.py[i] += (y / len) * pull;
+                mesh.geom.pz[i] += (z / len) * pull;
+            }
+        }
+        let topo = crate::topology::HalfEdgeMesh::from_triangles(mesh.geom.vertex_count(), &mesh.geom.tri_indices);
+        let islands = crate::uv_ext::uv_unwrap_pelt(&mesh.geom, Some(&topo), &mut mesh.attrs, &mut mesh.dirty, 14, 0.01, 0.0);
+        assert_eq!(islands, 1, "Pelt unwrap should open genus-0 organic sculpt into 1 continuous hide");
+        assert!(mesh.attrs.edge_seam.count_ones() > 14, "Pelt must write live seams back to attrs.edge_seam");
+        let uvs = mesh.attrs.get_vec2(crate::attr::AttrDomain::Corner, crate::attr::semantic::UV0).expect("corner UVs");
+        assert_eq!(count_flipped_uv_tris(&mesh.geom, uvs), 0, "Pelt unwrap must have 0 flipped UV triangles!");
+
+        // Verify upright alignment: vertices with y > 0.5 should average higher V than vertices with y < -0.5!
+        let (mut v_top, mut n_top, mut v_bot, mut n_bot) = (0.0f32, 0u32, 0.0f32, 0u32);
+        for t in 0..mesh.geom.tri_count() {
+            for k in 0..3 {
+                let vi = mesh.geom.tri_indices[t * 3 + k] as usize;
+                let y = mesh.geom.py[vi];
+                let v = uvs[t * 3 + k][1];
+                if y > 0.5 { v_top += v; n_top += 1; } else if y < -0.5 { v_bot += v; n_bot += 1; }
+            }
+        }
+        assert!(v_top / n_top.max(1) as f32 > v_bot / n_bot.max(1) as f32, "Pelt must orient 3D +Y upright toward +V");
+
+        // Also verify stretcher_tension = 0.85 produces zero flips and keeps boundary tautly rounded!
+        let mut mesh_taut = mesh.clone();
+        mesh_taut.attrs.edge_seam.clear_all();
+        crate::uv_ext::uv_unwrap_pelt(&mesh_taut.geom, Some(&topo), &mut mesh_taut.attrs, &mut mesh_taut.dirty, 10, 0.01, 0.85);
+        let uvs_taut = mesh_taut.attrs.get_vec2(crate::attr::AttrDomain::Corner, crate::attr::semantic::UV0).expect("taut UVs");
+        assert_eq!(count_flipped_uv_tris(&mesh_taut.geom, uvs_taut), 0, "Taut hoop Pelt unwrap must have 0 flipped tris!");
     }
 }

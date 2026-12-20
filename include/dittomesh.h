@@ -421,6 +421,7 @@ uint32_t dm_edit_custom_normals(DmScene* scene, DmMeshId mesh_id, uint32_t op, f
 /* --- Full Auto & Manual UV Engine --- */
 uint32_t dm_uv_unwrap_lscm(DmScene* scene, DmMeshId mesh_id, float margin, uint32_t relax_iters);
 uint32_t dm_uv_unwrap_slim(DmScene* scene, DmMeshId mesh_id, uint32_t iterations, float margin);
+uint32_t dm_uv_unwrap_pelt(DmScene* scene, DmMeshId mesh_id, uint32_t iterations, float margin, float stretcher_tension);
 uint32_t dm_uv_smart_project(DmScene* scene, DmMeshId mesh_id, float angle_limit_rad, float margin);
 uint32_t dm_uv_lightmap_pack(DmScene* scene, DmMeshId mesh_id, float margin);
 uint32_t dm_uv_follow_active_quads(DmScene* scene, DmMeshId mesh_id, uint32_t active_face);
