@@ -49,12 +49,6 @@ pub struct GridUniforms {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
-pub struct OutlineMaskUniforms {
-    pub view_proj: [f32; 16],
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub struct OutlineCompUniforms {
     pub outline_color: [f32; 4],
     pub texel_size: [f32; 4],

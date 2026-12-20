@@ -58,7 +58,7 @@ struct MeshUniforms {
     camera_pos_opacity: vec4<f32>,
     // x = has_base_color, y = has_aorm, z = has_emissive, w = has_normal
     tex_flags: vec4<i32>,
-    // x = udim_cols, y = udim_rows, z = has_openpbr_lobes, w = 0
+    // x = udim_cols, y = udim_rows, z = has_openpbr_lobes, w = disp_scale_fixed (world_units * 10000)
     udim_grid: vec4<i32>,
 }
 
@@ -83,6 +83,7 @@ struct VsOut {
     @location(1) vert_normal: vec3<f32>,
     @location(2) color: vec3<f32>,
     @location(3) uv: vec2<f32>,
+    @location(4) disp_h: f32,
 }
 
 fn decode_oct(e: vec2<f32>) -> vec3<f32> {
@@ -98,21 +99,68 @@ fn decode_oct(e: vec2<f32>) -> vec3<f32> {
     return select(vec3<f32>(0.0, 1.0, 0.0), n / len, len > 1e-5);
 }
 
+fn resolve_sample_uv(raw_uv: vec2<f32>) -> vec2<f32> {
+    let uv_flipped = vec2<f32>(raw_uv.x, 1.0 - raw_uv.y);
+    let grid_x = max(u_mesh.udim_grid.x, 1);
+    let grid_y = max(u_mesh.udim_grid.y, 1);
+    let multi_tile = grid_x > 1 || grid_y > 1;
+    let grid_f = vec2<f32>(f32(grid_x), f32(grid_y));
+    let tile = clamp(floor(raw_uv), vec2<f32>(0.0), grid_f - vec2<f32>(1.0));
+    let local_uv = clamp(raw_uv - tile, vec2<f32>(0.0005), vec2<f32>(0.9995));
+    let tiled_uv = vec2<f32>((tile.x + local_uv.x) / grid_f.x, 1.0 - (tile.y + local_uv.y) / grid_f.y);
+    return select(uv_flipped, tiled_uv, multi_tile);
+}
+
+fn sample_vertex_height(raw_uv: vec2<f32>) -> f32 {
+    let disp_scale = f32(u_mesh.udim_grid.w) * 1e-4;
+    if (disp_scale <= 0.0 || u_mesh.tex_flags.y == 0) {
+        return 0.5;
+    }
+    let uv_disp = resolve_sample_uv(raw_uv);
+    return textureSampleLevel(u_aorm_tex, u_sampler, uv_disp, 0.0).a;
+}
+
+fn height_delta(h: f32) -> f32 {
+    let dh = h - 0.5;
+    return select(dh, 0.0, abs(dh) < 0.0025);
+}
+
 @vertex
 fn vs_main(in: VsIn) -> VsOut {
     var out: VsOut;
-    out.world_pos = in.a_pos;
-    out.vert_normal = decode_oct(in.a_oct_normal);
+    let vert_n = decode_oct(in.a_oct_normal);
+    let disp_scale = f32(u_mesh.udim_grid.w) * 1e-4;
+    let h = sample_vertex_height(in.a_uv0);
+    let displaced_pos = in.a_pos + vert_n * (height_delta(h) * 2.0 * disp_scale);
+    out.world_pos = displaced_pos;
+    out.vert_normal = vert_n;
     var vc = in.a_color.rgb;
     if (vc.r > 0.98 && vc.g > 0.98 && vc.b > 0.98) {
         vc = vec3<f32>(0.71, 0.72, 0.74);
     }
     out.color = vc;
     out.uv = in.a_uv0;
-    var clip = u_mesh.view_proj * vec4<f32>(in.a_pos, 1.0);
+    out.disp_h = h;
+    var clip = u_mesh.view_proj * vec4<f32>(displaced_pos, 1.0);
     clip.z = (clip.z + clip.w) * 0.5;
     out.clip_pos = clip;
     return out;
+}
+
+@vertex
+fn vs_outline_mask(in: VsIn) -> @builtin(position) vec4<f32> {
+    let vert_n = decode_oct(in.a_oct_normal);
+    let disp_scale = f32(u_mesh.udim_grid.w) * 1e-4;
+    let h = sample_vertex_height(in.a_uv0);
+    let displaced_pos = in.a_pos + vert_n * (height_delta(h) * 2.0 * disp_scale);
+    var clip = u_mesh.view_proj * vec4<f32>(displaced_pos, 1.0);
+    clip.z = (clip.z + clip.w) * 0.5;
+    return clip;
+}
+
+@fragment
+fn fs_outline_mask() -> @location(0) vec4<f32> {
+    return vec4<f32>(1.0, 0.0, 0.0, 1.0);
 }
 
 const STUDIO_SOFT1_DIR: vec3<f32> = vec3<f32>(0.5517, 0.7222, 0.4213);
@@ -355,6 +403,85 @@ fn eval_view_space_matcap(n: vec3<f32>, view_dir: vec3<f32>, cam_right: vec3<f32
     return linear_to_srgb(pbr_neutral_tone_map(hdr));
 }
 
+fn parallax_occlusion_uv(
+    sample_uv: vec2<f32>,
+    tile_min: vec2<f32>,
+    tile_max: vec2<f32>,
+    multi_tile: bool,
+    grid_f: vec2<f32>,
+    n: vec3<f32>,
+    view_dir: vec3<f32>,
+    dp1: vec3<f32>,
+    dp2: vec3<f32>,
+    grad_x: vec2<f32>,
+    grad_y: vec2<f32>,
+    base_h: f32,
+    disp_scale: f32,
+) -> vec2<f32> {
+    let ndv = dot(n, view_dir);
+    if (ndv <= 0.05) {
+        return sample_uv;
+    }
+    let v_tan = view_dir - n * ndv;
+    let delta_p = v_tan * (2.0 * disp_scale / max(ndv, 0.25));
+    let area = dot(n, cross(dp1, dp2));
+    if (abs(area) <= 1e-18) {
+        return sample_uv;
+    }
+    let dp2perp = cross(dp2, n);
+    let dp1perp = cross(n, dp1);
+    let a = dot(dp2perp, delta_p) / area;
+    let b = dot(dp1perp, delta_p) / area;
+    let max_shift = vec2<f32>(0.04) / grid_f;
+    let uv_span = clamp(a * grad_x + b * grad_y, -max_shift, max_shift);
+    if (dot(uv_span, uv_span) <= 1e-12) {
+        return sample_uv;
+    }
+
+    var hi = 1.0;
+    var hi_uv = sample_uv + uv_span * (hi - base_h);
+    hi_uv = select(hi_uv, clamp(hi_uv, tile_min, tile_max), multi_tile);
+    var h_hi = textureSampleLevel(u_aorm_tex, u_sampler, hi_uv, 0.0).a;
+    if (h_hi >= hi) {
+        return hi_uv;
+    }
+    var lo = 0.0;
+    var h_lo = h_hi;
+    let step_h = 0.125;
+    for (var i = 1; i <= 8; i = i + 1) {
+        let cur = max(1.0 - f32(i) * step_h, 0.0);
+        var cur_uv = sample_uv + uv_span * (cur - base_h);
+        cur_uv = select(cur_uv, clamp(cur_uv, tile_min, tile_max), multi_tile);
+        let h_cur = textureSampleLevel(u_aorm_tex, u_sampler, cur_uv, 0.0).a;
+        if (h_cur >= cur) {
+            lo = cur;
+            h_lo = h_cur;
+            break;
+        }
+        hi = cur;
+        h_hi = h_cur;
+    }
+    for (var r = 0; r < 2; r = r + 1) {
+        let mid = 0.5 * (lo + hi);
+        var mid_uv = sample_uv + uv_span * (mid - base_h);
+        mid_uv = select(mid_uv, clamp(mid_uv, tile_min, tile_max), multi_tile);
+        let h_mid = textureSampleLevel(u_aorm_tex, u_sampler, mid_uv, 0.0).a;
+        if (h_mid >= mid) {
+            lo = mid;
+            h_lo = h_mid;
+        } else {
+            hi = mid;
+            h_hi = h_mid;
+        }
+    }
+    let d_lo = max(h_lo - lo, 0.0);
+    let d_hi = max(hi - h_hi, 0.0);
+    let t = d_lo / max(d_lo + d_hi, 1e-6);
+    let final_h = mix(lo, hi, t);
+    let shifted = sample_uv + uv_span * (final_h - base_h);
+    return select(shifted, clamp(shifted, tile_min, tile_max), multi_tile);
+}
+
 @fragment
 fn fs_main(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
     // Compute derivatives unconditionally in uniform control flow for WGSL validity.
@@ -405,12 +532,36 @@ fn fs_main(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0)
     let grad_x = select(duv1, duv1 / grid_f, multi_tile);
     let grad_y = select(duv2, duv2 / grid_f, multi_tile);
 
+    let tile_min = vec2<f32>((tile.x + 0.0005) / grid_f.x, 1.0 - (tile.y + 0.9995) / grid_f.y);
+    let tile_max = vec2<f32>((tile.x + 0.9995) / grid_f.x, 1.0 - (tile.y + 0.0005) / grid_f.y);
+    let solo = i32(round(u_mesh.camera_up_solo.w));
+    let shading = i32(round(u_mesh.camera_right_shading.w));
+    let disp_scale = f32(u_mesh.udim_grid.w) * 1e-4;
+    var final_uv = sample_uv;
+    if (disp_scale > 0.0 && u_mesh.tex_flags.y != 0 && solo == 0 && shading == 0) {
+        final_uv = parallax_occlusion_uv(
+            sample_uv,
+            tile_min,
+            tile_max,
+            multi_tile,
+            grid_f,
+            n,
+            view_dir,
+            dp1,
+            dp2,
+            grad_x,
+            grad_y,
+            in.disp_h,
+            disp_scale,
+        );
+    }
+
     // Sample with explicit gradients so uniform control flow is never violated on any driver.
-    let base_sample = textureSampleGrad(u_base_tex, u_sampler, sample_uv, grad_x, grad_y);
-    let aorm_sample = textureSampleGrad(u_aorm_tex, u_sampler, sample_uv, grad_x, grad_y);
-    let emissive_sample = textureSampleGrad(u_emissive_tex, u_sampler, sample_uv, grad_x, grad_y);
-    let normal_sample = textureSampleGrad(u_normal_tex, u_sampler, sample_uv, grad_x, grad_y);
-    let openpbr_sample = textureSampleGrad(u_openpbr_tex, u_sampler, sample_uv, grad_x, grad_y);
+    let base_sample = textureSampleGrad(u_base_tex, u_sampler, final_uv, grad_x, grad_y);
+    let aorm_sample = textureSampleGrad(u_aorm_tex, u_sampler, final_uv, grad_x, grad_y);
+    let emissive_sample = textureSampleGrad(u_emissive_tex, u_sampler, final_uv, grad_x, grad_y);
+    let normal_sample = textureSampleGrad(u_normal_tex, u_sampler, final_uv, grad_x, grad_y);
+    let openpbr_sample = textureSampleGrad(u_openpbr_tex, u_sampler, final_uv, grad_x, grad_y);
 
     var tex_alpha = 1.0;
     var height_val = 0.5;
@@ -445,7 +596,6 @@ fn fs_main(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0)
         sss_w = clamp(openpbr_sample.a, 0.0, 1.0);
     }
 
-    let solo = i32(round(u_mesh.camera_up_solo.w));
     if (solo == 1) { return vec4<f32>(base, 1.0); }
     if (solo == 2) { return vec4<f32>(n * 0.5 + vec3<f32>(0.5), 1.0); }
     if (solo == 3) { return vec4<f32>(vec3<f32>(rough), 1.0); }
@@ -459,7 +609,6 @@ fn fs_main(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0)
         discard;
     }
 
-    let shading = i32(round(u_mesh.camera_right_shading.w));
     let cam_right = u_mesh.camera_right_shading.xyz;
     let cam_up = u_mesh.camera_up_solo.xyz;
     let base_lin = srgb_to_linear(base);
@@ -664,24 +813,6 @@ fn fs_main(in: VsOut) -> FsOut {
 "#;
 
 pub const OUTLINE_WGSL: &str = r#"
-struct OutlineMaskUniforms {
-    view_proj: mat4x4<f32>,
-}
-
-@group(0) @binding(0) var<uniform> u_mask: OutlineMaskUniforms;
-
-@vertex
-fn vs_mask(@location(0) a_pos: vec3<f32>) -> @builtin(position) vec4<f32> {
-    var clip = u_mask.view_proj * vec4<f32>(a_pos, 1.0);
-    clip.z = (clip.z + clip.w) * 0.5;
-    return clip;
-}
-
-@fragment
-fn fs_mask() -> @location(0) vec4<f32> {
-    return vec4<f32>(1.0, 0.0, 0.0, 1.0);
-}
-
 struct OutlineCompUniforms {
     outline_color: vec4<f32>,
     texel_size: vec4<f32>,

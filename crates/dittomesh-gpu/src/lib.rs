@@ -13,8 +13,24 @@ use pipelines::GpuPipelines;
 use resources::{
     BackdropUniforms, BlurUniforms, COLOR_FORMAT, DefaultTextures, EmissiveUniforms, FrameTargets,
     GpuMeshBuffers, GpuTextureEntry, GridUniforms, MeshUniforms, OutlineCompUniforms,
-    OutlineMaskUniforms, OverlayUniforms, READBACK_RING_LEN, ReadbackState,
+    OverlayUniforms, READBACK_RING_LEN, ReadbackState,
 };
+
+/// Packs shading mode (`0..=5` in low 8 bits) and unsigned fixed-point live height displacement
+/// scale (`round(scale * 10_000)` in bits `8..=23`, `0` = disabled) into `GpuFrameDesc::shading_mode`
+/// without altering the C ABI layout of `GpuFrameDesc`.
+pub fn pack_shading_and_displacement(shading_mode: i32, disp_scale: f32) -> i32 {
+    let mode = shading_mode & 0xFF;
+    let fixed = (disp_scale.max(0.0) * 10_000.0).round().min(65_535.0) as i32;
+    mode | (fixed << 8)
+}
+
+#[inline]
+fn unpack_shading_and_displacement(packed: i32) -> (i32, i32) {
+    let mode = packed & 0xFF;
+    let disp_fixed = (((packed as u32) >> 8) & 0xFFFF) as i32;
+    (mode, disp_fixed)
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -245,7 +261,6 @@ pub struct GpuViewport {
 
     backdrop_ubo: wgpu::Buffer,
     grid_ubo: wgpu::Buffer,
-    outline_mask_ubo: wgpu::Buffer,
     outline_comp_ubo: wgpu::Buffer,
     overlay_depth_ubo: wgpu::Buffer,
     overlay_top_ubo: wgpu::Buffer,
@@ -255,7 +270,6 @@ pub struct GpuViewport {
 
     backdrop_bg: wgpu::BindGroup,
     grid_bg: wgpu::BindGroup,
-    outline_mask_bg: wgpu::BindGroup,
     overlay_depth_bg: wgpu::BindGroup,
     overlay_top_bg: wgpu::BindGroup,
 
@@ -273,7 +287,7 @@ pub struct GpuViewport {
     depth_tris_vbo: DynamicVertexBuffer,
     overlay_gens: GpuOverlayGenerations,
     mip_upload_scratch: Vec<u32>,
-    draw_batches_scratch: Vec<(u64, u32, u32, usize)>,
+    draw_batches_scratch: Vec<(u64, u32, u32, usize, bool)>,
     emissive_batches_scratch: Vec<(u64, u32, u32, usize)>,
     stats: GpuViewportStats,
     next_frame_seq: u64,
@@ -353,7 +367,6 @@ impl GpuViewport {
 
         let backdrop_ubo = create_uniform_buf(&device, "ubo_backdrop", std::mem::size_of::<BackdropUniforms>());
         let grid_ubo = create_uniform_buf(&device, "ubo_grid", std::mem::size_of::<GridUniforms>());
-        let outline_mask_ubo = create_uniform_buf(&device, "ubo_outline_mask", std::mem::size_of::<OutlineMaskUniforms>());
         let outline_comp_ubo = create_uniform_buf(&device, "ubo_outline_comp", std::mem::size_of::<OutlineCompUniforms>());
         let overlay_depth_ubo = create_uniform_buf(&device, "ubo_overlay_depth", std::mem::size_of::<OverlayUniforms>());
         let overlay_top_ubo = create_uniform_buf(&device, "ubo_overlay_top", std::mem::size_of::<OverlayUniforms>());
@@ -363,7 +376,6 @@ impl GpuViewport {
 
         let backdrop_bg = single_ubo_bg(&device, &pipelines.backdrop_bgl, &backdrop_ubo);
         let grid_bg = single_ubo_bg(&device, &pipelines.grid_bgl, &grid_ubo);
-        let outline_mask_bg = single_ubo_bg(&device, &pipelines.outline_mask_bgl, &outline_mask_ubo);
         let overlay_depth_bg = single_ubo_bg(&device, &pipelines.overlay_bgl, &overlay_depth_ubo);
         let overlay_top_bg = single_ubo_bg(&device, &pipelines.overlay_bgl, &overlay_top_ubo);
 
@@ -381,7 +393,6 @@ impl GpuViewport {
             next_tex_alloc_gen: 1,
             backdrop_ubo,
             grid_ubo,
-            outline_mask_ubo,
             outline_comp_ubo,
             overlay_depth_ubo,
             overlay_top_ubo,
@@ -390,7 +401,6 @@ impl GpuViewport {
             bloom_comp_ubo,
             backdrop_bg,
             grid_bg,
-            outline_mask_bg,
             overlay_depth_bg,
             overlay_top_bg,
             mesh_ubos: Vec::new(),
@@ -1019,9 +1029,11 @@ impl GpuViewport {
         let mut any_selected = false;
         let mut any_emissive = false;
 
+        let (shading_mode, disp_scale_fixed) = unpack_shading_and_displacement(desc.shading_mode);
+
         let want_bloom = desc.bloom != 0
             && desc.channel_solo == 0
-            && matches!(desc.shading_mode, 0 | 4 | 5);
+            && matches!(shading_mode, 0 | 4 | 5);
 
         let mut ubo_idx = 0usize;
         let mut em_ubo_idx = 0usize;
@@ -1072,7 +1084,7 @@ impl GpuViewport {
                         desc.camera_right[0],
                         desc.camera_right[1],
                         desc.camera_right[2],
-                        desc.shading_mode as f32,
+                        shading_mode as f32,
                     ],
                     camera_up_solo: [
                         desc.camera_up[0],
@@ -1096,7 +1108,7 @@ impl GpuViewport {
                         slot_cfg.udim_cols.max(1),
                         slot_cfg.udim_rows.max(1),
                         i32::from(openpbr_entry.is_some()),
-                        0,
+                        disp_scale_fixed,
                     ],
                 };
                 self.queue.write_buffer(&self.mesh_ubos[ubo_idx], 0, bytemuck::bytes_of(&mesh_u));
@@ -1156,7 +1168,7 @@ impl GpuViewport {
                     self.mesh_bgs[ubo_idx] = Some((bg_key, bg));
                     self.mesh_bg_create_count += 1;
                 }
-                draw_batches.push((d.mesh_id, run.first_index, run.index_count, ubo_idx));
+                draw_batches.push((d.mesh_id, run.first_index, run.index_count, ubo_idx, d.selected != 0));
                 ubo_idx += 1;
 
                 if want_bloom {
@@ -1265,10 +1277,6 @@ impl GpuViewport {
         }
 
         if any_selected {
-            let om_u = OutlineMaskUniforms {
-                view_proj: desc.view_proj,
-            };
-            self.queue.write_buffer(&self.outline_mask_ubo, 0, bytemuck::bytes_of(&om_u));
             let oc_u = OutlineCompUniforms {
                 outline_color: desc.outline_color,
                 texel_size: [1.0 / (w as f32), 1.0 / (h as f32), 0.0, 0.0],
@@ -1361,15 +1369,15 @@ impl GpuViewport {
                 ..Default::default()
             });
             pass.set_pipeline(&self.pipelines.outline_mask);
-            pass.set_bind_group(0, &self.outline_mask_bg, &[]);
-            for d in draws {
-                if d.selected == 0 {
+            for &(mesh_id, first_index, index_count, bg_idx, selected) in &draw_batches {
+                if !selected {
                     continue;
                 }
-                if let Some(mb) = self.meshes.get(&d.mesh_id) {
+                if let (Some(mb), Some((_, bg))) = (self.meshes.get(&mesh_id), self.mesh_bgs[bg_idx].as_ref()) {
+                    pass.set_bind_group(0, bg, &[]);
                     pass.set_vertex_buffer(0, mb.vertex_buf.slice(..));
                     pass.set_index_buffer(mb.index_buf.slice(..), wgpu::IndexFormat::Uint32);
-                    pass.draw_indexed(0..(mb.tri_count * 3), 0, 0..1);
+                    pass.draw_indexed(first_index..(first_index + index_count), 0, 0..1);
                 }
             }
         }
@@ -1489,14 +1497,14 @@ impl GpuViewport {
             pass.draw(0..3, 0..1);
 
             // 3b. Meshes (unless pure Wireframe mode = 2).
-            if desc.shading_mode != 2 {
-                let mesh_pipe = if desc.shading_mode == 3 {
+            if shading_mode != 2 {
+                let mesh_pipe = if shading_mode == 3 {
                     &self.pipelines.mesh_xray
                 } else {
                     &self.pipelines.mesh_opaque
                 };
                 pass.set_pipeline(mesh_pipe);
-                for &(mesh_id, first_index, index_count, bg_idx) in &draw_batches {
+                for &(mesh_id, first_index, index_count, bg_idx, _) in &draw_batches {
                     if let (Some(mb), Some((_, bg))) = (self.meshes.get(&mesh_id), self.mesh_bgs[bg_idx].as_ref()) {
                         pass.set_bind_group(0, bg, &[]);
                         pass.set_vertex_buffer(0, mb.vertex_buf.slice(..));
@@ -1922,7 +1930,6 @@ mod tests {
         assert_eq!(size_of::<BackdropUniforms>(), 32);
         assert_eq!(size_of::<MeshUniforms>(), 160);
         assert_eq!(size_of::<GridUniforms>(), 192);
-        assert_eq!(size_of::<OutlineMaskUniforms>(), 64);
         assert_eq!(size_of::<OutlineCompUniforms>(), 32);
         assert_eq!(size_of::<OverlayUniforms>(), 96);
         assert_eq!(size_of::<EmissiveUniforms>(), 80);
@@ -3074,6 +3081,80 @@ mod tests {
         }
         assert!(dot_pos > 0.0, "Positive height must shade raised (dot_pos={dot_pos})");
         assert!(dot_neg < 0.0, "Negative height must shade sunken (dot_neg={dot_neg})");
+    }
+
+    #[test]
+    fn live_gpu_height_displacement_shifts_mesh_silhouette_and_respects_toggle() {
+        let Ok(mut gpu) = GpuViewport::new() else {
+            return;
+        };
+        let mut scene = Scene::new();
+        let mut sph = dittomesh_core::primitives::make_uv_sphere(1.0, 64, 48);
+        sph.ensure_ray_bvh();
+        let id = scene.add_mesh(sph);
+
+        let tex = 64u32;
+        let count = (tex * tex) as usize;
+        // Neutral 0.5 -> alpha = 128, raised 1.0 -> alpha = 255, sunken 0.0 -> alpha = 0.
+        let base = vec![0xFF_B0_B4_BCu32; count];
+        let aorm_neutral = vec![(128u32 << 24) | 0x00_FF_7A_00u32; count];
+        let aorm_raised = vec![(255u32 << 24) | 0x00_FF_7A_00u32; count];
+        let aorm_sunken = vec![(0u32 << 24) | 0x00_FF_7A_00u32; count];
+        assert!(gpu.upload_texture_bgra(501, tex, tex, &base, 1));
+        assert!(gpu.upload_texture_bgra(502, tex, tex, &aorm_neutral, 1));
+        assert!(gpu.upload_texture_bgra(503, tex, tex, &aorm_raised, 1));
+        assert!(gpu.upload_texture_bgra(504, tex, tex, &aorm_sunken, 1));
+
+        let (w, h) = (160u32, 160u32);
+        let ov = GpuOverlayDesc::default();
+        let bg = [0.02f32, 0.02, 0.02, 1.0];
+        let count_foreground = |aorm_key: u64, disp_scale: f32, gpu: &mut GpuViewport, scene: &mut Scene| -> usize {
+            let slot = GpuMaterialSlot {
+                base_tex_key: 501,
+                aorm_tex_key: aorm_key,
+                emissive_tex_key: 0,
+                normal_tex_key: 0,
+                openpbr_tex_key: 0,
+                udim_cols: 1,
+                udim_rows: 1,
+            };
+            let draws = [GpuMeshDraw {
+                mesh_id: id,
+                selected: 0,
+                opacity: 1.0,
+                slots_ptr: &slot,
+                slot_count: 1,
+                _pad: 0,
+            }];
+            let mut desc = test_frame_desc(w, h, [0.0, 0.0, 3.6]);
+            desc.show_grid = 0;
+            desc.top_color = bg;
+            desc.bottom_color = bg;
+            desc.shading_mode = pack_shading_and_displacement(0, disp_scale);
+            let mut out = vec![0u8; (w * h * 4) as usize];
+            gpu.render_frame(scene, &desc, &draws, &ov, &mut out).unwrap();
+            (0..(w * h) as usize)
+                .filter(|&i| out[i * 4] > 20 || out[i * 4 + 1] > 20 || out[i * 4 + 2] > 20)
+                .count()
+        };
+
+        let px_off = count_foreground(503, 0.0, &mut gpu, &mut scene);
+        let px_neutral = count_foreground(502, 0.12, &mut gpu, &mut scene);
+        let px_raised = count_foreground(503, 0.12, &mut gpu, &mut scene);
+        let px_sunken = count_foreground(504, 0.12, &mut gpu, &mut scene);
+
+        assert_eq!(
+            px_neutral, px_off,
+            "Neutral 0.5 height with displacement ON must leave silhouette unchanged (neutral={px_neutral}, off={px_off})"
+        );
+        assert!(
+            px_raised > px_off + 300,
+            "Positive height (1.0) with displacement ON must expand silhouette outward (raised={px_raised}, off={px_off})"
+        );
+        assert!(
+            px_sunken + 300 < px_off,
+            "Negative height (0.0) with displacement ON must shrink silhouette inward (sunken={px_sunken}, off={px_off})"
+        );
     }
 
     fn look_at_persp(eye: [f32; 3], target: [f32; 3], up: [f32; 3], aspect: f32) -> [f32; 16] {

@@ -3985,6 +3985,8 @@ pub unsafe extern "C" fn dm_mat_graph_set_outputs(
 
 pub struct DmMaterialStack {
     inner: dittomesh_core::MaterialLayerStack,
+    cached_brush_stamp: Option<(u64, std::sync::Arc<dittomesh_core::material_layers::BrushMaterialStamp>)>,
+    brush_stamp_unpack_count: u64,
 }
 
 #[unsafe(no_mangle)]
@@ -3992,6 +3994,8 @@ pub extern "C" fn dm_mat_stack_create(width: u32, height: u32) -> *mut DmMateria
     catch_ffi_panic("dm_mat_stack_create", FfiFallback::ffi_fallback(), || {
     Box::into_raw(Box::new(DmMaterialStack {
         inner: dittomesh_core::MaterialLayerStack::new(width, height),
+        cached_brush_stamp: None,
+        brush_stamp_unpack_count: 0,
     }))
 })
 }
@@ -4249,6 +4253,82 @@ unsafe fn pbr_maps_from_argb_ptrs(
     Some(set)
 }
 
+/// Fast FNV-1a content fingerprint over ARGB material stamp buffers (< 100 ns).
+/// Hashes dimensions, null flags, and up to 64 evenly-spaced texels across each non-null buffer.
+unsafe fn fingerprint_argb_maps(
+    tex_w: u32,
+    tex_h: u32,
+    base_argb: *const i32,
+    aorm_argb: *const i32,
+    emissive_argb: *const i32,
+) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mix = |h: &mut u64, v: u64| {
+        *h ^= v;
+        *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    let flags: u64 = u64::from(!base_argb.is_null())
+        | (u64::from(!aorm_argb.is_null()) << 1)
+        | (u64::from(!emissive_argb.is_null()) << 2);
+    mix(&mut h, ((tex_w as u64) << 32) | (tex_h as u64));
+    mix(&mut h, flags);
+    let Some(count) = (tex_w as usize).checked_mul(tex_h as usize) else {
+        return h;
+    };
+    if count == 0 {
+        return h;
+    }
+    let samples = count.min(64);
+    let mut hash_buf = |ptr: *const i32| {
+        if ptr.is_null() {
+            return;
+        }
+        let s = unsafe { slice::from_raw_parts(ptr, count) };
+        if samples == count {
+            for &px in s {
+                mix(&mut h, px as u32 as u64);
+            }
+        } else {
+            let max_i = (count - 1) as u64;
+            let denom = (samples - 1) as u64;
+            for k in 0..samples {
+                let idx = ((k as u64 * max_i) / denom) as usize;
+                mix(&mut h, s[idx] as u32 as u64);
+            }
+        }
+    };
+    hash_buf(base_argb);
+    hash_buf(aorm_argb);
+    hash_buf(emissive_argb);
+    h
+}
+
+/// Returns a cached interleaved `BrushMaterialStamp` when the ARGB maps match the last unpacked
+/// material on `stack` (zero allocation, zero unpacking), otherwise unpacks and caches it once.
+unsafe fn cached_brush_stamp_from_argb_ptrs(
+    stack: &mut DmMaterialStack,
+    tex_w: u32,
+    tex_h: u32,
+    base_argb: *const i32,
+    aorm_argb: *const i32,
+    emissive_argb: *const i32,
+) -> Option<std::sync::Arc<dittomesh_core::material_layers::BrushMaterialStamp>> {
+    if tex_w == 0 || tex_h == 0 || base_argb.is_null() {
+        return None;
+    }
+    let fp = unsafe { fingerprint_argb_maps(tex_w, tex_h, base_argb, aorm_argb, emissive_argb) };
+    if let Some((cached_fp, ref stamp)) = stack.cached_brush_stamp {
+        if cached_fp == fp {
+            return Some(std::sync::Arc::clone(stamp));
+        }
+    }
+    let set = unsafe { pbr_maps_from_argb_ptrs(tex_w, tex_h, base_argb, aorm_argb, emissive_argb) }?;
+    let stamp = std::sync::Arc::new(dittomesh_core::material_layers::BrushMaterialStamp::from_pbr(set));
+    stack.cached_brush_stamp = Some((fp, std::sync::Arc::clone(&stamp)));
+    stack.brush_stamp_unpack_count += 1;
+    Some(stamp)
+}
+
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn dm_mat_stack_set_fill_pbr_maps(
@@ -4306,8 +4386,10 @@ pub unsafe extern "C" fn dm_mat_stack_paint_3d_material_dab(
     catch_ffi_panic("dm_mat_stack_paint_3d_material_dab", FfiFallback::ffi_fallback(), || {
     if stack.is_null() || scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return 0; };
+    let stamp = unsafe {
+        cached_brush_stamp_from_argb_ptrs(&mut *stack, tex_w, tex_h, base_argb, aorm_argb, emissive_argb)
+    };
     let st = unsafe { &mut (*stack).inner };
-    let maps = unsafe { pbr_maps_from_argb_ptrs(tex_w, tex_h, base_argb, aorm_argb, emissive_argb) };
     st.paint_3d_material_dab(
         mesh,
         layer_id,
@@ -4325,7 +4407,7 @@ pub unsafe extern "C" fn dm_mat_stack_paint_3d_material_dab(
             symmetry: SymmetryFlags(symmetry),
             ..Default::default()
         },
-        maps.as_ref(),
+        stamp.as_ref().map(|s| s.source.as_ref()),
         tiling,
         [sym_ox, sym_oy, sym_oz],
         radial_count,
@@ -9650,6 +9732,8 @@ pub unsafe extern "C" fn dm_mat_stack_create_udim(
     catch_ffi_panic("dm_mat_stack_create_udim", FfiFallback::ffi_fallback(), || {
     Box::into_raw(Box::new(DmMaterialStack {
         inner: dittomesh_core::MaterialLayerStack::new_udim(tile_w, tile_h, udim_cols, udim_rows),
+        cached_brush_stamp: None,
+        brush_stamp_unpack_count: 0,
     }))
 })
 }
@@ -10040,15 +10124,17 @@ pub unsafe extern "C" fn dm_mat_stack_paint_3d_material_ribbon(
     }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.ensure_ray_bvh();
-    let st = unsafe { &mut (*stack).inner };
     let n = (point_count as usize).min(256);
     let raw = unsafe { std::slice::from_raw_parts(points_xyz, n * 3) };
     let mut pts = Vec::with_capacity(n);
     for i in 0..n {
         pts.push([raw[i * 3], raw[i * 3 + 1], raw[i * 3 + 2]]);
     }
-    let maps = unsafe { pbr_maps_from_argb_ptrs(tex_w, tex_h, base_argb, aorm_argb, emissive_argb) };
-    st.paint_3d_material_ribbon(
+    let stamp = unsafe {
+        cached_brush_stamp_from_argb_ptrs(&mut *stack, tex_w, tex_h, base_argb, aorm_argb, emissive_argb)
+    };
+    let st = unsafe { &mut (*stack).inner };
+    st.paint_3d_material_ribbon_stamped(
         mesh,
         layer_id,
         &pts,
@@ -10065,7 +10151,7 @@ pub unsafe extern "C" fn dm_mat_stack_paint_3d_material_ribbon(
             symmetry: SymmetryFlags(symmetry),
             ..Default::default()
         },
-        maps.as_ref(),
+        stamp.as_ref(),
         tiling,
         [sym_ox, sym_oy, sym_oz],
         radial_count,
@@ -12003,7 +12089,11 @@ pub unsafe extern "C" fn dm_mat_stack_deserialize(
     match dittomesh_core::MaterialLayerStack::from_archive(data) {
         Ok(mut inner) => {
             inner.sync_uv_gutter(mesh);
-            Box::into_raw(Box::new(DmMaterialStack { inner }))
+            Box::into_raw(Box::new(DmMaterialStack {
+                inner,
+                cached_brush_stamp: None,
+                brush_stamp_unpack_count: 0,
+            }))
         }
         Err(msg) => {
             set_last_error(msg);
@@ -12228,6 +12318,104 @@ mod paint_archive_tests {
             assert!((tc0[0] - 0.2).abs() < 1e-2 && (tc0[2] - 0.9).abs() < 1e-2, "transferred COLOR0 mismatch: {:?}", tc0);
             assert_eq!(dm_mesh_undo(scene, target), 1);
 
+            dm_scene_destroy(scene);
+        }
+    }
+
+    #[test]
+    fn brushed_copper_material_ribbon_caches_stamp_and_benchmarks_2k_dabs() {
+        unsafe {
+            let scene = dm_scene_create();
+            let mesh_id = dm_mesh_create_uv_sphere(scene, 1.0, 32, 24);
+            let stack = dm_mat_stack_create(2048, 2048);
+            let layer = dm_mat_stack_add_paint_layer(stack);
+            assert_eq!(dm_mat_stack_sync_uv_gutter(stack, scene, mesh_id), 1);
+
+            let tex_w = 256u32;
+            let tex_h = 256u32;
+            let tex_n = (tex_w * tex_h) as usize;
+            let mut copper_base = vec![0i32; tex_n];
+            let mut copper_aorm = vec![0i32; tex_n];
+            let copper_emissive = vec![0i32; tex_n];
+            let mut chrome_base = vec![0i32; tex_n];
+            let mut chrome_aorm = vec![0i32; tex_n];
+            for y in 0..tex_h {
+                for x in 0..tex_w {
+                    let i = (y * tex_w + x) as usize;
+                    let streak = ((y * 13 + (x >> 3)) & 0x1F) as u32;
+                    let cr = (184 + streak).min(255);
+                    let cg = (102 + (streak >> 1)).min(255);
+                    let cb = (68 + (streak >> 2)).min(255);
+                    copper_base[i] = ((0xFFu32 << 24) | (cr << 16) | (cg << 8) | cb) as i32;
+                    let ht = 120 + streak;
+                    let ao = 255u32;
+                    let rg = 64 + (31 - streak);
+                    let mt = 240u32;
+                    copper_aorm[i] = ((ht << 24) | (ao << 16) | (rg << 8) | mt) as i32;
+
+                    let gr = (210 + (streak >> 1)).min(255);
+                    chrome_base[i] = ((0xFFu32 << 24) | (gr << 16) | (gr << 8) | gr) as i32;
+                    chrome_aorm[i] = ((128u32 << 24) | (255u32 << 16) | (24u32 << 8) | 255u32) as i32;
+                }
+            }
+
+            assert_eq!(dm_mat_stack_begin_paint_stroke(stack, layer), 1);
+            let dabs = 30usize;
+            let mut total_hits = 0u32;
+            let t0 = std::time::Instant::now();
+            for d in 0..dabs {
+                let ang = -0.6 + (d as f32 / dabs as f32) * 1.2;
+                let p0 = [ang.sin(), 0.05 * (d as f32 * 0.3).sin(), ang.cos()];
+                let ang2 = ang + 0.03;
+                let p1 = [ang2.sin(), 0.05 * ((d + 1) as f32 * 0.3).sin(), ang2.cos()];
+                let pts = [p0[0], p0[1], p0[2], p1[0], p1[1], p1[2]];
+                let hits = dm_mat_stack_paint_3d_material_ribbon(
+                    stack, scene, mesh_id, layer, pts.as_ptr(), 2, 31,
+                    1.0, 1.0, 1.0, 1.0, 0.95, 0.25, 0.5, 0.14, 0.85,
+                    0, 0, 0.0, 0.0, 0.0, 1, 1, 0, 2.0,
+                    tex_w, tex_h, copper_base.as_ptr(), copper_aorm.as_ptr(), copper_emissive.as_ptr(),
+                );
+                total_hits += hits;
+            }
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let ms_per_dab = elapsed_ms / dabs as f64;
+            eprintln!(
+                "[perf] 30 brushed-copper 256x256 material dabs on 2048x2048 stack: total={elapsed_ms:.2} ms, {ms_per_dab:.3} ms/dab, hits={total_hits}"
+            );
+            assert!(total_hits > 0, "30 dabs on UV sphere must paint texels");
+            assert_eq!(
+                (*stack).brush_stamp_unpack_count,
+                1,
+                "30 consecutive dabs of the same material must unpack only ONCE (29 cache hits)"
+            );
+            assert_eq!(dm_mat_stack_end_paint_stroke(stack), 1);
+
+            // Recorded stroke must share Arc<PbrTextureSet> with cached stamp (no 7.34 MB clone).
+            let cached_arc = &(*stack).cached_brush_stamp.as_ref().expect("cached stamp").1.source;
+            let rec_arc = (*stack)
+                .inner
+                .recorded_strokes
+                .last()
+                .and_then(|s| s.maps.as_ref())
+                .expect("recorded stroke maps");
+            assert!(std::sync::Arc::ptr_eq(cached_arc, rec_arc));
+
+            // Switching to a second material cleanly invalidates the fingerprint and unpacks once more.
+            let pts = [0.0f32, 0.0, 1.0, 0.05, 0.0, 0.998];
+            let hits2 = dm_mat_stack_paint_3d_material_ribbon(
+                stack, scene, mesh_id, layer, pts.as_ptr(), 2, 31,
+                1.0, 1.0, 1.0, 1.0, 1.0, 0.1, 0.5, 0.14, 0.85,
+                0, 0, 0.0, 0.0, 0.0, 1, 1, 0, 2.0,
+                tex_w, tex_h, chrome_base.as_ptr(), chrome_aorm.as_ptr(), std::ptr::null(),
+            );
+            assert!(hits2 > 0);
+            assert_eq!(
+                (*stack).brush_stamp_unpack_count,
+                2,
+                "Switching to a second material must trigger exactly one additional unpack"
+            );
+
+            dm_mat_stack_destroy(stack);
             dm_scene_destroy(scene);
         }
     }

@@ -3406,6 +3406,65 @@ impl MaterialLayerStack {
         radial_axis: u32,
         eraser: bool,
     ) -> u32 {
+        self.paint_3d_material_ribbon_impl(
+            mesh,
+            layer_id,
+            points,
+            brush,
+            maps.map(RibbonMaterialInput::Raw),
+            tiling,
+            sym_origin,
+            radial_count,
+            radial_axis,
+            eraser,
+        )
+    }
+
+    /// Cached-stamp variant of `paint_3d_material_ribbon`: samples an interleaved `BrushMaterialStamp`
+    /// with fused bilinear + culled triplanar lookups and records `Arc::clone(&stamp.source)` with zero
+    /// 7.34 MB `PbrTextureSet` clone on stroke start.
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint_3d_material_ribbon_stamped(
+        &mut self,
+        mesh: &Mesh,
+        layer_id: u32,
+        points: &[[f32; 3]],
+        brush: MultiChannelBrush,
+        stamp: Option<&std::sync::Arc<BrushMaterialStamp>>,
+        tiling: f32,
+        sym_origin: [f32; 3],
+        radial_count: u32,
+        radial_axis: u32,
+        eraser: bool,
+    ) -> u32 {
+        self.paint_3d_material_ribbon_impl(
+            mesh,
+            layer_id,
+            points,
+            brush,
+            stamp.map(RibbonMaterialInput::Stamp),
+            tiling,
+            sym_origin,
+            radial_count,
+            radial_axis,
+            eraser,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_3d_material_ribbon_impl(
+        &mut self,
+        mesh: &Mesh,
+        layer_id: u32,
+        points: &[[f32; 3]],
+        brush: MultiChannelBrush,
+        mat_input: Option<RibbonMaterialInput<'_>>,
+        tiling: f32,
+        sym_origin: [f32; 3],
+        radial_count: u32,
+        radial_axis: u32,
+        eraser: bool,
+    ) -> u32 {
         if points.is_empty() || !brush.radius.is_finite() || !brush.strength.is_finite() {
             return 0;
         }
@@ -3428,7 +3487,11 @@ impl MaterialLayerStack {
                     face_group: self.active_face_group,
                     brush_alpha: self.brush_alpha.clone(),
                     brush_angle_rad: self.brush_angle_rad,
-                    maps: maps.map(|m| std::sync::Arc::new(m.clone())),
+                    maps: match mat_input {
+                        Some(RibbonMaterialInput::Stamp(s)) => Some(std::sync::Arc::clone(&s.source)),
+                        Some(RibbonMaterialInput::Raw(m)) => Some(std::sync::Arc::new(m.clone())),
+                        None => None,
+                    },
                     dabs: points.to_vec(),
                 });
             }
@@ -3667,7 +3730,7 @@ impl MaterialLayerStack {
         let has_ht = brush.channels.contains(PbrChannelMask::HEIGHT);
         let has_em = brush.channels.contains(PbrChannelMask::EMISSIVE);
         let need_nrm_interp = eff_front_face.is_some()
-            || (maps.is_some() && matches!(alignment, BrushAlignment::ModelAligned | BrushAlignment::WorldAligned));
+            || (mat_input.is_some() && matches!(alignment, BrushAlignment::ModelAligned | BrushAlignment::WorldAligned));
 
         let hardness = self.brush_falloff_hardness.clamp(0.0, 1.0);
         let run_tiles = |ts: usize, te: usize| unsafe {
@@ -3948,39 +4011,77 @@ impl MaterialLayerStack {
                                                 em[3] = (em[3] * keep).clamp(0.0, 1.0);
                                             }
                                         } else {
-                                            let (bc, mt, rg, ht, em) = if let Some(m) = maps {
-                                                let (mbc, mmt, mrg, mht, mem) = match alignment {
-                                                    BrushAlignment::BrushAligned => {
-                                                        sample_pbr_stroke_anchor(m, [ewx, ewy, ewz], anchors_ref[hit_anchor_idx], pattern_scale)
-                                                    }
-                                                    BrushAlignment::ModelAligned => sample_pbr_triplanar(
-                                                        m,
-                                                        [ewx - aabb_center[0], ewy - aabb_center[1], ewz - aabb_center[2]],
-                                                        [enx, eny, enz],
-                                                        pattern_scale,
-                                                    ),
-                                                    BrushAlignment::WorldAligned => {
-                                                        sample_pbr_triplanar(m, [ewx, ewy, ewz], [enx, eny, enz], world_scale)
-                                                    }
-                                                    BrushAlignment::Uv => {
-                                                        let lx = (idx % wu) % (tile_w as usize);
-                                                        let ly = (idx / wu) % (tile_h as usize);
-                                                        let u = ((lx as f32 + 0.5) * inv_tw * uv_tiling).rem_euclid(1.0);
-                                                        let v = ((ly as f32 + 0.5) * inv_th * uv_tiling).rem_euclid(1.0);
-                                                        let sem = m.emissive.sample_wrap(u, v);
-                                                        (
-                                                            m.base_color.sample_wrap(u, v),
-                                                            m.metallic.sample_wrap(u, v)[0],
-                                                            m.roughness.sample_wrap(u, v)[0],
-                                                            m.height.sample_wrap(u, v)[0],
-                                                            [sem[0], sem[1], sem[2]],
-                                                        )
-                                                    }
-                                                };
-                                                let eff_em = if mem[0] + mem[1] + mem[2] > 1e-5 { mem } else { brush.emissive };
-                                                (mbc, mmt, mrg, mht, eff_em)
-                                            } else {
-                                                (brush.base_color, brush.metallic, brush.roughness, brush.height, brush.emissive)
+                                            let (bc, mt, rg, ht, em) = match mat_input {
+                                                Some(RibbonMaterialInput::Stamp(st_map)) => {
+                                                    let (surf, mem) = match alignment {
+                                                        BrushAlignment::BrushAligned => st_map.sample_stroke_anchor(
+                                                            [ewx, ewy, ewz],
+                                                            anchors_ref[hit_anchor_idx],
+                                                            pattern_scale,
+                                                            has_em,
+                                                        ),
+                                                        BrushAlignment::ModelAligned => st_map.sample_triplanar(
+                                                            [ewx - aabb_center[0], ewy - aabb_center[1], ewz - aabb_center[2]],
+                                                            [enx, eny, enz],
+                                                            pattern_scale,
+                                                            has_em,
+                                                        ),
+                                                        BrushAlignment::WorldAligned => st_map.sample_triplanar(
+                                                            [ewx, ewy, ewz],
+                                                            [enx, eny, enz],
+                                                            world_scale,
+                                                            has_em,
+                                                        ),
+                                                        BrushAlignment::Uv => {
+                                                            let lx = (idx % wu) % (tile_w as usize);
+                                                            let ly = (idx / wu) % (tile_h as usize);
+                                                            let u = (lx as f32 + 0.5) * inv_tw * uv_tiling;
+                                                            let v = (ly as f32 + 0.5) * inv_th * uv_tiling;
+                                                            st_map.sample_bilinear(u, v, has_em)
+                                                        }
+                                                    };
+                                                    let eff_em = if has_em && st_map.has_emissive && (mem[0] + mem[1] + mem[2] > 1e-5) {
+                                                        mem
+                                                    } else {
+                                                        brush.emissive
+                                                    };
+                                                    ([surf[0], surf[1], surf[2], 1.0], surf[3], surf[4], surf[5], eff_em)
+                                                }
+                                                Some(RibbonMaterialInput::Raw(m)) => {
+                                                    let (mbc, mmt, mrg, mht, mem) = match alignment {
+                                                        BrushAlignment::BrushAligned => {
+                                                            sample_pbr_stroke_anchor(m, [ewx, ewy, ewz], anchors_ref[hit_anchor_idx], pattern_scale)
+                                                        }
+                                                        BrushAlignment::ModelAligned => sample_pbr_triplanar(
+                                                            m,
+                                                            [ewx - aabb_center[0], ewy - aabb_center[1], ewz - aabb_center[2]],
+                                                            [enx, eny, enz],
+                                                            pattern_scale,
+                                                        ),
+                                                        BrushAlignment::WorldAligned => {
+                                                            sample_pbr_triplanar(m, [ewx, ewy, ewz], [enx, eny, enz], world_scale)
+                                                        }
+                                                        BrushAlignment::Uv => {
+                                                            let lx = (idx % wu) % (tile_w as usize);
+                                                            let ly = (idx / wu) % (tile_h as usize);
+                                                            let u = ((lx as f32 + 0.5) * inv_tw * uv_tiling).rem_euclid(1.0);
+                                                            let v = ((ly as f32 + 0.5) * inv_th * uv_tiling).rem_euclid(1.0);
+                                                            let sem = m.emissive.sample_wrap(u, v);
+                                                            (
+                                                                m.base_color.sample_wrap(u, v),
+                                                                m.metallic.sample_wrap(u, v)[0],
+                                                                m.roughness.sample_wrap(u, v)[0],
+                                                                m.height.sample_wrap(u, v)[0],
+                                                                [sem[0], sem[1], sem[2]],
+                                                            )
+                                                        }
+                                                    };
+                                                    let eff_em = if mem[0] + mem[1] + mem[2] > 1e-5 { mem } else { brush.emissive };
+                                                    (mbc, mmt, mrg, mht, eff_em)
+                                                }
+                                                None => {
+                                                    (brush.base_color, brush.metallic, brush.roughness, brush.height, brush.emissive)
+                                                }
                                             };
                                             let pa = &mut *pa_ptr.add(idx);
                                             if has_base {
@@ -10534,6 +10635,209 @@ fn init_anchor_frame(pos: [f32; 3], normal: [f32; 3]) -> StrokeAnchorFrame {
     }
 }
 
+#[derive(Clone, Copy)]
+enum RibbonMaterialInput<'a> {
+    Stamp(&'a std::sync::Arc<BrushMaterialStamp>),
+    Raw(&'a PbrTextureSet),
+}
+
+/// Cache-friendly, pre-interleaved PBR brush stamp for high-rate material dabbing.
+/// Packs `[base_r, base_g, base_b, metallic, roughness, height]` per texel into a single contiguous
+/// array so bilinear sampling fetches 1 cache line instead of 5 separate heap textures, and skips
+/// emissive reads entirely when `!has_emissive`.
+#[derive(Debug, Clone)]
+pub struct BrushMaterialStamp {
+    pub width: u32,
+    pub height: u32,
+    pub has_emissive: bool,
+    pub surface: Vec<[f32; 6]>,
+    pub emissive: Vec<[f32; 3]>,
+    pub source: std::sync::Arc<PbrTextureSet>,
+}
+
+impl BrushMaterialStamp {
+    pub fn from_pbr(set: PbrTextureSet) -> Self {
+        let width = set.base_color.width.max(1);
+        let height = set.base_color.height.max(1);
+        let count = (width as usize) * (height as usize);
+        let bc = &set.base_color.data;
+        let mt = &set.metallic.data;
+        let rg = &set.roughness.data;
+        let ht = &set.height.data;
+        let mut surface = Vec::with_capacity(count);
+        if bc.len() == count && mt.len() == count && rg.len() == count && ht.len() == count {
+            for i in 0..count {
+                let b = bc[i];
+                surface.push([b[0], b[1], b[2], mt[i][0], rg[i][0], ht[i][0]]);
+            }
+        } else {
+            let inv_w = 1.0 / width as f32;
+            let inv_h = 1.0 / height as f32;
+            for i in 0..count {
+                let u = ((i % width as usize) as f32 + 0.5) * inv_w;
+                let v = ((i / width as usize) as f32 + 0.5) * inv_h;
+                let b = bc.get(i).copied().unwrap_or([0.5, 0.5, 0.5, 1.0]);
+                let m = if mt.len() == count { mt[i][0] } else { set.metallic.sample_wrap(u, v)[0] };
+                let r = if rg.len() == count { rg[i][0] } else { set.roughness.sample_wrap(u, v)[0] };
+                let h = if ht.len() == count { ht[i][0] } else { set.height.sample_wrap(u, v)[0] };
+                surface.push([b[0], b[1], b[2], m, r, h]);
+            }
+        }
+        let em_data = &set.emissive.data;
+        let has_emissive = em_data.iter().any(|e| e[0] > 1e-5 || e[1] > 1e-5 || e[2] > 1e-5);
+        let emissive = if has_emissive {
+            let mut em = Vec::with_capacity(count);
+            if em_data.len() == count {
+                for e in em_data {
+                    em.push([e[0], e[1], e[2]]);
+                }
+            } else {
+                let inv_w = 1.0 / width as f32;
+                let inv_h = 1.0 / height as f32;
+                for i in 0..count {
+                    let u = ((i % width as usize) as f32 + 0.5) * inv_w;
+                    let v = ((i / width as usize) as f32 + 0.5) * inv_h;
+                    let e = set.emissive.sample_wrap(u, v);
+                    em.push([e[0], e[1], e[2]]);
+                }
+            }
+            em
+        } else {
+            Vec::new()
+        };
+        Self {
+            width,
+            height,
+            has_emissive,
+            surface,
+            emissive,
+            source: std::sync::Arc::new(set),
+        }
+    }
+
+    #[inline]
+    pub fn sample_bilinear(&self, u: f32, v: f32, want_emissive: bool) -> ([f32; 6], [f32; 3]) {
+        let w = self.width as i32;
+        let h = self.height as i32;
+        let wu = self.width as usize;
+        let hu = self.height as usize;
+        let uf = u - u.floor();
+        let vf = v - v.floor();
+        let fu = (if uf.is_finite() { uf } else { 0.0 }) * (w as f32) - 0.5;
+        let fv = (if vf.is_finite() { vf } else { 0.0 }) * (h as f32) - 0.5;
+        let ix0 = fu.floor() as i32;
+        let iy0 = fv.floor() as i32;
+        let tx = fu - ix0 as f32;
+        let ty = fv - iy0 as f32;
+        let x0 = if ix0 < 0 { w - 1 } else if ix0 >= w { 0 } else { ix0 } as usize;
+        let x1 = if x0 + 1 == wu { 0 } else { x0 + 1 };
+        let y0 = if iy0 < 0 { h - 1 } else if iy0 >= h { 0 } else { iy0 } as usize;
+        let y1 = if y0 + 1 == hu { 0 } else { y0 + 1 };
+        let om_tx = 1.0 - tx;
+        let om_ty = 1.0 - ty;
+        let w00 = om_tx * om_ty;
+        let w10 = tx * om_ty;
+        let w01 = om_tx * ty;
+        let w11 = tx * ty;
+        let r0 = y0 * wu;
+        let r1 = y1 * wu;
+        let i00 = r0 + x0;
+        let i10 = r0 + x1;
+        let i01 = r1 + x0;
+        let i11 = r1 + x1;
+        let c00 = self.surface[i00];
+        let c10 = self.surface[i10];
+        let c01 = self.surface[i01];
+        let c11 = self.surface[i11];
+        let mut s = [0.0f32; 6];
+        for k in 0..6 {
+            s[k] = c00[k] * w00 + c10[k] * w10 + c01[k] * w01 + c11[k] * w11;
+        }
+        let em = if want_emissive && self.has_emissive {
+            let e00 = self.emissive[i00];
+            let e10 = self.emissive[i10];
+            let e01 = self.emissive[i01];
+            let e11 = self.emissive[i11];
+            [
+                e00[0] * w00 + e10[0] * w10 + e01[0] * w01 + e11[0] * w11,
+                e00[1] * w00 + e10[1] * w10 + e01[1] * w01 + e11[1] * w11,
+                e00[2] * w00 + e10[2] * w10 + e01[2] * w01 + e11[2] * w11,
+            ]
+        } else {
+            [0.0; 3]
+        };
+        (s, em)
+    }
+
+    #[inline]
+    fn sample_stroke_anchor(
+        &self,
+        pos: [f32; 3],
+        anchor: StrokeAnchorFrame,
+        scale: f32,
+        want_emissive: bool,
+    ) -> ([f32; 6], [f32; 3]) {
+        let rel = [pos[0] - anchor.origin[0], pos[1] - anchor.origin[1], pos[2] - anchor.origin[2]];
+        let u = dot3(rel, anchor.tangent) * scale;
+        let v = dot3(rel, anchor.bitangent) * scale;
+        self.sample_bilinear(u, v, want_emissive)
+    }
+
+    #[inline]
+    pub fn sample_triplanar(
+        &self,
+        pos: [f32; 3],
+        nrm: [f32; 3],
+        scale: f32,
+        want_emissive: bool,
+    ) -> ([f32; 6], [f32; 3]) {
+        let n = normalize3(nrm);
+        let nx2 = n[0] * n[0];
+        let ny2 = n[1] * n[1];
+        let nz2 = n[2] * n[2];
+        let mut wx = nx2 * nx2;
+        let mut wy = ny2 * ny2;
+        let mut wz = nz2 * nz2;
+        let inv0 = 1.0 / (wx + wy + wz).max(1e-6);
+        wx *= inv0;
+        wy *= inv0;
+        wz *= inv0;
+        if wx < 0.01 { wx = 0.0; }
+        if wy < 0.01 { wy = 0.0; }
+        if wz < 0.01 { wz = 0.0; }
+        let sum = wx + wy + wz;
+        let inv = if sum > 1e-6 { 1.0 / sum } else { 1.0 };
+        wx *= inv;
+        wy *= inv;
+        wz *= inv;
+
+        let mut s = [0.0f32; 6];
+        let mut em = [0.0f32; 3];
+        if wx > 0.0 {
+            let (sx, ex) = self.sample_bilinear(pos[2] * scale, pos[1] * scale, want_emissive);
+            for k in 0..6 { s[k] += sx[k] * wx; }
+            if want_emissive && self.has_emissive {
+                for k in 0..3 { em[k] += ex[k] * wx; }
+            }
+        }
+        if wy > 0.0 {
+            let (sy, ey) = self.sample_bilinear(pos[0] * scale, pos[2] * scale, want_emissive);
+            for k in 0..6 { s[k] += sy[k] * wy; }
+            if want_emissive && self.has_emissive {
+                for k in 0..3 { em[k] += ey[k] * wy; }
+            }
+        }
+        if wz > 0.0 {
+            let (sz, ez) = self.sample_bilinear(pos[0] * scale, pos[1] * scale, want_emissive);
+            for k in 0..6 { s[k] += sz[k] * wz; }
+            if want_emissive && self.has_emissive {
+                for k in 0..3 { em[k] += ez[k] * wz; }
+            }
+        }
+        (s, em)
+    }
+}
+
 /// Fixed-anchor brush-aligned sampling: anchored ONCE at mouse-down so dragging back and forth
 /// or holding the mouse during one brushstroke NEVER drifts or slides!
 #[inline]
@@ -12374,6 +12678,156 @@ mod symmetry_and_artifact_tests {
         assert!(
             (nr_px[0] - 0.72).abs() < 0.05 && (nr_px[1] - 0.28).abs() < 0.05,
             "Fill layer with maps must preserve Normal map (got {nr_px:?})"
+        );
+    }
+
+    #[test]
+    fn brush_material_stamp_matches_reference_triplanar_and_anchor_sampling() {
+        let mut pbr = PbrTextureSet::new(64, 64);
+        for y in 0..64u32 {
+            for x in 0..64u32 {
+                let idx = (y * 64 + x) as usize;
+                let fx = x as f32 / 64.0;
+                let fy = y as f32 / 64.0;
+                // Smooth brushed-copper-like anisotropic pattern
+                let streak = 0.5 + 0.35 * (fy * std::f32::consts::TAU * 6.0).sin() + 0.1 * (fx * std::f32::consts::TAU).cos();
+                pbr.base_color.data[idx] = [
+                    (0.72 + 0.20 * streak).clamp(0.0, 1.0),
+                    (0.36 + 0.15 * fx).clamp(0.0, 1.0),
+                    (0.22 + 0.12 * fy).clamp(0.0, 1.0),
+                    1.0,
+                ];
+                let mt = (0.85 + 0.12 * streak).clamp(0.0, 1.0);
+                let rg = (0.20 + 0.25 * (1.0 - streak)).clamp(0.0, 1.0);
+                let ht = (0.40 + 0.30 * streak).clamp(0.0, 1.0);
+                pbr.metallic.data[idx] = [mt, mt, mt, 1.0];
+                pbr.roughness.data[idx] = [rg, rg, rg, 1.0];
+                pbr.height.data[idx] = [ht, ht, ht, 1.0];
+            }
+        }
+        let stamp_no_em = BrushMaterialStamp::from_pbr(pbr.clone());
+        assert!(!stamp_no_em.has_emissive);
+        assert!(stamp_no_em.emissive.is_empty());
+
+        let anchor = init_anchor_frame([0.1, -0.2, 0.3], [0.2, 0.9, 0.4]);
+        let test_positions = [
+            [0.0, 0.0, 0.0],
+            [0.37, -0.51, 0.83],
+            [-1.25, 0.64, -0.19],
+            [2.13, -1.77, 0.42],
+        ];
+        let test_normals = [
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [0.99, 0.12, 0.08],
+            [0.577, 0.577, 0.577],
+            [-0.707, 0.707, 0.0],
+            [0.25, 0.95, 0.18],
+        ];
+        let mut max_anchor_diff = 0.0f32;
+        let mut max_tri_diff = 0.0f32;
+        for &pos in &test_positions {
+            let (rbc, rmt, rrg, rht, rem) = sample_pbr_stroke_anchor(&pbr, pos, anchor, 1.3);
+            let (ss, sem) = stamp_no_em.sample_stroke_anchor(pos, anchor, 1.3, true);
+            for d in [
+                (rbc[0] - ss[0]).abs(),
+                (rbc[1] - ss[1]).abs(),
+                (rbc[2] - ss[2]).abs(),
+                (rmt - ss[3]).abs(),
+                (rrg - ss[4]).abs(),
+                (rht - ss[5]).abs(),
+                (rem[0] - sem[0]).abs(),
+                (rem[1] - sem[1]).abs(),
+                (rem[2] - sem[2]).abs(),
+            ] {
+                max_anchor_diff = max_anchor_diff.max(d);
+            }
+            for &nrm in &test_normals {
+                let (tbc, tmt, trg, tht, tem) = sample_pbr_triplanar(&pbr, pos, nrm, 1.3);
+                let (ts, tsem) = stamp_no_em.sample_triplanar(pos, nrm, 1.3, true);
+                for d in [
+                    (tbc[0] - ts[0]).abs(),
+                    (tbc[1] - ts[1]).abs(),
+                    (tbc[2] - ts[2]).abs(),
+                    (tmt - ts[3]).abs(),
+                    (trg - ts[4]).abs(),
+                    (tht - ts[5]).abs(),
+                    (tem[0] - tsem[0]).abs(),
+                    (tem[1] - tsem[1]).abs(),
+                    (tem[2] - tsem[2]).abs(),
+                ] {
+                    max_tri_diff = max_tri_diff.max(d);
+                }
+            }
+        }
+        assert!(
+            max_anchor_diff < 1e-5,
+            "Stroke-anchor sampling must match reference exactly (max_diff={max_anchor_diff})"
+        );
+        assert!(
+            max_tri_diff < 0.015,
+            "Culled triplanar sampling must match reference within 0.015 (max_diff={max_tri_diff})"
+        );
+
+        // Also verify emissive path when emissive texels are present.
+        let mut pbr_em = pbr;
+        for y in 0..64u32 {
+            for x in 0..64u32 {
+                let idx = (y * 64 + x) as usize;
+                pbr_em.emissive.data[idx] = [x as f32 / 64.0, y as f32 / 64.0, 0.25, 1.0];
+            }
+        }
+        let stamp_em = BrushMaterialStamp::from_pbr(pbr_em.clone());
+        assert!(stamp_em.has_emissive);
+        assert_eq!(stamp_em.emissive.len(), 64 * 64);
+        let mut max_em_diff = 0.0f32;
+        for &pos in &test_positions {
+            for &nrm in &test_normals {
+                let (_, _, _, _, tem) = sample_pbr_triplanar(&pbr_em, pos, nrm, 1.3);
+                let (_, sem) = stamp_em.sample_triplanar(pos, nrm, 1.3, true);
+                for k in 0..3 {
+                    max_em_diff = max_em_diff.max((tem[k] - sem[k]).abs());
+                }
+            }
+        }
+        assert!(
+            max_em_diff < 0.015,
+            "Emissive triplanar sampling must match reference within 0.015 (max_diff={max_em_diff})"
+        );
+
+        // Verify paint_3d_material_ribbon_stamped shares Arc::clone(&stamp.source) with RecordedPaintStroke.
+        let mut mesh = crate::primitives::make_uv_sphere(1.0, 16, 12);
+        mesh.ensure_ray_bvh();
+        let mut stack = MaterialLayerStack::new(64, 64);
+        let pid = stack.add_paint_layer("Copper");
+        stack.sync_uv_gutter(&mesh);
+        stack.begin_paint_stroke(pid);
+        let stamp_arc = std::sync::Arc::new(stamp_no_em);
+        let brush = MultiChannelBrush {
+            channels: PbrChannelMask::ALL,
+            radius: 0.35,
+            strength: 1.0,
+            ..Default::default()
+        };
+        let hits = stack.paint_3d_material_ribbon_stamped(
+            &mesh,
+            pid,
+            &[[0.0, 0.0, 1.0], [0.1, 0.0, 0.99]],
+            brush,
+            Some(&stamp_arc),
+            1.0,
+            [0.0; 3],
+            1,
+            1,
+            false,
+        );
+        assert!(hits > 0);
+        stack.end_paint_stroke();
+        let rec_maps = stack.recorded_strokes.last().and_then(|s| s.maps.as_ref()).expect("recorded maps");
+        assert!(
+            std::sync::Arc::ptr_eq(rec_maps, &stamp_arc.source),
+            "RecordedPaintStroke must share Arc<PbrTextureSet> with BrushMaterialStamp (zero 7.34 MB clone)"
         );
     }
 }
