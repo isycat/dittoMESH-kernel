@@ -1488,6 +1488,30 @@ int32_t dm_mat_stack_pack_custom_channel_argb_flipped(
     int32_t* out_argb,
     uint32_t pixel_cap);
 
+/* Generalized Active Symmetry Ops (Planar multi-plane + Rotational + Origin) */
+DmEditResult dm_edit_symmetrize_ex(
+    DmScene* scene,
+    DmMeshId mesh_id,
+    uint32_t axis_mask,
+    uint32_t radial_axis,
+    uint32_t radial_count,
+    float ox,
+    float oy,
+    float oz,
+    float weld_threshold);
+uint32_t dm_mesh_snap_to_symmetry_ex(
+    DmScene* scene,
+    DmMeshId mesh_id,
+    uint32_t axis_mask,
+    uint32_t radial_axis,
+    uint32_t radial_count,
+    float ox,
+    float oy,
+    float oz,
+    float threshold,
+    float factor,
+    uint32_t pos_to_neg);
+
 #ifdef __cplusplus
 }
 #endif

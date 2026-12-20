@@ -191,7 +191,9 @@ pub fn make_icosphere(radius: f32, subdivisions: u32) -> Mesh {
     } else {
         None
     };
-    Mesh::from_parts("Icosphere", geom, topo)
+    let mut mesh = Mesh::from_parts("Icosphere", geom, topo);
+    set_mesh_smooth(&mut mesh);
+    mesh
 }
 
 /// Builds a quad torus centered at the origin in the XZ plane.
@@ -225,7 +227,9 @@ pub fn make_torus(major_radius: f32, minor_radius: f32, major_segs: u32, minor_s
         }
     }
     let _ = AttributeStore::default();
-    Mesh::from_polygons("Torus", &verts, &offsets, &flat)
+    let mut mesh = Mesh::from_polygons("Torus", &verts, &offsets, &flat);
+    set_mesh_smooth(&mut mesh);
+    mesh
 }
 
 /// Builds a quad plane in the XZ plane with clean UV0.
@@ -334,6 +338,7 @@ pub fn make_uv_sphere(radius: f32, segments: u32, rings: u32) -> Mesh {
         *col = uvs.clone();
     }
     assign_unwrapped_corner_uvs(&mut mesh, &uvs);
+    set_mesh_smooth(&mut mesh);
     mesh
 }
 
@@ -598,6 +603,22 @@ fn assign_unwrapped_corner_uvs(mesh: &mut Mesh, vert_uvs: &[[f32; 2]]) {
 }
 
 #[inline]
+fn set_mesh_smooth(mesh: &mut Mesh) {
+    if let AttrColumn::F32(col) = mesh.attrs.ensure_column(
+        AttrDomain::Mesh,
+        "auto_smooth_cos",
+        AttrType::F32,
+        1,
+    ) {
+        if col.is_empty() {
+            col.push(-1.1);
+        } else {
+            col[0] = -1.1;
+        }
+    }
+}
+
+#[inline]
 fn normalize_scaled(p: [f32; 3], radius: f32) -> [f32; 3] {
     let len = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt().max(1e-12);
     let s = radius / len;
@@ -735,6 +756,7 @@ pub fn make_quad_sphere(radius: f32, subdivisions: u32) -> Mesh {
     {
         *col = tri_corner_uvs;
     }
+    set_mesh_smooth(&mut mesh);
     mesh
 }
 

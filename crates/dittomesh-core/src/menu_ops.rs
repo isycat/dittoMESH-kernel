@@ -455,101 +455,308 @@ pub fn make_planar_faces(mesh: &mut Mesh, factor: f32, iterations: u32) -> u32 {
 }
 
 /// **Mesh → Snap to Symmetry**: finds mirrored pairs within `threshold` across X (`0`), Y (`1`), or Z (`2`)
-/// and snaps them into exact mirror symmetry (`factor` in `[0, 1]`, `center_bias` averages or favors +side -> -side)!
+/// and snaps them into exact mirror symmetry (`factor` in `[0, 1]`, `positive_to_negative` favors +side -> -side or averages)!
 pub fn snap_to_symmetry(mesh: &mut Mesh, axis: u32, threshold: f32, factor: f32, positive_to_negative: bool) -> u32 {
-    let ax = (axis as usize).min(2);
-    let vc = mesh.geom.vertex_count();
-    let th2 = threshold.max(1e-5).powi(2);
-    let cell = threshold.max(1e-4);
-    let inv_c = 1.0 / cell;
-    let f = factor.clamp(0.0, 1.0);
+    snap_to_symmetry_with_symmetry(
+        mesh,
+        1u32 << axis.min(2),
+        1,
+        1,
+        [0.0, 0.0, 0.0],
+        threshold,
+        factor,
+        positive_to_negative,
+    )
+}
 
-    let mut grid: HashMap<(i32, i32, i32), Vec<usize>> = HashMap::with_capacity(vc);
-    for v in 0..vc {
-        let k = (
-            (mesh.geom.px[v] * inv_c).floor() as i32,
-            (mesh.geom.py[v] * inv_c).floor() as i32,
-            (mesh.geom.pz[v] * inv_c).floor() as i32,
-        );
-        grid.entry(k).or_default().push(v);
+#[inline]
+fn to_radial_frame(radial_axis: u32, p: [f32; 3]) -> (f32, f32, f32) {
+    match radial_axis {
+        0 => (p[1], p[2], p[0]),
+        1 => (p[0], -p[2], p[1]),
+        _ => (p[0], p[1], p[2]),
+    }
+}
+
+#[inline]
+fn from_radial_frame(radial_axis: u32, u: f32, v: f32, w: f32) -> [f32; 3] {
+    match radial_axis {
+        0 => [w, u, v],
+        1 => [u, w, -v],
+        _ => [u, v, w],
+    }
+}
+
+#[inline]
+fn rotate_radial(radial_axis: u32, p: [f32; 3], angle_rad: f32) -> [f32; 3] {
+    let (u, v, w) = to_radial_frame(radial_axis, p);
+    let (s, c) = angle_rad.sin_cos();
+    from_radial_frame(radial_axis, c * u - s * v, s * u + c * v, w)
+}
+
+/// Generalized **Snap to Symmetry**: snaps vertex pairs/orbits into exact symmetry for any active
+/// combination of planar mirror planes (`axis_mask`), N-fold rotational symmetry (`radial_axis`,
+/// `radial_count` in `2..=16`), and mesh-local `origin` in a single undo step.
+#[allow(clippy::too_many_arguments)]
+pub fn snap_to_symmetry_with_symmetry(
+    mesh: &mut Mesh,
+    axis_mask: u32,
+    radial_axis: u32,
+    radial_count: u32,
+    origin: [f32; 3],
+    threshold: f32,
+    factor: f32,
+    positive_to_negative: bool,
+) -> u32 {
+    let vc = mesh.geom.vertex_count();
+    let planar_mask = axis_mask & 0b111;
+    let radial_n = if radial_count >= 2 { radial_count.clamp(2, 16) } else { 1 };
+    if vc == 0 || (planar_mask == 0 && radial_n <= 1) {
+        return 0;
     }
 
+    let o = [
+        if origin[0].is_finite() { origin[0] } else { 0.0 },
+        if origin[1].is_finite() { origin[1] } else { 0.0 },
+        if origin[2].is_finite() { origin[2] } else { 0.0 },
+    ];
+    let f = factor.clamp(0.0, 1.0);
+    let th = threshold.max(1e-5);
+    let th2 = th * th;
+    let cell = threshold.max(1e-4);
+    let inv_c = 1.0 / cell;
+
+    mesh.push_undo_snapshot("Snap to Symmetry");
+
     let mut snapped = 0u32;
-    let mut visited = vec![false; vc];
-    for v in 0..vc {
-        if visited[v] { continue; }
-        let p = [mesh.geom.px[v], mesh.geom.py[v], mesh.geom.pz[v]];
-        if p[ax].abs() <= threshold * 0.5 {
-            // Snap centerline vertex cleanly onto symmetry plane `coord[ax] = 0`!
-            let mut np = p;
-            np[ax] *= 1.0 - f;
-            mesh.geom.px[v] = np[0]; mesh.geom.py[v] = np[1]; mesh.geom.pz[v] = np[2];
-            visited[v] = true;
-            snapped += 1;
-            continue;
-        }
-        let mut mp = p;
-        mp[ax] = -mp[ax];
-        let cx = (mp[0] * inv_c).floor() as i32;
-        let cy = (mp[1] * inv_c).floor() as i32;
-        let cz = (mp[2] * inv_c).floor() as i32;
-        let mut best_u = usize::MAX;
-        let mut best_d2 = th2;
-        for dx in -1..=1 {
-            for dy in -1..=1 {
-                for dz in -1..=1 {
-                    if let Some(list) = grid.get(&(cx + dx, cy + dy, cz + dz)) {
-                        for &u in list {
-                            if u == v || visited[u] { continue; }
-                            let d2 = (mesh.geom.px[u] - mp[0]).powi(2)
-                                + (mesh.geom.py[u] - mp[1]).powi(2)
-                                + (mesh.geom.pz[u] - mp[2]).powi(2);
-                            if d2 < best_d2 {
-                                best_d2 = d2;
-                                best_u = u;
+
+    let active_axes: Vec<usize> = (0..3).filter(|&ax| (planar_mask & (1 << ax)) != 0).collect();
+    if !active_axes.is_empty() {
+        let passes = if active_axes.len() > 1 { 2 } else { 1 };
+        for _ in 0..passes {
+            for &ax in &active_axes {
+                let mut grid: HashMap<(i32, i32, i32), Vec<usize>> = HashMap::with_capacity(vc);
+                for v in 0..vc {
+                    let rx = mesh.geom.px[v] - o[0];
+                    let ry = mesh.geom.py[v] - o[1];
+                    let rz = mesh.geom.pz[v] - o[2];
+                    let k = (
+                        (rx * inv_c).floor() as i32,
+                        (ry * inv_c).floor() as i32,
+                        (rz * inv_c).floor() as i32,
+                    );
+                    grid.entry(k).or_default().push(v);
+                }
+
+                let mut visited = vec![false; vc];
+                for v in 0..vc {
+                    if visited[v] {
+                        continue;
+                    }
+                    let p = [mesh.geom.px[v] - o[0], mesh.geom.py[v] - o[1], mesh.geom.pz[v] - o[2]];
+                    if p[ax].abs() <= th * 0.5 {
+                        let mut np = p;
+                        np[ax] *= 1.0 - f;
+                        mesh.geom.px[v] = np[0] + o[0];
+                        mesh.geom.py[v] = np[1] + o[1];
+                        mesh.geom.pz[v] = np[2] + o[2];
+                        visited[v] = true;
+                        snapped += 1;
+                        continue;
+                    }
+                    let mut mp = p;
+                    mp[ax] = -mp[ax];
+                    let cx = (mp[0] * inv_c).floor() as i32;
+                    let cy = (mp[1] * inv_c).floor() as i32;
+                    let cz = (mp[2] * inv_c).floor() as i32;
+                    let mut best_u = usize::MAX;
+                    let mut best_d2 = th2;
+                    for dx in -1..=1 {
+                        for dy in -1..=1 {
+                            for dz in -1..=1 {
+                                if let Some(list) = grid.get(&(cx + dx, cy + dy, cz + dz)) {
+                                    for &u in list {
+                                        if u == v || visited[u] {
+                                            continue;
+                                        }
+                                        let d2 = (mesh.geom.px[u] - o[0] - mp[0]).powi(2)
+                                            + (mesh.geom.py[u] - o[1] - mp[1]).powi(2)
+                                            + (mesh.geom.pz[u] - o[2] - mp[2]).powi(2);
+                                        if d2 < best_d2 {
+                                            best_d2 = d2;
+                                            best_u = u;
+                                        }
+                                    }
+                                }
                             }
+                        }
+                    }
+                    if best_u != usize::MAX {
+                        let pu = [
+                            mesh.geom.px[best_u] - o[0],
+                            mesh.geom.py[best_u] - o[1],
+                            mesh.geom.pz[best_u] - o[2],
+                        ];
+                        if positive_to_negative {
+                            let (src, dst, target_idx) = if p[ax] >= 0.0 {
+                                (p, pu, best_u)
+                            } else {
+                                (pu, p, v)
+                            };
+                            let mut target = src;
+                            target[ax] = -target[ax];
+                            mesh.geom.px[target_idx] = dst[0] + (target[0] - dst[0]) * f + o[0];
+                            mesh.geom.py[target_idx] = dst[1] + (target[1] - dst[1]) * f + o[1];
+                            mesh.geom.pz[target_idx] = dst[2] + (target[2] - dst[2]) * f + o[2];
+                            visited[v] = true;
+                            visited[best_u] = true;
+                            snapped += 1;
+                        } else {
+                            let mut avg = [
+                                0.5 * (p[0] + pu[0]),
+                                0.5 * (p[1] + pu[1]),
+                                0.5 * (p[2] + pu[2]),
+                            ];
+                            avg[ax] = 0.5 * (p[ax].abs() + pu[ax].abs()) * p[ax].signum();
+                            let mut mavg = avg;
+                            mavg[ax] = -mavg[ax];
+                            mesh.geom.px[v] = p[0] + (avg[0] - p[0]) * f + o[0];
+                            mesh.geom.py[v] = p[1] + (avg[1] - p[1]) * f + o[1];
+                            mesh.geom.pz[v] = p[2] + (avg[2] - p[2]) * f + o[2];
+                            mesh.geom.px[best_u] = pu[0] + (mavg[0] - pu[0]) * f + o[0];
+                            mesh.geom.py[best_u] = pu[1] + (mavg[1] - pu[1]) * f + o[1];
+                            mesh.geom.pz[best_u] = pu[2] + (mavg[2] - pu[2]) * f + o[2];
+                            visited[v] = true;
+                            visited[best_u] = true;
+                            snapped += 2;
                         }
                     }
                 }
             }
         }
-        if best_u != usize::MAX {
-            let pu = [mesh.geom.px[best_u], mesh.geom.py[best_u], mesh.geom.pz[best_u]];
-            let (src, dst, is_v_src) = if positive_to_negative {
-                if p[ax] >= 0.0 { (p, pu, true) } else { (pu, p, false) }
-            } else {
-                // Symmetric midpoint blend
-                let mut avg = [0.5 * (p[0] + pu[0]), 0.5 * (p[1] + pu[1]), 0.5 * (p[2] + pu[2])];
-                avg[ax] = 0.5 * (p[ax].abs() + pu[ax].abs()) * p[ax].signum();
-                let mut mavg = avg;
-                mavg[ax] = -mavg[ax];
-                mesh.geom.px[v] += (avg[0] - p[0]) * f;
-                mesh.geom.py[v] += (avg[1] - p[1]) * f;
-                mesh.geom.pz[v] += (avg[2] - p[2]) * f;
-                mesh.geom.px[best_u] += (mavg[0] - pu[0]) * f;
-                mesh.geom.py[best_u] += (mavg[1] - pu[1]) * f;
-                mesh.geom.pz[best_u] += (mavg[2] - pu[2]) * f;
-                visited[v] = true;
-                visited[best_u] = true;
-                snapped += 2;
+    }
+
+    if radial_n >= 2 {
+        let r_ax = radial_axis.min(2);
+        let alpha = std::f32::consts::TAU / radial_n as f32;
+
+        let mut grid: HashMap<(i32, i32, i32), Vec<usize>> = HashMap::with_capacity(vc);
+        for v in 0..vc {
+            let rx = mesh.geom.px[v] - o[0];
+            let ry = mesh.geom.py[v] - o[1];
+            let rz = mesh.geom.pz[v] - o[2];
+            let k = (
+                (rx * inv_c).floor() as i32,
+                (ry * inv_c).floor() as i32,
+                (rz * inv_c).floor() as i32,
+            );
+            grid.entry(k).or_default().push(v);
+        }
+
+        // Prioritize vertices in the canonical sector [0, 2pi/N) as orbit sources.
+        let mut order: Vec<usize> = (0..vc).collect();
+        order.sort_by_key(|&v| {
+            let p = [mesh.geom.px[v] - o[0], mesh.geom.py[v] - o[1], mesh.geom.pz[v] - o[2]];
+            let (u, vc_coord, _) = to_radial_frame(r_ax, p);
+            let ang = vc_coord.atan2(u).rem_euclid(std::f32::consts::TAU);
+            if ang <= alpha + 1e-5 { 0u8 } else { 1u8 }
+        });
+
+        let mut visited = vec![false; vc];
+        let mut orbit: Vec<(u32, usize)> = Vec::with_capacity(radial_n as usize);
+        for v in order {
+            if visited[v] {
                 continue;
+            }
+            let p = [mesh.geom.px[v] - o[0], mesh.geom.py[v] - o[1], mesh.geom.pz[v] - o[2]];
+            let (u, vc_coord, w) = to_radial_frame(r_ax, p);
+            let radial_dist = (u * u + vc_coord * vc_coord).sqrt();
+            if radial_dist <= th * 0.5 {
+                let np = from_radial_frame(r_ax, u * (1.0 - f), vc_coord * (1.0 - f), w);
+                mesh.geom.px[v] = np[0] + o[0];
+                mesh.geom.py[v] = np[1] + o[1];
+                mesh.geom.pz[v] = np[2] + o[2];
+                visited[v] = true;
+                snapped += 1;
+                continue;
+            }
+
+            orbit.clear();
+            orbit.push((0, v));
+            for k in 1..radial_n {
+                let expected = rotate_radial(r_ax, p, k as f32 * alpha);
+                let cx = (expected[0] * inv_c).floor() as i32;
+                let cy = (expected[1] * inv_c).floor() as i32;
+                let cz = (expected[2] * inv_c).floor() as i32;
+                let mut best_u = usize::MAX;
+                let mut best_d2 = th2;
+                for dx in -1..=1 {
+                    for dy in -1..=1 {
+                        for dz in -1..=1 {
+                            if let Some(list) = grid.get(&(cx + dx, cy + dy, cz + dz)) {
+                                for &cand in list {
+                                    if cand == v || visited[cand] || orbit.iter().any(|&(_, idx)| idx == cand) {
+                                        continue;
+                                    }
+                                    let d2 = (mesh.geom.px[cand] - o[0] - expected[0]).powi(2)
+                                        + (mesh.geom.py[cand] - o[1] - expected[1]).powi(2)
+                                        + (mesh.geom.pz[cand] - o[2] - expected[2]).powi(2);
+                                    if d2 < best_d2 {
+                                        best_d2 = d2;
+                                        best_u = cand;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if best_u != usize::MAX {
+                    orbit.push((k, best_u));
+                }
+            }
+
+            for &(_, idx) in &orbit {
+                visited[idx] = true;
+            }
+            if orbit.len() <= 1 {
+                continue;
+            }
+
+            let canon = if positive_to_negative {
+                p
+            } else {
+                let mut sum = [0.0f32; 3];
+                for &(k, idx) in &orbit {
+                    let pi = [mesh.geom.px[idx] - o[0], mesh.geom.py[idx] - o[1], mesh.geom.pz[idx] - o[2]];
+                    let unrot = rotate_radial(r_ax, pi, -(k as f32 * alpha));
+                    sum[0] += unrot[0];
+                    sum[1] += unrot[1];
+                    sum[2] += unrot[2];
+                }
+                let inv = 1.0 / orbit.len() as f32;
+                [sum[0] * inv, sum[1] * inv, sum[2] * inv]
             };
-            let mut target = src;
-            target[ax] = -target[ax];
-            let target_idx = if is_v_src { best_u } else { v };
-            mesh.geom.px[target_idx] += (target[0] - dst[0]) * f;
-            mesh.geom.py[target_idx] += (target[1] - dst[1]) * f;
-            mesh.geom.pz[target_idx] += (target[2] - dst[2]) * f;
-            visited[v] = true;
-            visited[best_u] = true;
-            snapped += 1;
+
+            for &(k, idx) in &orbit {
+                if positive_to_negative && k == 0 {
+                    continue;
+                }
+                let target = rotate_radial(r_ax, canon, k as f32 * alpha);
+                let cur = [mesh.geom.px[idx] - o[0], mesh.geom.py[idx] - o[1], mesh.geom.pz[idx] - o[2]];
+                mesh.geom.px[idx] = cur[0] + (target[0] - cur[0]) * f + o[0];
+                mesh.geom.py[idx] = cur[1] + (target[1] - cur[1]) * f + o[1];
+                mesh.geom.pz[idx] = cur[2] + (target[2] - cur[2]) * f + o[2];
+                snapped += 1;
+            }
         }
     }
+
     if snapped > 0 {
         mesh.geom.recompute_normals_full();
         mesh.geom.recompute_aabb();
+        mesh.pbvh.invalidate();
         mesh.ray_bvh.invalidate();
-        mesh.dirty.mark_vertex_range(0, vc as u32, DirtyFlags::POSITIONS.union(DirtyFlags::NORMALS).union(DirtyFlags::RENDER_PACKED));
+        mesh.dirty.mark_all_dirty(vc as u32);
     }
     snapped
 }
@@ -1541,4 +1748,155 @@ pub fn uv_randomize_islands(
     }
     crate::uv_ext::store_corner_uvs(&mesh.geom, &mut mesh.attrs, &mut mesh.dirty, uvs);
     islands.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::primitives::{make_cube, make_uv_sphere};
+
+    fn dist(a: [f32; 3], b: [f32; 3]) -> f32 {
+        ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+    }
+
+    fn assert_planar_snapped(mesh: &Mesh, axis_mask: u32, origin: [f32; 3], tol: f32, label: &str) {
+        let vc = mesh.geom.vertex_count();
+        for ax in 0..3usize {
+            if (axis_mask & (1 << ax)) == 0 {
+                continue;
+            }
+            for v in 0..vc {
+                let p = [mesh.geom.px[v], mesh.geom.py[v], mesh.geom.pz[v]];
+                let mut mp = p;
+                mp[ax] = 2.0 * origin[ax] - p[ax];
+                let min_d = (0..vc)
+                    .map(|u| dist([mesh.geom.px[u], mesh.geom.py[u], mesh.geom.pz[u]], mp))
+                    .fold(f32::INFINITY, f32::min);
+                assert!(min_d <= tol, "{label}: vertex {v} missing mirror on axis {ax} (min_d={min_d})");
+            }
+        }
+    }
+
+    fn assert_radial_snapped(mesh: &Mesh, radial_axis: u32, radial_count: u32, origin: [f32; 3], tol: f32, label: &str) {
+        let vc = mesh.geom.vertex_count();
+        let alpha = std::f32::consts::TAU / radial_count as f32;
+        for v in 0..vc {
+            let rel = [
+                mesh.geom.px[v] - origin[0],
+                mesh.geom.py[v] - origin[1],
+                mesh.geom.pz[v] - origin[2],
+            ];
+            for k in 1..radial_count {
+                let r_rel = rotate_radial(radial_axis, rel, k as f32 * alpha);
+                let target = [r_rel[0] + origin[0], r_rel[1] + origin[1], r_rel[2] + origin[2]];
+                let min_d = (0..vc)
+                    .map(|u| dist([mesh.geom.px[u], mesh.geom.py[u], mesh.geom.pz[u]], target))
+                    .fold(f32::INFINITY, f32::min);
+                assert!(
+                    min_d <= tol,
+                    "{label}: vertex {v} missing radial counterpart k={k}/{radial_count} (min_d={min_d})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn snap_to_symmetry_single_plane_x_y_z_and_undo() {
+        for ax in 0..3u32 {
+            let mut mesh = make_cube(2.0);
+            for v in 0..mesh.geom.vertex_count() {
+                let c = match ax { 0 => mesh.geom.px[v], 1 => mesh.geom.py[v], _ => mesh.geom.pz[v] };
+                if c < 0.0 {
+                    mesh.geom.px[v] += 0.012;
+                    mesh.geom.py[v] -= 0.008;
+                    mesh.geom.pz[v] += 0.006;
+                }
+            }
+            let before_px = mesh.geom.px.clone();
+            let snapped = mesh.snap_to_symmetry_with_symmetry(1u32 << ax, 1, 1, [0.0; 3], 0.05, 1.0, true);
+            assert!(snapped > 0, "axis {ax}: expected snapped vertices");
+            assert_planar_snapped(&mesh, 1u32 << ax, [0.0; 3], 1e-5, &format!("snap axis {ax}"));
+            assert!(mesh.undo(), "axis {ax}: expected single undo");
+            assert_eq!(mesh.geom.px, before_px, "axis {ax}: undo must restore positions");
+        }
+    }
+
+    #[test]
+    fn snap_to_symmetry_multi_plane_xy_and_xyz_with_nonzero_origin() {
+        let origin = [2.0, -1.0, 0.5];
+        for (mask, pos_to_neg, name) in [
+            (0b011u32, true, "XY pos->neg"),
+            (0b011u32, false, "XY avg"),
+            (0b111u32, true, "XYZ pos->neg"),
+            (0b111u32, false, "XYZ avg"),
+        ] {
+            let mut mesh = make_cube(2.0);
+            for v in 0..mesh.geom.vertex_count() {
+                mesh.geom.px[v] += origin[0] + (v as f32 * 0.003 - 0.01);
+                mesh.geom.py[v] += origin[1] + ((v % 3) as f32 * 0.004 - 0.005);
+                mesh.geom.pz[v] += origin[2] + ((v % 2) as f32 * 0.005 - 0.002);
+            }
+            let snapped = mesh.snap_to_symmetry_with_symmetry(mask, 1, 1, origin, 0.08, 1.0, pos_to_neg);
+            assert!(snapped > 0, "{name}: expected snapped vertices");
+            assert_planar_snapped(&mesh, mask, origin, 1e-4, name);
+        }
+    }
+
+    #[test]
+    fn snap_to_symmetry_rotational_3_fold_and_6_fold_around_y_and_z() {
+        let origin = [-0.5, 1.25, 0.75];
+        for &n_fold in &[3u32, 6u32] {
+            for &pos_to_neg in &[true, false] {
+                // Around Y (axis 1) with non-zero origin
+                let mut mesh_y = make_uv_sphere(1.0, 36, 12);
+                let alpha = std::f32::consts::TAU / n_fold as f32;
+                for v in 0..mesh_y.geom.vertex_count() {
+                    let p = [mesh_y.geom.px[v], mesh_y.geom.py[v], mesh_y.geom.pz[v]];
+                    let (u, vc_c, _) = to_radial_frame(1, p);
+                    let r = (u * u + vc_c * vc_c).sqrt();
+                    let ang = vc_c.atan2(u).rem_euclid(std::f32::consts::TAU);
+                    if r < 1e-4 {
+                        // Slightly nudge pole off-axis so axis-snap is exercised!
+                        mesh_y.geom.px[v] += 0.01;
+                        mesh_y.geom.pz[v] -= 0.008;
+                    } else if ang > alpha + 0.05 {
+                        mesh_y.geom.px[v] += 0.012;
+                        mesh_y.geom.py[v] -= 0.007;
+                        mesh_y.geom.pz[v] += 0.009;
+                    }
+                    mesh_y.geom.px[v] += origin[0];
+                    mesh_y.geom.py[v] += origin[1];
+                    mesh_y.geom.pz[v] += origin[2];
+                }
+                let snapped = mesh_y.snap_to_symmetry_with_symmetry(0, 1, n_fold, origin, 0.06, 1.0, pos_to_neg);
+                assert!(snapped > 0, "{n_fold}x Y (pos_to_neg={pos_to_neg}): expected snapped vertices");
+                assert_radial_snapped(
+                    &mesh_y,
+                    1,
+                    n_fold,
+                    origin,
+                    1e-4,
+                    &format!("snap {n_fold}x Y (pos_to_neg={pos_to_neg})"),
+                );
+            }
+
+            // Around Z (axis 2): perturb both primary and non-primary sectors within Voronoi half-spacing
+            let mut mesh_z = make_uv_sphere(1.0, 36, 12);
+            for v in 0..mesh_z.geom.vertex_count() {
+                let x = mesh_z.geom.px[v];
+                let y = mesh_z.geom.py[v];
+                let z = mesh_z.geom.pz[v];
+                mesh_z.geom.px[v] = x;
+                mesh_z.geom.py[v] = -z;
+                mesh_z.geom.pz[v] = y;
+                if mesh_z.geom.px[v] < 0.0 {
+                    mesh_z.geom.px[v] += 0.005;
+                    mesh_z.geom.py[v] -= 0.005;
+                }
+            }
+            let snapped = mesh_z.snap_to_symmetry_with_symmetry(0, 2, n_fold, [0.0; 3], 0.04, 1.0, true);
+            assert!(snapped > 0, "{n_fold}x Z: expected snapped vertices");
+            assert_radial_snapped(&mesh_z, 2, n_fold, [0.0; 3], 1e-4, &format!("snap {n_fold}x Z"));
+        }
+    }
 }

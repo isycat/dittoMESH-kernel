@@ -2627,6 +2627,25 @@ pub unsafe extern "C" fn dm_edit_symmetrize(scene: *mut DmScene, mesh_id: u64, a
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_edit_symmetrize_ex(
+    scene: *mut DmScene,
+    mesh_id: u64,
+    axis_mask: u32,
+    radial_axis: u32,
+    radial_count: u32,
+    ox: f32,
+    oy: f32,
+    oz: f32,
+    weld_threshold: f32,
+) -> EditResult {
+    catch_ffi_panic("dm_edit_symmetrize_ex", FfiFallback::ffi_fallback(), || {
+    if scene.is_null() { return EditResult::default(); }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return EditResult::default(); };
+    mesh.symmetrize_mesh_with_symmetry(axis_mask, radial_axis, radial_count, [ox, oy, oz], weld_threshold)
+})
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mesh_boolean(scene: *mut DmScene, mesh_a: u64, mesh_b: u64, boolean_op: u32) -> EditResult {
     catch_ffi_panic("dm_mesh_boolean", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return EditResult::default(); }
@@ -5491,6 +5510,35 @@ pub unsafe extern "C" fn dm_mesh_snap_to_symmetry(scene: *mut DmScene, mesh_id: 
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.snap_to_symmetry(axis, threshold, factor, pos_to_neg != 0)
+})
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mesh_snap_to_symmetry_ex(
+    scene: *mut DmScene,
+    mesh_id: u64,
+    axis_mask: u32,
+    radial_axis: u32,
+    radial_count: u32,
+    ox: f32,
+    oy: f32,
+    oz: f32,
+    threshold: f32,
+    factor: f32,
+    pos_to_neg: u32,
+) -> u32 {
+    catch_ffi_panic("dm_mesh_snap_to_symmetry_ex", FfiFallback::ffi_fallback(), || {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    mesh.snap_to_symmetry_with_symmetry(
+        axis_mask,
+        radial_axis,
+        radial_count,
+        [ox, oy, oz],
+        threshold,
+        factor,
+        pos_to_neg != 0,
+    )
 })
 }
 

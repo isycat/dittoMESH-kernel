@@ -545,6 +545,18 @@ pub fn voxel_remesh(
     }
 
     attrs.resize_domains(total_verts, total_quads * 2, total_quads, total_quads * 4);
+    if let crate::attr::AttrColumn::F32(col) = attrs.ensure_column(
+        crate::attr::AttrDomain::Mesh,
+        "auto_smooth_cos",
+        crate::attr::AttrType::F32,
+        1,
+    ) {
+        if col.is_empty() {
+            col.push(-1.1);
+        } else {
+            col[0] = -1.1;
+        }
+    }
     *geom = new_geom;
     *topo = None; // Sculpt-ready dense quad-tri output; HalfEdgeMesh promotes lazily if entering Edit Mode!
     pbvh.invalidate();
@@ -966,6 +978,7 @@ where
     let mut vert_mask: Option<Vec<f32>> = None;
     let mut vert_colors: Option<Vec<[f32; 4]>> = None;
     let mut next_fid: u32 = 0;
+    let mut init_next_fid: u32 = 0;
     let mut broken_fids: HashSet<u32> = HashSet::new();
     let mut dirty_normal_verts: HashSet<u32> = HashSet::new();
     // Maps original triangle slot -> current slot (usize::MAX if deleted) & reverse, size O(K).
@@ -984,6 +997,7 @@ where
                 mutated = true;
                 if has_tri_to_face {
                     next_fid = geom.tri_to_face.iter().copied().max().map_or(0, |m| m + 1);
+                    init_next_fid = next_fid;
                 }
                 if attrs
                     .get_vec2(crate::attr::AttrDomain::Corner, crate::attr::semantic::UV0)
@@ -1083,15 +1097,15 @@ where
     };
 
     // 1. Subdivide long edges strictly on local triangles intersecting the brush sphere (up to 2 passes for coarse primitives).
-    //    When the local patch is quad-dominant (`tri_to_face` pairs form valid quads), perform quad-friendly
-    //    1-to-4 quad subdivision with balanced quad transition templates (2-opp -> 2 quads, 2-adj -> 3 quads,
-    //    3-edge -> 3 quads + 1 tri, 1-edge -> 3 tris) while leaving untouched quads 100% intact and falling back
-    //    conformally to triangle splitting on triangulated regions!
+    //    Whenever `tri_to_face` is present, ALWAYS refine every quad in `local_quads` using maximally quad-producing
+    //    conformal templates (4-edge -> 4 quads, 3-edge -> 3 quads + 1 tri, 2-opp -> 2 quads, 2-adj -> 3 quads,
+    //    1-edge -> 1 quad + 1 tri) while simultaneously splitting long non-quad triangles conformally with ZERO
+    //    T-junctions and ZERO 50% quad-ratio bailout!
     let mut ops_done = 0u32;
     let max_split_passes = if !allow_split { 0 } else if init_tc < 256 { 2 } else { 1 };
-    let mut quad_dominant_patch = false;
 
     if allow_split && has_tri_to_face && max_split_passes > 0 {
+        let short_axis_sq = (detail_size * 0.95) * (detail_size * 0.95);
         for _qpass in 0..max_split_passes {
             let vc_now = geom.vertex_count();
             let tc_now = geom.tri_count();
@@ -1132,8 +1146,6 @@ where
 
             let mut local_quads: Vec<LocalQuad> = Vec::new();
             let mut quad_tri_set: HashSet<usize> = HashSet::new();
-            let mut sphere_quad_tris = 0usize;
-            let mut sphere_total_tris = 0usize;
 
             for (&fid, &(t0, t1_opt, cnt)) in &fid_tris {
                 let Some(t1) = t1_opt.filter(|_| cnt == 2) else {
@@ -1142,8 +1154,6 @@ where
                 if let Some((qv, quv)) = extract_quad_from_tri_pair(geom, t0, t1, cuv_ro) {
                     let hit0 = tri_hits_sphere(geom, geom.tri_indices[t0 * 3], geom.tri_indices[t0 * 3 + 1], geom.tri_indices[t0 * 3 + 2]);
                     let hit1 = tri_hits_sphere(geom, geom.tri_indices[t1 * 3], geom.tri_indices[t1 * 3 + 1], geom.tri_indices[t1 * 3 + 2]);
-                    if hit0 { sphere_quad_tris += 1; }
-                    if hit1 { sphere_quad_tris += 1; }
                     quad_tri_set.insert(t0);
                     quad_tri_set.insert(t1);
                     local_quads.push(LocalQuad {
@@ -1156,22 +1166,6 @@ where
                     });
                 }
             }
-            for &t in &local_tris {
-                if t >= tc_now {
-                    continue;
-                }
-                let base = t * 3;
-                let (a, b, c) = (geom.tri_indices[base], geom.tri_indices[base + 1], geom.tri_indices[base + 2]);
-                if (a as usize) < vc_now && (b as usize) < vc_now && (c as usize) < vc_now && tri_hits_sphere(geom, a, b, c) {
-                    sphere_total_tris += 1;
-                }
-            }
-
-            // Require quad-dominant local patch (>= 50% of brush-sphere tris belong to valid quads).
-            if sphere_total_tris == 0 || sphere_quad_tris * 2 < sphere_total_tris {
-                break;
-            }
-            quad_dominant_patch = true;
 
             let mut split_edge_list: Vec<(u32, u32)> = Vec::new();
             let mut split_edge_seen: HashSet<(u32, u32)> = HashSet::new();
@@ -1191,37 +1185,55 @@ where
                     })
                 };
 
-                // Select outer quad edges for 1-to-4 quad refinement (ignoring hidden internal quad diagonals!).
+                // Select outer quad edges for conformal 1-to-4 or anisotropic 1-to-2 pure-quad refinement
+                // (ignoring hidden internal quad diagonals!).
                 for q in &local_quads {
                     if !q.hits_sphere {
                         continue;
                     }
-                    let mut any_long = false;
+                    let mut d2 = [0.0f32; 4];
+                    let mut masked = [false; 4];
                     let mut any_masked_edge = false;
                     for e in 0..4 {
                         let u = q.verts[e];
                         let v = q.verts[(e + 1) & 3];
-                        if edge_masked(u, v) {
+                        masked[e] = edge_masked(u, v);
+                        if masked[e] {
                             any_masked_edge = true;
-                            continue;
                         }
-                        if dist_sq(geom, u, v) > max_edge_sq {
-                            any_long = true;
-                        }
+                        d2[e] = dist_sq(geom, u, v);
                     }
-                    if !any_long {
+                    let pair02_long = (!masked[0] && d2[0] > max_edge_sq) || (!masked[2] && d2[2] > max_edge_sq);
+                    let pair13_long = (!masked[1] && d2[1] > max_edge_sq) || (!masked[3] && d2[3] > max_edge_sq);
+                    if !pair02_long && !pair13_long {
                         continue;
                     }
-                    for e in 0..4 {
-                        let u = q.verts[e];
-                        let v = q.verts[(e + 1) & 3];
-                        if edge_masked(u, v) {
-                            continue;
+                    if any_masked_edge {
+                        for e in 0..4 {
+                            if !masked[e] && d2[e] > max_edge_sq {
+                                let k = edge_key(q.verts[e], q.verts[(e + 1) & 3]);
+                                if split_edge_seen.insert(k) {
+                                    split_edge_list.push(k);
+                                }
+                            }
                         }
-                        if !any_masked_edge || dist_sq(geom, u, v) > max_edge_sq {
-                            let k = edge_key(u, v);
-                            if split_edge_seen.insert(k) {
-                                split_edge_list.push(k);
+                    } else {
+                        let split_pair02 = pair02_long || d2[0].max(d2[2]) >= short_axis_sq;
+                        let split_pair13 = pair13_long || d2[1].max(d2[3]) >= short_axis_sq;
+                        if split_pair02 {
+                            for e in [0usize, 2] {
+                                let k = edge_key(q.verts[e], q.verts[(e + 1) & 3]);
+                                if split_edge_seen.insert(k) {
+                                    split_edge_list.push(k);
+                                }
+                            }
+                        }
+                        if split_pair13 {
+                            for e in [1usize, 3] {
+                                let k = edge_key(q.verts[e], q.verts[(e + 1) & 3]);
+                                if split_edge_seen.insert(k) {
+                                    split_edge_list.push(k);
+                                }
                             }
                         }
                     }
@@ -1248,6 +1260,81 @@ where
                             if split_edge_seen.insert(k) {
                                 split_edge_list.push(k);
                             }
+                        }
+                    }
+                }
+
+                // All-quad odd-parity transition matching:
+                // Whenever two adjacent local quads BOTH have an odd number of split edges (1 or 3) and share
+                // an unsplit unmasked manifold interior edge `e`, splitting `e` converts BOTH quads simultaneously
+                // to even parity (2 or 4 split edges -> 100% PURE QUADS, ZERO triangles, ZERO ripple outside the pair!).
+                if !split_edge_list.is_empty() && local_quads.len() >= 2 {
+                    let mut edge_use_local: HashMap<(u32, u32), u8> = HashMap::with_capacity(local_tris.len() * 2);
+                    for &t in &local_tris {
+                        if t >= tc_now {
+                            continue;
+                        }
+                        let tb = t * 3;
+                        let (a, b, c) = (geom.tri_indices[tb], geom.tri_indices[tb + 1], geom.tri_indices[tb + 2]);
+                        for (u, v) in [(a, b), (b, c), (c, a)] {
+                            edge_use_local
+                                .entry(edge_key(u, v))
+                                .and_modify(|cnt| *cnt = cnt.saturating_add(1))
+                                .or_insert(1);
+                        }
+                    }
+
+                    let mut odd_edge_owner: HashMap<(u32, u32), usize> = HashMap::new();
+                    let mut odd_pairs: Vec<(u8, usize, usize, (u32, u32))> = Vec::new();
+                    for (qi, q) in local_quads.iter().enumerate() {
+                        let mut mb = 0u8;
+                        for e in 0..4 {
+                            if split_edge_seen.contains(&edge_key(q.verts[e], q.verts[(e + 1) & 3])) {
+                                mb |= 1 << e;
+                            }
+                        }
+                        let pc = mb.count_ones();
+                        if pc != 1 && pc != 3 {
+                            continue;
+                        }
+                        for e in 0..4 {
+                            if (mb & (1 << e)) != 0 {
+                                continue;
+                            }
+                            let u = q.verts[e];
+                            let v = q.verts[(e + 1) & 3];
+                            if edge_masked(u, v) {
+                                continue;
+                            }
+                            let k = edge_key(u, v);
+                            if edge_use_local.get(&k).copied().unwrap_or(0) != 2 {
+                                continue;
+                            }
+                            if let Some(&other_qi) = odd_edge_owner.get(&k) {
+                                if other_qi != qi {
+                                    // Higher priority for 3-edge quads (3->4 pure quads) and side-adjacent 1-edge pairs!
+                                    let prio = if pc == 3 { 2 } else { 1 };
+                                    odd_pairs.push((prio, other_qi, qi, k));
+                                }
+                            } else {
+                                odd_edge_owner.insert(k, qi);
+                            }
+                        }
+                    }
+                    odd_pairs.sort_unstable_by(|a, b| {
+                        b.0.cmp(&a.0)
+                            .then_with(|| a.1.cmp(&b.1))
+                            .then_with(|| a.2.cmp(&b.2))
+                    });
+                    let mut matched_quad: HashSet<usize> = HashSet::with_capacity(odd_pairs.len() * 2);
+                    for (_, q0, q1, k) in odd_pairs {
+                        if matched_quad.contains(&q0) || matched_quad.contains(&q1) {
+                            continue;
+                        }
+                        if split_edge_seen.insert(k) {
+                            split_edge_list.push(k);
+                            matched_quad.insert(q0);
+                            matched_quad.insert(q1);
                         }
                     }
                 }
@@ -1459,13 +1546,42 @@ where
                         push_q!([v[0], m0, c, v[3]], [u[0], um[0], uc, u[3]], f1);
                         push_q!([c, m1, v[2], v[3]], [uc, um[1], u[2], u[3]], f2);
                     }
-                    // 1 edge split -> 3 symmetric conformal transition triangles (zero T-junctions)
+                    // 1 edge split -> 1 convex quad + 1 transition triangle (choosing best diagonal), zero T-junctions
                     (Some(m0), None, None, None) => {
-                        let (f1, f2) = (next_fid, next_fid + 1);
-                        next_fid += 2;
-                        push_t!([v[0], m0, v[3]], [u[0], um[0], u[3]], q.fid);
-                        push_t!([m0, v[2], v[3]], [um[0], u[2], u[3]], f1);
-                        push_t!([m0, v[1], v[2]], [um[0], u[1], u[2]], f2);
+                        let pm0 = vpos(geom, m0);
+                        let pv0 = vpos(geom, v[0]);
+                        let pv1 = vpos(geom, v[1]);
+                        let pv2 = vpos(geom, v[2]);
+                        let pv3 = vpos(geom, v[3]);
+                        let qa = eval_quad_pair_quality(pm0, pv1, pv2, pv3, 0.50);
+                        let qb = eval_quad_pair_quality(pm0, pv2, pv3, pv0, 0.50);
+                        match (qa, qb) {
+                            (Some(sa), Some(sb)) if sa >= sb => {
+                                let f1 = next_fid;
+                                next_fid += 1;
+                                push_q!([m0, v[1], v[2], v[3]], [um[0], u[1], u[2], u[3]], q.fid);
+                                push_t!([v[0], m0, v[3]], [u[0], um[0], u[3]], f1);
+                            }
+                            (Some(_), None) => {
+                                let f1 = next_fid;
+                                next_fid += 1;
+                                push_q!([m0, v[1], v[2], v[3]], [um[0], u[1], u[2], u[3]], q.fid);
+                                push_t!([v[0], m0, v[3]], [u[0], um[0], u[3]], f1);
+                            }
+                            (_, Some(_)) => {
+                                let f1 = next_fid;
+                                next_fid += 1;
+                                push_q!([m0, v[2], v[3], v[0]], [um[0], u[2], u[3], u[0]], q.fid);
+                                push_t!([m0, v[1], v[2]], [um[0], u[1], u[2]], f1);
+                            }
+                            (None, None) => {
+                                let (f1, f2) = (next_fid, next_fid + 1);
+                                next_fid += 2;
+                                push_t!([v[0], m0, v[3]], [u[0], um[0], u[3]], q.fid);
+                                push_t!([m0, v[2], v[3]], [um[0], u[2], u[3]], f1);
+                                push_t!([m0, v[1], v[2]], [um[0], u[1], u[2]], f2);
+                            }
+                        }
                     }
                     _ => continue,
                 }
@@ -1519,7 +1635,9 @@ where
                 }
             }
 
-            // Conformally split any non-quad local triangles sharing a split edge (zero T-junctions on mixed meshes!).
+            // Conformally split any non-quad local triangles sharing a split edge (zero T-junctions on mixed meshes!):
+            // 3 split edges -> 3 PURE QUADS (Catmull-Clark centroid split, healing triangles into quads!),
+            // 2 split edges -> 1 PURE QUAD + 1 triangle, 1 split edge -> 2 triangles.
             let orig_local_len = local_tris.len();
             for li in 0..orig_local_len {
                 let t = local_tris[li];
@@ -1546,69 +1664,132 @@ where
                 let um0 = mid_uv(ua, ub);
                 let um1 = mid_uv(ub, uc);
                 let um2 = mid_uv(uc, ua);
-                let mut out_tris = [[0u32; 3]; 4];
-                let mut out_uvs = [[[0.0f32; 2]; 3]; 4];
+                let old_fid = geom.tri_to_face[t];
+                broken_fids.insert(old_fid);
+
+                let mut out_tris = [[0u32; 3]; 6];
+                let mut out_uvs = [[[0.0f32; 2]; 3]; 6];
+                let mut out_fids = [0u32; 6];
                 let out_cnt: usize = match (mab, mbc, mca) {
                     (Some(m0), None, None) => {
-                        out_tris[0] = [a, m0, c]; out_uvs[0] = [ua, um0, uc];
-                        out_tris[1] = [m0, b, c]; out_uvs[1] = [um0, ub, uc];
+                        let f1 = next_fid;
+                        next_fid += 1;
+                        out_tris[0] = [a, m0, c]; out_uvs[0] = [ua, um0, uc]; out_fids[0] = old_fid;
+                        out_tris[1] = [m0, b, c]; out_uvs[1] = [um0, ub, uc]; out_fids[1] = f1;
                         2
                     }
                     (None, Some(m1), None) => {
-                        out_tris[0] = [a, b, m1]; out_uvs[0] = [ua, ub, um1];
-                        out_tris[1] = [a, m1, c]; out_uvs[1] = [ua, um1, uc];
+                        let f1 = next_fid;
+                        next_fid += 1;
+                        out_tris[0] = [a, b, m1]; out_uvs[0] = [ua, ub, um1]; out_fids[0] = old_fid;
+                        out_tris[1] = [a, m1, c]; out_uvs[1] = [ua, um1, uc]; out_fids[1] = f1;
                         2
                     }
                     (None, None, Some(m2)) => {
-                        out_tris[0] = [a, b, m2]; out_uvs[0] = [ua, ub, um2];
-                        out_tris[1] = [b, c, m2]; out_uvs[1] = [ub, uc, um2];
+                        let f1 = next_fid;
+                        next_fid += 1;
+                        out_tris[0] = [a, b, m2]; out_uvs[0] = [ua, ub, um2]; out_fids[0] = old_fid;
+                        out_tris[1] = [b, c, m2]; out_uvs[1] = [ub, uc, um2]; out_fids[1] = f1;
                         2
                     }
+                    // 2 split edges -> 1 corner triangle + 1 pure trapezoid quad!
                     (Some(m0), Some(m1), None) => {
-                        out_tris[0] = [m0, b, m1]; out_uvs[0] = [um0, ub, um1];
+                        let fq = next_fid;
+                        next_fid += 1;
+                        out_tris[0] = [m0, b, m1]; out_uvs[0] = [um0, ub, um1]; out_fids[0] = old_fid;
                         if dist_sq(geom, a, m1) <= dist_sq(geom, m0, c) {
-                            out_tris[1] = [a, m0, m1]; out_uvs[1] = [ua, um0, um1];
-                            out_tris[2] = [a, m1, c];  out_uvs[2] = [ua, um1, uc];
+                            out_tris[1] = [a, m0, m1]; out_uvs[1] = [ua, um0, um1]; out_fids[1] = fq;
+                            out_tris[2] = [a, m1, c];  out_uvs[2] = [ua, um1, uc];  out_fids[2] = fq;
                         } else {
-                            out_tris[1] = [a, m0, c];  out_uvs[1] = [ua, um0, uc];
-                            out_tris[2] = [m0, m1, c]; out_uvs[2] = [um0, um1, uc];
+                            out_tris[1] = [a, m0, c];  out_uvs[1] = [ua, um0, uc];  out_fids[1] = fq;
+                            out_tris[2] = [m0, m1, c]; out_uvs[2] = [um0, um1, uc]; out_fids[2] = fq;
                         }
                         3
                     }
                     (Some(m0), None, Some(m2)) => {
-                        out_tris[0] = [a, m0, m2]; out_uvs[0] = [ua, um0, um2];
+                        let fq = next_fid;
+                        next_fid += 1;
+                        out_tris[0] = [a, m0, m2]; out_uvs[0] = [ua, um0, um2]; out_fids[0] = old_fid;
                         if dist_sq(geom, m0, c) <= dist_sq(geom, b, m2) {
-                            out_tris[1] = [m0, b, c];  out_uvs[1] = [um0, ub, uc];
-                            out_tris[2] = [m0, c, m2]; out_uvs[2] = [um0, uc, um2];
+                            out_tris[1] = [m0, b, c];  out_uvs[1] = [um0, ub, uc];  out_fids[1] = fq;
+                            out_tris[2] = [m0, c, m2]; out_uvs[2] = [um0, uc, um2]; out_fids[2] = fq;
                         } else {
-                            out_tris[1] = [m0, b, m2]; out_uvs[1] = [um0, ub, um2];
-                            out_tris[2] = [b, c, m2];  out_uvs[2] = [ub, uc, um2];
+                            out_tris[1] = [m0, b, m2]; out_uvs[1] = [um0, ub, um2]; out_fids[1] = fq;
+                            out_tris[2] = [b, c, m2];  out_uvs[2] = [ub, uc, um2];  out_fids[2] = fq;
                         }
                         3
                     }
                     (None, Some(m1), Some(m2)) => {
-                        out_tris[0] = [m2, m1, c]; out_uvs[0] = [um2, um1, uc];
+                        let fq = next_fid;
+                        next_fid += 1;
+                        out_tris[0] = [m2, m1, c]; out_uvs[0] = [um2, um1, uc]; out_fids[0] = old_fid;
                         if dist_sq(geom, a, m1) <= dist_sq(geom, b, m2) {
-                            out_tris[1] = [a, b, m1];  out_uvs[1] = [ua, ub, um1];
-                            out_tris[2] = [a, m1, m2]; out_uvs[2] = [ua, um1, um2];
+                            out_tris[1] = [a, b, m1];  out_uvs[1] = [ua, ub, um1];  out_fids[1] = fq;
+                            out_tris[2] = [a, m1, m2]; out_uvs[2] = [ua, um1, um2]; out_fids[2] = fq;
                         } else {
-                            out_tris[1] = [a, b, m2];  out_uvs[1] = [ua, ub, um2];
-                            out_tris[2] = [b, m1, m2]; out_uvs[2] = [ub, um1, um2];
+                            out_tris[1] = [a, b, m2];  out_uvs[1] = [ua, ub, um2];  out_fids[1] = fq;
+                            out_tris[2] = [b, m1, m2]; out_uvs[2] = [ub, um1, um2]; out_fids[2] = fq;
                         }
                         3
                     }
+                    // 3 split edges -> 3 pure quads via triangle centroid (converts triangles into quads!)
                     (Some(m0), Some(m1), Some(m2)) => {
-                        out_tris[0] = [a, m0, m2];  out_uvs[0] = [ua, um0, um2];
-                        out_tris[1] = [m0, b, m1];  out_uvs[1] = [um0, ub, um1];
-                        out_tris[2] = [m2, m1, c];  out_uvs[2] = [um2, um1, uc];
-                        out_tris[3] = [m0, m1, m2]; out_uvs[3] = [um0, um1, um2];
-                        4
+                        let (ia, ib, ic) = (a as usize, b as usize, c as usize);
+                        let inv3 = 1.0f32 / 3.0;
+                        let ctr_pos = [
+                            (geom.px[ia] + geom.px[ib] + geom.px[ic]) * inv3,
+                            (geom.py[ia] + geom.py[ib] + geom.py[ic]) * inv3,
+                            (geom.pz[ia] + geom.pz[ib] + geom.pz[ic]) * inv3,
+                        ];
+                        let ctr = geom.push_vertex(ctr_pos);
+                        if let Some(ref mut vm) = vert_mask {
+                            let avg = (vm.get(ia).copied().unwrap_or(0.0)
+                                + vm.get(ib).copied().unwrap_or(0.0)
+                                + vm.get(ic).copied().unwrap_or(0.0))
+                                * inv3;
+                            vm.push(avg);
+                        }
+                        if let Some(ref mut vuv) = vert_uvs {
+                            let u0 = vuv.get(ia).copied().unwrap_or([0.0; 2]);
+                            let u1 = vuv.get(ib).copied().unwrap_or([0.0; 2]);
+                            let u2 = vuv.get(ic).copied().unwrap_or([0.0; 2]);
+                            vuv.push([
+                                (u0[0] + u1[0] + u2[0]) * inv3,
+                                (u0[1] + u1[1] + u2[1]) * inv3,
+                            ]);
+                        }
+                        if let Some(ref mut vcol) = vert_colors {
+                            let c0 = vcol.get(ia).copied().unwrap_or([1.0; 4]);
+                            let c1 = vcol.get(ib).copied().unwrap_or([1.0; 4]);
+                            let c2 = vcol.get(ic).copied().unwrap_or([1.0; 4]);
+                            vcol.push([
+                                (c0[0] + c1[0] + c2[0]) * inv3,
+                                (c0[1] + c1[1] + c2[1]) * inv3,
+                                (c0[2] + c1[2] + c2[2]) * inv3,
+                                (c0[3] + c1[3] + c2[3]) * inv3,
+                            ]);
+                        }
+                        dirty_normal_verts.insert(ctr);
+                        let uctr = [(ua[0] + ub[0] + uc[0]) * inv3, (ua[1] + ub[1] + uc[1]) * inv3];
+                        let (f0, f1, f2) = (next_fid, next_fid + 1, next_fid + 2);
+                        next_fid += 3;
+                        // Q0: [a, m0, ctr, m2]
+                        out_tris[0] = [a, m0, ctr]; out_uvs[0] = [ua, um0, uctr]; out_fids[0] = f0;
+                        out_tris[1] = [a, ctr, m2]; out_uvs[1] = [ua, uctr, um2]; out_fids[1] = f0;
+                        // Q1: [m0, b, m1, ctr]
+                        out_tris[2] = [m0, b, m1];  out_uvs[2] = [um0, ub, um1];  out_fids[2] = f1;
+                        out_tris[3] = [m0, m1, ctr]; out_uvs[3] = [um0, um1, uctr]; out_fids[3] = f1;
+                        // Q2: [m2, ctr, m1, c]
+                        out_tris[4] = [m2, ctr, m1]; out_uvs[4] = [um2, uctr, um1]; out_fids[4] = f2;
+                        out_tris[5] = [m2, m1, c];   out_uvs[5] = [um2, um1, uc];   out_fids[5] = f2;
+                        6
                     }
                     (None, None, None) => continue,
                 };
                 geom.tri_indices[base] = out_tris[0][0];
                 geom.tri_indices[base + 1] = out_tris[0][1];
                 geom.tri_indices[base + 2] = out_tris[0][2];
+                geom.tri_to_face[t] = out_fids[0];
                 if let Some(ref mut cuv) = corner_uvs
                     && base + 2 < cuv.len()
                 {
@@ -1623,7 +1804,6 @@ where
                         }
                     }
                 }
-                broken_fids.insert(geom.tri_to_face[t]);
                 for ci in 1..out_cnt {
                     let new_t = geom.tri_count();
                     geom.tri_indices.extend_from_slice(&out_tris[ci]);
@@ -1637,9 +1817,7 @@ where
                             }
                         }
                     }
-                    let fid = next_fid;
-                    next_fid += 1;
-                    geom.tri_to_face.push(fid);
+                    geom.tri_to_face.push(out_fids[ci]);
                     local_tri_set.insert(new_t);
                     local_tris.push(new_t);
                 }
@@ -1647,7 +1825,7 @@ where
         }
     }
 
-    let tri_split_passes = if quad_dominant_patch { 0 } else { max_split_passes };
+    let tri_split_passes = if has_tri_to_face { 0 } else { max_split_passes };
     for _pass in 0..tri_split_passes {
         let mut split_edge_list: Vec<(u32, u32)> = Vec::new();
         let mut split_edge_seen: HashSet<(u32, u32)> = HashSet::new();
@@ -1849,9 +2027,21 @@ where
         }
     }
 
-    // 2. Manifold Delaunay / Quality Edge-Flip pass strictly over local triangles (zero O(N) HashMap / Vec!).
-    //    Skipped on quad-dominant patches so refined and untouched quad faces stay intact!
-    if !quad_dominant_patch {
+    // 2. Manifold Delaunay / Quality Edge-Flip pass strictly over genuine non-quad local triangle pairs.
+    //    NEVER flips any edge touching a valid quad (`quad_fids`), so all surviving quads stay 100% intact!
+    {
+        let cuv_ro_flip: Option<&[[f32; 2]]> = if mutated {
+            corner_uvs.as_deref()
+        } else {
+            attrs
+                .get_vec2(crate::attr::AttrDomain::Corner, crate::attr::semantic::UV0)
+                .filter(|u| u.len() == geom.tri_indices.len())
+        };
+        let quad_fids: HashSet<u32> = if has_tri_to_face {
+            collect_local_quad_fids(geom, &local_tris, cuv_ro_flip)
+        } else {
+            HashSet::new()
+        };
         let mut edge_tris: HashMap<(u32, u32), EdgeInc2> = HashMap::with_capacity(local_tris.len() * 2);
         for &t in &local_tris {
             let base = t * 3;
@@ -1872,13 +2062,7 @@ where
             } else {
                 attrs.sculpt_mask().filter(|m| m.len() == geom.vertex_count())
             };
-            let cuv_ro: Option<&[[f32; 2]]> = if mutated {
-                corner_uvs.as_deref()
-            } else {
-                attrs
-                    .get_vec2(crate::attr::AttrDomain::Corner, crate::attr::semantic::UV0)
-                    .filter(|u| u.len() == geom.tri_indices.len())
-            };
+            let cuv_ro = cuv_ro_flip;
             for (&(u, v), inc) in &edge_tris {
                 if inc.len != 2 {
                     continue;
@@ -1886,6 +2070,12 @@ where
                 let (t0, c, fwd0) = inc.items[0];
                 let (t1, d, fwd1) = inc.items[1];
                 if t0 == t1 || c == d || fwd0 == fwd1 || flipped_tri.contains(&t0) || flipped_tri.contains(&t1) {
+                    continue;
+                }
+                if has_tri_to_face
+                    && (quad_fids.contains(&geom.tri_to_face[t0])
+                        || quad_fids.contains(&geom.tri_to_face[t1]))
+                {
                     continue;
                 }
                 let (a, b) = if fwd0 { (u, v) } else { (v, u) };
@@ -2114,6 +2304,27 @@ where
                 }
             }
 
+            let quad_edges: HashSet<(u32, u32)> = if allow_split && has_tri_to_face {
+                let qfids = collect_local_quad_fids(geom, &local_tris, cuv_ro);
+                let mut qedges = HashSet::with_capacity(qfids.len() * 5);
+                if !qfids.is_empty() {
+                    for &t in &local_tris {
+                        if qfids.contains(&geom.tri_to_face[t]) {
+                            let b = t * 3;
+                            let v0 = geom.tri_indices[b];
+                            let v1 = geom.tri_indices[b + 1];
+                            let v2 = geom.tri_indices[b + 2];
+                            qedges.insert(edge_key(v0, v1));
+                            qedges.insert(edge_key(v1, v2));
+                            qedges.insert(edge_key(v2, v0));
+                        }
+                    }
+                }
+                qedges
+            } else {
+                HashSet::new()
+            };
+
             let mut locked: HashSet<u32> = HashSet::new();
             for &t in &local_tris {
                 let base = t * 3;
@@ -2132,7 +2343,13 @@ where
                         }
                     }
                     let d2 = dist_sq(geom, raw_a, raw_b);
-                    if d2 >= min_edge_sq
+                    let ekey = edge_key(raw_a, raw_b);
+                    let edge_min_sq = if allow_split && quad_edges.contains(&ekey) {
+                        min_edge_sq * 0.25
+                    } else {
+                        min_edge_sq
+                    };
+                    if d2 >= edge_min_sq
                         || locked.contains(&raw_a)
                         || locked.contains(&raw_b)
                         || boundary_vert.contains(&raw_a)
@@ -2142,7 +2359,7 @@ where
                     {
                         continue;
                     }
-                    if edge_use.get(&edge_key(raw_a, raw_b)).copied().unwrap_or(0) != 2 {
+                    if edge_use.get(&ekey).copied().unwrap_or(0) != 2 {
                         continue;
                     }
                     let Some(na) = neighbors.get(&raw_a) else { continue; };
@@ -2265,10 +2482,13 @@ where
             let a = collapse_map.get(&orig_tri[0]).copied().unwrap_or(orig_tri[0]);
             let b = collapse_map.get(&orig_tri[1]).copied().unwrap_or(orig_tri[1]);
             let c = collapse_map.get(&orig_tri[2]).copied().unwrap_or(orig_tri[2]);
-            if has_tri_to_face {
-                broken_fids.insert(geom.tri_to_face[t]);
-            }
             if a == b || b == c || c == a {
+                if has_tri_to_face {
+                    broken_fids.insert(geom.tri_to_face[t]);
+                }
+                dirty_normal_verts.insert(a);
+                dirty_normal_verts.insert(b);
+                dirty_normal_verts.insert(c);
                 dead_tris.push(t);
             } else {
                 geom.tri_indices[tb] = a;
@@ -2455,6 +2675,23 @@ where
             geom.tri_to_face.resize(final_tc, 0);
         }
 
+        // Local triangle-to-quad recombination: greedily pair adjacent coplanar convex single-triangle faces
+        // into clean quads (skipping UV seams & unseen exterior rim halves) to heal transition triangles!
+        if has_tri_to_face {
+            let _ = pair_local_tris_into_quads(
+                geom,
+                &local_tris,
+                corner_uvs.as_deref(),
+                init_next_fid,
+                |v| vert_complete(v, &vert_orig_id),
+            );
+        }
+
+        // Ensure every newly created vertex has its smooth normal recomputed!
+        for v in init_vc..final_vc {
+            dirty_normal_verts.insert(v as u32);
+        }
+
         // Exact O(K) localized smooth normal recomputation for every touched vertex!
         if !dirty_normal_verts.is_empty() {
             let mut local_vtris: HashMap<u32, Vec<usize>> = HashMap::with_capacity(local_tris.len());
@@ -2556,6 +2793,23 @@ where
             final_tc
         };
         attrs.resize_domains(final_vc, 0, face_slots, geom.tri_indices.len());
+        if attrs
+            .get_f32(crate::attr::AttrDomain::Mesh, "auto_smooth_cos")
+            .is_none()
+        {
+            if let crate::attr::AttrColumn::F32(col) = attrs.ensure_column(
+                crate::attr::AttrDomain::Mesh,
+                "auto_smooth_cos",
+                crate::attr::AttrType::F32,
+                1,
+            ) {
+                if col.is_empty() {
+                    col.push(-1.1);
+                } else {
+                    col[0] = -1.1;
+                }
+            }
+        }
         geom.invalidate_adjacency();
         *topo = None;
         let pbvh_patched = use_local
@@ -2608,6 +2862,279 @@ where
     }
 
     ops_done
+}
+
+/// Evaluates whether 4 CCW vertices `[p0, p1, p2, p3]` (triangulated along `(p0, p2)`) form a
+/// coplanar, strictly convex quad with all 4 interior angles in `[35°, 145°]`, returning its
+/// quality score in `(0, 1]` (higher = flatter, more rectangular, balanced edges).
+fn eval_quad_pair_quality(
+    p0: [f32; 3],
+    p1: [f32; 3],
+    p2: [f32; 3],
+    p3: [f32; 3],
+    min_coplanar_dot: f32,
+) -> Option<f32> {
+    let cross = |a: [f32; 3], b: [f32; 3]| -> [f32; 3] {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    };
+    let sub = |a: [f32; 3], b: [f32; 3]| -> [f32; 3] { [a[0] - b[0], a[1] - b[1], a[2] - b[2]] };
+    let n0 = cross(sub(p1, p0), sub(p2, p0));
+    let n1 = cross(sub(p2, p0), sub(p3, p0));
+    let l0 = dot3(n0, n0).sqrt();
+    let l1 = dot3(n1, n1).sqrt();
+    if l0 <= 1e-12 || l1 <= 1e-12 {
+        return None;
+    }
+    let un0 = [n0[0] / l0, n0[1] / l0, n0[2] / l0];
+    let un1 = [n1[0] / l1, n1[1] / l1, n1[2] / l1];
+    let ndot = dot3(un0, un1);
+    if ndot < min_coplanar_dot {
+        return None;
+    }
+    let qn_raw = [un0[0] + un1[0], un0[1] + un1[1], un0[2] + un1[2]];
+    let ql = dot3(qn_raw, qn_raw).sqrt();
+    if ql <= 1e-12 {
+        return None;
+    }
+    let qn = [qn_raw[0] / ql, qn_raw[1] / ql, qn_raw[2] / ql];
+
+    const MAX_ABS_COS_35_145: f32 = 0.819_152_04; // cos(35°) = -cos(145°)
+    let pts = [p0, p1, p2, p3];
+    let mut max_abs_cos = 0.0f32;
+    let mut min_edge = f32::INFINITY;
+    let mut max_edge = 0.0f32;
+    for i in 0..4 {
+        let prev = pts[(i + 3) & 3];
+        let curr = pts[i];
+        let next = pts[(i + 1) & 3];
+        let en = sub(next, curr);
+        let ep = sub(prev, curr);
+        let ln = dot3(en, en).sqrt();
+        let lp = dot3(ep, ep).sqrt();
+        if ln <= 1e-7 || lp <= 1e-7 {
+            return None;
+        }
+        // Strictly convex CCW corner: `cross(curr->next, curr->prev) · qn > 0`.
+        if dot3(cross(en, ep), qn) <= 0.0 {
+            return None;
+        }
+        let cos_ang = (dot3(en, ep) / (ln * lp)).clamp(-1.0, 1.0);
+        let abs_cos = cos_ang.abs();
+        if abs_cos > MAX_ABS_COS_35_145 {
+            return None;
+        }
+        if abs_cos > max_abs_cos {
+            max_abs_cos = abs_cos;
+        }
+        if ln < min_edge {
+            min_edge = ln;
+        }
+        if ln > max_edge {
+            max_edge = ln;
+        }
+    }
+    let angle_score = 1.0 - max_abs_cos;
+    let edge_ratio = (min_edge / max_edge.max(1e-12)).clamp(0.0, 1.0);
+    Some(0.50 * angle_score + 0.35 * ndot + 0.15 * edge_ratio)
+}
+
+/// Collects the set of `tri_to_face` IDs in `local_tris` owned by exactly 2 triangles forming a valid quad.
+fn collect_local_quad_fids(
+    geom: &GeometryStore,
+    local_tris: &[usize],
+    cuv_ro: Option<&[[f32; 2]]>,
+) -> HashSet<u32> {
+    let tc = geom.tri_count();
+    if geom.tri_to_face.len() != tc {
+        return HashSet::new();
+    }
+    let mut fid_tris: HashMap<u32, (usize, Option<usize>, u8)> = HashMap::with_capacity(local_tris.len());
+    for &t in local_tris {
+        if t >= tc {
+            continue;
+        }
+        let fid = geom.tri_to_face[t];
+        fid_tris
+            .entry(fid)
+            .and_modify(|e| {
+                if e.2 == 1 {
+                    e.1 = Some(t);
+                }
+                e.2 = e.2.saturating_add(1);
+            })
+            .or_insert((t, None, 1));
+    }
+    let mut quad_fids = HashSet::with_capacity(fid_tris.len());
+    for (&fid, &(t0, t1_opt, cnt)) in &fid_tris {
+        if cnt == 2
+            && let Some(t1) = t1_opt
+            && extract_quad_from_tri_pair(geom, t0, t1, cuv_ro).is_some()
+        {
+            quad_fids.insert(fid);
+        }
+    }
+    quad_fids
+}
+
+/// Greedily recombines adjacent non-quad single triangles inside `local_tris` into clean convex quads
+/// (skipping UV seams, non-manifold edges, reflex/skewed shapes, and exterior rim quad halves).
+fn pair_local_tris_into_quads<F>(
+    geom: &mut GeometryStore,
+    local_tris: &[usize],
+    cuv_ro: Option<&[[f32; 2]]>,
+    init_next_fid: u32,
+    vert_complete: F,
+) -> u32
+where
+    F: Fn(u32) -> bool,
+{
+    let tc = geom.tri_count();
+    let vc = geom.vertex_count();
+    if geom.tri_to_face.len() != tc || local_tris.is_empty() {
+        return 0;
+    }
+
+    let mut fid_counts: HashMap<u32, u8> = HashMap::with_capacity(local_tris.len());
+    for &t in local_tris {
+        if t < tc {
+            let fid = geom.tri_to_face[t];
+            fid_counts
+                .entry(fid)
+                .and_modify(|c| *c = c.saturating_add(1))
+                .or_insert(1);
+        }
+    }
+
+    // By pigeonhole principle, any triangle with >= 2 complete vertices (or a brand-new fid >= init_next_fid)
+    // has ALL edge-adjacent triangles inside `local_tris`, so `fid_counts == 1` guarantees a true single-tri face.
+    let mut eligible: HashSet<usize> = HashSet::new();
+    for &t in local_tris {
+        if t >= tc {
+            continue;
+        }
+        let fid = geom.tri_to_face[t];
+        if fid_counts.get(&fid).copied().unwrap_or(0) != 1 {
+            continue;
+        }
+        let tb = t * 3;
+        let a = geom.tri_indices[tb];
+        let b = geom.tri_indices[tb + 1];
+        let c = geom.tri_indices[tb + 2];
+        if (a as usize) >= vc || (b as usize) >= vc || (c as usize) >= vc {
+            continue;
+        }
+        let complete_cnt = usize::from(vert_complete(a))
+            + usize::from(vert_complete(b))
+            + usize::from(vert_complete(c));
+        if fid >= init_next_fid || complete_cnt >= 2 {
+            eligible.insert(t);
+        }
+    }
+    if eligible.len() < 2 {
+        return 0;
+    }
+
+    let edge_key = |a: u32, b: u32| if a < b { (a, b) } else { (b, a) };
+    let vpos = |g: &GeometryStore, v: u32| [g.px[v as usize], g.py[v as usize], g.pz[v as usize]];
+    let mut edge_tris: HashMap<(u32, u32), EdgeInc2> = HashMap::with_capacity(local_tris.len() * 2);
+    for &t in local_tris {
+        if t >= tc {
+            continue;
+        }
+        let tb = t * 3;
+        let a = geom.tri_indices[tb];
+        let b = geom.tri_indices[tb + 1];
+        let c = geom.tri_indices[tb + 2];
+        for (u, v, opp) in [(a, b, c), (b, c, a), (c, a, b)] {
+            edge_tris
+                .entry(edge_key(u, v))
+                .or_insert_with(EdgeInc2::empty)
+                .push((t, opp, u < v));
+        }
+    }
+
+    let cuv_valid = cuv_ro.filter(|u| u.len() == tc * 3);
+    let mut candidates: Vec<(f32, usize, usize)> = Vec::new();
+    for (&(u, v), inc) in &edge_tris {
+        if inc.len != 2 {
+            continue;
+        }
+        let (t0, c, fwd0) = inc.items[0];
+        let (t1, d, fwd1) = inc.items[1];
+        if t0 == t1
+            || c == d
+            || fwd0 == fwd1
+            || !eligible.contains(&t0)
+            || !eligible.contains(&t1)
+        {
+            continue;
+        }
+        let (a, b) = if fwd0 { (u, v) } else { (v, u) };
+        if a == c || a == d || b == c || b == d {
+            continue;
+        }
+        if let Some(cuv) = cuv_valid {
+            let find_uv = |ti: usize, target_v: u32| -> Option<[f32; 2]> {
+                let b0 = ti * 3;
+                for k in 0..3 {
+                    if geom.tri_indices[b0 + k] == target_v {
+                        return Some(cuv[b0 + k]);
+                    }
+                }
+                None
+            };
+            let (Some(ua0), Some(ub0), Some(ua1), Some(ub1)) = (
+                find_uv(t0, a),
+                find_uv(t0, b),
+                find_uv(t1, a),
+                find_uv(t1, b),
+            ) else {
+                continue;
+            };
+            if (ua0[0] - ua1[0]).abs() > 1e-4
+                || (ua0[1] - ua1[1]).abs() > 1e-4
+                || (ub0[0] - ub1[0]).abs() > 1e-4
+                || (ub0[1] - ub1[1]).abs() > 1e-4
+            {
+                continue;
+            }
+        }
+        if let Some(score) = eval_quad_pair_quality(
+            vpos(geom, a),
+            vpos(geom, d),
+            vpos(geom, b),
+            vpos(geom, c),
+            0.70,
+        ) {
+            candidates.push((score, t0, t1));
+        }
+    }
+    if candidates.is_empty() {
+        return 0;
+    }
+
+    candidates.sort_unstable_by(|x, y| {
+        y.0.total_cmp(&x.0)
+            .then_with(|| x.1.cmp(&y.1))
+            .then_with(|| x.2.cmp(&y.2))
+    });
+
+    let mut used: HashSet<usize> = HashSet::with_capacity(candidates.len() * 2);
+    let mut paired = 0u32;
+    for (_, t0, t1) in candidates {
+        if used.contains(&t0) || used.contains(&t1) {
+            continue;
+        }
+        used.insert(t0);
+        used.insert(t1);
+        geom.tri_to_face[t1] = geom.tri_to_face[t0];
+        paired += 1;
+    }
+    paired
 }
 
 /// Reconstructs an ordered CCW quad `[v0, v1, v2, v3]` and its corner UVs from a pair of triangles
@@ -3098,6 +3625,164 @@ mod spike_tests {
         assert!(
             max_err < 1e-4,
             "Incremental Dyntopo+Draw PBVH-leaf normals must match full recompute_normals() (max_err={max_err})"
+        );
+    }
+
+    #[test]
+    fn dyntopo_15_dab_arm_pull_preserves_85pct_quads_manifold_and_smooth_normals() {
+        use std::collections::HashMap;
+        use crate::MeshMode;
+        use crate::primitives::make_quad_sphere;
+        use crate::sculpt_layers::audit_mesh;
+
+        let mut mesh = make_quad_sphere(1.0, 16);
+        mesh.geom.recompute_normals_full();
+        mesh.set_mode(MeshMode::Sculpt);
+        mesh.ensure_pbvh(true);
+        assert_eq!(mesh.geom.tri_count(), 6 * 16 * 16 * 2, "Expected 1,536 initial quads (3,072 tris)");
+
+        // Pull a protruding arm outward along +Z across 15 consecutive Dyntopo + Draw/Grab dabs!
+        let mut tip_z = 1.0f32;
+        let mut total_dyntopo_ops = 0u32;
+        for dab in 0..15usize {
+            let center = [0.0, 0.0, tip_z];
+            let ops = mesh.dyntopo_refine_in_sphere(center, 0.34, 0.065);
+            total_dyntopo_ops += ops;
+
+            let use_grab = dab % 3 == 2;
+            if use_grab {
+                mesh.begin_sculpt_stroke(BrushKind::Grab, center);
+                let target = [0.0, 0.0, tip_z + 0.11];
+                let res = mesh.sculpt_dab(
+                    target,
+                    [0.0, 0.0, 1.0],
+                    BrushParams {
+                        kind: BrushKind::Grab,
+                        radius: 0.34,
+                        strength: 0.85,
+                        falloff: FalloffCurve::Smooth,
+                        ..Default::default()
+                    },
+                );
+                assert!(res.modified_vertices > 0, "Grab dab {dab} must move vertices");
+                mesh.end_sculpt_stroke();
+                tip_z += 0.09;
+            } else {
+                mesh.begin_sculpt_stroke(BrushKind::Draw, center);
+                let res = mesh.sculpt_dab(
+                    center,
+                    [0.0, 0.0, 1.0],
+                    BrushParams {
+                        kind: BrushKind::Draw,
+                        radius: 0.34,
+                        strength: 0.75,
+                        falloff: FalloffCurve::Smooth,
+                        ..Default::default()
+                    },
+                );
+                assert!(res.modified_vertices > 0, "Draw dab {dab} must move vertices");
+                mesh.end_sculpt_stroke();
+                tip_z += 0.055;
+            }
+        }
+
+        let max_z = mesh.geom.pz.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            max_z > 1.75 && total_dyntopo_ops > 0,
+            "15-dab arm pull must significantly protrude and refine (max_z={max_z:.3}, ops={total_dyntopo_ops})"
+        );
+
+        // Count true valid quads vs single triangles BOTH overall AND strictly inside the sculpted arm (z > 0.65)!
+        let tc = mesh.geom.tri_count();
+        let cuv = mesh.attrs.uv0_corner().filter(|u| u.len() == tc * 3);
+        let mut all_fids: HashMap<u32, Vec<usize>> = HashMap::new();
+        for t in 0..tc {
+            all_fids.entry(mesh.geom.tri_to_face[t]).or_default().push(t);
+        }
+
+        let mut total_quads = 0usize;
+        let mut total_faces = 0usize;
+        let mut arm_quads = 0usize;
+        let mut arm_faces = 0usize;
+        let mut signed_vol6 = 0.0f64;
+
+        for tris in all_fids.values() {
+            total_faces += 1;
+            let is_quad = tris.len() == 2
+                && super::extract_quad_from_tri_pair(&mesh.geom, tris[0], tris[1], cuv).is_some();
+            if is_quad {
+                total_quads += 1;
+            }
+            let in_arm = tris.iter().any(|&t| {
+                let b = t * 3;
+                let avg_z = (mesh.geom.pz[mesh.geom.tri_indices[b] as usize]
+                    + mesh.geom.pz[mesh.geom.tri_indices[b + 1] as usize]
+                    + mesh.geom.pz[mesh.geom.tri_indices[b + 2] as usize])
+                    / 3.0;
+                avg_z > 0.65
+            });
+            if in_arm {
+                arm_faces += 1;
+                if is_quad {
+                    arm_quads += 1;
+                }
+            }
+        }
+        for t in 0..tc {
+            let b = t * 3;
+            let a = mesh.geom.tri_indices[b] as usize;
+            let bb = mesh.geom.tri_indices[b + 1] as usize;
+            let c = mesh.geom.tri_indices[b + 2] as usize;
+            let p0 = [mesh.geom.px[a] as f64, mesh.geom.py[a] as f64, mesh.geom.pz[a] as f64];
+            let p1 = [mesh.geom.px[bb] as f64, mesh.geom.py[bb] as f64, mesh.geom.pz[bb] as f64];
+            let p2 = [mesh.geom.px[c] as f64, mesh.geom.py[c] as f64, mesh.geom.pz[c] as f64];
+            signed_vol6 += p0[0] * (p1[1] * p2[2] - p1[2] * p2[1])
+                + p0[1] * (p1[2] * p2[0] - p1[0] * p2[2])
+                + p0[2] * (p1[0] * p2[1] - p1[1] * p2[0]);
+        }
+
+        let overall_quad_pct = 100.0 * total_quads as f64 / total_faces.max(1) as f64;
+        let arm_quad_pct = 100.0 * arm_quads as f64 / arm_faces.max(1) as f64;
+        eprintln!(
+            "[ARM PULL 15 DABS] max_z={max_z:.3}, ops={total_dyntopo_ops}, overall_quads={total_quads}/{total_faces} ({overall_quad_pct:.1}%), arm_quads={arm_quads}/{arm_faces} ({arm_quad_pct:.1}%)"
+        );
+
+        assert!(
+            overall_quad_pct >= 85.0,
+            "Overall quad ratio must stay >= 85%, got {overall_quad_pct:.1}% ({total_quads}/{total_faces})"
+        );
+        assert!(
+            arm_quad_pct >= 85.0,
+            "Sculpted arm quad ratio must stay >= 85%, got {arm_quad_pct:.1}% ({arm_quads}/{arm_faces})"
+        );
+
+        // Manifoldness, zero T-junctions, zero degenerate tris, positive outward volume.
+        let audit = audit_mesh(&mesh.geom);
+        assert_eq!(audit.non_manifold_edges, 0, "Arm pull must produce 0 non-manifold edges");
+        assert_eq!(audit.boundary_edges, 0, "Arm pull must produce 0 boundary edges / T-junctions");
+        assert!(audit.is_watertight, "Arm pull output must remain watertight");
+        assert_eq!(audit.degenerate_tris, 0, "Arm pull must produce 0 degenerate triangles");
+        assert!(signed_vol6 > 0.0, "Arm pull must keep positive outward orientation (vol6={signed_vol6})");
+
+        // Smooth unit normals matching full recompute_normals_full() to < 1e-4!
+        let inc_nx = mesh.geom.nx.clone();
+        let inc_ny = mesh.geom.ny.clone();
+        let inc_nz = mesh.geom.nz.clone();
+        let mut ref_geom = mesh.geom.clone();
+        ref_geom.recompute_normals_full();
+        let mut max_nrm_err = 0.0f32;
+        for v in 0..mesh.geom.vertex_count() {
+            let len = (inc_nx[v] * inc_nx[v] + inc_ny[v] * inc_ny[v] + inc_nz[v] * inc_nz[v]).sqrt();
+            assert!(len > 0.99, "Vertex {v} normal must be unit length, got {len}");
+            let err = (inc_nx[v] - ref_geom.nx[v])
+                .abs()
+                .max((inc_ny[v] - ref_geom.ny[v]).abs())
+                .max((inc_nz[v] - ref_geom.nz[v]).abs());
+            max_nrm_err = max_nrm_err.max(err);
+        }
+        assert!(
+            max_nrm_err < 1e-4,
+            "Incremental Dyntopo+Sculpt normals must match recompute_normals_full() (< 1e-4), got {max_nrm_err}"
         );
     }
 }

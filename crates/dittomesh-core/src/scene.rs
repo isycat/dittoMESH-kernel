@@ -1683,10 +1683,33 @@ impl Mesh {
     }
 
     pub fn symmetrize_mesh(&mut self, axis: u32, weld_threshold: f32) -> EditResult {
+        self.symmetrize_mesh_with_symmetry(1u32 << axis.min(2), 1, 1, [0.0, 0.0, 0.0], weld_threshold)
+    }
+
+    pub fn symmetrize_mesh_with_symmetry(
+        &mut self,
+        axis_mask: u32,
+        radial_axis: u32,
+        radial_count: u32,
+        origin: [f32; 3],
+        weld_threshold: f32,
+    ) -> EditResult {
         self.ray_bvh.invalidate();
         self.ensure_topology();
         let topo = self.topo.as_mut().unwrap();
-        edit_b5::symmetrize_mesh(&mut self.geom, topo, &mut self.attrs, &mut self.pbvh, &mut self.dirty, Some(&mut self.undo), axis, weld_threshold)
+        edit_b5::symmetrize_mesh_with_symmetry(
+            &mut self.geom,
+            topo,
+            &mut self.attrs,
+            &mut self.pbvh,
+            &mut self.dirty,
+            Some(&mut self.undo),
+            axis_mask,
+            radial_axis,
+            radial_count,
+            origin,
+            weld_threshold,
+        )
     }
 
     pub fn degenerate_dissolve(&mut self, threshold: f32) -> EditResult {
@@ -2741,6 +2764,29 @@ impl Mesh {
 
     pub fn snap_to_symmetry(&mut self, axis: u32, threshold: f32, factor: f32, positive_to_negative: bool) -> u32 {
         crate::menu_ops::snap_to_symmetry(self, axis, threshold, factor, positive_to_negative)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn snap_to_symmetry_with_symmetry(
+        &mut self,
+        axis_mask: u32,
+        radial_axis: u32,
+        radial_count: u32,
+        origin: [f32; 3],
+        threshold: f32,
+        factor: f32,
+        positive_to_negative: bool,
+    ) -> u32 {
+        crate::menu_ops::snap_to_symmetry_with_symmetry(
+            self,
+            axis_mask,
+            radial_axis,
+            radial_count,
+            origin,
+            threshold,
+            factor,
+            positive_to_negative,
+        )
     }
 
     pub fn split_selection(&mut self) -> EditResult {

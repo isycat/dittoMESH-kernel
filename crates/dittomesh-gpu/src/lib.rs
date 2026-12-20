@@ -273,6 +273,8 @@ pub struct GpuViewport {
     depth_tris_vbo: DynamicVertexBuffer,
     overlay_gens: GpuOverlayGenerations,
     mip_upload_scratch: Vec<u32>,
+    draw_batches_scratch: Vec<(u64, u32, u32, usize)>,
+    emissive_batches_scratch: Vec<(u64, u32, u32, usize)>,
     stats: GpuViewportStats,
     next_frame_seq: u64,
     #[cfg(test)]
@@ -404,6 +406,8 @@ impl GpuViewport {
             depth_tris_vbo: DynamicVertexBuffer::new(),
             overlay_gens: GpuOverlayGenerations::default(),
             mip_upload_scratch: Vec::new(),
+            draw_batches_scratch: Vec::new(),
+            emissive_batches_scratch: Vec::new(),
             stats: GpuViewportStats::default(),
             next_frame_seq: 1,
             #[cfg(test)]
@@ -537,17 +541,36 @@ impl GpuViewport {
                 },
                 extent,
             );
-            entry.mip_levels_cpu.clear();
-            entry.mip_levels_cpu.reserve((mip_levels as usize).saturating_sub(1));
+            let expected_mips = (mip_levels as usize).saturating_sub(1);
+            let can_reuse_mips = entry.mip_levels_cpu.len() == expected_mips;
+            if !can_reuse_mips {
+                entry.mip_levels_cpu.clear();
+                entry.mip_levels_cpu.reserve(expected_mips);
+            }
             let (mut pw, mut ph) = (width, height);
+            let base_slice = &pixels_argb[..(width as usize) * (height as usize)];
             for level in 1..mip_levels {
                 let (nw, nh) = ((pw / 2).max(1), (ph / 2).max(1));
-                let src: &[u32] = if level == 1 {
-                    &pixels_argb[..(width as usize) * (height as usize)]
+                let dst_idx = (level - 1) as usize;
+                let needed = (nw as usize) * (nh as usize);
+                if can_reuse_mips {
+                    if entry.mip_levels_cpu[dst_idx].len() != needed {
+                        entry.mip_levels_cpu[dst_idx].resize(needed, 0);
+                    }
+                    if level == 1 {
+                        downsample_box_into_argb(base_slice, pw, ph, &mut entry.mip_levels_cpu[0], nw, nh);
+                    } else {
+                        let (head, tail) = entry.mip_levels_cpu.split_at_mut(dst_idx);
+                        downsample_box_into_argb(&head[dst_idx - 1], pw, ph, &mut tail[0], nw, nh);
+                    }
                 } else {
-                    &entry.mip_levels_cpu[(level - 2) as usize]
-                };
-                let next = downsample_box_argb(src, pw, ph, nw, nh);
+                    let src: &[u32] = if level == 1 {
+                        base_slice
+                    } else {
+                        &entry.mip_levels_cpu[dst_idx - 1]
+                    };
+                    entry.mip_levels_cpu.push(downsample_box_argb(src, pw, ph, nw, nh));
+                }
                 self.queue.write_texture(
                     wgpu::TexelCopyTextureInfo {
                         texture: &entry.texture,
@@ -555,7 +578,7 @@ impl GpuViewport {
                         origin: wgpu::Origin3d::ZERO,
                         aspect: wgpu::TextureAspect::All,
                     },
-                    bytemuck::cast_slice::<u32, u8>(&next),
+                    bytemuck::cast_slice::<u32, u8>(&entry.mip_levels_cpu[dst_idx]),
                     wgpu::TexelCopyBufferLayout {
                         offset: 0,
                         bytes_per_row: Some(nw * 4),
@@ -563,7 +586,6 @@ impl GpuViewport {
                     },
                     wgpu::Extent3d { width: nw, height: nh, depth_or_array_layers: 1 },
                 );
-                entry.mip_levels_cpu.push(next);
                 pw = nw;
                 ph = nh;
             }
@@ -990,8 +1012,10 @@ impl GpuViewport {
         }
 
         // 3. Gather per-draw-call mesh bind group indices (cached by UBO slot + texture view generations).
-        let mut draw_batches: Vec<(u64, u32, u32, usize)> = Vec::new();
-        let mut emissive_batches: Vec<(u64, u32, u32, usize)> = Vec::new();
+        let mut draw_batches = std::mem::take(&mut self.draw_batches_scratch);
+        let mut emissive_batches = std::mem::take(&mut self.emissive_batches_scratch);
+        draw_batches.clear();
+        emissive_batches.clear();
         let mut any_selected = false;
         let mut any_emissive = false;
 
@@ -1594,6 +1618,8 @@ impl GpuViewport {
         slot.state = ReadbackState::Pending(rx);
         slot.frame_seq = seq;
 
+        self.draw_batches_scratch = draw_batches;
+        self.emissive_batches_scratch = emissive_batches;
         Ok(())
     }
 }
@@ -1688,35 +1714,34 @@ fn mip_level_count_for(width: u32, height: u32) -> u32 {
 }
 
 #[inline]
-fn unpack_argb(p: u32) -> [u32; 4] {
-    [(p >> 24) & 0xFF, (p >> 16) & 0xFF, (p >> 8) & 0xFF, p & 0xFF]
+fn avg4_argb(p0: u32, p1: u32, p2: u32, p3: u32) -> u32 {
+    let a = ((p0 >> 24) + (p1 >> 24) + (p2 >> 24) + (p3 >> 24) + 2) >> 2;
+    let r = (((p0 >> 16) & 0xFF) + ((p1 >> 16) & 0xFF) + ((p2 >> 16) & 0xFF) + ((p3 >> 16) & 0xFF) + 2) >> 2;
+    let g = (((p0 >> 8) & 0xFF) + ((p1 >> 8) & 0xFF) + ((p2 >> 8) & 0xFF) + ((p3 >> 8) & 0xFF) + 2) >> 2;
+    let b = ((p0 & 0xFF) + (p1 & 0xFF) + (p2 & 0xFF) + (p3 & 0xFF) + 2) >> 2;
+    (a << 24) | (r << 16) | (g << 8) | b
 }
 
-#[inline]
-fn pack_avg_argb(sum: [u32; 4], n: u32) -> u32 {
-    let half = n / 2;
-    ((sum[0] + half) / n) << 24 | ((sum[1] + half) / n) << 16 | ((sum[2] + half) / n) << 8 | ((sum[3] + half) / n)
+/// 2x2 box filter from a `(sw, sh)` level into an existing `(dw, dh)` buffer (odd edges clamp).
+fn downsample_box_into_argb(src: &[u32], sw: u32, sh: u32, out: &mut [u32], dw: u32, dh: u32) {
+    let sw_u = sw as usize;
+    let dw_u = dw as usize;
+    for y in 0..dh {
+        let r0 = ((y * 2).min(sh - 1) as usize) * sw_u;
+        let r1 = ((y * 2 + 1).min(sh - 1) as usize) * sw_u;
+        let dst_row = (y as usize) * dw_u;
+        for x in 0..dw {
+            let x0 = (x * 2).min(sw - 1) as usize;
+            let x1 = (x * 2 + 1).min(sw - 1) as usize;
+            out[dst_row + x as usize] = avg4_argb(src[r0 + x0], src[r0 + x1], src[r1 + x0], src[r1 + x1]);
+        }
+    }
 }
 
 /// 2x2 box filter from a `(sw, sh)` level into the next `(dw, dh)` level (odd edges clamp).
 fn downsample_box_argb(src: &[u32], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u32> {
     let mut out = vec![0u32; (dw as usize) * (dh as usize)];
-    for y in 0..dh {
-        let y0 = (y * 2).min(sh - 1);
-        let y1 = (y * 2 + 1).min(sh - 1);
-        for x in 0..dw {
-            let x0 = (x * 2).min(sw - 1);
-            let x1 = (x * 2 + 1).min(sw - 1);
-            let mut sum = [0u32; 4];
-            for (sx, sy) in [(x0, y0), (x1, y0), (x0, y1), (x1, y1)] {
-                let c = unpack_argb(src[(sy * sw + sx) as usize]);
-                for k in 0..4 {
-                    sum[k] += c[k];
-                }
-            }
-            out[(y * dw + x) as usize] = pack_avg_argb(sum, 4);
-        }
-    }
+    downsample_box_into_argb(src, sw, sh, &mut out, dw, dh);
     out
 }
 
@@ -1735,30 +1760,24 @@ fn downsample_box_region_argb(
 ) -> usize {
     let [x0, y0, x1, y1] = rect;
     let out_len = ((x1 - x0) * (y1 - y0)) as usize;
-    packed_out.clear();
-    packed_out.reserve(out_len);
-    let mut reads = 0usize;
+    packed_out.resize(out_len, 0);
+    let sw_u = sw as usize;
+    let dw_u = dw as usize;
+    let mut out_idx = 0usize;
     for y in y0..y1 {
-        let sy0 = (y * 2).min(sh - 1);
-        let sy1 = (y * 2 + 1).min(sh - 1);
-        let dst_row = (y * dw) as usize;
+        let r0 = ((y * 2).min(sh - 1) as usize) * sw_u;
+        let r1 = ((y * 2 + 1).min(sh - 1) as usize) * sw_u;
+        let dst_row = (y as usize) * dw_u;
         for x in x0..x1 {
-            let sx0 = (x * 2).min(sw - 1);
-            let sx1 = (x * 2 + 1).min(sw - 1);
-            let mut sum = [0u32; 4];
-            for (sx, sy) in [(sx0, sy0), (sx1, sy0), (sx0, sy1), (sx1, sy1)] {
-                let c = unpack_argb(src[(sy * sw + sx) as usize]);
-                for k in 0..4 {
-                    sum[k] += c[k];
-                }
-                reads += 1;
-            }
-            let px = pack_avg_argb(sum, 4);
+            let sx0 = (x * 2).min(sw - 1) as usize;
+            let sx1 = (x * 2 + 1).min(sw - 1) as usize;
+            let px = avg4_argb(src[r0 + sx0], src[r0 + sx1], src[r1 + sx0], src[r1 + sx1]);
             dst[dst_row + x as usize] = px;
-            packed_out.push(px);
+            packed_out[out_idx] = px;
+            out_idx += 1;
         }
     }
-    reads
+    out_len * 4
 }
 
 #[cfg(test)]

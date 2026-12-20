@@ -218,7 +218,9 @@ impl EditOverlayCache {
             // skips internal quad/n-gon triangulation diagonals shared within the same `tri_to_face` ID!
             let tc = mesh.geom.tri_count();
             let has_poly_faces = mesh.geom.tri_to_face.len() == tc
-                && mesh.geom.tri_to_face.iter().enumerate().any(|(i, &f)| i > 0 && f == mesh.geom.tri_to_face[i - 1]);
+                && mesh.geom.tri_to_face.iter().enumerate().any(|(i, &f)| {
+                    (i > 0 && f == mesh.geom.tri_to_face[i - 1]) || f != i as u32
+                });
             let mut internal_diags: std::collections::HashSet<(u32, u32, u32)> = std::collections::HashSet::new();
             if has_poly_faces {
                 let mut seen: std::collections::HashSet<(u32, u32, u32)> = std::collections::HashSet::with_capacity(tc * 2);
@@ -703,6 +705,9 @@ impl SurfaceRenderCache {
 
         self.dirty_render_full = true;
         self.dirty_render_ranges.clear();
+        mesh.dirty.flags = crate::dirty::DirtyFlags(
+            mesh.dirty.flags.0 & !crate::dirty::DirtyFlags::UVS.0,
+        );
         self.cached_geom_gen = ggen;
         self.cached_topo_gen = tgen;
         self.cached_attr_gen = agen;
@@ -1173,7 +1178,9 @@ impl UvOverlayCache {
             let has_poly_faces = !dense_uv_preview
                 && topo_ref.is_none()
                 && mesh.geom.tri_to_face.len() == tc
-                && mesh.geom.tri_to_face.iter().enumerate().any(|(i, &f)| i > 0 && f == mesh.geom.tri_to_face[i - 1]);
+                && mesh.geom.tri_to_face.iter().enumerate().any(|(i, &f)| {
+                    (i > 0 && f == mesh.geom.tri_to_face[i - 1]) || f != i as u32
+                });
             let mut internal_diags: std::collections::HashSet<(u32, u32, u32)> = std::collections::HashSet::new();
             if has_poly_faces {
                 let mut seen: std::collections::HashSet<(u32, u32, u32)> = std::collections::HashSet::with_capacity(tc * 2);

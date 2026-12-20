@@ -319,6 +319,15 @@ pub fn mirror_mesh(
     push_undo("Mirror Mesh", geom, &Some(topo.clone()), attrs, undo);
 
     if bisect_first {
+        // Snap near-seam vertices onto the mirror plane before bisecting so edges crossing near zero
+        // do not produce micro-sliver duplicate seam vertices.
+        for v in 0..geom.vertex_count() {
+            let mut p = geom.vertex_pos(v as u32);
+            if p[ax].abs() <= weld_threshold {
+                p[ax] = 0.0;
+                geom.set_vertex_pos(v as u32, p);
+            }
+        }
         let mut normal = [0.0f32; 3];
         normal[ax] = 1.0;
         bisect_plane(geom, topo, attrs, pbvh, dirty, None, [0.0; 3], normal, true, false, false);
@@ -348,6 +357,9 @@ pub fn mirror_mesh(
     }
 
     for poly in &orig_faces {
+        if poly.iter().all(|&v| mirror_map[v as usize] == v) {
+            continue;
+        }
         // Flip winding on mirrored side so normals stay outward!
         let mirrored: Vec<u32> = poly.iter().rev().map(|&v| mirror_map[v as usize]).collect();
         topo.add_face(&mirrored);

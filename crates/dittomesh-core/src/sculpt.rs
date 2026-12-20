@@ -837,6 +837,29 @@ impl SculptStroke {
         }
 
         if total_modified > 0 {
+            if !matches!(
+                params.kind,
+                BrushKind::Mask
+                    | BrushKind::WeightPaint
+                    | BrushKind::FaceSet
+                    | BrushKind::VertexPaint
+                    | BrushKind::PaintSmear
+            ) && attrs.get_f32(AttrDomain::Mesh, "auto_smooth_cos").is_none()
+            {
+                if let AttrColumn::F32(col) = attrs.ensure_column(
+                    AttrDomain::Mesh,
+                    "auto_smooth_cos",
+                    AttrType::F32,
+                    1,
+                ) {
+                    if col.is_empty() {
+                        col.push(-1.1);
+                    } else {
+                        col[0] = -1.1;
+                    }
+                }
+                dirty.attribute_generation = dirty.attribute_generation.wrapping_add(1);
+            }
             pbvh.refit_leaves(&touched_leaves);
             DirtyTracker::coalesce_ranges(&mut dirty_ranges);
             let boundary_ranges = if geom.adjacency.vert_tris_valid
@@ -2180,6 +2203,183 @@ mod sculpt_symmetry_tests {
                     && mesh.geom.nz[v].is_finite(),
                 "Non-finite vertex/normal at {v}"
             );
+        }
+    }
+
+    #[test]
+    fn sculpted_steep_bump_keeps_smooth_normals_across_all_modes_and_cube_stays_sharp() {
+        use std::collections::HashMap;
+        use crate::MeshMode;
+        use crate::primitives::{make_cube, make_quad_sphere};
+        use crate::viewport::SurfaceRenderCache;
+
+        let decode_oct = |packed: u32| -> [f32; 3] {
+            let ix = (packed & 0xFFFF) as u16 as i16;
+            let iz = ((packed >> 16) & 0xFFFF) as u16 as i16;
+            let mut ex = (ix as f32 / 32767.0).clamp(-1.0, 1.0);
+            let mut ez = (iz as f32 / 32767.0).clamp(-1.0, 1.0);
+            let ny = 1.0 - ex.abs() - ez.abs();
+            if ny < 0.0 {
+                let sx = if ex >= 0.0 { 1.0 } else { -1.0 };
+                let sz = if ez >= 0.0 { 1.0 } else { -1.0 };
+                let tx = (1.0 - ez.abs()) * sx;
+                let tz = (1.0 - ex.abs()) * sz;
+                ex = tx;
+                ez = tz;
+            }
+            let len = (ex * ex + ny * ny + ez * ez).sqrt();
+            if len > 1e-6 {
+                [ex / len, ny / len, ez / len]
+            } else {
+                [0.0, 1.0, 0.0]
+            }
+        };
+
+        let max_adjacent_face_angle_deg = |g: &GeometryStore| -> f32 {
+            let tc = g.tri_count();
+            let mut tri_n = vec![[0.0f32; 3]; tc];
+            let mut edge_map: HashMap<(u32, u32), Vec<usize>> = HashMap::with_capacity(tc * 2);
+            for t in 0..tc {
+                let b = t * 3;
+                let (a, bb, c) = (g.tri_indices[b], g.tri_indices[b + 1], g.tri_indices[b + 2]);
+                let p0 = [g.px[a as usize], g.py[a as usize], g.pz[a as usize]];
+                let p1 = [g.px[bb as usize], g.py[bb as usize], g.pz[bb as usize]];
+                let p2 = [g.px[c as usize], g.py[c as usize], g.pz[c as usize]];
+                let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+                let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+                let n = [
+                    e1[1] * e2[2] - e1[2] * e2[1],
+                    e1[2] * e2[0] - e1[0] * e2[2],
+                    e1[0] * e2[1] - e1[1] * e2[0],
+                ];
+                let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt().max(1e-12);
+                tri_n[t] = [n[0] / l, n[1] / l, n[2] / l];
+                for (u, v) in [(a, bb), (bb, c), (c, a)] {
+                    let k = if u < v { (u, v) } else { (v, u) };
+                    edge_map.entry(k).or_default().push(t);
+                }
+            }
+            let mut max_deg = 0.0f32;
+            for tris in edge_map.values() {
+                if tris.len() == 2 {
+                    let n0 = tri_n[tris[0]];
+                    let n1 = tri_n[tris[1]];
+                    let d = (n0[0] * n1[0] + n0[1] * n1[1] + n0[2] * n1[2]).clamp(-1.0, 1.0);
+                    max_deg = max_deg.max(d.acos().to_degrees());
+                }
+            }
+            max_deg
+        };
+
+        for use_dyntopo in [false, true] {
+            let mut mesh = make_quad_sphere(1.0, 16);
+            // Align initial untouched normals to exact area-weighted reference so every vertex can be verified to < 1e-4.
+            mesh.geom.recompute_normals_full();
+            mesh.set_mode(MeshMode::Sculpt);
+            mesh.ensure_pbvh(true);
+            let mut sc = SurfaceRenderCache::default();
+            sc.sync(&mut mesh);
+            mesh.clear_gpu_dirty_ranges();
+
+            // Sculpt a steep protruding bump (> 60° adjacent face angle!) at +Z pole.
+            mesh.begin_sculpt_stroke(BrushKind::Draw, [0.0, 0.0, 1.0]);
+            for _step in 0..14 {
+                let tip_z = mesh.geom.pz.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let c = [0.0, 0.0, tip_z];
+                if use_dyntopo {
+                    let _ = mesh.dyntopo_refine_in_sphere(c, 0.32, 0.06);
+                }
+                let res = mesh.sculpt_dab(
+                    c,
+                    [0.0, 0.0, 1.0],
+                    BrushParams {
+                        kind: BrushKind::Draw,
+                        radius: 0.30,
+                        strength: 0.95,
+                        falloff: FalloffCurve::Sharp,
+                        ..Default::default()
+                    },
+                );
+                assert!(res.modified_vertices > 0);
+                sc.sync(&mut mesh);
+                mesh.clear_gpu_dirty_ranges();
+            }
+            mesh.end_sculpt_stroke();
+
+            let max_ang = max_adjacent_face_angle_deg(&mesh.geom);
+            assert!(
+                max_ang > 60.0,
+                "use_dyntopo={use_dyntopo}: sculpted bump must exceed 60° dihedral angle to test crease splitting, got {max_ang:.1}°"
+            );
+
+            // Reference full area-weighted normals.
+            let mut ref_geom = mesh.geom.clone();
+            ref_geom.recompute_normals_full();
+
+            for mode in [MeshMode::Sculpt, MeshMode::Object, MeshMode::Edit, MeshMode::Paint] {
+                mesh.set_mode(mode);
+                sc.sync(&mut mesh);
+                assert_eq!(sc.vertices.len(), sc.source_verts.len());
+
+                // 1. ZERO sharp/split normals: every render vertex sharing the same mesh vertex MUST have identical oct_normal!
+                let mut seen_oct: HashMap<u32, u32> = HashMap::with_capacity(mesh.geom.vertex_count());
+                for (rv, &sv) in sc.source_verts.iter().enumerate() {
+                    let oct = sc.vertices[rv].oct_normal;
+                    if let Some(&prev_oct) = seen_oct.get(&sv) {
+                        assert_eq!(
+                            oct, prev_oct,
+                            "use_dyntopo={use_dyntopo}, mode={mode:?}: sharp/split normal detected at source vert {sv}!"
+                        );
+                    } else {
+                        seen_oct.insert(sv, oct);
+                    }
+                    let n = decode_oct(oct);
+                    let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+                    assert!(
+                        len > 0.99,
+                        "use_dyntopo={use_dyntopo}, mode={mode:?}: non-unit normal at rv {rv} (len={len})"
+                    );
+                    let vi = sv as usize;
+                    let rx = ref_geom.nx[vi];
+                    let ry = ref_geom.ny[vi];
+                    let rz = ref_geom.nz[vi];
+                    let err = (n[0] - rx).abs().max((n[1] - ry).abs()).max((n[2] - rz).abs());
+                    assert!(
+                        err < 1e-4,
+                        "use_dyntopo={use_dyntopo}, mode={mode:?}: render normal mismatch at vert {vi}: got {n:?} vs ref [{rx}, {ry}, {rz}] (err={err})"
+                    );
+                }
+            }
+        }
+
+        // Regression check: hard-surface cube MUST keep crisp 90° split normals in Object & Edit modes!
+        let mut cube = make_cube(1.0);
+        let mut cube_sc = SurfaceRenderCache::default();
+        for mode in [MeshMode::Object, MeshMode::Edit] {
+            cube.set_mode(mode);
+            cube_sc.sync(&mut cube);
+            assert_eq!(
+                cube_sc.vertices.len(),
+                24,
+                "Hard-surface cube in {mode:?} mode must keep 24 split render vertices (3 crisp normals per corner), got {}",
+                cube_sc.vertices.len()
+            );
+            let mut per_vert: HashMap<u32, Vec<u32>> = HashMap::new();
+            for (rv, &sv) in cube_sc.source_verts.iter().enumerate() {
+                per_vert.entry(sv).or_default().push(cube_sc.vertices[rv].oct_normal);
+            }
+            for (sv, octs) in &per_vert {
+                assert_eq!(
+                    octs.len(),
+                    3,
+                    "Cube corner {sv} in {mode:?} mode must have 3 split normals, got {}",
+                    octs.len()
+                );
+                assert!(
+                    octs[0] != octs[1] && octs[1] != octs[2] && octs[0] != octs[2],
+                    "Cube corner {sv} in {mode:?} mode must have 3 distinct face normals"
+                );
+            }
         }
     }
 }

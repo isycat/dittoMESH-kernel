@@ -1738,7 +1738,7 @@ pub fn randomize_vertices(
 }
 
 /// Blender 5 **Symmetrize Mesh** (with built-in auto-merge): bisects along `axis`, mirrors positive
-/// half (or negative if `neg_to_pos`) to the opposite side, and welds the symmetry seam!
+/// half to the opposite side, and welds the symmetry seam!
 #[allow(clippy::too_many_arguments)]
 pub fn symmetrize_mesh(
     geom: &mut GeometryStore,
@@ -1750,7 +1750,351 @@ pub fn symmetrize_mesh(
     axis: u32,
     weld_threshold: f32,
 ) -> EditResult {
-    edit_ops::mirror_mesh(geom, topo, attrs, pbvh, dirty, undo, axis.min(2), true, weld_threshold.max(1e-4))
+    symmetrize_mesh_with_symmetry(
+        geom,
+        topo,
+        attrs,
+        pbvh,
+        dirty,
+        undo,
+        1u32 << axis.min(2),
+        1,
+        1,
+        [0.0, 0.0, 0.0],
+        weld_threshold,
+    )
+}
+
+/// Generalized **Symmetrize Mesh** supporting any combination of planar mirror planes (`axis_mask`:
+/// bit 0 = X/YZ, bit 1 = Y/XZ, bit 2 = Z/XY) and N-fold rotational symmetry (`radial_axis`: 0=X,
+/// 1=Y, 2=Z; `radial_count`: 2..=16) around an arbitrary mesh-local `origin`, in a single undo step.
+#[allow(clippy::too_many_arguments)]
+pub fn symmetrize_mesh_with_symmetry(
+    geom: &mut GeometryStore,
+    topo: &mut HalfEdgeMesh,
+    attrs: &mut AttributeStore,
+    pbvh: &mut Pbvh,
+    dirty: &mut DirtyTracker,
+    undo: Option<&mut UndoStack>,
+    axis_mask: u32,
+    radial_axis: u32,
+    radial_count: u32,
+    origin: [f32; 3],
+    weld_threshold: f32,
+) -> EditResult {
+    let planar_mask = axis_mask & 0b111;
+    let radial_n = if radial_count >= 2 { radial_count.clamp(2, 16) } else { 1 };
+    let cur_res = EditResult {
+        vert_count: geom.vertex_count() as u32,
+        edge_count: topo.live_edge_count() as u32,
+        face_count: topo.live_face_count() as u32,
+        tri_count: geom.tri_count() as u32,
+    };
+    if geom.vertex_count() == 0 || topo.live_face_count() == 0 || (planar_mask == 0 && radial_n <= 1) {
+        return cur_res;
+    }
+
+    if let Some(u) = undo {
+        u.push(UndoEntry::FullSnapshot {
+            label: "Symmetrize",
+            geom: geom.clone(),
+            topo: Some(topo.clone()),
+            attrs: attrs.clone(),
+        });
+    }
+
+    let o = [
+        if origin[0].is_finite() { origin[0] } else { 0.0 },
+        if origin[1].is_finite() { origin[1] } else { 0.0 },
+        if origin[2].is_finite() { origin[2] } else { 0.0 },
+    ];
+    let has_origin = o[0] != 0.0 || o[1] != 0.0 || o[2] != 0.0;
+    if has_origin {
+        shift_geom(geom, [-o[0], -o[1], -o[2]]);
+    }
+
+    let weld_tol = weld_threshold.max(1e-4);
+    let mut res = cur_res;
+    for ax in 0..3u32 {
+        if (planar_mask & (1 << ax)) != 0 {
+            res = edit_ops::mirror_mesh(geom, topo, attrs, pbvh, dirty, None, ax, true, weld_tol);
+        }
+    }
+
+    if radial_n >= 2 {
+        res = symmetrize_radial(geom, topo, attrs, pbvh, dirty, radial_axis.min(2), radial_n, weld_tol);
+    }
+
+    if has_origin {
+        shift_geom(geom, o);
+        geom.recompute_aabb();
+        pbvh.invalidate();
+        dirty.mark_all_dirty(geom.vertex_count() as u32);
+    }
+
+    res
+}
+
+#[inline]
+fn shift_geom(geom: &mut GeometryStore, delta: [f32; 3]) {
+    for v in 0..geom.vertex_count() {
+        geom.px[v] += delta[0];
+        geom.py[v] += delta[1];
+        geom.pz[v] += delta[2];
+    }
+}
+
+/// Projects `p` into the right-handed orthonormal frame `(u, v, w)` around `radial_axis`
+/// matching `sculpt.rs` and `GpuSymmetryPlaneBatch.kt` (`U × V = +axis`).
+#[inline]
+fn to_radial_frame(radial_axis: u32, p: [f32; 3]) -> (f32, f32, f32) {
+    match radial_axis {
+        0 => (p[1], p[2], p[0]),
+        1 => (p[0], -p[2], p[1]),
+        _ => (p[0], p[1], p[2]),
+    }
+}
+
+#[inline]
+fn from_radial_frame(radial_axis: u32, u: f32, v: f32, w: f32) -> [f32; 3] {
+    match radial_axis {
+        0 => [w, u, v],
+        1 => [u, w, -v],
+        _ => [u, v, w],
+    }
+}
+
+/// Exact Sutherland-Hodgman polygon clip against half-space `dot(p, normal) >= 0`.
+fn clip_poly_halfspace(pts: &[[f32; 3]], normal: [f32; 3], eps: f32) -> Vec<[f32; 3]> {
+    let n = pts.len();
+    if n < 3 {
+        return Vec::new();
+    }
+    let mut out: Vec<[f32; 3]> = Vec::with_capacity(n + 2);
+    let snap_to_plane = |p: [f32; 3]| -> [f32; 3] {
+        let d = dot3(p, normal);
+        [p[0] - d * normal[0], p[1] - d * normal[1], p[2] - d * normal[2]]
+    };
+    let push_dedup = |dst: &mut Vec<[f32; 3]>, p: [f32; 3]| {
+        if dst.last().is_none_or(|&prev| dist_sq(prev, p) > 1e-12) {
+            dst.push(p);
+        }
+    };
+
+    for i in 0..n {
+        let a = pts[i];
+        let b = pts[(i + 1) % n];
+        let da = dot3(a, normal);
+        let db = dot3(b, normal);
+        let a_in = da >= -eps;
+        let b_in = db >= -eps;
+
+        if a_in {
+            if b_in {
+                push_dedup(&mut out, if db.abs() <= eps { snap_to_plane(b) } else { b });
+            } else if da > eps {
+                let t = da / (da - db);
+                let mid = snap_to_plane([
+                    a[0] + (b[0] - a[0]) * t,
+                    a[1] + (b[1] - a[1]) * t,
+                    a[2] + (b[2] - a[2]) * t,
+                ]);
+                push_dedup(&mut out, mid);
+            }
+        } else if b_in {
+            if db > eps {
+                let t = da / (da - db);
+                let mid = snap_to_plane([
+                    a[0] + (b[0] - a[0]) * t,
+                    a[1] + (b[1] - a[1]) * t,
+                    a[2] + (b[2] - a[2]) * t,
+                ]);
+                push_dedup(&mut out, mid);
+                push_dedup(&mut out, b);
+            } else {
+                push_dedup(&mut out, snap_to_plane(b));
+            }
+        }
+    }
+
+    if out.len() >= 2 && dist_sq(out[0], *out.last().unwrap()) <= 1e-12 {
+        out.pop();
+    }
+    if out.len() < 3 {
+        out.clear();
+    }
+    out
+}
+
+#[inline]
+fn poly_area_sq(pts: &[[f32; 3]]) -> f32 {
+    let n = pts.len();
+    if n < 3 {
+        return 0.0;
+    }
+    let (mut nx, mut ny, mut nz) = (0.0f32, 0.0f32, 0.0f32);
+    for i in 0..n {
+        let a = pts[i];
+        let b = pts[(i + 1) % n];
+        nx += (a[1] - b[1]) * (a[2] + b[2]);
+        ny += (a[2] - b[2]) * (a[0] + b[0]);
+        nz += (a[0] - b[0]) * (a[1] + b[1]);
+    }
+    nx * nx + ny * ny + nz * nz
+}
+
+fn same_cyclic_orientation(a: &[u32], b: &[u32]) -> bool {
+    let m = a.len();
+    if m != b.len() || m < 3 {
+        return false;
+    }
+    let Some(pos) = b.iter().position(|&v| v == a[0]) else {
+        return false;
+    };
+    b[(pos + 1) % m] == a[1]
+}
+
+fn weld_spatial_vertex(
+    welded_pos: &mut Vec<[f32; 3]>,
+    grid: &mut HashMap<(i32, i32, i32), Vec<u32>>,
+    p: [f32; 3],
+    inv_cell: f32,
+    weld_tol2: f32,
+) -> u32 {
+    let cx = (p[0] * inv_cell).floor() as i32;
+    let cy = (p[1] * inv_cell).floor() as i32;
+    let cz = (p[2] * inv_cell).floor() as i32;
+    let mut best_id = NONE;
+    let mut best_d2 = weld_tol2;
+    for dx in -1..=1 {
+        for dy in -1..=1 {
+            for dz in -1..=1 {
+                if let Some(bucket) = grid.get(&(cx + dx, cy + dy, cz + dz)) {
+                    for &vid in bucket {
+                        let d2 = dist_sq(welded_pos[vid as usize], p);
+                        if d2 <= best_d2 {
+                            best_d2 = d2;
+                            best_id = vid;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if best_id != NONE {
+        best_id
+    } else {
+        let id = welded_pos.len() as u32;
+        welded_pos.push(p);
+        grid.entry((cx, cy, cz)).or_default().push(id);
+        id
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn symmetrize_radial(
+    geom: &mut GeometryStore,
+    topo: &mut HalfEdgeMesh,
+    attrs: &mut AttributeStore,
+    pbvh: &mut Pbvh,
+    dirty: &mut DirtyTracker,
+    radial_axis: u32,
+    radial_count: u32,
+    weld_tol: f32,
+) -> EditResult {
+    let (positions, polys) = extract_polys(geom, topo);
+    if polys.is_empty() {
+        return EditResult {
+            vert_count: geom.vertex_count() as u32,
+            edge_count: topo.live_edge_count() as u32,
+            face_count: topo.live_face_count() as u32,
+            tri_count: geom.tri_count() as u32,
+        };
+    }
+
+    let alpha = std::f32::consts::TAU / radial_count as f32;
+    let n0 = from_radial_frame(radial_axis, 0.0, 1.0, 0.0);
+    let n1 = from_radial_frame(radial_axis, alpha.sin(), -alpha.cos(), 0.0);
+    let clip_eps = 1e-6f32;
+
+    let mut wedge_polys: Vec<Vec<[f32; 3]>> = Vec::with_capacity(polys.len());
+    for poly in &polys {
+        let pts: Vec<[f32; 3]> = poly.iter().map(|&v| positions[v as usize]).collect();
+        let clipped0 = clip_poly_halfspace(&pts, n0, clip_eps);
+        if clipped0.len() < 3 {
+            continue;
+        }
+        let clipped = if radial_count >= 3 {
+            clip_poly_halfspace(&clipped0, n1, clip_eps)
+        } else {
+            clipped0
+        };
+        if clipped.len() >= 3 && poly_area_sq(&clipped) > 1e-12 {
+            wedge_polys.push(clipped);
+        }
+    }
+
+    let weld_tol2 = weld_tol * weld_tol;
+    let inv_cell = 1.0 / weld_tol;
+    let mut welded_pos: Vec<[f32; 3]> = Vec::with_capacity(positions.len());
+    let mut grid: HashMap<(i32, i32, i32), Vec<u32>> = HashMap::with_capacity(positions.len());
+
+    let mut out_polys: Vec<Option<Vec<u32>>> = Vec::with_capacity(wedge_polys.len() * radial_count as usize);
+    let mut face_map: HashMap<Vec<u32>, usize> = HashMap::with_capacity(wedge_polys.len() * radial_count as usize);
+
+    for k in 0..radial_count {
+        let ang = k as f32 * alpha;
+        let (s, c) = ang.sin_cos();
+        for wpoly in &wedge_polys {
+            let mut ring: Vec<u32> = Vec::with_capacity(wpoly.len());
+            for &pt in wpoly {
+                let (u, v, w) = to_radial_frame(radial_axis, pt);
+                let rp = if u * u + v * v <= weld_tol2 {
+                    from_radial_frame(radial_axis, 0.0, 0.0, w)
+                } else {
+                    from_radial_frame(radial_axis, c * u - s * v, s * u + c * v, w)
+                };
+                let vid = weld_spatial_vertex(&mut welded_pos, &mut grid, rp, inv_cell, weld_tol2);
+                if ring.last().copied() != Some(vid) {
+                    ring.push(vid);
+                }
+            }
+            if ring.len() >= 2 && ring.first() == ring.last() {
+                ring.pop();
+            }
+            let mut uniq: Vec<u32> = Vec::with_capacity(ring.len());
+            for vid in ring {
+                if !uniq.contains(&vid) {
+                    uniq.push(vid);
+                }
+            }
+            if uniq.len() < 3 {
+                continue;
+            }
+            let rpts: Vec<[f32; 3]> = uniq.iter().map(|&v| welded_pos[v as usize]).collect();
+            if poly_area_sq(&rpts) <= 1e-12 {
+                continue;
+            }
+            let mut key = uniq.clone();
+            key.sort_unstable();
+            if let Some(&prev_idx) = face_map.get(&key) {
+                if let Some(prev_poly) = &out_polys[prev_idx]
+                    && !same_cyclic_orientation(prev_poly, &uniq)
+                {
+                    // Opposite-winding coincident seam faces cancel into a clean manifold interior!
+                    out_polys[prev_idx] = None;
+                    face_map.remove(&key);
+                }
+            } else {
+                let idx = out_polys.len();
+                out_polys.push(Some(uniq));
+                face_map.insert(key, idx);
+            }
+        }
+    }
+
+    let final_polys: Vec<Vec<u32>> = out_polys.into_iter().flatten().collect();
+    compact_and_rebuild(geom, topo, attrs, pbvh, dirty, welded_pos, final_polys)
 }
 
 // ============================================================================
@@ -2315,4 +2659,191 @@ fn tri_normal(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> [f32; 3] {
     let cr = cross3(sub3(b, a), sub3(c, a));
     let l = dot3(cr, cr).sqrt().max(1e-12);
     [cr[0] / l, cr[1] / l, cr[2] / l]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::primitives::{make_cube, make_uv_sphere};
+    use crate::scene::Mesh;
+
+    fn assert_watertight_manifold(mesh: &Mesh, label: &str) {
+        let topo = mesh.topo.as_ref().expect("topology must exist");
+        assert!(topo.live_face_count() > 0, "{label}: expected live faces");
+        let mut non_manifold = 0usize;
+        for e in topo.edge_alive.iter_ones() {
+            if topo.edge_radial_count(e) != 2 {
+                non_manifold += 1;
+            }
+        }
+        assert_eq!(non_manifold, 0, "{label}: expected watertight manifold, found {non_manifold} non-manifold/boundary edges");
+    }
+
+    fn assert_planar_symmetric(mesh: &Mesh, axis_mask: u32, origin: [f32; 3], tol: f32, label: &str) {
+        let vc = mesh.geom.vertex_count();
+        assert!(vc > 0, "{label}: empty mesh");
+        for ax in 0..3usize {
+            if (axis_mask & (1 << ax)) == 0 {
+                continue;
+            }
+            for v in 0..vc {
+                let p = [mesh.geom.px[v], mesh.geom.py[v], mesh.geom.pz[v]];
+                let mut mp = p;
+                mp[ax] = 2.0 * origin[ax] - p[ax];
+                let min_d = (0..vc)
+                    .map(|u| dist_sq([mesh.geom.px[u], mesh.geom.py[u], mesh.geom.pz[u]], mp).sqrt())
+                    .fold(f32::INFINITY, f32::min);
+                assert!(min_d <= tol, "{label}: vertex {v} {p:?} missing mirror on axis {ax} (min_d={min_d})");
+            }
+        }
+    }
+
+    fn assert_rotational_symmetric(mesh: &Mesh, radial_axis: u32, radial_count: u32, origin: [f32; 3], tol: f32, label: &str) {
+        let vc = mesh.geom.vertex_count();
+        assert!(vc > 0, "{label}: empty mesh");
+        let alpha = std::f32::consts::TAU / radial_count as f32;
+        for v in 0..vc {
+            let rel = [
+                mesh.geom.px[v] - origin[0],
+                mesh.geom.py[v] - origin[1],
+                mesh.geom.pz[v] - origin[2],
+            ];
+            let (u, vc_c, w) = to_radial_frame(radial_axis, rel);
+            for k in 1..radial_count {
+                let (s, c) = (k as f32 * alpha).sin_cos();
+                let r_rel = from_radial_frame(radial_axis, c * u - s * vc_c, s * u + c * vc_c, w);
+                let target = [r_rel[0] + origin[0], r_rel[1] + origin[1], r_rel[2] + origin[2]];
+                let min_d = (0..vc)
+                    .map(|j| dist_sq([mesh.geom.px[j], mesh.geom.py[j], mesh.geom.pz[j]], target).sqrt())
+                    .fold(f32::INFINITY, f32::min);
+                assert!(
+                    min_d <= tol,
+                    "{label}: vertex {v} missing rot k={k}/{radial_count} around axis {radial_axis} (min_d={min_d})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn symmetrize_single_plane_x_y_z_watertight_and_symmetric() {
+        for ax in 0..3u32 {
+            let mut mesh = make_uv_sphere(1.0, 24, 16);
+            for v in 0..mesh.geom.vertex_count() {
+                let coord = match ax {
+                    0 => mesh.geom.px[v],
+                    1 => mesh.geom.py[v],
+                    _ => mesh.geom.pz[v],
+                };
+                if coord > 0.3 {
+                    mesh.geom.px[v] *= 1.3;
+                    mesh.geom.py[v] *= 1.3;
+                    mesh.geom.pz[v] *= 1.3;
+                }
+            }
+            let res = mesh.symmetrize_mesh_with_symmetry(1u32 << ax, 1, 1, [0.0; 3], 1e-3);
+            assert!(res.face_count > 0);
+            assert_watertight_manifold(&mesh, &format!("planar axis {ax}"));
+            assert_planar_symmetric(&mesh, 1u32 << ax, [0.0; 3], 1e-3, &format!("planar axis {ax}"));
+            // Both positive and negative sides must now carry the 1.3x bulge.
+            let min_c = (0..mesh.geom.vertex_count())
+                .map(|v| match ax { 0 => mesh.geom.px[v], 1 => mesh.geom.py[v], _ => mesh.geom.pz[v] })
+                .fold(f32::INFINITY, f32::min);
+            assert!(min_c < -1.2, "axis {ax}: negative half should mirror the +1.3x bulge, got min={min_c}");
+        }
+    }
+
+    #[test]
+    fn symmetrize_multi_plane_xy_and_xyz_with_origin_and_single_undo() {
+        let origin = [1.5, -0.75, 2.25];
+        for (mask, name) in [(0b011u32, "XY"), (0b111u32, "XYZ")] {
+            let mut mesh = make_cube(2.0);
+            for v in 0..mesh.geom.vertex_count() {
+                mesh.geom.px[v] += origin[0];
+                mesh.geom.py[v] += origin[1];
+                mesh.geom.pz[v] += origin[2];
+                if mesh.geom.px[v] > origin[0] && mesh.geom.py[v] > origin[1] && mesh.geom.pz[v] > origin[2] {
+                    mesh.geom.px[v] += 0.4;
+                    mesh.geom.py[v] += 0.25;
+                    mesh.geom.pz[v] += 0.15;
+                }
+            }
+            let before_vc = mesh.geom.vertex_count();
+            let before_px = mesh.geom.px.clone();
+
+            mesh.symmetrize_mesh_with_symmetry(mask, 1, 1, origin, 1e-3);
+            assert_watertight_manifold(&mesh, name);
+            assert_planar_symmetric(&mesh, mask, origin, 1e-3, name);
+
+            // Single undo step must restore the entire multi-plane symmetrize cleanly!
+            assert!(mesh.undo(), "{name}: expected undo to succeed");
+            assert_eq!(mesh.geom.vertex_count(), before_vc, "{name}: undo must restore original vertex count");
+            assert_eq!(mesh.geom.px, before_px, "{name}: undo must restore original vertex coordinates");
+        }
+    }
+
+    #[test]
+    fn symmetrize_rotational_3_fold_and_6_fold_around_y_and_z() {
+        for &n_fold in &[3u32, 6u32] {
+            // Around Y (axis 1) with non-zero origin
+            let origin = [0.75, -0.5, 1.25];
+            let mut mesh_y = make_uv_sphere(1.0, 36, 18);
+            let alpha = std::f32::consts::TAU / n_fold as f32;
+            for v in 0..mesh_y.geom.vertex_count() {
+                let p = [mesh_y.geom.px[v], mesh_y.geom.py[v], mesh_y.geom.pz[v]];
+                let (u, vc_c, w) = to_radial_frame(1, p);
+                let ang = vc_c.atan2(u).rem_euclid(std::f32::consts::TAU);
+                if ang > alpha * 0.2 && ang < alpha * 0.8 && w.abs() < 0.4 {
+                    mesh_y.geom.px[v] *= 1.35;
+                    mesh_y.geom.pz[v] *= 1.35;
+                }
+                mesh_y.geom.px[v] += origin[0];
+                mesh_y.geom.py[v] += origin[1];
+                mesh_y.geom.pz[v] += origin[2];
+            }
+            mesh_y.symmetrize_mesh_with_symmetry(0, 1, n_fold, origin, 1e-3);
+            assert_watertight_manifold(&mesh_y, &format!("{n_fold}x Y"));
+            assert_rotational_symmetric(&mesh_y, 1, n_fold, origin, 1e-3, &format!("{n_fold}x Y"));
+
+            // Every sector must now have vertices pushed out to ~1.35 radius!
+            let mut sector_max_r = vec![0.0f32; n_fold as usize];
+            for v in 0..mesh_y.geom.vertex_count() {
+                let rel = [
+                    mesh_y.geom.px[v] - origin[0],
+                    mesh_y.geom.py[v] - origin[1],
+                    mesh_y.geom.pz[v] - origin[2],
+                ];
+                let (u, vc_c, _) = to_radial_frame(1, rel);
+                let r = (u * u + vc_c * vc_c).sqrt();
+                if r > 0.2 {
+                    let ang = vc_c.atan2(u).rem_euclid(std::f32::consts::TAU);
+                    let sec = ((ang / alpha).floor() as usize).min(n_fold as usize - 1);
+                    sector_max_r[sec] = sector_max_r[sec].max(r);
+                }
+            }
+            for (sec, &rmax) in sector_max_r.iter().enumerate() {
+                assert!(rmax > 1.25, "{n_fold}x Y sector {sec} missing replicated bump (max_r={rmax})");
+            }
+
+            // Around Z (axis 2): rotate UV sphere so poles lie on ±Z!
+            let mut mesh_z = make_uv_sphere(1.0, 36, 18);
+            for v in 0..mesh_z.geom.vertex_count() {
+                let x = mesh_z.geom.px[v];
+                let y = mesh_z.geom.py[v];
+                let z = mesh_z.geom.pz[v];
+                // Swap Y -> Z, Z -> -Y so poles sit on ±Z while keeping right-handed outward normals.
+                mesh_z.geom.px[v] = x;
+                mesh_z.geom.py[v] = -z;
+                mesh_z.geom.pz[v] = y;
+                let (u, vc_c, w) = to_radial_frame(2, [mesh_z.geom.px[v], mesh_z.geom.py[v], mesh_z.geom.pz[v]]);
+                let ang = vc_c.atan2(u).rem_euclid(std::f32::consts::TAU);
+                if ang > alpha * 0.2 && ang < alpha * 0.8 && w.abs() < 0.4 {
+                    mesh_z.geom.px[v] *= 1.3;
+                    mesh_z.geom.py[v] *= 1.3;
+                }
+            }
+            mesh_z.symmetrize_mesh_with_symmetry(0, 2, n_fold, [0.0; 3], 1e-3);
+            assert_watertight_manifold(&mesh_z, &format!("{n_fold}x Z"));
+            assert_rotational_symmetric(&mesh_z, 2, n_fold, [0.0; 3], 1e-3, &format!("{n_fold}x Z"));
+        }
+    }
 }
