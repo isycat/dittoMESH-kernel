@@ -21,6 +21,9 @@ use crate::sculpt::FalloffCurve;
 use crate::topology::HalfEdgeMesh;
 use crate::uv::{self, UvIsland};
 
+#[path = "uv_autoseam.rs"]
+mod uv_autoseam;
+
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UvAlignMode {
@@ -1397,86 +1400,14 @@ pub fn uv_reset(geom: &GeometryStore, attrs: &mut AttributeStore, dirty: &mut Di
     tc
 }
 
-/// **Beyond-Blender Auto-Seam**: automatically marks sharp dihedral edges (`angle >= angle_deg`) as `attrs.edge_seam`!
+/// **Topology- & Distortion-Aware Auto-Seam**:
+/// 1. Crisp dihedral creases above `angle_deg` (de-noised against isolated specks).
+/// 2. Weighted topological cut graph (bridges multi-boundary sleeves/cylinders, Erickson–Whittlesey
+///    homotopy basis for tori/handles, hidden geodesic spine + cone branches for closed shells).
+/// 3. Distortion / normal-cone refinement & clean bisection for non-developable disks wrapping > 135°.
+/// 4. Dead-end pruning of non-cone degree-1 hair stubs.
 pub fn uv_auto_seams(geom: &GeometryStore, topo: &HalfEdgeMesh, attrs: &mut AttributeStore, angle_deg: f32) -> u32 {
-    let cos_thresh = angle_deg.to_radians().cos();
-    let mut face_normals: HashMap<u32, [f32; 3]> = HashMap::new();
-    let mut ring = Vec::with_capacity(8);
-    for f in topo.face_alive.iter_ones() {
-        topo.face_vertices(f, &mut ring);
-        if ring.len() < 3 { continue; }
-        let (mut nx, mut ny, mut nz) = (0.0f32, 0.0f32, 0.0f32);
-        for i in 0..ring.len() {
-            let a = ring[i] as usize;
-            let b = ring[(i + 1) % ring.len()] as usize;
-            nx += (geom.py[a] - geom.py[b]) * (geom.pz[a] + geom.pz[b]);
-            ny += (geom.pz[a] - geom.pz[b]) * (geom.px[a] + geom.px[b]);
-            nz += (geom.px[a] - geom.px[b]) * (geom.py[a] + geom.py[b]);
-        }
-        let l = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-12);
-        face_normals.insert(f, [nx / l, ny / l, nz / l]);
-    }
-
-    let mut edge_faces: HashMap<u32, Vec<u32>> = HashMap::new();
-    for f in topo.face_alive.iter_ones() {
-        let start = topo.face_first_he[f as usize];
-        if start == crate::topology::NONE { continue; }
-        let mut h = start;
-        loop {
-            let e = topo.he_edge[h as usize];
-            edge_faces.entry(e).or_default().push(f);
-            h = topo.he_next[h as usize];
-            if h == start || h == crate::topology::NONE { break; }
-        }
-    }
-
-    attrs.edge_seam.resize(topo.total_edge_slots(), false);
-    let mut marked = 0u32;
-    for (e, fs) in edge_faces {
-        if fs.len() == 2 {
-            if let (Some(&n0), Some(&n1)) = (face_normals.get(&fs[0]), face_normals.get(&fs[1])) {
-                let dot = n0[0] * n1[0] + n0[1] * n1[1] + n0[2] * n1[2];
-                if dot <= cos_thresh {
-                    attrs.edge_seam.set(e as usize, true);
-                    marked += 1;
-                }
-            }
-        }
-    }
-    // For smooth organic closed shells (spheres, sculpts) where sharp-angle detection leaves
-    // closed seam-free components, auto-cut a clean back-side (-Z) geodesic seam per closed island!
-    let islands = uv::extract_uv_islands(geom, Some(topo), attrs);
-    for isl in &islands {
-        let mut edge_counts: HashMap<(u32, u32), u32> = HashMap::with_capacity(isl.tris.len() * 2);
-        let mut has_seam = false;
-        for &gt in &isl.tris {
-            let tb = gt as usize * 3;
-            let vs = [geom.tri_indices[tb], geom.tri_indices[tb + 1], geom.tri_indices[tb + 2]];
-            for k in 0..3 {
-                let (a, b) = (vs[k], vs[(k + 1) % 3]);
-                if let Some(eid) = topo.find_edge(a, b) {
-                    if attrs.edge_seam.get(eid as usize) {
-                        has_seam = true;
-                        continue;
-                    }
-                }
-                let key = if a < b { (a, b) } else { (b, a) };
-                *edge_counts.entry(key).or_insert(0) += 1;
-            }
-        }
-        let has_boundary = edge_counts.values().any(|&c| c == 1);
-        if !has_seam && !has_boundary {
-            for (a, b) in crate::uv_pack_pro::cut_closed_island_geodesic_seam(geom, &isl.tris) {
-                if let Some(eid) = topo.find_edge(a, b) {
-                    if !attrs.edge_seam.get(eid as usize) {
-                        attrs.edge_seam.set(eid as usize, true);
-                        marked += 1;
-                    }
-                }
-            }
-        }
-    }
-    marked
+    uv_autoseam::uv_auto_seams(geom, topo, attrs, angle_deg)
 }
 
 // ============================================================================

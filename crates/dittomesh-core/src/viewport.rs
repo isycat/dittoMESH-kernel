@@ -1161,7 +1161,13 @@ impl UvOverlayCache {
         let interior_stride = if dense_uv_preview { (tc / 40_000).max(1) } else { 1 };
         let use_tri_corner = corner_uvs.is_some_and(|c| c.len() == tc * 3) || mesh.topo.is_none();
         if use_tri_corner {
-            let tri_uvs = mesh.extract_triangle_uvs();
+            let owned_tri_uvs;
+            let tri_uvs: &[[f32; 2]] = if let Some(cu) = corner_uvs.filter(|c| c.len() == tc * 3) {
+                cu
+            } else {
+                owned_tri_uvs = mesh.extract_triangle_uvs();
+                &owned_tri_uvs
+            };
             let topo_ref = mesh.topo.as_ref();
             // Detect internal triangulation diagonals of quads/n-gons so the 2D UV view stays quad-first!
             let has_poly_faces = !dense_uv_preview

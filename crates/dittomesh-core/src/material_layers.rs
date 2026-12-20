@@ -1098,6 +1098,7 @@ pub struct MaterialUndoPatch {
     pub prev_em: Vec<[f32; 4]>,
     pub prev_custom: BTreeMap<String, Vec<[f32; 4]>>,
     pub snapshot_layers: Option<(Vec<MaterialLayer>, u32)>,
+    pub snapshot_dims: Option<(u32, u32, u32, u32)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2309,6 +2310,7 @@ impl MaterialLayerStack {
             prev_em: Vec::new(),
             prev_custom: BTreeMap::new(),
             snapshot_layers: Some((clone_layers_for_undo(&self.layers), self.next_id)),
+            snapshot_dims: Some((self.width, self.height, self.udim_cols, self.udim_rows)),
         });
         if self.undo_stack.len() > MAX_STRUCTURAL_UNDO {
             let excess = self.undo_stack.len() - MAX_STRUCTURAL_UNDO;
@@ -2364,6 +2366,7 @@ impl MaterialLayerStack {
                 prev_em: Vec::new(),
                 prev_custom: BTreeMap::new(),
                 snapshot_layers: Some(snap),
+                snapshot_dims: Some((self.width, self.height, self.udim_cols, self.udim_rows)),
             });
             self.redo_stack.clear();
             return true;
@@ -2407,6 +2410,7 @@ impl MaterialLayerStack {
                 prev_em: Vec::new(),
                 prev_custom: BTreeMap::new(),
                 snapshot_layers: None,
+                snapshot_dims: None,
             });
             self.redo_stack.clear();
             return true;
@@ -2475,6 +2479,7 @@ impl MaterialLayerStack {
             prev_em: pem,
             prev_custom: p_custom,
             snapshot_layers: None,
+            snapshot_dims: None,
         });
         self.redo_stack.clear();
         true
@@ -4965,6 +4970,7 @@ impl MaterialLayerStack {
                         prev_em: pem,
                         prev_custom: BTreeMap::new(),
                         snapshot_layers: None,
+                        snapshot_dims: None,
                     });
                     self.redo_stack.clear();
                 }
@@ -5544,7 +5550,7 @@ impl MaterialLayerStack {
                 self.undo_stack.push(MaterialUndoPatch {
                     layer_id, is_mask: false, rect: [x0, y0, x1, y1],
                     prev_alpha: ppa, prev_bc: pbc, prev_mt: pmt, prev_rg: prg, prev_ht: pht, prev_em: pem,
-                    prev_custom: p_custom, snapshot_layers: None,
+                    prev_custom: p_custom, snapshot_layers: None, snapshot_dims: None,
                 });
                 self.redo_stack.clear();
             }
@@ -5553,11 +5559,37 @@ impl MaterialLayerStack {
         hits
     }
 
+    fn restore_snapshot_dims(&mut self, dims: (u32, u32, u32, u32)) {
+        let (pw, ph, pcols, prows) = dims;
+        if pw == self.width && ph == self.height && pcols == self.udim_cols && prows == self.udim_rows {
+            return;
+        }
+        self.width = pw;
+        self.height = ph;
+        self.udim_cols = pcols.max(1);
+        self.udim_rows = prows.max(1);
+        self.dirty_tiles = DirtyTileGrid::new(pw, ph);
+        self.dirty_tiles.mark_all();
+        self.last_eval_tiles = DirtyTileGrid::new(pw, ph);
+        self.last_eval_tiles.mark_all();
+        self.dirty_channels = PACK_CH_ALL;
+        self.last_eval_channels = PACK_CH_ALL;
+        self.last_edited_layer_id = None;
+        self.seam_pairs_by_tile.clear();
+        self.tile_has_gutter.clear();
+        self.uv_gutter_key = (0, 0, 0);
+        self.composite = PbrTextureSet::new(pw, ph);
+        for (cname, spec) in &self.custom_channels {
+            self.composite.custom.insert(cname.clone(), Tex2D::new(pw, ph, spec.default_value));
+        }
+    }
+
     /// Unified O(dirty) + Structural Layer-Stack Undo: restores paint strokes, mask strokes,
-    /// polygon fills, mask add/remove/invert, and layer hierarchy edits cleanly.
+    /// polygon fills, mask add/remove/invert, UDIM reprojections, and layer hierarchy edits cleanly.
     pub fn undo(&mut self) -> bool {
         let Some(patch) = self.undo_stack.pop() else { return false; };
         if let Some((prev_layers, prev_next_id)) = patch.snapshot_layers {
+            let cur_dims = (self.width, self.height, self.udim_cols, self.udim_rows);
             let mut cur_layers = std::mem::replace(&mut self.layers, prev_layers);
             strip_layers_derived_caches(&mut cur_layers);
             let cur_next_id = std::mem::replace(&mut self.next_id, prev_next_id);
@@ -5573,7 +5605,11 @@ impl MaterialLayerStack {
                 prev_em: Vec::new(),
                 prev_custom: BTreeMap::new(),
                 snapshot_layers: Some((cur_layers, cur_next_id)),
+                snapshot_dims: Some(cur_dims),
             });
+            if let Some(prev_dims) = patch.snapshot_dims {
+                self.restore_snapshot_dims(prev_dims);
+            }
             self.invalidate_layer_caches();
             self.below_cache = None;
             self.mark_full_dirty();
@@ -5616,6 +5652,7 @@ impl MaterialLayerStack {
                 prev_em: Vec::new(),
                 prev_custom: BTreeMap::new(),
                 snapshot_layers: None,
+                snapshot_dims: None,
             });
             self.mark_dirty_rect(x0, y0, x1, y1);
             return true;
@@ -5679,7 +5716,7 @@ impl MaterialLayerStack {
             self.redo_stack.push(MaterialUndoPatch {
                 layer_id: patch.layer_id, is_mask: false, rect: patch.rect,
                 prev_alpha: rpa, prev_bc: rbc, prev_mt: rmt, prev_rg: rrg, prev_ht: rht, prev_em: rem,
-                prev_custom: r_custom, snapshot_layers: None,
+                prev_custom: r_custom, snapshot_layers: None, snapshot_dims: None,
             });
             self.mark_dirty_rect(x0, y0, x1, y1);
             return true;
@@ -5691,6 +5728,7 @@ impl MaterialLayerStack {
     pub fn redo(&mut self) -> bool {
         let Some(patch) = self.redo_stack.pop() else { return false; };
         if let Some((next_layers, next_id)) = patch.snapshot_layers {
+            let cur_dims = (self.width, self.height, self.udim_cols, self.udim_rows);
             let mut cur_layers = std::mem::replace(&mut self.layers, next_layers);
             strip_layers_derived_caches(&mut cur_layers);
             let cur_next_id = std::mem::replace(&mut self.next_id, next_id);
@@ -5706,7 +5744,11 @@ impl MaterialLayerStack {
                 prev_em: Vec::new(),
                 prev_custom: BTreeMap::new(),
                 snapshot_layers: Some((cur_layers, cur_next_id)),
+                snapshot_dims: Some(cur_dims),
             });
+            if let Some(next_dims) = patch.snapshot_dims {
+                self.restore_snapshot_dims(next_dims);
+            }
             self.invalidate_layer_caches();
             self.below_cache = None;
             self.mark_full_dirty();
@@ -5749,6 +5791,7 @@ impl MaterialLayerStack {
                 prev_em: Vec::new(),
                 prev_custom: BTreeMap::new(),
                 snapshot_layers: None,
+                snapshot_dims: None,
             });
             self.mark_dirty_rect(x0, y0, x1, y1);
             return true;
@@ -5812,7 +5855,7 @@ impl MaterialLayerStack {
             self.undo_stack.push(MaterialUndoPatch {
                 layer_id: patch.layer_id, is_mask: false, rect: patch.rect,
                 prev_alpha: upa, prev_bc: ubc, prev_mt: umt, prev_rg: urg, prev_ht: uht, prev_em: uem,
-                prev_custom: u_custom, snapshot_layers: None,
+                prev_custom: u_custom, snapshot_layers: None, snapshot_dims: None,
             });
             self.mark_dirty_rect(x0, y0, x1, y1);
             return true;
@@ -6092,6 +6135,7 @@ impl MaterialLayerStack {
                             prev_em: Vec::new(),
                             prev_custom: BTreeMap::new(),
                             snapshot_layers: None,
+                            snapshot_dims: None,
                         });
                         self.redo_stack.clear();
                     }
@@ -8420,6 +8464,7 @@ impl MaterialLayerStack {
         new_cols: u32,
         new_rows: u32,
     ) -> u32 {
+        let (prev_w, prev_h, prev_cols, prev_rows) = (self.width, self.height, self.udim_cols, self.udim_rows);
         let cols = new_cols.clamp(1, 10);
         let rows = new_rows.clamp(1, 4);
         let nw = new_tile_w.max(16) * cols;
@@ -8527,7 +8572,11 @@ impl MaterialLayerStack {
         self.brush_angle_rad = saved_angle;
         self.brush_falloff_hardness = saved_hardness;
         self.active_face_group = saved_fg;
-        self.undo_stack.clear();
+        let dims_changed = nw != prev_w || nh != prev_h || cols != prev_cols || rows != prev_rows;
+        let has_dim_snapshot = self.undo_stack.last().is_some_and(|p| p.snapshot_dims.is_some());
+        if dims_changed && !has_dim_snapshot {
+            self.undo_stack.clear();
+        }
         self.redo_stack.clear();
         self.evaluate_full();
         replayed_dabs
@@ -11471,5 +11520,70 @@ mod symmetry_and_artifact_tests {
             }
         }
         assert!(red_px > 5_000 && blue_px > 5_000, "baked colors must keep high atlas coverage (red={red_px}, blue={blue_px})");
+    }
+
+    #[test]
+    fn reproject_strokes_udim_undo_redo_restores_pixels_and_dims() {
+        let mut mesh = crate::primitives::make_cube(2.0);
+        mesh.set_mode(crate::scene::MeshMode::Edit);
+        mesh.uv_auto_seams(60.0);
+        mesh.uv_unwrap_slim(6, 0.02);
+
+        let mut stack = MaterialLayerStack::new_udim(64, 64, 1, 1);
+        stack.add_fill_layer("Base", [0.2, 0.2, 0.2, 1.0], 0.0, 0.5, 0.5);
+        let pid = stack.add_paint_layer("Paint");
+        stack.sync_uv_gutter(&mesh);
+
+        // Paint a bright red 3D stroke on the +Z face so it is recorded in `recorded_strokes`.
+        let brush = MultiChannelBrush {
+            channels: PbrChannelMask::BASE_COLOR,
+            base_color: [0.95, 0.05, 0.05, 1.0],
+            radius: 0.65,
+            strength: 1.0,
+            ..Default::default()
+        };
+        stack.begin_paint_stroke(pid);
+        stack.paint_3d_material_ribbon(
+            &mesh,
+            pid,
+            &[[0.0, 0.0, 1.0], [0.25, 0.1, 1.0]],
+            brush,
+            None,
+            1.0,
+            [0.0; 3],
+            1,
+            0,
+            false,
+        );
+        assert!(stack.end_paint_stroke());
+        stack.evaluate_dirty();
+        let before_pixels = stack.composite.base_color.data.clone();
+        let before_red = before_pixels.iter().filter(|p| p[0] > 0.7 && p[2] < 0.2).count();
+        assert!(before_red > 10, "expected red stroke before UV change, got {before_red}");
+
+        // Push structural snapshot (including dimensions & UDIM grid), change UVs to 2x1 UDIM, and reproject!
+        stack.push_structural_undo_snapshot();
+        mesh.uv_pack_udim(2, 0.02);
+        let replayed = stack.reproject_strokes(&mut mesh, 64, 64, 2, 1);
+        assert!(replayed > 0, "reproject_strokes must replay recorded 3D dabs");
+        assert_eq!((stack.width, stack.height, stack.udim_cols, stack.udim_rows), (128, 64, 2, 1));
+        assert_eq!(stack.composite.base_color.data.len(), 128 * 64);
+        let after_pixels = stack.composite.base_color.data.clone();
+        let after_red = after_pixels.iter().filter(|p| p[0] > 0.7 && p[2] < 0.2).count();
+        assert!(after_red > 10, "expected reprojected red stroke on 2x1 UDIM, got {after_red}");
+
+        // Undo must restore exact 1x1 (64x64) dims, dirty_tiles, composite, AND pixels!
+        assert!(stack.undo(), "undo must succeed after push_structural_undo_snapshot + reproject_strokes");
+        stack.evaluate_dirty();
+        assert_eq!((stack.width, stack.height, stack.udim_cols, stack.udim_rows), (64, 64, 1, 1));
+        assert_eq!(stack.composite.base_color.data.len(), 64 * 64);
+        assert_eq!(stack.composite.base_color.data, before_pixels, "undo must restore exact pre-reproject pixels");
+
+        // Redo must restore exact 2x1 (128x64) dims, dirty_tiles, composite, AND reprojected pixels!
+        assert!(stack.redo(), "redo must succeed after undoing reproject_strokes");
+        stack.evaluate_dirty();
+        assert_eq!((stack.width, stack.height, stack.udim_cols, stack.udim_rows), (128, 64, 2, 1));
+        assert_eq!(stack.composite.base_color.data.len(), 128 * 64);
+        assert_eq!(stack.composite.base_color.data, after_pixels, "redo must restore exact reprojected pixels");
     }
 }
