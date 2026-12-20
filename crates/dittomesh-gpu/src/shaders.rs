@@ -407,17 +407,16 @@ fn fs_main(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0)
     let openpbr_sample = textureSampleGrad(u_openpbr_tex, u_sampler, sample_uv, grad_x, grad_y);
 
     var tex_alpha = 1.0;
+    var height_val = 0.5;
     if (u_mesh.tex_flags.x != 0) {
         base = base_sample.rgb;
         tex_alpha = base_sample.a;
-    }
-    if (tex_alpha < 0.01) {
-        discard;
     }
     if (u_mesh.tex_flags.y != 0) {
         ao = aorm_sample.r;
         rough = aorm_sample.g;
         metal = aorm_sample.b;
+        height_val = aorm_sample.a;
     }
     if (u_mesh.tex_flags.z != 0) {
         emissive = emissive_sample.rgb;
@@ -425,7 +424,7 @@ fn fs_main(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0)
     if (u_mesh.tex_flags.w != 0) {
         let map_n = normal_sample.rgb * 2.0 - vec3<f32>(1.0);
         if (dot(map_n.xy, map_n.xy) > 1e-4) {
-            n = perturb_normal(n, dp1, dp2, duv1, duv2, map_n);
+            n = perturb_normal(n, dp1, -dp2, duv1, -duv2, map_n);
             ndotv = max(0.0, dot(n, view_dir));
         }
     }
@@ -447,6 +446,12 @@ fn fs_main(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0)
     if (solo == 4) { return vec4<f32>(vec3<f32>(metal), 1.0); }
     if (solo == 5) { return vec4<f32>(vec3<f32>(ao), 1.0); }
     if (solo == 6) { return vec4<f32>(emissive, 1.0); }
+    if (solo == 7) { return vec4<f32>(vec3<f32>(height_val), 1.0); }
+    if (solo == 8) { return vec4<f32>(vec3<f32>(tex_alpha), 1.0); }
+
+    if (tex_alpha < 0.01) {
+        discard;
+    }
 
     let shading = i32(round(u_mesh.camera_right_shading.w));
     let cam_right = u_mesh.camera_right_shading.xyz;

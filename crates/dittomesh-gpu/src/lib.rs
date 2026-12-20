@@ -2290,6 +2290,125 @@ mod tests {
         assert_eq!(flushed_resized, 160 * 120 * 4);
     }
 
+    #[test]
+    fn vulkan_or_metal_studio_pbr_renders_height_relief_and_solos_height_and_opacity() {
+        let Ok(mut gpu) = GpuViewport::new() else {
+            return;
+        };
+        let mut scene = Scene::new();
+        let mut sph = dittomesh_core::primitives::make_uv_sphere(1.0, 32, 24);
+        sph.ensure_ray_bvh();
+        let id = scene.add_mesh(sph);
+
+        let mut stack = dittomesh_core::MaterialLayerStack::new(512, 512);
+        stack.add_fill_layer("Base", [0.65, 0.65, 0.68, 1.0], 0.0, 0.42, 0.5);
+        let pl = stack.add_paint_layer("Paint");
+        let brush = dittomesh_core::MultiChannelBrush {
+            channels: dittomesh_core::PbrChannelMask::HEIGHT,
+            height: 1.0,
+            radius: 0.35,
+            strength: 1.0,
+            falloff: dittomesh_core::FalloffCurve::Smooth,
+            ..Default::default()
+        };
+        let mesh_ref = scene.get(id).unwrap();
+        assert!(stack.paint_3d_material_ribbon(mesh_ref, pl, &[[0.0, 0.0, 1.0]], brush, None, 1.0, [0.0; 3], 1, 1, false) > 0);
+        stack.evaluate_full();
+
+        let count = 512 * 512;
+        let mut base = vec![0u32; count];
+        let mut aorm = vec![0u32; count];
+        let mut nrm = vec![0u32; count];
+        let mut em = vec![0u32; count];
+        stack.pack_dirty_pbr_argb_flipped(&mut base, &mut aorm, Some(&mut nrm), Some(&mut em), true);
+
+        // Give top half of base texture alpha=0 to verify Opacity solo renders 0 instead of discarding.
+        for i in 0..(count / 2) {
+            base[i] &= 0x00FF_FFFF;
+        }
+
+        assert!(gpu.upload_texture_bgra(101, 512, 512, &base, 1));
+        assert!(gpu.upload_texture_bgra(102, 512, 512, &aorm, 1));
+        assert!(gpu.upload_texture_bgra(103, 512, 512, &nrm, 1));
+        assert!(gpu.upload_texture_bgra(104, 512, 512, &em, 1));
+
+        let (w, h) = (160u32, 160u32);
+        let ov = GpuOverlayDesc::default();
+
+        // 1. Studio PBR with vs without height-derived normal map must show clear bump shading delta.
+        let mut base_opaque = base.clone();
+        for p in &mut base_opaque {
+            *p |= 0xFF00_0000;
+        }
+        assert!(gpu.upload_texture_bgra(105, 512, 512, &base_opaque, 1));
+
+        let slot_flat = GpuMaterialSlot {
+            base_tex_key: 105,
+            aorm_tex_key: 102,
+            emissive_tex_key: 104,
+            normal_tex_key: 0,
+            openpbr_tex_key: 0,
+            udim_cols: 1,
+            udim_rows: 1,
+        };
+        let slot_bump = GpuMaterialSlot {
+            normal_tex_key: 103,
+            ..slot_flat
+        };
+        let draw_flat = [GpuMeshDraw { mesh_id: id, selected: 0, opacity: 1.0, slots_ptr: &slot_flat, slot_count: 1, _pad: 0 }];
+        let draw_bump = [GpuMeshDraw { mesh_id: id, selected: 0, opacity: 1.0, slots_ptr: &slot_bump, slot_count: 1, _pad: 0 }];
+
+        let mut desc = test_frame_desc(w, h, [0.0, 0.0, 3.0]);
+        desc.show_grid = 0;
+        desc.shading_mode = 0; // StudioPbr
+        desc.channel_solo = 0; // Lit
+        let mut out_flat = vec![0u8; (w * h * 4) as usize];
+        let mut out_bump = vec![0u8; (w * h * 4) as usize];
+        gpu.render_frame(&mut scene, &desc, &draw_flat, &ov, &mut out_flat).unwrap();
+        gpu.render_frame(&mut scene, &desc, &draw_bump, &ov, &mut out_bump).unwrap();
+
+        let mut max_bump_delta = 0i32;
+        for i in (0..out_flat.len()).step_by(4) {
+            let d = (out_bump[i + 2] as i32 - out_flat[i + 2] as i32).abs();
+            max_bump_delta = max_bump_delta.max(d);
+        }
+        assert!(
+            max_bump_delta >= 18,
+            "Studio PBR height map must produce strong bump shading contrast (max_delta={max_bump_delta})"
+        );
+
+        // 2. Height channel solo (solo = 7) must display painted height bump brighter than neutral 0.5.
+        desc.channel_solo = 7;
+        let mut out_ht = vec![0u8; (w * h * 4) as usize];
+        gpu.render_frame(&mut scene, &desc, &draw_bump, &ov, &mut out_ht).unwrap();
+        let center_idx = ((h / 2) * w + (w / 2)) as usize * 4;
+        let edge_idx = ((h / 2) * w + (w / 2) + 32) as usize * 4;
+        let center_ht = out_ht[center_idx + 2];
+        let edge_ht = out_ht[edge_idx + 2];
+        assert!(
+            center_ht > edge_ht + 40,
+            "Height solo must render painted bump brighter than neutral fill (center={center_ht}, edge={edge_ht})"
+        );
+
+        // 3. Opacity channel solo (solo = 8) must render alpha=0 pixels black instead of discarding.
+        let slot_alpha = GpuMaterialSlot {
+            base_tex_key: 101,
+            ..slot_bump
+        };
+        let draw_alpha = [GpuMeshDraw { mesh_id: id, selected: 0, opacity: 1.0, slots_ptr: &slot_alpha, slot_count: 1, _pad: 0 }];
+        desc.channel_solo = 8;
+        let mut out_op = vec![0u8; (w * h * 4) as usize];
+        gpu.render_frame(&mut scene, &desc, &draw_alpha, &ov, &mut out_op).unwrap();
+        let top_idx = ((h / 2 - 24) * w + (w / 2)) as usize * 4;
+        let bot_idx = ((h / 2 + 24) * w + (w / 2)) as usize * 4;
+        assert!(
+            out_op[top_idx + 2] < 10 && out_op[bot_idx + 2] > 240,
+            "Opacity solo must render 0-alpha black and 1-alpha white (top={}, bot={})",
+            out_op[top_idx + 2],
+            out_op[bot_idx + 2]
+        );
+    }
+
     fn look_at_persp(eye: [f32; 3], target: [f32; 3], up: [f32; 3], aspect: f32) -> [f32; 16] {
         let f = norm([target[0] - eye[0], target[1] - eye[1], target[2] - eye[2]]);
         let s = norm(cross(f, up));

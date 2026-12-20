@@ -685,12 +685,28 @@ pub fn uv_smart_project(
                 csr64[pos] = hi | t_hi;
             }
         }
+        let mega_box_mode = tc >= 100_000;
+        let dominant_axis = |n: [f32; 4]| -> u8 {
+            let ax = n[0].abs();
+            let ay = n[1].abs();
+            let az = n[2].abs();
+            if ax >= ay && ax >= az {
+                if n[0] >= 0.0 { 0 } else { 1 }
+            } else if ay >= ax && ay >= az {
+                if n[1] >= 0.0 { 2 } else { 3 }
+            } else if n[2] >= 0.0 {
+                4
+            } else {
+                5
+            }
+        };
         for start in 0..tc {
             if visited[start] != 0 {
                 continue;
             }
             let sna = tri_na[start];
             let seed_n = [sna[0], sna[1], sna[2]];
+            let seed_axis = dominant_axis(sna);
             let mut tris = Vec::with_capacity(64);
             let mut area_3d = 0.0f32;
             let (mut snx, mut sny, mut snz) = (0.0f32, 0.0f32, 0.0f32);
@@ -723,11 +739,15 @@ pub fn uv_smart_project(
                             let nt = (entry >> 32) as usize;
                             if visited[nt] == 0 {
                                 let nna = tri_na[nt];
-                                let avg_len = (snx * snx + sny * sny + snz * snz).sqrt().max(1e-12);
-                                let avg_dot = (nna[0] * snx + nna[1] * sny + nna[2] * snz) / avg_len;
-                                if nna[0] * seed_n[0] + nna[1] * seed_n[1] + nna[2] * seed_n[2] >= cos_lim
-                                    && avg_dot >= cos_lim.max(0.45)
-                                {
+                                let accept = if mega_box_mode {
+                                    dominant_axis(nna) == seed_axis
+                                } else {
+                                    let avg_len = (snx * snx + sny * sny + snz * snz).sqrt().max(1e-12);
+                                    let avg_dot = (nna[0] * snx + nna[1] * sny + nna[2] * snz) / avg_len;
+                                    nna[0] * seed_n[0] + nna[1] * seed_n[1] + nna[2] * seed_n[2] >= cos_lim
+                                        && avg_dot >= cos_lim.max(0.45)
+                                };
+                                if accept {
                                     visited[nt] = 1;
                                     q.push(nt as u32);
                                 }
@@ -758,14 +778,15 @@ pub fn uv_smart_project(
                 [s[0] / nl, s[1] / nl, s[2] / nl]
             })
             .collect();
+        let absorb_limit = if tc >= 100_000 { (tc / 2048).clamp(8, 256) } else { 8 };
         for idx in 0..islands_tris.len() {
-            if islands_tris[idx].is_empty() || islands_tris[idx].len() > 8 {
+            if islands_tris[idx].is_empty() || islands_tris[idx].len() > absorb_limit {
                 continue;
             }
             let my_n = island_n[idx];
             let my_len = islands_tris[idx].len();
             let mut best_nb = None;
-            let mut best_dot = cos_lim.max(0.5);
+            let mut best_dot = if tc >= 100_000 { -0.25 } else { cos_lim.max(0.5) };
             for &ti in &islands_tris[idx] {
                 let tb = ti as usize * 3;
                 let a = idx_slice[tb];
@@ -903,8 +924,9 @@ pub fn uv_smart_project(
         build_boxes(0, num_active);
     }
 
-    // 5. Tight Skyline UV Packer with 90-degree rotation & width sweep (eliminates top/right gaps!).
-    let m = margin.max(0.0);
+    // 5. Tight Skyline UV Packer with adaptive safe margin so high island counts never shrink to sub-pixel specks.
+    let safe_margin_cap = 0.18 / (num_active as f32).sqrt().max(1.0);
+    let m = margin.max(0.0).min(safe_margin_cap);
     let pad = (m * 0.5).min(0.05);
     let usable = (1.0 - 2.0 * pad).max(1e-5);
     let dims: Vec<(f32, f32)> = boxes.iter().map(|b| (b.w, b.h)).collect();
@@ -1350,12 +1372,43 @@ pub(crate) fn pack_boxes_tight(
     });
 
     // Try packing all boxes scaled by `scale` inside `usable_w × usable_h` with exact UV margin `m`.
+    // For high island counts (`n > 256`), use an O(N) row-shelf packer so UV packing never hangs in O(N²).
     let try_pack = |scale: f32| -> Option<Vec<(f32, f32, bool)>> {
         let bin_w = usable_w + m;
         let bin_h = usable_h + m;
+        let mut out = vec![(0.0f32, 0.0f32, false); n];
+        if n > 256 {
+            let mut cur_x = 0.0f32;
+            let mut cur_y = 0.0f32;
+            let mut row_h = 0.0f32;
+            for &idx in &order {
+                let (rw0, rh0) = dims[idx];
+                let (bw, bh, rot) = if rw0 >= rh0 {
+                    (rw0 * scale + m, rh0 * scale + m, false)
+                } else {
+                    (rh0 * scale + m, rw0 * scale + m, true)
+                };
+                if bw > bin_w + 1e-5 || bh > bin_h + 1e-5 {
+                    return None;
+                }
+                if cur_x + bw > bin_w + 1e-5 {
+                    cur_x = 0.0;
+                    cur_y += row_h;
+                    row_h = 0.0;
+                }
+                if cur_y + bh > bin_h + 1e-5 {
+                    return None;
+                }
+                out[idx] = (cur_x, cur_y, rot);
+                cur_x += bw;
+                if bh > row_h {
+                    row_h = bh;
+                }
+            }
+            return Some(out);
+        }
         // Piecewise-constant skyline segments `(x, width, y)` covering `[0, bin_w]`.
         let mut sky: Vec<(f32, f32, f32)> = vec![(0.0, bin_w, 0.0)];
-        let mut out = vec![(0.0f32, 0.0f32, false); n];
 
         for &idx in &order {
             let (rw0, rh0) = dims[idx];

@@ -21,7 +21,7 @@ pub const fn pack_channels_for_pbr_mask(mask: PbrChannelMask, eraser: bool) -> u
         return PACK_CH_ALL;
     }
     let mut out = 0u32;
-    if mask.contains(PbrChannelMask::BASE_COLOR) {
+    if mask.contains(PbrChannelMask::BASE_COLOR) || mask.contains(PbrChannelMask::OPACITY) {
         out |= PACK_CH_BASE;
     }
     if mask.contains(PbrChannelMask::METALLIC)

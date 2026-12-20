@@ -1973,9 +1973,77 @@ impl MaterialLayerStack {
             dir: [f32; 2],
             inward: [f32; 2],
         }
-        let mut edge_map: HashMap<(u32, u32), SeamEdgeHalf> = HashMap::with_capacity(tc * 2);
+        let track_seams = self.seam_blend_px > 0 || tc <= 65_536;
+        let mut edge_map: HashMap<(u32, u32), SeamEdgeHalf> = if track_seams {
+            HashMap::with_capacity(tc * 2)
+        } else {
+            HashMap::new()
+        };
         let mut seam_pairs: Vec<UvSeamPair> = Vec::new();
 
+        if !track_seams && tc >= 16_384 {
+            let inside_p = inside.as_mut_ptr() as usize;
+            let strict_p = strict_inside.as_mut_ptr() as usize;
+            parallel_for(tc, 4096, |start, end| unsafe {
+                let ins_ptr = inside_p as *mut u8;
+                let str_ptr = strict_p as *mut u8;
+                for t in start..end {
+                    let tb = t * 3;
+                    let uvs = if let Some(cu) = uv_slice {
+                        [cu[tb], cu[tb + 1], cu[tb + 2]]
+                    } else if let Some(vu) = vert_uvs {
+                        let (a, b, c) = (g.tri_indices[tb] as usize, g.tri_indices[tb + 1] as usize, g.tri_indices[tb + 2] as usize);
+                        if a >= vu.len() || b >= vu.len() || c >= vu.len() { continue; }
+                        [vu[a], vu[b], vu[c]]
+                    } else {
+                        continue;
+                    };
+                    let [p0, p1, p2] = tri_uvs_to_atlas_px(uvs, w, h, cols, rows);
+                    let denom = (p1[1] - p2[1]) * (p0[0] - p2[0]) + (p2[0] - p1[0]) * (p0[1] - p2[1]);
+                    if denom.abs() < 1e-8 { continue; }
+                    let inv_d = 1.0 / denom;
+                    let x0 = (p0[0].min(p1[0]).min(p2[0]).floor() as i32 - 1).clamp(0, w as i32 - 1) as u32;
+                    let x1 = (p0[0].max(p1[0]).max(p2[0]).ceil() as i32 + 1).clamp(0, w as i32 - 1) as u32;
+                    let y0 = (p0[1].min(p1[1]).min(p2[1]).floor() as i32 - 1).clamp(0, h as i32 - 1) as u32;
+                    let y1 = (p0[1].max(p1[1]).max(p2[1]).ceil() as i32 + 1).clamp(0, h as i32 - 1) as u32;
+                    let dl0_dx = (p1[1] - p2[1]) * inv_d;
+                    let dl1_dx = (p2[1] - p0[1]) * inv_d;
+                    let dl0_dy = (p2[0] - p1[0]) * inv_d;
+                    let dl1_dy = (p0[0] - p2[0]) * inv_d;
+                    let dl2_dx = -(dl0_dx + dl1_dx);
+                    let dl2_dy = -(dl0_dy + dl1_dy);
+                    let pad0 = 0.75 * (dl0_dx.abs() + dl0_dy.abs());
+                    let pad1 = 0.75 * (dl1_dx.abs() + dl1_dy.abs());
+                    let pad2 = 0.75 * (dl2_dx.abs() + dl2_dy.abs());
+                    let fx0 = x0 as f32 + 0.5;
+                    let mut hit_strict = false;
+                    for py in y0..=y1 {
+                        let fy = py as f32 + 0.5;
+                        let mut l0 = (p1[1] - p2[1]) * (fx0 - p2[0]) * inv_d + dl0_dy * (fy - p2[1]);
+                        let mut l1 = (p2[1] - p0[1]) * (fx0 - p2[0]) * inv_d + dl1_dy * (fy - p2[1]);
+                        let row = py as usize * wu;
+                        for px in x0..=x1 {
+                            let l2 = 1.0 - l0 - l1;
+                            if l0 >= -1e-4 && l1 >= -1e-4 && l2 >= -1e-4 {
+                                *str_ptr.add(row + px as usize) = 1;
+                                *ins_ptr.add(row + px as usize) = 1;
+                                hit_strict = true;
+                            } else if l0 >= -pad0 && l1 >= -pad1 && l2 >= -pad2 {
+                                *ins_ptr.add(row + px as usize) = 1;
+                            }
+                            l0 += dl0_dx;
+                            l1 += dl1_dx;
+                        }
+                    }
+                    if !hit_strict {
+                        let cx = (((p0[0] + p1[0] + p2[0]) * (1.0 / 3.0)).floor() as i32).clamp(0, w as i32 - 1) as usize;
+                        let cy = (((p0[1] + p1[1] + p2[1]) * (1.0 / 3.0)).floor() as i32).clamp(0, h as i32 - 1) as usize;
+                        *str_ptr.add(cy * wu + cx) = 1;
+                        *ins_ptr.add(cy * wu + cx) = 1;
+                    }
+                }
+            });
+        } else {
         for t in 0..tc {
             let tb = t * 3;
             let uvs = if let Some(cu) = uv_slice {
@@ -2109,6 +2177,7 @@ impl MaterialLayerStack {
                     edge_map.insert(key, half);
                 }
             }
+        }
         }
 
         // 8-pass 8-connected BFS strictly from `strict_inside` UV island borders outward into EVERY
@@ -2455,6 +2524,7 @@ impl MaterialLayerStack {
         let ao_data = &self.composite.ao.data;
         let rg_data = &self.composite.roughness.data;
         let mt_data = &self.composite.metallic.data;
+        let ht_data = &self.composite.height.data;
         let nrm_data = &self.composite.normal.data;
         let em_data = &self.composite.emissive.data;
         let srgb_lut = linear_to_srgb_lut();
@@ -2485,7 +2555,8 @@ impl MaterialLayerStack {
                     let ao = linear_to_u8(ao_data[si][0]);
                     let rg = linear_to_u8(rg_data[si][0]);
                     let mt = linear_to_u8(mt_data[si][0]);
-                    *da.add(di) = 0xFF00_0000 | (ao << 16) | (rg << 8) | mt;
+                    let ht = linear_to_u8(ht_data[si][0]);
+                    *da.add(di) = (ht << 24) | (ao << 16) | (rg << 8) | mt;
                     if !dn.is_null() {
                         let n = nrm_data[si];
                         let nx = linear_to_u8(n[0]);
@@ -2590,15 +2661,17 @@ impl MaterialLayerStack {
         }
 
         let pack_base = (ch_mask & PACK_CH_BASE) != 0;
-        let pack_aorm = (ch_mask & PACK_CH_AORM) != 0;
         let pack_nrm = (ch_mask & PACK_CH_NORMAL) != 0 && out_normal.is_some();
+        let pack_aorm = (ch_mask & (PACK_CH_AORM | PACK_CH_NORMAL)) != 0;
         let pack_em = (ch_mask & PACK_CH_EMISSIVE) != 0 && out_emissive.is_some();
+        let out_ch_mask = if pack_aorm { ch_mask | PACK_CH_AORM } else { ch_mask };
 
         let wu = w as usize;
         let bc_data = &self.composite.base_color.data;
         let ao_data = &self.composite.ao.data;
         let rg_data = &self.composite.roughness.data;
         let mt_data = &self.composite.metallic.data;
+        let ht_data = &self.composite.height.data;
         let nrm_data = &self.composite.normal.data;
         let em_data = &self.composite.emissive.data;
         let srgb_lut = linear_to_srgb_lut();
@@ -2632,7 +2705,7 @@ impl MaterialLayerStack {
                         | (linear_to_srgb_lut_u8(srgb_lut, bc[0]) << 16)
                         | (linear_to_srgb_lut_u8(srgb_lut, bc[1]) << 8)
                         | linear_to_srgb_lut_u8(srgb_lut, bc[2]);
-                    *da.add(di) = 0xFF00_0000
+                    *da.add(di) = (linear_to_u8(ht_data[si][0]) << 24)
                         | (linear_to_u8(ao_data[si][0]) << 16)
                         | (linear_to_u8(rg_data[si][0]) << 8)
                         | linear_to_u8(mt_data[si][0]);
@@ -2654,7 +2727,7 @@ impl MaterialLayerStack {
                             | linear_to_srgb_lut_u8(srgb_lut, bc[2]);
                     }
                     if !da.is_null() {
-                        *da.add(di) = 0xFF00_0000
+                        *da.add(di) = (linear_to_u8(ht_data[si][0]) << 24)
                             | (linear_to_u8(ao_data[si][0]) << 16)
                             | (linear_to_u8(rg_data[si][0]) << 8)
                             | linear_to_u8(mt_data[si][0]);
@@ -2706,7 +2779,7 @@ impl MaterialLayerStack {
                 }
             }
         }
-        (rects.len() as u32, ch_mask)
+        (rects.len() as u32, out_ch_mask)
     }
 
     /// Packs registered OpenPBR secondary-lobe custom channels (`Coat`, `Coat Roughness`, `Sheen`/`Fuzz`, `Subsurface`)
@@ -2769,6 +2842,50 @@ impl MaterialLayerStack {
             }
         }
         has_lobes
+    }
+
+    /// Packs any named custom channel (`self.composite.custom`, case-insensitive) into flipped top-down
+    /// ARGB `u32` pixels (`0xFF_RR_GG_BB`) for direct viewport solo inspection.
+    pub fn pack_custom_channel_argb_flipped(&self, name: &str, out_argb: &mut [u32]) -> bool {
+        let w = self.width;
+        let h = self.height;
+        let wu = w as usize;
+        let needed = wu * (h as usize);
+        if needed == 0 || out_argb.len() < needed {
+            return false;
+        }
+        let target = name.trim();
+        let tex = self.composite.custom.get(target).or_else(|| {
+            self.composite.custom.iter().find_map(|(k, v)| k.eq_ignore_ascii_case(target).then_some(v))
+        });
+        let Some(tex) = tex else {
+            return false;
+        };
+        if tex.data.len() < needed {
+            return false;
+        }
+        let src_data = &tex.data;
+        let dst_p = out_argb.as_mut_ptr() as usize;
+        let pack_rows = |r0: usize, r1: usize| unsafe {
+            let dst = dst_p as *mut u32;
+            for y in r0..r1 {
+                let src_row = y * wu;
+                let dst_row = ((h as usize) - 1 - y) * wu;
+                for x in 0..wu {
+                    let px = src_data[src_row + x];
+                    let r = linear_to_u8(px[0]);
+                    let g = linear_to_u8(px[1]);
+                    let b = linear_to_u8(px[2]);
+                    *dst.add(dst_row + x) = 0xFF00_0000 | (r << 16) | (g << 8) | b;
+                }
+            }
+        };
+        if needed >= 4_096 {
+            parallel_for(h as usize, 8, pack_rows);
+        } else {
+            pack_rows(0, h as usize);
+        }
+        true
     }
 
     /// Creates a stack configured for explicit bit depth (`U16Unorm`, `F16Half`, `F32Float`, etc.) and color space (`AcesCg`, etc.).
@@ -5922,6 +6039,90 @@ impl MaterialLayerStack {
         }
 
         let g = &mesh.geom;
+        let baked_any = if tc >= 16_384 {
+            let bc_p = channels.base_color.data.as_mut_ptr() as usize;
+            let pa_p = paint_alpha.data.as_mut_ptr() as usize;
+            let any_flag = std::sync::atomic::AtomicBool::new(false);
+            parallel_for(tc, 4096, |start, end| unsafe {
+                let dbc = bc_p as *mut [f32; 4];
+                let dpa = pa_p as *mut [f32; 4];
+                let mut local_baked = false;
+                for t in start..end {
+                    let tb = t * 3;
+                    let (a, b, c) = (
+                        g.tri_indices[tb] as usize,
+                        g.tri_indices[tb + 1] as usize,
+                        g.tri_indices[tb + 2] as usize,
+                    );
+                    if a >= vc || b >= vc || c >= vc {
+                        continue;
+                    }
+                    let uvs = if let Some(cu) = eff_cu {
+                        [cu[tb], cu[tb + 1], cu[tb + 2]]
+                    } else if let Some(vu) = vert_uvs {
+                        [vu[a], vu[b], vu[c]]
+                    } else {
+                        continue;
+                    };
+                    let [p0, p1, p2] = tri_uvs_to_atlas_px(uvs, w, h, udim_cols, udim_rows);
+                    let denom = (p1[1] - p2[1]) * (p0[0] - p2[0]) + (p2[0] - p1[0]) * (p0[1] - p2[1]);
+                    if denom.abs() < 1e-8 {
+                        continue;
+                    }
+                    let inv_d = 1.0 / denom;
+                    let (raw_a, raw_b, raw_c) = if let Some(cc) = corner_cols {
+                        (cc[tb], cc[tb + 1], cc[tb + 2])
+                    } else {
+                        let vcols = vert_cols.unwrap();
+                        (vcols[a], vcols[b], vcols[c])
+                    };
+                    let ca = [srgb_to_lin(raw_a[0]), srgb_to_lin(raw_a[1]), srgb_to_lin(raw_a[2])];
+                    let cb = [srgb_to_lin(raw_b[0]), srgb_to_lin(raw_b[1]), srgb_to_lin(raw_b[2])];
+                    let cc = [srgb_to_lin(raw_c[0]), srgb_to_lin(raw_c[1]), srgb_to_lin(raw_c[2])];
+                    let x0 = (p0[0].min(p1[0]).min(p2[0]).floor() as i32).clamp(0, w as i32 - 1) as u32;
+                    let x1 = (p0[0].max(p1[0]).max(p2[0]).ceil() as i32).clamp(0, w as i32 - 1) as u32;
+                    let y0 = (p0[1].min(p1[1]).min(p2[1]).floor() as i32).clamp(0, h as i32 - 1) as u32;
+                    let y1 = (p0[1].max(p1[1]).max(p2[1]).ceil() as i32).clamp(0, h as i32 - 1) as u32;
+                    let mut hit_any = false;
+                    for py in y0..=y1 {
+                        let fy = py as f32 + 0.5;
+                        let row = py as usize * wu;
+                        for px in x0..=x1 {
+                            let fx = px as f32 + 0.5;
+                            let l0 = ((p1[1] - p2[1]) * (fx - p2[0]) + (p2[0] - p1[0]) * (fy - p2[1])) * inv_d;
+                            let l1 = ((p2[1] - p0[1]) * (fx - p2[0]) + (p0[0] - p2[0]) * (fy - p2[1])) * inv_d;
+                            let l2 = 1.0 - l0 - l1;
+                            if l0 < -1e-4 || l1 < -1e-4 || l2 < -1e-4 {
+                                continue;
+                            }
+                            hit_any = true;
+                            local_baked = true;
+                            let idx = row + px as usize;
+                            let r = (ca[0] * l0 + cb[0] * l1 + cc[0] * l2).clamp(0.0, 1.0);
+                            let gr = (ca[1] * l0 + cb[1] * l1 + cc[1] * l2).clamp(0.0, 1.0);
+                            let bl = (ca[2] * l0 + cb[2] * l1 + cc[2] * l2).clamp(0.0, 1.0);
+                            *dbc.add(idx) = [r, gr, bl, 1.0];
+                            *dpa.add(idx) = [1.0, 1.0, 1.0, 1.0];
+                        }
+                    }
+                    if !hit_any {
+                        let cx = (((p0[0] + p1[0] + p2[0]) * (1.0 / 3.0)).floor() as i32).clamp(0, w as i32 - 1) as usize;
+                        let cy = (((p0[1] + p1[1] + p2[1]) * (1.0 / 3.0)).floor() as i32).clamp(0, h as i32 - 1) as usize;
+                        let idx = cy * wu + cx;
+                        let r = ((ca[0] + cb[0] + cc[0]) * (1.0 / 3.0)).clamp(0.0, 1.0);
+                        let gr = ((ca[1] + cb[1] + cc[1]) * (1.0 / 3.0)).clamp(0.0, 1.0);
+                        let bl = ((ca[2] + cb[2] + cc[2]) * (1.0 / 3.0)).clamp(0.0, 1.0);
+                        *dbc.add(idx) = [r, gr, bl, 1.0];
+                        *dpa.add(idx) = [1.0, 1.0, 1.0, 1.0];
+                        local_baked = true;
+                    }
+                }
+                if local_baked {
+                    any_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            });
+            any_flag.load(std::sync::atomic::Ordering::Relaxed)
+        } else {
         let mut baked_any = false;
         for t in 0..tc {
             let tb = t * 3;
@@ -5993,6 +6194,8 @@ impl MaterialLayerStack {
                 baked_any = true;
             }
         }
+        baked_any
+        };
         if baked_any {
             layer.name = "Imported Colors".to_string();
             layer.cache_dirty = true;
@@ -7473,11 +7676,14 @@ impl MaterialLayerStack {
                     }
                 }
             }
+            // Scale Scharr gradient strength linearly with tile resolution so physical UV height slopes
+            // render with identical bump depth at 256, 512, 1K, 2K, and 4K resolutions.
+            let res_scale = (self.tile_width() as f32 / 256.0).max(1.0);
             eval_height_to_normal_and_blend_rnm_rects(
                 &self.composite.height,
                 &mut self.composite.normal,
                 active_normal_rects,
-                self.height_normal_strength,
+                self.height_normal_strength * res_scale,
             );
             if !self.uv_seam_pairs.is_empty() && self.uv_inside_mask.len() == (w as usize) * (h as usize) {
                 self.apply_3d_normal_seam_blend_tiles(&eval_tiles, is_full);
@@ -10833,5 +11039,111 @@ mod symmetry_and_artifact_tests {
         let imported_id = stack.import_openpbr_materialx_layer(&mtlx).expect("MaterialX import");
         assert_eq!(stack.flat_layer_count(), 4);
         assert_eq!(stack.get_layer_mut(imported_id).unwrap().name, "ImportedGold");
+    }
+
+    #[test]
+    fn height_paint_at_2k_synthesizes_crisp_normals_packs_aorm_alpha_and_custom_channel_packs() {
+        let mut mesh = make_uv_sphere(1.0, 32, 24);
+        mesh.ensure_ray_bvh();
+        let mut stack = MaterialLayerStack::new(2048, 2048);
+        let fill_id = stack.add_fill_layer("Base", [0.5, 0.5, 0.5, 1.0], 0.0, 0.45, 0.5);
+        let paint_id = stack.add_paint_layer("Paint");
+        stack.register_custom_channel("Wear", [0.1, 0.1, 0.1, 1.0], ColorDepth::default(), ColorSpace::default(), false);
+        assert!(stack.set_fill_custom_channel(fill_id, "Wear", [0.75, 0.75, 0.75, 1.0]));
+        stack.evaluate_full();
+
+        let brush = MultiChannelBrush {
+            channels: PbrChannelMask::HEIGHT,
+            height: 1.0,
+            radius: 0.25,
+            strength: 1.0,
+            falloff: FalloffCurve::Smooth,
+            ..Default::default()
+        };
+        let pts = [[0.0, 0.0, 1.0]];
+        assert!(stack.paint_3d_material_ribbon(&mesh, paint_id, &pts, brush, None, 1.0, [0.0; 3], 1, 1, false) > 0);
+
+        let count = 2048 * 2048;
+        let mut base = vec![0u32; count];
+        let mut aorm = vec![0u32; count];
+        let mut nrm = vec![0u32; count];
+        let mut em = vec![0u32; count];
+        let mut rects = [[0u32; 4]; 64];
+        let (rcnt, ch_mask) = stack.pack_dirty_pbr_tiles_argb_flipped(
+            &mut base,
+            &mut aorm,
+            Some(&mut nrm),
+            Some(&mut em),
+            &mut rects,
+            false,
+        );
+        assert!(rcnt > 0, "height paint at 2K must produce dirty tile rects");
+        assert_ne!(ch_mask & PACK_CH_NORMAL, 0, "height paint must trigger normal pack");
+        assert_ne!(ch_mask & PACK_CH_AORM, 0, "height paint must update aorm alpha height channel");
+
+        let mut max_nrm_dev = 0.0f32;
+        let mut max_ht_alpha = 0u32;
+        let mut min_ht_alpha = 255u32;
+        for &[rx, ry, rw, rh] in &rects[..rcnt as usize] {
+            for y in ry..(ry + rh) {
+                let row = y as usize * 2048;
+                for x in rx..(rx + rw) {
+                    let i = row + x as usize;
+                    let np = nrm[i];
+                    let nx = ((np >> 16) & 0xFF) as f32 / 255.0;
+                    let ny = ((np >> 8) & 0xFF) as f32 / 255.0;
+                    max_nrm_dev = max_nrm_dev.max((nx - 0.5).abs()).max((ny - 0.5).abs());
+                    let ha = (aorm[i] >> 24) & 0xFF;
+                    max_ht_alpha = max_ht_alpha.max(ha);
+                    min_ht_alpha = min_ht_alpha.min(ha);
+                }
+            }
+        }
+        assert!(
+            max_nrm_dev >= 0.18,
+            "2K height stroke must synthesize crisp normal slope (max_nrm_dev={max_nrm_dev})"
+        );
+        assert!(max_ht_alpha >= 230 && min_ht_alpha <= 135, "aorm.a must hold height range 0.5..1.0 (got {min_ht_alpha}..{max_ht_alpha})");
+
+        let mut custom_buf = vec![0u32; count];
+        assert!(stack.pack_custom_channel_argb_flipped("wear", &mut custom_buf));
+        let cr = (custom_buf[0] >> 16) & 0xFF;
+        assert!((cr as i32 - 191).abs() <= 2, "custom channel Wear=0.75 must pack to ~191 (got {cr})");
+    }
+
+    #[test]
+    fn mega_mesh_uv_smart_project_and_vertex_color_bake_stays_bounded_and_preserves_colors() {
+        let mut mesh = crate::primitives::make_icosphere(1.0, 7);
+        assert!(mesh.geom.tri_count() >= 120_000, "expected >=120k tris, got {}", mesh.geom.tri_count());
+        let vc = mesh.geom.vertex_count();
+        let mut cols = vec![[1.0f32, 1.0, 1.0, 1.0]; vc];
+        for v in 0..vc {
+            cols[v] = if mesh.geom.px[v] >= 0.0 {
+                [0.95, 0.12, 0.10, 1.0]
+            } else {
+                [0.10, 0.25, 0.95, 1.0]
+            };
+        }
+        mesh.attrs.set_column(AttrDomain::Vertex, semantic::COLOR0, crate::attr::AttrColumn::Vec4(cols));
+        let islands = mesh.uv_smart_project(0.95, 0.02);
+        assert!((1..=128).contains(&islands), "mega-mesh smart UV must avoid shattering into thousands of shards (got {islands})");
+
+        let mut stack = MaterialLayerStack::new(512, 512);
+        stack.add_fill_layer("Base", [0.5, 0.5, 0.5, 1.0], 0.0, 0.5, 0.5);
+        let pid = stack.add_paint_layer("Paint");
+        assert!(stack.bake_vertex_colors_to_layer(&mesh, pid));
+        stack.evaluate_full();
+
+        let mut red_px = 0usize;
+        let mut blue_px = 0usize;
+        for px in &stack.composite.base_color.data {
+            if px[0] > 0.5 && px[2] < 0.15 {
+                red_px += 1;
+            }
+            if px[2] > 0.5 && px[0] < 0.15 {
+                blue_px += 1;
+            }
+        }
+        assert!(red_px > 5_000 && blue_px > 5_000, "baked colors must keep high atlas coverage (red={red_px}, blue={blue_px})");
     }
 }

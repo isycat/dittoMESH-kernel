@@ -251,11 +251,7 @@ impl SculptStroke {
                     | BrushKind::Mask
                     | BrushKind::WeightPaint
             );
-        let base_snapshot = if simultaneous_sym {
-            Some((geom.px.clone(), geom.py.clone(), geom.pz.clone()))
-        } else {
-            None
-        };
+        let mut sym_leaf_base: HashMap<u32, (Vec<f32>, Vec<f32>, Vec<f32>)> = HashMap::new();
         let mut sym_accum: HashMap<u32, (Vec<f32>, Vec<f32>, Vec<f32>, Vec<u16>)> = HashMap::new();
         let mut sym_touched_leaves: Vec<u32> = Vec::new();
 
@@ -561,6 +557,22 @@ impl SculptStroke {
             // Radius-proportional displacement for surface-sculpting brushes (matches Clay's scale).
             let disp_strength = signed_strength * params.radius * 0.22;
 
+            // Capture pre-dab leaf positions ONLY for touched leaves (O(touched), never full-mesh clone!).
+            if simultaneous_sym {
+                for &li in &hit_leaves {
+                    sym_leaf_base.entry(li).or_insert_with(|| {
+                        let leaf = pbvh.leaves[li as usize];
+                        let s = leaf.vert_start as usize;
+                        let cnt = leaf.vert_count as usize;
+                        (
+                            geom.px[s..s + cnt].to_vec(),
+                            geom.py[s..s + cnt].to_vec(),
+                            geom.pz[s..s + cnt].to_vec(),
+                        )
+                    });
+                }
+            }
+
             let results = dispatch_leaves_parallel(
                 geom,
                 attrs,
@@ -580,22 +592,23 @@ impl SculptStroke {
                 disp_strength,
             );
 
-            if let Some((ref bpx, ref bpy, ref bpz)) = base_snapshot {
+            if simultaneous_sym {
                 for (idx, res) in results.into_iter().enumerate() {
                     let li = hit_leaves[idx];
                     let leaf = pbvh.leaves[li as usize];
                     let s = leaf.vert_start as usize;
                     let cnt = leaf.vert_count as usize;
                     if res.modified_count > 0 {
+                        let Some((bpx, bpy, bpz)) = sym_leaf_base.get(&li) else { continue; };
                         let entry = sym_accum.entry(li).or_insert_with(|| {
                             sym_touched_leaves.push(li);
                             (vec![0.0; cnt], vec![0.0; cnt], vec![0.0; cnt], vec![0u16; cnt])
                         });
                         for k in 0..cnt {
                             let vi = s + k;
-                            let dx = geom.px[vi] - bpx[vi];
-                            let dy = geom.py[vi] - bpy[vi];
-                            let dz = geom.pz[vi] - bpz[vi];
+                            let dx = geom.px[vi] - bpx[k];
+                            let dy = geom.py[vi] - bpy[k];
+                            let dz = geom.pz[vi] - bpz[k];
                             if dx != 0.0 || dy != 0.0 || dz != 0.0 {
                                 entry.0[k] += dx;
                                 entry.1[k] += dy;
@@ -604,9 +617,9 @@ impl SculptStroke {
                             }
                         }
                         // Restore pre-dab coordinates so subsequent symmetry passes read the exact same surface.
-                        geom.px[s..s + cnt].copy_from_slice(&bpx[s..s + cnt]);
-                        geom.py[s..s + cnt].copy_from_slice(&bpy[s..s + cnt]);
-                        geom.pz[s..s + cnt].copy_from_slice(&bpz[s..s + cnt]);
+                        geom.px[s..s + cnt].copy_from_slice(bpx);
+                        geom.py[s..s + cnt].copy_from_slice(bpy);
+                        geom.pz[s..s + cnt].copy_from_slice(bpz);
                     }
                 }
             } else {
@@ -637,9 +650,10 @@ impl SculptStroke {
             }
         }
 
-        if let Some((ref bpx, ref bpy, ref bpz)) = base_snapshot {
+        if simultaneous_sym {
             for li in sym_touched_leaves {
                 let Some((adx, ady, adz, acnt)) = sym_accum.get(&li) else { continue; };
+                let Some((bpx, bpy, bpz)) = sym_leaf_base.get(&li) else { continue; };
                 let leaf = pbvh.leaves[li as usize];
                 let s = leaf.vert_start as usize;
                 let cnt = leaf.vert_count as usize;
@@ -650,9 +664,9 @@ impl SculptStroke {
                     let c_hits = acnt[k];
                     if c_hits > 0 {
                         let inv = 1.0 / c_hits as f32;
-                        geom.px[vi] = bpx[vi] + adx[k] * inv;
-                        geom.py[vi] = bpy[vi] + ady[k] * inv;
-                        geom.pz[vi] = bpz[vi] + adz[k] * inv;
+                        geom.px[vi] = bpx[k] + adx[k] * inv;
+                        geom.py[vi] = bpy[k] + ady[k] * inv;
+                        geom.pz[vi] = bpz[k] + adz[k] * inv;
                         leaf_mod += 1;
                     }
                     aabb.expand_point([geom.px[vi], geom.py[vi], geom.pz[vi]]);

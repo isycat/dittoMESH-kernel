@@ -1156,13 +1156,16 @@ impl UvOverlayCache {
         }
 
         let tc = mesh.geom.tri_count();
-        let uv_cuts = collect_uv_cut_edges(mesh);
+        let dense_uv_preview = tc > 100_000;
+        let uv_cuts = if dense_uv_preview { std::collections::HashSet::new() } else { collect_uv_cut_edges(mesh) };
+        let interior_stride = if dense_uv_preview { (tc / 40_000).max(1) } else { 1 };
         let use_tri_corner = corner_uvs.is_some_and(|c| c.len() == tc * 3) || mesh.topo.is_none();
         if use_tri_corner {
             let tri_uvs = mesh.extract_triangle_uvs();
             let topo_ref = mesh.topo.as_ref();
             // Detect internal triangulation diagonals of quads/n-gons so the 2D UV view stays quad-first!
-            let has_poly_faces = topo_ref.is_none()
+            let has_poly_faces = !dense_uv_preview
+                && topo_ref.is_none()
                 && mesh.geom.tri_to_face.len() == tc
                 && mesh.geom.tri_to_face.iter().enumerate().any(|(i, &f)| i > 0 && f == mesh.geom.tri_to_face[i - 1]);
             let mut internal_diags: std::collections::HashSet<(u32, u32, u32)> = std::collections::HashSet::new();
@@ -1181,12 +1184,16 @@ impl UvOverlayCache {
                     }
                 }
             }
-            self.uv_edge_pairs.reserve(tc * 12);
-            self.uv_edge_flags.reserve(tc * 3);
+            let est_tris = if dense_uv_preview { (tc + interior_stride - 1) / interior_stride } else { tc };
+            self.uv_edge_pairs.reserve(est_tris * 12);
+            self.uv_edge_flags.reserve(est_tris * 3);
             for t in 0..tc {
-                let tb = t * 3;
                 let f = mesh.geom.tri_to_face.get(t).copied().unwrap_or(t as u32);
                 let face_selected = mesh.attrs.face_select.get(f as usize);
+                if dense_uv_preview && !face_selected && (t % interior_stride) != 0 {
+                    continue;
+                }
+                let tb = t * 3;
                 let verts = [
                     mesh.geom.tri_indices[tb],
                     mesh.geom.tri_indices[tb + 1],
@@ -1215,8 +1222,10 @@ impl UvOverlayCache {
                     self.uv_edge_pairs.extend_from_slice(&[uvs[k][0], uvs[k][1], uvs[nk][0], uvs[nk][1]]);
                     let verts_selected = mesh.attrs.vert_select.get(va as usize) && mesh.attrs.vert_select.get(vb as usize);
                     let mut fl = if face_selected || verts_selected { EDGE_FLAG_SELECTED } else { 0u8 };
-                    let uv_key = if va < vb { (va, vb) } else { (vb, va) };
-                    if uv_cuts.contains(&uv_key) { fl |= EDGE_FLAG_UV_CUT; }
+                    if !uv_cuts.is_empty() {
+                        let uv_key = if va < vb { (va, vb) } else { (vb, va) };
+                        if uv_cuts.contains(&uv_key) { fl |= EDGE_FLAG_UV_CUT; }
+                    }
                     if let (Some(hm), Some(e)) = (topo_ref, topo_edge) {
                         let ei = e as usize;
                         if mesh.attrs.edge_select.get(ei) { fl |= EDGE_FLAG_SELECTED; }

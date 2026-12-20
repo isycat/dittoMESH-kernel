@@ -1479,6 +1479,12 @@ uint32_t dm_mat_stack_import_mtlx(
     DmMaterialStack* stack,
     const uint8_t* xml_utf8,
     size_t xml_len);
+int32_t dm_mesh_has_uvs(const DmScene* scene, uint64_t mesh_id);
+int32_t dm_mat_stack_pack_custom_channel_argb_flipped(
+    const DmMaterialStack* stack,
+    const char* name,
+    int32_t* out_argb,
+    uint32_t pixel_cap);
 
 #ifdef __cplusplus
 }

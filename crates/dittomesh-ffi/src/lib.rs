@@ -6046,6 +6046,19 @@ pub struct DmUvOverlayView {
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mesh_has_uvs(scene: *const DmScene, mesh_id: u64) -> i32 {
+    if scene.is_null() {
+        return 0;
+    }
+    let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else {
+        return 0;
+    };
+    let has = mesh.attrs.uv0_corner().is_some_and(|u| !u.is_empty())
+        || mesh.attrs.uv0_vertex().is_some_and(|u| !u.is_empty());
+    if has { 1 } else { 0 }
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mesh_sync_uv_overlay(
     scene: *mut DmScene,
     mesh_id: u64,
@@ -8626,6 +8639,24 @@ pub unsafe extern "C" fn dm_mat_stack_pack_dirty_pbr_tiles_argb_flipped(
 /// into `out_openpbr_argb` (`A=subsurface, R=coat, G=coat_roughness, B=fuzz`) over the dirty `rects_xywh`
 /// returned by `dm_mat_stack_pack_dirty_pbr_tiles_argb_flipped`, and writes `Opacity` into `out_base_argb`'s alpha.
 /// Returns `1` if any OpenPBR secondary-lobe channel is active, `0` otherwise.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mat_stack_pack_custom_channel_argb_flipped(
+    stack: *const DmMaterialStack,
+    name: *const std::ffi::c_char,
+    out_argb: *mut i32,
+    pixel_cap: u32,
+) -> i32 {
+    if stack.is_null() || name.is_null() || out_argb.is_null() || pixel_cap == 0 {
+        return 0;
+    }
+    let Ok(cname) = (unsafe { std::ffi::CStr::from_ptr(name) }).to_str() else {
+        return 0;
+    };
+    let st = unsafe { &(*stack).inner };
+    let out_s = unsafe { std::slice::from_raw_parts_mut(out_argb as *mut u32, pixel_cap as usize) };
+    if st.pack_custom_channel_argb_flipped(cname, out_s) { 1 } else { 0 }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mat_stack_pack_openpbr_lobes_argb_flipped(
     stack: *const DmMaterialStack,
