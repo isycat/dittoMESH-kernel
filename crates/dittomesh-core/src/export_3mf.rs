@@ -15,9 +15,12 @@
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
+use std::sync::OnceLock;
 
 use crate::attr::{AttrColumn, AttrDomain, semantic};
+use crate::material_graph::{ColorSpace, linear_to_srgb};
 use crate::material_layers::MaterialLayerStack;
+use crate::pool::parallel_for;
 use crate::scene::Mesh;
 
 const MAX_AMS_SLOTS: u32 = 16;
@@ -26,8 +29,34 @@ const NEAR_DUP_DIST_SQ: f64 = 64.0;
 const BAMBU_APP_NAME: &str = "BambuStudio-02.00.02.01";
 const BAMBU_VERSION: &str = "02.00.02.01";
 const BAMBU_PLATE_CENTER_MM: f32 = 128.0;
+/// Minimum triangle edge length (in mm) eligible for boundary subdivision (0.35 mm < 0.4 mm FDM nozzle).
+const MIN_SUBDIV_EDGE_MM: f32 = 0.35;
+const MAX_KMEANS_ITERS: usize = 64;
 
-/// Configuration for Bambu Studio / multi-color 3MF export.
+/// Controls how surface colors and slicer metadata are written into exported `.3mf` packages.
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ThreeMfPaintMethod {
+    /// Pure 3MF Core Specification geometry only (no color groups, no paint subdivision, no slicer metadata).
+    GeometryOnly = 0,
+    /// Standard 3MF Materials Extension (`<m:colorgroup>` `pid`/`p1`), no Bambu Studio `paint_color` or slicer config.
+    StandardMaterials = 1,
+    /// Bambu Studio / OrcaSlicer MMU painting (`paint_color` nibbles + `<m:colorgroup>` + filament palette config).
+    #[default]
+    BambuPaint = 2,
+}
+
+impl ThreeMfPaintMethod {
+    pub fn from_u32(v: u32) -> Self {
+        match v {
+            0 => Self::GeometryOnly,
+            1 => Self::StandardMaterials,
+            _ => Self::BambuPaint,
+        }
+    }
+}
+
+/// Configuration for standard 3MF and Bambu Studio multi-color 3MF export.
 #[derive(Debug, Clone)]
 pub struct ThreeMfExportOptions {
     /// Maximum number of filament color slots (clamped to `1..=16`, matching Bambu AMS).
@@ -36,8 +65,10 @@ pub struct ThreeMfExportOptions {
     pub scale_to_mm: f32,
     /// Adaptive watertight boundary refinement passes (`0..=3`) along painted UV color transitions.
     pub max_subdiv: u32,
-    /// Display name written into 3MF metadata and Bambu Studio's object list.
+    /// Display name written into 3MF metadata and slicer object lists.
     pub model_name: String,
+    /// Export mode: geometry-only Core 3MF, standard 3MF materials, or Bambu Studio `paint_color`.
+    pub paint_method: ThreeMfPaintMethod,
 }
 
 impl Default for ThreeMfExportOptions {
@@ -47,6 +78,7 @@ impl Default for ThreeMfExportOptions {
             scale_to_mm: 1000.0,
             max_subdiv: 2,
             model_name: "Model".to_string(),
+            paint_method: ThreeMfPaintMethod::BambuPaint,
         }
     }
 }
@@ -105,9 +137,14 @@ pub fn export_painted_3mf_detailed(
     let g = &mesh.geom;
     let vc = g.vertex_count();
     let tc = g.tri_count();
+    let paint_method = options.paint_method;
     if vc == 0 || tc == 0 {
-        let palette = vec![DEFAULT_FILAMENT_RGB];
-        let bytes = package_3mf_zip(model_name, &[], &[], &[], &palette, scale_to_mm);
+        let palette = if paint_method == ThreeMfPaintMethod::GeometryOnly {
+            Vec::new()
+        } else {
+            vec![DEFAULT_FILAMENT_RGB]
+        };
+        let bytes = package_3mf_zip(model_name, &[], &[], &[], &palette, scale_to_mm, paint_method);
         return ThreeMfExportResult { bytes, filament_colors: palette, vertex_count: 0, triangle_count: 0 };
     }
 
@@ -115,6 +152,16 @@ pub fn export_painted_3mf_detailed(
     let mut tris: Vec<[u32; 3]> = (0..tc)
         .map(|t| [g.tri_indices[t * 3], g.tri_indices[t * 3 + 1], g.tri_indices[t * 3 + 2]])
         .collect();
+
+    if paint_method == ThreeMfPaintMethod::GeometryOnly {
+        let bytes = package_3mf_zip(model_name, &positions, &tris, &[], &[], scale_to_mm, paint_method);
+        return ThreeMfExportResult {
+            bytes,
+            filament_colors: Vec::new(),
+            vertex_count: positions.len(),
+            triangle_count: tris.len(),
+        };
+    }
 
     let texture_sampler = stack.and_then(|st| TextureColorSampler::from_mesh_and_stack(mesh, st));
     let mut tri_uvs: Vec<[[f32; 2]; 3]> = if let Some(ref ts) = texture_sampler {
@@ -126,42 +173,28 @@ pub fn export_painted_3mf_detailed(
     let corner_colors = extract_corner_colors_srgb(mesh, tc);
     let vertex_colors = extract_vertex_colors_srgb(mesh, vc);
 
-    // 1. Collect area-weighted color samples across the mesh to build the filament palette.
-    let mut samples: Vec<([u8; 3], f64)> = Vec::with_capacity(tc * 4);
-    for (t, tri) in tris.iter().enumerate() {
-        let area = triangle_area(&positions, *tri).max(1e-9);
-        if let Some(ref ts) = texture_sampler {
-            let uvs = tri_uvs[t];
-            let w = area * 0.25;
-            samples.push((ts.sample_uv(bary_uv(uvs, 1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0)), w));
-            samples.push((ts.sample_uv(bary_uv(uvs, 0.7, 0.15, 0.15)), w));
-            samples.push((ts.sample_uv(bary_uv(uvs, 0.15, 0.7, 0.15)), w));
-            samples.push((ts.sample_uv(bary_uv(uvs, 0.15, 0.15, 0.7)), w));
-        } else if let Some(ref cc) = corner_colors {
-            let w = area / 3.0;
-            samples.push((cc[t * 3], w));
-            samples.push((cc[t * 3 + 1], w));
-            samples.push((cc[t * 3 + 2], w));
-        } else if let Some(ref vc_col) = vertex_colors {
-            let w = area / 3.0;
-            samples.push((vc_col[tri[0] as usize], w));
-            samples.push((vc_col[tri[1] as usize], w));
-            samples.push((vc_col[tri[2] as usize], w));
-        } else {
-            samples.push((DEFAULT_FILAMENT_RGB, area));
-        }
-    }
-
-    let mut palette = quantize_filament_palette(&samples, max_colors);
+    // 1. Collect area-weighted color histogram across the mesh (parallelized for mega-meshes).
+    let mut palette = build_quantized_palette(
+        &positions,
+        &tris,
+        texture_sampler.as_ref(),
+        &tri_uvs,
+        corner_colors.as_deref(),
+        vertex_colors.as_deref(),
+        max_colors,
+    );
     if palette.is_empty() {
         palette.push(DEFAULT_FILAMENT_RGB);
     }
 
-    // 2. Adaptive watertight boundary subdivision for textured painted meshes so strokes stay crisp.
+    // 2. Adaptive watertight boundary subdivision for textured painted meshes so strokes stay crisp
+    //    on low-poly geometry without exploding already-sub-nozzle mega-meshes.
     if let Some(ref ts) = texture_sampler {
         if palette.len() > 1 && max_subdiv > 0 {
+            let min_edge_scene = MIN_SUBDIV_EDGE_MM / scale_to_mm;
+            let min_edge_sq = min_edge_scene * min_edge_scene;
             for _ in 0..max_subdiv {
-                let split_count = refine_boundary_triangles(&mut positions, &mut tris, &mut tri_uvs, ts, &palette);
+                let split_count = refine_boundary_triangles(&mut positions, &mut tris, &mut tri_uvs, ts, &palette, min_edge_sq);
                 if split_count == 0 {
                     break;
                 }
@@ -169,30 +202,53 @@ pub fn export_painted_3mf_detailed(
         }
     }
 
-    // 3. Assign each final triangle to its nearest filament slot (0-based), then sort slots by area
-    //    so Slot 1 (index 0) is always the dominant base filament.
-    let mut tri_slots: Vec<usize> = Vec::with_capacity(tris.len());
+    // 3. Assign each final triangle to its nearest filament slot (0-based, parallelized for mega-meshes),
+    //    then sort slots by total area so Slot 1 (index 0) is always the dominant base filament.
+    let final_tc = tris.len();
+    let mut tri_slots: Vec<usize> = vec![0usize; final_tc];
     let mut slot_areas: Vec<f64> = vec![0.0; palette.len()];
 
-    for (t, tri) in tris.iter().enumerate() {
-        let area = triangle_area(&positions, *tri).max(1e-9);
-        let slot = if let Some(ref ts) = texture_sampler {
-            vote_triangle_texture_slot(tri_uvs[t], ts, &palette)
-        } else if let Some(ref cc) = corner_colors {
-            let c = average_rgb(&[cc[t * 3], cc[t * 3 + 1], cc[t * 3 + 2]]);
-            nearest_palette_slot(c, &palette)
-        } else if let Some(ref vc_col) = vertex_colors {
-            let c = average_rgb(&[
-                vc_col[tri[0] as usize],
-                vc_col[tri[1] as usize],
-                vc_col[tri[2] as usize],
-            ]);
-            nearest_palette_slot(c, &palette)
-        } else {
-            0
-        };
-        tri_slots.push(slot);
-        slot_areas[slot] += area;
+    if final_tc >= 8_192 {
+        let slots_ptr = tri_slots.as_mut_ptr() as usize;
+        let areas_mutex = std::sync::Mutex::new(vec![0.0f64; palette.len()]);
+        let pos_ref = &positions;
+        let tris_ref = &tris;
+        let uvs_ref = &tri_uvs;
+        let ts_ref = texture_sampler.as_ref();
+        let cc_ref = corner_colors.as_deref();
+        let vc_ref = vertex_colors.as_deref();
+        let pal_ref = &palette;
+        parallel_for(final_tc, 4096, |start, end| {
+            let mut local_areas = vec![0.0f64; pal_ref.len()];
+            let dst = slots_ptr as *mut usize;
+            for t in start..end {
+                let tri = tris_ref[t];
+                let area = triangle_area(pos_ref, tri).max(1e-9);
+                let slot = assign_triangle_slot(t, tri, uvs_ref, ts_ref, cc_ref, vc_ref, pal_ref);
+                unsafe { *dst.add(t) = slot; }
+                local_areas[slot] += area;
+            }
+            let mut guard = areas_mutex.lock().unwrap();
+            for i in 0..guard.len() {
+                guard[i] += local_areas[i];
+            }
+        });
+        slot_areas = areas_mutex.into_inner().unwrap();
+    } else {
+        for (t, &tri) in tris.iter().enumerate() {
+            let area = triangle_area(&positions, tri).max(1e-9);
+            let slot = assign_triangle_slot(
+                t,
+                tri,
+                &tri_uvs,
+                texture_sampler.as_ref(),
+                corner_colors.as_deref(),
+                vertex_colors.as_deref(),
+                &palette,
+            );
+            tri_slots[t] = slot;
+            slot_areas[slot] += area;
+        }
     }
 
     // Drop unused palette slots and sort remaining slots by descending total area.
@@ -212,12 +268,125 @@ pub fn export_painted_3mf_detailed(
         *s = remap[*s];
     }
 
-    let bytes = package_3mf_zip(model_name, &positions, &tris, &tri_slots, &final_palette, scale_to_mm);
+    let bytes = package_3mf_zip(model_name, &positions, &tris, &tri_slots, &final_palette, scale_to_mm, paint_method);
     ThreeMfExportResult {
         bytes,
         filament_colors: final_palette,
         vertex_count: positions.len(),
         triangle_count: tris.len(),
+    }
+}
+
+#[inline]
+fn assign_triangle_slot(
+    t: usize,
+    tri: [u32; 3],
+    tri_uvs: &[[[f32; 2]; 3]],
+    texture_sampler: Option<&TextureColorSampler<'_>>,
+    corner_colors: Option<&[[u8; 3]]>,
+    vertex_colors: Option<&[[u8; 3]]>,
+    palette: &[[u8; 3]],
+) -> usize {
+    if let Some(ts) = texture_sampler {
+        vote_triangle_texture_slot(tri_uvs[t], ts, palette)
+    } else if let Some(cc) = corner_colors {
+        let c = average_rgb(&[cc[t * 3], cc[t * 3 + 1], cc[t * 3 + 2]]);
+        nearest_palette_slot(c, palette)
+    } else if let Some(vc_col) = vertex_colors {
+        let c = average_rgb(&[
+            vc_col[tri[0] as usize],
+            vc_col[tri[1] as usize],
+            vc_col[tri[2] as usize],
+        ]);
+        nearest_palette_slot(c, palette)
+    } else {
+        0
+    }
+}
+
+fn build_quantized_palette(
+    positions: &[[f32; 3]],
+    tris: &[[u32; 3]],
+    texture_sampler: Option<&TextureColorSampler<'_>>,
+    tri_uvs: &[[[f32; 2]; 3]],
+    corner_colors: Option<&[[u8; 3]]>,
+    vertex_colors: Option<&[[u8; 3]]>,
+    max_colors: usize,
+) -> Vec<[u8; 3]> {
+    let tc = tris.len();
+    let hist = if tc >= 8_192 {
+        let global_hist = std::sync::Mutex::new(HashMap::<[u8; 3], f64>::new());
+        parallel_for(tc, 4096, |start, end| {
+            let mut local: HashMap<[u8; 3], f64> = HashMap::with_capacity(256);
+            for t in start..end {
+                accumulate_tri_color_hist(
+                    t,
+                    positions,
+                    tris[t],
+                    texture_sampler,
+                    tri_uvs,
+                    corner_colors,
+                    vertex_colors,
+                    &mut local,
+                );
+            }
+            let mut guard = global_hist.lock().unwrap();
+            for (k, w) in local {
+                *guard.entry(k).or_insert(0.0) += w;
+            }
+        });
+        global_hist.into_inner().unwrap()
+    } else {
+        let mut local: HashMap<[u8; 3], f64> = HashMap::with_capacity(256);
+        for t in 0..tc {
+            accumulate_tri_color_hist(
+                t,
+                positions,
+                tris[t],
+                texture_sampler,
+                tri_uvs,
+                corner_colors,
+                vertex_colors,
+                &mut local,
+            );
+        }
+        local
+    };
+    quantize_filament_histogram(hist, max_colors)
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn accumulate_tri_color_hist(
+    t: usize,
+    positions: &[[f32; 3]],
+    tri: [u32; 3],
+    texture_sampler: Option<&TextureColorSampler<'_>>,
+    tri_uvs: &[[[f32; 2]; 3]],
+    corner_colors: Option<&[[u8; 3]]>,
+    vertex_colors: Option<&[[u8; 3]]>,
+    hist: &mut HashMap<[u8; 3], f64>,
+) {
+    let area = triangle_area(positions, tri).max(1e-9);
+    if let Some(ts) = texture_sampler {
+        let uvs = tri_uvs[t];
+        let w = area * 0.25;
+        *hist.entry(ts.sample_uv(bary_uv(uvs, 1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0))).or_insert(0.0) += w;
+        *hist.entry(ts.sample_uv(bary_uv(uvs, 0.7, 0.15, 0.15))).or_insert(0.0) += w;
+        *hist.entry(ts.sample_uv(bary_uv(uvs, 0.15, 0.7, 0.15))).or_insert(0.0) += w;
+        *hist.entry(ts.sample_uv(bary_uv(uvs, 0.15, 0.15, 0.7))).or_insert(0.0) += w;
+    } else if let Some(cc) = corner_colors {
+        let w = area / 3.0;
+        *hist.entry(cc[t * 3]).or_insert(0.0) += w;
+        *hist.entry(cc[t * 3 + 1]).or_insert(0.0) += w;
+        *hist.entry(cc[t * 3 + 2]).or_insert(0.0) += w;
+    } else if let Some(vc_col) = vertex_colors {
+        let w = area / 3.0;
+        *hist.entry(vc_col[tri[0] as usize]).or_insert(0.0) += w;
+        *hist.entry(vc_col[tri[1] as usize]).or_insert(0.0) += w;
+        *hist.entry(vc_col[tri[2] as usize]).or_insert(0.0) += w;
+    } else {
+        *hist.entry(DEFAULT_FILAMENT_RGB).or_insert(0.0) += area;
     }
 }
 
@@ -227,6 +396,7 @@ struct TextureColorSampler<'a> {
     height: u32,
     udim_cols: u32,
     udim_rows: u32,
+    is_linear: bool,
     initial_tri_uvs: Vec<[[f32; 2]; 3]>,
 }
 
@@ -260,6 +430,7 @@ impl<'a> TextureColorSampler<'a> {
             height: stack.height,
             udim_cols: stack.udim_cols.max(1),
             udim_rows: stack.udim_rows.max(1),
+            is_linear: !matches!(stack.color_space, ColorSpace::Srgb),
             initial_tri_uvs,
         })
     }
@@ -270,18 +441,36 @@ impl<'a> TextureColorSampler<'a> {
         let v_raw = if uv[1].is_finite() { uv[1] } else { 0.0 };
         let cols = self.udim_cols;
         let rows = self.udim_rows;
-        let tile_u = (u_raw.floor() as i32).clamp(0, (cols - 1) as i32) as u32;
-        let tile_v = (v_raw.floor() as i32).clamp(0, (rows - 1) as i32) as u32;
-        let local_u = (u_raw - tile_u as f32).clamp(0.0, 1.0);
-        let local_v = (v_raw - tile_v as f32).clamp(0.0, 1.0);
-        let tile_w = (self.width / cols).max(1);
-        let tile_h = (self.height / rows).max(1);
-        let lx = ((local_u * tile_w as f32).floor() as u32).min(tile_w - 1);
-        let ly = ((local_v * tile_h as f32).floor() as u32).min(tile_h - 1);
-        let px = (tile_u * tile_w + lx).min(self.width - 1) as usize;
-        let py = (tile_v * tile_h + ly).min(self.height - 1) as usize;
+        let (px, py) = if cols == 1 && rows == 1 {
+            let lu = if (0.0..=1.0).contains(&u_raw) { u_raw } else { u_raw.rem_euclid(1.0) };
+            let lv = if (0.0..=1.0).contains(&v_raw) { v_raw } else { v_raw.rem_euclid(1.0) };
+            let lx = ((lu * self.width as f32).floor() as u32).min(self.width - 1);
+            let ly = ((lv * self.height as f32).floor() as u32).min(self.height - 1);
+            (lx as usize, ly as usize)
+        } else {
+            let tile_u = (u_raw.floor() as i32).clamp(0, (cols - 1) as i32) as u32;
+            let tile_v = (v_raw.floor() as i32).clamp(0, (rows - 1) as i32) as u32;
+            let local_u = (u_raw - tile_u as f32).clamp(0.0, 1.0);
+            let local_v = (v_raw - tile_v as f32).clamp(0.0, 1.0);
+            let tile_w = (self.width / cols).max(1);
+            let tile_h = (self.height / rows).max(1);
+            let lx = ((local_u * tile_w as f32).floor() as u32).min(tile_w - 1);
+            let ly = ((local_v * tile_h as f32).floor() as u32).min(tile_h - 1);
+            (
+                (tile_u * tile_w + lx).min(self.width - 1) as usize,
+                (tile_v * tile_h + ly).min(self.height - 1) as usize,
+            )
+        };
         let c = self.data[py * self.width as usize + px];
-        [f32_to_u8(c[0]), f32_to_u8(c[1]), f32_to_u8(c[2])]
+        if self.is_linear {
+            [
+                f32_to_u8(linear_to_srgb(c[0].clamp(0.0, 1.0))),
+                f32_to_u8(linear_to_srgb(c[1].clamp(0.0, 1.0))),
+                f32_to_u8(linear_to_srgb(c[2].clamp(0.0, 1.0))),
+            ]
+        } else {
+            [f32_to_u8(c[0]), f32_to_u8(c[1]), f32_to_u8(c[2])]
+        }
     }
 }
 
@@ -370,12 +559,7 @@ fn nearest_palette_slot(rgb: [u8; 3], palette: &[[u8; 3]]) -> usize {
     best
 }
 
-fn quantize_filament_palette(samples: &[([u8; 3], f64)], max_colors: usize) -> Vec<[u8; 3]> {
-    // 1. Aggregate exact RGB counts into a deterministic histogram.
-    let mut hist: HashMap<[u8; 3], f64> = HashMap::new();
-    for &(rgb, weight) in samples {
-        *hist.entry(rgb).or_insert(0.0) += weight.max(1e-12);
-    }
+fn quantize_filament_histogram(hist: HashMap<[u8; 3], f64>, max_colors: usize) -> Vec<[u8; 3]> {
     let mut buckets: Vec<([u8; 3], f64)> = hist.into_iter().collect();
     buckets.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
 
@@ -400,23 +584,40 @@ fn quantize_filament_palette(samples: &[([u8; 3], f64)], max_colors: usize) -> V
         }
     }
 
-    // 2. Deterministic farthest-point seeding (weighted slightly by log-area so tiny specks don't dominate,
-    //    while vivid painted accents like eyes or runes are guaranteed their own filament slot).
-    let mut centers: Vec<[f64; 3]> = Vec::with_capacity(max_colors);
-    let first = buckets[0].0;
-    centers.push([first[0] as f64, first[1] as f64, first[2] as f64]);
+    // Aggregate fine 24-bit gradient shades into 5-bit RGB cells (preserving exact area-weighted mean
+    // per cell) so soft-falloff painted strokes accumulate their true combined area instead of being
+    // fragmented below `min_significant`, while flat filament colors stay bit-exact.
+    let mut cells: HashMap<u16, ([f64; 3], f64)> = HashMap::with_capacity(buckets.len().min(2048));
+    for &(rgb, w) in &buckets {
+        let key = (((rgb[0] as u16) >> 3) << 10) | (((rgb[1] as u16) >> 3) << 5) | ((rgb[2] as u16) >> 3);
+        let entry = cells.entry(key).or_insert(([0.0; 3], 0.0));
+        entry.0[0] += rgb[0] as f64 * w;
+        entry.0[1] += rgb[1] as f64 * w;
+        entry.0[2] += rgb[2] as f64 * w;
+        entry.1 += w;
+    }
+    let mut cell_buckets: Vec<([f64; 3], f64)> = cells
+        .into_values()
+        .filter(|(_, w)| *w > 0.0)
+        .map(|(s, w)| ([s[0] / w, s[1] / w, s[2] / w], w))
+        .collect();
+    cell_buckets.sort_by(|a, b| b.1.total_cmp(&a.1));
 
-    let total_weight: f64 = buckets.iter().map(|b| b.1).sum::<f64>().max(1e-12);
+    // 2. Deterministic farthest-point seeding (weighted slightly by log-area so tiny specks don't dominate,
+    //    while vivid painted accents like eyes, runes, or soft brush strokes are guaranteed a filament slot).
+    let mut centers: Vec<[f64; 3]> = Vec::with_capacity(max_colors);
+    centers.push(cell_buckets[0].0);
+
+    let total_weight: f64 = cell_buckets.iter().map(|b| b.1).sum::<f64>().max(1e-12);
     let min_significant = total_weight * 1e-4;
 
     while centers.len() < max_colors {
         let mut best_score = 0.0f64;
         let mut best_rgb: Option<[f64; 3]> = None;
-        for &(rgb, w) in &buckets {
+        for &(p, w) in &cell_buckets {
             if w < min_significant {
                 continue;
             }
-            let p = [rgb[0] as f64, rgb[1] as f64, rgb[2] as f64];
             let min_d = centers.iter().map(|&c| perceptual_dist_sq(p, c)).fold(f64::INFINITY, f64::min);
             if min_d < NEAR_DUP_DIST_SQ * 4.0 {
                 continue;
@@ -433,16 +634,15 @@ fn quantize_filament_palette(samples: &[([u8; 3], f64)], max_colors: usize) -> V
         }
     }
 
-    // 3. Weighted k-means refinement until convergence.
+    // 3. Weighted k-means refinement until convergence (bounded to prevent tie-break cycling).
     let k = centers.len();
-    let mut assign = vec![usize::MAX; buckets.len()];
-    loop {
+    let mut assign = vec![usize::MAX; cell_buckets.len()];
+    for _ in 0..MAX_KMEANS_ITERS {
         let mut changed = false;
         let mut sum_rgb = vec![[0.0f64; 3]; k];
         let mut sum_w = vec![0.0f64; k];
 
-        for (i, &(rgb, w)) in buckets.iter().enumerate() {
-            let p = [rgb[0] as f64, rgb[1] as f64, rgb[2] as f64];
+        for (i, &(p, w)) in cell_buckets.iter().enumerate() {
             let mut best = 0usize;
             let mut best_d = f64::INFINITY;
             for (ci, &c) in centers.iter().enumerate() {
@@ -486,7 +686,20 @@ fn quantize_filament_palette(samples: &[([u8; 3], f64)], max_colors: usize) -> V
         .collect()
 }
 
+#[inline]
+fn max_tri_edge_len_sq(positions: &[[f32; 3]], tri: [u32; 3]) -> f32 {
+    let a = positions[tri[0] as usize];
+    let b = positions[tri[1] as usize];
+    let c = positions[tri[2] as usize];
+    let d0 = (b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2) + (b[2] - a[2]).powi(2);
+    let d1 = (c[0] - b[0]).powi(2) + (c[1] - b[1]).powi(2) + (c[2] - b[2]).powi(2);
+    let d2 = (a[0] - c[0]).powi(2) + (a[1] - c[1]).powi(2) + (a[2] - c[2]).powi(2);
+    d0.max(d1).max(d2)
+}
+
 /// Watertight red-green edge-midpoint subdivision along UV color transitions.
+/// Triangles whose longest 3D edge is already below `min_edge_sq` (sub-nozzle scale) are skipped
+/// to prevent dense high-poly meshes from exploding into microscopic slivers.
 /// Returns the number of newly created triangles.
 fn refine_boundary_triangles(
     positions: &mut Vec<[f32; 3]>,
@@ -494,11 +707,15 @@ fn refine_boundary_triangles(
     tri_uvs: &mut Vec<[[f32; 2]; 3]>,
     ts: &TextureColorSampler<'_>,
     palette: &[[u8; 3]],
+    min_edge_sq: f32,
 ) -> usize {
     let mut edge_midpoints: HashMap<(u32, u32), u32> = HashMap::new();
 
     // Mark edges that cross a quantized filament boundary (or belong to a multi-color triangle).
     for (t, tri) in tris.iter().enumerate() {
+        if max_tri_edge_len_sq(positions, *tri) <= min_edge_sq {
+            continue;
+        }
         let uvs = tri_uvs[t];
         let s0 = nearest_palette_slot(ts.sample_uv(bary_uv(uvs, 0.85, 0.075, 0.075)), palette);
         let s1 = nearest_palette_slot(ts.sample_uv(bary_uv(uvs, 0.075, 0.85, 0.075)), palette);
@@ -670,27 +887,49 @@ fn package_3mf_zip(
     tri_slots: &[usize],
     palette: &[[u8; 3]],
     scale_to_mm: f32,
+    paint_method: ThreeMfPaintMethod,
 ) -> Vec<u8> {
     let escaped_name = xml_escape(model_name);
     let (item_tx, item_ty, item_tz) = compute_plate_placement_mm(positions, scale_to_mm);
-    let content_types = build_content_types_xml();
+    let content_types = build_content_types_xml(paint_method);
     let root_rels = build_root_rels_xml();
-    let model_rels = build_model_rels_xml();
-    let object_model = build_object_model_xml(positions, tris, tri_slots, palette, scale_to_mm);
-    let root_model = build_root_model_xml(&escaped_name, item_tx, item_ty, item_tz);
-    let model_settings = build_model_settings_xml(&escaped_name, tris.len());
-    let project_settings = build_project_settings_json(palette);
-    let slice_info = build_slice_info_xml();
 
     let mut zip = ZipWriter::new();
     zip.add_stored("[Content_Types].xml", content_types.as_bytes());
     zip.add_stored("_rels/.rels", root_rels.as_bytes());
-    zip.add_stored("3D/_rels/3dmodel.model.rels", model_rels.as_bytes());
-    zip.add_stored("3D/Objects/object_1.model", object_model.as_bytes());
-    zip.add_stored("3D/3dmodel.model", root_model.as_bytes());
-    zip.add_stored("Metadata/model_settings.config", model_settings.as_bytes());
-    zip.add_stored("Metadata/project_settings.config", project_settings.as_bytes());
-    zip.add_stored("Metadata/slice_info.config", slice_info.as_bytes());
+
+    match paint_method {
+        ThreeMfPaintMethod::GeometryOnly | ThreeMfPaintMethod::StandardMaterials => {
+            let single_model = build_standard_model_xml(
+                &escaped_name,
+                positions,
+                tris,
+                tri_slots,
+                palette,
+                scale_to_mm,
+                paint_method == ThreeMfPaintMethod::StandardMaterials,
+                item_tx,
+                item_ty,
+                item_tz,
+            );
+            zip.add_stored("3D/3dmodel.model", single_model.as_bytes());
+        }
+        ThreeMfPaintMethod::BambuPaint => {
+            let model_rels = build_model_rels_xml();
+            let object_model = build_object_model_xml(positions, tris, tri_slots, palette, scale_to_mm);
+            let root_model = build_root_model_xml(&escaped_name, item_tx, item_ty, item_tz);
+            let model_settings = build_model_settings_xml(&escaped_name, tris.len());
+            let project_settings = build_project_settings_json(palette);
+            let slice_info = build_slice_info_xml();
+
+            zip.add_stored("3D/_rels/3dmodel.model.rels", model_rels.as_bytes());
+            zip.add_stored("3D/Objects/object_1.model", object_model.as_bytes());
+            zip.add_stored("3D/3dmodel.model", root_model.as_bytes());
+            zip.add_stored("Metadata/model_settings.config", model_settings.as_bytes());
+            zip.add_stored("Metadata/project_settings.config", project_settings.as_bytes());
+            zip.add_stored("Metadata/slice_info.config", slice_info.as_bytes());
+        }
+    }
     zip.finish()
 }
 
@@ -719,15 +958,25 @@ fn compute_plate_placement_mm(positions: &[[f32; 3]], scale_to_mm: f32) -> (f32,
     )
 }
 
-fn build_content_types_xml() -> String {
-    String::from(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
-         <Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\n\
-           <Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\n\
-           <Default Extension=\"model\" ContentType=\"application/vnd.ms-package.3dmanufacturing-3dmodel+xml\"/>\n\
-           <Default Extension=\"config\" ContentType=\"text/xml\"/>\n\
-         </Types>\n",
-    )
+fn build_content_types_xml(paint_method: ThreeMfPaintMethod) -> String {
+    if paint_method == ThreeMfPaintMethod::BambuPaint {
+        String::from(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+             <Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\n\
+               <Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\n\
+               <Default Extension=\"model\" ContentType=\"application/vnd.ms-package.3dmanufacturing-3dmodel+xml\"/>\n\
+               <Default Extension=\"config\" ContentType=\"text/xml\"/>\n\
+             </Types>\n",
+        )
+    } else {
+        String::from(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+             <Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\n\
+               <Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\n\
+               <Default Extension=\"model\" ContentType=\"application/vnd.ms-package.3dmanufacturing-3dmodel+xml\"/>\n\
+             </Types>\n",
+        )
+    }
 }
 
 fn build_root_rels_xml() -> String {
@@ -748,6 +997,184 @@ fn build_model_rels_xml() -> String {
     )
 }
 
+fn format_vertices_xml_parallel(positions: &[[f32; 3]], scale_to_mm: f32) -> String {
+    let n = positions.len();
+    if n < 8_192 {
+        let mut s = String::with_capacity(n * 48);
+        write_vertex_chunk(&mut s, positions, scale_to_mm);
+        return s;
+    }
+    let chunk_size = (n / 16).max(4_096);
+    let num_chunks = n.div_ceil(chunk_size);
+    let mut chunks: Vec<String> = vec![String::new(); num_chunks];
+    let chunks_ptr = chunks.as_mut_ptr() as usize;
+    parallel_for(num_chunks, 1, |c0, c1| unsafe {
+        let dst = chunks_ptr as *mut String;
+        for ci in c0..c1 {
+            let beg = ci * chunk_size;
+            let end = (beg + chunk_size).min(n);
+            let mut buf = String::with_capacity((end - beg) * 48);
+            write_vertex_chunk(&mut buf, &positions[beg..end], scale_to_mm);
+            *dst.add(ci) = buf;
+        }
+    });
+    let total_len: usize = chunks.iter().map(String::len).sum();
+    let mut out = String::with_capacity(total_len);
+    for c in chunks {
+        out.push_str(&c);
+    }
+    out
+}
+
+#[inline]
+fn write_vertex_chunk(out: &mut String, positions: &[[f32; 3]], scale_to_mm: f32) {
+    // Exact inverse of ThreeMfImporter Y-up transform: (x, y, z)_Y-up -> (x, -z, y)_Z-up in mm.
+    for p in positions {
+        let x_mm = p[0] * scale_to_mm;
+        let y_mm = -p[2] * scale_to_mm;
+        let z_mm = p[1] * scale_to_mm;
+        let _ = writeln!(out, "     <vertex x=\"{x_mm:.5}\" y=\"{y_mm:.5}\" z=\"{z_mm:.5}\"/>");
+    }
+}
+
+fn format_triangles_xml_parallel(
+    tris: &[[u32; 3]],
+    tri_slots: &[usize],
+    include_material: bool,
+    include_bambu_paint: bool,
+) -> String {
+    let n = tris.len();
+    let per_tri = if include_bambu_paint { 64 } else if include_material { 52 } else { 38 };
+    if n < 8_192 {
+        let mut s = String::with_capacity(n * per_tri);
+        write_triangle_chunk(&mut s, tris, tri_slots, 0, include_material, include_bambu_paint);
+        return s;
+    }
+    let chunk_size = (n / 16).max(4_096);
+    let num_chunks = n.div_ceil(chunk_size);
+    let mut chunks: Vec<String> = vec![String::new(); num_chunks];
+    let chunks_ptr = chunks.as_mut_ptr() as usize;
+    parallel_for(num_chunks, 1, |c0, c1| unsafe {
+        let dst = chunks_ptr as *mut String;
+        for ci in c0..c1 {
+            let beg = ci * chunk_size;
+            let end = (beg + chunk_size).min(n);
+            let mut buf = String::with_capacity((end - beg) * per_tri);
+            write_triangle_chunk(&mut buf, &tris[beg..end], tri_slots, beg, include_material, include_bambu_paint);
+            *dst.add(ci) = buf;
+        }
+    });
+    let total_len: usize = chunks.iter().map(String::len).sum();
+    let mut out = String::with_capacity(total_len);
+    for c in chunks {
+        out.push_str(&c);
+    }
+    out
+}
+
+#[inline]
+fn write_triangle_chunk(
+    out: &mut String,
+    tris: &[[u32; 3]],
+    tri_slots: &[usize],
+    base_idx: usize,
+    include_material: bool,
+    include_bambu_paint: bool,
+) {
+    if !include_material {
+        for tri in tris {
+            let _ = writeln!(out, "     <triangle v1=\"{}\" v2=\"{}\" v3=\"{}\"/>", tri[0], tri[1], tri[2]);
+        }
+        return;
+    }
+    if !include_bambu_paint {
+        for (i, tri) in tris.iter().enumerate() {
+            let slot0 = tri_slots.get(base_idx + i).copied().unwrap_or(0);
+            let _ = writeln!(
+                out,
+                "     <triangle v1=\"{}\" v2=\"{}\" v3=\"{}\" pid=\"1\" p1=\"{}\"/>",
+                tri[0], tri[1], tri[2], slot0
+            );
+        }
+        return;
+    }
+    for (i, tri) in tris.iter().enumerate() {
+        let slot0 = tri_slots.get(base_idx + i).copied().unwrap_or(0);
+        let extruder_1based = (slot0 + 1) as u32;
+        if let Some(paint_hex) = encode_bambu_paint_color(extruder_1based, 1) {
+            let _ = writeln!(
+                out,
+                "     <triangle v1=\"{}\" v2=\"{}\" v3=\"{}\" pid=\"1\" p1=\"{}\" paint_color=\"{}\"/>",
+                tri[0], tri[1], tri[2], slot0, paint_hex
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "     <triangle v1=\"{}\" v2=\"{}\" v3=\"{}\" pid=\"1\" p1=\"{}\"/>",
+                tri[0], tri[1], tri[2], slot0
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_standard_model_xml(
+    escaped_name: &str,
+    positions: &[[f32; 3]],
+    tris: &[[u32; 3]],
+    tri_slots: &[usize],
+    palette: &[[u8; 3]],
+    scale_to_mm: f32,
+    include_materials: bool,
+    tx: f32,
+    ty: f32,
+    tz: f32,
+) -> String {
+    let verts_xml = format_vertices_xml_parallel(positions, scale_to_mm);
+    let tris_xml = format_triangles_xml_parallel(tris, tri_slots, include_materials, false);
+    let mut xml = String::with_capacity(verts_xml.len() + tris_xml.len() + 1024);
+    if include_materials {
+        xml.push_str(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+             <model unit=\"millimeter\" xml:lang=\"en-US\" \
+             xmlns=\"http://schemas.microsoft.com/3dmanufacturing/core/2015/02\" \
+             xmlns:m=\"http://schemas.microsoft.com/3dmanufacturing/material/2015/02\">\n",
+        );
+    } else {
+        xml.push_str(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+             <model unit=\"millimeter\" xml:lang=\"en-US\" \
+             xmlns=\"http://schemas.microsoft.com/3dmanufacturing/core/2015/02\">\n",
+        );
+    }
+    let _ = writeln!(xml, " <metadata name=\"Title\">{escaped_name}</metadata>");
+    xml.push_str(" <resources>\n");
+    if include_materials {
+        xml.push_str("  <m:colorgroup id=\"1\">\n");
+        for c in palette {
+            let _ = writeln!(xml, "   <m:color color=\"#{:02X}{:02X}{:02X}FF\"/>", c[0], c[1], c[2]);
+        }
+        xml.push_str("  </m:colorgroup>\n");
+    }
+    let _ = writeln!(xml, "  <object id=\"2\" name=\"{escaped_name}\" type=\"model\">");
+    xml.push_str("   <mesh>\n    <vertices>\n");
+    xml.push_str(&verts_xml);
+    xml.push_str("    </vertices>\n    <triangles>\n");
+    xml.push_str(&tris_xml);
+    let _ = write!(
+        xml,
+        "    </triangles>\n\
+         \x20\x20\x20</mesh>\n\
+         \x20\x20</object>\n\
+         \x20</resources>\n\
+         \x20<build>\n\
+         \x20\x20<item objectid=\"2\" transform=\"1 0 0 0 1 0 0 0 1 {tx:.5} {ty:.5} {tz:.5}\"/>\n\
+         \x20</build>\n\
+         </model>\n"
+    );
+    xml
+}
+
 fn build_object_model_xml(
     positions: &[[f32; 3]],
     tris: &[[u32; 3]],
@@ -755,7 +1182,9 @@ fn build_object_model_xml(
     palette: &[[u8; 3]],
     scale_to_mm: f32,
 ) -> String {
-    let mut xml = String::with_capacity(positions.len() * 44 + tris.len() * 56 + 1024);
+    let verts_xml = format_vertices_xml_parallel(positions, scale_to_mm);
+    let tris_xml = format_triangles_xml_parallel(tris, tri_slots, true, true);
+    let mut xml = String::with_capacity(verts_xml.len() + tris_xml.len() + 1024);
     xml.push_str(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
          <model unit=\"millimeter\" xml:lang=\"en-US\" \
@@ -777,31 +1206,9 @@ fn build_object_model_xml(
          \x20\x20\x20<mesh>\n\
          \x20\x20\x20\x20<vertices>\n",
     );
-    // Exact inverse of ThreeMfImporter Y-up transform: (x, y, z)_Y-up -> (x, -z, y)_Z-up in mm.
-    for p in positions {
-        let x_mm = p[0] * scale_to_mm;
-        let y_mm = -p[2] * scale_to_mm;
-        let z_mm = p[1] * scale_to_mm;
-        let _ = writeln!(xml, "     <vertex x=\"{x_mm:.5}\" y=\"{y_mm:.5}\" z=\"{z_mm:.5}\"/>");
-    }
+    xml.push_str(&verts_xml);
     xml.push_str("    </vertices>\n    <triangles>\n");
-    for (t, tri) in tris.iter().enumerate() {
-        let slot0 = tri_slots.get(t).copied().unwrap_or(0);
-        let extruder_1based = (slot0 + 1) as u32;
-        if let Some(paint_hex) = encode_bambu_paint_color(extruder_1based, 1) {
-            let _ = writeln!(
-                xml,
-                "     <triangle v1=\"{}\" v2=\"{}\" v3=\"{}\" pid=\"1\" p1=\"{}\" paint_color=\"{}\"/>",
-                tri[0], tri[1], tri[2], slot0, paint_hex
-            );
-        } else {
-            let _ = writeln!(
-                xml,
-                "     <triangle v1=\"{}\" v2=\"{}\" v3=\"{}\" pid=\"1\" p1=\"{}\"/>",
-                tri[0], tri[1], tri[2], slot0
-            );
-        }
-    }
+    xml.push_str(&tris_xml);
     xml.push_str(
         "    </triangles>\n\
          \x20\x20\x20</mesh>\n\
@@ -1065,12 +1472,21 @@ impl ZipWriter {
 }
 
 fn crc32_ieee(data: &[u8]) -> u32 {
+    static TABLE: OnceLock<[u32; 256]> = OnceLock::new();
+    let lut = TABLE.get_or_init(|| {
+        let mut t = [0u32; 256];
+        for (i, slot) in t.iter_mut().enumerate() {
+            let mut c = i as u32;
+            for _ in 0..8 {
+                c = if (c & 1) != 0 { (c >> 1) ^ 0xEDB8_8320 } else { c >> 1 };
+            }
+            *slot = c;
+        }
+        t
+    });
     let mut crc = 0xFFFF_FFFFu32;
     for &b in data {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            crc = if (crc & 1) != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
-        }
+        crc = lut[((crc ^ b as u32) & 0xFF) as usize] ^ (crc >> 8);
     }
     !crc
 }
@@ -1140,6 +1556,7 @@ mod tests {
             scale_to_mm: 1000.0,
             max_subdiv: 1,
             model_name: "PaintedSphere".to_string(),
+            paint_method: ThreeMfPaintMethod::BambuPaint,
         };
         let res = export_painted_3mf_detailed(&mesh, Some(&stack), &opts);
         assert!(res.filament_colors.len() >= 3, "expected base + red + blue slots, got {:?}", res.filament_colors);
@@ -1201,5 +1618,556 @@ mod tests {
         assert!(proj.contains("#FF9016"));
         assert!(proj.contains("#482960"));
         assert!(entries["3D/Objects/object_1.model"].contains("paint_color=\"8\""));
+    }
+
+    fn read_zip_entries_any(zip: &[u8]) -> HashMap<String, Vec<u8>> {
+        let mut out = HashMap::new();
+        // Find End of Central Directory (PK\x05\x06) scanning backwards.
+        let mut eocd = None;
+        let min_off = zip.len().saturating_sub(65557);
+        for i in (min_off..=zip.len().saturating_sub(22)).rev() {
+            if &zip[i..i + 4] == b"PK\x05\x06" {
+                eocd = Some(i);
+                break;
+            }
+        }
+        let eocd = eocd.expect("EOCD signature not found");
+        let entry_count = u16::from_le_bytes([zip[eocd + 10], zip[eocd + 11]]) as usize;
+        let cd_offset = u32::from_le_bytes([zip[eocd + 16], zip[eocd + 17], zip[eocd + 18], zip[eocd + 19]]) as usize;
+        let mut pos = cd_offset;
+        for _ in 0..entry_count {
+            assert_eq!(&zip[pos..pos + 4], b"PK\x01\x02", "CD header");
+            let method = u16::from_le_bytes([zip[pos + 10], zip[pos + 11]]);
+            let comp_size = u32::from_le_bytes([zip[pos + 20], zip[pos + 21], zip[pos + 22], zip[pos + 23]]) as usize;
+            let name_len = u16::from_le_bytes([zip[pos + 28], zip[pos + 29]]) as usize;
+            let extra_len = u16::from_le_bytes([zip[pos + 30], zip[pos + 31]]) as usize;
+            let comment_len = u16::from_le_bytes([zip[pos + 32], zip[pos + 33]]) as usize;
+            let local_off = u32::from_le_bytes([zip[pos + 42], zip[pos + 43], zip[pos + 44], zip[pos + 45]]) as usize;
+            let name = std::str::from_utf8(&zip[pos + 46..pos + 46 + name_len]).unwrap().to_string();
+            pos += 46 + name_len + extra_len + comment_len;
+
+            assert_eq!(&zip[local_off..local_off + 4], b"PK\x03\x04", "local header");
+            let lh_name = u16::from_le_bytes([zip[local_off + 26], zip[local_off + 27]]) as usize;
+            let lh_extra = u16::from_le_bytes([zip[local_off + 28], zip[local_off + 29]]) as usize;
+            let data_start = local_off + 30 + lh_name + lh_extra;
+            let raw = &zip[data_start..data_start + comp_size];
+            let data = if method == 0 {
+                raw.to_vec()
+            } else if method == 8 {
+                let mut wrapped = Vec::with_capacity(raw.len() + 6);
+                wrapped.extend_from_slice(&[0x78, 0x01]);
+                wrapped.extend_from_slice(raw);
+                wrapped.extend_from_slice(&[0, 0, 0, 0]);
+                crate::image_io::zlib_decode(&wrapped).expect("inflate zip entry")
+            } else {
+                continue;
+            };
+            out.insert(name, data);
+        }
+        out
+    }
+
+    fn decode_bambu_paint_color_extruder(hex: &str, default_ext: usize) -> usize {
+        fn nib(b: u8) -> i32 {
+            match b {
+                b'0'..=b'9' => (b - b'0') as i32,
+                b'A'..=b'F' => (b - b'A' + 10) as i32,
+                b'a'..=b'f' => (b - b'a' + 10) as i32,
+                _ => -1,
+            }
+        }
+        let bytes = hex.as_bytes();
+        if bytes.is_empty() { return default_ext; }
+        let root = nib(bytes[bytes.len() - 1]);
+        if root < 0 { return default_ext; }
+        if (root & 3) == 0 {
+            let state = (root >> 2) & 3;
+            return match state {
+                0 => default_ext,
+                1 | 2 => state as usize,
+                3 => {
+                    if bytes.len() >= 2 {
+                        let e = nib(bytes[bytes.len() - 2]);
+                        if e >= 0 { (e as usize) + 3 } else { default_ext }
+                    } else { default_ext }
+                }
+                _ => default_ext,
+            };
+        }
+        fn accum(bytes: &[u8], cursor: &mut isize, def: usize, counts: &mut [u32; 32], depth: u32) {
+            if *cursor < 0 || depth > 24 { return; }
+            let n = nib(bytes[*cursor as usize]);
+            *cursor -= 1;
+            if n < 0 { return; }
+            let split = n & 3;
+            if split == 0 {
+                let st = (n >> 2) & 3;
+                let ext = if st == 3 && *cursor >= 0 {
+                    let e = nib(bytes[*cursor as usize]);
+                    *cursor -= 1;
+                    if e >= 0 { (e as usize) + 3 } else { def }
+                } else if st == 1 || st == 2 {
+                    st as usize
+                } else {
+                    def
+                };
+                if ext < counts.len() { counts[ext] += 1; }
+                return;
+            }
+            for _ in 0..(split + 1) {
+                accum(bytes, cursor, def, counts, depth + 1);
+            }
+        }
+        let mut counts = [0u32; 32];
+        let mut cursor = (bytes.len() as isize) - 1;
+        accum(bytes, &mut cursor, default_ext, &mut counts, 0);
+        let mut best = default_ext;
+        let mut best_c = 0;
+        for (slot, &c) in counts.iter().enumerate().skip(1) {
+            if c > best_c { best_c = c; best = slot; }
+        }
+        best
+    }
+
+    fn parse_3mf_fast(bytes: &[u8]) -> (Mesh, Vec<[u8; 3]>, Vec<[u8; 3]>) {
+        let entries = read_zip_entries_any(bytes);
+        // Parse filament_colour from Metadata/project_settings.config
+        let mut filaments: Vec<[u8; 3]> = Vec::new();
+        if let Some(ps_bytes) = entries.get("Metadata/project_settings.config") {
+            let ps = std::str::from_utf8(ps_bytes).unwrap();
+            if let Some(p) = ps.find("\"filament_colour\"") {
+                let rest = &ps[p..];
+                if let (Some(lb), Some(rb)) = (rest.find('['), rest.find(']')) {
+                    for part in rest[lb + 1..rb].split('#').skip(1) {
+                        if part.len() >= 6 {
+                            if let (Ok(r), Ok(g), Ok(b)) = (
+                                u8::from_str_radix(&part[0..2], 16),
+                                u8::from_str_radix(&part[2..4], 16),
+                                u8::from_str_radix(&part[4..6], 16),
+                            ) {
+                                filaments.push([r, g, b]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Find the object .model with <vertices>
+        let obj_bytes = entries
+            .iter()
+            .filter(|(k, _)| k.to_ascii_lowercase().ends_with(".model"))
+            .max_by_key(|(_, v)| v.len())
+            .expect("model xml")
+            .1;
+        let xml = std::str::from_utf8(obj_bytes).unwrap();
+
+        let mut colorgroup: Vec<[u8; 3]> = Vec::new();
+        let mut positions: Vec<f32> = Vec::new();
+        let mut indices: Vec<u32> = Vec::new();
+        let mut tri_colors: Vec<[u8; 3]> = Vec::new();
+
+        fn attr_val<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+            let p = line.find(key)?;
+            let rest = &line[p + key.len()..];
+            let end = rest.find('"')?;
+            Some(&rest[..end])
+        }
+
+        for line in xml.lines() {
+            let l = line.trim();
+            if l.starts_with("<m:color ") || l.starts_with("<color ") {
+                if let Some(hex) = attr_val(l, "color=\"") {
+                    let h = hex.trim_start_matches('#');
+                    if h.len() >= 6 {
+                        if let (Ok(r), Ok(g), Ok(b)) = (
+                            u8::from_str_radix(&h[0..2], 16),
+                            u8::from_str_radix(&h[2..4], 16),
+                            u8::from_str_radix(&h[4..6], 16),
+                        ) {
+                            colorgroup.push([r, g, b]);
+                        }
+                    }
+                }
+            } else if l.starts_with("<vertex ") {
+                let x: f32 = attr_val(l, "x=\"").unwrap().parse().unwrap();
+                let y: f32 = attr_val(l, "y=\"").unwrap().parse().unwrap();
+                let z: f32 = attr_val(l, "z=\"").unwrap().parse().unwrap();
+                // 3MF Z-up mm -> ditto3D Y-up meters
+                positions.push(x * 0.001);
+                positions.push(z * 0.001);
+                positions.push(-y * 0.001);
+            } else if l.starts_with("<triangle ") {
+                let v1: u32 = attr_val(l, "v1=\"").unwrap().parse().unwrap();
+                let v2: u32 = attr_val(l, "v2=\"").unwrap().parse().unwrap();
+                let v3: u32 = attr_val(l, "v3=\"").unwrap().parse().unwrap();
+                indices.push(v1);
+                indices.push(v2);
+                indices.push(v3);
+                let col = if let Some(pc) = attr_val(l, "paint_color=\"") {
+                    let ext = decode_bambu_paint_color_extruder(pc, 1);
+                    filaments.get(ext.saturating_sub(1)).copied().or_else(|| filaments.first().copied()).unwrap_or([200, 200, 200])
+                } else if let Some(p1) = attr_val(l, "p1=\"").and_then(|s| s.parse::<usize>().ok()) {
+                    colorgroup.get(p1).copied().or_else(|| filaments.get(p1).copied()).unwrap_or([200, 200, 200])
+                } else {
+                    filaments.first().copied().unwrap_or([200, 200, 200])
+                };
+                tri_colors.push(col);
+            }
+        }
+        let mut mesh = Mesh::from_triangles("Parsed3MF", &positions, &indices);
+        // Attach BOTH Corner COLOR0 (exact per-triangle) and Vertex COLOR0 (averaged, matching ThreeMfImporter).
+        let tc = mesh.geom.tri_count();
+        let vc = mesh.geom.vertex_count();
+        let mut ccols = Vec::with_capacity(tc * 3);
+        let mut vsum = vec![[0.0f32; 3]; vc];
+        let mut vcnt = vec![0u32; vc];
+        for (t, &rgb) in tri_colors.iter().enumerate() {
+            let c = [rgb[0] as f32 / 255.0, rgb[1] as f32 / 255.0, rgb[2] as f32 / 255.0, 1.0];
+            ccols.push(c); ccols.push(c); ccols.push(c);
+            for k in 0..3 {
+                let vi = indices[t * 3 + k] as usize;
+                vsum[vi][0] += c[0]; vsum[vi][1] += c[1]; vsum[vi][2] += c[2];
+                vcnt[vi] += 1;
+            }
+        }
+        let vcols: Vec<[f32; 4]> = (0..vc).map(|v| {
+            let n = vcnt[v].max(1) as f32;
+            [vsum[v][0] / n, vsum[v][1] / n, vsum[v][2] / n, 1.0]
+        }).collect();
+        if let AttrColumn::Vec4(dst) = mesh.attrs.ensure_column(AttrDomain::Corner, semantic::COLOR0, AttrType::Vec4, tc * 3) {
+            dst.copy_from_slice(&ccols);
+        }
+        if let AttrColumn::Vec4(dst) = mesh.attrs.ensure_column(AttrDomain::Vertex, semantic::COLOR0, AttrType::Vec4, vc) {
+            dst.copy_from_slice(&vcols);
+        }
+        (mesh, filaments, tri_colors)
+    }
+
+    fn check_mesh_manifold_and_valid(mesh: &Mesh) -> (usize, usize, usize, usize) {
+        let g = &mesh.geom;
+        let nan_verts = (0..g.vertex_count())
+            .filter(|&v| !g.px[v].is_finite() || !g.py[v].is_finite() || !g.pz[v].is_finite())
+            .count();
+        let mut edge_counts: HashMap<(u32, u32), u32> = HashMap::with_capacity(g.tri_count() * 2);
+        let mut dir_edge_counts: HashMap<(u32, u32), u32> = HashMap::with_capacity(g.tri_count() * 2);
+        let mut degen = 0usize;
+        for t in 0..g.tri_count() {
+            let a = g.tri_indices[t * 3];
+            let b = g.tri_indices[t * 3 + 1];
+            let c = g.tri_indices[t * 3 + 2];
+            if a == b || b == c || c == a { degen += 1; continue; }
+            for (u, v) in [(a, b), (b, c), (c, a)] {
+                let key = if u < v { (u, v) } else { (v, u) };
+                *edge_counts.entry(key).or_insert(0) += 1;
+                *dir_edge_counts.entry((u, v)).or_insert(0) += 1;
+            }
+        }
+        let boundary = edge_counts.values().filter(|&&c| c == 1).count();
+        let non_manifold = edge_counts.values().filter(|&&c| c > 2).count();
+        let flipped = dir_edge_counts.values().filter(|&&c| c > 1).count();
+        (nan_verts + degen, boundary, non_manifold, flipped)
+    }
+
+    #[test]
+    #[ignore]
+    fn diagnose_real_fallfriends_3mf_e2e() {
+        let path = "C:/Users/ellac/OneDrive/Desktop/FallFriends.3mf";
+        let raw = std::fs::read(path).expect("read FallFriends.3mf");
+        println!("FallFriends.3mf file size = {} bytes", raw.len());
+
+        let t0 = std::time::Instant::now();
+        let (mut mesh, orig_filaments, orig_tri_cols) = parse_3mf_fast(&raw);
+        let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        println!("LOADED FallFriends: {load_ms:.1}ms, verts={}, tris={}, has_uvs={}, filaments({}): {:?}",
+            mesh.geom.vertex_count(), mesh.geom.tri_count(), mesh.has_uvs(), orig_filaments.len(), orig_filaments);
+
+        let (inv0, bnd0, nm0, flp0) = check_mesh_manifold_and_valid(&mesh);
+        println!("INPUT MESH TOPOLOGY: invalid/degen={inv0}, boundary_edges={bnd0}, non_manifold_edges={nm0}, flipped_edges={flp0}");
+
+        // Count triangles per original filament color
+        let mut orig_hist: HashMap<[u8; 3], usize> = HashMap::new();
+        for &c in &orig_tri_cols { *orig_hist.entry(c).or_insert(0) += 1; }
+        println!("INPUT COLOR DISTRIBUTION ({} distinct): {:?}", orig_hist.len(), orig_hist);
+
+        // Step A: Enter Paint mode -> auto-unwrap (since 3MF has no UVs), sync_uv_gutter, bake_vertex_colors
+        let t_uv = std::time::Instant::now();
+        let islands = mesh.uv_smart_project(0.95, 0.02);
+        let uv_ms = t_uv.elapsed().as_secs_f64() * 1000.0;
+        println!("UV SMART PROJECT: {uv_ms:.1}ms, islands={islands}, has_uvs={}", mesh.has_uvs());
+
+        let t_bvh = std::time::Instant::now();
+        mesh.ensure_ray_bvh();
+        let bvh_ms = t_bvh.elapsed().as_secs_f64() * 1000.0;
+        println!("ENSURE RAY_BVH: {bvh_ms:.1}ms");
+
+        let mut stack = MaterialLayerStack::new(1024, 1024);
+        let _fill_id = stack.add_fill_layer("Base", [0.462, 0.476, 0.506, 1.0], 0.0, 0.48, 0.5);
+        let paint_id = stack.add_paint_layer("Paint 1");
+        let t_gut = std::time::Instant::now();
+        stack.sync_uv_gutter(&mesh);
+        let gut_ms = t_gut.elapsed().as_secs_f64() * 1000.0;
+        println!("SYNC UV GUTTER (1024): {gut_ms:.1}ms");
+
+        let t_bake = std::time::Instant::now();
+        let baked = stack.bake_vertex_colors_to_layer(&mesh, paint_id);
+        let bake_ms = t_bake.elapsed().as_secs_f64() * 1000.0;
+        let t_eval = std::time::Instant::now();
+        stack.evaluate_dirty();
+        let eval_ms = t_eval.elapsed().as_secs_f64() * 1000.0;
+        println!("BAKE COLOR0 TO PAINT LAYER: baked={baked}, bake={bake_ms:.1}ms, eval={eval_ms:.1}ms");
+
+        // Step B: Paint a bright cyan stroke onto FallFriends!
+        let mid_v = mesh.geom.vertex_count() / 2;
+        let hit_pt = [mesh.geom.px[mid_v], mesh.geom.py[mid_v], mesh.geom.pz[mid_v]];
+        let ext = mesh.geom.aabb.extent();
+        let rad = ext[0].max(ext[1]).max(ext[2]) * 0.06;
+        let cyan_brush = MultiChannelBrush {
+            channels: PbrChannelMask::BASE_COLOR,
+            base_color: [0.0, 0.95, 0.95, 1.0],
+            radius: rad,
+            strength: 1.0,
+            ..Default::default()
+        };
+
+        let t_dab = std::time::Instant::now();
+        let hits_dab = stack.paint_3d_dab(&mesh, paint_id, hit_pt, cyan_brush);
+        let dab_ms = t_dab.elapsed().as_secs_f64() * 1000.0;
+        let t_eval2 = std::time::Instant::now();
+        stack.evaluate_dirty();
+        let eval2_ms = t_eval2.elapsed().as_secs_f64() * 1000.0;
+        println!("PAINT_3D_DAB: hits={hits_dab}, dab={dab_ms:.2}ms, eval={eval2_ms:.2}ms");
+
+        let t_dab_ex = std::time::Instant::now();
+        let hits_ex = stack.paint_3d_dab_ex(&mesh, paint_id, hit_pt, cyan_brush, crate::material_layers::PainterTool::Brush, None, [0.0, 0.0], true);
+        let dab_ex_ms = t_dab_ex.elapsed().as_secs_f64() * 1000.0;
+        let t_eval3 = std::time::Instant::now();
+        stack.evaluate_dirty();
+        let eval3_ms = t_eval3.elapsed().as_secs_f64() * 1000.0;
+        println!("PAINT_3D_DAB_EX: hits={hits_ex}, dab_ex={dab_ex_ms:.2}ms, eval={eval3_ms:.2}ms");
+
+        let t_rib = std::time::Instant::now();
+        let pts = [hit_pt, [hit_pt[0] + rad * 0.5, hit_pt[1], hit_pt[2]]];
+        let hits_rib = stack.paint_3d_material_ribbon(&mesh, paint_id, &pts, cyan_brush, None, 1.0, [0.0; 3], 1, 1, false);
+        let rib_ms = t_rib.elapsed().as_secs_f64() * 1000.0;
+        let t_eval4 = std::time::Instant::now();
+        stack.evaluate_dirty();
+        let eval4_ms = t_eval4.elapsed().as_secs_f64() * 1000.0;
+        println!("PAINT_3D_MATERIAL_RIBBON: hits={hits_rib}, rib={rib_ms:.2}ms, eval={eval4_ms:.2}ms");
+
+        let t_eye = std::time::Instant::now();
+        let sampled = stack.sample_pbr_at_world(&mesh, hit_pt);
+        let eye_ms = t_eye.elapsed().as_secs_f64() * 1000.0;
+        println!("EYEDROPPER sample_pbr_at_world: {eye_ms:.3}ms, sampled={sampled:?}");
+
+        // Step C: Export iterated painting back as 3MF across all 3 paint methods!
+        let opts_geom = ThreeMfExportOptions {
+            max_colors: 12,
+            scale_to_mm: 1000.0,
+            max_subdiv: 2,
+            model_name: "FallFriends_GeomOnly".to_string(),
+            paint_method: ThreeMfPaintMethod::GeometryOnly,
+        };
+        let t_g = std::time::Instant::now();
+        let exp_geom = export_painted_3mf_detailed(&mesh, Some(&stack), &opts_geom);
+        println!("EXPORT 3MF GeometryOnly: {:.1}ms, bytes={}, tris={}", t_g.elapsed().as_secs_f64() * 1000.0, exp_geom.bytes.len(), exp_geom.triangle_count);
+
+        let opts_std = ThreeMfExportOptions {
+            max_colors: 12,
+            scale_to_mm: 1000.0,
+            max_subdiv: 2,
+            model_name: "FallFriends_StdMat".to_string(),
+            paint_method: ThreeMfPaintMethod::StandardMaterials,
+        };
+        let t_s = std::time::Instant::now();
+        let exp_std = export_painted_3mf_detailed(&mesh, Some(&stack), &opts_std);
+        println!("EXPORT 3MF StandardMaterials: {:.1}ms, bytes={}, tris={}, palette={}", t_s.elapsed().as_secs_f64() * 1000.0, exp_std.bytes.len(), exp_std.triangle_count, exp_std.filament_colors.len());
+
+        let opts = ThreeMfExportOptions {
+            max_colors: 12,
+            scale_to_mm: 1000.0,
+            max_subdiv: 2,
+            model_name: "FallFriends_Iterated".to_string(),
+            paint_method: ThreeMfPaintMethod::BambuPaint,
+        };
+        let t_exp = std::time::Instant::now();
+        let exp = export_painted_3mf_detailed(&mesh, Some(&stack), &opts);
+        let exp_ms = t_exp.elapsed().as_secs_f64() * 1000.0;
+        println!("EXPORT 3MF BambuPaint (with stack, max_subdiv=2): {exp_ms:.1}ms, bytes={}, verts={}, tris={}, palette({}): {:?}",
+            exp.bytes.len(), exp.vertex_count, exp.triangle_count, exp.filament_colors.len(), exp.filament_colors);
+
+        // Step D: Re-import exported 3MF and check manifoldness + color fidelity!
+        let t_re = std::time::Instant::now();
+        let (re_mesh, re_fils, re_tcols) = parse_3mf_fast(&exp.bytes);
+        let re_ms = t_re.elapsed().as_secs_f64() * 1000.0;
+        let (inv1, bnd1, nm1, flp1) = check_mesh_manifold_and_valid(&re_mesh);
+        let mut re_hist: HashMap<[u8; 3], usize> = HashMap::new();
+        for &c in &re_tcols { *re_hist.entry(c).or_insert(0) += 1; }
+        println!("RE-IMPORTED 3MF: {re_ms:.1}ms, verts={}, tris={}, invalid/degen={inv1}, boundary={bnd1}, non_manifold={nm1}, flipped={flp1}",
+            re_mesh.geom.vertex_count(), re_mesh.geom.tri_count());
+        println!("RE-IMPORTED FILAMENTS ({}): {:?}", re_fils.len(), re_fils);
+        println!("RE-IMPORTED COLOR DISTRIBUTION: {:?}", re_hist);
+        assert_eq!(inv1, 0, "Exported 3MF must have zero NaN/degenerate triangles");
+        assert_eq!(bnd1, 0, "Exported 3MF must have zero boundary cracks");
+        assert_eq!(nm1, 0, "Exported 3MF must have zero non-manifold edges");
+        assert_eq!(flp1, 0, "Exported 3MF must have zero flipped winding edges");
+    }
+
+    #[test]
+    fn export_3mf_paint_methods_geometry_standard_and_bambu() {
+        let mut mesh = crate::primitives::make_uv_sphere(0.05, 16, 12);
+        mesh.ensure_ray_bvh();
+        let mut stack = MaterialLayerStack::new(128, 128);
+        stack.add_fill_layer("Base", [0.05, 0.25, 0.65, 1.0], 0.0, 0.5, 0.5);
+        let pid = stack.add_paint_layer("Accent");
+        let brush = MultiChannelBrush {
+            channels: PbrChannelMask::BASE_COLOR,
+            base_color: [0.90, 0.25, 0.02, 1.0],
+            radius: 0.03,
+            strength: 1.0,
+            ..Default::default()
+        };
+        stack.paint_3d_dab(&mesh, pid, [0.0, 0.05, 0.0], brush);
+        stack.evaluate_full();
+
+        let geom_res = export_painted_3mf_detailed(
+            &mesh,
+            Some(&stack),
+            &ThreeMfExportOptions {
+                max_colors: 4,
+                scale_to_mm: 1000.0,
+                max_subdiv: 2,
+                model_name: "GeomOnly".into(),
+                paint_method: ThreeMfPaintMethod::GeometryOnly,
+            },
+        );
+        assert_eq!(geom_res.triangle_count, mesh.geom.tri_count(), "GeometryOnly must not subdivide");
+        assert!(geom_res.filament_colors.is_empty(), "GeometryOnly must have no filament palette");
+        let geom_zip = read_zip_entries(&geom_res.bytes);
+        let geom_xml = geom_zip.get("3D/3dmodel.model").expect("root model");
+        assert!(!geom_xml.contains("paint_color"), "GeometryOnly must not emit paint_color");
+        assert!(!geom_xml.contains("colorgroup"), "GeometryOnly must not emit colorgroup");
+        assert!(!geom_zip.contains_key("Metadata/project_settings.config"), "GeometryOnly must not emit Bambu config");
+
+        let std_res = export_painted_3mf_detailed(
+            &mesh,
+            Some(&stack),
+            &ThreeMfExportOptions {
+                max_colors: 4,
+                scale_to_mm: 1000.0,
+                max_subdiv: 1,
+                model_name: "StdMat".into(),
+                paint_method: ThreeMfPaintMethod::StandardMaterials,
+            },
+        );
+        assert!(std_res.filament_colors.len() >= 2, "StandardMaterials must quantize painted colors");
+        let std_zip = read_zip_entries(&std_res.bytes);
+        let std_xml = std_zip.get("3D/3dmodel.model").expect("root model");
+        assert!(std_xml.contains("<m:colorgroup id=\"1\">"), "StandardMaterials must emit m:colorgroup");
+        assert!(std_xml.contains("pid=\"1\""), "StandardMaterials must assign per-triangle pid/p1");
+        assert!(!std_xml.contains("paint_color"), "StandardMaterials must not emit Bambu paint_color");
+        assert!(!std_zip.contains_key("Metadata/project_settings.config"), "StandardMaterials must not emit Bambu config");
+
+        let bambu_res = export_painted_3mf_detailed(
+            &mesh,
+            Some(&stack),
+            &ThreeMfExportOptions {
+                max_colors: 4,
+                scale_to_mm: 1000.0,
+                max_subdiv: 1,
+                model_name: "Bambu".into(),
+                paint_method: ThreeMfPaintMethod::BambuPaint,
+            },
+        );
+        let bambu_zip = read_zip_entries(&bambu_res.bytes);
+        let obj_xml = bambu_zip.get("3D/Objects/object_1.model").expect("object_1");
+        assert!(obj_xml.contains("paint_color="), "BambuPaint must emit paint_color");
+        assert!(bambu_zip.contains_key("Metadata/project_settings.config"), "BambuPaint must emit Bambu project_settings.config");
+    }
+
+    #[test]
+    fn fallfriends_synthetic_10color_paint_iterate_and_roundtrip_exact_srgb() {
+        // Synthetic 10-band manifold sphere with FallFriends.3mf's exact 10 sRGB filament colors,
+        // baked into a MaterialLayerStack, iterated with a new bright cyan stroke on a top Paint layer,
+        // exported to 3MF, and re-imported verifying zero sRGB gamma crush and zero topology artifacts.
+        let fallfriends_palette: [[u8; 3]; 10] = [
+            [67, 114, 48],
+            [174, 131, 91],
+            [255, 144, 22],
+            [203, 198, 184],
+            [0, 0, 0],
+            [72, 41, 96],
+            [193, 46, 31],
+            [155, 158, 160],
+            [232, 175, 207],
+            [77, 51, 36],
+        ];
+        let mut mesh = crate::primitives::make_uv_sphere(0.06, 40, 20);
+        let tc = mesh.geom.tri_count();
+        let mut corner_cols = Vec::with_capacity(tc * 3);
+        for t in 0..tc {
+            let a = mesh.geom.tri_indices[t * 3] as usize;
+            let b = mesh.geom.tri_indices[t * 3 + 1] as usize;
+            let c = mesh.geom.tri_indices[t * 3 + 2] as usize;
+            let cy = (mesh.geom.py[a] + mesh.geom.py[b] + mesh.geom.py[c]) * (1.0 / 3.0);
+            let band = (((cy + 0.06) / 0.12) * 10.0).floor().clamp(0.0, 9.0) as usize;
+            let col = fallfriends_palette[band];
+            let rgba = [col[0] as f32 / 255.0, col[1] as f32 / 255.0, col[2] as f32 / 255.0, 1.0];
+            corner_cols.push(rgba);
+            corner_cols.push(rgba);
+            corner_cols.push(rgba);
+        }
+        mesh.attrs.set_column(AttrDomain::Corner, semantic::COLOR0, crate::attr::AttrColumn::Vec4(corner_cols));
+        mesh.ensure_ray_bvh();
+
+        let mut stack = MaterialLayerStack::new(512, 512);
+        stack.add_fill_layer("Base", [0.462, 0.476, 0.506, 1.0], 0.0, 0.48, 0.5);
+        let base_paint = stack.add_paint_layer("Paint 1");
+        assert!(stack.bake_vertex_colors_to_layer(&mesh, base_paint));
+        let top_paint = stack.add_paint_layer("Iterated Stroke");
+        let cyan_brush = MultiChannelBrush {
+            channels: PbrChannelMask::BASE_COLOR,
+            base_color: [0.0, 0.95, 0.95, 1.0],
+            radius: 0.018,
+            strength: 1.0,
+            falloff: crate::sculpt::FalloffCurve::Constant,
+            ..Default::default()
+        };
+        assert!(stack.paint_3d_dab(&mesh, top_paint, [0.06, 0.0, 0.0], cyan_brush) > 20);
+        stack.evaluate_full();
+
+        let exp = export_painted_3mf_detailed(
+            &mesh,
+            Some(&stack),
+            &ThreeMfExportOptions {
+                max_colors: 12,
+                scale_to_mm: 1000.0,
+                max_subdiv: 1,
+                model_name: "FallFriendsSynthetic".into(),
+                paint_method: ThreeMfPaintMethod::BambuPaint,
+            },
+        );
+        let (re_mesh, re_fils, _) = parse_3mf_fast(&exp.bytes);
+        let (inv, bnd, nm, flp) = check_mesh_manifold_and_valid(&re_mesh);
+        assert_eq!((inv, bnd, nm, flp), (0, 0, 0, 0), "Round-tripped 3MF must have zero topology artifacts");
+
+        // Every original FallFriends sRGB filament color must survive without linear/sRGB gamma crushing!
+        for &target in &fallfriends_palette {
+            let best_dist = re_fils
+                .iter()
+                .map(|c| {
+                    (c[0] as i32 - target[0] as i32).abs()
+                        .max((c[1] as i32 - target[1] as i32).abs())
+                        .max((c[2] as i32 - target[2] as i32).abs())
+                })
+                .min()
+                .unwrap_or(255);
+            assert!(
+                best_dist <= 12,
+                "Original sRGB filament {target:?} crushed or lost in exported palette {re_fils:?} (best_dist={best_dist})"
+            );
+        }
+        // Newly painted cyan stroke must also appear in the exported filament palette!
+        let has_cyan = re_fils.iter().any(|c| c[0] < 30 && c[1] > 210 && c[2] > 210);
+        assert!(has_cyan, "Newly painted cyan stroke must appear in exported palette: {re_fils:?}");
     }
 }

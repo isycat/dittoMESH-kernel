@@ -14,7 +14,7 @@
 //! - **Topology + Gaussian-Curvature Auto-Seaming** (Erickson–Whittlesey dual cut-graph + cone tips).
 
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::BinaryHeap;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrd};
 use std::sync::Mutex;
 
@@ -130,6 +130,42 @@ pub fn find_min_area_angle(tris: &[u32], corner_uvs: &[[f32; 2]]) -> f32 {
     let mut best_angle = 0.0f32;
     let mut best_area = base_area * 0.99;
 
+    // Evaluate area-weighted PCA principal-axis orientation (ideal for smooth/organic/curved pelts).
+    let (mut mx, mut my, mut w_sum) = (0.0f64, 0.0f64, 0.0f64);
+    for &ti in tris.iter().step_by(step) {
+        let tb = ti as usize * 3;
+        let (a, b, c) = (corner_uvs[tb], corner_uvs[tb + 1], corner_uvs[tb + 2]);
+        let area = 0.5 * ((b[0] - a[0]) as f64 * (c[1] - a[1]) as f64 - (c[0] - a[0]) as f64 * (b[1] - a[1]) as f64).abs();
+        let w = area.max(1e-8);
+        mx += w * (a[0] as f64 + b[0] as f64 + c[0] as f64) / 3.0;
+        my += w * (a[1] as f64 + b[1] as f64 + c[1] as f64) / 3.0;
+        w_sum += w;
+    }
+    if w_sum > 1e-12 {
+        mx /= w_sum;
+        my /= w_sum;
+        let (mut cxx, mut cxy, mut cyy) = (0.0f64, 0.0f64, 0.0f64);
+        for &ti in tris.iter().step_by(step) {
+            let tb = ti as usize * 3;
+            let (a, b, c) = (corner_uvs[tb], corner_uvs[tb + 1], corner_uvs[tb + 2]);
+            let area = 0.5 * ((b[0] - a[0]) as f64 * (c[1] - a[1]) as f64 - (c[0] - a[0]) as f64 * (b[1] - a[1]) as f64).abs();
+            let w = area.max(1e-8) / 3.0;
+            for p in [a, b, c] {
+                let dx = p[0] as f64 - mx;
+                let dy = p[1] as f64 - my;
+                cxx += w * dx * dx;
+                cxy += w * dx * dy;
+                cyy += w * dy * dy;
+            }
+        }
+        let pca_ang = (-0.5 * (2.0 * cxy).atan2(cxx - cyy) as f32).rem_euclid(std::f32::consts::FRAC_PI_2);
+        let pca_area = eval_hull_area(pca_ang);
+        if pca_area < best_area {
+            best_area = pca_area;
+            best_angle = pca_ang;
+        }
+    }
+
     for i in 0..hull.len() {
         let a = hull[i];
         let b = hull[(i + 1) % hull.len()];
@@ -220,23 +256,31 @@ fn build_dense_island_proxy(
         let min_y = (p[0][1].min(p[1][1]).min(p[2][1]).floor() as isize).clamp(0, h_max);
         let max_y = ((p[0][1].max(p[1][1]).max(p[2][1]) - 1e-4).floor() as isize).clamp(min_y, h_max);
         for cy in min_y..=max_y {
-            let y_mid = cy as f32 + 0.5;
+            let y0 = cy as f32;
+            let y1 = y0 + 1.0;
             let mut sx_min = f32::INFINITY;
             let mut sx_max = f32::NEG_INFINITY;
             for k in 0..3 {
                 let a = p[k];
                 let b = p[(k + 1) % 3];
+                if a[1] >= y0 && a[1] <= y1 {
+                    sx_min = sx_min.min(a[0]);
+                    sx_max = sx_max.max(a[0]);
+                }
                 let dy = b[1] - a[1];
-                if (a[1] <= y_mid && b[1] >= y_mid) || (b[1] <= y_mid && a[1] >= y_mid) {
-                    let x = if dy.abs() > 1e-6 {
-                        a[0] + (b[0] - a[0]) * ((y_mid - a[1]) / dy).clamp(0.0, 1.0)
-                    } else {
-                        sx_min = sx_min.min(a[0]).min(b[0]);
-                        sx_max = sx_max.max(a[0]).max(b[0]);
-                        a[0]
-                    };
-                    sx_min = sx_min.min(x);
-                    sx_max = sx_max.max(x);
+                if dy.abs() > 1e-6 {
+                    let lo = a[1].min(b[1]);
+                    let hi = a[1].max(b[1]);
+                    if lo <= y0 && hi >= y0 {
+                        let x = a[0] + (b[0] - a[0]) * ((y0 - a[1]) / dy).clamp(0.0, 1.0);
+                        sx_min = sx_min.min(x);
+                        sx_max = sx_max.max(x);
+                    }
+                    if lo <= y1 && hi >= y1 {
+                        let x = a[0] + (b[0] - a[0]) * ((y1 - a[1]) / dy).clamp(0.0, 1.0);
+                        sx_min = sx_min.min(x);
+                        sx_max = sx_max.max(x);
+                    }
                 }
             }
             if sx_min <= sx_max {
@@ -327,23 +371,33 @@ fn rasterize_exact_island_mask(
         let min_y = (p[0][1].min(p[1][1]).min(p[2][1]).floor() as isize).clamp(0, h_max);
         let max_y = ((p[0][1].max(p[1][1]).max(p[2][1]) - 1e-4).floor() as isize).clamp(min_y, h_max);
         for cy in min_y..=max_y {
-            let y_mid = cy as f32 + 0.5;
+            // Exact conservative strip rasterization over [cy, cy + 1]: guarantees sharp acute tips and
+            // thin diagonal triangles never poke outside their occupancy mask or violate tight margins!
+            let y0 = cy as f32;
+            let y1 = y0 + 1.0;
             let mut sx_min = f32::INFINITY;
             let mut sx_max = f32::NEG_INFINITY;
             for k in 0..3 {
                 let a = p[k];
                 let b = p[(k + 1) % 3];
+                if a[1] >= y0 && a[1] <= y1 {
+                    sx_min = sx_min.min(a[0]);
+                    sx_max = sx_max.max(a[0]);
+                }
                 let dy = b[1] - a[1];
-                if (a[1] <= y_mid && b[1] >= y_mid) || (b[1] <= y_mid && a[1] >= y_mid) {
-                    let x = if dy.abs() > 1e-6 {
-                        a[0] + (b[0] - a[0]) * ((y_mid - a[1]) / dy).clamp(0.0, 1.0)
-                    } else {
-                        sx_min = sx_min.min(a[0]).min(b[0]);
-                        sx_max = sx_max.max(a[0]).max(b[0]);
-                        a[0]
-                    };
-                    sx_min = sx_min.min(x);
-                    sx_max = sx_max.max(x);
+                if dy.abs() > 1e-6 {
+                    let lo = a[1].min(b[1]);
+                    let hi = a[1].max(b[1]);
+                    if lo <= y0 && hi >= y0 {
+                        let x = a[0] + (b[0] - a[0]) * ((y0 - a[1]) / dy).clamp(0.0, 1.0);
+                        sx_min = sx_min.min(x);
+                        sx_max = sx_max.max(x);
+                    }
+                    if lo <= y1 && hi >= y1 {
+                        let x = a[0] + (b[0] - a[0]) * ((y1 - a[1]) / dy).clamp(0.0, 1.0);
+                        sx_min = sx_min.min(x);
+                        sx_max = sx_max.max(x);
+                    }
                 }
             }
             if sx_min <= sx_max {
@@ -480,6 +534,7 @@ fn rasterize_exact_island_mask(
 
 /// Checks the island's longest solid horizontal span at `(ox, oy)` in 1 CPU cycle:
 /// returns `0` if the span is completely free, or `skip >= 1` guaranteed-impossible horizontal cells to jump!
+/// Combines leading-zero jump across the span with trailing-ones warp across contiguous occupied runs (up to 64 cells!).
 #[inline(always)]
 fn solid_span_skip<const GRID: usize, const WORDS: usize>(
     occ: &[[u64; WORDS]; GRID],
@@ -500,7 +555,13 @@ fn solid_span_skip<const GRID: usize, const WORDS: usize>(
     if hit == 0 {
         0
     } else {
-        64 - hit.leading_zeros() as usize
+        let jump = 64 - hit.leading_zeros() as usize;
+        let extra = if jump < 64 {
+            (window >> jump).trailing_ones() as usize
+        } else {
+            0
+        };
+        jump + extra
     }
 }
 
@@ -638,10 +699,11 @@ fn contact_bonus<const GRID: usize, const WORDS: usize>(
 }
 
 /// Stamps `mask` onto `occ_dilated` at `(ox, oy)` with exact **Euclidean disk** bitwise dilation
-/// (eliminating `sqrt(2)` square-corner bloat around diagonal wedges while preserving exact `margin_cells`
-/// Euclidean separation with zero double-dilation!).
+/// and incrementally advances `row_first_free` so subsequent islands skip packed prefixes/full rows in O(1).
+#[allow(clippy::too_many_arguments)]
 fn stamp_mask_dilated<const GRID: usize, const WORDS: usize>(
     occ_dilated: &mut [[u64; WORDS]; GRID],
+    row_first_free: &mut [usize; GRID],
     mask: &IslandMask,
     ox: usize,
     oy: usize,
@@ -723,6 +785,32 @@ fn stamp_mask_dilated<const GRID: usize, const WORDS: usize>(
             }
         }
     }
+
+    // Incrementally advance `row_first_free` across newly filled prefix words in O(1) amortized!
+    let stamp_x_lo = ox.saturating_sub(r);
+    for dst_y in min_y..max_y_excl {
+        let mut ff = row_first_free[dst_y];
+        if ff < grid_w && stamp_x_lo <= ff {
+            let row = &occ_dilated[dst_y];
+            let mut w = ff >> 6;
+            let b = ff & 63;
+            let shifted = row[w] >> b;
+            let ones = shifted.trailing_ones() as usize;
+            ff += ones;
+            if b + ones == 64 {
+                w += 1;
+                while w < WORDS && ff < grid_w {
+                    let t = row[w].trailing_ones() as usize;
+                    ff += t;
+                    if t < 64 {
+                        break;
+                    }
+                    w += 1;
+                }
+            }
+            row_first_free[dst_y] = ff.min(grid_w);
+        }
+    }
 }
 
 struct IslandGeom {
@@ -802,6 +890,7 @@ fn run_single_strategy<const GRID: usize, const WORDS: usize>(
 ) -> Result<Vec<IslandPlacement>, (usize, usize)> {
     let n = order.len();
     let mut occ_dilated = [[0u64; WORDS]; GRID];
+    let mut row_first_free = [0usize; GRID];
     let mut out = vec![IslandPlacement::default(); n];
     let mut used_w = 0usize;
     let mut used_h = 0usize;
@@ -841,9 +930,13 @@ fn run_single_strategy<const GRID: usize, const WORDS: usize>(
                 if row_lb >= best_score {
                     break;
                 }
-                let mut ox = 0usize;
+                let ff = row_first_free[oy + mask.span_y];
+                if ff >= grid_w {
+                    continue;
+                }
+                let mut ox = ff.saturating_sub(mask.span_x0);
                 while ox <= max_x {
-                    // 1-cycle solid-span `lzcnt` jump skips entire occupied islands at once!
+                    // 1-cycle solid-span `lzcnt` + `tzcnt` jump skips up to 64 occupied cells at once!
                     let skip = solid_span_skip(&occ_dilated, mask, ox, oy);
                     if skip != 0 {
                         ox += skip;
@@ -887,7 +980,7 @@ fn run_single_strategy<const GRID: usize, const WORDS: usize>(
             return Err((rank, i));
         };
         let (a_slot, rot_q, ref mask) = cands[ci];
-        stamp_mask_dilated(&mut occ_dilated, mask, ox, oy, margin_cells, grid_w, grid_h);
+        stamp_mask_dilated(&mut occ_dilated, &mut row_first_free, mask, ox, oy, margin_cells, grid_w, grid_h);
         used_w = used_w.max(ox + mask.w);
         used_h = used_h.max(oy + mask.h);
 
@@ -1201,7 +1294,7 @@ pub fn pack_islands_exact_raster(
                 proxy_tris,
             }
         };
-        if n >= 4 && islands.iter().any(|isl| isl.tris.len() > 2048) {
+        if n >= 64 || (n >= 4 && islands.iter().any(|isl| isl.tris.len() > 2048)) {
             parallel_for(n, 1, |s, e| {
                 for i in s..e {
                     *slots[i].lock().unwrap() = Some(build_one(i));
@@ -1272,29 +1365,44 @@ pub fn pack_islands_exact_raster(
         bb.total_cmp(&ba)
     });
 
-    let coarse_strategies: [(&[usize], PackScoreMode); 4] = [
+    let coarse_strategies_all: [(&[usize], PackScoreMode); 4] = [
         (&order_area, PackScoreMode::Wavefront),
-        (&order_area, PackScoreMode::ContactNest),
+        (&order_area, PackScoreMode::BoundingArea),
         (&order_concave, PackScoreMode::Wavefront),
-        (&order_bbox, PackScoreMode::BoundingArea),
-    ];
-
-    let fine_strategies: [(&[usize], PackScoreMode); 14] = [
-        (&order_area, PackScoreMode::Wavefront),
         (&order_area, PackScoreMode::ContactNest),
+    ];
+    let coarse_strategies: &[(&[usize], PackScoreMode)] = if n > 384 {
+        &coarse_strategies_all[..3]
+    } else {
+        &coarse_strategies_all
+    };
+
+    let fine_strategies_all: [(&[usize], PackScoreMode); 14] = [
+        (&order_area, PackScoreMode::Wavefront),
         (&order_area, PackScoreMode::BoundingArea),
         (&order_area, PackScoreMode::SquareEnvelope),
+        (&order_bbox, PackScoreMode::Wavefront),
+        (&order_concave, PackScoreMode::Wavefront),
+        (&order_area, PackScoreMode::ContactNest),
         (&order_area, PackScoreMode::DiagonalGravity),
         (&order_area, PackScoreMode::BottomLeftTight),
-        (&order_bbox, PackScoreMode::Wavefront),
         (&order_bbox, PackScoreMode::ContactNest),
         (&order_bbox, PackScoreMode::BoundingArea),
         (&order_span, PackScoreMode::Wavefront),
-        (&order_concave, PackScoreMode::Wavefront),
         (&order_concave, PackScoreMode::ContactNest),
         (&order_concave, PackScoreMode::BoundingArea),
         (&order_perim, PackScoreMode::PerimeterCompact),
     ];
+    let fine_strategies: &[(&[usize], PackScoreMode)] = if n > 384 {
+        &fine_strategies_all[..4]
+    } else if n > 128 {
+        &fine_strategies_all[..6]
+    } else {
+        &fine_strategies_all
+    };
+    let coarse_iters = if n > 384 { 4 } else { 5 };
+    let fine_iters = if n > 384 { 4 } else if n > 128 { 5 } else { 6 };
+    let use_gls = n <= 384;
 
     // Rectangular islands (`concavity < 0.03`) are optimal at 90° steps (1 slot = 4 orientations);
     // truly concave/triangular islands get 16 angles (22.5°) on top 10 and 8 angles (45°) on next 24!
@@ -1313,10 +1421,10 @@ pub fn pack_islands_exact_raster(
         }
     }
 
-    // 4. Phase 1 — Coarse 256×256 rapid binary search (4 fast strategies) to bracket optimal scale in <10ms!
+    // 4. Phase 1 — Coarse 256×256 rapid binary search to bracket optimal scale in <10ms!
     let mut lo = sky_scale;
     let mut hi = upper_scale;
-    for _ in 0..5 {
+    for _ in 0..coarse_iters {
         let mid = 0.5 * (lo + hi);
         if mid <= lo * 1.02 {
             break;
@@ -1327,7 +1435,7 @@ pub fn pack_islands_exact_raster(
             td_scales,
             corner_uvs,
             &angle_slot_count,
-            &coarse_strategies,
+            coarse_strategies,
             mid,
             margin,
             usable_w,
@@ -1345,7 +1453,7 @@ pub fn pack_islands_exact_raster(
     // 5. Phase 2 — Fine margin-exact <=512×512 tightening + Guided Blocker-First Local Search!
     let mut fine_lo = lo;
     let mut fine_hi = (hi * 1.12).min(upper_scale);
-    for _ in 0..6 {
+    for _ in 0..fine_iters {
         let mid = 0.5 * (fine_lo + fine_hi);
         if mid <= fine_lo * 1.004 {
             break;
@@ -1356,12 +1464,12 @@ pub fn pack_islands_exact_raster(
             td_scales,
             corner_uvs,
             &angle_slot_count,
-            &fine_strategies,
+            fine_strategies,
             mid,
             margin,
             usable_w,
             usable_h,
-            true,
+            use_gls,
         ) {
             fine_lo = mid;
             if mid > best_scale {
@@ -1428,135 +1536,221 @@ fn cut_island_seam_tree(
     min_branch_frac: f32,
     strong_back_bias: bool,
 ) -> Vec<(u32, u32)> {
-    if tris.len() < 4 {
+    let nt = tris.len();
+    if nt < 4 {
         return Vec::new();
     }
-    let mut adj: HashMap<u32, Vec<(u32, f32)>> = HashMap::new();
-    let mut edge_tris: HashMap<(u32, u32), Vec<usize>> = HashMap::with_capacity(tris.len() * 2);
-    let mut angle_sum: HashMap<u32, f32> = HashMap::new();
-    let mut min_z_v = geom.tri_indices[tris[0] as usize * 3];
+    // Map island global vertex IDs into dense local IDs `0..nv` (eliminating all HashMaps in Dijkstra & 2-ring K!).
+    let vc = geom.vertex_count();
+    let mut g2l = vec![u32::MAX; vc];
+    let mut l2g: Vec<u32> = Vec::with_capacity(nt);
+    let mut local_tris: Vec<[u32; 3]> = Vec::with_capacity(nt);
+    let mut min_z_lv = 0u32;
     let mut min_z = f32::INFINITY;
     let (mut bmin, mut bmax) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
 
-    for (lt, &ti) in tris.iter().enumerate() {
+    for &ti in tris {
         let tb = ti as usize * 3;
-        let vs = [geom.tri_indices[tb], geom.tri_indices[tb + 1], geom.tri_indices[tb + 2]];
+        let mut lt = [0u32; 3];
+        for k in 0..3 {
+            let gv = geom.tri_indices[tb + k];
+            let gvu = gv as usize;
+            let lv = if g2l[gvu] == u32::MAX {
+                let id = l2g.len() as u32;
+                g2l[gvu] = id;
+                l2g.push(gv);
+                let px = geom.px[gvu];
+                let py = geom.py[gvu];
+                let pz = geom.pz[gvu];
+                bmin[0] = bmin[0].min(px); bmax[0] = bmax[0].max(px);
+                bmin[1] = bmin[1].min(py); bmax[1] = bmax[1].max(py);
+                bmin[2] = bmin[2].min(pz); bmax[2] = bmax[2].max(pz);
+                if pz < min_z {
+                    min_z = pz;
+                    min_z_lv = id;
+                }
+                id
+            } else {
+                g2l[gvu]
+            };
+            lt[k] = lv;
+        }
+        local_tris.push(lt);
+    }
+    let nv = l2g.len();
+    let mut angle_sum = vec![0.0f32; nv];
+
+    // Sort all `3*nt` half-edges `(pack(lo, hi), tri_idx)` to build unique edges & CSR adjacency with ZERO HashMaps!
+    let mut he_list: Vec<(u64, u32)> = Vec::with_capacity(nt * 3);
+    for (ti, &vs) in local_tris.iter().enumerate() {
+        let g = [l2g[vs[0] as usize] as usize, l2g[vs[1] as usize] as usize, l2g[vs[2] as usize] as usize];
         let ps = [
-            [geom.px[vs[0] as usize], geom.py[vs[0] as usize], geom.pz[vs[0] as usize]],
-            [geom.px[vs[1] as usize], geom.py[vs[1] as usize], geom.pz[vs[1] as usize]],
-            [geom.px[vs[2] as usize], geom.py[vs[2] as usize], geom.pz[vs[2] as usize]],
+            [geom.px[g[0]], geom.py[g[0]], geom.pz[g[0]]],
+            [geom.px[g[1]], geom.py[g[1]], geom.pz[g[1]]],
+            [geom.px[g[2]], geom.py[g[2]], geom.pz[g[2]]],
         ];
         for k in 0..3 {
             let a = vs[k];
             let b = vs[(k + 1) % 3];
-            let c = vs[(k + 2) % 3];
             let pa = ps[k];
             let pb = ps[(k + 1) % 3];
             let pc = ps[(k + 2) % 3];
-            for ax in 0..3 {
-                bmin[ax] = bmin[ax].min(pa[ax]);
-                bmax[ax] = bmax[ax].max(pa[ax]);
-            }
-            if pa[2] < min_z {
-                min_z = pa[2];
-                min_z_v = a;
-            }
             let e1 = [pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]];
             let e2 = [pc[0] - pa[0], pc[1] - pa[1], pc[2] - pa[2]];
             let l1 = (e1[0] * e1[0] + e1[1] * e1[1] + e1[2] * e1[2]).sqrt().max(1e-6);
             let l2 = (e2[0] * e2[0] + e2[1] * e2[1] + e2[2] * e2[2]).sqrt().max(1e-6);
             let cos_a = ((e1[0] * e2[0] + e1[1] * e2[1] + e1[2] * e2[2]) / (l1 * l2)).clamp(-1.0, 1.0);
-            *angle_sum.entry(a).or_insert(0.0) += cos_a.acos();
-
-            let key = if a < b { (a, b) } else { (b, a) };
-            edge_tris.entry(key).or_default().push(lt);
-            let mid_z = 0.5 * (pa[2] + pb[2]);
-            let mid_y = 0.5 * (pa[1] + pb[1]);
-            let weight = if strong_back_bias {
-                // Strongly prefer routing pelt seams along the back (-Z) and underside (-Y) of the mesh.
-                l1 * (1.0 + 0.45 * mid_z.max(0.0) + 0.15 * mid_y.max(0.0))
-            } else {
-                l1 * (1.0 + 0.15 * mid_z.max(0.0))
-            };
-            adj.entry(a).or_default().push((b, weight));
-            adj.entry(b).or_default().push((a, weight));
-            let _ = c;
+            angle_sum[a as usize] += cos_a.acos();
+            let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+            he_list.push((((lo as u64) << 32) | (hi as u64), ti as u32));
         }
     }
+    he_list.sort_unstable_by_key(|&(k, _)| k);
 
-    let v_cnt = adj.len() as isize;
-    let e_cnt = edge_tris.len() as isize;
-    let f_cnt = tris.len() as isize;
-    let euler_chi = v_cnt - e_cnt + f_cnt;
+    struct LocalEdge {
+        u: u32,
+        v: u32,
+        w: f32,
+        t0: u32,
+        t1: u32,
+        cnt: u8,
+    }
+    let mut edges: Vec<LocalEdge> = Vec::with_capacity(nt * 3 / 2 + 16);
+    let mut v_deg = vec![0u32; nv];
+    let mut i = 0usize;
+    while i < he_list.len() {
+        let k = he_list[i].0;
+        let u = (k >> 32) as u32;
+        let v = (k & 0xFFFF_FFFF) as u32;
+        let t0 = he_list[i].1;
+        let mut j = i + 1;
+        let mut t1 = u32::MAX;
+        while j < he_list.len() && he_list[j].0 == k {
+            if j == i + 1 {
+                t1 = he_list[j].1;
+            }
+            j += 1;
+        }
+        let cnt = (j - i).min(255) as u8;
+        let gu = l2g[u as usize] as usize;
+        let gv = l2g[v as usize] as usize;
+        let dx = geom.px[gv] - geom.px[gu];
+        let dy = geom.py[gv] - geom.py[gu];
+        let dz = geom.pz[gv] - geom.pz[gu];
+        let len = (dx * dx + dy * dy + dz * dz).sqrt().max(1e-6);
+        let mid_z = 0.5 * (geom.pz[gu] + geom.pz[gv]);
+        let mid_y = 0.5 * (geom.py[gu] + geom.py[gv]);
+        let w = if strong_back_bias {
+            len * (1.0 + 0.45 * mid_z.max(0.0) + 0.15 * mid_y.max(0.0))
+        } else {
+            len * (1.0 + 0.15 * mid_z.max(0.0))
+        };
+        edges.push(LocalEdge { u, v, w, t0, t1, cnt });
+        v_deg[u as usize] += 1;
+        v_deg[v as usize] += 1;
+        i = j;
+    }
 
-    // Case 1: Non-disk topology (`chi <= 0`: closed tori/handles, open cylinders/pipes with >=2 boundary loops,
-    // or punctured high-genus shells). Build a dual spanning tree `T*` of faces across interior edges, put all
-    // boundary edges + non-`T*` interior edges into `G_cut`, and iteratively prune degree-1 vertices.
-    // By Erickson–Whittlesey duality, the remaining interior edges of `G_cut` are guaranteed to open ANY
-    // orientable manifold (with or without boundary) into a single topological disk!
+    let euler_chi = nv as isize - edges.len() as isize + nt as isize;
+
+    // Case 1: Non-disk topology (`chi <= 0`: tori/handles, open pipes, punctured high-genus).
     if euler_chi <= 0 {
-        let mut tri_visited = vec![false; tris.len()];
-        let mut dual_tree_edges: std::collections::HashSet<(u32, u32)> = std::collections::HashSet::with_capacity(tris.len());
-        let mut tri_adj: Vec<Vec<(usize, (u32, u32))>> = vec![Vec::new(); tris.len()];
-        let mut boundary_edges: std::collections::HashSet<(u32, u32)> = std::collections::HashSet::new();
-        for (&ekey, tlist) in &edge_tris {
-            if tlist.len() == 2 {
-                tri_adj[tlist[0]].push((tlist[1], ekey));
-                tri_adj[tlist[1]].push((tlist[0], ekey));
-            } else if tlist.len() == 1 {
-                boundary_edges.insert(ekey);
+        let mut t_deg = vec![0u32; nt];
+        for e in &edges {
+            if e.cnt == 2 {
+                t_deg[e.t0 as usize] += 1;
+                t_deg[e.t1 as usize] += 1;
             }
         }
-        // BFS across every face component so disconnected pieces stay valid too.
+        let mut t_off = vec![0u32; nt + 1];
+        for t in 0..nt {
+            t_off[t + 1] = t_off[t] + t_deg[t];
+        }
+        let mut t_adj = vec![(0u32, 0u32); t_off[nt] as usize];
+        let mut t_cur = t_off[..nt].to_vec();
+        for (ei, e) in edges.iter().enumerate() {
+            if e.cnt == 2 {
+                let p0 = t_cur[e.t0 as usize] as usize;
+                t_cur[e.t0 as usize] += 1;
+                t_adj[p0] = (e.t1, ei as u32);
+                let p1 = t_cur[e.t1 as usize] as usize;
+                t_cur[e.t1 as usize] += 1;
+                t_adj[p1] = (e.t0, ei as u32);
+            }
+        }
+        let mut tri_visited = vec![false; nt];
+        let mut in_dual_tree = vec![false; edges.len()];
         let mut queue = std::collections::VecDeque::new();
-        for start_t in 0..tris.len() {
+        for start_t in 0..nt {
             if tri_visited[start_t] {
                 continue;
             }
             tri_visited[start_t] = true;
-            queue.push_back(start_t);
+            queue.push_back(start_t as u32);
             while let Some(t) = queue.pop_front() {
-                for &(nb, ekey) in &tri_adj[t] {
-                    if !tri_visited[nb] {
-                        tri_visited[nb] = true;
-                        dual_tree_edges.insert(ekey);
+                let s = t_off[t as usize] as usize;
+                let e = t_off[t as usize + 1] as usize;
+                for &(nb, ei) in &t_adj[s..e] {
+                    if !tri_visited[nb as usize] {
+                        tri_visited[nb as usize] = true;
+                        in_dual_tree[ei as usize] = true;
                         queue.push_back(nb);
                     }
                 }
             }
         }
-        let mut cut_adj: HashMap<u32, std::collections::HashSet<u32>> = HashMap::new();
-        for &ekey in edge_tris.keys() {
-            if !dual_tree_edges.contains(&ekey) {
-                cut_adj.entry(ekey.0).or_default().insert(ekey.1);
-                cut_adj.entry(ekey.1).or_default().insert(ekey.0);
+        let mut cut_adj: Vec<Vec<(u32, usize)>> = vec![Vec::new(); nv];
+        for (ei, e) in edges.iter().enumerate() {
+            if !in_dual_tree[ei] {
+                cut_adj[e.u as usize].push((e.v, ei));
+                cut_adj[e.v as usize].push((e.u, ei));
             }
         }
-        let mut leaf_q: Vec<u32> = cut_adj.iter().filter(|(_, s)| s.len() == 1).map(|(&v, _)| v).collect();
+        let mut leaf_q: Vec<u32> = (0..nv).filter(|&v| cut_adj[v].len() == 1).map(|v| v as u32).collect();
         while let Some(leaf) = leaf_q.pop() {
-            let nb_opt = cut_adj.get(&leaf).and_then(|s| if s.len() == 1 { s.iter().next().copied() } else { None });
-            if let Some(nb) = nb_opt {
-                cut_adj.remove(&leaf);
-                if let Some(ns) = cut_adj.get_mut(&nb) {
-                    ns.remove(&leaf);
-                    if ns.len() == 1 {
-                        leaf_q.push(nb);
-                    }
+            let lu = leaf as usize;
+            if cut_adj[lu].len() != 1 {
+                continue;
+            }
+            let (nb, ei) = cut_adj[lu][0];
+            cut_adj[lu].clear();
+            let ns = &mut cut_adj[nb as usize];
+            ns.retain(|&(v, eid)| !(v == leaf && eid == ei));
+            if ns.len() == 1 {
+                leaf_q.push(nb);
+            }
+        }
+        let mut seam_out: Vec<(u32, u32)> = Vec::new();
+        let mut edge_emitted = vec![false; edges.len()];
+        for nbs in &cut_adj {
+            for &(_, ei) in nbs {
+                if !edge_emitted[ei] && edges[ei].cnt >= 2 {
+                    edge_emitted[ei] = true;
+                    let ga = l2g[edges[ei].u as usize];
+                    let gb = l2g[edges[ei].v as usize];
+                    seam_out.push(if ga < gb { (ga, gb) } else { (gb, ga) });
                 }
             }
         }
-        let mut seam_set: std::collections::HashSet<(u32, u32)> = std::collections::HashSet::new();
-        for (&u, nbs) in &cut_adj {
-            for &v in nbs {
-                let key = if u < v { (u, v) } else { (v, u) };
-                if !boundary_edges.contains(&key) {
-                    seam_set.insert(key);
-                }
-            }
+        if !seam_out.is_empty() {
+            return seam_out;
         }
-        if !seam_set.is_empty() {
-            return seam_set.into_iter().collect();
-        }
+    }
+
+    // Build flat CSR vertex adjacency `row_ptr` + `adj` (zero HashMaps!).
+    let mut row_ptr = vec![0u32; nv + 1];
+    for v in 0..nv {
+        row_ptr[v + 1] = row_ptr[v] + v_deg[v];
+    }
+    let mut adj = vec![(0u32, 0.0f32); row_ptr[nv] as usize];
+    let mut cursor = row_ptr[..nv].to_vec();
+    for e in &edges {
+        let pu = cursor[e.u as usize] as usize;
+        cursor[e.u as usize] += 1;
+        adj[pu] = (e.v, e.w);
+        let pv = cursor[e.v as usize] as usize;
+        cursor[e.v as usize] += 1;
+        adj[pv] = (e.u, e.w);
     }
 
     #[derive(Copy, Clone)]
@@ -1581,87 +1775,161 @@ fn cut_island_seam_tree(
         }
     }
 
-    let run_multi_dijkstra = |seeds: &[u32]| -> (u32, HashMap<u32, f32>, HashMap<u32, u32>) {
-        let mut dist: HashMap<u32, f32> = HashMap::with_capacity(adj.len());
-        let mut prev: HashMap<u32, u32> = HashMap::with_capacity(adj.len());
+    let run_dijkstra = |seed: u32| -> (u32, Vec<f32>, Vec<u32>) {
+        let mut dist = vec![f32::INFINITY; nv];
+        let mut prev = vec![u32::MAX; nv];
         let mut heap = BinaryHeap::new();
-        for &s in seeds {
-            dist.insert(s, 0.0);
-            heap.push(Node { dist: 0.0, v: s });
-        }
-        let mut farthest = seeds[0];
+        dist[seed as usize] = 0.0;
+        heap.push(Node { dist: 0.0, v: seed });
+        let mut farthest = seed;
         let mut max_d = 0.0f32;
         while let Some(Node { dist: d, v }) = heap.pop() {
-            if d > *dist.get(&v).unwrap_or(&f32::INFINITY) {
+            let vu = v as usize;
+            if d > dist[vu] {
                 continue;
             }
             if d > max_d {
                 max_d = d;
                 farthest = v;
             }
-            if let Some(nbs) = adj.get(&v) {
-                for &(nb, w) in nbs {
-                    let nd = d + w;
-                    if nd < *dist.get(&nb).unwrap_or(&f32::INFINITY) {
-                        dist.insert(nb, nd);
-                        prev.insert(nb, v);
-                        heap.push(Node { dist: nd, v: nb });
-                    }
+            let s = row_ptr[vu] as usize;
+            let e = row_ptr[vu + 1] as usize;
+            for &(nb, w) in &adj[s..e] {
+                let nd = d + w;
+                if nd < dist[nb as usize] {
+                    dist[nb as usize] = nd;
+                    prev[nb as usize] = v;
+                    heap.push(Node { dist: nd, v: nb });
                 }
             }
         }
         (farthest, dist, prev)
     };
 
-    // Case 2: Genus-0 closed shell -> back-biased spine + high-curvature cone branch cuts (ears/limbs/snouts)!
-    let (pole_a, _, _) = run_multi_dijkstra(&[min_z_v]);
-    let (pole_b, _, prev) = run_multi_dijkstra(&[pole_a]);
+    // Case 2: Genus-0 closed shell -> back-biased spine + incremental multi-source cone branch cuts!
+    let (pole_a, _, _) = run_dijkstra(min_z_lv);
+    let (pole_b, _, prev) = run_dijkstra(pole_a);
     let mut seam_edges: std::collections::HashSet<(u32, u32)> = std::collections::HashSet::new();
     let mut seam_verts: Vec<u32> = Vec::new();
     let mut cur = pole_b;
     let mut guard = 0usize;
-    while cur != pole_a && guard < adj.len() + 2 {
+    while cur != pole_a && guard < nv + 2 {
         seam_verts.push(cur);
-        let Some(&p) = prev.get(&cur) else { break };
-        seam_edges.insert(if cur < p { (cur, p) } else { (p, cur) });
+        let p = prev[cur as usize];
+        if p == u32::MAX {
+            break;
+        }
+        let ga = l2g[cur as usize];
+        let gb = l2g[p as usize];
+        seam_edges.insert(if ga < gb { (ga, gb) } else { (gb, ga) });
         cur = p;
         guard += 1;
     }
     seam_verts.push(pole_a);
 
-    // Graft prominent high-Gaussian-curvature cone tips far from the seam spine into the seam tree!
-    let diag = ((bmax[0] - bmin[0]).powi(2) + (bmax[1] - bmin[1]).powi(2) + (bmax[2] - bmin[2]).powi(2)).sqrt().max(1e-4);
-    let min_cone_dist = diag * min_branch_frac;
+    // Flat 2-ring integrated Gaussian curvature (zero HashMaps!).
+    let mut gauss_k = vec![0.0f32; nv];
+    for v in 0..nv {
+        gauss_k[v] = std::f32::consts::TAU - angle_sum[v];
+    }
+    let mut seen_mark = vec![0u32; nv];
+    let mut stamp = 0u32;
     let min_gauss = if strong_back_bias { 0.35 } else { 0.45 };
-    for _branch in 0..max_branches {
-        let (_, dist_to_seam, prev_to_seam) = run_multi_dijkstra(&seam_verts);
-        let mut best_cone: Option<(u32, f32)> = None;
-        for (&v, &asum) in &angle_sum {
-            let gauss_k = std::f32::consts::TAU - asum;
-            if gauss_k < min_gauss {
-                continue;
+    let min_patch = if strong_back_bias { 0.55 } else { 0.65 };
+    let mut cone_cands: Vec<(u32, f32)> = Vec::new();
+    for v in 0..nv {
+        stamp = stamp.wrapping_add(1);
+        if stamp == 0 {
+            seen_mark.fill(0);
+            stamp = 1;
+        }
+        seen_mark[v] = stamp;
+        let mut sk = gauss_k[v];
+        let s1 = row_ptr[v] as usize;
+        let e1 = row_ptr[v + 1] as usize;
+        for &(n1, _) in &adj[s1..e1] {
+            let u1 = n1 as usize;
+            if seen_mark[u1] != stamp {
+                seen_mark[u1] = stamp;
+                sk += gauss_k[u1];
             }
-            let d = dist_to_seam.get(&v).copied().unwrap_or(0.0);
-            if d < min_cone_dist {
-                continue;
-            }
-            let score = gauss_k * d;
-            if best_cone.is_none_or(|(_, bs)| score > bs) {
-                best_cone = Some((v, score));
+            let s2 = row_ptr[u1] as usize;
+            let e2 = row_ptr[u1 + 1] as usize;
+            for &(n2, _) in &adj[s2..e2] {
+                let u2 = n2 as usize;
+                if seen_mark[u2] != stamp {
+                    seen_mark[u2] = stamp;
+                    sk += gauss_k[u2];
+                }
             }
         }
-        let Some((tip, _)) = best_cone else { break };
-        let mut c = tip;
-        let mut g = 0usize;
-        while g < adj.len() + 2 {
-            seam_verts.push(c);
-            let Some(&p) = prev_to_seam.get(&c) else { break };
-            seam_edges.insert(if c < p { (c, p) } else { (p, c) });
-            if dist_to_seam.get(&p).copied().unwrap_or(1.0) <= 1e-6 {
-                break;
+        if gauss_k[v] >= min_gauss || sk >= min_patch {
+            cone_cands.push((v as u32, gauss_k[v].max(sk * 0.70)));
+        }
+    }
+
+    // Incremental multi-source Dijkstra for up to `max_branches` cone tips (completely skipped if `cone_cands` is empty!).
+    if !cone_cands.is_empty() && max_branches > 0 {
+        let diag = ((bmax[0] - bmin[0]).powi(2) + (bmax[1] - bmin[1]).powi(2) + (bmax[2] - bmin[2]).powi(2))
+            .sqrt()
+            .max(1e-4);
+        let min_cone_dist = diag * min_branch_frac;
+        let mut dist_to_seam = vec![f32::INFINITY; nv];
+        let mut prev_to_seam = vec![u32::MAX; nv];
+        let mut heap = BinaryHeap::new();
+        for &s in &seam_verts {
+            dist_to_seam[s as usize] = 0.0;
+            heap.push(Node { dist: 0.0, v: s });
+        }
+        for _branch in 0..max_branches {
+            while let Some(Node { dist: d, v }) = heap.pop() {
+                let vu = v as usize;
+                if d > dist_to_seam[vu] {
+                    continue;
+                }
+                let s = row_ptr[vu] as usize;
+                let e = row_ptr[vu + 1] as usize;
+                for &(nb, w) in &adj[s..e] {
+                    let nd = d + w;
+                    if nd < dist_to_seam[nb as usize] {
+                        dist_to_seam[nb as usize] = nd;
+                        prev_to_seam[nb as usize] = v;
+                        heap.push(Node { dist: nd, v: nb });
+                    }
+                }
             }
-            c = p;
-            g += 1;
+            let mut best_cone: Option<(u32, f32)> = None;
+            for &(lv, k_str) in &cone_cands {
+                let d = dist_to_seam[lv as usize];
+                if !d.is_finite() || d < min_cone_dist {
+                    continue;
+                }
+                let score = k_str * d;
+                if best_cone.is_none_or(|(_, bs)| score > bs) {
+                    best_cone = Some((lv, score));
+                }
+            }
+            let Some((tip, _)) = best_cone else { break };
+            let mut c = tip;
+            let mut g_cnt = 0usize;
+            while g_cnt < nv + 2 {
+                if dist_to_seam[c as usize] > 0.0 {
+                    dist_to_seam[c as usize] = 0.0;
+                    heap.push(Node { dist: 0.0, v: c });
+                }
+                let p = prev_to_seam[c as usize];
+                if p == u32::MAX {
+                    break;
+                }
+                let ga = l2g[c as usize];
+                let gb = l2g[p as usize];
+                seam_edges.insert(if ga < gb { (ga, gb) } else { (gb, ga) });
+                if dist_to_seam[p as usize] <= 1e-6 {
+                    break;
+                }
+                c = p;
+                g_cnt += 1;
+            }
         }
     }
     seam_edges.into_iter().collect()
@@ -2159,5 +2427,511 @@ mod tests {
             .map(|d| d.angle_stretch + d.area_stretch)
             .sum();
         assert!(after_dist < before_dist, "Relax UVs must reduce total UV distortion! before={before_dist:.2}, after={after_dist:.2}");
+    }
+
+    fn min_seg_dist_2d(a0: [f32; 2], a1: [f32; 2], b0: [f32; 2], b1: [f32; 2]) -> f32 {
+        let pt_seg = |p: [f32; 2], s0: [f32; 2], s1: [f32; 2]| -> f32 {
+            let dx = s1[0] - s0[0];
+            let dy = s1[1] - s0[1];
+            let len2 = dx * dx + dy * dy;
+            let t = if len2 > 1e-12 {
+                (((p[0] - s0[0]) * dx + (p[1] - s0[1]) * dy) / len2).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            (p[0] - (s0[0] + dx * t)).hypot(p[1] - (s0[1] + dy * t))
+        };
+        pt_seg(a0, b0, b1)
+            .min(pt_seg(a1, b0, b1))
+            .min(pt_seg(b0, a0, a1))
+            .min(pt_seg(b1, a0, a1))
+    }
+
+    fn min_cross_island_distance(
+        islands: &[&UvIsland],
+        placed: &[IslandPlacement],
+        corner_uvs: &[[f32; 2]],
+        scale: f32,
+        pad: f32,
+    ) -> f32 {
+        let mut tris_by_isl: Vec<Vec<[[f32; 2]; 3]>> = Vec::with_capacity(islands.len());
+        for (ii, isl) in islands.iter().enumerate() {
+            let mut list = Vec::with_capacity(isl.tris.len());
+            for &ti in &isl.tris {
+                let tb = ti as usize * 3;
+                list.push([
+                    placed[ii].transform_uv(corner_uvs[tb], scale, pad, pad),
+                    placed[ii].transform_uv(corner_uvs[tb + 1], scale, pad, pad),
+                    placed[ii].transform_uv(corner_uvs[tb + 2], scale, pad, pad),
+                ]);
+            }
+            tris_by_isl.push(list);
+        }
+        let mut min_d = f32::INFINITY;
+        for i in 0..islands.len() {
+            for j in (i + 1)..islands.len() {
+                for &ta in &tris_by_isl[i] {
+                    for &tb in &tris_by_isl[j] {
+                        for ea in 0..3 {
+                            for eb in 0..3 {
+                                let d = min_seg_dist_2d(ta[ea], ta[(ea + 1) % 3], tb[eb], tb[(eb + 1) % 3]);
+                                if d < min_d {
+                                    min_d = d;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        min_d
+    }
+
+    #[test]
+    fn concave_c_shape_and_o_ring_hole_packing_respects_exact_margin_and_beats_aabb() {
+        let mut corner_uvs = Vec::new();
+        let mut owned = Vec::new();
+        let mut push_rect = |x0: f32, y0: f32, x1: f32, y1: f32, tris: &mut Vec<u32>| {
+            let t0 = (corner_uvs.len() / 3) as u32;
+            corner_uvs.extend_from_slice(&[[x0, y0], [x1, y0], [x1, y1], [x0, y0], [x1, y1], [x0, y1]]);
+            tris.push(t0);
+            tris.push(t0 + 1);
+        };
+        // Island 0: concave C-shape (1.0 x 1.0 with deep 0.72 x 0.60 side cavity).
+        let mut c_tris = Vec::new();
+        push_rect(0.0, 0.0, 1.0, 0.20, &mut c_tris);
+        push_rect(0.0, 0.80, 1.0, 1.0, &mut c_tris);
+        push_rect(0.0, 0.20, 0.22, 0.80, &mut c_tris);
+        owned.push(UvIsland { id: 0, tris: c_tris, verts: vec![], area_3d: 0.532 });
+
+        // Island 1: O-ring (0.50 x 0.50 with 0.28 x 0.28 interior hole) that nests inside the C-cavity!
+        let mut o_tris = Vec::new();
+        push_rect(0.0, 0.0, 0.50, 0.11, &mut o_tris);
+        push_rect(0.0, 0.39, 0.50, 0.50, &mut o_tris);
+        push_rect(0.0, 0.11, 0.11, 0.39, &mut o_tris);
+        push_rect(0.39, 0.11, 0.50, 0.39, &mut o_tris);
+        owned.push(UvIsland { id: 1, tris: o_tris, verts: vec![], area_3d: 0.1716 });
+
+        // Island 2: small square (0.20 x 0.20) that nests INSIDE the O-ring's hole!
+        let mut sq_tris = Vec::new();
+        push_rect(0.0, 0.0, 0.20, 0.20, &mut sq_tris);
+        owned.push(UvIsland { id: 2, tris: sq_tris, verts: vec![], area_3d: 0.04 });
+
+        let refs: Vec<&UvIsland> = owned.iter().collect();
+        let tds = vec![1.0f32; refs.len()];
+        let margin = 0.02f32;
+        let (_, sky_scale) = crate::uv::pack_boxes_tight(&[(1.0, 1.0), (0.50, 0.50), (0.20, 0.20)], margin, 0.98, 0.98);
+        let (placed, scale) = pack_islands_exact_raster(&refs, &tds, &corner_uvs, margin, 0.98, 0.98);
+        let overlaps = count_cross_island_overlaps(&refs, &placed, &corner_uvs, scale, 0.01);
+        assert_eq!(overlaps, 0, "C+O+square nested pack must have 0 overlaps");
+        assert!(
+            scale > sky_scale * 1.25,
+            "Exact concave nesting must pack O-ring into C-cavity and square into O-hole! raster={scale:.3} vs sky={sky_scale:.3}"
+        );
+        let min_gap = min_cross_island_distance(&refs, &placed, &corner_uvs, scale, 0.01);
+        assert!(
+            min_gap >= margin * 0.85,
+            "Inter-island clearance must respect configured margin! min_gap={min_gap:.4}, margin={margin:.4}"
+        );
+    }
+
+    #[test]
+    fn texel_density_equalization_balances_2d_to_3d_ratio_across_islands() {
+        let mut geom = GeometryStore::default();
+        // Two identical 1x1 3D quads (area_3d = 1.0 each), initially given wildly different UV sizes (0.1x0.1 vs 2.0x2.0).
+        geom.px = vec![0.0, 1.0, 1.0, 0.0, 2.0, 3.0, 3.0, 2.0];
+        geom.py = vec![0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0];
+        geom.pz = vec![0.0; 8];
+        geom.tri_indices = vec![0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7];
+        let mut corner_uvs = vec![
+            [0.0, 0.0], [0.1, 0.0], [0.1, 0.1],
+            [0.0, 0.0], [0.1, 0.1], [0.0, 0.1],
+            [0.0, 0.0], [2.0, 0.0], [2.0, 2.0],
+            [0.0, 0.0], [2.0, 2.0], [0.0, 2.0],
+        ];
+        let islands = vec![
+            UvIsland { id: 0, tris: vec![0, 1], verts: vec![0, 1, 2, 3], area_3d: 1.0 },
+            UvIsland { id: 1, tris: vec![2, 3], verts: vec![4, 5, 6, 7], area_3d: 1.0 },
+        ];
+        assert!(crate::uv::uv_pack_corner_islands(&geom, &islands, &mut corner_uvs, 0.02, [0.0, 0.0], [1.0, 1.0], true));
+        let tri_area = |t: usize| -> f32 {
+            let (a, b, c) = (corner_uvs[t * 3], corner_uvs[t * 3 + 1], corner_uvs[t * 3 + 2]);
+            0.5 * ((b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1])).abs()
+        };
+        let a0 = tri_area(0) + tri_area(1);
+        let a1 = tri_area(2) + tri_area(3);
+        let ratio = a0.max(a1) / a0.min(a1).max(1e-6);
+        assert!(ratio < 1.05, "Equalized islands with equal 3D area must have equal UV area! a0={a0:.4}, a1={a1:.4}");
+    }
+
+    #[test]
+    fn uv_relax_untangles_folded_inverted_island_and_reduces_distortion() {
+        // 3x3 flat 3D grid with interior center vertex pulled across its neighbor edge to create inverted UV triangles!
+        let mut geom = GeometryStore::default();
+        for j in 0..4usize {
+            for i in 0..4usize {
+                geom.px.push(i as f32);
+                geom.py.push(j as f32);
+                geom.pz.push(0.0);
+            }
+        }
+        for j in 0..3usize {
+            for i in 0..3usize {
+                let v00 = (j * 4 + i) as u32;
+                let v10 = (j * 4 + i + 1) as u32;
+                let v11 = ((j + 1) * 4 + i + 1) as u32;
+                let v01 = ((j + 1) * 4 + i) as u32;
+                geom.tri_indices.extend_from_slice(&[v00, v10, v11, v00, v11, v01]);
+            }
+        }
+        let mut vuv: Vec<[f32; 2]> = (0..geom.vertex_count())
+            .map(|v| [geom.px[v] / 3.0, geom.py[v] / 3.0])
+            .collect();
+        // Deliberately fold vertex (1,1) past (2,2) to invert incident triangles!
+        vuv[5] = [0.85, 0.85];
+        let mut corner_uvs = Vec::with_capacity(geom.tri_indices.len());
+        for &vi in &geom.tri_indices {
+            corner_uvs.push(vuv[vi as usize]);
+        }
+        let mut attrs = crate::attr::AttributeStore::default();
+        let mut dirty = crate::dirty::DirtyTracker::default();
+        crate::uv_ext::store_corner_uvs(&geom, &mut attrs, &mut dirty, corner_uvs);
+        let before_flips = count_flipped_uv_tris(
+            &geom,
+            attrs.get_vec2(crate::attr::AttrDomain::Corner, crate::attr::semantic::UV0).unwrap(),
+        );
+        assert!(before_flips > 0, "Test setup must start with folded/inverted UV triangles");
+        let gen_before = dirty.attribute_generation;
+
+        let moved = crate::uv::uv_relax_minimize_stretch(&mut geom, &mut attrs, &mut dirty, 12);
+        assert!(moved > 0, "Relax must move folded UV corners");
+        assert!(dirty.attribute_generation > gen_before, "Relax must bump attribute_generation");
+        let after_uvs = attrs.get_vec2(crate::attr::AttrDomain::Corner, crate::attr::semantic::UV0).unwrap();
+        let after_flips = count_flipped_uv_tris(&geom, after_uvs);
+        assert_eq!(after_flips, 0, "Relax UVs must untangle folded/inverted UV triangles to 0 flips!");
+    }
+
+    #[test]
+    fn partially_seamed_closed_cylinder_pelt_and_lscm_auto_bridge_zero_flips() {
+        let mut mesh = crate::primitives::make_cylinder(1.0, 2.0, 24, true);
+        mesh.ensure_topology();
+        let topo = mesh.topo.as_ref().unwrap().clone();
+        // Mark ONLY the top and bottom cap ring edges as seams (deliberately omit the vertical axial seam!).
+        mesh.attrs.edge_seam.resize(topo.total_edge_slots(), false);
+        for e in topo.edge_alive.iter_ones() {
+            let eu = e as usize;
+            let ya = mesh.geom.py[topo.edge_v0[eu] as usize];
+            let yb = mesh.geom.py[topo.edge_v1[eu] as usize];
+            if (ya - yb).abs() < 1e-4 && ya.abs() > 0.9 {
+                let ra = mesh.geom.px[topo.edge_v0[eu] as usize].hypot(mesh.geom.pz[topo.edge_v0[eu] as usize]);
+                let rb = mesh.geom.px[topo.edge_v1[eu] as usize].hypot(mesh.geom.pz[topo.edge_v1[eu] as usize]);
+                if ra > 0.9 && rb > 0.9 {
+                    mesh.attrs.edge_seam.set(eu, true);
+                }
+            }
+        }
+        let mut mesh_lscm = mesh.clone();
+
+        let pelt_islands = crate::uv_ext::uv_unwrap_pelt(&mesh.geom, Some(&topo), &mut mesh.attrs, &mut mesh.dirty, 14, 0.02, 0.0);
+        assert_eq!(pelt_islands, 3, "Closed cylinder with cap seams must keep 3 islands");
+        let pelt_uvs = mesh.attrs.get_vec2(crate::attr::AttrDomain::Corner, crate::attr::semantic::UV0).unwrap();
+        assert_eq!(count_flipped_uv_tris(&mesh.geom, pelt_uvs), 0, "Pelt must auto-bridge the cylinder annulus with 0 flips");
+
+        let lscm_islands = crate::uv::uv_unwrap_lscm(&mesh_lscm.geom, Some(&topo), &mut mesh_lscm.attrs, &mut mesh_lscm.dirty, 0.02, 10);
+        assert_eq!(lscm_islands, 3, "LSCM on closed cylinder with cap seams must keep 3 islands");
+        let lscm_uvs = mesh_lscm.attrs.get_vec2(crate::attr::AttrDomain::Corner, crate::attr::semantic::UV0).unwrap();
+        assert_eq!(count_flipped_uv_tris(&mesh_lscm.geom, lscm_uvs), 0, "LSCM must auto-bridge the cylinder annulus with 0 flips");
+    }
+
+    #[test]
+    fn uv_pack_pro_200_islands_zero_overlaps_in_bounds_and_high_util() {
+        let n_isl = 200usize;
+        let mut corner_uvs = Vec::with_capacity(n_isl * 12);
+        let mut owned = Vec::with_capacity(n_isl);
+        let mut total_raw_area = 0.0f32;
+        for idx in 0..n_isl {
+            let t0 = (corner_uvs.len() / 3) as u32;
+            let s = 0.05 + 0.02 * ((idx % 5) as f32);
+            if idx % 3 == 0 {
+                let t = s * 0.35;
+                corner_uvs.extend_from_slice(&[
+                    [0.0, 0.0], [t, 0.0], [t, s], [0.0, 0.0], [t, s], [0.0, s],
+                    [t, 0.0], [s, 0.0], [s, t], [t, 0.0], [s, t], [t, t],
+                ]);
+                let a = s * t + (s - t) * t;
+                total_raw_area += a;
+                owned.push(UvIsland { id: idx as u32, tris: vec![t0, t0 + 1, t0 + 2, t0 + 3], verts: vec![], area_3d: a });
+            } else if idx % 3 == 1 {
+                corner_uvs.extend_from_slice(&[[0.0, 0.0], [s, 0.0], [0.0, s]]);
+                let a = 0.5 * s * s;
+                total_raw_area += a;
+                owned.push(UvIsland { id: idx as u32, tris: vec![t0], verts: vec![], area_3d: a });
+            } else {
+                let h = s * 0.6;
+                corner_uvs.extend_from_slice(&[[0.0, 0.0], [s, 0.0], [s, h], [0.0, 0.0], [s, h], [0.0, h]]);
+                let a = s * h;
+                total_raw_area += a;
+                owned.push(UvIsland { id: idx as u32, tris: vec![t0, t0 + 1], verts: vec![], area_3d: a });
+            }
+        }
+        let refs: Vec<&UvIsland> = owned.iter().collect();
+        let tds = vec![1.0f32; n_isl];
+        let margin = 0.002f32;
+        let pad = margin * 0.5;
+        let (placed, scale) = pack_islands_exact_raster(&refs, &tds, &corner_uvs, margin, 1.0 - margin, 1.0 - margin);
+        assert_eq!(placed.len(), n_isl);
+        assert!(scale > 0.0 && scale.is_finite());
+        let util = total_raw_area * scale * scale * 100.0;
+        assert!(util >= 65.0, "200-island pack must achieve high utilization, got {util:.1}%");
+        // Verify all transformed corners are strictly within [0, 1] and 0 cross-island overlaps!
+        let mut geom = GeometryStore::default();
+        let n_tris = corner_uvs.len() / 3;
+        geom.tri_indices = (0..(n_tris * 3) as u32).collect();
+        let mut packed_uvs = vec![[0.0f32; 2]; corner_uvs.len()];
+        for (ii, isl) in refs.iter().enumerate() {
+            for &ti in &isl.tris {
+                let tb = ti as usize * 3;
+                for k in 0..3 {
+                    let p = placed[ii].transform_uv(corner_uvs[tb + k], scale, pad, pad);
+                    assert!(
+                        p[0] >= -1e-4 && p[0] <= 1.0001 && p[1] >= -1e-4 && p[1] <= 1.0001,
+                        "Island {ii} UV out of bounds: {p:?}"
+                    );
+                    packed_uvs[tb + k] = p;
+                }
+            }
+        }
+        let mut attrs = crate::attr::AttributeStore::default();
+        attrs.columns.insert(
+            (crate::attr::AttrDomain::Corner, crate::attr::semantic::UV0.to_string()),
+            crate::attr::AttrColumn::Vec2(packed_uvs),
+        );
+        let ov = crate::uv_ext::uv_select_overlapping(&geom, &attrs);
+        assert_eq!(ov.len(), 0, "200-island pack must have 0 triangle overlaps, found {}", ov.len());
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_stream_c_large_mesh_scaling_baseline() {
+        use crate::primitives::{make_icosphere, make_sculpt_grid};
+        use crate::sculpt::{BrushKind, BrushParams, FalloffCurve};
+        use crate::scene::MeshMode;
+
+        eprintln!("=== STREAM C SCALING BENCHMARK ===");
+
+        // 1. Sculpt + Hover Raycast + Multi-Dab Dyntopo on 204k-tri grid (320x320 quads)
+        {
+            let mut mesh = make_sculpt_grid(10.0, 10.0, 320, 320);
+            mesh.set_mode(MeshMode::Sculpt);
+            mesh.ensure_pbvh(true);
+            mesh.geom.ensure_vert_tris();
+            mesh.sync_moonshine_render_buffer();
+            let tc = mesh.geom.tri_count();
+            let vc = mesh.geom.vertex_count();
+
+            // 1a. 20 Draw dabs + hover raycast + GPU sync
+            let t0 = Instant::now();
+            mesh.begin_sculpt_stroke(BrushKind::Draw, [0.0, 0.0, 0.0]);
+            for i in 0..20 {
+                let x = -0.5 + i as f32 * 0.05;
+                let _ = mesh.raycast([x, 5.0, 0.0], [0.0, -1.0, 0.0], 20.0);
+                let _ = mesh.sculpt_dab(
+                    [x, 0.0, 0.0],
+                    [0.0, 1.0, 0.0],
+                    BrushParams { kind: BrushKind::Draw, radius: 0.25, strength: 0.4, falloff: FalloffCurve::Smooth, ..Default::default() },
+                );
+                mesh.sync_moonshine_render_buffer();
+            }
+            mesh.end_sculpt_stroke();
+            let draw20_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+            // 1b. 10 Smooth dabs + hover raycast + GPU sync
+            let t0 = Instant::now();
+            mesh.begin_sculpt_stroke(BrushKind::Smooth, [0.0, 0.0, 0.0]);
+            for i in 0..10 {
+                let x = -0.5 + i as f32 * 0.1;
+                let _ = mesh.raycast([x, 5.0, 0.0], [0.0, -1.0, 0.0], 20.0);
+                let _ = mesh.sculpt_dab(
+                    [x, 0.0, 0.0],
+                    [0.0, 1.0, 0.0],
+                    BrushParams { kind: BrushKind::Smooth, radius: 0.25, strength: 0.4, falloff: FalloffCurve::Smooth, ..Default::default() },
+                );
+                mesh.sync_moonshine_render_buffer();
+            }
+            mesh.end_sculpt_stroke();
+            let smooth10_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+            // 1c. 5-dab ACTIVE Dyntopo stroke: raycast -> dyntopo_refine -> sculpt_dab -> GPU sync!
+            let t0 = Instant::now();
+            mesh.begin_sculpt_stroke(BrushKind::Draw, [0.0, 0.0, 0.0]);
+            let mut total_ops = 0u32;
+            for i in 0..5 {
+                let x = -0.4 + i as f32 * 0.2;
+                let _ = mesh.raycast([x, 5.0, 0.0], [0.0, -1.0, 0.0], 20.0);
+                total_ops += mesh.dyntopo_refine_in_sphere([x, 0.0, 0.0], 0.12, 0.014);
+                let _ = mesh.sculpt_dab(
+                    [x, 0.0, 0.0],
+                    [0.0, 1.0, 0.0],
+                    BrushParams { kind: BrushKind::Draw, radius: 0.12, strength: 0.3, falloff: FalloffCurve::Smooth, ..Default::default() },
+                );
+                mesh.sync_moonshine_render_buffer();
+            }
+            mesh.end_sculpt_stroke();
+            let dyntopo5_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            eprintln!(
+                "[SCULPT 205k tris] vc={vc} tc={tc}: 20x(ray+draw+sync)={draw20_ms:.2}ms ({:.3}ms/dab), 10x(ray+smooth+sync)={smooth10_ms:.2}ms ({:.3}ms/dab), 5x(ray+dyntopo+draw+sync)={dyntopo5_ms:.2}ms ({:.2}ms/dab, ops={total_ops}, pbvh_valid={})",
+                draw20_ms / 20.0, smooth10_ms / 10.0, dyntopo5_ms / 5.0, mesh.pbvh.valid
+            );
+
+            // 1d. Steady-state per-frame (with clear_gpu_dirty_ranges): 10k vs 205k tris!
+            for (label, dim) in [("10k", 72u32), ("205k", 320u32)] {
+                let mut m = make_sculpt_grid(10.0, 10.0, dim, dim);
+                m.set_mode(MeshMode::Sculpt);
+                m.ensure_pbvh(true);
+                m.geom.ensure_vert_tris();
+                m.sync_moonshine_render_buffer();
+                m.dirty.clear_gpu_dirty_ranges();
+                let t0 = Instant::now();
+                m.begin_sculpt_stroke(BrushKind::Draw, [0.0, 0.0, 0.0]);
+                for i in 0..20 {
+                    let x = -0.5 + i as f32 * 0.05;
+                    let _ = m.raycast([x, 5.0, 0.0], [0.0, -1.0, 0.0], 20.0);
+                    let _ = m.sculpt_dab(
+                        [x, 0.0, 0.0],
+                        [0.0, 1.0, 0.0],
+                        BrushParams { kind: BrushKind::Draw, radius: 0.25, strength: 0.4, falloff: FalloffCurve::Smooth, ..Default::default() },
+                    );
+                    m.sync_moonshine_render_buffer();
+                    m.dirty.clear_gpu_dirty_ranges();
+                }
+                m.end_sculpt_stroke();
+                let draw_ss_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                eprintln!("[STEADY-STATE {label}] tc={} 20x(ray+draw+sync+clear)={draw_ss_ms:.2}ms ({:.3}ms/dab)", m.geom.tri_count(), draw_ss_ms / 20.0);
+            }
+        }
+
+        // 2. UV Algorithms on 81,920-tri icosphere (subdiv 6: 40,962 verts, 81,920 tris)
+        {
+            let mut sphere = make_icosphere(1.0, 6);
+            let vc = sphere.geom.vertex_count();
+            let tc = sphere.geom.tri_count();
+            sphere.ensure_topology();
+            let topo = sphere.topo.as_ref().unwrap().clone();
+
+            let t0 = Instant::now();
+            let seams = crate::uv_ext::uv_auto_seams(&sphere.geom, &topo, &mut sphere.attrs, 45.0);
+            let autoseam_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+            let mut m_lscm = sphere.clone();
+            let t0 = Instant::now();
+            let lscm_isl = crate::uv::uv_unwrap_lscm(&m_lscm.geom, Some(&topo), &mut m_lscm.attrs, &mut m_lscm.dirty, 0.01, 10);
+            let lscm_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+            let mut m_slim = sphere.clone();
+            let t0 = Instant::now();
+            let slim_isl = crate::uv_ext::uv_unwrap_slim(&m_slim.geom, Some(&topo), &mut m_slim.attrs, &mut m_slim.dirty, 10, 0.01);
+            let slim_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+            let mut m_pelt = make_icosphere(1.0, 6);
+            m_pelt.ensure_topology();
+            let pelt_topo = m_pelt.topo.as_ref().unwrap().clone();
+            let t0 = Instant::now();
+            let pelt_isl = crate::uv_ext::uv_unwrap_pelt(&m_pelt.geom, Some(&pelt_topo), &mut m_pelt.attrs, &mut m_pelt.dirty, 10, 0.01, 0.0);
+            let pelt_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+            let mut m_smart = make_icosphere(1.0, 6);
+            let t0 = Instant::now();
+            let smart_isl = crate::uv::uv_smart_project(&m_smart.geom, &mut m_smart.attrs, &mut m_smart.dirty, 55.0f32.to_radians(), 0.01);
+            let smart_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+            let t0 = Instant::now();
+            let relax_moved = crate::uv_ext::uv_relax_corner_islands(&m_smart.geom, &mut m_smart.attrs, &mut m_smart.dirty, 6);
+            let relax_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+            let t0 = Instant::now();
+            let ov = crate::uv_ext::uv_select_overlapping(&m_smart.geom, &m_smart.attrs);
+            let overlap_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+            eprintln!(
+                "[UV 82k tris] vc={vc} tc={tc}: autoseam={autoseam_ms:.1}ms(seams={seams}) lscm={lscm_ms:.1}ms(isl={lscm_isl}) slim={slim_ms:.1}ms(isl={slim_isl}) pelt={pelt_ms:.1}ms(isl={pelt_isl}) smart={smart_ms:.1}ms(isl={smart_isl}) relax={relax_ms:.1}ms(moved={relax_moved}) overlap={overlap_ms:.1}ms(ov={})",
+                ov.len()
+            );
+        }
+
+        // 3. UV Pack Pro with 200 and 1,000 islands!
+        for n_isl in [200usize, 1000usize] {
+            let mut corner_uvs = Vec::with_capacity(n_isl * 12);
+            let mut owned = Vec::with_capacity(n_isl);
+            let mut total_raw_area = 0.0f32;
+            for idx in 0..n_isl {
+                let t0 = (corner_uvs.len() / 3) as u32;
+                let s = 0.05 + 0.02 * ((idx % 5) as f32);
+                if idx % 3 == 0 {
+                    // Concave L-shape
+                    let t = s * 0.35;
+                    corner_uvs.extend_from_slice(&[
+                        [0.0, 0.0], [t, 0.0], [t, s], [0.0, 0.0], [t, s], [0.0, s],
+                        [t, 0.0], [s, 0.0], [s, t], [t, 0.0], [s, t], [t, t],
+                    ]);
+                    let a = s * t + (s - t) * t;
+                    total_raw_area += a;
+                    owned.push(UvIsland { id: idx as u32, tris: vec![t0, t0 + 1, t0 + 2, t0 + 3], verts: vec![], area_3d: a });
+                } else if idx % 3 == 1 {
+                    // Triangle wedge
+                    corner_uvs.extend_from_slice(&[[0.0, 0.0], [s, 0.0], [0.0, s]]);
+                    let a = 0.5 * s * s;
+                    total_raw_area += a;
+                    owned.push(UvIsland { id: idx as u32, tris: vec![t0], verts: vec![], area_3d: a });
+                } else {
+                    // Quad
+                    let h = s * 0.6;
+                    corner_uvs.extend_from_slice(&[[0.0, 0.0], [s, 0.0], [s, h], [0.0, 0.0], [s, h], [0.0, h]]);
+                    let a = s * h;
+                    total_raw_area += a;
+                    owned.push(UvIsland { id: idx as u32, tris: vec![t0, t0 + 1], verts: vec![], area_3d: a });
+                }
+            }
+            let refs: Vec<&UvIsland> = owned.iter().collect();
+            let tds = vec![1.0f32; n_isl];
+            let t0 = Instant::now();
+            let (_, scale) = pack_islands_exact_raster(&refs, &tds, &corner_uvs, 0.002, 0.996, 0.996);
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let util = total_raw_area * scale * scale * 100.0;
+            eprintln!("[UV PACK PRO {n_isl} islands] time={ms:.1}ms util={util:.1}% scale={scale:.3}");
+        }
+
+        // 4. Real anglerfish.fbx asset if present!
+        if let Ok(bytes) = std::fs::read("F:/zWitchy/3D_1/anglerfish/anglerfish.fbx") {
+            let t0 = Instant::now();
+            if let Ok(scene) = crate::io_scene::import_fbx_auto(&bytes) {
+                let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                let mut m = scene.mesh;
+                let vc = m.geom.vertex_count();
+                let tc = m.geom.tri_count();
+                eprintln!("[ANGLERFISH.FBX] loaded '{}' vc={vc} tc={tc} in {load_ms:.1}ms", m.name);
+
+                let mut m_smart = m.clone();
+                let t1 = Instant::now();
+                let smart_isl = crate::uv::uv_smart_project(&m_smart.geom, &mut m_smart.attrs, &mut m_smart.dirty, 55.0f32.to_radians(), 0.01);
+                let smart_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+                let t2 = Instant::now();
+                m.ensure_topology();
+                let topo_ms = t2.elapsed().as_secs_f64() * 1000.0;
+                let topo = m.topo.as_ref().unwrap().clone();
+                let t3 = Instant::now();
+                let seams = crate::uv_ext::uv_auto_seams(&m.geom, &topo, &mut m.attrs, 45.0);
+                let autoseam_ms = t3.elapsed().as_secs_f64() * 1000.0;
+
+                let mut m_slim = m.clone();
+                let t4 = Instant::now();
+                let slim_isl = crate::uv_ext::uv_unwrap_slim(&m_slim.geom, Some(&topo), &mut m_slim.attrs, &mut m_slim.dirty, 8, 0.01);
+                let slim_ms = t4.elapsed().as_secs_f64() * 1000.0;
+
+                eprintln!(
+                    "[ANGLERFISH UV] smart={smart_ms:.1}ms(isl={smart_isl}) topo={topo_ms:.1}ms autoseam={autoseam_ms:.1}ms(seams={seams}) slim={slim_ms:.1}ms(isl={slim_isl})"
+                );
+            }
+        }
     }
 }

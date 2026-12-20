@@ -272,6 +272,7 @@ pub struct GpuViewport {
     sym_planes_vbo: DynamicVertexBuffer,
     depth_tris_vbo: DynamicVertexBuffer,
     overlay_gens: GpuOverlayGenerations,
+    mip_upload_scratch: Vec<u32>,
     stats: GpuViewportStats,
     next_frame_seq: u64,
     #[cfg(test)]
@@ -402,6 +403,7 @@ impl GpuViewport {
             sym_planes_vbo: DynamicVertexBuffer::new(),
             depth_tris_vbo: DynamicVertexBuffer::new(),
             overlay_gens: GpuOverlayGenerations::default(),
+            mip_upload_scratch: Vec::new(),
             stats: GpuViewportStats::default(),
             next_frame_seq: 1,
             #[cfg(test)]
@@ -626,7 +628,7 @@ impl GpuViewport {
         }
         let (mut pw, mut ph) = (full_width, full_height);
         let (mut rx0, mut ry0, mut rx1, mut ry1) = (x, y, x + rw, y + rh);
-        let mut upload_scratch: Vec<u32> = Vec::new();
+        let mut upload_scratch = std::mem::take(&mut self.mip_upload_scratch);
         for level in 1..mip_levels {
             let lw = (pw / 2).max(1);
             let lh = (ph / 2).max(1);
@@ -673,6 +675,7 @@ impl GpuViewport {
             rx1 = lx1;
             ry1 = ly1;
         }
+        self.mip_upload_scratch = upload_scratch;
         entry.revision = revision;
         true
     }
@@ -2947,6 +2950,111 @@ mod tests {
             out_op[top_idx + 2],
             out_op[bot_idx + 2]
         );
+    }
+
+    #[test]
+    fn height_bump_is_zoom_invariant_and_negative_height_sinks() {
+        let Ok(mut gpu) = GpuViewport::new() else {
+            return;
+        };
+        let tex = 512u32;
+        let count = (tex * tex) as usize;
+        let mut scene = Scene::new();
+        let mut flat = dittomesh_core::primitives::make_uv_sphere(1.0, 128, 96);
+        flat.ensure_ray_bvh();
+
+        // Positive height raises; negative height sinks — even with NO fill layer (neutral 0.5 baseline).
+        let mut stack_pos = dittomesh_core::MaterialLayerStack::new(tex, tex);
+        let pl_pos = stack_pos.add_paint_layer("PosHeight");
+        let brush_pos = dittomesh_core::MultiChannelBrush {
+            channels: dittomesh_core::PbrChannelMask::HEIGHT,
+            height: 1.0,
+            radius: 0.25,
+            strength: 1.0,
+            falloff: dittomesh_core::FalloffCurve::Smooth,
+            ..Default::default()
+        };
+        assert!(stack_pos.paint_3d_material_ribbon(&flat, pl_pos, &[[0.0, 0.0, 1.0]], brush_pos, None, 1.0, [0.0; 3], 1, 1, false) > 0);
+        stack_pos.evaluate_full();
+
+        let mut stack_neg = dittomesh_core::MaterialLayerStack::new(tex, tex);
+        let pl_neg = stack_neg.add_paint_layer("NegHeight");
+        let brush_neg = dittomesh_core::MultiChannelBrush {
+            height: 0.0,
+            ..brush_pos
+        };
+        assert!(stack_neg.paint_3d_material_ribbon(&flat, pl_neg, &[[0.0, 0.0, 1.0]], brush_neg, None, 1.0, [0.0; 3], 1, 1, false) > 0);
+        stack_neg.evaluate_full();
+
+        let mut displaced_pos = flat.clone();
+        assert!(stack_pos.displace_mesh_from_height(&mut displaced_pos, 0.20, 0.5) > 0);
+        let flat_id = scene.add_mesh(flat);
+        let disp_id = scene.add_mesh(displaced_pos);
+
+        let mut base = vec![0u32; count];
+        let mut aorm = vec![0u32; count];
+        let mut nrm_pos = vec![0u32; count];
+        let mut nrm_neg = vec![0u32; count];
+        stack_pos.pack_dirty_pbr_argb_flipped(&mut base, &mut aorm, Some(&mut nrm_pos), None, true);
+        let mut base_n = vec![0u32; count];
+        let mut aorm_n = vec![0u32; count];
+        stack_neg.pack_dirty_pbr_argb_flipped(&mut base_n, &mut aorm_n, Some(&mut nrm_neg), None, true);
+
+        assert!(gpu.upload_texture_bgra(401, tex, tex, &base, 1));
+        assert!(gpu.upload_texture_bgra(402, tex, tex, &aorm, 1));
+        assert!(gpu.upload_texture_bgra(403, tex, tex, &nrm_pos, 1));
+        assert!(gpu.upload_texture_bgra(404, tex, tex, &nrm_neg, 1));
+
+        let (w, h) = (160u32, 160u32);
+        let ov = GpuOverlayDesc::default();
+        let luma = |img: &[u8], i: usize| img[i * 4] as f32 + img[i * 4 + 1] as f32 + img[i * 4 + 2] as f32;
+
+        // 1) Close-up zoom (eye at z=1.18, very small dpdx/duv!) MUST NOT vanish!
+        let desc_close = test_frame_desc(w, h, [0.0, 0.0, 1.18]);
+        let desc_mid = test_frame_desc(w, h, [0.0, 0.0, 2.8]);
+        let mut render = |mesh_id: u64, normal_key: u64, desc: &GpuFrameDesc| {
+            let s = GpuMaterialSlot {
+                base_tex_key: 401,
+                aorm_tex_key: 402,
+                emissive_tex_key: 0,
+                normal_tex_key: normal_key,
+                openpbr_tex_key: 0,
+                udim_cols: 1,
+                udim_rows: 1,
+            };
+            let draws = [GpuMeshDraw { mesh_id, selected: 0, opacity: 1.0, slots_ptr: &s, slot_count: 1, _pad: 0 }];
+            let mut out = vec![0u8; (w * h * 4) as usize];
+            gpu.render_frame(&mut scene, desc, &draws, &ov, &mut out).unwrap();
+            out
+        };
+
+        let close_flat = render(flat_id, 0, &desc_close);
+        let close_pos = render(flat_id, 403, &desc_close);
+        let close_max_delta = (0..(w * h) as usize)
+            .map(|i| (luma(&close_pos, i) - luma(&close_flat, i)).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            close_max_delta > 45.0,
+            "Close-up zoom height bump must stay crisp and never vanish (close_max_delta={close_max_delta})"
+        );
+
+        // 2) Positive raises (dot > 0 vs raised displacement) and Negative sinks (dot < 0 vs raised displacement).
+        let mid_flat = render(flat_id, 0, &desc_mid);
+        let mid_pos = render(flat_id, 403, &desc_mid);
+        let mid_neg = render(flat_id, 404, &desc_mid);
+        let mid_real = render(disp_id, 0, &desc_mid);
+        let (cx, cy, r) = (w as i32 / 2, h as i32 / 2, (w as i32) / 5);
+        let (mut dot_pos, mut dot_neg) = (0.0f64, 0.0f64);
+        for y in (cy - r)..(cy + r) {
+            for x in (cx - r)..(cx + r) {
+                let i = (y as u32 * w + x as u32) as usize;
+                let d_real = (luma(&mid_real, i) - luma(&mid_flat, i)) as f64;
+                dot_pos += (luma(&mid_pos, i) - luma(&mid_flat, i)) as f64 * d_real;
+                dot_neg += (luma(&mid_neg, i) - luma(&mid_flat, i)) as f64 * d_real;
+            }
+        }
+        assert!(dot_pos > 0.0, "Positive height must shade raised (dot_pos={dot_pos})");
+        assert!(dot_neg < 0.0, "Negative height must shade sunken (dot_neg={dot_neg})");
     }
 
     fn look_at_persp(eye: [f32; 3], target: [f32; 3], up: [f32; 3], aspect: f32) -> [f32; 16] {

@@ -16,7 +16,7 @@ impl DirtyRange {
 
     #[inline]
     pub const fn end(&self) -> u32 {
-        self.start + self.count
+        self.start.saturating_add(self.count)
     }
 }
 
@@ -78,7 +78,15 @@ impl DirtyTracker {
         }
         self.flags = self.flags.union(flags);
         self.vertex_ranges.push(DirtyRange::new(start, count));
-        self.gpu_ranges.push(DirtyRange::new(start, count));
+        if self.vertex_ranges.len() > 256 {
+            Self::coalesce_ranges(&mut self.vertex_ranges);
+        }
+        if !self.gpu_full_upload {
+            self.gpu_ranges.push(DirtyRange::new(start, count));
+            if self.gpu_ranges.len() > 256 {
+                Self::coalesce_ranges(&mut self.gpu_ranges);
+            }
+        }
         self.geometry_generation = self.geometry_generation.wrapping_add(1);
     }
 
@@ -119,10 +127,14 @@ impl DirtyTracker {
         self.flags = self.flags.union(eff);
         self.attribute_generation = self.attribute_generation.wrapping_add(1);
         if let Some(r) = range {
-            if r.count > 0 {
+            if r.count > 0 && !self.gpu_full_upload {
                 self.gpu_ranges.push(r);
+                if self.gpu_ranges.len() > 256 {
+                    Self::coalesce_ranges(&mut self.gpu_ranges);
+                }
             }
         } else {
+            self.gpu_ranges.clear();
             self.gpu_full_upload = true;
         }
     }

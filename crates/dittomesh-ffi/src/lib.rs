@@ -30,11 +30,89 @@ std::thread_local! {
 }
 
 fn set_last_error(msg: impl Into<String>) {
-    LAST_ERROR.with(|e| *e.borrow_mut() = msg.into());
+    let text = msg.into();
+    let _ = LAST_ERROR.try_with(|e| {
+        if let Ok(mut slot) = e.try_borrow_mut() {
+            *slot = text;
+        }
+    });
 }
 
 fn clear_last_error() {
-    LAST_ERROR.with(|e| e.borrow_mut().clear());
+    let _ = LAST_ERROR.try_with(|e| {
+        if let Ok(mut slot) = e.try_borrow_mut() {
+            slot.clear();
+        }
+    });
+}
+
+trait FfiFallback {
+    fn ffi_fallback() -> Self;
+}
+
+impl FfiFallback for () {
+    #[inline]
+    fn ffi_fallback() -> Self {}
+}
+impl FfiFallback for u32 {
+    #[inline]
+    fn ffi_fallback() -> Self { 0 }
+}
+impl FfiFallback for i32 {
+    #[inline]
+    fn ffi_fallback() -> Self { 0 }
+}
+impl FfiFallback for u64 {
+    #[inline]
+    fn ffi_fallback() -> Self { 0 }
+}
+impl FfiFallback for u16 {
+    #[inline]
+    fn ffi_fallback() -> Self { 0 }
+}
+impl FfiFallback for usize {
+    #[inline]
+    fn ffi_fallback() -> Self { 0 }
+}
+impl FfiFallback for f32 {
+    #[inline]
+    fn ffi_fallback() -> Self { 0.0 }
+}
+impl<T> FfiFallback for *mut T {
+    #[inline]
+    fn ffi_fallback() -> Self { std::ptr::null_mut() }
+}
+impl<T> FfiFallback for *const T {
+    #[inline]
+    fn ffi_fallback() -> Self { std::ptr::null() }
+}
+impl FfiFallback for EditResult {
+    #[inline]
+    fn ffi_fallback() -> Self { Self::default() }
+}
+impl FfiFallback for DabResult {
+    #[inline]
+    fn ffi_fallback() -> Self { Self::default() }
+}
+impl FfiFallback for DmCadFaceRef {
+    #[inline]
+    fn ffi_fallback() -> Self { Self::default() }
+}
+impl FfiFallback for DmLineClosest {
+    #[inline]
+    fn ffi_fallback() -> Self { Self::default() }
+}
+impl FfiFallback for DmRayHit {
+    #[inline]
+    fn ffi_fallback() -> Self {
+        Self { tri_index: DM_NO_HIT, face_index: DM_NO_HIT, ..Self::default() }
+    }
+}
+impl FfiFallback for DmSceneRayHit {
+    #[inline]
+    fn ffi_fallback() -> Self {
+        Self { mesh_id: DM_INVALID_MESH_ID, hit: DmRayHit::ffi_fallback() }
+    }
 }
 
 pub(crate) fn catch_ffi_panic<T>(label: &str, fallback: T, f: impl FnOnce() -> T) -> T {
@@ -69,6 +147,35 @@ mod panic_guard_tests {
         let copied = unsafe { dm_last_error_copy(buf.as_mut_ptr(), buf.len() as u32) };
         let msg = std::str::from_utf8(&buf[..copied as usize]).unwrap();
         assert!(msg.contains("test_op: kernel panic: synthetic panic for ffi guard"), "got: {msg}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_crash_report_formats_common_windows_exception_codes_without_alloc() {
+        let mut buf = [0u8; 512];
+        let n_av = win_native_crash::format_report(
+            0xC000_0005,
+            0,
+            0x0000_7FF6_1234_5678,
+            2,
+            &[1, 0x0000_0000_0000_0010],
+            &mut buf,
+        );
+        let s_av = std::str::from_utf8(&buf[..n_av]).unwrap();
+        assert!(s_av.contains("0xC0000005 (STATUS_ACCESS_VIOLATION)"), "got: {s_av}");
+        assert!(s_av.contains("access_type: write"), "got: {s_av}");
+        assert!(s_av.contains("fault_address: 0x"), "got: {s_av}");
+
+        let n_so = win_native_crash::format_report(0xC000_00FD, 0, 0x1234, 0, &[], &mut buf);
+        let s_so = std::str::from_utf8(&buf[..n_so]).unwrap();
+        assert!(s_so.contains("0xC00000FD (STATUS_STACK_OVERFLOW)"), "got: {s_so}");
+
+        let n_ff = win_native_crash::format_report(0xC000_0409, 1, 0xABCD, 0, &[], &mut buf);
+        let s_ff = std::str::from_utf8(&buf[..n_ff]).unwrap();
+        assert!(s_ff.contains("0xC0000409 (STATUS_STACK_BUFFER_OVERRUN)"), "got: {s_ff}");
+
+        // Installing hook + SEH filter via dm_abi_version must succeed cleanly.
+        assert_eq!(dm_abi_version(), DM_ABI_VERSION);
     }
 }
 
@@ -245,9 +352,253 @@ fn mode_from_u32(v: u32) -> MeshMode {
     }
 }
 
+#[cfg(windows)]
+mod win_native_crash {
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const CREATE_ALWAYS: u32 = 2;
+    const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080;
+    const INVALID_HANDLE_VALUE: isize = -1;
+
+    #[repr(C)]
+    pub struct ExceptionRecord {
+        pub exception_code: u32,
+        pub exception_flags: u32,
+        pub exception_record: *const ExceptionRecord,
+        pub exception_address: *const c_void,
+        pub number_parameters: u32,
+        pub exception_information: [usize; 15],
+    }
+
+    #[repr(C)]
+    pub struct ExceptionPointers {
+        pub exception_record: *const ExceptionRecord,
+        pub context_record: *const c_void,
+    }
+
+    type UnhandledExceptionFilterFn =
+        unsafe extern "system" fn(exception_info: *const ExceptionPointers) -> i32;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetUnhandledExceptionFilter(
+            filter: Option<UnhandledExceptionFilterFn>,
+        ) -> Option<UnhandledExceptionFilterFn>;
+        fn CreateFileW(
+            file_name: *const u16,
+            desired_access: u32,
+            share_mode: u32,
+            security_attributes: *const c_void,
+            creation_disposition: u32,
+            flags_and_attributes: u32,
+            template_file: *const c_void,
+        ) -> *mut c_void;
+        fn WriteFile(
+            file: *mut c_void,
+            buffer: *const u8,
+            number_of_bytes_to_write: u32,
+            number_of_bytes_written: *mut u32,
+            overlapped: *mut c_void,
+        ) -> i32;
+        fn CloseHandle(object: *mut c_void) -> i32;
+    }
+
+    static mut CRASH_PATH_W: [u16; 1024] = [0; 1024];
+    static CRASH_PATH_READY: AtomicBool = AtomicBool::new(false);
+    static IN_CRASH_HANDLER: AtomicBool = AtomicBool::new(false);
+    static PREV_FILTER: AtomicUsize = AtomicUsize::new(0);
+
+    struct StackBuf {
+        data: [u8; 512],
+        len: usize,
+    }
+
+    impl StackBuf {
+        const fn new() -> Self {
+            Self { data: [0; 512], len: 0 }
+        }
+
+        fn push_bytes(&mut self, s: &[u8]) {
+            let rem = self.data.len().saturating_sub(self.len);
+            let n = s.len().min(rem);
+            self.data[self.len..self.len + n].copy_from_slice(&s[..n]);
+            self.len += n;
+        }
+
+        fn push_hex_u32(&mut self, v: u32) {
+            const HEX: &[u8; 16] = b"0123456789ABCDEF";
+            let mut tmp = [b'0'; 10];
+            tmp[0] = b'0';
+            tmp[1] = b'x';
+            for i in 0..8 {
+                let shift = (7 - i) * 4;
+                tmp[2 + i] = HEX[((v >> shift) & 0xF) as usize];
+            }
+            self.push_bytes(&tmp);
+        }
+
+        fn push_hex_usize(&mut self, v: usize) {
+            const HEX: &[u8; 16] = b"0123456789ABCDEF";
+            let mut tmp = [b'0'; 18];
+            tmp[0] = b'0';
+            tmp[1] = b'x';
+            let digits = std::mem::size_of::<usize>() * 2;
+            for i in 0..digits {
+                let shift = (digits - 1 - i) * 4;
+                tmp[2 + i] = HEX[((v >> shift) & 0xF) as usize];
+            }
+            self.push_bytes(&tmp[..2 + digits]);
+        }
+    }
+
+    fn exception_name(code: u32) -> &'static [u8] {
+        match code {
+            0xC000_0005 => b"STATUS_ACCESS_VIOLATION",
+            0xC000_00FD => b"STATUS_STACK_OVERFLOW",
+            0xC000_0409 => b"STATUS_STACK_BUFFER_OVERRUN",
+            0xC000_001D => b"STATUS_ILLEGAL_INSTRUCTION",
+            0xC000_0094 => b"STATUS_INTEGER_DIVIDE_BY_ZERO",
+            0xC000_0374 => b"STATUS_HEAP_CORRUPTION",
+            0xC000_0006 => b"STATUS_IN_PAGE_ERROR",
+            0x8000_0003 => b"STATUS_BREAKPOINT",
+            0xE06D_7363 => b"MSVC_CPP_EXCEPTION",
+            _ => b"UNKNOWN_NATIVE_EXCEPTION",
+        }
+    }
+
+    pub(super) fn format_report(
+        code: u32,
+        flags: u32,
+        fault_addr: usize,
+        num_params: u32,
+        params: &[usize],
+        out: &mut [u8; 512],
+    ) -> usize {
+        let mut buf = StackBuf::new();
+        buf.push_bytes(b"=== dittoMESH Native Crash (Windows SEH) ===\nexception_code: ");
+        buf.push_hex_u32(code);
+        buf.push_bytes(b" (");
+        buf.push_bytes(exception_name(code));
+        buf.push_bytes(b")\nfault_address: ");
+        buf.push_hex_usize(fault_addr);
+        buf.push_bytes(b"\nexception_flags: ");
+        buf.push_hex_u32(flags);
+        buf.push_bytes(b"\n");
+        if code == 0xC000_0005 && num_params >= 2 && params.len() >= 2 {
+            let op: &[u8] = match params[0] {
+                0 => b"read",
+                1 => b"write",
+                8 => b"execute/DEP",
+                _ => b"unknown",
+            };
+            buf.push_bytes(b"access_type: ");
+            buf.push_bytes(op);
+            buf.push_bytes(b"\naccess_address: ");
+            buf.push_hex_usize(params[1]);
+            buf.push_bytes(b"\n");
+        }
+        out[..buf.len].copy_from_slice(&buf.data[..buf.len]);
+        buf.len
+    }
+
+    unsafe extern "system" fn unhandled_exception_filter(info: *const ExceptionPointers) -> i32 {
+        if !IN_CRASH_HANDLER.swap(true, Ordering::SeqCst) && CRASH_PATH_READY.load(Ordering::Acquire) {
+            let mut report = [0u8; 512];
+            let len = if !info.is_null() {
+                let rec = unsafe { (*info).exception_record };
+                if !rec.is_null() {
+                    let r = unsafe { &*rec };
+                    let np = (r.number_parameters as usize).min(r.exception_information.len());
+                    format_report(
+                        r.exception_code,
+                        r.exception_flags,
+                        r.exception_address as usize,
+                        r.number_parameters,
+                        &r.exception_information[..np],
+                        &mut report,
+                    )
+                } else {
+                    format_report(0, 0, 0, 0, &[], &mut report)
+                }
+            } else {
+                format_report(0, 0, 0, 0, &[], &mut report)
+            };
+
+            let handle = unsafe {
+                CreateFileW(
+                    std::ptr::addr_of!(CRASH_PATH_W) as *const u16,
+                    GENERIC_WRITE,
+                    FILE_SHARE_READ,
+                    std::ptr::null(),
+                    CREATE_ALWAYS,
+                    FILE_ATTRIBUTE_NORMAL,
+                    std::ptr::null(),
+                )
+            };
+            if !handle.is_null() && handle as isize != INVALID_HANDLE_VALUE {
+                let mut written: u32 = 0;
+                unsafe {
+                    WriteFile(
+                        handle,
+                        report.as_ptr(),
+                        len as u32,
+                        &mut written,
+                        std::ptr::null_mut(),
+                    );
+                    CloseHandle(handle);
+                }
+            }
+        }
+
+        let prev_addr = PREV_FILTER.load(Ordering::Acquire);
+        if prev_addr != 0 {
+            let prev: UnhandledExceptionFilterFn = unsafe { std::mem::transmute(prev_addr) };
+            return unsafe { prev(info) };
+        }
+        EXCEPTION_CONTINUE_SEARCH
+    }
+
+    pub fn install() {
+        if let Some(home) = std::env::var_os("USERPROFILE")
+            .filter(|v| !v.is_empty())
+            .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()))
+        {
+            let crash_dir = std::path::PathBuf::from(home)
+                .join(".ditto3d")
+                .join("crashes")
+                .join("ditto3d");
+            let _ = std::fs::create_dir_all(&crash_dir);
+            let path = crash_dir.join("last-native-crash.txt");
+            let wide: Vec<u16> = std::os::windows::ffi::OsStrExt::encode_wide(path.as_os_str())
+                .chain(std::iter::once(0))
+                .collect();
+            if wide.len() <= 1024 {
+                unsafe {
+                    let dst = std::ptr::addr_of_mut!(CRASH_PATH_W) as *mut u16;
+                    std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
+                }
+                CRASH_PATH_READY.store(true, Ordering::Release);
+            }
+        }
+        let prev = unsafe { SetUnhandledExceptionFilter(Some(unhandled_exception_filter)) };
+        if let Some(p) = prev {
+            let addr = p as usize;
+            if addr != unhandled_exception_filter as *const () as usize {
+                PREV_FILTER.store(addr, Ordering::Release);
+            }
+        }
+    }
+}
+
 fn install_rust_panic_hook() {
     static HOOK_ONCE: std::sync::Once = std::sync::Once::new();
     HOOK_ONCE.call_once(|| {
+        #[cfg(windows)]
+        win_native_crash::install();
         let prev = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             let msg = info
@@ -299,50 +650,64 @@ fn install_rust_panic_hook() {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn dm_abi_version() -> u32 {
+    catch_ffi_panic("dm_abi_version", FfiFallback::ffi_fallback(), || {
     install_rust_panic_hook();
     DM_ABI_VERSION
+})
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn dm_zig_version() -> u32 {
+    catch_ffi_panic("dm_zig_version", FfiFallback::ffi_fallback(), || {
     zig_abi_version()
+})
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn dm_scene_create() -> *mut DmScene {
+    catch_ffi_panic("dm_scene_create", FfiFallback::ffi_fallback(), || {
     install_rust_panic_hook();
     Box::into_raw(Box::new(DmScene { inner: Scene::new() }))
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_scene_destroy(scene: *mut DmScene) {
+    catch_ffi_panic("dm_scene_destroy", FfiFallback::ffi_fallback(), || {
     if !scene.is_null() {
         unsafe { drop(Box::from_raw(scene)) };
     }
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_scene_mesh_count(scene: *const DmScene) -> u32 {
+    catch_ffi_panic("dm_scene_mesh_count", FfiFallback::ffi_fallback(), || {
     if scene.is_null() {
         return 0;
     }
     unsafe { (*scene).inner.mesh_count() as u32 }
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_scene_remove_mesh(scene: *mut DmScene, mesh_id: u64) -> i32 {
+    catch_ffi_panic("dm_scene_remove_mesh", FfiFallback::ffi_fallback(), || {
     if scene.is_null() {
         return 0;
     }
     i32::from(unsafe { (*scene).inner.remove_mesh(mesh_id).is_some() })
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mesh_create_cube(scene: *mut DmScene, size: f32) -> u64 {
+    catch_ffi_panic("dm_mesh_create_cube", FfiFallback::ffi_fallback(), || {
     if scene.is_null() {
         return DM_INVALID_MESH_ID;
     }
     unsafe { (*scene).inner.add_mesh(primitives::make_cube(size)) }
+})
 }
 
 #[unsafe(no_mangle)]
@@ -353,10 +718,12 @@ pub unsafe extern "C" fn dm_mesh_create_grid(
     cols: u32,
     rows: u32,
 ) -> u64 {
+    catch_ffi_panic("dm_mesh_create_grid", FfiFallback::ffi_fallback(), || {
     if scene.is_null() {
         return DM_INVALID_MESH_ID;
     }
     unsafe { (*scene).inner.add_mesh(primitives::make_grid(width, depth, cols, rows)) }
+})
 }
 
 #[unsafe(no_mangle)]
@@ -367,10 +734,12 @@ pub unsafe extern "C" fn dm_mesh_create_sculpt_grid(
     cols: u32,
     rows: u32,
 ) -> u64 {
+    catch_ffi_panic("dm_mesh_create_sculpt_grid", FfiFallback::ffi_fallback(), || {
     if scene.is_null() {
         return DM_INVALID_MESH_ID;
     }
     unsafe { (*scene).inner.add_mesh(primitives::make_sculpt_grid(width, depth, cols, rows)) }
+})
 }
 
 #[unsafe(no_mangle)]
@@ -379,10 +748,12 @@ pub unsafe extern "C" fn dm_mesh_create_icosphere(
     radius: f32,
     subdivisions: u32,
 ) -> u64 {
+    catch_ffi_panic("dm_mesh_create_icosphere", FfiFallback::ffi_fallback(), || {
     if scene.is_null() {
         return DM_INVALID_MESH_ID;
     }
     unsafe { (*scene).inner.add_mesh(primitives::make_icosphere(radius, subdivisions)) }
+})
 }
 
 #[unsafe(no_mangle)]
@@ -391,10 +762,12 @@ pub unsafe extern "C" fn dm_mesh_create_quad_sphere(
     radius: f32,
     subdivisions: u32,
 ) -> u64 {
+    catch_ffi_panic("dm_mesh_create_quad_sphere", FfiFallback::ffi_fallback(), || {
     if scene.is_null() {
         return DM_INVALID_MESH_ID;
     }
     unsafe { (*scene).inner.add_mesh(primitives::make_quad_sphere(radius, subdivisions)) }
+})
 }
 
 #[unsafe(no_mangle)]
@@ -405,6 +778,7 @@ pub unsafe extern "C" fn dm_mesh_create_torus(
     major_segs: u32,
     minor_segs: u32,
 ) -> u64 {
+    catch_ffi_panic("dm_mesh_create_torus", FfiFallback::ffi_fallback(), || {
     if scene.is_null() {
         return DM_INVALID_MESH_ID;
     }
@@ -413,6 +787,7 @@ pub unsafe extern "C" fn dm_mesh_create_torus(
             .inner
             .add_mesh(primitives::make_torus(major_radius, minor_radius, major_segs, minor_segs))
     }
+})
 }
 
 #[unsafe(no_mangle)]
@@ -423,12 +798,14 @@ pub unsafe extern "C" fn dm_mesh_create_from_triangles(
     tri_indices: *const u32,
     tri_count: u32,
 ) -> u64 {
+    catch_ffi_panic("dm_mesh_create_from_triangles", FfiFallback::ffi_fallback(), || {
     if scene.is_null() || positions_xyz.is_null() || tri_indices.is_null() {
         return DM_INVALID_MESH_ID;
     }
     let pos = unsafe { slice::from_raw_parts(positions_xyz, vert_count as usize * 3) };
     let idx = unsafe { slice::from_raw_parts(tri_indices, tri_count as usize * 3) };
     unsafe { (*scene).inner.add_mesh(Mesh::from_triangles("Imported", pos, idx)) }
+})
 }
 
 #[unsafe(no_mangle)]
@@ -437,6 +814,7 @@ pub unsafe extern "C" fn dm_mesh_import_obj(
     obj_utf8: *const u8,
     byte_len: usize,
 ) -> u64 {
+    catch_ffi_panic("dm_mesh_import_obj", FfiFallback::ffi_fallback(), || {
     if scene.is_null() || obj_utf8.is_null() {
         return DM_INVALID_MESH_ID;
     }
@@ -448,6 +826,7 @@ pub unsafe extern "C" fn dm_mesh_import_obj(
         return DM_INVALID_MESH_ID;
     };
     unsafe { (*scene).inner.add_mesh(mesh) }
+})
 }
 
 #[unsafe(no_mangle)]
@@ -456,6 +835,7 @@ pub unsafe extern "C" fn dm_mesh_import_stl(
     stl_bytes: *const u8,
     byte_len: usize,
 ) -> u64 {
+    catch_ffi_panic("dm_mesh_import_stl", FfiFallback::ffi_fallback(), || {
     if scene.is_null() || stl_bytes.is_null() || byte_len == 0 {
         return DM_INVALID_MESH_ID;
     }
@@ -464,6 +844,7 @@ pub unsafe extern "C" fn dm_mesh_import_stl(
         return DM_INVALID_MESH_ID;
     };
     unsafe { (*scene).inner.add_mesh(mesh) }
+})
 }
 
 #[unsafe(no_mangle)]
@@ -472,6 +853,7 @@ pub unsafe extern "C" fn dm_mesh_export_stl(
     mesh_id: u64,
     out_len: *mut usize,
 ) -> *mut u8 {
+    catch_ffi_panic("dm_mesh_export_stl", FfiFallback::ffi_fallback(), || {
     if scene.is_null() || out_len.is_null() {
         return std::ptr::null_mut();
     }
@@ -484,10 +866,12 @@ pub unsafe extern "C" fn dm_mesh_export_stl(
     let boxed = bytes.into_boxed_slice();
     unsafe { *out_len = len };
     Box::into_raw(boxed) as *mut u8
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mesh_set_mode(scene: *mut DmScene, mesh_id: u64, mode: u32) -> i32 {
+    catch_ffi_panic("dm_mesh_set_mode", FfiFallback::ffi_fallback(), || {
     if scene.is_null() {
         return 0;
     }
@@ -496,6 +880,7 @@ pub unsafe extern "C" fn dm_mesh_set_mode(scene: *mut DmScene, mesh_id: u64, mod
     };
     mesh.set_mode(mode_from_u32(mode));
     1
+})
 }
 
 #[unsafe(no_mangle)]
@@ -504,6 +889,7 @@ pub unsafe extern "C" fn dm_mesh_sync_render_view(
     mesh_id: u64,
     out_view: *mut DmRenderView,
 ) -> i32 {
+    catch_ffi_panic("dm_mesh_sync_render_view", FfiFallback::ffi_fallback(), || {
     if scene.is_null() || out_view.is_null() {
         return 0;
     }
@@ -533,10 +919,12 @@ pub unsafe extern "C" fn dm_mesh_sync_render_view(
         };
     }
     1
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mesh_clear_gpu_dirty_ranges(scene: *mut DmScene, mesh_id: u64) -> i32 {
+    catch_ffi_panic("dm_mesh_clear_gpu_dirty_ranges", FfiFallback::ffi_fallback(), || {
     if scene.is_null() {
         return 0;
     }
@@ -545,6 +933,7 @@ pub unsafe extern "C" fn dm_mesh_clear_gpu_dirty_ranges(scene: *mut DmScene, mes
     };
     mesh.clear_gpu_dirty_ranges();
     1
+})
 }
 
 #[unsafe(no_mangle)]
@@ -556,6 +945,7 @@ pub unsafe extern "C" fn dm_mesh_get_attr_view(
     name_len: usize,
     out_view: *mut DmAttrView,
 ) -> i32 {
+    catch_ffi_panic("dm_mesh_get_attr_view", FfiFallback::ffi_fallback(), || {
     if scene.is_null() || name_utf8.is_null() || out_view.is_null() {
         return 0;
     }
@@ -592,6 +982,7 @@ pub unsafe extern "C" fn dm_mesh_get_attr_view(
         }
         0
     }
+})
 }
 
 #[unsafe(no_mangle)]
@@ -606,6 +997,7 @@ pub unsafe extern "C" fn dm_mesh_raycast(
     dz: f32,
     t_max: f32,
 ) -> DmRayHit {
+    catch_ffi_panic("dm_mesh_raycast", FfiFallback::ffi_fallback(), || {
     if scene.is_null() {
         return DmRayHit { tri_index: DM_NO_HIT, face_index: DM_NO_HIT, ..Default::default() };
     }
@@ -629,6 +1021,7 @@ pub unsafe extern "C" fn dm_mesh_raycast(
         },
         None => DmRayHit { tri_index: DM_NO_HIT, face_index: DM_NO_HIT, ..Default::default() },
     }
+})
 }
 
 fn world_to_local_sculpt(mesh: &Mesh, pos: [f32; 3], norm: [f32; 3], radius: f32) -> ([f32; 3], [f32; 3], f32) {
@@ -665,6 +1058,7 @@ pub unsafe extern "C" fn dm_sculpt_begin_stroke(
     cy: f32,
     cz: f32,
 ) -> i32 {
+    catch_ffi_panic("dm_sculpt_begin_stroke", FfiFallback::ffi_fallback(), || {
     if scene.is_null() {
         return 0;
     }
@@ -675,6 +1069,7 @@ pub unsafe extern "C" fn dm_sculpt_begin_stroke(
     let (lp, _, _) = world_to_local_sculpt(mesh, [cx, cy, cz], [0.0, 1.0, 0.0], 1.0);
     mesh.begin_sculpt_stroke(params.kind, lp);
     1
+})
 }
 
 #[unsafe(no_mangle)]
@@ -685,6 +1080,7 @@ pub unsafe extern "C" fn dm_sculpt_set_symmetry_origin(
     oy: f32,
     oz: f32,
 ) -> i32 {
+    catch_ffi_panic("dm_sculpt_set_symmetry_origin", FfiFallback::ffi_fallback(), || {
     if scene.is_null() {
         return 0;
     }
@@ -694,6 +1090,7 @@ pub unsafe extern "C" fn dm_sculpt_set_symmetry_origin(
     let (lo, _, _) = world_to_local_sculpt(mesh, [ox, oy, oz], [0.0, 1.0, 0.0], 1.0);
     mesh.stroke.sym_origin = lo;
     1
+})
 }
 
 #[unsafe(no_mangle)]
@@ -702,6 +1099,7 @@ pub unsafe extern "C" fn dm_sculpt_set_falloff_hardness(
     mesh_id: u64,
     hardness: f32,
 ) -> i32 {
+    catch_ffi_panic("dm_sculpt_set_falloff_hardness", FfiFallback::ffi_fallback(), || {
     if scene.is_null() {
         return 0;
     }
@@ -710,6 +1108,7 @@ pub unsafe extern "C" fn dm_sculpt_set_falloff_hardness(
     };
     mesh.stroke.falloff_hardness = hardness.clamp(0.0, 1.0);
     1
+})
 }
 
 #[unsafe(no_mangle)]
@@ -787,6 +1186,7 @@ pub unsafe extern "C" fn dm_sculpt_set_alpha_stencil(
     width: u32,
     height: u32,
 ) -> i32 {
+    catch_ffi_panic("dm_sculpt_set_alpha_stencil", FfiFallback::ffi_fallback(), || {
     if scene.is_null() {
         return 0;
     }
@@ -800,30 +1200,37 @@ pub unsafe extern "C" fn dm_sculpt_set_alpha_stencil(
         mesh.set_brush_alpha(Some(BrushAlpha { width, height, data }));
     }
     1
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_sculpt_mask_clear(scene: *mut DmScene, mesh_id: u64) -> i32 {
+    catch_ffi_panic("dm_sculpt_mask_clear", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.mask_clear();
     1
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_sculpt_mask_invert(scene: *mut DmScene, mesh_id: u64) -> i32 {
+    catch_ffi_panic("dm_sculpt_mask_invert", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.mask_invert();
     1
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_sculpt_mask_smooth(scene: *mut DmScene, mesh_id: u64, iterations: u32) -> i32 {
+    catch_ffi_panic("dm_sculpt_mask_smooth", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.mask_smooth(iterations);
     1
+})
 }
 
 #[unsafe(no_mangle)]
@@ -833,6 +1240,7 @@ pub unsafe extern "C" fn dm_sculpt_mask_grow_shrink(
     grow: u32,
     iterations: u32,
 ) -> i32 {
+    catch_ffi_panic("dm_sculpt_mask_grow_shrink", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     if grow != 0 {
@@ -841,36 +1249,45 @@ pub unsafe extern "C" fn dm_sculpt_mask_grow_shrink(
         mesh.mask_shrink(iterations.max(1));
     }
     1
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_sculpt_set_mask_enabled(scene: *mut DmScene, mesh_id: u64, enabled: u32) -> i32 {
+    catch_ffi_panic("dm_sculpt_set_mask_enabled", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.set_mask_enabled(enabled != 0);
     1
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_sculpt_get_mask_enabled(scene: *const DmScene, mesh_id: u64) -> i32 {
+    catch_ffi_panic("dm_sculpt_get_mask_enabled", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 1; }
     let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return 1; };
     if mesh.is_mask_enabled() { 1 } else { 0 }
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_sculpt_set_auto_mask(scene: *mut DmScene, mesh_id: u64, flags: u32) -> i32 {
+    catch_ffi_panic("dm_sculpt_set_auto_mask", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.set_auto_mask_flags(AutoMaskFlags(flags));
     1
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_sculpt_get_auto_mask(scene: *const DmScene, mesh_id: u64) -> u32 {
+    catch_ffi_panic("dm_sculpt_get_auto_mask", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return 0; };
     mesh.auto_mask_flags().0
+})
 }
 
 #[unsafe(no_mangle)]
@@ -881,6 +1298,7 @@ pub unsafe extern "C" fn dm_sculpt_mesh_filter(
     strength: f32,
     iterations: u32,
 ) -> u32 {
+    catch_ffi_panic("dm_sculpt_mesh_filter", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     let kind = match filter_kind {
@@ -893,6 +1311,7 @@ pub unsafe extern "C" fn dm_sculpt_mesh_filter(
         _ => MeshFilterKind::Inflate,
     };
     mesh.apply_mesh_filter(kind, strength, iterations)
+})
 }
 
 #[unsafe(no_mangle)]
@@ -906,6 +1325,7 @@ pub unsafe extern "C" fn dm_sculpt_cloth_step(
     strength: f32,
     substeps: u32,
 ) -> u32 {
+    catch_ffi_panic("dm_sculpt_cloth_step", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     let fk = match force_kind {
@@ -915,6 +1335,7 @@ pub unsafe extern "C" fn dm_sculpt_cloth_step(
         _ => ClothForceKind::Gravity,
     };
     mesh.cloth_sim_step(fk, [cx, cy, cz], [dx, dy, dz], radius, strength, substeps)
+})
 }
 
 #[unsafe(no_mangle)]
@@ -928,6 +1349,7 @@ pub unsafe extern "C" fn dm_sculpt_color_filter(
     a: f32,
     strength: f32,
 ) -> u32 {
+    catch_ffi_panic("dm_sculpt_color_filter", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     let ck = match filter_kind {
@@ -938,6 +1360,7 @@ pub unsafe extern "C" fn dm_sculpt_color_filter(
         _ => ColorFilterKind::Fill,
     };
     mesh.apply_color_filter(ck, [r, g, b, a], strength)
+})
 }
 
 #[unsafe(no_mangle)]
@@ -948,9 +1371,11 @@ pub unsafe extern "C" fn dm_sculpt_box_mask(
     max_x: f32, max_y: f32, max_z: f32,
     value: f32,
 ) -> u32 {
+    catch_ffi_panic("dm_sculpt_box_mask", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.box_mask([min_x, min_y, min_z], [max_x, max_y, max_z], value)
+})
 }
 
 #[unsafe(no_mangle)]
@@ -960,9 +1385,11 @@ pub unsafe extern "C" fn dm_sculpt_line_project(
     ox: f32, oy: f32, oz: f32,
     nx: f32, ny: f32, nz: f32,
 ) -> u32 {
+    catch_ffi_panic("dm_sculpt_line_project", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.line_project([ox, oy, oz], [nx, ny, nz])
+})
 }
 
 #[unsafe(no_mangle)]
@@ -972,6 +1399,7 @@ pub unsafe extern "C" fn dm_sculpt_mask_extract(
     threshold: f32,
     thickness: f32,
 ) -> u64 {
+    catch_ffi_panic("dm_sculpt_mask_extract", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return DM_INVALID_MESH_ID; }
     let extracted = {
         let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return DM_INVALID_MESH_ID; };
@@ -981,6 +1409,7 @@ pub unsafe extern "C" fn dm_sculpt_mask_extract(
         Some(m) => unsafe { (*scene).inner.add_mesh(m) },
         None => DM_INVALID_MESH_ID,
     }
+})
 }
 
 #[unsafe(no_mangle)]
@@ -989,9 +1418,11 @@ pub unsafe extern "C" fn dm_sculpt_mask_slice(
     mesh_id: u64,
     threshold: f32,
 ) -> EditResult {
+    catch_ffi_panic("dm_sculpt_mask_slice", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return EditResult::default(); }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return EditResult::default(); };
     mesh.mask_slice(threshold)
+})
 }
 
 #[unsafe(no_mangle)]
@@ -1043,9 +1474,11 @@ pub unsafe extern "C" fn dm_mesh_decimate_qem(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_multires_add_level(scene: *mut DmScene, mesh_id: u64) -> u32 {
+    catch_ffi_panic("dm_multires_add_level", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.multires_add_level()
+})
 }
 
 #[unsafe(no_mangle)]
@@ -1054,27 +1487,34 @@ pub unsafe extern "C" fn dm_multires_switch_level(
     mesh_id: u64,
     target_level: u32,
 ) -> i32 {
+    catch_ffi_panic("dm_multires_switch_level", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     i32::from(mesh.multires_switch_level(target_level))
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_multires_level_count(scene: *const DmScene, mesh_id: u64) -> u32 {
+    catch_ffi_panic("dm_multires_level_count", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return 0; };
     mesh.multires.level_count()
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_multires_active_level(scene: *const DmScene, mesh_id: u64) -> u32 {
+    catch_ffi_panic("dm_multires_active_level", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return 0; };
     mesh.multires.active_level
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_edit_clear_selection(scene: *mut DmScene, mesh_id: u64, domain: u32) -> i32 {
+    catch_ffi_panic("dm_edit_clear_selection", FfiFallback::ffi_fallback(), || {
     if scene.is_null() {
         return 0;
     }
@@ -1089,10 +1529,12 @@ pub unsafe extern "C" fn dm_edit_clear_selection(scene: *mut DmScene, mesh_id: u
     }
     mesh.dirty.attribute_generation = mesh.dirty.attribute_generation.wrapping_add(1);
     1
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_edit_select_all(scene: *mut DmScene, mesh_id: u64, domain: u32) -> i32 {
+    catch_ffi_panic("dm_edit_select_all", FfiFallback::ffi_fallback(), || {
     if scene.is_null() {
         return 0;
     }
@@ -1116,6 +1558,7 @@ pub unsafe extern "C" fn dm_edit_select_all(scene: *mut DmScene, mesh_id: u64, d
     }
     mesh.dirty.attribute_generation = mesh.dirty.attribute_generation.wrapping_add(1);
     1
+})
 }
 
 #[unsafe(no_mangle)]
@@ -1126,6 +1569,7 @@ pub unsafe extern "C" fn dm_edit_set_selected(
     index: u32,
     selected: u32,
 ) -> i32 {
+    catch_ffi_panic("dm_edit_set_selected", FfiFallback::ffi_fallback(), || {
     if scene.is_null() {
         return 0;
     }
@@ -1151,6 +1595,7 @@ pub unsafe extern "C" fn dm_edit_set_selected(
     }
     mesh.dirty.attribute_generation = mesh.dirty.attribute_generation.wrapping_add(1);
     1
+})
 }
 
 /// Returns zero-copy pointer to `mesh.geom.tri_to_face` (`u32` face index per triangle) and writes its length to `out_count`.
@@ -1160,6 +1605,7 @@ pub unsafe extern "C" fn dm_mesh_tri_to_face(
     mesh_id: u64,
     out_count: *mut u32,
 ) -> *const u32 {
+    catch_ffi_panic("dm_mesh_tri_to_face", FfiFallback::ffi_fallback(), || {
     if scene.is_null() {
         if !out_count.is_null() {
             unsafe { *out_count = 0; }
@@ -1177,6 +1623,7 @@ pub unsafe extern "C" fn dm_mesh_tri_to_face(
         unsafe { *out_count = len as u32; }
     }
     if len == 0 { std::ptr::null() } else { mesh.geom.tri_to_face.as_ptr() }
+})
 }
 
 #[unsafe(no_mangle)]
@@ -1185,6 +1632,7 @@ pub unsafe extern "C" fn dm_edit_subdivide_catmull_clark(
     mesh_id: u64,
     levels: u32,
 ) -> EditResult {
+    catch_ffi_panic("dm_edit_subdivide_catmull_clark", FfiFallback::ffi_fallback(), || {
     if scene.is_null() {
         return EditResult::default();
     }
@@ -1192,6 +1640,7 @@ pub unsafe extern "C" fn dm_edit_subdivide_catmull_clark(
         return EditResult::default();
     };
     mesh.subdivide_catmull_clark(levels)
+})
 }
 
 #[unsafe(no_mangle)]
@@ -1200,6 +1649,7 @@ pub unsafe extern "C" fn dm_edit_subdivide_simple(
     mesh_id: u64,
     levels: u32,
 ) -> EditResult {
+    catch_ffi_panic("dm_edit_subdivide_simple", FfiFallback::ffi_fallback(), || {
     if scene.is_null() {
         return EditResult::default();
     }
@@ -1207,6 +1657,7 @@ pub unsafe extern "C" fn dm_edit_subdivide_simple(
         return EditResult::default();
     };
     mesh.subdivide_simple(levels)
+})
 }
 
 #[unsafe(no_mangle)]
@@ -1218,6 +1669,7 @@ pub unsafe extern "C" fn dm_edit_extrude_selected_faces(
     oz: f32,
     dist_along_normal: f32,
 ) -> EditResult {
+    catch_ffi_panic("dm_edit_extrude_selected_faces", FfiFallback::ffi_fallback(), || {
     if scene.is_null() {
         return EditResult::default();
     }
@@ -1225,6 +1677,7 @@ pub unsafe extern "C" fn dm_edit_extrude_selected_faces(
         return EditResult::default();
     };
     mesh.extrude_selected_faces([ox, oy, oz], dist_along_normal)
+})
 }
 
 #[unsafe(no_mangle)]
@@ -1234,6 +1687,7 @@ pub unsafe extern "C" fn dm_edit_inset_selected_faces(
     thickness: f32,
     depth: f32,
 ) -> EditResult {
+    catch_ffi_panic("dm_edit_inset_selected_faces", FfiFallback::ffi_fallback(), || {
     if scene.is_null() {
         return EditResult::default();
     }
@@ -1241,6 +1695,7 @@ pub unsafe extern "C" fn dm_edit_inset_selected_faces(
         return EditResult::default();
     };
     mesh.inset_selected_faces(thickness, depth)
+})
 }
 
 #[unsafe(no_mangle)]
@@ -1249,6 +1704,7 @@ pub unsafe extern "C" fn dm_edit_bevel_selected_edges(
     mesh_id: u64,
     width: f32,
 ) -> EditResult {
+    catch_ffi_panic("dm_edit_bevel_selected_edges", FfiFallback::ffi_fallback(), || {
     if scene.is_null() {
         return EditResult::default();
     }
@@ -1256,6 +1712,7 @@ pub unsafe extern "C" fn dm_edit_bevel_selected_edges(
         return EditResult::default();
     };
     mesh.bevel_selected_edges(width)
+})
 }
 
 #[unsafe(no_mangle)]
@@ -1265,6 +1722,7 @@ pub unsafe extern "C" fn dm_edit_loop_cut(
     start_edge: u32,
     factor: f32,
 ) -> EditResult {
+    catch_ffi_panic("dm_edit_loop_cut", FfiFallback::ffi_fallback(), || {
     if scene.is_null() {
         return EditResult::default();
     }
@@ -1272,6 +1730,7 @@ pub unsafe extern "C" fn dm_edit_loop_cut(
         return EditResult::default();
     };
     mesh.loop_cut(start_edge, factor)
+})
 }
 
 #[unsafe(no_mangle)]
@@ -1279,6 +1738,7 @@ pub unsafe extern "C" fn dm_edit_delete_selected_faces(
     scene: *mut DmScene,
     mesh_id: u64,
 ) -> EditResult {
+    catch_ffi_panic("dm_edit_delete_selected_faces", FfiFallback::ffi_fallback(), || {
     if scene.is_null() {
         return EditResult::default();
     }
@@ -1286,6 +1746,7 @@ pub unsafe extern "C" fn dm_edit_delete_selected_faces(
         return EditResult::default();
     };
     mesh.delete_selected_faces()
+})
 }
 
 #[unsafe(no_mangle)]
@@ -1294,6 +1755,7 @@ pub unsafe extern "C" fn dm_edit_merge_vertices_by_distance(
     mesh_id: u64,
     threshold: f32,
 ) -> EditResult {
+    catch_ffi_panic("dm_edit_merge_vertices_by_distance", FfiFallback::ffi_fallback(), || {
     if scene.is_null() {
         return EditResult::default();
     }
@@ -1301,6 +1763,7 @@ pub unsafe extern "C" fn dm_edit_merge_vertices_by_distance(
         return EditResult::default();
     };
     mesh.merge_vertices_by_distance(threshold)
+})
 }
 
 #[unsafe(no_mangle)]
@@ -1311,6 +1774,7 @@ pub unsafe extern "C" fn dm_edit_translate_selected(
     dy: f32,
     dz: f32,
 ) -> u32 {
+    catch_ffi_panic("dm_edit_translate_selected", FfiFallback::ffi_fallback(), || {
     if scene.is_null() {
         return 0;
     }
@@ -1318,6 +1782,7 @@ pub unsafe extern "C" fn dm_edit_translate_selected(
         return 0;
     };
     mesh.translate_selected([dx, dy, dz])
+})
 }
 
 #[unsafe(no_mangle)]
@@ -1326,11 +1791,13 @@ pub unsafe extern "C" fn dm_edit_transform_mat4(
     mesh_id: u64,
     mat4_col_major: *const f32,
 ) -> u32 {
+    catch_ffi_panic("dm_edit_transform_mat4", FfiFallback::ffi_fallback(), || {
     if scene.is_null() || mat4_col_major.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     let mut m = [0.0f32; 16];
     m.copy_from_slice(unsafe { slice::from_raw_parts(mat4_col_major, 16) });
     mesh.transform_selected_mat4(&m)
+})
 }
 
 #[unsafe(no_mangle)]
@@ -1344,9 +1811,11 @@ pub unsafe extern "C" fn dm_edit_proportional_translate(
     falloff: u32,
     connected_only: u32,
 ) -> u32 {
+    catch_ffi_panic("dm_edit_proportional_translate", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.proportional_translate([dx, dy, dz], radius, falloff_from_u32(falloff), connected_only != 0)
+})
 }
 
 #[unsafe(no_mangle)]
@@ -1359,9 +1828,11 @@ pub unsafe extern "C" fn dm_edit_bisect_plane(
     clear_outer: u32,
     fill_cap: u32,
 ) -> EditResult {
+    catch_ffi_panic("dm_edit_bisect_plane", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return EditResult::default(); }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return EditResult::default(); };
     mesh.bisect_plane([ox, oy, oz], [nx, ny, nz], clear_inner != 0, clear_outer != 0, fill_cap != 0)
+})
 }
 
 #[unsafe(no_mangle)]
@@ -1371,9 +1842,11 @@ pub unsafe extern "C" fn dm_edit_solidify(
     thickness: f32,
     offset: f32,
 ) -> EditResult {
+    catch_ffi_panic("dm_edit_solidify", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return EditResult::default(); }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return EditResult::default(); };
     mesh.solidify(thickness, offset)
+})
 }
 
 #[unsafe(no_mangle)]
@@ -1384,9 +1857,11 @@ pub unsafe extern "C" fn dm_edit_mirror(
     bisect_first: u32,
     weld_threshold: f32,
 ) -> EditResult {
+    catch_ffi_panic("dm_edit_mirror", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return EditResult::default(); }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return EditResult::default(); };
     mesh.mirror_mesh(axis, bisect_first != 0, weld_threshold)
+})
 }
 
 #[unsafe(no_mangle)]
@@ -1395,9 +1870,11 @@ pub unsafe extern "C" fn dm_edit_tris_to_quads(
     mesh_id: u64,
     max_angle_rad: f32,
 ) -> EditResult {
+    catch_ffi_panic("dm_edit_tris_to_quads", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return EditResult::default(); }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return EditResult::default(); };
     mesh.tris_to_quads(max_angle_rad)
+})
 }
 
 #[unsafe(no_mangle)]
@@ -1406,44 +1883,56 @@ pub unsafe extern "C" fn dm_edit_poke_selected_faces(
     mesh_id: u64,
     offset: f32,
 ) -> EditResult {
+    catch_ffi_panic("dm_edit_poke_selected_faces", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return EditResult::default(); }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return EditResult::default(); };
     mesh.poke_selected_faces(offset)
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_edit_flip_normals(scene: *mut DmScene, mesh_id: u64) -> EditResult {
+    catch_ffi_panic("dm_edit_flip_normals", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return EditResult::default(); }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return EditResult::default(); };
     mesh.flip_normals()
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_edit_recalculate_normals_outside(scene: *mut DmScene, mesh_id: u64) -> EditResult {
+    catch_ffi_panic("dm_edit_recalculate_normals_outside", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return EditResult::default(); }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return EditResult::default(); };
     mesh.recalculate_normals_outside()
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_edit_select_more(scene: *mut DmScene, mesh_id: u64) -> u32 {
+    catch_ffi_panic("dm_edit_select_more", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.select_more_vertices()
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_edit_select_less(scene: *mut DmScene, mesh_id: u64) -> u32 {
+    catch_ffi_panic("dm_edit_select_less", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.select_less_vertices()
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_edit_select_boundary_edges(scene: *mut DmScene, mesh_id: u64) -> u32 {
+    catch_ffi_panic("dm_edit_select_boundary_edges", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.select_boundary_edges()
+})
 }
 
 #[unsafe(no_mangle)]
@@ -1453,9 +1942,11 @@ pub unsafe extern "C" fn dm_edit_select_shortest_path(
     start_vert: u32,
     end_vert: u32,
 ) -> u32 {
+    catch_ffi_panic("dm_edit_select_shortest_path", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.select_shortest_path(start_vert, end_vert).len() as u32
+})
 }
 
 #[unsafe(no_mangle)]
@@ -1465,9 +1956,11 @@ pub unsafe extern "C" fn dm_edit_select_coplanar_faces(
     seed_face: u32,
     max_angle_rad: f32,
 ) -> u32 {
+    catch_ffi_panic("dm_edit_select_coplanar_faces", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.select_coplanar_faces(seed_face, max_angle_rad)
+})
 }
 
 #[unsafe(no_mangle)]
@@ -1476,9 +1969,11 @@ pub unsafe extern "C" fn dm_edit_mark_sharp_by_angle(
     mesh_id: u64,
     angle_rad: f32,
 ) -> u32 {
+    catch_ffi_panic("dm_edit_mark_sharp_by_angle", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.mark_sharp_by_angle(angle_rad)
+})
 }
 
 #[unsafe(no_mangle)]
@@ -1489,9 +1984,11 @@ pub unsafe extern "C" fn dm_edit_bevel_edges_profile(
     segments: u32,
     profile: f32,
 ) -> EditResult {
+    catch_ffi_panic("dm_edit_bevel_edges_profile", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return EditResult::default(); }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return EditResult::default(); };
     mesh.bevel_edges_profile(width, segments, profile)
+})
 }
 
 #[unsafe(no_mangle)]
@@ -1500,9 +1997,11 @@ pub unsafe extern "C" fn dm_edit_bevel_selected_vertices(
     mesh_id: u64,
     width: f32,
 ) -> EditResult {
+    catch_ffi_panic("dm_edit_bevel_selected_vertices", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return EditResult::default(); }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return EditResult::default(); };
     mesh.bevel_selected_vertices(width)
+})
 }
 
 #[unsafe(no_mangle)]
@@ -1510,9 +2009,11 @@ pub unsafe extern "C" fn dm_edit_dissolve_selected_edges(
     scene: *mut DmScene,
     mesh_id: u64,
 ) -> EditResult {
+    catch_ffi_panic("dm_edit_dissolve_selected_edges", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return EditResult::default(); }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return EditResult::default(); };
     mesh.dissolve_selected_edges()
+})
 }
 
 #[unsafe(no_mangle)]
@@ -1521,9 +2022,11 @@ pub unsafe extern "C" fn dm_edit_limited_dissolve(
     mesh_id: u64,
     max_angle_rad: f32,
 ) -> EditResult {
+    catch_ffi_panic("dm_edit_limited_dissolve", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return EditResult::default(); }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return EditResult::default(); };
     mesh.limited_dissolve(max_angle_rad)
+})
 }
 
 #[unsafe(no_mangle)]
@@ -1532,9 +2035,11 @@ pub unsafe extern "C" fn dm_edit_fill_holes(
     mesh_id: u64,
     max_sides: u32,
 ) -> EditResult {
+    catch_ffi_panic("dm_edit_fill_holes", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return EditResult::default(); }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return EditResult::default(); };
     mesh.fill_holes(max_sides)
+})
 }
 
 #[unsafe(no_mangle)]
@@ -1543,9 +2048,11 @@ pub unsafe extern "C" fn dm_edit_shrink_fatten(
     mesh_id: u64,
     distance: f32,
 ) -> u32 {
+    catch_ffi_panic("dm_edit_shrink_fatten", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.shrink_fatten(distance)
+})
 }
 
 #[unsafe(no_mangle)]
@@ -1554,9 +2061,11 @@ pub unsafe extern "C" fn dm_edit_select_edge_ring(
     mesh_id: u64,
     start_edge: u32,
 ) -> u32 {
+    catch_ffi_panic("dm_edit_select_edge_ring", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.select_edge_ring(start_edge)
+})
 }
 
 #[unsafe(no_mangle)]
@@ -1566,9 +2075,11 @@ pub unsafe extern "C" fn dm_edit_select_faces_by_sides(
     min_sides: u32,
     max_sides: u32,
 ) -> u32 {
+    catch_ffi_panic("dm_edit_select_faces_by_sides", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.select_faces_by_sides(min_sides, max_sides)
+})
 }
 
 #[unsafe(no_mangle)]
@@ -1577,13 +2088,16 @@ pub unsafe extern "C" fn dm_edit_checker_deselect_vertices(
     mesh_id: u64,
     nth: u32,
 ) -> u32 {
+    catch_ffi_panic("dm_edit_checker_deselect_vertices", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.checker_deselect_vertices(nth)
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mesh_undo(scene: *mut DmScene, mesh_id: u64) -> i32 {
+    catch_ffi_panic("dm_mesh_undo", FfiFallback::ffi_fallback(), || {
     if scene.is_null() {
         return 0;
     }
@@ -1591,10 +2105,12 @@ pub unsafe extern "C" fn dm_mesh_undo(scene: *mut DmScene, mesh_id: u64) -> i32 
         return 0;
     };
     i32::from(mesh.undo())
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mesh_redo(scene: *mut DmScene, mesh_id: u64) -> i32 {
+    catch_ffi_panic("dm_mesh_redo", FfiFallback::ffi_fallback(), || {
     if scene.is_null() {
         return 0;
     }
@@ -1602,10 +2118,12 @@ pub unsafe extern "C" fn dm_mesh_redo(scene: *mut DmScene, mesh_id: u64) -> i32 
         return 0;
     };
     i32::from(mesh.redo())
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_skin_capture_rest_pose(scene: *mut DmScene, mesh_id: u64) -> i32 {
+    catch_ffi_panic("dm_skin_capture_rest_pose", FfiFallback::ffi_fallback(), || {
     if scene.is_null() {
         return 0;
     }
@@ -1614,6 +2132,7 @@ pub unsafe extern "C" fn dm_skin_capture_rest_pose(scene: *mut DmScene, mesh_id:
     };
     mesh.capture_skin_rest_pose();
     1
+})
 }
 
 #[unsafe(no_mangle)]
@@ -1624,6 +2143,7 @@ pub unsafe extern "C" fn dm_skin_set_vertex_weight(
     bone_id: u16,
     weight: f32,
 ) -> i32 {
+    catch_ffi_panic("dm_skin_set_vertex_weight", FfiFallback::ffi_fallback(), || {
     if scene.is_null() {
         return 0;
     }
@@ -1633,6 +2153,7 @@ pub unsafe extern "C" fn dm_skin_set_vertex_weight(
     let vc = mesh.geom.vertex_count();
     SkinData::set_vertex_weight(&mut mesh.attrs, vc, vertex, bone_id, weight);
     1
+})
 }
 
 #[unsafe(no_mangle)]
@@ -1642,6 +2163,7 @@ pub unsafe extern "C" fn dm_skin_evaluate_lbs(
     bones: *const BoneMat3x4,
     bone_count: u32,
 ) -> i32 {
+    catch_ffi_panic("dm_skin_evaluate_lbs", FfiFallback::ffi_fallback(), || {
     if scene.is_null() || bones.is_null() {
         return 0;
     }
@@ -1650,6 +2172,7 @@ pub unsafe extern "C" fn dm_skin_evaluate_lbs(
     };
     let slice = unsafe { slice::from_raw_parts(bones, bone_count as usize) };
     i32::from(mesh.evaluate_skin_lbs(slice))
+})
 }
 
 #[unsafe(no_mangle)]
@@ -1659,6 +2182,7 @@ pub unsafe extern "C" fn dm_skin_evaluate_dqs(
     bones: *const DualQuat,
     bone_count: u32,
 ) -> i32 {
+    catch_ffi_panic("dm_skin_evaluate_dqs", FfiFallback::ffi_fallback(), || {
     if scene.is_null() || bones.is_null() {
         return 0;
     }
@@ -1667,6 +2191,7 @@ pub unsafe extern "C" fn dm_skin_evaluate_dqs(
     };
     let slice = unsafe { slice::from_raw_parts(bones, bone_count as usize) };
     i32::from(mesh.evaluate_skin_dqs(slice))
+})
 }
 
 #[unsafe(no_mangle)]
@@ -1680,6 +2205,7 @@ pub unsafe extern "C" fn dm_cad_ingest_tessellation(
     tri_cad_face_ids: *const u32,
     tri_count: u32,
 ) -> u64 {
+    catch_ffi_panic("dm_cad_ingest_tessellation", FfiFallback::ffi_fallback(), || {
     if scene.is_null() || positions_xyz.is_null() || tri_indices.is_null() || tri_cad_face_ids.is_null() {
         return DM_INVALID_MESH_ID;
     }
@@ -1696,6 +2222,7 @@ pub unsafe extern "C" fn dm_cad_ingest_tessellation(
     mesh.ingest_cad_tessellation(body_id, pos, norms, tris, cad_faces);
     mesh.ray_bvh.invalidate();
     unsafe { (*scene).inner.add_mesh(mesh) }
+})
 }
 
 #[unsafe(no_mangle)]
@@ -1705,6 +2232,7 @@ pub unsafe extern "C" fn dm_mesh_set_vertex_colors(
     rgba_floats: *const f32,
     vert_count: u32,
 ) -> i32 {
+    catch_ffi_panic("dm_mesh_set_vertex_colors", FfiFallback::ffi_fallback(), || {
     if scene.is_null() || rgba_floats.is_null() {
         return 0;
     }
@@ -1727,6 +2255,7 @@ pub unsafe extern "C" fn dm_mesh_set_vertex_colors(
     );
     mesh.dirty.attribute_generation = mesh.dirty.attribute_generation.wrapping_add(1);
     1
+})
 }
 
 /// Sets per-triangle-corner RGBA colors (`3 * tri_count` corners) so multi-color 3MF triangle
@@ -1738,6 +2267,7 @@ pub unsafe extern "C" fn dm_mesh_set_corner_colors(
     rgba_floats: *const f32,
     corner_count: u32,
 ) -> i32 {
+    catch_ffi_panic("dm_mesh_set_corner_colors", FfiFallback::ffi_fallback(), || {
     if scene.is_null() || rgba_floats.is_null() {
         return 0;
     }
@@ -1784,6 +2314,7 @@ pub unsafe extern "C" fn dm_mesh_set_corner_colors(
     );
     mesh.dirty.mark_attribute_dirty(dittomesh_core::dirty::DirtyFlags::COLORS_PAINT, None);
     1
+})
 }
 
 #[unsafe(no_mangle)]
@@ -1792,6 +2323,7 @@ pub unsafe extern "C" fn dm_cad_provenance_of_face(
     mesh_id: u64,
     mesh_face: u32,
 ) -> DmCadFaceRef {
+    catch_ffi_panic("dm_cad_provenance_of_face", FfiFallback::ffi_fallback(), || {
     if scene.is_null() {
         return DmCadFaceRef::default();
     }
@@ -1806,6 +2338,7 @@ pub unsafe extern "C" fn dm_cad_provenance_of_face(
         },
         None => DmCadFaceRef::default(),
     }
+})
 }
 
 #[unsafe(no_mangle)]
@@ -1815,6 +2348,7 @@ pub unsafe extern "C" fn dm_cad_select_by_face(
     body_id: u64,
     cad_face_id: u32,
 ) -> u32 {
+    catch_ffi_panic("dm_cad_select_by_face", FfiFallback::ffi_fallback(), || {
     if scene.is_null() {
         return 0;
     }
@@ -1822,6 +2356,7 @@ pub unsafe extern "C" fn dm_cad_select_by_face(
         return 0;
     };
     mesh.select_by_cad_face(body_id, cad_face_id)
+})
 }
 
 // ============================================================================
@@ -1839,6 +2374,7 @@ pub unsafe extern "C" fn dm_sculpt_add_primitive(
     size: f32,
     subdivisions: u32,
 ) -> EditResult {
+    catch_ffi_panic("dm_sculpt_add_primitive", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return EditResult::default(); }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return EditResult::default(); };
     let kind = match prim_kind {
@@ -1849,6 +2385,7 @@ pub unsafe extern "C" fn dm_sculpt_add_primitive(
         _ => SculptPrimitiveKind::Cube,
     };
     mesh.sculpt_add_primitive(kind, [cx, cy, cz], size, subdivisions)
+})
 }
 
 #[unsafe(no_mangle)]
@@ -1858,9 +2395,11 @@ pub unsafe extern "C" fn dm_sculpt_mesh_fairing(
     tangency_c1: u32,
     iterations: u32,
 ) -> u32 {
+    catch_ffi_panic("dm_sculpt_mesh_fairing", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.mesh_fairing(tangency_c1 != 0, iterations)
+})
 }
 
 #[unsafe(no_mangle)]
@@ -1871,9 +2410,11 @@ pub unsafe extern "C" fn dm_sculpt_line_trim(
     nx: f32, ny: f32, nz: f32,
     fill_cap: u32,
 ) -> EditResult {
+    catch_ffi_panic("dm_sculpt_line_trim", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return EditResult::default(); }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return EditResult::default(); };
     mesh.line_trim([ox, oy, oz], [nx, ny, nz], fill_cap != 0)
+})
 }
 
 #[unsafe(no_mangle)]
@@ -1883,140 +2424,179 @@ pub unsafe extern "C" fn dm_sculpt_box_trim(
     min_x: f32, min_y: f32, min_z: f32,
     max_x: f32, max_y: f32, max_z: f32,
 ) -> EditResult {
+    catch_ffi_panic("dm_sculpt_box_trim", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return EditResult::default(); }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return EditResult::default(); };
     mesh.box_trim([min_x, min_y, min_z], [max_x, max_y, max_z])
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_sculpt_face_set_init_loose(scene: *mut DmScene, mesh_id: u64) -> u32 {
+    catch_ffi_panic("dm_sculpt_face_set_init_loose", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.face_set_init_from_loose_parts()
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_sculpt_face_set_hide_toggle(scene: *mut DmScene, mesh_id: u64, keep_face_set: i32) -> u32 {
+    catch_ffi_panic("dm_sculpt_face_set_hide_toggle", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.face_set_hide_toggle(keep_face_set)
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_sculpt_visibility_reveal_all(scene: *mut DmScene, mesh_id: u64) -> i32 {
+    catch_ffi_panic("dm_sculpt_visibility_reveal_all", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.visibility_reveal_all();
     1
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_multires_conform_base(scene: *mut DmScene, mesh_id: u64) -> i32 {
+    catch_ffi_panic("dm_multires_conform_base", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     i32::from(mesh.multires_conform_base())
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_multires_apply_base(scene: *mut DmScene, mesh_id: u64) -> i32 {
+    catch_ffi_panic("dm_multires_apply_base", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     i32::from(mesh.multires_apply_base())
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_multires_rebuild_subdivisions(scene: *mut DmScene, mesh_id: u64, max_levels: u32) -> u32 {
+    catch_ffi_panic("dm_multires_rebuild_subdivisions", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.multires_rebuild_subdivisions(max_levels)
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_edit_make_face(scene: *mut DmScene, mesh_id: u64) -> EditResult {
+    catch_ffi_panic("dm_edit_make_face", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return EditResult::default(); }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return EditResult::default(); };
     mesh.make_edge_or_face()
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_edit_connect_vertex_path(scene: *mut DmScene, mesh_id: u64, v_start: u32, v_end: u32) -> EditResult {
+    catch_ffi_panic("dm_edit_connect_vertex_path", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return EditResult::default(); }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return EditResult::default(); };
     mesh.connect_vertex_path(v_start, v_end)
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_edit_grid_fill(scene: *mut DmScene, mesh_id: u64, span: u32, offset: i32) -> EditResult {
+    catch_ffi_panic("dm_edit_grid_fill", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return EditResult::default(); }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return EditResult::default(); };
     mesh.grid_fill(span, offset)
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_edit_edge_slide(scene: *mut DmScene, mesh_id: u64, factor: f32, clamp: u32, even: u32) -> u32 {
+    catch_ffi_panic("dm_edit_edge_slide", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.edge_slide(factor, clamp != 0, even != 0)
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_edit_loop_cut_multi(scene: *mut DmScene, mesh_id: u64, start_edge: u32, cuts: u32, offset: f32) -> EditResult {
+    catch_ffi_panic("dm_edit_loop_cut_multi", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return EditResult::default(); }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return EditResult::default(); };
     mesh.loop_cut_multi(start_edge, cuts, offset)
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_edit_extrude_individual_faces(scene: *mut DmScene, mesh_id: u64, distance: f32) -> EditResult {
+    catch_ffi_panic("dm_edit_extrude_individual_faces", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return EditResult::default(); }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return EditResult::default(); };
     mesh.extrude_individual_faces(distance)
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_edit_extrude_manifold(scene: *mut DmScene, mesh_id: u64, distance: f32) -> EditResult {
+    catch_ffi_panic("dm_edit_extrude_manifold", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return EditResult::default(); }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return EditResult::default(); };
     mesh.extrude_manifold(distance)
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_edit_dissolve_selected_vertices(scene: *mut DmScene, mesh_id: u64) -> EditResult {
+    catch_ffi_panic("dm_edit_dissolve_selected_vertices", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return EditResult::default(); }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return EditResult::default(); };
     mesh.dissolve_selected_vertices()
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_edit_dissolve_selected_faces(scene: *mut DmScene, mesh_id: u64) -> EditResult {
+    catch_ffi_panic("dm_edit_dissolve_selected_faces", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return EditResult::default(); }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return EditResult::default(); };
     mesh.dissolve_selected_faces()
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_edit_collapse_selected_edges(scene: *mut DmScene, mesh_id: u64) -> EditResult {
+    catch_ffi_panic("dm_edit_collapse_selected_edges", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return EditResult::default(); }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return EditResult::default(); };
     mesh.collapse_selected_edges()
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_edit_edge_split_selected(scene: *mut DmScene, mesh_id: u64) -> EditResult {
+    catch_ffi_panic("dm_edit_edge_split_selected", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return EditResult::default(); }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return EditResult::default(); };
     mesh.edge_split_selected()
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_edit_rip_selected_vertices(scene: *mut DmScene, mesh_id: u64, ox: f32, oy: f32, oz: f32, fill: u32) -> EditResult {
+    catch_ffi_panic("dm_edit_rip_selected_vertices", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return EditResult::default(); }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return EditResult::default(); };
     mesh.rip_selected_vertices([ox, oy, oz], fill != 0)
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_edit_triangulate_faces(scene: *mut DmScene, mesh_id: u64, method: u32) -> EditResult {
+    catch_ffi_panic("dm_edit_triangulate_faces", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return EditResult::default(); }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return EditResult::default(); };
     let m = match method {
@@ -2025,24 +2605,30 @@ pub unsafe extern "C" fn dm_edit_triangulate_faces(scene: *mut DmScene, mesh_id:
         _ => TriangulateMethod::Fixed,
     };
     mesh.triangulate_faces(m)
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_edit_convex_hull(scene: *mut DmScene, mesh_id: u64) -> EditResult {
+    catch_ffi_panic("dm_edit_convex_hull", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return EditResult::default(); }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return EditResult::default(); };
     mesh.convex_hull()
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_edit_symmetrize(scene: *mut DmScene, mesh_id: u64, axis: u32, weld_threshold: f32) -> EditResult {
+    catch_ffi_panic("dm_edit_symmetrize", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return EditResult::default(); }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return EditResult::default(); };
     mesh.symmetrize_mesh(axis, weld_threshold)
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mesh_boolean(scene: *mut DmScene, mesh_a: u64, mesh_b: u64, boolean_op: u32) -> EditResult {
+    catch_ffi_panic("dm_mesh_boolean", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return EditResult::default(); }
     let inner = unsafe { &mut (*scene).inner };
     let Some(geom_b) = inner.get(mesh_b).map(|m| m.geom.clone()) else { return EditResult::default(); };
@@ -2053,6 +2639,7 @@ pub unsafe extern "C" fn dm_mesh_boolean(scene: *mut DmScene, mesh_a: u64, mesh_
         _ => BooleanOp::Union,
     };
     ma.mesh_boolean(&geom_b, op)
+})
 }
 
 #[unsafe(no_mangle)]
@@ -2062,6 +2649,7 @@ pub unsafe extern "C" fn dm_shapekey_add_from_current(
     name_utf8: *const u8,
     name_len: usize,
 ) -> u32 {
+    catch_ffi_panic("dm_shapekey_add_from_current", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return u32::MAX; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return u32::MAX; };
     let name = if name_utf8.is_null() || name_len == 0 {
@@ -2071,42 +2659,53 @@ pub unsafe extern "C" fn dm_shapekey_add_from_current(
         std::str::from_utf8(bytes).unwrap_or("Key")
     };
     mesh.add_shape_key_from_current(name) as u32
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_shapekey_set_weight(scene: *mut DmScene, mesh_id: u64, key_idx: u32, weight: f32) -> i32 {
+    catch_ffi_panic("dm_shapekey_set_weight", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     i32::from(mesh.shape_keys.set_weight(key_idx as usize, weight))
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_shapekey_evaluate(scene: *mut DmScene, mesh_id: u64) -> i32 {
+    catch_ffi_panic("dm_shapekey_evaluate", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     i32::from(mesh.evaluate_shape_keys())
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_shapekey_capture_basis(scene: *mut DmScene, mesh_id: u64) -> i32 {
+    catch_ffi_panic("dm_shapekey_capture_basis", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.shape_keys.capture_basis(&mesh.geom);
     1
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_shapekey_reset_to_basis(scene: *mut DmScene, mesh_id: u64) -> i32 {
+    catch_ffi_panic("dm_shapekey_reset_to_basis", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     i32::from(mesh.shape_keys.reset_to_basis(&mut mesh.geom, &mut mesh.pbvh, &mut mesh.dirty))
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_shapekey_count(scene: *const DmScene, mesh_id: u64) -> u32 {
+    catch_ffi_panic("dm_shapekey_count", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return 0; };
     mesh.shape_keys.keys.len() as u32
+})
 }
 
 #[unsafe(no_mangle)]
@@ -2116,16 +2715,19 @@ pub unsafe extern "C" fn dm_shapekey_set_muted(
     key_idx: u32,
     muted: u32,
 ) -> i32 {
+    catch_ffi_panic("dm_shapekey_set_muted", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     if !mesh.shape_keys.set_muted(key_idx as usize, muted != 0) {
         return 0;
     }
     i32::from(mesh.evaluate_shape_keys())
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_shapekey_remove(scene: *mut DmScene, mesh_id: u64, key_idx: u32) -> i32 {
+    catch_ffi_panic("dm_shapekey_remove", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     if !mesh.shape_keys.remove_key(key_idx as usize) {
@@ -2133,6 +2735,7 @@ pub unsafe extern "C" fn dm_shapekey_remove(scene: *mut DmScene, mesh_id: u64, k
     }
     mesh.evaluate_shape_keys();
     1
+})
 }
 
 #[unsafe(no_mangle)]
@@ -2142,6 +2745,7 @@ pub unsafe extern "C" fn dm_shapekey_bake_mix(
     name_utf8: *const u8,
     name_len: usize,
 ) -> u32 {
+    catch_ffi_panic("dm_shapekey_bake_mix", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return u32::MAX; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return u32::MAX; };
     let name = if name_utf8.is_null() || name_len == 0 {
@@ -2151,6 +2755,7 @@ pub unsafe extern "C" fn dm_shapekey_bake_mix(
         std::str::from_utf8(bytes).unwrap_or("Mix")
     };
     mesh.shape_keys.bake_mix_to_new_key(name).map_or(u32::MAX, |i| i as u32)
+})
 }
 
 #[unsafe(no_mangle)]
@@ -2163,6 +2768,7 @@ pub unsafe extern "C" fn dm_shapekey_get_info(
     out_name_utf8: *mut u8,
     name_cap: usize,
 ) -> i32 {
+    catch_ffi_panic("dm_shapekey_get_info", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return -1; }
     let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return -1; };
     let Some(key) = mesh.shape_keys.keys.get(key_idx as usize) else { return -1; };
@@ -2178,10 +2784,12 @@ pub unsafe extern "C" fn dm_shapekey_get_info(
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_name_utf8, copy_len); }
     }
     copy_len as i32
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_sculpt_layer_add(scene: *mut DmScene, mesh_id: u64, name_utf8: *const u8, name_len: usize) -> u32 {
+    catch_ffi_panic("dm_sculpt_layer_add", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return u32::MAX; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return u32::MAX; };
     let name = if name_utf8.is_null() || name_len == 0 {
@@ -2191,55 +2799,69 @@ pub unsafe extern "C" fn dm_sculpt_layer_add(scene: *mut DmScene, mesh_id: u64, 
         std::str::from_utf8(bytes).unwrap_or("Layer")
     };
     mesh.sculpt_layer_add(name) as u32
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_sculpt_layer_record_active(scene: *mut DmScene, mesh_id: u64) -> i32 {
+    catch_ffi_panic("dm_sculpt_layer_record_active", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     i32::from(mesh.sculpt_layer_record_active())
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_sculpt_layer_set_strength(scene: *mut DmScene, mesh_id: u64, layer_idx: u32, strength: f32) -> i32 {
+    catch_ffi_panic("dm_sculpt_layer_set_strength", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     i32::from(mesh.sculpt_layers.set_strength(layer_idx as usize, strength))
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_sculpt_layer_evaluate(scene: *mut DmScene, mesh_id: u64) -> i32 {
+    catch_ffi_panic("dm_sculpt_layer_evaluate", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     i32::from(mesh.sculpt_layer_evaluate())
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_sculpt_layer_set_muted(scene: *mut DmScene, mesh_id: u64, layer_idx: u32, muted: u32) -> i32 {
+    catch_ffi_panic("dm_sculpt_layer_set_muted", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     i32::from(mesh.sculpt_layers.set_muted(layer_idx as usize, muted != 0))
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_sculpt_layer_merge_down(scene: *mut DmScene, mesh_id: u64, layer_idx: u32) -> i32 {
+    catch_ffi_panic("dm_sculpt_layer_merge_down", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     if !mesh.sculpt_layers.merge_down(layer_idx as usize) {
         return 0;
     }
     i32::from(mesh.sculpt_layer_evaluate())
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_sculpt_layer_bake_all(scene: *mut DmScene, mesh_id: u64) -> i32 {
+    catch_ffi_panic("dm_sculpt_layer_bake_all", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     i32::from(mesh.sculpt_layers.bake_all(&mut mesh.geom, &mut mesh.pbvh, &mut mesh.dirty))
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_sculpt_layer_remove(scene: *mut DmScene, mesh_id: u64, layer_idx: u32) -> i32 {
+    catch_ffi_panic("dm_sculpt_layer_remove", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     if mesh.sculpt_layers.active_layer != Some(layer_idx as usize) {
@@ -2249,10 +2871,12 @@ pub unsafe extern "C" fn dm_sculpt_layer_remove(scene: *mut DmScene, mesh_id: u6
         return 0;
     }
     i32::from(mesh.sculpt_layer_evaluate())
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_sculpt_layer_move(scene: *mut DmScene, mesh_id: u64, from_idx: u32, to_idx: u32) -> i32 {
+    catch_ffi_panic("dm_sculpt_layer_move", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.sculpt_layer_record_active();
@@ -2260,21 +2884,26 @@ pub unsafe extern "C" fn dm_sculpt_layer_move(scene: *mut DmScene, mesh_id: u64,
         return 0;
     }
     i32::from(mesh.sculpt_layer_evaluate())
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_sculpt_layer_set_active(scene: *mut DmScene, mesh_id: u64, layer_idx: u32) -> i32 {
+    catch_ffi_panic("dm_sculpt_layer_set_active", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.sculpt_layer_record_active();
     i32::from(mesh.sculpt_layers.set_active_layer(layer_idx as usize))
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_sculpt_mask_by_face_set(scene: *mut DmScene, mesh_id: u64, face_set_id: i32, value: f32) -> u32 {
+    catch_ffi_panic("dm_sculpt_mask_by_face_set", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     dittomesh_core::sculpt_layers::mask_by_face_set(&mesh.geom, &mut mesh.attrs, &mut mesh.dirty, face_set_id, value)
+})
 }
 
 #[unsafe(no_mangle)]
@@ -2291,6 +2920,7 @@ pub unsafe extern "C" fn dm_sculpt_topology_rake(
     radius: f32,
     strength: f32,
 ) -> u32 {
+    catch_ffi_panic("dm_sculpt_topology_rake", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     dittomesh_core::sculpt_layers::sculpt_topology_rake(
@@ -2303,43 +2933,54 @@ pub unsafe extern "C" fn dm_sculpt_topology_rake(
         radius,
         strength,
     )
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_sculpt_mask_by_cavity(scene: *mut DmScene, mesh_id: u64, factor: f32, invert: u32) -> u32 {
+    catch_ffi_panic("dm_sculpt_mask_by_cavity", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.mask_by_cavity(factor, invert != 0)
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_sculpt_mask_by_normal(scene: *mut DmScene, mesh_id: u64, nx: f32, ny: f32, nz: f32, power: f32) -> u32 {
+    catch_ffi_panic("dm_sculpt_mask_by_normal", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.mask_by_normal([nx, ny, nz], power)
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_uv_unwrap_lscm(scene: *mut DmScene, mesh_id: u64, margin: f32, relax_iters: u32) -> u32 {
+    catch_ffi_panic("dm_uv_unwrap_lscm", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.uv_unwrap_lscm(margin, relax_iters)
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_uv_smart_project(scene: *mut DmScene, mesh_id: u64, angle_limit_rad: f32, margin: f32) -> u32 {
+    catch_ffi_panic("dm_uv_smart_project", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.push_undo_snapshot("Smart UV Project");
     mesh.uv_smart_project(angle_limit_rad, margin)
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_uv_relax(scene: *mut DmScene, mesh_id: u64, iterations: u32) -> u32 {
+    catch_ffi_panic("dm_uv_relax", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.push_undo_snapshot("Relax UVs");
     mesh.uv_relax_minimize_stretch(iterations)
+})
 }
 
 pub struct DmTextureSet {
@@ -2389,48 +3030,60 @@ pub unsafe extern "C" fn dm_sculpt_transform(
     ax: f32, ay: f32, az: f32, angle_rad: f32,
     sx: f32, sy: f32, sz: f32,
 ) -> u32 {
+    catch_ffi_panic("dm_sculpt_transform", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.sculpt_transform([px, py, pz], [tx, ty, tz], [ax, ay, az], angle_rad, [sx, sy, sz])
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_sculpt_dyntopo_flood_fill(
     scene: *mut DmScene, mesh_id: u64, target_edge_length: f32, max_passes: u32,
 ) -> EditResult {
+    catch_ffi_panic("dm_sculpt_dyntopo_flood_fill", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return EditResult::default(); }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return EditResult::default(); };
     mesh.dyntopo_detail_flood_fill(target_edge_length, max_passes)
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_edit_offset_edge_loop_slide(scene: *mut DmScene, mesh_id: u64, factor: f32) -> EditResult {
+    catch_ffi_panic("dm_edit_offset_edge_loop_slide", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return EditResult::default(); }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return EditResult::default(); };
     mesh.offset_edge_loop_slide(factor)
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_edit_smooth_vertices(scene: *mut DmScene, mesh_id: u64, factor: f32, iterations: u32) -> u32 {
+    catch_ffi_panic("dm_edit_smooth_vertices", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.push_undo_snapshot("Smooth Vertices");
     mesh.edit_smooth_vertices(factor, iterations, [true, true, true])
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_edit_laplacian_smooth(scene: *mut DmScene, mesh_id: u64, lambda: f32, iterations: u32, preserve_volume: u32) -> u32 {
+    catch_ffi_panic("dm_edit_laplacian_smooth", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.push_undo_snapshot("Laplacian Smooth");
     mesh.edit_laplacian_smooth(lambda, iterations, preserve_volume != 0)
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_edit_wireframe_faces(scene: *mut DmScene, mesh_id: u64, thickness: f32, depth: f32) -> EditResult {
+    catch_ffi_panic("dm_edit_wireframe_faces", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return EditResult::default(); }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return EditResult::default(); };
     mesh.edit_wireframe_faces(thickness, depth)
+})
 }
 
 #[unsafe(no_mangle)]
@@ -2439,19 +3092,23 @@ pub unsafe extern "C" fn dm_edit_custom_normals(
     scene: *mut DmScene, mesh_id: u64, op: u32,
     tx: f32, ty: f32, tz: f32, ax: f32, ay: f32, az: f32, angle_rad: f32,
 ) -> u32 {
+    catch_ffi_panic("dm_edit_custom_normals", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     use dittomesh_core::CustomNormalOp::*;
     let cop = match op { 1 => AverageAreaWeighted, 2 => PointToTarget, 3 => Rotate, 4 => Reset, _ => SetFromFaces };
     mesh.edit_custom_normals(cop, [tx, ty, tz], [ax, ay, az], angle_rad)
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_uv_unwrap_slim(scene: *mut DmScene, mesh_id: u64, iterations: u32, margin: f32) -> u32 {
+    catch_ffi_panic("dm_uv_unwrap_slim", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.push_undo_snapshot("SLIM UV Unwrap");
     mesh.uv_unwrap_slim(iterations, margin) as u32
+})
 }
 
 #[unsafe(no_mangle)]
@@ -2462,54 +3119,68 @@ pub unsafe extern "C" fn dm_uv_unwrap_pelt(
     margin: f32,
     stretcher_tension: f32,
 ) -> u32 {
+    catch_ffi_panic("dm_uv_unwrap_pelt", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.uv_unwrap_pelt(iterations, margin, stretcher_tension) as u32
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_uv_lightmap_pack(scene: *mut DmScene, mesh_id: u64, margin: f32) -> u32 {
+    catch_ffi_panic("dm_uv_lightmap_pack", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.uv_lightmap_pack(margin) as u32
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_uv_follow_active_quads(scene: *mut DmScene, mesh_id: u64, active_face: u32) -> u32 {
+    catch_ffi_panic("dm_uv_follow_active_quads", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.uv_follow_active_quads(active_face) as u32
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_uv_auto_seams(scene: *mut DmScene, mesh_id: u64, angle_deg: f32) -> u32 {
+    catch_ffi_panic("dm_uv_auto_seams", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.push_undo_snapshot("Auto UV Seams");
     mesh.uv_auto_seams(angle_deg)
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_uv_seams_from_islands(scene: *mut DmScene, mesh_id: u64) -> u32 {
+    catch_ffi_panic("dm_uv_seams_from_islands", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.push_undo_snapshot("Seams From Islands");
     mesh.uv_seams_from_islands()
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_uv_pack_udim(scene: *mut DmScene, mesh_id: u64, tile_count: u32, margin: f32) -> u32 {
+    catch_ffi_panic("dm_uv_pack_udim", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.push_undo_snapshot("Pack UVs");
     mesh.uv_pack_udim(tile_count, margin) as u32
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_uv_average_islands_scale(scene: *mut DmScene, mesh_id: u64) -> u32 {
+    catch_ffi_panic("dm_uv_average_islands_scale", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.uv_average_islands_scale() as u32
+})
 }
 
 #[unsafe(no_mangle)]
@@ -2518,10 +3189,12 @@ pub unsafe extern "C" fn dm_uv_sculpt_dab(
     scene: *mut DmScene, mesh_id: u64, brush: u32,
     cu: f32, cv: f32, du: f32, dv: f32, radius: f32, strength: f32, falloff: u32, lock_borders: u32,
 ) -> u32 {
+    catch_ffi_panic("dm_uv_sculpt_dab", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     let b = match brush { 1 => dittomesh_core::UvSculptBrush::Relax, 2 => dittomesh_core::UvSculptBrush::Pinch, _ => dittomesh_core::UvSculptBrush::Grab };
     mesh.uv_sculpt_dab(b, [cu, cv], [du, dv], radius, strength, falloff_from_u32(falloff), lock_borders != 0) as u32
+})
 }
 
 #[unsafe(no_mangle)]
@@ -2533,6 +3206,7 @@ pub unsafe extern "C" fn dm_paint_vertex_dab(
     r: f32, g: f32, b: f32, a: f32,
     radius: f32, strength: f32, symmetry: u32,
 ) -> u32 {
+    catch_ffi_panic("dm_paint_vertex_dab", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     let params = dittomesh_core::PaintBrushParams {
@@ -2546,6 +3220,7 @@ pub unsafe extern "C" fn dm_paint_vertex_dab(
         ..Default::default()
     };
     mesh.vertex_paint_dab([cx, cy, cz], [nx, ny, nz], [0.0; 3], params, None)
+})
 }
 
 #[unsafe(no_mangle)]
@@ -2557,10 +3232,12 @@ pub unsafe extern "C" fn dm_paint_vertex_gradient(
     r1: f32, g1: f32, b1: f32, a1: f32,
     gradient_kind: u32, strength: f32, blend_mode: u32,
 ) -> u32 {
+    catch_ffi_panic("dm_paint_vertex_gradient", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     let gk = if gradient_kind == 1 { dittomesh_core::GradientKind::Radial } else { dittomesh_core::GradientKind::Linear };
     mesh.vertex_paint_gradient([p0x, p0y, p0z], [p1x, p1y, p1z], [r0, g0, b0, a0], [r1, g1, b1, a1], gk, strength, paint_blend_from_u32(blend_mode))
+})
 }
 
 #[unsafe(no_mangle)]
@@ -2568,32 +3245,40 @@ pub unsafe extern "C" fn dm_paint_vertex_dirty_colors(
     scene: *mut DmScene, mesh_id: u64,
     blur_strength: f32, blur_iterations: u32, highlight_angle_rad: f32, dirt_angle_rad: f32, dirt_only: u32,
 ) -> u32 {
+    catch_ffi_panic("dm_paint_vertex_dirty_colors", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.vertex_paint_dirty_colors(blur_strength, blur_iterations, highlight_angle_rad, dirt_angle_rad, dirt_only != 0)
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_texture_set_create(width: u32, height: u32, r: f32, g: f32, b: f32, a: f32) -> *mut DmTextureSet {
+    catch_ffi_panic("dm_texture_set_create", FfiFallback::ffi_fallback(), || {
     Box::into_raw(Box::new(DmTextureSet {
         inner: dittomesh_core::UdimTextureSet::new_single(width, height, [r, g, b, a]),
     }))
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_texture_set_destroy(tex: *mut DmTextureSet) {
+    catch_ffi_panic("dm_texture_set_destroy", FfiFallback::ffi_fallback(), || {
     if !tex.is_null() {
         drop(unsafe { Box::from_raw(tex) });
     }
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_texture_set_add_tile(
     tex: *mut DmTextureSet, udim: u32, width: u32, height: u32, r: f32, g: f32, b: f32, a: f32,
 ) -> i32 {
+    catch_ffi_panic("dm_texture_set_add_tile", FfiFallback::ffi_fallback(), || {
     if tex.is_null() { return 0; }
     unsafe { (*tex).inner.add_tile(udim, width, height, [r, g, b, a]); }
     1
+})
 }
 
 #[unsafe(no_mangle)]
@@ -2605,6 +3290,7 @@ pub unsafe extern "C" fn dm_paint_texture_3d_dab(
     r: f32, g: f32, b: f32, a: f32,
     radius: f32, strength: f32, symmetry: u32,
 ) -> u32 {
+    catch_ffi_panic("dm_paint_texture_3d_dab", FfiFallback::ffi_fallback(), || {
     if scene.is_null() || tex.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return 0; };
     let params = dittomesh_core::PaintBrushParams {
@@ -2618,25 +3304,30 @@ pub unsafe extern "C" fn dm_paint_texture_3d_dab(
         ..Default::default()
     };
     mesh.texture_paint_3d_dab(unsafe { &mut (*tex).inner }, [cx, cy, cz], [nx, ny, nz], params, None)
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_paint_texture_dilate_seams(
     scene: *const DmScene, mesh_id: u64, tex: *mut DmTextureSet, margin_px: u32,
 ) -> i32 {
+    catch_ffi_panic("dm_paint_texture_dilate_seams", FfiFallback::ffi_fallback(), || {
     if scene.is_null() || tex.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return 0; };
     mesh.dilate_uv_seams(unsafe { &mut (*tex).inner }, margin_px);
     1
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_paint_bake_vertex_to_texture(
     scene: *const DmScene, mesh_id: u64, tex: *mut DmTextureSet, seam_bleed_px: u32,
 ) -> u32 {
+    catch_ffi_panic("dm_paint_bake_vertex_to_texture", FfiFallback::ffi_fallback(), || {
     if scene.is_null() || tex.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return 0; };
     mesh.bake_vertex_colors_to_texture(unsafe { &mut (*tex).inner }, seam_bleed_px)
+})
 }
 
 #[unsafe(no_mangle)]
@@ -2649,6 +3340,7 @@ pub unsafe extern "C" fn dm_weight_paint_dab(
     target_weight: f32, radius: f32, strength: f32,
     auto_normalize: u32, x_mirror: u32,
 ) -> u32 {
+    catch_ffi_panic("dm_weight_paint_dab", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     let params = dittomesh_core::WeightBrushParams {
@@ -2665,6 +3357,7 @@ pub unsafe extern "C" fn dm_weight_paint_dab(
         ..Default::default()
     };
     mesh.weight_paint_dab([cx, cy, cz], [nx, ny, nz], [0.0; 3], &params)
+})
 }
 
 /// Writes a Blender-style weight-paint heatmap (`0.0` blue -> `0.25` cyan -> `0.5` green -> `0.75` yellow -> `1.0` red)
@@ -2675,6 +3368,7 @@ pub unsafe extern "C" fn dm_weight_preview_to_color0(
     mesh_id: u64,
     group_id: i32,
 ) -> i32 {
+    catch_ffi_panic("dm_weight_preview_to_color0", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     let vc = mesh.geom.vertex_count();
@@ -2716,6 +3410,7 @@ pub unsafe extern "C" fn dm_weight_preview_to_color0(
     );
     mesh.dirty.attribute_generation = mesh.dirty.attribute_generation.wrapping_add(1);
     1
+})
 }
 
 #[unsafe(no_mangle)]
@@ -2725,51 +3420,63 @@ pub unsafe extern "C" fn dm_weight_paint_gradient(
     p0x: f32, p0y: f32, p0z: f32, p1x: f32, p1y: f32, p1z: f32,
     w0: f32, w1: f32, gradient_kind: u32, strength: f32, blend_mode: u32, auto_normalize: u32,
 ) -> u32 {
+    catch_ffi_panic("dm_weight_paint_gradient", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     let gk = if gradient_kind == 1 { dittomesh_core::GradientKind::Radial } else { dittomesh_core::GradientKind::Linear };
     mesh.weight_paint_gradient(group, [p0x, p0y, p0z], [p1x, p1y, p1z], w0, w1, gk, strength, weight_blend_from_u32(blend_mode), auto_normalize != 0)
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_weight_normalize_all(scene: *mut DmScene, mesh_id: u64, lock_active_group: i32) -> u32 {
+    catch_ffi_panic("dm_weight_normalize_all", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.weight_normalize_all(if lock_active_group >= 0 { Some(lock_active_group as u16) } else { None })
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_weight_mirror_group(
     scene: *mut DmScene, mesh_id: u64, src_group: u16, dst_group: u16, auto_normalize: u32,
 ) -> u32 {
+    catch_ffi_panic("dm_weight_mirror_group", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.weight_mirror_group(src_group, dst_group, auto_normalize != 0)
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_weight_smooth(
     scene: *mut DmScene, mesh_id: u64, group: u16, factor: f32, iterations: u32, expand: f32,
 ) -> u32 {
+    catch_ffi_panic("dm_weight_smooth", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.weight_smooth(group, factor, iterations, expand)
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_weight_limit_total(scene: *mut DmScene, mesh_id: u64, max_influences: u32) -> u32 {
+    catch_ffi_panic("dm_weight_limit_total", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.weight_limit_total(max_influences as usize)
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_weight_transfer(scene: *mut DmScene, src_mesh_id: u64, dst_mesh_id: u64) -> u32 {
+    catch_ffi_panic("dm_weight_transfer", FfiFallback::ffi_fallback(), || {
     if scene.is_null() || src_mesh_id == dst_mesh_id { return 0; }
     let inner = unsafe { &mut (*scene).inner };
     let Some(src_clone) = inner.get(src_mesh_id).map(|m| (m.geom.clone(), m.attrs.clone())) else { return 0; };
     let Some(dst) = inner.get_mut(dst_mesh_id) else { return 0; };
     dittomesh_core::weight_paint::weight_transfer(&src_clone.0, &src_clone.1, &dst.geom, &mut dst.attrs)
+})
 }
 
 // ============================================================================
@@ -2782,16 +3489,20 @@ pub struct DmSkeleton {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn dm_skeleton_create() -> *mut DmSkeleton {
+    catch_ffi_panic("dm_skeleton_create", FfiFallback::ffi_fallback(), || {
     Box::into_raw(Box::new(DmSkeleton {
         inner: dittomesh_core::Skeleton::new("Skeleton"),
     }))
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_skeleton_destroy(skel: *mut DmSkeleton) {
+    catch_ffi_panic("dm_skeleton_destroy", FfiFallback::ffi_fallback(), || {
     if !skel.is_null() {
         drop(unsafe { Box::from_raw(skel) });
     }
+})
 }
 
 #[unsafe(no_mangle)]
@@ -2800,29 +3511,36 @@ pub unsafe extern "C" fn dm_skeleton_add_bone(
     skel: *mut DmSkeleton, parent_or_neg1: i32,
     hx: f32, hy: f32, hz: f32, tx: f32, ty: f32, tz: f32, roll: f32,
 ) -> u16 {
+    catch_ffi_panic("dm_skeleton_add_bone", FfiFallback::ffi_fallback(), || {
     if skel.is_null() { return u16::MAX; }
     let s = unsafe { &mut (*skel).inner };
     let parent = if parent_or_neg1 >= 0 { Some(parent_or_neg1 as u16) } else { None };
     let idx = s.bones.len();
     s.add_bone(format!("Bone.{idx}"), parent, [hx, hy, hz], [tx, ty, tz], roll)
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_skeleton_subdivide_bone(skel: *mut DmSkeleton, bone_id: u16, cuts: u32) -> u32 {
+    catch_ffi_panic("dm_skeleton_subdivide_bone", FfiFallback::ffi_fallback(), || {
     if skel.is_null() { return 0; }
     unsafe { (*skel).inner.subdivide_bone(bone_id, cuts).len() as u32 }
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_skeleton_symmetrize_x(skel: *mut DmSkeleton) -> u32 {
+    catch_ffi_panic("dm_skeleton_symmetrize_x", FfiFallback::ffi_fallback(), || {
     if skel.is_null() { return 0; }
     unsafe { (*skel).inner.symmetrize_x() }
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_skeleton_recalculate_roll(
     skel: *mut DmSkeleton, mode: u32, cx: f32, cy: f32, cz: f32,
 ) -> u32 {
+    catch_ffi_panic("dm_skeleton_recalculate_roll", FfiFallback::ffi_fallback(), || {
     if skel.is_null() { return 0; }
     let m = match mode {
         0 => dittomesh_core::RollRecalcMode::GlobalPosX,
@@ -2834,6 +3552,7 @@ pub unsafe extern "C" fn dm_skeleton_recalculate_roll(
         _ => dittomesh_core::RollRecalcMode::Cursor,
     };
     unsafe { (*skel).inner.recalculate_roll(m, [cx, cy, cz]) }
+})
 }
 
 #[unsafe(no_mangle)]
@@ -2842,6 +3561,7 @@ pub unsafe extern "C" fn dm_skeleton_set_pose_trs(
     skel: *mut DmSkeleton, bone_id: u16,
     tx: f32, ty: f32, tz: f32, rx: f32, ry: f32, rz: f32, rw: f32, sx: f32, sy: f32, sz: f32,
 ) -> i32 {
+    catch_ffi_panic("dm_skeleton_set_pose_trs", FfiFallback::ffi_fallback(), || {
     if skel.is_null() { return 0; }
     let s = unsafe { &mut (*skel).inner };
     let Some(b) = s.bones.get_mut(bone_id as usize) else { return 0; };
@@ -2849,6 +3569,7 @@ pub unsafe extern "C" fn dm_skeleton_set_pose_trs(
     b.pose_rotation = [rx, ry, rz, rw];
     b.pose_scale = [sx, sy, sz];
     1
+})
 }
 
 #[unsafe(no_mangle)]
@@ -2860,6 +3581,7 @@ pub unsafe extern "C" fn dm_skeleton_set_ik_limits(
     max_x: f32, max_y: f32, max_z: f32,
     stiff_x: f32, stiff_y: f32, stiff_z: f32,
 ) -> i32 {
+    catch_ffi_panic("dm_skeleton_set_ik_limits", FfiFallback::ffi_fallback(), || {
     if skel.is_null() { return 0; }
     let s = unsafe { &mut (*skel).inner };
     let Some(b) = s.bones.get_mut(bone_id as usize) else { return 0; };
@@ -2871,6 +3593,7 @@ pub unsafe extern "C" fn dm_skeleton_set_ik_limits(
         stiffness: [stiff_x, stiff_y, stiff_z],
     };
     1
+})
 }
 
 #[unsafe(no_mangle)]
@@ -2881,6 +3604,7 @@ pub unsafe extern "C" fn dm_skeleton_add_ik_constraint(
     has_pole: u32, px: f32, py: f32, pz: f32,
     chain_len: u32, iterations: u32, allow_stretch: u32, influence: f32,
 ) -> i32 {
+    catch_ffi_panic("dm_skeleton_add_ik_constraint", FfiFallback::ffi_fallback(), || {
     if skel.is_null() { return 0; }
     let s = unsafe { &mut (*skel).inner };
     let Some(b) = s.bones.get_mut(tip_bone as usize) else { return 0; };
@@ -2893,6 +3617,7 @@ pub unsafe extern "C" fn dm_skeleton_add_ik_constraint(
         influence,
     });
     1
+})
 }
 
 #[unsafe(no_mangle)]
@@ -2901,6 +3626,7 @@ pub unsafe extern "C" fn dm_skeleton_add_floor_constraint(
     skel: *mut DmSkeleton, bone_id: u16,
     ox: f32, oy: f32, oz: f32, nx: f32, ny: f32, nz: f32, offset: f32, influence: f32,
 ) -> i32 {
+    catch_ffi_panic("dm_skeleton_add_floor_constraint", FfiFallback::ffi_fallback(), || {
     if skel.is_null() { return 0; }
     let s = unsafe { &mut (*skel).inner };
     let Some(b) = s.bones.get_mut(bone_id as usize) else { return 0; };
@@ -2911,6 +3637,7 @@ pub unsafe extern "C" fn dm_skeleton_add_floor_constraint(
         influence,
     });
     1
+})
 }
 
 #[unsafe(no_mangle)]
@@ -2920,6 +3647,7 @@ pub unsafe extern "C" fn dm_skeleton_set_bbone(
     curve_in_x: f32, curve_in_z: f32, curve_out_x: f32, curve_out_z: f32,
     ease_in: f32, ease_out: f32,
 ) -> i32 {
+    catch_ffi_panic("dm_skeleton_set_bbone", FfiFallback::ffi_fallback(), || {
     if skel.is_null() { return 0; }
     let s = unsafe { &mut (*skel).inner };
     let Some(b) = s.bones.get_mut(bone_id as usize) else { return 0; };
@@ -2931,22 +3659,26 @@ pub unsafe extern "C" fn dm_skeleton_set_bbone(
     b.bbone.ease_in = ease_in;
     b.bbone.ease_out = ease_out;
     1
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_skeleton_compute_envelope_weights(
     skel: *const DmSkeleton, scene: *mut DmScene, mesh_id: u64,
 ) -> i32 {
+    catch_ffi_panic("dm_skeleton_compute_envelope_weights", FfiFallback::ffi_fallback(), || {
     if skel.is_null() || scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     let ok = unsafe { (*skel).inner.compute_envelope_weights(&mesh.geom, &mut mesh.attrs) };
     if ok { mesh.skin.capture_rest_pose(&mesh.geom); 1 } else { 0 }
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_skeleton_evaluate_and_skin(
     skel: *const DmSkeleton, scene: *mut DmScene, mesh_id: u64, use_dqs: u32,
 ) -> i32 {
+    catch_ffi_panic("dm_skeleton_evaluate_and_skin", FfiFallback::ffi_fallback(), || {
     if skel.is_null() || scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     let pose = unsafe { (*skel).inner.evaluate() };
@@ -2961,12 +3693,14 @@ pub unsafe extern "C" fn dm_skeleton_evaluate_and_skin(
     } else {
         0
     }
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_skeleton_deform_bbones(
     skel: *const DmSkeleton, scene: *mut DmScene, mesh_id: u64,
 ) -> i32 {
+    catch_ffi_panic("dm_skeleton_deform_bbones", FfiFallback::ffi_fallback(), || {
     if skel.is_null() || scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     let s = unsafe { &(*skel).inner };
@@ -2978,6 +3712,7 @@ pub unsafe extern "C" fn dm_skeleton_deform_bbones(
     } else {
         0
     }
+})
 }
 
 // ============================================================================
@@ -2990,40 +3725,49 @@ pub struct DmMaterialGraph {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn dm_mat_graph_create() -> *mut DmMaterialGraph {
+    catch_ffi_panic("dm_mat_graph_create", FfiFallback::ffi_fallback(), || {
     Box::into_raw(Box::new(DmMaterialGraph {
         inner: dittomesh_core::MaterialGraph::new("ProceduralGraph"),
     }))
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mat_graph_destroy(graph: *mut DmMaterialGraph) {
+    catch_ffi_panic("dm_mat_graph_destroy", FfiFallback::ffi_fallback(), || {
     if !graph.is_null() {
         drop(unsafe { Box::from_raw(graph) });
     }
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mat_graph_add_perlin(graph: *mut DmMaterialGraph, scale: u32, seed: u32) -> u32 {
+    catch_ffi_panic("dm_mat_graph_add_perlin", FfiFallback::ffi_fallback(), || {
     if graph.is_null() { return u32::MAX; }
     let g = unsafe { &mut (*graph).inner };
     g.add_node("Perlin", dittomesh_core::GraphNodeOp::PerlinNoise { scale, seed }) as u32
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mat_graph_add_fbm(
     graph: *mut DmMaterialGraph, scale: u32, octaves: u32, persistence: f32, ridged: u32, seed: u32,
 ) -> u32 {
+    catch_ffi_panic("dm_mat_graph_add_fbm", FfiFallback::ffi_fallback(), || {
     if graph.is_null() { return u32::MAX; }
     let g = unsafe { &mut (*graph).inner };
     g.add_node("Fbm", dittomesh_core::GraphNodeOp::FbmNoise {
         scale, octaves, persistence, ridged: ridged != 0, seed,
     }) as u32
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mat_graph_add_voronoi(
     graph: *mut DmMaterialGraph, scale: u32, jitter: f32, mode: u32, seed: u32,
 ) -> u32 {
+    catch_ffi_panic("dm_mat_graph_add_voronoi", FfiFallback::ffi_fallback(), || {
     if graph.is_null() { return u32::MAX; }
     let m = match mode {
         0 => dittomesh_core::VoronoiMode::F1,
@@ -3033,6 +3777,7 @@ pub unsafe extern "C" fn dm_mat_graph_add_voronoi(
     };
     let g = unsafe { &mut (*graph).inner };
     g.add_node("Voronoi", dittomesh_core::GraphNodeOp::Voronoi { scale, jitter, mode: m, seed }) as u32
+})
 }
 
 #[unsafe(no_mangle)]
@@ -3041,26 +3786,31 @@ pub unsafe extern "C" fn dm_mat_graph_add_tile_generator(
     graph: *mut DmMaterialGraph, cols: u32, rows: u32, offset_row: f32,
     gap_x: f32, gap_y: f32, bevel: f32, luminance_random: f32, slope_random: f32, seed: u32,
 ) -> u32 {
+    catch_ffi_panic("dm_mat_graph_add_tile_generator", FfiFallback::ffi_fallback(), || {
     if graph.is_null() { return u32::MAX; }
     let g = unsafe { &mut (*graph).inner };
     g.add_node("TileGen", dittomesh_core::GraphNodeOp::TileGenerator {
         cols, rows, offset_row, gap_x, gap_y, bevel, luminance_random, slope_random, seed,
     }) as u32
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mat_graph_add_flood_fill(
     graph: *mut DmMaterialGraph, input: u32, threshold: f32,
 ) -> u32 {
+    catch_ffi_panic("dm_mat_graph_add_flood_fill", FfiFallback::ffi_fallback(), || {
     if graph.is_null() { return u32::MAX; }
     let g = unsafe { &mut (*graph).inner };
     g.add_node("FloodFill", dittomesh_core::GraphNodeOp::FloodFill { input: input as usize, threshold }) as u32
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mat_graph_add_flood_fill_random(
     graph: *mut DmMaterialGraph, flood_fill: u32, color: u32, seed: u32,
 ) -> u32 {
+    catch_ffi_panic("dm_mat_graph_add_flood_fill_random", FfiFallback::ffi_fallback(), || {
     if graph.is_null() { return u32::MAX; }
     let g = unsafe { &mut (*graph).inner };
     let op = if color != 0 {
@@ -3069,12 +3819,14 @@ pub unsafe extern "C" fn dm_mat_graph_add_flood_fill_random(
         dittomesh_core::GraphNodeOp::FloodFillToRandomGrayscale { flood_fill: flood_fill as usize, seed }
     };
     g.add_node("FFRandom", op) as u32
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mat_graph_add_distance(
     graph: *mut DmMaterialGraph, mask: u32, source_or_neg1: i32, max_distance: f32, combine_source: u32,
 ) -> u32 {
+    catch_ffi_panic("dm_mat_graph_add_distance", FfiFallback::ffi_fallback(), || {
     if graph.is_null() { return u32::MAX; }
     let g = unsafe { &mut (*graph).inner };
     g.add_node("Distance", dittomesh_core::GraphNodeOp::Distance {
@@ -3083,23 +3835,27 @@ pub unsafe extern "C" fn dm_mat_graph_add_distance(
         max_distance,
         combine_source: combine_source != 0,
     }) as u32
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mat_graph_add_edge_detect(
     graph: *mut DmMaterialGraph, input: u32, edge_width: f32, roundness: f32, invert: u32,
 ) -> u32 {
+    catch_ffi_panic("dm_mat_graph_add_edge_detect", FfiFallback::ffi_fallback(), || {
     if graph.is_null() { return u32::MAX; }
     let g = unsafe { &mut (*graph).inner };
     g.add_node("EdgeDetect", dittomesh_core::GraphNodeOp::EdgeDetect {
         input: input as usize, edge_width, roundness, invert: invert != 0,
     }) as u32
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mat_graph_add_slope_blur(
     graph: *mut DmMaterialGraph, input: u32, slope: u32, intensity: f32, samples: u32, mode: u32,
 ) -> u32 {
+    catch_ffi_panic("dm_mat_graph_add_slope_blur", FfiFallback::ffi_fallback(), || {
     if graph.is_null() { return u32::MAX; }
     let m = match mode {
         1 => dittomesh_core::SlopeBlurMode::Min,
@@ -3110,12 +3866,14 @@ pub unsafe extern "C" fn dm_mat_graph_add_slope_blur(
     g.add_node("SlopeBlur", dittomesh_core::GraphNodeOp::SlopeBlur {
         input: input as usize, slope: slope as usize, intensity, samples, mode: m,
     }) as u32
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mat_graph_add_blend(
     graph: *mut DmMaterialGraph, base: u32, top: u32, mask_or_neg1: i32, mode: u32, opacity: f32,
 ) -> u32 {
+    catch_ffi_panic("dm_mat_graph_add_blend", FfiFallback::ffi_fallback(), || {
     if graph.is_null() { return u32::MAX; }
     let g = unsafe { &mut (*graph).inner };
     g.add_node("Blend", dittomesh_core::GraphNodeOp::Blend {
@@ -3125,6 +3883,7 @@ pub unsafe extern "C" fn dm_mat_graph_add_blend(
         mode: dittomesh_core::LayerBlendMode::from_u32(mode),
         opacity,
     }) as u32
+})
 }
 
 #[unsafe(no_mangle)]
@@ -3132,44 +3891,52 @@ pub unsafe extern "C" fn dm_mat_graph_add_blend(
 pub unsafe extern "C" fn dm_mat_graph_add_levels(
     graph: *mut DmMaterialGraph, input: u32, in_low: f32, in_high: f32, in_mid: f32, out_low: f32, out_high: f32,
 ) -> u32 {
+    catch_ffi_panic("dm_mat_graph_add_levels", FfiFallback::ffi_fallback(), || {
     if graph.is_null() { return u32::MAX; }
     let g = unsafe { &mut (*graph).inner };
     g.add_node("Levels", dittomesh_core::GraphNodeOp::Levels {
         input: input as usize, in_low, in_mid, in_high, out_low, out_high,
     }) as u32
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mat_graph_add_histogram_scan(
     graph: *mut DmMaterialGraph, input: u32, position: f32, contrast: f32,
 ) -> u32 {
+    catch_ffi_panic("dm_mat_graph_add_histogram_scan", FfiFallback::ffi_fallback(), || {
     if graph.is_null() { return u32::MAX; }
     let g = unsafe { &mut (*graph).inner };
     g.add_node("HistScan", dittomesh_core::GraphNodeOp::HistogramScan {
         input: input as usize, position, contrast,
     }) as u32
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mat_graph_add_height_to_normal(
     graph: *mut DmMaterialGraph, input: u32, strength: f32,
 ) -> u32 {
+    catch_ffi_panic("dm_mat_graph_add_height_to_normal", FfiFallback::ffi_fallback(), || {
     if graph.is_null() { return u32::MAX; }
     let g = unsafe { &mut (*graph).inner };
     g.add_node("HeightToNormal", dittomesh_core::GraphNodeOp::HeightToNormal {
         input: input as usize, strength,
     }) as u32
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mat_graph_set_custom_output(
     graph: *mut DmMaterialGraph, name: *const std::ffi::c_char, node_id: u32,
 ) -> i32 {
+    catch_ffi_panic("dm_mat_graph_set_custom_output", FfiFallback::ffi_fallback(), || {
     if graph.is_null() || name.is_null() { return 0; }
     let Ok(cname) = (unsafe { std::ffi::CStr::from_ptr(name) }).to_str() else { return 0; };
     let g = unsafe { &mut (*graph).inner };
     g.out_custom.insert(cname.to_string(), node_id as usize);
     1
+})
 }
 
 #[unsafe(no_mangle)]
@@ -3178,6 +3945,7 @@ pub unsafe extern "C" fn dm_mat_graph_set_outputs(
     graph: *mut DmMaterialGraph,
     base_color: i32, metallic: i32, roughness: i32, height: i32, normal: i32, ao: i32, emissive: i32,
 ) -> i32 {
+    catch_ffi_panic("dm_mat_graph_set_outputs", FfiFallback::ffi_fallback(), || {
     if graph.is_null() { return 0; }
     let g = unsafe { &mut (*graph).inner };
     let opt = |v: i32| if v >= 0 { Some(v as usize) } else { None };
@@ -3189,6 +3957,7 @@ pub unsafe extern "C" fn dm_mat_graph_set_outputs(
     g.out_ao = opt(ao);
     g.out_emissive = opt(emissive);
     1
+})
 }
 
 // ============================================================================
@@ -3201,41 +3970,50 @@ pub struct DmMaterialStack {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn dm_mat_stack_create(width: u32, height: u32) -> *mut DmMaterialStack {
+    catch_ffi_panic("dm_mat_stack_create", FfiFallback::ffi_fallback(), || {
     Box::into_raw(Box::new(DmMaterialStack {
         inner: dittomesh_core::MaterialLayerStack::new(width, height),
     }))
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mat_stack_destroy(stack: *mut DmMaterialStack) {
+    catch_ffi_panic("dm_mat_stack_destroy", FfiFallback::ffi_fallback(), || {
     if !stack.is_null() {
         drop(unsafe { Box::from_raw(stack) });
     }
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mat_stack_bake_vertex_colors(
     stack: *mut DmMaterialStack, scene: *const DmScene, mesh_id: u64, layer_id: u32,
 ) -> i32 {
+    catch_ffi_panic("dm_mat_stack_bake_vertex_colors", FfiFallback::ffi_fallback(), || {
     if stack.is_null() || scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return 0; };
     if unsafe { (*stack).inner.bake_vertex_colors_to_layer(mesh, layer_id) } { 1 } else { 0 }
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mat_stack_sync_uv_gutter(
     stack: *mut DmMaterialStack, scene: *const DmScene, mesh_id: u64,
 ) -> i32 {
+    catch_ffi_panic("dm_mat_stack_sync_uv_gutter", FfiFallback::ffi_fallback(), || {
     if stack.is_null() || scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return 0; };
     unsafe { (*stack).inner.sync_uv_gutter(mesh) };
     1
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mat_stack_bake_mesh_maps(
     stack: *mut DmMaterialStack, scene: *mut DmScene, mesh_id: u64, ao_rays: u32, seam_dilation_px: u32,
 ) -> i32 {
+    catch_ffi_panic("dm_mat_stack_bake_mesh_maps", FfiFallback::ffi_fallback(), || {
     if stack.is_null() || scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     let st = unsafe { &mut (*stack).inner };
@@ -3251,6 +4029,7 @@ pub unsafe extern "C" fn dm_mat_stack_bake_mesh_maps(
     );
     st.set_mesh_maps(maps);
     1
+})
 }
 
 /// High-Poly -> Low-Poly Mesh Map Baker (Tangent Normal, AO, Curvature, World Normal, Bent Normal,
@@ -3269,6 +4048,7 @@ pub unsafe extern "C" fn dm_mat_stack_bake_from_highpoly(
     map_mask: u32,
     flip_green: u32,
 ) -> i32 {
+    catch_ffi_panic("dm_mat_stack_bake_from_highpoly", FfiFallback::ffi_fallback(), || {
     if stack.is_null() || scene.is_null() {
         return 0;
     }
@@ -3334,11 +4114,13 @@ pub unsafe extern "C" fn dm_mat_stack_bake_from_highpoly(
         st.merge_mesh_maps(maps);
     }
     baked_count
+})
 }
 
 /// Returns `1` if the stack currently holds a baked map for `map_bit` (`0=TangentNormal, 1=AO, 2=Curvature, 3=WorldNormal, 4=BentNormal, 5=Thickness, 6=Position, 7=IdMap`).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mat_stack_has_baked_map(stack: *const DmMaterialStack, map_index: u32) -> i32 {
+    catch_ffi_panic("dm_mat_stack_has_baked_map", FfiFallback::ffi_fallback(), || {
     if stack.is_null() {
         return 0;
     }
@@ -3355,6 +4137,7 @@ pub unsafe extern "C" fn dm_mat_stack_has_baked_map(stack: *const DmMaterialStac
     };
     let st = unsafe { &(*stack).inner };
     i32::from(st.mesh_maps.contains_key(&kind))
+})
 }
 
 #[unsafe(no_mangle)]
@@ -3362,10 +4145,12 @@ pub unsafe extern "C" fn dm_mat_stack_has_baked_map(stack: *const DmMaterialStac
 pub unsafe extern "C" fn dm_mat_stack_add_fill_layer(
     stack: *mut DmMaterialStack, r: f32, g: f32, b: f32, a: f32, metallic: f32, roughness: f32, height: f32,
 ) -> u32 {
+    catch_ffi_panic("dm_mat_stack_add_fill_layer", FfiFallback::ffi_fallback(), || {
     if stack.is_null() { return 0; }
     let st = unsafe { &mut (*stack).inner };
     let idx = st.layers.len();
     st.add_fill_layer(format!("Fill {idx}"), [r, g, b, a], metallic, roughness, height)
+})
 }
 
 #[unsafe(no_mangle)]
@@ -3384,9 +4169,11 @@ pub unsafe extern "C" fn dm_mat_stack_set_fill_values(
     em_g: f32,
     em_b: f32,
 ) -> i32 {
+    catch_ffi_panic("dm_mat_stack_set_fill_values", FfiFallback::ffi_fallback(), || {
     if stack.is_null() { return 0; }
     let st = unsafe { &mut (*stack).inner };
     if st.set_fill_values(layer_id, [r, g, b, a], metallic, roughness, height, [em_r, em_g, em_b]) { 1 } else { 0 }
+})
 }
 
 /// Converts packed RGBA8 ARGB/RGBA buffers (`tex_w * tex_h * 4`) into a native `PbrTextureSet`.
@@ -3454,10 +4241,12 @@ pub unsafe extern "C" fn dm_mat_stack_set_fill_pbr_maps(
     aorm_argb: *const i32,
     emissive_argb: *const i32,
 ) -> i32 {
+    catch_ffi_panic("dm_mat_stack_set_fill_pbr_maps", FfiFallback::ffi_fallback(), || {
     if stack.is_null() { return 0; }
     let st = unsafe { &mut (*stack).inner };
     let maps = unsafe { pbr_maps_from_argb_ptrs(tex_w, tex_h, base_argb, aorm_argb, emissive_argb) };
     if st.set_fill_pbr_maps(layer_id, maps) { 1 } else { 0 }
+})
 }
 
 #[unsafe(no_mangle)]
@@ -3495,6 +4284,7 @@ pub unsafe extern "C" fn dm_mat_stack_paint_3d_material_dab(
     aorm_argb: *const i32,
     emissive_argb: *const i32,
 ) -> u32 {
+    catch_ffi_panic("dm_mat_stack_paint_3d_material_dab", FfiFallback::ffi_fallback(), || {
     if stack.is_null() || scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return 0; };
     let st = unsafe { &mut (*stack).inner };
@@ -3523,31 +4313,37 @@ pub unsafe extern "C" fn dm_mat_stack_paint_3d_material_dab(
         radial_axis,
         eraser != 0,
     )
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mat_stack_add_paint_layer(stack: *mut DmMaterialStack) -> u32 {
+    catch_ffi_panic("dm_mat_stack_add_paint_layer", FfiFallback::ffi_fallback(), || {
     if stack.is_null() { return 0; }
     let st = unsafe { &mut (*stack).inner };
     let idx = st.layers.len();
     st.add_paint_layer(format!("Paint {idx}"))
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mat_stack_add_procedural_layer_from_graph(
     stack: *mut DmMaterialStack, graph: *const DmMaterialGraph,
 ) -> u32 {
+    catch_ffi_panic("dm_mat_stack_add_procedural_layer_from_graph", FfiFallback::ffi_fallback(), || {
     if stack.is_null() || graph.is_null() { return 0; }
     let st = unsafe { &mut (*stack).inner };
     let g = unsafe { (*graph).inner.clone() };
     let idx = st.layers.len();
     st.add_procedural_layer(format!("Graph {idx}"), g)
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mat_stack_set_layer_props(
     stack: *mut DmMaterialStack, layer_id: u32, visible: u32, opacity: f32, blend_mode: u32, channel_mask: u32,
 ) -> i32 {
+    catch_ffi_panic("dm_mat_stack_set_layer_props", FfiFallback::ffi_fallback(), || {
     if stack.is_null() { return 0; }
     let st = unsafe { &mut (*stack).inner };
     let Some(layer) = st.get_layer_mut(layer_id) else { return 0; };
@@ -3558,12 +4354,14 @@ pub unsafe extern "C" fn dm_mat_stack_set_layer_props(
     st.invalidate_layer_caches();
     st.mark_full_dirty();
     1
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mat_stack_set_layer_projection(
     stack: *mut DmMaterialStack, layer_id: u32, proj_mode: u32, tiling: f32, triplanar_hardness: f32,
 ) -> i32 {
+    catch_ffi_panic("dm_mat_stack_set_layer_projection", FfiFallback::ffi_fallback(), || {
     if stack.is_null() { return 0; }
     let st = unsafe { &mut (*stack).inner };
     let Some(layer) = st.get_layer_mut(layer_id) else { return 0; };
@@ -3579,12 +4377,14 @@ pub unsafe extern "C" fn dm_mat_stack_set_layer_projection(
     st.invalidate_layer_caches();
     st.mark_full_dirty();
     1
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mat_stack_set_channel_override(
     stack: *mut DmMaterialStack, layer_id: u32, channel_id: u32, enabled: u32, blend_mode: u32, opacity: f32,
 ) -> i32 {
+    catch_ffi_panic("dm_mat_stack_set_channel_override", FfiFallback::ffi_fallback(), || {
     if stack.is_null() { return 0; }
     let st = unsafe { &mut (*stack).inner };
     let Some(layer) = st.get_layer_mut(layer_id) else { return 0; };
@@ -3605,6 +4405,7 @@ pub unsafe extern "C" fn dm_mat_stack_set_channel_override(
     }
     st.mark_full_dirty();
     1
+})
 }
 
 #[unsafe(no_mangle)]
@@ -3615,6 +4416,7 @@ pub unsafe extern "C" fn dm_mat_stack_add_mask_curvature(
     grunge_amount: f32, grunge_scale: f32, seed: u32,
     blend_mode: u32, opacity: f32,
 ) -> i32 {
+    catch_ffi_panic("dm_mat_stack_add_mask_curvature", FfiFallback::ffi_fallback(), || {
     if stack.is_null() { return 0; }
     let st = unsafe { &mut (*stack).inner };
     let Some(layer) = st.get_layer_mut(layer_id) else { return 0; };
@@ -3628,6 +4430,7 @@ pub unsafe extern "C" fn dm_mat_stack_add_mask_curvature(
     st.invalidate_layer_caches();
     st.mark_full_dirty();
     1
+})
 }
 
 #[unsafe(no_mangle)]
@@ -3638,6 +4441,7 @@ pub unsafe extern "C" fn dm_mat_stack_add_mask_ao(
     grunge_amount: f32, grunge_scale: f32, seed: u32,
     blend_mode: u32, opacity: f32,
 ) -> i32 {
+    catch_ffi_panic("dm_mat_stack_add_mask_ao", FfiFallback::ffi_fallback(), || {
     if stack.is_null() { return 0; }
     let st = unsafe { &mut (*stack).inner };
     let Some(layer) = st.get_layer_mut(layer_id) else { return 0; };
@@ -3651,6 +4455,7 @@ pub unsafe extern "C" fn dm_mat_stack_add_mask_ao(
     st.invalidate_layer_caches();
     st.mark_full_dirty();
     1
+})
 }
 
 #[unsafe(no_mangle)]
@@ -3661,6 +4466,7 @@ pub unsafe extern "C" fn dm_mat_stack_paint_3d_dab(
     r: f32, g: f32, b: f32, a: f32, metallic: f32, roughness: f32, height: f32,
     radius: f32, strength: f32, falloff: u32, symmetry: u32,
 ) -> u32 {
+    catch_ffi_panic("dm_mat_stack_paint_3d_dab", FfiFallback::ffi_fallback(), || {
     if stack.is_null() || scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return 0; };
     let st = unsafe { &mut (*stack).inner };
@@ -3682,6 +4488,7 @@ pub unsafe extern "C" fn dm_mat_stack_paint_3d_dab(
             ..Default::default()
         },
     )
+})
 }
 
 #[unsafe(no_mangle)]
@@ -3693,6 +4500,7 @@ pub unsafe extern "C" fn dm_mat_stack_paint_3d_dab_ex(
     radius: f32, strength: f32, falloff: u32, symmetry: u32,
     tool: u32, clone_du: f32, clone_dv: f32, record_undo: u32,
 ) -> u32 {
+    catch_ffi_panic("dm_mat_stack_paint_3d_dab_ex", FfiFallback::ffi_fallback(), || {
     if stack.is_null() || scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return 0; };
     let st = unsafe { &mut (*stack).inner };
@@ -3724,6 +4532,7 @@ pub unsafe extern "C" fn dm_mat_stack_paint_3d_dab_ex(
         [clone_du, clone_dv],
         record_undo != 0,
     )
+})
 }
 
 #[unsafe(no_mangle)]
@@ -3733,6 +4542,7 @@ pub unsafe extern "C" fn dm_mat_stack_polygon_fill_3d(
     seed_tri: u32, fill_mode: u32, fill_mask: u32, channel_mask: u32,
     r: f32, g: f32, b: f32, a: f32, metallic: f32, roughness: f32, height: f32, mask_value: f32,
 ) -> u32 {
+    catch_ffi_panic("dm_mat_stack_polygon_fill_3d", FfiFallback::ffi_fallback(), || {
     if stack.is_null() || scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return 0; };
     let st = unsafe { &mut (*stack).inner };
@@ -3760,6 +4570,7 @@ pub unsafe extern "C" fn dm_mat_stack_polygon_fill_3d(
         },
         mask_value,
     )
+})
 }
 
 #[unsafe(no_mangle)]
@@ -3771,6 +4582,7 @@ pub unsafe extern "C" fn dm_mat_stack_paint_particle_brush(
     r: f32, g: f32, b: f32, a: f32, metallic: f32, roughness: f32, height: f32,
     radius: f32, strength: f32, seed: u32,
 ) -> u32 {
+    catch_ffi_panic("dm_mat_stack_paint_particle_brush", FfiFallback::ffi_fallback(), || {
     if stack.is_null() || scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     let st = unsafe { &mut (*stack).inner };
@@ -3800,6 +4612,7 @@ pub unsafe extern "C" fn dm_mat_stack_paint_particle_brush(
         },
         seed,
     )
+})
 }
 
 #[unsafe(no_mangle)]
@@ -3807,14 +4620,18 @@ pub unsafe extern "C" fn dm_mat_stack_begin_paint_stroke(
     stack: *mut DmMaterialStack,
     layer_id: u32,
 ) -> i32 {
+    catch_ffi_panic("dm_mat_stack_begin_paint_stroke", FfiFallback::ffi_fallback(), || {
     if stack.is_null() { return 0; }
     if unsafe { (*stack).inner.begin_paint_stroke(layer_id) } { 1 } else { 0 }
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mat_stack_end_paint_stroke(stack: *mut DmMaterialStack) -> i32 {
+    catch_ffi_panic("dm_mat_stack_end_paint_stroke", FfiFallback::ffi_fallback(), || {
     if stack.is_null() { return 0; }
     if unsafe { (*stack).inner.end_paint_stroke() } { 1 } else { 0 }
+})
 }
 
 #[unsafe(no_mangle)]
@@ -3829,6 +4646,7 @@ pub unsafe extern "C" fn dm_mat_stack_pack_dirty_pbr(
     full_repack: u32,
     out_rect4: *mut u32,
 ) -> i32 {
+    catch_ffi_panic("dm_mat_stack_pack_dirty_pbr", FfiFallback::ffi_fallback(), || {
     if stack.is_null() || out_base_argb.is_null() || out_aorm_argb.is_null() { return 0; }
     let st = unsafe { &mut (*stack).inner };
     let cap = pixel_cap as usize;
@@ -3849,6 +4667,7 @@ pub unsafe extern "C" fn dm_mat_stack_pack_dirty_pbr(
         unsafe { std::ptr::copy_nonoverlapping(rect.as_ptr(), out_rect4, 4); }
     }
     if rect[2] > 0 && rect[3] > 0 { 1 } else { 0 }
+})
 }
 
 #[unsafe(no_mangle)]
@@ -3860,6 +4679,7 @@ pub unsafe extern "C" fn dm_mat_stack_pack_dirty_base_aorm(
     full_repack: u32,
     out_rect4: *mut u32,
 ) -> i32 {
+    catch_ffi_panic("dm_mat_stack_pack_dirty_base_aorm", FfiFallback::ffi_fallback(), || {
     unsafe {
         dm_mat_stack_pack_dirty_pbr(
             stack,
@@ -3872,33 +4692,41 @@ pub unsafe extern "C" fn dm_mat_stack_pack_dirty_base_aorm(
             out_rect4,
         )
     }
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mat_stack_push_undo_snapshot(stack: *mut DmMaterialStack) -> i32 {
+    catch_ffi_panic("dm_mat_stack_push_undo_snapshot", FfiFallback::ffi_fallback(), || {
     if stack.is_null() {
         return 0;
     }
     unsafe { (*stack).inner.push_structural_undo_snapshot() };
     1
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mat_stack_undo(stack: *mut DmMaterialStack) -> i32 {
+    catch_ffi_panic("dm_mat_stack_undo", FfiFallback::ffi_fallback(), || {
     if stack.is_null() { return 0; }
     if unsafe { (*stack).inner.undo() } { 1 } else { 0 }
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mat_stack_redo(stack: *mut DmMaterialStack) -> i32 {
+    catch_ffi_panic("dm_mat_stack_redo", FfiFallback::ffi_fallback(), || {
     if stack.is_null() { return 0; }
     if unsafe { (*stack).inner.redo() } { 1 } else { 0 }
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mat_stack_set_color_format(
     stack: *mut DmMaterialStack, color_depth: u32, color_space: u32, hdr_unclamped: u32,
 ) -> i32 {
+    catch_ffi_panic("dm_mat_stack_set_color_format", FfiFallback::ffi_fallback(), || {
     if stack.is_null() { return 0; }
     let st = unsafe { &mut (*stack).inner };
     st.color_depth = dittomesh_core::ColorDepth::from_u32(color_depth);
@@ -3906,6 +4734,7 @@ pub unsafe extern "C" fn dm_mat_stack_set_color_format(
     st.hdr_unclamped = hdr_unclamped != 0;
     st.invalidate_layer_caches();
     1
+})
 }
 
 #[unsafe(no_mangle)]
@@ -3915,6 +4744,7 @@ pub unsafe extern "C" fn dm_mat_stack_register_custom_channel(
     r: f32, g: f32, b: f32, a: f32,
     color_depth: u32, color_space: u32, hdr_unclamped: u32,
 ) -> i32 {
+    catch_ffi_panic("dm_mat_stack_register_custom_channel", FfiFallback::ffi_fallback(), || {
     if stack.is_null() || name.is_null() { return 0; }
     let Ok(cname) = (unsafe { std::ffi::CStr::from_ptr(name) }).to_str() else { return 0; };
     let st = unsafe { &mut (*stack).inner };
@@ -3926,6 +4756,7 @@ pub unsafe extern "C" fn dm_mat_stack_register_custom_channel(
         hdr_unclamped != 0,
     );
     1
+})
 }
 
 #[unsafe(no_mangle)]
@@ -3934,9 +4765,11 @@ pub unsafe extern "C" fn dm_mat_stack_set_fill_custom_channel(
     stack: *mut DmMaterialStack, layer_id: u32, name: *const std::ffi::c_char,
     r: f32, g: f32, b: f32, a: f32,
 ) -> i32 {
+    catch_ffi_panic("dm_mat_stack_set_fill_custom_channel", FfiFallback::ffi_fallback(), || {
     if stack.is_null() || name.is_null() { return 0; }
     let Ok(cname) = (unsafe { std::ffi::CStr::from_ptr(name) }).to_str() else { return 0; };
     if unsafe { (*stack).inner.set_fill_custom_channel(layer_id, cname, [r, g, b, a]) } { 1 } else { 0 }
+})
 }
 
 #[unsafe(no_mangle)]
@@ -3947,6 +4780,7 @@ pub unsafe extern "C" fn dm_mat_stack_paint_custom_3d_dab(
     cx: f32, cy: f32, cz: f32, r: f32, g: f32, b: f32, a: f32,
     radius: f32, strength: f32, falloff: u32, symmetry: u32,
 ) -> u32 {
+    catch_ffi_panic("dm_mat_stack_paint_custom_3d_dab", FfiFallback::ffi_fallback(), || {
     if stack.is_null() || scene.is_null() || name.is_null() { return 0; }
     let Ok(cname) = (unsafe { std::ffi::CStr::from_ptr(name) }).to_str() else { return 0; };
     let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return 0; };
@@ -3955,6 +4789,7 @@ pub unsafe extern "C" fn dm_mat_stack_paint_custom_3d_dab(
         mesh, layer_id, cname, [cx, cy, cz], [r, g, b, a], radius, strength,
         falloff_from_u32(falloff), SymmetryFlags(symmetry),
     )
+})
 }
 
 #[unsafe(no_mangle)]
@@ -3962,6 +4797,7 @@ pub unsafe extern "C" fn dm_mat_stack_custom_channel_ptr(
     stack: *const DmMaterialStack, name: *const std::ffi::c_char,
     out_width: *mut u32, out_height: *mut u32,
 ) -> *const f32 {
+    catch_ffi_panic("dm_mat_stack_custom_channel_ptr", FfiFallback::ffi_fallback(), || {
     if stack.is_null() || name.is_null() { return std::ptr::null(); }
     let Ok(cname) = (unsafe { std::ffi::CStr::from_ptr(name) }).to_str() else { return std::ptr::null(); };
     let st = unsafe { &(*stack).inner };
@@ -3969,6 +4805,7 @@ pub unsafe extern "C" fn dm_mat_stack_custom_channel_ptr(
     if !out_width.is_null() { unsafe { *out_width = tex.width; } }
     if !out_height.is_null() { unsafe { *out_height = tex.height; } }
     tex.data.as_ptr() as *const f32
+})
 }
 
 fn resolve_stack_tex<'a>(
@@ -3997,6 +4834,7 @@ pub unsafe extern "C" fn dm_mat_stack_pack_channel_u16(
     stack: *const DmMaterialStack, channel_id: u32, custom_name_or_null: *const std::ffi::c_char,
     srgb: u32, out_u16: *mut u16, out_cap: u32,
 ) -> u32 {
+    catch_ffi_panic("dm_mat_stack_pack_channel_u16", FfiFallback::ffi_fallback(), || {
     if stack.is_null() || out_u16.is_null() { return 0; }
     let st = unsafe { &(*stack).inner };
     let Some(tex) = resolve_stack_tex(st, channel_id, custom_name_or_null) else { return 0; };
@@ -4004,6 +4842,7 @@ pub unsafe extern "C" fn dm_mat_stack_pack_channel_u16(
     let n = packed.len().min(out_cap as usize);
     unsafe { std::ptr::copy_nonoverlapping(packed.as_ptr(), out_u16, n); }
     n as u32
+})
 }
 
 #[unsafe(no_mangle)]
@@ -4011,6 +4850,7 @@ pub unsafe extern "C" fn dm_mat_stack_pack_channel_f16(
     stack: *const DmMaterialStack, channel_id: u32, custom_name_or_null: *const std::ffi::c_char,
     out_u16: *mut u16, out_cap: u32,
 ) -> u32 {
+    catch_ffi_panic("dm_mat_stack_pack_channel_f16", FfiFallback::ffi_fallback(), || {
     if stack.is_null() || out_u16.is_null() { return 0; }
     let st = unsafe { &(*stack).inner };
     let Some(tex) = resolve_stack_tex(st, channel_id, custom_name_or_null) else { return 0; };
@@ -4018,6 +4858,7 @@ pub unsafe extern "C" fn dm_mat_stack_pack_channel_f16(
     let n = packed.len().min(out_cap as usize);
     unsafe { std::ptr::copy_nonoverlapping(packed.as_ptr(), out_u16, n); }
     n as u32
+})
 }
 
 // ============================================================================
@@ -4059,6 +4900,7 @@ pub unsafe extern "C" fn dm_boolean_split(
     scene: *mut DmScene, mesh_a: u64, mesh_b: u64,
     out_outer_id: *mut u64, out_inner_id: *mut u64,
 ) -> i32 {
+    catch_ffi_panic("dm_boolean_split", FfiFallback::ffi_fallback(), || {
     if scene.is_null() || out_outer_id.is_null() || out_inner_id.is_null() { return 0; }
     let sc = unsafe { &mut (*scene).inner };
     let (Some(a), Some(b)) = (sc.get(mesh_a), sc.get(mesh_b)) else { return 0; };
@@ -4067,6 +4909,7 @@ pub unsafe extern "C" fn dm_boolean_split(
     let iid = sc.add_mesh(inner);
     unsafe { *out_outer_id = oid; *out_inner_id = iid; }
     1
+})
 }
 
 #[unsafe(no_mangle)]
@@ -4076,9 +4919,11 @@ pub unsafe extern "C" fn dm_planar_cut(
     ox: f32, oy: f32, oz: f32, nx: f32, ny: f32, nz: f32,
     keep_positive: u32, cap_holes: u32,
 ) -> EditResult {
+    catch_ffi_panic("dm_planar_cut", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return EditResult::default(); }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return EditResult::default(); };
     mesh.planar_cut([ox, oy, oz], [nx, ny, nz], keep_positive != 0, cap_holes != 0)
+})
 }
 
 #[unsafe(no_mangle)]
@@ -4088,6 +4933,7 @@ pub unsafe extern "C" fn dm_planar_split(
     ox: f32, oy: f32, oz: f32, nx: f32, ny: f32, nz: f32, cap_holes: u32,
     out_pos_id: *mut u64, out_neg_id: *mut u64,
 ) -> i32 {
+    catch_ffi_panic("dm_planar_split", FfiFallback::ffi_fallback(), || {
     if scene.is_null() || out_pos_id.is_null() || out_neg_id.is_null() { return 0; }
     let sc = unsafe { &mut (*scene).inner };
     let Some(mesh) = sc.get(mesh_id) else { return 0; };
@@ -4096,6 +4942,7 @@ pub unsafe extern "C" fn dm_planar_split(
     let nid = sc.add_mesh(nm);
     unsafe { *out_pos_id = pid; *out_neg_id = nid; }
     1
+})
 }
 
 #[unsafe(no_mangle)]
@@ -4106,6 +4953,7 @@ pub unsafe extern "C" fn dm_line_planar_split(
     vx: f32, vy: f32, vz: f32, cap_holes: u32,
     out_pos_id: *mut u64, out_neg_id: *mut u64,
 ) -> i32 {
+    catch_ffi_panic("dm_line_planar_split", FfiFallback::ffi_fallback(), || {
     if scene.is_null() || out_pos_id.is_null() || out_neg_id.is_null() { return 0; }
     let sc = unsafe { &mut (*scene).inner };
     let Some(mesh) = sc.get(mesh_id) else { return 0; };
@@ -4115,6 +4963,7 @@ pub unsafe extern "C" fn dm_line_planar_split(
     let nid = sc.add_mesh(nm);
     unsafe { *out_pos_id = pid; *out_neg_id = nid; }
     1
+})
 }
 
 #[unsafe(no_mangle)]
@@ -4123,10 +4972,12 @@ pub unsafe extern "C" fn dm_line_drill_hole(
     scene: *mut DmScene, mesh_id: u64,
     ox: f32, oy: f32, oz: f32, dx: f32, dy: f32, dz: f32, radius: f32, segments: u32,
 ) -> EditResult {
+    catch_ffi_panic("dm_line_drill_hole", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return EditResult::default(); }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return EditResult::default(); };
     let line = dittomesh_core::InfiniteLine::new([ox, oy, oz], [dx, dy, dz]);
     mesh.line_drill_hole(line, radius, segments)
+})
 }
 
 #[unsafe(no_mangle)]
@@ -4136,6 +4987,7 @@ pub unsafe extern "C" fn dm_mesh_raycast_all_hits(
     ox: f32, oy: f32, oz: f32, dx: f32, dy: f32, dz: f32, t_max: f32,
     out_hits: *mut DmLineHit, max_hits: u32,
 ) -> u32 {
+    catch_ffi_panic("dm_mesh_raycast_all_hits", FfiFallback::ffi_fallback(), || {
     if scene.is_null() || out_hits.is_null() || max_hits == 0 { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     let hits = mesh.raycast_all_hits([ox, oy, oz], [dx, dy, dz], t_max);
@@ -4150,6 +5002,7 @@ pub unsafe extern "C" fn dm_mesh_raycast_all_hits(
         }
     }
     n as u32
+})
 }
 
 #[unsafe(no_mangle)]
@@ -4159,6 +5012,7 @@ pub unsafe extern "C" fn dm_mesh_infinite_line_intersect(
     ox: f32, oy: f32, oz: f32, dx: f32, dy: f32, dz: f32,
     out_hits: *mut DmLineHit, max_hits: u32,
 ) -> u32 {
+    catch_ffi_panic("dm_mesh_infinite_line_intersect", FfiFallback::ffi_fallback(), || {
     if scene.is_null() || out_hits.is_null() || max_hits == 0 { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     let line = dittomesh_core::InfiniteLine::new([ox, oy, oz], [dx, dy, dz]);
@@ -4174,6 +5028,7 @@ pub unsafe extern "C" fn dm_mesh_infinite_line_intersect(
         }
     }
     n as u32
+})
 }
 
 #[unsafe(no_mangle)]
@@ -4182,6 +5037,7 @@ pub unsafe extern "C" fn dm_mesh_closest_point_to_line(
     scene: *const DmScene, mesh_id: u64,
     ox: f32, oy: f32, oz: f32, dx: f32, dy: f32, dz: f32,
 ) -> DmLineClosest {
+    catch_ffi_panic("dm_mesh_closest_point_to_line", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return DmLineClosest::default(); }
     let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return DmLineClosest::default(); };
     let line = dittomesh_core::InfiniteLine::new([ox, oy, oz], [dx, dy, dz]);
@@ -4195,6 +5051,7 @@ pub unsafe extern "C" fn dm_mesh_closest_point_to_line(
         tri_index: r.tri_index,
         nearest_vertex: r.nearest_vertex,
     }
+})
 }
 
 #[unsafe(no_mangle)]
@@ -4204,23 +5061,28 @@ pub unsafe extern "C" fn dm_mat_stack_paint_mask_3d_dab(
     cx: f32, cy: f32, cz: f32, target_value: f32,
     radius: f32, strength: f32, falloff: u32, symmetry: u32,
 ) -> u32 {
+    catch_ffi_panic("dm_mat_stack_paint_mask_3d_dab", FfiFallback::ffi_fallback(), || {
     if stack.is_null() || scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return 0; };
     let st = unsafe { &mut (*stack).inner };
     st.paint_mask_3d_dab(mesh, layer_id, [cx, cy, cz], target_value, radius, strength, falloff_from_u32(falloff), SymmetryFlags(symmetry))
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mat_stack_evaluate_dirty(stack: *mut DmMaterialStack) -> i32 {
+    catch_ffi_panic("dm_mat_stack_evaluate_dirty", FfiFallback::ffi_fallback(), || {
     if stack.is_null() { return 0; }
     unsafe { (*stack).inner.evaluate_dirty() };
     1
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mat_stack_channel_ptr(
     stack: *const DmMaterialStack, channel_id: u32, out_width: *mut u32, out_height: *mut u32,
 ) -> *const f32 {
+    catch_ffi_panic("dm_mat_stack_channel_ptr", FfiFallback::ffi_fallback(), || {
     if stack.is_null() { return std::ptr::null(); }
     let st = unsafe { &(*stack).inner };
     let tex = match channel_id {
@@ -4236,16 +5098,19 @@ pub unsafe extern "C" fn dm_mat_stack_channel_ptr(
     if !out_width.is_null() { unsafe { *out_width = tex.width; } }
     if !out_height.is_null() { unsafe { *out_height = tex.height; } }
     tex.data.as_ptr() as *const f32
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_skeleton_compute_heat_weights(
     skel: *const DmSkeleton, scene: *mut DmScene, mesh_id: u64, diffusion_strength: u32,
 ) -> i32 {
+    catch_ffi_panic("dm_skeleton_compute_heat_weights", FfiFallback::ffi_fallback(), || {
     if skel.is_null() || scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     let ok = unsafe { (*skel).inner.compute_heat_weights(&mut mesh.geom, &mut mesh.attrs, diffusion_strength) };
     if ok { mesh.skin.capture_rest_pose(&mesh.geom); 1 } else { 0 }
+})
 }
 
 #[unsafe(no_mangle)]
@@ -4261,6 +5126,7 @@ pub unsafe extern "C" fn dm_mat_stack_paint_3d_box_projection(
     channel_mask: u32,
     r: f32, g: f32, b: f32, a: f32, metallic: f32, roughness: f32, height: f32, strength: f32,
 ) -> u32 {
+    catch_ffi_panic("dm_mat_stack_paint_3d_box_projection", FfiFallback::ffi_fallback(), || {
     if stack.is_null() || scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return 0; };
     unsafe {
@@ -4284,6 +5150,7 @@ pub unsafe extern "C" fn dm_mat_stack_paint_3d_box_projection(
             },
         )
     }
+})
 }
 
 // ============================================================================
@@ -4294,6 +5161,7 @@ pub unsafe extern "C" fn dm_mat_stack_paint_3d_box_projection(
 pub unsafe extern "C" fn dm_select_convert(
     scene: *mut DmScene, mesh_id: u64, from_domain: u32, to_domain: u32, mode: u32,
 ) -> u32 {
+    catch_ffi_panic("dm_select_convert", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.convert_selection(
@@ -4301,20 +5169,25 @@ pub unsafe extern "C" fn dm_select_convert(
         dittomesh_core::SelectionDomain::from_u32(to_domain),
         dittomesh_core::SelectConvertMode::from_u32(mode),
     )
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_select_region_boundary_loop(scene: *mut DmScene, mesh_id: u64) -> u32 {
+    catch_ffi_panic("dm_select_region_boundary_loop", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.select_region_boundary_loop()
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_select_loop_inner_region(scene: *mut DmScene, mesh_id: u64, pick_smaller: u32) -> u32 {
+    catch_ffi_panic("dm_select_loop_inner_region", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.select_loop_inner_region(pick_smaller != 0)
+})
 }
 
 #[unsafe(no_mangle)]
@@ -4322,51 +5195,62 @@ pub unsafe extern "C" fn dm_select_edge_chain(
     scene: *mut DmScene, mesh_id: u64, start_edge: u32,
     max_turn_angle_rad: f32, stop_at_junctions: u32, stop_at_seams: u32, stop_at_sharp: u32,
 ) -> u32 {
+    catch_ffi_panic("dm_select_edge_chain", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.select_edge_chain(start_edge, max_turn_angle_rad, stop_at_junctions != 0, stop_at_seams != 0, stop_at_sharp != 0).len() as u32
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_select_edge_loop(
     scene: *mut DmScene, mesh_id: u64, start_edge: u32, stop_at_seams: u32, stop_at_sharp: u32,
 ) -> u32 {
+    catch_ffi_panic("dm_select_edge_loop", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.select_edge_loop(start_edge, stop_at_seams != 0, stop_at_sharp != 0).len() as u32
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_select_edge_ring_nth(
     scene: *mut DmScene, mesh_id: u64, start_edge: u32, step_nth: u32, offset: u32,
 ) -> u32 {
+    catch_ffi_panic("dm_select_edge_ring_nth", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.select_edge_ring_nth(start_edge, step_nth, offset).len() as u32
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_select_face_loop(
     scene: *mut DmScene, mesh_id: u64, start_face: u32, guide_edge: u32,
 ) -> u32 {
+    catch_ffi_panic("dm_select_face_loop", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.select_face_loop(start_face, guide_edge).len() as u32
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_select_linked_flat_faces(
     scene: *mut DmScene, mesh_id: u64, seed_face: u32, max_angle_rad: f32, coplanar_only: u32,
 ) -> u32 {
+    catch_ffi_panic("dm_select_linked_flat_faces", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.select_linked_flat_faces(seed_face, max_angle_rad, coplanar_only != 0)
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_select_linked_delimited(
     scene: *mut DmScene, mesh_id: u64, domain: u32, seed: u32, delimit_flags: u32, normal_angle_rad: f32,
 ) -> u32 {
+    catch_ffi_panic("dm_select_linked_delimited", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.select_linked_delimited(
@@ -4375,81 +5259,101 @@ pub unsafe extern "C" fn dm_select_linked_delimited(
         dittomesh_core::LinkedDelimitFlags(delimit_flags),
         normal_angle_rad,
     )
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_select_shortest_path_edge(
     scene: *mut DmScene, mesh_id: u64, start_edge: u32, end_edge: u32, topology_distance: u32,
 ) -> u32 {
+    catch_ffi_panic("dm_select_shortest_path_edge", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.select_shortest_path_edge(start_edge, end_edge, topology_distance != 0).len() as u32
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_select_shortest_path_face(
     scene: *mut DmScene, mesh_id: u64, start_face: u32, end_face: u32, fill_region: u32,
 ) -> u32 {
+    catch_ffi_panic("dm_select_shortest_path_face", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.select_shortest_path_face(start_face, end_face, fill_region != 0).len() as u32
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_select_more(scene: *mut DmScene, mesh_id: u64, domain: u32, face_step: u32) -> u32 {
+    catch_ffi_panic("dm_select_more", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.select_more(dittomesh_core::SelectionDomain::from_u32(domain), face_step != 0)
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_select_less(scene: *mut DmScene, mesh_id: u64, domain: u32, face_step: u32) -> u32 {
+    catch_ffi_panic("dm_select_less", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.select_less(dittomesh_core::SelectionDomain::from_u32(domain), face_step != 0)
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_select_checker_deselect(
     scene: *mut DmScene, mesh_id: u64, domain: u32, keep_nth: u32, skip: u32, offset: u32,
 ) -> u32 {
+    catch_ffi_panic("dm_select_checker_deselect", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.select_checker_deselect(dittomesh_core::SelectionDomain::from_u32(domain), keep_nth, skip, offset)
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_select_all(scene: *mut DmScene, mesh_id: u64, domain: u32, select: u32) -> u32 {
+    catch_ffi_panic("dm_select_all", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.select_all(dittomesh_core::SelectionDomain::from_u32(domain), select != 0)
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_select_invert(scene: *mut DmScene, mesh_id: u64, domain: u32) -> u32 {
+    catch_ffi_panic("dm_select_invert", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.select_invert(dittomesh_core::SelectionDomain::from_u32(domain))
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_select_random(scene: *mut DmScene, mesh_id: u64, domain: u32, ratio: f32, seed: u32) -> u32 {
+    catch_ffi_panic("dm_select_random", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.select_random(dittomesh_core::SelectionDomain::from_u32(domain), ratio, seed)
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_select_mirror(scene: *mut DmScene, mesh_id: u64, domain: u32, axis: u32, extend: u32) -> u32 {
+    catch_ffi_panic("dm_select_mirror", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.select_mirror(dittomesh_core::SelectionDomain::from_u32(domain), axis, extend != 0)
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_select_similar(
     scene: *mut DmScene, mesh_id: u64, domain: u32, kind: u32, compare: u32, threshold: f32,
 ) -> u32 {
+    catch_ffi_panic("dm_select_similar", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.select_similar(
@@ -4458,19 +5362,23 @@ pub unsafe extern "C" fn dm_select_similar(
         dittomesh_core::CompareOp::from_u32(compare),
         threshold,
     )
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_select_by_trait(scene: *mut DmScene, mesh_id: u64, kind: u32, param: f32) -> u32 {
+    catch_ffi_panic("dm_select_by_trait", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.select_by_trait(dittomesh_core::SelectTraitKind::from_u32(kind), param)
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mesh_get_selected_indices(
     scene: *const DmScene, mesh_id: u64, domain: u32, out_indices: *mut u32, max_count: u32,
 ) -> u32 {
+    catch_ffi_panic("dm_mesh_get_selected_indices", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return 0; };
     let indices = mesh.selected_indices(dittomesh_core::SelectionDomain::from_u32(domain));
@@ -4479,6 +5387,7 @@ pub unsafe extern "C" fn dm_mesh_get_selected_indices(
         unsafe { std::ptr::copy_nonoverlapping(indices.as_ptr(), out_indices, n); }
     }
     indices.len() as u32
+})
 }
 
 // ============================================================================
@@ -4487,6 +5396,7 @@ pub unsafe extern "C" fn dm_mesh_get_selected_indices(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_normals_recompute_full(scene: *mut DmScene, mesh_id: u64) -> i32 {
+    catch_ffi_panic("dm_normals_recompute_full", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     if let dittomesh_core::AttrColumn::U32(col) = mesh.attrs.ensure_column(
@@ -4500,140 +5410,179 @@ pub unsafe extern "C" fn dm_normals_recompute_full(scene: *mut DmScene, mesh_id:
     mesh.geom.recompute_normals_full();
     mesh.dirty.attribute_generation += 1;
     1
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_shade_faces(scene: *mut DmScene, mesh_id: u64, smooth: u32) -> u32 {
+    catch_ffi_panic("dm_shade_faces", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.shade_faces(smooth != 0)
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_normals_recalculate_inside(scene: *mut DmScene, mesh_id: u64) -> EditResult {
+    catch_ffi_panic("dm_normals_recalculate_inside", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return EditResult::default(); }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return EditResult::default(); };
     mesh.recalculate_normals_inside()
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_normals_weighted(scene: *mut DmScene, mesh_id: u64, mode: u32, weight_power: f32) -> u32 {
+    catch_ffi_panic("dm_normals_weighted", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.compute_weighted_normals(dittomesh_core::WeightedNormalMode::from_u32(mode), weight_power)
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_normals_smooth(scene: *mut DmScene, mesh_id: u64, factor: f32, iterations: u32) -> u32 {
+    catch_ffi_panic("dm_normals_smooth", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.smooth_normals(factor, iterations)
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_normals_spherize(scene: *mut DmScene, mesh_id: u64, cx: f32, cy: f32, cz: f32, factor: f32) -> u32 {
+    catch_ffi_panic("dm_normals_spherize", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.spherize_normals([cx, cy, cz], factor)
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_shade_auto_smooth(scene: *mut DmScene, mesh_id: u64, angle_rad: f32) -> u32 {
+    catch_ffi_panic("dm_shade_auto_smooth", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.shade_auto_smooth(angle_rad)
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_clean_delete_loose(scene: *mut DmScene, mesh_id: u64) -> EditResult {
+    catch_ffi_panic("dm_clean_delete_loose", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return EditResult::default(); }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return EditResult::default(); };
     mesh.delete_loose()
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_clean_make_planar_faces(scene: *mut DmScene, mesh_id: u64, factor: f32, iterations: u32) -> u32 {
+    catch_ffi_panic("dm_clean_make_planar_faces", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.make_planar_faces(factor, iterations)
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mesh_snap_to_symmetry(scene: *mut DmScene, mesh_id: u64, axis: u32, threshold: f32, factor: f32, pos_to_neg: u32) -> u32 {
+    catch_ffi_panic("dm_mesh_snap_to_symmetry", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.snap_to_symmetry(axis, threshold, factor, pos_to_neg != 0)
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mesh_split_selection(scene: *mut DmScene, mesh_id: u64) -> EditResult {
+    catch_ffi_panic("dm_mesh_split_selection", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return EditResult::default(); }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return EditResult::default(); };
     mesh.split_selection()
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mesh_merge_at_center(scene: *mut DmScene, mesh_id: u64) -> EditResult {
+    catch_ffi_panic("dm_mesh_merge_at_center", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return EditResult::default(); }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return EditResult::default(); };
     mesh.merge_selected_at_center()
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mesh_set_origin(scene: *mut DmScene, mesh_id: u64, mode: u32) -> i32 {
+    catch_ffi_panic("dm_mesh_set_origin", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.set_origin(dittomesh_core::OriginMode::from_u32(mode));
     1
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_edge_rotate(scene: *mut DmScene, mesh_id: u64, edge_id: u32, cw: u32) -> i32 {
+    catch_ffi_panic("dm_edge_rotate", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     if mesh.rotate_edge(edge_id, cw != 0) { 1 } else { 0 }
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_face_beautify_fill(scene: *mut DmScene, mesh_id: u64, max_angle_rad: f32, max_passes: u32) -> u32 {
+    catch_ffi_panic("dm_face_beautify_fill", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.beautify_fill(max_angle_rad, max_passes)
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_edge_unsubdivide(scene: *mut DmScene, mesh_id: u64, iterations: u32) -> EditResult {
+    catch_ffi_panic("dm_edge_unsubdivide", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return EditResult::default(); }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return EditResult::default(); };
     mesh.unsubdivide(iterations)
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_select_side_of_active(scene: *mut DmScene, mesh_id: u64, domain: u32, active_idx: u32, axis: u32, positive_side: u32, threshold: f32) -> u32 {
+    catch_ffi_panic("dm_select_side_of_active", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.select_side_of_active(dittomesh_core::SelectionDomain::from_u32(domain), active_idx, axis, positive_side != 0, threshold)
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_sculpt_mask_sharpen(scene: *mut DmScene, mesh_id: u64, contrast: f32) -> u32 {
+    catch_ffi_panic("dm_sculpt_mask_sharpen", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.mask_sharpen(contrast)
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_sculpt_face_set_from_masked(scene: *mut DmScene, mesh_id: u64, threshold: f32, new_face_set_id: i32) -> u32 {
+    catch_ffi_panic("dm_sculpt_face_set_from_masked", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.face_set_from_masked(threshold, new_face_set_id)
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_uv_randomize_islands(scene: *mut DmScene, mesh_id: u64, off_u: f32, off_v: f32, max_rot_rad: f32, scale_min: f32, scale_max: f32, seed: u32) -> u32 {
+    catch_ffi_panic("dm_uv_randomize_islands", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.uv_randomize_islands([off_u, off_v], max_rot_rad, [scale_min, scale_max], seed) as u32
+})
 }
 
 // ============================================================================
@@ -4657,9 +5606,11 @@ fn into_boxed_c_bytes(mut v: Vec<u8>, out_len: *mut usize) -> *mut u8 {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_bytes_free(ptr: *mut u8, len: usize) {
+    catch_ffi_panic("dm_bytes_free", FfiFallback::ffi_fallback(), || {
     if ptr.is_null() || len == 0 { return; }
     let s = std::ptr::slice_from_raw_parts_mut(ptr, len);
     unsafe { drop(Box::from_raw(s)); }
+})
 }
 
 #[unsafe(no_mangle)]
@@ -4669,11 +5620,13 @@ pub unsafe extern "C" fn dm_io_export_glb_scene(
     skel: *const DmSkeleton,
     out_len: *mut usize,
 ) -> *mut u8 {
+    catch_ffi_panic("dm_io_export_glb_scene", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return std::ptr::null_mut(); }
     let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return std::ptr::null_mut(); };
     let skel_ref = if skel.is_null() { None } else { Some(unsafe { &(*skel).inner }) };
     let bytes = dittomesh_core::io_scene::export_glb_scene(mesh, skel_ref, &[]);
     into_boxed_c_bytes(bytes, out_len)
+})
 }
 
 #[unsafe(no_mangle)]
@@ -4685,12 +5638,14 @@ pub unsafe extern "C" fn dm_io_export_glb_scene_pbr(
     use_webp: u32,
     out_len: *mut usize,
 ) -> *mut u8 {
+    catch_ffi_panic("dm_io_export_glb_scene_pbr", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return std::ptr::null_mut(); }
     let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return std::ptr::null_mut(); };
     let skel_ref = if skel.is_null() { None } else { Some(unsafe { &(*skel).inner }) };
     let pbr_ref = if stack.is_null() { None } else { Some(unsafe { &(*stack).inner.composite }) };
     let bytes = dittomesh_core::io_scene::export_glb_scene_with_pbr(mesh, skel_ref, &[], pbr_ref, use_webp != 0);
     into_boxed_c_bytes(bytes, out_len)
+})
 }
 
 #[unsafe(no_mangle)]
@@ -4700,6 +5655,7 @@ pub unsafe extern "C" fn dm_io_import_glb_scene(
     len: usize,
     out_skel: *mut *mut DmSkeleton,
 ) -> u64 {
+    catch_ffi_panic("dm_io_import_glb_scene", FfiFallback::ffi_fallback(), || {
     if scene.is_null() || bytes.is_null() || len == 0 {
         set_last_error("dm_io_import_glb_scene: null scene or empty input buffer");
         return DM_INVALID_MESH_ID;
@@ -4714,6 +5670,7 @@ pub unsafe extern "C" fn dm_io_import_glb_scene(
         unsafe { *out_skel = sk_ptr; }
     }
     unsafe { (*scene).inner.add_mesh(asset.mesh) }
+})
 }
 
 #[unsafe(no_mangle)]
@@ -4723,11 +5680,13 @@ pub unsafe extern "C" fn dm_io_export_usda(
     skel: *const DmSkeleton,
     out_len: *mut usize,
 ) -> *mut u8 {
+    catch_ffi_panic("dm_io_export_usda", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return std::ptr::null_mut(); }
     let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return std::ptr::null_mut(); };
     let skel_ref = if skel.is_null() { None } else { Some(unsafe { &(*skel).inner }) };
     let text = dittomesh_core::io_scene::export_usda(mesh, skel_ref);
     into_boxed_c_bytes(text.into_bytes(), out_len)
+})
 }
 
 #[unsafe(no_mangle)]
@@ -4737,6 +5696,7 @@ pub unsafe extern "C" fn dm_io_import_usda(
     len: usize,
     out_skel: *mut *mut DmSkeleton,
 ) -> u64 {
+    catch_ffi_panic("dm_io_import_usda", FfiFallback::ffi_fallback(), || {
     if scene.is_null() || bytes.is_null() || len == 0 { return DM_INVALID_MESH_ID; }
     let Ok(text) = std::str::from_utf8(unsafe { slice::from_raw_parts(bytes, len) }) else { return DM_INVALID_MESH_ID; };
     let Ok(asset) = dittomesh_core::io_scene::import_usda(text) else { return DM_INVALID_MESH_ID; };
@@ -4745,6 +5705,7 @@ pub unsafe extern "C" fn dm_io_import_usda(
         unsafe { *out_skel = sk_ptr; }
     }
     unsafe { (*scene).inner.add_mesh(asset.mesh) }
+})
 }
 
 #[unsafe(no_mangle)]
@@ -4754,11 +5715,13 @@ pub unsafe extern "C" fn dm_io_export_fbx_ascii(
     skel: *const DmSkeleton,
     out_len: *mut usize,
 ) -> *mut u8 {
+    catch_ffi_panic("dm_io_export_fbx_ascii", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return std::ptr::null_mut(); }
     let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return std::ptr::null_mut(); };
     let skel_ref = if skel.is_null() { None } else { Some(unsafe { &(*skel).inner }) };
     let text = dittomesh_core::io_scene::export_fbx_ascii(mesh, skel_ref);
     into_boxed_c_bytes(text.into_bytes(), out_len)
+})
 }
 
 #[unsafe(no_mangle)]
@@ -4768,6 +5731,7 @@ pub unsafe extern "C" fn dm_io_import_fbx_ascii(
     len: usize,
     out_skel: *mut *mut DmSkeleton,
 ) -> u64 {
+    catch_ffi_panic("dm_io_import_fbx_ascii", FfiFallback::ffi_fallback(), || {
     if scene.is_null() || bytes.is_null() || len == 0 { return DM_INVALID_MESH_ID; }
     let Ok(text) = std::str::from_utf8(unsafe { slice::from_raw_parts(bytes, len) }) else { return DM_INVALID_MESH_ID; };
     let Ok(asset) = dittomesh_core::io_scene::import_fbx_ascii(text) else { return DM_INVALID_MESH_ID; };
@@ -4776,6 +5740,7 @@ pub unsafe extern "C" fn dm_io_import_fbx_ascii(
         unsafe { *out_skel = sk_ptr; }
     }
     unsafe { (*scene).inner.add_mesh(asset.mesh) }
+})
 }
 
 #[unsafe(no_mangle)]
@@ -4784,6 +5749,7 @@ pub unsafe extern "C" fn dm_mat_stack_export_exr(
     use_half_f16: u32,
     out_len: *mut usize,
 ) -> *mut u8 {
+    catch_ffi_panic("dm_mat_stack_export_exr", FfiFallback::ffi_fallback(), || {
     if stack.is_null() { return std::ptr::null_mut(); }
     let depth = if use_half_f16 != 0 {
         dittomesh_core::ColorDepth::F16Half
@@ -4792,6 +5758,7 @@ pub unsafe extern "C" fn dm_mat_stack_export_exr(
     };
     let bytes = dittomesh_core::image_io::encode_exr_pbr_set(unsafe { &(*stack).inner.composite }, depth);
     into_boxed_c_bytes(bytes, out_len)
+})
 }
 
 #[unsafe(no_mangle)]
@@ -4802,6 +5769,7 @@ pub unsafe extern "C" fn dm_mat_stack_export_png(
     srgb: u32,
     out_len: *mut usize,
 ) -> *mut u8 {
+    catch_ffi_panic("dm_mat_stack_export_png", FfiFallback::ffi_fallback(), || {
     if stack.is_null() { return std::ptr::null_mut(); }
     let out_set = unsafe { &(*stack).inner.composite };
     let tex = match channel_idx {
@@ -4815,6 +5783,7 @@ pub unsafe extern "C" fn dm_mat_stack_export_png(
     };
     let bytes = dittomesh_core::image_io::encode_png(tex, bits16 != 0, srgb != 0);
     into_boxed_c_bytes(bytes, out_len)
+})
 }
 
 #[unsafe(no_mangle)]
@@ -4824,6 +5793,7 @@ pub unsafe extern "C" fn dm_mat_stack_export_webp(
     srgb: u32,
     out_len: *mut usize,
 ) -> *mut u8 {
+    catch_ffi_panic("dm_mat_stack_export_webp", FfiFallback::ffi_fallback(), || {
     if stack.is_null() { return std::ptr::null_mut(); }
     let out_set = unsafe { &(*stack).inner.composite };
     let tex = match channel_idx {
@@ -4837,6 +5807,7 @@ pub unsafe extern "C" fn dm_mat_stack_export_webp(
     };
     let bytes = dittomesh_core::image_io::encode_webp_lossless(tex, srgb != 0);
     into_boxed_c_bytes(bytes, out_len)
+})
 }
 
 // ============================================================================
@@ -4849,21 +5820,27 @@ pub struct DmNlaStack {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn dm_nla_create() -> *mut DmNlaStack {
+    catch_ffi_panic("dm_nla_create", FfiFallback::ffi_fallback(), || {
     Box::into_raw(Box::new(DmNlaStack { inner: dittomesh_core::NlaStack::new() }))
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_nla_destroy(stack: *mut DmNlaStack) {
+    catch_ffi_panic("dm_nla_destroy", FfiFallback::ffi_fallback(), || {
     if !stack.is_null() {
         unsafe { drop(Box::from_raw(stack)); }
     }
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_nla_add_track(stack: *mut DmNlaStack, name: *const std::os::raw::c_char) -> u32 {
+    catch_ffi_panic("dm_nla_add_track", FfiFallback::ffi_fallback(), || {
     if stack.is_null() { return u32::MAX; }
     let n = if name.is_null() { "Track" } else { unsafe { std::ffi::CStr::from_ptr(name).to_str().unwrap_or("Track") } };
     unsafe { (*stack).inner.add_track(n) as u32 }
+})
 }
 
 #[unsafe(no_mangle)]
@@ -4879,6 +5856,7 @@ pub unsafe extern "C" fn dm_nla_add_fcurve_strip(
     values: *const f32,
     key_count: u32,
 ) -> i32 {
+    catch_ffi_panic("dm_nla_add_fcurve_strip", FfiFallback::ffi_fallback(), || {
     if stack.is_null() || data_path.is_null() || frames.is_null() || values.is_null() || key_count == 0 {
         return 0;
     }
@@ -4903,6 +5881,7 @@ pub unsafe extern "C" fn dm_nla_add_fcurve_strip(
     strip.fcurves.push(fc);
     track.strips.push(strip);
     1
+})
 }
 
 #[unsafe(no_mangle)]
@@ -4911,10 +5890,12 @@ pub unsafe extern "C" fn dm_nla_evaluate_scalar(
     frame: f32,
     data_path: *const std::os::raw::c_char,
 ) -> f32 {
+    catch_ffi_panic("dm_nla_evaluate_scalar", FfiFallback::ffi_fallback(), || {
     if stack.is_null() || data_path.is_null() { return 0.0; }
     let path = unsafe { std::ffi::CStr::from_ptr(data_path).to_str().unwrap_or("") };
     let map = unsafe { (*stack).inner.evaluate_fcurves(frame) };
     map.get(path).copied().unwrap_or(0.0)
+})
 }
 
 #[unsafe(no_mangle)]
@@ -4924,6 +5905,7 @@ pub unsafe extern "C" fn dm_nla_apply_to_shape_keys(
     mesh_id: u64,
     frame: f32,
 ) -> u32 {
+    catch_ffi_panic("dm_nla_apply_to_shape_keys", FfiFallback::ffi_fallback(), || {
     if stack.is_null() || scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     let updated = unsafe { (*stack).inner.apply_to_shape_keys(frame, &mut mesh.shape_keys) };
@@ -4931,6 +5913,7 @@ pub unsafe extern "C" fn dm_nla_apply_to_shape_keys(
         let _ = mesh.evaluate_shape_keys();
     }
     updated
+})
 }
 
 // ============================================================================
@@ -4943,36 +5926,47 @@ pub struct DmGeoGraph {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn dm_geo_graph_create() -> *mut DmGeoGraph {
+    catch_ffi_panic("dm_geo_graph_create", FfiFallback::ffi_fallback(), || {
     Box::into_raw(Box::new(DmGeoGraph { inner: dittomesh_core::GeoNodeGraph::new() }))
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_geo_graph_destroy(g: *mut DmGeoGraph) {
+    catch_ffi_panic("dm_geo_graph_destroy", FfiFallback::ffi_fallback(), || {
     if !g.is_null() {
         unsafe { drop(Box::from_raw(g)); }
     }
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_geo_graph_add_cube(g: *mut DmGeoGraph, size: f32) -> u32 {
+    catch_ffi_panic("dm_geo_graph_add_cube", FfiFallback::ffi_fallback(), || {
     if g.is_null() { return u32::MAX; }
     unsafe { (*g).inner.add_node(dittomesh_core::GeoNodeOp::PrimitiveCube { size }).0 }
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_geo_graph_add_icosphere(g: *mut DmGeoGraph, radius: f32, subdivisions: u32) -> u32 {
+    catch_ffi_panic("dm_geo_graph_add_icosphere", FfiFallback::ffi_fallback(), || {
     if g.is_null() { return u32::MAX; }
     unsafe { (*g).inner.add_node(dittomesh_core::GeoNodeOp::PrimitiveIcosphere { radius, subdivisions }).0 }
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_geo_graph_add_curve_helix(g: *mut DmGeoGraph, radius: f32, height: f32, turns: f32, resolution: u32) -> u32 {
+    catch_ffi_panic("dm_geo_graph_add_curve_helix", FfiFallback::ffi_fallback(), || {
     if g.is_null() { return u32::MAX; }
     unsafe { (*g).inner.add_node(dittomesh_core::GeoNodeOp::CurveHelix { radius, height, turns, resolution }).0 }
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_geo_graph_add_curve_to_mesh(g: *mut DmGeoGraph, curve_node: u32, profile_radius: f32, profile_sides: u32, fill_caps: u32) -> u32 {
+    catch_ffi_panic("dm_geo_graph_add_curve_to_mesh", FfiFallback::ffi_fallback(), || {
     if g.is_null() { return u32::MAX; }
     unsafe {
         (*g).inner.add_node(dittomesh_core::GeoNodeOp::CurveToMesh {
@@ -4982,10 +5976,12 @@ pub unsafe extern "C" fn dm_geo_graph_add_curve_to_mesh(g: *mut DmGeoGraph, curv
             fill_caps: fill_caps != 0,
         }).0
     }
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_geo_graph_add_set_position_noise(g: *mut DmGeoGraph, input: u32, scale: f32, amplitude: f32, octaves: u32, seed: u32, along_normal: u32) -> u32 {
+    catch_ffi_panic("dm_geo_graph_add_set_position_noise", FfiFallback::ffi_fallback(), || {
     if g.is_null() { return u32::MAX; }
     unsafe {
         (*g).inner.add_node(dittomesh_core::GeoNodeOp::SetPositionNoise {
@@ -4997,10 +5993,12 @@ pub unsafe extern "C" fn dm_geo_graph_add_set_position_noise(g: *mut DmGeoGraph,
             along_normal: along_normal != 0,
         }).0
     }
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_geo_graph_add_distribute_points(g: *mut DmGeoGraph, input: u32, count: u32, min_distance: f32, seed: u32) -> u32 {
+    catch_ffi_panic("dm_geo_graph_add_distribute_points", FfiFallback::ffi_fallback(), || {
     if g.is_null() { return u32::MAX; }
     unsafe {
         (*g).inner.add_node(dittomesh_core::GeoNodeOp::DistributePointsOnFaces {
@@ -5010,6 +6008,7 @@ pub unsafe extern "C" fn dm_geo_graph_add_distribute_points(g: *mut DmGeoGraph, 
             seed,
         }).0
     }
+})
 }
 
 #[unsafe(no_mangle)]
@@ -5023,6 +6022,7 @@ pub unsafe extern "C" fn dm_geo_graph_add_instance_on_points(
     random_yaw: u32,
     seed: u32,
 ) -> u32 {
+    catch_ffi_panic("dm_geo_graph_add_instance_on_points", FfiFallback::ffi_fallback(), || {
     if g.is_null() { return u32::MAX; }
     unsafe {
         (*g).inner.add_node(dittomesh_core::GeoNodeOp::InstanceOnPoints {
@@ -5035,20 +6035,25 @@ pub unsafe extern "C" fn dm_geo_graph_add_instance_on_points(
             seed,
         }).0
     }
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_geo_graph_set_output(g: *mut DmGeoGraph, node_id: u32) {
+    catch_ffi_panic("dm_geo_graph_set_output", FfiFallback::ffi_fallback(), || {
     if !g.is_null() {
         unsafe { (*g).inner.set_output(dittomesh_core::GeoNodeId(node_id)); }
     }
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_geo_graph_evaluate_into_scene(g: *mut DmGeoGraph, scene: *mut DmScene) -> u64 {
+    catch_ffi_panic("dm_geo_graph_evaluate_into_scene", FfiFallback::ffi_fallback(), || {
     if g.is_null() || scene.is_null() { return DM_INVALID_MESH_ID; }
     let Ok(mesh) = (unsafe { (*g).inner.evaluate_output() }) else { return DM_INVALID_MESH_ID; };
     unsafe { (*scene).inner.add_mesh(mesh) }
+})
 }
 
 const GEO_BYTECODE_PARAM_STRIDE: usize = 9;
@@ -5216,6 +6221,7 @@ pub unsafe extern "C" fn dm_geo_graph_eval_bytecode(
     params: *const f32,
     output_idx: u32,
 ) -> u64 {
+    catch_ffi_panic("dm_geo_graph_eval_bytecode", FfiFallback::ffi_fallback(), || {
     clear_last_error();
     if scene.is_null() || node_count == 0 || kinds.is_null() || in0s.is_null() || in1s.is_null() || params.is_null() {
         return DM_INVALID_MESH_ID;
@@ -5275,6 +6281,7 @@ pub unsafe extern "C" fn dm_geo_graph_eval_bytecode(
         }
     }
     sc.add_mesh(mesh)
+})
 }
 
 // ============================================================================
@@ -5298,6 +6305,7 @@ pub unsafe extern "C" fn dm_cloth_create(
     stretch_compliance: f32,
     bend_compliance: f32,
 ) -> *mut DmClothSim {
+    catch_ffi_panic("dm_cloth_create", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return std::ptr::null_mut(); }
     let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return std::ptr::null_mut(); };
     let mut params = dittomesh_core::ClothParams::default();
@@ -5306,29 +6314,36 @@ pub unsafe extern "C" fn dm_cloth_create(
     params.stretch_compliance = stretch_compliance.max(0.0);
     params.bend_compliance = bend_compliance.max(0.0);
     Box::into_raw(Box::new(DmClothSim { inner: dittomesh_core::ClothSim::from_mesh(mesh, params) }))
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_cloth_destroy(sim: *mut DmClothSim) {
+    catch_ffi_panic("dm_cloth_destroy", FfiFallback::ffi_fallback(), || {
     if !sim.is_null() {
         unsafe { drop(Box::from_raw(sim)); }
     }
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_cloth_pin_y_above(sim: *mut DmClothSim, scene: *const DmScene, mesh_id: u64, y_min: f32) -> u32 {
+    catch_ffi_panic("dm_cloth_pin_y_above", FfiFallback::ffi_fallback(), || {
     if sim.is_null() || scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return 0; };
     unsafe { (*sim).inner.pin_y_above(mesh, y_min) }
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_cloth_set_wind(sim: *mut DmClothSim, wx: f32, wy: f32, wz: f32, drag: f32) -> i32 {
+    catch_ffi_panic("dm_cloth_set_wind", FfiFallback::ffi_fallback(), || {
     if sim.is_null() { return 0; }
     let p = unsafe { &mut (*sim).inner.params };
     p.wind = [wx, wy, wz];
     p.wind_drag = drag;
     1
+})
 }
 
 #[unsafe(no_mangle)]
@@ -5346,6 +6361,7 @@ pub unsafe extern "C" fn dm_cloth_step(
     has_ground: u32,
     ground_y: f32,
 ) -> i32 {
+    catch_ffi_panic("dm_cloth_step", FfiFallback::ffi_fallback(), || {
     if sim.is_null() || scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     let mut cols = Vec::new();
@@ -5357,21 +6373,26 @@ pub unsafe extern "C" fn dm_cloth_step(
     }
     unsafe { (*sim).inner.step(mesh, &cols, dt, substeps); }
     1
+})
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn dm_rigid_world_create(gravity_y: f32, has_ground: u32, ground_y: f32) -> *mut DmRigidWorld {
+    catch_ffi_panic("dm_rigid_world_create", FfiFallback::ffi_fallback(), || {
     let mut w = dittomesh_core::RigidBodyWorld::new();
     w.gravity = [0.0, gravity_y, 0.0];
     w.ground_y = if has_ground != 0 { Some(ground_y) } else { None };
     Box::into_raw(Box::new(DmRigidWorld { inner: w }))
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_rigid_world_destroy(w: *mut DmRigidWorld) {
+    catch_ffi_panic("dm_rigid_world_destroy", FfiFallback::ffi_fallback(), || {
     if !w.is_null() {
         unsafe { drop(Box::from_raw(w)); }
     }
+})
 }
 
 #[unsafe(no_mangle)]
@@ -5385,8 +6406,10 @@ pub unsafe extern "C" fn dm_rigid_world_add_sphere(
     restitution: f32,
     friction: f32,
 ) -> u32 {
+    catch_ffi_panic("dm_rigid_world_add_sphere", FfiFallback::ffi_fallback(), || {
     if w.is_null() { return u32::MAX; }
     unsafe { (*w).inner.add_body(dittomesh_core::RigidBody::new_sphere([x, y, z], radius, mass, restitution, friction)) as u32 }
+})
 }
 
 #[unsafe(no_mangle)]
@@ -5402,15 +6425,19 @@ pub unsafe extern "C" fn dm_rigid_world_add_box(
     restitution: f32,
     friction: f32,
 ) -> u32 {
+    catch_ffi_panic("dm_rigid_world_add_box", FfiFallback::ffi_fallback(), || {
     if w.is_null() { return u32::MAX; }
     unsafe { (*w).inner.add_body(dittomesh_core::RigidBody::new_box([x, y, z], [hx, hy, hz], mass, restitution, friction)) as u32 }
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_rigid_world_step(w: *mut DmRigidWorld, dt: f32, substeps: u32) -> i32 {
+    catch_ffi_panic("dm_rigid_world_step", FfiFallback::ffi_fallback(), || {
     if w.is_null() { return 0; }
     unsafe { (*w).inner.step(dt, substeps); }
     1
+})
 }
 
 #[unsafe(no_mangle)]
@@ -5420,6 +6447,7 @@ pub unsafe extern "C" fn dm_rigid_world_get_pose(
     out_pos3: *mut f32,
     out_quat4: *mut f32,
 ) -> i32 {
+    catch_ffi_panic("dm_rigid_world_get_pose", FfiFallback::ffi_fallback(), || {
     if w.is_null() { return 0; }
     let Some(b) = (unsafe { (&(*w).inner.bodies).get(body_idx as usize) }) else { return 0; };
     if !out_pos3.is_null() {
@@ -5431,6 +6459,7 @@ pub unsafe extern "C" fn dm_rigid_world_get_pose(
         q.copy_from_slice(&b.rot);
     }
     1
+})
 }
 
 // ============================================================================
@@ -5439,26 +6468,34 @@ pub unsafe extern "C" fn dm_rigid_world_get_pose(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mesh_create_uv_sphere(scene: *mut DmScene, radius: f32, segments: u32, rings: u32) -> u64 {
+    catch_ffi_panic("dm_mesh_create_uv_sphere", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return DM_INVALID_MESH_ID; }
     unsafe { (*scene).inner.add_mesh(dittomesh_core::primitives::make_uv_sphere(radius, segments, rings)) }
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mesh_create_cylinder(scene: *mut DmScene, radius: f32, depth: f32, vertices: u32, cap_ends: u32) -> u64 {
+    catch_ffi_panic("dm_mesh_create_cylinder", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return DM_INVALID_MESH_ID; }
     unsafe { (*scene).inner.add_mesh(dittomesh_core::primitives::make_cylinder(radius, depth, vertices, cap_ends != 0)) }
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mesh_create_cone(scene: *mut DmScene, radius_bottom: f32, radius_top: f32, depth: f32, vertices: u32, cap_ends: u32) -> u64 {
+    catch_ffi_panic("dm_mesh_create_cone", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return DM_INVALID_MESH_ID; }
     unsafe { (*scene).inner.add_mesh(dittomesh_core::primitives::make_cone(radius_bottom, radius_top, depth, vertices, cap_ends != 0)) }
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mesh_create_capsule(scene: *mut DmScene, radius: f32, height: f32, segments: u32, hemi_rings: u32) -> u64 {
+    catch_ffi_panic("dm_mesh_create_capsule", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return DM_INVALID_MESH_ID; }
     unsafe { (*scene).inner.add_mesh(dittomesh_core::primitives::make_capsule(radius, height, segments, hemi_rings)) }
+})
 }
 
 #[unsafe(no_mangle)]
@@ -5472,12 +6509,14 @@ pub unsafe extern "C" fn dm_mesh_create_bezier_tube(
     sides: u32,
     fill_caps: u32,
 ) -> u64 {
+    catch_ffi_panic("dm_mesh_create_bezier_tube", FfiFallback::ffi_fallback(), || {
     if scene.is_null() || points_xyz.is_null() || point_count < 2 { return DM_INVALID_MESH_ID; }
     let raw = unsafe { slice::from_raw_parts(points_xyz, point_count as usize * 3) };
     let pts: Vec<[f32; 3]> = raw.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect();
     let spline = dittomesh_core::BezierSpline3D::from_catmull_points(&pts, cyclic != 0);
     let mesh = spline.to_tube_mesh(samples_per_seg, radius, sides, fill_caps != 0);
     unsafe { (*scene).inner.add_mesh(mesh) }
+})
 }
 
 #[unsafe(no_mangle)]
@@ -5488,6 +6527,7 @@ pub unsafe extern "C" fn dm_mesh_create_metaballs(
     threshold: f32,
     voxel_size: f32,
 ) -> u64 {
+    catch_ffi_panic("dm_mesh_create_metaballs", FfiFallback::ffi_fallback(), || {
     if scene.is_null() || balls_xyzr.is_null() || ball_count == 0 { return DM_INVALID_MESH_ID; }
     let raw = unsafe { slice::from_raw_parts(balls_xyzr, ball_count as usize * 4) };
     let mut field = dittomesh_core::MetaballField::new(threshold);
@@ -5497,14 +6537,17 @@ pub unsafe extern "C" fn dm_mesh_create_metaballs(
     }
     let mesh = field.to_mesh(voxel_size);
     unsafe { (*scene).inner.add_mesh(mesh) }
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mesh_dual(scene: *mut DmScene, mesh_id: u64) -> u64 {
+    catch_ffi_panic("dm_mesh_dual", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return DM_INVALID_MESH_ID; }
     let Some(src) = (unsafe { (*scene).inner.get(mesh_id) }) else { return DM_INVALID_MESH_ID; };
     let dual = dittomesh_core::dual_mesh(src);
     unsafe { (*scene).inner.add_mesh(dual) }
+})
 }
 
 #[unsafe(no_mangle)]
@@ -5515,6 +6558,7 @@ pub unsafe extern "C" fn dm_mesh_transfer_data(
     flags: u32,
     max_distance: f32,
 ) -> u32 {
+    catch_ffi_panic("dm_mesh_transfer_data", FfiFallback::ffi_fallback(), || {
     if scene.is_null() || source_id == target_id { return 0; }
     let inner = unsafe { &mut (*scene).inner };
     let Some(src) = inner.get(source_id).cloned() else { return 0; };
@@ -5527,23 +6571,28 @@ pub unsafe extern "C" fn dm_mesh_transfer_data(
     });
     let max_d = if max_distance > 0.0 && max_distance.is_finite() { Some(max_distance) } else { None };
     dittomesh_core::transfer_mesh_data(&src, dst, dittomesh_core::DataTransferFlags(flags), max_d)
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mesh_apply_transform(scene: *mut DmScene, mesh_id: u64) -> i32 {
+    catch_ffi_panic("dm_mesh_apply_transform", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     dittomesh_core::apply_mesh_transform(mesh);
     1
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_cloth_set_self_collision(sim: *mut DmClothSim, enabled: u32, self_thickness: f32) -> i32 {
+    catch_ffi_panic("dm_cloth_set_self_collision", FfiFallback::ffi_fallback(), || {
     if sim.is_null() { return 0; }
     let p = unsafe { &mut (*sim).inner.params };
     p.enable_self_collision = enabled != 0;
     p.self_thickness = self_thickness.max(1e-4);
     1
+})
 }
 
 // ============================================================================
@@ -5557,11 +6606,13 @@ pub unsafe extern "C" fn dm_io_export_fbx_binary(
     skel: *const DmSkeleton,
     out_len: *mut usize,
 ) -> *mut u8 {
+    catch_ffi_panic("dm_io_export_fbx_binary", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return std::ptr::null_mut(); }
     let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return std::ptr::null_mut(); };
     let skel_ref = if skel.is_null() { None } else { Some(unsafe { &(*skel).inner }) };
     let bytes = dittomesh_core::io_scene::export_fbx_binary(mesh, skel_ref);
     into_boxed_c_bytes(bytes, out_len)
+})
 }
 
 #[unsafe(no_mangle)]
@@ -5571,6 +6622,7 @@ pub unsafe extern "C" fn dm_io_import_fbx_auto(
     len: usize,
     out_skel: *mut *mut DmSkeleton,
 ) -> u64 {
+    catch_ffi_panic("dm_io_import_fbx_auto", FfiFallback::ffi_fallback(), || {
     if scene.is_null() || bytes.is_null() || len == 0 {
         set_last_error("dm_io_import_fbx_auto: null scene or empty input buffer");
         return DM_INVALID_MESH_ID;
@@ -5585,6 +6637,7 @@ pub unsafe extern "C" fn dm_io_import_fbx_auto(
         unsafe { *out_skel = sk_ptr; }
     }
     unsafe { (*scene).inner.add_mesh(asset.mesh) }
+})
 }
 
 pub struct DmHairGroom {
@@ -5602,16 +6655,20 @@ pub unsafe extern "C" fn dm_hair_scatter_on_mesh(
     tip_radius: f32,
     seed: u32,
 ) -> *mut DmHairGroom {
+    catch_ffi_panic("dm_hair_scatter_on_mesh", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return std::ptr::null_mut(); }
     let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return std::ptr::null_mut(); };
     Box::into_raw(Box::new(DmHairGroom {
         inner: dittomesh_core::HairGroom::scatter_on_mesh(mesh, strand_count, points_per_strand, length, root_radius, tip_radius, seed),
     }))
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_hair_destroy(h: *mut DmHairGroom) {
+    catch_ffi_panic("dm_hair_destroy", FfiFallback::ffi_fallback(), || {
     if !h.is_null() { unsafe { drop(Box::from_raw(h)); } }
+})
 }
 
 #[unsafe(no_mangle)]
@@ -5623,6 +6680,7 @@ pub unsafe extern "C" fn dm_hair_groom_brush(
     radius: f32,
     strength: f32,
 ) -> u32 {
+    catch_ffi_panic("dm_hair_groom_brush", FfiFallback::ffi_fallback(), || {
     if h.is_null() { return 0; }
     let bk = match kind {
         1 => dittomesh_core::GroomBrushKind::Smooth,
@@ -5634,6 +6692,7 @@ pub unsafe extern "C" fn dm_hair_groom_brush(
         _ => dittomesh_core::GroomBrushKind::Comb,
     };
     unsafe { (*h).inner.apply_groom_brush(bk, [cx, cy, cz], [dx, dy, dz], radius, strength) }
+})
 }
 
 #[unsafe(no_mangle)]
@@ -5646,9 +6705,11 @@ pub unsafe extern "C" fn dm_hair_step_physics(
     dt: f32,
     substeps: u32,
 ) -> i32 {
+    catch_ffi_panic("dm_hair_step_physics", FfiFallback::ffi_fallback(), || {
     if h.is_null() { return 0; }
     unsafe { (*h).inner.step_physics(&[], [gx, gy, gz], [wx, wy, wz], stiffness, damping, dt, substeps); }
     1
+})
 }
 
 #[unsafe(no_mangle)]
@@ -5657,9 +6718,11 @@ pub unsafe extern "C" fn dm_hair_to_ribbon_mesh(
     scene: *mut DmScene,
     cam_x: f32, cam_y: f32, cam_z: f32,
 ) -> u64 {
+    catch_ffi_panic("dm_hair_to_ribbon_mesh", FfiFallback::ffi_fallback(), || {
     if h.is_null() || scene.is_null() { return DM_INVALID_MESH_ID; }
     let mesh = unsafe { (*h).inner.to_ribbon_mesh([cam_x, cam_y, cam_z]) };
     unsafe { (*scene).inner.add_mesh(mesh) }
+})
 }
 
 pub struct DmSmokeGrid {
@@ -5668,12 +6731,16 @@ pub struct DmSmokeGrid {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn dm_smoke_create(nx: u32, ny: u32, nz: u32) -> *mut DmSmokeGrid {
+    catch_ffi_panic("dm_smoke_create", FfiFallback::ffi_fallback(), || {
     Box::into_raw(Box::new(DmSmokeGrid { inner: dittomesh_core::SmokeGrid3D::new(nx as usize, ny as usize, nz as usize) }))
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_smoke_destroy(s: *mut DmSmokeGrid) {
+    catch_ffi_panic("dm_smoke_destroy", FfiFallback::ffi_fallback(), || {
     if !s.is_null() { unsafe { drop(Box::from_raw(s)); } }
+})
 }
 
 #[unsafe(no_mangle)]
@@ -5685,16 +6752,20 @@ pub unsafe extern "C" fn dm_smoke_add_emitter(
     temp: f32,
     vx: f32, vy: f32, vz: f32,
 ) -> i32 {
+    catch_ffi_panic("dm_smoke_add_emitter", FfiFallback::ffi_fallback(), || {
     if s.is_null() { return 0; }
     unsafe { (*s).inner.add_sphere_emitter([cx, cy, cz], radius, density, temp, [vx, vy, vz]); }
     1
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_smoke_step(s: *mut DmSmokeGrid, dt: f32, pressure_iters: u32) -> i32 {
+    catch_ffi_panic("dm_smoke_step", FfiFallback::ffi_fallback(), || {
     if s.is_null() { return 0; }
     unsafe { (*s).inner.step(dt, pressure_iters); }
     1
+})
 }
 
 #[unsafe(no_mangle)]
@@ -5705,9 +6776,11 @@ pub unsafe extern "C" fn dm_smoke_extract_mesh(
     min_x: f32, min_y: f32, min_z: f32,
     max_x: f32, max_y: f32, max_z: f32,
 ) -> u64 {
+    catch_ffi_panic("dm_smoke_extract_mesh", FfiFallback::ffi_fallback(), || {
     if s.is_null() || scene.is_null() { return DM_INVALID_MESH_ID; }
     let mesh = unsafe { (*s).inner.extract_isosurface_mesh(iso_threshold, [min_x, min_y, min_z], [max_x, max_y, max_z]) };
     unsafe { (*scene).inner.add_mesh(mesh) }
+})
 }
 
 pub struct DmGreasePencil {
@@ -5716,12 +6789,16 @@ pub struct DmGreasePencil {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn dm_gp_create() -> *mut DmGreasePencil {
+    catch_ffi_panic("dm_gp_create", FfiFallback::ffi_fallback(), || {
     Box::into_raw(Box::new(DmGreasePencil { inner: dittomesh_core::GreasePencilObject::new("GPencil") }))
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_gp_destroy(gp: *mut DmGreasePencil) {
+    catch_ffi_panic("dm_gp_destroy", FfiFallback::ffi_fallback(), || {
     if !gp.is_null() { unsafe { drop(Box::from_raw(gp)); } }
+})
 }
 
 #[unsafe(no_mangle)]
@@ -5734,6 +6811,7 @@ pub unsafe extern "C" fn dm_gp_add_stroke(
     cyclic: u32,
     r: f32, g: f32, b: f32, a: f32,
 ) -> i32 {
+    catch_ffi_panic("dm_gp_add_stroke", FfiFallback::ffi_fallback(), || {
     if gp.is_null() || pts_xyzp.is_null() || point_count < 2 { return 0; }
     let obj = unsafe { &mut (*gp).inner };
     if obj.layers.is_empty() { obj.add_layer("Lines"); }
@@ -5744,6 +6822,7 @@ pub unsafe extern "C" fn dm_gp_add_stroke(
     }
     obj.layers[0].ensure_frame(frame_number).strokes.push(st);
     1
+})
 }
 
 #[unsafe(no_mangle)]
@@ -5753,9 +6832,11 @@ pub unsafe extern "C" fn dm_gp_to_render_mesh(
     frame_number: i32,
     cam_x: f32, cam_y: f32, cam_z: f32,
 ) -> u64 {
+    catch_ffi_panic("dm_gp_to_render_mesh", FfiFallback::ffi_fallback(), || {
     if gp.is_null() || scene.is_null() { return DM_INVALID_MESH_ID; }
     let mesh = unsafe { (*gp).inner.to_render_mesh(frame_number, [cam_x, cam_y, cam_z]) };
     unsafe { (*scene).inner.add_mesh(mesh) }
+})
 }
 
 // ============================================================================
@@ -5791,43 +6872,53 @@ pub struct DmEditOverlayView {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_scene_mesh_ids(scene: *const DmScene, out_ids: *mut u64, max_count: u32) -> u32 {
+    catch_ffi_panic("dm_scene_mesh_ids", FfiFallback::ffi_fallback(), || {
     if scene.is_null() || out_ids.is_null() || max_count == 0 { return 0; }
     let ids = unsafe { (*scene).inner.mesh_ids() };
     let n = ids.len().min(max_count as usize);
     unsafe { std::ptr::copy_nonoverlapping(ids.as_ptr(), out_ids, n); }
     n as u32
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_scene_duplicate_mesh(scene: *mut DmScene, mesh_id: u64) -> u64 {
+    catch_ffi_panic("dm_scene_duplicate_mesh", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return DM_INVALID_MESH_ID; }
     unsafe { (*scene).inner.duplicate_mesh(mesh_id).unwrap_or(DM_INVALID_MESH_ID) }
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mesh_set_transform(scene: *mut DmScene, mesh_id: u64, mat4: *const f32) -> i32 {
+    catch_ffi_panic("dm_mesh_set_transform", FfiFallback::ffi_fallback(), || {
     if scene.is_null() || mat4.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     let m = unsafe { slice::from_raw_parts(mat4, 16) };
     if !m.iter().all(|v| v.is_finite()) { return 0; }
     mesh.transform.copy_from_slice(m);
     1
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mesh_get_transform(scene: *const DmScene, mesh_id: u64, out_mat4: *mut f32) -> i32 {
+    catch_ffi_panic("dm_mesh_get_transform", FfiFallback::ffi_fallback(), || {
     if scene.is_null() || out_mat4.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return 0; };
     unsafe { std::ptr::copy_nonoverlapping(mesh.transform.as_ptr(), out_mat4, 16); }
     1
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mesh_set_visible(scene: *mut DmScene, mesh_id: u64, visible: u32) -> i32 {
+    catch_ffi_panic("dm_mesh_set_visible", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.visible = visible != 0;
     1
+})
 }
 
 #[unsafe(no_mangle)]
@@ -5837,6 +6928,7 @@ pub unsafe extern "C" fn dm_scene_raycast(
     dx: f32, dy: f32, dz: f32,
     t_max: f32,
 ) -> DmSceneRayHit {
+    catch_ffi_panic("dm_scene_raycast", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return DmSceneRayHit::default(); }
     let Some(sh) = (unsafe { (*scene).inner.raycast_scene([ox, oy, oz], [dx, dy, dz], t_max) }) else {
         return DmSceneRayHit::default();
@@ -5858,6 +6950,7 @@ pub unsafe extern "C" fn dm_scene_raycast(
             norm_z: sh.hit.normal[2],
         },
     }
+})
 }
 
 #[unsafe(no_mangle)]
@@ -5866,6 +6959,7 @@ pub unsafe extern "C" fn dm_mesh_sync_edit_overlay(
     mesh_id: u64,
     out_view: *mut DmEditOverlayView,
 ) -> i32 {
+    catch_ffi_panic("dm_mesh_sync_edit_overlay", FfiFallback::ffi_fallback(), || {
     if scene.is_null() || out_view.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     let mut overlay = std::mem::take(&mut mesh.edit_overlay);
@@ -5900,20 +6994,24 @@ pub unsafe extern "C" fn dm_mesh_sync_edit_overlay(
         };
     }
     1
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_edit_begin_transform(scene: *mut DmScene, mesh_id: u64) -> u32 {
+    catch_ffi_panic("dm_edit_begin_transform", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     let mut sess = std::mem::take(&mut mesh.transform_session);
     let cnt = sess.begin(mesh);
     mesh.transform_session = sess;
     cnt
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_edit_update_transform(scene: *mut DmScene, mesh_id: u64, delta_mat4: *const f32) -> u32 {
+    catch_ffi_panic("dm_edit_update_transform", FfiFallback::ffi_fallback(), || {
     if scene.is_null() || delta_mat4.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     let mut m = [0.0f32; 16];
@@ -5922,26 +7020,31 @@ pub unsafe extern "C" fn dm_edit_update_transform(scene: *mut DmScene, mesh_id: 
     let cnt = sess.update(mesh, &m);
     mesh.transform_session = sess;
     cnt
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_edit_end_transform(scene: *mut DmScene, mesh_id: u64) -> i32 {
+    catch_ffi_panic("dm_edit_end_transform", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     let mut sess = std::mem::take(&mut mesh.transform_session);
     let ok = sess.end(mesh);
     mesh.transform_session = sess;
     i32::from(ok)
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_edit_cancel_transform(scene: *mut DmScene, mesh_id: u64) -> i32 {
+    catch_ffi_panic("dm_edit_cancel_transform", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     let mut sess = std::mem::take(&mut mesh.transform_session);
     let ok = sess.cancel(mesh);
     mesh.transform_session = sess;
     i32::from(ok)
+})
 }
 
 #[unsafe(no_mangle)]
@@ -5955,6 +7058,7 @@ pub unsafe extern "C" fn dm_select_box_ndc(
     op_mode: u32,
     xray: u32,
 ) -> u32 {
+    catch_ffi_panic("dm_select_box_ndc", FfiFallback::ffi_fallback(), || {
     if scene.is_null() || view_proj16.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     let mut vp = [0.0f32; 16];
@@ -5968,6 +7072,7 @@ pub unsafe extern "C" fn dm_select_box_ndc(
         dittomesh_core::SelectOpMode::from_u32(op_mode),
         xray != 0,
     )
+})
 }
 
 #[unsafe(no_mangle)]
@@ -5982,6 +7087,7 @@ pub unsafe extern "C" fn dm_select_circle_ndc(
     op_mode: u32,
     xray: u32,
 ) -> u32 {
+    catch_ffi_panic("dm_select_circle_ndc", FfiFallback::ffi_fallback(), || {
     if scene.is_null() || view_proj16.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     let mut vp = [0.0f32; 16];
@@ -5996,6 +7102,7 @@ pub unsafe extern "C" fn dm_select_circle_ndc(
         dittomesh_core::SelectOpMode::from_u32(op_mode),
         xray != 0,
     )
+})
 }
 
 #[unsafe(no_mangle)]
@@ -6009,6 +7116,7 @@ pub unsafe extern "C" fn dm_select_lasso_ndc(
     op_mode: u32,
     xray: u32,
 ) -> u32 {
+    catch_ffi_panic("dm_select_lasso_ndc", FfiFallback::ffi_fallback(), || {
     if scene.is_null() || view_proj16.is_null() || poly_xy.is_null() || point_count < 3 { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     let mut vp = [0.0f32; 16];
@@ -6023,6 +7131,7 @@ pub unsafe extern "C" fn dm_select_lasso_ndc(
         dittomesh_core::SelectOpMode::from_u32(op_mode),
         xray != 0,
     )
+})
 }
 
 // ============================================================================
@@ -6036,13 +7145,17 @@ pub unsafe extern "C" fn dm_select_lasso_ndc(
 /// Returns the UTF-8 byte length of the last error on the calling thread (`0` if none).
 #[unsafe(no_mangle)]
 pub extern "C" fn dm_last_error_len() -> u32 {
+    catch_ffi_panic("dm_last_error_len", FfiFallback::ffi_fallback(), || {
     LAST_ERROR.with(|e| e.borrow().len() as u32)
+})
 }
 
 /// Copies the thread-local last error message (NUL-terminated) into `out_utf8`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_last_error_copy(out_utf8: *mut u8, cap: u32) -> u32 {
+    catch_ffi_panic("dm_last_error_copy", FfiFallback::ffi_fallback(), || {
     LAST_ERROR.with(|e| unsafe { copy_utf8_to_c(&e.borrow(), out_utf8, cap) })
+})
 }
 
 /// Zero-copy seam-split 48-byte GPU render view preserving exact corner UVs & per-triangle material slots.
@@ -6069,6 +7182,7 @@ pub unsafe extern "C" fn dm_mesh_sync_surface_render_view(
     mesh_id: u64,
     out_view: *mut DmSurfaceRenderView,
 ) -> i32 {
+    catch_ffi_panic("dm_mesh_sync_surface_render_view", FfiFallback::ffi_fallback(), || {
     if scene.is_null() || out_view.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     let mut cache = std::mem::take(&mut mesh.surface_cache);
@@ -6094,6 +7208,7 @@ pub unsafe extern "C" fn dm_mesh_sync_surface_render_view(
         };
     }
     1
+})
 }
 
 /// Consumes coalesced render-vertex dirty ranges from `SurfaceRenderCache` for partial GPU VBO upload.
@@ -6105,6 +7220,7 @@ pub unsafe extern "C" fn dm_mesh_surface_consume_dirty_ranges(
     out_ranges: *mut DirtyRange,
     max_ranges: u32,
 ) -> i32 {
+    catch_ffi_panic("dm_mesh_surface_consume_dirty_ranges", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return -1; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return -1; };
     let sc = &mut mesh.surface_cache;
@@ -6155,6 +7271,7 @@ pub unsafe extern "C" fn dm_mesh_surface_consume_dirty_ranges(
     }
     sc.dirty_render_ranges.clear();
     count as i32
+})
 }
 
 /// Zero-copy seam-clean 2D UV wireframe overlay (`uv_edge_pairs` holds `[u0, v0, u1, v1]` per segment).
@@ -6169,6 +7286,7 @@ pub struct DmUvOverlayView {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mesh_has_uvs(scene: *const DmScene, mesh_id: u64) -> i32 {
+    catch_ffi_panic("dm_mesh_has_uvs", FfiFallback::ffi_fallback(), || {
     if scene.is_null() {
         return 0;
     }
@@ -6176,6 +7294,7 @@ pub unsafe extern "C" fn dm_mesh_has_uvs(scene: *const DmScene, mesh_id: u64) ->
         return 0;
     };
     if mesh.has_uvs() { 1 } else { 0 }
+})
 }
 
 #[unsafe(no_mangle)]
@@ -6184,6 +7303,7 @@ pub unsafe extern "C" fn dm_mesh_sync_uv_overlay(
     mesh_id: u64,
     out_view: *mut DmUvOverlayView,
 ) -> i32 {
+    catch_ffi_panic("dm_mesh_sync_uv_overlay", FfiFallback::ffi_fallback(), || {
     if scene.is_null() || out_view.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     let mut uv_ov = std::mem::take(&mut mesh.uv_overlay);
@@ -6198,13 +7318,16 @@ pub unsafe extern "C" fn dm_mesh_sync_uv_overlay(
         };
     }
     1
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mesh_material_count(scene: *const DmScene, mesh_id: u64) -> u32 {
+    catch_ffi_panic("dm_mesh_material_count", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return 0; };
     mesh.material_names.len() as u32
+})
 }
 
 #[unsafe(no_mangle)]
@@ -6215,10 +7338,12 @@ pub unsafe extern "C" fn dm_mesh_material_name(
     out_utf8: *mut u8,
     cap: u32,
 ) -> u32 {
+    catch_ffi_panic("dm_mesh_material_name", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return 0; };
     let Some(name) = mesh.material_names.get(slot_idx as usize) else { return 0; };
     unsafe { copy_utf8_to_c(name, out_utf8, cap) }
+})
 }
 
 // --- Fast Native 8-bit & 16-bit PNG Decode ---
@@ -6231,6 +7356,7 @@ pub unsafe extern "C" fn dm_image_decode_png_rgba8(
     out_height: *mut u32,
     out_byte_len: *mut usize,
 ) -> *mut u8 {
+    catch_ffi_panic("dm_image_decode_png_rgba8", FfiFallback::ffi_fallback(), || {
     if png_bytes.is_null() || png_len == 0 {
         set_last_error("dm_image_decode_png_rgba8: empty input");
         return std::ptr::null_mut();
@@ -6244,6 +7370,7 @@ pub unsafe extern "C" fn dm_image_decode_png_rgba8(
     if !out_height.is_null() { unsafe { *out_height = tex.height; } }
     let rgba8 = tex.pack_rgba8_dithered(false, false);
     into_boxed_c_bytes(rgba8, out_byte_len)
+})
 }
 
 #[unsafe(no_mangle)]
@@ -6255,6 +7382,7 @@ pub unsafe extern "C" fn dm_image_decode_png_rgba32f(
     out_height: *mut u32,
     out_float_len: *mut usize,
 ) -> *mut f32 {
+    catch_ffi_panic("dm_image_decode_png_rgba32f", FfiFallback::ffi_fallback(), || {
     if png_bytes.is_null() || png_len == 0 {
         set_last_error("dm_image_decode_png_rgba32f: empty input");
         return std::ptr::null_mut();
@@ -6274,16 +7402,19 @@ pub unsafe extern "C" fn dm_image_decode_png_rgba32f(
     let flen = boxed.len();
     if !out_float_len.is_null() { unsafe { *out_float_len = flen; } }
     Box::into_raw(boxed) as *mut f32
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_floats_free(ptr: *mut f32, float_len: usize) {
+    catch_ffi_panic("dm_floats_free", FfiFallback::ffi_fallback(), || {
     if !ptr.is_null() && float_len > 0 {
         unsafe {
             let sl = std::ptr::slice_from_raw_parts_mut(ptr, float_len);
             drop(Box::from_raw(sl));
         }
     }
+})
 }
 
 // --- Mesh Metadata, Bounds, Audit Stats, Undo Introspection, Element Picking & Edge Tags ---
@@ -6295,9 +7426,11 @@ pub unsafe extern "C" fn dm_mesh_get_name(
     out_utf8: *mut u8,
     cap: u32,
 ) -> u32 {
+    catch_ffi_panic("dm_mesh_get_name", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return 0; };
     unsafe { copy_utf8_to_c(&mesh.name, out_utf8, cap) }
+})
 }
 
 #[unsafe(no_mangle)]
@@ -6307,11 +7440,13 @@ pub unsafe extern "C" fn dm_mesh_set_name(
     name_utf8: *const u8,
     name_len: usize,
 ) -> i32 {
+    catch_ffi_panic("dm_mesh_set_name", FfiFallback::ffi_fallback(), || {
     if scene.is_null() || name_utf8.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     let Ok(s) = std::str::from_utf8(unsafe { slice::from_raw_parts(name_utf8, name_len) }) else { return 0; };
     mesh.name = s.to_string();
     1
+})
 }
 
 #[unsafe(no_mangle)]
@@ -6321,6 +7456,7 @@ pub unsafe extern "C" fn dm_mesh_get_bounds(
     out_min3: *mut f32,
     out_max3: *mut f32,
 ) -> i32 {
+    catch_ffi_panic("dm_mesh_get_bounds", FfiFallback::ffi_fallback(), || {
     if scene.is_null() || out_min3.is_null() || out_max3.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return 0; };
     let (mn, mx) = mesh.local_bounds();
@@ -6329,6 +7465,7 @@ pub unsafe extern "C" fn dm_mesh_get_bounds(
         std::ptr::copy_nonoverlapping(mx.as_ptr(), out_max3, 3);
     }
     1
+})
 }
 
 #[repr(C)]
@@ -6354,6 +7491,7 @@ pub unsafe extern "C" fn dm_mesh_audit_stats(
     mesh_id: u64,
     out_stats: *mut DmMeshStats,
 ) -> i32 {
+    catch_ffi_panic("dm_mesh_audit_stats", FfiFallback::ffi_fallback(), || {
     if scene.is_null() || out_stats.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return 0; };
     let a = dittomesh_core::sculpt_layers::audit_mesh(&mesh.geom);
@@ -6379,6 +7517,7 @@ pub unsafe extern "C" fn dm_mesh_audit_stats(
         };
     }
     1
+})
 }
 
 /// One-click 3D-Print Manifold Repair (`D3D-39`): merges duplicate vertices within `weld_eps`,
@@ -6386,6 +7525,7 @@ pub unsafe extern "C" fn dm_mesh_audit_stats(
 /// Returns `1` if the repaired mesh is watertight (`boundary_edges == 0 && non_manifold_edges == 0`), else `0`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mesh_repair_manifold(scene: *mut DmScene, mesh_id: u64, weld_eps: f32) -> i32 {
+    catch_ffi_panic("dm_mesh_repair_manifold", FfiFallback::ffi_fallback(), || {
     if scene.is_null() {
         return 0;
     }
@@ -6398,18 +7538,23 @@ pub unsafe extern "C" fn dm_mesh_repair_manifold(scene: *mut DmScene, mesh_id: u
     mesh.fill_holes(64);
     mesh.recalculate_normals_outside();
     i32::from(dittomesh_core::sculpt_layers::audit_mesh(&mesh.geom).is_watertight)
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mesh_undo_count(scene: *const DmScene, mesh_id: u64) -> u32 {
+    catch_ffi_panic("dm_mesh_undo_count", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     unsafe { (*scene).inner.get(mesh_id).map_or(0, |m| m.undo.undo_len() as u32) }
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mesh_redo_count(scene: *const DmScene, mesh_id: u64) -> u32 {
+    catch_ffi_panic("dm_mesh_redo_count", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     unsafe { (*scene).inner.get(mesh_id).map_or(0, |m| m.undo.redo_len() as u32) }
+})
 }
 
 #[unsafe(no_mangle)]
@@ -6420,10 +7565,12 @@ pub unsafe extern "C" fn dm_mesh_undo_label(
     out_utf8: *mut u8,
     cap: u32,
 ) -> u32 {
+    catch_ffi_panic("dm_mesh_undo_label", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return 0; };
     let Some(label) = mesh.undo.undo_label(idx as usize) else { return 0; };
     unsafe { copy_utf8_to_c(label, out_utf8, cap) }
+})
 }
 
 #[unsafe(no_mangle)]
@@ -6434,18 +7581,22 @@ pub unsafe extern "C" fn dm_mesh_redo_label(
     out_utf8: *mut u8,
     cap: u32,
 ) -> u32 {
+    catch_ffi_panic("dm_mesh_redo_label", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return 0; };
     let Some(label) = mesh.undo.redo_label(idx as usize) else { return 0; };
     unsafe { copy_utf8_to_c(label, out_utf8, cap) }
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mesh_clear_undo(scene: *mut DmScene, mesh_id: u64) -> i32 {
+    catch_ffi_panic("dm_mesh_clear_undo", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.undo.clear();
     1
+})
 }
 
 #[unsafe(no_mangle)]
@@ -6457,12 +7608,14 @@ pub unsafe extern "C" fn dm_mesh_pick_vertex_ndc(
     ndc_y: f32,
     max_ndc_dist: f32,
 ) -> u32 {
+    catch_ffi_panic("dm_mesh_pick_vertex_ndc", FfiFallback::ffi_fallback(), || {
     if scene.is_null() || view_proj16.is_null() { return DM_NO_HIT; }
     let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return DM_NO_HIT; };
     let mut vp = [0.0f32; 16];
     vp.copy_from_slice(unsafe { slice::from_raw_parts(view_proj16, 16) });
     dittomesh_core::pick_vertex_ndc(mesh, &vp, ndc_x, ndc_y, max_ndc_dist)
         .map_or(DM_NO_HIT, |(v, _)| v)
+})
 }
 
 #[unsafe(no_mangle)]
@@ -6474,64 +7627,80 @@ pub unsafe extern "C" fn dm_mesh_pick_edge_ndc(
     ndc_y: f32,
     max_ndc_dist: f32,
 ) -> u32 {
+    catch_ffi_panic("dm_mesh_pick_edge_ndc", FfiFallback::ffi_fallback(), || {
     if scene.is_null() || view_proj16.is_null() { return DM_NO_HIT; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return DM_NO_HIT; };
     let mut vp = [0.0f32; 16];
     vp.copy_from_slice(unsafe { slice::from_raw_parts(view_proj16, 16) });
     dittomesh_core::pick_edge_ndc(mesh, &vp, ndc_x, ndc_y, max_ndc_dist)
         .map_or(DM_NO_HIT, |(e, _)| e)
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_uv_project_box(scene: *mut DmScene, mesh_id: u64, scale: f32) -> i32 {
+    catch_ffi_panic("dm_uv_project_box", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.uv_project_box(scale);
     1
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_uv_project_cylindrical(scene: *mut DmScene, mesh_id: u64) -> i32 {
+    catch_ffi_panic("dm_uv_project_cylindrical", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.uv_project_cylindrical();
     1
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_uv_project_spherical(scene: *mut DmScene, mesh_id: u64) -> i32 {
+    catch_ffi_panic("dm_uv_project_spherical", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.uv_project_spherical();
     1
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_uv_reset(scene: *mut DmScene, mesh_id: u64) -> u32 {
+    catch_ffi_panic("dm_uv_reset", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.uv_reset() as u32
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_uv_mark_selected_seams(scene: *mut DmScene, mesh_id: u64, seam: i32) -> u32 {
+    catch_ffi_panic("dm_uv_mark_selected_seams", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.uv_mark_selected_edges_seam(seam != 0)
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_uv_select_island_at(scene: *mut DmScene, mesh_id: u64, u: f32, v: f32, additive: i32) -> u32 {
+    catch_ffi_panic("dm_uv_select_island_at", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.uv_select_island_at(u, v, additive != 0)
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_uv_select_box(scene: *mut DmScene, mesh_id: u64, min_u: f32, min_v: f32, max_u: f32, max_v: f32, op: u32) -> u32 {
+    catch_ffi_panic("dm_uv_select_box", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.uv_select_box(min_u, min_v, max_u, max_v, op)
+})
 }
 
 #[unsafe(no_mangle)]
@@ -6545,16 +7714,20 @@ pub unsafe extern "C" fn dm_uv_transform_selected(
     scale_v: f32,
     record_undo: i32,
 ) -> u32 {
+    catch_ffi_panic("dm_uv_transform_selected", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.uv_transform_selected(du, dv, rot_rad, scale_u, scale_v, record_undo != 0)
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_uv_orient_selected(scene: *mut DmScene, mesh_id: u64) -> u32 {
+    catch_ffi_panic("dm_uv_orient_selected", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.uv_orient_selected()
+})
 }
 
 #[unsafe(no_mangle)]
@@ -6564,6 +7737,7 @@ pub unsafe extern "C" fn dm_edit_set_edge_seam(
     edge_id: u32,
     seam: u32,
 ) -> i32 {
+    catch_ffi_panic("dm_edit_set_edge_seam", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.ensure_topology();
@@ -6574,6 +7748,7 @@ pub unsafe extern "C" fn dm_edit_set_edge_seam(
     mesh.attrs.edge_seam.set(edge_id as usize, seam != 0);
     mesh.dirty.attribute_generation += 1;
     1
+})
 }
 
 #[unsafe(no_mangle)]
@@ -6583,6 +7758,7 @@ pub unsafe extern "C" fn dm_edit_set_edge_sharp(
     edge_id: u32,
     sharp: u32,
 ) -> i32 {
+    catch_ffi_panic("dm_edit_set_edge_sharp", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.ensure_topology();
@@ -6593,6 +7769,7 @@ pub unsafe extern "C" fn dm_edit_set_edge_sharp(
     mesh.attrs.edge_sharp.set(edge_id as usize, sharp != 0);
     mesh.dirty.attribute_generation += 1;
     1
+})
 }
 
 #[unsafe(no_mangle)]
@@ -6602,6 +7779,7 @@ pub unsafe extern "C" fn dm_edit_set_edge_crease(
     edge_id: u32,
     crease: f32,
 ) -> i32 {
+    catch_ffi_panic("dm_edit_set_edge_crease", FfiFallback::ffi_fallback(), || {
     if scene.is_null() || !crease.is_finite() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.ensure_topology();
@@ -6618,6 +7796,7 @@ pub unsafe extern "C" fn dm_edit_set_edge_crease(
     mesh.attrs.set_column(AttrDomain::Edge, dittomesh_core::semantic::EDGE_CREASE, dittomesh_core::AttrColumn::F32(vals));
     mesh.dirty.attribute_generation += 1;
     1
+})
 }
 
 // --- Skeleton Introspection & NLA Bone Playback ---
@@ -6638,8 +7817,10 @@ pub struct DmBoneInfo {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_skeleton_bone_count(skel: *const DmSkeleton) -> u32 {
+    catch_ffi_panic("dm_skeleton_bone_count", FfiFallback::ffi_fallback(), || {
     if skel.is_null() { return 0; }
     unsafe { (*skel).inner.bones.len() as u32 }
+})
 }
 
 #[unsafe(no_mangle)]
@@ -6648,6 +7829,7 @@ pub unsafe extern "C" fn dm_skeleton_get_bone_info(
     bone_idx: u32,
     out_info: *mut DmBoneInfo,
 ) -> i32 {
+    catch_ffi_panic("dm_skeleton_get_bone_info", FfiFallback::ffi_fallback(), || {
     if skel.is_null() || out_info.is_null() { return 0; }
     let Some(b) = unsafe { &(*skel).inner }.bones.get(bone_idx as usize) else { return 0; };
     unsafe {
@@ -6664,6 +7846,7 @@ pub unsafe extern "C" fn dm_skeleton_get_bone_info(
         };
     }
     1
+})
 }
 
 #[unsafe(no_mangle)]
@@ -6673,9 +7856,11 @@ pub unsafe extern "C" fn dm_skeleton_get_bone_name(
     out_utf8: *mut u8,
     cap: u32,
 ) -> u32 {
+    catch_ffi_panic("dm_skeleton_get_bone_name", FfiFallback::ffi_fallback(), || {
     if skel.is_null() { return 0; }
     let Some(b) = unsafe { &(*skel).inner }.bones.get(bone_idx as usize) else { return 0; };
     unsafe { copy_utf8_to_c(&b.name, out_utf8, cap) }
+})
 }
 
 #[unsafe(no_mangle)]
@@ -6685,11 +7870,13 @@ pub unsafe extern "C" fn dm_skeleton_set_bone_name(
     name_utf8: *const u8,
     name_len: usize,
 ) -> i32 {
+    catch_ffi_panic("dm_skeleton_set_bone_name", FfiFallback::ffi_fallback(), || {
     if skel.is_null() || name_utf8.is_null() { return 0; }
     let Some(b) = unsafe { &mut (*skel).inner }.bones.get_mut(bone_idx as usize) else { return 0; };
     let Ok(s) = std::str::from_utf8(unsafe { slice::from_raw_parts(name_utf8, name_len) }) else { return 0; };
     b.name = s.to_string();
     1
+})
 }
 
 /// Evaluates the skeleton's current pose + constraints/IK and writes posed world-space bone heads and tails
@@ -6701,6 +7888,7 @@ pub unsafe extern "C" fn dm_skeleton_eval_world_bones(
     out_tails_xyz: *mut f32,
     max_bones: u32,
 ) -> u32 {
+    catch_ffi_panic("dm_skeleton_eval_world_bones", FfiFallback::ffi_fallback(), || {
     if skel.is_null() { return 0; }
     let sk = unsafe { &(*skel).inner };
     let pose = sk.evaluate();
@@ -6716,6 +7904,7 @@ pub unsafe extern "C" fn dm_skeleton_eval_world_bones(
         }
     }
     n as u32
+})
 }
 
 /// Adds a bone TRS keyframe animation clip (`RigAction`) strip onto an NLA track.
@@ -6735,6 +7924,7 @@ pub unsafe extern "C" fn dm_nla_add_bone_strip(
     scales_xyz: *const f32,
     key_count: u32,
 ) -> i32 {
+    catch_ffi_panic("dm_nla_add_bone_strip", FfiFallback::ffi_fallback(), || {
     if stack.is_null() || times.is_null() || key_count == 0 { return 0; }
     let st = unsafe { &mut (*stack).inner };
     if (track_idx as usize) >= st.tracks.len() { return 0; }
@@ -6762,6 +7952,7 @@ pub unsafe extern "C" fn dm_nla_add_bone_strip(
     strip.rig_action = Some(act);
     st.tracks[track_idx as usize].strips.push(strip);
     1
+})
 }
 
 /// Applies all active NLA tracks at `frame` directly onto `skel`'s pose TRS!
@@ -6771,8 +7962,10 @@ pub unsafe extern "C" fn dm_nla_apply_to_skeleton(
     skel: *mut DmSkeleton,
     frame: f32,
 ) -> u32 {
+    catch_ffi_panic("dm_nla_apply_to_skeleton", FfiFallback::ffi_fallback(), || {
     if stack.is_null() || skel.is_null() { return 0; }
     unsafe { (*stack).inner.apply_to_skeleton(frame, &mut (*skel).inner) }
+})
 }
 
 // --- Modifier Stack FFI ---
@@ -6808,8 +8001,10 @@ fn modifier_kind_code(m: &dittomesh_core::Modifier) -> u32 {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_modifier_count(scene: *const DmScene, mesh_id: u64) -> u32 {
+    catch_ffi_panic("dm_modifier_count", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     unsafe { (*scene).inner.get(mesh_id).map_or(0, |m| m.modifiers.entries.len() as u32) }
+})
 }
 
 #[unsafe(no_mangle)]
@@ -6822,43 +8017,53 @@ pub unsafe extern "C" fn dm_modifier_get_info(
     out_name_utf8: *mut u8,
     name_cap: u32,
 ) -> u32 {
+    catch_ffi_panic("dm_modifier_get_info", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return 0; };
     let Some(entry) = mesh.modifiers.entries.get(idx as usize) else { return 0; };
     if !out_kind.is_null() { unsafe { *out_kind = modifier_kind_code(&entry.modifier); } }
     if !out_enabled.is_null() { unsafe { *out_enabled = u32::from(entry.enabled); } }
     unsafe { copy_utf8_to_c(&entry.name, out_name_utf8, name_cap) }
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_modifier_set_enabled(scene: *mut DmScene, mesh_id: u64, idx: u32, enabled: u32) -> i32 {
+    catch_ffi_panic("dm_modifier_set_enabled", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     if (idx as usize) >= mesh.modifiers.entries.len() { return 0; }
     mesh.modifiers.set_enabled(idx as usize, enabled != 0);
     1
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_modifier_remove(scene: *mut DmScene, mesh_id: u64, idx: u32) -> i32 {
+    catch_ffi_panic("dm_modifier_remove", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     i32::from(mesh.modifiers.remove(idx as usize).is_some())
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_modifier_move(scene: *mut DmScene, mesh_id: u64, from_idx: u32, to_idx: u32) -> i32 {
+    catch_ffi_panic("dm_modifier_move", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     i32::from(mesh.modifiers.move_entry(from_idx as usize, to_idx as usize))
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_modifier_clear(scene: *mut DmScene, mesh_id: u64) -> i32 {
+    catch_ffi_panic("dm_modifier_clear", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.modifiers.clear();
     1
+})
 }
 
 fn build_modifier_from_params(
@@ -6982,6 +8187,7 @@ pub unsafe extern "C" fn dm_modifier_set_slot(
     p6: f32,
     p7: f32,
 ) -> i32 {
+    catch_ffi_panic("dm_modifier_set_slot", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return -1; }
     let (name, modifier) = if kind == 21 {
         let target_id = if p0.is_finite() && p0 > 0.0 { p0.round() as u64 } else { 0 };
@@ -7013,11 +8219,13 @@ pub unsafe extern "C" fn dm_modifier_set_slot(
     } else {
         -1
     }
+})
 }
 
 /// Applies the single modifier at `idx` onto `mesh_id`'s base geometry as 1 undo step and removes that slot.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_modifier_apply_at(scene: *mut DmScene, mesh_id: u64, idx: u32) -> EditResult {
+    catch_ffi_panic("dm_modifier_apply_at", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return EditResult::default(); }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return EditResult::default(); };
     if (idx as usize) >= mesh.modifiers.entries.len() {
@@ -7036,16 +8244,19 @@ pub unsafe extern "C" fn dm_modifier_apply_at(scene: *mut DmScene, mesh_id: u64,
         face_count: mesh.topo.as_ref().map_or(mesh.geom.tri_count() as u32, |t| t.live_face_count() as u32),
         tri_count: mesh.geom.tri_count() as u32,
     }
+})
 }
 
 /// Creates a clean empty mesh object in the scene (e.g. for starting a fresh retopology cage).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_scene_create_empty_mesh(scene: *mut DmScene) -> u64 {
+    catch_ffi_panic("dm_scene_create_empty_mesh", FfiFallback::ffi_fallback(), || {
     if scene.is_null() {
         return 0;
     }
     let mesh = dittomesh_core::Mesh::from_parts("Retopo", dittomesh_core::GeometryStore::default(), None);
     unsafe { (*scene).inner.add_mesh(mesh) }
+})
 }
 
 /// Snaps a 3D point onto the nearest point on `target_id` offset by `offset`, writing `[px, py, pz, nx, ny, nz]`.
@@ -7059,6 +8270,7 @@ pub unsafe extern "C" fn dm_retopo_snap_point(
     offset: f32,
     out_pos_nrm6: *mut f32,
 ) -> i32 {
+    catch_ffi_panic("dm_retopo_snap_point", FfiFallback::ffi_fallback(), || {
     if scene.is_null() || out_pos_nrm6.is_null() {
         return 0;
     }
@@ -7076,6 +8288,7 @@ pub unsafe extern "C" fn dm_retopo_snap_point(
     out[4] = nrm[1];
     out[5] = nrm[2];
     1
+})
 }
 
 /// Adds a surface-snapped, auto-welded quad to `mesh_id` from 4 corners (`corners12`), snapping to `target_id` if nonzero.
@@ -7088,6 +8301,7 @@ pub unsafe extern "C" fn dm_retopo_add_quad(
     weld_radius: f32,
     offset: f32,
 ) -> EditResult {
+    catch_ffi_panic("dm_retopo_add_quad", FfiFallback::ffi_fallback(), || {
     if scene.is_null() || corners12.is_null() {
         return EditResult::default();
     }
@@ -7109,6 +8323,7 @@ pub unsafe extern "C" fn dm_retopo_add_quad(
     };
     mesh.push_undo_snapshot("Retopo Add Quad");
     dittomesh_core::retopo_add_quad(mesh, target_geom.as_ref(), corners, weld_radius, offset)
+})
 }
 
 /// Extrudes a surface-snapped quad from the nearest open boundary edge of `mesh_id` toward `(x, y, z)`.
@@ -7124,6 +8339,7 @@ pub unsafe extern "C" fn dm_retopo_extrude_edge(
     weld_radius: f32,
     offset: f32,
 ) -> EditResult {
+    catch_ffi_panic("dm_retopo_extrude_edge", FfiFallback::ffi_fallback(), || {
     if scene.is_null() {
         return EditResult::default();
     }
@@ -7138,6 +8354,7 @@ pub unsafe extern "C" fn dm_retopo_extrude_edge(
     };
     mesh.push_undo_snapshot("Retopo Extrude Edge");
     dittomesh_core::retopo_extrude_boundary_edge(mesh, target_geom.as_ref(), [x, y, z], weld_radius, offset)
+})
 }
 
 /// Snaps vertices of `mesh_id` onto `target_id` with optional tangential Laplacian relaxation (`relax_strength > 0`).
@@ -7152,6 +8369,7 @@ pub unsafe extern "C" fn dm_retopo_snap_relax(
     iterations: u32,
     selected_only: u32,
 ) -> u32 {
+    catch_ffi_panic("dm_retopo_snap_relax", FfiFallback::ffi_fallback(), || {
     if scene.is_null() || target_id == 0 || target_id == mesh_id {
         return 0;
     }
@@ -7164,6 +8382,7 @@ pub unsafe extern "C" fn dm_retopo_snap_relax(
     };
     mesh.push_undo_snapshot(if relax_strength > 1e-4 { "Retopo Relax" } else { "Retopo Snap" });
     dittomesh_core::retopo_snap_and_relax(mesh, &target_geom, offset, relax_strength, iterations, selected_only != 0)
+})
 }
 
 /// Interactive Knife Polyline Cut (`D3D-35`): cuts active mesh along `point_count` 3D points with view direction `(vx, vy, vz)`.
@@ -7178,6 +8397,7 @@ pub unsafe extern "C" fn dm_edit_knife_cut_polyline(
     vy: f32,
     vz: f32,
 ) -> EditResult {
+    catch_ffi_panic("dm_edit_knife_cut_polyline", FfiFallback::ffi_fallback(), || {
     if scene.is_null() || points_xyz.is_null() || point_count < 2 {
         return EditResult::default();
     }
@@ -7187,6 +8407,7 @@ pub unsafe extern "C" fn dm_edit_knife_cut_polyline(
     let slice = unsafe { std::slice::from_raw_parts(points_xyz, (point_count as usize) * 3) };
     let pts: Vec<[f32; 3]> = slice.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect();
     mesh.knife_cut_polyline(&pts, [vx, vy, vz])
+})
 }
 
 /// Interactive Vertex Slide (`D3D-35`, `GG` in Vertex mode): slides selected vertices along connected edges.
@@ -7201,6 +8422,7 @@ pub unsafe extern "C" fn dm_edit_vertex_slide(
     gz: f32,
     clamp: u32,
 ) -> u32 {
+    catch_ffi_panic("dm_edit_vertex_slide", FfiFallback::ffi_fallback(), || {
     if scene.is_null() {
         return 0;
     }
@@ -7208,6 +8430,7 @@ pub unsafe extern "C" fn dm_edit_vertex_slide(
         return 0;
     };
     mesh.vertex_slide_ex(factor, [gx, gy, gz], clamp != 0)
+})
 }
 
 /// Interactive Bridge Edge Loops (`D3D-35`): automatically detects and bridges two selected or open boundary loops.
@@ -7217,6 +8440,7 @@ pub unsafe extern "C" fn dm_edit_bridge_selected_loops(
     mesh_id: u64,
     segments: u32,
 ) -> EditResult {
+    catch_ffi_panic("dm_edit_bridge_selected_loops", FfiFallback::ffi_fallback(), || {
     if scene.is_null() {
         return EditResult::default();
     }
@@ -7224,6 +8448,7 @@ pub unsafe extern "C" fn dm_edit_bridge_selected_loops(
         return EditResult::default();
     };
     mesh.bridge_selected_edge_loops(segments.clamp(1, 32))
+})
 }
 
 /// Exact Scene Snap Query (`D3D-35`): snaps `(px, py, pz)` to nearest Vertex (`1`), Edge (`2`), or Face (`4`)
@@ -7241,6 +8466,7 @@ pub unsafe extern "C" fn dm_snap_query(
     max_dist: f32,
     out_pos_nrm6: *mut f32,
 ) -> u32 {
+    catch_ffi_panic("dm_snap_query", FfiFallback::ffi_fallback(), || {
     if scene.is_null() || out_pos_nrm6.is_null() {
         return 0;
     }
@@ -7256,6 +8482,7 @@ pub unsafe extern "C" fn dm_snap_query(
     out[4] = hit.normal[1];
     out[5] = hit.normal[2];
     hit.kind
+})
 }
 
 /// Lasso Trim (`D3D-37`): removes geometry projecting inside `poly_uv` (2 floats per point) onto `(axis_u, axis_v)`.
@@ -7270,6 +8497,7 @@ pub unsafe extern "C" fn dm_sculpt_lasso_trim(
     vx: f32, vy: f32, vz: f32,
     invert: u32,
 ) -> EditResult {
+    catch_ffi_panic("dm_sculpt_lasso_trim", FfiFallback::ffi_fallback(), || {
     if scene.is_null() || poly_uv.is_null() || point_count < 3 {
         return EditResult::default();
     }
@@ -7279,6 +8507,7 @@ pub unsafe extern "C" fn dm_sculpt_lasso_trim(
     let slice = unsafe { std::slice::from_raw_parts(poly_uv, (point_count as usize) * 2) };
     let pts: Vec<[f32; 2]> = slice.chunks_exact(2).map(|c| [c[0], c[1]]).collect();
     mesh.lasso_trim(&pts, [ux, uy, uz], [vx, vy, vz], invert != 0)
+})
 }
 
 /// Computes Sculpt Mode pivot (`0=Origin, 1=UnmaskedCenter, 2=MaskBorder, 3=ActiveVertex, 4=SurfacePoint`).
@@ -7292,6 +8521,7 @@ pub unsafe extern "C" fn dm_sculpt_compute_pivot(
     sx: f32, sy: f32, sz: f32,
     out_xyz3: *mut f32,
 ) -> i32 {
+    catch_ffi_panic("dm_sculpt_compute_pivot", FfiFallback::ffi_fallback(), || {
     if scene.is_null() || out_xyz3.is_null() {
         return 0;
     }
@@ -7310,6 +8540,7 @@ pub unsafe extern "C" fn dm_sculpt_compute_pivot(
     let out = unsafe { std::slice::from_raw_parts_mut(out_xyz3, 3) };
     out.copy_from_slice(&p);
     1
+})
 }
 
 /// Applies a procedural 3D tangent-space VDM stamp preset (`0=Horn, 1=Ear, 2=Scale, 3=Rivet`).
@@ -7327,6 +8558,7 @@ pub unsafe extern "C" fn dm_sculpt_dab_vdm_preset(
     angle: f32,
     invert: u32,
 ) -> u32 {
+    catch_ffi_panic("dm_sculpt_dab_vdm_preset", FfiFallback::ffi_fallback(), || {
     if scene.is_null() {
         return 0;
     }
@@ -7342,6 +8574,7 @@ pub unsafe extern "C" fn dm_sculpt_dab_vdm_preset(
         ..dittomesh_core::BrushParams::default()
     };
     mesh.sculpt_dab_vdm([cx, cy, cz], [nx, ny, nz], [dx, dy, dz], params, &stamp).modified_vertices
+})
 }
 
 /// Applies a 2D Stencil / Rake / Tiled textured sculpt dab (`preset_id: 0..3`, `mapping: 0..4`).
@@ -7361,6 +8594,7 @@ pub unsafe extern "C" fn dm_sculpt_dab_textured_preset(
     scale: f32,
     invert: u32,
 ) -> u32 {
+    catch_ffi_panic("dm_sculpt_dab_textured_preset", FfiFallback::ffi_fallback(), || {
     if scene.is_null() {
         return 0;
     }
@@ -7382,6 +8616,7 @@ pub unsafe extern "C" fn dm_sculpt_dab_textured_preset(
         ..dittomesh_core::BrushParams::default()
     };
     mesh.sculpt_dab_textured([cx, cy, cz], [nx, ny, nz], [dx, dy, dz], params, &stamp).modified_vertices
+})
 }
 
 /// Multi-Plane Scrape hard-surface bevel ridge dab (`plane_angle_rad` in `(0.1..2.9)`).
@@ -7398,6 +8633,7 @@ pub unsafe extern "C" fn dm_sculpt_multi_plane_scrape(
     plane_angle_rad: f32,
     invert: u32,
 ) -> u32 {
+    catch_ffi_panic("dm_sculpt_multi_plane_scrape", FfiFallback::ffi_fallback(), || {
     if scene.is_null() {
         return 0;
     }
@@ -7411,6 +8647,7 @@ pub unsafe extern "C" fn dm_sculpt_multi_plane_scrape(
         ..dittomesh_core::BrushParams::default()
     };
     mesh.sculpt_multi_plane_scrape_dab([cx, cy, cz], [nx, ny, nz], [dx, dy, dz], plane_angle_rad, params).modified_vertices
+})
 }
 
 /// Boundary Deform brush (`0=Bend, 1=Twist, 2=Expand, 3=Inflate, 4=Smooth`).
@@ -7426,6 +8663,7 @@ pub unsafe extern "C" fn dm_sculpt_boundary_deform(
     strength: f32,
     mode: u32,
 ) -> u32 {
+    catch_ffi_panic("dm_sculpt_boundary_deform", FfiFallback::ffi_fallback(), || {
     if scene.is_null() {
         return 0;
     }
@@ -7440,6 +8678,7 @@ pub unsafe extern "C" fn dm_sculpt_boundary_deform(
         _ => dittomesh_core::BoundaryDeformMode::Bend,
     };
     mesh.sculpt_boundary_deform([cx, cy, cz], [nx, ny, nz], [dx, dy, dz], radius.max(1e-4), strength.clamp(0.0, 2.0), bmode)
+})
 }
 
 /// Scene Project brush: projects sculpted vertices onto `target_id` along `(dx, dy, dz)` (or vertex normals if zero).
@@ -7455,6 +8694,7 @@ pub unsafe extern "C" fn dm_sculpt_scene_project(
     strength: f32,
     max_dist: f32,
 ) -> u32 {
+    catch_ffi_panic("dm_sculpt_scene_project", FfiFallback::ffi_fallback(), || {
     if scene.is_null() || target_id == 0 || target_id == mesh_id {
         return 0;
     }
@@ -7471,6 +8711,7 @@ pub unsafe extern "C" fn dm_sculpt_scene_project(
         ..dittomesh_core::BrushParams::default()
     };
     mesh.sculpt_scene_project_dab(&target_clone, [cx, cy, cz], [dx, dy, dz], params, max_dist.max(0.05)).modified_vertices
+})
 }
 
 fn upsert_generated_mesh(scene: &mut dittomesh_core::Scene, target_mesh_id: u64, generated: dittomesh_core::Mesh) -> u64 {
@@ -7504,6 +8745,7 @@ pub unsafe extern "C" fn dm_curve_bezier_mesh(
     profile_kind: u32,
     fill_caps: u32,
 ) -> u64 {
+    catch_ffi_panic("dm_curve_bezier_mesh", FfiFallback::ffi_fallback(), || {
     if scene.is_null() || points_xyzrt.is_null() || point_count < 2 {
         return DM_INVALID_MESH_ID;
     }
@@ -7533,6 +8775,7 @@ pub unsafe extern "C" fn dm_curve_bezier_mesh(
         _ => spline.to_tube_mesh(sps, r, sides.clamp(3, 64), fill_caps != 0),
     };
     upsert_generated_mesh(unsafe { &mut (*scene).inner }, target_mesh_id, mesh)
+})
 }
 
 /// Evaluates a rational tensor-product NURBS surface (`nu * nv` control points `[x, y, z, w]`)
@@ -7550,6 +8793,7 @@ pub unsafe extern "C" fn dm_nurbs_surface_mesh(
     res_u: u32,
     res_v: u32,
 ) -> u64 {
+    catch_ffi_panic("dm_nurbs_surface_mesh", FfiFallback::ffi_fallback(), || {
     if scene.is_null() || grid_xyzw.is_null() || nu < 2 || nv < 2 {
         return DM_INVALID_MESH_ID;
     }
@@ -7561,6 +8805,7 @@ pub unsafe extern "C" fn dm_nurbs_surface_mesh(
     let surf = dittomesh_core::NurbsSurface3D::clamped_uniform(nu as usize, nv as usize, du, dv, grid);
     let mesh = surf.to_mesh(res_u.clamp(2, 64), res_v.clamp(2, 64));
     upsert_generated_mesh(unsafe { &mut (*scene).inner }, target_mesh_id, mesh)
+})
 }
 
 /// Evaluates an additive/subtractive Metaball implicit field (`prims_f32_10`: 10 floats per primitive:
@@ -7575,6 +8820,7 @@ pub unsafe extern "C" fn dm_metaball_field_mesh(
     threshold: f32,
     voxel_size: f32,
 ) -> u64 {
+    catch_ffi_panic("dm_metaball_field_mesh", FfiFallback::ffi_fallback(), || {
     if scene.is_null() || prims_f32_10.is_null() || prim_count == 0 {
         return DM_INVALID_MESH_ID;
     }
@@ -7594,31 +8840,39 @@ pub unsafe extern "C" fn dm_metaball_field_mesh(
     }
     let mesh = field.to_mesh(voxel_size.clamp(0.02, 1.0));
     upsert_generated_mesh(unsafe { &mut (*scene).inner }, target_mesh_id, mesh)
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_modifier_add_subsurf(scene: *mut DmScene, mesh_id: u64, levels: u32) -> u32 {
+    catch_ffi_panic("dm_modifier_add_subsurf", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return u32::MAX; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return u32::MAX; };
     mesh.modifiers.push("Subdivision", dittomesh_core::Modifier::Subsurf { levels: levels.clamp(1, 5) }) as u32
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_modifier_add_mirror(scene: *mut DmScene, mesh_id: u64, axis: u32, bisect: u32, weld_threshold: f32) -> u32 {
+    catch_ffi_panic("dm_modifier_add_mirror", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return u32::MAX; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return u32::MAX; };
     mesh.modifiers.push("Mirror", dittomesh_core::Modifier::Mirror { axis: axis.min(2), bisect: bisect != 0, weld_threshold }) as u32
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_modifier_add_solidify(scene: *mut DmScene, mesh_id: u64, thickness: f32, offset: f32) -> u32 {
+    catch_ffi_panic("dm_modifier_add_solidify", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return u32::MAX; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return u32::MAX; };
     mesh.modifiers.push("Solidify", dittomesh_core::Modifier::Solidify { thickness, offset }) as u32
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_modifier_add_bevel(scene: *mut DmScene, mesh_id: u64, width: f32, segments: u32, profile: f32) -> u32 {
+    catch_ffi_panic("dm_modifier_add_bevel", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return u32::MAX; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return u32::MAX; };
     mesh.modifiers.push("Bevel", dittomesh_core::Modifier::Bevel {
@@ -7630,31 +8884,39 @@ pub unsafe extern "C" fn dm_modifier_add_bevel(scene: *mut DmScene, mesh_id: u64
         use_weights: false,
         miter: dittomesh_core::MiterMode::Sharp,
     }) as u32
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_modifier_add_decimate(scene: *mut DmScene, mesh_id: u64, ratio: f32, preserve_boundaries: u32) -> u32 {
+    catch_ffi_panic("dm_modifier_add_decimate", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return u32::MAX; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return u32::MAX; };
     mesh.modifiers.push("Decimate", dittomesh_core::Modifier::Decimate { ratio, preserve_boundaries: preserve_boundaries != 0 }) as u32
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_modifier_add_voxel_remesh(scene: *mut DmScene, mesh_id: u64, voxel_size: f32, smooth_iters: u32) -> u32 {
+    catch_ffi_panic("dm_modifier_add_voxel_remesh", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return u32::MAX; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return u32::MAX; };
     mesh.modifiers.push("Voxel Remesh", dittomesh_core::Modifier::VoxelRemesh { voxel_size, smooth_iterations: smooth_iters }) as u32
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_modifier_add_smooth(scene: *mut DmScene, mesh_id: u64, strength: f32, iterations: u32) -> u32 {
+    catch_ffi_panic("dm_modifier_add_smooth", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return u32::MAX; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return u32::MAX; };
     mesh.modifiers.push("Smooth", dittomesh_core::Modifier::Smooth { strength, iterations }) as u32
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_modifier_add_array(scene: *mut DmScene, mesh_id: u64, count: u32, ox: f32, oy: f32, oz: f32) -> u32 {
+    catch_ffi_panic("dm_modifier_add_array", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return u32::MAX; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return u32::MAX; };
     mesh.modifiers.push("Array", dittomesh_core::Modifier::Array {
@@ -7666,12 +8928,14 @@ pub unsafe extern "C" fn dm_modifier_add_array(scene: *mut DmScene, mesh_id: u64
         randomize_pos: 0.0,
         seed: 0,
     }) as u32
+})
 }
 
 /// Evaluates all enabled modifiers on `mesh_id`, commits the result onto `mesh_id` as 1 undo step,
 /// and clears the modifier stack.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_modifier_apply_all(scene: *mut DmScene, mesh_id: u64) -> EditResult {
+    catch_ffi_panic("dm_modifier_apply_all", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return EditResult::default(); }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return EditResult::default(); };
     if mesh.modifiers.entries.is_empty() {
@@ -7697,14 +8961,17 @@ pub unsafe extern "C" fn dm_modifier_apply_all(scene: *mut DmScene, mesh_id: u64
         face_count: mesh.topo.as_ref().map_or(mesh.geom.tri_count() as u32, |t| t.live_face_count() as u32),
         tri_count: mesh.geom.tri_count() as u32,
     }
+})
 }
 
 // --- MaterialLayerStack Frontend Bridge ---
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mat_stack_layer_count(stack: *const DmMaterialStack) -> u32 {
+    catch_ffi_panic("dm_mat_stack_layer_count", FfiFallback::ffi_fallback(), || {
     if stack.is_null() { return 0; }
     unsafe { (*stack).inner.flat_layer_count() as u32 }
+})
 }
 
 #[unsafe(no_mangle)]
@@ -7721,6 +8988,7 @@ pub unsafe extern "C" fn dm_mat_stack_layer_info(
     out_name_utf8: *mut u8,
     name_cap: u32,
 ) -> u32 {
+    catch_ffi_panic("dm_mat_stack_layer_info", FfiFallback::ffi_fallback(), || {
     if stack.is_null() { return 0; }
     let Some((layer, _, _)) = unsafe { &(*stack).inner }.flat_layer_at(idx as usize) else { return 0; };
     let kind_code = match layer.kind {
@@ -7737,22 +9005,28 @@ pub unsafe extern "C" fn dm_mat_stack_layer_info(
     if !out_blend.is_null() { unsafe { *out_blend = layer.blend_mode as u32; } }
     if !out_channels.is_null() { unsafe { *out_channels = layer.channels.0; } }
     unsafe { copy_utf8_to_c(&layer.name, out_name_utf8, name_cap) }
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mat_stack_remove_layer(stack: *mut DmMaterialStack, layer_id: u32) -> i32 {
+    catch_ffi_panic("dm_mat_stack_remove_layer", FfiFallback::ffi_fallback(), || {
     if stack.is_null() { return 0; }
     i32::from(unsafe { (*stack).inner.remove_layer(layer_id) })
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mat_stack_duplicate_layer(stack: *mut DmMaterialStack, layer_id: u32) -> u32 {
+    catch_ffi_panic("dm_mat_stack_duplicate_layer", FfiFallback::ffi_fallback(), || {
     if stack.is_null() { return 0; }
     unsafe { (*stack).inner.duplicate_layer(layer_id).unwrap_or(0) }
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mat_stack_add_mask_fill(stack: *mut DmMaterialStack, layer_id: u32, white: i32) -> i32 {
+    catch_ffi_panic("dm_mat_stack_add_mask_fill", FfiFallback::ffi_fallback(), || {
     if stack.is_null() { return 0; }
     let st = unsafe { &mut (*stack).inner };
     let (w, h) = (st.width, st.height);
@@ -7765,10 +9039,12 @@ pub unsafe extern "C" fn dm_mat_stack_add_mask_fill(stack: *mut DmMaterialStack,
     st.invalidate_layer_caches();
     st.mark_full_dirty();
     1
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mat_stack_invert_mask(stack: *mut DmMaterialStack, layer_id: u32) -> i32 {
+    catch_ffi_panic("dm_mat_stack_invert_mask", FfiFallback::ffi_fallback(), || {
     if stack.is_null() { return 0; }
     let st = unsafe { &mut (*stack).inner };
     let Some(layer) = st.get_layer_mut(layer_id) else { return 0; };
@@ -7779,10 +9055,12 @@ pub unsafe extern "C" fn dm_mat_stack_invert_mask(stack: *mut DmMaterialStack, l
     st.invalidate_layer_caches();
     st.mark_full_dirty();
     1
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mat_stack_clear_mask(stack: *mut DmMaterialStack, layer_id: u32) -> i32 {
+    catch_ffi_panic("dm_mat_stack_clear_mask", FfiFallback::ffi_fallback(), || {
     if stack.is_null() { return 0; }
     let st = unsafe { &mut (*stack).inner };
     let Some(layer) = st.get_layer_mut(layer_id) else { return 0; };
@@ -7790,6 +9068,7 @@ pub unsafe extern "C" fn dm_mat_stack_clear_mask(stack: *mut DmMaterialStack, la
     st.invalidate_layer_caches();
     st.mark_full_dirty();
     1
+})
 }
 
 #[unsafe(no_mangle)]
@@ -7801,6 +9080,7 @@ pub unsafe extern "C" fn dm_mat_stack_add_mask_noise(
     contrast: f32,
     seed: u32,
 ) -> i32 {
+    catch_ffi_panic("dm_mat_stack_add_mask_noise", FfiFallback::ffi_fallback(), || {
     if stack.is_null() { return 0; }
     let st = unsafe { &mut (*stack).inner };
     let Some(layer) = st.get_layer_mut(layer_id) else { return 0; };
@@ -7818,6 +9098,7 @@ pub unsafe extern "C" fn dm_mat_stack_add_mask_noise(
     st.invalidate_layer_caches();
     st.mark_full_dirty();
     1
+})
 }
 
 #[unsafe(no_mangle)]
@@ -7829,6 +9110,7 @@ pub unsafe extern "C" fn dm_mat_stack_add_layer_filter(
     p1: f32,
     p2: f32,
 ) -> i32 {
+    catch_ffi_panic("dm_mat_stack_add_layer_filter", FfiFallback::ffi_fallback(), || {
     if stack.is_null() { return 0; }
     let st = unsafe { &mut (*stack).inner };
     let Some(layer) = st.get_layer_mut(layer_id) else { return 0; };
@@ -7853,6 +9135,7 @@ pub unsafe extern "C" fn dm_mat_stack_add_layer_filter(
     st.invalidate_layer_caches();
     st.mark_full_dirty();
     1
+})
 }
 
 #[unsafe(no_mangle)]
@@ -7860,11 +9143,13 @@ pub unsafe extern "C" fn dm_mat_stack_set_brush_alignment(
     stack: *mut DmMaterialStack,
     alignment_mode: u32,
 ) -> i32 {
+    catch_ffi_panic("dm_mat_stack_set_brush_alignment", FfiFallback::ffi_fallback(), || {
     if stack.is_null() { return 0; }
     unsafe {
         (*stack).inner.brush_alignment = dittomesh_core::material_layers::BrushAlignment::from_u32(alignment_mode);
     }
     1
+})
 }
 
 #[unsafe(no_mangle)]
@@ -7872,6 +9157,7 @@ pub unsafe extern "C" fn dm_mat_stack_clear_layer_filters(
     stack: *mut DmMaterialStack,
     layer_id: u32,
 ) -> i32 {
+    catch_ffi_panic("dm_mat_stack_clear_layer_filters", FfiFallback::ffi_fallback(), || {
     if stack.is_null() { return 0; }
     let st = unsafe { &mut (*stack).inner };
     let Some(layer) = st.get_layer_mut(layer_id) else { return 0; };
@@ -7879,6 +9165,7 @@ pub unsafe extern "C" fn dm_mat_stack_clear_layer_filters(
     st.invalidate_layer_caches();
     st.mark_full_dirty();
     1
+})
 }
 
 #[unsafe(no_mangle)]
@@ -7888,6 +9175,7 @@ pub unsafe extern "C" fn dm_mat_stack_rename_layer(
     name_utf8: *const u8,
     name_len: usize,
 ) -> i32 {
+    catch_ffi_panic("dm_mat_stack_rename_layer", FfiFallback::ffi_fallback(), || {
     if stack.is_null() || name_utf8.is_null() || name_len == 0 { return 0; }
     let st = unsafe { &mut (*stack).inner };
     let Some(layer) = st.get_layer_mut(layer_id) else { return 0; };
@@ -7900,13 +9188,16 @@ pub unsafe extern "C" fn dm_mat_stack_rename_layer(
         }
     }
     0
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mat_stack_has_mask(stack: *const DmMaterialStack, layer_id: u32) -> i32 {
+    catch_ffi_panic("dm_mat_stack_has_mask", FfiFallback::ffi_fallback(), || {
     if stack.is_null() { return 0; }
     let st = unsafe { &(*stack).inner };
     st.layers.iter().find(|l| l.id == layer_id).map_or(0, |l| i32::from(l.mask.enabled))
+})
 }
 
 #[unsafe(no_mangle)]
@@ -7920,6 +9211,7 @@ pub unsafe extern "C" fn dm_mat_stack_add_mask_world_normal(
     balance: f32,
     contrast: f32,
 ) -> i32 {
+    catch_ffi_panic("dm_mat_stack_add_mask_world_normal", FfiFallback::ffi_fallback(), || {
     if stack.is_null() { return 0; }
     let st = unsafe { &mut (*stack).inner };
     let Some(layer) = st.get_layer_mut(layer_id) else { return 0; };
@@ -7935,6 +9227,7 @@ pub unsafe extern "C" fn dm_mat_stack_add_mask_world_normal(
     st.invalidate_layer_caches();
     st.mark_full_dirty();
     1
+})
 }
 
 #[unsafe(no_mangle)]
@@ -7947,6 +9240,7 @@ pub unsafe extern "C" fn dm_mat_stack_add_mask_position(
     max_val: f32,
     invert: u32,
 ) -> i32 {
+    catch_ffi_panic("dm_mat_stack_add_mask_position", FfiFallback::ffi_fallback(), || {
     if stack.is_null() { return 0; }
     let st = unsafe { &mut (*stack).inner };
     let Some(layer) = st.get_layer_mut(layer_id) else { return 0; };
@@ -7963,6 +9257,7 @@ pub unsafe extern "C" fn dm_mat_stack_add_mask_position(
     st.invalidate_layer_caches();
     st.mark_full_dirty();
     1
+})
 }
 
 #[unsafe(no_mangle)]
@@ -7972,6 +9267,7 @@ pub unsafe extern "C" fn dm_mat_stack_set_anchor(
     name_utf8: *const u8,
     name_len: usize,
 ) -> i32 {
+    catch_ffi_panic("dm_mat_stack_set_anchor", FfiFallback::ffi_fallback(), || {
     if stack.is_null() { return 0; }
     let st = unsafe { &mut (*stack).inner };
     let Some(layer) = st.get_layer_mut(layer_id) else { return 0; };
@@ -7984,6 +9280,7 @@ pub unsafe extern "C" fn dm_mat_stack_set_anchor(
     st.invalidate_layer_caches();
     st.mark_full_dirty();
     1
+})
 }
 
 #[unsafe(no_mangle)]
@@ -7994,6 +9291,7 @@ pub unsafe extern "C" fn dm_mat_stack_set_brush_alpha(
     data_ptr: *const f32,
     angle_rad: f32,
 ) -> i32 {
+    catch_ffi_panic("dm_mat_stack_set_brush_alpha", FfiFallback::ffi_fallback(), || {
     if stack.is_null() { return 0; }
     let st = unsafe { &mut (*stack).inner };
     st.brush_angle_rad = angle_rad;
@@ -8005,6 +9303,7 @@ pub unsafe extern "C" fn dm_mat_stack_set_brush_alpha(
         st.brush_alpha = Some(dittomesh_core::sculpt_b5_ext::BrushTextureStamp::new(width, height, data));
     }
     1
+})
 }
 
 #[unsafe(no_mangle)]
@@ -8024,10 +9323,12 @@ pub unsafe extern "C" fn dm_mat_stack_paint_3d_smudge(
     strength: f32,
     falloff: u32,
 ) -> u32 {
+    catch_ffi_panic("dm_mat_stack_paint_3d_smudge", FfiFallback::ffi_fallback(), || {
     if stack.is_null() || scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return 0; };
     let f = falloff_from_u32(falloff);
     unsafe { (*stack).inner.paint_3d_smudge_dab(mesh, layer_id, [px, py, pz], [cx, cy, cz], radius, strength, f) }
+})
 }
 
 #[unsafe(no_mangle)]
@@ -8036,10 +9337,12 @@ pub unsafe extern "C" fn dm_mat_stack_export_packed_png(
     preset_code: u32,
     out_len: *mut usize,
 ) -> *mut u8 {
+    catch_ffi_panic("dm_mat_stack_export_packed_png", FfiFallback::ffi_fallback(), || {
     if stack.is_null() { return std::ptr::null_mut(); }
     let tex = unsafe { (*stack).inner.build_packed_export_tex(preset_code) };
     let bytes = dittomesh_core::image_io::encode_png(&tex, false, false);
     into_boxed_c_bytes(bytes, out_len)
+})
 }
 
 #[unsafe(no_mangle)]
@@ -8047,9 +9350,11 @@ pub unsafe extern "C" fn dm_mesh_connect_vertex_pairs(
     scene: *mut DmScene,
     mesh_id: u64,
 ) -> EditResult {
+    catch_ffi_panic("dm_mesh_connect_vertex_pairs", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return EditResult::default(); }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return EditResult::default(); };
     mesh.connect_vertex_pairs()
+})
 }
 
 #[unsafe(no_mangle)]
@@ -8058,9 +9363,11 @@ pub unsafe extern "C" fn dm_mesh_mask_sharpen(
     mesh_id: u64,
     contrast: f32,
 ) -> u32 {
+    catch_ffi_panic("dm_mesh_mask_sharpen", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.mask_sharpen(contrast)
+})
 }
 
 #[unsafe(no_mangle)]
@@ -8071,6 +9378,7 @@ pub unsafe extern "C" fn dm_mesh_cloth_filter(
     strength: f32,
     substeps: u32,
 ) -> u32 {
+    catch_ffi_panic("dm_mesh_cloth_filter", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     let kind = match force_kind {
@@ -8082,6 +9390,7 @@ pub unsafe extern "C" fn dm_mesh_cloth_filter(
     let c = mesh.geom.aabb.center();
     let r = mesh.geom.aabb.extent().into_iter().fold(1.0f32, f32::max) * 2.0;
     mesh.cloth_sim_step(kind, c, [0.0, -1.0, 0.0], r, strength, substeps.clamp(1, 12))
+})
 }
 
 #[unsafe(no_mangle)]
@@ -8090,6 +9399,7 @@ pub unsafe extern "C" fn dm_uv_mirror_selected(
     mesh_id: u64,
     axis: u32,
 ) -> u32 {
+    catch_ffi_panic("dm_uv_mirror_selected", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     let (su, sv) = if axis == 1 { (1.0f32, -1.0f32) } else { (-1.0f32, 1.0f32) };
@@ -8102,6 +9412,7 @@ pub unsafe extern "C" fn dm_uv_mirror_selected(
     if tc == 0 { return 0; }
     let _ = mesh.uv_select_box(-1e6, -1e6, 1e6, 1e6, 0);
     mesh.uv_transform_selected(0.0, 0.0, 0.0, su, sv, true)
+})
 }
 
 #[unsafe(no_mangle)]
@@ -8114,17 +9425,21 @@ pub unsafe extern "C" fn dm_mat_stack_sample_pbr_at_world(
     pz: f32,
     out_pbr6: *mut f32,
 ) -> i32 {
+    catch_ffi_panic("dm_mat_stack_sample_pbr_at_world", FfiFallback::ffi_fallback(), || {
     if stack.is_null() || scene.is_null() || out_pbr6.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return 0; };
     let Some(vals) = (unsafe { (*stack).inner.sample_pbr_at_world(mesh, [px, py, pz]) }) else { return 0; };
     unsafe { std::ptr::copy_nonoverlapping(vals.as_ptr(), out_pbr6, 6); }
     1
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mat_stack_move_layer(stack: *mut DmMaterialStack, from_idx: u32, to_idx: u32) -> i32 {
+    catch_ffi_panic("dm_mat_stack_move_layer", FfiFallback::ffi_fallback(), || {
     if stack.is_null() { return 0; }
     i32::from(unsafe { (*stack).inner.move_layer(from_idx as usize, to_idx as usize) })
+})
 }
 
 #[unsafe(no_mangle)]
@@ -8136,6 +9451,7 @@ pub unsafe extern "C" fn dm_mat_stack_load_png_into_paint_layer(
     png_len: usize,
     srgb_to_linear: u32,
 ) -> i32 {
+    catch_ffi_panic("dm_mat_stack_load_png_into_paint_layer", FfiFallback::ffi_fallback(), || {
     if stack.is_null() || png_bytes.is_null() || png_len == 0 { return 0; }
     let sl = unsafe { slice::from_raw_parts(png_bytes, png_len) };
     let tex = match dittomesh_core::image_io::decode_png(sl, srgb_to_linear != 0) {
@@ -8143,6 +9459,7 @@ pub unsafe extern "C" fn dm_mat_stack_load_png_into_paint_layer(
         Err(e) => { set_last_error(format!("PNG decode failed: {e}")); return 0; }
     };
     i32::from(unsafe { (*stack).inner.load_tex_into_paint_layer(layer_id, channel_id, &tex) })
+})
 }
 
 #[unsafe(no_mangle)]
@@ -8160,6 +9477,7 @@ pub unsafe extern "C" fn dm_mat_stack_paint_2d_dab(
     falloff: u32,
     record_undo: u32,
 ) -> u32 {
+    catch_ffi_panic("dm_mat_stack_paint_2d_dab", FfiFallback::ffi_fallback(), || {
     if stack.is_null() { return 0; }
     let st = unsafe { &mut (*stack).inner };
     let brush = dittomesh_core::MultiChannelBrush {
@@ -8177,6 +9495,7 @@ pub unsafe extern "C" fn dm_mat_stack_paint_2d_dab(
         front_face_min_dot: 0.05,
     };
     st.paint_2d_dab(layer_id, u, v, brush, radius_uv, record_undo != 0)
+})
 }
 
 #[unsafe(no_mangle)]
@@ -8187,6 +9506,7 @@ pub unsafe extern "C" fn dm_mat_stack_pack_channel_rgba8(
     out_rgba8: *mut u8,
     out_cap: u32,
 ) -> u32 {
+    catch_ffi_panic("dm_mat_stack_pack_channel_rgba8", FfiFallback::ffi_fallback(), || {
     if stack.is_null() || out_rgba8.is_null() { return 0; }
     let st = unsafe { &(*stack).inner };
     let tex = match channel_id {
@@ -8203,6 +9523,7 @@ pub unsafe extern "C" fn dm_mat_stack_pack_channel_rgba8(
     let n = packed.len().min(out_cap as usize);
     unsafe { std::ptr::copy_nonoverlapping(packed.as_ptr(), out_rgba8, n); }
     n as u32
+})
 }
 
 #[unsafe(no_mangle)]
@@ -8210,10 +9531,12 @@ pub unsafe extern "C" fn dm_mat_stack_dirty_rect(
     stack: *const DmMaterialStack,
     out_rect4: *mut u32,
 ) -> i32 {
+    catch_ffi_panic("dm_mat_stack_dirty_rect", FfiFallback::ffi_fallback(), || {
     if stack.is_null() || out_rect4.is_null() { return 0; }
     let Some(r) = (unsafe { (*stack).inner.dirty_rect }) else { return 0; };
     unsafe { std::ptr::copy_nonoverlapping(r.as_ptr(), out_rect4, 4); }
     1
+})
 }
 
 // --- Multi-Object Native `.d3d` Binary Scene Archive ---
@@ -8224,10 +9547,12 @@ pub unsafe extern "C" fn dm_scene_export_d3d(
     skel: *const DmSkeleton,
     out_len: *mut usize,
 ) -> *mut u8 {
+    catch_ffi_panic("dm_scene_export_d3d", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return std::ptr::null_mut(); }
     let skel_ref = if skel.is_null() { None } else { Some(unsafe { &(*skel).inner }) };
     let bytes = dittomesh_core::io_d3d::export_d3d_scene(unsafe { &(*scene).inner }, skel_ref);
     into_boxed_c_bytes(bytes, out_len)
+})
 }
 
 /// Imports a multi-object `.d3d` archive into `scene`. Writes loaded mesh IDs into `out_mesh_ids`
@@ -8241,6 +9566,7 @@ pub unsafe extern "C" fn dm_scene_import_d3d(
     max_ids: u32,
     out_skel: *mut *mut DmSkeleton,
 ) -> u32 {
+    catch_ffi_panic("dm_scene_import_d3d", FfiFallback::ffi_fallback(), || {
     if scene.is_null() || bytes.is_null() || len == 0 {
         set_last_error("dm_scene_import_d3d: null scene or empty input");
         return 0;
@@ -8259,6 +9585,7 @@ pub unsafe extern "C" fn dm_scene_import_d3d(
         unsafe { std::ptr::copy_nonoverlapping(ids.as_ptr(), out_mesh_ids, n); }
     }
     ids.len() as u32
+})
 }
 
 // ============================================================================
@@ -8272,9 +9599,11 @@ pub unsafe extern "C" fn dm_mat_stack_create_udim(
     udim_cols: u32,
     udim_rows: u32,
 ) -> *mut DmMaterialStack {
+    catch_ffi_panic("dm_mat_stack_create_udim", FfiFallback::ffi_fallback(), || {
     Box::into_raw(Box::new(DmMaterialStack {
         inner: dittomesh_core::MaterialLayerStack::new_udim(tile_w, tile_h, udim_cols, udim_rows),
     }))
+})
 }
 
 #[unsafe(no_mangle)]
@@ -8290,6 +9619,7 @@ pub unsafe extern "C" fn dm_mat_stack_set_layer_uv_transform(
     triplanar_hardness: f32,
     tile_edge_blend: f32,
 ) -> i32 {
+    catch_ffi_panic("dm_mat_stack_set_layer_uv_transform", FfiFallback::ffi_fallback(), || {
     if stack.is_null() { return 0; }
     let st = unsafe { &mut (*stack).inner };
     let mode = match proj_mode {
@@ -8309,6 +9639,7 @@ pub unsafe extern "C" fn dm_mat_stack_set_layer_uv_transform(
         triplanar_hardness,
         tile_edge_blend,
     ))
+})
 }
 
 #[unsafe(no_mangle)]
@@ -8317,10 +9648,12 @@ pub unsafe extern "C" fn dm_mat_stack_set_active_face_group(
     enabled: u32,
     group_id: i32,
 ) -> i32 {
+    catch_ffi_panic("dm_mat_stack_set_active_face_group", FfiFallback::ffi_fallback(), || {
     if stack.is_null() { return 0; }
     let st = unsafe { &mut (*stack).inner };
     st.active_face_group = if enabled != 0 { Some(group_id) } else { None };
     1
+})
 }
 
 #[unsafe(no_mangle)]
@@ -8328,11 +9661,13 @@ pub unsafe extern "C" fn dm_mat_stack_set_seam_blend(
     stack: *mut DmMaterialStack,
     seam_blend_px: u32,
 ) -> i32 {
+    catch_ffi_panic("dm_mat_stack_set_seam_blend", FfiFallback::ffi_fallback(), || {
     if stack.is_null() { return 0; }
     let st = unsafe { &mut (*stack).inner };
     st.seam_blend_px = seam_blend_px.min(8);
     st.mark_full_dirty();
     1
+})
 }
 
 #[unsafe(no_mangle)]
@@ -8342,6 +9677,7 @@ pub unsafe extern "C" fn dm_mat_stack_add_mask_face_group(
     group_id: i32,
     feather_px: f32,
 ) -> i32 {
+    catch_ffi_panic("dm_mat_stack_add_mask_face_group", FfiFallback::ffi_fallback(), || {
     if stack.is_null() { return 0; }
     let st = unsafe { &mut (*stack).inner };
     let Some(layer) = st.get_layer_mut(layer_id) else { return 0; };
@@ -8353,6 +9689,7 @@ pub unsafe extern "C" fn dm_mat_stack_add_mask_face_group(
     st.invalidate_layer_caches();
     st.mark_full_dirty();
     1
+})
 }
 
 #[unsafe(no_mangle)]
@@ -8363,6 +9700,7 @@ pub unsafe extern "C" fn dm_mat_stack_displace_mesh(
     strength: f32,
     midlevel: f32,
 ) -> u32 {
+    catch_ffi_panic("dm_mat_stack_displace_mesh", FfiFallback::ffi_fallback(), || {
     if stack.is_null() || scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     let st = unsafe { &mut (*stack).inner };
@@ -8371,6 +9709,7 @@ pub unsafe extern "C" fn dm_mat_stack_displace_mesh(
         st.evaluate_dirty();
     }
     st.displace_mesh_from_height(mesh, strength, midlevel)
+})
 }
 
 #[unsafe(no_mangle)]
@@ -8382,6 +9721,7 @@ pub unsafe extern "C" fn dm_mat_stack_export_udim_tile_png(
     out_ptr: *mut u8,
     out_cap: usize,
 ) -> usize {
+    catch_ffi_panic("dm_mat_stack_export_udim_tile_png", FfiFallback::ffi_fallback(), || {
     if stack.is_null() { return 0; }
     let st = unsafe { &(*stack).inner };
     let Some(tex) = st.extract_udim_tile_tex(channel_code, tile_u, tile_v) else { return 0; };
@@ -8391,6 +9731,7 @@ pub unsafe extern "C" fn dm_mat_stack_export_udim_tile_png(
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_ptr, bytes.len()); }
     }
     bytes.len()
+})
 }
 
 #[unsafe(no_mangle)]
@@ -8400,12 +9741,14 @@ pub unsafe extern "C" fn dm_mesh_detect_udim_grid(
     out_cols: *mut u32,
     out_rows: *mut u32,
 ) -> i32 {
+    catch_ffi_panic("dm_mesh_detect_udim_grid", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return 0; };
     let (cols, rows) = mesh.detect_udim_grid();
     if !out_cols.is_null() { unsafe { *out_cols = cols; } }
     if !out_rows.is_null() { unsafe { *out_rows = rows; } }
     1
+})
 }
 
 #[unsafe(no_mangle)]
@@ -8415,11 +9758,13 @@ pub unsafe extern "C" fn dm_mesh_assign_face_group_from_selection(
     group_id: i32,
     out_assigned_id: *mut i32,
 ) -> u32 {
+    catch_ffi_panic("dm_mesh_assign_face_group_from_selection", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     let (assigned_id, count) = mesh.assign_face_group_from_selection(group_id);
     if !out_assigned_id.is_null() { unsafe { *out_assigned_id = assigned_id; } }
     count
+})
 }
 
 #[unsafe(no_mangle)]
@@ -8430,6 +9775,7 @@ pub unsafe extern "C" fn dm_mesh_list_face_groups(
     out_counts: *mut u32,
     cap: u32,
 ) -> u32 {
+    catch_ffi_panic("dm_mesh_list_face_groups", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return 0; };
     let groups = mesh.list_face_groups();
@@ -8443,6 +9789,7 @@ pub unsafe extern "C" fn dm_mesh_list_face_groups(
         }
     }
     groups.len() as u32
+})
 }
 
 #[unsafe(no_mangle)]
@@ -8452,9 +9799,11 @@ pub unsafe extern "C" fn dm_mesh_select_face_group(
     group_id: i32,
     additive: u32,
 ) -> u32 {
+    catch_ffi_panic("dm_mesh_select_face_group", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     mesh.select_face_group(group_id, additive != 0)
+})
 }
 
 #[unsafe(no_mangle)]
@@ -8463,9 +9812,11 @@ pub unsafe extern "C" fn dm_mesh_face_group_at_tri(
     mesh_id: u64,
     tri_index: u32,
 ) -> i32 {
+    catch_ffi_panic("dm_mesh_face_group_at_tri", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return 0; };
     mesh.face_group_at_tri(tri_index as usize)
+})
 }
 
 #[unsafe(no_mangle)]
@@ -8489,6 +9840,7 @@ pub unsafe extern "C" fn dm_mat_stack_paint_2d_udim(
     paint_mask: u32,
     mask_value: f32,
 ) -> u32 {
+    catch_ffi_panic("dm_mat_stack_paint_2d_udim", FfiFallback::ffi_fallback(), || {
     if stack.is_null() { return 0; }
     let st = unsafe { &mut (*stack).inner };
     let brush = dittomesh_core::MultiChannelBrush {
@@ -8510,6 +9862,7 @@ pub unsafe extern "C" fn dm_mat_stack_paint_2d_udim(
         ..Default::default()
     };
     st.paint_2d_udim_dab(layer_id, u, v, brush, radius_uv, eraser != 0, paint_mask != 0, mask_value)
+})
 }
 
 #[unsafe(no_mangle)]
@@ -8522,10 +9875,12 @@ pub unsafe extern "C" fn dm_mat_stack_reproject_strokes(
     new_cols: u32,
     new_rows: u32,
 ) -> u32 {
+    catch_ffi_panic("dm_mat_stack_reproject_strokes", FfiFallback::ffi_fallback(), || {
     if stack.is_null() || scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     let st = unsafe { &mut (*stack).inner };
     st.reproject_strokes(mesh, new_tile_w, new_tile_h, new_cols, new_rows)
+})
 }
 
 #[unsafe(no_mangle)]
@@ -8535,10 +9890,12 @@ pub unsafe extern "C" fn dm_mat_stack_set_brush_emissive(
     g: f32,
     b: f32,
 ) -> i32 {
+    catch_ffi_panic("dm_mat_stack_set_brush_emissive", FfiFallback::ffi_fallback(), || {
     if stack.is_null() { return 0; }
     let st = unsafe { &mut (*stack).inner };
     st.brush_emissive = [r.max(0.0), g.max(0.0), b.max(0.0)];
     1
+})
 }
 
 #[unsafe(no_mangle)]
@@ -8549,6 +9906,7 @@ pub unsafe extern "C" fn dm_mat_stack_set_brush_front_face(
     ny: f32,
     nz: f32,
 ) -> i32 {
+    catch_ffi_panic("dm_mat_stack_set_brush_front_face", FfiFallback::ffi_fallback(), || {
     if stack.is_null() { return 0; }
     let st = unsafe { &mut (*stack).inner };
     if enabled == 0 {
@@ -8562,14 +9920,17 @@ pub unsafe extern "C" fn dm_mat_stack_set_brush_front_face(
         };
     }
     1
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mat_stack_set_brush_hardness(stack: *mut DmMaterialStack, hardness: f32) -> i32 {
+    catch_ffi_panic("dm_mat_stack_set_brush_hardness", FfiFallback::ffi_fallback(), || {
     if stack.is_null() { return 0; }
     let st = unsafe { &mut (*stack).inner };
     st.brush_falloff_hardness = hardness.clamp(0.0, 1.0);
     1
+})
 }
 
 #[unsafe(no_mangle)]
@@ -8581,12 +9942,14 @@ pub unsafe extern "C" fn dm_mat_stack_set_brush_symmetry_frame(
     radial_count: u32,
     radial_axis: u32,
 ) -> i32 {
+    catch_ffi_panic("dm_mat_stack_set_brush_symmetry_frame", FfiFallback::ffi_fallback(), || {
     if stack.is_null() { return 0; }
     let st = unsafe { &mut (*stack).inner };
     st.brush_sym_origin = [ox, oy, oz];
     st.brush_radial_count = radial_count.clamp(1, 16);
     st.brush_radial_axis = radial_axis;
     1
+})
 }
 
 #[unsafe(no_mangle)]
@@ -8623,6 +9986,7 @@ pub unsafe extern "C" fn dm_mat_stack_paint_3d_material_ribbon(
     aorm_argb: *const i32,
     emissive_argb: *const i32,
 ) -> u32 {
+    catch_ffi_panic("dm_mat_stack_paint_3d_material_ribbon", FfiFallback::ffi_fallback(), || {
     if stack.is_null() || scene.is_null() || points_xyz.is_null() || point_count == 0 {
         return 0;
     }
@@ -8660,6 +10024,7 @@ pub unsafe extern "C" fn dm_mat_stack_paint_3d_material_ribbon(
         radial_axis,
         eraser != 0,
     )
+})
 }
 
 #[unsafe(no_mangle)]
@@ -8677,6 +10042,7 @@ pub unsafe extern "C" fn dm_mat_stack_paint_mask_3d_ribbon(
     falloff: u32,
     symmetry: u32,
 ) -> u32 {
+    catch_ffi_panic("dm_mat_stack_paint_mask_3d_ribbon", FfiFallback::ffi_fallback(), || {
     if stack.is_null() || scene.is_null() || points_xyz.is_null() || point_count == 0 {
         return 0;
     }
@@ -8699,6 +10065,7 @@ pub unsafe extern "C" fn dm_mat_stack_paint_mask_3d_ribbon(
         falloff_from_u32(falloff),
         SymmetryFlags(symmetry),
     )
+})
 }
 
 #[unsafe(no_mangle)]
@@ -8715,6 +10082,7 @@ pub unsafe extern "C" fn dm_mat_stack_pack_dirty_pbr_tiles_argb_flipped(
     max_rects: u32,
     out_channel_mask: *mut i32,
 ) -> i32 {
+    catch_ffi_panic("dm_mat_stack_pack_dirty_pbr_tiles_argb_flipped", FfiFallback::ffi_fallback(), || {
     if stack.is_null() || out_base_argb.is_null() || out_aorm_argb.is_null() || out_rects_xywh.is_null() || max_rects == 0 {
         return 0;
     }
@@ -8753,6 +10121,7 @@ pub unsafe extern "C" fn dm_mat_stack_pack_dirty_pbr_tiles_argb_flipped(
         unsafe { *out_channel_mask = ch_mask as i32; }
     }
     cnt as i32
+})
 }
 
 /// Packs OpenPBR secondary-lobe custom channels (`Coat`, `Coat Roughness`, `Sheen`/`Fuzz`, `Subsurface`)
@@ -8766,6 +10135,7 @@ pub unsafe extern "C" fn dm_mat_stack_pack_custom_channel_argb_flipped(
     out_argb: *mut i32,
     pixel_cap: u32,
 ) -> i32 {
+    catch_ffi_panic("dm_mat_stack_pack_custom_channel_argb_flipped", FfiFallback::ffi_fallback(), || {
     if stack.is_null() || name.is_null() || out_argb.is_null() || pixel_cap == 0 {
         return 0;
     }
@@ -8775,6 +10145,7 @@ pub unsafe extern "C" fn dm_mat_stack_pack_custom_channel_argb_flipped(
     let st = unsafe { &(*stack).inner };
     let out_s = unsafe { std::slice::from_raw_parts_mut(out_argb as *mut u32, pixel_cap as usize) };
     if st.pack_custom_channel_argb_flipped(cname, out_s) { 1 } else { 0 }
+})
 }
 
 #[unsafe(no_mangle)]
@@ -8786,6 +10157,7 @@ pub unsafe extern "C" fn dm_mat_stack_pack_openpbr_lobes_argb_flipped(
     rects_xywh: *const i32,
     rect_count: u32,
 ) -> i32 {
+    catch_ffi_panic("dm_mat_stack_pack_openpbr_lobes_argb_flipped", FfiFallback::ffi_fallback(), || {
     if stack.is_null() || out_openpbr_argb.is_null() || rects_xywh.is_null() || rect_count == 0 {
         return 0;
     }
@@ -8813,6 +10185,7 @@ pub unsafe extern "C" fn dm_mat_stack_pack_openpbr_lobes_argb_flipped(
         }
     }
     i32::from(st.pack_openpbr_lobes_argb_flipped(lobe_s, base_s, &rects))
+})
 }
 
 /// Exports the composited MaterialLayerStack as a MaterialX v1.39 `<open_pbr_surface>` (`.mtlx`) UTF-8 XML buffer.
@@ -8823,6 +10196,7 @@ pub unsafe extern "C" fn dm_mat_stack_export_mtlx(
     material_name: *const std::ffi::c_char,
     out_len: *mut usize,
 ) -> *mut u8 {
+    catch_ffi_panic("dm_mat_stack_export_mtlx", FfiFallback::ffi_fallback(), || {
     if stack.is_null() || out_len.is_null() {
         return std::ptr::null_mut();
     }
@@ -8835,6 +10209,7 @@ pub unsafe extern "C" fn dm_mat_stack_export_mtlx(
     let desc = dittomesh_core::io_scene::OpenPbrMaterialDesc::from_pbr_set(name, &st.composite);
     let xml = dittomesh_core::io_scene::export_openpbr_materialx(&desc);
     into_boxed_c_bytes(xml.into_bytes(), out_len)
+})
 }
 
 /// Exports `mesh_id` (optionally painted via `stack`) as a Bambu Studio-compatible multi-color `.3mf` ZIP archive.
@@ -8851,6 +10226,35 @@ pub unsafe extern "C" fn dm_mesh_export_3mf(
     max_subdiv: u32,
     out_len: *mut usize,
 ) -> *mut u8 {
+    unsafe {
+        dm_mesh_export_3mf_with_mode(
+            scene,
+            mesh_id,
+            stack,
+            model_name,
+            max_colors,
+            scale_to_mm,
+            max_subdiv,
+            dittomesh_core::export_3mf::ThreeMfPaintMethod::BambuPaint as u32,
+            out_len,
+        )
+    }
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn dm_mesh_export_3mf_with_mode(
+    scene: *const DmScene,
+    mesh_id: u64,
+    stack: *const DmMaterialStack,
+    model_name: *const std::ffi::c_char,
+    max_colors: u32,
+    scale_to_mm: f32,
+    max_subdiv: u32,
+    paint_mode: u32,
+    out_len: *mut usize,
+) -> *mut u8 {
+    catch_ffi_panic("dm_mesh_export_3mf_with_mode", FfiFallback::ffi_fallback(), || {
     if scene.is_null() || out_len.is_null() {
         return std::ptr::null_mut();
     }
@@ -8871,15 +10275,19 @@ pub unsafe extern "C" fn dm_mesh_export_3mf(
         scale_to_mm: if scale_to_mm > 0.0 { scale_to_mm } else { 1000.0 },
         max_subdiv,
         model_name: name,
+        paint_method: dittomesh_core::export_3mf::ThreeMfPaintMethod::from_u32(paint_mode),
     };
     let bytes = dittomesh_core::export_3mf::export_painted_3mf(mesh, stack_ref, &opts);
     into_boxed_c_bytes(bytes, out_len)
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mat_stack_stroke_count(stack: *const DmMaterialStack) -> u32 {
+    catch_ffi_panic("dm_mat_stack_stroke_count", FfiFallback::ffi_fallback(), || {
     if stack.is_null() { return 0; }
     unsafe { (*stack).inner.recorded_strokes.len() as u32 }
+})
 }
 
 #[unsafe(no_mangle)]
@@ -8891,6 +10299,7 @@ pub unsafe extern "C" fn dm_mat_stack_layer_hierarchy(
     out_anchor_utf8: *mut u8,
     anchor_cap: u32,
 ) -> u32 {
+    catch_ffi_panic("dm_mat_stack_layer_hierarchy", FfiFallback::ffi_fallback(), || {
     if stack.is_null() { return 0; }
     let Some((layer, depth, parent_id)) = unsafe { &(*stack).inner }.flat_layer_at(idx as usize) else {
         return 0;
@@ -8901,6 +10310,7 @@ pub unsafe extern "C" fn dm_mat_stack_layer_hierarchy(
         Some(anchor) => unsafe { copy_utf8_to_c(anchor, out_anchor_utf8, anchor_cap) },
         None => 0,
     }
+})
 }
 
 #[unsafe(no_mangle)]
@@ -8910,6 +10320,7 @@ pub unsafe extern "C" fn dm_mat_stack_add_group_layer(
     name_len: usize,
     pass_through: u32,
 ) -> u32 {
+    catch_ffi_panic("dm_mat_stack_add_group_layer", FfiFallback::ffi_fallback(), || {
     if stack.is_null() { return 0; }
     let name = if !name_utf8.is_null() && name_len > 0 {
         let bytes = unsafe { std::slice::from_raw_parts(name_utf8, name_len) };
@@ -8918,6 +10329,7 @@ pub unsafe extern "C" fn dm_mat_stack_add_group_layer(
         "Group".to_string()
     };
     unsafe { (*stack).inner.add_group_layer(if name.is_empty() { "Group".into() } else { name }, Vec::new(), pass_through != 0) }
+})
 }
 
 #[unsafe(no_mangle)]
@@ -8926,8 +10338,10 @@ pub unsafe extern "C" fn dm_mat_stack_group_move_layer(
     layer_id: u32,
     group_id: u32,
 ) -> i32 {
+    catch_ffi_panic("dm_mat_stack_group_move_layer", FfiFallback::ffi_fallback(), || {
     if stack.is_null() { return 0; }
     i32::from(unsafe { (*stack).inner.move_layer_into_group(layer_id, group_id) })
+})
 }
 
 #[unsafe(no_mangle)]
@@ -8944,6 +10358,7 @@ pub unsafe extern "C" fn dm_mat_stack_add_mask_anchor_ref(
     blend_mode: u32,
     opacity: f32,
 ) -> i32 {
+    catch_ffi_panic("dm_mat_stack_add_mask_anchor_ref", FfiFallback::ffi_fallback(), || {
     if stack.is_null() || anchor_utf8.is_null() || anchor_len == 0 { return 0; }
     let bytes = unsafe { std::slice::from_raw_parts(anchor_utf8, anchor_len) };
     let Ok(name) = std::str::from_utf8(bytes) else { return 0; };
@@ -8970,6 +10385,7 @@ pub unsafe extern "C" fn dm_mat_stack_add_mask_anchor_ref(
     st.invalidate_layer_caches();
     st.mark_full_dirty();
     1
+})
 }
 
 #[unsafe(no_mangle)]
@@ -8986,6 +10402,7 @@ pub unsafe extern "C" fn dm_mat_stack_paint_3d_clone(
     falloff: u32,
     symmetry_mask: u32,
 ) -> u32 {
+    catch_ffi_panic("dm_mat_stack_paint_3d_clone", FfiFallback::ffi_fallback(), || {
     if stack.is_null() || scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return 0; };
     let st = unsafe { &mut (*stack).inner };
@@ -9006,6 +10423,7 @@ pub unsafe extern "C" fn dm_mat_stack_paint_3d_clone(
         radial_count,
         radial_axis,
     )
+})
 }
 
 #[unsafe(no_mangle)]
@@ -9034,6 +10452,7 @@ pub unsafe extern "C" fn dm_mat_stack_paint_3d_stencil(
     falloff: u32,
     symmetry_mask: u32,
 ) -> u32 {
+    catch_ffi_panic("dm_mat_stack_paint_3d_stencil", FfiFallback::ffi_fallback(), || {
     if stack.is_null() || scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return 0; };
     let st = unsafe { &mut (*stack).inner };
@@ -9073,6 +10492,7 @@ pub unsafe extern "C" fn dm_mat_stack_paint_3d_stencil(
         rgba_slice,
         brush,
     )
+})
 }
 
 #[unsafe(no_mangle)]
@@ -9081,10 +10501,12 @@ pub unsafe extern "C" fn dm_mat_stack_import_mtlx(
     xml_utf8: *const u8,
     xml_len: usize,
 ) -> u32 {
+    catch_ffi_panic("dm_mat_stack_import_mtlx", FfiFallback::ffi_fallback(), || {
     if stack.is_null() || xml_utf8.is_null() || xml_len == 0 { return 0; }
     let bytes = unsafe { std::slice::from_raw_parts(xml_utf8, xml_len) };
     let Ok(xml) = std::str::from_utf8(bytes) else { return 0; };
     unsafe { (*stack).inner.import_openpbr_materialx_layer(xml).unwrap_or(0) }
+})
 }
 
 #[cfg(test)]
@@ -10503,6 +11925,7 @@ mod tests {
 // Paint archives are independent of mesh handles. On restore the current mesh supplies the UV gutter.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mat_stack_serialize(stack: *const DmMaterialStack, out_len: *mut usize) -> *mut u8 {
+    catch_ffi_panic("dm_mat_stack_serialize", FfiFallback::ffi_fallback(), || {
     clear_last_error();
     if out_len.is_null() { return std::ptr::null_mut(); }
     unsafe { *out_len = 0 };
@@ -10511,12 +11934,14 @@ pub unsafe extern "C" fn dm_mat_stack_serialize(stack: *const DmMaterialStack, o
         return std::ptr::null_mut();
     };
     into_boxed_c_bytes(stack.inner.to_archive(), out_len)
+})
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mat_stack_deserialize(
     scene: *const DmScene, mesh_id: u64, bytes: *const u8, len: usize,
 ) -> *mut DmMaterialStack {
+    catch_ffi_panic("dm_mat_stack_deserialize", FfiFallback::ffi_fallback(), || {
     clear_last_error();
     let Some(mesh) = (unsafe { scene.as_ref() }).and_then(|s| s.inner.get(mesh_id)) else {
         set_last_error("Missing paint mesh");
@@ -10537,6 +11962,7 @@ pub unsafe extern "C" fn dm_mat_stack_deserialize(
             std::ptr::null_mut()
         }
     }
+})
 }
 
 #[cfg(test)]

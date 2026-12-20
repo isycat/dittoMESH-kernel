@@ -552,6 +552,175 @@ impl GeometryStore {
         boundary_ranges
     }
 
+    /// Strictly O(k) smooth area-weighted normal recomputation for touched PBVH leaves and their
+    /// 1-ring exterior boundary vertices using `pbvh.leaf_tris_slice` directly — requires ZERO
+    /// `VertexAdjacency::rebuild_vert_tris()` after Dyntopo topology mutations!
+    pub fn recompute_normals_for_pbvh_leaves(
+        &mut self,
+        pbvh: &crate::pbvh::Pbvh,
+        touched_leaves: &[u32],
+        dirty_ranges: &[DirtyRange],
+        precomputed_boundary: &[u32],
+    ) -> Vec<DirtyRange> {
+        let vc = self.vertex_count();
+        let tc = self.tri_count();
+        if dirty_ranges.is_empty() || vc == 0 || tc == 0 || !pbvh.valid {
+            return Vec::new();
+        }
+        let ls = pbvh.leaf_size.max(64) as usize;
+        let is_in_ranges = |v: u32| -> bool {
+            dirty_ranges
+                .binary_search_by(|r| {
+                    if v < r.start {
+                        std::cmp::Ordering::Greater
+                    } else if v >= r.end() {
+                        std::cmp::Ordering::Less
+                    } else {
+                        std::cmp::Ordering::Equal
+                    }
+                })
+                .is_ok()
+        };
+
+        let mut boundary_verts: Vec<u32> = Vec::with_capacity(precomputed_boundary.len());
+        for &u in precomputed_boundary {
+            if (u as usize) < vc && !is_in_ranges(u) {
+                boundary_verts.push(u);
+            }
+        }
+        boundary_verts.sort_unstable();
+        boundary_verts.dedup();
+
+        // Collect all leaves whose `leaf_tris_slice` contains triangles incident to `dirty_ranges` or `boundary_verts`.
+        let mut query_leaves: Vec<u32> = Vec::with_capacity(touched_leaves.len() + 16);
+        query_leaves.extend_from_slice(touched_leaves);
+        for &u in &boundary_verts {
+            let li = (u as usize / ls) as u32;
+            if (li as usize) < pbvh.leaf_count() {
+                query_leaves.push(li);
+            }
+        }
+        query_leaves.sort_unstable();
+        query_leaves.dedup();
+
+        let approx_tris: usize = query_leaves
+            .iter()
+            .map(|&li| pbvh.leaf_tris_slice(li as usize).len())
+            .sum();
+        let mut tris: Vec<u32> = Vec::with_capacity(approx_tris);
+        for &li in &query_leaves {
+            tris.extend_from_slice(pbvh.leaf_tris_slice(li as usize));
+        }
+        tris.sort_unstable();
+        tris.dedup();
+
+        // Zero normals strictly for affected vertices.
+        for r in dirty_ranges {
+            let s = (r.start as usize).min(vc);
+            let e = (r.end() as usize).min(vc);
+            self.nx[s..e].fill(0.0);
+            self.ny[s..e].fill(0.0);
+            self.nz[s..e].fill(0.0);
+        }
+        for &u in &boundary_verts {
+            let ui = u as usize;
+            self.nx[ui] = 0.0;
+            self.ny[ui] = 0.0;
+            self.nz[ui] = 0.0;
+        }
+
+        let is_target = |v: u32| -> bool {
+            is_in_ranges(v) || boundary_verts.binary_search(&v).is_ok()
+        };
+
+        // Accumulate area-weighted face normals strictly into affected vertices.
+        for &t in &tris {
+            let tu = t as usize;
+            if tu >= tc {
+                continue;
+            }
+            let tb = tu * 3;
+            let va = self.tri_indices[tb];
+            let vb = self.tri_indices[tb + 1];
+            let vc_i = self.tri_indices[tb + 2];
+            let ta = is_target(va);
+            let tb_f = is_target(vb);
+            let tc_f = is_target(vc_i);
+            if !ta && !tb_f && !tc_f {
+                continue;
+            }
+            let (a, b, c) = (va as usize, vb as usize, vc_i as usize);
+            if a >= vc || b >= vc || c >= vc {
+                continue;
+            }
+            let abx = self.px[b] - self.px[a];
+            let aby = self.py[b] - self.py[a];
+            let abz = self.pz[b] - self.pz[a];
+            let acx = self.px[c] - self.px[a];
+            let acy = self.py[c] - self.py[a];
+            let acz = self.pz[c] - self.pz[a];
+            let fnx = aby * acz - abz * acy;
+            let fny = abz * acx - abx * acz;
+            let fnz = abx * acy - aby * acx;
+            if ta {
+                self.nx[a] += fnx;
+                self.ny[a] += fny;
+                self.nz[a] += fnz;
+            }
+            if tb_f {
+                self.nx[b] += fnx;
+                self.ny[b] += fny;
+                self.nz[b] += fnz;
+            }
+            if tc_f {
+                self.nx[c] += fnx;
+                self.ny[c] += fny;
+                self.nz[c] += fnz;
+            }
+        }
+
+        // Normalize strictly affected vertices.
+        let mut norm_v = |vi: usize| {
+            let sx = self.nx[vi];
+            let sy = self.ny[vi];
+            let sz = self.nz[vi];
+            let len = (sx * sx + sy * sy + sz * sz).sqrt();
+            if len > 1e-12 {
+                let inv = 1.0 / len;
+                self.nx[vi] = sx * inv;
+                self.ny[vi] = sy * inv;
+                self.nz[vi] = sz * inv;
+            }
+        };
+        for r in dirty_ranges {
+            let s = (r.start as usize).min(vc);
+            let e = (r.end() as usize).min(vc);
+            for vi in s..e {
+                norm_v(vi);
+            }
+        }
+        for &u in &boundary_verts {
+            norm_v(u as usize);
+        }
+
+        let mut boundary_ranges: Vec<DirtyRange> = Vec::new();
+        if !boundary_verts.is_empty() {
+            let mut rs = boundary_verts[0];
+            let mut re = rs + 1;
+            for &v in &boundary_verts[1..] {
+                if v <= re + 16 {
+                    re = v + 1;
+                } else {
+                    boundary_ranges.push(DirtyRange::new(rs, re - rs));
+                    rs = v;
+                    re = v + 1;
+                }
+            }
+            boundary_ranges.push(DirtyRange::new(rs, re - rs));
+        }
+        boundary_ranges
+    }
+
     /// Exact `O(touched)` localized normal + AABB + GPU dirty-range update for interactive Edit Mode drags!
     /// Produces normals bit-identical to `recompute_normals_full()` while touching ONLY `touched` and
     /// their 1-ring triangle neighbors (skipping 99%+ of a 1M-vert mesh!).
@@ -645,9 +814,18 @@ impl GeometryStore {
         dirty: &'a mut DirtyTracker,
     ) -> &'a [DirtyRange] {
         let n = self.vertex_count();
-        if self.moonshine_vertices.len() != n {
+        let prev_len = self.moonshine_vertices.len();
+        if prev_len != n {
             self.moonshine_vertices.resize(n, MoonshineVertex48::default());
-            dirty.mark_all_dirty(n as u32);
+            if prev_len == 0 || n < prev_len {
+                dirty.mark_all_dirty(n as u32);
+            } else {
+                dirty.mark_vertex_range(
+                    prev_len as u32,
+                    (n - prev_len) as u32,
+                    DirtyFlags::RENDER_PACKED,
+                );
+            }
         }
 
         let needs_pack = dirty.flags.contains(DirtyFlags::RENDER_PACKED);

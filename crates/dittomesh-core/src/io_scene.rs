@@ -3023,4 +3023,275 @@ Objects: {
             }
         }
     }
+
+    #[test]
+    #[ignore]
+    fn diagnose_real_anglerfish_fbx() {
+        let path = "F:/zWitchy/3D_1/anglerfish/anglerfish.fbx";
+        let bytes = std::fs::read(path).expect("read anglerfish.fbx");
+        println!("anglerfish.fbx size = {} bytes, binary_magic = {}", bytes.len(), bytes.starts_with(FBX_BIN_MAGIC));
+        let version = u32::from_le_bytes(bytes[23..27].try_into().unwrap());
+        let is_64 = version >= 7500;
+        println!("FBX version = {version} (is_64={is_64})");
+
+        let mut pos = 27usize;
+        let mut roots = Vec::new();
+        while pos < bytes.len() {
+            let Some(node) = fbx_read_node(&bytes, &mut pos, is_64, 0).expect("read node") else { break; };
+            roots.push(node);
+        }
+        println!("Top-level nodes: {:?}", roots.iter().map(|n| &n.name).collect::<Vec<_>>());
+        if let Some(gs) = roots.iter().find(|n| n.name == "GlobalSettings") {
+            if let Some(p70) = gs.children.iter().find(|n| n.name == "Properties70") {
+                for pn in &p70.children {
+                    println!("  GlobalSetting: {:?}", pn.props);
+                }
+            }
+        }
+        if let Some(objs) = roots.iter().find(|n| n.name == "Objects") {
+            let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+            for ch in &objs.children {
+                *counts.entry(ch.name.clone()).or_insert(0) += 1;
+            }
+            println!("Objects counts: {counts:?}");
+            for ch in &objs.children {
+                if ch.name == "Geometry" {
+                    let id = fbx_node_id(ch);
+                    let name = fbx_clean_name(ch, "?");
+                    let mut vc = 0;
+                    let mut pvi_len = 0;
+                    let mut poly_count = 0;
+                    let mut tri_polys = 0;
+                    let mut quad_polys = 0;
+                    let mut ngon_polys = 0;
+                    let mut uv_layers = Vec::new();
+                    for gch in &ch.children {
+                        match gch.name.as_str() {
+                            "Vertices" => if let Some(FbxProp::ArrF64(a)) = gch.props.first() { vc = a.len() / 3; },
+                            "PolygonVertexIndex" => if let Some(FbxProp::ArrI32(a)) = gch.props.first() {
+                                pvi_len = a.len();
+                                let mut plen = 0;
+                                for &iv in a {
+                                    plen += 1;
+                                    if iv < 0 {
+                                        poly_count += 1;
+                                        match plen { 3 => tri_polys += 1, 4 => quad_polys += 1, _ => ngon_polys += 1 }
+                                        plen = 0;
+                                    }
+                                }
+                            },
+                            "LayerElementUV" => {
+                                let lidx = gch.props.first().cloned();
+                                let mut lname = String::new();
+                                let mut map = String::new();
+                                let mut rtype = String::new();
+                                let mut uv_n = 0;
+                                let mut idx_n = 0;
+                                let mut min_u = f64::INFINITY;
+                                let mut max_u = f64::NEG_INFINITY;
+                                let mut min_v = f64::INFINITY;
+                                let mut max_v = f64::NEG_INFINITY;
+                                let mut neg_idx = 0;
+                                let mut oob_idx = 0;
+                                for sc in &gch.children {
+                                    match sc.name.as_str() {
+                                        "Name" => if let Some(FbxProp::Str(s)) = sc.props.first() { lname = s.clone(); },
+                                        "MappingInformationType" => if let Some(FbxProp::Str(s)) = sc.props.first() { map = s.clone(); },
+                                        "ReferenceInformationType" => if let Some(FbxProp::Str(s)) = sc.props.first() { rtype = s.clone(); },
+                                        "UV" => if let Some(FbxProp::ArrF64(a)) = sc.props.first() {
+                                            uv_n = a.len() / 2;
+                                            for c in a.chunks_exact(2) {
+                                                min_u = min_u.min(c[0]); max_u = max_u.max(c[0]);
+                                                min_v = min_v.min(c[1]); max_v = max_v.max(c[1]);
+                                            }
+                                        },
+                                        "UVIndex" => if let Some(FbxProp::ArrI32(a)) = sc.props.first() {
+                                            idx_n = a.len();
+                                            for &i in a {
+                                                if i < 0 { neg_idx += 1; }
+                                                else if (i as usize) >= uv_n && uv_n > 0 { oob_idx += 1; }
+                                            }
+                                        },
+                                        _ => {}
+                                    }
+                                }
+                                uv_layers.push(format!("idx={lidx:?} name='{lname}' map='{map}' ref='{rtype}' uvs={uv_n} uvidx={idx_n} range=([{min_u:.4}..{max_u:.4}], [{min_v:.4}..{max_v:.4}]) neg={neg_idx} oob={oob_idx}"));
+                            }
+                            _ => {}
+                        }
+                    }
+                    println!("  Geometry id={id} name='{name}' verts={vc} pvi={pvi_len} polys={poly_count} (tri={tri_polys}, quad={quad_polys}, ngon={ngon_polys})");
+                    for ul in uv_layers { println!("    UV: {ul}"); }
+                } else if ch.name == "Model" {
+                    let id = fbx_node_id(ch);
+                    let name = fbx_clean_name(ch, "?");
+                    let kind = ch.props.get(2).cloned();
+                    println!("  Model id={id} name='{name}' kind={kind:?}");
+                    if let Some(p70) = ch.children.iter().find(|n| n.name == "Properties70") {
+                        for pn in &p70.children {
+                            if let Some(FbxProp::Str(s)) = pn.props.first() {
+                                if s.contains("Translation") || s.contains("Rotation") || s.contains("Scaling") || s.contains("Pivot") || s.contains("Order") {
+                                    println!("    P: {:?}", pn.props);
+                                }
+                            }
+                        }
+                    }
+                } else if ch.name == "Material" || ch.name == "Texture" || ch.name == "Video" {
+                    println!("  {} id={} name='{}'", ch.name, fbx_node_id(ch), fbx_clean_name(ch, "?"));
+                    for sc in &ch.children {
+                        if matches!(sc.name.as_str(), "FileName" | "RelativeFilename" | "Content") {
+                            if sc.name == "Content" {
+                                println!("    Content present");
+                            } else {
+                                println!("    {}: {:?}", sc.name, sc.props);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let t0 = std::time::Instant::now();
+        let asset = import_fbx_auto(&bytes).expect("import anglerfish.fbx");
+        let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let m = &asset.mesh;
+        println!("IMPORTED: load={load_ms:.2}ms verts={} tris={} faces={} has_uvs={} materials={:?} skel={:?}",
+            m.geom.vertex_count(), m.geom.tri_count(), m.topo.as_ref().map_or(0, |t| t.face_alive.len()),
+            m.has_uvs(), asset.material_names, asset.skeleton.as_ref().map(|s| s.bones.len()));
+        if let Some(cuv) = m.attrs.uv0_corner() {
+            let mut mnu = f32::INFINITY; let mut mxu = f32::NEG_INFINITY;
+            let mut mnv = f32::INFINITY; let mut mxv = f32::NEG_INFINITY;
+            let mut zero_cnt = 0; let mut nan_cnt = 0;
+            let mut huge_tri_uv = 0;
+            for uv in cuv {
+                if !uv[0].is_finite() || !uv[1].is_finite() { nan_cnt += 1; continue; }
+                if uv[0] == 0.0 && uv[1] == 0.0 { zero_cnt += 1; }
+                mnu = mnu.min(uv[0]); mxu = mxu.max(uv[0]);
+                mnv = mnv.min(uv[1]); mxv = mxv.max(uv[1]);
+            }
+            for tri in cuv.chunks_exact(3) {
+                let du = (tri[0][0] - tri[1][0]).abs().max((tri[1][0] - tri[2][0]).abs()).max((tri[2][0] - tri[0][0]).abs());
+                let dv = (tri[0][1] - tri[1][1]).abs().max((tri[1][1] - tri[2][1]).abs()).max((tri[2][1] - tri[0][1]).abs());
+                if du > 0.35 || dv > 0.35 { huge_tri_uv += 1; }
+            }
+            println!("  Corner UV0 len={} range=([{mnu:.4}..{mxu:.4}], [{mnv:.4}..{mxv:.4}]) zeros={zero_cnt} nans={nan_cnt} huge_span_tris={huge_tri_uv}", cuv.len());
+        }
+        if let Some(vuv) = m.attrs.uv0_vertex() {
+            let mut huge_v_uv = 0;
+            for t in 0..m.geom.tri_count() {
+                let tb = t * 3;
+                let a = vuv[m.geom.tri_indices[tb] as usize];
+                let b = vuv[m.geom.tri_indices[tb + 1] as usize];
+                let c = vuv[m.geom.tri_indices[tb + 2] as usize];
+                let du = (a[0] - b[0]).abs().max((b[0] - c[0]).abs()).max((c[0] - a[0]).abs());
+                let dv = (a[1] - b[1]).abs().max((b[1] - c[1]).abs()).max((c[1] - a[1]).abs());
+                if du > 0.35 || dv > 0.35 { huge_v_uv += 1; }
+            }
+            println!("  Vertex UV0 len={} huge_span_tris_if_vertex_uv_used={huge_v_uv}", vuv.len());
+        }
+        let b = m.geom.aabb;
+        println!("  Bounds: min={:?}, max={:?}, extent={:?}", b.min, b.max, b.extent());
+
+        // Verify UV alignment against the real companion texture anglerfish_MI_anglerfish_BaseColor.png!
+        let tex_path = "F:/zWitchy/3D_1/anglerfish/anglerfish_MI_anglerfish_BaseColor.png";
+        if let Ok(png_bytes) = std::fs::read(tex_path) {
+            let tex = crate::image_io::decode_png(&png_bytes, false).expect("decode BaseColor.png");
+            println!("  BaseColor.png decoded: {}x{}", tex.width, tex.height);
+            // Sample corner UVs with raw V vs flipped (1-V) and compare brightness/saturation/non-bg coverage!
+            if let Some(cuv) = m.attrs.uv0_corner() {
+                let bg = tex.data[0]; // top-left corner is background padding
+                let mut match_raw = 0usize;
+                let mut match_flip = 0usize;
+                let mut sample_cnt = 0usize;
+                for tri in cuv.chunks_exact(3) {
+                    let u = (tri[0][0] + tri[1][0] + tri[2][0]) / 3.0;
+                    let v = (tri[0][1] + tri[1][1] + tri[2][1]) / 3.0;
+                    let px = ((u.clamp(0.0, 0.9999) * tex.width as f32) as usize).min(tex.width as usize - 1);
+                    let py_raw = ((v.clamp(0.0, 0.9999) * tex.height as f32) as usize).min(tex.height as usize - 1);
+                    let py_flip = (((1.0 - v).clamp(0.0, 0.9999) * tex.height as f32) as usize).min(tex.height as usize - 1);
+                    let c_raw = tex.data[py_raw * tex.width as usize + px];
+                    let c_flip = tex.data[py_flip * tex.width as usize + px];
+                    let diff_raw = (c_raw[0] - bg[0]).abs() + (c_raw[1] - bg[1]).abs() + (c_raw[2] - bg[2]).abs();
+                    let diff_flip = (c_flip[0] - bg[0]).abs() + (c_flip[1] - bg[1]).abs() + (c_flip[2] - bg[2]).abs();
+                    if diff_raw > 0.05 { match_raw += 1; }
+                    if diff_flip > 0.05 { match_flip += 1; }
+                    sample_cnt += 1;
+                }
+                println!("  Texture UV alignment (bg={bg:?}): non-bg tris raw_v={match_raw}/{sample_cnt}, flip_1_minus_v={match_flip}/{sample_cnt}");
+            }
+        }
+
+        // End-to-end Paint-mode check on anglerfish.fbx with all 4 real 2K companion maps!
+        let mut mesh = asset.mesh;
+        mesh.ensure_ray_bvh();
+        let dir = "F:/zWitchy/3D_1/anglerfish";
+        let load_png = |fname: &str, srgb: bool| {
+            let p = format!("{dir}/{fname}");
+            let raw = std::fs::read(&p).expect(&p);
+            crate::image_io::decode_png(&raw, srgb).expect(&p)
+        };
+        let bc = load_png("anglerfish_MI_anglerfish_BaseColor.png", true);
+        let aorm = load_png("anglerfish_MI_anglerfish_AORM.png", false);
+        let em = load_png("anglerfish_MI_anglerfish_Emissive.png", true);
+        let nrm = load_png("anglerfish_MI_anglerfish_Normal.png", false);
+        let mut maps = crate::material_graph::PbrTextureSet::new(bc.width, bc.height);
+        // Flip top-down decoded PNG rows to bottom-up stack rows (matching ImportedFillMaps.kt)
+        let (tw, th) = (bc.width as usize, bc.height as usize);
+        for y in 0..th {
+            let sy = th - 1 - y;
+            for x in 0..tw {
+                let di = y * tw + x;
+                let si = sy * tw + x;
+                maps.base_color.data[di] = bc.data[si];
+                let a = aorm.data[si];
+                maps.ao.data[di] = [a[0], a[0], a[0], 1.0];
+                maps.roughness.data[di] = [a[1], a[1], a[1], 1.0];
+                maps.metallic.data[di] = [a[2], a[2], a[2], 1.0];
+                maps.height.data[di] = [0.5, 0.5, 0.5, 1.0];
+                maps.emissive.data[di] = em.data[si];
+                maps.normal.data[di] = nrm.data[si];
+            }
+        }
+        let mut stack = crate::material_layers::MaterialLayerStack::new(bc.width, bc.height);
+        let fid = stack.add_fill_layer("Imported Material", [0.5, 0.5, 0.5, 1.0], 0.0, 0.5, 0.5);
+        assert!(stack.set_fill_pbr_maps(fid, Some(maps)));
+        let pid = stack.add_paint_layer("Paint 1");
+        let t_init = std::time::Instant::now();
+        stack.sync_uv_gutter(&mesh);
+        stack.evaluate_full();
+        let init_ms = t_init.elapsed().as_secs_f64() * 1000.0;
+        let rg_varied = stack.composite.roughness.data.iter().filter(|p| (p[0] - 0.5).abs() > 0.1).count();
+        let mt_varied = stack.composite.metallic.data.iter().filter(|p| p[0] > 0.1).count();
+        let nrm_varied = stack.composite.normal.data.iter().filter(|p| (p[0] - 0.5).abs() > 0.004 || (p[1] - 0.5).abs() > 0.004).count();
+        let em_lit = stack.composite.emissive.data.iter().filter(|p| p[0] > 0.1 || p[1] > 0.1 || p[2] > 0.1).count();
+        println!("  PAINT 2K INIT: {init_ms:.1}ms, rough_varied_px={rg_varied}, metal_varied_px={mt_varied}, normal_varied_px={nrm_varied}, emissive_lit_px={em_lit}");
+        assert!(rg_varied > 10_000, "Anglerfish AORM Roughness map must survive Paint mode compositing");
+        assert!(mt_varied > 1_000, "Anglerfish AORM Metallic map must survive Paint mode compositing");
+        assert!(nrm_varied > 1_000, "Anglerfish Normal map must survive Paint mode compositing");
+        assert!(em_lit > 100, "Anglerfish Emissive map must survive Paint mode compositing");
+
+        let mid_v = mesh.geom.vertex_count() / 2;
+        let hit_pt = [mesh.geom.px[mid_v], mesh.geom.py[mid_v], mesh.geom.pz[mid_v]];
+        let rad = mesh.geom.aabb.extent()[0] * 0.05;
+        let brush = crate::material_layers::MultiChannelBrush {
+            channels: crate::material_layers::PbrChannelMask::BASE_COLOR,
+            base_color: [0.1, 0.9, 0.3, 1.0],
+            radius: rad,
+            strength: 1.0,
+            ..Default::default()
+        };
+        let t_dab = std::time::Instant::now();
+        let hits = stack.paint_3d_dab_ex(&mesh, pid, hit_pt, brush, crate::material_layers::PainterTool::Brush, None, [0.0, 0.0], true);
+        let dab_ms = t_dab.elapsed().as_secs_f64() * 1000.0;
+        let dirty_tiles = stack.dirty_tile_count();
+        let t_ev = std::time::Instant::now();
+        stack.evaluate_dirty();
+        let ev_ms = t_ev.elapsed().as_secs_f64() * 1000.0;
+        let t_eye = std::time::Instant::now();
+        let sample = stack.sample_pbr_at_world(&mesh, hit_pt);
+        let eye_ms = t_eye.elapsed().as_secs_f64() * 1000.0;
+        println!("  ANGLERFISH 2K PAINT: hits={hits}, dirty_tiles={dirty_tiles}, dab_ex={dab_ms:.2}ms, eval={ev_ms:.2}ms, eyedropper={eye_ms:.3}ms, sample={sample:?}");
+        assert!(mesh.has_uvs(), "Entering paint & painting must never wipe Anglerfish UVs");
+        assert!(hits > 0, "3D paint dab must hit Anglerfish mesh");
+    }
 }

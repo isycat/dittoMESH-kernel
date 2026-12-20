@@ -129,13 +129,8 @@ impl SkinData {
         if idx.len() != n || wts.len() != n {
             return false;
         }
-        // Guard against out-of-bounds bone indices (e.g. after deleting a bone from the skeleton).
-        let max_bone = idx
-            .iter()
-            .zip(wts.iter())
-            .flat_map(|(bi, bw)| (0..4).filter_map(|k| if bw[k] > 0.0 { Some(bi[k] as usize) } else { None }))
-            .max()
-            .unwrap_or(0);
+        // Guard against out-of-bounds bone indices via fast auto-vectorized u16 max (zero per-frame allocs).
+        let max_bone = max_bone_index(idx);
         let padded_bones;
         let eff_bones: &[BoneMat3x4] = if max_bone >= bones.len() {
             let mut v = Vec::with_capacity(max_bone + 1);
@@ -225,12 +220,7 @@ impl SkinData {
         if idx.len() != n || wts.len() != n {
             return false;
         }
-        let max_bone = idx
-            .iter()
-            .zip(wts.iter())
-            .flat_map(|(bi, bw)| (0..4).filter_map(|k| if bw[k] > 0.0 { Some(bi[k] as usize) } else { None }))
-            .max()
-            .unwrap_or(0);
+        let max_bone = max_bone_index(idx);
         let padded_bones;
         let eff_bones: &[DualQuat] = if max_bone >= bones.len() {
             let mut v = Vec::with_capacity(max_bone + 1);
@@ -298,18 +288,22 @@ impl SkinData {
         true
     }
 
-    /// **True Baran & Popović (2007) Geodesic Bone Heat Automatic Weights**:
-    /// 1. Builds an AVX2 `RayBvh` and raycasts line-of-sight visibility from every vertex to every bone segment
-    ///    (so adjacent fingers/legs separated by air gaps NEVER bleed weights onto each other!).
-    /// 2. Assembles the exact clamped cotangent Laplacian + heat diagonal `A = L_cot + diag(H)` (strict M-matrix!).
-    /// 3. Solves `A * W_b = H * p_b` globally across all bones in parallel via `f64` SSOR-PCG!
-    /// 4. Packs normalized top-4 bone influences into `SKIN_INDICES4` / `SKIN_WEIGHTS4`.
+    /// **True Baran & Popović (2007) Geodesic Bone Heat Automatic Weights** (Large-Mesh Accelerated):
+    /// 1. Builds an AVX2 `RayBvh` and tests line-of-sight bone visibility in nearest-first order (~1 ray/vert)
+    ///    while recording each vertex's Top-K nearest candidate bones.
+    /// 2. Assembles the exact clamped cotangent Laplacian `L_cot` + heat diagonal `H` into a flat CSR matrix
+    ///    with zero per-vertex heap allocations.
+    /// 3. Solves `(L_cot + H) * W_b = H * p_b` per bone on its L2-cache-resident geodesic active subgraph
+    ///    (`O(V * K)` total work independent of bone count `B`, exact full-component solve when `B <= K`!).
+    /// 4. Packs normalized top-4 bone influences into `SKIN_INDICES4` / `SKIN_WEIGHTS4` without dense `V * B` storage.
     pub fn compute_automatic_weights(
         geom: &mut GeometryStore,
         attrs: &mut AttributeStore,
         bone_segments: &[([f32; 3], [f32; 3])],
         smooth_iterations: u32,
     ) -> bool {
+        const TOP_K: usize = 8;
+
         let vc = geom.vertex_count();
         let tc = geom.tri_count();
         let nb = bone_segments.len();
@@ -322,87 +316,137 @@ impl SkinData {
             (e[0] * e[0] + e[1] * e[1] + e[2] * e[2]).sqrt().max(1e-4)
         };
 
-        // 1. Build AVX2 BVH8 for exact line-of-sight bone visibility queries!
+        // Precompute flat bone segments once (O(B)) so inner distance loops never recompute `ab` or `1/ab2`.
+        let segs: Vec<PrecompBoneSeg> = bone_segments
+            .iter()
+            .map(|&(h, t)| {
+                let ab = [t[0] - h[0], t[1] - h[1], t[2] - h[2]];
+                let ab2 = ab[0] * ab[0] + ab[1] * ab[1] + ab[2] * ab[2];
+                let inv_ab2 = if ab2 > 1e-12 { 1.0 / ab2 } else { 0.0 };
+                PrecompBoneSeg { head: h, ab, inv_ab2 }
+            })
+            .collect();
+
+        // 1. Build AVX2 BVH8 for exact line-of-sight bone visibility queries.
         let mut bvh = crate::ray_bvh::RayBvh::default();
         if tc > 0 {
             bvh.build(geom);
         }
         let use_vis = tc > 0 && bvh.valid;
 
-        // 2. Determine nearest visible bone(s) and heat conductivity `h_v = 1 / d_min^2` per vertex in parallel!
-        let mut h_diag = vec![0.0f64; vc];
+        // 2. Nearest-first visibility raycast + Top-K candidate bone recording in parallel.
+        let k_eff = nb.min(TOP_K);
+        let mut h_diag = vec![0.0f32; vc];
         let mut target_bone = vec![u32::MAX; vc];
-        let mut fallback_bone = vec![0u32; vc];
+        let mut fallback_bone = vec![0u16; vc];
         let mut fallback_d2 = vec![f32::INFINITY; vc];
+        let mut top_k_bones = vec![[u16::MAX; TOP_K]; vc];
 
         let hd_p = h_diag.as_mut_ptr() as usize;
         let tb_p = target_bone.as_mut_ptr() as usize;
         let fb_p = fallback_bone.as_mut_ptr() as usize;
         let fd_p = fallback_d2.as_mut_ptr() as usize;
+        let tk_p = top_k_bones.as_mut_ptr() as usize;
         let g_ref: &GeometryStore = geom;
         let bvh_ref = &bvh;
+        let segs_ref = &segs;
         let min_d2 = (diag * 1e-3) * (diag * 1e-3);
 
         parallel_for(vc, 512, |s, e| unsafe {
-            let hd = hd_p as *mut f64;
+            let hd = hd_p as *mut f32;
             let tb = tb_p as *mut u32;
-            let fb = fb_p as *mut u32;
+            let fb = fb_p as *mut u16;
             let fd = fd_p as *mut f32;
+            let tk = tk_p as *mut [u16; TOP_K];
+
             for v in s..e {
                 let p = [g_ref.px[v], g_ref.py[v], g_ref.pz[v]];
-                let mut best_vis_d2 = f32::INFINITY;
-                let mut best_vis_b = u32::MAX;
-                let mut best_all_d2 = f32::INFINITY;
-                let mut best_all_b = 0u32;
-                for (b, &(bh, bt)) in bone_segments.iter().enumerate() {
-                    let (d2, closest) = point_to_segment_closest(p, bh, bt);
-                    if d2 < best_all_d2 {
-                        best_all_d2 = d2;
-                        best_all_b = b as u32;
-                    }
-                    if d2 >= best_vis_d2 {
-                        continue;
-                    }
-                    let visible = if !use_vis || d2 < 1e-10 {
-                        true
-                    } else {
-                        let dist = d2.sqrt();
-                        let inv = 1.0 / dist;
-                        let dir = [(closest[0] - p[0]) * inv, (closest[1] - p[1]) * inv, (closest[2] - p[2]) * inv];
-                        let eps = (dist * 0.015).max(diag * 2e-4).min(dist * 0.25);
-                        let orig = [p[0] + dir[0] * eps, p[1] + dir[1] * eps, p[2] + dir[2] * eps];
-                        let t_max = (dist - eps * 1.5).max(1e-5);
-                        !bvh_ref.any_hit(orig, dir, t_max)
-                    };
-                    if visible {
-                        best_vis_d2 = d2;
-                        best_vis_b = b as u32;
+                let mut cand_d2 = [f32::INFINITY; TOP_K];
+                let mut cand_b = [u16::MAX; TOP_K];
+                let mut cand_pt = [[0.0f32; 3]; TOP_K];
+                let mut worst_slot = 0usize;
+                let mut worst_d2 = f32::INFINITY;
+
+                for (b, seg) in segs_ref.iter().enumerate() {
+                    let (d2, closest) = seg.closest_point(p);
+                    if d2 < worst_d2 {
+                        cand_d2[worst_slot] = d2;
+                        cand_b[worst_slot] = b as u16;
+                        cand_pt[worst_slot] = closest;
+                        let mut new_w = 0usize;
+                        let mut new_wd2 = cand_d2[0];
+                        for k in 1..k_eff {
+                            if cand_d2[k] > new_wd2 {
+                                new_wd2 = cand_d2[k];
+                                new_w = k;
+                            }
+                        }
+                        worst_slot = new_w;
+                        worst_d2 = new_wd2;
                     }
                 }
-                *fb.add(v) = best_all_b;
-                *fd.add(v) = best_all_d2;
+
+                // Insertion sort small Top-K candidates by ascending squared distance (<= 8 items).
+                for i in 1..k_eff {
+                    let kd = cand_d2[i];
+                    let kb = cand_b[i];
+                    let kp = cand_pt[i];
+                    let mut j = i;
+                    while j > 0 && cand_d2[j - 1] > kd {
+                        cand_d2[j] = cand_d2[j - 1];
+                        cand_b[j] = cand_b[j - 1];
+                        cand_pt[j] = cand_pt[j - 1];
+                        j -= 1;
+                    }
+                    cand_d2[j] = kd;
+                    cand_b[j] = kb;
+                    cand_pt[j] = kp;
+                }
+
+                *fb.add(v) = cand_b[0];
+                *fd.add(v) = cand_d2[0];
+                *tk.add(v) = cand_b;
+
+                // Test line-of-sight in ascending distance order: first visible bone is guaranteed nearest visible!
+                let mut best_vis_b = u32::MAX;
+                let mut best_vis_d2 = f32::INFINITY;
+                for k in 0..k_eff {
+                    let d2 = cand_d2[k];
+                    if !use_vis || d2 < 1e-10 {
+                        best_vis_b = cand_b[k] as u32;
+                        best_vis_d2 = d2;
+                        break;
+                    }
+                    if is_bone_point_visible(bvh_ref, p, cand_pt[k], d2, diag) {
+                        best_vis_b = cand_b[k] as u32;
+                        best_vis_d2 = d2;
+                        break;
+                    }
+                }
+                // Rare fallback: if all Top-K nearest bones were occluded and more bones exist, scan remaining.
+                if best_vis_b == u32::MAX && use_vis && nb > k_eff {
+                    for (b, seg) in segs_ref.iter().enumerate() {
+                        let (d2, closest) = seg.closest_point(p);
+                        if d2 >= best_vis_d2 {
+                            continue;
+                        }
+                        if d2 < 1e-10 || is_bone_point_visible(bvh_ref, p, closest, d2, diag) {
+                            best_vis_d2 = d2;
+                            best_vis_b = b as u32;
+                        }
+                    }
+                }
                 if best_vis_b != u32::MAX {
                     *tb.add(v) = best_vis_b;
-                    *hd.add(v) = 1.0 / (best_vis_d2.max(min_d2) as f64);
+                    *hd.add(v) = 1.0 / best_vis_d2.max(min_d2);
                 }
             }
         });
 
-        // 3. Build CSR clamped cotangent Laplacian `L_cot` + heat diagonal `H` (strict M-matrix: all weights in [0, 1]!).
-        let mut adj_lists: Vec<Vec<u32>> = vec![Vec::new(); vc];
-        for t in 0..tc {
-            let b = t * 3;
-            let tri = [geom.tri_indices[b], geom.tri_indices[b + 1], geom.tri_indices[b + 2]];
-            for k in 0..3 {
-                let u = tri[k];
-                let v = tri[(k + 1) % 3];
-                adj_lists[u as usize].push(v);
-                adj_lists[v as usize].push(u);
-            }
-        }
-        // Per-component visibility fallback: if ANY disconnected component (e.g. eyeball, floating armor,
-        // or multi-part pebble monster piece) has ZERO line-of-sight visible vertices, bind that component
-        // via nearest bone so it never receives all-zero weights while preserving visibility isolation elsewhere!
+        // 3. Build flat CSR adjacency with zero per-vertex Vec allocations (2-pass counting sort).
+        let (row_ptr, col_idx, diag_pos) = build_flat_csr(vc, &geom.tri_indices);
+
+        // Per-component visibility fallback: bind disconnected occluded components via nearest bone.
         let mut comp_visited = vec![false; vc];
         let mut comp_verts: Vec<usize> = Vec::new();
         let mut comp_queue: Vec<usize> = Vec::new();
@@ -420,8 +464,10 @@ impl SkinData {
                 if target_bone[u] != u32::MAX {
                     comp_has_vis = true;
                 }
-                for &nb in &adj_lists[u] {
-                    let nbu = nb as usize;
+                let s = row_ptr[u] as usize;
+                let e = row_ptr[u + 1] as usize;
+                for &nb_v in &col_idx[s..e] {
+                    let nbu = nb_v as usize;
                     if !comp_visited[nbu] {
                         comp_visited[nbu] = true;
                         comp_queue.push(nbu);
@@ -430,46 +476,37 @@ impl SkinData {
             }
             if !comp_has_vis {
                 for &u in &comp_verts {
-                    target_bone[u] = fallback_bone[u];
-                    h_diag[u] = 1.0 / (fallback_d2[u].max(min_d2) as f64);
+                    target_bone[u] = fallback_bone[u] as u32;
+                    h_diag[u] = 1.0 / fallback_d2[u].max(min_d2);
                 }
             }
         }
-        let mut row_ptr = Vec::with_capacity(vc + 1);
-        let mut col_idx = Vec::with_capacity(vc * 8);
-        let mut diag_pos = vec![0u32; vc];
-        row_ptr.push(0u32);
-        for i in 0..vc {
-            let list = &mut adj_lists[i];
-            list.push(i as u32);
-            list.sort_unstable();
-            list.dedup();
-            for &nb_v in list.iter() {
-                if nb_v == i as u32 { diag_pos[i] = col_idx.len() as u32; }
-                col_idx.push(nb_v);
-            }
-            row_ptr.push(col_idx.len() as u32);
-        }
-        let nnz = col_idx.len();
-        let mut a_val = vec![0.0f64; nnz];
-        let mut v_area = vec![0.0f64; vc];
 
-        // Scale diffusion strength by `smooth_iterations` (default ~6 -> standard Baran & Popovic balance).
-        let diff_scale = ((smooth_iterations.max(1) as f64) / 6.0).clamp(0.15, 6.0);
+        // Assemble clamped cotangent Laplacian `L_cot` + Voronoi-scaled heat diagonal `H`.
+        let nnz = col_idx.len();
+        let mut a_val = vec![0.0f32; nnz];
+        let mut v_area = vec![0.0f32; vc];
+        let diff_scale = ((smooth_iterations.max(1) as f32) / 6.0).clamp(0.15, 6.0);
         for t in 0..tc {
             let b = t * 3;
-            let tri = [geom.tri_indices[b] as usize, geom.tri_indices[b + 1] as usize, geom.tri_indices[b + 2] as usize];
-            let p0 = [geom.px[tri[0]] as f64, geom.py[tri[0]] as f64, geom.pz[tri[0]] as f64];
-            let p1 = [geom.px[tri[1]] as f64, geom.py[tri[1]] as f64, geom.pz[tri[1]] as f64];
-            let p2 = [geom.px[tri[2]] as f64, geom.py[tri[2]] as f64, geom.pz[tri[2]] as f64];
+            let tri = [
+                geom.tri_indices[b] as usize,
+                geom.tri_indices[b + 1] as usize,
+                geom.tri_indices[b + 2] as usize,
+            ];
+            let p0 = [geom.px[tri[0]], geom.py[tri[0]], geom.pz[tri[0]]];
+            let p1 = [geom.px[tri[1]], geom.py[tri[1]], geom.pz[tri[1]]];
+            let p2 = [geom.px[tri[2]], geom.py[tri[2]], geom.pz[tri[2]]];
             let e01 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
             let e02 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
             let cx = e01[1] * e02[2] - e01[2] * e02[1];
             let cy = e01[2] * e02[0] - e01[0] * e02[2];
             let cz = e01[0] * e02[1] - e01[1] * e02[0];
             let area = 0.5 * (cx * cx + cy * cy + cz * cz).sqrt();
-            if area < 1e-14 { continue; }
-            let a_third = area / 3.0;
+            if area < 1e-12 {
+                continue;
+            }
+            let a_third = area * (1.0 / 3.0);
             v_area[tri[0]] += a_third;
             v_area[tri[1]] += a_third;
             v_area[tri[2]] += a_third;
@@ -478,159 +515,349 @@ impl SkinData {
             for k in 0..3 {
                 let i = tri[k];
                 let j = tri[(k + 1) % 3];
-                let opp = tri[(k + 2) % 3];
-                let u = [pts[k][0] - pts[(k + 2) % 3][0], pts[k][1] - pts[(k + 2) % 3][1], pts[k][2] - pts[(k + 2) % 3][2]];
-                let v = [pts[(k + 1) % 3][0] - pts[(k + 2) % 3][0], pts[(k + 1) % 3][1] - pts[(k + 2) % 3][1], pts[(k + 1) % 3][2] - pts[(k + 2) % 3][2]];
-                let _ = opp;
+                let opp = pts[(k + 2) % 3];
+                let u = [pts[k][0] - opp[0], pts[k][1] - opp[1], pts[k][2] - opp[2]];
+                let v = [pts[(k + 1) % 3][0] - opp[0], pts[(k + 1) % 3][1] - opp[1], pts[(k + 1) % 3][2] - opp[2]];
                 let dot = u[0] * v[0] + u[1] * v[1] + u[2] * v[2];
                 let crx = u[1] * v[2] - u[2] * v[1];
                 let cry = u[2] * v[0] - u[0] * v[2];
                 let crz = u[0] * v[1] - u[1] * v[0];
                 let cr = (crx * crx + cry * cry + crz * crz).sqrt().max(1e-12);
-                // Clamped >= 0.02 guarantees strict M-matrix (no negative weights!) and good conditioning.
                 let w = (0.5 * (dot / cr).clamp(0.02, 50.0)) * diff_scale;
 
                 let si = row_ptr[i] as usize;
                 let ei = row_ptr[i + 1] as usize;
-                if let Ok(off) = col_idx[si..ei].binary_search(&(j as u32)) {
-                    a_val[si + off] -= w;
+                for pos in si..ei {
+                    if col_idx[pos] == j as u32 {
+                        a_val[pos] -= w;
+                        break;
+                    }
                 }
                 a_val[diag_pos[i] as usize] += w;
 
                 let sj = row_ptr[j] as usize;
                 let ej = row_ptr[j + 1] as usize;
-                if let Ok(off) = col_idx[sj..ej].binary_search(&(i as u32)) {
-                    a_val[sj + off] -= w;
+                for pos in sj..ej {
+                    if col_idx[pos] == i as u32 {
+                        a_val[pos] -= w;
+                        break;
+                    }
                 }
                 a_val[diag_pos[j] as usize] += w;
             }
         }
 
-        // Normalize Voronoi area weights so `H_v = v_area[v] * h_diag[v]` matches exact Baran & Popovic scaling!
-        let mut h_scaled = vec![0.0f64; vc];
-        let mut inv_diag = vec![1.0f64; vc];
-        let mean_area = (v_area.iter().sum::<f64>() / vc.max(1) as f64).max(1e-8);
+        let mut h_scaled = vec![0.0f32; vc];
+        let mean_area = (v_area.iter().map(|&a| a as f64).sum::<f64>() / vc.max(1) as f64).max(1e-8) as f32;
         for i in 0..vc {
-            let va = if v_area[i] > 1e-14 { v_area[i] } else { mean_area };
+            let va = if v_area[i] > 1e-12 { v_area[i] } else { mean_area };
             let hs = va * h_diag[i];
             h_scaled[i] = hs;
-            let dpos = diag_pos[i] as usize;
-            a_val[dpos] += hs + 1e-10;
-            inv_diag[i] = 1.0 / a_val[dpos].max(1e-18);
+            a_val[diag_pos[i] as usize] += hs + 1e-8;
         }
 
-        // 4. Solve `(L_cot + H) * W_b = H * p_b` for every bone in parallel via `f64` SSOR-PCG!
-        let mut dense = vec![0.0f32; vc * nb];
-        let dense_p = dense.as_mut_ptr() as usize;
+        // 4. Bucket heated seed vertices `S_b` and Top-K candidate vertices per bone in O(V * K) flat CSR!
+        let mut seed_counts = vec![0u32; nb];
+        let mut cand_counts = vec![0u32; nb];
+        for v in 0..vc {
+            let tb = target_bone[v] as usize;
+            if tb < nb {
+                seed_counts[tb] += 1;
+            }
+            for &cb in &top_k_bones[v][..k_eff] {
+                if (cb as usize) < nb {
+                    cand_counts[cb as usize] += 1;
+                }
+            }
+        }
+        let (seed_ptr, mut seed_write) = exclusive_prefix_u32(&seed_counts);
+        let mut seed_verts = vec![0u32; *seed_ptr.last().unwrap_or(&0) as usize];
+        let (cand_ptr, mut cand_write) = exclusive_prefix_u32(&cand_counts);
+        let mut cand_verts = vec![0u32; *cand_ptr.last().unwrap_or(&0) as usize];
+        for v in 0..vc {
+            let vu = v as u32;
+            let tb = target_bone[v] as usize;
+            if tb < nb {
+                seed_verts[seed_write[tb] as usize] = vu;
+                seed_write[tb] += 1;
+            }
+            for &cb in &top_k_bones[v][..k_eff] {
+                let cbu = cb as usize;
+                if cbu < nb {
+                    cand_verts[cand_write[cbu] as usize] = vu;
+                    cand_write[cbu] += 1;
+                }
+            }
+        }
+
+        // 5. Solve `(L_cot + H) * W_b = H * p_b` per bone on its L2-cache-resident active subgraph in parallel!
+        let mut bone_sparse: Vec<Vec<(u32, f32)>> = vec![Vec::new(); nb];
+        let bs_p = bone_sparse.as_mut_ptr() as usize;
         let rp = &row_ptr;
         let ci = &col_idx;
         let dp = &diag_pos;
         let av = &a_val;
-        let id = &inv_diag;
         let hs_ref = &h_scaled;
         let tb_ref = &target_bone;
+        let sp_ref = &seed_ptr;
+        let sv_ref = &seed_verts;
+        let cp_ref = &cand_ptr;
+        let cv_ref = &cand_verts;
+        let full_comp = nb <= TOP_K;
 
         parallel_for(nb, 1, |b0, b1| {
-            let mut x = vec![0.0f64; vc];
-            let mut r = vec![0.0f64; vc];
-            let mut z = vec![0.0f64; vc];
-            let mut p = vec![0.0f64; vc];
-            let mut ap = vec![0.0f64; vc];
-
-            let apply_ssor = |r_in: &[f64], z_out: &mut [f64]| {
-                for i in 0..vc {
-                    let s = rp[i] as usize;
-                    let dpos = dp[i] as usize;
-                    let mut sum = r_in[i];
-                    for idx in s..dpos {
-                        sum -= av[idx] * z_out[ci[idx] as usize];
-                    }
-                    z_out[i] = sum * id[i];
-                }
-                for i in (0..vc).rev() {
-                    let dpos = dp[i] as usize;
-                    let e = rp[i + 1] as usize;
-                    let mut sum = av[dpos] * z_out[i];
-                    for idx in (dpos + 1)..e {
-                        sum -= av[idx] * z_out[ci[idx] as usize];
-                    }
-                    z_out[i] = sum * id[i];
-                }
-            };
+            let mut global_to_local = vec![u32::MAX; vc];
+            let mut cand_stamp = vec![0u32; vc];
+            let mut cur_stamp = 0u32;
+            let mut active = Vec::<u32>::new();
+            let mut l_rp = Vec::<u32>::new();
+            let mut l_ci = Vec::<u32>::new();
+            let mut l_dp = Vec::<u32>::new();
+            let mut l_av = Vec::<f32>::new();
+            let mut l_id = Vec::<f32>::new();
+            let mut x = Vec::<f32>::new();
+            let mut r = Vec::<f32>::new();
+            let mut z = Vec::<f32>::new();
+            let mut p = Vec::<f32>::new();
+            let mut ap = Vec::<f32>::new();
 
             for b in b0..b1 {
-                x.fill(0.0);
+                let s0 = sp_ref[b] as usize;
+                let s1 = sp_ref[b + 1] as usize;
+                if s0 == s1 {
+                    continue;
+                }
+                active.clear();
+                cur_stamp = cur_stamp.wrapping_add(1);
+                if cur_stamp == 0 {
+                    cand_stamp.fill(0);
+                    cur_stamp = 1;
+                }
+                if !full_comp {
+                    let c0 = cp_ref[b] as usize;
+                    let c1 = cp_ref[b + 1] as usize;
+                    for &v in &cv_ref[c0..c1] {
+                        cand_stamp[v as usize] = cur_stamp;
+                    }
+                }
+                // Geodesic BFS from heated seeds `S_b`, staying inside Top-K reach (plus occluded `h == 0` pockets).
+                for &sv in &sv_ref[s0..s1] {
+                    let su = sv as usize;
+                    if global_to_local[su] == u32::MAX {
+                        global_to_local[su] = active.len() as u32;
+                        active.push(sv);
+                    }
+                }
+                let mut q_head = 0usize;
+                while q_head < active.len() {
+                    let u = active[q_head] as usize;
+                    q_head += 1;
+                    let rs = rp[u] as usize;
+                    let re = rp[u + 1] as usize;
+                    for &nb_v in &ci[rs..re] {
+                        let nbu = nb_v as usize;
+                        if global_to_local[nbu] != u32::MAX {
+                            continue;
+                        }
+                        if full_comp || cand_stamp[nbu] == cur_stamp || hs_ref[nbu] == 0.0 {
+                            global_to_local[nbu] = active.len() as u32;
+                            active.push(nb_v);
+                        }
+                    }
+                }
+
+                // Extract compact local CSR on `0..m` (strictly SPD M-matrix with zero Dirichlet outside `active`).
+                let m = active.len();
+                l_rp.clear();
+                l_ci.clear();
+                l_dp.clear();
+                l_av.clear();
+                l_id.clear();
+                l_rp.reserve(m + 1);
+                l_dp.reserve(m);
+                l_id.reserve(m);
+                l_rp.push(0);
+                for li in 0..m {
+                    let gv = active[li] as usize;
+                    let rs = rp[gv] as usize;
+                    let re = rp[gv + 1] as usize;
+                    let row_start = l_ci.len();
+                    let mut d_val = av[dp[gv] as usize];
+                    for idx in rs..re {
+                        let ng = ci[idx] as usize;
+                        let nl = global_to_local[ng];
+                        if nl != u32::MAX {
+                            if nl == li as u32 {
+                                d_val = av[idx];
+                            }
+                            l_ci.push(nl);
+                            l_av.push(av[idx]);
+                        }
+                    }
+                    // Sort tiny row (~7 entries) by ascending local col index so `s..dpos` is strictly lower-triangular for SSOR!
+                    let row_end = l_ci.len();
+                    for a in (row_start + 1)..row_end {
+                        let kc = l_ci[a];
+                        let kv = l_av[a];
+                        let mut b_pos = a;
+                        while b_pos > row_start && l_ci[b_pos - 1] > kc {
+                            l_ci[b_pos] = l_ci[b_pos - 1];
+                            l_av[b_pos] = l_av[b_pos - 1];
+                            b_pos -= 1;
+                        }
+                        l_ci[b_pos] = kc;
+                        l_av[b_pos] = kv;
+                    }
+                    let mut d_pos = row_start as u32;
+                    for pos in row_start..row_end {
+                        if l_ci[pos] == li as u32 {
+                            d_pos = pos as u32;
+                            break;
+                        }
+                    }
+                    l_dp.push(d_pos);
+                    l_id.push(1.0 / d_val.max(1e-18));
+                    l_rp.push(row_end as u32);
+                }
+
+                // Solve local SPD system via SSOR-PCG (L2-cache-resident working vectors).
+                x.clear();
+                x.resize(m, 0.0);
+                r.clear();
+                r.resize(m, 0.0);
+                z.clear();
+                z.resize(m, 0.0);
+                p.clear();
+                p.resize(m, 0.0);
+                ap.clear();
+                ap.resize(m, 0.0);
+
                 let mut b2 = 0.0f64;
-                for i in 0..vc {
-                    let bi = if tb_ref[i] == b as u32 { hs_ref[i] } else { 0.0 };
-                    r[i] = bi;
-                    b2 += bi * bi;
+                for li in 0..m {
+                    let gv = active[li] as usize;
+                    if tb_ref[gv] == b as u32 {
+                        let rhs = hs_ref[gv];
+                        r[li] = rhs;
+                        b2 += (rhs as f64) * (rhs as f64);
+                    }
                 }
                 if b2 > 1e-24 {
-                    apply_ssor(&r, &mut z);
+                    ssor_precond_f32(&l_rp, &l_ci, &l_dp, &l_av, &l_id, &r, &mut z);
                     p.copy_from_slice(&z);
                     let mut rz = 0.0f64;
-                    for i in 0..vc { rz += r[i] * z[i]; }
-                    let tol2 = (b2 * 1e-10).max(1e-24);
-                    for _ in 0..160 {
+                    for i in 0..m {
+                        rz += (r[i] as f64) * (z[i] as f64);
+                    }
+                    let tol2 = (b2 * 1e-7).max(1e-24);
+                    for _ in 0..96 {
                         let mut pap = 0.0f64;
-                        for i in 0..vc {
-                            let s = rp[i] as usize;
-                            let e = rp[i + 1] as usize;
-                            let mut sum = 0.0f64;
+                        for i in 0..m {
+                            let s = l_rp[i] as usize;
+                            let e = l_rp[i + 1] as usize;
+                            let mut sum = 0.0f32;
                             for idx in s..e {
-                                sum += av[idx] * p[ci[idx] as usize];
+                                sum += l_av[idx] * p[l_ci[idx] as usize];
                             }
                             ap[i] = sum;
-                            pap += p[i] * sum;
+                            pap += (p[i] as f64) * (sum as f64);
                         }
-                        if pap <= 1e-28 { break; }
-                        let alpha = rz / pap;
+                        if pap <= 1e-28 {
+                            break;
+                        }
+                        let alpha = (rz / pap) as f32;
                         let mut r2 = 0.0f64;
-                        for i in 0..vc {
+                        for i in 0..m {
                             x[i] += alpha * p[i];
-                            r[i] -= alpha * ap[i];
-                            r2 += r[i] * r[i];
+                            let ri = r[i] - alpha * ap[i];
+                            r[i] = ri;
+                            r2 += (ri as f64) * (ri as f64);
                         }
-                        if r2 <= tol2 { break; }
-                        apply_ssor(&r, &mut z);
+                        if r2 <= tol2 {
+                            break;
+                        }
+                        ssor_precond_f32(&l_rp, &l_ci, &l_dp, &l_av, &l_id, &r, &mut z);
                         let mut new_rz = 0.0f64;
-                        for i in 0..vc { new_rz += r[i] * z[i]; }
-                        let beta = if rz > 1e-28 { new_rz / rz } else { 0.0 };
-                        for i in 0..vc { p[i] = z[i] + beta * p[i]; }
+                        for i in 0..m {
+                            new_rz += (r[i] as f64) * (z[i] as f64);
+                        }
+                        let beta = if rz > 1e-28 { (new_rz / rz) as f32 } else { 0.0 };
+                        for i in 0..m {
+                            p[i] = z[i] + beta * p[i];
+                        }
                         rz = new_rz;
                     }
                 }
-                unsafe {
-                    let dst = dense_p as *mut f32;
-                    for i in 0..vc {
-                        *dst.add(i * nb + b) = (x[i] as f32).clamp(0.0, 1.0);
+
+                let mut out_b = Vec::with_capacity(m);
+                for li in 0..m {
+                    let gv = active[li];
+                    global_to_local[gv as usize] = u32::MAX;
+                    let val = x[li];
+                    if val.is_finite() && val > 1e-5 {
+                        out_b.push((gv, val.min(1.0)));
                     }
+                }
+                unsafe {
+                    *(bs_p as *mut Vec<(u32, f32)>).add(b) = out_b;
                 }
             }
         });
 
-        // 5. Keep normalized top-4 influences per vertex (falling back to nearest bone on isolated unheated islands)!
+        // 6. Stream sparse bone solutions directly into top-4 influences (zero `V * B` dense allocation!).
         let mut idx4 = vec![[0u16; 4]; vc];
         let mut wts4 = vec![[0.0f32; 4]; vc];
-        for v in 0..vc {
-            let mut pairs: Vec<(u16, f32)> = (0..nb).map(|b| (b as u16, dense[v * nb + b])).collect();
-            pairs.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-            let mut sum = 0.0f32;
-            for k in 0..nb.min(4) {
-                idx4[v][k] = pairs[k].0;
-                wts4[v][k] = pairs[k].1;
-                sum += pairs[k].1;
-            }
-            if sum > 1e-6 {
-                for k in 0..4 {
-                    wts4[v][k] /= sum;
+        for (b, entries) in bone_sparse.iter().enumerate() {
+            let bid = b as u16;
+            for &(v, w) in entries {
+                let vu = v as usize;
+                let row_w = &mut wts4[vu];
+                let row_b = &mut idx4[vu];
+                let mut min_k = 0usize;
+                let mut min_w = row_w[0];
+                for k in 1..4 {
+                    if row_w[k] < min_w {
+                        min_w = row_w[k];
+                        min_k = k;
+                    }
                 }
-            } else {
-                idx4[v][0] = fallback_bone[v] as u16;
-                wts4[v][0] = 1.0;
+                if w > min_w {
+                    row_w[min_k] = w;
+                    row_b[min_k] = bid;
+                }
             }
         }
+
+        // Normalize and sort top-4 descending in parallel (falling back to nearest bone on unheated islands).
+        let idx_p = idx4.as_mut_ptr() as usize;
+        let wts_p = wts4.as_mut_ptr() as usize;
+        let fb_ref = &fallback_bone;
+        parallel_for(vc, 4096, |s, e| unsafe {
+            let di = idx_p as *mut [u16; 4];
+            let dw = wts_p as *mut [f32; 4];
+            for v in s..e {
+                let row_b = &mut *di.add(v);
+                let row_w = &mut *dw.add(v);
+                let sum = row_w[0] + row_w[1] + row_w[2] + row_w[3];
+                if sum > 1e-6 {
+                    let inv = 1.0 / sum;
+                    for k in 0..4 {
+                        row_w[k] *= inv;
+                    }
+                    for a in 0..3 {
+                        for b_idx in (a + 1)..4 {
+                            if row_w[b_idx] > row_w[a] {
+                                row_w.swap(a, b_idx);
+                                row_b.swap(a, b_idx);
+                            }
+                        }
+                    }
+                } else {
+                    *row_b = [fb_ref[v], 0, 0, 0];
+                    *row_w = [1.0, 0.0, 0.0, 0.0];
+                }
+            }
+        });
+
         attrs.columns.insert((AttrDomain::Vertex, semantic::SKIN_INDICES4.to_string()), AttrColumn::U16x4(idx4));
         attrs.columns.insert((AttrDomain::Vertex, semantic::SKIN_WEIGHTS4.to_string()), AttrColumn::Vec4(wts4));
         true
@@ -677,23 +904,212 @@ impl SkinData {
         }
         cleaned
     }
+
+    /// Remaps `SKIN_INDICES4` / `SKIN_WEIGHTS4` after `deleted_bone` is removed from a skeleton,
+    /// optionally transferring its weight to `fallback_parent` and shifting higher bone IDs down by 1.
+    pub fn remap_weights_after_bone_delete(
+        attrs: &mut AttributeStore,
+        deleted_bone: u16,
+        fallback_parent: Option<u16>,
+    ) -> u32 {
+        let b_key = (AttrDomain::Vertex, semantic::SKIN_INDICES4.to_string());
+        let w_key = (AttrDomain::Vertex, semantic::SKIN_WEIGHTS4.to_string());
+        let Some(mut b_col) = attrs.columns.remove(&b_key) else {
+            return 0;
+        };
+        let Some(mut w_col) = attrs.columns.remove(&w_key) else {
+            attrs.columns.insert(b_key, b_col);
+            return 0;
+        };
+        let remapped_parent = fallback_parent.map(|p| if p > deleted_bone { p - 1 } else { p });
+        let mut touched = 0u32;
+        if let (AttrColumn::U16x4(bones), AttrColumn::Vec4(weights)) = (&mut b_col, &mut w_col) {
+            for v in 0..bones.len().min(weights.len()) {
+                let mut modified = false;
+                let mut removed_w = 0.0f32;
+                for k in 0..4 {
+                    if weights[v][k] > 0.0 && bones[v][k] == deleted_bone {
+                        removed_w += weights[v][k];
+                        weights[v][k] = 0.0;
+                        bones[v][k] = 0;
+                        modified = true;
+                    } else if bones[v][k] > deleted_bone {
+                        bones[v][k] -= 1;
+                        modified = true;
+                    }
+                }
+                if removed_w > 0.0 {
+                    if let Some(parent_id) = remapped_parent {
+                        if let Some(pos) = (0..4).find(|&k| weights[v][k] > 0.0 && bones[v][k] == parent_id) {
+                            weights[v][pos] += removed_w;
+                        } else if let Some(empty) = (0..4).find(|&k| weights[v][k] <= 1e-6) {
+                            bones[v][empty] = parent_id;
+                            weights[v][empty] = removed_w;
+                        }
+                    }
+                    let sum: f32 = weights[v].iter().sum();
+                    if sum > 1e-8 {
+                        let inv = 1.0 / sum;
+                        for w in &mut weights[v] {
+                            *w *= inv;
+                        }
+                    }
+                }
+                if modified {
+                    touched += 1;
+                }
+            }
+        }
+        attrs.columns.insert(b_key, b_col);
+        attrs.columns.insert(w_key, w_col);
+        touched
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PrecompBoneSeg {
+    head: [f32; 3],
+    ab: [f32; 3],
+    inv_ab2: f32,
+}
+
+impl PrecompBoneSeg {
+    #[inline]
+    fn closest_point(self, p: [f32; 3]) -> (f32, [f32; 3]) {
+        let apx = p[0] - self.head[0];
+        let apy = p[1] - self.head[1];
+        let apz = p[2] - self.head[2];
+        let t = ((apx * self.ab[0] + apy * self.ab[1] + apz * self.ab[2]) * self.inv_ab2).clamp(0.0, 1.0);
+        let cx = self.head[0] + self.ab[0] * t;
+        let cy = self.head[1] + self.ab[1] * t;
+        let cz = self.head[2] + self.ab[2] * t;
+        let dx = p[0] - cx;
+        let dy = p[1] - cy;
+        let dz = p[2] - cz;
+        (dx * dx + dy * dy + dz * dz, [cx, cy, cz])
+    }
 }
 
 #[inline]
-fn point_to_segment_closest(p: [f32; 3], a: [f32; 3], b: [f32; 3]) -> (f32, [f32; 3]) {
-    let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
-    let ap = [p[0] - a[0], p[1] - a[1], p[2] - a[2]];
-    let ab2 = ab[0] * ab[0] + ab[1] * ab[1] + ab[2] * ab[2];
-    let t = if ab2 > 1e-12 {
-        ((ap[0] * ab[0] + ap[1] * ab[1] + ap[2] * ab[2]) / ab2).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let c = [a[0] + ab[0] * t, a[1] + ab[1] * t, a[2] + ab[2] * t];
-    let dx = p[0] - c[0];
-    let dy = p[1] - c[1];
-    let dz = p[2] - c[2];
-    (dx * dx + dy * dy + dz * dz, c)
+fn is_bone_point_visible(bvh: &crate::ray_bvh::RayBvh, p: [f32; 3], closest: [f32; 3], d2: f32, diag: f32) -> bool {
+    let dist = d2.sqrt();
+    let inv = 1.0 / dist;
+    let dir = [(closest[0] - p[0]) * inv, (closest[1] - p[1]) * inv, (closest[2] - p[2]) * inv];
+    let eps = (dist * 0.015).max(diag * 2e-4).min(dist * 0.25);
+    let orig = [p[0] + dir[0] * eps, p[1] + dir[1] * eps, p[2] + dir[2] * eps];
+    let t_max = (dist - eps * 1.5).max(1e-5);
+    !bvh.any_hit(orig, dir, t_max)
+}
+
+#[inline]
+fn max_bone_index(idx: &[[u16; 4]]) -> usize {
+    let mut m0 = 0u16;
+    let mut m1 = 0u16;
+    let mut m2 = 0u16;
+    let mut m3 = 0u16;
+    for row in idx {
+        m0 = m0.max(row[0]);
+        m1 = m1.max(row[1]);
+        m2 = m2.max(row[2]);
+        m3 = m3.max(row[3]);
+    }
+    m0.max(m1).max(m2.max(m3)) as usize
+}
+
+fn exclusive_prefix_u32(counts: &[u32]) -> (Vec<u32>, Vec<u32>) {
+    let mut ptr = Vec::with_capacity(counts.len() + 1);
+    let mut write = Vec::with_capacity(counts.len());
+    let mut sum = 0u32;
+    ptr.push(0);
+    for &c in counts {
+        write.push(sum);
+        sum += c;
+        ptr.push(sum);
+    }
+    (ptr, write)
+}
+
+/// Builds a sorted, deduplicated flat CSR vertex-adjacency graph (including self-diagonal) with zero per-vertex Vecs.
+fn build_flat_csr(vc: usize, tri_indices: &[u32]) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
+    let mut deg = vec![1u32; vc];
+    let tc = tri_indices.len() / 3;
+    for t in 0..tc {
+        let b = t * 3;
+        deg[tri_indices[b] as usize] += 2;
+        deg[tri_indices[b + 1] as usize] += 2;
+        deg[tri_indices[b + 2] as usize] += 2;
+    }
+    let (raw_ptr, mut write) = exclusive_prefix_u32(&deg);
+    let mut raw_cols = vec![0u32; *raw_ptr.last().unwrap_or(&0) as usize];
+    for v in 0..vc {
+        raw_cols[write[v] as usize] = v as u32;
+        write[v] += 1;
+    }
+    for t in 0..tc {
+        let b = t * 3;
+        let tri = [tri_indices[b], tri_indices[b + 1], tri_indices[b + 2]];
+        for k in 0..3 {
+            let u = tri[k];
+            let v = tri[(k + 1) % 3];
+            raw_cols[write[u as usize] as usize] = v;
+            write[u as usize] += 1;
+            raw_cols[write[v as usize] as usize] = u;
+            write[v as usize] += 1;
+        }
+    }
+    let mut row_ptr = Vec::with_capacity(vc + 1);
+    let mut col_idx = Vec::with_capacity(raw_cols.len() / 2 + vc);
+    let mut diag_pos = vec![0u32; vc];
+    row_ptr.push(0u32);
+    for i in 0..vc {
+        let s = raw_ptr[i] as usize;
+        let e = raw_ptr[i + 1] as usize;
+        let slice = &mut raw_cols[s..e];
+        slice.sort_unstable();
+        let mut prev = u32::MAX;
+        for &nb_v in slice.iter() {
+            if nb_v != prev {
+                if nb_v == i as u32 {
+                    diag_pos[i] = col_idx.len() as u32;
+                }
+                col_idx.push(nb_v);
+                prev = nb_v;
+            }
+        }
+        row_ptr.push(col_idx.len() as u32);
+    }
+    (row_ptr, col_idx, diag_pos)
+}
+
+#[inline]
+fn ssor_precond_f32(
+    rp: &[u32],
+    ci: &[u32],
+    dp: &[u32],
+    av: &[f32],
+    id: &[f32],
+    r_in: &[f32],
+    z_out: &mut [f32],
+) {
+    let m = id.len();
+    for i in 0..m {
+        let s = rp[i] as usize;
+        let dpos = dp[i] as usize;
+        let mut sum = r_in[i];
+        for idx in s..dpos {
+            sum -= av[idx] * z_out[ci[idx] as usize];
+        }
+        z_out[i] = sum * id[i];
+    }
+    for i in (0..m).rev() {
+        let dpos = dp[i] as usize;
+        let e = rp[i + 1] as usize;
+        let mut sum = av[dpos] * z_out[i];
+        for idx in (dpos + 1)..e {
+            sum -= av[idx] * z_out[ci[idx] as usize];
+        }
+        z_out[i] = sum * id[i];
+    }
 }
 
 #[cfg(test)]
@@ -742,5 +1158,228 @@ mod tests {
         shifted.tx = 10.0;
         assert!(skin.evaluate_lbs(&mut geom, &attrs, &mut dirty, &[shifted]));
         assert!(geom.aabb.max[0] > 9.5, "LBS deformation must update geom.aabb (got max_x={})", geom.aabb.max[0]);
+    }
+
+    #[test]
+    fn lbs_and_dqs_deform_mesh_accurately_with_skeleton_pose() {
+        let mut mesh_lbs = crate::primitives::make_cylinder(0.3, 2.0, 12, true);
+        let mut skel = crate::rigging::Skeleton::new("ArmRig");
+        let b0 = skel.add_bone("Upper", None, [0.0, -1.0, 0.0], [0.0, 0.0, 0.0], 0.0);
+        let b1 = skel.add_bone("Lower", Some(b0), [0.0, 0.0, 0.0], [0.0, 1.0, 0.0], 0.0);
+        assert!(skel.compute_heat_weights(&mut mesh_lbs.geom, &mut mesh_lbs.attrs, 6));
+        mesh_lbs.skin.capture_rest_pose(&mesh_lbs.geom);
+
+        let mut mesh_dqs = mesh_lbs.clone();
+
+        // Bend lower bone 90 degrees around Z so top vertices swing toward +X.
+        skel.bones[b1 as usize].pose_rotation =
+            crate::rigging::quat_from_axis_angle([0.0, 0.0, 1.0], -std::f32::consts::FRAC_PI_2);
+        let pose = skel.evaluate();
+
+        assert!(mesh_lbs.skin.evaluate_lbs(&mut mesh_lbs.geom, &mesh_lbs.attrs, &mut mesh_lbs.dirty, &pose.skin_lbs));
+        assert!(mesh_dqs.skin.evaluate_dqs(&mut mesh_dqs.geom, &mesh_dqs.attrs, &mut mesh_dqs.dirty, &pose.skin_dqs));
+
+        for i in 0..mesh_lbs.geom.vertex_count() {
+            assert!(mesh_lbs.geom.px[i].is_finite() && mesh_lbs.geom.py[i].is_finite() && mesh_lbs.geom.pz[i].is_finite());
+            assert!(mesh_dqs.geom.px[i].is_finite() && mesh_dqs.geom.py[i].is_finite() && mesh_dqs.geom.pz[i].is_finite());
+        }
+        assert!(mesh_lbs.geom.aabb.max[0] > 0.7, "LBS top vertices should swing to +X (max_x={})", mesh_lbs.geom.aabb.max[0]);
+        assert!(mesh_dqs.geom.aabb.max[0] > 0.7, "DQS top vertices should swing to +X (max_x={})", mesh_dqs.geom.aabb.max[0]);
+    }
+
+    #[test]
+    fn remap_weights_after_bone_delete_transfers_to_parent_and_normalizes() {
+        let mut attrs = AttributeStore::default();
+        SkinData::ensure_weight_columns(&mut attrs, 2);
+        if let Some(AttrColumn::U16x4(b)) = attrs.get_mut(AttrDomain::Vertex, semantic::SKIN_INDICES4) {
+            b[0] = [0, 1, 2, 0];
+            b[1] = [1, 2, 0, 0];
+        }
+        if let Some(AttrColumn::Vec4(w)) = attrs.get_mut(AttrDomain::Vertex, semantic::SKIN_WEIGHTS4) {
+            w[0] = [0.2, 0.5, 0.3, 0.0];
+            w[1] = [0.6, 0.4, 0.0, 0.0];
+        }
+        let touched = SkinData::remap_weights_after_bone_delete(&mut attrs, 1, Some(0));
+        assert_eq!(touched, 2);
+        let Some(AttrColumn::U16x4(b)) = attrs.get(AttrDomain::Vertex, semantic::SKIN_INDICES4) else { panic!() };
+        let Some(AttrColumn::Vec4(w)) = attrs.get(AttrDomain::Vertex, semantic::SKIN_WEIGHTS4) else { panic!() };
+        // Vertex 0: bone 0 merges 0.2 + 0.5 = 0.7, bone 2 shifts to bone 1 with 0.3.
+        assert!((w[0].iter().sum::<f32>() - 1.0).abs() < 1e-5);
+        assert!((crate::weight_paint::get_vertex_group_weight(b, w, 0, 0) - 0.7).abs() < 1e-5);
+        assert!((crate::weight_paint::get_vertex_group_weight(b, w, 0, 1) - 0.3).abs() < 1e-5);
+        // Vertex 1: bone 1 transferred to bone 0 (0.6), bone 2 shifts to bone 1 (0.4).
+        assert!((crate::weight_paint::get_vertex_group_weight(b, w, 1, 0) - 0.6).abs() < 1e-5);
+        assert!((crate::weight_paint::get_vertex_group_weight(b, w, 1, 1) - 0.4).abs() < 1e-5);
+    }
+
+    #[test]
+    fn large_mesh_65k_heat_envelope_dqs_and_weight_paint_scaling() {
+        // Build a manifold 65,536-vertex (131,072-tri) closed 3D surface (torus-like body) for realistic BVH + Laplacian tests.
+        let (rings, segs) = (256usize, 256usize);
+        let vc = rings * segs;
+        let mut geom = GeometryStore::default();
+        geom.px.reserve(vc);
+        geom.py.reserve(vc);
+        geom.pz.reserve(vc);
+        geom.tri_indices.reserve(vc * 6);
+        let major = 2.0f32;
+        let minor = 0.65f32;
+        for r in 0..rings {
+            let theta = (r as f32 / rings as f32) * std::f32::consts::TAU;
+            let (ct, st) = (theta.cos(), theta.sin());
+            for s in 0..segs {
+                let phi = (s as f32 / segs as f32) * std::f32::consts::TAU;
+                let (cp, sp) = (phi.cos(), phi.sin());
+                let rad = major + minor * cp;
+                geom.px.push(rad * ct);
+                geom.py.push(minor * sp);
+                geom.pz.push(rad * st);
+            }
+        }
+        for r in 0..rings {
+            let r1 = (r + 1) % rings;
+            for s in 0..segs {
+                let s1 = (s + 1) % segs;
+                let a = (r * segs + s) as u32;
+                let b = (r1 * segs + s) as u32;
+                let c = (r1 * segs + s1) as u32;
+                let d = (r * segs + s1) as u32;
+                geom.tri_indices.extend_from_slice(&[a, b, c, a, c, d]);
+            }
+        }
+        geom.recompute_normals_full();
+        geom.recompute_aabb();
+        let mut attrs = AttributeStore::default();
+        let mut skin = SkinData::default();
+        let mut dirty = DirtyTracker::default();
+        assert!(vc >= 50_000, "expected >= 50k verts, got {vc}");
+
+        // Build a 48-bone skeleton ring inside the closed 3D volume.
+        let mut skel = crate::rigging::Skeleton::new("ScaleRig48");
+        let nb = 48usize;
+        let mut parent = None;
+        for i in 0..nb {
+            let a0 = (i as f32 / nb as f32) * std::f32::consts::TAU;
+            let a1 = ((i + 1) as f32 / nb as f32) * std::f32::consts::TAU;
+            let h = [major * a0.cos(), 0.0, major * a0.sin()];
+            let t = [major * a1.cos(), 0.0, major * a1.sin()];
+            let id = skel.add_bone(format!("Bone.{i:02}"), parent, h, t, 0.0);
+            parent = Some(id);
+        }
+        assert_eq!(skel.bones.len(), nb);
+
+        let t_env = std::time::Instant::now();
+        assert!(skel.compute_envelope_weights(&geom, &mut attrs));
+        let env_ms = t_env.elapsed().as_secs_f64() * 1000.0;
+
+        let t_heat = std::time::Instant::now();
+        assert!(skel.compute_heat_weights(&mut geom, &mut attrs, 6));
+        let heat_ms = t_heat.elapsed().as_secs_f64() * 1000.0;
+
+        // Verify all vertex weights are finite and sum to 1.0.
+        let Some(AttrColumn::Vec4(wts)) = attrs.get(AttrDomain::Vertex, semantic::SKIN_WEIGHTS4) else {
+            panic!("missing SKIN_WEIGHTS4");
+        };
+        for (v, row) in wts.iter().enumerate() {
+            let s: f32 = row.iter().sum();
+            assert!(row.iter().all(|w| w.is_finite() && *w >= 0.0), "bad weight at {v}: {row:?}");
+            assert!((s - 1.0).abs() < 1e-3, "unnormalized heat weight at {v}: sum={s}");
+        }
+
+        skin.capture_rest_pose(&geom);
+        skel.bones[8].pose_rotation = crate::rigging::quat_from_axis_angle([0.0, 0.0, 1.0], 0.5);
+        let pose = skel.evaluate();
+
+        // Warmup + average 10 frames of DQS and LBS.
+        assert!(skin.evaluate_dqs(&mut geom, &attrs, &mut dirty, &pose.skin_dqs));
+        let t_dqs = std::time::Instant::now();
+        for _ in 0..10 {
+            assert!(skin.evaluate_dqs(&mut geom, &attrs, &mut dirty, &pose.skin_dqs));
+        }
+        let dqs_ms = t_dqs.elapsed().as_secs_f64() * 1000.0 / 10.0;
+
+        let t_lbs = std::time::Instant::now();
+        for _ in 0..10 {
+            assert!(skin.evaluate_lbs(&mut geom, &attrs, &mut dirty, &pose.skin_lbs));
+        }
+        let lbs_ms = t_lbs.elapsed().as_secs_f64() * 1000.0 / 10.0;
+
+        // PBVH build + weight paint dabs (Draw + Blur).
+        let mut pbvh = crate::pbvh::Pbvh::default();
+        pbvh.build(&mut geom, None, &mut attrs, true);
+        geom.ensure_adjacency();
+        let draw_p = crate::weight_paint::WeightBrushParams {
+            kind: crate::weight_paint::WeightBrushKind::Draw,
+            group: 8,
+            radius: 0.35,
+            strength: 0.7,
+            auto_normalize: true,
+            ..Default::default()
+        };
+        let t_dab = std::time::Instant::now();
+        let mut draw_touched = 0u32;
+        for _ in 0..20 {
+            draw_touched += crate::weight_paint::weight_paint_dab(
+                &mut geom,
+                &pbvh,
+                &mut attrs,
+                [major + minor, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0; 3],
+                &draw_p,
+            );
+        }
+        let dab_ms = t_dab.elapsed().as_secs_f64() * 1000.0 / 20.0;
+        assert!(draw_touched > 0);
+
+        let blur_p = crate::weight_paint::WeightBrushParams {
+            kind: crate::weight_paint::WeightBrushKind::Blur,
+            group: 8,
+            radius: 0.35,
+            strength: 0.6,
+            auto_normalize: true,
+            ..Default::default()
+        };
+        let t_blur = std::time::Instant::now();
+        for _ in 0..20 {
+            crate::weight_paint::weight_paint_dab(
+                &mut geom,
+                &pbvh,
+                &mut attrs,
+                [major + minor, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0; 3],
+                &blur_p,
+            );
+        }
+        let blur_ms = t_blur.elapsed().as_secs_f64() * 1000.0 / 20.0;
+
+        let t_sreg = std::time::Instant::now();
+        let mut sreg_touched = 0u32;
+        for _ in 0..20 {
+            sreg_touched += crate::weight_paint::weight_smooth_region(
+                &mut geom,
+                &pbvh,
+                &mut attrs,
+                [major + minor, 0.0, 0.0],
+                0.35,
+                8,
+                0.5,
+                2,
+                0.0,
+                true,
+            );
+        }
+        let sreg_ms = t_sreg.elapsed().as_secs_f64() * 1000.0 / 20.0;
+        assert!(sreg_touched > 0);
+        // PBVH miss must touch 0 vertices (O(log L), never scanning 0..vc).
+        assert_eq!(
+            crate::weight_paint::weight_smooth_region(&mut geom, &pbvh, &mut attrs, [99.0, 99.0, 99.0], 0.35, 8, 0.5, 2, 0.0, true),
+            0
+        );
+
+        eprintln!(
+            "[SCALE {vc} verts x {nb} bones] env={env_ms:.2}ms heat={heat_ms:.2}ms dqs={dqs_ms:.2}ms lbs={lbs_ms:.2}ms draw_dab={dab_ms:.3}ms blur_dab={blur_ms:.3}ms smooth_reg={sreg_ms:.3}ms"
+        );
     }
 }

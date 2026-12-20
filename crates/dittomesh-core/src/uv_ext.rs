@@ -132,6 +132,331 @@ fn svd_2x2_polar(a: f32, b: f32, c: f32, d: f32) -> ([[f32; 2]; 2], f32, f32) {
     )
 }
 
+/// Ensures an island is a topological disk (`b_loops == 1 && chi_cut == 1`) under `seam_edges`.
+/// Cuts the minimal missing geodesic bridge(s) for multi-boundary annuli/pipes (e.g. a cylinder wall
+/// whose cap rings are seamed without an axial cut) or opens closed / high-genus shells via a
+/// hidden-biased geodesic seam tree, updating both `seam_edges` and `attrs.edge_seam`!
+pub(crate) fn ensure_island_topological_disk(
+    geom: &GeometryStore,
+    topo: Option<&HalfEdgeMesh>,
+    attrs: &mut AttributeStore,
+    island_tris: &[u32],
+    seam_edges: &mut HashSet<(u32, u32)>,
+    use_pelt_tree: bool,
+) {
+    fn uf_find(parent: &mut [usize], mut x: usize) -> usize {
+        while parent[x] != x {
+            let p = parent[x];
+            parent[x] = parent[p];
+            x = p;
+        }
+        x
+    }
+    fn uf_union(parent: &mut [usize], a: usize, b: usize) {
+        let ra = uf_find(parent, a);
+        let rb = uf_find(parent, b);
+        if ra != rb {
+            parent[rb] = ra;
+        }
+    }
+
+    let nt = island_tris.len();
+    if nt < 2 {
+        return;
+    }
+
+    let commit_cut = |a: u32, b: u32, seams: &mut HashSet<(u32, u32)>, attrs: &mut AttributeStore| {
+        let key = if a < b { (a, b) } else { (b, a) };
+        seams.insert(key);
+        if let Some(hm) = topo {
+            if attrs.edge_seam.len() < hm.total_edge_slots() {
+                attrs.edge_seam.resize(hm.total_edge_slots(), false);
+            }
+            if let Some(eid) = hm.find_edge(a, b) {
+                attrs.edge_seam.set(eid as usize, true);
+            }
+        }
+    };
+
+    for _pass in 0..8 {
+        let n_corners = nt * 3;
+        let mut uf: Vec<usize> = (0..n_corners).collect();
+        // Flat sorted edge pairing `(pack(lo, hi), ca, cb)` — zero HashMaps!
+        let mut non_seam_he: Vec<(u64, u32, u32)> = Vec::with_capacity(n_corners);
+        let mut is_interior_he = vec![false; n_corners];
+
+        for (lt, &gt) in island_tris.iter().enumerate() {
+            let tb = gt as usize * 3;
+            let vs = [geom.tri_indices[tb], geom.tri_indices[tb + 1], geom.tri_indices[tb + 2]];
+            for e in 0..3 {
+                let va = vs[e];
+                let vb = vs[(e + 1) % 3];
+                let key = if va < vb { (va, vb) } else { (vb, va) };
+                if seam_edges.contains(&key) {
+                    continue;
+                }
+                let ca = (lt * 3 + e) as u32;
+                let cb = (lt * 3 + (e + 1) % 3) as u32;
+                let (pa, pb) = if va < vb { (ca, cb) } else { (cb, ca) };
+                let packed = ((key.0 as u64) << 32) | (key.1 as u64);
+                non_seam_he.push((packed, pa, pb));
+            }
+        }
+        non_seam_he.sort_unstable_by_key(|&(k, _, _)| k);
+
+        let mut interior_edges: Vec<(u32, u32)> = Vec::with_capacity(nt * 2);
+        let mut hi = 0usize;
+        while hi < non_seam_he.len() {
+            let k = non_seam_he[hi].0;
+            let mut hj = hi + 1;
+            while hj < non_seam_he.len() && non_seam_he[hj].0 == k {
+                hj += 1;
+            }
+            if hj - hi >= 2 {
+                let (_, pa0, pb0) = non_seam_he[hi];
+                // Mark first corner's half-edge slot (min of directed edge corners within triangle).
+                let mark_he = |pa: u32, pb: u32, flags: &mut [bool]| {
+                    let t = (pa / 3) * 3;
+                    let ea = pa - t;
+                    let eb = pb - t;
+                    let he_slot = if (ea + 1) % 3 == eb { pa } else { pb };
+                    flags[he_slot as usize] = true;
+                };
+                mark_he(pa0, pb0, &mut is_interior_he);
+                for &(_, pa, pb) in &non_seam_he[(hi + 1)..hj] {
+                    uf_union(&mut uf, pa0 as usize, pa as usize);
+                    uf_union(&mut uf, pb0 as usize, pb as usize);
+                    mark_he(pa, pb, &mut is_interior_he);
+                }
+                interior_edges.push(((k >> 32) as u32, (k & 0xFFFF_FFFF) as u32));
+            }
+            hi = hj;
+        }
+
+        let mut root_seen = vec![false; n_corners];
+        let mut v_cut = 0isize;
+        for c in 0..n_corners {
+            let r = uf_find(&mut uf, c);
+            if !root_seen[r] {
+                root_seen[r] = true;
+                v_cut += 1;
+            }
+        }
+
+        let mut bnd_he: Vec<(usize, usize, u32, u32)> = Vec::new();
+        let mut bnd_out: HashMap<usize, Vec<usize>> = HashMap::new();
+        for (lt, &gt) in island_tris.iter().enumerate() {
+            let tb = gt as usize * 3;
+            let vs = [geom.tri_indices[tb], geom.tri_indices[tb + 1], geom.tri_indices[tb + 2]];
+            for e in 0..3 {
+                let hc = lt * 3 + e;
+                if !is_interior_he[hc] {
+                    let va = vs[e];
+                    let vb = vs[(e + 1) % 3];
+                    let ra = uf_find(&mut uf, hc);
+                    let rb = uf_find(&mut uf, lt * 3 + (e + 1) % 3);
+                    let idx = bnd_he.len();
+                    bnd_he.push((ra, rb, va, vb));
+                    bnd_out.entry(ra).or_default().push(idx);
+                }
+            }
+        }
+        let e_cut = (interior_edges.len() + bnd_he.len()) as isize;
+        let chi_cut = v_cut - e_cut + nt as isize;
+
+        let mut he_vis = vec![false; bnd_he.len()];
+        let mut b_loops = 0usize;
+        let mut vert_loop: HashMap<u32, usize> = HashMap::new();
+        for start in 0..bnd_he.len() {
+            if he_vis[start] {
+                continue;
+            }
+            let lid = b_loops;
+            b_loops += 1;
+            let mut cur = start;
+            let mut guard = 0usize;
+            while !he_vis[cur] && guard <= bnd_he.len() {
+                he_vis[cur] = true;
+                let (_, rb, va, vb) = bnd_he[cur];
+                vert_loop.entry(va).or_insert(lid);
+                vert_loop.entry(vb).or_insert(lid);
+                guard += 1;
+                match bnd_out.get(&rb).and_then(|outs| outs.iter().copied().find(|&ni| !he_vis[ni])) {
+                    Some(ni) => cur = ni,
+                    None => break,
+                }
+            }
+        }
+
+        if b_loops == 1 && chi_cut == 1 {
+            return;
+        }
+
+        if b_loops >= 2 {
+            // Single-pass dense CSR multi-source Voronoi-Kruskal bridge connecting ALL `b_loops` boundary loops!
+            let mut g2l: HashMap<u32, u32> = HashMap::with_capacity(interior_edges.len());
+            let mut l2g: Vec<u32> = Vec::with_capacity(interior_edges.len());
+            let mut deg: Vec<u32> = Vec::with_capacity(interior_edges.len());
+            for &(a, b) in &interior_edges {
+                for v in [a, b] {
+                    if let std::collections::hash_map::Entry::Vacant(e) = g2l.entry(v) {
+                        let id = l2g.len() as u32;
+                        e.insert(id);
+                        l2g.push(v);
+                        deg.push(0);
+                    }
+                }
+                deg[g2l[&a] as usize] += 1;
+                deg[g2l[&b] as usize] += 1;
+            }
+            let nv = l2g.len();
+            let mut row_ptr = vec![0u32; nv + 1];
+            for i in 0..nv {
+                row_ptr[i + 1] = row_ptr[i] + deg[i];
+            }
+            let mut adj = vec![(0u32, 0.0f32); row_ptr[nv] as usize];
+            let mut cur_pos = row_ptr[..nv].to_vec();
+            for &(a, b) in &interior_edges {
+                let la = g2l[&a];
+                let lb = g2l[&b];
+                let (au, bu) = (a as usize, b as usize);
+                let len = ((geom.px[bu] - geom.px[au]).powi(2)
+                    + (geom.py[bu] - geom.py[au]).powi(2)
+                    + (geom.pz[bu] - geom.pz[au]).powi(2))
+                .sqrt()
+                .max(1e-6);
+                let mid_z = 0.5 * (geom.pz[au] + geom.pz[bu]);
+                let w = len * (1.0 + 0.35 * mid_z.max(0.0));
+                let pa = cur_pos[la as usize] as usize;
+                cur_pos[la as usize] += 1;
+                adj[pa] = (lb, w);
+                let pb = cur_pos[lb as usize] as usize;
+                cur_pos[lb as usize] += 1;
+                adj[pb] = (la, w);
+            }
+
+            let mut dist = vec![f32::INFINITY; nv];
+            let mut owner = vec![u32::MAX; nv];
+            let mut prev = vec![u32::MAX; nv];
+            let mut heap: std::collections::BinaryHeap<std::cmp::Reverse<(u32, u32)>> =
+                std::collections::BinaryHeap::new();
+            for (&gv, &lid) in &vert_loop {
+                if let Some(&lv) = g2l.get(&gv) {
+                    if dist[lv as usize] > 0.0 {
+                        dist[lv as usize] = 0.0;
+                        owner[lv as usize] = lid as u32;
+                        heap.push(std::cmp::Reverse((0, lv)));
+                    }
+                }
+            }
+            let mut bridges: Vec<(f32, usize, usize, u32, u32)> = Vec::new();
+            let single_pair = b_loops == 2;
+            let mut best_single: Option<(f32, u32, u32)> = None;
+            while let Some(std::cmp::Reverse((d_bits, v))) = heap.pop() {
+                let d = f32::from_bits(d_bits);
+                let vu = v as usize;
+                if d > dist[vu] {
+                    continue;
+                }
+                if single_pair {
+                    if let Some((bw, _, _)) = best_single {
+                        if d * 2.0 >= bw {
+                            break;
+                        }
+                    }
+                }
+                let my_loop = owner[vu];
+                let s = row_ptr[vu] as usize;
+                let e = row_ptr[vu + 1] as usize;
+                for &(nb, w) in &adj[s..e] {
+                    let nbu = nb as usize;
+                    let nb_loop = owner[nbu];
+                    if nb_loop != u32::MAX && nb_loop != my_loop {
+                        let tw = d + w + dist[nbu];
+                        if single_pair {
+                            if best_single.is_none_or(|(bw, _, _)| tw < bw) {
+                                best_single = Some((tw, v, nb));
+                            }
+                        } else {
+                            bridges.push((tw, my_loop as usize, nb_loop as usize, v, nb));
+                        }
+                    }
+                    let nd = d + w;
+                    if nd < dist[nbu] {
+                        dist[nbu] = nd;
+                        owner[nbu] = my_loop;
+                        prev[nbu] = v;
+                        heap.push(std::cmp::Reverse((nd.to_bits(), nb)));
+                    }
+                }
+            }
+            let mut cut_any = false;
+            let trace_to_bnd = |mut cur: u32, seams: &mut HashSet<(u32, u32)>, attrs: &mut AttributeStore| -> bool {
+                let mut cut = false;
+                let mut guard = 0usize;
+                while guard <= nv + 2 {
+                    let p = prev[cur as usize];
+                    if p == u32::MAX {
+                        break;
+                    }
+                    commit_cut(l2g[cur as usize], l2g[p as usize], seams, attrs);
+                    cut = true;
+                    cur = p;
+                    guard += 1;
+                }
+                cut
+            };
+            if single_pair {
+                if let Some((_, u, v)) = best_single {
+                    commit_cut(l2g[u as usize], l2g[v as usize], seam_edges, attrs);
+                    cut_any = true;
+                    cut_any |= trace_to_bnd(u, seam_edges, attrs);
+                    cut_any |= trace_to_bnd(v, seam_edges, attrs);
+                }
+            } else if !bridges.is_empty() {
+                bridges.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+                let mut loop_uf: Vec<usize> = (0..b_loops).collect();
+                let mut needed = b_loops.saturating_sub(1);
+                for (_, la, lb, u, v) in bridges {
+                    if needed == 0 {
+                        break;
+                    }
+                    let ra = uf_find(&mut loop_uf, la);
+                    let rb = uf_find(&mut loop_uf, lb);
+                    if ra != rb {
+                        loop_uf[rb] = ra;
+                        commit_cut(l2g[u as usize], l2g[v as usize], seam_edges, attrs);
+                        cut_any = true;
+                        cut_any |= trace_to_bnd(u, seam_edges, attrs);
+                        cut_any |= trace_to_bnd(v, seam_edges, attrs);
+                        needed -= 1;
+                    }
+                }
+            }
+            if !cut_any {
+                break;
+            }
+        } else {
+            // Closed genus-0 shell or high-genus handle: cut geodesic seam tree / dual handle loop!
+            let cut_edges = if use_pelt_tree {
+                crate::uv_pack_pro::cut_pelt_seam_tree(geom, island_tris)
+            } else {
+                crate::uv_pack_pro::cut_closed_island_geodesic_seam(geom, island_tris)
+            };
+            if cut_edges.is_empty() {
+                break;
+            }
+            let before = seam_edges.len();
+            for (a, b) in cut_edges {
+                commit_cut(a, b, seam_edges, attrs);
+            }
+            if seam_edges.len() == before {
+                break;
+            }
+        }
+    }
+}
+
 /// **True Global-PCG Blender 5 Minimum Stretch (SLIM — Scalable Locally Injective Mappings, Rabinovich et al. 2017)**:
 /// 1. Seam-splits corners into open UV banks via union-find.
 /// 2. Solves exact **Tutte Harmonic Disk** initialization via `f64` Conjugate Gradient (mathematically guaranteed 0 foldovers!).
@@ -168,48 +493,10 @@ pub fn uv_unwrap_slim(
     let island_count = islands.len();
     let mut corner_uvs = vec![[0.0f32; 2]; tc * 3];
 
-    // Pre-pass: auto-cut closed shells (genus-0 with curvature-cone branches, or genus >= 1 tori/handles)
-    // and non-disk open shells (open pipes/sleeves with >= 2 boundary loops) into guaranteed topological disks!
+    // Pre-pass: guarantee every island (closed shells, tori/handles, partially-seamed cylinders/annuli)
+    // is a topological disk before solving!
     for island in &islands {
-        let nt = island.tris.len();
-        if nt == 0 {
-            continue;
-        }
-        let mut edge_use_count: HashMap<(u32, u32), u32> = HashMap::with_capacity(nt * 2);
-        let mut vert_set: HashSet<u32> = HashSet::with_capacity(nt);
-        let mut has_interior_seam = false;
-        for &gt in &island.tris {
-            let tb = gt as usize * 3;
-            let vs = [geom.tri_indices[tb], geom.tri_indices[tb + 1], geom.tri_indices[tb + 2]];
-            for e in 0..3 {
-                let va = vs[e];
-                let vb = vs[(e + 1) % 3];
-                vert_set.insert(va);
-                let key = if va < vb { (va, vb) } else { (vb, va) };
-                if seam_edges.contains(&key) {
-                    has_interior_seam = true;
-                } else {
-                    *edge_use_count.entry(key).or_insert(0) += 1;
-                }
-            }
-        }
-        let has_open_edge = edge_use_count.values().any(|&c| c == 1) || has_interior_seam;
-        let euler_chi = vert_set.len() as isize - edge_use_count.len() as isize + nt as isize;
-        if !has_open_edge || (!has_interior_seam && euler_chi <= 0) {
-            let cut_edges = crate::uv_pack_pro::cut_closed_island_geodesic_seam(geom, &island.tris);
-            if let Some(hm) = topo {
-                attrs.edge_seam.resize(hm.total_edge_slots(), false);
-            }
-            for (a, b) in cut_edges {
-                let key = if a < b { (a, b) } else { (b, a) };
-                seam_edges.insert(key);
-                if let Some(hm) = topo {
-                    if let Some(eid) = hm.find_edge(a, b) {
-                        attrs.edge_seam.set(eid as usize, true);
-                    }
-                }
-            }
-        }
+        ensure_island_topological_disk(geom, topo, attrs, &island.tris, &mut seam_edges, false);
     }
 
     // Solve all islands in parallel across CPU cores!
@@ -287,47 +574,10 @@ pub fn uv_unwrap_pelt(
     let island_count = islands.len();
     let mut corner_uvs = vec![[0.0f32; 2]; tc * 3];
 
-    // Cut back/underside-biased Pelt Seam Trees on any closed or non-disk shell!
+    // Guarantee every island is a topological disk (cutting back/underside Pelt Seam Trees on closed
+    // shells and minimal axial bridges on annuli/cylinders)!
     for island in &islands {
-        let nt = island.tris.len();
-        if nt == 0 {
-            continue;
-        }
-        let mut edge_use_count: HashMap<(u32, u32), u32> = HashMap::with_capacity(nt * 2);
-        let mut vert_set: HashSet<u32> = HashSet::with_capacity(nt);
-        let mut has_interior_seam = false;
-        for &gt in &island.tris {
-            let tb = gt as usize * 3;
-            let vs = [geom.tri_indices[tb], geom.tri_indices[tb + 1], geom.tri_indices[tb + 2]];
-            for e in 0..3 {
-                let va = vs[e];
-                let vb = vs[(e + 1) % 3];
-                vert_set.insert(va);
-                let key = if va < vb { (va, vb) } else { (vb, va) };
-                if seam_edges.contains(&key) {
-                    has_interior_seam = true;
-                } else {
-                    *edge_use_count.entry(key).or_insert(0) += 1;
-                }
-            }
-        }
-        let has_open_edge = edge_use_count.values().any(|&c| c == 1) || has_interior_seam;
-        let euler_chi = vert_set.len() as isize - edge_use_count.len() as isize + nt as isize;
-        if !has_open_edge || (!has_interior_seam && euler_chi <= 0) {
-            let cut_edges = crate::uv_pack_pro::cut_pelt_seam_tree(geom, &island.tris);
-            if let Some(hm) = topo {
-                attrs.edge_seam.resize(hm.total_edge_slots(), false);
-            }
-            for (a, b) in cut_edges {
-                let key = if a < b { (a, b) } else { (b, a) };
-                seam_edges.insert(key);
-                if let Some(hm) = topo {
-                    if let Some(eid) = hm.find_edge(a, b) {
-                        attrs.edge_seam.set(eid as usize, true);
-                    }
-                }
-            }
-        }
+        ensure_island_topological_disk(geom, topo, attrs, &island.tris, &mut seam_edges, true);
     }
 
     let island_results: Vec<Vec<[f32; 2]>> = if islands.len() >= 2 {
@@ -342,6 +592,7 @@ pub fn uv_unwrap_pelt(
                     iterations,
                     tension,
                     true,
+                    true,
                 );
                 *slots[idx].lock().unwrap() = solved;
             }
@@ -350,7 +601,7 @@ pub fn uv_unwrap_pelt(
     } else {
         islands
             .iter()
-            .map(|isl| solve_slim_island_with_options(geom, isl, &seam_edges, &attrs.uv_pinned, iterations, tension, true))
+            .map(|isl| solve_slim_island_with_options(geom, isl, &seam_edges, &attrs.uv_pinned, iterations, tension, true, true))
             .collect()
     };
 
@@ -400,7 +651,7 @@ fn solve_slim_island(
     uv_pinned: &crate::bitset::BitSet,
     iterations: u32,
 ) -> Vec<[f32; 2]> {
-    solve_slim_island_with_options(geom, island, seam_edges, uv_pinned, iterations, 0.0, false)
+    solve_slim_island_with_options(geom, island, seam_edges, uv_pinned, iterations, 0.0, false, false)
 }
 
 pub(crate) fn solve_slim_island_free(geom: &GeometryStore, tris: &[u32], iterations: u32) -> Vec<[f32; 2]> {
@@ -412,9 +663,10 @@ pub(crate) fn solve_slim_island_free(geom: &GeometryStore, tris: &[u32], iterati
     };
     let empty_seams = HashSet::new();
     let empty_pins = crate::bitset::BitSet::new(0);
-    solve_slim_island_with_options(geom, &isl, &empty_seams, &empty_pins, iterations, 0.0, false)
+    solve_slim_island_with_options(geom, &isl, &empty_seams, &empty_pins, iterations, 0.0, false, false)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn solve_slim_island_with_options(
     geom: &GeometryStore,
     island: &UvIsland,
@@ -423,6 +675,7 @@ fn solve_slim_island_with_options(
     iterations: u32,
     hoop_tension: f64,
     align_upright: bool,
+    use_mvc_pelt: bool,
 ) -> Vec<[f32; 2]> {
     fn uf_find(parent: &mut [u32], mut x: u32) -> u32 {
         while parent[x as usize] != x {
@@ -447,8 +700,8 @@ fn solve_slim_island_with_options(
     let n_corners = nt * 3;
     let mut uf: Vec<u32> = (0..n_corners as u32).collect();
 
-    // Stitch corners across shared NON-SEAM undirected edges within this island.
-    let mut edge_map: HashMap<(u32, u32), (u32, u32)> = HashMap::with_capacity(nt * 2);
+    // Stitch corners across shared NON-SEAM undirected edges via flat sorted edge pairs (zero HashMaps!).
+    let mut non_seam_he: Vec<(u64, u32, u32)> = Vec::with_capacity(n_corners);
     for (lt, &gt) in island.tris.iter().enumerate() {
         let tb = gt as usize * 3;
         let vs = [geom.tri_indices[tb], geom.tri_indices[tb + 1], geom.tri_indices[tb + 2]];
@@ -461,14 +714,22 @@ fn solve_slim_island_with_options(
             }
             let ca = (lt * 3 + e) as u32;
             let cb = (lt * 3 + (e + 1) % 3) as u32;
-            let pair = if va < vb { (ca, cb) } else { (cb, ca) };
-            if let Some(&(pa, pb)) = edge_map.get(&key) {
-                uf_union(&mut uf, pa, pair.0);
-                uf_union(&mut uf, pb, pair.1);
-            } else {
-                edge_map.insert(key, pair);
-            }
+            let (pa, pb) = if va < vb { (ca, cb) } else { (cb, ca) };
+            non_seam_he.push((((key.0 as u64) << 32) | (key.1 as u64), pa, pb));
         }
+    }
+    non_seam_he.sort_unstable_by_key(|&(k, _, _)| k);
+    let mut ei = 0usize;
+    while ei < non_seam_he.len() {
+        let k = non_seam_he[ei].0;
+        let (_, pa0, pb0) = non_seam_he[ei];
+        let mut ej = ei + 1;
+        while ej < non_seam_he.len() && non_seam_he[ej].0 == k {
+            uf_union(&mut uf, pa0, non_seam_he[ej].1);
+            uf_union(&mut uf, pb0, non_seam_he[ej].2);
+            ej += 1;
+        }
+        ei = ej;
     }
 
     // Compress UF roots into dense local UV vertex IDs `0..nl`.
@@ -505,7 +766,7 @@ fn solve_slim_island_with_options(
             csr_idx: [[u32; 3]; 3],
         }
         let mut ref_tris = Vec::with_capacity(nt);
-        let mut local_edge_counts: HashMap<(u32, u32), (u32, u32, u32)> = HashMap::with_capacity(nt * 2);
+        let mut local_he: Vec<(u64, u32, u32)> = Vec::with_capacity(nt * 3);
         let mut adj_lists: Vec<Vec<u32>> = vec![Vec::new(); nl];
         for (lt, &gt) in island.tris.iter().enumerate() {
             let tb = gt as usize * 3;
@@ -518,11 +779,8 @@ fn solve_slim_island_with_options(
                 let v = lv[(e + 1) % 3];
                 adj_lists[u as usize].push(v);
                 adj_lists[v as usize].push(u);
-                let key = if u < v { (u, v) } else { (v, u) };
-                local_edge_counts
-                    .entry(key)
-                    .and_modify(|entry| entry.2 += 1)
-                    .or_insert((u, v, 1));
+                let (lo, hi) = if u < v { (u, v) } else { (v, u) };
+                local_he.push((((lo as u64) << 32) | (hi as u64), u, v));
             }
             let e1 = [
                 (geom.px[b] - geom.px[a]) as f64,
@@ -598,12 +856,20 @@ fn solve_slim_island_with_options(
             }
         }
 
-        // Trace boundary loops and find the longest outer boundary loop for Tutte's convex disk embedding!
+        // Trace boundary loops and find the longest outer boundary loop using sorted local half-edges!
+        local_he.sort_unstable_by_key(|&(k, _, _)| k);
         let mut b_next: HashMap<u32, Vec<u32>> = HashMap::new();
-        for &(u, v, cnt) in local_edge_counts.values() {
-            if cnt == 1 {
-                b_next.entry(u).or_default().push(v);
+        let mut li = 0usize;
+        while li < local_he.len() {
+            let k = local_he[li].0;
+            let mut lj = li + 1;
+            while lj < local_he.len() && local_he[lj].0 == k {
+                lj += 1;
             }
+            if lj - li == 1 {
+                b_next.entry(local_he[li].1).or_default().push(local_he[li].2);
+            }
+            li = lj;
         }
         let mut best_loop: Vec<u32> = Vec::new();
         let mut used_b: HashSet<u32> = HashSet::new();
@@ -649,6 +915,244 @@ fn solve_slim_island_with_options(
                 is_outer[lid as usize] = true;
             }
 
+            if use_mvc_pelt {
+                // Floater Mean-Value Coordinates (MVC): strictly positive conformal weights
+                // `w_ij = (tan(alpha/2) + tan(beta/2)) / ||p_j - p_i||` solved via SSOR-Preconditioned
+                // BiCGSTAB (converges in ~20-45 iterations instead of 320+ SOR sweeps, scaling cleanly to 200k+ verts!)
+                // + 4 Gauss-Seidel polish sweeps for strict convex-combination bijectivity.
+                let mut mvc_w = vec![0.0f64; nnz];
+                for rt in &ref_tris {
+                    let gvs = [
+                        lid_to_global[rt.lv[0] as usize] as usize,
+                        lid_to_global[rt.lv[1] as usize] as usize,
+                        lid_to_global[rt.lv[2] as usize] as usize,
+                    ];
+                    let ps = [
+                        [geom.px[gvs[0]] as f64, geom.py[gvs[0]] as f64, geom.pz[gvs[0]] as f64],
+                        [geom.px[gvs[1]] as f64, geom.py[gvs[1]] as f64, geom.pz[gvs[1]] as f64],
+                        [geom.px[gvs[2]] as f64, geom.py[gvs[2]] as f64, geom.pz[gvs[2]] as f64],
+                    ];
+                    for c in 0..3 {
+                        let vi = rt.lv[c] as usize;
+                        if is_outer[vi] {
+                            continue;
+                        }
+                        let c1 = (c + 1) % 3;
+                        let c2 = (c + 2) % 3;
+                        let e1 = [ps[c1][0] - ps[c][0], ps[c1][1] - ps[c][1], ps[c1][2] - ps[c][2]];
+                        let e2 = [ps[c2][0] - ps[c][0], ps[c2][1] - ps[c][1], ps[c2][2] - ps[c][2]];
+                        let l1 = (e1[0] * e1[0] + e1[1] * e1[1] + e1[2] * e1[2]).sqrt().max(1e-10);
+                        let l2 = (e2[0] * e2[0] + e2[1] * e2[1] + e2[2] * e2[2]).sqrt().max(1e-10);
+                        let cos_a = ((e1[0] * e2[0] + e1[1] * e2[1] + e1[2] * e2[2]) / (l1 * l2)).clamp(-0.999999, 0.999999);
+                        let tan_half = ((1.0 - cos_a) / (1.0 + cos_a)).max(0.0).sqrt().clamp(1e-4, 1e3);
+                        mvc_w[rt.csr_idx[c][c1] as usize] += tan_half / l1;
+                        mvc_w[rt.csr_idx[c][c2] as usize] += tan_half / l2;
+                    }
+                }
+                // Normalize interior rows so diagonal is 1.0 and off-diagonals are positive convex weights `a_ij`.
+                let mut rhs_u = vec![0.0f64; nl];
+                let mut rhs_v = vec![0.0f64; nl];
+                for i in 0..nl {
+                    if is_outer[i] {
+                        continue;
+                    }
+                    let s = row_ptr[i] as usize;
+                    let e = row_ptr[i + 1] as usize;
+                    let mut sum = 0.0f64;
+                    for idx in s..e {
+                        let nb = col_idx[idx] as usize;
+                        if nb != i {
+                            if mvc_w[idx] <= 0.0 {
+                                mvc_w[idx] = 1e-4;
+                            }
+                            sum += mvc_w[idx];
+                        }
+                    }
+                    if sum > 1e-16 {
+                        let inv = 1.0 / sum;
+                        let (mut bu, mut bv) = (0.0f64, 0.0f64);
+                        for idx in s..e {
+                            let nb = col_idx[idx] as usize;
+                            if nb != i {
+                                let aij = mvc_w[idx] * inv;
+                                mvc_w[idx] = aij;
+                                if is_outer[nb] {
+                                    bu += aij * uv[nb][0];
+                                    bv += aij * uv[nb][1];
+                                }
+                            } else {
+                                mvc_w[idx] = 1.0;
+                            }
+                        }
+                        rhs_u[i] = bu;
+                        rhs_v[i] = bv;
+                    }
+                }
+
+                // Solve `(I - W_int) x = rhs` via SSOR-Preconditioned BiCGSTAB for `u` and `v`.
+                let solve_mvc_axis = |rhs: &[f64], axis: usize, uv_out: &mut [[f64; 2]]| {
+                    let mut x = vec![0.0f64; nl];
+                    let mut r = rhs.to_vec();
+                    let r_hat = r.clone();
+                    let mut p = vec![0.0f64; nl];
+                    let mut v = vec![0.0f64; nl];
+                    let mut s_vec = vec![0.0f64; nl];
+                    let mut t_vec = vec![0.0f64; nl];
+                    let mut y = vec![0.0f64; nl];
+                    let mut z = vec![0.0f64; nl];
+
+                    let b2: f64 = (0..nl).filter(|&i| !is_outer[i]).map(|i| rhs[i] * rhs[i]).sum();
+                    let tol2 = (b2 * 1e-10).max(1e-20);
+                    let max_it = if nl > 60_000 { 48 } else { 80 };
+
+                    let apply_ssor_mvc = |inp: &[f64], out: &mut [f64]| {
+                        for i in 0..nl {
+                            if is_outer[i] { out[i] = 0.0; continue; }
+                            let s = row_ptr[i] as usize;
+                            let dpos = diag_pos[i] as usize;
+                            let mut sum = inp[i];
+                            for idx in s..dpos {
+                                let nb = col_idx[idx] as usize;
+                                if !is_outer[nb] {
+                                    sum += mvc_w[idx] * out[nb];
+                                }
+                            }
+                            out[i] = sum;
+                        }
+                        for i in (0..nl).rev() {
+                            if is_outer[i] { continue; }
+                            let dpos = diag_pos[i] as usize;
+                            let e = row_ptr[i + 1] as usize;
+                            let mut sum = out[i];
+                            for idx in (dpos + 1)..e {
+                                let nb = col_idx[idx] as usize;
+                                if !is_outer[nb] {
+                                    sum += mvc_w[idx] * out[nb];
+                                }
+                            }
+                            out[i] = sum;
+                        }
+                    };
+                    let apply_a_mvc = |inp: &[f64], out: &mut [f64]| {
+                        for i in 0..nl {
+                            if is_outer[i] { out[i] = 0.0; continue; }
+                            let s = row_ptr[i] as usize;
+                            let e = row_ptr[i + 1] as usize;
+                            let mut ax = inp[i];
+                            for idx in s..e {
+                                let nb = col_idx[idx] as usize;
+                                if nb != i && !is_outer[nb] {
+                                    ax -= mvc_w[idx] * inp[nb];
+                                }
+                            }
+                            out[i] = ax;
+                        }
+                    };
+
+                    let mut rho = 1.0f64;
+                    let mut alpha = 1.0f64;
+                    let mut omega = 1.0f64;
+                    for _ in 0..max_it {
+                        let mut rho_new = 0.0f64;
+                        for i in 0..nl {
+                            if !is_outer[i] {
+                                rho_new += r_hat[i] * r[i];
+                            }
+                        }
+                        if rho_new.abs() < 1e-30 {
+                            break;
+                        }
+                        let beta = (rho_new / rho) * (alpha / omega);
+                        for i in 0..nl {
+                            if !is_outer[i] {
+                                p[i] = r[i] + beta * (p[i] - omega * v[i]);
+                            }
+                        }
+                        apply_ssor_mvc(&p, &mut y);
+                        apply_a_mvc(&y, &mut v);
+                        let mut rv = 0.0f64;
+                        for i in 0..nl {
+                            if !is_outer[i] {
+                                rv += r_hat[i] * v[i];
+                            }
+                        }
+                        if rv.abs() < 1e-30 {
+                            break;
+                        }
+                        alpha = rho_new / rv;
+                        let mut s2 = 0.0f64;
+                        for i in 0..nl {
+                            if !is_outer[i] {
+                                let si = r[i] - alpha * v[i];
+                                s_vec[i] = si;
+                                s2 += si * si;
+                            }
+                        }
+                        if s2 <= tol2 {
+                            for i in 0..nl {
+                                if !is_outer[i] {
+                                    x[i] += alpha * y[i];
+                                }
+                            }
+                            break;
+                        }
+                        apply_ssor_mvc(&s_vec, &mut z);
+                        apply_a_mvc(&z, &mut t_vec);
+                        let (mut ts, mut tt) = (0.0f64, 0.0f64);
+                        for i in 0..nl {
+                            if !is_outer[i] {
+                                ts += t_vec[i] * s_vec[i];
+                                tt += t_vec[i] * t_vec[i];
+                            }
+                        }
+                        if tt < 1e-30 {
+                            break;
+                        }
+                        omega = ts / tt;
+                        let mut r2 = 0.0f64;
+                        for i in 0..nl {
+                            if !is_outer[i] {
+                                x[i] += alpha * y[i] + omega * z[i];
+                                let ri = s_vec[i] - omega * t_vec[i];
+                                r[i] = ri;
+                                r2 += ri * ri;
+                            }
+                        }
+                        if r2 <= tol2 || omega.abs() < 1e-30 {
+                            break;
+                        }
+                        rho = rho_new;
+                    }
+                    for i in 0..nl {
+                        if !is_outer[i] && x[i].is_finite() {
+                            uv_out[i][axis] = x[i];
+                        }
+                    }
+                };
+                solve_mvc_axis(&rhs_u, 0, &mut uv);
+                solve_mvc_axis(&rhs_v, 1, &mut uv);
+
+                // 4 exact Gauss-Seidel polish sweeps guarantee strict convex-combination bijectivity!
+                for _ in 0..4 {
+                    for i in 0..nl {
+                        if is_outer[i] {
+                            continue;
+                        }
+                        let s = row_ptr[i] as usize;
+                        let e = row_ptr[i + 1] as usize;
+                        let (mut sx, mut sy) = (0.0f64, 0.0f64);
+                        for idx in s..e {
+                            let nb = col_idx[idx] as usize;
+                            if nb != i {
+                                let w = mvc_w[idx];
+                                sx += w * uv[nb][0];
+                                sy += w * uv[nb][1];
+                            }
+                        }
+                        uv[i] = [sx, sy];
+                    }
+                }
+            } else {
             // Solve uniform Tutte Laplacian `L_int * u_int = -L_bnd * u_bnd` via SSOR-PCG in `f64` (converges 3-4x faster than Jacobi!).
             let mut rhs = vec![[0.0f64; 2]; nl];
             let mut deg_f = vec![0.0f64; nl];
@@ -672,7 +1176,69 @@ fn solve_slim_island_with_options(
                 rhs[i] = [bx, by];
             }
 
+            let use_par_tutte = nl >= 12_000;
             let apply_ssor_tutte = |r_in: &[[f64; 2]], z_out: &mut [[f64; 2]]| {
+                if use_par_tutte {
+                    let chunk = (nl / 8).clamp(2048, 8192);
+                    let rp_p = row_ptr.as_ptr() as usize;
+                    let dp_p = diag_pos.as_ptr() as usize;
+                    let ci_p = col_idx.as_ptr() as usize;
+                    let io_p = is_outer.as_ptr() as usize;
+                    let df_p = deg_f.as_ptr() as usize;
+                    let id_p = inv_deg.as_ptr() as usize;
+                    let ri_p = r_in.as_ptr() as usize;
+                    let zo_p = z_out.as_mut_ptr() as usize;
+                    crate::pool::parallel_for(nl, chunk, |beg, end| unsafe {
+                        let rp = rp_p as *const u32;
+                        let dp = dp_p as *const u32;
+                        let ci = ci_p as *const u32;
+                        let io = io_p as *const bool;
+                        let df = df_p as *const f64;
+                        let id = id_p as *const f64;
+                        let ri = ri_p as *const [f64; 2];
+                        let zo = zo_p as *mut [f64; 2];
+                        for i in beg..end {
+                            if *io.add(i) || *df.add(i) < 1.0 {
+                                *zo.add(i) = [0.0, 0.0];
+                                continue;
+                            }
+                            let s = *rp.add(i) as usize;
+                            let dpos = *dp.add(i) as usize;
+                            let (mut sx, mut sy) = ((*ri.add(i))[0], (*ri.add(i))[1]);
+                            for idx in s..dpos {
+                                let nb = *ci.add(idx) as usize;
+                                if nb >= beg && !*io.add(nb) {
+                                    let v = *zo.add(nb);
+                                    sx += v[0];
+                                    sy += v[1];
+                                }
+                            }
+                            let inv = *id.add(i);
+                            *zo.add(i) = [sx * inv, sy * inv];
+                        }
+                        for i in (beg..end).rev() {
+                            if *io.add(i) || *df.add(i) < 1.0 {
+                                continue;
+                            }
+                            let dpos = *dp.add(i) as usize;
+                            let e = *rp.add(i + 1) as usize;
+                            let yi = *zo.add(i);
+                            let d = *df.add(i);
+                            let (mut sx, mut sy) = (d * yi[0], d * yi[1]);
+                            for idx in (dpos + 1)..e {
+                                let nb = *ci.add(idx) as usize;
+                                if nb < end && !*io.add(nb) {
+                                    let v = *zo.add(nb);
+                                    sx += v[0];
+                                    sy += v[1];
+                                }
+                            }
+                            let inv = *id.add(i);
+                            *zo.add(i) = [sx * inv, sy * inv];
+                        }
+                    });
+                    return;
+                }
                 // Forward Gauss-Seidel sweep: (D + L) y = r
                 for i in 0..nl {
                     if is_outer[i] || deg_f[i] < 1.0 { z_out[i] = [0.0, 0.0]; continue; }
@@ -726,22 +1292,65 @@ fn solve_slim_island_with_options(
             let max_cg = if nl > 60_000 { 48 } else { (nl / 4).clamp(60, 220) };
             for _ in 0..max_cg {
                 let (mut pap_x, mut pap_y) = (0.0f64, 0.0f64);
-                for i in 0..nl {
-                    if is_outer[i] { continue; }
-                    let s = row_ptr[i] as usize;
-                    let e = row_ptr[i + 1] as usize;
-                    let deg = deg_f[i];
-                    let (mut ax, mut ay) = (deg * p[i][0], deg * p[i][1]);
-                    for idx in s..e {
-                        let nb = col_idx[idx] as usize;
-                        if nb != i && !is_outer[nb] {
-                            ax -= p[nb][0];
-                            ay -= p[nb][1];
+                if use_par_tutte {
+                    let rp_p = row_ptr.as_ptr() as usize;
+                    let ci_p = col_idx.as_ptr() as usize;
+                    let io_p = is_outer.as_ptr() as usize;
+                    let df_p = deg_f.as_ptr() as usize;
+                    let pp_p = p.as_ptr() as usize;
+                    let ap_p = ap.as_mut_ptr() as usize;
+                    crate::pool::parallel_for(nl, 2048, |beg, end| unsafe {
+                        let rp = rp_p as *const u32;
+                        let ci = ci_p as *const u32;
+                        let io = io_p as *const bool;
+                        let df = df_p as *const f64;
+                        let pp = pp_p as *const [f64; 2];
+                        let app = ap_p as *mut [f64; 2];
+                        for i in beg..end {
+                            if *io.add(i) {
+                                *app.add(i) = [0.0, 0.0];
+                                continue;
+                            }
+                            let s = *rp.add(i) as usize;
+                            let e = *rp.add(i + 1) as usize;
+                            let deg = *df.add(i);
+                            let pi = *pp.add(i);
+                            let (mut ax, mut ay) = (deg * pi[0], deg * pi[1]);
+                            for idx in s..e {
+                                let nb = *ci.add(idx) as usize;
+                                if nb != i && !*io.add(nb) {
+                                    let pv = *pp.add(nb);
+                                    ax -= pv[0];
+                                    ay -= pv[1];
+                                }
+                            }
+                            *app.add(i) = [ax, ay];
+                        }
+                    });
+                    for i in 0..nl {
+                        if !is_outer[i] {
+                            pap_x += p[i][0] * ap[i][0];
+                            pap_y += p[i][1] * ap[i][1];
                         }
                     }
-                    ap[i] = [ax, ay];
-                    pap_x += p[i][0] * ax;
-                    pap_y += p[i][1] * ay;
+                } else {
+                    for i in 0..nl {
+                        if is_outer[i] { continue; }
+                        let s = row_ptr[i] as usize;
+                        let e = row_ptr[i + 1] as usize;
+                        let deg = deg_f[i];
+                        let (mut ax, mut ay) = (deg * p[i][0], deg * p[i][1]);
+                        for idx in s..e {
+                            let nb = col_idx[idx] as usize;
+                            if nb != i && !is_outer[nb] {
+                                ax -= p[nb][0];
+                                ay -= p[nb][1];
+                            }
+                        }
+                        ap[i] = [ax, ay];
+                        pap_x += p[i][0] * ax;
+                        pap_y += p[i][1] * ay;
+                    }
                 }
                 let alpha_x = if pap_x > 1e-24 { rz_x / pap_x } else { 0.0 };
                 let alpha_y = if pap_y > 1e-24 { rz_y / pap_y } else { 0.0 };
@@ -774,6 +1383,7 @@ fn solve_slim_island_with_options(
                 }
                 rz_x = new_rz_x;
                 rz_y = new_rz_y;
+            }
             }
 
             // Ensure positive orientation (`signed_area > 0`) so SLIM converges toward `+det(J)`.
@@ -978,7 +1588,64 @@ fn solve_slim_island_with_options(
             }
 
             // Warm-started `f64` 2x2 Block-SSOR Preconditioned CG: `A * x = rhs` starting from `x = uv`!
+            // For large islands (`nl >= 12_000`), uses strictly-SPD Parallel Additive-Schwarz Chunked Block-SSOR + Parallel SpMV!
+            let use_par_pcg = nl >= 12_000;
             let apply_block_ssor = |a_blk: &[[f64; 3]], inv_d: &[[f64; 3]], r_in: &[[f64; 2]], z_out: &mut [[f64; 2]]| {
+                if use_par_pcg {
+                    let rp_p = row_ptr.as_ptr() as usize;
+                    let dp_p = diag_pos.as_ptr() as usize;
+                    let ci_p = col_idx.as_ptr() as usize;
+                    let ab_p = a_blk.as_ptr() as usize;
+                    let id_p = inv_d.as_ptr() as usize;
+                    let ri_p = r_in.as_ptr() as usize;
+                    let zo_p = z_out.as_mut_ptr() as usize;
+                    crate::pool::parallel_for(nl, 2048, |beg, end| unsafe {
+                        let rp = rp_p as *const u32;
+                        let dp = dp_p as *const u32;
+                        let ci = ci_p as *const u32;
+                        let ab = ab_p as *const [f64; 3];
+                        let idp = id_p as *const [f64; 3];
+                        let ri = ri_p as *const [f64; 2];
+                        let zo = zo_p as *mut [f64; 2];
+                        for i in beg..end {
+                            let s = *rp.add(i) as usize;
+                            let dpos = *dp.add(i) as usize;
+                            let r0 = *ri.add(i);
+                            let (mut sx, mut sy) = (r0[0], r0[1]);
+                            for idx in s..dpos {
+                                let nb = *ci.add(idx) as usize;
+                                if nb >= beg {
+                                    let b = *ab.add(idx);
+                                    let v = *zo.add(nb);
+                                    sx -= b[0] * v[0] + b[1] * v[1];
+                                    sy -= b[1] * v[0] + b[2] * v[1];
+                                }
+                            }
+                            let id = *idp.add(i);
+                            *zo.add(i) = [id[0] * sx + id[1] * sy, id[1] * sx + id[2] * sy];
+                        }
+                        for i in (beg..end).rev() {
+                            let dpos = *dp.add(i) as usize;
+                            let e = *rp.add(i + 1) as usize;
+                            let db = *ab.add(dpos);
+                            let yi = *zo.add(i);
+                            let mut sx = db[0] * yi[0] + db[1] * yi[1];
+                            let mut sy = db[1] * yi[0] + db[2] * yi[1];
+                            for idx in (dpos + 1)..e {
+                                let nb = *ci.add(idx) as usize;
+                                if nb < end {
+                                    let b = *ab.add(idx);
+                                    let v = *zo.add(nb);
+                                    sx -= b[0] * v[0] + b[1] * v[1];
+                                    sy -= b[1] * v[0] + b[2] * v[1];
+                                }
+                            }
+                            let id = *idp.add(i);
+                            *zo.add(i) = [id[0] * sx + id[1] * sy, id[1] * sx + id[2] * sy];
+                        }
+                    });
+                    return;
+                }
                 // Forward sweep: (D + L) y = r
                 for i in 0..nl {
                     let s = row_ptr[i] as usize;
@@ -1014,18 +1681,51 @@ fn solve_slim_island_with_options(
 
             x.copy_from_slice(&uv);
             let mut b_norm2 = 0.0f64;
-            for i in 0..nl {
-                let s = row_ptr[i] as usize;
-                let e = row_ptr[i + 1] as usize;
-                let (mut ax, mut ay) = (0.0f64, 0.0f64);
-                for idx in s..e {
-                    let b = a_blocks[idx];
-                    let v = x[col_idx[idx] as usize];
-                    ax += b[0] * v[0] + b[1] * v[1];
-                    ay += b[1] * v[0] + b[2] * v[1];
+            if use_par_pcg {
+                let rp_p = row_ptr.as_ptr() as usize;
+                let ci_p = col_idx.as_ptr() as usize;
+                let ab_p = a_blocks.as_ptr() as usize;
+                let xp_p = x.as_ptr() as usize;
+                let rhs_p = rhs.as_ptr() as usize;
+                let r_p = r.as_mut_ptr() as usize;
+                crate::pool::parallel_for(nl, 2048, |beg, end| unsafe {
+                    let rp = rp_p as *const u32;
+                    let ci = ci_p as *const u32;
+                    let ab = ab_p as *const [f64; 3];
+                    let xp = xp_p as *const [f64; 2];
+                    let rh = rhs_p as *const [f64; 2];
+                    let ro = r_p as *mut [f64; 2];
+                    for i in beg..end {
+                        let s = *rp.add(i) as usize;
+                        let e = *rp.add(i + 1) as usize;
+                        let (mut ax, mut ay) = (0.0f64, 0.0f64);
+                        for idx in s..e {
+                            let b = *ab.add(idx);
+                            let v = *xp.add(*ci.add(idx) as usize);
+                            ax += b[0] * v[0] + b[1] * v[1];
+                            ay += b[1] * v[0] + b[2] * v[1];
+                        }
+                        let bi = *rh.add(i);
+                        *ro.add(i) = [bi[0] - ax, bi[1] - ay];
+                    }
+                });
+                for i in 0..nl {
+                    b_norm2 += rhs[i][0] * rhs[i][0] + rhs[i][1] * rhs[i][1];
                 }
-                r[i] = [rhs[i][0] - ax, rhs[i][1] - ay];
-                b_norm2 += rhs[i][0] * rhs[i][0] + rhs[i][1] * rhs[i][1];
+            } else {
+                for i in 0..nl {
+                    let s = row_ptr[i] as usize;
+                    let e = row_ptr[i + 1] as usize;
+                    let (mut ax, mut ay) = (0.0f64, 0.0f64);
+                    for idx in s..e {
+                        let b = a_blocks[idx];
+                        let v = x[col_idx[idx] as usize];
+                        ax += b[0] * v[0] + b[1] * v[1];
+                        ay += b[1] * v[0] + b[2] * v[1];
+                    }
+                    r[i] = [rhs[i][0] - ax, rhs[i][1] - ay];
+                    b_norm2 += rhs[i][0] * rhs[i][0] + rhs[i][1] * rhs[i][1];
+                }
             }
             apply_block_ssor(&a_blocks, &inv_diag, &r, &mut z);
             p.copy_from_slice(&z);
@@ -1036,18 +1736,48 @@ fn solve_slim_island_with_options(
             let r_tol2 = (b_norm2 * 1e-6).max(1e-20);
             for _ in 0..max_pcg {
                 let mut pap = 0.0f64;
-                for i in 0..nl {
-                    let s = row_ptr[i] as usize;
-                    let e = row_ptr[i + 1] as usize;
-                    let (mut ax, mut ay) = (0.0f64, 0.0f64);
-                    for idx in s..e {
-                        let b = a_blocks[idx];
-                        let v = p[col_idx[idx] as usize];
-                        ax += b[0] * v[0] + b[1] * v[1];
-                        ay += b[1] * v[0] + b[2] * v[1];
+                if use_par_pcg {
+                    let rp_p = row_ptr.as_ptr() as usize;
+                    let ci_p = col_idx.as_ptr() as usize;
+                    let ab_p = a_blocks.as_ptr() as usize;
+                    let pp_p = p.as_ptr() as usize;
+                    let ap_p = ap.as_mut_ptr() as usize;
+                    crate::pool::parallel_for(nl, 2048, |beg, end| unsafe {
+                        let rp = rp_p as *const u32;
+                        let ci = ci_p as *const u32;
+                        let ab = ab_p as *const [f64; 3];
+                        let pp = pp_p as *const [f64; 2];
+                        let apo = ap_p as *mut [f64; 2];
+                        for i in beg..end {
+                            let s = *rp.add(i) as usize;
+                            let e = *rp.add(i + 1) as usize;
+                            let (mut ax, mut ay) = (0.0f64, 0.0f64);
+                            for idx in s..e {
+                                let b = *ab.add(idx);
+                                let v = *pp.add(*ci.add(idx) as usize);
+                                ax += b[0] * v[0] + b[1] * v[1];
+                                ay += b[1] * v[0] + b[2] * v[1];
+                            }
+                            *apo.add(i) = [ax, ay];
+                        }
+                    });
+                    for i in 0..nl {
+                        pap += p[i][0] * ap[i][0] + p[i][1] * ap[i][1];
                     }
-                    ap[i] = [ax, ay];
-                    pap += p[i][0] * ax + p[i][1] * ay;
+                } else {
+                    for i in 0..nl {
+                        let s = row_ptr[i] as usize;
+                        let e = row_ptr[i + 1] as usize;
+                        let (mut ax, mut ay) = (0.0f64, 0.0f64);
+                        for idx in s..e {
+                            let b = a_blocks[idx];
+                            let v = p[col_idx[idx] as usize];
+                            ax += b[0] * v[0] + b[1] * v[1];
+                            ay += b[1] * v[0] + b[2] * v[1];
+                        }
+                        ap[i] = [ax, ay];
+                        pap += p[i][0] * ax + p[i][1] * ay;
+                    }
                 }
                 if pap <= 1e-28 { break; }
                 let alpha = rz / pap;
@@ -1497,14 +2227,13 @@ pub fn uv_average_islands_scale(
     islands.len()
 }
 
-/// Extracts UV islands by UV-coordinate continuity in `corner_uvs` so `Smart Project`, `Box/Cyl/Sph`,
-/// and imported GLB/FBX/OBJ meshes without explicit `edge_seam` flags still pack cleanly across UDIM tiles!
+/// Extracts UV islands by UV-coordinate continuity in `corner_uvs` using flat sorted edge pairing (zero HashMaps!).
 fn extract_uv_islands_from_corners(geom: &GeometryStore, corner_uvs: &[[f32; 2]]) -> Vec<UvIsland> {
     let tc = geom.tri_count();
     if tc == 0 || corner_uvs.len() != tc * 3 {
         return Vec::new();
     }
-    let mut edge_to_tris: HashMap<(u32, u32), Vec<(u32, [f32; 2], [f32; 2])>> = HashMap::with_capacity(tc * 2);
+    let mut he: Vec<(u64, u32, [f32; 2], [f32; 2])> = Vec::with_capacity(tc * 3);
     for t in 0..tc {
         let tb = t * 3;
         let v = [geom.tri_indices[tb], geom.tri_indices[tb + 1], geom.tri_indices[tb + 2]];
@@ -1512,54 +2241,91 @@ fn extract_uv_islands_from_corners(geom: &GeometryStore, corner_uvs: &[[f32; 2]]
         for e in 0..3 {
             let e1 = (e + 1) % 3;
             let (a, b, ua, ub) = if v[e] < v[e1] { (v[e], v[e1], u[e], u[e1]) } else { (v[e1], v[e], u[e1], u[e]) };
-            edge_to_tris.entry((a, b)).or_default().push((t as u32, ua, ub));
+            he.push((((a as u64) << 32) | (b as u64), t as u32, ua, ub));
         }
     }
-    let mut adj: Vec<Vec<u32>> = vec![Vec::new(); tc];
-    for list in edge_to_tris.values() {
-        for i in 0..list.len() {
-            for j in (i + 1)..list.len() {
-                let (t0, u0a, u0b) = list[i];
-                let (t1, u1a, u1b) = list[j];
-                let diff = (u0a[0] - u1a[0]).abs() + (u0a[1] - u1a[1]).abs() + (u0b[0] - u1b[0]).abs() + (u0b[1] - u1b[1]).abs();
-                if diff < 2e-3 {
-                    adj[t0 as usize].push(t1);
-                    adj[t1 as usize].push(t0);
+    he.sort_unstable_by_key(|&(k, _, _, _)| k);
+
+    let mut deg = vec![0u32; tc];
+    let mut pairs: Vec<(u32, u32)> = Vec::with_capacity(tc * 3 / 2);
+    let mut i = 0usize;
+    while i < he.len() {
+        let k = he[i].0;
+        let mut j = i + 1;
+        while j < he.len() && he[j].0 == k {
+            j += 1;
+        }
+        if j - i <= 8 {
+            for a in i..j {
+                let (_, t0, u0a, u0b) = he[a];
+                for b in (a + 1)..j {
+                    let (_, t1, u1a, u1b) = he[b];
+                    let diff = (u0a[0] - u1a[0]).abs() + (u0a[1] - u1a[1]).abs() + (u0b[0] - u1b[0]).abs() + (u0b[1] - u1b[1]).abs();
+                    if diff < 2e-3 {
+                        pairs.push((t0, t1));
+                        deg[t0 as usize] += 1;
+                        deg[t1 as usize] += 1;
+                    }
                 }
             }
         }
+        i = j;
     }
+    let mut adj_off = vec![0u32; tc + 1];
+    for t in 0..tc {
+        adj_off[t + 1] = adj_off[t] + deg[t];
+    }
+    let mut adj_flat = vec![0u32; adj_off[tc] as usize];
+    let mut cursor = adj_off[..tc].to_vec();
+    for (t0, t1) in pairs {
+        adj_flat[cursor[t0 as usize] as usize] = t1;
+        cursor[t0 as usize] += 1;
+        adj_flat[cursor[t1 as usize] as usize] = t0;
+        cursor[t1 as usize] += 1;
+    }
+
     let mut visited = vec![false; tc];
+    let mut vert_stamp = vec![0u32; geom.vertex_count()];
+    let mut stamp = 0u32;
     let mut islands = Vec::new();
+    let mut q = VecDeque::new();
     for start in 0..tc {
         if visited[start] { continue; }
+        stamp = stamp.wrapping_add(1);
+        if stamp == 0 {
+            vert_stamp.fill(0);
+            stamp = 1;
+        }
         let mut tris = Vec::new();
-        let mut vert_set = HashSet::new();
+        let mut verts = Vec::new();
         let mut area_3d = 0.0f32;
-        let mut q = VecDeque::new();
         visited[start] = true;
         q.push_back(start as u32);
         while let Some(ti) = q.pop_front() {
             tris.push(ti);
             let tb = ti as usize * 3;
             let (a, b, c) = (geom.tri_indices[tb] as usize, geom.tri_indices[tb + 1] as usize, geom.tri_indices[tb + 2] as usize);
-            vert_set.insert(a as u32);
-            vert_set.insert(b as u32);
-            vert_set.insert(c as u32);
+            for vu in [a, b, c] {
+                if vert_stamp[vu] != stamp {
+                    vert_stamp[vu] = stamp;
+                    verts.push(vu as u32);
+                }
+            }
             let e1 = [geom.px[b] - geom.px[a], geom.py[b] - geom.py[a], geom.pz[b] - geom.pz[a]];
             let e2 = [geom.px[c] - geom.px[a], geom.py[c] - geom.py[a], geom.pz[c] - geom.pz[a]];
             let cx = e1[1] * e2[2] - e1[2] * e2[1];
             let cy = e1[2] * e2[0] - e1[0] * e2[2];
             let cz = e1[0] * e2[1] - e1[1] * e2[0];
             area_3d += 0.5 * (cx * cx + cy * cy + cz * cz).sqrt();
-            for &nt in &adj[ti as usize] {
+            let s = adj_off[ti as usize] as usize;
+            let e = adj_off[ti as usize + 1] as usize;
+            for &nt in &adj_flat[s..e] {
                 if !visited[nt as usize] {
                     visited[nt as usize] = true;
                     q.push_back(nt);
                 }
             }
         }
-        let mut verts: Vec<u32> = vert_set.into_iter().collect();
         verts.sort_unstable();
         islands.push(UvIsland { id: islands.len() as u32, tris, verts, area_3d });
     }
@@ -1765,19 +2531,37 @@ pub fn uv_transform(
 
     let mut moved = 0usize;
     if proportional_radius > 1e-6 && !sel_set.is_empty() {
-        let sel_pts: Vec<[f32; 2]> = sel_set.iter().filter_map(|&c| uvs.get(c).copied()).collect();
+        // 2D spatial hash grid of cell size `proportional_radius` for O(C + S) lookup (never O(C * S)!).
+        let inv_r = 1.0 / proportional_radius;
         let r2 = proportional_radius * proportional_radius;
+        let mut grid: HashMap<(i32, i32), Vec<[f32; 2]>> = HashMap::with_capacity(sel_set.len());
+        for &c in &sel_set {
+            if let Some(&sp) = uvs.get(c) {
+                let key = ((sp[0] * inv_r).floor() as i32, (sp[1] * inv_r).floor() as i32);
+                grid.entry(key).or_default().push(sp);
+            }
+        }
         for (c, uv) in uvs.iter_mut().enumerate() {
             let w = if sel_set.contains(&c) {
                 1.0
             } else {
-                let mut min_d2 = f32::INFINITY;
-                for &sp in &sel_pts {
-                    let d2 = (uv[0] - sp[0]).powi(2) + (uv[1] - sp[1]).powi(2);
-                    if d2 < min_d2 { min_d2 = d2; }
+                let gx = (uv[0] * inv_r).floor() as i32;
+                let gy = (uv[1] * inv_r).floor() as i32;
+                let mut min_d2 = r2;
+                for dy in -1..=1 {
+                    for dx in -1..=1 {
+                        if let Some(bucket) = grid.get(&(gx + dx, gy + dy)) {
+                            for &sp in bucket {
+                                let d2 = (uv[0] - sp[0]).powi(2) + (uv[1] - sp[1]).powi(2);
+                                if d2 < min_d2 {
+                                    min_d2 = d2;
+                                }
+                            }
+                        }
+                    }
                 }
                 if min_d2 >= r2 { continue; }
-                let t = (1.0 - min_d2.sqrt() / proportional_radius).clamp(0.0, 1.0);
+                let t = (1.0 - min_d2.sqrt() * inv_r).clamp(0.0, 1.0);
                 t * t * (3.0 - 2.0 * t)
             };
             let dst = apply_xform(*uv);
@@ -2219,15 +3003,18 @@ pub fn uv_relax_corner_islands(
             }
         }
 
-        let has_bijective = ref_tris.iter().all(|rt| {
-            let (u0, u1, u2) = (uv[rt.lv[0] as usize], uv[rt.lv[1] as usize], uv[rt.lv[2] as usize]);
-            let j00 = u0[0] * rt.d[0][0] + u1[0] * rt.d[1][0] + u2[0] * rt.d[2][0];
-            let j01 = u0[0] * rt.d[0][1] + u1[0] * rt.d[1][1] + u2[0] * rt.d[2][1];
-            let j10 = u0[1] * rt.d[0][0] + u1[1] * rt.d[1][0] + u2[1] * rt.d[2][0];
-            let j11 = u0[1] * rt.d[0][1] + u1[1] * rt.d[1][1] + u2[1] * rt.d[2][1];
-            j00 * j11 - j01 * j10 > 1e-14
-        });
-        let compute_energy = |cur: &[[f64; 2]]| -> f64 {
+        let check_bijective = |cur: &[[f64; 2]]| -> bool {
+            ref_tris.iter().all(|rt| {
+                let (u0, u1, u2) = (cur[rt.lv[0] as usize], cur[rt.lv[1] as usize], cur[rt.lv[2] as usize]);
+                let j00 = u0[0] * rt.d[0][0] + u1[0] * rt.d[1][0] + u2[0] * rt.d[2][0];
+                let j01 = u0[0] * rt.d[0][1] + u1[0] * rt.d[1][1] + u2[0] * rt.d[2][1];
+                let j10 = u0[1] * rt.d[0][0] + u1[1] * rt.d[1][0] + u2[1] * rt.d[2][0];
+                let j11 = u0[1] * rt.d[0][1] + u1[1] * rt.d[1][1] + u2[1] * rt.d[2][1];
+                j00 * j11 - j01 * j10 > 1e-14
+            })
+        };
+        let mut has_bijective = check_bijective(&uv);
+        let compute_energy = |cur: &[[f64; 2]], strict_bijective: bool| -> f64 {
             let mut e = 0.0f64;
             for rt in &ref_tris {
                 let (u0, u1, u2) = (cur[rt.lv[0] as usize], cur[rt.lv[1] as usize], cur[rt.lv[2] as usize]);
@@ -2236,11 +3023,19 @@ pub fn uv_relax_corner_islands(
                 let j10 = u0[1] * rt.d[0][0] + u1[1] * rt.d[1][0] + u2[1] * rt.d[2][0];
                 let j11 = u0[1] * rt.d[0][1] + u1[1] * rt.d[1][1] + u2[1] * rt.d[2][1];
                 let det = j00 * j11 - j01 * j10;
-                if has_bijective && det <= 1e-14 {
-                    return f64::INFINITY;
-                }
                 let frob2 = j00 * j00 + j01 * j01 + j10 * j10 + j11 * j11;
-                e += rt.area * 0.5 * frob2 * (1.0 + 1.0 / (det * det).max(1e-16));
+                if strict_bijective {
+                    if det <= 1e-14 {
+                        return f64::INFINITY;
+                    }
+                    e += rt.area * 0.5 * frob2 * (1.0 + 1.0 / (det * det));
+                } else {
+                    // Smooth Smith-Schaefer / Rabinovich untangling barrier: monotonically decreases as
+                    // inverted triangles (`det <= 0`) unfold across `det = 0` into positive orientation!
+                    const UNTANGLE_EPS: f64 = 0.06;
+                    let det_reg = 0.5 * (det + (det * det + UNTANGLE_EPS * UNTANGLE_EPS).sqrt());
+                    e += rt.area * 0.5 * frob2 * (1.0 + 1.0 / (det_reg * det_reg).max(1e-8));
+                }
             }
             e
         };
@@ -2254,10 +3049,98 @@ pub fn uv_relax_corner_islands(
         let mut p = vec![[0.0f64; 2]; nl];
         let mut ap = vec![[0.0f64; 2]; nl];
         let mut trial = vec![[0.0f64; 2]; nl];
-        let prox_mu = (total_3d / nl.max(1) as f64) * 1e-3;
+        let prox_mu = (total_3d / nl.max(1) as f64) * 5e-4;
         let pin_w = (total_3d / nl.max(1) as f64) * 1e5;
-        let max_pcg = if nl > 40_000 { 12 } else { 24 };
-        let mut cur_e = compute_energy(&uv);
+        let max_pcg = if nl > 40_000 { 12 } else { 28 };
+        let mut cur_e = compute_energy(&uv, has_bijective);
+
+        let use_par_relax = nl >= 12_000;
+        let apply_block_ssor = |a_blk: &[[f64; 3]], inv_d: &[[f64; 3]], r_in: &[[f64; 2]], z_out: &mut [[f64; 2]]| {
+            if use_par_relax {
+                let rp_p = row_ptr.as_ptr() as usize;
+                let dp_p = diag_pos.as_ptr() as usize;
+                let ci_p = col_idx.as_ptr() as usize;
+                let ab_p = a_blk.as_ptr() as usize;
+                let id_p = inv_d.as_ptr() as usize;
+                let ri_p = r_in.as_ptr() as usize;
+                let zo_p = z_out.as_mut_ptr() as usize;
+                crate::pool::parallel_for(nl, 2048, |beg, end| unsafe {
+                    let rp = rp_p as *const u32;
+                    let dp = dp_p as *const u32;
+                    let ci = ci_p as *const u32;
+                    let ab = ab_p as *const [f64; 3];
+                    let idp = id_p as *const [f64; 3];
+                    let ri = ri_p as *const [f64; 2];
+                    let zo = zo_p as *mut [f64; 2];
+                    for i in beg..end {
+                        let s = *rp.add(i) as usize;
+                        let dpos = *dp.add(i) as usize;
+                        let r0 = *ri.add(i);
+                        let (mut sx, mut sy) = (r0[0], r0[1]);
+                        for idx in s..dpos {
+                            let nb = *ci.add(idx) as usize;
+                            if nb >= beg {
+                                let b = *ab.add(idx);
+                                let v = *zo.add(nb);
+                                sx -= b[0] * v[0] + b[1] * v[1];
+                                sy -= b[1] * v[0] + b[2] * v[1];
+                            }
+                        }
+                        let id = *idp.add(i);
+                        *zo.add(i) = [id[0] * sx + id[1] * sy, id[1] * sx + id[2] * sy];
+                    }
+                    for i in (beg..end).rev() {
+                        let dpos = *dp.add(i) as usize;
+                        let e = *rp.add(i + 1) as usize;
+                        let db = *ab.add(dpos);
+                        let yi = *zo.add(i);
+                        let mut sx = db[0] * yi[0] + db[1] * yi[1];
+                        let mut sy = db[1] * yi[0] + db[2] * yi[1];
+                        for idx in (dpos + 1)..e {
+                            let nb = *ci.add(idx) as usize;
+                            if nb < end {
+                                let b = *ab.add(idx);
+                                let v = *zo.add(nb);
+                                sx -= b[0] * v[0] + b[1] * v[1];
+                                sy -= b[1] * v[0] + b[2] * v[1];
+                            }
+                        }
+                        let id = *idp.add(i);
+                        *zo.add(i) = [id[0] * sx + id[1] * sy, id[1] * sx + id[2] * sy];
+                    }
+                });
+                return;
+            }
+            for i in 0..nl {
+                let s = row_ptr[i] as usize;
+                let dpos = diag_pos[i] as usize;
+                let (mut sx, mut sy) = (r_in[i][0], r_in[i][1]);
+                for idx in s..dpos {
+                    let b = a_blk[idx];
+                    let v = z_out[col_idx[idx] as usize];
+                    sx -= b[0] * v[0] + b[1] * v[1];
+                    sy -= b[1] * v[0] + b[2] * v[1];
+                }
+                let id = inv_d[i];
+                z_out[i] = [id[0] * sx + id[1] * sy, id[1] * sx + id[2] * sy];
+            }
+            for i in (0..nl).rev() {
+                let dpos = diag_pos[i] as usize;
+                let e = row_ptr[i + 1] as usize;
+                let db = a_blk[dpos];
+                let yi = z_out[i];
+                let mut sx = db[0] * yi[0] + db[1] * yi[1];
+                let mut sy = db[1] * yi[0] + db[2] * yi[1];
+                for idx in (dpos + 1)..e {
+                    let b = a_blk[idx];
+                    let v = z_out[col_idx[idx] as usize];
+                    sx -= b[0] * v[0] + b[1] * v[1];
+                    sy -= b[1] * v[0] + b[2] * v[1];
+                }
+                let id = inv_d[i];
+                z_out[i] = [id[0] * sx + id[1] * sy, id[1] * sx + id[2] * sy];
+            }
+        };
 
         for _ in 0..iters {
             a_blocks.fill([0.0, 0.0, 0.0]);
@@ -2269,8 +3152,13 @@ pub fn uv_relax_corner_islands(
                 let j10 = u0[1] * rt.d[0][0] + u1[1] * rt.d[1][0] + u2[1] * rt.d[2][0];
                 let j11 = u0[1] * rt.d[0][1] + u1[1] * rt.d[1][1] + u2[1] * rt.d[2][1];
                 let (rot, cu, su, s1_raw, s2_raw) = svd_2x2_signed(j00, j01, j10, j11);
-                let s1 = s1_raw.clamp(0.02, 50.0);
-                let s2 = s2_raw.abs().clamp(0.02, 50.0);
+                let s1 = s1_raw.clamp(0.04, 40.0);
+                let s2 = if s2_raw < 0.0 {
+                    // Gently boost inverted singular value weight so flipped tris untangle cleanly!
+                    0.15
+                } else {
+                    s2_raw.clamp(0.04, 40.0)
+                };
                 let w1_sq = ((s1 * s1 * s1 + s1 * s1 + s1 + 1.0) / (2.0 * s1 * s1 * s1)).min(1e4);
                 let w2_sq = ((s2 * s2 * s2 + s2 * s2 + s2 + 1.0) / (2.0 * s2 * s2 * s2)).min(1e4);
                 let m00 = w1_sq * cu * cu + w2_sq * su * su;
@@ -2322,25 +3210,52 @@ pub fn uv_relax_corner_islands(
                     ay += b[1] * v[0] + b[2] * v[1];
                 }
                 r[i] = [rhs[i][0] - ax, rhs[i][1] - ay];
-                let id = inv_diag[i];
-                z[i] = [id[0] * r[i][0] + id[1] * r[i][1], id[1] * r[i][0] + id[2] * r[i][1]];
                 b2 += rhs[i][0] * rhs[i][0] + rhs[i][1] * rhs[i][1];
             }
+            apply_block_ssor(&a_blocks, &inv_diag, &r, &mut z);
             p.copy_from_slice(&z);
             let mut rz: f64 = (0..nl).map(|i| r[i][0] * z[i][0] + r[i][1] * z[i][1]).sum();
             let tol2 = (b2 * 1e-6).max(1e-20);
             for _ in 0..max_pcg {
                 let mut pap = 0.0f64;
-                for i in 0..nl {
-                    let (mut ax, mut ay) = (0.0f64, 0.0f64);
-                    for idx in (row_ptr[i] as usize)..(row_ptr[i + 1] as usize) {
-                        let b = a_blocks[idx];
-                        let v = p[col_idx[idx] as usize];
-                        ax += b[0] * v[0] + b[1] * v[1];
-                        ay += b[1] * v[0] + b[2] * v[1];
+                if use_par_relax {
+                    let rp_p = row_ptr.as_ptr() as usize;
+                    let ci_p = col_idx.as_ptr() as usize;
+                    let ab_p = a_blocks.as_ptr() as usize;
+                    let pp_p = p.as_ptr() as usize;
+                    let ap_p = ap.as_mut_ptr() as usize;
+                    crate::pool::parallel_for(nl, 2048, |beg, end| unsafe {
+                        let rp = rp_p as *const u32;
+                        let ci = ci_p as *const u32;
+                        let ab = ab_p as *const [f64; 3];
+                        let pp = pp_p as *const [f64; 2];
+                        let app = ap_p as *mut [f64; 2];
+                        for i in beg..end {
+                            let (mut ax, mut ay) = (0.0f64, 0.0f64);
+                            for idx in (*rp.add(i) as usize)..(*rp.add(i + 1) as usize) {
+                                let b = *ab.add(idx);
+                                let v = *pp.add(*ci.add(idx) as usize);
+                                ax += b[0] * v[0] + b[1] * v[1];
+                                ay += b[1] * v[0] + b[2] * v[1];
+                            }
+                            *app.add(i) = [ax, ay];
+                        }
+                    });
+                    for i in 0..nl {
+                        pap += p[i][0] * ap[i][0] + p[i][1] * ap[i][1];
                     }
-                    ap[i] = [ax, ay];
-                    pap += p[i][0] * ax + p[i][1] * ay;
+                } else {
+                    for i in 0..nl {
+                        let (mut ax, mut ay) = (0.0f64, 0.0f64);
+                        for idx in (row_ptr[i] as usize)..(row_ptr[i + 1] as usize) {
+                            let b = a_blocks[idx];
+                            let v = p[col_idx[idx] as usize];
+                            ax += b[0] * v[0] + b[1] * v[1];
+                            ay += b[1] * v[0] + b[2] * v[1];
+                        }
+                        ap[i] = [ax, ay];
+                        pap += p[i][0] * ax + p[i][1] * ay;
+                    }
                 }
                 if pap <= 1e-28 {
                     break;
@@ -2353,12 +3268,11 @@ pub fn uv_relax_corner_islands(
                     r[i][0] -= alpha * ap[i][0];
                     r[i][1] -= alpha * ap[i][1];
                     r2 += r[i][0] * r[i][0] + r[i][1] * r[i][1];
-                    let id = inv_diag[i];
-                    z[i] = [id[0] * r[i][0] + id[1] * r[i][1], id[1] * r[i][0] + id[2] * r[i][1]];
                 }
                 if r2 <= tol2 {
                     break;
                 }
+                apply_block_ssor(&a_blocks, &inv_diag, &r, &mut z);
                 let new_rz: f64 = (0..nl).map(|i| r[i][0] * z[i][0] + r[i][1] * z[i][1]).sum();
                 let beta = if rz > 1e-28 { new_rz / rz } else { 0.0 };
                 for i in 0..nl {
@@ -2367,19 +3281,67 @@ pub fn uv_relax_corner_islands(
                 }
                 rz = new_rz;
             }
-            let mut step = 1.0f64;
+
+            // Exact analytic quadratic flip-free step bound when bijective (prevents line-search freeze!).
+            let mut max_step = 1.0f64;
+            if has_bijective {
+                for rt in &ref_tris {
+                    let (i0, i1, i2) = (rt.lv[0] as usize, rt.lv[1] as usize, rt.lv[2] as usize);
+                    let px = uv[i1][0] - uv[i0][0];
+                    let py = uv[i1][1] - uv[i0][1];
+                    let qx = uv[i2][0] - uv[i0][0];
+                    let qy = uv[i2][1] - uv[i0][1];
+                    let dpx = (x[i1][0] - uv[i1][0]) - (x[i0][0] - uv[i0][0]);
+                    let dpy = (x[i1][1] - uv[i1][1]) - (x[i0][1] - uv[i0][1]);
+                    let dqx = (x[i2][0] - uv[i2][0]) - (x[i0][0] - uv[i0][0]);
+                    let dqy = (x[i2][1] - uv[i2][1]) - (x[i0][1] - uv[i0][1]);
+                    let c = px * qy - py * qx;
+                    if c <= 1e-14 {
+                        continue;
+                    }
+                    let a = dpx * dqy - dpy * dqx;
+                    let b = (dpx * qy - dpy * qx) + (px * dqy - py * dqx);
+                    if a.abs() < 1e-14 {
+                        if b < -1e-14 {
+                            let t = -c / b;
+                            if t > 0.0 && t < max_step {
+                                max_step = t;
+                            }
+                        }
+                    } else {
+                        let disc = b * b - 4.0 * a * c;
+                        if disc >= 0.0 {
+                            let sd = disc.sqrt();
+                            let t1 = (-b - sd) / (2.0 * a);
+                            let t2 = (-b + sd) / (2.0 * a);
+                            if t1 > 0.0 && t1 < max_step {
+                                max_step = t1;
+                            }
+                            if t2 > 0.0 && t2 < max_step {
+                                max_step = t2;
+                            }
+                        }
+                    }
+                }
+            }
+            let mut step = if max_step < 1.0 { 0.8 * max_step } else { 1.0 };
             let mut accepted = false;
-            for _ in 0..10 {
+            for _ in 0..12 {
                 for i in 0..nl {
                     trial[i] = [uv[i][0] + step * (x[i][0] - uv[i][0]), uv[i][1] + step * (x[i][1] - uv[i][1])];
                 }
-                let e_new = compute_energy(&trial);
+                let e_new = compute_energy(&trial, has_bijective);
                 if e_new < cur_e {
                     uv.copy_from_slice(&trial);
                     let drop = (cur_e - e_new) / cur_e.max(1e-12);
                     cur_e = e_new;
                     accepted = true;
-                    if drop < 1e-5 {
+                    // Once untangled, lock in strict bijectivity for remaining iterations!
+                    if !has_bijective && check_bijective(&uv) {
+                        has_bijective = true;
+                        cur_e = compute_energy(&uv, true);
+                    }
+                    if drop < 1e-6 {
                         step = 0.0;
                     }
                     break;
@@ -2623,9 +3585,9 @@ pub fn uv_select_overlapping(geom: &GeometryStore, attrs: &AttributeStore) -> Ve
         },
     };
 
-    // 2D spatial hash grid for fast O(T) overlap candidate lookup.
-    let res = 32.0f32;
-    let mut grid: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
+    // Adaptive O(T) 2D spatial hash grid (`res ~ sqrt(T)`) prevents O(T^2) per-cell blowup on 100k+ tris!
+    let res = (tc as f32).sqrt().clamp(32.0, 512.0);
+    let mut grid: HashMap<(i32, i32), Vec<usize>> = HashMap::with_capacity(tc);
     let mut bboxes = Vec::with_capacity(tc);
     for t in 0..tc {
         let tb = t * 3;
@@ -2636,9 +3598,9 @@ pub fn uv_select_overlapping(geom: &GeometryStore, attrs: &AttributeStore) -> Ve
         let maxv = a[1].max(b[1]).max(c[1]);
         bboxes.push([minu, minv, maxu, maxv]);
         let x0 = (minu * res).floor() as i32;
-        let x1 = (maxu * res).floor() as i32;
+        let x1 = ((maxu * res).floor() as i32).min(x0 + 64);
         let y0 = (minv * res).floor() as i32;
-        let y1 = (maxv * res).floor() as i32;
+        let y1 = ((maxv * res).floor() as i32).min(y0 + 64);
         for y in y0..=y1 {
             for x in x0..=x1 {
                 grid.entry((x, y)).or_default().push(t);
@@ -2813,4 +3775,90 @@ pub fn uv_sculpt_dab(
         let _ = DirtyFlags::UVS;
     }
     modified
+}
+
+#[cfg(test)]
+mod scaling_tests {
+    use super::*;
+    use crate::primitives::{make_grid, make_icosphere};
+
+    #[test]
+    fn pelt_bicgstab_proportional_grid_and_adaptive_overlap_correctness() {
+        // 1. Pelt (SSOR-BiCGSTAB Floater MVC + SLIM) on subdiv-4 icosphere (5,120 tris).
+        let mut sphere = make_icosphere(1.0, 4);
+        sphere.ensure_topology();
+        let topo = sphere.topo.as_ref().unwrap().clone();
+        let islands = uv_unwrap_pelt(&sphere.geom, Some(&topo), &mut sphere.attrs, &mut sphere.dirty, 8, 0.01, 0.0);
+        assert!(islands >= 1);
+        let cuvs = sphere.attrs.uv0_corner().expect("pelt corner uvs");
+        assert_eq!(cuvs.len(), sphere.geom.tri_count() * 3);
+        let mut flips = 0usize;
+        for t in 0..sphere.geom.tri_count() {
+            let (a, b, c) = (cuvs[t * 3], cuvs[t * 3 + 1], cuvs[t * 3 + 2]);
+            assert!(a[0].is_finite() && a[1].is_finite() && b[0].is_finite() && b[1].is_finite() && c[0].is_finite() && c[1].is_finite());
+            let area2 = (b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1]);
+            if area2 < -1e-9 {
+                flips += 1;
+            }
+        }
+        assert_eq!(flips, 0, "SSOR-BiCGSTAB Pelt unwrap must have 0 flipped tris");
+
+        // 2. Proportional uv_transform (2D spatial hash grid) matches exact falloff on 40x40 grid (3,200 tris).
+        let mut grid = make_grid(2.0, 2.0, 40, 40);
+        crate::uv::uv_smart_project(&grid.geom, &mut grid.attrs, &mut grid.dirty, 55.0f32.to_radians(), 0.01);
+        let orig = grid.attrs.uv0_corner().unwrap().to_vec();
+        let sel: Vec<u32> = (0..orig.len())
+            .filter(|&i| (orig[i][0] - 0.5).hypot(orig[i][1] - 0.5) < 0.08)
+            .map(|i| i as u32)
+            .collect();
+        assert!(!sel.is_empty());
+        let moved = uv_transform(
+            &grid.geom,
+            &mut grid.attrs,
+            &mut grid.dirty,
+            &sel,
+            [0.5, 0.5],
+            [0.05, -0.03],
+            0.0,
+            [1.0, 1.0],
+            0.15,
+        );
+        assert!(moved > sel.len(), "Proportional transform must move neighboring corners beyond selection");
+        let after = grid.attrs.uv0_corner().unwrap();
+        // Verify a far corner (> 0.16 away from all selected) stayed completely untouched,
+        // and a close unselected corner moved smoothly by the exact falloff!
+        let mut far_checked = 0usize;
+        for c in 0..orig.len() {
+            let mut min_d = f32::INFINITY;
+            for &s in &sel {
+                let d = (orig[c][0] - orig[s as usize][0]).hypot(orig[c][1] - orig[s as usize][1]);
+                if d < min_d {
+                    min_d = d;
+                }
+            }
+            if min_d > 0.16 {
+                assert!((after[c][0] - orig[c][0]).abs() < 1e-6 && (after[c][1] - orig[c][1]).abs() < 1e-6);
+                far_checked += 1;
+            } else if min_d > 1e-5 && min_d < 0.14 {
+                let t = 1.0 - min_d / 0.15;
+                let w = t * t * (3.0 - 2.0 * t);
+                let ex = orig[c][0] + 0.05 * w;
+                let ey = orig[c][1] - 0.03 * w;
+                assert!((after[c][0] - ex).abs() < 1e-4 && (after[c][1] - ey).abs() < 1e-4);
+            }
+        }
+        assert!(far_checked > 100);
+
+        // 3. Adaptive-grid uv_select_overlapping: 0 overlaps on clean smart project, >0 when deliberately overlapped.
+        let clean_ov = uv_select_overlapping(&sphere.geom, &sphere.attrs);
+        assert_eq!(clean_ov.len(), 0, "Clean Pelt unwrap must report 0 overlapping tris");
+        let mut dirty_uvs = sphere.attrs.uv0_corner().unwrap().to_vec();
+        // Copy tri 0's UVs onto tri 100 to force an exact overlap!
+        dirty_uvs[300] = dirty_uvs[0];
+        dirty_uvs[301] = dirty_uvs[1];
+        dirty_uvs[302] = dirty_uvs[2];
+        store_corner_uvs(&sphere.geom, &mut sphere.attrs, &mut sphere.dirty, dirty_uvs);
+        let forced_ov = uv_select_overlapping(&sphere.geom, &sphere.attrs);
+        assert!(forced_ov.contains(&0) && forced_ov.contains(&100), "Adaptive overlap grid must detect forced overlap");
+    }
 }

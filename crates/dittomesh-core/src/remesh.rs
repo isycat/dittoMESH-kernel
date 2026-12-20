@@ -27,7 +27,17 @@ pub fn voxel_remesh(
     smooth_iterations: u32,
 ) -> EditResult {
     let tc = geom.tri_count();
-    if tc == 0 || voxel_size <= 1e-6 {
+    if tc == 0 || !voxel_size.is_finite() || voxel_size <= 1e-6 {
+        return EditResult {
+            vert_count: geom.vertex_count() as u32,
+            edge_count: topo.as_ref().map_or(0, |t| t.live_edge_count() as u32),
+            face_count: topo.as_ref().map_or(0, |t| t.live_face_count() as u32),
+            tri_count: tc as u32,
+        };
+    }
+
+    let aabb_check = geom.recompute_aabb();
+    if !aabb_check.min.iter().all(|v| v.is_finite()) || !aabb_check.max.iter().all(|v| v.is_finite()) {
         return EditResult {
             vert_count: geom.vertex_count() as u32,
             edge_count: topo.as_ref().map_or(0, |t| t.live_edge_count() as u32),
@@ -70,11 +80,15 @@ pub fn voxel_remesh(
     let mut tri_pos: Vec<[[f32; 3]; 3]> = Vec::with_capacity(tc);
     let mut slice_tri_counts = vec![0u32; nz];
     let mut tri_z_ranges: Vec<(usize, usize)> = Vec::with_capacity(tc);
+    let vc_in = geom.vertex_count();
     for t in 0..tc {
         let base = t * 3;
         let a = geom.tri_indices[base] as usize;
         let b = geom.tri_indices[base + 1] as usize;
         let c = geom.tri_indices[base + 2] as usize;
+        if a >= vc_in || b >= vc_in || c >= vc_in {
+            continue;
+        }
         let pa = [geom.px[a], geom.py[a], geom.pz[a]];
         let pb = [geom.px[b], geom.py[b], geom.pz[b]];
         let pc = [geom.px[c], geom.py[c], geom.pz[c]];
@@ -950,6 +964,7 @@ where
     let mut corner_uvs: Option<Vec<[f32; 2]>> = None;
     let mut vert_uvs: Option<Vec<[f32; 2]>> = None;
     let mut vert_mask: Option<Vec<f32>> = None;
+    let mut vert_colors: Option<Vec<[f32; 4]>> = None;
     let mut next_fid: u32 = 0;
     let mut broken_fids: HashSet<u32> = HashSet::new();
     let mut dirty_normal_verts: HashSet<u32> = HashSet::new();
@@ -958,6 +973,9 @@ where
     let mut cur_to_orig: HashMap<usize, usize> = HashMap::new();
     // Maps current vertex index -> original vertex index (< init_vc) when displaced by swap_remove, size O(K).
     let mut vert_orig_id: HashMap<u32, u32> = HashMap::new();
+    let mut remapped_tri_slots: Vec<usize> = Vec::new();
+    let mut vert_swaps: Vec<(u32, u32)> = Vec::new();
+    let mut pre_mutation_leaves: Vec<u32> = Vec::new();
 
     macro_rules! ensure_mutated {
         () => {
@@ -1000,6 +1018,17 @@ where
                         vert_mask = Some(v);
                     }
                 }
+                if attrs
+                    .color0_vertex()
+                    .is_some_and(|c| c.len() == init_vc)
+                {
+                    if let Some(crate::attr::AttrColumn::Vec4(v)) = attrs.columns.remove(&(
+                        crate::attr::AttrDomain::Vertex,
+                        crate::attr::semantic::COLOR0.to_string(),
+                    )) {
+                        vert_colors = Some(v);
+                    }
+                }
             }
         };
     }
@@ -1031,6 +1060,14 @@ where
         });
         local_tri_set.clear();
         local_tri_set.extend(local_tris.iter().copied());
+        for &t in &local_tris {
+            let base = t * 3;
+            for k in 0..3 {
+                pre_mutation_leaves.push(geom.tri_indices[base + k] / leaf_size);
+            }
+        }
+        pre_mutation_leaves.sort_unstable();
+        pre_mutation_leaves.dedup();
     }
 
     let vert_complete = |v: u32, v_orig: &HashMap<u32, u32>| -> bool {
@@ -1046,10 +1083,572 @@ where
     };
 
     // 1. Subdivide long edges strictly on local triangles intersecting the brush sphere (up to 2 passes for coarse primitives).
-    //    All 8 split bitmasks preserve exact CCW orientation and emit zero T-junctions.
+    //    When the local patch is quad-dominant (`tri_to_face` pairs form valid quads), perform quad-friendly
+    //    1-to-4 quad subdivision with balanced quad transition templates (2-opp -> 2 quads, 2-adj -> 3 quads,
+    //    3-edge -> 3 quads + 1 tri, 1-edge -> 3 tris) while leaving untouched quads 100% intact and falling back
+    //    conformally to triangle splitting on triangulated regions!
     let mut ops_done = 0u32;
     let max_split_passes = if !allow_split { 0 } else if init_tc < 256 { 2 } else { 1 };
-    for _pass in 0..max_split_passes {
+    let mut quad_dominant_patch = false;
+
+    if allow_split && has_tri_to_face && max_split_passes > 0 {
+        for _qpass in 0..max_split_passes {
+            let vc_now = geom.vertex_count();
+            let tc_now = geom.tri_count();
+            let cuv_ro: Option<&[[f32; 2]]> = if mutated {
+                corner_uvs.as_deref()
+            } else {
+                attrs
+                    .get_vec2(crate::attr::AttrDomain::Corner, crate::attr::semantic::UV0)
+                    .filter(|u| u.len() == tc_now * 3)
+            };
+
+            // Group local triangles by `tri_to_face` to identify valid local quads in O(K).
+            let mut fid_tris: HashMap<u32, (usize, Option<usize>, u8)> = HashMap::with_capacity(local_tris.len());
+            for &t in &local_tris {
+                if t >= tc_now {
+                    continue;
+                }
+                let fid = geom.tri_to_face[t];
+                fid_tris
+                    .entry(fid)
+                    .and_modify(|e| {
+                        if e.2 == 1 {
+                            e.1 = Some(t);
+                        }
+                        e.2 = e.2.saturating_add(1);
+                    })
+                    .or_insert((t, None, 1));
+            }
+
+            struct LocalQuad {
+                fid: u32,
+                t0: usize,
+                t1: usize,
+                verts: [u32; 4],
+                uvs: [[f32; 2]; 4],
+                hits_sphere: bool,
+            }
+
+            let mut local_quads: Vec<LocalQuad> = Vec::new();
+            let mut quad_tri_set: HashSet<usize> = HashSet::new();
+            let mut sphere_quad_tris = 0usize;
+            let mut sphere_total_tris = 0usize;
+
+            for (&fid, &(t0, t1_opt, cnt)) in &fid_tris {
+                let Some(t1) = t1_opt.filter(|_| cnt == 2) else {
+                    continue;
+                };
+                if let Some((qv, quv)) = extract_quad_from_tri_pair(geom, t0, t1, cuv_ro) {
+                    let hit0 = tri_hits_sphere(geom, geom.tri_indices[t0 * 3], geom.tri_indices[t0 * 3 + 1], geom.tri_indices[t0 * 3 + 2]);
+                    let hit1 = tri_hits_sphere(geom, geom.tri_indices[t1 * 3], geom.tri_indices[t1 * 3 + 1], geom.tri_indices[t1 * 3 + 2]);
+                    if hit0 { sphere_quad_tris += 1; }
+                    if hit1 { sphere_quad_tris += 1; }
+                    quad_tri_set.insert(t0);
+                    quad_tri_set.insert(t1);
+                    local_quads.push(LocalQuad {
+                        fid,
+                        t0,
+                        t1,
+                        verts: qv,
+                        uvs: quv,
+                        hits_sphere: hit0 || hit1,
+                    });
+                }
+            }
+            for &t in &local_tris {
+                if t >= tc_now {
+                    continue;
+                }
+                let base = t * 3;
+                let (a, b, c) = (geom.tri_indices[base], geom.tri_indices[base + 1], geom.tri_indices[base + 2]);
+                if (a as usize) < vc_now && (b as usize) < vc_now && (c as usize) < vc_now && tri_hits_sphere(geom, a, b, c) {
+                    sphere_total_tris += 1;
+                }
+            }
+
+            // Require quad-dominant local patch (>= 50% of brush-sphere tris belong to valid quads).
+            if sphere_total_tris == 0 || sphere_quad_tris * 2 < sphere_total_tris {
+                break;
+            }
+            quad_dominant_patch = true;
+
+            let mut split_edge_list: Vec<(u32, u32)> = Vec::new();
+            let mut split_edge_seen: HashSet<(u32, u32)> = HashSet::new();
+            {
+                let mask_ro: Option<&[f32]> = if mutated {
+                    vert_mask.as_deref()
+                } else {
+                    attrs.sculpt_mask().filter(|m| m.len() == vc_now)
+                };
+                let edge_masked = |u: u32, v: u32| -> bool {
+                    if !mask_active {
+                        return false;
+                    }
+                    mask_ro.is_some_and(|vm| {
+                        vm.get(u as usize).copied().unwrap_or(0.0) >= 0.99
+                            && vm.get(v as usize).copied().unwrap_or(0.0) >= 0.99
+                    })
+                };
+
+                // Select outer quad edges for 1-to-4 quad refinement (ignoring hidden internal quad diagonals!).
+                for q in &local_quads {
+                    if !q.hits_sphere {
+                        continue;
+                    }
+                    let mut any_long = false;
+                    let mut any_masked_edge = false;
+                    for e in 0..4 {
+                        let u = q.verts[e];
+                        let v = q.verts[(e + 1) & 3];
+                        if edge_masked(u, v) {
+                            any_masked_edge = true;
+                            continue;
+                        }
+                        if dist_sq(geom, u, v) > max_edge_sq {
+                            any_long = true;
+                        }
+                    }
+                    if !any_long {
+                        continue;
+                    }
+                    for e in 0..4 {
+                        let u = q.verts[e];
+                        let v = q.verts[(e + 1) & 3];
+                        if edge_masked(u, v) {
+                            continue;
+                        }
+                        if !any_masked_edge || dist_sq(geom, u, v) > max_edge_sq {
+                            let k = edge_key(u, v);
+                            if split_edge_seen.insert(k) {
+                                split_edge_list.push(k);
+                            }
+                        }
+                    }
+                }
+                // Also split long edges on any non-quad triangles inside the brush sphere (seamless mixed-mesh fallback).
+                for &t in &local_tris {
+                    if t >= tc_now || quad_tri_set.contains(&t) {
+                        continue;
+                    }
+                    let base = t * 3;
+                    let (a, b, c) = (geom.tri_indices[base], geom.tri_indices[base + 1], geom.tri_indices[base + 2]);
+                    if (a as usize) >= vc_now || (b as usize) >= vc_now || (c as usize) >= vc_now {
+                        continue;
+                    }
+                    if !tri_hits_sphere(geom, a, b, c) {
+                        continue;
+                    }
+                    for (u, v) in [(a, b), (b, c), (c, a)] {
+                        if edge_masked(u, v) {
+                            continue;
+                        }
+                        if dist_sq(geom, u, v) > max_edge_sq {
+                            let k = edge_key(u, v);
+                            if split_edge_seen.insert(k) {
+                                split_edge_list.push(k);
+                            }
+                        }
+                    }
+                }
+            }
+
+            if split_edge_list.is_empty() {
+                break;
+            }
+            ensure_mutated!();
+            ops_done += split_edge_list.len() as u32;
+
+            // Create midpoint vertices for all split edges with full attribute interpolation.
+            let mut split_edges: HashMap<(u32, u32), u32> = HashMap::with_capacity(split_edge_list.len());
+            for (u, v) in split_edge_list {
+                let (uu, vu) = (u as usize, v as usize);
+                let mid = [
+                    0.5 * (geom.px[uu] + geom.px[vu]),
+                    0.5 * (geom.py[uu] + geom.py[vu]),
+                    0.5 * (geom.pz[uu] + geom.pz[vu]),
+                ];
+                let vid = geom.push_vertex(mid);
+                if let Some(ref mut vm) = vert_mask {
+                    let m0 = vm.get(uu).copied().unwrap_or(0.0);
+                    let m1 = vm.get(vu).copied().unwrap_or(0.0);
+                    vm.push(0.5 * (m0 + m1));
+                }
+                if let Some(ref mut vuv) = vert_uvs {
+                    let uv0 = vuv.get(uu).copied().unwrap_or([0.0; 2]);
+                    let uv1 = vuv.get(vu).copied().unwrap_or([0.0; 2]);
+                    vuv.push([0.5 * (uv0[0] + uv1[0]), 0.5 * (uv0[1] + uv1[1])]);
+                }
+                if let Some(ref mut vcol) = vert_colors {
+                    let c0 = vcol.get(uu).copied().unwrap_or([1.0; 4]);
+                    let c1 = vcol.get(vu).copied().unwrap_or([1.0; 4]);
+                    vcol.push([
+                        0.5 * (c0[0] + c1[0]),
+                        0.5 * (c0[1] + c1[1]),
+                        0.5 * (c0[2] + c1[2]),
+                        0.5 * (c0[3] + c1[3]),
+                    ]);
+                }
+                dirty_normal_verts.insert(vid);
+                split_edges.insert((u, v), vid);
+            }
+
+            let mid_uv = |p: [f32; 2], q: [f32; 2]| [0.5 * (p[0] + q[0]), 0.5 * (p[1] + q[1])];
+
+            // Helper closure to create a quad face-center vertex interpolating all vertex attributes.
+            let push_quad_center = |g: &mut GeometryStore,
+                                    vm_opt: &mut Option<Vec<f32>>,
+                                    vuv_opt: &mut Option<Vec<[f32; 2]>>,
+                                    vcol_opt: &mut Option<Vec<[f32; 4]>>,
+                                    dnv: &mut HashSet<u32>,
+                                    qv: [u32; 4]|
+             -> u32 {
+                let (i0, i1, i2, i3) = (qv[0] as usize, qv[1] as usize, qv[2] as usize, qv[3] as usize);
+                let ctr = [
+                    0.25 * (g.px[i0] + g.px[i1] + g.px[i2] + g.px[i3]),
+                    0.25 * (g.py[i0] + g.py[i1] + g.py[i2] + g.py[i3]),
+                    0.25 * (g.pz[i0] + g.pz[i1] + g.pz[i2] + g.pz[i3]),
+                ];
+                let cid = g.push_vertex(ctr);
+                if let Some(vm) = vm_opt.as_mut() {
+                    let avg = 0.25
+                        * (vm.get(i0).copied().unwrap_or(0.0)
+                            + vm.get(i1).copied().unwrap_or(0.0)
+                            + vm.get(i2).copied().unwrap_or(0.0)
+                            + vm.get(i3).copied().unwrap_or(0.0));
+                    vm.push(avg);
+                }
+                if let Some(vuv) = vuv_opt.as_mut() {
+                    let a0 = vuv.get(i0).copied().unwrap_or([0.0; 2]);
+                    let a1 = vuv.get(i1).copied().unwrap_or([0.0; 2]);
+                    let a2 = vuv.get(i2).copied().unwrap_or([0.0; 2]);
+                    let a3 = vuv.get(i3).copied().unwrap_or([0.0; 2]);
+                    vuv.push([
+                        0.25 * (a0[0] + a1[0] + a2[0] + a3[0]),
+                        0.25 * (a0[1] + a1[1] + a2[1] + a3[1]),
+                    ]);
+                }
+                if let Some(vcol) = vcol_opt.as_mut() {
+                    let c0 = vcol.get(i0).copied().unwrap_or([1.0; 4]);
+                    let c1 = vcol.get(i1).copied().unwrap_or([1.0; 4]);
+                    let c2 = vcol.get(i2).copied().unwrap_or([1.0; 4]);
+                    let c3 = vcol.get(i3).copied().unwrap_or([1.0; 4]);
+                    vcol.push([
+                        0.25 * (c0[0] + c1[0] + c2[0] + c3[0]),
+                        0.25 * (c0[1] + c1[1] + c2[1] + c3[1]),
+                        0.25 * (c0[2] + c1[2] + c2[2] + c3[2]),
+                        0.25 * (c0[3] + c1[3] + c2[3] + c3[3]),
+                    ]);
+                }
+                dnv.insert(cid);
+                cid
+            };
+
+            // Conformally refine EVERY local quad touching any split edge using pure-quad & balanced templates.
+            for q in &local_quads {
+                let raw_m = [
+                    split_edges.get(&edge_key(q.verts[0], q.verts[1])).copied(),
+                    split_edges.get(&edge_key(q.verts[1], q.verts[2])).copied(),
+                    split_edges.get(&edge_key(q.verts[2], q.verts[3])).copied(),
+                    split_edges.get(&edge_key(q.verts[3], q.verts[0])).copied(),
+                ];
+                let mask_bits = (usize::from(raw_m[0].is_some()))
+                    | (usize::from(raw_m[1].is_some()) << 1)
+                    | (usize::from(raw_m[2].is_some()) << 2)
+                    | (usize::from(raw_m[3].is_some()) << 3);
+                if mask_bits == 0 {
+                    continue;
+                }
+                for &v in &q.verts {
+                    dirty_normal_verts.insert(v);
+                }
+
+                // Determine canonical rotation offset so split patterns reduce to 5 exact templates.
+                let rot: usize = match mask_bits {
+                    0b1111 => 0,
+                    0b0001 | 0b0011 | 0b0101 | 0b0111 => 0,
+                    0b0010 | 0b0110 | 0b1010 | 0b1110 => 1,
+                    0b0100 | 0b1100 | 0b1101 => 2,
+                    0b1000 | 0b1001 | 0b1011 => 3,
+                    _ => 0,
+                };
+                let v = [
+                    q.verts[rot & 3],
+                    q.verts[(rot + 1) & 3],
+                    q.verts[(rot + 2) & 3],
+                    q.verts[(rot + 3) & 3],
+                ];
+                let u = [
+                    q.uvs[rot & 3],
+                    q.uvs[(rot + 1) & 3],
+                    q.uvs[(rot + 2) & 3],
+                    q.uvs[(rot + 3) & 3],
+                ];
+                let m = [
+                    raw_m[rot & 3],
+                    raw_m[(rot + 1) & 3],
+                    raw_m[(rot + 2) & 3],
+                    raw_m[(rot + 3) & 3],
+                ];
+                let um = [
+                    mid_uv(u[0], u[1]),
+                    mid_uv(u[1], u[2]),
+                    mid_uv(u[2], u[3]),
+                    mid_uv(u[3], u[0]),
+                ];
+                let uc = [
+                    0.25 * (u[0][0] + u[1][0] + u[2][0] + u[3][0]),
+                    0.25 * (u[0][1] + u[1][1] + u[2][1] + u[3][1]),
+                ];
+
+                // Build output triangle list `(tri_verts, tri_uvs, fid)` — max 8 triangles (4 quads).
+                let mut out_tris: [([u32; 3], [[f32; 2]; 3], u32); 8] = [([0; 3], [[0.0; 2]; 3], 0); 8];
+                let mut out_n = 0usize;
+                macro_rules! push_q {
+                    ($qv:expr, $qu:expr, $fid:expr) => {{
+                        let qv: [u32; 4] = $qv;
+                        let qu: [[f32; 2]; 4] = $qu;
+                        let fid: u32 = $fid;
+                        out_tris[out_n] = ([qv[0], qv[1], qv[2]], [qu[0], qu[1], qu[2]], fid);
+                        out_n += 1;
+                        out_tris[out_n] = ([qv[0], qv[2], qv[3]], [qu[0], qu[2], qu[3]], fid);
+                        out_n += 1;
+                    }};
+                }
+                macro_rules! push_t {
+                    ($tv:expr, $tu:expr, $fid:expr) => {{
+                        out_tris[out_n] = ($tv, $tu, $fid);
+                        out_n += 1;
+                    }};
+                }
+
+                match (m[0], m[1], m[2], m[3]) {
+                    // 1-to-4 pure quad subdivision
+                    (Some(m0), Some(m1), Some(m2), Some(m3)) => {
+                        let c = push_quad_center(geom, &mut vert_mask, &mut vert_uvs, &mut vert_colors, &mut dirty_normal_verts, v);
+                        let (f1, f2, f3) = (next_fid, next_fid + 1, next_fid + 2);
+                        next_fid += 3;
+                        push_q!([v[0], m0, c, m3], [u[0], um[0], uc, um[3]], q.fid);
+                        push_q!([m0, v[1], m1, c], [um[0], u[1], um[1], uc], f1);
+                        push_q!([c, m1, v[2], m2], [uc, um[1], u[2], um[2]], f2);
+                        push_q!([m3, c, m2, v[3]], [um[3], uc, um[2], u[3]], f3);
+                    }
+                    // 3 split edges -> 3 pure quads + 1 transition triangle
+                    (Some(m0), Some(m1), Some(m2), None) => {
+                        let c = push_quad_center(geom, &mut vert_mask, &mut vert_uvs, &mut vert_colors, &mut dirty_normal_verts, v);
+                        let (f1, f2, f3) = (next_fid, next_fid + 1, next_fid + 2);
+                        next_fid += 3;
+                        push_q!([m0, v[1], m1, c], [um[0], u[1], um[1], uc], q.fid);
+                        push_q!([c, m1, v[2], m2], [uc, um[1], u[2], um[2]], f1);
+                        push_q!([v[0], m0, c, v[3]], [u[0], um[0], uc, u[3]], f2);
+                        push_t!([v[3], c, m2], [u[3], uc, um[2]], f3);
+                    }
+                    // 2 opposite edges split -> 2 pure quads (zero extra vertices!)
+                    (Some(m0), None, Some(m2), None) => {
+                        let f1 = next_fid;
+                        next_fid += 1;
+                        push_q!([v[0], m0, m2, v[3]], [u[0], um[0], um[2], u[3]], q.fid);
+                        push_q!([m0, v[1], v[2], m2], [um[0], u[1], u[2], um[2]], f1);
+                    }
+                    // 2 adjacent edges split -> 3 pure quads (zero triangles!)
+                    (Some(m0), Some(m1), None, None) => {
+                        let c = push_quad_center(geom, &mut vert_mask, &mut vert_uvs, &mut vert_colors, &mut dirty_normal_verts, v);
+                        let (f1, f2) = (next_fid, next_fid + 1);
+                        next_fid += 2;
+                        push_q!([m0, v[1], m1, c], [um[0], u[1], um[1], uc], q.fid);
+                        push_q!([v[0], m0, c, v[3]], [u[0], um[0], uc, u[3]], f1);
+                        push_q!([c, m1, v[2], v[3]], [uc, um[1], u[2], u[3]], f2);
+                    }
+                    // 1 edge split -> 3 symmetric conformal transition triangles (zero T-junctions)
+                    (Some(m0), None, None, None) => {
+                        let (f1, f2) = (next_fid, next_fid + 1);
+                        next_fid += 2;
+                        push_t!([v[0], m0, v[3]], [u[0], um[0], u[3]], q.fid);
+                        push_t!([m0, v[2], v[3]], [um[0], u[2], u[3]], f1);
+                        push_t!([m0, v[1], v[2]], [um[0], u[1], u[2]], f2);
+                    }
+                    _ => continue,
+                }
+
+                // Write children 0 & 1 into the quad's existing triangle slots `t0` & `t1`, append the rest.
+                let write_slot = |slot: usize,
+                                  tri: [u32; 3],
+                                  tuv: [[f32; 2]; 3],
+                                  fid: u32,
+                                  g: &mut GeometryStore,
+                                  cuv: &mut Option<Vec<[f32; 2]>>,
+                                  vuv: &mut Option<Vec<[f32; 2]>>| {
+                    let b = slot * 3;
+                    g.tri_indices[b] = tri[0];
+                    g.tri_indices[b + 1] = tri[1];
+                    g.tri_indices[b + 2] = tri[2];
+                    g.tri_to_face[slot] = fid;
+                    if let Some(cu) = cuv.as_mut()
+                        && b + 2 < cu.len()
+                    {
+                        cu[b] = tuv[0];
+                        cu[b + 1] = tuv[1];
+                        cu[b + 2] = tuv[2];
+                        if let Some(vu) = vuv.as_mut() {
+                            for k in 0..3 {
+                                if (tri[k] as usize) < vu.len() {
+                                    vu[tri[k] as usize] = tuv[k];
+                                }
+                            }
+                        }
+                    }
+                };
+                write_slot(q.t0, out_tris[0].0, out_tris[0].1, out_tris[0].2, geom, &mut corner_uvs, &mut vert_uvs);
+                write_slot(q.t1, out_tris[1].0, out_tris[1].1, out_tris[1].2, geom, &mut corner_uvs, &mut vert_uvs);
+                for &(tri, tuv, fid) in &out_tris[2..out_n] {
+                    let new_t = geom.tri_count();
+                    geom.tri_indices.extend_from_slice(&tri);
+                    geom.tri_to_face.push(fid);
+                    if let Some(ref mut cuv) = corner_uvs {
+                        cuv.extend_from_slice(&tuv);
+                        if let Some(ref mut vuv) = vert_uvs {
+                            for k in 0..3 {
+                                if (tri[k] as usize) < vuv.len() {
+                                    vuv[tri[k] as usize] = tuv[k];
+                                }
+                            }
+                        }
+                    }
+                    local_tri_set.insert(new_t);
+                    local_tris.push(new_t);
+                }
+            }
+
+            // Conformally split any non-quad local triangles sharing a split edge (zero T-junctions on mixed meshes!).
+            let orig_local_len = local_tris.len();
+            for li in 0..orig_local_len {
+                let t = local_tris[li];
+                if t >= tc_now || quad_tri_set.contains(&t) {
+                    continue;
+                }
+                let base = t * 3;
+                let a = geom.tri_indices[base];
+                let b = geom.tri_indices[base + 1];
+                let c = geom.tri_indices[base + 2];
+                let mab = split_edges.get(&edge_key(a, b)).copied();
+                let mbc = split_edges.get(&edge_key(b, c)).copied();
+                let mca = split_edges.get(&edge_key(c, a)).copied();
+                if mab.is_none() && mbc.is_none() && mca.is_none() {
+                    continue;
+                }
+                dirty_normal_verts.insert(a);
+                dirty_normal_verts.insert(b);
+                dirty_normal_verts.insert(c);
+                let (ua, ub, uc) = corner_uvs
+                    .as_deref()
+                    .filter(|u| base + 2 < u.len())
+                    .map_or(([0.0; 2], [0.0; 2], [0.0; 2]), |u| (u[base], u[base + 1], u[base + 2]));
+                let um0 = mid_uv(ua, ub);
+                let um1 = mid_uv(ub, uc);
+                let um2 = mid_uv(uc, ua);
+                let mut out_tris = [[0u32; 3]; 4];
+                let mut out_uvs = [[[0.0f32; 2]; 3]; 4];
+                let out_cnt: usize = match (mab, mbc, mca) {
+                    (Some(m0), None, None) => {
+                        out_tris[0] = [a, m0, c]; out_uvs[0] = [ua, um0, uc];
+                        out_tris[1] = [m0, b, c]; out_uvs[1] = [um0, ub, uc];
+                        2
+                    }
+                    (None, Some(m1), None) => {
+                        out_tris[0] = [a, b, m1]; out_uvs[0] = [ua, ub, um1];
+                        out_tris[1] = [a, m1, c]; out_uvs[1] = [ua, um1, uc];
+                        2
+                    }
+                    (None, None, Some(m2)) => {
+                        out_tris[0] = [a, b, m2]; out_uvs[0] = [ua, ub, um2];
+                        out_tris[1] = [b, c, m2]; out_uvs[1] = [ub, uc, um2];
+                        2
+                    }
+                    (Some(m0), Some(m1), None) => {
+                        out_tris[0] = [m0, b, m1]; out_uvs[0] = [um0, ub, um1];
+                        if dist_sq(geom, a, m1) <= dist_sq(geom, m0, c) {
+                            out_tris[1] = [a, m0, m1]; out_uvs[1] = [ua, um0, um1];
+                            out_tris[2] = [a, m1, c];  out_uvs[2] = [ua, um1, uc];
+                        } else {
+                            out_tris[1] = [a, m0, c];  out_uvs[1] = [ua, um0, uc];
+                            out_tris[2] = [m0, m1, c]; out_uvs[2] = [um0, um1, uc];
+                        }
+                        3
+                    }
+                    (Some(m0), None, Some(m2)) => {
+                        out_tris[0] = [a, m0, m2]; out_uvs[0] = [ua, um0, um2];
+                        if dist_sq(geom, m0, c) <= dist_sq(geom, b, m2) {
+                            out_tris[1] = [m0, b, c];  out_uvs[1] = [um0, ub, uc];
+                            out_tris[2] = [m0, c, m2]; out_uvs[2] = [um0, uc, um2];
+                        } else {
+                            out_tris[1] = [m0, b, m2]; out_uvs[1] = [um0, ub, um2];
+                            out_tris[2] = [b, c, m2];  out_uvs[2] = [ub, uc, um2];
+                        }
+                        3
+                    }
+                    (None, Some(m1), Some(m2)) => {
+                        out_tris[0] = [m2, m1, c]; out_uvs[0] = [um2, um1, uc];
+                        if dist_sq(geom, a, m1) <= dist_sq(geom, b, m2) {
+                            out_tris[1] = [a, b, m1];  out_uvs[1] = [ua, ub, um1];
+                            out_tris[2] = [a, m1, m2]; out_uvs[2] = [ua, um1, um2];
+                        } else {
+                            out_tris[1] = [a, b, m2];  out_uvs[1] = [ua, ub, um2];
+                            out_tris[2] = [b, m1, m2]; out_uvs[2] = [ub, um1, um2];
+                        }
+                        3
+                    }
+                    (Some(m0), Some(m1), Some(m2)) => {
+                        out_tris[0] = [a, m0, m2];  out_uvs[0] = [ua, um0, um2];
+                        out_tris[1] = [m0, b, m1];  out_uvs[1] = [um0, ub, um1];
+                        out_tris[2] = [m2, m1, c];  out_uvs[2] = [um2, um1, uc];
+                        out_tris[3] = [m0, m1, m2]; out_uvs[3] = [um0, um1, um2];
+                        4
+                    }
+                    (None, None, None) => continue,
+                };
+                geom.tri_indices[base] = out_tris[0][0];
+                geom.tri_indices[base + 1] = out_tris[0][1];
+                geom.tri_indices[base + 2] = out_tris[0][2];
+                if let Some(ref mut cuv) = corner_uvs
+                    && base + 2 < cuv.len()
+                {
+                    cuv[base] = out_uvs[0][0];
+                    cuv[base + 1] = out_uvs[0][1];
+                    cuv[base + 2] = out_uvs[0][2];
+                    if let Some(ref mut vuv) = vert_uvs {
+                        for k in 0..3 {
+                            if (out_tris[0][k] as usize) < vuv.len() {
+                                vuv[out_tris[0][k] as usize] = out_uvs[0][k];
+                            }
+                        }
+                    }
+                }
+                broken_fids.insert(geom.tri_to_face[t]);
+                for ci in 1..out_cnt {
+                    let new_t = geom.tri_count();
+                    geom.tri_indices.extend_from_slice(&out_tris[ci]);
+                    if let Some(ref mut cuv) = corner_uvs {
+                        cuv.extend_from_slice(&out_uvs[ci]);
+                        if let Some(ref mut vuv) = vert_uvs {
+                            for k in 0..3 {
+                                if (out_tris[ci][k] as usize) < vuv.len() {
+                                    vuv[out_tris[ci][k] as usize] = out_uvs[ci][k];
+                                }
+                            }
+                        }
+                    }
+                    let fid = next_fid;
+                    next_fid += 1;
+                    geom.tri_to_face.push(fid);
+                    local_tri_set.insert(new_t);
+                    local_tris.push(new_t);
+                }
+            }
+        }
+    }
+
+    let tri_split_passes = if quad_dominant_patch { 0 } else { max_split_passes };
+    for _pass in 0..tri_split_passes {
         let mut split_edge_list: Vec<(u32, u32)> = Vec::new();
         let mut split_edge_seen: HashSet<(u32, u32)> = HashSet::new();
 
@@ -1100,15 +1699,23 @@ where
             ];
             let vid = geom.push_vertex(mid);
             if let Some(ref mut vm) = vert_mask {
-                let mm = 0.5 * (vm[u as usize] + vm[v as usize]);
+                let mm = 0.5 * (vm.get(u as usize).copied().unwrap_or(0.0) + vm.get(v as usize).copied().unwrap_or(0.0));
                 vm.push(mm);
             }
             if let Some(ref mut vuv) = vert_uvs {
-                let uv = [
-                    0.5 * (vuv[u as usize][0] + vuv[v as usize][0]),
-                    0.5 * (vuv[u as usize][1] + vuv[v as usize][1]),
-                ];
-                vuv.push(uv);
+                let u0 = vuv.get(u as usize).copied().unwrap_or([0.0; 2]);
+                let u1 = vuv.get(v as usize).copied().unwrap_or([0.0; 2]);
+                vuv.push([0.5 * (u0[0] + u1[0]), 0.5 * (u0[1] + u1[1])]);
+            }
+            if let Some(ref mut vcol) = vert_colors {
+                let c0 = vcol.get(u as usize).copied().unwrap_or([1.0; 4]);
+                let c1 = vcol.get(v as usize).copied().unwrap_or([1.0; 4]);
+                vcol.push([
+                    0.5 * (c0[0] + c1[0]),
+                    0.5 * (c0[1] + c1[1]),
+                    0.5 * (c0[2] + c1[2]),
+                    0.5 * (c0[3] + c1[3]),
+                ]);
             }
             dirty_normal_verts.insert(vid);
             split_edges.insert((u, v), vid);
@@ -1243,7 +1850,8 @@ where
     }
 
     // 2. Manifold Delaunay / Quality Edge-Flip pass strictly over local triangles (zero O(N) HashMap / Vec!).
-    {
+    //    Skipped on quad-dominant patches so refined and untouched quad faces stay intact!
+    if !quad_dominant_patch {
         let mut edge_tris: HashMap<(u32, u32), EdgeInc2> = HashMap::with_capacity(local_tris.len() * 2);
         for &t in &local_tris {
             let base = t * 3;
@@ -1683,7 +2291,11 @@ where
         dead_tris.sort_unstable_by(|a, b| b.cmp(a));
         dead_tris.dedup();
         for dead_t in dead_tris {
-            let last_t = geom.tri_count() - 1;
+            let cur_tri_cnt = geom.tri_count();
+            if cur_tri_cnt == 0 || dead_t >= cur_tri_cnt {
+                continue;
+            }
+            let last_t = cur_tri_cnt - 1;
             let dead_orig = cur_to_orig.remove(&dead_t).unwrap_or(dead_t);
             orig_tri_slot.insert(dead_orig, usize::MAX);
             local_tri_set.remove(&dead_t);
@@ -1704,6 +2316,7 @@ where
                 let last_orig = cur_to_orig.remove(&last_t).unwrap_or(last_t);
                 orig_tri_slot.insert(last_orig, dead_t);
                 cur_to_orig.insert(dead_t, last_orig);
+                remapped_tri_slots.push(dead_t);
                 if local_tri_set.remove(&last_t) {
                     local_tri_set.insert(dead_t);
                 }
@@ -1728,20 +2341,23 @@ where
             }
         }
 
-        // Keep vertex-domain attributes aligned with `geom.vertex_count()` before swap-removing collapsed vertices
+        // Keep ALL vertex-domain attributes aligned with `geom.vertex_count()` before swap-removing collapsed vertices
         // so `attrs.swap_remove_vertex(du)` always moves the exact same `last_v` slot as `geom.px`.
-        if attrs.vert_select.len() != geom.vertex_count() {
-            attrs.resize_vertex_domain(geom.vertex_count());
-        }
+        attrs.resize_vertex_domain(geom.vertex_count());
 
         // O(K) swap-remove dead vertices in descending order so `last_v` is always alive & unmoved!
         let mut dead_verts: Vec<u32> = collapse_map.keys().copied().collect();
         dead_verts.sort_unstable_by(|a, b| b.cmp(a));
         let cur_tc = geom.tri_count();
         for dead_v in dead_verts {
-            let last_v = (geom.vertex_count() - 1) as u32;
+            let cur_vc = geom.vertex_count();
+            if cur_vc == 0 || (dead_v as usize) >= cur_vc {
+                continue;
+            }
+            let last_v = (cur_vc - 1) as u32;
             dirty_normal_verts.remove(&dead_v);
             if dead_v < last_v {
+                vert_swaps.push((last_v, dead_v));
                 // Remap every triangle referencing `last_v` -> `dead_v` in O(deg(last_v))!
                 if let Some(list) = local_vtris.remove(&last_v) {
                     for &t in &list {
@@ -1810,6 +2426,11 @@ where
             if let Some(ref mut vuv) = vert_uvs {
                 if du < vuv.len() {
                     vuv.swap_remove(du);
+                }
+            }
+            if let Some(ref mut vcol) = vert_colors {
+                if du < vcol.len() {
+                    vcol.swap_remove(du);
                 }
             }
             attrs.swap_remove_vertex(du);
@@ -1922,6 +2543,12 @@ where
                 crate::attr::AttrColumn::Vec2(vuv),
             );
         }
+        if let Some(vcol) = vert_colors {
+            attrs.columns.insert(
+                (crate::attr::AttrDomain::Vertex, crate::attr::semantic::COLOR0.to_string()),
+                crate::attr::AttrColumn::Vec4(vcol),
+            );
+        }
 
         let face_slots = if has_tri_to_face {
             next_fid as usize
@@ -1931,11 +2558,126 @@ where
         attrs.resize_domains(final_vc, 0, face_slots, geom.tri_indices.len());
         geom.invalidate_adjacency();
         *topo = None;
-        pbvh.invalidate();
-        dirty.mark_all_dirty(final_vc as u32);
+        let pbvh_patched = use_local
+            && pbvh.patch_after_dyntopo(
+                geom,
+                &local_tris,
+                &pre_mutation_leaves,
+                &orig_tri_slot,
+                &remapped_tri_slots,
+                &vert_swaps,
+            );
+        if pbvh_patched && vert_swaps.is_empty() && final_vc >= init_vc {
+            let mut dirty_vs: Vec<u32> = dirty_normal_verts
+                .iter()
+                .copied()
+                .filter(|&v| (v as usize) < final_vc)
+                .collect();
+            for v in init_vc..final_vc {
+                dirty_vs.push(v as u32);
+            }
+            dirty_vs.sort_unstable();
+            dirty_vs.dedup();
+            let dflags = crate::dirty::DirtyFlags::POSITIONS
+                .union(crate::dirty::DirtyFlags::NORMALS)
+                .union(crate::dirty::DirtyFlags::TOPOLOGY)
+                .union(crate::dirty::DirtyFlags::RENDER_PACKED);
+            if !dirty_vs.is_empty() {
+                let mut rs = dirty_vs[0];
+                let mut re = rs + 1;
+                for &v in &dirty_vs[1..] {
+                    if v <= re + 16 {
+                        re = v + 1;
+                    } else {
+                        dirty.mark_vertex_range(rs, re - rs, dflags);
+                        rs = v;
+                        re = v + 1;
+                    }
+                }
+                dirty.mark_vertex_range(rs, re - rs, dflags);
+            }
+            dirty.flags = dirty.flags.union(crate::dirty::DirtyFlags::TOPOLOGY);
+            dirty.topology_generation = dirty.topology_generation.wrapping_add(1);
+            dirty.attribute_generation = dirty.attribute_generation.wrapping_add(1);
+        } else {
+            if !pbvh_patched {
+                pbvh.invalidate();
+            }
+            dirty.mark_all_dirty(final_vc as u32);
+        }
     }
 
     ops_done
+}
+
+/// Reconstructs an ordered CCW quad `[v0, v1, v2, v3]` and its corner UVs from a pair of triangles
+/// `(t0, t1)` sharing the same `tri_to_face` ID and exactly one opposite-directed internal diagonal.
+fn extract_quad_from_tri_pair(
+    geom: &GeometryStore,
+    t0: usize,
+    t1: usize,
+    cuv_ro: Option<&[[f32; 2]]>,
+) -> Option<([u32; 4], [[f32; 2]; 4])> {
+    let vc = geom.vertex_count();
+    let b0 = t0 * 3;
+    let b1 = t1 * 3;
+    if b0 + 2 >= geom.tri_indices.len() || b1 + 2 >= geom.tri_indices.len() {
+        return None;
+    }
+    let a = [geom.tri_indices[b0], geom.tri_indices[b0 + 1], geom.tri_indices[b0 + 2]];
+    let b = [geom.tri_indices[b1], geom.tri_indices[b1 + 1], geom.tri_indices[b1 + 2]];
+    if (a[0] as usize) >= vc
+        || (a[1] as usize) >= vc
+        || (a[2] as usize) >= vc
+        || (b[0] as usize) >= vc
+        || (b[1] as usize) >= vc
+        || (b[2] as usize) >= vc
+    {
+        return None;
+    }
+    let mut diag: Option<(usize, usize)> = None;
+    for i in 0..3 {
+        let u = a[i];
+        let v = a[(i + 1) % 3];
+        for j in 0..3 {
+            if b[j] == v && b[(j + 1) % 3] == u {
+                if diag.is_some() {
+                    return None;
+                }
+                diag = Some((i, j));
+            }
+        }
+    }
+    let (i, j) = diag?;
+    let i1 = (i + 1) % 3;
+    let i2 = (i + 2) % 3;
+    let j1 = (j + 1) % 3;
+    let j2 = (j + 2) % 3;
+    let v0 = a[i1];
+    let v1 = a[i2];
+    let v2 = a[i];
+    let v3 = b[j2];
+    if v0 == v1 || v0 == v2 || v0 == v3 || v1 == v2 || v1 == v3 || v2 == v3 {
+        return None;
+    }
+    let uvs = if let Some(cuv) = cuv_ro.filter(|u| b0 + 2 < u.len() && b1 + 2 < u.len()) {
+        let u0a = cuv[b0 + i1];
+        let u2a = cuv[b0 + i];
+        let u0b = cuv[b1 + j];
+        let u2b = cuv[b1 + j1];
+        // If a UV seam cuts across the internal quad diagonal, don't merge across the seam.
+        if (u0a[0] - u0b[0]).abs() > 1e-4
+            || (u0a[1] - u0b[1]).abs() > 1e-4
+            || (u2a[0] - u2b[0]).abs() > 1e-4
+            || (u2a[1] - u2b[1]).abs() > 1e-4
+        {
+            return None;
+        }
+        [u0a, cuv[b0 + i2], u2a, cuv[b1 + j2]]
+    } else {
+        [[0.0; 2]; 4]
+    };
+    Some(([v0, v1, v2, v3], uvs))
 }
 
 /// Exact squared distance from point `p` to 3D triangle `(a, b, c)` (Ericson, Real-Time Collision Detection).
@@ -1957,7 +2699,8 @@ fn point_triangle_dist_sq(p: [f32; 3], a: [f32; 3], b: [f32; 3], c: [f32; 3]) ->
     }
     let vc = d1 * d4 - d3 * d2;
     if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
-        let v = d1 / (d1 - d3);
+        let denom = d1 - d3;
+        let v = if denom.abs() > 1e-20 { d1 / denom } else { 0.0 };
         let q = [a[0] + ab[0] * v - p[0], a[1] + ab[1] * v - p[1], a[2] + ab[2] * v - p[2]];
         return dot3(q, q);
     }
@@ -1969,13 +2712,15 @@ fn point_triangle_dist_sq(p: [f32; 3], a: [f32; 3], b: [f32; 3], c: [f32; 3]) ->
     }
     let vb = d5 * d2 - d1 * d6;
     if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
-        let w = d2 / (d2 - d6);
+        let denom = d2 - d6;
+        let w = if denom.abs() > 1e-20 { d2 / denom } else { 0.0 };
         let q = [a[0] + ac[0] * w - p[0], a[1] + ac[1] * w - p[1], a[2] + ac[2] * w - p[2]];
         return dot3(q, q);
     }
     let va = d3 * d6 - d5 * d4;
     if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
-        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        let sum = (d4 - d3) + (d5 - d6);
+        let w = if sum.abs() > 1e-20 { (d4 - d3) / sum } else { 0.0 };
         let q = [
             b[0] + (c[0] - b[0]) * w - p[0],
             b[1] + (c[1] - b[1]) * w - p[1],
@@ -1983,7 +2728,11 @@ fn point_triangle_dist_sq(p: [f32; 3], a: [f32; 3], b: [f32; 3], c: [f32; 3]) ->
         ];
         return dot3(q, q);
     }
-    let denom = 1.0 / (va + vb + vc);
+    let total = va + vb + vc;
+    if total.abs() <= 1e-20 {
+        return dot3(ap, ap).min(dot3(bp, bp)).min(dot3(cp, cp));
+    }
+    let denom = 1.0 / total;
     let v = vb * denom;
     let w = vc * denom;
     let q = [
@@ -2157,5 +2906,198 @@ mod spike_tests {
             }
         }
         mesh.end_sculpt_stroke();
+    }
+
+    #[test]
+    fn quad_friendly_dyntopo_refines_local_quads_preserves_exterior_quads_and_stays_manifold() {
+        use std::collections::HashMap;
+        use crate::attr::{AttrColumn, AttrDomain, AttrType, semantic};
+        use crate::primitives::{make_grid, make_quad_sphere};
+        use crate::sculpt_layers::audit_mesh;
+
+        // 1. Watertight Quad Sphere with UV0, COLOR0, and SCULPT_MASK.
+        let mut sphere = make_quad_sphere(1.0, 8);
+        let init_vc = sphere.geom.vertex_count();
+        let init_tc = sphere.geom.tri_count();
+        if let AttrColumn::Vec4(cols) = sphere.attrs.ensure_column(AttrDomain::Vertex, semantic::COLOR0, AttrType::Vec4, init_vc) {
+            for v in 0..init_vc {
+                cols[v] = [0.25 + 0.5 * sphere.geom.px[v].abs(), 0.5, 0.75, 1.0];
+            }
+        }
+        {
+            let m = sphere.attrs.ensure_sculpt_mask(init_vc);
+            for v in 0..init_vc {
+                m[v] = if sphere.geom.pz[v] < -0.5 { 1.0 } else { 0.0 };
+            }
+        }
+        sphere.ensure_pbvh(true);
+
+        // Count quads outside the brush hemisphere (z < 0) before refinement.
+        let count_quad_fids = |g: &crate::geometry::GeometryStore| -> (usize, usize) {
+            let mut counts: HashMap<u32, usize> = HashMap::new();
+            for &fid in &g.tri_to_face {
+                *counts.entry(fid).or_insert(0) += 1;
+            }
+            let quads = counts.values().filter(|&&c| c == 2).count();
+            let tris = counts.values().filter(|&&c| c == 1).count();
+            (quads, tris)
+        };
+        let (init_quads, init_tris_only) = count_quad_fids(&sphere.geom);
+        assert_eq!(init_tris_only, 0, "quad sphere must start 100% quads");
+        assert_eq!(init_quads * 2, init_tc);
+
+        // Refine a localized patch at +Z pole with target detail smaller than initial quad edge length (~0.2).
+        let ops = sphere.dyntopo_refine_in_sphere([0.0, 0.0, 1.0], 0.45, 0.07);
+        assert!(ops > 0, "Quad-friendly Dyntopo must refine long edges inside brush sphere");
+        assert!(sphere.geom.vertex_count() > init_vc, "Vertex count must increase after refinement");
+
+        let (after_quads, after_tris_only) = count_quad_fids(&sphere.geom);
+        // Must have MORE quads than before (1-to-4 quad subdivision creates 4 quads per refined quad!)
+        // while keeping the vast majority of faces as true quads rather than shattering everything into tris.
+        assert!(
+            after_quads > init_quads,
+            "Quad-friendly Dyntopo must produce new refined quads (before={init_quads}, after={after_quads}, transition_tris={after_tris_only})"
+        );
+        assert!(
+            after_quads > after_tris_only * 4,
+            "Mesh must remain strongly quad-dominant (quads={after_quads}, transition_tris={after_tris_only})"
+        );
+
+        // Verify watertight manifoldness (zero T-junctions, zero non-manifold edges, zero degenerate tris!).
+        let audit = audit_mesh(&sphere.geom);
+        assert_eq!(audit.non_manifold_edges, 0, "Quad Dyntopo must produce 0 non-manifold edges");
+        assert_eq!(audit.boundary_edges, 0, "Quad Dyntopo on watertight sphere must produce 0 boundary edges (no T-junctions!)");
+        assert!(audit.is_watertight, "Quad Dyntopo output must remain watertight");
+        assert_eq!(audit.degenerate_tris, 0, "Quad Dyntopo must produce 0 degenerate triangles");
+
+        // Verify all attributes stayed synced & finite!
+        let vc = sphere.geom.vertex_count();
+        let tc = sphere.geom.tri_count();
+        assert_eq!(sphere.attrs.sculpt_mask().unwrap().len(), vc);
+        assert_eq!(sphere.attrs.color0_vertex().unwrap().len(), vc);
+        if let Some(cuv) = sphere.attrs.uv0_corner() {
+            assert_eq!(cuv.len(), tc * 3);
+        }
+        for v in 0..vc {
+            assert!(
+                sphere.geom.px[v].is_finite()
+                    && sphere.geom.py[v].is_finite()
+                    && sphere.geom.pz[v].is_finite()
+                    && sphere.geom.nx[v].is_finite()
+                    && sphere.geom.ny[v].is_finite()
+                    && sphere.geom.nz[v].is_finite()
+            );
+        }
+
+        // Verify lazy HalfEdgeMesh promotion reconstructs true 4-vertex quad faces cleanly!
+        let topo = sphere.ensure_topology();
+        let quad_faces_in_topo = (0..topo.total_face_slots())
+            .filter(|&f| topo.face_alive.get(f) && topo.face_vert_count.get(f).copied().unwrap_or(0) == 4)
+            .count();
+        assert!(
+            quad_faces_in_topo >= after_quads.saturating_sub(2),
+            "HalfEdgeMesh promotion must preserve quad faces (topo_quads={quad_faces_in_topo}, expected~={after_quads})"
+        );
+
+        // 2. Planar open quad grid: verify exterior quads outside brush radius remain untouched quads
+        //    and boundary stays clean (zero non-manifold edges).
+        let mut grid = make_grid(4.0, 4.0, 10, 10);
+        grid.ensure_pbvh(true);
+        let grid_ops = grid.dyntopo_refine_in_sphere([0.0, 0.0, 0.0], 0.55, 0.12);
+        assert!(grid_ops > 0);
+        let grid_audit = audit_mesh(&grid.geom);
+        assert_eq!(grid_audit.non_manifold_edges, 0, "Open quad grid Dyntopo must stay 100% manifold");
+        let (grid_quads, _) = count_quad_fids(&grid.geom);
+        assert!(grid_quads > 100, "Refined quad grid must grow quad count above initial 100, got {grid_quads}");
+    }
+
+    #[test]
+    fn dyntopo_falls_back_cleanly_on_triangulated_mesh_regions() {
+        use crate::primitives::make_icosphere;
+        use crate::sculpt_layers::audit_mesh;
+
+        let mut ico = make_icosphere(1.0, 3);
+        let init_tc = ico.geom.tri_count();
+        ico.ensure_pbvh(true);
+        let ops = ico.dyntopo_refine_in_sphere([0.0, 0.0, 1.0], 0.45, 0.06);
+        assert!(ops > 0, "Triangle Dyntopo fallback must still refine triangulated icosphere");
+        assert!(ico.geom.tri_count() > init_tc);
+        let audit = audit_mesh(&ico.geom);
+        assert_eq!(audit.non_manifold_edges, 0);
+        assert!(audit.is_watertight);
+    }
+
+    #[test]
+    fn dyntopo_incremental_pbvh_patch_keeps_valid_accurate_normals_and_o_k_dirty_ranges() {
+        use crate::primitives::make_grid;
+        use crate::sculpt::{BrushKind, BrushParams, FalloffCurve};
+
+        let mut mesh = make_grid(6.0, 6.0, 160, 160); // 51,200 tris (edge len 0.0375)
+        mesh.ensure_pbvh(true);
+        mesh.sync_moonshine_render_buffer();
+        mesh.dirty.clear_gpu_dirty_ranges();
+        assert!(mesh.pbvh.valid);
+        let init_vc = mesh.geom.vertex_count();
+
+        mesh.begin_sculpt_stroke(BrushKind::Draw, [0.0, 0.0, 0.0]);
+        let mut total_ops = 0u32;
+        for i in 0..3 {
+            let x = -0.3 + i as f32 * 0.3;
+            let hit = mesh.raycast([x, 5.0, 0.0], [0.0, -1.0, 0.0], 20.0);
+            assert!(hit.is_some(), "raycast before dab {i} must hit via valid PBVH");
+            let ops = mesh.dyntopo_refine_in_sphere([x, 0.0, 0.0], 0.16, 0.018);
+            assert!(ops > 0, "dab {i} must actively split edges (edge len ~0.0375 > 0.018*1.4)");
+            total_ops += ops;
+            assert!(
+                mesh.pbvh.valid,
+                "active Dyntopo dab {i} (ops={ops}) must incrementally patch PBVH and keep pbvh.valid=true!"
+            );
+            assert!(
+                mesh.ray_bvh.packets.is_empty(),
+                "hover raycast must use patched PBVH without triggering O(N log N) RayBvh rebuild!"
+            );
+            let res = mesh.sculpt_dab(
+                [x, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                BrushParams {
+                    kind: BrushKind::Draw,
+                    radius: 0.16,
+                    strength: 0.25,
+                    falloff: FalloffCurve::Smooth,
+                    ..Default::default()
+                },
+            );
+            assert!(res.touched_leaves > 0);
+            mesh.sync_moonshine_render_buffer();
+            let dirty_verts: u32 = mesh.dirty.gpu_dirty_ranges().iter().map(|r| r.count).sum();
+            let cur_vc = mesh.geom.vertex_count() as u32;
+            assert!(
+                dirty_verts < cur_vc / 4,
+                "GPU dirty range after active Dyntopo+Draw must be O(k), not full mesh! dirty={dirty_verts} / vc={cur_vc}"
+            );
+            mesh.dirty.clear_gpu_dirty_ranges();
+        }
+        mesh.end_sculpt_stroke();
+        assert!(total_ops > 0 && mesh.geom.vertex_count() > init_vc);
+
+        // Verify incremental PBVH-leaf normals match full O(T) recompute_normals()!
+        let inc_nx = mesh.geom.nx.clone();
+        let inc_ny = mesh.geom.ny.clone();
+        let inc_nz = mesh.geom.nz.clone();
+        mesh.geom.recompute_normals_full();
+        let mut max_err = 0.0f32;
+        for v in 0..mesh.geom.vertex_count() {
+            let err = (inc_nx[v] - mesh.geom.nx[v])
+                .abs()
+                .max((inc_ny[v] - mesh.geom.ny[v]).abs())
+                .max((inc_nz[v] - mesh.geom.nz[v]).abs());
+            if err > max_err {
+                max_err = err;
+            }
+        }
+        assert!(
+            max_err < 1e-4,
+            "Incremental Dyntopo+Draw PBVH-leaf normals must match full recompute_normals() (max_err={max_err})"
+        );
     }
 }

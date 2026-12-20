@@ -15,7 +15,7 @@
 //! - **Rig Actions & Pose Keyframe Interpolation (`RigAction`)** + **Pose-Space Corrective Shape Drivers**!
 //! - **Zero-Alloc Skin Output**: `evaluate()` outputs `Vec<BoneMat3x4>` (LBS) and `Vec<DualQuat>` (DQS)!
 
-use crate::attr::{AttrColumn, AttrDomain, AttrType, AttributeStore, semantic};
+use crate::attr::{AttrColumn, AttrDomain, AttributeStore, semantic};
 use crate::dirty::{DirtyFlags, DirtyTracker};
 use crate::geometry::GeometryStore;
 use crate::pool::parallel_for;
@@ -571,25 +571,46 @@ impl SparseWeightTable {
         }
     }
 
-    /// Bakes top-4 strongest influences per vertex into GPU-ready `SKIN_INDICES4` + `SKIN_WEIGHTS4`!
+    /// Bakes top-4 strongest influences per vertex into GPU-ready `SKIN_INDICES4` + `SKIN_WEIGHTS4` (zero per-vertex alloc!).
     pub fn bake_to_gpu_top4(&self, attrs: &mut AttributeStore) {
         let vc = self.per_vertex.len();
         let mut indices = vec![[0u16; 4]; vc];
         let mut weights = vec![[0.0f32; 4]; vc];
         for (v, list) in self.per_vertex.iter().enumerate() {
-            let mut sorted = list.clone();
-            sorted.sort_by(|a, b| b.1.total_cmp(&a.1));
-            let take = sorted.len().min(4);
-            let mut sum = 0.0f32;
-            for k in 0..take {
-                indices[v][k] = sorted[k].0;
-                weights[v][k] = sorted[k].1;
-                sum += sorted[k].1;
+            let mut top_b = [0u16; 4];
+            let mut top_w = [0.0f32; 4];
+            for &(bid, w) in list {
+                if w <= 0.0 {
+                    continue;
+                }
+                let mut min_k = 0usize;
+                for k in 1..4 {
+                    if top_w[k] < top_w[min_k] {
+                        min_k = k;
+                    }
+                }
+                if w > top_w[min_k] {
+                    top_w[min_k] = w;
+                    top_b[min_k] = bid;
+                }
             }
+            for a in 0..3 {
+                for b_idx in (a + 1)..4 {
+                    if top_w[b_idx] > top_w[a] {
+                        top_w.swap(a, b_idx);
+                        top_b.swap(a, b_idx);
+                    }
+                }
+            }
+            let sum = top_w[0] + top_w[1] + top_w[2] + top_w[3];
             if sum > 1e-8 {
                 let inv = 1.0 / sum;
-                for k in 0..take { weights[v][k] *= inv; }
+                for k in 0..4 {
+                    top_w[k] *= inv;
+                }
             }
+            indices[v] = top_b;
+            weights[v] = top_w;
         }
         attrs.columns.insert((AttrDomain::Vertex, semantic::SKIN_INDICES4.to_string()), AttrColumn::U16x4(indices));
         attrs.columns.insert((AttrDomain::Vertex, semantic::SKIN_WEIGHTS4.to_string()), AttrColumn::Vec4(weights));
@@ -761,6 +782,171 @@ impl Skeleton {
         }
     }
 
+    /// Renames `bone_id` in place. Returns `false` if out of range or `new_name` is blank.
+    pub fn rename_bone(&mut self, bone_id: u16, new_name: impl Into<String>) -> bool {
+        let trimmed = new_name.into().trim().to_string();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let Some(b) = self.bones.get_mut(bone_id as usize) else {
+            return false;
+        };
+        b.name = trimmed;
+        true
+    }
+
+    /// Updates a bone's rest-pose head, tail, and roll. Rejects non-finite or zero-length segments.
+    pub fn set_bone_rest(&mut self, bone_id: u16, head: [f32; 3], tail: [f32; 3], roll: f32) -> bool {
+        if !head.iter().all(|v| v.is_finite()) || !tail.iter().all(|v| v.is_finite()) || !roll.is_finite() {
+            return false;
+        }
+        let len = len3(sub3(tail, head));
+        if len < 1e-4 {
+            return false;
+        }
+        let Some(b) = self.bones.get_mut(bone_id as usize) else {
+            return false;
+        };
+        b.head = head;
+        b.tail = tail;
+        b.roll = roll;
+        true
+    }
+
+    /// Deletes `bone_id`, reparenting direct children to the removed bone's parent and remapping all indices.
+    pub fn delete_bone(&mut self, bone_id: u16) -> bool {
+        let bi = bone_id as usize;
+        if bi >= self.bones.len() {
+            return false;
+        }
+        let removed_parent = self.bones[bi].parent;
+        self.bones.remove(bi);
+
+        let remap_opt = |opt: Option<u16>| -> Option<u16> {
+            match opt {
+                None => None,
+                Some(id) if id == bone_id => removed_parent.map(|p| if p > bone_id { p - 1 } else { p }),
+                Some(id) if id > bone_id => Some(id - 1),
+                Some(id) => Some(id),
+            }
+        };
+        let remap_ref = |id: u16| -> Option<u16> {
+            if id == bone_id {
+                None
+            } else if id > bone_id {
+                Some(id - 1)
+            } else {
+                Some(id)
+            }
+        };
+
+        for b in &mut self.bones {
+            let was_child = b.parent == Some(bone_id);
+            b.parent = remap_opt(b.parent);
+            if was_child && b.parent.is_none() {
+                b.connected = false;
+            }
+            b.constraints.retain_mut(|c| match c {
+                BoneConstraint::CopyLocation { target_bone, .. }
+                | BoneConstraint::CopyRotation { target_bone, .. }
+                | BoneConstraint::CopyScale { target_bone, .. }
+                | BoneConstraint::CopyTransforms { target_bone, .. } => {
+                    if let Some(next) = remap_ref(*target_bone) {
+                        *target_bone = next;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                BoneConstraint::ChildOf { parent_bone, .. } => {
+                    if let Some(next) = remap_ref(*parent_bone) {
+                        *parent_bone = next;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                BoneConstraint::Action { driver_bone, .. } => {
+                    if let Some(next) = remap_ref(*driver_bone) {
+                        *driver_bone = next;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                BoneConstraint::Transformation { source_bone, .. } => {
+                    if let Some(next) = remap_ref(*source_bone) {
+                        *source_bone = next;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                _ => true,
+            });
+        }
+        for col in &mut self.collections {
+            col.bones.retain_mut(|id| {
+                if *id == bone_id {
+                    false
+                } else {
+                    if *id > bone_id {
+                        *id -= 1;
+                    }
+                    true
+                }
+            });
+        }
+        self.drivers.retain_mut(|d| {
+            if d.bone_id == bone_id {
+                false
+            } else {
+                if d.bone_id > bone_id {
+                    d.bone_id -= 1;
+                }
+                true
+            }
+        });
+        true
+    }
+
+    /// Bakes the current evaluated pose into each bone's rest head/tail/roll and resets pose deltas.
+    pub fn apply_pose_as_rest(&mut self) -> bool {
+        if self.bones.is_empty() {
+            return false;
+        }
+        let pose = self.evaluate();
+        for (i, b) in self.bones.iter_mut().enumerate() {
+            let wt = pose.world_transforms[i];
+            let new_head = wt.translation;
+            let new_tail = pose.world_tails[i];
+            let y_ax = norm3(sub3(new_tail, new_head));
+            let posed_z = quat_rotate(wt.rotation, [0.0, 0.0, 1.0]);
+            let proj = sub3(posed_z, scale3(y_ax, dot3(posed_z, y_ax)));
+            let new_roll = if len3(proj) > 1e-5 {
+                let des_z = norm3(proj);
+                let base_q = quat_from_two_vectors([0.0, 1.0, 0.0], y_ax);
+                let base_z = quat_rotate(base_q, [0.0, 0.0, 1.0]);
+                let base_x = quat_rotate(base_q, [1.0, 0.0, 0.0]);
+                dot3(des_z, base_x).atan2(dot3(des_z, base_z))
+            } else {
+                b.roll
+            };
+            b.head = new_head;
+            b.tail = new_tail;
+            b.roll = new_roll;
+        }
+        self.reset_pose();
+        true
+    }
+
+    /// Finds the mirrored `.L`/`.R` or `_L`/`_R` counterpart bone index for `bone_id`, if present.
+    pub fn find_mirror_bone(&self, bone_id: u16) -> Option<u16> {
+        let name = &self.bones.get(bone_id as usize)?.name;
+        let mirror = mirror_bone_name(name)?;
+        self.bones.iter().position(|b| b.name == mirror).map(|i| i as u16)
+    }
+
     /// Edit-Mode **Subdivide Bone** into `cuts + 1` connected chain bones!
     pub fn subdivide_bone(&mut self, bone_id: u16, cuts: u32) -> Vec<u16> {
         let bi = bone_id as usize;
@@ -790,33 +976,45 @@ impl Skeleton {
         created
     }
 
-    /// Edit-Mode **Symmetrize Skeleton** across X: mirrors every `.L` bone to a paired `.R` bone!
+    /// Edit-Mode **Symmetrize Skeleton** across X: mirrors every `.L`/`.R` (and `_L`/`_R`) bone to its missing counterpart!
     pub fn symmetrize_x(&mut self) -> u32 {
         let orig_len = self.bones.len();
-        let mut map_l_to_r = vec![None; orig_len];
+        let mut map_src_to_dst = vec![None; orig_len];
         let mut created = 0u32;
         for i in 0..orig_len {
-            let name = self.bones[i].name.clone();
-            let mirrored_name = if let Some(stem) = name.strip_suffix(".L") {
-                format!("{stem}.R")
-            } else if let Some(stem) = name.strip_suffix("_L") {
-                format!("{stem}_R")
-            } else {
+            let Some(mirrored_name) = mirror_bone_name(&self.bones[i].name) else {
                 continue;
             };
-            if self.bones.iter().any(|b| b.name == mirrored_name) {
+            if let Some(existing) = self.bones.iter().position(|b| b.name == mirrored_name) {
+                map_src_to_dst[i] = Some(existing as u16);
                 continue;
             }
             let src = self.bones[i].clone();
-            let parent_r = src.parent.and_then(|p| map_l_to_r.get(p as usize).and_then(|&x| x).or(Some(p)));
+            let parent_m = src.parent.map(|p| {
+                if let Some(mapped) = map_src_to_dst.get(p as usize).and_then(|&x| x) {
+                    mapped
+                } else if let Some(p_mirror) = self.find_mirror_bone(p) {
+                    p_mirror
+                } else {
+                    p
+                }
+            });
             let nid = self.add_bone(
                 mirrored_name,
-                parent_r,
+                parent_m,
                 [-src.head[0], src.head[1], src.head[2]],
                 [-src.tail[0], src.tail[1], src.tail[2]],
                 -src.roll,
             );
-            map_l_to_r[i] = Some(nid);
+            let dst = &mut self.bones[nid as usize];
+            dst.connected = src.connected;
+            dst.deform = src.deform;
+            dst.inherit_rotation = src.inherit_rotation;
+            dst.inherit_scale = src.inherit_scale;
+            dst.head_radius = src.head_radius;
+            dst.tail_radius = src.tail_radius;
+            dst.envelope_distance = src.envelope_distance;
+            map_src_to_dst[i] = Some(nid);
             created += 1;
         }
         created
@@ -1276,10 +1474,11 @@ impl Skeleton {
             })
             .collect();
 
+        let inv_lens: Vec<f32> = self.bones.iter().map(|b| 1.0 / b.length()).collect();
         let px_p = geom.px.as_mut_ptr() as usize;
         let py_p = geom.py.as_mut_ptr() as usize;
         let pz_p = geom.pz.as_mut_ptr() as usize;
-        let bones_ref = &self.bones;
+        let inv_lens_ref = &inv_lens;
         let inv_ref = &inv_rest;
         let mats_ref = &bbone_mats;
 
@@ -1296,13 +1495,13 @@ impl Skeleton {
                     let w = ws[k];
                     if w <= 1e-6 { continue; }
                     let bi = bs[k] as usize;
-                    if bi >= bones_ref.len() { continue; }
+                    if bi >= mats_ref.len() { continue; }
                     let seg_list = &mats_ref[bi];
                     let m = if seg_list.len() == 1 {
                         seg_list[0]
                     } else {
                         let local = inv_ref[bi].transform_point(rp);
-                        let u = (local[1] / bones_ref[bi].length()).clamp(0.0, 0.9999);
+                        let u = (local[1] * inv_lens_ref[bi]).clamp(0.0, 0.9999);
                         let si = (u * seg_list.len() as f32) as usize;
                         seg_list[si.min(seg_list.len() - 1)]
                     };
@@ -1319,6 +1518,7 @@ impl Skeleton {
                 }
             }
         });
+        geom.recompute_aabb();
         dirty.mark_vertex_range(0, vc as u32, DirtyFlags::POSITIONS.union(DirtyFlags::NORMALS).union(DirtyFlags::RENDER_PACKED));
         true
     }
@@ -1343,65 +1543,137 @@ impl Skeleton {
         updated
     }
 
-    /// Computes **Blender Envelope Auto-Weights** (tapered capsule distance falloff) in parallel across 16 cores!
+    /// Computes **Blender Envelope Auto-Weights** (tapered capsule distance falloff) in tight flat L1-cache loops!
     pub fn compute_envelope_weights(&self, geom: &GeometryStore, attrs: &mut AttributeStore) -> bool {
+        #[derive(Clone, Copy)]
+        struct EnvBone {
+            bid: u16,
+            hx: f32,
+            hy: f32,
+            hz: f32,
+            abx: f32,
+            aby: f32,
+            abz: f32,
+            inv_ab2: f32,
+            head_r: f32,
+            dr: f32,
+            env_d: f32,
+            inv_env_d: f32,
+        }
+
         let vc = geom.vertex_count();
-        let deform_bones: Vec<(u16, &Bone)> = self
+        let env_bones: Vec<EnvBone> = self
             .bones
             .iter()
             .enumerate()
             .filter(|(_, b)| b.deform)
-            .map(|(i, b)| (i as u16, b))
+            .map(|(i, b)| {
+                let abx = b.tail[0] - b.head[0];
+                let aby = b.tail[1] - b.head[1];
+                let abz = b.tail[2] - b.head[2];
+                let ab2 = (abx * abx + aby * aby + abz * abz).max(1e-8);
+                let env_d = b.envelope_distance.max(1e-5);
+                EnvBone {
+                    bid: i as u16,
+                    hx: b.head[0],
+                    hy: b.head[1],
+                    hz: b.head[2],
+                    abx,
+                    aby,
+                    abz,
+                    inv_ab2: 1.0 / ab2,
+                    head_r: b.head_radius,
+                    dr: b.tail_radius - b.head_radius,
+                    env_d,
+                    inv_env_d: 1.0 / env_d,
+                }
+            })
             .collect();
-        if vc == 0 || deform_bones.is_empty() {
+        if vc == 0 || env_bones.is_empty() {
             return false;
         }
-        attrs.ensure_column(AttrDomain::Vertex, semantic::SKIN_INDICES4, AttrType::U16x4, vc);
-        attrs.ensure_column(AttrDomain::Vertex, semantic::SKIN_WEIGHTS4, AttrType::Vec4, vc);
         let mut indices = vec![[0u16; 4]; vc];
         let mut weights = vec![[0.0f32; 4]; vc];
         let idx_p = indices.as_mut_ptr() as usize;
         let wts_p = weights.as_mut_ptr() as usize;
+        let bones_ref = &env_bones;
 
         parallel_for(vc, 2048, |s, e| unsafe {
             let di = idx_p as *mut [u16; 4];
             let dw = wts_p as *mut [f32; 4];
             for v in s..e {
-                let p = [geom.px[v], geom.py[v], geom.pz[v]];
+                let px = geom.px[v];
+                let py = geom.py[v];
+                let pz = geom.pz[v];
                 let mut top_b = [0u16; 4];
                 let mut top_w = [0.0f32; 4];
-                for &(bid, b) in &deform_bones {
-                    let ab = sub3(b.tail, b.head);
-                    let ab2 = dot3(ab, ab).max(1e-8);
-                    let t = (dot3(sub3(p, b.head), ab) / ab2).clamp(0.0, 1.0);
-                    let closest = add3(b.head, scale3(ab, t));
-                    let dist = len3(sub3(p, closest));
-                    let rad = b.head_radius + (b.tail_radius - b.head_radius) * t;
-                    let w = if dist <= rad {
+                let mut min_k = 0usize;
+                let mut min_w = 0.0f32;
+                let mut nearest_b = bones_ref[0].bid;
+                let mut nearest_d2 = f32::INFINITY;
+
+                for b in bones_ref {
+                    let apx = px - b.hx;
+                    let apy = py - b.hy;
+                    let apz = pz - b.hz;
+                    let t = ((apx * b.abx + apy * b.aby + apz * b.abz) * b.inv_ab2).clamp(0.0, 1.0);
+                    let dx = apx - b.abx * t;
+                    let dy = apy - b.aby * t;
+                    let dz = apz - b.abz * t;
+                    let d2 = dx * dx + dy * dy + dz * dz;
+                    if d2 < nearest_d2 {
+                        nearest_d2 = d2;
+                        nearest_b = b.bid;
+                    }
+                    let rad = b.head_r + b.dr * t;
+                    let outer = rad + b.env_d;
+                    let raw_w = if d2 <= rad * rad {
                         1.0
-                    } else if dist < rad + b.envelope_distance {
-                        let u = 1.0 - (dist - rad) / b.envelope_distance.max(1e-5);
+                    } else if d2 < outer * outer {
+                        let dist = d2.sqrt();
+                        let u = 1.0 - (dist - rad) * b.inv_env_d;
                         u * u
                     } else {
-                        1.0 / (1.0 + (dist - rad) * (dist - rad) * 8.0) * 0.05
+                        // Far falloff is strictly <= 0.05; skip sqrt completely when top-4 already beat 0.05!
+                        if min_w >= 0.05 {
+                            continue;
+                        }
+                        let excess = d2.sqrt() - rad;
+                        0.05 / (1.0 + excess * excess * 8.0)
                     };
-                    // Insert into top-4 sorted slots
-                    let mut min_k = 0usize;
-                    for k in 1..4 {
-                        if top_w[k] < top_w[min_k] { min_k = k; }
-                    }
-                    if w > top_w[min_k] {
+                    let w = if raw_w.is_finite() { raw_w.clamp(0.0, 1.0) } else { 0.0 };
+                    if w > min_w {
                         top_w[min_k] = w;
-                        top_b[min_k] = bid;
+                        top_b[min_k] = b.bid;
+                        let mut nk = 0usize;
+                        let mut nw = top_w[0];
+                        for k in 1..4 {
+                            if top_w[k] < nw {
+                                nw = top_w[k];
+                                nk = k;
+                            }
+                        }
+                        min_k = nk;
+                        min_w = nw;
                     }
                 }
-                let sum: f32 = top_w.iter().sum();
-                if sum > 1e-8 {
+                let sum = top_w[0] + top_w[1] + top_w[2] + top_w[3];
+                if sum.is_finite() && sum > 1e-8 {
                     let inv = 1.0 / sum;
-                    for k in 0..4 { top_w[k] *= inv; }
+                    for k in 0..4 {
+                        top_w[k] *= inv;
+                    }
+                    for a in 0..3 {
+                        for b_idx in (a + 1)..4 {
+                            if top_w[b_idx] > top_w[a] {
+                                top_w.swap(a, b_idx);
+                                top_b.swap(a, b_idx);
+                            }
+                        }
+                    }
                 } else {
-                    top_b[0] = deform_bones[0].0;
-                    top_w[0] = 1.0;
+                    top_b = [nearest_b, 0, 0, 0];
+                    top_w = [1.0, 0.0, 0.0, 0.0];
                 }
                 *di.add(v) = top_b;
                 *dw.add(v) = top_w;
@@ -1701,5 +1973,124 @@ fn solve_spline_ik(
         world[bi].rotation = quat_slerp(world[bi].rotation, q_solved, influence);
         let sy = (len3(dir) / bone_lens[k]).max(0.05);
         world[bi].scale[1] += (sy - world[bi].scale[1]) * influence;
+    }
+}
+
+/// Returns the mirrored counterpart bone name for `.L`/`.R`, `_L`/`_R`, `.l`/`.r`, or `_l`/`_r` suffixes.
+pub fn mirror_bone_name(name: &str) -> Option<String> {
+    const PAIRS: &[(&str, &str)] = &[
+        (".L", ".R"),
+        (".R", ".L"),
+        ("_L", "_R"),
+        ("_R", "_L"),
+        (".l", ".r"),
+        (".r", ".l"),
+        ("_l", "_r"),
+        ("_r", "_l"),
+    ];
+    for &(from, to) in PAIRS {
+        if let Some(stem) = name.strip_suffix(from) {
+            return Some(format!("{stem}{to}"));
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delete_bone_reparents_children_and_remaps_indices() {
+        let mut skel = Skeleton::new("TestRig");
+        let root = skel.add_bone("Root", None, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0], 0.0);
+        let mid = skel.add_bone("Spine", Some(root), [0.0, 1.0, 0.0], [0.0, 2.0, 0.0], 0.0);
+        let head = skel.add_bone("Head", Some(mid), [0.0, 2.0, 0.0], [0.0, 2.8, 0.0], 0.0);
+        let ear = skel.add_bone("Ear.L", Some(head), [0.2, 2.5, 0.0], [0.4, 2.6, 0.0], 0.0);
+        skel.bones[ear as usize].constraints.push(BoneConstraint::CopyRotation {
+            target_bone: head,
+            axes: [true; 3],
+            invert: [false; 3],
+            influence: 0.5,
+        });
+        assert!(skel.delete_bone(mid));
+        assert_eq!(skel.bones.len(), 3);
+        assert_eq!(skel.bones[1].name, "Head");
+        assert_eq!(skel.bones[1].parent, Some(0));
+        assert_eq!(skel.bones[2].name, "Ear.L");
+        assert_eq!(skel.bones[2].parent, Some(1));
+        match &skel.bones[2].constraints[0] {
+            BoneConstraint::CopyRotation { target_bone, .. } => assert_eq!(*target_bone, 1),
+            other => panic!("unexpected constraint: {other:?}"),
+        }
+        assert!(skel.delete_bone(0));
+        assert_eq!(skel.bones.len(), 2);
+        assert_eq!(skel.bones[0].name, "Head");
+        assert_eq!(skel.bones[0].parent, None);
+        assert!(!skel.bones[0].connected);
+    }
+
+    #[test]
+    fn symmetrize_x_mirrors_both_sides_and_find_mirror_bone() {
+        let mut skel = Skeleton::new("SymRig");
+        let spine = skel.add_bone("Spine", None, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0], 0.0);
+        let arm_l = skel.add_bone("Arm.L", Some(spine), [0.3, 1.0, 0.0], [0.9, 1.0, 0.0], 0.25);
+        let leg_r = skel.add_bone("Leg_R", Some(spine), [-0.2, 0.0, 0.0], [-0.2, -1.0, 0.0], -0.1);
+        assert_eq!(skel.symmetrize_x(), 2);
+        let arm_r = skel.find_mirror_bone(arm_l).expect("Arm.R must exist");
+        let leg_l = skel.find_mirror_bone(leg_r).expect("Leg_L must exist");
+        assert_eq!(skel.bones[arm_r as usize].name, "Arm.R");
+        assert!((skel.bones[arm_r as usize].head[0] + 0.3).abs() < 1e-5);
+        assert!((skel.bones[arm_r as usize].roll + 0.25).abs() < 1e-5);
+        assert_eq!(skel.bones[leg_l as usize].name, "Leg_L");
+        assert!((skel.bones[leg_l as usize].head[0] - 0.2).abs() < 1e-5);
+        assert_eq!(skel.find_mirror_bone(spine), None);
+        // Second call is idempotent.
+        assert_eq!(skel.symmetrize_x(), 0);
+    }
+
+    #[test]
+    fn rename_set_rest_and_apply_pose_as_rest() {
+        let mut skel = Skeleton::new("PoseRig");
+        let b0 = skel.add_bone("Bone.0", None, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0], 0.0);
+        assert!(skel.rename_bone(b0, "UpperArm.L"));
+        assert!(!skel.rename_bone(b0, "   "));
+        assert_eq!(skel.bones[0].name, "UpperArm.L");
+        assert!(skel.set_bone_rest(b0, [0.0, 0.0, 0.0], [0.0, 2.0, 0.0], 0.0));
+        assert!(!skel.set_bone_rest(b0, [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], 0.0));
+
+        skel.bones[0].pose_rotation = quat_from_axis_angle([0.0, 0.0, 1.0], -std::f32::consts::FRAC_PI_2);
+        assert!(skel.apply_pose_as_rest());
+        assert!((skel.bones[0].tail[0] - 2.0).abs() < 1e-4, "tail should rotate to +X (got {:?})", skel.bones[0].tail);
+        assert!(skel.bones[0].tail[1].abs() < 1e-4);
+        assert!((skel.bones[0].pose_rotation[3] - 1.0).abs() < 1e-5, "pose must reset to identity");
+    }
+
+    #[test]
+    fn envelope_and_heat_weights_normalized_without_nan_or_holes() {
+        let mut mesh = crate::primitives::make_cylinder(0.4, 2.0, 16, true);
+        let mut skel = Skeleton::new("CylRig");
+        let b0 = skel.add_bone("Lower", None, [0.0, -1.0, 0.0], [0.0, 0.0, 0.0], 0.0);
+        let _b1 = skel.add_bone("Upper", Some(b0), [0.0, 0.0, 0.0], [0.0, 1.0, 0.0], 0.0);
+
+        assert!(skel.compute_envelope_weights(&mesh.geom, &mut mesh.attrs));
+        let Some(AttrColumn::Vec4(env_w)) = mesh.attrs.get(AttrDomain::Vertex, semantic::SKIN_WEIGHTS4) else {
+            panic!("missing envelope SKIN_WEIGHTS4");
+        };
+        for (v, row) in env_w.iter().enumerate() {
+            assert!(row.iter().all(|w| w.is_finite() && *w >= 0.0), "non-finite envelope weight at {v}: {row:?}");
+            let s: f32 = row.iter().sum();
+            assert!((s - 1.0).abs() < 1e-4, "envelope weight sum at {v} != 1.0 (got {s})");
+        }
+
+        assert!(skel.compute_heat_weights(&mut mesh.geom, &mut mesh.attrs, 6));
+        let Some(AttrColumn::Vec4(heat_w)) = mesh.attrs.get(AttrDomain::Vertex, semantic::SKIN_WEIGHTS4) else {
+            panic!("missing heat SKIN_WEIGHTS4");
+        };
+        for (v, row) in heat_w.iter().enumerate() {
+            assert!(row.iter().all(|w| w.is_finite() && *w >= 0.0), "non-finite heat weight at {v}: {row:?}");
+            let s: f32 = row.iter().sum();
+            assert!((s - 1.0).abs() < 1e-4, "heat weight sum at {v} != 1.0 (got {s})");
+        }
     }
 }

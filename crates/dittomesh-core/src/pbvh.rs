@@ -8,6 +8,8 @@
 //! - Disjoint leaf vertex ranges enable completely lock-free parallel brush evaluation across CPU cores
 //!   and direct O(dirty) GPU dirty-range streaming without per-vertex indirection.
 
+use std::collections::{BinaryHeap, HashMap, HashSet};
+
 use crate::attr::AttributeStore;
 use crate::geometry::{Aabb, GeometryStore};
 use crate::pool::parallel_for;
@@ -77,8 +79,19 @@ pub struct Pbvh {
     /// Precomputed 1-ring exterior boundary vertices per leaf (O(perimeter) normal updates across PBVH borders!).
     pub leaf_boundary_verts: Vec<u32>,
     pub leaf_boundary_offsets: Vec<u32>,
+    /// Sparse O(k) per-leaf overrides populated by incremental Dyntopo patches (empty on clean builds).
+    leaf_tris_override: HashMap<u32, Vec<u32>>,
+    leaf_boundary_override: HashMap<u32, Vec<u32>>,
     /// Flat binary hierarchy built over contiguous leaf ranges (speeds up culling when leaf_count > 64).
     nodes: Vec<BvhNode>,
+    /// Parent node index for each node in `nodes` (`u32::MAX` for root) for O(k log L) incremental refit.
+    node_parent: Vec<u32>,
+    /// Maps each leaf index to its owning leaf-cluster node in `nodes`.
+    leaf_to_node: Vec<u32>,
+    /// Reusable scratch max-heap for zero-alloc incremental `refit_leaves`.
+    refit_heap: BinaryHeap<u32>,
+    /// Number of BVH nodes visited by the most recent refit (for O(k log L) scale assertions).
+    pub last_refit_nodes: usize,
     pub valid: bool,
     pub leaf_size: u32,
 }
@@ -101,7 +114,48 @@ impl Pbvh {
     }
 
     #[inline]
+    pub fn is_consistent_with(&self, geom: &GeometryStore) -> bool {
+        let lc = self.leaves.len();
+        let vc = geom.vertex_count();
+        if !self.valid
+            || self.leaf_min_x.len() != lc
+            || self.leaf_min_y.len() != lc
+            || self.leaf_min_z.len() != lc
+            || self.leaf_max_x.len() != lc
+            || self.leaf_max_y.len() != lc
+            || self.leaf_max_z.len() != lc
+            || geom.py.len() != vc
+            || geom.pz.len() != vc
+            || geom.nx.len() != vc
+            || geom.ny.len() != vc
+            || geom.nz.len() != vc
+        {
+            return false;
+        }
+        if let Some(last) = self.leaves.last() {
+            let end = (last.vert_start as usize).saturating_add(last.vert_count as usize);
+            end <= vc
+        } else {
+            vc == 0
+        }
+    }
+
+    #[inline]
+    pub fn root_aabb(&self) -> Option<Aabb> {
+        self.nodes.first().map(|n| n.aabb)
+    }
+
+    #[inline]
     pub fn leaf_aabb(&self, leaf_idx: usize) -> Aabb {
+        if leaf_idx >= self.leaf_min_x.len()
+            || leaf_idx >= self.leaf_min_y.len()
+            || leaf_idx >= self.leaf_min_z.len()
+            || leaf_idx >= self.leaf_max_x.len()
+            || leaf_idx >= self.leaf_max_y.len()
+            || leaf_idx >= self.leaf_max_z.len()
+        {
+            return Aabb::EMPTY;
+        }
         Aabb {
             min: [
                 self.leaf_min_x[leaf_idx],
@@ -118,6 +172,12 @@ impl Pbvh {
 
     #[inline]
     pub fn set_leaf_aabb(&mut self, leaf_idx: usize, aabb: Aabb) {
+        if leaf_idx >= self.leaf_min_x.len()
+            || !aabb.min.iter().all(|v| v.is_finite())
+            || !aabb.max.iter().all(|v| v.is_finite())
+        {
+            return;
+        }
         self.leaf_min_x[leaf_idx] = aabb.min[0];
         self.leaf_min_y[leaf_idx] = aabb.min[1];
         self.leaf_min_z[leaf_idx] = aabb.min[2];
@@ -128,18 +188,37 @@ impl Pbvh {
 
     #[inline]
     pub fn leaf_tris_slice(&self, leaf_idx: usize) -> &[u32] {
-        let leaf = self.leaves[leaf_idx];
+        if !self.leaf_tris_override.is_empty() {
+            if let Some(ov) = self.leaf_tris_override.get(&(leaf_idx as u32)) {
+                return ov.as_slice();
+            }
+        }
+        let Some(&leaf) = self.leaves.get(leaf_idx) else {
+            return &[];
+        };
         let s = leaf.tri_offset as usize;
-        &self.leaf_tris[s..s + leaf.tri_count as usize]
+        let e = s.saturating_add(leaf.tri_count as usize);
+        if e > self.leaf_tris.len() {
+            return &[];
+        }
+        &self.leaf_tris[s..e]
     }
 
     #[inline]
     pub fn leaf_boundary_verts_slice(&self, leaf_idx: usize) -> &[u32] {
+        if !self.leaf_boundary_override.is_empty() {
+            if let Some(ov) = self.leaf_boundary_override.get(&(leaf_idx as u32)) {
+                return ov.as_slice();
+            }
+        }
         if leaf_idx + 1 >= self.leaf_boundary_offsets.len() {
             return &[];
         }
         let s = self.leaf_boundary_offsets[leaf_idx] as usize;
         let e = self.leaf_boundary_offsets[leaf_idx + 1] as usize;
+        if s > e || e > self.leaf_boundary_verts.len() {
+            return &[];
+        }
         &self.leaf_boundary_verts[s..e]
     }
 
@@ -161,7 +240,14 @@ impl Pbvh {
         self.leaf_max_y.clear();
         self.leaf_max_z.clear();
         self.leaf_tris.clear();
+        self.leaf_boundary_verts.clear();
+        self.leaf_boundary_offsets.clear();
+        self.leaf_tris_override.clear();
+        self.leaf_boundary_override.clear();
         self.nodes.clear();
+        self.node_parent.clear();
+        self.leaf_to_node.clear();
+        self.last_refit_nodes = 0;
 
         if n == 0 {
             self.valid = true;
@@ -194,9 +280,15 @@ impl Pbvh {
         let tri_total = geom.tri_count();
         for t in 0..tri_total {
             let base = t * 3;
-            let la = (geom.tri_indices[base] as usize) / leaf_size;
-            let lb = (geom.tri_indices[base + 1] as usize) / leaf_size;
-            let lc = (geom.tri_indices[base + 2] as usize) / leaf_size;
+            let va = geom.tri_indices[base] as usize;
+            let vb = geom.tri_indices[base + 1] as usize;
+            let vc = geom.tri_indices[base + 2] as usize;
+            if va >= n || vb >= n || vc >= n {
+                continue;
+            }
+            let la = va / leaf_size;
+            let lb = vb / leaf_size;
+            let lc = vc / leaf_size;
             tri_counts[la] += 1;
             if lb != la {
                 tri_counts[lb] += 1;
@@ -221,6 +313,9 @@ impl Pbvh {
             let va = geom.tri_indices[base];
             let vb = geom.tri_indices[base + 1];
             let vc = geom.tri_indices[base + 2];
+            if (va as usize) >= n || (vb as usize) >= n || (vc as usize) >= n {
+                continue;
+            }
             let la = (va as usize) / leaf_size;
             let lb = (vb as usize) / leaf_size;
             let lc = (vc as usize) / leaf_size;
@@ -303,7 +398,7 @@ impl Pbvh {
                         let base = (*lt.add(k) as usize) * 3;
                         for c in 0..3 {
                             let vi = *ti.add(base + c) as usize;
-                            if vi < v_start || vi >= v_start + v_count {
+                            if vi < n && (vi < v_start || vi >= v_start + v_count) {
                                 aabb.expand_point([*px.add(vi), *py.add(vi), *pz.add(vi)]);
                             }
                         }
@@ -325,35 +420,41 @@ impl Pbvh {
     /// Rebuilds the lightweight binary BVH over the leaves (O(L), < 50 microseconds even for 10M verts).
     pub fn rebuild_hierarchy(&mut self) {
         self.nodes.clear();
+        self.node_parent.clear();
+        self.leaf_to_node.clear();
         let lc = self.leaves.len();
         if lc == 0 {
             return;
         }
         self.nodes.reserve(lc / 4 + 4);
-        self.build_node(0, lc as u32);
+        self.node_parent.reserve(lc / 4 + 4);
+        self.leaf_to_node.resize(lc, u32::MAX);
+        self.build_node(0, lc as u32, u32::MAX);
     }
 
-    fn build_node(&mut self, first: u32, count: u32) -> u32 {
+    fn build_node(&mut self, first: u32, count: u32, parent: u32) -> u32 {
         let node_idx = self.nodes.len() as u32;
         self.nodes.push(BvhNode {
             aabb: Aabb::EMPTY,
             left: first,
             right_or_count: LEAF_FLAG | count,
         });
+        self.node_parent.push(parent);
 
         // Leaf cluster threshold = 8 leaves -> matches Zig's 8-wide SIMD culling register width!
         if count <= 8 {
             let mut aabb = Aabb::EMPTY;
             for li in first..(first + count) {
                 aabb = aabb.union(self.leaf_aabb(li as usize));
+                self.leaf_to_node[li as usize] = node_idx;
             }
             self.nodes[node_idx as usize].aabb = aabb;
             return node_idx;
         }
 
         let mid = count / 2;
-        let left_idx = self.build_node(first, mid);
-        let right_idx = self.build_node(first + mid, count - mid);
+        let left_idx = self.build_node(first, mid, node_idx);
+        let right_idx = self.build_node(first + mid, count - mid, node_idx);
         let combined = self.nodes[left_idx as usize]
             .aabb
             .union(self.nodes[right_idx as usize].aabb);
@@ -365,9 +466,310 @@ impl Pbvh {
         node_idx
     }
 
+    /// Incrementally refits ONLY the touched leaf cluster nodes and their ancestor chain to the root
+    /// in O(k_leaves * log L) time with ZERO heap allocations (instead of scanning all O(L) nodes).
+    pub fn refit_leaves(&mut self, touched_leaves: &[u32]) {
+        if self.nodes.is_empty() || touched_leaves.is_empty() {
+            self.last_refit_nodes = 0;
+            return;
+        }
+        if self.leaf_to_node.len() != self.leaves.len()
+            || self.node_parent.len() != self.nodes.len()
+            || touched_leaves.len().saturating_mul(4) >= self.nodes.len()
+        {
+            self.refit_hierarchy();
+            return;
+        }
+
+        let mut heap = std::mem::take(&mut self.refit_heap);
+        heap.clear();
+        for &li in touched_leaves {
+            if let Some(&ni) = self.leaf_to_node.get(li as usize) {
+                if ni != u32::MAX {
+                    heap.push(ni);
+                }
+            }
+        }
+
+        // Pre-order DFS numbering guarantees `parent < child`, so popping max node index from a BinaryHeap
+        // visits every affected ancestor strictly bottom-up in O(k log k) after both children have been refit.
+        let mut visited = 0usize;
+        let mut last_popped = u32::MAX;
+        while let Some(max_ni) = heap.pop() {
+            if max_ni == last_popped {
+                continue;
+            }
+            last_popped = max_ni;
+            let i = max_ni as usize;
+            if i >= self.nodes.len() {
+                continue;
+            }
+            let n = self.nodes[i];
+            if n.is_leaf() {
+                let mut aabb = Aabb::EMPTY;
+                for li in n.left..(n.left + n.leaf_count()) {
+                    aabb = aabb.union(self.leaf_aabb(li as usize));
+                }
+                self.nodes[i].aabb = aabb;
+            } else {
+                self.nodes[i].aabb = self.nodes[n.left as usize]
+                    .aabb
+                    .union(self.nodes[n.right_or_count as usize].aabb);
+            }
+            visited += 1;
+            let parent = self.node_parent[i];
+            if parent != u32::MAX {
+                heap.push(parent);
+            }
+        }
+        self.refit_heap = heap;
+        self.last_refit_nodes = visited;
+    }
+
+    /// Incrementally patches ONLY the touched leaves after a local Dyntopo mutation (splits, flips,
+    /// and/or collapses) in `O(k)` time, preserving `self.valid == true` and the exact `v / leaf_size`
+    /// partitioning invariant so subsequent raycasts and sculpt dabs never trigger an `O(N)` rebuild.
+    /// Returns `true` on success, or `false` if the caller should fall back to `self.invalidate()`.
+    pub fn patch_after_dyntopo(
+        &mut self,
+        geom: &GeometryStore,
+        local_tris: &[usize],
+        pre_mutation_leaves: &[u32],
+        orig_tri_slot: &HashMap<usize, usize>,
+        remapped_tri_slots: &[usize],
+        vert_swaps: &[(u32, u32)],
+    ) -> bool {
+        if !self.valid || self.leaves.is_empty() {
+            return false;
+        }
+        let ls = self.leaf_size.max(64) as usize;
+        let final_vc = geom.vertex_count();
+        let final_tc = geom.tri_count();
+        if final_vc == 0 || final_tc == 0 {
+            self.invalidate();
+            return false;
+        }
+        let old_lc = self.leaves.len();
+        let new_lc = final_vc.div_ceil(ls);
+        // Periodic amortized compaction when >40% of leaves have been patched over many strokes.
+        if old_lc >= 16 && self.leaf_tris_override.len() * 5 > old_lc * 2 {
+            self.invalidate();
+            return false;
+        }
+
+        // Gather any triangles from tail leaves whose vertices were swap-removed during collapses.
+        let mut dirty_leaf_set: HashSet<usize> = HashSet::with_capacity(pre_mutation_leaves.len() + 16);
+        let mut candidate_tris: Vec<usize> = Vec::with_capacity(local_tris.len() + remapped_tri_slots.len() + 64);
+        for &li in pre_mutation_leaves {
+            if (li as usize) < new_lc {
+                dirty_leaf_set.insert(li as usize);
+            }
+        }
+        for &t in local_tris {
+            if t < final_tc {
+                candidate_tris.push(t);
+            }
+        }
+        for &t in remapped_tri_slots {
+            if t < final_tc {
+                candidate_tris.push(t);
+            }
+        }
+        if !vert_swaps.is_empty() {
+            let mut tail_leaves: Vec<usize> = Vec::new();
+            for &(old_last_v, dead_v) in vert_swaps {
+                let ol = (old_last_v as usize) / ls;
+                let dl = (dead_v as usize) / ls;
+                if ol < old_lc && !tail_leaves.contains(&ol) {
+                    tail_leaves.push(ol);
+                }
+                if dl < new_lc {
+                    dirty_leaf_set.insert(dl);
+                }
+                if ol < new_lc {
+                    dirty_leaf_set.insert(ol);
+                }
+            }
+            for ol in tail_leaves {
+                let old_slice = self.leaf_tris_slice(ol);
+                for &orig_t in old_slice {
+                    let cur_t = orig_tri_slot.get(&(orig_t as usize)).copied().unwrap_or(orig_t as usize);
+                    if cur_t < final_tc {
+                        candidate_tris.push(cur_t);
+                    }
+                }
+            }
+        }
+
+        // Also mark newly added leaves and the previous last leaf if vertex count grew.
+        if new_lc > old_lc {
+            if old_lc > 0 {
+                dirty_leaf_set.insert(old_lc - 1);
+            }
+            for li in old_lc..new_lc {
+                dirty_leaf_set.insert(li);
+            }
+        } else if old_lc > 0 && new_lc > 0 {
+            dirty_leaf_set.insert(new_lc - 1);
+        }
+
+        candidate_tris.sort_unstable();
+        candidate_tris.dedup();
+
+        // Map each candidate triangle to all leaves of its current 3 vertices.
+        let mut add_by_leaf: HashMap<usize, Vec<u32>> = HashMap::new();
+        for &t in &candidate_tris {
+            let tb = t * 3;
+            let a = geom.tri_indices[tb] as usize;
+            let b = geom.tri_indices[tb + 1] as usize;
+            let c = geom.tri_indices[tb + 2] as usize;
+            if a >= final_vc || b >= final_vc || c >= final_vc {
+                continue;
+            }
+            let la = a / ls;
+            let lb = b / ls;
+            let lc = c / ls;
+            let tu = t as u32;
+            dirty_leaf_set.insert(la);
+            add_by_leaf.entry(la).or_default().push(tu);
+            if lb != la {
+                dirty_leaf_set.insert(lb);
+                add_by_leaf.entry(lb).or_default().push(tu);
+            }
+            if lc != la && lc != lb {
+                dirty_leaf_set.insert(lc);
+                add_by_leaf.entry(lc).or_default().push(tu);
+            }
+        }
+
+        // Resize leaf arrays to cover `[0..final_vc)` with exact `li * ls` alignment.
+        if new_lc > old_lc {
+            self.leaves.resize(
+                new_lc,
+                PbvhLeaf {
+                    vert_start: 0,
+                    vert_count: 0,
+                    tri_offset: 0,
+                    tri_count: 0,
+                },
+            );
+            self.leaf_min_x.resize(new_lc, 0.0);
+            self.leaf_min_y.resize(new_lc, 0.0);
+            self.leaf_min_z.resize(new_lc, 0.0);
+            self.leaf_max_x.resize(new_lc, 0.0);
+            self.leaf_max_y.resize(new_lc, 0.0);
+            self.leaf_max_z.resize(new_lc, 0.0);
+        } else if new_lc < old_lc {
+            for dead_li in new_lc..old_lc {
+                self.leaf_tris_override.remove(&(dead_li as u32));
+                self.leaf_boundary_override.remove(&(dead_li as u32));
+            }
+            self.leaves.truncate(new_lc);
+            self.leaf_min_x.truncate(new_lc);
+            self.leaf_min_y.truncate(new_lc);
+            self.leaf_min_z.truncate(new_lc);
+            self.leaf_max_x.truncate(new_lc);
+            self.leaf_max_y.truncate(new_lc);
+            self.leaf_max_z.truncate(new_lc);
+        }
+
+        // Update vertex ranges on affected tail leaves.
+        for li in old_lc.saturating_sub(1)..new_lc {
+            let v_start = li * ls;
+            let v_count = (final_vc - v_start).min(ls);
+            self.leaves[li].vert_start = v_start as u32;
+            self.leaves[li].vert_count = v_count as u32;
+        }
+        if new_lc > 0 {
+            let last_li = new_lc - 1;
+            let v_start = last_li * ls;
+            self.leaves[last_li].vert_start = v_start as u32;
+            self.leaves[last_li].vert_count = (final_vc - v_start).min(ls) as u32;
+        }
+
+        // Rebuild `leaf_tris_override`, `leaf_boundary_override`, and exact AABB strictly for dirty leaves!
+        let mut dirty_leaves: Vec<u32> = dirty_leaf_set.into_iter().filter(|&li| li < new_lc).map(|li| li as u32).collect();
+        dirty_leaves.sort_unstable();
+
+        for &li_u32 in &dirty_leaves {
+            let li = li_u32 as usize;
+            let v_start = self.leaves[li].vert_start as usize;
+            let v_count = self.leaves[li].vert_count as usize;
+            let v_end = v_start + v_count;
+
+            let mut new_tris: Vec<u32> = Vec::new();
+            if li < old_lc {
+                let existing = self.leaf_tris_slice(li);
+                new_tris.reserve(existing.len() + 32);
+                for &orig_t in existing {
+                    let cur_t = orig_tri_slot.get(&(orig_t as usize)).copied().unwrap_or(orig_t as usize);
+                    if cur_t < final_tc {
+                        let tb = cur_t * 3;
+                        let a = geom.tri_indices[tb] as usize;
+                        let b = geom.tri_indices[tb + 1] as usize;
+                        let c = geom.tri_indices[tb + 2] as usize;
+                        if (a >= v_start && a < v_end)
+                            || (b >= v_start && b < v_end)
+                            || (c >= v_start && c < v_end)
+                        {
+                            new_tris.push(cur_t as u32);
+                        }
+                    }
+                }
+            }
+            if let Some(added) = add_by_leaf.get(&li) {
+                new_tris.extend_from_slice(added);
+            }
+            new_tris.sort_unstable();
+            new_tris.dedup();
+
+            let mut bnd: Vec<u32> = Vec::new();
+            let mut aabb = if v_count > 0 {
+                let r = unsafe {
+                    dm_zig_compute_aabb_range(
+                        geom.px.as_ptr().add(v_start),
+                        geom.py.as_ptr().add(v_start),
+                        geom.pz.as_ptr().add(v_start),
+                        v_count,
+                    )
+                };
+                Aabb::from_zig(r)
+            } else {
+                Aabb::EMPTY
+            };
+
+            for &tid in &new_tris {
+                let tb = tid as usize * 3;
+                for k in 0..3 {
+                    let v = geom.tri_indices[tb + k];
+                    let vu = v as usize;
+                    if vu < final_vc && (vu < v_start || vu >= v_end) {
+                        bnd.push(v);
+                        aabb.expand_point([geom.px[vu], geom.py[vu], geom.pz[vu]]);
+                    }
+                }
+            }
+            bnd.sort_unstable();
+            bnd.dedup();
+
+            self.set_leaf_aabb(li, aabb);
+            self.leaf_tris_override.insert(li_u32, new_tris);
+            self.leaf_boundary_override.insert(li_u32, bnd);
+        }
+
+        if new_lc != old_lc {
+            self.rebuild_hierarchy();
+        } else {
+            self.refit_leaves(&dirty_leaves);
+        }
+        self.valid = true;
+        true
+    }
+
     /// Refits hierarchy AABBs bottom-up after sculpting leaves move (O(L), zero allocation).
     pub fn refit_hierarchy(&mut self) {
         if self.nodes.is_empty() {
+            self.last_refit_nodes = 0;
             return;
         }
         for i in (0..self.nodes.len()).rev() {
@@ -384,12 +786,18 @@ impl Pbvh {
                     .union(self.nodes[n.right_or_count as usize].aabb);
             }
         }
+        self.last_refit_nodes = self.nodes.len();
     }
 
     /// Finds all PBVH leaves intersecting sphere `(center, radius)` in O(log L + k) using hierarchy + Zig 8-wide SIMD.
     pub fn query_sphere(&self, center: [f32; 3], radius: f32, out_leaves: &mut Vec<u32>) {
         out_leaves.clear();
-        if !self.valid || self.leaves.is_empty() {
+        if !self.valid
+            || self.leaves.is_empty()
+            || !radius.is_finite()
+            || radius < 0.0
+            || !center.iter().all(|v| v.is_finite())
+        {
             return;
         }
         let r2 = radius * radius;
@@ -454,11 +862,17 @@ impl Pbvh {
             } else {
                 let left = node.left;
                 let right = node.right_or_count;
-                if self.nodes[left as usize].aabb.intersects_sphere(center, r2) {
+                if (left as usize) < self.nodes.len()
+                    && self.nodes[left as usize].aabb.intersects_sphere(center, r2)
+                    && sp < stack.len()
+                {
                     stack[sp] = left;
                     sp += 1;
                 }
-                if self.nodes[right as usize].aabb.intersects_sphere(center, r2) {
+                if (right as usize) < self.nodes.len()
+                    && self.nodes[right as usize].aabb.intersects_sphere(center, r2)
+                    && sp < stack.len()
+                {
                     stack[sp] = right;
                     sp += 1;
                 }
@@ -474,7 +888,14 @@ impl Pbvh {
         dir: [f32; 3],
         t_max: f32,
     ) -> Option<RayHit> {
-        if !self.valid || self.leaves.is_empty() || geom.tri_indices.is_empty() {
+        if !self.is_consistent_with(geom)
+            || self.leaves.is_empty()
+            || geom.tri_indices.is_empty()
+            || !origin.iter().all(|v| v.is_finite())
+            || !dir.iter().all(|v| v.is_finite())
+            || !t_max.is_finite()
+            || t_max <= 0.0
+        {
             return None;
         }
         let inv_dir = [
@@ -610,17 +1031,29 @@ impl Pbvh {
                     best_t,
                 )
             };
-            if r.tri_index != ZIG_NO_HIT && r.t < best_t {
-                best_t = r.t;
+            if r.tri_index != ZIG_NO_HIT && r.t.is_finite() && r.t < best_t {
                 let base = r.tri_index as usize * 3;
+                if base + 2 >= geom.tri_indices.len() {
+                    continue;
+                }
                 let a = geom.tri_indices[base] as usize;
                 let b = geom.tri_indices[base + 1] as usize;
                 let c = geom.tri_indices[base + 2] as usize;
+                let vc = geom.vertex_count();
+                if a >= vc || b >= vc || c >= vc {
+                    continue;
+                }
+                best_t = r.t;
                 let w = 1.0 - r.u - r.v;
                 let nx = geom.nx[a] * w + geom.nx[b] * r.u + geom.nx[c] * r.v;
                 let ny = geom.ny[a] * w + geom.ny[b] * r.u + geom.ny[c] * r.v;
                 let nz = geom.nz[a] * w + geom.nz[b] * r.u + geom.nz[c] * r.v;
-                let len = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-12);
+                let len = (nx * nx + ny * ny + nz * nz).sqrt();
+                let normal = if len.is_finite() && len > 1e-12 {
+                    [nx / len, ny / len, nz / len]
+                } else {
+                    [0.0, 1.0, 0.0]
+                };
                 let face_index = geom
                     .tri_to_face
                     .get(r.tri_index as usize)
@@ -637,7 +1070,7 @@ impl Pbvh {
                         origin[1] + dir[1] * r.t,
                         origin[2] + dir[2] * r.t,
                     ],
-                    normal: [nx / len, ny / len, nz / len],
+                    normal,
                 });
             }
         }
@@ -718,4 +1151,55 @@ fn compute_morton_permutation(geom: &GeometryStore, aabb: Aabb) -> (Vec<u32>, Ve
         }
     });
     (new_to_old, old_to_new)
+}
+
+#[cfg(test)]
+mod scaling_tests {
+    use crate::primitives::make_grid;
+
+    #[test]
+    fn refit_leaves_heap_updates_ancestors_exact_and_matches_full_build() {
+        let mut mesh = make_grid(4.0, 4.0, 256, 256);
+        mesh.ensure_pbvh(true);
+        assert!(mesh.pbvh.valid);
+        let mut hit_leaves = Vec::new();
+        mesh.pbvh.query_sphere([0.2, 0.0, -0.3], 0.08, &mut hit_leaves);
+        assert!(!hit_leaves.is_empty());
+        assert!(
+            hit_leaves.len() * 4 < mesh.pbvh.nodes.len(),
+            "localized query must hit < 1/4 of nodes so BinaryHeap refit path runs (hits={}, nodes={})",
+            hit_leaves.len(),
+            mesh.pbvh.nodes.len()
+        );
+
+        for &li in &hit_leaves {
+            let leaf = mesh.pbvh.leaves[li as usize];
+            let mut b = mesh.pbvh.leaf_aabb(li as usize);
+            for v in leaf.vert_start..(leaf.vert_start + leaf.vert_count) {
+                mesh.geom.py[v as usize] += 0.35;
+                b.expand_point([mesh.geom.px[v as usize], mesh.geom.py[v as usize], mesh.geom.pz[v as usize]]);
+            }
+            mesh.pbvh.set_leaf_aabb(li as usize, b);
+        }
+        let mut reference = mesh.pbvh.clone();
+        reference.refit_hierarchy();
+        mesh.pbvh.refit_leaves(&hit_leaves);
+        assert!(
+            mesh.pbvh.last_refit_nodes > 0 && mesh.pbvh.last_refit_nodes < mesh.pbvh.nodes.len(),
+            "BinaryHeap refit must visit strictly fewer than all nodes (visited={}, total={})",
+            mesh.pbvh.last_refit_nodes,
+            mesh.pbvh.nodes.len()
+        );
+        for i in 0..mesh.pbvh.nodes.len() {
+            let a = mesh.pbvh.nodes[i].aabb;
+            let b = reference.nodes[i].aabb;
+            for k in 0..3 {
+                assert_eq!(a.min[k], b.min[k], "node {i} min[{k}] mismatch");
+                assert_eq!(a.max[k], b.max[k], "node {i} max[{k}] mismatch");
+            }
+        }
+        let hit = mesh.pbvh.raycast(&mesh.geom, [0.2, 3.0, -0.3], [0.0, -1.0, 0.0], 10.0);
+        assert!(hit.is_some(), "refitted PBVH must still hit displaced region");
+        assert!(hit.unwrap().position[1] > 0.25, "raycast must hit raised surface");
+    }
 }

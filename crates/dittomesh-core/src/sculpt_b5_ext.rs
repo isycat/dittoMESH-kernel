@@ -63,7 +63,7 @@ impl BrushTextureStamp {
     /// Bilinear sample at normalized `(u, v)` (`[0, 1]` inside stamp; wraps if `Tiled`).
     #[inline]
     pub fn sample(&self, u: f32, v: f32) -> f32 {
-        if self.width == 0 || self.height == 0 || self.data.is_empty() {
+        if self.width == 0 || self.height == 0 || self.data.is_empty() || !u.is_finite() || !v.is_finite() {
             return 1.0;
         }
         let (su, sv) = match self.mapping {
@@ -90,10 +90,13 @@ impl BrushTextureStamp {
         let tx = fx - x0 as f32;
         let ty = fy - y0 as f32;
         let w = self.width as usize;
-        let c00 = self.data[y0 as usize * w + x0 as usize];
-        let c10 = self.data[y0 as usize * w + x1 as usize];
-        let c01 = self.data[y1 as usize * w + x0 as usize];
-        let c11 = self.data[y1 as usize * w + x1 as usize];
+        let len = self.data.len();
+        let get = |x: u32, y: u32| -> f32 { self.data.get(y as usize * w + x as usize).copied().unwrap_or(0.0) };
+        let c00 = get(x0, y0);
+        let c10 = get(x1, y0);
+        let c01 = get(x0, y1);
+        let c11 = get(x1, y1);
+        let _ = len;
         let c0 = c00 + (c10 - c00) * tx;
         let c1 = c01 + (c11 - c01) * tx;
         (c0 + (c1 - c0) * ty) - self.mid_level
@@ -118,7 +121,14 @@ impl VdmStamp {
 
     #[inline]
     pub fn sample(&self, u: f32, v: f32) -> [f32; 3] {
-        if self.width == 0 || self.height == 0 || !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
+        if self.width == 0
+            || self.height == 0
+            || self.vectors.is_empty()
+            || !u.is_finite()
+            || !v.is_finite()
+            || !(0.0..=1.0).contains(&u)
+            || !(0.0..=1.0).contains(&v)
+        {
             return [0.0; 3];
         }
         let fx = u * (self.width - 1) as f32;
@@ -130,10 +140,11 @@ impl VdmStamp {
         let tx = fx - x0 as f32;
         let ty = fy - y0 as f32;
         let w = self.width as usize;
-        let c00 = self.vectors[y0 as usize * w + x0 as usize];
-        let c10 = self.vectors[y0 as usize * w + x1 as usize];
-        let c01 = self.vectors[y1 as usize * w + x0 as usize];
-        let c11 = self.vectors[y1 as usize * w + x1 as usize];
+        let get = |x: u32, y: u32| -> [f32; 3] { self.vectors.get(y as usize * w + x as usize).copied().unwrap_or([0.0; 3]) };
+        let c00 = get(x0, y0);
+        let c10 = get(x1, y0);
+        let c01 = get(x0, y1);
+        let c11 = get(x1, y1);
         let mut out = [0.0f32; 3];
         for k in 0..3 {
             let a = c00[k] + (c10[k] - c00[k]) * tx;
@@ -200,6 +211,18 @@ pub fn sculpt_dab_textured(
     params: BrushParams,
     stamp: &BrushTextureStamp,
 ) -> DabResult {
+    let vc = geom.vertex_count();
+    if !pbvh.is_consistent_with(geom)
+        || vc == 0
+        || !params.radius.is_finite()
+        || params.radius <= 1e-6
+        || !params.strength.is_finite()
+        || !center.iter().all(|v| v.is_finite())
+        || !normal.iter().all(|v| v.is_finite())
+        || !stroke_dir.iter().all(|v| v.is_finite())
+    {
+        return DabResult::default();
+    }
     let r = params.radius.max(1e-5);
     let r2 = r * r;
     let inv_r = 1.0 / r;
@@ -211,6 +234,7 @@ pub fn sculpt_dab_textured(
     let mut hits = Vec::new();
     let mut dirty_ranges = Vec::new();
     let mut dirty_boundary_verts = Vec::new();
+    let mut refit_leaf_ids = Vec::new();
     let mut total_mod = 0u32;
     let mut total_leaves = 0u32;
     let flags = DirtyFlags::POSITIONS
@@ -231,7 +255,10 @@ pub fn sculpt_dab_textured(
             let mut leaf_mod = 0u32;
             let leaf = pbvh.leaves[leaf_idx as usize];
             let s = leaf.vert_start as usize;
-            let e = s + leaf.vert_count as usize;
+            let e = s.saturating_add(leaf.vert_count as usize);
+            if e > vc {
+                continue;
+            }
             let mut bb = crate::geometry::Aabb::EMPTY;
             for v in s..e {
                 bb.expand_point([geom.px[v], geom.py[v], geom.pz[v]]);
@@ -268,10 +295,13 @@ pub fn sculpt_dab_textured(
                 let bnd = pbvh.leaf_boundary_verts_slice(leaf_idx as usize);
                 for &bv in bnd {
                     let bi = bv as usize;
-                    bb.expand_point([geom.px[bi], geom.py[bi], geom.pz[bi]]);
+                    if bi < vc {
+                        bb.expand_point([geom.px[bi], geom.py[bi], geom.pz[bi]]);
+                    }
                 }
                 dirty_boundary_verts.extend_from_slice(bnd);
                 pbvh.set_leaf_aabb(leaf_idx as usize, bb);
+                refit_leaf_ids.push(leaf_idx);
                 dirty_ranges.push(crate::dirty::DirtyRange::new(leaf.vert_start, leaf.vert_count));
                 dirty.mark_vertex_range(leaf.vert_start, leaf.vert_count, flags);
                 total_mod += leaf_mod;
@@ -280,7 +310,7 @@ pub fn sculpt_dab_textured(
     }
 
     if total_mod > 0 {
-        pbvh.refit_hierarchy();
+        pbvh.refit_leaves(&refit_leaf_ids);
         DirtyTracker::coalesce_ranges(&mut dirty_ranges);
         let boundary_ranges = geom.recompute_normals_for_ranges_with_boundary(
             &dirty_ranges,
@@ -308,6 +338,18 @@ pub fn sculpt_dab_vdm(
     params: BrushParams,
     vdm: &VdmStamp,
 ) -> DabResult {
+    let vc = geom.vertex_count();
+    if !pbvh.is_consistent_with(geom)
+        || vc == 0
+        || !params.radius.is_finite()
+        || params.radius <= 1e-6
+        || !params.strength.is_finite()
+        || !center.iter().all(|v| v.is_finite())
+        || !normal.iter().all(|v| v.is_finite())
+        || !stroke_dir.iter().all(|v| v.is_finite())
+    {
+        return DabResult::default();
+    }
     let r = params.radius.max(1e-5);
     let r2 = r * r;
     let inv_r = 1.0 / r;
@@ -319,6 +361,7 @@ pub fn sculpt_dab_vdm(
     let mut hits = Vec::new();
     let mut dirty_ranges = Vec::new();
     let mut dirty_boundary_verts = Vec::new();
+    let mut refit_leaf_ids = Vec::new();
     pbvh.query_sphere(center, r, &mut hits);
     let mut total_mod = 0u32;
     let flags = DirtyFlags::POSITIONS
@@ -329,7 +372,10 @@ pub fn sculpt_dab_vdm(
         let mut leaf_mod = 0u32;
         let leaf = pbvh.leaves[leaf_idx as usize];
         let s = leaf.vert_start as usize;
-        let e = s + leaf.vert_count as usize;
+        let e = s.saturating_add(leaf.vert_count as usize);
+        if e > vc {
+            continue;
+        }
         let mut bb = crate::geometry::Aabb::EMPTY;
         for v in s..e {
             bb.expand_point([geom.px[v], geom.py[v], geom.pz[v]]);
@@ -362,10 +408,13 @@ pub fn sculpt_dab_vdm(
             let bnd = pbvh.leaf_boundary_verts_slice(leaf_idx as usize);
             for &bv in bnd {
                 let bi = bv as usize;
-                bb.expand_point([geom.px[bi], geom.py[bi], geom.pz[bi]]);
+                if bi < vc {
+                    bb.expand_point([geom.px[bi], geom.py[bi], geom.pz[bi]]);
+                }
             }
             dirty_boundary_verts.extend_from_slice(bnd);
             pbvh.set_leaf_aabb(leaf_idx as usize, bb);
+            refit_leaf_ids.push(leaf_idx);
             dirty_ranges.push(crate::dirty::DirtyRange::new(leaf.vert_start, leaf.vert_count));
             dirty.mark_vertex_range(leaf.vert_start, leaf.vert_count, flags);
             total_mod += leaf_mod;
@@ -373,7 +422,7 @@ pub fn sculpt_dab_vdm(
     }
 
     if total_mod > 0 {
-        pbvh.refit_hierarchy();
+        pbvh.refit_leaves(&refit_leaf_ids);
         DirtyTracker::coalesce_ranges(&mut dirty_ranges);
         let boundary_ranges = geom.recompute_normals_for_ranges_with_boundary(
             &dirty_ranges,

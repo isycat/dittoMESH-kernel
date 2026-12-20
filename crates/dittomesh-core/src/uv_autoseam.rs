@@ -29,9 +29,13 @@ use crate::topology::{HalfEdgeMesh, NONE};
 
 const SHARP_KEEP_HARD_RAD: f32 = 75.0 * PI / 180.0;
 const CONE_TIP_GAUSS_K: f32 = 0.45;
+const CONE_TIP_PATCH_K: f32 = 0.95;
 const PRUNE_CONE_KEEP_K: f32 = 0.35;
+const PRUNE_PATCH_KEEP_K: f32 = 0.85;
 const CONE_RELIEF_GAUSS_K: f32 = 0.50;
+const CONE_RELIEF_PATCH_K: f32 = 1.00;
 const CONE_RELIEF_NORMAL_RAD: f32 = 115.0 * PI / 180.0;
+const SADDLE_NECK_PATCH_K: f32 = -0.25;
 const SPLIT_NORMAL_WRAP_RAD: f32 = 135.0 * PI / 180.0;
 const SPLIT_NET_GAUSS_K: f32 = 2.25 * PI;
 const MIN_SPLIT_FACES: usize = 12;
@@ -44,8 +48,9 @@ const MIN_MESH_FACES_FOR_SHARD_FILTER: usize = 32;
 const HARD_EDGE_PRESERVE_RAD: f32 = 80.0 * PI / 180.0;
 
 struct MeshSeamData {
-    face_verts: Vec<Vec<u32>>,
-    face_edges: Vec<Vec<u32>>,
+    face_offsets: Vec<u32>,
+    face_verts: Vec<u32>,
+    face_edges: Vec<u32>,
     face_normal: Vec<[f32; 3]>,
     face_area: Vec<f32>,
     edge_v0: Vec<u32>,
@@ -58,8 +63,134 @@ struct MeshSeamData {
     edge_seam_cost: Vec<f32>,
     is_bnd_vert: Vec<bool>,
     vert_gauss_k: Vec<f32>,
+    vert_patch_k: Vec<f32>,
     bmin: [f32; 3],
     bmax: [f32; 3],
+}
+
+impl MeshSeamData {
+    #[inline]
+    fn face_count(&self) -> usize {
+        self.face_normal.len()
+    }
+    #[inline]
+    fn face_verts_slice(&self, lf: usize) -> &[u32] {
+        let s = self.face_offsets[lf] as usize;
+        let e = self.face_offsets[lf + 1] as usize;
+        &self.face_verts[s..e]
+    }
+    #[inline]
+    fn face_edges_slice(&self, lf: usize) -> &[u32] {
+        let s = self.face_offsets[lf] as usize;
+        let e = self.face_offsets[lf + 1] as usize;
+        &self.face_edges[s..e]
+    }
+}
+
+struct SeamScratch {
+    face_to_local: Vec<u32>,
+    face_stamp: Vec<u32>,
+    edge_stamp: Vec<u32>,
+    vert_to_local: Vec<u32>,
+    stamp: u32,
+}
+
+impl SeamScratch {
+    fn new(nf: usize, ne: usize, nv: usize) -> Self {
+        Self {
+            face_to_local: vec![0; nf],
+            face_stamp: vec![0; nf],
+            edge_stamp: vec![0; ne],
+            vert_to_local: vec![u32::MAX; nv],
+            stamp: 0,
+        }
+    }
+    #[inline]
+    fn next_stamp(&mut self) -> u32 {
+        self.stamp = self.stamp.wrapping_add(1);
+        if self.stamp == 0 {
+            self.face_stamp.fill(0);
+            self.edge_stamp.fill(0);
+            self.stamp = 1;
+        }
+        self.stamp
+    }
+}
+
+/// Dense local-vertex-indexed CSR adjacency graph for zero-HashMap Dijkstra on a chart.
+struct LocalGraph {
+    local_to_global: Vec<u32>,
+    row_ptr: Vec<u32>,
+    /// `(local_neighbor, global_edge_id, edge_seam_cost)`
+    adj: Vec<(u32, u32, f32)>,
+}
+
+impl LocalGraph {
+    fn build(data: &MeshSeamData, edges: &[u32], vert_to_local: &mut [u32]) -> Self {
+        let mut local_to_global: Vec<u32> = Vec::with_capacity(edges.len());
+        let mut deg: Vec<u32> = Vec::with_capacity(edges.len());
+        for &e in edges {
+            let eu = e as usize;
+            let a = data.edge_v0[eu];
+            let b = data.edge_v1[eu];
+            let la = if vert_to_local[a as usize] == u32::MAX {
+                let id = local_to_global.len() as u32;
+                vert_to_local[a as usize] = id;
+                local_to_global.push(a);
+                deg.push(0);
+                id
+            } else {
+                vert_to_local[a as usize]
+            };
+            let lb = if vert_to_local[b as usize] == u32::MAX {
+                let id = local_to_global.len() as u32;
+                vert_to_local[b as usize] = id;
+                local_to_global.push(b);
+                deg.push(0);
+                id
+            } else {
+                vert_to_local[b as usize]
+            };
+            deg[la as usize] += 1;
+            deg[lb as usize] += 1;
+        }
+        let nv = local_to_global.len();
+        let mut row_ptr = vec![0u32; nv + 1];
+        for i in 0..nv {
+            row_ptr[i + 1] = row_ptr[i] + deg[i];
+        }
+        let mut adj = vec![(0u32, 0u32, 0.0f32); row_ptr[nv] as usize];
+        let mut cursor = row_ptr[..nv].to_vec();
+        for &e in edges {
+            let eu = e as usize;
+            let la = vert_to_local[data.edge_v0[eu] as usize];
+            let lb = vert_to_local[data.edge_v1[eu] as usize];
+            let w = data.edge_seam_cost[eu];
+            let pa = cursor[la as usize] as usize;
+            cursor[la as usize] += 1;
+            adj[pa] = (lb, e, w);
+            let pb = cursor[lb as usize] as usize;
+            cursor[lb as usize] += 1;
+            adj[pb] = (la, e, w);
+        }
+        Self {
+            local_to_global,
+            row_ptr,
+            adj,
+        }
+    }
+
+    #[inline]
+    fn clear_map(&self, vert_to_local: &mut [u32]) {
+        for &gv in &self.local_to_global {
+            vert_to_local[gv as usize] = u32::MAX;
+        }
+    }
+
+    #[inline]
+    fn neighbors(&self, lv: usize) -> &[(u32, u32, f32)] {
+        &self.adj[self.row_ptr[lv] as usize..self.row_ptr[lv + 1] as usize]
+    }
 }
 
 struct ChartTopo {
@@ -136,13 +267,15 @@ pub fn uv_auto_seams(geom: &GeometryStore, topo: &HalfEdgeMesh, attrs: &mut Attr
     }
 
     let data = build_mesh_seam_data(geom, topo);
-    if data.face_verts.is_empty() {
+    let nf = data.face_count();
+    if nf == 0 {
         attrs.edge_seam.resize(edge_slots, false);
         attrs.edge_seam.clear_all();
         return 0;
     }
 
     let mut is_seam = vec![false; edge_slots];
+    let mut scratch = SeamScratch::new(nf, edge_slots, data.is_bnd_vert.len());
 
     // Stage 1: Crisp sharp feature seams (de-noised against isolated specks & micro-shards).
     mark_sharp_feature_seams(&data, angle_deg, &mut is_seam);
@@ -150,22 +283,30 @@ pub fn uv_auto_seams(geom: &GeometryStore, topo: &HalfEdgeMesh, attrs: &mut Attr
     prune_dead_end_seams(&data, &mut is_seam, true);
 
     // Stage 2: Topological disk-making (every chart -> chi == 1, b_loops == 1).
+    // Already-verified disk charts are marked and skipped in O(1) on subsequent passes!
+    let mut face_is_disk = vec![false; nf];
     for _pass in 0..MAX_TOPO_PASSES {
         let charts = extract_charts(&data, &is_seam);
         let mut made_cut = false;
         for chart_faces in &charts {
-            let ct = analyze_chart_topo(&data, &is_seam, chart_faces);
+            if chart_faces.is_empty() || face_is_disk[chart_faces[0]] {
+                continue;
+            }
+            let ct = analyze_chart_topo_with_scratch(&data, &is_seam, chart_faces, &mut scratch);
             if ct.is_disk() {
+                for &lf in chart_faces {
+                    face_is_disk[lf] = true;
+                }
                 continue;
             }
             let cut = if ct.b_loops >= 2 {
-                cut_bridge_between_boundary_loops(&data, &ct, &mut is_seam)
+                cut_bridge_between_boundary_loops(&data, &ct, &mut is_seam, &mut scratch)
             } else if ct.b_loops == 0 && ct.chi_cut == 2 {
-                cut_closed_genus0_shell(&data, &ct, &mut is_seam)
+                cut_closed_genus0_shell(&data, &ct, &mut is_seam, &mut scratch)
             } else if ct.b_loops == 0 && ct.chi_cut <= 0 {
-                cut_closed_high_genus_ew(&data, &ct, &mut is_seam)
+                cut_closed_high_genus_ew(&data, &ct, &mut is_seam, &mut scratch)
             } else {
-                cut_punctured_high_genus_dual_mst(&data, &ct, &mut is_seam)
+                cut_punctured_high_genus_dual_mst(&data, &ct, &mut is_seam, &mut scratch)
             };
             if cut {
                 made_cut = true;
@@ -176,20 +317,28 @@ pub fn uv_auto_seams(geom: &GeometryStore, topo: &HalfEdgeMesh, attrs: &mut Attr
         }
     }
 
-    // Stage 3: Distortion / normal-cone chart refinement & clean bisection.
+    // Stage 3: Distortion / normal-cone chart refinement & clean bisection (skipping already-approved charts).
+    let mut face_dist_ok = vec![false; nf];
     for _pass in 0..MAX_DISTORTION_PASSES {
         let charts = extract_charts(&data, &is_seam);
         let mut made_cut = false;
         for chart_faces in &charts {
-            if chart_faces.len() < MIN_SPLIT_FACES {
+            if chart_faces.len() < MIN_SPLIT_FACES || face_dist_ok[chart_faces[0]] {
                 continue;
             }
-            let ct = analyze_chart_topo(&data, &is_seam, chart_faces);
+            let ct = analyze_chart_topo_with_scratch(&data, &is_seam, chart_faces, &mut scratch);
             if !ct.is_disk() {
+                for &lf in chart_faces {
+                    face_dist_ok[lf] = true;
+                }
                 continue;
             }
-            if refine_high_distortion_disk(geom, &data, &ct, &mut is_seam) {
+            if refine_high_distortion_disk(geom, &data, &ct, &mut is_seam, &mut scratch) {
                 made_cut = true;
+            } else {
+                for &lf in chart_faces {
+                    face_dist_ok[lf] = true;
+                }
             }
         }
         if !made_cut {
@@ -217,8 +366,10 @@ fn build_mesh_seam_data(geom: &GeometryStore, topo: &HalfEdgeMesh) -> MeshSeamDa
     let edge_slots = topo.total_edge_slots();
     let nf = topo.live_face_count();
 
-    let mut face_verts = Vec::with_capacity(nf);
-    let mut face_edges = Vec::with_capacity(nf);
+    let mut face_offsets = Vec::with_capacity(nf + 1);
+    face_offsets.push(0u32);
+    let mut face_verts = Vec::with_capacity(nf * 4);
+    let mut face_edges = Vec::with_capacity(nf * 4);
     let mut face_normal = Vec::with_capacity(nf);
     let mut face_area = Vec::with_capacity(nf);
     let mut face_centroid = Vec::with_capacity(nf);
@@ -227,14 +378,16 @@ fn build_mesh_seam_data(geom: &GeometryStore, topo: &HalfEdgeMesh) -> MeshSeamDa
     let mut edge_face_cnt = vec![0u8; edge_slots];
     let mut vert_angle_sum = vec![0.0f32; vc];
     let (mut bmin, mut bmax) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+    let mut vs = Vec::with_capacity(8);
+    let mut es = Vec::with_capacity(8);
 
     for f in topo.face_alive.iter_ones() {
         let start = topo.face_first_he[f as usize];
         if start == NONE {
             continue;
         }
-        let mut vs = Vec::with_capacity(4);
-        let mut es = Vec::with_capacity(4);
+        vs.clear();
+        es.clear();
         let mut h = start;
         let mut guard = 0usize;
         loop {
@@ -249,7 +402,7 @@ fn build_mesh_seam_data(geom: &GeometryStore, topo: &HalfEdgeMesh) -> MeshSeamDa
         if vs.len() < 3 {
             continue;
         }
-        let lf = face_verts.len() as u32;
+        let lf = face_normal.len() as u32;
         let deg = vs.len();
 
         // Newell normal, centroid, area, and per-corner interior angles.
@@ -299,8 +452,9 @@ fn build_mesh_seam_data(geom: &GeometryStore, topo: &HalfEdgeMesh) -> MeshSeamDa
                 edge_face_cnt[eu] = c.saturating_add(1);
             }
         }
-        face_verts.push(vs);
-        face_edges.push(es);
+        face_verts.extend_from_slice(&vs);
+        face_edges.extend_from_slice(&es);
+        face_offsets.push(face_verts.len() as u32);
     }
 
     let mut edge_v0 = vec![0u32; edge_slots];
@@ -310,6 +464,7 @@ fn build_mesh_seam_data(geom: &GeometryStore, topo: &HalfEdgeMesh) -> MeshSeamDa
     let mut edge_concave = vec![false; edge_slots];
     let mut edge_seam_cost = vec![1.0f32; edge_slots];
     let mut is_bnd_vert = vec![false; vc];
+    let mut vert_deg = vec![0u32; vc];
 
     let span_y = (bmax[1] - bmin[1]).max(1e-4);
     let span_z = (bmax[2] - bmin[2]).max(1e-4);
@@ -324,6 +479,10 @@ fn build_mesh_seam_data(geom: &GeometryStore, topo: &HalfEdgeMesh) -> MeshSeamDa
         edge_v0[eu] = va;
         edge_v1[eu] = vb;
         edge_alive[eu] = true;
+        if (va as usize) < vc && (vb as usize) < vc {
+            vert_deg[va as usize] += 1;
+            vert_deg[vb as usize] += 1;
+        }
         if edge_face_cnt[eu] == 1 {
             if (va as usize) < vc {
                 is_bnd_vert[va as usize] = true;
@@ -363,7 +522,7 @@ fn build_mesh_seam_data(geom: &GeometryStore, topo: &HalfEdgeMesh) -> MeshSeamDa
         let mid_z = 0.5 * (pa[2] + pb[2]);
         let z_norm = ((mid_z - bmin[2]) / span_z).clamp(0.0, 1.0);
         let y_norm = ((mid_y - bmin[1]) / span_y).clamp(0.0, 1.0);
-        let hidden_factor = 0.72 + 0.52 * z_norm + 0.16 * y_norm;
+        let hidden_factor = 0.55 + 0.85 * z_norm + 0.20 * y_norm;
         edge_seam_cost[eu] = (len * sharp_factor * concave_factor * hidden_factor).max(1e-6);
     }
 
@@ -374,7 +533,74 @@ fn build_mesh_seam_data(geom: &GeometryStore, topo: &HalfEdgeMesh) -> MeshSeamDa
         }
     }
 
+    // Flat CSR 1-ring adjacency (zero per-vertex Vec allocations!) for 2-ring integrated Gaussian curvature.
+    let mut vert_adj_off = vec![0u32; vc + 1];
+    for v in 0..vc {
+        vert_adj_off[v + 1] = vert_adj_off[v] + vert_deg[v];
+    }
+    let mut vert_adj = vec![0u32; vert_adj_off[vc] as usize];
+    let mut cursor = vert_adj_off[..vc].to_vec();
+    for e in 0..edge_slots {
+        if edge_alive[e] {
+            let a = edge_v0[e] as usize;
+            let b = edge_v1[e] as usize;
+            if a < vc && b < vc {
+                vert_adj[cursor[a] as usize] = b as u32;
+                cursor[a] += 1;
+                vert_adj[cursor[b] as usize] = a as u32;
+                cursor[b] += 1;
+            }
+        }
+    }
+    let mut vert_patch_k = vec![0.0f32; vc];
+    let mut seen_mark = vec![0u32; vc];
+    let mut stamp = 0u32;
+    for v in 0..vc {
+        stamp = stamp.wrapping_add(1);
+        if stamp == 0 {
+            seen_mark.fill(0);
+            stamp = 1;
+        }
+        seen_mark[v] = stamp;
+        let mut sum_k = vert_gauss_k[v];
+        let s1 = vert_adj_off[v] as usize;
+        let e1 = vert_adj_off[v + 1] as usize;
+        for &n1 in &vert_adj[s1..e1] {
+            let u1 = n1 as usize;
+            if seen_mark[u1] != stamp {
+                seen_mark[u1] = stamp;
+                sum_k += vert_gauss_k[u1];
+            }
+            let s2 = vert_adj_off[u1] as usize;
+            let e2 = vert_adj_off[u1 + 1] as usize;
+            for &n2 in &vert_adj[s2..e2] {
+                let u2 = n2 as usize;
+                if seen_mark[u2] != stamp {
+                    seen_mark[u2] = stamp;
+                    sum_k += vert_gauss_k[u2];
+                }
+            }
+        }
+        vert_patch_k[v] = sum_k;
+    }
+
+    // Refine seam costs with concave saddle/neck preference & stronger backside/underside bias.
+    for e in 0..edge_slots {
+        if !edge_alive[e] {
+            continue;
+        }
+        let va = edge_v0[e] as usize;
+        let vb = edge_v1[e] as usize;
+        if va < vc && vb < vc {
+            let min_pk = vert_patch_k[va].min(vert_patch_k[vb]);
+            if min_pk <= SADDLE_NECK_PATCH_K {
+                edge_seam_cost[e] *= 0.72;
+            }
+        }
+    }
+
     MeshSeamData {
+        face_offsets,
         face_verts,
         face_edges,
         face_normal,
@@ -389,6 +615,7 @@ fn build_mesh_seam_data(geom: &GeometryStore, topo: &HalfEdgeMesh) -> MeshSeamDa
         edge_seam_cost,
         is_bnd_vert,
         vert_gauss_k,
+        vert_patch_k,
         bmin,
         bmax,
     }
@@ -424,7 +651,7 @@ fn mark_sharp_feature_seams(data: &MeshSeamData, angle_deg: f32, is_seam: &mut [
 /// Dissolves tiny noisy micro-shards (e.g. a localized dent/spike creating 1..6 tiny sharp triangles)
 /// back into their neighboring chart unless bounded by crisp >= 80° hard edges.
 fn dissolve_noisy_micro_shards(data: &MeshSeamData, is_seam: &mut [bool]) {
-    let nf = data.face_verts.len();
+    let nf = data.face_count();
     if nf < MIN_MESH_FACES_FOR_SHARD_FILTER {
         return;
     }
@@ -446,16 +673,15 @@ fn dissolve_noisy_micro_shards(data: &MeshSeamData, is_seam: &mut [bool]) {
             if area >= total_area * MAX_NOISY_SHARD_AREA_FRAC {
                 continue;
             }
-            let chart_set: HashSet<usize> = chart.iter().copied().collect();
             let mut border_seams = Vec::new();
             let mut max_dih = 0.0f32;
             for &lf in chart {
-                for &e in &data.face_edges[lf] {
+                for &e in data.face_edges_slice(lf) {
                     let eu = e as usize;
                     if is_seam[eu] && data.edge_face_cnt[eu] == 2 {
                         let f0 = data.edge_faces[eu][0] as usize;
                         let f1 = data.edge_faces[eu][1] as usize;
-                        if !chart_set.contains(&f0) || !chart_set.contains(&f1) {
+                        if !chart.contains(&f0) || !chart.contains(&f1) {
                             border_seams.push(eu);
                             max_dih = max_dih.max(data.edge_dihedral[eu]);
                         }
@@ -477,7 +703,7 @@ fn dissolve_noisy_micro_shards(data: &MeshSeamData, is_seam: &mut [bool]) {
 
 /// Partition live polygon faces into connected charts across interior non-seam manifold edges.
 fn extract_charts(data: &MeshSeamData, is_seam: &[bool]) -> Vec<Vec<usize>> {
-    let nf = data.face_verts.len();
+    let nf = data.face_count();
     let mut visited = vec![false; nf];
     let mut charts = Vec::new();
     let mut q = VecDeque::new();
@@ -491,7 +717,7 @@ fn extract_charts(data: &MeshSeamData, is_seam: &[bool]) -> Vec<Vec<usize>> {
         let mut chart = Vec::new();
         while let Some(lf) = q.pop_front() {
             chart.push(lf);
-            for &e in &data.face_edges[lf] {
+            for &e in data.face_edges_slice(lf) {
                 let eu = e as usize;
                 if is_seam[eu] || data.edge_face_cnt[eu] != 2 {
                     continue;
@@ -510,78 +736,111 @@ fn extract_charts(data: &MeshSeamData, is_seam: &[bool]) -> Vec<Vec<usize>> {
     charts
 }
 
-/// Computes exact seam-split topology (`V_cut`, `E_cut`, `F_cut`, `chi_cut`, `b_loops`, and per-vertex boundary loop IDs).
+#[cfg(test)]
 fn analyze_chart_topo(data: &MeshSeamData, is_seam: &[bool], chart_faces: &[usize]) -> ChartTopo {
+    let mut scratch = SeamScratch::new(data.face_count(), data.edge_alive.len(), data.is_bnd_vert.len());
+    analyze_chart_topo_with_scratch(data, is_seam, chart_faces, &mut scratch)
+}
+
+/// Computes exact seam-split topology (`V_cut`, `E_cut`, `F_cut`, `chi_cut`, `b_loops`, and per-vertex boundary loop IDs)
+/// using dense stamp arrays instead of per-chart HashMaps.
+fn analyze_chart_topo_with_scratch(
+    data: &MeshSeamData,
+    is_seam: &[bool],
+    chart_faces: &[usize],
+    scratch: &mut SeamScratch,
+) -> ChartTopo {
     let f_cnt = chart_faces.len();
-    let mut local_face_of: HashMap<usize, usize> = HashMap::with_capacity(f_cnt * 2);
+    let cur_stamp = scratch.next_stamp();
     let mut corner_offsets = Vec::with_capacity(f_cnt + 1);
     corner_offsets.push(0usize);
     for (ci, &lf) in chart_faces.iter().enumerate() {
-        local_face_of.insert(lf, ci);
-        corner_offsets.push(corner_offsets[ci] + data.face_verts[lf].len());
+        scratch.face_stamp[lf] = cur_stamp;
+        scratch.face_to_local[lf] = ci as u32;
+        corner_offsets.push(corner_offsets[ci] + data.face_verts_slice(lf).len());
     }
     let total_corners = corner_offsets[f_cnt];
 
-    let mut interior_set: HashSet<u32> = HashSet::with_capacity(f_cnt * 2);
-    let mut cut_set: HashSet<u32> = HashSet::new();
+    let int_stamp = scratch.next_stamp();
+    let cut_stamp = scratch.next_stamp();
+    let mut interior_edges: Vec<u32> = Vec::with_capacity(f_cnt * 2);
+    let mut cut_edges: Vec<u32> = Vec::new();
 
     for &lf in chart_faces {
-        for &e in &data.face_edges[lf] {
+        for &e in data.face_edges_slice(lf) {
             let eu = e as usize;
+            let es = scratch.edge_stamp[eu];
+            if es == int_stamp || es == cut_stamp {
+                continue;
+            }
             if !is_seam[eu] && data.edge_face_cnt[eu] == 2 {
                 let f0 = data.edge_faces[eu][0] as usize;
                 let f1 = data.edge_faces[eu][1] as usize;
-                if local_face_of.contains_key(&f0) && local_face_of.contains_key(&f1) {
-                    interior_set.insert(e);
+                if scratch.face_stamp[f0] == cur_stamp && scratch.face_stamp[f1] == cur_stamp {
+                    scratch.edge_stamp[eu] = int_stamp;
+                    interior_edges.push(e);
                     continue;
                 }
             }
-            cut_set.insert(e);
+            scratch.edge_stamp[eu] = cut_stamp;
+            cut_edges.push(e);
         }
     }
 
     // Glue corners across every interior non-seam edge of the chart.
     let mut uf = UnionFind::new(total_corners);
-    for &e in &interior_set {
+    for &e in &interior_edges {
         let eu = e as usize;
         let lf0 = data.edge_faces[eu][0] as usize;
         let lf1 = data.edge_faces[eu][1] as usize;
-        let ci0 = local_face_of[&lf0];
-        let ci1 = local_face_of[&lf1];
+        let ci0 = scratch.face_to_local[lf0] as usize;
+        let ci1 = scratch.face_to_local[lf1] as usize;
         let (va, vb) = (data.edge_v0[eu], data.edge_v1[eu]);
-        let find_corner = |lf: usize, ci: usize, target: u32| -> Option<usize> {
-            data.face_verts[lf]
-                .iter()
-                .position(|&v| v == target)
-                .map(|k| corner_offsets[ci] + k)
-        };
-        if let (Some(c0a), Some(c1a)) = (find_corner(lf0, ci0, va), find_corner(lf1, ci1, va)) {
+        let vs0 = data.face_verts_slice(lf0);
+        let vs1 = data.face_verts_slice(lf1);
+        let base0 = corner_offsets[ci0];
+        let base1 = corner_offsets[ci1];
+        let mut c0a = usize::MAX;
+        let mut c0b = usize::MAX;
+        for (k, &v) in vs0.iter().enumerate() {
+            if v == va { c0a = base0 + k; } else if v == vb { c0b = base0 + k; }
+        }
+        let mut c1a = usize::MAX;
+        let mut c1b = usize::MAX;
+        for (k, &v) in vs1.iter().enumerate() {
+            if v == va { c1a = base1 + k; } else if v == vb { c1b = base1 + k; }
+        }
+        if c0a != usize::MAX && c1a != usize::MAX {
             uf.union(c0a, c1a);
         }
-        if let (Some(c0b), Some(c1b)) = (find_corner(lf0, ci0, vb), find_corner(lf1, ci1, vb)) {
+        if c0b != usize::MAX && c1b != usize::MAX {
             uf.union(c0b, c1b);
         }
     }
 
-    let mut root_set: HashSet<usize> = HashSet::with_capacity(total_corners);
+    // Count unique roots & collect boundary half-edges using dense corner-indexed arrays!
+    let mut root_seen = vec![false; total_corners];
+    let mut v_cut = 0usize;
     for c in 0..total_corners {
-        root_set.insert(uf.find(c));
+        let r = uf.find(c);
+        if !root_seen[r] {
+            root_seen[r] = true;
+            v_cut += 1;
+        }
     }
-    let v_cut = root_set.len();
 
-    // Collect directed boundary half-edges `(root_a -> root_b, v3d_a, v3d_b)` around the cut chart.
     let mut bnd_he: Vec<(usize, usize, u32, u32)> = Vec::new();
     let mut bnd_out: HashMap<usize, Vec<usize>> = HashMap::new();
     let mut bnd_verts: HashSet<u32> = HashSet::new();
 
     for (ci, &lf) in chart_faces.iter().enumerate() {
-        let vs = &data.face_verts[lf];
-        let es = &data.face_edges[lf];
+        let vs = data.face_verts_slice(lf);
+        let es = data.face_edges_slice(lf);
         let deg = vs.len();
         let base = corner_offsets[ci];
         for k in 0..deg {
             let e = es[k];
-            if !interior_set.contains(&e) {
+            if scratch.edge_stamp[e as usize] != int_stamp {
                 let nk = (k + 1) % deg;
                 let ra = uf.find(base + k);
                 let rb = uf.find(base + nk);
@@ -594,7 +853,7 @@ fn analyze_chart_topo(data: &MeshSeamData, is_seam: &[bool], chart_faces: &[usiz
         }
     }
 
-    let e_cut = interior_set.len() + bnd_he.len();
+    let e_cut = interior_edges.len() + bnd_he.len();
     let chi_cut = v_cut as isize - e_cut as isize + f_cnt as isize;
 
     // Count distinct boundary cycles and assign loop IDs to boundary 3D vertices.
@@ -625,9 +884,7 @@ fn analyze_chart_topo(data: &MeshSeamData, is_seam: &[bool], chart_faces: &[usiz
         }
     }
 
-    let mut interior_edges: Vec<u32> = interior_set.into_iter().collect();
     interior_edges.sort_unstable();
-    let mut cut_edges: Vec<u32> = cut_set.into_iter().collect();
     cut_edges.sort_unstable();
 
     ChartTopo {
@@ -641,162 +898,239 @@ fn analyze_chart_topo(data: &MeshSeamData, is_seam: &[bool], chart_faces: &[usiz
     }
 }
 
-fn build_vertex_adj_from_edges(data: &MeshSeamData, edges: &[u32]) -> HashMap<u32, Vec<(u32, u32, f32)>> {
-    let mut adj: HashMap<u32, Vec<(u32, u32, f32)>> = HashMap::with_capacity(edges.len());
-    for &e in edges {
-        let eu = e as usize;
-        let a = data.edge_v0[eu];
-        let b = data.edge_v1[eu];
-        let w = data.edge_seam_cost[eu];
-        adj.entry(a).or_default().push((b, e, w));
-        adj.entry(b).or_default().push((a, e, w));
-    }
-    adj
-}
-
-fn run_dijkstra(
-    adj: &HashMap<u32, Vec<(u32, u32, f32)>>,
+fn run_dijkstra_csr(
+    g: &LocalGraph,
     seeds: &[u32],
-    forbidden: Option<&HashSet<u32>>,
+    forbidden: Option<&[bool]>,
     allowed_endpoints: Option<(u32, u32)>,
-) -> (u32, HashMap<u32, f32>, HashMap<u32, (u32, u32)>) {
-    let mut dist: HashMap<u32, f32> = HashMap::with_capacity(adj.len());
-    let mut prev: HashMap<u32, (u32, u32)> = HashMap::with_capacity(adj.len());
+) -> (u32, Vec<f32>, Vec<(u32, u32)>) {
+    let nv = g.local_to_global.len();
+    let mut dist = vec![f32::INFINITY; nv];
+    let mut prev = vec![(u32::MAX, u32::MAX); nv];
     let mut heap = BinaryHeap::new();
     for &s in seeds {
-        dist.insert(s, 0.0);
-        heap.push(DijkNode { dist: 0.0, v: s });
+        if (s as usize) < nv {
+            dist[s as usize] = 0.0;
+            heap.push(DijkNode { dist: 0.0, v: s });
+        }
     }
     let mut farthest = seeds.first().copied().unwrap_or(0);
     let mut max_d = -1.0f32;
     while let Some(DijkNode { dist: d, v }) = heap.pop() {
-        if d > *dist.get(&v).unwrap_or(&f32::INFINITY) {
+        let vu = v as usize;
+        if d > dist[vu] {
             continue;
         }
         if d > max_d {
             max_d = d;
             farthest = v;
         }
-        if let Some(nbs) = adj.get(&v) {
-            for &(nb, e, w) in nbs {
-                if let Some(forb) = forbidden {
-                    let is_allowed_end = allowed_endpoints.is_some_and(|(a, b)| nb == a || nb == b);
-                    if !is_allowed_end && forb.contains(&nb) {
-                        continue;
-                    }
+        for &(nb, e, w) in g.neighbors(vu) {
+            if let Some(forb) = forbidden {
+                let is_allowed_end = allowed_endpoints.is_some_and(|(a, b)| nb == a || nb == b);
+                if !is_allowed_end && forb[nb as usize] {
+                    continue;
                 }
-                let nd = d + w;
-                if nd < *dist.get(&nb).unwrap_or(&f32::INFINITY) {
-                    dist.insert(nb, nd);
-                    prev.insert(nb, (v, e));
-                    heap.push(DijkNode { dist: nd, v: nb });
-                }
+            }
+            let nd = d + w;
+            if nd < dist[nb as usize] {
+                dist[nb as usize] = nd;
+                prev[nb as usize] = (v, e);
+                heap.push(DijkNode { dist: nd, v: nb });
             }
         }
     }
     (farthest, dist, prev)
 }
 
-/// Stage 2B: connect boundary loop 0 to the nearest distinct boundary loop via shortest weighted interior path.
-fn cut_bridge_between_boundary_loops(data: &MeshSeamData, ct: &ChartTopo, is_seam: &mut [bool]) -> bool {
-    let adj = build_vertex_adj_from_edges(data, &ct.interior_edges);
-    let seeds: Vec<u32> = ct
-        .bnd_vert_loop
-        .iter()
-        .filter(|&(_, &lid)| lid == 0)
-        .map(|(&v, _)| v)
-        .collect();
-    if seeds.is_empty() {
+/// Stage 2B: connect ALL `b_loops` boundary loops in ONE multi-source Voronoi-Kruskal Dijkstra pass!
+fn cut_bridge_between_boundary_loops(
+    data: &MeshSeamData,
+    ct: &ChartTopo,
+    is_seam: &mut [bool],
+    scratch: &mut SeamScratch,
+) -> bool {
+    let g = LocalGraph::build(data, &ct.interior_edges, &mut scratch.vert_to_local);
+    let nv = g.local_to_global.len();
+    if nv == 0 {
         return false;
     }
 
-    let mut dist: HashMap<u32, f32> = HashMap::with_capacity(adj.len());
-    let mut prev: HashMap<u32, (u32, u32)> = HashMap::with_capacity(adj.len());
+    let mut dist = vec![f32::INFINITY; nv];
+    let mut owner_loop = vec![u32::MAX; nv];
+    let mut prev = vec![(u32::MAX, u32::MAX); nv];
     let mut heap = BinaryHeap::new();
-    for &s in &seeds {
-        dist.insert(s, 0.0);
-        heap.push(DijkNode { dist: 0.0, v: s });
-    }
 
-    let mut target: Option<u32> = None;
-    while let Some(DijkNode { dist: d, v }) = heap.pop() {
-        if d > *dist.get(&v).unwrap_or(&f32::INFINITY) {
-            continue;
-        }
-        if let Some(&lid) = ct.bnd_vert_loop.get(&v) {
-            if lid != 0 {
-                target = Some(v);
-                break;
+    for (&gv, &lid) in &ct.bnd_vert_loop {
+        let lv = scratch.vert_to_local[gv as usize];
+        if lv != u32::MAX {
+            let lvu = lv as usize;
+            if dist[lvu] > 0.0 {
+                dist[lvu] = 0.0;
+                owner_loop[lvu] = lid as u32;
+                heap.push(DijkNode { dist: 0.0, v: lv });
             }
         }
-        if let Some(nbs) = adj.get(&v) {
-            for &(nb, e, w) in nbs {
-                let nd = d + w;
-                if nd < *dist.get(&nb).unwrap_or(&f32::INFINITY) {
-                    dist.insert(nb, nd);
-                    prev.insert(nb, (v, e));
-                    heap.push(DijkNode { dist: nd, v: nb });
+    }
+
+    // Collect minimum-cost Voronoi contact edges between distinct boundary loops.
+    let mut bridges: Vec<(f32, usize, usize, u32, u32, u32)> = Vec::new();
+    let single_pair = ct.b_loops == 2;
+    let mut best_single: Option<(f32, u32, u32, u32)> = None;
+
+    while let Some(DijkNode { dist: d, v }) = heap.pop() {
+        let vu = v as usize;
+        if d > dist[vu] {
+            continue;
+        }
+        if single_pair {
+            if let Some((best_w, _, _, _)) = best_single {
+                if d * 2.0 >= best_w {
+                    break;
                 }
             }
         }
+        let my_loop = owner_loop[vu];
+        for &(nb, e, w) in g.neighbors(vu) {
+            let nbu = nb as usize;
+            let nb_loop = owner_loop[nbu];
+            if nb_loop != u32::MAX && nb_loop != my_loop {
+                let total_w = d + w + dist[nbu];
+                if single_pair {
+                    if best_single.is_none_or(|(bw, _, _, _)| total_w < bw) {
+                        best_single = Some((total_w, v, nb, e));
+                    }
+                } else {
+                    bridges.push((total_w, my_loop as usize, nb_loop as usize, v, nb, e));
+                }
+            }
+            let nd = d + w;
+            if nd < dist[nbu] {
+                dist[nbu] = nd;
+                owner_loop[nbu] = my_loop;
+                prev[nbu] = (v, e);
+                heap.push(DijkNode { dist: nd, v: nb });
+            }
+        }
     }
 
-    let Some(mut cur) = target else { return false };
     let mut cut_any = false;
-    let mut guard = 0usize;
-    while let Some(&(p, e)) = prev.get(&cur) {
-        if !is_seam[e as usize] {
-            is_seam[e as usize] = true;
-            cut_any = true;
+    let trace_to_bnd = |mut cur: u32, is_seam: &mut [bool]| -> bool {
+        let mut cut = false;
+        let mut guard = 0usize;
+        while guard <= nv + 2 {
+            let (p, e) = prev[cur as usize];
+            if p == u32::MAX {
+                break;
+            }
+            if !is_seam[e as usize] {
+                is_seam[e as usize] = true;
+                cut = true;
+            }
+            cur = p;
+            guard += 1;
         }
-        cur = p;
-        guard += 1;
-        if guard > ct.interior_edges.len() + 2 {
-            break;
+        cut
+    };
+
+    if single_pair {
+        if let Some((_, u, v, e)) = best_single {
+            if !is_seam[e as usize] {
+                is_seam[e as usize] = true;
+                cut_any = true;
+            }
+            cut_any |= trace_to_bnd(u, is_seam);
+            cut_any |= trace_to_bnd(v, is_seam);
+        }
+    } else if !bridges.is_empty() {
+        bridges.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        let mut uf = UnionFind::new(ct.b_loops);
+        let mut needed = ct.b_loops.saturating_sub(1);
+        for (_, la, lb, u, v, e) in bridges {
+            if needed == 0 {
+                break;
+            }
+            if uf.union(la, lb) {
+                if !is_seam[e as usize] {
+                    is_seam[e as usize] = true;
+                    cut_any = true;
+                }
+                cut_any |= trace_to_bnd(u, is_seam);
+                cut_any |= trace_to_bnd(v, is_seam);
+                needed -= 1;
+            }
         }
     }
+
+    g.clear_map(&mut scratch.vert_to_local);
     cut_any
 }
 
-/// Stage 2A: open a closed genus-0 shell with a hidden/concave-biased geodesic spine + high-curvature cone branches.
-fn cut_closed_genus0_shell(data: &MeshSeamData, ct: &ChartTopo, is_seam: &mut [bool]) -> bool {
-    let adj = build_vertex_adj_from_edges(data, &ct.interior_edges);
-    if adj.is_empty() {
+/// Stage 2A: open a closed genus-0 shell with a hidden/concave-biased geodesic spine + high-curvature cone branches
+/// using dense CSR + incremental multi-source Dijkstra!
+fn cut_closed_genus0_shell(
+    data: &MeshSeamData,
+    ct: &ChartTopo,
+    is_seam: &mut [bool],
+    scratch: &mut SeamScratch,
+) -> bool {
+    let g = LocalGraph::build(data, &ct.interior_edges, &mut scratch.vert_to_local);
+    let nv = g.local_to_global.len();
+    if nv == 0 {
         return false;
     }
 
     // Pick seed vertex on the back/underside (-Z / -Y) with preference for concave/creased vertices.
-    let Some(&first_seed) = adj.keys().next() else {
-        return false;
-    };
-    let mut best_seed = first_seed;
+    let mut best_seed = 0u32;
     let mut best_score = f32::INFINITY;
-    for &v in adj.keys() {
-        let mut avg_cost = 0.0f32;
-        let mut cnt = 0u32;
-        if let Some(nbs) = adj.get(&v) {
-            for &(_, e, _) in nbs {
-                avg_cost += data.edge_seam_cost[e as usize];
-                cnt += 1;
-            }
+    for lv in 0..nv {
+        let nbs = g.neighbors(lv);
+        if nbs.is_empty() {
+            continue;
         }
-        let s = if cnt > 0 { avg_cost / cnt as f32 } else { f32::INFINITY };
+        let mut avg_cost = 0.0f32;
+        for &(_, _, w) in nbs {
+            avg_cost += w;
+        }
+        let s = avg_cost / nbs.len() as f32;
         if s < best_score {
             best_score = s;
-            best_seed = v;
+            best_seed = lv as u32;
         }
     }
 
-    let (pole_a, _, _) = run_dijkstra(&adj, &[best_seed], None, None);
-    let (pole_b, _, prev) = run_dijkstra(&adj, &[pole_a], None, None);
+    let (_, dist0, _) = run_dijkstra_csr(&g, &[best_seed], None, None);
+    let pick_extremal_pole = |dists: &[f32], fallback: u32| -> u32 {
+        let mut best_v = fallback;
+        let mut best_sc = -1.0f32;
+        for (lv, &d) in dists.iter().enumerate() {
+            if !d.is_finite() {
+                continue;
+            }
+            let gv = g.local_to_global[lv] as usize;
+            let pk = data.vert_patch_k[gv].max(0.0).min(3.0);
+            let sc = d * (1.0 + 0.15 * pk);
+            if sc > best_sc {
+                best_sc = sc;
+                best_v = lv as u32;
+            }
+        }
+        best_v
+    };
+    let pole_a = pick_extremal_pole(&dist0, best_seed);
+    let (_, dist_a, prev) = run_dijkstra_csr(&g, &[pole_a], None, None);
+    let pole_b = pick_extremal_pole(&dist_a, pole_a);
 
     let mut seam_verts = Vec::new();
     let mut cut_any = false;
     let mut cur = pole_b;
     let mut guard = 0usize;
-    while cur != pole_a && guard <= adj.len() + 2 {
+    while cur != pole_a && guard <= nv + 2 {
         seam_verts.push(cur);
-        let Some(&(p, e)) = prev.get(&cur) else { break };
+        let (p, e) = prev[cur as usize];
+        if p == u32::MAX {
+            break;
+        }
         if !is_seam[e as usize] {
             is_seam[e as usize] = true;
             cut_any = true;
@@ -806,137 +1140,187 @@ fn cut_closed_genus0_shell(data: &MeshSeamData, ct: &ChartTopo, is_seam: &mut [b
     }
     seam_verts.push(pole_a);
 
-    // Graft prominent positive Gaussian-curvature cone tips (limbs, ears, snout, fins) into the seam tree.
-    let diag = ((data.bmax[0] - data.bmin[0]).powi(2)
-        + (data.bmax[1] - data.bmin[1]).powi(2)
-        + (data.bmax[2] - data.bmin[2]).powi(2))
-        .sqrt()
-        .max(1e-4);
-    let min_cone_dist = diag * 0.26;
-    for _ in 0..MAX_CONE_BRANCHES {
-        let (_, dist_to_seam, prev_to_seam) = run_dijkstra(&adj, &seam_verts, None, None);
-        let mut best_tip: Option<(u32, f32)> = None;
-        for &v in adj.keys() {
-            let gk = data.vert_gauss_k[v as usize];
-            if gk < CONE_TIP_GAUSS_K {
-                continue;
+    // Pre-filter high-curvature cone candidates ONCE (skips ALL 6 cone Dijkstras on smooth meshes!).
+    let cone_cands: Vec<(u32, f32)> = (0..nv)
+        .filter_map(|lv| {
+            let gv = g.local_to_global[lv] as usize;
+            let gk = data.vert_gauss_k[gv];
+            let pk = data.vert_patch_k[gv];
+            if gk >= CONE_TIP_GAUSS_K || pk >= CONE_TIP_PATCH_K {
+                Some((lv as u32, gk.max(pk * 0.70)))
+            } else {
+                None
             }
-            let d = dist_to_seam.get(&v).copied().unwrap_or(0.0);
-            if d < min_cone_dist {
-                continue;
-            }
-            let score = gk * d;
-            if best_tip.is_none_or(|(_, bs)| score > bs) {
-                best_tip = Some((v, score));
-            }
+        })
+        .collect();
+
+    if !cone_cands.is_empty() {
+        let diag = ((data.bmax[0] - data.bmin[0]).powi(2)
+            + (data.bmax[1] - data.bmin[1]).powi(2)
+            + (data.bmax[2] - data.bmin[2]).powi(2))
+            .sqrt()
+            .max(1e-4);
+        let min_cone_dist = diag * 0.24;
+
+        // Incremental multi-source Dijkstra: only newly added branch vertices re-enter the heap!
+        let mut dist_to_seam = vec![f32::INFINITY; nv];
+        let mut prev_to_seam = vec![(u32::MAX, u32::MAX); nv];
+        let mut heap = BinaryHeap::new();
+        for &s in &seam_verts {
+            dist_to_seam[s as usize] = 0.0;
+            heap.push(DijkNode { dist: 0.0, v: s });
         }
-        let Some((tip, _)) = best_tip else { break };
-        let mut c = tip;
-        let mut g = 0usize;
-        while g <= adj.len() + 2 {
-            seam_verts.push(c);
-            let Some(&(p, e)) = prev_to_seam.get(&c) else { break };
-            if !is_seam[e as usize] {
-                is_seam[e as usize] = true;
-                cut_any = true;
+
+        for _ in 0..MAX_CONE_BRANCHES {
+            while let Some(DijkNode { dist: d, v }) = heap.pop() {
+                let vu = v as usize;
+                if d > dist_to_seam[vu] {
+                    continue;
+                }
+                for &(nb, e, w) in g.neighbors(vu) {
+                    let nd = d + w;
+                    if nd < dist_to_seam[nb as usize] {
+                        dist_to_seam[nb as usize] = nd;
+                        prev_to_seam[nb as usize] = (v, e);
+                        heap.push(DijkNode { dist: nd, v: nb });
+                    }
+                }
             }
-            if dist_to_seam.get(&p).copied().unwrap_or(1.0) <= 1e-6 {
-                break;
+            let mut best_tip: Option<(u32, f32)> = None;
+            for &(lv, k_strength) in &cone_cands {
+                let d = dist_to_seam[lv as usize];
+                if !d.is_finite() || d < min_cone_dist {
+                    continue;
+                }
+                let score = k_strength * d;
+                if best_tip.is_none_or(|(_, bs)| score > bs) {
+                    best_tip = Some((lv, score));
+                }
             }
-            c = p;
-            g += 1;
+            let Some((tip, _)) = best_tip else { break };
+            let mut c = tip;
+            let mut g_cnt = 0usize;
+            while g_cnt <= nv + 2 {
+                if dist_to_seam[c as usize] > 0.0 {
+                    dist_to_seam[c as usize] = 0.0;
+                    heap.push(DijkNode { dist: 0.0, v: c });
+                }
+                let (p, e) = prev_to_seam[c as usize];
+                if p == u32::MAX {
+                    break;
+                }
+                if !is_seam[e as usize] {
+                    is_seam[e as usize] = true;
+                    cut_any = true;
+                }
+                if dist_to_seam[p as usize] <= 1e-6 {
+                    break;
+                }
+                c = p;
+                g_cnt += 1;
+            }
         }
     }
+
+    g.clear_map(&mut scratch.vert_to_local);
     cut_any
 }
 
 /// Stage 2C: Weighted Erickson–Whittlesey optimal homotopy basis for closed high-genus surfaces (e.g. torus, handles).
-/// Produces exact minimal geodesically straight handle + tunnel seam loops biased toward concave/hidden edges.
-fn cut_closed_high_genus_ew(data: &MeshSeamData, ct: &ChartTopo, is_seam: &mut [bool]) -> bool {
-    let adj = build_vertex_adj_from_edges(data, &ct.interior_edges);
-    if adj.is_empty() {
+fn cut_closed_high_genus_ew(
+    data: &MeshSeamData,
+    ct: &ChartTopo,
+    is_seam: &mut [bool],
+    scratch: &mut SeamScratch,
+) -> bool {
+    let g = LocalGraph::build(data, &ct.interior_edges, &mut scratch.vert_to_local);
+    let nv = g.local_to_global.len();
+    if nv == 0 {
         return false;
     }
 
-    // Root `r` on the most concave / hidden vertex (e.g. inner equator at -Z on a torus).
-    let Some(&first_root) = adj.keys().next() else {
-        return false;
-    };
-    let mut root = first_root;
+    let mut root = 0u32;
     let mut best_root_score = f32::INFINITY;
-    for &v in adj.keys() {
-        if let Some(nbs) = adj.get(&v) {
-            let mut sum = 0.0f32;
-            let mut concave_bonus = 1.0f32;
-            for &(_, e, w) in nbs {
-                sum += w;
-                if data.edge_concave[e as usize] {
-                    concave_bonus = 0.5;
-                }
-            }
-            let sc = (sum / nbs.len().max(1) as f32) * concave_bonus;
-            if sc < best_root_score {
-                best_root_score = sc;
-                root = v;
-            }
-        }
-    }
-
-    let (_, dist_primal, prev_primal) = run_dijkstra(&adj, &[root], None, None);
-    let mut primal_tree_edges: HashSet<u32> = HashSet::with_capacity(prev_primal.len());
-    for &(_, e) in prev_primal.values() {
-        primal_tree_edges.insert(e);
-    }
-
-    // Map global face index -> local chart face index for dual union-find.
-    let mut local_face: HashMap<usize, usize> = HashMap::with_capacity(ct.faces.len() * 2);
-    for (ci, &lf) in ct.faces.iter().enumerate() {
-        local_face.insert(lf, ci);
-    }
-
-    // Candidate edges for dual spanning tree T* are all chart edges NOT in T_primal.
-    // Sort by DESCENDING fundamental-loop weight so T* keeps the longest/front-most loops uncut,
-    // leaving the shortest/most-hidden `2g` generator loops in the cut graph!
-    let mut dual_cands: Vec<(f32, u32)> = Vec::with_capacity(ct.interior_edges.len());
-    for &e in &ct.interior_edges {
-        if primal_tree_edges.contains(&e) {
+    for lv in 0..nv {
+        let nbs = g.neighbors(lv);
+        if nbs.is_empty() {
             continue;
         }
+        let mut sum = 0.0f32;
+        let mut concave_bonus = 1.0f32;
+        for &(_, e, w) in nbs {
+            sum += w;
+            if data.edge_concave[e as usize] {
+                concave_bonus = 0.5;
+            }
+        }
+        let sc = (sum / nbs.len() as f32) * concave_bonus;
+        if sc < best_root_score {
+            best_root_score = sc;
+            root = lv as u32;
+        }
+    }
+
+    let (_, dist_primal, prev_primal) = run_dijkstra_csr(&g, &[root], None, None);
+    let primal_stamp = scratch.next_stamp();
+    for &(p, e) in &prev_primal {
+        if p != u32::MAX {
+            scratch.edge_stamp[e as usize] = primal_stamp;
+        }
+    }
+
+    let face_st = scratch.next_stamp();
+    for (ci, &lf) in ct.faces.iter().enumerate() {
+        scratch.face_stamp[lf] = face_st;
+        scratch.face_to_local[lf] = ci as u32;
+    }
+
+    let mut dual_cands: Vec<(f32, u32)> = Vec::with_capacity(ct.interior_edges.len());
+    for &e in &ct.interior_edges {
         let eu = e as usize;
-        let du = dist_primal.get(&data.edge_v0[eu]).copied().unwrap_or(0.0);
-        let dv = dist_primal.get(&data.edge_v1[eu]).copied().unwrap_or(0.0);
+        if scratch.edge_stamp[eu] == primal_stamp {
+            continue;
+        }
+        let lu = scratch.vert_to_local[data.edge_v0[eu] as usize];
+        let lv = scratch.vert_to_local[data.edge_v1[eu] as usize];
+        let du = if lu != u32::MAX { dist_primal[lu as usize] } else { 0.0 };
+        let dv = if lv != u32::MAX { dist_primal[lv as usize] } else { 0.0 };
         let loop_weight = du + data.edge_seam_cost[eu] + dv;
         dual_cands.push((loop_weight, e));
     }
-    dual_cands.sort_by(|a, b| b.0.total_cmp(&a.0));
+    dual_cands.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
 
+    let dual_stamp = scratch.next_stamp();
     let mut dual_uf = UnionFind::new(ct.faces.len());
-    let mut dual_tree_edges: HashSet<u32> = HashSet::with_capacity(ct.faces.len());
     for &(_, e) in &dual_cands {
         let eu = e as usize;
         let f0 = data.edge_faces[eu][0] as usize;
         let f1 = data.edge_faces[eu][1] as usize;
-        if let (Some(&c0), Some(&c1)) = (local_face.get(&f0), local_face.get(&f1)) {
+        if scratch.face_stamp[f0] == face_st && scratch.face_stamp[f1] == face_st {
+            let c0 = scratch.face_to_local[f0] as usize;
+            let c1 = scratch.face_to_local[f1] as usize;
             if dual_uf.union(c0, c1) {
-                dual_tree_edges.insert(e);
+                scratch.edge_stamp[eu] = dual_stamp;
             }
         }
     }
 
-    // Build complementary cut graph `G_cut = E \ T*` and iteratively prune degree-1 leaves.
-    let mut cut_adj: HashMap<u32, Vec<(u32, u32)>> = HashMap::new();
+    let mut cut_adj: Vec<Vec<(u32, u32)>> = vec![Vec::new(); nv];
     for &e in &ct.interior_edges {
-        if !dual_tree_edges.contains(&e) {
-            let u = data.edge_v0[e as usize];
-            let v = data.edge_v1[e as usize];
-            cut_adj.entry(u).or_default().push((v, e));
-            cut_adj.entry(v).or_default().push((u, e));
+        let eu = e as usize;
+        if scratch.edge_stamp[eu] != dual_stamp {
+            let lu = scratch.vert_to_local[data.edge_v0[eu] as usize];
+            let lv = scratch.vert_to_local[data.edge_v1[eu] as usize];
+            if lu != u32::MAX && lv != u32::MAX {
+                cut_adj[lu as usize].push((lv, e));
+                cut_adj[lv as usize].push((lu, e));
+            }
         }
     }
-    prune_cut_graph_leaves(&mut cut_adj, None);
+    prune_cut_graph_leaves_dense(&mut cut_adj, None);
 
     let mut cut_any = false;
-    for nbs in cut_adj.values() {
+    for nbs in &cut_adj {
         for &(_, e) in nbs {
             if !is_seam[e as usize] {
                 is_seam[e as usize] = true;
@@ -944,92 +1328,115 @@ fn cut_closed_high_genus_ew(data: &MeshSeamData, ct: &ChartTopo, is_seam: &mut [
             }
         }
     }
+    g.clear_map(&mut scratch.vert_to_local);
     cut_any
 }
 
 /// Stage 2D: Weighted dual Maximum Spanning Tree cut-graph pruning for punctured high-genus charts (`b_loops == 1, chi <= 0`).
-fn cut_punctured_high_genus_dual_mst(data: &MeshSeamData, ct: &ChartTopo, is_seam: &mut [bool]) -> bool {
-    let mut local_face: HashMap<usize, usize> = HashMap::with_capacity(ct.faces.len() * 2);
+fn cut_punctured_high_genus_dual_mst(
+    data: &MeshSeamData,
+    ct: &ChartTopo,
+    is_seam: &mut [bool],
+    scratch: &mut SeamScratch,
+) -> bool {
+    let face_st = scratch.next_stamp();
     for (ci, &lf) in ct.faces.iter().enumerate() {
-        local_face.insert(lf, ci);
+        scratch.face_stamp[lf] = face_st;
+        scratch.face_to_local[lf] = ci as u32;
     }
 
-    // Sort interior edges by DESCENDING seam_cost so T* keeps front/smooth edges uncut.
     let mut dual_cands: Vec<(f32, u32)> = ct
         .interior_edges
         .iter()
         .map(|&e| (data.edge_seam_cost[e as usize], e))
         .collect();
-    dual_cands.sort_by(|a, b| b.0.total_cmp(&a.0));
+    dual_cands.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
 
+    let dual_stamp = scratch.next_stamp();
     let mut dual_uf = UnionFind::new(ct.faces.len());
-    let mut dual_tree_edges: HashSet<u32> = HashSet::with_capacity(ct.faces.len());
     for &(_, e) in &dual_cands {
         let eu = e as usize;
         let f0 = data.edge_faces[eu][0] as usize;
         let f1 = data.edge_faces[eu][1] as usize;
-        if let (Some(&c0), Some(&c1)) = (local_face.get(&f0), local_face.get(&f1)) {
+        if scratch.face_stamp[f0] == face_st && scratch.face_stamp[f1] == face_st {
+            let c0 = scratch.face_to_local[f0] as usize;
+            let c1 = scratch.face_to_local[f1] as usize;
             if dual_uf.union(c0, c1) {
-                dual_tree_edges.insert(e);
+                scratch.edge_stamp[eu] = dual_stamp;
             }
         }
     }
 
-    let mut cut_adj: HashMap<u32, Vec<(u32, u32)>> = HashMap::new();
+    let cut_stamp = scratch.next_stamp();
+    let mut local_verts: Vec<u32> = Vec::new();
+    let mut map_v = |gv: u32, v2l: &mut [u32]| -> u32 {
+        let cur = v2l[gv as usize];
+        if cur != u32::MAX {
+            cur
+        } else {
+            let id = local_verts.len() as u32;
+            v2l[gv as usize] = id;
+            local_verts.push(gv);
+            id
+        }
+    };
+    let mut cut_edges_local: Vec<(u32, u32, u32)> = Vec::new();
     for &e in &ct.cut_edges {
-        let u = data.edge_v0[e as usize];
-        let v = data.edge_v1[e as usize];
-        cut_adj.entry(u).or_default().push((v, e));
-        cut_adj.entry(v).or_default().push((u, e));
+        scratch.edge_stamp[e as usize] = cut_stamp;
+        let lu = map_v(data.edge_v0[e as usize], &mut scratch.vert_to_local);
+        let lv = map_v(data.edge_v1[e as usize], &mut scratch.vert_to_local);
+        cut_edges_local.push((lu, lv, e));
     }
     for &e in &ct.interior_edges {
-        if !dual_tree_edges.contains(&e) {
-            let u = data.edge_v0[e as usize];
-            let v = data.edge_v1[e as usize];
-            cut_adj.entry(u).or_default().push((v, e));
-            cut_adj.entry(v).or_default().push((u, e));
+        if scratch.edge_stamp[e as usize] != dual_stamp {
+            let lu = map_v(data.edge_v0[e as usize], &mut scratch.vert_to_local);
+            let lv = map_v(data.edge_v1[e as usize], &mut scratch.vert_to_local);
+            cut_edges_local.push((lu, lv, e));
         }
     }
-
-    let cut_set: HashSet<u32> = ct.cut_edges.iter().copied().collect();
-    prune_cut_graph_leaves(&mut cut_adj, Some(&cut_set));
+    let mut cut_adj: Vec<Vec<(u32, u32)>> = vec![Vec::new(); local_verts.len()];
+    for &(lu, lv, e) in &cut_edges_local {
+        cut_adj[lu as usize].push((lv, e));
+        cut_adj[lv as usize].push((lu, e));
+    }
+    prune_cut_graph_leaves_dense(&mut cut_adj, Some((&scratch.edge_stamp, cut_stamp)));
 
     let mut cut_any = false;
-    for nbs in cut_adj.values() {
+    for nbs in &cut_adj {
         for &(_, e) in nbs {
-            if !cut_set.contains(&e) && !is_seam[e as usize] {
+            if scratch.edge_stamp[e as usize] != cut_stamp && !is_seam[e as usize] {
                 is_seam[e as usize] = true;
                 cut_any = true;
             }
         }
     }
+    for gv in local_verts {
+        scratch.vert_to_local[gv as usize] = u32::MAX;
+    }
     cut_any
 }
 
-fn prune_cut_graph_leaves(cut_adj: &mut HashMap<u32, Vec<(u32, u32)>>, protected_edges: Option<&HashSet<u32>>) {
-    let mut leaf_q: Vec<u32> = cut_adj
-        .iter()
-        .filter(|(_, nbs)| nbs.len() == 1)
-        .map(|(&v, _)| v)
+fn prune_cut_graph_leaves_dense(cut_adj: &mut [Vec<(u32, u32)>], protected: Option<(&[u32], u32)>) {
+    let mut leaf_q: Vec<u32> = (0..cut_adj.len())
+        .filter(|&v| cut_adj[v].len() == 1)
+        .map(|v| v as u32)
         .collect();
     while let Some(leaf) = leaf_q.pop() {
-        let nb_info = cut_adj.get(&leaf).and_then(|nbs| {
-            if nbs.len() == 1 {
-                Some(nbs[0])
-            } else {
-                None
-            }
-        });
-        let Some((nb, e)) = nb_info else { continue };
-        if protected_edges.is_some_and(|p| p.contains(&e)) {
+        let lu = leaf as usize;
+        if cut_adj[lu].len() != 1 {
             continue;
         }
-        cut_adj.remove(&leaf);
-        if let Some(nnbs) = cut_adj.get_mut(&nb) {
-            nnbs.retain(|&(v, edge)| !(v == leaf && edge == e));
-            if nnbs.len() == 1 {
-                leaf_q.push(nb);
+        let (nb, e) = cut_adj[lu][0];
+        if let Some((stamps, st)) = protected {
+            if stamps[e as usize] == st {
+                continue;
             }
+        }
+        cut_adj[lu].clear();
+        let nnbs = &mut cut_adj[nb as usize];
+        nnbs.retain(|&(v, edge)| !(v == leaf && edge == e));
+        if nnbs.len() == 1 {
+            leaf_q.push(nb);
         }
     }
 }
@@ -1042,6 +1449,7 @@ fn refine_high_distortion_disk(
     data: &MeshSeamData,
     ct: &ChartTopo,
     is_seam: &mut [bool],
+    scratch: &mut SeamScratch,
 ) -> bool {
     let mut total_area = 0.0f32;
     let mut avg_n = [0.0f32; 3];
@@ -1069,7 +1477,7 @@ fn refine_high_distortion_disk(
                 (d.acos(), data.face_area[lf].max(1e-8))
             })
             .collect();
-        angles.sort_by(|a, b| a.0.total_cmp(&b.0));
+        angles.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
         let target = total_area * 0.95;
         let mut acc = 0.0f32;
         let mut t95 = angles.last().map(|x| x.0).unwrap_or(0.0);
@@ -1089,106 +1497,134 @@ fn refine_high_distortion_disk(
         return false;
     }
 
-    // Collect interior vertices and compute total interior net Gaussian curvature (zero for cylinders/developables!).
-    let mut interior_verts: HashSet<u32> = HashSet::with_capacity(ct.faces.len());
-    let (mut cmin, mut cmax) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
-    for &lf in &ct.faces {
-        for &v in &data.face_verts[lf] {
-            let vi = v as usize;
-            let p = [geom.px[vi], geom.py[vi], geom.pz[vi]];
-            for ax in 0..3 {
-                cmin[ax] = cmin[ax].min(p[ax]);
-                cmax[ax] = cmax[ax].max(p[ax]);
-            }
-            if !ct.bnd_verts.contains(&v) {
-                interior_verts.insert(v);
-            }
-        }
-    }
-    if interior_verts.is_empty() {
+    let g = LocalGraph::build(data, &ct.interior_edges, &mut scratch.vert_to_local);
+    let nv = g.local_to_global.len();
+    if nv == 0 {
         return false;
     }
 
-    let mut net_k = 0.0f32;
-    for &v in &interior_verts {
-        net_k += data.vert_gauss_k[v as usize];
+    let mut is_bnd_local = vec![false; nv];
+    let mut bnd_seeds: Vec<u32> = Vec::with_capacity(ct.bnd_verts.len());
+    for &gv in &ct.bnd_verts {
+        let lv = scratch.vert_to_local[gv as usize];
+        if lv != u32::MAX && !is_bnd_local[lv as usize] {
+            is_bnd_local[lv as usize] = true;
+            bnd_seeds.push(lv);
+        }
     }
 
-    let adj = build_vertex_adj_from_edges(data, &ct.interior_edges);
+    let (mut cmin, mut cmax) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+    let mut net_k = 0.0f32;
+    let mut has_interior = false;
+    let mut cone_cands: Vec<(u32, f32)> = Vec::new();
+    for lv in 0..nv {
+        let gv = g.local_to_global[lv] as usize;
+        let p = [geom.px[gv], geom.py[gv], geom.pz[gv]];
+        for ax in 0..3 {
+            cmin[ax] = cmin[ax].min(p[ax]);
+            cmax[ax] = cmax[ax].max(p[ax]);
+        }
+        if !is_bnd_local[lv] {
+            has_interior = true;
+            let gk = data.vert_gauss_k[gv];
+            let pk = data.vert_patch_k[gv];
+            net_k += gk;
+            if gk >= CONE_RELIEF_GAUSS_K || pk >= CONE_RELIEF_PATCH_K {
+                cone_cands.push((lv as u32, gk.max(pk * 0.70)));
+            }
+        }
+    }
+    if !has_interior {
+        g.clear_map(&mut scratch.vert_to_local);
+        return false;
+    }
+
     let chart_diag = ((cmax[0] - cmin[0]).powi(2) + (cmax[1] - cmin[1]).powi(2) + (cmax[2] - cmin[2]).powi(2))
         .sqrt()
         .max(1e-4);
 
-    // 3A: Relieve any pronounced interior Gaussian-curvature cone tip far from the boundary first (keeps 1 island!).
-    let bnd_vec: Vec<u32> = ct.bnd_verts.iter().copied().collect();
-    if !bnd_vec.is_empty() {
-        let (_, dist_bnd, prev_bnd) = run_dijkstra(&adj, &bnd_vec, None, None);
+    // 3A: Relieve any pronounced interior Gaussian-curvature cone tip far from the boundary first (skip Dijkstra if zero cone candidates!).
+    if !bnd_seeds.is_empty() && !cone_cands.is_empty() {
+        let (_, dist_bnd, prev_bnd) = run_dijkstra_csr(&g, &bnd_seeds, None, None);
         let mut best_cone: Option<(u32, f32)> = None;
-        for &v in &interior_verts {
-            let gk = data.vert_gauss_k[v as usize];
-            if gk < CONE_RELIEF_GAUSS_K {
+        for &(lv, k_str) in &cone_cands {
+            let d = dist_bnd[lv as usize];
+            if !d.is_finite() || d < chart_diag * 0.25 {
                 continue;
             }
-            let d = dist_bnd.get(&v).copied().unwrap_or(0.0);
-            if d < chart_diag * 0.25 {
-                continue;
-            }
-            let sc = gk * d;
+            let sc = k_str * d;
             if best_cone.is_none_or(|(_, bs)| sc > bs) {
-                best_cone = Some((v, sc));
+                best_cone = Some((lv, sc));
             }
         }
         if let Some((tip, _)) = best_cone {
             let mut cur = tip;
             let mut cut_any = false;
-            let mut g = 0usize;
-            while let Some(&(p, e)) = prev_bnd.get(&cur) {
+            let mut g_cnt = 0usize;
+            while g_cnt <= nv + 2 {
+                let (p, e) = prev_bnd[cur as usize];
+                if p == u32::MAX {
+                    break;
+                }
                 if !is_seam[e as usize] {
                     is_seam[e as usize] = true;
                     cut_any = true;
                 }
-                if ct.bnd_verts.contains(&p) || g > adj.len() + 2 {
+                if is_bnd_local[p as usize] {
                     break;
                 }
                 cur = p;
-                g += 1;
+                g_cnt += 1;
             }
             if cut_any {
+                g.clear_map(&mut scratch.vert_to_local);
                 return true;
             }
         }
     }
 
-    // 3B: If the disk STILL wraps > 135° with high non-developable positive Gaussian curvature
-    // (e.g. closed sphere with a slit, deep bowl/cap > 220°), cleanly bisect it across antipodal boundary vertices.
+    // 3B: If the disk STILL wraps > 135° with high non-developable positive Gaussian curvature, cleanly bisect it.
     if theta_95 <= SPLIT_NORMAL_WRAP_RAD || net_k <= SPLIT_NET_GAUSS_K {
+        g.clear_map(&mut scratch.vert_to_local);
         return false;
     }
 
-    let Some((b0, b1)) = pick_antipodal_boundary_pair(geom, data, ct, is_seam) else {
+    let Some((b0_g, b1_g)) = pick_antipodal_boundary_pair(geom, data, ct, is_seam) else {
+        g.clear_map(&mut scratch.vert_to_local);
         return false;
     };
-    if b0 == b1 {
+    if b0_g == b1_g {
+        g.clear_map(&mut scratch.vert_to_local);
+        return false;
+    }
+    let b0 = scratch.vert_to_local[b0_g as usize];
+    let b1 = scratch.vert_to_local[b1_g as usize];
+    if b0 == u32::MAX || b1 == u32::MAX {
+        g.clear_map(&mut scratch.vert_to_local);
         return false;
     }
 
-    // Shortest weighted path through strictly interior vertices from `b0` to `b1`.
-    let (_, _, prev) = run_dijkstra(&adj, &[b0], Some(&ct.bnd_verts), Some((b0, b1)));
-    if !prev.contains_key(&b1) {
+    let (_, _, prev) = run_dijkstra_csr(&g, &[b0], Some(&is_bnd_local), Some((b0, b1)));
+    if prev[b1 as usize].0 == u32::MAX {
+        g.clear_map(&mut scratch.vert_to_local);
         return false;
     }
     let mut cur = b1;
     let mut cut_any = false;
-    let mut g = 0usize;
-    while cur != b0 && g <= adj.len() + 2 {
-        let Some(&(p, e)) = prev.get(&cur) else { break };
+    let mut g_cnt = 0usize;
+    while cur != b0 && g_cnt <= nv + 2 {
+        let (p, e) = prev[cur as usize];
+        if p == u32::MAX {
+            break;
+        }
         if !is_seam[e as usize] {
             is_seam[e as usize] = true;
             cut_any = true;
         }
         cur = p;
-        g += 1;
+        g_cnt += 1;
     }
+    g.clear_map(&mut scratch.vert_to_local);
     cut_any
 }
 
@@ -1263,7 +1699,9 @@ fn prune_dead_end_seams(data: &MeshSeamData, is_seam: &mut [bool], allow_empty_s
         if data.is_bnd_vert[v] {
             continue;
         }
-        if data.vert_gauss_k[v] >= PRUNE_CONE_KEEP_K {
+        if data.vert_gauss_k[v] >= PRUNE_CONE_KEEP_K
+            || (!allow_empty_shell && data.vert_patch_k[v] >= PRUNE_PATCH_KEEP_K)
+        {
             continue;
         }
         let (nb_u32, e) = adj[v][0];
@@ -1352,7 +1790,12 @@ mod tests {
             }
         }
         (0..deg.len())
-            .filter(|&v| deg[v] == 1 && !data.is_bnd_vert[v] && data.vert_gauss_k[v] < PRUNE_CONE_KEEP_K)
+            .filter(|&v| {
+                deg[v] == 1
+                    && !data.is_bnd_vert[v]
+                    && data.vert_gauss_k[v] < PRUNE_CONE_KEEP_K
+                    && data.vert_patch_k[v] < PRUNE_PATCH_KEEP_K
+            })
             .count()
     }
 
@@ -1510,5 +1953,78 @@ mod tests {
         assert_eq!(count_non_cone_dead_ends(&mesh), 0, "Noisy dead-end stubs must be pruned");
         mesh.uv_unwrap_slim(15, 0.02);
         assert_eq!(count_flipped_uvs(&mesh), 0);
+    }
+
+    #[test]
+    fn autoseam_highres_subdiv4_multi_limb_organic_detects_limbs_and_keeps_clean_disks() {
+        let mut mesh = primitives::make_icosphere(1.0, 4);
+        let limb_dirs: [[f32; 3]; 4] = [
+            [0.85, 0.52, 0.0],
+            [-0.85, 0.52, 0.0],
+            [0.55, -0.83, 0.1],
+            [-0.55, -0.83, 0.1],
+        ];
+        for i in 0..mesh.geom.vertex_count() {
+            let p = [mesh.geom.px[i], mesh.geom.py[i], mesh.geom.pz[i]];
+            let len = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt().max(1e-5);
+            let dir = [p[0] / len, p[1] / len, p[2] / len];
+            let mut pull = 0.0f32;
+            for ld in &limb_dirs {
+                let l = (ld[0] * ld[0] + ld[1] * ld[1] + ld[2] * ld[2]).sqrt();
+                let u = [ld[0] / l, ld[1] / l, ld[2] / l];
+                let d = (dir[0] * u[0] + dir[1] * u[1] + dir[2] * u[2]).clamp(-1.0, 1.0);
+                let ang = d.acos();
+                pull += 1.15 * (-(ang * ang) / (2.0 * 0.26 * 0.26)).exp();
+            }
+            mesh.geom.px[i] += dir[0] * pull;
+            mesh.geom.py[i] += dir[1] * pull;
+            mesh.geom.pz[i] += dir[2] * pull;
+        }
+        mesh.set_mode(MeshMode::Edit);
+        let marked = mesh.uv_auto_seams(55.0);
+        assert!(marked > 24, "High-res subdiv-4 multi-limb mesh must receive full seam tree, got {marked}");
+        let charts = assert_all_charts_are_disks(&mesh, "Subdiv4Organic");
+        assert!(charts <= 4, "High-res organic mesh must stay 1..4 large islands, got {charts}");
+        assert_eq!(count_non_cone_dead_ends(&mesh), 0, "No stray dead-end hair stubs");
+        mesh.uv_unwrap_slim(18, 0.02);
+        assert_eq!(count_flipped_uvs(&mesh), 0, "High-res organic unwrap must have 0 flipped tris");
+        let stretch = mean_angle_stretch(&mesh);
+        assert!(stretch < 0.35, "High-res organic unwrap must have low angle stretch, got {stretch:.3}");
+    }
+
+    #[test]
+    fn autoseam_multi_hole_cylinder_bridges_all_boundary_loops_in_clean_disks() {
+        // Subdivided planar grid with 3 interior holes punched out -> 4 boundary loops total!
+        // Exercises single-pass multi-source Voronoi-Kruskal boundary bridging in uv_autoseam.
+        let mut mesh = primitives::make_grid(4.0, 4.0, 16, 16);
+        let hole_quads = [(3usize, 4usize), (8usize, 11usize), (12usize, 5usize)];
+        let mut keep_tris = Vec::with_capacity(mesh.geom.tri_indices.len());
+        for qy in 0..16usize {
+            for qx in 0..16usize {
+                if hole_quads.contains(&(qx, qy)) {
+                    continue;
+                }
+                let q = qy * 16 + qx;
+                for sub in 0..2usize {
+                    let t = q * 2 + sub;
+                    keep_tris.push(mesh.geom.tri_indices[t * 3]);
+                    keep_tris.push(mesh.geom.tri_indices[t * 3 + 1]);
+                    keep_tris.push(mesh.geom.tri_indices[t * 3 + 2]);
+                }
+            }
+        }
+        mesh.geom.tri_indices = keep_tris;
+        mesh.geom.tri_to_face = (0..mesh.geom.tri_count() as u32).collect();
+        mesh.geom.recompute_normals_full();
+        mesh.topo = None;
+        mesh.set_mode(MeshMode::Edit);
+
+        let marked = mesh.uv_auto_seams(45.0);
+        assert!(marked > 0, "Multi-hole cylinder must receive bridging seams");
+        let charts = assert_all_charts_are_disks(&mesh, "MultiHoleCyl");
+        assert!(charts >= 1 && charts <= 4, "Multi-hole cylinder should stay 1..4 clean disks, got {charts}");
+        assert_eq!(count_non_cone_dead_ends(&mesh), 0, "Bridged multi-hole cylinder must have 0 dead-end stubs");
+        mesh.uv_unwrap_slim(12, 0.02);
+        assert_eq!(count_flipped_uvs(&mesh), 0, "Bridged multi-hole cylinder SLIM unwrap must have 0 flipped tris");
     }
 }

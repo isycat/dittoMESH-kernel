@@ -567,7 +567,7 @@ impl NlaStrip {
         }
 
         let norm_u = (local_strip / dur).clamp(0.0, 1.0) * eff_repeat / eff_scale;
-        let cyc_u = if (norm_u - eff_repeat / eff_scale).abs() < 1e-6 && norm_u > 0.0 {
+        let cyc_u = if (local_strip - dur).abs() < 1e-5 && norm_u > 0.0 && (norm_u - norm_u.round()).abs() < 1e-5 {
             1.0
         } else {
             norm_u.fract()

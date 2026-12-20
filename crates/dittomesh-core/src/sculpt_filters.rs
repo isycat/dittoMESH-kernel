@@ -213,7 +213,7 @@ pub fn compute_auto_mask_for_leaves(
     view_dir: [f32; 3],
     active_face_set: u32,
 ) -> Option<Vec<Vec<f32>>> {
-    if flags.0 == 0 || hit_leaves.is_empty() {
+    if flags.0 == 0 || hit_leaves.is_empty() || !pbvh.is_consistent_with(geom) {
         return None;
     }
     let vc = geom.vertex_count();
@@ -221,9 +221,14 @@ pub fn compute_auto_mask_for_leaves(
     let mut leaf_masks: Vec<Vec<f32>> = hit_leaves
         .iter()
         .map(|&li| {
-            let leaf = pbvh.leaves[li as usize];
+            let Some(&leaf) = pbvh.leaves.get(li as usize) else {
+                return Vec::new();
+            };
             let s = leaf.vert_start as usize;
             let cnt = leaf.vert_count as usize;
+            if s.saturating_add(cnt) > vc {
+                return vec![0.0f32; cnt];
+            }
             if let Some(bm) = base_mask {
                 bm[s..s + cnt].to_vec()
             } else {
@@ -356,6 +361,9 @@ pub fn compute_auto_mask_for_leaves(
                 nb_counts.clear();
                 for &ti in geom.adjacency.tris_of(v) {
                     let tb = ti as usize * 3;
+                    if tb + 2 >= geom.tri_indices.len() {
+                        continue;
+                    }
                     for c in 0..3 {
                         let u = geom.tri_indices[tb + c];
                         if u == v {
@@ -393,9 +401,12 @@ pub fn compute_auto_mask_for_leaves(
                 let mut ay = 0.0f32;
                 let mut az = 0.0f32;
                 for &nb in nbs {
-                    ax += geom.px[nb as usize];
-                    ay += geom.py[nb as usize];
-                    az += geom.pz[nb as usize];
+                    let nbu = nb as usize;
+                    if nbu < vc {
+                        ax += geom.px[nbu];
+                        ay += geom.py[nbu];
+                        az += geom.pz[nbu];
+                    }
                 }
                 let inv = 1.0 / nbs.len() as f32;
                 let lx = ax * inv - geom.px[v];
@@ -605,7 +616,13 @@ pub fn cloth_sim_step(
     substeps: u32,
 ) -> u32 {
     let vc = geom.vertex_count();
-    if vc == 0 || geom.tri_indices.is_empty() {
+    if vc == 0
+        || geom.tri_indices.is_empty()
+        || !radius.is_finite()
+        || !strength.is_finite()
+        || !force_center.iter().all(|v| v.is_finite())
+        || !force_dir.iter().all(|v| v.is_finite())
+    {
         return 0;
     }
     if let Some(u) = undo {
@@ -618,7 +635,7 @@ pub fn cloth_sim_step(
     }
 
     // Strictly O(K) localized Cloth Brush fast path when `radius > 0` and PBVH is valid!
-    if radius > 0.0 && pbvh.valid && !pbvh.leaves.is_empty() {
+    if radius > 0.0 && pbvh.is_consistent_with(geom) && !pbvh.leaves.is_empty() {
         let mut hit_leaves = Vec::new();
         pbvh.query_sphere(force_center, radius, &mut hit_leaves);
         if hit_leaves.is_empty() {
@@ -674,7 +691,13 @@ pub fn cloth_sim_step(
         for &li in &touched_leaves {
             for &tid in pbvh.leaf_tris_slice(li as usize) {
                 let tb = tid as usize * 3;
+                if tb + 2 >= geom.tri_indices.len() {
+                    continue;
+                }
                 let tri = [geom.tri_indices[tb], geom.tri_indices[tb + 1], geom.tri_indices[tb + 2]];
+                if (tri[0] as usize) >= vc || (tri[1] as usize) >= vc || (tri[2] as usize) >= vc {
+                    continue;
+                }
                 for k in 0..3 {
                     let a = tri[k];
                     let b = tri[(k + 1) % 3];
@@ -803,14 +826,16 @@ pub fn cloth_sim_step(
             let bnd = pbvh.leaf_boundary_verts_slice(li as usize);
             for &bv in bnd {
                 let bi = bv as usize;
-                aabb.expand_point([geom.px[bi], geom.py[bi], geom.pz[bi]]);
+                if bi < vc {
+                    aabb.expand_point([geom.px[bi], geom.py[bi], geom.pz[bi]]);
+                }
             }
             dirty_boundary_verts.extend_from_slice(bnd);
             pbvh.set_leaf_aabb(li as usize, aabb);
             dirty_ranges.push(crate::dirty::DirtyRange::new(leaf.vert_start, leaf.vert_count));
             dirty.mark_vertex_range(leaf.vert_start, leaf.vert_count, flags);
         }
-        pbvh.refit_hierarchy();
+        pbvh.refit_leaves(&touched_leaves);
         DirtyTracker::coalesce_ranges(&mut dirty_ranges);
         let boundary_ranges = geom.recompute_normals_for_ranges_with_boundary(
             &dirty_ranges,
@@ -972,11 +997,16 @@ pub fn apply_color_filter(
     if vc == 0 {
         return 0;
     }
-    if attrs.get(AttrDomain::Vertex, semantic::COLOR0).is_none() {
+    let prev_len = attrs
+        .get(AttrDomain::Vertex, semantic::COLOR0)
+        .map_or(0, |c| c.len());
+    if prev_len != vc {
         if let AttrColumn::Vec4(c) =
             attrs.ensure_column(AttrDomain::Vertex, semantic::COLOR0, AttrType::Vec4, vc)
         {
-            c.fill([1.0, 1.0, 1.0, 1.0]);
+            if prev_len < vc {
+                c[prev_len..vc].fill([1.0, 1.0, 1.0, 1.0]);
+            }
         }
     }
     let mask_copy: Option<Vec<f32>> = attrs.active_sculpt_mask().filter(|m| m.len() == vc).map(|m| m.to_vec());
@@ -1101,9 +1131,10 @@ pub fn mask_slice(
     undo: Option<&mut UndoStack>,
     threshold: f32,
 ) -> EditResult {
-    let Some(mask) = attrs.sculpt_mask().map(|m| m.to_vec()) else {
+    let vc = geom.vertex_count();
+    let Some(mask) = attrs.sculpt_mask().filter(|m| m.len() == vc).map(|m| m.to_vec()) else {
         return EditResult {
-            vert_count: geom.vertex_count() as u32,
+            vert_count: vc as u32,
             edge_count: 0,
             face_count: geom.tri_count() as u32,
             tri_count: geom.tri_count() as u32,
@@ -1120,7 +1151,11 @@ pub fn mask_slice(
 
     let mut kept_tris = Vec::with_capacity(geom.tri_indices.len());
     for tri in geom.tri_indices.chunks_exact(3) {
-        let avg = (mask[tri[0] as usize] + mask[tri[1] as usize] + mask[tri[2] as usize]) * (1.0 / 3.0);
+        let (a, b, c) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        if a >= vc || b >= vc || c >= vc {
+            continue;
+        }
+        let avg = (mask[a] + mask[b] + mask[c]) * (1.0 / 3.0);
         if avg < threshold {
             kept_tris.extend_from_slice(tri);
         }

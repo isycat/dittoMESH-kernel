@@ -909,6 +909,8 @@ impl HalfEdgeMesh {
         if (start_edge as usize) >= self.edge_alive.len() || !self.edge_alive.get(start_edge as usize) {
             return result;
         }
+        let mut seen = std::collections::HashSet::with_capacity(64);
+        seen.insert(start_edge);
         result.push(start_edge);
         let first_he = self.edge_he[start_edge as usize];
         if first_he == NONE {
@@ -947,7 +949,7 @@ impl HalfEdgeMesh {
                     break;
                 }
                 let next_edge = self.he_edge[step as usize];
-                if next_edge == start_edge || next_edge == NONE || result.contains(&next_edge) {
+                if next_edge == start_edge || next_edge == NONE || !seen.insert(next_edge) {
                     break;
                 }
                 result.push(next_edge);
