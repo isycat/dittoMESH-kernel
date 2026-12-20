@@ -1360,8 +1360,11 @@ pub fn pick_vertex_ndc(
                     }
                 }
             }
+            if occluded {
+                continue;
+            }
             let ndc_dist = d2.sqrt();
-            let score = ndc_dist + p[2] * 0.005 + if occluded { 10.0 } else { 0.0 };
+            let score = ndc_dist + p[2] * 0.005;
             let better = match best {
                 None => true,
                 Some((_, bscore, _)) => score < bscore,
@@ -1374,7 +1377,7 @@ pub fn pick_vertex_ndc(
     best.map(|(v, _, dist)| (v, dist))
 }
 
-/// Picks the closest projected mesh edge to `(ndc_x, ndc_y)` within `max_ndc_dist`.
+/// Picks the closest visible (non-occluded) projected mesh edge to `(ndc_x, ndc_y)` within `max_ndc_dist`.
 /// Returns `(edge_index_or_overlay_idx, ndc_distance)`.
 pub fn pick_edge_ndc(
     mesh: &mut Mesh,
@@ -1387,16 +1390,20 @@ pub fn pick_edge_ndc(
         return None;
     }
     mesh.ensure_topology();
+    mesh.ensure_ray_bvh();
     let Some(hm) = mesh.topo.as_ref() else { return None; };
     let mvp = mul_mat4(view_proj, &mesh.transform);
+    let inv_mvp = invert_mat4(&mvp);
     let max_d2 = max_ndc_dist * max_ndc_dist;
     let mut best: Option<(u32, f32, f32)> = None;
     for e in hm.edge_alive.iter_ones() {
         let ei = e as usize;
         let v0 = hm.edge_v0[ei] as usize;
         let v1 = hm.edge_v1[ei] as usize;
-        let Some(a) = project_clip(&mvp, [mesh.geom.px[v0], mesh.geom.py[v0], mesh.geom.pz[v0]]) else { continue; };
-        let Some(b) = project_clip(&mvp, [mesh.geom.px[v1], mesh.geom.py[v1], mesh.geom.pz[v1]]) else { continue; };
+        let pa = [mesh.geom.px[v0], mesh.geom.py[v0], mesh.geom.pz[v0]];
+        let pb = [mesh.geom.px[v1], mesh.geom.py[v1], mesh.geom.pz[v1]];
+        let Some(a) = project_clip_w(&mvp, pa) else { continue; };
+        let Some(b) = project_clip_w(&mvp, pb) else { continue; };
         let abx = b[0] - a[0];
         let aby = b[1] - a[1];
         let ab2 = abx * abx + aby * aby;
@@ -1410,13 +1417,46 @@ pub fn pick_edge_ndc(
         let pz = a[2] + (b[2] - a[2]) * t;
         let d2 = (px - ndc_x) * (px - ndc_x) + (py - ndc_y) * (py - ndc_y);
         if d2 <= max_d2 {
-            let score = pz * 4.0 + d2.sqrt();
+            // Reject edges occluded behind front-facing geometry at the exact perspective-correct clicked point.
+            if let Some(ref inv) = inv_mvp {
+                if mesh.ray_bvh.is_valid() {
+                    let inv_wa = 1.0 / a[3];
+                    let inv_wb = 1.0 / b[3];
+                    let denom = (1.0 - t) * inv_wa + t * inv_wb;
+                    let t_3d = if denom > 1e-12 { ((t * inv_wb) / denom).clamp(0.0, 1.0) } else { t };
+                    let pos = [
+                        pa[0] + (pb[0] - pa[0]) * t_3d,
+                        pa[1] + (pb[1] - pa[1]) * t_3d,
+                        pa[2] + (pb[2] - pa[2]) * t_3d,
+                    ];
+                    let eye = project_point(inv, [px, py, -1.0]);
+                    let d = [pos[0] - eye[0], pos[1] - eye[1], pos[2] - eye[2]];
+                    let dist = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+                    let eps = (dist * 2e-3).max(1e-3);
+                    if dist > eps {
+                        let dir = [d[0] / dist, d[1] / dist, d[2] / dist];
+                        if let Some(hit) = mesh.ray_bvh.raycast(&mesh.geom, eye, dir, dist - eps) {
+                            let ti = hit.tri_index as usize;
+                            let h0 = mesh.geom.tri_indices[ti * 3] as usize;
+                            let h1 = mesh.geom.tri_indices[ti * 3 + 1] as usize;
+                            let h2 = mesh.geom.tri_indices[ti * 3 + 2] as usize;
+                            let has_v0 = h0 == v0 || h1 == v0 || h2 == v0;
+                            let has_v1 = h0 == v1 || h1 == v1 || h2 == v1;
+                            if !(has_v0 && has_v1) {
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+            let ndc_dist = d2.sqrt();
+            let score = ndc_dist + pz * 0.005;
             let better = match best {
                 None => true,
                 Some((_, bscore, _)) => score < bscore,
             };
             if better {
-                best = Some((e, score, d2.sqrt()));
+                best = Some((e, score, ndc_dist));
             }
         }
     }
@@ -1781,7 +1821,9 @@ fn select_screen_shape(
                             let h0 = geom.tri_indices[ti * 3] as usize;
                             let h1 = geom.tri_indices[ti * 3 + 1] as usize;
                             let h2 = geom.tri_indices[ti * 3 + 2] as usize;
-                            if h0 != a && h1 != a && h2 != a && h0 != b && h1 != b && h2 != b {
+                            let has_a = h0 == a || h1 == a || h2 == a;
+                            let has_b = h0 == b || h1 == b || h2 == b;
+                            if !(has_a && has_b) {
                                 continue;
                             }
                         }
@@ -1944,7 +1986,7 @@ fn mul_mat4_normal(inv_m: &[f32; 16], n: [f32; 3]) -> [f32; 3] {
 }
 
 #[inline]
-fn project_clip(mvp: &[f32; 16], p: [f32; 3]) -> Option<[f32; 3]> {
+fn project_clip_w(mvp: &[f32; 16], p: [f32; 3]) -> Option<[f32; 4]> {
     let x = mvp[0] * p[0] + mvp[4] * p[1] + mvp[8] * p[2] + mvp[12];
     let y = mvp[1] * p[0] + mvp[5] * p[1] + mvp[9] * p[2] + mvp[13];
     let z = mvp[2] * p[0] + mvp[6] * p[1] + mvp[10] * p[2] + mvp[14];
@@ -1957,7 +1999,13 @@ fn project_clip(mvp: &[f32; 16], p: [f32; 3]) -> Option<[f32; 3]> {
     if !(-1.0..=1.0).contains(&zn) {
         return None;
     }
-    Some([x * inv_w, y * inv_w, zn])
+    Some([x * inv_w, y * inv_w, zn, w])
+}
+
+#[inline]
+fn project_clip(mvp: &[f32; 16], p: [f32; 3]) -> Option<[f32; 3]> {
+    let q = project_clip_w(mvp, p)?;
+    Some([q[0], q[1], q[2]])
 }
 
 #[inline]
@@ -2088,5 +2136,88 @@ mod surface_cache_tests {
             assert_eq!(got.pz.to_bits(), want.pz.to_bits(), "pz mismatch at render vert {i}");
             assert_eq!(got.oct_normal, want.oct_normal, "oct_normal mismatch at render vert {i}");
         }
+    }
+
+    #[test]
+    fn pick_edge_and_vertex_ndc_reject_occluded_back_elements() {
+        let mut mesh = crate::primitives::make_cube(2.0);
+        mesh.ensure_topology();
+        mesh.ensure_ray_bvh();
+        // Perspective camera at (0.35, 0.25, 5.0) looking at (0, 0, 0) (OpenGL right-handed, NDC z in [-1, 1]).
+        // Slightly off-axis so back-side edges project directly behind the front face (+Z = +1)!
+        let eye = [0.35f32, 0.25, 5.0];
+        let f = [-eye[0], -eye[1], -eye[2]];
+        let fl = (f[0] * f[0] + f[1] * f[1] + f[2] * f[2]).sqrt();
+        let f = [f[0] / fl, f[1] / fl, f[2] / fl];
+        let up = [0.0f32, 1.0, 0.0];
+        let s = [f[1] * up[2] - f[2] * up[1], f[2] * up[0] - f[0] * up[2], f[0] * up[1] - f[1] * up[0]];
+        let sl = (s[0] * s[0] + s[1] * s[1] + s[2] * s[2]).sqrt();
+        let s = [s[0] / sl, s[1] / sl, s[2] / sl];
+        let u = [s[1] * f[2] - s[2] * f[1], s[2] * f[0] - s[0] * f[2], s[0] * f[1] - s[1] * f[0]];
+        let view: [f32; 16] = [
+            s[0], u[0], -f[0], 0.0,
+            s[1], u[1], -f[1], 0.0,
+            s[2], u[2], -f[2], 0.0,
+            -(s[0] * eye[0] + s[1] * eye[1] + s[2] * eye[2]),
+            -(u[0] * eye[0] + u[1] * eye[1] + u[2] * eye[2]),
+            f[0] * eye[0] + f[1] * eye[1] + f[2] * eye[2],
+            1.0,
+        ];
+        let fov = 45.0f32.to_radians();
+        let t = 1.0 / (fov * 0.5).tan();
+        let (n, far) = (0.1f32, 100.0f32);
+        let proj: [f32; 16] = [
+            t, 0.0, 0.0, 0.0,
+            0.0, t, 0.0, 0.0,
+            0.0, 0.0, (far + n) / (n - far), -1.0,
+            0.0, 0.0, (2.0 * far * n) / (n - far), 0.0,
+        ];
+        let vp = mul_mat4(&proj, &view);
+
+        // Find a completely obscured back-face edge (both endpoints z == -1.0, x == -1.0 or y == -1.0)
+        // whose midpoint projects strictly behind the front face (+Z = +1.0)!
+        let hm = mesh.topo.as_ref().unwrap();
+        let mut back_edge = None;
+        let mut front_edge = None;
+        for e in hm.edge_alive.iter_ones() {
+            let v0 = hm.edge_v0[e as usize] as usize;
+            let v1 = hm.edge_v1[e as usize] as usize;
+            let z0 = mesh.geom.pz[v0];
+            let z1 = mesh.geom.pz[v1];
+            let mid = [
+                0.5 * (mesh.geom.px[v0] + mesh.geom.px[v1]),
+                0.5 * (mesh.geom.py[v0] + mesh.geom.py[v1]),
+                0.5 * (z0 + z1),
+            ];
+            if z0 < -0.5 && z1 < -0.5 && (mid[0] < -0.5 || mid[1] < -0.5) {
+                back_edge = Some((e, mid));
+            }
+            if z0 > 0.5 && z1 > 0.5 && mid[0] > 0.5 {
+                front_edge = Some((e, mid));
+            }
+        }
+        let (_, back_mid) = back_edge.expect("back edge");
+        let (want_front, front_mid) = front_edge.expect("front edge");
+
+        // Clicking directly on the projected midpoint of the obscured back edge must NEVER select it!
+        let back_ndc = project_clip(&vp, back_mid).expect("back mid projects");
+        let picked_back = pick_edge_ndc(&mut mesh, &vp, back_ndc[0], back_ndc[1], 0.045);
+        assert!(
+            picked_back.is_none(),
+            "Obscured back edge must never be picked through the solid front face! got {picked_back:?}"
+        );
+
+        // Clicking on the projected midpoint of the visible front edge must pick that exact front edge!
+        let front_ndc = project_clip(&vp, front_mid).expect("front mid projects");
+        let picked_front = pick_edge_ndc(&mut mesh, &vp, front_ndc[0], front_ndc[1], 0.045);
+        assert_eq!(picked_front.map(|(e, _)| e), Some(want_front), "Visible front edge must be picked");
+
+        // Obscured back corner vertex (-1, -1, -1) must also be rejected!
+        let back_v_ndc = project_clip(&vp, [-1.0, -1.0, -1.0]).expect("back vert projects");
+        let picked_back_v = pick_vertex_ndc(&mesh, &vp, back_v_ndc[0], back_v_ndc[1], 0.045);
+        assert!(
+            picked_back_v.is_none(),
+            "Obscured back vertex must never be picked through the solid front face! got {picked_back_v:?}"
+        );
     }
 }

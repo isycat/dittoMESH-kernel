@@ -279,6 +279,7 @@ impl Mesh {
         match mode {
             MeshMode::Edit => {
                 self.ensure_topology();
+                self.ensure_ray_bvh();
             }
             MeshMode::Sculpt | MeshMode::Paint | MeshMode::WeightPaint => {
                 self.ensure_pbvh(true);
