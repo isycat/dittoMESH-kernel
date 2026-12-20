@@ -557,25 +557,25 @@ impl Pbvh {
                     let tl = ray_hits_aabb(origin, inv_dir, t_max, self.nodes[left as usize].aabb);
                     let tr = ray_hits_aabb(origin, inv_dir, t_max, self.nodes[right as usize].aabb);
                     match (tl, tr) {
-                        (Some(a), Some(b)) if a < b => {
+                        (Some(a), Some(b)) if a < b && sp + 2 <= stack.len() => {
                             stack[sp] = right;
                             stack[sp + 1] = left;
                             sp += 2;
                         }
-                        (Some(_), Some(_)) => {
+                        (Some(_), Some(_)) if sp + 2 <= stack.len() => {
                             stack[sp] = left;
                             stack[sp + 1] = right;
                             sp += 2;
                         }
-                        (Some(_), None) => {
+                        (Some(_), _) if sp < stack.len() => {
                             stack[sp] = left;
                             sp += 1;
                         }
-                        (None, Some(_)) => {
+                        (_, Some(_)) if sp < stack.len() => {
                             stack[sp] = right;
                             sp += 1;
                         }
-                        (None, None) => {}
+                        _ => {}
                     }
                 }
             }

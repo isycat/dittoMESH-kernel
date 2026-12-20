@@ -987,6 +987,13 @@ fn dispatch_leaves_parallel(
 
     // Smooth & SlideRelax read immutable full positions + vert_tris CSR -> 100% deterministic and lock-free!
     if matches!(params.kind, BrushKind::Smooth | BrushKind::SlideRelax) {
+        let vc = geom.vertex_count();
+        if geom.adjacency.vert_tri_offsets.len() != vc + 1 {
+            geom.ensure_vert_tris();
+        }
+        if geom.adjacency.vert_tri_offsets.len() != vc + 1 {
+            return vec![ZigAabbResult::default(); hit_leaves.len()];
+        }
         let src_px = geom.px.as_ptr() as usize;
         let src_py = geom.py.as_ptr() as usize;
         let src_pz = geom.pz.as_ptr() as usize;
@@ -1066,14 +1073,15 @@ fn dispatch_leaves_parallel(
         });
 
         let mut results = Vec::with_capacity(hit_leaves.len());
+        let vc = geom.vertex_count();
         for (idx, &li) in hit_leaves.iter().enumerate() {
             let leaf = pbvh.leaves[li as usize];
             let s = leaf.vert_start as usize;
             let cnt = leaf.vert_count as usize;
             let (dx, dy, dz, res) = &slabs[idx];
             let mut out_res = *res;
-            if res.modified_count > 0 {
-                if let Some(lmasks) = override_leaf_masks {
+            if res.modified_count > 0 && s + cnt <= vc {
+                if let Some(lmasks) = override_leaf_masks.filter(|m| idx < m.len() && m[idx].len() == cnt) {
                     let lm = &lmasks[idx];
                     let mut aabb = Aabb::EMPTY;
                     let mut mod_cnt = 0u32;

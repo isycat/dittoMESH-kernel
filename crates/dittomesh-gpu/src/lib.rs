@@ -319,6 +319,30 @@ impl GpuViewport {
             None,
         ))
         .map_err(|e| format!("Failed to create wgpu device on {backend_name}: {e}"))?;
+        device.on_uncaptured_error(Box::new(|err| {
+            let report = format!("=== dittoMESH wgpu uncaptured error ===\n{err}\n\n");
+            eprintln!("{report}");
+            if let Some(home) = std::env::var_os("USERPROFILE")
+                .filter(|v| !v.is_empty())
+                .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()))
+            {
+                let base = std::path::PathBuf::from(home).join(".ditto3d");
+                let crash_dir = base.join("crashes").join("ditto3d");
+                let _ = std::fs::create_dir_all(&crash_dir);
+                let _ = std::fs::write(crash_dir.join("last-rust-panic.txt"), &report);
+                let log_dir = base.join("ditto3d").join("logs");
+                let _ = std::fs::create_dir_all(&log_dir);
+                if let Ok(mut f) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(log_dir.join("crash.log"))
+                {
+                    use std::io::Write;
+                    let _ = f.write_all(report.as_bytes());
+                    let _ = f.flush();
+                }
+            }
+        }));
 
         let sample_count = if info.device_type == wgpu::DeviceType::Cpu { 1 } else { 4 };
         let pipelines = GpuPipelines::new(&device, sample_count);
@@ -489,6 +513,7 @@ impl GpuViewport {
                     height,
                     revision,
                     alloc_gen,
+                    mip_levels_cpu: Vec::new(),
                 },
             );
         }
@@ -510,11 +535,17 @@ impl GpuViewport {
                 },
                 extent,
             );
-            let mut prev: Vec<u32> = pixels_argb[..(width as usize) * (height as usize)].to_vec();
+            entry.mip_levels_cpu.clear();
+            entry.mip_levels_cpu.reserve((mip_levels as usize).saturating_sub(1));
             let (mut pw, mut ph) = (width, height);
             for level in 1..mip_levels {
                 let (nw, nh) = ((pw / 2).max(1), (ph / 2).max(1));
-                let next = downsample_box_argb(&prev, pw, ph, nw, nh);
+                let src: &[u32] = if level == 1 {
+                    &pixels_argb[..(width as usize) * (height as usize)]
+                } else {
+                    &entry.mip_levels_cpu[(level - 2) as usize]
+                };
+                let next = downsample_box_argb(src, pw, ph, nw, nh);
                 self.queue.write_texture(
                     wgpu::TexelCopyTextureInfo {
                         texture: &entry.texture,
@@ -530,7 +561,7 @@ impl GpuViewport {
                     },
                     wgpu::Extent3d { width: nw, height: nh, depth_or_array_layers: 1 },
                 );
-                prev = next;
+                entry.mip_levels_cpu.push(next);
                 pw = nw;
                 ph = nh;
             }
@@ -589,14 +620,37 @@ impl GpuViewport {
             },
         );
         let mip_levels = entry.texture.mip_level_count();
+        let expected_cpu_mips = (mip_levels as usize).saturating_sub(1);
+        if entry.mip_levels_cpu.len() != expected_cpu_mips {
+            return self.upload_texture_bgra(tex_key, full_width, full_height, full_pixels_argb, revision);
+        }
+        let (mut pw, mut ph) = (full_width, full_height);
+        let (mut rx0, mut ry0, mut rx1, mut ry1) = (x, y, x + rw, y + rh);
+        let mut upload_scratch: Vec<u32> = Vec::new();
         for level in 1..mip_levels {
-            let lw = (full_width >> level).max(1);
-            let lh = (full_height >> level).max(1);
-            let lx0 = (x >> level).min(lw - 1);
-            let ly0 = (y >> level).min(lh - 1);
-            let lx1 = ((x + rw - 1) >> level).min(lw - 1) + 1;
-            let ly1 = ((y + rh - 1) >> level).min(lh - 1) + 1;
-            let region = block_average_region_argb(full_pixels_argb, full_width, full_height, level, [lx0, ly0, lx1, ly1], lw, lh);
+            let lw = (pw / 2).max(1);
+            let lh = (ph / 2).max(1);
+            let lx0 = (rx0 / 2).min(lw - 1);
+            let ly0 = (ry0 / 2).min(lh - 1);
+            let lx1 = ((rx1.saturating_sub(1)) / 2).min(lw - 1) + 1;
+            let ly1 = ((ry1.saturating_sub(1)) / 2).min(lh - 1) + 1;
+            let dst_idx = (level - 1) as usize;
+            let (src_slice, dst_slice): (&[u32], &mut [u32]) = if level == 1 {
+                (full_pixels_argb, entry.mip_levels_cpu[0].as_mut_slice())
+            } else {
+                let (head, tail) = entry.mip_levels_cpu.split_at_mut(dst_idx);
+                (head[dst_idx - 1].as_slice(), tail[0].as_mut_slice())
+            };
+            downsample_box_region_argb(
+                src_slice,
+                pw,
+                ph,
+                dst_slice,
+                lw,
+                lh,
+                [lx0, ly0, lx1, ly1],
+                &mut upload_scratch,
+            );
             self.queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
                     texture: &entry.texture,
@@ -604,7 +658,7 @@ impl GpuViewport {
                     origin: wgpu::Origin3d { x: lx0, y: ly0, z: 0 },
                     aspect: wgpu::TextureAspect::All,
                 },
-                bytemuck::cast_slice::<u32, u8>(&region),
+                bytemuck::cast_slice::<u32, u8>(&upload_scratch),
                 wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some((lx1 - lx0) * 4),
@@ -612,6 +666,12 @@ impl GpuViewport {
                 },
                 wgpu::Extent3d { width: lx1 - lx0, height: ly1 - ly0, depth_or_array_layers: 1 },
             );
+            pw = lw;
+            ph = lh;
+            rx0 = lx0;
+            ry0 = ly0;
+            rx1 = lx1;
+            ry1 = ly1;
         }
         entry.revision = revision;
         true
@@ -838,11 +898,18 @@ impl GpuViewport {
                 self.device.poll(wgpu::Maintain::Wait);
                 if let Some(targets) = self.targets.as_mut() {
                     for slot in &mut targets.readback_slots {
-                        if let ReadbackState::Pending(rx) = std::mem::replace(&mut slot.state, ReadbackState::Idle) {
-                            if matches!(rx.recv(), Ok(Ok(()))) {
-                                slot.buf.unmap();
+                        match std::mem::replace(&mut slot.state, ReadbackState::Idle) {
+                            ReadbackState::Pending(rx) => {
+                                if matches!(rx.recv(), Ok(Ok(()))) {
+                                    slot.buf.unmap();
+                                }
+                                slot.frame_seq = 0;
                             }
-                            slot.frame_seq = 0;
+                            ReadbackState::Ready => {
+                                slot.buf.unmap();
+                                slot.frame_seq = 0;
+                            }
+                            ReadbackState::Idle => {}
                         }
                     }
                 }
@@ -1650,31 +1717,45 @@ fn downsample_box_argb(src: &[u32], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u
     out
 }
 
-/// Recomputes `rect` of mip `level` from level 0 by averaging each texel's `2^level` footprint, so partial
-/// uploads refresh every level without a CPU copy of the chain. Work grows with the dirty area times the level count.
-fn block_average_region_argb(base: &[u32], bw: u32, bh: u32, level: u32, rect: [u32; 4], lw: u32, lh: u32) -> Vec<u32> {
+/// Incrementally updates `rect` of mip `(dw, dh)` from the previous mip `(sw, sh)` using a 2x2 box filter
+/// (strictly 4 source texel reads per dirty output texel — O(dirty_rect) across the entire mip chain, zero u32 overflow).
+#[allow(clippy::too_many_arguments)]
+fn downsample_box_region_argb(
+    src: &[u32],
+    sw: u32,
+    sh: u32,
+    dst: &mut [u32],
+    dw: u32,
+    _dh: u32,
+    rect: [u32; 4],
+    packed_out: &mut Vec<u32>,
+) -> usize {
     let [x0, y0, x1, y1] = rect;
-    let mut out = Vec::with_capacity(((x1 - x0) * (y1 - y0)) as usize);
-    for ly in y0..y1 {
-        let sy0 = (ly << level).min(bh - 1);
-        let sy1 = if ly + 1 == lh { bh } else { ((ly + 1) << level).min(bh) }.max(sy0 + 1);
-        for lx in x0..x1 {
-            let sx0 = (lx << level).min(bw - 1);
-            let sx1 = if lx + 1 == lw { bw } else { ((lx + 1) << level).min(bw) }.max(sx0 + 1);
+    let out_len = ((x1 - x0) * (y1 - y0)) as usize;
+    packed_out.clear();
+    packed_out.reserve(out_len);
+    let mut reads = 0usize;
+    for y in y0..y1 {
+        let sy0 = (y * 2).min(sh - 1);
+        let sy1 = (y * 2 + 1).min(sh - 1);
+        let dst_row = (y * dw) as usize;
+        for x in x0..x1 {
+            let sx0 = (x * 2).min(sw - 1);
+            let sx1 = (x * 2 + 1).min(sw - 1);
             let mut sum = [0u32; 4];
-            for sy in sy0..sy1 {
-                let row = (sy * bw) as usize;
-                for sx in sx0..sx1 {
-                    let c = unpack_argb(base[row + sx as usize]);
-                    for k in 0..4 {
-                        sum[k] += c[k];
-                    }
+            for (sx, sy) in [(sx0, sy0), (sx1, sy0), (sx0, sy1), (sx1, sy1)] {
+                let c = unpack_argb(src[(sy * sw + sx) as usize]);
+                for k in 0..4 {
+                    sum[k] += c[k];
                 }
+                reads += 1;
             }
-            out.push(pack_avg_argb(sum, (sy1 - sy0) * (sx1 - sx0)));
+            let px = pack_avg_argb(sum, 4);
+            dst[dst_row + x as usize] = px;
+            packed_out.push(px);
         }
     }
-    out
+    reads
 }
 
 #[cfg(test)]
@@ -1688,14 +1769,130 @@ mod tests {
         assert_eq!(mip_level_count_for(2048, 2048), 12);
         assert_eq!(mip_level_count_for(1024, 256), 11);
         let (w, h) = (16u32, 16u32);
-        let px: Vec<u32> = (0..w * h).map(|i| if (i % w) < w / 2 { 0xFF00_0000 } else { 0xFFFF_FFFF }).collect();
-        let l1 = downsample_box_argb(&px, w, h, 8, 8);
+        let mut px: Vec<u32> = (0..w * h).map(|i| if (i % w) < w / 2 { 0xFF00_0000 } else { 0xFFFF_FFFF }).collect();
+        let mut l1 = downsample_box_argb(&px, w, h, 8, 8);
         assert_eq!(l1[3] & 0xFF, 0x00);
         assert_eq!(l1[4] & 0xFF, 0xFF);
-        let l2 = downsample_box_argb(&l1, 8, 8, 4, 4);
-        let l3 = downsample_box_argb(&l2, 4, 4, 2, 2);
-        let region = block_average_region_argb(&px, w, h, 3, [0, 0, 2, 2], 2, 2);
-        assert_eq!(region, l3, "block-average region must equal successive box filtering for power-of-two sizes");
+        let mut l2 = downsample_box_argb(&l1, 8, 8, 4, 4);
+        let mut l3 = downsample_box_argb(&l2, 4, 4, 2, 2);
+        let mut l4 = downsample_box_argb(&l3, 2, 2, 1, 1);
+
+        // Mutate a 4x4 sub-rect and verify incremental cascading matches a fresh full-chain downsample bit-for-bit.
+        for y in 4..8 {
+            for x in 4..8 {
+                px[(y * w + x) as usize] = 0xFF40_80C0;
+            }
+        }
+        let mut scratch = Vec::new();
+        downsample_box_region_argb(&px, w, h, &mut l1, 8, 8, [2, 2, 4, 4], &mut scratch);
+        downsample_box_region_argb(&l1, 8, 8, &mut l2, 4, 4, [1, 1, 2, 2], &mut scratch);
+        downsample_box_region_argb(&l2, 4, 4, &mut l3, 2, 2, [0, 0, 1, 1], &mut scratch);
+        downsample_box_region_argb(&l3, 2, 2, &mut l4, 1, 1, [0, 0, 1, 1], &mut scratch);
+
+        let f1 = downsample_box_argb(&px, w, h, 8, 8);
+        let f2 = downsample_box_argb(&f1, 8, 8, 4, 4);
+        let f3 = downsample_box_argb(&f2, 4, 4, 2, 2);
+        let f4 = downsample_box_argb(&f3, 2, 2, 1, 1);
+        assert_eq!(l1, f1);
+        assert_eq!(l2, f2);
+        assert_eq!(l3, f3);
+        assert_eq!(l4, f4);
+
+        // Verify O(dirty_rect) work bound on 2048x2048 for a 32x32 brush dab across all 11 mip levels:
+        // total texel reads must stay under 2,000 (instead of ~6,000,000 from full-base block averaging).
+        let (bw, bh) = (2048u32, 2048u32);
+        let base = vec![0xFF80_8080u32; (bw * bh) as usize];
+        let mut mips: Vec<Vec<u32>> = Vec::new();
+        let (mut pw, mut ph) = (bw, bh);
+        for _ in 1..mip_level_count_for(bw, bh) {
+            pw = (pw / 2).max(1);
+            ph = (ph / 2).max(1);
+            mips.push(vec![0xFF80_8080u32; (pw * ph) as usize]);
+        }
+        let mut total_reads = 0usize;
+        let (mut cw, mut ch) = (bw, bh);
+        let (mut rx0, mut ry0, mut rx1, mut ry1) = (512u32, 512u32, 544u32, 544u32);
+        for level in 1..mip_level_count_for(bw, bh) {
+            let lw = (cw / 2).max(1);
+            let lh = (ch / 2).max(1);
+            let lx0 = (rx0 / 2).min(lw - 1);
+            let ly0 = (ry0 / 2).min(lh - 1);
+            let lx1 = ((rx1 - 1) / 2).min(lw - 1) + 1;
+            let ly1 = ((ry1 - 1) / 2).min(lh - 1) + 1;
+            let dst_idx = (level - 1) as usize;
+            let (s, d): (&[u32], &mut [u32]) = if level == 1 {
+                (&base, &mut mips[0])
+            } else {
+                let (h_part, t_part) = mips.split_at_mut(dst_idx);
+                (&h_part[dst_idx - 1], &mut t_part[0])
+            };
+            total_reads += downsample_box_region_argb(s, cw, ch, d, lw, lh, [lx0, ly0, lx1, ly1], &mut scratch);
+            cw = lw;
+            ch = lh;
+            rx0 = lx0;
+            ry0 = ly0;
+            rx1 = lx1;
+            ry1 = ly1;
+        }
+        assert!(
+            total_reads < 2_000,
+            "32x32 dirty rect mip cascade on 2048x2048 must stay O(dirty_rect) (<2000 reads), got {total_reads}"
+        );
+    }
+
+    #[test]
+    fn upload_texture_rect_edge_cases_1px_rows_and_corners_never_panic() {
+        let Ok(mut gpu) = GpuViewport::new() else {
+            return;
+        };
+        let (w, h) = (512u32, 512u32);
+        let px = vec![0xFF80_8080u32; (w * h) as usize];
+        assert!(gpu.upload_texture_bgra(9001, w, h, &px, 1));
+        assert!(gpu.upload_texture_rect_bgra(9001, w, h, 0, 0, 1, 1, &px, 2));
+        assert!(gpu.upload_texture_rect_bgra(9001, w, h, 10, 20, 64, 1, &px, 3));
+        assert!(gpu.upload_texture_rect_bgra(9001, w, h, w - 1, h - 1, 1, 1, &px, 4));
+        assert!(gpu.upload_texture_rect_bgra(9001, w, h, 0, h - 1, w, 1, &px, 5));
+        assert!(gpu.upload_texture_rect_bgra(9001, w, h, w - 1, 0, 1, h, &px, 6));
+    }
+
+    #[test]
+    fn sync_render_frame_after_mixed_ready_and_pending_pipelined_slots_unmaps_both_cleanly() {
+        let Ok(mut gpu) = GpuViewport::new() else {
+            return;
+        };
+        let mut scene = Scene::new();
+        let mesh_id = scene.add_mesh(dittomesh_core::primitives::make_uv_sphere(1.0, 24, 16));
+        let (w, h) = (160u32, 120u32);
+        let desc = test_frame_desc(w, h, [0.0, 0.0, 3.0]);
+        let draws = [GpuMeshDraw {
+            mesh_id,
+            selected: 1,
+            opacity: 1.0,
+            slots_ptr: std::ptr::null(),
+            slot_count: 0,
+            _pad: 0,
+        }];
+        let ov = GpuOverlayDesc::default();
+        let mut out = vec![0u8; (w * h * 4) as usize];
+
+        // Put slot 0 into Ready (mapped) while slot 1 is still Pending (not yet polled), then call
+        // synchronous render_frame() which triggers drain_and_discard_pending_slots().
+        gpu.defer_async_poll_for_test = true;
+        let w0 = gpu.render_frame_pipelined(&mut scene, &desc, &draws, &ov, &mut out).unwrap();
+        assert_eq!(w0, 0);
+        // Complete slot 0 on the GPU so slot 0 advances to Ready while slot 1 is newly submitted Pending.
+        gpu.device.poll(wgpu::Maintain::Wait);
+        gpu.advance_pending_slots().unwrap();
+        assert!(gpu.targets.as_ref().unwrap().readback_slots[0].is_ready());
+        // Submit into slot 1 without polling so slot 0 stays Ready and slot 1 is Pending.
+        gpu.encode_and_submit_to_slot(&mut scene, &desc, &draws, &ov, 1).unwrap();
+        assert!(gpu.targets.as_ref().unwrap().readback_slots[0].is_ready());
+        assert!(gpu.targets.as_ref().unwrap().readback_slots[1].is_pending());
+
+        // Must unmap BOTH slot 0 (Ready) and slot 1 (Pending) without hitting "Buffer is already mapped".
+        gpu.defer_async_poll_for_test = false;
+        let synced = gpu.render_frame(&mut scene, &desc, &draws, &ov, &mut out).unwrap();
+        assert_eq!(synced, (w * h * 4) as usize);
     }
 
     #[test]

@@ -286,6 +286,8 @@ pub struct GpuTextureEntry {
     pub height: u32,
     pub revision: u64,
     pub alloc_gen: u64,
+    /// Cached CPU mip pyramid for levels `1..mip_levels` so partial dirty-rect uploads cascade `level - 1 -> level` in O(dirty_rect).
+    pub mip_levels_cpu: Vec<Vec<u32>>,
 }
 
 pub struct DefaultTextures {
@@ -366,6 +368,7 @@ fn create_1x1_bgra(device: &wgpu::Device, queue: &wgpu::Queue, label: &str, bgra
         height: 1,
         revision: 0,
         alloc_gen: 0,
+        mip_levels_cpu: Vec::new(),
     }
 }
 

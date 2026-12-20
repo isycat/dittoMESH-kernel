@@ -766,7 +766,10 @@ fn cut_closed_genus0_shell(data: &MeshSeamData, ct: &ChartTopo, is_seam: &mut [b
     }
 
     // Pick seed vertex on the back/underside (-Z / -Y) with preference for concave/creased vertices.
-    let mut best_seed = *adj.keys().next().unwrap();
+    let Some(&first_seed) = adj.keys().next() else {
+        return false;
+    };
+    let mut best_seed = first_seed;
     let mut best_score = f32::INFINITY;
     for &v in adj.keys() {
         let mut avg_cost = 0.0f32;
@@ -856,7 +859,10 @@ fn cut_closed_high_genus_ew(data: &MeshSeamData, ct: &ChartTopo, is_seam: &mut [
     }
 
     // Root `r` on the most concave / hidden vertex (e.g. inner equator at -Z on a torus).
-    let mut root = *adj.keys().next().unwrap();
+    let Some(&first_root) = adj.keys().next() else {
+        return false;
+    };
+    let mut root = first_root;
     let mut best_root_score = f32::INFINITY;
     for &v in adj.keys() {
         if let Some(nbs) = adj.get(&v) {

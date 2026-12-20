@@ -37,6 +37,41 @@ fn clear_last_error() {
     LAST_ERROR.with(|e| e.borrow_mut().clear());
 }
 
+pub(crate) fn catch_ffi_panic<T>(label: &str, fallback: T, f: impl FnOnce() -> T) -> T {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(v) => v,
+        Err(payload) => {
+            let msg = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("unexpected kernel panic");
+            set_last_error(format!("{label}: kernel panic: {msg}"));
+            fallback
+        }
+    }
+}
+
+#[cfg(test)]
+mod panic_guard_tests {
+    use super::*;
+
+    #[test]
+    fn catch_ffi_panic_captures_message_in_last_error_without_aborting() {
+        clear_last_error();
+        let res = catch_ffi_panic("test_op", -1, || -> i32 {
+            panic!("synthetic panic for ffi guard");
+        });
+        assert_eq!(res, -1);
+        let len = dm_last_error_len();
+        assert!(len > 0);
+        let mut buf = vec![0u8; len as usize + 1];
+        let copied = unsafe { dm_last_error_copy(buf.as_mut_ptr(), buf.len() as u32) };
+        let msg = std::str::from_utf8(&buf[..copied as usize]).unwrap();
+        assert!(msg.contains("test_op: kernel panic: synthetic panic for ffi guard"), "got: {msg}");
+    }
+}
+
 unsafe fn copy_utf8_to_c(src: &str, out: *mut u8, cap: u32) -> u32 {
     let bytes = src.as_bytes();
     if out.is_null() || cap == 0 {
@@ -210,8 +245,61 @@ fn mode_from_u32(v: u32) -> MeshMode {
     }
 }
 
+fn install_rust_panic_hook() {
+    static HOOK_ONCE: std::sync::Once = std::sync::Once::new();
+    HOOK_ONCE.call_once(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let msg = info
+                .payload()
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| info.payload().downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("<non-string panic payload>");
+            let loc = info
+                .location()
+                .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+                .unwrap_or_else(|| "<unknown location>".to_string());
+            let thread_name = std::thread::current()
+                .name()
+                .unwrap_or("unnamed")
+                .to_string();
+            let epoch = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let bt = std::backtrace::Backtrace::force_capture();
+            let report = format!(
+                "=== dittoMESH Rust panic (epoch={epoch}, thread={thread_name}) ===\nlocation: {loc}\nmessage: {msg}\nbacktrace:\n{bt}\n\n"
+            );
+            eprintln!("{report}");
+            if let Some(home) = std::env::var_os("USERPROFILE")
+                .filter(|v| !v.is_empty())
+                .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()))
+            {
+                let base = std::path::PathBuf::from(home).join(".ditto3d");
+                let crash_dir = base.join("crashes").join("ditto3d");
+                let _ = std::fs::create_dir_all(&crash_dir);
+                let _ = std::fs::write(crash_dir.join("last-rust-panic.txt"), &report);
+                let log_dir = base.join("ditto3d").join("logs");
+                let _ = std::fs::create_dir_all(&log_dir);
+                if let Ok(mut f) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(log_dir.join("crash.log"))
+                {
+                    use std::io::Write;
+                    let _ = f.write_all(report.as_bytes());
+                    let _ = f.flush();
+                }
+            }
+            prev(info);
+        }));
+    });
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn dm_abi_version() -> u32 {
+    install_rust_panic_hook();
     DM_ABI_VERSION
 }
 
@@ -222,6 +310,7 @@ pub extern "C" fn dm_zig_version() -> u32 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn dm_scene_create() -> *mut DmScene {
+    install_rust_panic_hook();
     Box::into_raw(Box::new(DmScene { inner: Scene::new() }))
 }
 
@@ -638,13 +727,15 @@ pub unsafe extern "C" fn dm_sculpt_dab(
     if scene.is_null() || params.is_null() {
         return DabResult::default();
     }
-    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else {
-        return DabResult::default();
-    };
-    let mut p = BrushParams::from(unsafe { *params });
-    let (lp, ln, lr) = world_to_local_sculpt(mesh, [cx, cy, cz], [nx, ny, nz], p.radius);
-    p.radius = lr;
-    mesh.sculpt_dab(lp, ln, p)
+    catch_ffi_panic("dm_sculpt_dab", DabResult::default(), || {
+        let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else {
+            return DabResult::default();
+        };
+        let mut p = BrushParams::from(unsafe { *params });
+        let (lp, ln, lr) = world_to_local_sculpt(mesh, [cx, cy, cz], [nx, ny, nz], p.radius);
+        p.radius = lr;
+        mesh.sculpt_dab(lp, ln, p)
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -663,13 +754,15 @@ pub unsafe extern "C" fn dm_sculpt_stroke_to(
     if scene.is_null() || params.is_null() {
         return DabResult::default();
     }
-    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else {
-        return DabResult::default();
-    };
-    let mut p = BrushParams::from(unsafe { *params });
-    let (lp, ln, lr) = world_to_local_sculpt(mesh, [tx, ty, tz], [nx, ny, nz], p.radius);
-    p.radius = lr;
-    mesh.sculpt_stroke_to(lp, ln, p, spacing_ratio)
+    catch_ffi_panic("dm_sculpt_stroke_to", DabResult::default(), || {
+        let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else {
+            return DabResult::default();
+        };
+        let mut p = BrushParams::from(unsafe { *params });
+        let (lp, ln, lr) = world_to_local_sculpt(mesh, [tx, ty, tz], [nx, ny, nz], p.radius);
+        p.radius = lr;
+        mesh.sculpt_stroke_to(lp, ln, p, spacing_ratio)
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -677,11 +770,13 @@ pub unsafe extern "C" fn dm_sculpt_end_stroke(scene: *mut DmScene, mesh_id: u64)
     if scene.is_null() {
         return 0;
     }
-    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else {
-        return 0;
-    };
-    mesh.end_sculpt_stroke();
-    1
+    catch_ffi_panic("dm_sculpt_end_stroke", 0, || {
+        let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else {
+            return 0;
+        };
+        mesh.end_sculpt_stroke();
+        1
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -907,8 +1002,10 @@ pub unsafe extern "C" fn dm_mesh_voxel_remesh(
     smooth_iterations: u32,
 ) -> EditResult {
     if scene.is_null() { return EditResult::default(); }
-    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return EditResult::default(); };
-    mesh.voxel_remesh(voxel_size, smooth_iterations)
+    catch_ffi_panic("dm_mesh_voxel_remesh", EditResult::default(), || {
+        let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return EditResult::default(); };
+        mesh.voxel_remesh(voxel_size, smooth_iterations)
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -922,10 +1019,12 @@ pub unsafe extern "C" fn dm_mesh_dyntopo_refine(
     detail_size: f32,
 ) -> u32 {
     if scene.is_null() { return 0; }
-    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
-    let (lp, _, lr) = world_to_local_sculpt(mesh, [cx, cy, cz], [0.0, 1.0, 0.0], radius);
-    let scale_ratio = if radius > 1e-8 { lr / radius } else { 1.0 };
-    mesh.dyntopo_refine_in_sphere(lp, lr, detail_size * scale_ratio)
+    catch_ffi_panic("dm_mesh_dyntopo_refine", 0, || {
+        let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+        let (lp, _, lr) = world_to_local_sculpt(mesh, [cx, cy, cz], [0.0, 1.0, 0.0], radius);
+        let scale_ratio = if radius > 1e-8 { lr / radius } else { 1.0 };
+        mesh.dyntopo_refine_in_sphere(lp, lr, detail_size * scale_ratio)
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -936,8 +1035,10 @@ pub unsafe extern "C" fn dm_mesh_decimate_qem(
     preserve_boundaries: u32,
 ) -> EditResult {
     if scene.is_null() { return EditResult::default(); }
-    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return EditResult::default(); };
-    mesh.decimate_qem(target_ratio, preserve_boundaries != 0)
+    catch_ffi_panic("dm_mesh_decimate_qem", EditResult::default(), || {
+        let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return EditResult::default(); };
+        mesh.decimate_qem(target_ratio, preserve_boundaries != 0)
+    })
 }
 
 #[unsafe(no_mangle)]

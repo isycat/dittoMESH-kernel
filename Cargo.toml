@@ -19,7 +19,7 @@ repository = "https://github.com/isycat/dittoMESH-kernel"
 opt-level = 3
 lto = "thin"
 codegen-units = 1
-panic = "abort"
+panic = "unwind"
 
 [profile.bench]
 opt-level = 3

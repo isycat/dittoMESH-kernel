@@ -6,7 +6,7 @@ use dittomesh_gpu::{
     GpuFrameDesc, GpuMeshDraw, GpuOverlayDesc, GpuOverlayGenerations, GpuViewport, GpuViewportStats,
 };
 
-use crate::{DmScene, clear_last_error, copy_utf8_to_c, set_last_error};
+use crate::{DmScene, catch_ffi_panic, clear_last_error, copy_utf8_to_c, set_last_error};
 
 pub struct DmGpuContext {
     inner: GpuViewport,
@@ -15,13 +15,13 @@ pub struct DmGpuContext {
 #[unsafe(no_mangle)]
 pub extern "C" fn dm_gpu_create() -> *mut DmGpuContext {
     clear_last_error();
-    match GpuViewport::new() {
+    catch_ffi_panic("dm_gpu_create", std::ptr::null_mut(), || match GpuViewport::new() {
         Ok(inner) => Box::into_raw(Box::new(DmGpuContext { inner })),
         Err(err) => {
             set_last_error(err);
             std::ptr::null_mut()
         }
-    }
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -45,7 +45,9 @@ pub unsafe extern "C" fn dm_gpu_sync_mesh(gpu: *mut DmGpuContext, scene: *mut Dm
     if gpu.is_null() || scene.is_null() {
         return 0;
     }
-    let ok = unsafe { (*gpu).inner.sync_mesh(&mut (*scene).inner, mesh_id) };
+    let ok = catch_ffi_panic("dm_gpu_sync_mesh", false, || unsafe {
+        (*gpu).inner.sync_mesh(&mut (*scene).inner, mesh_id)
+    });
     i32::from(ok)
 }
 
@@ -70,7 +72,9 @@ pub unsafe extern "C" fn dm_gpu_upload_texture_bgra(
     }
     let count = (width as usize).saturating_mul(height as usize);
     let pixels = unsafe { slice::from_raw_parts(pixels_argb, count) };
-    i32::from(unsafe { (*gpu).inner.upload_texture_bgra(tex_key, width, height, pixels, revision) })
+    i32::from(catch_ffi_panic("dm_gpu_upload_texture_bgra", false, || unsafe {
+        (*gpu).inner.upload_texture_bgra(tex_key, width, height, pixels, revision)
+    }))
 }
 
 #[unsafe(no_mangle)]
@@ -91,11 +95,11 @@ pub unsafe extern "C" fn dm_gpu_upload_texture_rect_bgra(
     }
     let count = (full_width as usize).saturating_mul(full_height as usize);
     let pixels = unsafe { slice::from_raw_parts(full_pixels_argb, count) };
-    i32::from(unsafe {
+    i32::from(catch_ffi_panic("dm_gpu_upload_texture_rect_bgra", false, || unsafe {
         (*gpu)
             .inner
             .upload_texture_rect_bgra(tex_key, full_width, full_height, x, y, rw, rh, pixels, revision)
-    })
+    }))
 }
 
 #[unsafe(no_mangle)]
@@ -134,13 +138,15 @@ pub unsafe extern "C" fn dm_gpu_render_frame(
         unsafe { &*overlays }
     };
     let out_buf = unsafe { slice::from_raw_parts_mut(out_bgra, out_cap as usize) };
-    match unsafe { (*gpu).inner.render_frame(&mut (*scene).inner, desc, draws, ov, out_buf) } {
-        Ok(written) => written as i32,
-        Err(err) => {
-            set_last_error(err);
-            -1
+    catch_ffi_panic("dm_gpu_render_frame", -1, || {
+        match unsafe { (*gpu).inner.render_frame(&mut (*scene).inner, desc, draws, ov, out_buf) } {
+            Ok(written) => written as i32,
+            Err(err) => {
+                set_last_error(err);
+                -1
+            }
         }
-    }
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -183,13 +189,15 @@ pub unsafe extern "C" fn dm_gpu_render_frame_pipelined(
         unsafe { &*overlays }
     };
     let out_buf = unsafe { slice::from_raw_parts_mut(out_bgra, out_cap as usize) };
-    match unsafe { (*gpu).inner.render_frame_pipelined(&mut (*scene).inner, desc, draws, ov, out_buf) } {
-        Ok(written) => written as i32,
-        Err(err) => {
-            set_last_error(err);
-            -1
+    catch_ffi_panic("dm_gpu_render_frame_pipelined", -1, || {
+        match unsafe { (*gpu).inner.render_frame_pipelined(&mut (*scene).inner, desc, draws, ov, out_buf) } {
+            Ok(written) => written as i32,
+            Err(err) => {
+                set_last_error(err);
+                -1
+            }
         }
-    }
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -204,13 +212,15 @@ pub unsafe extern "C" fn dm_gpu_flush_readback(
         return -1;
     }
     let out_buf = unsafe { slice::from_raw_parts_mut(out_bgra, out_cap as usize) };
-    match unsafe { (*gpu).inner.flush_readback(out_buf) } {
-        Ok(written) => written as i32,
-        Err(err) => {
-            set_last_error(err);
-            -1
+    catch_ffi_panic("dm_gpu_flush_readback", -1, || {
+        match unsafe { (*gpu).inner.flush_readback(out_buf) } {
+            Ok(written) => written as i32,
+            Err(err) => {
+                set_last_error(err);
+                -1
+            }
         }
-    }
+    })
 }
 
 #[unsafe(no_mangle)]

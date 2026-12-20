@@ -1728,6 +1728,12 @@ where
             }
         }
 
+        // Keep vertex-domain attributes aligned with `geom.vertex_count()` before swap-removing collapsed vertices
+        // so `attrs.swap_remove_vertex(du)` always moves the exact same `last_v` slot as `geom.px`.
+        if attrs.vert_select.len() != geom.vertex_count() {
+            attrs.resize_vertex_domain(geom.vertex_count());
+        }
+
         // O(K) swap-remove dead vertices in descending order so `last_v` is always alive & unmoved!
         let mut dead_verts: Vec<u32> = collapse_map.keys().copied().collect();
         dead_verts.sort_unstable_by(|a, b| b.cmp(a));
@@ -2069,5 +2075,87 @@ mod spike_tests {
             "Simplify brush must actually reduce vertex count (before={before_verts}, after={})",
             mesh.geom.vertex_count()
         );
+    }
+
+    #[test]
+    fn dyntopo_quad_sphere_stress_mixed_brushes_and_automask_never_panics_or_corrupts() {
+        use crate::primitives::make_quad_sphere;
+        use crate::sculpt::SymmetryFlags;
+        use crate::sculpt_filters::AutoMaskFlags;
+        use crate::viewport::SurfaceRenderCache;
+
+        let mut mesh = make_quad_sphere(1.0, 16);
+        mesh.ensure_pbvh(true);
+        mesh.stroke.auto_mask_flags = AutoMaskFlags::FRONT_FACES;
+
+        let mut render_view = SurfaceRenderCache::default();
+        let brushes = [
+            BrushKind::Draw,
+            BrushKind::Clay,
+            BrushKind::Inflate,
+            BrushKind::Smooth,
+            BrushKind::Simplify,
+            BrushKind::Crease,
+            BrushKind::Grab,
+            BrushKind::Cloth,
+            BrushKind::MultiPlaneScrape,
+        ];
+
+        for step in 0..80usize {
+            let theta = (step as f32) * 0.618_033_9 * std::f32::consts::TAU;
+            let phi = ((step as f32 * 0.27).sin()) * 1.1;
+            let n = [phi.cos() * theta.cos(), phi.sin(), phi.cos() * theta.sin()];
+            let origin = [n[0] * 3.0, n[1] * 3.0, n[2] * 3.0];
+            let dir = [-n[0], -n[1], -n[2]];
+            let hit = mesh.raycast(origin, dir, 10.0);
+            let center = hit.map_or(n, |h| h.position);
+            let normal = hit.map_or(n, |h| h.normal);
+
+            let kind = brushes[step % brushes.len()];
+            if step % 8 == 0 {
+                mesh.begin_sculpt_stroke(kind, center);
+            }
+            let detail = if step % 3 == 0 { 0.04 } else { 0.08 };
+            let _ = mesh.dyntopo_refine_in_sphere(center, 0.35, detail);
+            let params = BrushParams {
+                kind,
+                radius: if kind == BrushKind::Smooth { 3.0 } else { 0.35 },
+                strength: 0.45,
+                falloff: FalloffCurve::Smooth,
+                symmetry: if step % 5 == 0 { SymmetryFlags(1) } else { SymmetryFlags(0) },
+                secondary: 0.14,
+                ..Default::default()
+            };
+            if step % 8 == 0 {
+                let _ = mesh.sculpt_dab(center, normal, params);
+            } else {
+                let _ = mesh.sculpt_stroke_to(center, normal, params, 0.07);
+            }
+
+            let vc = mesh.geom.vertex_count();
+            let tc = mesh.geom.tri_count();
+            assert_eq!(mesh.geom.tri_indices.len(), tc * 3);
+            for &vi in &mesh.geom.tri_indices {
+                assert!((vi as usize) < vc, "step {step}: out-of-bounds tri index {vi} >= vc {vc}");
+            }
+            if let Some(cuv) = mesh.attrs.uv0_corner() {
+                assert!(
+                    cuv.len() == tc * 3 || mesh.topo.is_some(),
+                    "step {step}: corner UV len {} != tc*3 {}",
+                    cuv.len(),
+                    tc * 3
+                );
+            }
+            render_view.sync_with_modifiers(&mut mesh);
+
+            if step % 8 == 7 {
+                mesh.end_sculpt_stroke();
+                if step % 16 == 15 {
+                    let _ = mesh.undo();
+                    let _ = mesh.redo();
+                }
+            }
+        }
+        mesh.end_sculpt_stroke();
     }
 }

@@ -327,6 +327,16 @@ impl AttributeStore {
     }
 
     /// O(1) swap-remove of a collapsed vertex across vertex bitsets and every `AttrDomain::Vertex` column.
+    pub fn resize_vertex_domain(&mut self, vert_count: usize) {
+        self.vert_select.resize(vert_count, false);
+        self.vert_hide.resize(vert_count, false);
+        for ((domain, _), col) in &mut self.columns {
+            if *domain == AttrDomain::Vertex {
+                col.resize(vert_count);
+            }
+        }
+    }
+
     pub fn swap_remove_vertex(&mut self, idx: usize) {
         self.vert_select.swap_remove(idx);
         self.vert_hide.swap_remove(idx);
