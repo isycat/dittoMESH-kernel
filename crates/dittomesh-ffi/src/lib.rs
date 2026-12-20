@@ -6066,9 +6066,7 @@ pub unsafe extern "C" fn dm_mesh_has_uvs(scene: *const DmScene, mesh_id: u64) ->
     let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else {
         return 0;
     };
-    let has = mesh.attrs.uv0_corner().is_some_and(|u| !u.is_empty())
-        || mesh.attrs.uv0_vertex().is_some_and(|u| !u.is_empty());
-    if has { 1 } else { 0 }
+    if mesh.has_uvs() { 1 } else { 0 }
 }
 
 #[unsafe(no_mangle)]

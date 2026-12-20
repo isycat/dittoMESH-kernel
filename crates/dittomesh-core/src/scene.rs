@@ -2918,6 +2918,13 @@ impl Mesh {
         self.dirty.clear_gpu_dirty_ranges();
     }
 
+    /// Returns `true` if this mesh has non-empty corner or vertex `UV0` coordinates.
+    #[inline]
+    pub fn has_uvs(&self) -> bool {
+        self.attrs.uv0_corner().is_some_and(|u| !u.is_empty())
+            || self.attrs.uv0_vertex().is_some_and(|u| !u.is_empty())
+    }
+
     /// Expands corner-domain or vertex-domain `UV0` into an exact per-triangle-corner `Vec<[f32; 2]>`
     /// (length `tri_count * 3`), preserving UV seams cleanly across triangulated quads and n-gons.
     pub fn extract_triangle_uvs(&self) -> Vec<[f32; 2]> {

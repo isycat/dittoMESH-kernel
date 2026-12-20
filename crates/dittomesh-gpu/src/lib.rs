@@ -465,11 +465,12 @@ impl GpuViewport {
             height,
             depth_or_array_layers: 1,
         };
+        let mip_levels = mip_level_count_for(width, height);
         if needs_alloc {
             let texture = self.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("dittomesh_pbr_tex"),
                 size: extent,
-                mip_level_count: 1,
+                mip_level_count: mip_levels,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: COLOR_FORMAT,
@@ -509,6 +510,30 @@ impl GpuViewport {
                 },
                 extent,
             );
+            let mut prev: Vec<u32> = pixels_argb[..(width as usize) * (height as usize)].to_vec();
+            let (mut pw, mut ph) = (width, height);
+            for level in 1..mip_levels {
+                let (nw, nh) = ((pw / 2).max(1), (ph / 2).max(1));
+                let next = downsample_box_argb(&prev, pw, ph, nw, nh);
+                self.queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &entry.texture,
+                        mip_level: level,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    bytemuck::cast_slice::<u32, u8>(&next),
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(nw * 4),
+                        rows_per_image: Some(nh),
+                    },
+                    wgpu::Extent3d { width: nw, height: nh, depth_or_array_layers: 1 },
+                );
+                prev = next;
+                pw = nw;
+                ph = nh;
+            }
             entry.revision = revision;
         }
         true
@@ -563,6 +588,31 @@ impl GpuViewport {
                 depth_or_array_layers: 1,
             },
         );
+        let mip_levels = entry.texture.mip_level_count();
+        for level in 1..mip_levels {
+            let lw = (full_width >> level).max(1);
+            let lh = (full_height >> level).max(1);
+            let lx0 = (x >> level).min(lw - 1);
+            let ly0 = (y >> level).min(lh - 1);
+            let lx1 = ((x + rw - 1) >> level).min(lw - 1) + 1;
+            let ly1 = ((y + rh - 1) >> level).min(lh - 1) + 1;
+            let region = block_average_region_argb(full_pixels_argb, full_width, full_height, level, [lx0, ly0, lx1, ly1], lw, lh);
+            self.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &entry.texture,
+                    mip_level: level,
+                    origin: wgpu::Origin3d { x: lx0, y: ly0, z: 0 },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                bytemuck::cast_slice::<u32, u8>(&region),
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some((lx1 - lx0) * 4),
+                    rows_per_image: Some(ly1 - ly0),
+                },
+                wgpu::Extent3d { width: lx1 - lx0, height: ly1 - ly0, depth_or_array_layers: 1 },
+            );
+        }
         entry.revision = revision;
         true
     }
@@ -1562,10 +1612,91 @@ fn float_slice_bytes<'a>(ptr: *const f32, vert_count: u32, floats_per_vert: usiz
     bytemuck::cast_slice(floats)
 }
 
+/// Full mip chain length down to 1x1.
+fn mip_level_count_for(width: u32, height: u32) -> u32 {
+    32 - width.max(height).max(1).leading_zeros()
+}
+
+#[inline]
+fn unpack_argb(p: u32) -> [u32; 4] {
+    [(p >> 24) & 0xFF, (p >> 16) & 0xFF, (p >> 8) & 0xFF, p & 0xFF]
+}
+
+#[inline]
+fn pack_avg_argb(sum: [u32; 4], n: u32) -> u32 {
+    let half = n / 2;
+    ((sum[0] + half) / n) << 24 | ((sum[1] + half) / n) << 16 | ((sum[2] + half) / n) << 8 | ((sum[3] + half) / n)
+}
+
+/// 2x2 box filter from a `(sw, sh)` level into the next `(dw, dh)` level (odd edges clamp).
+fn downsample_box_argb(src: &[u32], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u32> {
+    let mut out = vec![0u32; (dw as usize) * (dh as usize)];
+    for y in 0..dh {
+        let y0 = (y * 2).min(sh - 1);
+        let y1 = (y * 2 + 1).min(sh - 1);
+        for x in 0..dw {
+            let x0 = (x * 2).min(sw - 1);
+            let x1 = (x * 2 + 1).min(sw - 1);
+            let mut sum = [0u32; 4];
+            for (sx, sy) in [(x0, y0), (x1, y0), (x0, y1), (x1, y1)] {
+                let c = unpack_argb(src[(sy * sw + sx) as usize]);
+                for k in 0..4 {
+                    sum[k] += c[k];
+                }
+            }
+            out[(y * dw + x) as usize] = pack_avg_argb(sum, 4);
+        }
+    }
+    out
+}
+
+/// Recomputes `rect` of mip `level` from level 0 by averaging each texel's `2^level` footprint, so partial
+/// uploads refresh every level without a CPU copy of the chain. Work grows with the dirty area times the level count.
+fn block_average_region_argb(base: &[u32], bw: u32, bh: u32, level: u32, rect: [u32; 4], lw: u32, lh: u32) -> Vec<u32> {
+    let [x0, y0, x1, y1] = rect;
+    let mut out = Vec::with_capacity(((x1 - x0) * (y1 - y0)) as usize);
+    for ly in y0..y1 {
+        let sy0 = (ly << level).min(bh - 1);
+        let sy1 = if ly + 1 == lh { bh } else { ((ly + 1) << level).min(bh) }.max(sy0 + 1);
+        for lx in x0..x1 {
+            let sx0 = (lx << level).min(bw - 1);
+            let sx1 = if lx + 1 == lw { bw } else { ((lx + 1) << level).min(bw) }.max(sx0 + 1);
+            let mut sum = [0u32; 4];
+            for sy in sy0..sy1 {
+                let row = (sy * bw) as usize;
+                for sx in sx0..sx1 {
+                    let c = unpack_argb(base[row + sx as usize]);
+                    for k in 0..4 {
+                        sum[k] += c[k];
+                    }
+                }
+            }
+            out.push(pack_avg_argb(sum, (sy1 - sy0) * (sx1 - sx0)));
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::mem::size_of;
+
+    #[test]
+    fn mip_chain_box_filters_and_partial_region_matches_full_chain() {
+        assert_eq!(mip_level_count_for(1, 1), 1);
+        assert_eq!(mip_level_count_for(2048, 2048), 12);
+        assert_eq!(mip_level_count_for(1024, 256), 11);
+        let (w, h) = (16u32, 16u32);
+        let px: Vec<u32> = (0..w * h).map(|i| if (i % w) < w / 2 { 0xFF00_0000 } else { 0xFFFF_FFFF }).collect();
+        let l1 = downsample_box_argb(&px, w, h, 8, 8);
+        assert_eq!(l1[3] & 0xFF, 0x00);
+        assert_eq!(l1[4] & 0xFF, 0xFF);
+        let l2 = downsample_box_argb(&l1, 8, 8, 4, 4);
+        let l3 = downsample_box_argb(&l2, 4, 4, 2, 2);
+        let region = block_average_region_argb(&px, w, h, 3, [0, 0, 2, 2], 2, 2);
+        assert_eq!(region, l3, "block-average region must equal successive box filtering for power-of-two sizes");
+    }
 
     #[test]
     fn uniform_structs_are_16_byte_aligned_for_wgsl() {
@@ -2052,6 +2183,218 @@ mod tests {
             grid_line_color: [0.3, 0.3, 0.35, 1.0],
             grid_axis_x_color: [0.9, 0.25, 0.25, 1.0],
             grid_axis_z_color: [0.25, 0.45, 0.9, 1.0],
+        }
+    }
+
+    #[test]
+    fn height_bump_shades_like_real_displacement_not_inverted() {
+        let Ok(mut gpu) = GpuViewport::new() else {
+            return;
+        };
+        let tex = 512u32;
+        let count = (tex * tex) as usize;
+        let mut scene = Scene::new();
+        let mut flat = dittomesh_core::primitives::make_uv_sphere(1.0, 160, 120);
+        flat.ensure_ray_bvh();
+        let mut stack = dittomesh_core::MaterialLayerStack::new(tex, tex);
+        stack.add_fill_layer("Base", [0.7, 0.7, 0.72, 1.0], 0.0, 0.5, 0.5);
+        let pl = stack.add_paint_layer("Paint");
+        let brush = dittomesh_core::MultiChannelBrush {
+            channels: dittomesh_core::PbrChannelMask::HEIGHT,
+            height: 1.0,
+            radius: 0.45,
+            strength: 1.0,
+            falloff: dittomesh_core::FalloffCurve::Smooth,
+            ..Default::default()
+        };
+        assert!(stack.paint_3d_material_ribbon(&flat, pl, &[[0.0, 0.0, 1.0]], brush, None, 1.0, [0.0; 3], 1, 1, false) > 0);
+        stack.evaluate_full();
+        let mut displaced = flat.clone();
+        assert!(stack.displace_mesh_from_height(&mut displaced, 0.25, 0.5) > 0);
+        let flat_id = scene.add_mesh(flat);
+        let disp_id = scene.add_mesh(displaced);
+
+        let mut base = vec![0u32; count];
+        let mut aorm = vec![0u32; count];
+        let mut nrm = vec![0u32; count];
+        let mut em = vec![0u32; count];
+        stack.pack_dirty_pbr_argb_flipped(&mut base, &mut aorm, Some(&mut nrm), Some(&mut em), true);
+        let flat_aorm: Vec<u32> = aorm.iter().map(|p| (p & 0x00FF_FFFF) | 0x8000_0000).collect();
+        assert!(gpu.upload_texture_bgra(201, tex, tex, &base, 1));
+        assert!(gpu.upload_texture_bgra(202, tex, tex, &flat_aorm, 1));
+        assert!(gpu.upload_texture_bgra(203, tex, tex, &nrm, 1));
+        let slot = |normal: u64| GpuMaterialSlot {
+            base_tex_key: 201,
+            aorm_tex_key: 202,
+            emissive_tex_key: 0,
+            normal_tex_key: normal,
+            openpbr_tex_key: 0,
+            udim_cols: 1,
+            udim_rows: 1,
+        };
+        let (w, h) = (192u32, 192u32);
+        let desc = test_frame_desc(w, h, [0.0, 0.0, 3.2]);
+        let ov = GpuOverlayDesc::default();
+        let mut render = |mesh_id: u64, normal: u64| {
+            let s = slot(normal);
+            let draws = [GpuMeshDraw { mesh_id, selected: 0, opacity: 1.0, slots_ptr: &s, slot_count: 1, _pad: 0 }];
+            let mut out = vec![0u8; (w * h * 4) as usize];
+            gpu.render_frame(&mut scene, &desc, &draws, &ov, &mut out).unwrap();
+            out
+        };
+        let plain = render(flat_id, 0);
+        let bumped = render(flat_id, 203);
+        let real = render(disp_id, 0);
+        let luma = |img: &[u8], i: usize| img[i * 4] as f32 + img[i * 4 + 1] as f32 + img[i * 4 + 2] as f32;
+        let (cx, cy, r) = (w as i32 / 2, h as i32 / 2, (w as i32) / 5);
+        let mut dot = 0.0f64;
+        let mut energy = 0.0f64;
+        for y in (cy - r)..(cy + r) {
+            for x in (cx - r)..(cx + r) {
+                let i = (y as u32 * w + x as u32) as usize;
+                let d_bump = (luma(&bumped, i) - luma(&plain, i)) as f64;
+                let d_real = (luma(&real, i) - luma(&plain, i)) as f64;
+                dot += d_bump * d_real;
+                energy += d_real * d_real;
+            }
+        }
+        assert!(energy > 1.0, "displaced geometry must change shading around the bump (energy={energy})");
+        assert!(dot > 0.0, "height normal map must shade like the real raised surface, not inverted (correlation={dot})");
+    }
+
+    #[test]
+    fn height_bump_shades_raised_on_positive_and_mirrored_uv_islands() {
+        let Ok(mut gpu) = GpuViewport::new() else {
+            return;
+        };
+        let make_grid_mesh = |flip_u: bool, flip_v: bool| -> dittomesh_core::Mesh {
+            let n = 48usize;
+            let mut pos = Vec::with_capacity((n + 1) * (n + 1) * 3);
+            let mut uvs = Vec::with_capacity((n + 1) * (n + 1));
+            for iy in 0..=n {
+                let fy = iy as f32 / n as f32;
+                let y = fy * 2.0 - 1.0;
+                let v = if flip_v { 1.0 - fy } else { fy };
+                for ix in 0..=n {
+                    let fx = ix as f32 / n as f32;
+                    let x = fx * 2.0 - 1.0;
+                    let u = if flip_u { 1.0 - fx } else { fx };
+                    pos.extend_from_slice(&[x, y, 0.0]);
+                    uvs.push([u, v]);
+                }
+            }
+            let mut idx = Vec::with_capacity(n * n * 6);
+            for iy in 0..n {
+                for ix in 0..n {
+                    let a = (iy * (n + 1) + ix) as u32;
+                    let b = a + 1;
+                    let c = ((iy + 1) * (n + 1) + ix + 1) as u32;
+                    let d = ((iy + 1) * (n + 1) + ix) as u32;
+                    idx.extend_from_slice(&[a, b, c, a, c, d]);
+                }
+            }
+            let mut mesh = dittomesh_core::Mesh::from_triangles("Grid", &pos, &idx);
+            let tri_uvs: Vec<[f32; 2]> = idx.iter().map(|&vi| uvs[vi as usize]).collect();
+            mesh.attrs.columns.insert(
+                (dittomesh_core::attr::AttrDomain::Corner, dittomesh_core::attr::semantic::UV0.to_string()),
+                dittomesh_core::attr::AttrColumn::Vec2(tri_uvs),
+            );
+            mesh.attrs.columns.insert(
+                (dittomesh_core::attr::AttrDomain::Vertex, dittomesh_core::attr::semantic::UV0.to_string()),
+                dittomesh_core::attr::AttrColumn::Vec2(uvs),
+            );
+            mesh.ensure_ray_bvh();
+            mesh
+        };
+
+        let tex = 256u32;
+        let count = (tex * tex) as usize;
+        let (w, h) = (160u32, 160u32);
+        let desc = test_frame_desc(w, h, [0.0, 0.0, 2.8]);
+        let ov = GpuOverlayDesc::default();
+
+        for (case_idx, (label, flip_u, flip_v)) in [
+            ("positive-det (+U/+V)", false, false),
+            ("mirrored-U (-U/+V)", true, false),
+            ("mirrored-V (+U/-V)", false, true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut scene = Scene::new();
+            let flat = make_grid_mesh(flip_u, flip_v);
+            let mut stack = dittomesh_core::MaterialLayerStack::new(tex, tex);
+            stack.add_fill_layer("Base", [0.7, 0.7, 0.72, 1.0], 0.0, 0.5, 0.5);
+            let pl = stack.add_paint_layer("Paint");
+            let brush = dittomesh_core::MultiChannelBrush {
+                channels: dittomesh_core::PbrChannelMask::HEIGHT,
+                height: 1.0,
+                radius: 0.45,
+                strength: 1.0,
+                falloff: dittomesh_core::FalloffCurve::Smooth,
+                ..Default::default()
+            };
+            assert!(
+                stack.paint_3d_material_ribbon(&flat, pl, &[[0.0, 0.0, 0.0]], brush, None, 1.0, [0.0; 3], 1, 1, false) > 0,
+                "{label}: height dab must paint texels"
+            );
+            stack.evaluate_full();
+
+            let mut displaced = flat.clone();
+            assert!(stack.displace_mesh_from_height(&mut displaced, 0.22, 0.5) > 0);
+            let flat_id = scene.add_mesh(flat);
+            let disp_id = scene.add_mesh(displaced);
+
+            let mut base = vec![0u32; count];
+            let mut aorm = vec![0u32; count];
+            let mut nrm = vec![0u32; count];
+            let mut em = vec![0u32; count];
+            let mut rects = [[0u32; 4]; 16];
+            let (rcnt, _) = stack.pack_dirty_pbr_tiles_argb_flipped(&mut base, &mut aorm, Some(&mut nrm), Some(&mut em), &mut rects, true);
+            assert!(rcnt > 0);
+            let flat_aorm: Vec<u32> = aorm.iter().map(|p| (p & 0x00FF_FFFF) | 0x8000_0000).collect();
+            let kbase = 300 + (case_idx as u64) * 10;
+            assert!(gpu.upload_texture_bgra(kbase, tex, tex, &base, 1));
+            assert!(gpu.upload_texture_bgra(kbase + 1, tex, tex, &flat_aorm, 1));
+            assert!(gpu.upload_texture_bgra(kbase + 2, tex, tex, &nrm, 1));
+
+            let mut render = |mesh_id: u64, normal_key: u64| {
+                let s = GpuMaterialSlot {
+                    base_tex_key: kbase,
+                    aorm_tex_key: kbase + 1,
+                    emissive_tex_key: 0,
+                    normal_tex_key: normal_key,
+                    openpbr_tex_key: 0,
+                    udim_cols: 1,
+                    udim_rows: 1,
+                };
+                let draws = [GpuMeshDraw { mesh_id, selected: 0, opacity: 1.0, slots_ptr: &s, slot_count: 1, _pad: 0 }];
+                let mut out = vec![0u8; (w * h * 4) as usize];
+                gpu.render_frame(&mut scene, &desc, &draws, &ov, &mut out).unwrap();
+                out
+            };
+
+            let plain = render(flat_id, 0);
+            let bumped = render(flat_id, kbase + 2);
+            let real = render(disp_id, 0);
+            let luma = |img: &[u8], i: usize| img[i * 4] as f32 + img[i * 4 + 1] as f32 + img[i * 4 + 2] as f32;
+            let (cx, cy, r) = (w as i32 / 2, h as i32 / 2, (w as i32) / 4);
+            let mut dot = 0.0f64;
+            let mut energy = 0.0f64;
+            for y in (cy - r)..(cy + r) {
+                for x in (cx - r)..(cx + r) {
+                    let i = (y as u32 * w + x as u32) as usize;
+                    let d_bump = (luma(&bumped, i) - luma(&plain, i)) as f64;
+                    let d_real = (luma(&real, i) - luma(&plain, i)) as f64;
+                    dot += d_bump * d_real;
+                    energy += d_real * d_real;
+                }
+            }
+            assert!(energy > 1.0, "{label}: displaced geometry must change shading (energy={energy})");
+            assert!(
+                dot > 0.0,
+                "{label}: positive height must shade raised outward, never inverted (correlation={dot})"
+            );
         }
     }
 

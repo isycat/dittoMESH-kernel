@@ -1161,9 +1161,23 @@ pub fn export_fbx_ascii(mesh: &Mesh, skeleton: Option<&Skeleton>) -> String {
         out.push_str(&format!("{a},{b},{c}"));
     }
     out.push_str("\n        }\n");
-    if let Some(uvs) = mesh.attrs.get_vec2(AttrDomain::Vertex, semantic::UV0) {
+    let tri_uvs = mesh.attrs.uv0_corner().filter(|u| u.len() == tc * 3);
+    if let Some(uvs) = tri_uvs {
+        out.push_str(&format!(
+            "        LayerElementUV: 0 {{\n            MappingInformationType: \"ByPolygonVertex\"\n            ReferenceInformationType: \"Direct\"\n            UV: *{} {{\n                a: ",
+            uvs.len() * 2
+        ));
+        for (i, uv) in uvs.iter().enumerate() {
+            if i > 0 { out.push(','); }
+            out.push_str(&format!("{},{}", uv[0], uv[1]));
+        }
+        out.push_str("\n            }\n        }\n");
+    } else if let Some(uvs) = mesh.attrs.get_vec2(AttrDomain::Vertex, semantic::UV0) {
         if uvs.len() == vc {
-            out.push_str(&format!("        LayerElementUV: 0 {{\n            UV: *{} {{\n                a: ", vc * 2));
+            out.push_str(&format!(
+                "        LayerElementUV: 0 {{\n            MappingInformationType: \"ByControlPoint\"\n            ReferenceInformationType: \"Direct\"\n            UV: *{} {{\n                a: ",
+                vc * 2
+            ));
             for (v, uv) in uvs.iter().enumerate() {
                 if v > 0 { out.push(','); }
                 out.push_str(&format!("{},{}", uv[0], uv[1]));
@@ -1184,49 +1198,251 @@ pub fn export_fbx_ascii(mesh: &Mesh, skeleton: Option<&Skeleton>) -> String {
     out
 }
 
+fn fbx_resolve_uv(
+    uv_mapping: &str,
+    uv_ref: &str,
+    uv_raw: &[[f32; 2]],
+    uv_idx: &[i32],
+    vert_count: usize,
+    pvi_len: usize,
+    pv_i: usize,
+    local_vi: u32,
+    local_poly_idx: usize,
+) -> [f32; 2] {
+    if uv_raw.is_empty() {
+        return [0.0, 0.0];
+    }
+    let indexed = !uv_idx.is_empty() && (uv_ref.is_empty() || uv_ref == "IndexToDirect" || uv_ref == "Index");
+    let map_i = match uv_mapping {
+        "ByControlPoint" | "ByVertice" => local_vi as usize,
+        "ByPolygon" => local_poly_idx,
+        "AllSame" => 0,
+        "ByPolygonVertex" => pv_i,
+        _ => {
+            let domain_len = if indexed { uv_idx.len() } else { uv_raw.len() };
+            if domain_len == vert_count && domain_len != pvi_len {
+                local_vi as usize
+            } else {
+                pv_i
+            }
+        }
+    };
+    let lookup = if indexed {
+        uv_idx.get(map_i).copied().unwrap_or(-1)
+    } else {
+        map_i as i32
+    };
+    if lookup >= 0 && (lookup as usize) < uv_raw.len() {
+        uv_raw[lookup as usize]
+    } else {
+        [0.0, 0.0]
+    }
+}
+
+/// Expands polygon-corner UVs (`len == flat.len()`) into exact triangle-corner UVs (`len == tri_count * 3`),
+/// preserving per-corner UV seams across shortest-diagonal quad splits and ear-clipped n-gons.
+fn expand_polygon_corner_uvs_to_triangles(
+    mesh: &Mesh,
+    offsets: &[u32],
+    flat: &[u32],
+    poly_corner_uvs: &[[f32; 2]],
+) -> Vec<[f32; 2]> {
+    let tc = mesh.geom.tri_count();
+    let mut tri_uvs = vec![[0.0f32; 2]; tc * 3];
+    if tc == 0 || poly_corner_uvs.len() != flat.len() {
+        return tri_uvs;
+    }
+    let face_count = offsets.len().saturating_sub(1);
+    for t in 0..tc {
+        let f = mesh.geom.tri_to_face.get(t).copied().unwrap_or(u32::MAX) as usize;
+        if f >= face_count {
+            continue;
+        }
+        let beg = offsets[f] as usize;
+        let end = (offsets[f + 1] as usize).min(flat.len());
+        let tb = t * 3;
+        let mut used_mask = 0u64;
+        for c in 0..3 {
+            let v = mesh.geom.tri_indices[tb + c];
+            let mut chosen = None;
+            let mut first_match = None;
+            for k in beg..end {
+                if flat[k] == v {
+                    if first_match.is_none() {
+                        first_match = Some(k);
+                    }
+                    let bit = k - beg;
+                    if bit >= 64 || (used_mask & (1u64 << bit)) == 0 {
+                        if bit < 64 {
+                            used_mask |= 1u64 << bit;
+                        }
+                        chosen = Some(k);
+                        break;
+                    }
+                }
+            }
+            if let Some(k) = chosen.or(first_match) {
+                tri_uvs[tb + c] = poly_corner_uvs[k];
+            }
+        }
+    }
+    tri_uvs
+}
+
+fn attach_fbx_uvs(
+    mesh: &mut Mesh,
+    vert_count: usize,
+    offsets: &[u32],
+    flat: &[u32],
+    poly_corner_uvs: &[[f32; 2]],
+) {
+    if poly_corner_uvs.len() != flat.len() || mesh.geom.tri_count() == 0 {
+        return;
+    }
+    let tri_uvs = expand_polygon_corner_uvs_to_triangles(mesh, offsets, flat, poly_corner_uvs);
+    let mut vert_uvs = vec![[0.0f32; 2]; vert_count];
+    let mut seen = vec![false; vert_count];
+    for (&vi, &uv) in flat.iter().zip(poly_corner_uvs.iter()) {
+        let idx = vi as usize;
+        if idx < vert_uvs.len() && !seen[idx] {
+            vert_uvs[idx] = uv;
+            seen[idx] = true;
+        }
+    }
+    mesh.attrs.columns.insert((AttrDomain::Corner, semantic::UV0.to_string()), AttrColumn::Vec2(tri_uvs));
+    mesh.attrs.columns.insert((AttrDomain::Vertex, semantic::UV0.to_string()), AttrColumn::Vec2(vert_uvs));
+}
+
+fn fbx_ascii_extract_block(src: &str, open_brace: usize) -> Option<&str> {
+    let bytes = src.as_bytes();
+    if bytes.get(open_brace) != Some(&b'{') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut i = open_brace;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' {
+            in_str = !in_str;
+        } else if !in_str {
+            if b == b'{' {
+                depth += 1;
+            } else if b == b'}' {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(&src[open_brace + 1..i]);
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn fbx_ascii_extract_a_in(src: &str, section: &str) -> Option<Vec<f32>> {
+    let mut cursor = src;
+    while let Some(p) = cursor.find(section) {
+        let prev_ok = p == 0
+            || !matches!(
+                cursor.as_bytes()[p - 1],
+                b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_'
+            );
+        if prev_ok {
+            let rest = &cursor[p + section.len()..];
+            let a_pos = rest.find("a:")?;
+            let after = &rest[a_pos + 2..];
+            let end = after.find('}')?;
+            let nums: Vec<f32> = after[..end]
+                .split(|c: char| !matches!(c, '0'..='9' | '-' | '+' | '.' | 'e' | 'E'))
+                .filter(|t| !t.is_empty())
+                .filter_map(|t| t.parse::<f32>().ok())
+                .collect();
+            return Some(nums);
+        }
+        cursor = &cursor[p + section.len()..];
+    }
+    None
+}
+
+fn fbx_ascii_extract_quoted(src: &str, key: &str) -> Option<String> {
+    let p = src.find(key)?;
+    let rest = &src[p + key.len()..];
+    let q0 = rest.find('"')?;
+    let after = &rest[q0 + 1..];
+    let q1 = after.find('"')?;
+    Some(after[..q1].to_string())
+}
+
 /// Imports an **FBX ASCII (`.fbx`)** file into `SceneAsset` (decodes n-gon negative-end `PolygonVertexIndex`, UVs, and `LimbNode` Skeleton)!
 pub fn import_fbx_ascii(src: &str) -> Result<SceneAsset, String> {
-    let extract_a = |section: &str| -> Option<Vec<f32>> {
-        let p = src.find(section)?;
-        let rest = &src[p + section.len()..];
-        let a_pos = rest.find("a:")?;
-        let after = &rest[a_pos + 2..];
-        let end = after.find('}')?;
-        let nums: Vec<f32> = after[..end]
-            .split(|c: char| !matches!(c, '0'..='9' | '-' | '+' | '.' | 'e' | 'E'))
-            .filter(|t| !t.is_empty())
-            .filter_map(|t| t.parse::<f32>().ok())
-            .collect();
-        Some(nums)
-    };
-
-    let v_raw = extract_a("Vertices:").ok_or("missing FBX Vertices")?;
-    let pvi_raw = extract_a("PolygonVertexIndex:").ok_or("missing FBX PolygonVertexIndex")?;
+    let v_raw = fbx_ascii_extract_a_in(src, "Vertices:").ok_or("missing FBX Vertices")?;
+    let pvi_raw = fbx_ascii_extract_a_in(src, "PolygonVertexIndex:").ok_or("missing FBX PolygonVertexIndex")?;
     let verts: Vec<[f32; 3]> = v_raw.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect();
+
+    // Parse all LayerElementUV blocks and pick the lowest-index non-empty UV layer (UV0).
+    let mut best_layer_idx = i32::MAX;
+    let mut uv_raw: Vec<[f32; 2]> = Vec::new();
+    let mut uv_idx: Vec<i32> = Vec::new();
+    let mut uv_mapping = String::new();
+    let mut uv_ref = String::new();
+    let mut uv_cursor = src;
+    while let Some(pos) = uv_cursor.find("LayerElementUV:") {
+        let after = &uv_cursor[pos + "LayerElementUV:".len()..];
+        let Some(brace_rel) = after.find('{') else { break; };
+        let layer_idx = after[..brace_rel].trim().parse::<i32>().unwrap_or(0);
+        if let Some(block) = fbx_ascii_extract_block(after, brace_rel) {
+            if let Some(raw_f) = fbx_ascii_extract_a_in(block, "UV:") {
+                if raw_f.len() >= 2 && layer_idx < best_layer_idx {
+                    best_layer_idx = layer_idx;
+                    uv_raw = raw_f.chunks_exact(2).map(|c| [c[0], c[1]]).collect();
+                    uv_idx = fbx_ascii_extract_a_in(block, "UVIndex:")
+                        .map(|a| a.into_iter().map(|v| v.round() as i32).collect())
+                        .unwrap_or_default();
+                    uv_mapping = fbx_ascii_extract_quoted(block, "MappingInformationType:").unwrap_or_default();
+                    uv_ref = fbx_ascii_extract_quoted(block, "ReferenceInformationType:").unwrap_or_default();
+                }
+            }
+            uv_cursor = &after[brace_rel + 1..];
+        } else {
+            break;
+        }
+    }
+    if uv_raw.is_empty() {
+        if let Some(raw_f) = fbx_ascii_extract_a_in(src, "UV:") {
+            uv_raw = raw_f.chunks_exact(2).map(|c| [c[0], c[1]]).collect();
+        }
+    }
+
     let mut offsets = vec![0u32];
     let mut flat = Vec::with_capacity(pvi_raw.len());
+    let mut corner_uvs: Vec<[f32; 2]> = Vec::with_capacity(pvi_raw.len());
     let mut poly = Vec::new();
+    let mut poly_uvs = Vec::new();
     let max_v = verts.len() as u32;
-    for v in pvi_raw {
+    let pvi_len = pvi_raw.len();
+    let mut poly_idx = 0usize;
+    for (pv_i, &v) in pvi_raw.iter().enumerate() {
         let iv = v as i32;
-        if iv < 0 {
-            let decoded = (!iv) as u32;
-            poly.push(decoded);
+        let is_end = iv < 0;
+        let local_vi = if is_end { (!iv) as u32 } else { iv as u32 };
+        let uv_pt = fbx_resolve_uv(&uv_mapping, &uv_ref, &uv_raw, &uv_idx, verts.len(), pvi_len, pv_i, local_vi, poly_idx);
+        poly.push(local_vi);
+        poly_uvs.push(uv_pt);
+        if is_end {
             if poly.len() >= 3 && poly.iter().all(|&vi| vi < max_v) {
                 flat.extend_from_slice(&poly);
+                corner_uvs.extend_from_slice(&poly_uvs);
                 offsets.push(flat.len() as u32);
             }
             poly.clear();
-        } else {
-            poly.push(iv as u32);
+            poly_uvs.clear();
+            poly_idx += 1;
         }
     }
     let mut mesh = Mesh::from_polygons("FbxMesh", &verts, &offsets, &flat);
-    if let Some(uv_raw) = extract_a("UV:") {
-        if uv_raw.len() == verts.len() * 2 {
-            let v2: Vec<[f32; 2]> = uv_raw.chunks_exact(2).map(|c| [c[0], c[1]]).collect();
-            mesh.attrs.columns.insert((AttrDomain::Vertex, semantic::UV0.to_string()), AttrColumn::Vec2(v2));
-        }
+    if !uv_raw.is_empty() {
+        attach_fbx_uvs(&mut mesh, verts.len(), &offsets, &flat, &corner_uvs);
     }
 
     // Parse any `Model::..., "LimbNode"` entries into a `Skeleton`.
@@ -1380,14 +1596,31 @@ pub fn export_fbx_binary(mesh: &Mesh, skeleton: Option<&Skeleton>) -> Vec<u8> {
         FbxNode { name: "Vertices".into(), props: vec![FbxProp::ArrF64(verts_d)], children: Vec::new() },
         FbxNode { name: "PolygonVertexIndex".into(), props: vec![FbxProp::ArrI32(pvi)], children: Vec::new() },
     ];
-    if let Some(uvs) = mesh.attrs.get_vec2(AttrDomain::Vertex, semantic::UV0) {
+    let tri_uvs = mesh.attrs.uv0_corner().filter(|u| u.len() == tc * 3);
+    if let Some(uvs) = tri_uvs {
+        let mut uv_d = Vec::with_capacity(uvs.len() * 2);
+        for uv in uvs { uv_d.push(uv[0] as f64); uv_d.push(uv[1] as f64); }
+        geom_children.push(FbxNode {
+            name: "LayerElementUV".into(),
+            props: vec![FbxProp::I32(0)],
+            children: vec![
+                FbxNode { name: "MappingInformationType".into(), props: vec![FbxProp::Str("ByPolygonVertex".into())], children: Vec::new() },
+                FbxNode { name: "ReferenceInformationType".into(), props: vec![FbxProp::Str("Direct".into())], children: Vec::new() },
+                FbxNode { name: "UV".into(), props: vec![FbxProp::ArrF64(uv_d)], children: Vec::new() },
+            ],
+        });
+    } else if let Some(uvs) = mesh.attrs.get_vec2(AttrDomain::Vertex, semantic::UV0) {
         if uvs.len() == vc {
             let mut uv_d = Vec::with_capacity(vc * 2);
             for uv in uvs { uv_d.push(uv[0] as f64); uv_d.push(uv[1] as f64); }
             geom_children.push(FbxNode {
                 name: "LayerElementUV".into(),
                 props: vec![FbxProp::I32(0)],
-                children: vec![FbxNode { name: "UV".into(), props: vec![FbxProp::ArrF64(uv_d)], children: Vec::new() }],
+                children: vec![
+                    FbxNode { name: "MappingInformationType".into(), props: vec![FbxProp::Str("ByControlPoint".into())], children: Vec::new() },
+                    FbxNode { name: "ReferenceInformationType".into(), props: vec![FbxProp::Str("Direct".into())], children: Vec::new() },
+                    FbxNode { name: "UV".into(), props: vec![FbxProp::ArrF64(uv_d)], children: Vec::new() },
+                ],
             });
         }
     }
@@ -1610,6 +1843,12 @@ fn fbx_mat4_point(m: &[f64; 16], p: [f64; 3]) -> [f32; 3] {
         (m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13]) as f32,
         (m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14]) as f32,
     ]
+}
+
+fn fbx_mat4_det3(m: &[f64; 16]) -> f64 {
+    m[0] * (m[5] * m[10] - m[9] * m[6])
+        - m[4] * (m[1] * m[10] - m[9] * m[2])
+        + m[8] * (m[1] * m[6] - m[5] * m[2])
 }
 
 fn fbx_prop_f64_triple(pn: &FbxNode) -> Option<[f64; 3]> {
@@ -1841,6 +2080,7 @@ pub fn import_fbx_binary(bytes: &[u8]) -> Result<SceneAsset, String> {
         let gid = fbx_node_id(gnode);
         let mut raw_verts: Vec<[f64; 3]> = Vec::new();
         let mut pvi: Vec<i32> = Vec::new();
+        let mut uv_best_layer = i32::MAX;
         let mut uv_raw: Vec<[f32; 2]> = Vec::new();
         let mut uv_idx: Vec<i32> = Vec::new();
         let mut uv_mapping = String::new();
@@ -1860,17 +2100,33 @@ pub fn import_fbx_binary(bytes: &[u8]) -> Result<SceneAsset, String> {
                         pvi = a.clone();
                     }
                 }
-                "LayerElementUV" if uv_raw.is_empty() => {
+                "LayerElementUV" => {
+                    let layer_idx = match gch.props.first() {
+                        Some(FbxProp::I32(v)) => *v,
+                        Some(FbxProp::I64(v)) => *v as i32,
+                        _ => 0,
+                    };
+                    let mut cand_raw: Vec<[f32; 2]> = Vec::new();
+                    let mut cand_idx: Vec<i32> = Vec::new();
+                    let mut cand_mapping = String::new();
+                    let mut cand_ref = String::new();
                     for sc in &gch.children {
                         match sc.name.as_str() {
-                            "MappingInformationType" => if let Some(FbxProp::Str(s)) = sc.props.first() { uv_mapping = s.clone(); },
-                            "ReferenceInformationType" => if let Some(FbxProp::Str(s)) = sc.props.first() { uv_ref = s.clone(); },
+                            "MappingInformationType" => if let Some(FbxProp::Str(s)) = sc.props.first() { cand_mapping = s.clone(); },
+                            "ReferenceInformationType" => if let Some(FbxProp::Str(s)) = sc.props.first() { cand_ref = s.clone(); },
                             "UV" => if let Some(FbxProp::ArrF64(a)) = sc.props.first() {
-                                uv_raw = a.chunks_exact(2).map(|c| [c[0] as f32, c[1] as f32]).collect();
+                                cand_raw = a.chunks_exact(2).map(|c| [c[0] as f32, c[1] as f32]).collect();
                             },
-                            "UVIndex" => if let Some(FbxProp::ArrI32(a)) = sc.props.first() { uv_idx = a.clone(); },
+                            "UVIndex" => if let Some(FbxProp::ArrI32(a)) = sc.props.first() { cand_idx = a.clone(); },
                             _ => {}
                         }
+                    }
+                    if !cand_raw.is_empty() && layer_idx < uv_best_layer {
+                        uv_best_layer = layer_idx;
+                        uv_raw = cand_raw;
+                        uv_idx = cand_idx;
+                        uv_mapping = cand_mapping;
+                        uv_ref = cand_ref;
                     }
                 }
                 "LayerElementMaterial" if mat_indices.is_empty() => {
@@ -1915,7 +2171,9 @@ pub fn import_fbx_binary(bytes: &[u8]) -> Result<SceneAsset, String> {
         }
         geom_vert_base.insert(gid, (v_base, raw_verts.len()));
 
+        let flip_winding = fbx_mat4_det3(&xform) < 0.0;
         let max_local = raw_verts.len() as u32;
+        let pvi_len = pvi.len();
         if !uv_raw.is_empty() {
             has_any_uv = true;
         }
@@ -1926,34 +2184,27 @@ pub fn import_fbx_binary(bytes: &[u8]) -> Result<SceneAsset, String> {
         for (pv_i, &iv) in pvi.iter().enumerate() {
             let is_end = iv < 0;
             let local_vi = if is_end { (!iv) as u32 } else { iv as u32 };
-            let uv_pt = if !uv_raw.is_empty() {
-                let by_cp = uv_mapping == "ByControlPoint";
-                let idx_to_dir = uv_ref == "IndexToDirect" && !uv_idx.is_empty();
-                let lookup = if by_cp {
-                    if idx_to_dir {
-                        uv_idx.get(local_vi as usize).copied().unwrap_or(-1)
-                    } else {
-                        local_vi as i32
-                    }
-                } else if idx_to_dir {
-                    uv_idx.get(pv_i).copied().unwrap_or(-1)
-                } else {
-                    pv_i as i32
-                };
-                if lookup >= 0 && (lookup as usize) < uv_raw.len() {
-                    uv_raw[lookup as usize]
-                } else {
-                    [0.0, 0.0]
-                }
-            } else {
-                [0.0, 0.0]
-            };
+            let uv_pt = fbx_resolve_uv(
+                &uv_mapping,
+                &uv_ref,
+                &uv_raw,
+                &uv_idx,
+                raw_verts.len(),
+                pvi_len,
+                pv_i,
+                local_vi,
+                local_poly_idx,
+            );
 
             poly.push(local_vi);
             poly_uvs.push(uv_pt);
 
             if is_end {
                 if poly.len() >= 3 && poly.iter().all(|&vi| vi < max_local) {
+                    if flip_winding {
+                        poly.reverse();
+                        poly_uvs.reverse();
+                    }
                     for &vi in &poly {
                         flat.push((v_base as u32) + vi);
                     }
@@ -1983,17 +2234,7 @@ pub fn import_fbx_binary(bytes: &[u8]) -> Result<SceneAsset, String> {
     }
     let mut mesh = Mesh::from_polygons("FbxBinMesh", &all_verts, &offsets, &flat);
     if has_any_uv && corner_uvs.len() == flat.len() {
-        let mut vert_uvs = vec![[0.0f32; 2]; all_verts.len()];
-        let mut seen = vec![false; all_verts.len()];
-        for (&vi, &uv) in flat.iter().zip(corner_uvs.iter()) {
-            let idx = vi as usize;
-            if idx < vert_uvs.len() && !seen[idx] {
-                vert_uvs[idx] = uv;
-                seen[idx] = true;
-            }
-        }
-        mesh.attrs.columns.insert((AttrDomain::Corner, semantic::UV0.to_string()), AttrColumn::Vec2(corner_uvs));
-        mesh.attrs.columns.insert((AttrDomain::Vertex, semantic::UV0.to_string()), AttrColumn::Vec2(vert_uvs));
+        attach_fbx_uvs(&mut mesh, all_verts.len(), &offsets, &flat, &corner_uvs);
     }
     if !face_mat_ids.is_empty() && face_mat_ids.len() == mesh.topo.as_ref().map_or(0, |t| t.face_alive.len()) {
         mesh.attrs.columns.insert((AttrDomain::Face, semantic::MATERIAL_SLOT.to_string()), AttrColumn::I32(face_mat_ids));
@@ -2471,5 +2712,315 @@ mod webp_glb_tests {
         assert!((parsed.subsurface_weight - 0.65).abs() < 1e-4);
         assert!((parsed.emission_luminance - 0.6).abs() < 1e-4);
         assert!((parsed.geometry_opacity - 0.8).abs() < 1e-4);
+    }
+}
+
+#[cfg(test)]
+mod fbx_uv_tests {
+    use super::*;
+
+    fn build_binary_fbx(
+        verts: &[f64],
+        pvi: &[i32],
+        uv_layers: Vec<FbxNode>,
+        lcl_scale: Option<[f64; 3]>,
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(FBX_BIN_MAGIC);
+        out.extend_from_slice(&7400u32.to_le_bytes());
+
+        let mut geom_children = vec![
+            FbxNode { name: "Vertices".into(), props: vec![FbxProp::ArrF64(verts.to_vec())], children: Vec::new() },
+            FbxNode { name: "PolygonVertexIndex".into(), props: vec![FbxProp::ArrI32(pvi.to_vec())], children: Vec::new() },
+        ];
+        geom_children.extend(uv_layers);
+
+        let mut obj_children = vec![FbxNode {
+            name: "Geometry".into(),
+            props: vec![FbxProp::I64(1001), FbxProp::Str("TestGeom\0\x01Geometry".into()), FbxProp::Str("Mesh".into())],
+            children: geom_children,
+        }];
+        let mut conn_children = Vec::new();
+        if let Some(s) = lcl_scale {
+            obj_children.push(FbxNode {
+                name: "Model".into(),
+                props: vec![FbxProp::I64(2001), FbxProp::Str("TestModel\0\x01Model".into()), FbxProp::Str("Mesh".into())],
+                children: vec![FbxNode {
+                    name: "Properties70".into(),
+                    props: Vec::new(),
+                    children: vec![FbxNode {
+                        name: "P".into(),
+                        props: vec![
+                            FbxProp::Str("Lcl Scaling".into()),
+                            FbxProp::Str("Lcl Scaling".into()),
+                            FbxProp::Str(String::new()),
+                            FbxProp::Str("A".into()),
+                            FbxProp::F64(s[0]),
+                            FbxProp::F64(s[1]),
+                            FbxProp::F64(s[2]),
+                        ],
+                        children: Vec::new(),
+                    }],
+                }],
+            });
+            conn_children.push(FbxNode {
+                name: "C".into(),
+                props: vec![FbxProp::Str("OO".into()), FbxProp::I64(1001), FbxProp::I64(2001)],
+                children: Vec::new(),
+            });
+        }
+
+        let hdr = FbxNode {
+            name: "FBXHeaderExtension".into(),
+            props: Vec::new(),
+            children: vec![FbxNode { name: "FBXVersion".into(), props: vec![FbxProp::I32(7400)], children: Vec::new() }],
+        };
+        let objs = FbxNode { name: "Objects".into(), props: Vec::new(), children: obj_children };
+        fbx_write_node(&mut out, &hdr, false);
+        fbx_write_node(&mut out, &objs, false);
+        if !conn_children.is_empty() {
+            let conns = FbxNode { name: "Connections".into(), props: Vec::new(), children: conn_children };
+            fbx_write_node(&mut out, &conns, false);
+        }
+        out.extend_from_slice(&[0u8; 13]);
+        out
+    }
+
+    fn uv_layer_node(idx: i32, mapping: &str, ref_type: &str, uvs: &[f64], uv_indices: Option<&[i32]>) -> FbxNode {
+        let mut ch = vec![
+            FbxNode { name: "MappingInformationType".into(), props: vec![FbxProp::Str(mapping.into())], children: Vec::new() },
+            FbxNode { name: "ReferenceInformationType".into(), props: vec![FbxProp::Str(ref_type.into())], children: Vec::new() },
+            FbxNode { name: "UV".into(), props: vec![FbxProp::ArrF64(uvs.to_vec())], children: Vec::new() },
+        ];
+        if let Some(indices) = uv_indices {
+            ch.push(FbxNode { name: "UVIndex".into(), props: vec![FbxProp::ArrI32(indices.to_vec())], children: Vec::new() });
+        }
+        FbxNode { name: "LayerElementUV".into(), props: vec![FbxProp::I32(idx)], children: ch }
+    }
+
+    fn assert_uv_close(actual: [f32; 2], expected: [f32; 2], label: &str) {
+        assert!(
+            (actual[0] - expected[0]).abs() < 1e-5 && (actual[1] - expected[1]).abs() < 1e-5,
+            "{label}: expected {:?}, got {:?}",
+            expected,
+            actual
+        );
+    }
+
+    #[test]
+    fn fbx_binary_by_polygon_vertex_index_to_direct_quad_seam_and_ngon_preserved() {
+        // Two adjacent quads sharing vertices 1 & 2 across a UV seam, plus a pentagon (5-gon) on top.
+        // Vertices:
+        // 0:(0,0,0), 1:(1,0,0), 2:(1,1,0), 3:(0,1,0) -> Quad 0
+        // 4:(2,0,0), 5:(2,1,0) -> Quad 1 uses [1,4,5,2]
+        // 6:(0.5,2,0), 7:(1.5,2,0) -> Pentagon 2 uses [3,2,5,7,6]
+        let verts = [
+            0.0, 0.0, 0.0,
+            1.0, 0.0, 0.0,
+            1.0, 1.0, 0.0,
+            0.0, 1.0, 0.0,
+            2.0, 0.0, 0.0,
+            2.0, 1.0, 0.0,
+            0.5, 2.0, 0.0,
+            1.5, 2.0, 0.0,
+        ];
+        let pvi = [
+            0, 1, 2, -4,       // Quad 0: [0,1,2,3]
+            1, 4, 5, -3,       // Quad 1: [1,4,5,2] (shares v1, v2 with Quad 0 across UV seam!)
+            3, 2, 5, 7, -7,    // Pentagon 2: [3,2,5,7,6]
+        ];
+        // UV table with distinct islands for Quad 0 ([0.0..0.3]), Quad 1 ([0.6..0.9]), and Pentagon 2 ([0.1..0.4, 0.7..0.95]).
+        let uv_pool = [
+            0.05, 0.10, // 0: Q0 v0
+            0.30, 0.10, // 1: Q0 v1
+            0.30, 0.40, // 2: Q0 v2
+            0.05, 0.40, // 3: Q0 v3
+            0.60, 0.10, // 4: Q1 v1 (seam!)
+            0.90, 0.10, // 5: Q1 v4
+            0.90, 0.40, // 6: Q1 v5
+            0.60, 0.40, // 7: Q1 v2 (seam!)
+            0.10, 0.70, // 8: P2 v3
+            0.25, 0.70, // 9: P2 v2
+            0.40, 0.70, // 10: P2 v5
+            0.35, 0.95, // 11: P2 v7
+            0.15, 0.95, // 12: P2 v6
+        ];
+        let uv_idx = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+        // Include a decoy LayerElementUV: 1 (lightmap) that must NEVER overwrite UV0!
+        let bytes = build_binary_fbx(
+            &verts,
+            &pvi,
+            vec![
+                uv_layer_node(0, "ByPolygonVertex", "IndexToDirect", &uv_pool, Some(&uv_idx)),
+                uv_layer_node(1, "AllSame", "Direct", &[0.99, 0.99], None),
+            ],
+            None,
+        );
+        let asset = import_fbx_auto(&bytes).expect("import binary FBX with seam quads + pentagon");
+        let mesh = &asset.mesh;
+        assert!(mesh.has_uvs(), "imported FBX mesh must report has_uvs() == true");
+
+        let tc = mesh.geom.tri_count();
+        assert_eq!(tc, 2 + 2 + 3, "2 quads + 1 pentagon must triangulate to 7 triangles");
+        let cuv = mesh.attrs.uv0_corner().expect("AttrDomain::Corner UV0 must exist");
+        assert_eq!(cuv.len(), tc * 3, "AttrDomain::Corner UV0 must use tri_count * 3 layout for quads/ngons");
+
+        let expected_for_face_vert = |face: u32, v: u32| -> [f32; 2] {
+            match (face, v) {
+                (0, 0) => [0.05, 0.10],
+                (0, 1) => [0.30, 0.10],
+                (0, 2) => [0.30, 0.40],
+                (0, 3) => [0.05, 0.40],
+                (1, 1) => [0.60, 0.10],
+                (1, 4) => [0.90, 0.10],
+                (1, 5) => [0.90, 0.40],
+                (1, 2) => [0.60, 0.40],
+                (2, 3) => [0.10, 0.70],
+                (2, 2) => [0.25, 0.70],
+                (2, 5) => [0.40, 0.70],
+                (2, 7) => [0.35, 0.95],
+                (2, 6) => [0.15, 0.95],
+                other => panic!("unexpected (face, vert) = {other:?}"),
+            }
+        };
+        for t in 0..tc {
+            let f = mesh.geom.tri_to_face[t];
+            for c in 0..3 {
+                let v = mesh.geom.tri_indices[t * 3 + c];
+                assert_uv_close(cuv[t * 3 + c], expected_for_face_vert(f, v), &format!("tri {t} corner {c} (f={f}, v={v})"));
+            }
+        }
+    }
+
+    #[test]
+    fn fbx_binary_direct_control_point_oob_and_negative_scale_preserve_uvs() {
+        let verts = [
+            0.0, 0.0, 0.0,
+            1.0, 0.0, 0.0,
+            1.0, 1.0, 0.0,
+            0.0, 1.0, 0.0,
+        ];
+        let pvi = [0, 1, 2, -4];
+
+        // 1. ByPolygonVertex + Direct on a quad.
+        let direct_uvs = [0.1, 0.2, 0.8, 0.2, 0.8, 0.9, 0.1, 0.9];
+        let b_dir = build_binary_fbx(
+            &verts,
+            &pvi,
+            vec![uv_layer_node(0, "ByPolygonVertex", "Direct", &direct_uvs, None)],
+            None,
+        );
+        let m_dir = import_fbx_auto(&b_dir).expect("ByPolygonVertex Direct").mesh;
+        assert!(m_dir.has_uvs());
+        let c_dir = m_dir.attrs.uv0_corner().unwrap();
+        assert_eq!(c_dir.len(), 6);
+        let expected_v = [[0.1, 0.2], [0.8, 0.2], [0.8, 0.9], [0.1, 0.9]];
+        for c in 0..6 {
+            let v = m_dir.geom.tri_indices[c] as usize;
+            assert_uv_close(c_dir[c], expected_v[v], "ByPolygonVertex Direct");
+        }
+
+        // 2. ByControlPoint + IndexToDirect (with negative/OOB index fallback + legacy ByVertice alias).
+        let cp_uvs = [0.25, 0.25, 0.75, 0.25, 0.75, 0.75];
+        let cp_idx = [2, 1, 0, -1];
+        let b_cp = build_binary_fbx(
+            &verts,
+            &pvi,
+            vec![
+                // Empty UV0 stub must not leak stale mapping into Layer 1!
+                uv_layer_node(0, "AllSame", "Direct", &[], None),
+                uv_layer_node(1, "ByVertice", "Index", &cp_uvs, Some(&cp_idx)),
+            ],
+            None,
+        );
+        let m_cp = import_fbx_auto(&b_cp).expect("ByVertice Index").mesh;
+        assert!(m_cp.has_uvs());
+        let c_cp = m_cp.attrs.uv0_corner().unwrap();
+        assert_eq!(c_cp.len(), 6);
+        let expected_cp = [[0.75, 0.75], [0.75, 0.25], [0.25, 0.25], [0.0, 0.0]];
+        for c in 0..6 {
+            let v = m_cp.geom.tri_indices[c] as usize;
+            assert_uv_close(c_cp[c], expected_cp[v], "ByVertice IndexToDirect");
+        }
+
+        // 3. Negative-scale model transform (det < 0): winding flips to keep +Z normal AND corner UVs stay matched!
+        let b_neg = build_binary_fbx(
+            &verts,
+            &pvi,
+            vec![uv_layer_node(0, "ByPolygonVertex", "Direct", &direct_uvs, None)],
+            Some([-1.0, 1.0, 1.0]),
+        );
+        let m_neg = import_fbx_auto(&b_neg).expect("negative-scale FBX").mesh;
+        assert!(m_neg.has_uvs());
+        assert!(m_neg.geom.nz[0] > 0.5, "negative-scale winding reversal must keep +Z normal, got {}", m_neg.geom.nz[0]);
+        let c_neg = m_neg.attrs.uv0_corner().unwrap();
+        assert_eq!(c_neg.len(), 6);
+        for c in 0..6 {
+            let v = m_neg.geom.tri_indices[c] as usize;
+            assert_uv_close(c_neg[c], expected_v[v], "negative-scale UV preservation");
+        }
+    }
+
+    #[test]
+    fn fbx_ascii_by_polygon_vertex_index_to_direct_quad_seam() {
+        let ascii = r#"; FBX 7.4.0
+FBXHeaderExtension: {
+    FBXVersion: 7400
+}
+Objects: {
+    Geometry: 1001, "Geometry::QuadSeam", "Mesh" {
+        Vertices: *18 {
+            a: 0,0,0,1,0,0,1,1,0,0,1,0,2,0,0,2,1,0
+        }
+        PolygonVertexIndex: *8 {
+            a: 0,1,2,-4,1,4,5,-3
+        }
+        LayerElementUV: 0 {
+            Version: 101
+            Name: "UVMap"
+            MappingInformationType: "ByPolygonVertex"
+            ReferenceInformationType: "IndexToDirect"
+            UV: *16 {
+                a: 0.0,0.0, 0.4,0.0, 0.4,0.5, 0.0,0.5, 0.6,0.0, 1.0,0.0, 1.0,0.5, 0.6,0.5
+            }
+            UVIndex: *8 {
+                a: 0,1,2,3,4,5,6,7
+            }
+        }
+        LayerElementUV: 1 {
+            MappingInformationType: "AllSame"
+            ReferenceInformationType: "Direct"
+            UV: *2 {
+                a: 0.99,0.99
+            }
+        }
+    }
+}
+"#;
+        let asset = import_fbx_auto(ascii.as_bytes()).expect("import ASCII FBX with ByPolygonVertex + IndexToDirect");
+        let mesh = &asset.mesh;
+        assert!(mesh.has_uvs(), "ASCII FBX mesh must report has_uvs() == true");
+        let tc = mesh.geom.tri_count();
+        assert_eq!(tc, 4);
+        let cuv = mesh.attrs.uv0_corner().expect("ASCII FBX corner UV0");
+        assert_eq!(cuv.len(), tc * 3);
+        for t in 0..tc {
+            let f = mesh.geom.tri_to_face[t];
+            for c in 0..3 {
+                let v = mesh.geom.tri_indices[t * 3 + c];
+                let expected = match (f, v) {
+                    (0, 0) => [0.0, 0.0],
+                    (0, 1) => [0.4, 0.0],
+                    (0, 2) => [0.4, 0.5],
+                    (0, 3) => [0.0, 0.5],
+                    (1, 1) => [0.6, 0.0],
+                    (1, 4) => [1.0, 0.0],
+                    (1, 5) => [1.0, 0.5],
+                    (1, 2) => [0.6, 0.5],
+                    other => panic!("unexpected {other:?}"),
+                };
+                assert_uv_close(cuv[t * 3 + c], expected, "ASCII FBX quad seam");
+            }
+        }
     }
 }

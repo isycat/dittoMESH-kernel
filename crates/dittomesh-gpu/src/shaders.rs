@@ -127,7 +127,9 @@ fn perturb_normal(n: vec3<f32>, dp1: vec3<f32>, dp2: vec3<f32>, duv1: vec2<f32>,
     let t = dp2perp * duv1.x + dp1perp * duv2.x;
     let b = dp2perp * duv1.y + dp1perp * duv2.y;
     let invmax = inverseSqrt(max(dot(t, t), dot(b, b)) + 1e-8);
-    let tbn = mat3x3<f32>(t * invmax, b * invmax, n);
+    let sign_p = select(1.0, -1.0, dot(n, cross(dp1, dp2)) < 0.0);
+    let scale = sign_p * invmax;
+    let tbn = mat3x3<f32>(t * scale, b * scale, n);
     return normalize(tbn * map_n);
 }
 
