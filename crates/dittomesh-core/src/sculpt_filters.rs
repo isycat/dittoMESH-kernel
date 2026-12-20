@@ -201,6 +201,218 @@ pub fn compute_auto_mask(
     Some(out)
 }
 
+/// Strictly O(K) per-leaf Auto-Mask evaluator for active sculpting brushes:
+/// computes protection masks ONLY for the vertices inside `hit_leaves` (zero full-mesh allocations/scans!).
+pub fn compute_auto_mask_for_leaves(
+    geom: &mut GeometryStore,
+    attrs: &AttributeStore,
+    pbvh: &Pbvh,
+    hit_leaves: &[u32],
+    flags: AutoMaskFlags,
+    seed_vert: Option<u32>,
+    view_dir: [f32; 3],
+    active_face_set: u32,
+) -> Option<Vec<Vec<f32>>> {
+    if flags.0 == 0 || hit_leaves.is_empty() {
+        return None;
+    }
+    let vc = geom.vertex_count();
+    let base_mask = attrs.active_sculpt_mask().filter(|m| m.len() == vc);
+    let mut leaf_masks: Vec<Vec<f32>> = hit_leaves
+        .iter()
+        .map(|&li| {
+            let leaf = pbvh.leaves[li as usize];
+            let s = leaf.vert_start as usize;
+            let cnt = leaf.vert_count as usize;
+            if let Some(bm) = base_mask {
+                bm[s..s + cnt].to_vec()
+            } else {
+                vec![0.0f32; cnt]
+            }
+        })
+        .collect();
+
+    // 1. Front-Faces-Only auto-mask: strictly O(K) over hit leaves!
+    if flags.0 & AutoMaskFlags::FRONT_FACES.0 != 0 {
+        for (idx, &li) in hit_leaves.iter().enumerate() {
+            let leaf = pbvh.leaves[li as usize];
+            let s = leaf.vert_start as usize;
+            let cnt = leaf.vert_count as usize;
+            let dst = &mut leaf_masks[idx];
+            for k in 0..cnt {
+                let v = s + k;
+                let dot = geom.nx[v] * view_dir[0] + geom.ny[v] * view_dir[1] + geom.nz[v] * view_dir[2];
+                if dot <= 0.0 {
+                    dst[k] = 1.0;
+                }
+            }
+        }
+    }
+
+    // 2. Topology-Connected Island auto-mask: BFS from `seed_vert` terminating immediately once all hit-leaf verts are reached!
+    if flags.0 & AutoMaskFlags::TOPOLOGY.0 != 0
+        && let Some(seed) = seed_vert
+        && (seed as usize) < vc
+    {
+        geom.ensure_adjacency();
+        let total_hit_verts: usize = hit_leaves.iter().map(|&li| pbvh.leaves[li as usize].vert_count as usize).sum();
+        let mut target_verts: HashSet<u32> = HashSet::with_capacity(total_hit_verts);
+        for &li in hit_leaves {
+            let leaf = pbvh.leaves[li as usize];
+            for v in leaf.vert_start..(leaf.vert_start + leaf.vert_count) {
+                target_verts.insert(v);
+            }
+        }
+        let mut remaining = target_verts.len();
+        let mut reachable: HashSet<u32> = HashSet::with_capacity(total_hit_verts * 2);
+        let mut q = VecDeque::new();
+        reachable.insert(seed);
+        if target_verts.contains(&seed) {
+            remaining = remaining.saturating_sub(1);
+        }
+        q.push_back(seed);
+        while remaining > 0 {
+            let Some(v) = q.pop_front() else { break; };
+            for &nb in geom.adjacency.neighbors_of(v) {
+                if reachable.insert(nb) {
+                    if target_verts.contains(&nb) {
+                        remaining = remaining.saturating_sub(1);
+                        if remaining == 0 {
+                            break;
+                        }
+                    }
+                    q.push_back(nb);
+                }
+            }
+        }
+        if remaining > 0 {
+            for (idx, &li) in hit_leaves.iter().enumerate() {
+                let leaf = pbvh.leaves[li as usize];
+                let s = leaf.vert_start;
+                let cnt = leaf.vert_count as usize;
+                let dst = &mut leaf_masks[idx];
+                for k in 0..cnt {
+                    if !reachable.contains(&(s + k as u32)) {
+                        dst[k] = 1.0;
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Face-Set auto-mask: strictly O(K) via `geom.adjacency.tris_of(v)`!
+    if flags.0 & AutoMaskFlags::FACE_SETS.0 != 0 {
+        let fset_i32 = match attrs.get(AttrDomain::Face, semantic::FACE_SET) {
+            Some(AttrColumn::I32(fsets)) => Some(fsets.as_slice()),
+            _ => None,
+        };
+        let fset_u32 = match attrs.get(AttrDomain::Face, semantic::FACE_SET) {
+            Some(AttrColumn::U32(fsets)) => Some(fsets.as_slice()),
+            _ => None,
+        };
+        if fset_i32.is_some() || fset_u32.is_some() {
+            geom.ensure_vert_tris();
+            for (idx, &li) in hit_leaves.iter().enumerate() {
+                let leaf = pbvh.leaves[li as usize];
+                let s = leaf.vert_start as usize;
+                let cnt = leaf.vert_count as usize;
+                let dst = &mut leaf_masks[idx];
+                for k in 0..cnt {
+                    let v = (s + k) as u32;
+                    let mut ok = false;
+                    for &ti in geom.adjacency.tris_of(v) {
+                        let fi = geom.tri_to_face.get(ti as usize).copied().unwrap_or(ti) as usize;
+                        let fid_val = if let Some(fs) = fset_i32 {
+                            fs.get(fi).copied().unwrap_or(0) as u32
+                        } else if let Some(fs) = fset_u32 {
+                            fs.get(fi).copied().unwrap_or(0)
+                        } else {
+                            0
+                        };
+                        if fid_val == active_face_set {
+                            ok = true;
+                            break;
+                        }
+                    }
+                    if !ok {
+                        dst[k] = 1.0;
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Boundary-Edges auto-mask: strictly O(K) via local incident edge counts per vertex!
+    if flags.0 & AutoMaskFlags::BOUNDARY_EDGES.0 != 0 {
+        geom.ensure_vert_tris();
+        let mut nb_counts: Vec<(u32, u8)> = Vec::with_capacity(16);
+        for (idx, &li) in hit_leaves.iter().enumerate() {
+            let leaf = pbvh.leaves[li as usize];
+            let s = leaf.vert_start as usize;
+            let cnt = leaf.vert_count as usize;
+            let dst = &mut leaf_masks[idx];
+            for k in 0..cnt {
+                let v = (s + k) as u32;
+                nb_counts.clear();
+                for &ti in geom.adjacency.tris_of(v) {
+                    let tb = ti as usize * 3;
+                    for c in 0..3 {
+                        let u = geom.tri_indices[tb + c];
+                        if u == v {
+                            continue;
+                        }
+                        if let Some(entry) = nb_counts.iter_mut().find(|e| e.0 == u) {
+                            entry.1 = entry.1.saturating_add(1);
+                        } else {
+                            nb_counts.push((u, 1));
+                        }
+                    }
+                }
+                if nb_counts.iter().any(|&(_, cnt)| cnt == 1) {
+                    dst[k] = 1.0;
+                }
+            }
+        }
+    }
+
+    // 5. Cavity auto-mask: strictly O(K) over hit leaves!
+    if flags.0 & AutoMaskFlags::CAVITY.0 != 0 {
+        geom.ensure_adjacency();
+        for (idx, &li) in hit_leaves.iter().enumerate() {
+            let leaf = pbvh.leaves[li as usize];
+            let s = leaf.vert_start as usize;
+            let cnt = leaf.vert_count as usize;
+            let dst = &mut leaf_masks[idx];
+            for k in 0..cnt {
+                let v = s + k;
+                let nbs = geom.adjacency.neighbors_of(v as u32);
+                if nbs.is_empty() {
+                    continue;
+                }
+                let mut ax = 0.0f32;
+                let mut ay = 0.0f32;
+                let mut az = 0.0f32;
+                for &nb in nbs {
+                    ax += geom.px[nb as usize];
+                    ay += geom.py[nb as usize];
+                    az += geom.pz[nb as usize];
+                }
+                let inv = 1.0 / nbs.len() as f32;
+                let lx = ax * inv - geom.px[v];
+                let ly = ay * inv - geom.py[v];
+                let lz = az * inv - geom.pz[v];
+                let l_len = (lx * lx + ly * ly + lz * lz).sqrt();
+                if l_len > 1e-8 {
+                    let curv = (lx * geom.nx[v] + ly * geom.ny[v] + lz * geom.nz[v]) / l_len;
+                    dst[k] = dst[k].max(curv.clamp(0.0, 1.0));
+                }
+            }
+        }
+    }
+
+    Some(leaf_masks)
+}
+
 /// Applies a global Blender-style Sculpt Mesh Filter (parallelized across all unmasked vertices!).
 pub fn apply_mesh_filter(
     geom: &mut GeometryStore,
@@ -403,6 +615,213 @@ pub fn cloth_sim_step(
             topo: None,
             attrs: attrs.clone(),
         });
+    }
+
+    // Strictly O(K) localized Cloth Brush fast path when `radius > 0` and PBVH is valid!
+    if radius > 0.0 && pbvh.valid && !pbvh.leaves.is_empty() {
+        let mut hit_leaves = Vec::new();
+        pbvh.query_sphere(force_center, radius, &mut hit_leaves);
+        if hit_leaves.is_empty() {
+            return 0;
+        }
+        let mask_slice = attrs.active_sculpt_mask().filter(|m| m.len() == vc);
+        let r2 = radius * radius;
+        let mut global_to_local: HashMap<usize, usize> = HashMap::with_capacity(hit_leaves.len() * 128);
+        let mut local_verts: Vec<usize> = Vec::with_capacity(hit_leaves.len() * 128);
+        let mut local_inv_mass: Vec<f32> = Vec::with_capacity(hit_leaves.len() * 128);
+        let mut active_local: Vec<usize> = Vec::new();
+        let mut touched_leaves: Vec<u32> = Vec::new();
+
+        for &li in &hit_leaves {
+            let leaf = pbvh.leaves[li as usize];
+            let s = leaf.vert_start as usize;
+            let e = s + leaf.vert_count as usize;
+            let mut leaf_active = false;
+            for v in s..e {
+                let mf = mask_slice.map_or(1.0, |m| (1.0 - m[v]).max(0.0));
+                if mf <= 0.0 {
+                    continue;
+                }
+                let dx = geom.px[v] - force_center[0];
+                let dy = geom.py[v] - force_center[1];
+                let dz = geom.pz[v] - force_center[2];
+                let d2 = dx * dx + dy * dy + dz * dz;
+                if d2 <= r2 {
+                    let t = (d2 / r2).sqrt();
+                    let omt = 1.0 - t;
+                    let w = mf * omt * omt * (1.0 + 2.0 * t);
+                    if w > 1e-4 {
+                        let idx = local_verts.len();
+                        global_to_local.insert(v, idx);
+                        local_verts.push(v);
+                        local_inv_mass.push(w);
+                        active_local.push(idx);
+                        leaf_active = true;
+                    }
+                }
+            }
+            if leaf_active {
+                touched_leaves.push(li);
+            }
+        }
+        if active_local.is_empty() {
+            return 0;
+        }
+
+        // Extract unique edges touching at least one active vertex strictly from `hit_leaves` triangles!
+        let mut seen_edges: HashSet<(u32, u32)> = HashSet::with_capacity(active_local.len() * 3);
+        let mut constraints: Vec<(usize, usize, f32)> = Vec::with_capacity(active_local.len() * 3);
+        for &li in &touched_leaves {
+            for &tid in pbvh.leaf_tris_slice(li as usize) {
+                let tb = tid as usize * 3;
+                let tri = [geom.tri_indices[tb], geom.tri_indices[tb + 1], geom.tri_indices[tb + 2]];
+                for k in 0..3 {
+                    let a = tri[k];
+                    let b = tri[(k + 1) % 3];
+                    let ai = a as usize;
+                    let bi = b as usize;
+                    let la_opt = global_to_local.get(&ai).copied();
+                    let lb_opt = global_to_local.get(&bi).copied();
+                    if la_opt.is_none() && lb_opt.is_none() {
+                        continue;
+                    }
+                    let key = if a < b { (a, b) } else { (b, a) };
+                    if seen_edges.insert(key) {
+                        let la = la_opt.unwrap_or_else(|| {
+                            let idx = local_verts.len();
+                            global_to_local.insert(ai, idx);
+                            local_verts.push(ai);
+                            local_inv_mass.push(0.0);
+                            idx
+                        });
+                        let lb = lb_opt.unwrap_or_else(|| {
+                            let idx = local_verts.len();
+                            global_to_local.insert(bi, idx);
+                            local_verts.push(bi);
+                            local_inv_mass.push(0.0);
+                            idx
+                        });
+                        let rest = ((geom.px[bi] - geom.px[ai]).powi(2)
+                            + (geom.py[bi] - geom.py[ai]).powi(2)
+                            + (geom.pz[bi] - geom.pz[ai]).powi(2))
+                        .sqrt();
+                        constraints.push((la, lb, rest));
+                    }
+                }
+            }
+        }
+
+        let local_n = local_verts.len();
+        let steps = substeps.clamp(1, 16);
+        let dt = 1.0 / steps as f32;
+        let mut vx = vec![0.0f32; local_n];
+        let mut vy = vec![0.0f32; local_n];
+        let mut vz = vec![0.0f32; local_n];
+        let mut prev_x = vec![0.0f32; local_n];
+        let mut prev_y = vec![0.0f32; local_n];
+        let mut prev_z = vec![0.0f32; local_n];
+
+        for _ in 0..steps {
+            for &lv in &active_local {
+                let v = local_verts[lv];
+                prev_x[lv] = geom.px[v];
+                prev_y[lv] = geom.py[v];
+                prev_z[lv] = geom.pz[v];
+                let (fx, fy, fz) = match force_kind {
+                    ClothForceKind::Gravity => (force_dir[0] * strength, force_dir[1] * strength, force_dir[2] * strength),
+                    ClothForceKind::Inflate => (geom.nx[v] * strength, geom.ny[v] * strength, geom.nz[v] * strength),
+                    ClothForceKind::Expand => {
+                        let dx = geom.px[v] - force_center[0];
+                        let dy = geom.py[v] - force_center[1];
+                        let dz = geom.pz[v] - force_center[2];
+                        let l = (dx * dx + dy * dy + dz * dz).sqrt().max(1e-6);
+                        (dx / l * strength, dy / l * strength, dz / l * strength)
+                    }
+                    ClothForceKind::Pinch => {
+                        let dx = force_center[0] - geom.px[v];
+                        let dy = force_center[1] - geom.py[v];
+                        let dz = force_center[2] - geom.pz[v];
+                        (dx * strength, dy * strength, dz * strength)
+                    }
+                };
+                let w = local_inv_mass[lv];
+                vx[lv] = (vx[lv] + fx * dt) * 0.92;
+                vy[lv] = (vy[lv] + fy * dt) * 0.92;
+                vz[lv] = (vz[lv] + fz * dt) * 0.92;
+                geom.px[v] += vx[lv] * dt * w;
+                geom.py[v] += vy[lv] * dt * w;
+                geom.pz[v] += vz[lv] * dt * w;
+            }
+            for _ in 0..3 {
+                for &(la, lb, rest) in &constraints {
+                    let wa = local_inv_mass[la];
+                    let wb = local_inv_mass[lb];
+                    let wsum = wa + wb;
+                    if wsum <= 1e-8 {
+                        continue;
+                    }
+                    let a = local_verts[la];
+                    let b = local_verts[lb];
+                    let dx = geom.px[b] - geom.px[a];
+                    let dy = geom.py[b] - geom.py[a];
+                    let dz = geom.pz[b] - geom.pz[a];
+                    let len = (dx * dx + dy * dy + dz * dz).sqrt().max(1e-8);
+                    let corr = (len - rest) / (len * wsum) * 0.85;
+                    if wa > 0.0 {
+                        geom.px[a] += dx * corr * wa;
+                        geom.py[a] += dy * corr * wa;
+                        geom.pz[a] += dz * corr * wa;
+                    }
+                    if wb > 0.0 {
+                        geom.px[b] -= dx * corr * wb;
+                        geom.py[b] -= dy * corr * wb;
+                        geom.pz[b] -= dz * corr * wb;
+                    }
+                }
+            }
+            for &lv in &active_local {
+                let v = local_verts[lv];
+                vx[lv] = (geom.px[v] - prev_x[lv]) / dt;
+                vy[lv] = (geom.py[v] - prev_y[lv]) / dt;
+                vz[lv] = (geom.pz[v] - prev_z[lv]) / dt;
+            }
+        }
+
+        let mut dirty_ranges = Vec::with_capacity(touched_leaves.len());
+        let mut dirty_boundary_verts = Vec::new();
+        let flags = DirtyFlags::POSITIONS
+            .union(DirtyFlags::NORMALS)
+            .union(DirtyFlags::RENDER_PACKED);
+        for &li in &touched_leaves {
+            let leaf = pbvh.leaves[li as usize];
+            let s = leaf.vert_start as usize;
+            let e = s + leaf.vert_count as usize;
+            let mut aabb = crate::geometry::Aabb::EMPTY;
+            for v in s..e {
+                aabb.expand_point([geom.px[v], geom.py[v], geom.pz[v]]);
+            }
+            let bnd = pbvh.leaf_boundary_verts_slice(li as usize);
+            for &bv in bnd {
+                let bi = bv as usize;
+                aabb.expand_point([geom.px[bi], geom.py[bi], geom.pz[bi]]);
+            }
+            dirty_boundary_verts.extend_from_slice(bnd);
+            pbvh.set_leaf_aabb(li as usize, aabb);
+            dirty_ranges.push(crate::dirty::DirtyRange::new(leaf.vert_start, leaf.vert_count));
+            dirty.mark_vertex_range(leaf.vert_start, leaf.vert_count, flags);
+        }
+        pbvh.refit_hierarchy();
+        DirtyTracker::coalesce_ranges(&mut dirty_ranges);
+        let boundary_ranges = geom.recompute_normals_for_ranges_with_boundary(
+            &dirty_ranges,
+            &[],
+            Some(&dirty_boundary_verts),
+        );
+        let nrm_flags = DirtyFlags::NORMALS.union(DirtyFlags::RENDER_PACKED);
+        for br in boundary_ranges {
+            dirty.mark_vertex_range(br.start, br.count, nrm_flags);
+        }
+        return active_local.len() as u32;
     }
 
     // Collect active vertices and their incident edges + rest lengths.

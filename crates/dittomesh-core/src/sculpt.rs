@@ -169,6 +169,21 @@ impl SculptStroke {
         self.grab_leaves.clear();
     }
 
+    /// Restores pre-stroke vertex positions into a cloned `GeometryStore` before pushing a lazy
+    /// mid-stroke Dyntopo `FullSnapshot` so Ctrl+Z still reverts to exact stroke start.
+    pub fn restore_saved_pos_leaves_into(&self, geom: &mut GeometryStore) {
+        let vc = geom.vertex_count();
+        for delta in self.saved_pos_leaves.values() {
+            let s = delta.start as usize;
+            let e = s + delta.count as usize;
+            if e <= vc && delta.px.len() == delta.count as usize {
+                geom.px[s..e].copy_from_slice(&delta.px);
+                geom.py[s..e].copy_from_slice(&delta.py);
+                geom.pz[s..e].copy_from_slice(&delta.pz);
+            }
+        }
+    }
+
     /// Commits the stroke's O(touched) delta to the undo stack and resets stroke buffers.
     pub fn end(&mut self, undo: &mut UndoStack) {
         if !self.active {
@@ -311,16 +326,18 @@ impl SculptStroke {
             }
             total_leaves += hit_leaves.len() as u32;
 
-            let effective_auto_mask: Option<Vec<f32>> = if self.auto_mask_flags.0 != 0
+            let effective_auto_mask: Option<Vec<Vec<f32>>> = if self.auto_mask_flags.0 != 0
                 && !matches!(params.kind, BrushKind::Mask | BrushKind::FaceSet)
             {
                 let seed_vert = closest_vertex_in_leaves(geom, pbvh, &hit_leaves, c);
                 let active_face_set = seed_vert
                     .map(|sv| seed_vertex_face_set(geom, attrs, sv))
                     .unwrap_or(0);
-                crate::sculpt_filters::compute_auto_mask(
+                crate::sculpt_filters::compute_auto_mask_for_leaves(
                     geom,
                     attrs,
+                    pbvh,
+                    &hit_leaves,
                     self.auto_mask_flags,
                     seed_vert,
                     n_hint,
@@ -352,16 +369,27 @@ impl SculptStroke {
                 if params.kind == BrushKind::PaintSmear {
                     geom.ensure_adjacency();
                 }
-                let mask_copy = effective_auto_mask
-                    .clone()
-                    .or_else(|| attrs.active_sculpt_mask().map(|m| m.to_vec()));
+                let leaf_masks_vp: Option<Vec<Vec<f32>>> = effective_auto_mask.or_else(|| {
+                    attrs.active_sculpt_mask().filter(|m| m.len() == vc).map(|m| {
+                        hit_leaves
+                            .iter()
+                            .map(|&li| {
+                                let leaf = pbvh.leaves[li as usize];
+                                let s = leaf.vert_start as usize;
+                                m[s..s + leaf.vert_count as usize].to_vec()
+                            })
+                            .collect()
+                    })
+                });
                 if let Some(AttrColumn::Vec4(cols)) = attrs.get_mut(AttrDomain::Vertex, semantic::COLOR0) {
-                    for &li in &hit_leaves {
+                    for (l_idx, &li) in hit_leaves.iter().enumerate() {
                         let leaf = pbvh.leaves[li as usize];
                         let s = leaf.vert_start as usize;
                         let cnt = leaf.vert_count as usize;
+                        let lmask = leaf_masks_vp.as_ref().map(|lm| lm[l_idx].as_slice());
                         let mut leaf_mod = 0u32;
-                        for v in s..(s + cnt) {
+                        for k in 0..cnt {
+                            let v = s + k;
                             let dx = geom.px[v] - c[0];
                             let dy = geom.py[v] - c[1];
                             let dz = geom.pz[v] - c[2];
@@ -369,7 +397,7 @@ impl SculptStroke {
                             if t_sq >= 1.0 { continue; }
                             let t = t_sq.sqrt();
                             let f = (1.0 - t) * (1.0 - t) * (1.0 + 2.0 * t);
-                            let mf = mask_copy.as_ref().map_or(1.0, |m| (1.0 - m[v]).max(0.0));
+                            let mf = lmask.map_or(1.0, |m| (1.0 - m[k]).max(0.0));
                             let alpha = f * mf * str_c;
                             if alpha <= 0.0 { continue; }
                             if params.kind == BrushKind::VertexPaint {
@@ -936,7 +964,7 @@ fn seed_vertex_face_set(geom: &mut GeometryStore, attrs: &AttributeStore, seed_v
 fn dispatch_leaves_parallel(
     geom: &mut GeometryStore,
     attrs: &AttributeStore,
-    override_mask: Option<&[f32]>,
+    override_leaf_masks: Option<&[Vec<f32>]>,
     pbvh: &Pbvh,
     hit_leaves: &[u32],
     saved_pos: &HashMap<u32, LeafPosDelta>,
@@ -952,8 +980,8 @@ fn dispatch_leaves_parallel(
     disp_strength: f32,
 ) -> Vec<ZigAabbResult> {
     let r2 = params.radius * params.radius;
-    let mask_ptr_addr = override_mask
-        .or_else(|| attrs.active_sculpt_mask())
+    let base_mask_ptr_addr = attrs
+        .active_sculpt_mask()
         .filter(|m| m.len() == geom.vertex_count())
         .map_or(0usize, |m| m.as_ptr() as usize);
 
@@ -969,6 +997,8 @@ fn dispatch_leaves_parallel(
         let vt_off = geom.adjacency.vert_tri_offsets.as_ptr() as usize;
         let vt_ids = geom.adjacency.vert_tris.as_ptr() as usize;
         let is_slide = params.kind == BrushKind::SlideRelax;
+        // When per-leaf auto-mask override is active, Zig computes unmasked target and we blend by (1 - leaf_mask) below!
+        let zig_mask_ptr = if override_leaf_masks.is_some() { 0usize } else { base_mask_ptr_addr };
 
         let mut slabs: Vec<(Vec<f32>, Vec<f32>, Vec<f32>, ZigAabbResult)> = hit_leaves
             .iter()
@@ -996,7 +1026,7 @@ fn dispatch_leaves_parallel(
                             dx.as_mut_ptr(),
                             dy.as_mut_ptr(),
                             dz.as_mut_ptr(),
-                            mask_ptr_addr as *const f32,
+                            zig_mask_ptr as *const f32,
                             tri_ptr as *const u32,
                             vt_off as *const u32,
                             vt_ids as *const u32,
@@ -1017,7 +1047,7 @@ fn dispatch_leaves_parallel(
                             dx.as_mut_ptr(),
                             dy.as_mut_ptr(),
                             dz.as_mut_ptr(),
-                            mask_ptr_addr as *const f32,
+                            zig_mask_ptr as *const f32,
                             tri_ptr as *const u32,
                             vt_off as *const u32,
                             vt_ids as *const u32,
@@ -1041,12 +1071,45 @@ fn dispatch_leaves_parallel(
             let s = leaf.vert_start as usize;
             let cnt = leaf.vert_count as usize;
             let (dx, dy, dz, res) = &slabs[idx];
+            let mut out_res = *res;
             if res.modified_count > 0 {
-                geom.px[s..s + cnt].copy_from_slice(dx);
-                geom.py[s..s + cnt].copy_from_slice(dy);
-                geom.pz[s..s + cnt].copy_from_slice(dz);
+                if let Some(lmasks) = override_leaf_masks {
+                    let lm = &lmasks[idx];
+                    let mut aabb = Aabb::EMPTY;
+                    let mut mod_cnt = 0u32;
+                    for k in 0..cnt {
+                        let v = s + k;
+                        let mf = (1.0 - lm[k]).clamp(0.0, 1.0);
+                        if mf > 0.0 {
+                            let nx = geom.px[v] + (dx[k] - geom.px[v]) * mf;
+                            let ny = geom.py[v] + (dy[k] - geom.py[v]) * mf;
+                            let nz = geom.pz[v] + (dz[k] - geom.pz[v]) * mf;
+                            if nx != geom.px[v] || ny != geom.py[v] || nz != geom.pz[v] {
+                                geom.px[v] = nx;
+                                geom.py[v] = ny;
+                                geom.pz[v] = nz;
+                                mod_cnt += 1;
+                            }
+                        }
+                        aabb.expand_point([geom.px[v], geom.py[v], geom.pz[v]]);
+                    }
+                    out_res = ZigAabbResult {
+                        min_x: aabb.min[0],
+                        min_y: aabb.min[1],
+                        min_z: aabb.min[2],
+                        max_x: aabb.max[0],
+                        max_y: aabb.max[1],
+                        max_z: aabb.max[2],
+                        modified_count: mod_cnt,
+                        _pad: 0,
+                    };
+                } else {
+                    geom.px[s..s + cnt].copy_from_slice(dx);
+                    geom.py[s..s + cnt].copy_from_slice(dy);
+                    geom.pz[s..s + cnt].copy_from_slice(dz);
+                }
             }
-            results.push(*res);
+            results.push(out_res);
         }
         return results;
     }
@@ -1059,7 +1122,7 @@ fn dispatch_leaves_parallel(
     let ny_base = geom.ny.as_ptr() as usize;
     let nz_base = geom.nz.as_ptr() as usize;
 
-    let run_leaf = |li: u32| -> ZigAabbResult {
+    let run_leaf = |idx: usize, li: u32| -> ZigAabbResult {
         let leaf = pbvh.leaves[li as usize];
         let s = leaf.vert_start as usize;
         let cnt = leaf.vert_count as usize;
@@ -1067,8 +1130,10 @@ fn dispatch_leaves_parallel(
             let px = (px_base as *mut f32).add(s);
             let py = (py_base as *mut f32).add(s);
             let pz = (pz_base as *mut f32).add(s);
-            let mask = if mask_ptr_addr != 0 {
-                (mask_ptr_addr as *const f32).add(s)
+            let mask = if let Some(lmasks) = override_leaf_masks {
+                lmasks[idx].as_ptr()
+            } else if base_mask_ptr_addr != 0 {
+                (base_mask_ptr_addr as *const f32).add(s)
             } else {
                 std::ptr::null()
             };
@@ -1361,7 +1426,7 @@ fn dispatch_leaves_parallel(
     let res_ptr = results.as_mut_ptr() as usize;
     parallel_for(hit_leaves.len(), 8, |beg, end| {
         for idx in beg..end {
-            let r = run_leaf(hit_leaves[idx]);
+            let r = run_leaf(idx, hit_leaves[idx]);
             unsafe { *(res_ptr as *mut ZigAabbResult).add(idx) = r };
         }
     });

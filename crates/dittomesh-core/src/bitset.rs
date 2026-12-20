@@ -83,6 +83,22 @@ impl BitSet {
     }
 
     #[inline]
+    pub fn swap_remove(&mut self, idx: usize) {
+        if idx >= self.len {
+            return;
+        }
+        let last = self.len - 1;
+        if idx != last {
+            let v = self.get(last);
+            self.set(idx, v);
+        }
+        self.set(last, false);
+        self.len = last;
+        let new_words = self.len.div_ceil(64);
+        self.words.truncate(new_words);
+    }
+
+    #[inline]
     pub fn get(&self, idx: usize) -> bool {
         if idx >= self.len {
             return false;

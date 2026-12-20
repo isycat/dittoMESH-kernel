@@ -1741,6 +1741,10 @@ pub struct MaterialLayerStack {
     uv_strict_inside: Vec<u8>,
     uv_seam_pairs: Vec<UvSeamPair>,
     uv_gutter_key: (usize, usize, u64),
+    /// Cached expanded per-triangle-corner UVs when a mesh uses HalfEdge-indexed Corner UVs (`len != tc * 3`),
+    /// eliminating O(N) `extract_triangle_uvs()` allocations on every 3D paint dab/ribbon!
+    cached_tri_uvs: Vec<[f32; 2]>,
+    cached_tri_uvs_key: (usize, usize, u64),
     /// Active multi-dab interactive paint stroke recorder (flushed into one atomic `MaterialUndoPatch` on stroke end).
     stroke_undo: Option<ActivePaintStrokeUndo>,
     /// Per-symmetry-copy FIXED stroke-start tangent anchors for zero-drift `BrushAligned` strokes.
@@ -1825,6 +1829,8 @@ impl MaterialLayerStack {
             uv_strict_inside: Vec::new(),
             uv_seam_pairs: Vec::new(),
             uv_gutter_key: (0, 0, 0),
+            cached_tri_uvs: Vec::new(),
+            cached_tri_uvs_key: (0, 0, 0),
             stroke_undo: None,
             stroke_anchors: Vec::new(),
             brush_alignment: BrushAlignment::ModelAligned,
@@ -1923,24 +1929,16 @@ impl MaterialLayerStack {
         Some(out)
     }
 
-    /// Builds and caches a 6-pixel outward UV seam gutter source map for `mesh` so every UV island
-    /// border texel copies exact composited PBR channels into its adjacent gutter (zero white seam lines).
-    pub fn sync_uv_gutter(&mut self, mesh: &Mesh) {
+    /// O(1) UV fingerprint (64 strided samples directly on raw Corner/Vertex UV0, zero full-mesh copy).
+    fn uv_fingerprint(mesh: &Mesh) -> (usize, usize, u64) {
         let tc = mesh.geom.tri_count();
         let vc = mesh.geom.vertex_count();
-        if tc == 0 || vc == 0 {
-            return;
-        }
-        let corner_uvs = mesh.attrs.get_vec2(AttrDomain::Corner, semantic::UV0).filter(|u| u.len() == tc * 3);
-        let vert_uvs = mesh.attrs.get_vec2(AttrDomain::Vertex, semantic::UV0);
-        let fallback_uvs = if corner_uvs.is_none() && vert_uvs.is_none() {
-            Some(mesh.extract_triangle_uvs())
-        } else {
-            None
-        };
-        let uv_slice = corner_uvs.or(fallback_uvs.as_deref());
+        let raw_corner = mesh.attrs.get_vec2(AttrDomain::Corner, semantic::UV0).filter(|u| !u.is_empty());
+        let raw_vert = mesh.attrs.get_vec2(AttrDomain::Vertex, semantic::UV0).filter(|u| !u.is_empty());
+        let sample_slice: &[[f32; 2]] = raw_corner.or(raw_vert).unwrap_or(&[]);
         let mut h_val: u64 = 0xcbf2_9ce4_8422_2325;
-        let sample_slice: &[[f32; 2]] = uv_slice.or(vert_uvs).unwrap_or(&[]);
+        h_val = (h_val ^ (sample_slice.len() as u64)).wrapping_mul(0x100_0000_01b3);
+        h_val = (h_val ^ (if raw_corner.is_some() { 1u64 } else { 0u64 })).wrapping_mul(0x100_0000_01b3);
         if !sample_slice.is_empty() {
             let stride = (sample_slice.len() / 64).max(1);
             let mut idx = 0usize;
@@ -1954,11 +1952,53 @@ impl MaterialLayerStack {
             h_val = (h_val ^ (last[0].to_bits() as u64)).wrapping_mul(0x100_0000_01b3);
             h_val = (h_val ^ (last[1].to_bits() as u64)).wrapping_mul(0x100_0000_01b3);
         }
-        let key = (vc, tc, h_val);
-        let total = (self.width as usize) * (self.height as usize);
-        if self.uv_gutter_key == key && self.uv_gutter_source.len() == total {
+        (vc, tc, h_val)
+    }
+
+    /// Lazily caches expanded per-triangle UVs ONLY for meshes whose Corner UV0 is HalfEdge-indexed (`len != tc * 3`).
+    fn ensure_cached_tri_uvs(&mut self, mesh: &Mesh) {
+        let tc = mesh.geom.tri_count();
+        if tc == 0 {
+            self.cached_tri_uvs.clear();
+            self.cached_tri_uvs_key = (0, 0, 0);
             return;
         }
+        let raw_corner = mesh.attrs.get_vec2(AttrDomain::Corner, semantic::UV0).filter(|u| !u.is_empty());
+        let needs_expand = raw_corner.is_some_and(|u| u.len() != tc * 3);
+        if !needs_expand {
+            if !self.cached_tri_uvs.is_empty() {
+                self.cached_tri_uvs.clear();
+                self.cached_tri_uvs_key = (0, 0, 0);
+            }
+            return;
+        }
+        let key = Self::uv_fingerprint(mesh);
+        if self.cached_tri_uvs_key == key && self.cached_tri_uvs.len() == tc * 3 {
+            return;
+        }
+        self.cached_tri_uvs = mesh.extract_triangle_uvs();
+        self.cached_tri_uvs_key = key;
+    }
+
+    /// Builds and caches a 6-pixel outward UV seam gutter source map for `mesh` so every UV island
+    /// border texel copies exact composited PBR channels into its adjacent gutter (zero white seam lines).
+    pub fn sync_uv_gutter(&mut self, mesh: &Mesh) {
+        let tc = mesh.geom.tri_count();
+        let vc = mesh.geom.vertex_count();
+        if tc == 0 || vc == 0 {
+            return;
+        }
+        let key = Self::uv_fingerprint(mesh);
+        let total = (self.width as usize) * (self.height as usize);
+        if self.uv_gutter_key == key && self.uv_gutter_source.len() == total {
+            self.ensure_cached_tri_uvs(mesh);
+            return;
+        }
+        self.ensure_cached_tri_uvs(mesh);
+        let corner_uvs = mesh.attrs.get_vec2(AttrDomain::Corner, semantic::UV0).filter(|u| u.len() == tc * 3);
+        let vert_uvs = mesh.attrs.get_vec2(AttrDomain::Vertex, semantic::UV0);
+        let cached_opt = (self.cached_tri_uvs.len() == tc * 3).then_some(self.cached_tri_uvs.as_slice());
+        let uv_slice = corner_uvs.or(cached_opt);
         self.uv_gutter_key = key;
         let w = self.width;
         let h = self.height;
@@ -3070,6 +3110,8 @@ impl MaterialLayerStack {
         let eff_front_face = brush.front_face_normal.or(self.brush_front_face);
         let eff_front_dot = if brush.front_face_normal.is_some() { brush.front_face_min_dot } else { 0.05 };
         let strict_inside_ref = self.uv_strict_inside.as_slice();
+        let cached_tri_uvs_ref = (self.cached_tri_uvs.len() == mesh.geom.tri_count() * 3)
+            .then_some(self.cached_tri_uvs.as_slice());
         let Some(layer) = find_layer_mut(&mut self.layers, layer_id) else {
             if stroke_undo.is_some() {
                 self.stroke_undo = stroke_undo;
@@ -3119,10 +3161,8 @@ impl MaterialLayerStack {
             }
         }
 
-        let tc = mesh.geom.tri_count();
-        let has_corner_uvs = mesh.attrs.get_vec2(AttrDomain::Corner, semantic::UV0).is_some_and(|u| u.len() == tc * 3);
-        let fallback_uvs = if has_corner_uvs { None } else { Some(mesh.extract_triangle_uvs()) };
         let bvh_ref = mesh.ray_bvh.is_valid().then_some(&mesh.ray_bvh);
+        let pbvh_ref = (mesh.pbvh.valid && !mesh.pbvh.leaves.is_empty()).then_some(&mesh.pbvh);
         let reset_frames = stroke_anchors.len() != centers.len();
         if reset_frames {
             stroke_anchors.clear();
@@ -3135,7 +3175,7 @@ impl MaterialLayerStack {
             let anchor = if ci < stroke_anchors.len() {
                 stroke_anchors[ci]
             } else {
-                let local_n = estimate_local_surface_normal(&mesh.geom, bvh_ref, cpos, brush.radius);
+                let local_n = estimate_local_surface_normal(&mesh.geom, bvh_ref, pbvh_ref, cpos, brush.radius);
                 let init = init_anchor_frame(cpos, local_n);
                 stroke_anchors.push(init);
                 init
@@ -3143,8 +3183,9 @@ impl MaterialLayerStack {
             let (hits, rect) = rasterize_3d_dab_generic(
                 &mesh.geom,
                 &mesh.attrs,
-                fallback_uvs.as_deref(),
+                cached_tri_uvs_ref,
                 bvh_ref,
+                pbvh_ref,
                 strict_inside_ref,
                 w,
                 h,
@@ -3405,9 +3446,10 @@ impl MaterialLayerStack {
             }
         }
         let bvh_ref = mesh.ray_bvh.is_valid().then_some(&mesh.ray_bvh);
+        let pbvh_ref = (mesh.pbvh.valid && !mesh.pbvh.leaves.is_empty()).then_some(&mesh.pbvh);
         let mesh_diag = (ext[0] * ext[0] + ext[1] * ext[1] + ext[2] * ext[2]).sqrt().max(1e-3);
         let src_mid = points[points.len() / 2];
-        let src_surf_n = estimate_local_surface_normal(&mesh.geom, bvh_ref, src_mid, r.max(mesh_diag * 0.025));
+        let src_surf_n = estimate_local_surface_normal(&mesh.geom, bvh_ref, pbvh_ref, src_mid, r.max(mesh_diag * 0.025));
         let src_surf_ok = (src_surf_n[0] * src_surf_n[0] + src_surf_n[1] * src_surf_n[1] + src_surf_n[2] * src_surf_n[2]) > 0.25;
         let proj_base_n = if src_surf_ok { Some(src_surf_n) } else { eff_front_face };
 
@@ -3472,19 +3514,16 @@ impl MaterialLayerStack {
         let tc = mesh.geom.tri_count();
         let corner_uvs = mesh.attrs.get_vec2(AttrDomain::Corner, semantic::UV0).filter(|u| u.len() == tc * 3);
         let vert_uvs = mesh.attrs.get_vec2(AttrDomain::Vertex, semantic::UV0);
-        let fallback_uvs = if corner_uvs.is_some() || vert_uvs.is_some() {
-            None
-        } else {
-            Some(mesh.extract_triangle_uvs())
-        };
+        let cached_tri_uvs_opt = (self.cached_tri_uvs.len() == tc * 3).then_some(self.cached_tri_uvs.as_slice());
         let group_slices: Vec<&[[f32; 3]]> = sym_groups.iter().map(|v| v.as_slice()).collect();
 
         let mut scratch = std::mem::take(&mut self.ribbon_scratch);
         bin_ribbon_triangles_by_uv_tile(
             &mesh.geom,
             &mesh.attrs,
-            fallback_uvs.as_deref(),
+            cached_tri_uvs_opt,
             bvh_ref,
+            pbvh_ref,
             w,
             h,
             udim_cols,
@@ -3511,7 +3550,7 @@ impl MaterialLayerStack {
             stroke_anchors.clear();
             for grp in &sym_groups {
                 let c0 = grp[0];
-                let local_n = estimate_local_surface_normal(&mesh.geom, bvh_ref, c0, r);
+                let local_n = estimate_local_surface_normal(&mesh.geom, bvh_ref, pbvh_ref, c0, r);
                 stroke_anchors.push(init_anchor_frame(c0, local_n));
             }
         }
@@ -3520,7 +3559,7 @@ impl MaterialLayerStack {
             for gi in 1..group_normals.len() {
                 if group_normals[gi].is_none() {
                     let mid_pt = sym_groups[gi][sym_groups[gi].len() / 2];
-                    let ln = estimate_local_surface_normal(&mesh.geom, bvh_ref, mid_pt, r);
+                    let ln = estimate_local_surface_normal(&mesh.geom, bvh_ref, pbvh_ref, mid_pt, r);
                     let len2 = ln[0] * ln[0] + ln[1] * ln[1] + ln[2] * ln[2];
                     group_normals[gi] = if len2 > 0.25 { Some(ln) } else { None };
                 }
@@ -3570,7 +3609,9 @@ impl MaterialLayerStack {
         let su_touched_ro: &[u64] = stroke_undo.as_ref().map_or(&[], |u| u.touched.as_slice());
 
         let geom = &mesh.geom;
-        let effective_cu = fallback_uvs.as_deref().filter(|u| u.len() == tc * 3).or(corner_uvs);
+        let effective_cu = corner_uvs.or_else(|| {
+            (self.cached_tri_uvs.len() == tc * 3).then_some(self.cached_tri_uvs.as_slice())
+        });
         let active_ref = &scratch.active_tiles;
         let bins_ref = &scratch.tile_bins;
         let anchors_ref = &stroke_anchors;
@@ -4171,12 +4212,15 @@ impl MaterialLayerStack {
         stencil_rgba: Option<&[u8]>,
         brush: MultiChannelBrush,
     ) -> u32 {
+        self.ensure_cached_tri_uvs(mesh);
         let w = self.width;
         let h = self.height;
         let udim_cols = self.udim_cols;
         let udim_rows = self.udim_rows;
         let face_group_filter = self.active_face_group;
         let strict_inside_ref = self.uv_strict_inside.as_slice();
+        let cached_tri_uvs_ref = (self.cached_tri_uvs.len() == mesh.geom.tri_count() * 3)
+            .then_some(self.cached_tri_uvs.as_slice());
         let alpha_stamp = self.brush_alpha.clone();
         let mut stroke_undo = if self.stroke_undo.as_ref().map(|u| u.layer_id) == Some(layer_id) {
             self.stroke_undo.take()
@@ -4200,10 +4244,8 @@ impl MaterialLayerStack {
         if brush.channels.contains(PbrChannelMask::EMISSIVE) {
             channels.emissive.ensure_allocated(PbrTextureSet::DEFAULT_EMISSIVE);
         }
-        let tc = mesh.geom.tri_count();
-        let has_corner_uvs = mesh.attrs.get_vec2(AttrDomain::Corner, semantic::UV0).is_some_and(|u| u.len() == tc * 3);
-        let fallback_uvs = if has_corner_uvs { None } else { Some(mesh.extract_triangle_uvs()) };
         let bvh_ref = mesh.ray_bvh.is_valid().then_some(&mesh.ray_bvh);
+        let pbvh_ref = (mesh.pbvh.valid && !mesh.pbvh.leaves.is_empty()).then_some(&mesh.pbvh);
         let right = normalize3(cam_right);
         let up = normalize3(cam_up);
         let inv_scale = 1.0 / stencil_scale.max(1e-3);
@@ -4235,8 +4277,9 @@ impl MaterialLayerStack {
         let (hits, rect) = rasterize_3d_dab_generic(
             &mesh.geom,
             &mesh.attrs,
-            fallback_uvs.as_deref(),
+            cached_tri_uvs_ref,
             bvh_ref,
+            pbvh_ref,
             strict_inside_ref,
             w,
             h,
@@ -4429,6 +4472,8 @@ impl MaterialLayerStack {
         let face_group_filter = self.active_face_group;
         let def_val = self.custom_channels.get(channel_name).map(|s| s.default_value).unwrap_or([0.0, 0.0, 0.0, 1.0]);
         let strict_inside_ref = self.uv_strict_inside.as_slice();
+        let cached_tri_uvs_ref = (self.cached_tri_uvs.len() == mesh.geom.tri_count() * 3)
+            .then_some(self.cached_tri_uvs.as_slice());
         let Some(layer) = find_layer_mut(&mut self.layers, layer_id) else { return 0; };
         let MaterialLayerKind::Paint { channels, paint_alpha } = &mut layer.kind else { return 0; };
         let channels = std::sync::Arc::make_mut(channels);
@@ -4437,16 +4482,15 @@ impl MaterialLayerStack {
             .custom
             .entry(channel_name.to_string())
             .or_insert_with(|| Tex2D::new(w, h, [def_val[0], def_val[1], def_val[2], 0.0]));
-        let tc = mesh.geom.tri_count();
-        let has_corner_uvs = mesh.attrs.get_vec2(AttrDomain::Corner, semantic::UV0).is_some_and(|u| u.len() == tc * 3);
-        let fallback_uvs = if has_corner_uvs { None } else { Some(mesh.extract_triangle_uvs()) };
         let bvh_ref = mesh.ray_bvh.is_valid().then_some(&mesh.ray_bvh);
+        let pbvh_ref = (mesh.pbvh.valid && !mesh.pbvh.leaves.is_empty()).then_some(&mesh.pbvh);
         let _ = paint_alpha;
         let (hits, rect) = rasterize_3d_dab_generic(
             &mesh.geom,
             &mesh.attrs,
-            fallback_uvs.as_deref(),
+            cached_tri_uvs_ref,
             bvh_ref,
+            pbvh_ref,
             strict_inside_ref,
             w,
             h,
@@ -5147,6 +5191,8 @@ impl MaterialLayerStack {
         let udim_rows = self.udim_rows;
         let face_group_filter = self.active_face_group;
         let strict_inside_ref = self.uv_strict_inside.as_slice();
+        let cached_tri_uvs_ref = (self.cached_tri_uvs.len() == mesh.geom.tri_count() * 3)
+            .then_some(self.cached_tri_uvs.as_slice());
         let Some(layer) = find_layer_mut(&mut self.layers, layer_id) else { return 0; };
         let MaterialLayerKind::Paint { channels, paint_alpha } = &mut layer.kind else { return 0; };
         let channels = std::sync::Arc::make_mut(channels);
@@ -5155,15 +5201,14 @@ impl MaterialLayerStack {
             channels.emissive.ensure_allocated(PbrTextureSet::DEFAULT_EMISSIVE);
         }
 
-        let tc = mesh.geom.tri_count();
-        let has_corner_uvs = mesh.attrs.get_vec2(AttrDomain::Corner, semantic::UV0).is_some_and(|u| u.len() == tc * 3);
-        let fallback_uvs = if has_corner_uvs { None } else { Some(mesh.extract_triangle_uvs()) };
         let bvh_ref = mesh.ray_bvh.is_valid().then_some(&mesh.ray_bvh);
+        let pbvh_ref = (mesh.pbvh.valid && !mesh.pbvh.leaves.is_empty()).then_some(&mesh.pbvh);
         let (hits, rect) = rasterize_3d_dab_generic(
             &mesh.geom,
             &mesh.attrs,
-            fallback_uvs.as_deref(),
+            cached_tri_uvs_ref,
             bvh_ref,
+            pbvh_ref,
             strict_inside_ref,
             w,
             h,
@@ -5400,6 +5445,8 @@ impl MaterialLayerStack {
             None
         };
         let strict_inside_ref = self.uv_strict_inside.as_slice();
+        let cached_tri_uvs_ref = (self.cached_tri_uvs.len() == mesh.geom.tri_count() * 3)
+            .then_some(self.cached_tri_uvs.as_slice());
         let Some(layer) = find_layer_mut(&mut self.layers, layer_id) else { return 0; };
         let MaterialLayerKind::Paint { channels, paint_alpha } = &mut layer.kind else { return 0; };
         let channels = std::sync::Arc::make_mut(channels);
@@ -5410,16 +5457,15 @@ impl MaterialLayerStack {
 
         // O(dirty) zero-full-clone undo capture: saves ONLY the pixels actually modified by this dab!
         let mut undo_saved: HashMap<usize, SavedPaintPixel> = HashMap::new();
-        let tc = mesh.geom.tri_count();
-        let has_corner_uvs = mesh.attrs.get_vec2(AttrDomain::Corner, semantic::UV0).is_some_and(|u| u.len() == tc * 3);
-        let fallback_uvs = if has_corner_uvs { None } else { Some(mesh.extract_triangle_uvs()) };
         let bvh_ref = mesh.ray_bvh.is_valid().then_some(&mesh.ray_bvh);
+        let pbvh_ref = (mesh.pbvh.valid && !mesh.pbvh.leaves.is_empty()).then_some(&mesh.pbvh);
         let inv_r = 1.0 / brush.radius.max(1e-5);
         let (hits, rect) = rasterize_3d_dab_generic(
             &mesh.geom,
             &mesh.attrs,
-            fallback_uvs.as_deref(),
+            cached_tri_uvs_ref,
             bvh_ref,
+            pbvh_ref,
             strict_inside_ref,
             w,
             h,
@@ -6515,6 +6561,8 @@ impl MaterialLayerStack {
         };
 
         let strict_inside_ref = self.uv_strict_inside.as_slice();
+        let cached_tri_uvs_ref = (self.cached_tri_uvs.len() == mesh.geom.tri_count() * 3)
+            .then_some(self.cached_tri_uvs.as_slice());
         let Some(layer) = find_layer_mut(&mut self.layers, layer_id) else {
             self.stroke_anchors = stroke_anchors;
             return 0;
@@ -6567,10 +6615,8 @@ impl MaterialLayerStack {
             }
         }
 
-        let tc = mesh.geom.tri_count();
-        let has_corner_uvs = mesh.attrs.get_vec2(AttrDomain::Corner, semantic::UV0).is_some_and(|u| u.len() == tc * 3);
-        let fallback_uvs = if has_corner_uvs { None } else { Some(mesh.extract_triangle_uvs()) };
         let bvh_ref = mesh.ray_bvh.is_valid().then_some(&mesh.ray_bvh);
+        let pbvh_ref = (mesh.pbvh.valid && !mesh.pbvh.leaves.is_empty()).then_some(&mesh.pbvh);
         if stroke_anchors.len() != centers.len() {
             stroke_anchors.clear();
         }
@@ -6580,7 +6626,7 @@ impl MaterialLayerStack {
             let anchor = if ci < stroke_anchors.len() {
                 stroke_anchors[ci]
             } else {
-                let local_n = estimate_local_surface_normal(&mesh.geom, bvh_ref, cpos, radius);
+                let local_n = estimate_local_surface_normal(&mesh.geom, bvh_ref, pbvh_ref, cpos, radius);
                 let init = init_anchor_frame(cpos, local_n);
                 stroke_anchors.push(init);
                 init
@@ -6588,8 +6634,9 @@ impl MaterialLayerStack {
             let (hits, rect) = rasterize_3d_dab_generic(
                 &mesh.geom,
                 &mesh.attrs,
-                fallback_uvs.as_deref(),
+                cached_tri_uvs_ref,
                 bvh_ref,
+                pbvh_ref,
                 strict_inside_ref,
                 w,
                 h,
@@ -6717,11 +6764,12 @@ impl MaterialLayerStack {
             }
         }
         let bvh_ref = mesh.ray_bvh.is_valid().then_some(&mesh.ray_bvh);
+        let pbvh_ref = (mesh.pbvh.valid && !mesh.pbvh.leaves.is_empty()).then_some(&mesh.pbvh);
         let ext = mesh.geom.aabb.extent();
         let aabb_center = mesh.geom.aabb.center();
         let mesh_diag = (ext[0] * ext[0] + ext[1] * ext[1] + ext[2] * ext[2]).sqrt().max(1e-3);
         let src_mid = points[points.len() / 2];
-        let src_surf_n = estimate_local_surface_normal(&mesh.geom, bvh_ref, src_mid, r.max(mesh_diag * 0.025));
+        let src_surf_n = estimate_local_surface_normal(&mesh.geom, bvh_ref, pbvh_ref, src_mid, r.max(mesh_diag * 0.025));
         let src_surf_ok = (src_surf_n[0] * src_surf_n[0] + src_surf_n[1] * src_surf_n[1] + src_surf_n[2] * src_surf_n[2]) > 0.25;
         let proj_base_n = if src_surf_ok { Some(src_surf_n) } else { front_face };
 
@@ -6786,19 +6834,16 @@ impl MaterialLayerStack {
         let tc = mesh.geom.tri_count();
         let corner_uvs = mesh.attrs.get_vec2(AttrDomain::Corner, semantic::UV0).filter(|u| u.len() == tc * 3);
         let vert_uvs = mesh.attrs.get_vec2(AttrDomain::Vertex, semantic::UV0);
-        let fallback_uvs = if corner_uvs.is_some() || vert_uvs.is_some() {
-            None
-        } else {
-            Some(mesh.extract_triangle_uvs())
-        };
+        let cached_tri_uvs_opt = (self.cached_tri_uvs.len() == tc * 3).then_some(self.cached_tri_uvs.as_slice());
         let group_slices: Vec<&[[f32; 3]]> = sym_groups.iter().map(|v| v.as_slice()).collect();
 
         let mut scratch = std::mem::take(&mut self.ribbon_scratch);
         bin_ribbon_triangles_by_uv_tile(
             &mesh.geom,
             &mesh.attrs,
-            fallback_uvs.as_deref(),
+            cached_tri_uvs_opt,
             bvh_ref,
+            pbvh_ref,
             w,
             h,
             udim_cols,
@@ -6815,7 +6860,7 @@ impl MaterialLayerStack {
             stroke_anchors.clear();
             for grp in &sym_groups {
                 let c0 = grp[0];
-                let local_n = estimate_local_surface_normal(&mesh.geom, bvh_ref, c0, r);
+                let local_n = estimate_local_surface_normal(&mesh.geom, bvh_ref, pbvh_ref, c0, r);
                 stroke_anchors.push(init_anchor_frame(c0, local_n));
             }
         }
@@ -6824,7 +6869,7 @@ impl MaterialLayerStack {
             for gi in 1..group_normals.len() {
                 if group_normals[gi].is_none() {
                     let mid_pt = sym_groups[gi][sym_groups[gi].len() / 2];
-                    let ln = estimate_local_surface_normal(&mesh.geom, bvh_ref, mid_pt, r);
+                    let ln = estimate_local_surface_normal(&mesh.geom, bvh_ref, pbvh_ref, mid_pt, r);
                     let len2 = ln[0] * ln[0] + ln[1] * ln[1] + ln[2] * ln[2];
                     group_normals[gi] = if len2 > 0.25 { Some(ln) } else { None };
                 }
@@ -6923,7 +6968,9 @@ impl MaterialLayerStack {
         let bmp_p = bmp.data.as_mut_ptr() as usize;
         let th_p = scratch.tile_hits.as_mut_ptr() as usize;
         let geom = &mesh.geom;
-        let effective_cu = fallback_uvs.as_deref().filter(|u| u.len() == tc * 3).or(corner_uvs);
+        let effective_cu = corner_uvs.or_else(|| {
+            (self.cached_tri_uvs.len() == tc * 3).then_some(self.cached_tri_uvs.as_slice())
+        });
         let active_ref = &scratch.active_tiles;
         let bins_ref = &scratch.tile_bins;
         let anchors_ref = &stroke_anchors;
@@ -9941,6 +9988,7 @@ fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
 fn estimate_local_surface_normal(
     geom: &GeometryStore,
     ray_bvh: Option<&crate::ray_bvh::RayBvh>,
+    pbvh: Option<&crate::pbvh::Pbvh>,
     center: [f32; 3],
     radius: f32,
 ) -> [f32; 3] {
@@ -9948,7 +9996,18 @@ fn estimate_local_surface_normal(
     let probe_r = radius.clamp(0.02, 0.35);
     let r2 = probe_r * probe_r;
     let mut cand: Vec<u32> = Vec::new();
-    let use_bvh = ray_bvh.is_some_and(|bvh| bvh.query_sphere(center, probe_r, &mut cand));
+    let use_bvh = if ray_bvh.is_some_and(|bvh| bvh.query_sphere(center, probe_r, &mut cand)) {
+        true
+    } else if let Some(p) = pbvh.filter(|p| p.valid && !p.leaves.is_empty()) {
+        let mut leaves = Vec::new();
+        p.query_sphere(center, probe_r, &mut leaves);
+        for li in leaves {
+            cand.extend_from_slice(p.leaf_tris_slice(li as usize));
+        }
+        true
+    } else {
+        false
+    };
     let n_iter = if use_bvh { cand.len() } else { tc };
     let mut sum = [0.0f32; 3];
     for i in 0..n_iter {
@@ -10188,6 +10247,7 @@ fn rasterize_3d_dab_generic<F: FnMut(usize, f32, [f32; 3], [f32; 3])>(
     attrs: &crate::attr::AttributeStore,
     precomputed_tri_uvs: Option<&[[f32; 2]]>,
     ray_bvh: Option<&crate::ray_bvh::RayBvh>,
+    pbvh: Option<&crate::pbvh::Pbvh>,
     strict_inside: &[u8],
     w: u32,
     h: u32,
@@ -10244,6 +10304,7 @@ fn rasterize_3d_dab_generic<F: FnMut(usize, f32, [f32; 3], [f32; 3])>(
     let mut max_x = 0u32;
     let mut max_y = 0u32;
     let mut cand_tris: Vec<u32> = Vec::new();
+    let mut pbvh_leaves: Vec<u32> = Vec::new();
     let mut pixel_seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
     let _ = strict_inside;
 
@@ -10251,7 +10312,20 @@ fn rasterize_3d_dab_generic<F: FnMut(usize, f32, [f32; 3], [f32; 3])>(
         pixel_seen.clear();
         let sc = [center[0] * sym[0], center[1] * sym[1], center[2] * sym[2]];
         let sn = front_face_normal.map(|n| normalize3([n[0] * sym[0], n[1] * sym[1], n[2] * sym[2]]));
-        let use_bvh = ray_bvh.is_some_and(|bvh| bvh.query_sphere(sc, r, &mut cand_tris));
+        let use_bvh = if ray_bvh.is_some_and(|bvh| bvh.query_sphere(sc, r, &mut cand_tris)) {
+            true
+        } else if let Some(p) = pbvh.filter(|p| p.valid && !p.leaves.is_empty()) {
+            p.query_sphere(sc, r, &mut pbvh_leaves);
+            cand_tris.clear();
+            for &li in &pbvh_leaves {
+                cand_tris.extend_from_slice(p.leaf_tris_slice(li as usize));
+            }
+            cand_tris.sort_unstable();
+            cand_tris.dedup();
+            true
+        } else {
+            false
+        };
         let tri_count_iter = if use_bvh { cand_tris.len() } else { tc };
         for iter_i in 0..tri_count_iter {
             let t = if use_bvh { cand_tris[iter_i] as usize } else { iter_i };

@@ -33,7 +33,7 @@ use crate::shapekeys::ShapeKeyStack;
 use crate::skin::SkinData;
 use crate::subdiv;
 use crate::topology::HalfEdgeMesh;
-use crate::undo::UndoStack;
+use crate::undo::{UndoEntry, UndoStack};
 use crate::uv;
 use crate::zig_ffi::{BoneMat3x4, DualQuat, MoonshineVertex48};
 
@@ -303,7 +303,10 @@ impl Mesh {
     }
 
     pub fn raycast(&mut self, origin: [f32; 3], dir: [f32; 3], t_max: f32) -> Option<RayHit> {
-        if self.mode == MeshMode::Sculpt && self.pbvh.valid && !self.pbvh.leaves.is_empty() {
+        if (self.mode == MeshMode::Sculpt || self.stroke.active)
+            && self.pbvh.valid
+            && !self.pbvh.leaves.is_empty()
+        {
             return self.pbvh.raycast(&self.geom, origin, dir, t_max);
         }
         self.ensure_ray_bvh();
@@ -438,21 +441,18 @@ impl Mesh {
     }
 
     fn apply_simplify_dab(&mut self, center: [f32; 3], params: BrushParams) -> DabResult {
-        if self.stroke.active {
-            if !self.stroke.dyntopo_snapshot_pushed {
-                self.push_undo_snapshot("Simplify Stroke");
-                self.stroke.dyntopo_snapshot_pushed = true;
-            }
-        } else if !self.pending_dyntopo_undo {
-            self.push_undo_snapshot("Simplify Stroke");
-            self.pending_dyntopo_undo = true;
+        if !self.pbvh.valid && self.geom.tri_count() >= 512 {
+            self.ensure_pbvh(true);
         }
         let target_edge = if params.secondary > 1e-4 {
             params.secondary
         } else {
             (params.radius * (0.25 + 0.35 * params.strength.clamp(0.05, 1.0))).max(0.02)
         };
-        let ops = remesh::dyntopo_simplify_in_sphere(
+        let undo = &mut self.undo;
+        let stroke = &mut self.stroke;
+        let pending_dyntopo = &mut self.pending_dyntopo_undo;
+        let ops = remesh::dyntopo_simplify_in_sphere_with_hook(
             &mut self.geom,
             &mut self.topo,
             &mut self.attrs,
@@ -461,9 +461,33 @@ impl Mesh {
             center,
             params.radius,
             target_edge,
+            |g, t, a| {
+                if stroke.active {
+                    if !stroke.dyntopo_snapshot_pushed {
+                        let mut snap_geom = g.clone();
+                        stroke.restore_saved_pos_leaves_into(&mut snap_geom);
+                        undo.push(UndoEntry::FullSnapshot {
+                            label: "Simplify Stroke",
+                            geom: snap_geom,
+                            topo: t.clone(),
+                            attrs: a.clone(),
+                        });
+                        stroke.dyntopo_snapshot_pushed = true;
+                    }
+                } else if !*pending_dyntopo {
+                    undo.push(UndoEntry::FullSnapshot {
+                        label: "Simplify Stroke",
+                        geom: g.clone(),
+                        topo: t.clone(),
+                        attrs: a.clone(),
+                    });
+                    *pending_dyntopo = true;
+                }
+            },
         );
         if ops > 0 {
             self.ray_bvh.invalidate();
+            self.stroke.on_topology_changed();
         }
         DabResult {
             modified_vertices: ops,
@@ -472,18 +496,14 @@ impl Mesh {
     }
 
     pub fn dyntopo_refine_in_sphere(&mut self, center: [f32; 3], radius: f32, detail_size: f32) -> u32 {
-        // Capture ONE pre-dyntopo FullSnapshot per stroke (whether called before begin_sculpt_stroke
-        // or mid-stroke) so Ctrl+Z atomically restores exact pre-stroke topology & geometry!
-        if self.stroke.active {
-            if !self.stroke.dyntopo_snapshot_pushed {
-                self.push_undo_snapshot("Sculpt Stroke");
-                self.stroke.dyntopo_snapshot_pushed = true;
-            }
-        } else if !self.pending_dyntopo_undo {
-            self.push_undo_snapshot("Sculpt Stroke");
-            self.pending_dyntopo_undo = true;
+        if !self.pbvh.valid && self.geom.tri_count() >= 512 {
+            self.ensure_pbvh(true);
         }
-        let ops = remesh::dyntopo_refine_in_sphere(
+        // Lazily capture ONE pre-dyntopo FullSnapshot per stroke ONLY when a topology mutation occurs!
+        let undo = &mut self.undo;
+        let stroke = &mut self.stroke;
+        let pending_dyntopo = &mut self.pending_dyntopo_undo;
+        let ops = remesh::dyntopo_refine_in_sphere_with_hook(
             &mut self.geom,
             &mut self.topo,
             &mut self.attrs,
@@ -492,6 +512,29 @@ impl Mesh {
             center,
             radius,
             detail_size,
+            |g, t, a| {
+                if stroke.active {
+                    if !stroke.dyntopo_snapshot_pushed {
+                        let mut snap_geom = g.clone();
+                        stroke.restore_saved_pos_leaves_into(&mut snap_geom);
+                        undo.push(UndoEntry::FullSnapshot {
+                            label: "Sculpt Stroke",
+                            geom: snap_geom,
+                            topo: t.clone(),
+                            attrs: a.clone(),
+                        });
+                        stroke.dyntopo_snapshot_pushed = true;
+                    }
+                } else if !*pending_dyntopo {
+                    undo.push(UndoEntry::FullSnapshot {
+                        label: "Sculpt Stroke",
+                        geom: g.clone(),
+                        topo: t.clone(),
+                        attrs: a.clone(),
+                    });
+                    *pending_dyntopo = true;
+                }
+            },
         );
         if ops > 0 {
             self.ray_bvh.invalidate();
@@ -3112,13 +3155,21 @@ fn reconstruct_polygons_from_tri_to_face(geom: &GeometryStore) -> Option<(Vec<u3
         return None;
     }
     let max_fid = geom.tri_to_face.iter().copied().max().unwrap_or(0) as usize;
-    if max_fid + 1 >= tc {
-        // Every triangle already has its own distinct face ID -> no quads/n-gons to reconstruct.
+    if max_fid > tc.saturating_mul(4).saturating_add(1024) {
         return None;
     }
     let mut face_tris: Vec<Vec<usize>> = vec![Vec::new(); max_fid + 1];
+    let mut has_poly = false;
     for t in 0..tc {
-        face_tris[geom.tri_to_face[t] as usize].push(t);
+        let bucket = &mut face_tris[geom.tri_to_face[t] as usize];
+        bucket.push(t);
+        if bucket.len() > 1 {
+            has_poly = true;
+        }
+    }
+    if !has_poly {
+        // Every triangle already has its own distinct face ID -> no quads/n-gons to reconstruct.
+        return None;
     }
     let mut offsets: Vec<u32> = Vec::with_capacity(max_fid + 2);
     let mut verts: Vec<u32> = Vec::with_capacity(tc * 3);

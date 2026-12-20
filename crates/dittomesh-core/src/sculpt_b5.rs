@@ -420,12 +420,15 @@ pub fn sculpt_scene_project_dab(
         let mut leaves = Vec::new();
         pbvh.query_sphere(center, r, &mut leaves);
         touched_leaves = leaves.len() as u32;
+        let mut dirty_ranges = Vec::with_capacity(leaves.len());
+        let mut dirty_boundary_verts = Vec::new();
         for &li in &leaves {
             let leaf = pbvh.leaves[li as usize];
             let beg = leaf.vert_start as usize;
             let end = beg + leaf.vert_count as usize;
             let mut lmin = [f32::INFINITY; 3];
             let mut lmax = [f32::NEG_INFINITY; 3];
+            let mut leaf_mod = 0u32;
             for v in beg..end {
                 if attrs.vert_hide.get(v) {
                     continue;
@@ -449,7 +452,7 @@ pub fn sculpt_scene_project_dab(
                             geom.px[v] += (hit.position[0] - p[0]) * w;
                             geom.py[v] += (hit.position[1] - p[1]) * w;
                             geom.pz[v] += (hit.position[2] - p[2]) * w;
-                            modified += 1;
+                            leaf_mod += 1;
                         }
                     }
                 }
@@ -460,16 +463,48 @@ pub fn sculpt_scene_project_dab(
                 lmax[1] = lmax[1].max(geom.py[v]);
                 lmax[2] = lmax[2].max(geom.pz[v]);
             }
-            if lmin[0].is_finite() {
-                let lu = li as usize;
-                pbvh.leaf_min_x[lu] = lmin[0];
-                pbvh.leaf_min_y[lu] = lmin[1];
-                pbvh.leaf_min_z[lu] = lmin[2];
-                pbvh.leaf_max_x[lu] = lmax[0];
-                pbvh.leaf_max_y[lu] = lmax[1];
-                pbvh.leaf_max_z[lu] = lmax[2];
+            if leaf_mod > 0 {
+                modified += leaf_mod;
+                let bnd = pbvh.leaf_boundary_verts_slice(li as usize);
+                for &bv in bnd {
+                    let bi = bv as usize;
+                    lmin[0] = lmin[0].min(geom.px[bi]);
+                    lmin[1] = lmin[1].min(geom.py[bi]);
+                    lmin[2] = lmin[2].min(geom.pz[bi]);
+                    lmax[0] = lmax[0].max(geom.px[bi]);
+                    lmax[1] = lmax[1].max(geom.py[bi]);
+                    lmax[2] = lmax[2].max(geom.pz[bi]);
+                }
+                dirty_boundary_verts.extend_from_slice(bnd);
+                if lmin[0].is_finite() {
+                    let lu = li as usize;
+                    pbvh.leaf_min_x[lu] = lmin[0];
+                    pbvh.leaf_min_y[lu] = lmin[1];
+                    pbvh.leaf_min_z[lu] = lmin[2];
+                    pbvh.leaf_max_x[lu] = lmax[0];
+                    pbvh.leaf_max_y[lu] = lmax[1];
+                    pbvh.leaf_max_z[lu] = lmax[2];
+                }
+                dirty_ranges.push(crate::dirty::DirtyRange::new(beg as u32, (end - beg) as u32));
+                dirty.mark_vertex_range(
+                    beg as u32,
+                    (end - beg) as u32,
+                    DirtyFlags::POSITIONS.union(DirtyFlags::NORMALS).union(DirtyFlags::RENDER_PACKED),
+                );
             }
-            dirty.mark_vertex_range(beg as u32, (end - beg) as u32, DirtyFlags::POSITIONS.union(DirtyFlags::NORMALS));
+        }
+        if modified > 0 {
+            pbvh.refit_hierarchy();
+            DirtyTracker::coalesce_ranges(&mut dirty_ranges);
+            let boundary_ranges = geom.recompute_normals_for_ranges_with_boundary(
+                &dirty_ranges,
+                &[],
+                Some(&dirty_boundary_verts),
+            );
+            let nrm_flags = DirtyFlags::NORMALS.union(DirtyFlags::RENDER_PACKED);
+            for br in boundary_ranges {
+                dirty.mark_vertex_range(br.start, br.count, nrm_flags);
+            }
         }
     } else {
         for v in 0..vc {
@@ -502,9 +537,6 @@ pub fn sculpt_scene_project_dab(
             geom.recompute_normals_full();
             dirty.mark_all_dirty(vc as u32);
         }
-    }
-    if modified > 0 && pbvh.valid {
-        geom.recompute_normals_full();
     }
     DabResult {
         touched_leaves,
@@ -566,42 +598,111 @@ pub fn sculpt_multi_plane_scrape_dab(
     };
 
     let mut modified = 0u32;
+    let mut touched_leaves = 0u32;
     let strength = params.strength.clamp(0.0, 1.0);
-    for v in 0..vc {
-        if attrs.vert_hide.get(v) {
-            continue;
+    if pbvh.valid && !pbvh.leaves.is_empty() {
+        let mut hit_leaves = Vec::new();
+        pbvh.query_sphere(center, r, &mut hit_leaves);
+        touched_leaves = hit_leaves.len() as u32;
+        let mut dirty_ranges = Vec::with_capacity(hit_leaves.len());
+        let mut dirty_boundary_verts = Vec::new();
+        let flags = DirtyFlags::POSITIONS
+            .union(DirtyFlags::NORMALS)
+            .union(DirtyFlags::RENDER_PACKED);
+        for li in hit_leaves {
+            let leaf = pbvh.leaves[li as usize];
+            let s = leaf.vert_start as usize;
+            let e = s + leaf.vert_count as usize;
+            let mut leaf_mod = 0u32;
+            let mut aabb = crate::geometry::Aabb::EMPTY;
+            for v in s..e {
+                if !attrs.vert_hide.get(v) {
+                    let dx = geom.px[v] - center[0];
+                    let dy = geom.py[v] - center[1];
+                    let dz = geom.pz[v] - center[2];
+                    let d2 = dx * dx + dy * dy + dz * dz;
+                    if d2 <= r2 {
+                        let m = mask.map_or(0.0, |mm| mm[v].clamp(0.0, 1.0));
+                        let w = eval_falloff(params.falloff, d2.sqrt() / r) * strength * (1.0 - m);
+                        if w > 1e-6 {
+                            let s_coord = dx * side[0] + dy * side[1] + dz * side[2];
+                            let pn = if s_coord >= 0.0 { n_right } else { n_left };
+                            let signed_dist = dx * pn[0] + dy * pn[1] + dz * pn[2];
+                            if signed_dist > 0.0 {
+                                let push = signed_dist * w;
+                                geom.px[v] -= pn[0] * push;
+                                geom.py[v] -= pn[1] * push;
+                                geom.pz[v] -= pn[2] * push;
+                                leaf_mod += 1;
+                            }
+                        }
+                    }
+                }
+                aabb.expand_point([geom.px[v], geom.py[v], geom.pz[v]]);
+            }
+            if leaf_mod > 0 {
+                modified += leaf_mod;
+                let bnd = pbvh.leaf_boundary_verts_slice(li as usize);
+                for &bv in bnd {
+                    let bi = bv as usize;
+                    aabb.expand_point([geom.px[bi], geom.py[bi], geom.pz[bi]]);
+                }
+                dirty_boundary_verts.extend_from_slice(bnd);
+                pbvh.set_leaf_aabb(li as usize, aabb);
+                dirty_ranges.push(crate::dirty::DirtyRange::new(leaf.vert_start, leaf.vert_count));
+                dirty.mark_vertex_range(leaf.vert_start, leaf.vert_count, flags);
+            }
         }
-        let dx = geom.px[v] - center[0];
-        let dy = geom.py[v] - center[1];
-        let dz = geom.pz[v] - center[2];
-        let d2 = dx * dx + dy * dy + dz * dz;
-        if d2 > r2 {
-            continue;
+        if modified > 0 {
+            pbvh.refit_hierarchy();
+            DirtyTracker::coalesce_ranges(&mut dirty_ranges);
+            let boundary_ranges = geom.recompute_normals_for_ranges_with_boundary(
+                &dirty_ranges,
+                &[],
+                Some(&dirty_boundary_verts),
+            );
+            let nrm_flags = DirtyFlags::NORMALS.union(DirtyFlags::RENDER_PACKED);
+            for br in boundary_ranges {
+                dirty.mark_vertex_range(br.start, br.count, nrm_flags);
+            }
         }
-        let m = mask.map_or(0.0, |mm| mm[v].clamp(0.0, 1.0));
-        let w = eval_falloff(params.falloff, d2.sqrt() / r) * strength * (1.0 - m);
-        if w <= 1e-6 {
-            continue;
+    } else {
+        for v in 0..vc {
+            if attrs.vert_hide.get(v) {
+                continue;
+            }
+            let dx = geom.px[v] - center[0];
+            let dy = geom.py[v] - center[1];
+            let dz = geom.pz[v] - center[2];
+            let d2 = dx * dx + dy * dy + dz * dz;
+            if d2 > r2 {
+                continue;
+            }
+            let m = mask.map_or(0.0, |mm| mm[v].clamp(0.0, 1.0));
+            let w = eval_falloff(params.falloff, d2.sqrt() / r) * strength * (1.0 - m);
+            if w <= 1e-6 {
+                continue;
+            }
+            let s_coord = dx * side[0] + dy * side[1] + dz * side[2];
+            let pn = if s_coord >= 0.0 { n_right } else { n_left };
+            let signed_dist = dx * pn[0] + dy * pn[1] + dz * pn[2];
+            // Scrape removes material strictly above the tilted plane (`signed_dist > 0`).
+            if signed_dist > 0.0 {
+                let push = signed_dist * w;
+                geom.px[v] -= pn[0] * push;
+                geom.py[v] -= pn[1] * push;
+                geom.pz[v] -= pn[2] * push;
+                modified += 1;
+            }
         }
-        let s_coord = dx * side[0] + dy * side[1] + dz * side[2];
-        let pn = if s_coord >= 0.0 { n_right } else { n_left };
-        let signed_dist = dx * pn[0] + dy * pn[1] + dz * pn[2];
-        // Scrape removes material strictly above the tilted plane (`signed_dist > 0`).
-        if signed_dist > 0.0 {
-            let push = signed_dist * w;
-            geom.px[v] -= pn[0] * push;
-            geom.py[v] -= pn[1] * push;
-            geom.pz[v] -= pn[2] * push;
-            modified += 1;
+        if modified > 0 {
+            geom.recompute_normals_full();
+            pbvh.invalidate();
+            dirty.mark_all_dirty(vc as u32);
         }
-    }
-    if modified > 0 {
-        geom.recompute_normals_full();
-        pbvh.invalidate();
-        dirty.mark_all_dirty(vc as u32);
     }
     DabResult {
-        touched_leaves: 0,
+        touched_leaves,
         modified_vertices: modified,
     }
 }

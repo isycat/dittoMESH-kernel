@@ -736,7 +736,31 @@ pub fn dyntopo_refine_in_sphere(
     radius: f32,
     detail_size: f32,
 ) -> u32 {
-    dyntopo_refine_in_sphere_ex(geom, topo, attrs, pbvh, dirty, center, radius, detail_size, true, 0.45, 2)
+    dyntopo_refine_in_sphere_ex(
+        geom, topo, attrs, pbvh, dirty, center, radius, detail_size, true, 0.45, 2, |_, _, _| {},
+    )
+}
+
+/// Same as [`dyntopo_refine_in_sphere`], invoking `on_first_mutation` lazily right before the first
+/// topology mutation so callers can defer expensive full-mesh undo snapshots when `ops == 0`.
+#[allow(clippy::too_many_arguments)]
+pub fn dyntopo_refine_in_sphere_with_hook<F>(
+    geom: &mut GeometryStore,
+    topo: &mut Option<HalfEdgeMesh>,
+    attrs: &mut AttributeStore,
+    pbvh: &mut Pbvh,
+    dirty: &mut DirtyTracker,
+    center: [f32; 3],
+    radius: f32,
+    detail_size: f32,
+    on_first_mutation: F,
+) -> u32
+where
+    F: FnMut(&GeometryStore, &Option<HalfEdgeMesh>, &AttributeStore),
+{
+    dyntopo_refine_in_sphere_ex(
+        geom, topo, attrs, pbvh, dirty, center, radius, detail_size, true, 0.45, 2, on_first_mutation,
+    )
 }
 
 /// Collapse-only Dynamic Topology simplification inside brush sphere `(center, radius)`:
@@ -753,11 +777,55 @@ pub fn dyntopo_simplify_in_sphere(
     radius: f32,
     detail_size: f32,
 ) -> u32 {
-    dyntopo_refine_in_sphere_ex(geom, topo, attrs, pbvh, dirty, center, radius, detail_size, false, 1.15, 4)
+    dyntopo_refine_in_sphere_ex(
+        geom, topo, attrs, pbvh, dirty, center, radius, detail_size, false, 1.15, 4, |_, _, _| {},
+    )
+}
+
+/// Same as [`dyntopo_simplify_in_sphere`], invoking `on_first_mutation` lazily right before the first mutation.
+#[allow(clippy::too_many_arguments)]
+pub fn dyntopo_simplify_in_sphere_with_hook<F>(
+    geom: &mut GeometryStore,
+    topo: &mut Option<HalfEdgeMesh>,
+    attrs: &mut AttributeStore,
+    pbvh: &mut Pbvh,
+    dirty: &mut DirtyTracker,
+    center: [f32; 3],
+    radius: f32,
+    detail_size: f32,
+    on_first_mutation: F,
+) -> u32
+where
+    F: FnMut(&GeometryStore, &Option<HalfEdgeMesh>, &AttributeStore),
+{
+    dyntopo_refine_in_sphere_ex(
+        geom, topo, attrs, pbvh, dirty, center, radius, detail_size, false, 1.15, 4, on_first_mutation,
+    )
+}
+
+#[derive(Clone, Copy)]
+struct EdgeInc2 {
+    len: u8,
+    items: [(usize, u32, bool); 2],
+}
+
+impl EdgeInc2 {
+    #[inline]
+    fn empty() -> Self {
+        Self { len: 0, items: [(0, 0, false); 2] }
+    }
+
+    #[inline]
+    fn push(&mut self, item: (usize, u32, bool)) {
+        if (self.len as usize) < 2 {
+            self.items[self.len as usize] = item;
+        }
+        self.len = self.len.saturating_add(1);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn dyntopo_refine_in_sphere_ex(
+fn dyntopo_refine_in_sphere_ex<F>(
     geom: &mut GeometryStore,
     topo: &mut Option<HalfEdgeMesh>,
     attrs: &mut AttributeStore,
@@ -769,8 +837,14 @@ fn dyntopo_refine_in_sphere_ex(
     allow_split: bool,
     collapse_scale: f32,
     collapse_passes: usize,
-) -> u32 {
-    if geom.tri_indices.is_empty()
+    mut on_first_mutation: F,
+) -> u32
+where
+    F: FnMut(&GeometryStore, &Option<HalfEdgeMesh>, &AttributeStore),
+{
+    let init_tc = geom.tri_count();
+    let init_vc = geom.vertex_count();
+    if init_tc == 0
         || !detail_size.is_finite()
         || !radius.is_finite()
         || !center.iter().all(|v| v.is_finite())
@@ -779,32 +853,58 @@ fn dyntopo_refine_in_sphere_ex(
     {
         return 0;
     }
+
     let r2 = radius * radius;
     let max_edge_sq = (detail_size * 1.4) * (detail_size * 1.4);
     let min_edge_sq = (detail_size * collapse_scale) * (detail_size * collapse_scale);
 
-    // Snapshot multi-triangle (quad / n-gon) faces so untouched quads survive local Dyntopo refinement.
-    let init_tc = geom.tri_count();
-    let mut orig_poly_face: HashMap<[u32; 3], u32> = HashMap::new();
-    let mut orig_face_tri_count: HashMap<u32, u32> = HashMap::new();
-    if geom.tri_to_face.len() == init_tc {
-        let mut counts: HashMap<u32, u32> = HashMap::new();
-        for &fid in &geom.tri_to_face {
-            *counts.entry(fid).or_insert(0) += 1;
+    // Strictly O(K) local candidate gathering via PBVH when valid & mesh is non-trivial.
+    // Every triangle hitting `(center, radius)` has all 3 vertices' PBVH leaves inside `hit_leaves`,
+    // and each leaf's `leaf_tris` holds every triangle incident to its vertices -> complete 1-ring guaranteed!
+    let use_local = pbvh.valid && init_tc >= 512;
+    let leaf_size = pbvh.leaf_size.max(64);
+    let mut hit_leaf_set: HashSet<u32> = HashSet::new();
+    let mut sphere_verts: HashSet<u32> = HashSet::new();
+    let mut local_tris: Vec<usize>;
+    let mut local_tri_set: HashSet<usize>;
+
+    if use_local {
+        let mut hit_leaves = Vec::new();
+        pbvh.query_sphere(center, radius * 1.05, &mut hit_leaves);
+        if hit_leaves.is_empty() {
+            return 0;
         }
-        if counts.values().any(|&c| c > 1) {
-            for t in 0..init_tc {
-                let fid = geom.tri_to_face[t];
-                if counts.get(&fid).copied().unwrap_or(0) > 1 {
-                    let mut key = [geom.tri_indices[t * 3], geom.tri_indices[t * 3 + 1], geom.tri_indices[t * 3 + 2]];
-                    key.sort_unstable();
-                    orig_poly_face.insert(key, fid);
+        hit_leaf_set.reserve(hit_leaves.len());
+        let approx_tris: usize = hit_leaves
+            .iter()
+            .map(|&li| pbvh.leaf_tris_slice(li as usize).len())
+            .sum();
+        local_tris = Vec::with_capacity(approx_tris);
+        local_tri_set = HashSet::with_capacity(approx_tris);
+        for li in hit_leaves {
+            hit_leaf_set.insert(li);
+            for &tid in pbvh.leaf_tris_slice(li as usize) {
+                let tu = tid as usize;
+                if tu < init_tc && local_tri_set.insert(tu) {
+                    local_tris.push(tu);
                 }
             }
-            orig_face_tri_count = counts;
+        }
+        if local_tris.is_empty() {
+            return 0;
+        }
+    } else {
+        local_tris = (0..init_tc).collect();
+        local_tri_set = HashSet::with_capacity(init_tc);
+        for t in 0..init_tc {
+            local_tri_set.insert(t);
         }
     }
-    let mut compacted_new_to_old: Option<Vec<u32>> = None;
+
+    let had_vert_tris = geom.adjacency.vert_tris_valid
+        && geom.adjacency.vert_tri_offsets.len() == init_vc + 1;
+    let has_tri_to_face = geom.tri_to_face.len() == init_tc;
+    let mask_active = attrs.is_mask_enabled();
 
     let edge_key = |a: u32, b: u32| if a < b { (a, b) } else { (b, a) };
     let vpos = |g: &GeometryStore, v: u32| [g.px[v as usize], g.py[v as usize], g.pz[v as usize]];
@@ -845,82 +945,121 @@ fn dyntopo_refine_in_sphere_ex(
         area2 / denom
     };
 
-    // Preserve exact Corner UV0 across all Dyntopo splits, flips, and collapses so painting never breaks.
-    let mut corner_uvs: Option<Vec<[f32; 2]>> = attrs
-        .get_vec2(crate::attr::AttrDomain::Corner, crate::attr::semantic::UV0)
-        .filter(|u| u.len() == geom.tri_count() * 3)
-        .map(|u| u.to_vec())
-        .or_else(|| {
-            attrs
-                .get_vec2(crate::attr::AttrDomain::Vertex, crate::attr::semantic::UV0)
-                .filter(|vu| vu.len() == geom.vertex_count())
-                .map(|vu| {
-                    let mut cu = Vec::with_capacity(geom.tri_indices.len());
-                    for &vi in &geom.tri_indices {
-                        cu.push(vu[vi as usize]);
-                    }
-                    cu
-                })
-        });
-    // Preserve & interpolate Sculpt Mask across every Dyntopo split, flip, and collapse so masked clay stays locked.
-    let mask_active = attrs.is_mask_enabled();
-    let mut vert_mask: Option<Vec<f32>> = attrs
-        .sculpt_mask()
-        .filter(|m| m.len() == geom.vertex_count())
-        .map(|m| m.to_vec());
+    // Lazily moved out (O(1) pointer move, ZERO cloning!) ONLY when the first mutation occurs.
+    let mut mutated = false;
+    let mut corner_uvs: Option<Vec<[f32; 2]>> = None;
+    let mut vert_uvs: Option<Vec<[f32; 2]>> = None;
+    let mut vert_mask: Option<Vec<f32>> = None;
+    let mut next_fid: u32 = 0;
+    let mut broken_fids: HashSet<u32> = HashSet::new();
+    let mut dirty_normal_verts: HashSet<u32> = HashSet::new();
+    // Maps original triangle slot -> current slot (usize::MAX if deleted) & reverse, size O(K).
+    let mut orig_tri_slot: HashMap<usize, usize> = HashMap::new();
+    let mut cur_to_orig: HashMap<usize, usize> = HashMap::new();
+    // Maps current vertex index -> original vertex index (< init_vc) when displaced by swap_remove, size O(K).
+    let mut vert_orig_id: HashMap<u32, u32> = HashMap::new();
 
-    // 1. Subdivide long edges on ANY triangle intersecting the brush sphere (up to 2 passes for coarse primitives).
-    //    All 8 split bitmasks preserve exact CCW orientation and emit zero T-junctions.
-    let mut ops_done = 0u32;
-    let max_split_passes = if !allow_split { 0 } else if geom.tri_count() < 256 { 2 } else { 1 };
-    for _pass in 0..max_split_passes {
-        let tc = geom.tri_count();
-        let mut split_edges: HashMap<(u32, u32), u32> = HashMap::new();
-
-        if pbvh.valid && tc >= 512 {
-            let mut hit_leaves = Vec::new();
-            pbvh.query_sphere(center, radius * 1.5, &mut hit_leaves);
-            let mut seen = HashSet::new();
-            for li in hit_leaves {
-                for &tid in pbvh.leaf_tris_slice(li as usize) {
-                    if !seen.insert(tid) {
-                        continue;
+    macro_rules! ensure_mutated {
+        () => {
+            if !mutated {
+                on_first_mutation(geom, topo, attrs);
+                mutated = true;
+                if has_tri_to_face {
+                    next_fid = geom.tri_to_face.iter().copied().max().map_or(0, |m| m + 1);
+                }
+                if attrs
+                    .get_vec2(crate::attr::AttrDomain::Corner, crate::attr::semantic::UV0)
+                    .is_some_and(|u| u.len() == init_tc * 3)
+                {
+                    if let Some(crate::attr::AttrColumn::Vec2(v)) = attrs.columns.remove(&(
+                        crate::attr::AttrDomain::Corner,
+                        crate::attr::semantic::UV0.to_string(),
+                    )) {
+                        corner_uvs = Some(v);
                     }
-                    let base = tid as usize * 3;
-                    let a = geom.tri_indices[base];
-                    let b = geom.tri_indices[base + 1];
-                    let c = geom.tri_indices[base + 2];
-                    if !tri_hits_sphere(geom, a, b, c) {
-                        continue;
+                }
+                if attrs
+                    .get_vec2(crate::attr::AttrDomain::Vertex, crate::attr::semantic::UV0)
+                    .is_some_and(|u| u.len() == init_vc)
+                {
+                    if let Some(crate::attr::AttrColumn::Vec2(v)) = attrs.columns.remove(&(
+                        crate::attr::AttrDomain::Vertex,
+                        crate::attr::semantic::UV0.to_string(),
+                    )) {
+                        vert_uvs = Some(v);
                     }
-                    for (u, v) in [(a, b), (b, c), (c, a)] {
-                        if mask_active {
-                            if let Some(ref vm) = vert_mask {
-                                if vm[u as usize] >= 0.99 && vm[v as usize] >= 0.99 {
-                                    continue;
-                                }
-                            }
-                        }
-                        if dist_sq(geom, u, v) > max_edge_sq {
-                            split_edges.entry(edge_key(u, v)).or_insert_with(|| {
-                                let mid = [
-                                    0.5 * (geom.px[u as usize] + geom.px[v as usize]),
-                                    0.5 * (geom.py[u as usize] + geom.py[v as usize]),
-                                    0.5 * (geom.pz[u as usize] + geom.pz[v as usize]),
-                                ];
-                                let vid = geom.push_vertex(mid);
-                                if let Some(ref mut vm) = vert_mask {
-                                    let mm = 0.5 * (vm[u as usize] + vm[v as usize]);
-                                    vm.push(mm);
-                                }
-                                vid
-                            });
-                        }
+                }
+                if attrs
+                    .sculpt_mask()
+                    .is_some_and(|m| m.len() == init_vc)
+                {
+                    if let Some(crate::attr::AttrColumn::F32(v)) = attrs.columns.remove(&(
+                        crate::attr::AttrDomain::Vertex,
+                        crate::attr::semantic::SCULPT_MASK.to_string(),
+                    )) {
+                        vert_mask = Some(v);
                     }
                 }
             }
+        };
+    }
+
+    // Narrow `local_tris` to ONLY triangles hitting `(center, radius)` plus their complete 1-ring
+    // (every triangle sharing a vertex with a sphere-hitting triangle). Since every vertex of a
+    // sphere-hitting triangle has its full 1-ring inside `hit_leaves`, this is 100% topologically exact
+    // while shrinking the working set from ~15K leaf triangles down to ~100 brush triangles!
+    if use_local {
+        for &t in &local_tris {
+            let base = t * 3;
+            let a = geom.tri_indices[base];
+            let b = geom.tri_indices[base + 1];
+            let c = geom.tri_indices[base + 2];
+            if tri_hits_sphere(geom, a, b, c) {
+                sphere_verts.insert(a);
+                sphere_verts.insert(b);
+                sphere_verts.insert(c);
+            }
+        }
+        if sphere_verts.is_empty() {
+            return 0;
+        }
+        local_tris.retain(|&t| {
+            let base = t * 3;
+            sphere_verts.contains(&geom.tri_indices[base])
+                || sphere_verts.contains(&geom.tri_indices[base + 1])
+                || sphere_verts.contains(&geom.tri_indices[base + 2])
+        });
+        local_tri_set.clear();
+        local_tri_set.extend(local_tris.iter().copied());
+    }
+
+    let vert_complete = |v: u32, v_orig: &HashMap<u32, u32>| -> bool {
+        if !use_local {
+            return true;
+        }
+        let orig = v_orig.get(&v).copied().unwrap_or(v);
+        if (orig as usize) >= init_vc {
+            true
         } else {
-            for t in 0..tc {
+            sphere_verts.contains(&orig) && hit_leaf_set.contains(&(orig / leaf_size))
+        }
+    };
+
+    // 1. Subdivide long edges strictly on local triangles intersecting the brush sphere (up to 2 passes for coarse primitives).
+    //    All 8 split bitmasks preserve exact CCW orientation and emit zero T-junctions.
+    let mut ops_done = 0u32;
+    let max_split_passes = if !allow_split { 0 } else if init_tc < 256 { 2 } else { 1 };
+    for _pass in 0..max_split_passes {
+        let mut split_edge_list: Vec<(u32, u32)> = Vec::new();
+        let mut split_edge_seen: HashSet<(u32, u32)> = HashSet::new();
+
+        {
+            let mask_ro: Option<&[f32]> = if mutated {
+                vert_mask.as_deref()
+            } else {
+                attrs.sculpt_mask().filter(|m| m.len() == geom.vertex_count())
+            };
+            for &t in &local_tris {
                 let base = t * 3;
                 let a = geom.tri_indices[base];
                 let b = geom.tri_indices[base + 1];
@@ -930,47 +1069,56 @@ fn dyntopo_refine_in_sphere_ex(
                 }
                 for (u, v) in [(a, b), (b, c), (c, a)] {
                     if mask_active {
-                        if let Some(ref vm) = vert_mask {
+                        if let Some(vm) = mask_ro {
                             if vm[u as usize] >= 0.99 && vm[v as usize] >= 0.99 {
                                 continue;
                             }
                         }
                     }
                     if dist_sq(geom, u, v) > max_edge_sq {
-                        split_edges.entry(edge_key(u, v)).or_insert_with(|| {
-                            let mid = [
-                                0.5 * (geom.px[u as usize] + geom.px[v as usize]),
-                                0.5 * (geom.py[u as usize] + geom.py[v as usize]),
-                                0.5 * (geom.pz[u as usize] + geom.pz[v as usize]),
-                            ];
-                            let vid = geom.push_vertex(mid);
-                            if let Some(ref mut vm) = vert_mask {
-                                let mm = 0.5 * (vm[u as usize] + vm[v as usize]);
-                                vm.push(mm);
-                            }
-                            vid
-                        });
+                        let k = edge_key(u, v);
+                        if split_edge_seen.insert(k) {
+                            split_edge_list.push(k);
+                        }
                     }
                 }
             }
         }
 
-        if split_edges.is_empty() {
+        if split_edge_list.is_empty() {
             break;
         }
-        ops_done += split_edges.len() as u32;
+        ensure_mutated!();
+        ops_done += split_edge_list.len() as u32;
 
-        // Conformally split EVERY triangle sharing any split edge (verified CCW for all 8 masks!),
-        // interpolating per-triangle corner UVs in lockstep so UV seams never tear.
-        let mut new_tris: Vec<u32> = Vec::with_capacity(geom.tri_indices.len() + split_edges.len() * 12);
-        let mut new_uvs: Vec<[f32; 2]> = if corner_uvs.is_some() {
-            Vec::with_capacity(geom.tri_indices.len() + split_edges.len() * 12)
-        } else {
-            Vec::new()
-        };
-        let old_uvs = corner_uvs.as_deref();
+        let mut split_edges: HashMap<(u32, u32), u32> = HashMap::with_capacity(split_edge_list.len());
+        for (u, v) in split_edge_list {
+            let mid = [
+                0.5 * (geom.px[u as usize] + geom.px[v as usize]),
+                0.5 * (geom.py[u as usize] + geom.py[v as usize]),
+                0.5 * (geom.pz[u as usize] + geom.pz[v as usize]),
+            ];
+            let vid = geom.push_vertex(mid);
+            if let Some(ref mut vm) = vert_mask {
+                let mm = 0.5 * (vm[u as usize] + vm[v as usize]);
+                vm.push(mm);
+            }
+            if let Some(ref mut vuv) = vert_uvs {
+                let uv = [
+                    0.5 * (vuv[u as usize][0] + vuv[v as usize][0]),
+                    0.5 * (vuv[u as usize][1] + vuv[v as usize][1]),
+                ];
+                vuv.push(uv);
+            }
+            dirty_normal_verts.insert(vid);
+            split_edges.insert((u, v), vid);
+        }
+
+        // Conformally split EVERY local triangle sharing any split edge IN-PLACE (zero O(N) rebuild!).
         let mid_uv = |p: [f32; 2], q: [f32; 2]| [0.5 * (p[0] + q[0]), 0.5 * (p[1] + q[1])];
-        for t in 0..tc {
+        let orig_local_len = local_tris.len();
+        for li in 0..orig_local_len {
+            let t = local_tris[li];
             let base = t * 3;
             let a = geom.tri_indices[base];
             let b = geom.tri_indices[base + 1];
@@ -978,261 +1126,388 @@ fn dyntopo_refine_in_sphere_ex(
             let mab = split_edges.get(&edge_key(a, b)).copied();
             let mbc = split_edges.get(&edge_key(b, c)).copied();
             let mca = split_edges.get(&edge_key(c, a)).copied();
-            let (ua, ub, uc) = old_uvs.map_or(([0.0; 2], [0.0; 2], [0.0; 2]), |u| (u[base], u[base + 1], u[base + 2]));
+            if mab.is_none() && mbc.is_none() && mca.is_none() {
+                continue;
+            }
+            dirty_normal_verts.insert(a);
+            dirty_normal_verts.insert(b);
+            dirty_normal_verts.insert(c);
+
+            let (ua, ub, uc) = corner_uvs
+                .as_deref()
+                .map_or(([0.0; 2], [0.0; 2], [0.0; 2]), |u| (u[base], u[base + 1], u[base + 2]));
             let um0 = mid_uv(ua, ub);
             let um1 = mid_uv(ub, uc);
             let um2 = mid_uv(uc, ua);
-            match (mab, mbc, mca) {
-                (None, None, None) => {
-                    new_tris.extend_from_slice(&[a, b, c]);
-                    if old_uvs.is_some() { new_uvs.extend_from_slice(&[ua, ub, uc]); }
-                }
-                // 1 edge split: both child triangles strictly preserve a->b->c CCW winding.
+
+            let mut out_tris = [[0u32; 3]; 4];
+            let mut out_uvs = [[[0.0f32; 2]; 3]; 4];
+            let out_cnt: usize = match (mab, mbc, mca) {
                 (Some(m0), None, None) => {
-                    new_tris.extend_from_slice(&[a, m0, c, m0, b, c]);
-                    if old_uvs.is_some() { new_uvs.extend_from_slice(&[ua, um0, uc, um0, ub, uc]); }
+                    out_tris[0] = [a, m0, c]; out_uvs[0] = [ua, um0, uc];
+                    out_tris[1] = [m0, b, c]; out_uvs[1] = [um0, ub, uc];
+                    2
                 }
                 (None, Some(m1), None) => {
-                    new_tris.extend_from_slice(&[a, b, m1, a, m1, c]);
-                    if old_uvs.is_some() { new_uvs.extend_from_slice(&[ua, ub, um1, ua, um1, uc]); }
+                    out_tris[0] = [a, b, m1]; out_uvs[0] = [ua, ub, um1];
+                    out_tris[1] = [a, m1, c]; out_uvs[1] = [ua, um1, uc];
+                    2
                 }
                 (None, None, Some(m2)) => {
-                    new_tris.extend_from_slice(&[a, b, m2, b, c, m2]);
-                    if old_uvs.is_some() { new_uvs.extend_from_slice(&[ua, ub, um2, ub, uc, um2]); }
+                    out_tris[0] = [a, b, m2]; out_uvs[0] = [ua, ub, um2];
+                    out_tris[1] = [b, c, m2]; out_uvs[1] = [ub, uc, um2];
+                    2
                 }
-                // 2 edges split: pick shorter diagonal of the quad while preserving strict CCW winding.
                 (Some(m0), Some(m1), None) => {
-                    new_tris.extend_from_slice(&[m0, b, m1]);
-                    if old_uvs.is_some() { new_uvs.extend_from_slice(&[um0, ub, um1]); }
+                    out_tris[0] = [m0, b, m1]; out_uvs[0] = [um0, ub, um1];
                     if dist_sq(geom, a, m1) <= dist_sq(geom, m0, c) {
-                        new_tris.extend_from_slice(&[a, m0, m1, a, m1, c]);
-                        if old_uvs.is_some() { new_uvs.extend_from_slice(&[ua, um0, um1, ua, um1, uc]); }
+                        out_tris[1] = [a, m0, m1]; out_uvs[1] = [ua, um0, um1];
+                        out_tris[2] = [a, m1, c];  out_uvs[2] = [ua, um1, uc];
                     } else {
-                        new_tris.extend_from_slice(&[a, m0, c, m0, m1, c]);
-                        if old_uvs.is_some() { new_uvs.extend_from_slice(&[ua, um0, uc, um0, um1, uc]); }
+                        out_tris[1] = [a, m0, c];  out_uvs[1] = [ua, um0, uc];
+                        out_tris[2] = [m0, m1, c]; out_uvs[2] = [um0, um1, uc];
                     }
+                    3
                 }
                 (Some(m0), None, Some(m2)) => {
-                    new_tris.extend_from_slice(&[a, m0, m2]);
-                    if old_uvs.is_some() { new_uvs.extend_from_slice(&[ua, um0, um2]); }
+                    out_tris[0] = [a, m0, m2]; out_uvs[0] = [ua, um0, um2];
                     if dist_sq(geom, m0, c) <= dist_sq(geom, b, m2) {
-                        new_tris.extend_from_slice(&[m0, b, c, m0, c, m2]);
-                        if old_uvs.is_some() { new_uvs.extend_from_slice(&[um0, ub, uc, um0, uc, um2]); }
+                        out_tris[1] = [m0, b, c];  out_uvs[1] = [um0, ub, uc];
+                        out_tris[2] = [m0, c, m2]; out_uvs[2] = [um0, uc, um2];
                     } else {
-                        new_tris.extend_from_slice(&[m0, b, m2, b, c, m2]);
-                        if old_uvs.is_some() { new_uvs.extend_from_slice(&[um0, ub, um2, ub, uc, um2]); }
+                        out_tris[1] = [m0, b, m2]; out_uvs[1] = [um0, ub, um2];
+                        out_tris[2] = [b, c, m2];  out_uvs[2] = [ub, uc, um2];
                     }
+                    3
                 }
                 (None, Some(m1), Some(m2)) => {
-                    new_tris.extend_from_slice(&[m2, m1, c]);
-                    if old_uvs.is_some() { new_uvs.extend_from_slice(&[um2, um1, uc]); }
+                    out_tris[0] = [m2, m1, c]; out_uvs[0] = [um2, um1, uc];
                     if dist_sq(geom, a, m1) <= dist_sq(geom, b, m2) {
-                        new_tris.extend_from_slice(&[a, b, m1, a, m1, m2]);
-                        if old_uvs.is_some() { new_uvs.extend_from_slice(&[ua, ub, um1, ua, um1, um2]); }
+                        out_tris[1] = [a, b, m1];  out_uvs[1] = [ua, ub, um1];
+                        out_tris[2] = [a, m1, m2]; out_uvs[2] = [ua, um1, um2];
                     } else {
-                        new_tris.extend_from_slice(&[a, b, m2, b, m1, m2]);
-                        if old_uvs.is_some() { new_uvs.extend_from_slice(&[ua, ub, um2, ub, um1, um2]); }
+                        out_tris[1] = [a, b, m2];  out_uvs[1] = [ua, ub, um2];
+                        out_tris[2] = [b, m1, m2]; out_uvs[2] = [ub, um1, um2];
                     }
+                    3
                 }
-                // 3 edges split: 4 congruent CCW sub-triangles.
                 (Some(m0), Some(m1), Some(m2)) => {
-                    new_tris.extend_from_slice(&[a, m0, m2, m0, b, m1, m2, m1, c, m0, m1, m2]);
-                    if old_uvs.is_some() {
-                        new_uvs.extend_from_slice(&[ua, um0, um2, um0, ub, um1, um2, um1, uc, um0, um1, um2]);
+                    out_tris[0] = [a, m0, m2];  out_uvs[0] = [ua, um0, um2];
+                    out_tris[1] = [m0, b, m1];  out_uvs[1] = [um0, ub, um1];
+                    out_tris[2] = [m2, m1, c];  out_uvs[2] = [um2, um1, uc];
+                    out_tris[3] = [m0, m1, m2]; out_uvs[3] = [um0, um1, um2];
+                    4
+                }
+                (None, None, None) => unreachable!(),
+            };
+
+            // Write child 0 into existing slot `t`.
+            geom.tri_indices[base] = out_tris[0][0];
+            geom.tri_indices[base + 1] = out_tris[0][1];
+            geom.tri_indices[base + 2] = out_tris[0][2];
+            if let Some(ref mut cuv) = corner_uvs {
+                cuv[base] = out_uvs[0][0];
+                cuv[base + 1] = out_uvs[0][1];
+                cuv[base + 2] = out_uvs[0][2];
+                if let Some(ref mut vuv) = vert_uvs {
+                    for k in 0..3 {
+                        vuv[out_tris[0][k] as usize] = out_uvs[0][k];
                     }
                 }
             }
+            if has_tri_to_face {
+                broken_fids.insert(geom.tri_to_face[t]);
+            }
+
+            // Append children 1..out_cnt at the end of `geom.tri_indices` & `corner_uvs`.
+            for ci in 1..out_cnt {
+                let new_t = geom.tri_count();
+                geom.tri_indices.extend_from_slice(&out_tris[ci]);
+                if let Some(ref mut cuv) = corner_uvs {
+                    cuv.extend_from_slice(&out_uvs[ci]);
+                    if let Some(ref mut vuv) = vert_uvs {
+                        for k in 0..3 {
+                            vuv[out_tris[ci][k] as usize] = out_uvs[ci][k];
+                        }
+                    }
+                }
+                if has_tri_to_face {
+                    let fid = next_fid;
+                    next_fid += 1;
+                    geom.tri_to_face.push(fid);
+                }
+                local_tri_set.insert(new_t);
+                local_tris.push(new_t);
+            }
         }
-        geom.tri_indices = new_tris;
-        if corner_uvs.is_some() {
-            corner_uvs = Some(new_uvs);
-        }
-        pbvh.invalidate();
     }
 
-    // 2. Manifold Delaunay / Quality Edge-Flip pass inside the brush sphere (eliminates sliver triangles!).
+    // 2. Manifold Delaunay / Quality Edge-Flip pass strictly over local triangles (zero O(N) HashMap / Vec!).
     {
-        let cur_tc = geom.tri_count();
-        let mut edge_tris: HashMap<(u32, u32), Vec<(usize, u32, bool)>> = HashMap::new();
-        for t in 0..cur_tc {
+        let mut edge_tris: HashMap<(u32, u32), EdgeInc2> = HashMap::with_capacity(local_tris.len() * 2);
+        for &t in &local_tris {
             let base = t * 3;
             let a = geom.tri_indices[base];
             let b = geom.tri_indices[base + 1];
             let c = geom.tri_indices[base + 2];
             for (u, v, opp) in [(a, b, c), (b, c, a), (c, a, b)] {
                 let k = edge_key(u, v);
-                edge_tris.entry(k).or_default().push((t, opp, u < v));
+                edge_tris.entry(k).or_insert_with(EdgeInc2::empty).push((t, opp, u < v));
             }
         }
-        let mut flipped_tri = vec![false; cur_tc];
+        let mut flipped_tri: HashSet<usize> = HashSet::new();
         let mut new_edges: HashSet<(u32, u32)> = HashSet::new();
-        for (&(u, v), inc) in &edge_tris {
-            if inc.len() != 2 {
-                continue;
-            }
-            let (t0, c, fwd0) = inc[0];
-            let (t1, d, fwd1) = inc[1];
-            if t0 == t1 || c == d || fwd0 == fwd1 || flipped_tri[t0] || flipped_tri[t1] {
-                continue;
-            }
-            // Orient so t0 = (a, b, c) and t1 = (b, a, d).
-            let (a, b) = if fwd0 { (u, v) } else { (v, u) };
-            if !(tri_hits_sphere(geom, a, b, c) || tri_hits_sphere(geom, b, a, d)) {
-                continue;
-            }
-            if mask_active {
-                if let Some(ref vm) = vert_mask {
-                    let (ma, mb, mc, md) = (vm[a as usize], vm[b as usize], vm[c as usize], vm[d as usize]);
-                    if (ma >= 0.99 && mb >= 0.99)
-                        || (ma - mb).abs() > 0.25
-                        || (mc - md).abs() > 0.25
-                    {
-                        continue;
-                    }
+        let mut planned_flips: Vec<(usize, usize, [u32; 3], [u32; 3], Option<([f32; 2], [f32; 2], [f32; 2], [f32; 2], [f32; 2], [f32; 2])>)> = Vec::new();
+        {
+            let mask_ro: Option<&[f32]> = if mutated {
+                vert_mask.as_deref()
+            } else {
+                attrs.sculpt_mask().filter(|m| m.len() == geom.vertex_count())
+            };
+            let cuv_ro: Option<&[[f32; 2]]> = if mutated {
+                corner_uvs.as_deref()
+            } else {
+                attrs
+                    .get_vec2(crate::attr::AttrDomain::Corner, crate::attr::semantic::UV0)
+                    .filter(|u| u.len() == geom.tri_indices.len())
+            };
+            for (&(u, v), inc) in &edge_tris {
+                if inc.len != 2 {
+                    continue;
                 }
-            }
-            let cd_key = edge_key(c, d);
-            if edge_tris.contains_key(&cd_key) || new_edges.contains(&cd_key) {
-                continue;
-            }
-            let (pa, pb, pc, pd) = (vpos(geom, a), vpos(geom, b), vpos(geom, c), vpos(geom, d));
-            let n0 = tri_normal_raw(pa, pb, pc);
-            let n1 = tri_normal_raw(pb, pa, pd);
-            let l0 = (n0[0] * n0[0] + n0[1] * n0[1] + n0[2] * n0[2]).sqrt();
-            let l1 = (n1[0] * n1[0] + n1[1] * n1[1] + n1[2] * n1[2]).sqrt();
-            if l0 < 1e-12 || l1 < 1e-12 {
-                continue;
-            }
-            let u0 = [n0[0] / l0, n0[1] / l0, n0[2] / l0];
-            let u1 = [n1[0] / l1, n1[1] / l1, n1[2] / l1];
-            // Preserve hard/sharp feature edges (do not flip across >35° creases!).
-            if dot3(u0, u1) < 0.82 {
-                continue;
-            }
-            let old_q = tri_quality(pa, pb, pc).min(tri_quality(pb, pa, pd));
-            let new_q = tri_quality(pa, pd, pc).min(tri_quality(pd, pb, pc));
-            if new_q <= old_q * 1.15 {
-                continue;
-            }
-            // Verify both flipped triangles preserve outward CCW orientation.
-            let nn0 = tri_normal_raw(pa, pd, pc);
-            let nn1 = tri_normal_raw(pd, pb, pc);
-            let nl0 = (nn0[0] * nn0[0] + nn0[1] * nn0[1] + nn0[2] * nn0[2]).sqrt();
-            let nl1 = (nn1[0] * nn1[0] + nn1[1] * nn1[1] + nn1[2] * nn1[2]).sqrt();
-            if nl0 < 1e-12 || nl1 < 1e-12 {
-                continue;
-            }
-            let avg_n = [u0[0] + u1[0], u0[1] + u1[1], u0[2] + u1[2]];
-            let al = (avg_n[0] * avg_n[0] + avg_n[1] * avg_n[1] + avg_n[2] * avg_n[2]).sqrt().max(1e-12);
-            let an = [avg_n[0] / al, avg_n[1] / al, avg_n[2] / al];
-            if dot3([nn0[0] / nl0, nn0[1] / nl0, nn0[2] / nl0], an) < 0.7
-                || dot3([nn1[0] / nl1, nn1[1] / nl1, nn1[2] / nl1], an) < 0.7
-            {
-                continue;
-            }
-            // Guard UV seams: never flip across a UV seam, and swap exact corner UVs on interior flips.
-            let uv_swap = if let Some(cuv) = corner_uvs.as_ref() {
-                let find_uv = |ti: usize, target_v: u32| -> Option<[f32; 2]> {
-                    let b0 = ti * 3;
-                    for k in 0..3 {
-                        if geom.tri_indices[b0 + k] == target_v {
-                            return Some(cuv[b0 + k]);
+                let (t0, c, fwd0) = inc.items[0];
+                let (t1, d, fwd1) = inc.items[1];
+                if t0 == t1 || c == d || fwd0 == fwd1 || flipped_tri.contains(&t0) || flipped_tri.contains(&t1) {
+                    continue;
+                }
+                let (a, b) = if fwd0 { (u, v) } else { (v, u) };
+                if !(tri_hits_sphere(geom, a, b, c) || tri_hits_sphere(geom, b, a, d)) {
+                    continue;
+                }
+                if mask_active {
+                    if let Some(vm) = mask_ro {
+                        let (ma, mb, mc, md) = (vm[a as usize], vm[b as usize], vm[c as usize], vm[d as usize]);
+                        if (ma >= 0.99 && mb >= 0.99)
+                            || (ma - mb).abs() > 0.25
+                            || (mc - md).abs() > 0.25
+                        {
+                            continue;
                         }
                     }
-                    None
-                };
-                let (Some(ua0), Some(ub0), Some(uc0), Some(ua1), Some(ub1), Some(ud1)) = (
-                    find_uv(t0, a), find_uv(t0, b), find_uv(t0, c),
-                    find_uv(t1, a), find_uv(t1, b), find_uv(t1, d),
-                ) else {
-                    continue;
-                };
-                let seam = (ua0[0] - ua1[0]).abs() > 1e-4
-                    || (ua0[1] - ua1[1]).abs() > 1e-4
-                    || (ub0[0] - ub1[0]).abs() > 1e-4
-                    || (ub0[1] - ub1[1]).abs() > 1e-4;
-                if seam {
+                }
+                let cd_key = edge_key(c, d);
+                if edge_tris.contains_key(&cd_key) || new_edges.contains(&cd_key) {
                     continue;
                 }
-                Some(([ua0, ud1, uc0], [ud1, ub0, uc0]))
-            } else {
-                None
-            };
-            geom.tri_indices[t0 * 3] = a;
-            geom.tri_indices[t0 * 3 + 1] = d;
-            geom.tri_indices[t0 * 3 + 2] = c;
-            geom.tri_indices[t1 * 3] = d;
-            geom.tri_indices[t1 * 3 + 1] = b;
-            geom.tri_indices[t1 * 3 + 2] = c;
-            if let (Some(cuv), Some((u0_new, u1_new))) = (corner_uvs.as_mut(), uv_swap) {
-                cuv[t0 * 3] = u0_new[0];
-                cuv[t0 * 3 + 1] = u0_new[1];
-                cuv[t0 * 3 + 2] = u0_new[2];
-                cuv[t1 * 3] = u1_new[0];
-                cuv[t1 * 3 + 1] = u1_new[1];
-                cuv[t1 * 3 + 2] = u1_new[2];
+                let (pa, pb, pc, pd) = (vpos(geom, a), vpos(geom, b), vpos(geom, c), vpos(geom, d));
+                let n0 = tri_normal_raw(pa, pb, pc);
+                let n1 = tri_normal_raw(pb, pa, pd);
+                let l0 = (n0[0] * n0[0] + n0[1] * n0[1] + n0[2] * n0[2]).sqrt();
+                let l1 = (n1[0] * n1[0] + n1[1] * n1[1] + n1[2] * n1[2]).sqrt();
+                if l0 < 1e-12 || l1 < 1e-12 {
+                    continue;
+                }
+                let u0 = [n0[0] / l0, n0[1] / l0, n0[2] / l0];
+                let u1 = [n1[0] / l1, n1[1] / l1, n1[2] / l1];
+                if dot3(u0, u1) < 0.82 {
+                    continue;
+                }
+                let old_q = tri_quality(pa, pb, pc).min(tri_quality(pb, pa, pd));
+                let new_q = tri_quality(pa, pd, pc).min(tri_quality(pd, pb, pc));
+                if new_q <= old_q * 1.15 {
+                    continue;
+                }
+                let nn0 = tri_normal_raw(pa, pd, pc);
+                let nn1 = tri_normal_raw(pd, pb, pc);
+                let nl0 = (nn0[0] * nn0[0] + nn0[1] * nn0[1] + nn0[2] * nn0[2]).sqrt();
+                let nl1 = (nn1[0] * nn1[0] + nn1[1] * nn1[1] + nn1[2] * nn1[2]).sqrt();
+                if nl0 < 1e-12 || nl1 < 1e-12 {
+                    continue;
+                }
+                let avg_n = [u0[0] + u1[0], u0[1] + u1[1], u0[2] + u1[2]];
+                let al = (avg_n[0] * avg_n[0] + avg_n[1] * avg_n[1] + avg_n[2] * avg_n[2]).sqrt().max(1e-12);
+                let an = [avg_n[0] / al, avg_n[1] / al, avg_n[2] / al];
+                if dot3([nn0[0] / nl0, nn0[1] / nl0, nn0[2] / nl0], an) < 0.7
+                    || dot3([nn1[0] / nl1, nn1[1] / nl1, nn1[2] / nl1], an) < 0.7
+                {
+                    continue;
+                }
+                let uv_swap = if let Some(cuv) = cuv_ro {
+                    let find_uv = |ti: usize, target_v: u32| -> Option<[f32; 2]> {
+                        let b0 = ti * 3;
+                        for k in 0..3 {
+                            if geom.tri_indices[b0 + k] == target_v {
+                                return Some(cuv[b0 + k]);
+                            }
+                        }
+                        None
+                    };
+                    let (Some(ua0), Some(ub0), Some(uc0), Some(ua1), Some(ub1), Some(ud1)) = (
+                        find_uv(t0, a), find_uv(t0, b), find_uv(t0, c),
+                        find_uv(t1, a), find_uv(t1, b), find_uv(t1, d),
+                    ) else {
+                        continue;
+                    };
+                    let seam = (ua0[0] - ua1[0]).abs() > 1e-4
+                        || (ua0[1] - ua1[1]).abs() > 1e-4
+                        || (ub0[0] - ub1[0]).abs() > 1e-4
+                        || (ub0[1] - ub1[1]).abs() > 1e-4;
+                    if seam {
+                        continue;
+                    }
+                    Some((ua0, ud1, uc0, ud1, ub0, uc0))
+                } else {
+                    None
+                };
+                flipped_tri.insert(t0);
+                flipped_tri.insert(t1);
+                new_edges.insert(cd_key);
+                planned_flips.push((t0, t1, [a, d, c], [d, b, c], uv_swap));
             }
-            flipped_tri[t0] = true;
-            flipped_tri[t1] = true;
-            new_edges.insert(cd_key);
-            ops_done += 1;
+        }
+        if !planned_flips.is_empty() {
+            ensure_mutated!();
+            for (t0, t1, tri0, tri1, uv_swap) in planned_flips {
+                geom.tri_indices[t0 * 3] = tri0[0];
+                geom.tri_indices[t0 * 3 + 1] = tri0[1];
+                geom.tri_indices[t0 * 3 + 2] = tri0[2];
+                geom.tri_indices[t1 * 3] = tri1[0];
+                geom.tri_indices[t1 * 3 + 1] = tri1[1];
+                geom.tri_indices[t1 * 3 + 2] = tri1[2];
+                if let (Some(cuv), Some((u00, u01, u02, u10, u11, u12))) = (corner_uvs.as_mut(), uv_swap) {
+                    cuv[t0 * 3] = u00;
+                    cuv[t0 * 3 + 1] = u01;
+                    cuv[t0 * 3 + 2] = u02;
+                    cuv[t1 * 3] = u10;
+                    cuv[t1 * 3 + 1] = u11;
+                    cuv[t1 * 3 + 2] = u12;
+                }
+                if has_tri_to_face {
+                    broken_fids.insert(geom.tri_to_face[t0]);
+                    broken_fids.insert(geom.tri_to_face[t1]);
+                }
+                for v in [tri0[0], tri0[1], tri0[2], tri1[1]] {
+                    dirty_normal_verts.insert(v);
+                }
+                ops_done += 1;
+            }
         }
     }
 
-    // 3. Strictly Manifold, Link-Condition Edge Collapse inside sphere (multi-pass so dense spikes melt cleanly).
+    // 3. Strictly Manifold, Link-Condition Edge Collapse strictly over local triangles (O(K), zero full-mesh Vec/HashMap!).
     for _cpass in 0..collapse_passes.max(1) {
+        // Fast read-only pre-check: skip all local adjacency/HashMap building if zero sphere edges are < min_edge_sq!
+        let has_short_candidate = {
+            let mask_ro: Option<&[f32]> = if mutated {
+                vert_mask.as_deref()
+            } else {
+                attrs.sculpt_mask().filter(|m| m.len() == geom.vertex_count())
+            };
+            let mut found = false;
+            for &t in &local_tris {
+                let base = t * 3;
+                let a = geom.tri_indices[base];
+                let b = geom.tri_indices[base + 1];
+                let c = geom.tri_indices[base + 2];
+                if !tri_hits_sphere(geom, a, b, c) {
+                    continue;
+                }
+                for (u, v) in [(a, b), (b, c), (c, a)] {
+                    if mask_active {
+                        if let Some(vm) = mask_ro {
+                            if vm[u as usize] > 0.01 || vm[v as usize] > 0.01 {
+                                continue;
+                            }
+                        }
+                    }
+                    if dist_sq(geom, u, v) < min_edge_sq {
+                        found = true;
+                        break;
+                    }
+                }
+                if found {
+                    break;
+                }
+            }
+            found
+        };
+        if !has_short_candidate {
+            break;
+        }
         let mut collapse_map: HashMap<u32, u32> = HashMap::new();
+        let mut collapse_pos: HashMap<u32, [f32; 3]> = HashMap::new();
         let mut collapse_uv: HashMap<u32, [f32; 2]> = HashMap::new();
+        let mut collapse_keep_uv: HashMap<u32, [f32; 2]> = HashMap::new();
         let mut pass_ops = 0u32;
+        let mut vert_tris: HashMap<u32, Vec<usize>> = HashMap::with_capacity(local_tris.len());
         {
-            let cur_tc = geom.tri_count();
-            let vc = geom.vertex_count();
-            let mut edge_use: HashMap<(u32, u32), u32> = HashMap::with_capacity(cur_tc * 2);
-            let mut neighbors: Vec<Vec<u32>> = vec![Vec::new(); vc];
-            let mut vert_tris: Vec<Vec<usize>> = vec![Vec::new(); vc];
-            for t in 0..cur_tc {
+            let mut edge_use: HashMap<(u32, u32), u32> = HashMap::with_capacity(local_tris.len() * 2);
+            let mut neighbors: HashMap<u32, Vec<u32>> = HashMap::with_capacity(local_tris.len());
+            for &t in &local_tris {
                 let base = t * 3;
                 let tri = [geom.tri_indices[base], geom.tri_indices[base + 1], geom.tri_indices[base + 2]];
                 for i in 0..3 {
                     let u = tri[i];
                     let v = tri[(i + 1) % 3];
                     *edge_use.entry(edge_key(u, v)).or_insert(0) += 1;
-                    if !neighbors[u as usize].contains(&v) {
-                        neighbors[u as usize].push(v);
+                    let nu = neighbors.entry(u).or_default();
+                    if !nu.contains(&v) {
+                        nu.push(v);
                     }
-                    if !neighbors[v as usize].contains(&u) {
-                        neighbors[v as usize].push(u);
+                    let nv = neighbors.entry(v).or_default();
+                    if !nv.contains(&u) {
+                        nv.push(u);
                     }
-                    vert_tris[u as usize].push(t);
+                    vert_tris.entry(u).or_default().push(t);
                 }
             }
-            let mut boundary_vert = vec![false; vc];
+            let mut boundary_vert: HashSet<u32> = HashSet::new();
             for (&(u, v), &cnt) in &edge_use {
                 if cnt != 2 {
-                    boundary_vert[u as usize] = true;
-                    boundary_vert[v as usize] = true;
+                    boundary_vert.insert(u);
+                    boundary_vert.insert(v);
                 }
             }
-            // Track UV seam vertices separately so interior vertices can still collapse INTO a seam
-            // vertex (and short seam edges can collapse along the seam) without making spikes indestructible.
-            let mut uv_seam_vert = vec![false; vc];
-            let mut first_vert_uv: Vec<Option<[f32; 2]>> = vec![None; vc];
-            if let Some(cuv) = corner_uvs.as_ref() {
-                for (ci, &vi) in geom.tri_indices.iter().enumerate() {
-                    let vu = vi as usize;
-                    let u = cuv[ci];
-                    if let Some(prev) = first_vert_uv[vu] {
-                        if (prev[0] - u[0]).abs() > 1e-4 || (prev[1] - u[1]).abs() > 1e-4 {
-                            uv_seam_vert[vu] = true;
+            let mask_ro: Option<&[f32]> = if mutated {
+                vert_mask.as_deref()
+            } else {
+                attrs.sculpt_mask().filter(|m| m.len() == geom.vertex_count())
+            };
+            let cuv_ro: Option<&[[f32; 2]]> = if mutated {
+                corner_uvs.as_deref()
+            } else {
+                attrs
+                    .get_vec2(crate::attr::AttrDomain::Corner, crate::attr::semantic::UV0)
+                    .filter(|u| u.len() == geom.tri_indices.len())
+            };
+            let vuv_ro: Option<&[[f32; 2]]> = if mutated {
+                vert_uvs.as_deref()
+            } else {
+                attrs
+                    .get_vec2(crate::attr::AttrDomain::Vertex, crate::attr::semantic::UV0)
+                    .filter(|u| u.len() == geom.vertex_count())
+            };
+            let mut uv_seam_vert: HashSet<u32> = HashSet::new();
+            let mut first_vert_uv: HashMap<u32, [f32; 2]> = HashMap::new();
+            if let Some(cuv) = cuv_ro {
+                for &t in &local_tris {
+                    let base = t * 3;
+                    for k in 0..3 {
+                        let vi = geom.tri_indices[base + k];
+                        let u = cuv[base + k];
+                        if let Some(&prev) = first_vert_uv.get(&vi) {
+                            if (prev[0] - u[0]).abs() > 1e-4 || (prev[1] - u[1]).abs() > 1e-4 {
+                                uv_seam_vert.insert(vi);
+                            }
+                        } else {
+                            first_vert_uv.insert(vi, u);
                         }
-                    } else {
-                        first_vert_uv[vu] = Some(u);
                     }
                 }
             }
 
-            let mut locked = vec![false; vc];
-            for t in 0..cur_tc {
+            let mut locked: HashSet<u32> = HashSet::new();
+            for &t in &local_tris {
                 let base = t * 3;
                 let tri = [geom.tri_indices[base], geom.tri_indices[base + 1], geom.tri_indices[base + 2]];
                 if !tri_hits_sphere(geom, tri[0], tri[1], tri[2]) {
@@ -1242,42 +1517,38 @@ fn dyntopo_refine_in_sphere_ex(
                     let raw_a = tri[e];
                     let raw_b = tri[(e + 1) % 3];
                     if mask_active {
-                        if let Some(ref vm) = vert_mask {
+                        if let Some(vm) = mask_ro {
                             if vm[raw_a as usize] > 0.01 || vm[raw_b as usize] > 0.01 {
                                 continue;
                             }
                         }
                     }
                     let d2 = dist_sq(geom, raw_a, raw_b);
-                    if locked[raw_a as usize]
-                        || locked[raw_b as usize]
-                        || boundary_vert[raw_a as usize]
-                        || boundary_vert[raw_b as usize]
-                        || d2 >= min_edge_sq
+                    if d2 >= min_edge_sq
+                        || locked.contains(&raw_a)
+                        || locked.contains(&raw_b)
+                        || boundary_vert.contains(&raw_a)
+                        || boundary_vert.contains(&raw_b)
+                        || !vert_complete(raw_a, &vert_orig_id)
+                        || !vert_complete(raw_b, &vert_orig_id)
                     {
                         continue;
                     }
                     if edge_use.get(&edge_key(raw_a, raw_b)).copied().unwrap_or(0) != 2 {
                         continue;
                     }
+                    let Some(na) = neighbors.get(&raw_a) else { continue; };
+                    let Some(nb_list) = neighbors.get(&raw_b) else { continue; };
                     // Exact Link Condition: |N(a) ∩ N(b)| MUST equal 2 for a closed manifold interior edge!
-                    let common = neighbors[raw_a as usize]
-                        .iter()
-                        .filter(|nb| neighbors[raw_b as usize].contains(nb))
-                        .count();
+                    let common = na.iter().filter(|nb| nb_list.contains(nb)).count();
                     if common != 2 {
                         continue;
                     }
-                    // Lock 1-ring of a and b too so simultaneous collapses cannot violate Link Condition!
-                    if neighbors[raw_a as usize].iter().any(|&nb| locked[nb as usize])
-                        || neighbors[raw_b as usize].iter().any(|&nb| locked[nb as usize])
-                    {
+                    if na.iter().any(|nb| locked.contains(nb)) || nb_list.iter().any(|nb| locked.contains(nb)) {
                         continue;
                     }
-                    // If one endpoint sits on a UV seam, keep the seam vertex (a) and collapse the interior
-                    // vertex (b) onto it so UV islands never tear while spikes near seams collapse cleanly.
-                    let seam_a = uv_seam_vert[raw_a as usize];
-                    let seam_b = uv_seam_vert[raw_b as usize];
+                    let seam_a = uv_seam_vert.contains(&raw_a);
+                    let seam_b = uv_seam_vert.contains(&raw_b);
                     let (a, b) = if seam_b && !seam_a { (raw_b, raw_a) } else { (raw_a, raw_b) };
                     let target_pos = if seam_a != seam_b {
                         vpos(geom, a)
@@ -1288,10 +1559,11 @@ fn dyntopo_refine_in_sphere_ex(
                             0.5 * (geom.pz[a as usize] + geom.pz[b as usize]),
                         ]
                     };
-                    // Normal-flip guard: reject true fold-overs on healthy triangles while allowing steep
-                    // pinched spikes and near-degenerate micro-triangles to collapse cleanly!
                     let mut safe = true;
-                    for &ti in vert_tris[a as usize].iter().chain(vert_tris[b as usize].iter()) {
+                    let empty_vt: &[usize] = &[];
+                    let vta = vert_tris.get(&a).map_or(empty_vt, Vec::as_slice);
+                    let vtb = vert_tris.get(&b).map_or(empty_vt, Vec::as_slice);
+                    for &ti in vta.iter().chain(vtb.iter()) {
                         let tb = ti * 3;
                         let t0 = geom.tri_indices[tb];
                         let t1 = geom.tri_indices[tb + 1];
@@ -1311,7 +1583,6 @@ fn dyntopo_refine_in_sphere_ex(
                         let np2 = if t2 == a || t2 == b { target_pos } else { op2 };
                         let nn = tri_normal_raw(np0, np1, np2);
                         let nl = (nn[0] * nn[0] + nn[1] * nn[1] + nn[2] * nn[2]).sqrt();
-                        // Strict fold-over & needle-sliver guard: never flip a triangle past ~75° or crush a healthy tri into a spike!
                         let old_q = tri_quality(op0, op1, op2);
                         let new_q = tri_quality(np0, np1, np2);
                         if nl < 1e-12
@@ -1325,22 +1596,27 @@ fn dyntopo_refine_in_sphere_ex(
                     if !safe {
                         continue;
                     }
-                    geom.set_vertex_pos(a, target_pos);
+                    collapse_pos.insert(a, target_pos);
                     if !seam_a && !seam_b {
-                        if let (Some(ua), Some(ub)) = (first_vert_uv[a as usize], first_vert_uv[b as usize]) {
+                        if let (Some(&ua), Some(&ub)) = (first_vert_uv.get(&a), first_vert_uv.get(&b)) {
                             let um = [0.5 * (ua[0] + ub[0]), 0.5 * (ua[1] + ub[1])];
                             collapse_uv.insert(a, um);
                             collapse_uv.insert(b, um);
+                            collapse_keep_uv.insert(a, um);
+                        } else if let Some(vuv) = vuv_ro {
+                            let ua = vuv[a as usize];
+                            let ub = vuv[b as usize];
+                            collapse_keep_uv.insert(a, [0.5 * (ua[0] + ub[0]), 0.5 * (ua[1] + ub[1])]);
                         }
                     }
                     collapse_map.insert(b, a);
-                    locked[a as usize] = true;
-                    locked[b as usize] = true;
-                    for &nb in &neighbors[a as usize] {
-                        locked[nb as usize] = true;
+                    locked.insert(a);
+                    locked.insert(b);
+                    for &nb in na {
+                        locked.insert(nb);
                     }
-                    for &nb in &neighbors[b as usize] {
-                        locked[nb as usize] = true;
+                    for &nb in nb_list {
+                        locked.insert(nb);
                     }
                     pass_ops += 1;
                     ops_done += 1;
@@ -1350,147 +1626,307 @@ fn dyntopo_refine_in_sphere_ex(
         if collapse_map.is_empty() || pass_ops == 0 {
             break;
         }
-        let mut filtered: Vec<u32> = Vec::with_capacity(geom.tri_indices.len());
-        let mut filtered_uvs: Vec<[f32; 2]> = if corner_uvs.is_some() {
-            Vec::with_capacity(geom.tri_indices.len())
-        } else {
-            Vec::new()
-        };
-        let old_uvs = corner_uvs.as_deref();
-        for (ti, tri) in geom.tri_indices.chunks_exact(3).enumerate() {
-            let a = collapse_map.get(&tri[0]).copied().unwrap_or(tri[0]);
-            let b = collapse_map.get(&tri[1]).copied().unwrap_or(tri[1]);
-            let c = collapse_map.get(&tri[2]).copied().unwrap_or(tri[2]);
-            if a != b && b != c && c != a {
-                filtered.extend_from_slice(&[a, b, c]);
-                if let Some(cuv) = old_uvs {
-                    let tb = ti * 3;
+        ensure_mutated!();
+
+        // Apply kept vertex positions & UVs.
+        for (&a, &pos) in &collapse_pos {
+            geom.set_vertex_pos(a, pos);
+            geom.aabb.expand_point(pos);
+            dirty_normal_verts.insert(a);
+        }
+        if let Some(ref mut vuv) = vert_uvs {
+            for (&a, &uv) in &collapse_keep_uv {
+                vuv[a as usize] = uv;
+            }
+        }
+
+        // Update ONLY triangles incident to collapsed vertices (O(K)) and collect dead degenerate triangles.
+        let mut touched_tris: HashSet<usize> = HashSet::new();
+        for (&b, &a) in &collapse_map {
+            if let Some(list) = vert_tris.get(&a) {
+                touched_tris.extend(list.iter().copied());
+            }
+            if let Some(list) = vert_tris.get(&b) {
+                touched_tris.extend(list.iter().copied());
+            }
+        }
+        let mut dead_tris: Vec<usize> = Vec::new();
+        for t in touched_tris {
+            let tb = t * 3;
+            let orig_tri = [geom.tri_indices[tb], geom.tri_indices[tb + 1], geom.tri_indices[tb + 2]];
+            let a = collapse_map.get(&orig_tri[0]).copied().unwrap_or(orig_tri[0]);
+            let b = collapse_map.get(&orig_tri[1]).copied().unwrap_or(orig_tri[1]);
+            let c = collapse_map.get(&orig_tri[2]).copied().unwrap_or(orig_tri[2]);
+            if has_tri_to_face {
+                broken_fids.insert(geom.tri_to_face[t]);
+            }
+            if a == b || b == c || c == a {
+                dead_tris.push(t);
+            } else {
+                geom.tri_indices[tb] = a;
+                geom.tri_indices[tb + 1] = b;
+                geom.tri_indices[tb + 2] = c;
+                if let Some(ref mut cuv) = corner_uvs {
                     for k in 0..3 {
-                        let uv = collapse_uv.get(&tri[k]).copied().unwrap_or(cuv[tb + k]);
-                        filtered_uvs.push(uv);
+                        if let Some(&uv) = collapse_uv.get(&orig_tri[k]) {
+                            cuv[tb + k] = uv;
+                        }
                     }
                 }
+                dirty_normal_verts.insert(a);
+                dirty_normal_verts.insert(b);
+                dirty_normal_verts.insert(c);
             }
         }
-        if corner_uvs.is_some() {
-            corner_uvs = Some(filtered_uvs);
-        }
-        let old_vc = geom.vertex_count();
-        let mut used = vec![false; old_vc];
-        for &vi in &filtered {
-            used[vi as usize] = true;
-        }
-        let mut remap = vec![u32::MAX; old_vc];
-        let mut new_to_old = Vec::with_capacity(old_vc);
-        for old_i in 0..old_vc {
-            if used[old_i] {
-                remap[old_i] = new_to_old.len() as u32;
-                new_to_old.push(old_i as u32);
+
+        // O(K) swap-remove dead triangles in descending order!
+        dead_tris.sort_unstable_by(|a, b| b.cmp(a));
+        dead_tris.dedup();
+        for dead_t in dead_tris {
+            let last_t = geom.tri_count() - 1;
+            let dead_orig = cur_to_orig.remove(&dead_t).unwrap_or(dead_t);
+            orig_tri_slot.insert(dead_orig, usize::MAX);
+            local_tri_set.remove(&dead_t);
+            if dead_t != last_t {
+                let db = dead_t * 3;
+                let lb = last_t * 3;
+                geom.tri_indices[db] = geom.tri_indices[lb];
+                geom.tri_indices[db + 1] = geom.tri_indices[lb + 1];
+                geom.tri_indices[db + 2] = geom.tri_indices[lb + 2];
+                if let Some(ref mut cuv) = corner_uvs {
+                    cuv[db] = cuv[lb];
+                    cuv[db + 1] = cuv[lb + 1];
+                    cuv[db + 2] = cuv[lb + 2];
+                }
+                if has_tri_to_face {
+                    geom.tri_to_face[dead_t] = geom.tri_to_face[last_t];
+                }
+                let last_orig = cur_to_orig.remove(&last_t).unwrap_or(last_t);
+                orig_tri_slot.insert(last_orig, dead_t);
+                cur_to_orig.insert(dead_t, last_orig);
+                if local_tri_set.remove(&last_t) {
+                    local_tri_set.insert(dead_t);
+                }
+            }
+            geom.tri_indices.truncate(geom.tri_indices.len() - 3);
+            if let Some(ref mut cuv) = corner_uvs {
+                cuv.truncate(cuv.len() - 3);
+            }
+            if has_tri_to_face {
+                geom.tri_to_face.pop();
             }
         }
-        if new_to_old.len() < old_vc {
-            let mut npx = Vec::with_capacity(new_to_old.len());
-            let mut npy = Vec::with_capacity(new_to_old.len());
-            let mut npz = Vec::with_capacity(new_to_old.len());
-            for &oi in &new_to_old {
-                npx.push(geom.px[oi as usize]);
-                npy.push(geom.py[oi as usize]);
-                npz.push(geom.pz[oi as usize]);
+        local_tris.clear();
+        local_tris.extend(local_tri_set.iter().copied());
+
+        // Rebuild local vertex->tri index over `local_tris` (O(K)) for O(1) swap-remove of collapsed vertices.
+        let mut local_vtris: HashMap<u32, Vec<usize>> = HashMap::with_capacity(local_tris.len());
+        for &t in &local_tris {
+            let tb = t * 3;
+            for k in 0..3 {
+                local_vtris.entry(geom.tri_indices[tb + k]).or_default().push(t);
             }
-            geom.px = npx;
-            geom.py = npy;
-            geom.pz = npz;
-            geom.nx.resize(new_to_old.len(), 0.0);
-            geom.ny.resize(new_to_old.len(), 1.0);
-            geom.nz.resize(new_to_old.len(), 0.0);
-            for vi in &mut filtered {
-                *vi = remap[*vi as usize];
+        }
+
+        // O(K) swap-remove dead vertices in descending order so `last_v` is always alive & unmoved!
+        let mut dead_verts: Vec<u32> = collapse_map.keys().copied().collect();
+        dead_verts.sort_unstable_by(|a, b| b.cmp(a));
+        let cur_tc = geom.tri_count();
+        for dead_v in dead_verts {
+            let last_v = (geom.vertex_count() - 1) as u32;
+            dirty_normal_verts.remove(&dead_v);
+            if dead_v < last_v {
+                // Remap every triangle referencing `last_v` -> `dead_v` in O(deg(last_v))!
+                if let Some(list) = local_vtris.remove(&last_v) {
+                    for &t in &list {
+                        if t < cur_tc {
+                            let tb = t * 3;
+                            for k in 0..3 {
+                                if geom.tri_indices[tb + k] == last_v {
+                                    geom.tri_indices[tb + k] = dead_v;
+                                }
+                            }
+                        }
+                    }
+                    local_vtris.insert(dead_v, list);
+                }
+                let orig_last_v = vert_orig_id.remove(&last_v).unwrap_or(last_v);
+                vert_orig_id.insert(dead_v, orig_last_v);
+                if (orig_last_v as usize) < init_vc {
+                    if had_vert_tris {
+                        for &orig_t in geom.adjacency.tris_of(orig_last_v) {
+                            let cur_t = orig_tri_slot.get(&(orig_t as usize)).copied().unwrap_or(orig_t as usize);
+                            if cur_t < cur_tc {
+                                let tb = cur_t * 3;
+                                for k in 0..3 {
+                                    if geom.tri_indices[tb + k] == last_v {
+                                        geom.tri_indices[tb + k] = dead_v;
+                                    }
+                                }
+                            }
+                        }
+                    } else if pbvh.valid {
+                        let li = (orig_last_v as usize) / (leaf_size as usize);
+                        if li < pbvh.leaf_count() {
+                            for &orig_t in pbvh.leaf_tris_slice(li) {
+                                let cur_t = orig_tri_slot.get(&(orig_t as usize)).copied().unwrap_or(orig_t as usize);
+                                if cur_t < cur_tc {
+                                    let tb = cur_t * 3;
+                                    for k in 0..3 {
+                                        if geom.tri_indices[tb + k] == last_v {
+                                            geom.tri_indices[tb + k] = dead_v;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if dirty_normal_verts.remove(&last_v) {
+                    dirty_normal_verts.insert(dead_v);
+                }
+            } else {
+                local_vtris.remove(&dead_v);
+                vert_orig_id.remove(&dead_v);
             }
-            attrs.permute_vertices(&new_to_old);
+            let du = dead_v as usize;
+            geom.px.swap_remove(du);
+            geom.py.swap_remove(du);
+            geom.pz.swap_remove(du);
+            geom.nx.swap_remove(du);
+            geom.ny.swap_remove(du);
+            geom.nz.swap_remove(du);
             if let Some(ref mut vm) = vert_mask {
-                *vm = new_to_old.iter().map(|&oi| vm.get(oi as usize).copied().unwrap_or(0.0)).collect();
+                if du < vm.len() {
+                    vm.swap_remove(du);
+                }
             }
-            compacted_new_to_old = Some(new_to_old);
+            if let Some(ref mut vuv) = vert_uvs {
+                if du < vuv.len() {
+                    vuv.swap_remove(du);
+                }
+            }
+            attrs.swap_remove_vertex(du);
         }
-        geom.tri_indices = filtered;
     }
 
-    if ops_done > 0 {
+    if mutated && ops_done > 0 {
         let final_tc = geom.tri_count();
-        if orig_poly_face.is_empty() {
-            geom.tri_to_face = (0..final_tc as u32).collect();
-        } else {
-            let map_back = |v: u32| -> u32 {
-                compacted_new_to_old.as_ref().and_then(|m| m.get(v as usize).copied()).unwrap_or(v)
-            };
-            let mut matched_fid: Vec<Option<u32>> = vec![None; final_tc];
-            let mut surviving_counts: HashMap<u32, u32> = HashMap::new();
-            for t in 0..final_tc {
-                let mut key = [
-                    map_back(geom.tri_indices[t * 3]),
-                    map_back(geom.tri_indices[t * 3 + 1]),
-                    map_back(geom.tri_indices[t * 3 + 2]),
-                ];
-                key.sort_unstable();
-                if let Some(&fid) = orig_poly_face.get(&key) {
-                    matched_fid[t] = Some(fid);
-                    *surviving_counts.entry(fid).or_insert(0) += 1;
+        let final_vc = geom.vertex_count();
+
+        // Separate any surviving sibling triangle of a broken quad in O(K) so untouched quads stay intact!
+        if has_tri_to_face && !broken_fids.is_empty() {
+            let mut fid_kept: HashSet<u32> = HashSet::with_capacity(broken_fids.len());
+            for &t in &local_tris {
+                let fid = geom.tri_to_face[t];
+                if broken_fids.contains(&fid) && !fid_kept.insert(fid) {
+                    geom.tri_to_face[t] = next_fid;
+                    next_fid += 1;
                 }
             }
-            let mut fid_remap: HashMap<u32, u32> = HashMap::new();
-            let mut next_fid = 0u32;
-            let mut rebuilt = Vec::with_capacity(final_tc);
-            for slot in matched_fid {
-                let assigned = match slot {
-                    Some(old_fid) if surviving_counts.get(&old_fid) == orig_face_tri_count.get(&old_fid) => {
-                        *fid_remap.entry(old_fid).or_insert_with(|| {
-                            let id = next_fid;
-                            next_fid += 1;
-                            id
-                        })
-                    }
-                    _ => {
-                        let id = next_fid;
-                        next_fid += 1;
-                        id
-                    }
-                };
-                rebuilt.push(assigned);
-            }
-            geom.tri_to_face = rebuilt;
+        } else if !has_tri_to_face && !geom.tri_to_face.is_empty() {
+            geom.tri_to_face.resize(final_tc, 0);
         }
-        geom.invalidate_adjacency();
-        geom.recompute_normals_full();
-        geom.recompute_aabb();
-        *topo = None; // Sculpting dense mode; lazily rebuilt preserving untouched quads if entering Edit Mode.
-        let face_slots = geom.tri_to_face.iter().copied().max().map(|m| m as usize + 1).unwrap_or(final_tc);
-        attrs.resize_domains(geom.vertex_count(), 0, face_slots, geom.tri_indices.len());
-        if let Some(vm) = vert_mask {
-            if vm.len() == geom.vertex_count() {
-                attrs.columns.insert(
-                    (crate::attr::AttrDomain::Vertex, crate::attr::semantic::SCULPT_MASK.to_string()),
-                    crate::attr::AttrColumn::F32(vm),
-                );
+
+        // Exact O(K) localized smooth normal recomputation for every touched vertex!
+        if !dirty_normal_verts.is_empty() {
+            let mut local_vtris: HashMap<u32, Vec<usize>> = HashMap::with_capacity(local_tris.len());
+            for &t in &local_tris {
+                let tb = t * 3;
+                for k in 0..3 {
+                    local_vtris.entry(geom.tri_indices[tb + k]).or_default().push(t);
+                }
             }
+            let mut seen_t: HashSet<usize> = HashSet::new();
+            for &v in &dirty_normal_verts {
+                if (v as usize) >= final_vc {
+                    continue;
+                }
+                seen_t.clear();
+                let mut sx = 0.0f32;
+                let mut sy = 0.0f32;
+                let mut sz = 0.0f32;
+                let mut accum_tri = |t: usize| {
+                    if t >= final_tc || !seen_t.insert(t) {
+                        return;
+                    }
+                    let tb = t * 3;
+                    let a = geom.tri_indices[tb];
+                    let b = geom.tri_indices[tb + 1];
+                    let c = geom.tri_indices[tb + 2];
+                    if a != v && b != v && c != v {
+                        return;
+                    }
+                    let n = tri_normal_raw(vpos(geom, a), vpos(geom, b), vpos(geom, c));
+                    sx += n[0];
+                    sy += n[1];
+                    sz += n[2];
+                };
+                if let Some(list) = local_vtris.get(&v) {
+                    for &t in list {
+                        accum_tri(t);
+                    }
+                }
+                // Include exterior triangles if `v` sits on the rim of `local_tris`.
+                if !vert_complete(v, &vert_orig_id) {
+                    let orig_v = vert_orig_id.get(&v).copied().unwrap_or(v);
+                    if (orig_v as usize) < init_vc {
+                        if had_vert_tris {
+                            for &orig_t in geom.adjacency.tris_of(orig_v) {
+                                let cur_t = orig_tri_slot.get(&(orig_t as usize)).copied().unwrap_or(orig_t as usize);
+                                accum_tri(cur_t);
+                            }
+                        } else if pbvh.valid {
+                            let li = (orig_v as usize) / (leaf_size as usize);
+                            if li < pbvh.leaf_count() {
+                                for &orig_t in pbvh.leaf_tris_slice(li) {
+                                    let cur_t = orig_tri_slot.get(&(orig_t as usize)).copied().unwrap_or(orig_t as usize);
+                                    accum_tri(cur_t);
+                                }
+                            }
+                        }
+                    }
+                }
+                let len = (sx * sx + sy * sy + sz * sz).sqrt();
+                if len > 1e-12 {
+                    let inv = 1.0 / len;
+                    geom.nx[v as usize] = sx * inv;
+                    geom.ny[v as usize] = sy * inv;
+                    geom.nz[v as usize] = sz * inv;
+                }
+            }
+        }
+
+        // Restore zero-copy attribute columns in O(1) before domain resize.
+        if let Some(vm) = vert_mask {
+            attrs.columns.insert(
+                (crate::attr::AttrDomain::Vertex, crate::attr::semantic::SCULPT_MASK.to_string()),
+                crate::attr::AttrColumn::F32(vm),
+            );
         }
         if let Some(cuv) = corner_uvs {
-            if cuv.len() == geom.tri_indices.len() {
-                let mut vuv = vec![[0.0f32; 2]; geom.vertex_count()];
-                for (ci, &vi) in geom.tri_indices.iter().enumerate() {
-                    vuv[vi as usize] = cuv[ci];
-                }
-                attrs.columns.insert(
-                    (crate::attr::AttrDomain::Corner, crate::attr::semantic::UV0.to_string()),
-                    crate::attr::AttrColumn::Vec2(cuv),
-                );
-                attrs.columns.insert(
-                    (crate::attr::AttrDomain::Vertex, crate::attr::semantic::UV0.to_string()),
-                    crate::attr::AttrColumn::Vec2(vuv),
-                );
-            }
+            attrs.columns.insert(
+                (crate::attr::AttrDomain::Corner, crate::attr::semantic::UV0.to_string()),
+                crate::attr::AttrColumn::Vec2(cuv),
+            );
         }
+        if let Some(vuv) = vert_uvs {
+            attrs.columns.insert(
+                (crate::attr::AttrDomain::Vertex, crate::attr::semantic::UV0.to_string()),
+                crate::attr::AttrColumn::Vec2(vuv),
+            );
+        }
+
+        let face_slots = if has_tri_to_face {
+            next_fid as usize
+        } else {
+            final_tc
+        };
+        attrs.resize_domains(final_vc, 0, face_slots, geom.tri_indices.len());
+        geom.invalidate_adjacency();
+        *topo = None;
         pbvh.invalidate();
-        dirty.mark_all_dirty(geom.vertex_count() as u32);
+        dirty.mark_all_dirty(final_vc as u32);
     }
 
     ops_done

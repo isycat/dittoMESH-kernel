@@ -3299,14 +3299,22 @@ unsafe fn pbr_maps_from_argb_ptrs(
     if tex_w == 0 || tex_h == 0 || base_argb.is_null() {
         return None;
     }
+    static SRGB_TO_LIN: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+    let srgb_lut = SRGB_TO_LIN.get_or_init(|| {
+        let mut lut = [0.0f32; 256];
+        for (i, slot) in lut.iter_mut().enumerate() {
+            *slot = (i as f32 / 255.0).powf(2.2);
+        }
+        lut
+    });
     let count = (tex_w as usize).checked_mul(tex_h as usize)?;
     let mut set = dittomesh_core::PbrTextureSet::new(tex_w, tex_h);
     let inv = 1.0 / 255.0;
     let bc_slice = unsafe { slice::from_raw_parts(base_argb, count) };
     for (i, &px) in bc_slice.iter().enumerate() {
-        let r = (((px >> 16) & 0xFF) as f32 * inv).powf(2.2);
-        let g = (((px >> 8) & 0xFF) as f32 * inv).powf(2.2);
-        let b = ((px & 0xFF) as f32 * inv).powf(2.2);
+        let r = srgb_lut[((px >> 16) & 0xFF) as usize];
+        let g = srgb_lut[((px >> 8) & 0xFF) as usize];
+        let b = srgb_lut[(px & 0xFF) as usize];
         set.base_color.data[i] = [r, g, b, 1.0];
     }
     if !aorm_argb.is_null() {

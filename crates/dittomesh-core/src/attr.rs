@@ -123,6 +123,22 @@ impl AttrColumn {
         }
     }
 
+    #[inline]
+    pub fn swap_remove(&mut self, idx: usize) {
+        match self {
+            Self::F32(v) if idx < v.len() => { v.swap_remove(idx); }
+            Self::Vec2(v) if idx < v.len() => { v.swap_remove(idx); }
+            Self::Vec3(v) if idx < v.len() => { v.swap_remove(idx); }
+            Self::Vec4(v) if idx < v.len() => { v.swap_remove(idx); }
+            Self::U32(v) if idx < v.len() => { v.swap_remove(idx); }
+            Self::I32(v) if idx < v.len() => { v.swap_remove(idx); }
+            Self::U8(v) if idx < v.len() => { v.swap_remove(idx); }
+            Self::U16x4(v) if idx < v.len() => { v.swap_remove(idx); }
+            Self::U64(v) if idx < v.len() => { v.swap_remove(idx); }
+            _ => {}
+        }
+    }
+
     /// Reorders or compacts elements according to `new_to_old` (used by PBVH Morton sorting and Dyntopo compaction).
     /// Uses bounds-safe lookup so grown/compacted vertex buffers never panic across FFI.
     pub fn permute(&mut self, new_to_old: &[u32]) {
@@ -308,6 +324,17 @@ impl AttributeStore {
 
     pub fn set_column(&mut self, domain: AttrDomain, name: &str, col: AttrColumn) {
         self.columns.insert((domain, name.to_string()), col);
+    }
+
+    /// O(1) swap-remove of a collapsed vertex across vertex bitsets and every `AttrDomain::Vertex` column.
+    pub fn swap_remove_vertex(&mut self, idx: usize) {
+        self.vert_select.swap_remove(idx);
+        self.vert_hide.swap_remove(idx);
+        for ((domain, _), col) in &mut self.columns {
+            if *domain == AttrDomain::Vertex {
+                col.swap_remove(idx);
+            }
+        }
     }
 
     #[inline]

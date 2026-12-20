@@ -209,8 +209,13 @@ pub fn sculpt_dab_textured(
 
     let sym_masks = symmetry_sign_list(params.symmetry);
     let mut hits = Vec::new();
+    let mut dirty_ranges = Vec::new();
+    let mut dirty_boundary_verts = Vec::new();
     let mut total_mod = 0u32;
     let mut total_leaves = 0u32;
+    let flags = DirtyFlags::POSITIONS
+        .union(DirtyFlags::NORMALS)
+        .union(DirtyFlags::RENDER_PACKED);
 
     for sym in sym_masks {
         let sc = [center[0] * sym[0], center[1] * sym[1], center[2] * sym[2]];
@@ -260,15 +265,32 @@ pub fn sculpt_dab_textured(
                 leaf_mod += 1;
             }
             if leaf_mod > 0 {
+                let bnd = pbvh.leaf_boundary_verts_slice(leaf_idx as usize);
+                for &bv in bnd {
+                    let bi = bv as usize;
+                    bb.expand_point([geom.px[bi], geom.py[bi], geom.pz[bi]]);
+                }
+                dirty_boundary_verts.extend_from_slice(bnd);
                 pbvh.set_leaf_aabb(leaf_idx as usize, bb);
-                dirty.mark_vertex_range(leaf.vert_start, leaf.vert_count, DirtyFlags::POSITIONS.union(DirtyFlags::NORMALS));
+                dirty_ranges.push(crate::dirty::DirtyRange::new(leaf.vert_start, leaf.vert_count));
+                dirty.mark_vertex_range(leaf.vert_start, leaf.vert_count, flags);
                 total_mod += leaf_mod;
             }
         }
     }
 
     if total_mod > 0 {
-        geom.recompute_normals_full();
+        pbvh.refit_hierarchy();
+        DirtyTracker::coalesce_ranges(&mut dirty_ranges);
+        let boundary_ranges = geom.recompute_normals_for_ranges_with_boundary(
+            &dirty_ranges,
+            &[],
+            Some(&dirty_boundary_verts),
+        );
+        let nrm_flags = DirtyFlags::NORMALS.union(DirtyFlags::RENDER_PACKED);
+        for br in boundary_ranges {
+            dirty.mark_vertex_range(br.start, br.count, nrm_flags);
+        }
     }
     DabResult { modified_vertices: total_mod, touched_leaves: total_leaves }
 }
@@ -295,8 +317,13 @@ pub fn sculpt_dab_vdm(
     let (t_axis, b_axis, n_axis) = ortho_tangent_frame(normal, stroke_dir, vdm.angle);
 
     let mut hits = Vec::new();
+    let mut dirty_ranges = Vec::new();
+    let mut dirty_boundary_verts = Vec::new();
     pbvh.query_sphere(center, r, &mut hits);
     let mut total_mod = 0u32;
+    let flags = DirtyFlags::POSITIONS
+        .union(DirtyFlags::NORMALS)
+        .union(DirtyFlags::RENDER_PACKED);
 
     for &leaf_idx in &hits {
         let mut leaf_mod = 0u32;
@@ -332,14 +359,31 @@ pub fn sculpt_dab_vdm(
             leaf_mod += 1;
         }
         if leaf_mod > 0 {
+            let bnd = pbvh.leaf_boundary_verts_slice(leaf_idx as usize);
+            for &bv in bnd {
+                let bi = bv as usize;
+                bb.expand_point([geom.px[bi], geom.py[bi], geom.pz[bi]]);
+            }
+            dirty_boundary_verts.extend_from_slice(bnd);
             pbvh.set_leaf_aabb(leaf_idx as usize, bb);
-            dirty.mark_vertex_range(leaf.vert_start, leaf.vert_count, DirtyFlags::POSITIONS.union(DirtyFlags::NORMALS));
+            dirty_ranges.push(crate::dirty::DirtyRange::new(leaf.vert_start, leaf.vert_count));
+            dirty.mark_vertex_range(leaf.vert_start, leaf.vert_count, flags);
             total_mod += leaf_mod;
         }
     }
 
     if total_mod > 0 {
-        geom.recompute_normals_full();
+        pbvh.refit_hierarchy();
+        DirtyTracker::coalesce_ranges(&mut dirty_ranges);
+        let boundary_ranges = geom.recompute_normals_for_ranges_with_boundary(
+            &dirty_ranges,
+            &[],
+            Some(&dirty_boundary_verts),
+        );
+        let nrm_flags = DirtyFlags::NORMALS.union(DirtyFlags::RENDER_PACKED);
+        for br in boundary_ranges {
+            dirty.mark_vertex_range(br.start, br.count, nrm_flags);
+        }
     }
     DabResult { modified_vertices: total_mod, touched_leaves: hits.len() as u32 }
 }

@@ -362,6 +362,7 @@ pub fn bin_ribbon_triangles_by_uv_tile(
     attrs: &AttributeStore,
     precomputed_tri_uvs: Option<&[[f32; 2]]>,
     ray_bvh: Option<&RayBvh>,
+    pbvh: Option<&crate::pbvh::Pbvh>,
     w: u32,
     h: u32,
     udim_cols: u32,
@@ -402,8 +403,9 @@ pub fn bin_ribbon_triangles_by_uv_tile(
     let r = radius.max(1e-5);
     let tile_cols = (w + DIRTY_TILE_SIZE - 1) >> DIRTY_TILE_SHIFT;
     let tile_rows = (h + DIRTY_TILE_SIZE - 1) >> DIRTY_TILE_SHIFT;
+    let mut pbvh_leaves: Vec<u32> = Vec::new();
 
-    // 1. Gather unique candidate triangles across all symmetry ribbon groups using ONE BVH sphere query per group!
+    // 1. Gather unique candidate triangles across all symmetry ribbon groups using ONE BVH/PBVH sphere query per group!
     for group in sym_groups {
         if group.is_empty() {
             continue;
@@ -424,7 +426,18 @@ pub fn bin_ribbon_triangles_by_uv_tile(
         let half_diag = ((gmax[0] - mid[0]).powi(2) + (gmax[1] - mid[1]).powi(2) + (gmax[2] - mid[2]).powi(2)).sqrt();
         let query_r = half_diag + r;
 
-        let use_bvh = ray_bvh.is_some_and(|bvh| bvh.query_sphere(mid, query_r, &mut scratch.query_buf));
+        let use_bvh = if ray_bvh.is_some_and(|bvh| bvh.query_sphere(mid, query_r, &mut scratch.query_buf)) {
+            true
+        } else if let Some(p) = pbvh.filter(|p| p.valid && !p.leaves.is_empty()) {
+            p.query_sphere(mid, query_r, &mut pbvh_leaves);
+            scratch.query_buf.clear();
+            for &li in &pbvh_leaves {
+                scratch.query_buf.extend_from_slice(p.leaf_tris_slice(li as usize));
+            }
+            true
+        } else {
+            false
+        };
         let iter_len = if use_bvh { scratch.query_buf.len() } else { tc };
         for i in 0..iter_len {
             let t = if use_bvh { scratch.query_buf[i] as usize } else { i };

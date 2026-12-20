@@ -3326,4 +3326,204 @@ mod tests {
         grid.proportional_translate([f32::NAN, 1.0, 0.0], 1.0, FalloffCurve::Smooth, false);
         assert!(grid.geom.px.iter().all(|v| v.is_finite()));
     }
+
+    #[test]
+    fn heavy_mesh_sculpt_dyntopo_and_paint_scale_locality() {
+        use std::time::Instant;
+
+        // Helper: run identical small-radius dabs on a mesh and return average per-dab ms + counters.
+        let bench_sphere = |label: &str, segs: u32, rings: u32, dyntopo_detail: f32| {
+            let mut mesh = primitives::make_uv_sphere(1.0, segs, rings);
+            let tc = mesh.geom.tri_count();
+            let vc = mesh.geom.vertex_count();
+            mesh.set_mode(MeshMode::Sculpt);
+            mesh.ensure_pbvh(true);
+            mesh.geom.ensure_vert_tris();
+
+            let params = BrushParams {
+                kind: BrushKind::Draw,
+                radius: 0.08,
+                strength: 0.4,
+                falloff: FalloffCurve::Smooth,
+                ..Default::default()
+            };
+            mesh.begin_sculpt_stroke(BrushKind::Draw, [0.0, 0.0, 1.0]);
+            let t0 = Instant::now();
+            for i in 0..10 {
+                let a = (i as f32) * 0.01;
+                mesh.sculpt_dab([a.sin(), 0.0, a.cos()], [a.sin(), 0.0, a.cos()], params);
+            }
+            let draw_ms = t0.elapsed().as_secs_f64() * 1000.0 / 10.0;
+            mesh.end_sculpt_stroke();
+
+            // Dyntopo no-op dab (edges inside brush are already within detail band -> 0 ops, PBVH stays valid, 0 undo!)
+            let undo_before = mesh.undo.undo_len();
+            let t1 = Instant::now();
+            let mut noop_ops = 0u32;
+            for i in 0..5 {
+                let a = (i as f32) * 0.01;
+                noop_ops += mesh.dyntopo_refine_in_sphere([a.sin(), 0.0, a.cos()], 0.06, dyntopo_detail);
+            }
+            let dyntopo_noop_ms = t1.elapsed().as_secs_f64() * 1000.0 / 5.0;
+            if noop_ops == 0 {
+                assert!(mesh.pbvh.valid, "{label}: 0-op dyntopo must NOT invalidate PBVH");
+                assert_eq!(mesh.undo.undo_len(), undo_before, "{label}: 0-op dyntopo must NOT push full-mesh undo");
+            }
+
+            // Sculpt with FrontFaces + BoundaryEdges auto-mask (5 dabs)
+            mesh.stroke.auto_mask_flags = AutoMaskFlags(AutoMaskFlags::FRONT_FACES.0 | AutoMaskFlags::BOUNDARY_EDGES.0);
+            mesh.begin_sculpt_stroke(BrushKind::Draw, [0.0, 0.0, 1.0]);
+            let t2 = Instant::now();
+            for i in 0..5 {
+                let a = (i as f32) * 0.01;
+                mesh.sculpt_dab([a.sin(), 0.0, a.cos()], [a.sin(), 0.0, a.cos()], params);
+            }
+            let automask_ms = t2.elapsed().as_secs_f64() * 1000.0 / 5.0;
+            mesh.end_sculpt_stroke();
+            mesh.stroke.auto_mask_flags = AutoMaskFlags::NONE;
+
+            // MultiPlaneScrape dab (5 dabs)
+            let mps_params = BrushParams { kind: BrushKind::MultiPlaneScrape, radius: 0.08, strength: 0.5, ..Default::default() };
+            mesh.begin_sculpt_stroke(BrushKind::MultiPlaneScrape, [0.0, 0.0, 1.0]);
+            let t3 = Instant::now();
+            for i in 0..5 {
+                let a = (i as f32) * 0.01;
+                mesh.sculpt_dab([a.sin(), 0.0, a.cos()], [a.sin(), 0.0, a.cos()], mps_params);
+            }
+            let mps_ms = t3.elapsed().as_secs_f64() * 1000.0 / 5.0;
+            mesh.end_sculpt_stroke();
+            assert!(mesh.pbvh.valid, "{label}: MultiPlaneScrape must keep PBVH valid");
+
+            // Cloth brush dab (5 dabs)
+            let cloth_params = BrushParams { kind: BrushKind::Cloth, radius: 0.08, strength: 0.2, ..Default::default() };
+            mesh.begin_sculpt_stroke(BrushKind::Cloth, [0.0, 0.0, 1.0]);
+            let t4 = Instant::now();
+            for i in 0..5 {
+                let a = (i as f32) * 0.01;
+                mesh.sculpt_dab([a.sin(), 0.0, a.cos()], [a.sin(), 0.0, a.cos()], cloth_params);
+            }
+            let cloth_ms = t4.elapsed().as_secs_f64() * 1000.0 / 5.0;
+            mesh.end_sculpt_stroke();
+            assert!(mesh.pbvh.valid, "{label}: localized Cloth brush must keep PBVH valid");
+
+            // 3D Paint Ribbon on 2048x2048 stack (5 ribbons after warmup)
+            mesh.ensure_ray_bvh();
+            let mut stack = MaterialLayerStack::new(2048, 2048);
+            stack.add_fill_layer("Base", [0.8, 0.8, 0.8, 1.0], 0.0, 0.5, 0.5);
+            let pl = stack.add_paint_layer("Paint");
+            stack.evaluate_dirty();
+            let brush = MultiChannelBrush {
+                channels: PbrChannelMask::BASE_COLOR,
+                base_color: [0.9, 0.2, 0.2, 1.0],
+                radius: 0.06,
+                strength: 0.8,
+                falloff: FalloffCurve::Smooth,
+                ..Default::default()
+            };
+            let pts = [[0.0f32, 0.0, 1.0], [0.02, 0.0, 0.9998], [0.04, 0.0, 0.9992]];
+            let _ = stack.paint_3d_material_ribbon(&mesh, pl, &pts, brush, None, 1.0, [0.0; 3], 1, 1, false);
+            let _ = stack.evaluate_dirty();
+            let t5 = Instant::now();
+            let mut paint_hits = 0u32;
+            for _ in 0..5 {
+                paint_hits += stack.paint_3d_material_ribbon(&mesh, pl, &pts, brush, None, 1.0, [0.0; 3], 1, 1, false);
+                let _ = stack.evaluate_dirty();
+            }
+            let paint_ms = t5.elapsed().as_secs_f64() * 1000.0 / 5.0;
+            assert!(paint_hits > 0, "{label}: 3D paint ribbon must hit texels");
+
+            eprintln!(
+                "[{label}] vc={vc} tc={tc}: draw={draw_ms:.3}ms dyntopo_noop={dyntopo_noop_ms:.3}ms(ops={noop_ops}) automask={automask_ms:.3}ms mps={mps_ms:.3}ms cloth={cloth_ms:.3}ms paint2k={paint_ms:.3}ms"
+            );
+            (draw_ms, dyntopo_noop_ms, automask_ms, mps_ms, cloth_ms, paint_ms)
+        };
+
+        let (_, _, _, _, _, _) = bench_sphere("small_5k", 48, 54, 0.10);
+        let (draw_65k, dyntopo_65k, auto_65k, mps_65k, cloth_65k, paint_65k) = bench_sphere("sphere_65k", 256, 128, 0.03);
+
+        // True 131,072-triangle grid (256x256 quads = 131K tris): verify O(K) locality for 0-op dyntopo, active dyntopo split,
+        // sculpt dab, auto-mask, cloth, and 2K 3D paint ribbon (even when ray_bvh is invalid -> PBVH fallback!).
+        let mut grid_131k = primitives::make_grid(4.0, 4.0, 256, 256);
+        assert_eq!(grid_131k.geom.tri_count(), 131_072);
+        grid_131k.set_mode(MeshMode::Sculpt);
+        grid_131k.ensure_pbvh(true);
+        grid_131k.geom.ensure_vert_tris();
+
+        // 0-op dyntopo on 131K tris (cell edge is 4.0/256 = 0.0156, diag = 0.0221 -> detail_size=0.020 triggers 0 ops!)
+        let t_dn = Instant::now();
+        let ops_0 = grid_131k.dyntopo_refine_in_sphere([0.0, 0.0, 0.0], 0.06, 0.020);
+        let grid_dyntopo_noop_ms = t_dn.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(ops_0, 0, "131K grid with detail=0.020 should perform 0 dyntopo ops");
+        assert!(grid_131k.pbvh.valid, "0-op dyntopo on 131K grid must preserve valid PBVH");
+
+        // Active dyntopo split on 131K tris (detail_size=0.008 splits only local brush triangles in O(K)!)
+        let tris_before = grid_131k.geom.tri_count();
+        let t_ds = Instant::now();
+        let ops_split = grid_131k.dyntopo_refine_in_sphere([0.0, 0.0, 0.0], 0.04, 0.008);
+        let grid_dyntopo_split_ms = t_ds.elapsed().as_secs_f64() * 1000.0;
+        assert!(ops_split > 0, "131K grid with detail=0.008 must split local edges");
+        assert!(grid_131k.geom.tri_count() > tris_before);
+        // Untouched quads outside the brush must remain intact in tri_to_face!
+        let mut grid_copy_for_topo = grid_131k.clone();
+        grid_copy_for_topo.ensure_topology();
+        let topo_ref = grid_copy_for_topo.topo.as_ref().unwrap();
+        let mut fverts = Vec::with_capacity(8);
+        let mut quad_faces = 0usize;
+        for f in topo_ref.face_alive.iter_ones() {
+            topo_ref.face_vertices(f, &mut fverts);
+            if fverts.len() == 4 {
+                quad_faces += 1;
+            }
+        }
+        assert!(quad_faces > 60_000, "Untouched quads on 131K grid must survive local dyntopo (got {quad_faces})");
+
+        // 3D Paint Ribbon on 131K grid with PBVH fallback (invalid ray_bvh) & 2048x2048 texture
+        grid_131k.ensure_pbvh(true);
+        grid_131k.ray_bvh.invalidate();
+        let mut stack_131k = MaterialLayerStack::new(2048, 2048);
+        stack_131k.add_fill_layer("Base", [0.8, 0.8, 0.8, 1.0], 0.0, 0.5, 0.5);
+        let pl_131k = stack_131k.add_paint_layer("Paint");
+        stack_131k.evaluate_dirty();
+        let gbrush = MultiChannelBrush {
+            channels: PbrChannelMask::BASE_COLOR,
+            base_color: [0.2, 0.7, 0.9, 1.0],
+            radius: 0.08,
+            strength: 0.8,
+            falloff: FalloffCurve::Smooth,
+            ..Default::default()
+        };
+        let gpts = [[0.0f32, 0.0, 0.0], [0.03, 0.0, 0.0], [0.06, 0.0, 0.0]];
+        let _ = stack_131k.paint_3d_material_ribbon(&grid_131k, pl_131k, &gpts, gbrush, None, 1.0, [0.0; 3], 1, 1, false);
+        let _ = stack_131k.evaluate_dirty();
+        let t_gp = Instant::now();
+        let gp_hits = stack_131k.paint_3d_material_ribbon(&grid_131k, pl_131k, &gpts, gbrush, None, 1.0, [0.0; 3], 1, 1, false);
+        let _ = stack_131k.evaluate_dirty();
+        let grid_paint_ms = t_gp.elapsed().as_secs_f64() * 1000.0;
+        assert!(gp_hits > 0, "131K grid 3D paint ribbon via PBVH fallback must hit texels");
+
+        eprintln!(
+            "[grid_131k] tc=131072: dyntopo_noop={grid_dyntopo_noop_ms:.3}ms dyntopo_split={grid_dyntopo_split_ms:.3}ms(ops={ops_split}, quads={quad_faces}) paint2k_pbvh={grid_paint_ms:.3}ms"
+        );
+
+        assert!(
+            grid_131k.geom.tri_count() - tris_before < 4_000,
+            "131K dyntopo split must remain local (added {} tris)",
+            grid_131k.geom.tri_count() - tris_before
+        );
+        // Generous release-only sanity ceilings (old O(N) dyntopo was ~66ms on 65K / >150ms on 131K!):
+        #[cfg(not(debug_assertions))]
+        {
+            assert!(draw_65k < 20.0, "65K draw dab too slow: {draw_65k:.3}ms");
+            assert!(dyntopo_65k < 15.0, "65K dyntopo noop too slow: {dyntopo_65k:.3}ms");
+            assert!(auto_65k < 15.0, "65K auto-mask dab too slow: {auto_65k:.3}ms");
+            assert!(mps_65k < 15.0, "65K MultiPlaneScrape dab too slow: {mps_65k:.3}ms");
+            assert!(cloth_65k < 25.0, "65K localized Cloth dab too slow: {cloth_65k:.3}ms");
+            assert!(paint_65k < 25.0, "65K 2K paint ribbon too slow: {paint_65k:.3}ms");
+            assert!(grid_dyntopo_noop_ms < 15.0, "131K dyntopo noop too slow: {grid_dyntopo_noop_ms:.3}ms");
+            assert!(grid_dyntopo_split_ms < 30.0, "131K local dyntopo split too slow: {grid_dyntopo_split_ms:.3}ms");
+            assert!(grid_paint_ms < 30.0, "131K 2K paint ribbon (PBVH fallback) too slow: {grid_paint_ms:.3}ms");
+        }
+        #[cfg(debug_assertions)]
+        let _ = (draw_65k, dyntopo_65k, auto_65k, mps_65k, cloth_65k, paint_65k, grid_dyntopo_noop_ms, grid_dyntopo_split_ms, grid_paint_ms);
+    }
 }
