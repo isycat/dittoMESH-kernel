@@ -2073,13 +2073,23 @@ impl Mesh {
         if selected.is_empty() {
             return 0;
         }
-        self.push_undo_snapshot(if seam { "Mark Seam" } else { "Clear Seam" });
-        self.attrs.edge_seam.resize(ec, false);
-        for e in &selected {
-            self.attrs.edge_seam.set(*e as usize, seam);
+        self.push_undo_snapshot(if seam { "Cut Seam" } else { "Weld Seam" });
+        if seam {
+            self.attrs.edge_seam.resize(ec, false);
+            for e in &selected {
+                self.attrs.edge_seam.set(*e as usize, true);
+            }
+            self.dirty.attribute_generation += 1;
+            selected.len() as u32
+        } else {
+            uv_ext::uv_weld_seam_edges(
+                &self.geom,
+                self.topo.as_ref().unwrap(),
+                &mut self.attrs,
+                &mut self.dirty,
+                &selected,
+            )
         }
-        self.dirty.attribute_generation += 1;
-        selected.len() as u32
     }
 
     pub fn uv_select_island_at(&mut self, u: f32, v: f32, additive: bool) -> u32 {

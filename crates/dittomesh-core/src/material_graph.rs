@@ -558,6 +558,7 @@ impl PbrTextureSet {
     pub const DEFAULT_NORMAL: [f32; 4] = [0.5, 0.5, 1.0, 1.0];
     pub const DEFAULT_AO: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
     pub const DEFAULT_EMISSIVE: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
+    pub const DEFAULT_PAINT_EMISSIVE: [f32; 4] = [0.0, 0.0, 0.0, 0.0];
 
     pub fn new(width: u32, height: u32) -> Self {
         Self {
@@ -577,7 +578,8 @@ impl PbrTextureSet {
     pub fn new_for_paint(width: u32, height: u32) -> Self {
         Self {
             base_color: Tex2D::new(width, height, [0.5, 0.5, 0.5, 1.0]),
-            metallic: Tex2D::new_gray(width, height, 0.0),
+            // metallic[3] carries per-pixel Opacity coverage alpha on Paint layers (0.0 until OPACITY is painted).
+            metallic: Tex2D::new(width, height, [0.0, 0.0, 0.0, 0.0]),
             roughness: Tex2D::new_gray(width, height, 0.5),
             height: Tex2D::new_gray(width, height, 0.5),
             normal: Tex2D::empty(width, height),

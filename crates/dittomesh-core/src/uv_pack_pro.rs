@@ -2119,4 +2119,45 @@ mod tests {
         let uvs_taut = mesh_taut.attrs.get_vec2(crate::attr::AttrDomain::Corner, crate::attr::semantic::UV0).expect("taut UVs");
         assert_eq!(count_flipped_uv_tris(&mesh_taut.geom, uvs_taut), 0, "Taut hoop Pelt unwrap must have 0 flipped tris!");
     }
+
+    #[test]
+    fn weld_seam_edges_stitches_split_islands_and_clears_uv_cuts() {
+        let mut mesh = crate::primitives::make_cube(2.0);
+        mesh.ensure_topology();
+        let before_islands = crate::uv::uv_smart_project(&mesh.geom, &mut mesh.attrs, &mut mesh.dirty, 55.0f32.to_radians(), 0.02);
+        assert_eq!(before_islands, 6, "Cube Smart Project should produce 6 separate UV islands");
+        // Mark all UV island borders as seams, select one seam edge, and weld it!
+        let topo = mesh.topo.as_ref().unwrap();
+        let marked = crate::uv_ext::uv_seams_from_islands(&mesh.geom, topo, &mut mesh.attrs);
+        assert_eq!(marked, 12);
+        let weld_edge = mesh.attrs.edge_seam.iter_ones().next().expect("a cube seam edge");
+        mesh.attrs.edge_select.resize(topo.total_edge_slots(), false);
+        mesh.attrs.edge_select.set(weld_edge as usize, true);
+        let welded = mesh.uv_mark_selected_edges_seam(false);
+        assert_eq!(welded, 1);
+        assert!(!mesh.attrs.edge_seam.get(weld_edge as usize), "Welded edge must no longer be marked as seam");
+        let after_seams = crate::uv_ext::uv_seams_from_islands(&mesh.geom, mesh.topo.as_ref().unwrap(), &mut mesh.attrs);
+        assert_eq!(after_seams, 11, "Welding 1 seam edge on a 6-island cube must stitch the 2 islands and drop UV cut edges from 12 to 11");
+        assert!(!mesh.attrs.edge_select.get(weld_edge as usize), "Welded edge should be deselected so it does not stay highlighted");
+    }
+
+    #[test]
+    fn uv_relax_corner_islands_actually_relaxes_distorted_corner_uvs() {
+        let mut mesh = crate::primitives::make_icosphere(1.0, 2);
+        crate::uv::uv_project_spherical(&mesh.geom, &mut mesh.attrs, &mut mesh.dirty);
+        let before = mesh.attrs.get_vec2(crate::attr::AttrDomain::Corner, crate::attr::semantic::UV0).unwrap().to_vec();
+        let before_dist: f32 = crate::uv_ext::uv_compute_distortion(&mesh.geom, &mesh.attrs)
+            .iter()
+            .map(|d| d.angle_stretch + d.area_stretch)
+            .sum();
+        let moved = crate::uv::uv_relax_minimize_stretch(&mut mesh.geom, &mut mesh.attrs, &mut mesh.dirty, 8);
+        assert!(moved > 50, "Relax UVs must visibly update corner UVs! moved={moved}");
+        let after = mesh.attrs.get_vec2(crate::attr::AttrDomain::Corner, crate::attr::semantic::UV0).unwrap();
+        assert_ne!(before.as_slice(), after, "Corner UVs must change after Relax UVs");
+        let after_dist: f32 = crate::uv_ext::uv_compute_distortion(&mesh.geom, &mesh.attrs)
+            .iter()
+            .map(|d| d.angle_stretch + d.area_stretch)
+            .sum();
+        assert!(after_dist < before_dist, "Relax UVs must reduce total UV distortion! before={before_dist:.2}, after={after_dist:.2}");
+    }
 }

@@ -145,6 +145,13 @@ fn uv_to_atlas_px(uv: [f32; 2], w: u32, h: u32, tile_cols: u32, tile_rows: u32) 
     (px, py)
 }
 
+#[inline(always)]
+fn accum_channel_alpha(cur_a: f32, wt: f32) -> (f32, f32) {
+    let new_a = (cur_a + wt * (1.0 - cur_a)).clamp(0.0, 1.0);
+    let bw = if new_a > 1e-6 { (wt / new_a).clamp(0.0, 1.0) } else { wt };
+    (new_a, bw)
+}
+
 #[inline]
 fn smoothstep01(t: f32) -> f32 {
     let x = t.clamp(0.0, 1.0);
@@ -1808,7 +1815,7 @@ impl MaterialLayerStack {
             layers: Vec::new(),
             mesh_maps: HashMap::new(),
             composite: PbrTextureSet::new(w, h),
-            height_normal_strength: 4.5,
+            height_normal_strength: 8.0,
             next_id: 1,
             dirty_rect: Some([0, 0, w, h]),
             last_eval_rect: Some([0, 0, w, h]),
@@ -2925,7 +2932,10 @@ impl MaterialLayerStack {
             for l in list.iter_mut() {
                 match &mut l.kind {
                     MaterialLayerKind::Paint { channels, .. } => {
-                        std::sync::Arc::make_mut(channels).custom.entry(cname.to_string()).or_insert_with(|| Tex2D::new(w, h, def));
+                        std::sync::Arc::make_mut(channels)
+                            .custom
+                            .entry(cname.to_string())
+                            .or_insert_with(|| Tex2D::new(w, h, [def[0], def[1], def[2], 0.0]));
                     }
                     MaterialLayerKind::Group { children, .. } => init_layers(children, cname, def, w, h),
                     _ => {}
@@ -3072,7 +3082,7 @@ impl MaterialLayerStack {
         let channels = std::sync::Arc::make_mut(channels);
         let paint_alpha = std::sync::Arc::make_mut(paint_alpha);
         if !eraser && brush.channels.contains(PbrChannelMask::EMISSIVE) {
-            channels.emissive.ensure_allocated(PbrTextureSet::DEFAULT_EMISSIVE);
+            channels.emissive.ensure_allocated(PbrTextureSet::DEFAULT_PAINT_EMISSIVE);
         }
 
         let mut centers: Vec<[f32; 3]> = Vec::with_capacity(16);
@@ -3173,19 +3183,20 @@ impl MaterialLayerStack {
                     }
                     let wt = (wt * alpha_mul).clamp(0.0, 1.0);
                     if eraser {
-                        let cur_a = paint_alpha.data[idx][0];
-                        let next_a = (cur_a * (1.0 - wt)).clamp(0.0, 1.0);
-                        paint_alpha.data[idx] = [next_a, next_a, next_a, 1.0];
+                        let keep = (1.0 - wt).clamp(0.0, 1.0);
+                        let pa = &mut paint_alpha.data[idx];
+                        for k in 0..4 { pa[k] = (pa[k] * keep).clamp(0.0, 1.0); }
+                        channels.metallic.data[idx][3] = (channels.metallic.data[idx][3] * keep).clamp(0.0, 1.0);
+                        if !channels.emissive.data.is_empty() {
+                            channels.emissive.data[idx][3] = (channels.emissive.data[idx][3] * keep).clamp(0.0, 1.0);
+                        }
                         return;
                     }
-                    let eff_wt = (wt * brush.base_color[3].clamp(0.0, 1.0)).clamp(0.0, 1.0);
-                    let cur_a = paint_alpha.data[idx][0];
-                    let new_a = (cur_a + eff_wt * (1.0 - cur_a)).clamp(0.0, 1.0);
-                    let bw = if new_a > 1e-6 { (eff_wt / new_a).clamp(0.0, 1.0) } else { eff_wt };
-                    paint_alpha.data[idx] = [new_a, new_a, new_a, 1.0];
+                    let has_op = brush.channels.contains(PbrChannelMask::OPACITY);
+                    let eff_wt = if has_op { wt } else { (wt * brush.base_color[3].clamp(0.0, 1.0)).clamp(0.0, 1.0) };
 
                     let (bc, mt, rg, ht, em) = if let Some(m) = maps {
-                        match alignment {
+                        let (mbc, mmt, mrg, mht, mem) = match alignment {
                             BrushAlignment::BrushAligned => sample_pbr_stroke_anchor(m, world_pos, anchor, pattern_scale),
                             BrushAlignment::ModelAligned => {
                                 let local_p = [
@@ -3212,36 +3223,54 @@ impl MaterialLayerStack {
                                     },
                                 )
                             }
-                        }
+                        };
+                        let eff_em = if mem[0] + mem[1] + mem[2] > 1e-5 { mem } else { brush.emissive };
+                        (mbc, mmt, mrg, mht, eff_em)
                     } else {
                         (brush.base_color, brush.metallic, brush.roughness, brush.height, brush.emissive)
                     };
 
                     if brush.channels.contains(PbrChannelMask::BASE_COLOR) {
+                        let (na, bw) = accum_channel_alpha(paint_alpha.data[idx][0], eff_wt);
+                        paint_alpha.data[idx][0] = na;
                         let c = &mut channels.base_color.data[idx];
                         c[0] += (bc[0] - c[0]) * bw;
                         c[1] += (bc[1] - c[1]) * bw;
                         c[2] += (bc[2] - c[2]) * bw;
-                        c[3] = 1.0;
+                    }
+                    if has_op {
+                        let (na, bw) = accum_channel_alpha(channels.metallic.data[idx][3], wt);
+                        channels.metallic.data[idx][3] = na;
+                        channels.base_color.data[idx][3] += (brush.base_color[3].clamp(0.0, 1.0) - channels.base_color.data[idx][3]) * bw;
                     }
                     if brush.channels.contains(PbrChannelMask::METALLIC) {
-                        let v = channels.metallic.data[idx][0] + (mt - channels.metallic.data[idx][0]) * bw;
-                        channels.metallic.data[idx] = [v, v, v, 1.0];
+                        let (na, bw) = accum_channel_alpha(paint_alpha.data[idx][1], eff_wt);
+                        paint_alpha.data[idx][1] = na;
+                        let m = &mut channels.metallic.data[idx];
+                        let v = m[0] + (mt - m[0]) * bw;
+                        m[0] = v;
+                        m[1] = v;
+                        m[2] = v;
                     }
                     if brush.channels.contains(PbrChannelMask::ROUGHNESS) {
+                        let (na, bw) = accum_channel_alpha(paint_alpha.data[idx][2], eff_wt);
+                        paint_alpha.data[idx][2] = na;
                         let v = channels.roughness.data[idx][0] + (rg - channels.roughness.data[idx][0]) * bw;
                         channels.roughness.data[idx] = [v, v, v, 1.0];
                     }
                     if brush.channels.contains(PbrChannelMask::HEIGHT) {
+                        let (na, bw) = accum_channel_alpha(paint_alpha.data[idx][3], eff_wt);
+                        paint_alpha.data[idx][3] = na;
                         let v = channels.height.data[idx][0] + (ht - channels.height.data[idx][0]) * bw;
                         channels.height.data[idx] = [v, v, v, 1.0];
                     }
                     if brush.channels.contains(PbrChannelMask::EMISSIVE) {
                         let c = &mut channels.emissive.data[idx];
+                        let (na, bw) = accum_channel_alpha(c[3], eff_wt);
                         c[0] += (em[0] - c[0]) * bw;
                         c[1] += (em[1] - c[1]) * bw;
                         c[2] += (em[2] - c[2]) * bw;
-                        c[3] = 1.0;
+                        c[3] = na;
                     }
                 },
             );
@@ -3510,7 +3539,7 @@ impl MaterialLayerStack {
         let channels = std::sync::Arc::make_mut(channels);
         let paint_alpha = std::sync::Arc::make_mut(paint_alpha);
         if !eraser && brush.channels.contains(PbrChannelMask::EMISSIVE) {
-            channels.emissive.ensure_allocated(PbrTextureSet::DEFAULT_EMISSIVE);
+            channels.emissive.ensure_allocated(PbrTextureSet::DEFAULT_PAINT_EMISSIVE);
         }
 
         let num_active = scratch.active_tiles.len();
@@ -3816,23 +3845,25 @@ impl MaterialLayerStack {
                                                         *mt_ptr.add(idx),
                                                         *rg_ptr.add(idx),
                                                         *ht_ptr.add(idx),
-                                                        if em_ptr.is_null() { PbrTextureSet::DEFAULT_EMISSIVE } else { *em_ptr.add(idx) },
+                                                        if em_ptr.is_null() { PbrTextureSet::DEFAULT_PAINT_EMISSIVE } else { *em_ptr.add(idx) },
                                                     )));
                                                 }
                                             }
                                         }
                                         local_hits += 1;
                                         if eraser {
-                                            let cur_a = (*pa_ptr.add(idx))[0];
-                                            let next_a = (cur_a * (1.0 - comb_w)).clamp(0.0, 1.0);
-                                            *pa_ptr.add(idx) = [next_a, next_a, next_a, 1.0];
+                                            let keep = (1.0 - comb_w).clamp(0.0, 1.0);
+                                            let pa = &mut *pa_ptr.add(idx);
+                                            for k in 0..4 { pa[k] = (pa[k] * keep).clamp(0.0, 1.0); }
+                                            let m = &mut *mt_ptr.add(idx);
+                                            m[3] = (m[3] * keep).clamp(0.0, 1.0);
+                                            if !em_ptr.is_null() {
+                                                let em = &mut *em_ptr.add(idx);
+                                                em[3] = (em[3] * keep).clamp(0.0, 1.0);
+                                            }
                                         } else {
-                                            let cur_a = (*pa_ptr.add(idx))[0];
-                                            let new_a = (cur_a + comb_w * (1.0 - cur_a)).clamp(0.0, 1.0);
-                                            let bw = if new_a > 1e-6 { (comb_w / new_a).clamp(0.0, 1.0) } else { comb_w };
-                                            *pa_ptr.add(idx) = [new_a, new_a, new_a, 1.0];
                                             let (bc, mt, rg, ht, em) = if let Some(m) = maps {
-                                                match alignment {
+                                                let (mbc, mmt, mrg, mht, mem) = match alignment {
                                                     BrushAlignment::BrushAligned => {
                                                         sample_pbr_stroke_anchor(m, [ewx, ewy, ewz], anchors_ref[hit_anchor_idx], pattern_scale)
                                                     }
@@ -3859,44 +3890,58 @@ impl MaterialLayerStack {
                                                             [sem[0], sem[1], sem[2]],
                                                         )
                                                     }
-                                                }
+                                                };
+                                                let eff_em = if mem[0] + mem[1] + mem[2] > 1e-5 { mem } else { brush.emissive };
+                                                (mbc, mmt, mrg, mht, eff_em)
                                             } else {
                                                 (brush.base_color, brush.metallic, brush.roughness, brush.height, brush.emissive)
                                             };
-                                            if has_base || has_op {
+                                            let pa = &mut *pa_ptr.add(idx);
+                                            if has_base {
+                                                let (na, bw) = accum_channel_alpha(pa[0], comb_w);
+                                                pa[0] = na;
                                                 let c = &mut *bc_ptr.add(idx);
-                                                if has_base {
-                                                    c[0] += (bc[0] - c[0]) * bw;
-                                                    c[1] += (bc[1] - c[1]) * bw;
-                                                    c[2] += (bc[2] - c[2]) * bw;
-                                                }
-                                                if has_op {
-                                                    c[3] += (brush.base_color[3].clamp(0.0, 1.0) - c[3]) * bw;
-                                                } else if has_base {
-                                                    c[3] = 1.0;
-                                                }
+                                                c[0] += (bc[0] - c[0]) * bw;
+                                                c[1] += (bc[1] - c[1]) * bw;
+                                                c[2] += (bc[2] - c[2]) * bw;
+                                            }
+                                            if has_op {
+                                                let m = &mut *mt_ptr.add(idx);
+                                                let (na, bw) = accum_channel_alpha(m[3], comb_w);
+                                                m[3] = na;
+                                                let c = &mut *bc_ptr.add(idx);
+                                                c[3] += (brush.base_color[3].clamp(0.0, 1.0) - c[3]) * bw;
                                             }
                                             if has_mt {
-                                                let cur = (*mt_ptr.add(idx))[0];
-                                                let v = cur + (mt - cur) * bw;
-                                                *mt_ptr.add(idx) = [v, v, v, 1.0];
+                                                let (na, bw) = accum_channel_alpha(pa[1], comb_w);
+                                                pa[1] = na;
+                                                let m = &mut *mt_ptr.add(idx);
+                                                let v = m[0] + (mt - m[0]) * bw;
+                                                m[0] = v;
+                                                m[1] = v;
+                                                m[2] = v;
                                             }
                                             if has_rg {
+                                                let (na, bw) = accum_channel_alpha(pa[2], comb_w);
+                                                pa[2] = na;
                                                 let cur = (*rg_ptr.add(idx))[0];
                                                 let v = cur + (rg - cur) * bw;
                                                 *rg_ptr.add(idx) = [v, v, v, 1.0];
                                             }
                                             if has_ht {
+                                                let (na, bw) = accum_channel_alpha(pa[3], comb_w);
+                                                pa[3] = na;
                                                 let cur = (*ht_ptr.add(idx))[0];
                                                 let v = cur + (ht - cur) * bw;
                                                 *ht_ptr.add(idx) = [v, v, v, 1.0];
                                             }
                                             if has_em {
                                                 let c = &mut *em_ptr.add(idx);
+                                                let (na, bw) = accum_channel_alpha(c[3], comb_w);
                                                 c[0] += (em[0] - c[0]) * bw;
                                                 c[1] += (em[1] - c[1]) * bw;
                                                 c[2] += (em[2] - c[2]) * bw;
-                                                c[3] = 1.0;
+                                                c[3] = na;
                                             }
                                         }
                                     }
@@ -4127,10 +4172,22 @@ impl MaterialLayerStack {
         let udim_rows = self.udim_rows;
         let face_group_filter = self.active_face_group;
         let strict_inside_ref = self.uv_strict_inside.as_slice();
+        let alpha_stamp = self.brush_alpha.clone();
+        let mut stroke_undo = if self.stroke_undo.as_ref().map(|u| u.layer_id) == Some(layer_id) {
+            self.stroke_undo.take()
+        } else {
+            None
+        };
         let Some(layer) = find_layer_mut(&mut self.layers, layer_id) else {
+            if stroke_undo.is_some() {
+                self.stroke_undo = stroke_undo;
+            }
             return 0;
         };
         let MaterialLayerKind::Paint { channels, paint_alpha } = &mut layer.kind else {
+            if stroke_undo.is_some() {
+                self.stroke_undo = stroke_undo;
+            }
             return 0;
         };
         let channels = std::sync::Arc::make_mut(channels);
@@ -4147,6 +4204,28 @@ impl MaterialLayerStack {
         let inv_scale = 1.0 / stencil_scale.max(1e-3);
         let (sa, ca) = stencil_angle_rad.sin_cos();
         let rgba_valid = stencil_rgba.filter(|b| stencil_w > 0 && stencil_h > 0 && b.len() >= (stencil_w * stencil_h * 4) as usize);
+        let rgba_opaque_luma_mask = rgba_valid.is_some_and(|bytes| {
+            let n = (stencil_w * stencil_h) as usize;
+            let step = (n / 1024).max(1);
+            let mut has_transparent = false;
+            let mut has_chroma = false;
+            let mut i = 0;
+            while i < n {
+                let o = i * 4;
+                if bytes[o + 3] < 250 {
+                    has_transparent = true;
+                    break;
+                }
+                let r = bytes[o] as i32;
+                let g = bytes[o + 1] as i32;
+                let b = bytes[o + 2] as i32;
+                if (r - g).abs() > 8 || (g - b).abs() > 8 {
+                    has_chroma = true;
+                }
+                i += step;
+            }
+            !has_transparent && !has_chroma
+        });
 
         let (hits, rect) = rasterize_3d_dab_generic(
             &mesh.geom,
@@ -4179,12 +4258,22 @@ impl MaterialLayerStack {
                     let sx = ((u * stencil_w as f32) as u32).min(stencil_w - 1);
                     let sy = (((1.0 - v) * stencil_h as f32) as u32).min(stencil_h - 1);
                     let off = ((sy * stencil_w + sx) * 4) as usize;
-                    (
-                        bytes[off] as f32 / 255.0,
-                        bytes[off + 1] as f32 / 255.0,
-                        bytes[off + 2] as f32 / 255.0,
-                        bytes[off + 3] as f32 / 255.0,
-                    )
+                    let r = bytes[off] as f32 / 255.0;
+                    let g = bytes[off + 1] as f32 / 255.0;
+                    let b = bytes[off + 2] as f32 / 255.0;
+                    let a_byte = bytes[off + 3] as f32 / 255.0;
+                    if rgba_opaque_luma_mask {
+                        let lum = (0.299 * r + 0.587 * g + 0.114 * b).clamp(0.0, 1.0);
+                        (brush.base_color[0], brush.base_color[1], brush.base_color[2], lum)
+                    } else {
+                        (r, g, b, a_byte)
+                    }
+                } else if let Some(stamp) = &alpha_stamp {
+                    if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
+                        return;
+                    }
+                    let pat = stamp.sample(u, 1.0 - v).clamp(0.0, 1.0);
+                    (brush.base_color[0], brush.base_color[1], brush.base_color[2], pat)
                 } else {
                     let pat = eval_procedural_stencil(pattern_code, u, v);
                     (brush.base_color[0], brush.base_color[1], brush.base_color[2], pat)
@@ -4193,41 +4282,82 @@ impl MaterialLayerStack {
                 if a <= 1e-5 {
                     return;
                 }
-                let old_a = paint_alpha.data[idx][0];
-                let new_a = old_a + a * (1.0 - old_a);
-                paint_alpha.data[idx] = [new_a, new_a, new_a, 1.0];
-                let mix4 = |cur: [f32; 4], tgt: [f32; 4]| -> [f32; 4] {
-                    [
-                        cur[0] + (tgt[0] - cur[0]) * a,
-                        cur[1] + (tgt[1] - cur[1]) * a,
-                        cur[2] + (tgt[2] - cur[2]) * a,
-                        cur[3] + (tgt[3] - cur[3]) * a,
-                    ]
-                };
+                if let Some(su) = &mut stroke_undo {
+                    let wd = idx >> 6;
+                    let bit = 1u64 << (idx & 63);
+                    if wd < su.touched.len() && (su.touched[wd] & bit) == 0 {
+                        su.touched[wd] |= bit;
+                        su.entries.push((
+                            idx,
+                            (
+                                paint_alpha.data[idx],
+                                channels.base_color.data[idx],
+                                channels.metallic.data[idx],
+                                channels.roughness.data[idx],
+                                channels.height.data[idx],
+                                read_emissive_or_default(&channels.emissive, idx),
+                            ),
+                        ));
+                    }
+                }
                 if brush.channels.contains(PbrChannelMask::BASE_COLOR) {
-                    channels.base_color.data[idx] = mix4(channels.base_color.data[idx], [sr, sg, sb, 1.0]);
+                    let (na, bw) = accum_channel_alpha(paint_alpha.data[idx][0], a);
+                    paint_alpha.data[idx][0] = na;
+                    let c = &mut channels.base_color.data[idx];
+                    c[0] += (sr - c[0]) * bw;
+                    c[1] += (sg - c[1]) * bw;
+                    c[2] += (sb - c[2]) * bw;
+                }
+                if brush.channels.contains(PbrChannelMask::OPACITY) {
+                    let (na, bw) = accum_channel_alpha(channels.metallic.data[idx][3], a);
+                    channels.metallic.data[idx][3] = na;
+                    channels.base_color.data[idx][3] += (brush.base_color[3].clamp(0.0, 1.0) - channels.base_color.data[idx][3]) * bw;
                 }
                 if brush.channels.contains(PbrChannelMask::METALLIC) {
-                    let m = brush.metallic;
-                    channels.metallic.data[idx] = mix4(channels.metallic.data[idx], [m, m, m, 1.0]);
+                    let (na, bw) = accum_channel_alpha(paint_alpha.data[idx][1], a);
+                    paint_alpha.data[idx][1] = na;
+                    let m = &mut channels.metallic.data[idx];
+                    let v = m[0] + (brush.metallic - m[0]) * bw;
+                    m[0] = v;
+                    m[1] = v;
+                    m[2] = v;
                 }
                 if brush.channels.contains(PbrChannelMask::ROUGHNESS) {
-                    let r = brush.roughness;
-                    channels.roughness.data[idx] = mix4(channels.roughness.data[idx], [r, r, r, 1.0]);
+                    let (na, bw) = accum_channel_alpha(paint_alpha.data[idx][2], a);
+                    paint_alpha.data[idx][2] = na;
+                    let v = channels.roughness.data[idx][0] + (brush.roughness - channels.roughness.data[idx][0]) * bw;
+                    channels.roughness.data[idx] = [v, v, v, 1.0];
                 }
                 if brush.channels.contains(PbrChannelMask::HEIGHT) {
+                    let (na, bw) = accum_channel_alpha(paint_alpha.data[idx][3], a);
+                    paint_alpha.data[idx][3] = na;
                     let ht = (0.5 + (brush.height - 0.5) * mask_a).clamp(0.0, 1.0);
-                    channels.height.data[idx] = mix4(channels.height.data[idx], [ht, ht, ht, 1.0]);
+                    let v = channels.height.data[idx][0] + (ht - channels.height.data[idx][0]) * bw;
+                    channels.height.data[idx] = [v, v, v, 1.0];
                 }
                 if brush.channels.contains(PbrChannelMask::EMISSIVE) {
-                    let em = brush.emissive;
-                    channels.emissive.data[idx] = mix4(channels.emissive.data[idx], [em[0], em[1], em[2], 1.0]);
+                    let c = &mut channels.emissive.data[idx];
+                    let (na, bw) = accum_channel_alpha(c[3], a);
+                    c[0] += (brush.emissive[0] - c[0]) * bw;
+                    c[1] += (brush.emissive[1] - c[1]) * bw;
+                    c[2] += (brush.emissive[2] - c[2]) * bw;
+                    c[3] = na;
                 }
             },
         );
         if let Some([x0, y0, x1, y1]) = rect {
             layer.cache_dirty = true;
+            if let Some(su) = &mut stroke_undo {
+                su.rect = Some(match su.rect {
+                    Some([ax0, ay0, ax1, ay1]) => [ax0.min(x0), ay0.min(y0), ax1.max(x1), ay1.max(y1)],
+                    None => [x0, y0, x1, y1],
+                });
+            }
+            self.stroke_undo = stroke_undo;
+            self.note_layer_edit(layer_id);
             self.mark_dirty_rect(x0, y0, x1, y1);
+        } else if stroke_undo.is_some() {
+            self.stroke_undo = stroke_undo;
         }
         hits
     }
@@ -4298,11 +4428,15 @@ impl MaterialLayerStack {
         let MaterialLayerKind::Paint { channels, paint_alpha } = &mut layer.kind else { return 0; };
         let channels = std::sync::Arc::make_mut(channels);
         let paint_alpha = std::sync::Arc::make_mut(paint_alpha);
-        let ctex = channels.custom.entry(channel_name.to_string()).or_insert_with(|| Tex2D::new(w, h, def_val));
+        let ctex = channels
+            .custom
+            .entry(channel_name.to_string())
+            .or_insert_with(|| Tex2D::new(w, h, [def_val[0], def_val[1], def_val[2], 0.0]));
         let tc = mesh.geom.tri_count();
         let has_corner_uvs = mesh.attrs.get_vec2(AttrDomain::Corner, semantic::UV0).is_some_and(|u| u.len() == tc * 3);
         let fallback_uvs = if has_corner_uvs { None } else { Some(mesh.extract_triangle_uvs()) };
         let bvh_ref = mesh.ray_bvh.is_valid().then_some(&mesh.ray_bvh);
+        let _ = paint_alpha;
         let (hits, rect) = rasterize_3d_dab_generic(
             &mesh.geom,
             &mesh.attrs,
@@ -4322,14 +4456,12 @@ impl MaterialLayerStack {
             None,
             0.0,
             |idx, wt, _, _| {
-                let cur_a = paint_alpha.data[idx][0];
-                let new_a = (cur_a + wt * (1.0 - cur_a)).clamp(0.0, 1.0);
-                let bw = if new_a > 1e-6 { (wt / new_a).clamp(0.0, 1.0) } else { wt };
-                paint_alpha.data[idx] = [new_a, new_a, new_a, 1.0];
                 let c = &mut ctex.data[idx];
-                for k in 0..4 {
+                let (new_a, bw) = accum_channel_alpha(c[3], wt);
+                for k in 0..3 {
                     c[k] += (value[k] - c[k]) * bw;
                 }
+                c[3] = new_a;
             },
         );
         if let Some([x0, y0, x1, y1]) = rect {
@@ -4478,7 +4610,8 @@ impl MaterialLayerStack {
         self.next_id += 1;
         let mut pbr = PbrTextureSet::new_for_paint(self.width, self.height);
         for (cname, spec) in &self.custom_channels {
-            pbr.custom.insert(cname.clone(), Tex2D::new(self.width, self.height, spec.default_value));
+            let dv = spec.default_value;
+            pbr.custom.insert(cname.clone(), Tex2D::new(self.width, self.height, [dv[0], dv[1], dv[2], 0.0]));
         }
         self.layers.push(MaterialLayer {
             id,
@@ -4496,7 +4629,7 @@ impl MaterialLayerStack {
             tile_edge_blend: 0.0,
             kind: MaterialLayerKind::Paint {
                 channels: std::sync::Arc::new(pbr),
-                paint_alpha: std::sync::Arc::new(Tex2D::new_gray(self.width, self.height, 0.0)),
+                paint_alpha: std::sync::Arc::new(Tex2D::new(self.width, self.height, [0.0, 0.0, 0.0, 0.0])),
             },
             mask: MaskStack::default(),
             filters: Vec::new(),
@@ -5870,22 +6003,30 @@ impl MaterialLayerStack {
                             ));
                         }
                     }
-                    let pa_v = if brush.channels.contains(PbrChannelMask::OPACITY) {
-                        brush.base_color[3].clamp(0.0, 1.0)
-                    } else {
-                        1.0
-                    };
-                    paint_alpha.data[idx] = [pa_v, pa_v, pa_v, 1.0];
                     if brush.channels.contains(PbrChannelMask::BASE_COLOR) {
-                        channels.base_color.data[idx] = [brush.base_color[0], brush.base_color[1], brush.base_color[2], 1.0];
+                        paint_alpha.data[idx][0] = 1.0;
+                        let c = &mut channels.base_color.data[idx];
+                        c[0] = brush.base_color[0];
+                        c[1] = brush.base_color[1];
+                        c[2] = brush.base_color[2];
+                    }
+                    if brush.channels.contains(PbrChannelMask::OPACITY) {
+                        channels.metallic.data[idx][3] = 1.0;
+                        channels.base_color.data[idx][3] = brush.base_color[3].clamp(0.0, 1.0);
                     }
                     if brush.channels.contains(PbrChannelMask::METALLIC) {
-                        channels.metallic.data[idx] = [brush.metallic, brush.metallic, brush.metallic, 1.0];
+                        paint_alpha.data[idx][1] = 1.0;
+                        let m = &mut channels.metallic.data[idx];
+                        m[0] = brush.metallic;
+                        m[1] = brush.metallic;
+                        m[2] = brush.metallic;
                     }
                     if brush.channels.contains(PbrChannelMask::ROUGHNESS) {
+                        paint_alpha.data[idx][2] = 1.0;
                         channels.roughness.data[idx] = [brush.roughness, brush.roughness, brush.roughness, 1.0];
                     }
                     if brush.channels.contains(PbrChannelMask::HEIGHT) {
+                        paint_alpha.data[idx][3] = 1.0;
                         channels.height.data[idx] = [brush.height, brush.height, brush.height, 1.0];
                     }
                     if brush.channels.contains(PbrChannelMask::EMISSIVE) {
@@ -6102,7 +6243,7 @@ impl MaterialLayerStack {
                             let gr = (ca[1] * l0 + cb[1] * l1 + cc[1] * l2).clamp(0.0, 1.0);
                             let bl = (ca[2] * l0 + cb[2] * l1 + cc[2] * l2).clamp(0.0, 1.0);
                             *dbc.add(idx) = [r, gr, bl, 1.0];
-                            *dpa.add(idx) = [1.0, 1.0, 1.0, 1.0];
+                            (*dpa.add(idx))[0] = 1.0;
                         }
                     }
                     if !hit_any {
@@ -6113,7 +6254,7 @@ impl MaterialLayerStack {
                         let gr = ((ca[1] + cb[1] + cc[1]) * (1.0 / 3.0)).clamp(0.0, 1.0);
                         let bl = ((ca[2] + cb[2] + cc[2]) * (1.0 / 3.0)).clamp(0.0, 1.0);
                         *dbc.add(idx) = [r, gr, bl, 1.0];
-                        *dpa.add(idx) = [1.0, 1.0, 1.0, 1.0];
+                        (*dpa.add(idx))[0] = 1.0;
                         local_baked = true;
                     }
                 }
@@ -6179,7 +6320,7 @@ impl MaterialLayerStack {
                     let gr = (ca[1] * l0 + cb[1] * l1 + cc[1] * l2).clamp(0.0, 1.0);
                     let bl = (ca[2] * l0 + cb[2] * l1 + cc[2] * l2).clamp(0.0, 1.0);
                     channels.base_color.data[idx] = [r, gr, bl, 1.0];
-                    paint_alpha.data[idx] = [1.0, 1.0, 1.0, 1.0];
+                    paint_alpha.data[idx][0] = 1.0;
                 }
             }
             if !hit_any {
@@ -6190,7 +6331,7 @@ impl MaterialLayerStack {
                 let gr = ((ca[1] + cb[1] + cc[1]) * (1.0 / 3.0)).clamp(0.0, 1.0);
                 let bl = ((ca[2] + cb[2] + cc[2]) * (1.0 / 3.0)).clamp(0.0, 1.0);
                 channels.base_color.data[idx] = [r, gr, bl, 1.0];
-                paint_alpha.data[idx] = [1.0, 1.0, 1.0, 1.0];
+                paint_alpha.data[idx][0] = 1.0;
                 baked_any = true;
             }
         }
@@ -8194,40 +8335,51 @@ impl MaterialLayerStack {
                         }
                     }
                     if eraser {
-                        let na = (paint_alpha.data[idx][0] * (1.0 - a)).clamp(0.0, 1.0);
-                        paint_alpha.data[idx] = [na, na, na, 1.0];
+                        let keep = (1.0 - a).clamp(0.0, 1.0);
+                        let pa = &mut paint_alpha.data[idx];
+                        for k in 0..4 { pa[k] = (pa[k] * keep).clamp(0.0, 1.0); }
+                        channels.metallic.data[idx][3] = (channels.metallic.data[idx][3] * keep).clamp(0.0, 1.0);
+                        if !channels.emissive.data.is_empty() {
+                            channels.emissive.data[idx][3] = (channels.emissive.data[idx][3] * keep).clamp(0.0, 1.0);
+                        }
                     } else {
-                        let old_a = paint_alpha.data[idx][0];
-                        let new_a = (old_a + a * (1.0 - old_a)).clamp(0.0, 1.0);
-                        let bw = if new_a > 1e-6 { (a / new_a).clamp(0.0, 1.0) } else { a };
-                        paint_alpha.data[idx] = [new_a, new_a, new_a, 1.0];
-                        if brush.channels.contains(PbrChannelMask::BASE_COLOR) || brush.channels.contains(PbrChannelMask::OPACITY) {
+                        if brush.channels.contains(PbrChannelMask::BASE_COLOR) {
+                            let (na, bw) = accum_channel_alpha(paint_alpha.data[idx][0], a);
+                            paint_alpha.data[idx][0] = na;
                             let c = &mut channels.base_color.data[idx];
-                            if brush.channels.contains(PbrChannelMask::BASE_COLOR) {
-                                for k in 0..3 { c[k] += (brush.base_color[k] - c[k]) * bw; }
-                            }
-                            if brush.channels.contains(PbrChannelMask::OPACITY) {
-                                c[3] += (brush.base_color[3].clamp(0.0, 1.0) - c[3]) * bw;
-                            } else {
-                                c[3] = 1.0;
-                            }
+                            for k in 0..3 { c[k] += (brush.base_color[k] - c[k]) * bw; }
+                        }
+                        if brush.channels.contains(PbrChannelMask::OPACITY) {
+                            let (na, bw) = accum_channel_alpha(channels.metallic.data[idx][3], a);
+                            channels.metallic.data[idx][3] = na;
+                            channels.base_color.data[idx][3] += (brush.base_color[3].clamp(0.0, 1.0) - channels.base_color.data[idx][3]) * bw;
                         }
                         if brush.channels.contains(PbrChannelMask::METALLIC) {
-                            let v = channels.metallic.data[idx][0] + (brush.metallic - channels.metallic.data[idx][0]) * bw;
-                            channels.metallic.data[idx] = [v, v, v, 1.0];
+                            let (na, bw) = accum_channel_alpha(paint_alpha.data[idx][1], a);
+                            paint_alpha.data[idx][1] = na;
+                            let m = &mut channels.metallic.data[idx];
+                            let v = m[0] + (brush.metallic - m[0]) * bw;
+                            m[0] = v;
+                            m[1] = v;
+                            m[2] = v;
                         }
                         if brush.channels.contains(PbrChannelMask::ROUGHNESS) {
+                            let (na, bw) = accum_channel_alpha(paint_alpha.data[idx][2], a);
+                            paint_alpha.data[idx][2] = na;
                             let v = channels.roughness.data[idx][0] + (brush.roughness - channels.roughness.data[idx][0]) * bw;
                             channels.roughness.data[idx] = [v, v, v, 1.0];
                         }
                         if brush.channels.contains(PbrChannelMask::HEIGHT) {
+                            let (na, bw) = accum_channel_alpha(paint_alpha.data[idx][3], a);
+                            paint_alpha.data[idx][3] = na;
                             let v = channels.height.data[idx][0] + (brush.height - channels.height.data[idx][0]) * bw;
                             channels.height.data[idx] = [v, v, v, 1.0];
                         }
                         if brush.channels.contains(PbrChannelMask::EMISSIVE) {
                             let em = &mut channels.emissive.data[idx];
+                            let (na, bw) = accum_channel_alpha(em[3], a);
                             for k in 0..3 { em[k] += (brush.emissive[k] - em[k]) * bw; }
-                            em[3] = 1.0;
+                            em[3] = na;
                         }
                     }
                     painted += 1;
@@ -8315,10 +8467,11 @@ impl MaterialLayerStack {
                     MaterialLayerKind::Paint { channels, paint_alpha } => {
                         let mut pbr = PbrTextureSet::new_for_paint(nw, nh);
                         for (cname, spec) in custom {
-                            pbr.custom.insert(cname.clone(), Tex2D::new(nw, nh, spec.default_value));
+                            let dv = spec.default_value;
+                            pbr.custom.insert(cname.clone(), Tex2D::new(nw, nh, [dv[0], dv[1], dv[2], 0.0]));
                         }
                         *channels = std::sync::Arc::new(pbr);
-                        *paint_alpha = std::sync::Arc::new(Tex2D::new_gray(nw, nh, 0.0));
+                        *paint_alpha = std::sync::Arc::new(Tex2D::new(nw, nh, [0.0, 0.0, 0.0, 0.0]));
                     }
                     MaterialLayerKind::Group { children, .. } => resize_layers(children, custom, nw, nh),
                     _ => {}
@@ -8758,10 +8911,17 @@ fn fused_uniform_fill_and_blend_normal_paint(
         let mut row_ht_changed = false;
         for x in x0..x1 {
             let i = row + x;
-            let ea = pa_data[i][0];
+            let pa = pa_data[i];
             let mv = mk_data.map_or(1.0, |m| m[i][0]);
-            let a = (ea * mv).clamp(0.0, 1.0) * opacity;
-            if a <= 1e-6 {
+            let mvo = mv * opacity;
+            let a_bc = (pa[0] * mvo).clamp(0.0, 1.0);
+            let a_mt = (pa[1] * mvo).clamp(0.0, 1.0);
+            let a_rg = (pa[2] * mvo).clamp(0.0, 1.0);
+            let a_ht = (pa[3] * mvo).clamp(0.0, 1.0);
+            let a_op = (s_mt[i][3] * mvo).clamp(0.0, 1.0);
+            let a_em = if ch_em { (s_em[i][3] * mvo).clamp(0.0, 1.0) } else { 0.0 };
+            let a_max = a_bc.max(a_mt).max(a_rg).max(a_ht).max(a_op).max(a_em);
+            if a_max <= 1e-6 {
                 if do_bc { *dbc.add(i) = f_bc; }
                 if do_aorm {
                     *dmt.add(i) = f_mt;
@@ -8783,45 +8943,50 @@ fn fused_uniform_fill_and_blend_normal_paint(
                 continue;
             }
             if do_bc {
-                *dbc.add(i) = if ch_bc {
-                    let top = s_bc[i];
+                let top = s_bc[i];
+                let out_a = if ch.contains(PbrChannelMask::OPACITY) && a_op > 1e-6 {
+                    (f_bc[3] + (top[3] - f_bc[3]) * a_op).clamp(0.0, 1.0)
+                } else {
+                    f_bc[3]
+                };
+                *dbc.add(i) = if ch_bc && a_bc > 1e-6 {
                     if hdr_mode {
-                        [f_bc[0] + (top[0] - f_bc[0]) * a, f_bc[1] + (top[1] - f_bc[1]) * a, f_bc[2] + (top[2] - f_bc[2]) * a, 1.0]
+                        [f_bc[0] + (top[0] - f_bc[0]) * a_bc, f_bc[1] + (top[1] - f_bc[1]) * a_bc, f_bc[2] + (top[2] - f_bc[2]) * a_bc, out_a]
                     } else {
                         [
-                            (f_bc[0] + (top[0] - f_bc[0]) * a).clamp(0.0, 1.0),
-                            (f_bc[1] + (top[1] - f_bc[1]) * a).clamp(0.0, 1.0),
-                            (f_bc[2] + (top[2] - f_bc[2]) * a).clamp(0.0, 1.0),
-                            1.0,
+                            (f_bc[0] + (top[0] - f_bc[0]) * a_bc).clamp(0.0, 1.0),
+                            (f_bc[1] + (top[1] - f_bc[1]) * a_bc).clamp(0.0, 1.0),
+                            (f_bc[2] + (top[2] - f_bc[2]) * a_bc).clamp(0.0, 1.0),
+                            out_a,
                         ]
                     }
                 } else {
-                    f_bc
+                    [f_bc[0], f_bc[1], f_bc[2], out_a]
                 };
             }
             if do_aorm {
-                *dmt.add(i) = if ch_mt {
-                    let v = (fill_px.mt + (s_mt[i][0] - fill_px.mt) * a).clamp(0.0, 1.0);
+                *dmt.add(i) = if ch_mt && a_mt > 1e-6 {
+                    let v = (fill_px.mt + (s_mt[i][0] - fill_px.mt) * a_mt).clamp(0.0, 1.0);
                     [v, v, v, 1.0]
                 } else {
                     f_mt
                 };
-                *drg.add(i) = if ch_rg {
-                    let v = (fill_px.rg + (s_rg[i][0] - fill_px.rg) * a).clamp(0.0, 1.0);
+                *drg.add(i) = if ch_rg && a_rg > 1e-6 {
+                    let v = (fill_px.rg + (s_rg[i][0] - fill_px.rg) * a_rg).clamp(0.0, 1.0);
                     [v, v, v, 1.0]
                 } else {
                     f_rg
                 };
                 let ba = baked_ao.map_or([1.0, 1.0, 1.0, 1.0], |t| t[i]);
-                *dao.add(i) = if ch_ao {
-                    blend_layer_rgba_ex(ba, s_ao[i], a, LayerBlendMode::Multiply, false)
+                *dao.add(i) = if ch_ao && a_bc > 1e-6 {
+                    blend_layer_rgba_ex(ba, s_ao[i], a_bc, LayerBlendMode::Multiply, false)
                 } else {
                     ba
                 };
             }
             if do_nrm {
-                let next_ht = if ch_ht {
-                    let v = fill_px.ht + (s_ht[i][0] - fill_px.ht) * a;
+                let next_ht = if ch_ht && a_ht > 1e-6 {
+                    let v = fill_px.ht + (s_ht[i][0] - fill_px.ht) * a_ht;
                     if hdr_mode { v } else { v.clamp(0.0, 1.0) }
                 } else {
                     fill_px.ht
@@ -8834,17 +8999,17 @@ fn fused_uniform_fill_and_blend_normal_paint(
                 } else {
                     *dht.add(i) = [next_ht, next_ht, next_ht, 1.0];
                     let bn = baked_tn.map_or([0.5, 0.5, 1.0, 1.0], |t| t[i]);
-                    *dnr.add(i) = if ch_nr {
-                        blend_normal_rnm(bn, s_nr[i], a)
+                    *dnr.add(i) = if ch_nr && a_ht > 1e-6 {
+                        blend_normal_rnm(bn, s_nr[i], a_ht)
                     } else {
                         bn
                     };
                 }
             }
             if do_em {
-                *dem.add(i) = if ch_em {
+                *dem.add(i) = if ch_em && a_em > 1e-6 {
                     let te = s_em[i];
-                    [(f_em[0] + te[0] * a).max(0.0), (f_em[1] + te[1] * a).max(0.0), (f_em[2] + te[2] * a).max(0.0), 1.0]
+                    [(f_em[0] + te[0] * a_em).max(0.0), (f_em[1] + te[1] * a_em).max(0.0), (f_em[2] + te[2] * a_em).max(0.0), 1.0]
                 } else {
                     f_em
                 };
@@ -8963,10 +9128,17 @@ fn fused_sparse_below_and_blend_normal_paint(
             for px in x..seg_end {
                 let p = tile[ly + (px & 63)];
                 let i = row + px;
-                let ea = pa_data[i][0];
+                let pa = pa_data[i];
                 let mv = mk_data.map_or(1.0, |m| m[i][0]);
-                let a = (ea * mv).clamp(0.0, 1.0) * opacity;
-                if a <= 1e-6 {
+                let mvo = mv * opacity;
+                let a_bc = (pa[0] * mvo).clamp(0.0, 1.0);
+                let a_mt = (pa[1] * mvo).clamp(0.0, 1.0);
+                let a_rg = (pa[2] * mvo).clamp(0.0, 1.0);
+                let a_ht = (pa[3] * mvo).clamp(0.0, 1.0);
+                let a_op = (s_mt[i][3] * mvo).clamp(0.0, 1.0);
+                let a_em = if ch_em { (s_em[i][3] * mvo).clamp(0.0, 1.0) } else { 0.0 };
+                let a_max = a_bc.max(a_mt).max(a_rg).max(a_ht).max(a_op).max(a_em);
+                if a_max <= 1e-6 {
                     if do_bc { *dbc.add(i) = [p.bc[0], p.bc[1], p.bc[2], 1.0]; }
                     if do_aorm {
                         *dmt.add(i) = [p.mt, p.mt, p.mt, 1.0];
@@ -8988,45 +9160,50 @@ fn fused_sparse_below_and_blend_normal_paint(
                     continue;
                 }
                 if do_bc {
-                    *dbc.add(i) = if ch_bc {
-                        let top = s_bc[i];
+                    let top = s_bc[i];
+                    let out_a = if ch.contains(PbrChannelMask::OPACITY) && a_op > 1e-6 {
+                        (1.0 + (top[3] - 1.0) * a_op).clamp(0.0, 1.0)
+                    } else {
+                        1.0
+                    };
+                    *dbc.add(i) = if ch_bc && a_bc > 1e-6 {
                         if hdr_mode {
-                            [p.bc[0] + (top[0] - p.bc[0]) * a, p.bc[1] + (top[1] - p.bc[1]) * a, p.bc[2] + (top[2] - p.bc[2]) * a, 1.0]
+                            [p.bc[0] + (top[0] - p.bc[0]) * a_bc, p.bc[1] + (top[1] - p.bc[1]) * a_bc, p.bc[2] + (top[2] - p.bc[2]) * a_bc, out_a]
                         } else {
                             [
-                                (p.bc[0] + (top[0] - p.bc[0]) * a).clamp(0.0, 1.0),
-                                (p.bc[1] + (top[1] - p.bc[1]) * a).clamp(0.0, 1.0),
-                                (p.bc[2] + (top[2] - p.bc[2]) * a).clamp(0.0, 1.0),
-                                1.0,
+                                (p.bc[0] + (top[0] - p.bc[0]) * a_bc).clamp(0.0, 1.0),
+                                (p.bc[1] + (top[1] - p.bc[1]) * a_bc).clamp(0.0, 1.0),
+                                (p.bc[2] + (top[2] - p.bc[2]) * a_bc).clamp(0.0, 1.0),
+                                out_a,
                             ]
                         }
                     } else {
-                        [p.bc[0], p.bc[1], p.bc[2], 1.0]
+                        [p.bc[0], p.bc[1], p.bc[2], out_a]
                     };
                 }
                 if do_aorm {
-                    *dmt.add(i) = if ch_mt {
-                        let v = (p.mt + (s_mt[i][0] - p.mt) * a).clamp(0.0, 1.0);
+                    *dmt.add(i) = if ch_mt && a_mt > 1e-6 {
+                        let v = (p.mt + (s_mt[i][0] - p.mt) * a_mt).clamp(0.0, 1.0);
                         [v, v, v, 1.0]
                     } else {
                         [p.mt, p.mt, p.mt, 1.0]
                     };
-                    *drg.add(i) = if ch_rg {
-                        let v = (p.rg + (s_rg[i][0] - p.rg) * a).clamp(0.0, 1.0);
+                    *drg.add(i) = if ch_rg && a_rg > 1e-6 {
+                        let v = (p.rg + (s_rg[i][0] - p.rg) * a_rg).clamp(0.0, 1.0);
                         [v, v, v, 1.0]
                     } else {
                         [p.rg, p.rg, p.rg, 1.0]
                     };
                     let ba = [p.ao, p.ao, p.ao, 1.0];
-                    *dao.add(i) = if ch_ao {
-                        blend_layer_rgba_ex(ba, s_ao[i], a, LayerBlendMode::Multiply, false)
+                    *dao.add(i) = if ch_ao && a_bc > 1e-6 {
+                        blend_layer_rgba_ex(ba, s_ao[i], a_bc, LayerBlendMode::Multiply, false)
                     } else {
                         ba
                     };
                 }
                 if do_nrm {
-                    let next_ht = if ch_ht {
-                        let v = p.ht + (s_ht[i][0] - p.ht) * a;
+                    let next_ht = if ch_ht && a_ht > 1e-6 {
+                        let v = p.ht + (s_ht[i][0] - p.ht) * a_ht;
                         if hdr_mode { v } else { v.clamp(0.0, 1.0) }
                     } else {
                         p.ht
@@ -9039,17 +9216,17 @@ fn fused_sparse_below_and_blend_normal_paint(
                     } else {
                         *dht.add(i) = [next_ht, next_ht, next_ht, 1.0];
                         let bn = [p.nr[0], p.nr[1], p.nr[2], 1.0];
-                        *dnr.add(i) = if ch_nr {
-                            blend_normal_rnm(bn, s_nr[i], a)
+                        *dnr.add(i) = if ch_nr && a_ht > 1e-6 {
+                            blend_normal_rnm(bn, s_nr[i], a_ht)
                         } else {
                             bn
                         };
                     }
                 }
                 if do_em {
-                    *dem.add(i) = if ch_em {
+                    *dem.add(i) = if ch_em && a_em > 1e-6 {
                         let te = s_em[i];
-                        [(p.em[0] + te[0] * a).max(0.0), (p.em[1] + te[1] * a).max(0.0), (p.em[2] + te[2] * a).max(0.0), 1.0]
+                        [(p.em[0] + te[0] * a_em).max(0.0), (p.em[1] + te[1] * a_em).max(0.0), (p.em[2] + te[2] * a_em).max(0.0), 1.0]
                     } else {
                         [p.em[0], p.em[1], p.em[2], 1.0]
                     };
@@ -9570,42 +9747,54 @@ fn blend_pbr_into(
             let row = (y0 as usize + ry) * wu;
             for x in (x0 as usize)..(x1 as usize) {
                 let i = row + x;
-                let ea = extra_alpha.map(|t| t.data[i][0]).unwrap_or(1.0);
                 let mv = mask.map_or(1.0, |m| m.data[i][0]);
-                let base_a = (mv * ea).clamp(0.0, 1.0);
-                if base_a <= 1e-6 { continue; }
-                if do_bc || do_op {
+                if mv <= 1e-6 { continue; }
+                let (a_bc, a_mt, a_rg, a_ht, a_op, a_em) = if let Some(pa_tex) = extra_alpha {
+                    let pa = pa_tex.data[i];
+                    (
+                        (mv * pa[0]).clamp(0.0, 1.0),
+                        (mv * pa[1]).clamp(0.0, 1.0),
+                        (mv * pa[2]).clamp(0.0, 1.0),
+                        (mv * pa[3]).clamp(0.0, 1.0),
+                        (mv * src.metallic.data[i][3]).clamp(0.0, 1.0),
+                        if do_em { (mv * src.emissive.data[i][3]).clamp(0.0, 1.0) } else { 0.0 },
+                    )
+                } else {
+                    (mv, mv, mv, mv, mv, mv)
+                };
+                if a_bc.max(a_mt).max(a_rg).max(a_ht).max(a_op).max(a_em) <= 1e-6 { continue; }
+                if (do_bc && a_bc > 1e-6) || (do_op && a_op > 1e-6) {
                     let sbc = src.base_color.data[i];
                     let cur = *dbc.add(i);
-                    let mut next = if do_bc {
-                        blend_layer_rgba_ex(cur, [sbc[0], sbc[1], sbc[2], 1.0], bc_o * base_a, bc_m, hdr_mode)
+                    let mut next = if do_bc && a_bc > 1e-6 {
+                        blend_layer_rgba_ex(cur, [sbc[0], sbc[1], sbc[2], 1.0], bc_o * a_bc, bc_m, hdr_mode)
                     } else {
                         cur
                     };
-                    next[3] = if do_op {
-                        (cur[3] + (sbc[3] - cur[3]) * (bc_o * base_a)).clamp(0.0, 1.0)
+                    next[3] = if do_op && a_op > 1e-6 {
+                        (cur[3] + (sbc[3] - cur[3]) * (bc_o * a_op)).clamp(0.0, 1.0)
                     } else {
                         cur[3]
                     };
                     *dbc.add(i) = next;
                 }
-                if do_mt {
-                    *dmt.add(i) = blend_layer_rgba_ex(*dmt.add(i), src.metallic.data[i], mt_o * base_a, mt_m, false);
+                if do_mt && a_mt > 1e-6 {
+                    *dmt.add(i) = blend_layer_rgba_ex(*dmt.add(i), src.metallic.data[i], mt_o * a_mt, mt_m, false);
                 }
-                if do_rg {
-                    *drg.add(i) = blend_layer_rgba_ex(*drg.add(i), src.roughness.data[i], rg_o * base_a, rg_m, false);
+                if do_rg && a_rg > 1e-6 {
+                    *drg.add(i) = blend_layer_rgba_ex(*drg.add(i), src.roughness.data[i], rg_o * a_rg, rg_m, false);
                 }
-                if do_ht {
-                    *dht.add(i) = blend_layer_rgba_ex(*dht.add(i), src.height.data[i], ht_o * base_a, ht_m, hdr_mode);
+                if do_ht && a_ht > 1e-6 {
+                    *dht.add(i) = blend_layer_rgba_ex(*dht.add(i), src.height.data[i], ht_o * a_ht, ht_m, hdr_mode);
                 }
-                if do_nr {
-                    *dnr.add(i) = blend_normal_rnm(*dnr.add(i), src.normal.data[i], nr_o * base_a);
+                if do_nr && a_ht > 1e-6 {
+                    *dnr.add(i) = blend_normal_rnm(*dnr.add(i), src.normal.data[i], nr_o * a_ht);
                 }
-                if do_ao {
-                    *dao.add(i) = blend_layer_rgba_ex(*dao.add(i), src.ao.data[i], ao_o * base_a, ao_m, false);
+                if do_ao && a_bc > 1e-6 {
+                    *dao.add(i) = blend_layer_rgba_ex(*dao.add(i), src.ao.data[i], ao_o * a_bc, ao_m, false);
                 }
-                if do_em {
-                    *dem.add(i) = blend_layer_rgba_ex(*dem.add(i), src.emissive.data[i], em_o * base_a, em_m, true);
+                if do_em && a_em > 1e-6 {
+                    *dem.add(i) = blend_layer_rgba_ex(*dem.add(i), src.emissive.data[i], em_o * a_em, em_m, true);
                 }
             }
         }
@@ -9623,7 +9812,7 @@ fn blend_pbr_into(
                 let row = y as usize * wu;
                 for x in x0..x1 {
                     let i = row + x as usize;
-                    let ea = extra_alpha.map(|t| t.data[i][0]).unwrap_or(1.0);
+                    let ea = if extra_alpha.is_some() { stex.data[i][3] } else { 1.0 };
                     let mv = mask.map_or(1.0, |m| m.data[i][0]);
                     let base_a = (mv * ea).clamp(0.0, 1.0);
                     if base_a > 1e-6 {
@@ -10291,6 +10480,143 @@ mod symmetry_and_artifact_tests {
             }
         }
         assert!(top_dark_px >= 6 && min_top_r < 0.15, "puffy asymmetric top must receive full-strength mirrored stroke, got {top_dark_px} px, min_r={min_top_r}");
+    }
+
+    #[test]
+    fn painting_single_channel_never_contaminates_other_channels() {
+        let mut mesh = make_uv_sphere(1.0, 24, 16);
+        mesh.ensure_ray_bvh();
+        let mut stack = MaterialLayerStack::new(256, 256);
+        // Distinct vibrant base fill: bright orange base color, metallic=0.15, roughness=0.72, height=0.5
+        stack.add_fill_layer("Base", [0.85, 0.35, 0.12, 1.0], 0.15, 0.72, 0.5);
+        let paint_id = stack.add_paint_layer("Paint");
+        stack.evaluate_full();
+        let orig_bc = stack.composite.base_color.data.clone();
+        let orig_mt = stack.composite.metallic.data.clone();
+        let orig_rg = stack.composite.roughness.data.clone();
+        let orig_ht = stack.composite.height.data.clone();
+
+        // 1) Paint ONLY Height via 3D ribbon with black base_color — BaseColor/Metallic/Roughness MUST stay bit-exact!
+        let ht_brush = MultiChannelBrush {
+            channels: PbrChannelMask::HEIGHT,
+            base_color: [0.0, 0.0, 0.0, 1.0],
+            metallic: 1.0,
+            roughness: 0.0,
+            height: 0.95,
+            radius: 0.45,
+            strength: 1.0,
+            ..Default::default()
+        };
+        let hits = stack.paint_3d_material_ribbon(&mesh, paint_id, &[[0.0, 0.0, 1.0]], ht_brush, None, 1.0, [0.0; 3], 1, 1, false);
+        assert!(hits > 0, "height-only ribbon must hit pixels");
+        stack.evaluate_dirty();
+
+        let ht_changed = stack.composite.height.data.iter().zip(orig_ht.iter()).filter(|(a, b)| (a[0] - b[0]).abs() > 0.1).count();
+        assert!(ht_changed > 10, "height channel must change ({ht_changed} px)");
+
+        let max_bc_err = stack.composite.base_color.data.iter().zip(orig_bc.iter()).map(|(a, b)| (a[0] - b[0]).abs().max((a[1] - b[1]).abs()).max((a[2] - b[2]).abs())).fold(0.0f32, f32::max);
+        let max_mt_err = stack.composite.metallic.data.iter().zip(orig_mt.iter()).map(|(a, b)| (a[0] - b[0]).abs()).fold(0.0f32, f32::max);
+        let max_rg_err = stack.composite.roughness.data.iter().zip(orig_rg.iter()).map(|(a, b)| (a[0] - b[0]).abs()).fold(0.0f32, f32::max);
+        assert!(max_bc_err < 1e-5, "height-only paint MUST NOT contaminate base color (err={max_bc_err})");
+        assert!(max_mt_err < 1e-5, "height-only paint MUST NOT contaminate metallic (err={max_mt_err})");
+        assert!(max_rg_err < 1e-5, "height-only paint MUST NOT contaminate roughness (err={max_rg_err})");
+
+        // 2) Paint ONLY Roughness via 2D UDIM dab — BaseColor, Metallic, Height MUST stay identical!
+        let prev_ht = stack.composite.height.data.clone();
+        let rg_brush = MultiChannelBrush {
+            channels: PbrChannelMask::ROUGHNESS,
+            base_color: [0.0, 1.0, 0.0, 1.0],
+            metallic: 0.9,
+            roughness: 0.05,
+            height: 0.1,
+            radius: 0.15,
+            strength: 1.0,
+            ..Default::default()
+        };
+        assert!(stack.paint_2d_udim_dab(paint_id, 0.5, 0.5, rg_brush, 0.15, false, false, 0.0) > 0);
+        stack.evaluate_dirty();
+
+        let rg_changed = stack.composite.roughness.data.iter().zip(orig_rg.iter()).filter(|(a, b)| (a[0] - b[0]).abs() > 0.1).count();
+        assert!(rg_changed > 10, "roughness-only 2D paint must change roughness");
+        let max_bc_err2 = stack.composite.base_color.data.iter().zip(orig_bc.iter()).map(|(a, b)| (a[0] - b[0]).abs().max((a[1] - b[1]).abs()).max((a[2] - b[2]).abs())).fold(0.0f32, f32::max);
+        let max_ht_err2 = stack.composite.height.data.iter().zip(prev_ht.iter()).map(|(a, b)| (a[0] - b[0]).abs()).fold(0.0f32, f32::max);
+        assert!(max_bc_err2 < 1e-5, "roughness-only 2D paint MUST NOT contaminate base color (err={max_bc_err2})");
+        assert!(max_ht_err2 < 1e-5, "roughness-only 2D paint MUST NOT contaminate height (err={max_ht_err2})");
+
+        // 3) Paint ONLY Emissive via 3D ribbon (even with a non-emissive material map) — Emissive MUST pack, BaseColor MUST NOT change!
+        let mut dark_mat = PbrTextureSet::new(16, 16);
+        dark_mat.emissive = Tex2D::new(16, 16, [0.0, 0.0, 0.0, 1.0]);
+        let em_brush = MultiChannelBrush {
+            channels: PbrChannelMask::EMISSIVE,
+            base_color: [0.0, 0.0, 0.0, 1.0],
+            emissive: [1.0, 0.4, 0.1],
+            radius: 0.45,
+            strength: 1.0,
+            ..Default::default()
+        };
+        assert!(stack.paint_3d_material_ribbon(&mesh, paint_id, &[[0.0, 0.0, 1.0]], em_brush, Some(&dark_mat), 1.0, [0.0; 3], 1, 1, false) > 0);
+        let cnt = (stack.width * stack.height) as usize;
+        let mut p_base = vec![0u32; cnt];
+        let mut p_aorm = vec![0u32; cnt];
+        let mut p_nrm = vec![0u32; cnt];
+        let mut p_em = vec![0u32; cnt];
+        let mut p_rects = [[0u32; 4]; 64];
+        let (rcnt, ch_mask) = stack.pack_dirty_pbr_tiles_argb_flipped(&mut p_base, &mut p_aorm, Some(&mut p_nrm), Some(&mut p_em), &mut p_rects, false);
+        assert!(rcnt > 0 && (ch_mask & PACK_CH_EMISSIVE) != 0, "3D emissive ribbon must pack PACK_CH_EMISSIVE (rcnt={rcnt}, ch={ch_mask})");
+        let bright_em = p_em.iter().filter(|&&px| ((px >> 16) & 0xFF) > 150).count();
+        assert!(bright_em > 10, "3D emissive ribbon must produce bright emissive pixels (got {bright_em})");
+
+        // 4) Force full re-evaluate (general blend_pbr_into path via extra layer) — STILL zero contamination!
+        let _top = stack.add_paint_layer("TopEmpty");
+        stack.evaluate_full();
+        let max_bc_err3 = stack.composite.base_color.data.iter().zip(orig_bc.iter()).map(|(a, b)| (a[0] - b[0]).abs().max((a[1] - b[1]).abs()).max((a[2] - b[2]).abs())).fold(0.0f32, f32::max);
+        assert!(max_bc_err3 < 1e-5, "general blend_pbr_into MUST NOT contaminate base color (err={max_bc_err3})");
+    }
+
+    #[test]
+    fn paint_3d_stencil_uses_brush_alpha_and_records_undo() {
+        let mut mesh = make_uv_sphere(1.0, 24, 16);
+        mesh.ensure_ray_bvh();
+        let mut stack = MaterialLayerStack::new(256, 256);
+        stack.add_fill_layer("Base", [0.8, 0.8, 0.8, 1.0], 0.0, 0.5, 0.5);
+        let paint_id = stack.add_paint_layer("Paint");
+        stack.evaluate_full();
+        let before: Vec<[f32; 4]> = stack.composite.base_color.data.clone();
+
+        // Set a solid 16x16 brush alpha so Stencil shares the Brush Alpha directly!
+        stack.brush_alpha = Some(crate::sculpt_b5_ext::BrushTextureStamp::new(16, 16, vec![1.0f32; 256]));
+        assert!(stack.begin_paint_stroke(paint_id));
+        let brush = MultiChannelBrush {
+            channels: PbrChannelMask::BASE_COLOR,
+            base_color: [0.1, 0.2, 0.9, 1.0],
+            radius: 0.4,
+            strength: 1.0,
+            ..Default::default()
+        };
+        let hits = stack.paint_3d_stencil_dab(
+            &mesh,
+            paint_id,
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            0.5,
+            0.0,
+            0,
+            0,
+            0,
+            None,
+            brush,
+        );
+        assert!(hits > 0, "stencil dab must paint pixels using shared brush alpha");
+        assert!(stack.end_paint_stroke(), "stencil stroke must record an undo patch");
+        stack.evaluate_dirty();
+        let changed = stack.composite.base_color.data.iter().zip(before.iter()).filter(|(a, b)| (a[0] - b[0]).abs() > 0.05).count();
+        assert!(changed > 0, "stencil stroke must alter composite base color");
+
+        assert!(stack.undo(), "undo must revert stencil stroke");
+        stack.evaluate_dirty();
+        let max_diff = stack.composite.base_color.data.iter().zip(before.iter()).map(|(a, b)| (a[0] - b[0]).abs()).fold(0.0f32, f32::max);
+        assert!(max_diff < 1e-4, "undo must completely restore pixels after stencil stroke (max_diff={max_diff})");
     }
 
     #[test]

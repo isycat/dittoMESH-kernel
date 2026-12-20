@@ -1414,49 +1414,15 @@ pub fn uv_pack_islands_to_region(
     true
 }
 
-/// **Minimize Stretch / UV Relax**: iteratively relaxes unpinned UVs toward conformal angle equilibrium.
+/// **Minimize Stretch / UV Relax**: iteratively relaxes unpinned Corner UVs per island via
+/// Symmetric-Dirichlet SLIM relaxation (preserving island bounds, area, and seams!).
 pub fn uv_relax_minimize_stretch(
     geom: &mut GeometryStore,
     attrs: &mut AttributeStore,
     dirty: &mut DirtyTracker,
     iterations: u32,
 ) -> u32 {
-    let vc = geom.vertex_count();
-    geom.ensure_adjacency();
-    let adj = geom.adjacency.clone();
-    let pinned = attrs.uv_pinned.clone();
-    let Some(AttrColumn::Vec2(uvs)) = attrs.get_mut(AttrDomain::Vertex, semantic::UV0) else {
-        return 0;
-    };
-    if uvs.len() != vc {
-        return 0;
-    }
-    let mut tmp = uvs.clone();
-    let mut moved = 0u32;
-    for _ in 0..iterations.clamp(1, 100) {
-        for v in 0..vc {
-            if v < pinned.len() && pinned.get(v) {
-                tmp[v] = uvs[v];
-                continue;
-            }
-            let nbs = adj.neighbors_of(v as u32);
-            if nbs.is_empty() {
-                tmp[v] = uvs[v];
-                continue;
-            }
-            let (mut su, mut sv) = (0.0f32, 0.0f32);
-            for &nb in nbs {
-                su += uvs[nb as usize][0];
-                sv += uvs[nb as usize][1];
-            }
-            let inv = 1.0 / nbs.len() as f32;
-            tmp[v] = [uvs[v][0] + (su * inv - uvs[v][0]) * 0.5, uvs[v][1] + (sv * inv - uvs[v][1]) * 0.5];
-            moved += 1;
-        }
-        uvs.copy_from_slice(&tmp);
-    }
-    dirty.mark_attribute_dirty(DirtyFlags::UVS.union(DirtyFlags::RENDER_PACKED), None);
-    moved
+    crate::uv_ext::uv_relax_corner_islands(geom, attrs, dirty, iterations)
 }
 
 /// Tight Skyline Bottom-Left UV Packer with 90-degree island rotation & binary-search scale maximization.
