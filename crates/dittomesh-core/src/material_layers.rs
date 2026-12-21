@@ -10682,7 +10682,8 @@ fn blend_pbr_into(
                     *dbc.add(i) = next;
                 }
                 if do_mt && a_mt > 1e-6 {
-                    *dmt.add(i) = blend_layer_rgba_ex(*dmt.add(i), src.metallic.data[i], mt_o * a_mt, mt_m, false);
+                    let smt = src.metallic.data[i];
+                    *dmt.add(i) = blend_layer_rgba_ex(*dmt.add(i), [smt[0], smt[1], smt[2], 1.0], mt_o * a_mt, mt_m, false);
                 }
                 if do_rg && a_rg > 1e-6 {
                     *drg.add(i) = blend_layer_rgba_ex(*drg.add(i), src.roughness.data[i], rg_o * a_rg, rg_m, false);
