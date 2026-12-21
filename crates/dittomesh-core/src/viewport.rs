@@ -1741,6 +1741,18 @@ pub fn select_in_screen_lasso(
     select_screen_shape(mesh, view_proj, domain, op, xray, &shape)
 }
 
+fn clear_non_target_selection_domains(mesh: &mut Mesh, target: SelectionDomain) {
+    if target != SelectionDomain::Vertex && mesh.attrs.vert_select.as_words().iter().any(|&w| w != 0) {
+        mesh.attrs.vert_select.clear_all();
+    }
+    if target != SelectionDomain::Edge && mesh.attrs.edge_select.as_words().iter().any(|&w| w != 0) {
+        mesh.attrs.edge_select.clear_all();
+    }
+    if target != SelectionDomain::Face && mesh.attrs.face_select.as_words().iter().any(|&w| w != 0) {
+        mesh.attrs.face_select.clear_all();
+    }
+}
+
 fn select_screen_shape(
     mesh: &mut Mesh,
     view_proj: &[f32; 16],
@@ -1752,6 +1764,7 @@ fn select_screen_shape(
     if !view_proj.iter().all(|v| v.is_finite()) {
         return 0;
     }
+    clear_non_target_selection_domains(mesh, domain);
     let mvp = mul_mat4(view_proj, &mesh.transform);
     let inv_mvp = if !xray { invert_mat4(&mvp) } else { None };
     if inv_mvp.is_some() {
@@ -2232,5 +2245,58 @@ mod surface_cache_tests {
             picked_back_v.is_none(),
             "Obscured back vertex must never be picked through the solid front face! got {picked_back_v:?}"
         );
+    }
+
+    #[test]
+    fn marquee_select_in_edge_domain_clears_stale_vertex_and_face_selections() {
+        let mut mesh = crate::primitives::make_cube(2.0);
+        mesh.set_mode(MeshMode::Edit);
+        mesh.attrs.vert_select.set(0, true);
+        mesh.attrs.vert_select.set(3, true);
+        mesh.attrs.face_select.set(0, true);
+        mesh.attrs.face_select.set(1, true);
+
+        let id16 = Mesh::IDENTITY_MAT4;
+        let selected_edges = select_in_screen_box(
+            &mut mesh,
+            &id16,
+            SelectionDomain::Edge,
+            [-1.5, -1.5],
+            [1.5, 1.5],
+            SelectOpMode::Replace,
+            true,
+        );
+        assert!(selected_edges > 0);
+        assert_eq!(mesh.attrs.vert_select.count_ones(), 0, "vert_select must be cleared when selecting edges");
+        assert_eq!(mesh.attrs.face_select.count_ones(), 0, "face_select must be cleared when selecting edges");
+        assert_eq!(mesh.attrs.edge_select.count_ones() as u32, selected_edges);
+
+        // Circle and lasso in Face domain must similarly clear stale Edge selections.
+        let selected_faces = select_in_screen_circle(
+            &mut mesh,
+            &id16,
+            SelectionDomain::Face,
+            [0.0, 0.0],
+            2.0,
+            1.0,
+            SelectOpMode::Replace,
+            true,
+        );
+        assert!(selected_faces > 0);
+        assert_eq!(mesh.attrs.vert_select.count_ones(), 0);
+        assert_eq!(mesh.attrs.edge_select.count_ones(), 0);
+
+        let lasso = [[-1.5f32, -1.5], [1.5, -1.5], [1.5, 1.5], [-1.5, 1.5]];
+        let selected_verts = select_in_screen_lasso(
+            &mut mesh,
+            &id16,
+            SelectionDomain::Vertex,
+            &lasso,
+            SelectOpMode::Replace,
+            true,
+        );
+        assert!(selected_verts > 0);
+        assert_eq!(mesh.attrs.edge_select.count_ones(), 0);
+        assert_eq!(mesh.attrs.face_select.count_ones(), 0);
     }
 }

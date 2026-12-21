@@ -694,6 +694,7 @@ uint32_t dm_select_mirror(DmScene* scene, DmMeshId mesh_id, uint32_t domain, uin
 uint32_t dm_select_similar(DmScene* scene, DmMeshId mesh_id, uint32_t domain, uint32_t kind, uint32_t compare, float threshold);
 uint32_t dm_select_by_trait(DmScene* scene, DmMeshId mesh_id, uint32_t kind, float param);
 uint32_t dm_mesh_get_selected_indices(const DmScene* scene, DmMeshId mesh_id, uint32_t domain, uint32_t* out_indices, uint32_t max_count);
+uint32_t dm_scene_enforce_selection_invariant(DmScene* scene, const uint64_t* allowed_ids, uint32_t allowed_count, int32_t allowed_domain);
 
 /* --- Complete Blender 5.3 Menu Algorithm Suite (Normals, Clean Up, Shading, Topology, Sculpt/UV Menus) --- */
 int32_t dm_normals_recompute_full(DmScene* scene, DmMeshId mesh_id);

@@ -701,6 +701,32 @@ pub unsafe extern "C" fn dm_scene_remove_mesh(scene: *mut DmScene, mesh_id: u64)
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_scene_enforce_selection_invariant(
+    scene: *mut DmScene,
+    allowed_ids: *const u64,
+    allowed_count: u32,
+    allowed_domain: i32,
+) -> u32 {
+    catch_ffi_panic("dm_scene_enforce_selection_invariant", FfiFallback::ffi_fallback(), || {
+        if scene.is_null() {
+            return 0;
+        }
+        let ids: &[u64] = if allowed_ids.is_null() || allowed_count == 0 {
+            &[]
+        } else {
+            unsafe { slice::from_raw_parts(allowed_ids, allowed_count as usize) }
+        };
+        let dom = match allowed_domain {
+            0 => Some(dittomesh_core::SelectionDomain::Vertex),
+            1 => Some(dittomesh_core::SelectionDomain::Edge),
+            2 => Some(dittomesh_core::SelectionDomain::Face),
+            _ => None,
+        };
+        unsafe { (*scene).inner.enforce_selection_invariant(ids, dom) }
+    })
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mesh_create_cube(scene: *mut DmScene, size: f32) -> u64 {
     catch_ffi_panic("dm_mesh_create_cube", FfiFallback::ffi_fallback(), || {
     if scene.is_null() {
@@ -12416,6 +12442,78 @@ mod paint_archive_tests {
             );
 
             dm_mat_stack_destroy(stack);
+            dm_scene_destroy(scene);
+        }
+    }
+
+    #[test]
+    fn selection_invariant_ffi_enforces_allowed_meshes_domains_and_marquee_exclusivity() {
+        unsafe {
+            assert_eq!(dm_scene_enforce_selection_invariant(std::ptr::null_mut(), std::ptr::null(), 0, -1), 0);
+
+            let scene = dm_scene_create();
+            let a = dm_mesh_create_cube(scene, 2.0);
+            let b = dm_mesh_create_cube(scene, 2.0);
+
+            // Seed mixed vert/edge/face selections + Edit mode on both meshes.
+            for id in [a, b] {
+                assert_eq!(dm_mesh_set_mode(scene, id, 1), 1);
+                assert_eq!(dm_edit_set_selected(scene, id, 0, 0, 1), 1);
+                assert_eq!(dm_edit_set_selected(scene, id, 1, 0, 1), 1);
+                assert_eq!(dm_edit_set_selected(scene, id, 1, 1, 1), 1);
+                assert_eq!(dm_edit_set_selected(scene, id, 2, 0, 1), 1);
+            }
+
+            // (a) + (b): Allow only mesh `a` in Edge domain (1) -> `b` wiped & Object mode, `a` keeps edges only.
+            let allowed = [a];
+            let cleaned = dm_scene_enforce_selection_invariant(scene, allowed.as_ptr(), 1, 1);
+            assert_eq!(cleaned, 2);
+            {
+                let ma = (*scene).inner.get(a).unwrap();
+                assert_eq!(ma.mode, MeshMode::Edit);
+                assert_eq!(ma.attrs.vert_select.count_ones(), 0);
+                assert_eq!(ma.attrs.edge_select.count_ones(), 2);
+                assert_eq!(ma.attrs.face_select.count_ones(), 0);
+
+                let mb = (*scene).inner.get(b).unwrap();
+                assert_eq!(mb.mode, MeshMode::Object);
+                assert_eq!(mb.attrs.vert_select.count_ones(), 0);
+                assert_eq!(mb.attrs.edge_select.count_ones(), 0);
+                assert_eq!(mb.attrs.face_select.count_ones(), 0);
+            }
+
+            // (d): Clean second call returns 0 and leaves attribute_generation untouched on both meshes.
+            let gen_a = (*scene).inner.get(a).unwrap().dirty.attribute_generation;
+            let gen_b = (*scene).inner.get(b).unwrap().dirty.attribute_generation;
+            assert_eq!(dm_scene_enforce_selection_invariant(scene, allowed.as_ptr(), 1, 1), 0);
+            assert_eq!((*scene).inner.get(a).unwrap().dirty.attribute_generation, gen_a);
+            assert_eq!((*scene).inner.get(b).unwrap().dirty.attribute_generation, gen_b);
+
+            // (e): dm_select_box_ndc in Edge domain clears pre-existing vert & face selections.
+            assert_eq!(dm_edit_set_selected(scene, a, 0, 0, 1), 1);
+            assert_eq!(dm_edit_set_selected(scene, a, 2, 0, 1), 1);
+            let id16 = Mesh::IDENTITY_MAT4;
+            let edges_hit = dm_select_box_ndc(scene, a, id16.as_ptr(), 1, -1.5, -1.5, 1.5, 1.5, 0, 1);
+            assert!(edges_hit > 0);
+            {
+                let ma = (*scene).inner.get(a).unwrap();
+                assert_eq!(ma.attrs.vert_select.count_ones(), 0);
+                assert_eq!(ma.attrs.face_select.count_ones(), 0);
+                assert_eq!(ma.attrs.edge_select.count_ones() as u32, edges_hit);
+            }
+
+            // (c): allowed_domain = -1 (None / Object mode) wipes all domains and resets Edit -> Object.
+            let cleaned_all = dm_scene_enforce_selection_invariant(scene, allowed.as_ptr(), 1, -1);
+            assert_eq!(cleaned_all, 1);
+            {
+                let ma = (*scene).inner.get(a).unwrap();
+                assert_eq!(ma.mode, MeshMode::Object);
+                assert_eq!(ma.attrs.vert_select.count_ones(), 0);
+                assert_eq!(ma.attrs.edge_select.count_ones(), 0);
+                assert_eq!(ma.attrs.face_select.count_ones(), 0);
+            }
+            assert_eq!(dm_scene_enforce_selection_invariant(scene, std::ptr::null(), 0, -1), 0);
+
             dm_scene_destroy(scene);
         }
     }

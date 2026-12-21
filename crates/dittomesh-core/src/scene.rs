@@ -3153,6 +3153,71 @@ impl Scene {
     pub fn raycast_scene(&mut self, origin: [f32; 3], dir: [f32; 3], t_max: f32) -> Option<crate::viewport::SceneRayHit> {
         crate::viewport::raycast_scene(self, origin, dir, t_max)
     }
+
+    /// Enforces the scene-wide feature selection invariant:
+    /// - A mesh may hold sub-element selection iff `allowed_domain.is_some()` and its ID is in `allowed_mesh_ids`.
+    /// - Disallowed meshes have all three selection bitsets cleared and `MeshMode::Edit` reset to `MeshMode::Object`.
+    /// - Allowed meshes keep only `allowed_domain` and have the other two selection bitsets cleared.
+    ///
+    /// Mutates and bumps `mesh.dirty.attribute_generation` only when a forbidden bitset actually has at least one
+    /// set bit, making already-valid calls a zero-allocation, zero-dirty-bump O(M) fast no-op.
+    /// Returns the number of meshes that had any forbidden selection or edit mode cleaned up.
+    pub fn enforce_selection_invariant(
+        &mut self,
+        allowed_mesh_ids: &[u64],
+        allowed_domain: Option<crate::selection::SelectionDomain>,
+    ) -> u32 {
+        use crate::selection::SelectionDomain;
+        #[inline]
+        fn has_any(bs: &crate::bitset::BitSet) -> bool {
+            bs.as_words().iter().any(|&w| w != 0)
+        }
+
+        let mut cleaned_meshes = 0u32;
+        for (&id, mesh) in &mut self.meshes {
+            let mesh_allowed = allowed_domain.is_some() && allowed_mesh_ids.contains(&id);
+            let mut attr_dirty = false;
+            let mut mode_cleaned = false;
+            if !mesh_allowed {
+                if has_any(&mesh.attrs.vert_select) {
+                    mesh.attrs.vert_select.clear_all();
+                    attr_dirty = true;
+                }
+                if has_any(&mesh.attrs.edge_select) {
+                    mesh.attrs.edge_select.clear_all();
+                    attr_dirty = true;
+                }
+                if has_any(&mesh.attrs.face_select) {
+                    mesh.attrs.face_select.clear_all();
+                    attr_dirty = true;
+                }
+                if mesh.mode == MeshMode::Edit {
+                    mesh.mode = MeshMode::Object;
+                    mode_cleaned = true;
+                }
+            } else if let Some(dom) = allowed_domain {
+                if dom != SelectionDomain::Vertex && has_any(&mesh.attrs.vert_select) {
+                    mesh.attrs.vert_select.clear_all();
+                    attr_dirty = true;
+                }
+                if dom != SelectionDomain::Edge && has_any(&mesh.attrs.edge_select) {
+                    mesh.attrs.edge_select.clear_all();
+                    attr_dirty = true;
+                }
+                if dom != SelectionDomain::Face && has_any(&mesh.attrs.face_select) {
+                    mesh.attrs.face_select.clear_all();
+                    attr_dirty = true;
+                }
+            }
+            if attr_dirty {
+                mesh.dirty.attribute_generation = mesh.dirty.attribute_generation.wrapping_add(1);
+            }
+            if attr_dirty || mode_cleaned {
+                cleaned_meshes += 1;
+            }
+        }
+        cleaned_meshes
+    }
 }
 
 fn point_in_tri_2d(p: [f32; 2], a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> bool {
@@ -3291,4 +3356,100 @@ fn reconstruct_polygons_from_tri_to_face(geom: &GeometryStore) -> Option<(Vec<u3
         }
     }
     Some((offsets, verts))
+}
+
+#[cfg(test)]
+mod selection_invariant_tests {
+    use super::*;
+    use crate::primitives::make_cube;
+    use crate::selection::SelectionDomain;
+
+    fn seed_mixed_selection(mesh: &mut Mesh) {
+        mesh.set_mode(MeshMode::Edit);
+        mesh.attrs.vert_select.set(0, true);
+        mesh.attrs.vert_select.set(1, true);
+        mesh.attrs.edge_select.set(0, true);
+        mesh.attrs.edge_select.set(2, true);
+        mesh.attrs.face_select.set(0, true);
+    }
+
+    #[test]
+    fn unselected_mesh_with_mixed_selection_and_edit_mode_is_wiped() {
+        let mut scene = Scene::new();
+        let kept = scene.add_mesh(make_cube(2.0));
+        let other = scene.add_mesh(make_cube(2.0));
+        seed_mixed_selection(scene.get_mut(kept).unwrap());
+        seed_mixed_selection(scene.get_mut(other).unwrap());
+
+        let other_gen_before = scene.get(other).unwrap().dirty.attribute_generation;
+        let cleaned = scene.enforce_selection_invariant(&[kept], Some(SelectionDomain::Edge));
+        assert_eq!(cleaned, 2);
+
+        let m_other = scene.get(other).unwrap();
+        assert_eq!(m_other.attrs.vert_select.count_ones(), 0);
+        assert_eq!(m_other.attrs.edge_select.count_ones(), 0);
+        assert_eq!(m_other.attrs.face_select.count_ones(), 0);
+        assert_eq!(m_other.mode, MeshMode::Object);
+        assert_eq!(m_other.dirty.attribute_generation, other_gen_before + 1);
+    }
+
+    #[test]
+    fn selected_mesh_keeps_only_allowed_domain_and_wipes_other_two() {
+        let mut scene = Scene::new();
+        let id = scene.add_mesh(make_cube(2.0));
+        seed_mixed_selection(scene.get_mut(id).unwrap());
+
+        let gen_before = scene.get(id).unwrap().dirty.attribute_generation;
+        let cleaned = scene.enforce_selection_invariant(&[id], Some(SelectionDomain::Edge));
+        assert_eq!(cleaned, 1);
+
+        let m = scene.get(id).unwrap();
+        assert_eq!(m.mode, MeshMode::Edit);
+        assert_eq!(m.attrs.vert_select.count_ones(), 0);
+        assert_eq!(m.attrs.edge_select.count_ones(), 2);
+        assert_eq!(m.attrs.face_select.count_ones(), 0);
+        assert_eq!(m.dirty.attribute_generation, gen_before + 1);
+    }
+
+    #[test]
+    fn none_domain_wipes_all_domains_and_resets_edit_mode_to_object() {
+        let mut scene = Scene::new();
+        let a = scene.add_mesh(make_cube(2.0));
+        let b = scene.add_mesh(make_cube(2.0));
+        seed_mixed_selection(scene.get_mut(a).unwrap());
+        scene.get_mut(b).unwrap().set_mode(MeshMode::Sculpt);
+        scene.get_mut(b).unwrap().attrs.vert_select.set(0, true);
+
+        let cleaned = scene.enforce_selection_invariant(&[a, b], None);
+        assert_eq!(cleaned, 2);
+
+        let ma = scene.get(a).unwrap();
+        assert_eq!(ma.mode, MeshMode::Object);
+        assert_eq!(ma.attrs.vert_select.count_ones(), 0);
+        assert_eq!(ma.attrs.edge_select.count_ones(), 0);
+        assert_eq!(ma.attrs.face_select.count_ones(), 0);
+
+        let mb = scene.get(b).unwrap();
+        assert_eq!(mb.mode, MeshMode::Sculpt, "Non-Edit modes such as Sculpt must be preserved");
+        assert_eq!(mb.attrs.vert_select.count_ones(), 0);
+        assert_eq!(mb.attrs.edge_select.count_ones(), 0);
+        assert_eq!(mb.attrs.face_select.count_ones(), 0);
+    }
+
+    #[test]
+    fn clean_second_call_is_zero_dirty_bump_noop() {
+        let mut scene = Scene::new();
+        let a = scene.add_mesh(make_cube(2.0));
+        let b = scene.add_mesh(make_cube(2.0));
+        seed_mixed_selection(scene.get_mut(a).unwrap());
+        seed_mixed_selection(scene.get_mut(b).unwrap());
+
+        assert_eq!(scene.enforce_selection_invariant(&[a], Some(SelectionDomain::Face)), 2);
+        let gen_a = scene.get(a).unwrap().dirty.attribute_generation;
+        let gen_b = scene.get(b).unwrap().dirty.attribute_generation;
+
+        assert_eq!(scene.enforce_selection_invariant(&[a], Some(SelectionDomain::Face)), 0);
+        assert_eq!(scene.get(a).unwrap().dirty.attribute_generation, gen_a);
+        assert_eq!(scene.get(b).unwrap().dirty.attribute_generation, gen_b);
+    }
 }
