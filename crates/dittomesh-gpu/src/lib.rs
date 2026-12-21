@@ -604,7 +604,8 @@ impl GpuViewport {
         true
     }
 
-    /// Uploads a sparse rectangular sub-region `(x, y, rw, rh)` into an existing resident BGRA8 texture.
+    /// Uploads a sparse rectangular sub-region `(x, y, rw, rh)` into an existing resident BGRA8 texture,
+    /// tightly packing sub-rows when `rw < full_width` so staging copies stay O(rw * rh).
     #[allow(clippy::too_many_arguments)]
     pub fn upload_texture_rect_bgra(
         &mut self,
@@ -618,56 +619,121 @@ impl GpuViewport {
         full_pixels_argb: &[u32],
         revision: u64,
     ) -> bool {
+        self.upload_texture_rects_bgra(
+            tex_key,
+            full_width,
+            full_height,
+            &[[x, y, rw, rh]],
+            full_pixels_argb,
+            revision,
+        )
+    }
+
+    /// Batched sparse sub-rect upload: tightly packs every dirty mip-0 `[x, y, rw, rh]` sub-rect
+    /// (`bytes_per_row = rw * 4` when `rw < full_width`) and updates CPU/GPU mip levels `1..N` ONCE
+    /// per level across coalesced dirty regions instead of `11 × rect_count` separate `write_texture` calls.
+    pub fn upload_texture_rects_bgra(
+        &mut self,
+        tex_key: u64,
+        full_width: u32,
+        full_height: u32,
+        rects_xywh: &[[u32; 4]],
+        full_pixels_argb: &[u32],
+        revision: u64,
+    ) -> bool {
+        if rects_xywh.is_empty() {
+            return true;
+        }
         let Some(entry) = self.textures.get_mut(&tex_key) else {
             return self.upload_texture_bgra(tex_key, full_width, full_height, full_pixels_argb, revision);
         };
         if entry.width != full_width || entry.height != full_height {
             return self.upload_texture_bgra(tex_key, full_width, full_height, full_pixels_argb, revision);
         }
-        if rw == 0 || rh == 0 || x + rw > full_width || y + rh > full_height {
-            return false;
-        }
         if full_pixels_argb.len() < (full_width as usize) * (full_height as usize) {
             return false;
         }
-        let fw = full_width as usize;
-        let first_px = (y as usize) * fw + (x as usize);
-        let last_px = ((y + rh - 1) as usize) * fw + ((x + rw) as usize);
-        let raw = bytemuck::cast_slice::<u32, u8>(&full_pixels_argb[first_px..last_px]);
-        self.queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &entry.texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d { x, y, z: 0 },
-                aspect: wgpu::TextureAspect::All,
-            },
-            raw,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: if rh > 1 { Some(full_width * 4) } else { None },
-                rows_per_image: Some(rh),
-            },
-            wgpu::Extent3d {
-                width: rw,
-                height: rh,
-                depth_or_array_layers: 1,
-            },
-        );
         let mip_levels = entry.texture.mip_level_count();
         let expected_cpu_mips = (mip_levels as usize).saturating_sub(1);
         if entry.mip_levels_cpu.len() != expected_cpu_mips {
             return self.upload_texture_bgra(tex_key, full_width, full_height, full_pixels_argb, revision);
         }
-        let (mut pw, mut ph) = (full_width, full_height);
-        let (mut rx0, mut ry0, mut rx1, mut ry1) = (x, y, x + rw, y + rh);
+        let mut level_rects: Vec<[u32; 4]> = Vec::with_capacity(rects_xywh.len());
+        for &[x, y, rw, rh] in rects_xywh {
+            if rw == 0 || rh == 0 || x + rw > full_width || y + rh > full_height {
+                return false;
+            }
+            level_rects.push([x, y, x + rw, y + rh]);
+        }
+
+        let fw = full_width as usize;
         let mut upload_scratch = std::mem::take(&mut self.mip_upload_scratch);
+
+        // 1. Mip 0: tightly pack sub-rects so `queue.write_texture` never stages full-row stride!
+        for &[x0, y0, x1, y1] in &level_rects {
+            let rw = x1 - x0;
+            let rh = y1 - y0;
+            if rw == full_width {
+                let first_px = (y0 as usize) * fw;
+                let last_px = (y1 as usize) * fw;
+                let raw = bytemuck::cast_slice::<u32, u8>(&full_pixels_argb[first_px..last_px]);
+                self.queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &entry.texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d { x: 0, y: y0, z: 0 },
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    raw,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: if rh > 1 { Some(full_width * 4) } else { None },
+                        rows_per_image: Some(rh),
+                    },
+                    wgpu::Extent3d { width: rw, height: rh, depth_or_array_layers: 1 },
+                );
+            } else {
+                let rw_u = rw as usize;
+                let rh_u = rh as usize;
+                let total_px = rw_u * rh_u;
+                upload_scratch.resize(total_px, 0);
+                for row in 0..rh_u {
+                    let src_off = ((y0 as usize) + row) * fw + (x0 as usize);
+                    let dst_off = row * rw_u;
+                    upload_scratch[dst_off..dst_off + rw_u]
+                        .copy_from_slice(&full_pixels_argb[src_off..src_off + rw_u]);
+                }
+                self.queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &entry.texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d { x: x0, y: y0, z: 0 },
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    bytemuck::cast_slice::<u32, u8>(&upload_scratch[..total_px]),
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: if rh > 1 { Some(rw * 4) } else { None },
+                        rows_per_image: Some(rh),
+                    },
+                    wgpu::Extent3d { width: rw, height: rh, depth_or_array_layers: 1 },
+                );
+            }
+        }
+
+        // 2. Mip levels 1..mip_levels: coalesce dirty rects ONCE per level before downsampling & uploading.
+        let (mut pw, mut ph) = (full_width, full_height);
         for level in 1..mip_levels {
             let lw = (pw / 2).max(1);
             let lh = (ph / 2).max(1);
-            let lx0 = (rx0 / 2).min(lw - 1);
-            let ly0 = (ry0 / 2).min(lh - 1);
-            let lx1 = ((rx1.saturating_sub(1)) / 2).min(lw - 1) + 1;
-            let ly1 = ((ry1.saturating_sub(1)) / 2).min(lh - 1) + 1;
+            for r in &mut level_rects {
+                let lx0 = (r[0] / 2).min(lw - 1);
+                let ly0 = (r[1] / 2).min(lh - 1);
+                let lx1 = (r[2].saturating_sub(1) / 2).min(lw - 1) + 1;
+                let ly1 = (r[3].saturating_sub(1) / 2).min(lh - 1) + 1;
+                *r = [lx0, ly0, lx1, ly1];
+            }
+            coalesce_mip_rects(&mut level_rects);
             let dst_idx = (level - 1) as usize;
             let (src_slice, dst_slice): (&[u32], &mut [u32]) = if level == 1 {
                 (full_pixels_argb, entry.mip_levels_cpu[0].as_mut_slice())
@@ -675,37 +741,38 @@ impl GpuViewport {
                 let (head, tail) = entry.mip_levels_cpu.split_at_mut(dst_idx);
                 (head[dst_idx - 1].as_slice(), tail[0].as_mut_slice())
             };
-            downsample_box_region_argb(
-                src_slice,
-                pw,
-                ph,
-                dst_slice,
-                lw,
-                lh,
-                [lx0, ly0, lx1, ly1],
-                &mut upload_scratch,
-            );
-            self.queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &entry.texture,
-                    mip_level: level,
-                    origin: wgpu::Origin3d { x: lx0, y: ly0, z: 0 },
-                    aspect: wgpu::TextureAspect::All,
-                },
-                bytemuck::cast_slice::<u32, u8>(&upload_scratch),
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some((lx1 - lx0) * 4),
-                    rows_per_image: Some(ly1 - ly0),
-                },
-                wgpu::Extent3d { width: lx1 - lx0, height: ly1 - ly0, depth_or_array_layers: 1 },
-            );
+            for &[lx0, ly0, lx1, ly1] in &level_rects {
+                let lr_w = lx1 - lx0;
+                let lr_h = ly1 - ly0;
+                downsample_box_region_argb(
+                    src_slice,
+                    pw,
+                    ph,
+                    dst_slice,
+                    lw,
+                    lh,
+                    [lx0, ly0, lx1, ly1],
+                    &mut upload_scratch,
+                );
+                let px_len = (lr_w as usize) * (lr_h as usize);
+                self.queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &entry.texture,
+                        mip_level: level,
+                        origin: wgpu::Origin3d { x: lx0, y: ly0, z: 0 },
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    bytemuck::cast_slice::<u32, u8>(&upload_scratch[..px_len]),
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: if lr_h > 1 { Some(lr_w * 4) } else { None },
+                        rows_per_image: Some(lr_h),
+                    },
+                    wgpu::Extent3d { width: lr_w, height: lr_h, depth_or_array_layers: 1 },
+                );
+            }
             pw = lw;
             ph = lh;
-            rx0 = lx0;
-            ry0 = ly0;
-            rx1 = lx1;
-            ry1 = ly1;
         }
         self.mip_upload_scratch = upload_scratch;
         entry.revision = revision;
@@ -1753,6 +1820,60 @@ fn downsample_box_argb(src: &[u32], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u
     out
 }
 
+/// Coalesces `[x0, y0, x1, y1]` mip-level dirty rects: collapses small or tightly clustered sets
+/// into a single bbox (`<= 4096` px or `bbox_area <= 1.5 * sum_area`) and merges overlapping/adjacent pairs.
+fn coalesce_mip_rects(rects: &mut Vec<[u32; 4]>) {
+    if rects.len() <= 1 {
+        return;
+    }
+    let mut bx0 = u32::MAX;
+    let mut by0 = u32::MAX;
+    let mut bx1 = 0u32;
+    let mut by1 = 0u32;
+    let mut area_sum = 0u64;
+    for &[x0, y0, x1, y1] in rects.iter() {
+        bx0 = bx0.min(x0);
+        by0 = by0.min(y0);
+        bx1 = bx1.max(x1);
+        by1 = by1.max(y1);
+        area_sum += (x1 - x0) as u64 * (y1 - y0) as u64;
+    }
+    let bbox_area = (bx1 - bx0) as u64 * (by1 - by0) as u64;
+    if bbox_area <= 4096 || bbox_area * 2 <= area_sum * 3 {
+        rects.clear();
+        rects.push([bx0, by0, bx1, by1]);
+        return;
+    }
+    // Fixed-point merge of overlapping or edge-touching rects so mip texels are never uploaded twice.
+    let mut changed = true;
+    while changed && rects.len() > 1 {
+        changed = false;
+        let mut i = 0usize;
+        while i < rects.len() {
+            let mut j = i + 1;
+            while j < rects.len() {
+                let a = rects[i];
+                let b = rects[j];
+                let overlap_or_touch = a[0] <= b[2] && b[0] <= a[2] && a[1] <= b[3] && b[1] <= a[3];
+                if overlap_or_touch {
+                    let u = [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])];
+                    let ua = (u[2] - u[0]) as u64 * (u[3] - u[1]) as u64;
+                    let aa = (a[2] - a[0]) as u64 * (a[3] - a[1]) as u64;
+                    let ba = (b[2] - b[0]) as u64 * (b[3] - b[1]) as u64;
+                    if ua <= (aa + ba) * 3 / 2 {
+                        rects[i] = u;
+                        rects.swap_remove(j);
+                        changed = true;
+                        continue;
+                    }
+                }
+                j += 1;
+            }
+            i += 1;
+        }
+    }
+}
+
 /// Incrementally updates `rect` of mip `(dw, dh)` from the previous mip `(sw, sh)` using a 2x2 box filter
 /// (strictly 4 source texel reads per dirty output texel — O(dirty_rect) across the entire mip chain, zero u32 overflow).
 #[allow(clippy::too_many_arguments)]
@@ -1772,17 +1893,43 @@ fn downsample_box_region_argb(
     let sw_u = sw as usize;
     let dw_u = dw as usize;
     let mut out_idx = 0usize;
-    for y in y0..y1 {
-        let r0 = ((y * 2).min(sh - 1) as usize) * sw_u;
-        let r1 = ((y * 2 + 1).min(sh - 1) as usize) * sw_u;
-        let dst_row = (y as usize) * dw_u;
-        for x in x0..x1 {
-            let sx0 = (x * 2).min(sw - 1) as usize;
-            let sx1 = (x * 2 + 1).min(sw - 1) as usize;
-            let px = avg4_argb(src[r0 + sx0], src[r0 + sx1], src[r1 + sx0], src[r1 + sx1]);
-            dst[dst_row + x as usize] = px;
-            packed_out[out_idx] = px;
-            out_idx += 1;
+    if x1 * 2 <= sw && y1 * 2 <= sh {
+        // Fast unchecked path for even/power-of-two mip levels (zero `.min()` clamps or bounds checks).
+        let src_ptr = src.as_ptr();
+        let dst_ptr = dst.as_mut_ptr();
+        let out_ptr = packed_out.as_mut_ptr();
+        unsafe {
+            for y in (y0 as usize)..(y1 as usize) {
+                let r0 = (y * 2) * sw_u;
+                let r1 = r0 + sw_u;
+                let dst_row = y * dw_u;
+                for x in (x0 as usize)..(x1 as usize) {
+                    let sx0 = x * 2;
+                    let px = avg4_argb(
+                        *src_ptr.add(r0 + sx0),
+                        *src_ptr.add(r0 + sx0 + 1),
+                        *src_ptr.add(r1 + sx0),
+                        *src_ptr.add(r1 + sx0 + 1),
+                    );
+                    *dst_ptr.add(dst_row + x) = px;
+                    *out_ptr.add(out_idx) = px;
+                    out_idx += 1;
+                }
+            }
+        }
+    } else {
+        for y in y0..y1 {
+            let r0 = ((y * 2).min(sh - 1) as usize) * sw_u;
+            let r1 = ((y * 2 + 1).min(sh - 1) as usize) * sw_u;
+            let dst_row = (y as usize) * dw_u;
+            for x in x0..x1 {
+                let sx0 = (x * 2).min(sw - 1) as usize;
+                let sx1 = (x * 2 + 1).min(sw - 1) as usize;
+                let px = avg4_argb(src[r0 + sx0], src[r0 + sx1], src[r1 + sx0], src[r1 + sx1]);
+                dst[dst_row + x as usize] = px;
+                packed_out[out_idx] = px;
+                out_idx += 1;
+            }
         }
     }
     out_len * 4
@@ -1883,6 +2030,58 @@ mod tests {
         assert!(gpu.upload_texture_rect_bgra(9001, w, h, w - 1, h - 1, 1, 1, &px, 4));
         assert!(gpu.upload_texture_rect_bgra(9001, w, h, 0, h - 1, w, 1, &px, 5));
         assert!(gpu.upload_texture_rect_bgra(9001, w, h, w - 1, 0, 1, h, &px, 6));
+    }
+
+    #[test]
+    fn upload_texture_rects_bgra_matches_full_mip_chain_bit_for_bit() {
+        let Ok(mut gpu) = GpuViewport::new() else {
+            return;
+        };
+        let (w, h) = (512u32, 512u32);
+        let mut px: Vec<u32> = (0..(w * h))
+            .map(|i| {
+                let x = i % w;
+                let y = i / w;
+                0xFF00_0000 | ((x & 0xFF) << 16) | ((y & 0xFF) << 8) | (((x ^ y) & 0xFF))
+            })
+            .collect();
+        assert!(gpu.upload_texture_bgra(9101, w, h, &px, 1));
+
+        // Mutate 6 disjoint + adjacent 64x64 rects across the 512x512 atlas.
+        let rects = [
+            [0, 0, 64, 64],
+            [64, 0, 64, 64],
+            [192, 128, 128, 64],
+            [448, 0, 64, 64],
+            [0, 448, 64, 64],
+            [384, 384, 64, 128],
+        ];
+        for (ri, &[rx, ry, rw, rh]) in rects.iter().enumerate() {
+            let color = 0xFF00_0000
+                | (((40 + ri as u32 * 35) & 0xFF) << 16)
+                | (((210 - ri as u32 * 25) & 0xFF) << 8)
+                | ((90 + ri as u32 * 19) & 0xFF);
+            for y in ry..(ry + rh) {
+                for x in rx..(rx + rw) {
+                    px[(y * w + x) as usize] = color;
+                }
+            }
+        }
+        assert!(gpu.upload_texture_rects_bgra(9101, w, h, &rects, &px, 2));
+        // Upload exact same final image as a fresh full texture to compare every mip level bit-for-bit.
+        assert!(gpu.upload_texture_bgra(9102, w, h, &px, 1));
+
+        let batched = gpu.textures.get(&9101).expect("batched texture");
+        let full = gpu.textures.get(&9102).expect("full texture");
+        assert_eq!(batched.mip_levels_cpu.len(), full.mip_levels_cpu.len());
+        for (lvl, (a, b)) in batched.mip_levels_cpu.iter().zip(full.mip_levels_cpu.iter()).enumerate() {
+            assert_eq!(
+                a,
+                b,
+                "Batched upload_texture_rects_bgra mip level {} diverged from full upload_texture_bgra",
+                lvl + 1
+            );
+        }
     }
 
     #[test]

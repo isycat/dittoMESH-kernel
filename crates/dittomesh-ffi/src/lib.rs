@@ -4329,8 +4329,13 @@ unsafe fn fingerprint_argb_maps(
     h
 }
 
-/// Returns a cached interleaved `BrushMaterialStamp` when the ARGB maps match the last unpacked
-/// material on `stack` (zero allocation, zero unpacking), otherwise unpacks and caches it once.
+/// Sentinel `tex_w` value for `dm_mat_stack_paint_3d_material_ribbon` / `_dab` instructing the kernel
+/// to reuse the `BrushMaterialStamp` previously uploaded via `dm_mat_stack_set_brush_material_maps`
+/// with zero per-dab allocation, copy, or fingerprinting (critical for WASM/Browser & Native drag speed!).
+pub const DM_USE_CACHED_BRUSH_STAMP: u32 = u32::MAX;
+
+/// Returns a cached interleaved `BrushMaterialStamp` when `tex_w == DM_USE_CACHED_BRUSH_STAMP` (zero copy/hash)
+/// or when the ARGB maps match the last unpacked material on `stack`, otherwise unpacks and caches it once.
 unsafe fn cached_brush_stamp_from_argb_ptrs(
     stack: &mut DmMaterialStack,
     tex_w: u32,
@@ -4339,6 +4344,9 @@ unsafe fn cached_brush_stamp_from_argb_ptrs(
     aorm_argb: *const i32,
     emissive_argb: *const i32,
 ) -> Option<std::sync::Arc<dittomesh_core::material_layers::BrushMaterialStamp>> {
+    if tex_w == DM_USE_CACHED_BRUSH_STAMP {
+        return stack.cached_brush_stamp.as_ref().map(|(_, stamp)| std::sync::Arc::clone(stamp));
+    }
     if tex_w == 0 || tex_h == 0 || base_argb.is_null() {
         return None;
     }
@@ -4353,6 +4361,36 @@ unsafe fn cached_brush_stamp_from_argb_ptrs(
     stack.cached_brush_stamp = Some((fp, std::sync::Arc::clone(&stamp)));
     stack.brush_stamp_unpack_count += 1;
     Some(stamp)
+}
+
+/// Uploads and caches the active 3D brush material maps (`base_argb`, `aorm_argb`, `emissive_argb`) ONCE
+/// on `stack` so subsequent `dm_mat_stack_paint_3d_material_ribbon` calls can pass `tex_w = 0xFFFFFFFF`
+/// (`DM_USE_CACHED_BRUSH_STAMP`) with zero per-dab allocation or copy. Pass `tex_w = 0` or null `base_argb` to clear.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn dm_mat_stack_set_brush_material_maps(
+    stack: *mut DmMaterialStack,
+    tex_w: u32,
+    tex_h: u32,
+    base_argb: *const i32,
+    aorm_argb: *const i32,
+    emissive_argb: *const i32,
+) -> i32 {
+    catch_ffi_panic("dm_mat_stack_set_brush_material_maps", FfiFallback::ffi_fallback(), || {
+        if stack.is_null() {
+            return 0;
+        }
+        let st = unsafe { &mut *stack };
+        if tex_w == 0 || tex_h == 0 || base_argb.is_null() {
+            st.cached_brush_stamp = None;
+            return 1;
+        }
+        if unsafe { cached_brush_stamp_from_argb_ptrs(st, tex_w, tex_h, base_argb, aorm_argb, emissive_argb) }.is_some() {
+            1
+        } else {
+            0
+        }
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -12440,6 +12478,63 @@ mod paint_archive_tests {
                 2,
                 "Switching to a second material must trigger exactly one additional unpack"
             );
+
+            // Explicitly set brush material maps ONCE and paint via DM_USE_CACHED_BRUSH_STAMP (zero pointer reads / zero unpacks).
+            assert_eq!(
+                dm_mat_stack_set_brush_material_maps(
+                    stack,
+                    tex_w,
+                    tex_h,
+                    copper_base.as_ptr(),
+                    copper_aorm.as_ptr(),
+                    copper_emissive.as_ptr(),
+                ),
+                1
+            );
+            assert_eq!((*stack).brush_stamp_unpack_count, 3);
+            let hits3 = dm_mat_stack_paint_3d_material_ribbon(
+                stack,
+                scene,
+                mesh_id,
+                layer,
+                pts.as_ptr(),
+                2,
+                31,
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                0.95,
+                0.25,
+                0.5,
+                0.14,
+                0.85,
+                0,
+                0,
+                0.0,
+                0.0,
+                0.0,
+                1,
+                1,
+                0,
+                2.0,
+                DM_USE_CACHED_BRUSH_STAMP,
+                0,
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+            );
+            assert!(hits3 > 0);
+            assert_eq!(
+                (*stack).brush_stamp_unpack_count,
+                3,
+                "DM_USE_CACHED_BRUSH_STAMP must reuse cached stamp with zero unpacking"
+            );
+            assert_eq!(
+                dm_mat_stack_set_brush_material_maps(stack, 0, 0, std::ptr::null(), std::ptr::null(), std::ptr::null()),
+                1
+            );
+            assert!((*stack).cached_brush_stamp.is_none());
 
             dm_mat_stack_destroy(stack);
             dm_scene_destroy(scene);

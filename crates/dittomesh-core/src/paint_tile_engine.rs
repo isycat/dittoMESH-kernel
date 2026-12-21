@@ -46,6 +46,7 @@ pub struct DirtyTileGrid {
     pub cols: u32,
     pub rows: u32,
     bits: Vec<u64>,
+    tile_bounds_px: Vec<[u8; 4]>,
 }
 
 impl DirtyTileGrid {
@@ -62,6 +63,7 @@ impl DirtyTileGrid {
             cols,
             rows,
             bits: vec![0u64; words],
+            tile_bounds_px: vec![[0, 0, DIRTY_TILE_SIZE as u8, DIRTY_TILE_SIZE as u8]; total],
         }
     }
 
@@ -84,6 +86,16 @@ impl DirtyTileGrid {
                 *last = (1u64 << rem) - 1;
             }
         }
+        for ty in 0..self.rows {
+            let y0 = ty << DIRTY_TILE_SHIFT;
+            let th = (self.height - y0).min(DIRTY_TILE_SIZE) as u8;
+            let row_base = (ty as usize) * (self.cols as usize);
+            for tx in 0..self.cols {
+                let x0 = tx << DIRTY_TILE_SHIFT;
+                let tw = (self.width - x0).min(DIRTY_TILE_SIZE) as u8;
+                self.tile_bounds_px[row_base + (tx as usize)] = [0, 0, tw, th];
+            }
+        }
     }
 
     #[inline]
@@ -91,6 +103,11 @@ impl DirtyTileGrid {
         if tx < self.cols && ty < self.rows {
             let idx = (ty as usize) * (self.cols as usize) + (tx as usize);
             self.bits[idx >> 6] |= 1u64 << (idx & 63);
+            let x0 = tx << DIRTY_TILE_SHIFT;
+            let y0 = ty << DIRTY_TILE_SHIFT;
+            let tw = (self.width - x0).min(DIRTY_TILE_SIZE) as u8;
+            let th = (self.height - y0).min(DIRTY_TILE_SIZE) as u8;
+            self.tile_bounds_px[idx] = [0, 0, tw, th];
         }
     }
 
@@ -98,7 +115,41 @@ impl DirtyTileGrid {
     pub fn mark_tile_index(&mut self, tile_idx: u32) {
         let idx = tile_idx as usize;
         if idx < self.tile_count() {
-            self.bits[idx >> 6] |= 1u64 << (idx & 63);
+            let tx = tile_idx % self.cols;
+            let ty = tile_idx / self.cols;
+            self.mark_tile(tx, ty);
+        }
+    }
+
+    /// Marks an exact local pixel rect `[lx0, ly0, lx1, ly1]` (`0 <= lx0 < lx1 <= 64`) inside `tile_idx`.
+    #[inline]
+    pub fn mark_tile_local_rect(&mut self, tile_idx: u32, lx0: u8, ly0: u8, lx1: u8, ly1: u8) {
+        let idx = tile_idx as usize;
+        if idx >= self.tile_count() || lx0 >= lx1 || ly0 >= ly1 {
+            return;
+        }
+        let word = &mut self.bits[idx >> 6];
+        let bit = 1u64 << (idx & 63);
+        if (*word & bit) == 0 {
+            *word |= bit;
+            self.tile_bounds_px[idx] = [lx0, ly0, lx1, ly1];
+        } else {
+            let b = &mut self.tile_bounds_px[idx];
+            b[0] = b[0].min(lx0);
+            b[1] = b[1].min(ly0);
+            b[2] = b[2].max(lx1);
+            b[3] = b[3].max(ly1);
+        }
+    }
+
+    #[inline]
+    pub fn mark_pixel(&mut self, px: u32, py: u32) {
+        if px < self.width && py < self.height {
+            let tx = px >> DIRTY_TILE_SHIFT;
+            let ty = py >> DIRTY_TILE_SHIFT;
+            let lx = (px & (DIRTY_TILE_SIZE - 1)) as u8;
+            let ly = (py & (DIRTY_TILE_SIZE - 1)) as u8;
+            self.mark_tile_local_rect(ty * self.cols + tx, lx, ly, lx + 1, ly + 1);
         }
     }
 
@@ -109,6 +160,44 @@ impl DirtyTileGrid {
         }
         let idx = (ty as usize) * (self.cols as usize) + (tx as usize);
         (self.bits[idx >> 6] & (1u64 << (idx & 63))) != 0
+    }
+
+    /// Returns `true` iff pixel `(px, py)` lies inside its tile's exact marked dirty pixel bbox.
+    #[inline]
+    pub fn contains_pixel(&self, px: u32, py: u32) -> bool {
+        if px >= self.width || py >= self.height {
+            return false;
+        }
+        let tx = px >> DIRTY_TILE_SHIFT;
+        let ty = py >> DIRTY_TILE_SHIFT;
+        let idx = (ty as usize) * (self.cols as usize) + (tx as usize);
+        if (self.bits[idx >> 6] & (1u64 << (idx & 63))) == 0 {
+            return false;
+        }
+        let b = self.tile_bounds_px[idx];
+        let lx = (px & (DIRTY_TILE_SIZE - 1)) as u8;
+        let ly = (py & (DIRTY_TILE_SIZE - 1)) as u8;
+        lx >= b[0] && lx < b[2] && ly >= b[1] && ly < b[3]
+    }
+
+    /// Returns the exact global pixel bounds `[x0, y0, x1, y1]` marked dirty inside `tile_idx`, or `None`.
+    #[inline]
+    pub fn tile_dirty_pixel_bounds(&self, tile_idx: u32) -> Option<[u32; 4]> {
+        let idx = tile_idx as usize;
+        if idx >= self.tile_count() || (self.bits[idx >> 6] & (1u64 << (idx & 63))) == 0 {
+            return None;
+        }
+        let tx = tile_idx % self.cols;
+        let ty = tile_idx / self.cols;
+        let ox = tx << DIRTY_TILE_SHIFT;
+        let oy = ty << DIRTY_TILE_SHIFT;
+        let b = self.tile_bounds_px[idx];
+        Some([
+            ox + b[0] as u32,
+            oy + b[1] as u32,
+            (ox + b[2] as u32).min(self.width),
+            (oy + b[3] as u32).min(self.height),
+        ])
     }
 
     pub fn mark_rect(&mut self, x0: u32, y0: u32, x1: u32, y1: u32) {
@@ -124,10 +213,123 @@ impl DirtyTileGrid {
         let tx1 = (nx1 - 1) >> DIRTY_TILE_SHIFT;
         let ty1 = (ny1 - 1) >> DIRTY_TILE_SHIFT;
         for ty in ty0..=ty1 {
-            let row_base = (ty as usize) * (self.cols as usize);
+            let tile_y0 = ty << DIRTY_TILE_SHIFT;
+            let ly0 = (ny0.saturating_sub(tile_y0)) as u8;
+            let ly1 = (ny1.min(tile_y0 + DIRTY_TILE_SIZE) - tile_y0) as u8;
+            let row_base = ty * self.cols;
             for tx in tx0..=tx1 {
+                let tile_x0 = tx << DIRTY_TILE_SHIFT;
+                let lx0 = (nx0.saturating_sub(tile_x0)) as u8;
+                let lx1 = (nx1.min(tile_x0 + DIRTY_TILE_SIZE) - tile_x0) as u8;
+                self.mark_tile_local_rect(row_base + tx, lx0, ly0, lx1, ly1);
+            }
+        }
+    }
+
+    /// Expands every dirty tile's exact pixel bbox by `margin` pixels (clamped to `[0..w, 0..h]`),
+    /// crossing into a neighbor tile ONLY when dirty pixels are actually within `margin` of that border!
+    pub fn expand_pixels_by(&mut self, margin: u32) {
+        if margin == 0 || self.is_empty() {
+            return;
+        }
+        let mut rects: Vec<[u32; 4]> = Vec::new();
+        let total = self.tile_count();
+        for (wi, &word_orig) in self.bits.iter().enumerate() {
+            let mut w = word_orig;
+            let base = wi << 6;
+            while w != 0 {
+                let tz = w.trailing_zeros() as usize;
+                let idx = base + tz;
+                if idx < total {
+                    let tx = (idx as u32) % self.cols;
+                    let ty = (idx as u32) / self.cols;
+                    let ox = tx << DIRTY_TILE_SHIFT;
+                    let oy = ty << DIRTY_TILE_SHIFT;
+                    let b = self.tile_bounds_px[idx];
+                    rects.push([
+                        (ox + b[0] as u32).saturating_sub(margin),
+                        (oy + b[1] as u32).saturating_sub(margin),
+                        (ox + b[2] as u32 + margin).min(self.width),
+                        (oy + b[3] as u32 + margin).min(self.height),
+                    ]);
+                }
+                w &= w - 1;
+            }
+        }
+        for [rx0, ry0, rx1, ry1] in rects {
+            self.mark_rect(rx0, ry0, rx1, ry1);
+        }
+    }
+
+    /// Emits exact tight pixel rects from each dirty tile's `tile_bounds_px`, merged horizontally
+    /// and vertically when adjacent ranges match cleanly (zero wasted work on untouched parts of a tile!).
+    pub fn collect_tight_merged_rects(&self, out: &mut Vec<[u32; 4]>) {
+        out.clear();
+        if self.is_empty() {
+            return;
+        }
+        if self.is_full() {
+            let all_full = (0..self.tile_count()).all(|idx| {
+                let tx = (idx as u32) % self.cols;
+                let ty = (idx as u32) / self.cols;
+                let tw = (self.width - (tx << DIRTY_TILE_SHIFT)).min(DIRTY_TILE_SIZE) as u8;
+                let th = (self.height - (ty << DIRTY_TILE_SHIFT)).min(DIRTY_TILE_SIZE) as u8;
+                self.tile_bounds_px[idx] == [0, 0, tw, th]
+            });
+            if all_full {
+                out.push([0, 0, self.width, self.height]);
+                return;
+            }
+        }
+        for ty in 0..self.rows {
+            let oy = ty << DIRTY_TILE_SHIFT;
+            let row_base = (ty as usize) * (self.cols as usize);
+            let mut tx = 0u32;
+            while tx < self.cols {
                 let idx = row_base + (tx as usize);
-                self.bits[idx >> 6] |= 1u64 << (idx & 63);
+                if (self.bits[idx >> 6] & (1u64 << (idx & 63))) == 0 {
+                    tx += 1;
+                    continue;
+                }
+                let b = self.tile_bounds_px[idx];
+                let mut x0 = (tx << DIRTY_TILE_SHIFT) + b[0] as u32;
+                let y0 = oy + b[1] as u32;
+                let mut x1 = ((tx << DIRTY_TILE_SHIFT) + b[2] as u32).min(self.width);
+                let y1 = (oy + b[3] as u32).min(self.height);
+                // Merge horizontally with immediately adjacent dirty tiles that share exact [y0, y1] and touch x1.
+                tx += 1;
+                while tx < self.cols {
+                    let nidx = row_base + (tx as usize);
+                    if (self.bits[nidx >> 6] & (1u64 << (nidx & 63))) == 0 {
+                        break;
+                    }
+                    let nb = self.tile_bounds_px[nidx];
+                    let nx0 = (tx << DIRTY_TILE_SHIFT) + nb[0] as u32;
+                    let ny0 = oy + nb[1] as u32;
+                    let ny1 = (oy + nb[3] as u32).min(self.height);
+                    if nx0 == x1 && ny0 == y0 && ny1 == y1 {
+                        x1 = ((tx << DIRTY_TILE_SHIFT) + nb[2] as u32).min(self.width);
+                        tx += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let _ = &mut x0;
+                // Merge vertically with a strip on the immediately previous row sharing exact [x0, x1] and touching y0.
+                let mut merged = false;
+                for prev in out.iter_mut().rev() {
+                    if prev[3] < y0 {
+                        break;
+                    }
+                    if prev[3] == y0 && prev[0] == x0 && prev[2] == x1 {
+                        prev[3] = y1;
+                        merged = true;
+                        break;
+                    }
+                }
+                if !merged {
+                    out.push([x0, y0, x1, y1]);
+                }
             }
         }
     }
@@ -150,8 +352,19 @@ impl DirtyTileGrid {
             self.mark_all();
             return;
         }
-        for (dst, &src) in self.bits.iter_mut().zip(other.bits.iter()) {
-            *dst |= src;
+        let total = self.tile_count();
+        for (wi, &word_orig) in other.bits.iter().enumerate() {
+            let mut w = word_orig;
+            let base = wi << 6;
+            while w != 0 {
+                let tz = w.trailing_zeros() as usize;
+                let idx = base + tz;
+                if idx < total {
+                    let ob = other.tile_bounds_px[idx];
+                    self.mark_tile_local_rect(idx as u32, ob[0], ob[1], ob[2], ob[3]);
+                }
+                w &= w - 1;
+            }
         }
     }
 
@@ -351,6 +564,7 @@ pub struct RibbonScratch {
     pub tile_bins: Vec<(u32, u32)>,
     pub active_tiles: Vec<(u32, usize, usize)>,
     pub tile_hits: Vec<u32>,
+    pub tile_px_bounds: Vec<[u8; 4]>,
     pub tile_undos: Vec<Vec<UndoPixelEntry>>,
 }
 
@@ -893,5 +1107,167 @@ mod tests {
             max_speckle < 0.03,
             "Found isolated dark speckle dot on smoothly painted UV sphere (max_speckle={max_speckle:.4})"
         );
+    }
+
+    #[test]
+    fn dirty_tile_grid_exact_pixel_bounds_avoid_neighbor_tile_explosion() {
+        let mut grid = DirtyTileGrid::new(1024, 1024);
+        // Paint a 16x16 region well inside tile (2, 3): [140..156, 210..226].
+        grid.mark_rect(140, 210, 156, 226);
+        assert_eq!(grid.dirty_count(), 1);
+        grid.expand_pixels_by(1);
+        assert_eq!(
+            grid.dirty_count(),
+            1,
+            "±1px Scharr expansion of an interior rect must stay strictly in 1 tile (never 9!)"
+        );
+        let mut tight = Vec::new();
+        grid.collect_tight_merged_rects(&mut tight);
+        assert_eq!(tight, vec![[139, 209, 157, 227]]);
+
+        // Paint touching the left boundary of tile (5, 5) at x=320: ±1px crosses into ONLY tile (4, 5) as a 1px strip.
+        let mut edge_grid = DirtyTileGrid::new(1024, 1024);
+        edge_grid.mark_rect(320, 340, 336, 356);
+        edge_grid.expand_pixels_by(1);
+        assert_eq!(edge_grid.dirty_count(), 2);
+        edge_grid.collect_tight_merged_rects(&mut tight);
+        assert_eq!(tight, vec![[319, 339, 337, 357]]);
+    }
+
+    #[test]
+    fn brushed_copper_incremental_eval_matches_evaluate_full_across_uv_seams() {
+        use crate::material_graph::PbrTextureSet;
+        use crate::material_layers::{BrushAlignment, BrushMaterialStamp};
+        use std::sync::Arc;
+
+        let mut mesh = crate::primitives::make_icosphere(1.0, 4);
+        mesh.uv_smart_project(66.0f32.to_radians(), 0.02);
+        mesh.ensure_ray_bvh();
+
+        let mut mat = PbrTextureSet::new(64, 64);
+        for y in 0..64usize {
+            for x in 0..64usize {
+                let i = y * 64 + x;
+                let grain = ((y as f32 * 0.7).sin() * 0.5 + 0.5) * 0.35;
+                mat.base_color.data[i] = [0.85 - grain * 0.2, 0.50 + grain * 0.1, 0.36, 1.0];
+                mat.metallic.data[i] = [0.92; 4];
+                mat.roughness.data[i] = [0.28 + grain * 0.3; 4];
+                mat.height.data[i] = [0.5 + (grain - 0.175) * 0.6; 4];
+            }
+        }
+        let stamp = Arc::new(BrushMaterialStamp::from_pbr(mat));
+        assert!(stamp.has_height_variation);
+
+        let mut stack = MaterialLayerStack::new(512, 512);
+        stack.seam_blend_px = 4;
+        stack.brush_alignment = BrushAlignment::ModelAligned;
+        stack.add_fill_layer("Base", [0.75, 0.75, 0.78, 1.0], 0.0, 0.5, 0.5);
+        let paint_id = stack.add_paint_layer("Copper");
+        stack.sync_uv_gutter(&mesh);
+        stack.evaluate_full();
+
+        let brush = MultiChannelBrush {
+            channels: PbrChannelMask(
+                PbrChannelMask::BASE_COLOR.0
+                    | PbrChannelMask::METALLIC.0
+                    | PbrChannelMask::ROUGHNESS.0
+                    | PbrChannelMask::HEIGHT.0,
+            ),
+            radius: 0.22,
+            strength: 0.85,
+            falloff: FalloffCurve::Smooth,
+            ..Default::default()
+        };
+
+        stack.begin_paint_stroke(paint_id);
+        for step in 0..5 {
+            let a0 = -0.4 + 0.16 * step as f32;
+            let pts: Vec<[f32; 3]> = (0..4)
+                .map(|k| {
+                    let ang = a0 + 0.04 * k as f32;
+                    let x = ang.sin() * 0.85;
+                    let y = 0.1 * (step as f32 - 2.0);
+                    let z = (1.0 - x * x - y * y).max(0.02).sqrt();
+                    [x, y, z]
+                })
+                .collect();
+            assert!(
+                stack.paint_3d_material_ribbon_stamped(&mesh, paint_id, &pts, brush, Some(&stamp), 1.0, [0.0; 3], 1, 1, false)
+                    > 0
+            );
+            stack.evaluate_dirty();
+        }
+        stack.end_paint_stroke();
+
+        let mut reference = stack.clone();
+        reference.evaluate_full();
+        let corner_uvs = mesh.attrs.get_vec2(AttrDomain::Corner, semantic::UV0).unwrap();
+        let mut max_bc = 0.0f32;
+        let mut max_ht = 0.0f32;
+        let mut max_nr = 0.0f32;
+        // Sample every triangle centroid and edge midpoint via bilinear wrap (exact GPU shader footprint!).
+        for t in 0..mesh.geom.tri_count() {
+            let tb = t * 3;
+            let u0 = corner_uvs[tb];
+            let u1 = corner_uvs[tb + 1];
+            let u2 = corner_uvs[tb + 2];
+            let samples = [
+                [(u0[0] + u1[0] + u2[0]) / 3.0, (u0[1] + u1[1] + u2[1]) / 3.0],
+                [0.5 * (u0[0] + u1[0]), 0.5 * (u0[1] + u1[1])],
+                [0.5 * (u1[0] + u2[0]), 0.5 * (u1[1] + u2[1])],
+                [0.5 * (u2[0] + u0[0]), 0.5 * (u2[1] + u0[1])],
+            ];
+            for [u, v] in samples {
+                let bca = stack.composite.base_color.sample_wrap(u, v);
+                let bcb = reference.composite.base_color.sample_wrap(u, v);
+                let nra = stack.composite.normal.sample_wrap(u, v);
+                let nrb = reference.composite.normal.sample_wrap(u, v);
+                let hta = stack.composite.height.sample_wrap(u, v)[0];
+                let htb = reference.composite.height.sample_wrap(u, v)[0];
+                for k in 0..3 {
+                    max_bc = max_bc.max((bca[k] - bcb[k]).abs());
+                    max_nr = max_nr.max((nra[k] - nrb[k]).abs());
+                }
+                max_ht = max_ht.max((hta - htb).abs());
+            }
+        }
+        assert!(max_bc < 2e-2, "Brushed Copper base_color drift vs evaluate_full: {max_bc}");
+        assert!(max_ht < 2e-2, "Brushed Copper height drift vs evaluate_full: {max_ht}");
+        assert!(max_nr < 5e-2, "Brushed Copper normal drift vs evaluate_full: {max_nr}");
+
+        // With seam_blend_px = 0, incremental eval must match evaluate_full() across all UV samples to < 1e-4!
+        let mut stack0 = MaterialLayerStack::new(512, 512);
+        stack0.seam_blend_px = 0;
+        stack0.brush_alignment = BrushAlignment::ModelAligned;
+        stack0.add_fill_layer("Base", [0.75, 0.75, 0.78, 1.0], 0.0, 0.5, 0.5);
+        let pid0 = stack0.add_paint_layer("Copper");
+        stack0.sync_uv_gutter(&mesh);
+        stack0.evaluate_full();
+        assert!(
+            stack0.paint_3d_material_ribbon_stamped(&mesh, pid0, &[[0.0, 0.0, 1.0], [0.1, 0.05, 0.99]], brush, Some(&stamp), 1.0, [0.0; 3], 1, 1, false)
+                > 0
+        );
+        stack0.evaluate_dirty();
+        let mut ref0 = stack0.clone();
+        ref0.evaluate_full();
+        let mut exact_bc = 0.0f32;
+        let mut exact_nr = 0.0f32;
+        for t in 0..mesh.geom.tri_count() {
+            let tb = t * 3;
+            let u0 = corner_uvs[tb];
+            let u1 = corner_uvs[tb + 1];
+            let u2 = corner_uvs[tb + 2];
+            let c = [(u0[0] + u1[0] + u2[0]) / 3.0, (u0[1] + u1[1] + u2[1]) / 3.0];
+            let bca = stack0.composite.base_color.sample_wrap(c[0], c[1]);
+            let bcb = ref0.composite.base_color.sample_wrap(c[0], c[1]);
+            let nra = stack0.composite.normal.sample_wrap(c[0], c[1]);
+            let nrb = ref0.composite.normal.sample_wrap(c[0], c[1]);
+            for k in 0..3 {
+                exact_bc = exact_bc.max((bca[k] - bcb[k]).abs());
+                exact_nr = exact_nr.max((nra[k] - nrb[k]).abs());
+            }
+        }
+        assert!(exact_bc < 1e-4, "Exact Brushed Copper base_color mismatch: {exact_bc}");
+        assert!(exact_nr < 1e-3, "Exact Brushed Copper normal mismatch: {exact_nr}");
     }
 }

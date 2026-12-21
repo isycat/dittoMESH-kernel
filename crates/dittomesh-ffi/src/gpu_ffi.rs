@@ -102,6 +102,48 @@ pub unsafe extern "C" fn dm_gpu_upload_texture_rect_bgra(
     }))
 }
 
+/// Batched sparse sub-rect upload: uploads `rect_count` `[x, y, rw, rh]` dirty rects in one FFI call,
+/// tightly packing mip-0 rows and coalescing CPU/GPU mip-chain updates once per mip level.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_gpu_upload_texture_rects_bgra(
+    gpu: *mut DmGpuContext,
+    tex_key: u64,
+    full_width: u32,
+    full_height: u32,
+    rects_xywh: *const u32,
+    rect_count: u32,
+    full_pixels_argb: *const u32,
+    revision: u64,
+) -> i32 {
+    if gpu.is_null() || full_pixels_argb.is_null() || full_width == 0 || full_height == 0 {
+        return 0;
+    }
+    if rect_count == 0 {
+        return 1;
+    }
+    if rects_xywh.is_null() {
+        return 0;
+    }
+    let count = (full_width as usize).saturating_mul(full_height as usize);
+    let pixels = unsafe { slice::from_raw_parts(full_pixels_argb, count) };
+    let rc = (rect_count as usize).min(256);
+    let raw_rects = unsafe { slice::from_raw_parts(rects_xywh, rc * 4) };
+    let mut rects = Vec::with_capacity(rc);
+    for i in 0..rc {
+        rects.push([
+            raw_rects[i * 4],
+            raw_rects[i * 4 + 1],
+            raw_rects[i * 4 + 2],
+            raw_rects[i * 4 + 3],
+        ]);
+    }
+    i32::from(catch_ffi_panic("dm_gpu_upload_texture_rects_bgra", false, || unsafe {
+        (*gpu)
+            .inner
+            .upload_texture_rects_bgra(tex_key, full_width, full_height, &rects, pixels, revision)
+    }))
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_gpu_remove_texture(gpu: *mut DmGpuContext, tex_key: u64) {
     if !gpu.is_null() {
