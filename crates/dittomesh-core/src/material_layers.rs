@@ -4291,7 +4291,7 @@ impl MaterialLayerStack {
                 let varied = match mat_input {
                     Some(RibbonMaterialInput::Stamp(s)) => s.has_height_variation,
                     Some(RibbonMaterialInput::Raw(_)) => true,
-                    None => false,
+                    None => (brush.height - 0.5).abs() > 1e-4,
                 };
                 if varied {
                     self.dirty_height_varied = true;
@@ -8103,6 +8103,38 @@ impl MaterialLayerStack {
             for [mx0, my0, mx1, my1] in partner_marks {
                 eval_tiles.mark_rect(mx0, my0, mx1, my1);
             }
+            // Close any unpaired seam endpoints touched by narrow-island partner halos so
+            // incremental seam/normal stitching never mixes a freshly recomputed side with a stale partner.
+            let mut closure_ids: Vec<u32> = Vec::new();
+            eval_tiles.collect_dirty_tile_indices(&mut closure_ids);
+            let mut closure_marks: Vec<[u32; 4]> = Vec::new();
+            for tid in closure_ids {
+                if let Some(bucket) = self.seam_pairs_by_tile.get(tid as usize) {
+                    for &pi in bucket {
+                        let pair = self.uv_seam_pairs[pi as usize];
+                        let ia = pair.idx_a as usize;
+                        let ib = pair.idx_b as usize;
+                        let ax = (ia % wu_t) as u32;
+                        let ay = (ia / wu_t) as u32;
+                        let bx = (ib % wu_t) as u32;
+                        let by = (ib / wu_t) as u32;
+                        let a_in = eval_tiles.contains_pixel(ax, ay);
+                        let b_in = eval_tiles.contains_pixel(bx, by);
+                        if a_in != b_in {
+                            let (mx, my) = if a_in { (bx, by) } else { (ax, ay) };
+                            closure_marks.push([
+                                mx.saturating_sub(halo),
+                                my.saturating_sub(halo),
+                                (mx + halo + 1).min(w),
+                                (my + halo + 1).min(h),
+                            ]);
+                        }
+                    }
+                }
+            }
+            for [mx0, my0, mx1, my1] in closure_marks {
+                eval_tiles.mark_rect(mx0, my0, mx1, my1);
+            }
         }
 
         let mut comp_rects: Vec<[u32; 4]> = Vec::new();
@@ -8340,6 +8372,7 @@ impl MaterialLayerStack {
 
         // If deferred height check detected actual height changes (non-textured bumpy brush),
         // expand ONLY exact per-tile dirty pixel bounds by ±1px and 1-hop touched seam partners.
+        let pre_defer_tiles = if defer_normal && actual_need_normal { Some(eval_tiles.clone()) } else { None };
         if defer_normal && actual_need_normal {
             eval_tiles.expand_pixels_by(1);
             if !self.seam_pairs_by_tile.is_empty() {
@@ -8476,10 +8509,12 @@ impl MaterialLayerStack {
         };
 
         // O(dirty_seams) 3D Cross-Seam Edge Blending across paired UV seam texels (strictly on dirty channels)!
+        // Use pre-defer tiles when Pass 2 expanded normal-only pixels so non-recomposited height/color never double-blends.
         let seam_margin = self.seam_blend_px.min(8);
         let seam_ch_gate = if is_full { PACK_CH_ALL } else { eval_channels };
         if seam_margin > 0 && !self.uv_seam_pairs.is_empty() && self.uv_inside_mask.len() == (w as usize) * (h as usize) {
-            self.apply_3d_seam_blend_tiles(&eval_tiles, is_full, seam_margin, seam_ch_gate);
+            let seam_tiles = pre_defer_tiles.as_ref().unwrap_or(&eval_tiles);
+            self.apply_3d_seam_blend_tiles(seam_tiles, is_full, seam_margin, seam_ch_gate);
         }
 
         let has_gutter = self.uv_gutter_source.len() == (w as usize) * (h as usize);

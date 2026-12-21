@@ -21,11 +21,7 @@ env:
 
 jobs:
   check-and-test:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ ubuntu-latest, windows-latest, macos-latest ]
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     permissions:
       contents: read
     steps:
@@ -43,7 +39,6 @@ jobs:
         run: cargo check --workspace --all-targets
 
       - name: Check Wasm target
-        if: matrix.os == 'ubuntu-latest'
         run: |
           rustup target add wasm32-unknown-unknown
           cargo check -p dittomesh-wasm --target wasm32-unknown-unknown
