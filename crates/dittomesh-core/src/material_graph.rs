@@ -2446,11 +2446,25 @@ pub fn eval_height_to_normal_rect(src: &Tex2D, dst: &mut Tex2D, rect: [u32; 4], 
 /// Fused zero-division Scharr 3x3 Height-to-Normal + RNM blend directly into `dst_normal` over `rects`
 /// in ONE pass (skips flat-height texels with zero `sqrt`/write and avoids `scratch_height_nrm` DRAM traffic!).
 pub fn eval_height_to_normal_and_blend_rnm_rects(src: &Tex2D, dst_normal: &mut Tex2D, rects: &[[u32; 4]], strength: f32) {
+    eval_height_to_normal_and_blend_rnm_rects_masked(src, dst_normal, rects, strength, None);
+}
+
+/// Masked variant of `eval_height_to_normal_and_blend_rnm_rects`: when `inside_mask` (`len == w * h`) is
+/// provided, skips non-island pixels (`inside_mask[i] == 0`, i.e. UV gutters overwritten by post-pad and empty
+/// background beyond gutters that would otherwise synthesize spurious normal cliffs from pre-padded gutter height).
+pub fn eval_height_to_normal_and_blend_rnm_rects_masked(
+    src: &Tex2D,
+    dst_normal: &mut Tex2D,
+    rects: &[[u32; 4]],
+    strength: f32,
+    inside_mask: Option<&[u8]>,
+) {
     let w = src.width as usize;
     let h = src.height as usize;
     if w == 0 || h == 0 || rects.is_empty() {
         return;
     }
+    let mask_p = inside_mask.filter(|m| m.len() == w * h).map_or(0usize, |m| m.as_ptr() as usize);
     let src_data = &src.data;
     let dst_p = dst_normal.data.as_mut_ptr() as usize;
     let st = strength * 0.25;
@@ -2466,6 +2480,7 @@ pub fn eval_height_to_normal_and_blend_rnm_rects(src: &Tex2D, dst_normal: &mut T
             return;
         }
         let sptr = src_p as *const [f32; 4];
+        let mptr = mask_p as *const u8;
         let ym1 = if y == 0 { h - 1 } else { y - 1 };
         let yp1 = if y + 1 >= h { 0 } else { y + 1 };
         let row_m = ym1 * w;
@@ -2520,19 +2535,21 @@ pub fn eval_height_to_normal_and_blend_rnm_rects(src: &Tex2D, dst_normal: &mut T
         // Handle x == 0 wrap border pixel if included.
         let mut x_cur = x0;
         if x_cur == 0 {
-            let xm1 = w - 1;
-            let xp1 = if w > 1 { 1 } else { 0 };
-            let tl = (*sptr.add(row_m + xm1))[0];
-            let t = (*sptr.add(row_m))[0];
-            let tr = (*sptr.add(row_m + xp1))[0];
-            let l = (*sptr.add(row + xm1))[0];
-            let r = (*sptr.add(row + xp1))[0];
-            let bl = (*sptr.add(row_p + xm1))[0];
-            let b = (*sptr.add(row_p))[0];
-            let br = (*sptr.add(row_p + xp1))[0];
-            let dx = (3.0 * tr + 10.0 * r + 3.0 * br) - (3.0 * tl + 10.0 * l + 3.0 * bl);
-            let dy = (3.0 * bl + 10.0 * b + 3.0 * br) - (3.0 * tl + 10.0 * t + 3.0 * tr);
-            shade_pixel(dx, dy, st, dptr.add(row));
+            if mptr.is_null() || *mptr.add(row) != 0 {
+                let xm1 = w - 1;
+                let xp1 = if w > 1 { 1 } else { 0 };
+                let tl = (*sptr.add(row_m + xm1))[0];
+                let t = (*sptr.add(row_m))[0];
+                let tr = (*sptr.add(row_m + xp1))[0];
+                let l = (*sptr.add(row + xm1))[0];
+                let r = (*sptr.add(row + xp1))[0];
+                let bl = (*sptr.add(row_p + xm1))[0];
+                let b = (*sptr.add(row_p))[0];
+                let br = (*sptr.add(row_p + xp1))[0];
+                let dx = (3.0 * tr + 10.0 * r + 3.0 * br) - (3.0 * tl + 10.0 * l + 3.0 * bl);
+                let dy = (3.0 * bl + 10.0 * b + 3.0 * br) - (3.0 * tl + 10.0 * t + 3.0 * tr);
+                shade_pixel(dx, dy, st, dptr.add(row));
+            }
             x_cur = 1;
         }
         // Sliding 3-column window across interior x in [x_cur .. x_end_int]:
@@ -2550,10 +2567,12 @@ pub fn eval_height_to_normal_and_blend_rnm_rects(src: &Tex2D, dst_normal: &mut T
                 let tr = (*sptr.add(row_m + xp1))[0];
                 let r = (*sptr.add(row + xp1))[0];
                 let br = (*sptr.add(row_p + xp1))[0];
-                let dx = (3.0 * tr + 10.0 * r + 3.0 * br) - (3.0 * tl + 10.0 * l + 3.0 * bl);
-                let dy = (3.0 * bl + 10.0 * b + 3.0 * br) - (3.0 * tl + 10.0 * t + 3.0 * tr);
-                if dx.abs() > 1e-7 || dy.abs() > 1e-7 {
-                    shade_pixel(dx, dy, st, dptr.add(row + x));
+                if mptr.is_null() || *mptr.add(row + x) != 0 {
+                    let dx = (3.0 * tr + 10.0 * r + 3.0 * br) - (3.0 * tl + 10.0 * l + 3.0 * bl);
+                    let dy = (3.0 * bl + 10.0 * b + 3.0 * br) - (3.0 * tl + 10.0 * t + 3.0 * tr);
+                    if dx.abs() > 1e-7 || dy.abs() > 1e-7 {
+                        shade_pixel(dx, dy, st, dptr.add(row + x));
+                    }
                 }
                 tl = t;
                 l = c;
@@ -2567,19 +2586,21 @@ pub fn eval_height_to_normal_and_blend_rnm_rects(src: &Tex2D, dst_normal: &mut T
         // Handle x == w - 1 wrap border pixel if included.
         if x_cur < x1 {
             let x = x_cur;
-            let xm1 = if x == 0 { w - 1 } else { x - 1 };
-            let xp1 = if x + 1 >= w { 0 } else { x + 1 };
-            let tl = (*sptr.add(row_m + xm1))[0];
-            let t = (*sptr.add(row_m + x))[0];
-            let tr = (*sptr.add(row_m + xp1))[0];
-            let l = (*sptr.add(row + xm1))[0];
-            let r = (*sptr.add(row + xp1))[0];
-            let bl = (*sptr.add(row_p + xm1))[0];
-            let b = (*sptr.add(row_p + x))[0];
-            let br = (*sptr.add(row_p + xp1))[0];
-            let dx = (3.0 * tr + 10.0 * r + 3.0 * br) - (3.0 * tl + 10.0 * l + 3.0 * bl);
-            let dy = (3.0 * bl + 10.0 * b + 3.0 * br) - (3.0 * tl + 10.0 * t + 3.0 * tr);
-            shade_pixel(dx, dy, st, dptr.add(row + x));
+            if mptr.is_null() || *mptr.add(row + x) != 0 {
+                let xm1 = if x == 0 { w - 1 } else { x - 1 };
+                let xp1 = if x + 1 >= w { 0 } else { x + 1 };
+                let tl = (*sptr.add(row_m + xm1))[0];
+                let t = (*sptr.add(row_m + x))[0];
+                let tr = (*sptr.add(row_m + xp1))[0];
+                let l = (*sptr.add(row + xm1))[0];
+                let r = (*sptr.add(row + xp1))[0];
+                let bl = (*sptr.add(row_p + xm1))[0];
+                let b = (*sptr.add(row_p + x))[0];
+                let br = (*sptr.add(row_p + xp1))[0];
+                let dx = (3.0 * tr + 10.0 * r + 3.0 * br) - (3.0 * tl + 10.0 * l + 3.0 * bl);
+                let dy = (3.0 * bl + 10.0 * b + 3.0 * br) - (3.0 * tl + 10.0 * t + 3.0 * tr);
+                shade_pixel(dx, dy, st, dptr.add(row + x));
+            }
         }
     };
 

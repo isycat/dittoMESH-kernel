@@ -25,7 +25,7 @@ use crate::geometry::GeometryStore;
 use crate::material_graph::{
     ColorDepth, ColorSpace, LayerBlendMode, MaterialGraph, MeshMapKind, PbrTextureSet,
     SlopeBlurMode, Tex2D, blend_layer_rgba_ex, blend_normal_rnm, eval_gaussian_blur,
-    eval_gradient_map, eval_height_to_normal_and_blend_rnm_rects, eval_histogram_scan, eval_hsl,
+    eval_gradient_map, eval_height_to_normal_and_blend_rnm_rects_masked, eval_histogram_scan, eval_hsl,
     eval_invert, eval_levels, eval_perlin, eval_sharpen, eval_slope_blur, fbm_3d,
 };
 use crate::paint_tile_engine::{
@@ -8612,11 +8612,14 @@ impl MaterialLayerStack {
             // Scale Scharr gradient strength linearly with tile resolution so physical UV height slopes
             // render with identical bump depth at 256, 512, 1K, 2K, and 4K resolutions.
             let res_scale = (self.tile_width() as f32 / 256.0).max(1.0);
-            eval_height_to_normal_and_blend_rnm_rects(
+            let inside_opt = (has_gutter && self.uv_inside_mask.len() == (w as usize) * (h as usize))
+                .then_some(self.uv_inside_mask.as_slice());
+            eval_height_to_normal_and_blend_rnm_rects_masked(
                 &self.composite.height,
                 &mut self.composite.normal,
                 active_normal_rects,
                 self.height_normal_strength * res_scale,
+                inside_opt,
             );
             if !self.uv_seam_pairs.is_empty() && self.uv_inside_mask.len() == (w as usize) * (h as usize) {
                 self.apply_3d_normal_seam_blend_tiles(&eval_tiles, is_full);
