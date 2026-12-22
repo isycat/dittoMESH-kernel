@@ -489,11 +489,11 @@ impl DirtyTileGrid {
 
 pub type UndoPixelEntry = (usize, ([f32; 4], [f32; 4], [f32; 4], [f32; 4], [f32; 4], [f32; 4]));
 
-/// Cache-line-friendly packed pixel for a sparse 64×64 below-stack tile (52 bytes/px, 1 L1 line!).
+/// Cache-line-friendly packed pixel for a sparse 64×64 below-stack tile (56 bytes per pixel).
 #[derive(Debug, Clone, Copy)]
 #[repr(C)]
 pub struct BelowTilePx {
-    pub bc: [f32; 3],
+    pub bc: [f32; 4],
     pub mt: f32,
     pub rg: f32,
     pub ht: f32,
@@ -505,7 +505,7 @@ pub struct BelowTilePx {
 impl Default for BelowTilePx {
     fn default() -> Self {
         Self {
-            bc: [0.5, 0.5, 0.5],
+            bc: [0.5, 0.5, 0.5, 1.0],
             mt: 0.0,
             rg: 0.5,
             ht: 0.5,
@@ -517,7 +517,7 @@ impl Default for BelowTilePx {
 }
 
 /// Sparse per-tile cache of the flattened layer stack strictly BELOW `active_layer_id`.
-/// Allocates ONLY touched 64×64 tiles (~212 KB/tile vs 448 MB full 2K PbrTextureSet!),
+/// Allocates ONLY touched 64×64 tiles (224 KiB/tile vs 448 MB full 2K PbrTextureSet!),
 /// reducing multi-layer compositing from `O(L × touched_px)` to `O(1 × touched_px)`!
 #[derive(Debug, Clone)]
 pub struct BelowLayerCache {
@@ -567,6 +567,55 @@ pub struct RibbonScratch {
     pub tile_px_bounds: Vec<[u8; 4]>,
     pub tile_undos: Vec<Vec<UndoPixelEntry>>,
 }
+
+/// Bound the brush box in atlas pixels using the triangle's affine world-to-UV map.
+/// Drop the dominant normal axis for a stable 2D inverse. An ill-conditioned
+/// triangle keeps the original bounds, as do the small faces on dense meshes.
+fn brush_pixel_bounds(
+    v: [[f32; 3]; 3],
+    p: [[f32; 2]; 3],
+    lo: [f32; 3],
+    hi: [f32; 3],
+) -> Option<[[f64; 2]; 2]> {
+    let edge = |i: usize| -> [f64; 3] {
+        std::array::from_fn(|k| v[i][k] as f64 - v[0][k] as f64)
+    };
+    let a = edge(1);
+    let b = edge(2);
+    let mut best = (0, 1, 0.0_f64);
+    for (i, j) in [(0, 1), (1, 2), (2, 0)] {
+        let d = a[i] * b[j] - a[j] * b[i];
+        if d.abs() > best.2.abs() {
+            best = (i, j, d);
+        }
+    }
+    let (i, j, det) = best;
+    let scale = a.iter().chain(&b).fold(0.0_f64, |s, x| s.max(x.abs()));
+    let uv_edge = |n: usize, k: usize| p[n][k] as f64 - p[0][k] as f64;
+    let (u, w) = (uv_edge(1, 0), uv_edge(1, 1));
+    let (x, y) = (uv_edge(2, 0), uv_edge(2, 1));
+    let span = u.abs().max(w.abs()).max(x.abs()).max(y.abs());
+    if det.abs() <= scale * scale * 1e-4 || (u * y - w * x).abs() <= span * span * 0.01 {
+        return None;
+    }
+    // Include f32 barycentric rounding and incremental stepping across a 64px row.
+    let axis = |k: usize| {
+        let mid = (hi[k] as f64 + lo[k] as f64) * 0.5;
+        let pad = scale * 0.001 + (v[0][k] as f64).abs() * 0.00002;
+        (mid - v[0][k] as f64, (hi[k] as f64 - lo[k] as f64) * 0.5 + pad)
+    };
+    let (mx, rx) = axis(i);
+    let (my, ry) = axis(j);
+    let bounds = std::array::from_fn(|k| {
+        let dx = (uv_edge(1, k) * b[j] - uv_edge(2, k) * a[j]) / det;
+        let dy = (uv_edge(2, k) * a[i] - uv_edge(1, k) * b[i]) / det;
+        let center = p[0][k] as f64 + dx * mx + dy * my;
+        let radius = dx.abs() * rx + dy.abs() * ry + 2.0;
+        [center - radius, center + radius]
+    });
+    bounds.iter().flatten().all(|n| n.is_finite()).then_some(bounds)
+}
+
 
 /// Bins all mesh triangles overlapping a ribbon of 3D brush spheres (`centers`, `radius`)
 /// into 64×64 UV tiles so worker threads can rasterize each tile in parallel with zero locks!
@@ -620,6 +669,8 @@ pub fn bin_ribbon_triangles_by_uv_tile(
     let mut pbvh_leaves: Vec<u32> = Vec::new();
 
     // 1. Gather unique candidate triangles across all symmetry ribbon groups using ONE BVH/PBVH sphere query per group!
+    let mut lo = [f32::INFINITY; 3];
+    let mut hi = [f32::NEG_INFINITY; 3];
     for group in sym_groups {
         if group.is_empty() {
             continue;
@@ -631,6 +682,10 @@ pub fn bin_ribbon_triangles_by_uv_tile(
                 gmin[k] = gmin[k].min(c[k]);
                 gmax[k] = gmax[k].max(c[k]);
             }
+        }
+        for k in 0..3 {
+            lo[k] = lo[k].min(gmin[k] - r);
+            hi[k] = hi[k].max(gmax[k] + r);
         }
         let mid = [
             0.5 * (gmin[0] + gmax[0]),
@@ -715,7 +770,7 @@ pub fn bin_ribbon_triangles_by_uv_tile(
         return;
     }
 
-    // 2. Bin each surviving candidate triangle into every 64×64 UV tile its UV bbox touches.
+    // 2. Intersect large UV bounds with the footprint of all symmetry copies.
     for &t_u32 in &scratch.cand_tris {
         let t = t_u32 as usize;
         let tb = t * 3;
@@ -743,10 +798,22 @@ pub fn bin_ribbon_triangles_by_uv_tile(
         let x1 = (p0[0].max(p1[0]).max(p2[0]).ceil() as i32 + 1).clamp(0, w as i32 - 1) as u32;
         let y0 = (p0[1].min(p1[1]).min(p2[1]).floor() as i32 - 1).clamp(0, h as i32 - 1) as u32;
         let y1 = (p0[1].max(p1[1]).max(p2[1]).ceil() as i32 + 1).clamp(0, h as i32 - 1) as u32;
-        let tx0 = (x0 >> DIRTY_TILE_SHIFT).min(tile_cols - 1);
-        let tx1 = (x1 >> DIRTY_TILE_SHIFT).min(tile_cols - 1);
-        let ty0 = (y0 >> DIRTY_TILE_SHIFT).min(tile_rows - 1);
-        let ty1 = (y1 >> DIRTY_TILE_SHIFT).min(tile_rows - 1);
+        let mut tx0 = (x0 >> DIRTY_TILE_SHIFT).min(tile_cols - 1);
+        let mut tx1 = (x1 >> DIRTY_TILE_SHIFT).min(tile_cols - 1);
+        let mut ty0 = (y0 >> DIRTY_TILE_SHIFT).min(tile_rows - 1);
+        let mut ty1 = (y1 >> DIRTY_TILE_SHIFT).min(tile_rows - 1);
+        if tx1 - tx0 > 1 || ty1 - ty0 > 1 {
+            let vertices = std::array::from_fn(|k| {
+                let i = geom.tri_indices[tb + k] as usize;
+                [geom.px[i], geom.py[i], geom.pz[i]]
+            });
+            if let Some([[xmin, xmax], [ymin, ymax]]) = brush_pixel_bounds(vertices, [p0, p1, p2], lo, hi) {
+                tx0 = tx0.max(xmin as u32 >> DIRTY_TILE_SHIFT);
+                tx1 = tx1.min(xmax as u32 >> DIRTY_TILE_SHIFT);
+                ty0 = ty0.max(ymin as u32 >> DIRTY_TILE_SHIFT);
+                ty1 = ty1.min(ymax as u32 >> DIRTY_TILE_SHIFT);
+            }
+        }
         for ty in ty0..=ty1 {
             let row_base = ty * tile_cols;
             for tx in tx0..=tx1 {
@@ -777,6 +844,27 @@ mod tests {
     use crate::material_layers::{MaterialLayerStack, MultiChannelBrush, PbrChannelMask};
     use crate::primitives::make_uv_sphere;
     use crate::sculpt::{FalloffCurve, SymmetryFlags};
+
+    #[test]
+    fn large_uv_faces_bin_only_the_brush_footprint() {
+        let mesh = crate::primitives::make_grid(2.0, 2.0, 1, 1);
+        let mut scratch = RibbonScratch::default();
+        for offset in [0.0, 0.25] {
+            let left = [[-offset, 0.0, 0.0]];
+            let right = [[offset, 0.0, 0.0]];
+            bin_ribbon_triangles_by_uv_tile(
+                &mesh.geom, &mesh.attrs, None, None, None, 4096, 4096, 1, 1,
+                None, &[&left, &right], 0.02, None, 0.0, &mut scratch,
+            );
+            let n = (offset * 32.0) as u32;
+            assert_eq!(scratch.active_tiles.len(), (2 * (2 + 2 * n)) as usize);
+            for y in [31, 32] {
+                for x in [31 - n, 32 - n, 31 + n, 32 + n] {
+                    assert!(scratch.active_tiles.iter().any(|t| t.0 == y * 64 + x));
+                }
+            }
+        }
+    }
 
     #[test]
     fn tiled_ribbon_stays_sparse_across_symmetry_and_matches_single_dabs() {
