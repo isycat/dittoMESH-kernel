@@ -80,6 +80,10 @@ fn main() {
         ("aarch64", "linux", "gnu") => "aarch64-linux-gnu.2.28",
         ("aarch64", "macos", _) => "aarch64-macos-none",
         ("x86_64", "macos", _) => "x86_64-macos-none",
+        ("aarch64", "ios", "sim") => "aarch64-ios-simulator",
+        ("aarch64", "ios", _) => "aarch64-ios",
+        ("aarch64", "android", _) => "aarch64-linux-android",
+        ("x86_64", "android", _) => "x86_64-linux-android",
         ("wasm32", _, _) => "wasm32-freestanding",
         other => panic!("Unsupported Rust->Zig target triple: {:?}", other),
     };
