@@ -4042,6 +4042,51 @@ pub unsafe extern "C" fn dm_mat_stack_destroy(stack: *mut DmMaterialStack) {
 })
 }
 
+/// A stack for reading its blended texture, which is made again first if `dm_mat_stack_rest` freed it.
+fn blended<'a>(stack: *const DmMaterialStack) -> &'a dittomesh_core::MaterialLayerStack {
+    // SAFETY: callers check for null, and only one thread uses a stack at a time.
+    let inner = unsafe { &mut (*stack.cast_mut()).inner };
+    if inner.is_resting() {
+        inner.evaluate_dirty();
+    }
+    inner
+}
+
+/// Bytes of texels that `stack` holds, with its caches and undo history.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mat_stack_memory(stack: *const DmMaterialStack) -> u64 {
+    catch_ffi_panic("dm_mat_stack_memory", FfiFallback::ffi_fallback(), || {
+    if stack.is_null() { return 0; }
+    let stack = unsafe { &*stack };
+    let preview = stack.preview.as_ref().map_or(0, |(_, small)| small.inner.memory().total());
+    let views = stack.channel_views.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let views: usize = views.values().map(|view| std::mem::size_of_val(view.data.as_slice())).sum();
+    (stack.inner.memory().total() + preview + views) as u64
+})
+}
+
+/// Frees all that can be computed again, for an object that nobody is painting. The next use blends its texture anew.
+/// The brush keeps its material. Does nothing to the texture during a stroke.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mat_stack_rest(stack: *mut DmMaterialStack) {
+    catch_ffi_panic("dm_mat_stack_rest", FfiFallback::ffi_fallback(), || {
+    if stack.is_null() { return; }
+    let stack = unsafe { &mut *stack };
+    stack.preview = None;
+    stack.channel_views.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+    stack.inner.rest();
+})
+}
+
+/// Sets how many bytes the undo history of `stack` may hold on its own. The oldest edits beyond that are forgotten.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mat_stack_set_history_budget(stack: *mut DmMaterialStack, bytes: u64) {
+    catch_ffi_panic("dm_mat_stack_set_history_budget", FfiFallback::ffi_fallback(), || {
+    if stack.is_null() { return; }
+    unsafe { (*stack).inner.set_history_budget(usize::try_from(bytes).unwrap_or(usize::MAX)) };
+})
+}
+
 /// A small copy of `stack` for showing edits while they are being made, with no edge longer than `max_edge`. It has what
 /// changed since the last call pending, so blend and pack it like any other stack. Leave `stack` itself unblended until
 /// the edits pause: what they change stays pending there.
@@ -5004,7 +5049,7 @@ pub unsafe extern "C" fn dm_mat_stack_custom_channel_ptr(
     catch_ffi_panic("dm_mat_stack_custom_channel_ptr", FfiFallback::ffi_fallback(), || {
     if stack.is_null() || name.is_null() { return std::ptr::null(); }
     let Ok(cname) = (unsafe { std::ffi::CStr::from_ptr(name) }).to_str() else { return std::ptr::null(); };
-    let st = unsafe { &(*stack).inner };
+    let st = blended(stack);
     let Some(tex) = st.composite.custom.get(cname) else { return std::ptr::null(); };
     if !out_width.is_null() { unsafe { *out_width = tex.width; } }
     if !out_height.is_null() { unsafe { *out_height = tex.height; } }
@@ -5031,7 +5076,7 @@ pub unsafe extern "C" fn dm_mat_stack_pack_channel_u16(
 ) -> u32 {
     catch_ffi_panic("dm_mat_stack_pack_channel_u16", FfiFallback::ffi_fallback(), || {
     if stack.is_null() || out_u16.is_null() { return 0; }
-    let st = unsafe { &(*stack).inner };
+    let st = blended(stack);
     let Some(tex) = resolve_stack_tex(st, channel_id, custom_name_or_null) else { return 0; };
     let packed = tex.pack_rgba16_unorm(srgb != 0);
     let n = packed.len().min(out_cap as usize);
@@ -5047,7 +5092,7 @@ pub unsafe extern "C" fn dm_mat_stack_pack_channel_f16(
 ) -> u32 {
     catch_ffi_panic("dm_mat_stack_pack_channel_f16", FfiFallback::ffi_fallback(), || {
     if stack.is_null() || out_u16.is_null() { return 0; }
-    let st = unsafe { &(*stack).inner };
+    let st = blended(stack);
     let Some(tex) = resolve_stack_tex(st, channel_id, custom_name_or_null) else { return 0; };
     let packed = tex.pack_rgba16f();
     let n = packed.len().min(out_cap as usize);
@@ -5279,7 +5324,7 @@ pub unsafe extern "C" fn dm_mat_stack_channel_ptr(
 ) -> *const f32 {
     catch_ffi_panic("dm_mat_stack_channel_ptr", FfiFallback::ffi_fallback(), || {
     if stack.is_null() { return std::ptr::null(); }
-    let st = unsafe { &(*stack).inner };
+    let st = blended(stack);
     if !out_width.is_null() { unsafe { *out_width = st.composite.base_color.width; } }
     if !out_height.is_null() { unsafe { *out_height = st.composite.base_color.height; } }
     if channel_id == 0 {
@@ -5862,7 +5907,7 @@ pub unsafe extern "C" fn dm_io_export_glb_scene_pbr(
     if scene.is_null() { return std::ptr::null_mut(); }
     let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return std::ptr::null_mut(); };
     let skel_ref = if skel.is_null() { None } else { Some(unsafe { &(*skel).inner }) };
-    let pbr_ref = if stack.is_null() { None } else { Some(unsafe { (*stack).inner.composite.to_pbr() }) };
+    let pbr_ref = if stack.is_null() { None } else { Some(blended(stack).composite.to_pbr()) };
     let bytes = dittomesh_core::io_scene::export_glb_scene_with_pbr(mesh, skel_ref, &[], pbr_ref.as_ref(), use_webp != 0);
     into_boxed_c_bytes(bytes, out_len)
 })
@@ -5976,7 +6021,7 @@ pub unsafe extern "C" fn dm_mat_stack_export_exr(
     } else {
         dittomesh_core::ColorDepth::F32Float
     };
-    let st = unsafe { &(*stack).inner };
+    let st = blended(stack);
     let mut set = st.composite.to_pbr();
     set.normal = st.export_normal();
     let bytes = dittomesh_core::image_io::encode_exr_pbr_set(&set, depth);
@@ -5994,7 +6039,7 @@ pub unsafe extern "C" fn dm_mat_stack_export_png(
 ) -> *mut u8 {
     catch_ffi_panic("dm_mat_stack_export_png", FfiFallback::ffi_fallback(), || {
     if stack.is_null() { return std::ptr::null_mut(); }
-    let st = unsafe { &(*stack).inner };
+    let st = blended(stack);
     let tex = match channel_idx {
         4 => std::borrow::Cow::Owned(st.export_normal()),
         5 => std::borrow::Cow::Owned(st.composite.emissive.to_tex2d()),
@@ -6019,7 +6064,7 @@ pub unsafe extern "C" fn dm_mat_stack_export_webp(
 ) -> *mut u8 {
     catch_ffi_panic("dm_mat_stack_export_webp", FfiFallback::ffi_fallback(), || {
     if stack.is_null() { return std::ptr::null_mut(); }
-    let st = unsafe { &(*stack).inner };
+    let st = blended(stack);
     let tex = match channel_idx {
         4 => std::borrow::Cow::Owned(st.export_normal()),
         5 => std::borrow::Cow::Owned(st.composite.emissive.to_tex2d()),
@@ -9525,7 +9570,7 @@ pub unsafe extern "C" fn dm_mat_stack_export_packed_png(
 ) -> *mut u8 {
     catch_ffi_panic("dm_mat_stack_export_packed_png", FfiFallback::ffi_fallback(), || {
     if stack.is_null() { return std::ptr::null_mut(); }
-    let tex = unsafe { (*stack).inner.build_packed_export_tex(preset_code) };
+    let tex = blended(stack).build_packed_export_tex(preset_code);
     let bytes = dittomesh_core::image_io::encode_png(&tex.flipped_v(), false, false);
     into_boxed_c_bytes(bytes, out_len)
 })
@@ -9614,7 +9659,7 @@ pub unsafe extern "C" fn dm_mat_stack_sample_pbr_at_world(
     catch_ffi_panic("dm_mat_stack_sample_pbr_at_world", FfiFallback::ffi_fallback(), || {
     if stack.is_null() || scene.is_null() || out_pbr6.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return 0; };
-    let Some(vals) = (unsafe { (*stack).inner.sample_pbr_at_world(mesh, [px, py, pz]) }) else { return 0; };
+    let Some(vals) = blended(stack).sample_pbr_at_world(mesh, [px, py, pz]) else { return 0; };
     unsafe { std::ptr::copy_nonoverlapping(vals.as_ptr(), out_pbr6, 6); }
     1
 })
@@ -9694,7 +9739,7 @@ pub unsafe extern "C" fn dm_mat_stack_pack_channel_rgba8(
 ) -> u32 {
     catch_ffi_panic("dm_mat_stack_pack_channel_rgba8", FfiFallback::ffi_fallback(), || {
     if stack.is_null() || out_rgba8.is_null() { return 0; }
-    let st = unsafe { &(*stack).inner };
+    let st = blended(stack);
     let Some(tex) = st.composite.channel(channel_id) else { return 0; };
     let packed = tex.pack_rgba8_dithered(srgb != 0, false);
     let n = packed.len().min(out_cap as usize);
@@ -9900,7 +9945,7 @@ pub unsafe extern "C" fn dm_mat_stack_export_udim_tile_png(
 ) -> usize {
     catch_ffi_panic("dm_mat_stack_export_udim_tile_png", FfiFallback::ffi_fallback(), || {
     if stack.is_null() { return 0; }
-    let st = unsafe { &(*stack).inner };
+    let st = blended(stack);
     let Some(mut tex) = st.extract_udim_tile_tex(channel_code, tile_u, tile_v) else { return 0; };
     if channel_code == 4 && st.normal_flip_green {
         for px in &mut tex.data { px[1] = 1.0 - px[1]; }
@@ -10324,7 +10369,7 @@ pub unsafe extern "C" fn dm_mat_stack_pack_custom_channel_argb_flipped(
     let Ok(cname) = (unsafe { std::ffi::CStr::from_ptr(name) }).to_str() else {
         return 0;
     };
-    let st = unsafe { &(*stack).inner };
+    let st = blended(stack);
     let out_s = unsafe { std::slice::from_raw_parts_mut(out_argb as *mut u32, pixel_cap as usize) };
     if st.pack_custom_channel_argb_flipped(cname, out_s) { 1 } else { 0 }
 })
@@ -10343,7 +10388,7 @@ pub unsafe extern "C" fn dm_mat_stack_pack_openpbr_lobes_argb_flipped(
     if stack.is_null() || out_openpbr_argb.is_null() || rects_xywh.is_null() || rect_count == 0 {
         return 0;
     }
-    let st = unsafe { &(*stack).inner };
+    let st = blended(stack);
     let cap = pixel_cap as usize;
     let lobe_s = unsafe { std::slice::from_raw_parts_mut(out_openpbr_argb as *mut u32, cap) };
     let base_s = if out_base_argb.is_null() {
@@ -10382,7 +10427,7 @@ pub unsafe extern "C" fn dm_mat_stack_export_mtlx(
     if stack.is_null() || out_len.is_null() {
         return std::ptr::null_mut();
     }
-    let st = unsafe { &(*stack).inner };
+    let st = blended(stack);
     let name = if material_name.is_null() {
         "OpenPBR_Material"
     } else {
@@ -10443,7 +10488,7 @@ pub unsafe extern "C" fn dm_mesh_export_3mf_with_mode(
     let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else {
         return std::ptr::null_mut();
     };
-    let stack_ref = if stack.is_null() { None } else { Some(unsafe { &(*stack).inner }) };
+    let stack_ref = if stack.is_null() { None } else { Some(blended(stack)) };
     let name = if model_name.is_null() {
         mesh.name.clone()
     } else {
@@ -12390,6 +12435,12 @@ mod paint_archive_tests {
             let (count, hidden) = show(0);
             assert!(count == 1 && hidden != 0x00FF_0000);
             assert_eq!(show(0).0, 0, "Nothing changed since");
+            let awake = dm_mat_stack_memory(stack);
+            dm_mat_stack_rest(stack);
+            assert!(dm_mat_stack_memory(stack) < awake / 4);
+            let (mut w, mut h) = (0, 0);
+            assert!(!dm_mat_stack_channel_ptr(stack, 0, &mut w, &mut h).is_null());
+            assert_eq!((w, h), (256, 256), "Reading a resting stack blends it first");
             assert!(dm_mat_stack_live_preview(stack, 0, std::ptr::null_mut()).is_null());
             assert!((*stack).preview.is_none());
             dm_mat_stack_destroy(stack);

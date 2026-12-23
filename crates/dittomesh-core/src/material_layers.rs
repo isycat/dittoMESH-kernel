@@ -6046,6 +6046,7 @@ impl MaterialLayerStack {
     /// - Visits ONLY seam pairs indexed in dirty tiles (O(dirty_seams), never O(total_seams)!)
     /// - Skips Height-to-Normal Scharr + RNM + normal seam stitching completely when Height/Normal didn't change!
     pub fn evaluate_dirty(&mut self) -> [u32; 4] {
+        self.regain_composite();
         let spreads = self.layers.iter().any(MaterialLayer::spreads_changes);
         if spreads && (self.dirty_rect.is_some() || !self.dirty_tiles.is_empty()) {
             self.mark_full_dirty();

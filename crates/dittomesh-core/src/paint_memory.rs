@@ -132,7 +132,50 @@ fn cache_bytes(layers: &[MaterialLayer]) -> usize {
     masks.bytes + maps(layers)
 }
 
+impl PaintMemory {
+    pub fn total(&self) -> usize {
+        self.layers + self.composite + self.caches + self.history
+    }
+}
+
 impl MaterialLayerStack {
+    /// Frees all that can be computed again, for an object that nobody is painting. The next blend makes it anew.
+    pub fn rest(&mut self) {
+        if self.stroke_undo.is_some() {
+            return;
+        }
+        self.invalidate_layer_caches();
+        strip_layers_derived_caches(&mut self.layers);
+        self.below_cache = None;
+        self.surface = SurfaceMap::default();
+        self.eval_gutter_scratch = Vec::new();
+        self.seam_accum_scratch = Vec::new();
+        self.composite = Composite::new(1, 1);
+    }
+
+    /// Whether the blended texture is missing since [`Self::rest`].
+    pub fn is_resting(&self) -> bool {
+        (self.composite.base_color.width, self.composite.base_color.height) != (self.width, self.height)
+    }
+
+    /// Makes room for the blended texture again. Every tile is still marked for blending then.
+    pub(super) fn regain_composite(&mut self) {
+        if !self.is_resting() {
+            return;
+        }
+        self.composite = Composite::new(self.width, self.height);
+        for (name, spec) in &self.custom_channels {
+            self.composite.custom.insert(name.clone(), Tex2D::new(self.width, self.height, spec.default_value));
+        }
+        self.mark_full_dirty();
+    }
+
+    /// Sets how many bytes the undo history may hold on its own, and forgets the oldest edits beyond that.
+    pub fn set_history_budget(&mut self, bytes: usize) {
+        self.history_budget = bytes;
+        self.trim_history();
+    }
+
     pub fn memory(&self) -> PaintMemory {
         let mut tally = Tally::default();
         tally.layers(&self.layers);
@@ -168,6 +211,32 @@ impl MaterialLayerStack {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_resting_stack_gives_its_memory_back_and_blends_the_same_again() {
+        let mut stack = MaterialLayerStack::new(256, 256);
+        let id = stack.add_paint_layer("Paint");
+        let noise = MaskEffectOp::TriplanarNoise { scale: 4.0, octaves: 2, balance: 0.5, contrast: 0.4, seed: 9 };
+        stack.edit_layer_mask(id, |mask| mask.push_effect(noise, LayerBlendMode::Normal, 0.5));
+        stack.begin_paint_stroke(id);
+        stack.paint_2d_dab(id, 0.5, 0.5, MultiChannelBrush { base_color: [1.0, 0.0, 0.0, 1.0], ..Default::default() }, 0.3, false);
+        stack.rest();
+        assert!(!stack.is_resting(), "Not in the middle of a stroke");
+        stack.end_paint_stroke();
+        stack.evaluate_dirty();
+        let (before, shown) = (stack.memory(), stack.composite.to_pbr());
+
+        stack.rest();
+        assert!(stack.is_resting());
+        let resting = stack.memory();
+        assert_eq!((resting.layers, resting.caches), (before.layers, 0));
+        assert!(resting.composite < 100);
+        let (mut base, mut aorm) = (vec![0; 256 * 256], vec![0; 256 * 256]);
+        let (rects, _) = stack.pack_dirty_pbr_tiles_argb_flipped(&mut base, &mut aorm, None, None, &mut [[0; 4]; 8], false);
+        assert!(rects > 0 && !stack.is_resting());
+        assert_eq!(stack.composite.base_color.data, shown.base_color.data);
+        assert!(stack.undo());
+    }
 
     #[test]
     fn a_full_history_forgets_its_oldest_strokes() {
