@@ -306,7 +306,7 @@ mod tests {
         mesh.ensure_topology();
         let mut bad = Vec::new();
         for seed in 1..=150 {
-            let mut dice = Dice(seed * 0x9E37_79B9_7F4A_7C15);
+            let mut dice = Dice(0x9E37_79B9_7F4A_7C15_u64.wrapping_mul(seed));
             let (mut stack, paints) = random_stack(&mut dice);
             stack.sync_uv_gutter(&mesh);
             stack.evaluate_full();
