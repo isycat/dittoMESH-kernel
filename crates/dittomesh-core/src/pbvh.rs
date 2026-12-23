@@ -1073,7 +1073,21 @@ impl Pbvh {
             if tris.is_empty() {
                 continue;
             }
-            let r = unsafe {
+            // The triangles are tested from a point of the ray just before the leaf. From a far origin
+            // the offsets to a small triangle lose their low bits, each triangle rounds its own way,
+            // and a ray near a shared edge can miss both triangles and go on to the back of the model.
+            let li = leaf_idx as usize;
+            let size = [
+                self.leaf_max_x[li] - self.leaf_min_x[li],
+                self.leaf_max_y[li] - self.leaf_min_y[li],
+                self.leaf_max_z[li] - self.leaf_min_z[li],
+            ];
+            let diagonal = (size[0] * size[0] + size[1] * size[1] + size[2] * size[2]).sqrt();
+            let dir_len = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
+            // A triangle may reach out of its leaf's box, so the start stays a box away from it.
+            let lead = t_near - diagonal / dir_len;
+            let t0 = if lead.is_finite() && lead > 0.0 { lead } else { 0.0 };
+            let mut r = unsafe {
                 dm_zig_ray_tris_subset(
                     geom.px.as_ptr(),
                     geom.py.as_ptr(),
@@ -1081,15 +1095,16 @@ impl Pbvh {
                     geom.tri_indices.as_ptr(),
                     tris.as_ptr(),
                     tris.len(),
-                    origin[0],
-                    origin[1],
-                    origin[2],
+                    origin[0] + dir[0] * t0,
+                    origin[1] + dir[1] * t0,
+                    origin[2] + dir[2] * t0,
                     dir[0],
                     dir[1],
                     dir[2],
-                    best_t,
+                    best_t - t0,
                 )
             };
+            r.t += t0;
             if r.tri_index != ZIG_NO_HIT && r.t.is_finite() && r.t < best_t {
                 let base = r.tri_index as usize * 3;
                 if base + 2 >= geom.tri_indices.len() {
@@ -1215,6 +1230,73 @@ fn compute_morton_permutation(geom: &GeometryStore, aabb: Aabb) -> (Vec<u32>, Ve
 #[cfg(test)]
 mod scaling_tests {
     use crate::primitives::make_grid;
+
+    /// A pick ray aimed at a point of an edge stops there. The camera is far away and the triangles
+    /// are small, as when sculpting a dense mesh, so each triangle's test rounds differently: with
+    /// no allowance at the edges, a ray slips between the two triangles and hits the back.
+    #[test]
+    fn a_ray_at_a_shared_edge_does_not_slip_between_its_two_triangles() {
+        let mut mesh = crate::primitives::make_icosphere(1.0, 7);
+        mesh.geom.recompute_normals_full();
+        mesh.set_mode(crate::MeshMode::Sculpt);
+        mesh.ensure_pbvh(true);
+        let tc = mesh.geom.tri_count();
+        let (mut rays, mut slipped) = (0u32, 0u32);
+        for t in (0..tc).step_by(23) {
+            for e in 0..3 {
+                let corner = |k: usize| {
+                    let v = mesh.geom.tri_indices[t * 3 + k] as usize;
+                    [mesh.geom.px[v], mesh.geom.py[v], mesh.geom.pz[v]]
+                };
+                let (a, b) = (corner(e), corner((e + 1) % 3));
+                for along in [0.5f32, 0.31, 0.77] {
+                    let at = [a[0] + (b[0] - a[0]) * along, a[1] + (b[1] - a[1]) * along, a[2] + (b[2] - a[2]) * along];
+                    let len = (at[0] * at[0] + at[1] * at[1] + at[2] * at[2]).sqrt();
+                    let out = [at[0] / len, at[1] / len, at[2] / len];
+                    let origin = [out[0] * 6.0, out[1] * 6.0, out[2] * 6.0];
+                    let hit = mesh.raycast(origin, [-out[0], -out[1], -out[2]], 20.0);
+                    let stopped = hit.is_some_and(|h| {
+                        (h.position[0] - at[0]).abs() + (h.position[1] - at[1]).abs() + (h.position[2] - at[2]).abs() < 1e-3
+                    });
+                    rays += 1;
+                    slipped += u32::from(!stopped);
+                }
+            }
+        }
+        assert_eq!(slipped, 0, "of {rays} rays aimed at edges");
+    }
+
+    /// A pick ray that runs exactly along mesh edges, or along the face of a leaf's box, still stops
+    /// at the surface. Rays in the three planes of symmetry of an icosphere do both: its edges lie in
+    /// those planes and the boxes of the leaves on either side end there.
+    #[test]
+    fn a_ray_along_mesh_edges_does_not_slip_through_the_surface() {
+        for subdivisions in [3u32, 5, 6] {
+            let mut mesh = crate::primitives::make_icosphere(1.0, subdivisions);
+            mesh.geom.recompute_normals_full();
+            mesh.set_mode(crate::MeshMode::Sculpt);
+            mesh.ensure_pbvh(true);
+            let mut slipped = 0;
+            for plane in 0..3 {
+                for step in 0..3000 {
+                    let angle = step as f32 / 3000.0 * std::f32::consts::TAU;
+                    let (c, s) = (angle.cos(), angle.sin());
+                    let toward = match plane {
+                        0 => [c, 0.0, s],
+                        1 => [0.0, c, s],
+                        _ => [c, s, 0.0],
+                    };
+                    let origin = [toward[0] * 4.0, toward[1] * 4.0, toward[2] * 4.0];
+                    let hit = mesh.raycast(origin, [-toward[0], -toward[1], -toward[2]], 10.0);
+                    let near = hit.is_some_and(|h| {
+                        h.position[0] * toward[0] + h.position[1] * toward[1] + h.position[2] * toward[2] > 0.9
+                    });
+                    slipped += u32::from(!near);
+                }
+            }
+            assert_eq!(slipped, 0, "rays that passed through the near side of an icosphere of {subdivisions} subdivisions");
+        }
+    }
 
     #[test]
     fn refit_leaves_heap_updates_ancestors_exact_and_matches_full_build() {
