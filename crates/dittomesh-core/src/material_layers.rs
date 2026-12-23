@@ -24,6 +24,7 @@ pub use paint_memory::PaintMemory;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use crate::attr::{AttrColumn, AttrDomain, semantic};
 use crate::geometry::GeometryStore;
@@ -43,6 +44,7 @@ use crate::material_graph::{
     eval_invert, eval_levels, eval_perlin, eval_sharpen, eval_slope_blur, fbm_3d,
 };
 use crate::texture_pack::{self, Images};
+use crate::tiled_tex::tile_columns;
 use crate::rect_tex::{MaskPlane, Rect, RectTex, crop};
 use crate::tile_blend::{StackView, composite, fill_below, fill_sampler};
 use crate::paint_tile_engine::{
@@ -2021,7 +2023,68 @@ impl MaterialLayerStack {
         let mut inside = vec![0u8; total];
         let mut strict_inside = vec![0u8; total];
         let g = &mesh.geom;
-        // Track undirected 3D edges -> first triangle's UV edge & inward normal to detect all 3D UV seams!
+        let corners_of = |t: usize| -> Option<[[f32; 2]; 3]> {
+            let tb = t * 3;
+            if let Some(cu) = uv_slice {
+                return Some([cu[tb], cu[tb + 1], cu[tb + 2]]);
+            }
+            let vu = vert_uvs?;
+            let corner = |k: usize| vu.get(g.tri_indices[tb + k] as usize).copied();
+            Some([corner(0)?, corner(1)?, corner(2)?])
+        };
+        let inside_p = inside.as_mut_ptr() as usize;
+        let strict_p = strict_inside.as_mut_ptr() as usize;
+        parallel_for(tc, (tc / 64).clamp(1, 256), |start, end| {
+            // SAFETY: the texel lies in the texture, and both maps outlive the loop, which only stores to them atomically.
+            let set = |map: usize, texel: usize| unsafe { AtomicU8::from_ptr((map as *mut u8).add(texel)).store(1, Ordering::Relaxed) };
+            for t in start..end {
+                let Some(uvs) = corners_of(t) else { continue };
+                let [p0, p1, p2] = tri_uvs_to_atlas_px(uvs, w, h, cols, rows);
+                let denom = (p1[1] - p2[1]) * (p0[0] - p2[0]) + (p2[0] - p1[0]) * (p0[1] - p2[1]);
+                if denom.abs() < 1e-8 { continue; }
+                let inv_d = 1.0 / denom;
+                let x0 = (p0[0].min(p1[0]).min(p2[0]).floor() as i32 - 1).clamp(0, w as i32 - 1) as u32;
+                let x1 = (p0[0].max(p1[0]).max(p2[0]).ceil() as i32 + 1).clamp(0, w as i32 - 1) as u32;
+                let y0 = (p0[1].min(p1[1]).min(p2[1]).floor() as i32 - 1).clamp(0, h as i32 - 1) as u32;
+                let y1 = (p0[1].max(p1[1]).max(p2[1]).ceil() as i32 + 1).clamp(0, h as i32 - 1) as u32;
+                let dl0_dx = (p1[1] - p2[1]) * inv_d;
+                let dl1_dx = (p2[1] - p0[1]) * inv_d;
+                let dl0_dy = (p2[0] - p1[0]) * inv_d;
+                let dl1_dy = (p0[0] - p2[0]) * inv_d;
+                let dl2_dx = -(dl0_dx + dl1_dx);
+                let dl2_dy = -(dl0_dy + dl1_dy);
+                let pad0 = 0.75 * (dl0_dx.abs() + dl0_dy.abs());
+                let pad1 = 0.75 * (dl1_dx.abs() + dl1_dy.abs());
+                let pad2 = 0.75 * (dl2_dx.abs() + dl2_dy.abs());
+                let fx0 = x0 as f32 + 0.5;
+                let mut hit_strict = false;
+                for py in y0..=y1 {
+                    let fy = py as f32 + 0.5;
+                    let mut l0 = (p1[1] - p2[1]) * (fx0 - p2[0]) * inv_d + dl0_dy * (fy - p2[1]);
+                    let mut l1 = (p2[1] - p0[1]) * (fx0 - p2[0]) * inv_d + dl1_dy * (fy - p2[1]);
+                    let row = py as usize * wu;
+                    for px in x0..=x1 {
+                        let l2 = 1.0 - l0 - l1;
+                        if l0 >= -1e-4 && l1 >= -1e-4 && l2 >= -1e-4 {
+                            set(strict_p, row + px as usize);
+                            set(inside_p, row + px as usize);
+                            hit_strict = true;
+                        } else if l0 >= -pad0 && l1 >= -pad1 && l2 >= -pad2 {
+                            set(inside_p, row + px as usize);
+                        }
+                        l0 += dl0_dx;
+                        l1 += dl1_dx;
+                    }
+                }
+                if !hit_strict {
+                    let cx = (((p0[0] + p1[0] + p2[0]) * (1.0 / 3.0)).floor() as i32).clamp(0, w as i32 - 1) as usize;
+                    let cy = (((p0[1] + p1[1] + p2[1]) * (1.0 / 3.0)).floor() as i32).clamp(0, h as i32 - 1) as usize;
+                    set(strict_p, cy * wu + cx);
+                    set(inside_p, cy * wu + cx);
+                }
+            }
+        });
+
         #[derive(Clone, Copy)]
         struct SeamEdgeHalf {
             p0: [f32; 2],
@@ -2030,141 +2093,15 @@ impl MaterialLayerStack {
             dir: [f32; 2],
             inward: [f32; 2],
         }
-        let track_seams = self.seam_blend_px > 0 || tc <= 65_536;
-        let mut edge_map: HashMap<(u32, u32), SeamEdgeHalf> = if track_seams {
-            HashMap::with_capacity(tc * 2)
-        } else {
-            HashMap::new()
-        };
         let mut seam_pairs: Vec<UvSeamPair> = Vec::new();
-
-        if !track_seams && tc >= 16_384 {
-            let inside_p = inside.as_mut_ptr() as usize;
-            let strict_p = strict_inside.as_mut_ptr() as usize;
-            parallel_for(tc, 4096, |start, end| unsafe {
-                let ins_ptr = inside_p as *mut u8;
-                let str_ptr = strict_p as *mut u8;
-                for t in start..end {
-                    let tb = t * 3;
-                    let uvs = if let Some(cu) = uv_slice {
-                        [cu[tb], cu[tb + 1], cu[tb + 2]]
-                    } else if let Some(vu) = vert_uvs {
-                        let (a, b, c) = (g.tri_indices[tb] as usize, g.tri_indices[tb + 1] as usize, g.tri_indices[tb + 2] as usize);
-                        if a >= vu.len() || b >= vu.len() || c >= vu.len() { continue; }
-                        [vu[a], vu[b], vu[c]]
-                    } else {
-                        continue;
-                    };
-                    let [p0, p1, p2] = tri_uvs_to_atlas_px(uvs, w, h, cols, rows);
-                    let denom = (p1[1] - p2[1]) * (p0[0] - p2[0]) + (p2[0] - p1[0]) * (p0[1] - p2[1]);
-                    if denom.abs() < 1e-8 { continue; }
-                    let inv_d = 1.0 / denom;
-                    let x0 = (p0[0].min(p1[0]).min(p2[0]).floor() as i32 - 1).clamp(0, w as i32 - 1) as u32;
-                    let x1 = (p0[0].max(p1[0]).max(p2[0]).ceil() as i32 + 1).clamp(0, w as i32 - 1) as u32;
-                    let y0 = (p0[1].min(p1[1]).min(p2[1]).floor() as i32 - 1).clamp(0, h as i32 - 1) as u32;
-                    let y1 = (p0[1].max(p1[1]).max(p2[1]).ceil() as i32 + 1).clamp(0, h as i32 - 1) as u32;
-                    let dl0_dx = (p1[1] - p2[1]) * inv_d;
-                    let dl1_dx = (p2[1] - p0[1]) * inv_d;
-                    let dl0_dy = (p2[0] - p1[0]) * inv_d;
-                    let dl1_dy = (p0[0] - p2[0]) * inv_d;
-                    let dl2_dx = -(dl0_dx + dl1_dx);
-                    let dl2_dy = -(dl0_dy + dl1_dy);
-                    let pad0 = 0.75 * (dl0_dx.abs() + dl0_dy.abs());
-                    let pad1 = 0.75 * (dl1_dx.abs() + dl1_dy.abs());
-                    let pad2 = 0.75 * (dl2_dx.abs() + dl2_dy.abs());
-                    let fx0 = x0 as f32 + 0.5;
-                    let mut hit_strict = false;
-                    for py in y0..=y1 {
-                        let fy = py as f32 + 0.5;
-                        let mut l0 = (p1[1] - p2[1]) * (fx0 - p2[0]) * inv_d + dl0_dy * (fy - p2[1]);
-                        let mut l1 = (p2[1] - p0[1]) * (fx0 - p2[0]) * inv_d + dl1_dy * (fy - p2[1]);
-                        let row = py as usize * wu;
-                        for px in x0..=x1 {
-                            let l2 = 1.0 - l0 - l1;
-                            if l0 >= -1e-4 && l1 >= -1e-4 && l2 >= -1e-4 {
-                                *str_ptr.add(row + px as usize) = 1;
-                                *ins_ptr.add(row + px as usize) = 1;
-                                hit_strict = true;
-                            } else if l0 >= -pad0 && l1 >= -pad1 && l2 >= -pad2 {
-                                *ins_ptr.add(row + px as usize) = 1;
-                            }
-                            l0 += dl0_dx;
-                            l1 += dl1_dx;
-                        }
-                    }
-                    if !hit_strict {
-                        let cx = (((p0[0] + p1[0] + p2[0]) * (1.0 / 3.0)).floor() as i32).clamp(0, w as i32 - 1) as usize;
-                        let cy = (((p0[1] + p1[1] + p2[1]) * (1.0 / 3.0)).floor() as i32).clamp(0, h as i32 - 1) as usize;
-                        *str_ptr.add(cy * wu + cx) = 1;
-                        *ins_ptr.add(cy * wu + cx) = 1;
-                    }
-                }
-            });
-        } else {
-        for t in 0..tc {
-            let tb = t * 3;
-            let uvs = if let Some(cu) = uv_slice {
-                [cu[tb], cu[tb + 1], cu[tb + 2]]
-            } else if let Some(vu) = vert_uvs {
-                let (a, b, c) = (g.tri_indices[tb] as usize, g.tri_indices[tb + 1] as usize, g.tri_indices[tb + 2] as usize);
-                if a >= vu.len() || b >= vu.len() || c >= vu.len() { continue; }
-                [vu[a], vu[b], vu[c]]
-            } else {
-                continue;
-            };
-            let [p0, p1, p2] = tri_uvs_to_atlas_px(uvs, w, h, cols, rows);
-            let denom = (p1[1] - p2[1]) * (p0[0] - p2[0]) + (p2[0] - p1[0]) * (p0[1] - p2[1]);
-            if denom.abs() < 1e-8 { continue; }
-            let inv_d = 1.0 / denom;
-            let x0 = (p0[0].min(p1[0]).min(p2[0]).floor() as i32 - 1).clamp(0, w as i32 - 1) as u32;
-            let x1 = (p0[0].max(p1[0]).max(p2[0]).ceil() as i32 + 1).clamp(0, w as i32 - 1) as u32;
-            let y0 = (p0[1].min(p1[1]).min(p2[1]).floor() as i32 - 1).clamp(0, h as i32 - 1) as u32;
-            let y1 = (p0[1].max(p1[1]).max(p2[1]).ceil() as i32 + 1).clamp(0, h as i32 - 1) as u32;
-            let dl0_dx = (p1[1] - p2[1]) * inv_d;
-            let dl1_dx = (p2[1] - p0[1]) * inv_d;
-            let dl0_dy = (p2[0] - p1[0]) * inv_d;
-            let dl1_dy = (p0[0] - p2[0]) * inv_d;
-            let dl2_dx = -(dl0_dx + dl1_dx);
-            let dl2_dy = -(dl0_dy + dl1_dy);
-            let pad0 = 0.75 * (dl0_dx.abs() + dl0_dy.abs());
-            let pad1 = 0.75 * (dl1_dx.abs() + dl1_dy.abs());
-            let pad2 = 0.75 * (dl2_dx.abs() + dl2_dy.abs());
-            let fx0 = x0 as f32 + 0.5;
-            let mut hit_strict = false;
-            for py in y0..=y1 {
-                let fy = py as f32 + 0.5;
-                let mut l0 = (p1[1] - p2[1]) * (fx0 - p2[0]) * inv_d + dl0_dy * (fy - p2[1]);
-                let mut l1 = (p2[1] - p0[1]) * (fx0 - p2[0]) * inv_d + dl1_dy * (fy - p2[1]);
-                let row = py as usize * wu;
-                for px in x0..=x1 {
-                    let l2 = 1.0 - l0 - l1;
-                    if l0 >= -1e-4 && l1 >= -1e-4 && l2 >= -1e-4 {
-                        strict_inside[row + px as usize] = 1;
-                        inside[row + px as usize] = 1;
-                        hit_strict = true;
-                    } else if l0 >= -pad0 && l1 >= -pad1 && l2 >= -pad2 {
-                        inside[row + px as usize] = 1;
-                    }
-                    l0 += dl0_dx;
-                    l1 += dl1_dx;
-                }
-            }
-            if !hit_strict {
-                let cx = (((p0[0] + p1[0] + p2[0]) * (1.0 / 3.0)).floor() as i32).clamp(0, w as i32 - 1) as usize;
-                let cy = (((p0[1] + p1[1] + p2[1]) * (1.0 / 3.0)).floor() as i32).clamp(0, h as i32 - 1) as usize;
-                strict_inside[cy * wu + cx] = 1;
-                inside[cy * wu + cx] = 1;
-            }
-
-            // Record 3D seam edge pairings (catches both intra-tile UV seams AND cross-UDIM-tile seams!).
-            let verts = [g.tri_indices[tb], g.tri_indices[tb + 1], g.tri_indices[tb + 2]];
-            let pts = [p0, p1, p2];
-            for e in 0..3 {
-                let e1 = (e + 1) % 3;
-                let opp = (e + 2) % 3;
-                let (va, vb) = (verts[e], verts[e1]);
-                let (ep0, ep1) = if va < vb { (pts[e], pts[e1]) } else { (pts[e1], pts[e]) };
-                let key = if va < vb { (va, vb) } else { (vb, va) };
+        // Seams join edges with the same two vertices that lie apart in the atlas.
+        if self.seam_blend_px > 0 || tc <= 65_536 {
+            let half_at = |corner: u32| -> Option<SeamEdgeHalf> {
+                let (t, e) = (corner as usize / 3, corner as usize % 3);
+                let pts = tri_uvs_to_atlas_px(corners_of(t)?, w, h, cols, rows);
+                let (e1, opp) = ((e + 1) % 3, (e + 2) % 3);
+                let ordered = g.tri_indices[t * 3 + e] < g.tri_indices[t * 3 + e1];
+                let (ep0, ep1) = if ordered { (pts[e], pts[e1]) } else { (pts[e1], pts[e]) };
                 let edx = ep1[0] - ep0[0];
                 let edy = ep1[1] - ep0[1];
                 let elen = (edx * edx + edy * edy).sqrt().max(1e-5);
@@ -2174,104 +2111,117 @@ impl MaterialLayerStack {
                 if nrm[0] * to_opp[0] + nrm[1] * to_opp[1] < 0.0 {
                     nrm = [-nrm[0], -nrm[1]];
                 }
-                let half = SeamEdgeHalf {
+                Some(SeamEdgeHalf {
                     p0: ep0,
                     p1: ep1,
                     opp: pts[opp],
                     dir: [edx / elen, edy / elen],
                     inward: nrm,
-                };
-                if let Some(other) = edge_map.remove(&key) {
-                    let diff0 = (other.p0[0] - half.p0[0]).abs() + (other.p0[1] - half.p0[1]).abs();
-                    let diff1 = (other.p1[0] - half.p1[0]).abs() + (other.p1[1] - half.p1[1]).abs();
-                    if diff0 > 0.75 || diff1 > 0.75 {
-                        let len_a = ((other.p1[0] - other.p0[0]).hypot(other.p1[1] - other.p0[1])).max(1.0);
-                        let len_b = ((half.p1[0] - half.p0[0]).hypot(half.p1[1] - half.p0[1])).max(1.0);
-                        let steps = (len_a.max(len_b).ceil() as usize).clamp(1, 512);
-                        let cen_a = [
-                            (other.p0[0] + other.p1[0] + other.opp[0]) * (1.0 / 3.0),
-                            (other.p0[1] + other.p1[1] + other.opp[1]) * (1.0 / 3.0),
-                        ];
-                        let cen_b = [
-                            (half.p0[0] + half.p1[0] + half.opp[0]) * (1.0 / 3.0),
-                            (half.p0[1] + half.p1[1] + half.opp[1]) * (1.0 / 3.0),
-                        ];
-                        for s in 0..steps {
-                            let frac = (s as f32 + 0.5) / steps as f32;
-                            let ea = [
-                                other.p0[0] + (other.p1[0] - other.p0[0]) * frac,
-                                other.p0[1] + (other.p1[1] - other.p0[1]) * frac,
-                            ];
-                            let eb = [
-                                half.p0[0] + (half.p1[0] - half.p0[0]) * frac,
-                                half.p0[1] + (half.p1[1] - half.p0[1]) * frac,
-                            ];
-                            let da = [cen_a[0] - ea[0], cen_a[1] - ea[1]];
-                            let da_len = da[0].hypot(da[1]).max(1e-5);
-                            let step_a = da_len.min(0.6);
-                            let db = [cen_b[0] - eb[0], cen_b[1] - eb[1]];
-                            let db_len = db[0].hypot(db[1]).max(1e-5);
-                            let step_b = db_len.min(0.6);
-                            let ax = ((ea[0] + da[0] / da_len * step_a).floor() as i32).clamp(0, w as i32 - 1) as usize;
-                            let ay = ((ea[1] + da[1] / da_len * step_a).floor() as i32).clamp(0, h as i32 - 1) as usize;
-                            let bx = ((eb[0] + db[0] / db_len * step_b).floor() as i32).clamp(0, w as i32 - 1) as usize;
-                            let by = ((eb[1] + db[1] / db_len * step_b).floor() as i32).clamp(0, h as i32 - 1) as usize;
-                            let idx_a = ay * wu + ax;
-                            let idx_b = by * wu + bx;
-                            if idx_a != idx_b && strict_inside[idx_a] != 0 && strict_inside[idx_b] != 0 {
-                                seam_pairs.push(UvSeamPair {
-                                    idx_a: idx_a as u32,
-                                    idx_b: idx_b as u32,
-                                    dir_a: other.dir,
-                                    in_a: other.inward,
-                                    dir_b: half.dir,
-                                    in_b: half.inward,
-                                });
-                            }
-                        }
-                    }
-                } else {
-                    edge_map.insert(key, half);
+                })
+            };
+            let mut edges: Vec<(u64, u32)> = Vec::with_capacity(tc * 3);
+            for t in 0..tc {
+                let Some(uvs) = corners_of(t) else { continue };
+                let [p0, p1, p2] = tri_uvs_to_atlas_px(uvs, w, h, cols, rows);
+                if ((p1[1] - p2[1]) * (p0[0] - p2[0]) + (p2[0] - p1[0]) * (p0[1] - p2[1])).abs() < 1e-8 {
+                    continue;
+                }
+                for e in 0..3 {
+                    let (a, b) = (g.tri_indices[t * 3 + e], g.tri_indices[t * 3 + (e + 1) % 3]);
+                    edges.push((u64::from(a.min(b)) << 32 | u64::from(a.max(b)), (t * 3 + e) as u32));
                 }
             }
-        }
+            edges.sort_unstable();
+            let mut twins: Vec<(u32, u32)> = Vec::new();
+            for same in edges.chunk_by(|a, b| a.0 == b.0) {
+                twins.extend(same.chunks_exact(2).map(|pair| (pair[1].1, pair[0].1)));
+            }
+            twins.sort_unstable();
+            for (half, other) in twins {
+                let (Some(half), Some(other)) = (half_at(half), half_at(other)) else { continue };
+                let diff0 = (other.p0[0] - half.p0[0]).abs() + (other.p0[1] - half.p0[1]).abs();
+                let diff1 = (other.p1[0] - half.p1[0]).abs() + (other.p1[1] - half.p1[1]).abs();
+                if diff0 > 0.75 || diff1 > 0.75 {
+                    let len_a = ((other.p1[0] - other.p0[0]).hypot(other.p1[1] - other.p0[1])).max(1.0);
+                    let len_b = ((half.p1[0] - half.p0[0]).hypot(half.p1[1] - half.p0[1])).max(1.0);
+                    let steps = (len_a.max(len_b).ceil() as usize).clamp(1, 512);
+                    let cen_a = [
+                        (other.p0[0] + other.p1[0] + other.opp[0]) * (1.0 / 3.0),
+                        (other.p0[1] + other.p1[1] + other.opp[1]) * (1.0 / 3.0),
+                    ];
+                    let cen_b = [
+                        (half.p0[0] + half.p1[0] + half.opp[0]) * (1.0 / 3.0),
+                        (half.p0[1] + half.p1[1] + half.opp[1]) * (1.0 / 3.0),
+                    ];
+                    for s in 0..steps {
+                        let frac = (s as f32 + 0.5) / steps as f32;
+                        let ea = [
+                            other.p0[0] + (other.p1[0] - other.p0[0]) * frac,
+                            other.p0[1] + (other.p1[1] - other.p0[1]) * frac,
+                        ];
+                        let eb = [
+                            half.p0[0] + (half.p1[0] - half.p0[0]) * frac,
+                            half.p0[1] + (half.p1[1] - half.p0[1]) * frac,
+                        ];
+                        let da = [cen_a[0] - ea[0], cen_a[1] - ea[1]];
+                        let da_len = da[0].hypot(da[1]).max(1e-5);
+                        let step_a = da_len.min(0.6);
+                        let db = [cen_b[0] - eb[0], cen_b[1] - eb[1]];
+                        let db_len = db[0].hypot(db[1]).max(1e-5);
+                        let step_b = db_len.min(0.6);
+                        let ax = ((ea[0] + da[0] / da_len * step_a).floor() as i32).clamp(0, w as i32 - 1) as usize;
+                        let ay = ((ea[1] + da[1] / da_len * step_a).floor() as i32).clamp(0, h as i32 - 1) as usize;
+                        let bx = ((eb[0] + db[0] / db_len * step_b).floor() as i32).clamp(0, w as i32 - 1) as usize;
+                        let by = ((eb[1] + db[1] / db_len * step_b).floor() as i32).clamp(0, h as i32 - 1) as usize;
+                        let idx_a = ay * wu + ax;
+                        let idx_b = by * wu + bx;
+                        if idx_a != idx_b && strict_inside[idx_a] != 0 && strict_inside[idx_b] != 0 {
+                            seam_pairs.push(UvSeamPair {
+                                idx_a: idx_a as u32,
+                                idx_b: idx_b as u32,
+                                dir_a: other.dir,
+                                in_a: other.inward,
+                                dir_b: half.dir,
+                                in_b: half.inward,
+                            });
+                        }
+                    }
+                }
+            }
         }
 
         // 8-pass 8-connected BFS strictly from `strict_inside` UV island borders outward into EVERY
         // exterior/gutter pixel (strictly per UDIM tile!), so PolygonFill, Paint, and Mask never leak grey seams.
         let mut gutter_src = vec![u32::MAX; total];
-        let mut frontier: Vec<u32> = Vec::new();
-        let mut next_frontier: Vec<u32> = Vec::new();
-        for py in 0..hu {
-            let row = py * wu;
-            let ty = (py as i32) / tile_h;
-            for px in 0..wu {
-                let idx = row + px;
-                if strict_inside[idx] == 0 {
-                    continue;
-                }
-                let tx = (px as i32) / tile_w;
-                let mut has_gutter_nb = false;
-                for dy in -1i32..=1 {
-                    let ny = py as i32 + dy;
-                    if ny < 0 || ny >= hu as i32 || (ny / tile_h) != ty { continue; }
-                    let nrow = ny as usize * wu;
-                    for dx in -1i32..=1 {
-                        if dx == 0 && dy == 0 { continue; }
-                        let nx = px as i32 + dx;
-                        if nx < 0 || nx >= wu as i32 || (nx / tile_w) != tx { continue; }
-                        if strict_inside[nrow + nx as usize] == 0 {
-                            has_gutter_nb = true;
-                            break;
+        let strict = strict_inside.as_slice();
+        let borders = std::sync::Mutex::new(Vec::new());
+        parallel_for(hu, 64, |from, to| {
+            let mut found: Vec<u32> = Vec::new();
+            for py in from..to {
+                // Rows and columns of the same UDIM tile.
+                let ty = py / tile_h as usize * tile_h as usize;
+                let near_rows = py.saturating_sub(1).max(ty)..(py + 2).min(ty + tile_h as usize).min(hu);
+                let solid = |x0: usize, x1: usize| near_rows.clone().all(|y| strict[y * wu + x0..y * wu + x1].iter().fold(1, |all, v| all & v) != 0);
+                let row = &strict[py * wu..(py + 1) * wu];
+                for (x0, x1) in tile_columns(0, wu) {
+                    if row[x0..x1].iter().fold(0, |any, v| any | v) == 0 || solid(x0.saturating_sub(1), (x1 + 1).min(wu)) {
+                        continue;
+                    }
+                    for px in (x0..x1).filter(|&px| row[px] != 0) {
+                        let tx = px / tile_w as usize * tile_w as usize;
+                        if !solid(px.saturating_sub(1).max(tx), (px + 2).min(tx + tile_w as usize).min(wu)) {
+                            found.push((py * wu + px) as u32);
                         }
                     }
-                    if has_gutter_nb { break; }
-                }
-                if has_gutter_nb {
-                    frontier.push(idx as u32);
                 }
             }
-        }
+            borders.lock().unwrap_or_else(|e| e.into_inner()).push((from, found));
+        });
+        let mut borders = borders.into_inner().unwrap_or_else(|e| e.into_inner());
+        borders.sort_unstable_by_key(|(from, _)| *from);
+        let mut frontier: Vec<u32> = borders.into_iter().flat_map(|(_, found)| found).collect();
+        let mut next_frontier: Vec<u32> = Vec::new();
+        let mut padded: Vec<u32> = Vec::new();
         for _pass in 0..8 {
             next_frontier.clear();
             for &cur in &frontier {
@@ -2308,30 +2258,22 @@ impl MaterialLayerStack {
             if next_frontier.is_empty() {
                 break;
             }
+            padded.extend_from_slice(&next_frontier);
             std::mem::swap(&mut frontier, &mut next_frontier);
         }
+        padded.sort_unstable();
         let tile_cols = self.dirty_tiles.cols as usize;
         let tile_rows = self.dirty_tiles.rows as usize;
         let mut tile_has_gutter = vec![0u8; tile_cols * tile_rows];
         let mut gutter_by_tile: Vec<Vec<(u32, u32)>> = vec![Vec::new(); tile_cols * tile_rows];
-        for py in 0..hu {
-            let row = py * wu;
-            let ty_base = (py >> DIRTY_TILE_SHIFT) * tile_cols;
-            for px in 0..wu {
-                let dst = row + px;
-                let src = gutter_src[dst];
-                if src != u32::MAX {
-                    let dt = ty_base + (px >> DIRTY_TILE_SHIFT);
-                    tile_has_gutter[dt] = 1;
-                    let s = src as usize;
-                    let st = ((s / wu) >> DIRTY_TILE_SHIFT) * tile_cols + ((s % wu) >> DIRTY_TILE_SHIFT);
-                    if dt < gutter_by_tile.len() {
-                        gutter_by_tile[dt].push((dst as u32, src));
-                    }
-                    if st != dt && st < gutter_by_tile.len() {
-                        gutter_by_tile[st].push((dst as u32, src));
-                    }
-                }
+        let tile_of = |texel: usize| ((texel / wu) >> DIRTY_TILE_SHIFT) * tile_cols + ((texel % wu) >> DIRTY_TILE_SHIFT);
+        for dst in padded {
+            let src = gutter_src[dst as usize];
+            let (dt, st) = (tile_of(dst as usize), tile_of(src as usize));
+            tile_has_gutter[dt] = 1;
+            gutter_by_tile[dt].push((dst, src));
+            if st != dt {
+                gutter_by_tile[st].push((dst, src));
             }
         }
         let mut pairs_by_tile: Vec<Vec<u32>> = vec![Vec::new(); tile_cols * tile_rows];
