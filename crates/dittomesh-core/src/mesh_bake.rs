@@ -6,7 +6,8 @@
 //! finds nothing keeps the low-poly surface.
 //!
 //! Occlusion and thickness use a few rays per texel. Neighbouring texels cast different rays, 16 patterns in a 4x4
-//! block, and `gather_block` averages them over the block's reach, which takes most of the noise out without casting more rays.
+//! block, and `gather_block` averages them over the block's reach, which takes most of the noise out without casting more
+//! rays. Large maps cast rays only from some texels.
 
 use std::collections::HashMap;
 
@@ -37,6 +38,12 @@ const RAY_MAPS: u32 = BAKE_MAP_AO | BAKE_MAP_BENT_NORMAL | BAKE_MAP_THICKNESS;
 const MAX_RAYS: u32 = 1024;
 /// From this many rays on, a texel's own rays are even enough and `gather_block` would only blur.
 const ENOUGH_RAYS: u32 = 128;
+/// Ray starts across an atlas tile. A larger tile leaves out texels between them, up to `MAX_SPACING` apart, because
+/// occlusion and thickness change slowly over a surface. `gather_block` fills them in.
+const RAY_STARTS: usize = 512;
+const MAX_SPACING: usize = 4;
+/// Below this much weight in its neighbourhood, a texel casts rays of its own.
+const ENOUGH_NEIGHBOURS: f32 = 3.0;
 /// How far occlusion rays look, as a share of the mesh's diagonal.
 const OCCLUSION_REACH: f32 = 0.35;
 /// Lifts secondary rays off the surface they start on, as a share of the mesh's diagonal.
@@ -257,6 +264,8 @@ pub fn placed_over(low: &Mesh, high: &Mesh) -> Option<Mesh> {
 struct Texels {
     width: usize,
     height: usize,
+    /// The shorter side of one atlas tile.
+    tile: usize,
     /// `NONE` where no UV triangle covers the texel's centre.
     tri: Vec<u32>,
     weight: Vec<[f32; 2]>,
@@ -319,7 +328,7 @@ impl Texels {
                 }
             }
         });
-        Self { width: wu, height: hu, tri, weight, size }
+        Self { width: wu, height: hu, tile: (w / cols.max(1)).min(h / rows.max(1)) as usize, tri, weight, size }
     }
 
     fn at(&self, texel: usize) -> Option<(usize, V3)> {
@@ -561,7 +570,8 @@ struct Bake<'a> {
     diag: f32,
     mask: u32,
     green: f32,
-    gathers: bool,
+    /// Every how many texels rays start. `None` when every texel keeps the result of its own rays.
+    spacing: Option<usize>,
 }
 
 impl<'a> Bake<'a> {
@@ -583,7 +593,7 @@ impl<'a> Bake<'a> {
             diag: diagonal(&low.geom),
             mask,
             green: if flip_green { -1.0 } else { 1.0 },
-            gathers: ao_rays < ENOUGH_RAYS,
+            spacing: (ao_rays < ENOUGH_RAYS).then_some((texels.tile / RAY_STARTS).clamp(1, MAX_SPACING)),
         }
     }
 
@@ -608,8 +618,10 @@ impl<'a> Bake<'a> {
         let outputs: Vec<(MeshMapKind, usize)> = maps.iter_mut().map(|(kind, tex)| (*kind, tex.data.as_mut_ptr() as usize)).collect();
 
         let casts = self.mask & RAY_MAPS != 0;
-        let mut rays = RayBuffers::new(if casts { w * h } else { 0 });
+        let spacing = self.spacing.unwrap_or(1);
+        let mut rays = RayBuffers::new(if casts { w * h } else { 0 }, w, spacing);
         let buffers = rays.pointers();
+        let grid = rays.grid;
         parallel_for(h, 4, |y0, y1| {
             for i in y0 * w..y1 * w {
                 let Some((tri, weight)) = self.texels.at(i) else { continue };
@@ -622,9 +634,12 @@ impl<'a> Bake<'a> {
                     }
                 }
                 if casts {
-                    let sums = self.cast(&surface, pattern_of(i % w, i / w));
                     // SAFETY: as above.
-                    unsafe { buffers.store(i, sums, surface.pos, surface.nrm) };
+                    unsafe { buffers.store_surface(i, surface.pos, surface.nrm) };
+                    if let Some((slot, pattern)) = grid.slot(i % w, i / w) {
+                        // SAFETY: a slot belongs to one texel.
+                        unsafe { buffers.store_sums(slot, self.cast(&surface, pattern)) };
+                    }
                 }
             }
         });
@@ -745,7 +760,7 @@ impl<'a> Bake<'a> {
                 if self.texels.tri[i] == NONE {
                     continue;
                 }
-                let sums = if self.gathers { self.gather_block(rays, i) } else { rays.sums[i] };
+                let sums = if self.spacing.is_some() { self.gather_block(rays, i) } else { rays.sums[i] };
                 for &(kind, out) in outputs {
                     let value = match kind {
                         MeshMapKind::AmbientOcclusion => gray(sums[0].clamp(0.0, 1.0)),
@@ -763,22 +778,27 @@ impl<'a> Bake<'a> {
         });
     }
 
-    /// Averages the texels around `i` that lie on the same smooth piece of surface. A 5x5 window whose outer ring
-    /// counts half holds each of the 16 ray patterns with the same weight.
+    /// Averages the ray starts around `i` that lie on the same smooth piece of surface. The window is four starts wide
+    /// with sloping sides, so it holds each of the 16 ray patterns with the same weight wherever it is centred.
     fn gather_block(&self, rays: &RayBuffers, i: usize) -> RaySums {
-        let (w, h) = (self.texels.width as isize, self.texels.height as isize);
-        let (x, y) = (i as isize % w, i as isize / w);
+        let (w, h) = (self.texels.width, self.texels.height);
+        let (x, y) = (i % w, i / w);
         let (pos, nrm) = (rays.pos[i], rays.nrm[i]);
-        let texel = self.texels.size[self.texels.tri[i] as usize].max(self.diag * 1e-5);
+        let RayGrid { spacing, .. } = rays.grid;
+        let step = spacing as f32;
+        let texel = self.texels.size[self.texels.tri[i] as usize].max(self.diag * 1e-5) * step;
+        let reach = |at: usize, limit: usize| {
+            let first = (at / spacing).saturating_sub(3) * spacing + spacing / 2;
+            (first..=(at + spacing * 5 / 2).min(limit - 1)).step_by(spacing)
+        };
+        let slope = |a: usize, b: usize| (2.5 - a.abs_diff(b) as f32 / step).min(1.0);
         let (mut sums, mut total) = ([0.0f32; 5], 0.0f32);
-        for dy in -2isize..=2 {
-            for dx in -2isize..=2 {
-                let (nx, ny) = (x + dx, y + dy);
-                if nx < 0 || ny < 0 || nx >= w || ny >= h {
-                    continue;
-                }
-                let j = (ny * w + nx) as usize;
-                if self.texels.tri[j] == NONE {
+        for ny in reach(y, h) {
+            let weight_y = slope(y, ny);
+            for nx in reach(x, w) {
+                let weight = weight_y * slope(x, nx);
+                let j = ny * w + nx;
+                if weight <= 0.0 || self.texels.tri[j] == NONE {
                     continue;
                 }
                 let offset = sub(rays.pos[j], pos);
@@ -786,18 +806,48 @@ impl<'a> Bake<'a> {
                 if apart || dot(offset, nrm).abs() > texel || dot(rays.nrm[j], nrm) < 0.9 {
                     continue;
                 }
-                let weight = if dx.abs() == 2 { 0.5 } else { 1.0 } * if dy.abs() == 2 { 0.5 } else { 1.0 };
+                let Some((slot, _)) = rays.grid.slot(nx, ny) else { continue };
                 total += weight;
-                for (sum, value) in sums.iter_mut().zip(rays.sums[j]) {
+                for (sum, value) in sums.iter_mut().zip(rays.sums[slot]) {
                     *sum += value * weight;
                 }
             }
         }
-        if total > 0.0 { sums.map(|s| s / total) } else { rays.sums[i] }
+        if total < ENOUGH_NEIGHBOURS && spacing > 1 {
+            let own = self.cast_at(i);
+            total += 1.0;
+            for (sum, value) in sums.iter_mut().zip(own) {
+                *sum += value;
+            }
+        }
+        if total > 0.0 { sums.map(|s| s / total) } else { self.cast_at(i) }
+    }
+
+    /// Rays from a texel that is not a ray start.
+    fn cast_at(&self, i: usize) -> RaySums {
+        let Some((tri, weight)) = self.texels.at(i) else { return [1.0, 0.0, 0.0, 0.0, 1.0] };
+        let hit = self.high.and_then(|high| high.transfer(&self.low.geom, tri, weight));
+        self.cast(&self.surface(tri, weight, hit.as_ref()), pattern_of(i % self.texels.width, i / self.texels.width))
+    }
+}
+
+/// The texels that rays start from.
+#[derive(Clone, Copy)]
+struct RayGrid {
+    spacing: usize,
+    columns: usize,
+}
+
+impl RayGrid {
+    /// Where the sums of a texel's rays are kept, and which pattern it casts. `None` when no rays start there.
+    fn slot(self, x: usize, y: usize) -> Option<(usize, usize)> {
+        let s = self.spacing;
+        (x % s == s / 2 && y % s == s / 2).then(|| (y / s * self.columns + x / s, pattern_of(x / s, y / s)))
     }
 }
 
 struct RayBuffers {
+    grid: RayGrid,
     sums: Vec<RaySums>,
     pos: Vec<V3>,
     nrm: Vec<V3>,
@@ -811,8 +861,10 @@ struct RayPointers {
 }
 
 impl RayBuffers {
-    fn new(texels: usize) -> Self {
-        Self { sums: vec![[0.0; 5]; texels], pos: vec![[0.0; 3]; texels], nrm: vec![[0.0; 3]; texels] }
+    fn new(texels: usize, width: usize, spacing: usize) -> Self {
+        let grid = RayGrid { spacing, columns: width.div_ceil(spacing) };
+        let starts = grid.columns * (texels / width).div_ceil(spacing);
+        Self { grid, sums: vec![[0.0; 5]; starts], pos: vec![[0.0; 3]; texels], nrm: vec![[0.0; 3]; texels] }
     }
 
     fn pointers(&mut self) -> RayPointers {
@@ -826,10 +878,15 @@ impl RayBuffers {
 
 impl RayPointers {
     /// # Safety
-    /// `i` must be inside the buffers, and no other thread may use it.
-    unsafe fn store(self, i: usize, sums: RaySums, pos: V3, nrm: V3) {
+    /// The index must be inside the buffer, and no other thread may use it.
+    unsafe fn store_sums(self, slot: usize, sums: RaySums) {
+        unsafe { *(self.sums as *mut RaySums).add(slot) = sums };
+    }
+
+    /// # Safety
+    /// As for `store_sums`.
+    unsafe fn store_surface(self, i: usize, pos: V3, nrm: V3) {
         unsafe {
-            *(self.sums as *mut RaySums).add(i) = sums;
             *(self.pos as *mut V3).add(i) = pos;
             *(self.nrm as *mut V3).add(i) = nrm;
         }
@@ -1017,6 +1074,24 @@ mod tests {
         // The three grey channels add up, so this is 0.02 per channel.
         assert!(difference(&ao, &ao_reference) < 0.035, "{}", difference(&ao, &ao_reference));
         assert!(difference(&thickness, &thickness_reference) < 0.035, "{}", difference(&thickness, &thickness_reference));
+    }
+
+    #[test]
+    fn a_large_map_that_leaves_texels_out_matches_one_that_does_not() {
+        let mesh = reshaped(make_uv_sphere(1.0, 96, 48), |p| {
+            let bump = 1.0 + 0.25 * (p[0] * 7.0).sin() * (p[1] * 7.0).cos() * (p[2] * 7.0).cos();
+            p.map(|x| x * bump)
+        });
+        let size = RAY_STARTS as u32 * 2;
+        let occlusion = |rays: u32| {
+            let mut maps = bake_from_highpoly_udim(&mesh, None, size, size, 1, 1, 0.0, rays, 0, BAKE_MAP_AO, false);
+            maps.remove(&MeshMapKind::AmbientOcclusion).unwrap().data
+        };
+        let (few, every_texel) = (occlusion(16), occlusion(ENOUGH_RAYS));
+        assert!(difference(&few, &every_texel) < 0.03, "{}", difference(&few, &every_texel));
+        let covered = Texels::rasterize(&mesh, size, size, 1, 1).covered();
+        let largest = few.iter().zip(&every_texel).zip(&covered).filter(|(_, c)| **c != 0).map(|((a, b), _)| (a[0] - b[0]).abs());
+        assert!(largest.fold(0.0, f32::max) < 0.35, "a texel was left without its neighbours");
     }
 
     #[test]
