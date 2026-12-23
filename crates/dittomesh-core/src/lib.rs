@@ -52,6 +52,7 @@ pub mod selection;
 pub mod shapekeys;
 pub mod skin;
 pub mod subdiv;
+pub mod tangents;
 pub mod topology;
 pub mod undo;
 pub mod uv;

@@ -620,15 +620,19 @@ pub fn encode_exr_tex2d(tex: &Tex2D, use_half_float: bool) -> Vec<u8> {
 }
 
 /// Encodes an entire `PbrTextureSet` — **including ALL arbitrary Custom Channels** — into a single Multi-Channel OpenEXR!
+/// The set keeps V = 0 in its first row; the file keeps the top of the image (V = 1) there.
 pub fn encode_exr_pbr_set(set: &PbrTextureSet, depth: ColorDepth) -> Vec<u8> {
     let use_half = matches!(depth, ColorDepth::F16Half);
     let w = set.base_color.width;
     let h = set.base_color.height;
     let mut ch = BTreeMap::new();
+    fn top_down(tex: &Tex2D) -> impl Iterator<Item = &[f32; 4]> {
+        tex.data.chunks_exact(tex.width.max(1) as usize).rev().flatten()
+    }
     fn push_rgba(ch: &mut BTreeMap<String, Vec<f32>>, prefix: &str, tex: &Tex2D) {
         let n = tex.data.len();
         let (mut r, mut g, mut b, mut a) = (Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n));
-        for px in &tex.data { r.push(px[0]); g.push(px[1]); b.push(px[2]); a.push(px[3]); }
+        for px in top_down(tex) { r.push(px[0]); g.push(px[1]); b.push(px[2]); a.push(px[3]); }
         if prefix.is_empty() {
             ch.insert("R".into(), r); ch.insert("G".into(), g); ch.insert("B".into(), b); ch.insert("A".into(), a);
         } else {
@@ -639,10 +643,10 @@ pub fn encode_exr_pbr_set(set: &PbrTextureSet, depth: ColorDepth) -> Vec<u8> {
     push_rgba(&mut ch, "", &set.base_color);
     push_rgba(&mut ch, "normal", &set.normal);
     push_rgba(&mut ch, "emissive", &set.emissive);
-    ch.insert("metallic.Y".into(), set.metallic.data.iter().map(|p| p[0]).collect());
-    ch.insert("roughness.Y".into(), set.roughness.data.iter().map(|p| p[0]).collect());
-    ch.insert("height.Y".into(), set.height.data.iter().map(|p| p[0]).collect());
-    ch.insert("ao.Y".into(), set.ao.data.iter().map(|p| p[0]).collect());
+    ch.insert("metallic.Y".into(), top_down(&set.metallic).map(|p| p[0]).collect());
+    ch.insert("roughness.Y".into(), top_down(&set.roughness).map(|p| p[0]).collect());
+    ch.insert("height.Y".into(), top_down(&set.height).map(|p| p[0]).collect());
+    ch.insert("ao.Y".into(), top_down(&set.ao).map(|p| p[0]).collect());
     for (name, ctex) in &set.custom {
         push_rgba(&mut ch, name, ctex);
     }

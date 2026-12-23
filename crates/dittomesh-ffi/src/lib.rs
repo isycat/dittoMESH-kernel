@@ -5975,7 +5975,7 @@ pub unsafe extern "C" fn dm_mat_stack_export_png(
         6 => &out_set.ao,
         _ => &out_set.base_color,
     };
-    let bytes = dittomesh_core::image_io::encode_png(tex, bits16 != 0, srgb != 0);
+    let bytes = dittomesh_core::image_io::encode_png(&tex.flipped_v(), bits16 != 0, srgb != 0);
     into_boxed_c_bytes(bytes, out_len)
 })
 }
@@ -5999,7 +5999,7 @@ pub unsafe extern "C" fn dm_mat_stack_export_webp(
         6 => &out_set.ao,
         _ => &out_set.base_color,
     };
-    let bytes = dittomesh_core::image_io::encode_webp_lossless(tex, srgb != 0);
+    let bytes = dittomesh_core::image_io::encode_webp_lossless(&tex.flipped_v(), srgb != 0);
     into_boxed_c_bytes(bytes, out_len)
 })
 }
@@ -9534,7 +9534,7 @@ pub unsafe extern "C" fn dm_mat_stack_export_packed_png(
     catch_ffi_panic("dm_mat_stack_export_packed_png", FfiFallback::ffi_fallback(), || {
     if stack.is_null() { return std::ptr::null_mut(); }
     let tex = unsafe { (*stack).inner.build_packed_export_tex(preset_code) };
-    let bytes = dittomesh_core::image_io::encode_png(&tex, false, false);
+    let bytes = dittomesh_core::image_io::encode_png(&tex.flipped_v(), false, false);
     into_boxed_c_bytes(bytes, out_len)
 })
 }
@@ -9922,7 +9922,7 @@ pub unsafe extern "C" fn dm_mat_stack_export_udim_tile_png(
     let st = unsafe { &(*stack).inner };
     let Some(tex) = st.extract_udim_tile_tex(channel_code, tile_u, tile_v) else { return 0; };
     let srgb = channel_code == 0 || channel_code == 6;
-    let bytes = dittomesh_core::image_io::encode_png(&tex, false, srgb);
+    let bytes = dittomesh_core::image_io::encode_png(&tex.flipped_v(), false, srgb);
     if !out_ptr.is_null() && out_cap >= bytes.len() {
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_ptr, bytes.len()); }
     }

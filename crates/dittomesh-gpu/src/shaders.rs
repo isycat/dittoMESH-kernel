@@ -174,14 +174,16 @@ fn perturb_normal(n: vec3<f32>, dp1: vec3<f32>, dp2: vec3<f32>, duv1: vec2<f32>,
     let dp1perp = cross(n, dp1);
     let t = dp2perp * duv1.x + dp1perp * duv2.x;
     let b = dp2perp * duv1.y + dp1perp * duv2.y;
-    let max_len2 = max(dot(t, t), dot(b, b));
-    if (max_len2 <= 1e-24) {
+    // `t` and `b` follow the gradients of U and V. Turn them into the unit frame MikkTSpace uses, so
+    // stretched or sheared UVs do not change how strongly the map tilts the surface.
+    if (dot(t, t) <= 1e-24 || dot(b, b) <= 1e-24) {
         return n;
     }
-    let invmax = inverseSqrt(max_len2);
     let sign_p = select(1.0, -1.0, dot(n, cross(dp1, dp2)) < 0.0);
-    let scale = sign_p * invmax;
-    let tbn = mat3x3<f32>(t * scale, b * scale, n);
+    let bitangent = normalize(b * sign_p);
+    let handedness = select(1.0, -1.0, dot(n, cross(t, b)) < 0.0);
+    let tangent = cross(bitangent, n) * handedness;
+    let tbn = mat3x3<f32>(tangent, bitangent, n);
     return normalize(tbn * map_n);
 }
 

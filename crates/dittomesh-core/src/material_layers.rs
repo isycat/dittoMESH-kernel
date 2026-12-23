@@ -526,8 +526,7 @@ fn bake_mesh_maps_udim_with_target(
     let mut g_id = vec![[0.5f32, 0.5, 0.5, 1.0]; n_px];
     let mut cov = vec![0u8; n_px];
 
-    let corner_uvs = mesh.attrs.get_vec2(AttrDomain::Corner, semantic::UV0).filter(|u| u.len() == tc * 3);
-    let vert_uvs = mesh.attrs.get_vec2(AttrDomain::Vertex, semantic::UV0);
+    let tri_uvs = if mesh.has_uv0() { mesh.extract_triangle_uvs() } else { Vec::new() };
     let face_sets = match mesh.attrs.get(AttrDomain::Face, semantic::FACE_SET) {
         Some(AttrColumn::I32(v)) => Some(v.as_slice()),
         _ => None,
@@ -547,14 +546,8 @@ fn bake_mesh_maps_udim_with_target(
     for t in 0..tc {
         let tb = t * 3;
         let (a, b, c) = (g.tri_indices[tb] as usize, g.tri_indices[tb + 1] as usize, g.tri_indices[tb + 2] as usize);
-        let uvs = if let Some(cu) = corner_uvs {
-            [cu[tb], cu[tb + 1], cu[tb + 2]]
-        } else if let Some(vu) = vert_uvs {
-            if a >= vu.len() || b >= vu.len() || c >= vu.len() { continue; }
-            [vu[a], vu[b], vu[c]]
-        } else {
-            continue;
-        };
+        let Some(&[uv_a, uv_b, uv_c]) = tri_uvs.get(tb..tb + 3) else { continue };
+        let uvs = [uv_a, uv_b, uv_c];
         let [p0, p1, p2] = tri_uvs_to_atlas_px(uvs, w, h, udim_cols, udim_rows);
         let denom = (p1[1] - p2[1]) * (p0[0] - p2[0]) + (p2[0] - p1[0]) * (p0[1] - p2[1]);
         if denom.abs() < 1e-8 { continue; }
@@ -812,10 +805,13 @@ pub fn bake_tangent_normal_from_highpoly_udim(
     let mut out = Tex2D::new(w, h, [0.5, 0.5, 1.0, 1.0]);
     let mut g_pos = vec![[0.0f32; 3]; n_px];
     let mut g_nrm = vec![[0.0f32, 1.0, 0.0]; n_px];
-    let mut g_tan = vec![[1.0f32, 0.0, 0.0]; n_px];
+    let mut g_tan = vec![[1.0f32, 0.0, 0.0, 1.0]; n_px];
     let mut cov = vec![0u8; n_px];
-    let corner_uvs = low_mesh.attrs.get_vec2(AttrDomain::Corner, semantic::UV0).filter(|u| u.len() == tc * 3);
-    let vert_uvs = low_mesh.attrs.get_vec2(AttrDomain::Vertex, semantic::UV0);
+    if !low_mesh.has_uv0() {
+        return out;
+    }
+    let tri_uvs = low_mesh.extract_triangle_uvs();
+    let tangents = crate::tangents::corner_tangents(g, &tri_uvs);
 
     struct NormalBakeTri {
         pa: [f32; 3],
@@ -824,7 +820,9 @@ pub fn bake_tangent_normal_from_highpoly_udim(
         na: [f32; 3],
         nb: [f32; 3],
         nc: [f32; 3],
-        tri_t: [f32; 3],
+        ta: [f32; 4],
+        tb: [f32; 4],
+        tc: [f32; 4],
         p0: [f32; 2],
         p1: [f32; 2],
         p2: [f32; 2],
@@ -839,30 +837,10 @@ pub fn bake_tangent_normal_from_highpoly_udim(
     for t in 0..tc {
         let tb = t * 3;
         let (a, b, c) = (g.tri_indices[tb] as usize, g.tri_indices[tb + 1] as usize, g.tri_indices[tb + 2] as usize);
-        let uvs = if let Some(cu) = corner_uvs {
-            [cu[tb], cu[tb + 1], cu[tb + 2]]
-        } else if let Some(vu) = vert_uvs {
-            if a >= vu.len() || b >= vu.len() || c >= vu.len() { continue; }
-            [vu[a], vu[b], vu[c]]
-        } else {
-            continue;
-        };
+        let uvs = [tri_uvs[tb], tri_uvs[tb + 1], tri_uvs[tb + 2]];
         let [p0, p1, p2] = tri_uvs_to_atlas_px(uvs, w, h, udim_cols, udim_rows);
         let denom = (p1[1] - p2[1]) * (p0[0] - p2[0]) + (p2[0] - p1[0]) * (p0[1] - p2[1]);
         if denom.abs() < 1e-8 { continue; }
-        let e1 = [g.px[b] - g.px[a], g.py[b] - g.py[a], g.pz[b] - g.pz[a]];
-        let e2 = [g.px[c] - g.px[a], g.py[c] - g.py[a], g.pz[c] - g.pz[a]];
-        let du1 = uvs[1][0] - uvs[0][0];
-        let dv1 = uvs[1][1] - uvs[0][1];
-        let du2 = uvs[2][0] - uvs[0][0];
-        let dv2 = uvs[2][1] - uvs[0][1];
-        let f_det = du1 * dv2 - du2 * dv1;
-        let inv_f = if f_det.abs() > 1e-8 { 1.0 / f_det } else { 0.0 };
-        let tri_t = [
-            inv_f * (dv2 * e1[0] - dv1 * e2[0]),
-            inv_f * (dv2 * e1[1] - dv1 * e2[1]),
-            inv_f * (dv2 * e1[2] - dv1 * e2[2]),
-        ];
         tris.push(NormalBakeTri {
             pa: [g.px[a], g.py[a], g.pz[a]],
             pb: [g.px[b], g.py[b], g.pz[b]],
@@ -870,7 +848,9 @@ pub fn bake_tangent_normal_from_highpoly_udim(
             na: [g.nx[a], g.ny[a], g.nz[a]],
             nb: [g.nx[b], g.ny[b], g.nz[b]],
             nc: [g.nx[c], g.ny[c], g.nz[c]],
-            tri_t,
+            ta: tangents[tb],
+            tb: tangents[tb + 1],
+            tc: tangents[tb + 2],
             p0,
             p1,
             p2,
@@ -892,7 +872,7 @@ pub fn bake_tangent_normal_from_highpoly_udim(
     parallel_for(n_bands, 1, |b0, b1| unsafe {
         let dpos = gp_p as *mut [f32; 3];
         let dnrm = gn_p as *mut [f32; 3];
-        let dtan = gt_p as *mut [f32; 3];
+        let dtan = gt_p as *mut [f32; 4];
         let dcov = cv_p as *mut u8;
         let band_y0 = (b0 * band_h) as u32;
         let band_y1 = ((b1 * band_h).min(h as usize)).saturating_sub(1) as u32;
@@ -920,12 +900,18 @@ pub fn bake_tangent_normal_from_highpoly_udim(
                         tri.pa[1] * l0 + tri.pb[1] * l1 + tri.pc[1] * l2,
                         tri.pa[2] * l0 + tri.pb[2] * l1 + tri.pc[2] * l2,
                     ];
-                    *dnrm.add(idx) = normalize3([
+                    // Kept as interpolated: the decode in `encode_tangent_normal` does not normalize them either.
+                    *dnrm.add(idx) = [
                         tri.na[0] * l0 + tri.nb[0] * l1 + tri.nc[0] * l2,
                         tri.na[1] * l0 + tri.nb[1] * l1 + tri.nc[1] * l2,
                         tri.na[2] * l0 + tri.nb[2] * l1 + tri.nc[2] * l2,
-                    ]);
-                    *dtan.add(idx) = tri.tri_t;
+                    ];
+                    *dtan.add(idx) = [
+                        tri.ta[0] * l0 + tri.tb[0] * l1 + tri.tc[0] * l2,
+                        tri.ta[1] * l0 + tri.tb[1] * l1 + tri.tc[1] * l2,
+                        tri.ta[2] * l0 + tri.tb[2] * l1 + tri.tc[2] * l2,
+                        tri.ta[3],
+                    ];
                 }
             }
         }
@@ -946,8 +932,9 @@ pub fn bake_tangent_normal_from_highpoly_udim(
                     continue;
                 }
                 let pos = g_pos[idx];
-                let n = g_nrm[idx];
-                let tri_t = g_tan[idx];
+                let raw_n = g_nrm[idx];
+                let n = normalize3(raw_n);
+                let t = g_tan[idx];
                 let orig = [pos[0] + n[0] * cage, pos[1] + n[1] * cage, pos[2] + n[2] * cage];
                 let dir = [-n[0], -n[1], -n[2]];
                 let hit = high_bvh.raycast(high_geom, orig, dir, max_ray).or_else(|| {
@@ -969,23 +956,10 @@ pub fn bake_tangent_normal_from_highpoly_udim(
                         high_geom.ny[ha] * hw0 + high_geom.ny[hb] * hw1 + high_geom.ny[hc] * hw2,
                         high_geom.nz[ha] * hw0 + high_geom.nz[hb] * hw1 + high_geom.nz[hc] * hw2,
                     ]);
-                    let ndt = n[0] * tri_t[0] + n[1] * tri_t[1] + n[2] * tri_t[2];
-                    let t_orth = {
-                        let rx = tri_t[0] - n[0] * ndt;
-                        let ry = tri_t[1] - n[1] * ndt;
-                        let rz = tri_t[2] - n[2] * ndt;
-                        if rx * rx + ry * ry + rz * rz > 1e-8 {
-                            normalize3([rx, ry, rz])
-                        } else {
-                            let ref_v = if n[1].abs() < 0.9 { [0.0, 1.0, 0.0] } else { [1.0, 0.0, 0.0] };
-                            normalize3(cross3(ref_v, n))
-                        }
+                    let Some([tx, ty, tz]) = crate::tangents::encode_tangent_normal(hn, raw_n, [t[0], t[1], t[2]], t[3]) else {
+                        continue;
                     };
-                    let b_orth = cross3(n, t_orth);
-                    let tx = hn[0] * t_orth[0] + hn[1] * t_orth[1] + hn[2] * t_orth[2];
-                    let ty = (hn[0] * b_orth[0] + hn[1] * b_orth[1] + hn[2] * b_orth[2]) * y_sign;
-                    let tz = (hn[0] * n[0] + hn[1] * n[1] + hn[2] * n[2]).max(0.0);
-                    let tn = normalize3([tx, ty, tz]);
+                    let tn = normalize3([tx, ty * y_sign, tz.max(0.0)]);
                     *dout.add(idx) = [tn[0] * 0.5 + 0.5, tn[1] * 0.5 + 0.5, tn[2] * 0.5 + 0.5, 1.0];
                 }
             }

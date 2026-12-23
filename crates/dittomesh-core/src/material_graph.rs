@@ -326,6 +326,15 @@ impl Tex2D {
         }
     }
 
+    /// Rows in the opposite order. `Tex2D` keeps V = 0 in the first row, image files keep V = 1 there.
+    pub fn flipped_v(&self) -> Self {
+        let mut data = Vec::with_capacity(self.data.len());
+        for row in self.data.chunks_exact(self.width.max(1) as usize).rev() {
+            data.extend_from_slice(row);
+        }
+        Self { width: self.width, height: self.height, data }
+    }
+
     pub fn empty(width: u32, height: u32) -> Self {
         Self {
             width: width.max(1),

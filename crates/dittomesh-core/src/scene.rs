@@ -3014,6 +3014,11 @@ impl Mesh {
             || self.attrs.uv0_vertex().is_some_and(|u| !u.is_empty())
     }
 
+    /// Whether the mesh has any `UV0`, per corner or per vertex.
+    pub fn has_uv0(&self) -> bool {
+        self.attrs.uv0_corner().is_some_and(|u| !u.is_empty()) || self.attrs.uv0_vertex().is_some_and(|u| !u.is_empty())
+    }
+
     /// Expands corner-domain or vertex-domain `UV0` into an exact per-triangle-corner `Vec<[f32; 2]>`
     /// (length `tri_count * 3`), preserving UV seams cleanly across triangulated quads and n-gons.
     pub fn extract_triangle_uvs(&self) -> Vec<[f32; 2]> {

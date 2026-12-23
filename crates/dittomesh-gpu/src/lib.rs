@@ -2687,6 +2687,80 @@ mod tests {
         assert!(dot > 0.0, "height normal map must shade like the real raised surface, not inverted (correlation={dot})");
     }
 
+    /// The viewport has to turn a baked map back into the high-poly normal, whatever the UVs do.
+    #[test]
+    fn baked_normal_map_shows_the_high_poly_normal_on_any_uv_layout() {
+        use dittomesh_core::attr::{AttrColumn, AttrDomain, semantic};
+        let Ok(mut gpu) = GpuViewport::new() else {
+            return;
+        };
+        let tex = 128u32;
+        let count = (tex * tex) as usize;
+        let (w, h) = (96u32, 96u32);
+        let tilt = [0.4f32, 0.25, 0.8818];
+        type UvMap = fn(f32, f32) -> [f32; 2];
+        let layouts: [(&str, UvMap); 6] = [
+            ("upright", |u, v| [u, v]),
+            ("mirrored in U", |u, v| [1.0 - u, v]),
+            ("mirrored in V", |u, v| [u, 1.0 - v]),
+            ("mirrored in both", |u, v| [1.0 - u, 1.0 - v]),
+            ("stretched", |u, v| [u * 0.25, v]),
+            ("sheared", |u, v| [u * 0.5 + v * 0.5, v]),
+        ];
+        for (case, (label, uv_of)) in layouts.into_iter().enumerate() {
+            let pos = [-1.0, -1.0, 0.0, 1.0, -1.0, 0.0, 1.0, 1.0, 0.0, -1.0, 1.0, 0.0f32];
+            let uvs = vec![uv_of(0.0, 0.0), uv_of(1.0, 0.0), uv_of(1.0, 1.0), uv_of(0.0, 1.0)];
+            let mut low = dittomesh_core::Mesh::from_triangles("Low", &pos, &[0, 1, 2, 0, 2, 3]);
+            low.attrs.columns.insert((AttrDomain::Vertex, semantic::UV0.to_string()), AttrColumn::Vec2(uvs));
+            let mut high = low.clone();
+            for v in 0..4 {
+                (high.geom.nx[v], high.geom.ny[v], high.geom.nz[v]) = (tilt[0], tilt[1], tilt[2]);
+            }
+            high.geom.recompute_aabb();
+            high.ensure_ray_bvh();
+            let map = dittomesh_core::material_layers::bake_tangent_normal_from_highpoly(
+                &low, &high.geom, &high.ray_bvh, tex, tex, 0.1, 8,
+            );
+            let mut stack = dittomesh_core::MaterialLayerStack::new(tex, tex);
+            stack.add_fill_layer("Base", [0.7, 0.7, 0.7, 1.0], 0.0, 0.5, 0.5);
+            stack.set_mesh_maps([(dittomesh_core::MeshMapKind::TangentNormal, map)].into_iter().collect());
+            stack.evaluate_full();
+            let (mut base, mut aorm, mut nrm) = (vec![0u32; count], vec![0u32; count], vec![0u32; count]);
+            stack.pack_dirty_pbr_argb_flipped(&mut base, &mut aorm, Some(&mut nrm), None, true);
+            let key = 700 + case as u64 * 3;
+            assert!(gpu.upload_texture_bgra(key, tex, tex, &base, 1));
+            assert!(gpu.upload_texture_bgra(key + 1, tex, tex, &aorm, 1));
+            assert!(gpu.upload_texture_bgra(key + 2, tex, tex, &nrm, 1));
+            let mut scene = Scene::new();
+            let id = scene.add_mesh(low);
+            let slot = GpuMaterialSlot {
+                base_tex_key: key,
+                aorm_tex_key: key + 1,
+                emissive_tex_key: 0,
+                normal_tex_key: key + 2,
+                openpbr_tex_key: 0,
+                udim_cols: 1,
+                udim_rows: 1,
+            };
+            let draw = [GpuMeshDraw { mesh_id: id, selected: 0, opacity: 1.0, slots_ptr: &slot, slot_count: 1, _pad: 0 }];
+            let mut desc = test_frame_desc(w, h, [0.0, 0.0, 2.8]);
+            desc.show_grid = 0;
+            desc.shading_mode = 0;
+            desc.channel_solo = 2; // the final normal, as a colour
+            let mut out = vec![0u8; (w * h * 4) as usize];
+            gpu.render_frame(&mut scene, &desc, &draw, &GpuOverlayDesc::default(), &mut out).unwrap();
+            for (x, y) in [(w / 2 + 9, h / 2 - 5), (w / 2 - 12, h / 2 + 7)] {
+                let i = ((y * w + x) * 4) as usize;
+                // Bytes are BGRA.
+                let n = [out[i + 2], out[i + 1], out[i]].map(|c| c as f32 / 127.5 - 1.0);
+                let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+                let cos = (n[0] * tilt[0] + n[1] * tilt[1] + n[2] * tilt[2]) / len;
+                let off = cos.clamp(-1.0, 1.0).acos().to_degrees();
+                assert!(off < 1.5, "{label}: {off} degrees off, shown {n:?}, expected {tilt:?}");
+            }
+        }
+    }
+
     #[test]
     fn height_bump_shades_raised_on_positive_and_mirrored_uv_islands() {
         let Ok(mut gpu) = GpuViewport::new() else {

@@ -160,7 +160,58 @@ fn json_escape(s: &str) -> String {
 // 1. Full glTF 2.0 `.glb` Export & Import (Mesh + Skeleton + Skin + RigActions!)
 // ============================================================================
 
-/// Exports a full **glTF 2.0 `.glb`** containing Mesh (`POSITION`, `NORMAL`, `TEXCOORD_0`, `COLOR_0`,
+/// The vertex buffer glTF needs: one UV and one tangent per vertex. A vertex on a UV seam or between
+/// mirrored islands is repeated; the copies follow the original vertices.
+struct GltfVertices {
+    /// Mesh vertex behind each exported vertex. The first `vertex_count` entries are the mesh's own.
+    source: Vec<u32>,
+    indices: Vec<u32>,
+    /// UVs with V up, as in the mesh.
+    uvs: Option<Vec<[f32; 2]>>,
+    tangents: Option<Vec<[f32; 4]>>,
+}
+
+fn gltf_vertices(mesh: &Mesh) -> GltfVertices {
+    let g = &mesh.geom;
+    let vc = g.vertex_count();
+    let mut source: Vec<u32> = (0..vc as u32).collect();
+    let mut indices = g.tri_indices.clone();
+    if !mesh.has_uv0() || indices.is_empty() {
+        return GltfVertices { source, indices, uvs: None, tangents: None };
+    }
+    let tri_uvs = mesh.extract_triangle_uvs();
+    let corner_tangents = crate::tangents::corner_tangents(g, &tri_uvs);
+    // A vertex no triangle uses keeps these.
+    let mut uvs = vec![[0.0f32; 2]; vc];
+    let mut tangents: Vec<[f32; 4]> = (0..vc)
+        .map(|v| {
+            let t = crate::tangents::any_tangent([g.nx[v], g.ny[v], g.nz[v]]);
+            [t[0], t[1], t[2], 1.0]
+        })
+        .collect();
+    let bits = |uv: [f32; 2], t: [f32; 4]| [uv[0], uv[1], t[0], t[1], t[2], t[3]].map(f32::to_bits);
+    let mut used = vec![false; vc];
+    let mut copies: std::collections::HashMap<(u32, [u32; 6]), u32> = std::collections::HashMap::new();
+    for (corner, index) in indices.iter_mut().enumerate() {
+        let v = *index as usize;
+        let (uv, t) = (tri_uvs[corner], corner_tangents[corner]);
+        if !used[v] {
+            used[v] = true;
+            uvs[v] = uv;
+            tangents[v] = t;
+        } else if bits(uvs[v], tangents[v]) != bits(uv, t) {
+            *index = *copies.entry((v as u32, bits(uv, t))).or_insert_with(|| {
+                source.push(v as u32);
+                uvs.push(uv);
+                tangents.push(t);
+                source.len() as u32 - 1
+            });
+        }
+    }
+    GltfVertices { source, indices, uvs: Some(uvs), tangents: Some(tangents) }
+}
+
+/// Exports a full **glTF 2.0 `.glb`** containing Mesh (`POSITION`, `NORMAL`, `TANGENT`, `TEXCOORD_0`, `COLOR_0`,
 /// `JOINTS_0`, `WEIGHTS_0`), optional **`Skeleton` hierarchy + Inverse Bind Matrices**, and **`RigAction` animations**!
 pub fn export_glb_scene(mesh: &Mesh, skeleton: Option<&Skeleton>, actions: &[RigAction]) -> Vec<u8> {
     export_glb_scene_with_pbr(mesh, skeleton, actions, None, false)
@@ -176,8 +227,11 @@ pub fn export_glb_scene_with_pbr(
     use_webp: bool,
 ) -> Vec<u8> {
     let g = &mesh.geom;
-    let vc = g.vertex_count();
-    let ic = g.tri_indices.len();
+    let mesh_vc = g.vertex_count();
+    let verts = gltf_vertices(mesh);
+    let source = || verts.source.iter().map(|&v| v as usize);
+    let vc = verts.source.len();
+    let ic = verts.indices.len();
     let mut bin: Vec<u8> = Vec::with_capacity(vc * 64 + ic * 4 + 4096);
     let mut bvs: Vec<String> = Vec::new();
     let mut accs: Vec<String> = Vec::new();
@@ -197,7 +251,7 @@ pub fn export_glb_scene_with_pbr(
 
     // 0. Indices (u32 SCALAR)
     let mut idx_bytes = Vec::with_capacity(ic * 4);
-    for &i in &g.tri_indices { idx_bytes.extend_from_slice(&i.to_le_bytes()); }
+    for &i in &verts.indices { idx_bytes.extend_from_slice(&i.to_le_bytes()); }
     let bv_idx = push_bv(&mut bin, &mut bvs, &idx_bytes, Some(34963));
     let acc_idx = accs.len();
     accs.push(format!("{{\"bufferView\":{bv_idx},\"componentType\":5125,\"count\":{ic},\"type\":\"SCALAR\"}}"));
@@ -205,7 +259,7 @@ pub fn export_glb_scene_with_pbr(
     // 1. Positions (VEC3 f32 + min/max)
     let mut pos_bytes = Vec::with_capacity(vc * 12);
     let (mut mn, mut mx) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
-    for v in 0..vc {
+    for v in source() {
         let p = [g.px[v], g.py[v], g.pz[v]];
         for k in 0..3 { mn[k] = mn[k].min(p[k]); mx[k] = mx[k].max(p[k]); pos_bytes.extend_from_slice(&p[k].to_le_bytes()); }
     }
@@ -219,7 +273,7 @@ pub fn export_glb_scene_with_pbr(
 
     // 2. Normals (VEC3 f32)
     let mut nrm_bytes = Vec::with_capacity(vc * 12);
-    for v in 0..vc {
+    for v in source() {
         for val in [g.nx.get(v).copied().unwrap_or(0.0), g.ny.get(v).copied().unwrap_or(1.0), g.nz.get(v).copied().unwrap_or(0.0)] {
             nrm_bytes.extend_from_slice(&val.to_le_bytes());
         }
@@ -230,23 +284,29 @@ pub fn export_glb_scene_with_pbr(
 
     let mut prim_attrs = vec![format!("\"POSITION\":{acc_pos}"), format!("\"NORMAL\":{acc_nrm}")];
 
-    // 3. Optional UV0
-    if let Some(uvs) = mesh.attrs.get_vec2(AttrDomain::Vertex, semantic::UV0) {
-        if uvs.len() == vc {
-            let mut b = Vec::with_capacity(vc * 8);
-            for uv in uvs { b.extend_from_slice(&uv[0].to_le_bytes()); b.extend_from_slice(&uv[1].to_le_bytes()); }
-            let bv = push_bv(&mut bin, &mut bvs, &b, Some(34962));
-            let acc = accs.len();
-            accs.push(format!("{{\"bufferView\":{bv},\"componentType\":5126,\"count\":{vc},\"type\":\"VEC2\"}}"));
-            prim_attrs.push(format!("\"TEXCOORD_0\":{acc}"));
-        }
+    // 3. Optional UV0 (glTF counts V downwards) and MikkTSpace tangents. With V up in `uvs`, the
+    //    bitangent `w * cross(normal, tangent)` points to the top of the image, as glTF expects.
+    if let (Some(uvs), Some(tangents)) = (&verts.uvs, &verts.tangents) {
+        let mut b = Vec::with_capacity(vc * 8);
+        for uv in uvs { b.extend_from_slice(&uv[0].to_le_bytes()); b.extend_from_slice(&(1.0 - uv[1]).to_le_bytes()); }
+        let bv = push_bv(&mut bin, &mut bvs, &b, Some(34962));
+        let acc = accs.len();
+        accs.push(format!("{{\"bufferView\":{bv},\"componentType\":5126,\"count\":{vc},\"type\":\"VEC2\"}}"));
+        prim_attrs.push(format!("\"TEXCOORD_0\":{acc}"));
+
+        let mut b = Vec::with_capacity(vc * 16);
+        for t in tangents { for c in t { b.extend_from_slice(&c.to_le_bytes()); } }
+        let bv = push_bv(&mut bin, &mut bvs, &b, Some(34962));
+        let acc = accs.len();
+        accs.push(format!("{{\"bufferView\":{bv},\"componentType\":5126,\"count\":{vc},\"type\":\"VEC4\"}}"));
+        prim_attrs.push(format!("\"TANGENT\":{acc}"));
     }
 
     // 4. Optional COLOR_0
     if let Some(cols) = mesh.attrs.get_vec4(AttrDomain::Vertex, semantic::COLOR0) {
-        if cols.len() == vc {
+        if cols.len() == mesh_vc {
             let mut b = Vec::with_capacity(vc * 16);
-            for c in cols { for k in 0..4 { b.extend_from_slice(&c[k].to_le_bytes()); } }
+            for v in source() { for k in 0..4 { b.extend_from_slice(&cols[v][k].to_le_bytes()); } }
             let bv = push_bv(&mut bin, &mut bvs, &b, Some(34962));
             let acc = accs.len();
             accs.push(format!("{{\"bufferView\":{bv},\"componentType\":5126,\"count\":{vc},\"type\":\"VEC4\"}}"));
@@ -259,16 +319,16 @@ pub fn export_glb_scene_with_pbr(
         mesh.attrs.get(AttrDomain::Vertex, semantic::SKIN_INDICES4),
         mesh.attrs.get_vec4(AttrDomain::Vertex, semantic::SKIN_WEIGHTS4),
     ) {
-        (Some(AttrColumn::U16x4(ji)), Some(wi)) if ji.len() == vc && wi.len() == vc => {
+        (Some(AttrColumn::U16x4(ji)), Some(wi)) if ji.len() == mesh_vc && wi.len() == mesh_vc => {
             let mut jb = Vec::with_capacity(vc * 8);
-            for j in ji { for k in 0..4 { jb.extend_from_slice(&j[k].to_le_bytes()); } }
+            for v in source() { for k in 0..4 { jb.extend_from_slice(&ji[v][k].to_le_bytes()); } }
             let bv_j = push_bv(&mut bin, &mut bvs, &jb, Some(34962));
             let acc_j = accs.len();
             accs.push(format!("{{\"bufferView\":{bv_j},\"componentType\":5123,\"count\":{vc},\"type\":\"VEC4\"}}"));
             prim_attrs.push(format!("\"JOINTS_0\":{acc_j}"));
 
             let mut wb = Vec::with_capacity(vc * 16);
-            for w in wi { for k in 0..4 { wb.extend_from_slice(&w[k].to_le_bytes()); } }
+            for v in source() { for k in 0..4 { wb.extend_from_slice(&wi[v][k].to_le_bytes()); } }
             let bv_w = push_bv(&mut bin, &mut bvs, &wb, Some(34962));
             let acc_w = accs.len();
             accs.push(format!("{{\"bufferView\":{bv_w},\"componentType\":5126,\"count\":{vc},\"type\":\"VEC4\"}}"));
@@ -413,10 +473,11 @@ pub fn export_glb_scene_with_pbr(
     if let Some(set) = pbr {
         let mime = if use_webp { "image/webp" } else { "image/png" };
         let encode_img = |tex: &Tex2D, srgb: bool| -> Vec<u8> {
+            let tex = tex.flipped_v();
             if use_webp {
-                image_io::encode_webp_lossless(tex, srgb)
+                image_io::encode_webp_lossless(&tex, srgb)
             } else {
-                image_io::encode_png(tex, false, srgb)
+                image_io::encode_png(&tex, false, srgb)
             }
         };
         let mut img_entries: Vec<String> = Vec::new();
@@ -657,7 +718,7 @@ pub fn import_glb_scene(bytes: &[u8]) -> Result<SceneAsset, String> {
     if let Some(ua) = attrs.get("TEXCOORD_0").and_then(Json::as_usize) {
         if let Ok(uvs) = read_f32s(ua, 2) {
             if uvs.len() == vc * 2 {
-                let v2: Vec<[f32; 2]> = (0..vc).map(|i| [uvs[i * 2], uvs[i * 2 + 1]]).collect();
+                let v2: Vec<[f32; 2]> = (0..vc).map(|i| [uvs[i * 2], 1.0 - uvs[i * 2 + 1]]).collect(); // V up
                 mesh.attrs.columns.insert((AttrDomain::Vertex, semantic::UV0.to_string()), AttrColumn::Vec2(v2));
             }
         }
@@ -849,13 +910,14 @@ pub fn import_glb_scene(bytes: &[u8]) -> Result<SceneAsset, String> {
             return None;
         }
         let img_bytes = &bin[off..end];
-        if image_io::is_webp(img_bytes) {
+        let tex = if image_io::is_webp(img_bytes) {
             image_io::decode_webp(img_bytes, decode_srgb).ok()
         } else if img_bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
             image_io::decode_png(img_bytes, decode_srgb).ok()
         } else {
             None
-        }
+        };
+        tex.map(|t| t.flipped_v())
     };
 
     if let Some(mats) = root.get("materials").and_then(Json::as_arr) {
@@ -1023,15 +1085,19 @@ pub fn export_usda(mesh: &Mesh, skeleton: Option<&Skeleton>) -> String {
         out.push_str(&format!("({}, {}, {})", g.nx[v], g.ny[v], g.nz[v]));
     }
     out.push_str("] (\n            interpolation = \"vertex\"\n        )\n");
-    if let Some(uvs) = mesh.attrs.get_vec2(AttrDomain::Vertex, semantic::UV0) {
-        if uvs.len() == vc {
-            out.push_str("        texCoord2f[] primvars:st = [");
-            for (v, uv) in uvs.iter().enumerate() {
-                if v > 0 { out.push_str(", "); }
-                out.push_str(&format!("({}, {})", uv[0], uv[1]));
-            }
-            out.push_str("] (\n            interpolation = \"vertex\"\n        )\n");
+    // Per corner when the mesh has corner UVs: per-vertex UVs cannot hold a seam.
+    let per_vertex = || mesh.attrs.uv0_vertex().filter(|u| u.len() == vc).map(<[_]>::to_vec);
+    let st = match mesh.attrs.uv0_corner() {
+        Some(c) if !c.is_empty() => Some((mesh.extract_triangle_uvs(), "faceVarying")),
+        _ => per_vertex().map(|u| (u, "vertex")),
+    };
+    if let Some((uvs, interpolation)) = st {
+        out.push_str("        texCoord2f[] primvars:st = [");
+        for (i, uv) in uvs.iter().enumerate() {
+            if i > 0 { out.push_str(", "); }
+            out.push_str(&format!("({}, {})", uv[0], uv[1]));
         }
+        out.push_str(&format!("] (\n            interpolation = \"{interpolation}\"\n        )\n"));
     }
     out.push_str("    }\n");
     if let Some(skel) = skeleton {
@@ -1108,7 +1174,16 @@ pub fn import_usda(src: &str) -> Result<SceneAsset, String> {
     let mut mesh = Mesh::from_polygons("UsdMesh", &verts, &offsets, &flat);
     if let Some(uv_raw) = extract_bracket("primvars:st") {
         let uvs = parse_nums(&uv_raw);
-        if uvs.len() == verts.len() * 2 {
+        let after = src.find("primvars:st").and_then(|p| src[p..].find(']').map(|e| &src[p + e..])).unwrap_or("");
+        let per_corner = after
+            .strip_prefix(']')
+            .and_then(|a| a.trim_start().strip_prefix('('))
+            .and_then(|a| a.split(')').next())
+            .is_some_and(|meta| meta.contains("faceVarying"));
+        if per_corner && uvs.len() == flat.len() * 2 {
+            let corners: Vec<[f32; 2]> = uvs.chunks_exact(2).map(|c| [c[0], c[1]]).collect();
+            attach_polygon_corner_uvs(&mut mesh, verts.len(), &offsets, &flat, &corners);
+        } else if uvs.len() == verts.len() * 2 {
             let v2: Vec<[f32; 2]> = uvs.chunks_exact(2).map(|c| [c[0], c[1]]).collect();
             mesh.attrs.columns.insert((AttrDomain::Vertex, semantic::UV0.to_string()), AttrColumn::Vec2(v2));
         }
@@ -1289,7 +1364,7 @@ fn expand_polygon_corner_uvs_to_triangles(
     tri_uvs
 }
 
-fn attach_fbx_uvs(
+fn attach_polygon_corner_uvs(
     mesh: &mut Mesh,
     vert_count: usize,
     offsets: &[u32],
@@ -1442,7 +1517,7 @@ pub fn import_fbx_ascii(src: &str) -> Result<SceneAsset, String> {
     }
     let mut mesh = Mesh::from_polygons("FbxMesh", &verts, &offsets, &flat);
     if !uv_raw.is_empty() {
-        attach_fbx_uvs(&mut mesh, verts.len(), &offsets, &flat, &corner_uvs);
+        attach_polygon_corner_uvs(&mut mesh, verts.len(), &offsets, &flat, &corner_uvs);
     }
 
     // Parse any `Model::..., "LimbNode"` entries into a `Skeleton`.
@@ -2234,7 +2309,7 @@ pub fn import_fbx_binary(bytes: &[u8]) -> Result<SceneAsset, String> {
     }
     let mut mesh = Mesh::from_polygons("FbxBinMesh", &all_verts, &offsets, &flat);
     if has_any_uv && corner_uvs.len() == flat.len() {
-        attach_fbx_uvs(&mut mesh, all_verts.len(), &offsets, &flat, &corner_uvs);
+        attach_polygon_corner_uvs(&mut mesh, all_verts.len(), &offsets, &flat, &corner_uvs);
     }
     if !face_mat_ids.is_empty() && face_mat_ids.len() == mesh.topo.as_ref().map_or(0, |t| t.face_alive.len()) {
         mesh.attrs.columns.insert((AttrDomain::Face, semantic::MATERIAL_SLOT.to_string()), AttrColumn::I32(face_mat_ids));
