@@ -59,6 +59,7 @@ pub mod mesh_bake;
 pub mod tangents;
 pub mod baked_map;
 mod rect_tex;
+mod surface_map;
 mod tile_blend;
 pub mod tiled_tex;
 pub mod topology;

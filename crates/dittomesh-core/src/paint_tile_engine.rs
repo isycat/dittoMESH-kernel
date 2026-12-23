@@ -1,10 +1,8 @@
 //! Sparse 64×64 dirty-tile grid and multi-threaded tile-binned 3D ribbon rasterizer helpers
 //! for O(touched_tiles) PBR painting, compositing, normal synthesis, seam blending, and packing.
 
-use crate::attr::{AttrDomain, AttributeStore, semantic};
 use crate::geometry::GeometryStore;
-use crate::material_layers::{PbrChannelMask, tri_uvs_to_atlas_px};
-use crate::ray_bvh::RayBvh;
+use crate::material_layers::PbrChannelMask;
 
 pub const DIRTY_TILE_SIZE: u32 = 64;
 pub const DIRTY_TILE_SHIFT: u32 = 6;
@@ -566,18 +564,6 @@ impl BelowLayerCache {
     }
 }
 
-/// Reusable zero-allocation scratch buffers for multi-threaded tile-binned 3D ribbon painting.
-#[derive(Debug, Default, Clone)]
-pub struct RibbonScratch {
-    pub tri_seen: Vec<u64>,
-    pub cand_tris: Vec<u32>,
-    pub query_buf: Vec<u32>,
-    pub tile_bins: Vec<(u32, u32)>,
-    pub active_tiles: Vec<(u32, usize, usize)>,
-    pub tile_hits: Vec<u32>,
-    pub tile_px_bounds: Vec<[u8; 4]>,
-}
-
 /// A triangle's own unit normal, on the side its vertices' normals are on whichever way it is wound, or zero if it has no area.
 ///
 /// The vertices of a hard edge share one smoothed normal that can point away from the camera while the flat face beside it
@@ -597,214 +583,10 @@ pub(crate) fn triangle_normal(geom: &GeometryStore, a: usize, b: usize, c: usize
     [n[0] * k, n[1] * k, n[2] * k]
 }
 
-/// Bins all mesh triangles overlapping a ribbon of 3D brush spheres (`centers`, `radius`)
-/// into 64×64 UV tiles so worker threads can rasterize each tile in parallel with zero locks!
-#[allow(clippy::too_many_arguments)]
-pub fn bin_ribbon_triangles_by_uv_tile(
-    geom: &GeometryStore,
-    attrs: &AttributeStore,
-    precomputed_tri_uvs: Option<&[[f32; 2]]>,
-    ray_bvh: Option<&RayBvh>,
-    pbvh: Option<&crate::pbvh::Pbvh>,
-    w: u32,
-    h: u32,
-    udim_cols: u32,
-    udim_rows: u32,
-    face_group_filter: Option<i32>,
-    sym_groups: &[&[[f32; 3]]],
-    radius: f32,
-    front_face_normal: Option<[f32; 3]>,
-    front_face_min_dot: f32,
-    scratch: &mut RibbonScratch,
-) {
-    scratch.cand_tris.clear();
-    scratch.tile_bins.clear();
-    scratch.active_tiles.clear();
-
-    let tc = geom.tri_count();
-    if tc == 0 || sym_groups.is_empty() || !radius.is_finite() {
-        return;
-    }
-    let corner_uvs = precomputed_tri_uvs
-        .filter(|u| u.len() == tc * 3)
-        .or_else(|| attrs.get_vec2(AttrDomain::Corner, semantic::UV0).filter(|u| u.len() == tc * 3));
-    let vert_uvs = attrs.get_vec2(AttrDomain::Vertex, semantic::UV0);
-    if corner_uvs.is_none() && vert_uvs.is_none() {
-        return;
-    }
-    let face_sets = if face_group_filter.is_some() {
-        attrs.get_i32(AttrDomain::Face, semantic::FACE_SET)
-    } else {
-        None
-    };
-
-    let words = (tc + 63) >> 6;
-    if scratch.tri_seen.len() < words {
-        scratch.tri_seen.resize(words, 0);
-    }
-
-    let r = radius.max(1e-5);
-    let tile_cols = (w + DIRTY_TILE_SIZE - 1) >> DIRTY_TILE_SHIFT;
-    let tile_rows = (h + DIRTY_TILE_SIZE - 1) >> DIRTY_TILE_SHIFT;
-    let mut pbvh_leaves: Vec<u32> = Vec::new();
-
-    // 1. Gather unique candidate triangles across all symmetry ribbon groups using ONE BVH/PBVH sphere query per group!
-    for group in sym_groups {
-        if group.is_empty() {
-            continue;
-        }
-        let mut gmin = [f32::INFINITY; 3];
-        let mut gmax = [f32::NEG_INFINITY; 3];
-        for c in *group {
-            for k in 0..3 {
-                gmin[k] = gmin[k].min(c[k]);
-                gmax[k] = gmax[k].max(c[k]);
-            }
-        }
-        let mid = [
-            0.5 * (gmin[0] + gmax[0]),
-            0.5 * (gmin[1] + gmax[1]),
-            0.5 * (gmin[2] + gmax[2]),
-        ];
-        let half_diag = ((gmax[0] - mid[0]).powi(2) + (gmax[1] - mid[1]).powi(2) + (gmax[2] - mid[2]).powi(2)).sqrt();
-        let query_r = half_diag + r;
-
-        let use_bvh = if ray_bvh.is_some_and(|bvh| bvh.query_sphere(mid, query_r, &mut scratch.query_buf)) {
-            true
-        } else if let Some(p) = pbvh.filter(|p| p.valid && !p.leaves.is_empty()) {
-            p.query_sphere(mid, query_r, &mut pbvh_leaves);
-            scratch.query_buf.clear();
-            for &li in &pbvh_leaves {
-                scratch.query_buf.extend_from_slice(p.leaf_tris_slice(li as usize));
-            }
-            true
-        } else {
-            false
-        };
-        let iter_len = if use_bvh { scratch.query_buf.len() } else { tc };
-        for i in 0..iter_len {
-            let t = if use_bvh { scratch.query_buf[i] as usize } else { i };
-            if t >= tc {
-                continue;
-            }
-            let wi = t >> 6;
-            let bit = 1u64 << (t & 63);
-            if (scratch.tri_seen[wi] & bit) != 0 {
-                continue;
-            }
-            if let Some(target_gid) = face_group_filter {
-                let fid = geom.tri_to_face.get(t).copied().unwrap_or(t as u32) as usize;
-                let gid = face_sets.and_then(|fs| fs.get(fid).copied()).unwrap_or(0);
-                if gid != target_gid {
-                    continue;
-                }
-            }
-            let tb = t * 3;
-            let (a, b, c) = (
-                geom.tri_indices[tb] as usize,
-                geom.tri_indices[tb + 1] as usize,
-                geom.tri_indices[tb + 2] as usize,
-            );
-            let minx = geom.px[a].min(geom.px[b]).min(geom.px[c]);
-            let maxx = geom.px[a].max(geom.px[b]).max(geom.px[c]);
-            if gmax[0] + r < minx || gmin[0] - r > maxx {
-                continue;
-            }
-            let miny = geom.py[a].min(geom.py[b]).min(geom.py[c]);
-            let maxy = geom.py[a].max(geom.py[b]).max(geom.py[c]);
-            if gmax[1] + r < miny || gmin[1] - r > maxy {
-                continue;
-            }
-            let minz = geom.pz[a].min(geom.pz[b]).min(geom.pz[c]);
-            let maxz = geom.pz[a].max(geom.pz[b]).max(geom.pz[c]);
-            if gmax[2] + r < minz || gmin[2] - r > maxz {
-                continue;
-            }
-            // Fast triangle-level front-face cull only when single symmetry copy (no mirrored normals)
-            if sym_groups.len() == 1 {
-                if let Some(fnrm) = front_face_normal {
-                    let da = geom.nx[a] * fnrm[0] + geom.ny[a] * fnrm[1] + geom.nz[a] * fnrm[2];
-                    let db = geom.nx[b] * fnrm[0] + geom.ny[b] * fnrm[1] + geom.nz[b] * fnrm[2];
-                    let dc = geom.nx[c] * fnrm[0] + geom.ny[c] * fnrm[1] + geom.nz[c] * fnrm[2];
-                    let n = triangle_normal(geom, a, b, c);
-                    let face = n[0] * fnrm[0] + n[1] * fnrm[1] + n[2] * fnrm[2];
-                    if da.max(db).max(dc).max(face) < front_face_min_dot {
-                        continue;
-                    }
-                }
-            }
-            scratch.tri_seen[wi] |= bit;
-            scratch.cand_tris.push(t as u32);
-        }
-    }
-
-    // Clear ONLY the touched bitset words so next ribbon is O(cand_tris), never O(total_tris)!
-    for &t in &scratch.cand_tris {
-        scratch.tri_seen[(t as usize) >> 6] = 0;
-    }
-    if scratch.cand_tris.is_empty() {
-        return;
-    }
-
-    // 2. Bin each surviving candidate triangle into every 64×64 UV tile its UV bbox touches.
-    for &t_u32 in &scratch.cand_tris {
-        let t = t_u32 as usize;
-        let tb = t * 3;
-        let uvs = if let Some(cu) = corner_uvs {
-            [cu[tb], cu[tb + 1], cu[tb + 2]]
-        } else if let Some(vu) = vert_uvs {
-            let (a, b, c) = (
-                geom.tri_indices[tb] as usize,
-                geom.tri_indices[tb + 1] as usize,
-                geom.tri_indices[tb + 2] as usize,
-            );
-            if a >= vu.len() || b >= vu.len() || c >= vu.len() {
-                continue;
-            }
-            [vu[a], vu[b], vu[c]]
-        } else {
-            continue;
-        };
-        let [p0, p1, p2] = tri_uvs_to_atlas_px(uvs, w, h, udim_cols, udim_rows);
-        let denom = (p1[1] - p2[1]) * (p0[0] - p2[0]) + (p2[0] - p1[0]) * (p0[1] - p2[1]);
-        if denom.abs() < 1e-8 {
-            continue;
-        }
-        let x0 = (p0[0].min(p1[0]).min(p2[0]).floor() as i32 - 1).clamp(0, w as i32 - 1) as u32;
-        let x1 = (p0[0].max(p1[0]).max(p2[0]).ceil() as i32 + 1).clamp(0, w as i32 - 1) as u32;
-        let y0 = (p0[1].min(p1[1]).min(p2[1]).floor() as i32 - 1).clamp(0, h as i32 - 1) as u32;
-        let y1 = (p0[1].max(p1[1]).max(p2[1]).ceil() as i32 + 1).clamp(0, h as i32 - 1) as u32;
-        let tx0 = (x0 >> DIRTY_TILE_SHIFT).min(tile_cols - 1);
-        let tx1 = (x1 >> DIRTY_TILE_SHIFT).min(tile_cols - 1);
-        let ty0 = (y0 >> DIRTY_TILE_SHIFT).min(tile_rows - 1);
-        let ty1 = (y1 >> DIRTY_TILE_SHIFT).min(tile_rows - 1);
-        for ty in ty0..=ty1 {
-            let row_base = ty * tile_cols;
-            for tx in tx0..=tx1 {
-                scratch.tile_bins.push((row_base + tx, t_u32));
-            }
-        }
-    }
-
-    if scratch.tile_bins.is_empty() {
-        return;
-    }
-    scratch.tile_bins.sort_unstable_by_key(|&(tile, _)| tile);
-    let mut start = 0usize;
-    while start < scratch.tile_bins.len() {
-        let tile = scratch.tile_bins[start].0;
-        let mut end = start + 1;
-        while end < scratch.tile_bins.len() && scratch.tile_bins[end].0 == tile {
-            end += 1;
-        }
-        scratch.active_tiles.push((tile, start, end));
-        start = end;
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::attr::{AttrDomain, semantic};
     use crate::material_layers::{MaterialLayerStack, MultiChannelBrush, PbrChannelMask};
     use crate::primitives::make_uv_sphere;
     use crate::sculpt::{FalloffCurve, SymmetryFlags};

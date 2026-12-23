@@ -41,8 +41,8 @@ use crate::rect_tex::{MaskPlane, Rect, RectTex, crop};
 use crate::tile_blend::{StackView, composite, fill_below, fill_sampler};
 use crate::paint_tile_engine::{
     BelowLayerCache, DIRTY_TILE_SHIFT, DirtyTileGrid, PACK_CH_ALL, PACK_CH_AORM,
-    PACK_CH_BASE, PACK_CH_EMISSIVE, PACK_CH_NORMAL, RibbonScratch,
-    bin_ribbon_triangles_by_uv_tile, pack_channels_for_pbr_mask, triangle_normal,
+    PACK_CH_BASE, PACK_CH_EMISSIVE, PACK_CH_NORMAL,
+    pack_channels_for_pbr_mask, triangle_normal,
 };
 use crate::mask_effects::eval_surface_generator;
 use crate::pool::parallel_for;
@@ -50,6 +50,7 @@ use crate::ray_bvh::RayBvh;
 use crate::scene::Mesh;
 use crate::sculpt::{FalloffCurve, SymmetryFlags};
 use crate::sculpt_b5_ext::BrushTextureStamp;
+use crate::surface_map::{Dabs, Painted, SurfaceMap, UvMesh};
 use crate::tiled_tex::{TexelPlane, Tile, TiledTex};
 
 // ============================================================================
@@ -1505,10 +1506,10 @@ impl BrushAlignment {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct StrokeAnchorFrame {
+pub(crate) struct StrokeAnchorFrame {
     origin: [f32; 3],
-    tangent: [f32; 3],
-    bitangent: [f32; 3],
+    pub(crate) tangent: [f32; 3],
+    pub(crate) bitangent: [f32; 3],
 }
 
 /// Compact Substance-Painter-grade projected 3D brush stroke record (`12 bytes/dab`).
@@ -1643,8 +1644,8 @@ pub struct MaterialLayerStack {
     eval_gutter_scratch: Vec<(u32, u32)>,
     /// Reusable zero-alloc scratch for sort-and-reduce cross-seam blending (eliminates per-dab `HashMap`!).
     seam_accum_scratch: Vec<(u32, [f32; 3], f32, f32, f32, [f32; 3], f32)>,
-    /// Reusable zero-allocation scratch buffers for multi-threaded tile-binned 3D ribbon painting.
-    ribbon_scratch: RibbonScratch,
+    /// Shared by every brush that paints texels under a stroke.
+    surface: SurfaceMap,
     /// Lazy per-tile cache of flattened layers strictly below `last_edited_layer_id` (O(1) compositing!).
     below_cache: Option<BelowLayerCache>,
     last_edited_layer_id: Option<u32>,
@@ -1722,7 +1723,7 @@ impl MaterialLayerStack {
             dirty_height_varied: false,
             eval_gutter_scratch: Vec::new(),
             seam_accum_scratch: Vec::new(),
-            ribbon_scratch: RibbonScratch::default(),
+            surface: SurfaceMap::default(),
             below_cache: None,
             last_edited_layer_id: None,
             last_eval_layer_passes: 0,
@@ -3378,10 +3379,8 @@ impl MaterialLayerStack {
         self.sync_uv_gutter(mesh);
         let w = self.width;
         let h = self.height;
-        let wu = w as usize;
         let udim_cols = self.udim_cols;
         let udim_rows = self.udim_rows;
-        let face_group_filter = self.active_face_group;
         let tile_w = self.tile_width();
         let tile_h = self.tile_height();
         let inv_tw = 1.0 / tile_w as f32;
@@ -3394,170 +3393,23 @@ impl MaterialLayerStack {
         let world_scale = tiling.max(0.05) * 0.5;
         let uv_tiling = tiling.max(0.05);
         let alignment = self.brush_alignment;
-        let brush_angle = self.brush_angle_rad;
         let r = brush.radius.max(1e-5);
-        let r2 = r * r;
-        let inv_r = 1.0 / r;
-        let inv_diam = 0.5 / r;
-        let (ang_s, ang_c) = brush_angle.sin_cos();
         let eff_front_face = brush.front_face_normal.or(self.brush_front_face);
         let eff_front_dot = if brush.front_face_normal.is_some() { brush.front_face_min_dot } else { 0.05 };
 
-        // Build per-symmetry-copy ribbon groups + their matching front-face normals and AABBs ONCE!
-        let mut sym_xforms: Vec<(f32, f32, [f32; 3])> = Vec::with_capacity(16);
-        let rad_n = radial_count.clamp(1, 16);
-        for ri in 0..rad_n {
-            let ang = (ri as f32) * std::f32::consts::TAU / (rad_n as f32);
-            let (sa, ca) = ang.sin_cos();
-            let mut signs = vec![[1.0f32, 1.0, 1.0]];
-            if brush.symmetry.0 & SymmetryFlags::X.0 != 0 {
-                let n = signs.len();
-                for i in 0..n { signs.push([-signs[i][0], signs[i][1], signs[i][2]]); }
-            }
-            if brush.symmetry.0 & SymmetryFlags::Y.0 != 0 {
-                let n = signs.len();
-                for i in 0..n { signs.push([signs[i][0], -signs[i][1], signs[i][2]]); }
-            }
-            if brush.symmetry.0 & SymmetryFlags::Z.0 != 0 {
-                let n = signs.len();
-                for i in 0..n { signs.push([signs[i][0], signs[i][1], -signs[i][2]]); }
-            }
-            for sgn in signs {
-                sym_xforms.push((sa, ca, sgn));
-            }
-        }
-        let bvh_ref = mesh.ray_bvh.is_valid().then_some(&mesh.ray_bvh);
-        let pbvh_ref = (mesh.pbvh.valid && !mesh.pbvh.leaves.is_empty()).then_some(&mesh.pbvh);
-        let mesh_diag = (ext[0] * ext[0] + ext[1] * ext[1] + ext[2] * ext[2]).sqrt().max(1e-3);
-        let src_mid = points[points.len() / 2];
-        let src_surf_n = estimate_local_surface_normal(&mesh.geom, bvh_ref, pbvh_ref, src_mid, r.max(mesh_diag * 0.025));
-        let src_surf_ok = (src_surf_n[0] * src_surf_n[0] + src_surf_n[1] * src_surf_n[1] + src_surf_n[2] * src_surf_n[2]) > 0.25;
-        let proj_base_n = if src_surf_ok { Some(src_surf_n) } else { eff_front_face };
-
-        let mut sym_groups: Vec<Vec<[f32; 3]>> = Vec::with_capacity(sym_xforms.len());
-        let mut group_bounds: Vec<([f32; 3], [f32; 3])> = Vec::with_capacity(sym_xforms.len());
-        let mut group_normals: Vec<Option<[f32; 3]>> = Vec::with_capacity(sym_xforms.len());
-        for (xi, &(sa, ca, sgn)) in sym_xforms.iter().enumerate() {
-            let xform_dir = |n: [f32; 3]| -> [f32; 3] {
-                let rn = match radial_axis {
-                    0 => [n[0], n[1] * ca - n[2] * sa, n[1] * sa + n[2] * ca],
-                    2 => [n[0] * ca - n[1] * sa, n[0] * sa + n[1] * ca, n[2]],
-                    _ => [n[0] * ca + n[2] * sa, n[1], -n[0] * sa + n[2] * ca],
-                };
-                normalize3([rn[0] * sgn[0], rn[1] * sgn[1], rn[2] * sgn[2]])
-            };
-            let proj_dir = proj_base_n.map(xform_dir);
-            let mut pts = Vec::with_capacity(points.len());
-            let mut gmin = [f32::INFINITY; 3];
-            let mut gmax = [f32::NEG_INFINITY; 3];
-            let mut last_hit_norm: Option<[f32; 3]> = None;
-            for &p in points {
-                let rel = [p[0] - sym_origin[0], p[1] - sym_origin[1], p[2] - sym_origin[2]];
-                let rot = match radial_axis {
-                    0 => [rel[0], rel[1] * ca - rel[2] * sa, rel[1] * sa + rel[2] * ca],
-                    2 => [rel[0] * ca - rel[1] * sa, rel[0] * sa + rel[1] * ca, rel[2]],
-                    _ => [rel[0] * ca + rel[2] * sa, rel[1], -rel[0] * sa + rel[2] * ca],
-                };
-                let c_raw = [
-                    rot[0] * sgn[0] + sym_origin[0],
-                    rot[1] * sgn[1] + sym_origin[1],
-                    rot[2] * sgn[2] + sym_origin[2],
-                ];
-                let (c, hit_n) = if xi > 0 {
-                    let dir = proj_dir.unwrap_or_else(|| {
-                        normalize3([c_raw[0] - aabb_center[0], c_raw[1] - aabb_center[1], c_raw[2] - aabb_center[2]])
-                    });
-                    project_symmetry_point_onto_surface(&mesh.geom, bvh_ref, c_raw, dir, mesh_diag, r)
-                } else {
-                    (c_raw, None)
-                };
-                if hit_n.is_some() {
-                    last_hit_norm = hit_n;
-                }
-                for k in 0..3 {
-                    gmin[k] = gmin[k].min(c[k] - r);
-                    gmax[k] = gmax[k].max(c[k] + r);
-                }
-                pts.push(c);
-            }
-            sym_groups.push(pts);
-            group_bounds.push((gmin, gmax));
-            let gn = if xi == 0 {
-                eff_front_face.map(xform_dir)
-            } else if eff_front_face.is_some() {
-                last_hit_norm.or(proj_dir)
-            } else {
-                None
-            };
-            group_normals.push(gn);
-        }
-
-        let tc = mesh.geom.tri_count();
-        let corner_uvs = mesh.attrs.get_vec2(AttrDomain::Corner, semantic::UV0).filter(|u| u.len() == tc * 3);
-        let vert_uvs = mesh.attrs.get_vec2(AttrDomain::Vertex, semantic::UV0);
-        let cached_tri_uvs_opt = (self.cached_tri_uvs.len() == tc * 3).then_some(self.cached_tri_uvs.as_slice());
-        let group_slices: Vec<&[[f32; 3]]> = sym_groups.iter().map(|v| v.as_slice()).collect();
-
-        let mut scratch = std::mem::take(&mut self.ribbon_scratch);
-        bin_ribbon_triangles_by_uv_tile(
-            &mesh.geom,
-            &mesh.attrs,
-            cached_tri_uvs_opt,
-            bvh_ref,
-            pbvh_ref,
-            w,
-            h,
-            udim_cols,
-            udim_rows,
-            face_group_filter,
-            &group_slices,
-            r,
-            eff_front_face,
-            eff_front_dot,
-            &mut scratch,
-        );
-        if scratch.active_tiles.is_empty() {
-            self.ribbon_scratch = scratch;
-            return 0;
-        }
-
-        let mut stroke_undo = if self.stroke_undo.as_ref().map(|u| u.layer_id) == Some(layer_id) {
-            self.stroke_undo.take()
-        } else {
-            None
-        };
+        let (copies, fronts) = brush_copies(mesh, points, r, brush.symmetry, sym_origin, radial_count, radial_axis, eff_front_face);
         let mut stroke_anchors = std::mem::take(&mut self.stroke_anchors);
-        if stroke_anchors.len() != sym_groups.len() {
-            stroke_anchors.clear();
-            for grp in &sym_groups {
-                let c0 = grp[0];
-                let local_n = estimate_local_surface_normal(&mesh.geom, bvh_ref, pbvh_ref, c0, r);
-                stroke_anchors.push(init_anchor_frame(c0, local_n));
-            }
+        if stroke_anchors.len() != copies.len() {
+            stroke_anchors = stroke_frames(mesh, &copies, r);
         }
-        // For radial symmetry copies (gi > 0), ensure front-face normal follows projected surface normal.
-        if rad_n > 1 && eff_front_face.is_some() {
-            for gi in 1..group_normals.len() {
-                if group_normals[gi].is_none() {
-                    let mid_pt = sym_groups[gi][sym_groups[gi].len() / 2];
-                    let ln = estimate_local_surface_normal(&mesh.geom, bvh_ref, pbvh_ref, mid_pt, r);
-                    let len2 = ln[0] * ln[0] + ln[1] * ln[1] + ln[2] * ln[2];
-                    group_normals[gi] = if len2 > 0.25 { Some(ln) } else { None };
-                }
-            }
-        }
+        let mut stroke_undo = self.stroke_undo.take_if(|undo| undo.layer_id == layer_id);
+        let mut surface = std::mem::take(&mut self.surface);
         let tile_cols = self.dirty_tiles.cols;
-        let strict_p = self.uv_strict_inside.as_ptr() as usize;
-        let strict_len = self.uv_strict_inside.len();
-        let Some(layer) = find_layer_mut(&mut self.layers, layer_id) else {
-            self.ribbon_scratch = scratch;
-            self.stroke_undo = stroke_undo;
-            self.stroke_anchors = stroke_anchors;
-            return 0;
-        };
-        let MaterialLayerKind::Paint { channels, paint_alpha } = &mut layer.kind else {
-            self.ribbon_scratch = scratch;
-            self.stroke_undo = stroke_undo;
+        let Some(MaterialLayerKind::Paint { channels, paint_alpha }) = find_layer_mut(&mut self.layers, layer_id).map(|layer| &mut layer.kind) else {
+            self.surface = surface;
+            if stroke_undo.is_some() {
+                self.stroke_undo = stroke_undo;
+            }
             self.stroke_anchors = stroke_anchors;
             return 0;
         };
@@ -3566,539 +3418,197 @@ impl MaterialLayerStack {
         if !eraser && brush.channels.contains(PbrChannelMask::EMISSIVE) {
             channels.emissive.ensure_allocated(PbrTextureSet::DEFAULT_PAINT_EMISSIVE);
         }
-
-        let num_active = scratch.active_tiles.len();
-        scratch.tile_hits.clear();
-        scratch.tile_hits.resize(num_active, 0u32);
-        scratch.tile_px_bounds.clear();
-        scratch.tile_px_bounds.resize(num_active, [64, 64, 0, 0]);
         let alpha_slots = paint_alpha.slots();
         let base_slots = channels.base_color.slots();
         let metallic_slots = channels.metallic.slots();
         let roughness_slots = channels.roughness.slots();
         let height_slots = channels.height.slots();
         let emissive_slots = channels.emissive.slots();
-        let th_p = scratch.tile_hits.as_mut_ptr() as usize;
-        let tb_p = scratch.tile_px_bounds.as_mut_ptr() as usize;
-
-        let geom = &mesh.geom;
-        let effective_cu = corner_uvs.or_else(|| {
-            (self.cached_tri_uvs.len() == tc * 3).then_some(self.cached_tri_uvs.as_slice())
-        });
-        let active_ref = &scratch.active_tiles;
-        let bins_ref = &scratch.tile_bins;
-        let anchors_ref = &stroke_anchors;
-        let groups_ref = &sym_groups;
-        let bounds_ref = &group_bounds;
-        let normals_ref = &group_normals;
-        let alpha_ref = self.brush_alpha.as_ref();
-        let single_group = groups_ref.len() == 1;
-        let single_fnrm = if single_group { normals_ref[0] } else { None };
-        let single_anchor = anchors_ref[0];
         let has_base = brush.channels.contains(PbrChannelMask::BASE_COLOR);
         let has_op = brush.channels.contains(PbrChannelMask::OPACITY);
-        let alpha_factor = if has_op { 1.0 } else { brush.base_color[3].clamp(0.0, 1.0) };
         let has_mt = brush.channels.contains(PbrChannelMask::METALLIC);
         let has_rg = brush.channels.contains(PbrChannelMask::ROUGHNESS);
         let has_ht = brush.channels.contains(PbrChannelMask::HEIGHT);
         let has_em = brush.channels.contains(PbrChannelMask::EMISSIVE);
-        let any_front_face = eff_front_face.is_some();
-        let need_nrm_interp = any_front_face
-            || (mat_input.is_some() && matches!(alignment, BrushAlignment::ModelAligned | BrushAlignment::WorldAligned));
-
-        let hardness = self.brush_falloff_hardness.clamp(0.0, 1.0);
-        let run_tiles = |ts: usize, te: usize| unsafe {
-            let strict_ptr = strict_p as *const u8;
-            let hits_ptr = th_p as *mut u32;
-            let bounds_ptr = tb_p as *mut [u8; 4];
-
-            for ti in ts..te {
-                let (tile_id, bin_s, bin_e) = active_ref[ti];
-                let tx0 = (tile_id % tile_cols) << DIRTY_TILE_SHIFT;
-                let ty0 = (tile_id / tile_cols) << DIRTY_TILE_SHIFT;
-                let tx1 = (tx0 + 64).min(w) - 1;
-                let ty1 = (ty0 + 64).min(h) - 1;
-                let mut local_hits = 0u32;
-                let mut min_lx = 64u8;
-                let mut min_ly = 64u8;
-                let mut max_lx = 0u8;
-                let mut max_ly = 0u8;
-                let mut pixel_written = [0u64; 64];
-                let null: *mut Tile = std::ptr::null_mut();
-                let (mut pa_t, mut bc_t, mut mt_t, mut rg_t, mut ht_t, mut em_t) = (null, null, null, null, null, null);
-                let mut local_dabs = [([0.0f32; 3], 0u16); 64];
-                let _ = (strict_ptr, strict_len);
-
-                // Single strict pass only: never lets a neighbor triangle reach across an internal shared edge.
-                for bi in bin_s..bin_e {
-                    let t = bins_ref[bi].1 as usize;
-                    let tb = t * 3;
-                    let (a, b, c) = (
-                        geom.tri_indices[tb] as usize,
-                        geom.tri_indices[tb + 1] as usize,
-                        geom.tri_indices[tb + 2] as usize,
-                    );
-                    let (ax, ay, az) = (geom.px[a], geom.py[a], geom.pz[a]);
-                    let (bx, by, bz) = (geom.px[b], geom.py[b], geom.pz[b]);
-                    let (cx, cy, cz) = (geom.px[c], geom.py[c], geom.pz[c]);
-                    let tmin_x = ax.min(bx).min(cx) - r;
-                    let tmax_x = ax.max(bx).max(cx) + r;
-                    let tmin_y = ay.min(by).min(cy) - r;
-                    let tmax_y = ay.max(by).max(cy) + r;
-                    let tmin_z = az.min(bz).min(cz) - r;
-                    let tmax_z = az.max(bz).max(cz) + r;
-
-                    let (anx, any, anz) = (geom.nx[a], geom.ny[a], geom.nz[a]);
-                    let (bnx, bny, bnz) = (geom.nx[b], geom.ny[b], geom.nz[b]);
-                    let (cnx, cny, cnz) = (geom.nx[c], geom.ny[c], geom.nz[c]);
-                    let face_n = if any_front_face { triangle_normal(geom, a, b, c) } else { [0.0; 3] };
-
-                    let mut local_cnt = 0usize;
-                    let mut local_overflow = false;
-                    for gi in 0..groups_ref.len() {
-                        let (gmin, gmax) = bounds_ref[gi];
-                        if tmax_x < gmin[0] || tmin_x > gmax[0]
-                            || tmax_y < gmin[1] || tmin_y > gmax[1]
-                            || tmax_z < gmin[2] || tmin_z > gmax[2]
-                        {
-                            continue;
-                        }
-                        if let Some(fnrm) = normals_ref[gi] {
-                            let da = anx * fnrm[0] + any * fnrm[1] + anz * fnrm[2];
-                            let db = bnx * fnrm[0] + bny * fnrm[1] + bnz * fnrm[2];
-                            let dc = cnx * fnrm[0] + cny * fnrm[1] + cnz * fnrm[2];
-                            if da.max(db).max(dc).max(dot3(face_n, fnrm)) < eff_front_dot {
-                                continue;
-                            }
-                        }
-                        for &cpos in &groups_ref[gi] {
-                            if cpos[0] >= tmin_x && cpos[0] <= tmax_x
-                                && cpos[1] >= tmin_y && cpos[1] <= tmax_y
-                                && cpos[2] >= tmin_z && cpos[2] <= tmax_z
-                            {
-                                if local_cnt < local_dabs.len() {
-                                    local_dabs[local_cnt] = (cpos, gi as u16);
-                                    local_cnt += 1;
-                                } else {
-                                    local_overflow = true;
-                                }
-                            }
-                        }
-                    }
-                    if local_cnt == 0 && !local_overflow {
-                        continue;
-                    }
-
-                    let uvs = if let Some(cu) = effective_cu {
-                        [cu[tb], cu[tb + 1], cu[tb + 2]]
-                    } else if let Some(vu) = vert_uvs {
-                        [vu[a], vu[b], vu[c]]
-                    } else {
-                        continue;
-                    };
-                    let [p0, p1, p2] = tri_uvs_to_atlas_px(uvs, w, h, udim_cols, udim_rows);
-                    let denom = (p1[1] - p2[1]) * (p0[0] - p2[0]) + (p2[0] - p1[0]) * (p0[1] - p2[1]);
-                    if denom.abs() < 1e-8 {
-                        continue;
-                    }
-                    let inv_d = 1.0 / denom;
-                    let x0 = ((p0[0].min(p1[0]).min(p2[0]).floor() as i32 - 1).clamp(tx0 as i32, tx1 as i32)) as u32;
-                    let x1 = ((p0[0].max(p1[0]).max(p2[0]).ceil() as i32 + 1).clamp(tx0 as i32, tx1 as i32)) as u32;
-                    let y0 = ((p0[1].min(p1[1]).min(p2[1]).floor() as i32 - 1).clamp(ty0 as i32, ty1 as i32)) as u32;
-                    let y1 = ((p0[1].max(p1[1]).max(p2[1]).ceil() as i32 + 1).clamp(ty0 as i32, ty1 as i32)) as u32;
-                    let dl0_dx = (p1[1] - p2[1]) * inv_d;
-                    let dl1_dx = (p2[1] - p0[1]) * inv_d;
-                    let dl0_dy = (p2[0] - p1[0]) * inv_d;
-                    let dl1_dy = (p0[0] - p2[0]) * inv_d;
-                    let fx0 = x0 as f32 + 0.5;
-                    let ac_x = ax - cx;
-                    let ac_y = ay - cy;
-                    let ac_z = az - cz;
-                    let bc_x = bx - cx;
-                    let bc_y = by - cy;
-                    let bc_z = bz - cz;
-                    let dwx_dx = dl0_dx * ac_x + dl1_dx * bc_x;
-                    let dwy_dx = dl0_dx * ac_y + dl1_dx * bc_y;
-                    let dwz_dx = dl0_dx * ac_z + dl1_dx * bc_z;
-                    let dwx_dy = dl0_dy * ac_x + dl1_dy * bc_x;
-                    let dwy_dy = dl0_dy * ac_y + dl1_dy * bc_y;
-                    let dwz_dy = dl0_dy * ac_z + dl1_dy * bc_z;
-                    let texel_world = (dwx_dx * dwx_dx + dwy_dx * dwy_dx + dwz_dx * dwz_dx)
-                        .max(dwx_dy * dwx_dy + dwy_dy * dwy_dy + dwz_dy * dwz_dy)
-                        .sqrt();
-                    let tri_hardness = hardness.min((1.0 - texel_world * 1.25 * inv_r).clamp(0.0, 0.995));
-                    let an_c_x = anx - cnx;
-                    let an_c_y = any - cny;
-                    let an_c_z = anz - cnz;
-                    let bn_c_x = bnx - cnx;
-                    let bn_c_y = bny - cny;
-                    let bn_c_z = bnz - cnz;
-                    let dnx_dx = dl0_dx * an_c_x + dl1_dx * bn_c_x;
-                    let dny_dx = dl0_dx * an_c_y + dl1_dx * bn_c_y;
-                    let dnz_dx = dl0_dx * an_c_z + dl1_dx * bn_c_z;
-
-                    for py in y0..=y1 {
-                        let fy = py as f32 + 0.5;
-                        let mut l0 = (p1[1] - p2[1]) * (fx0 - p2[0]) * inv_d + dl0_dy * (fy - p2[1]);
-                        let mut l1 = (p2[1] - p0[1]) * (fx0 - p2[0]) * inv_d + dl1_dy * (fy - p2[1]);
-                        let mut wx = cx + ac_x * l0 + bc_x * l1;
-                        let mut wy = cy + ac_y * l0 + bc_y * l1;
-                        let mut wz = cz + ac_z * l0 + bc_z * l1;
-                        let mut nx = cnx + an_c_x * l0 + bn_c_x * l1;
-                        let mut ny = cny + an_c_y * l0 + bn_c_y * l1;
-                        let mut nz = cnz + an_c_z * l0 + bn_c_z * l1;
-                        let row = py as usize * wu;
-                        let ly_tile = (py - ty0) as usize;
-                        for px in x0..=x1 {
-                            let l2 = 1.0 - l0 - l1;
-                            if l0 >= -1e-4 && l1 >= -1e-4 && l2 >= -1e-4 {
-                                let idx = row + px as usize;
-                                let lx_tile = (px - tx0) as usize;
-                                let lbit = 1u64 << lx_tile;
-                                if (pixel_written[ly_tile] & lbit) == 0 {
-                                    let (ewx, ewy, ewz, enx, eny, enz) = (wx, wy, wz, nx, ny, nz);
-                                    let mut rem = 1.0f32;
-                                    let mut hit_anchor_idx = 0usize;
-                                    if single_group && !local_overflow {
-                                        let mut skip_pixel = false;
-                                        let mut normal_w = 1.0f32;
-                                        if let Some(fnrm) = single_fnrm {
-                                            let nd = (enx * fnrm[0] + eny * fnrm[1] + enz * fnrm[2]).max(dot3(face_n, fnrm));
-                                            if nd < eff_front_dot {
-                                                skip_pixel = true;
-                                            } else {
-                                                normal_w = ((nd - eff_front_dot) * (1.0 / 0.15)).clamp(0.0, 1.0);
-                                            }
-                                        }
-                                        if !skip_pixel {
-                                            let base_scale = brush.strength * normal_w;
-                                            for di in 0..local_cnt {
-                                                let cpos = local_dabs[di].0;
-                                                let dx = ewx - cpos[0];
-                                                let dy = ewy - cpos[1];
-                                                let dz = ewz - cpos[2];
-                                                let d2 = dx * dx + dy * dy + dz * dz;
-                                                if d2 >= r2 {
-                                                    continue;
-                                                }
-                                                let mut wt = eval_falloff_with_hardness(brush.falloff, d2.sqrt() * inv_r, tri_hardness) * base_scale;
-                                                if wt <= 1e-6 {
-                                                    continue;
-                                                }
-                                                if let Some(stamp) = alpha_ref {
-                                                    let lx = (dx * single_anchor.tangent[0] + dy * single_anchor.tangent[1] + dz * single_anchor.tangent[2]) * inv_diam;
-                                                    let ly = (dx * single_anchor.bitangent[0] + dy * single_anchor.bitangent[1] + dz * single_anchor.bitangent[2]) * inv_diam;
-                                                    let rx = lx * ang_c - ly * ang_s;
-                                                    let ry = lx * ang_s + ly * ang_c;
-                                                    let am = stamp.sample(rx + 0.5, ry + 0.5).clamp(0.0, 1.0);
-                                                    if am <= 1e-4 {
-                                                        continue;
-                                                    }
-                                                    wt *= am;
-                                                }
-                                                let step_w = if eraser { wt.clamp(0.0, 1.0) } else { (wt * alpha_factor).clamp(0.0, 1.0) };
-                                                rem *= 1.0 - step_w;
-                                                if rem <= 1e-4 {
-                                                    break;
-                                                }
-                                            }
-                                        }
-                                    } else if !local_overflow {
-                                        for di in 0..local_cnt {
-                                            let (cpos, gi_u16) = local_dabs[di];
-                                            let dx = ewx - cpos[0];
-                                            let dy = ewy - cpos[1];
-                                            let dz = ewz - cpos[2];
-                                            let d2 = dx * dx + dy * dy + dz * dz;
-                                            if d2 >= r2 {
-                                                continue;
-                                            }
-                                            let gi = gi_u16 as usize;
-                                            let mut normal_w = 1.0f32;
-                                            if let Some(fnrm) = normals_ref[gi] {
-                                                let nd = (enx * fnrm[0] + eny * fnrm[1] + enz * fnrm[2]).max(dot3(face_n, fnrm));
-                                                if nd < eff_front_dot {
-                                                    continue;
-                                                }
-                                                normal_w = ((nd - eff_front_dot) / 0.15).clamp(0.0, 1.0);
-                                            }
-                                            let mut wt = eval_falloff_with_hardness(brush.falloff, d2.sqrt() * inv_r, tri_hardness) * brush.strength * normal_w;
-                                            if wt <= 1e-6 {
-                                                continue;
-                                            }
-                                            if let Some(stamp) = alpha_ref {
-                                                let anchor = anchors_ref[gi];
-                                                let lx = (dx * anchor.tangent[0] + dy * anchor.tangent[1] + dz * anchor.tangent[2]) * inv_diam;
-                                                let ly = (dx * anchor.bitangent[0] + dy * anchor.bitangent[1] + dz * anchor.bitangent[2]) * inv_diam;
-                                                let rx = lx * ang_c - ly * ang_s;
-                                                let ry = lx * ang_s + ly * ang_c;
-                                                let am = stamp.sample(rx + 0.5, ry + 0.5).clamp(0.0, 1.0);
-                                                if am <= 1e-4 {
-                                                    continue;
-                                                }
-                                                wt *= am;
-                                            }
-                                            let step_w = if eraser { wt.clamp(0.0, 1.0) } else { (wt * alpha_factor).clamp(0.0, 1.0) };
-                                            rem *= 1.0 - step_w;
-                                            hit_anchor_idx = gi;
-                                            if rem <= 1e-4 {
-                                                break;
-                                            }
-                                        }
-                                    } else {
-                                        for gi in 0..groups_ref.len() {
-                                            let (gmin, gmax) = bounds_ref[gi];
-                                            if ewx < gmin[0] || ewx > gmax[0] || ewy < gmin[1] || ewy > gmax[1] || ewz < gmin[2] || ewz > gmax[2] {
-                                                continue;
-                                            }
-                                            let mut normal_w = 1.0f32;
-                                            if let Some(fnrm) = normals_ref[gi] {
-                                                let nd = (enx * fnrm[0] + eny * fnrm[1] + enz * fnrm[2]).max(dot3(face_n, fnrm));
-                                                if nd < eff_front_dot {
-                                                    continue;
-                                                }
-                                                normal_w = ((nd - eff_front_dot) / 0.15).clamp(0.0, 1.0);
-                                            }
-                                            let anchor = anchors_ref[gi];
-                                            for &cpos in &groups_ref[gi] {
-                                                let dx = ewx - cpos[0];
-                                                let dy = ewy - cpos[1];
-                                                let dz = ewz - cpos[2];
-                                                let d2 = dx * dx + dy * dy + dz * dz;
-                                                if d2 >= r2 {
-                                                    continue;
-                                                }
-                                                let mut wt = eval_falloff_with_hardness(brush.falloff, d2.sqrt() * inv_r, tri_hardness) * brush.strength * normal_w;
-                                                if wt <= 1e-6 {
-                                                    continue;
-                                                }
-                                                if let Some(stamp) = alpha_ref {
-                                                    let lx = (dx * anchor.tangent[0] + dy * anchor.tangent[1] + dz * anchor.tangent[2]) * inv_diam;
-                                                    let ly = (dx * anchor.bitangent[0] + dy * anchor.bitangent[1] + dz * anchor.bitangent[2]) * inv_diam;
-                                                    let rx = lx * ang_c - ly * ang_s;
-                                                    let ry = lx * ang_s + ly * ang_c;
-                                                    let am = stamp.sample(rx + 0.5, ry + 0.5).clamp(0.0, 1.0);
-                                                    if am <= 1e-4 {
-                                                        continue;
-                                                    }
-                                                    wt *= am;
-                                                }
-                                                let step_w = if eraser { wt.clamp(0.0, 1.0) } else { (wt * alpha_factor).clamp(0.0, 1.0) };
-                                                rem *= 1.0 - step_w;
-                                                hit_anchor_idx = gi;
-                                                if rem <= 1e-4 {
-                                                    break;
-                                                }
-                                            }
-                                            if rem <= 1e-4 {
-                                                break;
-                                            }
-                                        }
-                                    }
-
-                                    let comb_w = (1.0 - rem).clamp(0.0, 1.0);
-                                    if comb_w > 1e-6 {
-                                        pixel_written[ly_tile] |= lbit;
-                                        let lx_u8 = lx_tile as u8;
-                                        let ly_u8 = ly_tile as u8;
-                                        if lx_u8 < min_lx { min_lx = lx_u8; }
-                                        if ly_u8 < min_ly { min_ly = ly_u8; }
-                                        if lx_u8 + 1 > max_lx { max_lx = lx_u8 + 1; }
-                                        if ly_u8 + 1 > max_ly { max_ly = ly_u8 + 1; }
-                                        // The first texel hit in a tile gives the layer its own copy of the written planes.
-                                        // Erasing leaves planes alone that were never painted here.
-                                        if local_hits == 0 {
-                                            let slot = tile_id as usize;
-                                            if eraser {
-                                                pa_t = alpha_slots.write_painted(slot);
-                                                mt_t = metallic_slots.write_painted(slot);
-                                                em_t = emissive_slots.write_painted(slot);
-                                            } else {
-                                                pa_t = alpha_slots.write(slot);
-                                                if has_base || has_op { bc_t = base_slots.write(slot); }
-                                                if has_mt || has_op { mt_t = metallic_slots.write(slot); }
-                                                if has_rg { rg_t = roughness_slots.write(slot); }
-                                                if has_ht { ht_t = height_slots.write(slot); }
-                                                if has_em { em_t = emissive_slots.write(slot); }
-                                            }
-                                        }
-                                        let texel = (ly_tile << DIRTY_TILE_SHIFT) | lx_tile;
-                                        local_hits += 1;
-                                        if eraser {
-                                            let keep = (1.0 - comb_w).clamp(0.0, 1.0);
-                                            if !pa_t.is_null() {
-                                                let pa = &mut (*pa_t)[texel];
-                                                for k in 0..4 { pa[k] = (pa[k] * keep).clamp(0.0, 1.0); }
-                                            }
-                                            if !mt_t.is_null() {
-                                                let m = &mut (*mt_t)[texel];
-                                                m[3] = (m[3] * keep).clamp(0.0, 1.0);
-                                            }
-                                            if !em_t.is_null() {
-                                                let em = &mut (*em_t)[texel];
-                                                em[3] = (em[3] * keep).clamp(0.0, 1.0);
-                                            }
-                                        } else {
-                                            let (bc, mt, rg, ht, em) = match mat_input {
-                                                Some(RibbonMaterialInput::Stamp(st_map)) => {
-                                                    let (surf, mem) = match alignment {
-                                                        BrushAlignment::BrushAligned => st_map.sample_stroke_anchor(
-                                                            [ewx, ewy, ewz],
-                                                            anchors_ref[hit_anchor_idx],
-                                                            pattern_scale,
-                                                            has_em,
-                                                        ),
-                                                        BrushAlignment::ModelAligned => st_map.sample_triplanar(
-                                                            [ewx - aabb_center[0], ewy - aabb_center[1], ewz - aabb_center[2]],
-                                                            [enx, eny, enz],
-                                                            pattern_scale,
-                                                            has_em,
-                                                        ),
-                                                        BrushAlignment::WorldAligned => st_map.sample_triplanar(
-                                                            [ewx, ewy, ewz],
-                                                            [enx, eny, enz],
-                                                            world_scale,
-                                                            has_em,
-                                                        ),
-                                                        BrushAlignment::Uv => {
-                                                            let lx = (idx % wu) % (tile_w as usize);
-                                                            let ly = (idx / wu) % (tile_h as usize);
-                                                            let u = (lx as f32 + 0.5) * inv_tw * uv_tiling;
-                                                            let v = (ly as f32 + 0.5) * inv_th * uv_tiling;
-                                                            st_map.sample_bilinear(u, v, has_em)
-                                                        }
-                                                    };
-                                                    let eff_em = if has_em && st_map.has_emissive && (mem[0] + mem[1] + mem[2] > 1e-5) {
-                                                        mem
-                                                    } else {
-                                                        brush.emissive
-                                                    };
-                                                    ([surf[0], surf[1], surf[2], 1.0], surf[3], surf[4], surf[5], eff_em)
-                                                }
-                                                Some(RibbonMaterialInput::Raw(m)) => {
-                                                    let (mbc, mmt, mrg, mht, mem) = match alignment {
-                                                        BrushAlignment::BrushAligned => {
-                                                            sample_pbr_stroke_anchor(m, [ewx, ewy, ewz], anchors_ref[hit_anchor_idx], pattern_scale)
-                                                        }
-                                                        BrushAlignment::ModelAligned => sample_pbr_triplanar(
-                                                            m,
-                                                            [ewx - aabb_center[0], ewy - aabb_center[1], ewz - aabb_center[2]],
-                                                            [enx, eny, enz],
-                                                            pattern_scale,
-                                                        ),
-                                                        BrushAlignment::WorldAligned => {
-                                                            sample_pbr_triplanar(m, [ewx, ewy, ewz], [enx, eny, enz], world_scale)
-                                                        }
-                                                        BrushAlignment::Uv => {
-                                                            let lx = (idx % wu) % (tile_w as usize);
-                                                            let ly = (idx / wu) % (tile_h as usize);
-                                                            let u = ((lx as f32 + 0.5) * inv_tw * uv_tiling).rem_euclid(1.0);
-                                                            let v = ((ly as f32 + 0.5) * inv_th * uv_tiling).rem_euclid(1.0);
-                                                            let sem = m.emissive.sample_wrap(u, v);
-                                                            (
-                                                                m.base_color.sample_wrap(u, v),
-                                                                m.metallic.sample_wrap(u, v)[0],
-                                                                m.roughness.sample_wrap(u, v)[0],
-                                                                m.height.sample_wrap(u, v)[0],
-                                                                [sem[0], sem[1], sem[2]],
-                                                            )
-                                                        }
-                                                    };
-                                                    let eff_em = if mem[0] + mem[1] + mem[2] > 1e-5 { mem } else { brush.emissive };
-                                                    (mbc, mmt, mrg, mht, eff_em)
-                                                }
-                                                None => {
-                                                    (brush.base_color, brush.metallic, brush.roughness, brush.height, brush.emissive)
-                                                }
-                                            };
-                                            let pa = &mut (*pa_t)[texel];
-                                            if has_base {
-                                                let (na, bw) = accum_channel_alpha(pa[0], comb_w);
-                                                pa[0] = na;
-                                                let c = &mut (*bc_t)[texel];
-                                                c[0] += (bc[0] - c[0]) * bw;
-                                                c[1] += (bc[1] - c[1]) * bw;
-                                                c[2] += (bc[2] - c[2]) * bw;
-                                            }
-                                            if has_op {
-                                                let m = &mut (*mt_t)[texel];
-                                                let (na, bw) = accum_channel_alpha(m[3], comb_w);
-                                                m[3] = na;
-                                                let c = &mut (*bc_t)[texel];
-                                                c[3] += (brush.base_color[3].clamp(0.0, 1.0) - c[3]) * bw;
-                                            }
-                                            if has_mt {
-                                                let (na, bw) = accum_channel_alpha(pa[1], comb_w);
-                                                pa[1] = na;
-                                                let m = &mut (*mt_t)[texel];
-                                                let v = m[0] + (mt - m[0]) * bw;
-                                                m[0] = v;
-                                                m[1] = v;
-                                                m[2] = v;
-                                            }
-                                            if has_rg {
-                                                let (na, bw) = accum_channel_alpha(pa[2], comb_w);
-                                                pa[2] = na;
-                                                let cur = (*rg_t)[texel][0];
-                                                let v = cur + (rg - cur) * bw;
-                                                (*rg_t)[texel] = [v, v, v, 1.0];
-                                            }
-                                            if has_ht {
-                                                let (na, bw) = accum_channel_alpha(pa[3], comb_w);
-                                                pa[3] = na;
-                                                let cur = (*ht_t)[texel][0];
-                                                let v = cur + (ht - cur) * bw;
-                                                (*ht_t)[texel] = [v, v, v, 1.0];
-                                            }
-                                            if has_em {
-                                                let c = &mut (*em_t)[texel];
-                                                let (na, bw) = accum_channel_alpha(c[3], comb_w);
-                                                c[0] += (em[0] - c[0]) * bw;
-                                                c[1] += (em[1] - c[1]) * bw;
-                                                c[2] += (em[2] - c[2]) * bw;
-                                                c[3] = na;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            l0 += dl0_dx;
-                            l1 += dl1_dx;
-                            wx += dwx_dx;
-                            wy += dwy_dx;
-                            wz += dwz_dx;
-                            if need_nrm_interp {
-                                nx += dnx_dx;
-                                ny += dny_dx;
-                                nz += dnz_dx;
-                            }
-                        }
-                    }
-                }
-                *hits_ptr.add(ti) = local_hits;
-                if local_hits > 0 {
-                    *bounds_ptr.add(ti) = [min_lx, min_ly, max_lx, max_ly];
-                }
-            }
+        let painted_alphas = [has_base, has_mt, has_rg, has_ht].map(|on| f32::from(u8::from(on)));
+        const COLOR: [f32; 4] = [1.0, 1.0, 1.0, 0.0];
+        let frames = stroke_anchors.as_slice();
+        let dabs = Dabs {
+            copies: &copies,
+            fronts: &fronts,
+            front_min: eff_front_dot,
+            frames,
+            radius: r,
+            falloff: brush.falloff,
+            hardness: self.brush_falloff_hardness.clamp(0.0, 1.0),
+            strength: brush.strength,
+            flow: if eraser || has_op { 1.0 } else { brush.base_color[3].clamp(0.0, 1.0) },
+            stamp: self.brush_alpha.as_ref(),
+            angle: self.brush_angle_rad,
+            face_group: self.active_face_group,
         };
-
-        if num_active >= 2 {
-            parallel_for(num_active, 1, run_tiles);
-        } else {
-            run_tiles(0, num_active);
-        }
+        let expanded = (!self.cached_tri_uvs.is_empty()).then_some(self.cached_tri_uvs.as_slice());
+        let source = UvMesh { mesh, expanded, size: (w, h), udims: (udim_cols, udim_rows) };
+        let painted = surface.paint(&source, &dabs, |tile, hits| unsafe {
+            let slot = tile as usize;
+            let (tx0, ty0) = ((tile % tile_cols) as usize * 64, (tile / tile_cols) as usize * 64);
+            // SAFETY: a tile is painted by one thread at a time, and the planes outlive the call.
+            // The layer gets its own copy of the planes that are written. Erasing leaves planes alone that were never painted here.
+            if eraser {
+                let pa_t = alpha_slots.write_painted(slot);
+                let mt_t = metallic_slots.write_painted(slot);
+                let em_t = emissive_slots.write_painted(slot);
+                hits.for_each(|texel, comb_w| {
+                    let keep = (1.0 - comb_w).clamp(0.0, 1.0);
+                    if !pa_t.is_null() {
+                        let pa = &mut (*pa_t)[texel];
+                        for k in 0..4 { pa[k] = (pa[k] * keep).clamp(0.0, 1.0); }
+                    }
+                    if !mt_t.is_null() {
+                        let m = &mut (*mt_t)[texel];
+                        m[3] = (m[3] * keep).clamp(0.0, 1.0);
+                    }
+                    if !em_t.is_null() {
+                        let em = &mut (*em_t)[texel];
+                        em[3] = (em[3] * keep).clamp(0.0, 1.0);
+                    }
+                });
+                return;
+            }
+            let pa_t = alpha_slots.write(slot);
+            let bc_t = if has_base || has_op { base_slots.write(slot) } else { std::ptr::null_mut() };
+            let mt_t = if has_mt || has_op { metallic_slots.write(slot) } else { std::ptr::null_mut() };
+            let rg_t = if has_rg { roughness_slots.write(slot) } else { std::ptr::null_mut() };
+            let ht_t = if has_ht { height_slots.write(slot) } else { std::ptr::null_mut() };
+            let em_t = if has_em { emissive_slots.write(slot) } else { std::ptr::null_mut() };
+            hits.for_each(|texel, comb_w| {
+                let at = hits.position(texel);
+                let (bc, mt, rg, ht, em) = match mat_input {
+                    Some(RibbonMaterialInput::Stamp(st_map)) => {
+                        let (surf, mem) = match alignment {
+                            BrushAlignment::BrushAligned => st_map.sample_stroke_anchor(
+                                at,
+                                frames[usize::from(hits.copy[texel])],
+                                pattern_scale,
+                                has_em,
+                            ),
+                            BrushAlignment::ModelAligned => st_map.sample_triplanar(
+                                [at[0] - aabb_center[0], at[1] - aabb_center[1], at[2] - aabb_center[2]],
+                                hits.normal(texel),
+                                pattern_scale,
+                                has_em,
+                            ),
+                            BrushAlignment::WorldAligned => st_map.sample_triplanar(
+                                at,
+                                hits.normal(texel),
+                                world_scale,
+                                has_em,
+                            ),
+                            BrushAlignment::Uv => {
+                                let lx = (tx0 + texel % 64) % tile_w as usize;
+                                let ly = (ty0 + texel / 64) % tile_h as usize;
+                                let u = (lx as f32 + 0.5) * inv_tw * uv_tiling;
+                                let v = (ly as f32 + 0.5) * inv_th * uv_tiling;
+                                st_map.sample_bilinear(u, v, has_em)
+                            }
+                        };
+                        let eff_em = if has_em && st_map.has_emissive && (mem[0] + mem[1] + mem[2] > 1e-5) {
+                            mem
+                        } else {
+                            brush.emissive
+                        };
+                        ([surf[0], surf[1], surf[2], 1.0], surf[3], surf[4], surf[5], eff_em)
+                    }
+                    Some(RibbonMaterialInput::Raw(m)) => {
+                        let (mbc, mmt, mrg, mht, mem) = match alignment {
+                            BrushAlignment::BrushAligned => {
+                                sample_pbr_stroke_anchor(m, at, frames[usize::from(hits.copy[texel])], pattern_scale)
+                            }
+                            BrushAlignment::ModelAligned => sample_pbr_triplanar(
+                                m,
+                                [at[0] - aabb_center[0], at[1] - aabb_center[1], at[2] - aabb_center[2]],
+                                hits.normal(texel),
+                                pattern_scale,
+                            ),
+                            BrushAlignment::WorldAligned => {
+                                sample_pbr_triplanar(m, at, hits.normal(texel), world_scale)
+                            }
+                            BrushAlignment::Uv => {
+                                let lx = (tx0 + texel % 64) % tile_w as usize;
+                                let ly = (ty0 + texel / 64) % tile_h as usize;
+                                let u = ((lx as f32 + 0.5) * inv_tw * uv_tiling).rem_euclid(1.0);
+                                let v = ((ly as f32 + 0.5) * inv_th * uv_tiling).rem_euclid(1.0);
+                                let sem = m.emissive.sample_wrap(u, v);
+                                (
+                                    m.base_color.sample_wrap(u, v),
+                                    m.metallic.sample_wrap(u, v)[0],
+                                    m.roughness.sample_wrap(u, v)[0],
+                                    m.height.sample_wrap(u, v)[0],
+                                    [sem[0], sem[1], sem[2]],
+                                )
+                            }
+                        };
+                        let eff_em = if mem[0] + mem[1] + mem[2] > 1e-5 { mem } else { brush.emissive };
+                        (mbc, mmt, mrg, mht, eff_em)
+                    }
+                    None => {
+                        (brush.base_color, brush.metallic, brush.roughness, brush.height, brush.emissive)
+                    }
+                };
+                // The four alphas build up together, and the ones of other channels stay as they are.
+                let alphas = &mut (*pa_t)[texel];
+                let mut by = [0.0f32; 4];
+                for k in 0..4 {
+                    let weight = comb_w * painted_alphas[k];
+                    let alpha = alphas[k] + weight * (1.0 - alphas[k]);
+                    alphas[k] = alpha;
+                    by[k] = weight / alpha.max(1e-6);
+                }
+                if has_base {
+                    let c = &mut (*bc_t)[texel];
+                    for k in 0..4 {
+                        c[k] += (bc[k] - c[k]) * by[0] * COLOR[k];
+                    }
+                }
+                if has_op {
+                    let m = &mut (*mt_t)[texel];
+                    let (na, bw) = accum_channel_alpha(m[3], comb_w);
+                    m[3] = na;
+                    let c = &mut (*bc_t)[texel];
+                    c[3] += (brush.base_color[3].clamp(0.0, 1.0) - c[3]) * bw;
+                }
+                if has_mt {
+                    let m = &mut (*mt_t)[texel];
+                    let v = m[0] + (mt - m[0]) * by[1];
+                    *m = [v, v, v, m[3]];
+                }
+                if has_rg {
+                    let cur = (*rg_t)[texel][0];
+                    let v = cur + (rg - cur) * by[2];
+                    (*rg_t)[texel] = [v, v, v, 1.0];
+                }
+                if has_ht {
+                    let cur = (*ht_t)[texel][0];
+                    let v = cur + (ht - cur) * by[3];
+                    (*ht_t)[texel] = [v, v, v, 1.0];
+                }
+                if has_em {
+                    let c = &mut (*em_t)[texel];
+                    let (na, bw) = accum_channel_alpha(c[3], comb_w);
+                    c[0] += (em[0] - c[0]) * bw;
+                    c[1] += (em[1] - c[1]) * bw;
+                    c[2] += (em[2] - c[2]) * bw;
+                    c[3] = na;
+                }
+            });
+        });
+        self.surface = surface;
 
         let mut total_hits = 0u32;
         let ch_bits = pack_channels_for_pbr_mask(brush.channels, eraser);
         let mut union_rect: Option<[u32; 4]> = None;
-        for ti in 0..num_active {
-            let h_cnt = scratch.tile_hits[ti];
-            if h_cnt == 0 {
-                continue;
-            }
-            total_hits = total_hits.saturating_add(h_cnt);
-            let tile_id = scratch.active_tiles[ti].0;
-            let b = scratch.tile_px_bounds[ti];
+        for &Painted { tile: tile_id, texels, bounds: b } in &painted {
+            total_hits = total_hits.saturating_add(texels);
             self.dirty_tiles.mark_tile_local_rect(tile_id, b[0], b[1], b[2], b[3]);
             let ox = (tile_id % tile_cols) << DIRTY_TILE_SHIFT;
             let oy = (tile_id / tile_cols) << DIRTY_TILE_SHIFT;
@@ -4139,7 +3649,6 @@ impl MaterialLayerStack {
                 }
             }
         }
-        self.ribbon_scratch = scratch;
         if stroke_undo.is_some() {
             self.stroke_undo = stroke_undo;
             self.stroke_anchors = stroke_anchors;
@@ -6694,18 +6203,12 @@ impl MaterialLayerStack {
         let h = self.height;
         let udim_cols = self.udim_cols;
         let udim_rows = self.udim_rows;
-        let face_group_filter = self.active_face_group;
         let sym_origin = self.brush_sym_origin;
         let radial_count = self.brush_radial_count;
         let radial_axis = self.brush_radial_axis;
         let front_face = self.brush_front_face;
         let brush_alpha = self.brush_alpha.clone();
-        let brush_angle = self.brush_angle_rad;
         let r = radius.max(1e-5);
-        let r2 = r * r;
-        let inv_r = 1.0 / r;
-        let inv_diam = 0.5 / r;
-        let (ang_s, ang_c) = brush_angle.sin_cos();
 
         let needs_bake = self
             .layers
@@ -6714,144 +6217,12 @@ impl MaterialLayerStack {
             .is_some_and(|l| l.mask.enabled && l.mask.bitmap.is_none() && !l.mask.effects.is_empty());
         let baked_smart = if needs_bake { self.bake_mask(layer_id) } else { None };
 
-        let mut sym_xforms: Vec<(f32, f32, [f32; 3])> = Vec::with_capacity(16);
-        let rad_n = radial_count.clamp(1, 16);
-        for ri in 0..rad_n {
-            let ang = (ri as f32) * std::f32::consts::TAU / (rad_n as f32);
-            let (sa, ca) = ang.sin_cos();
-            let mut signs = vec![[1.0f32, 1.0, 1.0]];
-            if symmetry.0 & SymmetryFlags::X.0 != 0 {
-                let n = signs.len();
-                for i in 0..n { signs.push([-signs[i][0], signs[i][1], signs[i][2]]); }
-            }
-            if symmetry.0 & SymmetryFlags::Y.0 != 0 {
-                let n = signs.len();
-                for i in 0..n { signs.push([signs[i][0], -signs[i][1], signs[i][2]]); }
-            }
-            if symmetry.0 & SymmetryFlags::Z.0 != 0 {
-                let n = signs.len();
-                for i in 0..n { signs.push([signs[i][0], signs[i][1], -signs[i][2]]); }
-            }
-            for sgn in signs {
-                sym_xforms.push((sa, ca, sgn));
-            }
-        }
-        let bvh_ref = mesh.ray_bvh.is_valid().then_some(&mesh.ray_bvh);
-        let pbvh_ref = (mesh.pbvh.valid && !mesh.pbvh.leaves.is_empty()).then_some(&mesh.pbvh);
-        let ext = mesh.geom.aabb.extent();
-        let aabb_center = mesh.geom.aabb.center();
-        let mesh_diag = (ext[0] * ext[0] + ext[1] * ext[1] + ext[2] * ext[2]).sqrt().max(1e-3);
-        let src_mid = points[points.len() / 2];
-        let src_surf_n = estimate_local_surface_normal(&mesh.geom, bvh_ref, pbvh_ref, src_mid, r.max(mesh_diag * 0.025));
-        let src_surf_ok = (src_surf_n[0] * src_surf_n[0] + src_surf_n[1] * src_surf_n[1] + src_surf_n[2] * src_surf_n[2]) > 0.25;
-        let proj_base_n = if src_surf_ok { Some(src_surf_n) } else { front_face };
-
-        let mut sym_groups: Vec<Vec<[f32; 3]>> = Vec::with_capacity(sym_xforms.len());
-        let mut group_bounds: Vec<([f32; 3], [f32; 3])> = Vec::with_capacity(sym_xforms.len());
-        let mut group_normals: Vec<Option<[f32; 3]>> = Vec::with_capacity(sym_xforms.len());
-        for (xi, &(sa, ca, sgn)) in sym_xforms.iter().enumerate() {
-            let xform_dir = |n: [f32; 3]| -> [f32; 3] {
-                let rn = match radial_axis {
-                    0 => [n[0], n[1] * ca - n[2] * sa, n[1] * sa + n[2] * ca],
-                    2 => [n[0] * ca - n[1] * sa, n[0] * sa + n[1] * ca, n[2]],
-                    _ => [n[0] * ca + n[2] * sa, n[1], -n[0] * sa + n[2] * ca],
-                };
-                normalize3([rn[0] * sgn[0], rn[1] * sgn[1], rn[2] * sgn[2]])
-            };
-            let proj_dir = proj_base_n.map(xform_dir);
-            let mut pts = Vec::with_capacity(points.len());
-            let mut gmin = [f32::INFINITY; 3];
-            let mut gmax = [f32::NEG_INFINITY; 3];
-            let mut last_hit_norm: Option<[f32; 3]> = None;
-            for &p in points {
-                let rel = [p[0] - sym_origin[0], p[1] - sym_origin[1], p[2] - sym_origin[2]];
-                let rot = match radial_axis {
-                    0 => [rel[0], rel[1] * ca - rel[2] * sa, rel[1] * sa + rel[2] * ca],
-                    2 => [rel[0] * ca - rel[1] * sa, rel[0] * sa + rel[1] * ca, rel[2]],
-                    _ => [rel[0] * ca + rel[2] * sa, rel[1], -rel[0] * sa + rel[2] * ca],
-                };
-                let c_raw = [
-                    rot[0] * sgn[0] + sym_origin[0],
-                    rot[1] * sgn[1] + sym_origin[1],
-                    rot[2] * sgn[2] + sym_origin[2],
-                ];
-                let (c, hit_n) = if xi > 0 {
-                    let dir = proj_dir.unwrap_or_else(|| {
-                        normalize3([c_raw[0] - aabb_center[0], c_raw[1] - aabb_center[1], c_raw[2] - aabb_center[2]])
-                    });
-                    project_symmetry_point_onto_surface(&mesh.geom, bvh_ref, c_raw, dir, mesh_diag, r)
-                } else {
-                    (c_raw, None)
-                };
-                if hit_n.is_some() {
-                    last_hit_norm = hit_n;
-                }
-                for k in 0..3 {
-                    gmin[k] = gmin[k].min(c[k] - r);
-                    gmax[k] = gmax[k].max(c[k] + r);
-                }
-                pts.push(c);
-            }
-            sym_groups.push(pts);
-            group_bounds.push((gmin, gmax));
-            let gn = if xi == 0 {
-                front_face.map(xform_dir)
-            } else if front_face.is_some() {
-                last_hit_norm.or(proj_dir)
-            } else {
-                None
-            };
-            group_normals.push(gn);
-        }
-
-        let tc = mesh.geom.tri_count();
-        let corner_uvs = mesh.attrs.get_vec2(AttrDomain::Corner, semantic::UV0).filter(|u| u.len() == tc * 3);
-        let vert_uvs = mesh.attrs.get_vec2(AttrDomain::Vertex, semantic::UV0);
-        let cached_tri_uvs_opt = (self.cached_tri_uvs.len() == tc * 3).then_some(self.cached_tri_uvs.as_slice());
-        let group_slices: Vec<&[[f32; 3]]> = sym_groups.iter().map(|v| v.as_slice()).collect();
-
-        let mut scratch = std::mem::take(&mut self.ribbon_scratch);
-        bin_ribbon_triangles_by_uv_tile(
-            &mesh.geom,
-            &mesh.attrs,
-            cached_tri_uvs_opt,
-            bvh_ref,
-            pbvh_ref,
-            w,
-            h,
-            udim_cols,
-            udim_rows,
-            face_group_filter,
-            &group_slices,
-            r,
-            front_face,
-            0.05,
-            &mut scratch,
-        );
+        let (copies, fronts) = brush_copies(mesh, points, r, symmetry, sym_origin, radial_count, radial_axis, front_face);
         let mut stroke_anchors = std::mem::take(&mut self.stroke_anchors);
-        if stroke_anchors.len() != sym_groups.len() {
-            stroke_anchors.clear();
-            for grp in &sym_groups {
-                let c0 = grp[0];
-                let local_n = estimate_local_surface_normal(&mesh.geom, bvh_ref, pbvh_ref, c0, r);
-                stroke_anchors.push(init_anchor_frame(c0, local_n));
-            }
+        if stroke_anchors.len() != copies.len() {
+            stroke_anchors = stroke_frames(mesh, &copies, r);
         }
-        // For radial symmetry copies (gi > 0), ensure front-face normal follows projected surface normal.
-        if rad_n > 1 && front_face.is_some() {
-            for gi in 1..group_normals.len() {
-                if group_normals[gi].is_none() {
-                    let mid_pt = sym_groups[gi][sym_groups[gi].len() / 2];
-                    let ln = estimate_local_surface_normal(&mesh.geom, bvh_ref, pbvh_ref, mid_pt, r);
-                    let len2 = ln[0] * ln[0] + ln[1] * ln[1] + ln[2] * ln[2];
-                    group_normals[gi] = if len2 > 0.25 { Some(ln) } else { None };
-                }
-            }
-        }
-
         let tile_cols = self.dirty_tiles.cols;
-        let strict_p = self.uv_strict_inside.as_ptr() as usize;
-        let strict_len = self.uv_strict_inside.len();
         let pre_mask_disabled = self.layers.iter().find(|l| l.id == layer_id).is_some_and(|l| !l.mask.enabled);
         let mut stroke_undo = if self.stroke_undo.as_ref().map(|u| u.layer_id) == Some(layer_id) {
             self.stroke_undo.take()
@@ -6864,7 +6235,6 @@ impl MaterialLayerStack {
             }
         }
         let Some(layer) = find_layer_mut(&mut self.layers, layer_id) else {
-            self.ribbon_scratch = scratch;
             self.stroke_anchors = stroke_anchors;
             if stroke_undo.is_some() {
                 self.stroke_undo = stroke_undo;
@@ -6897,317 +6267,37 @@ impl MaterialLayerStack {
             layer.mask.bitmap.get_or_insert_with(|| std::sync::Arc::new(TiledTex::new_gray(w, h, init_fill))),
         );
 
-        let num_active = scratch.active_tiles.len();
-        if num_active == 0 {
-            self.ribbon_scratch = scratch;
-            self.stroke_anchors = stroke_anchors;
-            if stroke_undo.is_some() {
-                self.stroke_undo = stroke_undo;
-            }
-            if full_dirty {
-                if let Some(l) = self.get_layer_mut(layer_id) {
-                    l.cache_dirty = true;
-                }
-                self.mark_full_dirty();
-            }
-            return 0;
-        }
-        scratch.tile_hits.clear();
-        scratch.tile_hits.resize(num_active, 0u32);
-        scratch.tile_px_bounds.clear();
-        scratch.tile_px_bounds.resize(num_active, [64, 64, 0, 0]);
         let mask_slots = bmp.slots();
-        let th_p = scratch.tile_hits.as_mut_ptr() as usize;
-        let tb_p = scratch.tile_px_bounds.as_mut_ptr() as usize;
-        let geom = &mesh.geom;
-        let effective_cu = corner_uvs.or_else(|| {
-            (self.cached_tri_uvs.len() == tc * 3).then_some(self.cached_tri_uvs.as_slice())
-        });
-        let active_ref = &scratch.active_tiles;
-        let bins_ref = &scratch.tile_bins;
-        let anchors_ref = &stroke_anchors;
-        let groups_ref = &sym_groups;
-        let bounds_ref = &group_bounds;
-        let normals_ref = &group_normals;
-        let alpha_ref = brush_alpha.as_ref();
-        let any_front_face = front_face.is_some();
-        let need_nrm_interp = any_front_face;
-
-        let hardness = self.brush_falloff_hardness.clamp(0.0, 1.0);
-        let run_tiles = |ts: usize, te: usize| unsafe {
-            let strict_ptr = strict_p as *const u8;
-            let hits_ptr = th_p as *mut u32;
-            let bounds_ptr = tb_p as *mut [u8; 4];
-            let mut local_dabs = [([0.0f32; 3], 0u16); 64];
-            for ti in ts..te {
-                let (tile_id, bin_s, bin_e) = active_ref[ti];
-                let tx0 = (tile_id % tile_cols) << DIRTY_TILE_SHIFT;
-                let ty0 = (tile_id / tile_cols) << DIRTY_TILE_SHIFT;
-                let tx1 = (tx0 + 64).min(w) - 1;
-                let ty1 = (ty0 + 64).min(h) - 1;
-                let mut local_hits = 0u32;
-                let mut mask_tile: *mut Tile = std::ptr::null_mut();
-                let mut min_lx = 64u8;
-                let mut min_ly = 64u8;
-                let mut max_lx = 0u8;
-                let mut max_ly = 0u8;
-                let mut pixel_written = [0u64; 64];
-                let _ = (strict_ptr, strict_len);
-
-                for bi in bin_s..bin_e {
-                    let t = bins_ref[bi].1 as usize;
-                    let tb = t * 3;
-                    let (a, b, c) = (
-                        geom.tri_indices[tb] as usize,
-                        geom.tri_indices[tb + 1] as usize,
-                        geom.tri_indices[tb + 2] as usize,
-                    );
-                    let (ax, ay, az) = (geom.px[a], geom.py[a], geom.pz[a]);
-                    let (bx, by, bz) = (geom.px[b], geom.py[b], geom.pz[b]);
-                    let (cx, cy, cz) = (geom.px[c], geom.py[c], geom.pz[c]);
-                    let tmin_x = ax.min(bx).min(cx) - r;
-                    let tmax_x = ax.max(bx).max(cx) + r;
-                    let tmin_y = ay.min(by).min(cy) - r;
-                    let tmax_y = ay.max(by).max(cy) + r;
-                    let tmin_z = az.min(bz).min(cz) - r;
-                    let tmax_z = az.max(bz).max(cz) + r;
-                    let (anx, any, anz) = (geom.nx[a], geom.ny[a], geom.nz[a]);
-                    let (bnx, bny, bnz) = (geom.nx[b], geom.ny[b], geom.nz[b]);
-                    let (cnx, cny, cnz) = (geom.nx[c], geom.ny[c], geom.nz[c]);
-                    let face_n = if any_front_face { triangle_normal(geom, a, b, c) } else { [0.0; 3] };
-
-                    let mut local_cnt = 0usize;
-                    let mut local_overflow = false;
-                    for gi in 0..groups_ref.len() {
-                        let (gmin, gmax) = bounds_ref[gi];
-                        if tmax_x < gmin[0] || tmin_x > gmax[0]
-                            || tmax_y < gmin[1] || tmin_y > gmax[1]
-                            || tmax_z < gmin[2] || tmin_z > gmax[2]
-                        {
-                            continue;
-                        }
-                        if let Some(fnrm) = normals_ref[gi] {
-                            let da = anx * fnrm[0] + any * fnrm[1] + anz * fnrm[2];
-                            let db = bnx * fnrm[0] + bny * fnrm[1] + bnz * fnrm[2];
-                            let dc = cnx * fnrm[0] + cny * fnrm[1] + cnz * fnrm[2];
-                            if da.max(db).max(dc).max(dot3(face_n, fnrm)) < 0.05 {
-                                continue;
-                            }
-                        }
-                        for &cpos in &groups_ref[gi] {
-                            if cpos[0] >= tmin_x && cpos[0] <= tmax_x
-                                && cpos[1] >= tmin_y && cpos[1] <= tmax_y
-                                && cpos[2] >= tmin_z && cpos[2] <= tmax_z
-                            {
-                                if local_cnt < local_dabs.len() {
-                                    local_dabs[local_cnt] = (cpos, gi as u16);
-                                    local_cnt += 1;
-                                } else {
-                                    local_overflow = true;
-                                }
-                            }
-                        }
-                    }
-                    if local_cnt == 0 && !local_overflow {
-                        continue;
-                    }
-
-                    let uvs = if let Some(cu) = effective_cu {
-                        [cu[tb], cu[tb + 1], cu[tb + 2]]
-                    } else if let Some(vu) = vert_uvs {
-                        [vu[a], vu[b], vu[c]]
-                    } else {
-                        continue;
-                    };
-                    let [p0, p1, p2] = tri_uvs_to_atlas_px(uvs, w, h, udim_cols, udim_rows);
-                    let denom = (p1[1] - p2[1]) * (p0[0] - p2[0]) + (p2[0] - p1[0]) * (p0[1] - p2[1]);
-                    if denom.abs() < 1e-8 {
-                        continue;
-                    }
-                    let inv_d = 1.0 / denom;
-                    let x0 = ((p0[0].min(p1[0]).min(p2[0]).floor() as i32 - 1).clamp(tx0 as i32, tx1 as i32)) as u32;
-                    let x1 = ((p0[0].max(p1[0]).max(p2[0]).ceil() as i32 + 1).clamp(tx0 as i32, tx1 as i32)) as u32;
-                    let y0 = ((p0[1].min(p1[1]).min(p2[1]).floor() as i32 - 1).clamp(ty0 as i32, ty1 as i32)) as u32;
-                    let y1 = ((p0[1].max(p1[1]).max(p2[1]).ceil() as i32 + 1).clamp(ty0 as i32, ty1 as i32)) as u32;
-                    let dl0_dx = (p1[1] - p2[1]) * inv_d;
-                    let dl1_dx = (p2[1] - p0[1]) * inv_d;
-                    let dl0_dy = (p2[0] - p1[0]) * inv_d;
-                    let dl1_dy = (p0[0] - p2[0]) * inv_d;
-                    let fx0 = x0 as f32 + 0.5;
-                    let (ac_x, ac_y, ac_z) = (ax - cx, ay - cy, az - cz);
-                    let (bc_x, bc_y, bc_z) = (bx - cx, by - cy, bz - cz);
-                    let (dwx_dx, dwy_dx, dwz_dx) = (dl0_dx * ac_x + dl1_dx * bc_x, dl0_dx * ac_y + dl1_dx * bc_y, dl0_dx * ac_z + dl1_dx * bc_z);
-                    let (dwx_dy, dwy_dy, dwz_dy) = (dl0_dy * ac_x + dl1_dy * bc_x, dl0_dy * ac_y + dl1_dy * bc_y, dl0_dy * ac_z + dl1_dy * bc_z);
-                    let texel_world = (dwx_dx * dwx_dx + dwy_dx * dwy_dx + dwz_dx * dwz_dx)
-                        .max(dwx_dy * dwx_dy + dwy_dy * dwy_dy + dwz_dy * dwz_dy)
-                        .sqrt();
-                    let tri_hardness = hardness.min((1.0 - texel_world * 1.25 * inv_r).clamp(0.0, 0.995));
-                    let (an_c_x, an_c_y, an_c_z) = (anx - cnx, any - cny, anz - cnz);
-                    let (bn_c_x, bn_c_y, bn_c_z) = (bnx - cnx, bny - cny, bnz - cnz);
-                    let (dnx_dx, dny_dx, dnz_dx) = (dl0_dx * an_c_x + dl1_dx * bn_c_x, dl0_dx * an_c_y + dl1_dx * bn_c_y, dl0_dx * an_c_z + dl1_dx * bn_c_z);
-
-                    for py in y0..=y1 {
-                        let fy = py as f32 + 0.5;
-                        let mut l0 = (p1[1] - p2[1]) * (fx0 - p2[0]) * inv_d + dl0_dy * (fy - p2[1]);
-                        let mut l1 = (p2[1] - p0[1]) * (fx0 - p2[0]) * inv_d + dl1_dy * (fy - p2[1]);
-                        let mut wx = cx + ac_x * l0 + bc_x * l1;
-                        let mut wy = cy + ac_y * l0 + bc_y * l1;
-                        let mut wz = cz + ac_z * l0 + bc_z * l1;
-                        let mut nx = cnx + an_c_x * l0 + bn_c_x * l1;
-                        let mut ny = cny + an_c_y * l0 + bn_c_y * l1;
-                        let mut nz = cnz + an_c_z * l0 + bn_c_z * l1;
-                        let ly_tile = (py - ty0) as usize;
-                        for px in x0..=x1 {
-                            let l2 = 1.0 - l0 - l1;
-                            if l0 >= -1e-4 && l1 >= -1e-4 && l2 >= -1e-4 {
-                                let lx_tile = (px - tx0) as usize;
-                                let lbit = 1u64 << lx_tile;
-                                if (pixel_written[ly_tile] & lbit) == 0 {
-                                    let (ewx, ewy, ewz, enx, eny, enz) = (wx, wy, wz, nx, ny, nz);
-                                    let mut rem = 1.0f32;
-                                    if !local_overflow {
-                                        for di in 0..local_cnt {
-                                            let (cpos, gi_u16) = local_dabs[di];
-                                            let dx = ewx - cpos[0];
-                                            let dy = ewy - cpos[1];
-                                            let dz = ewz - cpos[2];
-                                            let d2 = dx * dx + dy * dy + dz * dz;
-                                            if d2 >= r2 {
-                                                continue;
-                                            }
-                                            let gi = gi_u16 as usize;
-                                            let mut normal_w = 1.0f32;
-                                            if let Some(fnrm) = normals_ref[gi] {
-                                                let nd = (enx * fnrm[0] + eny * fnrm[1] + enz * fnrm[2]).max(dot3(face_n, fnrm));
-                                                if nd < 0.05 {
-                                                    continue;
-                                                }
-                                                normal_w = ((nd - 0.05) / 0.15).clamp(0.0, 1.0);
-                                            }
-                                            let mut wt = eval_falloff_with_hardness(falloff, d2.sqrt() * inv_r, tri_hardness) * strength * normal_w;
-                                            if wt <= 1e-6 {
-                                                continue;
-                                            }
-                                            if let Some(stamp) = alpha_ref {
-                                                let anchor = anchors_ref[gi];
-                                                let lx = (dx * anchor.tangent[0] + dy * anchor.tangent[1] + dz * anchor.tangent[2]) * inv_diam;
-                                                let ly = (dx * anchor.bitangent[0] + dy * anchor.bitangent[1] + dz * anchor.bitangent[2]) * inv_diam;
-                                                let rx = lx * ang_c - ly * ang_s;
-                                                let ry = lx * ang_s + ly * ang_c;
-                                                let am = stamp.sample(rx + 0.5, ry + 0.5).clamp(0.0, 1.0);
-                                                if am <= 1e-4 {
-                                                    continue;
-                                                }
-                                                wt *= am;
-                                            }
-                                            rem *= 1.0 - wt.clamp(0.0, 1.0);
-                                            if rem <= 1e-4 {
-                                                break;
-                                            }
-                                        }
-                                    } else {
-                                        for gi in 0..groups_ref.len() {
-                                            let (gmin, gmax) = bounds_ref[gi];
-                                            if ewx < gmin[0] || ewx > gmax[0] || ewy < gmin[1] || ewy > gmax[1] || ewz < gmin[2] || ewz > gmax[2] {
-                                                continue;
-                                            }
-                                            let mut normal_w = 1.0f32;
-                                            if let Some(fnrm) = normals_ref[gi] {
-                                                let nd = (enx * fnrm[0] + eny * fnrm[1] + enz * fnrm[2]).max(dot3(face_n, fnrm));
-                                                if nd < 0.05 {
-                                                    continue;
-                                                }
-                                                normal_w = ((nd - 0.05) / 0.15).clamp(0.0, 1.0);
-                                            }
-                                            let anchor = anchors_ref[gi];
-                                            for &cpos in &groups_ref[gi] {
-                                                let dx = ewx - cpos[0];
-                                                let dy = ewy - cpos[1];
-                                                let dz = ewz - cpos[2];
-                                                let d2 = dx * dx + dy * dy + dz * dz;
-                                                if d2 >= r2 {
-                                                    continue;
-                                                }
-                                                let mut wt = eval_falloff_with_hardness(falloff, d2.sqrt() * inv_r, tri_hardness) * strength * normal_w;
-                                                if wt <= 1e-6 {
-                                                    continue;
-                                                }
-                                                if let Some(stamp) = alpha_ref {
-                                                    let lx = (dx * anchor.tangent[0] + dy * anchor.tangent[1] + dz * anchor.tangent[2]) * inv_diam;
-                                                    let ly = (dx * anchor.bitangent[0] + dy * anchor.bitangent[1] + dz * anchor.bitangent[2]) * inv_diam;
-                                                    let rx = lx * ang_c - ly * ang_s;
-                                                    let ry = lx * ang_s + ly * ang_c;
-                                                    let am = stamp.sample(rx + 0.5, ry + 0.5).clamp(0.0, 1.0);
-                                                    if am <= 1e-4 {
-                                                        continue;
-                                                    }
-                                                    wt *= am;
-                                                }
-                                                rem *= 1.0 - wt.clamp(0.0, 1.0);
-                                                if rem <= 1e-4 {
-                                                    break;
-                                                }
-                                            }
-                                            if rem <= 1e-4 {
-                                                break;
-                                            }
-                                        }
-                                    }
-                                    let comb_w = (1.0 - rem).clamp(0.0, 1.0);
-                                    if comb_w > 1e-6 {
-                                        pixel_written[ly_tile] |= lbit;
-                                        let lx_u8 = lx_tile as u8;
-                                        let ly_u8 = ly_tile as u8;
-                                        if lx_u8 < min_lx { min_lx = lx_u8; }
-                                        if ly_u8 < min_ly { min_ly = ly_u8; }
-                                        if lx_u8 + 1 > max_lx { max_lx = lx_u8 + 1; }
-                                        if ly_u8 + 1 > max_ly { max_ly = ly_u8 + 1; }
-                                        if mask_tile.is_null() {
-                                            mask_tile = mask_slots.write(tile_id as usize);
-                                        }
-                                        let texel = &mut (*mask_tile)[(ly_tile << DIRTY_TILE_SHIFT) | lx_tile];
-                                        let v = (texel[0] + (tv - texel[0]) * comb_w).clamp(0.0, 1.0);
-                                        *texel = [v, v, v, 1.0];
-                                        local_hits += 1;
-                                    }
-                                }
-                            }
-                            l0 += dl0_dx;
-                            l1 += dl1_dx;
-                            wx += dwx_dx;
-                            wy += dwy_dx;
-                            wz += dwz_dx;
-                            if need_nrm_interp {
-                                nx += dnx_dx;
-                                ny += dny_dx;
-                                nz += dnz_dx;
-                            }
-                        }
-                    }
-                }
-                *hits_ptr.add(ti) = local_hits;
-                if local_hits > 0 {
-                    *bounds_ptr.add(ti) = [min_lx, min_ly, max_lx, max_ly];
-                }
-            }
+        let dabs = Dabs {
+            copies: &copies,
+            fronts: &fronts,
+            front_min: 0.05,
+            frames: &stroke_anchors,
+            radius: r,
+            falloff,
+            hardness: self.brush_falloff_hardness.clamp(0.0, 1.0),
+            strength,
+            flow: 1.0,
+            stamp: brush_alpha.as_ref(),
+            angle: self.brush_angle_rad,
+            face_group: self.active_face_group,
         };
-
-        if num_active >= 2 {
-            parallel_for(num_active, 1, run_tiles);
-        } else {
-            run_tiles(0, num_active);
-        }
+        let expanded = (!self.cached_tri_uvs.is_empty()).then_some(self.cached_tri_uvs.as_slice());
+        let source = UvMesh { mesh, expanded, size: (w, h), udims: (udim_cols, udim_rows) };
+        let painted = self.surface.paint(&source, &dabs, |tile, hits| {
+            // SAFETY: a tile is painted by one thread at a time, and the mask outlives the call.
+            let texels = unsafe { &mut *mask_slots.write(tile as usize) };
+            hits.for_each(|texel, weight| {
+                let old = texels[texel][0];
+                let v = (old + (tv - old) * weight).clamp(0.0, 1.0);
+                texels[texel] = [v, v, v, 1.0];
+            });
+        });
 
         let mut total_hits = 0u32;
         let mut union_rect: Option<[u32; 4]> = None;
-        for ti in 0..num_active {
-            let h_cnt = scratch.tile_hits[ti];
-            if h_cnt == 0 {
-                continue;
-            }
-            total_hits = total_hits.saturating_add(h_cnt);
-            let tile_id = scratch.active_tiles[ti].0;
-            let b = scratch.tile_px_bounds[ti];
+        for &Painted { tile: tile_id, texels, bounds: b } in &painted {
+            total_hits = total_hits.saturating_add(texels);
             self.dirty_tiles.mark_tile_local_rect(tile_id, b[0], b[1], b[2], b[3]);
             let ox = (tile_id % tile_cols) << DIRTY_TILE_SHIFT;
             let oy = (tile_id / tile_cols) << DIRTY_TILE_SHIFT;
@@ -7222,7 +6312,6 @@ impl MaterialLayerStack {
                 None => tb,
             });
         }
-        self.ribbon_scratch = scratch;
         self.stroke_anchors = stroke_anchors;
         if let Some(mut su) = stroke_undo {
             if let Some([x0, y0, x1, y1]) = union_rect {
@@ -8631,6 +7720,116 @@ fn estimate_local_surface_normal(
     } else {
         [0.0, 0.0, 1.0]
     }
+}
+
+/// The copies of a brush step that symmetry makes: the dab centers of each, and the direction its faces must look, if they must.
+#[allow(clippy::too_many_arguments)]
+fn brush_copies(
+    mesh: &Mesh,
+    points: &[[f32; 3]],
+    r: f32,
+    symmetry: SymmetryFlags,
+    sym_origin: [f32; 3],
+    radial_count: u32,
+    radial_axis: u32,
+    front_face: Option<[f32; 3]>,
+) -> (Vec<Vec<[f32; 3]>>, Vec<Option<[f32; 3]>>) {
+    let mut sym_xforms: Vec<(f32, f32, [f32; 3])> = Vec::with_capacity(16);
+    let rad_n = radial_count.clamp(1, 16);
+    for ri in 0..rad_n {
+        let ang = (ri as f32) * std::f32::consts::TAU / (rad_n as f32);
+        let (sa, ca) = ang.sin_cos();
+        let mut signs = vec![[1.0f32, 1.0, 1.0]];
+        if symmetry.0 & SymmetryFlags::X.0 != 0 {
+            let n = signs.len();
+            for i in 0..n { signs.push([-signs[i][0], signs[i][1], signs[i][2]]); }
+        }
+        if symmetry.0 & SymmetryFlags::Y.0 != 0 {
+            let n = signs.len();
+            for i in 0..n { signs.push([signs[i][0], -signs[i][1], signs[i][2]]); }
+        }
+        if symmetry.0 & SymmetryFlags::Z.0 != 0 {
+            let n = signs.len();
+            for i in 0..n { signs.push([signs[i][0], signs[i][1], -signs[i][2]]); }
+        }
+        for sgn in signs {
+            sym_xforms.push((sa, ca, sgn));
+        }
+    }
+    let ext = mesh.geom.aabb.extent();
+    let aabb_center = mesh.geom.aabb.center();
+    let bvh_ref = mesh.ray_bvh.is_valid().then_some(&mesh.ray_bvh);
+    let pbvh_ref = (mesh.pbvh.valid && !mesh.pbvh.leaves.is_empty()).then_some(&mesh.pbvh);
+    let mesh_diag = (ext[0] * ext[0] + ext[1] * ext[1] + ext[2] * ext[2]).sqrt().max(1e-3);
+    let src_mid = points[points.len() / 2];
+    let src_surf_n = if sym_xforms.len() > 1 { estimate_local_surface_normal(&mesh.geom, bvh_ref, pbvh_ref, src_mid, r.max(mesh_diag * 0.025)) } else { [0.0; 3] };
+    let src_surf_ok = (src_surf_n[0] * src_surf_n[0] + src_surf_n[1] * src_surf_n[1] + src_surf_n[2] * src_surf_n[2]) > 0.25;
+    let proj_base_n = if src_surf_ok { Some(src_surf_n) } else { front_face };
+
+    let mut sym_groups: Vec<Vec<[f32; 3]>> = Vec::with_capacity(sym_xforms.len());
+    let mut group_normals: Vec<Option<[f32; 3]>> = Vec::with_capacity(sym_xforms.len());
+    for (xi, &(sa, ca, sgn)) in sym_xforms.iter().enumerate() {
+        let xform_dir = |n: [f32; 3]| -> [f32; 3] {
+            let rn = match radial_axis {
+                0 => [n[0], n[1] * ca - n[2] * sa, n[1] * sa + n[2] * ca],
+                2 => [n[0] * ca - n[1] * sa, n[0] * sa + n[1] * ca, n[2]],
+                _ => [n[0] * ca + n[2] * sa, n[1], -n[0] * sa + n[2] * ca],
+            };
+            normalize3([rn[0] * sgn[0], rn[1] * sgn[1], rn[2] * sgn[2]])
+        };
+        let proj_dir = proj_base_n.map(xform_dir);
+        let mut pts = Vec::with_capacity(points.len());
+        let mut last_hit_norm: Option<[f32; 3]> = None;
+        for &p in points {
+            let rel = [p[0] - sym_origin[0], p[1] - sym_origin[1], p[2] - sym_origin[2]];
+            let rot = match radial_axis {
+                0 => [rel[0], rel[1] * ca - rel[2] * sa, rel[1] * sa + rel[2] * ca],
+                2 => [rel[0] * ca - rel[1] * sa, rel[0] * sa + rel[1] * ca, rel[2]],
+                _ => [rel[0] * ca + rel[2] * sa, rel[1], -rel[0] * sa + rel[2] * ca],
+            };
+            let c_raw = [
+                rot[0] * sgn[0] + sym_origin[0],
+                rot[1] * sgn[1] + sym_origin[1],
+                rot[2] * sgn[2] + sym_origin[2],
+            ];
+            let (c, hit_n) = if xi > 0 {
+                let dir = proj_dir.unwrap_or_else(|| {
+                    normalize3([c_raw[0] - aabb_center[0], c_raw[1] - aabb_center[1], c_raw[2] - aabb_center[2]])
+                });
+                project_symmetry_point_onto_surface(&mesh.geom, bvh_ref, c_raw, dir, mesh_diag, r)
+            } else {
+                (c_raw, None)
+            };
+            if hit_n.is_some() {
+                last_hit_norm = hit_n;
+            }
+            pts.push(c);
+        }
+        sym_groups.push(pts);
+        let gn = if xi == 0 {
+            front_face.map(xform_dir)
+        } else if front_face.is_some() {
+            last_hit_norm.or(proj_dir)
+        } else {
+            None
+        };
+        group_normals.push(gn);
+    }
+    // Radial copies must face along the surface they land on.
+    if rad_n > 1 && front_face.is_some() {
+        for (points, normal) in sym_groups.iter().zip(&mut group_normals).skip(1).filter(|(_, normal)| normal.is_none()) {
+            let local = estimate_local_surface_normal(&mesh.geom, bvh_ref, pbvh_ref, points[points.len() / 2], r);
+            *normal = (dot3(local, local) > 0.25).then_some(local);
+        }
+    }
+    (sym_groups, group_normals)
+}
+
+/// The frame in which each copy of a brush starts its stroke.
+fn stroke_frames(mesh: &Mesh, copies: &[Vec<[f32; 3]>], radius: f32) -> Vec<StrokeAnchorFrame> {
+    let bvh = mesh.ray_bvh.is_valid().then_some(&mesh.ray_bvh);
+    let pbvh = (mesh.pbvh.valid && !mesh.pbvh.leaves.is_empty()).then_some(&mesh.pbvh);
+    copies.iter().map(|points| init_anchor_frame(points[0], estimate_local_surface_normal(&mesh.geom, bvh, pbvh, points[0], radius))).collect()
 }
 
 fn init_anchor_frame(pos: [f32; 3], normal: [f32; 3]) -> StrokeAnchorFrame {
