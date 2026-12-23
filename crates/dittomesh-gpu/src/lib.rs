@@ -965,6 +965,49 @@ impl GpuViewport {
         Ok(written)
     }
 
+    /// Copies a frame that finished drawing since the last harvest into `out_bgra`, without waiting
+    /// and without drawing a new one. Returns the bytes written, or `0` while no newer frame is ready.
+    ///
+    /// A pipelined frame otherwise stays unseen until the next frame is drawn. A stroke calls this
+    /// between its steps, so what it drew a step ago is on screen before the next step's work starts.
+    pub fn take_ready_frame(&mut self, out_bgra: &mut [u8]) -> Result<usize, String> {
+        let Some(targets) = self.targets.as_ref() else {
+            return Ok(0);
+        };
+        let expected_bytes = (targets.width as usize) * (targets.height as usize) * 4;
+        if out_bgra.len() < expected_bytes {
+            return Err(format!("Output buffer too small: need {expected_bytes}, got {}", out_bgra.len()));
+        }
+        if targets.readback_slots.iter().all(|s| s.is_idle()) {
+            return Ok(0);
+        }
+
+        #[cfg(test)]
+        let skip_poll = self.defer_async_poll_for_test;
+        #[cfg(not(test))]
+        let skip_poll = false;
+        if !skip_poll {
+            self.device.poll(wgpu::Maintain::Poll);
+            self.advance_pending_slots()?;
+        }
+
+        let targets = self.targets.as_mut().expect("FrameTargets initialized");
+        let newest_ready = (0..READBACK_RING_LEN)
+            .filter(|&i| targets.readback_slots[i].is_ready())
+            .max_by_key(|&i| targets.readback_slots[i].frame_seq);
+        let Some(idx) = newest_ready else {
+            return Ok(0);
+        };
+        let written = targets.copy_ready_slot_to_bgra(idx, out_bgra);
+        self.stats.frames_read_back += 1;
+        for i in 0..READBACK_RING_LEN {
+            if i != idx {
+                targets.readback_slots[i].discard_if_ready();
+            }
+        }
+        Ok(written)
+    }
+
     fn advance_pending_slots(&mut self) -> Result<(), String> {
         if let Some(targets) = self.targets.as_mut() {
             for slot in &mut targets.readback_slots {
@@ -3190,6 +3233,48 @@ mod tests {
         assert_eq!(st.overlay_upload_bytes, 0, "Cached overlay generation must upload 0 bytes");
         assert_eq!(st.overlay_upload_count, 0, "Cached overlay generation must perform 0 uploads");
         assert_eq!(st.mesh_bg_creates, 0, "Orbit must create 0 new bind groups");
+    }
+
+    #[test]
+    fn take_ready_frame_delivers_the_in_flight_frame_without_waiting_or_drawing() {
+        let Ok(mut gpu) = GpuViewport::new() else {
+            return;
+        };
+        let mut scene = Scene::new();
+        let mesh_id = scene.add_mesh(dittomesh_core::primitives::make_icosphere(1.0, 2));
+        let draws =
+            [GpuMeshDraw { mesh_id, selected: 0, opacity: 1.0, slots_ptr: std::ptr::null(), slot_count: 0, _pad: 0 }];
+        let ov = GpuOverlayDesc::default();
+        let (w, h) = (128u32, 128u32);
+        let expected = (w * h * 4) as usize;
+        let mut out = vec![0u8; expected];
+
+        assert_eq!(gpu.take_ready_frame(&mut out).unwrap(), 0, "Nothing was drawn yet");
+
+        let desc = test_frame_desc(w, h, [0.0, 0.0, 3.2]);
+        assert_eq!(gpu.render_frame_pipelined(&mut scene, &desc, &draws, &ov, &mut out).unwrap(), 0);
+        gpu.reset_stats();
+
+        // The frame above is in flight. Harvest it by polling alone: no second draw, no blocking wait.
+        let mut written = 0usize;
+        for _ in 0..2000 {
+            written = gpu.take_ready_frame(&mut out).unwrap();
+            if written != 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(written, expected, "The in-flight frame must arrive without another draw");
+        let center = ((h / 2) * w + (w / 2)) as usize * 4;
+        assert!(out[center] > 20 || out[center + 1] > 20 || out[center + 2] > 20, "Harvested frame shows the lit sphere");
+        let st = gpu.stats();
+        assert_eq!(st.blocking_wait_count, 0, "Harvesting never waits on the GPU");
+        assert_eq!(st.frames_read_back, 1);
+
+        assert_eq!(gpu.take_ready_frame(&mut out).unwrap(), 0, "A frame is handed out once");
+        assert_eq!(gpu.flush_readback(&mut out).unwrap(), 0, "Nothing is left in flight to flush");
+        let mut small = vec![0u8; 16];
+        assert!(gpu.take_ready_frame(&mut small).is_err(), "A buffer smaller than the frame is refused");
     }
 
     #[test]

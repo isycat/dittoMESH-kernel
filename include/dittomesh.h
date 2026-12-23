@@ -1083,6 +1083,7 @@ int32_t dm_gpu_render_frame(DmGpuContext* gpu, DmScene* scene, const DmGpuFrameD
 void dm_gpu_set_overlay_generations(DmGpuContext* gpu, const DmGpuOverlayGenerations* gens);
 int32_t dm_gpu_render_frame_pipelined(DmGpuContext* gpu, DmScene* scene, const DmGpuFrameDesc* frame_desc, const DmGpuMeshDraw* meshes, uint32_t mesh_count, const DmGpuOverlayDesc* overlays, uint8_t* out_bgra, uint32_t out_cap);
 int32_t dm_gpu_flush_readback(DmGpuContext* gpu, uint8_t* out_bgra, uint32_t out_cap);
+int32_t dm_gpu_take_ready_frame(DmGpuContext* gpu, uint8_t* out_bgra, uint32_t out_cap);
 int32_t dm_gpu_get_stats(const DmGpuContext* gpu, DmGpuViewportStats* out_stats);
 void dm_gpu_reset_stats(DmGpuContext* gpu);
 

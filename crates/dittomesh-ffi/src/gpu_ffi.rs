@@ -273,6 +273,31 @@ pub unsafe extern "C" fn dm_gpu_flush_readback(
     })
 }
 
+/// Copies a frame that finished since the last harvest into `out_bgra` without waiting or drawing.
+/// Returns the bytes written, `0` while no newer frame is ready, or `-1` on error.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_gpu_take_ready_frame(
+    gpu: *mut DmGpuContext,
+    out_bgra: *mut u8,
+    out_cap: u32,
+) -> i32 {
+    clear_last_error();
+    if gpu.is_null() || out_bgra.is_null() {
+        set_last_error("dm_gpu_take_ready_frame: null required argument");
+        return -1;
+    }
+    let out_buf = unsafe { slice::from_raw_parts_mut(out_bgra, out_cap as usize) };
+    catch_ffi_panic("dm_gpu_take_ready_frame", -1, || {
+        match unsafe { (*gpu).inner.take_ready_frame(out_buf) } {
+            Ok(written) => written as i32,
+            Err(err) => {
+                set_last_error(err);
+                -1
+            }
+        }
+    })
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_gpu_get_stats(
     gpu: *const DmGpuContext,
