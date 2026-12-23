@@ -1,10 +1,7 @@
 //! Pieces of a texture set, for compositing one dirty rectangle without touching the rest of the texture.
 
-use crate::material_graph::{PbrTextureSet, Tex2D};
-use crate::material_layers::PbrPlanes;
-use crate::paint_tile_engine::{PACK_CH_AORM, PACK_CH_BASE, PACK_CH_EMISSIVE, PACK_CH_NORMAL};
+use crate::material_graph::Tex2D;
 use crate::tiled_tex::{TexelPlane, TiledTex, tile_columns};
-use std::collections::BTreeMap;
 
 /// `[x0, y0, x1, y1]`, without the last column and row.
 pub(crate) type Rect = [u32; 4];
@@ -20,15 +17,6 @@ pub(crate) fn crop<P: TexelPlane>(src: &P, [x0, y0, x1, y1]: Rect) -> Tex2D {
     Tex2D { width: x1 - x0, height: y1 - y0, data }
 }
 
-/// Writes a texture of the rectangle's size over the texels within it.
-pub(crate) fn paste(dst: &mut Tex2D, src: &Tex2D, [x0, y0, x1, y1]: Rect) {
-    let (width, stride) = ((x1 - x0) as usize, dst.width as usize);
-    for (row, texels) in src.data.chunks_exact(width).take((y1 - y0) as usize).enumerate() {
-        let at = (y0 as usize + row) * stride + x0 as usize;
-        dst.data[at..at + width].copy_from_slice(texels);
-    }
-}
-
 /// A piece of a texture, addressed by the place of its texels in the whole one.
 pub(crate) struct RectTex {
     rect: Rect,
@@ -40,19 +28,6 @@ impl RectTex {
     /// `piece` holds the texels of `rect`, which lies in a texture of `size`.
     pub fn new(piece: Tex2D, rect: Rect, size: (u32, u32)) -> Self {
         Self { rect, size, data: piece.data }
-    }
-
-    fn empty(rect: Rect, size: (u32, u32)) -> Self {
-        Self { rect, size, data: Vec::new() }
-    }
-
-    fn swap_with(&mut self, dst: &mut Tex2D) {
-        let [x0, y0, x1, _] = self.rect;
-        let (width, stride) = ((x1 - x0) as usize, dst.width as usize);
-        for (row, texels) in self.data.chunks_exact_mut(width).enumerate() {
-            let at = (y0 as usize + row) * stride + x0 as usize;
-            dst.data[at..at + width].swap_with_slice(texels);
-        }
     }
 }
 
@@ -96,52 +71,6 @@ impl TexelPlane for MaskPlane<'_> {
             Self::Whole(tex) => tex.size(),
             Self::Piece(tex) => tex.size(),
         }
-    }
-}
-
-/// One rectangle of a composite, for layers that blend among themselves before they reach the rest.
-pub(crate) struct RectSet {
-    planes: [RectTex; 7],
-    custom: BTreeMap<String, RectTex>,
-}
-
-impl RectSet {
-    /// Copies the planes of the channels in `gate`.
-    pub fn copy(src: &PbrTextureSet, rect: Rect, gate: u32) -> Self {
-        let size = src.base_color.size();
-        let gates = [PACK_CH_BASE, PACK_CH_AORM, PACK_CH_AORM, PACK_CH_NORMAL, PACK_CH_NORMAL, PACK_CH_AORM, PACK_CH_EMISSIVE];
-        let source = src.planes();
-        Self {
-            planes: std::array::from_fn(|i| {
-                if gate & gates[i] == 0 { RectTex::empty(rect, size) } else { RectTex::new(crop(source[i], rect), rect, size) }
-            }),
-            custom: src.custom.iter().map(|(name, tex)| (name.clone(), RectTex::new(crop(tex, rect), rect, size))).collect(),
-        }
-    }
-
-    /// Exchanges these texels with those of `dst`.
-    pub fn swap_with(&mut self, dst: &mut PbrTextureSet) {
-        let targets = [
-            &mut dst.base_color, &mut dst.metallic, &mut dst.roughness, &mut dst.height, &mut dst.normal, &mut dst.ao, &mut dst.emissive,
-        ];
-        for (piece, target) in self.planes.iter_mut().zip(targets) {
-            piece.swap_with(target);
-        }
-        for (name, piece) in &mut self.custom {
-            if let Some(target) = dst.custom.get_mut(name) {
-                piece.swap_with(target);
-            }
-        }
-    }
-}
-
-impl PbrPlanes for RectSet {
-    type Plane = RectTex;
-    fn planes(&self) -> [&RectTex; 7] {
-        self.planes.each_ref()
-    }
-    fn custom(&self) -> &BTreeMap<String, RectTex> {
-        &self.custom
     }
 }
 

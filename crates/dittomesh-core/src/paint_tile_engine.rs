@@ -511,11 +511,12 @@ impl DirtyTileGrid {
     }
 }
 
-/// Cache-line-friendly packed pixel for a sparse 64×64 below-stack tile (52 bytes/px, 1 L1 line!).
+/// Cache-line-friendly packed pixel for a sparse 64×64 below-stack tile (56 bytes/px, 1 L1 line!).
 #[derive(Debug, Clone, Copy)]
 #[repr(C)]
 pub struct BelowTilePx {
     pub bc: [f32; 3],
+    pub op: f32,
     pub mt: f32,
     pub rg: f32,
     pub ht: f32,
@@ -528,6 +529,7 @@ impl Default for BelowTilePx {
     fn default() -> Self {
         Self {
             bc: [0.5, 0.5, 0.5],
+            op: 1.0,
             mt: 0.0,
             rg: 0.5,
             ht: 0.5,
@@ -535,6 +537,15 @@ impl Default for BelowTilePx {
             nr: [0.5, 0.5, 1.0],
             em: [0.0, 0.0, 0.0],
         }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct BelowTile(pub [BelowTilePx; 4096]);
+
+impl Default for BelowTile {
+    fn default() -> Self {
+        Self([BelowTilePx::default(); 4096])
     }
 }
 
@@ -550,7 +561,7 @@ pub struct BelowLayerCache {
     pub active_layer_id: u32,
     pub active_layer_idx: usize,
     pub valid_tiles: DirtyTileGrid,
-    pub tiles: Vec<Option<Box<[BelowTilePx; 4096]>>>,
+    pub tiles: Vec<Option<Box<BelowTile>>>,
 }
 
 impl BelowLayerCache {
