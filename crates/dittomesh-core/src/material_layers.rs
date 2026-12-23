@@ -39,7 +39,7 @@ use crate::rect_tex::{MaskPlane, Rect, RectSet, RectTex, crop, paste};
 use crate::paint_tile_engine::{
     BelowLayerCache, BelowTilePx, DIRTY_TILE_SHIFT, DirtyTileGrid, PACK_CH_ALL, PACK_CH_AORM,
     PACK_CH_BASE, PACK_CH_EMISSIVE, PACK_CH_NORMAL, RibbonScratch,
-    bin_ribbon_triangles_by_uv_tile, pack_channels_for_pbr_mask,
+    bin_ribbon_triangles_by_uv_tile, pack_channels_for_pbr_mask, triangle_normal,
 };
 use crate::mask_effects::eval_surface_generator;
 use crate::pool::parallel_for;
@@ -1251,7 +1251,7 @@ pub struct MultiChannelBrush {
     pub symmetry: SymmetryFlags,
     /// Optional surface/camera normal for backface culling (prevents 3D brush bleed-through on thin geometry!).
     pub front_face_normal: Option<[f32; 3]>,
-    /// Minimum `dot(vertex_normal, front_face_normal)` required to paint when `front_face_normal` is `Some` (default `0.05`).
+    /// Minimum `dot(normal, front_face_normal)` required to paint, of the shading normal or the triangle's own, when `front_face_normal` is `Some` (default `0.05`).
     pub front_face_min_dot: f32,
 }
 
@@ -3350,7 +3350,8 @@ impl MaterialLayerStack {
         let has_rg = brush.channels.contains(PbrChannelMask::ROUGHNESS);
         let has_ht = brush.channels.contains(PbrChannelMask::HEIGHT);
         let has_em = brush.channels.contains(PbrChannelMask::EMISSIVE);
-        let need_nrm_interp = eff_front_face.is_some()
+        let any_front_face = eff_front_face.is_some();
+        let need_nrm_interp = any_front_face
             || (mat_input.is_some() && matches!(alignment, BrushAlignment::ModelAligned | BrushAlignment::WorldAligned));
 
         let hardness = self.brush_falloff_hardness.clamp(0.0, 1.0);
@@ -3398,6 +3399,7 @@ impl MaterialLayerStack {
                     let (anx, any, anz) = (geom.nx[a], geom.ny[a], geom.nz[a]);
                     let (bnx, bny, bnz) = (geom.nx[b], geom.ny[b], geom.nz[b]);
                     let (cnx, cny, cnz) = (geom.nx[c], geom.ny[c], geom.nz[c]);
+                    let face_n = if any_front_face { triangle_normal(geom, a, b, c) } else { [0.0; 3] };
 
                     let mut local_cnt = 0usize;
                     let mut local_overflow = false;
@@ -3413,7 +3415,7 @@ impl MaterialLayerStack {
                             let da = anx * fnrm[0] + any * fnrm[1] + anz * fnrm[2];
                             let db = bnx * fnrm[0] + bny * fnrm[1] + bnz * fnrm[2];
                             let dc = cnx * fnrm[0] + cny * fnrm[1] + cnz * fnrm[2];
-                            if da.max(db).max(dc) < eff_front_dot {
+                            if da.max(db).max(dc).max(dot3(face_n, fnrm)) < eff_front_dot {
                                 continue;
                             }
                         }
@@ -3509,7 +3511,7 @@ impl MaterialLayerStack {
                                         let mut skip_pixel = false;
                                         let mut normal_w = 1.0f32;
                                         if let Some(fnrm) = single_fnrm {
-                                            let nd = enx * fnrm[0] + eny * fnrm[1] + enz * fnrm[2];
+                                            let nd = (enx * fnrm[0] + eny * fnrm[1] + enz * fnrm[2]).max(dot3(face_n, fnrm));
                                             if nd < eff_front_dot {
                                                 skip_pixel = true;
                                             } else {
@@ -3562,7 +3564,7 @@ impl MaterialLayerStack {
                                             let gi = gi_u16 as usize;
                                             let mut normal_w = 1.0f32;
                                             if let Some(fnrm) = normals_ref[gi] {
-                                                let nd = enx * fnrm[0] + eny * fnrm[1] + enz * fnrm[2];
+                                                let nd = (enx * fnrm[0] + eny * fnrm[1] + enz * fnrm[2]).max(dot3(face_n, fnrm));
                                                 if nd < eff_front_dot {
                                                     continue;
                                                 }
@@ -3599,7 +3601,7 @@ impl MaterialLayerStack {
                                             }
                                             let mut normal_w = 1.0f32;
                                             if let Some(fnrm) = normals_ref[gi] {
-                                                let nd = enx * fnrm[0] + eny * fnrm[1] + enz * fnrm[2];
+                                                let nd = (enx * fnrm[0] + eny * fnrm[1] + enz * fnrm[2]).max(dot3(face_n, fnrm));
                                                 if nd < eff_front_dot {
                                                     continue;
                                                 }
@@ -6681,7 +6683,8 @@ impl MaterialLayerStack {
         let bounds_ref = &group_bounds;
         let normals_ref = &group_normals;
         let alpha_ref = brush_alpha.as_ref();
-        let need_nrm_interp = front_face.is_some();
+        let any_front_face = front_face.is_some();
+        let need_nrm_interp = any_front_face;
 
         let hardness = self.brush_falloff_hardness.clamp(0.0, 1.0);
         let run_tiles = |ts: usize, te: usize| unsafe {
@@ -6724,6 +6727,7 @@ impl MaterialLayerStack {
                     let (anx, any, anz) = (geom.nx[a], geom.ny[a], geom.nz[a]);
                     let (bnx, bny, bnz) = (geom.nx[b], geom.ny[b], geom.nz[b]);
                     let (cnx, cny, cnz) = (geom.nx[c], geom.ny[c], geom.nz[c]);
+                    let face_n = if any_front_face { triangle_normal(geom, a, b, c) } else { [0.0; 3] };
 
                     let mut local_cnt = 0usize;
                     let mut local_overflow = false;
@@ -6739,7 +6743,7 @@ impl MaterialLayerStack {
                             let da = anx * fnrm[0] + any * fnrm[1] + anz * fnrm[2];
                             let db = bnx * fnrm[0] + bny * fnrm[1] + bnz * fnrm[2];
                             let dc = cnx * fnrm[0] + cny * fnrm[1] + cnz * fnrm[2];
-                            if da.max(db).max(dc) < 0.05 {
+                            if da.max(db).max(dc).max(dot3(face_n, fnrm)) < 0.05 {
                                 continue;
                             }
                         }
@@ -6827,7 +6831,7 @@ impl MaterialLayerStack {
                                             let gi = gi_u16 as usize;
                                             let mut normal_w = 1.0f32;
                                             if let Some(fnrm) = normals_ref[gi] {
-                                                let nd = enx * fnrm[0] + eny * fnrm[1] + enz * fnrm[2];
+                                                let nd = (enx * fnrm[0] + eny * fnrm[1] + enz * fnrm[2]).max(dot3(face_n, fnrm));
                                                 if nd < 0.05 {
                                                     continue;
                                                 }
@@ -6862,7 +6866,7 @@ impl MaterialLayerStack {
                                             }
                                             let mut normal_w = 1.0f32;
                                             if let Some(fnrm) = normals_ref[gi] {
-                                                let nd = enx * fnrm[0] + eny * fnrm[1] + enz * fnrm[2];
+                                                let nd = (enx * fnrm[0] + eny * fnrm[1] + enz * fnrm[2]).max(dot3(face_n, fnrm));
                                                 if nd < 0.05 {
                                                     continue;
                                                 }
@@ -10391,11 +10395,12 @@ fn rasterize_3d_dab_generic<F: FnMut(usize, f32, [f32; 3], [f32; 3])>(
             if sc[2] + r < minz || sc[2] - r > maxz { continue; }
 
             // Fast triangle-level backface culling when front_face_normal is enabled!
+            let face_dot = sn.map_or(0.0, |fnrm| dot3(triangle_normal(geom, a, b, c), fnrm));
             if let Some(fnrm) = sn {
                 let da = geom.nx[a] * fnrm[0] + geom.ny[a] * fnrm[1] + geom.nz[a] * fnrm[2];
                 let db = geom.nx[b] * fnrm[0] + geom.ny[b] * fnrm[1] + geom.nz[b] * fnrm[2];
                 let dc = geom.nx[c] * fnrm[0] + geom.ny[c] * fnrm[1] + geom.nz[c] * fnrm[2];
-                if da.max(db).max(dc) < front_face_min_dot {
+                if da.max(db).max(dc).max(face_dot) < front_face_min_dot {
                     continue;
                 }
             }
@@ -10448,7 +10453,7 @@ fn rasterize_3d_dab_generic<F: FnMut(usize, f32, [f32; 3], [f32; 3])>(
                             let nz = geom.nz[a] * bl0 + geom.nz[b] * bl1 + geom.nz[c] * bl2;
                             let mut normal_w = 1.0f32;
                             if let Some(fnrm) = sn {
-                                let nd = nx * fnrm[0] + ny * fnrm[1] + nz * fnrm[2];
+                                let nd = (nx * fnrm[0] + ny * fnrm[1] + nz * fnrm[2]).max(face_dot);
                                 if nd < front_face_min_dot {
                                     l0 += dl0_dx;
                                     l1 += dl1_dx;
@@ -10828,6 +10833,55 @@ mod symmetry_and_artifact_tests {
             if found { hit_sectors += 1; }
         }
         assert_eq!(hit_sectors, 6, "6-fold radial paint must hit all 6 sectors");
+    }
+
+    #[test]
+    fn flat_face_toward_the_camera_takes_paint_evenly() {
+        let mut mesh = crate::primitives::make_cube(2.0);
+        mesh.uv_smart_project(0.95, 0.02);
+        mesh.ensure_ray_bvh();
+        let brush = MultiChannelBrush {
+            channels: PbrChannelMask::BASE_COLOR,
+            base_color: [1.0, 0.0, 0.0, 1.0],
+            radius: 0.3,
+            strength: 1.0,
+            ..Default::default()
+        };
+        // Corner normals on the far side point away from this camera, though the whole top is in view.
+        let eye = Some(normalize3([0.6, 0.5, 0.6]));
+        let paint = |tool: usize, front: Option<[f32; 3]>, at: [f32; 3]| -> Vec<f32> {
+            let mut stack = MaterialLayerStack::new(512, 512);
+            stack.add_fill_layer("Base", [0.0, 0.0, 0.0, 1.0], 0.0, 0.5, 0.5);
+            stack.brush_front_face = front;
+            match tool {
+                0 => {
+                    let layer = stack.add_paint_layer("Paint");
+                    stack.paint_3d_material_ribbon(&mesh, layer, &[at], brush, None, 1.0, [0.0; 3], 1, 1, false);
+                }
+                1 => {
+                    let layer = stack.add_paint_layer("Paint");
+                    stack.paint_3d_dab(&mesh, layer, at, MultiChannelBrush { front_face_normal: front, ..brush });
+                }
+                _ => {
+                    let layer = stack.add_fill_layer("Masked", [1.0, 0.0, 0.0, 1.0], 0.0, 0.5, 0.5);
+                    stack.paint_mask_3d_ribbon(&mesh, layer, &[at], 0.0, 0.3, 1.0, FalloffCurve::Smooth, SymmetryFlags::NONE);
+                }
+            }
+            stack.evaluate_full();
+            let red = stack.composite.base_color.data.iter().map(|c| c[0]);
+            if tool < 2 { red.collect() } else { red.map(|r| 1.0 - r).collect() }
+        };
+        for tool in 0..3 {
+            for (x, z) in [(-0.5, 0.0), (0.5, 0.0), (-0.5, -0.5), (0.0, -0.5)] {
+                let at = [x, 1.0, z];
+                let all = paint(tool, None, at);
+                assert!(all.iter().sum::<f32>() > 100.0, "tool {tool} paints at {at:?}");
+                let off = all.iter().zip(paint(tool, eye, at)).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                assert!(off < 1e-3, "tool {tool} at {at:?} is {off} short of the paint without the front faces filter");
+            }
+            let under = paint(tool, eye, [-0.5, -1.0, -0.5]).into_iter().fold(0.0f32, f32::max);
+            assert!(under < 1e-3, "tool {tool} painted the underside by {under}");
+        }
     }
 
     #[test]

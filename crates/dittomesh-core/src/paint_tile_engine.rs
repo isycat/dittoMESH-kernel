@@ -589,6 +589,25 @@ pub struct RibbonScratch {
     pub tile_px_bounds: Vec<[u8; 4]>,
 }
 
+/// A triangle's own unit normal, on the side its vertices' normals are on whichever way it is wound, or zero if it has no area.
+///
+/// The vertices of a hard edge share one smoothed normal that can point away from the camera while the flat face beside it
+/// is in full view, so a front face test needs this one too.
+pub(crate) fn triangle_normal(geom: &GeometryStore, a: usize, b: usize, c: usize) -> [f32; 3] {
+    let u = [geom.px[b] - geom.px[a], geom.py[b] - geom.py[a], geom.pz[b] - geom.pz[a]];
+    let v = [geom.px[c] - geom.px[a], geom.py[c] - geom.py[a], geom.pz[c] - geom.pz[a]];
+    let n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+    let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+    if len <= 0.0 || !len.is_finite() {
+        return [0.0; 3];
+    }
+    let side = n[0] * (geom.nx[a] + geom.nx[b] + geom.nx[c])
+        + n[1] * (geom.ny[a] + geom.ny[b] + geom.ny[c])
+        + n[2] * (geom.nz[a] + geom.nz[b] + geom.nz[c]);
+    let k = if side < 0.0 { -1.0 / len } else { 1.0 / len };
+    [n[0] * k, n[1] * k, n[2] * k]
+}
+
 /// Bins all mesh triangles overlapping a ribbon of 3D brush spheres (`centers`, `radius`)
 /// into 64×64 UV tiles so worker threads can rasterize each tile in parallel with zero locks!
 #[allow(clippy::too_many_arguments)]
@@ -718,7 +737,9 @@ pub fn bin_ribbon_triangles_by_uv_tile(
                     let da = geom.nx[a] * fnrm[0] + geom.ny[a] * fnrm[1] + geom.nz[a] * fnrm[2];
                     let db = geom.nx[b] * fnrm[0] + geom.ny[b] * fnrm[1] + geom.nz[b] * fnrm[2];
                     let dc = geom.nx[c] * fnrm[0] + geom.ny[c] * fnrm[1] + geom.nz[c] * fnrm[2];
-                    if da.max(db).max(dc) < front_face_min_dot {
+                    let n = triangle_normal(geom, a, b, c);
+                    let face = n[0] * fnrm[0] + n[1] * fnrm[1] + n[2] * fnrm[2];
+                    if da.max(db).max(dc).max(face) < front_face_min_dot {
                         continue;
                     }
                 }
