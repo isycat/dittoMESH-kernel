@@ -1120,6 +1120,36 @@ int32_t dm_mat_stack_add_mask_fill(DmMaterialStack* stack, uint32_t layer_id, in
 int32_t dm_mat_stack_invert_mask(DmMaterialStack* stack, uint32_t layer_id);
 int32_t dm_mat_stack_clear_mask(DmMaterialStack* stack, uint32_t layer_id);
 int32_t dm_mat_stack_add_mask_noise(DmMaterialStack* stack, uint32_t layer_id, float scale, float balance, float contrast, uint32_t seed);
+
+/* One mask effect of a layer. Kinds and their params, where "grunge" breaks the mask up with noise:
+   0 curvature, 1 AO and 14 thickness {balance, contrast, grunge amount, grunge scale};
+   2 world normal {balance, contrast, direction xyz}; 3 position {axis, from, to};
+   4 noise {balance, contrast, scale, octaves}; 5 anchor {low, high, channel (0 mask, 1 base color, 2 height, 3 roughness, 4 metallic)};
+   6 ID color {r, g, b, tolerance}; 7 face group {group, feather in px};
+   8 levels {in low, in mid, in high, out low, out high}; 9 histogram scan {position, contrast}; 10 blur {radius};
+   11 slope blur {intensity, samples, mode, noise scale}; 12 invert; 13 sharpen {intensity};
+   15 runoff {balance, contrast, scale, length, crevices}; 16 gradient {start, end, direction xyz};
+   17 distance {radius, softness, center xyz}; 18 UV edges {width up to 1/16 of the texture, softness, grunge amount, grunge scale};
+   255 an effect that does not fit here: written back, it keeps the effect that source names. */
+typedef struct DmMaskEffect {
+    uint32_t kind;
+    uint32_t blend;
+    uint32_t enabled;
+    uint32_t invert;
+    uint32_t seed;
+    uint32_t source; /* its place in the list it was read from */
+    float opacity;
+    float params[8];
+    uint32_t anchor_len;
+    uint8_t anchor[64]; /* UTF-8, not terminated */
+} DmMaskEffect;
+
+/* Returns how many effects the layer's mask has, or -1 without such a layer, and writes at most cap of them. */
+int32_t dm_mat_stack_mask_effects(DmMaterialStack* stack, uint32_t layer_id, DmMaskEffect* out_effects, uint32_t cap);
+/* Replaces the effects and keeps the painted mask. Returns 0 and changes nothing when one is invalid. */
+int32_t dm_mat_stack_set_mask_effects(DmMaterialStack* stack, uint32_t layer_id, const DmMaskEffect* effects, uint32_t count);
+/* Copies a baked map as width * height linear RGBA floats. kind as in DmMatGraphMeshMap. Returns 0 when it is not baked. */
+int32_t dm_mat_stack_baked_map(const DmMaterialStack* stack, uint32_t kind, uint32_t width, uint32_t height, float* out_rgba);
 int32_t dm_mat_stack_add_layer_filter(DmMaterialStack* stack, uint32_t layer_id, uint32_t filter_kind, float p0, float p1, float p2);
 int32_t dm_mat_stack_set_brush_alignment(DmMaterialStack* stack, uint32_t alignment_mode);
 int32_t dm_mat_stack_clear_layer_filters(DmMaterialStack* stack, uint32_t layer_id);

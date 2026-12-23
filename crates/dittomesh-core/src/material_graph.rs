@@ -1437,7 +1437,12 @@ impl MaterialGraph {
             }
             GraphNodeOp::MeshMapInput { map_kind } => {
                 if let Some(m) = mesh_maps.get(map_kind) {
-                    if m.width == w && m.height == h { m.clone() } else { eval_resample(m, w, h) }
+                    let mut map = if m.width == w && m.height == h { m.clone() } else { eval_resample(m, w, h) };
+                    if *map_kind == MeshMapKind::Position {
+                        // Its alpha holds the distance to the edge of the UV island, not an opacity.
+                        map.data.iter_mut().for_each(|texel| texel[3] = 1.0);
+                    }
+                    map
                 } else {
                     match map_kind {
                         MeshMapKind::AmbientOcclusion | MeshMapKind::Thickness => Tex2D::new_gray(w, h, 1.0),

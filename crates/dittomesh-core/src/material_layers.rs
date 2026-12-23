@@ -40,6 +40,7 @@ use crate::paint_tile_engine::{
     PACK_CH_BASE, PACK_CH_EMISSIVE, PACK_CH_NORMAL, RibbonScratch,
     bin_ribbon_triangles_by_uv_tile, pack_channels_for_pbr_mask,
 };
+use crate::mask_effects::eval_surface_generator;
 use crate::pool::parallel_for;
 use crate::ray_bvh::RayBvh;
 use crate::scene::Mesh;
@@ -653,6 +654,37 @@ pub enum MaskEffectOp {
     FaceGroupSelect { group_id: i32, feather_px: f32 },
     /// Filter applied directly to the mask (`Levels`, `HistogramScan`, `Blur`, `SlopeBlur`, `Invert`).
     Filter(LayerFilter),
+    /// Thin parts, from baked `Thickness`.
+    ThicknessGenerator {
+        balance: f32,
+        contrast: f32,
+        invert: bool,
+        grunge_amount: f32,
+        grunge_scale: f32,
+        seed: u32,
+    },
+    /// Streaks that run down steep surfaces. `crevices` keeps them to where baked `AmbientOcclusion` is dark.
+    RunoffGenerator {
+        balance: f32,
+        contrast: f32,
+        scale: f32,
+        length: f32,
+        crevices: f32,
+        seed: u32,
+    },
+    /// Ramp along any direction across the object's bounds.
+    GradientGenerator { direction: [f32; 3], start: f32, end: f32, invert: bool },
+    /// Everything near a point. The point and the radius are shares of the object's bounds.
+    DistanceGenerator { center: [f32; 3], radius: f32, softness: f32, invert: bool },
+    /// Borders of UV islands. `width` is a share of the texture's width.
+    UvEdgeGenerator {
+        width: f32,
+        softness: f32,
+        invert: bool,
+        grunge_amount: f32,
+        grunge_scale: f32,
+        seed: u32,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -904,6 +936,11 @@ fn eval_mask_generator(
             }
         }
         MaskEffectOp::Filter(_) => {}
+        MaskEffectOp::ThicknessGenerator { .. }
+        | MaskEffectOp::RunoffGenerator { .. }
+        | MaskEffectOp::GradientGenerator { .. }
+        | MaskEffectOp::DistanceGenerator { .. }
+        | MaskEffectOp::UvEdgeGenerator { .. } => return eval_surface_generator(op, w, h, mesh_maps),
     }
     out
 }
@@ -972,6 +1009,11 @@ pub struct MaterialLayer {
 }
 
 impl MaterialLayer {
+    /// Evaluates the mask again next time, and keeps the layer's own maps.
+    pub(crate) fn forget_mask(&mut self) {
+        self.cached_mask = None;
+    }
+
     /// Structural copy that drops rebuildable derived caches (`cached_mask`, `cached_pbr`) and shares
     /// immutable paint/mask/fill buffers via `Arc` copy-on-write (zero pixel allocations).
     pub(crate) fn clone_for_undo(&self) -> Self {

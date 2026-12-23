@@ -8,6 +8,7 @@
 #![allow(clippy::missing_safety_doc)]
 
 mod dittomat_ffi;
+mod mask_effects_ffi;
 mod mat_graph_ffi;
 #[cfg(not(target_arch = "wasm32"))]
 mod gpu_ffi;

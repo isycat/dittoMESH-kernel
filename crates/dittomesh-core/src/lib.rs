@@ -26,6 +26,7 @@ pub mod image_io;
 pub mod io;
 pub mod io_d3d;
 pub mod io_scene;
+pub mod mask_effects;
 pub mod material_graph;
 pub mod mat_graph_runner;
 pub mod material_layers;

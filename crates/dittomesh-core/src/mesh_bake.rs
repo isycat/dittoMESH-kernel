@@ -14,6 +14,7 @@ use crate::attr::{AttrColumn, AttrDomain, semantic};
 use crate::data_transfer::{TriSpatialIndex, apply_mesh_transform};
 use crate::geometry::GeometryStore;
 use crate::material_graph::{MeshMapKind, Tex2D};
+use crate::mask_effects::UV_EDGE_REACH;
 use crate::material_layers::{dilate_tex2d_batch, tri_uvs_to_atlas_px};
 use crate::pbvh::RayHit;
 use crate::pool::parallel_for;
@@ -168,9 +169,67 @@ pub fn bake_from_highpoly_udim(
     let high = high.map(|mesh| HighPoly::new(low, mesh, &texels, cage_extrusion, map_mask));
     let bake = Bake::new(low, high.as_ref(), &texels, ao_rays, map_mask, flip_green);
     let mut maps = bake.run();
+    if let Some((_, position)) = maps.iter_mut().find(|(kind, _)| *kind == MeshMapKind::Position) {
+        store_edge_distance(position, &texels, low.geom.aabb.extent());
+    }
     let mut textures: Vec<&mut Tex2D> = maps.iter_mut().map(|(_, tex)| tex).collect();
     dilate_tex2d_batch(&mut textures, &texels.covered(), seam_dilation_px);
     maps.into_iter().collect()
+}
+
+/// Writes how far every texel is from the nearest edge of its UV island into the alpha of the position map: 0 at the
+/// edge and 1 from [`UV_EDGE_REACH`] on. Islands that touch are told apart by the jump in position between them.
+fn store_edge_distance(position: &mut Tex2D, texels: &Texels, extent: V3) {
+    let (w, h) = (texels.width, texels.height);
+    let far = (w as f32 * UV_EDGE_REACH).max(1.0);
+    let map = &position.data;
+    let is_edge = |x: usize, y: usize| {
+        let i = y * w + x;
+        let tri = texels.tri[i];
+        if tri == NONE {
+            return true;
+        }
+        let apart = |j: usize| {
+            let other = texels.tri[j];
+            if other == NONE {
+                return true;
+            }
+            let step = [0, 1, 2].map(|k| (map[i][k] - map[j][k]) * extent[k]);
+            other != tri && dot(step, step).sqrt() > 4.0 * texels.size[tri as usize].max(texels.size[other as usize])
+        };
+        x == 0 || y == 0 || x + 1 == w || y + 1 == h || apart(i - 1) || apart(i + 1) || apart(i - w) || apart(i + w)
+    };
+    let mut distance = vec![0.0f32; w * h];
+    let out = distance.as_mut_ptr() as usize;
+    parallel_for(h, 16, |y0, y1| {
+        for y in y0..y1 {
+            for x in 0..w {
+                if !is_edge(x, y) {
+                    // SAFETY: the texel is inside this call's own rows.
+                    unsafe { *(out as *mut f32).add(y * w + x) = far };
+                }
+            }
+        }
+    });
+    // Edges reach the texture's border, so no texel that is still to be measured lies on it.
+    let diagonal = std::f32::consts::SQRT_2;
+    let nearest = |distance: &[f32], i: usize, near: [usize; 4]| {
+        let [side, corner_a, above, corner_b] = near.map(|j| distance[j]);
+        distance[i].min(side + 1.0).min(above + 1.0).min(corner_a + diagonal).min(corner_b + diagonal)
+    };
+    for i in w..distance.len() {
+        if distance[i] > 0.0 {
+            distance[i] = nearest(&distance, i, [i - 1, i - w - 1, i - w, i - w + 1]);
+        }
+    }
+    for i in (0..distance.len().saturating_sub(w)).rev() {
+        if distance[i] > 0.0 {
+            distance[i] = nearest(&distance, i, [i + 1, i + w + 1, i + w, i + w - 1]);
+        }
+    }
+    for (texel, distance) in position.data.iter_mut().zip(&distance) {
+        texel[3] = distance / far;
+    }
 }
 
 /// `high` as `low` sees it when the two objects are placed differently, or `None` when it can be used as it is.

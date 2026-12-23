@@ -371,6 +371,11 @@ tagged!(MaskEffectOp {
     6 => IdColorSelect { target_color, tolerance },
     7 => FaceGroupSelect { group_id, feather_px },
     8 => Filter(inner),
+    9 => ThicknessGenerator { balance, contrast, invert, grunge_amount, grunge_scale, seed },
+    10 => RunoffGenerator { balance, contrast, scale, length, crevices, seed },
+    11 => GradientGenerator { direction, start, end, invert },
+    12 => DistanceGenerator { center, radius, softness, invert },
+    13 => UvEdgeGenerator { width, softness, invert, grunge_amount, grunge_scale, seed },
 });
 tagged!(LayerFilter {
     0 => Levels { in_low, in_mid, in_high, out_low, out_high },
