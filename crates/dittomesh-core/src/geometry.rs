@@ -568,28 +568,25 @@ impl GeometryStore {
             return Vec::new();
         }
         let ls = pbvh.leaf_size.max(64) as usize;
-        let is_in_ranges = |v: u32| -> bool {
-            dirty_ranges
-                .binary_search_by(|r| {
-                    if v < r.start {
-                        std::cmp::Ordering::Greater
-                    } else if v >= r.end() {
-                        std::cmp::Ordering::Less
-                    } else {
-                        std::cmp::Ordering::Equal
-                    }
-                })
-                .is_ok()
-        };
 
+        // One bit per vertex whose normal is recomputed: every vertex of a dirty range, then the outside
+        // vertices of the touched leaves. A bit test per triangle corner replaces two binary searches.
+        let mut target = vec![0u64; vc.div_ceil(64)];
+        for r in dirty_ranges {
+            for v in (r.start as usize).min(vc)..(r.end() as usize).min(vc) {
+                target[v >> 6] |= 1 << (v & 63);
+            }
+        }
         let mut boundary_verts: Vec<u32> = Vec::with_capacity(precomputed_boundary.len());
         for &u in precomputed_boundary {
-            if (u as usize) < vc && !is_in_ranges(u) {
+            let ui = u as usize;
+            if ui < vc && target[ui >> 6] >> (ui & 63) & 1 == 0 {
+                target[ui >> 6] |= 1 << (ui & 63);
                 boundary_verts.push(u);
             }
         }
         boundary_verts.sort_unstable();
-        boundary_verts.dedup();
+        let is_target = |v: u32| -> bool { (v as usize) < vc && target[v as usize >> 6] >> (v & 63) & 1 == 1 };
 
         // Collect all leaves whose `leaf_tris_slice` contains triangles incident to `dirty_ranges` or `boundary_verts`.
         let mut query_leaves: Vec<u32> = Vec::with_capacity(touched_leaves.len() + 16);
@@ -603,16 +600,24 @@ impl GeometryStore {
         query_leaves.sort_unstable();
         query_leaves.dedup();
 
-        let approx_tris: usize = query_leaves
-            .iter()
-            .map(|&li| pbvh.leaf_tris_slice(li as usize).len())
-            .sum();
-        let mut tris: Vec<u32> = Vec::with_capacity(approx_tris);
+        // Mark each triangle that touches a target vertex, one bit per triangle. A triangle is listed by up
+        // to three leaves, and the bits both drop the repeats and give the triangles back in index order,
+        // which a sort of the list used to do. The leaves next to the brush are scanned only for the few
+        // triangles that reach an outside vertex.
+        let mut tri_marked = vec![0u64; tc.div_ceil(64)];
+        let (mut first_word, mut last_word) = (usize::MAX, 0usize);
         for &li in &query_leaves {
-            tris.extend_from_slice(pbvh.leaf_tris_slice(li as usize));
+            for &t in pbvh.leaf_tris_slice(li as usize) {
+                let tu = t as usize;
+                if tu < tc
+                    && (is_target(self.tri_indices[tu * 3]) || is_target(self.tri_indices[tu * 3 + 1]) || is_target(self.tri_indices[tu * 3 + 2]))
+                {
+                    tri_marked[tu >> 6] |= 1 << (tu & 63);
+                    first_word = first_word.min(tu >> 6);
+                    last_word = last_word.max(tu >> 6);
+                }
+            }
         }
-        tris.sort_unstable();
-        tris.dedup();
 
         // Zero normals strictly for affected vertices.
         for r in dirty_ranges {
@@ -629,26 +634,21 @@ impl GeometryStore {
             self.nz[ui] = 0.0;
         }
 
-        let is_target = |v: u32| -> bool {
-            is_in_ranges(v) || boundary_verts.binary_search(&v).is_ok()
-        };
-
         // Accumulate area-weighted face normals strictly into affected vertices.
-        for &t in &tris {
-            let tu = t as usize;
-            if tu >= tc {
-                continue;
-            }
-            let tb = tu * 3;
+        let marked_words = if first_word <= last_word { &tri_marked[first_word..=last_word] } else { &[][..] };
+        let marked_tris = marked_words.iter().enumerate().flat_map(|(i, &word)| {
+            let base = (first_word + i) << 6;
+            std::iter::successors((word != 0).then_some(word), |w| Some(w & (w - 1)).filter(|&rest| rest != 0))
+                .map(move |w| base + w.trailing_zeros() as usize)
+        });
+        for t in marked_tris {
+            let tb = t * 3;
             let va = self.tri_indices[tb];
             let vb = self.tri_indices[tb + 1];
             let vc_i = self.tri_indices[tb + 2];
             let ta = is_target(va);
             let tb_f = is_target(vb);
             let tc_f = is_target(vc_i);
-            if !ta && !tb_f && !tc_f {
-                continue;
-            }
             let (a, b, c) = (va as usize, vb as usize, vc_i as usize);
             if a >= vc || b >= vc || c >= vc {
                 continue;
