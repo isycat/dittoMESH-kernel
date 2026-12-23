@@ -7,6 +7,7 @@ use crate::material_graph::{Composite, LayerBlendMode, MeshMapKind, Tex2D, Textu
 use crate::material_layers::{
     AnchorSnapshot, ChannelBlendOverrides, CustomChannelSpec, LayerFilter, MaterialLayer, MaterialLayerKind, PbrChannelMask, PbrPlanes,
 };
+use crate::baked_map::BakedMap;
 use crate::fill_maps::{FillSampler, FillTexel};
 use crate::paint_tile_engine::{
     BelowLayerCache, DirtyTileGrid, DIRTY_TILE_SHIFT, DIRTY_TILE_SIZE, PACK_CH_ALL, PACK_CH_AORM, PACK_CH_BASE,
@@ -41,7 +42,7 @@ type Lane = [f32; SPAN];
 pub(crate) struct StackView<'a> {
     pub size: (u32, u32),
     pub udims: (u32, u32),
-    pub mesh_maps: &'a HashMap<MeshMapKind, Tex2D>,
+    pub mesh_maps: &'a HashMap<MeshMapKind, BakedMap>,
     pub hdr: bool,
     pub custom: &'a BTreeMap<String, CustomChannelSpec>,
     /// The packed channels to composite.
@@ -344,16 +345,12 @@ impl Piece {
     }
 
     /// Copies the first `channels` components of a texture's texels.
-    fn lay(&mut self, src: &impl TexelPlane, first: usize, channels: usize) {
+    fn lay(&mut self, src: &BakedMap, first: usize, channels: usize) {
         let count = texels(self.rect);
-        let mut at = 0;
-        for span in spans(self.rect) {
-            for (s, px) in src.row(span.y, span.x0, span.x1).iter().enumerate() {
-                for k in 0..channels {
-                    self.planes[(first + k) * count + at + s] = px[k];
-                }
+        for (at, px) in src.crop(self.rect).data.iter().enumerate() {
+            for k in 0..channels {
+                self.planes[(first + k) * count + at] = px[k];
             }
-            at += span.x1 - span.x0;
         }
     }
 

@@ -269,8 +269,8 @@ impl MaterialLayerStack {
 
     /// A baked map resized to `width` by `height`, opaque, or `None` when it has not been baked.
     pub fn baked_map(&self, kind: MeshMapKind, width: u32, height: u32) -> Option<Tex2D> {
-        let map = self.mesh_maps.get(&kind)?;
-        let mut out = if (map.width, map.height) == (width, height) { map.clone() } else { resized(map, width, height) };
+        let map = self.mesh_maps.get(&kind)?.to_tex2d();
+        let mut out = if (map.width, map.height) == (width, height) { map } else { resized(&map, width, height) };
         out.data.iter_mut().for_each(|texel| texel[3] = 1.0);
         Some(out)
     }
@@ -527,7 +527,7 @@ mod tests {
         let mut sphere = make_uv_sphere(1.0, 32, 16);
         let (mut stack, layer) = baked(&mut sphere);
         let gradient = mask(&mut stack, layer, desc(16, &[0.0, 1.0, 0.0, 1.0, 0.0]));
-        let position = &stack.mesh_maps[&MeshMapKind::Position].data;
+        let position = &stack.mesh_maps[&MeshMapKind::Position].to_tex2d().data;
         for (value, p) in gradient.iter().zip(position) {
             assert!((value - p[1]).abs() < 1e-4);
         }
@@ -541,7 +541,7 @@ mod tests {
     fn distance_is_full_at_its_centre_and_empty_outside() {
         let (mut stack, layer) = baked(&mut make_uv_sphere(1.0, 32, 16));
         let around_top = mask(&mut stack, layer, desc(17, &[0.3, 0.5, 0.5, 1.0, 0.5]));
-        let position = &stack.mesh_maps[&MeshMapKind::Position].data;
+        let position = &stack.mesh_maps[&MeshMapKind::Position].to_tex2d().data;
         let top: Vec<f32> = around_top.iter().zip(position).filter(|(_, p)| p[1] > 0.99).map(|(v, _)| *v).collect();
         assert!(!top.is_empty() && top.iter().all(|v| *v > 0.9));
         assert!(around_top.iter().zip(position).filter(|(_, p)| p[1] < 0.6).all(|(v, _)| *v == 0.0));
@@ -556,7 +556,8 @@ mod tests {
         let first = edges(&mut stack);
         let share = first.iter().sum::<f32>() / first.len() as f32;
         assert!((0.05..0.9).contains(&share), "{share}");
-        let inside = stack.mesh_maps[&MeshMapKind::Position].data.iter().zip(&first).filter(|(p, _)| p[3] >= 1.0);
+        let position = stack.mesh_maps[&MeshMapKind::Position].to_tex2d();
+        let inside = position.data.iter().zip(&first).filter(|(p, _)| p[3] >= 1.0);
         assert!(inside.clone().count() > 0 && inside.clone().all(|(_, v)| *v == 0.0));
 
         crate::menu_ops::uv_randomize_islands(&mut cube, [0.05; 2], 0.4, [0.5, 0.8], 5);
@@ -570,7 +571,7 @@ mod tests {
         cube.uv_smart_project(0.95, 0.05);
         let (mut stack, layer) = baked(&mut cube);
         let runoff = mask(&mut stack, layer, desc(15, &[0.6, 0.6, 12.0, 0.8, 0.0]));
-        let normal = &stack.mesh_maps[&MeshMapKind::WorldNormal].data;
+        let normal = &stack.mesh_maps[&MeshMapKind::WorldNormal].to_tex2d().data;
         let level = |n: &[f32; 4]| (n[1] * 2.0 - 1.0).abs() > 0.99;
         assert!(runoff.iter().zip(normal).filter(|(_, n)| level(n)).all(|(v, _)| *v < 0.01));
         assert!(runoff.iter().zip(normal).any(|(v, n)| !level(n) && *v > 0.5));

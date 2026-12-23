@@ -4188,7 +4188,7 @@ pub unsafe extern "C" fn dm_mat_stack_baked_height_range(stack: *const DmMateria
         return 0.0;
     }
     let map = unsafe { (*stack).inner.mesh_maps.get(&dittomesh_core::MeshMapKind::Height) };
-    map.and_then(|map| map.data.first()).map_or(0.0, |texel| texel[3])
+    map.map_or(0.0, |map| map.texel(0)[3])
 })
 }
 

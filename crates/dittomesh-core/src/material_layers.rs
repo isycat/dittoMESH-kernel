@@ -28,6 +28,7 @@ pub use crate::mesh_bake::{
     BAKE_MAP_HEIGHT, BAKE_MAP_TANGENT_NORMAL, BAKE_MAP_THICKNESS, BAKE_MAP_WORLD_NORMAL, bake_from_highpoly_udim, bake_mesh_maps,
     bake_mesh_maps_udim, bake_tangent_normal_from_highpoly,
 };
+use crate::baked_map::BakedMap;
 use crate::fill_maps::{FillMaps, PackedPbrMaps};
 use crate::material_graph::{
     histogram_scan_range, levels_lane, shift_hsl,
@@ -735,6 +736,26 @@ pub enum MaskEffectOp {
     },
 }
 
+impl MaskEffectOp {
+    /// The baked maps that this effect may read.
+    fn mesh_maps(&self) -> &'static [MeshMapKind] {
+        match self {
+            Self::Filter(_) | Self::AnchorRef { .. } => &[],
+            Self::CurvatureGenerator { .. } => &[MeshMapKind::Curvature, MeshMapKind::Position],
+            Self::AoGenerator { .. } => &[MeshMapKind::AmbientOcclusion, MeshMapKind::Position],
+            Self::WorldNormalGenerator { .. } => &[MeshMapKind::WorldNormal],
+            Self::IdColorSelect { .. } | Self::FaceGroupSelect { .. } => &[MeshMapKind::IdMap],
+            Self::ThicknessGenerator { .. } => &[MeshMapKind::Thickness, MeshMapKind::Position],
+            Self::RunoffGenerator { .. } => &[MeshMapKind::Position, MeshMapKind::WorldNormal, MeshMapKind::AmbientOcclusion],
+            Self::PositionGenerator { .. }
+            | Self::TriplanarNoise { .. }
+            | Self::GradientGenerator { .. }
+            | Self::DistanceGenerator { .. }
+            | Self::UvEdgeGenerator { .. } => &[MeshMapKind::Position],
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct MaskEffect {
     pub op: MaskEffectOp,
@@ -798,21 +819,32 @@ impl MaskStack {
         &self,
         w: u32,
         h: u32,
-        mesh_maps: &HashMap<MeshMapKind, Tex2D>,
+        mesh_maps: &HashMap<MeshMapKind, BakedMap>,
         anchors: &HashMap<String, AnchorSnapshot>,
     ) -> Tex2D {
-        self.apply_effects(self.bitmap.as_deref().map(TiledTex::to_tex2d), w, h, mesh_maps, anchors)
+        self.evaluate_rect([0, 0, w, h], mesh_maps, anchors)
     }
 
-    /// The texels of a local mask within `rect`. `anchors` holds the same rectangle of its layers.
+    /// The whole of a mask that reads no anchor.
+    fn evaluate_tiled(&self, (w, h): (u32, u32), mesh_maps: &HashMap<MeshMapKind, BakedMap>) -> TiledTex {
+        let blank = [0.0, 0.0, 0.0, 1.0];
+        let anchors = HashMap::new();
+        if self.is_local() {
+            TiledTex::from_pieces(w, h, blank, |rect| self.evaluate_rect(rect, mesh_maps, &anchors))
+        } else {
+            TiledTex::from_tex2d(&self.evaluate(w, h, mesh_maps, &anchors), blank)
+        }
+    }
+
+    /// The texels of the mask within `rect`, which is the whole of it unless the mask is local. `anchors` holds the same rectangle of its layers.
     fn evaluate_rect(
         &self,
         rect: Rect,
-        mesh_maps: &HashMap<MeshMapKind, Tex2D>,
+        mesh_maps: &HashMap<MeshMapKind, BakedMap>,
         anchors: &HashMap<String, AnchorSnapshot>,
     ) -> Tex2D {
-        let generated = self.active_effects().any(|fx| !matches!(fx.op, MaskEffectOp::Filter(_) | MaskEffectOp::AnchorRef { .. }));
-        let maps = if generated { mesh_maps.iter().map(|(&kind, map)| (kind, crop(map, rect))).collect() } else { HashMap::new() };
+        let read = |kind: MeshMapKind| self.active_effects().any(|fx| fx.op.mesh_maps().contains(&kind));
+        let maps = mesh_maps.iter().filter(|(kind, _)| read(**kind)).map(|(&kind, map)| (kind, map.crop(rect))).collect();
         let bitmap = self.bitmap.as_deref().map(|bitmap| crop(bitmap, rect));
         self.apply_effects(bitmap, rect[2] - rect[0], rect[3] - rect[1], &maps, anchors)
     }
@@ -1156,7 +1188,10 @@ impl MaterialLayer {
     fn evaluate_maps(&mut self, view: &StackView) -> Option<PbrTextureSet> {
         let (w, h) = view.size;
         let evaluated = match &mut self.kind {
-            MaterialLayerKind::ProceduralGraph { graph } => Some(graph.evaluate_pbr(w, h, view.mesh_maps, &HashMap::new()).0),
+            MaterialLayerKind::ProceduralGraph { graph } => {
+                let maps = view.mesh_maps.iter().map(|(&kind, map)| (kind, map.to_tex2d())).collect();
+                Some(graph.evaluate_pbr(w, h, &maps, &HashMap::new()).0)
+            },
             _ => None,
         };
         let mut set = match (&self.kind, evaluated) {
@@ -1220,7 +1255,7 @@ impl MaterialLayer {
         &self,
         rect: Rect,
         size: (u32, u32),
-        mesh_maps: &HashMap<MeshMapKind, Tex2D>,
+        mesh_maps: &HashMap<MeshMapKind, BakedMap>,
         anchors: &HashMap<String, AnchorSnapshot>,
     ) -> Option<MaskPlane<'_>> {
         if !self.mask.enabled {
@@ -1239,7 +1274,7 @@ impl MaterialLayer {
         &mut self,
         rect: Rect,
         size: (u32, u32),
-        mesh_maps: &HashMap<MeshMapKind, Tex2D>,
+        mesh_maps: &HashMap<MeshMapKind, BakedMap>,
     ) {
         if !self.mask.enabled || self.has_plain_mask() || self.mask.reads_anchor() {
             self.cached_mask = None;
@@ -1260,7 +1295,7 @@ impl MaterialLayer {
             }
             Some(_) if !touched && !self.cache_dirty => {}
             stale => {
-                *stale = Some(TiledTex::from_tex2d(&self.mask.evaluate(size.0, size.1, mesh_maps, anchors), [0.0, 0.0, 0.0, 1.0]));
+                *stale = Some(self.mask.evaluate_tiled(size, mesh_maps));
                 self.mask_touched = false;
             }
         }
@@ -1523,7 +1558,7 @@ pub struct MaterialLayerStack {
     /// Registered arbitrary user-defined custom channels (e.g., `"subsurface"`, `"coat"`, `"sheen"`, `"opacity"`, `"user0"`).
     pub custom_channels: BTreeMap<String, CustomChannelSpec>,
     pub layers: Vec<MaterialLayer>,
-    pub mesh_maps: HashMap<MeshMapKind, Tex2D>,
+    pub mesh_maps: HashMap<MeshMapKind, BakedMap>,
     /// Final composited PBR output (updated in full OR incrementally via `composite_dirty`!).
     pub composite: Composite,
     /// Height-to-Normal strength applied when synthesizing tangent normals from composited Height.
@@ -1714,7 +1749,7 @@ impl MaterialLayerStack {
 
     /// The baked height map without the distance in its alpha, for export.
     pub fn export_baked_height(&self) -> Option<Tex2D> {
-        let mut out = self.mesh_maps.get(&MeshMapKind::Height)?.clone();
+        let mut out = self.mesh_maps.get(&MeshMapKind::Height)?.to_tex2d();
         out.data.iter_mut().for_each(|texel| texel[3] = 1.0);
         Some(out)
     }
@@ -1738,7 +1773,7 @@ impl MaterialLayerStack {
             return None;
         }
         let src = match channel_code {
-            7 => Cow::Borrowed(self.mesh_maps.get(&MeshMapKind::Height)?),
+            7 => Cow::Owned(self.mesh_maps.get(&MeshMapKind::Height)?.to_tex2d()),
             code => self.composite.channel(code)?,
         };
         let tw = self.tile_width();
@@ -4557,28 +4592,30 @@ impl MaterialLayerStack {
     }
 
     pub fn set_mesh_maps(&mut self, maps: HashMap<MeshMapKind, Tex2D>) {
-        self.mesh_maps = maps;
-        self.fit_mesh_maps();
+        self.mesh_maps.clear();
+        self.merge_mesh_maps(maps);
+    }
+
+    pub fn merge_mesh_maps(&mut self, maps: HashMap<MeshMapKind, Tex2D>) {
+        let (w, h) = (self.width, self.height);
+        for (kind, map) in maps {
+            let map = match kind {
+                _ if (map.width, map.height) == (w, h) => map,
+                MeshMapKind::IdMap => resample_nearest(&map, w, h),
+                _ => resample_tex(&map, w, h),
+            };
+            self.mesh_maps.insert(kind, map.into());
+        }
         self.invalidate_layer_caches();
     }
 
     /// The compositor reads mesh maps by texel, so they have the size of the texture set.
     fn fit_mesh_maps(&mut self) {
-        let (w, h) = (self.width, self.height);
-        for (kind, map) in &mut self.mesh_maps {
-            if (map.width, map.height) == (w, h) {
-                continue;
-            }
-            *map = if *kind == MeshMapKind::IdMap { resample_nearest(map, w, h) } else { resample_tex(map, w, h) };
+        let size = (self.width, self.height);
+        if self.mesh_maps.values().any(|map| (map.width, map.height) != size) {
+            let maps = std::mem::take(&mut self.mesh_maps);
+            self.merge_mesh_maps(maps.into_iter().map(|(kind, map)| (kind, map.to_tex2d())).collect());
         }
-    }
-
-    pub fn merge_mesh_maps(&mut self, maps: HashMap<MeshMapKind, Tex2D>) {
-        for (k, v) in maps {
-            self.mesh_maps.insert(k, v);
-        }
-        self.fit_mesh_maps();
-        self.invalidate_layer_caches();
     }
 
     pub fn mark_full_dirty(&mut self) {
@@ -6549,8 +6586,7 @@ impl MaterialLayerStack {
                 return Some((evaluated, true));
             }
         }
-        let evaluated = layer.mask.evaluate(self.width, self.height, &self.mesh_maps, &HashMap::new());
-        Some((TiledTex::from_tex2d(&evaluated, [0.0, 0.0, 0.0, 1.0]), false))
+        Some((layer.mask.evaluate_tiled((self.width, self.height), &self.mesh_maps), false))
     }
 
     /// Multi-Threaded Tile-Binned Single-Pass 3D Mask Ribbon Painter (full parity with material brush ribbon!).
@@ -8274,7 +8310,7 @@ fn project_tex2d(
     mode: ProjectionMode,
     tiling: f32,
     hardness: f32,
-    mesh_maps: &HashMap<MeshMapKind, Tex2D>,
+    mesh_maps: &HashMap<MeshMapKind, BakedMap>,
     neutral_fallback: [f32; 4],
 ) -> Tex2D {
     if mode == ProjectionMode::Uv {
@@ -8291,7 +8327,7 @@ fn project_tex2d(
     parallel_for(out.data.len(), 4096, |s, e| unsafe {
         let dst = dst_p as *mut [f32; 4];
         for i in s..e {
-            let p = pos_map.data[i];
+            let p = pos_map.texel(i);
             if p[3] < 0.5 {
                 *dst.add(i) = neutral_fallback;
                 continue;
@@ -8314,7 +8350,8 @@ fn project_tex2d(
                 }
                 ProjectionMode::Triplanar => {
                     let nw = nrm_map
-                        .map(|nm| [nm.data[i][0] * 2.0 - 1.0, nm.data[i][1] * 2.0 - 1.0, nm.data[i][2] * 2.0 - 1.0])
+                        .map(|nm| nm.texel(i).map(|n| n * 2.0 - 1.0))
+                        .map(|[x, y, z, _]| [x, y, z])
                         .unwrap_or([0.0, 1.0, 0.0]);
                     let wx = nw[0].abs().powf(hard);
                     let wy = nw[1].abs().powf(hard);

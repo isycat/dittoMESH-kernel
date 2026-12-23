@@ -1046,9 +1046,9 @@ fn main() {
     blit_tex_tile(&mut sheet, cw, &stack.composite.metallic.to_tex2d(), tw, 0, tw, th, false);
     blit_tex_tile(&mut sheet, cw, &stack.composite.roughness.to_tex2d(), tw * 2, 0, tw, th, false);
     blit_tex_tile(&mut sheet, cw, &stack.composite.normal.to_tex2d(), tw * 3, 0, tw, th, false);
-    blit_tex_tile(&mut sheet, cw, &stack.mesh_maps[&MeshMapKind::AmbientOcclusion], 0, th, tw, th, false);
-    blit_tex_tile(&mut sheet, cw, &stack.mesh_maps[&MeshMapKind::Curvature], tw, th, tw, th, false);
-    blit_tex_tile(&mut sheet, cw, &stack.mesh_maps[&MeshMapKind::WorldNormal], tw * 2, th, tw, th, false);
+    blit_tex_tile(&mut sheet, cw, &stack.mesh_maps[&MeshMapKind::AmbientOcclusion].to_tex2d(), 0, th, tw, th, false);
+    blit_tex_tile(&mut sheet, cw, &stack.mesh_maps[&MeshMapKind::Curvature].to_tex2d(), tw, th, tw, th, false);
+    blit_tex_tile(&mut sheet, cw, &stack.mesh_maps[&MeshMapKind::WorldNormal].to_tex2d(), tw * 2, th, tw, th, false);
     blit_tex_tile(&mut sheet, cw, &stack.composite.emissive.to_tex2d(), tw * 3, th, tw, th, true);
     draw_label(&mut sheet, cw, ch, 8, 8, "BASE COLOR", 1);
     draw_label(&mut sheet, cw, ch, tw + 8, 8, "METALLIC", 1);

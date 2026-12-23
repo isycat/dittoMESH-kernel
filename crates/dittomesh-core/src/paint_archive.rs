@@ -1026,7 +1026,7 @@ impl MaterialLayerStack {
         maps.len().put(out);
         for (kind, map) in maps {
             kind.put(out);
-            map.put(out);
+            map.to_tex2d().put(out);
         }
         // Archives without divided strokes end here, as all did before strokes could be divided.
         let continued: Vec<usize> = (0..self.recorded_strokes.len()).filter(|&i| self.recorded_strokes[i].continues).collect();
@@ -1091,7 +1091,7 @@ impl MaterialLayerStack {
         for _ in 0..count {
             let kind = MeshMapKind::get(r)?;
             let map = Tex2D::get(r)?;
-            if (map.width, map.height) != (width, height) || mesh_maps.insert(kind, map).is_some() {
+            if (map.width, map.height) != (width, height) || mesh_maps.insert(kind, map.into()).is_some() {
                 return Err(INVALID);
             }
         }

@@ -1,5 +1,6 @@
 //! Material maps of a Fill layer, and how they are laid over a texture set.
 
+use crate::baked_map::BakedMap;
 use crate::material_graph::{MeshMapKind, PbrTextureSet, Tex2D};
 use crate::material_layers::{ProjectionMode, smoothstep01};
 use std::collections::HashMap;
@@ -248,8 +249,8 @@ pub(crate) fn sample_seamless<const N: usize>(
 pub(crate) struct FillSampler<'a> {
     pub maps: &'a FillMaps,
     pub projection: ProjectionMode,
-    pub position: Option<&'a Tex2D>,
-    pub world_normal: Option<&'a Tex2D>,
+    pub position: Option<&'a BakedMap>,
+    pub world_normal: Option<&'a BakedMap>,
     pub tiling: f32,
     pub rotation: (f32, f32),
     pub offset: [f32; 2],
@@ -262,7 +263,7 @@ pub(crate) struct FillSampler<'a> {
 }
 
 impl<'a> FillSampler<'a> {
-    pub fn mesh_maps(maps: &'a HashMap<MeshMapKind, Tex2D>) -> (Option<&'a Tex2D>, Option<&'a Tex2D>) {
+    pub fn mesh_maps(maps: &'a HashMap<MeshMapKind, BakedMap>) -> (Option<&'a BakedMap>, Option<&'a BakedMap>) {
         (maps.get(&MeshMapKind::Position), maps.get(&MeshMapKind::WorldNormal))
     }
 
@@ -303,7 +304,7 @@ impl<'a> FillSampler<'a> {
     #[inline]
     fn surface(&self, i: usize) -> Option<[f32; 4]> {
         let position = if self.projection == ProjectionMode::Uv { None } else { self.position };
-        position.map(|m| m.data[i]).filter(|p| p[3] >= 0.5)
+        position.map(|m| m.texel(i)).filter(|p| p[3] >= 0.5)
     }
 
     /// The coordinates of a texel in a UDIM tile.
@@ -367,7 +368,7 @@ impl<'a> FillSampler<'a> {
 
     fn triplanar(&self, i: usize, p: [f32; 4]) -> FillTexel {
         let n = self.world_normal.map_or([0.0, 1.0, 0.0], |m| {
-            let n = m.data[i];
+            let n = m.texel(i);
             [n[0] * 2.0 - 1.0, n[1] * 2.0 - 1.0, n[2] * 2.0 - 1.0]
         });
         let [wx, wy, wz] = n.map(|c| c.abs().powf(self.hardness));
@@ -412,8 +413,8 @@ mod tests {
             }
             tex
         };
-        stack.mesh_maps.insert(MeshMapKind::Position, ramp(96, 96));
-        stack.mesh_maps.insert(MeshMapKind::WorldNormal, ramp(50, 100));
+        stack.mesh_maps.insert(MeshMapKind::Position, ramp(96, 96).into());
+        stack.mesh_maps.insert(MeshMapKind::WorldNormal, ramp(50, 100).into());
         let id = stack.add_fill_layer("Fill", [0.5, 0.5, 0.5, 1.0], 0.0, 0.5, 0.5);
         set_maps(&mut stack, id);
         let layer = stack.get_layer_mut(id).unwrap();

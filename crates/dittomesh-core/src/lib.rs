@@ -57,6 +57,7 @@ pub mod skin;
 pub mod subdiv;
 pub mod mesh_bake;
 pub mod tangents;
+pub mod baked_map;
 mod rect_tex;
 mod tile_blend;
 pub mod tiled_tex;

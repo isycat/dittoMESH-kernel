@@ -170,6 +170,28 @@ impl TiledTex {
         TileSlots { tiles: self.data.tiles.as_mut_ptr(), blank: Arc::as_ptr(&self.data.blank), len: self.data.tiles.len() }
     }
 
+    /// A plane whose texels `piece` works out, one tile at a time. It gets `[x0, y0, x1, y1]`.
+    pub(crate) fn from_pieces(width: u32, height: u32, blank: [f32; 4], piece: impl Fn([u32; 4]) -> Tex2D + Sync) -> Self {
+        let mut tex = Self::new(width, height, blank);
+        let cols = tex.data.cols;
+        let slots = tex.slots();
+        parallel_for(slots.len, 1, |from, to| {
+            for tile in from..to {
+                let (x0, y0) = ((tile % cols * SIDE) as u32, (tile / cols * SIDE) as u32);
+                let texels = piece([x0, y0, (x0 + DIRTY_TILE_SIZE).min(width), (y0 + DIRTY_TILE_SIZE).min(height)]);
+                if texels.data.iter().all(|&px| same_bits(px, blank)) {
+                    continue;
+                }
+                // SAFETY: each worker gets its own range of slots, and `tex` outlives the loop.
+                let dst = unsafe { &mut *slots.write(tile) };
+                for (dst, row) in dst.chunks_exact_mut(SIDE).zip(texels.data.chunks_exact(texels.width as usize)) {
+                    dst[..row.len()].copy_from_slice(row);
+                }
+            }
+        });
+        tex
+    }
+
     pub fn from_tex2d(src: &Tex2D, blank: [f32; 4]) -> Self {
         let mut tex = Self::new(src.width, src.height, blank);
         if src.data.is_empty() {
