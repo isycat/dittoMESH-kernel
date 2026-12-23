@@ -58,6 +58,14 @@ pub unsafe extern "C" fn dm_gpu_remove_mesh(gpu: *mut DmGpuContext, mesh_id: u64
     }
 }
 
+/// Says that a texture holds sRGB colour (base colour, emissive) and not plain numbers. Call it before the first upload.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_gpu_mark_colour_texture(gpu: *mut DmGpuContext, tex_key: u64) {
+    if !gpu.is_null() {
+        unsafe { (*gpu).inner.mark_colour_texture(tex_key) };
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_gpu_upload_texture_bgra(
     gpu: *mut DmGpuContext,

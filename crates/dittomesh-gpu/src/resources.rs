@@ -290,6 +290,8 @@ pub struct DefaultTextures {
     pub black: GpuTextureEntry,
     pub flat_normal: GpuTextureEntry,
     pub linear_sampler: wgpu::Sampler,
+    tiled_material_sampler: wgpu::Sampler,
+    udim_material_sampler: wgpu::Sampler,
 }
 
 impl DefaultTextures {
@@ -313,13 +315,33 @@ impl DefaultTextures {
             ..Default::default()
         });
 
+        let material_sampler = |label, wrap| {
+            device.create_sampler(&wgpu::SamplerDescriptor {
+                label: Some(label),
+                address_mode_u: wrap,
+                address_mode_v: wrap,
+                mag_filter: wgpu::FilterMode::Linear,
+                min_filter: wgpu::FilterMode::Linear,
+                mipmap_filter: wgpu::FilterMode::Linear,
+                anisotropy_clamp: 4,
+                ..Default::default()
+            })
+        };
+
         Self {
             white,
             aorm,
             black,
             flat_normal,
             linear_sampler,
+            tiled_material_sampler: material_sampler("dittomesh_material_tiled", wgpu::AddressMode::Repeat),
+            udim_material_sampler: material_sampler("dittomesh_material_udim", wgpu::AddressMode::ClampToEdge),
         }
+    }
+
+    /// A single texture repeats outside the unit square, as it does while painting and baking. A UDIM atlas does not.
+    pub fn material_sampler(&self, repeats: bool) -> &wgpu::Sampler {
+        if repeats { &self.tiled_material_sampler } else { &self.udim_material_sampler }
     }
 }
 

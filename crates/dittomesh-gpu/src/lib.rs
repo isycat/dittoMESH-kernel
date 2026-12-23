@@ -5,7 +5,8 @@ mod pipelines;
 mod resources;
 mod shaders;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::LazyLock;
 use std::sync::mpsc;
 
 use dittomesh_core::Scene;
@@ -234,6 +235,7 @@ struct TargetBindGroups {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct MeshBgKey {
+    repeats: bool,
     base: (u64, u64),
     aorm: (u64, u64),
     emissive: (u64, u64),
@@ -243,6 +245,7 @@ struct MeshBgKey {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct EmissiveBgKey {
+    repeats: bool,
     emissive: (u64, u64),
 }
 
@@ -257,6 +260,8 @@ pub struct GpuViewport {
     target_bgs: Option<TargetBindGroups>,
     meshes: HashMap<u64, GpuMeshBuffers>,
     textures: HashMap<u64, GpuTextureEntry>,
+    /// Textures that hold sRGB colour, whose smaller levels are averaged as light.
+    colour_textures: HashSet<u64>,
     next_tex_alloc_gen: u64,
 
     backdrop_ubo: wgpu::Buffer,
@@ -390,6 +395,7 @@ impl GpuViewport {
             target_bgs: None,
             meshes: HashMap::new(),
             textures: HashMap::new(),
+            colour_textures: HashSet::new(),
             next_tex_alloc_gen: 1,
             backdrop_ubo,
             grid_ubo,
@@ -486,6 +492,13 @@ impl GpuViewport {
         self.meshes.remove(&mesh_id);
     }
 
+    /// Says that a texture holds sRGB colour and not plain numbers. Call it before the texture's first upload.
+    pub fn mark_colour_texture(&mut self, tex_key: u64) {
+        if self.colour_textures.insert(tex_key) {
+            self.textures.remove(&tex_key);
+        }
+    }
+
     /// Uploads a full BGRA8 texture directly from little-endian `0xAARRGGBB` `u32` pixels (zero CPU swizzle).
     pub fn upload_texture_bgra(&mut self, tex_key: u64, width: u32, height: u32, pixels_argb: &[u32], revision: u64) -> bool {
         if tex_key == 0 || width == 0 || height == 0 || pixels_argb.len() < (width as usize) * (height as usize) {
@@ -513,7 +526,7 @@ impl GpuViewport {
                 mip_level_count: mip_levels,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: COLOR_FORMAT,
+                format: if self.colour_textures.contains(&tex_key) { COLOR_FORMAT.add_srgb_suffix() } else { COLOR_FORMAT },
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
             });
@@ -533,6 +546,7 @@ impl GpuViewport {
                 },
             );
         }
+        let average = averaging(self.colour_textures.contains(&tex_key));
         if let Some(entry) = self.textures.get_mut(&tex_key) {
             let byte_len = (width as usize) * (height as usize) * 4;
             let raw = &bytemuck::cast_slice::<u32, u8>(pixels_argb)[..byte_len];
@@ -568,10 +582,10 @@ impl GpuViewport {
                         entry.mip_levels_cpu[dst_idx].resize(needed, 0);
                     }
                     if level == 1 {
-                        downsample_box_into_argb(base_slice, pw, ph, &mut entry.mip_levels_cpu[0], nw, nh);
+                        downsample_box_into_argb(base_slice, pw, ph, &mut entry.mip_levels_cpu[0], nw, nh, average);
                     } else {
                         let (head, tail) = entry.mip_levels_cpu.split_at_mut(dst_idx);
-                        downsample_box_into_argb(&head[dst_idx - 1], pw, ph, &mut tail[0], nw, nh);
+                        downsample_box_into_argb(&head[dst_idx - 1], pw, ph, &mut tail[0], nw, nh, average);
                     }
                 } else {
                     let src: &[u32] = if level == 1 {
@@ -579,7 +593,7 @@ impl GpuViewport {
                     } else {
                         &entry.mip_levels_cpu[dst_idx - 1]
                     };
-                    entry.mip_levels_cpu.push(downsample_box_argb(src, pw, ph, nw, nh));
+                    entry.mip_levels_cpu.push(downsample_box_argb(src, pw, ph, nw, nh, average));
                 }
                 self.queue.write_texture(
                     wgpu::TexelCopyTextureInfo {
@@ -653,6 +667,7 @@ impl GpuViewport {
         if full_pixels_argb.len() < (full_width as usize) * (full_height as usize) {
             return false;
         }
+        let average = averaging(self.colour_textures.contains(&tex_key));
         let mip_levels = entry.texture.mip_level_count();
         let expected_cpu_mips = (mip_levels as usize).saturating_sub(1);
         if entry.mip_levels_cpu.len() != expected_cpu_mips {
@@ -753,6 +768,7 @@ impl GpuViewport {
                     lh,
                     [lx0, ly0, lx1, ly1],
                     &mut upload_scratch,
+                    average,
                 );
                 let px_len = (lr_w as usize) * (lr_h as usize);
                 self.queue.write_texture(
@@ -781,6 +797,7 @@ impl GpuViewport {
 
     pub fn remove_texture(&mut self, tex_key: u64) {
         self.textures.remove(&tex_key);
+        self.colour_textures.remove(&tex_key);
     }
 
     /// Renders a full frame synchronously into `out_bgra` (length >= `width * height * 4`).
@@ -1166,9 +1183,9 @@ impl GpuViewport {
                         d.opacity.clamp(0.0, 1.0),
                     ],
                     tex_flags: [
-                        i32::from(base_entry.is_some()),
+                        colour_flag(base_entry),
                         i32::from(aorm_entry.is_some()),
-                        i32::from(em_entry.is_some()),
+                        colour_flag(em_entry),
                         i32::from(norm_entry.is_some()),
                     ],
                     udim_grid: [
@@ -1180,7 +1197,10 @@ impl GpuViewport {
                 };
                 self.queue.write_buffer(&self.mesh_ubos[ubo_idx], 0, bytemuck::bytes_of(&mesh_u));
 
+                let repeats = slot_cfg.udim_cols <= 1 && slot_cfg.udim_rows <= 1;
+                let sampler = self.defaults.material_sampler(repeats);
                 let bg_key = MeshBgKey {
+                    repeats,
                     base: base_entry.map_or((0, 0), |e| (slot_cfg.base_tex_key, e.alloc_gen)),
                     aorm: aorm_entry.map_or((0, 0), |e| (slot_cfg.aorm_tex_key, e.alloc_gen)),
                     emissive: em_entry.map_or((0, 0), |e| (slot_cfg.emissive_tex_key, e.alloc_gen)),
@@ -1198,7 +1218,7 @@ impl GpuViewport {
                             },
                             wgpu::BindGroupEntry {
                                 binding: 1,
-                                resource: wgpu::BindingResource::Sampler(&self.defaults.linear_sampler),
+                                resource: wgpu::BindingResource::Sampler(sampler),
                             },
                             wgpu::BindGroupEntry {
                                 binding: 2,
@@ -1252,7 +1272,7 @@ impl GpuViewport {
                     let em_u = EmissiveUniforms {
                         view_proj: desc.view_proj,
                         flags: [
-                            i32::from(em_entry.is_some()),
+                            colour_flag(em_entry),
                             slot_cfg.udim_cols.max(1),
                             slot_cfg.udim_rows.max(1),
                             0,
@@ -1260,6 +1280,7 @@ impl GpuViewport {
                     };
                     self.queue.write_buffer(&self.emissive_ubos[em_ubo_idx], 0, bytemuck::bytes_of(&em_u));
                     let em_key = EmissiveBgKey {
+                        repeats,
                         emissive: em_entry.map_or((0, 0), |e| (slot_cfg.emissive_tex_key, e.alloc_gen)),
                     };
                     if !matches!(self.emissive_bgs[em_ubo_idx], Some((k, _)) if k == em_key) {
@@ -1273,7 +1294,7 @@ impl GpuViewport {
                                 },
                                 wgpu::BindGroupEntry {
                                     binding: 1,
-                                    resource: wgpu::BindingResource::Sampler(&self.defaults.linear_sampler),
+                                    resource: wgpu::BindingResource::Sampler(sampler),
                                 },
                                 wgpu::BindGroupEntry {
                                     binding: 2,
@@ -1783,6 +1804,11 @@ fn float_slice_bytes<'a>(ptr: *const f32, vert_count: u32, floats_per_vert: usiz
     bytemuck::cast_slice(floats)
 }
 
+/// How a shader reads a colour texture: `0` there is none, `1` it returns sRGB numbers, `2` it returns linear light.
+fn colour_flag(entry: Option<&GpuTextureEntry>) -> i32 {
+    entry.map_or(0, |e| if e.texture.format().is_srgb() { 2 } else { 1 })
+}
+
 /// Full mip chain length down to 1x1.
 fn mip_level_count_for(width: u32, height: u32) -> u32 {
     32 - width.max(height).max(1).leading_zeros()
@@ -1797,8 +1823,37 @@ fn avg4_argb(p0: u32, p1: u32, p2: u32, p3: u32) -> u32 {
     (a << 24) | (r << 16) | (g << 8) | b
 }
 
+/// The mean of four sRGB colours as light. Averaging the stored numbers would darken fine contrast at a distance.
+fn avg4_srgb(p0: u32, p1: u32, p2: u32, p3: u32) -> u32 {
+    const STEPS: usize = 4096;
+    static TABLES: LazyLock<([u16; 256], [u8; STEPS])> = LazyLock::new(|| {
+        let to_linear = |c: f32| if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) };
+        let to_srgb = |c: f32| if c <= 0.0031308 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 };
+        (
+            std::array::from_fn(|i| (to_linear(i as f32 / 255.0) * 65535.0).round() as u16),
+            std::array::from_fn(|i| (to_srgb((i as f32 + 0.5) / STEPS as f32) * 255.0).round() as u8),
+        )
+    });
+    if p0 == p1 && p0 == p2 && p0 == p3 {
+        return p0;
+    }
+    let (linear, srgb) = &*TABLES;
+    let light = |shift: u32| {
+        let sum: u32 = [p0, p1, p2, p3].iter().map(|p| u32::from(linear[((p >> shift) & 0xFF) as usize])).sum();
+        u32::from(srgb[(sum >> 6) as usize]) << shift
+    };
+    let alpha = ((p0 >> 24) + (p1 >> 24) + (p2 >> 24) + (p3 >> 24) + 2) >> 2;
+    (alpha << 24) | light(16) | light(8) | light(0)
+}
+
+type Average = fn(u32, u32, u32, u32) -> u32;
+
+fn averaging(colour: bool) -> Average {
+    if colour { avg4_srgb } else { avg4_argb }
+}
+
 /// 2x2 box filter from a `(sw, sh)` level into an existing `(dw, dh)` buffer (odd edges clamp).
-fn downsample_box_into_argb(src: &[u32], sw: u32, sh: u32, out: &mut [u32], dw: u32, dh: u32) {
+fn downsample_box_into_argb(src: &[u32], sw: u32, sh: u32, out: &mut [u32], dw: u32, dh: u32, average: Average) {
     let sw_u = sw as usize;
     let dw_u = dw as usize;
     for y in 0..dh {
@@ -1808,15 +1863,15 @@ fn downsample_box_into_argb(src: &[u32], sw: u32, sh: u32, out: &mut [u32], dw: 
         for x in 0..dw {
             let x0 = (x * 2).min(sw - 1) as usize;
             let x1 = (x * 2 + 1).min(sw - 1) as usize;
-            out[dst_row + x as usize] = avg4_argb(src[r0 + x0], src[r0 + x1], src[r1 + x0], src[r1 + x1]);
+            out[dst_row + x as usize] = average(src[r0 + x0], src[r0 + x1], src[r1 + x0], src[r1 + x1]);
         }
     }
 }
 
 /// 2x2 box filter from a `(sw, sh)` level into the next `(dw, dh)` level (odd edges clamp).
-fn downsample_box_argb(src: &[u32], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u32> {
+fn downsample_box_argb(src: &[u32], sw: u32, sh: u32, dw: u32, dh: u32, average: Average) -> Vec<u32> {
     let mut out = vec![0u32; (dw as usize) * (dh as usize)];
-    downsample_box_into_argb(src, sw, sh, &mut out, dw, dh);
+    downsample_box_into_argb(src, sw, sh, &mut out, dw, dh, average);
     out
 }
 
@@ -1886,6 +1941,7 @@ fn downsample_box_region_argb(
     _dh: u32,
     rect: [u32; 4],
     packed_out: &mut Vec<u32>,
+    average: Average,
 ) -> usize {
     let [x0, y0, x1, y1] = rect;
     let out_len = ((x1 - x0) * (y1 - y0)) as usize;
@@ -1905,7 +1961,7 @@ fn downsample_box_region_argb(
                 let dst_row = y * dw_u;
                 for x in (x0 as usize)..(x1 as usize) {
                     let sx0 = x * 2;
-                    let px = avg4_argb(
+                    let px = average(
                         *src_ptr.add(r0 + sx0),
                         *src_ptr.add(r0 + sx0 + 1),
                         *src_ptr.add(r1 + sx0),
@@ -1925,7 +1981,7 @@ fn downsample_box_region_argb(
             for x in x0..x1 {
                 let sx0 = (x * 2).min(sw - 1) as usize;
                 let sx1 = (x * 2 + 1).min(sw - 1) as usize;
-                let px = avg4_argb(src[r0 + sx0], src[r0 + sx1], src[r1 + sx0], src[r1 + sx1]);
+                let px = average(src[r0 + sx0], src[r0 + sx1], src[r1 + sx0], src[r1 + sx1]);
                 dst[dst_row + x as usize] = px;
                 packed_out[out_idx] = px;
                 out_idx += 1;
@@ -1947,12 +2003,12 @@ mod tests {
         assert_eq!(mip_level_count_for(1024, 256), 11);
         let (w, h) = (16u32, 16u32);
         let mut px: Vec<u32> = (0..w * h).map(|i| if (i % w) < w / 2 { 0xFF00_0000 } else { 0xFFFF_FFFF }).collect();
-        let mut l1 = downsample_box_argb(&px, w, h, 8, 8);
+        let mut l1 = downsample_box_argb(&px, w, h, 8, 8, avg4_argb);
         assert_eq!(l1[3] & 0xFF, 0x00);
         assert_eq!(l1[4] & 0xFF, 0xFF);
-        let mut l2 = downsample_box_argb(&l1, 8, 8, 4, 4);
-        let mut l3 = downsample_box_argb(&l2, 4, 4, 2, 2);
-        let mut l4 = downsample_box_argb(&l3, 2, 2, 1, 1);
+        let mut l2 = downsample_box_argb(&l1, 8, 8, 4, 4, avg4_argb);
+        let mut l3 = downsample_box_argb(&l2, 4, 4, 2, 2, avg4_argb);
+        let mut l4 = downsample_box_argb(&l3, 2, 2, 1, 1, avg4_argb);
 
         // Mutate a 4x4 sub-rect and verify incremental cascading matches a fresh full-chain downsample bit-for-bit.
         for y in 4..8 {
@@ -1961,15 +2017,15 @@ mod tests {
             }
         }
         let mut scratch = Vec::new();
-        downsample_box_region_argb(&px, w, h, &mut l1, 8, 8, [2, 2, 4, 4], &mut scratch);
-        downsample_box_region_argb(&l1, 8, 8, &mut l2, 4, 4, [1, 1, 2, 2], &mut scratch);
-        downsample_box_region_argb(&l2, 4, 4, &mut l3, 2, 2, [0, 0, 1, 1], &mut scratch);
-        downsample_box_region_argb(&l3, 2, 2, &mut l4, 1, 1, [0, 0, 1, 1], &mut scratch);
+        downsample_box_region_argb(&px, w, h, &mut l1, 8, 8, [2, 2, 4, 4], &mut scratch, avg4_argb);
+        downsample_box_region_argb(&l1, 8, 8, &mut l2, 4, 4, [1, 1, 2, 2], &mut scratch, avg4_argb);
+        downsample_box_region_argb(&l2, 4, 4, &mut l3, 2, 2, [0, 0, 1, 1], &mut scratch, avg4_argb);
+        downsample_box_region_argb(&l3, 2, 2, &mut l4, 1, 1, [0, 0, 1, 1], &mut scratch, avg4_argb);
 
-        let f1 = downsample_box_argb(&px, w, h, 8, 8);
-        let f2 = downsample_box_argb(&f1, 8, 8, 4, 4);
-        let f3 = downsample_box_argb(&f2, 4, 4, 2, 2);
-        let f4 = downsample_box_argb(&f3, 2, 2, 1, 1);
+        let f1 = downsample_box_argb(&px, w, h, 8, 8, avg4_argb);
+        let f2 = downsample_box_argb(&f1, 8, 8, 4, 4, avg4_argb);
+        let f3 = downsample_box_argb(&f2, 4, 4, 2, 2, avg4_argb);
+        let f4 = downsample_box_argb(&f3, 2, 2, 1, 1, avg4_argb);
         assert_eq!(l1, f1);
         assert_eq!(l2, f2);
         assert_eq!(l3, f3);
@@ -2003,7 +2059,7 @@ mod tests {
                 let (h_part, t_part) = mips.split_at_mut(dst_idx);
                 (&h_part[dst_idx - 1], &mut t_part[0])
             };
-            total_reads += downsample_box_region_argb(s, cw, ch, d, lw, lh, [lx0, ly0, lx1, ly1], &mut scratch);
+            total_reads += downsample_box_region_argb(s, cw, ch, d, lw, lh, [lx0, ly0, lx1, ly1], &mut scratch, avg4_argb);
             cw = lw;
             ch = lh;
             rx0 = lx0;
@@ -2030,6 +2086,100 @@ mod tests {
         assert!(gpu.upload_texture_rect_bgra(9001, w, h, w - 1, h - 1, 1, 1, &px, 4));
         assert!(gpu.upload_texture_rect_bgra(9001, w, h, 0, h - 1, w, 1, &px, 5));
         assert!(gpu.upload_texture_rect_bgra(9001, w, h, w - 1, 0, 1, h, &px, 6));
+    }
+
+    /// Renders a plane at `size`, or at `size * scale` and averaged down as light.
+    fn render_plane(gpu: &mut GpuViewport, slot: &GpuMaterialSlot, size: u32, scale: u32) -> Vec<[f32; 3]> {
+        let mut scene = Scene::new();
+        let pos = [-1.0, -1.0, 0.0, 1.0, -1.0, 0.0, 1.0, 1.0, 0.0, -1.0, 1.0, 0.0f32];
+        let mut plane = dittomesh_core::Mesh::from_triangles("Plane", &pos, &[0, 1, 2, 0, 2, 3]);
+        let uvs = vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0f32]];
+        let key = (dittomesh_core::attr::AttrDomain::Vertex, dittomesh_core::attr::semantic::UV0.to_string());
+        plane.attrs.columns.insert(key, dittomesh_core::attr::AttrColumn::Vec2(uvs));
+        let id = scene.add_mesh(plane);
+        let side = size * scale;
+        let desc = test_frame_desc(side, side, [0.25, 0.35, 1.1]);
+        let draw = [GpuMeshDraw { mesh_id: id, selected: 0, opacity: 1.0, slots_ptr: slot, slot_count: 1, _pad: 0 }];
+        let mut out = vec![0u8; (side * side * 4) as usize];
+        gpu.render_frame(&mut scene, &desc, &draw, &GpuOverlayDesc::default(), &mut out).unwrap();
+        gpu.remove_mesh(id);
+        let linear = |c: u8| {
+            let c = c as f32 / 255.0;
+            if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+        };
+        let mut small = vec![[0.0f32; 3]; (size * size) as usize];
+        for y in 0..side {
+            for x in 0..side {
+                let texel = ((y * side + x) * 4) as usize;
+                let sum = &mut small[((y / scale) * size + x / scale) as usize];
+                for k in 0..3 {
+                    sum[k] += linear(out[texel + k]) / (scale * scale) as f32;
+                }
+            }
+        }
+        small
+    }
+
+    /// Mean light of the middle of the picture, small and scaled down from a large one.
+    fn small_and_reference(gpu: &mut GpuViewport, slot: &GpuMaterialSlot) -> (f32, f32) {
+        let size = 48u32;
+        let middle = |image: Vec<[f32; 3]>| {
+            let (mut sum, mut count) = (0.0f32, 0.0f32);
+            for y in size / 4..size * 3 / 4 {
+                for x in size / 4..size * 3 / 4 {
+                    sum += image[(y * size + x) as usize].iter().sum::<f32>() / 3.0;
+                    count += 1.0;
+                }
+            }
+            sum / count
+        };
+        (middle(render_plane(gpu, slot, size, 1)), middle(render_plane(gpu, slot, size, 24)))
+    }
+
+    #[test]
+    fn fine_colour_contrast_keeps_its_brightness_at_a_distance() {
+        let Ok(mut gpu) = GpuViewport::new() else {
+            return;
+        };
+        let tex = 512u32;
+        let checks: Vec<u32> = (0..tex * tex).map(|i| if (i % tex + i / tex) % 2 == 0 { 0xFFE6_E6E6 } else { 0xFF10_1010 }).collect();
+        gpu.mark_colour_texture(301);
+        assert!(gpu.upload_texture_bgra(301, tex, tex, &checks, 1));
+        let slot = GpuMaterialSlot { base_tex_key: 301, udim_cols: 1, udim_rows: 1, ..Default::default() };
+        let (small, reference) = small_and_reference(&mut gpu, &slot);
+        assert!((small / reference - 1.0).abs() < 0.03, "small {small}, reference {reference}");
+    }
+
+    #[test]
+    fn fine_bumps_look_as_rough_at_a_distance_as_they_are() {
+        let Ok(mut gpu) = GpuViewport::new() else {
+            return;
+        };
+        let tex = 2048u32;
+        let bumps: Vec<u32> = (0..tex * tex)
+            .map(|i| {
+                let wave = |at: u32| 0.35 * (at as f32 * std::f32::consts::TAU / 8.0).sin();
+                let (x, y) = (wave(i % tex), wave(i / tex));
+                let z = (1.0 - x * x - y * y).sqrt();
+                let byte = |v: f32| ((v * 0.5 + 0.5) * 255.0).round() as u32;
+                0xFF00_0000 | (byte(x) << 16) | (byte(y) << 8) | byte(z)
+            })
+            .collect();
+        let metal = vec![0x80FF_40FFu32; (tex * tex) as usize]; // height 0.5, no occlusion, roughness 0.25, metal
+        gpu.mark_colour_texture(311);
+        assert!(gpu.upload_texture_bgra(311, tex, tex, &vec![0xFFC0_C0C0; (tex * tex) as usize], 1));
+        assert!(gpu.upload_texture_bgra(312, tex, tex, &metal, 1));
+        assert!(gpu.upload_texture_bgra(313, tex, tex, &bumps, 1));
+        let slot = GpuMaterialSlot {
+            base_tex_key: 311,
+            aorm_tex_key: 312,
+            normal_tex_key: 313,
+            udim_cols: 1,
+            udim_rows: 1,
+            ..Default::default()
+        };
+        let (small, reference) = small_and_reference(&mut gpu, &slot);
+        assert!((small / reference - 1.0).abs() < 0.05, "small {small}, reference {reference}");
     }
 
     #[test]

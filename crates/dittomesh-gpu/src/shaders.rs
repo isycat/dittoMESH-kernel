@@ -56,7 +56,7 @@ struct MeshUniforms {
     camera_up_solo: vec4<f32>,
     // xyz = camera_pos, w = opacity
     camera_pos_opacity: vec4<f32>,
-    // x = has_base_color, y = has_aorm, z = has_emissive, w = has_normal
+    // x = has_base_color, y = has_aorm, z = has_emissive, w = has_normal; x and z are 2 when sampling gives linear light
     tex_flags: vec4<i32>,
     // x = udim_cols, y = udim_rows, z = has_openpbr_lobes, w = disp_scale_fixed (world_units * 10000)
     udim_grid: vec4<i32>,
@@ -185,6 +185,15 @@ fn perturb_normal(n: vec3<f32>, dp1: vec3<f32>, dp2: vec3<f32>, duv1: vec2<f32>,
     let tangent = cross(bitangent, n) * handedness;
     let tbn = mat3x3<f32>(tangent, bitangent, n);
     return normalize(tbn * map_n);
+}
+
+// Bumps smaller than a pixel average to a shorter normal. The spread they stood for goes into the roughness instead, so
+// that highlights keep their size at a distance and do not sparkle. Eight-bit rounding alone shortens normals by 0.008.
+fn roughen_for_bumps(rough: f32, normal_length: f32) -> f32 {
+    let len = clamp(normal_length + 0.008, 0.1, 1.0);
+    let spread = (1.0 - len * len) / (len * (3.0 - len * len));
+    let a = rough * rough;
+    return sqrt(sqrt(min(a * a + 0.6 * spread, 1.0)));
 }
 
 fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
@@ -375,11 +384,13 @@ fn eval_studio_dome(dir: vec3<f32>) -> vec3<f32> {
     return mix(ground, zenith, sy) + (horizon - 0.5 * (ground + zenith)) * horiz_glow;
 }
 
+// The studio dome and its two soft lights, averaged over the hemisphere around n: a fit within 1% of the integral.
 fn eval_studio_irradiance(n: vec3<f32>) -> vec3<f32> {
-    let env = eval_studio_dome(n);
+    let env = vec3<f32>(0.290, 0.301, 0.332) + vec3<f32>(0.208, 0.215, 0.237) * n.y
+        + vec3<f32>(0.005, 0.006, 0.006) * (n.y * n.y);
     let s1 = max(dot(n, STUDIO_SOFT1_DIR), 0.0);
     let s2 = max(dot(n, STUDIO_SOFT2_DIR), 0.0);
-    return env + vec3<f32>(0.95, 0.94, 0.92) * (s1 * 0.062) + vec3<f32>(0.45, 0.49, 0.58) * (s2 * 0.041);
+    return env + vec3<f32>(0.95, 0.94, 0.92) * (s1 * 0.055) + vec3<f32>(0.45, 0.49, 0.58) * (s2 * 0.052);
 }
 
 fn eval_studio_ibl(dir: vec3<f32>, n: vec3<f32>, rough: f32) -> vec3<f32> {
@@ -569,6 +580,7 @@ fn fs_main(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0)
     var height_val = 0.5;
     if (u_mesh.tex_flags.x != 0) {
         base = base_sample.rgb;
+        if (u_mesh.tex_flags.x == 2) { base = linear_to_srgb(base); }
         tex_alpha = base_sample.a;
     }
     if (u_mesh.tex_flags.y != 0) {
@@ -579,6 +591,7 @@ fn fs_main(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0)
     }
     if (u_mesh.tex_flags.z != 0) {
         emissive = emissive_sample.rgb;
+        if (u_mesh.tex_flags.z == 2) { emissive = linear_to_srgb(emissive); }
     }
     if (u_mesh.tex_flags.w != 0) {
         let map_n = normal_sample.rgb * 2.0 - vec3<f32>(1.0);
@@ -586,6 +599,7 @@ fn fs_main(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0)
             n = perturb_normal(n, dp1, -dp2, duv1, -duv2, map_n);
             ndotv = max(0.0, dot(n, view_dir));
         }
+        rough = roughen_for_bumps(rough, length(map_n));
     }
     var coat_w = 0.0;
     var coat_r = 0.1;
@@ -985,7 +999,7 @@ fn fs_sym(in: SymVsOut) -> @location(0) vec4<f32> {
 pub const BLOOM_WGSL: &str = r#"
 struct EmissiveUniforms {
     view_proj: mat4x4<f32>,
-    // x = has_emissive, y = udim_cols, z = udim_rows, w = 0
+    // x = has_emissive (2 when sampling gives linear light), y = udim_cols, z = udim_rows, w = 0
     flags: vec4<i32>,
 }
 
@@ -1027,7 +1041,8 @@ fn fs_emissive(in: EmVsOut) -> @location(0) vec4<f32> {
     }
     let lo = c / 12.92;
     let hi = pow((c + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4));
-    let lin = mix(lo, hi, step(vec3<f32>(0.04045), c));
+    let decoded = mix(lo, hi, step(vec3<f32>(0.04045), c));
+    let lin = select(decoded, c, u_em.flags.x == 2);
     return vec4<f32>(lin * 2.4, 1.0);
 }
 

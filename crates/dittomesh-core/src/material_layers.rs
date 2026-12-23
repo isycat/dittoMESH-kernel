@@ -1203,7 +1203,7 @@ pub struct MaterialLayerStack {
     pub active_face_group: Option<i32>,
     /// 3D cross-seam edge feathering radius in texels (`0 = off`, default `2`, max `8`).
     pub seam_blend_px: u32,
-    /// When true, baked tangent normals use DirectX (`-Y` green) handedness during seam stitching.
+    /// When true, exported normal maps use DirectX green (`-Y`). The layers and the composite always use OpenGL green.
     pub normal_flip_green: bool,
     /// Target export/working color depth (`U8Srgb`, `U8Linear`, `U16Unorm`, `F16Half`, `F32Float`).
     pub color_depth: ColorDepth,
@@ -1400,6 +1400,17 @@ impl MaterialLayerStack {
         layer.cache_dirty = true;
         self.mark_full_dirty();
         true
+    }
+
+    /// The composited normal map with the green direction chosen for export.
+    pub fn export_normal(&self) -> Tex2D {
+        let mut out = self.composite.normal.clone();
+        if self.normal_flip_green {
+            for px in &mut out.data {
+                px[1] = 1.0 - px[1];
+            }
+        }
+        out
     }
 
     /// Extracts a single UDIM tile `(tile_u, tile_v)` from a composited channel (`0=BaseColor, 1=Metallic,
@@ -7676,11 +7687,10 @@ impl MaterialLayerStack {
             if !a_dirty && !b_dirty {
                 continue;
             }
-            let y_sign = if self.normal_flip_green { -1.0f32 } else { 1.0f32 };
             let na = self.composite.normal.data[ia];
             let nb = self.composite.normal.data[ib];
-            let (ax_n, ay_n) = (na[0] * 2.0 - 1.0, (na[1] * 2.0 - 1.0) * y_sign);
-            let (bx_n, by_n) = (nb[0] * 2.0 - 1.0, (nb[1] * 2.0 - 1.0) * y_sign);
+            let (ax_n, ay_n) = (na[0] * 2.0 - 1.0, na[1] * 2.0 - 1.0);
+            let (bx_n, by_n) = (nb[0] * 2.0 - 1.0, nb[1] * 2.0 - 1.0);
             let ta = ax_n * pair.dir_a[0] + ay_n * pair.dir_a[1];
             let ba = ax_n * pair.in_a[0] + ay_n * pair.in_a[1];
             let tb = bx_n * pair.dir_b[0] + by_n * pair.dir_b[1];
@@ -7697,14 +7707,14 @@ impl MaterialLayerStack {
                 let nax = (t_mid * pair.dir_a[0] + b_mid * pair.in_a[0]).clamp(-0.98, 0.98);
                 let nay = (t_mid * pair.dir_a[1] + b_mid * pair.in_a[1]).clamp(-0.98, 0.98);
                 let naz = (1.0 - nax * nax - nay * nay).max(0.01).sqrt();
-                self.composite.normal.data[ia] = [nax * 0.5 + 0.5, (nay * y_sign) * 0.5 + 0.5, naz * 0.5 + 0.5, 1.0];
+                self.composite.normal.data[ia] = [nax * 0.5 + 0.5, nay * 0.5 + 0.5, naz * 0.5 + 0.5, 1.0];
                 self.last_eval_tiles.mark_pixel(ax, ay);
             }
             if b_dirty {
                 let nbx = (t_mid * pair.dir_b[0] - b_mid * pair.in_b[0]).clamp(-0.98, 0.98);
                 let nby = (t_mid * pair.dir_b[1] - b_mid * pair.in_b[1]).clamp(-0.98, 0.98);
                 let nbz = (1.0 - nbx * nbx - nby * nby).max(0.01).sqrt();
-                self.composite.normal.data[ib] = [nbx * 0.5 + 0.5, (nby * y_sign) * 0.5 + 0.5, nbz * 0.5 + 0.5, 1.0];
+                self.composite.normal.data[ib] = [nbx * 0.5 + 0.5, nby * 0.5 + 0.5, nbz * 0.5 + 0.5, 1.0];
                 self.last_eval_tiles.mark_pixel(bx, by);
             }
         }

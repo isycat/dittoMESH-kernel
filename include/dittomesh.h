@@ -1071,6 +1071,7 @@ void dm_gpu_destroy(DmGpuContext* gpu);
 uint32_t dm_gpu_backend_name(const DmGpuContext* gpu, uint8_t* out_utf8, uint32_t cap);
 int32_t dm_gpu_sync_mesh(DmGpuContext* gpu, DmScene* scene, DmMeshId mesh_id);
 void dm_gpu_remove_mesh(DmGpuContext* gpu, DmMeshId mesh_id);
+void dm_gpu_mark_colour_texture(DmGpuContext* gpu, uint64_t tex_key);
 int32_t dm_gpu_upload_texture_bgra(DmGpuContext* gpu, uint64_t tex_key, uint32_t width, uint32_t height, const uint32_t* pixels_argb, uint64_t revision);
 int32_t dm_gpu_upload_texture_rect_bgra(DmGpuContext* gpu, uint64_t tex_key, uint32_t full_width, uint32_t full_height, uint32_t x, uint32_t y, uint32_t rw, uint32_t rh, const uint32_t* full_pixels_argb, uint64_t revision);
 int32_t dm_gpu_upload_texture_rects_bgra(DmGpuContext* gpu, uint64_t tex_key, uint32_t full_width, uint32_t full_height, const uint32_t* rects_xywh, uint32_t rect_count, const uint32_t* full_pixels_argb, uint64_t revision);
@@ -1160,6 +1161,7 @@ uint8_t* dm_mat_stack_export_mtlx(const DmMaterialStack* stack, const char* mate
 uint8_t* dm_mesh_export_3mf(const DmScene* scene, DmMeshId mesh_id, const DmMaterialStack* stack, const char* model_name, uint32_t max_colors, float scale_to_mm, uint32_t max_subdiv, size_t* out_len);
 uint8_t* dm_mesh_export_3mf_with_mode(const DmScene* scene, DmMeshId mesh_id, const DmMaterialStack* stack, const char* model_name, uint32_t max_colors, float scale_to_mm, uint32_t max_subdiv, uint32_t paint_mode, size_t* out_len);
 uint32_t dm_mat_stack_stroke_count(const DmMaterialStack* stack);
+void dm_mat_stack_set_normal_flip_green(DmMaterialStack* stack, uint32_t flip_green);
 int32_t dm_mat_stack_bake_from_highpoly(DmMaterialStack* stack, DmScene* scene, DmMeshId low_mesh_id, DmMeshId high_mesh_id, float cage_extrusion, uint32_t ao_rays, uint32_t seam_dilation_px, uint32_t map_mask, uint32_t flip_green);
 int32_t dm_mat_stack_has_baked_map(const DmMaterialStack* stack, uint32_t map_index);
 

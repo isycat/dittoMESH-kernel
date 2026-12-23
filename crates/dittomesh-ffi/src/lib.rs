@@ -4084,6 +4084,7 @@ pub unsafe extern "C" fn dm_mat_stack_bake_mesh_maps(
 /// High-Poly -> Low-Poly Mesh Map Baker (Tangent Normal, AO, Curvature, World Normal, Bent Normal,
 /// Thickness, Position, Material ID) across 16 cores.
 /// Pass `high_mesh_id == 0` or `high_mesh_id == low_mesh_id` to self-bake from `low_mesh_id`.
+/// `flip_green` sets the green direction of exported normal maps, as `dm_mat_stack_set_normal_flip_green` does.
 /// `cage_extrusion` is in the low-poly mesh's units; zero or less fits the cage to the two meshes.
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
@@ -4149,7 +4150,7 @@ pub unsafe extern "C" fn dm_mat_stack_bake_from_highpoly(
         ao_rays.max(1),
         seam_dilation_px,
         mask,
-        flip_green != 0,
+        false,
     );
     let baked_count = maps.len() as i32;
     if (mask & dittomesh_core::material_layers::BAKE_MAP_TANGENT_NORMAL) != 0 {
@@ -4161,6 +4162,16 @@ pub unsafe extern "C" fn dm_mat_stack_bake_from_highpoly(
         st.merge_mesh_maps(maps);
     }
     baked_count
+})
+}
+
+/// Chooses the green direction of exported normal maps: `0` = OpenGL (+Y), anything else = DirectX (-Y).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mat_stack_set_normal_flip_green(stack: *mut DmMaterialStack, flip_green: u32) {
+    catch_ffi_panic("dm_mat_stack_set_normal_flip_green", FfiFallback::ffi_fallback(), || {
+    if !stack.is_null() {
+        unsafe { (*stack).inner.normal_flip_green = flip_green != 0; }
+    }
 })
 }
 
@@ -5948,7 +5959,14 @@ pub unsafe extern "C" fn dm_mat_stack_export_exr(
     } else {
         dittomesh_core::ColorDepth::F32Float
     };
-    let bytes = dittomesh_core::image_io::encode_exr_pbr_set(unsafe { &(*stack).inner.composite }, depth);
+    let st = unsafe { &(*stack).inner };
+    let bytes = if st.normal_flip_green {
+        let mut set = st.composite.clone();
+        set.normal = st.export_normal();
+        dittomesh_core::image_io::encode_exr_pbr_set(&set, depth)
+    } else {
+        dittomesh_core::image_io::encode_exr_pbr_set(&st.composite, depth)
+    };
     into_boxed_c_bytes(bytes, out_len)
 })
 }
@@ -5963,12 +5981,17 @@ pub unsafe extern "C" fn dm_mat_stack_export_png(
 ) -> *mut u8 {
     catch_ffi_panic("dm_mat_stack_export_png", FfiFallback::ffi_fallback(), || {
     if stack.is_null() { return std::ptr::null_mut(); }
-    let out_set = unsafe { &(*stack).inner.composite };
+    let st = unsafe { &(*stack).inner };
+    let out_set = &st.composite;
+    let normal;
     let tex = match channel_idx {
         1 => &out_set.metallic,
         2 => &out_set.roughness,
         3 => &out_set.height,
-        4 => &out_set.normal,
+        4 => {
+            normal = st.export_normal();
+            &normal
+        }
         5 => &out_set.emissive,
         6 => &out_set.ao,
         _ => &out_set.base_color,
@@ -5987,12 +6010,17 @@ pub unsafe extern "C" fn dm_mat_stack_export_webp(
 ) -> *mut u8 {
     catch_ffi_panic("dm_mat_stack_export_webp", FfiFallback::ffi_fallback(), || {
     if stack.is_null() { return std::ptr::null_mut(); }
-    let out_set = unsafe { &(*stack).inner.composite };
+    let st = unsafe { &(*stack).inner };
+    let out_set = &st.composite;
+    let normal;
     let tex = match channel_idx {
         1 => &out_set.metallic,
         2 => &out_set.roughness,
         3 => &out_set.height,
-        4 => &out_set.normal,
+        4 => {
+            normal = st.export_normal();
+            &normal
+        }
         5 => &out_set.emissive,
         6 => &out_set.ao,
         _ => &out_set.base_color,
@@ -9918,7 +9946,10 @@ pub unsafe extern "C" fn dm_mat_stack_export_udim_tile_png(
     catch_ffi_panic("dm_mat_stack_export_udim_tile_png", FfiFallback::ffi_fallback(), || {
     if stack.is_null() { return 0; }
     let st = unsafe { &(*stack).inner };
-    let Some(tex) = st.extract_udim_tile_tex(channel_code, tile_u, tile_v) else { return 0; };
+    let Some(mut tex) = st.extract_udim_tile_tex(channel_code, tile_u, tile_v) else { return 0; };
+    if channel_code == 4 && st.normal_flip_green {
+        for px in &mut tex.data { px[1] = 1.0 - px[1]; }
+    }
     let srgb = channel_code == 0 || channel_code == 6;
     let bytes = dittomesh_core::image_io::encode_png(&tex.flipped_v(), false, srgb);
     if !out_ptr.is_null() && out_cap >= bytes.len() {
