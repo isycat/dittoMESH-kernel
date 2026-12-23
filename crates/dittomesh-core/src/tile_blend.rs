@@ -115,7 +115,7 @@ impl Rules {
         &self,
         group: Group,
         weights: &mut [f32],
-        mask: Option<&[[f32; 4]]>,
+        mask: Option<&[[f32; 1]]>,
         cover: Option<(&[[f32; 4]], usize)>,
         own: Option<&[[f32; 4]]>,
     ) {
@@ -168,7 +168,7 @@ impl Source {
         self.weights.iter_mut().for_each(|lane| lane[s] = 0.0);
     }
 
-    fn weigh_evenly(&mut self, rules: &Rules, mask: Option<&[[f32; 4]]>, len: usize) {
+    fn weigh_evenly(&mut self, rules: &Rules, mask: Option<&[[f32; 1]]>, len: usize) {
         for (group, lane) in self.weights.iter_mut().enumerate() {
             let opacity = rules.opacity[group];
             for (s, weight) in lane[..len].iter_mut().enumerate() {
@@ -471,7 +471,7 @@ impl Piece {
         let adjusted = [(Group::Base, BASE), (Group::Roughness, ROUGHNESS), (Group::Height, HEIGHT)];
         let adjusted = adjusted.into_iter().filter(|(group, _)| rules.on[*group as usize]);
         if !filter.runs_on_lanes() {
-            let mask = mask.map(|mask| crop(mask, self.rect));
+            let mask = mask.map(|mask| crop(mask, self.rect).to_tex2d());
             for (_, first) in adjusted {
                 let below = self.texture(first);
                 let filtered = filter.apply(&below);
@@ -743,7 +743,7 @@ pub(crate) fn fill_sampler<'a>(layer: &'a MaterialLayer, view: &StackView<'a>) -
 fn anchor_of(layer: &MaterialLayer, view: &StackView, rect: Rect, mask: Option<&MaskPlane>) -> Option<AnchorSnapshot> {
     let even = |value| Tex2D::new(rect[2] - rect[0], rect[3] - rect[1], value);
     let gray = |v: f32| even([v, v, v, 1.0]);
-    let shape = || mask.map_or_else(|| gray(1.0), |mask| crop(mask, rect));
+    let shape = || mask.map_or_else(|| gray(1.0), |mask| crop(mask, rect).to_tex2d());
     match &layer.kind {
         MaterialLayerKind::Fill { base_color, metallic, roughness, height, custom, maps, .. } => {
             let mut snapshot = AnchorSnapshot {

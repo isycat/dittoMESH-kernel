@@ -1,42 +1,42 @@
 //! Pieces of a texture set, for compositing one dirty rectangle without touching the rest of the texture.
 
-use crate::material_graph::Tex2D;
+use crate::material_graph::Texture;
 use crate::tiled_tex::{TexelPlane, TiledTex, tile_columns};
 
 /// `[x0, y0, x1, y1]`, without the last column and row.
 pub(crate) type Rect = [u32; 4];
 
 /// The texels of a plane within a rectangle, as a texture of the rectangle's size.
-pub(crate) fn crop<P: TexelPlane>(src: &P, [x0, y0, x1, y1]: Rect) -> Tex2D {
+pub(crate) fn crop<const N: usize>(src: &impl TexelPlane<N>, [x0, y0, x1, y1]: Rect) -> Texture<N> {
     let mut data = Vec::with_capacity(((x1 - x0) * (y1 - y0)) as usize);
     for y in y0 as usize..y1 as usize {
         for (from, to) in tile_columns(x0 as usize, x1 as usize) {
             data.extend_from_slice(src.row(y, from, to));
         }
     }
-    Tex2D { width: x1 - x0, height: y1 - y0, data }
+    Texture { width: x1 - x0, height: y1 - y0, data }
 }
 
-/// A piece of a texture, addressed by the place of its texels in the whole one.
+/// A piece of a mask, addressed by the place of its texels in the whole one.
 pub(crate) struct RectTex {
     rect: Rect,
     size: (u32, u32),
-    data: Vec<[f32; 4]>,
+    data: Vec<[f32; 1]>,
 }
 
 impl RectTex {
     /// `piece` holds the texels of `rect`, which lies in a texture of `size`.
-    pub fn new(piece: Tex2D, rect: Rect, size: (u32, u32)) -> Self {
+    pub fn new(piece: Texture<1>, rect: Rect, size: (u32, u32)) -> Self {
         Self { rect, size, data: piece.data }
     }
 }
 
-impl TexelPlane for RectTex {
+impl TexelPlane<1> for RectTex {
     fn has_texels(&self) -> bool {
         !self.data.is_empty()
     }
     #[inline]
-    fn row(&self, y: usize, x0: usize, x1: usize) -> &[[f32; 4]] {
+    fn row(&self, y: usize, x0: usize, x1: usize) -> &[[f32; 1]] {
         let [left, top, right, _] = self.rect.map(|v| v as usize);
         let row = (y - top) * (right - left);
         &self.data[row + x0 - left..row + x1 - left]
@@ -48,11 +48,11 @@ impl TexelPlane for RectTex {
 
 /// A layer's mask: the whole of it, or only what the rectangle being composited needs.
 pub(crate) enum MaskPlane<'a> {
-    Whole(&'a TiledTex),
+    Whole(&'a TiledTex<1>),
     Piece(RectTex),
 }
 
-impl TexelPlane for MaskPlane<'_> {
+impl TexelPlane<1> for MaskPlane<'_> {
     fn has_texels(&self) -> bool {
         match self {
             Self::Whole(tex) => tex.has_texels(),
@@ -60,7 +60,7 @@ impl TexelPlane for MaskPlane<'_> {
         }
     }
     #[inline]
-    fn row(&self, y: usize, x0: usize, x1: usize) -> &[[f32; 4]] {
+    fn row(&self, y: usize, x0: usize, x1: usize) -> &[[f32; 1]] {
         match self {
             Self::Whole(tex) => tex.row(y, x0, x1),
             Self::Piece(tex) => tex.row(y, x0, x1),

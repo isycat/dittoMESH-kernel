@@ -322,6 +322,13 @@ pub struct Texture<const N: usize> {
 
 pub type Tex2D = Texture<4>;
 
+impl Tex2D {
+    /// The first number of each texel, which is all that a mask uses.
+    pub(crate) fn first_channel(&self) -> Texture<1> {
+        Texture { width: self.width, height: self.height, data: self.data.iter().map(|&[v, ..]| [v]).collect() }
+    }
+}
+
 impl<const N: usize> Texture<N> {
     pub fn new(width: u32, height: u32, fill: [f32; N]) -> Self {
         let w = width.max(1);

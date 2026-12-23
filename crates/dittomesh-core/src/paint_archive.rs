@@ -784,29 +784,44 @@ impl Codec for Tex2D {
 /// Same bytes as for a [`Tex2D`] with the same texels.
 impl Codec for TiledTex {
     fn put(&self, out: &mut Vec<u8>) {
-        self.width.put(out);
-        self.height.put(out);
-        let mut run: Option<(usize, [f32; 4])> = None;
-        self.for_each_span(|span| {
-            for &px in span {
-                match &mut run {
-                    Some((len, color)) if color.map(f32::to_bits) == px.map(f32::to_bits) => *len += 1,
-                    _ => {
-                        if let Some((len, color)) = run.replace((1, px)) {
-                            len.put(out);
-                            color.put(out);
-                        }
-                    }
-                }
-            }
-        });
-        if let Some((len, color)) = run {
-            len.put(out);
-            color.put(out);
-        }
+        put_tiles(self, |texel| texel, out);
     }
     fn get(r: &mut Reader<'_>) -> Result<Self> {
         get_tiled(r, None)
+    }
+}
+
+/// A mask is stored like a gray color texture.
+impl Codec for TiledTex<1> {
+    fn put(&self, out: &mut Vec<u8>) {
+        put_tiles(self, |[v]| [v, v, v, 1.0], out);
+    }
+    fn get(r: &mut Reader<'_>) -> Result<Self> {
+        let (width, height) = (u32::get(r)?, u32::get(r)?);
+        get_tiles(r, width, height, None, |[v, ..]| [v])
+    }
+}
+
+fn put_tiles<const N: usize>(tex: &TiledTex<N>, color: impl Fn([f32; N]) -> [f32; 4], out: &mut Vec<u8>) {
+    tex.width.put(out);
+    tex.height.put(out);
+    let mut run: Option<(usize, [f32; N])> = None;
+    tex.for_each_span(|span| {
+        for &px in span {
+            match &mut run {
+                Some((len, texel)) if texel.map(f32::to_bits) == px.map(f32::to_bits) => *len += 1,
+                _ => {
+                    if let Some((len, texel)) = run.replace((1, px)) {
+                        len.put(out);
+                        color(texel).put(out);
+                    }
+                }
+            }
+        }
+    });
+    if let Some((len, texel)) = run {
+        len.put(out);
+        color(texel).put(out);
     }
 }
 
@@ -814,23 +829,29 @@ impl Codec for TiledTex {
 fn get_tiled(r: &mut Reader<'_>, blank: Option<[f32; 4]>) -> Result<TiledTex> {
     let width = u32::get(r)?;
     let height = u32::get(r)?;
-    get_tiled_texels(r, width, height, blank)
+    get_tiles(r, width, height, blank, |color| color)
 }
 
-fn get_tiled_texels(r: &mut Reader<'_>, width: u32, height: u32, blank: Option<[f32; 4]>) -> Result<TiledTex> {
+fn get_tiles<const N: usize>(
+    r: &mut Reader<'_>,
+    width: u32,
+    height: u32,
+    blank: Option<[f32; N]>,
+    texel: impl Fn([f32; 4]) -> [f32; N],
+) -> Result<TiledTex<N>> {
     let len = pixels(width, height)?;
-    let mut tex: Option<TiledTex> = None;
+    let mut tex: Option<TiledTex<N>> = None;
     let mut at = 0;
     while at < len {
         let n = usize::get(r)?;
         if n == 0 || n > len - at {
             return Err(INVALID);
         }
-        let color: [f32; 4] = Codec::get(r)?;
-        let tex = tex.get_or_insert_with(|| TiledTex::new(width, height, blank.unwrap_or(color)));
-        if color.map(f32::to_bits) != tex.blank_value().map(f32::to_bits) {
-            let new_tiles = tex.write_run(at, n, color);
-            r.charge(new_tiles * std::mem::size_of::<Tile>())?;
+        let value = texel(Codec::get(r)?);
+        let tex = tex.get_or_insert_with(|| TiledTex::new(width, height, blank.unwrap_or(value)));
+        if value.map(f32::to_bits) != tex.blank_value().map(f32::to_bits) {
+            let new_tiles = tex.write_run(at, n, value);
+            r.charge(new_tiles * std::mem::size_of::<Tile<N>>())?;
         }
         at += n;
     }
@@ -861,7 +882,7 @@ fn get_tiled_or_lazy(r: &mut Reader<'_>, default_fill: [f32; 4]) -> Result<Tiled
         r.take(20)?;
         return Ok(TiledTex::empty(width, height));
     }
-    get_tiled_texels(r, width, height, None)
+    get_tiles(r, width, height, None, |color| color)
 }
 
 impl Codec for BrushTextureStamp {
@@ -1174,5 +1195,21 @@ mod tests {
         let mut invalid = bytes;
         invalid.push(0);
         assert!(MaterialLayerStack::from_archive(&invalid).is_err());
+    }
+
+    #[test]
+    fn a_mask_is_stored_like_a_gray_texture() {
+        let mut mask = TiledTex::new(130, 70, [0.0]);
+        let mut gray = Tex2D::new(130, 70, [0.0, 0.0, 0.0, 1.0]);
+        for (texel, value) in [(5, 0.25), (6, 0.25), (129, 1.0), (9000, -0.0)] {
+            mask.data[texel] = [value];
+            gray.data[texel] = [value, value, value, 1.0];
+        }
+        let (mut bytes, mut expected) = (Vec::new(), Vec::new());
+        mask.put(&mut bytes);
+        gray.put(&mut expected);
+        assert_eq!(bytes, expected);
+        let copy = <TiledTex<1>>::get(&mut Reader { bytes: &bytes, budget: usize::MAX, depth: 0 }).unwrap();
+        assert_eq!(copy.to_texture().data, mask.to_texture().data);
     }
 }

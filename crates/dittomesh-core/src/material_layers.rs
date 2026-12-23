@@ -459,7 +459,13 @@ impl UndoChange {
 pub struct TileSwap {
     pub plane: LayerPlane,
     pub slot: u32,
-    pub texels: std::sync::Arc<Tile>,
+    pub texels: TileTexels,
+}
+
+#[derive(Debug, Clone)]
+pub enum TileTexels {
+    Mask(std::sync::Arc<Tile<1>>),
+    Color(std::sync::Arc<Tile>),
 }
 
 /// The texture planes that brushes write.
@@ -519,7 +525,7 @@ impl PaintChannels {
 /// What a layer's textures held before an edit. Taking it copies no texels.
 #[derive(Debug, Clone, Default)]
 struct LayerTexels {
-    mask: Option<std::sync::Arc<TiledTex>>,
+    mask: Option<std::sync::Arc<TiledTex<1>>>,
     paint: Option<(std::sync::Arc<PaintChannels>, std::sync::Arc<TiledTex>)>,
 }
 
@@ -536,8 +542,13 @@ impl LayerTexels {
 
     /// The earlier tiles of every slot that `layer` has written since.
     fn replaced_in(&self, layer: &MaterialLayer) -> Vec<TileSwap> {
-        let mut swaps = Vec::new();
-        let mut compare = |plane: LayerPlane, before: Option<&TiledTex>, after: &TiledTex| {
+        fn compare<const N: usize>(
+            swaps: &mut Vec<TileSwap>,
+            plane: LayerPlane,
+            before: Option<&TiledTex<N>>,
+            after: &TiledTex<N>,
+            texels: fn(std::sync::Arc<Tile<N>>) -> TileTexels,
+        ) {
             let before = before.map_or(&[][..], TiledTex::tiles);
             if !before.is_empty() && before.len() != after.tile_count() {
                 return;
@@ -545,13 +556,15 @@ impl LayerTexels {
             for (slot, now) in after.tiles().iter().enumerate() {
                 let was = before.get(slot).unwrap_or(after.blank_tile());
                 if !std::sync::Arc::ptr_eq(was, now) {
-                    swaps.push(TileSwap { plane: plane.clone(), slot: slot as u32, texels: was.clone() });
+                    swaps.push(TileSwap { plane: plane.clone(), slot: slot as u32, texels: texels(was.clone()) });
                 }
             }
-        };
-        if let Some(mask) = &layer.mask.bitmap {
-            compare(LayerPlane::Mask, self.mask.as_deref(), mask);
         }
+        let mut swaps = Vec::new();
+        if let Some(mask) = &layer.mask.bitmap {
+            compare(&mut swaps, LayerPlane::Mask, self.mask.as_deref(), mask, TileTexels::Mask);
+        }
+        let mut compare = |plane, before: Option<&TiledTex>, after: &TiledTex| compare(&mut swaps, plane, before, after, TileTexels::Color);
         if let (Some((was, was_alpha)), MaterialLayerKind::Paint { channels, paint_alpha }) = (&self.paint, &layer.kind) {
             compare(LayerPlane::Alpha, Some(was_alpha), paint_alpha);
             compare(LayerPlane::BaseColor, Some(&was.base_color), &channels.base_color);
@@ -770,7 +783,7 @@ pub struct MaskStack {
     pub enabled: bool,
     pub invert_final: bool,
     /// Optional paintable mask bitmap (`0.0 = hidden`, `1.0 = visible`), CoW-shared across structural undo snapshots.
-    pub bitmap: Option<std::sync::Arc<TiledTex>>,
+    pub bitmap: Option<std::sync::Arc<TiledTex<1>>>,
     /// Ordered Smart Mask generators & modifiers stacked non-destructively.
     pub effects: Vec<MaskEffect>,
 }
@@ -780,7 +793,7 @@ impl MaskStack {
         Self {
             enabled: true,
             invert_final: false,
-            bitmap: Some(std::sync::Arc::new(TiledTex::new_gray(w, h, 0.0))),
+            bitmap: Some(std::sync::Arc::new(TiledTex::new(w, h, [0.0]))),
             effects: Vec::new(),
         }
     }
@@ -789,7 +802,7 @@ impl MaskStack {
         Self {
             enabled: true,
             invert_final: false,
-            bitmap: Some(std::sync::Arc::new(TiledTex::new_gray(w, h, 1.0))),
+            bitmap: Some(std::sync::Arc::new(TiledTex::new(w, h, [1.0]))),
             effects: Vec::new(),
         }
     }
@@ -823,17 +836,17 @@ impl MaskStack {
         mesh_maps: &HashMap<MeshMapKind, BakedMap>,
         anchors: &HashMap<String, AnchorSnapshot>,
     ) -> Tex2D {
-        self.evaluate_rect([0, 0, w, h], mesh_maps, anchors)
+        self.evaluate_rect([0, 0, w, h], mesh_maps, anchors).to_tex2d()
     }
 
     /// The whole of a mask that reads no anchor.
-    fn evaluate_tiled(&self, (w, h): (u32, u32), mesh_maps: &HashMap<MeshMapKind, BakedMap>) -> TiledTex {
-        let blank = [0.0, 0.0, 0.0, 1.0];
+    fn evaluate_tiled(&self, (w, h): (u32, u32), mesh_maps: &HashMap<MeshMapKind, BakedMap>) -> TiledTex<1> {
+        let blank = [0.0];
         let anchors = HashMap::new();
         if self.is_local() {
             TiledTex::from_pieces(w, h, blank, |rect| self.evaluate_rect(rect, mesh_maps, &anchors))
         } else {
-            TiledTex::from_tex2d(&self.evaluate(w, h, mesh_maps, &anchors), blank)
+            TiledTex::from_tex2d(&self.evaluate_rect([0, 0, w, h], mesh_maps, &anchors), blank)
         }
     }
 
@@ -843,11 +856,11 @@ impl MaskStack {
         rect: Rect,
         mesh_maps: &HashMap<MeshMapKind, BakedMap>,
         anchors: &HashMap<String, AnchorSnapshot>,
-    ) -> Tex2D {
+    ) -> Texture<1> {
         let read = |kind: MeshMapKind| self.active_effects().any(|fx| fx.op.mesh_maps().contains(&kind));
         let maps = mesh_maps.iter().filter(|(kind, _)| read(**kind)).map(|(&kind, map)| (kind, map.crop(rect))).collect();
-        let bitmap = self.bitmap.as_deref().map(|bitmap| crop(bitmap, rect));
-        self.apply_effects(bitmap, rect[2] - rect[0], rect[3] - rect[1], &maps, anchors)
+        let bitmap = self.bitmap.as_deref().map(|bitmap| crop(bitmap, rect).to_tex2d());
+        self.apply_effects(bitmap, rect[2] - rect[0], rect[3] - rect[1], &maps, anchors).first_channel()
     }
 
     fn apply_effects(
@@ -1119,7 +1132,7 @@ pub struct MaterialLayer {
     /// Optional Substance Painter Anchor Point name exposed to upper layers.
     pub anchor_name: Option<String>,
     /// Cached evaluated mask & procedural output for O(dirty) sub-millisecond incremental compositing!
-    cached_mask: Option<TiledTex>,
+    cached_mask: Option<TiledTex<1>>,
     pub(crate) cached_pbr: Option<PbrTextureSet>,
     cache_dirty: bool,
     /// The mask bitmap changed within the dirty tiles only, so `cached_mask` still holds everywhere else.
@@ -1388,10 +1401,7 @@ impl MaterialLayer {
         }
     }
 
-    fn plane_mut(&mut self, plane: &LayerPlane) -> Option<&mut TiledTex> {
-        if *plane == LayerPlane::Mask {
-            return self.mask.bitmap.as_mut().map(std::sync::Arc::make_mut);
-        }
+    fn color_plane_mut(&mut self, plane: &LayerPlane) -> Option<&mut TiledTex> {
         let MaterialLayerKind::Paint { channels, paint_alpha } = &mut self.kind else { return None };
         if *plane == LayerPlane::Alpha {
             return Some(std::sync::Arc::make_mut(paint_alpha));
@@ -1407,6 +1417,24 @@ impl MaterialLayer {
             LayerPlane::Emissive => &mut channels.emissive,
             LayerPlane::Custom(name) => return channels.custom.get_mut(&**name),
             LayerPlane::Mask | LayerPlane::Alpha => return None,
+        })
+    }
+
+    /// Puts a tile in one of the layer's planes and returns the one that was there, with the rectangle in which they differ.
+    fn swap_tile(&mut self, swap: &TileSwap) -> Option<(TileTexels, Option<[u32; 4]>)> {
+        let slot = swap.slot as usize;
+        Some(match &swap.texels {
+            TileTexels::Mask(tile) => {
+                let mask = std::sync::Arc::make_mut(self.mask.bitmap.as_mut()?);
+                let before = mask.swap_tile(slot, tile.clone())?;
+                let changed = tile_difference(tile, &before);
+                (TileTexels::Mask(before), changed)
+            }
+            TileTexels::Color(tile) => {
+                let before = self.color_plane_mut(&swap.plane)?.swap_tile(slot, tile.clone())?;
+                let changed = tile_difference(tile, &before);
+                (TileTexels::Color(before), changed)
+            }
         })
     }
 
@@ -5364,10 +5392,9 @@ impl MaterialLayerStack {
                 // Changed texels per tile, as `[x0, y0, x1, y1]` within it.
                 let mut changed: BTreeMap<u32, [u32; 4]> = BTreeMap::new();
                 for swap in &mut swaps {
-                    let Some(plane) = layer.plane_mut(&swap.plane) else { continue };
-                    let Some(current) = plane.swap_tile(swap.slot as usize, swap.texels.clone()) else { continue };
-                    let before = std::mem::replace(&mut swap.texels, current);
-                    if let Some([x0, y0, x1, y1]) = tile_difference(&before, &swap.texels) {
+                    let Some((current, difference)) = layer.swap_tile(swap) else { continue };
+                    swap.texels = current;
+                    if let Some([x0, y0, x1, y1]) = difference {
                         let rect = changed.entry(swap.slot).or_insert([x0, y0, x1, y1]);
                         *rect = [rect[0].min(x0), rect[1].min(y0), rect[2].max(x1), rect[3].max(y1)];
                     }
@@ -5556,10 +5583,10 @@ impl MaterialLayerStack {
                     layer.mask.enabled = true;
                     layer.note_mask_paint();
                     let bmp = std::sync::Arc::make_mut(
-                        layer.mask.bitmap.get_or_insert_with(|| std::sync::Arc::new(TiledTex::new_gray(w, h, 0.0))),
+                        layer.mask.bitmap.get_or_insert_with(|| std::sync::Arc::new(TiledTex::new(w, h, [0.0]))),
                     );
                     let mv = mask_value.clamp(0.0, 1.0);
-                    bmp.data[idx] = [mv, mv, mv, 1.0];
+                    bmp.data[idx] = [mv];
                 } else if let MaterialLayerKind::Paint { channels, paint_alpha } = &mut layer.kind {
                     let channels = std::sync::Arc::make_mut(channels);
                     let paint_alpha = std::sync::Arc::make_mut(paint_alpha);
@@ -5703,7 +5730,7 @@ impl MaterialLayerStack {
         let channels = std::sync::Arc::make_mut(channels);
         let paint_alpha = std::sync::Arc::make_mut(paint_alpha);
         // Triangles land anywhere in the atlas, so they are baked into whole textures and tiled afterwards.
-        let (mut base, mut alpha) = (channels.base_color.to_tex2d(), paint_alpha.to_tex2d());
+        let (mut base, mut alpha) = (channels.base_color.to_texture(), paint_alpha.to_texture());
 
         #[inline]
         fn srgb_to_lin(c: f32) -> f32 {
@@ -6063,7 +6090,7 @@ impl MaterialLayerStack {
         }
         let tv = if layer.mask.invert_final { 1.0 - tv_raw } else { tv_raw };
         let bmp = std::sync::Arc::make_mut(
-            layer.mask.bitmap.get_or_insert_with(|| std::sync::Arc::new(TiledTex::new_gray(w, h, init_fill))),
+            layer.mask.bitmap.get_or_insert_with(|| std::sync::Arc::new(TiledTex::new(w, h, [init_fill]))),
         );
 
         let mut centers: Vec<[f32; 3]> = Vec::with_capacity(16);
@@ -6145,7 +6172,7 @@ impl MaterialLayerStack {
                     }
                     let eff_wt = (wt * alpha_mul).clamp(0.0, 1.0);
                     let v = (bmp.data[idx][0] + (tv - bmp.data[idx][0]) * eff_wt).clamp(0.0, 1.0);
-                    bmp.data[idx] = [v, v, v, 1.0];
+                    bmp.data[idx] = [v];
                 },
             );
             total_hits = total_hits.saturating_add(hits);
@@ -6172,7 +6199,7 @@ impl MaterialLayerStack {
     }
 
     /// The mask's generators as a bitmap to paint on, and whether the composite shows just that already.
-    fn bake_mask(&mut self, layer_id: u32) -> Option<(TiledTex, bool)> {
+    fn bake_mask(&mut self, layer_id: u32) -> Option<(TiledTex<1>, bool)> {
         let layer = find_layer_mut(&mut self.layers, layer_id)?;
         if !layer.cache_dirty && !layer.mask_touched {
             if let Some(evaluated) = layer.cached_mask.take() {
@@ -6254,7 +6281,7 @@ impl MaterialLayerStack {
         let init_fill = if was_disabled && tv_raw < 0.5 { 1.0 } else { 0.0 };
         if was_disabled {
             // Auto-created mask starts full white (1.0) when erasing/hiding, or empty black (0.0) when revealing.
-            layer.mask.bitmap = Some(std::sync::Arc::new(TiledTex::new_gray(w, h, init_fill)));
+            layer.mask.bitmap = Some(std::sync::Arc::new(TiledTex::new(w, h, [init_fill])));
             layer.mask.effects.clear();
             layer.mask.invert_final = false;
             full_dirty = true;
@@ -6264,7 +6291,7 @@ impl MaterialLayerStack {
         let tv = if layer.mask.invert_final { 1.0 - tv_raw } else { tv_raw };
         let layer_ch_bits = pack_channels_for_pbr_mask(layer.channels, false) | PACK_CH_BASE;
         let bmp = std::sync::Arc::make_mut(
-            layer.mask.bitmap.get_or_insert_with(|| std::sync::Arc::new(TiledTex::new_gray(w, h, init_fill))),
+            layer.mask.bitmap.get_or_insert_with(|| std::sync::Arc::new(TiledTex::new(w, h, [init_fill]))),
         );
 
         let mask_slots = bmp.slots();
@@ -6288,9 +6315,8 @@ impl MaterialLayerStack {
             // SAFETY: a tile is painted by one thread at a time, and the mask outlives the call.
             let texels = unsafe { &mut *mask_slots.write(tile as usize) };
             hits.for_each(|texel, weight| {
-                let old = texels[texel][0];
-                let v = (old + (tv - old) * weight).clamp(0.0, 1.0);
-                texels[texel] = [v, v, v, 1.0];
+                let [old] = texels[texel];
+                texels[texel] = [(old + (tv - old) * weight).clamp(0.0, 1.0)];
             });
         });
 
@@ -7166,7 +7192,7 @@ impl MaterialLayerStack {
             layer.mask.enabled = true;
             layer.note_mask_paint();
             let bmp = std::sync::Arc::make_mut(
-                layer.mask.bitmap.get_or_insert_with(|| std::sync::Arc::new(TiledTex::new_gray(w, h, init_v))),
+                layer.mask.bitmap.get_or_insert_with(|| std::sync::Arc::new(TiledTex::new(w, h, [init_v]))),
             );
             let target = mask_value.clamp(0.0, 1.0);
             for py in y0..y1 {
@@ -7184,7 +7210,7 @@ impl MaterialLayerStack {
                     if a <= 1e-6 { continue; }
                     let idx = (py * w + px) as usize;
                     let next = (bmp.data[idx][0] + (target - bmp.data[idx][0]) * a).clamp(0.0, 1.0);
-                    bmp.data[idx] = [next, next, next, 1.0];
+                    bmp.data[idx] = [next];
                     painted += 1;
                 }
             }
@@ -7322,7 +7348,7 @@ impl MaterialLayerStack {
         fn resize_layers(layers: &mut [MaterialLayer], custom: &BTreeMap<String, CustomChannelSpec>, nw: u32, nh: u32) {
             for l in layers.iter_mut() {
                 if let Some(ref bmp) = l.mask.bitmap {
-                    let resized = resample_tex(&bmp.to_tex2d(), nw, nh);
+                    let resized = resample_tex(&bmp.to_texture().to_tex2d(), nw, nh).first_channel();
                     l.mask.bitmap = Some(std::sync::Arc::new(TiledTex::from_tex2d(&resized, bmp.blank_value())));
                 }
                 match &mut l.kind {
@@ -7398,7 +7424,7 @@ impl MaterialLayerStack {
 }
 
 /// Bounds `[x0, y0, x1, y1]` of the texels that differ between two tiles.
-fn tile_difference(a: &Tile, b: &Tile) -> Option<[u32; 4]> {
+fn tile_difference<const N: usize>(a: &Tile<N>, b: &Tile<N>) -> Option<[u32; 4]> {
     let side = 1usize << DIRTY_TILE_SHIFT;
     let mut bounds: Option<[usize; 4]> = None;
     for (y, (a, b)) in a.chunks_exact(side).zip(b.chunks_exact(side)).enumerate() {
