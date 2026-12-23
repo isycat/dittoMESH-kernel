@@ -77,7 +77,9 @@ impl TexelPlane for MaskPlane<'_> {
 #[cfg(test)]
 mod tests {
     use crate::material_graph::{LayerBlendMode, MeshMapKind, Tex2D};
-    use crate::material_layers::{AnchorChannel, LayerFilter, MaskEffectOp, MaterialLayerStack, MultiChannelBrush, PbrChannelMask};
+    use crate::material_layers::{
+        AnchorChannel, LayerFilter, MaskEffectOp, MaterialLayer, MaterialLayerKind, MaterialLayerStack, MultiChannelBrush, PbrChannelMask, ProjectionMode,
+    };
     use crate::scene::Mesh;
     use crate::{PackedPbrMaps, primitives};
 
@@ -248,6 +250,41 @@ mod tests {
         }
     }
 
+    fn edit(dice: &mut Dice, stack: &mut MaterialLayerStack) {
+        fn collect(layers: &[MaterialLayer], ids: &mut Vec<u32>) {
+            for layer in layers {
+                ids.push(layer.id);
+                if let MaterialLayerKind::Group { children, .. } = &layer.kind {
+                    collect(children, ids);
+                }
+            }
+        }
+        let mut ids = Vec::new();
+        collect(&stack.layers, &mut ids);
+        let id = ids[dice.roll(ids.len() as u32) as usize];
+        let layer = stack.get_layer_mut(id).expect("a layer");
+        let (visible, opacity, mode, channels) = (layer.visible, layer.opacity, layer.blend_mode, layer.channels);
+        match dice.roll(10) {
+            0 | 1 => drop(stack.set_layer_props(id, !visible, opacity, mode, channels)),
+            2 | 3 => drop(stack.set_layer_props(id, visible, dice.unit(), mode, channels)),
+            4 => drop(stack.set_layer_props(id, visible, opacity, LayerBlendMode::Multiply, PbrChannelMask(channels.0 ^ PbrChannelMask::ROUGHNESS.0))),
+            5 => drop(stack.set_fill_values(id, dice.color(), dice.unit(), dice.unit(), dice.unit(), [dice.unit(), 0.0, 0.0])),
+            6 => {
+                let op = mask_effect(dice);
+                stack.edit_layer_mask(id, |mask| mask.push_effect(op, LayerBlendMode::Normal, 0.7));
+            }
+            7 => {
+                let filter = filter(dice);
+                stack.edit_layer_filters(id, |filters| filters.push(filter));
+            }
+            8 => drop(stack.set_layer_uv_transform(id, ProjectionMode::Uv, 1.0 + 3.0 * dice.unit(), dice.unit(), 0.0, 0.3, 4.0, 0.0)),
+            _ => {
+                let last = stack.layers.len() as u32;
+                stack.move_layer(dice.roll(last) as usize, dice.roll(last) as usize);
+            }
+        }
+    }
+
     #[test]
     fn painting_any_stack_step_by_step_equals_a_full_refresh() {
         let mut mesh = primitives::make_grid(2.0, 2.0, 12, 12);
@@ -260,6 +297,9 @@ mod tests {
             stack.evaluate_full();
             for _ in 0..8 {
                 step(&mut dice, &mut stack, &mesh, &paints);
+                if dice.roll(2) == 0 {
+                    edit(&mut dice, &mut stack);
+                }
                 if dice.roll(4) != 0 {
                     stack.evaluate_dirty();
                 }

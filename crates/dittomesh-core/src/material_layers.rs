@@ -1321,6 +1321,32 @@ impl MaterialLayer {
         }
     }
 
+    /// Whether the layer can change texels of tile `slot`. The answer is yes when that takes evaluating it.
+    fn reaches(&self, slot: usize) -> bool {
+        if self.mask.enabled {
+            let mask = if self.has_plain_mask() {
+                self.mask.bitmap.as_deref()
+            } else {
+                self.cached_mask.as_ref().filter(|_| !self.cache_dirty && !self.mask_touched)
+            };
+            if mask.is_some_and(|mask| mask.is_clear(slot)) {
+                return false;
+            }
+        }
+        match &self.kind {
+            MaterialLayerKind::Paint { channels, paint_alpha } => {
+                let clear = |tex: &TiledTex| tex.is_unpainted(slot);
+                !(clear(paint_alpha) && channels.planes().into_iter().all(clear) && channels.custom.values().all(clear))
+            }
+            _ => true,
+        }
+    }
+
+    /// Evaluates the layer's own maps again next time, and keeps its mask.
+    fn forget_maps(&mut self) {
+        self.cached_pbr = None;
+    }
+
     /// Evaluates the mask again next time, and keeps the layer's own maps.
     pub(crate) fn forget_mask(&mut self) {
         self.cached_mask = None;
@@ -1742,9 +1768,73 @@ impl MaterialLayerStack {
             *fp = projection;
             *ft = layer.projection_tiling;
         }
-        layer.cache_dirty = true;
+        layer.forget_maps();
+        self.mark_layer_dirty(layer_id);
+        true
+    }
+
+    /// Changes how a layer blends with the ones below it.
+    pub fn set_layer_props(&mut self, layer_id: u32, visible: bool, opacity: f32, blend_mode: LayerBlendMode, channels: PbrChannelMask) -> bool {
+        let Some(layer) = find_layer_mut(&mut self.layers, layer_id) else { return false };
+        let opacity = opacity.clamp(0.0, 1.0);
+        if (layer.visible, layer.opacity, layer.blend_mode, layer.channels.0) == (visible, opacity, blend_mode, channels.0) {
+            return true;
+        }
+        let shown = layer.shows();
+        layer.visible = visible;
+        layer.opacity = opacity;
+        layer.blend_mode = blend_mode;
+        layer.channels = channels;
+        if shown || layer.shows() {
+            self.mark_layer_dirty(layer_id);
+        }
+        true
+    }
+
+    /// Changes the filters that run over a layer's own maps.
+    pub fn edit_layer_filters(&mut self, layer_id: u32, edit: impl FnOnce(&mut Vec<LayerFilter>)) -> bool {
+        let Some(layer) = find_layer_mut(&mut self.layers, layer_id) else { return false };
+        edit(&mut layer.filters);
+        layer.forget_maps();
         self.mark_full_dirty();
         true
+    }
+
+    /// Changes a layer's mask in a way that can show anywhere. Other layers keep what they have evaluated.
+    pub fn edit_layer_mask(&mut self, layer_id: u32, edit: impl FnOnce(&mut MaskStack)) -> bool {
+        let Some(layer) = find_layer_mut(&mut self.layers, layer_id) else { return false };
+        edit(&mut layer.mask);
+        layer.forget_mask();
+        self.mark_full_dirty();
+        true
+    }
+
+    /// Blends the texels again that a layer can change. Call it after an edit that leaves the layer's coverage as it was.
+    pub fn mark_layer_dirty(&mut self, layer_id: u32) {
+        use crate::paint_tile_engine::DIRTY_TILE_SIZE;
+        let slots = self.dirty_tiles.tile_count();
+        let reads_anchor = self.layers.iter().any(|layer| layer.any(&|layer: &MaterialLayer| layer.mask.reads_anchor()));
+        let reached: Vec<usize> = match find_layer_ref(&self.layers, layer_id) {
+            Some(layer) if !reads_anchor => (0..slots).filter(|&slot| layer.reaches(slot)).collect(),
+            _ => return self.mark_full_dirty(),
+        };
+        // One pass over everything beats many small ones, and needs no copy of the layers below.
+        if reached.len() * 2 > slots {
+            return self.mark_full_dirty();
+        }
+        let columns = self.width.div_ceil(DIRTY_TILE_SIZE) as usize;
+        for slot in reached {
+            let (x0, y0) = ((slot % columns) as u32 * DIRTY_TILE_SIZE, (slot / columns) as u32 * DIRTY_TILE_SIZE);
+            let [x1, y1] = [(x0 + DIRTY_TILE_SIZE).min(self.width), (y0 + DIRTY_TILE_SIZE).min(self.height)];
+            self.dirty_rect = Some(match self.dirty_rect {
+                Some([ax0, ay0, ax1, ay1]) => [ax0.min(x0), ay0.min(y0), ax1.max(x1), ay1.max(y1)],
+                None => [x0, y0, x1, y1],
+            });
+            self.dirty_tiles.mark_rect(x0, y0, x1, y1);
+            self.dirty_channels = PACK_CH_ALL;
+        }
+        self.dirty_height_varied = true;
+        self.note_layer_edit(layer_id);
     }
 
     /// The baked height map without the distance in its alpha, for export.
@@ -2832,8 +2922,8 @@ impl MaterialLayerStack {
             *rg = roughness;
             *ht = height;
             *em = emissive;
-            layer.cache_dirty = true;
-            self.mark_full_dirty();
+            layer.forget_maps();
+            self.mark_layer_dirty(layer_id);
             true
         } else {
             false
@@ -2873,8 +2963,8 @@ impl MaterialLayerStack {
         let Some(layer) = find_layer_mut(&mut self.layers, layer_id) else { return false; };
         if let MaterialLayerKind::Fill { maps, .. } = &mut layer.kind {
             *maps = new_maps;
-            layer.cache_dirty = true;
-            self.mark_full_dirty();
+            layer.forget_maps();
+            self.mark_layer_dirty(layer_id);
             true
         } else {
             false
@@ -4416,7 +4506,7 @@ impl MaterialLayerStack {
         let Some(layer) = find_layer_mut(&mut self.layers, layer_id) else { return false; };
         if let MaterialLayerKind::Fill { custom, .. } = &mut layer.kind {
             custom.insert(name.into(), value);
-            layer.cache_dirty = true;
+            layer.forget_maps();
             self.mark_full_dirty();
             true
         } else {
@@ -4769,7 +4859,6 @@ impl MaterialLayerStack {
         cloned.id = new_id;
         cloned.name = format!("{} Copy", cloned.name);
         self.layers.insert(pos + 1, cloned);
-        self.invalidate_layer_caches();
         self.mark_full_dirty();
         Some(new_id)
     }
@@ -4909,7 +4998,6 @@ impl MaterialLayerStack {
         if !remove_layer_recursive(&mut self.layers, layer_id) {
             return false;
         }
-        self.invalidate_layer_caches();
         self.mark_full_dirty();
         true
     }
@@ -4947,7 +5035,6 @@ impl MaterialLayerStack {
             self.layers.push(extracted);
             return false;
         }
-        self.invalidate_layer_caches();
         self.mark_full_dirty();
         true
     }
@@ -4995,9 +5082,7 @@ impl MaterialLayerStack {
                     layer.channels = PbrChannelMask(layer.channels.0 | PbrChannelMask::EMISSIVE.0);
                 }
             }
-            layer.cache_dirty = true;
         }
-        self.invalidate_layer_caches();
         self.mark_full_dirty();
         Ok(id)
     }
@@ -5012,7 +5097,6 @@ impl MaterialLayerStack {
         }
         let item = self.layers.remove(from_idx);
         self.layers.insert(to_idx, item);
-        self.invalidate_layer_caches();
         self.mark_full_dirty();
         true
     }
@@ -7204,11 +7288,8 @@ impl MaterialLayerStack {
         let height_known_varied = self.dirty_height_varied;
         self.dirty_height_varied = false;
 
-        let is_full = match legacy_rect {
-            Some([0, 0, rx1, ry1]) if rx1 >= w && ry1 >= h => true,
-            Some(_) => false,
-            None => eval_tiles.is_full(),
-        };
+        // Changes in opposite corners span the whole texture without covering it.
+        let is_full = eval_tiles.is_fully_dirty();
         let need_normal = is_full || (eval_channels & PACK_CH_NORMAL) != 0;
         let need_base = is_full || (eval_channels & PACK_CH_BASE) != 0;
         let need_aorm = is_full || (eval_channels & PACK_CH_AORM) != 0;

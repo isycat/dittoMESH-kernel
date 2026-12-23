@@ -247,6 +247,13 @@ impl DirtyTileGrid {
             if y1 == h {
                 self.mark_rect(left, 0, right, 1);
             }
+            for (at_side, x) in [(x0 == 0, w - 1), (x1 == w, 0)] {
+                for (at_end, y) in [(y0 == 0, h - 1), (y1 == h, 0)] {
+                    if at_side && at_end {
+                        self.mark_rect(x, y, x + 1, y + 1);
+                    }
+                }
+            }
         }
     }
 
@@ -369,6 +376,15 @@ impl DirtyTileGrid {
 
     pub fn is_full(&self) -> bool {
         self.dirty_count() as usize >= self.tile_count()
+    }
+
+    /// Whether every texel of every tile is dirty.
+    pub fn is_fully_dirty(&self) -> bool {
+        self.is_full() && (0..self.tile_count() as u32).all(|tile| {
+            let (x, y) = (tile % self.cols * DIRTY_TILE_SIZE, tile / self.cols * DIRTY_TILE_SIZE);
+            let whole = [x, y, (x + DIRTY_TILE_SIZE).min(self.width), (y + DIRTY_TILE_SIZE).min(self.height)];
+            self.tile_dirty_pixel_bounds(tile) == Some(whole)
+        })
     }
 
     pub fn union_with(&mut self, other: &DirtyTileGrid) {

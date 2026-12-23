@@ -152,6 +152,15 @@ impl TiledTex {
         (0..self.data.tiles.len()).filter(|&t| !self.data.is_blank(t)).count()
     }
 
+    pub(crate) fn is_unpainted(&self, slot: usize) -> bool {
+        self.is_empty() || self.data.is_blank(slot)
+    }
+
+    /// Whether tile `slot` was never painted and stands for zero in its first number.
+    pub(crate) fn is_clear(&self, slot: usize) -> bool {
+        self.is_unpainted(slot) && self.blank_value()[0] == 0.0
+    }
+
     pub(crate) fn tiles(&self) -> &[Arc<Tile>] {
         &self.data.tiles
     }

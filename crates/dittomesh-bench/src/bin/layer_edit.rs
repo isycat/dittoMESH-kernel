@@ -3,14 +3,13 @@
 //!
 //! `cargo run --release -p dittomesh-bench --bin layer_edit -- <size> [grid] [extras]`
 //!
-//! Each edit is timed twice: the way the C interface does it today (drop every layer's cached
-//! content, then blend everything again) and with the caches kept, which is valid because opacity,
-//! visibility and blend mode change how layers combine and not what they contain.
+//! Each edit is timed twice: with every layer evaluated anew, and through `set_layer_props`, which keeps
+//! what the layers have evaluated and blends only the tiles that the edited layer reaches.
 
 use std::time::Instant;
 
 use dittomesh_core::material_layers::bake_mesh_maps;
-use dittomesh_core::{LayerBlendMode, LayerFilter, MaskEffectOp, MaterialLayerStack, Mesh, PackedPbrMaps, primitives};
+use dittomesh_core::{LayerBlendMode, LayerFilter, MaskEffectOp, MaterialLayerStack, Mesh, MultiChannelBrush, PackedPbrMaps, primitives};
 
 fn ms(since: Instant) -> f64 {
     since.elapsed().as_secs_f64() * 1e3
@@ -83,6 +82,9 @@ fn main() {
     }
     let top = stack.add_paint_layer("Paint, top");
 
+    let brush = MultiChannelBrush { base_color: [0.7, 0.1, 0.1, 1.0], radius: 0.08, strength: 1.0, ..Default::default() };
+    stack.paint_3d_material_ribbon(&mesh, top, &[[-0.5, 0.0, -0.3], [0.4, 0.0, 0.2]], brush, None, 1.0, [0.0; 3], 1, 1, false);
+
     let count = (size * size) as usize;
     let (mut base_px, mut aorm, mut normal) = (vec![0u32; count], vec![0u32; count], vec![0u32; count]);
     let mut rects = vec![[0u32; 4]; 256];
@@ -96,15 +98,18 @@ fn main() {
 
     let _ = (base, middle);
     let edits: [(&str, u32); 4] = [("top paint layer", top), ("dust (smart mask)", dust), ("grime (smart mask)", grime), ("edge wear (bottom fill)", wear)];
-    println!("  opacity change on          as today: blend   pack | caches kept: blend   pack | same result");
+    println!("  opacity change on            anew: blend   pack |  set props: blend   pack | same result");
     for (name, layer) in edits {
         let mut run = |opacity: f32, drop_caches: bool| -> (f64, f64, Vec<u32>) {
-            stack.get_layer_mut(layer).unwrap().opacity = opacity;
-            if drop_caches {
-                stack.invalidate_layer_caches();
-            }
-            stack.mark_full_dirty();
             let t = Instant::now();
+            if drop_caches {
+                stack.get_layer_mut(layer).unwrap().opacity = opacity;
+                stack.invalidate_layer_caches();
+            } else {
+                let edited = stack.get_layer_mut(layer).unwrap();
+                let (visible, mode, channels) = (edited.visible, edited.blend_mode, edited.channels);
+                stack.set_layer_props(layer, visible, opacity, mode, channels);
+            }
             stack.evaluate_dirty();
             let blend = ms(t);
             let t = Instant::now();

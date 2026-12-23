@@ -4517,14 +4517,8 @@ pub unsafe extern "C" fn dm_mat_stack_set_layer_props(
     catch_ffi_panic("dm_mat_stack_set_layer_props", FfiFallback::ffi_fallback(), || {
     if stack.is_null() { return 0; }
     let st = unsafe { &mut (*stack).inner };
-    let Some(layer) = st.get_layer_mut(layer_id) else { return 0; };
-    layer.visible = visible != 0;
-    layer.opacity = opacity.clamp(0.0, 1.0);
-    layer.blend_mode = dittomesh_core::LayerBlendMode::from_u32(blend_mode);
-    layer.channels = dittomesh_core::PbrChannelMask(channel_mask);
-    st.invalidate_layer_caches();
-    st.mark_full_dirty();
-    1
+    let blend_mode = dittomesh_core::LayerBlendMode::from_u32(blend_mode);
+    i32::from(st.set_layer_props(layer_id, visible != 0, opacity, blend_mode, dittomesh_core::PbrChannelMask(channel_mask)))
 })
 }
 
@@ -4574,7 +4568,7 @@ pub unsafe extern "C" fn dm_mat_stack_set_channel_override(
         6 => layer.channel_overrides.emissive = val,
         _ => return 0,
     }
-    st.mark_full_dirty();
+    st.mark_layer_dirty(layer_id);
     1
 })
 }
@@ -4590,17 +4584,13 @@ pub unsafe extern "C" fn dm_mat_stack_add_mask_curvature(
     catch_ffi_panic("dm_mat_stack_add_mask_curvature", FfiFallback::ffi_fallback(), || {
     if stack.is_null() { return 0; }
     let st = unsafe { &mut (*stack).inner };
-    let Some(layer) = st.get_layer_mut(layer_id) else { return 0; };
-    layer.mask.push_effect(
+    i32::from(st.edit_layer_mask(layer_id, |mask| mask.push_effect(
         dittomesh_core::MaskEffectOp::CurvatureGenerator {
             balance, contrast, invert: invert != 0, grunge_amount, grunge_scale, seed,
         },
         dittomesh_core::LayerBlendMode::from_u32(blend_mode),
         opacity,
-    );
-    st.invalidate_layer_caches();
-    st.mark_full_dirty();
-    1
+    )))
 })
 }
 
@@ -4615,17 +4605,13 @@ pub unsafe extern "C" fn dm_mat_stack_add_mask_ao(
     catch_ffi_panic("dm_mat_stack_add_mask_ao", FfiFallback::ffi_fallback(), || {
     if stack.is_null() { return 0; }
     let st = unsafe { &mut (*stack).inner };
-    let Some(layer) = st.get_layer_mut(layer_id) else { return 0; };
-    layer.mask.push_effect(
+    i32::from(st.edit_layer_mask(layer_id, |mask| mask.push_effect(
         dittomesh_core::MaskEffectOp::AoGenerator {
             balance, contrast, invert: invert != 0, grunge_amount, grunge_scale, seed,
         },
         dittomesh_core::LayerBlendMode::from_u32(blend_mode),
         opacity,
-    );
-    st.invalidate_layer_caches();
-    st.mark_full_dirty();
-    1
+    )))
 })
 }
 
@@ -9227,15 +9213,8 @@ pub unsafe extern "C" fn dm_mat_stack_add_mask_fill(stack: *mut DmMaterialStack,
     if stack.is_null() { return 0; }
     let st = unsafe { &mut (*stack).inner };
     let (w, h) = (st.width, st.height);
-    let Some(layer) = st.get_layer_mut(layer_id) else { return 0; };
-    layer.mask = if white != 0 {
-        dittomesh_core::MaskStack::white(w, h)
-    } else {
-        dittomesh_core::MaskStack::black(w, h)
-    };
-    st.invalidate_layer_caches();
-    st.mark_full_dirty();
-    1
+    let mask = if white != 0 { dittomesh_core::MaskStack::white(w, h) } else { dittomesh_core::MaskStack::black(w, h) };
+    i32::from(st.edit_layer_mask(layer_id, |old| *old = mask))
 })
 }
 
@@ -9248,10 +9227,7 @@ pub unsafe extern "C" fn dm_mat_stack_invert_mask(stack: *mut DmMaterialStack, l
     if !layer.mask.enabled {
         return 0;
     }
-    layer.mask.invert_final = !layer.mask.invert_final;
-    st.invalidate_layer_caches();
-    st.mark_full_dirty();
-    1
+    i32::from(st.edit_layer_mask(layer_id, |mask| mask.invert_final = !mask.invert_final))
 })
 }
 
@@ -9260,11 +9236,7 @@ pub unsafe extern "C" fn dm_mat_stack_clear_mask(stack: *mut DmMaterialStack, la
     catch_ffi_panic("dm_mat_stack_clear_mask", FfiFallback::ffi_fallback(), || {
     if stack.is_null() { return 0; }
     let st = unsafe { &mut (*stack).inner };
-    let Some(layer) = st.get_layer_mut(layer_id) else { return 0; };
-    layer.mask = dittomesh_core::MaskStack::default();
-    st.invalidate_layer_caches();
-    st.mark_full_dirty();
-    1
+    i32::from(st.edit_layer_mask(layer_id, |mask| *mask = dittomesh_core::MaskStack::default()))
 })
 }
 
@@ -9280,8 +9252,7 @@ pub unsafe extern "C" fn dm_mat_stack_add_mask_noise(
     catch_ffi_panic("dm_mat_stack_add_mask_noise", FfiFallback::ffi_fallback(), || {
     if stack.is_null() { return 0; }
     let st = unsafe { &mut (*stack).inner };
-    let Some(layer) = st.get_layer_mut(layer_id) else { return 0; };
-    layer.mask.push_effect(
+    i32::from(st.edit_layer_mask(layer_id, |mask| mask.push_effect(
         dittomesh_core::MaskEffectOp::TriplanarNoise {
             scale: scale.max(0.1),
             octaves: 4,
@@ -9291,10 +9262,7 @@ pub unsafe extern "C" fn dm_mat_stack_add_mask_noise(
         },
         dittomesh_core::LayerBlendMode::Normal,
         1.0,
-    );
-    st.invalidate_layer_caches();
-    st.mark_full_dirty();
-    1
+    )))
 })
 }
 
@@ -9310,7 +9278,6 @@ pub unsafe extern "C" fn dm_mat_stack_add_layer_filter(
     catch_ffi_panic("dm_mat_stack_add_layer_filter", FfiFallback::ffi_fallback(), || {
     if stack.is_null() { return 0; }
     let st = unsafe { &mut (*stack).inner };
-    let Some(layer) = st.get_layer_mut(layer_id) else { return 0; };
     let filter = match filter_kind {
         0 => dittomesh_core::LayerFilter::Levels {
             in_low: p0.clamp(0.0, 0.95),
@@ -9328,10 +9295,7 @@ pub unsafe extern "C" fn dm_mat_stack_add_layer_filter(
         3 => dittomesh_core::LayerFilter::Sharpen { intensity: p0.clamp(0.0, 4.0) },
         _ => dittomesh_core::LayerFilter::Invert,
     };
-    layer.filters.push(filter);
-    st.invalidate_layer_caches();
-    st.mark_full_dirty();
-    1
+    i32::from(st.edit_layer_filters(layer_id, |filters| filters.push(filter)))
 })
 }
 
@@ -9357,11 +9321,7 @@ pub unsafe extern "C" fn dm_mat_stack_clear_layer_filters(
     catch_ffi_panic("dm_mat_stack_clear_layer_filters", FfiFallback::ffi_fallback(), || {
     if stack.is_null() { return 0; }
     let st = unsafe { &mut (*stack).inner };
-    let Some(layer) = st.get_layer_mut(layer_id) else { return 0; };
-    layer.filters.clear();
-    st.invalidate_layer_caches();
-    st.mark_full_dirty();
-    1
+    i32::from(st.edit_layer_filters(layer_id, Vec::clear))
 })
 }
 
@@ -9411,8 +9371,7 @@ pub unsafe extern "C" fn dm_mat_stack_add_mask_world_normal(
     catch_ffi_panic("dm_mat_stack_add_mask_world_normal", FfiFallback::ffi_fallback(), || {
     if stack.is_null() { return 0; }
     let st = unsafe { &mut (*stack).inner };
-    let Some(layer) = st.get_layer_mut(layer_id) else { return 0; };
-    layer.mask.push_effect(
+    i32::from(st.edit_layer_mask(layer_id, |mask| mask.push_effect(
         dittomesh_core::MaskEffectOp::WorldNormalGenerator {
             direction: [dx, dy, dz],
             balance: balance.clamp(0.0, 1.0),
@@ -9420,10 +9379,7 @@ pub unsafe extern "C" fn dm_mat_stack_add_mask_world_normal(
         },
         dittomesh_core::LayerBlendMode::Normal,
         1.0,
-    );
-    st.invalidate_layer_caches();
-    st.mark_full_dirty();
-    1
+    )))
 })
 }
 
@@ -9440,8 +9396,7 @@ pub unsafe extern "C" fn dm_mat_stack_add_mask_position(
     catch_ffi_panic("dm_mat_stack_add_mask_position", FfiFallback::ffi_fallback(), || {
     if stack.is_null() { return 0; }
     let st = unsafe { &mut (*stack).inner };
-    let Some(layer) = st.get_layer_mut(layer_id) else { return 0; };
-    layer.mask.push_effect(
+    i32::from(st.edit_layer_mask(layer_id, |mask| mask.push_effect(
         dittomesh_core::MaskEffectOp::PositionGenerator {
             axis: (axis as u8).min(2),
             min_val,
@@ -9450,10 +9405,7 @@ pub unsafe extern "C" fn dm_mat_stack_add_mask_position(
         },
         dittomesh_core::LayerBlendMode::Normal,
         1.0,
-    );
-    st.invalidate_layer_caches();
-    st.mark_full_dirty();
-    1
+    )))
 })
 }
 
@@ -9474,7 +9426,6 @@ pub unsafe extern "C" fn dm_mat_stack_set_anchor(
         let bytes = unsafe { slice::from_raw_parts(name_utf8, name_len) };
         layer.anchor_name = std::str::from_utf8(bytes).ok().map(|s| s.to_string());
     }
-    st.invalidate_layer_caches();
     st.mark_full_dirty();
     1
 })
@@ -9871,15 +9822,11 @@ pub unsafe extern "C" fn dm_mat_stack_add_mask_face_group(
     catch_ffi_panic("dm_mat_stack_add_mask_face_group", FfiFallback::ffi_fallback(), || {
     if stack.is_null() { return 0; }
     let st = unsafe { &mut (*stack).inner };
-    let Some(layer) = st.get_layer_mut(layer_id) else { return 0; };
-    layer.mask.push_effect(
+    i32::from(st.edit_layer_mask(layer_id, |mask| mask.push_effect(
         dittomesh_core::MaskEffectOp::FaceGroupSelect { group_id, feather_px },
         dittomesh_core::LayerBlendMode::Normal,
         1.0,
-    );
-    st.invalidate_layer_caches();
-    st.mark_full_dirty();
-    1
+    )))
 })
 }
 
@@ -10559,7 +10506,6 @@ pub unsafe extern "C" fn dm_mat_stack_add_mask_anchor_ref(
     let bytes = unsafe { std::slice::from_raw_parts(anchor_utf8, anchor_len) };
     let Ok(name) = std::str::from_utf8(bytes) else { return 0; };
     let st = unsafe { &mut (*stack).inner };
-    let Some(layer) = st.get_layer_mut(layer_id) else { return 0; };
     let channel = match channel_code {
         1 => dittomesh_core::AnchorChannel::BaseColor,
         2 => dittomesh_core::AnchorChannel::Height,
@@ -10567,7 +10513,7 @@ pub unsafe extern "C" fn dm_mat_stack_add_mask_anchor_ref(
         4 => dittomesh_core::AnchorChannel::Metallic,
         _ => dittomesh_core::AnchorChannel::Mask,
     };
-    layer.mask.push_effect(
+    i32::from(st.edit_layer_mask(layer_id, |mask| mask.push_effect(
         dittomesh_core::MaskEffectOp::AnchorRef {
             anchor_name: name.to_string(),
             channel,
@@ -10577,10 +10523,7 @@ pub unsafe extern "C" fn dm_mat_stack_add_mask_anchor_ref(
         },
         dittomesh_core::LayerBlendMode::from_u32(blend_mode),
         opacity.clamp(0.0, 1.0),
-    );
-    st.invalidate_layer_caches();
-    st.mark_full_dirty();
-    1
+    )))
 })
 }
 
