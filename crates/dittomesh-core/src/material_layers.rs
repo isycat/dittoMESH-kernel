@@ -44,7 +44,6 @@ use crate::material_graph::{
     eval_invert, eval_levels, eval_perlin, eval_sharpen, eval_slope_blur, fbm_3d,
 };
 use crate::texture_pack::{self, Images};
-use crate::tiled_tex::tile_columns;
 use crate::rect_tex::{MaskPlane, Rect, RectTex, crop};
 use crate::tile_blend::{StackView, composite, fill_below, fill_sampler};
 use crate::paint_tile_engine::{
@@ -59,7 +58,7 @@ use crate::scene::Mesh;
 use crate::sculpt::{FalloffCurve, SymmetryFlags};
 use crate::sculpt_b5_ext::BrushTextureStamp;
 use crate::surface_map::{Dabs, Painted, SurfaceMap, UvMesh};
-use crate::tiled_tex::{TexelPlane, Tile, TiledTex};
+use crate::tiled_tex::{PlaneRef, TexelPlane, Tile, TiledTex, narrow, tile_columns};
 
 // ============================================================================
 // 1. High-Speed AVX2 BVH8 Mesh Map Baker (AO, Curvature, Normal, Position, Thickness, BentNormal, ID)
@@ -472,7 +471,8 @@ pub struct TileSwap {
 
 #[derive(Debug, Clone)]
 pub enum TileTexels {
-    Mask(std::sync::Arc<Tile<1>>),
+    Gray(std::sync::Arc<Tile<1>>),
+    Covered(std::sync::Arc<Tile<2>>),
     Color(std::sync::Arc<Tile>),
 }
 
@@ -480,7 +480,8 @@ impl TileTexels {
     /// Bounds of the texels that differ, within the tile.
     fn difference(&self, other: &Self) -> Option<[u32; 4]> {
         match (self, other) {
-            (Self::Mask(a), Self::Mask(b)) => tile_difference(a, b),
+            (Self::Gray(a), Self::Gray(b)) => tile_difference(a, b),
+            (Self::Covered(a), Self::Covered(b)) => tile_difference(a, b),
             (Self::Color(a), Self::Color(b)) => tile_difference(a, b),
             _ => Some([0, 0, 1 << DIRTY_TILE_SHIFT, 1 << DIRTY_TILE_SHIFT]),
         }
@@ -506,20 +507,20 @@ pub enum LayerPlane {
 #[derive(Debug, Clone)]
 pub struct PaintChannels {
     pub base_color: TiledTex,
-    /// The fourth component holds the coverage of painted opacity.
-    pub metallic: TiledTex,
-    pub roughness: TiledTex,
-    pub height: TiledTex,
+    /// The value, and how much of the opacity in `base_color` is painted.
+    pub metallic: TiledTex<2>,
+    pub roughness: TiledTex<1>,
+    pub height: TiledTex<1>,
     pub normal: TiledTex,
-    pub ao: TiledTex,
+    pub ao: TiledTex<1>,
     pub emissive: TiledTex,
     pub custom: BTreeMap<String, TiledTex>,
 }
 
 impl PaintChannels {
     pub(crate) const BLANK_BASE_COLOR: [f32; 4] = [0.5, 0.5, 0.5, 1.0];
-    pub(crate) const BLANK_METALLIC: [f32; 4] = [0.0; 4];
-    pub(crate) const BLANK_GRAY: [f32; 4] = [0.5, 0.5, 0.5, 1.0];
+    pub(crate) const BLANK_METALLIC: [f32; 2] = [0.0; 2];
+    pub(crate) const BLANK_GRAY: [f32; 1] = [0.5];
 
     fn new(width: u32, height: u32, custom: &BTreeMap<String, CustomChannelSpec>) -> Self {
         Self {
@@ -581,17 +582,21 @@ impl LayerTexels {
         }
         let mut swaps = Vec::new();
         if let Some(mask) = &layer.mask.bitmap {
-            compare(&mut swaps, LayerPlane::Mask, self.mask.as_deref(), mask, TileTexels::Mask);
+            compare(&mut swaps, LayerPlane::Mask, self.mask.as_deref(), mask, TileTexels::Gray);
         }
-        let mut compare = |plane, before: Option<&TiledTex>, after: &TiledTex| compare(&mut swaps, plane, before, after, TileTexels::Color);
         if let (Some((was, was_alpha)), MaterialLayerKind::Paint { channels, paint_alpha }) = (&self.paint, &layer.kind) {
+            compare(&mut swaps, LayerPlane::Metallic, Some(&was.metallic), &channels.metallic, TileTexels::Covered);
+            for (plane, was, now) in [
+                (LayerPlane::Roughness, &was.roughness, &channels.roughness),
+                (LayerPlane::Height, &was.height, &channels.height),
+                (LayerPlane::Ao, &was.ao, &channels.ao),
+            ] {
+                compare(&mut swaps, plane, Some(was), now, TileTexels::Gray);
+            }
+            let mut compare = |plane, before: Option<&TiledTex>, after: &TiledTex| compare(&mut swaps, plane, before, after, TileTexels::Color);
             compare(LayerPlane::Alpha, Some(was_alpha), paint_alpha);
             compare(LayerPlane::BaseColor, Some(&was.base_color), &channels.base_color);
-            compare(LayerPlane::Metallic, Some(&was.metallic), &channels.metallic);
-            compare(LayerPlane::Roughness, Some(&was.roughness), &channels.roughness);
-            compare(LayerPlane::Height, Some(&was.height), &channels.height);
             compare(LayerPlane::Normal, Some(&was.normal), &channels.normal);
-            compare(LayerPlane::Ao, Some(&was.ao), &channels.ao);
             compare(LayerPlane::Emissive, Some(&was.emissive), &channels.emissive);
             for (name, after) in &channels.custom {
                 compare(LayerPlane::Custom(name.as_str().into()), was.custom.get(name), after);
@@ -1375,7 +1380,7 @@ impl MaterialLayer {
         match &self.kind {
             MaterialLayerKind::Paint { channels, paint_alpha } => {
                 let clear = |tex: &TiledTex| tex.is_unpainted(slot);
-                !(clear(paint_alpha) && channels.planes().into_iter().all(clear) && channels.custom.values().all(clear))
+                !(clear(paint_alpha) && channels.planes().into_iter().all(|plane| plane.is_unpainted(slot)) && channels.custom.values().all(clear))
             }
             _ => true,
         }
@@ -1426,6 +1431,20 @@ impl MaterialLayer {
         }
     }
 
+    fn gray_plane_mut(&mut self, plane: &LayerPlane) -> Option<&mut TiledTex<1>> {
+        if *plane == LayerPlane::Mask {
+            return self.mask.bitmap.as_mut().map(std::sync::Arc::make_mut);
+        }
+        let MaterialLayerKind::Paint { channels, .. } = &mut self.kind else { return None };
+        let channels = std::sync::Arc::make_mut(channels);
+        match plane {
+            LayerPlane::Roughness => Some(&mut channels.roughness),
+            LayerPlane::Height => Some(&mut channels.height),
+            LayerPlane::Ao => Some(&mut channels.ao),
+            _ => None,
+        }
+    }
+
     fn color_plane_mut(&mut self, plane: &LayerPlane) -> Option<&mut TiledTex> {
         let MaterialLayerKind::Paint { channels, paint_alpha } = &mut self.kind else { return None };
         if *plane == LayerPlane::Alpha {
@@ -1434,22 +1453,20 @@ impl MaterialLayer {
         let channels = std::sync::Arc::make_mut(channels);
         Some(match plane {
             LayerPlane::BaseColor => &mut channels.base_color,
-            LayerPlane::Metallic => &mut channels.metallic,
-            LayerPlane::Roughness => &mut channels.roughness,
-            LayerPlane::Height => &mut channels.height,
             LayerPlane::Normal => &mut channels.normal,
-            LayerPlane::Ao => &mut channels.ao,
             LayerPlane::Emissive => &mut channels.emissive,
             LayerPlane::Custom(name) => return channels.custom.get_mut(&**name),
-            LayerPlane::Mask | LayerPlane::Alpha => return None,
+            _ => return None,
         })
     }
 
     /// Puts a tile in one of the layer's planes and returns the one that was there.
     fn swap_tile(&mut self, plane: &LayerPlane, slot: u32, texels: TileTexels) -> Option<TileTexels> {
         Some(match texels {
-            TileTexels::Mask(tile) => {
-                TileTexels::Mask(std::sync::Arc::make_mut(self.mask.bitmap.as_mut()?).swap_tile(slot as usize, tile)?)
+            TileTexels::Gray(tile) => TileTexels::Gray(self.gray_plane_mut(plane)?.swap_tile(slot as usize, tile)?),
+            TileTexels::Covered(tile) => {
+                let MaterialLayerKind::Paint { channels, .. } = &mut self.kind else { return None };
+                TileTexels::Covered(std::sync::Arc::make_mut(channels).metallic.swap_tile(slot as usize, tile)?)
             }
             TileTexels::Color(tile) => TileTexels::Color(self.color_plane_mut(plane)?.swap_tile(slot as usize, tile)?),
         })
@@ -2951,7 +2968,7 @@ impl MaterialLayerStack {
                         let keep = (1.0 - wt).clamp(0.0, 1.0);
                         let pa = &mut paint_alpha.data[idx];
                         for k in 0..4 { pa[k] = (pa[k] * keep).clamp(0.0, 1.0); }
-                        channels.metallic.data[idx][3] = (channels.metallic.data[idx][3] * keep).clamp(0.0, 1.0);
+                        channels.metallic.data[idx][1] = (channels.metallic.data[idx][1] * keep).clamp(0.0, 1.0);
                         if !channels.emissive.data.is_empty() {
                             channels.emissive.data[idx][3] = (channels.emissive.data[idx][3] * keep).clamp(0.0, 1.0);
                         }
@@ -3004,8 +3021,8 @@ impl MaterialLayerStack {
                         c[2] += (bc[2] - c[2]) * bw;
                     }
                     if has_op {
-                        let (na, bw) = accum_channel_alpha(channels.metallic.data[idx][3], wt);
-                        channels.metallic.data[idx][3] = na;
+                        let (na, bw) = accum_channel_alpha(channels.metallic.data[idx][1], wt);
+                        channels.metallic.data[idx][1] = na;
                         channels.base_color.data[idx][3] += (brush.base_color[3].clamp(0.0, 1.0) - channels.base_color.data[idx][3]) * bw;
                     }
                     if brush.channels.contains(PbrChannelMask::METALLIC) {
@@ -3014,20 +3031,18 @@ impl MaterialLayerStack {
                         let m = &mut channels.metallic.data[idx];
                         let v = m[0] + (mt - m[0]) * bw;
                         m[0] = v;
-                        m[1] = v;
-                        m[2] = v;
                     }
                     if brush.channels.contains(PbrChannelMask::ROUGHNESS) {
                         let (na, bw) = accum_channel_alpha(paint_alpha.data[idx][2], eff_wt);
                         paint_alpha.data[idx][2] = na;
                         let v = channels.roughness.data[idx][0] + (rg - channels.roughness.data[idx][0]) * bw;
-                        channels.roughness.data[idx] = [v, v, v, 1.0];
+                        channels.roughness.data[idx] = [v];
                     }
                     if brush.channels.contains(PbrChannelMask::HEIGHT) {
                         let (na, bw) = accum_channel_alpha(paint_alpha.data[idx][3], eff_wt);
                         paint_alpha.data[idx][3] = na;
                         let v = channels.height.data[idx][0] + (ht - channels.height.data[idx][0]) * bw;
-                        channels.height.data[idx] = [v, v, v, 1.0];
+                        channels.height.data[idx] = [v];
                     }
                     if brush.channels.contains(PbrChannelMask::EMISSIVE) {
                         let c = &mut channels.emissive.data[idx];
@@ -3264,7 +3279,7 @@ impl MaterialLayerStack {
                     }
                     if !mt_t.is_null() {
                         let m = &mut (*mt_t)[texel];
-                        m[3] = (m[3] * keep).clamp(0.0, 1.0);
+                        m[1] = (m[1] * keep).clamp(0.0, 1.0);
                     }
                     if !em_t.is_null() {
                         let em = &mut (*em_t)[texel];
@@ -3370,25 +3385,22 @@ impl MaterialLayerStack {
                 }
                 if has_op {
                     let m = &mut (*mt_t)[texel];
-                    let (na, bw) = accum_channel_alpha(m[3], comb_w);
-                    m[3] = na;
+                    let (na, bw) = accum_channel_alpha(m[1], comb_w);
+                    m[1] = na;
                     let c = &mut (*bc_t)[texel];
                     c[3] += (brush.base_color[3].clamp(0.0, 1.0) - c[3]) * bw;
                 }
                 if has_mt {
                     let m = &mut (*mt_t)[texel];
-                    let v = m[0] + (mt - m[0]) * by[1];
-                    *m = [v, v, v, m[3]];
+                    m[0] += (mt - m[0]) * by[1];
                 }
                 if has_rg {
-                    let cur = (*rg_t)[texel][0];
-                    let v = cur + (rg - cur) * by[2];
-                    (*rg_t)[texel] = [v, v, v, 1.0];
+                    let [cur] = &mut (*rg_t)[texel];
+                    *cur += (rg - *cur) * by[2];
                 }
                 if has_ht {
-                    let cur = (*ht_t)[texel][0];
-                    let v = cur + (ht - cur) * by[3];
-                    (*ht_t)[texel] = [v, v, v, 1.0];
+                    let [cur] = &mut (*ht_t)[texel];
+                    *cur += (ht - *cur) * by[3];
                 }
                 if has_em {
                     let c = &mut (*em_t)[texel];
@@ -3722,8 +3734,8 @@ impl MaterialLayerStack {
                     c[2] += (sb - c[2]) * bw;
                 }
                 if brush.channels.contains(PbrChannelMask::OPACITY) {
-                    let (na, bw) = accum_channel_alpha(channels.metallic.data[idx][3], a);
-                    channels.metallic.data[idx][3] = na;
+                    let (na, bw) = accum_channel_alpha(channels.metallic.data[idx][1], a);
+                    channels.metallic.data[idx][1] = na;
                     channels.base_color.data[idx][3] += (brush.base_color[3].clamp(0.0, 1.0) - channels.base_color.data[idx][3]) * bw;
                 }
                 if brush.channels.contains(PbrChannelMask::METALLIC) {
@@ -3732,21 +3744,19 @@ impl MaterialLayerStack {
                     let m = &mut channels.metallic.data[idx];
                     let v = m[0] + (brush.metallic - m[0]) * bw;
                     m[0] = v;
-                    m[1] = v;
-                    m[2] = v;
                 }
                 if brush.channels.contains(PbrChannelMask::ROUGHNESS) {
                     let (na, bw) = accum_channel_alpha(paint_alpha.data[idx][2], a);
                     paint_alpha.data[idx][2] = na;
                     let v = channels.roughness.data[idx][0] + (brush.roughness - channels.roughness.data[idx][0]) * bw;
-                    channels.roughness.data[idx] = [v, v, v, 1.0];
+                    channels.roughness.data[idx] = [v];
                 }
                 if brush.channels.contains(PbrChannelMask::HEIGHT) {
                     let (na, bw) = accum_channel_alpha(paint_alpha.data[idx][3], a);
                     paint_alpha.data[idx][3] = na;
                     let ht = (0.5 + (brush.height - 0.5) * mask_a).clamp(0.0, 1.0);
                     let v = channels.height.data[idx][0] + (ht - channels.height.data[idx][0]) * bw;
-                    channels.height.data[idx] = [v, v, v, 1.0];
+                    channels.height.data[idx] = [v];
                 }
                 if brush.channels.contains(PbrChannelMask::EMISSIVE) {
                     let c = &mut channels.emissive.data[idx];
@@ -4428,31 +4438,22 @@ impl MaterialLayerStack {
         };
         let channels = std::sync::Arc::make_mut(channels);
         let paint_alpha = std::sync::Arc::make_mut(paint_alpha);
-        let dst = match channel_id {
-            0 => &mut channels.base_color,
-            1 => &mut channels.metallic,
-            2 => &mut channels.roughness,
-            3 => &mut channels.height,
-            4 => {
-                channels.normal.ensure_allocated(PbrTextureSet::DEFAULT_NORMAL);
-                &mut channels.normal
-            }
-            5 => {
-                channels.ao.ensure_allocated(PbrTextureSet::DEFAULT_AO);
-                &mut channels.ao
-            }
-            6 => {
-                channels.emissive.ensure_allocated(PbrTextureSet::DEFAULT_PAINT_EMISSIVE);
-                &mut channels.emissive
-            }
+        fn lay<const N: usize>(dst: &mut TiledTex<N>, src: &Tex2D, default: [f32; N]) {
+            dst.ensure_allocated(default);
+            let texels = Texture { width: src.width, height: src.height, data: src.data.iter().map(|&color| narrow(color)).collect() };
+            *dst = TiledTex::from_tex2d(&texels, dst.blank_value());
+        }
+        let src = &if src.width == w && src.height == h { Cow::Borrowed(src) } else { Cow::Owned(resample_tex(src, w, h)) };
+        match channel_id {
+            0 => lay(&mut channels.base_color, src, PaintChannels::BLANK_BASE_COLOR),
+            1 => lay(&mut channels.metallic, src, PaintChannels::BLANK_METALLIC),
+            2 => lay(&mut channels.roughness, src, PaintChannels::BLANK_GRAY),
+            3 => lay(&mut channels.height, src, PaintChannels::BLANK_GRAY),
+            4 => lay(&mut channels.normal, src, PbrTextureSet::DEFAULT_NORMAL),
+            5 => lay(&mut channels.ao, src, [1.0]),
+            6 => lay(&mut channels.emissive, src, PbrTextureSet::DEFAULT_PAINT_EMISSIVE),
             _ => return false,
-        };
-        let blank = dst.blank_value();
-        *dst = if src.width == w && src.height == h {
-            TiledTex::from_tex2d(src, blank)
-        } else {
-            TiledTex::from_tex2d(&resample_tex(src, w, h), blank)
-        };
+        }
         paint_alpha.fill([1.0; 4]);
         layer.cache_dirty = true;
         self.mark_full_dirty();
@@ -4522,8 +4523,8 @@ impl MaterialLayerStack {
                     for k in 0..3 { c[k] += (brush.base_color[k] - c[k]) * bw; }
                 }
                 if brush.channels.contains(PbrChannelMask::OPACITY) {
-                    let (na, bw) = accum_channel_alpha(channels.metallic.data[idx][3], a);
-                    channels.metallic.data[idx][3] = na;
+                    let (na, bw) = accum_channel_alpha(channels.metallic.data[idx][1], a);
+                    channels.metallic.data[idx][1] = na;
                     channels.base_color.data[idx][3] += (brush.base_color[3].clamp(0.0, 1.0) - channels.base_color.data[idx][3]) * bw;
                 }
                 if brush.channels.contains(PbrChannelMask::METALLIC) {
@@ -4532,20 +4533,18 @@ impl MaterialLayerStack {
                     let m = &mut channels.metallic.data[idx];
                     let v = m[0] + (brush.metallic - m[0]) * bw;
                     m[0] = v;
-                    m[1] = v;
-                    m[2] = v;
                 }
                 if brush.channels.contains(PbrChannelMask::ROUGHNESS) {
                     let (na, bw) = accum_channel_alpha(paint_alpha.data[idx][2], a);
                     paint_alpha.data[idx][2] = na;
                     let v = channels.roughness.data[idx][0] + (brush.roughness - channels.roughness.data[idx][0]) * bw;
-                    channels.roughness.data[idx] = [v, v, v, 1.0];
+                    channels.roughness.data[idx] = [v];
                 }
                 if brush.channels.contains(PbrChannelMask::HEIGHT) {
                     let (na, bw) = accum_channel_alpha(paint_alpha.data[idx][3], a);
                     paint_alpha.data[idx][3] = na;
                     let v = channels.height.data[idx][0] + (brush.height - channels.height.data[idx][0]) * bw;
-                    channels.height.data[idx] = [v, v, v, 1.0];
+                    channels.height.data[idx] = [v];
                 }
                 if brush.channels.contains(PbrChannelMask::EMISSIVE) {
                     let em = &mut channels.emissive.data[idx];
@@ -4713,8 +4712,8 @@ impl MaterialLayerStack {
                     for k in 0..3 { c[k] += (brush.base_color[k] - c[k]) * bw; }
                 }
                 if brush.channels.contains(PbrChannelMask::OPACITY) {
-                    let (na, bw) = accum_channel_alpha(channels.metallic.data[idx][3], wt);
-                    channels.metallic.data[idx][3] = na;
+                    let (na, bw) = accum_channel_alpha(channels.metallic.data[idx][1], wt);
+                    channels.metallic.data[idx][1] = na;
                     channels.base_color.data[idx][3] += (brush.base_color[3].clamp(0.0, 1.0) - channels.base_color.data[idx][3]) * bw;
                 }
                 if brush.channels.contains(PbrChannelMask::METALLIC) {
@@ -4723,22 +4722,20 @@ impl MaterialLayerStack {
                     let m = &mut channels.metallic.data[idx];
                     let v = m[0] + (brush.metallic - m[0]) * bw;
                     m[0] = v;
-                    m[1] = v;
-                    m[2] = v;
                 }
                 if brush.channels.contains(PbrChannelMask::ROUGHNESS) {
                     let (na, bw) = accum_channel_alpha(paint_alpha.data[idx][2], wt);
                     paint_alpha.data[idx][2] = na;
                     let r = &mut channels.roughness.data[idx];
                     let v = r[0] + (brush.roughness - r[0]) * bw;
-                    *r = [v, v, v, 1.0];
+                    *r = [v];
                 }
                 if brush.channels.contains(PbrChannelMask::HEIGHT) {
                     let (na, bw) = accum_channel_alpha(paint_alpha.data[idx][3], wt);
                     paint_alpha.data[idx][3] = na;
                     let hh = &mut channels.height.data[idx];
                     let v = hh[0] + (brush.height - hh[0]) * bw;
-                    *hh = [v, v, v, 1.0];
+                    *hh = [v];
                 }
                 if brush.channels.contains(PbrChannelMask::EMISSIVE) {
                     let em = &mut channels.emissive.data[idx];
@@ -4883,8 +4880,8 @@ impl MaterialLayerStack {
                                     for k in 0..3 { col[k] += (brush.base_color[k] - col[k]) * bw; }
                                 }
                                 if brush.channels.contains(PbrChannelMask::OPACITY) {
-                                    let (na, bw) = accum_channel_alpha(channels.metallic.data[idx][3], wt);
-                                    channels.metallic.data[idx][3] = na;
+                                    let (na, bw) = accum_channel_alpha(channels.metallic.data[idx][1], wt);
+                                    channels.metallic.data[idx][1] = na;
                                     channels.base_color.data[idx][3] +=
                                         (brush.base_color[3].clamp(0.0, 1.0) - channels.base_color.data[idx][3]) * bw;
                                 }
@@ -4894,22 +4891,20 @@ impl MaterialLayerStack {
                                     let m = &mut channels.metallic.data[idx];
                                     let v = m[0] + (brush.metallic - m[0]) * bw;
                                     m[0] = v;
-                                    m[1] = v;
-                                    m[2] = v;
                                 }
                                 if brush.channels.contains(PbrChannelMask::ROUGHNESS) {
                                     let (na, bw) = accum_channel_alpha(paint_alpha.data[idx][2], wt);
                                     paint_alpha.data[idx][2] = na;
                                     let r = &mut channels.roughness.data[idx];
                                     let v = r[0] + (brush.roughness - r[0]) * bw;
-                                    *r = [v, v, v, 1.0];
+                                    *r = [v];
                                 }
                                 if brush.channels.contains(PbrChannelMask::HEIGHT) {
                                     let (na, bw) = accum_channel_alpha(paint_alpha.data[idx][3], wt);
                                     paint_alpha.data[idx][3] = na;
                                     let hh = &mut channels.height.data[idx];
                                     let v = hh[0] + (brush.height - hh[0]) * bw;
-                                    *hh = [v, v, v, 1.0];
+                                    *hh = [v];
                                 }
                                 if brush.channels.contains(PbrChannelMask::EMISSIVE) {
                                     let em = &mut channels.emissive.data[idx];
@@ -5021,7 +5016,7 @@ impl MaterialLayerStack {
                         let keep = (1.0 - wt).clamp(0.0, 1.0);
                         let pa = &mut paint_alpha.data[idx];
                         for k in 0..4 { pa[k] = (pa[k] * keep).clamp(0.0, 1.0); }
-                        channels.metallic.data[idx][3] = (channels.metallic.data[idx][3] * keep).clamp(0.0, 1.0);
+                        channels.metallic.data[idx][1] = (channels.metallic.data[idx][1] * keep).clamp(0.0, 1.0);
                         if !channels.emissive.data.is_empty() {
                             channels.emissive.data[idx][3] = (channels.emissive.data[idx][3] * keep).clamp(0.0, 1.0);
                         }
@@ -5045,8 +5040,8 @@ impl MaterialLayerStack {
                             for k in 0..3 { c[k] += (brush.base_color[k] - c[k]) * bw; }
                         }
                         if brush.channels.contains(PbrChannelMask::OPACITY) {
-                            let (na, bw) = accum_channel_alpha(channels.metallic.data[idx][3], wt);
-                            channels.metallic.data[idx][3] = na;
+                            let (na, bw) = accum_channel_alpha(channels.metallic.data[idx][1], wt);
+                            channels.metallic.data[idx][1] = na;
                             channels.base_color.data[idx][3] +=
                                 (brush.base_color[3].clamp(0.0, 1.0) - channels.base_color.data[idx][3]) * bw;
                         }
@@ -5056,22 +5051,20 @@ impl MaterialLayerStack {
                             let m = &mut channels.metallic.data[idx];
                             let v = m[0] + (brush.metallic - m[0]) * bw;
                             m[0] = v;
-                            m[1] = v;
-                            m[2] = v;
                         }
                         if brush.channels.contains(PbrChannelMask::ROUGHNESS) {
                             let (na, bw) = accum_channel_alpha(paint_alpha.data[idx][2], wt);
                             paint_alpha.data[idx][2] = na;
                             let r = &mut channels.roughness.data[idx];
                             let v = r[0] + (brush.roughness - r[0]) * bw;
-                            *r = [v, v, v, 1.0];
+                            *r = [v];
                         }
                         if brush.channels.contains(PbrChannelMask::HEIGHT) {
                             let (na, bw) = accum_channel_alpha(paint_alpha.data[idx][3], wt);
                             paint_alpha.data[idx][3] = na;
                             let hh = &mut channels.height.data[idx];
                             let v = hh[0] + (brush.height - hh[0]) * bw;
-                            *hh = [v, v, v, 1.0];
+                            *hh = [v];
                         }
                         if brush.channels.contains(PbrChannelMask::EMISSIVE) {
                             let em = &mut channels.emissive.data[idx];
@@ -5402,23 +5395,21 @@ impl MaterialLayerStack {
                         c[2] = brush.base_color[2];
                     }
                     if brush.channels.contains(PbrChannelMask::OPACITY) {
-                        channels.metallic.data[idx][3] = 1.0;
+                        channels.metallic.data[idx][1] = 1.0;
                         channels.base_color.data[idx][3] = brush.base_color[3].clamp(0.0, 1.0);
                     }
                     if brush.channels.contains(PbrChannelMask::METALLIC) {
                         paint_alpha.data[idx][1] = 1.0;
                         let m = &mut channels.metallic.data[idx];
                         m[0] = brush.metallic;
-                        m[1] = brush.metallic;
-                        m[2] = brush.metallic;
                     }
                     if brush.channels.contains(PbrChannelMask::ROUGHNESS) {
                         paint_alpha.data[idx][2] = 1.0;
-                        channels.roughness.data[idx] = [brush.roughness, brush.roughness, brush.roughness, 1.0];
+                        channels.roughness.data[idx] = [brush.roughness];
                     }
                     if brush.channels.contains(PbrChannelMask::HEIGHT) {
                         paint_alpha.data[idx][3] = 1.0;
-                        channels.height.data[idx] = [brush.height, brush.height, brush.height, 1.0];
+                        channels.height.data[idx] = [brush.height];
                     }
                     if brush.channels.contains(PbrChannelMask::EMISSIVE) {
                         channels.emissive.data[idx] = [brush.emissive[0], brush.emissive[1], brush.emissive[2], 1.0];
@@ -7044,7 +7035,7 @@ impl MaterialLayerStack {
                         let keep = (1.0 - a).clamp(0.0, 1.0);
                         let pa = &mut paint_alpha.data[idx];
                         for k in 0..4 { pa[k] = (pa[k] * keep).clamp(0.0, 1.0); }
-                        channels.metallic.data[idx][3] = (channels.metallic.data[idx][3] * keep).clamp(0.0, 1.0);
+                        channels.metallic.data[idx][1] = (channels.metallic.data[idx][1] * keep).clamp(0.0, 1.0);
                         if !channels.emissive.data.is_empty() {
                             channels.emissive.data[idx][3] = (channels.emissive.data[idx][3] * keep).clamp(0.0, 1.0);
                         }
@@ -7056,8 +7047,8 @@ impl MaterialLayerStack {
                             for k in 0..3 { c[k] += (brush.base_color[k] - c[k]) * bw; }
                         }
                         if brush.channels.contains(PbrChannelMask::OPACITY) {
-                            let (na, bw) = accum_channel_alpha(channels.metallic.data[idx][3], a);
-                            channels.metallic.data[idx][3] = na;
+                            let (na, bw) = accum_channel_alpha(channels.metallic.data[idx][1], a);
+                            channels.metallic.data[idx][1] = na;
                             channels.base_color.data[idx][3] += (brush.base_color[3].clamp(0.0, 1.0) - channels.base_color.data[idx][3]) * bw;
                         }
                         if brush.channels.contains(PbrChannelMask::METALLIC) {
@@ -7066,20 +7057,18 @@ impl MaterialLayerStack {
                             let m = &mut channels.metallic.data[idx];
                             let v = m[0] + (brush.metallic - m[0]) * bw;
                             m[0] = v;
-                            m[1] = v;
-                            m[2] = v;
                         }
                         if brush.channels.contains(PbrChannelMask::ROUGHNESS) {
                             let (na, bw) = accum_channel_alpha(paint_alpha.data[idx][2], a);
                             paint_alpha.data[idx][2] = na;
                             let v = channels.roughness.data[idx][0] + (brush.roughness - channels.roughness.data[idx][0]) * bw;
-                            channels.roughness.data[idx] = [v, v, v, 1.0];
+                            channels.roughness.data[idx] = [v];
                         }
                         if brush.channels.contains(PbrChannelMask::HEIGHT) {
                             let (na, bw) = accum_channel_alpha(paint_alpha.data[idx][3], a);
                             paint_alpha.data[idx][3] = na;
                             let v = channels.height.data[idx][0] + (brush.height - channels.height.data[idx][0]) * bw;
-                            channels.height.data[idx] = [v, v, v, 1.0];
+                            channels.height.data[idx] = [v];
                         }
                         if brush.channels.contains(PbrChannelMask::EMISSIVE) {
                             let em = &mut channels.emissive.data[idx];
@@ -7389,14 +7378,14 @@ impl<'a> Gutter<'a> {
 pub(crate) trait PbrPlanes: Sync {
     type Plane: TexelPlane;
     /// Base colour, metallic, roughness, height, normal, AO and emissive.
-    fn planes(&self) -> [&Self::Plane; 7];
+    fn planes(&self) -> [PlaneRef<'_>; 7];
     fn custom(&self) -> &BTreeMap<String, Self::Plane>;
 }
 
 impl PbrPlanes for PbrTextureSet {
     type Plane = Tex2D;
-    fn planes(&self) -> [&Tex2D; 7] {
-        [&self.base_color, &self.metallic, &self.roughness, &self.height, &self.normal, &self.ao, &self.emissive]
+    fn planes(&self) -> [PlaneRef<'_>; 7] {
+        [&self.base_color, &self.metallic, &self.roughness, &self.height, &self.normal, &self.ao, &self.emissive].map(PlaneRef::Whole)
     }
     fn custom(&self) -> &BTreeMap<String, Tex2D> {
         &self.custom
@@ -7405,8 +7394,16 @@ impl PbrPlanes for PbrTextureSet {
 
 impl PbrPlanes for PaintChannels {
     type Plane = TiledTex;
-    fn planes(&self) -> [&TiledTex; 7] {
-        [&self.base_color, &self.metallic, &self.roughness, &self.height, &self.normal, &self.ao, &self.emissive]
+    fn planes(&self) -> [PlaneRef<'_>; 7] {
+        [
+            PlaneRef::Color(&self.base_color),
+            PlaneRef::Covered(&self.metallic),
+            PlaneRef::Gray(&self.roughness),
+            PlaneRef::Gray(&self.height),
+            PlaneRef::Color(&self.normal),
+            PlaneRef::Gray(&self.ao),
+            PlaneRef::Color(&self.emissive),
+        ]
     }
     fn custom(&self) -> &BTreeMap<String, TiledTex> {
         &self.custom

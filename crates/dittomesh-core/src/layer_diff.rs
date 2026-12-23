@@ -152,7 +152,11 @@ fn same_kind(a: &MaterialLayerKind, b: &MaterialLayerKind) -> bool {
         }
         (Kind::Paint { channels: a, paint_alpha: alpha_a }, Kind::Paint { channels: b, paint_alpha: alpha_b }) => {
             let custom = || a.custom.len() == b.custom.len() && a.custom.iter().all(|(name, tex)| b.custom.get(name).is_some_and(|other| same_tiles(tex, other)));
-            let planes = || a.planes().into_iter().zip(b.planes()).all(|(a, b)| same_tiles(a, b));
+            let planes = || {
+                [(&a.base_color, &b.base_color), (&a.normal, &b.normal), (&a.emissive, &b.emissive)].into_iter().all(|(a, b)| same_tiles(a, b))
+                    && [(&a.roughness, &b.roughness), (&a.height, &b.height), (&a.ao, &b.ao)].into_iter().all(|(a, b)| same_tiles(a, b))
+                    && same_tiles(&a.metallic, &b.metallic)
+            };
             (Arc::ptr_eq(alpha_a, alpha_b) || same_tiles(alpha_a, alpha_b)) && (Arc::ptr_eq(a, b) || planes() && custom())
         }
         (Kind::ProceduralGraph { graph: a }, Kind::ProceduralGraph { graph: b }) => a == b,

@@ -15,7 +15,7 @@ use crate::paint_tile_engine::{
 };
 use crate::pool::parallel_for;
 use crate::rect_tex::{MaskPlane, Rect, crop};
-use crate::tiled_tex::{TexelPlane, TiledTex, tile_columns};
+use crate::tiled_tex::{PlaneRef, PlaneRow, TexelPlane, TiledTex, tile_columns};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -118,7 +118,7 @@ impl Rules {
         group: Group,
         weights: &mut [f32],
         mask: Option<&[[f32; 1]]>,
-        cover: Option<(&[[f32; 4]], usize)>,
+        cover: Option<(PlaneRow, usize)>,
         own: Option<&[[f32; 4]]>,
     ) {
         weights.fill(1.0);
@@ -126,7 +126,7 @@ impl Rules {
             weights.iter_mut().zip(mask).for_each(|(w, mask)| *w = if mask[0] > FAINT { mask[0] } else { 0.0 });
         }
         if let Some((cover, k)) = cover {
-            weights.iter_mut().zip(cover).for_each(|(w, cover)| *w = (*w * cover[k]).clamp(0.0, 1.0));
+            cover.zip(weights, k, |w, cover| *w = (*w * cover).clamp(0.0, 1.0));
         }
         let opacity = self.opacity[group as usize];
         let settle = |alpha: f32, own: f32| {
@@ -611,28 +611,28 @@ impl Piece {
             }
             let mask = mask.map(|mask| mask.row(y, x0, x1));
             // Painted texels carry their coverage per channel. Those of a graph cover everything.
-            let alpha = paint_alpha.map(|alpha| alpha.row(y, x0, x1));
-            let kept_in = |plane: &'t S::Plane| paint_alpha.map(|_| plane.row(y, x0, x1));
+            let alpha = paint_alpha.map(|alpha| PlaneRow::Color(alpha.row(y, x0, x1)));
+            let kept_in = |plane: PlaneRef<'t>| paint_alpha.map(|_| (plane.row(y, x0, x1), 3));
             for (group, plane, (first, count), component, cover, own) in [
                 (Group::Base, base, (BASE, 3), 0, alpha.map(|a| (a, 0)), false),
-                (Group::Opacity, base, (OPACITY, 1), 3, kept_in(metallic).map(|a| (a, 3)), false),
+                (Group::Opacity, base, (OPACITY, 1), 3, kept_in(metallic), false),
                 (Group::Metallic, metallic, (METALLIC, 1), 0, alpha.map(|a| (a, 1)), false),
                 (Group::Roughness, roughness, (ROUGHNESS, 1), 0, alpha.map(|a| (a, 2)), true),
                 (Group::Height, height, (HEIGHT, 1), 0, alpha.map(|a| (a, 3)), true),
                 (Group::Normal, normal, (NORMAL, 3), 0, alpha.map(|a| (a, 3)), false),
                 (Group::Ao, ao, (AO, 1), 0, alpha.map(|a| (a, 0)), true),
-                (Group::Emissive, emissive, (EMISSIVE, 3), 0, paint_alpha.map(|_| (emissive.row_or_none(y, x0, x1), 3)), false),
+                (Group::Emissive, emissive, (EMISSIVE, 3), 0, kept_in(emissive), false),
             ] {
                 if !rules.on[group as usize] {
                     continue;
                 }
                 let texels = plane.row(y, x0, x1);
                 let weights = &mut source.weights[group as usize][..row.len];
-                rules.weigh(group, weights, mask, cover, own.then_some(texels));
+                rules.weigh(group, weights, mask, cover, texels.colors().filter(|_| own));
                 if weights.iter().any(|&weight| weight > 0.0) {
                     for k in 0..count {
                         let lane = &mut source.planes[first + k][..row.len];
-                        lane.iter_mut().zip(texels).for_each(|(value, texel)| *value = texel[component + k]);
+                        texels.zip(lane, component + k, |value, texel| *value = texel);
                     }
                 }
             }
@@ -782,7 +782,7 @@ fn anchor_of(layer: &MaterialLayer, view: &StackView, rect: Rect, mask: Option<&
 }
 
 fn anchor_of_maps<S: PbrPlanes>(maps: &S, mask: Tex2D, rect: Rect) -> AnchorSnapshot {
-    let [base_color, metallic, roughness, height, ..] = maps.planes().map(|plane| if plane.has_texels() { crop(plane, rect) } else { Tex2D::empty(1, 1) });
+    let [base_color, metallic, roughness, height, ..] = maps.planes().map(|plane| if plane.has_texels() { plane.crop(rect) } else { Tex2D::empty(1, 1) });
     let custom = maps.custom().iter().map(|(name, tex)| (name.clone(), crop(tex, rect))).collect();
     AnchorSnapshot { mask, base_color, height, roughness, metallic, custom }
 }

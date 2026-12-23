@@ -6,6 +6,7 @@ use crate::material_graph::{
     GraphGradientKind, GraphMathOp, GraphNodeOp, PixelOp, ShapeKind, VoronoiMode, WeaveOutput, WeavePattern,
 };
 use crate::sculpt_b5_ext::TextureMappingMode;
+use crate::tiled_tex::widen;
 use std::sync::Arc;
 
 const MAGIC: &[u8; 8] = b"DMPAINT1";
@@ -781,28 +782,17 @@ impl Codec for Tex2D {
         })
     }
 }
-/// Same bytes as for a [`Tex2D`] with the same texels.
-impl Codec for TiledTex {
+/// Same bytes as for a [`Tex2D`] with the same colors.
+impl<const N: usize> Codec for TiledTex<N> {
     fn put(&self, out: &mut Vec<u8>) {
-        put_tiles(self, |texel| texel, out);
+        put_tiles(self, out);
     }
     fn get(r: &mut Reader<'_>) -> Result<Self> {
         get_tiled(r, None)
     }
 }
 
-/// A mask is stored like a gray color texture.
-impl Codec for TiledTex<1> {
-    fn put(&self, out: &mut Vec<u8>) {
-        put_tiles(self, |[v]| [v, v, v, 1.0], out);
-    }
-    fn get(r: &mut Reader<'_>) -> Result<Self> {
-        let (width, height) = (u32::get(r)?, u32::get(r)?);
-        get_tiles(r, width, height, None, |[v, ..]| [v])
-    }
-}
-
-fn put_tiles<const N: usize>(tex: &TiledTex<N>, color: impl Fn([f32; N]) -> [f32; 4], out: &mut Vec<u8>) {
+fn put_tiles<const N: usize>(tex: &TiledTex<N>, out: &mut Vec<u8>) {
     tex.width.put(out);
     tex.height.put(out);
     let mut run: Option<(usize, [f32; N])> = None;
@@ -813,7 +803,7 @@ fn put_tiles<const N: usize>(tex: &TiledTex<N>, color: impl Fn([f32; N]) -> [f32
                 _ => {
                     if let Some((len, texel)) = run.replace((1, px)) {
                         len.put(out);
-                        color(texel).put(out);
+                        widen(texel).put(out);
                     }
                 }
             }
@@ -821,15 +811,15 @@ fn put_tiles<const N: usize>(tex: &TiledTex<N>, color: impl Fn([f32; N]) -> [f32
     });
     if let Some((len, texel)) = run {
         len.put(out);
-        color(texel).put(out);
+        widen(texel).put(out);
     }
 }
 
 /// Reads a texture into tiles. Without a known `blank`, the first run gives the value of unpainted tiles.
-fn get_tiled(r: &mut Reader<'_>, blank: Option<[f32; 4]>) -> Result<TiledTex> {
+fn get_tiled<const N: usize>(r: &mut Reader<'_>, blank: Option<[f32; N]>) -> Result<TiledTex<N>> {
     let width = u32::get(r)?;
     let height = u32::get(r)?;
-    get_tiles(r, width, height, blank, |color| color)
+    get_tiles(r, width, height, blank)
 }
 
 fn get_tiles<const N: usize>(
@@ -837,7 +827,6 @@ fn get_tiles<const N: usize>(
     width: u32,
     height: u32,
     blank: Option<[f32; N]>,
-    texel: impl Fn([f32; 4]) -> [f32; N],
 ) -> Result<TiledTex<N>> {
     let len = pixels(width, height)?;
     let mut tex: Option<TiledTex<N>> = None;
@@ -847,7 +836,7 @@ fn get_tiles<const N: usize>(
         if n == 0 || n > len - at {
             return Err(INVALID);
         }
-        let value = texel(Codec::get(r)?);
+        let value = narrow::<N>(Codec::get(r)?);
         let tex = tex.get_or_insert_with(|| TiledTex::new(width, height, blank.unwrap_or(value)));
         if value.map(f32::to_bits) != tex.blank_value().map(f32::to_bits) {
             let new_tiles = tex.write_run(at, n, value);
@@ -858,7 +847,7 @@ fn get_tiles<const N: usize>(
     tex.ok_or(INVALID)
 }
 
-fn put_tiled_or_default(tex: &TiledTex, default_fill: [f32; 4], out: &mut Vec<u8>) {
+fn put_tiled_or_default<const N: usize>(tex: &TiledTex<N>, default_fill: [f32; 4], out: &mut Vec<u8>) {
     if tex.is_empty() {
         tex.width.put(out);
         tex.height.put(out);
@@ -869,7 +858,7 @@ fn put_tiled_or_default(tex: &TiledTex, default_fill: [f32; 4], out: &mut Vec<u8
     }
 }
 
-fn get_tiled_or_lazy(r: &mut Reader<'_>, default_fill: [f32; 4]) -> Result<TiledTex> {
+fn get_tiled_or_lazy<const N: usize>(r: &mut Reader<'_>, default_fill: [f32; 4]) -> Result<TiledTex<N>> {
     let width = u32::get(r)?;
     let height = u32::get(r)?;
     let len = pixels(width, height)?;
@@ -882,7 +871,7 @@ fn get_tiled_or_lazy(r: &mut Reader<'_>, default_fill: [f32; 4]) -> Result<Tiled
         r.take(20)?;
         return Ok(TiledTex::empty(width, height));
     }
-    get_tiles(r, width, height, None, |color| color)
+    get_tiles(r, width, height, None)
 }
 
 impl Codec for BrushTextureStamp {
@@ -971,8 +960,8 @@ impl Codec for MaterialGraph {
 }
 
 fn check_maps<S: PbrPlanes>(set: &S, width: u32, height: u32) -> Result<()> {
-    for t in set.planes().into_iter().chain(set.custom().values()) {
-        if t.size() != (width, height) {
+    for size in set.planes().map(|plane| plane.size()).into_iter().chain(set.custom().values().map(TexelPlane::size)) {
+        if size != (width, height) {
             return Err(INVALID);
         }
     }

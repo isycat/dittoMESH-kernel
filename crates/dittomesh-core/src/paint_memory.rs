@@ -49,7 +49,9 @@ impl Tally {
 
     fn channels(&mut self, channels: &PaintChannels) {
         let PaintChannels { base_color, metallic, roughness, height, normal, ao, emissive, custom } = channels;
-        [base_color, metallic, roughness, height, normal, ao, emissive].into_iter().chain(custom.values()).for_each(|tex| self.tiles(tex));
+        [base_color, normal, emissive].into_iter().chain(custom.values()).for_each(|tex| self.tiles(tex));
+        [roughness, height, ao].into_iter().for_each(|tex| self.tiles(tex));
+        self.tiles(metallic);
     }
 
     fn layers(&mut self, layers: &[MaterialLayer]) {
@@ -90,7 +92,8 @@ impl Tally {
             UndoChange::Tiles(swaps) => {
                 for swap in swaps {
                     match &swap.texels {
-                        TileTexels::Mask(tile) => self.block(tile, size_of::<Tile<1>>()),
+                        TileTexels::Gray(tile) => self.block(tile, size_of::<Tile<1>>()),
+                        TileTexels::Covered(tile) => self.block(tile, size_of::<Tile<2>>()),
                         TileTexels::Color(tile) => self.block(tile, size_of::<Tile>()),
                     }
                 }

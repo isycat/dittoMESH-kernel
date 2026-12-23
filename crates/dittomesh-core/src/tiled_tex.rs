@@ -7,7 +7,8 @@
 use std::ops::{Index, IndexMut};
 use std::sync::Arc;
 
-use crate::material_graph::Texture;
+use crate::material_graph::{Tex2D, Texture};
+use crate::rect_tex::{Rect, crop};
 use crate::paint_tile_engine::{DIRTY_TILE_SHIFT, DIRTY_TILE_SIZE};
 use crate::pool::parallel_for;
 
@@ -367,6 +368,119 @@ impl<const N: usize> TexelPlane<N> for TiledTex<N> {
     }
 }
 
+/// A texel as a color. One number is a gray, two are a gray and its coverage.
+#[inline]
+pub(crate) fn widen<const N: usize>(texel: [f32; N]) -> [f32; 4] {
+    match N {
+        1 => [texel[0], texel[0], texel[0], 1.0],
+        2 => [texel[0], texel[0], texel[0], texel[N - 1]],
+        _ => std::array::from_fn(|k| texel[k]),
+    }
+}
+
+/// The part of a color that a texel of `N` numbers keeps.
+#[inline]
+pub(crate) fn narrow<const N: usize>(color: [f32; 4]) -> [f32; N] {
+    std::array::from_fn(|k| if N == 2 && k == 1 { color[3] } else { color[k] })
+}
+
+/// One channel of a layer, in any of the forms in which layers keep them.
+#[derive(Clone, Copy)]
+pub(crate) enum PlaneRef<'a> {
+    Whole(&'a Tex2D),
+    Color(&'a TiledTex),
+    /// A gray and its coverage.
+    Covered(&'a TiledTex<2>),
+    Gray(&'a TiledTex<1>),
+}
+
+/// Texels of a [`PlaneRef`] that lie side by side.
+#[derive(Clone, Copy)]
+pub(crate) enum PlaneRow<'a> {
+    Color(&'a [[f32; 4]]),
+    Covered(&'a [[f32; 2]]),
+    Gray(&'a [[f32; 1]]),
+}
+
+macro_rules! each_plane {
+    ($plane:expr, $tex:ident => $do:expr) => {
+        match $plane {
+            PlaneRef::Whole($tex) => $do,
+            PlaneRef::Color($tex) => $do,
+            PlaneRef::Covered($tex) => $do,
+            PlaneRef::Gray($tex) => $do,
+        }
+    };
+}
+
+impl<'a> PlaneRef<'a> {
+    pub fn has_texels(self) -> bool {
+        each_plane!(self, tex => !tex.data.is_empty())
+    }
+
+    pub fn size(self) -> (u32, u32) {
+        each_plane!(self, tex => (tex.width, tex.height))
+    }
+
+    /// True when the tile around `(x, y)` is known to hold only zeros.
+    #[inline]
+    pub fn zero_at(self, x: usize, y: usize) -> bool {
+        each_plane!(self, tex => tex.zero_at(x, y))
+    }
+
+    pub fn is_unpainted(self, slot: usize) -> bool {
+        match self {
+            Self::Whole(_) => false,
+            Self::Color(tex) => tex.is_unpainted(slot),
+            Self::Covered(tex) => tex.is_unpainted(slot),
+            Self::Gray(tex) => tex.is_unpainted(slot),
+        }
+    }
+
+    /// Texels `x0..x1` of row `y`, all within one 64-texel column, or none of a plane without texels.
+    #[inline]
+    pub fn row(self, y: usize, x0: usize, x1: usize) -> PlaneRow<'a> {
+        match self {
+            Self::Whole(tex) => PlaneRow::Color(tex.row_or_none(y, x0, x1)),
+            Self::Color(tex) => PlaneRow::Color(tex.row_or_none(y, x0, x1)),
+            Self::Covered(tex) => PlaneRow::Covered(tex.row_or_none(y, x0, x1)),
+            Self::Gray(tex) => PlaneRow::Gray(tex.row_or_none(y, x0, x1)),
+        }
+    }
+
+    pub fn crop(self, rect: Rect) -> Tex2D {
+        fn wide<const N: usize>(tex: &TiledTex<N>, rect: Rect) -> Tex2D {
+            let piece = crop(tex, rect);
+            Tex2D { width: piece.width, height: piece.height, data: piece.data.into_iter().map(widen).collect() }
+        }
+        match self {
+            Self::Whole(tex) => crop(tex, rect),
+            Self::Color(tex) => crop(tex, rect),
+            Self::Covered(tex) => wide(tex, rect),
+            Self::Gray(tex) => wide(tex, rect),
+        }
+    }
+}
+
+impl<'a> PlaneRow<'a> {
+    /// Calls `each` with every value and component `k` of the texel that it belongs to, taken as a color.
+    #[inline(always)]
+    pub fn zip(self, values: &mut [f32], k: usize, each: impl Fn(&mut f32, f32)) {
+        match self {
+            Self::Color(texels) => values.iter_mut().zip(texels).for_each(|(value, texel)| each(value, texel[k])),
+            Self::Covered(texels) => values.iter_mut().zip(texels).for_each(|(value, texel)| each(value, texel[usize::from(k == 3)])),
+            Self::Gray(_) if k == 3 => values.iter_mut().for_each(|value| each(value, 1.0)),
+            Self::Gray(texels) => values.iter_mut().zip(texels).for_each(|(value, texel)| each(value, texel[0])),
+        }
+    }
+
+    /// The colors, for a plane that keeps an opacity of its own.
+    #[inline]
+    pub fn colors(self) -> Option<&'a [[f32; 4]]> {
+        if let Self::Color(texels) = self { Some(texels) } else { None }
+    }
+}
+
 /// Splits `x0..x1` where tile columns meet.
 #[inline]
 pub(crate) fn tile_columns(x0: usize, x1: usize) -> impl Iterator<Item = (usize, usize)> {
@@ -383,7 +497,6 @@ pub(crate) fn tile_columns(x0: usize, x1: usize) -> impl Iterator<Item = (usize,
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Tex2D;
 
     #[test]
     fn planes_store_only_painted_tiles_and_clones_share_them() {
