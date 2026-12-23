@@ -54,6 +54,7 @@ pub mod skin;
 pub mod subdiv;
 pub mod mesh_bake;
 pub mod tangents;
+pub mod tiled_tex;
 pub mod topology;
 pub mod undo;
 pub mod uv;

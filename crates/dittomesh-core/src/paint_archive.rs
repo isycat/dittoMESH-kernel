@@ -253,19 +253,31 @@ impl Codec for PbrTextureSet {
     }
 }
 
-fn get_paint_pbr(r: &mut Reader<'_>) -> Result<PbrTextureSet> {
-    r.nested(|r| {
-        Ok(PbrTextureSet {
-            base_color: Codec::get(r)?,
-            metallic: Codec::get(r)?,
-            roughness: Codec::get(r)?,
-            height: Codec::get(r)?,
-            normal: get_tex_or_lazy(r, PbrTextureSet::DEFAULT_NORMAL)?,
-            ao: get_tex_or_lazy(r, PbrTextureSet::DEFAULT_AO)?,
-            emissive: get_tex_or_lazy(r, PbrTextureSet::DEFAULT_EMISSIVE)?,
-            custom: Codec::get(r)?,
+impl Codec for PaintChannels {
+    fn put(&self, out: &mut Vec<u8>) {
+        self.base_color.put(out);
+        self.metallic.put(out);
+        self.roughness.put(out);
+        self.height.put(out);
+        put_tiled_or_default(&self.normal, PbrTextureSet::DEFAULT_NORMAL, out);
+        put_tiled_or_default(&self.ao, PbrTextureSet::DEFAULT_AO, out);
+        put_tiled_or_default(&self.emissive, PbrTextureSet::DEFAULT_EMISSIVE, out);
+        self.custom.put(out);
+    }
+    fn get(r: &mut Reader<'_>) -> Result<Self> {
+        r.nested(|r| {
+            Ok(Self {
+                base_color: get_tiled(r, Some(Self::BLANK_BASE_COLOR))?,
+                metallic: get_tiled(r, Some(Self::BLANK_METALLIC))?,
+                roughness: get_tiled(r, Some(Self::BLANK_GRAY))?,
+                height: get_tiled(r, Some(Self::BLANK_GRAY))?,
+                normal: get_tiled_or_lazy(r, PbrTextureSet::DEFAULT_NORMAL)?,
+                ao: get_tiled_or_lazy(r, PbrTextureSet::DEFAULT_AO)?,
+                emissive: get_tiled_or_lazy(r, PbrTextureSet::DEFAULT_EMISSIVE)?,
+                custom: Codec::get(r)?,
+            })
         })
-    })
+    }
 }
 record!(CustomChannelSpec {
     name,
@@ -435,7 +447,7 @@ impl Codec for MaterialLayerKind {
                 maps: Codec::get(r)?,
             }),
             1 => Ok(Self::Paint {
-                channels: std::sync::Arc::new(get_paint_pbr(r)?),
+                channels: Codec::get(r)?,
                 paint_alpha: Codec::get(r)?,
             }),
             2 => Ok(Self::ProceduralGraph {
@@ -683,37 +695,6 @@ fn put_tex_or_default(tex: &Tex2D, default_fill: [f32; 4], out: &mut Vec<u8>) {
     }
 }
 
-fn get_tex_or_lazy(r: &mut Reader<'_>, default_fill: [f32; 4]) -> Result<Tex2D> {
-    let width = u32::get(r)?;
-    let height = u32::get(r)?;
-    let len = pixels(width, height)?;
-    let n = usize::get(r)?;
-    if n == 0 || n > len {
-        return Err(INVALID);
-    }
-    let color: [f32; 4] = Codec::get(r)?;
-    if n == len && color.map(f32::to_bits) == default_fill.map(f32::to_bits) {
-        return Ok(Tex2D::empty(width, height));
-    }
-    r.charge(len * 16)?;
-    let mut data = Vec::new();
-    data.try_reserve_exact(len).map_err(|_| LARGE)?;
-    data.resize(n, color);
-    while data.len() < len {
-        let run = usize::get(r)?;
-        if run == 0 || run > len - data.len() {
-            return Err(INVALID);
-        }
-        let px = Codec::get(r)?;
-        data.resize(data.len() + run, px);
-    }
-    Ok(Tex2D {
-        width,
-        height,
-        data,
-    })
-}
-
 impl Codec for Tex2D {
     fn put(&self, out: &mut Vec<u8>) {
         self.width.put(out);
@@ -752,6 +733,89 @@ impl Codec for Tex2D {
         })
     }
 }
+/// Same bytes as for a [`Tex2D`] with the same texels.
+impl Codec for TiledTex {
+    fn put(&self, out: &mut Vec<u8>) {
+        self.width.put(out);
+        self.height.put(out);
+        let mut run: Option<(usize, [f32; 4])> = None;
+        self.for_each_span(|span| {
+            for &px in span {
+                match &mut run {
+                    Some((len, color)) if color.map(f32::to_bits) == px.map(f32::to_bits) => *len += 1,
+                    _ => {
+                        if let Some((len, color)) = run.replace((1, px)) {
+                            len.put(out);
+                            color.put(out);
+                        }
+                    }
+                }
+            }
+        });
+        if let Some((len, color)) = run {
+            len.put(out);
+            color.put(out);
+        }
+    }
+    fn get(r: &mut Reader<'_>) -> Result<Self> {
+        get_tiled(r, None)
+    }
+}
+
+/// Reads a texture into tiles. Without a known `blank`, the first run gives the value of unpainted tiles.
+fn get_tiled(r: &mut Reader<'_>, blank: Option<[f32; 4]>) -> Result<TiledTex> {
+    let width = u32::get(r)?;
+    let height = u32::get(r)?;
+    get_tiled_texels(r, width, height, blank)
+}
+
+fn get_tiled_texels(r: &mut Reader<'_>, width: u32, height: u32, blank: Option<[f32; 4]>) -> Result<TiledTex> {
+    let len = pixels(width, height)?;
+    let mut tex: Option<TiledTex> = None;
+    let mut at = 0;
+    while at < len {
+        let n = usize::get(r)?;
+        if n == 0 || n > len - at {
+            return Err(INVALID);
+        }
+        let color: [f32; 4] = Codec::get(r)?;
+        let tex = tex.get_or_insert_with(|| TiledTex::new(width, height, blank.unwrap_or(color)));
+        if color.map(f32::to_bits) != tex.blank_value().map(f32::to_bits) {
+            let new_tiles = tex.write_run(at, n, color);
+            r.charge(new_tiles * std::mem::size_of::<Tile>())?;
+        }
+        at += n;
+    }
+    tex.ok_or(INVALID)
+}
+
+fn put_tiled_or_default(tex: &TiledTex, default_fill: [f32; 4], out: &mut Vec<u8>) {
+    if tex.is_empty() {
+        tex.width.put(out);
+        tex.height.put(out);
+        ((tex.width as usize) * (tex.height as usize)).put(out);
+        default_fill.put(out);
+    } else {
+        tex.put(out);
+    }
+}
+
+fn get_tiled_or_lazy(r: &mut Reader<'_>, default_fill: [f32; 4]) -> Result<TiledTex> {
+    let width = u32::get(r)?;
+    let height = u32::get(r)?;
+    let len = pixels(width, height)?;
+    let mut ahead = r.bytes;
+    let (Some((n, rest)), true) = (ahead.split_at_checked(4), ahead.len() >= 20) else { return Err(INVALID) };
+    ahead = rest;
+    let uniform = n == (len as u32).to_le_bytes()
+        && ahead.chunks_exact(4).zip(default_fill).all(|(bytes, v)| bytes == v.to_le_bytes());
+    if uniform {
+        r.take(20)?;
+        return Ok(TiledTex::empty(width, height));
+    }
+    get_tiled_texels(r, width, height, None)
+}
+
 impl Codec for BrushTextureStamp {
     fn put(&self, out: &mut Vec<u8>) {
         self.width.put(out);
@@ -837,20 +901,9 @@ impl Codec for MaterialGraph {
     }
 }
 
-fn check_maps(set: &PbrTextureSet, width: u32, height: u32) -> Result<()> {
-    for t in [
-        &set.base_color,
-        &set.metallic,
-        &set.roughness,
-        &set.height,
-        &set.normal,
-        &set.ao,
-        &set.emissive,
-    ]
-    .into_iter()
-    .chain(set.custom.values())
-    {
-        if (t.width, t.height) != (width, height) {
+fn check_maps<S: PbrPlanes>(set: &S, width: u32, height: u32) -> Result<()> {
+    for t in set.planes().into_iter().chain(set.custom().values()) {
+        if t.size() != (width, height) {
             return Err(INVALID);
         }
     }
@@ -879,10 +932,10 @@ fn check_layers(layers: &[MaterialLayer], width: u32, height: u32, next: u32) ->
                 if (paint_alpha.width, paint_alpha.height) != (width, height) {
                     return Err(INVALID);
                 }
-                check_maps(channels, width, height)?;
+                check_maps(&**channels, width, height)?;
             }
             MaterialLayerKind::Fill { maps: Some(m), .. } => {
-                check_maps(m, m.base_color.width, m.base_color.height)?
+                check_maps(&**m, m.base_color.width, m.base_color.height)?
             }
             MaterialLayerKind::Group { children, .. } => {
                 check_layers(children, width, height, next)?
@@ -966,7 +1019,7 @@ impl MaterialLayerStack {
         let recorded_strokes = Vec::<RecordedPaintStroke>::get(r)?;
         for s in &recorded_strokes {
             if let Some(m) = &s.maps {
-                check_maps(m, m.base_color.width, m.base_color.height)?;
+                check_maps(&**m, m.base_color.width, m.base_color.height)?;
             }
         }
         let count = r.count()?;

@@ -487,8 +487,6 @@ impl DirtyTileGrid {
     }
 }
 
-pub type UndoPixelEntry = (usize, ([f32; 4], [f32; 4], [f32; 4], [f32; 4], [f32; 4], [f32; 4]));
-
 /// Cache-line-friendly packed pixel for a sparse 64×64 below-stack tile (52 bytes/px, 1 L1 line!).
 #[derive(Debug, Clone, Copy)]
 #[repr(C)]
@@ -565,7 +563,6 @@ pub struct RibbonScratch {
     pub active_tiles: Vec<(u32, usize, usize)>,
     pub tile_hits: Vec<u32>,
     pub tile_px_bounds: Vec<[u8; 4]>,
-    pub tile_undos: Vec<Vec<UndoPixelEntry>>,
 }
 
 /// Bins all mesh triangles overlapping a ribbon of 3D brush spheres (`centers`, `radius`)

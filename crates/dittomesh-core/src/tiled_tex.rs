@@ -1,0 +1,386 @@
+//! Texture planes for painted layers and masks, stored as shared 64×64 tiles.
+//!
+//! A new plane holds one blank tile that every slot points to. Writing to a slot copies that tile first, so a plane
+//! costs memory only where it was painted, and a clone (undo, a duplicated layer) shares every tile until one side
+//! paints over it.
+
+use std::ops::{Index, IndexMut};
+use std::sync::Arc;
+
+use crate::material_graph::Tex2D;
+use crate::paint_tile_engine::{DIRTY_TILE_SHIFT, DIRTY_TILE_SIZE};
+use crate::pool::parallel_for;
+
+const SIDE: usize = DIRTY_TILE_SIZE as usize;
+const MASK: usize = SIDE - 1;
+/// Texels in one tile.
+pub const TILE_TEXELS: usize = SIDE * SIDE;
+/// Texels of one 64×64 tile, row by row. Tiles at the right and top edge keep unused texels.
+pub type Tile = [[f32; 4]; TILE_TEXELS];
+
+#[inline]
+fn same_bits(a: [f32; 4], b: [f32; 4]) -> bool {
+    a.map(f32::to_bits) == b.map(f32::to_bits)
+}
+
+/// Texels of a [`TiledTex`], indexed by `y * width + x` like the `data` of a [`Tex2D`].
+#[derive(Debug, Clone)]
+pub struct TileData {
+    width: usize,
+    height: usize,
+    cols: usize,
+    blank: Arc<Tile>,
+    /// Empty while the plane has never been needed.
+    tiles: Vec<Arc<Tile>>,
+}
+
+impl TileData {
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.tiles.is_empty()
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        if self.tiles.is_empty() { 0 } else { self.width * self.height }
+    }
+
+    #[inline]
+    fn locate(&self, i: usize) -> (usize, usize) {
+        let (x, y) = (i as u32 % self.width as u32, i as u32 / self.width as u32);
+        let (x, y) = (x as usize, y as usize);
+        ((y >> DIRTY_TILE_SHIFT) * self.cols + (x >> DIRTY_TILE_SHIFT), ((y & MASK) << DIRTY_TILE_SHIFT) | (x & MASK))
+    }
+
+    /// Texels `x0..x1` of row `y`, which must lie in one tile column.
+    #[inline]
+    pub fn span(&self, y: usize, x0: usize, x1: usize) -> &[[f32; 4]] {
+        let tile = &self.tiles[(y >> DIRTY_TILE_SHIFT) * self.cols + (x0 >> DIRTY_TILE_SHIFT)];
+        let start = ((y & MASK) << DIRTY_TILE_SHIFT) | (x0 & MASK);
+        &tile[start..start + (x1 - x0)]
+    }
+
+    #[inline]
+    fn is_blank(&self, tile: usize) -> bool {
+        Arc::ptr_eq(&self.tiles[tile], &self.blank)
+    }
+}
+
+impl Index<usize> for TileData {
+    type Output = [f32; 4];
+
+    #[inline]
+    fn index(&self, i: usize) -> &[f32; 4] {
+        let (tile, texel) = self.locate(i);
+        &self.tiles[tile][texel]
+    }
+}
+
+impl IndexMut<usize> for TileData {
+    /// Copies the texel's tile first when another plane shares it.
+    #[inline]
+    fn index_mut(&mut self, i: usize) -> &mut [f32; 4] {
+        let (tile, texel) = self.locate(i);
+        &mut Arc::make_mut(&mut self.tiles[tile])[texel]
+    }
+}
+
+/// A texture that stores only its painted 64×64 tiles.
+#[derive(Debug, Clone)]
+pub struct TiledTex {
+    pub width: u32,
+    pub height: u32,
+    pub data: TileData,
+}
+
+impl TiledTex {
+    pub fn new(width: u32, height: u32, fill: [f32; 4]) -> Self {
+        let mut tex = Self::empty(width, height);
+        tex.ensure_allocated(fill);
+        tex
+    }
+
+    pub fn new_gray(width: u32, height: u32, v: f32) -> Self {
+        Self::new(width, height, [v, v, v, 1.0])
+    }
+
+    /// A plane without texels until [`Self::ensure_allocated`].
+    pub fn empty(width: u32, height: u32) -> Self {
+        let (width, height) = (width.max(1), height.max(1));
+        Self {
+            width,
+            height,
+            data: TileData {
+                width: width as usize,
+                height: height as usize,
+                cols: width.div_ceil(DIRTY_TILE_SIZE) as usize,
+                blank: Arc::new([[0.0; 4]; TILE_TEXELS]),
+                tiles: Vec::new(),
+            },
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.data.is_empty()
+    }
+
+    pub fn ensure_allocated(&mut self, fill: [f32; 4]) {
+        if self.data.is_empty() {
+            self.fill(fill);
+        }
+    }
+
+    /// Gives every texel the same value.
+    pub fn fill(&mut self, value: [f32; 4]) {
+        let rows = self.height.div_ceil(DIRTY_TILE_SIZE) as usize;
+        self.data.blank = Arc::new([value; TILE_TEXELS]);
+        self.data.tiles = vec![Arc::clone(&self.data.blank); self.data.cols * rows];
+    }
+
+    /// Value of the tiles that were never painted.
+    pub fn blank_value(&self) -> [f32; 4] {
+        self.data.blank[0]
+    }
+
+    pub fn tile_count(&self) -> usize {
+        self.data.tiles.len()
+    }
+
+    /// Tiles with texels of their own.
+    pub fn painted_tile_count(&self) -> usize {
+        (0..self.data.tiles.len()).filter(|&t| !self.data.is_blank(t)).count()
+    }
+
+    pub(crate) fn tiles(&self) -> &[Arc<Tile>] {
+        &self.data.tiles
+    }
+
+    pub(crate) fn blank_tile(&self) -> &Arc<Tile> {
+        &self.data.blank
+    }
+
+    /// Puts `tile` in a slot and returns the one that was there.
+    pub(crate) fn swap_tile(&mut self, slot: usize, tile: Arc<Tile>) -> Option<Arc<Tile>> {
+        self.data.tiles.get_mut(slot).map(|t| std::mem::replace(t, tile))
+    }
+
+    /// Handle through which worker threads write separate tiles.
+    pub(crate) fn slots(&mut self) -> TileSlots {
+        TileSlots { tiles: self.data.tiles.as_mut_ptr(), blank: Arc::as_ptr(&self.data.blank), len: self.data.tiles.len() }
+    }
+
+    pub fn from_tex2d(src: &Tex2D, blank: [f32; 4]) -> Self {
+        let mut tex = Self::new(src.width, src.height, blank);
+        if src.data.is_empty() {
+            return tex;
+        }
+        let (w, h, cols) = (tex.data.width, tex.data.height, tex.data.cols);
+        let slots = tex.slots();
+        parallel_for(slots.len, 8, |from, to| {
+            for tile in from..to {
+                let (x0, y0) = ((tile % cols) * SIDE, (tile / cols) * SIDE);
+                let (x1, y1) = ((x0 + SIDE).min(w), (y0 + SIDE).min(h));
+                let rows = || (y0..y1).map(|y| &src.data[y * w + x0..y * w + x1]);
+                if rows().flatten().all(|&px| same_bits(px, blank)) {
+                    continue;
+                }
+                // SAFETY: each worker gets its own range of slots, and `tex` outlives the loop.
+                let dst = unsafe { &mut *slots.write(tile) };
+                for (row, texels) in rows().enumerate() {
+                    dst[row * SIDE..row * SIDE + texels.len()].copy_from_slice(texels);
+                }
+            }
+        });
+        tex
+    }
+
+    pub fn to_tex2d(&self) -> Tex2D {
+        let mut out = Tex2D::empty(self.width, self.height);
+        if self.is_empty() {
+            return out;
+        }
+        out.data.reserve_exact(self.data.len());
+        self.for_each_span(|span| out.data.extend_from_slice(span));
+        out
+    }
+
+    /// Visits the texels in the order of a [`Tex2D`], in pieces of at most one tile row.
+    pub(crate) fn for_each_span(&self, mut visit: impl FnMut(&[[f32; 4]])) {
+        if self.is_empty() {
+            return;
+        }
+        for y in 0..self.data.height {
+            for x0 in (0..self.data.width).step_by(SIDE) {
+                visit(self.data.span(y, x0, (x0 + SIDE).min(self.data.width)));
+            }
+        }
+    }
+
+    /// Writes `n` texels from index `at` on and returns how many blank tiles that filled in.
+    pub(crate) fn write_run(&mut self, mut at: usize, n: usize, color: [f32; 4]) -> usize {
+        let end = at + n;
+        let mut new_tiles = 0;
+        while at < end {
+            let (tile, texel) = self.data.locate(at);
+            let to_row_end = self.data.width - at % self.data.width;
+            let len = (SIDE - (texel & MASK)).min(to_row_end).min(end - at);
+            new_tiles += usize::from(self.data.is_blank(tile));
+            Arc::make_mut(&mut self.data.tiles[tile])[texel..texel + len].fill(color);
+            at += len;
+        }
+        new_tiles
+    }
+
+    pub fn sample_clamp(&self, u: f32, v: f32) -> [f32; 4] {
+        let (w, h) = (self.width as i32, self.height as i32);
+        let fu = (u.clamp(0.0, 1.0) * w as f32 - 0.5).clamp(0.0, (w - 1) as f32);
+        let fv = (v.clamp(0.0, 1.0) * h as f32 - 0.5).clamp(0.0, (h - 1) as f32);
+        let (x0, y0) = (fu.floor() as usize, fv.floor() as usize);
+        let (x1, y1) = ((x0 + 1).min(w as usize - 1), (y0 + 1).min(h as usize - 1));
+        let (tx, ty) = (fu - x0 as f32, fv - y0 as f32);
+        let at = |x: usize, y: usize| self.data[y * w as usize + x];
+        let (c00, c10, c01, c11) = (at(x0, y0), at(x1, y0), at(x0, y1), at(x1, y1));
+        std::array::from_fn(|k| {
+            let a = c00[k] + (c10[k] - c00[k]) * tx;
+            let b = c01[k] + (c11[k] - c01[k]) * tx;
+            a + (b - a) * ty
+        })
+    }
+}
+
+/// Unchecked access to the tiles of one [`TiledTex`] for parallel painting.
+#[derive(Clone, Copy)]
+pub(crate) struct TileSlots {
+    tiles: *mut Arc<Tile>,
+    blank: *const Tile,
+    len: usize,
+}
+
+// SAFETY: the pointers are only followed by the unsafe methods, whose callers keep threads on separate tiles.
+unsafe impl Send for TileSlots {}
+unsafe impl Sync for TileSlots {}
+
+impl TileSlots {
+    /// The slot's own texels, copied first if they are shared.
+    ///
+    /// # Safety
+    /// The plane must be alive and unborrowed, and no other thread may use the same slot.
+    #[inline]
+    pub unsafe fn write(self, tile: usize) -> *mut Tile {
+        debug_assert!(tile < self.len);
+        unsafe { Arc::make_mut(&mut *self.tiles.add(tile)) as *mut Tile }
+    }
+
+    /// Like [`Self::write`], but null for a slot that is still blank or a plane without texels.
+    ///
+    /// # Safety
+    /// As for [`Self::write`].
+    #[inline]
+    pub unsafe fn write_painted(self, tile: usize) -> *mut Tile {
+        if tile >= self.len || unsafe { Arc::as_ptr(&*self.tiles.add(tile)) } == self.blank {
+            return std::ptr::null_mut();
+        }
+        unsafe { self.write(tile) }
+    }
+}
+
+/// Texels readable row by row, whether stored whole or in tiles.
+pub(crate) trait TexelPlane: Sync {
+    fn has_texels(&self) -> bool;
+    /// Texels `x0..x1` of row `y`, all within one 64-texel column.
+    fn row(&self, y: usize, x0: usize, x1: usize) -> &[[f32; 4]];
+    fn size(&self) -> (u32, u32);
+    /// True when the tile around `(x, y)` is known to hold only zeros.
+    #[inline]
+    fn zero_at(&self, _x: usize, _y: usize) -> bool {
+        false
+    }
+    /// [`Self::row`], or nothing for a plane without texels.
+    #[inline]
+    fn row_or_none(&self, y: usize, x0: usize, x1: usize) -> &[[f32; 4]] {
+        if self.has_texels() { self.row(y, x0, x1) } else { &[] }
+    }
+}
+
+impl TexelPlane for Tex2D {
+    #[inline]
+    fn size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+    #[inline]
+    fn has_texels(&self) -> bool {
+        !self.data.is_empty()
+    }
+    #[inline]
+    fn row(&self, y: usize, x0: usize, x1: usize) -> &[[f32; 4]] {
+        let row = y * self.width as usize;
+        &self.data[row + x0..row + x1]
+    }
+}
+
+impl TexelPlane for TiledTex {
+    #[inline]
+    fn size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+    #[inline]
+    fn has_texels(&self) -> bool {
+        !self.data.is_empty()
+    }
+    #[inline]
+    fn row(&self, y: usize, x0: usize, x1: usize) -> &[[f32; 4]] {
+        self.data.span(y, x0, x1)
+    }
+    #[inline]
+    fn zero_at(&self, x: usize, y: usize) -> bool {
+        self.is_empty()
+            || (self.data.is_blank((y >> DIRTY_TILE_SHIFT) * self.data.cols + (x >> DIRTY_TILE_SHIFT))
+                && self.blank_value() == [0.0; 4])
+    }
+}
+
+/// Splits `x0..x1` where tile columns meet.
+#[inline]
+pub(crate) fn tile_columns(x0: usize, x1: usize) -> impl Iterator<Item = (usize, usize)> {
+    let mut x = x0;
+    std::iter::from_fn(move || {
+        (x < x1).then(|| {
+            let start = x;
+            x = ((start | MASK) + 1).min(x1);
+            (start, x)
+        })
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn planes_store_only_painted_tiles_and_clones_share_them() {
+        let mut tex = TiledTex::new(4096, 4096, [0.5; 4]);
+        assert_eq!((tex.tile_count(), tex.painted_tile_count()), (4096, 0));
+        tex.data[70 * 4096 + 65] = [1.0; 4];
+        assert_eq!(tex.painted_tile_count(), 1);
+        let copy = tex.clone();
+        tex.data[70 * 4096 + 66] = [2.0; 4];
+        assert_eq!(copy.data[70 * 4096 + 66], [0.5; 4]);
+        assert_eq!(copy.data[70 * 4096 + 65], [1.0; 4]);
+        let shared = tex.tiles().iter().zip(copy.tiles()).filter(|(a, b)| Arc::ptr_eq(a, b)).count();
+        assert_eq!(shared, 4095);
+    }
+
+    #[test]
+    fn odd_sizes_survive_the_trip_through_a_whole_texture() {
+        let mut whole = Tex2D::new(130, 67, [0.0; 4]);
+        for (i, px) in whole.data.iter_mut().enumerate().filter(|(i, _)| i % 130 > 64) {
+            *px = [i as f32, 1.0, -0.0, 7.5];
+        }
+        let tiled = TiledTex::from_tex2d(&whole, [0.0; 4]);
+        assert_eq!((tiled.tile_count(), tiled.painted_tile_count()), (6, 4));
+        assert_eq!(tiled.to_tex2d().data, whole.data);
+        assert!((0..whole.data.len()).all(|i| tiled.data[i] == whole.data[i]));
+        assert_eq!(tile_columns(60, 130).collect::<Vec<_>>(), [(60, 64), (64, 128), (128, 130)]);
+    }
+}
