@@ -1485,6 +1485,25 @@ pub unsafe extern "C" fn dm_mesh_dyntopo_refine(
     })
 }
 
+/// Chooses the refine that dynamic topology steps run from now on: 0 is the thorough one, which
+/// examines every triangle under the brush, 1 the focused one. Returns 1, or 0 for another value.
+#[unsafe(no_mangle)]
+pub extern "C" fn dm_set_dyntopo_refine(refine: u32) -> i32 {
+    use dittomesh_core::remesh::{DyntopoRefine, set_dyntopo_refine};
+    match refine {
+        0 => set_dyntopo_refine(DyntopoRefine::Thorough),
+        1 => set_dyntopo_refine(DyntopoRefine::Focused),
+        _ => return 0,
+    }
+    1
+}
+
+/// The refine that dynamic topology steps run: 0 thorough, 1 focused.
+#[unsafe(no_mangle)]
+pub extern "C" fn dm_dyntopo_refine() -> u32 {
+    dittomesh_core::remesh::dyntopo_refine() as u32
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mesh_decimate_qem(
     scene: *mut DmScene,
@@ -10735,6 +10754,16 @@ pub unsafe extern "C" fn dm_mat_stack_import_mtlx(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_dyntopo_refine_setting_refuses_a_value_it_does_not_know() {
+        let before = dm_dyntopo_refine();
+        assert!(before <= 1);
+        assert_eq!(dm_set_dyntopo_refine(7), 0);
+        assert_eq!(dm_dyntopo_refine(), before, "a refused value changes nothing");
+        assert_eq!(dm_set_dyntopo_refine(before), 1);
+        assert_eq!(dm_dyntopo_refine(), before);
+    }
 
     #[test]
     fn ffi_zero_copy_sculpt_and_render_view_roundtrip() {

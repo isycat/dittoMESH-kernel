@@ -290,6 +290,10 @@ DmEditResult dm_sculpt_mask_slice(DmScene* scene, DmMeshId mesh_id, float thresh
 /* --- Remesh, Dyntopo, Decimation & Multiresolution --- */
 DmEditResult dm_mesh_voxel_remesh(DmScene* scene, DmMeshId mesh_id, float voxel_size, uint32_t smooth_iterations);
 uint32_t dm_mesh_dyntopo_refine(DmScene* scene, DmMeshId mesh_id, float cx, float cy, float cz, float radius, float detail_size);
+/* Which refine dynamic topology steps run: 0 thorough (every triangle under the brush), 1 focused (only
+   those that can change). The environment variable DITTOMESH_DYNTOPO_REFINE=thorough|focused sets the start value. */
+int32_t dm_set_dyntopo_refine(uint32_t refine);
+uint32_t dm_dyntopo_refine(void);
 DmEditResult dm_mesh_decimate_qem(DmScene* scene, DmMeshId mesh_id, float target_ratio, uint32_t preserve_boundaries);
 uint32_t dm_multires_add_level(DmScene* scene, DmMeshId mesh_id);
 int32_t dm_multires_switch_level(DmScene* scene, DmMeshId mesh_id, uint32_t target_level);

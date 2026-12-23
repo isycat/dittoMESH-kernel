@@ -11,6 +11,67 @@ use crate::pool::parallel_for;
 use crate::topology::HalfEdgeMesh;
 use crate::undo::{UndoEntry, UndoStack};
 
+/// How much of the brush's working set a dynamic topology step examines.
+///
+/// `Thorough` is the refine as it was when the choice was introduced: every stage looks at every
+/// triangle under the brush. `Focused` limits each stage to the triangles that can change in the
+/// step. It is faster, and its mesh may differ from the thorough one where two choices are equally
+/// good. `Thorough` stays, one call away, until `Focused` is proven better outright.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum DyntopoRefine {
+    Thorough = 0,
+    Focused = 1,
+}
+
+/// The environment variable that chooses the refine when the process starts: `thorough` or `focused`.
+pub const DYNTOPO_REFINE_ENV: &str = "DITTOMESH_DYNTOPO_REFINE";
+
+const REFINE_UNSET: u8 = u8::MAX;
+static REFINE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(REFINE_UNSET);
+
+#[cfg(test)]
+thread_local! {
+    static TEST_REFINE: std::cell::Cell<Option<DyntopoRefine>> = const { std::cell::Cell::new(None) };
+}
+
+/// Chooses the refine for every dynamic topology step of this process from now on.
+pub fn set_dyntopo_refine(refine: DyntopoRefine) {
+    REFINE.store(refine as u8, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The refine that dynamic topology steps run: what [`set_dyntopo_refine`] chose, else what
+/// [`DYNTOPO_REFINE_ENV`] names, else `Focused`.
+pub fn dyntopo_refine() -> DyntopoRefine {
+    #[cfg(test)]
+    if let Some(refine) = TEST_REFINE.with(std::cell::Cell::get) {
+        return refine;
+    }
+    match REFINE.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => DyntopoRefine::Thorough,
+        1 => DyntopoRefine::Focused,
+        _ => {
+            let named = std::env::var(DYNTOPO_REFINE_ENV).ok();
+            let refine = match named.as_deref().map(str::trim) {
+                Some(name) if name.eq_ignore_ascii_case("thorough") => DyntopoRefine::Thorough,
+                _ => DyntopoRefine::Focused,
+            };
+            set_dyntopo_refine(refine);
+            refine
+        }
+    }
+}
+
+/// Runs `f` with the given refine on this thread only, so tests of one refine do not disturb tests
+/// of the other that run beside them.
+#[cfg(test)]
+pub fn with_test_refine<R>(refine: DyntopoRefine, f: impl FnOnce() -> R) -> R {
+    let before = TEST_REFINE.with(|r| r.replace(Some(refine)));
+    let out = f();
+    TEST_REFINE.with(|r| r.set(before));
+    out
+}
+
 /// Parallel all-quad Surface Nets Voxel Remesh.
 ///
 /// Computes an exact narrow-band signed distance field around the input triangles (parallelized across Z slices
@@ -850,6 +911,111 @@ impl EdgeInc2 {
     }
 }
 
+/// One bit per vertex or triangle, for sets that are asked far more often than they are filled.
+struct Marks(Vec<u64>);
+
+impl Marks {
+    fn new(len: usize) -> Self {
+        Self(vec![0; len.div_ceil(64)])
+    }
+
+    fn set(&mut self, at: usize) {
+        if let Some(word) = self.0.get_mut(at / 64) {
+            *word |= 1 << (at % 64);
+        }
+    }
+
+    fn has(&self, at: usize) -> bool {
+        self.0.get(at / 64).is_some_and(|word| word >> (at % 64) & 1 == 1)
+    }
+}
+
+/// The triangles of `local_tris`, in their order, with at least `at_least` marked vertices.
+fn tris_touching(tri_indices: &[u32], local_tris: &[usize], marked: &Marks, at_least: usize) -> Vec<usize> {
+    local_tris
+        .iter()
+        .copied()
+        .filter(|&t| tri_indices[t * 3..t * 3 + 3].iter().filter(|&&v| marked.has(v as usize)).count() >= at_least)
+        .collect()
+}
+
+/// The triangles of the working set grouped by face, without a hash table: `(face, place in
+/// local_tris)` for every triangle inside the mesh, sorted by face and then by place.
+fn local_tris_by_face(geom: &GeometryStore, local_tris: &[usize]) -> Vec<(u32, u32)> {
+    let tc = geom.tri_count().min(geom.tri_to_face.len());
+    let mut keys: Vec<u64> = local_tris
+        .iter()
+        .enumerate()
+        .filter(|&(_, &t)| t < tc)
+        .map(|(place, &t)| u64::from(geom.tri_to_face[t]) << 32 | place as u64)
+        .collect();
+    // Places rise already, so sorting the face ids alone, in three stable passes, sorts both.
+    let mut spare = vec![0u64; keys.len()];
+    for shift in [32u32, 43, 54] {
+        let digit = |key: u64| (key >> shift & 0x7ff) as usize;
+        let mut starts = [0u32; 0x801];
+        for &key in &keys {
+            starts[digit(key) + 1] += 1;
+        }
+        if starts.iter().any(|&count| count as usize == keys.len()) {
+            // Every face id has the same digit here, as the high ones mostly do.
+            continue;
+        }
+        for d in 0..0x800 {
+            starts[d + 1] += starts[d];
+        }
+        for &key in &keys {
+            let slot = &mut starts[digit(key)];
+            spare[*slot as usize] = key;
+            *slot += 1;
+        }
+        std::mem::swap(&mut keys, &mut spare);
+    }
+    keys.into_iter().map(|key| ((key >> 32) as u32, key as u32)).collect()
+}
+
+/// For each triangle of the working set, in its order: whether it is half of a quad. Its face has
+/// exactly two triangles there, and they form a quad that no UV seam cuts.
+fn local_quad_halves(geom: &GeometryStore, local_tris: &[usize], cuv_ro: Option<&[[f32; 2]]>) -> Vec<bool> {
+    let mut halves = vec![false; local_tris.len()];
+    let by_face = local_tris_by_face(geom, local_tris);
+    let mut first = 0;
+    while first < by_face.len() {
+        let mut end = first + 1;
+        while end < by_face.len() && by_face[end].0 == by_face[first].0 {
+            end += 1;
+        }
+        if end - first == 2 {
+            let (p0, p1) = (by_face[first].1 as usize, by_face[first + 1].1 as usize);
+            if extract_quad_from_tri_pair(geom, local_tris[p0], local_tris[p1], cuv_ro).is_some() {
+                halves[p0] = true;
+                halves[p1] = true;
+            }
+        }
+        first = end;
+    }
+    halves
+}
+
+/// For each triangle of the working set, in its order: whether no other triangle there has its face.
+fn local_tris_alone_in_face(geom: &GeometryStore, local_tris: &[usize]) -> Vec<bool> {
+    let mut alone = vec![false; local_tris.len()];
+    let by_face = local_tris_by_face(geom, local_tris);
+    for (n, &(face, place)) in by_face.iter().enumerate() {
+        let shared = (n > 0 && by_face[n - 1].0 == face) || by_face.get(n + 1).is_some_and(|next| next.0 == face);
+        alone[place as usize] = !shared;
+    }
+    alone
+}
+
+/// The corner UVs of the two triangles of a turned edge.
+type FlipUvs = ([f32; 2], [f32; 2], [f32; 2], [f32; 2], [f32; 2], [f32; 2]);
+
+/// A flip must raise the worse of its two triangles by 15%. The quality of a triangle is its doubled
+/// area over the sum of its squared edges, at most 0.2887 (equilateral), so no edge of two triangles
+/// at or above 0.2887 / 1.15 can flip. The mark is rounded up, so that rounding never hides a flip.
+const FLIP_WORTH_BELOW: f32 = 0.2511;
+
 #[allow(clippy::too_many_arguments)]
 fn dyntopo_refine_in_sphere_ex<F>(
     geom: &mut GeometryStore,
@@ -880,6 +1046,7 @@ where
         return 0;
     }
 
+    let focused = dyntopo_refine() == DyntopoRefine::Focused;
     let r2 = radius * radius;
     let max_edge_sq = (detail_size * 1.4) * (detail_size * 1.4);
     let min_edge_sq = (detail_size * collapse_scale) * (detail_size * collapse_scale);
@@ -2082,130 +2249,222 @@ where
                 .get_vec2(crate::attr::AttrDomain::Corner, crate::attr::semantic::UV0)
                 .filter(|u| u.len() == geom.tri_indices.len())
         };
-        let quad_fids: HashSet<u32> = if has_tri_to_face {
-            collect_local_quad_fids(geom, &local_tris, cuv_ro_flip)
-        } else {
-            HashSet::default()
-        };
-        let mut edge_tris: HashMap<(u32, u32), EdgeInc2> = det_map_with_capacity(local_tris.len() * 2);
-        for &t in &local_tris {
-            let base = t * 3;
-            let a = geom.tri_indices[base];
-            let b = geom.tri_indices[base + 1];
-            let c = geom.tri_indices[base + 2];
-            for (u, v, opp) in [(a, b, c), (b, c, a), (c, a, b)] {
-                let k = edge_key(u, v);
-                edge_tris.entry(k).or_insert_with(EdgeInc2::empty).push((t, opp, u < v));
-            }
+        // Whether turning the edge `a`-`b` between `t0` (far corner `c`) and `t1` (far corner `d`) onto
+        // `c`-`d` leaves the surface where it is and raises the worse triangle by 15%. Gives the corner
+        // UVs of the two turned triangles, when the mesh has them.
+        let flip_gain = |geom: &GeometryStore, t0: usize, t1: usize, a: u32, b: u32, c: u32, d: u32| -> Option<Option<FlipUvs>> {
+        let (pa, pb, pc, pd) = (vpos(geom, a), vpos(geom, b), vpos(geom, c), vpos(geom, d));
+        let n0 = tri_normal_raw(pa, pb, pc);
+        let n1 = tri_normal_raw(pb, pa, pd);
+        let l0 = (n0[0] * n0[0] + n0[1] * n0[1] + n0[2] * n0[2]).sqrt();
+        let l1 = (n1[0] * n1[0] + n1[1] * n1[1] + n1[2] * n1[2]).sqrt();
+        if l0 < 1e-12 || l1 < 1e-12 {
+            return None;
         }
-        let mut flipped_tri: HashSet<usize> = HashSet::default();
-        let mut new_edges: HashSet<(u32, u32)> = HashSet::default();
-        let mut planned_flips: Vec<(usize, usize, [u32; 3], [u32; 3], Option<([f32; 2], [f32; 2], [f32; 2], [f32; 2], [f32; 2], [f32; 2])>)> = Vec::new();
+        let u0 = [n0[0] / l0, n0[1] / l0, n0[2] / l0];
+        let u1 = [n1[0] / l1, n1[1] / l1, n1[2] / l1];
+        if dot3(u0, u1) < 0.82 {
+            return None;
+        }
+        let old_q = tri_quality(pa, pb, pc).min(tri_quality(pb, pa, pd));
+        let new_q = tri_quality(pa, pd, pc).min(tri_quality(pd, pb, pc));
+        if new_q <= old_q * 1.15 {
+            return None;
+        }
+        let nn0 = tri_normal_raw(pa, pd, pc);
+        let nn1 = tri_normal_raw(pd, pb, pc);
+        let nl0 = (nn0[0] * nn0[0] + nn0[1] * nn0[1] + nn0[2] * nn0[2]).sqrt();
+        let nl1 = (nn1[0] * nn1[0] + nn1[1] * nn1[1] + nn1[2] * nn1[2]).sqrt();
+        if nl0 < 1e-12 || nl1 < 1e-12 {
+            return None;
+        }
+        let avg_n = [u0[0] + u1[0], u0[1] + u1[1], u0[2] + u1[2]];
+        let al = (avg_n[0] * avg_n[0] + avg_n[1] * avg_n[1] + avg_n[2] * avg_n[2]).sqrt().max(1e-12);
+        let an = [avg_n[0] / al, avg_n[1] / al, avg_n[2] / al];
+        if dot3([nn0[0] / nl0, nn0[1] / nl0, nn0[2] / nl0], an) < 0.7
+            || dot3([nn1[0] / nl1, nn1[1] / nl1, nn1[2] / nl1], an) < 0.7
         {
-            let mask_ro: Option<&[f32]> = if mutated {
-                vert_mask.as_deref()
-            } else {
-                attrs.sculpt_mask().filter(|m| m.len() == geom.vertex_count())
+            return None;
+        }
+        let uv_swap = if let Some(cuv) = cuv_ro_flip {
+            let find_uv = |ti: usize, target_v: u32| -> Option<[f32; 2]> {
+                let b0 = ti * 3;
+                for k in 0..3 {
+                    if geom.tri_indices[b0 + k] == target_v {
+                        return Some(cuv[b0 + k]);
+                    }
+                }
+                None
             };
-            let cuv_ro = cuv_ro_flip;
-            for (&(u, v), inc) in &edge_tris {
-                if inc.len != 2 {
-                    continue;
+            let (Some(ua0), Some(ub0), Some(uc0), Some(ua1), Some(ub1), Some(ud1)) = (
+                find_uv(t0, a), find_uv(t0, b), find_uv(t0, c),
+                find_uv(t1, a), find_uv(t1, b), find_uv(t1, d),
+            ) else {
+                return None;
+            };
+            let seam = (ua0[0] - ua1[0]).abs() > 1e-4
+                || (ua0[1] - ua1[1]).abs() > 1e-4
+                || (ub0[0] - ub1[0]).abs() > 1e-4
+                || (ub0[1] - ub1[1]).abs() > 1e-4;
+            if seam {
+                return None;
+            }
+            Some((ua0, ud1, uc0, ud1, ub0, uc0))
+        } else {
+            None
+        };
+            Some(uv_swap)
+        };
+        let mut planned_flips: Vec<(usize, usize, [u32; 3], [u32; 3], Option<FlipUvs>)> = Vec::new();
+        if focused {
+            // The same test of the same edges as the thorough walk below. Most triangles under the brush
+            // are halves of quads, which never flip: they are set aside first, and the edges of the
+            // rest are found among the few triangles around them instead of in a table of every edge.
+            let loose: Vec<usize> = if has_tri_to_face {
+                let halves = local_quad_halves(geom, &local_tris, cuv_ro_flip);
+                local_tris.iter().zip(&halves).filter(|&(_, &half)| !half).map(|(&t, _)| t).collect()
+            } else {
+                local_tris.clone()
+            };
+            if loose.len() >= 2 {
+                let mask_ro: Option<&[f32]> = if mutated {
+                    vert_mask.as_deref()
+                } else {
+                    attrs.sculpt_mask().filter(|m| m.len() == geom.vertex_count())
+                };
+                let mut is_loose = Marks::new(geom.tri_count());
+                let mut at_loose = Marks::new(geom.vertex_count());
+                for &t in &loose {
+                    is_loose.set(t);
+                    for &v in &geom.tri_indices[t * 3..t * 3 + 3] {
+                        at_loose.set(v as usize);
+                    }
                 }
-                let (t0, c, fwd0) = inc.items[0];
-                let (t1, d, fwd1) = inc.items[1];
-                if t0 == t1 || c == d || fwd0 == fwd1 || flipped_tri.contains(&t0) || flipped_tri.contains(&t1) {
-                    continue;
-                }
-                if has_tri_to_face
-                    && (quad_fids.contains(&geom.tri_to_face[t0])
-                        || quad_fids.contains(&geom.tri_to_face[t1]))
-                {
-                    continue;
-                }
-                let (a, b) = if fwd0 { (u, v) } else { (v, u) };
-                if !(tri_hits_sphere(geom, a, b, c) || tri_hits_sphere(geom, b, a, d)) {
-                    continue;
-                }
-                if mask_active {
-                    if let Some(vm) = mask_ro {
-                        let (ma, mb, mc, md) = (vm[a as usize], vm[b as usize], vm[c as usize], vm[d as usize]);
-                        if (ma >= 0.99 && mb >= 0.99)
-                            || (ma - mb).abs() > 0.25
-                            || (mc - md).abs() > 0.25
+                // Every triangle that shares an edge with a loose one, or closes the edge a flip would make.
+                let near = tris_touching(&geom.tri_indices, &local_tris, &at_loose, 2);
+                let around = VertTris::build(&geom.tri_indices, &near);
+                let quality_of = |g: &GeometryStore, t: usize| {
+                    let (a, b, c) = (g.tri_indices[t * 3], g.tri_indices[t * 3 + 1], g.tri_indices[t * 3 + 2]);
+                    tri_quality(vpos(g, a), vpos(g, b), vpos(g, c))
+                };
+                let mut flipped = Marks::new(geom.tri_count());
+                let mut new_edges: HashSet<(u32, u32)> = HashSet::default();
+                'tris: for &t0 in &loose {
+                    if flipped.has(t0) {
+                        continue;
+                    }
+                    let corners = [geom.tri_indices[t0 * 3], geom.tri_indices[t0 * 3 + 1], geom.tri_indices[t0 * 3 + 2]];
+                    for k in 0..3 {
+                        let (a, b, c) = (corners[k], corners[(k + 1) % 3], corners[(k + 2) % 3]);
+                        let Some(t1) = around.other_at_edge(&geom.tri_indices, t0, a, b) else {
+                            continue;
+                        };
+                        // An edge is looked at once, from the lower of its two triangles.
+                        if t1 < t0 || !is_loose.has(t1) || flipped.has(t1) {
+                            continue;
+                        }
+                        let other = [geom.tri_indices[t1 * 3], geom.tri_indices[t1 * 3 + 1], geom.tri_indices[t1 * 3 + 2]];
+                        // The other triangle runs along the edge the opposite way, or the two face apart.
+                        let Some(j) = (0..3).find(|&j| other[j] == b && other[(j + 1) % 3] == a) else {
+                            continue;
+                        };
+                        let d = other[(j + 2) % 3];
+                        if c == d
+                            || quality_of(geom, t0).min(quality_of(geom, t1)) >= FLIP_WORTH_BELOW
+                            || !(tri_hits_sphere(geom, a, b, c) || tri_hits_sphere(geom, b, a, d))
                         {
                             continue;
                         }
-                    }
-                }
-                let cd_key = edge_key(c, d);
-                if edge_tris.contains_key(&cd_key) || new_edges.contains(&cd_key) {
-                    continue;
-                }
-                let (pa, pb, pc, pd) = (vpos(geom, a), vpos(geom, b), vpos(geom, c), vpos(geom, d));
-                let n0 = tri_normal_raw(pa, pb, pc);
-                let n1 = tri_normal_raw(pb, pa, pd);
-                let l0 = (n0[0] * n0[0] + n0[1] * n0[1] + n0[2] * n0[2]).sqrt();
-                let l1 = (n1[0] * n1[0] + n1[1] * n1[1] + n1[2] * n1[2]).sqrt();
-                if l0 < 1e-12 || l1 < 1e-12 {
-                    continue;
-                }
-                let u0 = [n0[0] / l0, n0[1] / l0, n0[2] / l0];
-                let u1 = [n1[0] / l1, n1[1] / l1, n1[2] / l1];
-                if dot3(u0, u1) < 0.82 {
-                    continue;
-                }
-                let old_q = tri_quality(pa, pb, pc).min(tri_quality(pb, pa, pd));
-                let new_q = tri_quality(pa, pd, pc).min(tri_quality(pd, pb, pc));
-                if new_q <= old_q * 1.15 {
-                    continue;
-                }
-                let nn0 = tri_normal_raw(pa, pd, pc);
-                let nn1 = tri_normal_raw(pd, pb, pc);
-                let nl0 = (nn0[0] * nn0[0] + nn0[1] * nn0[1] + nn0[2] * nn0[2]).sqrt();
-                let nl1 = (nn1[0] * nn1[0] + nn1[1] * nn1[1] + nn1[2] * nn1[2]).sqrt();
-                if nl0 < 1e-12 || nl1 < 1e-12 {
-                    continue;
-                }
-                let avg_n = [u0[0] + u1[0], u0[1] + u1[1], u0[2] + u1[2]];
-                let al = (avg_n[0] * avg_n[0] + avg_n[1] * avg_n[1] + avg_n[2] * avg_n[2]).sqrt().max(1e-12);
-                let an = [avg_n[0] / al, avg_n[1] / al, avg_n[2] / al];
-                if dot3([nn0[0] / nl0, nn0[1] / nl0, nn0[2] / nl0], an) < 0.7
-                    || dot3([nn1[0] / nl1, nn1[1] / nl1, nn1[2] / nl1], an) < 0.7
-                {
-                    continue;
-                }
-                let uv_swap = if let Some(cuv) = cuv_ro {
-                    let find_uv = |ti: usize, target_v: u32| -> Option<[f32; 2]> {
-                        let b0 = ti * 3;
-                        for k in 0..3 {
-                            if geom.tri_indices[b0 + k] == target_v {
-                                return Some(cuv[b0 + k]);
+                        if mask_active {
+                            if let Some(vm) = mask_ro {
+                                let (ma, mb, mc, md) = (vm[a as usize], vm[b as usize], vm[c as usize], vm[d as usize]);
+                                if (ma >= 0.99 && mb >= 0.99) || (ma - mb).abs() > 0.25 || (mc - md).abs() > 0.25 {
+                                    continue;
+                                }
                             }
                         }
-                        None
-                    };
-                    let (Some(ua0), Some(ub0), Some(uc0), Some(ua1), Some(ub1), Some(ud1)) = (
-                        find_uv(t0, a), find_uv(t0, b), find_uv(t0, c),
-                        find_uv(t1, a), find_uv(t1, b), find_uv(t1, d),
-                    ) else {
-                        continue;
-                    };
-                    let seam = (ua0[0] - ua1[0]).abs() > 1e-4
-                        || (ua0[1] - ua1[1]).abs() > 1e-4
-                        || (ub0[0] - ub1[0]).abs() > 1e-4
-                        || (ub0[1] - ub1[1]).abs() > 1e-4;
-                    if seam {
+                        let cd_key = edge_key(c, d);
+                        if around.has_edge(&geom.tri_indices, c, d) || new_edges.contains(&cd_key) {
+                            continue;
+                        }
+                        let Some(uv_swap) = flip_gain(geom, t0, t1, a, b, c, d) else {
+                            continue;
+                        };
+                        flipped.set(t0);
+                        flipped.set(t1);
+                        new_edges.insert(cd_key);
+                        planned_flips.push((t0, t1, [a, d, c], [d, b, c], uv_swap));
+                        continue 'tris;
+                    }
+                }
+            }
+        } else {
+            let quad_fids: HashSet<u32> = if has_tri_to_face {
+                collect_local_quad_fids(geom, &local_tris, cuv_ro_flip)
+            } else {
+                HashSet::default()
+            };
+            let mut edge_tris: HashMap<(u32, u32), EdgeInc2> = det_map_with_capacity(local_tris.len() * 2);
+            for &t in &local_tris {
+                let base = t * 3;
+                let a = geom.tri_indices[base];
+                let b = geom.tri_indices[base + 1];
+                let c = geom.tri_indices[base + 2];
+                for (u, v, opp) in [(a, b, c), (b, c, a), (c, a, b)] {
+                    let k = edge_key(u, v);
+                    edge_tris.entry(k).or_insert_with(EdgeInc2::empty).push((t, opp, u < v));
+                }
+            }
+            let mut flipped_tri: HashSet<usize> = HashSet::default();
+            let mut new_edges: HashSet<(u32, u32)> = HashSet::default();
+            {
+                let mask_ro: Option<&[f32]> = if mutated {
+                    vert_mask.as_deref()
+                } else {
+                    attrs.sculpt_mask().filter(|m| m.len() == geom.vertex_count())
+                };
+                for (&(u, v), inc) in &edge_tris {
+                    if inc.len != 2 {
                         continue;
                     }
-                    Some((ua0, ud1, uc0, ud1, ub0, uc0))
-                } else {
-                    None
-                };
-                flipped_tri.insert(t0);
-                flipped_tri.insert(t1);
-                new_edges.insert(cd_key);
-                planned_flips.push((t0, t1, [a, d, c], [d, b, c], uv_swap));
+                    let (t0, c, fwd0) = inc.items[0];
+                    let (t1, d, fwd1) = inc.items[1];
+                    if t0 == t1 || c == d || fwd0 == fwd1 || flipped_tri.contains(&t0) || flipped_tri.contains(&t1) {
+                        continue;
+                    }
+                    if has_tri_to_face
+                        && (quad_fids.contains(&geom.tri_to_face[t0])
+                            || quad_fids.contains(&geom.tri_to_face[t1]))
+                    {
+                        continue;
+                    }
+                    let (a, b) = if fwd0 { (u, v) } else { (v, u) };
+                    if !(tri_hits_sphere(geom, a, b, c) || tri_hits_sphere(geom, b, a, d)) {
+                        continue;
+                    }
+                    if mask_active {
+                        if let Some(vm) = mask_ro {
+                            let (ma, mb, mc, md) = (vm[a as usize], vm[b as usize], vm[c as usize], vm[d as usize]);
+                            if (ma >= 0.99 && mb >= 0.99)
+                                || (ma - mb).abs() > 0.25
+                                || (mc - md).abs() > 0.25
+                            {
+                                continue;
+                            }
+                        }
+                    }
+                    let cd_key = edge_key(c, d);
+                    if edge_tris.contains_key(&cd_key) || new_edges.contains(&cd_key) {
+                        continue;
+                    }
+                    let Some(uv_swap) = flip_gain(geom, t0, t1, a, b, c, d) else {
+                        continue;
+                    };
+                    flipped_tri.insert(t0);
+                    flipped_tri.insert(t1);
+                    new_edges.insert(cd_key);
+                    planned_flips.push((t0, t1, [a, d, c], [d, b, c], uv_swap));
+                }
             }
         }
         if !planned_flips.is_empty() {
@@ -2680,13 +2939,12 @@ where
         // Local triangle-to-quad recombination: greedily pair adjacent coplanar convex single-triangle faces
         // into clean quads (skipping UV seams & unseen exterior rim halves) to heal transition triangles!
         if has_tri_to_face {
-            let _ = pair_local_tris_into_quads(
-                geom,
-                &local_tris,
-                corner_uvs.as_deref(),
-                init_next_fid,
-                |v| vert_complete(v, &vert_orig_id),
-            );
+            let complete = |v| vert_complete(v, &vert_orig_id);
+            let _ = if focused {
+                pair_loose_tris_into_quads(geom, &local_tris, corner_uvs.as_deref(), init_next_fid, complete)
+            } else {
+                pair_local_tris_into_quads(geom, &local_tris, corner_uvs.as_deref(), init_next_fid, complete)
+            };
         }
 
         // Ensure every newly created vertex has its smooth normal recomputed!
@@ -2696,7 +2954,16 @@ where
 
         // Exact O(K) localized smooth normal recomputation for every touched vertex!
         if !dirty_normal_verts.is_empty() {
-            let local_vtris = VertTris::build(&geom.tri_indices, &local_tris);
+            let local_vtris = if focused {
+                // The triangles around the vertices at hand, in the same order as the whole set gives them.
+                let mut at_hand = Marks::new(final_vc);
+                for &v in &dirty_normal_verts {
+                    at_hand.set(v as usize);
+                }
+                VertTris::build(&geom.tri_indices, &tris_touching(&geom.tri_indices, &local_tris, &at_hand, 1))
+            } else {
+                VertTris::build(&geom.tri_indices, &local_tris)
+            };
             // The triangles around the vertex at hand that are already summed: a handful, so a short
             // list is searched instead of a hash set that is emptied for every vertex.
             let mut summed: Vec<usize> = Vec::new();
@@ -3035,6 +3302,105 @@ fn collect_local_quad_fids(
 
 /// Greedily recombines adjacent non-quad single triangles inside `local_tris` into clean convex quads
 /// (skipping UV seams, non-manifold edges, reflex/skewed shapes, and exterior rim quad halves).
+/// [`pair_local_tris_into_quads`] with the same candidates and the same choice among them, reached
+/// through the triangles that can pair instead of through a table of every edge under the brush.
+fn pair_loose_tris_into_quads<F>(
+    geom: &mut GeometryStore,
+    local_tris: &[usize],
+    cuv_ro: Option<&[[f32; 2]]>,
+    init_next_fid: u32,
+    vert_complete: F,
+) -> u32
+where
+    F: Fn(u32) -> bool,
+{
+    let tc = geom.tri_count();
+    let vc = geom.vertex_count();
+    if geom.tri_to_face.len() != tc || local_tris.is_empty() {
+        return 0;
+    }
+    // A triangle with two complete vertices, or a face made in this step, has every neighbour across
+    // an edge in the working set, so being alone in its face there means being alone in the mesh.
+    let alone = local_tris_alone_in_face(geom, local_tris);
+    let mut eligible: Vec<usize> = Vec::new();
+    for (&t, _) in local_tris.iter().zip(&alone).filter(|&(_, &alone)| alone) {
+        let corners = [geom.tri_indices[t * 3], geom.tri_indices[t * 3 + 1], geom.tri_indices[t * 3 + 2]];
+        if corners.iter().any(|&v| v as usize >= vc) {
+            continue;
+        }
+        if geom.tri_to_face[t] >= init_next_fid || corners.iter().filter(|&&v| vert_complete(v)).count() >= 2 {
+            eligible.push(t);
+        }
+    }
+    if eligible.len() < 2 {
+        return 0;
+    }
+    let mut is_eligible = Marks::new(tc);
+    let mut at_eligible = Marks::new(vc);
+    for &t in &eligible {
+        is_eligible.set(t);
+        for &v in &geom.tri_indices[t * 3..t * 3 + 3] {
+            at_eligible.set(v as usize);
+        }
+    }
+    let near = tris_touching(&geom.tri_indices, local_tris, &at_eligible, 2);
+    let around = VertTris::build(&geom.tri_indices, &near);
+    let vpos = |g: &GeometryStore, v: u32| [g.px[v as usize], g.py[v as usize], g.pz[v as usize]];
+    let cuv_valid = cuv_ro.filter(|u| u.len() == tc * 3);
+    let mut candidates: Vec<(f32, usize, usize)> = Vec::new();
+    for &t0 in &eligible {
+        let corners = [geom.tri_indices[t0 * 3], geom.tri_indices[t0 * 3 + 1], geom.tri_indices[t0 * 3 + 2]];
+        for k in 0..3 {
+            let (a, b, c) = (corners[k], corners[(k + 1) % 3], corners[(k + 2) % 3]);
+            let Some(t1) = around.other_at_edge(&geom.tri_indices, t0, a, b) else {
+                continue;
+            };
+            // A pair is weighed once, from the lower of its two triangles.
+            if t1 < t0 || !is_eligible.has(t1) {
+                continue;
+            }
+            let other = [geom.tri_indices[t1 * 3], geom.tri_indices[t1 * 3 + 1], geom.tri_indices[t1 * 3 + 2]];
+            let Some(j) = (0..3).find(|&j| other[j] == b && other[(j + 1) % 3] == a) else {
+                continue;
+            };
+            let d = other[(j + 2) % 3];
+            if c == d || a == c || a == d || b == c || b == d {
+                continue;
+            }
+            if let Some(cuv) = cuv_valid {
+                // The corner of `a` and of `b` in each triangle: a UV seam along the edge keeps them apart.
+                let (ua0, ub0) = (cuv[t0 * 3 + k], cuv[t0 * 3 + (k + 1) % 3]);
+                let (ub1, ua1) = (cuv[t1 * 3 + j], cuv[t1 * 3 + (j + 1) % 3]);
+                if (ua0[0] - ua1[0]).abs() > 1e-4
+                    || (ua0[1] - ua1[1]).abs() > 1e-4
+                    || (ub0[0] - ub1[0]).abs() > 1e-4
+                    || (ub0[1] - ub1[1]).abs() > 1e-4
+                {
+                    continue;
+                }
+            }
+            if let Some(score) =
+                eval_quad_pair_quality(vpos(geom, a), vpos(geom, d), vpos(geom, b), vpos(geom, c), 0.70)
+            {
+                candidates.push((score, t0, t1));
+            }
+        }
+    }
+    candidates.sort_unstable_by(|x, y| y.0.total_cmp(&x.0).then_with(|| x.1.cmp(&y.1)).then_with(|| x.2.cmp(&y.2)));
+    let mut used = Marks::new(tc);
+    let mut paired = 0u32;
+    for (_, t0, t1) in candidates {
+        if used.has(t0) || used.has(t1) {
+            continue;
+        }
+        used.set(t0);
+        used.set(t1);
+        geom.tri_to_face[t1] = geom.tri_to_face[t0];
+        paired += 1;
+    }
+    paired
+}
+
 fn pair_local_tris_into_quads<F>(
     geom: &mut GeometryStore,
     local_tris: &[usize],
@@ -3279,6 +3645,26 @@ impl VertTris {
     /// The triangles around `v`, or none when `v` is not in the working set.
     fn of(&self, v: u32) -> &[usize] {
         self.slot(v).map_or(&[], |slot| self.slot_tris(slot))
+    }
+
+    /// The one other triangle of the working set at the edge `a`-`b` of `t`. None when the edge has
+    /// no other triangle there, or more than one.
+    fn other_at_edge(&self, tri_indices: &[u32], t: usize, a: u32, b: u32) -> Option<usize> {
+        let mut other = None;
+        for &s in self.of(a) {
+            if s != t && tri_indices[s * 3..s * 3 + 3].contains(&b) {
+                if other.is_some() {
+                    return None;
+                }
+                other = Some(s);
+            }
+        }
+        other
+    }
+
+    /// Whether a triangle of the working set has the edge `a`-`b`.
+    fn has_edge(&self, tri_indices: &[u32], a: u32, b: u32) -> bool {
+        self.of(a).iter().any(|&s| tri_indices[s * 3..s * 3 + 3].contains(&b))
     }
 
     /// Hands the triangles of `from` to `to`, as when a vertex moves into a freed index, and returns them.
@@ -4094,6 +4480,60 @@ mod spike_tests {
         assert!(few_packed_while_shrinking >= 4, "steps that remove vertices must pack only what changed too, got {few_packed_while_shrinking} of {shrank}");
     }
 
+    /// Every position, index and face id of a mesh folded into one number, to compare two meshes bit
+    /// for bit.
+    fn mesh_fingerprint(mesh: &crate::Mesh) -> u64 {
+        let mut fingerprint = 0xcbf2_9ce4_8422_2325u64;
+        let mut fold = |word: u32| fingerprint = (fingerprint ^ u64::from(word)).wrapping_mul(0x0100_0000_01b3);
+        for v in 0..mesh.geom.vertex_count() {
+            fold(mesh.geom.px[v].to_bits());
+            fold(mesh.geom.py[v].to_bits());
+            fold(mesh.geom.pz[v].to_bits());
+        }
+        mesh.geom.tri_indices.iter().for_each(|&i| fold(i));
+        mesh.geom.tri_to_face.iter().for_each(|&f| fold(f));
+        fingerprint
+    }
+
+    /// A stroke of 36 dyntopo steps with a dab each, splitting on the way out and collapsing on every
+    /// third step, on the given mesh.
+    fn stroke_that_splits_and_collapses(mut mesh: crate::Mesh) -> crate::Mesh {
+        mesh.geom.recompute_normals_full();
+        mesh.set_mode(crate::MeshMode::Sculpt);
+        mesh.ensure_pbvh(true);
+        let params = BrushParams { kind: BrushKind::Draw, radius: 0.22, strength: 0.4, falloff: FalloffCurve::Smooth, ..Default::default() };
+        for step in 0..36usize {
+            let angle = step as f32 * 0.21;
+            let center = [angle.sin() * 0.6, 0.25 * (angle * 0.7).cos(), (1.0 - 0.36 * angle.sin().powi(2) - 0.0625 * (angle * 0.7).cos().powi(2)).sqrt()];
+            if !mesh.pbvh.valid {
+                mesh.ensure_pbvh(true);
+            }
+            mesh.dyntopo_refine_in_sphere(center, 0.22, if step % 3 == 2 { 0.11 } else { 0.022 });
+            mesh.begin_sculpt_stroke(BrushKind::Draw, center);
+            mesh.sculpt_dab(center, center, params);
+            mesh.end_sculpt_stroke();
+        }
+        mesh
+    }
+
+    /// The thorough refine is what the focused one is measured against, and what a user goes back to.
+    /// It must keep giving the mesh it gave when the choice was introduced, bit for bit, whatever is
+    /// changed for the focused one. The numbers are for the processors the kernel's tests run on.
+    #[test]
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    fn the_thorough_refine_still_gives_the_mesh_it_always_gave() {
+        use crate::primitives::{make_icosphere, make_quad_sphere};
+        use crate::remesh::{DyntopoRefine, with_test_refine};
+        let (triangles, quads) = with_test_refine(DyntopoRefine::Thorough, || {
+            (
+                mesh_fingerprint(&stroke_that_splits_and_collapses(make_icosphere(1.0, 5))),
+                mesh_fingerprint(&stroke_that_splits_and_collapses(make_quad_sphere(1.0, 24))),
+            )
+        });
+        assert_eq!(format!("{triangles:016x}"), "7b96e566cf863a5a", "a mesh of triangles");
+        assert_eq!(format!("{quads:016x}"), "b8aba619cff7a49e", "a mesh of quads");
+    }
+
     /// What the 15-dab arm pull left behind: quad share overall and on the arm, and a fingerprint of
     /// every position and index so two runs can be compared bit for bit.
     struct ArmPull {
@@ -4283,28 +4723,44 @@ mod spike_tests {
     /// `swap_quad_diagonals_that_double_an_edge`.
     #[test]
     fn dyntopo_arm_pull_is_sound_in_every_processing_order() {
-        let mut worst_arm = f64::INFINITY;
-        for seed in [1u64, 2, 3, 51, 280, 318, 349, 382] {
-            // `pull_arm_with_15_dabs` asserts a closed, manifold, outward mesh with smooth normals.
-            let pull = crate::det_hash::with_test_seed(seed, pull_arm_with_15_dabs);
-            worst_arm = worst_arm.min(pull.arm_quad_pct);
+        use crate::remesh::{DyntopoRefine, with_test_refine};
+        for refine in [DyntopoRefine::Thorough, DyntopoRefine::Focused] {
+            let mut worst_arm = f64::INFINITY;
+            for seed in [1u64, 2, 3, 51, 280, 318, 349, 382] {
+                // `pull_arm_with_15_dabs` asserts a closed, manifold, outward mesh with smooth normals.
+                let pull = with_test_refine(refine, || crate::det_hash::with_test_seed(seed, pull_arm_with_15_dabs));
+                worst_arm = worst_arm.min(pull.arm_quad_pct);
+            }
+            // Across 400 orders the arm keeps 83.0% to 90.9% quads, so 80% only catches a real regression.
+            assert!(
+                worst_arm >= 80.0,
+                "The arm must stay mostly quads in every order, worst was {worst_arm:.1}% with the {refine:?} refine"
+            );
         }
-        // Across 400 orders the arm keeps 83.0% to 90.9% quads, so 80% only catches a real regression.
-        assert!(worst_arm >= 80.0, "The arm must stay mostly quads in every order, worst was {worst_arm:.1}%");
     }
 
     /// The full sweep behind the numbers above. `cargo test --release -p dittomesh-core --lib arm_pull_sweep -- --ignored --nocapture`
     #[test]
     #[ignore = "400 orders, about a minute in release; run by hand after changing dyntopo"]
     fn dyntopo_arm_pull_sweep_of_400_processing_orders() {
-        let (mut worst, mut best, mut below_85) = (f64::INFINITY, 0.0f64, 0u32);
-        for seed in 0..400u64 {
-            let pull = crate::det_hash::with_test_seed(seed, pull_arm_with_15_dabs);
-            worst = worst.min(pull.arm_quad_pct);
-            best = best.max(pull.arm_quad_pct);
-            below_85 += u32::from(pull.arm_quad_pct < 85.0);
+        use crate::remesh::{DyntopoRefine, with_test_refine};
+        for refine in [DyntopoRefine::Thorough, DyntopoRefine::Focused] {
+            let (mut worst, mut best, mut below_85, mut sum) = (f64::INFINITY, 0.0f64, 0u32, 0.0f64);
+            for seed in 0..400u64 {
+                let pull = with_test_refine(refine, || crate::det_hash::with_test_seed(seed, pull_arm_with_15_dabs));
+                worst = worst.min(pull.arm_quad_pct);
+                best = best.max(pull.arm_quad_pct);
+                sum += pull.arm_quad_pct;
+                below_85 += u32::from(pull.arm_quad_pct < 85.0);
+            }
+            eprintln!(
+                "[ARM PULL SWEEP] {refine:?}: arm quads {worst:.1}% to {best:.1}%, mean {:.2}%, {below_85} of 400 orders below 85%",
+                sum / 400.0
+            );
+            assert!(
+                worst >= 80.0,
+                "The arm must stay mostly quads in every order, worst was {worst:.1}% with the {refine:?} refine"
+            );
         }
-        eprintln!("[ARM PULL SWEEP] arm quads {worst:.1}% to {best:.1}%, {below_85} of 400 orders below 85%");
-        assert!(worst >= 80.0, "The arm must stay mostly quads in every order, worst was {worst:.1}%");
     }
 }
