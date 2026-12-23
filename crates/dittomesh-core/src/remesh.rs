@@ -2676,26 +2676,29 @@ where
         // Exact O(K) localized smooth normal recomputation for every touched vertex!
         if !dirty_normal_verts.is_empty() {
             let local_vtris = VertTris::build(&geom.tri_indices, &local_tris);
-            let mut seen_t: HashSet<usize> = HashSet::default();
+            // The triangles around the vertex at hand that are already summed: a handful, so a short
+            // list is searched instead of a hash set that is emptied for every vertex.
+            let mut summed: Vec<usize> = Vec::new();
             for &v in &dirty_normal_verts {
                 if (v as usize) >= final_vc {
                     continue;
                 }
-                seen_t.clear();
+                summed.clear();
                 let mut sx = 0.0f32;
                 let mut sy = 0.0f32;
                 let mut sz = 0.0f32;
                 let mut accum_tri = |t: usize| {
-                    if t >= final_tc || !seen_t.insert(t) {
+                    if t >= final_tc {
                         return;
                     }
                     let tb = t * 3;
                     let a = geom.tri_indices[tb];
                     let b = geom.tri_indices[tb + 1];
                     let c = geom.tri_indices[tb + 2];
-                    if a != v && b != v && c != v {
+                    if (a != v && b != v && c != v) || summed.contains(&t) {
                         return;
                     }
+                    summed.push(t);
                     let n = tri_normal_raw(vpos(geom, a), vpos(geom, b), vpos(geom, c));
                     sx += n[0];
                     sy += n[1];
@@ -3164,21 +3167,54 @@ where
 /// Dyntopo used to keep a `HashMap<u32, Vec<usize>>` for this, which is one allocation per vertex
 /// under the brush on every step. Here a vertex maps to a slot, and a slot to a range of `tris`.
 /// A vertex's triangles come in `local_tris` order, once per corner.
+///
+/// The slot of a vertex is read from an array with one entry per vertex of the mesh, not from a hash
+/// table: the table is built several times per brush step. The array is borrowed from a pool that
+/// lives as long as the thread, with every entry empty, and goes back the same way.
 struct VertTris {
-    slot_of: HashMap<u32, u32>,
+    slot_of: Vec<u32>,
+    /// The vertices whose entry in `slot_of` was written, to empty them again.
+    written: Vec<u32>,
     starts: Vec<u32>,
     tris: Vec<usize>,
 }
 
+const NO_SLOT: u32 = u32::MAX;
+
+thread_local! {
+    /// Arrays for [`VertTris::slot_of`] that are not in use. Every entry is [`NO_SLOT`].
+    static VERT_SLOT_POOL: std::cell::RefCell<Vec<Vec<u32>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+impl Drop for VertTris {
+    fn drop(&mut self) {
+        for &v in &self.written {
+            self.slot_of[v as usize] = NO_SLOT;
+        }
+        let slot_of = std::mem::take(&mut self.slot_of);
+        // Not available while the thread shuts down: the array is then simply freed.
+        let _ = VERT_SLOT_POOL.try_with(|pool| pool.borrow_mut().push(slot_of));
+    }
+}
+
 impl VertTris {
     fn build(tri_indices: &[u32], local_tris: &[usize]) -> Self {
-        let mut slot_of: HashMap<u32, u32> = det_map_with_capacity(local_tris.len());
+        let mut slot_of = VERT_SLOT_POOL.try_with(|pool| pool.borrow_mut().pop()).ok().flatten().unwrap_or_default();
+        let mut written: Vec<u32> = Vec::with_capacity(local_tris.len());
         let mut corner_slot: Vec<u32> = Vec::with_capacity(local_tris.len() * 3);
         let mut counts: Vec<u32> = Vec::with_capacity(local_tris.len());
         for &t in local_tris {
             for &v in &tri_indices[t * 3..t * 3 + 3] {
-                let slot = *slot_of.entry(v).or_insert(counts.len() as u32);
-                if slot as usize == counts.len() {
+                let vu = v as usize;
+                if vu >= slot_of.len() {
+                    // Past the mesh's vertices at once in most cases, so this happens once.
+                    slot_of.resize((vu + 1).next_power_of_two(), NO_SLOT);
+                }
+                let mut slot = slot_of[vu];
+                if slot == NO_SLOT {
+                    slot = counts.len() as u32;
+                    slot_of[vu] = slot;
+                    written.push(v);
                     counts.push(0);
                 }
                 counts[slot as usize] += 1;
@@ -3201,7 +3237,11 @@ impl VertTris {
                 counts[slot as usize] += 1;
             }
         }
-        Self { slot_of, starts, tris }
+        Self { slot_of, written, starts, tris }
+    }
+
+    fn slot(&self, v: u32) -> Option<u32> {
+        self.slot_of.get(v as usize).copied().filter(|&slot| slot != NO_SLOT)
     }
 
     fn slot_tris(&self, slot: u32) -> &[usize] {
@@ -3210,14 +3250,19 @@ impl VertTris {
 
     /// The triangles around `v`, or none when `v` is not in the working set.
     fn of(&self, v: u32) -> &[usize] {
-        self.slot_of.get(&v).map_or(&[], |&slot| self.slot_tris(slot))
+        self.slot(v).map_or(&[], |slot| self.slot_tris(slot))
     }
 
     /// Hands the triangles of `from` to `to`, as when a vertex moves into a freed index, and returns them.
     fn rename(&mut self, from: u32, to: u32) -> &[usize] {
-        match self.slot_of.remove(&from) {
+        match self.slot(from) {
             Some(slot) => {
-                self.slot_of.insert(to, slot);
+                self.slot_of[from as usize] = NO_SLOT;
+                if to as usize >= self.slot_of.len() {
+                    self.slot_of.resize((to as usize + 1).next_power_of_two(), NO_SLOT);
+                }
+                self.slot_of[to as usize] = slot;
+                self.written.push(to);
                 self.slot_tris(slot)
             }
             None => &[],
@@ -3225,7 +3270,9 @@ impl VertTris {
     }
 
     fn forget(&mut self, v: u32) {
-        self.slot_of.remove(&v);
+        if let Some(entry) = self.slot_of.get_mut(v as usize) {
+            *entry = NO_SLOT;
+        }
     }
 
     /// Fills `ring` with the vertices joined to `v` and says whether `v` is interior: every edge at
