@@ -1,13 +1,14 @@
 //! Resident GPU uniform structs, mesh VBO/IBO cache, PBR texture cache, and render targets.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::mem::size_of;
 use std::sync::mpsc;
 
 use bytemuck::{Pod, Zeroable};
+use dittomesh_core::dirty::DirtyRange;
 use dittomesh_core::zig_ffi::MoonshineVertex48;
 use dittomesh_core::Mesh;
-use wgpu::util::DeviceExt;
 
 pub const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
 pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth24Plus;
@@ -93,6 +94,31 @@ pub struct GpuMeshBuffers {
     pub geom_gen: u64,
     pub topo_gen: u64,
     pub attr_gen: u64,
+    /// State of the surface cache these buffers hold, see `SurfaceRenderCache::signature`.
+    pub signature: [u64; 6],
+}
+
+/// Room left after the contents of a buffer that is being patched, so that a mesh which grows by a
+/// few triangles per sculpt step does not get a new buffer each time: a quarter more, at least 64 KiB.
+fn with_headroom(bytes: u64) -> u64 {
+    (bytes + (bytes / 4).max(64 * 1024)).next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT)
+}
+
+/// Sends the given ranges of `data` to `buffer` and returns the bytes sent. `T` has no padding
+/// (48-byte vertices and `u32` indices), so its bytes can be sent as they are.
+fn write_ranges<T: Copy>(queue: &wgpu::Queue, buffer: &wgpu::Buffer, data: &[T], ranges: &[DirtyRange]) -> u64 {
+    let mut sent = 0u64;
+    for r in ranges {
+        let start = (r.start as usize).min(data.len());
+        let end = (start + r.count as usize).min(data.len());
+        if end > start {
+            let part = &data[start..end];
+            let bytes = unsafe { std::slice::from_raw_parts(part.as_ptr().cast::<u8>(), std::mem::size_of_val(part)) };
+            queue.write_buffer(buffer, (start * size_of::<T>()) as u64, bytes);
+            sent += bytes.len() as u64;
+        }
+    }
+    sent
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -102,6 +128,8 @@ pub struct GpuMeshSyncStats {
     pub partial_vbo_upload: bool,
     pub full_vbo_upload: bool,
     pub ibo_upload: bool,
+    /// Only the changed parts of the buffers were sent after a topology change.
+    pub patched: bool,
 }
 
 impl GpuMeshBuffers {
@@ -126,6 +154,47 @@ impl GpuMeshBuffers {
         let vert_bytes_len = (sc.vertices.len() * size_of::<MoonshineVertex48>()) as u64;
         let idx_bytes_len = (sc.tri_indices.len() * size_of::<u32>()) as u64;
 
+        if vert_count == 0 || tri_count == 0 {
+            sc.dirty_render_full = false;
+            sc.dirty_render_ranges.clear();
+            sc.patch.clear();
+            mesh.surface_cache = sc;
+            cache.remove(&mesh_id);
+            return stats;
+        }
+
+        // After a topology change the cache may know exactly which parts of the buffers differ from
+        // what was last sent here (a sculpt step with dynamic topology). Send only those, when the mesh
+        // is drawn as one run of indices in cache order and still fits its buffers.
+        let patchable = cache.get(&mesh_id).is_some_and(|entry| {
+            sc.patch_from(entry.signature).is_some()
+                && entry.runs.len() == 1
+                && sc.tri_material_slots.iter().all(|&slot| slot == entry.runs[0].slot)
+        });
+        let fits = cache
+            .get(&mesh_id)
+            .is_some_and(|entry| vert_bytes_len <= entry.vertex_cap_bytes && idx_bytes_len <= entry.index_cap_bytes);
+        if patchable && fits {
+            if let Some(entry) = cache.get_mut(&mesh_id) {
+                stats.vbo_bytes = write_ranges(queue, &entry.vertex_buf, &sc.vertices, &sc.patch.vertex_ranges);
+                stats.ibo_bytes = write_ranges(queue, &entry.index_buf, &sc.tri_indices, &sc.patch.index_ranges);
+                stats.partial_vbo_upload = stats.vbo_bytes > 0;
+                stats.patched = true;
+                entry.vertex_count = vert_count;
+                entry.tri_count = tri_count;
+                entry.runs[0].index_count = tri_count * 3;
+                entry.geom_gen = ggen;
+                entry.topo_gen = tgen;
+                entry.attr_gen = agen;
+                entry.signature = sc.signature();
+            }
+            sc.dirty_render_full = false;
+            sc.dirty_render_ranges.clear();
+            sc.patch.clear();
+            mesh.surface_cache = sc;
+            return stats;
+        }
+
         let needs_full = match cache.get(&mesh_id) {
             None => true,
             Some(entry) => {
@@ -133,18 +202,9 @@ impl GpuMeshBuffers {
                     || entry.attr_gen != agen
                     || entry.vertex_count != vert_count
                     || entry.tri_count != tri_count
-                    || vert_bytes_len > entry.vertex_cap_bytes
-                    || idx_bytes_len > entry.index_cap_bytes
+                    || !fits
             }
         };
-
-        if vert_count == 0 || tri_count == 0 {
-            sc.dirty_render_full = false;
-            sc.dirty_render_ranges.clear();
-            mesh.surface_cache = sc;
-            cache.remove(&mesh_id);
-            return stats;
-        }
 
         let vert_raw: &[u8] = unsafe {
             std::slice::from_raw_parts(sc.vertices.as_ptr() as *const u8, vert_bytes_len as usize)
@@ -153,19 +213,35 @@ impl GpuMeshBuffers {
         if needs_full {
             let (sorted_indices, runs) = build_material_runs(&sc.tri_indices, &sc.tri_material_slots);
             let idx_raw: &[u8] = bytemuck::cast_slice(&sorted_indices);
-            let v_cap = vert_bytes_len.max(48);
-            let i_cap = idx_raw.len().max(12) as u64;
-
-            let vertex_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("dittomesh_vbo"),
-                contents: vert_raw,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            });
-            let index_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("dittomesh_ibo"),
-                contents: idx_raw,
-                usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
-            });
+            // Buffers with room for the whole mesh are kept. New ones are made to measure, except for a
+            // mesh that is being patched and outgrew its buffers: those leave room for the next steps.
+            let kept = cache.remove(&mesh_id).filter(|_| fits);
+            let (vertex_buf, v_cap, index_buf, i_cap) = match kept {
+                Some(entry) => (entry.vertex_buf, entry.vertex_cap_bytes, entry.index_buf, entry.index_cap_bytes),
+                None => {
+                    let (v_cap, i_cap) = if patchable {
+                        (with_headroom(vert_bytes_len), with_headroom(idx_bytes_len))
+                    } else {
+                        (vert_bytes_len.max(48), idx_bytes_len.max(12))
+                    };
+                    let new_buffer = |label, size, usage| {
+                        device.create_buffer(&wgpu::BufferDescriptor {
+                            label: Some(label),
+                            size,
+                            usage: usage | wgpu::BufferUsages::COPY_DST,
+                            mapped_at_creation: false,
+                        })
+                    };
+                    (
+                        new_buffer("dittomesh_vbo", v_cap, wgpu::BufferUsages::VERTEX),
+                        v_cap,
+                        new_buffer("dittomesh_ibo", i_cap, wgpu::BufferUsages::INDEX),
+                        i_cap,
+                    )
+                }
+            };
+            queue.write_buffer(&vertex_buf, 0, vert_raw);
+            queue.write_buffer(&index_buf, 0, idx_raw);
 
             stats.vbo_bytes = vert_bytes_len;
             stats.ibo_bytes = idx_raw.len() as u64;
@@ -185,6 +261,7 @@ impl GpuMeshBuffers {
                     geom_gen: ggen,
                     topo_gen: tgen,
                     attr_gen: agen,
+                    signature: sc.signature(),
                 },
             );
         } else if let Some(entry) = cache.get_mut(&mesh_id) {
@@ -210,25 +287,27 @@ impl GpuMeshBuffers {
                 }
                 entry.geom_gen = ggen;
             }
+            entry.signature = sc.signature();
         }
 
         sc.dirty_render_full = false;
         sc.dirty_render_ranges.clear();
+        sc.patch.clear();
         mesh.surface_cache = sc;
         stats
     }
 }
 
-fn build_material_runs(tri_indices: &[u32], tri_slots: &[u32]) -> (Vec<u32>, Vec<MaterialRun>) {
+fn build_material_runs<'a>(tri_indices: &'a [u32], tri_slots: &[u32]) -> (Cow<'a, [u32]>, Vec<MaterialRun>) {
     let tc = tri_indices.len() / 3;
     if tc == 0 {
-        return (Vec::new(), Vec::new());
+        return (Cow::Borrowed(&[]), Vec::new());
     }
     let has_multi_slot = tri_slots.len() == tc && tri_slots.iter().any(|&s| s != tri_slots[0]);
     if !has_multi_slot {
         let slot = tri_slots.first().copied().unwrap_or(0);
         return (
-            tri_indices.to_vec(),
+            Cow::Borrowed(tri_indices),
             vec![MaterialRun {
                 slot,
                 first_index: 0,
@@ -270,7 +349,7 @@ fn build_material_runs(tri_indices: &[u32], tri_slots: &[u32]) -> (Vec<u32>, Vec
             index_count: total - run_start,
         });
     }
-    (sorted, runs)
+    (Cow::Owned(sorted), runs)
 }
 
 pub struct GpuTextureEntry {

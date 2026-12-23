@@ -487,7 +487,7 @@ impl GpuViewport {
     }
 
     fn record_mesh_sync_stats(&mut self, s: resources::GpuMeshSyncStats) {
-        if s.vbo_bytes > 0 || s.ibo_bytes > 0 || s.partial_vbo_upload || s.full_vbo_upload || s.ibo_upload {
+        if s.vbo_bytes > 0 || s.ibo_bytes > 0 || s.partial_vbo_upload || s.full_vbo_upload || s.ibo_upload || s.patched {
             self.geometry_epoch += 1;
         }
         self.stats.vbo_bytes_uploaded += s.vbo_bytes;
@@ -3235,6 +3235,75 @@ mod tests {
                 "{label}: positive height must shade raised outward, never inverted (correlation={dot})"
             );
         }
+    }
+
+    #[test]
+    fn dyntopo_steps_send_only_what_changed_and_draw_the_same_picture_as_a_whole_upload() {
+        use dittomesh_core::{BrushKind, BrushParams, FalloffCurve, MeshMode};
+        let mut gpu = GpuViewport::new().expect("Expected Vulkan or Metal GPU adapter");
+        let mut scene = Scene::new();
+        let mut sphere = dittomesh_core::primitives::make_icosphere(1.0, 5);
+        sphere.geom.recompute_normals_full();
+        sphere.set_mode(MeshMode::Sculpt);
+        sphere.ensure_pbvh(true);
+        let mesh_id = scene.add_mesh(sphere);
+
+        let desc = test_frame_desc(160, 160, [0.0, 0.0, 3.2]);
+        let draws = [GpuMeshDraw {
+            mesh_id,
+            selected: 0,
+            opacity: 1.0,
+            slots_ptr: std::ptr::null(),
+            slot_count: 0,
+            _pad: 0,
+        }];
+        let ov = GpuOverlayDesc::default();
+        let mut shown = vec![0u8; 160 * 160 * 4];
+        gpu.render_frame(&mut scene, &desc, &draws, &ov, &mut shown).unwrap();
+        let whole_mesh_bytes = gpu.stats().vbo_bytes_uploaded;
+        gpu.reset_stats();
+
+        let brush = BrushParams { kind: BrushKind::Draw, falloff: FalloffCurve::Smooth, radius: 0.22, strength: 0.4, ..Default::default() };
+        let (mut grew, mut shrank) = (0, 0);
+        const STEPS: usize = 36;
+        for step in 0..STEPS {
+            let angle = step as f32 * 0.21;
+            let center = [angle.sin() * 0.6, 0.25 * (angle * 0.7).cos(), (1.0 - 0.36 * angle.sin().powi(2) - 0.0625 * (angle * 0.7).cos().powi(2)).sqrt()];
+            {
+                let m = scene.get_mut(mesh_id).unwrap();
+                let (tris_before, verts_before) = (m.geom.tri_count(), m.geom.vertex_count());
+                // Fine detail splits edges, coarse detail on the way back collapses what was split.
+                m.dyntopo_refine_in_sphere(center, 0.22, if step % 3 == 2 { 0.11 } else { 0.022 });
+                grew += usize::from(m.geom.tri_count() > tris_before);
+                shrank += usize::from(m.geom.vertex_count() < verts_before);
+                m.begin_sculpt_stroke(BrushKind::Draw, center);
+                m.sculpt_dab(center, center, brush);
+                m.end_sculpt_stroke();
+            }
+            gpu.render_frame(&mut scene, &desc, &draws, &ov, &mut shown).unwrap();
+
+            // A viewport that has never seen the mesh sends all of it: both must draw the same picture.
+            if step % 12 == 11 {
+                let mut fresh = GpuViewport::new().expect("Expected Vulkan or Metal GPU adapter");
+                let mut expected = vec![0u8; shown.len()];
+                fresh.render_frame(&mut scene, &desc, &draws, &ov, &mut expected).unwrap();
+                let differing = shown.chunks_exact(4).zip(expected.chunks_exact(4)).filter(|(a, b)| a != b).count();
+                assert_eq!(differing, 0, "step {step}: {differing} pixels differ from a whole upload of the mesh");
+                assert!(expected.chunks_exact(4).any(|px| px != &expected[..4]), "step {step}: the picture must show the mesh");
+            }
+        }
+        assert!(grew >= 8 && shrank >= 4, "the stroke must both split ({grew}) and collapse ({shrank})");
+        let stats = gpu.stats();
+        // The whole mesh is sent when its buffers must grow and when the kernel renumbers the mesh to
+        // rebuild its spatial index, which a mesh this small does every few steps.
+        assert!(stats.vbo_full_uploads <= 6 && stats.ibo_uploads <= 6, "too many whole uploads: {} vertex, {} index", stats.vbo_full_uploads, stats.ibo_uploads);
+        assert!(stats.vbo_partial_uploads as usize >= STEPS - 6, "most steps must send only what changed, got {}", stats.vbo_partial_uploads);
+        // The brush covers a large part of a mesh this small, and the mesh grows by half on the way.
+        assert!(
+            stats.vbo_bytes_uploaded < whole_mesh_bytes * STEPS as u64 / 2,
+            "{} bytes of vertices in {STEPS} steps, where the whole mesh is {whole_mesh_bytes}",
+            stats.vbo_bytes_uploaded
+        );
     }
 
     #[test]

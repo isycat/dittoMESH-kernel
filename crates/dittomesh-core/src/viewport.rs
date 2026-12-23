@@ -300,6 +300,83 @@ pub struct SurfaceRenderCache {
     cached_tri_count: usize,
     cached_smooth_sculpt: bool,
     is_identity: bool,
+    /// What a topology change altered since the buffers were last sent, when that is known exactly.
+    /// `dirty_render_full` is still set for readers that send the whole buffers after such a change.
+    pub patch: SurfacePatch,
+}
+
+/// The parts of the vertex and index buffers that differ from an earlier state of the cache.
+///
+/// A sculpt step with dynamic topology changes a few hundred triangles of a mesh that may hold
+/// millions. A reader whose buffers are in the state `from` only has to send these ranges.
+#[derive(Debug, Clone, Default)]
+pub struct SurfacePatch {
+    /// False when the change is not known exactly: send the whole buffers.
+    pub valid: bool,
+    /// [`SurfaceRenderCache::signature`] of the state the ranges start from.
+    pub from: [u64; 6],
+    /// Signature of the state the ranges lead to. When the cache has moved on, the patch is stale.
+    pub to: [u64; 6],
+    /// Ranges of `vertices` that differ, in vertices.
+    pub vertex_ranges: Vec<crate::dirty::DirtyRange>,
+    /// Ranges of `tri_indices` that differ, in indices.
+    pub index_ranges: Vec<crate::dirty::DirtyRange>,
+}
+
+impl SurfacePatch {
+    /// Forgets the patch, after its reader has sent it or when it no longer describes the change.
+    pub fn clear(&mut self) {
+        self.valid = false;
+        self.vertex_ranges.clear();
+        self.index_ranges.clear();
+    }
+}
+
+/// Vertices compared and copied together: 3 KiB.
+const PATCH_VERTEX_BLOCK: usize = 64;
+/// Indices compared and copied together: 2 KiB.
+const PATCH_INDEX_BLOCK: usize = 512;
+
+/// Makes `dst` equal to `src` by writing only the blocks whose bytes differ, and adds each written
+/// block to `ranges`. Returns how many elements were written. The blocks are compared on all cores.
+fn copy_changed_blocks<T: Copy + Sync>(dst: &mut Vec<T>, src: &[T], block: usize, ranges: &mut Vec<crate::dirty::DirtyRange>) -> usize {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    fn bytes<T>(part: &[T]) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(part.as_ptr().cast::<u8>(), std::mem::size_of_val(part)) }
+    }
+    let common = dst.len().min(src.len());
+    let blocks = common.div_ceil(block);
+    let differs: Vec<AtomicBool> = (0..blocks).map(|_| AtomicBool::new(false)).collect();
+    {
+        let old = &dst[..common];
+        crate::pool::parallel_for(blocks, 256, |first, last| {
+            for (b, flag) in differs.iter().enumerate().take(last).skip(first) {
+                let start = b * block;
+                let end = (start + block).min(common);
+                if bytes(&old[start..end]) != bytes(&src[start..end]) {
+                    flag.store(true, Ordering::Relaxed);
+                }
+            }
+        });
+    }
+    let mut written = 0usize;
+    for (b, flag) in differs.iter().enumerate() {
+        if flag.load(Ordering::Relaxed) {
+            let start = b * block;
+            let end = (start + block).min(common);
+            dst[start..end].copy_from_slice(&src[start..end]);
+            ranges.push(crate::dirty::DirtyRange::new(start as u32, (end - start) as u32));
+            written += end - start;
+        }
+    }
+    if src.len() > common {
+        dst.extend_from_slice(&src[common..]);
+        ranges.push(crate::dirty::DirtyRange::new(common as u32, (src.len() - common) as u32));
+        written += src.len() - common;
+    } else {
+        dst.truncate(common);
+    }
+    written
 }
 
 impl SurfaceRenderCache {
@@ -310,6 +387,80 @@ impl SurfaceRenderCache {
         self.cached_mod_rev = u64::MAX;
         self.dirty_render_full = true;
         self.dirty_render_ranges.clear();
+        self.patch.clear();
+    }
+
+    /// Names the state of the buffers. The generations only grow, so a reader that sent the buffers
+    /// in a state with this signature holds exactly what the cache held then. It keeps the signature
+    /// to tell whether [`Self::patch`] starts from what it last sent.
+    pub fn signature(&self) -> [u64; 6] {
+        [
+            self.cached_geom_gen,
+            self.cached_topo_gen,
+            self.cached_attr_gen,
+            self.cached_mod_rev,
+            self.vertices.len() as u64,
+            self.tri_indices.len() as u64,
+        ]
+    }
+
+    /// The patch that leads from the state with signature `from` to the buffers as they are now.
+    pub fn patch_from(&self, from: [u64; 6]) -> Option<&SurfacePatch> {
+        (self.patch.valid && self.patch.from == from && self.patch.to == self.signature()).then_some(&self.patch)
+    }
+
+    /// Brings a one-to-one sculpt copy up to date after a topology change by writing only what differs
+    /// from the mesh, and records the change in [`Self::patch`]. Returns false when the copy is not
+    /// one-to-one with the mesh, so the caller rebuilds it. The caller stores the new generations and
+    /// then calls [`Self::seal_patch`].
+    fn patch_identity_copy(&mut self, mesh: &Mesh) -> bool {
+        let one_to_one = self.is_identity
+            && self.cached_smooth_sculpt
+            && self.cached_topo_gen != u64::MAX
+            && !self.vertices.is_empty()
+            && self.normal_groups.is_empty()
+            && self.vert_to_render_head.is_empty();
+        if !one_to_one {
+            return false;
+        }
+        // A patch nobody has sent yet is extended, as long as nothing else changed the buffers since.
+        let chained = self.patch.valid && self.patch.to == self.signature();
+        if !chained {
+            self.patch.clear();
+            self.patch.valid = true;
+            self.patch.from = self.signature();
+        }
+        let mut vertex_ranges = std::mem::take(&mut self.patch.vertex_ranges);
+        let mut index_ranges = std::mem::take(&mut self.patch.index_ranges);
+        let src = &mesh.geom.moonshine_vertices[..mesh.geom.vertex_count()];
+        let written_verts = copy_changed_blocks(&mut self.vertices, src, PATCH_VERTEX_BLOCK, &mut vertex_ranges);
+        let written_indices = copy_changed_blocks(&mut self.tri_indices, &mesh.geom.tri_indices, PATCH_INDEX_BLOCK, &mut index_ranges);
+        // Derived from the topology and filled on demand.
+        self.group_tri_offsets.clear();
+        self.group_tris.clear();
+        self.group_vert_offsets.clear();
+        self.group_verts.clear();
+        let vc = self.vertices.len();
+        self.source_verts.truncate(vc);
+        let known = self.source_verts.len();
+        self.source_verts.extend(known as u32..vc as u32);
+        // Past half of either buffer the ranges save nothing over sending it whole.
+        if self.patch.valid && written_verts * 2 < vc.max(1) && written_indices * 2 < self.tri_indices.len().max(1) {
+            crate::dirty::DirtyTracker::coalesce_ranges(&mut vertex_ranges);
+            crate::dirty::DirtyTracker::coalesce_ranges(&mut index_ranges);
+            self.patch.vertex_ranges = vertex_ranges;
+            self.patch.index_ranges = index_ranges;
+        } else {
+            self.patch.clear();
+        }
+        true
+    }
+
+    /// Records the state a patch leads to, once the new generations are stored.
+    fn seal_patch(&mut self) {
+        if self.patch.valid {
+            self.patch.to = self.signature();
+        }
     }
 
     /// Syncs the GPU surface buffer, evaluating enabled `ModifierStack` entries non-destructively
@@ -384,6 +535,9 @@ impl SurfaceRenderCache {
             let touched: usize = dirty_ranges.iter().map(|r| r.count as usize).sum();
             if touched > 0 && touched < vc / 2 {
                 if smooth_sculpt && self.is_identity {
+                    // A patch nobody has sent yet stays exact when the moved vertices are added to it:
+                    // a brush dab between a dynamic topology step and the next frame.
+                    let extend_patch = self.patch.valid && self.patch.to == self.signature();
                     for r in dirty_ranges {
                         let s = (r.start as usize).min(vc);
                         let e = (s + r.count as usize).min(vc);
@@ -394,6 +548,9 @@ impl SurfaceRenderCache {
                         if !self.dirty_render_full {
                             self.dirty_render_ranges
                                 .push(crate::dirty::DirtyRange::new(s as u32, (e - s) as u32));
+                        }
+                        if extend_patch {
+                            self.patch.vertex_ranges.push(crate::dirty::DirtyRange::new(s as u32, (e - s) as u32));
                         }
                         for v in &src_mv[s..e] {
                             self.bounds_min[0] = self.bounds_min[0].min(v.px);
@@ -414,6 +571,10 @@ impl SurfaceRenderCache {
                     }
                     self.cached_geom_gen = ggen;
                     self.cached_attr_gen = agen;
+                    if extend_patch {
+                        crate::dirty::DirtyTracker::coalesce_ranges(&mut self.patch.vertex_ranges);
+                        self.seal_patch();
+                    }
                     return;
                 } else if smooth_sculpt && self.vert_to_render_head.len() == vc {
                     for r in dirty_ranges {
@@ -519,25 +680,38 @@ impl SurfaceRenderCache {
             self.bounds_max = [0.0; 3];
         }
 
+        // A smooth sculpt mesh without UV seams is copied one-to-one. After a topology change, such as a
+        // dynamic topology step, most of that copy is still right: write only what differs.
+        let patched = tc > 0
+            && smooth_sculpt
+            && mesh.attrs.uv0_corner().is_none()
+            && mesh.geom.moonshine_vertices.len() >= vc
+            && self.patch_identity_copy(mesh);
+
         // Full topology/attribute rebuild with UV-seam + 45-degree auto-smooth crease normal splitting.
-        self.vertices.clear();
-        self.source_verts.clear();
-        self.normal_groups.clear();
-        self.normal_group_count = 0;
-        self.tri_indices.clear();
+        if !patched {
+            self.patch.clear();
+            self.vertices.clear();
+            self.source_verts.clear();
+            self.normal_groups.clear();
+            self.normal_group_count = 0;
+            self.tri_indices.clear();
+            self.vert_to_render_head.clear();
+            self.vert_to_render_next.clear();
+            self.group_tri_offsets.clear();
+            self.group_tris.clear();
+            self.group_vert_offsets.clear();
+            self.group_verts.clear();
+            self.is_identity = false;
+        }
         self.tri_material_slots.clear();
-        self.vert_to_render_head.clear();
-        self.vert_to_render_next.clear();
-        self.group_tri_offsets.clear();
-        self.group_tris.clear();
-        self.group_vert_offsets.clear();
-        self.group_verts.clear();
-        self.is_identity = false;
 
         if tc > 0 {
             let src_mv = &mesh.geom.moonshine_vertices;
             let has_corner_uv = mesh.attrs.uv0_corner().is_some();
-            if smooth_sculpt && !has_corner_uv {
+            if patched {
+                // Brought up to date above.
+            } else if smooth_sculpt && !has_corner_uv {
                 // Direct 1:1 identity path for smooth sculpting (0 hashing, O(V) memcpy!).
                 self.vertices.extend_from_slice(src_mv);
                 self.source_verts.extend(0..(vc as u32));
@@ -713,6 +887,7 @@ impl SurfaceRenderCache {
         self.cached_attr_gen = agen;
         self.cached_tri_count = tc;
         self.cached_smooth_sculpt = smooth_sculpt;
+        self.seal_patch();
     }
 
     fn ensure_split_normal_csr(&mut self) {
@@ -2117,6 +2292,136 @@ mod surface_cache_tests {
     use super::*;
     use crate::primitives::make_icosphere;
     use crate::MeshMode;
+
+    /// Buffers of a reader that sends the cache to a graphics card: whole after a rebuild, only the
+    /// patch when the cache offers one that starts from what the reader last sent.
+    #[derive(Default)]
+    struct PatchReader {
+        vertices: Vec<crate::zig_ffi::MoonshineVertex48>,
+        indices: Vec<u32>,
+        signature: [u64; 6],
+        patched: usize,
+        whole: usize,
+        elements_sent: usize,
+    }
+
+    impl PatchReader {
+        fn read(&mut self, cache: &mut SurfaceRenderCache) {
+            if let Some(patch) = cache.patch_from(self.signature) {
+                self.vertices.resize(cache.vertices.len(), Default::default());
+                self.indices.resize(cache.tri_indices.len(), 0);
+                for r in &patch.vertex_ranges {
+                    let (a, b) = (r.start as usize, (r.start + r.count) as usize);
+                    self.vertices[a..b].copy_from_slice(&cache.vertices[a..b]);
+                    self.elements_sent += b - a;
+                }
+                for r in &patch.index_ranges {
+                    let (a, b) = (r.start as usize, (r.start + r.count) as usize);
+                    self.indices[a..b].copy_from_slice(&cache.tri_indices[a..b]);
+                    self.elements_sent += b - a;
+                }
+                self.patched += 1;
+            } else if cache.dirty_render_full {
+                self.vertices.clone_from(&cache.vertices);
+                self.indices.clone_from(&cache.tri_indices);
+                self.whole += 1;
+            } else {
+                for r in &cache.dirty_render_ranges {
+                    let (a, b) = (r.start as usize, (r.start + r.count) as usize);
+                    self.vertices[a..b].copy_from_slice(&cache.vertices[a..b]);
+                }
+            }
+            self.signature = cache.signature();
+            cache.dirty_render_full = false;
+            cache.dirty_render_ranges.clear();
+            cache.patch.clear();
+        }
+    }
+
+    #[test]
+    fn after_dyntopo_steps_a_reader_that_sends_only_the_patch_holds_the_whole_mesh() {
+        use crate::primitives::make_icosphere;
+        use crate::sculpt::{BrushKind, BrushParams, FalloffCurve};
+
+        let mut mesh = make_icosphere(1.0, 5);
+        mesh.geom.recompute_normals_full();
+        mesh.set_mode(crate::MeshMode::Sculpt);
+        mesh.ensure_pbvh(true);
+        let mut cache = SurfaceRenderCache::default();
+        let mut reader = PatchReader::default();
+        // What every caller does: bring the cache up to date, then forget the mesh's moved vertices.
+        let sync = |cache: &mut SurfaceRenderCache, mesh: &mut crate::Mesh| {
+            cache.sync(mesh);
+            mesh.clear_gpu_dirty_ranges();
+        };
+        sync(&mut cache, &mut mesh);
+        reader.read(&mut cache);
+        assert_eq!(reader.whole, 1, "the first read sends the whole mesh");
+
+        let brush = BrushParams { kind: BrushKind::Draw, radius: 0.22, strength: 0.4, falloff: FalloffCurve::Smooth, ..Default::default() };
+        let (mut grew, mut shrank, mut stale, mut extended) = (0, 0, 0, 0);
+        for step in 0..48usize {
+            let angle = step as f32 * 0.21;
+            let center = [angle.sin() * 0.6, 0.25 * (angle * 0.7).cos(), (1.0 - 0.36 * angle.sin().powi(2) - 0.0625 * (angle * 0.7).cos().powi(2)).sqrt()];
+            // Fine detail splits edges, coarse detail on the way back collapses what was split.
+            let detail = if step % 3 == 2 { 0.11 } else { 0.022 };
+            let (tris_before, verts_before) = (mesh.geom.tri_count(), mesh.geom.vertex_count());
+            let topology_before = mesh.dirty.topology_generation;
+            mesh.dyntopo_refine_in_sphere(center, 0.22, detail);
+            grew += usize::from(mesh.geom.tri_count() > tris_before);
+            shrank += usize::from(mesh.geom.vertex_count() < verts_before);
+            let changed = mesh.dirty.topology_generation != topology_before;
+
+            // Every fifth step the cache is brought up to date between the refine and the dab, as an app
+            // does that syncs after each call: the dab's vertices are added to the unread patch.
+            let synced_between = step % 5 == 4;
+            if synced_between {
+                sync(&mut cache, &mut mesh);
+            }
+            mesh.begin_sculpt_stroke(BrushKind::Draw, center);
+            mesh.sculpt_dab(center, center, brush);
+            mesh.end_sculpt_stroke();
+            sync(&mut cache, &mut mesh);
+            if changed {
+                assert!(cache.dirty_render_full, "step {step}: readers that send whole buffers after a topology change must still be told to");
+                extended += usize::from(synced_between && cache.patch_from(reader.signature).is_some());
+            }
+            // Every eleventh step a dab as large as the mesh follows before the reader comes. The cache
+            // then rewrites all vertices, and the patch from before must not be offered.
+            if step % 11 == 10 {
+                mesh.begin_sculpt_stroke(BrushKind::Draw, center);
+                mesh.sculpt_dab(center, center, BrushParams { radius: 3.0, strength: 0.02, ..brush });
+                mesh.end_sculpt_stroke();
+                sync(&mut cache, &mut mesh);
+                assert!(cache.patch_from(reader.signature).is_none(), "step {step}: a patch from before the whole-mesh dab must not be offered");
+                stale += 1;
+            }
+            // Every seventh step two refines pass before the reader comes: their patches are joined.
+            if step % 7 == 6 {
+                mesh.dyntopo_refine_in_sphere([-center[0], center[1], center[2]], 0.22, 0.022);
+                sync(&mut cache, &mut mesh);
+            }
+            reader.read(&mut cache);
+
+            let vc = mesh.geom.vertex_count();
+            assert!(cache.vertices == mesh.geom.moonshine_vertices[..vc], "step {step}: the render copy differs from the mesh");
+            assert!(cache.tri_indices == mesh.geom.tri_indices, "step {step}: the render indices differ from the mesh");
+            assert!(reader.vertices == cache.vertices, "step {step}: the reader's vertices differ after {} patches", reader.patched);
+            assert!(reader.indices == cache.tri_indices, "step {step}: the reader's indices differ after {} patches", reader.patched);
+            assert_eq!(cache.source_verts.len(), vc);
+            assert!(cache.source_verts.iter().enumerate().all(|(i, &v)| v == i as u32), "step {step}: the copy is one-to-one");
+        }
+        assert!(grew >= 10 && shrank >= 5, "the stroke must both split ({grew}) and collapse ({shrank})");
+        assert!(stale >= 4, "stale patches must have been refused, got {stale}");
+        assert!(extended >= 5, "a dab after an unread patch must extend it, got {extended}");
+        assert!(reader.patched >= 30, "most steps must be sent as a patch, got {} of 48 ({} whole)", reader.patched, reader.whole);
+        let whole_mesh = cache.vertices.len() + cache.tri_indices.len();
+        assert!(
+            reader.elements_sent / reader.patched < whole_mesh / 4,
+            "a patch must be a small part of the mesh: {} of {whole_mesh} elements per patch",
+            reader.elements_sent / reader.patched
+        );
+    }
 
     #[test]
     fn edit_mode_local_drag_emits_partial_dirty_ranges_with_exact_split_normals() {
