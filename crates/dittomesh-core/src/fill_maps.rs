@@ -6,6 +6,10 @@ use crate::material_layers::{ProjectionMode, smoothstep01};
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
+/// The longest run of texels sampled together: a row of a tile.
+pub(crate) const SPAN: usize = 64;
+pub(crate) type Lane = [f32; SPAN];
+
 /// Maps as an editor hands them over: 12 bytes per texel at most, decoded where they are sampled.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PackedPbrMaps {
@@ -127,6 +131,63 @@ impl PackedPbrMaps {
             if self.emissive.is_empty() { self.emissive_at(0) } else { bilinear(taps.map(|i| self.emissive_at(i)), tx, ty) },
         ]
     }
+
+    /// [`Self::sample_wrap`] for a run of texels, with the same results.
+    fn sample_lanes(&self, u: &Lane, v: &Lane, len: usize, out: &mut [&mut Lane; 10]) {
+        let (left, right, tx) = neighbor_lanes(u, self.width);
+        let (top, bottom, ty) = neighbor_lanes(v, self.height);
+        // Maps as detailed as the texture are read texel by texel.
+        let exact = tx[..len].iter().chain(&ty[..len]).fold(true, |exact, &t| exact & (t == 0.0));
+        let at = |rows: &[u32; SPAN], columns: &[u32; SPAN]| {
+            let mut at = [0; SPAN];
+            for s in 0..len {
+                at[s] = rows[s] as usize * self.width as usize + columns[s] as usize;
+            }
+            at
+        };
+        let taps = [at(&top, &left), at(&top, &right), at(&bottom, &left), at(&bottom, &right)];
+        let [r, g, b, ao, roughness, metallic, height, er, eg, eb] = out;
+        let lut = srgb_to_linear();
+        let lay = |map: &[u32], channels: &mut [(&mut Lane, u32)], decode: &dyn Fn(&[u32; SPAN], u32, &mut Lane)| {
+            let fetch = |at: &[usize; SPAN]| {
+                let mut texels = [0; SPAN];
+                texels[..len].iter_mut().zip(at).for_each(|(texel, &at)| *texel = map[at]);
+                texels
+            };
+            let first = fetch(&taps[0]);
+            if exact {
+                channels.iter_mut().for_each(|(lane, shift)| decode(&first, *shift, lane));
+                return;
+            }
+            let texels = [first, fetch(&taps[1]), fetch(&taps[2]), fetch(&taps[3])];
+            for (lane, shift) in channels {
+                let mut corners = [[0.0; SPAN]; 4];
+                corners.iter_mut().zip(&texels).for_each(|(corner, texels)| decode(texels, *shift, corner));
+                let [c00, c10, c01, c11] = &corners;
+                for s in 0..SPAN {
+                    let a = c00[s] + (c10[s] - c00[s]) * tx[s];
+                    let b = c01[s] + (c11[s] - c01[s]) * tx[s];
+                    lane[s] = a + (b - a) * ty[s];
+                }
+            }
+        };
+        let linear = |texels: &[u32; SPAN], shift: u32, lane: &mut Lane| {
+            lane.iter_mut().zip(texels).for_each(|(value, texel)| *value = byte(texel >> shift));
+        };
+        lay(&self.base, &mut [(r, 16), (g, 8), (b, 0)], &|texels, shift, lane| {
+            lane.iter_mut().zip(texels).for_each(|(value, texel)| *value = lut[(texel >> shift & 0xFF) as usize]);
+        });
+        if self.aorm.is_empty() {
+            [ao, roughness, metallic, height].into_iter().zip(self.aorm_at(0)).for_each(|(lane, value)| lane.fill(value));
+        } else {
+            lay(&self.aorm, &mut [(ao, 16), (roughness, 8), (metallic, 0), (height, 24)], &linear);
+        }
+        if self.emissive.is_empty() {
+            [er, eg, eb].into_iter().zip(self.emissive_at(0)).for_each(|(lane, value)| lane.fill(value));
+        } else {
+            lay(&self.emissive, &mut [(er, 16), (eg, 8), (eb, 0)], &linear);
+        }
+    }
 }
 
 fn srgb_to_linear() -> &'static [f32; 256] {
@@ -147,6 +208,30 @@ fn neighbors(coordinate: f32, size: u32) -> (usize, usize, f32) {
     (wrap(first), wrap(first + 1), at - below)
 }
 
+/// [`neighbors`] for a run of texels.
+fn neighbor_lanes(coordinates: &Lane, size: u32) -> ([u32; SPAN], [u32; SPAN], Lane) {
+    let (mut first, mut second, mut between) = ([0; SPAN], [0; SPAN], [0.0; SPAN]);
+    let last = size as i32 - 1;
+    let wrap = |i: i32| if i < 0 { last } else if i > last { i - last - 1 } else { i } as u32;
+    for s in 0..SPAN {
+        // Same as `rem_euclid(1.0)`.
+        let rest = coordinates[s] - coordinates[s].trunc();
+        let at = (if rest < 0.0 { rest + 1.0 } else { rest }) * size as f32 - 0.5;
+        let below = at.floor();
+        first[s] = wrap(below as i32);
+        second[s] = wrap(below as i32 + 1);
+        between[s] = at - below;
+    }
+    (first, second, between)
+}
+
+/// Whether a coordinate lies where a tile blends into the next one.
+#[inline]
+fn near_edge(coordinate: f32, edge_blend: f32) -> bool {
+    let within = coordinate.rem_euclid(1.0);
+    within.min(1.0 - within) < edge_blend.clamp(0.0, 0.45)
+}
+
 #[inline]
 fn bilinear([c00, c10, c01, c11]: [[f32; 4]; 4], tx: f32, ty: f32) -> [f32; 4] {
     std::array::from_fn(|k| {
@@ -158,7 +243,8 @@ fn bilinear([c00, c10, c01, c11]: [[f32; 4]; 4], tx: f32, ty: f32) -> [f32; 4] {
 
 #[inline]
 fn byte(v: u32) -> f32 {
-    (v & 0xFF) as f32 * (1.0 / 255.0)
+    // As a signed number, which converts in one step.
+    (v & 0xFF) as i32 as f32 * (1.0 / 255.0)
 }
 
 fn expand([base_color, [ao, roughness, metallic, height], emissive]: [[f32; 4]; 3]) -> FillTexel {
@@ -339,24 +425,31 @@ impl<'a> FillSampler<'a> {
         matches!(self.maps, FillMaps::Packed(_)) && !triplanar
     }
 
-    /// Samples the texels from column `x0` of row `y` on, and gives `write` those that it `wants`:
-    /// the base color, then AO, roughness, metallic and height, then the glow.
-    #[inline]
-    pub fn row(&self, y: usize, x0: usize, len: usize, wants: impl Fn(usize) -> bool, mut write: impl FnMut(usize, [[f32; 4]; 3])) {
+    /// Samples the `len` texels from column `x0` of row `y` on, into one lane per channel:
+    /// red, green, blue, AO, roughness, metallic, height, and the glow's red, green and blue.
+    pub fn row(&self, y: usize, x0: usize, len: usize, mut out: [&mut Lane; 10]) {
         let FillMaps::Packed(maps) = self.maps else { return };
         let (tw, th) = self.tile;
-        let (mut x, tile_y) = (x0 % tw, y % th);
+        let tile_y = y % th;
+        let (mut u, mut v) = ([0.0; SPAN], [0.0; SPAN]);
         for s in 0..len {
-            if wants(s) {
-                let (u, v) = self.projected(y * self.width + x0 + s).unwrap_or_else(|| self.centre(x, tile_y));
-                let (u, v) = self.transform(u, v);
-                let [base, aorm, [r, g, b, _]] = sample_seamless(u, v, self.edge_blend, |u, v| maps.sample_wrap(u, v));
-                write(s, [base, aorm, [r + self.emissive[0], g + self.emissive[1], b + self.emissive[2], 1.0]]);
+            (u[s], v[s]) = self.projected(y * self.width + x0 + s).unwrap_or_else(|| self.centre((x0 + s) % tw, tile_y));
+        }
+        for s in 0..SPAN {
+            (u[s], v[s]) = self.transform(u[s], v[s]);
+        }
+        if self.edge_blend > 1e-4 && (0..len).any(|s| near_edge(u[s], self.edge_blend) | near_edge(v[s], self.edge_blend)) {
+            for s in 0..len {
+                let [[r, g, b, _], aorm, [er, eg, eb, _]] = sample_seamless(u[s], v[s], self.edge_blend, |u, v| maps.sample_wrap(u, v));
+                for (lane, value) in out.iter_mut().zip([r, g, b].into_iter().chain(aorm).chain([er, eg, eb])) {
+                    lane[s] = value;
+                }
             }
-            x += 1;
-            if x == tw {
-                x = 0;
-            }
+        } else {
+            maps.sample_lanes(&u, &v, len, &mut out);
+        }
+        for (lane, glow) in out[7..].iter_mut().zip(self.emissive) {
+            lane.iter_mut().for_each(|value| *value += glow);
         }
     }
 

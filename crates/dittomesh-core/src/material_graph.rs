@@ -924,7 +924,8 @@ fn hash3_f32(ix: i32, iy: i32, iz: i32, seed: u32) -> f32 {
             ^ (iz as u32).wrapping_mul(2_147_483_647)
             ^ seed.wrapping_mul(1_597_334_677),
     );
-    (h & 0x00FF_FFFF) as f32 * (1.0 / 16_777_216.0)
+    // As a signed number, which converts in one step.
+    (h & 0x00FF_FFFF) as i32 as f32 * (1.0 / 16_777_216.0)
 }
 
 #[inline]
@@ -960,45 +961,35 @@ pub fn perlin_2d_tileable(u: f32, v: f32, period: u32, seed: u32) -> f32 {
     ((nx0 + (nx1 - nx0) * sy) * 0.7071 + 0.5).clamp(0.0, 1.0)
 }
 
-/// Seamless 3D value/gradient FBM noise (used by Triplanar Smart Masks & 3D Grunge!).
+/// Seamless 3D value noise in several octaves, for smart masks and grunge, at `N` points given as one array per axis.
 #[inline]
-pub fn fbm_3d(pos: [f32; 3], scale: f32, octaves: u32, seed: u32) -> f32 {
+pub fn fbm_3d<const N: usize>([x, y, z]: &[[f32; N]; 3], scale: f32, octaves: u32, seed: u32) -> [f32; N] {
     let mut amp = 0.5f32;
     let mut freq = scale.max(1e-4);
-    let mut sum = 0.0f32;
+    let mut sum = [0.0f32; N];
     let mut norm = 0.0f32;
     for oct in 0..octaves.clamp(1, 8) {
-        let px = pos[0] * freq;
-        let py = pos[1] * freq;
-        let pz = pos[2] * freq;
-        let ix = px.floor() as i32;
-        let iy = py.floor() as i32;
-        let iz = pz.floor() as i32;
-        let fx = fade5(px - ix as f32);
-        let fy = fade5(py - iy as f32);
-        let fz = fade5(pz - iz as f32);
-        let s = seed.wrapping_add(oct.wrapping_mul(1013));
-        let c000 = hash3_f32(ix, iy, iz, s);
-        let c100 = hash3_f32(ix + 1, iy, iz, s);
-        let c010 = hash3_f32(ix, iy + 1, iz, s);
-        let c110 = hash3_f32(ix + 1, iy + 1, iz, s);
-        let c001 = hash3_f32(ix, iy, iz + 1, s);
-        let c101 = hash3_f32(ix + 1, iy, iz + 1, s);
-        let c011 = hash3_f32(ix, iy + 1, iz + 1, s);
-        let c111 = hash3_f32(ix + 1, iy + 1, iz + 1, s);
-        let x00 = c000 + (c100 - c000) * fx;
-        let x10 = c010 + (c110 - c010) * fx;
-        let x01 = c001 + (c101 - c001) * fx;
-        let x11 = c011 + (c111 - c011) * fx;
-        let y0 = x00 + (x10 - x00) * fy;
-        let y1 = x01 + (x11 - x01) * fy;
-        let val = y0 + (y1 - y0) * fz;
-        sum += val * amp;
+        let salt = seed.wrapping_add(oct.wrapping_mul(1013));
+        for s in 0..N {
+            sum[s] += value_noise_3d([x[s] * freq, y[s] * freq, z[s] * freq], salt) * amp;
+        }
         norm += amp;
         amp *= 0.5;
         freq *= 2.0;
     }
-    (sum / norm.max(1e-6)).clamp(0.0, 1.0)
+    sum.map(|sum| (sum / norm.max(1e-6)).clamp(0.0, 1.0))
+}
+
+#[inline(always)]
+fn value_noise_3d([px, py, pz]: [f32; 3], seed: u32) -> f32 {
+    let (bx, by, bz) = (px.floor(), py.floor(), pz.floor());
+    let (ix, iy, iz) = (bx as i32, by as i32, bz as i32);
+    let (fx, fy, fz) = (fade5(px - bx), fade5(py - by), fade5(pz - bz));
+    let corner = |x: i32, y: i32, z: i32| hash3_f32(ix.wrapping_add(x), iy.wrapping_add(y), iz.wrapping_add(z), seed);
+    let mix = |a: f32, b: f32, t: f32| a + (b - a) * t;
+    let edge = |y: i32, z: i32| mix(corner(0, y, z), corner(1, y, z), fx);
+    let face = |z: i32| mix(edge(0, z), edge(1, z), fy);
+    mix(face(0), face(1), fz)
 }
 
 // ============================================================================
@@ -2707,6 +2698,46 @@ pub fn eval_height_to_normal_and_blend_rnm_rects(src: &Tex2D, dst_normal: &mut T
     eval_height_to_normal_and_blend_rnm_rects_masked(src, dst_normal, rects, strength, None);
 }
 
+/// Texels that [`shade_slopes`] shades at once.
+const SLOPE_SPAN: usize = 64;
+
+/// Bends normals by the slope of the heights in the rows above, at and below them, which start one texel earlier.
+fn shade_slopes<const N: usize>(near: &[[f32; SLOPE_SPAN + 2]; 3], shown: &[bool; SLOPE_SPAN], strength: f32, normals: &mut [[f32; N]]) {
+    let mut base = [[0.0f32; SLOPE_SPAN]; 3];
+    for (s, normal) in normals.iter().enumerate().take(SLOPE_SPAN) {
+        (base[0][s], base[1][s], base[2][s]) = (normal[0], normal[1], normal[2]);
+    }
+    let [above, at, below] = near;
+    let mut out = base;
+    for s in 0..SLOPE_SPAN {
+        let (l, m, r) = (s, s + 1, s + 2);
+        let dx = (3.0 * above[r] + 10.0 * at[r] + 3.0 * below[r]) - (3.0 * above[l] + 10.0 * at[l] + 3.0 * below[l]);
+        let dy = (3.0 * below[l] + 10.0 * below[m] + 3.0 * below[r]) - (3.0 * above[l] + 10.0 * above[m] + 3.0 * above[r]);
+        let sloped = shown[s] & ((dx.abs() > 1e-7) | (dy.abs() > 1e-7));
+        let (nx, ny) = (-dx * strength, -dy * strength);
+        let inv_len = 1.0 / (nx * nx + ny * ny + 1.0).sqrt().max(1e-6);
+        let [bx, by, bz] = [base[0][s], base[1][s], base[2][s]];
+        // On a flat normal the blend below gives the slope itself.
+        let flat = (inv_len >= 0.05) & ((bx - 0.5).abs() <= 1e-6) & ((by - 0.5).abs() <= 1e-6) & ((bz - 1.0).abs() <= 1e-6);
+        let half = 0.5 * inv_len;
+        let slope = [nx * half + 0.5, ny * half + 0.5, half + 0.5];
+        // Reoriented normal mapping.
+        let (ux, uy, uz) = (-nx * inv_len, -ny * inv_len, inv_len);
+        let (tx, ty, tz) = (bx * 2.0 - 1.0, by * 2.0 - 1.0, (bz * 2.0 - 1.0) + 1.0);
+        let scale = (tx * ux + ty * uy + tz * uz) * (1.0 / tz.max(1e-5));
+        let (rx, ry, rz) = (tx * scale - ux, ty * scale - uy, (tz * scale - uz).max(0.05));
+        let inv_rl = 0.5 / (rx * rx + ry * ry + rz * rz).sqrt().max(1e-6);
+        let bent = [rx * inv_rl + 0.5, ry * inv_rl + 0.5, rz * inv_rl + 0.5];
+        for k in 0..3 {
+            let shaded = if flat { slope[k] } else { bent[k] };
+            out[k][s] = if sloped { shaded } else { base[k][s] };
+        }
+    }
+    for (s, normal) in normals.iter_mut().enumerate().take(SLOPE_SPAN) {
+        normal[..3].copy_from_slice(&[out[0][s], out[1][s], out[2][s]]);
+    }
+}
+
 /// Masked variant of `eval_height_to_normal_and_blend_rnm_rects`: when `inside_mask` (`len == w * h`) is
 /// provided, skips non-island pixels (`inside_mask[i] == 0`, i.e. UV gutters overwritten by post-pad and empty
 /// background beyond gutters that would otherwise synthesize spurious normal cliffs from pre-padded gutter height).
@@ -2722,7 +2753,6 @@ pub fn eval_height_to_normal_and_blend_rnm_rects_masked<const H: usize, const N:
     if w == 0 || h == 0 || rects.is_empty() {
         return;
     }
-    let mask_p = inside_mask.filter(|m| m.len() == w * h).map_or(0usize, |m| m.as_ptr() as usize);
     let src_data = &src.data;
     let dst_p = dst_normal.data.as_mut_ptr() as usize;
     let st = strength * 0.25;
@@ -2732,133 +2762,27 @@ pub fn eval_height_to_normal_and_blend_rnm_rects_masked<const H: usize, const N:
         return;
     }
 
-    let src_p = src_data.as_ptr() as usize;
-    let process_row = |y: usize, x0: usize, x1: usize, dptr: *mut [f32; N]| unsafe {
-        if x0 >= x1 {
-            return;
-        }
-        let sptr = src_p as *const [f32; H];
-        let mptr = mask_p as *const u8;
-        let ym1 = if y == 0 { h - 1 } else { y - 1 };
-        let yp1 = if y + 1 >= h { 0 } else { y + 1 };
-        let row_m = ym1 * w;
-        let row = y * w;
-        let row_p = yp1 * w;
-
-        #[inline(always)]
-        unsafe fn shade_pixel<const N: usize>(
-            dx: f32,
-            dy: f32,
-            st: f32,
-            dst_slot: *mut [f32; N],
-        ) {
-            if dx.abs() <= 1e-7 && dy.abs() <= 1e-7 {
-                return;
+    let mask = inside_mask.filter(|m| m.len() == w * h);
+    let process_row = |y: usize, x0: usize, x1: usize, dptr: *mut [f32; N]| {
+        let row = |y: usize| &src_data[y * w..(y + 1) * w];
+        let rows = [row(if y == 0 { h - 1 } else { y - 1 }), row(y), row(if y + 1 >= h { 0 } else { y + 1 })];
+        for from in (x0..x1).step_by(SLOPE_SPAN) {
+            let len = (x1 - from).min(SLOPE_SPAN);
+            // The heights around the run. The texture repeats.
+            let near = rows.map(|row| {
+                let mut near = [0.0; SLOPE_SPAN + 2];
+                near[0] = row[if from == 0 { w - 1 } else { from - 1 }][0];
+                near[1..=len].iter_mut().zip(&row[from..from + len]).for_each(|(near, px)| *near = px[0]);
+                near[len + 1] = row[if from + len >= w { 0 } else { from + len }][0];
+                near
+            });
+            let mut shown = [true; SLOPE_SPAN];
+            if let Some(mask) = mask {
+                shown.iter_mut().zip(&mask[y * w + from..][..len]).for_each(|(shown, inside)| *shown = *inside != 0);
             }
-            let nx = -dx * st;
-            let ny = -dy * st;
-            let inv_len = 1.0 / (nx * nx + ny * ny + 1.0).sqrt().max(1e-6);
-            let base = unsafe { *dst_slot };
-            // Exact RNM identity fast-path when base normal is flat tangent [0.5, 0.5, 1.0]:
-            // avoids the second sqrt, division, and 15 FLOPs with identical output!
-            if inv_len >= 0.05
-                && (base[0] - 0.5).abs() <= 1e-6
-                && (base[1] - 0.5).abs() <= 1e-6
-                && (base[2] - 1.0).abs() <= 1e-6
-            {
-                let half_inv = 0.5 * inv_len;
-                unsafe {
-                    (&mut *dst_slot)[..3].copy_from_slice(&[nx * half_inv + 0.5, ny * half_inv + 0.5, half_inv + 0.5]);
-                }
-                return;
-            }
-            let ux = -nx * inv_len;
-            let uy = -ny * inv_len;
-            let uz = inv_len;
-            let tx = base[0] * 2.0 - 1.0;
-            let ty = base[1] * 2.0 - 1.0;
-            let tz = (base[2] * 2.0 - 1.0) + 1.0;
-            let inv_tz = 1.0 / tz.max(1e-5);
-            let dot = tx * ux + ty * uy + tz * uz;
-            let scale = dot * inv_tz;
-            let rx = tx * scale - ux;
-            let ry = ty * scale - uy;
-            let rz = (tz * scale - uz).max(0.05);
-            let inv_rl = 0.5 / (rx * rx + ry * ry + rz * rz).sqrt().max(1e-6);
-            unsafe {
-                (&mut *dst_slot)[..3].copy_from_slice(&[rx * inv_rl + 0.5, ry * inv_rl + 0.5, rz * inv_rl + 0.5]);
-            }
-        }
-
-        // Handle x == 0 wrap border pixel if included.
-        let mut x_cur = x0;
-        if x_cur == 0 {
-            if mptr.is_null() || *mptr.add(row) != 0 {
-                let xm1 = w - 1;
-                let xp1 = if w > 1 { 1 } else { 0 };
-                let tl = (*sptr.add(row_m + xm1))[0];
-                let t = (*sptr.add(row_m))[0];
-                let tr = (*sptr.add(row_m + xp1))[0];
-                let l = (*sptr.add(row + xm1))[0];
-                let r = (*sptr.add(row + xp1))[0];
-                let bl = (*sptr.add(row_p + xm1))[0];
-                let b = (*sptr.add(row_p))[0];
-                let br = (*sptr.add(row_p + xp1))[0];
-                let dx = (3.0 * tr + 10.0 * r + 3.0 * br) - (3.0 * tl + 10.0 * l + 3.0 * bl);
-                let dy = (3.0 * bl + 10.0 * b + 3.0 * br) - (3.0 * tl + 10.0 * t + 3.0 * tr);
-                shade_pixel(dx, dy, st, dptr.add(row));
-            }
-            x_cur = 1;
-        }
-        // Sliding 3-column window across interior x in [x_cur .. x_end_int]:
-        // only 3 loads/pixel instead of 8 loads/pixel (2.67x less memory traffic, zero branches!).
-        let x_end_int = x1.min(w.saturating_sub(1));
-        if x_cur < x_end_int {
-            let mut tl = (*sptr.add(row_m + x_cur - 1))[0];
-            let mut l = (*sptr.add(row + x_cur - 1))[0];
-            let mut bl = (*sptr.add(row_p + x_cur - 1))[0];
-            let mut t = (*sptr.add(row_m + x_cur))[0];
-            let mut c = (*sptr.add(row + x_cur))[0];
-            let mut b = (*sptr.add(row_p + x_cur))[0];
-            for x in x_cur..x_end_int {
-                let xp1 = x + 1;
-                let tr = (*sptr.add(row_m + xp1))[0];
-                let r = (*sptr.add(row + xp1))[0];
-                let br = (*sptr.add(row_p + xp1))[0];
-                if mptr.is_null() || *mptr.add(row + x) != 0 {
-                    let dx = (3.0 * tr + 10.0 * r + 3.0 * br) - (3.0 * tl + 10.0 * l + 3.0 * bl);
-                    let dy = (3.0 * bl + 10.0 * b + 3.0 * br) - (3.0 * tl + 10.0 * t + 3.0 * tr);
-                    if dx.abs() > 1e-7 || dy.abs() > 1e-7 {
-                        shade_pixel(dx, dy, st, dptr.add(row + x));
-                    }
-                }
-                tl = t;
-                l = c;
-                bl = b;
-                t = tr;
-                c = r;
-                b = br;
-            }
-            x_cur = x_end_int;
-        }
-        // Handle x == w - 1 wrap border pixel if included.
-        if x_cur < x1 {
-            let x = x_cur;
-            if mptr.is_null() || *mptr.add(row + x) != 0 {
-                let xm1 = if x == 0 { w - 1 } else { x - 1 };
-                let xp1 = if x + 1 >= w { 0 } else { x + 1 };
-                let tl = (*sptr.add(row_m + xm1))[0];
-                let t = (*sptr.add(row_m + x))[0];
-                let tr = (*sptr.add(row_m + xp1))[0];
-                let l = (*sptr.add(row + xm1))[0];
-                let r = (*sptr.add(row + xp1))[0];
-                let bl = (*sptr.add(row_p + xm1))[0];
-                let b = (*sptr.add(row_p + x))[0];
-                let br = (*sptr.add(row_p + xp1))[0];
-                let dx = (3.0 * tr + 10.0 * r + 3.0 * br) - (3.0 * tl + 10.0 * l + 3.0 * bl);
-                let dy = (3.0 * bl + 10.0 * b + 3.0 * br) - (3.0 * tl + 10.0 * t + 3.0 * tr);
-                shade_pixel(dx, dy, st, dptr.add(row + x));
-            }
+            // SAFETY: the run lies within the normals, and each row of a rectangle is given to one thread.
+            let normals = unsafe { std::slice::from_raw_parts_mut(dptr.add(y * w + from), len) };
+            shade_slopes(&near, &shown, st, normals);
         }
     };
 

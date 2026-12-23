@@ -1,10 +1,7 @@
 //! Editable descriptions of a layer's mask effects, and the generators that read more than one baked map.
 
-use std::collections::HashMap;
-
-use crate::material_graph::{LayerBlendMode, MeshMapKind, SlopeBlurMode, Tex2D, fbm_3d};
+use crate::material_graph::{LayerBlendMode, MeshMapKind, SlopeBlurMode, Tex2D};
 use crate::material_layers::{AnchorChannel, LayerFilter, MaskEffect, MaskEffectOp, MaterialLayerStack};
-use crate::pool::parallel_for;
 
 /// How far from the edge of a UV island the position map measures, as a share of the texture's width.
 pub const UV_EDGE_REACH: f32 = 1.0 / 16.0;
@@ -301,108 +298,10 @@ fn resized(map: &Tex2D, width: u32, height: u32) -> Tex2D {
     out
 }
 
-/// `value` scaled so that `balance` of its range is covered, with a slope that narrows as `contrast` grows.
-fn threshold(value: f32, balance: f32, contrast: f32) -> f32 {
-    let half = (1.0 - contrast.clamp(0.01, 0.999)) * 0.5;
-    ((value - (1.0 - balance.clamp(0.0, 1.0) - half)) / (2.0 * half)).clamp(0.0, 1.0)
-}
-
-fn smooth(value: f32) -> f32 {
-    let t = value.clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
-
-/// Evaluates the generators of this module. Every one is empty until the maps it reads are baked.
-pub(crate) fn eval_surface_generator(op: &MaskEffectOp, w: u32, h: u32, maps: &HashMap<MeshMapKind, Tex2D>) -> Tex2D {
-    let map = |kind| maps.get(&kind).map(|map| map.data.as_slice());
-    let position = map(MeshMapKind::Position);
-    let at = |i: usize| position.map_or([0.0; 3], |p| [p[i][0], p[i][1], p[i][2]]);
-    let broken = |value: f32, i: usize, amount: f32, scale: f32, seed: u32| {
-        if amount <= 1e-4 { value } else { (value + (fbm_3d(at(i), scale, 4, seed) - 0.5) * amount).clamp(0.0, 1.0) }
-    };
-    let flip = |value: f32, invert: bool| if invert { 1.0 - value } else { value };
-    match *op {
-        MaskEffectOp::ThicknessGenerator { balance, contrast, invert, grunge_amount, grunge_scale, seed } => {
-            let Some(thickness) = map(MeshMapKind::Thickness) else { return Tex2D::new_gray(w, h, 0.0) };
-            fill(w, h, |i| {
-                // Half the size of the object is already as thick as a solid part gets.
-                let thin = flip(1.0 - (thickness[i][0] * 2.0).min(1.0), invert);
-                threshold(broken(thin, i, grunge_amount, grunge_scale, seed), balance, contrast)
-            })
-        }
-        MaskEffectOp::RunoffGenerator { balance, contrast, scale, length, crevices, seed } => {
-            let (Some(_), Some(normal)) = (position, map(MeshMapKind::WorldNormal)) else {
-                return Tex2D::new_gray(w, h, 0.0);
-            };
-            let occlusion = map(MeshMapKind::AmbientOcclusion);
-            // Noise that changes this much slower going down than going around runs down the surface.
-            let stretch = 0.5 - 0.48 * length;
-            fill(w, h, |i| {
-                let [x, y, z] = at(i);
-                let wander = (fbm_3d([x, y, z], scale * 0.5, 2, seed ^ 0x5bd1) - 0.5) * 0.6 / scale;
-                let streak = fbm_3d([x + wander, y * stretch, z - wander], scale, 3, seed);
-                let up = normal[i][1] * 2.0 - 1.0;
-                let steep = smooth((1.0 - up * up) * 1.6);
-                let sheltered = occlusion.map_or(0.0, |ao| smooth((1.0 - ao[i][0]) * 2.0));
-                threshold(streak * (1.0 - crevices + crevices * sheltered), balance, contrast) * steep
-            })
-        }
-        MaskEffectOp::GradientGenerator { direction, start, end, invert } => {
-            if position.is_none() {
-                return Tex2D::new_gray(w, h, 0.0);
-            }
-            let length = direction.map(|d| d * d).iter().sum::<f32>().sqrt().max(1e-6);
-            let direction = direction.map(|d| d / length);
-            // The gradient runs between the two corners of the object's bounds that lie farthest along it.
-            let reach = direction.map(f32::abs).iter().sum::<f32>();
-            fill(w, h, |i| {
-                let p = at(i);
-                let along = (0..3).map(|k| (p[k] - 0.5) * direction[k]).sum::<f32>() / reach + 0.5;
-                let span = end - start;
-                let value = if span.abs() < 1e-5 { f32::from(u8::from(along >= start)) } else { (along - start) / span };
-                flip(value.clamp(0.0, 1.0), invert)
-            })
-        }
-        MaskEffectOp::DistanceGenerator { center, radius, softness, invert } => {
-            if position.is_none() {
-                return Tex2D::new_gray(w, h, 0.0);
-            }
-            fill(w, h, |i| {
-                let p = at(i);
-                let distance = (0..3).map(|k| (p[k] - center[k]).powi(2)).sum::<f32>().sqrt();
-                let fade = (radius * softness).max(1e-4);
-                flip(smooth((radius - distance) / fade), invert)
-            })
-        }
-        MaskEffectOp::UvEdgeGenerator { width, softness, invert, grunge_amount, grunge_scale, seed } => {
-            let Some(position) = position else { return Tex2D::new_gray(w, h, 0.0) };
-            let width = width / UV_EDGE_REACH;
-            fill(w, h, |i| {
-                let reach = width * broken(1.0, i, grunge_amount * 2.0, grunge_scale, seed);
-                let fade = (reach * softness).max(1e-3);
-                flip(((reach - position[i][3]) / fade).clamp(0.0, 1.0), invert)
-            })
-        }
-        _ => Tex2D::new_gray(w, h, 0.0),
-    }
-}
-
-fn fill(w: u32, h: u32, value: impl Fn(usize) -> f32 + Sync) -> Tex2D {
-    let mut out = Tex2D::new_gray(w, h, 0.0);
-    let texels = out.data.as_mut_ptr() as usize;
-    parallel_for(out.data.len(), 4096, |start, end| {
-        for i in start..end {
-            let v = value(i);
-            // SAFETY: every texel belongs to the one call whose range holds it.
-            unsafe { *(texels as *mut [f32; 4]).add(i) = [v, v, v, 1.0] };
-        }
-    });
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
     use crate::material_layers::bake_mesh_maps;
     use crate::scene::Mesh;
     use crate::primitives::{make_cube, make_uv_sphere};

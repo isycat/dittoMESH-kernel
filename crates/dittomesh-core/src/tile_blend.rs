@@ -131,7 +131,7 @@ impl Rules {
         let opacity = self.opacity[group as usize];
         let settle = |alpha: f32, own: f32| {
             let weight = (opacity * alpha * own).clamp(0.0, 1.0);
-            if alpha > FAINT && weight > FAINT { weight } else { 0.0 }
+            if (alpha > FAINT) & (weight > FAINT) { weight } else { 0.0 }
         };
         match own {
             Some(own) => weights.iter_mut().zip(own).for_each(|(w, own)| *w = settle(*w, own[3])),
@@ -143,7 +143,7 @@ impl Rules {
     #[inline]
     fn weight(&self, group: Group, alpha: f32, own: f32) -> f32 {
         let weight = (self.opacity[group as usize] * alpha * own).clamp(0.0, 1.0);
-        if alpha > FAINT && weight > FAINT { weight } else { 0.0 }
+        if (alpha > FAINT) & (weight > FAINT) { weight } else { 0.0 }
     }
 }
 
@@ -171,12 +171,22 @@ impl Source {
     }
 
     fn weigh_evenly(&mut self, rules: &Rules, mask: Option<&[[f32; 1]]>, len: usize) {
-        for (group, lane) in self.weights.iter_mut().enumerate() {
+        for group in 0..GROUPS {
             let opacity = rules.opacity[group];
-            for (s, weight) in lane[..len].iter_mut().enumerate() {
-                let mask = mask.map_or(1.0, |mask| mask[s][0]);
-                let value = (opacity * mask).clamp(0.0, 1.0);
-                *weight = if mask > FAINT && value > FAINT { value } else { 0.0 };
+            let (done, rest) = self.weights.split_at_mut(group);
+            let lane = &mut rest[0][..len];
+            // Most layers have one opacity for all groups.
+            if let Some(same) = (0..group).find(|&before| rules.opacity[before] == opacity) {
+                lane.copy_from_slice(&done[same][..len]);
+                continue;
+            }
+            let weight = |mask: f32| {
+                let weight = (opacity * mask).clamp(0.0, 1.0);
+                if (mask > FAINT) & (weight > FAINT) { weight } else { 0.0 }
+            };
+            match mask {
+                Some(mask) => lane.iter_mut().zip(mask).for_each(|(w, mask)| *w = weight(mask[0])),
+                None => lane.fill(weight(1.0)),
             }
         }
     }
@@ -210,7 +220,7 @@ impl Row {
         let len = self.len;
         let weights = |group: Group| {
             let lane = &source.weights[group as usize][..len];
-            (rules.on[group as usize] && lane.iter().any(|&w| w > 0.0)).then_some(lane)
+            (rules.on[group as usize] && any_above_zero(lane)).then_some(lane)
         };
         if let Some(w) = weights(Group::Base) {
             blend_planes(self.planes::<3>(BASE), source, BASE, w, rules.mode[Group::Base as usize], rules.hdr);
@@ -238,6 +248,12 @@ impl Row {
             blend_planes(self.planes::<3>(EMISSIVE), source, EMISSIVE, w, rules.mode[Group::Emissive as usize], true);
         }
     }
+}
+
+/// Without an early exit, so that it takes a few wide steps.
+#[inline]
+fn any_above_zero(weights: &[f32]) -> bool {
+    weights.iter().fold(false, |any, &weight| any | (weight > 0.0))
 }
 
 #[inline]
@@ -540,15 +556,11 @@ impl Piece {
             };
             self.for_spans_from(flat, |span, row, source| {
                 let mask = mask_row(span);
-                let shows = |s: usize| mask.is_none_or(|mask| mask[s][0] > FAINT);
-                if !(0..row.len).any(shows) {
+                if mask.is_some_and(|mask| !mask.iter().any(|[shown]| *shown > FAINT)) {
                     return;
                 }
-                sampler.row(span.y, span.x0, row.len, shows, |s, [[r, g, b, _], [ao, roughness, metallic, height], [er, eg, eb, _]]| {
-                    source.set(BASE, s, [r, g, b]);
-                    source.set(METALLIC, s, [metallic, roughness, height, ao]);
-                    source.set(EMISSIVE, s, [er, eg, eb]);
-                });
+                let [r, g, b, _, metallic, roughness, height, ao, _, _, _, er, eg, eb] = &mut source.planes;
+                sampler.row(span.y, span.x0, row.len, [r, g, b, ao, roughness, metallic, height, er, eg, eb]);
                 source.weigh_evenly(&rules, mask, row.len);
                 row.blend(source, &rules);
             });
@@ -629,7 +641,7 @@ impl Piece {
                 let texels = plane.row(y, x0, x1);
                 let weights = &mut source.weights[group as usize][..row.len];
                 rules.weigh(group, weights, mask, cover, texels.colors().filter(|_| own));
-                if weights.iter().any(|&weight| weight > 0.0) {
+                if any_above_zero(weights) {
                     for k in 0..count {
                         let lane = &mut source.planes[first + k][..row.len];
                         texels.zip(lane, component + k, |value, texel| *value = texel);
@@ -884,8 +896,11 @@ impl Canvas {
 
     fn colors(&self, rect: Rect, dst: usize, [r, g, b]: [&[f32]; 3]) {
         self.rows(rect, dst, |row: &mut [[f32; 3]], at| {
-            for (((px, r), g), b) in row.iter_mut().zip(&r[at..]).zip(&g[at..]).zip(&b[at..]) {
-                *px = [*r, *g, *b];
+            let part = |plane: &[f32]| -> *const f32 { plane[at..at + row.len()].as_ptr() };
+            let (r, g, b) = (part(r), part(g), part(b));
+            for (s, px) in row.iter_mut().enumerate() {
+                // SAFETY: each part is as long as the row.
+                *px = unsafe { [*r.add(s), *g.add(s), *b.add(s)] };
             }
         });
     }

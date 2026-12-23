@@ -66,6 +66,21 @@ impl BakedMap {
         }
     }
 
+    /// Channel `k` of the texels from `first` on.
+    pub(crate) fn lane(&self, k: usize, first: usize, out: &mut [f32]) {
+        fn read<T>(data: &[T], first: usize, out: &mut [f32], value: impl Fn(&T) -> f32) {
+            out.iter_mut().zip(&data[first..]).for_each(|(out, px)| *out = value(px));
+        }
+        match &self.texels {
+            Texels::Even(color) => out.fill(color[k]),
+            Texels::Gray(_, alpha) | Texels::Color(_, alpha) if k == 3 => out.fill(*alpha),
+            Texels::Gray(data, _) => read(data, first, out, |px| number(px[0])),
+            Texels::Color(data, _) => read(data, first, out, |px| number(px[k])),
+            Texels::Full(data) => read(data, first, out, |px| number(px[k])),
+            Texels::Wide(data) => read(data, first, out, |px| px[k]),
+        }
+    }
+
     pub(crate) fn crop(&self, [x0, y0, x1, y1]: Rect) -> Tex2D {
         let mut out = Tex2D::empty(x1 - x0, y1 - y0);
         out.data.reserve_exact((x1 - x0) as usize * (y1 - y0) as usize);
@@ -152,6 +167,11 @@ mod tests {
             }
             assert_eq!(BakedMap::from(texels.clone()).to_tex2d().data, texels.data);
             assert!((0..35).all(|i| baked.texel(i) == texels.data[i]));
+            for k in 0..4 {
+                let mut lane = [0.0; 9];
+                baked.lane(k, 20, &mut lane);
+                assert!(lane.iter().zip(&texels.data[20..]).all(|(value, px)| *value == px[k]));
+            }
             assert_eq!(baked.crop([2, 1, 6, 3]).data, crate::rect_tex::crop(&texels, [2, 1, 6, 3]).data);
         }
     }

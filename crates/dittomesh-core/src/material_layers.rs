@@ -28,7 +28,6 @@ use std::sync::atomic::{AtomicU8, Ordering};
 
 use crate::attr::{AttrColumn, AttrDomain, semantic};
 use crate::geometry::GeometryStore;
-use crate::mesh_bake::id_to_color;
 pub use crate::mesh_bake::{
     BAKE_MAP_ALL, BAKE_MAP_AO, BAKE_MAP_BENT_NORMAL, BAKE_MAP_CURVATURE, BAKE_MAP_ID, BAKE_MAP_POSITION,
     BAKE_MAP_HEIGHT, BAKE_MAP_TANGENT_NORMAL, BAKE_MAP_THICKNESS, BAKE_MAP_WORLD_NORMAL, bake_from_highpoly_udim, bake_mesh_maps,
@@ -41,7 +40,7 @@ use crate::material_graph::{
     ColorDepth, ColorSpace, Composite, LayerBlendMode, MaterialGraph, MeshMapKind, PbrTextureSet, Texture,
     SlopeBlurMode, Tex2D, eval_gaussian_blur,
     eval_gradient_map, eval_height_to_normal_and_blend_rnm_rects_masked, eval_histogram_scan, eval_hsl,
-    eval_invert, eval_levels, eval_perlin, eval_sharpen, eval_slope_blur, fbm_3d,
+    eval_invert, eval_levels, eval_perlin, eval_sharpen, eval_slope_blur,
 };
 use crate::texture_pack::{self, Images};
 use crate::rect_tex::{MaskPlane, Rect, RectTex, crop};
@@ -51,7 +50,7 @@ use crate::paint_tile_engine::{
     PACK_CH_BASE, PACK_CH_EMISSIVE, PACK_CH_NORMAL,
     pack_channels_for_pbr_mask, triangle_normal,
 };
-use crate::mask_effects::eval_surface_generator;
+use crate::mask_lanes::generated;
 use crate::pool::parallel_for;
 use crate::ray_bvh::RayBvh;
 use crate::scene::Mesh;
@@ -65,7 +64,7 @@ use crate::tiled_tex::{PlaneRef, TexelPlane, Tile, TiledTex, narrow, tile_column
 // ============================================================================
 
 #[inline]
-fn normalize3(v: [f32; 3]) -> [f32; 3] {
+pub(crate) fn normalize3(v: [f32; 3]) -> [f32; 3] {
     let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1e-12);
     [v[0] / l, v[1] / l, v[2] / l]
 }
@@ -775,21 +774,12 @@ pub enum MaskEffectOp {
 }
 
 impl MaskEffectOp {
-    /// The baked maps that this effect may read.
-    fn mesh_maps(&self) -> &'static [MeshMapKind] {
+    /// See [`LayerFilter::is_local`].
+    pub(crate) fn is_local(&self) -> bool {
         match self {
-            Self::Filter(_) | Self::AnchorRef { .. } => &[],
-            Self::CurvatureGenerator { .. } => &[MeshMapKind::Curvature, MeshMapKind::Position],
-            Self::AoGenerator { .. } => &[MeshMapKind::AmbientOcclusion, MeshMapKind::Position],
-            Self::WorldNormalGenerator { .. } => &[MeshMapKind::WorldNormal],
-            Self::IdColorSelect { .. } | Self::FaceGroupSelect { .. } => &[MeshMapKind::IdMap],
-            Self::ThicknessGenerator { .. } => &[MeshMapKind::Thickness, MeshMapKind::Position],
-            Self::RunoffGenerator { .. } => &[MeshMapKind::Position, MeshMapKind::WorldNormal, MeshMapKind::AmbientOcclusion],
-            Self::PositionGenerator { .. }
-            | Self::TriplanarNoise { .. }
-            | Self::GradientGenerator { .. }
-            | Self::DistanceGenerator { .. }
-            | Self::UvEdgeGenerator { .. } => &[MeshMapKind::Position],
+            Self::Filter(filter) => filter.is_local(),
+            Self::FaceGroupSelect { feather_px, .. } => *feather_px <= 0.25,
+            _ => true,
         }
     }
 }
@@ -836,7 +826,7 @@ impl MaskStack {
         self.effects.push(MaskEffect { op, blend, opacity, enabled: true });
     }
 
-    fn active_effects(&self) -> impl Iterator<Item = &MaskEffect> {
+    pub(crate) fn active_effects(&self) -> impl Iterator<Item = &MaskEffect> {
         self.effects.iter().filter(|fx| fx.enabled && fx.opacity > 1e-6)
     }
 
@@ -846,11 +836,7 @@ impl MaskStack {
 
     /// See [`LayerFilter::is_local`].
     fn is_local(&self) -> bool {
-        self.active_effects().all(|fx| match &fx.op {
-            MaskEffectOp::Filter(filter) => filter.is_local(),
-            MaskEffectOp::FaceGroupSelect { feather_px, .. } => *feather_px <= 0.25,
-            _ => true,
-        })
+        self.active_effects().all(|fx| fx.op.is_local())
     }
 
     pub fn evaluate(
@@ -881,23 +867,23 @@ impl MaskStack {
         mesh_maps: &HashMap<MeshMapKind, BakedMap>,
         anchors: &HashMap<String, AnchorSnapshot>,
     ) -> Texture<1> {
-        let read = |kind: MeshMapKind| self.active_effects().any(|fx| fx.op.mesh_maps().contains(&kind));
-        let maps = mesh_maps.iter().filter(|(kind, _)| read(**kind)).map(|(&kind, map)| (kind, map.crop(rect))).collect();
-        let bitmap = self.bitmap.as_deref().map(|bitmap| crop(bitmap, rect).to_tex2d());
-        self.apply_effects(bitmap, rect[2] - rect[0], rect[3] - rect[1], &maps, anchors).first_channel()
+        if self.enabled && self.runs_on_lanes() {
+            return self.evaluate_lanes(rect, mesh_maps);
+        }
+        self.apply_effects(rect, mesh_maps, anchors).first_channel()
     }
 
-    fn apply_effects(
+    pub(crate) fn apply_effects(
         &self,
-        bitmap: Option<Tex2D>,
-        w: u32,
-        h: u32,
-        mesh_maps: &HashMap<MeshMapKind, Tex2D>,
+        rect: Rect,
+        mesh_maps: &HashMap<MeshMapKind, BakedMap>,
         anchors: &HashMap<String, AnchorSnapshot>,
     ) -> Tex2D {
+        let (w, h) = (rect[2] - rect[0], rect[3] - rect[1]);
         if !self.enabled {
             return Tex2D::new_gray(w, h, 1.0);
         }
+        let bitmap = self.bitmap.as_deref().map(|bitmap| crop(bitmap, rect).to_tex2d());
         let mut mask = bitmap.unwrap_or_else(|| Tex2D::new_gray(w, h, if self.effects.is_empty() { 1.0 } else { 0.0 }));
 
         for fx in self.active_effects() {
@@ -907,7 +893,7 @@ impl MaskStack {
                     mask = crate::material_graph::eval_blend(&mask, &filtered, None, fx.blend, fx.opacity);
                 }
                 _ => {
-                    let generated = eval_mask_generator(&fx.op, w, h, mesh_maps, anchors);
+                    let generated = eval_mask_generator(&fx.op, rect, mesh_maps, anchors);
                     mask = crate::material_graph::eval_blend(&mask, &generated, None, fx.blend, fx.opacity);
                 }
             }
@@ -932,170 +918,28 @@ pub struct AnchorSnapshot {
 
 fn eval_mask_generator(
     op: &MaskEffectOp,
-    w: u32,
-    h: u32,
-    mesh_maps: &HashMap<MeshMapKind, Tex2D>,
+    rect: Rect,
+    mesh_maps: &HashMap<MeshMapKind, BakedMap>,
     anchors: &HashMap<String, AnchorSnapshot>,
 ) -> Tex2D {
-    let n = (w as usize) * (h as usize);
-    let mut out = Tex2D::new_gray(w, h, 0.0);
-    let dst_p = out.data.as_mut_ptr() as usize;
-    let pos_map = mesh_maps.get(&MeshMapKind::Position);
-
-    match op {
-        MaskEffectOp::CurvatureGenerator { balance, contrast, invert, grunge_amount, grunge_scale, seed } => {
-            let curv = mesh_maps.get(&MeshMapKind::Curvature);
-            let con = contrast.clamp(0.01, 0.999);
-            let half = (1.0 - con) * 0.5;
-            let lo = (1.0 - balance.clamp(0.0, 1.0)) - half;
-            let hi = ((1.0 - balance.clamp(0.0, 1.0)) + half).max(lo + 1e-4);
-            let inv_span = 1.0 / (hi - lo);
-            parallel_for(n, 4096, |s, e| unsafe {
-                let dst = dst_p as *mut [f32; 4];
-                for i in s..e {
-                    let mut c = curv.map(|m| m.data[i][0]).unwrap_or(0.5);
-                    if *invert { c = 1.0 - c; }
-                    if *grunge_amount > 1e-4 {
-                        let p = pos_map.map(|m| [m.data[i][0], m.data[i][1], m.data[i][2]]).unwrap_or([0.0; 3]);
-                        let g = fbm_3d(p, *grunge_scale, 4, *seed);
-                        c = (c + (g - 0.5) * (*grunge_amount)).clamp(0.0, 1.0);
-                    }
-                    let v = ((c - lo) * inv_span).clamp(0.0, 1.0);
-                    *dst.add(i) = [v, v, v, 1.0];
-                }
-            });
-        }
-        MaskEffectOp::AoGenerator { balance, contrast, invert, grunge_amount, grunge_scale, seed } => {
-            let ao = mesh_maps.get(&MeshMapKind::AmbientOcclusion);
-            let con = contrast.clamp(0.01, 0.999);
-            let half = (1.0 - con) * 0.5;
-            let lo = (1.0 - balance.clamp(0.0, 1.0)) - half;
-            let hi = ((1.0 - balance.clamp(0.0, 1.0)) + half).max(lo + 1e-4);
-            let inv_span = 1.0 / (hi - lo);
-            parallel_for(n, 4096, |s, e| unsafe {
-                let dst = dst_p as *mut [f32; 4];
-                for i in s..e {
-                    // By default AO dirt targets occluded cavities (`1.0 - ao`)
-                    let raw = ao.map(|m| m.data[i][0]).unwrap_or(1.0);
-                    let mut c = if *invert { raw } else { 1.0 - raw };
-                    if *grunge_amount > 1e-4 {
-                        let p = pos_map.map(|m| [m.data[i][0], m.data[i][1], m.data[i][2]]).unwrap_or([0.0; 3]);
-                        let g = fbm_3d(p, *grunge_scale, 4, *seed);
-                        c = (c + (g - 0.5) * (*grunge_amount)).clamp(0.0, 1.0);
-                    }
-                    let v = ((c - lo) * inv_span).clamp(0.0, 1.0);
-                    *dst.add(i) = [v, v, v, 1.0];
-                }
-            });
-        }
-        MaskEffectOp::WorldNormalGenerator { direction, balance, contrast } => {
-            let wn = mesh_maps.get(&MeshMapKind::WorldNormal);
-            let dir = normalize3(*direction);
-            let con = contrast.clamp(0.01, 0.999);
-            let half = (1.0 - con) * 0.5;
-            let lo = (1.0 - balance.clamp(0.0, 1.0)) - half;
-            let hi = ((1.0 - balance.clamp(0.0, 1.0)) + half).max(lo + 1e-4);
-            let inv_span = 1.0 / (hi - lo);
-            parallel_for(n, 4096, |s, e| unsafe {
-                let dst = dst_p as *mut [f32; 4];
-                for i in s..e {
-                    let nw = wn
-                        .map(|m| [m.data[i][0] * 2.0 - 1.0, m.data[i][1] * 2.0 - 1.0, m.data[i][2] * 2.0 - 1.0])
-                        .unwrap_or([0.0, 1.0, 0.0]);
-                    let d = (nw[0] * dir[0] + nw[1] * dir[1] + nw[2] * dir[2]) * 0.5 + 0.5;
-                    let v = ((d - lo) * inv_span).clamp(0.0, 1.0);
-                    *dst.add(i) = [v, v, v, 1.0];
-                }
-            });
-        }
-        MaskEffectOp::PositionGenerator { axis, min_val, max_val, invert } => {
-            let ax = (*axis as usize).min(2);
-            let inv_span = 1.0 / (max_val - min_val).max(1e-5);
-            parallel_for(n, 4096, |s, e| unsafe {
-                let dst = dst_p as *mut [f32; 4];
-                for i in s..e {
-                    let p = pos_map.map(|m| m.data[i][ax]).unwrap_or(0.5);
-                    let mut v = ((p - min_val) * inv_span).clamp(0.0, 1.0);
-                    if *invert { v = 1.0 - v; }
-                    *dst.add(i) = [v, v, v, 1.0];
-                }
-            });
-        }
-        MaskEffectOp::TriplanarNoise { scale, octaves, balance, contrast, seed } => {
-            let con = contrast.clamp(0.01, 0.999);
-            let half = (1.0 - con) * 0.5;
-            let lo = (1.0 - balance.clamp(0.0, 1.0)) - half;
-            let hi = ((1.0 - balance.clamp(0.0, 1.0)) + half).max(lo + 1e-4);
-            let inv_span = 1.0 / (hi - lo);
-            parallel_for(n, 4096, |s, e| unsafe {
-                let dst = dst_p as *mut [f32; 4];
-                for i in s..e {
-                    let p = pos_map.map(|m| [m.data[i][0], m.data[i][1], m.data[i][2]]).unwrap_or([0.0; 3]);
-                    let g = fbm_3d(p, *scale, *octaves, *seed);
-                    let v = ((g - lo) * inv_span).clamp(0.0, 1.0);
-                    *dst.add(i) = [v, v, v, 1.0];
-                }
-            });
-        }
-        MaskEffectOp::AnchorRef { anchor_name, channel, levels_lo, levels_hi, invert } => {
-            if let Some(anc) = anchors.get(anchor_name) {
-                let src_opt = match channel {
-                    AnchorChannel::Mask => Some(&anc.mask),
-                    AnchorChannel::BaseColor => Some(&anc.base_color),
-                    AnchorChannel::Height => Some(&anc.height),
-                    AnchorChannel::Roughness => Some(&anc.roughness),
-                    AnchorChannel::Metallic => Some(&anc.metallic),
-                    AnchorChannel::Custom(cname) => anc.custom.get(cname),
-                };
-                if let Some(src) = src_opt {
-                    out = eval_levels(src, *levels_lo, 1.0, *levels_hi, 0.0, 1.0);
-                    if *invert {
-                        out = eval_invert(&out);
-                    }
-                }
-            }
-        }
-        MaskEffectOp::IdColorSelect { target_color, tolerance } => {
-            let idm = mesh_maps.get(&MeshMapKind::IdMap);
-            let tol = tolerance.max(1e-3);
-            parallel_for(n, 4096, |s, e| unsafe {
-                let dst = dst_p as *mut [f32; 4];
-                for i in s..e {
-                    let c = idm.map(|m| m.data[i]).unwrap_or([0.0; 4]);
-                    let d = ((c[0] - target_color[0]).powi(2)
-                        + (c[1] - target_color[1]).powi(2)
-                        + (c[2] - target_color[2]).powi(2))
-                    .sqrt();
-                    let v = if d <= tol { 1.0 } else { 0.0 };
-                    *dst.add(i) = [v, v, v, 1.0];
-                }
-            });
-        }
-        MaskEffectOp::FaceGroupSelect { group_id, feather_px } => {
-            let idm = mesh_maps.get(&MeshMapKind::IdMap);
-            let target = id_to_color(*group_id as u32);
-            let tol = 0.03f32;
-            parallel_for(n, 4096, |s, e| unsafe {
-                let dst = dst_p as *mut [f32; 4];
-                for i in s..e {
-                    let c = idm.map(|m| m.data[i]).unwrap_or([0.0; 4]);
-                    let d = (c[0] - target[0]).abs() + (c[1] - target[1]).abs() + (c[2] - target[2]).abs();
-                    let v = if d <= tol { 1.0 } else { 0.0 };
-                    *dst.add(i) = [v, v, v, 1.0];
-                }
-            });
-            if *feather_px > 0.25 {
-                out = eval_gaussian_blur(&out, feather_px.clamp(0.25, 24.0));
-            }
-        }
-        MaskEffectOp::Filter(_) => {}
-        MaskEffectOp::ThicknessGenerator { .. }
-        | MaskEffectOp::RunoffGenerator { .. }
-        | MaskEffectOp::GradientGenerator { .. }
-        | MaskEffectOp::DistanceGenerator { .. }
-        | MaskEffectOp::UvEdgeGenerator { .. } => return eval_surface_generator(op, w, h, mesh_maps),
-    }
-    out
+    let MaskEffectOp::AnchorRef { anchor_name, channel, levels_lo, levels_hi, invert } = op else {
+        let mask = generated(op, rect, mesh_maps).to_tex2d();
+        return match op {
+            MaskEffectOp::FaceGroupSelect { feather_px, .. } if !op.is_local() => eval_gaussian_blur(&mask, feather_px.clamp(0.25, 24.0)),
+            _ => mask,
+        };
+    };
+    let source = anchors.get(anchor_name).and_then(|anchor| match channel {
+        AnchorChannel::Mask => Some(&anchor.mask),
+        AnchorChannel::BaseColor => Some(&anchor.base_color),
+        AnchorChannel::Height => Some(&anchor.height),
+        AnchorChannel::Roughness => Some(&anchor.roughness),
+        AnchorChannel::Metallic => Some(&anchor.metallic),
+        AnchorChannel::Custom(name) => anchor.custom.get(name),
+    });
+    let Some(source) = source else { return Tex2D::new_gray(rect[2] - rect[0], rect[3] - rect[1], 0.0) };
+    let levels = eval_levels(source, *levels_lo, 1.0, *levels_hi, 0.0, 1.0);
+    if *invert { eval_invert(&levels) } else { levels }
 }
 
 #[derive(Debug, Clone)]
