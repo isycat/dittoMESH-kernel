@@ -8,7 +8,9 @@
 //! - Disjoint leaf vertex ranges enable completely lock-free parallel brush evaluation across CPU cores
 //!   and direct O(dirty) GPU dirty-range streaming without per-vertex indirection.
 
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::BinaryHeap;
+
+use crate::det_hash::{DetHashMap as HashMap, DetHashSet as HashSet, det_set_with_capacity};
 
 use crate::attr::AttributeStore;
 use crate::geometry::{Aabb, GeometryStore};
@@ -558,7 +560,7 @@ impl Pbvh {
         }
 
         // Gather any triangles from tail leaves whose vertices were swap-removed during collapses.
-        let mut dirty_leaf_set: HashSet<usize> = HashSet::with_capacity(pre_mutation_leaves.len() + 16);
+        let mut dirty_leaf_set: HashSet<usize> = det_set_with_capacity(pre_mutation_leaves.len() + 16);
         let mut candidate_tris: Vec<usize> = Vec::with_capacity(local_tris.len() + remapped_tri_slots.len() + 64);
         for &li in pre_mutation_leaves {
             if (li as usize) < new_lc {
@@ -617,7 +619,7 @@ impl Pbvh {
         candidate_tris.dedup();
 
         // Map each candidate triangle to all leaves of its current 3 vertices.
-        let mut add_by_leaf: HashMap<usize, Vec<u32>> = HashMap::new();
+        let mut add_by_leaf: HashMap<usize, Vec<u32>> = HashMap::default();
         for &t in &candidate_tris {
             let tb = t * 3;
             let a = geom.tri_indices[tb] as usize;

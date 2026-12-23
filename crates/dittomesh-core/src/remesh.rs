@@ -1,6 +1,6 @@
 //! Parallel Surface Nets Voxel Remesher (all-quad watertight output) & Dyntopo local adaptive tessellation.
 
-use std::collections::{HashMap, HashSet};
+use crate::det_hash::{DetHashMap as HashMap, DetHashSet as HashSet, det_map_with_capacity, det_set_with_capacity};
 
 use crate::attr::AttributeStore;
 use crate::dirty::DirtyTracker;
@@ -577,7 +577,7 @@ fn interpolate_vertex_attrs_after_remesh(
     let cell = (voxel_size * 2.0).max(1e-4);
     let inv_cell = 1.0 / cell;
 
-    let mut grid: HashMap<(i32, i32, i32), Vec<u32>> = HashMap::with_capacity(old_vc / 2 + 16);
+    let mut grid: HashMap<(i32, i32, i32), Vec<u32>> = det_map_with_capacity(old_vc / 2 + 16);
     for v in 0..old_vc {
         let key = (
             (old_geom.px[v] * inv_cell).floor() as i32,
@@ -889,8 +889,8 @@ where
     // and each leaf's `leaf_tris` holds every triangle incident to its vertices -> complete 1-ring guaranteed!
     let use_local = pbvh.valid && init_tc >= 512;
     let leaf_size = pbvh.leaf_size.max(64);
-    let mut hit_leaf_set: HashSet<u32> = HashSet::new();
-    let mut sphere_verts: HashSet<u32> = HashSet::new();
+    let mut hit_leaf_set: HashSet<u32> = HashSet::default();
+    let mut sphere_verts: HashSet<u32> = HashSet::default();
     let mut local_tris: Vec<usize>;
     let mut local_tri_set: HashSet<usize>;
 
@@ -906,7 +906,7 @@ where
             .map(|&li| pbvh.leaf_tris_slice(li as usize).len())
             .sum();
         local_tris = Vec::with_capacity(approx_tris);
-        local_tri_set = HashSet::with_capacity(approx_tris);
+        local_tri_set = det_set_with_capacity(approx_tris);
         for li in hit_leaves {
             hit_leaf_set.insert(li);
             for &tid in pbvh.leaf_tris_slice(li as usize) {
@@ -921,7 +921,7 @@ where
         }
     } else {
         local_tris = (0..init_tc).collect();
-        local_tri_set = HashSet::with_capacity(init_tc);
+        local_tri_set = det_set_with_capacity(init_tc);
         for t in 0..init_tc {
             local_tri_set.insert(t);
         }
@@ -979,13 +979,13 @@ where
     let mut vert_colors: Option<Vec<[f32; 4]>> = None;
     let mut next_fid: u32 = 0;
     let mut init_next_fid: u32 = 0;
-    let mut broken_fids: HashSet<u32> = HashSet::new();
-    let mut dirty_normal_verts: HashSet<u32> = HashSet::new();
+    let mut broken_fids: HashSet<u32> = HashSet::default();
+    let mut dirty_normal_verts: HashSet<u32> = HashSet::default();
     // Maps original triangle slot -> current slot (usize::MAX if deleted) & reverse, size O(K).
-    let mut orig_tri_slot: HashMap<usize, usize> = HashMap::new();
-    let mut cur_to_orig: HashMap<usize, usize> = HashMap::new();
+    let mut orig_tri_slot: HashMap<usize, usize> = HashMap::default();
+    let mut cur_to_orig: HashMap<usize, usize> = HashMap::default();
     // Maps current vertex index -> original vertex index (< init_vc) when displaced by swap_remove, size O(K).
-    let mut vert_orig_id: HashMap<u32, u32> = HashMap::new();
+    let mut vert_orig_id: HashMap<u32, u32> = HashMap::default();
     let mut remapped_tri_slots: Vec<usize> = Vec::new();
     let mut vert_swaps: Vec<(u32, u32)> = Vec::new();
     let mut pre_mutation_leaves: Vec<u32> = Vec::new();
@@ -1118,7 +1118,7 @@ where
             };
 
             // Group local triangles by `tri_to_face` to identify valid local quads in O(K).
-            let mut fid_tris: HashMap<u32, (usize, Option<usize>, u8)> = HashMap::with_capacity(local_tris.len());
+            let mut fid_tris: HashMap<u32, (usize, Option<usize>, u8)> = det_map_with_capacity(local_tris.len());
             for &t in &local_tris {
                 if t >= tc_now {
                     continue;
@@ -1145,7 +1145,7 @@ where
             }
 
             let mut local_quads: Vec<LocalQuad> = Vec::new();
-            let mut quad_tri_set: HashSet<usize> = HashSet::new();
+            let mut quad_tri_set: HashSet<usize> = HashSet::default();
 
             for (&fid, &(t0, t1_opt, cnt)) in &fid_tris {
                 let Some(t1) = t1_opt.filter(|_| cnt == 2) else {
@@ -1168,7 +1168,7 @@ where
             }
 
             let mut split_edge_list: Vec<(u32, u32)> = Vec::new();
-            let mut split_edge_seen: HashSet<(u32, u32)> = HashSet::new();
+            let mut split_edge_seen: HashSet<(u32, u32)> = HashSet::default();
             {
                 let mask_ro: Option<&[f32]> = if mutated {
                     vert_mask.as_deref()
@@ -1269,7 +1269,7 @@ where
                 // an unsplit unmasked manifold interior edge `e`, splitting `e` converts BOTH quads simultaneously
                 // to even parity (2 or 4 split edges -> 100% PURE QUADS, ZERO triangles, ZERO ripple outside the pair!).
                 if !split_edge_list.is_empty() && local_quads.len() >= 2 {
-                    let mut edge_use_local: HashMap<(u32, u32), u8> = HashMap::with_capacity(local_tris.len() * 2);
+                    let mut edge_use_local: HashMap<(u32, u32), u8> = det_map_with_capacity(local_tris.len() * 2);
                     for &t in &local_tris {
                         if t >= tc_now {
                             continue;
@@ -1284,7 +1284,7 @@ where
                         }
                     }
 
-                    let mut odd_edge_owner: HashMap<(u32, u32), usize> = HashMap::new();
+                    let mut odd_edge_owner: HashMap<(u32, u32), usize> = HashMap::default();
                     let mut odd_pairs: Vec<(u8, usize, usize, (u32, u32))> = Vec::new();
                     for (qi, q) in local_quads.iter().enumerate() {
                         let mut mb = 0u8;
@@ -1326,7 +1326,7 @@ where
                             .then_with(|| a.1.cmp(&b.1))
                             .then_with(|| a.2.cmp(&b.2))
                     });
-                    let mut matched_quad: HashSet<usize> = HashSet::with_capacity(odd_pairs.len() * 2);
+                    let mut matched_quad: HashSet<usize> = det_set_with_capacity(odd_pairs.len() * 2);
                     for (_, q0, q1, k) in odd_pairs {
                         if matched_quad.contains(&q0) || matched_quad.contains(&q1) {
                             continue;
@@ -1347,7 +1347,7 @@ where
             ops_done += split_edge_list.len() as u32;
 
             // Create midpoint vertices for all split edges with full attribute interpolation.
-            let mut split_edges: HashMap<(u32, u32), u32> = HashMap::with_capacity(split_edge_list.len());
+            let mut split_edges: HashMap<(u32, u32), u32> = det_map_with_capacity(split_edge_list.len());
             for (u, v) in split_edge_list {
                 let (uu, vu) = (u as usize, v as usize);
                 let mid = [
@@ -1828,7 +1828,7 @@ where
     let tri_split_passes = if has_tri_to_face { 0 } else { max_split_passes };
     for _pass in 0..tri_split_passes {
         let mut split_edge_list: Vec<(u32, u32)> = Vec::new();
-        let mut split_edge_seen: HashSet<(u32, u32)> = HashSet::new();
+        let mut split_edge_seen: HashSet<(u32, u32)> = HashSet::default();
 
         {
             let mask_ro: Option<&[f32]> = if mutated {
@@ -1868,7 +1868,7 @@ where
         ensure_mutated!();
         ops_done += split_edge_list.len() as u32;
 
-        let mut split_edges: HashMap<(u32, u32), u32> = HashMap::with_capacity(split_edge_list.len());
+        let mut split_edges: HashMap<(u32, u32), u32> = det_map_with_capacity(split_edge_list.len());
         for (u, v) in split_edge_list {
             let mid = [
                 0.5 * (geom.px[u as usize] + geom.px[v as usize]),
@@ -2027,6 +2027,12 @@ where
         }
     }
 
+    // A split quad takes its diagonal from the template alone. Where a neighbouring face reaches the
+    // same two corners, that diagonal can land on an edge the neighbour's own split just made.
+    if mutated && ops_done > 0 && has_tri_to_face {
+        swap_quad_diagonals_that_double_an_edge(geom, &local_tris, corner_uvs.as_mut(), &mut dirty_normal_verts);
+    }
+
     // 2. Manifold Delaunay / Quality Edge-Flip pass strictly over genuine non-quad local triangle pairs.
     //    NEVER flips any edge touching a valid quad (`quad_fids`), so all surviving quads stay 100% intact!
     {
@@ -2040,9 +2046,9 @@ where
         let quad_fids: HashSet<u32> = if has_tri_to_face {
             collect_local_quad_fids(geom, &local_tris, cuv_ro_flip)
         } else {
-            HashSet::new()
+            HashSet::default()
         };
-        let mut edge_tris: HashMap<(u32, u32), EdgeInc2> = HashMap::with_capacity(local_tris.len() * 2);
+        let mut edge_tris: HashMap<(u32, u32), EdgeInc2> = det_map_with_capacity(local_tris.len() * 2);
         for &t in &local_tris {
             let base = t * 3;
             let a = geom.tri_indices[base];
@@ -2053,8 +2059,8 @@ where
                 edge_tris.entry(k).or_insert_with(EdgeInc2::empty).push((t, opp, u < v));
             }
         }
-        let mut flipped_tri: HashSet<usize> = HashSet::new();
-        let mut new_edges: HashSet<(u32, u32)> = HashSet::new();
+        let mut flipped_tri: HashSet<usize> = HashSet::default();
+        let mut new_edges: HashSet<(u32, u32)> = HashSet::default();
         let mut planned_flips: Vec<(usize, usize, [u32; 3], [u32; 3], Option<([f32; 2], [f32; 2], [f32; 2], [f32; 2], [f32; 2], [f32; 2])>)> = Vec::new();
         {
             let mask_ro: Option<&[f32]> = if mutated {
@@ -2232,15 +2238,15 @@ where
         if !has_short_candidate {
             break;
         }
-        let mut collapse_map: HashMap<u32, u32> = HashMap::new();
-        let mut collapse_pos: HashMap<u32, [f32; 3]> = HashMap::new();
-        let mut collapse_uv: HashMap<u32, [f32; 2]> = HashMap::new();
-        let mut collapse_keep_uv: HashMap<u32, [f32; 2]> = HashMap::new();
+        let mut collapse_map: HashMap<u32, u32> = HashMap::default();
+        let mut collapse_pos: HashMap<u32, [f32; 3]> = HashMap::default();
+        let mut collapse_uv: HashMap<u32, [f32; 2]> = HashMap::default();
+        let mut collapse_keep_uv: HashMap<u32, [f32; 2]> = HashMap::default();
         let mut pass_ops = 0u32;
-        let mut vert_tris: HashMap<u32, Vec<usize>> = HashMap::with_capacity(local_tris.len());
+        let mut vert_tris: HashMap<u32, Vec<usize>> = det_map_with_capacity(local_tris.len());
         {
-            let mut edge_use: HashMap<(u32, u32), u32> = HashMap::with_capacity(local_tris.len() * 2);
-            let mut neighbors: HashMap<u32, Vec<u32>> = HashMap::with_capacity(local_tris.len());
+            let mut edge_use: HashMap<(u32, u32), u32> = det_map_with_capacity(local_tris.len() * 2);
+            let mut neighbors: HashMap<u32, Vec<u32>> = det_map_with_capacity(local_tris.len());
             for &t in &local_tris {
                 let base = t * 3;
                 let tri = [geom.tri_indices[base], geom.tri_indices[base + 1], geom.tri_indices[base + 2]];
@@ -2259,7 +2265,7 @@ where
                     vert_tris.entry(u).or_default().push(t);
                 }
             }
-            let mut boundary_vert: HashSet<u32> = HashSet::new();
+            let mut boundary_vert: HashSet<u32> = HashSet::default();
             for (&(u, v), &cnt) in &edge_use {
                 if cnt != 2 {
                     boundary_vert.insert(u);
@@ -2285,8 +2291,8 @@ where
                     .get_vec2(crate::attr::AttrDomain::Vertex, crate::attr::semantic::UV0)
                     .filter(|u| u.len() == geom.vertex_count())
             };
-            let mut uv_seam_vert: HashSet<u32> = HashSet::new();
-            let mut first_vert_uv: HashMap<u32, [f32; 2]> = HashMap::new();
+            let mut uv_seam_vert: HashSet<u32> = HashSet::default();
+            let mut first_vert_uv: HashMap<u32, [f32; 2]> = HashMap::default();
             if let Some(cuv) = cuv_ro {
                 for &t in &local_tris {
                     let base = t * 3;
@@ -2306,7 +2312,7 @@ where
 
             let quad_edges: HashSet<(u32, u32)> = if allow_split && has_tri_to_face {
                 let qfids = collect_local_quad_fids(geom, &local_tris, cuv_ro);
-                let mut qedges = HashSet::with_capacity(qfids.len() * 5);
+                let mut qedges = det_set_with_capacity(qfids.len() * 5);
                 if !qfids.is_empty() {
                     for &t in &local_tris {
                         if qfids.contains(&geom.tri_to_face[t]) {
@@ -2322,10 +2328,10 @@ where
                 }
                 qedges
             } else {
-                HashSet::new()
+                HashSet::default()
             };
 
-            let mut locked: HashSet<u32> = HashSet::new();
+            let mut locked: HashSet<u32> = HashSet::default();
             for &t in &local_tris {
                 let base = t * 3;
                 let tri = [geom.tri_indices[base], geom.tri_indices[base + 1], geom.tri_indices[base + 2]];
@@ -2466,7 +2472,7 @@ where
         }
 
         // Update ONLY triangles incident to collapsed vertices (O(K)) and collect dead degenerate triangles.
-        let mut touched_tris: HashSet<usize> = HashSet::new();
+        let mut touched_tris: HashSet<usize> = HashSet::default();
         for (&b, &a) in &collapse_map {
             if let Some(list) = vert_tris.get(&a) {
                 touched_tris.extend(list.iter().copied());
@@ -2553,7 +2559,7 @@ where
         local_tris.extend(local_tri_set.iter().copied());
 
         // Rebuild local vertex->tri index over `local_tris` (O(K)) for O(1) swap-remove of collapsed vertices.
-        let mut local_vtris: HashMap<u32, Vec<usize>> = HashMap::with_capacity(local_tris.len());
+        let mut local_vtris: HashMap<u32, Vec<usize>> = det_map_with_capacity(local_tris.len());
         for &t in &local_tris {
             let tb = t * 3;
             for k in 0..3 {
@@ -2663,7 +2669,7 @@ where
 
         // Separate any surviving sibling triangle of a broken quad in O(K) so untouched quads stay intact!
         if has_tri_to_face && !broken_fids.is_empty() {
-            let mut fid_kept: HashSet<u32> = HashSet::with_capacity(broken_fids.len());
+            let mut fid_kept: HashSet<u32> = det_set_with_capacity(broken_fids.len());
             for &t in &local_tris {
                 let fid = geom.tri_to_face[t];
                 if broken_fids.contains(&fid) && !fid_kept.insert(fid) {
@@ -2694,14 +2700,14 @@ where
 
         // Exact O(K) localized smooth normal recomputation for every touched vertex!
         if !dirty_normal_verts.is_empty() {
-            let mut local_vtris: HashMap<u32, Vec<usize>> = HashMap::with_capacity(local_tris.len());
+            let mut local_vtris: HashMap<u32, Vec<usize>> = det_map_with_capacity(local_tris.len());
             for &t in &local_tris {
                 let tb = t * 3;
                 for k in 0..3 {
                     local_vtris.entry(geom.tri_indices[tb + k]).or_default().push(t);
                 }
             }
-            let mut seen_t: HashSet<usize> = HashSet::new();
+            let mut seen_t: HashSet<usize> = HashSet::default();
             for &v in &dirty_normal_verts {
                 if (v as usize) >= final_vc {
                     continue;
@@ -2950,9 +2956,9 @@ fn collect_local_quad_fids(
 ) -> HashSet<u32> {
     let tc = geom.tri_count();
     if geom.tri_to_face.len() != tc {
-        return HashSet::new();
+        return HashSet::default();
     }
-    let mut fid_tris: HashMap<u32, (usize, Option<usize>, u8)> = HashMap::with_capacity(local_tris.len());
+    let mut fid_tris: HashMap<u32, (usize, Option<usize>, u8)> = det_map_with_capacity(local_tris.len());
     for &t in local_tris {
         if t >= tc {
             continue;
@@ -2968,7 +2974,7 @@ fn collect_local_quad_fids(
             })
             .or_insert((t, None, 1));
     }
-    let mut quad_fids = HashSet::with_capacity(fid_tris.len());
+    let mut quad_fids = det_set_with_capacity(fid_tris.len());
     for (&fid, &(t0, t1_opt, cnt)) in &fid_tris {
         if cnt == 2
             && let Some(t1) = t1_opt
@@ -2998,7 +3004,7 @@ where
         return 0;
     }
 
-    let mut fid_counts: HashMap<u32, u8> = HashMap::with_capacity(local_tris.len());
+    let mut fid_counts: HashMap<u32, u8> = det_map_with_capacity(local_tris.len());
     for &t in local_tris {
         if t < tc {
             let fid = geom.tri_to_face[t];
@@ -3011,7 +3017,7 @@ where
 
     // By pigeonhole principle, any triangle with >= 2 complete vertices (or a brand-new fid >= init_next_fid)
     // has ALL edge-adjacent triangles inside `local_tris`, so `fid_counts == 1` guarantees a true single-tri face.
-    let mut eligible: HashSet<usize> = HashSet::new();
+    let mut eligible: HashSet<usize> = HashSet::default();
     for &t in local_tris {
         if t >= tc {
             continue;
@@ -3040,7 +3046,7 @@ where
 
     let edge_key = |a: u32, b: u32| if a < b { (a, b) } else { (b, a) };
     let vpos = |g: &GeometryStore, v: u32| [g.px[v as usize], g.py[v as usize], g.pz[v as usize]];
-    let mut edge_tris: HashMap<(u32, u32), EdgeInc2> = HashMap::with_capacity(local_tris.len() * 2);
+    let mut edge_tris: HashMap<(u32, u32), EdgeInc2> = det_map_with_capacity(local_tris.len() * 2);
     for &t in local_tris {
         if t >= tc {
             continue;
@@ -3123,7 +3129,7 @@ where
             .then_with(|| x.2.cmp(&y.2))
     });
 
-    let mut used: HashSet<usize> = HashSet::with_capacity(candidates.len() * 2);
+    let mut used: HashSet<usize> = det_set_with_capacity(candidates.len() * 2);
     let mut paired = 0u32;
     for (_, t0, t1) in candidates {
         if used.contains(&t0) || used.contains(&t1) {
@@ -3135,6 +3141,113 @@ where
         paired += 1;
     }
     paired
+}
+
+/// Keeps every edge at two triangles after a split.
+///
+/// A quad is stored as two triangles that share a diagonal. When a triangle and a quad wrap around a
+/// vertex that has no other face, they share two edges. Splitting one of those edges joins the new
+/// midpoint to the far corner twice: once as the triangle's split edge and once as the diagonal of
+/// the quad's new half. That edge then has four triangles and the mesh is no longer manifold.
+/// Such a quad is turned to its other diagonal, which is free. Returns how many quads were turned.
+fn swap_quad_diagonals_that_double_an_edge(
+    geom: &mut GeometryStore,
+    local_tris: &[usize],
+    mut corner_uvs: Option<&mut Vec<[f32; 2]>>,
+    dirty_normal_verts: &mut HashSet<u32>,
+) -> u32 {
+    let tc = geom.tri_count();
+    if geom.tri_to_face.len() != tc {
+        return 0;
+    }
+    let edge_key = |a: u32, b: u32| if a < b { (a, b) } else { (b, a) };
+    let mut edge_use: HashMap<(u32, u32), u8> = det_map_with_capacity(local_tris.len() * 2);
+    let mut crowded = false;
+    for &t in local_tris {
+        if t >= tc {
+            continue;
+        }
+        let base = t * 3;
+        let (a, b, c) = (geom.tri_indices[base], geom.tri_indices[base + 1], geom.tri_indices[base + 2]);
+        for (u, v) in [(a, b), (b, c), (c, a)] {
+            let uses = edge_use.entry(edge_key(u, v)).or_insert(0);
+            *uses = uses.saturating_add(1);
+            crowded |= *uses > 2;
+        }
+    }
+    if !crowded {
+        return 0;
+    }
+
+    // First triangle of each face, its partner, and how many local triangles the face has.
+    let mut face_tris: HashMap<u32, (usize, usize, u8)> = det_map_with_capacity(local_tris.len());
+    for &t in local_tris {
+        if t >= tc {
+            continue;
+        }
+        face_tris
+            .entry(geom.tri_to_face[t])
+            .and_modify(|e| {
+                if e.2 == 1 {
+                    e.1 = t;
+                }
+                e.2 = e.2.saturating_add(1);
+            })
+            .or_insert((t, t, 1));
+    }
+
+    let mut swapped = 0u32;
+    for &t0 in local_tris {
+        if t0 >= tc {
+            continue;
+        }
+        let Some(&(first, t1, 2)) = face_tris.get(&geom.tri_to_face[t0]) else {
+            continue;
+        };
+        if first != t0 {
+            continue;
+        }
+        let (b0, b1) = (t0 * 3, t1 * 3);
+        let a = [geom.tri_indices[b0], geom.tri_indices[b0 + 1], geom.tri_indices[b0 + 2]];
+        let b = [geom.tri_indices[b1], geom.tri_indices[b1 + 1], geom.tri_indices[b1 + 2]];
+        // The diagonal runs x -> y in the first triangle and y -> x in the second.
+        let mut diagonal: Option<(usize, usize)> = None;
+        let mut shared = 0u32;
+        for i in 0..3 {
+            for j in 0..3 {
+                if b[j] == a[(i + 1) % 3] && b[(j + 1) % 3] == a[i] {
+                    diagonal = Some((i, j));
+                    shared += 1;
+                }
+            }
+        }
+        let Some((i, j)) = diagonal.filter(|_| shared == 1) else {
+            continue;
+        };
+        let (x, y, p, q) = (a[i], a[(i + 1) % 3], a[(i + 2) % 3], b[(j + 2) % 3]);
+        if edge_use.get(&edge_key(x, y)).copied().unwrap_or(0) <= 2 {
+            continue;
+        }
+        if p == q || edge_use.get(&edge_key(p, q)).copied().unwrap_or(0) != 0 {
+            continue;
+        }
+        // The quad's outline is x, q, y, p. Cut it along p-q instead of x-y, keeping the winding.
+        geom.tri_indices[b0..b0 + 3].copy_from_slice(&[p, x, q]);
+        geom.tri_indices[b1..b1 + 3].copy_from_slice(&[q, y, p]);
+        if let Some(cuv) = corner_uvs.as_mut().filter(|c| c.len() >= tc * 3) {
+            let (uv_x, uv_p) = (cuv[b0 + i], cuv[b0 + (i + 2) % 3]);
+            let (uv_y, uv_q) = (cuv[b1 + j], cuv[b1 + (j + 2) % 3]);
+            cuv[b0..b0 + 3].copy_from_slice(&[uv_p, uv_x, uv_q]);
+            cuv[b1..b1 + 3].copy_from_slice(&[uv_q, uv_y, uv_p]);
+        }
+        if let Some(uses) = edge_use.get_mut(&edge_key(x, y)) {
+            *uses -= 2;
+        }
+        edge_use.insert(edge_key(p, q), 2);
+        dirty_normal_verts.extend([x, y, p, q]);
+        swapped += 1;
+    }
+    swapped
 }
 
 /// Reconstructs an ordered CCW quad `[v0, v1, v2, v3]` and its corner UVs from a pair of triangles
@@ -3628,8 +3741,31 @@ mod spike_tests {
         );
     }
 
+    /// What the 15-dab arm pull left behind: quad share overall and on the arm, and a fingerprint of
+    /// every position and index so two runs can be compared bit for bit.
+    struct ArmPull {
+        overall_quad_pct: f64,
+        arm_quad_pct: f64,
+        fingerprint: u64,
+    }
+
     #[test]
     fn dyntopo_15_dab_arm_pull_preserves_85pct_quads_manifold_and_smooth_normals() {
+        let pull = pull_arm_with_15_dabs();
+        assert!(pull.overall_quad_pct >= 85.0, "Overall quad ratio must stay >= 85%, got {:.1}%", pull.overall_quad_pct);
+        assert!(pull.arm_quad_pct >= 85.0, "Sculpted arm quad ratio must stay >= 85%, got {:.1}%", pull.arm_quad_pct);
+    }
+
+    #[test]
+    fn dyntopo_gives_the_same_mesh_for_the_same_stroke_every_time() {
+        let first = pull_arm_with_15_dabs();
+        let second = pull_arm_with_15_dabs();
+        assert_eq!(first.fingerprint, second.fingerprint, "The same dabs must produce the same mesh, bit for bit");
+    }
+
+    /// Pulls the arm, checks the mesh is sound (closed, manifold, outward, smooth normals) and reports
+    /// its quad share. The quad thresholds are left to the caller.
+    fn pull_arm_with_15_dabs() -> ArmPull {
         use std::collections::HashMap;
         use crate::MeshMode;
         use crate::primitives::make_quad_sphere;
@@ -3747,15 +3883,6 @@ mod spike_tests {
             "[ARM PULL 15 DABS] max_z={max_z:.3}, ops={total_dyntopo_ops}, overall_quads={total_quads}/{total_faces} ({overall_quad_pct:.1}%), arm_quads={arm_quads}/{arm_faces} ({arm_quad_pct:.1}%)"
         );
 
-        assert!(
-            overall_quad_pct >= 85.0,
-            "Overall quad ratio must stay >= 85%, got {overall_quad_pct:.1}% ({total_quads}/{total_faces})"
-        );
-        assert!(
-            arm_quad_pct >= 85.0,
-            "Sculpted arm quad ratio must stay >= 85%, got {arm_quad_pct:.1}% ({arm_quads}/{arm_faces})"
-        );
-
         // Manifoldness, zero T-junctions, zero degenerate tris, positive outward volume.
         let audit = audit_mesh(&mesh.geom);
         assert_eq!(audit.non_manifold_edges, 0, "Arm pull must produce 0 non-manifold edges");
@@ -3784,5 +3911,47 @@ mod spike_tests {
             max_nrm_err < 1e-4,
             "Incremental Dyntopo+Sculpt normals must match recompute_normals_full() (< 1e-4), got {max_nrm_err}"
         );
+
+        let mut fingerprint = 0xcbf2_9ce4_8422_2325u64;
+        let mut fold = |word: u32| fingerprint = (fingerprint ^ u64::from(word)).wrapping_mul(0x0100_0000_01b3);
+        for v in 0..mesh.geom.vertex_count() {
+            fold(mesh.geom.px[v].to_bits());
+            fold(mesh.geom.py[v].to_bits());
+            fold(mesh.geom.pz[v].to_bits());
+        }
+        mesh.geom.tri_indices.iter().for_each(|&i| fold(i));
+        mesh.geom.tri_to_face.iter().for_each(|&f| fold(f));
+        ArmPull { overall_quad_pct, arm_quad_pct, fingerprint }
+    }
+
+    /// Dyntopo walks hash sets, so the order it meets faces in is one of many. The mesh has to be
+    /// sound for all of them, not only for the order the fixed hash happens to give. Orders 51, 280,
+    /// 318, 349 and 382 are the ones that left an edge with four triangles before
+    /// `swap_quad_diagonals_that_double_an_edge`.
+    #[test]
+    fn dyntopo_arm_pull_is_sound_in_every_processing_order() {
+        let mut worst_arm = f64::INFINITY;
+        for seed in [1u64, 2, 3, 51, 280, 318, 349, 382] {
+            // `pull_arm_with_15_dabs` asserts a closed, manifold, outward mesh with smooth normals.
+            let pull = crate::det_hash::with_test_seed(seed, pull_arm_with_15_dabs);
+            worst_arm = worst_arm.min(pull.arm_quad_pct);
+        }
+        // Across 400 orders the arm keeps 83.0% to 90.9% quads, so 80% only catches a real regression.
+        assert!(worst_arm >= 80.0, "The arm must stay mostly quads in every order, worst was {worst_arm:.1}%");
+    }
+
+    /// The full sweep behind the numbers above. `cargo test --release -p dittomesh-core --lib arm_pull_sweep -- --ignored --nocapture`
+    #[test]
+    #[ignore = "400 orders, about a minute in release; run by hand after changing dyntopo"]
+    fn dyntopo_arm_pull_sweep_of_400_processing_orders() {
+        let (mut worst, mut best, mut below_85) = (f64::INFINITY, 0.0f64, 0u32);
+        for seed in 0..400u64 {
+            let pull = crate::det_hash::with_test_seed(seed, pull_arm_with_15_dabs);
+            worst = worst.min(pull.arm_quad_pct);
+            best = best.max(pull.arm_quad_pct);
+            below_85 += u32::from(pull.arm_quad_pct < 85.0);
+        }
+        eprintln!("[ARM PULL SWEEP] arm quads {worst:.1}% to {best:.1}%, {below_85} of 400 orders below 85%");
+        assert!(worst >= 80.0, "The arm must stay mostly quads in every order, worst was {worst:.1}%");
     }
 }

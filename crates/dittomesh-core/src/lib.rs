@@ -8,6 +8,7 @@ pub mod cad_bridge;
 pub mod curves;
 pub mod data_transfer;
 pub mod decimate;
+pub mod det_hash;
 pub mod dirty;
 pub mod dittomat;
 pub mod edit;
