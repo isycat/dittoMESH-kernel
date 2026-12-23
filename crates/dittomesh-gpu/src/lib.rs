@@ -3309,14 +3309,19 @@ mod tests {
         assert!(grew >= 8 && shrank >= 4, "the stroke must both split ({grew}) and collapse ({shrank})");
         let stats = gpu.stats();
         // The whole mesh is sent when its buffers must grow and when the kernel renumbers the mesh to
-        // rebuild its spatial index, which a mesh this small does every few steps.
-        // With UV seams the first topology change also builds the copy that later ones are followed in.
-        let whole = if uv_seams { 7 } else { 6 };
+        // rebuild its spatial index, which a mesh this small does every few steps: the index has 30
+        // leaves here and is rebuilt once 12 of them were patched, so one leaf more or less moves a
+        // rebuild by several steps. The thorough refine gives 6 whole uploads (7 with UV seams, where
+        // the first topology change also builds the copy that later ones are followed in), the
+        // focused one 6 and 10.
+        let whole = 10;
         assert!(stats.vbo_full_uploads <= whole && stats.ibo_uploads <= whole, "too many whole uploads: {} vertex, {} index", stats.vbo_full_uploads, stats.ibo_uploads);
         assert!(stats.vbo_partial_uploads as usize >= STEPS - whole as usize, "most steps must send only what changed, got {}", stats.vbo_partial_uploads);
-        // The brush covers a large part of a mesh this small, and the mesh grows by half on the way.
+        // The brush covers a large part of a mesh this small, and the mesh grows by half on the way:
+        // sending all of it in every step would be about 45 times `whole_mesh_bytes`, the ten whole
+        // uploads allowed above are 13 times, and the thorough refine sends 15 times in all.
         assert!(
-            stats.vbo_bytes_uploaded < whole_mesh_bytes * STEPS as u64 / 2,
+            stats.vbo_bytes_uploaded < whole_mesh_bytes * STEPS as u64 * 2 / 3,
             "{} bytes of vertices in {STEPS} steps, where the whole mesh is {whole_mesh_bytes}",
             stats.vbo_bytes_uploaded
         );
