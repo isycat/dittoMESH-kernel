@@ -16,6 +16,8 @@
 
 #[path = "paint_archive.rs"]
 mod paint_archive;
+#[path = "layer_diff.rs"]
+mod layer_diff;
 #[path = "paint_memory.rs"]
 mod paint_memory;
 pub use paint_memory::PaintMemory;
@@ -413,7 +415,7 @@ pub struct CustomChannelSpec {
 }
 
 /// Independent per-channel blend mode & opacity overrides (Substance Painter per-channel blending, including custom channels!).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct ChannelBlendOverrides {
     pub base_color: Option<(LayerBlendMode, f32)>,
     pub metallic: Option<(LayerBlendMode, f32)>,
@@ -470,6 +472,17 @@ pub struct TileSwap {
 pub enum TileTexels {
     Mask(std::sync::Arc<Tile<1>>),
     Color(std::sync::Arc<Tile>),
+}
+
+impl TileTexels {
+    /// Bounds of the texels that differ, within the tile.
+    fn difference(&self, other: &Self) -> Option<[u32; 4]> {
+        match (self, other) {
+            (Self::Mask(a), Self::Mask(b)) => tile_difference(a, b),
+            (Self::Color(a), Self::Color(b)) => tile_difference(a, b),
+            _ => Some([0, 0, 1 << DIRTY_TILE_SHIFT, 1 << DIRTY_TILE_SHIFT]),
+        }
+    }
 }
 
 /// The texture planes that brushes write.
@@ -597,7 +610,7 @@ pub enum AnchorChannel {
 }
 
 /// Non-destructive Photoshop / Substance live filter attachable to any layer or adjustment layer.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum LayerFilter {
     Levels { in_low: f32, in_mid: f32, in_high: f32, out_low: f32, out_high: f32 },
     HistogramScan { position: f32, contrast: f32 },
@@ -666,7 +679,7 @@ impl LayerFilter {
 }
 
 /// Non-destructive Smart Mask Generator or Modifier inside a layer's `MaskStack`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum MaskEffectOp {
     /// Edge Wear / Cavity Smart Mask driven by baked `Curvature` + seamless 3D/2D grunge breakup!
     CurvatureGenerator {
@@ -774,7 +787,7 @@ impl MaskEffectOp {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct MaskEffect {
     pub op: MaskEffectOp,
     pub blend: LayerBlendMode,
@@ -1339,15 +1352,21 @@ impl MaterialLayer {
         }
     }
 
+    /// The mask's value at every texel, if it has one that needs no evaluating.
+    fn whole_mask(&self) -> Option<&TiledTex<1>> {
+        if !self.mask.enabled {
+            None
+        } else if self.has_plain_mask() {
+            self.mask.bitmap.as_deref()
+        } else {
+            self.cached_mask.as_ref().filter(|_| !self.cache_dirty && !self.mask_touched)
+        }
+    }
+
     /// Whether the layer can change texels of tile `slot`. The answer is yes when that takes evaluating it.
     fn reaches(&self, slot: usize) -> bool {
         if self.mask.enabled {
-            let mask = if self.has_plain_mask() {
-                self.mask.bitmap.as_deref()
-            } else {
-                self.cached_mask.as_ref().filter(|_| !self.cache_dirty && !self.mask_touched)
-            };
-            if mask.is_some_and(|mask| mask.is_clear(slot)) {
+            if self.whole_mask().is_some_and(|mask| mask.is_clear(slot)) {
                 return false;
             }
         }
@@ -1424,21 +1443,13 @@ impl MaterialLayer {
         })
     }
 
-    /// Puts a tile in one of the layer's planes and returns the one that was there, with the rectangle in which they differ.
-    fn swap_tile(&mut self, swap: &TileSwap) -> Option<(TileTexels, Option<[u32; 4]>)> {
-        let slot = swap.slot as usize;
-        Some(match &swap.texels {
+    /// Puts a tile in one of the layer's planes and returns the one that was there.
+    fn swap_tile(&mut self, plane: &LayerPlane, slot: u32, texels: TileTexels) -> Option<TileTexels> {
+        Some(match texels {
             TileTexels::Mask(tile) => {
-                let mask = std::sync::Arc::make_mut(self.mask.bitmap.as_mut()?);
-                let before = mask.swap_tile(slot, tile.clone())?;
-                let changed = tile_difference(tile, &before);
-                (TileTexels::Mask(before), changed)
+                TileTexels::Mask(std::sync::Arc::make_mut(self.mask.bitmap.as_mut()?).swap_tile(slot as usize, tile)?)
             }
-            TileTexels::Color(tile) => {
-                let before = self.color_plane_mut(&swap.plane)?.swap_tile(slot, tile.clone())?;
-                let changed = tile_difference(tile, &before);
-                (TileTexels::Color(before), changed)
-            }
+            TileTexels::Color(tile) => TileTexels::Color(self.color_plane_mut(plane)?.swap_tile(slot as usize, tile)?),
         })
     }
 
@@ -1847,16 +1858,24 @@ impl MaterialLayerStack {
 
     /// Blends the texels again that a layer can change. Call it after an edit that leaves the layer's coverage as it was.
     pub fn mark_layer_dirty(&mut self, layer_id: u32) {
-        use crate::paint_tile_engine::DIRTY_TILE_SIZE;
         let slots = self.dirty_tiles.tile_count();
         let reads_anchor = self.layers.iter().any(|layer| layer.any(&|layer: &MaterialLayer| layer.mask.reads_anchor()));
         let reached: Vec<usize> = match find_layer_ref(&self.layers, layer_id) {
             Some(layer) if !reads_anchor => (0..slots).filter(|&slot| layer.reaches(slot)).collect(),
             _ => return self.mark_full_dirty(),
         };
+        if self.mark_slots_dirty(reached) {
+            self.note_layer_edit(layer_id);
+        }
+    }
+
+    /// Blends some tiles again. Returns false if it makes that all of them.
+    fn mark_slots_dirty(&mut self, reached: Vec<usize>) -> bool {
+        use crate::paint_tile_engine::DIRTY_TILE_SIZE;
         // One pass over everything beats many small ones, and needs no copy of the layers below.
-        if reached.len() * 2 > slots {
-            return self.mark_full_dirty();
+        if reached.len() * 2 > self.dirty_tiles.tile_count() {
+            self.mark_full_dirty();
+            return false;
         }
         let columns = self.width.div_ceil(DIRTY_TILE_SIZE) as usize;
         for slot in reached {
@@ -1870,7 +1889,7 @@ impl MaterialLayerStack {
             self.dirty_channels = PACK_CH_ALL;
         }
         self.dirty_height_varied = true;
-        self.note_layer_edit(layer_id);
+        true
     }
 
     /// The baked height map without the distance in its alpha, for export.
@@ -4024,6 +4043,11 @@ impl MaterialLayerStack {
             }
         }
         mark(&mut self.layers);
+        for patch in self.undo_stack.iter_mut().chain(&mut self.redo_stack) {
+            if let UndoChange::Structure { layers, .. } = &mut patch.change {
+                strip_layers_derived_caches(layers);
+            }
+        }
         self.mark_full_dirty();
     }
 
@@ -5187,12 +5211,24 @@ impl MaterialLayerStack {
             UndoChange::Structure { layers, next_id, dims } => {
                 let current_dims = (self.width, self.height, self.udim_cols, self.udim_rows);
                 let mut layers = std::mem::replace(&mut self.layers, layers);
-                strip_layers_derived_caches(&mut layers);
                 let next_id = std::mem::replace(&mut self.next_id, next_id);
-                self.restore_snapshot_dims(dims);
-                self.invalidate_layer_caches();
+                if dims == current_dims {
+                    layer_diff::keep_evaluated(&mut self.layers, &layers);
+                    let changed = layer_diff::changed_tiles(&self.layers, &layers, self.dirty_tiles.tile_count());
+                    match changed {
+                        Some(slots) => {
+                            self.mark_slots_dirty(slots);
+                        }
+                        None => self.mark_full_dirty(),
+                    }
+                    self.last_edited_layer_id = None;
+                    layer_diff::strip_for_history(&mut layers, &self.layers);
+                } else {
+                    strip_layers_derived_caches(&mut layers);
+                    self.restore_snapshot_dims(dims);
+                    self.invalidate_layer_caches();
+                }
                 self.below_cache = None;
-                self.mark_full_dirty();
                 UndoChange::Structure { layers, next_id, dims: current_dims }
             }
             UndoChange::Tiles(mut swaps) => {
@@ -5200,11 +5236,25 @@ impl MaterialLayerStack {
                 let layer = find_layer_mut(&mut self.layers, layer_id)?;
                 // Changed texels per tile, as `[x0, y0, x1, y1]` within it.
                 let mut changed: BTreeMap<u32, [u32; 4]> = BTreeMap::new();
+                let mut pairs = Vec::with_capacity(swaps.len());
                 for swap in &mut swaps {
-                    let Some((current, difference)) = layer.swap_tile(swap) else { continue };
-                    swap.texels = current;
-                    if let Some([x0, y0, x1, y1]) = difference {
-                        let rect = changed.entry(swap.slot).or_insert([x0, y0, x1, y1]);
+                    let Some(current) = layer.swap_tile(&swap.plane, swap.slot, swap.texels.clone()) else { continue };
+                    let restored = std::mem::replace(&mut swap.texels, current.clone());
+                    pairs.push((swap.slot, restored, current, None::<[u32; 4]>));
+                }
+                let compared = pairs.as_mut_ptr() as usize;
+                parallel_for(pairs.len(), 8, |from, to| {
+                    // SAFETY: each pair is given to one thread, and `pairs` outlives the loop.
+                    let pairs = unsafe {
+                        std::slice::from_raw_parts_mut((compared as *mut (u32, TileTexels, TileTexels, Option<[u32; 4]>)).add(from), to - from)
+                    };
+                    for (_, a, b, difference) in pairs {
+                        *difference = a.difference(b);
+                    }
+                });
+                for (slot, _, _, difference) in &pairs {
+                    if let &Some([x0, y0, x1, y1]) = difference {
+                        let rect = changed.entry(*slot).or_insert([x0, y0, x1, y1]);
                         *rect = [rect[0].min(x0), rect[1].min(y0), rect[2].max(x1), rect[3].max(y1)];
                     }
                 }
@@ -6067,7 +6117,12 @@ impl MaterialLayerStack {
         };
         if let Some(su) = &mut stroke_undo {
             if (pre_mask_disabled || baked_smart.is_some()) && su.structural_snapshot.is_none() {
-                su.structural_snapshot = Some((clone_layers_for_undo(&self.layers), self.next_id));
+                let mut layers = clone_layers_for_undo(&self.layers);
+                // Undo shows the generators again. The bitmap shares these tiles until they are painted.
+                if let (Some((baked, _)), Some(layer)) = (&baked_smart, find_layer_mut(&mut layers, layer_id)) {
+                    layer.cached_mask = Some(baked.clone());
+                }
+                su.structural_snapshot = Some((layers, self.next_id));
             }
         }
         let Some(layer) = find_layer_mut(&mut self.layers, layer_id) else {

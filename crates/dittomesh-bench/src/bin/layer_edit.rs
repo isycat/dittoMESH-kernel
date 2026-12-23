@@ -127,4 +127,15 @@ fn main() {
             if px_today == px_kept { "yes" } else { "NO" }
         );
     }
+    for (name, layer) in edits {
+        stack.push_structural_undo_snapshot();
+        let edited = stack.get_layer_mut(layer).unwrap();
+        let (visible, mode, channels) = (edited.visible, edited.blend_mode, edited.channels);
+        stack.set_layer_props(layer, visible, 0.5, mode, channels);
+        stack.pack_dirty_pbr_tiles_argb_flipped(&mut base_px, &mut aorm, Some(&mut normal), None, &mut rects, false);
+        let t = Instant::now();
+        assert!(stack.undo());
+        stack.pack_dirty_pbr_tiles_argb_flipped(&mut base_px, &mut aorm, Some(&mut normal), None, &mut rects, false);
+        println!("  undo the change on {name}: {:.0} ms", ms(t));
+    }
 }

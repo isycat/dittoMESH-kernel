@@ -1057,7 +1057,7 @@ pub enum GraphMathOp {
 }
 
 /// Safe, zero-dependency per-pixel instruction set for Substance Designer's `PixelProcessor` node!
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum PixelOp {
     /// Push pixel U coordinate `[0, 1]` onto stack.
     PushU,
@@ -1129,7 +1129,7 @@ impl WeavePattern {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum GraphNodeOp {
     // --- Generators ---
     UniformColor { color: [f32; 4] },
@@ -1320,6 +1320,16 @@ pub struct MaterialGraph {
     pub out_emissive: Option<NodeId>,
     /// Arbitrary named custom channel outputs (e.g. `"subsurface"`, `"coat"`, `"sheen"`, `"opacity"`, `"user0"`).
     pub out_custom: BTreeMap<String, NodeId>,
+}
+
+/// Graphs are equal when they make the same material.
+impl PartialEq for MaterialGraph {
+    fn eq(&self, other: &Self) -> bool {
+        let outputs = |g: &Self| {
+            [g.out_base_color, g.out_metallic, g.out_roughness, g.out_height, g.out_normal, g.out_ao, g.out_emissive]
+        };
+        outputs(self) == outputs(other) && self.out_custom == other.out_custom && self.nodes == other.nodes
+    }
 }
 
 impl MaterialGraph {

@@ -298,10 +298,19 @@ mod tests {
             for _ in 0..8 {
                 step(&mut dice, &mut stack, &mesh, &paints);
                 if dice.roll(2) == 0 {
+                    if dice.roll(3) != 0 {
+                        stack.push_structural_undo_snapshot();
+                    }
                     edit(&mut dice, &mut stack);
                 }
                 if dice.roll(4) != 0 {
                     stack.evaluate_dirty();
+                }
+                for _ in 0..dice.roll(4) {
+                    if dice.roll(3) == 0 { stack.redo() } else { stack.undo() };
+                    if dice.roll(4) != 0 {
+                        stack.evaluate_dirty();
+                    }
                 }
             }
             stack.evaluate_dirty();

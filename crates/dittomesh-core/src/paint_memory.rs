@@ -72,9 +72,21 @@ impl Tally {
         }
     }
 
+    fn evaluated_masks(&mut self, layers: &[MaterialLayer]) {
+        for layer in layers {
+            layer.cached_mask.iter().for_each(|mask| self.tiles(mask));
+            if let MaterialLayerKind::Group { children, .. } = &layer.kind {
+                self.evaluated_masks(children);
+            }
+        }
+    }
+
     fn change(&mut self, change: &UndoChange) {
         match change {
-            UndoChange::Structure { layers, .. } => self.layers(layers),
+            UndoChange::Structure { layers, .. } => {
+                self.layers(layers);
+                self.evaluated_masks(layers);
+            }
             UndoChange::Tiles(swaps) => {
                 for swap in swaps {
                     match &swap.texels {
@@ -108,13 +120,13 @@ fn composite_bytes(composite: &Composite) -> usize {
 }
 
 fn cache_bytes(layers: &[MaterialLayer]) -> usize {
-    let own = |layer: &MaterialLayer| {
-        let mut mask = Tally::default();
-        layer.cached_mask.iter().for_each(|tex| mask.tiles(tex));
-        let children = if let MaterialLayerKind::Group { children, .. } = &layer.kind { cache_bytes(children) } else { 0 };
-        mask.bytes + layer.cached_pbr.as_ref().map_or(0, set_bytes) + children
-    };
-    layers.iter().map(own).sum()
+    fn maps(layers: &[MaterialLayer]) -> usize {
+        let children = |layer: &MaterialLayer| if let MaterialLayerKind::Group { children, .. } = &layer.kind { maps(children) } else { 0 };
+        layers.iter().map(|layer| layer.cached_pbr.as_ref().map_or(0, set_bytes) + children(layer)).sum()
+    }
+    let mut masks = Tally::default();
+    masks.evaluated_masks(layers);
+    masks.bytes + maps(layers)
 }
 
 impl MaterialLayerStack {
