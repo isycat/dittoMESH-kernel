@@ -6279,15 +6279,7 @@ impl MaterialLayerStack {
             .iter()
             .find(|l| l.id == layer_id)
             .is_some_and(|l| l.mask.enabled && l.mask.bitmap.is_none() && !l.mask.effects.is_empty());
-        let baked_smart = if needs_bake {
-            let empty_anchors = HashMap::new();
-            self.layers
-                .iter()
-                .find(|l| l.id == layer_id)
-                .map(|l| l.mask.evaluate(w, h, &self.mesh_maps, &empty_anchors))
-        } else {
-            None
-        };
+        let baked_smart = if needs_bake { self.bake_mask(layer_id) } else { None };
 
         let strict_inside_ref = self.uv_strict_inside.as_slice();
         let cached_tri_uvs_ref = (self.cached_tri_uvs.len() == mesh.geom.tri_count() * 3)
@@ -6298,11 +6290,11 @@ impl MaterialLayerStack {
         };
         let was_disabled = !layer.mask.enabled;
         let mut full_dirty = was_disabled;
-        if let Some(baked) = baked_smart {
-            layer.mask.bitmap = Some(std::sync::Arc::new(TiledTex::from_tex2d(&baked, [0.0, 0.0, 0.0, 1.0])));
+        if let Some((baked, shown)) = baked_smart {
+            layer.mask.bitmap = Some(std::sync::Arc::new(baked));
             layer.mask.effects.clear();
             layer.mask.invert_final = false;
-            full_dirty = true;
+            full_dirty = !shown;
         }
         layer.mask.enabled = true;
         let tv_raw = target_value.clamp(0.0, 1.0);
@@ -6420,6 +6412,18 @@ impl MaterialLayerStack {
         total_hits
     }
 
+    /// The mask's generators as a bitmap to paint on, and whether the composite shows just that already.
+    fn bake_mask(&mut self, layer_id: u32) -> Option<(TiledTex, bool)> {
+        let layer = find_layer_mut(&mut self.layers, layer_id)?;
+        if !layer.cache_dirty && !layer.mask_touched {
+            if let Some(evaluated) = layer.cached_mask.take() {
+                return Some((evaluated, true));
+            }
+        }
+        let evaluated = layer.mask.evaluate(self.width, self.height, &self.mesh_maps, &HashMap::new());
+        Some((TiledTex::from_tex2d(&evaluated, [0.0, 0.0, 0.0, 1.0]), false))
+    }
+
     /// Multi-Threaded Tile-Binned Single-Pass 3D Mask Ribbon Painter (full parity with material brush ribbon!).
     #[allow(clippy::too_many_arguments)]
     pub fn paint_mask_3d_ribbon(
@@ -6459,15 +6463,7 @@ impl MaterialLayerStack {
             .iter()
             .find(|l| l.id == layer_id)
             .is_some_and(|l| l.mask.enabled && l.mask.bitmap.is_none() && !l.mask.effects.is_empty());
-        let baked_smart = if needs_bake {
-            let empty_anchors = HashMap::new();
-            self.layers
-                .iter()
-                .find(|l| l.id == layer_id)
-                .map(|l| l.mask.evaluate(w, h, &self.mesh_maps, &empty_anchors))
-        } else {
-            None
-        };
+        let baked_smart = if needs_bake { self.bake_mask(layer_id) } else { None };
 
         let mut sym_xforms: Vec<(f32, f32, [f32; 3])> = Vec::with_capacity(16);
         let rad_n = radial_count.clamp(1, 16);
@@ -6628,11 +6624,11 @@ impl MaterialLayerStack {
         };
         let was_disabled = !layer.mask.enabled;
         let mut full_dirty = was_disabled;
-        if let Some(baked) = baked_smart {
-            layer.mask.bitmap = Some(std::sync::Arc::new(TiledTex::from_tex2d(&baked, [0.0, 0.0, 0.0, 1.0])));
+        if let Some((baked, shown)) = baked_smart {
+            layer.mask.bitmap = Some(std::sync::Arc::new(baked));
             layer.mask.effects.clear();
             layer.mask.invert_final = false;
-            full_dirty = true;
+            full_dirty = !shown;
         }
         layer.mask.enabled = true;
         let tv_raw = target_value.clamp(0.0, 1.0);

@@ -290,7 +290,7 @@ mod tests {
                 let history = (stack.undo_stack.len(), stack.redo_stack.len());
                 stack.begin_paint_stroke(layer);
                 if dice.roll(2) == 0 {
-                    stack.paint_mask_3d_dab(mesh, layer, points[0], 0.3, brush.radius, 0.9, brush.falloff, brush.symmetry);
+                    stack.paint_mask_3d_ribbon(mesh, layer, &points, 0.3, brush.radius, 0.9, brush.falloff, brush.symmetry);
                 } else {
                     stack.paint_3d_material_ribbon(mesh, layer, &points, brush, None, 1.0, [0.0; 3], 1, 1, false);
                 }
@@ -303,7 +303,12 @@ mod tests {
             1 => drop(stack.redo()),
             2 | 3 => {
                 stack.begin_paint_stroke(layer);
-                stack.paint_mask_3d_dab(mesh, layer, points[0], dice.unit(), brush.radius, 0.9, brush.falloff, brush.symmetry);
+                let value = dice.unit();
+                if dice.roll(2) == 0 {
+                    stack.paint_mask_3d_dab(mesh, layer, points[0], value, brush.radius, 0.9, brush.falloff, brush.symmetry);
+                } else {
+                    stack.paint_mask_3d_ribbon(mesh, layer, &points, value, brush.radius, 0.9, brush.falloff, brush.symmetry);
+                }
                 stack.end_paint_stroke();
             }
             kind => {
