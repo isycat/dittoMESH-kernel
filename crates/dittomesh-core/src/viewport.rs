@@ -303,6 +303,50 @@ pub struct SurfaceRenderCache {
     /// What a topology change altered since the buffers were last sent, when that is known exactly.
     /// `dirty_render_full` is still set for readers that send the whole buffers after such a change.
     pub patch: SurfacePatch,
+    /// What a sculpt mesh with UV seams needs to follow topology changes triangle by triangle. Kept
+    /// only while such changes keep coming (dynamic topology), see [`UvSeamState`].
+    uv_seams: Option<UvSeamState>,
+}
+
+/// The mesh as the seam-split copy last saw it, to find the triangles a topology change touched and
+/// to give back the render vertices that nothing uses any more.
+#[derive(Debug, Clone, Default)]
+struct UvSeamState {
+    /// The mesh's triangle indices and corner UVs at the last sync.
+    src_tris: Vec<u32>,
+    src_uvs: Vec<[f32; 2]>,
+    /// How many triangle corners use each render vertex.
+    uses: Vec<u32>,
+    /// Render vertices that no corner uses. They keep their place so that no other index moves.
+    free: Vec<u32>,
+}
+
+/// Triangles compared together when looking for the ones a topology change touched.
+const SEAM_TRI_BLOCK: usize = 64;
+
+/// A pointer that several threads write through, each to its own part of the slice.
+struct SharedMut<T>(*mut T);
+unsafe impl<T: Send> Sync for SharedMut<T> {}
+
+/// Marks the blocks of `flags` that hold any of the given items.
+fn flag_blocks(flags: &mut [bool], block: usize, item: usize) {
+    if let Some(flag) = flags.get_mut(item / block) {
+        *flag = true;
+    }
+}
+
+/// Turns block flags into ranges of items, clipped to `len`.
+fn flagged_ranges(flags: &[bool], block: usize, len: usize, out: &mut Vec<crate::dirty::DirtyRange>) -> usize {
+    let mut items = 0usize;
+    for (b, _) in flags.iter().enumerate().filter(|(_, flag)| **flag) {
+        let start = b * block;
+        let end = (start + block).min(len);
+        if end > start {
+            out.push(crate::dirty::DirtyRange::new(start as u32, (end - start) as u32));
+            items += end - start;
+        }
+    }
+    items
 }
 
 /// The parts of the vertex and index buffers that differ from an earlier state of the cache.
@@ -388,6 +432,7 @@ impl SurfaceRenderCache {
         self.dirty_render_full = true;
         self.dirty_render_ranges.clear();
         self.patch.clear();
+        self.uv_seams = None;
     }
 
     /// Names the state of the buffers. The generations only grow, so a reader that sent the buffers
@@ -424,12 +469,7 @@ impl SurfaceRenderCache {
             return false;
         }
         // A patch nobody has sent yet is extended, as long as nothing else changed the buffers since.
-        let chained = self.patch.valid && self.patch.to == self.signature();
-        if !chained {
-            self.patch.clear();
-            self.patch.valid = true;
-            self.patch.from = self.signature();
-        }
+        self.begin_patch();
         let mut vertex_ranges = std::mem::take(&mut self.patch.vertex_ranges);
         let mut index_ranges = std::mem::take(&mut self.patch.index_ranges);
         let src = &mesh.geom.moonshine_vertices[..mesh.geom.vertex_count()];
@@ -453,6 +493,248 @@ impl SurfaceRenderCache {
         } else {
             self.patch.clear();
         }
+        true
+    }
+
+    /// Starts a patch from the buffers as they are, or goes on with one nobody has sent yet.
+    fn begin_patch(&mut self) {
+        let chained = self.patch.valid && self.patch.to == self.signature();
+        if !chained {
+            self.patch.clear();
+            self.patch.valid = true;
+            self.patch.from = self.signature();
+        }
+    }
+
+    /// The render vertex of mesh vertex `v` with the given UV, made if there is none yet.
+    fn seam_vertex(&mut self, seams: &mut UvSeamState, src: &[crate::zig_ffi::MoonshineVertex48], v: u32, uv: [f32; 2], dirty: &mut Vec<bool>) -> u32 {
+        let (u_bits, v_bits) = (uv[0].to_bits(), uv[1].to_bits());
+        let mut cur = self.vert_to_render_head[v as usize];
+        while cur != u32::MAX {
+            let rv = &self.vertices[cur as usize];
+            if rv.uv0_u.to_bits() == u_bits && rv.uv0_v.to_bits() == v_bits {
+                return cur;
+            }
+            cur = self.vert_to_render_next[cur as usize];
+        }
+        let mut made = src[v as usize];
+        made.uv0_u = uv[0];
+        made.uv0_v = uv[1];
+        let id = match seams.free.pop() {
+            Some(id) => {
+                self.vertices[id as usize] = made;
+                self.source_verts[id as usize] = v;
+                self.vert_to_render_next[id as usize] = self.vert_to_render_head[v as usize];
+                id
+            }
+            None => {
+                self.vertices.push(made);
+                self.source_verts.push(v);
+                self.vert_to_render_next.push(self.vert_to_render_head[v as usize]);
+                seams.uses.push(0);
+                (self.vertices.len() - 1) as u32
+            }
+        };
+        self.vert_to_render_head[v as usize] = id;
+        if dirty.len() <= id as usize / PATCH_VERTEX_BLOCK {
+            dirty.resize(id as usize / PATCH_VERTEX_BLOCK + 1, false);
+        }
+        flag_blocks(dirty, PATCH_VERTEX_BLOCK, id as usize);
+        id
+    }
+
+    /// One corner stops using render vertex `id`. A vertex nothing uses leaves its mesh vertex's list
+    /// and waits to be used again.
+    fn release_seam_vertex(&mut self, seams: &mut UvSeamState, id: u32) {
+        let uses = &mut seams.uses[id as usize];
+        *uses -= 1;
+        if *uses > 0 {
+            return;
+        }
+        let v = self.source_verts[id as usize] as usize;
+        let next = self.vert_to_render_next[id as usize];
+        if self.vert_to_render_head[v] == id {
+            self.vert_to_render_head[v] = next;
+        } else {
+            let mut cur = self.vert_to_render_head[v];
+            while cur != u32::MAX {
+                let after = self.vert_to_render_next[cur as usize];
+                if after == id {
+                    self.vert_to_render_next[cur as usize] = next;
+                    break;
+                }
+                cur = after;
+            }
+        }
+        self.vert_to_render_next[id as usize] = u32::MAX;
+        // An unused render vertex stands as one more copy of mesh vertex 0, kept up to date like the
+        // others, so that whoever reads every render vertex finds a true vertex of the mesh in each.
+        self.source_verts[id as usize] = 0;
+        seams.free.push(id);
+    }
+
+    /// Brings the seam-split copy of a sculpt mesh up to date after a topology change by redoing only
+    /// the triangles whose corners changed, and records what it wrote in [`Self::patch`]. Render
+    /// vertices keep their numbers, so the rest of both buffers stays as it is. Returns false when the
+    /// copy has to be rebuilt.
+    fn patch_seam_copy(&mut self, mesh: &Mesh) -> bool {
+        let vc = mesh.geom.vertex_count();
+        let new_tris = &mesh.geom.tri_indices;
+        let Some(new_uvs) = mesh.attrs.uv0_corner().filter(|uvs| uvs.len() == new_tris.len()) else {
+            return false;
+        };
+        let src = &mesh.geom.moonshine_vertices;
+        let fits = self.uv_seams.as_ref().is_some_and(|seams| {
+            seams.src_tris.len() == self.tri_indices.len()
+                && seams.src_uvs.len() == self.tri_indices.len()
+                && seams.uses.len() == self.vertices.len()
+                && self.source_verts.len() == self.vertices.len()
+                && self.vert_to_render_next.len() == self.vertices.len()
+        });
+        if !fits || self.vertices.is_empty() || !self.normal_groups.is_empty() || src.len() < vc {
+            return false;
+        }
+        let Some(mut seams) = self.uv_seams.take() else {
+            return false;
+        };
+        self.begin_patch();
+
+        let (old_len, new_len) = (seams.src_tris.len(), new_tris.len());
+        let common = old_len.min(new_len);
+
+        // Blocks of triangles whose mesh indices or corner UVs differ from the last sync, found on all cores.
+        let corners = SEAM_TRI_BLOCK * 3;
+        let blocks = common.div_ceil(corners);
+        let differs: Vec<std::sync::atomic::AtomicBool> = (0..blocks).map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
+        {
+            let (old_tris, old_uvs) = (&seams.src_tris[..common], &seams.src_uvs[..common]);
+            let same_uvs = |a: &[[f32; 2]], b: &[[f32; 2]]| a.iter().zip(b).all(|(x, y)| x[0].to_bits() == y[0].to_bits() && x[1].to_bits() == y[1].to_bits());
+            crate::pool::parallel_for(blocks, 256, |first, last| {
+                for (b, flag) in differs.iter().enumerate().take(last).skip(first) {
+                    let (start, end) = (b * corners, ((b + 1) * corners).min(common));
+                    if old_tris[start..end] != new_tris[start..end] || !same_uvs(&old_uvs[start..end], &new_uvs[start..end]) {
+                        flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+            });
+        }
+
+        // A mesh that was renumbered, or a copy that has gathered many unused vertices, is built anew:
+        // that costs no more than redoing most triangles here, and puts neighbours side by side again,
+        // which keeps later patches small.
+        let changed_blocks = differs.iter().filter(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)).count();
+        if changed_blocks * 3 > blocks || seams.free.len() * 4 > self.vertices.len() {
+            return false;
+        }
+        if vc > self.vert_to_render_head.len() {
+            self.vert_to_render_head.resize(vc, u32::MAX);
+        }
+
+        let mut vertex_dirty = vec![false; self.vertices.len().div_ceil(PATCH_VERTEX_BLOCK)];
+        let mut index_dirty = vec![false; new_len.div_ceil(PATCH_INDEX_BLOCK)];
+        self.tri_indices.resize(old_len.max(new_len), 0);
+        // A corner takes its new render vertex before it lets go of the old one, so a vertex both use stays.
+        let mut redo_corner = |cache: &mut Self, seams: &mut UvSeamState, c: usize, had: bool| {
+            let id = cache.seam_vertex(seams, src, new_tris[c], new_uvs[c], &mut vertex_dirty);
+            seams.uses[id as usize] += 1;
+            if had {
+                let before = cache.tri_indices[c];
+                cache.release_seam_vertex(seams, before);
+            }
+            cache.tri_indices[c] = id;
+            flag_blocks(&mut index_dirty, PATCH_INDEX_BLOCK, c);
+        };
+        for (b, flag) in differs.iter().enumerate() {
+            if !flag.load(std::sync::atomic::Ordering::Relaxed) {
+                continue;
+            }
+            for t in (b * SEAM_TRI_BLOCK)..((b + 1) * SEAM_TRI_BLOCK).min(common / 3) {
+                let c0 = t * 3;
+                let changed = (c0..c0 + 3).any(|c| {
+                    seams.src_tris[c] != new_tris[c]
+                        || seams.src_uvs[c][0].to_bits() != new_uvs[c][0].to_bits()
+                        || seams.src_uvs[c][1].to_bits() != new_uvs[c][1].to_bits()
+                });
+                if changed {
+                    for c in c0..c0 + 3 {
+                        redo_corner(self, &mut seams, c, true);
+                    }
+                }
+            }
+            // The record of what the copy last saw follows block by block: copying all of it would
+            // cost more than everything else here.
+            let (start, end) = (b * corners, ((b + 1) * corners).min(common));
+            seams.src_tris[start..end].copy_from_slice(&new_tris[start..end]);
+            seams.src_uvs[start..end].copy_from_slice(&new_uvs[start..end]);
+        }
+        for c in common..new_len {
+            redo_corner(self, &mut seams, c, false);
+        }
+        for c in new_len..old_len {
+            let before = self.tri_indices[c];
+            self.release_seam_vertex(&mut seams, before);
+        }
+        self.tri_indices.truncate(new_len);
+        // Every render vertex of a mesh vertex that is gone has been let go of by now.
+        self.vert_to_render_head.truncate(vc);
+        seams.src_tris.truncate(common);
+        seams.src_tris.extend_from_slice(&new_tris[common..]);
+        seams.src_uvs.truncate(common);
+        seams.src_uvs.extend_from_slice(&new_uvs[common..]);
+
+        // Positions, normals and colours follow the mesh: compare every render vertex with its mesh
+        // vertex, on all cores, and write the ones that differ. The unused ones follow mesh vertex 0.
+        let n = self.vertices.len();
+        vertex_dirty.resize(n.div_ceil(PATCH_VERTEX_BLOCK), false);
+        let moved: Vec<std::sync::atomic::AtomicBool> = (0..vertex_dirty.len()).map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
+        {
+            let out = SharedMut(self.vertices.as_mut_ptr());
+            let source_verts = &self.source_verts;
+            crate::pool::parallel_for(moved.len(), 64, |first, last| {
+                let out = &out;
+                for (b, flag) in moved.iter().enumerate().take(last).skip(first) {
+                    let mut any = false;
+                    for r in (b * PATCH_VERTEX_BLOCK)..((b + 1) * PATCH_VERTEX_BLOCK).min(n) {
+                        // Each block is written by one thread only.
+                        let dst = unsafe { &mut *out.0.add(r) };
+                        let mut want = src[source_verts[r] as usize];
+                        want.uv0_u = dst.uv0_u;
+                        want.uv0_v = dst.uv0_v;
+                        let bytes = |v: &crate::zig_ffi::MoonshineVertex48| unsafe { *(v as *const crate::zig_ffi::MoonshineVertex48).cast::<[u8; 48]>() };
+                        if bytes(&want) != bytes(dst) {
+                            *dst = want;
+                            any = true;
+                        }
+                    }
+                    if any {
+                        flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+            });
+        }
+        for (dirty, moved) in vertex_dirty.iter_mut().zip(&moved) {
+            *dirty |= moved.load(std::sync::atomic::Ordering::Relaxed);
+        }
+
+        let mut vertex_ranges = std::mem::take(&mut self.patch.vertex_ranges);
+        let mut index_ranges = std::mem::take(&mut self.patch.index_ranges);
+        let written_verts = flagged_ranges(&vertex_dirty, PATCH_VERTEX_BLOCK, n, &mut vertex_ranges);
+        let written_indices = flagged_ranges(&index_dirty, PATCH_INDEX_BLOCK, new_len, &mut index_ranges);
+        // Past half of either buffer the ranges save nothing over sending it whole.
+        if written_verts * 2 < n.max(1) && written_indices * 2 < new_len.max(1) {
+            crate::dirty::DirtyTracker::coalesce_ranges(&mut vertex_ranges);
+            crate::dirty::DirtyTracker::coalesce_ranges(&mut index_ranges);
+            self.patch.vertex_ranges = vertex_ranges;
+            self.patch.index_ranges = index_ranges;
+        } else {
+            self.patch.clear();
+        }
+        self.group_tri_offsets.clear();
+        self.group_tris.clear();
+        self.group_vert_offsets.clear();
+        self.group_verts.clear();
+        self.is_identity = false;
+        self.uv_seams = Some(seams);
         true
     }
 
@@ -577,11 +859,29 @@ impl SurfaceRenderCache {
                     }
                     return;
                 } else if smooth_sculpt && self.vert_to_render_head.len() == vc {
+                    // As above: a brush dab is added to a patch nobody has sent yet.
+                    let extend_patch = self.patch.valid && self.patch.to == self.signature();
+                    // Render vertices that no triangle uses stand as copies of mesh vertex 0.
+                    let unused: &[u32] = self.uv_seams.as_ref().map_or(&[], |seams| &seams.free);
                     for r in dirty_ranges {
                         let s = (r.start as usize).min(vc);
                         let e = (s + r.count as usize).min(vc);
                         for vi in s..e {
                             let src = src_mv[vi];
+                            if vi == 0 {
+                                for &rv in unused {
+                                    let dst = &mut self.vertices[rv as usize];
+                                    let uv = (dst.uv0_u, dst.uv0_v);
+                                    *dst = src;
+                                    (dst.uv0_u, dst.uv0_v) = uv;
+                                    if !self.dirty_render_full {
+                                        self.dirty_render_ranges.push(crate::dirty::DirtyRange::new(rv, 1));
+                                    }
+                                    if extend_patch {
+                                        self.patch.vertex_ranges.push(crate::dirty::DirtyRange::new(rv, 1));
+                                    }
+                                }
+                            }
                             self.bounds_min[0] = self.bounds_min[0].min(src.px);
                             self.bounds_min[1] = self.bounds_min[1].min(src.py);
                             self.bounds_min[2] = self.bounds_min[2].min(src.pz);
@@ -600,6 +900,9 @@ impl SurfaceRenderCache {
                                 if !self.dirty_render_full {
                                     self.dirty_render_ranges.push(crate::dirty::DirtyRange::new(rv, 1));
                                 }
+                                if extend_patch {
+                                    self.patch.vertex_ranges.push(crate::dirty::DirtyRange::new(rv, 1));
+                                }
                                 rv = self.vert_to_render_next[rv as usize];
                             }
                         }
@@ -614,6 +917,10 @@ impl SurfaceRenderCache {
                     }
                     self.cached_geom_gen = ggen;
                     self.cached_attr_gen = agen;
+                    if extend_patch {
+                        crate::dirty::DirtyTracker::coalesce_ranges(&mut self.patch.vertex_ranges);
+                        self.seal_patch();
+                    }
                     return;
                 } else if !smooth_sculpt && self.vert_to_render_head.len() == vc {
                     self.sync_local_edit_dirty_ranges(src_mv, dirty_ranges, vc);
@@ -684,9 +991,19 @@ impl SurfaceRenderCache {
         // dynamic topology step, most of that copy is still right: write only what differs.
         let patched = tc > 0
             && smooth_sculpt
-            && mesh.attrs.uv0_corner().is_none()
             && mesh.geom.moonshine_vertices.len() >= vc
-            && self.patch_identity_copy(mesh);
+            && if mesh.attrs.uv0_corner().is_none() { self.patch_identity_copy(mesh) } else { self.patch_seam_copy(mesh) };
+        // A sculpt mesh with UV seams whose topology changes once is likely to change again (dynamic
+        // topology): the rebuild below then keeps what the next change needs to be followed in place.
+        let follow_seams = !patched
+            && smooth_sculpt
+            && self.cached_smooth_sculpt
+            && self.cached_topo_gen != u64::MAX
+            && !self.vert_to_render_head.is_empty()
+            && self.normal_groups.is_empty();
+        if !patched {
+            self.uv_seams = None;
+        }
 
         // Full topology/attribute rebuild with UV-seam + 45-degree auto-smooth crease normal splitting.
         if !patched {
@@ -760,6 +1077,15 @@ impl SurfaceRenderCache {
                 }
                 self.is_identity = self.vertices.len() == vc
                     && self.source_verts.iter().enumerate().all(|(i, &sv)| sv == i as u32);
+                if follow_seams && tri_uvs.len() == mesh.geom.tri_indices.len() {
+                    let mut uses = vec![0u32; self.vertices.len()];
+                    for &id in &self.tri_indices {
+                        uses[id as usize] += 1;
+                    }
+                    self.uv_seams = Some(UvSeamState { src_tris: mesh.geom.tri_indices.clone(), src_uvs: tri_uvs, uses, free: Vec::new() });
+                    // Updates go through each mesh vertex's list of render vertices from here on.
+                    self.is_identity = false;
+                }
             } else {
                 let tri_uvs = if has_corner_uv {
                     mesh.extract_triangle_uvs()
@@ -2421,6 +2747,146 @@ mod surface_cache_tests {
             "a patch must be a small part of the mesh: {} of {whole_mesh} elements per patch",
             reader.elements_sent / reader.patched
         );
+    }
+
+    /// The seam-split copy must draw what a copy built from scratch draws, and its own records must
+    /// add up: use counts, each mesh vertex's list of render vertices, and the free ones.
+    fn assert_seam_copy_is_sound(cache: &SurfaceRenderCache, mesh: &crate::Mesh, when: &str) {
+        let mut fresh_mesh = mesh.clone();
+        let mut fresh = SurfaceRenderCache::default();
+        fresh.sync(&mut fresh_mesh);
+        assert_eq!(cache.tri_indices.len(), fresh.tri_indices.len(), "{when}: triangle count");
+        let bytes = |v: &crate::zig_ffi::MoonshineVertex48| unsafe { *(v as *const crate::zig_ffi::MoonshineVertex48).cast::<[u8; 48]>() };
+        let differing = cache
+            .tri_indices
+            .iter()
+            .zip(&fresh.tri_indices)
+            .filter(|&(&a, &b)| bytes(&cache.vertices[a as usize]) != bytes(&fresh.vertices[b as usize]))
+            .count();
+        assert_eq!(differing, 0, "{when}: {differing} triangle corners draw another vertex than a fresh copy");
+
+        let Some(seams) = cache.uv_seams.as_ref() else {
+            return;
+        };
+        let vc = mesh.geom.vertex_count();
+        let mut uses = vec![0u32; cache.vertices.len()];
+        for &id in &cache.tri_indices {
+            uses[id as usize] += 1;
+        }
+        assert!(uses == seams.uses, "{when}: the use counts are off");
+        assert_eq!(cache.vert_to_render_head.len(), vc, "{when}: one list per mesh vertex");
+        let mut listed = vec![0u32; cache.vertices.len()];
+        for v in 0..vc {
+            let mut cur = cache.vert_to_render_head[v];
+            while cur != u32::MAX {
+                assert_eq!(cache.source_verts[cur as usize] as usize, v, "{when}: render vertex {cur} is in the list of another mesh vertex");
+                listed[cur as usize] += 1;
+                cur = cache.vert_to_render_next[cur as usize];
+            }
+        }
+        for id in 0..cache.vertices.len() {
+            let expected = u32::from(uses[id] > 0);
+            assert_eq!(listed[id], expected, "{when}: render vertex {id} with {} uses is listed {} times", uses[id], listed[id]);
+            assert!((cache.source_verts[id] as usize) < vc, "{when}: render vertex {id} points past the mesh");
+        }
+        let mut free = seams.free.clone();
+        free.sort_unstable();
+        let unused: Vec<u32> = (0..cache.vertices.len() as u32).filter(|&id| uses[id as usize] == 0).collect();
+        assert!(free == unused, "{when}: the free list is not the unused vertices");
+        // Every render vertex is a true copy of its mesh vertex, the unused ones of mesh vertex 0.
+        for (id, vertex) in cache.vertices.iter().enumerate() {
+            let mut expected = mesh.geom.moonshine_vertices[cache.source_verts[id] as usize];
+            (expected.uv0_u, expected.uv0_v) = (vertex.uv0_u, vertex.uv0_v);
+            assert!(bytes(&expected) == bytes(vertex), "{when}: render vertex {id} with {} uses is not a copy of its mesh vertex", uses[id]);
+        }
+    }
+
+    #[test]
+    fn dyntopo_on_a_mesh_with_uv_seams_updates_the_render_copy_in_place() {
+        use crate::primitives::make_icosphere;
+        use crate::sculpt::{BrushKind, BrushParams, FalloffCurve};
+
+        let mut mesh = make_icosphere(1.0, 5);
+        mesh.geom.recompute_normals_full();
+        mesh.uv_project_box(1.0);
+        mesh.set_mode(crate::MeshMode::Sculpt);
+        mesh.ensure_pbvh(true);
+        let mut cache = SurfaceRenderCache::default();
+        let mut reader = PatchReader::default();
+        let sync = |cache: &mut SurfaceRenderCache, mesh: &mut crate::Mesh| {
+            cache.sync(mesh);
+            mesh.clear_gpu_dirty_ranges();
+        };
+        sync(&mut cache, &mut mesh);
+        reader.read(&mut cache);
+        assert!(cache.vertices.len() > mesh.geom.vertex_count(), "the box projection must leave UV seams");
+
+        let brush = BrushParams { kind: BrushKind::Draw, radius: 0.22, strength: 0.4, falloff: FalloffCurve::Smooth, ..Default::default() };
+        let (mut grew, mut shrank, mut extended) = (0, 0, 0);
+        for step in 0..48usize {
+            let angle = step as f32 * 0.21;
+            let center = [angle.sin() * 0.6, 0.25 * (angle * 0.7).cos(), (1.0 - 0.36 * angle.sin().powi(2) - 0.0625 * (angle * 0.7).cos().powi(2)).sqrt()];
+            let detail = if step % 3 == 2 { 0.11 } else { 0.022 };
+            let (tris_before, verts_before) = (mesh.geom.tri_count(), mesh.geom.vertex_count());
+            mesh.dyntopo_refine_in_sphere(center, 0.22, detail);
+            grew += usize::from(mesh.geom.tri_count() > tris_before);
+            shrank += usize::from(mesh.geom.vertex_count() < verts_before);
+            assert_eq!(mesh.attrs.uv0_corner().map(<[_]>::len), Some(mesh.geom.tri_indices.len()), "step {step}: dyntopo keeps a UV per corner");
+
+            // Every fifth step the cache is synced between the refine and the dab, as an app does that
+            // syncs after each call: the dab's vertices are added to the unread patch.
+            let synced_between = step % 5 == 4;
+            if synced_between {
+                sync(&mut cache, &mut mesh);
+                assert_seam_copy_is_sound(&cache, &mesh, &format!("step {step} after the refine"));
+            }
+            let offered_before_dab = cache.patch_from(reader.signature).is_some();
+            mesh.begin_sculpt_stroke(BrushKind::Draw, center);
+            mesh.sculpt_dab(center, center, brush);
+            mesh.end_sculpt_stroke();
+            sync(&mut cache, &mut mesh);
+            extended += usize::from(synced_between && offered_before_dab && cache.patch_from(reader.signature).is_some());
+            reader.read(&mut cache);
+
+            assert_seam_copy_is_sound(&cache, &mesh, &format!("step {step}"));
+            assert!(reader.vertices == cache.vertices, "step {step}: the reader's vertices differ after {} patches", reader.patched);
+            assert!(reader.indices == cache.tri_indices, "step {step}: the reader's indices differ after {} patches", reader.patched);
+        }
+        assert!(grew >= 10 && shrank >= 5, "the stroke must both split ({grew}) and collapse ({shrank})");
+        assert!(cache.uv_seams.is_some(), "the copy must still be followed in place at the end");
+
+        // Render vertices that nothing uses stand as copies of mesh vertex 0: a dab that moves it,
+        // with no topology change, must move them too and tell the reader.
+        let coarse_at = [0.6 * 1.0f32.sin(), 0.25 * 0.7f32.cos(), 0.8];
+        for _ in 0..6 {
+            if cache.uv_seams.as_ref().is_some_and(|seams| !seams.free.is_empty()) {
+                break;
+            }
+            mesh.dyntopo_refine_in_sphere(coarse_at, 0.22, 0.2);
+            sync(&mut cache, &mut mesh);
+        }
+        reader.read(&mut cache);
+        assert!(cache.uv_seams.as_ref().is_some_and(|seams| !seams.free.is_empty()), "collapsing must leave unused render vertices");
+        let first = [mesh.geom.px[0], mesh.geom.py[0], mesh.geom.pz[0]];
+        mesh.begin_sculpt_stroke(BrushKind::Draw, first);
+        mesh.sculpt_dab(first, first, BrushParams { radius: 0.1, ..brush });
+        mesh.end_sculpt_stroke();
+        assert!(first != [mesh.geom.px[0], mesh.geom.py[0], mesh.geom.pz[0]], "the dab must move mesh vertex 0");
+        sync(&mut cache, &mut mesh);
+        assert!(cache.patch_from(reader.signature).is_none(), "nothing is pending after a read, so the dab reports its vertices the usual way");
+        reader.read(&mut cache);
+        assert_seam_copy_is_sound(&cache, &mesh, "after a dab on mesh vertex 0");
+        assert!(reader.vertices == cache.vertices, "the reader's vertices differ after a dab on mesh vertex 0");
+        assert!(extended >= 3, "a dab after an unread patch must extend it, got {extended}");
+        assert!(reader.patched >= 30, "most steps must be sent as a patch, got {} of 48 ({} whole)", reader.patched, reader.whole);
+        let whole_mesh = cache.vertices.len() + cache.tri_indices.len();
+        assert!(
+            reader.elements_sent / reader.patched < whole_mesh / 4,
+            "a patch must be a small part of the mesh: {} of {whole_mesh} elements per patch",
+            reader.elements_sent / reader.patched
+        );
+        let unused = cache.uv_seams.as_ref().map_or(0, |seams| seams.free.len());
+        assert!(unused * 4 < cache.vertices.len(), "unused render vertices must not pile up: {unused} of {}", cache.vertices.len());
     }
 
     #[test]

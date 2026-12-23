@@ -2,7 +2,7 @@
 //! render copy up to date and sending it to the GPU, step by step, next to the ray pick that finds the
 //! brush position, the refine and the dab.
 //!
-//! `cargo run --release -p dittomesh-gpu --example dyntopo_sync -- <0 quad sphere | 1 icosphere> <subdivisions> [steps] [radius in hundredths] [detail in ten-thousandths]`
+//! `cargo run --release -p dittomesh-gpu --example dyntopo_sync -- <0 quad sphere | 1 icosphere | 2 icosphere with UV seams> <subdivisions> [steps] [radius in hundredths] [detail in ten-thousandths]`
 
 use std::time::Instant;
 
@@ -28,6 +28,10 @@ fn main() {
     let mut gpu = GpuViewport::new().expect("a Vulkan, Metal or DirectX adapter");
     let mut scene = Scene::new();
     let mut sphere = if kind == 0 { primitives::make_quad_sphere(1.0, subdivisions) } else { primitives::make_icosphere(1.0, subdivisions) };
+    if kind == 2 {
+        // UV seams, as on any mesh that was unwrapped for painting.
+        sphere.uv_project_box(1.0);
+    }
     sphere.geom.recompute_normals_full();
     sphere.set_mode(MeshMode::Sculpt);
     sphere.ensure_pbvh(true);

@@ -3239,11 +3239,25 @@ mod tests {
 
     #[test]
     fn dyntopo_steps_send_only_what_changed_and_draw_the_same_picture_as_a_whole_upload() {
+        dyntopo_steps_send_only_what_changed(false);
+    }
+
+    /// A mesh with UV seams draws some vertices more than once, so its render copy is not the mesh's
+    /// own vertex list: every painted or imported mesh is of this kind.
+    #[test]
+    fn dyntopo_steps_on_a_mesh_with_uv_seams_send_only_what_changed_and_draw_the_same_picture() {
+        dyntopo_steps_send_only_what_changed(true);
+    }
+
+    fn dyntopo_steps_send_only_what_changed(uv_seams: bool) {
         use dittomesh_core::{BrushKind, BrushParams, FalloffCurve, MeshMode};
         let mut gpu = GpuViewport::new().expect("Expected Vulkan or Metal GPU adapter");
         let mut scene = Scene::new();
         let mut sphere = dittomesh_core::primitives::make_icosphere(1.0, 5);
         sphere.geom.recompute_normals_full();
+        if uv_seams {
+            sphere.uv_project_box(1.0);
+        }
         sphere.set_mode(MeshMode::Sculpt);
         sphere.ensure_pbvh(true);
         let mesh_id = scene.add_mesh(sphere);
@@ -3296,8 +3310,10 @@ mod tests {
         let stats = gpu.stats();
         // The whole mesh is sent when its buffers must grow and when the kernel renumbers the mesh to
         // rebuild its spatial index, which a mesh this small does every few steps.
-        assert!(stats.vbo_full_uploads <= 6 && stats.ibo_uploads <= 6, "too many whole uploads: {} vertex, {} index", stats.vbo_full_uploads, stats.ibo_uploads);
-        assert!(stats.vbo_partial_uploads as usize >= STEPS - 6, "most steps must send only what changed, got {}", stats.vbo_partial_uploads);
+        // With UV seams the first topology change also builds the copy that later ones are followed in.
+        let whole = if uv_seams { 7 } else { 6 };
+        assert!(stats.vbo_full_uploads <= whole && stats.ibo_uploads <= whole, "too many whole uploads: {} vertex, {} index", stats.vbo_full_uploads, stats.ibo_uploads);
+        assert!(stats.vbo_partial_uploads as usize >= STEPS - whole as usize, "most steps must send only what changed, got {}", stats.vbo_partial_uploads);
         // The brush covers a large part of a mesh this small, and the mesh grows by half on the way.
         assert!(
             stats.vbo_bytes_uploaded < whole_mesh_bytes * STEPS as u64 / 2,
