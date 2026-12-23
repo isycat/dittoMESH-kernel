@@ -906,12 +906,17 @@ where
             .map(|&li| pbvh.leaf_tris_slice(li as usize).len())
             .sum();
         local_tris = Vec::with_capacity(approx_tris);
+        // Filled after the narrowing below. Its size stays what it was when it held every leaf triangle,
+        // because the order it later gives the triangles back in depends on it.
         local_tri_set = det_set_with_capacity(approx_tris);
+        // A triangle is listed by every leaf that holds one of its vertices: one bit each drops the repeats.
+        let mut tri_seen = vec![0u64; init_tc.div_ceil(64)];
         for li in hit_leaves {
             hit_leaf_set.insert(li);
             for &tid in pbvh.leaf_tris_slice(li as usize) {
                 let tu = tid as usize;
-                if tu < init_tc && local_tri_set.insert(tu) {
+                if tu < init_tc && tri_seen[tu >> 6] >> (tu & 63) & 1 == 0 {
+                    tri_seen[tu >> 6] |= 1 << (tu & 63);
                     local_tris.push(tu);
                 }
             }
@@ -941,7 +946,20 @@ where
         dx * dx + dy * dy + dz * dz
     };
     let tri_hits_sphere = |g: &GeometryStore, a: u32, b: u32, c: u32| -> bool {
-        point_triangle_dist_sq(center, vpos(g, a), vpos(g, b), vpos(g, c)) <= r2
+        let (pa, pb, pc) = (vpos(g, a), vpos(g, b), vpos(g, c));
+        // Most triangles of the leaves around the brush are far from it: their box settles that without
+        // the exact distance. The margin leaves every close call to the exact test.
+        let mut box_d2 = 0.0f32;
+        for axis in 0..3 {
+            let lo = pa[axis].min(pb[axis]).min(pc[axis]);
+            let hi = pa[axis].max(pb[axis]).max(pc[axis]);
+            let gap = (lo - center[axis]).max(center[axis] - hi).max(0.0);
+            box_d2 += gap * gap;
+        }
+        if box_d2 > r2 * 1.001 + f32::MIN_POSITIVE {
+            return false;
+        }
+        point_triangle_dist_sq(center, pa, pb, pc) <= r2
     };
     let tri_normal_raw = |p0: [f32; 3], p1: [f32; 3], p2: [f32; 3]| -> [f32; 3] {
         let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
@@ -1053,15 +1071,21 @@ where
     // sphere-hitting triangle has its full 1-ring inside `hit_leaves`, this is 100% topologically exact
     // while shrinking the working set from ~15K leaf triangles down to ~100 brush triangles!
     if use_local {
+        // One bit per vertex of a triangle that hits the sphere, for the test of every gathered triangle.
+        let mut in_sphere = vec![0u64; init_vc.div_ceil(64)];
         for &t in &local_tris {
             let base = t * 3;
             let a = geom.tri_indices[base];
             let b = geom.tri_indices[base + 1];
             let c = geom.tri_indices[base + 2];
             if tri_hits_sphere(geom, a, b, c) {
-                sphere_verts.insert(a);
-                sphere_verts.insert(b);
-                sphere_verts.insert(c);
+                for v in [a, b, c] {
+                    let vu = v as usize;
+                    if in_sphere[vu >> 6] >> (vu & 63) & 1 == 0 {
+                        in_sphere[vu >> 6] |= 1 << (vu & 63);
+                        sphere_verts.insert(v);
+                    }
+                }
             }
         }
         if sphere_verts.is_empty() {
@@ -1069,11 +1093,11 @@ where
         }
         local_tris.retain(|&t| {
             let base = t * 3;
-            sphere_verts.contains(&geom.tri_indices[base])
-                || sphere_verts.contains(&geom.tri_indices[base + 1])
-                || sphere_verts.contains(&geom.tri_indices[base + 2])
+            (0..3).any(|k| {
+                let vu = geom.tri_indices[base + k] as usize;
+                in_sphere[vu >> 6] >> (vu & 63) & 1 == 1
+            })
         });
-        local_tri_set.clear();
         local_tri_set.extend(local_tris.iter().copied());
         local_before.extend(local_tris.iter().map(|&t| TriBefore::of(geom, t)));
     }
