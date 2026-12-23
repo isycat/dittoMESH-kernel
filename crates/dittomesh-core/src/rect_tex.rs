@@ -77,7 +77,7 @@ impl TexelPlane<1> for MaskPlane<'_> {
 #[cfg(test)]
 mod tests {
     use crate::material_graph::{LayerBlendMode, MeshMapKind, Tex2D};
-    use crate::material_layers::{
+    use crate::material_layers::{LivePreview, 
         AnchorChannel, LayerFilter, MaskEffectOp, MaterialLayer, MaterialLayerKind, MaterialLayerStack, MultiChannelBrush, PbrChannelMask, ProjectionMode,
     };
     use crate::scene::Mesh;
@@ -130,11 +130,11 @@ mod tests {
     }
 
     /// Adds layers, some of them in groups, and returns the ones that can be painted.
-    fn random_stack(dice: &mut Dice) -> (MaterialLayerStack, Vec<u32>) {
-        let mut stack = MaterialLayerStack::new(SIZE, SIZE);
+    fn random_stack(dice: &mut Dice, size: u32) -> (MaterialLayerStack, Vec<u32>) {
+        let mut stack = MaterialLayerStack::new(size, size);
         let kinds = [MeshMapKind::Position, MeshMapKind::Curvature, MeshMapKind::WorldNormal, MeshMapKind::AmbientOcclusion];
         stack.set_mesh_maps(kinds.map(|kind| {
-            let mut map = noise(dice, SIZE);
+            let mut map = noise(dice, size);
             if matches!(kind, MeshMapKind::AmbientOcclusion | MeshMapKind::Curvature) {
                 map.data.iter_mut().for_each(|t| *t = [t[0], t[0], t[0], 1.0]);
             }
@@ -292,7 +292,7 @@ mod tests {
         let mut bad = Vec::new();
         for seed in 1..=150 {
             let mut dice = Dice(0x9E37_79B9_7F4A_7C15_u64.wrapping_mul(seed));
-            let (mut stack, paints) = random_stack(&mut dice);
+            let (mut stack, paints) = random_stack(&mut dice, SIZE);
             stack.sync_uv_gutter(&mesh);
             stack.evaluate_full();
             for _ in 0..8 {
@@ -327,6 +327,77 @@ mod tests {
             }
         }
         assert!(bad.is_empty(), "{} {bad:?}", bad.len());
+    }
+
+    #[test]
+    fn a_live_preview_follows_every_edit() {
+        let mut mesh = primitives::make_grid(2.0, 2.0, 12, 12);
+        mesh.ensure_topology();
+        for seed in 1..=60 {
+            let mut dice = Dice(0x9E37_79B9_7F4A_7C15_u64.wrapping_mul(seed));
+            let (mut stack, paints) = random_stack(&mut dice, 256);
+            let mut live = (LivePreview::default(), MaterialLayerStack::new(1, 1));
+            for round in 0..8 {
+                match dice.roll(3) {
+                    0 => step(&mut dice, &mut stack, &mesh, &paints),
+                    _ => edit(&mut dice, &mut stack),
+                }
+                if round == 4 {
+                    stack.sync_uv_gutter(&mesh);
+                }
+                let mut fresh = (LivePreview::default(), MaterialLayerStack::new(1, 1));
+                let [live, fresh] = [&mut live, &mut fresh].map(|(preview, small)| {
+                    assert!(preview.sync(small, &stack, 64));
+                    small.evaluate_dirty();
+                    small.composite.to_pbr()
+                });
+                for (name, a, b) in [("color", &live.base_color, &fresh.base_color), ("height", &live.height, &fresh.height), ("normal", &live.normal, &fresh.normal), ("glow", &live.emissive, &fresh.emissive)] {
+                    let same = a.data.iter().zip(&b.data).all(|(a, b)| (0..4).all(|k| (a[k] - b[k]).abs() < 2e-3));
+                    assert!(same, "{name} of stack {seed} in round {round}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_live_preview_looks_like_the_texture_it_stands_for() {
+        let mut mesh = primitives::make_grid(2.0, 2.0, 12, 12);
+        mesh.ensure_topology();
+        let mut stack = MaterialLayerStack::new(512, 512);
+        let mut position = Tex2D::empty(512, 512);
+        position.data.extend((0..512 * 512).map(|i| [(i % 512) as f32 / 511.0, 0.5, (i / 512) as f32 / 511.0, 1.0]));
+        stack.set_mesh_maps([(MeshMapKind::Position, position)].into_iter().collect());
+        let maps = stack.add_fill_layer("Maps", [0.5; 4], 0.0, 0.5, 0.5);
+        let texels: Vec<i32> = (0..512 * 512).map(|i| (i % 512 / 2) << 16 | (i / 512 / 2) << 8 | 0x40).collect();
+        stack.set_fill_packed_maps(maps, PackedPbrMaps::new(512, 512, &texels, Some(&texels), None).expect("maps that fit"));
+        let mud = stack.add_fill_layer("Mud", [0.2, 0.1, 0.05, 1.0], 0.0, 0.9, 0.6);
+        let ground = MaskEffectOp::PositionGenerator { axis: 0, min_val: 0.2, max_val: 0.8, invert: false };
+        stack.edit_layer_mask(mud, |mask| mask.push_effect(ground, LayerBlendMode::Normal, 1.0));
+        let paint = stack.add_paint_layer("Paint");
+        let brush = MultiChannelBrush { base_color: [0.9, 0.1, 0.1, 1.0], radius: 0.3, strength: 1.0, ..Default::default() };
+        stack.paint_3d_material_ribbon(&mesh, paint, &[[-0.5, 0.0, -0.3], [0.4, 0.0, 0.2]], brush, None, 1.0, [0.0; 3], 1, 1, false);
+        stack.sync_uv_gutter(&mesh);
+        stack.evaluate_full();
+
+        let (mut preview, mut small) = (LivePreview::default(), MaterialLayerStack::new(1, 1));
+        assert!(preview.sync(&mut small, &stack, 128));
+        small.evaluate_dirty();
+        assert_eq!((small.width, small.height), (128, 128));
+        let (mut most, mut sum) = (0.0f32, 0.0);
+        for y in 0..128 {
+            for x in 0..128 {
+                let block = (0..16).map(|i| stack.composite.base_color.data[(y * 4 + i / 4) * 512 + x * 4 + i % 4]);
+                let full = block.fold([0.0; 3], |sum, px| std::array::from_fn(|k| sum[k] + px[k] / 16.0));
+                let shown = small.composite.base_color.data[y * 128 + x];
+                let error = (0..3).map(|k| (full[k] - shown[k]).abs()).fold(0.0, f32::max);
+                most = most.max(error);
+                sum += error;
+            }
+        }
+        let average = sum / (128.0 * 128.0);
+        assert!(average < 0.004 && most < 0.06, "off by {average} on average and {most} at most");
+
+        assert!(!preview.sync(&mut small, &stack, 512), "A texture that is small enough needs no preview");
     }
 
     #[test]

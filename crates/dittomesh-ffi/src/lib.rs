@@ -4016,6 +4016,8 @@ pub struct DmMaterialStack {
     brush_stamp_unpack_count: u64,
     /// The channels last handed out by `dm_mat_stack_channel_ptr`, which gives four numbers per texel.
     channel_views: std::sync::Mutex<std::collections::BTreeMap<u32, dittomesh_core::Tex2D>>,
+    /// See `dm_mat_stack_live_preview`.
+    preview: Option<(dittomesh_core::material_layers::LivePreview, Box<DmMaterialStack>)>,
 }
 
 #[unsafe(no_mangle)]
@@ -4026,6 +4028,7 @@ pub extern "C" fn dm_mat_stack_create(width: u32, height: u32) -> *mut DmMateria
         cached_brush_stamp: None,
         brush_stamp_unpack_count: 0,
         channel_views: std::sync::Mutex::default(),
+        preview: None,
     }))
 })
 }
@@ -4036,6 +4039,41 @@ pub unsafe extern "C" fn dm_mat_stack_destroy(stack: *mut DmMaterialStack) {
     if !stack.is_null() {
         drop(unsafe { Box::from_raw(stack) });
     }
+})
+}
+
+/// A small copy of `stack` for showing edits while they are being made, with no edge longer than `max_edge`. It has what
+/// changed since the last call pending, so blend and pack it like any other stack. Leave `stack` itself unblended until
+/// the edits pause: what they change stays pending there.
+///
+/// The copy belongs to `stack`. It is valid until the next call with the same `stack`, and must not be destroyed or edited.
+/// Writes its width and height to `out_size` unless that is null.
+/// Returns null when `stack` is small enough by itself. A `max_edge` of 0 frees the copy.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mat_stack_live_preview(stack: *mut DmMaterialStack, max_edge: u32, out_size: *mut u32) -> *mut DmMaterialStack {
+    catch_ffi_panic("dm_mat_stack_live_preview", FfiFallback::ffi_fallback(), || {
+    if stack.is_null() {
+        return std::ptr::null_mut();
+    }
+    let stack = unsafe { &mut *stack };
+    let (mut copies, mut small) = stack.preview.take().unwrap_or_else(|| {
+        let small = DmMaterialStack {
+            inner: dittomesh_core::MaterialLayerStack::new(1, 1),
+            cached_brush_stamp: None,
+            brush_stamp_unpack_count: 0,
+            channel_views: std::sync::Mutex::default(),
+            preview: None,
+        };
+        (Default::default(), Box::new(small))
+    });
+    if !copies.sync(&mut small.inner, &stack.inner, max_edge) {
+        return std::ptr::null_mut();
+    }
+    if !out_size.is_null() {
+        unsafe { std::ptr::copy_nonoverlapping([small.inner.width, small.inner.height].as_ptr(), out_size, 2) };
+    }
+    let (_, small) = stack.preview.insert((copies, small));
+    &mut **small as *mut DmMaterialStack
 })
 }
 
@@ -9744,6 +9782,7 @@ pub unsafe extern "C" fn dm_mat_stack_create_udim(
         cached_brush_stamp: None,
         brush_stamp_unpack_count: 0,
         channel_views: std::sync::Mutex::default(),
+        preview: None,
     }))
 })
 }
@@ -12099,6 +12138,7 @@ pub unsafe extern "C" fn dm_mat_stack_deserialize(
                 cached_brush_stamp: None,
                 brush_stamp_unpack_count: 0,
                 channel_views: std::sync::Mutex::default(),
+                preview: None,
             }))
         }
         Err(msg) => {
@@ -12325,6 +12365,34 @@ mod paint_archive_tests {
             assert_eq!(dm_mesh_undo(scene, target), 1);
 
             dm_scene_destroy(scene);
+        }
+    }
+
+    #[test]
+    fn a_live_preview_is_packed_like_a_stack() {
+        unsafe {
+            let stack = dm_mat_stack_create(256, 256);
+            let fill = dm_mat_stack_add_fill_layer(stack, 1.0, 0.0, 0.0, 1.0, 0.0, 0.5, 0.5);
+            let (mut base, mut aorm) = (vec![0i32; 64 * 64], vec![0i32; 64 * 64]);
+            let (mut rects, mut channels) = ([0i32; 16], 0i32);
+            let mut show = |full: i32| {
+                let mut size = [0; 2];
+                let small = dm_mat_stack_live_preview(stack, 64, size.as_mut_ptr());
+                assert_eq!(size, [64, 64]);
+                let count = dm_mat_stack_pack_dirty_pbr_tiles_argb_flipped(
+                    small, base.as_mut_ptr(), aorm.as_mut_ptr(), std::ptr::null_mut(), std::ptr::null_mut(),
+                    64 * 64, full, rects.as_mut_ptr(), 4, &mut channels,
+                );
+                (count, base[64 * 32 + 32] as u32 & 0x00FF_FFFF)
+            };
+            assert_eq!(show(1), (1, 0x00FF_0000));
+            (*stack).inner.get_layer_mut(fill).unwrap().visible = false;
+            let (count, hidden) = show(0);
+            assert!(count == 1 && hidden != 0x00FF_0000);
+            assert_eq!(show(0).0, 0, "Nothing changed since");
+            assert!(dm_mat_stack_live_preview(stack, 0, std::ptr::null_mut()).is_null());
+            assert!((*stack).preview.is_none());
+            dm_mat_stack_destroy(stack);
         }
     }
 

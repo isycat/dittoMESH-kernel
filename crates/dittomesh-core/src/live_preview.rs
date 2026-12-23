@@ -1,0 +1,334 @@
+//! A small copy of a layer stack that keeps up while a slider moves. It has the same layers and settings, with every
+//! painted plane, fill texture and baked map reduced, so it blends in a fraction of the time.
+
+use super::*;
+use crate::material_graph::{Texture, linear_to_srgb, srgb_to_linear};
+use crate::tiled_tex::TILE_TEXELS;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
+
+const SIDE: u32 = crate::paint_tile_engine::DIRTY_TILE_SIZE;
+const MAX_FACTOR: u32 = 8;
+/// What a texel outside the UV islands counts for next to one inside.
+const OUTSIDE: f32 = 1e-6;
+
+/// Reduced copies, each with the original it was made from. A copy counts as long as its original is alive and unchanged.
+type Copies<K, T> = HashMap<K, (Weak<T>, Arc<T>)>;
+
+/// The parts of a [`MaterialLayerStack`] that its small copy takes over as they are.
+#[derive(Debug, Clone, PartialEq)]
+struct Frame {
+    size: [u32; 4],
+    factor: u32,
+    surface: u64,
+    normal_strength: f32,
+    hdr: bool,
+    custom: Vec<(String, [f32; 4], bool)>,
+}
+
+/// Makes and updates the small copy of one stack.
+#[derive(Debug, Default)]
+pub struct LivePreview {
+    frame: Option<Frame>,
+    masks: Copies<usize, TiledTex<1>>,
+    alphas: Copies<usize, TiledTex>,
+    paints: Copies<(usize, usize), PaintChannels>,
+    fills: Copies<(usize, u32), PackedPbrMaps>,
+}
+
+/// A number that no other call returns.
+pub(super) fn new_surface_version() -> u64 {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    LAST.fetch_add(1, Ordering::Relaxed)
+}
+
+impl LivePreview {
+    /// How many times smaller the copy is so that no edge is longer than `max_edge`, if that makes it smaller at all.
+    fn factor(stack: &MaterialLayerStack, max_edge: u32) -> Option<u32> {
+        let (w, h) = (stack.width, stack.height);
+        let (tile_w, tile_h) = (stack.tile_width(), stack.tile_height());
+        let mut factor = 1;
+        while factor < MAX_FACTOR && w.max(h) / factor > max_edge {
+            factor *= 2;
+        }
+        let fits = |edge: u32| edge.is_multiple_of(factor) && edge / factor >= SIDE;
+        (factor > 1 && max_edge > 0 && fits(tile_w) && fits(tile_h)).then_some(factor)
+    }
+
+    /// Brings `small` up to date with `stack`. What that changes stays pending in `small`.
+    /// Returns false when `stack` needs no smaller copy.
+    pub fn sync(&mut self, small: &mut MaterialLayerStack, stack: &MaterialLayerStack, max_edge: u32) -> bool {
+        let Some(factor) = Self::factor(stack, max_edge) else { return false };
+        let frame = Frame {
+            size: [stack.width, stack.height, stack.udim_cols, stack.udim_rows],
+            factor,
+            surface: stack.surface_version,
+            normal_strength: stack.height_normal_strength,
+            hdr: stack.hdr_unclamped,
+            custom: stack.custom_channels.iter().map(|(name, spec)| (name.clone(), spec.default_value, spec.hdr_unclamped)).collect(),
+        };
+        let mut last = std::mem::take(self);
+        if last.frame.as_ref() != Some(&frame) {
+            *small = small_frame(stack, factor);
+            last = Self::default();
+        }
+        self.frame = Some(frame);
+        let mut layers: Vec<MaterialLayer> = stack.layers.iter().map(MaterialLayer::clone_for_undo).collect();
+        let reduce = Reduce { factor, tile_width: small.tile_width(), inside: stack.inside_texels(), width: stack.width as usize };
+        layers.iter_mut().for_each(|layer| self.reduce_layer(layer, &last, &reduce));
+        small.next_id = stack.next_id;
+        small.replace_layers(layers);
+        true
+    }
+
+    fn reduce_layer(&mut self, layer: &mut MaterialLayer, last: &Self, by: &Reduce) {
+        layer.filters.iter_mut().for_each(|filter| by.reduce_filter(filter));
+        for effect in &mut layer.mask.effects {
+            match &mut effect.op {
+                MaskEffectOp::Filter(filter) => by.reduce_filter(filter),
+                MaskEffectOp::FaceGroupSelect { feather_px, .. } => *feather_px /= by.factor as f32,
+                _ => {}
+            }
+        }
+        if let Some(mask) = &mut layer.mask.bitmap {
+            let key = Arc::as_ptr(mask) as usize;
+            *mask = keep(&mut self.masks, &last.masks, key, mask, || by.plane(mask, None));
+        }
+        let detail = layer.projection_tiling;
+        match &mut layer.kind {
+            MaterialLayerKind::Paint { channels, paint_alpha } => {
+                let (alpha_key, key) = (Arc::as_ptr(paint_alpha) as usize, Arc::as_ptr(channels) as usize);
+                // The colors depend on the alpha too, so a new alpha makes the old colors useless.
+                let known = alive(&last.alphas, &alpha_key, paint_alpha);
+                let old_paints = if known { &last.paints } else { &HashMap::new() };
+                let small = keep(&mut self.paints, old_paints, (key, alpha_key), channels, || by.channels(channels, paint_alpha));
+                *paint_alpha = keep(&mut self.alphas, &last.alphas, alpha_key, paint_alpha, || by.plane(paint_alpha, None));
+                *channels = small;
+            }
+            MaterialLayerKind::Fill { maps: Some(FillMaps::Packed(maps)), tiling, .. } => {
+                let factor = by.fill_factor(maps, tiling.abs().max(detail.abs()));
+                if factor > 1 {
+                    let key = (Arc::as_ptr(maps) as usize, factor);
+                    *maps = keep(&mut self.fills, &last.fills, key, maps, || reduce_fill(maps, factor));
+                }
+            }
+            MaterialLayerKind::Adjustment { filter } => by.reduce_filter(filter),
+            MaterialLayerKind::Group { children, .. } => children.iter_mut().for_each(|child| self.reduce_layer(child, last, by)),
+            _ => {}
+        }
+    }
+}
+
+fn alive<K: std::hash::Hash + Eq, T>(copies: &Copies<K, T>, key: &K, original: &Arc<T>) -> bool {
+    // A painted original moves out of its block, which leaves this reference without a target.
+    copies.get(key).and_then(|(from, _)| from.upgrade()).is_some_and(|from| Arc::ptr_eq(&from, original))
+}
+
+fn keep<K: std::hash::Hash + Eq + Copy, T>(now: &mut Copies<K, T>, last: &Copies<K, T>, key: K, original: &Arc<T>, make: impl FnOnce() -> T) -> Arc<T> {
+    if let Some((_, copy)) = now.get(&key) {
+        return Arc::clone(copy);
+    }
+    let copy = if alive(last, &key, original) { Arc::clone(&last[&key].1) } else { Arc::new(make()) };
+    now.insert(key, (Arc::downgrade(original), Arc::clone(&copy)));
+    copy
+}
+
+struct Reduce<'a> {
+    factor: u32,
+    /// Texels across one UDIM tile of the small stack.
+    tile_width: u32,
+    /// Not zero inside the UV islands. Empty when they are unknown.
+    inside: &'a [u8],
+    width: usize,
+}
+
+impl Reduce<'_> {
+    /// Settings in texels cover the same area with fewer of them.
+    fn reduce_filter(&self, filter: &mut LayerFilter) {
+        match filter {
+            LayerFilter::Blur { radius } => *radius /= self.factor as f32,
+            LayerFilter::SlopeBlur { intensity, .. } => *intensity /= self.factor as f32,
+            _ => {}
+        }
+    }
+
+    /// How far a fill texture can shrink before the small stack would show it blurred.
+    fn fill_factor(&self, maps: &PackedPbrMaps, tiling: f32) -> u32 {
+        let mut factor = 1;
+        while factor < self.factor
+            && maps.width.is_multiple_of(factor * 2)
+            && maps.height.is_multiple_of(factor * 2)
+            && (maps.width.min(maps.height) / (factor * 2)) as f32 * tiling.max(1e-3) >= self.tile_width as f32
+        {
+            factor *= 2;
+        }
+        factor
+    }
+
+    fn channels(&self, channels: &PaintChannels, alpha: &TiledTex) -> PaintChannels {
+        let PaintChannels { base_color, metallic, roughness, height, normal, ao, emissive, custom } = channels;
+        let alpha = Some(alpha);
+        PaintChannels {
+            base_color: self.plane(base_color, alpha),
+            metallic: self.plane(metallic, alpha),
+            roughness: self.plane(roughness, alpha),
+            height: self.plane(height, alpha),
+            normal: self.plane(normal, alpha),
+            ao: self.plane(ao, alpha),
+            emissive: self.plane(emissive, alpha),
+            custom: custom.iter().map(|(name, tex)| (name.clone(), self.plane(tex, alpha))).collect(),
+        }
+    }
+
+    /// Averages blocks of texels. Those with paint count by how much of it they have, so that unpainted ones don't tint the edge.
+    fn plane<const N: usize>(&self, tex: &TiledTex<N>, alpha: Option<&TiledTex>) -> TiledTex<N> {
+        let factor = self.factor;
+        let (w, h) = (tex.width / factor, tex.height / factor);
+        if tex.is_empty() {
+            return TiledTex::empty(w, h);
+        }
+        let blank = tex.blank_value();
+        let alpha = alpha.filter(|alpha| !alpha.is_empty());
+        let columns = tex.width.div_ceil(SIDE);
+        TiledTex::from_pieces(w, h, blank, |[x0, y0, x1, y1]| {
+            let mut out = Texture::new(x1 - x0, y1 - y0, blank);
+            let (from, to) = ([x0 * factor, y0 * factor], [x1 * factor, y1 * factor]);
+            for tile_y in from[1] / SIDE..to[1].div_ceil(SIDE) {
+                for tile_x in from[0] / SIDE..to[0].div_ceil(SIDE) {
+                    if !tex.is_unpainted((tile_y * columns + tile_x) as usize) {
+                        let area = [tile_x * SIDE, tile_y * SIDE, ((tile_x + 1) * SIDE).min(to[0]), ((tile_y + 1) * SIDE).min(to[1])];
+                        self.average(tex, alpha, area, from, &mut out);
+                    }
+                }
+            }
+            out
+        })
+    }
+
+    /// Writes the blocks of one tile, whose edge is a multiple of the block's.
+    fn average<const N: usize>(&self, tex: &TiledTex<N>, alpha: Option<&TiledTex>, [x0, y0, x1, y1]: Rect, origin: [u32; 2], out: &mut Texture<N>) {
+        let factor = self.factor as usize;
+        let count = (x1 - x0) as usize;
+        let mut sums = [([0.0f32; N], 0.0f32); SIDE as usize];
+        for row in (y0..y1).step_by(factor) {
+            sums.fill(([0.0; N], 0.0));
+            for y in row as usize..(row as usize + factor) {
+                let texels = tex.data.span(y, x0 as usize, x1 as usize);
+                let paint = alpha.map(|alpha| alpha.data.span(y, x0 as usize, x1 as usize));
+                let first = y * self.width + x0 as usize;
+                let inside = self.inside.get(first..first + count);
+                for (i, texel) in texels.iter().enumerate() {
+                    let mut weight = if inside.is_none_or(|inside| inside[i] != 0) { 1.0 } else { OUTSIDE };
+                    if let Some(paint) = paint {
+                        weight *= paint[i].iter().copied().fold(0.0, f32::max);
+                    }
+                    let (sum, total) = &mut sums[i / factor];
+                    sum.iter_mut().zip(texel).for_each(|(sum, value)| *sum += value * weight);
+                    *total += weight;
+                }
+            }
+            let at = ((row - origin[1]) / self.factor * out.width + (x0 - origin[0]) / self.factor) as usize;
+            for (out, (sum, total)) in out.data[at..].iter_mut().zip(&sums[..count / factor]) {
+                if *total > 0.0 {
+                    *out = sum.map(|sum| sum / total);
+                }
+            }
+        }
+    }
+}
+
+fn reduce_fill(maps: &PackedPbrMaps, factor: u32) -> PackedPbrMaps {
+    let (w, h) = (maps.width / factor, maps.height / factor);
+    let to_linear: [f32; 256] = std::array::from_fn(|i| srgb_to_linear(i as f32 / 255.0));
+    let count = (factor * factor) as f32;
+    let reduce = |map: &[u32], color: bool| -> Vec<u32> {
+        if map.is_empty() {
+            return Vec::new();
+        }
+        let mut out = vec![0u32; (w * h) as usize];
+        let texels = out.as_mut_ptr() as usize;
+        parallel_for(h as usize, 8, |from, to| {
+            for y in from..to {
+                for x in 0..w as usize {
+                    let mut sums = [0.0f32; 4];
+                    for sy in 0..factor as usize {
+                        let first = (y * factor as usize + sy) * maps.width as usize + x * factor as usize;
+                        for px in &map[first..first + factor as usize] {
+                            for (k, sum) in sums.iter_mut().enumerate() {
+                                let byte = (px >> (24 - 8 * k)) as u8;
+                                *sum += if color { to_linear[usize::from(byte)] } else { f32::from(byte) / 255.0 };
+                            }
+                        }
+                    }
+                    let px = sums.iter().fold(0u32, |px, sum| {
+                        let value = if color { linear_to_srgb(sum / count) } else { sum / count };
+                        px << 8 | (value * 255.0 + 0.5) as u32
+                    });
+                    // SAFETY: every row belongs to one call, and `out` outlives the loop.
+                    unsafe { *(texels as *mut u32).add(y * w as usize + x) = px };
+                }
+            }
+        });
+        out
+    };
+    PackedPbrMaps { width: w, height: h, base: reduce(&maps.base, true), aorm: reduce(&maps.aorm, false), emissive: reduce(&maps.emissive, false) }
+}
+
+/// A small stack without layers that shows the same surface as `stack`.
+fn small_frame(stack: &MaterialLayerStack, factor: u32) -> MaterialLayerStack {
+    let mut small = MaterialLayerStack::new_udim(stack.tile_width() / factor, stack.tile_height() / factor, stack.udim_cols, stack.udim_rows);
+    small.color_depth = stack.color_depth;
+    small.color_space = stack.color_space;
+    small.hdr_unclamped = stack.hdr_unclamped;
+    small.normal_flip_green = stack.normal_flip_green;
+    small.height_normal_strength = stack.height_normal_strength;
+    small.custom_channels = stack.custom_channels.clone();
+    for (name, spec) in &small.custom_channels {
+        small.composite.custom.insert(name.clone(), Tex2D::new(small.width, small.height, spec.default_value));
+    }
+    let (width, wide) = (small.width as usize, stack.width as usize);
+    let count = width * small.height as usize;
+    let block = |i: usize| {
+        let first = i / width * factor as usize * wide + i % width * factor as usize;
+        (0..factor as usize).flat_map(move |y| (0..factor as usize).map(move |x| first + y * wide + x))
+    };
+    let inside = stack.inside_texels();
+    // The texel of each block that stands for it, inside an island if the block touches one.
+    let picked: Vec<usize> = (0..count)
+        .map(|i| {
+            let middle = block(i).nth((factor * (factor + 1) / 2) as usize).unwrap_or_default();
+            if inside.is_empty() || inside[middle] != 0 { middle } else { block(i).find(|&t| inside[t] != 0).unwrap_or(middle) }
+        })
+        .collect();
+    let size = (stack.width, stack.height);
+    small.mesh_maps = stack
+        .mesh_maps
+        .iter()
+        .filter(|(_, map)| (map.width, map.height) == size)
+        .map(|(kind, map)| {
+            let data = picked.iter().map(|&t| map.texel(t)).collect();
+            (*kind, Tex2D { width: small.width, height: small.height, data }.into())
+        })
+        .collect();
+    if !inside.is_empty() && stack.uv_gutter_source.len() == inside.len() {
+        small.uv_inside_mask = picked.iter().map(|&t| u8::from(inside[t] != 0)).collect();
+        let shrink = |t: u32| (t as usize / wide / factor as usize * width + t as usize % wide / factor as usize) as u32;
+        let sources = (0..count).map(|i| match small.uv_inside_mask[i] {
+            0 => block(i).map(|t| stack.uv_gutter_source[t]).find(|&source| source != u32::MAX).map_or(u32::MAX, shrink),
+            _ => u32::MAX,
+        });
+        let sources: Vec<u32> = sources.collect();
+        small.index_gutter((0u32..).zip(sources.iter().copied()).filter(|(_, source)| *source != u32::MAX));
+        small.uv_gutter_source = sources;
+    }
+    small
+}
+
+impl MaterialLayerStack {
+    /// Which texels lie inside a UV island, or nothing when that is unknown.
+    fn inside_texels(&self) -> &[u8] {
+        if self.uv_inside_mask.len() == self.width as usize * self.height as usize { &self.uv_inside_mask } else { &[] }
+    }
+}
+
+const _: () = assert!(TILE_TEXELS == (SIDE * SIDE) as usize && SIDE.is_multiple_of(MAX_FACTOR));

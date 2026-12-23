@@ -21,6 +21,9 @@ mod layer_diff;
 #[path = "paint_memory.rs"]
 mod paint_memory;
 pub use paint_memory::PaintMemory;
+#[path = "live_preview.rs"]
+mod live_preview;
+pub use live_preview::LivePreview;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
@@ -1508,6 +1511,8 @@ pub struct MaterialLayerStack {
     uv_strict_inside: Vec<u8>,
     uv_seam_pairs: Vec<UvSeamPair>,
     uv_gutter_key: (usize, usize, u64),
+    /// Changes with the UV islands and the baked maps.
+    surface_version: u64,
     /// Cached expanded per-triangle-corner UVs when a mesh uses HalfEdge-indexed Corner UVs (`len != tc * 3`),
     /// eliminating O(N) `extract_triangle_uvs()` allocations on every 3D paint dab/ribbon!
     cached_tri_uvs: Vec<[f32; 2]>,
@@ -1608,6 +1613,7 @@ impl MaterialLayerStack {
             uv_strict_inside: Vec::new(),
             uv_seam_pairs: Vec::new(),
             uv_gutter_key: (0, 0, 0),
+            surface_version: live_preview::new_surface_version(),
             cached_tri_uvs: Vec::new(),
             cached_tri_uvs_key: (0, 0, 0),
             stroke_undo: None,
@@ -2125,18 +2131,7 @@ impl MaterialLayerStack {
         padded.sort_unstable();
         let tile_cols = self.dirty_tiles.cols as usize;
         let tile_rows = self.dirty_tiles.rows as usize;
-        let mut tile_has_gutter = vec![0u8; tile_cols * tile_rows];
-        let mut gutter_by_tile: Vec<Vec<(u32, u32)>> = vec![Vec::new(); tile_cols * tile_rows];
-        let tile_of = |texel: usize| ((texel / wu) >> DIRTY_TILE_SHIFT) * tile_cols + ((texel % wu) >> DIRTY_TILE_SHIFT);
-        for dst in padded {
-            let src = gutter_src[dst as usize];
-            let (dt, st) = (tile_of(dst as usize), tile_of(src as usize));
-            tile_has_gutter[dt] = 1;
-            gutter_by_tile[dt].push((dst, src));
-            if st != dt {
-                gutter_by_tile[st].push((dst, src));
-            }
-        }
+        self.index_gutter(padded.iter().map(|&dst| (dst, gutter_src[dst as usize])));
         let mut pairs_by_tile: Vec<Vec<u32>> = vec![Vec::new(); tile_cols * tile_rows];
         for (pi, pair) in seam_pairs.iter().enumerate() {
             let ia = pair.idx_a as usize;
@@ -2154,9 +2149,27 @@ impl MaterialLayerStack {
         self.uv_strict_inside = strict_inside;
         self.uv_seam_pairs = seam_pairs;
         self.seam_pairs_by_tile = pairs_by_tile;
+        self.uv_gutter_source = gutter_src;
+        self.surface_version = live_preview::new_surface_version();
+    }
+
+    /// Sorts the `(gutter texel, its source)` pairs by the tiles that they touch.
+    fn index_gutter(&mut self, pairs: impl Iterator<Item = (u32, u32)>) {
+        let (width, tile_cols) = (self.width as usize, self.dirty_tiles.cols as usize);
+        let tiles = tile_cols * self.dirty_tiles.rows as usize;
+        let mut tile_has_gutter = vec![0u8; tiles];
+        let mut gutter_by_tile: Vec<Vec<(u32, u32)>> = vec![Vec::new(); tiles];
+        let tile_of = |texel: usize| ((texel / width) >> DIRTY_TILE_SHIFT) * tile_cols + ((texel % width) >> DIRTY_TILE_SHIFT);
+        for (dst, src) in pairs {
+            let (dt, st) = (tile_of(dst as usize), tile_of(src as usize));
+            tile_has_gutter[dt] = 1;
+            gutter_by_tile[dt].push((dst, src));
+            if st != dt {
+                gutter_by_tile[st].push((dst, src));
+            }
+        }
         self.tile_has_gutter = tile_has_gutter;
         self.gutter_by_tile = gutter_by_tile;
-        self.uv_gutter_source = gutter_src;
     }
 
     /// Captures a structural snapshot of the entire layer/mask hierarchy onto the undo stack
@@ -3862,6 +3875,7 @@ impl MaterialLayerStack {
             };
             self.mesh_maps.insert(kind, map.into());
         }
+        self.surface_version = live_preview::new_surface_version();
         self.invalidate_layer_caches();
     }
 
@@ -4983,30 +4997,39 @@ impl MaterialLayerStack {
         true
     }
 
+    /// Puts other layers in place, blends again what differs, and returns the old ones.
+    fn replace_layers(&mut self, layers: Vec<MaterialLayer>) -> Vec<MaterialLayer> {
+        let was = std::mem::replace(&mut self.layers, layers);
+        layer_diff::keep_evaluated(&mut self.layers, &was);
+        match layer_diff::changed_tiles(&self.layers, &was, self.dirty_tiles.tile_count()) {
+            Some(slots) => {
+                self.mark_slots_dirty(slots);
+            }
+            None => self.mark_full_dirty(),
+        }
+        self.last_edited_layer_id = None;
+        self.below_cache = None;
+        was
+    }
+
     /// Swaps the state in `patch` with the current one, which it returns as the opposite patch.
     fn apply_undo_patch(&mut self, patch: MaterialUndoPatch) -> Option<MaterialUndoPatch> {
         let layer_id = patch.layer_id;
         let change = match patch.change {
             UndoChange::Structure { layers, next_id, dims } => {
                 let current_dims = (self.width, self.height, self.udim_cols, self.udim_rows);
-                let mut layers = std::mem::replace(&mut self.layers, layers);
                 let next_id = std::mem::replace(&mut self.next_id, next_id);
-                if dims == current_dims {
-                    layer_diff::keep_evaluated(&mut self.layers, &layers);
-                    let changed = layer_diff::changed_tiles(&self.layers, &layers, self.dirty_tiles.tile_count());
-                    match changed {
-                        Some(slots) => {
-                            self.mark_slots_dirty(slots);
-                        }
-                        None => self.mark_full_dirty(),
-                    }
-                    self.last_edited_layer_id = None;
+                let layers = if dims == current_dims {
+                    let mut layers = self.replace_layers(layers);
                     layer_diff::strip_for_history(&mut layers, &self.layers);
+                    layers
                 } else {
+                    let mut layers = std::mem::replace(&mut self.layers, layers);
                     strip_layers_derived_caches(&mut layers);
                     self.restore_snapshot_dims(dims);
                     self.invalidate_layer_caches();
-                }
+                    layers
+                };
                 self.below_cache = None;
                 UndoChange::Structure { layers, next_id, dims: current_dims }
             }

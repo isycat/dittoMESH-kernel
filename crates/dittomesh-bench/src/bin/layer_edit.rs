@@ -8,7 +8,7 @@
 
 use std::time::Instant;
 
-use dittomesh_core::material_layers::bake_mesh_maps;
+use dittomesh_core::material_layers::{LivePreview, bake_mesh_maps};
 use dittomesh_core::{LayerBlendMode, LayerFilter, MaskEffectOp, MaterialLayerStack, Mesh, MultiChannelBrush, PackedPbrMaps, primitives};
 
 fn ms(since: Instant) -> f64 {
@@ -127,6 +127,23 @@ fn main() {
             if px_today == px_kept { "yes" } else { "NO" }
         );
     }
+    let (mut preview, mut small) = (LivePreview::default(), MaterialLayerStack::new(1, 1));
+    for (name, layer) in edits {
+        let mut times = [0.0f64; 3];
+        for (n, time) in times.iter_mut().enumerate() {
+            let edited = stack.get_layer_mut(layer).unwrap();
+            let (visible, mode, channels) = (edited.visible, edited.blend_mode, edited.channels);
+            stack.set_layer_props(layer, visible, 0.9 - 0.1 * n as f32, mode, channels);
+            let t = Instant::now();
+            if preview.sync(&mut small, &stack, 1024) {
+                small.pack_dirty_pbr_tiles_argb_flipped(&mut base_px, &mut aorm, Some(&mut normal), None, &mut rects, false);
+            }
+            *time = ms(t);
+        }
+        println!("  live preview of {name}: {:.0} ms, then {:.0} and {:.0} ms", times[0], times[1], times[2]);
+    }
+    stack.evaluate_full();
+    stack.pack_dirty_pbr_tiles_argb_flipped(&mut base_px, &mut aorm, Some(&mut normal), None, &mut rects, true);
     for (name, layer) in edits {
         stack.push_structural_undo_snapshot();
         let edited = stack.get_layer_mut(layer).unwrap();
