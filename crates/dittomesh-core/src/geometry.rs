@@ -815,10 +815,15 @@ impl GeometryStore {
     ) -> &'a [DirtyRange] {
         let n = self.vertex_count();
         let prev_len = self.moonshine_vertices.len();
+        // Removing vertices moves others into their places. Unless the operation marked each of
+        // those (dynamic topology does), every vertex is packed again.
+        let shrink_is_marked = dirty.take_tracked_shrink(n as u32);
         if prev_len != n {
             self.moonshine_vertices.resize(n, MoonshineVertex48::default());
-            if prev_len == 0 || n < prev_len {
+            if prev_len == 0 || (n < prev_len && !shrink_is_marked) {
                 dirty.mark_all_dirty(n as u32);
+            } else if n < prev_len {
+                // The marked ranges say what to pack.
             } else {
                 dirty.mark_vertex_range(
                     prev_len as u32,

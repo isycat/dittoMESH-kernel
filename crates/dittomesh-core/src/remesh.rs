@@ -2792,14 +2792,21 @@ where
             let (changed_tris, leaves_before) = tris_changed_by_step(geom, &local_before, &orig_tri_slot, init_tc, leaf_size);
             pbvh.patch_after_dyntopo(geom, &changed_tris, &leaves_before, &orig_tri_slot, &remapped_tri_slots, &vert_swaps)
         };
-        if pbvh_patched && vert_swaps.is_empty() && final_vc >= init_vc {
+        if pbvh_patched {
+            // Every vertex whose contents differ from before the step: the ones the step changed, the
+            // new ones, and the places that removed vertices left, each taken by the vertex that was
+            // last at the time. Readers then pack and send only these.
             let mut dirty_vs: Vec<u32> = dirty_normal_verts
                 .iter()
                 .copied()
+                .chain(vert_swaps.iter().map(|&(_, to)| to))
                 .filter(|&v| (v as usize) < final_vc)
                 .collect();
             for v in init_vc..final_vc {
                 dirty_vs.push(v as u32);
+            }
+            if final_vc < init_vc {
+                dirty.note_tracked_shrink(final_vc as u32);
             }
             dirty_vs.sort_unstable();
             dirty_vs.dedup();
@@ -4010,6 +4017,60 @@ mod spike_tests {
         }
         assert!(split_steps >= 8 && collapse_steps >= 4, "the stroke must both split ({split_steps}) and collapse ({collapse_steps})");
         assert!(patched_steps >= 20, "most steps must patch the index in place, got {patched_steps}");
+    }
+
+    /// A dyntopo step marks the vertices it changed so that readers pack and send only those, also
+    /// when it removes vertices and moves others into their places.
+    #[test]
+    fn dyntopo_marks_every_vertex_it_changed_so_packing_those_equals_packing_all() {
+        use crate::MeshMode;
+        use crate::primitives::make_icosphere;
+
+        let mut mesh = make_icosphere(1.0, 5);
+        mesh.geom.recompute_normals_full();
+        mesh.set_mode(MeshMode::Sculpt);
+        mesh.ensure_pbvh(true);
+        mesh.sync_moonshine_render_buffer();
+        mesh.clear_gpu_dirty_ranges();
+
+        let params = BrushParams { kind: BrushKind::Draw, radius: 0.22, strength: 0.4, falloff: FalloffCurve::Smooth, ..Default::default() };
+        let (mut few_packed, mut few_packed_while_shrinking, mut shrank) = (0, 0, 0);
+        for step in 0..48usize {
+            let angle = step as f32 * 0.21;
+            let center = [angle.sin() * 0.6, 0.25 * (angle * 0.7).cos(), (1.0 - 0.36 * angle.sin().powi(2) - 0.0625 * (angle * 0.7).cos().powi(2)).sqrt()];
+            let detail = if step % 3 == 2 { 0.11 } else { 0.022 };
+            let verts_before = mesh.geom.vertex_count();
+            if !mesh.pbvh.valid {
+                mesh.ensure_pbvh(true);
+            }
+            mesh.dyntopo_refine_in_sphere(center, 0.22, detail);
+            // Every other step a dab moves vertices before the reader packs, as in a real stroke.
+            if step % 2 == 0 {
+                mesh.begin_sculpt_stroke(BrushKind::Draw, center);
+                mesh.sculpt_dab(center, center, params);
+                mesh.end_sculpt_stroke();
+            }
+            let vertex_count = mesh.geom.vertex_count();
+            let packed: usize = mesh.sync_moonshine_render_buffer().iter().map(|r| r.count as usize).sum();
+            mesh.clear_gpu_dirty_ranges();
+
+            let mut all = mesh.clone();
+            all.geom.moonshine_vertices.clear();
+            all.sync_moonshine_render_buffer();
+            assert_eq!(mesh.geom.moonshine_vertices.len(), vertex_count, "step {step}: one packed vertex per vertex");
+            let stale = (0..vertex_count).filter(|&v| mesh.geom.moonshine_vertices[v] != all.geom.moonshine_vertices[v]).count();
+            assert_eq!(stale, 0, "step {step}: {stale} of {vertex_count} packed vertices are stale after packing {packed}");
+
+            let shrinking = vertex_count < verts_before;
+            shrank += usize::from(shrinking);
+            if packed * 2 < vertex_count {
+                few_packed += 1;
+                few_packed_while_shrinking += usize::from(shrinking);
+            }
+        }
+        assert!(shrank >= 6, "the stroke must remove vertices in several steps, got {shrank}");
+        assert!(few_packed >= 36, "most steps must pack only what changed, got {few_packed} of 48");
+        assert!(few_packed_while_shrinking >= 4, "steps that remove vertices must pack only what changed too, got {few_packed_while_shrinking} of {shrank}");
     }
 
     /// What the 15-dab arm pull left behind: quad share overall and on the arm, and a fingerprint of

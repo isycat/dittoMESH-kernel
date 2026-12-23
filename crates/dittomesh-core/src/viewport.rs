@@ -319,6 +319,8 @@ struct UvSeamState {
     uses: Vec<u32>,
     /// Render vertices that no corner uses. They keep their place so that no other index moves.
     free: Vec<u32>,
+    /// The ones that lost their last use during the update at hand.
+    released: Vec<u32>,
 }
 
 /// Triangles compared together when looking for the ones a topology change touched.
@@ -423,6 +425,47 @@ fn copy_changed_blocks<T: Copy + Sync>(dst: &mut Vec<T>, src: &[T], block: usize
     written
 }
 
+/// Makes `dst` equal to `src` where the mesh marked its vertices as changed, and adds what it wrote to
+/// `ranges`. Marks may cover vertices that did not change, so inside them only the blocks that differ
+/// are written. Vertices past the old end of `dst` are new and written too. Returns how many it wrote.
+fn copy_marked_ranges<T: Copy>(dst: &mut Vec<T>, src: &[T], marked: &[crate::dirty::DirtyRange], block: usize, ranges: &mut Vec<crate::dirty::DirtyRange>) -> usize {
+    fn bytes<T>(part: &[T]) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(part.as_ptr().cast::<u8>(), std::mem::size_of_val(part)) }
+    }
+    let known = dst.len().min(src.len());
+    let mut written = 0usize;
+    for r in marked {
+        let end = (r.end() as usize).min(known);
+        let mut start = (r.start as usize).min(known);
+        while start < end {
+            // Blocks sit at the same places as in a whole compare, so neighbouring ranges join up.
+            let stop = ((start / block + 1) * block).min(end);
+            if bytes(&dst[start..stop]) != bytes(&src[start..stop]) {
+                dst[start..stop].copy_from_slice(&src[start..stop]);
+                ranges.push(crate::dirty::DirtyRange::new(start as u32, (stop - start) as u32));
+                written += stop - start;
+            }
+            start = stop;
+        }
+    }
+    dst.truncate(known);
+    if src.len() > known {
+        dst.extend_from_slice(&src[known..]);
+        ranges.push(crate::dirty::DirtyRange::new(known as u32, (src.len() - known) as u32));
+        written += src.len() - known;
+    }
+    written
+}
+
+/// The vertices a mesh marked as changed since its ranges were last cleared, when they are few
+/// enough to be worth following one by one. Callers clear the ranges after every sync of this cache,
+/// which is what brush dabs already rely on.
+fn few_marked_vertices(mesh: &Mesh) -> Option<&[crate::dirty::DirtyRange]> {
+    let marked = mesh.dirty.gpu_dirty_ranges();
+    let total: usize = marked.iter().map(|r| r.count as usize).sum();
+    (!mesh.dirty.needs_full_gpu_upload() && total * 2 < mesh.geom.vertex_count()).then_some(marked)
+}
+
 impl SurfaceRenderCache {
     pub fn invalidate(&mut self) {
         self.cached_geom_gen = u64::MAX;
@@ -473,7 +516,13 @@ impl SurfaceRenderCache {
         let mut vertex_ranges = std::mem::take(&mut self.patch.vertex_ranges);
         let mut index_ranges = std::mem::take(&mut self.patch.index_ranges);
         let src = &mesh.geom.moonshine_vertices[..mesh.geom.vertex_count()];
-        let written_verts = copy_changed_blocks(&mut self.vertices, src, PATCH_VERTEX_BLOCK, &mut vertex_ranges);
+        // A dynamic topology step marks the vertices it changed. Without such marks the whole copy is
+        // compared with the mesh.
+        let written_verts = match few_marked_vertices(mesh) {
+            Some(marked) => copy_marked_ranges(&mut self.vertices, src, marked, PATCH_VERTEX_BLOCK, &mut vertex_ranges),
+            None => copy_changed_blocks(&mut self.vertices, src, PATCH_VERTEX_BLOCK, &mut vertex_ranges),
+        };
+        debug_assert!(self.vertices == src, "a vertex changed without being marked");
         let written_indices = copy_changed_blocks(&mut self.tri_indices, &mesh.geom.tri_indices, PATCH_INDEX_BLOCK, &mut index_ranges);
         // Derived from the topology and filled on demand.
         self.group_tri_offsets.clear();
@@ -571,6 +620,7 @@ impl SurfaceRenderCache {
         // others, so that whoever reads every render vertex finds a true vertex of the mesh in each.
         self.source_verts[id as usize] = 0;
         seams.free.push(id);
+        seams.released.push(id);
     }
 
     /// Brings the seam-split copy of a sculpt mesh up to date after a topology change by redoing only
@@ -682,39 +732,80 @@ impl SurfaceRenderCache {
         seams.src_uvs.truncate(common);
         seams.src_uvs.extend_from_slice(&new_uvs[common..]);
 
-        // Positions, normals and colours follow the mesh: compare every render vertex with its mesh
-        // vertex, on all cores, and write the ones that differ. The unused ones follow mesh vertex 0.
+        // Positions, normals and colours follow the mesh. The unused render vertices follow mesh
+        // vertex 0.
         let n = self.vertices.len();
         vertex_dirty.resize(n.div_ceil(PATCH_VERTEX_BLOCK), false);
-        let moved: Vec<std::sync::atomic::AtomicBool> = (0..vertex_dirty.len()).map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
-        {
-            let out = SharedMut(self.vertices.as_mut_ptr());
-            let source_verts = &self.source_verts;
-            crate::pool::parallel_for(moved.len(), 64, |first, last| {
-                let out = &out;
-                for (b, flag) in moved.iter().enumerate().take(last).skip(first) {
-                    let mut any = false;
-                    for r in (b * PATCH_VERTEX_BLOCK)..((b + 1) * PATCH_VERTEX_BLOCK).min(n) {
-                        // Each block is written by one thread only.
-                        let dst = unsafe { &mut *out.0.add(r) };
-                        let mut want = src[source_verts[r] as usize];
-                        want.uv0_u = dst.uv0_u;
-                        want.uv0_v = dst.uv0_v;
-                        let bytes = |v: &crate::zig_ffi::MoonshineVertex48| unsafe { *(v as *const crate::zig_ffi::MoonshineVertex48).cast::<[u8; 48]>() };
-                        if bytes(&want) != bytes(dst) {
-                            *dst = want;
-                            any = true;
-                        }
-                    }
-                    if any {
-                        flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        let bytes = |v: &crate::zig_ffi::MoonshineVertex48| unsafe { *(v as *const crate::zig_ffi::MoonshineVertex48).cast::<[u8; 48]>() };
+        if let Some(marked) = few_marked_vertices(mesh) {
+            // A dynamic topology step marked the mesh vertices it changed: only their render vertices
+            // are looked at.
+            let mut follow = |vertices: &mut [crate::zig_ffi::MoonshineVertex48], rv: u32, from: &crate::zig_ffi::MoonshineVertex48| {
+                let dst = &mut vertices[rv as usize];
+                let mut want = *from;
+                (want.uv0_u, want.uv0_v) = (dst.uv0_u, dst.uv0_v);
+                if bytes(&want) != bytes(dst) {
+                    *dst = want;
+                    flag_blocks(&mut vertex_dirty, PATCH_VERTEX_BLOCK, rv as usize);
+                }
+            };
+            let mut first_marked = false;
+            for r in marked {
+                first_marked |= r.start == 0 && r.count > 0;
+                for vi in (r.start as usize).min(vc)..(r.end() as usize).min(vc) {
+                    let mut rv = self.vert_to_render_head[vi];
+                    while rv != u32::MAX {
+                        follow(&mut self.vertices, rv, &src[vi]);
+                        rv = self.vert_to_render_next[rv as usize];
                     }
                 }
-            });
+            }
+            let unused = if first_marked { &seams.free } else { &seams.released };
+            for &rv in unused {
+                if seams.uses[rv as usize] == 0 {
+                    follow(&mut self.vertices, rv, &src[0]);
+                }
+            }
+        } else {
+            // Without such marks every render vertex is compared with its mesh vertex, on all cores.
+            let moved: Vec<std::sync::atomic::AtomicBool> = (0..vertex_dirty.len()).map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
+            {
+                let out = SharedMut(self.vertices.as_mut_ptr());
+                let source_verts = &self.source_verts;
+                crate::pool::parallel_for(moved.len(), 64, |first, last| {
+                    let out = &out;
+                    for (b, flag) in moved.iter().enumerate().take(last).skip(first) {
+                        let mut any = false;
+                        for r in (b * PATCH_VERTEX_BLOCK)..((b + 1) * PATCH_VERTEX_BLOCK).min(n) {
+                            // Each block is written by one thread only.
+                            let dst = unsafe { &mut *out.0.add(r) };
+                            let mut want = src[source_verts[r] as usize];
+                            want.uv0_u = dst.uv0_u;
+                            want.uv0_v = dst.uv0_v;
+                            if bytes(&want) != bytes(dst) {
+                                *dst = want;
+                                any = true;
+                            }
+                        }
+                        if any {
+                            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                });
+            }
+            for (dirty, moved) in vertex_dirty.iter_mut().zip(&moved) {
+                *dirty |= moved.load(std::sync::atomic::Ordering::Relaxed);
+            }
         }
-        for (dirty, moved) in vertex_dirty.iter_mut().zip(&moved) {
-            *dirty |= moved.load(std::sync::atomic::Ordering::Relaxed);
-        }
+        seams.released.clear();
+        debug_assert!(
+            self.vertices.iter().zip(&self.source_verts).all(|(have, &from)| {
+                let mut want = src[from as usize];
+                (want.uv0_u, want.uv0_v) = (have.uv0_u, have.uv0_v);
+                bytes(&want) == bytes(have)
+            }),
+            "a vertex changed without being marked"
+        );
 
         let mut vertex_ranges = std::mem::take(&mut self.patch.vertex_ranges);
         let mut index_ranges = std::mem::take(&mut self.patch.index_ranges);
@@ -970,23 +1061,6 @@ impl SurfaceRenderCache {
             return;
         }
 
-        // Update cached local AABB via Zig SIMD for full rebuilds.
-        if vc > 0 {
-            let aabb = unsafe {
-                crate::zig_ffi::dm_zig_compute_aabb_range(
-                    mesh.geom.px.as_ptr(),
-                    mesh.geom.py.as_ptr(),
-                    mesh.geom.pz.as_ptr(),
-                    vc,
-                )
-            };
-            self.bounds_min = [aabb.min_x, aabb.min_y, aabb.min_z];
-            self.bounds_max = [aabb.max_x, aabb.max_y, aabb.max_z];
-        } else {
-            self.bounds_min = [0.0; 3];
-            self.bounds_max = [0.0; 3];
-        }
-
         // A smooth sculpt mesh without UV seams is copied one-to-one. After a topology change, such as a
         // dynamic topology step, most of that copy is still right: write only what differs.
         let patched = tc > 0
@@ -1003,6 +1077,33 @@ impl SurfaceRenderCache {
             && self.normal_groups.is_empty();
         if !patched {
             self.uv_seams = None;
+        }
+        if patched && self.patch.valid {
+            // The box grows with what was written and is made tight again by the next whole rebuild,
+            // as during brush dabs.
+            for r in &self.patch.vertex_ranges {
+                for v in &self.vertices[r.start as usize..(r.end() as usize).min(self.vertices.len())] {
+                    for (axis, at) in [v.px, v.py, v.pz].into_iter().enumerate() {
+                        self.bounds_min[axis] = self.bounds_min[axis].min(at);
+                        self.bounds_max[axis] = self.bounds_max[axis].max(at);
+                    }
+                }
+            }
+        } else if vc > 0 {
+            // Update cached local AABB via Zig SIMD for full rebuilds.
+            let aabb = unsafe {
+                crate::zig_ffi::dm_zig_compute_aabb_range(
+                    mesh.geom.px.as_ptr(),
+                    mesh.geom.py.as_ptr(),
+                    mesh.geom.pz.as_ptr(),
+                    vc,
+                )
+            };
+            self.bounds_min = [aabb.min_x, aabb.min_y, aabb.min_z];
+            self.bounds_max = [aabb.max_x, aabb.max_y, aabb.max_z];
+        } else {
+            self.bounds_min = [0.0; 3];
+            self.bounds_max = [0.0; 3];
         }
 
         // Full topology/attribute rebuild with UV-seam + 45-degree auto-smooth crease normal splitting.
@@ -1082,7 +1183,7 @@ impl SurfaceRenderCache {
                     for &id in &self.tri_indices {
                         uses[id as usize] += 1;
                     }
-                    self.uv_seams = Some(UvSeamState { src_tris: mesh.geom.tri_indices.clone(), src_uvs: tri_uvs, uses, free: Vec::new() });
+                    self.uv_seams = Some(UvSeamState { src_tris: mesh.geom.tri_indices.clone(), src_uvs: tri_uvs, uses, free: Vec::new(), released: Vec::new() });
                     // Updates go through each mesh vertex's list of render vertices from here on.
                     self.is_identity = false;
                 }
