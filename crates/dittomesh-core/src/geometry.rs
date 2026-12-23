@@ -577,15 +577,30 @@ impl GeometryStore {
                 target[v >> 6] |= 1 << (v & 63);
             }
         }
-        let mut boundary_verts: Vec<u32> = Vec::with_capacity(precomputed_boundary.len());
+        // The outside vertices are wanted in index order. They are many after dynamic topology, so a
+        // second set of bits gives them back in order where a sort of the list used to.
+        let mut outside = vec![0u64; vc.div_ceil(64)];
+        let (mut first_outside, mut last_outside, mut outside_count) = (usize::MAX, 0usize, 0usize);
         for &u in precomputed_boundary {
             let ui = u as usize;
             if ui < vc && target[ui >> 6] >> (ui & 63) & 1 == 0 {
                 target[ui >> 6] |= 1 << (ui & 63);
-                boundary_verts.push(u);
+                outside[ui >> 6] |= 1 << (ui & 63);
+                first_outside = first_outside.min(ui >> 6);
+                last_outside = last_outside.max(ui >> 6);
+                outside_count += 1;
             }
         }
-        boundary_verts.sort_unstable();
+        let mut boundary_verts: Vec<u32> = Vec::with_capacity(outside_count);
+        if outside_count > 0 {
+            for (i, &word) in outside[first_outside..=last_outside].iter().enumerate() {
+                let mut rest = word;
+                while rest != 0 {
+                    boundary_verts.push((((first_outside + i) << 6) + rest.trailing_zeros() as usize) as u32);
+                    rest &= rest - 1;
+                }
+            }
+        }
         let is_target = |v: u32| -> bool { (v as usize) < vc && target[v as usize >> 6] >> (v & 63) & 1 == 1 };
 
         // Collect all leaves whose `leaf_tris_slice` contains triangles incident to `dirty_ranges` or `boundary_verts`.

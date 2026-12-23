@@ -1015,7 +1015,14 @@ where
                 on_first_mutation(geom, topo, attrs);
                 mutated = true;
                 if has_tri_to_face {
-                    next_fid = geom.tri_to_face.iter().copied().max().map_or(0, |m| m + 1);
+                    // The largest face id of the whole mesh, found on all cores.
+                    let faces: &[u32] = &geom.tri_to_face;
+                    let largest = std::sync::atomic::AtomicU32::new(0);
+                    crate::pool::parallel_for(faces.len(), 1 << 16, |first, last| {
+                        let part = faces[first..last].iter().copied().max().unwrap_or(0);
+                        largest.fetch_max(part, std::sync::atomic::Ordering::Relaxed);
+                    });
+                    next_fid = if faces.is_empty() { 0 } else { largest.into_inner() + 1 };
                     init_next_fid = next_fid;
                 }
                 if attrs
@@ -1073,12 +1080,26 @@ where
     if use_local {
         // One bit per vertex of a triangle that hits the sphere, for the test of every gathered triangle.
         let mut in_sphere = vec![0u64; init_vc.div_ceil(64)];
-        for &t in &local_tris {
+        // The test of each triangle against the sphere reads nine scattered positions and depends on
+        // no other triangle: it runs on all cores. What follows from the hits stays in list order.
+        let hits: Vec<std::sync::atomic::AtomicBool> = (0..local_tris.len()).map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
+        {
+            let (g, tris): (&GeometryStore, &[usize]) = (geom, &local_tris);
+            crate::pool::parallel_for(tris.len(), 2048, |first, last| {
+                for i in first..last {
+                    let base = tris[i] * 3;
+                    if tri_hits_sphere(g, g.tri_indices[base], g.tri_indices[base + 1], g.tri_indices[base + 2]) {
+                        hits[i].store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+            });
+        }
+        for (&t, hit) in local_tris.iter().zip(&hits) {
             let base = t * 3;
             let a = geom.tri_indices[base];
             let b = geom.tri_indices[base + 1];
             let c = geom.tri_indices[base + 2];
-            if tri_hits_sphere(geom, a, b, c) {
+            if hit.load(std::sync::atomic::Ordering::Relaxed) {
                 for v in [a, b, c] {
                     let vu = v as usize;
                     if in_sphere[vu >> 6] >> (vu & 63) & 1 == 0 {
