@@ -1895,7 +1895,7 @@ fn mip_level_count_for(width: u32, height: u32) -> u32 {
     32 - width.max(height).max(1).leading_zeros()
 }
 
-#[inline]
+#[inline(always)]
 fn avg4_argb(p0: u32, p1: u32, p2: u32, p3: u32) -> u32 {
     let a = ((p0 >> 24) + (p1 >> 24) + (p2 >> 24) + (p3 >> 24) + 2) >> 2;
     let r = (((p0 >> 16) & 0xFF) + ((p1 >> 16) & 0xFF) + ((p2 >> 16) & 0xFF) + ((p3 >> 16) & 0xFF) + 2) >> 2;
@@ -1904,53 +1904,109 @@ fn avg4_argb(p0: u32, p1: u32, p2: u32, p3: u32) -> u32 {
     (a << 24) | (r << 16) | (g << 8) | b
 }
 
-/// The mean of four sRGB colours as light. Averaging the stored numbers would darken fine contrast at a distance.
-fn avg4_srgb(p0: u32, p1: u32, p2: u32, p3: u32) -> u32 {
-    const STEPS: usize = 4096;
-    static TABLES: LazyLock<([u16; 256], [u8; STEPS])> = LazyLock::new(|| {
+const LIGHT_STEPS: usize = 4096;
+
+/// sRGB byte to linear light in 16 bits, and the way back from a 12 bit mean.
+struct LightTables {
+    to_linear: [u16; 256],
+    to_srgb: [u8; LIGHT_STEPS],
+}
+
+fn light_tables() -> &'static LightTables {
+    static TABLES: LazyLock<LightTables> = LazyLock::new(|| {
         let to_linear = |c: f32| if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) };
         let to_srgb = |c: f32| if c <= 0.0031308 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 };
-        (
-            std::array::from_fn(|i| (to_linear(i as f32 / 255.0) * 65535.0).round() as u16),
-            std::array::from_fn(|i| (to_srgb((i as f32 + 0.5) / STEPS as f32) * 255.0).round() as u8),
-        )
+        LightTables {
+            to_linear: std::array::from_fn(|i| (to_linear(i as f32 / 255.0) * 65535.0).round() as u16),
+            to_srgb: std::array::from_fn(|i| (to_srgb((i as f32 + 0.5) / LIGHT_STEPS as f32) * 255.0).round() as u8),
+        }
     });
+    &TABLES
+}
+
+/// The mean of four sRGB colours as light. Averaging the stored numbers would darken fine contrast at a distance.
+#[inline(always)]
+fn avg4_srgb(t: &LightTables, p0: u32, p1: u32, p2: u32, p3: u32) -> u32 {
     if p0 == p1 && p0 == p2 && p0 == p3 {
         return p0;
     }
-    let (linear, srgb) = &*TABLES;
     let light = |shift: u32| {
-        let sum: u32 = [p0, p1, p2, p3].iter().map(|p| u32::from(linear[((p >> shift) & 0xFF) as usize])).sum();
-        u32::from(srgb[(sum >> 6) as usize]) << shift
+        let lin = |p: u32| u32::from(t.to_linear[((p >> shift) & 0xFF) as usize]);
+        u32::from(t.to_srgb[((lin(p0) + lin(p1) + lin(p2) + lin(p3)) >> 6) as usize]) << shift
     };
     let alpha = ((p0 >> 24) + (p1 >> 24) + (p2 >> 24) + (p3 >> 24) + 2) >> 2;
     (alpha << 24) | light(16) | light(8) | light(0)
 }
 
-type Average = fn(u32, u32, u32, u32) -> u32;
-
-fn averaging(colour: bool) -> Average {
-    if colour { avg4_srgb } else { avg4_argb }
+/// How four texels become one in the next smaller level.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Averaging {
+    /// The mean of the stored numbers, for data such as roughness or normals.
+    Plain,
+    /// The mean as light, for sRGB colour.
+    Light,
 }
 
+fn averaging(colour: bool) -> Averaging {
+    if colour { Averaging::Light } else { Averaging::Plain }
+}
+
+/// Rows of fewer texels than this are not worth handing to other threads.
+const PARALLEL_MIP_TEXELS: usize = 1 << 16;
+
+/// A pointer several threads write through, each to its own rows.
+#[derive(Clone, Copy)]
+struct RowsPtr(*mut u32);
+unsafe impl Send for RowsPtr {}
+unsafe impl Sync for RowsPtr {}
+
 /// 2x2 box filter from a `(sw, sh)` level into an existing `(dw, dh)` buffer (odd edges clamp).
-fn downsample_box_into_argb(src: &[u32], sw: u32, sh: u32, out: &mut [u32], dw: u32, dh: u32, average: Average) {
-    let sw_u = sw as usize;
-    let dw_u = dw as usize;
-    for y in 0..dh {
-        let r0 = ((y * 2).min(sh - 1) as usize) * sw_u;
-        let r1 = ((y * 2 + 1).min(sh - 1) as usize) * sw_u;
-        let dst_row = (y as usize) * dw_u;
-        for x in 0..dw {
-            let x0 = (x * 2).min(sw - 1) as usize;
-            let x1 = (x * 2 + 1).min(sw - 1) as usize;
-            out[dst_row + x as usize] = average(src[r0 + x0], src[r0 + x1], src[r1 + x0], src[r1 + x1]);
+fn downsample_box_into_argb(src: &[u32], sw: u32, sh: u32, out: &mut [u32], dw: u32, dh: u32, average: Averaging) {
+    match average {
+        Averaging::Plain => downsample_rows(src, sw, sh, out, dw, dh, avg4_argb),
+        Averaging::Light => {
+            let t = light_tables();
+            downsample_rows(src, sw, sh, out, dw, dh, |a, b, c, d| avg4_srgb(t, a, b, c, d));
         }
     }
 }
 
+#[inline(always)]
+fn downsample_rows<F>(src: &[u32], sw: u32, sh: u32, out: &mut [u32], dw: u32, dh: u32, average: F)
+where
+    F: Fn(u32, u32, u32, u32) -> u32 + Sync,
+{
+    let sw_u = sw as usize;
+    let dw_u = dw as usize;
+    assert!(out.len() >= dw_u * dh as usize && src.len() >= sw_u * sh as usize);
+    let out_ptr = RowsPtr(out.as_mut_ptr());
+    let rows_per_chunk = (PARALLEL_MIP_TEXELS / dw_u.max(1)).max(1);
+    dittomesh_core::pool::parallel_for(dh as usize, rows_per_chunk, |row_start, row_end| {
+        let out_ptr = out_ptr;
+        for y in row_start as u32..row_end as u32 {
+            let r0 = ((y * 2).min(sh - 1) as usize) * sw_u;
+            let r1 = ((y * 2 + 1).min(sh - 1) as usize) * sw_u;
+            // Each thread gets its own rows, so the row slices never overlap.
+            let row = unsafe { std::slice::from_raw_parts_mut(out_ptr.0.add((y as usize) * dw_u), dw_u) };
+            if dw_u * 2 <= sw_u {
+                // Whole pairs: no clamping, and the compiler drops the bounds checks.
+                let (top, bottom) = (&src[r0..r0 + dw_u * 2], &src[r1..r1 + dw_u * 2]);
+                for (texel, (a, b)) in row.iter_mut().zip(top.chunks_exact(2).zip(bottom.chunks_exact(2))) {
+                    *texel = average(a[0], a[1], b[0], b[1]);
+                }
+                continue;
+            }
+            for (x, texel) in row.iter_mut().enumerate() {
+                let x0 = (x * 2).min(sw_u - 1);
+                let x1 = (x * 2 + 1).min(sw_u - 1);
+                *texel = average(src[r0 + x0], src[r0 + x1], src[r1 + x0], src[r1 + x1]);
+            }
+        }
+    });
+}
+
 /// 2x2 box filter from a `(sw, sh)` level into the next `(dw, dh)` level (odd edges clamp).
-fn downsample_box_argb(src: &[u32], sw: u32, sh: u32, dw: u32, dh: u32, average: Average) -> Vec<u32> {
+fn downsample_box_argb(src: &[u32], sw: u32, sh: u32, dw: u32, dh: u32, average: Averaging) -> Vec<u32> {
     let mut out = vec![0u32; (dw as usize) * (dh as usize)];
     downsample_box_into_argb(src, sw, sh, &mut out, dw, dh, average);
     out
@@ -2019,56 +2075,79 @@ fn downsample_box_region_argb(
     sh: u32,
     dst: &mut [u32],
     dw: u32,
-    _dh: u32,
+    dh: u32,
     rect: [u32; 4],
     packed_out: &mut Vec<u32>,
-    average: Average,
+    average: Averaging,
 ) -> usize {
-    let [x0, y0, x1, y1] = rect;
-    let out_len = ((x1 - x0) * (y1 - y0)) as usize;
-    packed_out.resize(out_len, 0);
-    let sw_u = sw as usize;
-    let dw_u = dw as usize;
-    let mut out_idx = 0usize;
-    if x1 * 2 <= sw && y1 * 2 <= sh {
-        // Fast unchecked path for even/power-of-two mip levels (zero `.min()` clamps or bounds checks).
-        let src_ptr = src.as_ptr();
-        let dst_ptr = dst.as_mut_ptr();
-        let out_ptr = packed_out.as_mut_ptr();
-        unsafe {
-            for y in (y0 as usize)..(y1 as usize) {
-                let r0 = (y * 2) * sw_u;
-                let r1 = r0 + sw_u;
-                let dst_row = y * dw_u;
-                for x in (x0 as usize)..(x1 as usize) {
-                    let sx0 = x * 2;
-                    let px = average(
-                        *src_ptr.add(r0 + sx0),
-                        *src_ptr.add(r0 + sx0 + 1),
-                        *src_ptr.add(r1 + sx0),
-                        *src_ptr.add(r1 + sx0 + 1),
-                    );
-                    *dst_ptr.add(dst_row + x) = px;
-                    *out_ptr.add(out_idx) = px;
-                    out_idx += 1;
-                }
-            }
-        }
-    } else {
-        for y in y0..y1 {
-            let r0 = ((y * 2).min(sh - 1) as usize) * sw_u;
-            let r1 = ((y * 2 + 1).min(sh - 1) as usize) * sw_u;
-            let dst_row = (y as usize) * dw_u;
-            for x in x0..x1 {
-                let sx0 = (x * 2).min(sw - 1) as usize;
-                let sx1 = (x * 2 + 1).min(sw - 1) as usize;
-                let px = average(src[r0 + sx0], src[r0 + sx1], src[r1 + sx0], src[r1 + sx1]);
-                dst[dst_row + x as usize] = px;
-                packed_out[out_idx] = px;
-                out_idx += 1;
-            }
+    match average {
+        Averaging::Plain => downsample_region_rows(src, sw, sh, dst, dw, dh, rect, packed_out, avg4_argb),
+        Averaging::Light => {
+            let t = light_tables();
+            downsample_region_rows(src, sw, sh, dst, dw, dh, rect, packed_out, |a, b, c, d| avg4_srgb(t, a, b, c, d))
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn downsample_region_rows<F>(
+    src: &[u32],
+    sw: u32,
+    sh: u32,
+    dst: &mut [u32],
+    dw: u32,
+    dh: u32,
+    rect: [u32; 4],
+    packed_out: &mut Vec<u32>,
+    average: F,
+) -> usize
+where
+    F: Fn(u32, u32, u32, u32) -> u32 + Sync,
+{
+    let [x0, y0, x1, y1] = rect;
+    let (rect_w, rect_h) = ((x1 - x0) as usize, (y1 - y0) as usize);
+    let out_len = rect_w * rect_h;
+    packed_out.resize(out_len, 0);
+    let (sw_u, dw_u) = (sw as usize, dw as usize);
+    assert!(x1 <= dw && y1 <= dh && dst.len() >= dw_u * dh as usize && src.len() >= sw_u * sh as usize);
+    let (dst_ptr, packed_ptr) = (RowsPtr(dst.as_mut_ptr()), RowsPtr(packed_out.as_mut_ptr()));
+    let rows_per_chunk = (PARALLEL_MIP_TEXELS / rect_w.max(1)).max(1);
+    dittomesh_core::pool::parallel_for(rect_h, rows_per_chunk, |row_start, row_end| {
+        let (dst_ptr, packed_ptr) = (dst_ptr, packed_ptr);
+        for row in row_start..row_end {
+            let y = y0 as usize + row;
+            let r0 = (y * 2).min(sh as usize - 1) * sw_u;
+            let r1 = (y * 2 + 1).min(sh as usize - 1) * sw_u;
+            // Each thread gets its own rows of the level and of the packed copy.
+            let (level_row, packed_row) = unsafe {
+                (
+                    std::slice::from_raw_parts_mut(dst_ptr.0.add(y * dw_u + x0 as usize), rect_w),
+                    std::slice::from_raw_parts_mut(packed_ptr.0.add(row * rect_w), rect_w),
+                )
+            };
+            if x1 as usize * 2 <= sw_u {
+                // Whole pairs: no clamping, and the compiler drops the bounds checks.
+                let first = x0 as usize * 2;
+                let (top, bottom) = (&src[r0 + first..r0 + first + rect_w * 2], &src[r1 + first..r1 + first + rect_w * 2]);
+                let pairs = top.chunks_exact(2).zip(bottom.chunks_exact(2));
+                for ((level_texel, packed_texel), (a, b)) in level_row.iter_mut().zip(packed_row.iter_mut()).zip(pairs) {
+                    let px = average(a[0], a[1], b[0], b[1]);
+                    *level_texel = px;
+                    *packed_texel = px;
+                }
+                continue;
+            }
+            for (i, (level_texel, packed_texel)) in level_row.iter_mut().zip(packed_row.iter_mut()).enumerate() {
+                let x = x0 as usize + i;
+                let sx0 = (x * 2).min(sw_u - 1);
+                let sx1 = (x * 2 + 1).min(sw_u - 1);
+                let px = average(src[r0 + sx0], src[r0 + sx1], src[r1 + sx0], src[r1 + sx1]);
+                *level_texel = px;
+                *packed_texel = px;
+            }
+        }
+    });
     out_len * 4
 }
 
@@ -2078,18 +2157,48 @@ mod tests {
     use std::mem::size_of;
 
     #[test]
+    fn mip_levels_built_across_threads_match_a_plain_loop_for_odd_and_even_sizes() {
+        let t = light_tables();
+        for (sw, sh) in [(601u32, 523u32), (1024, 512), (3, 1), (1, 1)] {
+            let src: Vec<u32> = (0..sw * sh).map(|i| i.wrapping_mul(2_654_435_761) ^ (i << 7)).collect();
+            let (dw, dh) = ((sw / 2).max(1), (sh / 2).max(1));
+            for average in [Averaging::Plain, Averaging::Light] {
+                let mut expected = vec![0u32; (dw * dh) as usize];
+                for y in 0..dh {
+                    for x in 0..dw {
+                        let at = |dx: u32, dy: u32| src[(((y * 2 + dy).min(sh - 1)) * sw + (x * 2 + dx).min(sw - 1)) as usize];
+                        let four = (at(0, 0), at(1, 0), at(0, 1), at(1, 1));
+                        expected[(y * dw + x) as usize] = match average {
+                            Averaging::Plain => avg4_argb(four.0, four.1, four.2, four.3),
+                            Averaging::Light => avg4_srgb(t, four.0, four.1, four.2, four.3),
+                        };
+                    }
+                }
+                assert_eq!(downsample_box_argb(&src, sw, sh, dw, dh, average), expected, "{sw}x{sh} {average:?}");
+
+                let mut level = vec![0u32; (dw * dh) as usize];
+                let mut packed = Vec::new();
+                let bytes = downsample_box_region_argb(&src, sw, sh, &mut level, dw, dh, [0, 0, dw, dh], &mut packed, average);
+                assert_eq!(bytes, (dw * dh * 4) as usize);
+                assert_eq!(level, expected, "region {sw}x{sh} {average:?}");
+                assert_eq!(packed, expected, "packed {sw}x{sh} {average:?}");
+            }
+        }
+    }
+
+    #[test]
     fn mip_chain_box_filters_and_partial_region_matches_full_chain() {
         assert_eq!(mip_level_count_for(1, 1), 1);
         assert_eq!(mip_level_count_for(2048, 2048), 12);
         assert_eq!(mip_level_count_for(1024, 256), 11);
         let (w, h) = (16u32, 16u32);
         let mut px: Vec<u32> = (0..w * h).map(|i| if (i % w) < w / 2 { 0xFF00_0000 } else { 0xFFFF_FFFF }).collect();
-        let mut l1 = downsample_box_argb(&px, w, h, 8, 8, avg4_argb);
+        let mut l1 = downsample_box_argb(&px, w, h, 8, 8, Averaging::Plain);
         assert_eq!(l1[3] & 0xFF, 0x00);
         assert_eq!(l1[4] & 0xFF, 0xFF);
-        let mut l2 = downsample_box_argb(&l1, 8, 8, 4, 4, avg4_argb);
-        let mut l3 = downsample_box_argb(&l2, 4, 4, 2, 2, avg4_argb);
-        let mut l4 = downsample_box_argb(&l3, 2, 2, 1, 1, avg4_argb);
+        let mut l2 = downsample_box_argb(&l1, 8, 8, 4, 4, Averaging::Plain);
+        let mut l3 = downsample_box_argb(&l2, 4, 4, 2, 2, Averaging::Plain);
+        let mut l4 = downsample_box_argb(&l3, 2, 2, 1, 1, Averaging::Plain);
 
         // Mutate a 4x4 sub-rect and verify incremental cascading matches a fresh full-chain downsample bit-for-bit.
         for y in 4..8 {
@@ -2098,15 +2207,15 @@ mod tests {
             }
         }
         let mut scratch = Vec::new();
-        downsample_box_region_argb(&px, w, h, &mut l1, 8, 8, [2, 2, 4, 4], &mut scratch, avg4_argb);
-        downsample_box_region_argb(&l1, 8, 8, &mut l2, 4, 4, [1, 1, 2, 2], &mut scratch, avg4_argb);
-        downsample_box_region_argb(&l2, 4, 4, &mut l3, 2, 2, [0, 0, 1, 1], &mut scratch, avg4_argb);
-        downsample_box_region_argb(&l3, 2, 2, &mut l4, 1, 1, [0, 0, 1, 1], &mut scratch, avg4_argb);
+        downsample_box_region_argb(&px, w, h, &mut l1, 8, 8, [2, 2, 4, 4], &mut scratch, Averaging::Plain);
+        downsample_box_region_argb(&l1, 8, 8, &mut l2, 4, 4, [1, 1, 2, 2], &mut scratch, Averaging::Plain);
+        downsample_box_region_argb(&l2, 4, 4, &mut l3, 2, 2, [0, 0, 1, 1], &mut scratch, Averaging::Plain);
+        downsample_box_region_argb(&l3, 2, 2, &mut l4, 1, 1, [0, 0, 1, 1], &mut scratch, Averaging::Plain);
 
-        let f1 = downsample_box_argb(&px, w, h, 8, 8, avg4_argb);
-        let f2 = downsample_box_argb(&f1, 8, 8, 4, 4, avg4_argb);
-        let f3 = downsample_box_argb(&f2, 4, 4, 2, 2, avg4_argb);
-        let f4 = downsample_box_argb(&f3, 2, 2, 1, 1, avg4_argb);
+        let f1 = downsample_box_argb(&px, w, h, 8, 8, Averaging::Plain);
+        let f2 = downsample_box_argb(&f1, 8, 8, 4, 4, Averaging::Plain);
+        let f3 = downsample_box_argb(&f2, 4, 4, 2, 2, Averaging::Plain);
+        let f4 = downsample_box_argb(&f3, 2, 2, 1, 1, Averaging::Plain);
         assert_eq!(l1, f1);
         assert_eq!(l2, f2);
         assert_eq!(l3, f3);
@@ -2140,7 +2249,7 @@ mod tests {
                 let (h_part, t_part) = mips.split_at_mut(dst_idx);
                 (&h_part[dst_idx - 1], &mut t_part[0])
             };
-            total_reads += downsample_box_region_argb(s, cw, ch, d, lw, lh, [lx0, ly0, lx1, ly1], &mut scratch, avg4_argb);
+            total_reads += downsample_box_region_argb(s, cw, ch, d, lw, lh, [lx0, ly0, lx1, ly1], &mut scratch, Averaging::Plain);
             cw = lw;
             ch = lh;
             rx0 = lx0;
