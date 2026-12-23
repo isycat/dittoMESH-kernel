@@ -697,39 +697,98 @@ impl Pbvh {
         let mut dirty_leaves: Vec<u32> = dirty_leaf_set.into_iter().filter(|&li| li < new_lc).map(|li| li as u32).collect();
         dirty_leaves.sort_unstable();
 
+        // Triangles that moved to another slot, one bit per old slot, so that the common case of a
+        // triangle that stayed costs no hash lookup.
+        let mut moved = vec![0u64; orig_tri_slot.keys().max().map_or(0, |&t| t / 64 + 1)];
+        for &t in orig_tri_slot.keys() {
+            moved[t >> 6] |= 1u64 << (t & 63);
+        }
+        // Vertices already noted as outside the leaf at hand, one bit per vertex, cleared after each leaf.
+        let mut seen = vec![0u64; final_vc.div_ceil(64)];
+        let mut added_sorted: Vec<u32> = Vec::new();
+        let mut kept: Vec<u32> = Vec::new();
+
         for &li_u32 in &dirty_leaves {
             let li = li_u32 as usize;
             let v_start = self.leaves[li].vert_start as usize;
             let v_count = self.leaves[li].vert_count as usize;
             let v_end = v_start + v_count;
 
-            let mut new_tris: Vec<u32> = Vec::new();
+            // Each vertex outside the leaf is noted once, while its triangle's corners are at hand.
+            let mut bnd: Vec<u32> = Vec::new();
+            let note_outside = |v: usize, seen: &mut [u64], bnd: &mut Vec<u32>| {
+                if v < final_vc && (v < v_start || v >= v_end) && seen[v >> 6] >> (v & 63) & 1 == 0 {
+                    seen[v >> 6] |= 1u64 << (v & 63);
+                    bnd.push(v as u32);
+                }
+            };
+
+            // The leaf's triangles that still have a vertex in it, at their current slots.
+            kept.clear();
+            let mut ascending = true;
             if li < old_lc {
                 let existing = self.leaf_tris_slice(li);
-                new_tris.reserve(existing.len() + 32);
+                kept.reserve(existing.len());
+                let mut last = 0u32;
                 for &orig_t in existing {
-                    let cur_t = orig_tri_slot.get(&(orig_t as usize)).copied().unwrap_or(orig_t as usize);
+                    let orig = orig_t as usize;
+                    let cur_t = if moved.get(orig >> 6).is_some_and(|w| w >> (orig & 63) & 1 == 1) {
+                        orig_tri_slot.get(&orig).copied().unwrap_or(orig)
+                    } else {
+                        orig
+                    };
                     if cur_t < final_tc {
                         let tb = cur_t * 3;
                         let a = geom.tri_indices[tb] as usize;
                         let b = geom.tri_indices[tb + 1] as usize;
                         let c = geom.tri_indices[tb + 2] as usize;
-                        if (a >= v_start && a < v_end)
-                            || (b >= v_start && b < v_end)
-                            || (c >= v_start && c < v_end)
-                        {
-                            new_tris.push(cur_t as u32);
+                        let inside = |v: usize| v >= v_start && v < v_end;
+                        if inside(a) || inside(b) || inside(c) {
+                            ascending &= kept.is_empty() || cur_t as u32 > last;
+                            last = cur_t as u32;
+                            kept.push(cur_t as u32);
+                            for v in [a, b, c] {
+                                note_outside(v, &mut seen, &mut bnd);
+                            }
                         }
                     }
                 }
             }
+            added_sorted.clear();
             if let Some(added) = add_by_leaf.get(&li) {
-                new_tris.extend_from_slice(added);
+                added_sorted.extend_from_slice(added);
+                added_sorted.sort_unstable();
+                for &tid in added {
+                    let tb = tid as usize * 3;
+                    for k in 0..3 {
+                        note_outside(geom.tri_indices[tb + k] as usize, &mut seen, &mut bnd);
+                    }
+                }
             }
-            new_tris.sort_unstable();
-            new_tris.dedup();
+            // Sorted and without repeats. The kept triangles nearly always are already, so the few added
+            // ones are merged in instead of sorting the whole list again.
+            let mut new_tris: Vec<u32> = Vec::with_capacity(kept.len() + added_sorted.len());
+            if ascending {
+                let (mut i, mut j) = (0, 0);
+                while i < kept.len() || j < added_sorted.len() {
+                    let next = if j >= added_sorted.len() || (i < kept.len() && kept[i] <= added_sorted[j]) {
+                        i += 1;
+                        kept[i - 1]
+                    } else {
+                        j += 1;
+                        added_sorted[j - 1]
+                    };
+                    if new_tris.last() != Some(&next) {
+                        new_tris.push(next);
+                    }
+                }
+            } else {
+                new_tris.extend_from_slice(&kept);
+                new_tris.extend_from_slice(&added_sorted);
+                new_tris.sort_unstable();
+                new_tris.dedup();
+            }
 
-            let mut bnd: Vec<u32> = Vec::new();
             let mut aabb = if v_count > 0 {
                 let r = unsafe {
                     dm_zig_compute_aabb_range(
@@ -744,19 +803,13 @@ impl Pbvh {
                 Aabb::EMPTY
             };
 
-            for &tid in &new_tris {
-                let tb = tid as usize * 3;
-                for k in 0..3 {
-                    let v = geom.tri_indices[tb + k];
-                    let vu = v as usize;
-                    if vu < final_vc && (vu < v_start || vu >= v_end) {
-                        bnd.push(v);
-                        aabb.expand_point([geom.px[vu], geom.py[vu], geom.pz[vu]]);
-                    }
-                }
-            }
+            // The position of each outside vertex is read once, in index order.
             bnd.sort_unstable();
-            bnd.dedup();
+            for &v in &bnd {
+                let vu = v as usize;
+                seen[vu >> 6] &= !(1u64 << (vu & 63));
+                aabb.expand_point([geom.px[vu], geom.py[vu], geom.pz[vu]]);
+            }
 
             self.set_leaf_aabb(li, aabb);
             self.leaf_tris_override.insert(li_u32, new_tris);

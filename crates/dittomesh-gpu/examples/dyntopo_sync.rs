@@ -1,5 +1,6 @@
 //! Times what a dynamic topology stroke costs after the kernel has changed the mesh: bringing the
-//! render copy up to date and sending it to the GPU, step by step, next to the refine and the dab.
+//! render copy up to date and sending it to the GPU, step by step, next to the ray pick that finds the
+//! brush position, the refine and the dab.
 //!
 //! `cargo run --release -p dittomesh-gpu --example dyntopo_sync -- <0 quad sphere | 1 icosphere> <subdivisions> [steps] [radius in hundredths] [detail in ten-thousandths]`
 
@@ -35,12 +36,14 @@ fn main() {
     let before = gpu.stats();
 
     let brush = BrushParams { kind: BrushKind::Draw, radius, strength: 0.4, falloff: FalloffCurve::Smooth, ..Default::default() };
-    let (mut refine, mut dab, mut sync) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut pick, mut refine, mut dab, mut sync) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for step in 0..steps {
         let angle = step as f32 / steps as f32 * std::f32::consts::FRAC_PI_2;
         let normal = [angle.cos(), 0.0, angle.sin()];
         let mesh = scene.get_mut(mesh_id).expect("the sphere");
+        let t = Instant::now();
         let hit = mesh.raycast([normal[0] * 4.0, 0.0, normal[2] * 4.0], [-normal[0], 0.0, -normal[2]], 10.0);
+        pick.push(ms(t));
         let center = hit.map_or(normal, |h| h.position);
 
         let t = Instant::now();
@@ -67,7 +70,7 @@ fn main() {
         mesh.geom.vertex_count(),
         mesh.geom.tri_count()
     );
-    for (label, times) in [("refine", refine), ("dab", dab), ("sync to GPU", sync)] {
+    for (label, times) in [("ray pick", pick), ("refine", refine), ("dab", dab), ("sync to GPU", sync)] {
         let (p50, p95) = quantiles(times);
         println!("  {label:<12} p50 {p50:7.2}  p95 {p95:7.2} ms");
     }
