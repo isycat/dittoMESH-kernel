@@ -511,55 +511,8 @@ impl DirtyTileGrid {
     }
 }
 
-/// Cache-line-friendly packed pixel for a sparse 64×64 below-stack tile (56 bytes/px, 1 L1 line!).
-#[derive(Debug, Clone, Copy)]
-#[repr(C)]
-pub struct BelowTilePx {
-    pub bc: [f32; 3],
-    pub op: f32,
-    pub mt: f32,
-    pub rg: f32,
-    pub ht: f32,
-    pub ao: f32,
-    pub nr: [f32; 3],
-    pub em: [f32; 3],
-}
-
-impl Default for BelowTilePx {
-    fn default() -> Self {
-        Self {
-            bc: [0.5, 0.5, 0.5],
-            op: 1.0,
-            mt: 0.0,
-            rg: 0.5,
-            ht: 0.5,
-            ao: 1.0,
-            nr: [0.5, 0.5, 1.0],
-            em: [0.0, 0.0, 0.0],
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct BelowTile(pub [BelowTilePx; 4096]);
-
-impl BelowTile {
-    /// A tile of zeros that never passes through the stack.
-    pub fn blank() -> Box<Self> {
-        // SAFETY: the memory has the size and alignment of a tile, and zeros are valid numbers.
-        unsafe {
-            let layout = std::alloc::Layout::new::<Self>();
-            let tile = std::alloc::alloc_zeroed(layout).cast::<Self>();
-            if tile.is_null() {
-                std::alloc::handle_alloc_error(layout);
-            }
-            Box::from_raw(tile)
-        }
-    }
-}
-
 /// Sparse per-tile cache of the flattened layer stack strictly BELOW `active_layer_id`.
-/// Allocates ONLY touched 64×64 tiles (~212 KB/tile vs 448 MB full 2K PbrTextureSet!),
+/// Allocates ONLY touched 64×64 tiles, each one channel after the other (see `tile_blend`),
 /// reducing multi-layer compositing from `O(L × touched_px)` to `O(1 × touched_px)`!
 #[derive(Debug, Clone)]
 pub struct BelowLayerCache {
@@ -570,7 +523,7 @@ pub struct BelowLayerCache {
     pub active_layer_id: u32,
     pub active_layer_idx: usize,
     pub valid_tiles: DirtyTileGrid,
-    pub tiles: Vec<Option<Box<BelowTile>>>,
+    pub tiles: Vec<Option<Box<[f32]>>>,
 }
 
 impl BelowLayerCache {
@@ -987,7 +940,7 @@ mod tests {
 
         let (passes_2, diff_2) = run_case(0);
         let (passes_16, diff_16) = run_case(14);
-        assert_eq!(passes_2, 1, "2-layer stack should composite in 1 fused pass");
+        assert_eq!(passes_2, 2, "A plain fill is blended along with the paint above it");
         assert_eq!(passes_16, 1, "16-layer stack should still composite in 1 fused pass via sparse below-cache");
         assert!(diff_2 < 1e-4, "2-layer fused eval must match evaluate_full (max_diff={diff_2})");
         assert!(diff_16 < 1e-4, "16-layer sparse below-cache eval must match evaluate_full (max_diff={diff_16})");

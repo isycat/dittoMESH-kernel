@@ -973,7 +973,7 @@ fn main() {
     let fov = 42.0;
 
     let p1 = render_panel(&mesh, None, PanelShader::ClayMatcapAo, pw, ph, cam_pos, cam_target, fov);
-    let p2 = render_panel(&mesh, Some(&stack.composite), PanelShader::LayeredPbr, pw, ph, cam_pos, cam_target, fov);
+    let p2 = render_panel(&mesh, Some(&stack.composite.to_pbr()), PanelShader::LayeredPbr, pw, ph, cam_pos, cam_target, fov);
     let p4 = render_panel(&mesh, None, PanelShader::UvCheckerWire, pw, ph, cam_pos, cam_target, fov);
     let ren1_ms = t_ren1.elapsed().as_secs_f64() * 1e3;
 
@@ -1043,13 +1043,13 @@ fn main() {
     let th = 256u32;
     let mut sheet = vec![255u8; (cw * ch * 4) as usize];
     blit_tex_tile(&mut sheet, cw, &stack.composite.base_color, 0, 0, tw, th, true);
-    blit_tex_tile(&mut sheet, cw, &stack.composite.metallic, tw, 0, tw, th, false);
-    blit_tex_tile(&mut sheet, cw, &stack.composite.roughness, tw * 2, 0, tw, th, false);
-    blit_tex_tile(&mut sheet, cw, &stack.composite.normal, tw * 3, 0, tw, th, false);
+    blit_tex_tile(&mut sheet, cw, &stack.composite.metallic.to_tex2d(), tw, 0, tw, th, false);
+    blit_tex_tile(&mut sheet, cw, &stack.composite.roughness.to_tex2d(), tw * 2, 0, tw, th, false);
+    blit_tex_tile(&mut sheet, cw, &stack.composite.normal.to_tex2d(), tw * 3, 0, tw, th, false);
     blit_tex_tile(&mut sheet, cw, &stack.mesh_maps[&MeshMapKind::AmbientOcclusion], 0, th, tw, th, false);
     blit_tex_tile(&mut sheet, cw, &stack.mesh_maps[&MeshMapKind::Curvature], tw, th, tw, th, false);
     blit_tex_tile(&mut sheet, cw, &stack.mesh_maps[&MeshMapKind::WorldNormal], tw * 2, th, tw, th, false);
-    blit_tex_tile(&mut sheet, cw, &stack.composite.emissive, tw * 3, th, tw, th, true);
+    blit_tex_tile(&mut sheet, cw, &stack.composite.emissive.to_tex2d(), tw * 3, th, tw, th, true);
     draw_label(&mut sheet, cw, ch, 8, 8, "BASE COLOR", 1);
     draw_label(&mut sheet, cw, ch, tw + 8, 8, "METALLIC", 1);
     draw_label(&mut sheet, cw, ch, tw * 2 + 8, 8, "ROUGHNESS", 1);

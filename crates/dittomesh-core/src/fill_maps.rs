@@ -427,7 +427,7 @@ mod tests {
     }
 
     fn assert_same(a: &MaterialLayerStack, b: &MaterialLayerStack, what: &str) {
-        let (a, b) = (&a.composite, &b.composite);
+        let (a, b) = (&a.composite.to_pbr(), &b.composite.to_pbr());
         for (a, b) in [
             (&a.base_color, &b.base_color),
             (&a.metallic, &b.metallic),

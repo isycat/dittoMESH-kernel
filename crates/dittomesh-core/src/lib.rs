@@ -98,7 +98,7 @@ pub use image_io::{decode_webp, encode_webp_lossless, is_webp};
 pub use io_scene::SceneAsset;
 pub use material_graph::{
     ColorDepth, ColorSpace, GraphGradientKind, GraphMathOp, GraphNodeOp, LayerBlendMode,
-    MaterialGraph, MeshMapKind, NodeId, PbrTextureSet, PixelOp, ShapeKind, SlopeBlurMode, Tex2D,
+    MaterialGraph, MeshMapKind, NodeId, PbrTextureSet, PixelOp, ShapeKind, SlopeBlurMode, Tex2D, Texture, Composite,
     VoronoiMode, convert_color_space, f16_to_f32, f32_to_f16, linear_to_srgb, srgb_to_linear,
 };
 pub use fill_maps::{FillMaps, PackedPbrMaps};

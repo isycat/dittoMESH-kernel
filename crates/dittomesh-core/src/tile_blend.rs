@@ -3,13 +3,13 @@
 //! A piece is a tile of 64×64 texels at most, unless a filter needs its surroundings. One thread takes it through
 //! all layers, as one number per channel and texel, so that the work stays in the core's own cache.
 
-use crate::material_graph::{LayerBlendMode, MeshMapKind, PbrTextureSet, Tex2D, blend_layer_rgba_ex, blend_normal_rnm, eval_blend};
+use crate::material_graph::{Composite, LayerBlendMode, MeshMapKind, Tex2D, Texture, blend_layer_rgba_ex, blend_normal_rnm, eval_blend};
 use crate::material_layers::{
     AnchorSnapshot, ChannelBlendOverrides, CustomChannelSpec, LayerFilter, MaterialLayer, MaterialLayerKind, PbrChannelMask, PbrPlanes,
 };
 use crate::fill_maps::{FillSampler, FillTexel};
 use crate::paint_tile_engine::{
-    BelowLayerCache, BelowTile, BelowTilePx, DirtyTileGrid, DIRTY_TILE_SHIFT, DIRTY_TILE_SIZE, PACK_CH_ALL, PACK_CH_AORM, PACK_CH_BASE,
+    BelowLayerCache, DirtyTileGrid, DIRTY_TILE_SHIFT, DIRTY_TILE_SIZE, PACK_CH_ALL, PACK_CH_AORM, PACK_CH_BASE,
     PACK_CH_EMISSIVE, PACK_CH_NORMAL,
 };
 use crate::pool::parallel_for;
@@ -17,6 +17,7 @@ use crate::rect_tex::{MaskPlane, Rect, crop};
 use crate::tiled_tex::{TexelPlane, TiledTex, tile_columns};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const BASE: usize = 0;
 const OPACITY: usize = 3;
@@ -105,6 +106,34 @@ impl Rules {
     fn off(mut self, groups: &[Group]) -> Self {
         groups.iter().for_each(|&group| self.on[group as usize] = false);
         self
+    }
+
+    /// The weights of a row, from the mask, a component of the painted coverage, and the texels' own fourth component.
+    #[inline]
+    fn weigh(
+        &self,
+        group: Group,
+        weights: &mut [f32],
+        mask: Option<&[[f32; 4]]>,
+        cover: Option<(&[[f32; 4]], usize)>,
+        own: Option<&[[f32; 4]]>,
+    ) {
+        weights.fill(1.0);
+        if let Some(mask) = mask {
+            weights.iter_mut().zip(mask).for_each(|(w, mask)| *w = if mask[0] > FAINT { mask[0] } else { 0.0 });
+        }
+        if let Some((cover, k)) = cover {
+            weights.iter_mut().zip(cover).for_each(|(w, cover)| *w = (*w * cover[k]).clamp(0.0, 1.0));
+        }
+        let opacity = self.opacity[group as usize];
+        let settle = |alpha: f32, own: f32| {
+            let weight = (opacity * alpha * own).clamp(0.0, 1.0);
+            if alpha > FAINT && weight > FAINT { weight } else { 0.0 }
+        };
+        match own {
+            Some(own) => weights.iter_mut().zip(own).for_each(|(w, own)| *w = settle(*w, own[3])),
+            None => weights.iter_mut().for_each(|w| *w = settle(*w, 1.0)),
+        }
     }
 
     /// The weight of a texel with the coverage `alpha`, whose own fourth component is `own`.
@@ -328,36 +357,28 @@ impl Piece {
         }
     }
 
-    /// The part of a cached tile within `rect`.
-    pub fn from_below(tile: &BelowTile, rect: Rect) -> Self {
+    /// The part of a cached tile within `rect`, in the channels of `gate`.
+    pub fn from_below(tile: &[f32], rect: Rect, gate: u32) -> Self {
         let mut piece = Self::uninit(rect);
         let count = texels(rect);
-        for (at, i) in tile_indices(rect).enumerate() {
-            let p = &tile.0[i];
-            let values = [
-                p.bc[0], p.bc[1], p.bc[2], p.op, p.mt, p.rg, p.ht, p.ao, p.nr[0], p.nr[1], p.nr[2], p.em[0], p.em[1], p.em[2],
-            ];
-            for (plane, value) in values.into_iter().enumerate() {
-                piece.planes[plane * count + at] = value;
+        let width = (rect[2] - rect[0]) as usize;
+        for plane in planes_of(gate) {
+            let rows = piece.planes[plane * count..(plane + 1) * count].chunks_exact_mut(width);
+            for (row, at) in rows.zip(tile_rows(rect)) {
+                row.copy_from_slice(&tile[plane * TILE_TEXELS + at..][..width]);
             }
         }
         piece
     }
 
-    pub fn to_below(&self, tile: &mut BelowTile) {
+    pub fn to_below(&self, tile: &mut [f32]) {
         let count = texels(self.rect);
-        for (at, i) in tile_indices(self.rect).enumerate() {
-            let v = |plane: usize| self.planes[plane * count + at];
-            tile.0[i] = BelowTilePx {
-                bc: [v(0), v(1), v(2)],
-                op: v(OPACITY),
-                mt: v(METALLIC),
-                rg: v(ROUGHNESS),
-                ht: v(HEIGHT),
-                ao: v(AO),
-                nr: [v(NORMAL), v(NORMAL + 1), v(NORMAL + 2)],
-                em: [v(EMISSIVE), v(EMISSIVE + 1), v(EMISSIVE + 2)],
-            };
+        let width = (self.rect[2] - self.rect[0]) as usize;
+        for plane in 0..PLANES {
+            let rows = self.planes[plane * count..(plane + 1) * count].chunks_exact(width);
+            for (row, at) in rows.zip(tile_rows(self.rect)) {
+                tile[plane * TILE_TEXELS + at..][..width].copy_from_slice(row);
+            }
         }
     }
 
@@ -571,9 +592,9 @@ impl Piece {
         });
     }
 
-    fn blend_maps<S: PbrPlanes>(
+    fn blend_maps<'t, S: PbrPlanes>(
         &mut self,
-        maps: &S,
+        maps: &'t S,
         paint_alpha: Option<&TiledTex>,
         layer: &MaterialLayer,
         view: &StackView,
@@ -590,45 +611,30 @@ impl Piece {
                 return;
             }
             let mask = mask.map(|mask| mask.row(y, x0, x1));
+            // Painted texels carry their coverage per channel. Those of a graph cover everything.
             let alpha = paint_alpha.map(|alpha| alpha.row(y, x0, x1));
-            let texel = |row: &[[f32; 4]], s: usize| row.get(s).copied().unwrap_or([0.0; 4]);
-            let [base, metallic, roughness, height, normal, ao, emissive] =
-                [base, metallic, roughness, height, normal, ao, emissive].map(|plane| plane.row_or_none(y, x0, x1));
-            for s in 0..row.len {
-                let mask = mask.map_or(1.0, |mask| mask[s][0]);
-                if mask <= FAINT {
-                    source.hide(s);
+            let kept_in = |plane: &'t S::Plane| paint_alpha.map(|_| plane.row(y, x0, x1));
+            for (group, plane, (first, count), component, cover, own) in [
+                (Group::Base, base, (BASE, 3), 0, alpha.map(|a| (a, 0)), false),
+                (Group::Opacity, base, (OPACITY, 1), 3, kept_in(metallic).map(|a| (a, 3)), false),
+                (Group::Metallic, metallic, (METALLIC, 1), 0, alpha.map(|a| (a, 1)), false),
+                (Group::Roughness, roughness, (ROUGHNESS, 1), 0, alpha.map(|a| (a, 2)), true),
+                (Group::Height, height, (HEIGHT, 1), 0, alpha.map(|a| (a, 3)), true),
+                (Group::Normal, normal, (NORMAL, 3), 0, alpha.map(|a| (a, 3)), false),
+                (Group::Ao, ao, (AO, 1), 0, alpha.map(|a| (a, 0)), true),
+                (Group::Emissive, emissive, (EMISSIVE, 3), 0, paint_alpha.map(|_| (emissive.row_or_none(y, x0, x1), 3)), false),
+            ] {
+                if !rules.on[group as usize] {
                     continue;
                 }
-                let (metal, glow) = (texel(metallic, s), texel(emissive, s));
-                let [a_base, a_metallic, a_roughness, a_height, a_opacity, a_emissive] = match alpha {
-                    Some(alpha) => {
-                        let [b, m, r, h] = alpha[s];
-                        [b, m, r, h, metal[3], glow[3]].map(|a| (mask * a).clamp(0.0, 1.0))
+                let texels = plane.row(y, x0, x1);
+                let weights = &mut source.weights[group as usize][..row.len];
+                rules.weigh(group, weights, mask, cover, own.then_some(texels));
+                if weights.iter().any(|&weight| weight > 0.0) {
+                    for k in 0..count {
+                        let lane = &mut source.planes[first + k][..row.len];
+                        lane.iter_mut().zip(texels).for_each(|(value, texel)| *value = texel[component + k]);
                     }
-                    None => [mask; 6],
-                };
-                source.set::<4>(BASE, s, texel(base, s));
-                source.planes[METALLIC][s] = metal[0];
-                source.set(EMISSIVE, s, [glow[0], glow[1], glow[2]]);
-                let [nx, ny, nz, _] = texel(normal, s);
-                source.set(NORMAL, s, [nx, ny, nz]);
-                for (group, plane, value, alpha) in [
-                    (Group::Roughness, ROUGHNESS, texel(roughness, s), a_roughness),
-                    (Group::Height, HEIGHT, texel(height, s), a_height),
-                    (Group::Ao, AO, texel(ao, s), a_base),
-                ] {
-                    source.planes[plane][s] = value[0];
-                    source.weights[group as usize][s] = rules.weight(group, alpha, value[3]);
-                }
-                for (group, alpha) in [
-                    (Group::Base, a_base),
-                    (Group::Opacity, a_opacity),
-                    (Group::Metallic, a_metallic),
-                    (Group::Normal, a_height),
-                    (Group::Emissive, a_emissive),
-                ] {
-                    source.weights[group as usize][s] = rules.weight(group, alpha, 1.0);
                 }
             }
             row.blend(source, &rules);
@@ -696,10 +702,23 @@ fn spans([x0, y0, x1, y1]: Rect) -> impl Iterator<Item = Span> {
     (y0 as usize..y1 as usize).flat_map(move |y| tile_columns(x0 as usize, x1 as usize).map(move |(x0, x1)| Span { y, x0, x1 }))
 }
 
-/// Where the texels of a rectangle within one tile lie in that tile.
-fn tile_indices([x0, y0, x1, y1]: Rect) -> impl Iterator<Item = usize> {
+/// Where the rows of a rectangle within one tile start in that tile.
+fn tile_rows([x0, y0, _, y1]: Rect) -> impl Iterator<Item = usize> {
     let within = |v: u32| v as usize & (SPAN - 1);
-    (y0..y1).flat_map(move |y| (x0..x1).map(move |x| within(y) * SPAN + within(x)))
+    (y0..y1).map(move |y| within(y) * SPAN + within(x0))
+}
+
+/// The planes that belong to the packed channels of `gate`.
+fn planes_of(gate: u32) -> impl Iterator<Item = usize> {
+    (0..PLANES).filter(move |&plane| {
+        let channel = match plane {
+            BASE..=OPACITY => PACK_CH_BASE,
+            METALLIC | ROUGHNESS | AO => PACK_CH_AORM,
+            EMISSIVE.. => PACK_CH_EMISSIVE,
+            _ => PACK_CH_NORMAL,
+        };
+        gate & channel != 0
+    })
 }
 
 /// Lays the maps of a Fill layer over the texture.
@@ -786,75 +805,97 @@ fn prepare(layers: &mut [MaterialLayer], rects: &[Rect], view: &StackView) {
 
 /// A composite that threads write to in separate places.
 struct Canvas {
-    planes: [usize; 7],
+    base_color: usize,
+    /// Metallic, roughness, height and AO.
+    grays: [usize; 4],
+    normal: usize,
+    emissive: usize,
     custom: BTreeMap<String, usize>,
     width: usize,
 }
 
 impl Canvas {
-    fn new(dst: &mut PbrTextureSet, view: &StackView) -> Self {
-        let width = dst.base_color.width as usize;
+    fn new(dst: &mut Composite, view: &StackView) -> Self {
         let (w, h) = view.size;
         for (name, spec) in view.custom {
             dst.custom.entry(name.clone()).or_insert_with(|| Tex2D::new(w, h, spec.default_value));
         }
-        let address = |tex: &mut Tex2D| tex.data.as_mut_ptr() as usize;
-        let planes = [
-            &mut dst.base_color,
-            &mut dst.metallic,
-            &mut dst.roughness,
-            &mut dst.height,
-            &mut dst.normal,
-            &mut dst.ao,
-            &mut dst.emissive,
-        ];
-        Self { planes: planes.map(address), custom: dst.custom.iter_mut().map(|(name, tex)| (name.clone(), address(tex))).collect(), width }
+        fn address<const N: usize>(tex: &mut Texture<N>) -> usize {
+            tex.data.as_mut_ptr() as usize
+        }
+        Self {
+            base_color: address(&mut dst.base_color),
+            grays: [&mut dst.metallic, &mut dst.roughness, &mut dst.height, &mut dst.ao].map(address),
+            normal: address(&mut dst.normal),
+            emissive: address(&mut dst.emissive),
+            custom: dst.custom.iter_mut().map(|(name, tex)| (name.clone(), address(tex))).collect(),
+            width: w as usize,
+        }
     }
 
-    /// Stores the channels in `gate`.
+    /// Stores the channels in `gate`, and returns whether a height changed. Without `normals`, that channel is left alone.
     ///
     /// # Safety
     /// The composite must be alive and unborrowed, and no other thread may write within the piece's rectangle.
-    unsafe fn store(&self, piece: &Piece, gate: u32) {
+    unsafe fn store(&self, piece: &Piece, gate: u32, normals: bool) -> bool {
         let count = texels(piece.rect);
-        let [base, metallic, roughness, height, normal, ao, emissive] = self.planes;
-        let gray = |first: usize| [Some(first), Some(first), Some(first), None];
-        let color = |first: usize| [Some(first), Some(first + 1), Some(first + 2), None];
-        for (channel, dst, from) in [
-            (PACK_CH_BASE, base, [Some(0), Some(1), Some(2), Some(OPACITY)]),
-            (PACK_CH_AORM, metallic, gray(METALLIC)),
-            (PACK_CH_AORM, roughness, gray(ROUGHNESS)),
-            (PACK_CH_AORM, ao, gray(AO)),
-            (PACK_CH_NORMAL, height, gray(HEIGHT)),
-            (PACK_CH_NORMAL, normal, color(NORMAL)),
-            (PACK_CH_EMISSIVE, emissive, color(EMISSIVE)),
-        ] {
-            if gate & channel == 0 {
-                continue;
-            }
-            let [r, g, b, a] = from.map(|plane| plane.map(|plane| &piece.planes[plane * count..(plane + 1) * count]));
-            let (r, g, b) = (r.unwrap_or(&[]), g.unwrap_or(&[]), b.unwrap_or(&[]));
-            self.rows(piece.rect, dst, |row, at| {
-                let len = row.len();
-                let (r, g, b) = (&r[at..at + len], &g[at..at + len], &b[at..at + len]);
-                match a.map(|a| &a[at..at + len]) {
-                    Some(a) => (0..len).for_each(|s| row[s] = [r[s], g[s], b[s], a[s]]),
-                    None => (0..len).for_each(|s| row[s] = [r[s], g[s], b[s], 1.0]),
+        let plane = |plane: usize| &piece.planes[plane * count..(plane + 1) * count];
+        let color = |first: usize| [plane(first), plane(first + 1), plane(first + 2)];
+        let [metallic, roughness, height, ao] = self.grays;
+        let mut height_changed = false;
+        if gate & PACK_CH_BASE != 0 {
+            let ([r, g, b], a) = (color(BASE), plane(OPACITY));
+            self.rows(piece.rect, self.base_color, |row: &mut [[f32; 4]], at| {
+                let part = |plane: &[f32]| -> *const f32 { plane[at..at + row.len()].as_ptr() };
+                let (r, g, b, a) = (part(r), part(g), part(b), part(a));
+                for (s, px) in row.iter_mut().enumerate() {
+                    // SAFETY: each part is as long as the row.
+                    *px = unsafe { [*r.add(s), *g.add(s), *b.add(s), *a.add(s)] };
                 }
             });
         }
-        for (name, texels) in &piece.custom {
-            if let Some(&dst) = self.custom.get(name) {
-                self.rows(piece.rect, dst, |row, at| row.copy_from_slice(&texels[at..at + row.len()]));
+        if gate & PACK_CH_AORM != 0 {
+            for (dst, src) in [(metallic, METALLIC), (roughness, ROUGHNESS), (ao, AO)] {
+                self.rows(piece.rect, dst, |row: &mut [[f32; 1]], at| {
+                    row.iter_mut().zip(&plane(src)[at..]).for_each(|([old], new)| *old = *new);
+                });
             }
         }
+        if gate & PACK_CH_NORMAL != 0 {
+            self.rows(piece.rect, height, |row: &mut [[f32; 1]], at| {
+                for ([old], &new) in row.iter_mut().zip(&plane(HEIGHT)[at..]) {
+                    height_changed |= (*old - new).abs() > 1e-6;
+                    *old = new;
+                }
+            });
+            if normals {
+                self.colors(piece.rect, self.normal, color(NORMAL));
+            }
+        }
+        if gate & PACK_CH_EMISSIVE != 0 {
+            self.colors(piece.rect, self.emissive, color(EMISSIVE));
+        }
+        for (name, texels) in &piece.custom {
+            if let Some(&dst) = self.custom.get(name) {
+                self.rows(piece.rect, dst, |row: &mut [[f32; 4]], at| row.copy_from_slice(&texels[at..at + row.len()]));
+            }
+        }
+        height_changed
     }
 
-    fn rows(&self, [x0, y0, x1, y1]: Rect, dst: usize, mut write: impl FnMut(&mut [[f32; 4]], usize)) {
+    fn colors(&self, rect: Rect, dst: usize, [r, g, b]: [&[f32]; 3]) {
+        self.rows(rect, dst, |row: &mut [[f32; 3]], at| {
+            for (((px, r), g), b) in row.iter_mut().zip(&r[at..]).zip(&g[at..]).zip(&b[at..]) {
+                *px = [*r, *g, *b];
+            }
+        });
+    }
+
+    fn rows<const N: usize>(&self, [x0, y0, x1, y1]: Rect, dst: usize, mut write: impl FnMut(&mut [[f32; N]], usize)) {
         let len = (x1 - x0) as usize;
         for (row, y) in (y0 as usize..y1 as usize).enumerate() {
-            // SAFETY: see `store`, the only caller. The rectangle lies within the composite.
-            let texels = unsafe { std::slice::from_raw_parts_mut((dst as *mut [f32; 4]).add(y * self.width + x0 as usize), len) };
+            // SAFETY: only `store` leads here. The rectangle lies within the composite.
+            let texels = unsafe { std::slice::from_raw_parts_mut((dst as *mut [f32; N]).add(y * self.width + x0 as usize), len) };
             write(texels, row * len);
         }
     }
@@ -862,26 +903,31 @@ impl Canvas {
 
 /// Composites `layers` within `rects`, on what the cache holds of the layers below them if there is one.
 /// With `whole`, each rectangle is blended in one piece, for layers that read the surroundings of a texel.
+/// With `keep_normals`, the normals are left for later. Returns whether a height changed.
 pub(crate) fn composite(
     layers: &mut [MaterialLayer],
-    dst: &mut PbrTextureSet,
+    dst: &mut Composite,
     rects: &[Rect],
     below: Option<&BelowLayerCache>,
     whole: bool,
+    keep_normals: bool,
     view: &StackView,
-) {
+) -> bool {
     prepare(layers, rects, view);
     let layers = &*layers;
     let canvas = Canvas::new(dst, view);
+    let height_changed = AtomicBool::new(false);
     let blend = |rect: Rect| {
         let tile = below.and_then(|cache| {
             let slot = (rect[1] >> DIRTY_TILE_SHIFT) * cache.cols + (rect[0] >> DIRTY_TILE_SHIFT);
             cache.tiles[slot as usize].as_deref()
         });
-        let mut piece = tile.map_or_else(|| Piece::ground(rect, view), |tile| Piece::from_below(tile, rect));
+        let mut piece = tile.map_or_else(|| Piece::ground(rect, view), |tile| Piece::from_below(tile, rect, view.gate));
         piece.blend_layers(layers, view);
         // SAFETY: `dst` is borrowed for the whole call, and the rectangles don't overlap.
-        unsafe { canvas.store(&piece, view.gate) };
+        if unsafe { canvas.store(&piece, view.gate, !keep_normals) } {
+            height_changed.store(true, Ordering::Relaxed);
+        }
     };
     if whole {
         rects.iter().copied().for_each(blend);
@@ -889,6 +935,7 @@ pub(crate) fn composite(
         let tiles = tiles_of(rects);
         parallel_for(tiles.len(), 1, |from, to| tiles[from..to].iter().copied().for_each(&blend));
     }
+    height_changed.into_inner()
 }
 
 /// Composites the layers below the edited one in the tiles of `rects` that the cache doesn't hold yet.
@@ -916,13 +963,13 @@ pub(crate) fn fill_below(layers: &mut [MaterialLayer], cache: &mut BelowLayerCac
     let tiles = slots.as_mut_ptr() as usize;
     parallel_for(slots.len(), 1, |from, to| {
         // SAFETY: each slot is given to one thread, and `slots` outlives the loop.
-        let slots = unsafe { std::slice::from_raw_parts_mut((tiles as *mut (u32, u32, Option<Box<BelowTile>>)).add(from), to - from) };
+        let slots = unsafe { std::slice::from_raw_parts_mut((tiles as *mut (u32, u32, Option<Box<[f32]>>)).add(from), to - from) };
         for (column, row, tile) in slots {
             let (x, y) = (*column << DIRTY_TILE_SHIFT, *row << DIRTY_TILE_SHIFT);
             let mut piece = Piece::ground([x, y, (x + DIRTY_TILE_SIZE).min(w), (y + DIRTY_TILE_SIZE).min(h)], view);
             piece.blend_layers(layers, view);
             // Allocated here, so that threads share the work of getting fresh memory.
-            piece.to_below(tile.get_or_insert_with(BelowTile::blank));
+            piece.to_below(tile.get_or_insert_with(|| vec![0.0; PLANES * TILE_TEXELS].into()));
         }
     });
     for (column, row, tile) in slots {

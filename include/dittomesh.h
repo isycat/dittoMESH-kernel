@@ -657,6 +657,7 @@ uint32_t dm_mat_stack_paint_mask_3d_dab(
     float radius, float strength, uint32_t falloff, uint32_t symmetry
 );
 int32_t dm_mat_stack_evaluate_dirty(DmMaterialStack* stack);
+// RGBA texels. For channels other than 0, a copy that lasts until the next call for the same channel.
 const float* dm_mat_stack_channel_ptr(const DmMaterialStack* stack, uint32_t channel_id, uint32_t* out_width, uint32_t* out_height);
 
 int32_t dm_skeleton_compute_heat_weights(const DmSkeleton* skel, DmScene* scene, DmMeshId mesh_id, uint32_t diffusion_strength);

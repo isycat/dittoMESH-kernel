@@ -4014,6 +4014,8 @@ pub struct DmMaterialStack {
     inner: dittomesh_core::MaterialLayerStack,
     cached_brush_stamp: Option<(u64, std::sync::Arc<dittomesh_core::material_layers::BrushMaterialStamp>)>,
     brush_stamp_unpack_count: u64,
+    /// The channels last handed out by `dm_mat_stack_channel_ptr`, which gives four numbers per texel.
+    channel_views: std::sync::Mutex<std::collections::BTreeMap<u32, dittomesh_core::Tex2D>>,
 }
 
 #[unsafe(no_mangle)]
@@ -4023,6 +4025,7 @@ pub extern "C" fn dm_mat_stack_create(width: u32, height: u32) -> *mut DmMateria
         inner: dittomesh_core::MaterialLayerStack::new(width, height),
         cached_brush_stamp: None,
         brush_stamp_unpack_count: 0,
+        channel_views: std::sync::Mutex::default(),
     }))
 })
 }
@@ -4989,21 +4992,12 @@ fn resolve_stack_tex<'a>(
     st: &'a dittomesh_core::MaterialLayerStack,
     channel_id: u32,
     custom_name: *const std::ffi::c_char,
-) -> Option<&'a dittomesh_core::Tex2D> {
+) -> Option<std::borrow::Cow<'a, dittomesh_core::Tex2D>> {
     if !custom_name.is_null() {
         let cname = (unsafe { std::ffi::CStr::from_ptr(custom_name) }).to_str().ok()?;
-        return st.composite.custom.get(cname);
+        return st.composite.custom.get(cname).map(std::borrow::Cow::Borrowed);
     }
-    match channel_id {
-        0 => Some(&st.composite.base_color),
-        1 => Some(&st.composite.metallic),
-        2 => Some(&st.composite.roughness),
-        3 => Some(&st.composite.height),
-        4 => Some(&st.composite.normal),
-        5 => Some(&st.composite.ao),
-        6 => Some(&st.composite.emissive),
-        _ => None,
-    }
+    st.composite.channel(channel_id)
 }
 
 #[unsafe(no_mangle)]
@@ -5262,18 +5256,14 @@ pub unsafe extern "C" fn dm_mat_stack_channel_ptr(
     catch_ffi_panic("dm_mat_stack_channel_ptr", FfiFallback::ffi_fallback(), || {
     if stack.is_null() { return std::ptr::null(); }
     let st = unsafe { &(*stack).inner };
-    let tex = match channel_id {
-        0 => &st.composite.base_color,
-        1 => &st.composite.metallic,
-        2 => &st.composite.roughness,
-        3 => &st.composite.height,
-        4 => &st.composite.normal,
-        5 => &st.composite.ao,
-        6 => &st.composite.emissive,
-        _ => return std::ptr::null(),
-    };
-    if !out_width.is_null() { unsafe { *out_width = tex.width; } }
-    if !out_height.is_null() { unsafe { *out_height = tex.height; } }
+    if !out_width.is_null() { unsafe { *out_width = st.composite.base_color.width; } }
+    if !out_height.is_null() { unsafe { *out_height = st.composite.base_color.height; } }
+    if channel_id == 0 {
+        return st.composite.base_color.data.as_ptr() as *const f32;
+    }
+    let Some(tex) = st.composite.channel(channel_id) else { return std::ptr::null(); };
+    let mut views = unsafe { &(*stack).channel_views }.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let tex = views.entry(channel_id).insert_entry(tex.into_owned()).into_mut();
     tex.data.as_ptr() as *const f32
 })
 }
@@ -5848,8 +5838,8 @@ pub unsafe extern "C" fn dm_io_export_glb_scene_pbr(
     if scene.is_null() { return std::ptr::null_mut(); }
     let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return std::ptr::null_mut(); };
     let skel_ref = if skel.is_null() { None } else { Some(unsafe { &(*skel).inner }) };
-    let pbr_ref = if stack.is_null() { None } else { Some(unsafe { &(*stack).inner.composite }) };
-    let bytes = dittomesh_core::io_scene::export_glb_scene_with_pbr(mesh, skel_ref, &[], pbr_ref, use_webp != 0);
+    let pbr_ref = if stack.is_null() { None } else { Some(unsafe { (*stack).inner.composite.to_pbr() }) };
+    let bytes = dittomesh_core::io_scene::export_glb_scene_with_pbr(mesh, skel_ref, &[], pbr_ref.as_ref(), use_webp != 0);
     into_boxed_c_bytes(bytes, out_len)
 })
 }
@@ -5963,13 +5953,9 @@ pub unsafe extern "C" fn dm_mat_stack_export_exr(
         dittomesh_core::ColorDepth::F32Float
     };
     let st = unsafe { &(*stack).inner };
-    let bytes = if st.normal_flip_green {
-        let mut set = st.composite.clone();
-        set.normal = st.export_normal();
-        dittomesh_core::image_io::encode_exr_pbr_set(&set, depth)
-    } else {
-        dittomesh_core::image_io::encode_exr_pbr_set(&st.composite, depth)
-    };
+    let mut set = st.composite.to_pbr();
+    set.normal = st.export_normal();
+    let bytes = dittomesh_core::image_io::encode_exr_pbr_set(&set, depth);
     into_boxed_c_bytes(bytes, out_len)
 })
 }
@@ -5985,27 +5971,15 @@ pub unsafe extern "C" fn dm_mat_stack_export_png(
     catch_ffi_panic("dm_mat_stack_export_png", FfiFallback::ffi_fallback(), || {
     if stack.is_null() { return std::ptr::null_mut(); }
     let st = unsafe { &(*stack).inner };
-    let out_set = &st.composite;
-    let height;
-    let normal;
     let tex = match channel_idx {
-        1 => &out_set.metallic,
-        2 => &out_set.roughness,
-        3 => &out_set.height,
-        4 => {
-            normal = st.export_normal();
-            &normal
-        }
-        5 => &out_set.emissive,
-        6 => &out_set.ao,
+        4 => std::borrow::Cow::Owned(st.export_normal()),
+        5 => std::borrow::Cow::Owned(st.composite.emissive.to_tex2d()),
+        6 => std::borrow::Cow::Owned(st.composite.ao.to_tex2d()),
         7 => match st.export_baked_height() {
-            Some(map) => {
-                height = map;
-                &height
-            }
+            Some(map) => std::borrow::Cow::Owned(map),
             None => return std::ptr::null_mut(),
         },
-        _ => &out_set.base_color,
+        code => st.composite.channel(code).unwrap_or(std::borrow::Cow::Borrowed(&st.composite.base_color)),
     };
     let bytes = dittomesh_core::image_io::encode_png(&tex.flipped_v(), bits16 != 0 || channel_idx == 7, srgb != 0);
     into_boxed_c_bytes(bytes, out_len)
@@ -6022,19 +5996,11 @@ pub unsafe extern "C" fn dm_mat_stack_export_webp(
     catch_ffi_panic("dm_mat_stack_export_webp", FfiFallback::ffi_fallback(), || {
     if stack.is_null() { return std::ptr::null_mut(); }
     let st = unsafe { &(*stack).inner };
-    let out_set = &st.composite;
-    let normal;
     let tex = match channel_idx {
-        1 => &out_set.metallic,
-        2 => &out_set.roughness,
-        3 => &out_set.height,
-        4 => {
-            normal = st.export_normal();
-            &normal
-        }
-        5 => &out_set.emissive,
-        6 => &out_set.ao,
-        _ => &out_set.base_color,
+        4 => std::borrow::Cow::Owned(st.export_normal()),
+        5 => std::borrow::Cow::Owned(st.composite.emissive.to_tex2d()),
+        6 => std::borrow::Cow::Owned(st.composite.ao.to_tex2d()),
+        code => st.composite.channel(code).unwrap_or(std::borrow::Cow::Borrowed(&st.composite.base_color)),
     };
     let bytes = dittomesh_core::image_io::encode_webp_lossless(&tex.flipped_v(), srgb != 0);
     into_boxed_c_bytes(bytes, out_len)
@@ -9740,16 +9706,7 @@ pub unsafe extern "C" fn dm_mat_stack_pack_channel_rgba8(
     catch_ffi_panic("dm_mat_stack_pack_channel_rgba8", FfiFallback::ffi_fallback(), || {
     if stack.is_null() || out_rgba8.is_null() { return 0; }
     let st = unsafe { &(*stack).inner };
-    let tex = match channel_id {
-        0 => &st.composite.base_color,
-        1 => &st.composite.metallic,
-        2 => &st.composite.roughness,
-        3 => &st.composite.height,
-        4 => &st.composite.normal,
-        5 => &st.composite.ao,
-        6 => &st.composite.emissive,
-        _ => return 0,
-    };
+    let Some(tex) = st.composite.channel(channel_id) else { return 0; };
     let packed = tex.pack_rgba8_dithered(srgb != 0, false);
     let n = packed.len().min(out_cap as usize);
     unsafe { std::ptr::copy_nonoverlapping(packed.as_ptr(), out_rgba8, n); }
@@ -9835,6 +9792,7 @@ pub unsafe extern "C" fn dm_mat_stack_create_udim(
         inner: dittomesh_core::MaterialLayerStack::new_udim(tile_w, tile_h, udim_cols, udim_rows),
         cached_brush_stamp: None,
         brush_stamp_unpack_count: 0,
+        channel_views: std::sync::Mutex::default(),
     }))
 })
 }
@@ -10444,7 +10402,7 @@ pub unsafe extern "C" fn dm_mat_stack_export_mtlx(
     } else {
         unsafe { std::ffi::CStr::from_ptr(material_name) }.to_str().unwrap_or("OpenPBR_Material")
     };
-    let desc = dittomesh_core::io_scene::OpenPbrMaterialDesc::from_pbr_set(name, &st.composite);
+    let desc = dittomesh_core::io_scene::OpenPbrMaterialDesc::from_pbr_set(name, &st.composite.to_pbr());
     let xml = dittomesh_core::io_scene::export_openpbr_materialx(&desc);
     into_boxed_c_bytes(xml.into_bytes(), out_len)
 })
@@ -12197,6 +12155,7 @@ pub unsafe extern "C" fn dm_mat_stack_deserialize(
                 inner,
                 cached_brush_stamp: None,
                 brush_stamp_unpack_count: 0,
+                channel_views: std::sync::Mutex::default(),
             }))
         }
         Err(msg) => {

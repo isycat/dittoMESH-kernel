@@ -265,14 +265,14 @@ mod tests {
                 }
             }
             stack.evaluate_dirty();
-            let shown = stack.composite.clone();
+            let shown = stack.composite.to_pbr();
             stack.evaluate_full();
             let names = ["base color", "metallic", "roughness", "height", "normal", "ao", "emissive"];
             let planes = |set: &crate::PbrTextureSet| [
                 set.base_color.data.clone(), set.metallic.data.clone(), set.roughness.data.clone(), set.height.data.clone(),
                 set.normal.data.clone(), set.ao.data.clone(), set.emissive.data.clone(),
             ];
-            for (name, (a, b)) in names.iter().zip(planes(&shown).iter().zip(&planes(&stack.composite))) {
+            for (name, (a, b)) in names.iter().zip(planes(&shown).iter().zip(&planes(&stack.composite.to_pbr()))) {
                 let wrong = a.iter().zip(b).filter(|(a, b)| (0..4).any(|k| (a[k] - b[k]).abs() > 2e-3)).count();
                 if wrong > 0 { bad.push((seed, name.to_string(), wrong)); }
             }

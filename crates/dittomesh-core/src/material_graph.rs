@@ -10,6 +10,7 @@
 //!   `Sharpen`, `Quantize`, `MathOp`, `ChannelSplit`, `RgbaMerge`)
 //! - Per-node incremental DAG caching: editing node `k` only re-evaluates dirty downstream nodes!
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 
 use std::sync::Arc;
@@ -313,14 +314,16 @@ pub fn convert_color_space(rgb: [f32; 3], from: ColorSpace, to: ColorSpace) -> [
 /// Linear RGBA 32-bit floating-point 2D texture tile (full 128-bpp HDR working precision;
 /// exports losslessly to 8-bit dithered sRGB/linear, 16-bit UNORM, 16-bit IEEE half-float, or 32-bit float!).
 #[derive(Debug, Clone)]
-pub struct Tex2D {
+pub struct Texture<const N: usize> {
     pub width: u32,
     pub height: u32,
-    pub data: Vec<[f32; 4]>,
+    pub data: Vec<[f32; N]>,
 }
 
-impl Tex2D {
-    pub fn new(width: u32, height: u32, fill: [f32; 4]) -> Self {
+pub type Tex2D = Texture<4>;
+
+impl<const N: usize> Texture<N> {
+    pub fn new(width: u32, height: u32, fill: [f32; N]) -> Self {
         let w = width.max(1);
         let h = height.max(1);
         Self {
@@ -328,15 +331,6 @@ impl Tex2D {
             height: h,
             data: vec![fill; (w as usize) * (h as usize)],
         }
-    }
-
-    /// Rows in the opposite order. `Tex2D` keeps V = 0 in the first row, image files keep V = 1 there.
-    pub fn flipped_v(&self) -> Self {
-        let mut data = Vec::with_capacity(self.data.len());
-        for row in self.data.chunks_exact(self.width.max(1) as usize).rev() {
-            data.extend_from_slice(row);
-        }
-        Self { width: self.width, height: self.height, data }
     }
 
     pub fn empty(width: u32, height: u32) -> Self {
@@ -353,7 +347,7 @@ impl Tex2D {
     }
 
     #[inline]
-    pub fn ensure_allocated(&mut self, fill: [f32; 4]) {
+    pub fn ensure_allocated(&mut self, fill: [f32; N]) {
         let needed = (self.width as usize) * (self.height as usize);
         if self.data.len() != needed {
             self.data.clear();
@@ -361,12 +355,8 @@ impl Tex2D {
         }
     }
 
-    pub fn new_gray(width: u32, height: u32, v: f32) -> Self {
-        Self::new(width, height, [v, v, v, 1.0])
-    }
-
     #[inline]
-    pub fn get_wrap(&self, x: i32, y: i32) -> [f32; 4] {
+    pub fn get_wrap(&self, x: i32, y: i32) -> [f32; N] {
         let w = self.width as i32;
         let h = self.height as i32;
         let wx = x.rem_euclid(w) as usize;
@@ -375,7 +365,7 @@ impl Tex2D {
     }
 
     #[inline]
-    pub fn sample_wrap(&self, u: f32, v: f32) -> [f32; 4] {
+    pub fn sample_wrap(&self, u: f32, v: f32) -> [f32; N] {
         let fu = u.rem_euclid(1.0) * self.width as f32 - 0.5;
         let fv = v.rem_euclid(1.0) * self.height as f32 - 0.5;
         let x0 = fu.floor() as i32;
@@ -386,8 +376,8 @@ impl Tex2D {
         let c10 = self.get_wrap(x0 + 1, y0);
         let c01 = self.get_wrap(x0, y0 + 1);
         let c11 = self.get_wrap(x0 + 1, y0 + 1);
-        let mut out = [0.0f32; 4];
-        for k in 0..4 {
+        let mut out = [0.0f32; N];
+        for k in 0..N {
             let a = c00[k] + (c10[k] - c00[k]) * tx;
             let b = c01[k] + (c11[k] - c01[k]) * tx;
             out[k] = a + (b - a) * ty;
@@ -396,7 +386,7 @@ impl Tex2D {
     }
 
     #[inline]
-    pub fn sample_clamp(&self, u: f32, v: f32) -> [f32; 4] {
+    pub fn sample_clamp(&self, u: f32, v: f32) -> [f32; N] {
         let w = self.width as i32;
         let h = self.height as i32;
         let fu = (u.clamp(0.0, 1.0) * w as f32 - 0.5).clamp(0.0, (w - 1) as f32);
@@ -412,13 +402,34 @@ impl Tex2D {
         let c10 = self.data[y0 as usize * tw + x1 as usize];
         let c01 = self.data[y1 as usize * tw + x0 as usize];
         let c11 = self.data[y1 as usize * tw + x1 as usize];
-        let mut out = [0.0f32; 4];
-        for k in 0..4 {
+        let mut out = [0.0f32; N];
+        for k in 0..N {
             let a = c00[k] + (c10[k] - c00[k]) * tx;
             let b = c01[k] + (c11[k] - c01[k]) * tx;
             out[k] = a + (b - a) * ty;
         }
         out
+    }
+
+    /// Every texel as a color. One number gives a gray.
+    pub fn to_tex2d(&self) -> Tex2D {
+        let expand = |texel: &[f32; N]| std::array::from_fn(|k| if k == 3 && N < 4 { 1.0 } else { texel[k.min(N - 1)] });
+        Tex2D { width: self.width, height: self.height, data: self.data.iter().map(expand).collect() }
+    }
+}
+
+impl Tex2D {
+    /// Rows in the opposite order. `Tex2D` keeps V = 0 in the first row, image files keep V = 1 there.
+    pub fn flipped_v(&self) -> Self {
+        let mut data = Vec::with_capacity(self.data.len());
+        for row in self.data.chunks_exact(self.width.max(1) as usize).rev() {
+            data.extend_from_slice(row);
+        }
+        Self { width: self.width, height: self.height, data }
+    }
+
+    pub fn new_gray(width: u32, height: u32, v: f32) -> Self {
+        Self::new(width, height, [v, v, v, 1.0])
     }
 
     #[inline]
@@ -600,6 +611,61 @@ impl PbrTextureSet {
             emissive: Tex2D::empty(width, height),
             custom: BTreeMap::new(),
         }
+    }
+}
+
+/// What the layers of a stack look like together. Gray channels take one number per texel.
+#[derive(Debug, Clone)]
+pub struct Composite {
+    pub base_color: Tex2D,
+    pub metallic: Texture<1>,
+    pub roughness: Texture<1>,
+    pub height: Texture<1>,
+    pub normal: Texture<3>,
+    pub ao: Texture<1>,
+    pub emissive: Texture<3>,
+    pub custom: BTreeMap<String, Tex2D>,
+}
+
+impl Composite {
+    pub fn new(width: u32, height: u32) -> Self {
+        Self {
+            base_color: Tex2D::new(width, height, [0.5, 0.5, 0.5, 1.0]),
+            metallic: Texture::new(width, height, [0.0]),
+            roughness: Texture::new(width, height, [0.5]),
+            height: Texture::new(width, height, [0.5]),
+            normal: Texture::new(width, height, [0.5, 0.5, 1.0]),
+            ao: Texture::new(width, height, [1.0]),
+            emissive: Texture::new(width, height, [0.0; 3]),
+            custom: BTreeMap::new(),
+        }
+    }
+
+    pub fn to_pbr(&self) -> PbrTextureSet {
+        PbrTextureSet {
+            base_color: self.base_color.clone(),
+            metallic: self.metallic.to_tex2d(),
+            roughness: self.roughness.to_tex2d(),
+            height: self.height.to_tex2d(),
+            normal: self.normal.to_tex2d(),
+            ao: self.ao.to_tex2d(),
+            emissive: self.emissive.to_tex2d(),
+            custom: self.custom.clone(),
+        }
+    }
+
+    /// Base color, metallic, roughness, height, normal, AO and emissive, counted from 0.
+    pub fn channel(&self, code: u32) -> Option<Cow<'_, Tex2D>> {
+        Some(match code {
+            0 => Cow::Borrowed(&self.base_color),
+            1 => Cow::Owned(self.metallic.to_tex2d()),
+            2 => Cow::Owned(self.roughness.to_tex2d()),
+            3 => Cow::Owned(self.height.to_tex2d()),
+            4 => Cow::Owned(self.normal.to_tex2d()),
+            5 => Cow::Owned(self.ao.to_tex2d()),
+            6 => Cow::Owned(self.emissive.to_tex2d()),
+            _ => return None,
+        })
     }
 }
 
@@ -2627,9 +2693,9 @@ pub fn eval_height_to_normal_and_blend_rnm_rects(src: &Tex2D, dst_normal: &mut T
 /// Masked variant of `eval_height_to_normal_and_blend_rnm_rects`: when `inside_mask` (`len == w * h`) is
 /// provided, skips non-island pixels (`inside_mask[i] == 0`, i.e. UV gutters overwritten by post-pad and empty
 /// background beyond gutters that would otherwise synthesize spurious normal cliffs from pre-padded gutter height).
-pub fn eval_height_to_normal_and_blend_rnm_rects_masked(
-    src: &Tex2D,
-    dst_normal: &mut Tex2D,
+pub fn eval_height_to_normal_and_blend_rnm_rects_masked<const H: usize, const N: usize>(
+    src: &Texture<H>,
+    dst_normal: &mut Texture<N>,
     rects: &[[u32; 4]],
     strength: f32,
     inside_mask: Option<&[u8]>,
@@ -2650,11 +2716,11 @@ pub fn eval_height_to_normal_and_blend_rnm_rects_masked(
     }
 
     let src_p = src_data.as_ptr() as usize;
-    let process_row = |y: usize, x0: usize, x1: usize, dptr: *mut [f32; 4]| unsafe {
+    let process_row = |y: usize, x0: usize, x1: usize, dptr: *mut [f32; N]| unsafe {
         if x0 >= x1 {
             return;
         }
-        let sptr = src_p as *const [f32; 4];
+        let sptr = src_p as *const [f32; H];
         let mptr = mask_p as *const u8;
         let ym1 = if y == 0 { h - 1 } else { y - 1 };
         let yp1 = if y + 1 >= h { 0 } else { y + 1 };
@@ -2663,11 +2729,11 @@ pub fn eval_height_to_normal_and_blend_rnm_rects_masked(
         let row_p = yp1 * w;
 
         #[inline(always)]
-        unsafe fn shade_pixel(
+        unsafe fn shade_pixel<const N: usize>(
             dx: f32,
             dy: f32,
             st: f32,
-            dst_slot: *mut [f32; 4],
+            dst_slot: *mut [f32; N],
         ) {
             if dx.abs() <= 1e-7 && dy.abs() <= 1e-7 {
                 return;
@@ -2685,7 +2751,7 @@ pub fn eval_height_to_normal_and_blend_rnm_rects_masked(
             {
                 let half_inv = 0.5 * inv_len;
                 unsafe {
-                    *dst_slot = [nx * half_inv + 0.5, ny * half_inv + 0.5, half_inv + 0.5, base[3]];
+                    (&mut *dst_slot)[..3].copy_from_slice(&[nx * half_inv + 0.5, ny * half_inv + 0.5, half_inv + 0.5]);
                 }
                 return;
             }
@@ -2703,7 +2769,7 @@ pub fn eval_height_to_normal_and_blend_rnm_rects_masked(
             let rz = (tz * scale - uz).max(0.05);
             let inv_rl = 0.5 / (rx * rx + ry * ry + rz * rz).sqrt().max(1e-6);
             unsafe {
-                *dst_slot = [rx * inv_rl + 0.5, ry * inv_rl + 0.5, rz * inv_rl + 0.5, base[3]];
+                (&mut *dst_slot)[..3].copy_from_slice(&[rx * inv_rl + 0.5, ry * inv_rl + 0.5, rz * inv_rl + 0.5]);
             }
         }
 
@@ -2790,7 +2856,7 @@ pub fn eval_height_to_normal_and_blend_rnm_rects_masked(
             }
         }
         parallel_for(total_rows, 8, |g0, g1| {
-            let dptr = dst_p as *mut [f32; 4];
+            let dptr = dst_p as *mut [f32; N];
             for &(s, e, rect) in &prefix {
                 let lo = g0.max(s);
                 let hi = g1.min(e);
@@ -2805,7 +2871,7 @@ pub fn eval_height_to_normal_and_blend_rnm_rects_masked(
             }
         });
     } else {
-        let dptr = dst_p as *mut [f32; 4];
+        let dptr = dst_p as *mut [f32; N];
         for &rect in rects {
             let x0 = rect[0] as usize;
             let x1 = rect[2] as usize;
