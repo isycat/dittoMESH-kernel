@@ -1,20 +1,37 @@
 //! Persistent incremental Substance Designer `MaterialGraph` evaluator & ARGB packer (`mat_graph_runner.rs`).
 //!
-//! Maps flat `#[repr(C)]` node descriptors (`0..=45`, covering all 46 atomic Substance Designer nodes
-//! in `material_graph.rs`) into a live `MaterialGraph` with per-node incremental dirty DAG caching,
-//! so dragging any downstream slider only re-evaluates dirty downstream nodes while reusing every
-//! cached upstream generator (`TileSampler`, `FloodFill`, `Distance`, `Voronoi`, `FbmNoise`, etc.).
+//! Maps flat `#[repr(C)]` node descriptors (`0..=52`) to `MaterialGraph` nodes. Every node's result is
+//! kept by a hash of its settings and everything upstream of it, so an edit only evaluates the changed
+//! node and its descendants, also after adding, removing or reordering nodes, or undoing an edit.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use crate::material_graph::{
     GraphGradientKind, GraphMathOp, GraphNodeOp, LayerBlendMode, MaterialGraph, MeshMapKind,
-    NodeId, PbrTextureSet, ShapeKind, SlopeBlurMode, Tex2D, VoronoiMode, linear_to_srgb,
+    NodeId, PbrTextureSet, PixelOp, ShapeKind, SlopeBlurMode, Tex2D, VoronoiMode, WeaveOutput, WeavePattern,
+    linear_to_srgb,
 };
 use crate::pool::parallel_for;
 
 pub const MAT_GRAPH_FLAG_HAS_EMISSIVE: i32 = 1 << 0;
 pub const MAT_GRAPH_FLAG_HAS_NORMAL: i32 = 1 << 1;
+/// Returned when the caller cancelled the evaluation. The output buffers are unchanged.
+pub const MAT_GRAPH_CANCELLED: i32 = -2;
+
+/// Textures of graphs that are not on screen now are dropped, oldest first, beyond this many bytes.
+const TEXTURE_BUDGET: usize = 256 << 20;
+
+const KIND_FUNCTION: u32 = 50;
+const KIND_MESH_MAP: u32 = 52;
+
+/// What a graph evaluation reads besides the node descriptors.
+#[derive(Default)]
+pub struct MatGraphSources<'a> {
+    /// The encoded programs of all function nodes. Each node holds the start and length of its own.
+    pub programs: &'a [f32],
+    pub mesh_maps: HashMap<MeshMapKind, Tex2D>,
+}
 
 /// Flat C-compatible descriptor for one Substance Designer node in a `.dittomat` procedural graph (72 bytes).
 #[repr(C)]
@@ -32,18 +49,6 @@ impl Default for MatGraphNodeDesc {
             inputs: [-1; 5],
             params: [0.0; 12],
         }
-    }
-}
-
-impl MatGraphNodeDesc {
-    fn exact_eq(&self, other: &Self) -> bool {
-        if self.kind != other.kind || self.inputs != other.inputs {
-            return false;
-        }
-        self.params
-            .iter()
-            .zip(other.params.iter())
-            .all(|(a, b)| a.to_bits() == b.to_bits())
     }
 }
 
@@ -69,8 +74,208 @@ fn valid_in(idx: i32, node_count: usize) -> Option<NodeId> {
     }
 }
 
+/// An input that is not connected reads the black node that the runner adds after the caller's nodes.
 fn req_in(idx: i32, node_count: usize) -> NodeId {
-    valid_in(idx, node_count).unwrap_or(0)
+    valid_in(idx, node_count).unwrap_or(node_count)
+}
+
+pub fn mesh_map_kind(code: f32) -> MeshMapKind {
+    match code.round() as i32 {
+        1 => MeshMapKind::Curvature,
+        2 => MeshMapKind::WorldNormal,
+        3 => MeshMapKind::TangentNormal,
+        4 => MeshMapKind::Position,
+        5 => MeshMapKind::Thickness,
+        6 => MeshMapKind::BentNormal,
+        7 => MeshMapKind::IdMap,
+        _ => MeshMapKind::AmbientOcclusion,
+    }
+}
+
+/// The part of `programs` that belongs to a function node; empty when the range is invalid.
+fn function_program<'a>(desc: &MatGraphNodeDesc, programs: &'a [f32]) -> &'a [f32] {
+    let start = finite(desc.params[0], 0.0).max(0.0) as usize;
+    let len = finite(desc.params[1], 0.0).max(0.0) as usize;
+    start.checked_add(len).and_then(|end| programs.get(start..end)).unwrap_or(&[])
+}
+
+/// Decodes a program: an operation code, followed by its operands. Stops at the first unknown code.
+fn decode_program(code: &[f32]) -> Vec<PixelOp> {
+    let mut ops = Vec::new();
+    let mut words = code.iter().copied();
+    while let Some(word) = words.next() {
+        ops.push(match word as i32 {
+            0 => PixelOp::PushU,
+            1 => PixelOp::PushV,
+            2 => PixelOp::PushConst(finite(words.next().unwrap_or(0.0), 0.0)),
+            3 => PixelOp::SampleInput {
+                input_idx: words.next().unwrap_or(0.0).max(0.0) as usize,
+                channel: words.next().unwrap_or(0.0).clamp(0.0, 3.0) as u8,
+            },
+            4 => PixelOp::Add,
+            5 => PixelOp::Sub,
+            6 => PixelOp::Mul,
+            7 => PixelOp::Div,
+            8 => PixelOp::Min,
+            9 => PixelOp::Max,
+            10 => PixelOp::Sin,
+            11 => PixelOp::Cos,
+            12 => PixelOp::Abs,
+            13 => PixelOp::Sqrt,
+            14 => PixelOp::Pow,
+            15 => PixelOp::Clamp01,
+            16 => PixelOp::Lerp,
+            17 => PixelOp::Floor,
+            18 => PixelOp::Fract,
+            19 => PixelOp::Step,
+            20 => PixelOp::Exp,
+            _ => break,
+        });
+    }
+    ops
+}
+
+/// A 128-bit FNV-1a hash, wide enough to identify a node's result by everything it depends on.
+#[derive(Clone, Copy)]
+struct ContentHash(u128);
+
+impl ContentHash {
+    fn new() -> Self {
+        Self(0x6c62_272e_07bb_0142_62b8_2175_6295_c58d)
+    }
+
+    fn word(&mut self, word: u32) {
+        self.0 = (self.0 ^ u128::from(word)).wrapping_mul(0x0000_0000_0100_0000_0000_0000_0000_013b);
+    }
+
+    fn floats(&mut self, values: &[f32]) {
+        self.word(values.len() as u32);
+        values.iter().for_each(|v| self.word(v.to_bits()));
+    }
+
+    fn key(&mut self, key: u128) {
+        for part in 0..4 {
+            self.word((key >> (part * 32)) as u32);
+        }
+    }
+}
+
+/// Identifies each node's result by its settings, inputs and sources. Nodes in or behind a cycle have none.
+struct NodeKeys<'a> {
+    size: u32,
+    descs: &'a [MatGraphNodeDesc],
+    sources: &'a MatGraphSources<'a>,
+    map_keys: HashMap<MeshMapKind, u128>,
+    keys: Vec<Option<Option<u128>>>,
+    visiting: Vec<bool>,
+}
+
+impl<'a> NodeKeys<'a> {
+    fn compute(size: u32, descs: &'a [MatGraphNodeDesc], sources: &'a MatGraphSources<'a>) -> Vec<Option<u128>> {
+        let mut keys = Self {
+            size,
+            descs,
+            sources,
+            map_keys: HashMap::new(),
+            keys: vec![None; descs.len()],
+            visiting: vec![false; descs.len()],
+        };
+        (0..descs.len()).map(|id| keys.key(id)).collect()
+    }
+
+    fn key(&mut self, id: usize) -> Option<u128> {
+        if let Some(known) = self.keys[id] {
+            return known;
+        }
+        if self.visiting[id] {
+            return None;
+        }
+        self.visiting[id] = true;
+        let key = self.hash(id);
+        self.visiting[id] = false;
+        self.keys[id] = Some(key);
+        key
+    }
+
+    fn hash(&mut self, id: usize) -> Option<u128> {
+        let desc = self.descs[id];
+        let mut hash = ContentHash::new();
+        hash.word(self.size);
+        hash.word(desc.kind);
+        if desc.kind == KIND_FUNCTION {
+            hash.floats(function_program(&desc, self.sources.programs));
+        } else {
+            hash.floats(&desc.params);
+        }
+        if desc.kind == KIND_MESH_MAP {
+            hash.key(self.map_key(mesh_map_kind(desc.params[0])));
+        }
+        for input in desc.inputs {
+            match valid_in(input, self.descs.len()) {
+                Some(input) => hash.key(self.key(input)?),
+                None => hash.word(u32::MAX),
+            }
+        }
+        Some(hash.0)
+    }
+
+    fn map_key(&mut self, kind: MeshMapKind) -> u128 {
+        let maps = &self.sources.mesh_maps;
+        *self.map_keys.entry(kind).or_insert_with(|| {
+            let mut hash = ContentHash::new();
+            if let Some(map) = maps.get(&kind) {
+                hash.word(map.width);
+                map.data.iter().flatten().for_each(|v| hash.word(v.to_bits()));
+            }
+            hash.0
+        })
+    }
+}
+
+struct StoredTexture {
+    texture: Arc<Tex2D>,
+    last_used: u64,
+}
+
+/// Node textures by content, so undo, reordering and switching between materials find earlier results.
+#[derive(Default)]
+struct TextureStore {
+    textures: HashMap<u128, StoredTexture>,
+    clock: u64,
+}
+
+impl TextureStore {
+    fn get(&mut self, key: u128) -> Option<Arc<Tex2D>> {
+        let stored = self.textures.get_mut(&key)?;
+        stored.last_used = self.clock;
+        Some(Arc::clone(&stored.texture))
+    }
+
+    fn put(&mut self, key: u128, texture: &Arc<Tex2D>) {
+        self.textures.insert(key, StoredTexture { texture: Arc::clone(texture), last_used: self.clock });
+    }
+
+    fn trim(&mut self, in_use: &HashSet<u128>) {
+        let bytes = |t: &StoredTexture| t.texture.data.len() * size_of::<[f32; 4]>();
+        let mut total: usize = self.textures.values().map(bytes).sum();
+        if total <= TEXTURE_BUDGET {
+            return;
+        }
+        let mut idle: Vec<(u64, u128, usize)> = self
+            .textures
+            .iter()
+            .filter(|(key, _)| !in_use.contains(key))
+            .map(|(key, stored)| (stored.last_used, *key, bytes(stored)))
+            .collect();
+        idle.sort_unstable();
+        for (_, key, size) in idle {
+            if total <= TEXTURE_BUDGET {
+                break;
+            }
+            self.textures.remove(&key);
+            total -= size;
+        }
+    }
 }
 
 fn build_subgraph_preset(preset: u32, scale: u32, seed: u32) -> MaterialGraph {
@@ -160,7 +365,7 @@ fn build_curve_lut(y0: f32, y1: f32, y2: f32, y3: f32) -> [f32; 64] {
     lut
 }
 
-fn build_node_op(desc: &MatGraphNodeDesc, node_count: usize) -> GraphNodeOp {
+fn build_node_op(desc: &MatGraphNodeDesc, node_count: usize, programs: &[f32]) -> GraphNodeOp {
     let p = desc.params;
     let ins = desc.inputs;
     match desc.kind {
@@ -486,6 +691,58 @@ fn build_node_op(desc: &MatGraphNodeDesc, node_count: usize) -> GraphNodeOp {
                 output_channel: ch,
             }
         }
+        46 => GraphNodeOp::Weave {
+            pattern: match finite(p[0], 0.0).round() as i32 {
+                1 => WeavePattern::Basket,
+                2 => WeavePattern::Twill,
+                3 => WeavePattern::Satin,
+                _ => WeavePattern::Plain,
+            },
+            columns: (finite(p[1], 24.0).round() as i32).clamp(2, 256) as u32,
+            rows: (finite(p[2], 24.0).round() as i32).clamp(2, 256) as u32,
+            gap: finite(p[3], 0.08).clamp(0.0, 0.9),
+            roundness: finite(p[4], 0.8).clamp(0.0, 1.0),
+            fibers: finite(p[5], 0.3).clamp(0.0, 1.0),
+            output: match finite(p[6], 0.0).round() as i32 {
+                1 => WeaveOutput::LengthwiseMask,
+                2 => WeaveOutput::ThreadTone,
+                _ => WeaveOutput::Height,
+            },
+            seed: finite(p[7], 1.0).max(0.0).round() as u32,
+        },
+        47 => GraphNodeOp::WoodGrain {
+            rings: (finite(p[0], 10.0).round() as i32).clamp(1, 64) as u32,
+            waviness: finite(p[1], 0.4).clamp(0.0, 1.0),
+            knots: (finite(p[2], 1.0).round() as i32).clamp(0, 16) as u32,
+            knot_size: finite(p[3], 0.08).clamp(0.01, 0.4),
+            fibers: finite(p[4], 0.5).clamp(0.0, 1.0),
+            seed: finite(p[5], 1.0).max(0.0).round() as u32,
+        },
+        48 => GraphNodeOp::HistogramSelect {
+            input: req_in(ins[0], node_count),
+            position: finite(p[0], 0.5).clamp(0.0, 1.0),
+            range: finite(p[1], 0.25).clamp(0.0, 1.0),
+            contrast: finite(p[2], 0.5).clamp(0.0, 1.0),
+        },
+        49 => GraphNodeOp::HeightBlend {
+            base: req_in(ins[0], node_count),
+            top: req_in(ins[1], node_count),
+            base_height: req_in(ins[2], node_count),
+            top_height: req_in(ins[3], node_count),
+            balance: finite(p[0], 0.5).clamp(0.0, 1.0),
+            contrast: finite(p[1], 0.8).clamp(0.0, 1.0),
+            mask_only: finite(p[2], 0.0) >= 0.5,
+        },
+        KIND_FUNCTION => GraphNodeOp::PixelProcessor {
+            inputs: ins.iter().map(|&input| req_in(input, node_count)).collect(),
+            program: decode_program(function_program(desc, programs)),
+        },
+        51 => GraphNodeOp::NormalCombine {
+            base: req_in(ins[0], node_count),
+            detail: req_in(ins[1], node_count),
+            opacity: finite(p[0], 1.0).clamp(0.0, 1.0),
+        },
+        KIND_MESH_MAP => GraphNodeOp::MeshMapInput { map_kind: mesh_map_kind(p[0]) },
         _ => GraphNodeOp::UniformColor { color: [0.5, 0.5, 0.5, 1.0] },
     }
 }
@@ -557,10 +814,9 @@ fn pack_pbr_to_argb(
 
 #[derive(Default)]
 pub struct MaterialGraphRunner {
-    graph: MaterialGraph,
-    last_descs: Vec<MatGraphNodeDesc>,
-    last_outputs: [i32; 7],
-    last_size: u32,
+    store: TextureStore,
+    /// The contents behind each output in the packed images below.
+    packed_outputs: Option<[Option<u128>; 7]>,
     cached_flags: i32,
     cached_base: Vec<u32>,
     cached_aorm: Vec<u32>,
@@ -579,9 +835,8 @@ impl MaterialGraphRunner {
     }
 
     pub fn clear_cache(&mut self) {
-        self.graph.invalidate_all();
-        self.last_descs.clear();
-        self.last_size = 0;
+        self.store = TextureStore::default();
+        self.packed_outputs = None;
         self.cached_base.clear();
         self.cached_aorm.clear();
         self.cached_emissive.clear();
@@ -616,69 +871,76 @@ impl MaterialGraphRunner {
         out_emissive: &mut [u32],
         out_normal: &mut [u32],
     ) -> i32 {
-        let px = (size as usize) * (size as usize);
-        let same_graph = size == self.last_size
-            && outputs_7 == self.last_outputs
-            && descs.len() == self.last_descs.len()
-            && descs.iter().zip(self.last_descs.iter()).all(|(a, b)| a.exact_eq(b));
+        let sources = MatGraphSources::default();
+        self.eval(size, descs, &sources, outputs_7, &|| false, out_base, out_aorm, out_emissive, out_normal)
+    }
 
-        if same_graph && self.cached_base.len() == px {
+    /// Evaluates the nodes behind `outputs_7` that no earlier evaluation has already computed. Asks `stop`
+    /// before each node, and returns [`MAT_GRAPH_CANCELLED`] once it is true.
+    #[allow(clippy::too_many_arguments)]
+    pub fn eval(
+        &mut self,
+        size: u32,
+        descs: &[MatGraphNodeDesc],
+        sources: &MatGraphSources,
+        outputs_7: [i32; 7],
+        stop: &dyn Fn() -> bool,
+        out_base: &mut [u32],
+        out_aorm: &mut [u32],
+        out_emissive: &mut [u32],
+        out_normal: &mut [u32],
+    ) -> i32 {
+        let px = (size as usize) * (size as usize);
+        let n = descs.len();
+        let keys = NodeKeys::compute(size, descs, sources);
+        // An output without a key is behind a cycle, so its content cannot be compared.
+        let comparable = outputs_7.iter().all(|&out| valid_in(out, n).is_none_or(|id| keys[id].is_some()));
+        let output_keys = outputs_7.map(|out| valid_in(out, n).and_then(|id| keys[id]));
+
+        if comparable && self.packed_outputs == Some(output_keys) && self.cached_base.len() == px {
             self.stats.cache_hits += 1;
-            out_base[..px].copy_from_slice(&self.cached_base);
-            if out_aorm.len() >= px {
-                out_aorm[..px].copy_from_slice(&self.cached_aorm);
-            }
-            if (self.cached_flags & MAT_GRAPH_FLAG_HAS_EMISSIVE) != 0 && out_emissive.len() >= px {
-                out_emissive[..px].copy_from_slice(&self.cached_emissive);
-            }
-            if (self.cached_flags & MAT_GRAPH_FLAG_HAS_NORMAL) != 0 && out_normal.len() >= px {
-                out_normal[..px].copy_from_slice(&self.cached_normal);
-            }
+            self.copy_packed(px, out_base, out_aorm, out_emissive, out_normal);
             return self.cached_flags;
         }
 
-        let n = descs.len();
-        if n == self.last_descs.len() && n == self.graph.nodes.len() {
-            for i in 0..n {
-                if !descs[i].exact_eq(&self.last_descs[i]) {
-                    self.graph.set_node_op(i, build_node_op(&descs[i], n));
-                }
-            }
-        } else {
-            self.graph = MaterialGraph::new("DittoMatGraph");
-            for (i, d) in descs.iter().enumerate() {
-                self.graph.add_node(format!("N{i}"), build_node_op(d, n));
+        self.store.clock += 1;
+        let mut graph = MaterialGraph::new("DittoMatGraph");
+        for (i, desc) in descs.iter().enumerate() {
+            graph.add_node(format!("N{i}"), build_node_op(desc, n, sources.programs));
+        }
+        graph.add_node("Unconnected", GraphNodeOp::UniformColor { color: [0.0, 0.0, 0.0, 1.0] });
+        for (id, key) in keys.iter().enumerate() {
+            if let Some(texture) = key.and_then(|key| self.store.get(key)) {
+                graph.supply_texture(id, size, size, texture);
             }
         }
 
         let map_out = |idx: i32| valid_in(idx, n);
-        self.graph.out_base_color = map_out(outputs_7[0]);
-        self.graph.out_metallic = map_out(outputs_7[1]);
-        self.graph.out_roughness = map_out(outputs_7[2]);
-        self.graph.out_height = map_out(outputs_7[3]);
-        self.graph.out_normal = map_out(outputs_7[4]);
-        self.graph.out_ao = map_out(outputs_7[5]);
-        self.graph.out_emissive = map_out(outputs_7[6]);
+        graph.out_base_color = map_out(outputs_7[0]);
+        graph.out_metallic = map_out(outputs_7[1]);
+        graph.out_roughness = map_out(outputs_7[2]);
+        graph.out_height = map_out(outputs_7[3]);
+        graph.out_normal = map_out(outputs_7[4]);
+        graph.out_ao = map_out(outputs_7[5]);
+        graph.out_emissive = map_out(outputs_7[6]);
 
-        let out_list = [
-            self.graph.out_base_color,
-            self.graph.out_metallic,
-            self.graph.out_roughness,
-            self.graph.out_height,
-            self.graph.out_normal,
-            self.graph.out_ao,
-            self.graph.out_emissive,
-        ];
-        let reachable = Self::count_reachable(&self.graph, &out_list);
-        let empty_mesh_maps: HashMap<MeshMapKind, Tex2D> = HashMap::new();
-        let empty_ext: HashMap<u32, Tex2D> = HashMap::new();
-        let (pbr, executed) = self.graph.evaluate_pbr(size, size, &empty_mesh_maps, &empty_ext);
+        let reachable = Self::count_reachable(&graph, &outputs_7.map(map_out));
+        let (textures, executed) = graph.evaluate_pbr_until(size, size, &sources.mesh_maps, &HashMap::new(), stop);
+        for (id, key) in keys.iter().enumerate() {
+            if let (Some(key), Some(texture)) = (*key, graph.cached_texture(id)) {
+                self.store.put(key, texture);
+            }
+        }
+        self.store.trim(&keys.iter().flatten().copied().collect());
         self.stats.nodes_evaluated += executed as u64;
+        let Some(pbr) = textures else {
+            return MAT_GRAPH_CANCELLED;
+        };
         self.stats.nodes_reused += reachable.saturating_sub(executed) as u64;
         self.stats.packs_computed += 1;
 
-        let has_emissive = self.graph.out_emissive.is_some();
-        let has_normal = self.graph.out_normal.is_some() || self.graph.out_height.is_some();
+        let has_emissive = graph.out_emissive.is_some();
+        let has_normal = graph.out_normal.is_some() || graph.out_height.is_some();
         let mut flags = 0i32;
         if has_emissive {
             flags |= MAT_GRAPH_FLAG_HAS_EMISSIVE;
@@ -710,22 +972,23 @@ impl MaterialGraphRunner {
             &mut self.cached_normal,
         );
 
-        out_base[..px].copy_from_slice(&self.cached_base);
-        if out_aorm.len() >= px {
-            out_aorm[..px].copy_from_slice(&self.cached_aorm);
-        }
-        if has_emissive && out_emissive.len() >= px {
-            out_emissive[..px].copy_from_slice(&self.cached_emissive);
-        }
-        if has_normal && out_normal.len() >= px {
-            out_normal[..px].copy_from_slice(&self.cached_normal);
-        }
-
-        self.last_descs = descs.to_vec();
-        self.last_outputs = outputs_7;
-        self.last_size = size;
+        self.packed_outputs = comparable.then_some(output_keys);
         self.cached_flags = flags;
+        self.copy_packed(px, out_base, out_aorm, out_emissive, out_normal);
         flags
+    }
+
+    fn copy_packed(&self, px: usize, base: &mut [u32], aorm: &mut [u32], emissive: &mut [u32], normal: &mut [u32]) {
+        base[..px].copy_from_slice(&self.cached_base);
+        if aorm.len() >= px {
+            aorm[..px].copy_from_slice(&self.cached_aorm);
+        }
+        if (self.cached_flags & MAT_GRAPH_FLAG_HAS_EMISSIVE) != 0 && emissive.len() >= px {
+            emissive[..px].copy_from_slice(&self.cached_emissive);
+        }
+        if (self.cached_flags & MAT_GRAPH_FLAG_HAS_NORMAL) != 0 && normal.len() >= px {
+            normal[..px].copy_from_slice(&self.cached_normal);
+        }
     }
 }
 
@@ -803,16 +1066,16 @@ mod tests {
     }
 
     #[test]
-    fn all_46_atomic_node_kinds_evaluate_cleanly() {
+    fn every_node_kind_evaluates_cleanly() {
         let mut runner = MaterialGraphRunner::default();
-        let mut descs = Vec::with_capacity(46);
+        let mut descs = Vec::new();
         // Node 0: UniformColor, Node 1: Perlin, Node 2: TileGenerator (good binary mask for FloodFill/Distance/EdgeDetect)
         descs.push(MatGraphNodeDesc { kind: 0, inputs: [-1; 5], params: [0.6, 0.4, 0.3, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] });
         descs.push(MatGraphNodeDesc { kind: 1, inputs: [-1; 5], params: [4.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] });
         descs.push(MatGraphNodeDesc { kind: 4, inputs: [-1; 5], params: [3.0, 3.0, 0.5, 0.08, 0.08, 0.08, 0.2, 0.1, 2.0, 0.0, 0.0, 0.0] });
         descs.push(MatGraphNodeDesc { kind: 10, inputs: [2, -1, -1, -1, -1], params: [0.25, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] });
         descs.push(MatGraphNodeDesc { kind: 40, inputs: [2, -1, -1, -1, -1], params: [2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] });
-        for kind in 0u32..=45u32 {
+        for kind in 0..=KIND_MESH_MAP {
             let in0 = match kind {
                 11..=15 => 3, // FloodFill consumer
                 41 => 4,      // CurvatureFromNormal consumer
@@ -832,6 +1095,157 @@ mod tests {
             let flags = runner.eval_sync(16, &descs, [target, -1, -1, -1, -1, -1, -1], &mut base, &mut aorm, &mut em, &mut nrm);
             assert!(flags >= 0, "Node kind {kind} failed evaluation");
             assert!(base.iter().all(|&px| (px >> 24) == 0xFF), "Node kind {kind} produced invalid alpha");
+        }
+    }
+
+    const SIZE: u32 = 64;
+
+    fn node(kind: u32, inputs: &[i32], params: &[f32]) -> MatGraphNodeDesc {
+        let mut desc = MatGraphNodeDesc { kind, ..Default::default() };
+        desc.inputs[..inputs.len()].copy_from_slice(inputs);
+        desc.params[..params.len()].copy_from_slice(params);
+        desc
+    }
+
+    fn eval(runner: &mut MaterialGraphRunner, descs: &[MatGraphNodeDesc], sources: &MatGraphSources, output: i32) -> Vec<u32> {
+        let mut base = vec![0u32; (SIZE * SIZE) as usize];
+        let outputs = [output, -1, -1, -1, -1, -1, -1];
+        let flags = runner.eval(SIZE, descs, sources, outputs, &|| false, &mut base, &mut [], &mut [], &mut []);
+        assert!(flags >= 0);
+        base
+    }
+
+    /// Linear gray levels of the first channel.
+    fn gray(kind: u32, params: &[f32]) -> Vec<f32> {
+        let mut graph = MaterialGraph::new("test");
+        let id = graph.add_node("node", build_node_op(&node(kind, &[], params), 0, &[]));
+        graph.eval_node(id, SIZE, SIZE, &HashMap::new(), &HashMap::new()).0.data.iter().map(|p| p[0]).collect()
+    }
+
+    #[test]
+    fn adding_removing_and_undoing_only_evaluates_what_is_new() {
+        let mut runner = MaterialGraphRunner::default();
+        let sources = MatGraphSources::default();
+        let noise = node(1, &[], &[4.0, 1.0]);
+        let blur = |radius| node(29, &[0], &[radius]);
+        let first = eval(&mut runner, &[noise, blur(2.0)], &sources, 1);
+        runner.reset_stats();
+
+        eval(&mut runner, &[noise, blur(2.0), node(25, &[1], &[])], &sources, 2);
+        assert_eq!(runner.stats().nodes_evaluated, 1, "A new node must not evaluate the others again");
+        eval(&mut runner, &[noise, blur(5.0)], &sources, 1);
+        assert_eq!(runner.stats().nodes_evaluated, 2);
+        let undone = eval(&mut runner, &[noise, blur(2.0)], &sources, 1);
+        assert_eq!(runner.stats().nodes_evaluated, 2, "Undo must find the earlier result");
+        assert_eq!(first, undone);
+        let reordered = eval(&mut runner, &[node(29, &[1], &[2.0]), noise], &sources, 0);
+        assert_eq!(runner.stats().nodes_evaluated, 2);
+        assert_eq!(first, reordered);
+    }
+
+    #[test]
+    fn cancelling_leaves_the_output_alone_and_keeps_finished_nodes() {
+        let mut runner = MaterialGraphRunner::default();
+        let descs = [node(1, &[], &[4.0, 1.0]), node(29, &[0], &[2.0])];
+        let asked = std::cell::Cell::new(0);
+        let stop = || {
+            asked.set(asked.get() + 1);
+            asked.get() > 1
+        };
+        let mut base = vec![7u32; (SIZE * SIZE) as usize];
+        let sources = MatGraphSources::default();
+        let outputs = [1, -1, -1, -1, -1, -1, -1];
+        let result = runner.eval(SIZE, &descs, &sources, outputs, &stop, &mut base, &mut [], &mut [], &mut []);
+        assert_eq!(result, MAT_GRAPH_CANCELLED);
+        assert!(base.iter().all(|&px| px == 7));
+        runner.reset_stats();
+        let finished = eval(&mut runner, &descs, &sources, 1);
+        assert_eq!(runner.stats().nodes_evaluated, 1);
+        assert_eq!(finished, eval(&mut MaterialGraphRunner::default(), &descs, &sources, 1));
+    }
+
+    #[test]
+    fn unconnected_inputs_are_black_and_cycles_end() {
+        let mut runner = MaterialGraphRunner::default();
+        let sources = MatGraphSources::default();
+        let white = node(0, &[], &[1.0; 4]);
+        let inverted = eval(&mut runner, &[white, node(25, &[-1], &[])], &sources, 1);
+        assert!(inverted.iter().all(|&px| px == 0xFFFF_FFFF), "Must invert black, not the first node");
+        eval(&mut runner, &[node(25, &[1], &[]), node(25, &[0], &[])], &sources, 0);
+    }
+
+    #[test]
+    fn functions_read_their_own_program_and_notice_edits() {
+        let mut runner = MaterialGraphRunner::default();
+        let descs = [node(0, &[], &[0.25; 4]), node(KIND_FUNCTION, &[0], &[1.0, 8.0])];
+        // One word that belongs to nobody, then sample(input 0) * k.
+        let program = |k: f32| [99.0, 0.0, 1.0, 3.0, 0.0, 0.0, 2.0, k, 6.0];
+        let mut run = |code: &[f32]| eval(&mut runner, &descs, &MatGraphSources { programs: code, ..Default::default() }, 1)[0];
+        assert_eq!(run(&program(4.0)), 0xFFFF_FFFF);
+        assert_eq!(run(&program(0.0)), 0xFF00_0000);
+        assert_eq!(run(&program(4.0)[..8]), 0xFF00_0000, "A range past the end has no program");
+    }
+
+    #[test]
+    fn mesh_maps_reach_their_nodes_and_updates_reevaluate() {
+        let mut runner = MaterialGraphRunner::default();
+        let descs = [node(KIND_MESH_MAP, &[], &[1.0]), node(25, &[0], &[]), node(1, &[], &[4.0])];
+        let with = |v: f32| MatGraphSources {
+            mesh_maps: HashMap::from([(MeshMapKind::Curvature, Tex2D::new_gray(8, 8, v))]),
+            ..Default::default()
+        };
+        assert_eq!(eval(&mut runner, &descs, &with(0.0), 1)[0], 0xFFFF_FFFF);
+        assert_eq!(eval(&mut runner, &descs, &with(1.0), 1)[0], 0xFF00_0000);
+        runner.reset_stats();
+        eval(&mut runner, &descs, &with(0.0), 1);
+        assert_eq!(runner.stats().nodes_evaluated, 0);
+    }
+
+    #[test]
+    fn height_blend_covers_fully_at_both_ends() {
+        for (balance, expected) in [(0.0, 0.0), (1.0, 1.0)] {
+            let heights = [Tex2D::new_gray(4, 4, 1.0 - expected), Tex2D::new_gray(4, 4, expected)];
+            let against = [&heights[1], &heights[0]];
+            let mask = crate::material_graph::eval_height_blend([&heights[0], &heights[1]], against, balance, 0.5, true);
+            assert!(mask.data.iter().all(|p| p[0] == expected));
+        }
+    }
+
+    /// The step across each border must look like the steps between neighbors inside the image.
+    #[test]
+    fn generators_tile_without_a_seam() {
+        let n = SIZE as usize;
+        let cases: [(u32, &[f32]); 17] = [
+            (1, &[6.0, 1.0]),
+            (2, &[4.0, 4.0, 0.5, 0.0, 1.0]),
+            (2, &[4.0, 4.0, 0.5, 1.0, 1.0]),
+            (3, &[5.0, 0.85, 0.0, 1.0]),
+            (3, &[5.0, 0.85, 2.0, 1.0]),
+            (4, &[4.0, 4.0, 0.5, 0.1, 0.1, 0.3, 0.2, 0.1, 1.0]),
+            (6, &[1.0, 0.8, 0.5, 2.0]),
+            (8, &[60.0, 0.1, 0.3, 0.03, 20.0, 25.0, 1.0]),
+            (9, &[40.0, 0.05, 0.1, 0.4, 1.0]),
+            (46, &[0.0, 7.0, 7.0, 0.1, 0.8, 0.0, 0.0, 1.0]),
+            (46, &[1.0, 6.0, 6.0, 0.1, 0.8, 0.0, 0.0, 1.0]),
+            (46, &[2.0, 6.0, 6.0, 0.1, 0.8, 0.0, 0.0, 1.0]),
+            (46, &[3.0, 6.0, 6.0, 0.1, 0.8, 0.0, 0.0, 1.0]),
+            (47, &[4.0, 0.4, 0.0, 0.1, 0.0, 1.0]),
+            (47, &[4.0, 1.0, 3.0, 0.15, 0.0, 5.0]),
+            (47, &[4.0, 0.0, 1.0, 0.1, 0.0, 9.0]),
+            (0, &[0.3; 4]),
+        ];
+        for (kind, params) in cases {
+            let image = gray(kind, params);
+            let step = |along_u: bool, i: usize| -> f32 {
+                let at = |a: usize, b: usize| if along_u { image[b * n + a] } else { image[a * n + b] };
+                (0..n).map(|b| (at((i + 1) % n, b) - at(i, b)).abs()).sum::<f32>() / n as f32
+            };
+            for along_u in [true, false] {
+                let inside = (0..n - 1).map(|i| step(along_u, i)).fold(0.0f32, f32::max);
+                let border = step(along_u, n - 1);
+                assert!(border <= inside * 1.05 + 1e-3, "kind {kind} {params:?}: border {border}, inside {inside}");
+            }
+            assert!(image.iter().all(|v| (0.0..=1.0).contains(v)));
         }
     }
 }

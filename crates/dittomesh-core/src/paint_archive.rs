@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::material_graph::{
-    GraphGradientKind, GraphMathOp, GraphNodeOp, PixelOp, ShapeKind, VoronoiMode,
+    GraphGradientKind, GraphMathOp, GraphNodeOp, PixelOp, ShapeKind, VoronoiMode, WeaveOutput, WeavePattern,
 };
 use crate::sculpt_b5_ext::TextureMappingMode;
 use std::sync::Arc;
@@ -502,6 +502,11 @@ tagged!(GraphNodeOp {
     46 => RgbaMerge { r, g, b, a },
     47 => SubGraph { graph, output_channel },
     48 => PixelProcessor { inputs, program },
+    49 => Weave { pattern, columns, rows, gap, roundness, fibers, output, seed },
+    50 => WoodGrain { rings, waviness, knots, knot_size, fibers, seed },
+    51 => HistogramSelect { input, position, range, contrast },
+    52 => HeightBlend { base, top, base_height, top_height, balance, contrast, mask_only },
+    53 => NormalCombine { base, detail, opacity },
 });
 tagged!(PixelOp {
     0 => PushU,
@@ -521,6 +526,21 @@ tagged!(PixelOp {
     14 => Pow,
     15 => Clamp01,
     16 => Lerp,
+    17 => Floor,
+    18 => Fract,
+    19 => Step,
+    20 => Exp,
+});
+tagged!(WeavePattern {
+    0 => Plain,
+    1 => Basket,
+    2 => Twill,
+    3 => Satin,
+});
+tagged!(WeaveOutput {
+    0 => Height,
+    1 => LengthwiseMask,
+    2 => ThreadTone,
 });
 tagged!(AnchorChannel {
     0 => Mask,

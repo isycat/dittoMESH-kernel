@@ -1260,7 +1260,7 @@ uint32_t dm_retopo_snap_relax(
     uint32_t iterations,
     uint32_t selected_only);
 
-/* Incremental Procedural Material Graph Evaluator (D3D-34, 46 Substance Designer nodes) */
+/* Incremental Procedural Material Graph Evaluator (D3D-34, node kinds 0 to 52) */
 typedef struct DmMatGraphRunner DmMatGraphRunner;
 
 typedef struct DmMatGraphNodeDesc {
@@ -1287,6 +1287,32 @@ int32_t dm_mat_graph_eval_sync(
     const DmMatGraphNodeDesc* nodes_ptr,
     uint32_t node_count,
     const int32_t* outputs_7,
+    uint32_t* out_base_argb,
+    uint32_t* out_aorm_argb,
+    uint32_t* out_emissive_argb,
+    uint32_t* out_normal_argb);
+
+/* A baked mesh map as linear RGBA floats, with row 0 at V = 0. */
+typedef struct DmMatGraphMeshMap {
+    uint32_t kind;
+    uint32_t width;
+    uint32_t height;
+    const float* rgba;
+} DmMatGraphMeshMap;
+
+/* Like dm_mat_graph_eval_sync, with function programs, mesh maps and a cancel flag that another thread may set.
+   Returns -2 when cancelled. */
+int32_t dm_mat_graph_eval(
+    DmMatGraphRunner* runner,
+    uint32_t size,
+    const DmMatGraphNodeDesc* nodes_ptr,
+    uint32_t node_count,
+    const int32_t* outputs_7,
+    const float* programs,
+    uint32_t program_len,
+    const DmMatGraphMeshMap* mesh_maps,
+    uint32_t mesh_map_count,
+    const int32_t* cancel,
     uint32_t* out_base_argb,
     uint32_t* out_aorm_argb,
     uint32_t* out_emissive_argb,

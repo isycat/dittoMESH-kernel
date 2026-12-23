@@ -12,6 +12,8 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use std::sync::Arc;
+
 use crate::pool::parallel_for;
 
 pub type NodeId = usize;
@@ -977,6 +979,52 @@ pub enum PixelOp {
     Clamp01,
     /// Pop `(t, b, a)` and push `a + (b - a) * t`.
     Lerp,
+    Floor,
+    /// Fractional part, always in `[0, 1)`.
+    Fract,
+    /// Pop `(x, edge)` and push 1 where `x >= edge`, else 0.
+    Step,
+    Exp,
+}
+
+/// Which quantity a [`GraphNodeOp::Weave`] writes.
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WeaveOutput {
+    Height = 0,
+    /// 1 where the lengthwise thread is on top.
+    LengthwiseMask = 1,
+    /// One random value for each thread.
+    ThreadTone = 2,
+}
+
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WeavePattern {
+    Plain = 0,
+    Basket = 1,
+    Twill = 2,
+    Satin = 3,
+}
+
+impl WeavePattern {
+    /// Threads until the pattern repeats.
+    pub fn repeat(self) -> u32 {
+        match self {
+            Self::Plain => 2,
+            Self::Basket | Self::Twill => 4,
+            Self::Satin => 5,
+        }
+    }
+
+    fn lengthwise_on_top(self, column: i32, row: i32) -> bool {
+        match self {
+            Self::Plain => (column + row).rem_euclid(2) == 0,
+            Self::Basket => (column.div_euclid(2) + row.div_euclid(2)).rem_euclid(2) == 0,
+            Self::Twill => (column + row).rem_euclid(4) < 2,
+            Self::Satin => (column + row * 2).rem_euclid(5) != 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1024,6 +1072,10 @@ pub enum GraphNodeOp {
         seed: u32,
     },
     Splatter { count: u32, radius_min: f32, radius_max: f32, luminance_var: f32, seed: u32 },
+    /// Over-and-under woven threads. Thread counts round up to whole pattern repeats so the result tiles.
+    Weave { pattern: WeavePattern, columns: u32, rows: u32, gap: f32, roundness: f32, fibers: f32, output: WeaveOutput, seed: u32 },
+    /// Growth rings cut lengthwise, running along V, with knots and fine fibers.
+    WoodGrain { rings: u32, waviness: f32, knots: u32, knot_size: f32, fibers: f32, seed: u32 },
     MeshMapInput { map_kind: MeshMapKind },
     ExternalInput { slot: u32 },
 
@@ -1042,6 +1094,11 @@ pub enum GraphNodeOp {
     AutoLevels { input: NodeId },
     HistogramScan { input: NodeId, position: f32, contrast: f32 },
     HistogramRange { input: NodeId, range: f32, position: f32 },
+    /// Selects the values around `position` as a mask.
+    HistogramSelect { input: NodeId, position: f32, range: f32, contrast: f32 },
+    /// Lets the higher of two surfaces show, as paint chips off raised metal. Writes the mask when `mask_only`.
+    HeightBlend { base: NodeId, top: NodeId, base_height: NodeId, top_height: NodeId, balance: f32, contrast: f32, mask_only: bool },
+    NormalCombine { base: NodeId, detail: NodeId, opacity: f32 },
     Curve { input: NodeId, lut: [f32; 64] },
     ColorToMask { input: NodeId, target_rgb: [f32; 3], range: f32, softness: f32 },
     GradientMap { input: NodeId, stops: Vec<(f32, [f32; 4])> },
@@ -1096,6 +1153,8 @@ impl GraphNodeOp {
             Self::NonUniformBlur { input, intensity_map, .. }
             | Self::DirectionalWarp { input, intensity_map, .. }
             | Self::MultiDirectionalWarp { input, intensity_map, .. } => vec![*input, *intensity_map],
+            Self::HeightBlend { base, top, base_height, top_height, .. } => vec![*base, *top, *base_height, *top_height],
+            Self::NormalCombine { base, detail, .. } => vec![*base, *detail],
             Self::SlopeBlur { input, slope, .. } => vec![*input, *slope],
             Self::Warp { input, gradient, .. } => vec![*input, *gradient],
             Self::MathOp { a, b, .. } => {
@@ -1117,6 +1176,7 @@ impl GraphNodeOp {
             | Self::Levels { input, .. }
             | Self::HistogramScan { input, .. }
             | Self::HistogramRange { input, .. }
+            | Self::HistogramSelect { input, .. }
             | Self::GradientMap { input, .. }
             | Self::Hsl { input, .. }
             | Self::Blur { input, .. }
@@ -1146,7 +1206,7 @@ pub struct MaterialGraph {
     pub name: String,
     pub nodes: Vec<GraphNodeOp>,
     pub node_names: Vec<String>,
-    cache: Vec<Option<Tex2D>>,
+    cache: Vec<Option<Arc<Tex2D>>>,
     dirty: Vec<bool>,
     cached_res: (u32, u32),
     pub out_base_color: Option<NodeId>,
@@ -1175,6 +1235,18 @@ impl MaterialGraph {
         self.cache.push(None);
         self.dirty.push(true);
         id
+    }
+
+    /// The up-to-date texture of a node, if it has one.
+    pub(crate) fn cached_texture(&self, id: NodeId) -> Option<&Arc<Tex2D>> {
+        if *self.dirty.get(id)? { None } else { self.cache[id].as_ref() }
+    }
+
+    /// Supplies a node's texture, already evaluated at `width` by `height`, so that it is not computed again.
+    pub(crate) fn supply_texture(&mut self, id: NodeId, width: u32, height: u32, texture: Arc<Tex2D>) {
+        self.cached_res = (width, height);
+        self.cache[id] = Some(texture);
+        self.dirty[id] = false;
     }
 
     /// Updates a node's parameters and invalidates ONLY this node and its transitive downstream dependents!
@@ -1225,11 +1297,11 @@ impl MaterialGraph {
         }
         let mut executed = 0usize;
         let mut visiting = vec![false; self.nodes.len()];
-        self.eval_recursive(id, w, h, mesh_maps, externals, &mut visiting, &mut executed);
+        self.eval_recursive(id, w, h, mesh_maps, externals, &|| false, &mut visiting, &mut executed);
         let tex = self
             .cache
             .get(id)
-            .and_then(|c| c.clone())
+            .and_then(|c| c.as_deref().cloned())
             .unwrap_or_else(|| Tex2D::new(w, h, [0.0, 0.0, 0.0, 1.0]));
         (tex, executed)
     }
@@ -1242,6 +1314,20 @@ impl MaterialGraph {
         mesh_maps: &HashMap<MeshMapKind, Tex2D>,
         externals: &HashMap<u32, Tex2D>,
     ) -> (PbrTextureSet, usize) {
+        let (textures, executed) = self.evaluate_pbr_until(width, height, mesh_maps, externals, &|| false);
+        (textures.expect("an evaluation that is never stopped has a result"), executed)
+    }
+
+    /// Like [`Self::evaluate_pbr`], but asks `stop` before every node. Returns no textures once `stop` is true;
+    /// the nodes finished by then stay cached for the next evaluation.
+    pub fn evaluate_pbr_until(
+        &mut self,
+        width: u32,
+        height: u32,
+        mesh_maps: &HashMap<MeshMapKind, Tex2D>,
+        externals: &HashMap<u32, Tex2D>,
+        stop: &dyn Fn() -> bool,
+    ) -> (Option<PbrTextureSet>, usize) {
         let w = width.max(1);
         let h = height.max(1);
         if self.cached_res != (w, h) {
@@ -1263,30 +1349,33 @@ impl MaterialGraph {
         ];
         for id in outs.into_iter().flatten() {
             if id < self.nodes.len() {
-                self.eval_recursive(id, w, h, mesh_maps, externals, &mut visiting, &mut total_exec);
+                self.eval_recursive(id, w, h, mesh_maps, externals, stop, &mut visiting, &mut total_exec);
             }
         }
-        if let Some(id) = self.out_base_color { if let Some(t) = self.cache.get(id).and_then(|c| c.clone()) { out.base_color = t; } }
-        if let Some(id) = self.out_metallic { if let Some(t) = self.cache.get(id).and_then(|c| c.clone()) { out.metallic = t; } }
-        if let Some(id) = self.out_roughness { if let Some(t) = self.cache.get(id).and_then(|c| c.clone()) { out.roughness = t; } }
-        if let Some(id) = self.out_height { if let Some(t) = self.cache.get(id).and_then(|c| c.clone()) { out.height = t; } }
+        if stop() {
+            return (None, total_exec);
+        }
+        if let Some(id) = self.out_base_color { if let Some(t) = self.cache.get(id).and_then(|c| c.as_deref().cloned()) { out.base_color = t; } }
+        if let Some(id) = self.out_metallic { if let Some(t) = self.cache.get(id).and_then(|c| c.as_deref().cloned()) { out.metallic = t; } }
+        if let Some(id) = self.out_roughness { if let Some(t) = self.cache.get(id).and_then(|c| c.as_deref().cloned()) { out.roughness = t; } }
+        if let Some(id) = self.out_height { if let Some(t) = self.cache.get(id).and_then(|c| c.as_deref().cloned()) { out.height = t; } }
         if let Some(id) = self.out_normal {
-            if let Some(t) = self.cache.get(id).and_then(|c| c.clone()) { out.normal = t; }
+            if let Some(t) = self.cache.get(id).and_then(|c| c.as_deref().cloned()) { out.normal = t; }
         } else if self.out_height.is_some() {
             out.normal = eval_height_to_normal(&out.height, 2.0);
         }
-        if let Some(id) = self.out_ao { if let Some(t) = self.cache.get(id).and_then(|c| c.clone()) { out.ao = t; } }
-        if let Some(id) = self.out_emissive { if let Some(t) = self.cache.get(id).and_then(|c| c.clone()) { out.emissive = t; } }
+        if let Some(id) = self.out_ao { if let Some(t) = self.cache.get(id).and_then(|c| c.as_deref().cloned()) { out.ao = t; } }
+        if let Some(id) = self.out_emissive { if let Some(t) = self.cache.get(id).and_then(|c| c.as_deref().cloned()) { out.emissive = t; } }
         let custom_outs: Vec<(String, NodeId)> = self.out_custom.iter().map(|(k, &v)| (k.clone(), v)).collect();
         for (cname, cid) in custom_outs {
             if cid < self.nodes.len() {
-                self.eval_recursive(cid, w, h, mesh_maps, externals, &mut visiting, &mut total_exec);
-                if let Some(t) = self.cache.get(cid).and_then(|c| c.clone()) {
+                self.eval_recursive(cid, w, h, mesh_maps, externals, stop, &mut visiting, &mut total_exec);
+                if let Some(t) = self.cache.get(cid).and_then(|c| c.as_deref().cloned()) {
                     out.custom.insert(cname, t);
                 }
             }
         }
-        (out, total_exec)
+        (Some(out), total_exec)
     }
 
     fn eval_recursive(
@@ -1296,6 +1385,7 @@ impl MaterialGraph {
         h: u32,
         mesh_maps: &HashMap<MeshMapKind, Tex2D>,
         externals: &HashMap<u32, Tex2D>,
+        stop: &dyn Fn() -> bool,
         visiting: &mut [bool],
         executed: &mut usize,
     ) {
@@ -1305,13 +1395,17 @@ impl MaterialGraph {
         visiting[id] = true;
         let op = self.nodes[id].clone();
         for inp in op.inputs() {
-            self.eval_recursive(inp, w, h, mesh_maps, externals, visiting, executed);
+            self.eval_recursive(inp, w, h, mesh_maps, externals, stop, visiting, executed);
         }
-        let get = |nid: NodeId, cache: &[Option<Tex2D>]| -> Tex2D {
+        if stop() {
+            visiting[id] = false;
+            return;
+        }
+        let get = |nid: NodeId, cache: &[Option<Arc<Tex2D>>]| -> Arc<Tex2D> {
             cache
                 .get(nid)
                 .and_then(|c| c.clone())
-                .unwrap_or_else(|| Tex2D::new(w, h, [0.0, 0.0, 0.0, 1.0]))
+                .unwrap_or_else(|| Arc::new(Tex2D::new(w, h, [0.0, 0.0, 0.0, 1.0])))
         };
         let result = match &op {
             GraphNodeOp::UniformColor { color } => Tex2D::new(w, h, *color),
@@ -1334,6 +1428,12 @@ impl MaterialGraph {
             }
             GraphNodeOp::Splatter { count, radius_min, radius_max, luminance_var, seed } => {
                 eval_splatter(w, h, *count, *radius_min, *radius_max, *luminance_var, *seed)
+            }
+            GraphNodeOp::Weave { pattern, columns, rows, gap, roundness, fibers, output, seed } => {
+                eval_weave(w, h, *pattern, [*columns, *rows], *gap, *roundness, *fibers, *output, *seed)
+            }
+            GraphNodeOp::WoodGrain { rings, waviness, knots, knot_size, fibers, seed } => {
+                eval_wood_grain(w, h, *rings, *waviness, *knots, *knot_size, *fibers, *seed)
             }
             GraphNodeOp::MeshMapInput { map_kind } => {
                 if let Some(m) = mesh_maps.get(map_kind) {
@@ -1360,7 +1460,7 @@ impl MaterialGraph {
                 let b = get(*base, &self.cache);
                 let t = get(*top, &self.cache);
                 let m = mask.map(|mid| get(mid, &self.cache));
-                eval_blend(&b, &t, m.as_ref(), *mode, *opacity)
+                eval_blend(&b, &t, m.as_deref(), *mode, *opacity)
             }
             GraphNodeOp::Levels { input, in_low, in_mid, in_high, out_low, out_high } => {
                 eval_levels(&get(*input, &self.cache), *in_low, *in_mid, *in_high, *out_low, *out_high)
@@ -1370,6 +1470,19 @@ impl MaterialGraph {
             }
             GraphNodeOp::HistogramRange { input, range, position } => {
                 eval_histogram_range(&get(*input, &self.cache), *range, *position)
+            }
+            GraphNodeOp::HistogramSelect { input, position, range, contrast } => {
+                eval_histogram_select(&get(*input, &self.cache), *position, *range, *contrast)
+            }
+            GraphNodeOp::HeightBlend { base, top, base_height, top_height, balance, contrast, mask_only } => eval_height_blend(
+                [&get(*base, &self.cache), &get(*top, &self.cache)],
+                [&get(*base_height, &self.cache), &get(*top_height, &self.cache)],
+                *balance,
+                *contrast,
+                *mask_only,
+            ),
+            GraphNodeOp::NormalCombine { base, detail, opacity } => {
+                eval_normal_combine(&get(*base, &self.cache), &get(*detail, &self.cache), *opacity)
             }
             GraphNodeOp::GradientMap { input, stops } => eval_gradient_map(&get(*input, &self.cache), stops),
             GraphNodeOp::Hsl { input, hue_shift, saturation, lightness } => {
@@ -1405,7 +1518,7 @@ impl MaterialGraph {
             GraphNodeOp::MathOp { a, b, op, scalar } => {
                 let ta = get(*a, &self.cache);
                 let tb = b.map(|bid| get(bid, &self.cache));
-                eval_math_op(&ta, tb.as_ref(), *op, *scalar)
+                eval_math_op(&ta, tb.as_deref(), *op, *scalar)
             }
             GraphNodeOp::ChannelSplit { input, channel } => eval_channel_split(&get(*input, &self.cache), *channel),
             GraphNodeOp::RgbaMerge { r, g, b, a } => {
@@ -1413,7 +1526,7 @@ impl MaterialGraph {
                 let tg = get(*g, &self.cache);
                 let tb = get(*b, &self.cache);
                 let ta = a.map(|aid| get(aid, &self.cache));
-                eval_rgba_merge(&tr, &tg, &tb, ta.as_ref())
+                eval_rgba_merge(&tr, &tg, &tb, ta.as_deref())
             }
             GraphNodeOp::TileSampler {
                 pattern, cols, rows, scale, scale_random, rotation_random, pos_random,
@@ -1426,7 +1539,7 @@ impl MaterialGraph {
                 let cm = color_map.map(|id| get(id, &self.cache));
                 eval_tile_sampler(
                     w, h, &pat, *cols, *rows, *scale, *scale_random, *rotation_random, *pos_random,
-                    sm.as_ref(), rm.as_ref(), mm.as_ref(), cm.as_ref(), *seed,
+                    sm.as_deref(), rm.as_deref(), mm.as_deref(), cm.as_deref(), *seed,
                 )
             }
             GraphNodeOp::FloodFill { input, threshold } => eval_flood_fill(&get(*input, &self.cache), *threshold),
@@ -1455,7 +1568,7 @@ impl MaterialGraph {
             GraphNodeOp::Distance { mask, source, max_distance, combine_source } => {
                 let m = get(*mask, &self.cache);
                 let s = source.map(|sid| get(sid, &self.cache));
-                eval_distance(&m, s.as_ref(), *max_distance, *combine_source)
+                eval_distance(&m, s.as_deref(), *max_distance, *combine_source)
             }
             GraphNodeOp::EdgeDetect { input, edge_width, roundness, invert } => {
                 eval_edge_detect(&get(*input, &self.cache), *edge_width, *roundness, *invert)
@@ -1474,11 +1587,11 @@ impl MaterialGraph {
                 }
             }
             GraphNodeOp::PixelProcessor { inputs, program } => {
-                let ins: Vec<Tex2D> = inputs.iter().map(|&nid| get(nid, &self.cache)).collect();
+                let ins: Vec<Arc<Tex2D>> = inputs.iter().map(|&nid| get(nid, &self.cache)).collect();
                 eval_pixel_processor(w, h, &ins, program)
             }
         };
-        self.cache[id] = Some(result);
+        self.cache[id] = Some(Arc::new(result));
         self.dirty[id] = false;
         visiting[id] = false;
         *executed += 1;
@@ -3143,7 +3256,7 @@ pub fn eval_multi_directional_warp(src: &Tex2D, intensity_map: &Tex2D, intensity
     out
 }
 
-pub fn eval_pixel_processor(w: u32, h: u32, inputs: &[Tex2D], program: &[PixelOp]) -> Tex2D {
+pub fn eval_pixel_processor(w: u32, h: u32, inputs: &[Arc<Tex2D>], program: &[PixelOp]) -> Tex2D {
     let mut out = Tex2D::new_gray(w, h, 0.0);
     let wu = w as usize;
     let inv_w = 1.0 / w as f32;
@@ -3192,6 +3305,10 @@ pub fn eval_pixel_processor(w: u32, h: u32, inputs: &[Tex2D], program: &[PixelOp
                         PixelOp::Abs => if sp >= 1 { stack[sp - 1] = stack[sp - 1].abs(); },
                         PixelOp::Sqrt => if sp >= 1 { stack[sp - 1] = stack[sp - 1].max(0.0).sqrt(); },
                         PixelOp::Pow => if sp >= 2 { sp -= 1; stack[sp - 1] = stack[sp - 1].max(0.0).powf(stack[sp]); },
+                        PixelOp::Floor => if sp >= 1 { stack[sp - 1] = stack[sp - 1].floor(); },
+                        PixelOp::Fract => if sp >= 1 { stack[sp - 1] -= stack[sp - 1].floor(); },
+                        PixelOp::Exp => if sp >= 1 { stack[sp - 1] = stack[sp - 1].exp(); },
+                        PixelOp::Step => if sp >= 2 { sp -= 1; stack[sp - 1] = if stack[sp - 1] >= stack[sp] { 1.0 } else { 0.0 }; },
                         PixelOp::Clamp01 => if sp >= 1 { stack[sp - 1] = stack[sp - 1].clamp(0.0, 1.0); },
                         PixelOp::Lerp => if sp >= 3 {
                             let t = stack[sp - 1];
@@ -3208,4 +3325,165 @@ pub fn eval_pixel_processor(w: u32, h: u32, inputs: &[Tex2D], program: &[PixelOp
         }
     });
     out
+}
+
+/// Fills a gray texture from `value(u, v)`, sampled at pixel centers.
+fn gray_from_uv(w: u32, h: u32, value: impl Fn(f32, f32) -> f32 + Sync) -> Tex2D {
+    let mut out = Tex2D::new_gray(w, h, 0.0);
+    let dst_p = out.data.as_mut_ptr() as usize;
+    let wu = w as usize;
+    parallel_for(h as usize, 16, |y0, y1| {
+        for y in y0..y1 {
+            // SAFETY: rows are disjoint between workers and lie inside `out.data`.
+            let row = unsafe { std::slice::from_raw_parts_mut((dst_p as *mut [f32; 4]).add(y * wu), wu) };
+            let v = (y as f32 + 0.5) / h as f32;
+            for (x, pixel) in row.iter_mut().enumerate() {
+                let g = value((x as f32 + 0.5) / w as f32, v).clamp(0.0, 1.0);
+                *pixel = [g, g, g, 1.0];
+            }
+        }
+    });
+    out
+}
+
+/// Seamless value noise in `[0, 1]` with a separate period for each axis.
+fn value_noise_tileable(u: f32, v: f32, period_u: u32, period_v: u32, seed: u32) -> f32 {
+    let (pu, pv) = (period_u.max(1) as i32, period_v.max(1) as i32);
+    let (x, y) = (u * pu as f32, v * pv as f32);
+    let (x0, y0) = (x.floor(), y.floor());
+    let (sx, sy) = (fade5(x - x0), fade5(y - y0));
+    let at = |dx: i32, dy: i32| hash2_f32((x0 as i32 + dx).rem_euclid(pu), (y0 as i32 + dy).rem_euclid(pv), seed);
+    let near = at(0, 0) + (at(1, 0) - at(0, 0)) * sx;
+    let far = at(0, 1) + (at(1, 1) - at(0, 1)) * sx;
+    near + (far - near) * sy
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn eval_weave(
+    w: u32,
+    h: u32,
+    pattern: WeavePattern,
+    [columns, rows]: [u32; 2],
+    gap: f32,
+    roundness: f32,
+    fibers: f32,
+    output: WeaveOutput,
+    seed: u32,
+) -> Tex2D {
+    let repeat = pattern.repeat();
+    let columns = columns.max(1).next_multiple_of(repeat);
+    let rows = rows.max(1).next_multiple_of(repeat);
+    let half = 1.0 - gap.clamp(0.0, 0.9);
+    let roundness = roundness.clamp(0.0, 1.0);
+    let fibers = fibers.clamp(0.0, 1.0);
+    gray_from_uv(w, h, |u, v| {
+        let (x, y) = (u * columns as f32, v * rows as f32);
+        let (column, row) = (x.floor() as i32, y.floor() as i32);
+        let across = [(x.fract() - 0.5) * 2.0, (y.fract() - 0.5) * 2.0];
+        let lengthwise_top = pattern.lengthwise_on_top(column, row);
+        let inside = |lengthwise: bool| across[usize::from(!lengthwise)].abs() < half;
+        let lengthwise = if inside(lengthwise_top) {
+            lengthwise_top
+        } else if inside(!lengthwise_top) {
+            !lengthwise_top
+        } else {
+            return 0.0;
+        };
+        let on_top = lengthwise == lengthwise_top;
+        let thread = if lengthwise { column } else { row };
+        let thread_seed = seed.wrapping_add(if lengthwise { 0 } else { 977 });
+        match output {
+            WeaveOutput::LengthwiseMask => f32::from(u8::from(lengthwise)),
+            WeaveOutput::ThreadTone => 0.25 + 0.75 * hash2_f32(thread, 0, thread_seed),
+            WeaveOutput::Height => {
+                let side = across[usize::from(!lengthwise)] / half;
+                let along = across[usize::from(lengthwise)];
+                let profile = 1.0 - roundness * (1.0 - (1.0 - side * side).max(0.0).sqrt());
+                let crown = if on_top { 0.75 + 0.25 * (1.0 - along * along) } else { 0.35 };
+                let position = if lengthwise { v * rows as f32 } else { u * columns as f32 };
+                let strands = 0.5 + 0.5 * ((side * 1.5 + position) * std::f32::consts::TAU).sin();
+                profile * crown * (1.0 - fibers * 0.4 * strands)
+            }
+        }
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn eval_wood_grain(w: u32, h: u32, rings: u32, waviness: f32, knots: u32, knot_size: f32, fibers: f32, seed: u32) -> Tex2D {
+    let rings = rings.clamp(1, 64);
+    let waviness = waviness.clamp(0.0, 1.0);
+    let fibers = fibers.clamp(0.0, 1.0);
+    let radius = knot_size.clamp(0.01, 0.4);
+    let centers: Vec<[f32; 3]> = (0..knots.min(16) as i32)
+        .map(|k| [hash2_f32(k, 1, seed), hash2_f32(k, 2, seed), 0.6 + 0.8 * hash2_f32(k, 3, seed)])
+        .collect();
+    let nearest = |d: f32| d - d.round();
+    gray_from_uv(w, h, |u, v| {
+        let broad = value_noise_tileable(u, v, 3, 2, seed.wrapping_add(11)) - 0.5;
+        let fine = value_noise_tileable(u, v, 12, 5, seed.wrapping_add(23)) - 0.5;
+        let mut phase = u * rings as f32 + waviness * (broad * rings as f32 * 0.5 + fine * 0.8);
+        let (mut knot, mut knot_phase) = (0.0f32, 0.0f32);
+        for &[cu, cv, scale] in &centers {
+            // The grain parts around a knot, which is longer than it is wide and has rings of its own.
+            let size = radius * scale;
+            let (du, dv) = (nearest(u - cu) / size, nearest(v - cv) / (size * 1.5));
+            let distance = (du * du + dv * dv).sqrt();
+            phase -= 0.95 * rings as f32 * size * du * (-distance * distance * 0.5).exp();
+            let inside = 1.0 - fade5(((distance - 0.6) / 0.15).clamp(0.0, 1.0));
+            if inside > knot {
+                knot = inside;
+                knot_phase = (distance + 0.25 * fine) * 5.0;
+            }
+        }
+        let ring = phase.floor();
+        let t = phase - ring;
+        // Early wood darkens slowly into late wood, then the next ring starts abruptly.
+        let late = if t < 0.88 { (t / 0.88).powi(3) } else { 1.0 - fade5((t - 0.88) / 0.12) };
+        let tone = 0.85 + 0.15 * hash2_f32((ring as i32).rem_euclid(rings as i32), 7, seed);
+        let fiber = value_noise_tileable(u, v, 160, 6, seed.wrapping_add(37));
+        let wood = (0.92 - 0.6 * late) * tone * (1.0 - fibers * 0.35 * fiber);
+        let knot_ring = 0.5 - 0.5 * (knot_phase * std::f32::consts::TAU).cos();
+        let knot_wood = (0.2 + 0.22 * knot_ring) * (1.0 - fibers * 0.2 * fiber);
+        wood + (knot_wood - wood) * knot
+    })
+}
+
+/// Combines pixel `i` of several equally sized textures.
+fn combine_pixels(like: &Tex2D, value: impl Fn(usize) -> [f32; 4] + Sync) -> Tex2D {
+    let mut out = Tex2D::new(like.width, like.height, [0.0; 4]);
+    let dst_p = out.data.as_mut_ptr() as usize;
+    parallel_for(out.data.len(), 4096, |i0, i1| {
+        for i in i0..i1 {
+            // SAFETY: every index is written by one worker only and lies inside `out.data`.
+            unsafe { *(dst_p as *mut [f32; 4]).add(i) = value(i) };
+        }
+    });
+    out
+}
+
+pub fn eval_histogram_select(src: &Tex2D, position: f32, range: f32, contrast: f32) -> Tex2D {
+    let half = (range.clamp(0.0, 1.0) * 0.5).max(1e-4);
+    let falloff = (half * (1.0 - contrast.clamp(0.0, 1.0))).max(1e-4);
+    combine_pixels(src, |i| {
+        let g = ((half - (src.data[i][0] - position).abs()) / falloff).clamp(0.0, 1.0);
+        [g, g, g, 1.0]
+    })
+}
+
+pub fn eval_height_blend(colors: [&Tex2D; 2], heights: [&Tex2D; 2], balance: f32, contrast: f32, mask_only: bool) -> Tex2D {
+    let softness = (1.0 - contrast.clamp(0.0, 1.0)).max(0.01);
+    // At the ends of the slider one surface covers the other, whatever the heights are.
+    let bias = (balance.clamp(0.0, 1.0) * 2.0 - 1.0) * (1.0 + softness);
+    combine_pixels(colors[0], |i| {
+        let mask = ((heights[1].data[i][0] - heights[0].data[i][0] + bias) / softness + 0.5).clamp(0.0, 1.0);
+        if mask_only {
+            return [mask, mask, mask, 1.0];
+        }
+        let (base, top) = (colors[0].data[i], colors[1].data[i]);
+        std::array::from_fn(|c| base[c] + (top[c] - base[c]) * mask)
+    })
+}
+
+pub fn eval_normal_combine(base: &Tex2D, detail: &Tex2D, opacity: f32) -> Tex2D {
+    combine_pixels(base, |i| blend_normal_rnm(base.data[i], detail.data[i], opacity))
 }
