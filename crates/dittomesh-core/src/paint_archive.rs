@@ -618,6 +618,7 @@ tagged!(MeshMapKind {
     5 => Thickness,
     6 => BentNormal,
     7 => IdMap,
+    8 => Height,
 });
 tagged!(ColorDepth {
     0 => U8Srgb,
@@ -1070,7 +1071,7 @@ impl MaterialLayerStack {
             }
         }
         let count = r.count()?;
-        if count > 8 {
+        if count > 9 {
             return Err(INVALID);
         }
         let mut mesh_maps = HashMap::new();

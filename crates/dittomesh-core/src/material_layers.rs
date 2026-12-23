@@ -25,7 +25,7 @@ use crate::geometry::GeometryStore;
 use crate::mesh_bake::id_to_color;
 pub use crate::mesh_bake::{
     BAKE_MAP_ALL, BAKE_MAP_AO, BAKE_MAP_BENT_NORMAL, BAKE_MAP_CURVATURE, BAKE_MAP_ID, BAKE_MAP_POSITION,
-    BAKE_MAP_TANGENT_NORMAL, BAKE_MAP_THICKNESS, BAKE_MAP_WORLD_NORMAL, bake_from_highpoly_udim, bake_mesh_maps,
+    BAKE_MAP_HEIGHT, BAKE_MAP_TANGENT_NORMAL, BAKE_MAP_THICKNESS, BAKE_MAP_WORLD_NORMAL, bake_from_highpoly_udim, bake_mesh_maps,
     bake_mesh_maps_udim, bake_tangent_normal_from_highpoly,
 };
 use crate::fill_maps::{FillMaps, FillSampler, FillTexel, PackedPbrMaps};
@@ -1415,6 +1415,13 @@ impl MaterialLayerStack {
         true
     }
 
+    /// The baked height map without the distance in its alpha, for export.
+    pub fn export_baked_height(&self) -> Option<Tex2D> {
+        let mut out = self.mesh_maps.get(&MeshMapKind::Height)?.clone();
+        out.data.iter_mut().for_each(|texel| texel[3] = 1.0);
+        Some(out)
+    }
+
     /// The composited normal map with the green direction chosen for export.
     pub fn export_normal(&self) -> Tex2D {
         let mut out = self.composite.normal.clone();
@@ -1427,7 +1434,8 @@ impl MaterialLayerStack {
     }
 
     /// Extracts a single UDIM tile `(tile_u, tile_v)` from a composited channel (`0=BaseColor, 1=Metallic,
-    /// 2=Roughness, 3=Height, 4=Normal, 5=AO, 6=Emissive`) for standard `<name>.1001.png` UDIM export.
+    /// 2=Roughness, 3=Height, 4=Normal, 5=AO, 6=Emissive,
+    /// 7=baked height`) for standard `<name>.1001.png` UDIM export.
     pub fn extract_udim_tile_tex(&self, channel_code: u32, tile_u: u32, tile_v: u32) -> Option<Tex2D> {
         if tile_u >= self.udim_cols || tile_v >= self.udim_rows {
             return None;
@@ -1440,6 +1448,7 @@ impl MaterialLayerStack {
             4 => &self.composite.normal,
             5 => &self.composite.ao,
             6 => &self.composite.emissive,
+            7 => self.mesh_maps.get(&MeshMapKind::Height)?,
             _ => return None,
         };
         let tw = self.tile_width();
@@ -1452,6 +1461,9 @@ impl MaterialLayerStack {
             let src_off = (oy + y) as usize * wu + ox as usize;
             let dst_off = (y * tw) as usize;
             out.data[dst_off..dst_off + tw as usize].copy_from_slice(&src.data[src_off..src_off + tw as usize]);
+        }
+        if channel_code == 7 {
+            out.data.iter_mut().for_each(|texel| texel[3] = 1.0);
         }
         Some(out)
     }

@@ -4157,7 +4157,7 @@ pub unsafe extern "C" fn dm_mat_stack_bake_from_highpoly(
     if (mask & dittomesh_core::material_layers::BAKE_MAP_TANGENT_NORMAL) != 0 {
         st.normal_flip_green = flip_green != 0;
     }
-    if mask == dittomesh_core::material_layers::BAKE_MAP_ALL {
+    if mask & dittomesh_core::material_layers::BAKE_MAP_ALL == dittomesh_core::material_layers::BAKE_MAP_ALL {
         st.set_mesh_maps(maps);
     } else {
         st.merge_mesh_maps(maps);
@@ -4176,7 +4176,20 @@ pub unsafe extern "C" fn dm_mat_stack_set_normal_flip_green(stack: *mut DmMateri
 })
 }
 
-/// Returns `1` if the stack currently holds a baked map for `map_bit` (`0=TangentNormal, 1=AO, 2=Curvature, 3=WorldNormal, 4=BentNormal, 5=Thickness, 6=Position, 7=IdMap`).
+/// The distance in mesh units that white stands for in the baked height map, or `0` when there is no such map.
+/// Mid grey is the low-poly surface. The map itself is channel 7 of `dm_mat_stack_export_png` and of the UDIM tiles.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mat_stack_baked_height_range(stack: *const DmMaterialStack) -> f32 {
+    catch_ffi_panic("dm_mat_stack_baked_height_range", FfiFallback::ffi_fallback(), || {
+    if stack.is_null() {
+        return 0.0;
+    }
+    let map = unsafe { (*stack).inner.mesh_maps.get(&dittomesh_core::MeshMapKind::Height) };
+    map.and_then(|map| map.data.first()).map_or(0.0, |texel| texel[3])
+})
+}
+
+/// Returns `1` if the stack currently holds a baked map for `map_bit` (`0=TangentNormal, 1=AO, 2=Curvature, 3=WorldNormal, 4=BentNormal, 5=Thickness, 6=Position, 7=IdMap, 8=Height`).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mat_stack_has_baked_map(stack: *const DmMaterialStack, map_index: u32) -> i32 {
     catch_ffi_panic("dm_mat_stack_has_baked_map", FfiFallback::ffi_fallback(), || {
@@ -4192,6 +4205,7 @@ pub unsafe extern "C" fn dm_mat_stack_has_baked_map(stack: *const DmMaterialStac
         5 => dittomesh_core::MeshMapKind::Thickness,
         6 => dittomesh_core::MeshMapKind::Position,
         7 => dittomesh_core::MeshMapKind::IdMap,
+        8 => dittomesh_core::MeshMapKind::Height,
         _ => return 0,
     };
     let st = unsafe { &(*stack).inner };
@@ -5963,6 +5977,7 @@ pub unsafe extern "C" fn dm_mat_stack_export_png(
     if stack.is_null() { return std::ptr::null_mut(); }
     let st = unsafe { &(*stack).inner };
     let out_set = &st.composite;
+    let height;
     let normal;
     let tex = match channel_idx {
         1 => &out_set.metallic,
@@ -5974,9 +5989,16 @@ pub unsafe extern "C" fn dm_mat_stack_export_png(
         }
         5 => &out_set.emissive,
         6 => &out_set.ao,
+        7 => match st.export_baked_height() {
+            Some(map) => {
+                height = map;
+                &height
+            }
+            None => return std::ptr::null_mut(),
+        },
         _ => &out_set.base_color,
     };
-    let bytes = dittomesh_core::image_io::encode_png(&tex.flipped_v(), bits16 != 0, srgb != 0);
+    let bytes = dittomesh_core::image_io::encode_png(&tex.flipped_v(), bits16 != 0 || channel_idx == 7, srgb != 0);
     into_boxed_c_bytes(bytes, out_len)
 })
 }
@@ -9931,7 +9953,7 @@ pub unsafe extern "C" fn dm_mat_stack_export_udim_tile_png(
         for px in &mut tex.data { px[1] = 1.0 - px[1]; }
     }
     let srgb = channel_code == 0 || channel_code == 6;
-    let bytes = dittomesh_core::image_io::encode_png(&tex.flipped_v(), false, srgb);
+    let bytes = dittomesh_core::image_io::encode_png(&tex.flipped_v(), channel_code == 7, srgb);
     if !out_ptr.is_null() && out_cap >= bytes.len() {
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_ptr, bytes.len()); }
     }

@@ -32,7 +32,10 @@ pub const BAKE_MAP_BENT_NORMAL: u32 = 1 << 4;
 pub const BAKE_MAP_THICKNESS: u32 = 1 << 5;
 pub const BAKE_MAP_POSITION: u32 = 1 << 6;
 pub const BAKE_MAP_ID: u32 = 1 << 7;
+/// The maps that masks, effects and the preview use.
 pub const BAKE_MAP_ALL: u32 = 0xFF;
+/// How far the high-poly surface stands from the low-poly one. For export and material graphs, so not in `BAKE_MAP_ALL`.
+pub const BAKE_MAP_HEIGHT: u32 = 1 << 8;
 
 const RAY_MAPS: u32 = BAKE_MAP_AO | BAKE_MAP_BENT_NORMAL | BAKE_MAP_THICKNESS;
 const MAX_RAYS: u32 = 1024;
@@ -176,6 +179,9 @@ pub fn bake_from_highpoly_udim(
     let high = high.map(|mesh| HighPoly::new(low, mesh, &texels, cage_extrusion, map_mask));
     let bake = Bake::new(low, high.as_ref(), &texels, ao_rays, map_mask, flip_green);
     let mut maps = bake.run();
+    if let Some((_, height)) = maps.iter_mut().find(|(kind, _)| *kind == MeshMapKind::Height) {
+        scale_height(height);
+    }
     if let Some((_, position)) = maps.iter_mut().find(|(kind, _)| *kind == MeshMapKind::Position) {
         store_edge_distance(position, &texels, low.geom.aabb.extent());
     }
@@ -236,6 +242,17 @@ fn store_edge_distance(position: &mut Tex2D, texels: &Texels, extent: V3) {
     }
     for (texel, distance) in position.data.iter_mut().zip(&distance) {
         texel[3] = distance / far;
+    }
+}
+
+/// Turns signed distances into grey: 0.5 on the low-poly surface, 1 at the largest distance outside it, 0 at the same
+/// distance inside. The alpha keeps that distance, because a grey map alone does not say how deep it is.
+fn scale_height(map: &mut Tex2D) {
+    let range = map.data.iter().fold(0.0f32, |range, texel| range.max(texel[0].abs()));
+    let scale = if range > 0.0 { 0.5 / range } else { 0.0 };
+    for texel in &mut map.data {
+        let grey = 0.5 + texel[0] * scale;
+        *texel = [grey, grey, grey, range];
     }
 }
 
@@ -608,6 +625,7 @@ impl<'a> Bake<'a> {
             (BAKE_MAP_THICKNESS, Thickness, gray(1.0)),
             (BAKE_MAP_POSITION, Position, [0.5, 0.5, 0.5, 0.0]),
             (BAKE_MAP_ID, IdMap, [0.0, 0.0, 0.0, 1.0]),
+            (BAKE_MAP_HEIGHT, Height, [0.0; 4]),
         ];
         let (w, h) = (self.texels.width, self.texels.height);
         let mut maps: Vec<(MeshMapKind, Tex2D)> = kinds
@@ -684,6 +702,12 @@ impl<'a> Bake<'a> {
                 let tangent = mix3(t.map(|t| [t[0], t[1], t[2]]), w);
                 let [x, y, z] = encode_tangent_normal(surface.nrm, n, tangent, t[0][3])?;
                 Some(encode_normal(unit([x, y * self.green, z.max(0.0)])))
+            }
+            MeshMapKind::Height => {
+                // In mesh units for now: `scale_height` brings it into 0 to 1.
+                let p = mix3(corners(g, tri).map(|v| position(g, v)), w);
+                let up = unit(mix3(corners(g, tri).map(|v| self.high.map_or(normal(g, v), |high| high.cage.up[v])), w));
+                Some([hit.map_or(0.0, |hit| dot(sub(hit.position, p), up)); 4])
             }
             MeshMapKind::WorldNormal => Some(encode_normal(surface.nrm)),
             MeshMapKind::Curvature => Some(gray(match (self.high, hit) {
@@ -1092,6 +1116,22 @@ mod tests {
         let covered = Texels::rasterize(&mesh, size, size, 1, 1).covered();
         let largest = few.iter().zip(&every_texel).zip(&covered).filter(|(_, c)| **c != 0).map(|((a, b), _)| (a[0] - b[0]).abs());
         assert!(largest.fold(0.0, f32::max) < 0.35, "a texel was left without its neighbours");
+    }
+
+    #[test]
+    fn height_is_the_distance_between_the_surfaces() {
+        let low = ready(make_uv_sphere(1.0, 96, 48));
+        let high = reshaped(make_uv_sphere(1.0, 192, 96), |p| p.map(|x| x * if p[1] > 0.0 { 1.1 } else { 0.95 }));
+        let map = bake(&low, &high, 0.2, 1, BAKE_MAP_HEIGHT, MeshMapKind::Height);
+        let range = map[0][3];
+        assert!((range - 0.1).abs() < 0.003, "range {range}");
+        let texels = Texels::rasterize(&low, SIZE, SIZE, 1, 1);
+        for (i, texel) in map.iter().enumerate() {
+            let Some((tri, w)) = texels.at(i) else { continue };
+            let y = mix3(corners(&low.geom, tri).map(|v| position(&low.geom, v)), w)[1];
+            let expected = if y > 0.1 { 0.1 } else if y < -0.1 { -0.05 } else { continue };
+            assert!(((texel[0] - 0.5) * 2.0 * range - expected).abs() < 0.004, "{} at height {y}", texel[0]);
+        }
     }
 
     #[test]

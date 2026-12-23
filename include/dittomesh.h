@@ -1194,6 +1194,7 @@ uint8_t* dm_mat_stack_export_mtlx(const DmMaterialStack* stack, const char* mate
 uint8_t* dm_mesh_export_3mf(const DmScene* scene, DmMeshId mesh_id, const DmMaterialStack* stack, const char* model_name, uint32_t max_colors, float scale_to_mm, uint32_t max_subdiv, size_t* out_len);
 uint8_t* dm_mesh_export_3mf_with_mode(const DmScene* scene, DmMeshId mesh_id, const DmMaterialStack* stack, const char* model_name, uint32_t max_colors, float scale_to_mm, uint32_t max_subdiv, uint32_t paint_mode, size_t* out_len);
 uint32_t dm_mat_stack_stroke_count(const DmMaterialStack* stack);
+float dm_mat_stack_baked_height_range(const DmMaterialStack* stack);
 void dm_mat_stack_set_normal_flip_green(DmMaterialStack* stack, uint32_t flip_green);
 int32_t dm_mat_stack_bake_from_highpoly(DmMaterialStack* stack, DmScene* scene, DmMeshId low_mesh_id, DmMeshId high_mesh_id, float cage_extrusion, uint32_t ao_rays, uint32_t seam_dilation_px, uint32_t map_mask, uint32_t flip_green);
 int32_t dm_mat_stack_has_baked_map(const DmMaterialStack* stack, uint32_t map_index);

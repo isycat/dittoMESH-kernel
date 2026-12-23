@@ -88,6 +88,7 @@ pub fn mesh_map_kind(code: f32) -> MeshMapKind {
         5 => MeshMapKind::Thickness,
         6 => MeshMapKind::BentNormal,
         7 => MeshMapKind::IdMap,
+        8 => MeshMapKind::Height,
         _ => MeshMapKind::AmbientOcclusion,
     }
 }
