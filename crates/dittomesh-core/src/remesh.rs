@@ -1356,56 +1356,73 @@ where
                     .filter(|u| u.len() == tc_now * 3)
             };
 
-            // Group local triangles by `tri_to_face` to identify valid local quads in O(K).
-            let mut fid_tris: HashMap<u32, (usize, Option<usize>, u8)> = det_map_with_capacity(local_tris.len());
-            for &t in &local_tris {
-                if t >= tc_now {
-                    continue;
-                }
-                let fid = geom.tri_to_face[t];
-                fid_tris
-                    .entry(fid)
-                    .and_modify(|e| {
-                        if e.2 == 1 {
-                            e.1 = Some(t);
-                        }
-                        e.2 = e.2.saturating_add(1);
-                    })
-                    .or_insert((t, None, 1));
-            }
-
             struct LocalQuad {
                 fid: u32,
                 t0: usize,
                 t1: usize,
                 verts: [u32; 4],
                 uvs: [[f32; 2]; 4],
-                hits_sphere: bool,
             }
 
+            // The quads of the working set: the faces with exactly two triangles there that form a
+            // quad no UV seam cuts.
             let mut local_quads: Vec<LocalQuad> = Vec::new();
-            let mut quad_tri_set: HashSet<usize> = HashSet::default();
-
-            for (&fid, &(t0, t1_opt, cnt)) in &fid_tris {
-                let Some(t1) = t1_opt.filter(|_| cnt == 2) else {
-                    continue;
-                };
+            let mut quad_tri_set = Marks::new(tc_now);
+            let mut hold_quad = |fid: u32, t0: usize, t1: usize| {
                 if let Some((qv, quv)) = extract_quad_from_tri_pair(geom, t0, t1, cuv_ro) {
-                    let hit0 = tri_hits_sphere(geom, geom.tri_indices[t0 * 3], geom.tri_indices[t0 * 3 + 1], geom.tri_indices[t0 * 3 + 2]);
-                    let hit1 = tri_hits_sphere(geom, geom.tri_indices[t1 * 3], geom.tri_indices[t1 * 3 + 1], geom.tri_indices[t1 * 3 + 2]);
-                    quad_tri_set.insert(t0);
-                    quad_tri_set.insert(t1);
-                    local_quads.push(LocalQuad {
-                        fid,
-                        t0,
-                        t1,
-                        verts: qv,
-                        uvs: quv,
-                        hits_sphere: hit0 || hit1,
-                    });
+                    quad_tri_set.set(t0);
+                    quad_tri_set.set(t1);
+                    local_quads.push(LocalQuad { fid, t0, t1, verts: qv, uvs: quv });
+                }
+            };
+            if focused {
+                // Grouped by a sort, and taken in a scattered order: the choices below that depend on
+                // the order of the quads then do not follow the order their faces were made in.
+                let by_face = local_tris_by_face(geom, &local_tris);
+                let mut pairs: Vec<(u32, u32, u32)> = Vec::new();
+                let mut first = 0;
+                while first < by_face.len() {
+                    let mut end = first + 1;
+                    while end < by_face.len() && by_face[end].0 == by_face[first].0 {
+                        end += 1;
+                    }
+                    if end - first == 2 {
+                        pairs.push((by_face[first].0, by_face[first].1, by_face[first + 1].1));
+                    }
+                    first = end;
+                }
+                pairs.sort_unstable_by_key(|&(fid, _, _)| fid.wrapping_mul(0x9E37_79B9));
+                for (fid, p0, p1) in pairs {
+                    hold_quad(fid, local_tris[p0 as usize], local_tris[p1 as usize]);
+                }
+            } else {
+                // Group local triangles by `tri_to_face` to identify valid local quads in O(K).
+                let mut fid_tris: HashMap<u32, (usize, Option<usize>, u8)> = det_map_with_capacity(local_tris.len());
+                for &t in &local_tris {
+                    if t >= tc_now {
+                        continue;
+                    }
+                    let fid = geom.tri_to_face[t];
+                    fid_tris
+                        .entry(fid)
+                        .and_modify(|e| {
+                            if e.2 == 1 {
+                                e.1 = Some(t);
+                            }
+                            e.2 = e.2.saturating_add(1);
+                        })
+                        .or_insert((t, None, 1));
+                }
+                for (&fid, &(t0, t1_opt, cnt)) in &fid_tris {
+                    if let Some(t1) = t1_opt.filter(|_| cnt == 2) {
+                        hold_quad(fid, t0, t1);
+                    }
                 }
             }
 
+            // One bit for each end of an edge that will be split: a quad or triangle with fewer than
+            // two of them has no split edge, and is passed over without a lookup.
+            let mut at_split = Marks::new(vc_now);
             let mut split_edge_list: Vec<(u32, u32)> = Vec::new();
             let mut split_edge_seen: HashSet<(u32, u32)> = HashSet::default();
             {
@@ -1427,9 +1444,6 @@ where
                 // Select outer quad edges for conformal 1-to-4 or anisotropic 1-to-2 pure-quad refinement
                 // (ignoring hidden internal quad diagonals!).
                 for q in &local_quads {
-                    if !q.hits_sphere {
-                        continue;
-                    }
                     let mut d2 = [0.0f32; 4];
                     let mut masked = [false; 4];
                     let mut any_masked_edge = false;
@@ -1445,6 +1459,14 @@ where
                     let pair02_long = (!masked[0] && d2[0] > max_edge_sq) || (!masked[2] && d2[2] > max_edge_sq);
                     let pair13_long = (!masked[1] && d2[1] > max_edge_sq) || (!masked[3] && d2[3] > max_edge_sq);
                     if !pair02_long && !pair13_long {
+                        continue;
+                    }
+                    // The reach of the brush is asked last: few quads have an edge to split, and the
+                    // answer costs far more than their lengths.
+                    let reaches = |t: usize| {
+                        tri_hits_sphere(geom, geom.tri_indices[t * 3], geom.tri_indices[t * 3 + 1], geom.tri_indices[t * 3 + 2])
+                    };
+                    if !(reaches(q.t0) || reaches(q.t1)) {
                         continue;
                     }
                     if any_masked_edge {
@@ -1479,7 +1501,7 @@ where
                 }
                 // Also split long edges on any non-quad triangles inside the brush sphere (seamless mixed-mesh fallback).
                 for &t in &local_tris {
-                    if t >= tc_now || quad_tri_set.contains(&t) {
+                    if t >= tc_now || quad_tri_set.has(t) {
                         continue;
                     }
                     let base = t * 3;
@@ -1487,14 +1509,15 @@ where
                     if (a as usize) >= vc_now || (b as usize) >= vc_now || (c as usize) >= vc_now {
                         continue;
                     }
-                    if !tri_hits_sphere(geom, a, b, c) {
-                        continue;
-                    }
+                    let mut reaches: Option<bool> = None;
                     for (u, v) in [(a, b), (b, c), (c, a)] {
                         if edge_masked(u, v) {
                             continue;
                         }
                         if dist_sq(geom, u, v) > max_edge_sq {
+                            if !*reaches.get_or_insert_with(|| tri_hits_sphere(geom, a, b, c)) {
+                                break;
+                            }
                             let k = edge_key(u, v);
                             if split_edge_seen.insert(k) {
                                 split_edge_list.push(k);
@@ -1502,30 +1525,23 @@ where
                         }
                     }
                 }
+                for &(u, v) in &split_edge_list {
+                    at_split.set(u as usize);
+                    at_split.set(v as usize);
+                }
 
                 // All-quad odd-parity transition matching:
                 // Whenever two adjacent local quads BOTH have an odd number of split edges (1 or 3) and share
                 // an unsplit unmasked manifold interior edge `e`, splitting `e` converts BOTH quads simultaneously
                 // to even parity (2 or 4 split edges -> 100% PURE QUADS, ZERO triangles, ZERO ripple outside the pair!).
                 if !split_edge_list.is_empty() && local_quads.len() >= 2 {
-                    let mut edge_use_local: HashMap<(u32, u32), u8> = det_map_with_capacity(local_tris.len() * 2);
-                    for &t in &local_tris {
-                        if t >= tc_now {
+                    // The quads with one or three split edges, in the order they are held.
+                    let mut odd_quads: Vec<(usize, u8)> = Vec::new();
+                    let mut at_odd = Marks::new(vc_now);
+                    for (qi, q) in local_quads.iter().enumerate() {
+                        if q.verts.iter().filter(|&&v| at_split.has(v as usize)).count() < 2 {
                             continue;
                         }
-                        let tb = t * 3;
-                        let (a, b, c) = (geom.tri_indices[tb], geom.tri_indices[tb + 1], geom.tri_indices[tb + 2]);
-                        for (u, v) in [(a, b), (b, c), (c, a)] {
-                            edge_use_local
-                                .entry(edge_key(u, v))
-                                .and_modify(|cnt| *cnt = cnt.saturating_add(1))
-                                .or_insert(1);
-                        }
-                    }
-
-                    let mut odd_edge_owner: HashMap<(u32, u32), usize> = HashMap::default();
-                    let mut odd_pairs: Vec<(u8, usize, usize, (u32, u32))> = Vec::new();
-                    for (qi, q) in local_quads.iter().enumerate() {
                         let mut mb = 0u8;
                         for e in 0..4 {
                             if split_edge_seen.contains(&edge_key(q.verts[e], q.verts[(e + 1) & 3])) {
@@ -1536,6 +1552,27 @@ where
                         if pc != 1 && pc != 3 {
                             continue;
                         }
+                        odd_quads.push((qi, mb));
+                        for &v in &q.verts {
+                            at_odd.set(v as usize);
+                        }
+                    }
+                    // The triangles around their corners tell how many triangles an edge of theirs has.
+                    let near_odd: Vec<usize> = local_tris
+                        .iter()
+                        .copied()
+                        .filter(|&t| t < tc_now && geom.tri_indices[t * 3..t * 3 + 3].iter().any(|&v| at_odd.has(v as usize)))
+                        .collect();
+                    let around_odd = VertTris::build(&geom.tri_indices, &near_odd);
+                    let tris_at_edge = |u: u32, v: u32| {
+                        around_odd.of(u).iter().filter(|&&t| geom.tri_indices[t * 3..t * 3 + 3].contains(&v)).count()
+                    };
+
+                    let mut odd_edge_owner: HashMap<(u32, u32), usize> = HashMap::default();
+                    let mut odd_pairs: Vec<(u8, usize, usize, (u32, u32))> = Vec::new();
+                    for &(qi, mb) in &odd_quads {
+                        let q = &local_quads[qi];
+                        let pc = mb.count_ones();
                         for e in 0..4 {
                             if (mb & (1 << e)) != 0 {
                                 continue;
@@ -1546,7 +1583,7 @@ where
                                 continue;
                             }
                             let k = edge_key(u, v);
-                            if edge_use_local.get(&k).copied().unwrap_or(0) != 2 {
+                            if tris_at_edge(u, v) != 2 {
                                 continue;
                             }
                             if let Some(&other_qi) = odd_edge_owner.get(&k) {
@@ -1572,6 +1609,8 @@ where
                         }
                         if split_edge_seen.insert(k) {
                             split_edge_list.push(k);
+                            at_split.set(k.0 as usize);
+                            at_split.set(k.1 as usize);
                             matched_quad.insert(q0);
                             matched_quad.insert(q1);
                         }
@@ -1672,6 +1711,9 @@ where
 
             // Conformally refine EVERY local quad touching any split edge using pure-quad & balanced templates.
             for q in &local_quads {
+                if q.verts.iter().filter(|&&v| at_split.has(v as usize)).count() < 2 {
+                    continue;
+                }
                 let raw_m = [
                     split_edges.get(&edge_key(q.verts[0], q.verts[1])).copied(),
                     split_edges.get(&edge_key(q.verts[1], q.verts[2])).copied(),
@@ -1880,13 +1922,16 @@ where
             let orig_local_len = local_tris.len();
             for li in 0..orig_local_len {
                 let t = local_tris[li];
-                if t >= tc_now || quad_tri_set.contains(&t) {
+                if t >= tc_now || quad_tri_set.has(t) {
                     continue;
                 }
                 let base = t * 3;
                 let a = geom.tri_indices[base];
                 let b = geom.tri_indices[base + 1];
                 let c = geom.tri_indices[base + 2];
+                if [a, b, c].iter().filter(|&&v| at_split.has(v as usize)).count() < 2 {
+                    continue;
+                }
                 let mab = split_edges.get(&edge_key(a, b)).copied();
                 let mbc = split_edges.get(&edge_key(b, c)).copied();
                 let mca = split_edges.get(&edge_key(c, a)).copied();
