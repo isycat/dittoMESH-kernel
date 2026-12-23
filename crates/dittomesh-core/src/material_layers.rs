@@ -422,6 +422,15 @@ pub struct ChannelBlendOverrides {
 pub struct MaterialUndoPatch {
     pub layer_id: u32,
     pub change: UndoChange,
+    /// The records of the stroke, which are taken back and repeated along with it.
+    strokes: StrokeRecords,
+}
+
+#[derive(Debug, Clone)]
+enum StrokeRecords {
+    /// So many of the last recorded strokes belong to the edit.
+    Kept(usize),
+    TakenBack(Vec<RecordedPaintStroke>),
 }
 
 #[derive(Debug, Clone)]
@@ -1228,7 +1237,7 @@ fn strip_layers_derived_caches(layers: &mut [MaterialLayer]) {
 }
 
 /// Multi-Channel 3D Paint Brush Parameters (paints BaseColor, Metallic, Roughness, Height, Emissive in ONE stroke!).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MultiChannelBrush {
     pub channels: PbrChannelMask,
     pub base_color: [f32; 4],
@@ -1269,6 +1278,7 @@ impl Default for MultiChannelBrush {
 struct ActivePaintStrokeUndo {
     layer_id: u32,
     before: LayerTexels,
+    mask: MaskStack,
     rect: Option<[u32; 4]>,
     structural_snapshot: Option<(Vec<MaterialLayer>, u32)>,
 }
@@ -1321,10 +1331,27 @@ pub struct RecordedPaintStroke {
     pub radial_axis: u32,
     pub eraser: bool,
     pub face_group: Option<i32>,
-    pub brush_alpha: Option<BrushTextureStamp>,
+    pub brush_alpha: Option<std::sync::Arc<BrushTextureStamp>>,
     pub brush_angle_rad: f32,
     pub maps: Option<std::sync::Arc<PbrTextureSet>>,
     pub dabs: Vec<[f32; 3]>,
+    /// Goes on with the stroke of the record before it, after the pen or brush changed.
+    pub continues: bool,
+}
+
+impl RecordedPaintStroke {
+    /// The same pen and brush. One stroke keeps its material and its alpha.
+    fn same_settings(&self, other: &Self) -> bool {
+        self.layer_id == other.layer_id
+            && self.brush == other.brush
+            && self.hardness == other.hardness
+            && self.alignment == other.alignment
+            && self.tiling == other.tiling
+            && self.sym_origin == other.sym_origin
+            && (self.radial_count, self.radial_axis, self.eraser) == (other.radial_count, other.radial_axis, other.eraser)
+            && self.face_group == other.face_group
+            && self.brush_angle_rad == other.brush_angle_rad
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1430,7 +1457,8 @@ pub struct MaterialLayerStack {
     last_eval_layer_passes: u32,
     /// Non-destructive projected 3D brush stroke records for lossless resolution/UV/UDIM re-projection!
     pub recorded_strokes: Vec<RecordedPaintStroke>,
-    active_recorded_stroke: Option<RecordedPaintStroke>,
+    /// Records of the open stroke, one for each change of its pen or brush.
+    active_records: Vec<RecordedPaintStroke>,
     replaying_strokes: bool,
     /// O(dirty) Undo / Redo history stacks for interactive painting & mask strokes!
     pub undo_stack: Vec<MaterialUndoPatch>,
@@ -1504,7 +1532,7 @@ impl MaterialLayerStack {
             last_edited_layer_id: None,
             last_eval_layer_passes: 0,
             recorded_strokes: Vec::new(),
-            active_recorded_stroke: None,
+            active_records: Vec::new(),
             replaying_strokes: false,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
@@ -2035,7 +2063,7 @@ impl MaterialLayerStack {
 
     fn push_structure_undo(&mut self, layer_id: u32, layers: Vec<MaterialLayer>, next_id: u32) {
         let dims = (self.width, self.height, self.udim_cols, self.udim_rows);
-        self.undo_stack.push(MaterialUndoPatch { layer_id, change: UndoChange::Structure { layers, next_id, dims } });
+        self.undo_stack.push(MaterialUndoPatch { layer_id, change: UndoChange::Structure { layers, next_id, dims }, strokes: StrokeRecords::Kept(0) });
         self.redo_stack.clear();
     }
 
@@ -2043,7 +2071,7 @@ impl MaterialLayerStack {
     fn push_texel_undo(&mut self, layer_id: u32, before: &LayerTexels) {
         let Some(layer) = find_layer_ref(&self.layers, layer_id) else { return };
         let change = UndoChange::Tiles(before.replaced_in(layer));
-        self.undo_stack.push(MaterialUndoPatch { layer_id, change });
+        self.undo_stack.push(MaterialUndoPatch { layer_id, change, strokes: StrokeRecords::Kept(0) });
         self.redo_stack.clear();
     }
 
@@ -2053,36 +2081,87 @@ impl MaterialLayerStack {
         if self.stroke_undo.is_some() {
             self.end_paint_stroke();
         }
-        let Some(before) = find_layer_ref(&self.layers, layer_id).map(LayerTexels::of) else {
+        let Some(layer) = find_layer_ref(&self.layers, layer_id) else {
             return false;
         };
+        let (before, mask) = (LayerTexels::of(layer), layer.mask.clone());
         self.stroke_anchors.clear();
-        self.active_recorded_stroke = None;
-        self.stroke_undo = Some(ActivePaintStrokeUndo { layer_id, before, rect: None, structural_snapshot: None });
+        self.active_records.clear();
+        self.stroke_undo = Some(ActivePaintStrokeUndo { layer_id, before, mask, rect: None, structural_snapshot: None });
         true
     }
 
     /// Finalizes the active interactive paint or mask stroke into a single O(dirty) undo patch.
     pub fn end_paint_stroke(&mut self) -> bool {
         self.stroke_anchors.clear();
-        if let Some(rec) = self.active_recorded_stroke.take() {
-            if !self.replaying_strokes && !rec.dabs.is_empty() {
-                self.recorded_strokes.push(rec);
-            }
-        }
+        let records = std::mem::take(&mut self.active_records);
         let Some(stroke) = self.stroke_undo.take() else { return false; };
-        if let Some((layers, next_id)) = stroke.structural_snapshot {
-            self.push_structure_undo(stroke.layer_id, layers, next_id);
-            return true;
-        }
-        let Some(layer) = find_layer_ref(&self.layers, stroke.layer_id) else { return false; };
-        let replaced = stroke.before.replaced_in(layer);
-        if stroke.rect.is_none() && replaced.is_empty() {
+        let layer_id = stroke.layer_id;
+        let Some(change) = self.stroke_change(stroke) else {
+            self.recorded_strokes.extend(records);
             return false;
-        }
-        self.undo_stack.push(MaterialUndoPatch { layer_id: stroke.layer_id, change: UndoChange::Tiles(replaced) });
+        };
+        let strokes = StrokeRecords::Kept(records.len());
+        self.recorded_strokes.extend(records);
+        self.undo_stack.push(MaterialUndoPatch { layer_id, change, strokes });
         self.redo_stack.clear();
         true
+    }
+
+    /// Takes back the open stroke as if it had never begun. The undo and redo history stay as they were.
+    pub fn cancel_paint_stroke(&mut self) -> bool {
+        self.stroke_anchors.clear();
+        self.active_records.clear();
+        let Some(mut stroke) = self.stroke_undo.take() else { return false; };
+        let layer_id = stroke.layer_id;
+        let (mask, texels) = (std::mem::take(&mut stroke.mask), stroke.before.clone());
+        let undone = self
+            .stroke_change(stroke)
+            .and_then(|change| self.apply_undo_patch(MaterialUndoPatch { layer_id, change, strokes: StrokeRecords::Kept(0) }))
+            .is_some();
+        let Some(layer) = find_layer_mut(&mut self.layers, layer_id) else { return undone };
+        // The first paint in a channel allocates its plane, which isn't kept either.
+        if let (Some(paint), MaterialLayerKind::Paint { channels, paint_alpha }) = (texels.paint, &mut layer.kind) {
+            (*channels, *paint_alpha) = paint;
+        }
+        // The first stroke on a mask creates its bitmap, and bakes its generators into it.
+        let created = layer.mask.bitmap.is_some() && mask.bitmap.is_none();
+        let reshaped = created || layer.mask.enabled != mask.enabled;
+        layer.mask = mask;
+        if !reshaped {
+            return undone;
+        }
+        self.below_cache = None;
+        self.invalidate_layer_caches();
+        true
+    }
+
+    /// What a stroke changed, or nothing when it left no mark.
+    fn stroke_change(&self, stroke: ActivePaintStrokeUndo) -> Option<UndoChange> {
+        if let Some((layers, next_id)) = stroke.structural_snapshot {
+            let dims = (self.width, self.height, self.udim_cols, self.udim_rows);
+            return Some(UndoChange::Structure { layers, next_id, dims });
+        }
+        let replaced = stroke.before.replaced_in(find_layer_ref(&self.layers, stroke.layer_id)?);
+        (stroke.rect.is_some() || !replaced.is_empty()).then_some(UndoChange::Tiles(replaced))
+    }
+
+    /// Strokes that painting on another texture size or UV layout would repeat.
+    pub fn stroke_count(&self) -> usize {
+        self.recorded_strokes.iter().filter(|stroke| !stroke.continues).count()
+    }
+
+    fn record_paint(&mut self, mut record: RecordedPaintStroke) {
+        if self.replaying_strokes || self.stroke_undo.as_ref().map(|u| u.layer_id) != Some(record.layer_id) {
+            return;
+        }
+        match self.active_records.last_mut() {
+            Some(last) if last.same_settings(&record) => last.dabs.append(&mut record.dabs),
+            last => {
+                record.continues = last.is_some();
+                self.active_records.push(record);
+            }
+        }
     }
 
     /// Evaluates any pending dirty region and packs ONLY the changed sub-rect directly into caller-owned
@@ -2657,29 +2736,31 @@ impl MaterialLayerStack {
         eraser: bool,
     ) -> u32 {
         self.sync_uv_gutter(mesh);
-        if !self.replaying_strokes {
-            if let Some(rec) = &mut self.active_recorded_stroke {
-                if rec.layer_id == layer_id {
-                    rec.dabs.push(center);
-                }
-            } else if self.stroke_undo.as_ref().map(|u| u.layer_id) == Some(layer_id) {
-                self.active_recorded_stroke = Some(RecordedPaintStroke {
-                    layer_id,
-                    brush,
-                    hardness: self.brush_falloff_hardness,
-                    alignment: self.brush_alignment,
-                    tiling,
-                    sym_origin,
-                    radial_count,
-                    radial_axis,
-                    eraser,
-                    face_group: self.active_face_group,
-                    brush_alpha: self.brush_alpha.clone(),
-                    brush_angle_rad: self.brush_angle_rad,
-                    maps: maps.map(|m| std::sync::Arc::new(m.clone())),
-                    dabs: vec![center],
-                });
-            }
+        if !self.replaying_strokes && self.stroke_undo.as_ref().map(|u| u.layer_id) == Some(layer_id) {
+            let first = self.active_records.first();
+            self.record_paint(RecordedPaintStroke {
+                layer_id,
+                brush,
+                hardness: self.brush_falloff_hardness,
+                alignment: self.brush_alignment,
+                tiling,
+                sym_origin,
+                radial_count,
+                radial_axis,
+                eraser,
+                face_group: self.active_face_group,
+                brush_alpha: match first {
+                    Some(first) => first.brush_alpha.clone(),
+                    None => self.brush_alpha.clone().map(std::sync::Arc::new),
+                },
+                brush_angle_rad: self.brush_angle_rad,
+                maps: match first {
+                    Some(first) => first.maps.clone(),
+                    None => maps.map(|m| std::sync::Arc::new(m.clone())),
+                },
+                dabs: vec![center],
+                continues: false,
+            });
         }
         let w = self.width;
         let h = self.height;
@@ -3012,33 +3093,35 @@ impl MaterialLayerStack {
         if points.is_empty() || !brush.radius.is_finite() || !brush.strength.is_finite() {
             return 0;
         }
-        if !self.replaying_strokes {
-            if let Some(rec) = &mut self.active_recorded_stroke {
-                if rec.layer_id == layer_id {
-                    rec.dabs.extend_from_slice(points);
-                }
-            } else if self.stroke_undo.as_ref().map(|u| u.layer_id) == Some(layer_id) {
-                self.active_recorded_stroke = Some(RecordedPaintStroke {
-                    layer_id,
-                    brush,
-                    hardness: self.brush_falloff_hardness,
-                    alignment: self.brush_alignment,
-                    tiling,
-                    sym_origin,
-                    radial_count,
-                    radial_axis,
-                    eraser,
-                    face_group: self.active_face_group,
-                    brush_alpha: self.brush_alpha.clone(),
-                    brush_angle_rad: self.brush_angle_rad,
-                    maps: match mat_input {
+        if !self.replaying_strokes && self.stroke_undo.as_ref().map(|u| u.layer_id) == Some(layer_id) {
+            let first = self.active_records.first();
+            self.record_paint(RecordedPaintStroke {
+                layer_id,
+                brush,
+                hardness: self.brush_falloff_hardness,
+                alignment: self.brush_alignment,
+                tiling,
+                sym_origin,
+                radial_count,
+                radial_axis,
+                eraser,
+                face_group: self.active_face_group,
+                brush_alpha: match first {
+                    Some(first) => first.brush_alpha.clone(),
+                    None => self.brush_alpha.clone().map(std::sync::Arc::new),
+                },
+                brush_angle_rad: self.brush_angle_rad,
+                maps: match first {
+                    Some(first) => first.maps.clone(),
+                    None => match mat_input {
                         Some(RibbonMaterialInput::Stamp(s)) => Some(std::sync::Arc::clone(&s.source)),
                         Some(RibbonMaterialInput::Raw(m)) => Some(std::sync::Arc::new(m.clone())),
                         None => None,
                     },
-                    dabs: points.to_vec(),
-                });
-            }
+                },
+                dabs: points.to_vec(),
+                continues: false,
+            });
         }
         self.sync_uv_gutter(mesh);
         let w = self.width;
@@ -5545,7 +5628,18 @@ impl MaterialLayerStack {
                 UndoChange::Tiles(swaps)
             }
         };
-        Some(MaterialUndoPatch { layer_id, change })
+        let strokes = match patch.strokes {
+            StrokeRecords::Kept(count) => {
+                let first = self.recorded_strokes.len().saturating_sub(count);
+                StrokeRecords::TakenBack(self.recorded_strokes.split_off(first))
+            }
+            StrokeRecords::TakenBack(strokes) => {
+                let count = strokes.len();
+                self.recorded_strokes.extend(strokes);
+                StrokeRecords::Kept(count)
+            }
+        };
+        Some(MaterialUndoPatch { layer_id, change, strokes })
     }
 
     fn grow_dirty_rect(&mut self, [x0, y0, x1, y1]: [u32; 4]) {
@@ -8202,11 +8296,13 @@ layer_passes += self.layers.len() as u32;
         let mut replayed_dabs = 0u32;
         for st in &strokes {
             self.brush_alignment = st.alignment;
-            self.brush_alpha = st.brush_alpha.clone();
+            self.brush_alpha = st.brush_alpha.as_deref().cloned();
             self.brush_angle_rad = st.brush_angle_rad;
             self.brush_falloff_hardness = st.hardness;
             self.active_face_group = st.face_group;
-            self.stroke_anchors.clear();
+            if !st.continues {
+                self.stroke_anchors.clear();
+            }
             if !st.dabs.is_empty() {
                 self.paint_3d_material_ribbon(
                     mesh,
@@ -8222,8 +8318,8 @@ layer_passes += self.layers.len() as u32;
                 );
                 replayed_dabs += st.dabs.len() as u32;
             }
-            self.stroke_anchors.clear();
         }
+        self.stroke_anchors.clear();
         self.replaying_strokes = false;
         self.brush_alignment = saved_align;
         self.brush_alpha = saved_alpha;

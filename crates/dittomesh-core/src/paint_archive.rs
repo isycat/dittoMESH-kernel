@@ -337,7 +337,7 @@ record!(RecordedPaintStroke {
     brush_angle_rad,
     maps,
     dabs
-});
+}; continues: false);
 // Derived compositor caches are rebuilt from layer content after loading.
 record!(MaterialLayer {
     id, name, visible, opacity, blend_mode, channels, channel_overrides, projection,
@@ -1011,7 +1011,15 @@ impl MaterialLayerStack {
         self.height_normal_strength.put(out);
         self.custom_channels.put(out);
         self.layers.put(out);
-        self.recorded_strokes.put(out);
+        // A record that continues a stroke shares the brush images of the one before it, which are stored only once.
+        self.recorded_strokes.len().put(out);
+        for stroke in &self.recorded_strokes {
+            if stroke.continues {
+                RecordedPaintStroke { maps: None, brush_alpha: None, ..stroke.clone() }.put(out);
+            } else {
+                stroke.put(out);
+            }
+        }
         // Keep baked maps verbatim. Their generation may depend on a mesh no longer present.
         let mut maps: Vec<_> = self.mesh_maps.iter().collect();
         maps.sort_by_key(|(kind, _)| **kind as u32);
@@ -1019,6 +1027,11 @@ impl MaterialLayerStack {
         for (kind, map) in maps {
             kind.put(out);
             map.put(out);
+        }
+        // Archives without divided strokes end here, as all did before strokes could be divided.
+        let continued: Vec<usize> = (0..self.recorded_strokes.len()).filter(|&i| self.recorded_strokes[i].continues).collect();
+        if !continued.is_empty() {
+            continued.put(out);
         }
         bytes
     }
@@ -1064,7 +1077,7 @@ impl MaterialLayerStack {
         let custom_channels = Codec::get(r)?;
         let layers = Vec::<MaterialLayer>::get(r)?;
         check_layers(&layers, width, height, next)?;
-        let recorded_strokes = Vec::<RecordedPaintStroke>::get(r)?;
+        let mut recorded_strokes = Vec::<RecordedPaintStroke>::get(r)?;
         for s in &recorded_strokes {
             if let Some(m) = &s.maps {
                 check_maps(&**m, m.base_color.width, m.base_color.height)?;
@@ -1080,6 +1093,14 @@ impl MaterialLayerStack {
             let map = Tex2D::get(r)?;
             if (map.width, map.height) != (width, height) || mesh_maps.insert(kind, map).is_some() {
                 return Err(INVALID);
+            }
+        }
+        if !r.bytes.is_empty() {
+            for i in Vec::<usize>::get(r)? {
+                let before = i.checked_sub(1).and_then(|before| recorded_strokes.get(before)).ok_or(INVALID)?;
+                let (maps, brush_alpha) = (before.maps.clone(), before.brush_alpha.clone());
+                let stroke = recorded_strokes.get_mut(i).ok_or(INVALID)?;
+                (stroke.maps, stroke.brush_alpha, stroke.continues) = (maps, brush_alpha, true);
             }
         }
         if !r.bytes.is_empty() {

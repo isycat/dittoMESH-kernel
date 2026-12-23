@@ -284,7 +284,21 @@ mod tests {
         };
         let mut at = || [2.0 * dice.unit() - 1.0, 0.0, 2.0 * dice.unit() - 1.0];
         let points = [at(), at()];
-        match dice.roll(8) {
+        match dice.roll(9) {
+            8 => {
+                let before = stack.to_archive();
+                let history = (stack.undo_stack.len(), stack.redo_stack.len());
+                stack.begin_paint_stroke(layer);
+                if dice.roll(2) == 0 {
+                    stack.paint_mask_3d_dab(mesh, layer, points[0], 0.3, brush.radius, 0.9, brush.falloff, brush.symmetry);
+                } else {
+                    stack.paint_3d_material_ribbon(mesh, layer, &points, brush, None, 1.0, [0.0; 3], 1, 1, false);
+                }
+                stack.evaluate_dirty();
+                stack.cancel_paint_stroke();
+                assert!(stack.to_archive() == before, "A cancelled stroke left a trace");
+                assert_eq!((stack.undo_stack.len(), stack.redo_stack.len()), history);
+            }
             0 => drop(stack.undo()),
             1 => drop(stack.redo()),
             2 | 3 => {
@@ -330,5 +344,56 @@ mod tests {
             }
         }
         assert!(bad.is_empty(), "{} {bad:?}", bad.len());
+    }
+
+    #[test]
+    fn stroke_records_keep_each_pen_and_follow_undo() {
+        let mut mesh = primitives::make_grid(2.0, 2.0, 12, 12);
+        mesh.ensure_topology();
+        let mut stack = MaterialLayerStack::new(SIZE, SIZE);
+        let layer = stack.add_paint_layer("Paint");
+        let brush = MultiChannelBrush { base_color: [1.0, 0.0, 0.0, 1.0], strength: 1.0, ..Default::default() };
+        stack.begin_paint_stroke(layer);
+        for (x, radius) in [(-0.6, 0.05), (-0.5, 0.05), (0.0, 0.2), (0.6, 0.05)] {
+            let pen = MultiChannelBrush { radius, ..brush };
+            stack.paint_3d_material_ribbon(&mesh, layer, &[[x, 0.0, 0.0]], pen, None, 1.0, [0.0; 3], 1, 1, false);
+        }
+        stack.end_paint_stroke();
+        assert_eq!((stack.stroke_count(), stack.recorded_strokes.len()), (1, 3));
+
+        let painted = |stack: &MaterialLayerStack| {
+            stack.composite.base_color.data.iter().filter(|c| c[0] > 0.8 && c[1] < 0.2).count()
+        };
+        stack.evaluate_dirty();
+        let live = painted(&stack);
+        let mut loaded = MaterialLayerStack::from_archive(&stack.to_archive()).expect("an archive");
+        assert_eq!((loaded.stroke_count(), loaded.recorded_strokes.len()), (1, 3));
+        loaded.reproject_strokes(&mut mesh.clone(), SIZE, SIZE, 1, 1);
+        assert_eq!(painted(&loaded), live, "Each part of the stroke is repeated with its own pen");
+
+        stack.undo();
+        assert_eq!(stack.stroke_count(), 0);
+        stack.reproject_strokes(&mut mesh.clone(), 2 * SIZE, 2 * SIZE, 1, 1);
+        assert_eq!(painted(&stack), 0, "A stroke that was undone stays away at another texture size");
+    }
+
+    #[test]
+    fn redo_brings_the_records_of_a_stroke_back() {
+        let mut mesh = primitives::make_grid(2.0, 2.0, 12, 12);
+        mesh.ensure_topology();
+        let mut stack = MaterialLayerStack::new(SIZE, SIZE);
+        let layer = stack.add_paint_layer("Paint");
+        for x in [-0.5, 0.5] {
+            stack.begin_paint_stroke(layer);
+            stack.paint_3d_material_ribbon(&mesh, layer, &[[x, 0.0, 0.0]], MultiChannelBrush::default(), None, 1.0, [0.0; 3], 1, 1, false);
+            stack.end_paint_stroke();
+        }
+        let records = |stack: &MaterialLayerStack| stack.recorded_strokes.iter().map(|s| s.dabs[0][0]).collect::<Vec<_>>();
+        stack.undo();
+        assert_eq!(records(&stack), [-0.5]);
+        stack.undo();
+        stack.redo();
+        stack.redo();
+        assert_eq!(records(&stack), [-0.5, 0.5]);
     }
 }

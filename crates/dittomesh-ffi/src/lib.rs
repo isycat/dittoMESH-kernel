@@ -4794,6 +4794,15 @@ pub unsafe extern "C" fn dm_mat_stack_begin_paint_stroke(
 })
 }
 
+/// Takes back the open stroke. The undo and redo history stay as they were.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mat_stack_cancel_paint_stroke(stack: *mut DmMaterialStack) -> i32 {
+    catch_ffi_panic("dm_mat_stack_cancel_paint_stroke", FfiFallback::ffi_fallback(), || {
+    if stack.is_null() { return 0; }
+    if unsafe { (*stack).inner.cancel_paint_stroke() } { 1 } else { 0 }
+})
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mat_stack_end_paint_stroke(stack: *mut DmMaterialStack) -> i32 {
     catch_ffi_panic("dm_mat_stack_end_paint_stroke", FfiFallback::ffi_fallback(), || {
@@ -10515,7 +10524,7 @@ pub unsafe extern "C" fn dm_mesh_export_3mf_with_mode(
 pub unsafe extern "C" fn dm_mat_stack_stroke_count(stack: *const DmMaterialStack) -> u32 {
     catch_ffi_panic("dm_mat_stack_stroke_count", FfiFallback::ffi_fallback(), || {
     if stack.is_null() { return 0; }
-    unsafe { (*stack).inner.recorded_strokes.len() as u32 }
+    unsafe { (*stack).inner.stroke_count() as u32 }
 })
 }
 

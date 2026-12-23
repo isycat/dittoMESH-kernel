@@ -1101,6 +1101,7 @@ int32_t dm_mat_stack_bake_vertex_colors(DmMaterialStack* stack, const DmScene* s
 int32_t dm_mat_stack_sync_uv_gutter(DmMaterialStack* stack, const DmScene* scene, DmMeshId mesh_id);
 int32_t dm_mat_stack_begin_paint_stroke(DmMaterialStack* stack, uint32_t layer_id);
 int32_t dm_mat_stack_end_paint_stroke(DmMaterialStack* stack);
+int32_t dm_mat_stack_cancel_paint_stroke(DmMaterialStack* stack);
 int32_t dm_mat_stack_pack_dirty_pbr(DmMaterialStack* stack, uint32_t* out_base_argb, uint32_t* out_aorm_argb, uint32_t* out_normal_argb, uint32_t* out_emissive_argb, uint32_t pixel_cap, uint32_t full_repack, uint32_t* out_rect4);
 int32_t dm_mat_stack_pack_dirty_base_aorm(DmMaterialStack* stack, uint32_t* out_base_argb, uint32_t* out_aorm_argb, uint32_t pixel_cap, uint32_t full_repack, uint32_t* out_rect4);
 int32_t dm_mat_stack_push_undo_snapshot(DmMaterialStack* stack);
