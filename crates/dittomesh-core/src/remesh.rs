@@ -4658,6 +4658,11 @@ mod spike_tests {
     /// Pulls the arm, checks the mesh is sound (closed, manifold, outward, smooth normals) and reports
     /// its quad share. The quad thresholds are left to the caller.
     fn pull_arm_with_15_dabs() -> ArmPull {
+        pull_arm_with_15_dabs_at([0.0, 0.0])
+    }
+
+    /// The same pull with the brush moved sideways by `aside`: another mesh under the same strokes.
+    fn pull_arm_with_15_dabs_at(aside: [f32; 2]) -> ArmPull {
         use std::collections::HashMap;
         use crate::MeshMode;
         use crate::primitives::make_quad_sphere;
@@ -4673,14 +4678,14 @@ mod spike_tests {
         let mut tip_z = 1.0f32;
         let mut total_dyntopo_ops = 0u32;
         for dab in 0..15usize {
-            let center = [0.0, 0.0, tip_z];
+            let center = [aside[0], aside[1], tip_z];
             let ops = mesh.dyntopo_refine_in_sphere(center, 0.34, 0.065);
             total_dyntopo_ops += ops;
 
             let use_grab = dab % 3 == 2;
             if use_grab {
                 mesh.begin_sculpt_stroke(BrushKind::Grab, center);
-                let target = [0.0, 0.0, tip_z + 0.11];
+                let target = [aside[0], aside[1], tip_z + 0.11];
                 let res = mesh.sculpt_dab(
                     target,
                     [0.0, 0.0, 1.0],
@@ -4816,48 +4821,65 @@ mod spike_tests {
         ArmPull { overall_quad_pct, arm_quad_pct, fingerprint }
     }
 
-    /// Dyntopo walks hash sets, so the order it meets faces in is one of many. The mesh has to be
-    /// sound for all of them, not only for the order the fixed hash happens to give. Orders 51, 280,
-    /// 318, 349 and 382 are the ones that left an edge with four triangles before
-    /// `swap_quad_diagonals_that_double_an_edge`.
+    /// Where the brush of the `n`th variation of the arm pull sits, up to 0.04 aside of the pole.
+    fn arm_pull_aside(n: u64) -> [f32; 2] {
+        let turn = n as f32 * 2.399_963;
+        let reach = 0.04 * ((n % 17) as f32 + 1.0) / 17.0;
+        [reach * turn.cos(), reach * turn.sin()]
+    }
+
+    /// The thorough refine walks hash sets, so the order it meets faces in is one of many, and the
+    /// mesh has to be sound for all of them. Orders 51, 280, 318, 349 and 382 are the ones that left
+    /// an edge with four triangles before `swap_quad_diagonals_that_double_an_edge`. The focused
+    /// refine gives one mesh whatever the order, so both are also run with the brush moved aside.
     #[test]
     fn dyntopo_arm_pull_is_sound_in_every_processing_order() {
         use crate::remesh::{DyntopoRefine, with_test_refine};
         for refine in [DyntopoRefine::Thorough, DyntopoRefine::Focused] {
             let mut worst_arm = f64::INFINITY;
-            for seed in [1u64, 2, 3, 51, 280, 318, 349, 382] {
-                // `pull_arm_with_15_dabs` asserts a closed, manifold, outward mesh with smooth normals.
-                let pull = with_test_refine(refine, || crate::det_hash::with_test_seed(seed, pull_arm_with_15_dabs));
+            let orders = [1u64, 2, 3, 51, 280, 318, 349, 382].map(|seed| (seed, [0.0f32; 2]));
+            let places = [1u64, 2, 3, 4, 5, 6].map(|n| (n, arm_pull_aside(n)));
+            for (seed, aside) in orders.into_iter().chain(places) {
+                // The pull asserts a closed, manifold, outward mesh with smooth normals.
+                let pull = with_test_refine(refine, || {
+                    crate::det_hash::with_test_seed(seed, || pull_arm_with_15_dabs_at(aside))
+                });
                 worst_arm = worst_arm.min(pull.arm_quad_pct);
             }
-            // Across 400 orders the arm keeps 83.0% to 90.9% quads, so 80% only catches a real regression.
+            // Across 400 orders and places the arm keeps 82.4% to 90.9% quads with either refine, so
+            // 79% only catches a real regression.
             assert!(
-                worst_arm >= 80.0,
+                worst_arm >= 79.0,
                 "The arm must stay mostly quads in every order, worst was {worst_arm:.1}% with the {refine:?} refine"
             );
         }
     }
 
-    /// The full sweep behind the numbers above. `cargo test --release -p dittomesh-core --lib arm_pull_sweep -- --ignored --nocapture`
+    /// The full sweep behind the numbers above: 400 processing orders, each with the brush in another
+    /// place. `cargo test --release -p dittomesh-core --lib arm_pull_sweep -- --ignored --nocapture`
     #[test]
-    #[ignore = "400 orders, about a minute in release; run by hand after changing dyntopo"]
+    #[ignore = "400 orders and places for each refine, about half a minute in release; run by hand after changing dyntopo"]
     fn dyntopo_arm_pull_sweep_of_400_processing_orders() {
         use crate::remesh::{DyntopoRefine, with_test_refine};
         for refine in [DyntopoRefine::Thorough, DyntopoRefine::Focused] {
-            let (mut worst, mut best, mut below_85, mut sum) = (f64::INFINITY, 0.0f64, 0u32, 0.0f64);
-            for seed in 0..400u64 {
-                let pull = with_test_refine(refine, || crate::det_hash::with_test_seed(seed, pull_arm_with_15_dabs));
+            let (mut worst, mut best, mut below_85, mut sum, mut sum_all) = (f64::INFINITY, 0.0f64, 0u32, 0.0f64, 0.0f64);
+            for n in 0..400u64 {
+                let pull = with_test_refine(refine, || {
+                    crate::det_hash::with_test_seed(n, || pull_arm_with_15_dabs_at(arm_pull_aside(n)))
+                });
                 worst = worst.min(pull.arm_quad_pct);
                 best = best.max(pull.arm_quad_pct);
                 sum += pull.arm_quad_pct;
+                sum_all += pull.overall_quad_pct;
                 below_85 += u32::from(pull.arm_quad_pct < 85.0);
             }
             eprintln!(
-                "[ARM PULL SWEEP] {refine:?}: arm quads {worst:.1}% to {best:.1}%, mean {:.2}%, {below_85} of 400 orders below 85%",
-                sum / 400.0
+                "[ARM PULL SWEEP] {refine:?}: arm quads {worst:.1}% to {best:.1}%, mean {:.2}%, whole mesh mean {:.2}%, {below_85} of 400 below 85%",
+                sum / 400.0,
+                sum_all / 400.0
             );
             assert!(
-                worst >= 80.0,
+                worst >= 79.0,
                 "The arm must stay mostly quads in every order, worst was {worst:.1}% with the {refine:?} refine"
             );
         }
