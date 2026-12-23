@@ -979,6 +979,20 @@ impl GeometryStore {
 
     /// Reorders vertices in-place by `new_to_old` (and `old_to_new`), remapping `tri_indices`.
     /// Called once on PBVH spatial Morton-sorting so every PBVH leaf is 100% contiguous in memory!
+    /// Moves a few vertices between their places: afterwards vertex `to[k]` has the position and
+    /// normal that vertex `from[k]` had. `from` is the vertices of `to` in another order. Triangles
+    /// are not renumbered here: the caller knows which ones use these vertices.
+    pub fn permute_vertex_places(&mut self, to: &[u32], from: &[u32]) {
+        for values in [&mut self.px, &mut self.py, &mut self.pz, &mut self.nx, &mut self.ny, &mut self.nz] {
+            let held: Vec<f32> = from.iter().map(|&v| values[v as usize]).collect();
+            for (&v, value) in to.iter().zip(held) {
+                values[v as usize] = value;
+            }
+        }
+        self.adjacency.vert_tris_valid = false;
+        self.adjacency.valid = false;
+    }
+
     pub fn permute_vertices(&mut self, new_to_old: &[u32], old_to_new: &[u32]) {
         let n = new_to_old.len();
         debug_assert_eq!(n, self.vertex_count());

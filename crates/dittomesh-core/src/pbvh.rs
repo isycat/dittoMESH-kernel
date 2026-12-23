@@ -96,7 +96,18 @@ pub struct Pbvh {
     pub last_refit_nodes: usize,
     pub valid: bool,
     pub leaf_size: u32,
+    /// Dyntopo steps patched in since [`Pbvh::sort_leaves_by_position`] last ran.
+    patches_since_sort: u32,
+    /// Where each vertex went in the sort at hand, `u32::MAX` for the rest. Kept between sorts so
+    /// that a sort costs what it moves and not the size of the mesh.
+    sort_scratch: Vec<u32>,
+    /// How often [`Pbvh::sort_leaves_by_position`] moved vertices, for tests and measurements.
+    pub position_sorts: u32,
 }
+
+/// Dyntopo steps between two sorts of the vertices under the brush. A sort that does not help,
+/// because the leaves there are large for another reason, then costs a fraction of a step.
+const STEPS_BETWEEN_POSITION_SORTS: u32 = 8;
 
 impl Pbvh {
     pub fn new() -> Self {
@@ -528,6 +539,203 @@ impl Pbvh {
         self.last_refit_nodes = visited;
     }
 
+    /// Whether the leaves a brush touches have grown loose: together they list `listed` triangles
+    /// where the brush works on `in_brush`. Dyntopo files new vertices in the order it makes them
+    /// and fills the place of a removed vertex with the last one, so the leaves under a stroke come
+    /// to span the whole brush each, and every step then reads many times the triangles it needs.
+    pub fn is_loose_under_brush(&self, listed: usize, in_brush: usize) -> bool {
+        // A sound index lists each triangle once per leaf it touches, plus the leaves at the rim of
+        // the brush, which are read whole.
+        self.patches_since_sort >= STEPS_BETWEEN_POSITION_SORTS
+            && listed > 3 * in_brush + 16 * self.leaf_size.max(64) as usize
+    }
+
+    /// Sorts the vertices of `leaves` by position among the places those leaves hold, so that each
+    /// leaf covers a small region again. Only these vertices move: their positions, normals and
+    /// attributes go with them, the triangles that use them are renumbered, and the leaves and
+    /// their neighbours are listed afresh. Triangles keep their slots.
+    ///
+    /// Returns the leaves whose vertices changed place, which the caller marks for whoever keeps a
+    /// copy of the vertices. Empty when nothing moved. The caller must hold no vertex index of
+    /// these leaves across the call, and vertex adjacency is no longer valid after it.
+    pub fn sort_leaves_by_position(
+        &mut self,
+        geom: &mut GeometryStore,
+        attrs: &mut AttributeStore,
+        leaves: &[u32],
+    ) -> Vec<u32> {
+        let lc = self.leaves.len();
+        if !self.valid || lc == 0 {
+            return Vec::new();
+        }
+        let mut leaves: Vec<u32> = leaves.iter().copied().filter(|&l| (l as usize) < lc).collect();
+        leaves.sort_unstable();
+        leaves.dedup();
+        let mut places: Vec<u32> = Vec::new();
+        for &l in &leaves {
+            let leaf = self.leaves[l as usize];
+            places.extend(leaf.vert_start..leaf.vert_start + leaf.vert_count);
+        }
+        let vc = geom.vertex_count();
+        if places.len() < 2 || places.last().is_some_and(|&v| v as usize >= vc) {
+            return Vec::new();
+        }
+
+        // Order along a Hilbert curve through the box of these vertices, the vertex index deciding
+        // between equals. A run of a Morton curve jumps wherever it crosses a middle plane of the
+        // box, and with only tens of leaves many of them would hold such a jump and span the brush.
+        let mut aabb = Aabb::EMPTY;
+        for &v in &places {
+            aabb.expand_point([geom.px[v as usize], geom.py[v as usize], geom.pz[v as usize]]);
+        }
+        let ext = aabb.extent();
+        let scale = |e: f32| if e > 1e-12 { 1023.0 / e } else { 0.0 };
+        let (sx, sy, sz) = (scale(ext[0]), scale(ext[1]), scale(ext[2]));
+        let mut keyed: Vec<u64> = places
+            .iter()
+            .map(|&v| {
+                let i = v as usize;
+                let qx = ((geom.px[i] - aabb.min[0]) * sx).clamp(0.0, 1023.0) as u32;
+                let qy = ((geom.py[i] - aabb.min[1]) * sy).clamp(0.0, 1023.0) as u32;
+                let qz = ((geom.pz[i] - aabb.min[2]) * sz).clamp(0.0, 1023.0) as u32;
+                u64::from(hilbert3d(qx, qy, qz, 10)) << 32 | u64::from(v)
+            })
+            .collect();
+        keyed.sort_unstable();
+        let from: Vec<u32> = keyed.iter().map(|&k| k as u32).collect();
+        if from == places {
+            self.patches_since_sort = 0;
+            return Vec::new();
+        }
+
+        // Every triangle that uses one of these vertices is listed by one of these leaves. One bit
+        // each drops the repeats and gives them back in slot order.
+        let tc = geom.tri_count();
+        let mut listed = vec![0u64; tc.div_ceil(64)];
+        let (mut lowest, mut highest) = (usize::MAX, 0usize);
+        for &l in &leaves {
+            for &t in self.leaf_tris_slice(l as usize) {
+                let t = t as usize;
+                if t < tc {
+                    listed[t >> 6] |= 1 << (t & 63);
+                    lowest = lowest.min(t >> 6);
+                    highest = highest.max(t >> 6);
+                }
+            }
+        }
+        let mut tris: Vec<u32> = Vec::new();
+        if lowest <= highest {
+            for (w, &word) in listed[lowest..=highest].iter().enumerate() {
+                let mut bits = word;
+                while bits != 0 {
+                    tris.push(((lowest + w) * 64 + bits.trailing_zeros() as usize) as u32);
+                    bits &= bits - 1;
+                }
+            }
+        }
+        drop(listed);
+
+        geom.permute_vertex_places(&places, &from);
+        attrs.permute_vertex_places(&places, &from);
+        let mut moved_to = std::mem::take(&mut self.sort_scratch);
+        moved_to.resize(vc, u32::MAX);
+        for (&to, &was) in places.iter().zip(&from) {
+            moved_to[was as usize] = to;
+        }
+        for &t in &tris {
+            let t = t as usize * 3;
+            for v in &mut geom.tri_indices[t..t + 3] {
+                let to = moved_to[*v as usize];
+                if to != u32::MAX {
+                    *v = to;
+                }
+            }
+        }
+
+        // Each of the leaves lists the triangles that now have a vertex in it. A leaf outside them
+        // keeps its triangles, since its own vertices stayed, but names the moved vertices anew.
+        let ls = self.leaf_size.max(64) as usize;
+        let mut place_of_leaf = vec![u32::MAX; lc];
+        for (at, &l) in leaves.iter().enumerate() {
+            place_of_leaf[l as usize] = at as u32;
+        }
+        let mut lists: Vec<Vec<u32>> = leaves
+            .iter()
+            .map(|&l| Vec::with_capacity(self.leaf_tris_slice(l as usize).len()))
+            .collect();
+        let mut beside: Vec<u32> = Vec::new();
+        for &t in &tris {
+            let at = t as usize * 3;
+            let of = [0, 1, 2].map(|k| geom.tri_indices[at + k] as usize / ls);
+            for k in 0..3 {
+                if of[..k].contains(&of[k]) || of[k] >= lc {
+                    continue;
+                }
+                match place_of_leaf[of[k]] {
+                    u32::MAX => {
+                        place_of_leaf[of[k]] = u32::MAX - 1;
+                        beside.push(of[k] as u32);
+                    }
+                    place if place < u32::MAX - 1 => lists[place as usize].push(t),
+                    _ => {}
+                }
+            }
+        }
+        for &l in &beside {
+            let mut outside = self.leaf_boundary_verts_slice(l as usize).to_vec();
+            for v in &mut outside {
+                let to = moved_to.get(*v as usize).copied().unwrap_or(u32::MAX);
+                if to != u32::MAX {
+                    *v = to;
+                }
+            }
+            outside.sort_unstable();
+            self.leaf_boundary_override.insert(l, outside);
+        }
+        for &was in &from {
+            moved_to[was as usize] = u32::MAX;
+        }
+        self.sort_scratch = moved_to;
+
+        let mut noted = vec![0u64; vc.div_ceil(64)];
+        for (&l, list) in leaves.iter().zip(lists) {
+            let leaf = self.leaves[l as usize];
+            let own = leaf.vert_start..leaf.vert_start + leaf.vert_count;
+            let mut aabb = Aabb::from_zig(unsafe {
+                dm_zig_compute_aabb_range(
+                    geom.px.as_ptr().add(own.start as usize),
+                    geom.py.as_ptr().add(own.start as usize),
+                    geom.pz.as_ptr().add(own.start as usize),
+                    own.len(),
+                )
+            });
+            let mut outside: Vec<u32> = Vec::new();
+            for &t in &list {
+                let at = t as usize * 3;
+                for &v in &geom.tri_indices[at..at + 3] {
+                    let i = v as usize;
+                    if !own.contains(&v) && i < vc && noted[i >> 6] >> (i & 63) & 1 == 0 {
+                        noted[i >> 6] |= 1 << (i & 63);
+                        outside.push(v);
+                    }
+                }
+            }
+            outside.sort_unstable();
+            for &v in &outside {
+                let i = v as usize;
+                noted[i >> 6] &= !(1 << (i & 63));
+                aabb.expand_point([geom.px[i], geom.py[i], geom.pz[i]]);
+            }
+            self.set_leaf_aabb(l as usize, aabb);
+            self.leaf_tris_override.insert(l, list);
+            self.leaf_boundary_override.insert(l, outside);
+        }
+        self.refit_leaves(&leaves);
+        self.patches_since_sort = 0;
+        self.position_sorts += 1;
+        leaves
+    }
+
     /// Incrementally patches ONLY the touched leaves after a local Dyntopo mutation (splits, flips,
     /// and/or collapses) in `O(k)` time, preserving `self.valid == true` and the exact `v / leaf_size`
     /// partitioning invariant so subsequent raycasts and sculpt dabs never trigger an `O(N)` rebuild.
@@ -544,6 +752,7 @@ impl Pbvh {
         orig_tri_slot: &HashMap<usize, usize>,
         remapped_tri_slots: &[usize],
         vert_swaps: &[(u32, u32)],
+        rebuild_when_many_patched: bool,
     ) -> bool {
         if !self.valid || self.leaves.is_empty() {
             return false;
@@ -557,8 +766,11 @@ impl Pbvh {
         }
         let old_lc = self.leaves.len();
         let new_lc = final_vc.div_ceil(ls);
-        // Periodic amortized compaction when >40% of leaves have been patched over many strokes.
-        if old_lc >= 16 && self.leaf_tris_override.len() * 5 > old_lc * 2 {
+        // Periodic amortized compaction when >40% of leaves have been patched over many strokes. It
+        // renumbers every vertex, so everyone with a copy of the mesh takes all of it again. A
+        // caller that keeps the patched leaves in order itself, with `sort_leaves_by_position`,
+        // does without it.
+        if rebuild_when_many_patched && old_lc >= 16 && self.leaf_tris_override.len() * 5 > old_lc * 2 {
             self.invalidate();
             return false;
         }
@@ -822,6 +1034,7 @@ impl Pbvh {
             self.refit_leaves(&dirty_leaves);
         }
         self.valid = true;
+        self.patches_since_sort = self.patches_since_sort.saturating_add(1);
         true
     }
 
@@ -1180,6 +1393,45 @@ fn morton3d_10bit(x: u32, y: u32, z: u32) -> u32 {
 }
 
 /// O(N) 3-pass 10-bit radix sort on 30-bit Morton Z-curve codes -> returns `(new_to_old, old_to_new)`.
+/// How far along a Hilbert curve through a grid of `bits` bits per axis the cell `(x, y, z)` lies
+/// (Skilling's transform). Cells that follow each other on the curve share a face, so any run of
+/// the curve is one compact piece of space, which a run of a Morton curve is not.
+fn hilbert3d(x: u32, y: u32, z: u32, bits: u32) -> u32 {
+    let mut c = [x, y, z];
+    let top = 1u32 << (bits - 1);
+    let mut q = top;
+    while q > 1 {
+        let low = q - 1;
+        for i in 0..3 {
+            if c[i] & q != 0 {
+                c[0] ^= low;
+            } else {
+                let swap = (c[0] ^ c[i]) & low;
+                c[0] ^= swap;
+                c[i] ^= swap;
+            }
+        }
+        q >>= 1;
+    }
+    c[1] ^= c[0];
+    c[2] ^= c[1];
+    let mut flip = 0;
+    let mut q = top;
+    while q > 1 {
+        if c[2] & q != 0 {
+            flip ^= q - 1;
+        }
+        q >>= 1;
+    }
+    let mut along = 0u32;
+    for bit in (0..bits).rev() {
+        for axis in c {
+            along = along << 1 | ((axis ^ flip) >> bit & 1);
+        }
+    }
+    along
+}
+
 fn compute_morton_permutation(geom: &GeometryStore, aabb: Aabb) -> (Vec<u32>, Vec<u32>) {
     let n = geom.vertex_count();
     let ext = aabb.extent();
@@ -1230,6 +1482,30 @@ fn compute_morton_permutation(geom: &GeometryStore, aabb: Aabb) -> (Vec<u32>, Ve
 #[cfg(test)]
 mod scaling_tests {
     use crate::primitives::make_grid;
+
+    /// The Hilbert order visits every cell of the grid once and each step goes to a cell that
+    /// shares a face with the last.
+    #[test]
+    fn hilbert_order_walks_the_grid_one_neighbour_at_a_time() {
+        const BITS: u32 = 4;
+        let side = 1u32 << BITS;
+        let mut cells: Vec<(u32, [u32; 3])> = Vec::new();
+        for x in 0..side {
+            for y in 0..side {
+                for z in 0..side {
+                    cells.push((super::hilbert3d(x, y, z, BITS), [x, y, z]));
+                }
+            }
+        }
+        cells.sort_unstable();
+        for (place, cell) in cells.iter().enumerate() {
+            assert_eq!(cell.0 as usize, place, "cell {:?} must have a place of its own", cell.1);
+        }
+        for pair in cells.windows(2) {
+            let step: u32 = (0..3).map(|k| pair[0].1[k].abs_diff(pair[1].1[k])).sum();
+            assert_eq!(step, 1, "{:?} and {:?} follow each other and must share a face", pair[0].1, pair[1].1);
+        }
+    }
 
     /// A pick ray aimed at a point of an edge stops there. The camera is far away and the triangles
     /// are small, as when sculpting a dense mesh, so each triangle's test rounds differently: with

@@ -3177,7 +3177,9 @@ where
         *topo = None;
         let pbvh_patched = use_local && {
             let (changed_tris, leaves_before) = tris_changed_by_step(geom, &local_before, &orig_tri_slot, init_tc, leaf_size);
-            pbvh.patch_after_dyntopo(geom, &changed_tris, &leaves_before, &orig_tri_slot, &remapped_tri_slots, &vert_swaps)
+            // The focused refine sorts the vertices under the brush below, so it never needs the
+            // whole index rebuilt for having patched many leaves.
+            pbvh.patch_after_dyntopo(geom, &changed_tris, &leaves_before, &orig_tri_slot, &remapped_tri_slots, &vert_swaps, !focused)
         };
         if pbvh_patched {
             // Every vertex whose contents differ from before the step: the ones the step changed, the
@@ -3214,6 +3216,27 @@ where
                     }
                 }
                 dirty.mark_vertex_range(rs, re - rs, dflags);
+            }
+            if focused {
+                // Keep the leaves under the brush small. Left alone they each come to span the
+                // brush, and every step and dab reads many times the triangles it works on.
+                let mut near = Vec::new();
+                pbvh.query_sphere(center, radius * 1.05, &mut near);
+                let listed: usize = near.iter().map(|&l| pbvh.leaf_tris_slice(l as usize).len()).sum();
+                if pbvh.is_loose_under_brush(listed, local_tris.len()) {
+                    let sorted = pbvh.sort_leaves_by_position(geom, attrs, &near);
+                    let mut i = 0;
+                    while i < sorted.len() {
+                        let mut j = i + 1;
+                        while j < sorted.len() && sorted[j] == sorted[j - 1] + 1 {
+                            j += 1;
+                        }
+                        let start = sorted[i] * leaf_size;
+                        let end = (sorted[j - 1] * leaf_size + leaf_size).min(final_vc as u32);
+                        dirty.mark_vertex_range(start, end.saturating_sub(start), dflags);
+                        i = j;
+                    }
+                }
             }
             dirty.flags = dirty.flags.union(crate::dirty::DirtyFlags::TOPOLOGY);
             dirty.topology_generation = dirty.topology_generation.wrapping_add(1);
@@ -4523,6 +4546,155 @@ mod spike_tests {
         }
         assert!(split_steps >= 8 && collapse_steps >= 4, "the stroke must both split ({split_steps}) and collapse ({collapse_steps})");
         assert!(patched_steps >= 20, "most steps must patch the index in place, got {patched_steps}");
+    }
+
+    /// What a corner of a triangle looks like whatever number its vertex has: position, normal,
+    /// mask, and whether it is selected or hidden.
+    fn corners_by_slot(mesh: &crate::Mesh) -> Vec<([u32; 6], u32, bool, bool)> {
+        let mask = mesh.attrs.sculpt_mask().expect("the test gives the mesh a mask");
+        mesh.geom
+            .tri_indices
+            .iter()
+            .map(|&v| {
+                let i = v as usize;
+                let g = &mesh.geom;
+                let bits = [g.px[i], g.py[i], g.pz[i], g.nx[i], g.ny[i], g.nz[i]].map(f32::to_bits);
+                (bits, mask[i].to_bits(), mesh.attrs.vert_select.get(i), mesh.attrs.vert_hide.get(i))
+            })
+            .collect()
+    }
+
+    /// Sorting the vertices of some leaves by position renumbers them and nothing else: every
+    /// triangle keeps its slot and its corners keep their position, normal, mask, selection and
+    /// hiding. The index is exact afterwards and the brush reads fewer triangles.
+    #[test]
+    fn sorting_leaves_by_position_moves_whole_vertices_and_keeps_the_index_exact() {
+        use crate::MeshMode;
+        use crate::primitives::make_icosphere;
+
+        let mut mesh = make_icosphere(1.0, 6);
+        mesh.geom.recompute_normals_full();
+        mesh.set_mode(MeshMode::Sculpt);
+        mesh.ensure_pbvh(true);
+        // The refine that never sorts leaves the vertices it makes in the order it made them.
+        let center = [0.0, 0.0, 1.0];
+        super::with_test_refine(super::DyntopoRefine::Thorough, || {
+            for step in 0..12usize {
+                let at = [0.01 * step as f32, 0.0, (1.0 - (0.01 * step as f32).powi(2)).sqrt()];
+                let detail = if step % 3 == 2 { 0.03 } else { 0.008 };
+                mesh.dyntopo_refine_in_sphere(at, 0.15, detail);
+                assert!(mesh.pbvh.valid, "step {step}: the test needs the index patched in place");
+            }
+        });
+        assert_eq!(mesh.pbvh.position_sorts, 0, "the thorough refine must not sort vertices");
+
+        let vc = mesh.geom.vertex_count();
+        for (v, m) in mesh.attrs.ensure_sculpt_mask(vc).iter_mut().enumerate() {
+            *m = v as f32;
+        }
+        for v in 0..vc {
+            mesh.attrs.vert_select.set(v, v % 5 == 0);
+            mesh.attrs.vert_hide.set(v, v % 7 == 0);
+        }
+        let mut near = Vec::new();
+        mesh.pbvh.query_sphere(center, 0.15, &mut near);
+        assert!(near.len() >= 4 && near.len() < mesh.pbvh.leaf_count(), "the brush must touch some leaves and not all, got {}", near.len());
+        let listed_before: usize = near.iter().map(|&l| mesh.pbvh.leaf_tris_slice(l as usize).len()).sum();
+        let before = corners_by_slot(&mesh);
+        let indices_before = mesh.geom.tri_indices.clone();
+
+        let sorted = mesh.pbvh.sort_leaves_by_position(&mut mesh.geom, &mut mesh.attrs, &near);
+
+        assert!(!sorted.is_empty() && mesh.pbvh.position_sorts == 1, "vertices in creation order must move");
+        assert!(sorted.iter().all(|l| near.contains(l)), "only the given leaves may be sorted");
+        assert_eq!(mesh.geom.vertex_count(), vc);
+        assert!(mesh.geom.tri_indices != indices_before, "the sort must renumber vertices");
+        let after = corners_by_slot(&mesh);
+        let first_wrong = before.iter().zip(&after).position(|(a, b)| a != b);
+        assert!(first_wrong.is_none(), "corner {first_wrong:?} changed its position, normal, mask, selection or hiding");
+        let ls = mesh.pbvh.leaf_size as usize;
+        for (corner, (&was, &is)) in indices_before.iter().zip(&mesh.geom.tri_indices).enumerate() {
+            if was != is {
+                assert!(sorted.contains(&((was as usize / ls) as u32)) && sorted.contains(&((is as usize / ls) as u32)), "corner {corner}: vertex {was} became {is} outside the sorted leaves");
+            }
+        }
+        assert_spatial_index_is_exact(&mesh, center, 0.15, "after the sort");
+        // The brush now reads fewer leaves, and they list fewer triangles.
+        let mut near_after = Vec::new();
+        mesh.pbvh.query_sphere(center, 0.15, &mut near_after);
+        let listed_after: usize = near_after.iter().map(|&l| mesh.pbvh.leaf_tris_slice(l as usize).len()).sum();
+        assert!(near_after.len() < near.len(), "the brush must touch fewer leaves: {} before, {} after", near.len(), near_after.len());
+        assert!(listed_after * 4 < listed_before * 3, "the brush must read fewer triangles: {listed_before} before, {listed_after} after");
+
+        // Already in order: nothing moves.
+        let again = mesh.pbvh.sort_leaves_by_position(&mut mesh.geom, &mut mesh.attrs, &near);
+        assert!(again.is_empty() && mesh.pbvh.position_sorts == 1, "a second sort of the same leaves must move nothing");
+    }
+
+    /// One slow stroke of small steps that keeps refining the same place, with the refine at hand.
+    /// Returns the mesh and how many triangles the leaves under the last step list.
+    fn refine_one_place_many_times(steps: usize, mut each: impl FnMut(usize, &mut crate::Mesh, [f32; 3])) -> (crate::Mesh, usize) {
+        use crate::MeshMode;
+        use crate::primitives::make_icosphere;
+
+        let mut mesh = make_icosphere(1.0, 6);
+        mesh.geom.recompute_normals_full();
+        mesh.set_mode(MeshMode::Sculpt);
+        mesh.ensure_pbvh(true);
+        mesh.sync_moonshine_render_buffer();
+        mesh.clear_gpu_dirty_ranges();
+        let params = BrushParams { kind: BrushKind::Draw, radius: 0.2, strength: 0.3, falloff: FalloffCurve::Smooth, ..Default::default() };
+        let mut center = [0.0, 0.0, 1.0];
+        for step in 0..steps {
+            let angle = step as f32 * 0.004;
+            let normal = [angle.sin(), 0.0, angle.cos()];
+            center = mesh.raycast([normal[0] * 4.0, 0.013, normal[2] * 4.0], [-normal[0], 0.0, -normal[2]], 10.0).map_or(normal, |h| h.position);
+            mesh.dyntopo_refine_in_sphere(center, 0.2, 0.012);
+            assert!(mesh.pbvh.valid, "step {step}: the test needs the index patched in place");
+            if step == 0 {
+                mesh.begin_sculpt_stroke(BrushKind::Draw, center);
+            }
+            mesh.sculpt_dab(center, normal, params);
+            each(step, &mut mesh, center);
+        }
+        mesh.end_sculpt_stroke();
+        let mut near = Vec::new();
+        mesh.pbvh.query_sphere(center, 0.2, &mut near);
+        let listed = near.iter().map(|&l| mesh.pbvh.leaf_tris_slice(l as usize).len()).sum();
+        (mesh, listed)
+    }
+
+    /// A stroke that keeps refining one place fills the index with leaves that each span the brush.
+    /// The focused refine sorts the vertices under the brush when that happens: the index stays
+    /// exact, readers that pack only the marked vertices miss nothing, and the brush ends up
+    /// reading far fewer triangles than with the refine that never sorts.
+    #[test]
+    fn a_stroke_that_refines_one_place_sorts_the_vertices_under_the_brush() {
+        let mut sorts_seen = 0;
+        let (sorted_mesh, listed_sorted) = super::with_test_refine(super::DyntopoRefine::Focused, || {
+            refine_one_place_many_times(40, |step, mesh, center| {
+                let vertex_count = mesh.geom.vertex_count();
+                mesh.sync_moonshine_render_buffer();
+                mesh.clear_gpu_dirty_ranges();
+                let mut all = mesh.clone();
+                all.geom.moonshine_vertices.clear();
+                all.sync_moonshine_render_buffer();
+                let stale = (0..vertex_count).filter(|&v| mesh.geom.moonshine_vertices[v] != all.geom.moonshine_vertices[v]).count();
+                assert_eq!(stale, 0, "step {step}: {stale} of {vertex_count} packed vertices are stale");
+                if mesh.pbvh.position_sorts != sorts_seen || step % 8 == 7 {
+                    sorts_seen = mesh.pbvh.position_sorts;
+                    assert_spatial_index_is_exact(mesh, center, 0.2, &format!("step {step}, {sorts_seen} sorts"));
+                }
+            })
+        });
+        assert!(sorted_mesh.pbvh.position_sorts >= 2, "the stroke must sort more than once, got {}", sorted_mesh.pbvh.position_sorts);
+
+        let (unsorted_mesh, listed_unsorted) = super::with_test_refine(super::DyntopoRefine::Thorough, || refine_one_place_many_times(40, |_, _, _| {}));
+        assert_eq!(unsorted_mesh.pbvh.position_sorts, 0, "the thorough refine must not sort vertices");
+        assert!(listed_sorted * 3 < listed_unsorted * 2, "the brush must read far fewer triangles after sorting: {listed_sorted} against {listed_unsorted}");
+
+        let (again, _) = super::with_test_refine(super::DyntopoRefine::Focused, || refine_one_place_many_times(40, |_, _, _| {}));
+        assert_eq!(mesh_fingerprint(&again), mesh_fingerprint(&sorted_mesh), "the same stroke must give the same mesh every time");
     }
 
     /// A dyntopo step marks the vertices it changed so that readers pack and send only those, also

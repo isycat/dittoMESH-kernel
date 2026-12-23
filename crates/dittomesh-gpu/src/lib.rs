@@ -3249,6 +3249,62 @@ mod tests {
         dyntopo_steps_send_only_what_changed(true);
     }
 
+    /// A stroke that keeps refining one place makes the kernel sort the vertices under the brush by
+    /// position, which renumbers them without changing the surface. The viewport follows that from
+    /// the marks the sort leaves: after each sort it draws what a viewport that sends the whole
+    /// mesh draws, with and without UV seams.
+    #[test]
+    fn a_stroke_that_sorts_the_vertices_under_the_brush_draws_the_same_picture_as_a_whole_upload() {
+        use dittomesh_core::{BrushKind, BrushParams, FalloffCurve, MeshMode};
+        for uv_seams in [false, true] {
+            let mut gpu = GpuViewport::new().expect("Expected Vulkan or Metal GPU adapter");
+            let mut scene = Scene::new();
+            let mut sphere = dittomesh_core::primitives::make_icosphere(1.0, 6);
+            sphere.geom.recompute_normals_full();
+            if uv_seams {
+                sphere.uv_project_box(1.0);
+            }
+            sphere.set_mode(MeshMode::Sculpt);
+            sphere.ensure_pbvh(true);
+            let mesh_id = scene.add_mesh(sphere);
+
+            let desc = test_frame_desc(160, 160, [0.0, 0.0, 3.2]);
+            let draws = [GpuMeshDraw { mesh_id, selected: 0, opacity: 1.0, slots_ptr: std::ptr::null(), slot_count: 0, _pad: 0 }];
+            let ov = GpuOverlayDesc::default();
+            let mut shown = vec![0u8; 160 * 160 * 4];
+            gpu.render_frame(&mut scene, &desc, &draws, &ov, &mut shown).unwrap();
+
+            let brush = BrushParams { kind: BrushKind::Draw, falloff: FalloffCurve::Smooth, radius: 0.2, strength: 0.3, ..Default::default() };
+            let (mut sorts, mut compared) = (0, 0);
+            const STEPS: usize = 40;
+            for step in 0..STEPS {
+                let angle = step as f32 * 0.004;
+                let normal = [angle.sin(), 0.0, angle.cos()];
+                let sorted = {
+                    let m = scene.get_mut(mesh_id).unwrap();
+                    let center = m.raycast([normal[0] * 4.0, 0.013, normal[2] * 4.0], [-normal[0], 0.0, -normal[2]], 10.0).map_or(normal, |h| h.position);
+                    m.dyntopo_refine_in_sphere(center, 0.2, 0.012);
+                    if step == 0 {
+                        m.begin_sculpt_stroke(BrushKind::Draw, center);
+                    }
+                    m.sculpt_dab(center, normal, brush);
+                    std::mem::replace(&mut sorts, m.pbvh.position_sorts) != m.pbvh.position_sorts
+                };
+                gpu.render_frame(&mut scene, &desc, &draws, &ov, &mut shown).unwrap();
+                if sorted || step == STEPS - 1 {
+                    let mut fresh = GpuViewport::new().expect("Expected Vulkan or Metal GPU adapter");
+                    let mut expected = vec![0u8; shown.len()];
+                    fresh.render_frame(&mut scene, &desc, &draws, &ov, &mut expected).unwrap();
+                    let differing = shown.chunks_exact(4).zip(expected.chunks_exact(4)).filter(|(a, b)| a != b).count();
+                    assert_eq!(differing, 0, "UV seams {uv_seams}, step {step}: {differing} pixels differ from a whole upload of the mesh");
+                    assert!(expected.chunks_exact(4).any(|px| px != &expected[..4]), "step {step}: the picture must show the mesh");
+                    compared += 1;
+                }
+            }
+            assert!(sorts >= 2 && compared >= 3, "UV seams {uv_seams}: the stroke must sort more than once, got {sorts}");
+        }
+    }
+
     fn dyntopo_steps_send_only_what_changed(uv_seams: bool) {
         use dittomesh_core::{BrushKind, BrushParams, FalloffCurve, MeshMode};
         let mut gpu = GpuViewport::new().expect("Expected Vulkan or Metal GPU adapter");
@@ -3312,8 +3368,9 @@ mod tests {
         // rebuild its spatial index, which a mesh this small does every few steps: the index has 30
         // leaves here and is rebuilt once 12 of them were patched, so one leaf more or less moves a
         // rebuild by several steps. The thorough refine gives 6 whole uploads (7 with UV seams, where
-        // the first topology change also builds the copy that later ones are followed in), the
-        // focused one 6 and 10.
+        // the first topology change also builds the copy that later ones are followed in). The
+        // focused one keeps the patched leaves in order itself and never rebuilds the index for
+        // them, so it stays below that.
         let whole = 10;
         assert!(stats.vbo_full_uploads <= whole && stats.ibo_uploads <= whole, "too many whole uploads: {} vertex, {} index", stats.vbo_full_uploads, stats.ibo_uploads);
         assert!(stats.vbo_partial_uploads as usize >= STEPS - whole as usize, "most steps must send only what changed, got {}", stats.vbo_partial_uploads);

@@ -164,6 +164,32 @@ impl AttrColumn {
         }
     }
 
+    /// Moves values between a few places: afterwards place `to[k]` holds what place `from[k]` held.
+    /// `from` is the places of `to` in another order. Every other place keeps its value.
+    pub fn permute_places(&mut self, to: &[u32], from: &[u32]) {
+        macro_rules! perm {
+            ($vec:expr) => {{
+                let held: Vec<_> = from.iter().map(|&place| $vec.get(place as usize).copied().unwrap_or_default()).collect();
+                for (&place, value) in to.iter().zip(held) {
+                    if let Some(slot) = $vec.get_mut(place as usize) {
+                        *slot = value;
+                    }
+                }
+            }};
+        }
+        match self {
+            Self::F32(v) => perm!(v),
+            Self::Vec2(v) => perm!(v),
+            Self::Vec3(v) => perm!(v),
+            Self::Vec4(v) => perm!(v),
+            Self::U32(v) => perm!(v),
+            Self::I32(v) => perm!(v),
+            Self::U8(v) => perm!(v),
+            Self::U16x4(v) => perm!(v),
+            Self::U64(v) => perm!(v),
+        }
+    }
+
     /// Zero-copy raw byte pointer and byte length for C ABI / Java FFM `MemorySegment`.
     pub fn as_raw_bytes(&self) -> (*const u8, usize) {
         match self {
@@ -382,6 +408,25 @@ impl AttributeStore {
         }
         self.vert_select = new_sel;
         self.vert_hide = new_hide;
+    }
+
+    /// Moves what belongs to a few vertices between their places: afterwards vertex `to[k]` has the
+    /// values, selection and hiding that vertex `from[k]` had. `from` is the vertices of `to` in
+    /// another order, as when part of a mesh is sorted by position. Every other vertex is left alone.
+    pub fn permute_vertex_places(&mut self, to: &[u32], from: &[u32]) {
+        for (&(domain, _), col) in &mut self.columns {
+            if domain == AttrDomain::Vertex {
+                col.permute_places(to, from);
+            }
+        }
+        for bits in [&mut self.vert_select, &mut self.vert_hide] {
+            let held: Vec<bool> = from.iter().map(|&v| bits.get(v as usize)).collect();
+            for (&v, value) in to.iter().zip(held) {
+                if (v as usize) < bits.len() {
+                    bits.set(v as usize, value);
+                }
+            }
+        }
     }
 
     /// Fast typed helper: ensures vertex sculpt mask exists and returns mutable slice.
