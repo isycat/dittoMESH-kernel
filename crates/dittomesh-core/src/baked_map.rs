@@ -1,8 +1,8 @@
-//! Baked mesh maps, stored with only the channels that differ from texel to texel.
+//! Baked mesh maps, stored in 16 bits a number and with only the channels that differ from texel to texel.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::material_graph::{Tex2D, Texture};
+use crate::material_graph::Tex2D;
 use crate::pool::parallel_for;
 use crate::rect_tex::Rect;
 
@@ -18,9 +18,19 @@ pub struct BakedMap {
 enum Texels {
     Even([f32; 4]),
     /// The same number for red, green and blue, and one alpha for the whole map.
-    Gray(Vec<[f32; 1]>, f32),
-    Color(Vec<[f32; 3]>, f32),
-    Full(Vec<[f32; 4]>),
+    Gray(Vec<[u16; 1]>, f32),
+    Color(Vec<[u16; 3]>, f32),
+    Full(Vec<[u16; 4]>),
+    /// Numbers outside 0 to 1.
+    Wide(Vec<[f32; 4]>),
+}
+
+/// What stands for 1. It is even, so that the 0.5 of a flat normal or height stays exact.
+const ONE: f32 = 65534.0;
+
+#[inline]
+fn number(stored: u16) -> f32 {
+    f32::from(stored) / ONE
 }
 
 impl From<Tex2D> for BakedMap {
@@ -31,12 +41,14 @@ impl From<Tex2D> for BakedMap {
         let gray = one_alpha && all(&map.data, |px| same(px[0], px[1]) && same(px[0], px[2]));
         let texels = if one_alpha && all(&map.data, |px| (0..3).all(|k| same(px[k], first[k]))) {
             Texels::Even(first)
+        } else if !all(&map.data, |px| px.iter().all(|v| (0.0..=1.0).contains(v))) {
+            return Self { width: map.width, height: map.height, texels: Texels::Wide(map.data) };
         } else if gray {
             Texels::Gray(narrow(&map), first[3])
         } else if one_alpha {
             Texels::Color(narrow(&map), first[3])
         } else {
-            return Self { width: map.width, height: map.height, texels: Texels::Full(map.data) };
+            Texels::Full(narrow(&map))
         };
         Self { width: map.width, height: map.height, texels }
     }
@@ -49,7 +61,8 @@ impl BakedMap {
             Texels::Even(color) => *color,
             Texels::Gray(data, alpha) => widen(data[i], *alpha),
             Texels::Color(data, alpha) => widen(data[i], *alpha),
-            Texels::Full(data) => data[i],
+            Texels::Full(data) => data[i].map(number),
+            Texels::Wide(data) => data[i],
         }
     }
 
@@ -62,7 +75,8 @@ impl BakedMap {
                 Texels::Even(color) => out.data.extend(row.map(|_| *color)),
                 Texels::Gray(data, alpha) => out.data.extend(data[row].iter().map(|px| widen(*px, *alpha))),
                 Texels::Color(data, alpha) => out.data.extend(data[row].iter().map(|px| widen(*px, *alpha))),
-                Texels::Full(data) => out.data.extend_from_slice(&data[row]),
+                Texels::Full(data) => out.data.extend(data[row].iter().map(|px| px.map(number))),
+                Texels::Wide(data) => out.data.extend_from_slice(&data[row]),
             }
         }
         out
@@ -76,17 +90,18 @@ impl BakedMap {
     pub fn bytes(&self) -> usize {
         let texel = match &self.texels {
             Texels::Even(_) => 0,
-            Texels::Gray(..) => 4,
-            Texels::Color(..) => 12,
-            Texels::Full(_) => 16,
+            Texels::Gray(..) => 2,
+            Texels::Color(..) => 6,
+            Texels::Full(_) => 8,
+            Texels::Wide(_) => 16,
         };
         texel * self.width as usize * self.height as usize
     }
 }
 
 #[inline]
-fn widen<const N: usize>(px: [f32; N], alpha: f32) -> [f32; 4] {
-    std::array::from_fn(|k| if k == 3 { alpha } else { px[k.min(N - 1)] })
+fn widen<const N: usize>(px: [u16; N], alpha: f32) -> [f32; 4] {
+    std::array::from_fn(|k| if k == 3 { alpha } else { number(px[k.min(N - 1)]) })
 }
 
 fn all(data: &[[f32; 4]], test: impl Fn(&[f32; 4]) -> bool + Sync) -> bool {
@@ -99,13 +114,13 @@ fn all(data: &[[f32; 4]], test: impl Fn(&[f32; 4]) -> bool + Sync) -> bool {
     holds.into_inner()
 }
 
-fn narrow<const N: usize>(map: &Tex2D) -> Vec<[f32; N]> {
-    let mut out = Texture::<N>::new(map.width, map.height, [0.0; N]).data;
+fn narrow<const N: usize>(map: &Tex2D) -> Vec<[u16; N]> {
+    let mut out = vec![[0; N]; map.data.len()];
     let texels = out.as_mut_ptr() as usize;
     parallel_for(map.data.len(), 1 << 15, |from, to| {
         for (i, px) in map.data[from..to].iter().enumerate() {
             // SAFETY: every texel belongs to the one call whose range holds it, and `out` outlives the loop.
-            unsafe { *(texels as *mut [f32; N]).add(from + i) = std::array::from_fn(|k| px[k]) };
+            unsafe { *(texels as *mut [u16; N]).add(from + i) = std::array::from_fn(|k| (px[k] * ONE + 0.5) as u16) };
         }
     });
     out
@@ -124,15 +139,20 @@ mod tests {
         };
         for (map, bytes) in [
             (of(|_| [0.5, 0.5, 1.0, 1.0]), 0),
-            (of(|v| [v, v, v, 0.3]), 4),
-            (of(|v| [v, 0.0, 1.0 - v, 1.0]), 12),
-            (of(|v| [0.2, 0.2, 0.2, v]), 16),
+            (of(|v| [v, v, v, 0.3]), 2),
+            (of(|v| [v, 0.5, 1.0 - v, 1.0]), 6),
+            (of(|v| [0.2, 0.2, 0.2, v]), 8),
+            (of(|v| [v, 0.0, 2.0, 1.0]), 16),
         ] {
             let baked = BakedMap::from(map.clone());
             assert_eq!(baked.bytes(), bytes * 35);
-            assert_eq!(baked.to_tex2d().data, map.data);
-            assert!((0..35).all(|i| baked.texel(i) == map.data[i]));
-            assert_eq!(baked.crop([2, 1, 6, 3]).data, crate::rect_tex::crop(&map, [2, 1, 6, 3]).data);
+            let texels = baked.to_tex2d();
+            for (px, original) in texels.data.iter().zip(&map.data) {
+                assert!(px.iter().zip(original).all(|(a, b)| (a - b).abs() <= 0.51 / ONE && (*b != 0.5 || a == b)), "{px:?} {original:?}");
+            }
+            assert_eq!(BakedMap::from(texels.clone()).to_tex2d().data, texels.data);
+            assert!((0..35).all(|i| baked.texel(i) == texels.data[i]));
+            assert_eq!(baked.crop([2, 1, 6, 3]).data, crate::rect_tex::crop(&texels, [2, 1, 6, 3]).data);
         }
     }
 }

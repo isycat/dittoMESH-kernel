@@ -109,6 +109,10 @@ impl DirtyTileGrid {
         }
     }
 
+    pub(crate) fn unmark_tile_index(&mut self, idx: usize) {
+        self.bits[idx >> 6] &= !(1u64 << (idx & 63));
+    }
+
     #[inline]
     pub fn mark_tile_index(&mut self, tile_idx: u32) {
         let idx = tile_idx as usize;
@@ -538,6 +542,11 @@ pub struct BelowLayerCache {
     pub active_layer_idx: usize,
     pub valid_tiles: DirtyTileGrid,
     pub tiles: Vec<Option<Box<[f32]>>>,
+    /// The fill that last used each tile.
+    used: Vec<u32>,
+    step: u32,
+    /// How many tiles it keeps.
+    capacity: usize,
 }
 
 impl BelowLayerCache {
@@ -555,6 +564,9 @@ impl BelowLayerCache {
             active_layer_idx,
             valid_tiles,
             tiles: vec![None; total],
+            used: vec![0; total],
+            step: 0,
+            capacity: BELOW_BUDGET / BELOW_TILE_BYTES,
         }
     }
 
@@ -562,7 +574,38 @@ impl BelowLayerCache {
     pub fn invalidate(&mut self) {
         self.valid_tiles.clear();
     }
+
+    pub(crate) fn begin_step(&mut self) {
+        self.step = self.step.wrapping_add(1);
+    }
+
+    /// Notes that this step uses a tile. Returns whether its texels are up to date.
+    pub(crate) fn wants(&mut self, column: u32, row: u32) -> bool {
+        self.used[(row * self.cols + column) as usize] = self.step;
+        self.valid_tiles.is_tile_dirty(column, row)
+    }
+
+    /// Drops the tiles unused for longest when there are too many. Those of this step stay.
+    pub(crate) fn trim(&mut self) {
+        let mut old: Vec<usize> = (0..self.tiles.len()).filter(|&tile| self.tiles[tile].is_some()).collect();
+        let surplus = old.len().saturating_sub(self.capacity);
+        if surplus == 0 {
+            return;
+        }
+        old.retain(|&tile| self.used[tile] != self.step);
+        old.sort_unstable_by_key(|&tile| self.step.wrapping_sub(self.used[tile]));
+        for &tile in old.iter().rev().take(surplus) {
+            self.tiles[tile] = None;
+            self.valid_tiles.unmark_tile_index(tile);
+        }
+    }
 }
+
+const BELOW_TILE_BYTES: usize = crate::tile_blend::BELOW_FLOATS * size_of::<f32>();
+#[cfg(target_pointer_width = "32")]
+const BELOW_BUDGET: usize = 96 << 20;
+#[cfg(not(target_pointer_width = "32"))]
+const BELOW_BUDGET: usize = 256 << 20;
 
 /// A triangle's own unit normal, on the side its vertices' normals are on whichever way it is wound, or zero if it has no area.
 ///
@@ -590,6 +633,23 @@ mod tests {
     use crate::material_layers::{MaterialLayerStack, MultiChannelBrush, PbrChannelMask};
     use crate::primitives::make_uv_sphere;
     use crate::sculpt::{FalloffCurve, SymmetryFlags};
+
+    #[test]
+    fn the_cache_of_lower_layers_drops_the_tiles_unused_for_longest() {
+        let mut cache = BelowLayerCache::new(256, 64, 1, 2);
+        cache.capacity = 2;
+        for column in [0, 1, 0, 2] {
+            cache.begin_step();
+            if !cache.wants(column, 0) {
+                cache.valid_tiles.mark_tile(column, 0);
+                cache.tiles[column as usize] = Some(vec![0.0; 1].into());
+            }
+            cache.trim();
+        }
+        assert_eq!(cache.tiles.iter().map(Option::is_some).collect::<Vec<_>>(), [true, false, true, false]);
+        cache.begin_step();
+        assert_eq!([0, 1, 2, 3].map(|column| cache.wants(column, 0)), [true, false, true, false]);
+    }
 
     #[test]
     fn tiled_ribbon_stays_sparse_across_symmetry_and_matches_single_dabs() {

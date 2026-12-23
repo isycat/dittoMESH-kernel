@@ -495,6 +495,10 @@ impl Clone for SurfaceMap {
 }
 
 impl SurfaceMap {
+    pub(crate) fn bytes(&self) -> usize {
+        self.held
+    }
+
     /// Forgets what no longer fits `source`.
     fn sync(&mut self, source: &UvMesh) {
         let key = Key::of(source);

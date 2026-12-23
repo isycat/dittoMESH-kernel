@@ -32,6 +32,8 @@ const PLANES: usize = 14;
 
 const SPAN: usize = DIRTY_TILE_SIZE as usize;
 const TILE_TEXELS: usize = SPAN * SPAN;
+/// Numbers in one tile of a [`BelowLayerCache`].
+pub(crate) const BELOW_FLOATS: usize = PLANES * TILE_TEXELS;
 /// Weaker paint than this changes nothing.
 const FAINT: f32 = 1e-6;
 
@@ -936,13 +938,14 @@ pub(crate) fn composite(
 }
 
 /// Composites the layers below the edited one in the tiles of `rects` that the cache doesn't hold yet.
-pub(crate) fn fill_below(layers: &mut [MaterialLayer], cache: &mut BelowLayerCache, rects: &[Rect], view: &StackView) {
+pub(crate) fn fill_below(layers: &mut [MaterialLayer], cache: &mut BelowLayerCache, wanted: &[Rect], view: &StackView) {
     let (w, h) = view.size;
     let mut missing = DirtyTileGrid::new(w, h);
     let mut slots = Vec::new();
-    for [x, y, ..] in tiles_of(rects) {
+    cache.begin_step();
+    for [x, y, ..] in tiles_of(wanted) {
         let (column, row) = (x >> DIRTY_TILE_SHIFT, y >> DIRTY_TILE_SHIFT);
-        if !cache.valid_tiles.is_tile_dirty(column, row) {
+        if !cache.wants(column, row) {
             cache.valid_tiles.mark_tile(column, row);
             missing.mark_tile(column, row);
             slots.push((column, row, std::mem::take(&mut cache.tiles[(row * cache.cols + column) as usize])));
@@ -966,10 +969,11 @@ pub(crate) fn fill_below(layers: &mut [MaterialLayer], cache: &mut BelowLayerCac
             let mut piece = Piece::ground([x, y, (x + DIRTY_TILE_SIZE).min(w), (y + DIRTY_TILE_SIZE).min(h)], view);
             piece.blend_layers(layers, view);
             // Allocated here, so that threads share the work of getting fresh memory.
-            piece.to_below(tile.get_or_insert_with(|| vec![0.0; PLANES * TILE_TEXELS].into()));
+            piece.to_below(tile.get_or_insert_with(|| vec![0.0; BELOW_FLOATS].into()));
         }
     });
     for (column, row, tile) in slots {
         cache.tiles[(row * cache.cols + column) as usize] = tile;
     }
+    cache.trim();
 }

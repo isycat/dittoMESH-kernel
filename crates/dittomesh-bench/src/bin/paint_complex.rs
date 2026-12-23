@@ -55,6 +55,12 @@ fn ribbon(r: usize, n: usize) -> Vec<[f32; 3]> {
         .collect()
 }
 
+fn held(stack: &MaterialLayerStack) -> String {
+    let m = stack.memory();
+    let [layers, composite, caches, history] = [m.layers, m.composite, m.caches, m.history].map(|bytes| bytes >> 20);
+    format!("MiB in layers {layers}, composite {composite}, caches {caches}, undo history {history}")
+}
+
 fn main() {
     let args: Vec<u32> = std::env::args().skip(1).filter_map(|a| a.parse().ok()).collect();
     let arg = |i: usize, default: u32| args.get(i).copied().unwrap_or(default);
@@ -145,6 +151,7 @@ fn main() {
         ("mid, height", middle, Some(with_height)),
         ("dust mask", dust, None),
     ];
+    println!("  {}", held(&stack));
     println!("  stroke on        ribbon p50   p95 | composite p50    p95    max |  pack p50   p95 | step p50    p95  (ms)");
     for (n, (name, layer, brush)) in cases.into_iter().enumerate() {
         let (mut paint, mut comp, mut pack, mut step) = (vec![], vec![], vec![], vec![]);
@@ -177,4 +184,5 @@ fn main() {
         );
     }
     println!("  resident after strokes {:.0} MiB", resident_mib() - before);
+    println!("  {}", held(&stack));
 }

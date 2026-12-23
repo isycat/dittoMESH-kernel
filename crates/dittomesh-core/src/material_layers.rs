@@ -16,6 +16,9 @@
 
 #[path = "paint_archive.rs"]
 mod paint_archive;
+#[path = "paint_memory.rs"]
+mod paint_memory;
+pub use paint_memory::PaintMemory;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
@@ -1687,6 +1690,8 @@ pub struct MaterialLayerStack {
     /// O(dirty) Undo / Redo history stacks for interactive painting & mask strokes!
     pub undo_stack: Vec<MaterialUndoPatch>,
     pub redo_stack: Vec<MaterialUndoPatch>,
+    /// Bytes that the history may hold on its own.
+    history_budget: usize,
 }
 
 impl MaterialLayerStack {
@@ -1760,6 +1765,7 @@ impl MaterialLayerStack {
             replaying_strokes: false,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
+            history_budget: paint_memory::HISTORY_BUDGET,
         }
     }
 
@@ -2346,6 +2352,7 @@ impl MaterialLayerStack {
         let dims = (self.width, self.height, self.udim_cols, self.udim_rows);
         self.undo_stack.push(MaterialUndoPatch { layer_id, change: UndoChange::Structure { layers, next_id, dims }, strokes: StrokeRecords::Kept(0) });
         self.redo_stack.clear();
+        self.trim_history();
     }
 
     /// Records what changed in a layer's textures since `before`.
@@ -2354,6 +2361,7 @@ impl MaterialLayerStack {
         let change = UndoChange::Tiles(before.replaced_in(layer));
         self.undo_stack.push(MaterialUndoPatch { layer_id, change, strokes: StrokeRecords::Kept(0) });
         self.redo_stack.clear();
+        self.trim_history();
     }
 
     /// Starts an atomic interactive paint or mask stroke on `layer_id` so every dab before `end_paint_stroke()`
@@ -2386,6 +2394,7 @@ impl MaterialLayerStack {
         self.recorded_strokes.extend(records);
         self.undo_stack.push(MaterialUndoPatch { layer_id, change, strokes });
         self.redo_stack.clear();
+        self.trim_history();
         true
     }
 
