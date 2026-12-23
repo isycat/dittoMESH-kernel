@@ -296,6 +296,13 @@ pub struct GpuViewport {
     emissive_batches_scratch: Vec<(u64, u32, u32, usize)>,
     stats: GpuViewportStats,
     next_frame_seq: u64,
+    /// Goes up whenever vertex or index data of any mesh is uploaded or a mesh is dropped.
+    geometry_epoch: u64,
+    /// What the selection outline mask on the GPU was drawn from. A frame whose mask would be drawn
+    /// from the same things keeps the texture and skips the pass. Empty when there is no usable mask.
+    outline_mask_key: Vec<u64>,
+    outline_mask_key_scratch: Vec<u64>,
+    outline_mask_passes: u64,
     #[cfg(test)]
     defer_async_poll_for_test: bool,
 }
@@ -426,6 +433,10 @@ impl GpuViewport {
             emissive_batches_scratch: Vec::new(),
             stats: GpuViewportStats::default(),
             next_frame_seq: 1,
+            geometry_epoch: 0,
+            outline_mask_key: Vec::new(),
+            outline_mask_key_scratch: Vec::new(),
+            outline_mask_passes: 0,
             #[cfg(test)]
             defer_async_poll_for_test: false,
         })
@@ -476,6 +487,9 @@ impl GpuViewport {
     }
 
     fn record_mesh_sync_stats(&mut self, s: resources::GpuMeshSyncStats) {
+        if s.vbo_bytes > 0 || s.ibo_bytes > 0 || s.partial_vbo_upload || s.full_vbo_upload || s.ibo_upload {
+            self.geometry_epoch += 1;
+        }
         self.stats.vbo_bytes_uploaded += s.vbo_bytes;
         if s.partial_vbo_upload {
             self.stats.vbo_partial_uploads += 1;
@@ -490,6 +504,7 @@ impl GpuViewport {
 
     pub fn remove_mesh(&mut self, mesh_id: u64) {
         self.meshes.remove(&mesh_id);
+        self.geometry_epoch += 1;
     }
 
     /// Says that a texture holds sRGB colour and not plain numbers. Call it before the texture's first upload.
@@ -1127,6 +1142,7 @@ impl GpuViewport {
         };
         self.targets = Some(new_targets);
         self.target_bgs = Some(new_bgs);
+        self.outline_mask_key.clear();
     }
 
     fn encode_and_submit_to_slot(
@@ -1415,6 +1431,28 @@ impl GpuViewport {
             self.queue.write_buffer(&self.outline_comp_ubo, 0, bytemuck::bytes_of(&oc_u));
         }
 
+        // The outline mask is every selected mesh drawn flat with no depth test: a second pass over
+        // all their triangles. It only depends on the camera, the selected index ranges and the
+        // vertex data, so while those stand still (a paint stroke, an idle viewport) last frame's
+        // mask is still right. Height displacement moves vertices by a texture, so it always redraws.
+        let mut mask_key = std::mem::take(&mut self.outline_mask_key_scratch);
+        mask_key.clear();
+        if any_selected && disp_scale_fixed == 0 {
+            mask_key.push(self.geometry_epoch);
+            mask_key.extend(desc.view_proj.iter().map(|f| u64::from(f.to_bits())));
+            for &(mesh_id, first_index, index_count, _, selected) in &draw_batches {
+                if selected {
+                    mask_key.extend([mesh_id, u64::from(first_index), u64::from(index_count)]);
+                }
+            }
+        }
+        let draw_outline_mask = any_selected && (mask_key.is_empty() || mask_key != self.outline_mask_key);
+        if draw_outline_mask {
+            std::mem::swap(&mut self.outline_mask_key, &mut mask_key);
+            self.outline_mask_passes += 1;
+        }
+        self.outline_mask_key_scratch = mask_key;
+
         let do_bloom = want_bloom && any_emissive && !emissive_batches.is_empty();
         if do_bloom {
             let step_x = 1.0 / (targets.bloom_w as f32);
@@ -1485,7 +1523,7 @@ impl GpuViewport {
         });
 
         // Pass 1: Selection outline mask.
-        if any_selected {
+        if draw_outline_mask {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("pass_outline_mask"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -3185,6 +3223,73 @@ mod tests {
             "Expected partial edit VBO bytes < 20% of full ({edit_full_bytes}), got {}",
             s_edit.vbo_bytes_uploaded
         );
+    }
+
+    #[test]
+    fn outline_mask_is_redrawn_only_when_the_camera_selection_or_shape_changes() {
+        let Ok(mut gpu) = GpuViewport::new() else {
+            return;
+        };
+        let mut scene = Scene::new();
+        let mesh_id = scene.add_mesh(dittomesh_core::primitives::make_icosphere(1.0, 3));
+        let other_id = scene.add_mesh(dittomesh_core::primitives::make_cube(0.5));
+        let draw = |mesh_id, selected| GpuMeshDraw { mesh_id, selected, opacity: 1.0, slots_ptr: std::ptr::null(), slot_count: 0, _pad: 0 };
+        let both = [draw(mesh_id, 1), draw(other_id, 0)];
+        let ov = GpuOverlayDesc::default();
+        let (w, h) = (128u32, 128u32);
+        let desc = test_frame_desc(w, h, [0.0, 0.0, 3.2]);
+        let mut first = vec![0u8; (w * h * 4) as usize];
+        let mut again = vec![0u8; (w * h * 4) as usize];
+
+        gpu.render_frame(&mut scene, &desc, &both, &ov, &mut first).unwrap();
+        assert_eq!(gpu.outline_mask_passes, 1, "The first frame draws the mask");
+        // A lit sphere with a purple rim: the outline must be there before it can be reused.
+        let rim = (0..w as usize).filter(|&x| {
+            let px = &first[((h as usize / 2) * w as usize + x) * 4..][..4];
+            px[2] > 100 && px[0] > 150 && px[1] < 140
+        });
+        assert!(rim.count() > 0, "The selected sphere must show its outline");
+
+        // Same camera, same shape: as during a paint stroke. The mask texture is kept.
+        for _ in 0..3 {
+            gpu.render_frame(&mut scene, &desc, &both, &ov, &mut again).unwrap();
+            assert_eq!(first, again, "A frame with the kept mask must match the frame that drew it");
+        }
+        assert_eq!(gpu.outline_mask_passes, 1, "An unchanged view must not redraw the mask");
+
+        // A texture upload is not a shape change.
+        let pixels = vec![0xff80_8080u32; 64 * 64];
+        assert!(gpu.upload_texture_bgra(77, 64, 64, &pixels, 1));
+        gpu.render_frame(&mut scene, &desc, &both, &ov, &mut again).unwrap();
+        assert_eq!(gpu.outline_mask_passes, 1);
+
+        // Moving the camera redraws it.
+        let orbit = test_frame_desc(w, h, [1.2, 0.4, 3.0]);
+        gpu.render_frame(&mut scene, &orbit, &both, &ov, &mut again).unwrap();
+        assert_eq!(gpu.outline_mask_passes, 2);
+
+        // Sculpting the selected mesh redraws it.
+        {
+            let mesh = scene.get_mut(mesh_id).unwrap();
+            mesh.set_mode(dittomesh_core::MeshMode::Sculpt);
+            mesh.begin_sculpt_stroke(dittomesh_core::BrushKind::Draw, [0.0, 0.0, 1.0]);
+            let dab = dittomesh_core::BrushParams { radius: 0.4, strength: 1.0, ..Default::default() };
+            assert!(mesh.sculpt_dab([0.0, 0.0, 1.0], [0.0, 0.0, 1.0], dab).modified_vertices > 0);
+            mesh.end_sculpt_stroke();
+        }
+        gpu.render_frame(&mut scene, &orbit, &both, &ov, &mut again).unwrap();
+        assert_eq!(gpu.outline_mask_passes, 3);
+        gpu.render_frame(&mut scene, &orbit, &both, &ov, &mut again).unwrap();
+        assert_eq!(gpu.outline_mask_passes, 3);
+
+        // Selecting another mesh redraws it, and so does a new viewport size.
+        let swapped = [draw(mesh_id, 0), draw(other_id, 1)];
+        gpu.render_frame(&mut scene, &orbit, &swapped, &ov, &mut again).unwrap();
+        assert_eq!(gpu.outline_mask_passes, 4);
+        let bigger = test_frame_desc(160, 120, [1.2, 0.4, 3.0]);
+        let mut big = vec![0u8; 160 * 120 * 4];
+        gpu.render_frame(&mut scene, &bigger, &swapped, &ov, &mut big).unwrap();
+        assert_eq!(gpu.outline_mask_passes, 5);
     }
 
     #[test]
