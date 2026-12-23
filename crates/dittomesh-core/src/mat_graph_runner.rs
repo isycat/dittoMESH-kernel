@@ -504,7 +504,7 @@ fn build_node_op(desc: &MatGraphNodeDesc, node_count: usize, programs: &[f32]) -
         17 => GraphNodeOp::Levels {
             input: req_in(ins[0], node_count),
             in_low: finite(p[0], 0.0).clamp(0.0, 0.98),
-            in_mid: finite(p[1], 0.5).clamp(0.05, 0.95),
+            in_mid: finite(p[1], 0.5).clamp(0.05, 4.0),
             in_high: finite(p[2], 1.0).clamp(0.02, 1.0),
             out_low: finite(p[3], 0.0).clamp(0.0, 1.0),
             out_high: finite(p[4], 1.0).clamp(0.0, 1.0),
