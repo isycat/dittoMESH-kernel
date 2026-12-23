@@ -4,6 +4,36 @@
 //! for back-to-back parallel passes without burning SMT/Turbo headroom during serial sections, and
 //! skips `done_lock` unless the calling thread actually sleeps.
 
+use std::cell::Cell;
+use std::marker::PhantomData;
+
+thread_local! {
+    static BACKGROUND: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Materials larger than this take long enough to be evaluated in the [`background`].
+pub(crate) const BACKGROUND_EDGE: u32 = 512;
+
+/// Keeps long work off the shared pool while it lives. See [`background`].
+pub struct Background {
+    outer: bool,
+    /// The mark belongs to one thread.
+    _thread: PhantomData<*const ()>,
+}
+
+/// Marks this thread's work as background work: until the guard is dropped, its [`parallel_for`] calls use
+/// half of the cores on threads of their own. The pool then stays free for painting, which would otherwise
+/// find it busy and fall back to one core.
+pub fn background() -> Background {
+    Background { outer: BACKGROUND.replace(true), _thread: PhantomData }
+}
+
+impl Drop for Background {
+    fn drop(&mut self) {
+        BACKGROUND.set(self.outer);
+    }
+}
+
 #[cfg(target_arch = "wasm32")]
 pub fn parallel_for<F: Fn(usize, usize) + Sync>(total: usize, _min_chunk: usize, f: F) {
     if total > 0 {
@@ -44,8 +74,33 @@ pub struct WorkerPool {
 
 static GLOBAL_POOL_REF: OnceLock<&'static WorkerPool> = OnceLock::new();
 
+fn background_for<F: Fn(usize, usize) + Sync>(total: usize, min_chunk: usize, f: F) {
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get() / 2).max(1);
+    let chunk = (total / (threads * 4)).max(min_chunk).max(1);
+    let next = AtomicUsize::new(0);
+    let work = || {
+        loop {
+            let start = next.fetch_add(chunk, Ordering::Relaxed);
+            if start >= total {
+                break;
+            }
+            f(start, (start + chunk).min(total));
+        }
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..threads.min(total.div_ceil(chunk)) {
+            scope.spawn(work);
+        }
+        work();
+    });
+}
+
 pub fn parallel_for<F: Fn(usize, usize) + Sync>(total: usize, min_chunk: usize, f: F) {
     if total == 0 {
+        return;
+    }
+    if super::BACKGROUND.get() {
+        background_for(total, min_chunk, f);
         return;
     }
     let pool = *GLOBAL_POOL_REF.get_or_init(|| {
@@ -191,3 +246,25 @@ impl WorkerPool {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use native_pool::parallel_for;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    #[test]
+    fn background_work_covers_everything_once_and_ends_with_its_guard() {
+        let hits: Vec<AtomicU32> = (0..10_000).map(|_| AtomicU32::new(0)).collect();
+        {
+            let _background = background();
+            parallel_for(hits.len(), 7, |from, to| {
+                for hit in &hits[from..to] {
+                    hit.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+            assert!(BACKGROUND.get());
+        }
+        assert!(!BACKGROUND.get());
+        assert!(hits.iter().all(|hit| hit.load(Ordering::Relaxed) == 1));
+    }
+}

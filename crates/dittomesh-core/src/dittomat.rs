@@ -302,6 +302,7 @@ impl DittoMatEvaluatorEngine {
             prefix_hashes.push(h);
         }
         let result_key = hash_result_key(h, role_indices, solo_custom_idx);
+        let _background = (size > crate::pool::BACKGROUND_EDGE).then(crate::pool::background);
 
         // 1. O(1) Full-result cache hit.
         let now = self.next_tick();

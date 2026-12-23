@@ -893,6 +893,7 @@ impl MaterialGraphRunner {
         let px = (size as usize) * (size as usize);
         let n = descs.len();
         let keys = NodeKeys::compute(size, descs, sources);
+        let _background = (size > crate::pool::BACKGROUND_EDGE).then(crate::pool::background);
         // An output without a key is behind a cycle, so its content cannot be compared.
         let comparable = outputs_7.iter().all(|&out| valid_in(out, n).is_none_or(|id| keys[id].is_some()));
         let output_keys = outputs_7.map(|out| valid_in(out, n).and_then(|id| keys[id]));
