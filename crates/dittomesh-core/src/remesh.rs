@@ -2243,35 +2243,10 @@ where
         let mut collapse_uv: HashMap<u32, [f32; 2]> = HashMap::default();
         let mut collapse_keep_uv: HashMap<u32, [f32; 2]> = HashMap::default();
         let mut pass_ops = 0u32;
-        let mut vert_tris: HashMap<u32, Vec<usize>> = det_map_with_capacity(local_tris.len());
+        // The triangles around each vertex, built on the first edge short enough to matter. Most
+        // edges under the brush are not, so the tables below are asked about a handful of vertices.
+        let mut vert_tris: Option<VertTris> = None;
         {
-            let mut edge_use: HashMap<(u32, u32), u32> = det_map_with_capacity(local_tris.len() * 2);
-            let mut neighbors: HashMap<u32, Vec<u32>> = det_map_with_capacity(local_tris.len());
-            for &t in &local_tris {
-                let base = t * 3;
-                let tri = [geom.tri_indices[base], geom.tri_indices[base + 1], geom.tri_indices[base + 2]];
-                for i in 0..3 {
-                    let u = tri[i];
-                    let v = tri[(i + 1) % 3];
-                    *edge_use.entry(edge_key(u, v)).or_insert(0) += 1;
-                    let nu = neighbors.entry(u).or_default();
-                    if !nu.contains(&v) {
-                        nu.push(v);
-                    }
-                    let nv = neighbors.entry(v).or_default();
-                    if !nv.contains(&u) {
-                        nv.push(u);
-                    }
-                    vert_tris.entry(u).or_default().push(t);
-                }
-            }
-            let mut boundary_vert: HashSet<u32> = HashSet::default();
-            for (&(u, v), &cnt) in &edge_use {
-                if cnt != 2 {
-                    boundary_vert.insert(u);
-                    boundary_vert.insert(v);
-                }
-            }
             let mask_ro: Option<&[f32]> = if mutated {
                 vert_mask.as_deref()
             } else {
@@ -2291,45 +2266,27 @@ where
                     .get_vec2(crate::attr::AttrDomain::Vertex, crate::attr::semantic::UV0)
                     .filter(|u| u.len() == geom.vertex_count())
             };
-            let mut uv_seam_vert: HashSet<u32> = HashSet::default();
-            let mut first_vert_uv: HashMap<u32, [f32; 2]> = HashMap::default();
-            if let Some(cuv) = cuv_ro {
-                for &t in &local_tris {
-                    let base = t * 3;
-                    for k in 0..3 {
-                        let vi = geom.tri_indices[base + k];
-                        let u = cuv[base + k];
-                        if let Some(&prev) = first_vert_uv.get(&vi) {
-                            if (prev[0] - u[0]).abs() > 1e-4 || (prev[1] - u[1]).abs() > 1e-4 {
-                                uv_seam_vert.insert(vi);
-                            }
-                        } else {
-                            first_vert_uv.insert(vi, u);
-                        }
-                    }
-                }
-            }
-
-            let quad_edges: HashSet<(u32, u32)> = if allow_split && has_tri_to_face {
-                let qfids = collect_local_quad_fids(geom, &local_tris, cuv_ro);
-                let mut qedges = det_set_with_capacity(qfids.len() * 5);
-                if !qfids.is_empty() {
-                    for &t in &local_tris {
-                        if qfids.contains(&geom.tri_to_face[t]) {
-                            let b = t * 3;
-                            let v0 = geom.tri_indices[b];
-                            let v1 = geom.tri_indices[b + 1];
-                            let v2 = geom.tri_indices[b + 2];
-                            qedges.insert(edge_key(v0, v1));
-                            qedges.insert(edge_key(v1, v2));
-                            qedges.insert(edge_key(v2, v0));
-                        }
-                    }
-                }
-                qedges
-            } else {
-                HashSet::default()
+            // The UV of a vertex at its first corner in `local_tris` order, and whether any other
+            // corner of it disagrees (a UV seam runs through the vertex).
+            let first_uv = |vt: &VertTris, v: u32| -> Option<[f32; 2]> {
+                let cuv = cuv_ro?;
+                let t = *vt.of(v).first()?;
+                (0..3).find(|&k| geom.tri_indices[t * 3 + k] == v).map(|k| cuv[t * 3 + k])
             };
+            let on_uv_seam = |vt: &VertTris, v: u32| -> bool {
+                let (Some(cuv), Some(first)) = (cuv_ro, first_uv(vt, v)) else {
+                    return false;
+                };
+                vt.of(v).iter().any(|&t| {
+                    (0..3).any(|k| {
+                        let u = cuv[t * 3 + k];
+                        geom.tri_indices[t * 3 + k] == v
+                            && ((first[0] - u[0]).abs() > 1e-4 || (first[1] - u[1]).abs() > 1e-4)
+                    })
+                })
+            };
+            let mut quad_fids: Option<HashSet<u32>> = None;
+            let (mut ring_a, mut ring_b): (Vec<u32>, Vec<u32>) = (Vec::new(), Vec::new());
 
             let mut locked: HashSet<u32> = HashSet::default();
             for &t in &local_tris {
@@ -2349,27 +2306,39 @@ where
                         }
                     }
                     let d2 = dist_sq(geom, raw_a, raw_b);
-                    let ekey = edge_key(raw_a, raw_b);
-                    let edge_min_sq = if allow_split && quad_edges.contains(&ekey) {
-                        min_edge_sq * 0.25
-                    } else {
-                        min_edge_sq
-                    };
-                    if d2 >= edge_min_sq
-                        || locked.contains(&raw_a)
+                    if d2 >= min_edge_sq {
+                        continue;
+                    }
+                    let vt: &VertTris =
+                        vert_tris.get_or_insert_with(|| VertTris::build(&geom.tri_indices, &local_tris));
+                    if allow_split && has_tri_to_face {
+                        // An edge of a quad (its hidden diagonal included) only collapses when it is
+                        // much shorter, so quads survive. A triangle on the edge tells which it is.
+                        let quads = quad_fids.get_or_insert_with(|| collect_local_quad_fids(geom, &local_tris, cuv_ro));
+                        let on_quad = !quads.is_empty()
+                            && vt.of(raw_a).iter().any(|&ti| {
+                                geom.tri_indices[ti * 3..ti * 3 + 3].contains(&raw_b)
+                                    && quads.contains(&geom.tri_to_face[ti])
+                            });
+                        if on_quad && d2 >= min_edge_sq * 0.25 {
+                            continue;
+                        }
+                    }
+                    if locked.contains(&raw_a)
                         || locked.contains(&raw_b)
-                        || boundary_vert.contains(&raw_a)
-                        || boundary_vert.contains(&raw_b)
                         || !vert_complete(raw_a, &vert_orig_id)
                         || !vert_complete(raw_b, &vert_orig_id)
                     {
                         continue;
                     }
-                    if edge_use.get(&ekey).copied().unwrap_or(0) != 2 {
+                    // Both ends must be interior: every edge at them has exactly two triangles. That
+                    // also covers the edge itself.
+                    if !vt.closed_ring(&geom.tri_indices, raw_a, &mut ring_a)
+                        || !vt.closed_ring(&geom.tri_indices, raw_b, &mut ring_b)
+                    {
                         continue;
                     }
-                    let Some(na) = neighbors.get(&raw_a) else { continue; };
-                    let Some(nb_list) = neighbors.get(&raw_b) else { continue; };
+                    let (na, nb_list): (&[u32], &[u32]) = (&ring_a, &ring_b);
                     // Exact Link Condition: |N(a) ∩ N(b)| MUST equal 2 for a closed manifold interior edge!
                     let common = na.iter().filter(|nb| nb_list.contains(nb)).count();
                     if common != 2 {
@@ -2378,8 +2347,8 @@ where
                     if na.iter().any(|nb| locked.contains(nb)) || nb_list.iter().any(|nb| locked.contains(nb)) {
                         continue;
                     }
-                    let seam_a = uv_seam_vert.contains(&raw_a);
-                    let seam_b = uv_seam_vert.contains(&raw_b);
+                    let seam_a = on_uv_seam(vt, raw_a);
+                    let seam_b = on_uv_seam(vt, raw_b);
                     let (a, b) = if seam_b && !seam_a { (raw_b, raw_a) } else { (raw_a, raw_b) };
                     let target_pos = if seam_a != seam_b {
                         vpos(geom, a)
@@ -2391,9 +2360,8 @@ where
                         ]
                     };
                     let mut safe = true;
-                    let empty_vt: &[usize] = &[];
-                    let vta = vert_tris.get(&a).map_or(empty_vt, Vec::as_slice);
-                    let vtb = vert_tris.get(&b).map_or(empty_vt, Vec::as_slice);
+                    let vta = vt.of(a);
+                    let vtb = vt.of(b);
                     for &ti in vta.iter().chain(vtb.iter()) {
                         let tb = ti * 3;
                         let t0 = geom.tri_indices[tb];
@@ -2429,7 +2397,7 @@ where
                     }
                     collapse_pos.insert(a, target_pos);
                     if !seam_a && !seam_b {
-                        if let (Some(&ua), Some(&ub)) = (first_vert_uv.get(&a), first_vert_uv.get(&b)) {
+                        if let (Some(ua), Some(ub)) = (first_uv(vt, a), first_uv(vt, b)) {
                             let um = [0.5 * (ua[0] + ub[0]), 0.5 * (ua[1] + ub[1])];
                             collapse_uv.insert(a, um);
                             collapse_uv.insert(b, um);
@@ -2473,12 +2441,10 @@ where
 
         // Update ONLY triangles incident to collapsed vertices (O(K)) and collect dead degenerate triangles.
         let mut touched_tris: HashSet<usize> = HashSet::default();
-        for (&b, &a) in &collapse_map {
-            if let Some(list) = vert_tris.get(&a) {
-                touched_tris.extend(list.iter().copied());
-            }
-            if let Some(list) = vert_tris.get(&b) {
-                touched_tris.extend(list.iter().copied());
+        if let Some(vt) = vert_tris.as_ref() {
+            for (&b, &a) in &collapse_map {
+                touched_tris.extend(vt.of(a).iter().copied());
+                touched_tris.extend(vt.of(b).iter().copied());
             }
         }
         let mut dead_tris: Vec<usize> = Vec::new();
@@ -2559,13 +2525,7 @@ where
         local_tris.extend(local_tri_set.iter().copied());
 
         // Rebuild local vertex->tri index over `local_tris` (O(K)) for O(1) swap-remove of collapsed vertices.
-        let mut local_vtris: HashMap<u32, Vec<usize>> = det_map_with_capacity(local_tris.len());
-        for &t in &local_tris {
-            let tb = t * 3;
-            for k in 0..3 {
-                local_vtris.entry(geom.tri_indices[tb + k]).or_default().push(t);
-            }
-        }
+        let mut local_vtris = VertTris::build(&geom.tri_indices, &local_tris);
 
         // Keep ALL vertex-domain attributes aligned with `geom.vertex_count()` before swap-removing collapsed vertices
         // so `attrs.swap_remove_vertex(du)` always moves the exact same `last_v` slot as `geom.px`.
@@ -2585,18 +2545,15 @@ where
             if dead_v < last_v {
                 vert_swaps.push((last_v, dead_v));
                 // Remap every triangle referencing `last_v` -> `dead_v` in O(deg(last_v))!
-                if let Some(list) = local_vtris.remove(&last_v) {
-                    for &t in &list {
-                        if t < cur_tc {
-                            let tb = t * 3;
-                            for k in 0..3 {
-                                if geom.tri_indices[tb + k] == last_v {
-                                    geom.tri_indices[tb + k] = dead_v;
-                                }
+                for &t in local_vtris.rename(last_v, dead_v) {
+                    if t < cur_tc {
+                        let tb = t * 3;
+                        for k in 0..3 {
+                            if geom.tri_indices[tb + k] == last_v {
+                                geom.tri_indices[tb + k] = dead_v;
                             }
                         }
                     }
-                    local_vtris.insert(dead_v, list);
                 }
                 let orig_last_v = vert_orig_id.remove(&last_v).unwrap_or(last_v);
                 vert_orig_id.insert(dead_v, orig_last_v);
@@ -2634,7 +2591,7 @@ where
                     dirty_normal_verts.insert(dead_v);
                 }
             } else {
-                local_vtris.remove(&dead_v);
+                local_vtris.forget(dead_v);
                 vert_orig_id.remove(&dead_v);
             }
             let du = dead_v as usize;
@@ -2700,13 +2657,7 @@ where
 
         // Exact O(K) localized smooth normal recomputation for every touched vertex!
         if !dirty_normal_verts.is_empty() {
-            let mut local_vtris: HashMap<u32, Vec<usize>> = det_map_with_capacity(local_tris.len());
-            for &t in &local_tris {
-                let tb = t * 3;
-                for k in 0..3 {
-                    local_vtris.entry(geom.tri_indices[tb + k]).or_default().push(t);
-                }
-            }
+            let local_vtris = VertTris::build(&geom.tri_indices, &local_tris);
             let mut seen_t: HashSet<usize> = HashSet::default();
             for &v in &dirty_normal_verts {
                 if (v as usize) >= final_vc {
@@ -2732,10 +2683,8 @@ where
                     sy += n[1];
                     sz += n[2];
                 };
-                if let Some(list) = local_vtris.get(&v) {
-                    for &t in list {
-                        accum_tri(t);
-                    }
+                for &t in local_vtris.of(v) {
+                    accum_tri(t);
                 }
                 // Include exterior triangles if `v` sits on the rim of `local_tris`.
                 if !vert_complete(v, &vert_orig_id) {
@@ -3141,6 +3090,91 @@ where
         paired += 1;
     }
     paired
+}
+
+/// The triangles around each vertex of a working set of triangles, in one flat list.
+///
+/// Dyntopo used to keep a `HashMap<u32, Vec<usize>>` for this, which is one allocation per vertex
+/// under the brush on every step. Here a vertex maps to a slot, and a slot to a range of `tris`.
+/// A vertex's triangles come in `local_tris` order, once per corner.
+struct VertTris {
+    slot_of: HashMap<u32, u32>,
+    starts: Vec<u32>,
+    tris: Vec<usize>,
+}
+
+impl VertTris {
+    fn build(tri_indices: &[u32], local_tris: &[usize]) -> Self {
+        let mut slot_of: HashMap<u32, u32> = det_map_with_capacity(local_tris.len());
+        let mut corner_slot: Vec<u32> = Vec::with_capacity(local_tris.len() * 3);
+        let mut counts: Vec<u32> = Vec::with_capacity(local_tris.len());
+        for &t in local_tris {
+            for &v in &tri_indices[t * 3..t * 3 + 3] {
+                let slot = *slot_of.entry(v).or_insert(counts.len() as u32);
+                if slot as usize == counts.len() {
+                    counts.push(0);
+                }
+                counts[slot as usize] += 1;
+                corner_slot.push(slot);
+            }
+        }
+        let mut starts: Vec<u32> = Vec::with_capacity(counts.len() + 1);
+        let mut total = 0u32;
+        for &count in &counts {
+            starts.push(total);
+            total += count;
+        }
+        starts.push(total);
+        // `counts` becomes the write cursor of each slot.
+        counts.copy_from_slice(&starts[..starts.len() - 1]);
+        let mut tris = vec![0usize; total as usize];
+        for (n, &t) in local_tris.iter().enumerate() {
+            for &slot in &corner_slot[n * 3..n * 3 + 3] {
+                tris[counts[slot as usize] as usize] = t;
+                counts[slot as usize] += 1;
+            }
+        }
+        Self { slot_of, starts, tris }
+    }
+
+    fn slot_tris(&self, slot: u32) -> &[usize] {
+        &self.tris[self.starts[slot as usize] as usize..self.starts[slot as usize + 1] as usize]
+    }
+
+    /// The triangles around `v`, or none when `v` is not in the working set.
+    fn of(&self, v: u32) -> &[usize] {
+        self.slot_of.get(&v).map_or(&[], |&slot| self.slot_tris(slot))
+    }
+
+    /// Hands the triangles of `from` to `to`, as when a vertex moves into a freed index, and returns them.
+    fn rename(&mut self, from: u32, to: u32) -> &[usize] {
+        match self.slot_of.remove(&from) {
+            Some(slot) => {
+                self.slot_of.insert(to, slot);
+                self.slot_tris(slot)
+            }
+            None => &[],
+        }
+    }
+
+    fn forget(&mut self, v: u32) {
+        self.slot_of.remove(&v);
+    }
+
+    /// Fills `ring` with the vertices joined to `v` and says whether `v` is interior: every edge at
+    /// it has exactly two triangles of the working set. A vertex on the rim of the set, where some
+    /// of its triangles are missing, is not.
+    fn closed_ring(&self, tri_indices: &[u32], v: u32, ring: &mut Vec<u32>) -> bool {
+        ring.clear();
+        for &t in self.of(v) {
+            ring.extend(tri_indices[t * 3..t * 3 + 3].iter().copied().filter(|&other| other != v));
+        }
+        ring.sort_unstable();
+        let closed = !ring.is_empty() && ring.chunks(2).all(|pair| pair.len() == 2 && pair[0] == pair[1])
+            && ring.chunks(2).zip(ring.chunks(2).skip(1)).all(|(x, y)| x[0] != y[0]);
+        ring.dedup();
+        closed
+    }
 }
 
 /// Keeps every edge at two triangles after a split.

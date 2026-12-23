@@ -32,6 +32,7 @@ fn main() {
     mesh.set_mode(MeshMode::Sculpt);
     mesh.ensure_pbvh(true);
     let (verts_before, tris_before) = (mesh.geom.vertex_count(), mesh.geom.tri_count());
+    println!("{verts_before} vertices and {tris_before} triangles, stroke of {steps} steps starts");
 
     let brush =
         BrushParams { kind: BrushKind::Draw, radius, strength: 0.4, falloff: FalloffCurve::Smooth, ..Default::default() };
@@ -69,7 +70,7 @@ fn main() {
     let (r50, r95, rmax) = quantiles(refine);
     let (d50, d95, dmax) = quantiles(dab);
     println!(
-        "{} {subdivisions}: {verts_before} vertices and {tris_before} triangles, {} and {} after {steps} steps ({ops} topology changes)",
+        "{} {subdivisions}: {} vertices and {} triangles after the stroke ({ops} topology changes)",
         if icosphere { "icosphere" } else { "quad sphere" },
         mesh.geom.vertex_count(),
         mesh.geom.tri_count()
