@@ -4084,6 +4084,7 @@ pub unsafe extern "C" fn dm_mat_stack_bake_mesh_maps(
 /// High-Poly -> Low-Poly Mesh Map Baker (Tangent Normal, AO, Curvature, World Normal, Bent Normal,
 /// Thickness, Position, Material ID) across 16 cores.
 /// Pass `high_mesh_id == 0` or `high_mesh_id == low_mesh_id` to self-bake from `low_mesh_id`.
+/// `cage_extrusion` is in the low-poly mesh's units; zero or less fits the cage to the two meshes.
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn dm_mat_stack_bake_from_highpoly(
@@ -4115,7 +4116,6 @@ pub unsafe extern "C" fn dm_mat_stack_bake_from_highpoly(
         st.sync_uv_gutter(low);
     }
 
-    // Prepare distinct high-poly mesh acceleration structures when requested.
     let use_high = high_mesh_id != 0 && high_mesh_id != low_mesh_id;
     if use_high {
         let Some(high) = sc.get_mut(high_mesh_id) else {
@@ -4129,11 +4129,9 @@ pub unsafe extern "C" fn dm_mat_stack_bake_from_highpoly(
     let Some(low) = sc.get(low_mesh_id) else {
         return 0;
     };
-    let high_target = if use_high {
-        sc.get(high_mesh_id).map(|hm| (&hm.geom, &hm.ray_bvh))
-    } else {
-        None
-    };
+    let high = if use_high { sc.get(high_mesh_id) } else { None };
+    let placed = high.and_then(|high| dittomesh_core::mesh_bake::placed_over(low, high));
+    let high = placed.as_ref().or(high);
 
     let mask = if map_mask == 0 {
         dittomesh_core::material_layers::BAKE_MAP_ALL
@@ -4142,12 +4140,12 @@ pub unsafe extern "C" fn dm_mat_stack_bake_from_highpoly(
     };
     let maps = dittomesh_core::material_layers::bake_from_highpoly_udim(
         low,
-        high_target,
+        high,
         st.width,
         st.height,
         st.udim_cols,
         st.udim_rows,
-        cage_extrusion.max(1e-3),
+        cage_extrusion,
         ao_rays.max(1),
         seam_dilation_px,
         mask,

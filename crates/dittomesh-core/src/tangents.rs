@@ -259,7 +259,7 @@ mod tests {
     }
 
     fn bake(low: &Mesh, high: &Mesh) -> Tex2D {
-        bake_tangent_normal_from_highpoly(low, &high.geom, &high.ray_bvh, SIZE, SIZE, 0.05, 0)
+        bake_tangent_normal_from_highpoly(low, high, SIZE, SIZE, 0.05, 0)
     }
 
     /// Largest angle in degrees between the high-poly normal and the baked normal, read back at each

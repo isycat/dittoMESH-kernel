@@ -2719,7 +2719,7 @@ mod tests {
             high.geom.recompute_aabb();
             high.ensure_ray_bvh();
             let map = dittomesh_core::material_layers::bake_tangent_normal_from_highpoly(
-                &low, &high.geom, &high.ray_bvh, tex, tex, 0.1, 8,
+                &low, &high, tex, tex, 0.1, 8,
             );
             let mut stack = dittomesh_core::MaterialLayerStack::new(tex, tex);
             stack.add_fill_layer("Base", [0.7, 0.7, 0.7, 1.0], 0.0, 0.5, 0.5);
