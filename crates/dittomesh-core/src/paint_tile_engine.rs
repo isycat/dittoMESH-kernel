@@ -226,6 +226,30 @@ impl DirtyTileGrid {
         }
     }
 
+    /// Adds the texels next to dirty ones, across the outer edges too, for normals made from a height map that repeats.
+    pub fn expand_for_normals(&mut self) {
+        let (w, h) = (self.width, self.height);
+        let mut rects = Vec::new();
+        self.collect_tight_merged_rects(&mut rects);
+        self.expand_pixels_by(1);
+        for [x0, y0, x1, y1] in rects {
+            let (left, top) = (x0.saturating_sub(1), y0.saturating_sub(1));
+            let (right, bottom) = ((x1 + 1).min(w), (y1 + 1).min(h));
+            if x0 == 0 {
+                self.mark_rect(w - 1, top, w, bottom);
+            }
+            if x1 == w {
+                self.mark_rect(0, top, 1, bottom);
+            }
+            if y0 == 0 {
+                self.mark_rect(left, h - 1, right, h);
+            }
+            if y1 == h {
+                self.mark_rect(left, 0, right, 1);
+            }
+        }
+    }
+
     /// Expands every dirty tile's exact pixel bbox by `margin` pixels (clamped to `[0..w, 0..h]`),
     /// crossing into a neighbor tile ONLY when dirty pixels are actually within `margin` of that border!
     pub fn expand_pixels_by(&mut self, margin: u32) {

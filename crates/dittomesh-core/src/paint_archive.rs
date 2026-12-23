@@ -343,7 +343,7 @@ record!(MaterialLayer {
     id, name, visible, opacity, blend_mode, channels, channel_overrides, projection,
     triplanar_hardness, projection_tiling, uv_offset, uv_rotation_rad, tile_edge_blend,
     kind, mask, filters, anchor_name
-}; cached_mask: None, cached_pbr: None, cache_dirty: true);
+}; cached_mask: None, cached_pbr: None, cache_dirty: true, mask_touched: false);
 
 impl Codec for PbrChannelMask {
     fn put(&self, out: &mut Vec<u8>) {

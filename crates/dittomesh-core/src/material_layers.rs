@@ -35,6 +35,7 @@ use crate::material_graph::{
     eval_gradient_map, eval_height_to_normal_and_blend_rnm_rects_masked, eval_histogram_scan, eval_hsl,
     eval_invert, eval_levels, eval_perlin, eval_sharpen, eval_slope_blur, fbm_3d,
 };
+use crate::rect_tex::{MaskPlane, Rect, RectSet, RectTex, crop, paste};
 use crate::paint_tile_engine::{
     BelowLayerCache, BelowTilePx, DIRTY_TILE_SHIFT, DirtyTileGrid, PACK_CH_ALL, PACK_CH_AORM,
     PACK_CH_BASE, PACK_CH_EMISSIVE, PACK_CH_NORMAL, RibbonScratch,
@@ -579,6 +580,14 @@ pub enum LayerFilter {
 }
 
 impl LayerFilter {
+    /// True when each texel depends on nothing but itself, so that a piece can be filtered by itself.
+    fn is_local(&self) -> bool {
+        match self {
+            Self::Levels { .. } | Self::HistogramScan { .. } | Self::Hsl { .. } | Self::GradientMap { .. } | Self::Invert => true,
+            Self::Blur { .. } | Self::SlopeBlur { .. } | Self::Sharpen { .. } => false,
+        }
+    }
+
     pub fn apply(&self, src: &Tex2D) -> Tex2D {
         match self {
             Self::Levels { in_low, in_mid, in_high, out_low, out_high } => {
@@ -729,8 +738,49 @@ impl MaskStack {
         self.effects.push(MaskEffect { op, blend, opacity, enabled: true });
     }
 
+    fn active_effects(&self) -> impl Iterator<Item = &MaskEffect> {
+        self.effects.iter().filter(|fx| fx.enabled && fx.opacity > 1e-6)
+    }
+
+    fn reads_anchor(&self) -> bool {
+        self.effects.iter().any(|fx| matches!(fx.op, MaskEffectOp::AnchorRef { .. }))
+    }
+
+    /// See [`LayerFilter::is_local`].
+    fn is_local(&self) -> bool {
+        self.active_effects().all(|fx| match &fx.op {
+            MaskEffectOp::Filter(filter) => filter.is_local(),
+            MaskEffectOp::FaceGroupSelect { feather_px, .. } => *feather_px <= 0.25,
+            _ => true,
+        })
+    }
+
     pub fn evaluate(
         &self,
+        w: u32,
+        h: u32,
+        mesh_maps: &HashMap<MeshMapKind, Tex2D>,
+        anchors: &HashMap<String, AnchorSnapshot>,
+    ) -> Tex2D {
+        self.apply_effects(self.bitmap.as_deref().map(TiledTex::to_tex2d), w, h, mesh_maps, anchors)
+    }
+
+    /// The texels of a local mask within `rect`. `anchors` holds the same rectangle of its layers.
+    fn evaluate_rect(
+        &self,
+        rect: Rect,
+        mesh_maps: &HashMap<MeshMapKind, Tex2D>,
+        anchors: &HashMap<String, AnchorSnapshot>,
+    ) -> Tex2D {
+        let generated = self.active_effects().any(|fx| !matches!(fx.op, MaskEffectOp::Filter(_) | MaskEffectOp::AnchorRef { .. }));
+        let maps = if generated { mesh_maps.iter().map(|(&kind, map)| (kind, crop(map, rect))).collect() } else { HashMap::new() };
+        let bitmap = self.bitmap.as_deref().map(|bitmap| crop(bitmap, rect));
+        self.apply_effects(bitmap, rect[2] - rect[0], rect[3] - rect[1], &maps, anchors)
+    }
+
+    fn apply_effects(
+        &self,
+        bitmap: Option<Tex2D>,
         w: u32,
         h: u32,
         mesh_maps: &HashMap<MeshMapKind, Tex2D>,
@@ -739,16 +789,9 @@ impl MaskStack {
         if !self.enabled {
             return Tex2D::new_gray(w, h, 1.0);
         }
-        let mut mask = self
-            .bitmap
-            .as_deref()
-            .map(TiledTex::to_tex2d)
-            .unwrap_or_else(|| Tex2D::new_gray(w, h, if self.effects.is_empty() { 1.0 } else { 0.0 }));
+        let mut mask = bitmap.unwrap_or_else(|| Tex2D::new_gray(w, h, if self.effects.is_empty() { 1.0 } else { 0.0 }));
 
-        for fx in &self.effects {
-            if !fx.enabled || fx.opacity <= 1e-6 {
-                continue;
-            }
+        for fx in self.active_effects() {
             match &fx.op {
                 MaskEffectOp::Filter(flt) => {
                     let filtered = flt.apply(&mask);
@@ -767,6 +810,7 @@ impl MaskStack {
     }
 }
 
+/// What the masks above can read of an anchored layer, within the rectangle being composited.
 #[derive(Debug, Clone)]
 pub struct AnchorSnapshot {
     pub mask: Tex2D,
@@ -1006,9 +1050,99 @@ pub struct MaterialLayer {
     cached_mask: Option<TiledTex>,
     cached_pbr: Option<PbrTextureSet>,
     cache_dirty: bool,
+    /// The mask bitmap changed within the dirty tiles only, so `cached_mask` still holds everywhere else.
+    mask_touched: bool,
 }
 
 impl MaterialLayer {
+    fn shows(&self) -> bool {
+        self.visible && self.opacity > 1e-6
+    }
+
+    /// The bitmap is the whole mask.
+    fn has_plain_mask(&self) -> bool {
+        self.mask.enabled && self.mask.effects.is_empty() && !self.mask.invert_final && self.mask.bitmap.is_some()
+    }
+
+    fn contains(&self, id: u32) -> bool {
+        self.id == id || matches!(&self.kind, MaterialLayerKind::Group { children, .. } if children.iter().any(|l| l.contains(id)))
+    }
+
+    fn any(&self, test: &impl Fn(&MaterialLayer) -> bool) -> bool {
+        test(self) || matches!(&self.kind, MaterialLayerKind::Group { children, .. } if children.iter().any(|l| l.any(test)))
+    }
+
+    /// True when a change in a few tiles changes texels elsewhere too.
+    fn spreads_changes(&self) -> bool {
+        if !self.shows() {
+            return false;
+        }
+        let mask_spreads = self.mask.enabled && (self.mask_touched || self.mask.reads_anchor()) && !self.mask.is_local();
+        mask_spreads
+            || match &self.kind {
+                MaterialLayerKind::Adjustment { filter } => !filter.is_local(),
+                MaterialLayerKind::Group { children, .. } => children.iter().any(MaterialLayer::spreads_changes),
+                _ => false,
+            }
+    }
+
+    /// Brings `cached_mask` up to date within `rect`. A mask that reads an anchor is not cached, and returned instead.
+    fn refresh_mask(
+        &mut self,
+        rect: Rect,
+        size: (u32, u32),
+        mesh_maps: &HashMap<MeshMapKind, Tex2D>,
+        anchors: &HashMap<String, AnchorSnapshot>,
+    ) -> Option<RectTex> {
+        if !self.mask.enabled || self.has_plain_mask() {
+            self.cached_mask = None;
+            return None;
+        }
+        if self.mask.reads_anchor() {
+            self.cached_mask = None;
+            return Some(RectTex::new(self.mask.evaluate_rect(rect, mesh_maps, anchors), rect, size));
+        }
+        let touched = self.mask_touched && !self.cache_dirty;
+        match &mut self.cached_mask {
+            Some(cached) if touched && self.mask.is_local() => {
+                let piece = self.mask.evaluate_rect(rect, mesh_maps, anchors);
+                let width = (rect[2] - rect[0]) as usize;
+                for (row, texels) in piece.data.chunks_exact(width).enumerate() {
+                    let at = (rect[1] as usize + row) * size.0 as usize + rect[0] as usize;
+                    for (x, &texel) in texels.iter().enumerate() {
+                        cached.data[at + x] = texel;
+                    }
+                }
+            }
+            Some(_) if !touched && !self.cache_dirty => {}
+            stale => {
+                *stale = Some(TiledTex::from_tex2d(&self.mask.evaluate(size.0, size.1, mesh_maps, anchors), [0.0, 0.0, 0.0, 1.0]));
+                self.mask_touched = false;
+            }
+        }
+        None
+    }
+
+    /// Call before the mask's bitmap is painted.
+    fn note_mask_paint(&mut self) {
+        // The first bitmap can change the mask everywhere.
+        if self.mask.bitmap.is_none() {
+            self.cache_dirty = true;
+        }
+        self.mask_touched = true;
+    }
+
+    /// Ends the changes that `mask_touched` stands for. A mask that wasn't composited is evaluated anew when it shows.
+    fn settle_mask(&mut self, shown: bool) {
+        let shown = shown && self.shows();
+        if std::mem::take(&mut self.mask_touched) && !shown {
+            self.cached_mask = None;
+        }
+        if let MaterialLayerKind::Group { children, .. } = &mut self.kind {
+            children.iter_mut().for_each(|child| child.settle_mask(shown));
+        }
+    }
+
     /// Evaluates the mask again next time, and keeps the layer's own maps.
     pub(crate) fn forget_mask(&mut self) {
         self.cached_mask = None;
@@ -1045,6 +1179,7 @@ impl MaterialLayer {
             cached_mask: None,
             cached_pbr: None,
             cache_dirty: true,
+            mask_touched: false,
         }
     }
 
@@ -2787,9 +2922,6 @@ impl MaterialLayerStack {
                     None => [x0, y0, x1, y1],
                 });
             }
-            if let Some(l) = self.get_layer_mut(layer_id) {
-                l.cache_dirty = true;
-            }
             self.mark_dirty_rect_channels(x0, y0, x1, y1, pack_channels_for_pbr_mask(brush.channels, eraser));
         }
         if stroke_undo.is_some() {
@@ -3669,9 +3801,6 @@ impl MaterialLayerStack {
                     });
                 }
             }
-            if let Some(l) = self.get_layer_mut(layer_id) {
-                l.cache_dirty = true;
-            }
         }
         self.ribbon_scratch = scratch;
         if stroke_undo.is_some() {
@@ -3986,7 +4115,6 @@ impl MaterialLayerStack {
             },
         );
         if let Some([x0, y0, x1, y1]) = rect {
-            layer.cache_dirty = true;
             if let Some(su) = &mut stroke_undo {
                 su.rect = Some(match su.rect {
                     Some([ax0, ay0, ax1, ay1]) => [ax0.min(x0), ay0.min(y0), ax1.max(x1), ay1.max(y1)],
@@ -4113,9 +4241,6 @@ impl MaterialLayerStack {
             },
         );
         if let Some([x0, y0, x1, y1]) = rect {
-            if let Some(l) = self.get_layer_mut(layer_id) {
-                l.cache_dirty = true;
-            }
             self.mark_dirty_rect(x0, y0, x1, y1);
         }
         hits
@@ -4201,7 +4326,6 @@ impl MaterialLayerStack {
             }
         }
         if painted > 0 {
-            layer.cache_dirty = true;
             self.mark_dirty_rect(x0, y0, x1, y1);
         }
         painted
@@ -4222,13 +4346,26 @@ impl MaterialLayerStack {
 
     pub fn set_mesh_maps(&mut self, maps: HashMap<MeshMapKind, Tex2D>) {
         self.mesh_maps = maps;
+        self.fit_mesh_maps();
         self.invalidate_layer_caches();
+    }
+
+    /// The compositor reads mesh maps by texel, so they have the size of the texture set.
+    fn fit_mesh_maps(&mut self) {
+        let (w, h) = (self.width, self.height);
+        for (kind, map) in &mut self.mesh_maps {
+            if (map.width, map.height) == (w, h) {
+                continue;
+            }
+            *map = if *kind == MeshMapKind::IdMap { resample_nearest(map, w, h) } else { resample_tex(map, w, h) };
+        }
     }
 
     pub fn merge_mesh_maps(&mut self, maps: HashMap<MeshMapKind, Tex2D>) {
         for (k, v) in maps {
             self.mesh_maps.insert(k, v);
         }
+        self.fit_mesh_maps();
         self.invalidate_layer_caches();
     }
 
@@ -4334,6 +4471,7 @@ impl MaterialLayerStack {
             cached_mask: None,
             cached_pbr: None,
             cache_dirty: true,
+            mask_touched: false,
         });
         self.mark_full_dirty();
         id
@@ -4367,6 +4505,7 @@ impl MaterialLayerStack {
             cached_mask: None,
             cached_pbr: None,
             cache_dirty: true,
+            mask_touched: false,
         });
         self.mark_full_dirty();
         id
@@ -4772,7 +4911,6 @@ impl MaterialLayerStack {
                 painted += 1;
             }
         }
-        layer.cache_dirty = true;
         if let Some(before) = before {
             self.push_texel_undo(layer_id, &before);
         }
@@ -4804,6 +4942,7 @@ impl MaterialLayerStack {
             cached_mask: None,
             cached_pbr: None,
             cache_dirty: true,
+            mask_touched: false,
         });
         self.mark_full_dirty();
         id
@@ -4833,6 +4972,7 @@ impl MaterialLayerStack {
             cached_mask: None,
             cached_pbr: None,
             cache_dirty: true,
+            mask_touched: false,
         });
         self.mark_full_dirty();
         id
@@ -4862,6 +5002,7 @@ impl MaterialLayerStack {
             cached_mask: None,
             cached_pbr: None,
             cache_dirty: true,
+            mask_touched: false,
         });
         self.mark_full_dirty();
         id
@@ -4963,9 +5104,6 @@ impl MaterialLayerStack {
             },
         );
         if let Some([x0, y0, x1, y1]) = rect {
-            if let Some(l) = self.get_layer_mut(layer_id) {
-                l.cache_dirty = true;
-            }
             self.dirty_rect = Some(match self.dirty_rect {
                 Some([ax0, ay0, ax1, ay1]) => [ax0.min(x0), ay0.min(y0), ax1.max(x1), ay1.max(y1)],
                 None => [x0, y0, x1, y1],
@@ -5149,9 +5287,6 @@ impl MaterialLayerStack {
             }
         }
         if hits > 0 {
-            if let Some(l) = self.get_layer_mut(layer_id) {
-                l.cache_dirty = true;
-            }
             let rx1 = max_x.min(w);
             let ry1 = max_y.min(h);
             self.dirty_rect = Some(match self.dirty_rect {
@@ -5307,9 +5442,6 @@ impl MaterialLayerStack {
             if let Some(before) = before {
                 self.push_texel_undo(layer_id, &before);
             }
-            if let Some(l) = self.get_layer_mut(layer_id) {
-                l.cache_dirty = true;
-            }
             let ch_bits = match tool {
                 PainterTool::Eraser => PACK_CH_ALL,
                 PainterTool::Clone | PainterTool::Smudge => PACK_CH_BASE,
@@ -5347,6 +5479,7 @@ impl MaterialLayerStack {
         self.dirty_height_varied = false;
         self.uv_gutter_key = (0, 0, 0);
         self.composite = PbrTextureSet::new(pw, ph);
+        self.fit_mesh_maps();
         for (cname, spec) in &self.custom_channels {
             self.composite.custom.insert(cname.clone(), Tex2D::new(pw, ph, spec.default_value));
         }
@@ -5399,8 +5532,8 @@ impl MaterialLayerStack {
                 }
                 if swaps.iter().any(|s| s.plane == LayerPlane::Mask) {
                     layer.mask.enabled = true;
+                    layer.mask_touched = true;
                 }
-                layer.cache_dirty = true;
                 for (slot, [x0, y0, x1, y1]) in changed {
                     let (left, top) = ((slot % cols) << DIRTY_TILE_SHIFT, (slot / cols) << DIRTY_TILE_SHIFT);
                     let rect = [left + x0, top + y0, (left + x1).min(w), (top + y1).min(h)];
@@ -5568,12 +5701,12 @@ impl MaterialLayerStack {
                 let idx = py as usize * wu + px as usize;
                 if fill_mask {
                     layer.mask.enabled = true;
+                    layer.note_mask_paint();
                     let bmp = std::sync::Arc::make_mut(
                         layer.mask.bitmap.get_or_insert_with(|| std::sync::Arc::new(TiledTex::new_gray(w, h, 0.0))),
                     );
                     let mv = mask_value.clamp(0.0, 1.0);
                     bmp.data[idx] = [mv, mv, mv, 1.0];
-                    layer.cache_dirty = true;
                 } else if let MaterialLayerKind::Paint { channels, paint_alpha } = &mut layer.kind {
                     let channels = std::sync::Arc::make_mut(channels);
                     let paint_alpha = std::sync::Arc::make_mut(paint_alpha);
@@ -5609,7 +5742,6 @@ impl MaterialLayerStack {
                     if brush.channels.contains(PbrChannelMask::EMISSIVE) {
                         channels.emissive.data[idx] = [brush.emissive[0], brush.emissive[1], brush.emissive[2], 1.0];
                     }
-                    layer.cache_dirty = true;
                 }
                 filled += 1;
                 min_x = min_x.min(px); min_y = min_y.min(py);
@@ -6187,7 +6319,7 @@ impl MaterialLayerStack {
             self.mark_full_dirty();
         } else if let Some([x0, y0, x1, y1]) = union_rect {
             if let Some(l) = self.get_layer_mut(layer_id) {
-                l.cache_dirty = true;
+                l.mask_touched = true;
             }
             self.mark_dirty_rect(x0, y0, x1, y1);
         }
@@ -6775,7 +6907,7 @@ impl MaterialLayerStack {
                 });
             }
             if let Some(l) = self.get_layer_mut(layer_id) {
-                l.cache_dirty = true;
+                l.mask_touched = true;
             }
         }
         total_hits
@@ -6794,6 +6926,10 @@ impl MaterialLayerStack {
     /// - Visits ONLY seam pairs indexed in dirty tiles (O(dirty_seams), never O(total_seams)!)
     /// - Skips Height-to-Normal Scharr + RNM + normal seam stitching completely when Height/Normal didn't change!
     pub fn evaluate_dirty(&mut self) -> [u32; 4] {
+        let spreads = self.layers.iter().any(MaterialLayer::spreads_changes);
+        if spreads && (self.dirty_rect.is_some() || !self.dirty_tiles.is_empty()) {
+            self.mark_full_dirty();
+        }
         let legacy_rect = self.dirty_rect.take();
         if self.dirty_tiles.is_empty() {
             if let Some([x0, y0, x1, y1]) = legacy_rect {
@@ -6816,10 +6952,7 @@ impl MaterialLayerStack {
             Some(_) => false,
             None => eval_tiles.is_full(),
         };
-        let any_proc_normal = self.layers.iter().any(|l| {
-            matches!(l.kind, MaterialLayerKind::ProceduralGraph { .. } | MaterialLayerKind::Group { .. })
-        });
-        let need_normal = is_full || (eval_channels & PACK_CH_NORMAL) != 0 || any_proc_normal;
+        let need_normal = is_full || (eval_channels & PACK_CH_NORMAL) != 0;
         let need_base = is_full || (eval_channels & PACK_CH_BASE) != 0;
         let need_aorm = is_full || (eval_channels & PACK_CH_AORM) != 0;
         let need_emissive = is_full || (eval_channels & PACK_CH_EMISSIVE) != 0;
@@ -6829,13 +6962,17 @@ impl MaterialLayerStack {
             && self.layers.len() >= 2
             && custom_specs_empty
             && !self.layers.iter().any(|l| {
-                l.anchor_name.is_some()
-                    || matches!(l.kind, MaterialLayerKind::Adjustment { .. } | MaterialLayerKind::Group { .. })
-                    || l.mask.effects.iter().any(|fx| matches!(fx.op, MaskEffectOp::AnchorRef { .. }))
+                l.any(&|l: &MaterialLayer| {
+                    l.anchor_name.is_some()
+                        || l.mask.reads_anchor()
+                        // The cache keeps gray channels as one number, and a gradient can color them.
+                        || matches!(l.kind, MaterialLayerKind::Adjustment { filter: LayerFilter::GradientMap { .. } })
+                })
             });
         let edit_idx_opt = if below_eligible {
             self.last_edited_layer_id
-                .and_then(|eid| self.layers.iter().position(|l| l.id == eid).map(|idx| (eid, idx)))
+                .and_then(|eid| self.layers.iter().position(|l| l.contains(eid)))
+                .map(|idx| (self.layers[idx].id, idx))
                 .filter(|&(_, idx)| idx >= 1)
         } else {
             None
@@ -6872,7 +7009,7 @@ impl MaterialLayerStack {
 
         // Expand ONLY exact per-tile dirty pixel bounds by ±1px for 3×3 Scharr halos (never exploding into 8 untouched neighbor tiles!).
         if eager_normal_expand {
-            eval_tiles.expand_pixels_by(1);
+            eval_tiles.expand_for_normals();
         }
         // Include ONLY 1-hop seam partner pixel boxes for seam pairs within `halo` of actually dirty pixels
         // (queries neighbor tile seam buckets ONLY when dirty pixels lie within `halo` of a tile border).
@@ -6966,7 +7103,12 @@ impl MaterialLayerStack {
             union_comp[3] = union_comp[3].max(r[3]);
         }
 
-        let mut anchors: HashMap<String, AnchorSnapshot> = HashMap::new();
+        // Bands keep the copies that groups and anchors need small when everything is composited.
+        let bands: Vec<Rect> = if is_full && !spreads {
+            (0..h).step_by(FULL_BAND_ROWS).map(|y| [0, y, w, (y + FULL_BAND_ROWS as u32).min(h)]).collect()
+        } else {
+            comp_rects.clone()
+        };
         let mesh_maps = &self.mesh_maps;
         let wu = w as usize;
         let hdr_mode = self.hdr_unclamped;
@@ -7082,22 +7224,7 @@ impl MaterialLayerStack {
                     let mut miss_rects: Vec<[u32; 4]> = Vec::new();
                     missing_grid.collect_merged_rects(&mut miss_rects);
                     init_pbr_rects(&mut self.composite, &miss_rects, mesh_maps, PACK_CH_ALL);
-                    for layer in &mut self.layers[..edit_idx] {
-                        for &rect in &miss_rects {
-                            composite_layer_into(
-                                layer,
-                                &mut self.composite,
-                                rect,
-                                udim_cols,
-                                udim_rows,
-                                mesh_maps,
-                                &mut anchors,
-                                hdr_mode,
-                                custom_specs,
-                                PACK_CH_ALL,
-                            );
-                        }
-                    }
+                    composite_layers(&mut self.layers[..edit_idx], &mut self.composite, &miss_rects, (udim_cols, udim_rows), mesh_maps, hdr_mode, custom_specs, PACK_CH_ALL);
                     snapshot_below_tiles(bc, &self.composite, &missing_ids);
                     restore_composite_tiles(&mut self.composite, bc.width, bc.height, bc.cols, &missing_ids, &saved_composite);
                 }
@@ -7127,23 +7254,8 @@ impl MaterialLayerStack {
                     layer_passes = 1;
                 } else {
                     restore_sparse_below_rects(&mut self.composite, bc, &comp_rects, ch_gate);
-                    for layer in &mut self.layers[edit_idx..] {
-                        layer_passes += 1;
-                        for &rect in &comp_rects {
-                            composite_layer_into(
-                                layer,
-                                &mut self.composite,
-                                rect,
-                                udim_cols,
-                                udim_rows,
-                                mesh_maps,
-                                &mut anchors,
-                                hdr_mode,
-                                custom_specs,
-                                ch_gate,
-                            );
-                        }
-                    }
+                    composite_layers(&mut self.layers[edit_idx..], &mut self.composite, &comp_rects, (udim_cols, udim_rows), mesh_maps, hdr_mode, custom_specs, ch_gate);
+layer_passes += self.layers[edit_idx..].len() as u32;
                 }
             }
         } else {
@@ -7162,31 +7274,17 @@ impl MaterialLayerStack {
                     }
                 }
             }
-            for layer in &mut self.layers {
-                layer_passes += 1;
-                for &rect in &comp_rects {
-                    composite_layer_into(
-                        layer,
-                        &mut self.composite,
-                        rect,
-                        udim_cols,
-                        udim_rows,
-                        mesh_maps,
-                        &mut anchors,
-                        hdr_mode,
-                        custom_specs,
-                        ch_gate,
-                    );
-                }
-            }
+            composite_layers(&mut self.layers, &mut self.composite, &bands, (udim_cols, udim_rows), mesh_maps, hdr_mode, custom_specs, ch_gate);
+layer_passes += self.layers.len() as u32;
         }
         self.last_eval_layer_passes = layer_passes;
+        self.layers.iter_mut().for_each(|layer| layer.settle_mask(true));
 
         // If deferred height check detected actual height changes (non-textured bumpy brush),
         // expand ONLY exact per-tile dirty pixel bounds by ±1px and 1-hop touched seam partners.
         let pre_defer_tiles = if defer_normal && actual_need_normal { Some(eval_tiles.clone()) } else { None };
         if defer_normal && actual_need_normal {
-            eval_tiles.expand_pixels_by(1);
+            eval_tiles.expand_for_normals();
             if !self.seam_pairs_by_tile.is_empty() {
                 let wu_t = w as usize;
                 let halo = self.seam_blend_px.min(8) + 1;
@@ -7276,22 +7374,7 @@ impl MaterialLayerStack {
                         let mut miss_rects: Vec<[u32; 4]> = Vec::new();
                         missing_grid.collect_merged_rects(&mut miss_rects);
                         init_pbr_rects(&mut self.composite, &miss_rects, mesh_maps, PACK_CH_ALL);
-                        for layer in &mut self.layers[..edit_idx] {
-                            for &rect in &miss_rects {
-                                composite_layer_into(
-                                    layer,
-                                    &mut self.composite,
-                                    rect,
-                                    udim_cols,
-                                    udim_rows,
-                                    mesh_maps,
-                                    &mut anchors,
-                                    hdr_mode,
-                                    custom_specs,
-                                    PACK_CH_ALL,
-                                );
-                            }
-                        }
+                        composite_layers(&mut self.layers[..edit_idx], &mut self.composite, &miss_rects, (udim_cols, udim_rows), mesh_maps, hdr_mode, custom_specs, PACK_CH_ALL);
                         snapshot_below_tiles(bc, &self.composite, &missing_ids);
                         restore_composite_tiles(&mut self.composite, bc.width, bc.height, bc.cols, &missing_ids, &saved_composite);
                     }
@@ -7927,6 +8010,7 @@ impl MaterialLayerStack {
             }
             let init_v = if mask_value < 0.5 { 1.0 } else { 0.0 };
             layer.mask.enabled = true;
+            layer.note_mask_paint();
             let bmp = std::sync::Arc::make_mut(
                 layer.mask.bitmap.get_or_insert_with(|| std::sync::Arc::new(TiledTex::new_gray(w, h, init_v))),
             );
@@ -7950,7 +8034,6 @@ impl MaterialLayerStack {
                     painted += 1;
                 }
             }
-            layer.cache_dirty = true;
         } else if let MaterialLayerKind::Paint { channels, paint_alpha } = &mut layer.kind {
             let channels = std::sync::Arc::make_mut(channels);
             let paint_alpha = std::sync::Arc::make_mut(paint_alpha);
@@ -8022,7 +8105,6 @@ impl MaterialLayerStack {
                     painted += 1;
                 }
             }
-            layer.cache_dirty = true;
         }
         if painted > 0 {
             if let Some(su) = &mut stroke_undo {
@@ -8193,6 +8275,19 @@ fn resample_tex(src: &Tex2D, nw: u32, nh: u32) -> Tex2D {
     });
     dst
 }
+
+/// For maps whose texels are identifiers.
+fn resample_nearest(src: &Tex2D, nw: u32, nh: u32) -> Tex2D {
+    let at = |i: u32, from: u32, to: u32| (u64::from(i) * u64::from(from) / u64::from(to)) as usize;
+    let data = (0..nh)
+        .flat_map(|y| (0..nw).map(move |x| (x, y)))
+        .map(|(x, y)| src.data[at(y, src.height, nh) * src.width as usize + at(x, src.width, nw)])
+        .collect();
+    Tex2D { width: nw, height: nh, data }
+}
+
+/// Rows composited at a time when the whole texture is.
+const FULL_BAND_ROWS: usize = 256;
 
 const SRGB_LUT_MAX: usize = 4096;
 
@@ -8940,6 +9035,26 @@ fn fused_sparse_below_and_blend_normal_paint(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn composite_layers(
+    layers: &mut [MaterialLayer],
+    dst: &mut PbrTextureSet,
+    rects: &[Rect],
+    (udim_cols, udim_rows): (u32, u32),
+    mesh_maps: &HashMap<MeshMapKind, Tex2D>,
+    hdr_mode: bool,
+    custom_specs: &BTreeMap<String, CustomChannelSpec>,
+    ch_gate: u32,
+) {
+    for &rect in rects {
+        let mut anchors = HashMap::new();
+        for layer in layers.iter_mut() {
+            composite_layer_into(layer, dst, rect, udim_cols, udim_rows, mesh_maps, &mut anchors, hdr_mode, custom_specs, ch_gate);
+        }
+    }
+}
+
+/// Blends a layer into `dst` within `rect`, and touches nothing outside it.
+#[allow(clippy::too_many_arguments)]
 fn composite_layer_into(
     layer: &mut MaterialLayer,
     dst: &mut PbrTextureSet,
@@ -8961,18 +9076,8 @@ fn composite_layer_into(
     let wu = w as usize;
     let rows = (y1 - y0) as usize;
     let dirty_px = rows * (x1 - x0) as usize;
-    let has_anchor_ref = layer.mask.effects.iter().any(|fx| matches!(fx.op, MaskEffectOp::AnchorRef { .. }));
-    let direct_bitmap = layer.mask.enabled
-        && layer.mask.effects.is_empty()
-        && !layer.mask.invert_final
-        && layer.mask.bitmap.is_some();
-    if direct_bitmap {
-        layer.cached_mask = None;
-    } else if layer.mask.enabled && (layer.cache_dirty || layer.cached_mask.is_none() || has_anchor_ref) {
-        layer.cached_mask = Some(TiledTex::from_tex2d(&layer.mask.evaluate(w, h, mesh_maps, anchors), [0.0, 0.0, 0.0, 1.0]));
-    } else if !layer.mask.enabled {
-        layer.cached_mask = None;
-    }
+    let direct_bitmap = layer.has_plain_mask();
+    let mask_piece = layer.refresh_mask(rect, (w, h), mesh_maps, anchors);
     let ch = layer.channels;
     let do_bc = (ch_gate & PACK_CH_BASE) != 0 && ch.contains(PbrChannelMask::BASE_COLOR);
     let do_op = (ch_gate & PACK_CH_BASE) != 0 && ch.contains(PbrChannelMask::OPACITY);
@@ -8991,13 +9096,10 @@ fn composite_layer_into(
     let uv_off = layer.uv_offset;
     let uv_rot = layer.uv_rotation_rad;
     let edge_blend = layer.tile_edge_blend;
-    let mask_ref: Option<&TiledTex> = if direct_bitmap {
-        layer.mask.bitmap.as_deref()
-    } else if layer.mask.enabled {
-        layer.cached_mask.as_ref()
-    } else {
-        None
-    };
+    let whole_mask = if direct_bitmap { layer.mask.bitmap.as_deref() } else { layer.cached_mask.as_ref() };
+    let mask = mask_piece.map(MaskPlane::Piece).or(whole_mask.map(MaskPlane::Whole));
+    let mask_ref = mask.as_ref();
+    let mask_texels = || mask_ref.map_or_else(|| Tex2D::new_gray(x1 - x0, y1 - y0, 1.0), |mask| crop(mask, rect));
 
     match &mut layer.kind {
         MaterialLayerKind::Fill { base_color, metallic, roughness, height, emissive, custom, maps, .. } => {
@@ -9018,8 +9120,20 @@ fn composite_layer_into(
             let (em_m, em_o) = ov.emissive.unwrap_or((LayerBlendMode::Add, op));
             // Zero-allocation fast path for uniform Fill layers (no texture maps, no filters, no anchor):
             // skips allocating 5×16 MB Tex2D buffers on every live color/roughness/metallic drag tick!
-            if maps.is_none() && layer.filters.is_empty() && layer.anchor_name.is_none() {
+            if maps.is_none() && layer.filters.is_empty() {
                 layer.cache_dirty = false;
+                if let Some(name) = &layer.anchor_name {
+                    let flat = |value| Tex2D::new(x1 - x0, y1 - y0, value);
+                    let snapshot = AnchorSnapshot {
+                        mask: mask_texels(),
+                        base_color: flat(*base_color),
+                        height: flat([*height, *height, *height, 1.0]),
+                        roughness: flat([*roughness, *roughness, *roughness, 1.0]),
+                        metallic: flat([*metallic, *metallic, *metallic, 1.0]),
+                        custom: custom.iter().map(|(name, &value)| (name.clone(), flat(value))).collect(),
+                    };
+                    anchors.insert(name.clone(), snapshot);
+                }
                 let u_bc = *base_color;
                 let u_mt = [*metallic, *metallic, *metallic, 1.0];
                 let u_rg = [*roughness, *roughness, *roughness, 1.0];
@@ -9090,8 +9204,8 @@ fn composite_layer_into(
                     width: wu,
                     tile: ((w / udim_cols.max(1)).max(1) as usize, (h / udim_rows.max(1)).max(1) as usize),
                 });
-                // Only filters and anchors read the whole layer. Without them each texel is sampled when it is composited.
-                let direct = sampler.as_ref().filter(|_| layer.filters.is_empty() && layer.anchor_name.is_none());
+                // Only filters read the whole layer. Without them each texel is sampled when it is composited.
+                let direct = sampler.as_ref().filter(|_| layer.filters.is_empty());
                 if direct.is_some() {
                     layer.cached_pbr = None;
                     layer.cache_dirty = false;
@@ -9144,22 +9258,28 @@ fn composite_layer_into(
                 let fill_has_maps = maps.is_some();
                 let fill_do_nr = do_nr && fill_has_maps;
                 let fill_do_ao = do_ao && fill_has_maps;
-                if let (Some(anc), Some(lpbr)) = (&layer.anchor_name, cached) {
-                    let mut anc_custom = BTreeMap::new();
-                    for (cn, &cv) in custom.iter() {
-                        anc_custom.insert(cn.clone(), Tex2D::new(w, h, cv));
+                if let Some(name) = &layer.anchor_name {
+                    let mut piece = AnchorSnapshot {
+                        mask: mask_texels(),
+                        base_color: Tex2D::new(x1 - x0, y1 - y0, [0.0; 4]),
+                        height: Tex2D::new(x1 - x0, y1 - y0, [0.0; 4]),
+                        roughness: Tex2D::new(x1 - x0, y1 - y0, [0.0; 4]),
+                        metallic: Tex2D::new(x1 - x0, y1 - y0, [0.0; 4]),
+                        custom: custom.iter().map(|(name, &value)| (name.clone(), Tex2D::new(x1 - x0, y1 - y0, value))).collect(),
+                    };
+                    let texels = (y0 as usize..y1 as usize).flat_map(|y| y * wu + x0 as usize..y * wu + x1 as usize);
+                    for (at, i) in texels.enumerate() {
+                        let texel = match (direct, cached) {
+                            (Some(sampler), _) => sampler.texel(i),
+                            (None, Some(pbr)) => FillTexel::of(pbr, i),
+                            (None, None) => break,
+                        };
+                        piece.base_color.data[at] = texel.base_color;
+                        piece.height.data[at] = texel.height;
+                        piece.roughness.data[at] = texel.roughness;
+                        piece.metallic.data[at] = texel.metallic;
                     }
-                    anchors.insert(
-                        anc.clone(),
-                        AnchorSnapshot {
-                            mask: mk.map(TiledTex::to_tex2d).unwrap_or_else(|| Tex2D::new_gray(w, h, 1.0)),
-                            base_color: lpbr.base_color.clone(),
-                            height: lpbr.height.clone(),
-                            roughness: lpbr.roughness.clone(),
-                            metallic: lpbr.metallic.clone(),
-                            custom: anc_custom,
-                        },
-                    );
+                    anchors.insert(name.clone(), piece);
                 }
                 let run_fill = |r0: usize, r1: usize| unsafe {
                     let dbc = bc_p as *mut [f32; 4];
@@ -9217,13 +9337,15 @@ fn composite_layer_into(
                 if let Some(dtex) = dst.custom.get_mut(cname) {
                     let (cm, co) = ov.custom.get(cname).copied().unwrap_or((mode, op));
                     let chdr = custom_specs.get(cname).map(|s| s.hdr_unclamped).unwrap_or(hdr_mode);
-                    for y in y0..y1 {
-                        let row = y as usize * wu;
-                        for x in x0..x1 {
-                            let i = row + x as usize;
-                            let mv = mk.map_or(1.0, |m| m.data[i][0]);
-                            if mv > 1e-6 {
-                                dtex.data[i] = blend_layer_rgba_ex(dtex.data[i], cval, co * mv, cm, chdr);
+                    for y in y0 as usize..y1 as usize {
+                        for (sx0, sx1) in tile_columns(x0 as usize, x1 as usize) {
+                            let mask_row = mk.map(|m| m.row(y, sx0, sx1));
+                            for x in sx0..sx1 {
+                                let i = y * wu + x;
+                                let mv = mask_row.map_or(1.0, |m| m[x - sx0][0]);
+                                if mv > 1e-6 {
+                                    dtex.data[i] = blend_layer_rgba_ex(dtex.data[i], cval, co * mv, cm, chdr);
+                                }
                             }
                         }
                     }
@@ -9236,12 +9358,12 @@ fn composite_layer_into(
                 anchors.insert(
                     anc.clone(),
                     AnchorSnapshot {
-                        mask: paint_alpha.to_tex2d(),
-                        base_color: channels.base_color.to_tex2d(),
-                        height: channels.height.to_tex2d(),
-                        roughness: channels.roughness.to_tex2d(),
-                        metallic: channels.metallic.to_tex2d(),
-                        custom: channels.custom.iter().map(|(name, tex)| (name.clone(), tex.to_tex2d())).collect(),
+                        mask: crop(&**paint_alpha, rect),
+                        base_color: crop(&channels.base_color, rect),
+                        height: crop(&channels.height, rect),
+                        roughness: crop(&channels.roughness, rect),
+                        metallic: crop(&channels.metallic, rect),
+                        custom: channels.custom.iter().map(|(name, tex)| (name.clone(), crop(tex, rect))).collect(),
                     },
                 );
             }
@@ -9273,12 +9395,12 @@ fn composite_layer_into(
                 anchors.insert(
                     anc.clone(),
                     AnchorSnapshot {
-                        mask: mask_ref.map(TiledTex::to_tex2d).unwrap_or_else(|| Tex2D::new_gray(w, h, 1.0)),
-                        base_color: pbr.base_color.clone(),
-                        height: pbr.height.clone(),
-                        roughness: pbr.roughness.clone(),
-                        metallic: pbr.metallic.clone(),
-                        custom: pbr.custom.clone(),
+                        mask: mask_texels(),
+                        base_color: crop(&pbr.base_color, rect),
+                        height: crop(&pbr.height, rect),
+                        roughness: crop(&pbr.roughness, rect),
+                        metallic: crop(&pbr.metallic, rect),
+                        custom: pbr.custom.iter().map(|(name, tex)| (name.clone(), crop(tex, rect))).collect(),
                     },
                 );
             }
@@ -9286,19 +9408,19 @@ fn composite_layer_into(
         }
         MaterialLayerKind::Adjustment { filter } => {
             layer.cache_dirty = false;
-            let mask_whole = mask_ref.map(TiledTex::to_tex2d);
-            let mask_ref = mask_whole.as_ref();
-            if ch.contains(PbrChannelMask::BASE_COLOR) {
-                let filtered = filter.apply(&dst.base_color);
-                dst.base_color = crate::material_graph::eval_blend(&dst.base_color, &filtered, mask_ref, mode, op);
-            }
-            if ch.contains(PbrChannelMask::ROUGHNESS) {
-                let filtered = filter.apply(&dst.roughness);
-                dst.roughness = crate::material_graph::eval_blend(&dst.roughness, &filtered, mask_ref, mode, op);
-            }
-            if ch.contains(PbrChannelMask::HEIGHT) {
-                let filtered = filter.apply(&dst.height);
-                dst.height = crate::material_graph::eval_blend(&dst.height, &filtered, mask_ref, mode, op);
+            let mask = mask_ref.map(|mask| crop(mask, rect));
+            for (channel, gate, plane) in [
+                (PbrChannelMask::BASE_COLOR, PACK_CH_BASE, &mut dst.base_color),
+                (PbrChannelMask::ROUGHNESS, PACK_CH_AORM, &mut dst.roughness),
+                (PbrChannelMask::HEIGHT, PACK_CH_NORMAL, &mut dst.height),
+            ] {
+                // A channel outside the gate was not composited anew, so it is adjusted already.
+                if !ch.contains(channel) || ch_gate & gate == 0 {
+                    continue;
+                }
+                let below = crop(plane, rect);
+                let filtered = filter.apply(&below);
+                paste(plane, &crate::material_graph::eval_blend(&below, &filtered, mask.as_ref(), mode, op), rect);
             }
         }
         MaterialLayerKind::Group { children, pass_through } => {
@@ -9308,10 +9430,12 @@ fn composite_layer_into(
                     composite_layer_into(child, dst, rect, udim_cols, udim_rows, mesh_maps, anchors, hdr_mode, custom_specs, ch_gate);
                 }
             } else {
-                let mut isolated = dst.clone();
+                // The children blend among themselves in place, and then trade places with what was below them.
+                let mut isolated = RectSet::copy(dst, rect, ch_gate);
                 for child in children.iter_mut() {
-                    composite_layer_into(child, &mut isolated, rect, udim_cols, udim_rows, mesh_maps, anchors, hdr_mode, custom_specs, ch_gate);
+                    composite_layer_into(child, dst, rect, udim_cols, udim_rows, mesh_maps, anchors, hdr_mode, custom_specs, ch_gate);
                 }
+                isolated.swap_with(dst);
                 blend_pbr_into(dst, &isolated, None, mask_ref, rect, ch, op, mode, &ov, hdr_mode, custom_specs, ch_gate);
             }
         }
@@ -9351,7 +9475,7 @@ fn blend_pbr_into<S: PbrPlanes>(
     dst: &mut PbrTextureSet,
     src: &S,
     extra_alpha: Option<&TiledTex>,
-    mask: Option<&TiledTex>,
+    mask: Option<&MaskPlane>,
     rect: [u32; 4],
     ch: PbrChannelMask,
     opacity: f32,
