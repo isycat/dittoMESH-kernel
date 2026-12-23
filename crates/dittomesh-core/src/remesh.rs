@@ -988,7 +988,8 @@ where
     let mut vert_orig_id: HashMap<u32, u32> = HashMap::default();
     let mut remapped_tri_slots: Vec<usize> = Vec::new();
     let mut vert_swaps: Vec<(u32, u32)> = Vec::new();
-    let mut pre_mutation_leaves: Vec<u32> = Vec::new();
+    // The working set as it was before the step, to tell the spatial index which triangles changed.
+    let mut local_before: Vec<TriBefore> = Vec::new();
 
     macro_rules! ensure_mutated {
         () => {
@@ -1074,14 +1075,7 @@ where
         });
         local_tri_set.clear();
         local_tri_set.extend(local_tris.iter().copied());
-        for &t in &local_tris {
-            let base = t * 3;
-            for k in 0..3 {
-                pre_mutation_leaves.push(geom.tri_indices[base + k] / leaf_size);
-            }
-        }
-        pre_mutation_leaves.sort_unstable();
-        pre_mutation_leaves.dedup();
+        local_before.extend(local_tris.iter().map(|&t| TriBefore::of(geom, t)));
     }
 
     let vert_complete = |v: u32, v_orig: &HashMap<u32, u32>| -> bool {
@@ -2767,15 +2761,10 @@ where
         }
         geom.invalidate_adjacency();
         *topo = None;
-        let pbvh_patched = use_local
-            && pbvh.patch_after_dyntopo(
-                geom,
-                &local_tris,
-                &pre_mutation_leaves,
-                &orig_tri_slot,
-                &remapped_tri_slots,
-                &vert_swaps,
-            );
+        let pbvh_patched = use_local && {
+            let (changed_tris, leaves_before) = tris_changed_by_step(geom, &local_before, &orig_tri_slot, init_tc, leaf_size);
+            pbvh.patch_after_dyntopo(geom, &changed_tris, &leaves_before, &orig_tri_slot, &remapped_tri_slots, &vert_swaps)
+        };
         if pbvh_patched && vert_swaps.is_empty() && final_vc >= init_vc {
             let mut dirty_vs: Vec<u32> = dirty_normal_verts
                 .iter()
@@ -2817,6 +2806,60 @@ where
     }
 
     ops_done
+}
+
+/// A triangle of the brush's working set as it was before a dyntopo step.
+struct TriBefore {
+    slot: usize,
+    verts: [u32; 3],
+    at: [[f32; 3]; 3],
+}
+
+impl TriBefore {
+    fn of(geom: &GeometryStore, slot: usize) -> Self {
+        let verts = [geom.tri_indices[slot * 3], geom.tri_indices[slot * 3 + 1], geom.tri_indices[slot * 3 + 2]];
+        Self { slot, verts, at: verts.map(|v| corner_position(geom, v)) }
+    }
+}
+
+fn corner_position(geom: &GeometryStore, v: u32) -> [f32; 3] {
+    let v = v as usize;
+    [geom.px[v], geom.py[v], geom.pz[v]]
+}
+
+/// The triangles a dyntopo step changed, by their slot now, and the spatial index leaves that listed them
+/// before. A triangle counts as changed when it is new, gone, in another slot, has other vertices, or one
+/// of its vertices moved. The rest of the working set is as the spatial index already knows it.
+fn tris_changed_by_step(
+    geom: &GeometryStore,
+    before: &[TriBefore],
+    orig_tri_slot: &HashMap<usize, usize>,
+    init_tc: usize,
+    leaf_size: u32,
+) -> (Vec<usize>, Vec<u32>) {
+    let final_tc = geom.tri_count();
+    let final_vc = geom.vertex_count() as u32;
+    let mut changed: Vec<usize> = Vec::new();
+    let mut leaves_before: Vec<u32> = Vec::new();
+    for tri in before {
+        let slot = orig_tri_slot.get(&tri.slot).copied().unwrap_or(tri.slot);
+        let unchanged = slot == tri.slot && slot < final_tc && {
+            let now = [geom.tri_indices[slot * 3], geom.tri_indices[slot * 3 + 1], geom.tri_indices[slot * 3 + 2]];
+            now == tri.verts && now.iter().all(|&v| v < final_vc) && now.map(|v| corner_position(geom, v)) == tri.at
+        };
+        if unchanged {
+            continue;
+        }
+        leaves_before.extend(tri.verts.map(|v| v / leaf_size));
+        if slot < final_tc {
+            changed.push(slot);
+        }
+    }
+    // Slots past the old end can only hold triangles made by this step.
+    changed.extend(init_tc.min(final_tc)..final_tc);
+    leaves_before.sort_unstable();
+    leaves_before.dedup();
+    (changed, leaves_before)
 }
 
 /// Evaluates whether 4 CCW vertices `[p0, p1, p2, p3]` (triangulated along `(p0, p2)`) form a
@@ -3773,6 +3816,129 @@ mod spike_tests {
             max_err < 1e-4,
             "Incremental Dyntopo+Draw PBVH-leaf normals must match full recompute_normals() (max_err={max_err})"
         );
+    }
+
+    /// Fails unless every block of the brush's spatial index lists exactly the triangles that touch its
+    /// vertices, lists exactly their outside vertices, and has a box around its own vertices, unless some
+    /// leaf box holds each whole triangle, and unless a sphere query finds every vertex near `probe`.
+    fn assert_spatial_index_is_exact(mesh: &crate::Mesh, probe: [f32; 3], radius: f32, when: &str) {
+        let (geom, pbvh) = (&mesh.geom, &mesh.pbvh);
+        assert!(pbvh.valid, "{when}: index must be valid");
+        let inside = |aabb: &crate::geometry::Aabb, v: u32| {
+            let at = [geom.px[v as usize], geom.py[v as usize], geom.pz[v as usize]];
+            (0..3).all(|axis| at[axis] >= aabb.min[axis] && at[axis] <= aabb.max[axis])
+        };
+        let (vc, tc) = (geom.vertex_count(), geom.tri_count());
+        let mut next_vert = 0usize;
+        let mut leaf_of_vert = vec![u32::MAX; vc];
+        for (li, leaf) in pbvh.leaves.iter().enumerate() {
+            assert_eq!(leaf.vert_start as usize, next_vert, "{when}: leaf {li} must start where the last ended");
+            next_vert += leaf.vert_count as usize;
+            for v in leaf.vert_start..leaf.vert_start + leaf.vert_count {
+                leaf_of_vert[v as usize] = li as u32;
+            }
+        }
+        assert_eq!(next_vert, vc, "{when}: leaves must cover every vertex");
+
+        let mut tris_of_leaf: Vec<Vec<u32>> = vec![Vec::new(); pbvh.leaves.len()];
+        for t in 0..tc {
+            let mut seen = [u32::MAX; 3];
+            for k in 0..3 {
+                let li = leaf_of_vert[geom.tri_indices[t * 3 + k] as usize];
+                if !seen[..k].contains(&li) {
+                    tris_of_leaf[li as usize].push(t as u32);
+                }
+                seen[k] = li;
+            }
+        }
+        for (li, leaf) in pbvh.leaves.iter().enumerate() {
+            let mut listed = pbvh.leaf_tris_slice(li).to_vec();
+            listed.sort_unstable();
+            let first_wrong = listed.iter().zip(&tris_of_leaf[li]).position(|(a, b)| a != b);
+            assert!(
+                listed == tris_of_leaf[li],
+                "{when}: leaf {li} lists {} triangles, {} touch its vertices, first difference at {first_wrong:?}",
+                listed.len(),
+                tris_of_leaf[li].len()
+            );
+
+            let own = leaf.vert_start..leaf.vert_start + leaf.vert_count;
+            let mut outside: Vec<u32> = listed
+                .iter()
+                .flat_map(|&t| (0..3).map(move |k| geom.tri_indices[t as usize * 3 + k]))
+                .filter(|v| !own.contains(v))
+                .collect();
+            outside.sort_unstable();
+            outside.dedup();
+            let mut boundary = pbvh.leaf_boundary_verts_slice(li).to_vec();
+            boundary.sort_unstable();
+            assert!(boundary == outside, "{when}: leaf {li} lists {} outside vertices, its triangles have {}", boundary.len(), outside.len());
+
+            let aabb = pbvh.leaf_aabb(li);
+            for v in own {
+                assert!(inside(&aabb, v), "{when}: vertex {v} is outside the box of its own leaf {li}");
+            }
+        }
+        // A brush dab refits only the leaves whose own vertices moved, so a box may lag behind an outside
+        // vertex. A ray still finds every triangle as long as one of its leaves holds all of it.
+        for t in 0..tc {
+            let verts = [geom.tri_indices[t * 3], geom.tri_indices[t * 3 + 1], geom.tri_indices[t * 3 + 2]];
+            let held = verts.iter().any(|&v| {
+                let aabb = pbvh.leaf_aabb(leaf_of_vert[v as usize] as usize);
+                verts.iter().all(|&w| inside(&aabb, w))
+            });
+            assert!(held, "{when}: no leaf box holds all of triangle {t} {verts:?}");
+        }
+
+        let mut hit_leaves = Vec::new();
+        pbvh.query_sphere(probe, radius, &mut hit_leaves);
+        for v in 0..vc {
+            let d = [geom.px[v] - probe[0], geom.py[v] - probe[1], geom.pz[v] - probe[2]];
+            if d[0] * d[0] + d[1] * d[1] + d[2] * d[2] < radius * radius {
+                assert!(hit_leaves.contains(&leaf_of_vert[v]), "{when}: the sphere query missed the leaf of vertex {v}");
+            }
+        }
+    }
+
+    #[test]
+    fn dyntopo_keeps_the_spatial_index_exact_while_it_splits_and_collapses() {
+        use crate::MeshMode;
+        use crate::primitives::make_icosphere;
+
+        let mut mesh = make_icosphere(1.0, 5);
+        mesh.geom.recompute_normals_full();
+        mesh.set_mode(MeshMode::Sculpt);
+        mesh.ensure_pbvh(true);
+        assert_spatial_index_is_exact(&mesh, [0.0, 0.0, 1.0], 0.3, "fresh index");
+
+        let (mut split_steps, mut collapse_steps, mut patched_steps) = (0, 0, 0);
+        for step in 0..36usize {
+            let angle = step as f32 * 0.21;
+            let center = [angle.sin() * 0.6, 0.25 * (angle * 0.7).cos(), (1.0 - 0.36 * angle.sin().powi(2) - 0.0625 * (angle * 0.7).cos().powi(2)).sqrt()];
+            // Fine detail splits edges, coarse detail on the way back collapses what was split.
+            let detail = if step % 3 == 2 { 0.11 } else { 0.022 };
+            let (tris_before, verts_before) = (mesh.geom.tri_count(), mesh.geom.vertex_count());
+            if !mesh.pbvh.valid {
+                mesh.ensure_pbvh(true);
+            }
+            let ops = mesh.dyntopo_refine_in_sphere(center, 0.22, detail);
+            split_steps += usize::from(mesh.geom.tri_count() > tris_before);
+            collapse_steps += usize::from(mesh.geom.vertex_count() < verts_before);
+            if mesh.pbvh.valid {
+                patched_steps += usize::from(ops > 0);
+                assert_spatial_index_is_exact(&mesh, center, 0.22, &format!("after refine {step} ({ops} changes)"));
+            }
+
+            mesh.begin_sculpt_stroke(BrushKind::Draw, center);
+            let params = BrushParams { kind: BrushKind::Draw, radius: 0.22, strength: 0.4, falloff: FalloffCurve::Smooth, ..Default::default() };
+            mesh.sculpt_dab(center, center, params);
+            mesh.end_sculpt_stroke();
+            if mesh.pbvh.valid {
+                assert_spatial_index_is_exact(&mesh, center, 0.22, &format!("after dab {step}"));
+            }
+        }
+        assert!(split_steps >= 8 && collapse_steps >= 4, "the stroke must both split ({split_steps}) and collapse ({collapse_steps})");
+        assert!(patched_steps >= 20, "most steps must patch the index in place, got {patched_steps}");
     }
 
     /// What the 15-dab arm pull left behind: quad share overall and on the arm, and a fingerprint of

@@ -532,11 +532,15 @@ impl Pbvh {
     /// and/or collapses) in `O(k)` time, preserving `self.valid == true` and the exact `v / leaf_size`
     /// partitioning invariant so subsequent raycasts and sculpt dabs never trigger an `O(N)` rebuild.
     /// Returns `true` on success, or `false` if the caller should fall back to `self.invalidate()`.
+    ///
+    /// `changed_tris` are the current slots of the triangles the step made or changed (other vertices,
+    /// another slot, or a moved vertex), and `leaves_before` the leaves that listed those triangles before
+    /// the step. Leaves outside both are left as they are.
     pub fn patch_after_dyntopo(
         &mut self,
         geom: &GeometryStore,
-        local_tris: &[usize],
-        pre_mutation_leaves: &[u32],
+        changed_tris: &[usize],
+        leaves_before: &[u32],
         orig_tri_slot: &HashMap<usize, usize>,
         remapped_tri_slots: &[usize],
         vert_swaps: &[(u32, u32)],
@@ -560,14 +564,14 @@ impl Pbvh {
         }
 
         // Gather any triangles from tail leaves whose vertices were swap-removed during collapses.
-        let mut dirty_leaf_set: HashSet<usize> = det_set_with_capacity(pre_mutation_leaves.len() + 16);
-        let mut candidate_tris: Vec<usize> = Vec::with_capacity(local_tris.len() + remapped_tri_slots.len() + 64);
-        for &li in pre_mutation_leaves {
+        let mut dirty_leaf_set: HashSet<usize> = det_set_with_capacity(leaves_before.len() + 16);
+        let mut candidate_tris: Vec<usize> = Vec::with_capacity(changed_tris.len() + remapped_tri_slots.len() + 64);
+        for &li in leaves_before {
             if (li as usize) < new_lc {
                 dirty_leaf_set.insert(li as usize);
             }
         }
-        for &t in local_tris {
+        for &t in changed_tris {
             if t < final_tc {
                 candidate_tris.push(t);
             }
