@@ -155,4 +155,12 @@ fn main() {
         stack.pack_dirty_pbr_tiles_argb_flipped(&mut base_px, &mut aorm, Some(&mut normal), None, &mut rects, false);
         println!("  undo the change on {name}: {:.0} ms", ms(t));
     }
+    let mib = |stack: &MaterialLayerStack| stack.memory().total() >> 20;
+    let in_use = mib(&stack);
+    let t = Instant::now();
+    stack.rest();
+    let resting = (mib(&stack), ms(t));
+    let t = Instant::now();
+    stack.evaluate_dirty();
+    println!("  memory {in_use} MiB, resting {} MiB after {:.0} ms, awake again after {:.0} ms", resting.0, resting.1, ms(t));
 }
