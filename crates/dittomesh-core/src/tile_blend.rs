@@ -788,7 +788,7 @@ fn anchor_of_maps<S: PbrPlanes>(maps: &S, mask: Tex2D, rect: Rect) -> AnchorSnap
 }
 
 /// The parts of `rects` that lie in different tiles.
-fn tiles_of(rects: &[Rect]) -> Vec<Rect> {
+pub(crate) fn tiles_of(rects: &[Rect]) -> Vec<Rect> {
     let cuts = |from: u32, to: u32| tile_columns(from as usize, to as usize).map(|(from, to)| (from as u32, to as u32));
     rects
         .iter()

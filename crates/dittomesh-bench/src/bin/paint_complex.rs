@@ -185,4 +185,18 @@ fn main() {
     }
     println!("  resident after strokes {:.0} MiB", resident_mib() - before);
     println!("  {}", held(&stack));
+    for (name, back) in [("undo", true), ("redo", false)] {
+        let steps: Vec<String> = (0..cases.len())
+            .map(|_| {
+                let t = Instant::now();
+                assert!(if back { stack.undo() } else { stack.redo() });
+                let swap = ms(t);
+                stack.evaluate_dirty();
+                let blend = ms(t) - swap;
+                stack.pack_dirty_pbr_tiles_argb_flipped(&mut base_px, &mut aorm, Some(&mut normal), None, &mut rects, false);
+                format!("{:.0} ({swap:.0} + {blend:.0} + {:.0})", ms(t), ms(t) - swap - blend)
+            })
+            .collect();
+        println!("  {name} a stroke, ms (swap + blend + pack): {}", steps.join(", "));
+    }
 }

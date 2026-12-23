@@ -98,9 +98,9 @@ fn main() {
 
     let _ = (base, middle);
     let edits: [(&str, u32); 4] = [("top paint layer", top), ("dust (smart mask)", dust), ("grime (smart mask)", grime), ("edge wear (bottom fill)", wear)];
-    println!("  opacity change on            anew: blend   pack |  set props: blend   pack | same result");
+    println!("  opacity change on            anew: blend   pack |  set props: blend   pack | to upload     | same result");
     for (name, layer) in edits {
-        let mut run = |opacity: f32, drop_caches: bool| -> (f64, f64, Vec<u32>) {
+        let mut run = |opacity: f32, drop_caches: bool| -> (f64, f64, Vec<u32>, u32, u32) {
             let t = Instant::now();
             if drop_caches {
                 stack.get_layer_mut(layer).unwrap().opacity = opacity;
@@ -113,15 +113,17 @@ fn main() {
             stack.evaluate_dirty();
             let blend = ms(t);
             let t = Instant::now();
-            stack.pack_dirty_pbr_tiles_argb_flipped(&mut base_px, &mut aorm, Some(&mut normal), None, &mut rects, true);
-            (blend, ms(t), base_px.clone())
+            let (count, channels) = stack.pack_dirty_pbr_tiles_argb_flipped(&mut base_px, &mut aorm, Some(&mut normal), None, &mut rects, drop_caches);
+            let pack = ms(t);
+            let pixels: u32 = rects[..count as usize].iter().map(|r| r[2] * r[3]).sum();
+            (blend, pack, base_px.clone(), (pixels * 4) >> 20, channels.count_ones())
         };
-        let (blend_today, pack_today, px_today) = run(0.5, true);
+        let (blend_today, pack_today, px_today, ..) = run(0.5, true);
         run(1.0, true);
-        let (blend_kept, pack_kept, px_kept) = run(0.5, false);
+        let (blend_kept, pack_kept, px_kept, mib, images) = run(0.5, false);
         run(1.0, false);
         println!(
-            "  {name:26} {blend_today:14.0} {pack_today:6.0} | {blend_kept:18.0} {pack_kept:6.0} | {}",
+            "  {name:26} {blend_today:14.0} {pack_today:6.0} | {blend_kept:18.0} {pack_kept:6.0} | {mib:3} MiB x {images} | {}",
             if px_today == px_kept { "yes" } else { "NO" }
         );
     }

@@ -40,6 +40,7 @@ use crate::material_graph::{
     eval_gradient_map, eval_height_to_normal_and_blend_rnm_rects_masked, eval_histogram_scan, eval_hsl,
     eval_invert, eval_levels, eval_perlin, eval_sharpen, eval_slope_blur, fbm_3d,
 };
+use crate::texture_pack::{self, Images};
 use crate::rect_tex::{MaskPlane, Rect, RectTex, crop};
 use crate::tile_blend::{StackView, composite, fill_below, fill_sampler};
 use crate::paint_tile_engine::{
@@ -2461,8 +2462,8 @@ impl MaterialLayerStack {
         &mut self,
         out_base: &mut [u32],
         out_aorm: &mut [u32],
-        mut out_normal: Option<&mut [u32]>,
-        mut out_emissive: Option<&mut [u32]>,
+        out_normal: Option<&mut [u32]>,
+        out_emissive: Option<&mut [u32]>,
         full_repack: bool,
     ) -> [u32; 4] {
         let w = self.width;
@@ -2500,67 +2501,8 @@ impl MaterialLayerStack {
         if x0 >= x1 || y0 >= y1 {
             return [0, 0, 0, 0];
         }
-        let wu = w as usize;
-        let bc_data = &self.composite.base_color.data;
-        let ao_data = &self.composite.ao.data;
-        let rg_data = &self.composite.roughness.data;
-        let mt_data = &self.composite.metallic.data;
-        let ht_data = &self.composite.height.data;
-        let nrm_data = &self.composite.normal.data;
-        let em_data = &self.composite.emissive.data;
-        let srgb_lut = linear_to_srgb_lut();
-        let rows = (y1 - y0) as usize;
-        let dirty_px = rows * (x1 - x0) as usize;
-        let base_p = out_base.as_mut_ptr() as usize;
-        let aorm_p = out_aorm.as_mut_ptr() as usize;
-        let nrm_p = out_normal.as_deref_mut().map_or(0usize, |s| s.as_mut_ptr() as usize);
-        let em_p = out_emissive.as_deref_mut().map_or(0usize, |s| s.as_mut_ptr() as usize);
-        let pack_rows = |r0: usize, r1: usize| unsafe {
-            let db = base_p as *mut u32;
-            let da = aorm_p as *mut u32;
-            let dn = nrm_p as *mut u32;
-            let de = em_p as *mut u32;
-            for ry in r0..r1 {
-                let y = y0 + ry as u32;
-                let src_row = y as usize * wu;
-                let dst_row = (h - 1 - y) as usize * wu;
-                for x in x0..x1 {
-                    let xu = x as usize;
-                    let si = src_row + xu;
-                    let di = dst_row + xu;
-                    let bc = bc_data[si];
-                    let r = linear_to_srgb_lut_u8(srgb_lut, bc[0]);
-                    let g = linear_to_srgb_lut_u8(srgb_lut, bc[1]);
-                    let b = linear_to_srgb_lut_u8(srgb_lut, bc[2]);
-                    *db.add(di) = 0xFF00_0000 | (r << 16) | (g << 8) | b;
-                    let ao = linear_to_u8(ao_data[si][0]);
-                    let rg = linear_to_u8(rg_data[si][0]);
-                    let mt = linear_to_u8(mt_data[si][0]);
-                    let ht = linear_to_u8(ht_data[si][0]);
-                    *da.add(di) = (ht << 24) | (ao << 16) | (rg << 8) | mt;
-                    if !dn.is_null() {
-                        let n = nrm_data[si];
-                        let nx = linear_to_u8(n[0]);
-                        // Invert green channel when flipping V top-down so tangent bitangent matches `uv.y = 1 - v`.
-                        let ny = linear_to_u8(1.0 - n[1]);
-                        let nz = linear_to_u8(n[2]);
-                        *dn.add(di) = 0xFF00_0000 | (nx << 16) | (ny << 8) | nz;
-                    }
-                    if !de.is_null() {
-                        let em = em_data[si];
-                        let er = linear_to_srgb_lut_u8(srgb_lut, em[0]);
-                        let eg = linear_to_srgb_lut_u8(srgb_lut, em[1]);
-                        let eb = linear_to_srgb_lut_u8(srgb_lut, em[2]);
-                        *de.add(di) = 0xFF00_0000 | (er << 16) | (eg << 8) | eb;
-                    }
-                }
-            }
-        };
-        if dirty_px >= 2_048 {
-            parallel_for(rows, 8, pack_rows);
-        } else {
-            pack_rows(0, rows);
-        }
+        let mut images = Images { base: Some(out_base), aorm: Some(out_aorm), normal: out_normal, emissive: out_emissive };
+        texture_pack::pack(&self.composite, (w, h), &[[x0, y0, x1, y1]], &mut images, true);
         [x0, h - y1, x1 - x0, y1 - y0]
     }
 
@@ -2573,208 +2515,66 @@ impl MaterialLayerStack {
         self.pack_dirty_pbr_argb_flipped(out_base, out_aorm, None, None, full_repack)
     }
 
-    /// Sparse-tile selective-channel packer: evaluates pending dirty tiles, packs ONLY the merged
-    /// dirty 64×64 tile rects and ONLY the channels in `last_eval_channels` (skipping untouched Normal,
-    /// Emissive, or AORM!), writes flipped top-down `[x, y, w, h]` rects into `out_rects`, and returns
-    /// `(rect_count, packed_channel_mask)`.
+    /// Blends what is pending and packs it into images that hold what the last call left there. Returns how many of
+    /// `out_rects` it filled with `[x, y, w, h]`, and the `PACK_CH_*` bits of the images it changed. Those rectangles hold
+    /// every pixel that changed. `full_repack` is for images with unknown content: it writes and reports all of them.
     #[allow(clippy::too_many_arguments)]
     pub fn pack_dirty_pbr_tiles_argb_flipped(
         &mut self,
         out_base: &mut [u32],
         out_aorm: &mut [u32],
-        mut out_normal: Option<&mut [u32]>,
-        mut out_emissive: Option<&mut [u32]>,
+        out_normal: Option<&mut [u32]>,
+        out_emissive: Option<&mut [u32]>,
         out_rects: &mut [[u32; 4]],
         full_repack: bool,
     ) -> (u32, u32) {
-        let w = self.width;
-        let h = self.height;
-        let needed = (w as usize) * (h as usize);
-        if out_base.len() < needed || out_aorm.len() < needed || out_rects.is_empty() {
+        let (w, h) = (self.width, self.height);
+        let mut images = Images { base: Some(out_base), aorm: Some(out_aorm), normal: out_normal, emissive: out_emissive };
+        if !images.fit((w, h)) || out_rects.is_empty() {
             return (0, 0);
-        }
-        if let Some(n) = out_normal.as_deref() {
-            if n.len() < needed { return (0, 0); }
-        }
-        if let Some(e) = out_emissive.as_deref() {
-            if e.len() < needed { return (0, 0); }
         }
         if self.dirty_rect.is_some() || !self.dirty_tiles.is_empty() {
             self.evaluate_dirty();
         }
-        let mut rects: Vec<[u32; 4]> = Vec::new();
-        let ch_mask = if full_repack {
-            self.last_eval_tiles.clear();
-            self.last_eval_rect = None;
-            self.last_eval_channels = 0;
-            rects.push([0, 0, w, h]);
-            PACK_CH_ALL
-        } else {
-            if self.last_eval_tiles.is_empty() {
-                self.last_eval_rect = None;
-                self.last_eval_channels = 0;
-                return (0, 0);
-            }
-            self.last_eval_tiles.collect_merged_rects(&mut rects);
-            let m = if self.last_eval_channels == 0 { PACK_CH_ALL } else { self.last_eval_channels };
-            self.last_eval_tiles.clear();
-            self.last_eval_rect = None;
-            self.last_eval_channels = 0;
-            m
-        };
-        if rects.is_empty() {
-            return (0, 0);
+        let pending = std::mem::replace(&mut self.last_eval_channels, 0);
+        self.last_eval_rect = None;
+        let mut rects = Vec::new();
+        self.last_eval_tiles.collect_merged_rects(&mut rects);
+        self.last_eval_tiles.clear();
+        if full_repack {
+            texture_pack::pack(&self.composite, (w, h), &[[0, 0, w, h]], &mut images, false);
+            out_rects[0] = [0, 0, w, h];
+            return (1, PACK_CH_ALL);
         }
-        // If merged strip count exceeds caller buffer capacity, collapse to bounding box safely.
-        if rects.len() > out_rects.len() {
-            let mut bx0 = w;
-            let mut by0 = h;
-            let mut bx1 = 0u32;
-            let mut by1 = 0u32;
-            for &[rx0, ry0, rx1, ry1] in &rects {
-                bx0 = bx0.min(rx0);
-                by0 = by0.min(ry0);
-                bx1 = bx1.max(rx1);
-                by1 = by1.max(ry1);
-            }
-            rects.clear();
-            rects.push([bx0, by0, bx1, by1]);
+        let pending = if pending == 0 { PACK_CH_ALL } else { pending };
+        if pending & PACK_CH_BASE == 0 {
+            images.base = None;
         }
-
-        let pack_base = (ch_mask & PACK_CH_BASE) != 0;
-        let pack_nrm = (ch_mask & PACK_CH_NORMAL) != 0 && out_normal.is_some();
-        let pack_aorm = (ch_mask & (PACK_CH_AORM | PACK_CH_NORMAL)) != 0;
-        let pack_em = (ch_mask & PACK_CH_EMISSIVE) != 0 && out_emissive.is_some();
-        let out_ch_mask = if pack_aorm { ch_mask | PACK_CH_AORM } else { ch_mask };
-
-        let wu = w as usize;
-        let bc_data = &self.composite.base_color.data;
-        let ao_data = &self.composite.ao.data;
-        let rg_data = &self.composite.roughness.data;
-        let mt_data = &self.composite.metallic.data;
-        let ht_data = &self.composite.height.data;
-        let nrm_data = &self.composite.normal.data;
-        let em_data = &self.composite.emissive.data;
-        let srgb_lut = linear_to_srgb_lut();
-        let bc_src_p = bc_data.as_ptr() as usize;
-        let ao_src_p = ao_data.as_ptr() as usize;
-        let rg_src_p = rg_data.as_ptr() as usize;
-        let mt_src_p = mt_data.as_ptr() as usize;
-        let ht_src_p = ht_data.as_ptr() as usize;
-        let nr_src_p = nrm_data.as_ptr() as usize;
-        let em_src_p = em_data.as_ptr() as usize;
-        let base_p = if pack_base { out_base.as_mut_ptr() as usize } else { 0usize };
-        let aorm_p = if pack_aorm { out_aorm.as_mut_ptr() as usize } else { 0usize };
-        let nrm_p = if pack_nrm { out_normal.as_deref_mut().map_or(0usize, |s| s.as_mut_ptr() as usize) } else { 0usize };
-        let em_p = if pack_em { out_emissive.as_deref_mut().map_or(0usize, |s| s.as_mut_ptr() as usize) } else { 0usize };
-
-        let pack_row = |y: u32, x0: u32, x1: u32| unsafe {
-            let sbc = bc_src_p as *const [f32; 4];
-            let sao = ao_src_p as *const [f32; 1];
-            let srg = rg_src_p as *const [f32; 1];
-            let smt = mt_src_p as *const [f32; 1];
-            let sht = ht_src_p as *const [f32; 1];
-            let snr = nr_src_p as *const [f32; 3];
-            let sem = em_src_p as *const [f32; 3];
-            let db = base_p as *mut u32;
-            let da = aorm_p as *mut u32;
-            let dn = nrm_p as *mut u32;
-            let de = em_p as *mut u32;
-            let src_row = y as usize * wu;
-            let dst_row = (h - 1 - y) as usize * wu;
-            if pack_base && !pack_aorm && !pack_nrm && !pack_em {
-                for x in (x0 as usize)..(x1 as usize) {
-                    let bc = *sbc.add(src_row + x);
-                    let r = linear_to_srgb_lut_u8(srgb_lut, bc[0]);
-                    let g = linear_to_srgb_lut_u8(srgb_lut, bc[1]);
-                    let b = linear_to_srgb_lut_u8(srgb_lut, bc[2]);
-                    let a = linear_to_u8(bc[3]);
-                    *db.add(dst_row + x) = (a << 24) | (r << 16) | (g << 8) | b;
-                }
-            } else if pack_base && pack_aorm && pack_nrm && !pack_em {
-                for x in (x0 as usize)..(x1 as usize) {
-                    let si = src_row + x;
-                    let di = dst_row + x;
-                    let bc = *sbc.add(si);
-                    *db.add(di) = (linear_to_u8(bc[3]) << 24)
-                        | (linear_to_srgb_lut_u8(srgb_lut, bc[0]) << 16)
-                        | (linear_to_srgb_lut_u8(srgb_lut, bc[1]) << 8)
-                        | linear_to_srgb_lut_u8(srgb_lut, bc[2]);
-                    *da.add(di) = (linear_to_u8((*sht.add(si))[0]) << 24)
-                        | (linear_to_u8((*sao.add(si))[0]) << 16)
-                        | (linear_to_u8((*srg.add(si))[0]) << 8)
-                        | linear_to_u8((*smt.add(si))[0]);
-                    let n = *snr.add(si);
-                    *dn.add(di) = 0xFF00_0000
-                        | (linear_to_u8(n[0]) << 16)
-                        | (linear_to_u8(1.0 - n[1]) << 8)
-                        | linear_to_u8(n[2]);
-                }
-            } else {
-                for x in (x0 as usize)..(x1 as usize) {
-                    let si = src_row + x;
-                    let di = dst_row + x;
-                    if !db.is_null() {
-                        let bc = *sbc.add(si);
-                        *db.add(di) = (linear_to_u8(bc[3]) << 24)
-                            | (linear_to_srgb_lut_u8(srgb_lut, bc[0]) << 16)
-                            | (linear_to_srgb_lut_u8(srgb_lut, bc[1]) << 8)
-                            | linear_to_srgb_lut_u8(srgb_lut, bc[2]);
-                    }
-                    if !da.is_null() {
-                        *da.add(di) = (linear_to_u8((*sht.add(si))[0]) << 24)
-                            | (linear_to_u8((*sao.add(si))[0]) << 16)
-                            | (linear_to_u8((*srg.add(si))[0]) << 8)
-                            | linear_to_u8((*smt.add(si))[0]);
-                    }
-                    if !dn.is_null() {
-                        let n = *snr.add(si);
-                        *dn.add(di) = 0xFF00_0000
-                            | (linear_to_u8(n[0]) << 16)
-                            | (linear_to_u8(1.0 - n[1]) << 8)
-                            | linear_to_u8(n[2]);
-                    }
-                    if !de.is_null() {
-                        let em = *sem.add(si);
-                        *de.add(di) = 0xFF00_0000
-                            | (linear_to_srgb_lut_u8(srgb_lut, em[0]) << 16)
-                            | (linear_to_srgb_lut_u8(srgb_lut, em[1]) << 8)
-                            | linear_to_srgb_lut_u8(srgb_lut, em[2]);
-                    }
-                }
-            }
-        };
-
-        let mut total_rows = 0usize;
-        let mut total_px = 0usize;
-        let mut prefix: Vec<(usize, usize, [u32; 4])> = Vec::with_capacity(rects.len());
-        for (ri, &[x0, y0, x1, y1]) in rects.iter().enumerate() {
-            let rows = (y1 - y0) as usize;
-            total_px += rows * (x1 - x0) as usize;
-            prefix.push((total_rows, total_rows + rows, [x0, y0, x1, y1]));
-            total_rows += rows;
-            out_rects[ri] = [x0, h - y1, x1 - x0, y1 - y0];
+        // The normal comes from the height, which the second image holds.
+        if pending & (PACK_CH_AORM | PACK_CH_NORMAL) == 0 {
+            images.aorm = None;
         }
-        if total_px >= 4_096 {
-            parallel_for(total_rows, 8, |g0, g1| {
-                for &(s, e, r) in &prefix {
-                    let lo = g0.max(s);
-                    let hi = g1.min(e);
-                    if lo < hi {
-                        for gi in lo..hi {
-                            pack_row(r[1] + (gi - s) as u32, r[0], r[2]);
-                        }
-                    }
-                }
-            });
-        } else {
-            for &(_, _, r) in &prefix {
-                for y in r[1]..r[3] {
-                    pack_row(y, r[0], r[2]);
-                }
-            }
+        if pending & PACK_CH_NORMAL == 0 {
+            images.normal = None;
         }
-        (rects.len() as u32, out_ch_mask)
+        if pending & PACK_CH_EMISSIVE == 0 {
+            images.emissive = None;
+        }
+        let packed = texture_pack::pack(&self.composite, (w, h), &rects, &mut images, false);
+        let mut channels = packed.iter().fold(0, |all, (_, changed)| all | changed);
+        // Callers pack custom channels over the same rectangles, and one of those goes into the first image.
+        if self.custom_channels.is_empty() {
+            let mut changed = DirtyTileGrid::new(w, h);
+            packed.iter().filter(|(_, changed)| *changed != 0).for_each(|([x, y, ..], _)| changed.mark_pixel(*x, *y));
+            changed.collect_merged_rects(&mut rects);
+        } else if !rects.is_empty() {
+            channels |= PACK_CH_BASE;
+        }
+        texture_pack::join(&mut rects, out_rects.len());
+        for (out, [x0, y0, x1, y1]) in out_rects.iter_mut().zip(&rects) {
+            *out = [*x0, h - y1, x1 - x0, y1 - y0];
+        }
+        (rects.len() as u32, channels)
     }
 
     /// Packs registered OpenPBR secondary-lobe custom channels (`Coat`, `Coat Roughness`, `Sheen`/`Fuzz`, `Subsurface`)
@@ -7475,31 +7275,6 @@ fn resample_nearest(src: &Tex2D, nw: u32, nh: u32) -> Tex2D {
         .map(|(x, y)| src.data[at(y, src.height, nh) * src.width as usize + at(x, src.width, nw)])
         .collect();
     Tex2D { width: nw, height: nh, data }
-}
-
-const SRGB_LUT_MAX: usize = 4096;
-
-fn linear_to_srgb_lut() -> &'static [u8; SRGB_LUT_MAX + 1] {
-    static LUT: std::sync::OnceLock<[u8; SRGB_LUT_MAX + 1]> = std::sync::OnceLock::new();
-    LUT.get_or_init(|| {
-        let mut table = [0u8; SRGB_LUT_MAX + 1];
-        for (i, slot) in table.iter_mut().enumerate() {
-            let x = i as f32 / SRGB_LUT_MAX as f32;
-            let s = if x <= 0.003_130_8 {
-                x * 12.92
-            } else {
-                1.055 * x.powf(1.0 / 2.4) - 0.055
-            };
-            *slot = (s * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
-        }
-        table
-    })
-}
-
-#[inline]
-fn linear_to_srgb_lut_u8(lut: &[u8; SRGB_LUT_MAX + 1], v: f32) -> u32 {
-    let idx = (v.clamp(0.0, 1.0) * SRGB_LUT_MAX as f32 + 0.5) as usize;
-    lut[idx.min(SRGB_LUT_MAX)] as u32
 }
 
 #[inline]
