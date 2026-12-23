@@ -5,7 +5,7 @@
 
 use crate::material_graph::{LayerBlendMode, MeshMapKind, PbrTextureSet, Tex2D, blend_layer_rgba_ex, blend_normal_rnm, eval_blend};
 use crate::material_layers::{
-    AnchorSnapshot, ChannelBlendOverrides, CustomChannelSpec, MaterialLayer, MaterialLayerKind, PbrChannelMask, PbrPlanes,
+    AnchorSnapshot, ChannelBlendOverrides, CustomChannelSpec, LayerFilter, MaterialLayer, MaterialLayerKind, PbrChannelMask, PbrPlanes,
 };
 use crate::fill_maps::{FillSampler, FillTexel};
 use crate::paint_tile_engine::{
@@ -435,17 +435,7 @@ impl Piece {
                     self.blend_maps(maps, None, layer, view, mask, rules);
                 }
             }
-            MaterialLayerKind::Adjustment { filter } => {
-                let mask = mask.map(|mask| crop(mask, rect));
-                // A channel outside the gate is not composited anew, so it is adjusted already.
-                for (group, first) in [(Group::Base, BASE), (Group::Roughness, ROUGHNESS), (Group::Height, HEIGHT)] {
-                    if rules.on[group as usize] {
-                        let below = self.texture(first);
-                        let filtered = filter.apply(&below);
-                        self.set_texture(first, &eval_blend(&below, &filtered, mask.as_ref(), layer.blend_mode, layer.opacity));
-                    }
-                }
-            }
+            MaterialLayerKind::Adjustment { filter } => self.adjust(filter, layer, mask, &rules),
             MaterialLayerKind::Group { children, pass_through: true } => {
                 children.iter().for_each(|child| self.blend_layer(child, view, anchors));
             }
@@ -455,6 +445,48 @@ impl Piece {
                 self.blend_piece(&inner, layer, view, mask, &rules);
             }
         }
+    }
+
+    /// Runs a filter over what lies below.
+    fn adjust(&mut self, filter: &LayerFilter, layer: &MaterialLayer, mask: Option<&MaskPlane>, rules: &Rules) {
+        // A channel outside the gate is not composited anew, so it is adjusted already.
+        let adjusted = [(Group::Base, BASE), (Group::Roughness, ROUGHNESS), (Group::Height, HEIGHT)];
+        let adjusted = adjusted.into_iter().filter(|(group, _)| rules.on[*group as usize]);
+        if !filter.runs_on_lanes() {
+            let mask = mask.map(|mask| crop(mask, self.rect));
+            for (_, first) in adjusted {
+                let below = self.texture(first);
+                let filtered = filter.apply(&below);
+                self.set_texture(first, &eval_blend(&below, &filtered, mask.as_ref(), layer.blend_mode, layer.opacity));
+            }
+            return;
+        }
+        let mut rules = Rules { on: [false; GROUPS], mode: [layer.blend_mode; GROUPS], opacity: [layer.opacity; GROUPS], hdr: false };
+        adjusted.for_each(|(group, _)| rules.on[group as usize] = true);
+        rules.on[Group::Opacity as usize] = rules.on[Group::Base as usize];
+        self.for_spans(|span, row, source| {
+            let len = row.len;
+            source.weigh_evenly(&rules, mask.map(|mask| mask.row(span.y, span.x0, span.x1)), len);
+            let below = row.planes::<PLANES>(0);
+            if rules.on[Group::Base as usize] {
+                for k in 0..3 {
+                    source.planes[BASE + k][..len].copy_from_slice(below[BASE + k]);
+                }
+                let [r, g, b, opacity, ..] = &mut source.planes;
+                filter.apply_lanes([&mut r[..len], &mut g[..len], &mut b[..len]]);
+                opacity[..len].fill(1.0);
+                for group in [Group::Base, Group::Opacity] {
+                    source.weights[group as usize][..len].iter_mut().zip(&*below[OPACITY]).for_each(|(w, own)| *w *= own);
+                }
+            }
+            for (group, plane) in [(Group::Roughness, ROUGHNESS), (Group::Height, HEIGHT)] {
+                if rules.on[group as usize] {
+                    source.planes[plane][..len].copy_from_slice(below[plane]);
+                    filter.apply_gray_lane(&mut source.planes[plane][..len]);
+                }
+            }
+            row.blend(source, &rules);
+        });
     }
 
     fn blend_fill(&mut self, layer: &MaterialLayer, view: &StackView, mask: Option<&MaskPlane>, rules: Rules) {
@@ -479,6 +511,29 @@ impl Piece {
         let rules = if maps.is_some() { rules.off(&[Group::Opacity]) } else { rules.off(&[Group::Opacity, Group::Normal, Group::Ao]) };
         let sampler = fill_sampler(layer, view);
         let direct = sampler.as_ref().filter(|_| layer.filters.is_empty());
+        if let Some(sampler) = direct.filter(|sampler| sampler.runs_on_rows()) {
+            // Packed maps have no normals.
+            let flat = || {
+                let mut source = Source::new();
+                source.planes[NORMAL..EMISSIVE].iter_mut().zip([0.5, 0.5, 1.0]).for_each(|(lane, value)| lane.fill(value));
+                source
+            };
+            self.for_spans_from(flat, |span, row, source| {
+                let mask = mask_row(span);
+                let shows = |s: usize| mask.is_none_or(|mask| mask[s][0] > FAINT);
+                if !(0..row.len).any(shows) {
+                    return;
+                }
+                sampler.row(span.y, span.x0, row.len, shows, |s, [[r, g, b, _], [ao, roughness, metallic, height], [er, eg, eb, _]]| {
+                    source.set(BASE, s, [r, g, b]);
+                    source.set(METALLIC, s, [metallic, roughness, height, ao]);
+                    source.set(EMISSIVE, s, [er, eg, eb]);
+                });
+                source.weigh_evenly(&rules, mask, row.len);
+                row.blend(source, &rules);
+            });
+            return;
+        }
         let width = view.size.0 as usize;
         self.for_spans(|span, row, source| {
             let mask = mask_row(span);
@@ -846,7 +901,7 @@ pub(crate) fn fill_below(layers: &mut [MaterialLayer], cache: &mut BelowLayerCac
         if !cache.valid_tiles.is_tile_dirty(column, row) {
             cache.valid_tiles.mark_tile(column, row);
             missing.mark_tile(column, row);
-            slots.push((column, row, std::mem::take(&mut cache.tiles[(row * cache.cols + column) as usize]).unwrap_or_default()));
+            slots.push((column, row, std::mem::take(&mut cache.tiles[(row * cache.cols + column) as usize])));
         }
     }
     if slots.is_empty() {
@@ -861,15 +916,16 @@ pub(crate) fn fill_below(layers: &mut [MaterialLayer], cache: &mut BelowLayerCac
     let tiles = slots.as_mut_ptr() as usize;
     parallel_for(slots.len(), 1, |from, to| {
         // SAFETY: each slot is given to one thread, and `slots` outlives the loop.
-        let slots = unsafe { std::slice::from_raw_parts_mut((tiles as *mut (u32, u32, Box<BelowTile>)).add(from), to - from) };
+        let slots = unsafe { std::slice::from_raw_parts_mut((tiles as *mut (u32, u32, Option<Box<BelowTile>>)).add(from), to - from) };
         for (column, row, tile) in slots {
             let (x, y) = (*column << DIRTY_TILE_SHIFT, *row << DIRTY_TILE_SHIFT);
             let mut piece = Piece::ground([x, y, (x + DIRTY_TILE_SIZE).min(w), (y + DIRTY_TILE_SIZE).min(h)], view);
             piece.blend_layers(layers, view);
-            piece.to_below(tile);
+            // Allocated here, so that threads share the work of getting fresh memory.
+            piece.to_below(tile.get_or_insert_with(BelowTile::blank));
         }
     });
     for (column, row, tile) in slots {
-        cache.tiles[(row * cache.cols + column) as usize] = Some(tile);
+        cache.tiles[(row * cache.cols + column) as usize] = tile;
     }
 }

@@ -30,6 +30,7 @@ pub use crate::mesh_bake::{
 };
 use crate::fill_maps::{FillMaps, PackedPbrMaps};
 use crate::material_graph::{
+    histogram_scan_range, levels_lane, shift_hsl,
     ColorDepth, ColorSpace, LayerBlendMode, MaterialGraph, MeshMapKind, PbrTextureSet,
     SlopeBlurMode, Tex2D, blend_layer_rgba_ex, blend_normal_rnm, eval_gaussian_blur,
     eval_gradient_map, eval_height_to_normal_and_blend_rnm_rects_masked, eval_histogram_scan, eval_hsl,
@@ -595,6 +596,34 @@ impl LayerFilter {
         match self {
             Self::Levels { .. } | Self::HistogramScan { .. } | Self::Hsl { .. } | Self::GradientMap { .. } | Self::Invert => true,
             Self::Blur { .. } | Self::SlopeBlur { .. } | Self::Sharpen { .. } => false,
+        }
+    }
+
+    /// Whether [`Self::apply_lanes`] and [`Self::apply_gray_lane`] can stand in for [`Self::apply`].
+    pub(crate) fn runs_on_lanes(&self) -> bool {
+        matches!(self, Self::Levels { .. } | Self::HistogramScan { .. } | Self::Hsl { .. } | Self::Invert)
+    }
+
+    /// Filters colors given as one slice per channel.
+    pub(crate) fn apply_lanes(&self, lanes: [&mut [f32]; 3]) {
+        match self {
+            Self::Hsl { hue_shift, saturation, lightness } => shift_hsl(lanes, *hue_shift, *saturation, *lightness),
+            _ => lanes.into_iter().for_each(|lane| self.apply_gray_lane(lane)),
+        }
+    }
+
+    pub(crate) fn apply_gray_lane(&self, lane: &mut [f32]) {
+        match self {
+            Self::Levels { in_low, in_mid, in_high, out_low, out_high } => {
+                levels_lane(lane, *in_low, *in_mid, *in_high, *out_low, *out_high);
+            }
+            Self::HistogramScan { position, contrast } => {
+                let (low, high) = histogram_scan_range(*position, *contrast);
+                levels_lane(lane, low, 1.0, high, 0.0, 1.0);
+            }
+            Self::Hsl { lightness, .. } => lane.iter_mut().for_each(|v| *v = (*v + lightness).clamp(0.0, 1.0)),
+            Self::Invert => lane.iter_mut().for_each(|v| *v = 1.0 - *v),
+            _ => unreachable!("see runs_on_lanes"),
         }
     }
 

@@ -691,6 +691,33 @@ pub fn hsl_to_rgb(hsl: [f32; 3]) -> [f32; 3] {
     [hue2rgb(h + 1.0 / 3.0), hue2rgb(h), hue2rgb(h - 1.0 / 3.0)]
 }
 
+/// Shifts the hue and saturation of colors, like [`eval_hsl`], without branches so that it runs on several at once.
+pub(crate) fn shift_hsl([r, g, b]: [&mut [f32]; 3], hue_shift: f32, saturation: f32, lightness: f32) {
+    let wrap = |v: f32| v - v.floor();
+    for ((r, g), b) in r.iter_mut().zip(g).zip(b) {
+        let (mx, mn) = (r.max(*g).max(*b), r.min(*g).min(*b));
+        let (l, d) = (0.5 * (mx + mn), mx - mn);
+        let gray = d < 1e-6;
+        let span = if gray { 1.0 } else { d };
+        let s = span / (if l > 0.5 { 2.0 - mx - mn } else { mx + mn }).max(1e-6);
+        let from_red = (*g - *b) / span + if *g < *b { 6.0 } else { 0.0 };
+        let from_green = (*b - *r) / span + 2.0;
+        let from_blue = (*r - *g) / span + 4.0;
+        let sector = if (mx - *g).abs() < 1e-6 { from_green } else { from_blue };
+        let sector = if (mx - *r).abs() < 1e-6 { from_red } else { sector };
+        let h = wrap(wrap(sector * (1.0 / 6.0)) + hue_shift);
+        let s = if gray { 0.0 } else { (s.clamp(0.0, 1.0) * saturation).clamp(0.0, 1.0) };
+        let l = (if gray { l } else { l.clamp(0.0, 1.0) } + lightness).clamp(0.0, 1.0);
+        let q = if l < 0.5 { l * (1.0 + s) } else { l + s - l * s };
+        let p = 2.0 * l - q;
+        let channel = |t: f32| {
+            let t = wrap(t);
+            p + (q - p) * (6.0 * t).min(4.0 - 6.0 * t).clamp(0.0, 1.0)
+        };
+        (*r, *g, *b) = (channel(h + 1.0 / 3.0), channel(h), channel(h - 1.0 / 3.0));
+    }
+}
+
 /// Reoriented Normal Mapping (RNM) blending two `[0, 1]` tangent-space normal maps with `opacity`.
 #[inline]
 pub fn blend_normal_rnm(base: [f32; 4], top: [f32; 4], opacity: f32) -> [f32; 4] {
@@ -1998,12 +2025,31 @@ pub fn eval_levels(src: &Tex2D, in_low: f32, in_mid: f32, in_high: f32, out_low:
 
 /// Iconic Substance Designer **Histogram Scan** (`position` = threshold center, `contrast` = crispness in `[0, 1]`).
 pub fn eval_histogram_scan(src: &Tex2D, position: f32, contrast: f32) -> Tex2D {
+    let (low, high) = histogram_scan_range(position, contrast);
+    eval_levels(src, low, 1.0, high, 0.0, 1.0)
+}
+
+/// The input levels that a histogram scan stretches to black and white.
+pub(crate) fn histogram_scan_range(position: f32, contrast: f32) -> (f32, f32) {
     let pos = position.clamp(0.0, 1.0);
     let con = contrast.clamp(0.0, 0.999);
     let half = (1.0 - con) * 0.5;
     let lo = (1.0 - pos) - half;
     let hi = (1.0 - pos) + half;
-    eval_levels(src, lo, 1.0, hi.max(lo + 1e-4), 0.0, 1.0)
+    (lo, hi.max(lo + 1e-4))
+}
+
+/// [`eval_levels`] for one channel.
+pub(crate) fn levels_lane(lane: &mut [f32], in_low: f32, in_mid: f32, in_high: f32, out_low: f32, out_high: f32) {
+    let inv_span = 1.0 / (in_high - in_low).max(1e-5);
+    let gamma = 1.0 / in_mid.clamp(0.05, 10.0);
+    let level = |v: f32| ((v - in_low) * inv_span).clamp(0.0, 1.0);
+    let stretch = |v: f32| (out_low + (out_high - out_low) * v).clamp(0.0, 1.0);
+    if gamma == 1.0 {
+        lane.iter_mut().for_each(|v| *v = stretch(level(*v)));
+    } else {
+        lane.iter_mut().for_each(|v| *v = stretch(level(*v).powf(gamma)));
+    }
 }
 
 pub fn eval_histogram_range(src: &Tex2D, range: f32, position: f32) -> Tex2D {
@@ -3493,4 +3539,26 @@ pub fn eval_height_blend(colors: [&Tex2D; 2], heights: [&Tex2D; 2], balance: f32
 
 pub fn eval_normal_combine(base: &Tex2D, detail: &Tex2D, opacity: f32) -> Tex2D {
     combine_pixels(base, |i| blend_normal_rnm(base.data[i], detail.data[i], opacity))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Tex2D, eval_hsl, shift_hsl};
+
+    #[test]
+    fn hsl_shift_of_many_colors_equals_one_at_a_time() {
+        let steps = [0.0, 1e-7, 0.2, 0.499, 0.5, 0.73, 1.0];
+        let colors: Vec<[f32; 3]> = (0..343).map(|i| [i / 49, i / 7 % 7, i % 7].map(|k| steps[k])).collect();
+        for (hue, saturation, lightness) in [(0.0, 1.0, 0.0), (0.2, 0.7, -0.1), (-0.4, 1.8, 0.3), (0.02, 1.1, 1.0)] {
+            for &color in &colors {
+                let [r, g, b] = color;
+                let expected = eval_hsl(&Tex2D::new(1, 1, [r, g, b, 1.0]), hue, saturation, lightness).data[0];
+                let mut out = color.map(|v| [v; 5]);
+                shift_hsl(out.each_mut().map(|lane| &mut lane[..]), hue, saturation, lightness);
+                for k in 0..3 {
+                    assert!((out[k][3] - expected[k]).abs() < 2e-5, "{color:?} {out:?} {expected:?}");
+                }
+            }
+        }
+    }
 }

@@ -543,9 +543,18 @@ impl Default for BelowTilePx {
 #[derive(Debug, Clone)]
 pub struct BelowTile(pub [BelowTilePx; 4096]);
 
-impl Default for BelowTile {
-    fn default() -> Self {
-        Self([BelowTilePx::default(); 4096])
+impl BelowTile {
+    /// A tile of zeros that never passes through the stack.
+    pub fn blank() -> Box<Self> {
+        // SAFETY: the memory has the size and alignment of a tile, and zeros are valid numbers.
+        unsafe {
+            let layout = std::alloc::Layout::new::<Self>();
+            let tile = std::alloc::alloc_zeroed(layout).cast::<Self>();
+            if tile.is_null() {
+                std::alloc::handle_alloc_error(layout);
+            }
+            Box::from_raw(tile)
+        }
     }
 }
 

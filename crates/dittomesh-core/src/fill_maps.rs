@@ -87,8 +87,11 @@ impl PackedPbrMaps {
 
     #[inline]
     fn base_at(&self, i: usize) -> [f32; 4] {
-        static SRGB_TO_LINEAR: OnceLock<[f32; 256]> = OnceLock::new();
-        let lut = SRGB_TO_LINEAR.get_or_init(|| std::array::from_fn(|i| (i as f32 / 255.0).powf(2.2)));
+        self.base_with(srgb_to_linear(), i)
+    }
+
+    #[inline]
+    fn base_with(&self, lut: &[f32; 256], i: usize) -> [f32; 4] {
         let px = self.base[i];
         [lut[(px >> 16 & 0xFF) as usize], lut[(px >> 8 & 0xFF) as usize], lut[(px & 0xFF) as usize], 1.0]
     }
@@ -107,20 +110,40 @@ impl PackedPbrMaps {
     /// Bilinear and wrapping, like [`Tex2D::sample_wrap`].
     #[inline]
     fn sample_wrap(&self, u: f32, v: f32) -> [[f32; 4]; 3] {
-        let fu = u.rem_euclid(1.0) * self.width as f32 - 0.5;
-        let fv = v.rem_euclid(1.0) * self.height as f32 - 0.5;
-        let (x0, y0) = (fu.floor() as i32, fv.floor() as i32);
-        let (tx, ty) = (fu - x0 as f32, fv - y0 as f32);
-        let index = |x: i32, y: i32| {
-            y.rem_euclid(self.height as i32) as usize * self.width as usize + x.rem_euclid(self.width as i32) as usize
-        };
-        let taps = [index(x0, y0), index(x0 + 1, y0), index(x0, y0 + 1), index(x0 + 1, y0 + 1)];
+        let (left, right, tx) = neighbors(u, self.width);
+        let (top, bottom, ty) = neighbors(v, self.height);
+        let (upper, lower) = (top * self.width as usize, bottom * self.width as usize);
+        let lut = srgb_to_linear();
+        // Maps as detailed as the texture are read texel by texel.
+        if tx == 0.0 && ty == 0.0 {
+            let i = upper + left;
+            return [self.base_with(lut, i), self.aorm_at(i), self.emissive_at(i)];
+        }
+        let taps = [upper + left, upper + right, lower + left, lower + right];
         [
-            bilinear(taps.map(|i| self.base_at(i)), tx, ty),
+            bilinear(taps.map(|i| self.base_with(lut, i)), tx, ty),
             if self.aorm.is_empty() { self.aorm_at(0) } else { bilinear(taps.map(|i| self.aorm_at(i)), tx, ty) },
             if self.emissive.is_empty() { self.emissive_at(0) } else { bilinear(taps.map(|i| self.emissive_at(i)), tx, ty) },
         ]
     }
+}
+
+fn srgb_to_linear() -> &'static [f32; 256] {
+    static LUT: OnceLock<[f32; 256]> = OnceLock::new();
+    LUT.get_or_init(|| std::array::from_fn(|i| (i as f32 / 255.0).powf(2.2)))
+}
+
+/// The texels on both sides of a coordinate that repeats from 0 to 1, and how far it lies towards the second one.
+#[inline]
+fn neighbors(coordinate: f32, size: u32) -> (usize, usize, f32) {
+    // Same as `rem_euclid(1.0)`, which is a slow library call.
+    let wrapped = if (0.0..1.0).contains(&coordinate) { coordinate } else { coordinate.rem_euclid(1.0) };
+    let at = wrapped * size as f32 - 0.5;
+    let below = at.floor();
+    let first = below as i32;
+    let last = size as i32 - 1;
+    let wrap = |i: i32| if i < 0 { last } else if i > last { i - last - 1 } else { i } as usize;
+    (wrap(first), wrap(first + 1), at - below)
 }
 
 #[inline]
@@ -264,29 +287,76 @@ impl<'a> FillSampler<'a> {
 
     #[inline]
     fn source(&self, i: usize) -> FillTexel {
-        let covered = if self.projection == ProjectionMode::Uv { None } else { self.position };
-        if let Some(p) = covered.map(|m| m.data[i]).filter(|p| p[3] >= 0.5) {
-            if self.projection == ProjectionMode::Triplanar {
+        if self.projection == ProjectionMode::Triplanar {
+            if let Some(p) = self.surface(i) {
                 return self.triplanar(i, p);
             }
-            let (u, v) = match self.projection {
-                ProjectionMode::Planar => (p[0], p[1]),
-                ProjectionMode::Cylindrical => ((p[2] - 0.5).atan2(p[0] - 0.5) / std::f32::consts::TAU + 0.5, p[1]),
-                _ => {
-                    let (dx, dy, dz) = (p[0] - 0.5, p[1] - 0.5, p[2] - 0.5);
-                    let r = (dx * dx + dy * dy + dz * dz).sqrt().max(1e-6);
-                    (
-                        dz.atan2(dx) / std::f32::consts::TAU + 0.5,
-                        (dy / r).clamp(-1.0, 1.0).asin() / std::f32::consts::PI + 0.5,
-                    )
-                }
-            };
-            return self.at(u, v);
         }
+        let (u, v) = self.projected(i).unwrap_or_else(|| {
+            let (tw, th) = self.tile;
+            self.centre((i % self.width) % tw, (i / self.width) % th)
+        });
+        self.at(u, v)
+    }
+
+    /// Where texel `i` lies on the object, if a projection needs that and the texel is on the surface.
+    #[inline]
+    fn surface(&self, i: usize) -> Option<[f32; 4]> {
+        let position = if self.projection == ProjectionMode::Uv { None } else { self.position };
+        position.map(|m| m.data[i]).filter(|p| p[3] >= 0.5)
+    }
+
+    /// The coordinates of a texel in a UDIM tile.
+    #[inline]
+    fn centre(&self, x: usize, y: usize) -> (f32, f32) {
         let (tw, th) = self.tile;
-        let x = (i % self.width) % tw;
-        let y = (i / self.width) % th;
-        self.at((x as f32 + 0.5) * (1.0 / tw as f32), (y as f32 + 0.5) * (1.0 / th as f32))
+        ((x as f32 + 0.5) * (1.0 / tw as f32), (y as f32 + 0.5) * (1.0 / th as f32))
+    }
+
+    /// The coordinates that a flat, cylindrical or spherical projection gives texel `i`.
+    #[inline]
+    fn projected(&self, i: usize) -> Option<(f32, f32)> {
+        let p = self.surface(i)?;
+        Some(match self.projection {
+            ProjectionMode::Uv | ProjectionMode::Triplanar => return None,
+            ProjectionMode::Planar => (p[0], p[1]),
+            ProjectionMode::Cylindrical => ((p[2] - 0.5).atan2(p[0] - 0.5) / std::f32::consts::TAU + 0.5, p[1]),
+            ProjectionMode::Spherical => {
+                let (dx, dy, dz) = (p[0] - 0.5, p[1] - 0.5, p[2] - 0.5);
+                let r = (dx * dx + dy * dy + dz * dz).sqrt().max(1e-6);
+                (
+                    dz.atan2(dx) / std::f32::consts::TAU + 0.5,
+                    (dy / r).clamp(-1.0, 1.0).asin() / std::f32::consts::PI + 0.5,
+                )
+            }
+        })
+    }
+
+    /// Whether [`Self::row`] gives the same as [`Self::texel`].
+    pub fn runs_on_rows(&self) -> bool {
+        let triplanar = self.projection == ProjectionMode::Triplanar && self.position.is_some();
+        matches!(self.maps, FillMaps::Packed(_)) && !triplanar
+    }
+
+    /// Samples the texels from column `x0` of row `y` on, and gives `write` those that it `wants`:
+    /// the base color, then AO, roughness, metallic and height, then the glow.
+    #[inline]
+    pub fn row(&self, y: usize, x0: usize, len: usize, wants: impl Fn(usize) -> bool, mut write: impl FnMut(usize, [[f32; 4]; 3])) {
+        let FillMaps::Packed(maps) = self.maps else { return };
+        let (tw, th) = self.tile;
+        let (mut x, tile_y) = (x0 % tw, y % th);
+        for s in 0..len {
+            if wants(s) {
+                let (u, v) = self.projected(y * self.width + x0 + s).unwrap_or_else(|| self.centre(x, tile_y));
+                let (u, v) = self.transform(u, v);
+                let [base, aorm, [r, g, b, _]] = sample_seamless(u, v, self.edge_blend, |u, v| maps.sample_wrap(u, v));
+                write(s, [base, aorm, [r + self.emissive[0], g + self.emissive[1], b + self.emissive[2], 1.0]]);
+            }
+            x += 1;
+            if x == tw {
+                x = 0;
+            }
+        }
     }
 
     #[inline]
