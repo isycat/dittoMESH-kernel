@@ -1,0 +1,427 @@
+//! Material maps of a Fill layer, and how they are laid over a texture set.
+
+use crate::material_graph::{MeshMapKind, PbrTextureSet, Tex2D};
+use crate::material_layers::{ProjectionMode, smoothstep01};
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
+
+/// Maps as an editor hands them over: 12 bytes per texel at most, decoded where they are sampled.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackedPbrMaps {
+    pub width: u32,
+    pub height: u32,
+    /// `0x__RRGGBB` in sRGB.
+    pub(crate) base: Vec<u32>,
+    /// Height, AO, roughness and metallic from the top byte down. Empty for a neutral material.
+    pub(crate) aorm: Vec<u32>,
+    /// `0x__RRGGBB`, linear. Empty without a glow.
+    pub(crate) emissive: Vec<u32>,
+}
+
+/// The source maps of a Fill layer.
+#[derive(Debug, Clone)]
+pub enum FillMaps {
+    Float(Arc<PbrTextureSet>),
+    Packed(Arc<PackedPbrMaps>),
+}
+
+/// One sample of every channel.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FillTexel {
+    pub base_color: [f32; 4],
+    pub metallic: [f32; 4],
+    pub roughness: [f32; 4],
+    pub height: [f32; 4],
+    pub normal: [f32; 4],
+    pub ao: [f32; 4],
+    pub emissive: [f32; 4],
+}
+
+impl FillTexel {
+    #[inline]
+    pub fn of(set: &PbrTextureSet, i: usize) -> Self {
+        Self {
+            base_color: set.base_color.data[i],
+            metallic: set.metallic.data[i],
+            roughness: set.roughness.data[i],
+            height: set.height.data[i],
+            normal: set.normal.data[i],
+            ao: set.ao.data[i],
+            emissive: set.emissive.data[i],
+        }
+    }
+}
+
+impl PackedPbrMaps {
+    /// Copies maps of `width * height` texels. Returns nothing when a length doesn't fit.
+    pub fn new(width: u32, height: u32, base: &[i32], aorm: Option<&[i32]>, emissive: Option<&[i32]>) -> Option<Self> {
+        let count = (width as usize).checked_mul(height as usize)?;
+        let fits = |map: Option<&[i32]>| map.is_none_or(|m| m.len() == count);
+        if count == 0 || !fits(Some(base)) || !fits(aorm) || !fits(emissive) {
+            return None;
+        }
+        let copy = |map: &[i32]| map.iter().map(|&px| px as u32).collect::<Vec<u32>>();
+        let lit = emissive.filter(|m| m.iter().any(|px| px & 0x00FF_FFFF != 0));
+        Some(Self {
+            width,
+            height,
+            base: copy(base),
+            aorm: aorm.map(copy).unwrap_or_default(),
+            emissive: lit.map(copy).unwrap_or_default(),
+        })
+    }
+
+    pub fn to_pbr(&self) -> PbrTextureSet {
+        let mut set = PbrTextureSet::new(self.width, self.height);
+        for i in 0..self.base.len() {
+            let texel = expand([self.base_at(i), self.aorm_at(i), self.emissive_at(i)]);
+            set.base_color.data[i] = texel.base_color;
+            set.metallic.data[i] = texel.metallic;
+            set.roughness.data[i] = texel.roughness;
+            set.height.data[i] = texel.height;
+            set.ao.data[i] = texel.ao;
+            set.emissive.data[i] = texel.emissive;
+        }
+        set
+    }
+
+    #[inline]
+    fn base_at(&self, i: usize) -> [f32; 4] {
+        static SRGB_TO_LINEAR: OnceLock<[f32; 256]> = OnceLock::new();
+        let lut = SRGB_TO_LINEAR.get_or_init(|| std::array::from_fn(|i| (i as f32 / 255.0).powf(2.2)));
+        let px = self.base[i];
+        [lut[(px >> 16 & 0xFF) as usize], lut[(px >> 8 & 0xFF) as usize], lut[(px & 0xFF) as usize], 1.0]
+    }
+
+    /// AO, roughness, metallic and height.
+    #[inline]
+    fn aorm_at(&self, i: usize) -> [f32; 4] {
+        self.aorm.get(i).map_or([1.0, 0.5, 0.0, 0.5], |px| [byte(px >> 16), byte(px >> 8), byte(*px), byte(px >> 24)])
+    }
+
+    #[inline]
+    fn emissive_at(&self, i: usize) -> [f32; 4] {
+        self.emissive.get(i).map_or(PbrTextureSet::DEFAULT_EMISSIVE, |px| [byte(px >> 16), byte(px >> 8), byte(*px), 1.0])
+    }
+
+    /// Bilinear and wrapping, like [`Tex2D::sample_wrap`].
+    #[inline]
+    fn sample_wrap(&self, u: f32, v: f32) -> [[f32; 4]; 3] {
+        let fu = u.rem_euclid(1.0) * self.width as f32 - 0.5;
+        let fv = v.rem_euclid(1.0) * self.height as f32 - 0.5;
+        let (x0, y0) = (fu.floor() as i32, fv.floor() as i32);
+        let (tx, ty) = (fu - x0 as f32, fv - y0 as f32);
+        let index = |x: i32, y: i32| {
+            y.rem_euclid(self.height as i32) as usize * self.width as usize + x.rem_euclid(self.width as i32) as usize
+        };
+        let taps = [index(x0, y0), index(x0 + 1, y0), index(x0, y0 + 1), index(x0 + 1, y0 + 1)];
+        [
+            bilinear(taps.map(|i| self.base_at(i)), tx, ty),
+            if self.aorm.is_empty() { self.aorm_at(0) } else { bilinear(taps.map(|i| self.aorm_at(i)), tx, ty) },
+            if self.emissive.is_empty() { self.emissive_at(0) } else { bilinear(taps.map(|i| self.emissive_at(i)), tx, ty) },
+        ]
+    }
+}
+
+#[inline]
+fn bilinear([c00, c10, c01, c11]: [[f32; 4]; 4], tx: f32, ty: f32) -> [f32; 4] {
+    std::array::from_fn(|k| {
+        let a = c00[k] + (c10[k] - c00[k]) * tx;
+        let b = c01[k] + (c11[k] - c01[k]) * tx;
+        a + (b - a) * ty
+    })
+}
+
+#[inline]
+fn byte(v: u32) -> f32 {
+    (v & 0xFF) as f32 * (1.0 / 255.0)
+}
+
+fn expand([base_color, [ao, roughness, metallic, height], emissive]: [[f32; 4]; 3]) -> FillTexel {
+    let gray = |v: f32| [v, v, v, 1.0];
+    FillTexel {
+        base_color,
+        metallic: gray(metallic),
+        roughness: gray(roughness),
+        height: gray(height),
+        normal: PbrTextureSet::DEFAULT_NORMAL,
+        ao: gray(ao),
+        emissive,
+    }
+}
+
+impl FillMaps {
+    pub fn size(&self) -> (u32, u32) {
+        match self {
+            Self::Float(set) => (set.base_color.width, set.base_color.height),
+            Self::Packed(maps) => (maps.width, maps.height),
+        }
+    }
+
+    /// These maps, when they are the same as `other` texel for texel.
+    pub(crate) fn same_packed(&self, other: &PackedPbrMaps) -> Option<&Arc<PackedPbrMaps>> {
+        match self {
+            Self::Packed(maps) if **maps == *other => Some(maps),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn sample(&self, u: f32, v: f32, edge_blend: f32) -> FillTexel {
+        match self {
+            Self::Packed(maps) => expand(sample_seamless(u, v, edge_blend, |u, v| maps.sample_wrap(u, v))),
+            Self::Float(set) => {
+                let at = |tex: &Tex2D| sample_seamless(u, v, edge_blend, |u, v| [tex.sample_wrap(u, v)])[0];
+                let or = |tex: &Tex2D, blank| if tex.data.is_empty() { blank } else { at(tex) };
+                FillTexel {
+                    base_color: at(&set.base_color),
+                    metallic: at(&set.metallic),
+                    roughness: at(&set.roughness),
+                    height: at(&set.height),
+                    normal: or(&set.normal, PbrTextureSet::DEFAULT_NORMAL),
+                    ao: or(&set.ao, PbrTextureSet::DEFAULT_AO),
+                    emissive: at(&set.emissive),
+                }
+            }
+        }
+    }
+}
+
+/// Samples `N` textures at once and blends across the borders of the repeating tile.
+#[inline]
+pub(crate) fn sample_seamless<const N: usize>(
+    u: f32,
+    v: f32,
+    edge_blend: f32,
+    sample: impl Fn(f32, f32) -> [[f32; 4]; N],
+) -> [[f32; 4]; N] {
+    if edge_blend <= 1e-4 {
+        return sample(u, v);
+    }
+    let b = edge_blend.clamp(0.0, 0.45);
+    let fu = u.rem_euclid(1.0);
+    let fv = v.rem_euclid(1.0);
+    let du = fu.min(1.0 - fu);
+    let dv = fv.min(1.0 - fv);
+    let wu = if du < b { 0.5 * (1.0 - smoothstep01(du / b)) } else { 0.0 };
+    let wv = if dv < b { 0.5 * (1.0 - smoothstep01(dv / b)) } else { 0.0 };
+    let c00 = sample(fu, fv);
+    if wu <= 1e-5 && wv <= 1e-5 {
+        return c00;
+    }
+    let c10 = if wu > 1e-5 { sample(fu + 0.5, fv) } else { c00 };
+    let c01 = if wv > 1e-5 { sample(fu, fv + 0.5) } else { c00 };
+    let c11 = if wu > 1e-5 && wv > 1e-5 { sample(fu + 0.5, fv + 0.5) } else { c00 };
+    std::array::from_fn(|n| {
+        std::array::from_fn(|k| {
+            let a = c00[n][k] * (1.0 - wu) + c10[n][k] * wu;
+            let c = c01[n][k] * (1.0 - wu) + c11[n][k] * wu;
+            a * (1.0 - wv) + c * wv
+        })
+    })
+}
+
+/// Lays [`FillMaps`] over the texels of a stack with a layer's projection and UV transform.
+pub(crate) struct FillSampler<'a> {
+    pub maps: &'a FillMaps,
+    pub projection: ProjectionMode,
+    pub position: Option<&'a Tex2D>,
+    pub world_normal: Option<&'a Tex2D>,
+    pub tiling: f32,
+    pub rotation: (f32, f32),
+    pub offset: [f32; 2],
+    pub hardness: f32,
+    pub edge_blend: f32,
+    pub emissive: [f32; 3],
+    pub width: usize,
+    /// Texels of one UDIM tile.
+    pub tile: (usize, usize),
+}
+
+impl<'a> FillSampler<'a> {
+    pub fn mesh_maps(maps: &'a HashMap<MeshMapKind, Tex2D>) -> (Option<&'a Tex2D>, Option<&'a Tex2D>) {
+        (maps.get(&MeshMapKind::Position), maps.get(&MeshMapKind::WorldNormal))
+    }
+
+    #[inline]
+    fn transform(&self, u: f32, v: f32) -> (f32, f32) {
+        let (sin, cos) = self.rotation;
+        let (cu, cv) = (u - 0.5, v - 0.5);
+        (
+            (cu * cos - cv * sin) * self.tiling + 0.5 + self.offset[0],
+            (cu * sin + cv * cos) * self.tiling + 0.5 + self.offset[1],
+        )
+    }
+
+    /// The material at texel `i` of the stack.
+    #[inline]
+    pub fn texel(&self, i: usize) -> FillTexel {
+        let mut texel = self.source(i);
+        let [r, g, b, _] = texel.emissive;
+        texel.emissive = [r + self.emissive[0], g + self.emissive[1], b + self.emissive[2], 1.0];
+        texel
+    }
+
+    #[inline]
+    fn source(&self, i: usize) -> FillTexel {
+        let covered = if self.projection == ProjectionMode::Uv { None } else { self.position };
+        if let Some(p) = covered.map(|m| m.data[i]).filter(|p| p[3] >= 0.5) {
+            if self.projection == ProjectionMode::Triplanar {
+                return self.triplanar(i, p);
+            }
+            let (u, v) = match self.projection {
+                ProjectionMode::Planar => (p[0], p[1]),
+                ProjectionMode::Cylindrical => ((p[2] - 0.5).atan2(p[0] - 0.5) / std::f32::consts::TAU + 0.5, p[1]),
+                _ => {
+                    let (dx, dy, dz) = (p[0] - 0.5, p[1] - 0.5, p[2] - 0.5);
+                    let r = (dx * dx + dy * dy + dz * dz).sqrt().max(1e-6);
+                    (
+                        dz.atan2(dx) / std::f32::consts::TAU + 0.5,
+                        (dy / r).clamp(-1.0, 1.0).asin() / std::f32::consts::PI + 0.5,
+                    )
+                }
+            };
+            return self.at(u, v);
+        }
+        let (tw, th) = self.tile;
+        let x = (i % self.width) % tw;
+        let y = (i / self.width) % th;
+        self.at((x as f32 + 0.5) * (1.0 / tw as f32), (y as f32 + 0.5) * (1.0 / th as f32))
+    }
+
+    #[inline]
+    fn at(&self, u: f32, v: f32) -> FillTexel {
+        let (u, v) = self.transform(u, v);
+        self.maps.sample(u, v, self.edge_blend)
+    }
+
+    fn triplanar(&self, i: usize, p: [f32; 4]) -> FillTexel {
+        let n = self.world_normal.map_or([0.0, 1.0, 0.0], |m| {
+            let n = m.data[i];
+            [n[0] * 2.0 - 1.0, n[1] * 2.0 - 1.0, n[2] * 2.0 - 1.0]
+        });
+        let [wx, wy, wz] = n.map(|c| c.abs().powf(self.hardness));
+        let inv = 1.0 / (wx + wy + wz).max(1e-6);
+        let (x, y, z) = (self.at(p[2], p[1]), self.at(p[0], p[2]), self.at(p[0], p[1]));
+        let mix = |channel: fn(&FillTexel) -> [f32; 4]| {
+            let (x, y, z) = (channel(&x), channel(&y), channel(&z));
+            let at = |k: usize| (x[k] * wx + y[k] * wy + z[k] * wz) * inv;
+            [at(0), at(1), at(2), 1.0]
+        };
+        FillTexel {
+            base_color: mix(|t| t.base_color),
+            metallic: mix(|t| t.metallic),
+            roughness: mix(|t| t.roughness),
+            height: mix(|t| t.height),
+            normal: mix(|t| t.normal),
+            ao: mix(|t| t.ao),
+            emissive: mix(|t| t.emissive),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::material_layers::{LayerFilter, MaterialLayerKind, MaterialLayerStack};
+
+    const SIZE: u32 = 32;
+
+    fn packed() -> PackedPbrMaps {
+        let noise = |seed: u32| (0..SIZE * SIZE).map(move |i| (i.wrapping_mul(2_654_435_761) ^ seed).wrapping_mul(0x9E37_79B1) as i32);
+        let [base, aorm, emissive] = [1, 2, 3].map(|seed| noise(seed).collect::<Vec<i32>>());
+        PackedPbrMaps::new(SIZE, SIZE, &base, Some(&aorm), Some(&emissive)).unwrap()
+    }
+
+    fn stack_with(projection: ProjectionMode, edge_blend: f32, set_maps: impl Fn(&mut MaterialLayerStack, u32)) -> MaterialLayerStack {
+        let mut stack = MaterialLayerStack::new(96, 96);
+        let ramp = |a: usize, b: usize| {
+            let mut tex = Tex2D::new(96, 96, [0.0; 4]);
+            for (i, px) in tex.data.iter_mut().enumerate() {
+                *px = [(i % a) as f32 / a as f32, (i / b) as f32 / 96.0, (i % 7) as f32 / 7.0, f32::from(i % 11 != 0)];
+            }
+            tex
+        };
+        stack.mesh_maps.insert(MeshMapKind::Position, ramp(96, 96));
+        stack.mesh_maps.insert(MeshMapKind::WorldNormal, ramp(50, 100));
+        let id = stack.add_fill_layer("Fill", [0.5, 0.5, 0.5, 1.0], 0.0, 0.5, 0.5);
+        set_maps(&mut stack, id);
+        let layer = stack.get_layer_mut(id).unwrap();
+        layer.projection = projection;
+        layer.projection_tiling = 2.7;
+        layer.tile_edge_blend = edge_blend;
+        layer.uv_rotation_rad = 0.4;
+        layer.uv_offset = [0.1, 0.3];
+        stack.evaluate_full();
+        stack
+    }
+
+    fn assert_same(a: &MaterialLayerStack, b: &MaterialLayerStack, what: &str) {
+        let (a, b) = (&a.composite, &b.composite);
+        for (a, b) in [
+            (&a.base_color, &b.base_color),
+            (&a.metallic, &b.metallic),
+            (&a.roughness, &b.roughness),
+            (&a.height, &b.height),
+            (&a.normal, &b.normal),
+            (&a.ao, &b.ao),
+            (&a.emissive, &b.emissive),
+        ] {
+            assert!(a.data == b.data, "{what}");
+        }
+    }
+
+    #[test]
+    fn packed_maps_look_exactly_like_float_maps_in_every_projection() {
+        for projection in [
+            ProjectionMode::Uv,
+            ProjectionMode::Triplanar,
+            ProjectionMode::Planar,
+            ProjectionMode::Cylindrical,
+            ProjectionMode::Spherical,
+        ] {
+            for edge_blend in [0.0, 0.2] {
+                let small = stack_with(projection, edge_blend, |s, id| assert!(s.set_fill_packed_maps(id, packed())));
+                let float = stack_with(projection, edge_blend, |s, id| assert!(s.set_fill_pbr_maps(id, Some(packed().to_pbr()))));
+                let whole = stack_with(projection, edge_blend, |s, id| {
+                    assert!(s.set_fill_packed_maps(id, packed()));
+                    s.get_layer_mut(id).unwrap().anchor_name = Some("whole layer".into());
+                });
+                assert_same(&small, &float, "packed against float");
+                assert_same(&small, &whole, "sampled directly against the whole layer");
+            }
+        }
+    }
+
+    #[test]
+    fn packed_maps_are_shared_and_survive_saving() {
+        let mut stack = MaterialLayerStack::new(64, 64);
+        let ids = ["A", "B"].map(|name| stack.add_fill_layer(name, [0.5, 0.5, 0.5, 1.0], 0.0, 0.5, 0.5));
+        for id in ids {
+            assert!(stack.set_fill_packed_maps(id, packed()));
+        }
+        let maps = ids.map(|id| match &stack.get_layer_mut(id).unwrap().kind {
+            MaterialLayerKind::Fill { maps: Some(FillMaps::Packed(maps)), .. } => maps.clone(),
+            _ => panic!("packed maps expected"),
+        });
+        assert!(Arc::ptr_eq(&maps[0], &maps[1]));
+        stack.get_layer_mut(ids[1]).unwrap().filters.push(LayerFilter::Invert);
+        stack.evaluate_full();
+        let bytes = stack.to_archive();
+        let mut loaded = MaterialLayerStack::from_archive(&bytes).unwrap();
+        loaded.evaluate_full();
+        assert_same(&stack, &loaded, "reloaded");
+        assert!(loaded.to_archive() == bytes);
+    }
+
+    #[test]
+    fn wanted_detail_follows_texture_size_and_tiling() {
+        let mut stack = MaterialLayerStack::new(2048, 2048);
+        let id = stack.add_fill_layer("Fill", [0.5, 0.5, 0.5, 1.0], 0.0, 0.5, 0.5);
+        assert_eq!(stack.fill_map_detail(id), None);
+        assert!(stack.set_fill_packed_maps(id, packed()));
+        assert_eq!(stack.fill_map_detail(id), Some((SIZE, 2048)));
+        stack.get_layer_mut(id).unwrap().projection_tiling = 3.0;
+        assert_eq!(stack.fill_map_detail(id), Some((SIZE, 1024)));
+    }
+}

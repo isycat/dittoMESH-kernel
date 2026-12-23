@@ -5,7 +5,7 @@
 use std::time::Instant;
 
 use dittomesh_core::{
-    MaterialLayerStack, Mesh, MultiChannelBrush, PbrChannelMask, PbrTextureSet, primitives,
+    MaterialLayerStack, Mesh, MultiChannelBrush, PbrChannelMask, PackedPbrMaps, primitives,
 };
 
 const RIBBONS: usize = 60;
@@ -59,7 +59,9 @@ fn main() {
     let mut stack = MaterialLayerStack::new(size, size);
     let fill = stack.add_fill_layer("Base", [0.4, 0.3, 0.2, 1.0], 0.1, 0.6, 0.5);
     if fill_size > 0 {
-        stack.set_fill_pbr_maps(fill, Some(PbrTextureSet::new(fill_size, fill_size)));
+        let texels: Vec<i32> = (0..(fill_size * fill_size) as i32).map(|i| i.wrapping_mul(40_503)).collect();
+        let maps = PackedPbrMaps::new(fill_size, fill_size, &texels, Some(&texels), None).expect("maps that fit");
+        stack.set_fill_packed_maps(fill, maps);
     }
     let ids: Vec<u32> = (0..layers.max(1)).map(|i| stack.add_paint_layer(format!("Paint {i}"))).collect();
     let texels = (size * size) as usize;

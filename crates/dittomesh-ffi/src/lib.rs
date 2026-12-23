@@ -4234,58 +4234,21 @@ pub unsafe extern "C" fn dm_mat_stack_set_fill_values(
 })
 }
 
-/// Converts packed RGBA8 ARGB/RGBA buffers (`tex_w * tex_h * 4`) into a native `PbrTextureSet`.
-unsafe fn pbr_maps_from_argb_ptrs(
+/// Copies packed ARGB buffers of `tex_w * tex_h` texels.
+unsafe fn packed_maps_from_argb_ptrs(
     tex_w: u32,
     tex_h: u32,
     base_argb: *const i32,
     aorm_argb: *const i32,
     emissive_argb: *const i32,
-) -> Option<dittomesh_core::PbrTextureSet> {
+) -> Option<dittomesh_core::PackedPbrMaps> {
     if tex_w == 0 || tex_h == 0 || base_argb.is_null() {
         return None;
     }
-    static SRGB_TO_LIN: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
-    let srgb_lut = SRGB_TO_LIN.get_or_init(|| {
-        let mut lut = [0.0f32; 256];
-        for (i, slot) in lut.iter_mut().enumerate() {
-            *slot = (i as f32 / 255.0).powf(2.2);
-        }
-        lut
-    });
     let count = (tex_w as usize).checked_mul(tex_h as usize)?;
-    let mut set = dittomesh_core::PbrTextureSet::new(tex_w, tex_h);
-    let inv = 1.0 / 255.0;
-    let bc_slice = unsafe { slice::from_raw_parts(base_argb, count) };
-    for (i, &px) in bc_slice.iter().enumerate() {
-        let r = srgb_lut[((px >> 16) & 0xFF) as usize];
-        let g = srgb_lut[((px >> 8) & 0xFF) as usize];
-        let b = srgb_lut[(px & 0xFF) as usize];
-        set.base_color.data[i] = [r, g, b, 1.0];
-    }
-    if !aorm_argb.is_null() {
-        let aorm_slice = unsafe { slice::from_raw_parts(aorm_argb, count) };
-        for (i, &px) in aorm_slice.iter().enumerate() {
-            let ht = (((px as u32) >> 24) & 0xFF) as f32 * inv;
-            let ao = ((px >> 16) & 0xFF) as f32 * inv;
-            let rg = ((px >> 8) & 0xFF) as f32 * inv;
-            let mt = (px & 0xFF) as f32 * inv;
-            set.ao.data[i] = [ao, ao, ao, 1.0];
-            set.roughness.data[i] = [rg, rg, rg, 1.0];
-            set.metallic.data[i] = [mt, mt, mt, 1.0];
-            set.height.data[i] = [ht, ht, ht, 1.0];
-        }
-    }
-    if !emissive_argb.is_null() {
-        let em_slice = unsafe { slice::from_raw_parts(emissive_argb, count) };
-        for (i, &px) in em_slice.iter().enumerate() {
-            let r = ((px >> 16) & 0xFF) as f32 * inv;
-            let g = ((px >> 8) & 0xFF) as f32 * inv;
-            let b = (px & 0xFF) as f32 * inv;
-            set.emissive.data[i] = [r, g, b, 1.0];
-        }
-    }
-    Some(set)
+    // SAFETY: the caller gives `count` texels behind every pointer that isn't null.
+    let map = |ptr: *const i32| (!ptr.is_null()).then(|| unsafe { slice::from_raw_parts(ptr, count) });
+    dittomesh_core::PackedPbrMaps::new(tex_w, tex_h, map(base_argb)?, map(aorm_argb), map(emissive_argb))
 }
 
 /// Fast FNV-1a content fingerprint over ARGB material stamp buffers (< 100 ns).
@@ -4365,7 +4328,7 @@ unsafe fn cached_brush_stamp_from_argb_ptrs(
             return Some(std::sync::Arc::clone(stamp));
         }
     }
-    let set = unsafe { pbr_maps_from_argb_ptrs(tex_w, tex_h, base_argb, aorm_argb, emissive_argb) }?;
+    let set = unsafe { packed_maps_from_argb_ptrs(tex_w, tex_h, base_argb, aorm_argb, emissive_argb) }?.to_pbr();
     let stamp = std::sync::Arc::new(dittomesh_core::material_layers::BrushMaterialStamp::from_pbr(set));
     stack.cached_brush_stamp = Some((fp, std::sync::Arc::clone(&stamp)));
     stack.brush_stamp_unpack_count += 1;
@@ -4402,6 +4365,19 @@ pub unsafe extern "C" fn dm_mat_stack_set_brush_material_maps(
     })
 }
 
+/// Packs two edges for a `Fill` layer with maps: those of its maps in the low 32 bits, and those that would
+/// match the detail of the texture set in the high 32 bits. 0 for any other layer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mat_stack_fill_map_detail(stack: *mut DmMaterialStack, layer_id: u32) -> u64 {
+    catch_ffi_panic("dm_mat_stack_fill_map_detail", FfiFallback::ffi_fallback(), || {
+        if stack.is_null() {
+            return 0;
+        }
+        let st = unsafe { &mut (*stack).inner };
+        st.fill_map_detail(layer_id).map_or(0, |(edge, wanted)| u64::from(wanted) << 32 | u64::from(edge))
+    })
+}
+
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn dm_mat_stack_set_fill_pbr_maps(
@@ -4416,8 +4392,11 @@ pub unsafe extern "C" fn dm_mat_stack_set_fill_pbr_maps(
     catch_ffi_panic("dm_mat_stack_set_fill_pbr_maps", FfiFallback::ffi_fallback(), || {
     if stack.is_null() { return 0; }
     let st = unsafe { &mut (*stack).inner };
-    let maps = unsafe { pbr_maps_from_argb_ptrs(tex_w, tex_h, base_argb, aorm_argb, emissive_argb) };
-    if st.set_fill_pbr_maps(layer_id, maps) { 1 } else { 0 }
+    let set = match unsafe { packed_maps_from_argb_ptrs(tex_w, tex_h, base_argb, aorm_argb, emissive_argb) } {
+        Some(maps) => st.set_fill_packed_maps(layer_id, maps),
+        None => st.set_fill_pbr_maps(layer_id, None),
+    };
+    i32::from(set)
 })
 }
 

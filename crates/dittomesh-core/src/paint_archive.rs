@@ -12,7 +12,7 @@ const MAGIC: &[u8; 8] = b"DMPAINT1";
 type Result<T> = std::result::Result<T, &'static str>;
 const INVALID: &str = "Invalid material stack archive";
 const LARGE: &str = "Paint archive exceeds memory budget";
-const MAX_PIXELS: usize = 16 * 1024 * 1024;
+const MAX_PIXELS: usize = 8192 * 8192;
 
 struct Reader<'a> {
     bytes: &'a [u8],
@@ -382,6 +382,37 @@ tagged!(LayerFilter {
     6 => GradientMap { stops },
     7 => Invert,
 });
+/// Layer kind of a Fill layer with [`PackedPbrMaps`]. Kind 0 holds float maps or none.
+const PACKED_FILL: u8 = 5;
+
+impl Codec for PackedPbrMaps {
+    fn put(&self, out: &mut Vec<u8>) {
+        self.width.put(out);
+        self.height.put(out);
+        out.push(u8::from(!self.aorm.is_empty()) | u8::from(!self.emissive.is_empty()) << 1);
+        for map in [&self.base, &self.aorm, &self.emissive] {
+            out.extend(map.iter().flat_map(|px| px.to_le_bytes()));
+        }
+    }
+    fn get(r: &mut Reader<'_>) -> Result<Self> {
+        let width = u32::get(r)?;
+        let height = u32::get(r)?;
+        let len = pixels(width, height)?;
+        let present = u8::get(r)?;
+        if present > 3 {
+            return Err(INVALID);
+        }
+        let mut map = |present: bool| -> Result<Vec<u32>> {
+            if !present {
+                return Ok(Vec::new());
+            }
+            r.charge(len * 4)?;
+            Ok(r.take(len * 4)?.chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect())
+        };
+        Ok(Self { width, height, base: map(true)?, aorm: map(present & 1 != 0)?, emissive: map(present & 2 != 0)? })
+    }
+}
+
 impl Codec for MaterialLayerKind {
     fn put(&self, out: &mut Vec<u8>) {
         match self {
@@ -396,7 +427,7 @@ impl Codec for MaterialLayerKind {
                 custom,
                 maps,
             } => {
-                out.push(0);
+                out.push(if matches!(maps, Some(FillMaps::Packed(_))) { PACKED_FILL } else { 0 });
                 base_color.put(out);
                 metallic.put(out);
                 roughness.put(out);
@@ -405,7 +436,14 @@ impl Codec for MaterialLayerKind {
                 projection.put(out);
                 tiling.put(out);
                 custom.put(out);
-                maps.put(out);
+                match maps {
+                    None => out.push(0),
+                    Some(FillMaps::Float(maps)) => {
+                        out.push(1);
+                        maps.put(out);
+                    }
+                    Some(FillMaps::Packed(maps)) => maps.put(out),
+                }
             }
             Self::Paint {
                 channels,
@@ -435,7 +473,7 @@ impl Codec for MaterialLayerKind {
     }
     fn get(r: &mut Reader<'_>) -> Result<Self> {
         match u8::get(r)? {
-            0 => Ok(Self::Fill {
+            kind @ (0 | PACKED_FILL) => Ok(Self::Fill {
                 base_color: Codec::get(r)?,
                 metallic: Codec::get(r)?,
                 roughness: Codec::get(r)?,
@@ -444,7 +482,11 @@ impl Codec for MaterialLayerKind {
                 projection: Codec::get(r)?,
                 tiling: Codec::get(r)?,
                 custom: Codec::get(r)?,
-                maps: Codec::get(r)?,
+                maps: if kind == PACKED_FILL {
+                    Some(FillMaps::Packed(Codec::get(r)?))
+                } else {
+                    Option::<Arc<PbrTextureSet>>::get(r)?.map(FillMaps::Float)
+                },
             }),
             1 => Ok(Self::Paint {
                 channels: Codec::get(r)?,
@@ -934,7 +976,7 @@ fn check_layers(layers: &[MaterialLayer], width: u32, height: u32, next: u32) ->
                 }
                 check_maps(&**channels, width, height)?;
             }
-            MaterialLayerKind::Fill { maps: Some(m), .. } => {
+            MaterialLayerKind::Fill { maps: Some(FillMaps::Float(m)), .. } => {
                 check_maps(&**m, m.base_color.width, m.base_color.height)?
             }
             MaterialLayerKind::Group { children, .. } => {

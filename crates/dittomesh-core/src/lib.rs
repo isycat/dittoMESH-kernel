@@ -17,6 +17,7 @@ pub mod edit_b5_ext;
 pub mod edit_ops;
 pub mod export_3mf;
 pub mod fluid;
+pub mod fill_maps;
 pub mod geo_nodes;
 pub mod geometry;
 pub mod grease_pencil;
@@ -96,6 +97,7 @@ pub use material_graph::{
     MaterialGraph, MeshMapKind, NodeId, PbrTextureSet, PixelOp, ShapeKind, SlopeBlurMode, Tex2D,
     VoronoiMode, convert_color_space, f16_to_f32, f32_to_f16, linear_to_srgb, srgb_to_linear,
 };
+pub use fill_maps::{FillMaps, PackedPbrMaps};
 pub use material_layers::{
     AnchorChannel, ChannelBlendOverrides, CustomChannelSpec, LayerFilter, MaskEffect, MaskEffectOp,
     MaskStack, MaterialLayer, MaterialLayerKind, MaterialLayerStack, MaterialUndoPatch,
