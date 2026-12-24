@@ -612,6 +612,9 @@ uint8_t* dm_mat_stack_serialize(const DmMaterialStack* stack, size_t* out_len);
 DmMaterialStack* dm_mat_stack_deserialize(const DmScene* scene, uint64_t mesh_id, const uint8_t* bytes, size_t len);
 void dm_mat_stack_destroy(DmMaterialStack* stack);
 int32_t dm_mat_stack_bake_mesh_maps(DmMaterialStack* stack, DmScene* scene, DmMeshId mesh_id, uint32_t ao_rays, uint32_t seam_dilation_px);
+// Bakes only the maps that the stack does not have yet. Returns how many, or -1.
+int32_t dm_mat_stack_bake_missing_mesh_maps(DmMaterialStack* stack, DmScene* scene, DmMeshId mesh_id, uint32_t ao_rays, uint32_t seam_dilation_px);
+int32_t dm_mat_stack_bake_face_groups(DmMaterialStack* stack, DmScene* scene, DmMeshId mesh_id);
 uint32_t dm_mat_stack_add_fill_layer(DmMaterialStack* stack, float r, float g, float b, float a, float metallic, float roughness, float height);
 uint32_t dm_mat_stack_add_paint_layer(DmMaterialStack* stack);
 uint32_t dm_mat_stack_add_procedural_layer_from_graph(DmMaterialStack* stack, const DmMaterialGraph* graph);
@@ -1052,6 +1055,9 @@ uint32_t dm_mat_stack_layer_count(const DmMaterialStack* stack);
 uint32_t dm_mat_stack_layer_info(const DmMaterialStack* stack, uint32_t idx, uint32_t* out_id, uint32_t* out_kind, uint32_t* out_visible, float* out_opacity, uint32_t* out_blend, uint32_t* out_channels, uint8_t* out_name_utf8, uint32_t name_cap);
 int32_t dm_mat_stack_remove_layer(DmMaterialStack* stack, uint32_t layer_id);
 int32_t dm_mat_stack_move_layer(DmMaterialStack* stack, uint32_t from_idx, uint32_t to_idx);
+// Puts a layer directly above (above != 0) or below another one, into the list or group that holds it.
+int32_t dm_mat_stack_place_layer(DmMaterialStack* stack, uint32_t layer_id, uint32_t target_id, uint32_t above);
+int32_t dm_mat_stack_udim_grid(const DmMaterialStack* stack, uint32_t* out_cols, uint32_t* out_rows);
 int32_t dm_mat_stack_load_png_into_paint_layer(DmMaterialStack* stack, uint32_t layer_id, uint32_t channel_id, const uint8_t* png_bytes, size_t png_len, uint32_t srgb_to_linear);
 uint32_t dm_mat_stack_paint_2d_dab(DmMaterialStack* stack, uint32_t layer_id, float u, float v, uint32_t channel_mask, float r, float g, float b, float a, float metallic, float roughness, float height, float radius_uv, float strength, uint32_t falloff, uint32_t record_undo);
 uint32_t dm_mat_stack_pack_channel_rgba8(const DmMaterialStack* stack, uint32_t channel_id, uint32_t srgb, uint8_t* out_rgba8, uint32_t out_cap);
