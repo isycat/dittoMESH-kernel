@@ -4409,16 +4409,35 @@ pub unsafe extern "C" fn dm_mat_stack_bake_mesh_maps(
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     let st = unsafe { &mut (*stack).inner };
     st.sync_uv_gutter(mesh);
-    let maps = dittomesh_core::material_layers::bake_mesh_maps_udim(
-        mesh,
-        st.width,
-        st.height,
-        st.udim_cols,
-        st.udim_rows,
-        ao_rays,
-        seam_dilation_px,
-    );
-    st.set_mesh_maps(maps);
+    st.bake_own_mesh_maps(mesh, ao_rays, seam_dilation_px);
+    1
+})
+}
+
+/// Bakes the maps that masks and effects read and that the stack does not have yet, from the mesh itself. Those it has stay.
+/// Returns how many were baked, or -1.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mat_stack_bake_missing_mesh_maps(
+    stack: *mut DmMaterialStack, scene: *mut DmScene, mesh_id: u64, ao_rays: u32, seam_dilation_px: u32,
+) -> i32 {
+    catch_ffi_panic("dm_mat_stack_bake_missing_mesh_maps", -1, || {
+    if stack.is_null() || scene.is_null() { return -1; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return -1; };
+    let st = unsafe { &mut (*stack).inner };
+    st.sync_uv_gutter(mesh);
+    st.bake_missing_mesh_maps(mesh, ao_rays, seam_dilation_px) as i32
+})
+}
+
+/// Bakes the face groups of the mesh for masks that follow them. No other map changes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mat_stack_bake_face_groups(stack: *mut DmMaterialStack, scene: *mut DmScene, mesh_id: u64) -> i32 {
+    catch_ffi_panic("dm_mat_stack_bake_face_groups", FfiFallback::ffi_fallback(), || {
+    if stack.is_null() || scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    let st = unsafe { &mut (*stack).inner };
+    st.sync_uv_gutter(mesh);
+    st.bake_face_groups(mesh);
     1
 })
 }
@@ -4498,11 +4517,7 @@ pub unsafe extern "C" fn dm_mat_stack_bake_from_highpoly(
     if (mask & dittomesh_core::material_layers::BAKE_MAP_TANGENT_NORMAL) != 0 {
         st.normal_flip_green = flip_green != 0;
     }
-    if mask & dittomesh_core::material_layers::BAKE_MAP_ALL == dittomesh_core::material_layers::BAKE_MAP_ALL {
-        st.set_mesh_maps(maps);
-    } else {
-        st.merge_mesh_maps(maps);
-    }
+    st.take_baked_maps(maps, mask & dittomesh_core::material_layers::BAKE_MAP_ALL == dittomesh_core::material_layers::BAKE_MAP_ALL, !use_high);
     baked_count
 })
 }
@@ -4709,8 +4724,9 @@ pub unsafe extern "C" fn dm_mat_stack_set_brush_material_maps(
             return 0;
         }
         let st = unsafe { &mut *stack };
+        // The fingerprint looks at some texels only, and a new material may differ in the others.
+        st.cached_brush_stamp = None;
         if tex_w == 0 || tex_h == 0 || base_argb.is_null() {
-            st.cached_brush_stamp = None;
             return 1;
         }
         if unsafe { cached_brush_stamp_from_argb_ptrs(st, tex_w, tex_h, base_argb, aorm_argb, emissive_argb) }.is_some() {
@@ -9946,7 +9962,7 @@ pub unsafe extern "C" fn dm_mat_stack_has_mask(stack: *const DmMaterialStack, la
     catch_ffi_panic("dm_mat_stack_has_mask", FfiFallback::ffi_fallback(), || {
     if stack.is_null() { return 0; }
     let st = unsafe { &(*stack).inner };
-    st.layers.iter().find(|l| l.id == layer_id).map_or(0, |l| i32::from(l.mask.enabled))
+    st.get_layer(layer_id).map_or(0, |l| i32::from(l.mask.enabled))
 })
 }
 
@@ -10175,11 +10191,21 @@ pub unsafe extern "C" fn dm_mat_stack_sample_pbr_at_world(
 })
 }
 
+/// Moves the layer at index `from_idx` of `dm_mat_stack_layer_info` to the place of the one at `to_idx`, within the list that holds it.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mat_stack_move_layer(stack: *mut DmMaterialStack, from_idx: u32, to_idx: u32) -> i32 {
     catch_ffi_panic("dm_mat_stack_move_layer", FfiFallback::ffi_fallback(), || {
     if stack.is_null() { return 0; }
-    i32::from(unsafe { (*stack).inner.move_layer(from_idx as usize, to_idx as usize) })
+    i32::from(unsafe { (*stack).inner.move_flat_layer(from_idx as usize, to_idx as usize) })
+})
+}
+
+/// Puts a layer directly above (`above != 0`) or below another one, into the list that holds it: the stack itself or a group.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mat_stack_place_layer(stack: *mut DmMaterialStack, layer_id: u32, target_id: u32, above: u32) -> i32 {
+    catch_ffi_panic("dm_mat_stack_place_layer", FfiFallback::ffi_fallback(), || {
+    if stack.is_null() { return 0; }
+    i32::from(unsafe { (*stack).inner.place_layer(layer_id, target_id, above != 0) })
 })
 }
 

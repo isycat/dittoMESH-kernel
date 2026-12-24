@@ -12,6 +12,8 @@
 //! where it has to be resampled: at the first remesh of a model with other UVs, and where a part
 //! turned to another direction.
 
+mod sheets;
+
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -19,12 +21,15 @@ use super::extract::closest_on_triangle;
 use super::rays::{SendPtr, par_fill};
 use super::repaint::PaintState;
 use crate::attr::{AttrColumn, AttrDomain, AttributeStore, semantic};
+use crate::baked_map::BakedMap;
 use crate::geometry::GeometryStore;
-use crate::material_graph::Texture;
+use crate::material_graph::{MeshMapKind, Texture};
 use crate::fill_maps::{AORM_PLANE, BASE_PLANE, EMISSIVE_PLANE, FillMaps, NORMAL_PLANE, PackedPbrMaps, PackedPlane, sample_seamless};
 use crate::material_layers::{MaterialLayer, MaterialLayerKind, MaterialLayerStack, PaintChannels, ProjectionMode, SlotMaps, tri_uvs_to_atlas_px};
 use crate::pool::parallel_for;
 use crate::tiled_tex::TiledTex;
+
+pub(crate) use sheets::{Move, Sheet, move_fills, take_sharper};
 
 /// Face attribute: the direction (1 to 14) the face's chart is seen from, 0 for none.
 pub const CHART_ATTR: &str = "dyna_chart";
@@ -775,6 +780,8 @@ impl TexelMap {
 /// Where each texel of the new layout comes from in the old one.
 pub struct Remap {
     pub size: (u32, u32),
+    /// Of the old texture. A remesh does not change it.
+    old_size: (u32, u32),
     /// Position in the old texture, in texels, of each texel of the new one. A position at the very
     /// centre of a texel is a copy. NaN where the new layout has no surface or the old mesh had none.
     src: TexelMap,
@@ -1114,11 +1121,16 @@ pub(super) const NEAR: usize = 6;
 
 /// The texels of a `size` texture that the triangles with these corners cover, three a triangle.
 pub(super) fn cover(uv: &[[f32; 2]], size: (u32, u32)) -> Vec<u64> {
+    let (w, h) = (f64::from(size.0), f64::from(size.1));
+    cover_corners(uv.len() / 3, size, |t| std::array::from_fn(|k| [f64::from(uv[t * 3 + k][0]) * w, f64::from(uv[t * 3 + k][1]) * h]))
+}
+
+/// [`cover`] for corners in texels.
+fn cover_corners(count: usize, size: (u32, u32), corners: impl Fn(usize) -> [[f64; 2]; 3] + Sync) -> Vec<u64> {
     let (w, h) = (size.0 as usize, size.1 as usize);
     let words: Vec<AtomicU64> = (0..(w * h).div_ceil(64)).map(|_| AtomicU64::new(0)).collect();
-    parallel_for(uv.len() / 3, 4096, |from, to| {
-        for t in from..to {
-            let c: [[f64; 2]; 3] = std::array::from_fn(|k| [uv[t * 3 + k][0] as f64 * w as f64, uv[t * 3 + k][1] as f64 * h as f64]);
+    parallel_for(count, 4096, |from, to| {
+        for c in (from..to).map(&corners) {
             if c.iter().flatten().all(|x| x.is_finite()) {
                 raster(c, (w as i32, h as i32), |x, y, _| {
                     let i = y as usize * w + x as usize;
@@ -1128,6 +1140,24 @@ pub(super) fn cover(uv: &[[f32; 2]], size: (u32, u32)) -> Vec<u64> {
         }
     });
     words.into_iter().map(AtomicU64::into_inner).collect()
+}
+
+/// The 64 × 64 tiles in which every texel is among `inside`.
+fn whole_tiles(inside: &[u64], size: (u32, u32)) -> Vec<bool> {
+    let (w, h) = (size.0 as usize, size.1 as usize);
+    let tile_cols = w.div_ceil(1 << TILE_SHIFT);
+    par_fill(tile_cols * h.div_ceil(1 << TILE_SHIFT), |tile| {
+        let (x0, y0) = ((tile % tile_cols) << TILE_SHIFT, (tile / tile_cols) << TILE_SHIFT);
+        let (x1, y1) = ((x0 + (1 << TILE_SHIFT)).min(w), (y0 + (1 << TILE_SHIFT)).min(h));
+        (y0..y1).all(|y| {
+            let (from, to) = (y * w + x0, y * w + x1);
+            if from & 63 == 0 && to - from == 64 {
+                inside[from >> 6] == u64::MAX
+            } else {
+                (from..to).all(|i| inside[i >> 6] >> (i & 63) & 1 == 1)
+            }
+        })
+    })
 }
 
 /// What a [`Remap`] is to know of each texel besides its source.
@@ -1180,7 +1210,6 @@ pub(super) fn fill_remap(
     only: Option<&[u32]>,
     wanted: Wanted,
 ) -> Remap {
-    let (w, h) = (layout.size.0 as usize, layout.size.1 as usize);
     let clock = super::now();
     let out = SendPtr(src.texels.as_mut_ptr());
     // Triangle numbers have 28 bits here.
@@ -1273,20 +1302,8 @@ pub(super) fn fill_remap(
     drop(from);
     let grid_ms = super::ms(clock);
     let [copied, resampled, unmatched] = counts.map(AtomicU64::into_inner);
-    let tile_cols = w.div_ceil(1 << TILE_SHIFT);
-    let whole_tiles = par_fill(tile_cols * h.div_ceil(1 << TILE_SHIFT), |tile| {
-        let (x0, y0) = ((tile % tile_cols) << TILE_SHIFT, (tile / tile_cols) << TILE_SHIFT);
-        let (x1, y1) = ((x0 + (1 << TILE_SHIFT)).min(w), (y0 + (1 << TILE_SHIFT)).min(h));
-        (y0..y1).all(|y| {
-            let (from, to) = (y * w + x0, y * w + x1);
-            if from & 63 == 0 && to - from == 64 {
-                old_inside[from >> 6] == u64::MAX
-            } else {
-                (from..to).all(|i| old_inside[i >> 6] >> (i & 63) & 1 == 1)
-            }
-        })
-    });
-    Remap { size: layout.size, src, turns, slots, old_inside, whole_tiles, copied, resampled, unmatched, stage_ms: [0.0, near_ms, grid_ms], part: None }
+    let whole_tiles = whole_tiles(&old_inside, layout.size);
+    Remap { size: layout.size, old_size: layout.size, src, turns, slots, old_inside, whole_tiles, copied, resampled, unmatched, stage_ms: [0.0, near_ms, grid_ms], part: None }
 }
 
 #[inline]
@@ -1403,22 +1420,24 @@ impl Remap {
     /// unpainted texels beside a stroke do not tint its edge. `nearest` takes the nearest texel
     /// instead of blending, for planes that hold ids.
     pub fn apply<const N: usize>(&self, tex: &TiledTex<N>, weights: Option<Weights<N>>, nearest: bool) -> TiledTex<N> {
+        // A texture of another size keeps it as long as the layers keep theirs.
+        let (tw, th) = if self.size == self.old_size { (tex.width, tex.height) } else { self.size };
         if tex.is_empty() {
-            return TiledTex::empty(tex.width, tex.height);
+            return TiledTex::empty(tw, th);
         }
         let blank = tex.blank_value();
         if tex.painted_tile_count() == 0 {
-            return TiledTex::new(tex.width, tex.height, blank);
+            return TiledTex::new(tw, th, blank);
         }
         if self.part.is_some() {
             return tex.with_tiles(&self.src.tiles, |rect, out| self.fill_piece(tex, weights, nearest, rect, out));
         }
         let (w, h) = (self.size.0 as usize, self.size.1 as usize);
-        let same = (tex.width, tex.height) == self.size;
-        TiledTex::from_pieces(tex.width, tex.height, blank, |[x0, y0, x1, y1]| {
+        let same = (tw, th) == self.size;
+        TiledTex::from_pieces(tw, th, blank, |[x0, y0, x1, y1]| {
             let mut out = Texture { width: x1 - x0, height: y1 - y0, data: vec![blank; ((x1 - x0) * (y1 - y0)) as usize] };
             let from_at = |x: usize, y: usize| {
-                if same { self.src.at(x, y) } else { self.src.at((x * w / tex.width as usize).min(w - 1), (y * h / tex.height as usize).min(h - 1)) }
+                if same { self.src.at(x, y) } else { self.src.at((x * w / tw as usize).min(w - 1), (y * h / th as usize).min(h - 1)) }
             };
             if (y0 as usize..y1 as usize).any(|y| (x0 as usize..x1 as usize).any(|x| !from_at(x, y)[0].is_nan())) {
                 self.fill_piece(tex, weights, nearest, [x0, y0, x1, y1], &mut out.data);
@@ -1433,11 +1452,13 @@ impl Remap {
         let blank = tex.blank_value();
         let (w, h) = (self.size.0 as usize, self.size.1 as usize);
         let (tw, th) = (tex.width as usize, tex.height as usize);
-        let same = (tw, th) == (w, h);
-        let (sx, sy) = (tw as f32 / w as f32, th as f32 / h as f32);
+        let old = self.old_size;
+        let same = (tex.width, tex.height) == old;
+        let (sx, sy) = (tw as f32 / old.0 as f32, th as f32 / old.1 as f32);
         let weight = weights.map(|w| w.at);
-        let tile_cols = w.div_ceil(1 << TILE_SHIFT);
-        let from_at = |x: usize, y: usize| if same { self.src.at(x, y) } else { self.src.at((x * w / tw).min(w - 1), (y * h / th).min(h - 1)) };
+        let tile_cols = tw.div_ceil(1 << TILE_SHIFT);
+        let laid_out = same || self.size != old;
+        let from_at = |x: usize, y: usize| if laid_out { self.src.at(x, y) } else { self.src.at((x * w / tw).min(w - 1), (y * h / th).min(h - 1)) };
         let mut next = 0;
         for y in y0 as usize..y1 as usize {
             let mut x = x0 as usize;
@@ -1591,12 +1612,12 @@ pub(super) fn remap_layers(layers: &mut [MaterialLayer], remap: &Remap) {
             MaterialLayerKind::Paint { channels, paint_alpha } => {
                 let old = channels.clone();
                 let alpha = paint_alpha.clone();
-                let has_alpha = !alpha.is_empty() && (alpha.width, alpha.height) == remap.size;
+                let has_alpha = !alpha.is_empty() && (alpha.width, alpha.height) == remap.old_size;
                 let alpha = &*alpha;
                 let painted = |c: usize| move |x: usize, y: usize| texel_at(alpha, x, y)[c];
                 let (colour, metal, rough, height) = (painted(0), painted(1), painted(2), painted(3));
                 // Opacity is painted with its own coverage, kept beside the metallic value.
-                let has_cover = !old.metallic.is_empty() && (old.metallic.width, old.metallic.height) == remap.size;
+                let has_cover = !old.metallic.is_empty() && (old.metallic.width, old.metallic.height) == remap.old_size;
                 let base_weight = |x: usize, y: usize| {
                     let c = colour(x, y);
                     [c, c, c, if has_cover { texel_at(&old.metallic, x, y)[1] } else { 1.0 }]
@@ -1661,6 +1682,12 @@ struct UvFill {
     edge_blend: f32,
 }
 
+impl UvFill {
+    fn is_plain(&self) -> bool {
+        self.tiling == 1.0 && self.rotation == 0.0 && self.offset == [0.0; 2]
+    }
+}
+
 fn uv_fills(layers: &[MaterialLayer], out: &mut Vec<UvFill>) {
     for layer in layers {
         match &layer.kind {
@@ -1680,7 +1707,7 @@ fn uv_fills(layers: &[MaterialLayer], out: &mut Vec<UvFill>) {
 }
 
 /// Whether a layer that follows the UVs has a normal map.
-fn has_normals(layers: &[MaterialLayer]) -> bool {
+pub(crate) fn has_normals(layers: &[MaterialLayer]) -> bool {
     layers.iter().any(|layer| match &layer.kind {
         MaterialLayerKind::Paint { channels, .. } => channels.normal.painted_tile_count() > 0,
         MaterialLayerKind::Fill { maps: Some(FillMaps::Packed(maps)), .. } => layer.projection == ProjectionMode::Uv && !maps.normal.is_empty(),
@@ -1780,6 +1807,21 @@ impl Remap {
         });
     }
 
+    /// A baked map in the new layout.
+    fn map(&self, kind: MeshMapKind, map: &BakedMap) -> TiledTex {
+        let blank = kind.nothing_baked();
+        self.turn_map(kind, self.apply(&TiledTex::from_tex2d(&map.to_tex2d(), blank), None, kind.holds_ids()))
+    }
+
+    fn turn_map(&self, kind: MeshMapKind, map: TiledTex) -> TiledTex {
+        if kind == MeshMapKind::TangentNormal { self.turn_plane(map) } else { map }
+    }
+
+    /// Moves the baked maps that cannot be made again from the mesh itself.
+    pub(super) fn move_maps(&self, stack: &mut MaterialLayerStack) {
+        stack.move_foreign_maps(|kind, map| self.map(kind, map).to_texture().into());
+    }
+
     fn turn_packed(&self, map: &mut [u32]) {
         self.turn(map, |turn, px| {
             let byte = |c: u32| (c & 0xFF) as f32 / 255.0;
@@ -1813,6 +1855,7 @@ impl Remap {
         sample: &(dyn Fn(f32, f32) -> T + Sync),
     ) -> Vec<T> {
         let (w, h) = (self.size.0 as usize, self.size.1 as usize);
+        let (old_w, old_h) = (self.old_size.0 as usize, self.old_size.1 as usize);
         let mut out = vec![blank; w * h];
         let to = SendPtr(out.as_mut_ptr());
         parallel_for(h, 16, |from, until| {
@@ -1824,7 +1867,7 @@ impl Remap {
                         continue;
                     }
                     let value = if copies && at[0] - at[0].floor() == 0.5 && at[1] - at[1].floor() == 0.5 {
-                        copy((at[1] as usize).min(h - 1) * w + (at[0] as usize).min(w - 1))
+                        copy((at[1] as usize).min(old_h - 1) * old_w + (at[0] as usize).min(old_w - 1))
                     } else {
                         let (u, v) = place(at);
                         sample(u, v)
@@ -1960,68 +2003,69 @@ fn remap_fills(stack: &mut MaterialLayerStack, remap: &Remap, slots: Option<&Slo
         remap.turn_packed(&mut joined.normal);
         stack.set_fill_packed_maps(slots.layer, joined);
     }
-    if fills.is_empty() {
-        return;
+    for fill in &fills {
+        remap_fill(stack, fill, remap);
     }
+}
+
+fn remap_fill(stack: &mut MaterialLayerStack, fill: &UvFill, remap: &Remap) {
     let (w, h) = remap.size;
-    for fill in fills {
-        let (sin, cos) = fill.rotation.sin_cos();
-        let plain = fill.tiling == 1.0 && fill.rotation == 0.0 && fill.offset == [0.0; 2];
-        let copies = plain && fill.maps.size() == remap.size;
-        let place = |at: [f32; 2]| {
-            let (cu, cv) = (at[0] / w as f32 - 0.5, at[1] / h as f32 - 0.5);
-            ((cu * cos - cv * sin) * fill.tiling + 0.5 + fill.offset[0], (cu * sin + cv * cos) * fill.tiling + 0.5 + fill.offset[1])
-        };
-        let blend = fill.edge_blend;
-        match &fill.maps {
-            FillMaps::Packed(old) => {
-                let (ow, oh) = (old.width as usize, old.height as usize);
-                let plane = |map: &Vec<u32>, blank: u32| -> Vec<u32> {
-                    if map.is_empty() {
-                        return Vec::new();
-                    }
-                    remap.fill_plane(blank, copies, &place, &|i| map[i], &|u, v| {
-                        let [b] = sample_seamless(u, v, blend, |u, v| [packed_bilinear(map, ow, oh, u, v)]);
-                        b.iter().fold(0u32, |px, c| px << 8 | (c + 0.5).clamp(0.0, 255.0) as u32)
-                    })
-                };
-                let plane = |(of, blank): PackedPlane| plane(of(old), blank);
-                let mut new = PackedPbrMaps {
-                    width: w,
-                    height: h,
-                    base: plane(BASE_PLANE),
-                    aorm: plane(AORM_PLANE),
-                    emissive: plane(EMISSIVE_PLANE),
-                    normal: plane(NORMAL_PLANE),
-                };
-                remap.turn_packed(&mut new.normal);
-                stack.set_fill_packed_maps(fill.id, new);
-            }
-            FillMaps::Float(old) => {
-                let plane = |tex: &crate::material_graph::Tex2D, blank: [f32; 4]| -> crate::material_graph::Tex2D {
-                    if tex.data.is_empty() {
-                        return Texture { width: tex.width, height: tex.height, data: Vec::new() };
-                    }
-                    let same = copies && (tex.width, tex.height) == remap.size;
-                    let data = remap.fill_plane(blank, same, &place, &|i| tex.data[i], &|u, v| sample_seamless(u, v, blend, |u, v| [tex.sample_wrap(u, v)])[0]);
-                    Texture { width: w, height: h, data }
-                };
-                let mut new = crate::material_graph::PbrTextureSet {
-                    base_color: plane(&old.base_color, [0.5, 0.5, 0.5, 1.0]),
-                    metallic: plane(&old.metallic, [0.0, 0.0, 0.0, 1.0]),
-                    roughness: plane(&old.roughness, [0.5, 0.5, 0.5, 1.0]),
-                    height: plane(&old.height, [0.5, 0.5, 0.5, 1.0]),
-                    normal: plane(&old.normal, crate::material_graph::PbrTextureSet::DEFAULT_NORMAL),
-                    ao: plane(&old.ao, crate::material_graph::PbrTextureSet::DEFAULT_AO),
-                    emissive: plane(&old.emissive, crate::material_graph::PbrTextureSet::DEFAULT_EMISSIVE),
-                    custom: old.custom.iter().map(|(name, tex)| (name.clone(), plane(tex, [0.0; 4]))).collect(),
-                };
-                remap.turn(&mut new.normal.data, Turn::apply);
-                stack.set_fill_pbr_maps(fill.id, Some(new));
-            }
+    let old_size = remap.old_size;
+    let (sin, cos) = fill.rotation.sin_cos();
+        let copies = fill.is_plain() && fill.maps.size() == old_size;
+    let place = |at: [f32; 2]| {
+        let (cu, cv) = (at[0] / old_size.0 as f32 - 0.5, at[1] / old_size.1 as f32 - 0.5);
+        ((cu * cos - cv * sin) * fill.tiling + 0.5 + fill.offset[0], (cu * sin + cv * cos) * fill.tiling + 0.5 + fill.offset[1])
+    };
+    let blend = fill.edge_blend;
+    match &fill.maps {
+        FillMaps::Packed(old) => {
+            let (ow, oh) = (old.width as usize, old.height as usize);
+            let plane = |map: &Vec<u32>, blank: u32| -> Vec<u32> {
+                if map.is_empty() {
+                    return Vec::new();
+                }
+                remap.fill_plane(blank, copies, &place, &|i| map[i], &|u, v| {
+                    let [b] = sample_seamless(u, v, blend, |u, v| [packed_bilinear(map, ow, oh, u, v)]);
+                    b.iter().fold(0u32, |px, c| px << 8 | (c + 0.5).clamp(0.0, 255.0) as u32)
+                })
+            };
+            let plane = |(of, blank): PackedPlane| plane(of(old), blank);
+            let mut new = PackedPbrMaps {
+                width: w,
+                height: h,
+                base: plane(BASE_PLANE),
+                aorm: plane(AORM_PLANE),
+                emissive: plane(EMISSIVE_PLANE),
+                normal: plane(NORMAL_PLANE),
+            };
+            remap.turn_packed(&mut new.normal);
+            stack.set_fill_packed_maps(fill.id, new);
         }
-        stack.set_layer_uv_transform(fill.id, ProjectionMode::Uv, 1.0, 0.0, 0.0, 0.0, fill.hardness, 0.0);
+        FillMaps::Float(old) => {
+            let plane = |tex: &crate::material_graph::Tex2D, blank: [f32; 4]| -> crate::material_graph::Tex2D {
+                if tex.data.is_empty() {
+                    return Texture { width: tex.width, height: tex.height, data: Vec::new() };
+                }
+                let same = copies && (tex.width, tex.height) == old_size;
+                let data = remap.fill_plane(blank, same, &place, &|i| tex.data[i], &|u, v| sample_seamless(u, v, blend, |u, v| [tex.sample_wrap(u, v)])[0]);
+                Texture { width: w, height: h, data }
+            };
+            let mut new = crate::material_graph::PbrTextureSet {
+                base_color: plane(&old.base_color, [0.5, 0.5, 0.5, 1.0]),
+                metallic: plane(&old.metallic, [0.0, 0.0, 0.0, 1.0]),
+                roughness: plane(&old.roughness, [0.5, 0.5, 0.5, 1.0]),
+                height: plane(&old.height, [0.5, 0.5, 0.5, 1.0]),
+                normal: plane(&old.normal, crate::material_graph::PbrTextureSet::DEFAULT_NORMAL),
+                ao: plane(&old.ao, crate::material_graph::PbrTextureSet::DEFAULT_AO),
+                emissive: plane(&old.emissive, crate::material_graph::PbrTextureSet::DEFAULT_EMISSIVE),
+                custom: old.custom.iter().map(|(name, tex)| (name.clone(), plane(tex, [0.0; 4]))).collect(),
+            };
+            remap.turn(&mut new.normal.data, Turn::apply);
+            stack.set_fill_pbr_maps(fill.id, Some(new));
+        }
     }
+    stack.set_layer_uv_transform(fill.id, ProjectionMode::Uv, 1.0, 0.0, 0.0, 0.0, fill.hardness, 0.0);
 }
 
 /// Lays out new UVs for the remeshed surface and moves the painted layers of `stack` to them, as
@@ -2085,7 +2129,7 @@ pub(super) fn transfer(
     let slot_maps = stack.slot_maps.clone().filter(|slots| slots.step == stack.history_position());
     let old_slots = if slot_maps.is_some() { face_slots(old_attrs) } else { Vec::new() };
     let wanted = Wanted {
-        turns: slot_maps.as_ref().is_some_and(|slots| slots.maps.values().any(|maps| !maps.normal.is_empty())) || has_normals(&stack.layers),
+        turns: slot_maps.as_ref().is_some_and(|slots| slots.maps.values().any(|maps| !maps.normal.is_empty())) || has_normals(&stack.layers) || stack.has_foreign_normals(),
         slots: slot_maps.is_some().then_some((&old_slots, &old.tri_to_face)),
     };
     let old_surface = OldSurface {
@@ -2110,6 +2154,7 @@ pub(super) fn transfer(
     stack.begin_edit();
     stack.keep_mesh_maps_for_undo();
     remap_layers(&mut stack.layers, &remap);
+    remap.move_maps(stack);
     remap_fills(stack, &remap, slot_maps.as_deref());
     report.stage_ms[4] = super::ms(clock);
     let clock = super::now();

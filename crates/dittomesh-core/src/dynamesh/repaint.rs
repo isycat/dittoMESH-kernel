@@ -92,6 +92,7 @@ impl PaintState {
             && self.size.0 % TILE as u32 == 0
             && self.size.1 % CELL as u32 == 0
             && stack.udim_cols * stack.udim_rows == 1
+            && !stack.has_foreign_normals()
             && planes_fit(&stack.layers, self.size)
             && uv_sum(uv) == self.uv_sum
     }
@@ -557,6 +558,7 @@ impl Repaint {
             stack.keep_mesh_maps_for_undo();
         }
         remap_layers(&mut stack.layers, &self.remap);
+        self.remap.move_maps(stack);
         self.report.stage_ms[4] = super::ms(clock);
         let clock = super::now();
         stack.show_tiles(self.remap.tiles().to_vec());

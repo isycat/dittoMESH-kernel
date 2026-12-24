@@ -13,6 +13,8 @@ pub struct BakedMap {
     pub width: u32,
     pub height: u32,
     texels: Arc<Texels>,
+    /// Baked from the mesh it is for, so it can be baked again at any time. A map from a high-poly mesh cannot.
+    pub(crate) own: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -43,7 +45,7 @@ impl From<Tex2D> for BakedMap {
         let texels = if one_alpha && all(&map.data, |px| (0..3).all(|k| same(px[k], first[k]))) {
             Texels::Even(first)
         } else if !all(&map.data, |px| px.iter().all(|v| (0.0..=1.0).contains(v))) {
-            return Self { width: map.width, height: map.height, texels: Arc::new(Texels::Wide(map.data)) };
+            return Self { width: map.width, height: map.height, texels: Arc::new(Texels::Wide(map.data)), own: false };
         } else if gray {
             Texels::Gray(narrow(&map), first[3])
         } else if one_alpha {
@@ -51,17 +53,22 @@ impl From<Tex2D> for BakedMap {
         } else {
             Texels::Full(narrow(&map))
         };
-        Self { width: map.width, height: map.height, texels: Arc::new(texels) }
+        Self { width: map.width, height: map.height, texels: Arc::new(texels), own: false }
     }
 }
 
 impl BakedMap {
     pub(crate) fn from_texels(width: u32, height: u32, texels: Texels) -> Self {
-        Self { width, height, texels: Arc::new(texels) }
+        Self { width, height, texels: Arc::new(texels), own: false }
     }
 
     pub(crate) fn texels(&self) -> &Texels {
         &self.texels
+    }
+
+    /// Whether it is the same everywhere.
+    pub(crate) fn is_even(&self) -> bool {
+        matches!(&*self.texels, Texels::Even(_))
     }
 
     #[inline]

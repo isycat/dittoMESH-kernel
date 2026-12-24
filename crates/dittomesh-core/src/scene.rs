@@ -3414,78 +3414,83 @@ impl Mesh {
     /// Expands corner-domain or vertex-domain `UV0` into an exact per-triangle-corner `Vec<[f32; 2]>`
     /// (length `tri_count * 3`), preserving UV seams cleanly across triangulated quads and n-gons.
     pub fn extract_triangle_uvs(&self) -> Vec<[f32; 2]> {
-        let tc = self.geom.tri_count();
-        let mut out = vec![[0.0f32; 2]; tc * 3];
-        if tc == 0 {
-            return out;
-        }
-        let corner_uvs = self.attrs.uv0_corner();
-        let vert_uvs = self.attrs.uv0_vertex();
-        // Triangle-corner UV layout (`len == tc * 3`, written by `uv_smart_project`, `uv_unwrap_slim`, `uv_unwrap_lscm`, etc.)
-        // maps 1:1 with `geom.tri_indices` — never index it by HalfEdge ID!
-        if let Some(cuv) = corner_uvs {
-            if cuv.len() == tc * 3 {
-                return cuv.to_vec();
-            }
-        }
-        if let (Some(cuv), Some(topo)) = (corner_uvs, self.topo.as_ref()) {
-            let mut face_verts = Vec::with_capacity(8);
-            let mut face_hes = Vec::with_capacity(8);
-            let mut last_face = u32::MAX;
-            for t in 0..tc {
-                let f = self.geom.tri_to_face.get(t).copied().unwrap_or(u32::MAX);
-                if f != last_face {
-                    face_verts.clear();
-                    face_hes.clear();
-                    if (f as usize) < topo.face_first_he.len() && topo.face_alive.get(f as usize) {
-                        let start = topo.face_first_he[f as usize];
-                        if start != crate::topology::NONE {
-                            let mut cur = start;
-                            for _ in 0..256 {
-                                face_hes.push(cur);
-                                face_verts.push(topo.he_origin[cur as usize]);
-                                cur = topo.he_next[cur as usize];
-                                if cur == start || cur == crate::topology::NONE {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    last_face = f;
-                }
-                let tb = t * 3;
-                for c in 0..3 {
-                    let v = self.geom.tri_indices[tb + c];
-                    let mut uv = vert_uvs
-                        .and_then(|vu| vu.get(v as usize).copied())
-                        .unwrap_or([0.0, 0.0]);
-                    for (k, &fv) in face_verts.iter().enumerate() {
-                        if fv == v {
-                            let he = face_hes[k] as usize;
-                            if he < cuv.len() {
-                                uv = cuv[he];
-                            }
-                            break;
-                        }
-                    }
-                    out[tb + c] = uv;
-                }
-            }
-            return out;
-        }
-        if let Some(vuv) = vert_uvs {
-            for t in 0..tc {
-                let tb = t * 3;
-                for c in 0..3 {
-                    let v = self.geom.tri_indices[tb + c] as usize;
-                    if v < vuv.len() {
-                        out[tb + c] = vuv[v];
-                    }
-                }
-            }
-        }
-        out
+        triangle_uvs(&self.geom, self.topo.as_ref(), &self.attrs)
     }
+}
+
+/// [`Mesh::extract_triangle_uvs`] of the parts of a mesh.
+pub(crate) fn triangle_uvs(geom: &GeometryStore, topo: Option<&HalfEdgeMesh>, attrs: &AttributeStore) -> Vec<[f32; 2]> {
+    let tc = geom.tri_count();
+    let mut out = vec![[0.0f32; 2]; tc * 3];
+    if tc == 0 {
+        return out;
+    }
+    let corner_uvs = attrs.uv0_corner();
+    let vert_uvs = attrs.uv0_vertex();
+    // Triangle-corner UV layout (`len == tc * 3`, written by `uv_smart_project`, `uv_unwrap_slim`, `uv_unwrap_lscm`, etc.)
+    // maps 1:1 with `geom.tri_indices` — never index it by HalfEdge ID!
+    if let Some(cuv) = corner_uvs {
+        if cuv.len() == tc * 3 {
+            return cuv.to_vec();
+        }
+    }
+    if let (Some(cuv), Some(topo)) = (corner_uvs, topo) {
+        let mut face_verts = Vec::with_capacity(8);
+        let mut face_hes = Vec::with_capacity(8);
+        let mut last_face = u32::MAX;
+        for t in 0..tc {
+            let f = geom.tri_to_face.get(t).copied().unwrap_or(u32::MAX);
+            if f != last_face {
+                face_verts.clear();
+                face_hes.clear();
+                if (f as usize) < topo.face_first_he.len() && topo.face_alive.get(f as usize) {
+                    let start = topo.face_first_he[f as usize];
+                    if start != crate::topology::NONE {
+                        let mut cur = start;
+                        for _ in 0..256 {
+                            face_hes.push(cur);
+                            face_verts.push(topo.he_origin[cur as usize]);
+                            cur = topo.he_next[cur as usize];
+                            if cur == start || cur == crate::topology::NONE {
+                                break;
+                            }
+                        }
+                    }
+                }
+                last_face = f;
+            }
+            let tb = t * 3;
+            for c in 0..3 {
+                let v = geom.tri_indices[tb + c];
+                let mut uv = vert_uvs
+                    .and_then(|vu| vu.get(v as usize).copied())
+                    .unwrap_or([0.0, 0.0]);
+                for (k, &fv) in face_verts.iter().enumerate() {
+                    if fv == v {
+                        let he = face_hes[k] as usize;
+                        if he < cuv.len() {
+                            uv = cuv[he];
+                        }
+                        break;
+                    }
+                }
+                out[tb + c] = uv;
+            }
+        }
+        return out;
+    }
+    if let Some(vuv) = vert_uvs {
+        for t in 0..tc {
+            let tb = t * 3;
+            for c in 0..3 {
+                let v = geom.tri_indices[tb + c] as usize;
+                if v < vuv.len() {
+                    out[tb + c] = vuv[v];
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Multi-mesh Scene container with stable `u64` mesh handles (safe across C ABI / Kotlin FFM / Rust).

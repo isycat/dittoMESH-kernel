@@ -127,7 +127,8 @@ fn generate(op: &MaskEffectOp, maps: &Maps) -> Option<Lane> {
         }
         MaskEffectOp::FaceGroupSelect { group_id, .. } => {
             let target = id_to_color(group_id as u32);
-            let [r, g, b] = maps.color(MeshMapKind::IdMap).unwrap_or([[0.0; SPAN]; 3]);
+            let groups = maps.color(MeshMapKind::FaceGroups).or_else(|| maps.color(MeshMapKind::IdMap));
+            let [r, g, b] = groups.unwrap_or([[0.0; SPAN]; 3]);
             for s in 0..SPAN {
                 let distance = (r[s] - target[0]).abs() + (g[s] - target[1]).abs() + (b[s] - target[2]).abs();
                 out[s] = if distance <= 0.03 { 1.0 } else { 0.0 };

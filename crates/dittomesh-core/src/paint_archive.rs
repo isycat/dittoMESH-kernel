@@ -321,7 +321,7 @@ impl Codec for PaintChannels {
                 height: get_tiled(r, Some(Self::BLANK_GRAY))?,
                 normal: get_tiled_or_lazy(r, PbrTextureSet::DEFAULT_NORMAL)?,
                 ao: get_tiled_or_lazy(r, PbrTextureSet::DEFAULT_AO)?,
-                emissive: get_tiled_or_lazy(r, PbrTextureSet::DEFAULT_EMISSIVE)?,
+                emissive: with_blank(get_tiled_or_lazy(r, PbrTextureSet::DEFAULT_EMISSIVE)?, PbrTextureSet::DEFAULT_PAINT_EMISSIVE),
                 custom: Codec::get(r)?,
             })
         })
@@ -543,7 +543,7 @@ impl Codec for MaterialLayerKind {
             }),
             1 => Ok(Self::Paint {
                 channels: Codec::get(r)?,
-                paint_alpha: Codec::get(r)?,
+                paint_alpha: std::sync::Arc::new(get_unpainted_at(r, [0.0; 4])?),
             }),
             2 => Ok(Self::ProceduralGraph {
                 graph: Codec::get(r)?,
@@ -667,6 +667,7 @@ tagged!(MeshMapKind {
     6 => BentNormal,
     7 => IdMap,
     8 => Height,
+    9 => FaceGroups,
 });
 tagged!(ColorDepth {
     0 => U8Srgb,
@@ -1010,6 +1011,16 @@ fn get_tiled_or_lazy<const N: usize>(r: &mut Reader<'_>, default_fill: [f32; 4])
         return Ok(TiledTex::empty(width, height));
     }
     get_tiles_1(r, width, height, None)
+}
+
+/// A plane whose tiles count as unpainted where they hold `blank`. Older archives took the first texel for that value, painted or not,
+/// and the eraser passes over unpainted tiles.
+fn get_unpainted_at<const N: usize>(r: &mut Reader<'_>, blank: [f32; N]) -> Result<TiledTex<N>> {
+    Ok(with_blank(get_tiled(r, Some(blank))?, blank))
+}
+
+fn with_blank<const N: usize>(tex: TiledTex<N>, blank: [f32; N]) -> TiledTex<N> {
+    if tex.is_empty() || tex.blank_value().same(blank) { tex } else { TiledTex::from_tex2d(&tex.to_texture(), blank) }
 }
 
 impl Codec for BakedMap {

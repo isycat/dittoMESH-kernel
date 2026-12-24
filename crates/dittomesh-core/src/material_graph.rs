@@ -33,6 +33,27 @@ pub enum MeshMapKind {
     IdMap = 7,
     /// Its alpha holds the distance that white and black stand for, in mesh units.
     Height = 8,
+    /// The face groups of the mesh itself. `IdMap` has those of the high-poly mesh when it comes from one.
+    FaceGroups = 9,
+}
+
+impl MeshMapKind {
+    /// Colours that stand for numbers, so that a mix of two means nothing.
+    pub(crate) fn holds_ids(self) -> bool {
+        matches!(self, Self::IdMap | Self::FaceGroups)
+    }
+
+    /// What a baked map holds where there is no surface.
+    pub(crate) fn nothing_baked(self) -> [f32; 4] {
+        match self {
+            Self::AmbientOcclusion | Self::Thickness => [1.0; 4],
+            Self::Curvature => [0.5, 0.5, 0.5, 1.0],
+            Self::WorldNormal | Self::TangentNormal | Self::BentNormal => [0.5, 0.5, 1.0, 1.0],
+            Self::Position => [0.5, 0.5, 0.5, 0.0],
+            Self::IdMap | Self::FaceGroups => [0.0, 0.0, 0.0, 1.0],
+            Self::Height => [0.0; 4],
+        }
+    }
 }
 
 /// Full 24 Photoshop / Substance Painter / Substance Designer blend modes.

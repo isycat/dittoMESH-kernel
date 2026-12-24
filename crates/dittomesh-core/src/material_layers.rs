@@ -20,12 +20,17 @@ mod paint_archive;
 mod layer_diff;
 #[path = "paint_edit.rs"]
 mod paint_edit;
+#[path = "relayout.rs"]
+mod relayout;
+#[path = "mesh_map_set.rs"]
+mod mesh_map_set;
 #[path = "paint_memory.rs"]
 mod paint_memory;
 pub use paint_memory::PaintMemory;
 #[path = "live_preview.rs"]
 mod live_preview;
 pub use live_preview::LivePreview;
+pub(crate) use live_preview::Reduce;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
@@ -49,7 +54,7 @@ use crate::material_graph::{
 };
 use crate::texture_pack::{self, Images};
 use crate::rect_tex::{MaskPlane, Rect, RectTex, crop};
-use crate::tile_blend::{Relief, StackView, composite, fill_below, fill_sampler};
+use crate::tile_blend::{Relief, StackView, anchors_below, composite, fill_below, fill_sampler};
 use crate::paint_tile_engine::{
     BelowLayerCache, DIRTY_TILE_SHIFT, DirtyTileGrid, PACK_CH_ALL, PACK_CH_AORM,
     PACK_CH_BASE, PACK_CH_EMISSIVE, PACK_CH_NORMAL,
@@ -690,7 +695,7 @@ pub enum LayerFilter {
 
 impl LayerFilter {
     /// True when each texel depends on nothing but itself, so that a piece can be filtered by itself.
-    fn is_local(&self) -> bool {
+    pub(crate) fn is_local(&self) -> bool {
         match self {
             Self::Levels { .. } | Self::HistogramScan { .. } | Self::Hsl { .. } | Self::GradientMap { .. } | Self::Invert => true,
             Self::Blur { .. } | Self::SlopeBlur { .. } | Self::Sharpen { .. } => false,
@@ -1099,6 +1104,7 @@ impl MaterialLayer {
         mask_spreads
             || match &self.kind {
                 MaterialLayerKind::Adjustment { filter } => !filter.is_local(),
+                MaterialLayerKind::Paint { .. } => self.filters.iter().any(|filter| !filter.is_local()),
                 MaterialLayerKind::Group { children, .. } => children.iter().any(MaterialLayer::spreads_changes),
                 _ => false,
             }
@@ -1772,6 +1778,9 @@ impl MaterialLayerStack {
         layer.visible = visible;
         layer.opacity = opacity;
         layer.blend_mode = blend_mode;
+        if let MaterialLayerKind::Group { pass_through, .. } = &mut layer.kind {
+            *pass_through = blend_mode == LayerBlendMode::PassThrough;
+        }
         layer.channels = channels;
         if shown || layer.shows() {
             self.mark_layer_dirty(layer_id);
@@ -2442,10 +2451,8 @@ impl MaterialLayerStack {
         let records = std::mem::take(&mut self.active_records);
         let Some(stroke) = self.stroke_undo.take() else { return false; };
         let layer_id = stroke.layer_id;
-        let Some(change) = self.stroke_change(stroke) else {
-            self.recorded_strokes.extend(records);
-            return false;
-        };
+        // Nothing was painted, so nothing is there to be painted again, or to be undone.
+        let Some(change) = self.stroke_change(stroke) else { return false };
         let strokes = StrokeRecords::Kept(records.len());
         self.recorded_strokes.extend(records);
         self.undo_stack.push(MaterialUndoPatch { layer_id, change, strokes });
@@ -3597,6 +3604,8 @@ impl MaterialLayerStack {
         radial_count: u32,
         radial_axis: u32,
     ) -> u32 {
+        // The composite may have been freed since it was last shown.
+        self.evaluate_dirty();
         let Some([r, g, b, mt, rg, ht]) = self.sample_pbr_at_world(mesh, prev_pos) else {
             return 0;
         };
@@ -4090,42 +4099,6 @@ impl MaterialLayerStack {
         self.mark_full_dirty();
     }
 
-    /// Makes the maps that were baked for the old UV layout or surface of a mesh anew, if there are any.
-    pub(crate) fn bake_mesh_maps_again(&mut self, mesh: &mut Mesh) {
-        if !self.mesh_maps.is_empty() {
-            let maps = bake_mesh_maps_udim(mesh, self.width, self.height, self.udim_cols, self.udim_rows, 8, 4);
-            self.set_mesh_maps(maps);
-        }
-    }
-
-    pub fn set_mesh_maps(&mut self, maps: HashMap<MeshMapKind, Tex2D>) {
-        self.mesh_maps.clear();
-        self.merge_mesh_maps(maps);
-    }
-
-    pub fn merge_mesh_maps(&mut self, maps: HashMap<MeshMapKind, Tex2D>) {
-        let (w, h) = (self.width, self.height);
-        for (kind, map) in maps {
-            let map = match kind {
-                _ if (map.width, map.height) == (w, h) => map,
-                MeshMapKind::IdMap => resample_nearest(&map, w, h),
-                _ => resample_tex(&map, w, h),
-            };
-            self.mesh_maps.insert(kind, map.into());
-        }
-        self.surface_version = live_preview::new_surface_version();
-        self.invalidate_layer_caches();
-    }
-
-    /// The compositor reads mesh maps by texel, so they have the size of the texture set.
-    fn fit_mesh_maps(&mut self) {
-        let size = (self.width, self.height);
-        if self.mesh_maps.values().any(|map| (map.width, map.height) != size) {
-            let maps = std::mem::take(&mut self.mesh_maps);
-            self.merge_mesh_maps(maps.into_iter().map(|(kind, map)| (kind, map.to_tex2d())).collect());
-        }
-    }
-
     pub fn mark_full_dirty(&mut self) {
         self.dirty_rect = Some([0, 0, self.width, self.height]);
         self.dirty_tiles.mark_all();
@@ -4277,17 +4250,25 @@ impl MaterialLayerStack {
         id
     }
 
-    /// Duplicates a top-level layer (including its paint maps & mask stack) directly above the source layer.
+    /// Duplicates a layer with its paint, masks and children directly above the source. The copy and its children get new ids.
     pub fn duplicate_layer(&mut self, layer_id: u32) -> Option<u32> {
-        let pos = self.layers.iter().position(|l| l.id == layer_id)?;
-        let mut cloned = self.layers[pos].clone_for_undo();
-        let new_id = self.next_id;
-        self.next_id += 1;
-        cloned.id = new_id;
-        cloned.name = format!("{} Copy", cloned.name);
-        self.layers.insert(pos + 1, cloned);
+        let mut copy = find_layer_ref(&self.layers, layer_id)?.clone_for_undo();
+        copy.name = format!("{} Copy", copy.name);
+        let mut ids = Vec::new();
+        renew_ids(&mut copy, &mut self.next_id, &mut ids);
+        // The records go with the step, so only an open edit can take them back.
+        if self.open_edit.is_some() {
+            let records: Vec<_> = ids
+                .iter()
+                .flat_map(|&(was, id)| self.recorded_strokes.iter().filter(move |stroke| stroke.layer_id == was).map(move |stroke| RecordedPaintStroke { layer_id: id, ..stroke.clone() }))
+                .collect();
+            self.recorded_strokes.extend(records);
+        }
+        let id = copy.id;
+        let (list, at) = list_of(&mut self.layers, layer_id)?;
+        list.insert(at + 1, copy);
         self.mark_full_dirty();
-        Some(new_id)
+        Some(id)
     }
 
     /// Samples composited PBR channels `(r, g, b, metallic, roughness, height)` at a 3D world point on `mesh`.
@@ -4463,6 +4444,42 @@ impl MaterialLayerStack {
             return false;
         }
         self.mark_full_dirty();
+        true
+    }
+
+    /// Puts a layer directly above or below another one, in the same list. Not into itself.
+    pub fn place_layer(&mut self, layer_id: u32, target_id: u32, above: bool) -> bool {
+        let Some(layer) = find_layer_ref(&self.layers, layer_id) else { return false };
+        if layer_contains_id(layer, target_id) || find_layer_ref(&self.layers, target_id).is_none() {
+            return false;
+        }
+        let Some(layer) = take_layer_recursive(&mut self.layers, layer_id) else { return false };
+        let Some((list, at)) = list_of(&mut self.layers, target_id) else { return false };
+        list.insert(at + usize::from(above), layer);
+        self.mark_full_dirty();
+        true
+    }
+
+    /// Moves the layer at flattened index `from` within its own list to where the one at `to` is. For a layer in a group further
+    /// down or up the group counts, and for one inside the moved layer the next layer that way.
+    pub fn move_flat_layer(&mut self, from: usize, to: usize) -> bool {
+        let id = |at: usize| self.flat_layer_at(at).map(|(layer, ..)| layer.id);
+        let (Some(id), Some(target)) = (id(from), id(to)) else { return false };
+        let Some((list, at)) = list_of(&mut self.layers, id) else { return false };
+        let inside = |layer: &MaterialLayer| layer_contains_id(layer, target);
+        let to = match list.iter().position(inside) {
+            Some(same) if same == at && to > from => at + 1,
+            Some(there) => there,
+            None => return false,
+        };
+        if to >= list.len() {
+            return false;
+        }
+        if to != at {
+            let layer = list.remove(at);
+            list.insert(to, layer);
+            self.mark_full_dirty();
+        }
         true
     }
 
@@ -4757,6 +4774,10 @@ impl MaterialLayerStack {
         });
         self.mark_full_dirty();
         id
+    }
+
+    pub fn get_layer(&self, id: u32) -> Option<&MaterialLayer> {
+        find_layer_ref(&self.layers, id)
     }
 
     pub fn get_layer_mut(&mut self, id: u32) -> Option<&mut MaterialLayer> {
@@ -5976,38 +5997,17 @@ impl MaterialLayerStack {
         let (ang_s, ang_c) = brush_angle.sin_cos();
         let mut stroke_anchors = std::mem::take(&mut self.stroke_anchors);
 
-        let needs_bake = self
-            .layers
-            .iter()
-            .find(|l| l.id == layer_id)
-            .is_some_and(|l| l.mask.enabled && l.mask.bitmap.is_none() && !l.mask.effects.is_empty());
-        let baked_smart = if needs_bake { self.bake_mask(layer_id) } else { None };
-
-        let strict_inside_ref = self.uv_strict_inside.as_slice();
-        let cached_tri_uvs_ref = (self.cached_tri_uvs.len() == mesh.geom.tri_count() * 3)
-            .then_some(self.cached_tri_uvs.as_slice());
-        let Some(layer) = find_layer_mut(&mut self.layers, layer_id) else {
+        let Some((tv, full_dirty)) = self.open_mask(layer_id, target_value) else {
             self.stroke_anchors = stroke_anchors;
             return 0;
         };
-        let was_disabled = !layer.mask.enabled;
-        let mut full_dirty = was_disabled;
-        if let Some((baked, shown)) = baked_smart {
-            layer.mask.bitmap = Some(std::sync::Arc::new(baked));
-            layer.mask.effects.clear();
-            layer.mask.invert_final = false;
-            full_dirty = !shown;
-        }
-        layer.mask.enabled = true;
-        let tv_raw = target_value.clamp(0.0, 1.0);
-        let init_fill = if was_disabled && tv_raw < 0.5 { 1.0 } else { 0.0 };
-        if layer.mask.bitmap.is_none() {
-            full_dirty = true;
-        }
-        let tv = if layer.mask.invert_final { 1.0 - tv_raw } else { tv_raw };
-        let bmp = std::sync::Arc::make_mut(
-            layer.mask.bitmap.get_or_insert_with(|| std::sync::Arc::new(TiledTex::new(w, h, [init_fill]))),
-        );
+        let strict_inside_ref = self.uv_strict_inside.as_slice();
+        let cached_tri_uvs_ref = (self.cached_tri_uvs.len() == mesh.geom.tri_count() * 3)
+            .then_some(self.cached_tri_uvs.as_slice());
+        let Some(bmp) = find_layer_mut(&mut self.layers, layer_id).and_then(|layer| layer.mask.bitmap.as_mut()).map(std::sync::Arc::make_mut) else {
+            self.stroke_anchors = stroke_anchors;
+            return 0;
+        };
 
         let mut centers: Vec<[f32; 3]> = Vec::with_capacity(16);
         let base_rel = [center[0] - sym_origin[0], center[1] - sym_origin[1], center[2] - sym_origin[2]];
@@ -6117,12 +6117,66 @@ impl MaterialLayerStack {
     /// The mask's generators as a bitmap to paint on, and whether the composite shows just that already.
     fn bake_mask(&mut self, layer_id: u32) -> Option<(TiledTex<1>, bool)> {
         let layer = find_layer_mut(&mut self.layers, layer_id)?;
+        let size = (self.width, self.height);
+        if layer.mask.reads_anchor() {
+            // The anchored layers have to be up to date for the mask to read them.
+            self.evaluate_dirty();
+            let view = StackView {
+                size,
+                udims: (self.udim_cols, self.udim_rows),
+                mesh_maps: &self.mesh_maps,
+                hdr: self.hdr_unclamped,
+                custom: &self.custom_channels,
+                gate: PACK_CH_ALL,
+            };
+            let rect = [0, 0, size.0, size.1];
+            let anchors = anchors_below(&self.layers, layer_id, &view, rect);
+            let mask = &find_layer_ref(&self.layers, layer_id)?.mask;
+            return Some((TiledTex::from_tex2d(&mask.evaluate_rect(rect, &self.mesh_maps, &anchors), [0.0]), false));
+        }
         if !layer.cache_dirty && !layer.mask_touched {
             if let Some(evaluated) = layer.cached_mask.take() {
                 return Some((evaluated, true));
             }
         }
-        Some((layer.mask.evaluate_tiled((self.width, self.height), &self.mesh_maps), false))
+        Some((layer.mask.evaluate_tiled(size, &self.mesh_maps), false))
+    }
+
+    /// Gets the mask of a layer ready for a brush that paints `value`: there is one, and it is a bitmap instead of generators. An
+    /// open stroke notes how the layers were. Returns the value for the bitmap, and whether the mask may have changed everywhere.
+    fn open_mask(&mut self, layer_id: u32, value: f32) -> Option<(f32, bool)> {
+        let mask = &find_layer_ref(&self.layers, layer_id)?.mask;
+        let created = !mask.enabled;
+        let bakes = mask.enabled && mask.bitmap.is_none() && !mask.effects.is_empty();
+        let baked = if bakes { self.bake_mask(layer_id) } else { None };
+        if let Some(stroke) = self.stroke_undo.as_mut().filter(|stroke| stroke.layer_id == layer_id && stroke.structural_snapshot.is_none()) {
+            if created || baked.is_some() {
+                let mut layers = clone_layers_for_undo(&self.layers);
+                // Undo shows the generators again. The bitmap shares these tiles until they are painted.
+                if let (Some((baked, _)), Some(layer)) = (&baked, find_layer_mut(&mut layers, layer_id)) {
+                    layer.cached_mask = Some(baked.clone());
+                }
+                stroke.structural_snapshot = Some((layers, self.next_id));
+            }
+        }
+        let size = (self.width, self.height);
+        let mask = &mut find_layer_mut(&mut self.layers, layer_id)?.mask;
+        let value = value.clamp(0.0, 1.0);
+        let mut everywhere = created || mask.bitmap.is_none();
+        // A new mask starts white (1.0) when the brush hides, and black (0.0) when it reveals.
+        let blank = if created && value < 0.5 { 1.0 } else { 0.0 };
+        if let Some((baked, shown)) = baked {
+            mask.bitmap = Some(std::sync::Arc::new(baked));
+            everywhere = !shown;
+        } else if created || mask.bitmap.is_none() {
+            mask.bitmap = Some(std::sync::Arc::new(TiledTex::new(size.0, size.1, [blank])));
+        }
+        if created || bakes {
+            mask.effects.clear();
+            mask.invert_final = false;
+        }
+        mask.enabled = true;
+        Some((if mask.invert_final { 1.0 - value } else { value }, everywhere))
     }
 
     /// Multi-Threaded Tile-Binned Single-Pass 3D Mask Ribbon Painter (full parity with material brush ribbon!).
@@ -6153,67 +6207,24 @@ impl MaterialLayerStack {
         let brush_alpha = self.brush_alpha.clone();
         let r = radius.max(1e-5);
 
-        let needs_bake = self
-            .layers
-            .iter()
-            .find(|l| l.id == layer_id)
-            .is_some_and(|l| l.mask.enabled && l.mask.bitmap.is_none() && !l.mask.effects.is_empty());
-        let baked_smart = if needs_bake { self.bake_mask(layer_id) } else { None };
-
         let (copies, fronts) = brush_copies(mesh, points, r, symmetry, sym_origin, radial_count, radial_axis, front_face);
         let mut stroke_anchors = std::mem::take(&mut self.stroke_anchors);
         if stroke_anchors.len() != copies.len() {
             stroke_anchors = stroke_frames(mesh, &copies, r);
         }
         let tile_cols = self.dirty_tiles.cols;
-        let pre_mask_disabled = self.layers.iter().find(|l| l.id == layer_id).is_some_and(|l| !l.mask.enabled);
-        let mut stroke_undo = if self.stroke_undo.as_ref().map(|u| u.layer_id) == Some(layer_id) {
+        let Some((tv, full_dirty)) = self.open_mask(layer_id, target_value) else {
+            self.stroke_anchors = stroke_anchors;
+            return 0;
+        };
+        let stroke_undo = if self.stroke_undo.as_ref().map(|u| u.layer_id) == Some(layer_id) {
             self.stroke_undo.take()
         } else {
             None
         };
-        if let Some(su) = &mut stroke_undo {
-            if (pre_mask_disabled || baked_smart.is_some()) && su.structural_snapshot.is_none() {
-                let mut layers = clone_layers_for_undo(&self.layers);
-                // Undo shows the generators again. The bitmap shares these tiles until they are painted.
-                if let (Some((baked, _)), Some(layer)) = (&baked_smart, find_layer_mut(&mut layers, layer_id)) {
-                    layer.cached_mask = Some(baked.clone());
-                }
-                su.structural_snapshot = Some((layers, self.next_id));
-            }
-        }
-        let Some(layer) = find_layer_mut(&mut self.layers, layer_id) else {
-            self.stroke_anchors = stroke_anchors;
-            if stroke_undo.is_some() {
-                self.stroke_undo = stroke_undo;
-            }
-            return 0;
-        };
-        let was_disabled = !layer.mask.enabled;
-        let mut full_dirty = was_disabled;
-        if let Some((baked, shown)) = baked_smart {
-            layer.mask.bitmap = Some(std::sync::Arc::new(baked));
-            layer.mask.effects.clear();
-            layer.mask.invert_final = false;
-            full_dirty = !shown;
-        }
-        layer.mask.enabled = true;
-        let tv_raw = target_value.clamp(0.0, 1.0);
-        let init_fill = if was_disabled && tv_raw < 0.5 { 1.0 } else { 0.0 };
-        if was_disabled {
-            // Auto-created mask starts full white (1.0) when erasing/hiding, or empty black (0.0) when revealing.
-            layer.mask.bitmap = Some(std::sync::Arc::new(TiledTex::new(w, h, [init_fill])));
-            layer.mask.effects.clear();
-            layer.mask.invert_final = false;
-            full_dirty = true;
-        } else if layer.mask.bitmap.is_none() {
-            full_dirty = true;
-        }
-        let tv = if layer.mask.invert_final { 1.0 - tv_raw } else { tv_raw };
+        let Some(layer) = find_layer_mut(&mut self.layers, layer_id) else { return 0 };
         let layer_ch_bits = pack_channels_for_pbr_mask(layer.channels, false) | PACK_CH_BASE;
-        let bmp = std::sync::Arc::make_mut(
-            layer.mask.bitmap.get_or_insert_with(|| std::sync::Arc::new(TiledTex::new(w, h, [init_fill]))),
-        );
+        let Some(bmp) = layer.mask.bitmap.as_mut().map(std::sync::Arc::make_mut) else { return 0 };
 
         let mask_slots = bmp.slots();
         let dabs = Dabs {
@@ -6733,14 +6744,10 @@ impl MaterialLayerStack {
         let hardness = self.brush_falloff_hardness.clamp(0.0, 1.0);
         let alpha_stamp = self.brush_alpha.clone();
         let (ang_s, ang_c) = self.brush_angle_rad.sin_cos();
+        let opened = if paint_mask { self.open_mask(layer_id, mask_value) } else { None };
+        let everywhere = opened.is_some_and(|(_, everywhere)| everywhere);
         let mut stroke_undo = if self.stroke_undo.as_ref().map(|u| u.layer_id) == Some(layer_id) {
             self.stroke_undo.take()
-        } else {
-            None
-        };
-        let pre_mask_disabled = self.layers.iter().find(|l| l.id == layer_id).is_some_and(|l| !l.mask.enabled);
-        let auto_mask_snap = if paint_mask && pre_mask_disabled && stroke_undo.as_ref().is_some_and(|u| u.structural_snapshot.is_none()) {
-            Some((clone_layers_for_undo(&self.layers), self.next_id))
         } else {
             None
         };
@@ -6752,19 +6759,10 @@ impl MaterialLayerStack {
         let inv_ry = 1.0 / ry;
         let strength = brush.strength.clamp(0.0, 1.0);
         let mut painted = 0u32;
-        if paint_mask {
-            if let Some(su) = &mut stroke_undo {
-                if let Some(snap) = auto_mask_snap {
-                    su.structural_snapshot = Some(snap);
-                }
-            }
-            let init_v = if mask_value < 0.5 { 1.0 } else { 0.0 };
-            layer.mask.enabled = true;
+        if let Some((target, _)) = opened {
             layer.note_mask_paint();
-            let bmp = std::sync::Arc::make_mut(
-                layer.mask.bitmap.get_or_insert_with(|| std::sync::Arc::new(TiledTex::new(w, h, [init_v]))),
-            );
-            let target = mask_value.clamp(0.0, 1.0);
+            layer.cache_dirty |= everywhere;
+            let Some(bmp) = layer.mask.bitmap.as_mut().map(std::sync::Arc::make_mut) else { return 0 };
             for py in y0..y1 {
                 let dy = (py as f32 + 0.5 - cy) * inv_ry;
                 for px in x0..x1 {
@@ -6870,122 +6868,13 @@ impl MaterialLayerStack {
             self.dirty_tiles.mark_rect(x0, y0, x1, y1);
             self.dirty_channels |= ch_mask;
         }
+        if everywhere {
+            self.mark_full_dirty();
+        }
         if stroke_undo.is_some() {
             self.stroke_undo = stroke_undo;
         }
         painted
-    }
-
-    /// **Substance Painter Non-Destructive Stroke Re-Projection**: resizes the stack to `(new_tile_w, new_tile_h)`
-    /// across `(new_cols × new_rows)` UDIM tiles, re-syncs UV gutters & 3D seam pairs, re-bakes mesh maps if any
-    /// existed, and replays EVERY recorded 3D brush stroke onto the new UVs / UDIMs / resolution with ZERO loss!
-    pub fn reproject_strokes(
-        &mut self,
-        mesh: &mut Mesh,
-        new_tile_w: u32,
-        new_tile_h: u32,
-        new_cols: u32,
-        new_rows: u32,
-    ) -> u32 {
-        let (prev_w, prev_h, prev_cols, prev_rows) = (self.width, self.height, self.udim_cols, self.udim_rows);
-        let cols = new_cols.clamp(1, 10);
-        let rows = new_rows.clamp(1, 4);
-        let nw = new_tile_w.max(16) * cols;
-        let nh = new_tile_h.max(16) * rows;
-        self.udim_cols = cols;
-        self.udim_rows = rows;
-        self.width = nw;
-        self.height = nh;
-        self.dirty_tiles = DirtyTileGrid::new(nw, nh);
-        self.dirty_tiles.mark_all();
-        self.last_eval_tiles = DirtyTileGrid::new(nw, nh);
-        self.last_eval_tiles.mark_all();
-        self.dirty_channels = PACK_CH_ALL;
-        self.last_eval_channels = PACK_CH_ALL;
-        self.below_cache = None;
-        self.last_edited_layer_id = None;
-        self.seams = UvSeams::default();
-        self.tile_has_gutter.clear();
-        self.gutter_by_tile.clear();
-        self.dirty_height_varied = false;
-        self.composite = Composite::new(nw, nh);
-        for (cname, spec) in &self.custom_channels {
-            self.composite.custom.insert(cname.clone(), Tex2D::new(nw, nh, spec.default_value));
-        }
-
-        fn resize_layers(layers: &mut [MaterialLayer], custom: &BTreeMap<String, CustomChannelSpec>, nw: u32, nh: u32) {
-            for l in layers.iter_mut() {
-                if let Some(ref bmp) = l.mask.bitmap {
-                    let resized = resample_tex(&bmp.to_texture().to_tex2d(), nw, nh).first_channel();
-                    l.mask.bitmap = Some(std::sync::Arc::new(TiledTex::from_tex2d(&resized, bmp.blank_value())));
-                }
-                match &mut l.kind {
-                    MaterialLayerKind::Paint { channels, paint_alpha } => {
-                        *channels = std::sync::Arc::new(PaintChannels::new(nw, nh, custom));
-                        *paint_alpha = std::sync::Arc::new(TiledTex::new(nw, nh, [0.0, 0.0, 0.0, 0.0]));
-                    }
-                    MaterialLayerKind::Group { children, .. } => resize_layers(children, custom, nw, nh),
-                    _ => {}
-                }
-                l.cached_mask = None;
-                l.cached_pbr = None;
-                l.cache_dirty = true;
-            }
-        }
-        resize_layers(&mut self.layers, &self.custom_channels, nw, nh);
-        self.uv_gutter_key = (0, 0, 0);
-        self.sync_uv_gutter(mesh);
-        self.keep_mesh_maps_for_undo();
-        self.bake_mesh_maps_again(mesh);
-
-        let strokes = self.recorded_strokes.clone();
-        let saved_align = self.brush_alignment;
-        let saved_alpha = self.brush_alpha.clone();
-        let saved_angle = self.brush_angle_rad;
-        let saved_hardness = self.brush_falloff_hardness;
-        let saved_fg = self.active_face_group;
-        self.replaying_strokes = true;
-        let mut replayed_dabs = 0u32;
-        for st in &strokes {
-            self.brush_alignment = st.alignment;
-            self.brush_alpha = st.brush_alpha.as_deref().cloned();
-            self.brush_angle_rad = st.brush_angle_rad;
-            self.brush_falloff_hardness = st.hardness;
-            self.active_face_group = st.face_group;
-            if !st.continues {
-                self.stroke_anchors.clear();
-            }
-            if !st.dabs.is_empty() {
-                self.paint_3d_material_ribbon(
-                    mesh,
-                    st.layer_id,
-                    &st.dabs,
-                    st.brush,
-                    st.maps.as_deref(),
-                    st.tiling,
-                    st.sym_origin,
-                    st.radial_count,
-                    st.radial_axis,
-                    st.eraser,
-                );
-                replayed_dabs += st.dabs.len() as u32;
-            }
-        }
-        self.stroke_anchors.clear();
-        self.replaying_strokes = false;
-        self.brush_alignment = saved_align;
-        self.brush_alpha = saved_alpha;
-        self.brush_angle_rad = saved_angle;
-        self.brush_falloff_hardness = saved_hardness;
-        self.active_face_group = saved_fg;
-        let dims_changed = nw != prev_w || nh != prev_h || cols != prev_cols || rows != prev_rows;
-        let has_dim_snapshot = self.undo_stack.last().is_some_and(|p| matches!(p.change, UndoChange::Structure { .. }));
-        if dims_changed && !has_dim_snapshot && self.open_edit.is_none() {
-            self.forget_oldest_edits(self.undo_stack.len());
-        }
-        self.set_redo_aside(self.history_position());
-        self.evaluate_full();
-        replayed_dabs
     }
 }
 
@@ -7741,6 +7630,27 @@ fn find_layer_ref(list: &[MaterialLayer], id: u32) -> Option<&MaterialLayer> {
         }
     }
     None
+}
+
+/// The list that holds a layer, and where in it.
+fn list_of(list: &mut Vec<MaterialLayer>, id: u32) -> Option<(&mut Vec<MaterialLayer>, usize)> {
+    if let Some(at) = list.iter().position(|layer| layer.id == id) {
+        return Some((list, at));
+    }
+    list.iter_mut().find_map(|layer| match &mut layer.kind {
+        MaterialLayerKind::Group { children, .. } => list_of(children, id),
+        _ => None,
+    })
+}
+
+/// Gives a layer and all within it ids of their own, and notes the old and the new ones.
+fn renew_ids(layer: &mut MaterialLayer, next_id: &mut u32, ids: &mut Vec<(u32, u32)>) {
+    ids.push((layer.id, *next_id));
+    layer.id = *next_id;
+    *next_id += 1;
+    if let MaterialLayerKind::Group { children, .. } = &mut layer.kind {
+        children.iter_mut().for_each(|child| renew_ids(child, next_id, ids));
+    }
 }
 
 fn layer_contains_id(layer: &MaterialLayer, target_id: u32) -> bool {
@@ -9835,3 +9745,6 @@ mod incremental_paint_tests {
         }
     }
 }
+#[cfg(test)]
+#[path = "layer_bug_tests.rs"]
+mod layer_bug_tests;

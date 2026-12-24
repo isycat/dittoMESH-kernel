@@ -37,6 +37,9 @@ pub const BAKE_MAP_ALL: u32 = 0xFF;
 /// How far the high-poly surface stands from the low-poly one. For export and material graphs, so not in `BAKE_MAP_ALL`.
 pub const BAKE_MAP_HEIGHT: u32 = 1 << 8;
 
+/// The face groups of the low-poly mesh, for masks that follow them. Not in `BAKE_MAP_ALL` either.
+pub const BAKE_MAP_FACE_GROUPS: u32 = 1 << 9;
+
 const RAY_MAPS: u32 = BAKE_MAP_AO | BAKE_MAP_BENT_NORMAL | BAKE_MAP_THICKNESS;
 const MAX_RAYS: u32 = 1024;
 /// From this many rays on, a texel's own rays are even enough and `gather_block` would only blur.
@@ -134,10 +137,23 @@ pub fn bake_mesh_maps_udim(
     ao_rays: u32,
     seam_dilation_px: u32,
 ) -> HashMap<MeshMapKind, Tex2D> {
+    bake_own_maps(mesh, (width, height), (udim_cols, udim_rows), ao_rays, seam_dilation_px, BAKE_MAP_ALL & !BAKE_MAP_TANGENT_NORMAL)
+}
+
+/// The maps in `mask`, from the surface of the mesh itself.
+pub(crate) fn bake_own_maps(
+    mesh: &mut Mesh,
+    (width, height): (u32, u32),
+    (udim_cols, udim_rows): (u32, u32),
+    ao_rays: u32,
+    seam_dilation_px: u32,
+    mask: u32,
+) -> HashMap<MeshMapKind, Tex2D> {
     mesh.geom.ensure_adjacency();
     mesh.geom.recompute_aabb();
-    mesh.ensure_ray_bvh();
-    let mask = BAKE_MAP_ALL & !BAKE_MAP_TANGENT_NORMAL;
+    if mask & RAY_MAPS != 0 {
+        mesh.ensure_ray_bvh();
+    }
     bake_from_highpoly_udim(mesh, None, width, height, udim_cols, udim_rows, 0.0, ao_rays, seam_dilation_px, mask, false)
 }
 
@@ -617,21 +633,22 @@ impl<'a> Bake<'a> {
     fn run(&self) -> Vec<(MeshMapKind, Tex2D)> {
         use MeshMapKind::*;
         let kinds = [
-            (BAKE_MAP_TANGENT_NORMAL, TangentNormal, FLAT_NORMAL),
-            (BAKE_MAP_AO, AmbientOcclusion, gray(1.0)),
-            (BAKE_MAP_CURVATURE, Curvature, gray(0.5)),
-            (BAKE_MAP_WORLD_NORMAL, WorldNormal, FLAT_NORMAL),
-            (BAKE_MAP_BENT_NORMAL, BentNormal, FLAT_NORMAL),
-            (BAKE_MAP_THICKNESS, Thickness, gray(1.0)),
-            (BAKE_MAP_POSITION, Position, [0.5, 0.5, 0.5, 0.0]),
-            (BAKE_MAP_ID, IdMap, [0.0, 0.0, 0.0, 1.0]),
-            (BAKE_MAP_HEIGHT, Height, [0.0; 4]),
+            (BAKE_MAP_TANGENT_NORMAL, TangentNormal),
+            (BAKE_MAP_AO, AmbientOcclusion),
+            (BAKE_MAP_CURVATURE, Curvature),
+            (BAKE_MAP_WORLD_NORMAL, WorldNormal),
+            (BAKE_MAP_BENT_NORMAL, BentNormal),
+            (BAKE_MAP_THICKNESS, Thickness),
+            (BAKE_MAP_POSITION, Position),
+            (BAKE_MAP_ID, IdMap),
+            (BAKE_MAP_HEIGHT, Height),
+            (BAKE_MAP_FACE_GROUPS, FaceGroups),
         ];
         let (w, h) = (self.texels.width, self.texels.height);
         let mut maps: Vec<(MeshMapKind, Tex2D)> = kinds
             .into_iter()
             .filter(|(bit, ..)| self.mask & bit != 0)
-            .map(|(_, kind, empty)| (kind, Tex2D::new(w as u32, h as u32, empty)))
+            .map(|(_, kind)| (kind, Tex2D::new(w as u32, h as u32, kind.nothing_baked())))
             .collect();
         let outputs: Vec<(MeshMapKind, usize)> = maps.iter_mut().map(|(kind, tex)| (*kind, tex.data.as_mut_ptr() as usize)).collect();
 
@@ -729,6 +746,7 @@ impl<'a> Bake<'a> {
                 let group = face_group(surface.mesh, surface.tri).or_else(|| face_group(self.low, tri));
                 Some(id_to_color(group.unwrap_or(0)))
             }
+            MeshMapKind::FaceGroups => Some(id_to_color(face_group(self.low, tri).unwrap_or(0))),
             MeshMapKind::AmbientOcclusion | MeshMapKind::Thickness | MeshMapKind::BentNormal => None,
         }
     }

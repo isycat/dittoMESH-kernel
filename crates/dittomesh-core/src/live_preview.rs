@@ -133,7 +133,7 @@ fn keep<K: std::hash::Hash + Eq + Copy, T>(now: &mut Copies<K, T>, last: &Copies
     copy
 }
 
-struct Reduce<'a> {
+pub(crate) struct Reduce<'a> {
     factor: u32,
     /// Texels across one UDIM tile of the small stack.
     tile_width: u32,
@@ -142,7 +142,12 @@ struct Reduce<'a> {
     width: usize,
 }
 
-impl Reduce<'_> {
+impl<'a> Reduce<'a> {
+    /// Blocks of `factor` × `factor` texels, a power of two up to a tile, of textures `width` wide.
+    pub(crate) fn blocks(factor: u32, inside: &'a [u8], width: usize) -> Self {
+        Self { factor, tile_width: 0, inside, width }
+    }
+
     /// Settings in texels cover the same area with fewer of them.
     fn reduce_filter(&self, filter: &mut LayerFilter) {
         match filter {
@@ -165,7 +170,7 @@ impl Reduce<'_> {
         factor
     }
 
-    fn channels(&self, channels: &PaintChannels, alpha: &TiledTex) -> PaintChannels {
+    pub(crate) fn channels(&self, channels: &PaintChannels, alpha: &TiledTex) -> PaintChannels {
         let PaintChannels { base_color, metallic, roughness, height, normal, ao, emissive, custom } = channels;
         let alpha = Some(alpha);
         PaintChannels {
@@ -181,7 +186,7 @@ impl Reduce<'_> {
     }
 
     /// Averages blocks of texels. Those with paint count by how much of it they have, so that unpainted ones don't tint the edge.
-    fn plane<const N: usize>(&self, tex: &TiledTex<N>, alpha: Option<&TiledTex>) -> TiledTex<N> {
+    pub(crate) fn plane<const N: usize>(&self, tex: &TiledTex<N>, alpha: Option<&TiledTex>) -> TiledTex<N> {
         let factor = self.factor;
         let (w, h) = (tex.width / factor, tex.height / factor);
         if tex.is_empty() {

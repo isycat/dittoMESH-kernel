@@ -93,6 +93,21 @@ pub struct OpenEdit {
     generations: [u64; 3],
 }
 
+impl OpenEdit {
+    pub(crate) fn geometry(&self) -> &GeometryStore {
+        &self.geom
+    }
+
+    pub(crate) fn triangle_uvs(&self) -> Vec<[f32; 2]> {
+        crate::scene::triangle_uvs(&self.geom, self.topo.as_ref(), &self.attrs)
+    }
+
+    pub(crate) fn has_uvs(&self) -> bool {
+        let filled = |uv: Option<&[[f32; 2]]>| uv.is_some_and(|uv| !uv.is_empty());
+        filled(self.attrs.uv0_corner()) || filled(self.attrs.uv0_vertex())
+    }
+}
+
 impl Mesh {
     fn change_counters(&self) -> [u64; 3] {
         [self.dirty.geometry_generation, self.dirty.topology_generation, self.dirty.attribute_generation]

@@ -36,6 +36,8 @@ const TILE_TEXELS: usize = SPAN * SPAN;
 pub(crate) const BELOW_FLOATS: usize = PLANES * TILE_TEXELS;
 /// Weaker paint than this changes nothing.
 const FAINT: f32 = 1e-6;
+/// How far painted color reaches into the unpainted texels beside it before a filter blends the two.
+const BLEED: f32 = 8.0;
 
 type Lane = [f32; SPAN];
 
@@ -473,20 +475,96 @@ impl Piece {
                     self.blend_custom(name, layer, view, mask, |_, _| (value, 1.0));
                 }
             }
-            MaterialLayerKind::Paint { channels, paint_alpha } => self.blend_maps(&**channels, Some(paint_alpha), layer, view, mask, rules),
+            MaterialLayerKind::Paint { channels, paint_alpha } => {
+                let filtered = filtered_paint(layer, rect);
+                self.blend_maps(&**channels, Some(paint_alpha), filtered.as_ref(), layer, view, mask, rules);
+            }
             MaterialLayerKind::ProceduralGraph { .. } => {
                 if let Some(maps) = &layer.cached_pbr {
-                    self.blend_maps(maps, None, layer, view, mask, rules);
+                    self.blend_maps(maps, None, None, layer, view, mask, rules);
                 }
             }
             MaterialLayerKind::Adjustment { filter } => self.adjust(filter, layer, mask, &rules),
             MaterialLayerKind::Group { children, pass_through: true } => {
-                children.iter().for_each(|child| self.blend_layer(child, view, anchors));
+                let even = layer.opacity >= 1.0 && mask.is_none() && layer.channels.0 == PbrChannelMask::ALL.0;
+                if even {
+                    children.iter().for_each(|child| self.blend_layer(child, view, anchors));
+                } else {
+                    let mut inner = self.clone();
+                    children.iter().for_each(|child| inner.blend_layer(child, view, anchors));
+                    self.fade_to(&inner, layer.opacity, mask, &rules);
+                }
             }
             MaterialLayerKind::Group { children, pass_through: false } => {
-                let mut inner = self.clone();
-                children.iter().for_each(|child| inner.blend_layer(child, view, anchors));
-                self.blend_piece(&inner, layer, view, mask, &rules);
+                // Normals, occlusion and glow add to what is there, so a group collects its own from nothing.
+                let alone = |ground: Option<f32>| {
+                    let mut inner = self.clone();
+                    let count = texels(rect);
+                    let mut fill = |plane: usize, value: f32| inner.planes[plane * count..(plane + 1) * count].fill(value);
+                    [(AO, 1.0), (NORMAL, 0.5), (NORMAL + 1, 0.5), (NORMAL + 2, 1.0), (EMISSIVE, 0.0), (EMISSIVE + 1, 0.0), (EMISSIVE + 2, 0.0)]
+                        .into_iter()
+                        .for_each(|(plane, value)| fill(plane, value));
+                    if let Some(ground) = ground {
+                        (BASE..=HEIGHT).for_each(|plane| fill(plane, ground));
+                        inner.custom.values_mut().for_each(|texels| texels.fill([ground; 4]));
+                    }
+                    inner
+                };
+                let blends = |mode: LayerBlendMode| !matches!(mode, LayerBlendMode::Normal | LayerBlendMode::PassThrough);
+                let own = [Group::Base, Group::Metallic, Group::Roughness, Group::Height].iter().any(|&group| blends(rules.mode[group as usize]));
+                if own || (!self.custom.is_empty() && blends(layer.blend_mode)) {
+                    // On black and on white, the group's layers differ by what they let through.
+                    let (mut black, mut white) = (alone(Some(0.0)), alone(Some(1.0)));
+                    let mut seen = anchors.clone();
+                    children.iter().for_each(|child| black.blend_layer(child, view, &mut seen));
+                    children.iter().for_each(|child| white.blend_layer(child, view, anchors));
+                    self.blend_piece(&black, Some(&white), layer, view, mask, &rules);
+                } else {
+                    let mut inner = alone(None);
+                    children.iter().for_each(|child| inner.blend_layer(child, view, anchors));
+                    self.blend_piece(&inner, None, layer, view, mask, &rules);
+                }
+            }
+        }
+    }
+
+    /// Goes part of the way to `other`, which has the layers of a group on top of this.
+    fn fade_to(&mut self, other: &Self, opacity: f32, mask: Option<&MaskPlane>, rules: &Rules) {
+        let count = texels(self.rect);
+        let [left, top, right, _] = self.rect.map(|v| v as usize);
+        let groups = [
+            (Group::Base, BASE, 3),
+            (Group::Opacity, OPACITY, 1),
+            (Group::Metallic, METALLIC, 1),
+            (Group::Roughness, ROUGHNESS, 1),
+            (Group::Height, HEIGHT, 1),
+            (Group::Ao, AO, 1),
+            (Group::Normal, NORMAL, 3),
+            (Group::Emissive, EMISSIVE, 3),
+        ];
+        let weight = |mask: Option<&[[f32; 1]]>, s: usize| (opacity * mask.map_or(1.0, |mask| mask[s][0])).clamp(0.0, 1.0);
+        self.for_spans(|span, row, _| {
+            let mask = mask.map(|mask| mask.row(span.y, span.x0, span.x1));
+            let at = (span.y - top) * (right - left) + span.x0 - left;
+            for (_, first, planes) in groups.into_iter().filter(|(group, ..)| rules.on[*group as usize]) {
+                for plane in first..first + planes {
+                    let [lane] = row.planes(plane);
+                    let to = &other.planes[plane * count + at..][..lane.len()];
+                    lane.iter_mut().zip(to).enumerate().for_each(|(s, (value, to))| *value += (to - *value) * weight(mask, s));
+                }
+            }
+        });
+        for (name, texels) in &mut self.custom {
+            let Some(to) = other.custom.get(name) else { continue };
+            let mut at = 0;
+            for span in spans(self.rect) {
+                let mask = mask.map(|mask| mask.row(span.y, span.x0, span.x1));
+                for s in 0..span.x1 - span.x0 {
+                    let w = weight(mask, s);
+                    let to = to[at + s];
+                    texels[at + s].iter_mut().zip(to).for_each(|(value, to)| *value += (to - *value) * w);
+                }
+                at += span.x1 - span.x0;
             }
         }
     }
@@ -615,6 +693,7 @@ impl Piece {
         &mut self,
         maps: &'t S,
         paint_alpha: Option<&TiledTex>,
+        filtered: Option<&Tex2D>,
         layer: &MaterialLayer,
         view: &StackView,
         mask: Option<&MaskPlane>,
@@ -624,6 +703,7 @@ impl Piece {
         let missing = [(Group::Normal, normal), (Group::Ao, ao), (Group::Emissive, emissive)];
         let rules = missing.into_iter().filter(|(_, plane)| !plane.has_texels()).fold(rules, |rules, (group, _)| rules.off(&[group]));
         let glows = rules.on[Group::Emissive as usize];
+        let [left, top, right, _] = self.rect.map(|v| v as usize);
         self.for_spans(|span, row, source| {
             let Span { y, x0, x1 } = span;
             if paint_alpha.is_some_and(|alpha| alpha.zero_at(x0, y)) && metallic.zero_at(x0, y) && (!glows || emissive.zero_at(x0, y)) {
@@ -650,8 +730,13 @@ impl Piece {
                 let weights = &mut source.weights[group as usize][..row.len];
                 rules.weigh(group, weights, mask, cover, texels.colors().filter(|_| own));
                 if any_above_zero(weights) {
+                    let filtered = filtered.filter(|_| first == BASE).map(|tex| &tex.data[(y - top) * (right - left) + x0 - left..][..row.len]);
                     for k in 0..count {
                         let lane = &mut source.planes[first + k][..row.len];
+                        if let Some(colors) = filtered {
+                            lane.iter_mut().zip(colors).for_each(|(value, color)| *value = color[k]);
+                            continue;
+                        }
                         texels.zip(lane, component + k, |value, texel| *value = texel);
                     }
                 }
@@ -666,22 +751,41 @@ impl Piece {
         }
     }
 
-    /// Blends an isolated group, whose layers were blended among themselves in `inner`.
-    fn blend_piece(&mut self, inner: &Self, layer: &MaterialLayer, view: &StackView, mask: Option<&MaskPlane>, rules: &Rules) {
+    /// Blends an isolated group, whose layers were blended among themselves in `inner`. With `white` they lie on black there and on
+    /// white in it, which tells how much of what is below they cover.
+    fn blend_piece(&mut self, inner: &Self, white: Option<&Self>, layer: &MaterialLayer, view: &StackView, mask: Option<&MaskPlane>, rules: &Rules) {
         let count = texels(self.rect);
         let [left, top, right, _] = self.rect.map(|v| v as usize);
+        let cover = |black: f32, white: f32| (1.0 - (white - black)).clamp(0.0, 1.0);
         self.for_spans(|span, row, source| {
             let at = (span.y - top) * (right - left) + span.x0 - left;
             for (lane, plane) in source.planes.iter_mut().zip(inner.planes.chunks_exact(count)) {
                 lane[..row.len].copy_from_slice(&plane[at..at + row.len]);
             }
             source.weigh_evenly(rules, mask.map(|mask| mask.row(span.y, span.x0, span.x1)), row.len);
+            if let Some(white) = white {
+                for (group, first, planes) in
+                    [(Group::Base, BASE, 3), (Group::Opacity, OPACITY, 1), (Group::Metallic, METALLIC, 1), (Group::Roughness, ROUGHNESS, 1), (Group::Height, HEIGHT, 1)]
+                {
+                    for s in 0..row.len {
+                        let covered = cover(source.planes[first][s], white.planes[first * count + at + s]);
+                        source.weights[group as usize][s] *= covered;
+                        for plane in first..first + planes {
+                            source.planes[plane][s] /= covered.max(FAINT);
+                        }
+                    }
+                }
+            }
             row.blend(source, rules);
         });
         for (name, texels) in &inner.custom {
+            let white = white.and_then(|white| white.custom.get(name));
             self.blend_custom(name, layer, view, mask, |span, s| {
-                let [r, g, b, _] = texels[(span.y - top) * (right - left) + span.x0 - left + s];
-                ([r, g, b, 1.0], 1.0)
+                let at = (span.y - top) * (right - left) + span.x0 - left + s;
+                let [r, g, b, _] = texels[at];
+                let covered = white.map_or(1.0, |white| cover(r, white[at][0]));
+                let [r, g, b] = [r, g, b].map(|c| if white.is_some() { c / covered.max(FAINT) } else { c });
+                ([r, g, b, 1.0], covered)
             });
         }
     }
@@ -795,10 +899,69 @@ fn anchor_of(layer: &MaterialLayer, view: &StackView, rect: Rect, mask: Option<&
             }
             Some(snapshot)
         }
-        MaterialLayerKind::Paint { channels, paint_alpha } => Some(anchor_of_maps(&**channels, crop(&**paint_alpha, rect), rect)),
+        MaterialLayerKind::Paint { channels, paint_alpha } => {
+            // Paint in any channel counts. The four are kept apart in the coverage.
+            let mut shape = crop(&**paint_alpha, rect);
+            shape.data.iter_mut().for_each(|px| {
+                let most = px.iter().copied().fold(0.0, f32::max);
+                *px = [most, most, most, 1.0];
+            });
+            let mut snapshot = anchor_of_maps(&**channels, shape, rect);
+            if let Some(filtered) = filtered_paint(layer, rect) {
+                snapshot.base_color = filtered;
+            }
+            Some(snapshot)
+        }
         MaterialLayerKind::ProceduralGraph { .. } => layer.cached_pbr.as_ref().map(|maps| anchor_of_maps(maps, shape(), rect)),
         _ => None,
     }
+}
+
+/// What the mask of layer `id` can read of the layers blended before it. They have to be prepared.
+pub(crate) fn anchors_below(layers: &[MaterialLayer], id: u32, view: &StackView, rect: Rect) -> HashMap<String, AnchorSnapshot> {
+    fn gather(layers: &[MaterialLayer], id: u32, view: &StackView, rect: Rect, anchors: &mut HashMap<String, AnchorSnapshot>) -> bool {
+        layers.iter().any(|layer| {
+            if layer.id == id {
+                return true;
+            }
+            if let Some(name) = layer.anchor_name.as_ref().filter(|_| layer.shows()) {
+                let mask = layer.mask_within(rect, view.size, view.mesh_maps, anchors);
+                if let Some(snapshot) = anchor_of(layer, view, rect, mask.as_ref()) {
+                    anchors.insert(name.clone(), snapshot);
+                }
+            }
+            matches!(&layer.kind, MaterialLayerKind::Group { children, .. } if gather(children, id, view, rect, anchors))
+        })
+    }
+    let mut anchors = HashMap::new();
+    gather(layers, id, view, rect, &mut anchors);
+    anchors
+}
+
+/// The base color within `rect` that a painted layer shows, if it has filters.
+fn filtered_paint(layer: &MaterialLayer, rect: Rect) -> Option<Tex2D> {
+    let MaterialLayerKind::Paint { channels, paint_alpha } = &layer.kind else { return None };
+    if layer.filters.is_empty() {
+        return None;
+    }
+    let mut colors = crop(&channels.base_color, rect);
+    if layer.filters.iter().any(|filter| !filter.is_local()) {
+        // Texels without paint take the color of the paint around, or a filter that reads neighbours would mix them in.
+        let alpha = crop(&**paint_alpha, rect);
+        let mut around = colors.clone();
+        around.data.iter_mut().zip(&alpha.data).for_each(|(px, a)| *px = [px[0] * a[0], px[1] * a[0], px[2] * a[0], a[0]]);
+        let spread = [0, 1, 2, 3].map(|k| {
+            let lane = Tex2D { width: around.width, height: around.height, data: around.data.iter().map(|px| [px[k], px[k], px[k], 1.0]).collect() };
+            LayerFilter::Blur { radius: BLEED }.apply(&lane)
+        });
+        for (i, (px, a)) in colors.data.iter_mut().zip(&alpha.data).enumerate() {
+            let near = spread[3].data[i][0];
+            if a[0] <= FAINT && near > 1e-4 {
+                (0..3).for_each(|k| px[k] = spread[k].data[i][0] / near);
+            }
+        }
+    }
+    Some(layer.filters.iter().fold(colors, |colors, filter| filter.apply(&colors)))
 }
 
 fn anchor_of_maps<S: PbrPlanes>(maps: &S, mask: Tex2D, rect: Rect) -> AnchorSnapshot {
