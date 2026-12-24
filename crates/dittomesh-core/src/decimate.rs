@@ -277,17 +277,28 @@ pub fn decimate_qem(
         hold(&mut quadrics, s as usize, u as usize, v as usize);
         hold(&mut quadrics, t as usize, u as usize, v as usize);
     }
+    let mut has_outline = false;
     if preserve_boundaries {
+        for (slot, &key) in edge_keys.iter().enumerate() {
+            if key != u64::MAX && edge_counts[slot] == 1 {
+                is_boundary[(key >> 32) as usize] = true;
+                is_boundary[(key & 0xFFFF_FFFF) as usize] = true;
+                has_outline = true;
+            }
+        }
+    }
+    if has_outline {
         for (corner, &u) in indices.iter().enumerate() {
             let v = indices[if corner % 3 == 2 { corner - 2 } else { corner + 1 }];
+            if !is_boundary[u as usize] || !is_boundary[v as usize] {
+                continue;
+            }
             let key = ((u.min(v) as u64) << 32) | u.max(v) as u64;
             let mut slot = (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) as usize) & mask;
             while edge_keys[slot] != key {
                 slot = (slot + 1) & mask;
             }
             if edge_counts[slot] == 1 {
-                is_boundary[u as usize] = true;
-                is_boundary[v as usize] = true;
                 hold(&mut quadrics, corner / 3, u as usize, v as usize);
             }
         }
@@ -320,7 +331,7 @@ pub fn decimate_qem(
             edge_keys.resize(ecap, u64::MAX);
         }
         edge_keys[..ecap].fill(u64::MAX);
-        if edge_places.len() < ecap {
+        if has_outline && edge_places.len() < ecap {
             edge_places.resize(ecap, 0);
         }
 
@@ -346,11 +357,15 @@ pub fn decimate_qem(
                     if cur == u64::MAX {
                         edge_keys[slot] = key;
                         edges.push(EdgeCollapse { v0: lo, v1: hi, cost: 0.0, pos: [0.0; 3], uses: 1 });
-                        edge_places[slot] = edges.len() as u32 - 1;
+                        if has_outline {
+                            edge_places[slot] = edges.len() as u32 - 1;
+                        }
                         break;
                     }
                     if cur == key {
-                        edges[edge_places[slot] as usize].uses += 1;
+                        if has_outline {
+                            edges[edge_places[slot] as usize].uses += 1;
+                        }
                         break;
                     }
                     slot = (slot + 1) & emask;
@@ -358,7 +373,7 @@ pub fn decimate_qem(
             }
         }
 
-        if preserve_boundaries {
+        if has_outline {
             // An edge through the inside from outline to outline would pinch the mesh if it went.
             edges.retain(|e| e.uses == 1 || !is_boundary[e.v0 as usize]);
         }
@@ -403,70 +418,78 @@ pub fn decimate_qem(
         // Greedily accept a maximal vertex-disjoint batch of collapses (each collapse removes ~2 triangles!).
         let max_collapses = ((cur_tris - target_tris) / 2).max(1);
         moves.clear();
-        for e in &edges {
-            if moves.len() >= max_collapses {
-                break;
-            }
-            let a = e.v0 as usize;
-            let b = e.v1 as usize;
-            if locked[a] == pass_stamp || locked[b] == pass_stamp {
-                continue;
-            }
-            if !blocked.is_empty() && blocked.contains(&(e.v0, e.v1)) {
-                continue;
-            }
-            locked[a] = pass_stamp;
-            locked[b] = pass_stamp;
-            remap[b] = e.v0;
-            move_of[a] = moves.len() as u32;
-            move_of[b] = moves.len() as u32;
-            moves.push(Moved { kept: e.v0, gone: e.v1, pos: [px[a], py[a], pz[a]], quadric: quadrics[a], boundary: is_boundary[a] });
-            px[a] = e.pos[0];
-            py[a] = e.pos[1];
-            pz[a] = e.pos[2];
-            quadrics[a] = quadrics[a].add(quadrics[b]);
-            is_boundary[a] |= is_boundary[b];
-        }
-
-        // Take back what turns a triangle over. That can turn over another, so look again after.
-        let tried_all = blocked.is_empty();
-        blocked.clear();
+        let waiting = std::mem::take(&mut blocked);
+        let mut standing = 0usize;
+        let mut rest = edges.iter();
+        // Whatever is taken back makes room for more of the list.
         loop {
-            let turned = triangles_where(&indices, |tri| {
-                let v = [tri[0] as usize, tri[1] as usize, tri[2] as usize];
-                if v.iter().all(|&v| locked[v] != pass_stamp) {
-                    return false;
-                }
-                let to = v.map(|v| remap[v] as usize);
-                if to[0] == to[1] || to[1] == to[2] || to[2] == to[0] {
-                    return false;
-                }
-                let old = v.map(|v| {
-                    let moved = (locked[v] == pass_stamp).then(|| &moves[move_of[v] as usize]);
-                    moved.filter(|m| m.kept as usize == v).map_or([px[v], py[v], pz[v]], |m| m.pos)
-                });
-                turns_over(old, to.map(|v| [px[v], py[v], pz[v]]))
-            });
-            if turned.is_empty() {
-                break;
-            }
-            for v in turned.iter().flat_map(|&t| [0, 1, 2].map(|k| indices[t as usize * 3 + k] as usize)) {
-                if locked[v] != pass_stamp {
+            while standing < max_collapses {
+                let Some(e) = rest.next() else { break };
+                let a = e.v0 as usize;
+                let b = e.v1 as usize;
+                if locked[a] == pass_stamp || locked[b] == pass_stamp {
                     continue;
                 }
-                let m = moves[move_of[v] as usize];
-                let (a, b) = (m.kept as usize, m.gone as usize);
-                [px[a], py[a], pz[a]] = m.pos;
-                quadrics[a] = m.quadric;
-                is_boundary[a] = m.boundary;
-                remap[b] = m.gone;
-                locked[a] = 0;
-                locked[b] = 0;
-                blocked.insert((m.kept, m.gone));
+                if !waiting.is_empty() && waiting.contains(&(e.v0, e.v1)) {
+                    continue;
+                }
+                locked[a] = pass_stamp;
+                locked[b] = pass_stamp;
+                remap[b] = e.v0;
+                standing += 1;
+                move_of[a] = moves.len() as u32;
+                move_of[b] = moves.len() as u32;
+                moves.push(Moved { kept: e.v0, gone: e.v1, pos: [px[a], py[a], pz[a]], quadric: quadrics[a], boundary: is_boundary[a] });
+                px[a] = e.pos[0];
+                py[a] = e.pos[1];
+                pz[a] = e.pos[2];
+                quadrics[a] = quadrics[a].add(quadrics[b]);
+                is_boundary[a] |= is_boundary[b];
+            }
+
+            // Take back what turns a triangle over. That can turn over another, so look again after.
+            let taken_back = blocked.len();
+            loop {
+                let turned = triangles_where(&indices, |tri| {
+                    let v = [tri[0] as usize, tri[1] as usize, tri[2] as usize];
+                    if v.iter().all(|&v| locked[v] != pass_stamp) {
+                        return false;
+                    }
+                    let to = v.map(|v| remap[v] as usize);
+                    if to[0] == to[1] || to[1] == to[2] || to[2] == to[0] {
+                        return false;
+                    }
+                    let old = v.map(|v| {
+                        let moved = (locked[v] == pass_stamp).then(|| &moves[move_of[v] as usize]);
+                        moved.filter(|m| m.kept as usize == v).map_or([px[v], py[v], pz[v]], |m| m.pos)
+                    });
+                    turns_over(old, to.map(|v| [px[v], py[v], pz[v]]))
+                });
+                if turned.is_empty() {
+                    break;
+                }
+                for v in turned.iter().flat_map(|&t| [0, 1, 2].map(|k| indices[t as usize * 3 + k] as usize)) {
+                    if locked[v] != pass_stamp {
+                        continue;
+                    }
+                    let m = moves[move_of[v] as usize];
+                    let (a, b) = (m.kept as usize, m.gone as usize);
+                    [px[a], py[a], pz[a]] = m.pos;
+                    quadrics[a] = m.quadric;
+                    is_boundary[a] = m.boundary;
+                    remap[b] = m.gone;
+                    locked[a] = 0;
+                    locked[b] = 0;
+                    standing -= 1;
+                    blocked.insert((m.kept, m.gone));
+                }
+            }
+            if blocked.len() == taken_back {
+                break;
             }
         }
-        if blocked.len() == moves.len() {
-            if tried_all && blocked.is_empty() {
+        if standing == 0 {
+            if waiting.is_empty() && blocked.is_empty() {
                 break;
             }
             continue;
