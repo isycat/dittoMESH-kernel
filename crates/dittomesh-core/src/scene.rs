@@ -90,6 +90,8 @@ pub struct Mesh {
     pub transform_session: crate::viewport::EditTransformSession,
     pub edit_overlay: crate::viewport::EditOverlayCache,
     pub surface_cache: crate::viewport::SurfaceRenderCache,
+    /// What [`Mesh::take_surface_upload`] last handed out.
+    pub(crate) surface_upload: crate::surface_upload::SurfaceUpload,
     pub uv_overlay: crate::viewport::UvOverlayCache,
 }
 
@@ -162,6 +164,7 @@ impl Clone for Mesh {
             transform_session: crate::viewport::EditTransformSession::default(),
             edit_overlay: crate::viewport::EditOverlayCache::default(),
             surface_cache: crate::viewport::SurfaceRenderCache::default(),
+            surface_upload: Default::default(),
             uv_overlay: crate::viewport::UvOverlayCache::default(),
         }
     }
@@ -224,6 +227,7 @@ impl Mesh {
             transform_session: crate::viewport::EditTransformSession::default(),
             edit_overlay: crate::viewport::EditOverlayCache::default(),
             surface_cache: crate::viewport::SurfaceRenderCache::default(),
+            surface_upload: Default::default(),
             uv_overlay: crate::viewport::UvOverlayCache::default(),
         }
     }

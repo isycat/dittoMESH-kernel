@@ -64,6 +64,7 @@ pub mod tangents;
 pub mod baked_map;
 mod rect_tex;
 mod surface_map;
+pub mod surface_upload;
 mod texture_pack;
 mod tile_blend;
 pub mod tiled_tex;

@@ -1161,6 +1161,46 @@ int32_t dm_mat_stack_push_undo_snapshot(DmMaterialStack* stack);
 uint8_t* dm_io_export_glb_scene_pbr(const DmScene* scene, DmMeshId mesh_id, const DmSkeleton* skel, const DmMaterialStack* stack, uint32_t use_webp, size_t* out_len);
 uint8_t* dm_mat_stack_export_webp(const DmMaterialStack* stack, uint32_t channel_idx, uint32_t srgb, size_t* out_len);
 int32_t dm_mesh_surface_consume_dirty_ranges(DmScene* scene, DmMeshId mesh_id, DmDirtyRange* out_ranges, uint32_t max_ranges);
+
+/* One part of a mesh's indices, drawn with the material of one slot. */
+typedef struct DmMaterialRun {
+    uint32_t slot;
+    uint32_t first_index;
+    uint32_t index_count;
+} DmMaterialRun;
+
+/* The buffers already hold the mesh: there is nothing to send. */
+#define DM_UPLOAD_NONE 0u
+/* Send vertex_ranges and index_ranges. Everything else in the buffers is right. */
+#define DM_UPLOAD_RANGES 1u
+/* Send all vertices and all indices. With no vertices there is nothing to draw. */
+#define DM_UPLOAD_WHOLE 2u
+
+/* What brings a renderer's copy of a mesh up to date. The pointers hold until the next call for any mesh that
+ * changes or removes this one. */
+typedef struct DmMeshUpload {
+    const DmMoonshineVertex48* vertices;
+    /* The triangles of each run together. NULL unless mode is DM_UPLOAD_WHOLE or the mesh has a single run:
+     * otherwise the indices have not changed. */
+    const uint32_t* indices;
+    const DmMaterialRun* runs;
+    /* In vertices and in indices, not bytes. */
+    const DmDirtyRange* vertex_ranges;
+    const DmDirtyRange* index_ranges;
+    /* Names what the buffers hold once this has been sent. Pass it to the next call for this mesh. */
+    uint64_t state;
+    uint32_t vertex_count;
+    uint32_t index_count;
+    uint32_t run_count;
+    uint32_t vertex_range_count;
+    uint32_t index_range_count;
+    uint32_t mode;
+} DmMeshUpload;
+
+/* Brings the mesh's render copy up to date and tells what to send to buffers that are in held_state, 0 for new ones.
+ * A mesh has one record of what changed. So only one reader may take it: do not also draw the mesh through dm_gpu_*
+ * or call dm_mesh_surface_consume_dirty_ranges for it. Returns 1, or 0 when there is no such mesh. */
+int32_t dm_mesh_take_upload(DmScene* scene, DmMeshId mesh_id, uint64_t held_state, DmMeshUpload* out_upload);
 int32_t dm_uv_project_box(DmScene* scene, DmMeshId mesh_id, float scale);
 int32_t dm_uv_project_cylindrical(DmScene* scene, DmMeshId mesh_id);
 int32_t dm_uv_project_spherical(DmScene* scene, DmMeshId mesh_id);

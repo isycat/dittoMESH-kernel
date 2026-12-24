@@ -7733,6 +7733,59 @@ pub unsafe extern "C" fn dm_mesh_sync_surface_render_view(
 })
 }
 
+/// What brings a renderer's copy of a mesh up to date, see [`dittomesh_core::surface_upload::SurfaceUpload`].
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DmMeshUpload {
+    pub vertices: *const MoonshineVertex48,
+    pub indices: *const u32,
+    pub runs: *const dittomesh_core::surface_upload::MaterialRun,
+    pub vertex_ranges: *const DirtyRange,
+    pub index_ranges: *const DirtyRange,
+    pub state: u64,
+    pub vertex_count: u32,
+    pub index_count: u32,
+    pub run_count: u32,
+    pub vertex_range_count: u32,
+    pub index_range_count: u32,
+    pub mode: u32,
+}
+
+/// Brings the mesh's render copy up to date and tells what to send to buffers that are in `held_state`, `0` for new
+/// ones. Only one reader may take a mesh's changes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mesh_take_upload(
+    scene: *mut DmScene,
+    mesh_id: u64,
+    held_state: u64,
+    out_upload: *mut DmMeshUpload,
+) -> i32 {
+    catch_ffi_panic("dm_mesh_take_upload", FfiFallback::ffi_fallback(), || {
+        if scene.is_null() || out_upload.is_null() {
+            return 0;
+        }
+        let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0 };
+        mesh.take_surface_upload(held_state);
+        let (upload, surface) = (mesh.surface_upload(), &mesh.surface_cache);
+        let view = DmMeshUpload {
+            vertices: surface.vertices.as_ptr(),
+            indices: upload.indices(surface).map_or(std::ptr::null(), <[u32]>::as_ptr),
+            runs: upload.runs.as_ptr(),
+            vertex_ranges: upload.vertex_ranges.as_ptr(),
+            index_ranges: upload.index_ranges.as_ptr(),
+            state: upload.state,
+            vertex_count: surface.vertices.len() as u32,
+            index_count: surface.tri_indices.len() as u32,
+            run_count: upload.runs.len() as u32,
+            vertex_range_count: upload.vertex_ranges.len() as u32,
+            index_range_count: upload.index_ranges.len() as u32,
+            mode: upload.mode as u32,
+        };
+        unsafe { *out_upload = view };
+        1
+    })
+}
+
 /// Consumes coalesced render-vertex dirty ranges from `SurfaceRenderCache` for partial GPU VBO upload.
 /// Returns `-1` when a full VBO upload is required, `0` when clean, or `count > 0` written to `out_ranges`.
 #[unsafe(no_mangle)]
@@ -12936,6 +12989,30 @@ mod paint_archive_tests {
             }
             assert_eq!(dm_scene_enforce_selection_invariant(scene, std::ptr::null(), 0, -1), 0);
 
+            dm_scene_destroy(scene);
+        }
+    }
+
+    #[test]
+    fn take_upload_hands_out_the_whole_mesh_once_and_then_only_changes() {
+        unsafe {
+            let scene = dm_scene_create();
+            let id = dm_mesh_create_icosphere(scene, 1.0, 4);
+            let mut up = std::mem::zeroed::<DmMeshUpload>();
+            assert_eq!(dm_mesh_take_upload(scene, id, 0, &mut up), 1);
+            assert_eq!((up.mode, up.run_count, up.vertex_range_count), (2, 1, 0));
+            assert_eq!(slice::from_raw_parts(up.runs, 1)[0].index_count, up.index_count);
+            let indices = slice::from_raw_parts(up.indices, up.index_count as usize);
+            assert!(indices.iter().all(|&i| i < up.vertex_count));
+
+            let held = up.state;
+            assert_eq!(dm_mesh_take_upload(scene, id, held, &mut up), 1);
+            assert_eq!((up.mode, up.state), (0, held));
+
+            assert_eq!(dm_mesh_take_upload(scene, id, held + 1000, &mut up), 1);
+            assert_eq!(up.mode, 2, "a state this mesh never had");
+            assert_eq!(dm_mesh_take_upload(scene, id + 1000, 0, &mut up), 0);
+            assert_eq!(std::mem::size_of::<DmMeshUpload>(), 72);
             dm_scene_destroy(scene);
         }
     }
