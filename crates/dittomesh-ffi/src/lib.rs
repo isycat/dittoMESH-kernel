@@ -3738,14 +3738,20 @@ pub unsafe extern "C" fn dm_weight_transfer(scene: *mut DmScene, src_mesh_id: u6
 
 pub struct DmSkeleton {
     inner: dittomesh_core::Skeleton,
+    history: dittomesh_core::SkeletonHistory,
+}
+
+impl DmSkeleton {
+    fn new(inner: dittomesh_core::Skeleton) -> Self {
+        let history = dittomesh_core::SkeletonHistory::new(&inner);
+        Self { inner, history }
+    }
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn dm_skeleton_create() -> *mut DmSkeleton {
     catch_ffi_panic("dm_skeleton_create", FfiFallback::ffi_fallback(), || {
-    Box::into_raw(Box::new(DmSkeleton {
-        inner: dittomesh_core::Skeleton::new("Skeleton"),
-    }))
+    Box::into_raw(Box::new(DmSkeleton::new(dittomesh_core::Skeleton::new("Skeleton"))))
 })
 }
 
@@ -6187,7 +6193,7 @@ pub unsafe extern "C" fn dm_io_import_glb_scene(
         Err(e) => { set_last_error(format!("GLB import failed: {e}")); return DM_INVALID_MESH_ID; }
     };
     if !out_skel.is_null() {
-        let sk_ptr = asset.skeleton.map(|s| Box::into_raw(Box::new(DmSkeleton { inner: s }))).unwrap_or(std::ptr::null_mut());
+        let sk_ptr = asset.skeleton.map(|s| Box::into_raw(Box::new(DmSkeleton::new(s)))).unwrap_or(std::ptr::null_mut());
         unsafe { *out_skel = sk_ptr; }
     }
     unsafe { (*scene).inner.add_mesh(asset.mesh) }
@@ -6222,7 +6228,7 @@ pub unsafe extern "C" fn dm_io_import_usda(
     let Ok(text) = std::str::from_utf8(unsafe { slice::from_raw_parts(bytes, len) }) else { return DM_INVALID_MESH_ID; };
     let Ok(asset) = dittomesh_core::io_scene::import_usda(text) else { return DM_INVALID_MESH_ID; };
     if !out_skel.is_null() {
-        let sk_ptr = asset.skeleton.map(|s| Box::into_raw(Box::new(DmSkeleton { inner: s }))).unwrap_or(std::ptr::null_mut());
+        let sk_ptr = asset.skeleton.map(|s| Box::into_raw(Box::new(DmSkeleton::new(s)))).unwrap_or(std::ptr::null_mut());
         unsafe { *out_skel = sk_ptr; }
     }
     unsafe { (*scene).inner.add_mesh(asset.mesh) }
@@ -6257,7 +6263,7 @@ pub unsafe extern "C" fn dm_io_import_fbx_ascii(
     let Ok(text) = std::str::from_utf8(unsafe { slice::from_raw_parts(bytes, len) }) else { return DM_INVALID_MESH_ID; };
     let Ok(asset) = dittomesh_core::io_scene::import_fbx_ascii(text) else { return DM_INVALID_MESH_ID; };
     if !out_skel.is_null() {
-        let sk_ptr = asset.skeleton.map(|s| Box::into_raw(Box::new(DmSkeleton { inner: s }))).unwrap_or(std::ptr::null_mut());
+        let sk_ptr = asset.skeleton.map(|s| Box::into_raw(Box::new(DmSkeleton::new(s)))).unwrap_or(std::ptr::null_mut());
         unsafe { *out_skel = sk_ptr; }
     }
     unsafe { (*scene).inner.add_mesh(asset.mesh) }
@@ -7155,7 +7161,7 @@ pub unsafe extern "C" fn dm_io_import_fbx_auto(
         Err(e) => { set_last_error(format!("FBX import failed: {e}")); return DM_INVALID_MESH_ID; }
     };
     if !out_skel.is_null() {
-        let sk_ptr = asset.skeleton.map(|s| Box::into_raw(Box::new(DmSkeleton { inner: s }))).unwrap_or(std::ptr::null_mut());
+        let sk_ptr = asset.skeleton.map(|s| Box::into_raw(Box::new(DmSkeleton::new(s)))).unwrap_or(std::ptr::null_mut());
         unsafe { *out_skel = sk_ptr; }
     }
     unsafe { (*scene).inner.add_mesh(asset.mesh) }
@@ -8451,6 +8457,26 @@ pub unsafe extern "C" fn dm_skeleton_set_bone_name(
     let Ok(s) = std::str::from_utf8(unsafe { slice::from_raw_parts(name_utf8, name_len) }) else { return 0; };
     b.name = s.to_string();
     1
+})
+}
+
+/// Position of the skeleton as it is now in its history: a new one if it changed since the last call. It starts at 0.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_skeleton_history_position(skel: *mut DmSkeleton) -> u64 {
+    catch_ffi_panic("dm_skeleton_history_position", FfiFallback::ffi_fallback(), || {
+    if skel.is_null() { return 0; }
+    let DmSkeleton { inner, history } = unsafe { &mut *skel };
+    history.position(inner)
+})
+}
+
+/// Puts the skeleton back as it was at a position. 0, with nothing changed, if there is no such position.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_skeleton_seek_history(skel: *mut DmSkeleton, position: u64) -> i32 {
+    catch_ffi_panic("dm_skeleton_seek_history", FfiFallback::ffi_fallback(), || {
+    if skel.is_null() { return 0; }
+    let DmSkeleton { inner, history } = unsafe { &mut *skel };
+    i32::from(history.seek(inner, position))
 })
 }
 
@@ -10108,7 +10134,7 @@ pub unsafe extern "C" fn dm_scene_import_d3d(
         Err(e) => { set_last_error(format!(".d3d import failed: {e}")); return 0; }
     };
     if !out_skel.is_null() {
-        let sk_ptr = skel.map(|s| Box::into_raw(Box::new(DmSkeleton { inner: s }))).unwrap_or(std::ptr::null_mut());
+        let sk_ptr = skel.map(|s| Box::into_raw(Box::new(DmSkeleton::new(s)))).unwrap_or(std::ptr::null_mut());
         unsafe { *out_skel = sk_ptr; }
     }
     if !out_mesh_ids.is_null() && max_ids > 0 {

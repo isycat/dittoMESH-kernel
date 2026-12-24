@@ -179,7 +179,7 @@ pub fn quat_to_euler_xyz(q: [f32; 4]) -> [f32; 3] {
 }
 
 /// Rigid + non-uniform scale transform for bone pose evaluation.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BoneTransform {
     pub translation: [f32; 3],
     pub rotation: [f32; 4],
@@ -270,7 +270,7 @@ impl BoneTransform {
 // Bone, B-Bone, Constraints & Corrective Drivers
 // ============================================================================
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BendyBoneParams {
     pub segments: u32,
     pub curve_in_x: f32,
@@ -304,7 +304,7 @@ impl Default for BendyBoneParams {
 }
 
 /// Per-bone IK angular limits, axis locks & stiffness (e.g. hinge-only knee/elbow!).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct IkLimits {
     pub lock: [bool; 3],
     pub use_limit: [bool; 3],
@@ -346,7 +346,7 @@ pub enum RollRecalcMode {
 }
 
 /// Complete Blender 5 Bone Constraint stack (all 22 constraints!).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum BoneConstraint {
     /// Analytical 2-Bone IK (exact closed-form with Pole Target!) or Multi-Bone FABRIK IK when `chain_len != 2`!
     Ik {
@@ -415,7 +415,7 @@ pub enum BoneConstraint {
 }
 
 /// Hierarchical Blender 5 Bone Collection (replaces legacy fixed 32 bone layers!).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct BoneCollection {
     pub name: String,
     pub parent: Option<usize>,
@@ -618,7 +618,7 @@ impl SparseWeightTable {
 }
 
 /// Pose-Space Corrective Shape Key Driver (drives `ShapeKeyStack` weight from a bone's local bend angle!).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct CorrectiveShapeDriver {
     pub bone_id: u16,
     pub shape_key_idx: usize,
@@ -628,7 +628,7 @@ pub struct CorrectiveShapeDriver {
     pub angle_full_rad: f32,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Bone {
     pub name: String,
     pub parent: Option<u16>,
@@ -684,7 +684,7 @@ pub struct EvaluatedPose {
 }
 
 /// Hierarchical Blender 5.3+ Skeleton & Constraint Solver.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Skeleton {
     pub name: String,
     pub bones: Vec<Bone>,

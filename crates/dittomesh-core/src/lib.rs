@@ -49,6 +49,7 @@ pub mod ray_bvh;
 pub mod remesh;
 pub mod retopo;
 pub mod rigging;
+pub mod skeleton_history;
 pub mod scene;
 pub mod sculpt;
 pub mod sculpt_b5;
@@ -131,6 +132,7 @@ pub use rigging::{
     CorrectiveShapeDriver, EvaluatedPose, IkLimits, KeyframeInterp, LimitDistanceMode, RigAction,
     RollRecalcMode, Skeleton, SparseWeightTable,
 };
+pub use skeleton_history::SkeletonHistory;
 pub use scene::{Mesh, MeshMode, Scene};
 pub use sculpt::{BrushAlpha, BrushKind, BrushParams, DabResult, FalloffCurve, SculptStroke, SymmetryFlags};
 pub use sculpt_b5_ext::{alpha_stamp_preset, vdm_preset};

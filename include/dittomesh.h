@@ -993,6 +993,10 @@ uint32_t dm_skeleton_bone_count(const DmSkeleton* skel);
 int32_t dm_skeleton_get_bone_info(const DmSkeleton* skel, uint32_t bone_idx, DmBoneInfo* out_info);
 uint32_t dm_skeleton_get_bone_name(const DmSkeleton* skel, uint32_t bone_idx, uint8_t* out_utf8, uint32_t cap);
 int32_t dm_skeleton_set_bone_name(DmSkeleton* skel, uint32_t bone_idx, const uint8_t* name_utf8, size_t name_len);
+/* Position of the skeleton as it is now in its history: a new one if it changed since the last call. It starts at 0. */
+uint64_t dm_skeleton_history_position(DmSkeleton* skel);
+/* Puts the skeleton back as it was at a position. 0, with nothing changed, if there is no such position. */
+int32_t dm_skeleton_seek_history(DmSkeleton* skel, uint64_t position);
 uint32_t dm_skeleton_eval_world_bones(const DmSkeleton* skel, float* out_heads_xyz, float* out_tails_xyz, uint32_t max_bones);
 int32_t dm_nla_add_bone_strip(DmNlaStack* stack, uint32_t track_idx, float start_frame, float end_frame, uint32_t blend_mode, float influence, uint16_t bone_id, const float* times, const float* locs_xyz, const float* rots_xyzw, const float* scales_xyz, uint32_t key_count);
 uint32_t dm_nla_apply_to_skeleton(const DmNlaStack* stack, DmSkeleton* skel, float frame);
