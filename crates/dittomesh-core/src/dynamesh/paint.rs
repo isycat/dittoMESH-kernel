@@ -19,7 +19,8 @@ use super::rays::{SendPtr, par_fill};
 use crate::attr::{AttrColumn, AttrDomain, AttributeStore, semantic};
 use crate::geometry::GeometryStore;
 use crate::material_graph::Texture;
-use crate::material_layers::{MaterialLayer, MaterialLayerKind, MaterialLayerStack, PaintChannels};
+use crate::fill_maps::{FillMaps, PackedPbrMaps, sample_seamless};
+use crate::material_layers::{MaterialLayer, MaterialLayerKind, MaterialLayerStack, PaintChannels, ProjectionMode};
 use crate::pool::parallel_for;
 use crate::tiled_tex::TiledTex;
 
@@ -1320,6 +1321,187 @@ pub(super) fn readable(old: &GeometryStore, old_attrs: &AttributeStore, stack: &
     if fits && stack.udim_cols * stack.udim_rows == 1 { Readable::Yes } else { Readable::No }
 }
 
+/// A fill layer whose maps are laid over the UVs.
+struct UvFill {
+    id: u32,
+    maps: FillMaps,
+    tiling: f32,
+    offset: [f32; 2],
+    rotation: f32,
+    hardness: f32,
+    edge_blend: f32,
+}
+
+fn uv_fills(layers: &[MaterialLayer], out: &mut Vec<UvFill>) {
+    for layer in layers {
+        match &layer.kind {
+            MaterialLayerKind::Fill { maps: Some(maps), .. } if layer.projection == ProjectionMode::Uv => out.push(UvFill {
+                id: layer.id,
+                maps: maps.clone(),
+                tiling: layer.projection_tiling,
+                offset: layer.uv_offset,
+                rotation: layer.uv_rotation_rad,
+                hardness: layer.triplanar_hardness,
+                edge_blend: layer.tile_edge_blend,
+            }),
+            MaterialLayerKind::Group { children, .. } => uv_fills(children, out),
+            _ => {}
+        }
+    }
+}
+
+impl Remap {
+    /// For each texel within two of the surface but off it, the nearest texel on the surface. A
+    /// fill's maps are read between texels, so the rim of a chart must not show the blank beyond it.
+    fn rim(&self) -> Vec<(u32, u32)> {
+        let (w, h) = (self.size.0 as i32, self.size.1 as i32);
+        let on = |x: i32, y: i32| x >= 0 && y >= 0 && x < w && y < h && !self.src[(y * w + x) as usize][0].is_nan();
+        // Nearest first.
+        let mut around: Vec<(i32, i32)> = (-2..=2).flat_map(|dy| (-2..=2).map(move |dx| (dx, dy))).filter(|&d| d != (0, 0)).collect();
+        around.sort_by_key(|&(dx, dy)| (dx * dx + dy * dy, dy, dx));
+        let found = std::sync::Mutex::new(Vec::new());
+        parallel_for(h as usize, 16, |from, until| {
+            let mut mine = Vec::new();
+            for y in from as i32..until as i32 {
+                for x in 0..w {
+                    if on(x, y) {
+                        continue;
+                    }
+                    if let Some(&(dx, dy)) = around.iter().find(|&&(dx, dy)| on(x + dx, y + dy)) {
+                        mine.push(((y * w + x) as u32, ((y + dy) * w + x + dx) as u32));
+                    }
+                }
+            }
+            found.lock().unwrap().extend(mine);
+        });
+        found.into_inner().unwrap()
+    }
+
+    /// One plane of a fill's maps in the new layout: `copy` reads a texel of the old plane as it
+    /// is, which is right when `copies` and the texel comes from a texel centre, and `sample` reads
+    /// the old plane at coordinates from 0 to 1.
+    fn fill_plane<T: Copy + Send + Sync>(
+        &self,
+        blank: T,
+        copies: bool,
+        place: &(dyn Fn([f32; 2]) -> (f32, f32) + Sync),
+        copy: &(dyn Fn(usize) -> T + Sync),
+        sample: &(dyn Fn(f32, f32) -> T + Sync),
+        rim: &[(u32, u32)],
+    ) -> Vec<T> {
+        let (w, h) = (self.size.0 as usize, self.size.1 as usize);
+        let mut out = vec![blank; w * h];
+        let to = SendPtr(out.as_mut_ptr());
+        parallel_for(h, 16, |from, until| {
+            let to = to;
+            for y in from..until {
+                for x in 0..w {
+                    let at = self.src[y * w + x];
+                    if at[0].is_nan() {
+                        continue;
+                    }
+                    let value = if copies && at[0] - at[0].floor() == 0.5 && at[1] - at[1].floor() == 0.5 {
+                        copy((at[1] as usize).min(h - 1) * w + (at[0] as usize).min(w - 1))
+                    } else {
+                        let (u, v) = place(at);
+                        sample(u, v)
+                    };
+                    // SAFETY: each row is written by one thread.
+                    unsafe { *to.0.add(y * w + x) = value };
+                }
+            }
+        });
+        for &(to, from) in rim {
+            out[to as usize] = out[from as usize];
+        }
+        out
+    }
+}
+
+/// Four bytes of a packed texel between its neighbours, as numbers from 0 to 255. Wraps around.
+fn packed_bilinear(map: &[u32], w: usize, h: usize, u: f32, v: f32) -> [f32; 4] {
+    let split = |c: f32, size: usize| {
+        let at = c.rem_euclid(1.0) * size as f32 - 0.5;
+        let below = at.floor();
+        let wrap = |i: i64| i.rem_euclid(size as i64) as usize;
+        (wrap(below as i64), wrap(below as i64 + 1), at - below)
+    };
+    let ((x0, x1, tx), (y0, y1, ty)) = (split(u, w), split(v, h));
+    let bytes = |i: usize| -> [f32; 4] { std::array::from_fn(|k| (map[i] >> (24 - 8 * k) & 0xFF) as f32) };
+    let (a, b, c, d) = (bytes(y0 * w + x0), bytes(y0 * w + x1), bytes(y1 * w + x0), bytes(y1 * w + x1));
+    std::array::from_fn(|k| {
+        let (top, bottom) = (a[k] + (b[k] - a[k]) * tx, c[k] + (d[k] - c[k]) * tx);
+        top + (bottom - top) * ty
+    })
+}
+
+/// Lays the maps of the fill layers that follow the UVs out again in the new layout, with their
+/// tiling, offset and rotation applied, and resets those. Packed maps stay packed.
+fn remap_fills(stack: &mut MaterialLayerStack, remap: &Remap) {
+    let mut fills = Vec::new();
+    uv_fills(&stack.layers, &mut fills);
+    if fills.is_empty() {
+        return;
+    }
+    let rim = remap.rim();
+    let (w, h) = remap.size;
+    for fill in fills {
+        let (sin, cos) = fill.rotation.sin_cos();
+        let plain = fill.tiling == 1.0 && fill.rotation == 0.0 && fill.offset == [0.0; 2];
+        let copies = plain && fill.maps.size() == remap.size;
+        let place = |at: [f32; 2]| {
+            let (cu, cv) = (at[0] / w as f32 - 0.5, at[1] / h as f32 - 0.5);
+            ((cu * cos - cv * sin) * fill.tiling + 0.5 + fill.offset[0], (cu * sin + cv * cos) * fill.tiling + 0.5 + fill.offset[1])
+        };
+        let blend = fill.edge_blend;
+        match &fill.maps {
+            FillMaps::Packed(old) => {
+                let (ow, oh) = (old.width as usize, old.height as usize);
+                let plane = |map: &Vec<u32>, blank: u32| -> Vec<u32> {
+                    if map.is_empty() {
+                        return Vec::new();
+                    }
+                    remap.fill_plane(blank, copies, &place, &|i| map[i], &|u, v| {
+                        let [b] = sample_seamless(u, v, blend, |u, v| [packed_bilinear(map, ow, oh, u, v)]);
+                        b.iter().fold(0u32, |px, c| px << 8 | (c + 0.5).clamp(0.0, 255.0) as u32)
+                    }, &rim)
+                };
+                // Mid grey; half height, no occlusion, half rough, no metal; no glow.
+                let new = PackedPbrMaps {
+                    width: w,
+                    height: h,
+                    base: plane(&old.base, 0x0080_8080),
+                    aorm: plane(&old.aorm, 0x80FF_8000),
+                    emissive: plane(&old.emissive, 0),
+                };
+                stack.set_fill_packed_maps(fill.id, new);
+            }
+            FillMaps::Float(old) => {
+                let plane = |tex: &crate::material_graph::Tex2D, blank: [f32; 4]| -> crate::material_graph::Tex2D {
+                    if tex.data.is_empty() {
+                        return Texture { width: tex.width, height: tex.height, data: Vec::new() };
+                    }
+                    let same = copies && (tex.width, tex.height) == remap.size;
+                    let data = remap.fill_plane(blank, same, &place, &|i| tex.data[i], &|u, v| sample_seamless(u, v, blend, |u, v| [tex.sample_wrap(u, v)])[0], &rim);
+                    Texture { width: w, height: h, data }
+                };
+                let new = crate::material_graph::PbrTextureSet {
+                    base_color: plane(&old.base_color, [0.5, 0.5, 0.5, 1.0]),
+                    metallic: plane(&old.metallic, [0.0, 0.0, 0.0, 1.0]),
+                    roughness: plane(&old.roughness, [0.5, 0.5, 0.5, 1.0]),
+                    height: plane(&old.height, [0.5, 0.5, 0.5, 1.0]),
+                    normal: plane(&old.normal, crate::material_graph::PbrTextureSet::DEFAULT_NORMAL),
+                    ao: plane(&old.ao, crate::material_graph::PbrTextureSet::DEFAULT_AO),
+                    emissive: plane(&old.emissive, crate::material_graph::PbrTextureSet::DEFAULT_EMISSIVE),
+                    custom: old.custom.iter().map(|(name, tex)| (name.clone(), plane(tex, [0.0; 4]))).collect(),
+                };
+                stack.set_fill_pbr_maps(fill.id, Some(new));
+            }
+        }
+        stack.set_layer_uv_transform(fill.id, ProjectionMode::Uv, 1.0, 0.0, 0.0, 0.0, fill.hardness, 0.0);
+    }
+}
+
 /// Lays out new UVs for the remeshed surface and moves the painted layers of `stack` to them, as
 /// one step of the stack's history. Writes the UVs and the chart of each face into `new_attrs`.
 /// Returns `None`, with the stack untouched, when that is not possible.
@@ -1389,6 +1571,7 @@ pub(super) fn transfer(
     stack.begin_edit();
     stack.keep_mesh_maps_for_undo();
     remap_layers(&mut stack.layers, &remap);
+    remap_fills(stack, &remap);
     report.stage_ms[4] = super::ms(clock);
     let clock = super::now();
     stack.invalidate_layer_caches();
@@ -1632,6 +1815,67 @@ mod tests {
         let report = mesh.dynamesh_painted(&params, None, &mut stack).expect("remesh");
         assert!(!report.paint.transferred);
         assert_eq!(stack.history_position(), steps);
+    }
+
+    #[test]
+    fn an_imported_texture_in_a_fill_layer_follows_the_remesh() {
+        let mut mesh = primitives::make_uv_sphere(1.0, 96, 48);
+        let mut stack = MaterialLayerStack::new(512, 512);
+        let id = stack.add_fill_layer("Imported Material", [1.0; 4], 0.0, 0.5, 0.5);
+        // A texture that repeats smoothly, laid over the UVs twice, turned and shifted.
+        let side = 128usize;
+        let wave = |c: f32| (128.0 + 100.0 * (std::f32::consts::TAU * c).sin()).round() as i32;
+        let base: Vec<i32> = (0..side * side)
+            .map(|i| wave((i % side) as f32 / side as f32 + 0.5 / side as f32) << 16 | wave((i / side) as f32 / side as f32 + 0.5 / side as f32) << 8 | 0x40)
+            .collect();
+        assert!(stack.set_fill_packed_maps(id, PackedPbrMaps::new(side as u32, side as u32, &base, None, None).expect("maps")));
+        let (tiling, offset, rotation) = (2.0f32, [0.1f32, 0.3f32], 0.4f32);
+        assert!(stack.set_layer_uv_transform(id, ProjectionMode::Uv, tiling, offset[0], offset[1], rotation, 4.0, 0.0));
+        // Red and green the fill shows at a point of the sphere, from the UVs the sphere was made with.
+        let expected = |p: [f64; 3]| -> Option<[f32; 2]> {
+            let r = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
+            let v = 1.0 - (p[1] / r).clamp(-1.0, 1.0).acos() / std::f64::consts::PI;
+            let u = p[2].atan2(p[0]).rem_euclid(std::f64::consts::TAU) / std::f64::consts::TAU;
+            // Away from the poles and from the column where the sphere's own UVs run backwards.
+            if !(0.15..0.85).contains(&v) || !(0.05..0.9).contains(&u) {
+                return None;
+            }
+            let (sin, cos) = rotation.sin_cos();
+            let (cu, cv) = (u as f32 - 0.5, v as f32 - 0.5);
+            let (tu, tv) = ((cu * cos - cv * sin) * tiling + 0.5 + offset[0], (cu * sin + cv * cos) * tiling + 0.5 + offset[1]);
+            Some([128.0 + 100.0 * (std::f32::consts::TAU * tu).sin(), 128.0 + 100.0 * (std::f32::consts::TAU * tv).sin()])
+        };
+        let error = |mesh: &Mesh, stack: &MaterialLayerStack| -> f64 {
+            let MaterialLayerKind::Fill { maps: Some(FillMaps::Packed(maps)), .. } = &stack.layers[0].kind else { panic!("packed fill") };
+            assert_eq!((maps.width, maps.height), (512, 512));
+            assert_eq!((stack.layers[0].projection_tiling, stack.layers[0].uv_offset, stack.layers[0].uv_rotation_rad), (1.0, [0.0; 2], 0.0));
+            let (mut sum, mut n) = (0.0f64, 0usize);
+            texels(mesh, (512, 512), |at, p| {
+                if let Some(want) = expected(p) {
+                    let px = maps.base[at];
+                    sum += ((px >> 16 & 0xFF) as f64 - want[0] as f64).abs() + ((px >> 8 & 0xFF) as f64 - want[1] as f64).abs();
+                    n += 2;
+                    assert_eq!(px & 0xFF, 0x40, "blank bled in at {} {}", at % 512, at / 512);
+                }
+            });
+            assert!(n > 100_000);
+            sum / n as f64
+        };
+        let params = DynaMeshParams { size: DynaSize::EdgeLength(0.04), ..Default::default() };
+        assert!(mesh.dynamesh_painted(&params, None, &mut stack).expect("remesh").paint.transferred);
+        let first = error(&mesh, &stack);
+        let second_report = mesh.dynamesh_painted(&params, None, &mut stack).expect("remesh").paint;
+        let second = error(&mesh, &stack);
+        println!("fill: mean error {first:.2} of 255 after the first remesh, {second:.2} after the second");
+        // The sphere is made of flat faces, so its own UVs are a little off the round formula.
+        assert!(first < 4.0, "{first}");
+        assert!(second_report.texels_copied > 50 * second_report.texels_resampled);
+        assert!(second < first + 0.5, "{first} then {second}");
+        // Undo gives the texture and its placement back as they were imported.
+        assert!(stack.undo() && stack.undo());
+        let MaterialLayerKind::Fill { maps: Some(FillMaps::Packed(maps)), .. } = &stack.layers[0].kind else { panic!("packed fill") };
+        assert_eq!(maps.base, base.iter().map(|&px| px as u32).collect::<Vec<_>>());
+        assert_eq!((stack.layers[0].projection_tiling, stack.layers[0].uv_offset, stack.layers[0].uv_rotation_rad), (tiling, offset, rotation));
     }
 
     #[test]
