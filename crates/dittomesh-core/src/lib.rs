@@ -36,6 +36,7 @@ pub mod mask_effects;
 mod mask_lanes;
 pub mod material_graph;
 pub mod mat_graph_runner;
+pub mod face_sets;
 pub mod material_layers;
 pub mod menu_ops;
 pub mod mesh_delta;
@@ -64,6 +65,8 @@ pub mod sculpt_filters;
 pub mod sculpt_layers;
 #[cfg(test)]
 mod sculpt_layers_tests;
+#[cfg(test)]
+mod sculpt_brush_tests;
 pub mod selection;
 pub mod shapekeys;
 pub mod skin;

@@ -8,7 +8,8 @@ use crate::edit::EditResult;
 use crate::geometry::GeometryStore;
 use crate::pbvh::Pbvh;
 use crate::pool::parallel_for;
-use crate::topology::HalfEdgeMesh;
+use crate::refine_attrs::{FaceParents, append_vertices};
+use crate::topology::{HalfEdgeMesh, NONE};
 use crate::undo::{UndoEntry, UndoStack};
 
 /// How much of the brush's working set a dynamic topology step examines.
@@ -1195,6 +1196,9 @@ where
     let mut vert_colors: Option<Vec<[f32; 4]>> = None;
     let mut next_fid: u32 = 0;
     let mut init_next_fid: u32 = 0;
+    // Which face each new one was cut from, and which vertices each new one lies between.
+    let mut face_parents = FaceParents::from(u32::MAX);
+    let mut vert_parents: Vec<[u32; 4]> = Vec::new();
     let mut broken_fids: HashSet<u32> = HashSet::default();
     let mut dirty_normal_verts: HashSet<u32> = HashSet::default();
     // Maps original triangle slot -> current slot (usize::MAX if deleted) & reverse, size O(K).
@@ -1222,6 +1226,7 @@ where
                     });
                     next_fid = if faces.is_empty() { 0 } else { largest.into_inner() + 1 };
                     init_next_fid = next_fid;
+                    face_parents = FaceParents::from(next_fid);
                 }
                 if attrs
                     .get_vec2(crate::attr::AttrDomain::Corner, crate::attr::semantic::UV0)
@@ -1634,6 +1639,7 @@ where
                     0.5 * (geom.pz[uu] + geom.pz[vu]),
                 ];
                 let vid = geom.push_vertex(mid);
+                vert_parents.push([u, v, NONE, NONE]);
                 if let Some(ref mut vm) = vert_mask {
                     let m0 = vm.get(uu).copied().unwrap_or(0.0);
                     let m1 = vm.get(vu).copied().unwrap_or(0.0);
@@ -1794,6 +1800,7 @@ where
                     // 1-to-4 pure quad subdivision
                     (Some(m0), Some(m1), Some(m2), Some(m3)) => {
                         let c = push_quad_center(geom, &mut vert_mask, &mut vert_uvs, &mut vert_colors, &mut dirty_normal_verts, v);
+                        vert_parents.push(v);
                         let (f1, f2, f3) = (next_fid, next_fid + 1, next_fid + 2);
                         next_fid += 3;
                         push_q!([v[0], m0, c, m3], [u[0], um[0], uc, um[3]], q.fid);
@@ -1804,6 +1811,7 @@ where
                     // 3 split edges -> 3 pure quads + 1 transition triangle
                     (Some(m0), Some(m1), Some(m2), None) => {
                         let c = push_quad_center(geom, &mut vert_mask, &mut vert_uvs, &mut vert_colors, &mut dirty_normal_verts, v);
+                        vert_parents.push(v);
                         let (f1, f2, f3) = (next_fid, next_fid + 1, next_fid + 2);
                         next_fid += 3;
                         push_q!([m0, v[1], m1, c], [um[0], u[1], um[1], uc], q.fid);
@@ -1821,6 +1829,7 @@ where
                     // 2 adjacent edges split -> 3 pure quads (zero triangles!)
                     (Some(m0), Some(m1), None, None) => {
                         let c = push_quad_center(geom, &mut vert_mask, &mut vert_uvs, &mut vert_colors, &mut dirty_normal_verts, v);
+                        vert_parents.push(v);
                         let (f1, f2) = (next_fid, next_fid + 1);
                         next_fid += 2;
                         push_q!([m0, v[1], m1, c], [um[0], u[1], um[1], uc], q.fid);
@@ -1866,6 +1875,8 @@ where
                     }
                     _ => continue,
                 }
+
+                face_parents.cut(next_fid, q.fid);
 
                 // Write children 0 & 1 into the quad's existing triangle slots `t0` & `t1`, append the rest.
                 let write_slot = |slot: usize,
@@ -2026,6 +2037,7 @@ where
                             (geom.pz[ia] + geom.pz[ib] + geom.pz[ic]) * inv3,
                         ];
                         let ctr = geom.push_vertex(ctr_pos);
+                        vert_parents.push([a, b, c, NONE]);
                         if let Some(ref mut vm) = vert_mask {
                             let avg = (vm.get(ia).copied().unwrap_or(0.0)
                                 + vm.get(ib).copied().unwrap_or(0.0)
@@ -2074,6 +2086,7 @@ where
                 geom.tri_indices[base + 1] = out_tris[0][1];
                 geom.tri_indices[base + 2] = out_tris[0][2];
                 geom.tri_to_face[t] = out_fids[0];
+                face_parents.cut(next_fid, old_fid);
                 if let Some(ref mut cuv) = corner_uvs
                     && base + 2 < cuv.len()
                 {
@@ -2160,6 +2173,7 @@ where
                 0.5 * (geom.pz[u as usize] + geom.pz[v as usize]),
             ];
             let vid = geom.push_vertex(mid);
+            vert_parents.push([u, v, NONE, NONE]);
             if let Some(ref mut vm) = vert_mask {
                 let mm = 0.5 * (vm.get(u as usize).copied().unwrap_or(0.0) + vm.get(v as usize).copied().unwrap_or(0.0));
                 vm.push(mm);
@@ -2303,6 +2317,7 @@ where
                 if has_tri_to_face {
                     let fid = next_fid;
                     next_fid += 1;
+                    face_parents.cut(next_fid, geom.tri_to_face[t]);
                     geom.tri_to_face.push(fid);
                 }
                 local_tri_set.insert(new_t);
@@ -2310,6 +2325,8 @@ where
             }
         }
     }
+
+    append_vertices(attrs, init_vc, &vert_parents);
 
     // A split quad takes its diagonal from the template alone. Where a neighbouring face reaches the
     // same two corners, that diagonal can land on an edge the neighbour's own split just made.
@@ -2350,6 +2367,10 @@ where
         // `c`-`d` leaves the surface where it is and raises the worse triangle by 15%. Gives the corner
         // UVs of the two turned triangles, when the mesh has them.
         let flip_gain = |geom: &GeometryStore, t0: usize, t1: usize, a: u32, b: u32, c: u32, d: u32| -> Option<Option<FlipUvs>> {
+        // A turned edge would push the border between two groups or materials to and fro.
+        if has_tri_to_face && !face_parents.alike(attrs, geom.tri_to_face[t0], geom.tri_to_face[t1]) {
+            return None;
+        }
         let (pa, pb, pc, pd) = (vpos(geom, a), vpos(geom, b), vpos(geom, c), vpos(geom, d));
         let n0 = tri_normal_raw(pa, pb, pc);
         let n1 = tri_normal_raw(pb, pa, pd);
@@ -3069,6 +3090,7 @@ where
                 if broken_fids.contains(&fid) && !fid_kept.insert(fid) {
                     geom.tri_to_face[t] = next_fid;
                     next_fid += 1;
+                    face_parents.cut(next_fid, fid);
                 }
             }
         } else if !has_tri_to_face && !geom.tri_to_face.is_empty() {
@@ -3079,10 +3101,11 @@ where
         // into clean quads (skipping UV seams & unseen exterior rim halves) to heal transition triangles!
         if has_tri_to_face {
             let complete = |v| vert_complete(v, &vert_orig_id);
+            let alike = |a, b| face_parents.alike(attrs, a, b);
             let _ = if focused {
-                pair_loose_tris_into_quads(geom, &local_tris, corner_uvs.as_deref(), init_next_fid, complete)
+                pair_loose_tris_into_quads(geom, &local_tris, corner_uvs.as_deref(), init_next_fid, complete, alike)
             } else {
-                pair_local_tris_into_quads(geom, &local_tris, corner_uvs.as_deref(), init_next_fid, complete)
+                pair_local_tris_into_quads(geom, &local_tris, corner_uvs.as_deref(), init_next_fid, complete, alike)
             };
         }
 
@@ -3193,6 +3216,7 @@ where
             final_tc
         };
         attrs.resize_domains(final_vc, 0, face_slots, geom.tri_indices.len());
+        face_parents.hand_down(attrs);
         if attrs
             .get_f32(crate::attr::AttrDomain::Mesh, "auto_smooth_cos")
             .is_none()
@@ -3469,6 +3493,7 @@ fn pair_loose_tris_into_quads<F>(
     cuv_ro: Option<&[[f32; 2]]>,
     init_next_fid: u32,
     vert_complete: F,
+    alike: impl Fn(u32, u32) -> bool,
 ) -> u32
 where
     F: Fn(u32) -> bool,
@@ -3523,7 +3548,7 @@ where
                 continue;
             };
             let d = other[(j + 2) % 3];
-            if c == d || a == c || a == d || b == c || b == d {
+            if c == d || a == c || a == d || b == c || b == d || !alike(geom.tri_to_face[t0], geom.tri_to_face[t1]) {
                 continue;
             }
             if let Some(cuv) = cuv_valid {
@@ -3566,6 +3591,7 @@ fn pair_local_tris_into_quads<F>(
     cuv_ro: Option<&[[f32; 2]]>,
     init_next_fid: u32,
     vert_complete: F,
+    alike: impl Fn(u32, u32) -> bool,
 ) -> u32
 where
     F: Fn(u32) -> bool,
@@ -3652,7 +3678,7 @@ where
             continue;
         }
         let (a, b) = if fwd0 { (u, v) } else { (v, u) };
-        if a == c || a == d || b == c || b == d {
+        if a == c || a == d || b == c || b == d || !alike(geom.tri_to_face[t0], geom.tri_to_face[t1]) {
             continue;
         }
         if let Some(cuv) = cuv_valid {

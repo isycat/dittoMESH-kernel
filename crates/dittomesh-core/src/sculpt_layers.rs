@@ -5,7 +5,7 @@
 //! (including negative / overdriven values), mute toggles, mask-aware recording, merge-down,
 //! bake-to-base, and parallel evaluation directly into `GeometryStore`.
 
-use crate::attr::{AttrColumn, AttrDomain, AttributeStore, semantic};
+use crate::attr::{AttrColumn, AttrDomain, AttributeStore};
 use crate::dirty::DirtyTracker;
 use crate::geometry::GeometryStore;
 use crate::pbvh::Pbvh;
@@ -360,32 +360,6 @@ pub fn mask_by_normal(
     }
     dirty.mark_attribute_dirty(crate::dirty::DirtyFlags::MASK, None);
     non_zero
-}
-
-/// Procedural **Mask by Face Set**: sets mask to `value` on all vertices belonging to `face_set_id`.
-pub fn mask_by_face_set(
-    geom: &GeometryStore,
-    attrs: &mut AttributeStore,
-    dirty: &mut DirtyTracker,
-    face_set_id: i32,
-    value: f32,
-) -> u32 {
-    let vc = geom.vertex_count();
-    let fs: Vec<i32> = match attrs.get(AttrDomain::Vertex, semantic::FACE_SET) {
-        Some(AttrColumn::I32(v)) => v.clone(),
-        _ => return 0,
-    };
-    let mask = attrs.ensure_sculpt_mask(vc);
-    let val = value.clamp(0.0, 1.0);
-    let mut count = 0u32;
-    for (v, &id) in fs.iter().take(vc).enumerate() {
-        if id == face_set_id {
-            mask[v] = val;
-            count += 1;
-        }
-    }
-    dirty.mark_attribute_dirty(crate::dirty::DirtyFlags::MASK, None);
-    count
 }
 
 /// **Topology Rake**: slides interior vertices tangentially inside `(center, radius)` so mesh edges

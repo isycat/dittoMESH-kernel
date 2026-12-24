@@ -17,6 +17,7 @@ use crate::sculpt_b5_ext::{self, BrushTextureStamp, SculptPivotMode, VdmStamp};
 use crate::uv_ext::{self, UvAlignMode, UvDistortion, UvSculptBrush};
 use crate::weight_paint::{self, WeightBlendMode, WeightBrushParams};
 use crate::edit_ops;
+use crate::face_sets;
 use crate::geometry::GeometryStore;
 use crate::mesh_delta::{DyntopoShadow, MeshDelta};
 use crate::modifiers::ModifierStack;
@@ -604,6 +605,9 @@ impl Mesh {
         let steps_before = self.undo.position();
         let changed_topology = was_active && self.stroke.dyntopo_snapshot_pushed;
         let snapshot_at = if changed_topology { self.stroke.dyntopo_snapshot_at } else { 0 };
+        if self.stroke.kind == Some(BrushKind::FaceSet) {
+            self.note_attributes_changed();
+        }
         self.stroke.end(&mut self.undo);
         let recorded_layer = self.sculpt_layers.active_layer.filter(|_| was_active && self.sculpt_layers.is_active());
         if remesh::dyntopo_refine() == remesh::DyntopoRefine::Focused {
@@ -1343,6 +1347,7 @@ impl Mesh {
             radius,
             strength,
             substeps,
+            None,
         )
     }
 
@@ -1702,6 +1707,7 @@ impl Mesh {
             stroke_dir,
             plane_angle_rad,
             params,
+            None,
         )
     }
 
@@ -1821,29 +1827,29 @@ impl Mesh {
 
     pub fn face_set_init_from_loose_parts(&mut self) -> u32 {
         self.note_attributes_changed();
-        sculpt_b5::face_set_init_from_loose_parts(&mut self.geom, &mut self.attrs)
+        face_sets::from_loose_parts(&self.geom, &mut self.attrs)
     }
 
     pub fn face_set_init_from_sharp_edges(&mut self) -> u32 {
         self.note_attributes_changed();
         self.ensure_topology();
-        sculpt_b5::face_set_init_from_edge_boundaries(&self.geom, self.topo.as_ref().unwrap(), &mut self.attrs, false)
+        face_sets::from_edge_boundaries(&self.geom, self.topo.as_ref().unwrap(), &mut self.attrs, false)
     }
 
     pub fn face_set_init_from_uv_seams(&mut self) -> u32 {
         self.note_attributes_changed();
         self.ensure_topology();
-        sculpt_b5::face_set_init_from_edge_boundaries(&self.geom, self.topo.as_ref().unwrap(), &mut self.attrs, true)
+        face_sets::from_edge_boundaries(&self.geom, self.topo.as_ref().unwrap(), &mut self.attrs, true)
     }
 
     pub fn face_set_grow_shrink(&mut self, target_face_set: i32, grow: bool) -> u32 {
         self.note_attributes_changed();
-        sculpt_b5::face_set_grow_shrink(&mut self.geom, &mut self.attrs, target_face_set, grow)
+        face_sets::grow_or_shrink(&self.geom, &mut self.attrs, target_face_set, grow)
     }
 
     pub fn face_set_hide_toggle(&mut self, keep_face_set: i32) -> u32 {
         self.note_attributes_changed();
-        sculpt_b5::face_set_hide_toggle(&self.geom, &mut self.attrs, keep_face_set)
+        face_sets::isolate(&self.geom, &mut self.attrs, keep_face_set)
     }
 
     pub fn visibility_reveal_all(&mut self) {
@@ -2233,7 +2239,7 @@ impl Mesh {
     }
 
     pub fn mask_by_face_set(&mut self, face_set_id: i32, value: f32) -> u32 {
-        sculpt_layers::mask_by_face_set(&self.geom, &mut self.attrs, &mut self.dirty, face_set_id, value)
+        face_sets::mask(&self.geom, &mut self.attrs, &mut self.dirty, face_set_id, value)
     }
 
     pub fn sculpt_topology_rake(&mut self, center: [f32; 3], stroke_dir: [f32; 3], radius: f32, strength: f32) -> u32 {

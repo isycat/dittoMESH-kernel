@@ -291,6 +291,26 @@ unsafe extern "C" {
         falloff_curve: u32,
     ) -> ZigAabbResult;
 
+    pub fn dm_zig_sculpt_layer(
+        px: *mut f32,
+        py: *mut f32,
+        pz: *mut f32,
+        orig_px: *const f32,
+        orig_py: *const f32,
+        orig_pz: *const f32,
+        mask: *const f32,
+        count: usize,
+        cx: f32,
+        cy: f32,
+        cz: f32,
+        dir_x: f32,
+        dir_y: f32,
+        dir_z: f32,
+        radius_sq: f32,
+        height: f32,
+        falloff_curve: u32,
+    ) -> ZigAabbResult;
+
     pub fn dm_zig_sculpt_pinch_crease(
         px: *mut f32,
         py: *mut f32,

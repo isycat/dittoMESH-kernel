@@ -497,3 +497,160 @@ pub fn with_changes(own: AttributeStore, then: &AttributeStore, now: AttributeSt
         mask_disabled: now.mask_disabled,
     }
 }
+
+/// Gives the last vertices of a mesh what lies between the vertices they were made from, in every
+/// column that covers the ones before them. `from` lists up to four vertices for each new one.
+#[inline(never)]
+pub fn append_vertices(attrs: &mut AttributeStore, count_before: usize, from: &[[u32; 4]]) {
+    if from.is_empty() {
+        return;
+    }
+    // Taken out while they grow, so that the mesh is not copied for every step of a brush.
+    let bone_columns = [semantic::SKIN_INDICES4, semantic::SKIN_WEIGHTS4].map(|name| (AttrDomain::Vertex, name.to_string()));
+    let mut bones = [attrs.columns.remove(&bone_columns[0]), attrs.columns.remove(&bone_columns[1])];
+    if let [Some(AttrColumn::U16x4(ids)), Some(AttrColumn::Vec4(weights))] = &mut bones
+        && ids.len() == count_before
+        && weights.len() == count_before
+    {
+        for parts in from {
+            let known = || parts.iter().filter(|&&v| v != NONE);
+            let share = 1.0 / known().count().max(1) as f32;
+            let mixed = mix_bones(known().map(|&v| (ids[v as usize], weights[v as usize], share)));
+            ids.push(mixed.0);
+            weights.push(mixed.1);
+        }
+    }
+    for ((domain, _), column) in &mut attrs.columns {
+        if *domain != AttrDomain::Vertex || column.len() != count_before {
+            continue;
+        }
+        macro_rules! between {
+            ($values:expr) => {
+                for parts in from {
+                    let mut sum = [0.0; _];
+                    let mut count = 0.0;
+                    for &v in parts.iter().filter(|&&v| v != NONE) {
+                        sum.iter_mut().zip($values[v as usize]).for_each(|(sum, value)| *sum += value);
+                        count += 1.0;
+                    }
+                    $values.push(sum.map(|sum| sum / f32::max(count, 1.0)));
+                }
+            };
+        }
+        macro_rules! first {
+            ($values:expr) => {
+                for parts in from {
+                    let value = $values[parts[0] as usize];
+                    $values.push(value);
+                }
+            };
+        }
+        match column {
+            AttrColumn::F32(values) => {
+                for parts in from {
+                    let known = || parts.iter().filter(|&&v| v != NONE);
+                    let sum: f32 = known().map(|&v| values[v as usize]).sum();
+                    values.push(sum / known().count().max(1) as f32);
+                }
+            }
+            AttrColumn::Vec2(values) => between!(values),
+            AttrColumn::Vec3(values) => between!(values),
+            AttrColumn::Vec4(values) => between!(values),
+            AttrColumn::U32(values) => first!(values),
+            AttrColumn::I32(values) => first!(values),
+            AttrColumn::U8(values) => first!(values),
+            AttrColumn::U16x4(values) => first!(values),
+            AttrColumn::U64(values) => first!(values),
+        }
+    }
+    for flags in [&mut attrs.vert_select, &mut attrs.vert_hide] {
+        flags.resize(count_before, false);
+        flags.resize(count_before + from.len(), false);
+        if flags.count_ones() > 0 {
+            for (new, parts) in (count_before..).zip(from) {
+                let set = parts.iter().filter(|&&v| v != NONE).all(|&v| flags.get(v as usize));
+                flags.set(new, set);
+            }
+        }
+    }
+    for (key, column) in bone_columns.into_iter().zip(bones) {
+        if let Some(column) = column {
+            attrs.columns.insert(key, column);
+        }
+    }
+}
+
+/// From which face of a mesh each of the faces that replace it was cut.
+#[derive(Debug)]
+pub struct FaceParents {
+    first: u32,
+    parents: Vec<u32>,
+}
+
+impl FaceParents {
+    /// For faces that get numbers from `first` on.
+    pub fn from(first: u32) -> Self {
+        Self { first, parents: Vec::new() }
+    }
+
+    /// Notes that every face up to `next` without a parent so far was cut from `parent`.
+    pub fn cut(&mut self, next: u32, parent: u32) {
+        let parent = self.origin(parent);
+        self.parents.resize((next - self.first) as usize, parent);
+    }
+
+    pub fn origin(&self, face: u32) -> u32 {
+        face.checked_sub(self.first).and_then(|at| self.parents.get(at as usize).copied()).unwrap_or(face)
+    }
+
+    /// Whether two faces belong to the same group, material and so on, so that they may become one.
+    #[inline(never)]
+    pub fn alike(&self, attrs: &AttributeStore, a: u32, b: u32) -> bool {
+        let (a, b) = (self.origin(a) as usize, self.origin(b) as usize);
+        a == b
+            || attrs.face_hide.get(a) == attrs.face_hide.get(b)
+                && attrs.columns.iter().filter(|((domain, _), _)| *domain == AttrDomain::Face).all(|(_, column)| match column {
+                    AttrColumn::U32(v) => v.get(a) == v.get(b),
+                    AttrColumn::I32(v) => v.get(a) == v.get(b),
+                    AttrColumn::U8(v) => v.get(a) == v.get(b),
+                    _ => true,
+                })
+    }
+
+    /// Gives the new faces what their parents have. The face columns must already have room for them.
+    #[inline(never)]
+    pub fn hand_down(&self, attrs: &mut AttributeStore) {
+        let pairs = || (self.first as usize..).zip(self.parents.iter().map(|&parent| parent as usize));
+        for ((domain, _), column) in &mut attrs.columns {
+            if *domain != AttrDomain::Face {
+                continue;
+            }
+            macro_rules! copy {
+                ($values:expr) => {
+                    for (new, parent) in pairs() {
+                        if new < $values.len() && parent < $values.len() {
+                            $values[new] = $values[parent];
+                        }
+                    }
+                };
+            }
+            match column {
+                AttrColumn::F32(v) => copy!(v),
+                AttrColumn::Vec2(v) => copy!(v),
+                AttrColumn::Vec3(v) => copy!(v),
+                AttrColumn::Vec4(v) => copy!(v),
+                AttrColumn::U32(v) => copy!(v),
+                AttrColumn::I32(v) => copy!(v),
+                AttrColumn::U8(v) => copy!(v),
+                AttrColumn::U16x4(v) => copy!(v),
+                AttrColumn::U64(v) => copy!(v),
+            }
+        }
+        for flags in [&mut attrs.face_select, &mut attrs.face_hide] {
+            for (new, parent) in pairs() {
+                let set = flags.get(parent);
+                flags.set(new, set);
+            }
+        }
+    }
+}

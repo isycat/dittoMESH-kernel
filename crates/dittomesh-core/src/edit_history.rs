@@ -601,7 +601,7 @@ mod tests {
         assert!(mesh.end_edit());
         stroke(&mut mesh, 0.5);
         assert!(mesh.undo());
-        assert!(mesh.attrs.get(AttrDomain::Vertex, semantic::FACE_SET).is_some());
+        assert!(mesh.attrs.get(AttrDomain::Face, semantic::FACE_SET).is_some());
     }
 
     #[test]

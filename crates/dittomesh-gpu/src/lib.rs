@@ -2455,6 +2455,39 @@ mod tests {
     }
 
     #[test]
+    fn leaving_sculpt_mode_draws_the_sculpted_mesh() {
+        use dittomesh_core::scene::MeshMode;
+        use dittomesh_core::{BrushKind, BrushParams};
+        let (w, h) = (160u32, 120u32);
+        let desc = test_frame_desc(w, h, [0.0, 0.0, 3.0]);
+        let draw = |gpu: &mut GpuViewport, scene: &mut Scene, mesh_id: u64| {
+            let draws =
+                [GpuMeshDraw { mesh_id, selected: 0, opacity: 1.0, slots_ptr: std::ptr::null(), slot_count: 0, _pad: 0 }];
+            let mut out = vec![0u8; (w * h * 4) as usize];
+            gpu.render_frame(scene, &desc, &draws, &GpuOverlayDesc::default(), &mut out).unwrap();
+            out
+        };
+        let (Ok(mut gpu), Ok(mut fresh)) = (GpuViewport::new(), GpuViewport::new()) else {
+            return;
+        };
+        let mut scene = Scene::new();
+        // Without UVs, like an STL file.
+        let mesh_id = scene.add_mesh(dittomesh_core::primitives::make_icosphere(1.0, 4));
+        let mesh = scene.meshes.get_mut(&mesh_id).unwrap();
+        mesh.set_mode(MeshMode::Sculpt);
+        mesh.begin_sculpt_stroke(BrushKind::Draw, [0.0, 0.0, 1.0]);
+        mesh.sculpt_dab([0.0, 0.0, 1.0], [0.0, 0.0, 1.0], BrushParams { radius: 0.4, strength: 0.5, ..Default::default() });
+        mesh.end_sculpt_stroke();
+        draw(&mut gpu, &mut scene, mesh_id);
+        for mode in [MeshMode::Object, MeshMode::Sculpt] {
+            scene.meshes.get_mut(&mesh_id).unwrap().set_mode(mode);
+            let picture = draw(&mut gpu, &mut scene, mesh_id);
+            fresh.meshes.clear();
+            assert!(picture == draw(&mut fresh, &mut scene, mesh_id), "after switching to {mode:?}");
+        }
+    }
+
+    #[test]
     fn sync_render_frame_after_mixed_ready_and_pending_pipelined_slots_unmaps_both_cleanly() {
         let Ok(mut gpu) = GpuViewport::new() else {
             return;

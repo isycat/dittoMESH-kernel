@@ -3180,7 +3180,7 @@ pub unsafe extern "C" fn dm_sculpt_mask_by_face_set(scene: *mut DmScene, mesh_id
     catch_ffi_panic("dm_sculpt_mask_by_face_set", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
-    dittomesh_core::sculpt_layers::mask_by_face_set(&mesh.geom, &mut mesh.attrs, &mut mesh.dirty, face_set_id, value)
+    mesh.mask_by_face_set(face_set_id, value)
 })
 }
 

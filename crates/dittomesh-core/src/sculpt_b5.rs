@@ -10,18 +10,19 @@
 //! - Visibility, Lasso & Trim Gestures (`box_hide`, `lasso_hide`, `lasso_mask`, `box_face_set`, `lasso_face_set`, `box_trim`, `line_trim`)
 //! - Mesh Fairing (`fair_positions` C0 Laplacian & `fair_tangency` C1 Biharmonic, matching `BKE_mesh_fair`).
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 
 use crate::attr::{AttrColumn, AttrDomain, AttrType, AttributeStore, semantic};
 use crate::dirty::{DirtyFlags, DirtyTracker};
 use crate::edit::EditResult;
 use crate::edit_ops;
+use crate::face_sets;
 use crate::geometry::GeometryStore;
 use crate::pbvh::Pbvh;
 use crate::primitives;
 use crate::ray_bvh::RayBvh;
 use crate::remesh;
-use crate::sculpt::{BrushKind, BrushParams, DabResult, FalloffCurve};
+use crate::sculpt::{BrushKind, BrushParams, DabResult, FalloffCurve, LeafMasks};
 use crate::topology::HalfEdgeMesh;
 use crate::undo::{UndoEntry, UndoStack};
 
@@ -572,6 +573,7 @@ pub fn sculpt_multi_plane_scrape_dab(
     stroke_dir: [f32; 3],
     plane_angle_rad: f32,
     params: BrushParams,
+    protected: Option<LeafMasks<'_>>,
 ) -> DabResult {
     let vc = geom.vertex_count();
     if vc == 0
@@ -618,10 +620,7 @@ pub fn sculpt_multi_plane_scrape_dab(
     let n_right = [n[0] * ca + side[0] * sa * sign, n[1] * ca + side[1] * sa * sign, n[2] * ca + side[2] * sa * sign];
     let n_left = [n[0] * ca - side[0] * sa * sign, n[1] * ca - side[1] * sa * sign, n[2] * ca - side[2] * sa * sign];
 
-    let mask = match attrs.get(AttrDomain::Vertex, semantic::SCULPT_MASK) {
-        Some(AttrColumn::F32(m)) if m.len() == vc => Some(m.as_slice()),
-        _ => None,
-    };
+    let mask = attrs.active_sculpt_mask().filter(|m| m.len() == vc);
 
     let mut modified = 0u32;
     let mut touched_leaves = 0u32;
@@ -643,6 +642,7 @@ pub fn sculpt_multi_plane_scrape_dab(
             if e > vc {
                 continue;
             }
+            let leaf_mask = protected.and_then(|masks| masks.of(li)).or_else(|| mask.map(|mask| &mask[s..e]));
             let mut leaf_mod = 0u32;
             let mut aabb = crate::geometry::Aabb::EMPTY;
             for v in s..e {
@@ -652,7 +652,7 @@ pub fn sculpt_multi_plane_scrape_dab(
                     let dz = geom.pz[v] - center[2];
                     let d2 = dx * dx + dy * dy + dz * dz;
                     if d2 <= r2 {
-                        let m = mask.map_or(0.0, |mm| mm[v].clamp(0.0, 1.0));
+                        let m = leaf_mask.map_or(0.0, |mm| mm[v - s].clamp(0.0, 1.0));
                         let w = eval_falloff(params.falloff, d2.sqrt() / r) * strength * (1.0 - m);
                         if w > 1e-6 {
                             let s_coord = dx * side[0] + dy * side[1] + dz * side[2];
@@ -815,14 +815,8 @@ pub fn sculpt_add_primitive(
     *topo = None;
     attrs.resize_domains(new_vc, new_tc * 3 / 2, new_tc, new_tc * 3);
 
-    // Assign a fresh Face Set ID to the newly inserted primitive!
-    let fs_col = attrs.ensure_column(AttrDomain::Vertex, semantic::FACE_SET, AttrType::I32, new_vc);
-    if let AttrColumn::I32(fs) = fs_col {
-        let next_id = fs.iter().copied().max().unwrap_or(0) + 1;
-        for v in (base_v as usize)..new_vc {
-            fs[v] = next_id;
-        }
-    }
+    let group = face_sets::unused_group(attrs);
+    face_sets::assign_from_triangle(geom, attrs, group, new_tc - ptc);
 
     pbvh.invalidate();
     dirty.mark_all_dirty(new_vc as u32);
@@ -1434,163 +1428,6 @@ fn rotate_around_axis(p: [f32; 3], pivot: [f32; 3], axis: [f32; 3], angle: f32) 
 // Face Set Operations & Visibility Management
 // ============================================================================
 
-/// Initializes Face Sets from connected mesh islands (loose parts).
-pub fn face_set_init_from_loose_parts(geom: &mut GeometryStore, attrs: &mut AttributeStore) -> u32 {
-    let vc = geom.vertex_count();
-    let adj = {
-        geom.ensure_adjacency();
-        geom.adjacency.clone()
-    };
-    let mut visited = vec![false; vc];
-    let mut labels = vec![0i32; vc];
-    let mut next_id = 1i32;
-
-    for start in 0..vc {
-        if visited[start] {
-            continue;
-        }
-        let mut q = VecDeque::new();
-        visited[start] = true;
-        labels[start] = next_id;
-        q.push_back(start as u32);
-        while let Some(u) = q.pop_front() {
-            for &nb in adj.neighbors_of(u) {
-                let nbu = nb as usize;
-                if !visited[nbu] {
-                    visited[nbu] = true;
-                    labels[nbu] = next_id;
-                    q.push_back(nb);
-                }
-            }
-        }
-        next_id += 1;
-    }
-
-    let col = attrs.ensure_column(AttrDomain::Vertex, semantic::FACE_SET, AttrType::I32, vc);
-    if let AttrColumn::I32(fs) = col {
-        *fs = labels;
-    }
-    (next_id - 1) as u32
-}
-
-/// Initializes Face Sets by flood-filling across edges that are NOT marked sharp or UV seams.
-pub fn face_set_init_from_edge_boundaries(
-    geom: &GeometryStore,
-    topo: &HalfEdgeMesh,
-    attrs: &mut AttributeStore,
-    use_seams: bool,
-) -> u32 {
-    let vc = geom.vertex_count();
-    let mut blocked_edges: HashSet<(u32, u32)> = HashSet::new();
-    let bitset = if use_seams { &attrs.edge_seam } else { &attrs.edge_sharp };
-    for e in bitset.iter_ones() {
-        let eu = e as usize;
-        if eu < topo.edge_v0.len() {
-            let (a, b) = (topo.edge_v0[eu], topo.edge_v1[eu]);
-            blocked_edges.insert(if a < b { (a, b) } else { (b, a) });
-        }
-    }
-
-    let mut vert_nbrs: Vec<Vec<u32>> = vec![Vec::new(); vc];
-    for t in 0..geom.tri_count() {
-        let tb = t * 3;
-        let tri = [geom.tri_indices[tb], geom.tri_indices[tb + 1], geom.tri_indices[tb + 2]];
-        for e in 0..3 {
-            let a = tri[e];
-            let b = tri[(e + 1) % 3];
-            let key = if a < b { (a, b) } else { (b, a) };
-            if !blocked_edges.contains(&key) {
-                vert_nbrs[a as usize].push(b);
-                vert_nbrs[b as usize].push(a);
-            }
-        }
-    }
-
-    let mut labels = vec![0i32; vc];
-    let mut next_id = 1i32;
-    for start in 0..vc {
-        if labels[start] != 0 {
-            continue;
-        }
-        let mut q = VecDeque::new();
-        labels[start] = next_id;
-        q.push_back(start);
-        while let Some(u) = q.pop_front() {
-            for &nb in &vert_nbrs[u] {
-                if labels[nb as usize] == 0 {
-                    labels[nb as usize] = next_id;
-                    q.push_back(nb as usize);
-                }
-            }
-        }
-        next_id += 1;
-    }
-
-    let col = attrs.ensure_column(AttrDomain::Vertex, semantic::FACE_SET, AttrType::I32, vc);
-    if let AttrColumn::I32(fs) = col {
-        *fs = labels;
-    }
-    (next_id - 1) as u32
-}
-
-/// Grows or shrinks `target_face_set` by one topological ring across vertex adjacency.
-pub fn face_set_grow_shrink(geom: &mut GeometryStore, attrs: &mut AttributeStore, target_face_set: i32, grow: bool) -> u32 {
-    let vc = geom.vertex_count();
-    let adj = {
-        geom.ensure_adjacency();
-        geom.adjacency.clone()
-    };
-    let col = attrs.ensure_column(AttrDomain::Vertex, semantic::FACE_SET, AttrType::I32, vc);
-    let AttrColumn::I32(fs) = col else { return 0; };
-    let prev = fs.clone();
-    let mut changed = 0u32;
-
-    if grow {
-        for v in 0..vc {
-            if prev[v] != target_face_set
-                && adj.neighbors_of(v as u32).iter().any(|&nb| prev[nb as usize] == target_face_set)
-            {
-                fs[v] = target_face_set;
-                changed += 1;
-            }
-        }
-    } else {
-        for v in 0..vc {
-            if prev[v] == target_face_set {
-                if let Some(&other_nb) = adj.neighbors_of(v as u32).iter().find(|&&nb| prev[nb as usize] != target_face_set) {
-                    fs[v] = prev[other_nb as usize];
-                    changed += 1;
-                }
-            }
-        }
-    }
-    changed
-}
-
-/// Toggles visibility so only `keep_face_set` stays visible (or reveals all if already isolated).
-pub fn face_set_hide_toggle(geom: &GeometryStore, attrs: &mut AttributeStore, keep_face_set: i32) -> u32 {
-    let vc = geom.vertex_count();
-    attrs.vert_hide.resize(vc, false);
-    let fs: Vec<i32> = match attrs.get(AttrDomain::Vertex, semantic::FACE_SET) {
-        Some(AttrColumn::I32(v)) => v.clone(),
-        _ => return 0,
-    };
-    let already_isolated = (0..vc).all(|v| (fs.get(v).copied().unwrap_or(0) == keep_face_set) == !attrs.vert_hide.get(v));
-    let mut hidden_count = 0u32;
-    if already_isolated {
-        attrs.vert_hide.clear_all();
-    } else {
-        for (v, &id) in fs.iter().take(vc).enumerate() {
-            let hide = id != keep_face_set;
-            attrs.vert_hide.set(v, hide);
-            if hide {
-                hidden_count += 1;
-            }
-        }
-    }
-    hidden_count
-}
-
 pub fn visibility_reveal_all(attrs: &mut AttributeStore) {
     attrs.vert_hide.clear_all();
     attrs.face_hide.clear_all();
@@ -1629,18 +1466,7 @@ pub fn box_hide(geom: &GeometryStore, attrs: &mut AttributeStore, min: [f32; 3],
 }
 
 pub fn box_face_set(geom: &GeometryStore, attrs: &mut AttributeStore, min: [f32; 3], max: [f32; 3], face_set_id: i32) -> u32 {
-    let vc = geom.vertex_count();
-    let col = attrs.ensure_column(AttrDomain::Vertex, semantic::FACE_SET, AttrType::I32, vc);
-    let AttrColumn::I32(fs) = col else { return 0; };
-    let mut affected = 0u32;
-    for v in 0..vc {
-        let (x, y, z) = (geom.px[v], geom.py[v], geom.pz[v]);
-        if x >= min[0] && x <= max[0] && y >= min[1] && y <= max[1] && z >= min[2] && z <= max[2] {
-            fs[v] = face_set_id;
-            affected += 1;
-        }
-    }
-    affected
+    face_sets::assign_inside(geom, attrs, face_set_id, |p| (0..3).all(|k| p[k] >= min[k] && p[k] <= max[k]))
 }
 
 /// 2D point-in-polygon ray-casting test over `(u, v)` projection coordinates.
@@ -1721,19 +1547,8 @@ pub fn lasso_face_set(
     axis_v: [f32; 3],
     face_set_id: i32,
 ) -> u32 {
-    let vc = geom.vertex_count();
-    let col = attrs.ensure_column(AttrDomain::Vertex, semantic::FACE_SET, AttrType::I32, vc);
-    let AttrColumn::I32(fs) = col else { return 0; };
-    let mut affected = 0u32;
-    for v in 0..vc {
-        let u = geom.px[v] * axis_u[0] + geom.py[v] * axis_u[1] + geom.pz[v] * axis_u[2];
-        let w = geom.px[v] * axis_v[0] + geom.py[v] * axis_v[1] + geom.pz[v] * axis_v[2];
-        if point_in_polygon_2d(u, w, poly_2d) {
-            fs[v] = face_set_id;
-            affected += 1;
-        }
-    }
-    affected
+    let along = |p: [f32; 3], axis: [f32; 3]| p[0] * axis[0] + p[1] * axis[1] + p[2] * axis[2];
+    face_sets::assign_inside(geom, attrs, face_set_id, |p| point_in_polygon_2d(along(p, axis_u), along(p, axis_v), poly_2d))
 }
 
 /// **Line Trim Gesture**: cuts and cleanly caps the mesh along plane `(plane_origin, plane_normal)`!

@@ -9,6 +9,7 @@ use bytemuck::{Pod, Zeroable};
 use dittomesh_core::dirty::DirtyRange;
 use dittomesh_core::zig_ffi::MoonshineVertex48;
 use dittomesh_core::Mesh;
+use dittomesh_core::scene::MeshMode;
 
 pub const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
 pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth24Plus;
@@ -96,6 +97,8 @@ pub struct GpuMeshBuffers {
     pub attr_gen: u64,
     /// State of the surface cache these buffers hold, see `SurfaceRenderCache::signature`.
     pub signature: [u64; 6],
+    /// Whether the mesh was in Sculpt mode, which orders the vertices in another way.
+    pub sculpted: bool,
 }
 
 /// Room left after the contents of a buffer that is being patched, so that a mesh which grows by a
@@ -148,6 +151,7 @@ impl GpuMeshBuffers {
         let ggen = mesh.dirty.geometry_generation ^ mod_salt.rotate_left(29);
         let tgen = mesh.dirty.topology_generation ^ mod_salt.rotate_left(13);
         let agen = mesh.dirty.attribute_generation;
+        let sculpted = mesh.mode == MeshMode::Sculpt;
 
         let vert_count = sc.vertices.len() as u32;
         let tri_count = (sc.tri_indices.len() / 3) as u32;
@@ -168,6 +172,7 @@ impl GpuMeshBuffers {
         // is drawn as one run of indices in cache order and still fits its buffers.
         let patchable = cache.get(&mesh_id).is_some_and(|entry| {
             sc.patch_from(entry.signature).is_some()
+                && entry.sculpted == sculpted
                 && entry.runs.len() == 1
                 && sc.tri_material_slots.iter().all(|&slot| slot == entry.runs[0].slot)
         });
@@ -200,6 +205,7 @@ impl GpuMeshBuffers {
             Some(entry) => {
                 entry.topo_gen != tgen
                     || entry.attr_gen != agen
+                    || entry.sculpted != sculpted
                     || entry.vertex_count != vert_count
                     || entry.tri_count != tri_count
                     || !fits
@@ -262,6 +268,7 @@ impl GpuMeshBuffers {
                     topo_gen: tgen,
                     attr_gen: agen,
                     signature: sc.signature(),
+                    sculpted,
                 },
             );
         } else if let Some(entry) = cache.get_mut(&mesh_id) {

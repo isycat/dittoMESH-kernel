@@ -10,6 +10,7 @@ use crate::geometry::GeometryStore;
 use crate::pbvh::Pbvh;
 use crate::pool::parallel_for;
 use crate::scene::Mesh;
+use crate::sculpt::LeafMasks;
 use crate::topology::HalfEdgeMesh;
 use crate::undo::{UndoEntry, UndoStack};
 
@@ -25,6 +26,16 @@ impl AutoMaskFlags {
     pub const FACE_SETS: Self = Self(1 << 2);
     pub const BOUNDARY_EDGES: Self = Self(1 << 3);
     pub const CAVITY: Self = Self(1 << 4);
+
+    /// Whether finding what to protect takes the triangles around the vertices.
+    pub(crate) fn need_neighbors(self) -> bool {
+        self.0 & !Self::FRONT_FACES.0 != 0
+    }
+
+    /// Whether what is protected depends on the vertex under the brush.
+    pub(crate) fn need_seed(self) -> bool {
+        self.0 & (Self::TOPOLOGY.0 | Self::FACE_SETS.0) != 0
+    }
 }
 
 #[repr(u32)]
@@ -614,6 +625,7 @@ pub fn cloth_sim_step(
     radius: f32, // <= 0 => global cloth filter; > 0 => localized Cloth Brush!
     strength: f32,
     substeps: u32,
+    protected: Option<LeafMasks<'_>>,
 ) -> u32 {
     let vc = geom.vertex_count();
     if vc == 0
@@ -653,9 +665,10 @@ pub fn cloth_sim_step(
             let leaf = pbvh.leaves[li as usize];
             let s = leaf.vert_start as usize;
             let e = s + leaf.vert_count as usize;
+            let leaf_mask = protected.and_then(|masks| masks.of(li)).or_else(|| mask_slice.map(|mask| &mask[s..e]));
             let mut leaf_active = false;
             for v in s..e {
-                let mf = mask_slice.map_or(1.0, |m| (1.0 - m[v]).max(0.0));
+                let mf = leaf_mask.map_or(1.0, |m| (1.0 - m[v - s]).max(0.0));
                 if mf <= 0.0 {
                     continue;
                 }

@@ -6703,6 +6703,7 @@ impl MaterialLayerStack {
             mesh.geom.recompute_aabb();
             mesh.dirty.mark_all_dirty(vc as u32);
             mesh.ray_bvh.invalidate();
+            mesh.pbvh.invalidate();
         }
         moved
     }
