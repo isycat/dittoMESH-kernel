@@ -89,6 +89,10 @@ fn ms(since: Option<std::time::Instant>) -> f32 {
     since.map_or(0.0, |t| t.elapsed().as_secs_f32() * 1e3)
 }
 
+/// Hits a source may have for every quad of the budget. A plain closed surface has one, and one with
+/// parts inside it more.
+pub(super) const HITS_PER_QUAD: u64 = 4;
+
 pub fn remesh_core(src: &Source, p: &CoreParams, job: Option<&JobControl>) -> Result<CoreOutput, CoreError> {
     if !p.voxel.is_finite() || p.voxel <= 0.0 {
         return Err(CoreError::Empty);
@@ -106,6 +110,11 @@ pub fn remesh_core(src: &Source, p: &CoreParams, job: Option<&JobControl>) -> Re
     let mut stats = CoreStats::default();
 
     let t = now();
+    // The hits of a voxel far too fine would not fit in memory, so this cannot wait for them.
+    let expected = rays::expected_hits(src, p.voxel, src.tris.len() / 3, |t| t as u32);
+    if expected > p.max_quads.saturating_mul(HITS_PER_QUAD) {
+        return Err(CoreError::OverBudget { quads_needed: expected });
+    }
     let Some(hits) = rays::cast(src, p.voxel, cancel) else {
         step(0.0)?;
         return Err(CoreError::Empty);
@@ -122,7 +131,8 @@ pub fn remesh_core(src: &Source, p: &CoreParams, job: Option<&JobControl>) -> Re
     let t = now();
     let mut runs = runs::sweep(&hits);
     stats.leaking_rows = runs.iter().map(|r| r.leaks).sum();
-    if votes::needed(&hits, stats.leaking_rows) {
+    let voted = votes::needed(&hits, stats.leaking_rows);
+    if voted {
         (runs, stats.cap_crossings) = votes::vote(&hits, &runs);
     }
     stats.stage_ms[1] = ms(t);
@@ -134,8 +144,18 @@ pub fn remesh_core(src: &Source, p: &CoreParams, job: Option<&JobControl>) -> Re
     step(0.55)?;
 
     let t = now();
-    let edges = all_edges(&hits, &runs);
-    stats.unplaced_edges = edges.iter().map(|e| e.unplaced as usize).sum();
+    let unplaced = |edges: &[SlabEdges]| edges.iter().map(|e| e.unplaced as usize).sum::<usize>();
+    let mut edges = all_edges(&hits, &runs);
+    stats.unplaced_edges = unplaced(&edges);
+    // Rays that go in by one hole and out by another leave a tunnel with no hit, and no row that
+    // leaks. Its walls show as edges that no triangle crosses. A closed surface has none, but for
+    // about one to every two filled nodes, and a few where it lies exactly on lattice lines.
+    if !voted && stats.unplaced_edges > stats.nodes_filled + 8 {
+        (runs, stats.cap_crossings) = votes::vote(&hits, &runs::sweep(&hits));
+        stats.nodes_filled = runs::fix_saddles(&mut runs);
+        edges = all_edges(&hits, &runs);
+        stats.unplaced_edges = unplaced(&edges);
+    }
     let quads: u64 = edges.iter().map(|e| e.edges.len() as u64).sum();
     stats.stage_ms[3] = ms(t);
     if quads > p.max_quads {

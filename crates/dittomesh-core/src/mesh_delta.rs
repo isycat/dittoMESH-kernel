@@ -246,6 +246,11 @@ pub struct MeshDelta {
 }
 
 impl MeshDelta {
+    /// Forgets the columns whose names begin with `prefix`.
+    pub(crate) fn drop_columns(&mut self, prefix: &str) {
+        self.columns.retain(|((_, name), _)| !name.starts_with(prefix));
+    }
+
     /// What turns the mesh at hand into the state `then`, whose half-edge topology is `then_topo`.
     pub fn between(
         geom: &GeometryStore,

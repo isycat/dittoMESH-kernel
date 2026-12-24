@@ -267,6 +267,16 @@ impl UndoStack {
         self.last_step(redone).and_then(|step| step.extras.take())
     }
 
+    /// Leaves out of the newest step the vertex columns whose names begin with `prefix`, which were
+    /// on the mesh only while the edit ran.
+    pub(crate) fn drop_columns_of_last_step(&mut self, prefix: &str) {
+        match self.undo.last_mut().map(|step| &mut step.entry) {
+            Some(UndoEntry::FullSnapshot { attrs, .. }) => attrs.columns.retain(|(_, name), _| !name.starts_with(prefix)),
+            Some(UndoEntry::MeshDelta { delta, .. }) => delta.drop_columns(prefix),
+            _ => {}
+        }
+    }
+
     pub(crate) fn put_extras_of_last_step(&mut self, redone: bool, extras: Box<MeshExtras>) {
         if let Some(step) = self.last_step(redone) {
             step.extras = Some(extras);

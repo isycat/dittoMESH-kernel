@@ -32,7 +32,7 @@ pub struct MeshExtras {
 }
 
 impl MeshExtras {
-    fn of(mesh: &Mesh) -> Self {
+    pub(crate) fn of(mesh: &Mesh) -> Self {
         Self {
             transform: mesh.transform,
             material_names: mesh.material_names.clone(),

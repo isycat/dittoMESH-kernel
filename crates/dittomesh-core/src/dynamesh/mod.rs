@@ -14,6 +14,8 @@ pub mod rays;
 pub mod runs;
 mod votes;
 mod follow;
+mod layers;
+pub(crate) use layers::Outcome;
 pub mod paint;
 mod repaint;
 mod transfer;
@@ -215,7 +217,7 @@ pub struct DynaMeshReport {
     pub paint: paint::PaintReport,
 }
 
-fn unchanged(geom: &GeometryStore, topo: &Option<HalfEdgeMesh>) -> EditResult {
+pub(crate) fn unchanged(geom: &GeometryStore, topo: &Option<HalfEdgeMesh>) -> EditResult {
     EditResult {
         vert_count: geom.vertex_count() as u32,
         edge_count: topo.as_ref().map_or(0, |t| t.live_edge_count() as u32),
@@ -497,27 +499,6 @@ pub fn dynamesh_painted(
         j.set_progress(1.0);
     }
     Ok(report)
-}
-
-/// The voxel remesh as its older callers ask for it: a voxel size and a number of smoothing
-/// passes, and the counts of the mesh afterwards whether it changed or not.
-#[allow(clippy::too_many_arguments)]
-pub fn voxel_remesh(
-    geom: &mut GeometryStore,
-    topo: &mut Option<HalfEdgeMesh>,
-    attrs: &mut AttributeStore,
-    pbvh: &mut Pbvh,
-    dirty: &mut DirtyTracker,
-    undo: Option<&mut UndoStack>,
-    state: Option<&mut Option<Box<DynaState>>>,
-    voxel_size: f32,
-    smooth_iterations: u32,
-) -> EditResult {
-    let params = DynaMeshParams { size: DynaSize::EdgeLength(voxel_size), smooth_iterations, ..Default::default() };
-    match dynamesh(geom, topo, attrs, pbvh, dirty, undo, state, &params, None) {
-        Ok(report) => report.result,
-        Err(_) => unchanged(geom, topo),
-    }
 }
 
 impl crate::Mesh {

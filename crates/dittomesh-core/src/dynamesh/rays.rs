@@ -254,6 +254,31 @@ fn cast_corners(v: [&LatticeVert; 3], t: u32, h: f64, inv_h: f64, axes: usize, o
     }
 }
 
+/// About how many hits [`cast`] finds on `count` triangles, `tri` naming each: a lattice line for
+/// every `h` by `h` of what a triangle covers seen along each axis. Allocates next to nothing, so
+/// it can tell beforehand whether the hits would fit in memory.
+pub(super) fn expected_hits(src: &Source, h: f32, count: usize, tri: impl Fn(usize) -> u32 + Sync) -> u64 {
+    const CHUNK: usize = 16384;
+    let at = |v: u32| -> Option<[f64; 3]> {
+        let v = v as usize;
+        Some([*src.px.get(v)? as f64, *src.py.get(v)? as f64, *src.pz.get(v)? as f64])
+    };
+    let twice: Vec<f64> = par_fill(count.div_ceil(CHUNK), |c| {
+        let mut sum = 0.0;
+        for t in c * CHUNK..((c + 1) * CHUNK).min(count) {
+            let t = tri(t) as usize * 3;
+            let [Some(a), Some(b), Some(c)] = [0, 1, 2].map(|k| at(src.tris[t + k])) else { continue };
+            let (u, v) = ([0, 1, 2].map(|x| b[x] - a[x]), [0, 1, 2].map(|x| c[x] - a[x]));
+            let covered = (u[1] * v[2] - u[2] * v[1]).abs() + (u[2] * v[0] - u[0] * v[2]).abs() + (u[0] * v[1] - u[1] * v[0]).abs();
+            if covered.is_finite() {
+                sum += covered;
+            }
+        }
+        sum
+    });
+    (twice.iter().sum::<f64>() * 0.5 / (h as f64 * h as f64)) as u64
+}
+
 /// The order of the hits of one slab.
 #[inline(always)]
 pub(super) fn hit_order(x: &Hit, y: &Hit) -> std::cmp::Ordering {
@@ -300,6 +325,9 @@ pub fn cast(src: &Source, h: f32, cancel: Option<&AtomicBool>) -> Option<Hits> {
     let lo = lo.map(|x| x - 2);
     let n = [0, 1, 2].map(|a| (hi[a] + 3 - lo[a] + 1) as usize);
     let nk = n[2];
+    // The volume under an open surface depends on where it is measured from. From its own middle,
+    // the sign does not depend on where the mesh stands.
+    let middle = [0, 1, 2].map(|a| (lo[a] as f64 + (n[a] - 1) as f64 * 0.5) * hd);
 
     // Fixed chunks of triangles, so the hits do not depend on the thread count.
     const CHUNK: usize = 8192;
@@ -321,8 +349,9 @@ pub fn cast(src: &Source, h: f32, cancel: Option<&AtomicBool>) -> Option<Hits> {
             }
             let (lo_t, hi_t) = index_bounds([va, vb, vcc]);
             let p = [va.p.map(|x| x as f64), vb.p.map(|x| x as f64), vcc.p.map(|x| x as f64)];
-            vol6 += p[0][0] * (p[1][1] * p[2][2] - p[1][2] * p[2][1]) - p[0][1] * (p[1][0] * p[2][2] - p[1][2] * p[2][0])
-                + p[0][2] * (p[1][0] * p[2][1] - p[1][1] * p[2][0]);
+            let q = p.map(|p| [p[0] - middle[0], p[1] - middle[1], p[2] - middle[2]]);
+            vol6 += q[0][0] * (q[1][1] * q[2][2] - q[1][2] * q[2][1]) - q[0][1] * (q[1][0] * q[2][2] - q[1][2] * q[2][0])
+                + q[0][2] * (q[1][0] * q[2][1] - q[1][1] * q[2][0]);
             // A triangle smaller than a voxel usually has no lattice line through it.
             let on = [lo_t[0] <= hi_t[0], lo_t[1] <= hi_t[1], lo_t[2] <= hi_t[2]];
             for axis in 0..3 {

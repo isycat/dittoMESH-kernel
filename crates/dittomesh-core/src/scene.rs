@@ -671,17 +671,25 @@ impl Mesh {
     /// Rebuilds the mesh as even quads of about `voxel_size`. Runs the engine that
     /// [`crate::dynamesh::remesh_engine`] names.
     pub fn voxel_remesh(&mut self, voxel_size: f32, smooth_iterations: u32) -> EditResult {
-        let (geom, topo, attrs, pbvh, dirty) = (&mut self.geom, &mut self.topo, &mut self.attrs, &mut self.pbvh, &mut self.dirty);
-        let undo = Some(&mut self.undo);
-        let result = match crate::dynamesh::remesh_engine() {
-            crate::dynamesh::RemeshEngine::Rays => {
-                let state = Some(&mut self.dyna_state);
-                crate::dynamesh::voxel_remesh(geom, topo, attrs, pbvh, dirty, undo, state, voxel_size, smooth_iterations)
-            }
-            crate::dynamesh::RemeshEngine::Legacy => remesh::voxel_remesh(geom, topo, attrs, pbvh, dirty, undo, voxel_size, smooth_iterations),
-        };
-        self.ray_bvh.invalidate();
-        result
+        if crate::dynamesh::remesh_engine() == crate::dynamesh::RemeshEngine::Rays {
+            let params = crate::dynamesh::DynaMeshParams {
+                size: crate::dynamesh::DynaSize::EdgeLength(voxel_size),
+                smooth_iterations,
+                ..Default::default()
+            };
+            return match self.dynamesh(&params, None) {
+                Ok(report) => report.result,
+                Err(_) => crate::dynamesh::unchanged(&self.geom, &self.topo),
+            };
+        }
+        self.with_layers_following(|mesh| {
+            let generation = mesh.dirty.topology_generation;
+            let (geom, topo, attrs, pbvh, dirty) = (&mut mesh.geom, &mut mesh.topo, &mut mesh.attrs, &mut mesh.pbvh, &mut mesh.dirty);
+            let result = remesh::voxel_remesh(geom, topo, attrs, pbvh, dirty, Some(&mut mesh.undo), voxel_size, smooth_iterations);
+            mesh.ray_bvh.invalidate();
+            let same = mesh.dirty.topology_generation == generation;
+            (result, if same { crate::dynamesh::Outcome::Same } else { crate::dynamesh::Outcome::New })
+        })
     }
 
     /// Rebuilds the mesh as even quads on a lattice fixed in space. One undo step. On an error the
@@ -691,19 +699,7 @@ impl Mesh {
         params: &crate::dynamesh::DynaMeshParams,
         job: Option<&crate::dynamesh::JobControl>,
     ) -> Result<crate::dynamesh::DynaMeshReport, crate::dynamesh::DynaMeshError> {
-        let report = crate::dynamesh::dynamesh(
-            &mut self.geom,
-            &mut self.topo,
-            &mut self.attrs,
-            &mut self.pbvh,
-            &mut self.dirty,
-            Some(&mut self.undo),
-            Some(&mut self.dyna_state),
-            params,
-            job,
-        )?;
-        self.ray_bvh.invalidate();
-        Ok(report)
+        self.dynamesh_with_layers(params, job, None)
     }
 
     /// [`Self::dynamesh`] that also gives the mesh a new UV layout and moves the painted layers of
@@ -715,24 +711,39 @@ impl Mesh {
         job: Option<&crate::dynamesh::JobControl>,
         paint: &mut crate::material_layers::MaterialLayerStack,
     ) -> Result<crate::dynamesh::DynaMeshReport, crate::dynamesh::DynaMeshError> {
-        let report = crate::dynamesh::dynamesh_painted(
-            &mut self.geom,
-            &mut self.topo,
-            &mut self.attrs,
-            &mut self.pbvh,
-            &mut self.dirty,
-            Some(&mut self.undo),
-            Some(&mut self.dyna_state),
-            params,
-            job,
-            Some(paint),
-        )?;
-        self.ray_bvh.invalidate();
+        let report = self.dynamesh_with_layers(params, job, Some(paint))?;
         if report.paint.transferred {
             paint.sync_uv_gutter(self);
             paint.bake_mesh_maps_again(self);
         }
         Ok(report)
+    }
+
+    fn dynamesh_with_layers(
+        &mut self,
+        params: &crate::dynamesh::DynaMeshParams,
+        job: Option<&crate::dynamesh::JobControl>,
+        paint: Option<&mut crate::material_layers::MaterialLayerStack>,
+    ) -> Result<crate::dynamesh::DynaMeshReport, crate::dynamesh::DynaMeshError> {
+        self.with_layers_following(|mesh| {
+            let done = crate::dynamesh::dynamesh_painted(
+                &mut mesh.geom,
+                &mut mesh.topo,
+                &mut mesh.attrs,
+                &mut mesh.pbvh,
+                &mut mesh.dirty,
+                Some(&mut mesh.undo),
+                Some(&mut mesh.dyna_state),
+                params,
+                job,
+                paint,
+            );
+            let same = done.as_ref().map_or(true, |report| report.incremental && report.redone == [0; 3]);
+            if done.is_ok() {
+                mesh.ray_bvh.invalidate();
+            }
+            (done, if same { crate::dynamesh::Outcome::Same } else { crate::dynamesh::Outcome::New })
+        })
     }
 
     fn apply_simplify_dab(&mut self, center: [f32; 3], params: BrushParams) -> DabResult {
@@ -818,6 +829,12 @@ impl Mesh {
             &mut self.pbvh,
             &mut self.dirty,
         )
+    }
+
+    /// The multires levels that can be switched to: none once another operation has changed the
+    /// topology.
+    pub fn multires_level_count(&self) -> u32 {
+        if self.multires.fits(&self.geom) { self.multires.level_count() } else { 0 }
     }
 
     pub fn multires_switch_level(&mut self, target_level: u32) -> bool {

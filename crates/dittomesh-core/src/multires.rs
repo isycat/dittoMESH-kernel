@@ -124,6 +124,14 @@ impl MultiresStack {
         self.levels.len() as u32
     }
 
+    /// Whether the level in use has the vertices and triangles of the mesh. If an operation has given
+    /// the mesh other ones since, the levels describe a mesh that is gone.
+    pub fn fits(&self, geom: &GeometryStore) -> bool {
+        self.levels
+            .get(self.active_level as usize)
+            .is_some_and(|level| level.base_px.len() == geom.vertex_count() && level.tri_indices.len() == geom.tri_indices.len())
+    }
+
     pub fn init_from_mesh(&mut self, geom: &GeometryStore, topo: &HalfEdgeMesh) {
         let vc = geom.vertex_count();
         self.levels.clear();
@@ -183,7 +191,7 @@ impl MultiresStack {
         pbvh: &mut Pbvh,
         dirty: &mut DirtyTracker,
     ) -> u32 {
-        if self.levels.is_empty() {
+        if !self.fits(geom) {
             let t = topo
                 .clone()
                 .unwrap_or_else(|| HalfEdgeMesh::from_triangles(geom.vertex_count(), &geom.tri_indices));
@@ -254,7 +262,7 @@ impl MultiresStack {
         dirty: &mut DirtyTracker,
     ) -> bool {
         let target = target_level as usize;
-        if target >= self.levels.len() {
+        if target >= self.levels.len() || !self.fits(geom) {
             return false;
         }
         self.sync_from_active_geom(geom);
@@ -329,7 +337,7 @@ impl MultiresStack {
         pbvh: &mut Pbvh,
         dirty: &mut DirtyTracker,
     ) -> bool {
-        if self.levels.len() < 2 {
+        if self.levels.len() < 2 || !self.fits(geom) {
             return false;
         }
         self.sync_from_active_geom(geom);
@@ -370,7 +378,7 @@ impl MultiresStack {
         pbvh: &mut Pbvh,
         dirty: &mut DirtyTracker,
     ) -> bool {
-        if self.levels.len() < 2 {
+        if self.levels.len() < 2 || !self.fits(geom) {
             return false;
         }
         self.sync_from_active_geom(geom);

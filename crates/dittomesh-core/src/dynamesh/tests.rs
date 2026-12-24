@@ -737,3 +737,162 @@ fn an_open_mesh_falls_back_to_a_full_remesh() {
     mesh.geom.tri_to_face.truncate(mesh.geom.tri_to_face.len() - 20);
     assert!(!remesh_against_full(&mut mesh, voxel, 0, "cut open"));
 }
+
+/// A sphere without the caps around both ends of the X axis that a cone of this radius cuts off.
+fn sphere_with_a_hole_on_both_x_sides(radius: f32) -> Mesh {
+    sphere_without(|p| p[1].hypot(p[2]) < radius)
+}
+
+#[test]
+fn small_matching_holes_on_both_x_sides_leave_no_tunnel() {
+    for radius in [0.02, 0.05, 0.1] {
+        let mut mesh = sphere_with_a_hole_on_both_x_sides(radius);
+        let whole = volume(&primitives::make_icosphere(1.0, 5));
+        remesh(&mut mesh, 0.01);
+        assert_eq!(defects(&mesh), (0, 0));
+        assert!((volume(&mesh) / whole - 1.0).abs() < 2e-3, "holes of {radius}: {} of {whole}", volume(&mesh));
+        let inside = (0..mesh.geom.vertex_count()).filter(|&v| mesh.geom.px[v].hypot(mesh.geom.py[v]).hypot(mesh.geom.pz[v]) < 0.9).count();
+        assert_eq!(inside, 0, "holes of {radius}: vertices of a tunnel");
+    }
+}
+
+#[test]
+fn an_open_mesh_away_from_the_origin_is_remeshed_as_at_the_origin() {
+    let bowl = || sphere_without(|p| p[1] > 0.0);
+    let mut here = bowl();
+    remesh(&mut here, 0.05);
+    for offset in [[0.0, 5.0, 0.0], [0.0, -5.0, 0.0], [20.0, 40.0, -10.0]] {
+        let mut there = bowl();
+        for v in 0..there.geom.vertex_count() {
+            there.geom.px[v] += offset[0];
+            there.geom.py[v] += offset[1];
+            there.geom.pz[v] += offset[2];
+        }
+        let report = remesh(&mut there, 0.05);
+        assert!(!report.was_inside_out);
+        assert!((volume(&there) / volume(&here) - 1.0).abs() < 0.01, "{offset:?}: {} for {}", volume(&there), volume(&here));
+    }
+}
+
+#[test]
+fn a_voxel_far_too_fine_is_refused_before_it_takes_memory() {
+    let mut mesh = primitives::make_icosphere(100.0, 3);
+    let params = DynaMeshParams { size: DynaSize::EdgeLength(0.001), ..Default::default() };
+    // The hits would take about 40 TB.
+    let Err(DynaMeshError::OverBudget { quads_needed, edge_length_that_fits }) = mesh.dynamesh(&params, None) else { panic!("not refused") };
+    // A sphere shows a disc along each axis, from both sides.
+    let expected = 6.0 * std::f64::consts::PI * 100.0f64.powi(2) / 1e-6;
+    assert!((quads_needed as f64 / expected - 1.0).abs() < 0.02, "{quads_needed} for {expected}");
+    assert!((0.1..0.2).contains(&edge_length_that_fits), "{edge_length_that_fits}");
+}
+
+#[test]
+fn the_expected_hits_are_those_found() {
+    for mesh in [primitives::make_icosphere(1.0, 4), primitives::make_cube(1.37)] {
+        let g = &mesh.geom;
+        let src = Source { px: &g.px, py: &g.py, pz: &g.pz, tris: &g.tri_indices };
+        let found = rays::cast(&src, 0.01, None).unwrap().total() as f64;
+        let expected = rays::expected_hits(&src, 0.01, g.tri_count(), |t| t as u32) as f64;
+        assert!((expected / found - 1.0).abs() < 0.03, "{expected} for {found}");
+    }
+}
+
+#[test]
+fn a_remesh_leaves_no_multires_levels_of_the_old_mesh() {
+    let mut mesh = primitives::make_icosphere(1.0, 2);
+    mesh.multires_add_level();
+    mesh.multires_add_level();
+    let (vertices, levels) = (mesh.geom.vertex_count(), mesh.multires_level_count());
+    remesh(&mut mesh, 0.25);
+    let coarse = mesh.geom.vertex_count();
+    assert!(coarse < vertices);
+    assert_eq!(mesh.multires_level_count(), 0);
+    assert!(!mesh.multires_switch_level(0), "the old mesh must not come back");
+    assert_eq!(mesh.geom.vertex_count(), coarse);
+    assert!(mesh.undo());
+    assert_eq!((mesh.geom.vertex_count(), mesh.multires_level_count()), (vertices, levels));
+    assert!(mesh.multires_switch_level(1));
+    assert!(mesh.multires_switch_level(2));
+    assert_eq!(mesh.geom.vertex_count(), vertices);
+    assert!(mesh.redo());
+    assert_eq!((mesh.geom.vertex_count(), mesh.multires_level_count()), (coarse, 0));
+    // Levels of the new mesh: every face of it in four.
+    let faces = mesh.geom.tri_count();
+    mesh.multires_add_level();
+    assert_eq!((mesh.multires_level_count(), mesh.geom.tri_count()), (2, faces * 4));
+}
+
+#[test]
+fn levels_of_a_mesh_changed_in_another_way_are_not_used() {
+    let mut mesh = primitives::make_icosphere(1.0, 2);
+    mesh.multires_add_level();
+    mesh.subdivide_catmull_clark(1);
+    let (vertices, faces) = (mesh.geom.vertex_count(), mesh.geom.tri_count());
+    assert_eq!(mesh.multires_level_count(), 0);
+    assert!(!mesh.multires_switch_level(0) && !mesh.multires_conform_base() && !mesh.multires_apply_base());
+    assert_eq!(mesh.geom.vertex_count(), vertices);
+    mesh.multires_add_level();
+    assert_eq!((mesh.multires_level_count(), mesh.geom.tri_count()), (2, faces * 4));
+}
+
+/// The mesh with its layers and keys, for comparisons.
+fn with_its_layers(mesh: &Mesh) -> (u64, crate::SculptLayerStack, crate::shapekeys::ShapeKeyStack) {
+    (fingerprint(mesh), mesh.sculpt_layers.clone(), mesh.shape_keys.clone())
+}
+
+#[test]
+fn shape_keys_and_sculpt_layers_go_on_working_after_remeshes() {
+    let mut mesh = remeshed(primitives::make_icosphere(1.0, 5), 0.04);
+    mesh.shape_keys.capture_basis(&mesh.geom);
+    // A key that lifts everything by its height, at a quarter.
+    for v in 0..mesh.geom.vertex_count() {
+        mesh.geom.py[v] += 0.4 * mesh.geom.px[v];
+    }
+    let geom = mesh.geom.clone();
+    mesh.shape_keys.add_key_from_current("tilt", &geom);
+    mesh.shape_keys.set_weight(0, 0.25);
+    assert!(mesh.evaluate_shape_keys());
+    let geom = mesh.geom.clone();
+    mesh.sculpt_layers.add_layer("bump", &geom);
+    push(&mut mesh, [0.0, 0.0, 1.0], 0.5, [0.0, 0.0, 0.2]);
+    let geom = mesh.geom.clone();
+    assert!(mesh.sculpt_layers.record_current_to_active(&geom));
+    let top = |mesh: &Mesh| mesh.geom.pz.iter().copied().fold(0.0f32, f32::max);
+    assert!(top(&mesh) > 1.15);
+
+    let mut parts = 0;
+    for round in 0..4 {
+        let before = with_its_layers(&mesh);
+        let report = remesh(&mut mesh, 0.04);
+        parts += usize::from(report.incremental);
+        let after = with_its_layers(&mesh);
+        assert!(!mesh.attrs.columns.keys().any(|(_, name)| name.starts_with("dyna_layer_")));
+        assert!(mesh.undo());
+        assert!(with_its_layers(&mesh) == before, "round {round}: undo");
+        assert!(!mesh.attrs.columns.keys().any(|(_, name)| name.starts_with("dyna_layer_")));
+        assert!(mesh.redo());
+        assert!(with_its_layers(&mesh) == after, "round {round}: redo");
+
+        // At the present settings the stacks make the mesh as it is.
+        let mut same = mesh.clone();
+        assert!(same.sculpt_layers.evaluate(&mut same.geom, &mut same.pbvh, &mut same.dirty));
+        let off = (0..same.geom.vertex_count()).map(|v| (same.geom.pz[v] - mesh.geom.pz[v]).abs()).fold(0.0f32, f32::max);
+        assert!(off < 1e-5, "round {round}: {off}");
+        // Without the bump the top is that of the sphere again.
+        same.sculpt_layers.set_strength(0, 0.0);
+        assert!(same.sculpt_layers.evaluate(&mut same.geom, &mut same.pbvh, &mut same.dirty));
+        assert!((top(&same) - 1.0).abs() < 0.02, "round {round}: {}", top(&same));
+        // Without the key nothing is tilted. The strokes below came after the key, so it knows
+        // nothing of them.
+        let mut flat = mesh.clone();
+        flat.shape_keys.set_weight(0, 0.0);
+        assert!(flat.evaluate_shape_keys());
+        for v in (0..flat.geom.vertex_count()).filter(|&v| mesh.geom.px[v] > -0.9) {
+            let (tilted, level) = (mesh.geom.py[v], flat.geom.py[v]);
+            assert!((tilted - level - 0.1 * mesh.geom.px[v]).abs() < 0.01, "round {round}: vertex {v}");
+        }
+        // A stroke elsewhere, so that the next remesh is one in part.
+        push(&mut mesh, [-1.0, 0.0, 0.0], 0.2, [-0.05, 0.0, 0.0]);
+    }
+    assert!(parts >= 3, "{parts} remeshes in part");
+}

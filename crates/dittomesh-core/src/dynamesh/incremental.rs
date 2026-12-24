@@ -20,7 +20,8 @@ use super::extract::{
     Cells, Corners, Edge, NO_VERT, SlabEdges, Surface, VertInput, adopt_orphans, all_slab_verts, edge_bases, hit_near, hit_on, join_slabs, place_y, place_z,
 };
 use super::paint::{CHART_ATTR, LAYOUT_ATTR, NEAR, PaintReport};
-use super::rays::{Hit, SendPtr, Source, cast_quad, cast_triangle, hit_order, par_fill};
+use super::pipeline::HITS_PER_QUAD;
+use super::rays::{self, Hit, SendPtr, Source, cast_quad, cast_triangle, hit_order, par_fill};
 use super::repaint::{self, NewQuad, PaintState, Work};
 use super::runs::{NO_TRI, SlabRuns, sweep_slab};
 use super::transfer;
@@ -1256,6 +1257,11 @@ pub(super) fn redo_changed(
             done.paint = state.paint.as_ref().map(PaintState::unchanged).unwrap_or_default();
         }
         return Some(done);
+    }
+    // An edit that stretches triangles far out can need more than there is memory for. The remesh in
+    // full says so.
+    if rays::expected_hits(&src, state.voxel, edit.tris.len(), |t| edit.tris[t]) > (max_quads as u64).saturating_mul(HITS_PER_QUAD) {
+        return None;
     }
     const PART: usize = 1024;
     let pairs: Vec<&[u32]> = edit.tris.chunks(PART).collect();

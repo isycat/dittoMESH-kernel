@@ -1675,7 +1675,7 @@ pub unsafe extern "C" fn dm_multires_level_count(scene: *const DmScene, mesh_id:
     catch_ffi_panic("dm_multires_level_count", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return 0; };
-    mesh.multires.level_count()
+    mesh.multires_level_count()
 })
 }
 
@@ -1684,7 +1684,7 @@ pub unsafe extern "C" fn dm_multires_active_level(scene: *const DmScene, mesh_id
     catch_ffi_panic("dm_multires_active_level", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return 0; };
-    mesh.multires.active_level
+    if mesh.multires_level_count() > 0 { mesh.multires.active_level } else { 0 }
 })
 }
 
