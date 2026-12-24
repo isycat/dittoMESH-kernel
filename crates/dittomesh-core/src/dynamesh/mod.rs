@@ -10,6 +10,7 @@ pub mod extract;
 pub mod pipeline;
 pub mod rays;
 pub mod runs;
+mod votes;
 pub mod paint;
 mod transfer;
 
@@ -140,6 +141,9 @@ pub struct DynaMeshReport {
     pub voxel_size: f32,
     /// Rows of the lattice whose inside and outside did not add up: the mesh has a hole there.
     pub leaking_rows: u32,
+    /// Lattice crossings with no surface under them: the caps over the holes of the mesh. A closed
+    /// mesh has none, or a handful where a node was filled to keep the result manifold.
+    pub hole_caps: u32,
     /// Lattice nodes filled so that no edge is shared by four quads.
     pub nodes_filled: u32,
     /// The mesh was inside out as a whole and was read the other way.
@@ -293,6 +297,7 @@ pub fn dynamesh_painted(
     })?;
     report.stage_ms[..5].copy_from_slice(&core.stats.stage_ms);
     report.leaking_rows = core.stats.leaking_rows;
+    report.hole_caps = core.stats.cap_crossings + core.stats.unplaced_edges as u32;
     report.nodes_filled = core.stats.nodes_filled as u32;
     report.was_inside_out = core.stats.inside_out;
     let mut surf = core.surface;

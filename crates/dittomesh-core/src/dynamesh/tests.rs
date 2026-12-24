@@ -308,3 +308,85 @@ fn the_engine_switch_selects_the_old_remesh() {
     // Both engines sample the same surface, on different lattices.
     assert!((rays as f32 / legacy as f32 - 1.0).abs() < 0.1, "{rays} quads and {legacy}");
 }
+
+/// A unit sphere without the triangles that have a corner where `cut` says so.
+fn sphere_without(cut: impl Fn([f32; 3]) -> bool) -> Mesh {
+    let whole = primitives::make_icosphere(1.0, 5);
+    let g = &whole.geom;
+    let at = |i: u32| [g.px[i as usize], g.py[i as usize], g.pz[i as usize]];
+    let positions: Vec<f32> = (0..g.vertex_count() as u32).flat_map(at).collect();
+    let kept: Vec<u32> = g.tri_indices.chunks_exact(3).filter(|t| !t.iter().any(|&i| cut(at(i)))).flatten().copied().collect();
+    assert!(kept.len() < g.tri_indices.len());
+    Mesh::from_triangles("open", &positions, &kept)
+}
+
+/// Volume of the unit sphere below a flat cut at `height` from the centre.
+fn sphere_below(height: f64) -> f64 {
+    let cap = 1.0 - height;
+    4.0 / 3.0 * std::f64::consts::PI - std::f64::consts::PI * cap * cap * (3.0 - cap) / 3.0
+}
+
+#[test]
+fn a_hole_is_capped_flat_whichever_axis_it_faces() {
+    let mut volumes = Vec::new();
+    for axis in 0..3 {
+        for side in [-1.0f32, 1.0] {
+            let mut mesh = sphere_without(|p| p[axis] * side > 0.8);
+            let report = remesh(&mut mesh, 0.04);
+            assert_eq!(defects(&mesh), (0, 0), "axis {axis} side {side}");
+            assert!(report.hole_caps > 100, "{}", report.hole_caps);
+            volumes.push(volume(&mesh));
+        }
+    }
+    // The cut runs along triangle edges, a little below 0.8.
+    for v in &volumes {
+        assert!(*v < sphere_below(0.8) + 0.01 && *v > sphere_below(0.7), "{v}");
+        assert!((v - volumes[0]).abs() < 0.02, "{volumes:?}");
+    }
+}
+
+#[test]
+fn a_tube_fills_the_same_along_every_axis() {
+    let mut volumes = Vec::new();
+    for axis in 0..3 {
+        let mut mesh = sphere_without(|p| p[axis].abs() > 0.6);
+        remesh(&mut mesh, 0.04);
+        assert_eq!(defects(&mesh), (0, 0));
+        volumes.push(volume(&mesh));
+    }
+    let expected = sphere_below(0.6) - (4.0 / 3.0 * std::f64::consts::PI - sphere_below(0.6));
+    for v in &volumes {
+        // The cut runs along triangle edges, a little inside 0.6.
+        assert!(*v < expected && *v > expected - 0.15, "{v} for {expected}");
+        assert!((v - volumes[0]).abs() < 0.01, "{volumes:?}");
+    }
+}
+
+#[test]
+fn a_hole_facing_no_axis_still_closes() {
+    let mut mesh = sphere_without(|p| p[0] * 0.5 + p[1] * 0.6 + p[2] * 0.62 > 0.85);
+    let colours: Vec<[f32; 4]> = (0..mesh.geom.vertex_count()).map(|v| [mesh.geom.px[v] * 0.5 + 0.5, 0.25, 0.75, 1.0]).collect();
+    mesh.attrs.columns.insert((AttrDomain::Vertex, semantic::COLOR0.to_string()), AttrColumn::Vec4(colours));
+    let report = remesh(&mut mesh, 0.04);
+    assert_eq!(defects(&mesh), (0, 0));
+    assert!(report.hole_caps > 0);
+    // Where the rays of all three axes leave through the hole nothing says how far the solid went,
+    // so the cap dips into the sphere, by no more than the hole is wide.
+    let whole = 4.0 / 3.0 * std::f64::consts::PI;
+    assert!(volume(&mesh) > whole - 0.3 && volume(&mesh) < whole, "{}", volume(&mesh));
+    // A second remesh reads a closed mesh: no ray leaks, and only a crossing here and there has
+    // no surface under it, where a node was filled to keep the result manifold.
+    let again = remesh(&mut mesh, 0.04);
+    assert_eq!(again.leaking_rows, 0);
+    assert!(again.hole_caps < 16, "{}", again.hole_caps);
+    assert_eq!(defects(&mesh), (0, 0));
+}
+
+#[test]
+fn a_flat_sheet_has_no_inside_and_is_refused() {
+    let mut mesh = Mesh::from_triangles("sheet", &[0.0, 0.0, 0.0, 1.0, 0.0, 0.3, 0.0, 1.0, 0.2, 1.0, 1.0, 0.4], &[0, 1, 2, 2, 1, 3]);
+    let before = fingerprint(&mesh);
+    let result = mesh.dynamesh(&DynaMeshParams { size: DynaSize::EdgeLength(0.05), ..Default::default() }, None);
+    assert_eq!(result.err(), Some(DynaMeshError::EmptyOrNonFinite));
+    assert_eq!(fingerprint(&mesh), before);
+}

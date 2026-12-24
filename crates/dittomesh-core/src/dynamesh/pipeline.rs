@@ -3,6 +3,7 @@
 use super::extract::{Surface, all_edges, build_surface};
 use super::rays::{self, Source};
 use super::runs::{self, SlabRuns};
+use super::votes;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 /// Lets another thread follow and stop a remesh.
@@ -58,6 +59,8 @@ pub struct CoreStats {
     pub stage_ms: [f32; 5],
     pub hits: usize,
     pub leaking_rows: u32,
+    /// Crossings with no source triangle that close a hole in the source.
+    pub cap_crossings: u32,
     pub nodes_filled: usize,
     pub unplaced_edges: usize,
     pub inside_out: bool,
@@ -117,6 +120,9 @@ pub fn remesh_core(src: &Source, p: &CoreParams, job: Option<&JobControl>) -> Re
     let t = now();
     let mut runs = runs::sweep(&hits);
     stats.leaking_rows = runs.iter().map(|r| r.leaks).sum();
+    if votes::needed(&hits, stats.leaking_rows) {
+        (runs, stats.cap_crossings) = votes::vote(&hits, &runs);
+    }
     stats.stage_ms[1] = ms(t);
     step(0.5)?;
 

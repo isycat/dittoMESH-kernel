@@ -532,7 +532,21 @@ pub(super) fn build_surface(src: &Source, hits: &Hits, edges: &[SlabEdges], h: f
 /// such a vertex is projected onto the triangles of the vertices it shares a quad with.
 fn adopt_orphans(hits: &Hits, src: &Source, out: &mut Surface, h: f64, project: f32) {
     let project = project.clamp(0.0, 1.0) as f64;
-    if project == 0.0 || !out.vert_tri.contains(&NO_TRI) {
+    if !out.vert_tri.contains(&NO_TRI) {
+        return;
+    }
+    // A vertex all of whose quads cross no source triangle is on a cap over a hole. It has no
+    // surface to be put on: the cap is evened out instead.
+    let mut on_cap: Vec<bool> = out.vert_tri.iter().map(|&t| t == NO_TRI).collect();
+    for (q, &tri) in out.quads.iter().zip(&out.quad_tri) {
+        if tri != NO_TRI {
+            for &v in q {
+                on_cap[v as usize] = false;
+            }
+        }
+    }
+    even_caps(out, &on_cap, h);
+    if project == 0.0 {
         return;
     }
     // Ring by ring, each ring reading only what the ring before it settled.
@@ -543,7 +557,7 @@ fn adopt_orphans(hits: &Hits, src: &Source, out: &mut Surface, h: f64, project: 
                 continue;
             }
             for &v in q {
-                if out.vert_tri[v as usize] != NO_TRI {
+                if out.vert_tri[v as usize] != NO_TRI || on_cap[v as usize] {
                     continue;
                 }
                 cand.extend(q.iter().map(|&n| out.vert_tri[n as usize]).filter(|&t| t != NO_TRI).map(|t| (v, t)));
@@ -581,6 +595,57 @@ fn adopt_orphans(hits: &Hits, src: &Source, out: &mut Surface, h: f64, project: 
             out.vert_bary[v] = [w[1] as f32, w[2] as f32];
         }
     }
+}
+
+/// Moves each vertex of a cap to the mean of the vertices it shares an edge with, over and over,
+/// while it stays in its own lattice cell. The steps of the lattice even out into a taut sheet,
+/// and the surface stays free of folds because no vertex leaves its cell.
+fn even_caps(out: &mut Surface, on_cap: &[bool], h: f64) {
+    let mut ids: Vec<u32> = (0..on_cap.len() as u32).filter(|&v| on_cap[v as usize]).collect();
+    if ids.is_empty() {
+        return;
+    }
+    let mut slot = vec![u32::MAX; on_cap.len()];
+    for (s, &v) in ids.iter().enumerate() {
+        slot[v as usize] = s as u32;
+    }
+    // Every vertex of a closed quad surface sees each edge neighbour from two quads.
+    let mut links: Vec<(u32, u32)> = Vec::new();
+    for q in &out.quads {
+        for c in 0..4 {
+            let v = q[c];
+            if on_cap[v as usize] {
+                links.push((slot[v as usize], q[(c + 1) % 4]));
+                links.push((slot[v as usize], q[(c + 3) % 4]));
+            }
+        }
+    }
+    links.sort_unstable();
+    links.dedup();
+    let cell: Vec<[f64; 3]> = ids.iter().map(|&v| [out.px[v as usize], out.py[v as usize], out.pz[v as usize]].map(|x| (x as f64 / h).floor() * h)).collect();
+    let mut next = vec![[0.0f32; 3]; ids.len()];
+    for _ in 0..24 {
+        let mut at = 0usize;
+        for s in 0..ids.len() {
+            let (mut sum, mut n) = ([0.0f64; 3], 0.0f64);
+            while at < links.len() && links[at].0 as usize == s {
+                let o = links[at].1 as usize;
+                sum = [sum[0] + out.px[o] as f64, sum[1] + out.py[o] as f64, sum[2] + out.pz[o] as f64];
+                n += 1.0;
+                at += 1;
+            }
+            let v = ids[s] as usize;
+            next[s] = if n == 0.0 {
+                [out.px[v], out.py[v], out.pz[v]]
+            } else {
+                std::array::from_fn(|c| (sum[c] / n).clamp(cell[s][c], cell[s][c] + h) as f32)
+            };
+        }
+        for (s, &v) in ids.iter().enumerate() {
+            (out.px[v as usize], out.py[v as usize], out.pz[v as usize]) = (next[s][0], next[s][1], next[s][2]);
+        }
+    }
+    ids.clear();
 }
 
 /// All crossing edges, slab by slab.
