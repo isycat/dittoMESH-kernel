@@ -980,27 +980,27 @@ fn local_tris_by_face(geom: &GeometryStore, local_tris: &[usize]) -> Vec<(u32, u
     keys.into_iter().map(|key| ((key >> 32) as u32, key as u32)).collect()
 }
 
-/// Whether `face` is a quad in the working set: exactly two of its triangles have it, and they form a
-/// quad that no UV seam cuts. `by_face` is what [`local_tris_by_face`] gave for the set.
-fn face_is_local_quad(
-    geom: &GeometryStore,
-    local_tris: &[usize],
-    by_face: &[(u32, u32)],
-    face: u32,
-    cuv_ro: Option<&[[f32; 2]]>,
-) -> bool {
-    let first = by_face.partition_point(|entry| entry.0 < face);
-    let has_face = |n: usize| by_face.get(n).is_some_and(|entry| entry.0 == face);
-    has_face(first)
-        && has_face(first + 1)
-        && !has_face(first + 2)
-        && extract_quad_from_tri_pair(
-            geom,
-            local_tris[by_face[first].1 as usize],
-            local_tris[by_face[first + 1].1 as usize],
-            cuv_ro,
-        )
-        .is_some()
+/// One mark per triangle of the mesh, set for the triangles of the working set that are half of a
+/// quad: exactly two triangles of the set have the face, and they form a quad that no UV seam cuts.
+fn local_quad_half_marks(geom: &GeometryStore, local_tris: &[usize], cuv_ro: Option<&[[f32; 2]]>) -> Marks {
+    let mut halves = Marks::new(geom.tri_count());
+    let by_face = local_tris_by_face(geom, local_tris);
+    let mut first = 0;
+    while first < by_face.len() {
+        let mut end = first + 1;
+        while end < by_face.len() && by_face[end].0 == by_face[first].0 {
+            end += 1;
+        }
+        if end - first == 2 {
+            let (t0, t1) = (local_tris[by_face[first].1 as usize], local_tris[by_face[first + 1].1 as usize]);
+            if extract_quad_from_tri_pair(geom, t0, t1, cuv_ro).is_some() {
+                halves.set(t0);
+                halves.set(t1);
+            }
+        }
+        first = end;
+    }
+    halves
 }
 
 /// For each triangle of the working set, in its order: whether it is half of a quad. Its face has
@@ -2580,6 +2580,8 @@ where
         // on a triangle that reaches the brush. The lengths are compared first, because most edges fail
         // there and the reach of a triangle costs far more. With no such edge nothing else is built.
         let mut any_short = false;
+        // Which triangles of the working set are halves of quads, when quads are kept.
+        let mut quad_halves: Option<Marks> = None;
         let short_edges: Vec<(usize, usize)> = {
             let mask_ro: Option<&[f32]> = if mutated {
                 vert_mask.as_deref()
@@ -2611,6 +2613,24 @@ where
                     short.push((t, e));
                 }
             }
+            if allow_split && has_tri_to_face && !short.is_empty() {
+                // An edge of a quad (its hidden diagonal included) only collapses when it is much
+                // shorter, so quads survive. Most short edges are such edges: they are dropped here,
+                // on the word of their own triangle, before anything is built around them.
+                let cuv_ro: Option<&[[f32; 2]]> = if mutated {
+                    corner_uvs.as_deref()
+                } else {
+                    attrs
+                        .get_vec2(crate::attr::AttrDomain::Corner, crate::attr::semantic::UV0)
+                        .filter(|u| u.len() == geom.tri_indices.len())
+                };
+                let halves = local_quad_half_marks(geom, &local_tris, cuv_ro);
+                short.retain(|&(t, e)| {
+                    let (u, v) = (geom.tri_indices[t * 3 + e], geom.tri_indices[t * 3 + (e + 1) % 3]);
+                    !(halves.has(t) && dist_sq(geom, u, v) >= min_edge_sq * 0.25)
+                });
+                quad_halves = Some(halves);
+            }
             if focused {
                 // Walked in a row, each collapse locks the next edge's ends and the leftovers line up
                 // into triangles. A scattered order keeps more quads: 87.3% of the test arm over 1,500
@@ -2620,7 +2640,7 @@ where
             }
             short
         };
-        if !any_short {
+        if !any_short || short_edges.is_empty() {
             break;
         }
         let mut collapse_map: HashMap<u32, u32> = HashMap::default();
@@ -2672,8 +2692,6 @@ where
                     })
                 })
             };
-            // The working set grouped by face, made for the first short edge that asks whether it is a quad's.
-            let mut by_face: Option<Vec<(u32, u32)>> = None;
             let (mut ring_a, mut ring_b): (Vec<u32>, Vec<u32>) = (Vec::new(), Vec::new());
 
             let mut locked: HashSet<u32> = HashSet::default();
@@ -2682,15 +2700,15 @@ where
                     let raw_a = geom.tri_indices[t * 3 + e];
                     let raw_b = geom.tri_indices[t * 3 + (e + 1) % 3];
                     let d2 = dist_sq(geom, raw_a, raw_b);
-                    if allow_split && has_tri_to_face {
-                        // An edge of a quad (its hidden diagonal included) only collapses when it is
-                        // much shorter, so quads survive. A triangle on the edge tells which it is.
-                        let faces = by_face.get_or_insert_with(|| local_tris_by_face(geom, &local_tris));
-                        let on_quad = vt.of(raw_a).iter().any(|&ti| {
-                            geom.tri_indices[ti * 3..ti * 3 + 3].contains(&raw_b)
-                                && face_is_local_quad(geom, &local_tris, faces, geom.tri_to_face[ti], cuv_ro)
-                        });
-                        if on_quad && d2 >= min_edge_sq * 0.25 {
+                    if let Some(halves) = quad_halves.as_ref() {
+                        // The triangle that named this edge is no quad half, or the edge would be
+                        // gone already. The one across the edge may be, and protects it as well.
+                        let on_quad = d2 >= min_edge_sq * 0.25
+                            && vt
+                                .of(raw_a)
+                                .iter()
+                                .any(|&ti| halves.has(ti) && geom.tri_indices[ti * 3..ti * 3 + 3].contains(&raw_b));
+                        if on_quad {
                             continue;
                         }
                     }
