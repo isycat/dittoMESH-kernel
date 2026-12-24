@@ -91,6 +91,21 @@ impl AttrColumn {
         }
     }
 
+    /// The bytes this column holds.
+    pub fn held_bytes(&self) -> usize {
+        match self {
+            Self::F32(v) => std::mem::size_of_val(v.as_slice()),
+            Self::Vec2(v) => std::mem::size_of_val(v.as_slice()),
+            Self::Vec3(v) => std::mem::size_of_val(v.as_slice()),
+            Self::Vec4(v) => std::mem::size_of_val(v.as_slice()),
+            Self::U32(v) => std::mem::size_of_val(v.as_slice()),
+            Self::I32(v) => std::mem::size_of_val(v.as_slice()),
+            Self::U8(v) => std::mem::size_of_val(v.as_slice()),
+            Self::U16x4(v) => std::mem::size_of_val(v.as_slice()),
+            Self::U64(v) => std::mem::size_of_val(v.as_slice()),
+        }
+    }
+
     pub fn len(&self) -> usize {
         match self {
             Self::F32(v) => v.len(),
@@ -280,6 +295,56 @@ impl AttributeStore {
             uv_pinned: BitSet::new(corner_count),
             mask_disabled: false,
         }
+    }
+
+    /// A copy to restore the attributes from, with its large columns copied on all cores.
+    pub fn clone_for_undo(&self) -> Self {
+        use crate::geometry::copy_on_all_cores as copy;
+        let columns = self
+            .columns
+            .iter()
+            .map(|(key, column)| {
+                let column = match column {
+                    AttrColumn::F32(v) => AttrColumn::F32(copy(v)),
+                    AttrColumn::Vec2(v) => AttrColumn::Vec2(copy(v)),
+                    AttrColumn::Vec3(v) => AttrColumn::Vec3(copy(v)),
+                    AttrColumn::Vec4(v) => AttrColumn::Vec4(copy(v)),
+                    AttrColumn::U32(v) => AttrColumn::U32(copy(v)),
+                    AttrColumn::I32(v) => AttrColumn::I32(copy(v)),
+                    AttrColumn::U8(v) => AttrColumn::U8(copy(v)),
+                    AttrColumn::U16x4(v) => AttrColumn::U16x4(copy(v)),
+                    AttrColumn::U64(v) => AttrColumn::U64(copy(v)),
+                };
+                (key.clone(), column)
+            })
+            .collect();
+        Self {
+            columns,
+            vert_select: self.vert_select.clone(),
+            edge_select: self.edge_select.clone(),
+            face_select: self.face_select.clone(),
+            vert_hide: self.vert_hide.clone(),
+            face_hide: self.face_hide.clone(),
+            edge_seam: self.edge_seam.clone(),
+            edge_sharp: self.edge_sharp.clone(),
+            uv_pinned: self.uv_pinned.clone(),
+            mask_disabled: self.mask_disabled,
+        }
+    }
+
+    /// The bytes the columns and flag sets hold.
+    pub fn held_bytes(&self) -> usize {
+        let flags = [
+            &self.vert_select,
+            &self.edge_select,
+            &self.face_select,
+            &self.vert_hide,
+            &self.face_hide,
+            &self.edge_seam,
+            &self.edge_sharp,
+            &self.uv_pinned,
+        ];
+        self.columns.values().map(AttrColumn::held_bytes).sum::<usize>() + flags.iter().map(|set| set.len() / 8).sum::<usize>()
     }
 
     pub fn resize_domains(

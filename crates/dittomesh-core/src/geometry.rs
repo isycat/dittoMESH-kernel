@@ -190,6 +190,24 @@ impl VertexAdjacency {
     }
 }
 
+/// A copy of `src` made on all cores. Most of the cost of a fresh copy of a large array is page
+/// faults, which the threads share.
+pub(crate) fn copy_on_all_cores<T: Copy + Send + Sync>(src: &[T]) -> Vec<T> {
+    const CHUNK: usize = 1 << 16;
+    if src.len() < 4 * CHUNK {
+        return src.to_vec();
+    }
+    let mut out: Vec<T> = Vec::with_capacity(src.len());
+    let dst = out.as_mut_ptr() as usize;
+    parallel_for(src.len(), CHUNK, |from, to| {
+        // SAFETY: the chunks don't overlap, and each lies within `src` and the capacity of `out`.
+        unsafe { std::ptr::copy_nonoverlapping(src.as_ptr().add(from), (dst as *mut T).add(from), to - from) };
+    });
+    // SAFETY: the chunks above cover every element.
+    unsafe { out.set_len(src.len()) };
+    out
+}
+
 /// Dense SoA vertex geometry + triangle indices + cached zero-copy `moonshine` 48-byte render buffer.
 #[derive(Debug, Clone, Default)]
 pub struct GeometryStore {
@@ -296,6 +314,34 @@ impl GeometryStore {
     pub fn invalidate_adjacency(&mut self) {
         self.adjacency.vert_tris_valid = false;
         self.adjacency.valid = false;
+    }
+
+    /// A copy to restore the mesh from: positions, normals and triangles, made on all cores. The
+    /// packed render vertices and the adjacency tables are left out. They are caches of twice the
+    /// size of the rest, and are filled again from it after a restore.
+    pub fn clone_for_undo(&self) -> Self {
+        Self {
+            px: copy_on_all_cores(&self.px),
+            py: copy_on_all_cores(&self.py),
+            pz: copy_on_all_cores(&self.pz),
+            nx: copy_on_all_cores(&self.nx),
+            ny: copy_on_all_cores(&self.ny),
+            nz: copy_on_all_cores(&self.nz),
+            tri_indices: copy_on_all_cores(&self.tri_indices),
+            tri_to_face: copy_on_all_cores(&self.tri_to_face),
+            moonshine_vertices: Vec::new(),
+            adjacency: VertexAdjacency::default(),
+            aabb: self.aabb,
+        }
+    }
+
+    /// The bytes this store holds, caches included.
+    pub fn held_bytes(&self) -> usize {
+        let adjacency = &self.adjacency;
+        self.vertex_count() * 24
+            + (self.tri_indices.len() + self.tri_to_face.len()) * 4
+            + self.moonshine_vertices.len() * std::mem::size_of::<MoonshineVertex48>()
+            + (adjacency.offsets.len() + adjacency.neighbors.len() + adjacency.vert_tri_offsets.len() + adjacency.vert_tris.len()) * 4
     }
 
     /// Recomputes global AABB via Zig 8-wide SIMD kernel.

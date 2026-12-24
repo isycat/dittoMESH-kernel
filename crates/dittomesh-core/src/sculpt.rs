@@ -148,6 +148,10 @@ pub struct SculptStroke {
     smooth_offsets_scratch: Vec<usize>,
     /// True once Dyntopo modified topology during this stroke (pre-stroke FullSnapshot is already on UndoStack).
     pub dyntopo_snapshot_pushed: bool,
+    /// How many entries the undo stack held right after that snapshot went onto it.
+    pub dyntopo_snapshot_at: usize,
+    /// Whether the mesh's copy for dynamic topology undo equalled the mesh when the stroke began.
+    pub shadow_matches: bool,
 }
 
 /// Summary returned from a sculpt dab.
@@ -168,6 +172,8 @@ impl SculptStroke {
         self.saved_mask_leaves.clear();
         self.grab_leaves.clear();
         self.dyntopo_snapshot_pushed = false;
+        self.dyntopo_snapshot_at = 0;
+        self.shadow_matches = false;
     }
 
     /// Clears per-leaf stroke snapshots when topology changes mid-stroke (e.g. Dyntopo refine)
@@ -221,6 +227,8 @@ impl SculptStroke {
         self.grab_leaves.clear();
         self.kind = None;
         self.dyntopo_snapshot_pushed = false;
+        self.dyntopo_snapshot_at = 0;
+        self.shadow_matches = false;
     }
 
     /// Applies one sculpt dab at `center` (with optional symmetry passes) using Zig 8-wide SIMD

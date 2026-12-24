@@ -33,6 +33,7 @@ pub mod material_graph;
 pub mod mat_graph_runner;
 pub mod material_layers;
 pub mod menu_ops;
+pub mod mesh_delta;
 pub mod modifiers;
 pub mod multires;
 pub mod paint;

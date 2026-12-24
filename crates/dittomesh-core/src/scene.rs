@@ -17,6 +17,7 @@ use crate::uv_ext::{self, UvAlignMode, UvDistortion, UvSculptBrush};
 use crate::weight_paint::{self, WeightBlendMode, WeightBrushParams};
 use crate::edit_ops;
 use crate::geometry::GeometryStore;
+use crate::mesh_delta::{DyntopoShadow, MeshDelta};
 use crate::modifiers::ModifierStack;
 use crate::multires::MultiresStack;
 use crate::pbvh::{Pbvh, RayHit};
@@ -66,6 +67,9 @@ pub struct Mesh {
     pub ray_bvh: RayBvh,
     pub stroke: SculptStroke,
     pub pending_dyntopo_undo: bool,
+    /// The mesh as the last stroke left it, which the next dynamic topology stroke takes as its
+    /// starting state for undo. Only the focused refine keeps one.
+    pub dyntopo_shadow: Option<Box<DyntopoShadow>>,
     pub stroke_runner: StrokeRunner,
     pub multires: MultiresStack,
     pub sculpt_layers: SculptLayerStack,
@@ -79,6 +83,46 @@ pub struct Mesh {
     pub edit_overlay: crate::viewport::EditOverlayCache,
     pub surface_cache: crate::viewport::SurfaceRenderCache,
     pub uv_overlay: crate::viewport::UvOverlayCache,
+}
+
+/// Saves the mesh for undo right before a dynamic topology step changes it for the first time in a
+/// stroke, or outside a stroke.
+#[allow(clippy::too_many_arguments)]
+fn save_for_dyntopo_undo(
+    label: &'static str,
+    stroke: &mut SculptStroke,
+    undo: &mut UndoStack,
+    pending: &mut bool,
+    shadow: &mut Option<Box<DyntopoShadow>>,
+    geom: &GeometryStore,
+    topo: &Option<HalfEdgeMesh>,
+    attrs: &AttributeStore,
+) {
+    if stroke.active {
+        if stroke.dyntopo_snapshot_pushed {
+            return;
+        }
+        // The copy kept from the last stroke is the mesh as this stroke found it. Without one, the
+        // mesh is copied and the vertices this stroke already moved are put back.
+        let kept = if stroke.shadow_matches { shadow.take() } else { None };
+        let (snap_geom, snap_attrs) = match kept {
+            Some(kept) => {
+                let kept = *kept;
+                (kept.geom, kept.attrs)
+            }
+            None => {
+                let mut snap_geom = geom.clone_for_undo();
+                stroke.restore_saved_pos_leaves_into(&mut snap_geom);
+                (snap_geom, attrs.clone_for_undo())
+            }
+        };
+        undo.push(UndoEntry::FullSnapshot { label, geom: snap_geom, topo: topo.clone(), attrs: snap_attrs });
+        stroke.dyntopo_snapshot_pushed = true;
+        stroke.dyntopo_snapshot_at = undo.undo_len();
+    } else if !*pending {
+        undo.push(UndoEntry::FullSnapshot { label, geom: geom.clone_for_undo(), topo: topo.clone(), attrs: attrs.clone_for_undo() });
+        *pending = true;
+    }
 }
 
 impl Clone for Mesh {
@@ -95,6 +139,7 @@ impl Clone for Mesh {
             ray_bvh: RayBvh::default(),
             stroke: SculptStroke::default(),
             pending_dyntopo_undo: false,
+            dyntopo_shadow: None,
             stroke_runner: StrokeRunner::new(StrokeConfig::default()),
             multires: self.multires.clone(),
             sculpt_layers: self.sculpt_layers.clone(),
@@ -154,6 +199,7 @@ impl Mesh {
             ray_bvh: RayBvh::new(),
             stroke: SculptStroke::default(),
             pending_dyntopo_undo: false,
+            dyntopo_shadow: None,
             stroke_runner: StrokeRunner::new(StrokeConfig::default()),
             multires: MultiresStack::default(),
             sculpt_layers: SculptLayerStack::default(),
@@ -276,6 +322,9 @@ impl Mesh {
             self.stroke.end(&mut self.undo);
         }
         self.mode = mode;
+        if mode != MeshMode::Sculpt {
+            self.dyntopo_shadow = None;
+        }
         match mode {
             MeshMode::Edit => {
                 self.ensure_topology();
@@ -320,7 +369,18 @@ impl Mesh {
         self.stroke.begin(kind, start_center);
         if self.pending_dyntopo_undo {
             self.stroke.dyntopo_snapshot_pushed = true;
+            self.stroke.dyntopo_snapshot_at = self.undo.undo_len();
             self.pending_dyntopo_undo = false;
+        }
+        self.stroke.shadow_matches =
+            self.dyntopo_shadow.as_ref().is_some_and(|shadow| shadow.matches(&self.geom, &self.dirty));
+        // In this crate's tests, a copy that the counters call up to date is compared in full.
+        #[cfg(test)]
+        if let Some(shadow) = self.dyntopo_shadow.as_ref().filter(|_| self.stroke.shadow_matches) {
+            assert!(
+                crate::mesh_delta::same_mesh_state(&self.geom, &self.attrs, &shadow.geom, &shadow.attrs),
+                "the copy kept for dynamic topology undo differs from the mesh though nothing was marked changed"
+            );
         }
     }
 
@@ -376,9 +436,56 @@ impl Mesh {
         r
     }
 
+    /// Replaces the whole-mesh snapshot that a dynamic topology stroke left on top of the undo stack
+    /// by the parts of it that differ from the mesh, and keeps the snapshot, made equal to the mesh,
+    /// as the starting state of the next such stroke.
+    fn keep_what_the_stroke_changed(&mut self) {
+        let Some((label, mut then_geom, then_topo, mut then_attrs)) = self.undo.take_last_snapshot() else {
+            return;
+        };
+        #[cfg(test)]
+        let then = (then_geom.clone(), then_topo.clone(), then_attrs.clone());
+        let delta = MeshDelta::between(&self.geom, &self.attrs, &then_geom, &then_attrs, then_topo);
+        delta.sync(&self.geom, &self.attrs, &mut then_geom, &mut then_attrs);
+        // In this crate's tests every stroke is undone and redone on a copy, and compared with the
+        // snapshot that the delta stands for.
+        #[cfg(test)]
+        {
+            use crate::mesh_delta::same_mesh_state;
+            assert!(same_mesh_state(&self.geom, &self.attrs, &then_geom, &then_attrs), "the kept copy must equal the mesh");
+            let (mut geom, mut topo, mut attrs) = (self.geom.clone(), self.topo.clone(), self.attrs.clone());
+            let mut delta = delta.clone();
+            delta.swap(&mut geom, &mut topo, &mut attrs);
+            assert!(same_mesh_state(&geom, &attrs, &then.0, &then.2), "undoing the delta must give the snapshot");
+            assert_eq!(topo.is_some(), then.1.is_some(), "with its half-edge topology");
+            delta.swap(&mut geom, &mut topo, &mut attrs);
+            assert!(same_mesh_state(&geom, &attrs, &self.geom, &self.attrs), "redoing it must give the mesh back");
+        }
+        self.undo.put_back(UndoEntry::MeshDelta { label, delta: Box::new(delta) });
+        // Packing the vertices the stroke added counts as a change. It is done here, before the
+        // counters are read, so that the next frame's packing leaves them alone.
+        self.sync_moonshine_render_buffer();
+        self.dyntopo_shadow = Some(Box::new(DyntopoShadow::new(then_geom, then_attrs, &self.dirty)));
+    }
+
     pub fn end_sculpt_stroke(&mut self) {
         self.pending_dyntopo_undo = false;
+        let was_active = self.stroke.active;
+        let snapshot_at = if was_active && self.stroke.dyntopo_snapshot_pushed { self.stroke.dyntopo_snapshot_at } else { 0 };
         self.stroke.end(&mut self.undo);
+        if remesh::dyntopo_refine() == remesh::DyntopoRefine::Focused {
+            if snapshot_at != 0 && self.undo.undo_len() == snapshot_at {
+                self.keep_what_the_stroke_changed();
+            } else if was_active && self.dyntopo_shadow.is_some() {
+                self.sync_moonshine_render_buffer();
+                let keep = self.dyntopo_shadow.as_mut().is_some_and(|shadow| shadow.refresh(&self.geom, &self.attrs, &self.dirty));
+                if !keep {
+                    self.dyntopo_shadow = None;
+                }
+            }
+        } else {
+            self.dyntopo_shadow = None;
+        }
         if self.multires.is_active() {
             self.multires.sync_from_active_geom(&self.geom);
         }
@@ -452,6 +559,7 @@ impl Mesh {
         let undo = &mut self.undo;
         let stroke = &mut self.stroke;
         let pending_dyntopo = &mut self.pending_dyntopo_undo;
+        let shadow = &mut self.dyntopo_shadow;
         let ops = remesh::dyntopo_simplify_in_sphere_with_hook(
             &mut self.geom,
             &mut self.topo,
@@ -461,29 +569,7 @@ impl Mesh {
             center,
             params.radius,
             target_edge,
-            |g, t, a| {
-                if stroke.active {
-                    if !stroke.dyntopo_snapshot_pushed {
-                        let mut snap_geom = g.clone();
-                        stroke.restore_saved_pos_leaves_into(&mut snap_geom);
-                        undo.push(UndoEntry::FullSnapshot {
-                            label: "Simplify Stroke",
-                            geom: snap_geom,
-                            topo: t.clone(),
-                            attrs: a.clone(),
-                        });
-                        stroke.dyntopo_snapshot_pushed = true;
-                    }
-                } else if !*pending_dyntopo {
-                    undo.push(UndoEntry::FullSnapshot {
-                        label: "Simplify Stroke",
-                        geom: g.clone(),
-                        topo: t.clone(),
-                        attrs: a.clone(),
-                    });
-                    *pending_dyntopo = true;
-                }
-            },
+            |g, t, a| save_for_dyntopo_undo("Simplify Stroke", stroke, undo, pending_dyntopo, shadow, g, t, a),
         );
         if ops > 0 {
             self.ray_bvh.invalidate();
@@ -503,6 +589,7 @@ impl Mesh {
         let undo = &mut self.undo;
         let stroke = &mut self.stroke;
         let pending_dyntopo = &mut self.pending_dyntopo_undo;
+        let shadow = &mut self.dyntopo_shadow;
         let ops = remesh::dyntopo_refine_in_sphere_with_hook(
             &mut self.geom,
             &mut self.topo,
@@ -512,29 +599,7 @@ impl Mesh {
             center,
             radius,
             detail_size,
-            |g, t, a| {
-                if stroke.active {
-                    if !stroke.dyntopo_snapshot_pushed {
-                        let mut snap_geom = g.clone();
-                        stroke.restore_saved_pos_leaves_into(&mut snap_geom);
-                        undo.push(UndoEntry::FullSnapshot {
-                            label: "Sculpt Stroke",
-                            geom: snap_geom,
-                            topo: t.clone(),
-                            attrs: a.clone(),
-                        });
-                        stroke.dyntopo_snapshot_pushed = true;
-                    }
-                } else if !*pending_dyntopo {
-                    undo.push(UndoEntry::FullSnapshot {
-                        label: "Sculpt Stroke",
-                        geom: g.clone(),
-                        topo: t.clone(),
-                        attrs: a.clone(),
-                    });
-                    *pending_dyntopo = true;
-                }
-            },
+            |g, t, a| save_for_dyntopo_undo("Sculpt Stroke", stroke, undo, pending_dyntopo, shadow, g, t, a),
         );
         if ops > 0 {
             self.ray_bvh.invalidate();

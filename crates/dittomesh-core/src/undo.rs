@@ -3,6 +3,7 @@
 use crate::attr::{AttrColumn, AttrDomain, AttributeStore, semantic};
 use crate::dirty::{DirtyFlags, DirtyRange, DirtyTracker};
 use crate::geometry::GeometryStore;
+use crate::mesh_delta::MeshDelta;
 use crate::pbvh::Pbvh;
 use crate::topology::HalfEdgeMesh;
 
@@ -51,6 +52,12 @@ pub enum UndoEntry {
         topo: Option<HalfEdgeMesh>,
         attrs: AttributeStore,
     },
+    /// The parts of the mesh that a topology-changing stroke changed, as they were on the other
+    /// side of it.
+    MeshDelta {
+        label: &'static str,
+        delta: Box<MeshDelta>,
+    },
 }
 
 impl UndoEntry {
@@ -59,7 +66,8 @@ impl UndoEntry {
             Self::SculptPositions { label, .. }
             | Self::SculptMask { label, .. }
             | Self::VertexPositionsDelta { label, .. }
-            | Self::FullSnapshot { label, .. } => label,
+            | Self::FullSnapshot { label, .. }
+            | Self::MeshDelta { label, .. } => label,
         }
     }
 
@@ -74,9 +82,8 @@ impl UndoEntry {
             Self::VertexPositionsDelta { verts, positions, .. } => {
                 verts.len() * 4 + positions.len() * 12 + 48
             }
-            Self::FullSnapshot { geom, .. } => {
-                geom.vertex_count() * 24 + geom.tri_indices.len() * 4
-            }
+            Self::FullSnapshot { geom, attrs, .. } => geom.held_bytes() + attrs.held_bytes(),
+            Self::MeshDelta { delta, .. } => delta.held_bytes(),
         }
     }
 }
@@ -137,6 +144,33 @@ impl UndoStack {
         self.redo.clear();
         self.undo.push(entry);
         self.enforce_budget();
+    }
+
+    /// Takes the newest entry off the stack if it is a whole-mesh snapshot, and gives its parts.
+    pub fn take_last_snapshot(&mut self) -> Option<(&'static str, GeometryStore, Option<HalfEdgeMesh>, AttributeStore)> {
+        if !matches!(self.undo.last(), Some(UndoEntry::FullSnapshot { .. })) {
+            return None;
+        }
+        match self.undo.pop() {
+            Some(UndoEntry::FullSnapshot { label, geom, topo, attrs }) => Some((label, geom, topo, attrs)),
+            _ => None,
+        }
+    }
+
+    /// Puts an entry on the stack in place of one just taken off it: what can be redone stays.
+    pub fn put_back(&mut self, entry: UndoEntry) {
+        self.undo.push(entry);
+        self.enforce_budget();
+    }
+
+    /// Whether the newest entry holds only the parts of the mesh that a stroke changed.
+    pub fn last_is_delta(&self) -> bool {
+        matches!(self.undo.last(), Some(UndoEntry::MeshDelta { .. }))
+    }
+
+    /// The bytes the entries to undo hold.
+    pub fn held_bytes(&self) -> usize {
+        self.undo.iter().map(UndoEntry::approx_bytes).sum()
     }
 
     fn enforce_budget(&mut self) {
@@ -274,6 +308,12 @@ fn apply_and_invert(
             pbvh.invalidate();
             geom.update_touched_vertices_local(&verts, dirty);
             UndoEntry::VertexPositionsDelta { label, verts, positions }
+        }
+        UndoEntry::MeshDelta { label, mut delta } => {
+            delta.swap(geom, topo, attrs);
+            pbvh.invalidate();
+            dirty.mark_all_dirty(geom.vertex_count() as u32);
+            UndoEntry::MeshDelta { label, delta }
         }
         UndoEntry::FullSnapshot {
             label,
