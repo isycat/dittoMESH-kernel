@@ -13,7 +13,14 @@ impl Mesh {
             return false;
         }
         let vertices = average(&self.geom.tri_indices, &corners, self.geom.vertex_count());
-        self.attrs.set_column(AttrDomain::Corner, semantic::COLOR0, AttrColumn::Vec4(corners));
+        let mut each = self.geom.tri_indices.iter().zip(&corners);
+        let has_edges = each.any(|(&v, color)| color.iter().zip(vertices[v as usize]).any(|(a, b)| (a - b).abs() > CLOSE));
+        // Without edges between colours the vertices say it all, in a sixth of the memory.
+        if has_edges {
+            self.attrs.set_column(AttrDomain::Corner, semantic::COLOR0, AttrColumn::Vec4(corners));
+        } else {
+            self.attrs.columns.remove(&(AttrDomain::Corner, semantic::COLOR0.to_string()));
+        }
         self.attrs.set_column(AttrDomain::Vertex, semantic::COLOR0, AttrColumn::Vec4(vertices));
         self.dirty.mark_attribute_dirty(crate::dirty::DirtyFlags::COLORS_PAINT, None);
         true
@@ -53,6 +60,15 @@ fn average(triangles: &[u32], corners: &[[f32; 4]], vertices: usize) -> Vec<[f32
 mod tests {
     use super::*;
     use crate::primitives::make_cube;
+
+    #[test]
+    fn one_colour_needs_no_corners() {
+        let mut cube = make_cube(1.0);
+        let corners = cube.geom.tri_indices.len();
+        assert!(cube.set_corner_colors(vec![[0.25, 0.5, 0.75, 1.0]; corners]));
+        assert!(cube.corner_colors().is_none());
+        assert!(cube.attrs.color0_vertex().unwrap().iter().all(|c| *c == [0.25, 0.5, 0.75, 1.0]));
+    }
 
     #[test]
     fn a_painted_vertex_replaces_the_colours_of_its_corners_only() {
