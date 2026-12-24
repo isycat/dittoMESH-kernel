@@ -4706,6 +4706,35 @@ mod spike_tests {
         assert!(patched_steps >= 20, "most steps must patch the index in place, got {patched_steps}");
     }
 
+    /// A mesh large enough for the index to be built on all cores gets the lists that one pass
+    /// over the triangles gives: every leaf lists its triangles in rising order, and exactly those
+    /// that touch its vertices. A triangle that names a vertex past the end is left out.
+    #[test]
+    fn the_index_built_on_all_cores_is_exact() {
+        use crate::MeshMode;
+        use crate::primitives::make_icosphere;
+
+        for sorted in [true, false] {
+            let mut mesh = make_icosphere(1.0, 6);
+            assert!(mesh.geom.tri_count() >= 1 << 16, "the test needs a mesh that is built on all cores");
+            mesh.geom.recompute_normals_full();
+            if sorted {
+                mesh.set_mode(MeshMode::Sculpt);
+            } else {
+                mesh.ensure_pbvh(false);
+            }
+            assert_spatial_index_is_exact(&mesh, [0.0, 0.0, 1.0], 0.5, &format!("sorted: {sorted}"));
+            let mut crossing = 0;
+            for leaf in 0..mesh.pbvh.leaf_count() {
+                assert!(mesh.pbvh.leaf_tris_slice(leaf).is_sorted(), "sorted: {sorted}, leaf {leaf} lists its triangles in order");
+                let outside = mesh.pbvh.leaf_boundary_verts_slice(leaf);
+                assert!(outside.windows(2).all(|pair| pair[0] < pair[1]), "sorted: {sorted}, leaf {leaf} lists each outside vertex once");
+                crossing += outside.len();
+            }
+            assert!(crossing > 0);
+        }
+    }
+
     /// Undoing or redoing a dynamic topology stroke drops the spatial index. The mesh it gives back
     /// has the vertex numbers the index was built on, so the next stroke builds it without sorting
     /// the vertices again: the numbers stay, and the index is exact.

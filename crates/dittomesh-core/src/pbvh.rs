@@ -289,75 +289,150 @@ impl Pbvh {
         self.leaf_max_y.resize(leaf_count, 0.0);
         self.leaf_max_z.resize(leaf_count, 0.0);
 
-        // Assign triangles to the leaf of each unique vertex (counting sort, O(T)).
-        let mut tri_counts = vec![0u32; leaf_count];
+        // List each triangle in the leaf of each of its vertices, and for each leaf the vertices
+        // of its triangles that lie in other leaves. The triangles are cut into one run per core.
+        // A first pass counts what each run adds to each leaf's two lists, which says where in the
+        // lists each run writes, and a second pass writes. A leaf's triangles come out in rising
+        // order, as one pass over all triangles lists them.
         let tri_total = geom.tri_count();
-        for t in 0..tri_total {
-            let base = t * 3;
-            let va = geom.tri_indices[base] as usize;
-            let vb = geom.tri_indices[base + 1] as usize;
-            let vc = geom.tri_indices[base + 2] as usize;
-            if va >= n || vb >= n || vc >= n {
-                continue;
+        let tri_indices: &[u32] = &geom.tri_indices;
+        let runs = if tri_total < (1 << 16) { 1 } else { std::thread::available_parallelism().map_or(1, std::num::NonZero::get).clamp(1, 16) };
+        let per_run = tri_total.div_ceil(runs).max(1);
+        let triangles_of = |run: usize| (run * per_run).min(tri_total)..((run + 1) * per_run).min(tri_total);
+        // The leaf of a vertex. Leaves usually hold a power of two of vertices, and a shift costs
+        // a fraction of the division.
+        let shift = if leaf_size.is_power_of_two() { Some(leaf_size.trailing_zeros()) } else { None };
+        let leaf_of = |v: u32| -> usize {
+            match shift {
+                Some(shift) => (v >> shift) as usize,
+                None => v as usize / leaf_size,
             }
-            let la = va / leaf_size;
-            let lb = vb / leaf_size;
-            let lc = vc / leaf_size;
-            tri_counts[la] += 1;
-            if lb != la {
-                tri_counts[lb] += 1;
+        };
+        // The leaves of a triangle's corners, or nothing for a triangle that names a vertex past the end.
+        let leaves_of = |t: usize| -> Option<([u32; 3], [usize; 3])> {
+            let v = [tri_indices[t * 3], tri_indices[t * 3 + 1], tri_indices[t * 3 + 2]];
+            if v.iter().any(|&v| v as usize >= n) {
+                return None;
             }
-            if lc != la && lc != lb {
-                tri_counts[lc] += 1;
+            Some((v, [leaf_of(v[0]), leaf_of(v[1]), leaf_of(v[2])]))
+        };
+        // One row per run, one entry per leaf: first how many the run adds, then where it writes next.
+        let mut tris_at = vec![0u32; runs * leaf_count];
+        let mut outside_at = vec![0u32; runs * leaf_count];
+        let (tris_at_p, outside_at_p) = (tris_at.as_mut_ptr() as usize, outside_at.as_mut_ptr() as usize);
+        // SAFETY (for both passes): `parallel_for` hands out each run once, and a run touches only its own rows.
+        let rows_of = |run: usize| unsafe {
+            (
+                std::slice::from_raw_parts_mut((tris_at_p as *mut u32).add(run * leaf_count), leaf_count),
+                std::slice::from_raw_parts_mut((outside_at_p as *mut u32).add(run * leaf_count), leaf_count),
+            )
+        };
+        parallel_for(runs, 1, |from, to| {
+            for run in from..to {
+                let (tris, outside) = rows_of(run);
+                for t in triangles_of(run) {
+                    let Some((_, [la, lb, lc])) = leaves_of(t) else { continue };
+                    tris[la] += 1;
+                    if la == lb && la == lc {
+                        continue;
+                    }
+                    if lb != la {
+                        tris[lb] += 1;
+                    }
+                    if lc != la && lc != lb {
+                        tris[lc] += 1;
+                    }
+                    // Each corner is outside the leaf of each other corner that lies in another leaf.
+                    for (l, other) in [(la, lb), (lb, la), (la, lc), (lc, la), (lb, lc), (lc, lb)] {
+                        if l != other {
+                            outside[l] += 1;
+                        }
+                    }
+                }
             }
-        }
+        });
 
+        let mut tri_counts = vec![0u32; leaf_count];
         let mut offsets = vec![0u32; leaf_count + 1];
-        for i in 0..leaf_count {
-            offsets[i + 1] = offsets[i] + tri_counts[i];
+        let mut outside_offsets = vec![0u32; leaf_count + 1];
+        for l in 0..leaf_count {
+            let (mut tris_next, mut outside_next) = (offsets[l], outside_offsets[l]);
+            for run in 0..runs {
+                let at = run * leaf_count + l;
+                let (tris, outside) = (tris_at[at], outside_at[at]);
+                tris_at[at] = tris_next;
+                outside_at[at] = outside_next;
+                tris_next += tris;
+                outside_next += outside;
+            }
+            tri_counts[l] = tris_next - offsets[l];
+            offsets[l + 1] = tris_next;
+            outside_offsets[l + 1] = outside_next;
         }
+        self.leaf_tris.clear();
         self.leaf_tris.resize(offsets[leaf_count] as usize, 0);
-        let mut cursors = offsets[..leaf_count].to_vec();
+        let mut outside_verts = vec![0u32; outside_offsets[leaf_count] as usize];
+        let (lists_p, outside_p) = (self.leaf_tris.as_mut_ptr() as usize, outside_verts.as_mut_ptr() as usize);
+        parallel_for(runs, 1, |from, to| {
+            for run in from..to {
+                let (tris_next, outside_next) = rows_of(run);
+                for t in triangles_of(run) {
+                    let Some(([va, vb, vc], [la, lb, lc])) = leaves_of(t) else { continue };
+                    // SAFETY: the first pass set aside the places a run writes in each leaf's lists.
+                    let mut list = |l: usize| unsafe {
+                        *(lists_p as *mut u32).add(tris_next[l] as usize) = t as u32;
+                        tris_next[l] += 1;
+                    };
+                    list(la);
+                    if la == lb && la == lc {
+                        continue;
+                    }
+                    if lb != la {
+                        list(lb);
+                    }
+                    if lc != la && lc != lb {
+                        list(lc);
+                    }
+                    for (l, other, vertex) in [(la, lb, vb), (lb, la, va), (la, lc, vc), (lc, la, va), (lb, lc, vc), (lc, lb, vb)] {
+                        if l != other {
+                            // SAFETY: as above.
+                            unsafe { *(outside_p as *mut u32).add(outside_next[l] as usize) = vertex };
+                            outside_next[l] += 1;
+                        }
+                    }
+                }
+            }
+        });
 
-        // Precompute each leaf's deduplicated 1-ring exterior boundary vertices ONCE at PBVH build time
-        // so sculpt dabs update cross-leaf normals in O(perimeter) instead of scanning every interior vertex!
-        let mut per_leaf_bnd: Vec<Vec<u32>> = vec![Vec::new(); leaf_count];
-        for t in 0..tri_total {
-            let base = t * 3;
-            let va = geom.tri_indices[base];
-            let vb = geom.tri_indices[base + 1];
-            let vc = geom.tri_indices[base + 2];
-            if (va as usize) >= n || (vb as usize) >= n || (vc as usize) >= n {
-                continue;
+        // Each leaf's outside vertices once each, in rising order: sculpt dabs update normals across
+        // leaves from these in O(perimeter) instead of scanning every interior vertex.
+        let mut outside_kept = vec![0u32; leaf_count];
+        let kept_p = outside_kept.as_mut_ptr() as usize;
+        let outside_offsets_ref: &[u32] = &outside_offsets;
+        parallel_for(leaf_count, 16, |from, to| {
+            for l in from..to {
+                let (start, end) = (outside_offsets_ref[l] as usize, outside_offsets_ref[l + 1] as usize);
+                // SAFETY: the lists of different leaves don't overlap, and each leaf is handed out once.
+                let list = unsafe { std::slice::from_raw_parts_mut((outside_p as *mut u32).add(start), end - start) };
+                list.sort_unstable();
+                let mut kept = 0;
+                for i in 0..list.len() {
+                    if i == 0 || list[i] != list[kept - 1] {
+                        list[kept] = list[i];
+                        kept += 1;
+                    }
+                }
+                // SAFETY: as above.
+                unsafe { *(kept_p as *mut u32).add(l) = kept as u32 };
             }
-            let la = (va as usize) / leaf_size;
-            let lb = (vb as usize) / leaf_size;
-            let lc = (vc as usize) / leaf_size;
-            let tu = t as u32;
-            self.leaf_tris[cursors[la] as usize] = tu;
-            cursors[la] += 1;
-            if lb != la {
-                self.leaf_tris[cursors[lb] as usize] = tu;
-                cursors[lb] += 1;
-            }
-            if lc != la && lc != lb {
-                self.leaf_tris[cursors[lc] as usize] = tu;
-                cursors[lc] += 1;
-            }
-            if la != lb || la != lc {
-                if lb != la { per_leaf_bnd[la].push(vb); per_leaf_bnd[lb].push(va); }
-                if lc != la { per_leaf_bnd[la].push(vc); per_leaf_bnd[lc].push(va); }
-                if lc != lb { per_leaf_bnd[lb].push(vc); per_leaf_bnd[lc].push(vb); }
-            }
-        }
+        });
         self.leaf_boundary_verts.clear();
         self.leaf_boundary_offsets.clear();
         self.leaf_boundary_offsets.reserve(leaf_count + 1);
         self.leaf_boundary_offsets.push(0);
-        for bnd in &mut per_leaf_bnd {
-            bnd.sort_unstable();
-            bnd.dedup();
-            self.leaf_boundary_verts.extend_from_slice(bnd);
+        for l in 0..leaf_count {
+            let start = outside_offsets[l] as usize;
+            self.leaf_boundary_verts.extend_from_slice(&outside_verts[start..start + outside_kept[l] as usize]);
             self.leaf_boundary_offsets.push(self.leaf_boundary_verts.len() as u32);
         }
 
