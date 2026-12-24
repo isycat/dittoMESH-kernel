@@ -321,6 +321,7 @@ impl Mesh {
         if self.stroke.active {
             self.stroke.end(&mut self.undo);
         }
+        let came_from = self.mode;
         self.mode = mode;
         if mode != MeshMode::Sculpt {
             self.dyntopo_shadow = None;
@@ -332,7 +333,14 @@ impl Mesh {
             }
             MeshMode::Sculpt | MeshMode::Paint | MeshMode::WeightPaint => {
                 self.ensure_pbvh(true);
-                self.geom.ensure_vert_tris();
+                // The table of triangles around vertices makes plain brush steps faster, and a
+                // dynamic topology step puts it out of date. The app sets sculpt mode before every
+                // stroke: a mesh that is in sculpt mode already must not pay for the whole table
+                // there, since a dynamic topology stroke never reads it. Brushes that need it build
+                // it, the others work without it, and the end of a plain stroke builds it.
+                if !(mode == MeshMode::Sculpt && came_from == MeshMode::Sculpt) {
+                    self.geom.ensure_vert_tris();
+                }
             }
             MeshMode::Object | MeshMode::UvEdit => {}
         }
@@ -471,7 +479,8 @@ impl Mesh {
     pub fn end_sculpt_stroke(&mut self) {
         self.pending_dyntopo_undo = false;
         let was_active = self.stroke.active;
-        let snapshot_at = if was_active && self.stroke.dyntopo_snapshot_pushed { self.stroke.dyntopo_snapshot_at } else { 0 };
+        let changed_topology = was_active && self.stroke.dyntopo_snapshot_pushed;
+        let snapshot_at = if changed_topology { self.stroke.dyntopo_snapshot_at } else { 0 };
         self.stroke.end(&mut self.undo);
         if remesh::dyntopo_refine() == remesh::DyntopoRefine::Focused {
             if snapshot_at != 0 && self.undo.undo_len() == snapshot_at {
@@ -488,6 +497,12 @@ impl Mesh {
         }
         if self.multires.is_active() {
             self.multires.sync_from_active_geom(&self.geom);
+        }
+        // A plain stroke that had to work without the table of triangles around vertices builds it
+        // now that the pen is lifted, for the strokes after it. A stroke that changed the topology
+        // leaves it alone: the next such stroke would only put it out of date again.
+        if was_active && !changed_topology && self.mode == MeshMode::Sculpt {
+            self.geom.ensure_vert_tris();
         }
     }
 

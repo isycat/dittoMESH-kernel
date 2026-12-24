@@ -40,6 +40,7 @@ fn main() {
     let brush =
         BrushParams { kind: BrushKind::Draw, radius, strength: 0.4, falloff: FalloffCurve::Smooth, ..Default::default() };
     let (mut first, mut later, mut ends) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut modes, mut begins) = (Vec::new(), Vec::new());
     let before = resident_mib();
     for stroke in 0..strokes {
         for step in 0..steps {
@@ -48,7 +49,13 @@ fn main() {
             let hit = mesh.raycast([normal[0] * 4.0, 0.0, normal[2] * 4.0], [-normal[0], 0.0, -normal[2]], 10.0);
             let center = hit.map_or(normal, |h| h.position);
             if step == 0 {
+                // The app sets the mode before every stroke.
+                let t = Instant::now();
+                mesh.set_mode(MeshMode::Sculpt);
+                modes.push(ms(t));
+                let t = Instant::now();
                 mesh.begin_sculpt_stroke(BrushKind::Draw, center);
+                begins.push(ms(t));
             }
             let t = Instant::now();
             mesh.dyntopo_refine_in_sphere(center, radius, detail);
@@ -60,6 +67,8 @@ fn main() {
         ends.push(ms(t));
     }
     let held = resident_mib() - before;
+    println!("  set mode before a stroke  median {:.2} ms", median(modes));
+    println!("  begin of a stroke         median {:.2} ms", median(begins));
     println!("  first refine of a stroke  median {:.2} ms", median(first));
     println!("  later refines             median {:.2} ms", median(later));
     println!("  end of a stroke           median {:.2} ms", median(ends));

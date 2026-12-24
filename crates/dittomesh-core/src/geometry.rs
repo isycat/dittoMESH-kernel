@@ -108,6 +108,10 @@ impl VertexAdjacency {
     /// Fast O(T) counting-sort build of vertex -> incident triangles CSR (needed for exact localized normals).
     pub fn rebuild_vert_tris(&mut self, vert_count: usize, tri_indices: &[u32]) {
         let tri_count = tri_indices.len() / 3;
+        if tri_count >= Self::ON_ALL_CORES_FROM {
+            self.rebuild_vert_tris_on_all_cores(vert_count, tri_indices);
+            return;
+        }
         self.vert_tri_offsets.clear();
         self.vert_tri_offsets.resize(vert_count + 1, 0);
         for &v in tri_indices {
@@ -132,6 +136,59 @@ impl VertexAdjacency {
                 }
             }
         }
+        self.vert_tris_valid = true;
+    }
+
+    /// Triangles from which the table of triangles around vertices is built on all cores.
+    const ON_ALL_CORES_FROM: usize = 1 << 17;
+
+    /// The same table as [`Self::rebuild_vert_tris`] builds, built on all cores. Each thread takes a
+    /// range of vertices, reads every corner and keeps those of its own vertices: reading in order is
+    /// cheap, and the scattered writes of a thread stay within its part of the table.
+    fn rebuild_vert_tris_on_all_cores(&mut self, vert_count: usize, tri_indices: &[u32]) {
+        let tri_count = tri_indices.len() / 3;
+        let threads = std::thread::available_parallelism().map_or(1, std::num::NonZero::get).clamp(1, 8);
+        let per_range = vert_count.div_ceil(threads).max(1);
+        self.vert_tri_offsets.clear();
+        self.vert_tri_offsets.resize(vert_count + 1, 0);
+        let counts = self.vert_tri_offsets.as_mut_ptr() as usize;
+        parallel_for(vert_count, per_range, |from, to| {
+            // SAFETY: the ranges of vertices don't overlap, and a range writes only the counts of its
+            // own vertices, which are kept one place up: `from + 1 ..= to`.
+            let counts = unsafe { std::slice::from_raw_parts_mut((counts as *mut u32).add(from + 1), to - from) };
+            let len = (to - from) as u32;
+            for &v in tri_indices {
+                let at = v.wrapping_sub(from as u32);
+                if at < len {
+                    counts[at as usize] += 1;
+                }
+            }
+        });
+        for i in 1..=vert_count {
+            self.vert_tri_offsets[i] += self.vert_tri_offsets[i - 1];
+        }
+        self.vert_tris.clear();
+        self.vert_tris.resize(self.vert_tri_offsets[vert_count] as usize, 0);
+        let offsets: &[u32] = &self.vert_tri_offsets;
+        let out = self.vert_tris.as_mut_ptr() as usize;
+        parallel_for(vert_count, per_range, |from, to| {
+            let (start, end) = (offsets[from] as usize, offsets[to] as usize);
+            // SAFETY: the lists of a range of vertices lie together in `start..end`, and no other
+            // range writes there.
+            let out = unsafe { std::slice::from_raw_parts_mut((out as *mut u32).add(start), end - start) };
+            let mut cursor: Vec<u32> = offsets[from..to].iter().map(|&o| o - start as u32).collect();
+            let len = (to - from) as u32;
+            for (t, corners) in tri_indices[..tri_count * 3].chunks_exact(3).enumerate() {
+                for &v in corners {
+                    let at = v.wrapping_sub(from as u32);
+                    if at < len {
+                        let place = &mut cursor[at as usize];
+                        out[*place as usize] = t as u32;
+                        *place += 1;
+                    }
+                }
+            }
+        });
         self.vert_tris_valid = true;
     }
 
@@ -1111,5 +1168,123 @@ impl GeometryStore {
         self.moonshine_vertices.clear();
         self.adjacency.vert_tris_valid = false;
         self.adjacency.valid = false;
+    }
+}
+
+#[cfg(test)]
+mod adjacency_tests {
+    use super::*;
+
+    /// The table of triangles around each vertex lists them in rising order whether it is built one
+    /// triangle after another or on all cores: later steps sum and walk these lists in order.
+    #[test]
+    fn the_table_of_triangles_around_vertices_is_the_same_built_on_all_cores() {
+        let mut mesh = crate::primitives::make_icosphere(1.0, 6);
+        // A triangle that names a vertex twice, and one that names a vertex past the end.
+        let triangles = mesh.geom.tri_count() as u32;
+        mesh.geom.tri_indices.extend_from_slice(&[7, 7, 9, 3, u32::MAX, 5]);
+        let (vertices, corners) = (mesh.geom.vertex_count(), mesh.geom.tri_indices.clone());
+
+        let mut expected: Vec<Vec<u32>> = vec![Vec::new(); vertices];
+        for (corner, &v) in corners.iter().enumerate() {
+            if (v as usize) < vertices {
+                expected[v as usize].push((corner / 3) as u32);
+            }
+        }
+        assert_eq!(expected[7].iter().filter(|&&t| t == triangles).count(), 2);
+
+        for on_all_cores in [false, true] {
+            let mut adjacency = VertexAdjacency::default();
+            // A table left from a larger mesh must not show through.
+            adjacency.vert_tris = vec![u32::MAX; corners.len() + 100];
+            if on_all_cores {
+                adjacency.rebuild_vert_tris_on_all_cores(vertices, &corners);
+            } else {
+                assert!(corners.len() / 3 < VertexAdjacency::ON_ALL_CORES_FROM);
+                adjacency.rebuild_vert_tris(vertices, &corners);
+            }
+            assert!(adjacency.vert_tris_valid);
+            assert_eq!(adjacency.vert_tri_offsets.len(), vertices + 1);
+            assert_eq!(adjacency.vert_tris.len(), expected.iter().map(Vec::len).sum::<usize>());
+            for (v, around) in expected.iter().enumerate() {
+                assert_eq!(adjacency.tris_of(v as u32), around.as_slice(), "vertex {v}, on all cores: {on_all_cores}");
+            }
+        }
+    }
+
+    use crate::{BrushKind, BrushParams, FalloffCurve, Mesh, MeshMode};
+
+    fn stroke(mesh: &mut Mesh, kind: BrushKind, turn: f32, detail: Option<f32>) {
+        let brush = BrushParams { kind, radius: 0.2, strength: 0.3, falloff: FalloffCurve::Smooth, ..Default::default() };
+        // The app sets the mode before every stroke.
+        mesh.set_mode(MeshMode::Sculpt);
+        for step in 0..4 {
+            let angle = turn + step as f32 * 0.05;
+            let normal = [angle.sin(), 0.0, angle.cos()];
+            if step == 0 {
+                mesh.begin_sculpt_stroke(kind, normal);
+            }
+            if let Some(detail) = detail {
+                mesh.dyntopo_refine_in_sphere(normal, 0.2, detail);
+            }
+            mesh.sculpt_dab(normal, normal, brush);
+        }
+        mesh.end_sculpt_stroke();
+    }
+
+    /// Dynamic topology strokes never read the table of triangles around vertices, so nothing
+    /// builds it for them: not the mode the app sets before every stroke, and not their end. Plain
+    /// strokes after them work without it and give what they give with it.
+    #[test]
+    fn dyntopo_strokes_do_not_pay_for_the_table_of_triangles_around_vertices() {
+        for refine in [crate::remesh::DyntopoRefine::Focused, crate::remesh::DyntopoRefine::Thorough] {
+            crate::remesh::with_test_refine(refine, || {
+                // Two meshes made the same way: dynamic topology gives the same mesh each time.
+                let refined = || {
+                    let mut mesh = crate::primitives::make_icosphere(1.0, 5);
+                    mesh.set_mode(MeshMode::Sculpt);
+                    assert!(mesh.geom.adjacency.vert_tris_valid, "entering sculpt mode builds the table");
+                    let vertices = mesh.geom.vertex_count();
+                    stroke(&mut mesh, BrushKind::Draw, 0.0, Some(0.02));
+                    assert!(mesh.geom.vertex_count() > vertices, "the test needs a stroke that refines");
+                    assert!(!mesh.geom.adjacency.vert_tris_valid, "its end leaves the table alone");
+                    mesh.set_mode(MeshMode::Sculpt);
+                    assert!(!mesh.geom.adjacency.vert_tris_valid, "and so does the mode set before the next stroke");
+                    stroke(&mut mesh, BrushKind::Draw, 0.3, Some(0.02));
+                    assert!(!mesh.geom.adjacency.vert_tris_valid);
+                    mesh
+                };
+                let (mut mesh, mut with_table) = (refined(), refined());
+                assert_eq!(mesh.geom.tri_indices, with_table.geom.tri_indices);
+                with_table.geom.ensure_vert_tris();
+
+                // A plain stroke without the table moves the vertices as one with the table does.
+                stroke(&mut mesh, BrushKind::Draw, 0.1, None);
+                stroke(&mut with_table, BrushKind::Draw, 0.1, None);
+                assert_eq!(mesh.geom.tri_indices, with_table.geom.tri_indices);
+                let (mut moved, mut furthest_apart) = (0, 0.0f32);
+                for v in 0..mesh.geom.vertex_count() {
+                    let at = |m: &Mesh| [m.geom.px[v], m.geom.py[v], m.geom.pz[v]];
+                    let (a, b) = (at(&mesh), at(&with_table));
+                    furthest_apart = furthest_apart.max((a[0] - b[0]).abs().max((a[1] - b[1]).abs()).max((a[2] - b[2]).abs()));
+                    let (n, m) = (mesh.geom.vertex_normal(v as u32), with_table.geom.vertex_normal(v as u32));
+                    assert!(n[0] * m[0] + n[1] * m[1] + n[2] * m[2] > 0.9999, "vertex {v}: normals {n:?} and {m:?}");
+                    moved += usize::from((a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt() > 1.001);
+                }
+                assert!(moved > 20, "the plain stroke moved vertices: {moved}");
+                assert!(furthest_apart < 1e-5, "positions differ by {furthest_apart}");
+                assert!(mesh.geom.adjacency.vert_tris_valid, "the end of a plain stroke builds the table for the strokes after it");
+
+                // A brush that reads the table builds it.
+                stroke(&mut mesh, BrushKind::Draw, 0.5, Some(0.02));
+                assert!(!mesh.geom.adjacency.vert_tris_valid);
+                stroke(&mut mesh, BrushKind::Smooth, 0.5, None);
+                assert!(mesh.geom.adjacency.vert_tris_valid);
+                let mut expected = VertexAdjacency::default();
+                expected.rebuild_vert_tris(mesh.geom.vertex_count(), &mesh.geom.tri_indices);
+                assert_eq!(mesh.geom.adjacency.vert_tris, expected.vert_tris);
+                assert_eq!(mesh.geom.adjacency.vert_tri_offsets, expected.vert_tri_offsets);
+            });
+        }
     }
 }
