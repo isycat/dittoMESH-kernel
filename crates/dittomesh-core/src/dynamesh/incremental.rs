@@ -19,7 +19,9 @@ use super::bits::{Bits, Frame, Ranks, above, below, for_bits};
 use super::extract::{
     Cells, Corners, Edge, NO_VERT, SlabEdges, Surface, VertInput, adopt_orphans, all_slab_verts, edge_bases, hit_near, hit_on, join_slabs, place_y, place_z,
 };
+use super::paint::{CHART_ATTR, LAYOUT_ATTR, NEAR, PaintReport};
 use super::rays::{Hit, SendPtr, Source, cast_quad, cast_triangle, hit_order, par_fill};
+use super::repaint::{self, NewQuad, PaintState, Work};
 use super::runs::{NO_TRI, SlabRuns, sweep_slab};
 use super::transfer;
 use crate::attr::{AttrColumn, AttrDomain, AttributeStore, semantic};
@@ -27,6 +29,7 @@ use crate::bitset::BitSet;
 use crate::det_hash::{DetHashMap, det_map_with_capacity};
 use crate::dirty::{DirtyFlags, DirtyTracker};
 use crate::geometry::GeometryStore;
+use crate::material_layers::MaterialLayerStack;
 use crate::mesh_delta::MeshDelta;
 use crate::pbvh::Pbvh;
 use crate::pool::parallel_for;
@@ -82,6 +85,8 @@ pub struct DynaState {
     hashes: Vec<u64>,
     /// The solid, slab by slab from lattice index `lo[2]`.
     solid: Vec<SignRows>,
+    /// The UV layout, if the last remesh made one for paint.
+    paint: Option<PaintState>,
     /// Bounds of the nodes of the solid.
     lo: [i32; 3],
     hi: [i32; 3],
@@ -219,12 +224,22 @@ impl DynaState {
             let r = &runs[s];
             SignRows { rows_j: r.rows_j.clone(), row_start: r.row_start.clone(), tr: r.tr_e.clone() }
         });
-        let mut out = Self { voxel, project, resolution, edges: packed, hashes, solid, lo: [low[0], low[1], lo[2]], hi: high };
+        let mut out = Self { voxel, project, resolution, edges: packed, hashes, solid, paint: None, lo: [low[0], low[1], lo[2]], hi: high };
         if out.solid.is_empty() {
             return None;
         }
         out.solid.iter_mut().for_each(|s| s.tr.shrink_to_fit());
         Some(out)
+    }
+
+    pub(super) fn with_paint(mut self, paint: Option<PaintState>) -> Self {
+        self.paint = paint;
+        self
+    }
+
+    #[cfg(test)]
+    pub(super) fn paint(&self) -> Option<&PaintState> {
+        self.paint.as_ref()
     }
 
     /// The lattice edges of the quads in order, and the cell and vertex of every quad corner.
@@ -251,7 +266,7 @@ impl DynaState {
 
     /// The bytes this holds.
     pub fn bytes(&self) -> usize {
-        self.edges.len() * 16 + self.solid.iter().map(|s| (s.rows_j.len() + s.row_start.len() + s.tr.len()) * 4).sum::<usize>()
+        self.edges.len() * 16 + self.solid.iter().map(|s| (s.rows_j.len() + s.row_start.len() + s.tr.len()) * 4).sum::<usize>() + self.paint.as_ref().map_or(0, PaintState::bytes)
     }
 }
 
@@ -265,6 +280,7 @@ pub(super) struct Redone {
     /// Finding the edit, sweeping rows, crossings, vertices, attributes and undo, patching the
     /// mesh, the spatial index, in milliseconds.
     pub stage_ms: [f32; 7],
+    pub paint: PaintReport,
     #[cfg(test)]
     pub cells: Vec<[i32; 3]>,
 }
@@ -884,6 +900,8 @@ struct Plan {
     /// Kept quads whose lattice edge another triangle now crosses first: slot and patch quad. They
     /// take the face values of that triangle.
     reread: Vec<(u32, u32)>,
+    /// Quads whose lattice edge the solid no longer crosses.
+    removed: Vec<u32>,
     /// Quads that move to a hole: `(from, to)`.
     quad_moves: Vec<(u32, u32)>,
     new_nq: usize,
@@ -1100,7 +1118,7 @@ fn plan_patch(geom: &GeometryStore, state: &DynaState, edit: &Edit, region: &Reg
         }
         corners.push(q.map(|v| vert_of[v as usize]));
     }
-    Some(Plan { vert_of, vert_moves, new_vc, new_quads, reread, quad_moves, new_nq, corners })
+    Some(Plan { vert_of, vert_moves, new_vc, new_quads, reread, removed, quad_moves, new_nq, corners })
 }
 
 /// Makes room for `len` values with a sixteenth to spare. Growing on demand would double the memory
@@ -1144,8 +1162,56 @@ fn lap(_: &mut Option<Clock>) -> f32 {
     0.0
 }
 
+/// What a patch means for the paint: the quads that need new UVs, and what lies around them.
+fn paint_work(geom: &GeometryStore, attrs: &AttributeStore, edit: &Edit, plan: &Plan, patch: &Patch, near: &[u32]) -> Option<Work> {
+    let dirs = repaint::chart_column(attrs)?;
+    let face_dir = |t: u32| geom.tri_to_face.get(t as usize).and_then(|&f| dirs.get(f as usize)).copied().unwrap_or(0);
+    let mut rebuilt = vec![u32::MAX; plan.new_vc];
+    plan.vert_of.iter().enumerate().for_each(|(n, &v)| rebuilt[v as usize] = n as u32);
+    let vert_to: DetHashMap<u32, u32> = plan.vert_moves.iter().copied().collect();
+    let quad_to: DetHashMap<u32, u32> = plan.quad_moves.iter().copied().collect();
+    let place = |n: u32| [patch.surf.px[n as usize], patch.surf.py[n as usize], patch.surf.pz[n as usize]];
+    let mut quads = Vec::with_capacity(plan.new_quads.len());
+    for (&(slot, n), &corners) in plan.new_quads.iter().zip(&plan.corners) {
+        let v = patch.surf.quads[n as usize];
+        let tris = v.map(|v| patch.surf.vert_tri[v as usize]);
+        let own = patch.surf.quad_tri[n as usize];
+        let first = [own, tris[0], tris[1], tris[2], tris[3]].into_iter().find(|&t| t != NO_TRI);
+        quads.push(NewQuad { slot, corners, at: v.map(place), near: [own, tris[0], tris[1], tris[2], tris[3], u32::MAX], prior: first.map_or(0, face_dir) });
+    }
+    let mut gone: Vec<u32> = edit.lost.iter().chain(&plan.removed).copied().collect();
+    let mut fixed = Vec::with_capacity(near.len());
+    let mut around = edit.tris.clone();
+    for &q in near {
+        around.extend([q * 2, q * 2 + 1]);
+        if plan.removed.binary_search(&q).is_ok() {
+            continue;
+        }
+        let old = quad_in_slot(geom, q as usize)?;
+        let mut corners = [0; 4];
+        for (c, &v) in corners.iter_mut().zip(&old) {
+            *c = if (v as usize) < plan.new_vc { v } else { *vert_to.get(&v)? };
+        }
+        let was = old.map(|v| [geom.px[v as usize], geom.py[v as usize], geom.pz[v as usize]]);
+        let at: [[f32; 3]; 4] = std::array::from_fn(|k| if rebuilt[corners[k] as usize] == u32::MAX { was[k] } else { place(rebuilt[corners[k] as usize]) });
+        if at.map(|p| p.map(f32::to_bits)) == was.map(|p| p.map(f32::to_bits)) {
+            fixed.push((q, corners));
+            continue;
+        }
+        // A corner moved, so the quad covers other texels of its chart.
+        let mut near = [u32::MAX; NEAR];
+        near[..2].copy_from_slice(&[q * 2, q * 2 + 1]);
+        for (k, &v) in corners.iter().enumerate().filter(|(_, v)| rebuilt[**v as usize] != u32::MAX) {
+            near[2 + k] = patch.surf.vert_tri[rebuilt[v as usize] as usize];
+        }
+        quads.push(NewQuad { slot: quad_to.get(&q).copied().unwrap_or(q), corners, at, near, prior: face_dir(q * 2) });
+        gone.push(q);
+    }
+    Some(Work { quads, fixed, gone, around, new_vc: plan.new_vc })
+}
+
 /// Redoes what changed since the remesh that left `state`, as one undo step, and brings `state` up
-/// to date. `None` when only a remesh in full will do; everything is then as it was.
+/// to date. With `paint`, the paint on what is redone goes along. `None` when only a remesh in full will do; everything is then as it was.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn redo_changed(
     geom: &mut GeometryStore,
@@ -1156,14 +1222,23 @@ pub(super) fn redo_changed(
     undo: Option<&mut UndoStack>,
     state: &mut DynaState,
     max_quads: usize,
+    paint: Option<&mut MaterialLayerStack>,
 ) -> Option<Redone> {
     let mut done = Redone::default();
     let mut clock: Option<Clock> = None;
     lap(&mut clock);
+    let painted = paint.is_some();
     // A remesh in full blanks what belongs to edges and corners. If there is any, it is not for a
     // part of the mesh to lose it.
-    if attrs.columns.iter().any(|((domain, _), c)| matches!(domain, AttrDomain::Edge | AttrDomain::Corner) && !blank(c)) {
+    if attrs.columns.iter().any(|((domain, name), c)| {
+        matches!(domain, AttrDomain::Edge | AttrDomain::Corner) && !(painted && *domain == AttrDomain::Corner && name == semantic::UV0) && !blank(c)
+    }) {
         return None;
+    }
+    if let Some(stack) = &paint {
+        if !state.paint.as_ref()?.fits(geom, attrs, stack) {
+            return None;
+        }
     }
     let edit = find_edit(geom, state)?;
     done.stage_ms[0] = lap(&mut clock);
@@ -1174,6 +1249,11 @@ pub(super) fn redo_changed(
         if let Some(u) = undo {
             let delta = MeshDelta::before_patch(geom, attrs, None, &[], geom.vertex_count(), &[], state.edges.len());
             u.push(UndoEntry::MeshDelta { label: "Voxel Remesh", delta: Box::new(delta) });
+        }
+        if let Some(stack) = paint {
+            stack.begin_edit();
+            stack.end_edit(true);
+            done.paint = state.paint.as_ref().map(PaintState::unchanged).unwrap_or_default();
         }
         return Some(done);
     }
@@ -1213,6 +1293,14 @@ pub(super) fn redo_changed(
     done.nodes_filled = region.nodes_filled;
     #[cfg(test)]
     region.cells.for_each(|i, j, k| done.cells.push([i, j, k]));
+
+    // All that can still fail comes before the first change.
+    let clock_paint = super::now();
+    let mut repainted = match (&paint, &state.paint) {
+        (Some(_), Some(kept)) => Some(repaint::prepare(geom, attrs, kept, &paint_work(geom, attrs, &edit, &plan, &patch, &near)?, state.voxel)?),
+        _ => None,
+    };
+    let mut paint_ms = super::ms(clock_paint);
 
     // The values of the new vertices and quads, read from the mesh as it is.
     let fresh = {
@@ -1261,6 +1349,7 @@ pub(super) fn redo_changed(
     touched.sort_unstable();
     touched.dedup();
     let mut slots: Vec<u32> = plan.new_quads.iter().map(|q| q.0).chain(plan.reread.iter().map(|q| q.0)).chain(plan.quad_moves.iter().map(|m| m.1)).chain(renamed.iter().copied()).collect();
+    slots.extend(repainted.iter().flat_map(|r| &r.slots));
     slots.sort_unstable();
     slots.dedup();
     slots.retain(|&q| (q as usize) < plan.new_nq);
@@ -1294,6 +1383,32 @@ pub(super) fn redo_changed(
     let mut delta = undo.is_some().then(|| MeshDelta::before_patch(geom, attrs, topo.take(), &touched, plan.new_vc, &slots, plan.new_nq));
     *topo = None;
     done.stage_ms[4] = lap(&mut clock);
+
+    // The UVs, and the paint itself.
+    let mut gutter = None;
+    if let (Some(redo), Some(stack), Some(kept)) = (&mut repainted, paint, &mut state.paint) {
+        let clock = super::now();
+        let key = MaterialLayerStack::layout_key(geom, attrs);
+        let changing = || slots.iter().map(|&q| q as usize).filter(|&q| q < old_nq.min(plan.new_nq));
+        if let Some(AttrColumn::Vec2(uv)) = attrs.columns.get_mut(&(AttrDomain::Corner, semantic::UV0.to_string())) {
+            let was = PaintState::part_sum(uv, changing().chain(plan.new_nq..old_nq));
+            roomy(uv, old_nq.max(plan.new_nq) * 6);
+            uv.resize(old_nq.max(plan.new_nq) * 6, [0.0; 2]);
+            for &(from, to) in &plan.quad_moves {
+                uv.copy_within(from as usize * 6..from as usize * 6 + 6, to as usize * 6);
+            }
+            for (&slot, new) in redo.slots.iter().zip(&redo.uv) {
+                uv[slot as usize * 6..slot as usize * 6 + 6].copy_from_slice(new);
+            }
+            uv.truncate(plan.new_nq * 6);
+            let now = PaintState::part_sum(uv, changing().chain(old_nq..plan.new_nq));
+            kept.renew(redo, was, now);
+        }
+        attrs.columns.insert((AttrDomain::Mesh, LAYOUT_ATTR.to_string()), AttrColumn::U64(vec![kept.name()]));
+        redo.paint(stack);
+        gutter = Some((stack, key));
+        paint_ms += super::ms(clock);
+    }
 
     // Quads: move, rename, write. Vertex numbers of the new quads are final already.
     let quads = old_nq.max(plan.new_nq);
@@ -1366,6 +1481,7 @@ pub(super) fn redo_changed(
                 column.resize(plan.new_nq * 2);
                 continue;
             }
+            AttrDomain::Corner if painted && name == semantic::UV0 => continue,
             AttrDomain::Corner => {
                 column.resize(plan.new_nq * if name == semantic::UV0 { 6 } else { 4 });
                 continue;
@@ -1373,7 +1489,10 @@ pub(super) fn redo_changed(
         };
         column.resize(room);
         column.permute_places(to, from);
-        if let Some(new) = fresh.columns.get(&(*domain, name.clone())) {
+        // A kept quad stays in its chart, whatever triangle its other values come from.
+        if let (Some(redo), true) = (&repainted, name == CHART_ATTR) {
+            column.set_places(&redo.slots, &AttrColumn::U8(redo.dir.clone()));
+        } else if let Some(new) = fresh.columns.get(&(*domain, name.clone())) {
             column.set_places(at, new);
         }
         column.resize(len);
@@ -1424,6 +1543,13 @@ pub(super) fn redo_changed(
     renew_normals(geom, &around, &ringed);
     geom.invalidate_adjacency();
     geom.recompute_aabb();
+
+    if let (Some((stack, was)), Some(redo)) = (gutter, &mut repainted) {
+        let clock = super::now();
+        stack.patch_uv_gutter(was, geom, attrs, &redo.emptied, &redo.touched, &redo.triangles);
+        done.paint = redo.report;
+        done.paint.ms = paint_ms + super::ms(clock);
+    }
 
     // The solid of the state.
     keep_solid(state, &region);

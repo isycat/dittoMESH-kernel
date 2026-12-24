@@ -198,6 +198,35 @@ impl<const N: usize> TiledTex<N> {
         tex
     }
 
+    /// A copy in which `write` has changed the texels of some tiles, which come row by row with their
+    /// rectangle. Tiles that come out as they were stay shared with this one.
+    pub(crate) fn with_tiles(&self, tiles: &[u32], write: impl Fn([u32; 4], &mut [[f32; N]]) + Sync) -> Self {
+        let mut tex = self.clone();
+        let cols = tex.data.cols;
+        let slots = tex.slots();
+        parallel_for(tiles.len(), 1, |from, to| {
+            let (mut was, mut now) = (Vec::new(), Vec::new());
+            for &tile in &tiles[from..to] {
+                let tile = tile as usize;
+                let (x0, y0) = ((tile % cols * SIDE) as u32, (tile / cols * SIDE) as u32);
+                let [x1, y1] = [(x0 + DIRTY_TILE_SIZE).min(self.width), (y0 + DIRTY_TILE_SIZE).min(self.height)];
+                was.clear();
+                (y0..y1).for_each(|y| was.extend_from_slice(self.data.span(y as usize, x0 as usize, x1 as usize)));
+                now.clone_from(&was);
+                write([x0, y0, x1, y1], &mut now);
+                if was.iter().zip(&now).all(|(&a, &b)| same_bits(a, b)) {
+                    continue;
+                }
+                // SAFETY: the tiles are all different, so each worker has its own slots, and `tex` outlives the loop.
+                let dst = unsafe { &mut *slots.write(tile) };
+                for (dst, row) in dst.chunks_exact_mut(SIDE).zip(now.chunks_exact((x1 - x0) as usize)) {
+                    dst[..row.len()].copy_from_slice(row);
+                }
+            }
+        });
+        tex
+    }
+
     pub fn from_tex2d(src: &Texture<N>, blank: [f32; N]) -> Self {
         let mut tex = Self::new(src.width, src.height, blank);
         if src.data.is_empty() {

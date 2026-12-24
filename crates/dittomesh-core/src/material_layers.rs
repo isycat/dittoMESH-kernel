@@ -122,6 +122,59 @@ pub fn detect_mesh_udim_grid(mesh: &Mesh) -> (u32, u32) {
     ((max_u + 1) as u32, (max_v + 1) as u32)
 }
 
+/// Meshes of up to this many triangles have the seams of their UVs joined without being asked to.
+const SEAMS_UP_TO: usize = 65_536;
+/// How many texels the gutter reaches out from the UV islands.
+const GUTTER_PASSES: usize = 8;
+/// The order in which the gutter spreads: sideways first, then to the corners.
+const GUTTER_STEPS: [(i32, i32); 8] = [(-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, -1), (-1, 1), (1, 1)];
+
+/// Visits the texels of a triangle given in texels: those whose centre it holds, or the one at its
+/// middle if there is none, with `true`, and those its rim touches with `false`.
+fn stamp_inside([p0, p1, p2]: [[f32; 2]; 3], w: u32, h: u32, mut visit: impl FnMut(bool, usize)) {
+    let wu = w as usize;
+    let denom = (p1[1] - p2[1]) * (p0[0] - p2[0]) + (p2[0] - p1[0]) * (p0[1] - p2[1]);
+    if denom.abs() < 1e-8 { return; }
+    let inv_d = 1.0 / denom;
+    let x0 = (p0[0].min(p1[0]).min(p2[0]).floor() as i32 - 1).clamp(0, w as i32 - 1) as u32;
+    let x1 = (p0[0].max(p1[0]).max(p2[0]).ceil() as i32 + 1).clamp(0, w as i32 - 1) as u32;
+    let y0 = (p0[1].min(p1[1]).min(p2[1]).floor() as i32 - 1).clamp(0, h as i32 - 1) as u32;
+    let y1 = (p0[1].max(p1[1]).max(p2[1]).ceil() as i32 + 1).clamp(0, h as i32 - 1) as u32;
+    let dl0_dx = (p1[1] - p2[1]) * inv_d;
+    let dl1_dx = (p2[1] - p0[1]) * inv_d;
+    let dl0_dy = (p2[0] - p1[0]) * inv_d;
+    let dl1_dy = (p0[0] - p2[0]) * inv_d;
+    let dl2_dx = -(dl0_dx + dl1_dx);
+    let dl2_dy = -(dl0_dy + dl1_dy);
+    let pad0 = 0.75 * (dl0_dx.abs() + dl0_dy.abs());
+    let pad1 = 0.75 * (dl1_dx.abs() + dl1_dy.abs());
+    let pad2 = 0.75 * (dl2_dx.abs() + dl2_dy.abs());
+    let fx0 = x0 as f32 + 0.5;
+    let mut hit_strict = false;
+    for py in y0..=y1 {
+        let fy = py as f32 + 0.5;
+        let mut l0 = (p1[1] - p2[1]) * (fx0 - p2[0]) * inv_d + dl0_dy * (fy - p2[1]);
+        let mut l1 = (p2[1] - p0[1]) * (fx0 - p2[0]) * inv_d + dl1_dy * (fy - p2[1]);
+        let row = py as usize * wu;
+        for px in x0..=x1 {
+            let l2 = 1.0 - l0 - l1;
+            if l0 >= -1e-4 && l1 >= -1e-4 && l2 >= -1e-4 {
+                visit(true, row + px as usize);
+                hit_strict = true;
+            } else if l0 >= -pad0 && l1 >= -pad1 && l2 >= -pad2 {
+                visit(false, row + px as usize);
+            }
+            l0 += dl0_dx;
+            l1 += dl1_dx;
+        }
+    }
+    if !hit_strict {
+        let cx = (((p0[0] + p1[0] + p2[0]) * (1.0 / 3.0)).floor() as i32).clamp(0, w as i32 - 1) as usize;
+        let cy = (((p0[1] + p1[1] + p2[1]) * (1.0 / 3.0)).floor() as i32).clamp(0, h as i32 - 1) as usize;
+        visit(true, cy * wu + cx);
+    }
+}
+
 /// Maps a triangle's 3 UV coordinates into pixel coordinates inside a `(tile_cols × tile_rows)` UDIM atlas.
 /// Single-tile stacks (`1 × 1`) keep standard wrapping; multi-tile UDIM stacks isolate each tile cleanly.
 #[inline]
@@ -1191,7 +1244,7 @@ impl MaterialLayer {
     }
 
     /// Call before the mask's bitmap is painted.
-    fn note_mask_paint(&mut self) {
+    pub(crate) fn note_mask_paint(&mut self) {
         // The first bitmap can change the mask everywhere.
         if self.mask.bitmap.is_none() {
             self.cache_dirty = true;
@@ -1736,6 +1789,17 @@ impl MaterialLayerStack {
         }
     }
 
+    /// Blends some tiles again after an edit that may have changed any layer in them.
+    pub(crate) fn show_tiles(&mut self, tiles: Vec<u32>) {
+        self.mark_slots_dirty(tiles.into_iter().map(|t| t as usize).collect());
+        self.last_edited_layer_id = None;
+        self.below_cache = None;
+    }
+
+    pub(crate) fn has_mesh_maps(&self) -> bool {
+        !self.mesh_maps.is_empty()
+    }
+
     /// Blends some tiles again. Returns false if it makes that all of them.
     fn mark_slots_dirty(&mut self, reached: Vec<usize>) -> bool {
         use crate::paint_tile_engine::DIRTY_TILE_SIZE;
@@ -1807,10 +1871,15 @@ impl MaterialLayerStack {
 
     /// O(1) UV fingerprint (64 strided samples directly on raw Corner/Vertex UV0, zero full-mesh copy).
     fn uv_fingerprint(mesh: &Mesh) -> (usize, usize, u64) {
-        let tc = mesh.geom.tri_count();
-        let vc = mesh.geom.vertex_count();
-        let raw_corner = mesh.attrs.get_vec2(AttrDomain::Corner, semantic::UV0).filter(|u| !u.is_empty());
-        let raw_vert = mesh.attrs.get_vec2(AttrDomain::Vertex, semantic::UV0).filter(|u| !u.is_empty());
+        Self::layout_key(&mesh.geom, &mesh.attrs)
+    }
+
+    /// Tells UV layouts apart: vertices, triangles, and a hash of some UVs. A layout made by a remesh
+    /// also brings its name, since it may differ from the last one in a few faces only.
+    pub(crate) fn layout_key(geom: &crate::geometry::GeometryStore, attrs: &crate::attr::AttributeStore) -> (usize, usize, u64) {
+        let (tc, vc) = (geom.tri_count(), geom.vertex_count());
+        let raw_corner = attrs.get_vec2(AttrDomain::Corner, semantic::UV0).filter(|u| !u.is_empty());
+        let raw_vert = attrs.get_vec2(AttrDomain::Vertex, semantic::UV0).filter(|u| !u.is_empty());
         let sample_slice: &[[f32; 2]] = raw_corner.or(raw_vert).unwrap_or(&[]);
         let mut h_val: u64 = 0xcbf2_9ce4_8422_2325;
         h_val = (h_val ^ (sample_slice.len() as u64)).wrapping_mul(0x100_0000_01b3);
@@ -1827,6 +1896,9 @@ impl MaterialLayerStack {
             let last = sample_slice[sample_slice.len() - 1];
             h_val = (h_val ^ (last[0].to_bits() as u64)).wrapping_mul(0x100_0000_01b3);
             h_val = (h_val ^ (last[1].to_bits() as u64)).wrapping_mul(0x100_0000_01b3);
+        }
+        if let Some(crate::attr::AttrColumn::U64(name)) = attrs.columns.get(&(AttrDomain::Mesh, crate::dynamesh::paint::LAYOUT_ATTR.to_string())) {
+            h_val = name.iter().fold(h_val, |h, n| (h ^ n).wrapping_mul(0x100_0000_01b3));
         }
         (vc, tc, h_val)
     }
@@ -1906,48 +1978,12 @@ impl MaterialLayerStack {
             for t in start..end {
                 let Some(uvs) = corners_of(t) else { continue };
                 let [p0, p1, p2] = tri_uvs_to_atlas_px(uvs, w, h, cols, rows);
-                let denom = (p1[1] - p2[1]) * (p0[0] - p2[0]) + (p2[0] - p1[0]) * (p0[1] - p2[1]);
-                if denom.abs() < 1e-8 { continue; }
-                let inv_d = 1.0 / denom;
-                let x0 = (p0[0].min(p1[0]).min(p2[0]).floor() as i32 - 1).clamp(0, w as i32 - 1) as u32;
-                let x1 = (p0[0].max(p1[0]).max(p2[0]).ceil() as i32 + 1).clamp(0, w as i32 - 1) as u32;
-                let y0 = (p0[1].min(p1[1]).min(p2[1]).floor() as i32 - 1).clamp(0, h as i32 - 1) as u32;
-                let y1 = (p0[1].max(p1[1]).max(p2[1]).ceil() as i32 + 1).clamp(0, h as i32 - 1) as u32;
-                let dl0_dx = (p1[1] - p2[1]) * inv_d;
-                let dl1_dx = (p2[1] - p0[1]) * inv_d;
-                let dl0_dy = (p2[0] - p1[0]) * inv_d;
-                let dl1_dy = (p0[0] - p2[0]) * inv_d;
-                let dl2_dx = -(dl0_dx + dl1_dx);
-                let dl2_dy = -(dl0_dy + dl1_dy);
-                let pad0 = 0.75 * (dl0_dx.abs() + dl0_dy.abs());
-                let pad1 = 0.75 * (dl1_dx.abs() + dl1_dy.abs());
-                let pad2 = 0.75 * (dl2_dx.abs() + dl2_dy.abs());
-                let fx0 = x0 as f32 + 0.5;
-                let mut hit_strict = false;
-                for py in y0..=y1 {
-                    let fy = py as f32 + 0.5;
-                    let mut l0 = (p1[1] - p2[1]) * (fx0 - p2[0]) * inv_d + dl0_dy * (fy - p2[1]);
-                    let mut l1 = (p2[1] - p0[1]) * (fx0 - p2[0]) * inv_d + dl1_dy * (fy - p2[1]);
-                    let row = py as usize * wu;
-                    for px in x0..=x1 {
-                        let l2 = 1.0 - l0 - l1;
-                        if l0 >= -1e-4 && l1 >= -1e-4 && l2 >= -1e-4 {
-                            set(strict_p, row + px as usize);
-                            set(inside_p, row + px as usize);
-                            hit_strict = true;
-                        } else if l0 >= -pad0 && l1 >= -pad1 && l2 >= -pad2 {
-                            set(inside_p, row + px as usize);
-                        }
-                        l0 += dl0_dx;
-                        l1 += dl1_dx;
+                stamp_inside([p0, p1, p2], w, h, |strict, texel| {
+                    if strict {
+                        set(strict_p, texel);
                     }
-                }
-                if !hit_strict {
-                    let cx = (((p0[0] + p1[0] + p2[0]) * (1.0 / 3.0)).floor() as i32).clamp(0, w as i32 - 1) as usize;
-                    let cy = (((p0[1] + p1[1] + p2[1]) * (1.0 / 3.0)).floor() as i32).clamp(0, h as i32 - 1) as usize;
-                    set(strict_p, cy * wu + cx);
-                    set(inside_p, cy * wu + cx);
-                }
+                    set(inside_p, texel);
+                });
             }
         });
 
@@ -1961,7 +1997,7 @@ impl MaterialLayerStack {
         }
         let mut seam_pairs: Vec<SeamPair> = Vec::new();
         // Seams join edges with the same two vertices that lie apart in the atlas.
-        if self.seam_blend_px > 0 || tc <= 65_536 {
+        if self.seam_blend_px > 0 || tc <= SEAMS_UP_TO {
             let half_at = |corner: u32| -> Option<SeamEdgeHalf> {
                 let (t, e) = (corner as usize / 3, corner as usize % 3);
                 let pts = tri_uvs_to_atlas_px(corners_of(t)?, w, h, cols, rows);
@@ -2084,7 +2120,7 @@ impl MaterialLayerStack {
         let mut frontier: Vec<u32> = borders.into_iter().flat_map(|(_, found)| found).collect();
         let mut next_frontier: Vec<u32> = Vec::new();
         let mut padded: Vec<u32> = Vec::new();
-        for _pass in 0..8 {
+        for _pass in 0..GUTTER_PASSES {
             next_frontier.clear();
             for &cur in &frontier {
                 let ci = cur as usize;
@@ -2096,12 +2132,7 @@ impl MaterialLayerStack {
                 let cy = (ci / wu) as i32;
                 let tx = cx / tile_w;
                 let ty = cy / tile_h;
-                // Prefer cardinal neighbors first (distance 1), then diagonals (distance sqrt(2)).
-                const OFFSETS: [(i32, i32); 8] = [
-                    (-1, 0), (1, 0), (0, -1), (0, 1),
-                    (-1, -1), (1, -1), (-1, 1), (1, 1),
-                ];
-                for &(dx, dy) in &OFFSETS {
+                for (dx, dy) in GUTTER_STEPS {
                     let nx = cx + dx;
                     let ny = cy + dy;
                     if nx < 0 || nx >= wu as i32 || ny < 0 || ny >= hu as i32 {
@@ -2135,6 +2166,193 @@ impl MaterialLayerStack {
             // The texels around the islands copy others now.
             self.mark_full_dirty();
         }
+    }
+
+    /// Does what [`Self::sync_uv_gutter`] would, for a mesh of which some triangles have other UVs than
+    /// before. `was` is the [`Self::layout_key`] it had. Texels were let go in the tiles `emptied` only,
+    /// and changes lie in `touched`, which includes those. `triangles` holds the UVs of all that is new
+    /// and of all that reaches an emptied tile. Without what it needs this does nothing, and the next
+    /// sync looks at the whole mesh.
+    pub(crate) fn patch_uv_gutter(
+        &mut self,
+        was: (usize, usize, u64),
+        geom: &crate::geometry::GeometryStore,
+        attrs: &crate::attr::AttributeStore,
+        emptied: &[u32],
+        touched: &[u32],
+        triangles: &[[[f32; 2]; 3]],
+    ) {
+        const SIDE: usize = crate::paint_tile_engine::DIRTY_TILE_SIZE as usize;
+        let (w, h) = (self.width as usize, self.height as usize);
+        let (total, cols, rows) = (w * h, self.dirty_tiles.cols as usize, self.dirty_tiles.rows as usize);
+        // A small mesh has seams to join, which are not kept by tile.
+        let follows = self.uv_gutter_key == was
+            && [&self.uv_inside_mask, &self.uv_strict_inside].iter().all(|map| map.len() == total)
+            && self.uv_gutter_source.len() == total
+            && self.gutter_by_tile.len() == cols * rows
+            && self.seams.is_empty()
+            && self.seam_blend_px == 0
+            && was.1.min(geom.tri_count()) > SEAMS_UP_TO
+            && self.udim_cols * self.udim_rows == 1;
+        if !follows {
+            return;
+        }
+        let rect = |tile: usize| {
+            let (x, y) = (tile % cols * SIDE, tile / cols * SIDE);
+            (x..(x + SIDE).min(w), y..(y + SIDE).min(h))
+        };
+        let part = |map: &[u8], tile: usize| -> Vec<u8> {
+            let (xs, ys) = rect(tile);
+            ys.flat_map(|y| map[y * w + xs.start..y * w + xs.end].iter().copied()).collect()
+        };
+        let before: Vec<[Vec<u8>; 2]> = touched.iter().map(|&t| [part(&self.uv_strict_inside, t as usize), part(&self.uv_inside_mask, t as usize)]).collect();
+        for &tile in emptied {
+            let (xs, ys) = rect(tile as usize);
+            for y in ys {
+                self.uv_strict_inside[y * w + xs.start..y * w + xs.end].fill(0);
+                self.uv_inside_mask[y * w + xs.start..y * w + xs.end].fill(0);
+            }
+        }
+        let (strict_p, inside_p) = (self.uv_strict_inside.as_mut_ptr() as usize, self.uv_inside_mask.as_mut_ptr() as usize);
+        parallel_for(triangles.len(), 1024, |from, to| {
+            // SAFETY: the texel lies in the texture, and both maps outlive the loop, which only stores to them atomically.
+            let set = |map: usize, texel: usize| unsafe { AtomicU8::from_ptr((map as *mut u8).add(texel)).store(1, Ordering::Relaxed) };
+            for &uvs in &triangles[from..to] {
+                stamp_inside(tri_uvs_to_atlas_px(uvs, w as u32, h as u32, 1, 1), w as u32, h as u32, |strict, texel| {
+                    if strict {
+                        set(strict_p, texel);
+                    }
+                    set(inside_p, texel);
+                });
+            }
+        });
+        // The tiles to blend again, and those whose gutter can differ: it reaches 8 texels out.
+        let mut shown = vec![false; cols * rows];
+        let mut gutter = vec![false; cols * rows];
+        let widen = |tiles: &[bool]| -> Vec<bool> {
+            let mut out = tiles.to_vec();
+            for t in (0..tiles.len()).filter(|&t| tiles[t]) {
+                let (x, y) = (t % cols, t / cols);
+                for ny in y.saturating_sub(1)..(y + 2).min(rows) {
+                    out[ny * cols + x.saturating_sub(1)..ny * cols + (x + 2).min(cols)].fill(true);
+                }
+            }
+            out
+        };
+        for (&tile, [strict, inside]) in touched.iter().zip(&before) {
+            gutter[tile as usize] = part(&self.uv_strict_inside, tile as usize) != *strict;
+            shown[tile as usize] = gutter[tile as usize] || part(&self.uv_inside_mask, tile as usize) != *inside;
+        }
+        let gutter = widen(&gutter);
+        // One tile more, so that what flows into those tiles is as it would be with all of them.
+        let mut slot = vec![u32::MAX; cols * rows];
+        let near: Vec<usize> = widen(&gutter).iter().enumerate().filter(|(_, near)| **near).map(|(t, _)| t).collect();
+        near.iter().enumerate().for_each(|(n, &t)| slot[t] = n as u32);
+        let place = |x: usize, y: usize| {
+            let slot = slot[y / SIDE * cols + x / SIDE];
+            (slot != u32::MAX).then(|| slot as usize * SIDE * SIDE + y % SIDE * SIDE + x % SIDE)
+        };
+        let strict = self.uv_strict_inside.as_slice();
+        let found = std::sync::Mutex::new(Vec::new());
+        parallel_for(near.len(), 8, |from, to| {
+            let mut mine: Vec<u32> = Vec::new();
+            for &tile in &near[from..to] {
+                let (xs, ys) = rect(tile);
+                for y in ys {
+                    let near_rows = y.saturating_sub(1)..(y + 2).min(h);
+                    let row = &strict[y * w..(y + 1) * w];
+                    for x in xs.clone().filter(|&x| row[x] != 0) {
+                        let (x0, x1) = (x.saturating_sub(1), (x + 2).min(w));
+                        if near_rows.clone().any(|y| strict[y * w + x0..y * w + x1].contains(&0)) {
+                            mine.push((y * w + x) as u32);
+                        }
+                    }
+                }
+            }
+            found.lock().unwrap_or_else(|e| e.into_inner()).extend(mine);
+        });
+        let mut frontier = found.into_inner().unwrap_or_else(|e| e.into_inner());
+        frontier.sort_unstable();
+        let mut source = vec![u32::MAX; near.len() * SIDE * SIDE];
+        let mut next: Vec<u32> = Vec::new();
+        for _ in 0..GUTTER_PASSES {
+            next.clear();
+            for &cur in &frontier {
+                let (x, y) = (cur as usize % w, cur as usize / w);
+                let root = if strict[cur as usize] != 0 { cur } else { place(x, y).map_or(u32::MAX, |at| source[at]) };
+                if root == u32::MAX {
+                    continue;
+                }
+                for (dx, dy) in GUTTER_STEPS {
+                    let (nx, ny) = (x as i32 + dx, y as i32 + dy);
+                    if nx < 0 || nx >= w as i32 || ny < 0 || ny >= h as i32 {
+                        continue;
+                    }
+                    let to = ny as usize * w + nx as usize;
+                    if let Some(at) = place(nx as usize, ny as usize).filter(|&at| strict[to] == 0 && source[at] == u32::MAX) {
+                        source[at] = root;
+                        next.push(to as u32);
+                    }
+                }
+            }
+            std::mem::swap(&mut frontier, &mut next);
+        }
+        let mut changed = vec![false; cols * rows];
+        let mut pairs: Vec<(u32, u32)> = Vec::new();
+        for tile in (0..cols * rows).filter(|&t| gutter[t]) {
+            let (xs, ys) = rect(tile);
+            let from = pairs.len();
+            for y in ys {
+                for x in xs.clone() {
+                    let now = place(x, y).map_or(u32::MAX, |at| source[at]);
+                    let was = &mut self.uv_gutter_source[y * w + x];
+                    changed[tile] |= *was != now;
+                    *was = now;
+                    if now != u32::MAX {
+                        pairs.push(((y * w + x) as u32, now));
+                    }
+                }
+            }
+            if !changed[tile] {
+                pairs.truncate(from);
+            }
+        }
+        let tile_of = |texel: u32| texel as usize / w / SIDE * cols + texel as usize % w / SIDE;
+        let buckets: Vec<usize> = widen(&changed).iter().enumerate().filter(|(_, near)| **near).map(|(t, _)| t).collect();
+        for &t in &buckets {
+            self.gutter_by_tile[t].retain(|&(dst, _)| !changed[tile_of(dst)]);
+        }
+        for t in (0..cols * rows).filter(|&t| changed[t]) {
+            self.tile_has_gutter[t] = 0;
+        }
+        for (dst, src) in pairs {
+            let (dt, st) = (tile_of(dst), tile_of(src));
+            self.tile_has_gutter[dt] = 1;
+            self.gutter_by_tile[dt].push((dst, src));
+            if st != dt {
+                self.gutter_by_tile[st].push((dst, src));
+            }
+        }
+        for &t in &buckets {
+            self.gutter_by_tile[t].sort_unstable();
+        }
+        self.uv_gutter_key = Self::layout_key(geom, attrs);
+        self.surface_version = live_preview::new_surface_version();
+        self.show_tiles((0..(cols * rows) as u32).filter(|&t| shown[t as usize] || changed[t as usize]).collect());
+    }
+
+    /// Compares what is kept about the texture's borders with what a sync from scratch finds.
+    #[cfg(test)]
+    pub(crate) fn gutter_is_exact(&self, mesh: &Mesh) -> bool {
+        let mut whole = self.clone();
+        whole.uv_gutter_key = (0, 0, 0);
+        whole.sync_uv_gutter(mesh);
+        self.uv_gutter_key == whole.uv_gutter_key
+            && self.uv_inside_mask == whole.uv_inside_mask
+            && self.uv_strict_inside == whole.uv_strict_inside
+            && self.uv_gutter_source == whole.uv_gutter_source
+            && self.tile_has_gutter == whole.tile_has_gutter
+            && self.gutter_by_tile == whole.gutter_by_tile
     }
 
     /// Sorts the `(gutter texel, its source)` pairs by the tiles that they touch.

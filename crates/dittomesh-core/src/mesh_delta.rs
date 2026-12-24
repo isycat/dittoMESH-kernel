@@ -284,7 +284,8 @@ impl MeshDelta {
     /// What will turn a mesh back into the one at hand once a patch has been written: the vertices
     /// `verts` and the quads in the face slots `slots`, both rising, on a mesh of quads that comes to
     /// have `new_vc` vertices and `new_nq` quads. Flag sets are kept whole until
-    /// [`Self::drop_equal_flags`]. Edge and corner columns hold only zeros on such a mesh.
+    /// [`Self::drop_equal_flags`]. Edge and corner columns other than UVs
+    /// hold only zeros on such a mesh.
     pub(crate) fn before_patch(
         geom: &GeometryStore,
         attrs: &AttributeStore,
@@ -311,7 +312,11 @@ impl MeshDelta {
                 AttrDomain::Vertex => (verts, new_vc),
                 AttrDomain::Face => (slots, new_nq),
                 AttrDomain::Edge => (&[], new_nq * 2),
-                AttrDomain::Corner => (&[], new_nq * if key.1 == crate::attr::semantic::UV0 { 6 } else { 4 }),
+                AttrDomain::Corner if key.1 == crate::attr::semantic::UV0 => {
+                    columns.push((key.clone(), ColumnDelta::Parts(column_vector!(column, |values| ArrayDelta::before_writes(values, slots, 6, new_nq * 6)))));
+                    continue;
+                }
+                AttrDomain::Corner => (&[], new_nq * 4),
                 AttrDomain::Mesh => {
                     columns.push((key.clone(), ColumnDelta::Whole(Some(column.clone()))));
                     continue;

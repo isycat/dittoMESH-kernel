@@ -2,7 +2,7 @@
 //! to carry over, then its undo and redo. Prints the time of each stage, the peak memory of the
 //! process and a fingerprint of the result, which must be the same on every run and machine.
 //!
-//! `cargo run --release -p dittomesh-bench --bin dynamesh_scale -- [subdivisions] [edge length in hundred-thousandths] [rounds] [0 new | 1 old remesh] [texture size, to also time a painted remesh, or 0] [percent of the surface under a stroke, to time remeshes after strokes]`
+//! `cargo run --release -p dittomesh-bench --bin dynamesh_scale -- [subdivisions] [edge length in hundred-thousandths] [rounds] [0 new | 1 old remesh] [texture size, to also time a painted remesh, or 0] [percent of the surface under a stroke, to time remeshes after strokes, painted if there is a texture size]`
 
 use std::time::Instant;
 
@@ -33,6 +33,20 @@ fn fingerprint(mesh: &Mesh) -> u64 {
     mesh.geom.tri_indices.iter().for_each(|&i| fold(i));
     if let Some(AttrColumn::Vec4(colour)) = mesh.attrs.columns.get(&(AttrDomain::Vertex, semantic::COLOR0.to_string())) {
         colour.iter().flatten().for_each(|c| fold(c.to_bits()));
+    }
+    fingerprint
+}
+
+/// A fingerprint of what the first layer holds.
+fn paint_fingerprint(stack: &MaterialLayerStack) -> u64 {
+    let MaterialLayerKind::Paint { channels, paint_alpha } = &stack.layers[0].kind else { return 0 };
+    let mut fingerprint = 0xcbf2_9ce4_8422_2325u64;
+    let mut fold = |word: f32| fingerprint = (fingerprint ^ u64::from(word.to_bits())).wrapping_mul(0x0100_0000_01b3);
+    for at in 0..stack.width as usize * stack.height as usize {
+        channels.base_color.data[at].into_iter().for_each(&mut fold);
+        fold(channels.roughness.data[at][0]);
+        channels.metallic.data[at].into_iter().for_each(&mut fold);
+        fold(paint_alpha.data[at][0]);
     }
     fingerprint
 }
@@ -99,12 +113,10 @@ fn strokes(template: &Mesh, edge: f32, percent: f32, sculpt: bool) {
     println!("after a stroke: best {:.1} ms, median {:.1} ms; best in full {best_full:.1} ms, {:.0} MiB kept between remeshes, fingerprint {:016x}", times[0], times[times.len() / 2], mesh.dyna_state.as_ref().map_or(0.0, |s| s.bytes() as f64 / 1048576.0), fingerprint(&mesh));
 }
 
-/// Remeshes a UV sphere three times with a painted layer of `size` texels a side: the first
-/// remesh resamples every texel, the later ones copy them.
-fn paint(template: &Mesh, edge: f32, size: u32) {
+/// A UV sphere with a painted layer of `size` texels a side.
+fn painted_sphere(size: u32) -> (Mesh, MaterialLayerStack) {
     let mut mesh = primitives::make_uv_sphere(1.0, 1024, 512);
     mesh.geom.recompute_normals_full();
-    let _ = template;
     let mut stack = MaterialLayerStack::new(size, size);
     stack.add_paint_layer("paint");
     if let MaterialLayerKind::Paint { channels, paint_alpha } = &mut stack.layers[0].kind {
@@ -120,6 +132,49 @@ fn paint(template: &Mesh, edge: f32, size: u32) {
             }
         }
     }
+    (mesh, stack)
+}
+
+/// Times remeshes of a painted model after strokes that cover `percent` of the surface, each with
+/// the blending of the layers that has to follow before the paint shows again.
+fn painted_strokes(edge: f32, percent: f32, size: u32, incremental: bool) {
+    let params = DynaMeshParams { size: DynaSize::EdgeLength(edge), max_quads: u32::MAX, ..Default::default() };
+    set_incremental_remesh(incremental);
+    let (mut mesh, mut stack) = painted_sphere(size);
+    // The first remesh gives the model its new layout, and the second is like all later ones.
+    for _ in 0..2 {
+        mesh.dynamesh_painted(&params, None, &mut stack).expect("remesh");
+        stack.evaluate_dirty();
+    }
+    let radius = (4.0 * percent / 100.0).sqrt();
+    let mut times = Vec::new();
+    for round in 0..6 {
+        let a = round as f32 * 2.4;
+        let z = 1.0 - (round as f32 + 0.5) / 3.0;
+        let at = [(1.0 - z * z).sqrt() * a.cos(), (1.0 - z * z).sqrt() * a.sin(), z];
+        mesh.begin_sculpt_stroke(BrushKind::Draw, at);
+        mesh.sculpt_dab(at, at, BrushParams { kind: BrushKind::Draw, radius, strength: 0.6, ..Default::default() });
+        mesh.end_sculpt_stroke();
+        let t = Instant::now();
+        let report = mesh.dynamesh_painted(&params, None, &mut stack).expect("remesh");
+        let remeshed = ms(t);
+        stack.evaluate_dirty();
+        let shown = ms(t);
+        times.push(shown);
+        let p = report.paint;
+        println!(
+            "painted {size}, {percent}% stroke {round}: {shown:.1} ms until shown, remesh {remeshed:.1} with paint {:.1} (stages {:.1?}), incremental {} | {} charts, {} texels copied, {} resampled, {} new",
+            p.ms, p.stage_ms, report.incremental, p.charts, p.texels_copied, p.texels_resampled, p.texels_new
+        );
+    }
+    times.sort_by(f64::total_cmp);
+    println!("painted, incremental {incremental}: best {:.1} ms, median {:.1} ms, peak memory {:.0} MiB, fingerprint {:016x} {:016x}", times[0], times[times.len() / 2], peak_mib(), fingerprint(&mesh), paint_fingerprint(&stack));
+}
+
+/// Remeshes a painted sphere three times: the first remesh resamples every texel, the later ones
+/// copy them.
+fn paint(edge: f32, size: u32) {
+    let (mut mesh, mut stack) = painted_sphere(size);
     for round in 0..3 {
         let t = Instant::now();
         let report = mesh
@@ -143,7 +198,7 @@ fn paint(template: &Mesh, edge: f32, size: u32) {
             p.texel_scale
         );
     }
-    println!("peak memory with paint {:.0} MiB", peak_mib());
+    println!("peak memory with paint {:.0} MiB, fingerprint {:016x} {:016x}", peak_mib(), fingerprint(&mesh), paint_fingerprint(&stack));
 }
 
 fn main() {
@@ -161,6 +216,11 @@ fn main() {
         if old { "old" } else { "new" }
     );
     if let Some(percent) = args.get(5).copied().filter(|p| *p > 0) {
+        if let Some(size) = args.get(4).copied().filter(|s| *s >= 64) {
+            painted_strokes(edge, percent as f32, size, false);
+            painted_strokes(edge, percent as f32, size, true);
+            return;
+        }
         strokes(&template, edge, percent as f32, false);
         strokes(&template, edge, percent as f32, true);
         return;
@@ -193,7 +253,7 @@ fn main() {
         last = Some(mesh);
     }
     if let Some(size) = args.get(4).copied().filter(|s| *s >= 64) {
-        paint(&template, edge, size);
+        paint(edge, size);
     }
     let mut mesh = last.expect("one round");
     let after = fingerprint(&mesh);

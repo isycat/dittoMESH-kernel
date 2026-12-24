@@ -15,6 +15,7 @@ pub mod runs;
 mod votes;
 mod follow;
 pub mod paint;
+mod repaint;
 mod transfer;
 
 #[cfg(test)]
@@ -339,7 +340,7 @@ pub fn dynamesh_painted(
         DynaSize::EdgeLength(_) => None,
     };
     let mut state = state;
-    if !(incremental_remesh() && params.smooth_iterations == 0) {
+    if !(incremental_remesh() && params.smooth_iterations == 0 && !params.follow_uvs) {
         if let Some(state) = state.take() {
             *state = None;
         }
@@ -364,17 +365,19 @@ pub fn dynamesh_painted(
         None => None,
     };
 
-    if paint.is_none() && !job.is_some_and(JobControl::is_cancelled) {
+    let mut paint = paint;
+    if !job.is_some_and(JobControl::is_cancelled) {
         let kept = state.as_deref_mut().and_then(Option::as_mut);
         if let Some(kept) = kept.filter(|s| s.voxel.to_bits() == voxel.to_bits() && s.project.to_bits() == params.project.to_bits()) {
             let undo = undo.as_deref_mut();
-            if let Some(done) = incremental::redo_changed(geom, topo, attrs, pbvh, dirty, undo, kept, params.max_quads as usize) {
+            if let Some(done) = incremental::redo_changed(geom, topo, attrs, pbvh, dirty, undo, kept, params.max_quads as usize, paint.as_deref_mut()) {
                 let quads = geom.tri_count() as u32 / 2;
                 report.result = EditResult { vert_count: geom.vertex_count() as u32, edge_count: quads * 2, face_count: quads, tri_count: quads * 2 };
                 report.incremental = true;
                 report.redone = [done.nodes as u32, done.vertices as u32, done.quads as u32];
                 report.nodes_filled = done.nodes_filled as u32;
                 report.stage_ms[..7].copy_from_slice(&done.stage_ms);
+                report.paint = done.paint;
                 #[cfg(test)]
                 {
                     report.redone_cells = done.cells;
@@ -460,10 +463,12 @@ pub fn dynamesh_painted(
     if job.is_some_and(JobControl::is_cancelled) {
         return Err(DynaMeshError::Cancelled);
     }
+    let mut layout = None;
     if let Some(stack) = paint {
         let t = now();
-        report.paint =
+        let (moved, state) =
             paint::transfer(geom, attrs, &new_geom, &surf, &mut new_attrs, stack, voxel).ok_or(DynaMeshError::PaintCannotFollow)?;
+        (report.paint, layout) = (moved, Some(state));
         report.paint.ms = ms(t);
     } else if params.follow_uvs {
         follow::follow_uvs(geom, attrs, &surf, &mut new_geom, &mut new_attrs, voxel);
@@ -471,7 +476,7 @@ pub fn dynamesh_painted(
 
     let t = now();
     if let Some(state) = state {
-        *state = DynaState::after(&new_geom, &core.edges, &core.runs, core.lo, voxel, params.project, resolution).map(Box::new);
+        *state = DynaState::after(&new_geom, &core.edges, &core.runs, core.lo, voxel, params.project, resolution).map(|kept| Box::new(kept.with_paint(layout)));
     }
     let old_geom = std::mem::replace(geom, new_geom);
     let old_topo = topo.take();

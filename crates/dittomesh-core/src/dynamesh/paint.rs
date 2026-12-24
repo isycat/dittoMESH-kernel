@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::extract::closest_on_triangle;
 use super::rays::{SendPtr, par_fill};
+use super::repaint::PaintState;
 use crate::attr::{AttrColumn, AttrDomain, AttributeStore, semantic};
 use crate::geometry::GeometryStore;
 use crate::material_graph::Texture;
@@ -28,10 +29,13 @@ use crate::tiled_tex::TiledTex;
 pub const CHART_ATTR: &str = "dyna_chart";
 /// Mesh attribute: texels per unit of length in the charts.
 pub const TEXEL_SCALE_ATTR: &str = "dyna_texel_scale";
+/// Mesh attribute: a number that names the layout, so that a layout which differs in a few faces only
+/// is known for another one.
+pub(crate) const LAYOUT_ATTR: &str = "dyna_layout";
 
-const DIRECTIONS: usize = 14;
+pub(super) const DIRECTIONS: usize = 14;
 /// Texels kept free around each chart.
-const PAD: i32 = 4;
+pub(super) const PAD: i32 = 4;
 /// Charts smaller than this join a neighbour.
 const SMALL_CHART: u32 = 16;
 /// A face keeps the direction it had while its normal is within 60 degrees of it.
@@ -82,12 +86,12 @@ fn frame(d: usize) -> [[f64; 3]; 3] {
     [dir, u, cross(dir, u)]
 }
 
-fn frames() -> [[[f64; 3]; 3]; DIRECTIONS] {
+pub(super) fn frames() -> [[[f64; 3]; 3]; DIRECTIONS] {
     std::array::from_fn(frame)
 }
 
 #[inline]
-fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+pub(super) fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
@@ -120,7 +124,7 @@ impl Positions<'_> {
     }
 }
 
-fn find(parent: &mut [u32], mut x: u32) -> u32 {
+pub(super) fn find(parent: &mut [u32], mut x: u32) -> u32 {
     while parent[x as usize] != x {
         parent[x as usize] = parent[parent[x as usize] as usize];
         x = parent[x as usize];
@@ -175,26 +179,23 @@ fn pack(sizes: &[[i32; 2]], w: i32, h: i32) -> Option<Vec<[i32; 2]>> {
     Some(out)
 }
 
-/// Lays the quads out as flat charts in a `size` texture. `prior` is the direction each quad's
-/// surface had before (0 for none) and `prior_scale` the texels per unit it had; both are kept
-/// where they still fit, which is what lets texels be copied.
-pub fn layout(
-    px: &[f32],
-    py: &[f32],
-    pz: &[f32],
-    quads: &[[u32; 4]],
-    prior: Option<&[u8]>,
-    prior_scale: Option<f32>,
-    size: (u32, u32),
-) -> Option<Layout> {
-    let (nv, nq) = (px.len(), quads.len());
-    if nq == 0 || size.0 < 16 || size.1 < 16 {
-        return None;
-    }
-    let pos = Positions { px, py, pz };
-    let frames = frames();
-    let dirs32: [[f32; 3]; DIRECTIONS] = std::array::from_fn(|d| frames[d][0].map(|x| x as f32));
+/// Which direction each quad is seen from, its normal, and per edge the quad on the other side.
+pub(super) struct Facing {
+    /// 0 to 13.
+    pub dir: Vec<u8>,
+    pub normal: Vec<[f32; 3]>,
+    pub across: Vec<[u32; 4]>,
+}
 
+fn directions32() -> [[f32; 3]; DIRECTIONS] {
+    frames().map(|f| f[0].map(|x| x as f32))
+}
+
+/// Chooses the directions. `prior` is the direction each quad's surface had before (1 to 14, 0 for
+/// none), and quads that are `fixed` keep it whatever they look like.
+pub(super) fn facing(pos: &Positions, nv: usize, quads: &[[u32; 4]], prior: Option<&[u8]>, fixed: &[bool]) -> Facing {
+    let nq = quads.len();
+    let dirs32 = directions32();
     // Normals of the quads, then smoothed so that bumps do not shred the charts.
     let normalize = |n: [f32; 3]| {
         let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
@@ -244,7 +245,10 @@ pub fn layout(
         });
     }
     let toward = |n: [f32; 3], d: usize| n[0] * dirs32[d][0] + n[1] * dirs32[d][1] + n[2] * dirs32[d][2];
-    let mut dir: Vec<u8> = par_fill(nq, |q| {
+    let dir: Vec<u8> = par_fill(nq, |q| {
+        if fixed.get(q) == Some(&true) {
+            return prior.map_or(0, |p| p[q] - 1);
+        }
         let n = smooth[q];
         if let Some(p) = prior.and_then(|p| p.get(q)).copied().filter(|&p| p >= 1 && p as usize <= DIRECTIONS) {
             if toward(n, p as usize - 1) >= KEEP_COS && toward(face_normal[q], p as usize - 1) > 0.2 {
@@ -272,7 +276,16 @@ pub fn layout(
         })
     });
     drop(around);
+    Facing { dir, normal: face_normal, across }
+}
 
+/// Joins neighbours that face the same way into charts, after giving small charts the direction of a
+/// neighbour. Returns a forest: quads with the same [`find`] are one chart.
+pub(super) fn join_charts(facing: &mut Facing, fixed: &[bool]) -> Vec<u32> {
+    let Facing { dir, normal, across } = facing;
+    let nq = dir.len();
+    let dirs32 = directions32();
+    let toward = |n: [f32; 3], d: usize| n[0] * dirs32[d][0] + n[1] * dirs32[d][1] + n[2] * dirs32[d][2];
     let mut parent: Vec<u32> = (0..nq as u32).collect();
     let join = |parent: &mut [u32], dir: &[u8]| {
         for q in 0..nq {
@@ -286,13 +299,14 @@ pub fn layout(
             }
         }
     };
-    join(&mut parent, &dir);
+    join(&mut parent, dir);
     // Small charts join the neighbour they share the longest border with, if every quad of theirs
     // can be seen from that neighbour's direction.
     for _ in 0..3 {
         let mut count = vec![0u32; nq];
         for q in 0..nq as u32 {
-            count[find(&mut parent, q) as usize] += 1;
+            // What lies beyond the fixed quads is not known here, so their charts never count as small.
+            count[find(&mut parent, q) as usize] += if fixed.get(q as usize) == Some(&true) { SMALL_CHART } else { 1 };
         }
         let mut borders: Vec<(u32, u32)> = Vec::new();
         let mut members: Vec<(u32, u32)> = Vec::new();
@@ -337,7 +351,7 @@ pub fn layout(
             }
             let mine = &members[m..m + members[m..].iter().take_while(|x| x.0 == small).count()];
             let to = dir[best as usize];
-            if to != dir[small as usize] && mine.iter().all(|&(_, q)| toward(face_normal[q as usize], to as usize) > 0.2) {
+            if to != dir[small as usize] && mine.iter().all(|&(_, q)| toward(normal[q as usize], to as usize) > 0.2) {
                 for &(_, q) in mine {
                     dir[q as usize] = to;
                 }
@@ -347,8 +361,32 @@ pub fn layout(
         if !changed {
             break;
         }
-        join(&mut parent, &dir);
+        join(&mut parent, dir);
     }
+    parent
+}
+
+/// Lays the quads out as flat charts in a `size` texture. `prior` is the direction each quad's
+/// surface had before (0 for none) and `prior_scale` the texels per unit it had; both are kept
+/// where they still fit, which is what lets texels be copied.
+pub fn layout(
+    px: &[f32],
+    py: &[f32],
+    pz: &[f32],
+    quads: &[[u32; 4]],
+    prior: Option<&[u8]>,
+    prior_scale: Option<f32>,
+    size: (u32, u32),
+) -> Option<Layout> {
+    let (nv, nq) = (px.len(), quads.len());
+    if nq == 0 || size.0 < 16 || size.1 < 16 {
+        return None;
+    }
+    let pos = Positions { px, py, pz };
+    let frames = frames();
+    let mut facing = facing(&pos, nv, quads, prior, &[]);
+    let mut parent = join_charts(&mut facing, &[]);
+    let mut dir = facing.dir;
 
     // Number the charts in the order of their first quad.
     let mut chart_of_root = vec![u32::MAX; nq];
@@ -511,14 +549,14 @@ impl CellSet {
 }
 
 impl Grid {
-    /// The old triangles by cell, for all cells or only the `wanted` ones.
-    pub(super) fn build(old: &OldSurface, cell: f64, wanted: Option<&CellSet>) -> Self {
-        let nt = old.tris.len() / 3;
+    /// The old triangles, all or `only` some, by cell, for all cells or only the `wanted` ones.
+    pub(super) fn build(old: &OldSurface, cell: f64, wanted: Option<&CellSet>, only: Option<&[u32]>) -> Self {
+        let nt = only.map_or(old.tris.len() / 3, <[u32]>::len);
         let pos = Positions { px: old.px, py: old.py, pz: old.pz };
         const CHUNK: usize = 8192;
         let chunks: Vec<Vec<(u64, u32)>> = par_fill(nt.div_ceil(CHUNK), |chunk| {
             let mut out = Vec::new();
-            for t in chunk * CHUNK..((chunk + 1) * CHUNK).min(nt) {
+            for t in (chunk * CHUNK..((chunk + 1) * CHUNK).min(nt)).map(|n| only.map_or(n, |only| only[n] as usize)) {
                 let p: [[f64; 3]; 3] = std::array::from_fn(|k| pos.at(old.tris[t * 3 + k]).map(|x| x / cell));
                 if !p.iter().flatten().all(|x| x.is_finite() && x.abs() < 1e6) {
                     continue;
@@ -641,7 +679,7 @@ fn edge(p: [f64; 2], q: [f64; 2], x: [f64; 2]) -> (f64, bool) {
 }
 
 /// Visits the texel centres inside the triangle with their weights on its corners.
-fn raster(t: [[f64; 2]; 3], bounds: (i32, i32), mut visit: impl FnMut(i32, i32, [f64; 3])) {
+pub(super) fn raster(t: [[f64; 2]; 3], bounds: (i32, i32), mut visit: impl FnMut(i32, i32, [f64; 3])) {
     let area = (t[1][0] - t[0][0]) * (t[2][1] - t[0][1]) - (t[1][1] - t[0][1]) * (t[2][0] - t[0][0]);
     if area == 0.0 || !area.is_finite() {
         return;
@@ -668,12 +706,80 @@ fn raster(t: [[f64; 2]; 3], bounds: (i32, i32), mut visit: impl FnMut(i32, i32, 
     }
 }
 
+/// A pair of numbers for each texel, in 64 × 64 tiles, of the whole texture or of some tiles.
+pub(super) struct TexelMap {
+    cols: usize,
+    /// Where the texels of each tile start in `texels`, in tiles.
+    slot: Vec<u32>,
+    pub tiles: Vec<u32>,
+    texels: Vec<[f32; 2]>,
+}
+
+/// In a [`TexelMap`] of sources: a texel that nothing covers any more.
+pub(super) const VACATED: [f32; 2] = [f32::INFINITY; 2];
+
+impl TexelMap {
+    const SIDE: usize = 1 << TILE_SHIFT;
+
+    /// The given tiles, with NaN all over.
+    pub fn of_tiles(size: (u32, u32), tiles: Vec<u32>) -> Self {
+        let cols = (size.0 as usize).div_ceil(Self::SIDE);
+        let mut slot = vec![u32::MAX; cols * (size.1 as usize).div_ceil(Self::SIDE)];
+        tiles.iter().enumerate().for_each(|(n, &tile)| slot[tile as usize] = n as u32);
+        let texels = vec![[f32::NAN; 2]; tiles.len() << (2 * TILE_SHIFT)];
+        Self { cols, slot, tiles, texels }
+    }
+
+    fn whole(size: (u32, u32)) -> Self {
+        let tiles = size.0.div_ceil(1 << TILE_SHIFT) * size.1.div_ceil(1 << TILE_SHIFT);
+        Self::of_tiles(size, (0..tiles).collect())
+    }
+
+    /// Where the texel is kept, if its tile is.
+    #[inline(always)]
+    fn index(&self, x: usize, y: usize) -> Option<usize> {
+        let slot = self.slot[(y >> TILE_SHIFT) * self.cols + (x >> TILE_SHIFT)];
+        (slot != u32::MAX).then(|| (slot as usize) << (2 * TILE_SHIFT) | (y & (Self::SIDE - 1)) << TILE_SHIFT | (x & (Self::SIDE - 1)))
+    }
+
+    #[inline(always)]
+    pub fn at(&self, x: usize, y: usize) -> [f32; 2] {
+        self.index(x, y).map_or([f32::NAN; 2], |i| self.texels[i])
+    }
+
+    /// `len` texels of a row, all in one kept tile.
+    #[inline]
+    fn row(&self, x: usize, y: usize, len: usize) -> &[[f32; 2]] {
+        self.index(x, y).map_or(&[], |i| &self.texels[i..i + len])
+    }
+
+    /// The texels of all kept tiles, tile after tile.
+    pub fn tile_mut_all(&mut self) -> &mut [[f32; 2]] {
+        &mut self.texels
+    }
+
+    #[inline]
+    pub fn set(&mut self, x: usize, y: usize, value: [f32; 2]) {
+        if let Some(i) = self.index(x, y) {
+            self.texels[i] = value;
+        }
+    }
+
+    /// The texels of the `n`th kept tile, row by row.
+    pub fn tile_mut(&mut self, n: usize) -> &mut [[f32; 2]] {
+        &mut self.texels[n << (2 * TILE_SHIFT)..(n + 1) << (2 * TILE_SHIFT)]
+    }
+}
+
 /// Where each texel of the new layout comes from in the old one.
 pub struct Remap {
     pub size: (u32, u32),
     /// Position in the old texture, in texels, of each texel of the new one. A position at the very
     /// centre of a texel is a copy. NaN where the new layout has no surface or the old mesh had none.
-    src: Vec<[f32; 2]>,
+    src: TexelMap,
+    /// Only the tiles of `src` change, and in them only the texels that have a source or were
+    /// [`VACATED`]. Holds the tiles of the old texture that are read.
+    part: Option<Vec<bool>>,
     /// The texels of the old texture that lay on the old surface.
     old_inside: Vec<u64>,
     /// The 64 × 64 tiles of the old texture that lay on the old surface whole.
@@ -696,15 +802,54 @@ struct Filler<'a> {
     layout: &'a Layout,
     frames: [[[f64; 3]; 3]; DIRECTIONS],
     voxel: f64,
-    /// Per old triangle laid out here with the same scale: its direction (1 to 14) and the whole
-    /// texels between the grid of that direction and the old texture.
+    /// [`flat_of`] of each old triangle, or nothing to have it worked out when asked for.
     old_flat: &'a [(u8, [i32; 2])],
+    /// Whether the old layout was made here, with the same scale.
+    old_scale: bool,
+    src: &'a TexelMap,
     out: SendPtr<[f32; 2]>,
     /// The texels of the old texture on the old surface.
     old_inside: &'a [u64],
 }
 
+/// The direction (1 to 14) of old triangle `t`, and the whole texels between the grid of that
+/// direction and the old texture. Direction 0 if it was not laid out here.
+pub(super) fn flat_of(old: &OldSurface, frames: &[[[f64; 3]; 3]; DIRECTIONS], size: (u32, u32), t: usize) -> (u8, [i32; 2]) {
+    let Some((dirs, tri_to_face, scale)) = old.chart else { return (0, [0; 2]) };
+    let (w, h, s) = (size.0 as f64, size.1 as f64, scale as f64);
+    let old_pos = Positions { px: old.px, py: old.py, pz: old.pz };
+    let d = tri_to_face.get(t).and_then(|&f| dirs.get(f as usize)).copied().unwrap_or(0);
+    if d == 0 || d as usize > DIRECTIONS {
+        return (0, [0; 2]);
+    }
+    let f = &frames[d as usize - 1];
+    let mut whole = [0i32; 2];
+    for k in 0..3 {
+        let p = old_pos.at(old.tris[t * 3 + k]);
+        let uv = old.uv[t * 3 + k];
+        let off = [uv[0] as f64 * w - dot(p, f[1]) * s, uv[1] as f64 * h - dot(p, f[2]) * s];
+        let near = [off[0].round(), off[1].round()];
+        if (off[0] - near[0]).abs() > 4e-3 || (off[1] - near[1]).abs() > 4e-3 {
+            return (0, [0; 2]);
+        }
+        let near = [near[0] as i32, near[1] as i32];
+        if k > 0 && near != whole {
+            return (0, [0; 2]);
+        }
+        whole = near;
+    }
+    (d, whole)
+}
+
 impl Filler<'_> {
+    #[inline]
+    fn flat(&self, t: u32) -> (u8, [i32; 2]) {
+        if !self.old_scale {
+            return (0, [0; 2]);
+        }
+        self.old_flat.get(t as usize).copied().unwrap_or_else(|| flat_of(self.old, &self.frames, self.layout.size, t as usize))
+    }
+
     fn candidate(&self, t: u32, d: u8) -> Option<Candidate> {
         let old = self.old;
         let at = |k: usize| {
@@ -724,9 +869,7 @@ impl Filler<'_> {
         let gc = cross(n, sub(p[1], p[0])).map(|x| x / nn);
         let len = nn.sqrt();
         let (f, s) = (&self.frames[d as usize], self.layout.scale as f64);
-        let flat = self
-            .old_flat
-            .get(t as usize)
+        let flat = Some(self.flat(t))
             .filter(|o| o.0 as usize == d as usize + 1)
             .map(|o| (p.map(|x| [dot(x, f[1]) * s, dot(x, f[2]) * s]), p.map(|x| dot(x, f[0])), o.1));
         Some(Candidate { tri: t, a: p[0], n: n.map(|x| x / len), g: [gb, gc], p, flat })
@@ -735,7 +878,7 @@ impl Filler<'_> {
     /// Finds where the texels of quad `q` come from: how many were copied, resampled and left
     /// without a source. Without `grid` only the triangles in `near` are looked at, and the answer
     /// is `None` if they do not settle every texel beyond doubt.
-    fn fill(&self, q: usize, near: [u32; 5], grid: Option<&Grid>, ids: &mut Vec<u32>, cands: &mut Vec<Candidate>) -> Option<[u64; 3]> {
+    fn fill(&self, q: usize, near: [u32; NEAR], grid: Option<&Grid>, ids: &mut Vec<u32>, cands: &mut Vec<Candidate>) -> Option<[u64; 3]> {
         let (w, h) = (self.layout.size.0 as usize, self.layout.size.1 as usize);
         let (d, origin) = self.layout.charts[self.layout.quad_chart[q] as usize];
         let (f, s, voxel) = (&self.frames[d as usize], self.layout.scale as f64, self.voxel);
@@ -767,9 +910,9 @@ impl Filler<'_> {
         let mut unsure = false;
         // Every triangle the quad was made from lies in one old chart of this direction and scale:
         // the quad's texels are that chart's texels, moved by whole texels, wherever it had any.
-        if grid.is_none() && !self.old_flat.is_empty() && !ids.is_empty() {
-            let whole = self.old_flat[ids[0] as usize];
-            if whole.0 as usize == d as usize + 1 && ids.iter().all(|&t| self.old_flat[t as usize] == whole) {
+        if grid.is_none() && self.old_scale && !ids.is_empty() {
+            let whole = self.flat(ids[0]);
+            if whole.0 as usize == d as usize + 1 && ids.iter().all(|&t| self.flat(t) == whole) {
                 let shift = [whole.1[0] - origin[0], whole.1[1] - origin[1]];
                 for corners in [[0usize, 1, 2], [0, 2, 3]] {
                     raster(corners.map(|k| texel[k]), (w as i32, h as i32), |x, y, _| {
@@ -783,8 +926,10 @@ impl Filler<'_> {
                             unsure = true;
                             return;
                         }
-                        // SAFETY: a texel centre lies in one triangle of the layout, so one quad writes it.
-                        unsafe { *self.out.0.add(y as usize * w + x as usize) = [ox as f32 + 0.5, oy as f32 + 0.5] };
+                        if let Some(at) = self.src.index(x as usize, y as usize) {
+                            // SAFETY: a texel centre lies in one triangle of the layout, so one quad writes it.
+                            unsafe { *self.out.0.add(at) = [ox as f32 + 0.5, oy as f32 + 0.5] };
+                        }
                         counts[0] += 1;
                     });
                 }
@@ -803,8 +948,9 @@ impl Filler<'_> {
                 }
                 let p: [f64; 3] =
                     std::array::from_fn(|a| wt[0] * world[corners[0]][a] + wt[1] * world[corners[1]][a] + wt[2] * world[corners[2]][a]);
+                let Some(at) = self.src.index(x as usize, y as usize) else { return };
                 // SAFETY: a texel centre lies in one triangle of the layout, so one quad writes it.
-                let slot = unsafe { &mut *self.out.0.add(y as usize * w + x as usize) };
+                let slot = unsafe { &mut *self.out.0.add(at) };
                 // A texel of the same grid in the old texture: copy it.
                 if any_flat {
                     let cell = [(x - origin[0]) as f64 + 0.5, (y - origin[1]) as f64 + 0.5];
@@ -892,62 +1038,16 @@ impl Filler<'_> {
     }
 }
 
-/// Works out where every texel of `layout` lies in the old layout. `voxel` is the size of the new
-/// quads, and `near` names up to five old triangles that quad `q` was made from (others
-/// `u32::MAX`): most quads are settled by those alone.
-#[allow(clippy::too_many_arguments)]
-pub fn build_remap(
-    old: &OldSurface,
-    px: &[f32],
-    py: &[f32],
-    pz: &[f32],
-    quads: &[[u32; 4]],
-    near: &(dyn Fn(usize) -> [u32; 5] + Sync),
-    layout: &Layout,
-    voxel: f64,
-) -> Remap {
-    let (w, h) = (layout.size.0 as usize, layout.size.1 as usize);
-    let frames = frames();
-    let s = layout.scale as f64;
-    let old_pos = Positions { px: old.px, py: old.py, pz: old.pz };
-    let nt = old.tris.len() / 3;
-    let clock = super::now();
+/// How many old triangles a quad can name as those it was made from.
+pub(super) const NEAR: usize = 6;
 
-    // Old triangles whose chart was laid out here with the same scale: per triangle its direction
-    // and the whole number of texels between the grid of that direction and the old texture.
-    let same_scale = old.chart.filter(|c| c.2.to_bits() == layout.scale.to_bits());
-    let old_flat: Vec<(u8, [i32; 2])> = match same_scale {
-        None => Vec::new(),
-        Some((dirs, tri_to_face, _)) => par_fill(nt, |t| {
-            let d = tri_to_face.get(t).and_then(|&f| dirs.get(f as usize)).copied().unwrap_or(0);
-            if d == 0 || d as usize > DIRECTIONS {
-                return (0, [0; 2]);
-            }
-            let f = &frames[d as usize - 1];
-            let mut whole = [0i32; 2];
-            for k in 0..3 {
-                let p = old_pos.at(old.tris[t * 3 + k]);
-                let uv = old.uv[t * 3 + k];
-                let off = [uv[0] as f64 * w as f64 - dot(p, f[1]) * s, uv[1] as f64 * h as f64 - dot(p, f[2]) * s];
-                let near = [off[0].round(), off[1].round()];
-                if (off[0] - near[0]).abs() > 4e-3 || (off[1] - near[1]).abs() > 4e-3 {
-                    return (0, [0; 2]);
-                }
-                let near = [near[0] as i32, near[1] as i32];
-                if k > 0 && near != whole {
-                    return (0, [0; 2]);
-                }
-                whole = near;
-            }
-            (d, whole)
-        }),
-    };
-
-    // The texels of the old texture that old triangles cover.
+/// The texels of a `size` texture that the triangles with these corners cover, three a triangle.
+pub(super) fn cover(uv: &[[f32; 2]], size: (u32, u32)) -> Vec<u64> {
+    let (w, h) = (size.0 as usize, size.1 as usize);
     let words: Vec<AtomicU64> = (0..(w * h).div_ceil(64)).map(|_| AtomicU64::new(0)).collect();
-    parallel_for(nt, 4096, |from, to| {
+    parallel_for(uv.len() / 3, 4096, |from, to| {
         for t in from..to {
-            let c: [[f64; 2]; 3] = std::array::from_fn(|k| [old.uv[t * 3 + k][0] as f64 * w as f64, old.uv[t * 3 + k][1] as f64 * h as f64]);
+            let c: [[f64; 2]; 3] = std::array::from_fn(|k| [uv[t * 3 + k][0] as f64 * w as f64, uv[t * 3 + k][1] as f64 * h as f64]);
             if c.iter().flatten().all(|x| x.is_finite()) {
                 raster(c, (w as i32, h as i32), |x, y, _| {
                     let i = y as usize * w + x as usize;
@@ -956,19 +1056,63 @@ pub fn build_remap(
             }
         }
     });
-    let old_inside: Vec<u64> = words.into_iter().map(AtomicU64::into_inner).collect();
-    let cover_ms = super::ms(clock);
+    words.into_iter().map(AtomicU64::into_inner).collect()
+}
+
+/// Works out where every texel of `layout` lies in the old layout. `voxel` is the size of the new
+/// quads, and `near` names old triangles that quad `q` was made from (others `u32::MAX`): most quads
+/// are settled by those alone.
+#[allow(clippy::too_many_arguments)]
+pub fn build_remap(
+    old: &OldSurface,
+    px: &[f32],
+    py: &[f32],
+    pz: &[f32],
+    quads: &[[u32; 4]],
+    near: &(dyn Fn(usize) -> [u32; NEAR] + Sync),
+    layout: &Layout,
+    voxel: f64,
+) -> Remap {
+    let frames = frames();
     let clock = super::now();
-    let mut src = vec![[f32::NAN; 2]; w * h];
+    let same_scale = old.chart.is_some_and(|c| c.2.to_bits() == layout.scale.to_bits());
+    let old_flat = if same_scale { par_fill(old.tris.len() / 3, |t| flat_of(old, &frames, layout.size, t)) } else { Vec::new() };
+    let old_inside = cover(old.uv, layout.size);
+    let cover_ms = super::ms(clock);
+    let mut remap = fill_remap(old, Positions { px, py, pz }, quads, near, layout, voxel, &old_flat, old_inside, TexelMap::whole(layout.size), None);
+    remap.stage_ms[0] = cover_ms;
+    remap
+}
+
+/// Finds the source of each texel of `layout` and puts it in `src`. The triangles around quads in
+/// doubt are looked for in the whole old surface or among `only` some of its triangles.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn fill_remap(
+    old: &OldSurface,
+    new_pos: Positions,
+    quads: &[[u32; 4]],
+    near: &(dyn Fn(usize) -> [u32; NEAR] + Sync),
+    layout: &Layout,
+    voxel: f64,
+    old_flat: &[(u8, [i32; 2])],
+    old_inside: Vec<u64>,
+    mut src: TexelMap,
+    only: Option<&[u32]>,
+) -> Remap {
+    let (w, h) = (layout.size.0 as usize, layout.size.1 as usize);
+    let clock = super::now();
+    let out = SendPtr(src.texels.as_mut_ptr());
     let filler = Filler {
         old,
-        new_pos: Positions { px, py, pz },
+        new_pos,
         quads,
         layout,
-        frames,
+        frames: frames(),
         voxel,
-        old_flat: &old_flat,
-        out: SendPtr(src.as_mut_ptr()),
+        old_flat,
+        old_scale: old.chart.is_some_and(|c| c.2.to_bits() == layout.scale.to_bits()),
+        src: &src,
+        out,
         old_inside: &old_inside,
     };
     let filler = &filler;
@@ -1015,7 +1159,7 @@ pub fn build_remap(
             }
             set
         });
-        let grid = Grid::build(old, voxel, wanted.as_ref());
+        let grid = Grid::build(old, voxel, wanted.as_ref(), only);
         let (grid, doubtful) = (&grid, &doubtful);
         parallel_for(doubtful.len(), 64, |from, to| {
             let (mut ids, mut cands, mut sum) = (Vec::new(), Vec::new(), [0u64; 3]);
@@ -1042,7 +1186,7 @@ pub fn build_remap(
             }
         })
     });
-    Remap { size: layout.size, src, old_inside, whole_tiles, copied, resampled, unmatched, stage_ms: [cover_ms, near_ms, grid_ms] }
+    Remap { size: layout.size, src, old_inside, whole_tiles, copied, resampled, unmatched, stage_ms: [0.0, near_ms, grid_ms], part: None }
 }
 
 #[inline]
@@ -1067,7 +1211,8 @@ pub struct Weights<'a, const N: usize> {
 }
 
 /// Per tile of `tex`, whether number `c` is 1 everywhere, 0 everywhere or neither.
-pub fn tile_classes<const N: usize>(tex: &TiledTex<N>) -> Vec<[u8; N]> {
+/// Tiles that are not among the `wanted` ones are not looked at and count as [`SOME`].
+pub fn tile_classes<const N: usize>(tex: &TiledTex<N>, wanted: Option<&[bool]>) -> Vec<[u8; N]> {
     let (w, h) = (tex.width as usize, tex.height as usize);
     let cols = w.div_ceil(1 << TILE_SHIFT);
     let class = |v: [f32; N], c: usize| if v[c] == 1.0 { ALL } else if v[c] == 0.0 { NONE } else { SOME };
@@ -1078,6 +1223,9 @@ pub fn tile_classes<const N: usize>(tex: &TiledTex<N>) -> Vec<[u8; N]> {
     par_fill(cols * h.div_ceil(1 << TILE_SHIFT), |tile| {
         if tex.is_unpainted(tile) {
             return std::array::from_fn(|c| class(blank, c));
+        }
+        if wanted.is_some_and(|wanted| !wanted[tile]) {
+            return [SOME; N];
         }
         let (x0, y0) = ((tile % cols) << TILE_SHIFT, (tile / cols) << TILE_SHIFT);
         let (x1, y1) = ((x0 + (1 << TILE_SHIFT)).min(w), (y0 + (1 << TILE_SHIFT)).min(h));
@@ -1101,15 +1249,53 @@ fn texel_at<const N: usize>(tex: &TiledTex<N>, x: usize, y: usize) -> [f32; N] {
 }
 
 impl Remap {
+    /// From here on only the texels with a source change, and those that were left.
+    pub(super) fn keep_part(&mut self) {
+        self.part = Some(super::repaint::settle(&mut self.src, self.size));
+    }
+
+    /// The tiles in which texels change.
+    pub(super) fn tiles(&self) -> &[u32] {
+        &self.src.tiles
+    }
+
     #[inline]
     fn inside(&self, i: usize) -> bool {
         self.old_inside[i >> 6] >> (i & 63) & 1 == 1
     }
 
+    /// The texels that the new layout covers.
+    fn covered(&self, px: &[f32], py: &[f32], pz: &[f32], quads: &[[u32; 4]], layout: &Layout) -> Vec<u64> {
+        let (w, h) = (self.size.0 as usize, self.size.1 as usize);
+        if self.unmatched == 0 && w % 64 == 0 {
+            // Every texel found a source.
+            return par_fill(w / 64 * h, |word| {
+                let (x0, y) = (word % (w / 64) * 64, word / (w / 64));
+                self.src.row(x0, y, 64).iter().enumerate().fold(0, |bits, (x, from)| bits | u64::from(!from[0].is_nan()) << x)
+            });
+        }
+        let (pos, frames, s) = (Positions { px, py, pz }, frames(), layout.scale as f64);
+        let words: Vec<AtomicU64> = (0..(w * h).div_ceil(64)).map(|_| AtomicU64::new(0)).collect();
+        parallel_for(quads.len(), 2048, |from, to| {
+            for q in from..to {
+                let (d, origin) = layout.charts[layout.quad_chart[q] as usize];
+                let f = &frames[d as usize];
+                let c = quads[q].map(|v| pos.at(v)).map(|p| [dot(p, f[1]) * s + origin[0] as f64, dot(p, f[2]) * s + origin[1] as f64]);
+                for t in [[c[0], c[1], c[2]], [c[0], c[2], c[3]]] {
+                    raster(t, (w as i32, h as i32), |x, y, _| {
+                        let i = y as usize * w + x as usize;
+                        words[i >> 6].fetch_or(1 << (i & 63), Ordering::Relaxed);
+                    });
+                }
+            }
+        });
+        words.into_iter().map(AtomicU64::into_inner).collect()
+    }
+
     /// Where the texel comes from, if anywhere.
     #[inline]
     pub fn source(&self, x: u32, y: u32) -> Option<[f32; 2]> {
-        let s = self.src[y as usize * self.size.0 as usize + x as usize];
+        let s = self.src.at(x as usize, y as usize);
         (!s[0].is_nan()).then_some(s)
     }
 
@@ -1124,139 +1310,180 @@ impl Remap {
         if tex.painted_tile_count() == 0 {
             return TiledTex::new(tex.width, tex.height, blank);
         }
+        if self.part.is_some() {
+            return tex.with_tiles(&self.src.tiles, |rect, out| self.fill_piece(tex, weights, nearest, rect, out));
+        }
+        let (w, h) = (self.size.0 as usize, self.size.1 as usize);
+        let same = (tex.width, tex.height) == self.size;
+        TiledTex::from_pieces(tex.width, tex.height, blank, |[x0, y0, x1, y1]| {
+            let mut out = Texture { width: x1 - x0, height: y1 - y0, data: vec![blank; ((x1 - x0) * (y1 - y0)) as usize] };
+            let from_at = |x: usize, y: usize| {
+                if same { self.src.at(x, y) } else { self.src.at((x * w / tex.width as usize).min(w - 1), (y * h / tex.height as usize).min(h - 1)) }
+            };
+            if (y0 as usize..y1 as usize).any(|y| (x0 as usize..x1 as usize).any(|x| !from_at(x, y)[0].is_nan())) {
+                self.fill_piece(tex, weights, nearest, [x0, y0, x1, y1], &mut out.data);
+            }
+            out
+        })
+    }
+
+    /// Writes the texels of one tile of `tex` in the new layout to `out`, row by row, and leaves out
+    /// those without a source.
+    fn fill_piece<const N: usize>(&self, tex: &TiledTex<N>, weights: Option<Weights<N>>, nearest: bool, [x0, y0, x1, y1]: [u32; 4], out: &mut [[f32; N]]) {
+        let blank = tex.blank_value();
         let (w, h) = (self.size.0 as usize, self.size.1 as usize);
         let (tw, th) = (tex.width as usize, tex.height as usize);
         let same = (tw, th) == (w, h);
         let (sx, sy) = (tw as f32 / w as f32, th as f32 / h as f32);
         let weight = weights.map(|w| w.at);
         let tile_cols = w.div_ceil(1 << TILE_SHIFT);
-        TiledTex::from_pieces(tex.width, tex.height, blank, |[x0, y0, x1, y1]| {
-            let from_at = |x: usize, y: usize| if same { self.src[y * w + x] } else { self.src[(y * h / th).min(h - 1) * w + (x * w / tw).min(w - 1)] };
-            let mut out = Texture { width: x1 - x0, height: y1 - y0, data: Vec::new() };
-            if !(y0 as usize..y1 as usize).any(|y| (x0 as usize..x1 as usize).any(|x| !from_at(x, y)[0].is_nan())) {
-                out.data.resize(((x1 - x0) * (y1 - y0)) as usize, blank);
-                return out;
-            }
-            out.data.resize(((x1 - x0) * (y1 - y0)) as usize, blank);
-            let mut next = 0;
-            for y in y0 as usize..y1 as usize {
-                let mut x = x0 as usize;
-                while x < x1 as usize {
-                    let slot = next;
-                    next += 1;
-                    let from = from_at(x, y);
-                    x += 1;
-                    if from[0].is_nan() {
-                        continue;
+        let from_at = |x: usize, y: usize| if same { self.src.at(x, y) } else { self.src.at((x * w / tw).min(w - 1), (y * h / th).min(h - 1)) };
+        let mut next = 0;
+        for y in y0 as usize..y1 as usize {
+            let mut x = x0 as usize;
+            while x < x1 as usize {
+                let slot = next;
+                next += 1;
+                let from = from_at(x, y);
+                x += 1;
+                if from[0].is_nan() {
+                    continue;
+                }
+                if from == VACATED {
+                    out[slot] = blank;
+                    continue;
+                }
+                // A run of copies from one row of one old tile: one slice.
+                if same && !nearest && from[0] - from[0].floor() == 0.5 && from[1] - from[1].floor() == 0.5 {
+                    let (sx0, sy0) = (from[0] as usize, from[1] as usize);
+                    let room = ((1usize << TILE_SHIFT) - (sx0 & ((1 << TILE_SHIFT) - 1))).min(x1 as usize - (x - 1)).min(tw - sx0);
+                    let row = self.src.row(x - 1, y, room);
+                    let mut len = 1;
+                    while len < room && row[len][0] == from[0] + len as f32 && row[len][1] == from[1] {
+                        len += 1;
                     }
-                    // A run of copies from one row of one old tile: one slice.
-                    if same && !nearest && from[0] - from[0].floor() == 0.5 && from[1] - from[1].floor() == 0.5 {
-                        let (sx0, sy0) = (from[0] as usize, from[1] as usize);
-                        let room = ((1usize << TILE_SHIFT) - (sx0 & ((1 << TILE_SHIFT) - 1))).min(x1 as usize - (x - 1)).min(tw - sx0);
-                        let row = &self.src[y * w + x - 1..y * w + x - 1 + room];
-                        let mut len = 1;
-                        while len < room && row[len][0] == from[0] + len as f32 && row[len][1] == from[1] {
-                            len += 1;
-                        }
-                        out.data[slot..slot + len].copy_from_slice(tex.data.span(sy0.min(th - 1), sx0, sx0 + len));
-                        next += len - 1;
-                        x += len - 1;
-                        continue;
-                    }
-                    let (fx, fy) = (from[0] * sx, from[1] * sy);
-                    let (ix, iy) = ((fx.floor().max(0.0) as usize).min(tw - 1), (fy.floor().max(0.0) as usize).min(th - 1));
-                    if nearest || (same && fx - fx.floor() == 0.5 && fy - fy.floor() == 0.5) {
-                        out.data[slot] = texel_at(tex, ix, iy);
-                        continue;
-                    }
-                    // Four by four texels around the point, those on the old surface only.
-                    let (bx, by) = ((fx - 0.5).floor(), (fy - 0.5).floor());
-                    let (wx, wy) = (catmull_rom(fx - 0.5 - bx), catmull_rom(fy - 0.5 - by));
-                    let (bx, by) = (bx as i64 - 1, by as i64 - 1);
-                    // The four texels of a row are one slice when they lie in one tile.
-                    let whole_row = bx >= 0 && bx + 3 < tw as i64 && (bx >> TILE_SHIFT) == ((bx + 3) >> TILE_SHIFT);
-                    // All sixteen in one tile that lies on the old surface whole, with weights that
-                    // are all one or all nothing: no texel has to be asked.
-                    if same && whole_row && by >= 0 && by + 3 < th as i64 && (by >> TILE_SHIFT) == ((by + 3) >> TILE_SHIFT) {
-                        let tile = (by as usize >> TILE_SHIFT) * tile_cols + (bx as usize >> TILE_SHIFT);
-                        let classes = weights.map_or(Some([ALL; N]), |w| w.tiles.get(tile).copied());
-                        if self.whole_tiles[tile] && classes.is_some_and(|c| !c.contains(&SOME)) {
-                            let classes = classes.unwrap_or([ALL; N]);
-                            let mut sum = [0.0f32; N];
-                            let (mut lo, mut hi) = ([f32::MAX; N], [f32::MIN; N]);
-                            for j in 0..4 {
-                                let row = tex.data.span((by + j as i64) as usize, bx as usize, bx as usize + 4);
-                                for i in 0..4 {
-                                    let k = wx[i] * wy[j];
-                                    for c in 0..N {
-                                        sum[c] += k * row[i][c];
-                                        lo[c] = lo[c].min(row[i][c]);
-                                        hi[c] = hi[c].max(row[i][c]);
-                                    }
+                    out[slot..slot + len].copy_from_slice(tex.data.span(sy0.min(th - 1), sx0, sx0 + len));
+                    next += len - 1;
+                    x += len - 1;
+                    continue;
+                }
+                let (fx, fy) = (from[0] * sx, from[1] * sy);
+                let (ix, iy) = ((fx.floor().max(0.0) as usize).min(tw - 1), (fy.floor().max(0.0) as usize).min(th - 1));
+                if nearest || (same && fx - fx.floor() == 0.5 && fy - fy.floor() == 0.5) {
+                    out[slot] = texel_at(tex, ix, iy);
+                    continue;
+                }
+                // Four by four texels around the point, those on the old surface only.
+                let (bx, by) = ((fx - 0.5).floor(), (fy - 0.5).floor());
+                let (wx, wy) = (catmull_rom(fx - 0.5 - bx), catmull_rom(fy - 0.5 - by));
+                let (bx, by) = (bx as i64 - 1, by as i64 - 1);
+                // The four texels of a row are one slice when they lie in one tile.
+                let whole_row = bx >= 0 && bx + 3 < tw as i64 && (bx >> TILE_SHIFT) == ((bx + 3) >> TILE_SHIFT);
+                // All sixteen in one tile that lies on the old surface whole, with weights that
+                // are all one or all nothing: no texel has to be asked.
+                if same && whole_row && by >= 0 && by + 3 < th as i64 && (by >> TILE_SHIFT) == ((by + 3) >> TILE_SHIFT) {
+                    let tile = (by as usize >> TILE_SHIFT) * tile_cols + (bx as usize >> TILE_SHIFT);
+                    let classes = weights.map_or(Some([ALL; N]), |w| w.tiles.get(tile).copied());
+                    if self.whole_tiles[tile] && classes.is_some_and(|c| !c.contains(&SOME)) {
+                        let classes = classes.unwrap_or([ALL; N]);
+                        let mut sum = [0.0f32; N];
+                        let (mut lo, mut hi) = ([f32::MAX; N], [f32::MIN; N]);
+                        for j in 0..4 {
+                            let row = tex.data.span((by + j as i64) as usize, bx as usize, bx as usize + 4);
+                            for i in 0..4 {
+                                let k = wx[i] * wy[j];
+                                for c in 0..N {
+                                    sum[c] += k * row[i][c];
+                                    lo[c] = lo[c].min(row[i][c]);
+                                    hi[c] = hi[c].max(row[i][c]);
                                 }
                             }
-                            out.data[slot] = std::array::from_fn(|c| if classes[c] == ALL { sum[c].clamp(lo[c], hi[c]) } else { blank[c] });
+                        }
+                        out[slot] = std::array::from_fn(|c| if classes[c] == ALL { sum[c].clamp(lo[c], hi[c]) } else { blank[c] });
+                        continue;
+                    }
+                }
+                let mut sum = [0.0f32; N];
+                let mut total = [0.0f32; N];
+                let (mut lo, mut hi) = ([f32::MAX; N], [f32::MIN; N]);
+                let mut nearest_value: Option<(f32, [f32; N])> = None;
+                for j in 0..4 {
+                    let ty = (by + j as i64).clamp(0, th as i64 - 1) as usize;
+                    let row = whole_row.then(|| tex.data.span(ty, bx as usize, bx as usize + 4));
+                    for i in 0..4 {
+                        let tx = (bx + i as i64).clamp(0, tw as i64 - 1) as usize;
+                        if same && !self.inside(ty * tw + tx) {
                             continue;
                         }
-                    }
-                    let mut sum = [0.0f32; N];
-                    let mut total = [0.0f32; N];
-                    let (mut lo, mut hi) = ([f32::MAX; N], [f32::MIN; N]);
-                    let mut nearest_value: Option<(f32, [f32; N])> = None;
-                    for j in 0..4 {
-                        let ty = (by + j as i64).clamp(0, th as i64 - 1) as usize;
-                        let row = whole_row.then(|| tex.data.span(ty, bx as usize, bx as usize + 4));
-                        for i in 0..4 {
-                            let tx = (bx + i as i64).clamp(0, tw as i64 - 1) as usize;
-                            if same && !self.inside(ty * tw + tx) {
-                                continue;
-                            }
-                            let k = wx[i] * wy[j];
-                            let value = row.map_or_else(|| texel_at(tex, tx, ty), |r| r[i]);
-                            let counts = weight.map_or([1.0; N], |f| f(tx, ty));
-                            if nearest_value.is_none_or(|n| k > n.0) {
-                                nearest_value = Some((k, value));
-                            }
-                            for c in 0..N {
-                                let kc = k * counts[c];
-                                sum[c] += kc * value[c];
-                                total[c] += kc;
-                                if counts[c] > 0.0 {
-                                    lo[c] = lo[c].min(value[c]);
-                                    hi[c] = hi[c].max(value[c]);
-                                }
+                        let k = wx[i] * wy[j];
+                        let value = row.map_or_else(|| texel_at(tex, tx, ty), |r| r[i]);
+                        let counts = weight.map_or([1.0; N], |f| f(tx, ty));
+                        if nearest_value.is_none_or(|n| k > n.0) {
+                            nearest_value = Some((k, value));
+                        }
+                        for c in 0..N {
+                            let kc = k * counts[c];
+                            sum[c] += kc * value[c];
+                            total[c] += kc;
+                            if counts[c] > 0.0 {
+                                lo[c] = lo[c].min(value[c]);
+                                hi[c] = hi[c].max(value[c]);
                             }
                         }
                     }
-                    let Some((_, near)) = nearest_value else {
-                        // No texel of the old surface around: the point is on a border, take what is there.
-                        out.data[slot] = texel_at(tex, ix, iy);
-                        continue;
-                    };
-                    let mut px = [0.0f32; N];
-                    for c in 0..N {
-                        px[c] = if lo[c] > hi[c] {
-                            // Nothing painted around: the value does not show, keep it tidy.
-                            if weight.is_some() { blank[c] } else { near[c] }
-                        } else if total[c] > 0.05 {
-                            // Stay within the values blended, so sharp edges do not ring.
-                            (sum[c] / total[c]).clamp(lo[c], hi[c])
-                        } else {
-                            near[c].clamp(lo[c], hi[c])
-                        };
-                    }
-                    out.data[slot] = px;
                 }
+                let Some((_, near)) = nearest_value else {
+                    // No texel of the old surface around: the point is on a border, take what is there.
+                    out[slot] = texel_at(tex, ix, iy);
+                    continue;
+                };
+                let mut px = [0.0f32; N];
+                for c in 0..N {
+                    px[c] = if lo[c] > hi[c] {
+                        // Nothing painted around: the value does not show, keep it tidy.
+                        if weight.is_some() { blank[c] } else { near[c] }
+                    } else if total[c] > 0.05 {
+                        // Stay within the values blended, so sharp edges do not ring.
+                        (sum[c] / total[c]).clamp(lo[c], hi[c])
+                    } else {
+                        near[c].clamp(lo[c], hi[c])
+                    };
+                }
+                out[slot] = px;
             }
-            out
-        })
+        }
     }
 }
 
-fn remap_layers(layers: &mut [MaterialLayer], remap: &Remap) {
+/// Whether every painted plane has `size`, and no fill has maps that are laid over the UVs: what it
+/// takes to change the paint in some tiles only.
+pub(super) fn planes_fit(layers: &[MaterialLayer], size: (u32, u32)) -> bool {
+    fn fits<const N: usize>(tex: &TiledTex<N>, size: (u32, u32)) -> bool {
+        tex.is_empty() || (tex.width, tex.height) == size
+    }
+    layers.iter().all(|layer| {
+        layer.mask.bitmap.as_ref().is_none_or(|mask| fits(mask, size))
+            && match &layer.kind {
+                MaterialLayerKind::Paint { channels: c, paint_alpha } => {
+                    [&c.base_color, &c.normal, &c.emissive, &**paint_alpha].into_iter().chain(c.custom.values()).all(|tex| fits(tex, size))
+                        && fits(&c.metallic, size)
+                        && fits(&c.roughness, size)
+                        && fits(&c.height, size)
+                        && fits(&c.ao, size)
+                }
+                MaterialLayerKind::Fill { maps: Some(_), .. } => layer.projection != ProjectionMode::Uv,
+                MaterialLayerKind::Group { children, .. } => planes_fit(children, size),
+                _ => true,
+            }
+    })
+}
+
+pub(super) fn remap_layers(layers: &mut [MaterialLayer], remap: &Remap) {
     for layer in layers {
         if let Some(bitmap) = &layer.mask.bitmap {
-            layer.mask.bitmap = Some(std::sync::Arc::new(remap.apply(bitmap, None, false)));
+            let bitmap = remap.apply(bitmap, None, false);
+            layer.note_mask_paint();
+            layer.mask.bitmap = Some(std::sync::Arc::new(bitmap));
         }
         match &mut layer.kind {
             MaterialLayerKind::Paint { channels, paint_alpha } => {
@@ -1276,8 +1503,8 @@ fn remap_layers(layers: &mut [MaterialLayer], remap: &Remap) {
                 let rough_weight = |x: usize, y: usize| [rough(x, y)];
                 let height_weight = |x: usize, y: usize| [height(x, y)];
                 // Per tile, whether the opacity is full, nothing or between.
-                let alpha_tiles = if has_alpha { tile_classes(alpha) } else { Vec::new() };
-                let cover_tiles: Vec<[u8; 2]> = if has_cover { tile_classes(&old.metallic) } else { Vec::new() };
+                let alpha_tiles = if has_alpha { tile_classes(alpha, remap.part.as_deref()) } else { Vec::new() };
+                let cover_tiles: Vec<[u8; 2]> = if has_cover { tile_classes(&old.metallic, remap.part.as_deref()) } else { Vec::new() };
                 let pick = |c: usize| -> Vec<[u8; 1]> { alpha_tiles.iter().map(|t| [t[c]]).collect() };
                 let base_tiles: Vec<[u8; 4]> =
                     alpha_tiles.iter().enumerate().map(|(i, t)| [t[0], t[0], t[0], cover_tiles.get(i).map_or(ALL, |c| c[1])]).collect();
@@ -1355,7 +1582,7 @@ impl Remap {
     /// fill's maps are read between texels, so the rim of a chart must not show the blank beyond it.
     fn rim(&self) -> Vec<(u32, u32)> {
         let (w, h) = (self.size.0 as i32, self.size.1 as i32);
-        let on = |x: i32, y: i32| x >= 0 && y >= 0 && x < w && y < h && !self.src[(y * w + x) as usize][0].is_nan();
+        let on = |x: i32, y: i32| x >= 0 && y >= 0 && x < w && y < h && !self.src.at(x as usize, y as usize)[0].is_nan();
         // Nearest first.
         let mut around: Vec<(i32, i32)> = (-2..=2).flat_map(|dy| (-2..=2).map(move |dx| (dx, dy))).filter(|&d| d != (0, 0)).collect();
         around.sort_by_key(|&(dx, dy)| (dx * dx + dy * dy, dy, dx));
@@ -1396,7 +1623,7 @@ impl Remap {
             let to = to;
             for y in from..until {
                 for x in 0..w {
-                    let at = self.src[y * w + x];
+                    let at = self.src.at(x, y);
                     if at[0].is_nan() {
                         continue;
                     }
@@ -1514,7 +1741,7 @@ pub(super) fn transfer(
     new_attrs: &mut AttributeStore,
     stack: &mut MaterialLayerStack,
     voxel: f32,
-) -> Option<PaintReport> {
+) -> Option<(PaintReport, PaintState)> {
     let mut report = PaintReport::default();
     let quads = surf.quads.as_slice();
     let (tc, vc) = (old.tri_count(), old.vertex_count());
@@ -1562,7 +1789,7 @@ pub(super) fn transfer(
     };
     let near = |q: usize| {
         let v = quads[q].map(|v| surf.vert_tri[v as usize]);
-        [surf.quad_tri[q], v[0], v[1], v[2], v[3]]
+        [surf.quad_tri[q], v[0], v[1], v[2], v[3], u32::MAX]
     };
     let remap = build_remap(&old_surface, &new.px, &new.py, &new.pz, quads, &near, &layout, voxel as f64);
 
@@ -1585,10 +1812,12 @@ pub(super) fn transfer(
     report.texels_new = remap.unmatched;
     report.texel_scale = layout.scale;
     report.texel_scale_before = old_scale.unwrap_or(0.0);
+    let state = PaintState::after(size, layout.scale, remap.covered(&new.px, &new.py, &new.pz, quads, &layout), &layout.uv);
+    new_attrs.columns.insert(key(AttrDomain::Mesh, LAYOUT_ATTR), AttrColumn::U64(vec![state.name()]));
     new_attrs.columns.insert(key(AttrDomain::Corner, semantic::UV0), AttrColumn::Vec2(layout.uv));
     new_attrs.columns.insert(key(AttrDomain::Face, CHART_ATTR), AttrColumn::U8(layout.dir));
     new_attrs.columns.insert(key(AttrDomain::Mesh, TEXEL_SCALE_ATTR), AttrColumn::F32(vec![layout.scale]));
-    Some(report)
+    Some((report, state))
 }
 
 #[cfg(test)]
@@ -1718,7 +1947,8 @@ mod tests {
         let mut reports = Vec::new();
         let mut results = Vec::new();
         for round in 0..4 {
-            let report = mesh.dynamesh_painted(&params, None, &mut stack).expect("remesh").paint;
+            // In full each time: with no edit there would be nothing to do.
+            let report = crate::dynamesh::with_test_incremental(false, || mesh.dynamesh_painted(&params, None, &mut stack)).expect("remesh").paint;
             let a = accuracy(&mesh, &mut stack);
             println!(
                 "round {round}: {} charts, {} copied, {} resampled, {} new, scale {} | colour {:.1} dB, edge {:.1} dB, bands {:.1} dB, wrong cover {} of {}",
@@ -1753,6 +1983,184 @@ mod tests {
         assert_eq!(paint_layer(&mut stack).0.base_color.to_texture().data, original.data);
         let again = accuracy(&mesh, &mut stack);
         assert!(again.colour_db > 80.0);
+    }
+
+    /// Moves the vertices within `radius` of vertex `v` along its normal, less towards the rim.
+    fn push(mesh: &mut Mesh, v: usize, radius: f32, by: f32) {
+        let g = &mut mesh.geom;
+        let (at, n) = ([g.px[v], g.py[v], g.pz[v]], [g.nx[v], g.ny[v], g.nz[v]]);
+        for v in 0..g.vertex_count() {
+            let d = ((g.px[v] - at[0]).powi(2) + (g.py[v] - at[1]).powi(2) + (g.pz[v] - at[2]).powi(2)).sqrt() / radius;
+            if d < 1.0 {
+                let k = by * (1.0 - d * d).powi(2);
+                g.px[v] += n[0] * k;
+                g.py[v] += n[1] * k;
+                g.pz[v] += n[2] * k;
+            }
+        }
+        mesh.pbvh.invalidate();
+        mesh.geom.recompute_normals_full();
+    }
+
+    /// Per quad, by where its corners are: its slot.
+    fn by_place(mesh: &Mesh) -> std::collections::HashMap<[[u32; 3]; 4], usize> {
+        let g = &mesh.geom;
+        let at = |v: u32| [g.px[v as usize], g.py[v as usize], g.pz[v as usize]].map(f32::to_bits);
+        (0..g.tri_count() / 2).map(|q| ([0, 1, 2, 5].map(|k| at(g.tri_indices[q * 6 + k])), q)).collect()
+    }
+
+    /// The texels of quad `q`.
+    fn texels_with(uv: &[[f32; 2]], q: usize, size: u32) -> Vec<usize> {
+        let mut out = Vec::new();
+        for t in [q * 2, q * 2 + 1] {
+            let c: [[f64; 2]; 3] = std::array::from_fn(|k| uv[t * 3 + k].map(|x| x as f64 * size as f64));
+            raster(c, (size as i32, size as i32), |x, y, _| out.push(y as usize * size as usize + x as usize));
+        }
+        out
+    }
+
+    /// Strokes on a painted sphere, each with a remesh that is held against one in full.
+    fn strokes_on_paint(voxel: f32, size: u32, rounds: usize, seed: u64, borders: bool) {
+        use crate::dynamesh::with_test_incremental;
+        with_test_incremental(true, || {
+            let params = DynaMeshParams { size: DynaSize::EdgeLength(voxel), ..Default::default() };
+            let mut mesh = primitives::make_uv_sphere(1.0, 192, 96);
+            let mut stack = MaterialLayerStack::new(size, size);
+            stack.add_fill_layer("below", [0.2, 0.3, 0.4, 1.0], 0.0, 0.5, 0.5);
+            let id = stack.add_paint_layer("paint");
+            stack.layers.rotate_left(1);
+            paint(&mesh, &mut stack);
+            // Paint above the fill, with a mask of its own.
+            stack.layers.rotate_left(1);
+            stack.edit_layer_mask(id, |mask| mask.bitmap = Some(std::sync::Arc::new(TiledTex::new(size, size, [1.0]))));
+            mesh.dynamesh_painted(&params, None, &mut stack).expect("remesh");
+            stack.evaluate_dirty();
+            let mut dice = seed;
+            let mut roll = || {
+                dice = dice.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (dice >> 40) as f32 / (1u64 << 24) as f32
+            };
+            let (mut in_part, mut worst) = (0, f64::INFINITY);
+            for round in 0..rounds {
+                let v = (roll() * mesh.geom.vertex_count() as f32) as usize;
+                push(&mut mesh, v, 0.1 + 0.2 * roll(), 0.25 * roll() - 0.1);
+                let (mut full_mesh, mut full_stack) = (mesh.clone(), stack.clone());
+                let full = full_mesh.dynamesh_painted(&params, None, &mut full_stack).expect("remesh");
+                assert!(!full.incremental);
+                let before = (mesh.geom.clone(), mesh.attrs.clone(), by_place(&mesh), corner_uvs(&mesh));
+                let layers = |stack: &MaterialLayerStack| {
+                    let MaterialLayerKind::Paint { channels, paint_alpha } = &stack.layers[1].kind else { panic!("paint layer") };
+                    (channels.base_color.to_texture().data, channels.roughness.to_texture().data, paint_alpha.to_texture().data)
+                };
+                let was = layers(&stack);
+                let shown = stack.composite.base_color.data.clone();
+                let report = mesh.dynamesh_painted(&params, None, &mut stack).expect("remesh");
+                let p = report.paint;
+                assert!(p.transferred);
+                let now = layers(&stack);
+                let to_blend = stack.dirty_tile_count();
+                stack.evaluate_dirty();
+                if !report.incremental {
+                    continue;
+                }
+                in_part += 1;
+                assert!(!borders || to_blend * 3 < (size / 64) * (size / 64), "round {round}: only a part is blended again, not {to_blend} tiles");
+                let (uv, places) = (corner_uvs(&mesh), by_place(&mesh));
+                // No two quads share a texel, and the kept picture of the layout is right.
+                let laid = |uv: &[[f32; 2]]| {
+                    let (mut owner, mut shared) = (vec![u32::MAX; (size * size) as usize], 0usize);
+                    for q in 0..uv.len() / 6 {
+                        for at in texels_with(uv, q, size) {
+                            shared += usize::from(owner[at] != u32::MAX && owner[at] != q as u32);
+                            owner[at] = q as u32;
+                        }
+                    }
+                    (owner, shared)
+                };
+                let ((owner, shared), had) = (laid(&uv), laid(&before.3).1);
+                let kept = mesh.dyna_state.as_ref().unwrap().paint().unwrap();
+                assert!(kept.is_exact(&uv), "round {round}: the sum over the UVs");
+                let differ = owner.iter().enumerate().filter(|(i, o)| (**o != u32::MAX) != (kept.covered()[i >> 6] >> (i & 63) & 1 == 1)).count();
+                // UVs are rounded, so a texel centre right on an edge can go either way.
+                assert!(shared <= had + 8 && differ <= 8, "round {round}: {shared} texels shared by two quads after {had}, {differ} not as noted");
+                // Quads that did not move keep their UVs and every texel.
+                let (mut stayed, mut unmoved) = (0, 0);
+                for (place, &q) in &places {
+                    let Some(&o) = before.2.get(place) else { continue };
+                    unmoved += 1;
+                    let same = uv[q * 6..q * 6 + 6] == before.3[o * 6..o * 6 + 6];
+                    if same {
+                        stayed += 1;
+                        for at in texels_with(&uv, q, size) {
+                            assert!(now.0[at] == was.0[at] && now.1[at] == was.1[at] && now.2[at] == was.2[at], "round {round}: texel {at} of a kept quad");
+                        }
+                    }
+                }
+                assert!(stayed == unmoved && unmoved * 10 > places.len() * 8, "round {round}: {stayed} of {unmoved} quads that did not move keep their UVs, of {}", places.len());
+                // The paint on the redone quads is what a remesh in full puts there.
+                let theirs = (corner_uvs(&full_mesh), by_place(&full_mesh), layers(&full_stack));
+                let (mut error, mut n, mut cover) = (0.0f64, 0usize, 0usize);
+                let mean = |uv: &[[f32; 2]], q: usize, tex: &(Vec<[f32; 4]>, Vec<[f32; 1]>, Vec<[f32; 4]>)| {
+                    let list = texels_with(uv, q, size);
+                    let sum = list.iter().fold([0.0f64; 5], |s, &at| [s[0] + tex.0[at][0] as f64, s[1] + tex.0[at][1] as f64, s[2] + tex.0[at][2] as f64, s[3] + tex.1[at][0] as f64, s[4] + tex.2[at][0] as f64]);
+                    (list.len() >= 6).then(|| sum.map(|s| s / list.len() as f64))
+                };
+                for (place, &q) in &places {
+                    if before.2.contains_key(place) {
+                        continue;
+                    }
+                    let Some(&f) = theirs.1.get(place) else { continue };
+                    let (Some(a), Some(b)) = (mean(&uv, q, &now), mean(&theirs.0, f, &theirs.2)) else { continue };
+                    if a[4] > 0.999 && b[4] > 0.999 {
+                        error += (0..3).map(|k| (a[k] - b[k]).powi(2)).sum::<f64>();
+                        n += 3;
+                    }
+                    cover += usize::from((a[4] - b[4]).abs() > 0.35);
+                }
+                let db = if n == 0 { f64::INFINITY } else { -10.0 * (error / n as f64).max(1e-12).log10() };
+                worst = worst.min(db);
+                println!(
+                    "round {round}: {} of {} quads redone, {} charts met, {} copied, {} resampled, {} new, {db:.1} dB from a remesh in full over {n}, {cover} covered otherwise",
+                    report.redone[2], places.len(), p.charts, p.texels_copied, p.texels_resampled, p.texels_new
+                );
+                assert!(db > 30.0 && cover <= 2, "round {round}: {db} dB, {cover}");
+                // What is shown is what blending everything again shows.
+                let mut whole = stack.clone();
+                whole.invalidate_layer_caches();
+                whole.evaluate_dirty();
+                assert!(whole.composite.base_color.data == stack.composite.base_color.data, "round {round}: colour shown");
+                assert!(whole.composite.roughness.data == stack.composite.roughness.data, "round {round}: roughness shown");
+                assert!(whole.composite.normal.data == stack.composite.normal.data, "round {round}: normals shown");
+                assert!(stack.gutter_is_exact(&mesh), "round {round}: texture borders");
+                // Undo and redo, both histories.
+                use crate::mesh_delta::same_mesh_state;
+                let after = (mesh.geom.clone(), mesh.attrs.clone(), stack.composite.base_color.data.clone());
+                assert!(mesh.undo() && stack.undo());
+                assert!(same_mesh_state(&mesh.geom, &mesh.attrs, &before.0, &before.1), "round {round}: undo");
+                assert!(layers(&stack) == was, "round {round}: undo of the paint");
+                stack.sync_uv_gutter(&mesh);
+                stack.evaluate_dirty();
+                assert!(stack.composite.base_color.data == shown, "round {round}: undo shows what was shown");
+                assert!(mesh.redo() && stack.redo());
+                assert!(same_mesh_state(&mesh.geom, &mesh.attrs, &after.0, &after.1), "round {round}: redo");
+                assert!(layers(&stack) == now, "round {round}: redo of the paint");
+                stack.sync_uv_gutter(&mesh);
+                stack.evaluate_dirty();
+                assert!(stack.composite.base_color.data == after.2, "round {round}: redo shows the same");
+            }
+            println!("{in_part} of {rounds} in part, worst {worst:.1} dB");
+            assert!(in_part * 10 >= rounds * 8, "{in_part} of {rounds}");
+        });
+    }
+
+    #[test]
+    fn strokes_keep_the_paint_beside_them_and_move_the_paint_under_them() {
+        strokes_on_paint(0.04, 1024, 24, 7, false);
+    }
+
+    #[test]
+    fn strokes_on_a_fine_painted_mesh_redo_only_a_part_of_the_texture_and_its_borders() {
+        strokes_on_paint(0.018, 2048, 5, 3, true);
     }
 
     #[test]
@@ -1866,7 +2274,7 @@ mod tests {
         let params = DynaMeshParams { size: DynaSize::EdgeLength(0.04), ..Default::default() };
         assert!(mesh.dynamesh_painted(&params, None, &mut stack).expect("remesh").paint.transferred);
         let first = error(&mesh, &stack);
-        let second_report = mesh.dynamesh_painted(&params, None, &mut stack).expect("remesh").paint;
+        let second_report = crate::dynamesh::with_test_incremental(false, || mesh.dynamesh_painted(&params, None, &mut stack)).expect("remesh").paint;
         let second = error(&mesh, &stack);
         println!("fill: mean error {first:.2} of 255 after the first remesh, {second:.2} after the second");
         // The sphere is made of flat faces, so its own UVs are a little off the round formula.

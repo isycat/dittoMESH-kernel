@@ -185,7 +185,7 @@ impl Follower<'_> {
                 }
             }
         }
-        let grid = Grid::build(&self.old, cell, Some(&wanted));
+        let grid = Grid::build(&self.old, cell, Some(&wanted), None);
         par_fill(edges.len(), |e| {
             let (a, b, in_uvs) = edges[e];
             self.cut(a, b, in_uvs, &at, &grid)
