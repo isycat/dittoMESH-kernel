@@ -862,6 +862,10 @@ impl SurfaceRenderCache {
             self.sync(mesh);
             return;
         }
+        // Bringing the mesh below up to date can count as a change of its own, so it comes before its
+        // generations are read. Callers clear the marks of what moved after this, and this mesh is what
+        // shows once the modifiers are hidden or removed.
+        mesh.sync_moonshine_render_buffer();
         let mod_rev = mesh.modifiers.revision.max(1);
         let eval_ggen = mesh.dirty.geometry_generation ^ mod_rev.rotate_left(29);
         let eval_tgen = mesh.dirty.topology_generation ^ mod_rev.rotate_left(13);
@@ -876,14 +880,14 @@ impl SurfaceRenderCache {
         {
             return;
         }
-        // Callers clear the marks of what moved after this, so the mesh below the modifiers has to be up
-        // to date by then: it is what shows once they are hidden or removed.
-        mesh.sync_moonshine_render_buffer();
         let mut stack = std::mem::take(&mut mesh.modifiers);
         let (mut eval, _) = stack.evaluate_cached(mesh);
         mesh.modifiers = stack;
         eval.mode = mesh.mode;
         eval.material_names = mesh.material_names.clone();
+        // The same goes for the result. A generation raised after this would be the one of the next edit,
+        // which would then look as if it was shown already.
+        eval.sync_moonshine_render_buffer();
         eval.dirty.geometry_generation = eval_ggen;
         eval.dirty.topology_generation = eval_tgen;
         eval.dirty.attribute_generation = base_agen;

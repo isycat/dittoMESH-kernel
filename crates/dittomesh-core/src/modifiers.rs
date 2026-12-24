@@ -979,4 +979,25 @@ mod tests {
         shown.sync_with_modifiers(&mut mesh);
         assert!(shown.vertices.iter().all(|vertex| vertex.px > 3.0));
     }
+
+    #[test]
+    fn every_edit_below_a_modifier_shows_at_once_and_only_an_edit_evaluates_again() {
+        let mut mesh = crate::primitives::make_cube(1.0);
+        let mut shown = crate::viewport::SurfaceRenderCache::default();
+        // As in the app, the mesh was shown before it got its modifier.
+        mesh.sync_moonshine_render_buffer();
+        mesh.modifiers.push("Subdivision", Modifier::Subsurf { levels: 1 });
+        shown.sync_with_modifiers(&mut mesh);
+        for _ in 0..3 {
+            mesh.ensure_topology();
+            mesh.attrs.face_select.set_all();
+            mesh.extrude_individual_faces(0.1);
+            shown.sync_with_modifiers(&mut mesh);
+            assert_eq!(mesh.evaluate_modifiers().geom.tri_count() * 3, shown.tri_indices.len());
+
+            shown.vertices[0].px = 100.0;
+            shown.sync_with_modifiers(&mut mesh);
+            assert_eq!(100.0, shown.vertices[0].px, "nothing changed, so nothing is built again");
+        }
+    }
 }
