@@ -4706,6 +4706,71 @@ mod spike_tests {
         assert!(patched_steps >= 20, "most steps must patch the index in place, got {patched_steps}");
     }
 
+    /// Undoing or redoing a dynamic topology stroke drops the spatial index. The mesh it gives back
+    /// has the vertex numbers the index was built on, so the next stroke builds it without sorting
+    /// the vertices again: the numbers stay, and the index is exact.
+    #[test]
+    fn the_index_built_after_undoing_a_dyntopo_stroke_keeps_the_vertex_numbers() {
+        use crate::MeshMode;
+        use crate::primitives::make_icosphere;
+
+        super::with_test_refine(super::DyntopoRefine::Focused, || {
+            let mut mesh = make_icosphere(1.0, 5);
+            mesh.geom.recompute_normals_full();
+            mesh.set_mode(MeshMode::Sculpt);
+            let stroke = |mesh: &mut crate::Mesh, turn: f32, detail: Option<f32>| {
+                mesh.set_mode(MeshMode::Sculpt);
+                for step in 0..5 {
+                    let angle = turn + step as f32 * 0.05;
+                    let at = [angle.sin(), 0.0, angle.cos()];
+                    if step == 0 {
+                        mesh.begin_sculpt_stroke(BrushKind::Draw, at);
+                    }
+                    if let Some(detail) = detail {
+                        mesh.dyntopo_refine_in_sphere(at, 0.2, detail);
+                    }
+                    let params = BrushParams { kind: BrushKind::Draw, radius: 0.2, strength: 0.3, falloff: FalloffCurve::Smooth, ..Default::default() };
+                    mesh.sculpt_dab(at, at, params);
+                }
+                mesh.end_sculpt_stroke();
+            };
+            stroke(&mut mesh, 0.0, Some(0.02));
+            stroke(&mut mesh, 0.3, Some(0.02));
+            stroke(&mut mesh, 0.6, Some(0.02));
+            let start_a_stroke = |mesh: &mut crate::Mesh, when: &str| {
+                assert!(!mesh.pbvh.valid, "{when}: the step dropped the index");
+                let (x, triangles) = (mesh.geom.px.clone(), mesh.geom.tri_indices.clone());
+                let history = mesh.undo.held_bytes();
+                mesh.set_mode(MeshMode::Sculpt);
+                mesh.begin_sculpt_stroke(BrushKind::Draw, [0.0, 0.0, 1.0]);
+                mesh.end_sculpt_stroke();
+                assert!(mesh.geom.px == x && mesh.geom.tri_indices == triangles, "{when}: the vertices keep their numbers");
+                assert_eq!(mesh.undo.held_bytes(), history, "{when}: nothing in the history had to become a whole copy");
+                assert_spatial_index_is_exact(mesh, [0.3f32.sin(), 0.0, 0.3f32.cos()], 0.3, when);
+            };
+            assert!(mesh.undo());
+            start_a_stroke(&mut mesh, "after one undo");
+            // Two steps back with nothing in between, and forward again.
+            assert!(mesh.undo());
+            assert!(mesh.undo());
+            start_a_stroke(&mut mesh, "after two more undos");
+            assert!(mesh.redo());
+            start_a_stroke(&mut mesh, "after a redo");
+            // Sculpting goes on from there on the index built that way.
+            stroke(&mut mesh, 0.35, Some(0.02));
+            assert!(mesh.pbvh.valid);
+            assert_spatial_index_is_exact(&mesh, [0.35f32.sin(), 0.0, 0.35f32.cos()], 0.3, "after a stroke on the rebuilt index");
+
+            // Anything else that changes the topology ends that: the next index sorts the vertices.
+            assert!(mesh.undo());
+            mesh.dirty.mark_all_dirty(mesh.geom.vertex_count() as u32);
+            let x = mesh.geom.px.clone();
+            mesh.set_mode(MeshMode::Sculpt);
+            assert!(mesh.pbvh.valid);
+            assert!(mesh.geom.px != x, "a mesh changed since the undo is sorted again");
+        });
+    }
+
     /// What a corner of a triangle looks like whatever number its vertex has: position, normal,
     /// mask, and whether it is selected or hidden.
     fn corners_by_slot(mesh: &crate::Mesh) -> Vec<([u32; 6], u32, bool, bool)> {

@@ -654,7 +654,9 @@ mod tests {
     /// to redo must still give the meshes it gave: it names vertices by the numbers they had.
     #[test]
     fn undo_and_redo_survive_the_renumbering_of_a_rebuilt_index() {
-        for refine in [DyntopoRefine::Focused, DyntopoRefine::Thorough] {
+        // With `sorted_anyway`, the index is also dropped and sorted again where the history gave
+        // back a mesh that needs no sorting, as anything else that changes the mesh would have it.
+        for (refine, sorted_anyway) in [(DyntopoRefine::Focused, false), (DyntopoRefine::Focused, true), (DyntopoRefine::Thorough, false)] {
             with_test_refine(refine, || {
                 let mut mesh = sphere_with_attributes();
                 let strokes: [(f32, Option<f32>); 5] = [(0.0, Some(0.02)), (0.1, None), (0.4, Some(0.02)), (0.5, None), (0.9, Some(0.02))];
@@ -668,6 +670,10 @@ mod tests {
                 let start_a_stroke = |mesh: &mut Mesh, what: &str| {
                     let (history, x) = ((mesh.undo.undo_len(), mesh.undo.redo_len()), mesh.geom.px.clone());
                     let before = shape(mesh);
+                    if sorted_anyway {
+                        mesh.pbvh.invalidate();
+                        mesh.numbering_indexed_at = None;
+                    }
                     mesh.set_mode(MeshMode::Sculpt);
                     mesh.begin_sculpt_stroke(BrushKind::Draw, [0.0, 0.0, 1.0]);
                     mesh.end_sculpt_stroke();
@@ -678,19 +684,21 @@ mod tests {
                 };
                 for round in 0..2 {
                     for n in (0..strokes.len()).rev() {
-                        let what = format!("{refine:?}, round {round}, undoing stroke {n}");
+                        let what = format!("{refine:?}, sorted anyway: {sorted_anyway}, round {round}, undoing stroke {n}");
                         assert!(mesh.undo(), "{what}");
                         assert!(shape(&mut mesh) == shapes[n], "{what} gives the mesh as it was before it");
                         start_a_stroke(&mut mesh, &what);
                     }
                     for n in 0..strokes.len() {
-                        let what = format!("{refine:?}, round {round}, redoing stroke {n}");
+                        let what = format!("{refine:?}, sorted anyway: {sorted_anyway}, round {round}, redoing stroke {n}");
                         assert!(mesh.redo(), "{what}");
                         assert!(shape(&mut mesh) == shapes[n + 1], "{what} gives the mesh as it was after it");
                         start_a_stroke(&mut mesh, &what);
                     }
                 }
-                assert!(renumbered.get() > 0, "the test needs the vertices renumbered between steps of the history");
+                if sorted_anyway || refine == DyntopoRefine::Thorough {
+                    assert!(renumbered.get() > 0, "the test needs the vertices renumbered between steps of the history");
+                }
                 // Sculpting goes on from there, and is undone.
                 assert!(mesh.undo());
                 start_a_stroke(&mut mesh, "before a new stroke");

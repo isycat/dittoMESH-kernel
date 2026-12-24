@@ -70,6 +70,10 @@ pub struct Mesh {
     /// The mesh as the last stroke left it, which the next dynamic topology stroke takes as its
     /// starting state for undo. Only the focused refine keeps one.
     pub dyntopo_shadow: Option<Box<DyntopoShadow>>,
+    /// Set when undoing or redoing a topology-changing stroke dropped the spatial index: the
+    /// topology change counter right after it. While the counter still reads that, the mesh has the
+    /// vertex numbers the index was built on before, and building it again keeps them.
+    pub(crate) numbering_indexed_at: Option<u64>,
     pub stroke_runner: StrokeRunner,
     pub multires: MultiresStack,
     pub sculpt_layers: SculptLayerStack,
@@ -140,6 +144,7 @@ impl Clone for Mesh {
             stroke: SculptStroke::default(),
             pending_dyntopo_undo: false,
             dyntopo_shadow: None,
+            numbering_indexed_at: None,
             stroke_runner: StrokeRunner::new(StrokeConfig::default()),
             multires: self.multires.clone(),
             sculpt_layers: self.sculpt_layers.clone(),
@@ -200,6 +205,7 @@ impl Mesh {
             stroke: SculptStroke::default(),
             pending_dyntopo_undo: false,
             dyntopo_shadow: None,
+            numbering_indexed_at: None,
             stroke_runner: StrokeRunner::new(StrokeConfig::default()),
             multires: MultiresStack::default(),
             sculpt_layers: SculptLayerStack::default(),
@@ -302,7 +308,12 @@ impl Mesh {
     /// When multiresolution is active, preserves hierarchical vertex indexing (`morton_reorder = false`).
     pub fn ensure_pbvh(&mut self, morton_reorder: bool) {
         if !self.pbvh.valid {
-            let do_morton = morton_reorder && !self.multires.is_active();
+            // A mesh that the history just gave back was sorted when the index was last built on
+            // it, and its leaves are the ranges of vertices they were then. Sorting it again would
+            // gain nothing and would cost the sort and the whole copies that keep the history right.
+            let keeps_numbers = self.numbering_indexed_at == Some(self.dirty.topology_generation);
+            self.numbering_indexed_at = None;
+            let do_morton = morton_reorder && !self.multires.is_active() && !keeps_numbers;
             if do_morton && !self.stroke.active {
                 self.keep_history_across_renumbering();
             }
@@ -1273,11 +1284,26 @@ impl Mesh {
 
     // --- Undo / Redo ---
 
+    /// Whether the mesh has the vertex numbers of a spatial index: one that is built, or one that a
+    /// step of the history dropped with nothing changing the topology since.
+    fn index_and_numbering(&self) -> bool {
+        self.pbvh.valid || self.numbering_indexed_at == Some(self.dirty.topology_generation)
+    }
+
+    /// After a step of the history: a topology-changing stroke kept as what it changed gives the
+    /// mesh exactly as it was on its other side, numbers included, and the index was in use there.
+    fn note_numbering_after_history_step(&mut self, indexed_before: bool, stroke_delta: bool) {
+        self.numbering_indexed_at =
+            (indexed_before && stroke_delta && !self.pbvh.valid).then_some(self.dirty.topology_generation);
+    }
+
     pub fn undo(&mut self) -> bool {
         self.pending_dyntopo_undo = false;
         if self.stroke.active {
             self.stroke.end(&mut self.undo);
         }
+        let before = self.index_and_numbering();
+        let stroke_delta = self.undo.next_is_delta(false);
         let ok = self.undo.undo(
             &mut self.geom,
             &mut self.topo,
@@ -1287,6 +1313,7 @@ impl Mesh {
         );
         if ok {
             self.ray_bvh.invalidate();
+            self.note_numbering_after_history_step(before, stroke_delta);
         }
         ok
     }
@@ -1296,6 +1323,8 @@ impl Mesh {
         if self.stroke.active {
             self.stroke.end(&mut self.undo);
         }
+        let before = self.index_and_numbering();
+        let stroke_delta = self.undo.next_is_delta(true);
         let ok = self.undo.redo(
             &mut self.geom,
             &mut self.topo,
@@ -1305,6 +1334,7 @@ impl Mesh {
         );
         if ok {
             self.ray_bvh.invalidate();
+            self.note_numbering_after_history_step(before, stroke_delta);
         }
         ok
     }

@@ -182,6 +182,13 @@ impl UndoStack {
         }
     }
 
+    /// Whether the entry next to undo, or with `redo` the one next to redo, holds only the parts of
+    /// the mesh that a topology-changing stroke changed.
+    pub fn next_is_delta(&self, redo: bool) -> bool {
+        let next = if redo { self.redo.last() } else { self.undo.last() };
+        matches!(next, Some(UndoEntry::MeshDelta { .. }))
+    }
+
     /// Whether the newest entry holds only the parts of the mesh that a stroke changed.
     pub fn last_is_delta(&self) -> bool {
         matches!(self.undo.last(), Some(UndoEntry::MeshDelta { .. }))
