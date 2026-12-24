@@ -848,11 +848,10 @@ pub unsafe extern "C" fn dm_mesh_import_obj(
         return DM_INVALID_MESH_ID;
     }
     let bytes = unsafe { slice::from_raw_parts(obj_utf8, byte_len) };
-    let Ok(text) = std::str::from_utf8(bytes) else {
-        return DM_INVALID_MESH_ID;
-    };
-    let Ok(mesh) = io::import_obj("ObjMesh", text) else {
-        return DM_INVALID_MESH_ID;
+    // Names and comments can be in any encoding, and none of them change the shape.
+    let mesh = match io::import_obj("ObjMesh", &String::from_utf8_lossy(bytes)) {
+        Ok(m) => { clear_last_error(); m }
+        Err(e) => { set_last_error(format!("OBJ import failed: {e}")); return DM_INVALID_MESH_ID; }
     };
     unsafe { (*scene).inner.add_mesh(mesh) }
 })
@@ -890,7 +889,7 @@ pub unsafe extern "C" fn dm_mesh_export_stl(
         unsafe { *out_len = 0 };
         return std::ptr::null_mut();
     };
-    let bytes = io::export_stl_binary(&mesh.geom);
+    let bytes = io::export_stl_binary(&exported(mesh).geom);
     let len = bytes.len();
     let boxed = bytes.into_boxed_slice();
     unsafe { *out_len = len };
@@ -2533,41 +2532,7 @@ pub unsafe extern "C" fn dm_mesh_set_corner_colors(
         return 0;
     }
     let raw = unsafe { slice::from_raw_parts(rgba_floats, expected * 4) };
-    let mut corner_cols = Vec::with_capacity(expected);
-    for chunk in raw.chunks_exact(4) {
-        corner_cols.push([chunk[0], chunk[1], chunk[2], chunk[3]]);
-    }
-    let vc = mesh.geom.vertex_count();
-    let mut vsum = vec![[0.0f32; 4]; vc];
-    let mut vcnt = vec![0u32; vc];
-    for (ci, &col) in corner_cols.iter().enumerate() {
-        let v = mesh.geom.tri_indices[ci] as usize;
-        if v < vc {
-            for k in 0..4 {
-                vsum[v][k] += col[k];
-            }
-            vcnt[v] += 1;
-        }
-    }
-    let mut vert_cols = vec![[1.0f32; 4]; vc];
-    for v in 0..vc {
-        if vcnt[v] > 0 {
-            let inv = 1.0 / vcnt[v] as f32;
-            vert_cols[v] = [vsum[v][0] * inv, vsum[v][1] * inv, vsum[v][2] * inv, vsum[v][3] * inv];
-        }
-    }
-    mesh.attrs.set_column(
-        dittomesh_core::attr::AttrDomain::Corner,
-        dittomesh_core::attr::semantic::COLOR0,
-        dittomesh_core::attr::AttrColumn::Vec4(corner_cols),
-    );
-    mesh.attrs.set_column(
-        dittomesh_core::attr::AttrDomain::Vertex,
-        dittomesh_core::attr::semantic::COLOR0,
-        dittomesh_core::attr::AttrColumn::Vec4(vert_cols),
-    );
-    mesh.dirty.mark_attribute_dirty(dittomesh_core::dirty::DirtyFlags::COLORS_PAINT, None);
-    1
+    i32::from(mesh.set_corner_colors(raw.as_chunks::<4>().0.to_vec()))
 })
 }
 
@@ -6243,6 +6208,17 @@ pub unsafe extern "C" fn dm_uv_randomize_islands(scene: *mut DmScene, mesh_id: u
 // Zero-Dep Scene Interchange (glTF 2.0 GLB / USD ASCII / FBX ASCII) & EXR/PNG
 // ============================================================================
 
+/// The mesh as it shows, with its live modifiers. Files have no place for those.
+fn exported(mesh: &Mesh) -> std::borrow::Cow<'_, Mesh> {
+    if !mesh.modifiers.has_enabled() {
+        return std::borrow::Cow::Borrowed(mesh);
+    }
+    let mut shown = mesh.evaluate_modifiers();
+    shown.name.clone_from(&mesh.name);
+    shown.material_names.clone_from(&mesh.material_names);
+    std::borrow::Cow::Owned(shown)
+}
+
 fn into_boxed_c_bytes(mut v: Vec<u8>, out_len: *mut usize) -> *mut u8 {
     if v.is_empty() {
         if !out_len.is_null() { unsafe { *out_len = 0; } }
@@ -6278,7 +6254,7 @@ pub unsafe extern "C" fn dm_io_export_glb_scene(
     if scene.is_null() { return std::ptr::null_mut(); }
     let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return std::ptr::null_mut(); };
     let skel_ref = if skel.is_null() { None } else { Some(unsafe { &(*skel).inner }) };
-    let bytes = dittomesh_core::io_scene::export_glb_scene(mesh, skel_ref, &[]);
+    let bytes = dittomesh_core::io_scene::export_glb_scene(&exported(mesh), skel_ref, &[]);
     into_boxed_c_bytes(bytes, out_len)
 })
 }
@@ -6297,7 +6273,7 @@ pub unsafe extern "C" fn dm_io_export_glb_scene_pbr(
     let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return std::ptr::null_mut(); };
     let skel_ref = if skel.is_null() { None } else { Some(unsafe { &(*skel).inner }) };
     let pbr_ref = if stack.is_null() { None } else { Some(blended(stack).composite.to_pbr()) };
-    let bytes = dittomesh_core::io_scene::export_glb_scene_with_pbr(mesh, skel_ref, &[], pbr_ref.as_ref(), use_webp != 0);
+    let bytes = dittomesh_core::io_scene::export_glb_scene_with_pbr(&exported(mesh), skel_ref, &[], pbr_ref.as_ref(), use_webp != 0);
     into_boxed_c_bytes(bytes, out_len)
 })
 }
@@ -6338,7 +6314,7 @@ pub unsafe extern "C" fn dm_io_export_usda(
     if scene.is_null() { return std::ptr::null_mut(); }
     let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return std::ptr::null_mut(); };
     let skel_ref = if skel.is_null() { None } else { Some(unsafe { &(*skel).inner }) };
-    let text = dittomesh_core::io_scene::export_usda(mesh, skel_ref);
+    let text = dittomesh_core::io_scene::export_usda(&exported(mesh), skel_ref);
     into_boxed_c_bytes(text.into_bytes(), out_len)
 })
 }
@@ -6352,8 +6328,15 @@ pub unsafe extern "C" fn dm_io_import_usda(
 ) -> u64 {
     catch_ffi_panic("dm_io_import_usda", FfiFallback::ffi_fallback(), || {
     if scene.is_null() || bytes.is_null() || len == 0 { return DM_INVALID_MESH_ID; }
-    let Ok(text) = std::str::from_utf8(unsafe { slice::from_raw_parts(bytes, len) }) else { return DM_INVALID_MESH_ID; };
-    let Ok(asset) = dittomesh_core::io_scene::import_usda(text) else { return DM_INVALID_MESH_ID; };
+    let bytes = unsafe { slice::from_raw_parts(bytes, len) };
+    if bytes.starts_with(b"PXR-USDC") {
+        set_last_error("USD import failed: only text files (.usda) can be read, and this one is binary");
+        return DM_INVALID_MESH_ID;
+    }
+    let asset = match dittomesh_core::io_scene::import_usda(&String::from_utf8_lossy(bytes)) {
+        Ok(a) => { clear_last_error(); a }
+        Err(e) => { set_last_error(format!("USD import failed: {e}")); return DM_INVALID_MESH_ID; }
+    };
     if !out_skel.is_null() {
         let sk_ptr = asset.skeleton.map(|s| Box::into_raw(Box::new(DmSkeleton::new(s)))).unwrap_or(std::ptr::null_mut());
         unsafe { *out_skel = sk_ptr; }
@@ -6373,7 +6356,7 @@ pub unsafe extern "C" fn dm_io_export_fbx_ascii(
     if scene.is_null() { return std::ptr::null_mut(); }
     let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return std::ptr::null_mut(); };
     let skel_ref = if skel.is_null() { None } else { Some(unsafe { &(*skel).inner }) };
-    let text = dittomesh_core::io_scene::export_fbx_ascii(mesh, skel_ref);
+    let text = dittomesh_core::io_scene::export_fbx_ascii(&exported(mesh), skel_ref);
     into_boxed_c_bytes(text.into_bytes(), out_len)
 })
 }
@@ -7254,7 +7237,7 @@ pub unsafe extern "C" fn dm_io_export_fbx_binary(
     if scene.is_null() { return std::ptr::null_mut(); }
     let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return std::ptr::null_mut(); };
     let skel_ref = if skel.is_null() { None } else { Some(unsafe { &(*skel).inner }) };
-    let bytes = dittomesh_core::io_scene::export_fbx_binary(mesh, skel_ref);
+    let bytes = dittomesh_core::io_scene::export_fbx_binary(&exported(mesh), skel_ref);
     into_boxed_c_bytes(bytes, out_len)
 })
 }
@@ -11105,7 +11088,7 @@ pub unsafe extern "C" fn dm_mesh_export_3mf_with_mode(
         model_name: name,
         paint_method: dittomesh_core::export_3mf::ThreeMfPaintMethod::from_u32(paint_mode),
     };
-    let bytes = dittomesh_core::export_3mf::export_painted_3mf(mesh, stack_ref, &opts);
+    let bytes = dittomesh_core::export_3mf::export_painted_3mf(&exported(mesh), stack_ref, &opts);
     into_boxed_c_bytes(bytes, out_len)
 })
 }
@@ -13351,6 +13334,40 @@ mod paint_archive_tests {
             assert_eq!(up.mode, 2, "a state this mesh never had");
             assert_eq!(dm_mesh_take_upload(scene, id + 1000, 0, &mut up), 0);
             assert_eq!(std::mem::size_of::<DmMeshUpload>(), 72);
+            dm_scene_destroy(scene);
+        }
+    }
+
+    #[test]
+    fn exported_files_show_the_live_modifiers_and_the_scene_keeps_them() {
+        unsafe {
+            let scene = dm_scene_create();
+            let id = dm_mesh_create_icosphere(scene, 1.0, 1);
+            (*scene).inner.get_mut(id).unwrap().material_names = vec!["Clay".into()];
+            let plain = (*scene).inner.get(id).unwrap().geom.tri_count();
+            dm_modifier_add_mirror(scene, id, 0, 0, 0.0);
+            let shown = (*scene).inner.get(id).unwrap().evaluate_modifiers().geom.tri_count();
+            assert_ne!(shown, plain);
+            type Export = unsafe extern "C" fn(*const DmScene, u64, *const DmSkeleton, *mut usize) -> *mut u8;
+            type Import = unsafe extern "C" fn(*mut DmScene, *const u8, usize, *mut *mut DmSkeleton) -> u64;
+            let formats: [(Export, Import); 4] = [
+                (dm_io_export_glb_scene, dm_io_import_glb_scene),
+                (dm_io_export_usda, dm_io_import_usda),
+                (dm_io_export_fbx_ascii, dm_io_import_fbx_auto),
+                (dm_io_export_fbx_binary, dm_io_import_fbx_auto),
+            ];
+            for (export, import) in formats {
+                let mut length = 0;
+                let bytes = export(scene, id, std::ptr::null(), &mut length);
+                let back = import(scene, bytes, length, std::ptr::null_mut());
+                assert_eq!((*scene).inner.get(back).unwrap().geom.tri_count(), shown);
+                dm_bytes_free(bytes, length);
+            }
+            let mut length = 0;
+            let bytes = dm_mesh_export_stl(scene, id, &mut length);
+            assert_eq!(length, 84 + shown * 50);
+            dm_bytes_free(bytes, length);
+            assert_eq!((*scene).inner.get(id).unwrap().geom.tri_count(), plain);
             dm_scene_destroy(scene);
         }
     }

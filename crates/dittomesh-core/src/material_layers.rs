@@ -5618,10 +5618,8 @@ impl MaterialLayerStack {
         if tc == 0 || vc == 0 {
             return false;
         }
-        let corner_cols = mesh
-            .attrs
-            .get_vec4(AttrDomain::Corner, semantic::COLOR0)
-            .filter(|c| c.len() == tc * 3);
+        let corner_cols = mesh.corner_colors().filter(|c| c.len() == tc * 3);
+        let corner_cols = corner_cols.as_deref();
         let vert_cols = mesh
             .attrs
             .get_vec4(AttrDomain::Vertex, semantic::COLOR0)

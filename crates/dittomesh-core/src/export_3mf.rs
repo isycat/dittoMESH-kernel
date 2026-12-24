@@ -475,7 +475,7 @@ impl<'a> TextureColorSampler<'a> {
 }
 
 fn extract_corner_colors_srgb(mesh: &Mesh, tc: usize) -> Option<Vec<[u8; 3]>> {
-    if let Some(AttrColumn::Vec4(cols)) = mesh.attrs.get(AttrDomain::Corner, semantic::COLOR0) {
+    if let Some(cols) = mesh.corner_colors() {
         if cols.len() == tc * 3 {
             return Some(cols.iter().map(|c| [f32_to_u8(c[0]), f32_to_u8(c[1]), f32_to_u8(c[2])]).collect());
         }

@@ -3,6 +3,7 @@
 use std::fmt::Write as _;
 
 use crate::geometry::GeometryStore;
+use crate::io_scene::{attach_face_slots, attach_polygon_corner_uvs};
 use crate::scene::Mesh;
 
 /// Parses Wavefront `.obj` text into a `Mesh`, preserving arbitrary n-gons.
@@ -10,6 +11,14 @@ pub fn import_obj(name: &str, obj_text: &str) -> Result<Mesh, String> {
     let mut positions: Vec<[f32; 3]> = Vec::new();
     let mut face_offsets: Vec<u32> = vec![0];
     let mut face_verts: Vec<u32> = Vec::new();
+    let mut uvs: Vec<[f32; 2]> = Vec::new();
+    // The UV of every corner in `face_verts`.
+    let mut corner_uvs: Vec<Option<[f32; 2]>> = Vec::new();
+    let mut materials: Vec<String> = Vec::new();
+    let mut slots: Vec<u32> = Vec::new();
+    // Faces before the first material.
+    const NO_MATERIAL: u32 = u32::MAX;
+    let mut slot = NO_MATERIAL;
 
     for (line_no, raw_line) in obj_text.lines().enumerate() {
         let line = raw_line.trim();
@@ -27,10 +36,26 @@ pub fn import_obj(name: &str, obj_text: &str) -> Result<Mesh, String> {
                 let z = parse_f32(parts.next(), line_no)?;
                 positions.push([x, y, z]);
             }
+            "vt" => {
+                let u = parse_f32(parts.next(), line_no)?;
+                let v = parts.next().map_or(Ok(0.0), |v| parse_f32(Some(v), line_no))?;
+                uvs.push([u, v]);
+            }
+            "usemtl" => {
+                let name = line["usemtl".len()..].trim();
+                let known = materials.iter().position(|m| m == name).unwrap_or_else(|| {
+                    materials.push(name.to_string());
+                    materials.len() - 1
+                });
+                slot = known as u32;
+            }
             "f" => {
                 let start_len = face_verts.len();
                 for tok in parts {
-                    let v_str = tok.split('/').next().unwrap_or("");
+                    let mut refs = tok.split('/');
+                    let v_str = refs.next().unwrap_or("");
+                    let uv = refs.next().and_then(|t| t.parse::<i64>().ok());
+                    let uv = uv.and_then(|t| if t < 0 { uvs.len().checked_add_signed(t as isize) } else { (t as usize).checked_sub(1) });
                     let raw_idx: i64 = v_str
                         .parse()
                         .map_err(|_| format!("line {}: invalid face vertex index '{tok}'", line_no + 1))?;
@@ -49,18 +74,32 @@ pub fn import_obj(name: &str, obj_text: &str) -> Result<Mesh, String> {
                         return Err(format!("line {}: vertex index {} out of bounds", line_no + 1, idx));
                     }
                     face_verts.push(idx as u32);
+                    corner_uvs.push(uv.and_then(|t| uvs.get(t).copied()));
                 }
                 if face_verts.len() - start_len >= 3 {
                     face_offsets.push(face_verts.len() as u32);
+                    slots.push(slot);
                 } else {
                     face_verts.truncate(start_len);
+                    corner_uvs.truncate(start_len);
                 }
             }
             _ => {}
         }
     }
 
-    Ok(Mesh::from_polygons(name, &positions, &face_offsets, &face_verts))
+    let mut mesh = Mesh::from_polygons(name, &positions, &face_offsets, &face_verts);
+    if corner_uvs.iter().any(Option::is_some) {
+        let corner_uvs: Vec<[f32; 2]> = corner_uvs.into_iter().map(Option::unwrap_or_default).collect();
+        attach_polygon_corner_uvs(&mut mesh, positions.len(), &face_offsets, &face_verts, &corner_uvs);
+    }
+    if !materials.is_empty() && slots.contains(&NO_MATERIAL) {
+        materials.push("Default".into());
+    }
+    let last = materials.len().saturating_sub(1) as u32;
+    attach_face_slots(&mut mesh, slots.into_iter().map(|s| s.min(last)).collect());
+    mesh.material_names = materials;
+    Ok(mesh)
 }
 
 /// Exports a `Mesh` to Wavefront `.obj` text (preserving n-gon faces when topology is present).
@@ -128,7 +167,59 @@ fn parse_f32(tok: Option<&str>, line_no: usize) -> Result<f32, String> {
         .map_err(|_| format!("line {}: invalid float", line_no + 1))
 }
 
-/// Exports triangles to **Binary STL** (`80B header + u32 tri_count + 50B per triangle`).
+/// STL files say neither their unit nor which way is up. Slicers and CAD programs take them as millimeters with Z up,
+/// while a scene is in meters with Y up.
+const STL_UNITS_PER_METER: f32 = 1000.0;
+
+fn stl_to_scene([x, y, z]: [f32; 3]) -> [f32; 3] {
+    [x / STL_UNITS_PER_METER, z / STL_UNITS_PER_METER, -y / STL_UNITS_PER_METER]
+}
+
+fn scene_to_stl([x, y, z]: [f32; 3]) -> [f32; 3] {
+    [x * STL_UNITS_PER_METER, -z * STL_UNITS_PER_METER, y * STL_UNITS_PER_METER]
+}
+
+/// Joins the corners that triangles share. STL files store the position of each corner on its own.
+struct StlWelder {
+    geom: GeometryStore,
+    known: std::collections::HashMap<[i64; 3], u32>,
+    cell: f64,
+}
+
+impl StlWelder {
+    /// `largest` is the largest coordinate of the file. Numbers that differ by rounding only are one position, at any size.
+    fn new(largest: f32, triangles: usize) -> Self {
+        Self {
+            geom: GeometryStore::with_capacity(triangles / 2 + 16, triangles),
+            known: std::collections::HashMap::with_capacity(triangles),
+            cell: (f64::from(largest) * 2f64.powi(-21)).max(f64::from(f32::MIN_POSITIVE)),
+        }
+    }
+
+    fn add(&mut self, corners: [[f32; 3]; 3], face: u32) -> bool {
+        let ids = corners.map(|p| {
+            let key = p.map(|c| (f64::from(c) / self.cell).round() as i64);
+            *self.known.entry(key).or_insert_with(|| self.geom.push_vertex(stl_to_scene(p)))
+        });
+        let whole = ids[0] != ids[1] && ids[1] != ids[2] && ids[2] != ids[0];
+        if whole {
+            self.geom.push_triangle(ids[0], ids[1], ids[2], face);
+        }
+        whole
+    }
+
+    fn finish(mut self, name: impl Into<String>) -> Mesh {
+        self.geom.recompute_normals_full();
+        self.geom.recompute_aabb();
+        Mesh::from_parts(name, self.geom, None)
+    }
+}
+
+fn largest(coordinates: impl Iterator<Item = f32>) -> f32 {
+    coordinates.map(f32::abs).filter(|c| c.is_finite()).fold(0.0, f32::max)
+}
+
+/// Exports triangles to **Binary STL** in millimeters with Z up (`80B header + u32 tri_count + 50B per triangle`).
 pub fn export_stl_binary(geom: &GeometryStore) -> Vec<u8> {
     let tc = geom.tri_count();
     let mut buf = Vec::with_capacity(84 + tc * 50);
@@ -143,13 +234,11 @@ pub fn export_stl_binary(geom: &GeometryStore) -> Vec<u8> {
         let a = geom.tri_indices[tb] as usize;
         let b = geom.tri_indices[tb + 1] as usize;
         let c = geom.tri_indices[tb + 2] as usize;
-        let pa = [geom.px[a], geom.py[a], geom.pz[a]];
-        let pb = [geom.px[b], geom.py[b], geom.pz[b]];
-        let pc = [geom.px[c], geom.py[c], geom.pz[c]];
+        let [pa, pb, pc] = [a, b, c].map(|v| scene_to_stl([geom.px[v], geom.py[v], geom.pz[v]]));
         let e1 = [pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]];
         let e2 = [pc[0] - pa[0], pc[1] - pa[1], pc[2] - pa[2]];
         let cr = [e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]];
-        let l = (cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2]).sqrt().max(1e-12);
+        let l = (cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2]).sqrt().max(f32::MIN_POSITIVE);
         let n = [cr[0] / l, cr[1] / l, cr[2] / l];
         for v in [n, pa, pb, pc] {
             for f in v {
@@ -161,82 +250,44 @@ pub fn export_stl_binary(geom: &GeometryStore) -> Vec<u8> {
     buf
 }
 
-/// Imports a **Binary STL** buffer with fast spatial-hash vertex welding into a watertight `Mesh`!
+/// Imports a **Binary STL** buffer in millimeters with Z up into a watertight `Mesh`.
 pub fn import_stl_binary(name: impl Into<String>, bytes: &[u8]) -> Option<Mesh> {
-    use std::collections::HashMap;
-    if bytes.len() < 84 {
-        return None;
+    let count = u32::from_le_bytes(bytes.get(80..84)?.try_into().ok()?) as usize;
+    let (triangles, _) = bytes.get(84..84usize.checked_add(count.checked_mul(50)?)?)?.as_chunks::<50>();
+    let coordinate = |t: &[u8; 50], at: usize| f32::from_le_bytes([t[at], t[at + 1], t[at + 2], t[at + 3]]);
+    // A normal comes first.
+    let largest = largest(triangles.iter().flat_map(|t| (0..9).map(move |k| coordinate(t, 12 + k * 4))));
+    let mut mesh = StlWelder::new(largest, count);
+    for (face, t) in triangles.iter().enumerate() {
+        mesh.add(std::array::from_fn(|c| std::array::from_fn(|k| coordinate(t, 12 + c * 12 + k * 4))), face as u32);
     }
-    let tc = u32::from_le_bytes(bytes[80..84].try_into().ok()?) as usize;
-    if bytes.len() < 84 + tc * 50 {
-        return None;
-    }
-    let mut g = GeometryStore::with_capacity(tc / 2 + 16, tc);
-    let mut weld: HashMap<(i32, i32, i32), u32> = HashMap::with_capacity(tc);
-    let inv = 1e4f32;
-    let read_f32 = |off: usize| f32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
-
-    for t in 0..tc {
-        let base = 84 + t * 50 + 12;
-        let mut ids = [0u32; 3];
-        for (k, id) in ids.iter_mut().enumerate() {
-            let o = base + k * 12;
-            let p = [read_f32(o), read_f32(o + 4), read_f32(o + 8)];
-            let key = ((p[0] * inv).round() as i32, (p[1] * inv).round() as i32, (p[2] * inv).round() as i32);
-            *id = *weld.entry(key).or_insert_with(|| g.push_vertex(p));
-        }
-        if ids[0] != ids[1] && ids[1] != ids[2] && ids[2] != ids[0] {
-            g.push_triangle(ids[0], ids[1], ids[2], t as u32);
-        }
-    }
-    g.recompute_normals_full();
-    g.recompute_aabb();
-    Some(Mesh::from_parts(name, g, None))
+    Some(mesh.finish(name))
 }
 
-/// Imports an **ASCII STL** text buffer with spatial-hash vertex welding into a watertight `Mesh`.
+/// Imports an **ASCII STL** text in millimeters with Z up into a watertight `Mesh`.
 pub fn import_stl_ascii(name: impl Into<String>, text: &str) -> Option<Mesh> {
-    use std::collections::HashMap;
-    let mut g = GeometryStore::with_capacity(256, 256);
-    let mut weld: HashMap<(i32, i32, i32), u32> = HashMap::new();
-    let inv = 1e4f32;
-    let mut loop_ids = [0u32; 3];
-    let mut loop_count = 0usize;
-    let mut tri_id = 0u32;
-
-    for raw_line in text.lines() {
-        let line = raw_line.trim();
+    let mut triangles: Vec<[[f32; 3]; 3]> = Vec::new();
+    let mut corners: Vec<[f32; 3]> = Vec::with_capacity(3);
+    for line in text.lines() {
         let mut parts = line.split_whitespace();
-        let Some(tag) = parts.next() else {
-            continue;
-        };
+        let Some(tag) = parts.next() else { continue };
         if tag.eq_ignore_ascii_case("vertex") {
-            let x: f32 = parts.next()?.parse().ok()?;
-            let y: f32 = parts.next()?.parse().ok()?;
-            let z: f32 = parts.next()?.parse().ok()?;
-            let key = ((x * inv).round() as i32, (y * inv).round() as i32, (z * inv).round() as i32);
-            let id = *weld.entry(key).or_insert_with(|| g.push_vertex([x, y, z]));
-            if loop_count < 3 {
-                loop_ids[loop_count] = id;
-                loop_count += 1;
-            }
-            if loop_count == 3 {
-                if loop_ids[0] != loop_ids[1] && loop_ids[1] != loop_ids[2] && loop_ids[2] != loop_ids[0] {
-                    g.push_triangle(loop_ids[0], loop_ids[1], loop_ids[2], tri_id);
-                    tri_id += 1;
-                }
-                loop_count = 0;
+            let mut next = || parts.next()?.parse::<f32>().ok();
+            corners.push([next()?, next()?, next()?]);
+            if let Ok(triangle) = <[_; 3]>::try_from(corners.as_slice()) {
+                triangles.push(triangle);
+                corners.clear();
             }
         } else if tag.eq_ignore_ascii_case("endloop") || tag.eq_ignore_ascii_case("endfacet") {
-            loop_count = 0;
+            corners.clear();
         }
     }
-    if g.tri_count() == 0 {
-        return None;
+    let mut mesh = StlWelder::new(largest(triangles.iter().flatten().flatten().copied()), triangles.len());
+    let mut face = 0;
+    for triangle in triangles {
+        face += u32::from(mesh.add(triangle, face));
     }
-    g.recompute_normals_full();
-    g.recompute_aabb();
-    Some(Mesh::from_parts(name, g, None))
+    (face > 0).then(|| mesh.finish(name))
 }
 
 /// Auto-detects **Binary STL** vs **ASCII STL** and imports into a watertight `Mesh`.

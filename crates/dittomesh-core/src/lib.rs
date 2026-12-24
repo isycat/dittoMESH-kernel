@@ -27,6 +27,7 @@ pub mod grease_pencil;
 pub mod hair;
 pub mod image_io;
 pub mod io;
+mod corner_colors;
 pub mod io_d3d;
 pub mod io_scene;
 pub mod mask_effects;

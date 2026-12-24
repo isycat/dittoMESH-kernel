@@ -1,0 +1,508 @@
+//! Files as other programs write them, and what other programs need in the files written here.
+
+use super::*;
+use crate::primitives::make_cube;
+
+fn bounds(mesh: &Mesh) -> ([f32; 3], [f32; 3]) {
+    let g = &mesh.geom;
+    let range = |c: &[f32]| c.iter().fold((f32::MAX, f32::MIN), |(lo, hi), &v| (lo.min(v), hi.max(v)));
+    let (x, y, z) = (range(&g.px), range(&g.py), range(&g.pz));
+    ([x.0, y.0, z.0], [x.1, y.1, z.1])
+}
+
+fn assert_bounds(mesh: &Mesh, min: [f32; 3], max: [f32; 3]) {
+    let found = bounds(mesh);
+    let near = |a: [f32; 3], b: [f32; 3]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-4);
+    assert!(near(found.0, min) && near(found.1, max), "{found:?} instead of {:?}", (min, max));
+}
+
+/// Positive when the faces point outwards.
+fn volume(mesh: &Mesh) -> f32 {
+    let g = &mesh.geom;
+    let p = |v: u32| [g.px[v as usize], g.py[v as usize], g.pz[v as usize]];
+    let six = |t: &[u32]| {
+        let (a, b, c) = (p(t[0]), p(t[1]), p(t[2]));
+        a[0] * (b[1] * c[2] - b[2] * c[1]) + a[1] * (b[2] * c[0] - b[0] * c[2]) + a[2] * (b[0] * c[1] - b[1] * c[0])
+    };
+    g.tri_indices.chunks_exact(3).map(six).sum::<f32>() / 6.0
+}
+
+fn slots(mesh: &Mesh) -> Vec<u32> {
+    let slots = mesh.attrs.get_u32(AttrDomain::Face, semantic::MATERIAL_SLOT).expect("material slots");
+    mesh.geom.tri_to_face.iter().map(|&f| slots[f as usize]).collect()
+}
+
+fn glb(json: &str, bin: &[u8]) -> Vec<u8> {
+    let mut json = json.as_bytes().to_vec();
+    json.resize(json.len().next_multiple_of(4), b' ');
+    let mut out = b"glTF\x02\0\0\0".to_vec();
+    out.extend(((28 + json.len() + bin.len()) as u32).to_le_bytes());
+    out.extend((json.len() as u32).to_le_bytes());
+    out.extend(b"JSON");
+    out.extend(json);
+    out.extend((bin.len() as u32).to_le_bytes());
+    out.extend(b"BIN\0");
+    out.extend(bin);
+    out
+}
+
+fn json_of(glb: &[u8]) -> Json {
+    let length = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+    JsonParser { b: &glb[20..20 + length], i: 0, depth: 0 }.parse_val().unwrap()
+}
+
+/// A right-angled triangle in the ground plane, then a list of further accessors.
+fn triangle_glb(nodes: &str, meshes: &str, more: &str, data: &[u8]) -> Vec<u8> {
+    let mut bin: Vec<u8> = [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0].iter().flat_map(|v| v.to_le_bytes()).collect();
+    bin.extend(data);
+    bin.resize(bin.len().next_multiple_of(4) + 64, 0x7f);
+    let json = format!(
+        r#"{{"asset":{{"version":"2.0"}},"scene":0,{nodes},{meshes},
+        "bufferViews":[{{"buffer":0,"byteLength":36}},{{"buffer":0,"byteOffset":36,"byteLength":{}}}],
+        "accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}}{more}]}}"#,
+        data.len()
+    );
+    glb(&json, &bin)
+}
+
+#[test]
+fn glb_reads_every_part_where_its_nodes_put_it() {
+    let nodes = r#""scenes":[{"nodes":[0,3]}],"nodes":[
+        {"scale":[2,2,2],"children":[1,2]},
+        {"mesh":0,"translation":[1,0,0]},
+        {"mesh":1,"rotation":[0,0,0.70710678,0.70710678]},
+        {"mesh":0,"matrix":[-1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,5,1]},
+        {"mesh":0,"translation":[100,0,0]}]"#;
+    let meshes = r#""materials":[{"name":"Skin"},{"name":"Eyes"}],"meshes":[
+        {"name":"Body","primitives":[{"attributes":{"POSITION":0},"material":0},{"attributes":{"POSITION":0},"material":1}]},
+        {"primitives":[{"attributes":{"POSITION":0}}]}]"#;
+    let mesh = import_glb_scene(&triangle_glb(nodes, meshes, "", &[])).unwrap().mesh;
+    assert_eq!(mesh.geom.tri_count(), 5, "the node outside the scene stays away");
+    assert_eq!(slots(&mesh), [0, 1, 2, 0, 1]);
+    assert_eq!(mesh.material_names, ["Skin", "Eyes", "Default"]);
+    assert_bounds(&mesh, [-2.0, 0.0, 0.0], [4.0, 2.0, 5.0]);
+    assert!(mesh.geom.nz.iter().all(|&n| n > 0.99), "a mirrored part keeps its outside");
+}
+
+#[test]
+fn glb_reads_whole_numbers_and_colours_without_alpha() {
+    let mut data: Vec<u8> = Vec::new();
+    for uv in [[0u16, 0], [65535, 0], [0, 65535]] {
+        data.extend(uv.iter().flat_map(|v| v.to_le_bytes()));
+    }
+    data.extend([255, 0, 55, 0, 0, 255, 0, 0, 0, 0, 255, 0]); // three bytes and a gap
+    let more = r#",{"bufferView":1,"componentType":5123,"normalized":true,"count":3,"type":"VEC2"},
+        {"bufferView":2,"componentType":5121,"normalized":true,"count":3,"type":"VEC3"}"#;
+    let meshes = r#""meshes":[{"primitives":[{"attributes":{"POSITION":0,"TEXCOORD_0":1,"COLOR_0":2}}]}]"#;
+    let file = triangle_glb(r#""nodes":[{"mesh":0}]"#, meshes, more, &data);
+    let length = u32::from_le_bytes(file[12..16].try_into().unwrap()) as usize;
+    let json = std::str::from_utf8(&file[20..20 + length]).unwrap();
+    let json = json.replace(r#""byteLength":24}]"#, r#""byteLength":12},{"buffer":0,"byteOffset":48,"byteLength":12,"byteStride":4}]"#);
+    let mesh = import_glb_scene(&glb(&json, &file[28 + length..])).unwrap().mesh;
+    assert_eq!(mesh.attrs.uv0_vertex().unwrap(), [[0.0, 1.0], [1.0, 1.0], [0.0, 0.0]]);
+    let colors = mesh.attrs.color0_vertex().unwrap();
+    assert!([colors[0][0], colors[0][3], colors[1][1]].iter().all(|c| (c - 1.0).abs() < 1e-5), "{colors:?}");
+    assert!((colors[0][2] - linear_to_srgb(55.0 / 255.0)).abs() < 1e-4, "{}", colors[0][2]);
+}
+
+fn linear_to_srgb(c: f32) -> f32 {
+    crate::material_graph::linear_to_srgb(c)
+}
+
+#[test]
+fn glb_strips_and_fans_become_triangles() {
+    let data: Vec<u8> = [0u8, 1, 2, 1].to_vec();
+    let more = r#",{"bufferView":1,"componentType":5121,"count":4,"type":"SCALAR"}"#;
+    for (mode, triangles) in [(5, [0, 1, 2, 2, 1, 1]), (6, [0, 1, 2, 0, 2, 1])] {
+        let meshes = format!(r#""meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}},"indices":1,"mode":{mode}}}]}}]"#);
+        let mesh = import_glb_scene(&triangle_glb(r#""nodes":[{"mesh":0}]"#, &meshes, more, &data)).unwrap().mesh;
+        assert_eq!(mesh.geom.tri_indices, triangles, "mode {mode}");
+    }
+}
+
+#[test]
+fn glb_bones_are_where_the_turned_joints_are() {
+    // The hip is turned a quarter and lies at a hundredth of the size that the mesh is stored in.
+    let mut data: Vec<u8> = Vec::new();
+    data.extend([1u8, 0, 0, 0].repeat(3));
+    data.extend([255u8, 0, 0, 0].repeat(3));
+    let inverse = |t: [f32; 3]| [0.0f32, -100.0, 0.0, 0.0, 100.0, 0.0, 0.0, 0.0, 0.0, 0.0, 100.0, 0.0, t[0], t[1], t[2], 1.0];
+    // Two joints: the hip at 0 1 0 and the knee at 0 2 0, both turned by 90 degrees around Z.
+    for t in [[-100.0, 0.0, 0.0], [-200.0, 0.0, 0.0]] {
+        data.extend(inverse(t).iter().flat_map(|v| v.to_le_bytes()));
+    }
+    let more = r#",{"bufferView":1,"componentType":5121,"count":3,"type":"VEC4"},
+        {"bufferView":1,"byteOffset":12,"componentType":5121,"normalized":true,"count":3,"type":"VEC4"},
+        {"bufferView":1,"byteOffset":24,"componentType":5126,"count":2,"type":"MAT4"}"#;
+    // The knee comes first in the list of joints.
+    let nodes = r#""nodes":[
+        {"scale":[0.01,0.01,0.01],"children":[1,3]},
+        {"name":"Hip","translation":[0,100,0],"rotation":[0,0,0.70710678,0.70710678],"children":[2]},
+        {"name":"Knee","translation":[100,0,0]},
+        {"mesh":0,"skin":0,"translation":[7,7,7]}],"scenes":[{"nodes":[0]}],
+        "skins":[{"joints":[2,1],"inverseBindMatrices":3}]"#;
+    let meshes = r#""meshes":[{"primitives":[{"attributes":{"POSITION":0,"JOINTS_0":1,"WEIGHTS_0":2}}]}]"#;
+    let mut file = triangle_glb(nodes, meshes, more, &data);
+    // The matrices belong to the joints in the order of the list.
+    let start = file.len() - 64 - 128;
+    let (hip, knee) = (file[start..start + 64].to_vec(), file[start + 64..start + 128].to_vec());
+    file[start..start + 64].copy_from_slice(&knee);
+    file[start + 64..start + 128].copy_from_slice(&hip);
+
+    let asset = import_glb_scene(&file).unwrap();
+    let bones = asset.skeleton.unwrap().bones;
+    assert_eq!((bones[0].name.as_str(), bones[1].name.as_str(), bones[1].parent), ("Hip", "Knee", Some(0)));
+    for (bone, at) in bones.iter().zip([[0.0, 1.0, 0.0], [0.0, 2.0, 0.0]]) {
+        assert!(bone.head.iter().zip(at).all(|(a, b)| (a - b).abs() < 1e-5), "{} is at {:?}", bone.name, bone.head);
+    }
+    assert!((bones[0].tail[1] - 2.0).abs() < 1e-5, "a bone reaches to the next one");
+    assert_bounds(&asset.mesh, [0.0; 3], [1.0, 1.0, 0.0]);
+    let Some(AttrColumn::U16x4(joints)) = asset.mesh.attrs.get(AttrDomain::Vertex, semantic::SKIN_INDICES4) else { panic!() };
+    assert_eq!(joints[0][0], 0, "the second joint of the list is the first bone");
+}
+
+#[test]
+fn glb_writes_linear_colours_and_none_beside_a_painted_texture() {
+    let mut cube = make_cube(1.0);
+    let colors = vec![[0.5, 0.5, 1.0, 0.25]; cube.geom.vertex_count()];
+    cube.attrs.set_column(AttrDomain::Vertex, semantic::COLOR0, AttrColumn::Vec4(colors));
+    let file = export_glb_scene(&cube, None, &[]);
+    let json = json_of(&file);
+    let attributes = |json: &Json| json.get("meshes").unwrap().as_arr().unwrap()[0].get("primitives").unwrap().as_arr().unwrap()[0].get("attributes").unwrap().clone();
+    let accessor = attributes(&json).get("COLOR_0").and_then(Json::as_usize).unwrap();
+    let data = gltf_read::Accessors {
+        views: json.get("bufferViews").unwrap().as_arr().unwrap(),
+        accessors: json.get("accessors").unwrap().as_arr().unwrap(),
+        bin: &file[28 + u32::from_le_bytes(file[12..16].try_into().unwrap()) as usize..],
+    };
+    let written = data.floats(accessor, 4).unwrap();
+    assert!((written[0] - 0.214).abs() < 1e-3 && written[2] == 1.0 && written[3] == 0.25, "{:?}", &written[..4]);
+    let back = import_glb_scene(&file).unwrap().mesh;
+    assert!((back.attrs.color0_vertex().unwrap()[0][0] - 0.5).abs() < 1e-5);
+
+    let painted = export_glb_scene_with_pbr(&cube, None, &[], Some(&PbrTextureSet::new(4, 4)), false);
+    assert!(attributes(&json_of(&painted)).get("COLOR_0").is_none(), "viewers would multiply the two");
+}
+
+#[test]
+fn glb_keeps_the_edges_between_coloured_faces() {
+    let mut cube = make_cube(1.0);
+    let color = |t: usize| [(t / 2) as f32 / 6.0, 1.0, 0.0, 1.0];
+    let corners: Vec<_> = (0..cube.geom.tri_count()).flat_map(|t| [color(t); 3]).collect();
+    assert!(cube.set_corner_colors(corners));
+    let back = import_glb_scene(&export_glb_scene(&cube, None, &[])).unwrap().mesh;
+    let colors = back.attrs.color0_vertex().unwrap();
+    for (corner, &v) in back.geom.tri_indices.iter().enumerate() {
+        assert!((colors[v as usize][0] - color(corner / 3)[0]).abs() < 1e-4, "corner {corner}");
+    }
+}
+
+const FBX_SCENE: &str = r#"; FBX 7.4.0 project file
+; ----------------------------------------------------
+FBXHeaderExtension:  {
+	FBXVersion: 7400
+	Creator: "Maker; of {things}"
+}
+GlobalSettings:  {
+	Properties70:  {
+		P: "UpAxis", "int", "Integer", "",2
+		P: "UnitScaleFactor", "double", "Number", "",1
+	}
+}
+Objects:  {
+	Geometry: 10, "Geometry::", "Mesh" {
+		Vertices: *12 {
+			a: 0,0,0,100,0,0,
+0,100,0,0,0,1e2
+		} 
+		PolygonVertexIndex: *12 {
+			a: 0,2,-2,0,1,-4,0,3,-3,1,2,-4
+		}
+		LayerElementMaterial: 0 {
+			MappingInformationType: "ByPolygon"
+			Materials: *4 {
+				a: 0,1,0,1
+			}
+		}
+	}
+	Model: 20, "Model::Left", "Mesh" {
+		Properties70:  {
+			P: "Lcl Translation", "Lcl Translation", "", "A",1000,0,0
+			P: "RotationPivot", "Vector3D", "Vector", "",100,0,0
+			P: "Lcl Rotation", "Lcl Rotation", "", "A",0,0,180
+		}
+		Shading: Y
+		Culling: "CullingOff"
+	}
+	Model: 21, "Model::Right", "Mesh" {
+		Properties70:  {
+			P: "Lcl Scaling", "Lcl Scaling", "", "A",-1,1,1
+		}
+	}
+	Material: 30, "Material::Glass", "" {
+	}
+	Material: 31, "Material::Steel", "" {
+	}
+}
+Connections:  {
+	;Model::Left, Model::RootNode
+	C: "OO",20,0
+	C: "OO",21,0
+	C: "OO",10,20
+	C: "OO",10,21
+	C: "OO",30,20
+	C: "OO",31,20
+	C: "OO",31,21
+	C: "OO",30,21
+}
+"#;
+
+#[test]
+fn fbx_text_and_binary_place_every_object_in_meters() {
+    let mut binary = FBX_BIN_MAGIC.to_vec();
+    binary.extend(7400u32.to_le_bytes());
+    fbx_text::read(FBX_SCENE).unwrap().iter().for_each(|node| fbx_write_node(&mut binary, node, true));
+    binary.extend([0; 13]);
+    for file in [FBX_SCENE.as_bytes(), &binary] {
+        let mesh = import_fbx_auto(file).unwrap().mesh;
+        assert_eq!(mesh.geom.tri_count(), 8, "both objects show the one geometry");
+        // Left turns around its pivot at 1 0 0 and moves by 10: x from 11 to 12. Right is mirrored: x from -1 to 0.
+        assert_bounds(&mesh, [-1.0, 0.0, -1.0], [12.0, 1.0, 1.0]);
+        assert!((volume(&mesh) - 2.0 / 6.0).abs() < 1e-4, "volume {}", volume(&mesh));
+        assert_eq!(mesh.material_names, ["Glass", "Steel"]);
+        assert_eq!(slots(&mesh), [0, 1, 0, 1, 1, 0, 1, 0], "each object has its own list of materials");
+    }
+}
+
+#[test]
+fn fbx_uses_the_order_of_rotation_and_both_kinds_of_pivots() {
+    let property = |name: &str, values: &[f64]| {
+        let mut props = vec![FbxProp::Str(name.into())];
+        props.extend(values.iter().map(|&v| FbxProp::F64(v)));
+        FbxNode { name: "P".into(), props, children: Vec::new() }
+    };
+    let matrix = |list: &[(&str, &[f64])]| {
+        let mut transform = FbxTransform::default();
+        list.iter().for_each(|(name, values)| transform.read(&property(name, values)));
+        transform.matrix()
+    };
+    let close = |a: [f32; 3], b: [f32; 3]| assert!(a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-5), "{a:?} instead of {b:?}");
+    let turn: (&str, &[f64]) = ("Lcl Rotation", &[90.0, 0.0, 90.0]);
+    close(mat4_point(&matrix(&[turn]), [0.0, 1.0, 0.0]), [0.0, 0.0, 1.0]);
+    close(mat4_point(&matrix(&[turn, ("RotationOrder", &[5.0])]), [0.0, 1.0, 0.0]), [-1.0, 0.0, 0.0]);
+    let scale: (&str, &[f64]) = ("Lcl Scaling", &[2.0, 1.0, 1.0]);
+    close(mat4_point(&matrix(&[scale, ("ScalingPivot", &[1.0, 0.0, 0.0])]), [2.0, 0.0, 0.0]), [3.0, 0.0, 0.0]);
+    close(mat4_point(&matrix(&[scale, ("ScalingOffset", &[0.0, 4.0, 0.0])]), [2.0, 0.0, 0.0]), [4.0, 4.0, 0.0]);
+    let post: (&str, &[f64]) = ("PostRotation", &[0.0, 0.0, 90.0]);
+    close(mat4_point(&matrix(&[("PreRotation", &[0.0, 0.0, 90.0]), post]), [1.0, 2.0, 3.0]), [1.0, 2.0, 3.0]);
+}
+
+/// A cube on two bones, with two materials.
+fn rigged_cube() -> (Mesh, Skeleton) {
+    let mut cube = make_cube(2.0);
+    cube.name = "Cube.001".into();
+    cube.uv_smart_project(1.0, 0.02);
+    cube.ensure_topology();
+    cube.material_names = vec!["Skin".into(), "Eyes".into()];
+    let faces = cube.topo.as_ref().unwrap().face_alive.len();
+    attach_face_slots(&mut cube, (0..faces as u32).map(|f| f % 2).collect());
+    let mut skeleton = Skeleton::new("2 Rig");
+    let hip = skeleton.add_bone("Hip.L", None, [0.0, -1.0, 0.0], [0.0; 3], 0.0);
+    skeleton.add_bone("Knee", Some(hip), [0.0, 0.5, 0.0], [0.0, 1.0, 0.0], 0.0);
+    let vertices = cube.geom.vertex_count();
+    let bones = (0..vertices).map(|v| if cube.geom.py[v] > 0.0 { [1, 0, 0, 0] } else { [0; 4] }).collect();
+    cube.attrs.set_column(AttrDomain::Vertex, semantic::SKIN_INDICES4, AttrColumn::U16x4(bones));
+    cube.attrs.set_column(AttrDomain::Vertex, semantic::SKIN_WEIGHTS4, AttrColumn::Vec4(vec![[1.0, 0.0, 0.0, 0.0]; vertices]));
+    (cube, skeleton)
+}
+
+fn assert_same_rig(asset: &SceneAsset, skeleton: &Skeleton) {
+    let bones = &asset.skeleton.as_ref().expect("skeleton").bones;
+    assert_eq!(bones.len(), skeleton.bones.len());
+    for (a, b) in bones.iter().zip(&skeleton.bones) {
+        assert_eq!(a.parent, b.parent);
+        assert!(a.head.iter().zip(b.head).all(|(a, b)| (a - b).abs() < 1e-5), "{:?} instead of {:?}", a.head, b.head);
+    }
+}
+
+#[test]
+fn fbx_files_have_settings_an_object_and_its_connections() {
+    let (cube, skeleton) = rigged_cube();
+    let text = export_fbx_ascii(&cube, Some(&skeleton));
+    let nodes = fbx_text::read(&text).unwrap();
+    for needed in ["FBXHeaderExtension", "GlobalSettings", "Definitions", "Objects", "Connections"] {
+        assert!(nodes.iter().any(|n| n.name == needed), "no {needed}");
+    }
+    for file in [text.into_bytes(), export_fbx_binary(&cube, Some(&skeleton))] {
+        let asset = import_fbx_auto(&file).unwrap();
+        assert_bounds(&asset.mesh, [-1.0; 3], [1.0; 3]);
+        assert_eq!(asset.mesh.material_names, cube.material_names);
+        assert_eq!(slots(&asset.mesh), slots(&cube));
+        for (a, b) in asset.mesh.extract_triangle_uvs().iter().zip(cube.extract_triangle_uvs()) {
+            assert!((a[0] - b[0]).abs() < 1e-5 && (a[1] - b[1]).abs() < 1e-5);
+        }
+        assert_same_rig(&asset, &skeleton);
+        let Some(AttrColumn::U16x4(bones)) = asset.mesh.attrs.get(AttrDomain::Vertex, semantic::SKIN_INDICES4) else { panic!("no weights") };
+        assert!((0..cube.geom.vertex_count()).all(|v| bones[v][0] == u16::from(cube.geom.py[v] > 0.0)));
+    }
+}
+
+#[test]
+fn fbx_files_from_before_the_settings_were_written_stay_in_meters() {
+    let cut = |text: &str, name: &str| {
+        let start = text.find(&format!("\n{name}: ")).unwrap() + 1;
+        let end = start + text[start..].find("\n}\n").unwrap() + 3;
+        format!("{}{}", &text[..start], &text[end..])
+    };
+    let text = cut(&cut(&export_fbx_ascii(&make_cube(2.0), None), "GlobalSettings"), "Connections");
+    assert_bounds(&import_fbx_ascii(&text).unwrap().mesh, [-1.0; 3], [1.0; 3]);
+}
+
+const USD_SCENE: &str = r#"#usda 1.0
+(
+    "Two parts" # a note
+    metersPerUnit = 0.01
+    upAxis = "Z"
+)
+
+class "_Prototype" { def Mesh "Unseen" { int[] faceVertexCounts = [3] } }
+
+def Xform "Root" (
+    prepend apiSchemas = ["X"]
+    customData = { string note = "def Mesh \"No\" {" }
+)
+{
+    double3 xformOp:translate = (0, 0, 100)
+    uniform token[] xformOpOrder = ["xformOp:translate"]
+
+    def Mesh "Plain"
+    {
+        int[] faceVertexCounts = [3]
+        int[] faceVertexIndices = [0, 1, 2]
+        point3f[] points = [(0, 0, 0), (100, 0, 0), (0, 100, 0)]
+        rel material:binding = </Root/Red>
+    }
+
+    def Mesh "Mapped" (active = true)
+    {
+        uniform token orientation = "leftHanded"
+        int[] faceVertexCounts = [4, 3]
+        int[] faceVertexIndices = [0, 3, 2, 1, 0, 1, 2]
+        point3f[] points.timeSamples = { 0: [(0, 0, 0), (100, 0, 0), (100, 100, 0), (0, 100, 0)], 1: [] }
+        texCoord2f[] primvars:UVMap = [(0, 0), (1, 0), (1, 1), (0, 1)] (
+            interpolation = "faceVarying"
+        )
+        int[] primvars:UVMap:indices = [0, 3, 2, 1, 3, 3, 3]
+        float3 xformOp:rotateXYZ = (0, 0, 90)
+        float3 xformOp:scale = (2, 1, 1)
+        float3 xformOp:translate:pivot = (100, 0, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate:pivot", "xformOp:rotateXYZ", "xformOp:scale", "!invert!xformOp:translate:pivot"]
+
+        def GeomSubset "Lid" { int[] indices = [1]
+            rel material:binding = </Root/Blue> }
+    }
+
+    def Mesh "Off" (
+        active = false
+    )
+    {
+        int[] faceVertexCounts = [3]
+        int[] faceVertexIndices = [0, 1, 2]
+        point3f[] points = [(0, 0, 0), (9000, 0, 0), (0, 9000, 0)]
+    }
+}
+"#;
+
+#[test]
+fn usd_reads_every_mesh_in_meters_with_y_up() {
+    let mesh = import_usda(USD_SCENE).unwrap().mesh;
+    assert_eq!(mesh.geom.tri_count(), 4);
+    assert_eq!(mesh.material_names, ["Red", "Blue", "Default"]);
+    assert_eq!(slots(&mesh), [0, 2, 2, 1]);
+    // Mapped: scaled along X to -1..1 around the pivot at 1, then turned, so it is 0..1 wide and 0..2 deep.
+    assert_bounds(&mesh, [0.0, 1.0, -1.0], [1.0, 1.0, 2.0]);
+    assert!(mesh.geom.ny[0] > 0.99, "up in the file is up in the scene");
+    let uvs = mesh.extract_triangle_uvs();
+    assert_eq!(uvs[..3], [[0.0; 2]; 3], "a mesh without UVs does not take those of the next");
+    let quad = &mesh.geom.tri_indices[3..9];
+    for (uv, &v) in uvs[3..9].iter().zip(quad) {
+        assert_eq!(*uv, [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]][v as usize - 3]);
+    }
+    assert_eq!(uvs[9..], [[0.0, 1.0]; 3]);
+}
+
+#[test]
+fn usd_files_have_valid_names_and_are_no_subdivision_cages() {
+    let (cube, skeleton) = rigged_cube();
+    let text = export_usda(&cube, Some(&skeleton));
+    assert!(text.contains("def Mesh \"Cube_001\"") && text.contains("def Skeleton \"_2_Rig\""), "{}", &text[..300]);
+    assert!(text.contains("uniform token subdivisionScheme = \"none\""));
+    assert!(text.contains("\"Hip_L\", \"Hip_L/Knee\""));
+    let asset = import_usda(&text).unwrap();
+    assert_bounds(&asset.mesh, [-1.0; 3], [1.0; 3]);
+    assert_same_rig(&asset, &skeleton);
+}
+
+#[test]
+fn damaged_text_files_end_in_an_error() {
+    for (text, step) in [(FBX_SCENE, 7), (USD_SCENE, 7)] {
+        for end in (0..text.len()).step_by(step) {
+            let _ = (import_fbx_ascii(&text[..end]), import_usda(&text[..end]));
+        }
+    }
+    assert!(import_usda(&"def Xform \"a\" {".repeat(5000)).is_err());
+    assert!(import_fbx_ascii(&"a: {".repeat(5000)).is_err());
+    let loops = r#""scenes":[{"nodes":[0,1]}],"nodes":[{"children":[1]},{"mesh":0,"children":[0]}]"#;
+    let meshes = r#""meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}]"#;
+    assert_eq!(import_glb_scene(&triangle_glb(loops, meshes, "", &[])).unwrap().mesh.geom.tri_count(), 1);
+}
+
+#[test]
+fn obj_keeps_uvs_and_materials() {
+    let text = "mtllib a.mtl\nv 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nv 2 0 0\nv 2 1 0\nvt 0 0\nvt .5 0\nvt .5 1\nvt 0 1\nvt 0.6 0.1\n\
+        f 1 2 3\nusemtl Red paint\nf 1/1/1 2/2/1 3/3/1 4/4/1\nusemtl Blue\nf 2/-1 5/2 6/3 3/4\nusemtl Red paint\nf 1//1 2//1 3//1\n";
+    let mesh = crate::io::import_obj("a", text).unwrap();
+    assert_eq!(mesh.material_names, ["Red paint", "Blue", "Default"]);
+    assert_eq!(slots(&mesh), [2, 0, 0, 1, 1, 0]);
+    let uvs = mesh.extract_triangle_uvs();
+    for t in 0..mesh.geom.tri_count() {
+        for c in t * 3..t * 3 + 3 {
+            let expected = match (mesh.geom.tri_to_face[t], mesh.geom.tri_indices[c]) {
+                (1, 0) => [0.0, 0.0],
+                (1, 1) | (2, 4) => [0.5, 0.0],
+                (1, 2) | (2, 5) => [0.5, 1.0],
+                (1, 3) | (2, 2) => [0.0, 1.0],
+                (2, 1) => [0.6, 0.1],
+                _ => [0.0, 0.0],
+            };
+            assert_eq!(uvs[c], expected, "triangle {t}");
+        }
+    }
+}
+
+#[test]
+fn stl_is_in_millimeters_with_z_up_and_keeps_detail_at_any_size() {
+    let binary = |scale: f32| {
+        let corners = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 2.0]];
+        let mut out = vec![0; 80];
+        out.extend(4u32.to_le_bytes());
+        for t in [[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]] {
+            out.extend([0; 12]);
+            t.iter().flat_map(|&c| corners[c]).for_each(|v: f32| out.extend((v * scale).to_le_bytes()));
+            out.extend([0; 2]);
+        }
+        out
+    };
+    // From a grain of dust to a mountain range.
+    for scale in [1e-6, 0.01, 50.0, 1e9] {
+        let mesh = crate::io::import_stl_auto("a", &binary(scale)).unwrap();
+        assert_eq!((mesh.geom.vertex_count(), mesh.geom.tri_count()), (4, 4), "at {scale}");
+        let (min, max) = bounds(&mesh);
+        let size = scale / 1000.0;
+        assert!((max[1] / size - 2.0).abs() < 1e-5 && (min[2] / size + 1.0).abs() < 1e-5, "{min:?} {max:?} at {scale}");
+        let written = crate::io::export_stl_binary(&mesh.geom);
+        let number = |at: usize| f32::from_le_bytes(written[at..at + 4].try_into().unwrap());
+        let top = (0..12).map(|c| number(84 + c / 3 * 50 + 12 + c % 3 * 12 + 8)).fold(0.0, f32::max);
+        assert!((top / (2.0 * scale) - 1.0).abs() < 1e-5, "{top} at {scale}");
+    }
+}
