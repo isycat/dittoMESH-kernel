@@ -1053,6 +1053,16 @@ int32_t dm_mat_stack_dirty_rect(const DmMaterialStack* stack, uint32_t* out_rect
 const uint32_t* dm_mesh_tri_to_face(const DmScene* scene, DmMeshId mesh_id, uint32_t* out_count);
 int32_t dm_mat_stack_set_fill_values(DmMaterialStack* stack, uint32_t layer_id, float r, float g, float b, float a, float metallic, float roughness, float height, float em_r, float em_g, float em_b);
 int32_t dm_mat_stack_set_fill_pbr_maps(DmMaterialStack* stack, uint32_t layer_id, uint32_t tex_w, uint32_t tex_h, const int32_t* base_argb, const int32_t* aorm_argb, const int32_t* emissive_argb);
+/* For a mesh with several materials: notes what a Fill layer that was just added shows on the faces of material `slot`.
+   normal_argb holds tangent normals with green along V. Every pointer but base_argb may be null. The notes hold until
+   the next step of the history: joining them or a remesh makes one set of maps of them. Returns 1 when noted. */
+int32_t dm_mat_stack_set_slot_maps(DmMaterialStack* stack, uint32_t layer_id, uint32_t slot, uint32_t tex_w, uint32_t tex_h, const int32_t* base_argb, const int32_t* aorm_argb, const int32_t* emissive_argb, const int32_t* normal_argb);
+/* Makes one set of maps of the noted ones if every material has its own place in the UV square. Returns 0 when materials
+   share texels: a remesh with this stack still gives each its own maps, but until then the layers show one in place of
+   the others. */
+int32_t dm_mat_stack_join_slot_maps(DmMaterialStack* stack, const DmScene* scene, DmMeshId mesh_id);
+/* Returns 1 while the layers show one material in place of others. */
+int32_t dm_mat_stack_has_slot_maps(const DmMaterialStack* stack);
 /* For a fill layer with maps: the edge of its maps in the low 32 bits, and the edge that would match the detail
    of the texture set in the high 32 bits. 0 for any other layer. */
 uint64_t dm_mat_stack_fill_map_detail(DmMaterialStack* stack, uint32_t layer_id);

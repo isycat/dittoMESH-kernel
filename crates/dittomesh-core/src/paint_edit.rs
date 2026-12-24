@@ -33,6 +33,12 @@ impl MaterialLayerStack {
         copy.forgotten_edits = 0;
         copy.cleared_redo = None;
         copy.open_edit = None;
+        let step = self.history_position();
+        copy.slot_maps = copy.slot_maps.filter(|slots| slots.step == step).map(|slots| {
+            let mut slots = std::sync::Arc::unwrap_or_clone(slots);
+            slots.step = 0;
+            std::sync::Arc::new(slots)
+        });
         // What was worked out about the surface belongs to the other mesh.
         copy.uv_gutter_key = (0, 0, 0);
         copy.cached_tri_uvs_key = (0, 0, 0);

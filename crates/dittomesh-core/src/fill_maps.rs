@@ -21,7 +21,18 @@ pub struct PackedPbrMaps {
     pub(crate) aorm: Vec<u32>,
     /// `0x__RRGGBB`, linear. Empty without a glow.
     pub(crate) emissive: Vec<u32>,
+    /// Tangent normals, `0x__XXYYZZ` with green along V. Empty for a smooth surface.
+    pub(crate) normal: Vec<u32>,
 }
+
+/// The planes of [`PackedPbrMaps`] with the texel that stands for nothing in each: mid grey; half
+/// height, no occlusion, half rough, no metal; no glow; straight up.
+pub(crate) type PackedPlane = (fn(&PackedPbrMaps) -> &Vec<u32>, u32);
+pub(crate) const BASE_PLANE: PackedPlane = (|maps| &maps.base, 0x0080_8080);
+pub(crate) const AORM_PLANE: PackedPlane = (|maps| &maps.aorm, 0x80FF_8000);
+pub(crate) const EMISSIVE_PLANE: PackedPlane = (|maps| &maps.emissive, 0);
+pub(crate) const NORMAL_PLANE: PackedPlane = (|maps| &maps.normal, FLAT_NORMAL);
+const FLAT_NORMAL: u32 = 0x0080_80FF;
 
 /// The source maps of a Fill layer.
 #[derive(Debug, Clone)]
@@ -73,7 +84,18 @@ impl PackedPbrMaps {
             base: copy(base),
             aorm: aorm.map(copy).unwrap_or_default(),
             emissive: lit.map(copy).unwrap_or_default(),
+            normal: Vec::new(),
         })
+    }
+
+    /// These maps with a normal map of the same size. Returns nothing when the length doesn't fit.
+    pub fn with_normals(mut self, normal: &[i32]) -> Option<Self> {
+        if normal.len() != self.base.len() {
+            return None;
+        }
+        let bumpy = normal.iter().any(|&px| px as u32 & 0x00FF_FFFF != FLAT_NORMAL);
+        self.normal = if bumpy { normal.iter().map(|&px| px as u32).collect() } else { Vec::new() };
+        Some(self)
     }
 
     pub fn to_pbr(&self) -> PbrTextureSet {
@@ -86,6 +108,9 @@ impl PackedPbrMaps {
             set.height.data[i] = texel.height;
             set.ao.data[i] = texel.ao;
             set.emissive.data[i] = texel.emissive;
+        }
+        if !self.normal.is_empty() {
+            set.normal = Tex2D { width: self.width, height: self.height, data: (0..self.normal.len()).map(|i| self.normal_at(i)).collect() };
         }
         set
     }
@@ -110,6 +135,28 @@ impl PackedPbrMaps {
     #[inline]
     fn emissive_at(&self, i: usize) -> [f32; 4] {
         self.emissive.get(i).map_or(PbrTextureSet::DEFAULT_EMISSIVE, |px| [byte(px >> 16), byte(px >> 8), byte(*px), 1.0])
+    }
+
+    #[inline]
+    fn normal_at(&self, i: usize) -> [f32; 4] {
+        self.normal.get(i).map_or(PbrTextureSet::DEFAULT_NORMAL, |px| [byte(px >> 16), byte(px >> 8), byte(*px), 1.0])
+    }
+
+    /// The normal, bilinear and wrapping. Straight up without a normal map.
+    fn sample_normal(&self, u: f32, v: f32, edge_blend: f32) -> [f32; 4] {
+        if self.normal.is_empty() {
+            return PbrTextureSet::DEFAULT_NORMAL;
+        }
+        let [normal] = sample_seamless(u, v, edge_blend, |u, v| {
+            let (left, right, tx) = neighbors(u, self.width);
+            let (top, bottom, ty) = neighbors(v, self.height);
+            let (upper, lower) = (top * self.width as usize, bottom * self.width as usize);
+            if tx == 0.0 && ty == 0.0 {
+                return [self.normal_at(upper + left)];
+            }
+            [bilinear([upper + left, upper + right, lower + left, lower + right].map(|i| self.normal_at(i)), tx, ty)]
+        });
+        normal
     }
 
     /// Bilinear and wrapping, like [`Tex2D::sample_wrap`].
@@ -279,7 +326,10 @@ impl FillMaps {
     #[inline]
     fn sample(&self, u: f32, v: f32, edge_blend: f32) -> FillTexel {
         match self {
-            Self::Packed(maps) => expand(sample_seamless(u, v, edge_blend, |u, v| maps.sample_wrap(u, v))),
+            Self::Packed(maps) => FillTexel {
+                normal: maps.sample_normal(u, v, edge_blend),
+                ..expand(sample_seamless(u, v, edge_blend, |u, v| maps.sample_wrap(u, v)))
+            },
             Self::Float(set) => {
                 let at = |tex: &Tex2D| sample_seamless(u, v, edge_blend, |u, v| [tex.sample_wrap(u, v)])[0];
                 let or = |tex: &Tex2D, blank| if tex.data.is_empty() { blank } else { at(tex) };
@@ -426,8 +476,9 @@ impl<'a> FillSampler<'a> {
     }
 
     /// Samples the `len` texels from column `x0` of row `y` on, into one lane per channel:
-    /// red, green, blue, AO, roughness, metallic, height, and the glow's red, green and blue.
-    pub fn row(&self, y: usize, x0: usize, len: usize, mut out: [&mut Lane; 10]) {
+    /// red, green, blue, AO, roughness, metallic, height, and the glow's red, green and blue. `normal`
+    /// is left as it is by maps without normals.
+    pub fn row(&self, y: usize, x0: usize, len: usize, mut out: [&mut Lane; 10], normal: [&mut Lane; 3]) {
         let FillMaps::Packed(maps) = self.maps else { return };
         let (tw, th) = self.tile;
         let tile_y = y % th;
@@ -450,6 +501,12 @@ impl<'a> FillSampler<'a> {
         }
         for (lane, glow) in out[7..].iter_mut().zip(self.emissive) {
             lane.iter_mut().for_each(|value| *value += glow);
+        }
+        if !maps.normal.is_empty() {
+            for s in 0..len {
+                let texel = maps.sample_normal(u[s], v[s], self.edge_blend);
+                (normal[0][s], normal[1][s], normal[2][s]) = (texel[0], texel[1], texel[2]);
+            }
         }
     }
 

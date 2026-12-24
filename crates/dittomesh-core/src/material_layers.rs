@@ -1516,6 +1516,24 @@ impl RecordedPaintStroke {
     }
 }
 
+/// Maps for each material slot of a mesh. Materials usually share the UV square, so the maps cannot be one
+/// texture before the mesh has a layout in which every face has its own place.
+#[derive(Debug, Clone)]
+pub(crate) struct SlotMaps {
+    /// The Fill layer that shows them.
+    pub layer: u32,
+    /// They hold while the history of the stack is at this step.
+    pub step: u64,
+    pub maps: std::collections::BTreeMap<u32, PackedPbrMaps>,
+}
+
+impl SlotMaps {
+    /// What the faces of a slot show. One without maps shows those of the first.
+    pub fn of(&self, slot: u32) -> Option<&PackedPbrMaps> {
+        self.maps.get(&slot).or_else(|| self.maps.values().next())
+    }
+}
+
 /// Complete Photoshop / Substance Painter / Substance Designer Layered PBR Material Stack
 /// with **16-bit/32-bit HDR color depths**, **ACEScg/Rec.2020/sRGB color spaces**, **Multi-Tile UDIMs**,
 /// **Face Group isolation/masking**, **3D cross-seam edge blending**, and **arbitrary Custom Channels**!
@@ -1546,6 +1564,8 @@ pub struct MaterialLayerStack {
     pub composite: Composite,
     /// Height-to-Normal strength applied when synthesizing tangent normals from composited Height.
     pub height_normal_strength: f32,
+    /// The maps that a new Fill layer has for the material slots of the mesh, until they are one.
+    pub(crate) slot_maps: Option<std::sync::Arc<SlotMaps>>,
     next_id: u32,
     /// Pending dirty rect `(x0, y0, x1, y1)` for O(dirty) sub-millisecond incremental compositing!
     pub dirty_rect: Option<[u32; 4]>,
@@ -1655,6 +1675,7 @@ impl MaterialLayerStack {
             mesh_maps: HashMap::new(),
             composite: Composite::new(w, h),
             height_normal_strength: 8.0,
+            slot_maps: None,
             next_id: 1,
             dirty_rect: Some([0, 0, w, h]),
             last_eval_rect: Some([0, 0, w, h]),
@@ -2818,6 +2839,16 @@ impl MaterialLayerStack {
         }
         let shared = find(&self.layers, &maps).unwrap_or_else(|| std::sync::Arc::new(maps));
         self.set_fill_maps(layer_id, Some(FillMaps::Packed(shared)))
+    }
+
+    /// Notes what a `Fill` layer shows on the faces of a material slot. Counts until the next step of the
+    /// history: [`Self::join_slot_maps`] or a remesh makes one set of maps of them.
+    pub fn set_slot_maps(&mut self, layer_id: u32, slot: u32, maps: PackedPbrMaps) {
+        let step = self.history_position();
+        let same = self.slot_maps.take().filter(|s| s.layer == layer_id && s.step == step);
+        let mut slots = same.map_or_else(|| SlotMaps { layer: layer_id, step, maps: Default::default() }, std::sync::Arc::unwrap_or_clone);
+        slots.maps.insert(slot, maps);
+        self.slot_maps = Some(std::sync::Arc::new(slots));
     }
 
     /// Edge of a `Fill` layer's square source maps, and the edge that gives every texel of the texture set

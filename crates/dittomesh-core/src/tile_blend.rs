@@ -556,7 +556,7 @@ impl Piece {
         let sampler = fill_sampler(layer, view);
         let direct = sampler.as_ref().filter(|_| layer.filters.is_empty());
         if let Some(sampler) = direct.filter(|sampler| sampler.runs_on_rows()) {
-            // Packed maps have no normals.
+            // Packed maps without normals leave these as they are.
             let flat = || {
                 let mut source = Source::new();
                 source.planes[NORMAL..EMISSIVE].iter_mut().zip([0.5, 0.5, 1.0]).for_each(|(lane, value)| lane.fill(value));
@@ -567,8 +567,8 @@ impl Piece {
                 if mask.is_some_and(|mask| !mask.iter().any(|[shown]| *shown > FAINT)) {
                     return;
                 }
-                let [r, g, b, _, metallic, roughness, height, ao, _, _, _, er, eg, eb] = &mut source.planes;
-                sampler.row(span.y, span.x0, row.len, [r, g, b, ao, roughness, metallic, height, er, eg, eb]);
+                let [r, g, b, _, metallic, roughness, height, ao, nx, ny, nz, er, eg, eb] = &mut source.planes;
+                sampler.row(span.y, span.x0, row.len, [r, g, b, ao, roughness, metallic, height, er, eg, eb], [nx, ny, nz]);
                 source.weigh_evenly(&rules, mask, row.len);
                 row.blend(source, &rules);
             });

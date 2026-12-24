@@ -442,8 +442,8 @@ impl Codec for PackedPbrMaps {
     fn put(&self, out: &mut Vec<u8>) {
         self.width.put(out);
         self.height.put(out);
-        out.push(u8::from(!self.aorm.is_empty()) | u8::from(!self.emissive.is_empty()) << 1);
-        for map in [&self.base, &self.aorm, &self.emissive] {
+        out.push(u8::from(!self.aorm.is_empty()) | u8::from(!self.emissive.is_empty()) << 1 | u8::from(!self.normal.is_empty()) << 2);
+        for map in [&self.base, &self.aorm, &self.emissive, &self.normal] {
             out.extend(map.iter().flat_map(|px| px.to_le_bytes()));
         }
     }
@@ -452,7 +452,7 @@ impl Codec for PackedPbrMaps {
         let height = u32::get(r)?;
         let len = pixels(width, height)?;
         let present = u8::get(r)?;
-        if present > 3 {
+        if present > 7 {
             return Err(INVALID);
         }
         let mut map = |present: bool| -> Result<Vec<u32>> {
@@ -462,7 +462,7 @@ impl Codec for PackedPbrMaps {
             r.charge(len.saturating_mul(4))?;
             Ok(r.take(len * 4)?.chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect())
         };
-        Ok(Self { width, height, base: map(true)?, aorm: map(present & 1 != 0)?, emissive: map(present & 2 != 0)? })
+        Ok(Self { width, height, base: map(true)?, aorm: map(present & 1 != 0)?, emissive: map(present & 2 != 0)?, normal: map(present & 4 != 0)? })
     }
 }
 

@@ -4780,6 +4780,60 @@ pub unsafe extern "C" fn dm_mat_stack_set_fill_pbr_maps(
 })
 }
 
+/// Notes what a Fill layer that was just added shows on the faces of material `slot`, for a mesh with
+/// several materials. The maps are as in `dm_mat_stack_set_fill_pbr_maps`; `normal_argb` holds tangent
+/// normals with green along V. Every pointer but `base_argb` may be null. The notes hold until the next
+/// step of the history: `dm_mat_stack_join_slot_maps` or a remesh makes one set of maps of them.
+/// Returns 1 when noted.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn dm_mat_stack_set_slot_maps(
+    stack: *mut DmMaterialStack,
+    layer_id: u32,
+    slot: u32,
+    tex_w: u32,
+    tex_h: u32,
+    base_argb: *const i32,
+    aorm_argb: *const i32,
+    emissive_argb: *const i32,
+    normal_argb: *const i32,
+) -> i32 {
+    catch_ffi_panic("dm_mat_stack_set_slot_maps", 0, || {
+        let Some(stack) = (unsafe { stack.as_mut() }) else { return 0 };
+        let Some(mut maps) = (unsafe { packed_maps_from_argb_ptrs(tex_w, tex_h, base_argb, aorm_argb, emissive_argb) }) else { return 0 };
+        if !normal_argb.is_null() {
+            // SAFETY: the caller gives as many texels as behind `base_argb`.
+            let normal = unsafe { slice::from_raw_parts(normal_argb, tex_w as usize * tex_h as usize) };
+            let Some(bumpy) = maps.with_normals(normal) else { return 0 };
+            maps = bumpy;
+        }
+        stack.inner.set_slot_maps(layer_id, slot, maps);
+        1
+    })
+}
+
+/// Makes one set of maps of those that `dm_mat_stack_set_slot_maps` noted, if every material of the mesh
+/// has its own place in the UV square. Returns 1 when the layer shows the right material everywhere, and
+/// 0 when materials share texels: a remesh with this stack still gives each its own maps, but until
+/// then the layers show one material in place of the others.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mat_stack_join_slot_maps(stack: *mut DmMaterialStack, scene: *const DmScene, mesh_id: u64) -> i32 {
+    catch_ffi_panic("dm_mat_stack_join_slot_maps", 0, || {
+        let (Some(stack), Some(scene)) = (unsafe { stack.as_mut() }, unsafe { scene.as_ref() }) else { return 0 };
+        let Some(mesh) = scene.inner.get(mesh_id) else { return 0 };
+        i32::from(stack.inner.join_slot_maps(mesh))
+    })
+}
+
+/// Returns 1 while the layers show one material in place of others: see `dm_mat_stack_join_slot_maps`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mat_stack_has_slot_maps(stack: *const DmMaterialStack) -> i32 {
+    catch_ffi_panic("dm_mat_stack_has_slot_maps", 0, || {
+        let Some(stack) = (unsafe { stack.as_ref() }) else { return 0 };
+        i32::from(stack.inner.has_slot_maps())
+    })
+}
+
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn dm_mat_stack_paint_3d_material_dab(

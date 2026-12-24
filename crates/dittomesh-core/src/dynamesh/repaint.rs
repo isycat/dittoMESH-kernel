@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 
 use super::paint::{
     CHART_ATTR, Layout, NEAR, OldSurface, PAD, PaintReport, Positions, Remap, TEXEL_SCALE_ATTR, TexelMap, VACATED, dot, facing, fill_remap,
-    find, flat_of, frames, join_charts, planes_fit, raster, remap_layers,
+    find, flat_of, frames, join_charts, planes_fit, raster, remap_layers, Wanted,
 };
 use super::rays::{SendPtr, par_fill};
 use crate::attr::{AttrColumn, AttrDomain, AttributeStore, semantic};
@@ -533,7 +533,7 @@ pub(super) fn prepare(geom: &GeometryStore, attrs: &AttributeStore, state: &Pain
     }
     let layout = Layout { uv: Vec::new(), dir: Vec::new(), quad_chart, charts, scale: state.scale, size: state.size };
     let near = |q: usize| work.quads[q].near;
-    let mut remap = fill_remap(&old, Positions { px: &px, py: &py, pz: &pz }, &quads[..nr], &near, &layout, f64::from(voxel), &[], state.covered.clone(), src, Some(&work.around));
+    let mut remap = fill_remap(&old, Positions { px: &px, py: &py, pz: &pz }, &quads[..nr], &near, &layout, f64::from(voxel), &[], state.covered.clone(), src, Some(&work.around), Wanted::default());
     remap.widen(Some(&covered));
     remap.keep_part();
     report.stage_ms[1..4].copy_from_slice(&remap.stage_ms);
