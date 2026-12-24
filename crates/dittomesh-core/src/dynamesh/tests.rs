@@ -390,3 +390,36 @@ fn a_flat_sheet_has_no_inside_and_is_refused() {
     assert_eq!(result.err(), Some(DynaMeshError::EmptyOrNonFinite));
     assert_eq!(fingerprint(&mesh), before);
 }
+
+#[test]
+fn a_mirrored_shape_stays_mirrored() {
+    let mut mesh = primitives::make_icosphere(1.0, 5);
+    for v in 0..mesh.geom.vertex_count() {
+        let (x, y, z) = (mesh.geom.px[v], mesh.geom.py[v], mesh.geom.pz[v]);
+        let k = 1.0 + 0.2 * (5.0 * x.abs() + 3.0 * y).sin() * (4.0 * z).cos();
+        // Off the lattice along Y and Z, so only the mirror plane has source edges on lattice lines.
+        (mesh.geom.px[v], mesh.geom.py[v], mesh.geom.pz[v]) = (x * k, y * k + 0.0137, z * k + 0.0071);
+    }
+    let voxel = 0.03f32;
+    remesh(&mut mesh, voxel);
+    let g = &mesh.geom;
+    let key = |x: f32, y: f32, z: f32| [x, y, z].map(|c| (c / voxel * 16.0).round() as i64);
+    let all: std::collections::BTreeSet<[i64; 3]> = (0..g.vertex_count()).map(|v| key(g.px[v], g.py[v], g.pz[v])).collect();
+    let alone = (0..g.vertex_count()).filter(|&v| !all.contains(&key(-g.px[v], g.py[v], g.pz[v]))).count();
+    // The lattice mirrors at every plane through the origin, so the faces mirror exactly, and
+    // every vertex is on the source surface. A vertex is put on one of the first four source
+    // triangles its cell meets, and the order they are met in does not mirror, so a few vertices
+    // sit elsewhere in their cell than their twin does. Trying the nearest four instead was
+    // measured: it halves that count and costs a tenth of the remesh.
+    assert!(alone * 100 < g.vertex_count(), "{alone} of {}", g.vertex_count());
+    let quads = g.tri_count() / 2;
+    let mut mirrored = mesh.clone();
+    for x in mirrored.geom.px.iter_mut() {
+        *x = -*x;
+    }
+    for t in mirrored.geom.tri_indices.chunks_exact_mut(3) {
+        t.swap(1, 2);
+    }
+    remesh(&mut mirrored, voxel);
+    assert_eq!(mirrored.geom.tri_count() / 2, quads);
+}
