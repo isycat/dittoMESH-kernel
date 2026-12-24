@@ -330,7 +330,10 @@ impl Mesh {
         out.attrs = self.attrs.clone();
         out.skin = self.skin.clone();
         let mut last = None;
-        let mut painted_steps = 0;
+        // A later remesh can fail when an earlier one has already moved the layers.
+        let remeshes = |(i, entry): &(usize, &ModifierEntry)| chosen(*i, entry) && matches!(entry.modifier, Modifier::VoxelRemesh { .. });
+        let several = self.modifiers.entries.iter().enumerate().filter(remeshes).count() > 1;
+        let before = paint.as_deref().filter(|_| several).cloned();
         for (i, entry) in self.modifiers.entries.iter().enumerate() {
             if !chosen(i, entry) {
                 continue;
@@ -343,13 +346,10 @@ impl Mesh {
                         ..Default::default()
                     };
                     match out.dynamesh_painted(&params, None, stack) {
-                        Ok(report) => {
-                            painted_steps += u32::from(report.paint.transferred);
-                            last = Some(report);
-                        }
+                        Ok(report) => last = Some(report),
                         Err(error) => {
-                            for _ in 0..painted_steps {
-                                stack.undo();
+                            if let Some(before) = before {
+                                *stack = before;
                             }
                             return Err(error);
                         }

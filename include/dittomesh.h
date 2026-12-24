@@ -1275,6 +1275,8 @@ uint32_t dm_mesh_mask_sharpen(DmScene* scene, DmMeshId mesh_id, float contrast);
 uint32_t dm_mesh_cloth_filter(DmScene* scene, DmMeshId mesh_id, uint32_t force_kind, float strength, uint32_t substeps);
 uint32_t dm_uv_mirror_selected(DmScene* scene, DmMeshId mesh_id, uint32_t axis);
 int32_t dm_mat_stack_sample_pbr_at_world(const DmMaterialStack* stack, const DmScene* scene, DmMeshId mesh_id, float px, float py, float pz, float* out_pbr6);
+/// A copy of the layers for another mesh with the same UVs, without their undo history.
+DmMaterialStack* dm_mat_stack_clone(const DmMaterialStack* stack);
 DmMaterialStack* dm_mat_stack_create_udim(uint32_t tile_w, uint32_t tile_h, uint32_t udim_cols, uint32_t udim_rows);
 int32_t dm_mat_stack_set_layer_uv_transform(DmMaterialStack* stack, uint32_t layer_id, uint32_t proj_mode, float tiling, float offset_u, float offset_v, float rotation_rad, float triplanar_hardness, float tile_edge_blend);
 int32_t dm_mat_stack_set_active_face_group(DmMaterialStack* stack, uint32_t enabled, int32_t group_id);

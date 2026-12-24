@@ -4258,6 +4258,22 @@ pub extern "C" fn dm_mat_stack_create(width: u32, height: u32) -> *mut DmMateria
 })
 }
 
+/// A copy of the layers for another mesh with the same UVs, without their undo history. Texels are shared until either
+/// is painted.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mat_stack_clone(stack: *const DmMaterialStack) -> *mut DmMaterialStack {
+    catch_ffi_panic("dm_mat_stack_clone", std::ptr::null_mut(), || {
+        let Some(stack) = (unsafe { stack.as_ref() }) else { return std::ptr::null_mut() };
+        Box::into_raw(Box::new(DmMaterialStack {
+            inner: stack.inner.clone_without_history(),
+            cached_brush_stamp: None,
+            brush_stamp_unpack_count: 0,
+            channel_views: std::sync::Mutex::default(),
+            preview: None,
+        }))
+    })
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mat_stack_destroy(stack: *mut DmMaterialStack) {
     catch_ffi_panic("dm_mat_stack_destroy", FfiFallback::ffi_fallback(), || {

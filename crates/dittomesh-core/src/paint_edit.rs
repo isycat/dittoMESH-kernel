@@ -25,6 +25,25 @@ impl MaterialLayerStack {
         self.forgotten_edits + self.undo_stack.len() as u64
     }
 
+    /// A copy of the layers that starts a history of its own.
+    pub fn clone_without_history(&self) -> Self {
+        let mut copy = self.clone();
+        copy.undo_stack.clear();
+        copy.redo_stack.clear();
+        copy.forgotten_edits = 0;
+        copy.cleared_redo = None;
+        copy.open_edit = None;
+        // What was worked out about the surface belongs to the other mesh.
+        copy.uv_gutter_key = (0, 0, 0);
+        copy.cached_tri_uvs_key = (0, 0, 0);
+        copy.surface = Default::default();
+        copy.surface_version = super::live_preview::new_surface_version();
+        copy.dirty_rect = Some([0, 0, copy.width, copy.height]);
+        copy.dirty_tiles.mark_all();
+        copy.dirty_channels = super::PACK_CH_ALL;
+        copy
+    }
+
     pub(super) fn forget_oldest_edits(&mut self, count: usize) {
         self.undo_stack.drain(..count);
         self.forgotten_edits += count as u64;

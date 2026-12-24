@@ -546,4 +546,22 @@ mod tests {
         assert_eq!(mesh.modifiers.entries.len(), 2);
         assert_eq!(stack.history_position(), history);
     }
+
+    #[test]
+    fn copied_layers_look_the_same_on_a_mesh_that_follows() {
+        let mesh = primitives::make_uv_sphere(1.0, 32, 16);
+        let mut stack = MaterialLayerStack::new(256, 256);
+        stack.add_fill_layer("fill", [0.8, 0.1, 0.2, 1.0], 0.0, 0.5, 0.5);
+        stack.sync_uv_gutter(&mesh);
+        let mut copy = stack.clone_without_history();
+        copy.sync_uv_gutter(&remeshed(&mesh, 0.11));
+        assert_eq!(copy.history_position(), 0);
+        let pack = |stack: &mut MaterialLayerStack| {
+            let mut base = vec![0u32; 256 * 256];
+            let mut aorm = base.clone();
+            stack.pack_dirty_pbr_argb_flipped(&mut base, &mut aorm, None, None, true);
+            base
+        };
+        assert_eq!(pack(&mut copy), pack(&mut stack));
+    }
 }
