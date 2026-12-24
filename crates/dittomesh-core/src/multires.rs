@@ -2,11 +2,15 @@
 //! Stores fine sculpted displacements in each vertex's local orthonormal tangent frame `(T, B, N)`
 //! so editing or posing Level 0 properly rotates and carries all fine Level 1..N sculpted details!
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use crate::attr::AttributeStore;
 use crate::dirty::DirtyTracker;
 use crate::edit;
 use crate::geometry::GeometryStore;
 use crate::pbvh::Pbvh;
+use crate::refine_attrs::{Faces, Origins, with_changes};
 use crate::topology::HalfEdgeMesh;
 
 #[derive(Debug, Clone)]
@@ -26,6 +30,9 @@ pub struct MultiresLevel {
     pub topo: HalfEdgeMesh,
     pub tri_indices: Vec<u32>,
     pub tri_to_face: Vec<u32>,
+    /// The masks, UVs, groups and flags the mesh had on this level when it was left for a coarser one,
+    /// which cannot hold all of it.
+    pub attrs: Option<Arc<AttributeStore>>,
 }
 
 /// Multi-level Catmull-Clark tangent-space displacement hierarchy.
@@ -53,6 +60,28 @@ fn vertex_frame(nx: f32, ny: f32, nz: f32) -> ([f32; 3], [f32; 3], [f32; 3]) {
 }
 
 impl MultiresLevel {
+    fn faces(&self) -> Faces<'_> {
+        Faces { topo: &self.topo, tri_indices: &self.tri_indices, tri_to_face: &self.tri_to_face }
+    }
+
+    /// The shape of this level, without its triangles.
+    fn shape(&self) -> GeometryStore {
+        let vc = self.base_px.len();
+        let mut geom = GeometryStore::with_capacity(vc, self.tri_indices.len() / 3);
+        for v in 0..vc {
+            geom.push_vertex(MultiresStack::eval_world_pos(self, v));
+        }
+        geom
+    }
+
+    /// Puts the smooth surface this level's detail stands on in place, and keeps the detail.
+    fn put_base(&mut self, smooth: GeometryStore) {
+        if smooth.vertex_count() == self.base_px.len() {
+            (self.base_px, self.base_py, self.base_pz) = (smooth.px, smooth.py, smooth.pz);
+            (self.base_nx, self.base_ny, self.base_nz) = (smooth.nx, smooth.ny, smooth.nz);
+        }
+    }
+
     /// The displacements that give this level the positions of `geom`.
     pub(crate) fn detail_of(&self, geom: &GeometryStore) -> [Vec<f32>; 3] {
         let mut detail = [const { Vec::new() }; 3];
@@ -68,14 +97,7 @@ impl MultiresLevel {
 
     /// The next finer level, without detail of its own.
     pub(crate) fn subdivided(&self) -> Self {
-        let vc = self.base_px.len();
-        let mut geom = GeometryStore::with_capacity(vc, self.tri_indices.len() / 3);
-        for v in 0..vc {
-            geom.push_vertex(MultiresStack::eval_world_pos(self, v));
-        }
-        let mut topo = self.topo.clone();
-        let (mut attrs, mut pbvh, mut dirty) = (AttributeStore::default(), Pbvh::new(), DirtyTracker::new());
-        edit::subdivide_catmull_clark(&mut geom, &mut topo, &mut attrs, &mut pbvh, &mut dirty, None, 1);
+        let (geom, topo) = self.smoothed(1);
         let none = vec![0.0; geom.vertex_count()];
         Self {
             level: self.level + 1,
@@ -91,7 +113,16 @@ impl MultiresLevel {
             topo,
             tri_indices: geom.tri_indices,
             tri_to_face: geom.tri_to_face,
+            attrs: None,
         }
+    }
+
+    /// The shape of this level, subdivided. Creases play no part in it.
+    fn smoothed(&self, times: u32) -> (GeometryStore, HalfEdgeMesh) {
+        let (mut geom, mut topo) = (self.shape(), self.topo.clone());
+        let (mut attrs, mut pbvh, mut dirty) = (AttributeStore::default(), Pbvh::new(), DirtyTracker::new());
+        edit::subdivide_catmull_clark(&mut geom, &mut topo, &mut attrs, &mut pbvh, &mut dirty, None, times);
+        (geom, topo)
     }
 }
 
@@ -113,7 +144,8 @@ impl MultiresStack {
 
     /// The bytes the levels hold, near enough for a budget.
     pub fn approx_bytes(&self) -> usize {
-        self.levels.iter().map(|level| (level.base_px.len() * 9 + level.tri_indices.len() * 4) * 4).sum()
+        let attrs = |level: &MultiresLevel| level.attrs.as_ref().map_or(0, |attrs| attrs.held_bytes());
+        self.levels.iter().map(|level| (level.base_px.len() * 9 + level.tri_indices.len() * 4) * 4 + attrs(level)).sum()
     }
 
     pub fn is_active(&self) -> bool {
@@ -149,6 +181,7 @@ impl MultiresStack {
             topo: topo.clone(),
             tri_indices: geom.tri_indices.clone(),
             tri_to_face: geom.tri_to_face.clone(),
+            attrs: None,
         });
         self.active_level = 0;
     }
@@ -204,49 +237,32 @@ impl MultiresStack {
             }
         }
 
-        let top_idx = self.levels.len() - 1;
-        let mut sub_geom = geom.clone();
-        let mut sub_topo = self.levels[top_idx].topo.clone();
-        let mut dummy_attrs = AttributeStore::default();
-        let mut dummy_pbvh = Pbvh::new();
-        let mut dummy_dirty = DirtyTracker::new();
-        edit::subdivide_catmull_clark(
-            &mut sub_geom,
-            &mut sub_topo,
-            &mut dummy_attrs,
-            &mut dummy_pbvh,
-            &mut dummy_dirty,
-            None,
-            1,
-        );
-
         let new_level_id = self.levels.len() as u32;
-        let vc = sub_geom.vertex_count();
-        self.levels.push(MultiresLevel {
+        let coarse = &self.levels[new_level_id as usize - 1];
+        let (mut fine_geom, fine_topo) = coarse.smoothed(1);
+        let fine = MultiresLevel {
             level: new_level_id,
-            base_px: sub_geom.px.clone(),
-            base_py: sub_geom.py.clone(),
-            base_pz: sub_geom.pz.clone(),
-            base_nx: sub_geom.nx.clone(),
-            base_ny: sub_geom.ny.clone(),
-            base_nz: sub_geom.nz.clone(),
-            disp_t: vec![0.0; vc],
-            disp_b: vec![0.0; vc],
-            disp_n: vec![0.0; vc],
-            topo: sub_topo.clone(),
-            tri_indices: sub_geom.tri_indices.clone(),
-            tri_to_face: sub_geom.tri_to_face.clone(),
-        });
-
+            base_px: fine_geom.px.clone(),
+            base_py: fine_geom.py.clone(),
+            base_pz: fine_geom.pz.clone(),
+            base_nx: fine_geom.nx.clone(),
+            base_ny: fine_geom.ny.clone(),
+            base_nz: fine_geom.nz.clone(),
+            disp_t: vec![0.0; fine_geom.vertex_count()],
+            disp_b: vec![0.0; fine_geom.vertex_count()],
+            disp_n: vec![0.0; fine_geom.vertex_count()],
+            topo: fine_topo,
+            tri_indices: fine_geom.tri_indices.clone(),
+            tri_to_face: fine_geom.tri_to_face.clone(),
+            attrs: None,
+        };
+        *attrs = in_numbers_of(coarse, geom, topo.as_ref(), std::mem::take(attrs));
+        *attrs = Origins::finer(&coarse.faces(), &fine.faces()).carry(attrs, &coarse.faces(), &fine.faces());
+        fine_geom.recompute_aabb();
+        *topo = Some(fine.topo.clone());
+        *geom = fine_geom;
+        self.levels.push(fine);
         self.active_level = new_level_id;
-        *geom = sub_geom;
-        *topo = Some(sub_topo);
-        attrs.resize_domains(
-            geom.vertex_count(),
-            topo.as_ref().unwrap().total_edge_slots(),
-            topo.as_ref().unwrap().total_face_slots(),
-            topo.as_ref().unwrap().total_corner_slots(),
-        );
         pbvh.invalidate();
         dirty.mark_all_dirty(geom.vertex_count() as u32);
         new_level_id
@@ -267,63 +283,80 @@ impl MultiresStack {
         }
         self.sync_from_active_geom(geom);
         let from = self.active_level as usize;
-
-        if target > from {
-            for lvl_i in from..target {
-                let vc = self.levels[lvl_i].base_px.len();
-                let mut cur_geom = GeometryStore::with_capacity(vc, self.levels[lvl_i].tri_indices.len() / 3);
-                for v in 0..vc {
-                    cur_geom.push_vertex(Self::eval_world_pos(&self.levels[lvl_i], v));
-                }
-                let mut cur_topo = self.levels[lvl_i].topo.clone();
-                let mut dummy_attrs = AttributeStore::default();
-                let mut dummy_pbvh = Pbvh::new();
-                let mut dummy_dirty = DirtyTracker::new();
-                edit::subdivide_catmull_clark(
-                    &mut cur_geom,
-                    &mut cur_topo,
-                    &mut dummy_attrs,
-                    &mut dummy_pbvh,
-                    &mut dummy_dirty,
-                    None,
-                    1,
-                );
-                let next = &mut self.levels[lvl_i + 1];
-                if cur_geom.vertex_count() == next.base_px.len() {
-                    next.base_px = cur_geom.px;
-                    next.base_py = cur_geom.py;
-                    next.base_pz = cur_geom.pz;
-                    next.base_nx = cur_geom.nx;
-                    next.base_ny = cur_geom.ny;
-                    next.base_nz = cur_geom.nz;
-                }
-            }
+        self.rebase(from, target);
+        if from != target {
+            let carried = in_numbers_of(&self.levels[from], geom, topo.as_ref(), std::mem::take(attrs));
+            *attrs = self.carry_attrs(from, target, carried);
         }
-
-        let lvl = &self.levels[target];
-        let vc = lvl.base_px.len();
-        let mut out_geom = GeometryStore::with_capacity(vc, lvl.tri_indices.len() / 3);
-        for v in 0..vc {
-            out_geom.push_vertex(Self::eval_world_pos(lvl, v));
-        }
-        out_geom.tri_indices = lvl.tri_indices.clone();
-        out_geom.tri_to_face = lvl.tri_to_face.clone();
-        out_geom.recompute_normals_full();
-        out_geom.recompute_aabb();
-
-        let out_topo = lvl.topo.clone();
-        attrs.resize_domains(
-            vc,
-            out_topo.total_edge_slots(),
-            out_topo.total_face_slots(),
-            out_topo.total_corner_slots(),
-        );
-        *geom = out_geom;
-        *topo = Some(out_topo);
-        self.active_level = target_level;
-        pbvh.invalidate();
-        dirty.mark_all_dirty(vc as u32);
+        self.show_level(target_level, geom, topo, pbvh, dirty);
         true
+    }
+
+    /// Lets the levels above `from`, up to `to`, stand on the shape of the one below them.
+    fn rebase(&mut self, from: usize, to: usize) {
+        for below in from..to {
+            let (smooth, _) = self.levels[below].smoothed(1);
+            self.levels[below + 1].put_base(smooth);
+        }
+    }
+
+    /// What the mesh carries on level `to`, given what it carries on level `from`. On the way down each
+    /// level remembers its own. On the way up only what has changed since then takes its place.
+    fn carry_attrs(&mut self, from: usize, to: usize, mut attrs: AttributeStore) -> AttributeStore {
+        for level in (to..from).rev() {
+            let (fine, coarse) = (self.levels[level + 1].faces(), self.levels[level].faces());
+            let below = Origins::coarser(&fine, &coarse).carry(&attrs, &fine, &coarse);
+            self.levels[level + 1].attrs = Some(Arc::new(std::mem::replace(&mut attrs, below)));
+        }
+        for level in from..to {
+            let own = self.levels[level + 1].attrs.take();
+            let (coarse, fine) = (self.levels[level].faces(), self.levels[level + 1].faces());
+            let up = Origins::finer(&coarse, &fine);
+            let now = up.carry(&attrs, &coarse, &fine);
+            attrs = match own {
+                Some(own) => {
+                    let then = up.carry(&Origins::coarser(&fine, &coarse).carry(&own, &fine, &coarse), &coarse, &fine);
+                    with_changes(Arc::unwrap_or_clone(own), &then, now)
+                }
+                None => now,
+            };
+        }
+        attrs
+    }
+
+    /// Gives the mesh the shape and the topology of a level, whatever it had before.
+    fn show_level(&mut self, level: u32, geom: &mut GeometryStore, topo: &mut Option<HalfEdgeMesh>, pbvh: &mut Pbvh, dirty: &mut DirtyTracker) {
+        let shown = &self.levels[level as usize];
+        *geom = shown.shape();
+        geom.tri_indices = shown.tri_indices.clone();
+        geom.tri_to_face = shown.tri_to_face.clone();
+        geom.recompute_normals_full();
+        geom.recompute_aabb();
+        *topo = Some(shown.topo.clone());
+        self.active_level = level;
+        pbvh.invalidate();
+        dirty.mark_all_dirty(geom.vertex_count() as u32);
+    }
+
+    /// Every level's vertices where they are now.
+    fn all_positions(&mut self) -> Vec<Vec<[f32; 3]>> {
+        // Levels above the one in use still stand on the shape it had when they were last shown.
+        self.rebase(self.active_level as usize, self.levels.len() - 1);
+        self.levels.iter().map(|level| (0..level.base_px.len()).map(|v| Self::eval_world_pos(level, v)).collect()).collect()
+    }
+
+    /// Moves the vertices of the base, which then has no detail of its own.
+    fn put_base_positions(&mut self, positions: &[[f32; 3]]) {
+        let base = &mut self.levels[0];
+        for (v, p) in positions.iter().enumerate() {
+            (base.base_px[v], base.base_py[v], base.base_pz[v]) = (p[0], p[1], p[2]);
+            (base.disp_t[v], base.disp_b[v], base.disp_n[v]) = (0.0, 0.0, 0.0);
+        }
+        // Its later detail is kept in frames around the normals of its new shape.
+        let mut shape = base.shape();
+        shape.tri_indices = base.tri_indices.clone();
+        shape.recompute_normals_full();
+        (base.base_nx, base.base_ny, base.base_nz) = (shape.nx, shape.ny, shape.nz);
     }
 
     /// Blender 5.0 `Conform Base`: moves Level 0 base cage vertices directly to their subdivided
@@ -333,7 +366,6 @@ impl MultiresStack {
         &mut self,
         geom: &mut GeometryStore,
         topo: &mut Option<HalfEdgeMesh>,
-        attrs: &mut AttributeStore,
         pbvh: &mut Pbvh,
         dirty: &mut DirtyTracker,
     ) -> bool {
@@ -341,31 +373,13 @@ impl MultiresStack {
             return false;
         }
         self.sync_from_active_geom(geom);
-        let top_idx = self.levels.len() - 1;
-        let base_vc = self.levels[0].base_px.len();
-
-        // Capture exact world positions of every level before moving the base cage.
-        let saved_worlds: Vec<Vec<[f32; 3]>> = self
-            .levels
-            .iter()
-            .map(|l| (0..l.base_px.len()).map(|v| Self::eval_world_pos(l, v)).collect())
-            .collect();
-
-        // In Catmull-Clark, original vertices `0..base_vc` persist at indices `0..base_vc` across every level!
-        for v in 0..base_vc {
-            let p = saved_worlds[top_idx][v];
-            self.levels[0].base_px[v] = p[0];
-            self.levels[0].base_py[v] = p[1];
-            self.levels[0].base_pz[v] = p[2];
-            self.levels[0].disp_t[v] = 0.0;
-            self.levels[0].disp_b[v] = 0.0;
-            self.levels[0].disp_n[v] = 0.0;
-        }
-
-        // Re-subdivide from conformed Level 0 up through every level and re-project saved world positions!
-        self.reproject_from_base(&saved_worlds);
-        let cur = self.active_level;
-        self.switch_level(cur, geom, topo, attrs, pbvh, dirty)
+        let positions = self.all_positions();
+        // The first vertices of every level are those of the base.
+        let base = self.levels[0].base_px.len();
+        self.put_base_positions(&positions[self.levels.len() - 1][..base]);
+        self.reproject_from_base(&positions);
+        self.show_level(self.active_level, geom, topo, pbvh, dirty);
+        true
     }
 
     /// Blender `Apply Base`: iteratively adjusts Level 0 base cage vertices so that Catmull-Clark
@@ -374,7 +388,6 @@ impl MultiresStack {
         &mut self,
         geom: &mut GeometryStore,
         topo: &mut Option<HalfEdgeMesh>,
-        attrs: &mut AttributeStore,
         pbvh: &mut Pbvh,
         dirty: &mut DirtyTracker,
     ) -> bool {
@@ -382,44 +395,23 @@ impl MultiresStack {
             return false;
         }
         self.sync_from_active_geom(geom);
-        let top_idx = self.levels.len() - 1;
-        let base_vc = self.levels[0].base_px.len();
-
-        let saved_worlds: Vec<Vec<[f32; 3]>> = self
-            .levels
-            .iter()
-            .map(|l| (0..l.base_px.len()).map(|v| Self::eval_world_pos(l, v)).collect())
-            .collect();
-
-        // 3 Gauss-Seidel residual iterations: `P0 += (P_top_target - Subdiv(P0)[v])` converges tightly!
+        let positions = self.all_positions();
+        let top = self.levels.len() - 1;
+        let mut base: Vec<[f32; 3]> = positions[0].clone();
         for _ in 0..3 {
-            let mut cur_geom = GeometryStore::with_capacity(base_vc, self.levels[0].tri_indices.len() / 3);
-            for v in 0..base_vc {
-                cur_geom.push_vertex([
-                    self.levels[0].base_px[v],
-                    self.levels[0].base_py[v],
-                    self.levels[0].base_pz[v],
-                ]);
-            }
-            let mut cur_topo = self.levels[0].topo.clone();
-            let mut da = AttributeStore::default();
-            let mut dp = Pbvh::new();
-            let mut dd = DirtyTracker::new();
-            edit::subdivide_catmull_clark(&mut cur_geom, &mut cur_topo, &mut da, &mut dp, &mut dd, None, top_idx as u32);
-            for v in 0..base_vc {
-                let target = saved_worlds[top_idx][v];
-                self.levels[0].base_px[v] += target[0] - cur_geom.px[v];
-                self.levels[0].base_py[v] += target[1] - cur_geom.py[v];
-                self.levels[0].base_pz[v] += target[2] - cur_geom.pz[v];
-                self.levels[0].disp_t[v] = 0.0;
-                self.levels[0].disp_b[v] = 0.0;
-                self.levels[0].disp_n[v] = 0.0;
+            self.put_base_positions(&base);
+            let (smooth, _) = self.levels[0].smoothed(top as u32);
+            for (v, p) in base.iter_mut().enumerate() {
+                let target = positions[top][v];
+                p[0] += target[0] - smooth.px[v];
+                p[1] += target[1] - smooth.py[v];
+                p[2] += target[2] - smooth.pz[v];
             }
         }
-
-        self.reproject_from_base(&saved_worlds);
-        let cur = self.active_level;
-        self.switch_level(cur, geom, topo, attrs, pbvh, dirty)
+        self.put_base_positions(&base);
+        self.reproject_from_base(&positions);
+        self.show_level(self.active_level, geom, topo, pbvh, dirty);
+        true
     }
 
     /// Blender `Reshape`: copies vertex positions from an external mesh with matching vertex count
@@ -449,106 +441,80 @@ impl MultiresStack {
         true
     }
 
-    /// Blender `Rebuild Subdivisions`: detects a regular Catmull-Clark quad grid hierarchy by pairing
-    /// 2x2 quad blocks around valence-4 face centers, reconstructs coarse base levels, and builds
-    /// a valid tangent-space `MultiresStack` preserving every fine vertex position!
+    /// Blender `Rebuild Subdivisions`: finds the coarser meshes that this one is a subdivision of, and
+    /// makes it the finest of their levels. Every vertex stays in its place, but gets the number that
+    /// the subdivision gives it: the result has the old number of each. `None` changes nothing.
+    #[allow(clippy::too_many_arguments)]
     pub fn rebuild_subdivisions(
         &mut self,
-        geom: &GeometryStore,
-        topo: &HalfEdgeMesh,
+        geom: &mut GeometryStore,
+        topo: &mut HalfEdgeMesh,
+        attrs: &mut AttributeStore,
+        pbvh: &mut Pbvh,
+        dirty: &mut DirtyTracker,
         max_levels: u32,
-    ) -> u32 {
-        if max_levels == 0 || topo.live_face_count() < 4 {
-            return 0;
-        }
-        // Check if every face is a quad and can be coarsened by merging 2x2 quad neighborhoods around face-center verts.
-        let mut cur_geom = geom.clone();
-        let mut cur_topo = topo.clone();
-        let mut chain: Vec<(GeometryStore, HalfEdgeMesh)> = vec![(cur_geom.clone(), cur_topo.clone())];
-
+    ) -> Option<Vec<u32>> {
+        let mut steps: Vec<Coarser> = Vec::new();
         for _ in 0..max_levels {
-            let Some((coarse_g, coarse_t)) = coarsen_quad_grid_once(&cur_geom, &cur_topo) else {
-                break;
-            };
-            chain.push((coarse_g.clone(), coarse_t.clone()));
-            cur_geom = coarse_g;
-            cur_topo = coarse_t;
+            let (geom, topo) = steps.last().map_or((&*geom, &*topo), |step| (&step.geom, &step.topo));
+            let Some(step) = coarsen_quad_grid_once(geom, topo) else { break };
+            steps.push(step);
         }
-
-        if chain.len() < 2 {
-            return 0;
-        }
-        // Reverse so index 0 is coarsest base cage, last is original fine mesh!
-        chain.reverse();
-        let built_levels = (chain.len() - 1) as u32;
-
-        self.levels.clear();
-        let (base_g, base_t) = &chain[0];
-        self.init_from_mesh(base_g, base_t);
-
-        let mut work_g = base_g.clone();
-        let mut work_t = Some(base_t.clone());
-        let mut da = AttributeStore::default();
-        let mut dp = Pbvh::new();
-        let mut dd = DirtyTracker::new();
-
-        for lvl_i in 1..chain.len() {
-            self.add_subdivision_level(&mut work_g, &mut work_t, &mut da, &mut dp, &mut dd);
-            let (target_g, _) = &chain[lvl_i];
-            if target_g.vertex_count() == work_g.vertex_count() {
-                // Match each subdivided vertex to its closest target vertex to capture exact fine displacements!
-                let n = work_g.vertex_count();
-                let mut used = vec![false; n];
-                for v in 0..n {
-                    let wx = work_g.px[v];
-                    let wy = work_g.py[v];
-                    let wz = work_g.pz[v];
-                    let mut best = v;
-                    let mut bd2 = f32::INFINITY;
-                    for tv in 0..n {
-                        if used[tv] { continue; }
-                        let dx = target_g.px[tv] - wx;
-                        let dy = target_g.py[tv] - wy;
-                        let dz = target_g.pz[tv] - wz;
-                        let d2 = dx * dx + dy * dy + dz * dz;
-                        if d2 < bd2 {
-                            bd2 = d2;
-                            best = tv;
-                            if d2 < 1e-10 { break; }
-                        }
-                    }
-                    used[best] = true;
-                    work_g.px[v] = target_g.px[best];
-                    work_g.py[v] = target_g.py[best];
-                    work_g.pz[v] = target_g.pz[best];
-                }
-                self.sync_from_active_geom(&work_g);
+        let base = steps.last()?;
+        let mut rebuilt = Self::default();
+        rebuilt.init_from_mesh(&base.geom, &base.topo);
+        // For each vertex of the top level so far, its number in the mesh that was found.
+        let mut found: Vec<u32> = (0..base.geom.vertex_count() as u32).collect();
+        for (at, step) in steps.iter().enumerate().rev() {
+            let shape = if at == 0 { &*geom } else { &steps[at - 1].geom };
+            let below = rebuilt.levels.last()?;
+            let mut next = below.subdivided();
+            found = step.numbers_of_finer(&below.topo, &found)?;
+            if found.len() != shape.vertex_count() || next.base_px.len() != found.len() {
+                return None;
             }
+            let mut placed = GeometryStore::with_capacity(found.len(), 0);
+            for &v in &found {
+                placed.push_vertex([shape.px[v as usize], shape.py[v as usize], shape.pz[v as usize]]);
+            }
+            [next.disp_t, next.disp_b, next.disp_n] = next.detail_of(&placed);
+            rebuilt.levels.push(next);
         }
-        built_levels
+        let mut seen = vec![false; found.len()];
+        if found.iter().any(|&v| std::mem::replace(&mut seen[v as usize], true)) {
+            return None;
+        }
+
+        let top = rebuilt.levels.last_mut()?;
+        let old = Faces { topo, tri_indices: &geom.tri_indices, tri_to_face: &geom.tri_to_face };
+        let origins = Origins::renumbered(&old, &top.faces(), &found);
+        // The faces stay cut into triangles the way they were, so the surface looks the same.
+        (top.tri_indices, top.tri_to_face) = origins.triangles(&old, &found)?;
+        let carried = origins.carry(attrs, &old, &top.faces());
+        let mut placed = GeometryStore::with_capacity(found.len(), top.tri_to_face.len());
+        for &v in &found {
+            placed.push_vertex([geom.px[v as usize], geom.py[v as usize], geom.pz[v as usize]]);
+        }
+        placed.tri_indices = top.tri_indices.clone();
+        placed.tri_to_face = top.tri_to_face.clone();
+        placed.recompute_normals_full();
+        placed.recompute_aabb();
+        *attrs = carried;
+        *topo = top.topo.clone();
+        *geom = placed;
+        rebuilt.active_level = rebuilt.levels.len() as u32 - 1;
+        *self = rebuilt;
+        pbvh.invalidate();
+        dirty.mark_all_dirty(geom.vertex_count() as u32);
+        Some(found)
     }
 
     fn reproject_from_base(&mut self, saved_worlds: &[Vec<[f32; 3]>]) {
         for lvl_i in 0..(self.levels.len() - 1) {
-            let vc = self.levels[lvl_i].base_px.len();
-            let mut cur_geom = GeometryStore::with_capacity(vc, self.levels[lvl_i].tri_indices.len() / 3);
-            for v in 0..vc {
-                cur_geom.push_vertex(Self::eval_world_pos(&self.levels[lvl_i], v));
-            }
-            let mut cur_topo = self.levels[lvl_i].topo.clone();
-            let mut da = AttributeStore::default();
-            let mut dp = Pbvh::new();
-            let mut dd = DirtyTracker::new();
-            edit::subdivide_catmull_clark(&mut cur_geom, &mut cur_topo, &mut da, &mut dp, &mut dd, None, 1);
-
+            let (smooth, _) = self.levels[lvl_i].smoothed(1);
             let next = &mut self.levels[lvl_i + 1];
-            if cur_geom.vertex_count() == next.base_px.len() {
-                next.base_px = cur_geom.px;
-                next.base_py = cur_geom.py;
-                next.base_pz = cur_geom.pz;
-                next.base_nx = cur_geom.nx;
-                next.base_ny = cur_geom.ny;
-                next.base_nz = cur_geom.nz;
+            if smooth.vertex_count() == next.base_px.len() {
+                next.put_base(smooth);
                 for v in 0..next.base_px.len() {
                     let target = saved_worlds[lvl_i + 1][v];
                     let wx = target[0] - next.base_px[v];
@@ -564,8 +530,56 @@ impl MultiresStack {
     }
 }
 
+/// `attrs` with the edges and corners numbered as in `level`. A mesh that was opened from a file can
+/// number them in another order than the subdivision that made the level.
+fn in_numbers_of(level: &MultiresLevel, geom: &GeometryStore, topo: Option<&HalfEdgeMesh>, attrs: AttributeStore) -> AttributeStore {
+    let Some(topo) = topo else { return attrs };
+    let same = topo.edge_v0 == level.topo.edge_v0
+        && topo.edge_v1 == level.topo.edge_v1
+        && topo.he_origin == level.topo.he_origin
+        && topo.face_first_he == level.topo.face_first_he
+        && geom.tri_indices == level.tri_indices;
+    if same {
+        return attrs;
+    }
+    let old = Faces { topo, tri_indices: &geom.tri_indices, tri_to_face: &geom.tri_to_face };
+    let same_vertices: Vec<u32> = (0..geom.vertex_count() as u32).collect();
+    Origins::renumbered(&old, &level.faces(), &same_vertices).carry(&attrs, &old, &level.faces())
+}
+
+/// The mesh that another one is a subdivision of.
+struct Coarser {
+    geom: GeometryStore,
+    topo: HalfEdgeMesh,
+    /// The vertices of the finer mesh that stand for the vertices, the faces and the edges of this one.
+    corners: Vec<u32>,
+    centres: HashMap<[u32; 4], u32>,
+    middles: HashMap<(u32, u32), u32>,
+}
+
+impl Coarser {
+    /// The numbers that the vertices of a subdivision have in the finer mesh. `topo` is this mesh with
+    /// other numbers, and `found` says for each of its vertices which one it is here.
+    fn numbers_of_finer(&self, topo: &HalfEdgeMesh, found: &[u32]) -> Option<Vec<u32>> {
+        let mut numbers: Vec<u32> = found.iter().map(|&v| self.corners[v as usize]).collect();
+        let mut ring = Vec::with_capacity(4);
+        for face in topo.face_alive.iter_ones() {
+            topo.face_vertices(face, &mut ring);
+            let mut quad: [u32; 4] = ring.as_slice().try_into().ok()?;
+            quad = quad.map(|v| found[v as usize]);
+            quad.sort_unstable();
+            numbers.push(*self.centres.get(&quad)?);
+        }
+        for edge in topo.edge_alive.iter_ones() {
+            let (a, b) = (found[topo.edge_v0[edge as usize] as usize], found[topo.edge_v1[edge as usize] as usize]);
+            numbers.push(*self.middles.get(&(a.min(b), a.max(b)))?);
+        }
+        Some(numbers)
+    }
+}
+
 /// Attempts one 2x2 quad coarsening step (inverse Catmull-Clark topology) on a pure-quad mesh.
-fn coarsen_quad_grid_once(geom: &GeometryStore, topo: &HalfEdgeMesh) -> Option<(GeometryStore, HalfEdgeMesh)> {
+fn coarsen_quad_grid_once(geom: &GeometryStore, topo: &HalfEdgeMesh) -> Option<Coarser> {
     let vc = geom.vertex_count();
     let fc = topo.live_face_count();
     if fc < 4 || !fc.is_multiple_of(4) {
@@ -659,9 +673,11 @@ fn coarsen_quad_grid_once(geom: &GeometryStore, topo: &HalfEdgeMesh) -> Option<(
     // Collect every face-center vertex (role == 1, valence == 4) and emit its coarse parent quad from its 4 opposite corners!
     let mut old_to_new = vec![u32::MAX; vc];
     let mut coarse_geom = GeometryStore::default();
+    let mut finer_corners = Vec::new();
     for (v, &r) in role.iter().enumerate() {
         if r == 3 {
             old_to_new[v] = coarse_geom.push_vertex([geom.px[v], geom.py[v], geom.pz[v]]);
+            finer_corners.push(v as u32);
         }
     }
     if coarse_geom.vertex_count() < 4 {
@@ -670,6 +686,8 @@ fn coarsen_quad_grid_once(geom: &GeometryStore, topo: &HalfEdgeMesh) -> Option<(
 
     let mut offsets = vec![0u32];
     let mut corners = Vec::new();
+    let mut centres = HashMap::new();
+    let mut middles: HashMap<(u32, u32), u32> = HashMap::new();
     for (fc_v, &r) in role.iter().enumerate() {
         if r != 1 {
             continue;
@@ -701,6 +719,20 @@ fn coarsen_quad_grid_once(geom: &GeometryStore, topo: &HalfEdgeMesh) -> Option<(
             }
             corners.push(nv);
         }
+        let quad: [u32; 4] = corners[corners.len() - 4..].try_into().ok()?;
+        for (at, &qi) in ordered.iter().enumerate() {
+            let p = quads[qi].iter().position(|&x| x as usize == fc_v)?;
+            let (a, b, middle) = (quad[at], quad[(at + 1) & 3], quads[qi][(p + 3) & 3]);
+            // Two edges between the same vertices are one to a topology.
+            if *middles.entry((a.min(b), a.max(b))).or_insert(middle) != middle {
+                return None;
+            }
+        }
+        let mut sorted = quad;
+        sorted.sort_unstable();
+        if centres.insert(sorted, fc_v as u32).is_some() {
+            return None;
+        }
         offsets.push(corners.len() as u32);
     }
 
@@ -719,5 +751,5 @@ fn coarsen_quad_grid_once(geom: &GeometryStore, topo: &HalfEdgeMesh) -> Option<(
     }
     coarse_geom.recompute_normals_full();
     coarse_geom.recompute_aabb();
-    Some((coarse_geom, coarse_topo))
+    Some(Coarser { geom: coarse_geom, topo: coarse_topo, corners: finer_corners, centres, middles })
 }

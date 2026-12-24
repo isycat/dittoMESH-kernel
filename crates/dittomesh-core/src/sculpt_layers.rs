@@ -30,9 +30,23 @@ pub struct SculptLayerStack {
     pub active_layer: Option<usize>,
 }
 
+impl SculptLayer {
+    /// Whether the layer shows on the mesh, with offsets for all `count` vertices.
+    fn shows(&self, count: usize) -> bool {
+        // Offsets are found by dividing by the strength, so next to nothing counts as nothing.
+        !self.muted && self.strength.is_finite() && self.strength.abs() >= 1e-4 && [&self.dx, &self.dy, &self.dz].iter().all(|d| d.len() == count)
+    }
+}
+
 impl SculptLayerStack {
     pub fn is_active(&self) -> bool {
-        !self.base_px.is_empty()
+        !self.layers.is_empty()
+    }
+
+    /// Whether the layers have a value for each vertex of the mesh. If an operation has changed the
+    /// topology since, they describe a mesh that is gone.
+    pub fn fits(&self, geom: &GeometryStore) -> bool {
+        self.is_active() && [&self.base_px, &self.base_py, &self.base_pz].iter().all(|base| base.len() == geom.vertex_count())
     }
 
     pub fn init_base(&mut self, geom: &GeometryStore) {
@@ -41,10 +55,13 @@ impl SculptLayerStack {
         self.base_pz = geom.pz.clone();
     }
 
-    /// Creates a new empty sculpt layer and selects it as the active recording layer.
+    /// Creates a new empty sculpt layer and selects it as the active recording layer. What was sculpted
+    /// before stays where it was.
     pub fn add_layer(&mut self, name: impl Into<String>, geom: &GeometryStore) -> usize {
         let vc = geom.vertex_count();
-        if self.base_px.len() != vc {
+        if self.fits(geom) {
+            self.record_current_to_active(geom);
+        } else {
             self.init_base(geom);
             self.layers.clear();
         }
@@ -82,56 +99,45 @@ impl SculptLayerStack {
         }
     }
 
-    /// Commits deltas sculpted into `geom` since the last evaluation into the active recording layer!
+    /// Commits what was sculpted into `geom` since the last evaluation into the active layer. If that
+    /// one is hidden or there is none, it goes into the base, so that it stays on the mesh.
     pub fn record_current_to_active(&mut self, geom: &GeometryStore) -> bool {
-        let Some(active) = self.active_layer else { return false; };
-        let vc = geom.vertex_count();
-        if self.base_px.len() != vc
-            || self.base_py.len() != vc
-            || self.base_pz.len() != vc
-            || active >= self.layers.len()
-        {
+        if !self.fits(geom) {
             return false;
         }
-        // Compute contribution of all OTHER unmuted layers so we isolate the active layer's delta!
-        let mut other_x = self.base_px.clone();
-        let mut other_y = self.base_py.clone();
-        let mut other_z = self.base_pz.clone();
-        for (i, l) in self.layers.iter().enumerate() {
-            if i == active
-                || l.muted
-                || !l.strength.is_finite()
-                || l.strength.abs() < 1e-7
-                || l.dx.len() != vc
-                || l.dy.len() != vc
-                || l.dz.len() != vc
-            {
-                continue;
+        let vc = geom.vertex_count();
+        let target = self.active_layer.filter(|&at| self.layers.get(at).is_some_and(|layer| layer.shows(vc)));
+        let strength = target.map_or(1.0, |at| self.layers[at].strength);
+        for (axis, now) in [&geom.px, &geom.py, &geom.pz].into_iter().enumerate() {
+            let shown = self.shown(axis);
+            let [x, y, z] = match target.map(|at| &mut self.layers[at]) {
+                Some(layer) => [&mut layer.dx, &mut layer.dy, &mut layer.dz],
+                None => [&mut self.base_px, &mut self.base_py, &mut self.base_pz],
+            };
+            let into = match axis {
+                0 => x,
+                1 => y,
+                _ => z,
+            };
+            // Vertices that did not move keep their exact offsets, however weak the layer is.
+            for ((into, now), shown) in into.iter_mut().zip(now).zip(shown) {
+                if *now != shown {
+                    *into += (now - shown) / strength;
+                }
             }
-            let s = l.strength;
-            for v in 0..vc {
-                other_x[v] += l.dx[v] * s;
-                other_y[v] += l.dy[v] * s;
-                other_z[v] += l.dz[v] * s;
-            }
-        }
-        let layer = &mut self.layers[active];
-        if layer.dx.len() != vc || layer.dy.len() != vc || layer.dz.len() != vc {
-            layer.dx.resize(vc, 0.0);
-            layer.dy.resize(vc, 0.0);
-            layer.dz.resize(vc, 0.0);
-        }
-        let inv_s = if layer.strength.is_finite() && layer.strength.abs() > 1e-6 {
-            1.0 / layer.strength
-        } else {
-            1.0
-        };
-        for v in 0..vc {
-            layer.dx[v] = (geom.px[v] - other_x[v]) * inv_s;
-            layer.dy[v] = (geom.py[v] - other_y[v]) * inv_s;
-            layer.dz[v] = (geom.pz[v] - other_z[v]) * inv_s;
         }
         true
+    }
+
+    /// One coordinate of all vertices as the base and the layers make it.
+    fn shown(&self, axis: usize) -> Vec<f32> {
+        let mut shown = [&self.base_px, &self.base_py, &self.base_pz][axis].clone();
+        let vc = shown.len();
+        for layer in self.layers.iter().filter(|layer| layer.shows(vc)) {
+            let offsets = [&layer.dx, &layer.dy, &layer.dz][axis];
+            shown.iter_mut().zip(offsets).for_each(|(shown, offset)| *shown += offset * layer.strength);
+        }
+        shown
     }
 
     pub fn set_strength(&mut self, idx: usize, strength: f32) -> bool {
@@ -191,37 +197,28 @@ impl SculptLayerStack {
         true
     }
 
-    /// Merges layer `idx` into `idx - 1` (or into base if `idx == 0`) with its current strength.
+    /// Merges layer `idx` into `idx - 1`, or into the base if `idx == 0`, with its current strength. The
+    /// mesh keeps its look: a hidden layer adds nothing, and one that lies on a hidden layer replaces it.
     pub fn merge_down(&mut self, idx: usize) -> bool {
         if idx >= self.layers.len() {
             return false;
         }
-        let l = self.layers.remove(idx);
-        let vc = self.base_px.len().min(self.base_py.len()).min(self.base_pz.len());
-        let l_ok = l.dx.len() >= vc && l.dy.len() >= vc && l.dz.len() >= vc;
-        if l_ok && !l.muted && l.strength.is_finite() && l.strength.abs() > 1e-7 {
-            let s = l.strength;
-            if idx == 0 {
-                for v in 0..vc {
-                    self.base_px[v] += l.dx[v] * s;
-                    self.base_py[v] += l.dy[v] * s;
-                    self.base_pz[v] += l.dz[v] * s;
+        let vc = self.base_px.len();
+        let layer = self.layers.remove(idx);
+        if layer.shows(vc) {
+            let below = idx.checked_sub(1).map(|at| &mut self.layers[at]);
+            let (into, strength) = match below {
+                None => ([&mut self.base_px, &mut self.base_py, &mut self.base_pz], 1.0),
+                Some(below) => {
+                    if !below.shows(vc) {
+                        (below.muted, below.strength) = (false, layer.strength);
+                        [&mut below.dx, &mut below.dy, &mut below.dz].into_iter().for_each(|d| *d = vec![0.0; vc]);
+                    }
+                    ([&mut below.dx, &mut below.dy, &mut below.dz], below.strength)
                 }
-            } else {
-                let target = &mut self.layers[idx - 1];
-                if target.dx.len() < vc { target.dx.resize(vc, 0.0); }
-                if target.dy.len() < vc { target.dy.resize(vc, 0.0); }
-                if target.dz.len() < vc { target.dz.resize(vc, 0.0); }
-                let inv_t = if target.strength.is_finite() && target.strength.abs() > 1e-6 {
-                    1.0 / target.strength
-                } else {
-                    1.0
-                };
-                for v in 0..vc {
-                    target.dx[v] += l.dx[v] * s * inv_t;
-                    target.dy[v] += l.dy[v] * s * inv_t;
-                    target.dz[v] += l.dz[v] * s * inv_t;
-                }
+            };
+            for (into, offsets) in into.into_iter().zip([&layer.dx, &layer.dy, &layer.dz]) {
+                into.iter_mut().zip(offsets).for_each(|(into, offset)| *into += offset * layer.strength / strength);
             }
         }
         self.active_layer = if self.layers.is_empty() {
@@ -247,13 +244,7 @@ impl SculptLayerStack {
         geom.pz.copy_from_slice(&self.base_pz);
 
         for l in &self.layers {
-            if l.muted
-                || !l.strength.is_finite()
-                || l.strength.abs() < 1e-7
-                || l.dx.len() != vc
-                || l.dy.len() != vc
-                || l.dz.len() != vc
-            {
+            if !l.shows(vc) {
                 continue;
             }
             let s = l.strength;
@@ -285,8 +276,9 @@ impl SculptLayerStack {
         true
     }
 
-    /// Bakes all unmuted layers permanently into Base and clears the layer stack.
+    /// Bakes all unmuted layers, and what was sculpted since, permanently into Base and clears the layer stack.
     pub fn bake_all(&mut self, geom: &mut GeometryStore, pbvh: &mut Pbvh, dirty: &mut DirtyTracker) -> bool {
+        self.record_current_to_active(geom);
         if !self.evaluate(geom, pbvh, dirty) {
             return false;
         }

@@ -38,6 +38,8 @@ pub mod menu_ops;
 pub mod mesh_delta;
 pub mod modifiers;
 pub mod multires;
+#[cfg(test)]
+mod multires_tests;
 pub mod paint;
 pub mod paint_tile_engine;
 pub mod pbvh;
@@ -46,6 +48,7 @@ pub mod point_cache;
 pub mod pool;
 pub mod primitives;
 pub mod ray_bvh;
+pub mod refine_attrs;
 pub mod remesh;
 pub mod retopo;
 pub mod rigging;
@@ -56,6 +59,8 @@ pub mod sculpt_b5;
 pub mod sculpt_b5_ext;
 pub mod sculpt_filters;
 pub mod sculpt_layers;
+#[cfg(test)]
+mod sculpt_layers_tests;
 pub mod selection;
 pub mod shapekeys;
 pub mod skin;

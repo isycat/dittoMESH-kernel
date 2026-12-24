@@ -1,0 +1,499 @@
+//! What the elements of a mesh carry (UVs, masks, groups, colors, seams, flags), taken along when the
+//! elements get other numbers or when a subdivision puts new ones between them.
+//!
+//! Each element of the new mesh is a mix of a few elements of the old one ([`Mix`]). The numbering of
+//! a subdivided mesh is that of [`crate::edit::subdivide_catmull_clark`]: the old vertices, then a
+//! vertex for each live face, then one for each live edge. Its faces follow the old faces, one for
+//! each corner.
+
+use std::collections::HashMap;
+
+use crate::attr::{AttrColumn, AttrDomain, AttributeStore, semantic};
+use crate::bitset::BitSet;
+use crate::topology::{HalfEdgeMesh, NONE};
+
+/// Which old elements make up each new one, and by how much.
+#[derive(Debug, Default)]
+pub struct Mix {
+    /// Where the parts of each new element begin, with the end of the last one.
+    starts: Vec<u32>,
+    parts: Vec<(u32, f32)>,
+}
+
+impl Mix {
+    pub fn with_capacity(elements: usize) -> Self {
+        let mut starts = Vec::with_capacity(elements + 1);
+        starts.push(0);
+        Self { starts, parts: Vec::with_capacity(elements) }
+    }
+
+    /// Adds an element that is the average of `from`. Without any it gets zeros.
+    pub fn push(&mut self, from: impl IntoIterator<Item = u32>) {
+        let begin = self.parts.len();
+        self.parts.extend(from.into_iter().filter(|&place| place != NONE).map(|place| (place, 1.0)));
+        let share = 1.0 / (self.parts.len() - begin).max(1) as f32;
+        self.parts[begin..].iter_mut().for_each(|part| part.1 = share);
+        self.starts.push(self.parts.len() as u32);
+    }
+
+    pub fn len(&self) -> usize {
+        self.starts.len().saturating_sub(1)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn of(&self, element: usize) -> &[(u32, f32)] {
+        &self.parts[self.starts[element] as usize..self.starts[element + 1] as usize]
+    }
+
+    /// Whether each new element is one old one.
+    fn only_moves(&self) -> bool {
+        self.starts.windows(2).all(|w| w[1] - w[0] <= 1)
+    }
+
+    /// The column of the new elements. Whole numbers name something, so they come from the first part.
+    pub fn column(&self, old: &AttrColumn) -> AttrColumn {
+        macro_rules! mixed {
+            ($kind:ident, $values:expr, $n:literal) => {
+                AttrColumn::$kind(
+                    (0..self.len())
+                        .map(|element| match self.of(element) {
+                            [(place, _)] => $values.get(*place as usize).copied().unwrap_or_default(),
+                            parts => {
+                                let mut sum = [0.0f32; $n];
+                                for &(place, share) in parts {
+                                    let value = $values.get(place as usize).copied().unwrap_or_default();
+                                    for (sum, value) in sum.iter_mut().zip(value) {
+                                        *sum += value * share;
+                                    }
+                                }
+                                sum
+                            }
+                        })
+                        .collect(),
+                )
+            };
+        }
+        macro_rules! first {
+            ($kind:ident, $values:expr) => {
+                AttrColumn::$kind(
+                    (0..self.len()).map(|element| self.of(element).first().and_then(|part| $values.get(part.0 as usize).copied()).unwrap_or_default()).collect(),
+                )
+            };
+        }
+        match old {
+            AttrColumn::F32(v) => AttrColumn::F32(
+                (0..self.len()).map(|element| self.of(element).iter().map(|&(place, share)| v.get(place as usize).copied().unwrap_or(0.0) * share).sum()).collect(),
+            ),
+            AttrColumn::Vec2(v) => mixed!(Vec2, v, 2),
+            AttrColumn::Vec3(v) => mixed!(Vec3, v, 3),
+            AttrColumn::Vec4(v) => mixed!(Vec4, v, 4),
+            AttrColumn::U32(v) => first!(U32, v),
+            AttrColumn::I32(v) => first!(I32, v),
+            AttrColumn::U8(v) => first!(U8, v),
+            AttrColumn::U16x4(v) => first!(U16x4, v),
+            AttrColumn::U64(v) => first!(U64, v),
+        }
+    }
+
+    /// The flags of the new elements: set where every part has it.
+    pub fn bits(&self, old: &BitSet) -> BitSet {
+        let mut new = BitSet::new(self.len());
+        if old.count_ones() > 0 {
+            for element in 0..self.len() {
+                let parts = self.of(element);
+                if !parts.is_empty() && parts.iter().all(|part| old.get(part.0 as usize)) {
+                    new.set(element, true);
+                }
+            }
+        }
+        new
+    }
+}
+
+/// The four strongest bones of a mix of vertices, with weights that add up to one.
+pub fn mix_bones(parts: impl IntoIterator<Item = ([u16; 4], [f32; 4], f32)>) -> ([u16; 4], [f32; 4]) {
+    let mut bones: Vec<(u16, f32)> = Vec::with_capacity(8);
+    for (ids, weights, share) in parts {
+        for (id, weight) in ids.into_iter().zip(weights).filter(|&(_, weight)| weight > 0.0) {
+            match bones.iter_mut().find(|bone| bone.0 == id) {
+                Some(bone) => bone.1 += weight * share,
+                None => bones.push((id, weight * share)),
+            }
+        }
+    }
+    bones.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    bones.truncate(4);
+    let total: f32 = bones.iter().map(|bone| bone.1).sum();
+    let (mut ids, mut weights) = ([0; 4], [0.0; 4]);
+    for (slot, (id, weight)) in bones.into_iter().enumerate() {
+        ids[slot] = id;
+        weights[slot] = weight / total.max(1e-12);
+    }
+    (ids, weights)
+}
+
+/// The faces of a mesh and how they are cut into triangles.
+#[derive(Clone, Copy)]
+pub struct Faces<'a> {
+    pub topo: &'a HalfEdgeMesh,
+    pub tri_indices: &'a [u32],
+    pub tri_to_face: &'a [u32],
+}
+
+impl Faces<'_> {
+    /// For each half-edge, a corner of a triangle at the same corner of the same face.
+    fn triangle_corners(&self) -> Vec<u32> {
+        let mut corners = vec![NONE; self.topo.total_corner_slots()];
+        self.each_triangle_corner(|corner, half_edge| corners[half_edge as usize] = corner);
+        corners
+    }
+
+    fn each_triangle_corner(&self, mut visit: impl FnMut(u32, u32)) {
+        let mut rim = Vec::with_capacity(8);
+        let mut face = NONE;
+        for (corner, &v) in self.tri_indices.iter().enumerate() {
+            let of = self.tri_to_face.get(corner / 3).copied().unwrap_or(NONE);
+            if of != face {
+                face = of;
+                self.half_edges(face, &mut rim);
+            }
+            if let Some(&half_edge) = rim.iter().find(|&&h| self.topo.he_origin[h as usize] == v) {
+                visit(corner as u32, half_edge);
+            }
+        }
+    }
+
+    /// The half-edges around a face, in the order of [`HalfEdgeMesh::face_vertices`].
+    fn half_edges(&self, face: u32, out: &mut Vec<u32>) {
+        out.clear();
+        if face as usize >= self.topo.face_alive.len() || !self.topo.face_alive.get(face as usize) {
+            return;
+        }
+        let first = self.topo.face_first_he[face as usize];
+        let mut at = first;
+        while at != NONE && out.len() <= u16::MAX as usize {
+            out.push(at);
+            at = self.topo.he_next[at as usize];
+            if at == first {
+                break;
+            }
+        }
+    }
+
+    fn rim(&self, face: u32) -> Vec<u32> {
+        let mut rim = Vec::with_capacity(4);
+        self.half_edges(face, &mut rim);
+        rim
+    }
+}
+
+/// Where everything a mesh carries comes from when it takes the place of another.
+pub struct Origins {
+    vertices: Mix,
+    edges: Mix,
+    faces: Mix,
+    /// By half-edge, from half-edges.
+    corners: Mix,
+}
+
+/// The vertices of a subdivided mesh that stand for the edges of the mesh before, by edge slot.
+fn middles_of_edges(coarse: &HalfEdgeMesh) -> Vec<u32> {
+    let mut middles = vec![NONE; coarse.total_edge_slots()];
+    let first = (coarse.vert_count + coarse.live_face_count()) as u32;
+    for (middle, edge) in (first..).zip(coarse.edge_alive.iter_ones()) {
+        middles[edge as usize] = middle;
+    }
+    middles
+}
+
+impl Origins {
+    /// From a mesh to its subdivision.
+    pub fn finer(coarse: &Faces<'_>, fine: &Faces<'_>) -> Self {
+        let (from, to) = (coarse.topo, fine.topo);
+        let middles = middles_of_edges(from);
+        let mut vertices = Mix::with_capacity(to.vert_count);
+        (0..from.vert_count as u32).for_each(|v| vertices.push([v]));
+        let mut faces = Mix::with_capacity(to.total_face_slots());
+        // The half-edges at both ends of each corner's part of the face, and all of the face.
+        let mut quads: Vec<(usize, u32)> = Vec::with_capacity(to.total_face_slots());
+        let mut rims: Vec<Vec<u32>> = Vec::new();
+        for face in from.face_alive.iter_ones() {
+            let rim = coarse.rim(face);
+            vertices.push(rim.iter().map(|&h| from.he_origin[h as usize]));
+            if rim.len() >= 3 {
+                for corner in 0..rim.len() as u32 {
+                    faces.push([face]);
+                    quads.push((rims.len(), corner));
+                }
+                rims.push(rim);
+            }
+        }
+        let mut edge_from = vec![NONE; to.total_edge_slots()];
+        for edge in from.edge_alive.iter_ones() {
+            let ends = [from.edge_v0[edge as usize], from.edge_v1[edge as usize]];
+            vertices.push(ends);
+            for end in ends {
+                if let Some(half) = to.find_edge(end, middles[edge as usize]) {
+                    edge_from[half as usize] = edge;
+                }
+            }
+        }
+        let mut edges = Mix::with_capacity(edge_from.len());
+        edge_from.into_iter().for_each(|edge| edges.push([edge]));
+
+        // A quad goes from its corner to the middle of the next edge, the middle of the face and the
+        // middle of the edge before.
+        let mut slots = vec![(NONE, 0usize); to.total_corner_slots()];
+        for face in to.face_alive.iter_ones() {
+            for (at, half_edge) in fine.rim(face).into_iter().enumerate() {
+                slots[half_edge as usize] = (face, at);
+            }
+        }
+        let mut corners = Mix::with_capacity(slots.len());
+        for (face, at) in slots {
+            let Some(&(rim, corner)) = quads.get(face as usize) else {
+                corners.push([]);
+                continue;
+            };
+            let rim = &rims[rim];
+            let (corner, sides) = (corner as usize, rim.len());
+            match at {
+                0 => corners.push([rim[corner]]),
+                1 => corners.push([rim[corner], rim[(corner + 1) % sides]]),
+                2 => corners.push(rim.iter().copied()),
+                _ => corners.push([rim[corner], rim[(corner + sides - 1) % sides]]),
+            }
+        }
+        Self { vertices, edges, faces, corners }
+    }
+
+    /// From a subdivision back to the mesh it was made of. Going there and back changes nothing.
+    pub fn coarser(fine: &Faces<'_>, coarse: &Faces<'_>) -> Self {
+        let (from, to) = (fine.topo, coarse.topo);
+        let middles = middles_of_edges(to);
+        let mut vertices = Mix::with_capacity(to.vert_count);
+        (0..to.vert_count as u32).for_each(|v| vertices.push([v]));
+        let mut edges = Mix::with_capacity(to.total_edge_slots());
+        for edge in 0..to.total_edge_slots() {
+            let alive = to.edge_alive.get(edge);
+            edges.push(alive.then(|| from.find_edge(to.edge_v0[edge], middles[edge])).flatten());
+        }
+        let mut faces = Mix::with_capacity(to.total_face_slots());
+        let mut corner_from = vec![NONE; to.total_corner_slots()];
+        let mut next = 0u32;
+        for face in 0..to.total_face_slots() as u32 {
+            let rim = coarse.rim(face);
+            if rim.len() < 3 {
+                faces.push([]);
+                continue;
+            }
+            faces.push([next]);
+            for half_edge in rim {
+                corner_from[half_edge as usize] = from.face_first_he.get(next as usize).copied().unwrap_or(NONE);
+                next += 1;
+            }
+        }
+        let mut corners = Mix::with_capacity(corner_from.len());
+        corner_from.into_iter().for_each(|corner| corners.push([corner]));
+        Self { vertices, edges, faces, corners }
+    }
+
+    /// Between two meshes that differ only in how they number the same elements. `vertex_from` gives
+    /// the old number of each new vertex.
+    pub fn renumbered(old: &Faces<'_>, new: &Faces<'_>, vertex_from: &[u32]) -> Self {
+        let (from, to) = (old.topo, new.topo);
+        let mut vertices = Mix::with_capacity(vertex_from.len());
+        vertex_from.iter().for_each(|&v| vertices.push([v]));
+        let old_vertex = |v: u32| vertex_from.get(v as usize).copied().unwrap_or(NONE);
+        let mut edges = Mix::with_capacity(to.total_edge_slots());
+        for edge in 0..to.total_edge_slots() {
+            let alive = to.edge_alive.get(edge);
+            edges.push(alive.then(|| from.find_edge(old_vertex(to.edge_v0[edge]), old_vertex(to.edge_v1[edge]))).flatten());
+        }
+        let named = |mut rim: Vec<u32>| {
+            rim.sort_unstable();
+            rim
+        };
+        let mut found: HashMap<Vec<u32>, u32> = HashMap::with_capacity(from.live_face_count());
+        for face in from.face_alive.iter_ones() {
+            found.insert(named(old.rim(face).iter().map(|&h| from.he_origin[h as usize]).collect()), face);
+        }
+        let mut faces = Mix::with_capacity(to.total_face_slots());
+        let mut corner_from = vec![NONE; to.total_corner_slots()];
+        for face in 0..to.total_face_slots() as u32 {
+            let rim = new.rim(face);
+            let face_from = found.get(&named(rim.iter().map(|&h| old_vertex(to.he_origin[h as usize])).collect())).copied();
+            faces.push(face_from);
+            let old_rim = face_from.map(|face| old.rim(face)).unwrap_or_default();
+            for half_edge in rim {
+                let at = old_vertex(to.he_origin[half_edge as usize]);
+                corner_from[half_edge as usize] = old_rim.iter().copied().find(|&h| from.he_origin[h as usize] == at).unwrap_or(NONE);
+            }
+        }
+        let mut corners = Mix::with_capacity(corner_from.len());
+        corner_from.into_iter().for_each(|corner| corners.push([corner]));
+        Self { vertices, edges, faces, corners }
+    }
+
+    /// The triangles of the old mesh, each under the new number of its face and with the new numbers
+    /// of its vertices. `None` if a face has none.
+    pub fn triangles(&self, old: &Faces<'_>, vertex_from: &[u32]) -> Option<(Vec<u32>, Vec<u32>)> {
+        let mut vertex_to = vec![NONE; vertex_from.len()];
+        (0u32..).zip(vertex_from).for_each(|(new, &v)| vertex_to[v as usize] = new);
+        let mut of_face: Vec<Vec<u32>> = vec![Vec::new(); old.topo.total_face_slots()];
+        for (triangle, &face) in (0u32..).zip(old.tri_to_face) {
+            of_face.get_mut(face as usize)?.push(triangle);
+        }
+        let (mut tri_indices, mut tri_to_face) = (Vec::with_capacity(old.tri_indices.len()), Vec::with_capacity(old.tri_to_face.len()));
+        for face in 0..self.faces.len() {
+            let &(face_from, _) = self.faces.of(face).first()?;
+            for &triangle in &of_face[face_from as usize] {
+                let at = triangle as usize * 3;
+                tri_indices.extend(old.tri_indices[at..at + 3].iter().map(|&v| vertex_to[v as usize]));
+                tri_to_face.push(face as u32);
+            }
+        }
+        (tri_indices.len() == old.tri_indices.len()).then_some((tri_indices, tri_to_face))
+    }
+
+    /// Everything `attrs` holds of the old mesh, for the new one. Corner columns are kept by triangle
+    /// corner if they were, and by half-edge otherwise.
+    pub fn carry(&self, attrs: &AttributeStore, old: &Faces<'_>, new: &Faces<'_>) -> AttributeStore {
+        // Custom normals are always by half-edge, of which a mesh of triangles has as many.
+        let by_triangle = |name: &str, len: usize| len == old.tri_indices.len() && name != semantic::CUSTOM_NORMAL;
+        let of_triangles = std::cell::OnceCell::new();
+        let triangle_corners = || of_triangles.get_or_init(|| self.triangle_corners(old, new));
+        let bones = self.bones(attrs);
+        let mut columns: std::collections::BTreeMap<_, _> = attrs
+            .columns
+            .iter()
+            .map(|((domain, name), column)| {
+                let column = match domain {
+                    AttrDomain::Vertex => self.vertices.column(column),
+                    AttrDomain::Edge => self.edges.column(column),
+                    AttrDomain::Face => self.faces.column(column),
+                    AttrDomain::Corner if by_triangle(name, column.len()) => triangle_corners().column(column),
+                    AttrDomain::Corner => self.corners.column(column),
+                    AttrDomain::Mesh => column.clone(),
+                };
+                ((*domain, name.clone()), column)
+            })
+            .collect();
+        if let Some((ids, weights)) = bones {
+            columns.insert((AttrDomain::Vertex, semantic::SKIN_INDICES4.to_string()), AttrColumn::U16x4(ids));
+            columns.insert((AttrDomain::Vertex, semantic::SKIN_WEIGHTS4.to_string()), AttrColumn::Vec4(weights));
+        }
+        AttributeStore {
+            columns,
+            vert_select: self.vertices.bits(&attrs.vert_select),
+            edge_select: self.edges.bits(&attrs.edge_select),
+            face_select: self.faces.bits(&attrs.face_select),
+            vert_hide: self.vertices.bits(&attrs.vert_hide),
+            face_hide: self.faces.bits(&attrs.face_hide),
+            edge_seam: self.edges.bits(&attrs.edge_seam),
+            edge_sharp: self.edges.bits(&attrs.edge_sharp),
+            uv_pinned: self.corners.bits(&attrs.uv_pinned),
+            mask_disabled: attrs.mask_disabled,
+        }
+    }
+
+    /// The mix of [`Self::corners`], by corner of a triangle on both sides.
+    fn triangle_corners(&self, old: &Faces<'_>, new: &Faces<'_>) -> Mix {
+        let of_half_edge = old.triangle_corners();
+        let mut half_edges = vec![NONE; new.tri_indices.len()];
+        new.each_triangle_corner(|corner, half_edge| half_edges[corner as usize] = half_edge);
+        let mut mix = Mix::with_capacity(half_edges.len());
+        for half_edge in half_edges {
+            let parts = if half_edge == NONE { &[][..] } else { self.corners.of(half_edge as usize) };
+            mix.push(parts.iter().map(|part| of_half_edge[part.0 as usize]));
+        }
+        mix
+    }
+
+    fn bones(&self, attrs: &AttributeStore) -> Option<(Vec<[u16; 4]>, Vec<[f32; 4]>)> {
+        let Some(AttrColumn::U16x4(ids)) = attrs.get(AttrDomain::Vertex, semantic::SKIN_INDICES4) else { return None };
+        let weights = attrs.get_vec4(AttrDomain::Vertex, semantic::SKIN_WEIGHTS4)?;
+        if self.vertices.only_moves() {
+            return None;
+        }
+        let of = |place: u32| (ids.get(place as usize).copied().unwrap_or_default(), weights.get(place as usize).copied().unwrap_or_default());
+        Some(
+            (0..self.vertices.len())
+                .map(|element| match self.vertices.of(element) {
+                    [(place, _)] => of(*place),
+                    parts => mix_bones(parts.iter().map(|&(place, share)| {
+                        let (ids, weights) = of(place);
+                        (ids, weights, share)
+                    })),
+                })
+                .unzip(),
+        )
+    }
+}
+
+/// `own`, with what changed from `then` to `now` taken over from `now`. All three belong to the same
+/// mesh. A column or a flag set that `own` lacks is that of `now`, and one that `now` lacks is gone.
+pub fn with_changes(own: AttributeStore, then: &AttributeStore, now: AttributeStore) -> AttributeStore {
+    fn pick(own: &mut AttrColumn, then: &AttrColumn, now: &AttrColumn) -> bool {
+        macro_rules! pick {
+            ($own:expr, $then:expr, $now:expr) => {{
+                if $own.len() != $now.len() || $then.len() != $now.len() {
+                    return false;
+                }
+                for ((own, then), now) in $own.iter_mut().zip($then).zip($now) {
+                    if then != now {
+                        *own = *now;
+                    }
+                }
+                true
+            }};
+        }
+        match (own, then, now) {
+            (AttrColumn::F32(a), AttrColumn::F32(b), AttrColumn::F32(c)) => pick!(a, b, c),
+            (AttrColumn::Vec2(a), AttrColumn::Vec2(b), AttrColumn::Vec2(c)) => pick!(a, b, c),
+            (AttrColumn::Vec3(a), AttrColumn::Vec3(b), AttrColumn::Vec3(c)) => pick!(a, b, c),
+            (AttrColumn::Vec4(a), AttrColumn::Vec4(b), AttrColumn::Vec4(c)) => pick!(a, b, c),
+            (AttrColumn::U32(a), AttrColumn::U32(b), AttrColumn::U32(c)) => pick!(a, b, c),
+            (AttrColumn::I32(a), AttrColumn::I32(b), AttrColumn::I32(c)) => pick!(a, b, c),
+            (AttrColumn::U8(a), AttrColumn::U8(b), AttrColumn::U8(c)) => pick!(a, b, c),
+            (AttrColumn::U16x4(a), AttrColumn::U16x4(b), AttrColumn::U16x4(c)) => pick!(a, b, c),
+            (AttrColumn::U64(a), AttrColumn::U64(b), AttrColumn::U64(c)) => pick!(a, b, c),
+            _ => false,
+        }
+    }
+    fn pick_bits(mut own: BitSet, then: &BitSet, now: BitSet) -> BitSet {
+        if own.len() != now.len() || then.len() != now.len() {
+            return now;
+        }
+        for at in 0..now.len() {
+            if then.get(at) != now.get(at) {
+                own.set(at, now.get(at));
+            }
+        }
+        own
+    }
+    let AttributeStore { columns: mut own_columns, .. } = own;
+    let columns = now
+        .columns
+        .into_iter()
+        .map(|(key, now)| {
+            let kept = own_columns.remove(&key).and_then(|mut own| pick(&mut own, then.columns.get(&key)?, &now).then_some(own));
+            (key, kept.unwrap_or(now))
+        })
+        .collect();
+    AttributeStore {
+        columns,
+        vert_select: pick_bits(own.vert_select, &then.vert_select, now.vert_select),
+        edge_select: pick_bits(own.edge_select, &then.edge_select, now.edge_select),
+        face_select: pick_bits(own.face_select, &then.face_select, now.face_select),
+        vert_hide: pick_bits(own.vert_hide, &then.vert_hide, now.vert_hide),
+        face_hide: pick_bits(own.face_hide, &then.face_hide, now.face_hide),
+        edge_seam: pick_bits(own.edge_seam, &then.edge_seam, now.edge_seam),
+        edge_sharp: pick_bits(own.edge_sharp, &then.edge_sharp, now.edge_sharp),
+        uv_pinned: pick_bits(own.uv_pinned, &then.uv_pinned, now.uv_pinned),
+        mask_disabled: now.mask_disabled,
+    }
+}

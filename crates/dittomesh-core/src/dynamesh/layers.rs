@@ -39,6 +39,25 @@ fn arrays_of_keys(stack: &mut ShapeKeyStack) -> (Offsets<'_>, Vec<Offsets<'_>>) 
 }
 
 impl Mesh {
+    /// Moves what sculpt layers, shape keys and a skin hold for each vertex to the numbers the vertices
+    /// have now. `from` gives the number each had before.
+    pub(crate) fn renumber_values_of_vertices(&mut self, from: &[u32]) {
+        let mut shown = self.shape_keys.shown.take();
+        let (base, layers) = arrays_of_layers(&mut self.sculpt_layers);
+        let (basis, keys) = arrays_of_keys(&mut self.shape_keys);
+        let mut lists: Vec<&mut Vec<f32>> = base.into_iter().chain(basis).chain(layers.into_iter().chain(keys).flatten()).collect();
+        lists.extend(shown.iter_mut().flatten());
+        let skin = &mut self.skin;
+        lists.extend([&mut skin.rest_px, &mut skin.rest_py, &mut skin.rest_pz, &mut skin.rest_nx, &mut skin.rest_ny, &mut skin.rest_nz]);
+        if let Some(posed) = &mut skin.posed {
+            lists.extend(&mut std::sync::Arc::make_mut(posed).at);
+        }
+        for list in lists.into_iter().filter(|list| list.len() == from.len()) {
+            *list = from.iter().map(|&v| list[v as usize]).collect();
+        }
+        self.shape_keys.shown = shown;
+    }
+
     /// Runs a remesh and brings shape keys, sculpt layers and multires levels in line with the mesh
     /// it leaves. The undo step of the remesh, if it made one, brings them back too.
     pub(crate) fn with_layers_following<R>(&mut self, run: impl FnOnce(&mut Self) -> (R, Outcome)) -> R {

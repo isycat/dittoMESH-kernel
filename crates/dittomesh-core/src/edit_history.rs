@@ -139,6 +139,8 @@ impl Mesh {
             self.undo.truncate(edit.position);
             let entry = UndoEntry::FullSnapshot { label, geom: edit.geom, topo: edit.topo, attrs: edit.attrs };
             self.undo.push_with_extras(entry, edit.extras);
+        } else if self.sculpt_layers.is_active() {
+            self.undo.note_layer(self.sculpt_layers.active_layer);
         }
         true
     }

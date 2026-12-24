@@ -32,6 +32,7 @@ const SHAPE_KEYS: u8 = 5;
 const LEVELS: u8 = 6;
 const SKIN: u8 = 7;
 const TRIANGLES: u8 = 8;
+const LEVEL_ATTRIBUTES: u8 = 9;
 
 /// A mesh to write: `shape` has its polygons, and `mesh` everything that belongs to vertices.
 pub(super) struct Source<'a> {
@@ -301,6 +302,7 @@ fn write_mesh(out: &mut Vec<u8>, source: &Source<'_>) {
     write_sculpt_layers(out, &mesh.sculpt_layers);
     write_shape_keys(out, &mesh.shape_keys, &mesh.geom);
     write_levels(out, &mesh.multires, &mesh.geom);
+    write_level_attributes(out, &mesh.multires, &mesh.geom);
     write_skin(out, &mesh.skin, &mesh.geom);
 }
 
@@ -323,6 +325,7 @@ fn read_mesh(r: &mut Reader<'_>, mesh: &mut Mesh) -> Result<(), String> {
                 }
             }
             TRIANGLES => read_triangles(body, mesh)?,
+            LEVEL_ATTRIBUTES => read_level_attributes(body, &mut mesh.multires)?,
             SKIN => mesh.skin = read_skin(body, &mesh.geom)?,
             _ => {}
         }
@@ -585,7 +588,7 @@ fn read_levels(r: &mut Reader<'_>) -> Result<MultiresStack, String> {
                     return Err("invalid subdivision base in .d3d".into());
                 }
                 let (disp_t, disp_b, disp_n) = (Vec::new(), Vec::new(), Vec::new());
-                MultiresLevel { level, base_px, base_py, base_pz, base_nx, base_ny, base_nz, disp_t, disp_b, disp_n, topo, tri_indices, tri_to_face }
+                MultiresLevel { level, base_px, base_py, base_pz, base_nx, base_ny, base_nz, disp_t, disp_b, disp_n, topo, tri_indices, tri_to_face, attrs: None }
             }
         };
         if next.base_px.len() != len {
@@ -595,6 +598,59 @@ fn read_levels(r: &mut Reader<'_>) -> Result<MultiresStack, String> {
         levels.push(next);
     }
     Ok(MultiresStack { levels, active_level })
+}
+
+/// What the mesh carried on the levels above the one in use. Their elements have the numbers that a
+/// subdivision gives them, so they come back in the same order.
+fn write_level_attributes(out: &mut Vec<u8>, stack: &MultiresStack, geom: &GeometryStore) {
+    let kept: Vec<(usize, &AttributeStore)> = stack.levels.iter().enumerate().filter_map(|(at, level)| Some((at, level.attrs.as_deref()?))).collect();
+    if kept.is_empty() || !stack.fits(geom) {
+        return;
+    }
+    record(out, LEVEL_ATTRIBUTES, |out| {
+        write_u32(out, kept.len() as u32);
+        for (at, attrs) in kept {
+            write_u32(out, at as u32);
+            write_u8(out, u8::from(attrs.mask_disabled));
+            for flags in level_flags(attrs) {
+                write_u32(out, flags.len() as u32);
+                write_bits(out, flags, 0..flags.len() as u32);
+            }
+            write_u32(out, attrs.columns.len() as u32);
+            for ((domain, name), column) in &attrs.columns {
+                write_column(out, *domain, name, column);
+            }
+        }
+    });
+}
+
+fn level_flags(attrs: &AttributeStore) -> [&BitSet; 8] {
+    let AttributeStore { vert_select, edge_select, face_select, vert_hide, face_hide, edge_seam, edge_sharp, uv_pinned, .. } = attrs;
+    [vert_select, edge_select, face_select, vert_hide, face_hide, edge_seam, edge_sharp, uv_pinned]
+}
+
+fn read_level_attributes(r: &mut Reader<'_>, stack: &mut MultiresStack) -> Result<(), String> {
+    for _ in 0..r.read_u32()? {
+        let at = r.read_u32()? as usize;
+        let mut attrs = AttributeStore { mask_disabled: r.read_u8()? != 0, ..Default::default() };
+        let most = stack.levels.get(at).map_or(0, |level| level.base_px.len().max(level.topo.total_corner_slots()));
+        let AttributeStore { vert_select, edge_select, face_select, vert_hide, face_hide, edge_seam, edge_sharp, uv_pinned, .. } = &mut attrs;
+        for flags in [vert_select, edge_select, face_select, vert_hide, face_hide, edge_seam, edge_sharp, uv_pinned] {
+            let len = r.read_u32()? as usize;
+            if len > most {
+                return Err("invalid flags in .d3d".into());
+            }
+            read_bits(r, flags, len, |i| u32::try_from(i).ok())?;
+        }
+        for _ in 0..r.read_u32()? {
+            let (domain, name, column) = read_column(r)?;
+            attrs.set_column(domain, &name, column);
+        }
+        if let Some(level) = stack.levels.get_mut(at) {
+            level.attrs = Some(std::sync::Arc::new(attrs));
+        }
+    }
+    Ok(())
 }
 
 fn write_indices(out: &mut Vec<u8>, values: &[u32]) {
@@ -800,6 +856,25 @@ mod tests {
         assert_eq!(loaded.shape_keys, mesh.shape_keys);
         assert_eq!(loaded.skin, mesh.skin);
         assert_eq!(loaded.geom.px, mesh.geom.px);
+    }
+
+    #[test]
+    fn masks_of_finer_levels_come_back() {
+        let mut mesh = cube();
+        mesh.multires_add_level();
+        mesh.multires_add_level();
+        let vc = mesh.geom.vertex_count();
+        let painted: Vec<f32> = (0..vc).map(|v| (v % 7) as f32 / 7.0).collect();
+        mesh.attrs.ensure_sculpt_mask(vc).copy_from_slice(&painted);
+        mesh.attrs.edge_seam.set(17, true);
+        let sharp = mesh.topo.as_ref().map(|topo| (topo.edge_v0[17], topo.edge_v1[17])).unwrap();
+        assert!(mesh.multires_switch_level(0));
+        let mut loaded = reopened(&mesh);
+        assert!(loaded.multires_switch_level(2));
+        assert_eq!(loaded.attrs.sculpt_mask().unwrap(), &painted);
+        let topo = loaded.topo.as_ref().unwrap();
+        let seams: Vec<(u32, u32)> = loaded.attrs.edge_seam.iter_ones().map(|e| (topo.edge_v0[e as usize], topo.edge_v1[e as usize])).collect();
+        assert_eq!(seams, [sharp]);
     }
 
     fn switch(mesh: &mut Mesh, level: u32) {

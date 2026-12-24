@@ -3073,7 +3073,7 @@ pub unsafe extern "C" fn dm_sculpt_layer_add(scene: *mut DmScene, mesh_id: u64, 
 pub unsafe extern "C" fn dm_sculpt_layer_count(scene: *const DmScene, mesh_id: u64) -> u32 {
     catch_ffi_panic("dm_sculpt_layer_count", FfiFallback::ffi_fallback(), || {
     let mesh = (unsafe { scene.as_ref() }).and_then(|scene| scene.inner.get(mesh_id));
-    mesh.map_or(0, |mesh| mesh.sculpt_layers.layers.len() as u32)
+    mesh.map_or(0, dittomesh_core::Mesh::sculpt_layer_count)
 })
 }
 
@@ -3128,7 +3128,7 @@ pub unsafe extern "C" fn dm_sculpt_layer_set_strength(scene: *mut DmScene, mesh_
     catch_ffi_panic("dm_sculpt_layer_set_strength", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
-    i32::from(mesh.sculpt_layers.set_strength(layer_idx as usize, strength))
+    i32::from(mesh.change_sculpt_layers(|layers| layers.set_strength(layer_idx as usize, strength)))
 })
 }
 
@@ -3146,7 +3146,7 @@ pub unsafe extern "C" fn dm_sculpt_layer_set_muted(scene: *mut DmScene, mesh_id:
     catch_ffi_panic("dm_sculpt_layer_set_muted", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
-    i32::from(mesh.sculpt_layers.set_muted(layer_idx as usize, muted != 0))
+    i32::from(mesh.change_sculpt_layers(|layers| layers.set_muted(layer_idx as usize, muted != 0)))
 })
 }
 
@@ -3155,7 +3155,7 @@ pub unsafe extern "C" fn dm_sculpt_layer_merge_down(scene: *mut DmScene, mesh_id
     catch_ffi_panic("dm_sculpt_layer_merge_down", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
-    if !mesh.sculpt_layers.merge_down(layer_idx as usize) {
+    if !mesh.change_sculpt_layers(|layers| layers.merge_down(layer_idx as usize)) {
         return 0;
     }
     i32::from(mesh.sculpt_layer_evaluate())
@@ -3176,10 +3176,7 @@ pub unsafe extern "C" fn dm_sculpt_layer_remove(scene: *mut DmScene, mesh_id: u6
     catch_ffi_panic("dm_sculpt_layer_remove", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
-    if mesh.sculpt_layers.active_layer != Some(layer_idx as usize) {
-        mesh.sculpt_layer_record_active();
-    }
-    if !mesh.sculpt_layers.remove_layer(layer_idx as usize) {
+    if !mesh.change_sculpt_layers(|layers| layers.remove_layer(layer_idx as usize)) {
         return 0;
     }
     i32::from(mesh.sculpt_layer_evaluate())
@@ -3191,8 +3188,7 @@ pub unsafe extern "C" fn dm_sculpt_layer_move(scene: *mut DmScene, mesh_id: u64,
     catch_ffi_panic("dm_sculpt_layer_move", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
-    mesh.sculpt_layer_record_active();
-    if !mesh.sculpt_layers.move_layer(from_idx as usize, to_idx as usize) {
+    if !mesh.change_sculpt_layers(|layers| layers.move_layer(from_idx as usize, to_idx as usize)) {
         return 0;
     }
     i32::from(mesh.sculpt_layer_evaluate())
@@ -3204,8 +3200,7 @@ pub unsafe extern "C" fn dm_sculpt_layer_set_active(scene: *mut DmScene, mesh_id
     catch_ffi_panic("dm_sculpt_layer_set_active", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
-    mesh.sculpt_layer_record_active();
-    i32::from(mesh.sculpt_layers.set_active_layer(layer_idx as usize))
+    i32::from(mesh.change_sculpt_layers(|layers| layers.set_active_layer(layer_idx as usize)))
 })
 }
 

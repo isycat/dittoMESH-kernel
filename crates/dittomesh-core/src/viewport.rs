@@ -176,6 +176,8 @@ impl EditTransformSession {
             verts,
             positions,
         });
+        let layer = mesh.sculpt_layers.active_layer.filter(|_| mesh.sculpt_layers.is_active());
+        mesh.undo.note_layer(layer);
         if let Some(matrix) = self.whole.take().filter(|_| mesh.shape_keys.is_active()) {
             mesh.undo.put_extras_of_last_step(true, Box::new(MeshExtras::of(mesh)));
             mesh.shape_keys.transform(&matrix);

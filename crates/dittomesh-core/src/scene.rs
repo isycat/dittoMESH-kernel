@@ -614,7 +614,7 @@ impl Mesh {
         } else {
             self.dyntopo_shadow = None;
         }
-        if recorded_layer.is_some() {
+        if self.undo.position() != steps_before {
             self.undo.note_layer(recorded_layer);
         }
         if self.stroke_found_creases && self.shades_smooth() && (changed_topology || self.undo.position() != steps_before) {
@@ -753,7 +753,18 @@ impl Mesh {
         })
     }
 
+    /// Whether something beside the attributes holds a value for each vertex: multires levels, sculpt
+    /// layers or shape keys. Dynamic topology would leave those behind, so it does not run on the mesh.
+    pub fn keeps_topology(&self) -> bool {
+        self.multires.fits(&self.geom)
+            || self.sculpt_layers.fits(&self.geom)
+            || (!self.shape_keys.keys.is_empty() && self.shape_keys.basis_px.len() == self.geom.vertex_count())
+    }
+
     fn apply_simplify_dab(&mut self, center: [f32; 3], params: BrushParams) -> DabResult {
+        if self.keeps_topology() {
+            return DabResult::default();
+        }
         if !self.pbvh.valid && self.geom.tri_count() >= 512 {
             self.ensure_pbvh(true);
         }
@@ -788,6 +799,9 @@ impl Mesh {
     }
 
     pub fn dyntopo_refine_in_sphere(&mut self, center: [f32; 3], radius: f32, detail_size: f32) -> u32 {
+        if self.keeps_topology() {
+            return 0;
+        }
         if !self.pbvh.valid && self.geom.tri_count() >= 512 {
             self.ensure_pbvh(true);
         }
@@ -1852,7 +1866,6 @@ impl Mesh {
         self.multires.conform_base(
             &mut self.geom,
             &mut self.topo,
-            &mut self.attrs,
             &mut self.pbvh,
             &mut self.dirty,
         )
@@ -1863,7 +1876,6 @@ impl Mesh {
         self.multires.apply_base(
             &mut self.geom,
             &mut self.topo,
-            &mut self.attrs,
             &mut self.pbvh,
             &mut self.dirty,
         )
@@ -1876,7 +1888,13 @@ impl Mesh {
 
     pub fn multires_rebuild_subdivisions(&mut self, max_levels: u32) -> u32 {
         self.ensure_topology();
-        self.multires.rebuild_subdivisions(&self.geom, self.topo.as_ref().unwrap(), max_levels)
+        let Some(topo) = self.topo.as_mut() else { return 0 };
+        let Some(numbers) = self.multires.rebuild_subdivisions(&mut self.geom, topo, &mut self.attrs, &mut self.pbvh, &mut self.dirty, max_levels) else {
+            return 0;
+        };
+        self.ray_bvh.invalidate();
+        self.renumber_values_of_vertices(&numbers);
+        self.multires.level_count() - 1
     }
 
     // --- Blender 5 Edit Mode, Booleans & Shape Keys ---
@@ -2132,6 +2150,17 @@ impl Mesh {
 
     pub fn sculpt_layer_record_active(&mut self) -> bool {
         self.sculpt_layers.record_current_to_active(&self.geom)
+    }
+
+    /// The sculpt layers of the mesh: none once an operation has changed the topology they were made for.
+    pub fn sculpt_layer_count(&self) -> u32 {
+        if self.sculpt_layers.fits(&self.geom) { self.sculpt_layers.layers.len() as u32 } else { 0 }
+    }
+
+    /// Changes the stack of sculpt layers, once it holds what was sculpted since the last change.
+    pub fn change_sculpt_layers(&mut self, change: impl FnOnce(&mut SculptLayerStack) -> bool) -> bool {
+        self.sculpt_layer_record_active();
+        change(&mut self.sculpt_layers)
     }
 
     pub fn sculpt_layer_evaluate(&mut self) -> bool {
