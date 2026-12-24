@@ -294,5 +294,10 @@ mod tests {
         assert_ne!(mesh.dirty.attribute_generation, before);
         assert_eq!(mesh.list_face_groups(), [(1, 15), (2, 16), (7, 1)]);
         assert_eq!(unused_group(&mesh.attrs), 8);
+
+        mesh.begin_sculpt_stroke(BrushKind::FaceSet, [-0.75, 0.0, -0.75]);
+        mesh.sculpt_dab([-0.75, 0.0, -0.75], [0.0, 1.0, 0.0], BrushParams { invert: 1, ..params });
+        mesh.end_sculpt_stroke();
+        assert_eq!(mesh.list_face_groups(), [(0, 1), (1, 15), (2, 16)]);
     }
 }

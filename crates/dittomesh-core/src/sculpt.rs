@@ -634,9 +634,11 @@ impl SculptStroke {
                 continue;
             }
 
-            // The Face Set brush gives the faces under it the group `params.secondary`.
+            // The Face Set brush gives the faces under it the group `params.secondary`, or takes them out of
+            // theirs when inverted.
             if params.kind == BrushKind::FaceSet {
-                total_modified += crate::face_sets::paint(geom, attrs, pbvh, hit_leaves, c, params.radius, params.secondary.max(1.0) as i32);
+                let group = if params.invert != 0 { 0 } else { params.secondary.max(1.0) as i32 };
+                total_modified += crate::face_sets::paint(geom, attrs, pbvh, hit_leaves, c, params.radius, group);
                 self.query_scratch = hit_leaves_buf;
                 continue;
             }
