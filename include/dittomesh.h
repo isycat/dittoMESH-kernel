@@ -312,6 +312,7 @@ typedef struct DmDynaMeshReport {
     float remesh_ms;
     float paint_ms;
 } DmDynaMeshReport;
+struct DmMaterialStack;
 /* Rebuilds the mesh as even quads. edge_length is the size of the quads; when it is not above zero, resolution quads
    span the longest side. project from 0 to 1 pulls the new vertices onto the old surface. max_quads of 0 means the
    kernel's own budget. With a stack, the mesh gets a new UV layout and the painted layers move to it; stack and

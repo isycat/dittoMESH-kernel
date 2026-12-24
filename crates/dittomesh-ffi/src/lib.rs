@@ -1503,7 +1503,8 @@ pub struct DmDynaMeshReport {
 /// not above zero, `resolution` quads span the longest side of the mesh. `project` from 0 to 1
 /// pulls the new vertices onto the old surface (1 keeps the volume over repeated remeshes).
 /// `max_quads` of 0 means the kernel's own budget. With `stack`, the mesh gets a new UV layout
-/// and the painted layers of the stack move to it; without, the UVs are cleared. One undo step
+/// and the painted layers of the stack move to it; without, the UVs are cleared, and the remesh
+/// engine chosen for the process does the work. One undo step
 /// of the mesh. Returns 1 when the mesh was remeshed; `out_report`, if given, says what happened.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mesh_dynamesh(
@@ -1540,6 +1541,11 @@ pub unsafe extern "C" fn dm_mesh_dynamesh(
                         stack.cached_brush_stamp = None;
                     }
                     done
+                }
+                // The switch back to the old remesh holds here too. That one knows nothing of paint.
+                None if dittomesh_core::remesh_engine() == dittomesh_core::RemeshEngine::Legacy && edge_length > 0.0 => {
+                    let result = mesh.voxel_remesh(edge_length, params.smooth_iterations);
+                    return DmDynaMeshReport { status: 0, result, voxel_size: edge_length, ..Default::default() };
                 }
                 None => mesh.dynamesh(&params, None),
             };
