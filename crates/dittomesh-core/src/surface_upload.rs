@@ -73,9 +73,13 @@ impl SurfaceUpload {
         let known = held != 0 && held == self.state;
         let now = surface.signature();
 
-        // After a topology change the cache may know exactly which parts differ, for a mesh drawn in one run.
-        let one_run = self.runs.len() == 1 && surface.tri_material_slots.iter().all(|&slot| slot == self.runs[0].slot);
-        if known && one_run && surface.patch_from(self.signature).is_some() {
+        // After a topology change the cache may know exactly which parts differ, for a mesh drawn in one run. The slots
+        // are looked at last, because that takes longer the more triangles there are.
+        let patchable = known
+            && self.runs.len() == 1
+            && surface.patch_from(self.signature).is_some()
+            && surface.tri_material_slots.iter().all(|&slot| slot == self.runs[0].slot);
+        if patchable {
             std::mem::swap(&mut self.vertex_ranges, &mut surface.patch.vertex_ranges);
             std::mem::swap(&mut self.index_ranges, &mut surface.patch.index_ranges);
             self.runs[0].index_count = surface.tri_indices.len() as u32;
