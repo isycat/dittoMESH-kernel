@@ -339,11 +339,14 @@ impl GpuViewport {
         };
         let backend_name = format!("{backend_label} ({})", info.name);
 
+        let mut limits = wgpu::Limits::default().using_resolution(adapter.limits());
+        // The default of 256 MiB is less than the vertices of a large sculpt.
+        limits.max_buffer_size = adapter.limits().max_buffer_size;
         let (device, queue) = pollster::block_on(adapter.request_device(
             &wgpu::DeviceDescriptor {
                 label: Some("dittomesh_gpu_device"),
                 required_features: wgpu::Features::empty(),
-                required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
+                required_limits: limits,
                 memory_hints: wgpu::MemoryHints::Performance,
             },
             None,
@@ -478,6 +481,7 @@ impl GpuViewport {
     }
 
     pub fn sync_mesh(&mut self, scene: &mut Scene, mesh_id: u64) -> bool {
+        scene.refresh_modifier_targets(mesh_id, false);
         let Some(mesh) = scene.get_mut(mesh_id) else {
             self.meshes.remove(&mesh_id);
             return false;
@@ -1181,6 +1185,7 @@ impl GpuViewport {
 
         // 2. Sync all referenced meshes from Scene into resident GPU VBOs/IBOs.
         for d in draws {
+            scene.refresh_modifier_targets(d.mesh_id, false);
             if let Some(mesh) = scene.get_mut(d.mesh_id) {
                 let s = GpuMeshBuffers::sync_from_mesh(&mut self.meshes, &self.device, &self.queue, d.mesh_id, mesh);
                 self.record_mesh_sync_stats(s);
