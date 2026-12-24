@@ -257,8 +257,9 @@ impl MeshDelta {
         attrs: &AttributeStore,
         then_geom: &GeometryStore,
         then_attrs: &AttributeStore,
-        then_topo: Option<HalfEdgeMesh>,
+        mut then_topo: Option<HalfEdgeMesh>,
     ) -> Self {
+        then_topo.iter_mut().for_each(HalfEdgeMesh::drop_edge_map);
         let arrays = [
             ArrayDelta::between(&geom.px, &then_geom.px),
             ArrayDelta::between(&geom.py, &then_geom.py),
@@ -418,9 +419,11 @@ impl MeshDelta {
         }
         std::mem::swap(&mut attrs.mask_disabled, &mut self.mask_disabled);
         std::mem::swap(topo, &mut self.topo);
+        self.topo.iter_mut().for_each(HalfEdgeMesh::drop_edge_map);
+        topo.iter_mut().for_each(HalfEdgeMesh::ensure_edge_map);
     }
 
-    /// The bytes this holds, the half-edge topology aside.
+    /// The bytes this holds.
     pub fn held_bytes(&self) -> usize {
         let columns: usize = self
             .columns
@@ -431,7 +434,10 @@ impl MeshDelta {
             })
             .sum();
         let flags: usize = self.flags.iter().flatten().map(|set| set.len() / 8).sum();
-        self.arrays.iter().map(ArrayDelta::held_bytes).sum::<usize>() + columns + flags
+        self.arrays.iter().map(ArrayDelta::held_bytes).sum::<usize>()
+            + columns
+            + flags
+            + self.topo.as_ref().map_or(0, HalfEdgeMesh::held_bytes)
     }
 }
 

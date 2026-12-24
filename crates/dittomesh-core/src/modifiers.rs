@@ -4,11 +4,13 @@
 //! Shrinkwrap (AVX2 RayBvh), SimpleDeform (Twist/Bend/Taper/Stretch), Lattice FFD (5.0),
 //! Skeleton (Zig SIMD LBS/DQS), Weld, Triangulate, EdgeSplit, Screw, CurveToTube (5.0), ScatterOnSurface (5.0).
 
+use crate::attr::{AttrColumn, AttrDomain, semantic};
+use crate::bitset::BitSet;
 use crate::boolean::BooleanOp;
 use crate::dynamesh::{DynaMeshError, DynaMeshParams, DynaMeshReport, DynaSize};
 use crate::edit_b5::{MiterMode, TriangulateMethod};
 use crate::geometry::GeometryStore;
-use crate::scene::Mesh;
+use crate::scene::{Mesh, Scene};
 use crate::sculpt_filters::MeshFilterKind;
 use crate::zig_ffi::{BoneMat3x4, DualQuat};
 
@@ -19,6 +21,20 @@ pub enum SimpleDeformMode {
     Bend = 1,
     Taper = 2,
     Stretch = 3,
+}
+
+/// Where a modifier's copy of another mesh came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TargetSource {
+    pub mesh_id: u64,
+    /// The change counters of that mesh when it was copied.
+    generations: [u64; 2],
+}
+
+impl TargetSource {
+    pub fn of(mesh_id: u64, mesh: &Mesh) -> Self {
+        Self { mesh_id, generations: [mesh.dirty.geometry_generation, mesh.dirty.topology_generation] }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -85,6 +101,8 @@ pub enum Modifier {
     /// Shrinkwrap projection onto target mesh via 16-core nearest-surface or bidirectional RayBvh.
     Shrinkwrap {
         target: GeometryStore,
+        /// The mesh of the scene that `target` was copied from, whose edits it follows.
+        source: Option<TargetSource>,
         offset: f32,
         mode: u32,
     },
@@ -160,14 +178,14 @@ pub struct ModifierStack {
     /// Monotonic revision bumped on every stack mutation so render caches detect modifier edits in O(1).
     pub revision: u64,
     /// Beyond-Blender per-slot incremental cache: editing modifier `k` only re-evaluates `k..N`!
-    cache_base_gen: u64,
+    cache_base_gens: [u64; 3],
     cached_slots: Vec<Option<(GeometryStore, crate::attr::AttributeStore)>>,
 }
 
 impl ModifierStack {
     /// A copy without the meshes kept from the last evaluation.
     pub fn clone_without_cache(&self) -> Self {
-        Self { entries: self.entries.clone(), revision: self.revision, cache_base_gen: 0, cached_slots: vec![None; self.cached_slots.len()] }
+        Self { entries: self.entries.clone(), revision: self.revision, cache_base_gens: [0; 3], cached_slots: vec![None; self.cached_slots.len()] }
     }
 
     #[inline]
@@ -255,9 +273,9 @@ impl ModifierStack {
     /// Incremental evaluation: reuses cached slot `k - 1` whenever base generation matches and
     /// only evaluates dirty trailing modifiers `k..N` (zero redundant Subsurf/Boolean/Remesh work!).
     pub fn evaluate_cached(&mut self, base: &Mesh) -> (Mesh, usize) {
-        let base_gen = base.dirty.geometry_generation ^ base.dirty.topology_generation.rotate_left(17);
-        if self.cache_base_gen != base_gen {
-            self.cache_base_gen = base_gen;
+        let base_gens = [base.dirty.geometry_generation, base.dirty.topology_generation, base.dirty.attribute_generation];
+        if self.cache_base_gens != base_gens {
+            self.cache_base_gens = base_gens;
             self.cached_slots.clear();
             self.cached_slots.resize(self.entries.len(), None);
         }
@@ -313,6 +331,34 @@ impl ModifierStack {
                 apply_single_modifier(&entry.modifier, mesh);
             }
         }
+    }
+}
+
+impl Scene {
+    /// Gives the modifiers of a mesh new copies of the meshes they refer to, where those have changed. A mesh in the
+    /// middle of an edit or a stroke is left for the end of it, unless `now`: following every step would cost too much.
+    pub fn refresh_modifier_targets(&mut self, mesh_id: u64, now: bool) {
+        let Some(mesh) = self.get(mesh_id) else { return };
+        if !now && mesh.is_being_edited() {
+            return;
+        }
+        let mut changed = Vec::new();
+        for (slot, entry) in mesh.modifiers.entries.iter().enumerate() {
+            let Modifier::Shrinkwrap { source: Some(source), .. } = &entry.modifier else { continue };
+            let Some(target) = self.get(source.mesh_id) else { continue };
+            let current = TargetSource::of(source.mesh_id, target);
+            if current != *source && (now || !(target.is_being_edited() || target.stroke.active)) {
+                changed.push((slot, target.geom.clone_for_undo(), current));
+            }
+        }
+        let Some(first) = changed.first().map(|(slot, ..)| *slot) else { return };
+        let Some(mesh) = self.get_mut(mesh_id) else { return };
+        for (slot, geom, current) in changed {
+            if let Modifier::Shrinkwrap { target, source, .. } = &mut mesh.modifiers.entries[slot].modifier {
+                (*target, *source) = (geom, Some(current));
+            }
+        }
+        mesh.modifiers.invalidate_from(first);
     }
 }
 
@@ -459,7 +505,7 @@ fn apply_single_modifier(modifier: &Modifier, mesh: &mut Mesh) {
                 Modifier::WeightedNormal { keep_sharp: _ } => {
                     mesh.compute_weighted_normals(crate::menu_ops::WeightedNormalMode::AreaAndAngle, 1.0);
                 }
-                Modifier::Shrinkwrap { target, offset, mode } => {
+                Modifier::Shrinkwrap { target, offset, mode, .. } => {
                     if offset.is_finite() && target.tri_count() > 0 {
                         crate::retopo::shrinkwrap_vertices(
                             mesh,
@@ -536,6 +582,8 @@ fn apply_array_modifier(
     if count <= 1 {
         return;
     }
+    let edges = marked_edges(mesh);
+    repeat_attributes(mesh, count as usize);
     let src = mesh.geom.clone();
     let vc = src.vertex_count();
     let tc = src.tri_count();
@@ -593,7 +641,80 @@ fn apply_array_modifier(
     mesh.topo = None;
     mesh.pbvh.invalidate();
     mesh.ray_bvh.invalidate();
+    mark_edges(mesh, &edges, count, vc as u32);
     mesh.dirty.mark_all_dirty(mesh.geom.vertex_count() as u32);
+}
+
+/// What an edge has beside its vertices: seam, sharp, and its values in the columns of edges.
+struct MarkedEdges {
+    /// The two vertices of each, and its number before.
+    edges: Vec<([u32; 2], u32)>,
+    seam: BitSet,
+    sharp: BitSet,
+    columns: Vec<(String, AttrColumn)>,
+}
+
+/// Takes the marks of the edges off a mesh whose edges are about to get other numbers.
+fn marked_edges(mesh: &mut Mesh) -> MarkedEdges {
+    let attrs = &mut mesh.attrs;
+    let names: Vec<_> = attrs.columns.keys().filter(|(domain, _)| *domain == AttrDomain::Edge).cloned().collect();
+    let columns: Vec<_> = names.into_iter().filter_map(|key| attrs.columns.remove(&key).map(|column| (key.1, column))).collect();
+    let (seam, sharp) = (std::mem::take(&mut attrs.edge_seam), std::mem::take(&mut attrs.edge_sharp));
+    attrs.edge_select = BitSet::default();
+    let any = !columns.is_empty() || seam.count_ones() + sharp.count_ones() > 0;
+    let edges = match &mesh.topo {
+        Some(topo) if any => topo.edge_alive.iter_ones().map(|e| ([topo.edge_v0[e as usize], topo.edge_v1[e as usize]], e)).collect(),
+        _ => Vec::new(),
+    };
+    MarkedEdges { edges, seam, sharp, columns }
+}
+
+/// Puts the marks on the edges of `count` copies, each with `vc` vertices.
+fn mark_edges(mesh: &mut Mesh, marked: &MarkedEdges, count: u32, vc: u32) {
+    if marked.edges.is_empty() {
+        return;
+    }
+    let topo = mesh.ensure_topology();
+    let mut from = vec![crate::topology::NONE; topo.total_edge_slots()];
+    for copy in 0..count {
+        for &([a, b], old) in &marked.edges {
+            if let Some(e) = topo.find_edge(a + copy * vc, b + copy * vc) {
+                from[e as usize] = old;
+            }
+        }
+    }
+    for (e, &old) in from.iter().enumerate() {
+        mesh.attrs.edge_seam.set(e, marked.seam.get(old as usize));
+        mesh.attrs.edge_sharp.set(e, marked.sharp.get(old as usize));
+    }
+    for (name, column) in &marked.columns {
+        let mut column = column.clone();
+        column.permute(&from);
+        mesh.attrs.set_column(AttrDomain::Edge, name, column);
+    }
+}
+
+/// Gives `count` copies of a mesh, one after the other, the values that its vertices, faces and corners have. Those of
+/// corners come out per corner of a triangle, because the copies have no topology.
+fn repeat_attributes(mesh: &mut Mesh, count: usize) {
+    let repeated = |len: usize| -> Vec<u32> { (0..count).flat_map(|_| 0..len as u32).collect() };
+    let corners = mesh.geom.tri_indices.len();
+    if mesh.attrs.uv0_corner().is_some() {
+        let uvs = mesh.extract_triangle_uvs();
+        mesh.attrs.set_column(AttrDomain::Corner, semantic::UV0, AttrColumn::Vec2(uvs));
+    }
+    // Other values per corner of a polygon have no place on a triangle.
+    mesh.attrs.columns.retain(|(domain, _), column| *domain != AttrDomain::Corner || column.len() == corners);
+    let order = repeated(corners);
+    for ((domain, _), column) in &mut mesh.attrs.columns {
+        if *domain == AttrDomain::Corner {
+            column.permute(&order);
+        }
+    }
+    let faces = mesh.geom.tri_to_face.iter().max().map_or(0, |&last| last as usize + 1);
+    mesh.attrs.permute_faces(&repeated(faces));
+    mesh.attrs.permute_vertices(&repeated(mesh.geom.vertex_count()));
+    mesh.attrs.uv_pinned = BitSet::new(corners * count);
 }
 
 fn apply_simple_deform(mesh: &mut Mesh, mode: SimpleDeformMode, factor: f32, axis: u32) {
@@ -978,6 +1099,99 @@ mod tests {
         mesh.modifiers.set_enabled(0, false);
         shown.sync_with_modifiers(&mut mesh);
         assert!(shown.vertices.iter().all(|vertex| vertex.px > 3.0));
+    }
+
+    #[test]
+    fn new_uvs_and_seams_below_a_modifier_show() {
+        let mut mesh = crate::primitives::make_cube(1.0);
+        mesh.ensure_topology();
+        let mut shown = crate::viewport::SurfaceRenderCache::default();
+        mesh.modifiers.push("Twist", Modifier::SimpleDeform { mode: SimpleDeformMode::Twist, factor: 0.5, axis: 1 });
+        shown.sync_with_modifiers(&mut mesh);
+        mesh.uv_smart_project(0.95, 0.02);
+        shown.sync_with_modifiers(&mut mesh);
+        let uvs: Vec<[f32; 2]> = shown.tri_indices.iter().map(|&v| [shown.vertices[v as usize].uv0_u, shown.vertices[v as usize].uv0_v]).collect();
+        assert_eq!(uvs, mesh.extract_triangle_uvs());
+    }
+
+    #[test]
+    fn the_copies_of_an_array_have_everything_the_mesh_has() {
+        let mut mesh = crate::primitives::make_cube(1.0);
+        mesh.ensure_topology();
+        mesh.uv_smart_project(0.95, 0.02);
+        let (vertices, faces) = (mesh.geom.vertex_count(), mesh.topo.as_ref().unwrap().total_face_slots());
+        let uvs = mesh.extract_triangle_uvs();
+        let slots: Vec<u32> = (0..faces as u32).collect();
+        let colors: Vec<[f32; 4]> = (0..vertices).map(|v| [v as f32, 0.0, 0.0, 1.0]).collect();
+        mesh.attrs.set_column(AttrDomain::Face, semantic::MATERIAL_SLOT, AttrColumn::U32(slots.clone()));
+        mesh.attrs.set_column(AttrDomain::Vertex, semantic::COLOR0, AttrColumn::Vec4(colors.clone()));
+        mesh.attrs.edge_seam = BitSet::new(mesh.topo.as_ref().unwrap().total_edge_slots());
+        mesh.attrs.edge_seam.set(3, true);
+        let topo = mesh.topo.as_ref().unwrap();
+        let seam = [topo.edge_v0[3], topo.edge_v1[3]];
+        mesh.modifiers.push("Array", Modifier::Array {
+            count: 3,
+            offset: [2.0, 0.0, 0.0],
+            circular: false,
+            circular_axis: 0,
+            circular_angle_rad: 0.0,
+            randomize_pos: 0.0,
+            seed: 1,
+        });
+        for applied in [false, true] {
+            let mut out = if applied {
+                mesh.apply_modifiers(None, None).unwrap();
+                mesh.clone()
+            } else {
+                mesh.evaluate_modifiers()
+            };
+            out.ensure_topology();
+            assert_eq!(out.extract_triangle_uvs(), uvs.repeat(3));
+            assert_eq!(out.attrs.get_u32(AttrDomain::Face, semantic::MATERIAL_SLOT).unwrap(), slots.repeat(3));
+            let Some(AttrColumn::Vec4(have)) = out.attrs.get(AttrDomain::Vertex, semantic::COLOR0) else { panic!("no colors") };
+            assert_eq!(*have, colors.repeat(3));
+            let topo = out.topo.as_ref().unwrap();
+            let mut seams: Vec<[u32; 2]> = out.attrs.edge_seam.iter_ones().map(|e| [topo.edge_v0[e as usize], topo.edge_v1[e as usize]]).collect();
+            seams.iter_mut().for_each(|edge| edge.sort_unstable());
+            seams.sort_unstable();
+            let mut want: Vec<[u32; 2]> = (0..3).map(|copy| seam.map(|v| v + copy * vertices as u32)).collect();
+            want.iter_mut().for_each(|edge| edge.sort_unstable());
+            assert_eq!(seams, want);
+        }
+    }
+
+    #[test]
+    fn a_shrinkwrap_follows_its_target_after_each_edit_of_it() {
+        let mut scene = Scene::new();
+        let target = scene.add_mesh(crate::primitives::make_icosphere(1.0, 4));
+        let mut wrapped = crate::primitives::make_icosphere(3.0, 2);
+        let source = Some(TargetSource::of(target, scene.get(target).unwrap()));
+        let geom = scene.get(target).unwrap().geom.clone();
+        wrapped.modifiers.push("Shrinkwrap", Modifier::Shrinkwrap { target: geom, source, offset: 0.0, mode: 0 });
+        let id = scene.add_mesh(wrapped);
+        let mut shown = crate::viewport::SurfaceRenderCache::default();
+        let mut size = |scene: &mut Scene| {
+            scene.refresh_modifier_targets(id, false);
+            shown.sync_with_modifiers(scene.get_mut(id).unwrap());
+            shown.vertices.iter().map(|v| v.px).fold(0.0, f32::max)
+        };
+        assert!((size(&mut scene) - 1.0).abs() < 0.02);
+        let revision = scene.get(id).unwrap().modifiers.revision;
+        size(&mut scene);
+        assert_eq!(scene.get(id).unwrap().modifiers.revision, revision, "nothing changed");
+
+        let mut twice = Mesh::IDENTITY_MAT4;
+        for k in [0, 5, 10] {
+            twice[k] = 2.0;
+        }
+        let mesh = scene.get_mut(target).unwrap();
+        mesh.begin_edit();
+        mesh.transform_selected_mat4(&twice);
+        assert!((size(&mut scene) - 1.0).abs() < 0.02, "not in the middle of the edit");
+        scene.get_mut(target).unwrap().end_edit();
+        assert!((size(&mut scene) - 2.0).abs() < 0.04);
+        scene.get_mut(target).unwrap().undo();
+        assert!((size(&mut scene) - 1.0).abs() < 0.02);
     }
 
     #[test]

@@ -292,10 +292,17 @@ pub fn transfer_mesh_data(
             _ => None,
         };
         if let (Some(si), Some(sw)) = (s_idx, s_wts) {
-            let mut dst_i = vec![[0u16; 4]; tvc];
-            let mut dst_w = vec![[0.0f32; 4]; tvc];
+            // Vertices out of reach of the source keep the weights they have.
+            let (mut dst_i, mut dst_w) = match (
+                target.attrs.get(AttrDomain::Vertex, semantic::SKIN_INDICES4),
+                target.attrs.get(AttrDomain::Vertex, semantic::SKIN_WEIGHTS4),
+            ) {
+                (Some(AttrColumn::U16x4(i)), Some(AttrColumn::Vec4(w))) if i.len() == tvc && w.len() == tvc => (i.clone(), w.clone()),
+                _ => (vec![[0u16; 4]; tvc], vec![[0.0f32; 4]; tvc]),
+            };
             for (vi, h) in hits.iter().enumerate() {
                 let Some((t, w)) = *h else { continue; };
+                (dst_i[vi], dst_w[vi]) = ([0; 4], [0.0; 4]);
                 let tri_v = [
                     sg.tri_indices[t * 3] as usize,
                     sg.tri_indices[t * 3 + 1] as usize,
@@ -563,4 +570,30 @@ pub fn closest_point_on_triangle(p: [f32; 3], a: [f32; 3], b: [f32; 3], c: [f32;
 #[inline] fn dist2(a: [f32; 3], b: [f32; 3]) -> f32 {
     let d = sub3(a, b);
     dot3(d, d)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::primitives;
+
+    #[test]
+    fn vertices_out_of_reach_keep_their_weights() {
+        let weigh = |mesh: &mut Mesh, bone: u16| {
+            let n = mesh.geom.vertex_count();
+            mesh.attrs.set_column(AttrDomain::Vertex, semantic::SKIN_INDICES4, AttrColumn::U16x4(vec![[bone, 0, 0, 0]; n]));
+            mesh.attrs.set_column(AttrDomain::Vertex, semantic::SKIN_WEIGHTS4, AttrColumn::Vec4(vec![[1.0, 0.0, 0.0, 0.0]; n]));
+        };
+        let (mut source, mut target) = (primitives::make_cube(2.0), primitives::make_cube(2.0));
+        target.geom.px.iter_mut().filter(|x| **x > 0.0).for_each(|x| *x += 5.0);
+        weigh(&mut source, 7);
+        weigh(&mut target, 3);
+        transfer_mesh_data(&source, &mut target, DataTransferFlags(DataTransferFlags::SKIN_WEIGHTS), Some(0.1));
+        let Some(AttrColumn::U16x4(bones)) = target.attrs.get(AttrDomain::Vertex, semantic::SKIN_INDICES4) else { panic!() };
+        let Some(AttrColumn::Vec4(weights)) = target.attrs.get(AttrDomain::Vertex, semantic::SKIN_WEIGHTS4) else { panic!() };
+        for (v, x) in target.geom.px.iter().enumerate() {
+            assert_eq!(bones[v][0], if *x > 0.0 { 3 } else { 7 });
+            assert!((weights[v][0] - 1.0).abs() < 1e-5);
+        }
+    }
 }

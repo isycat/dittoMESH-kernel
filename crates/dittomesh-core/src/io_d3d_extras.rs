@@ -33,6 +33,7 @@ const LEVELS: u8 = 6;
 const SKIN: u8 = 7;
 const TRIANGLES: u8 = 8;
 const LEVEL_ATTRIBUTES: u8 = 9;
+const PLACEMENT: u8 = 10;
 
 /// A mesh to write: `shape` has its polygons, and `mesh` everything that belongs to vertices.
 pub(super) struct Source<'a> {
@@ -304,6 +305,9 @@ fn write_mesh(out: &mut Vec<u8>, source: &Source<'_>) {
     write_levels(out, &mesh.multires, &mesh.geom);
     write_level_attributes(out, &mesh.multires, &mesh.geom);
     write_skin(out, &mesh.skin, &mesh.geom);
+    if let Some(placement) = &mesh.placement {
+        record(out, PLACEMENT, |out| placement.iter().for_each(|&v| write_f32(out, v)));
+    }
 }
 
 fn read_mesh(r: &mut Reader<'_>, mesh: &mut Mesh) -> Result<(), String> {
@@ -326,6 +330,13 @@ fn read_mesh(r: &mut Reader<'_>, mesh: &mut Mesh) -> Result<(), String> {
             }
             TRIANGLES => read_triangles(body, mesh)?,
             LEVEL_ATTRIBUTES => read_level_attributes(body, &mut mesh.multires)?,
+            PLACEMENT => {
+                let mut placement = [0.0; 16];
+                for value in &mut placement {
+                    *value = body.read_f32()?;
+                }
+                mesh.placement = Some(placement);
+            }
             SKIN => mesh.skin = read_skin(body, &mesh.geom)?,
             _ => {}
         }

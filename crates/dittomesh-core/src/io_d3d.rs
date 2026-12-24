@@ -60,6 +60,15 @@ impl<'a> Reader<'a> {
     fn read_u16(&mut self) -> Result<u16, String> {
         Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap()))
     }
+    /// Reads how many items follow, which take `size` bytes each or more. A damaged count is found here, before
+    /// anyone reserves memory for it.
+    fn read_count(&mut self, size: usize) -> Result<usize, String> {
+        let count = self.read_u32()? as usize;
+        if count > (self.data.len() - self.pos) / size {
+            return Err(format!("invalid count in .d3d at byte {}", self.pos - 4));
+        }
+        Ok(count)
+    }
     fn read_i32(&mut self) -> Result<i32, String> {
         Ok(i32::from_le_bytes(self.take(4)?.try_into().unwrap()))
     }
@@ -450,27 +459,30 @@ fn read_mesh(r: &mut Reader<'_>) -> Result<Mesh, String> {
         _ => MeshMode::Object,
     };
 
-    let mat_count = r.read_u32()? as usize;
+    let mat_count = r.read_count(4)?;
     let mut material_names = Vec::with_capacity(mat_count);
     for _ in 0..mat_count {
         material_names.push(r.read_str()?);
     }
 
-    let vc = r.read_u32()? as usize;
+    let vc = r.read_count(12)?;
     let mut positions = Vec::with_capacity(vc);
     for _ in 0..vc {
         positions.push([r.read_f32()?, r.read_f32()?, r.read_f32()?]);
     }
 
-    let fc = r.read_u32()? as usize;
+    let fc = r.read_count(4)?;
     let mut face_offsets = Vec::with_capacity(fc + 1);
     for _ in 0..=fc {
         face_offsets.push(r.read_u32()?);
     }
-    let fv_len = r.read_u32()? as usize;
+    let fv_len = r.read_count(4)?;
     let mut face_verts = Vec::with_capacity(fv_len);
     for _ in 0..fv_len {
         face_verts.push(r.read_u32()?);
+    }
+    if !face_offsets.is_sorted() || face_offsets[fc] as usize > fv_len || face_verts.iter().any(|&v| v as usize >= vc) {
+        return Err("invalid faces in .d3d".into());
     }
 
     let mut mesh = Mesh::from_polygons(&name, &positions, &face_offsets, &face_verts);
@@ -554,7 +566,7 @@ fn read_mesh(r: &mut Reader<'_>) -> Result<Mesh, String> {
     }
 
     // Edge tags
-    let tag_count = r.read_u32()? as usize;
+    let tag_count = r.read_count(13)?;
     if tag_count > 0 {
         let mut tags = std::collections::HashMap::with_capacity(tag_count);
         for _ in 0..tag_count {
@@ -636,6 +648,36 @@ mod tests {
             let (ids, _) = import_d3d_scene(&mut loaded, &bytes).unwrap();
             let slots = crate::dynamesh::paint::face_slots(&loaded.get(ids[0]).unwrap().attrs);
             assert_eq!(slots, [0, 1, 2, 3, 4, 5]);
+        }
+    }
+
+    #[test]
+    fn a_damaged_number_is_an_error_and_never_a_huge_allocation() {
+        let mut mesh = crate::primitives::make_cube(2.0);
+        mesh.material_names = vec!["Body".into()];
+        mesh.ensure_topology();
+        mesh.attrs.edge_seam.set(0, true);
+        mesh.uv_smart_project(0.95, 0.02);
+        let mut scene = Scene::new();
+        scene.add_mesh(mesh);
+        let bytes = export_d3d_scene(&scene, None);
+        let mut loaded = Scene::new();
+        for at in 12..bytes.len() - 4 {
+            for value in [u32::MAX, 0x7FFF_FFFF, 0x0400_0000] {
+                let mut damaged = bytes.clone();
+                damaged[at..at + 4].copy_from_slice(&value.to_le_bytes());
+                // Most places hold values that any number fits. The others must be refused.
+                let _ = import_d3d_scene(&mut loaded, &damaged);
+                loaded.meshes.clear();
+            }
+        }
+        // Right after the name, the transform, the visibility and the mode comes the number of materials.
+        let materials = 17 + 4 + scene.meshes.values().next().unwrap().name.len() + 64 + 1 + 4;
+        let vertices = materials + 4 + 4 + "Body".len();
+        for count in [materials, vertices, vertices + 4 + 8 * 12] {
+            let mut damaged = bytes.clone();
+            damaged[count..count + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+            assert!(import_d3d_scene(&mut loaded, &damaged).unwrap_err().contains("count"));
         }
     }
 

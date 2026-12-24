@@ -83,11 +83,19 @@ impl UndoEntry {
             Self::VertexPositionsDelta { verts, positions, .. } => {
                 verts.len() * 4 + positions.len() * 12 + 48
             }
-            Self::FullSnapshot { geom, attrs, .. } => geom.held_bytes() + attrs.held_bytes(),
+            Self::FullSnapshot { geom, topo, attrs, .. } => {
+                geom.held_bytes() + topo.as_ref().map_or(0, HalfEdgeMesh::held_bytes) + attrs.held_bytes()
+            }
             Self::MeshDelta { delta, .. } => delta.held_bytes(),
         }
     }
 }
+
+/// The most that the steps of one mesh may hold. The oldest are forgotten beyond it.
+#[cfg(target_pointer_width = "32")]
+const HISTORY_BUDGET: usize = 512 << 20;
+#[cfg(not(target_pointer_width = "32"))]
+const HISTORY_BUDGET: usize = 1 << 30;
 
 /// One step of the history: what brings the mesh to its other side.
 #[derive(Debug, Clone)]
@@ -129,7 +137,7 @@ pub struct UndoStack {
 
 impl Default for UndoStack {
     fn default() -> Self {
-        Self::new(1000, 512 * 1024 * 1024)
+        Self::new(1000, HISTORY_BUDGET)
     }
 }
 
@@ -199,7 +207,10 @@ impl UndoStack {
         self.push_step(Step { entry, extras: Some(extras), layer: None, smoothed: false });
     }
 
-    fn push_step(&mut self, step: Step) {
+    fn push_step(&mut self, mut step: Step) {
+        if let UndoEntry::FullSnapshot { topo: Some(topo), .. } = &mut step.entry {
+            topo.drop_edge_map();
+        }
         if !self.redo.is_empty() {
             self.cleared = Some((self.position(), std::mem::take(&mut self.redo)));
         }
@@ -333,7 +344,8 @@ impl UndoStack {
 
     /// Puts a whole copy of the mesh in place of the entry next to undo, or with `redo` of the one
     /// next to redo. The copy is the mesh as that entry leaves it.
-    pub fn replace_next_with_snapshot(&mut self, redo: bool, geom: GeometryStore, topo: Option<HalfEdgeMesh>, attrs: AttributeStore) {
+    pub fn replace_next_with_snapshot(&mut self, redo: bool, geom: GeometryStore, mut topo: Option<HalfEdgeMesh>, attrs: AttributeStore) {
+        topo.iter_mut().for_each(HalfEdgeMesh::drop_edge_map);
         let stack = if redo { &mut self.redo } else { &mut self.undo };
         if let Some(step) = stack.last_mut() {
             step.entry = UndoEntry::FullSnapshot { label: step.entry.label(), geom, topo, attrs };
@@ -360,9 +372,14 @@ impl UndoStack {
     }
 
     fn enforce_budget(&mut self) {
+        self.keep_within(self.max_bytes);
+    }
+
+    /// Forgets the oldest steps until the entries to undo hold no more than `max_bytes`, but keeps the newest.
+    pub(crate) fn keep_within(&mut self, max_bytes: usize) {
         let mut total = self.held_bytes();
         let mut surplus = 0;
-        while self.undo.len() - surplus > self.max_steps || (total > self.max_bytes && self.undo.len() - surplus > 1) {
+        while self.undo.len() - surplus > self.max_steps || (total > max_bytes && self.undo.len() - surplus > 1) {
             total -= self.undo[surplus].approx_bytes();
             surplus += 1;
         }
@@ -518,7 +535,13 @@ fn apply_and_invert(
             attrs: saved_attrs,
         } => {
             let prev_geom = std::mem::replace(geom, saved_geom);
-            let prev_topo = std::mem::replace(topo, saved_topo);
+            let mut prev_topo = std::mem::replace(topo, saved_topo);
+            if let Some(kept) = &mut prev_topo {
+                kept.drop_edge_map();
+            }
+            if let Some(shown) = topo {
+                shown.ensure_edge_map();
+            }
             let prev_attrs = std::mem::replace(attrs, saved_attrs);
             pbvh.invalidate();
             dirty.mark_all_dirty(geom.vertex_count() as u32);

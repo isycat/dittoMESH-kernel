@@ -61,6 +61,9 @@ pub struct Mesh {
     pub name: String,
     pub mode: MeshMode,
     pub transform: [f32; 16], // Column-major 4x4 local-to-world matrix
+    /// For a mesh made from settings, such as a curve or a node graph, how it was moved as a whole since. Moves are in the
+    /// vertices, so a mesh made again from changed settings needs this to come back to its place.
+    pub placement: Option<[f32; 16]>,
     pub visible: bool,
     pub geom: GeometryStore,
     pub topo: Option<HalfEdgeMesh>,
@@ -149,6 +152,7 @@ impl Clone for Mesh {
             name: self.name.clone(),
             mode: self.mode,
             transform: self.transform,
+            placement: self.placement,
             visible: self.visible,
             geom: self.geom.clone(),
             topo: self.topo.clone(),
@@ -215,6 +219,7 @@ impl Mesh {
             name: name.into(),
             mode: MeshMode::Object,
             transform: Self::IDENTITY_MAT4,
+            placement: None,
             visible: true,
             geom,
             topo,
@@ -1140,7 +1145,7 @@ impl Mesh {
     }
 
     pub fn transform_selected_mat4(&mut self, mat4: &[f32; 16]) -> u32 {
-        let before = (self.shape_keys.is_active() && self.moves_as_a_whole()).then(|| Box::new(MeshExtras::of(self)));
+        let before = (self.follows_whole_moves() && self.moves_as_a_whole()).then(|| Box::new(MeshExtras::of(self)));
         let count = edit_ops::transform_selected_mat4(
             &mut self.geom,
             self.topo.as_ref(),
@@ -1153,11 +1158,60 @@ impl Mesh {
         if count > 0 {
             self.ray_bvh.invalidate();
             if let Some(before) = before {
-                self.shape_keys.transform(mat4);
+                self.follow_whole_move(mat4);
                 self.undo.put_extras_of_last_step(true, before);
             }
         }
         count
+    }
+
+    /// Whether the mesh holds something beside its vertices that moves when it moves as a whole.
+    pub(crate) fn follows_whole_moves(&self) -> bool {
+        self.shape_keys.is_active() || self.placement.is_some()
+    }
+
+    pub(crate) fn follow_whole_move(&mut self, matrix: &[f32; 16]) {
+        if self.shape_keys.is_active() {
+            self.shape_keys.transform(matrix);
+        }
+        if let Some(placement) = &mut self.placement {
+            let before = *placement;
+            for (i, value) in placement.iter_mut().enumerate() {
+                let (column, row) = (i / 4 * 4, i % 4);
+                *value = (0..4).map(|k| matrix[k * 4 + row] * before[column + k]).sum();
+            }
+        }
+    }
+
+    /// Takes the shape that its settings now give, and puts it where the mesh was moved to.
+    pub fn replace_generated(&mut self, generated: Self) {
+        self.geom = generated.geom;
+        self.topo = generated.topo;
+        self.attrs = generated.attrs;
+        let placement = *self.placement.get_or_insert(Self::IDENTITY_MAT4);
+        if placement != Self::IDENTITY_MAT4 {
+            let geom = &mut self.geom;
+            for v in 0..geom.vertex_count() {
+                let p = [geom.px[v], geom.py[v], geom.pz[v]];
+                let at = |row: usize| placement[row] * p[0] + placement[4 + row] * p[1] + placement[8 + row] * p[2] + placement[12 + row];
+                (geom.px[v], geom.py[v], geom.pz[v]) = (at(0), at(1), at(2));
+            }
+            geom.recompute_normals_full();
+            geom.recompute_aabb();
+        }
+        self.dyna_state = None;
+        self.pbvh.invalidate();
+        self.ray_bvh.invalidate();
+        self.surface_cache.invalidate();
+        self.dirty.mark_all_dirty(self.geom.vertex_count() as u32);
+    }
+
+    /// A copy of the shape and attributes alone, for a mesh to be made from.
+    pub fn bare_copy(&self) -> Self {
+        let mut copy = Self::from_parts(self.name.clone(), self.geom.clone(), self.topo.clone());
+        copy.attrs = self.attrs.clone();
+        copy.material_names = self.material_names.clone();
+        copy
     }
 
     /// Whether nothing is selected, so that a transform moves every vertex.
@@ -3545,6 +3599,31 @@ impl Scene {
 
     pub fn mesh_ids(&self) -> Vec<u64> {
         self.meshes.keys().copied().collect()
+    }
+
+    /// Puts a mesh made from settings into the scene, in place of the one made from them before if there is one.
+    pub fn put_generated(&mut self, target: u64, mut generated: Mesh) -> u64 {
+        if let Some(existing) = self.meshes.get_mut(&target) {
+            existing.replace_generated(generated);
+            return target;
+        }
+        generated.placement = Some(Mesh::IDENTITY_MAT4);
+        self.add_mesh(generated)
+    }
+
+    /// Forgets old steps of the meshes with the longest histories, until all of them together hold no more than `max_bytes`.
+    pub fn limit_history(&mut self, max_bytes: usize) {
+        let mut held: Vec<(usize, u64)> = self.meshes.iter().map(|(&id, mesh)| (mesh.undo.held_bytes(), id)).collect();
+        let mut total: usize = held.iter().map(|(bytes, _)| bytes).sum();
+        held.sort_unstable();
+        while total > max_bytes
+            && let Some((bytes, id)) = held.pop()
+            && let Some(mesh) = self.meshes.get_mut(&id)
+        {
+            let next = held.last().map_or(0, |(bytes, _)| *bytes);
+            mesh.undo.keep_within(bytes.saturating_sub(total - max_bytes).max(next / 2));
+            total = total - bytes + mesh.undo.held_bytes();
+        }
     }
 
     pub fn duplicate_mesh(&mut self, id: u64) -> Option<u64> {

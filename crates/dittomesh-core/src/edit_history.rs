@@ -23,6 +23,7 @@ use crate::undo::UndoEntry;
 #[derive(Debug, Clone)]
 pub struct MeshExtras {
     transform: [f32; 16],
+    placement: Option<[f32; 16]>,
     material_names: Vec<String>,
     multires: MultiresStack,
     sculpt_layers: SculptLayerStack,
@@ -35,6 +36,7 @@ impl MeshExtras {
     pub(crate) fn of(mesh: &Mesh) -> Self {
         Self {
             transform: mesh.transform,
+            placement: mesh.placement,
             material_names: mesh.material_names.clone(),
             multires: mesh.multires.clone(),
             sculpt_layers: mesh.sculpt_layers.clone(),
@@ -46,6 +48,7 @@ impl MeshExtras {
 
     fn swap(&mut self, mesh: &mut Mesh) {
         std::mem::swap(&mut self.transform, &mut mesh.transform);
+        std::mem::swap(&mut self.placement, &mut mesh.placement);
         std::mem::swap(&mut self.material_names, &mut mesh.material_names);
         std::mem::swap(&mut self.multires, &mut mesh.multires);
         std::mem::swap(&mut self.sculpt_layers, &mut mesh.sculpt_layers);
@@ -60,6 +63,7 @@ impl MeshExtras {
 
     fn matches(&self, mesh: &Mesh) -> bool {
         self.transform == mesh.transform
+            && self.placement == mesh.placement
             && self.material_names == mesh.material_names
             && self.multires.same_as(&mesh.multires)
             && self.sculpt_layers == mesh.sculpt_layers
@@ -285,6 +289,32 @@ mod tests {
             assert!(mesh.redo());
             assert_eq!(shape(&mesh), after);
         }
+    }
+
+    #[test]
+    fn what_steps_hold_counts_the_topology_and_the_scene_keeps_to_its_limit() {
+        let mut scene = crate::scene::Scene::new();
+        let ids: Vec<u64> = (0..2).map(|_| scene.add_mesh(primitives::make_icosphere(1.0, 4))).collect();
+        for &id in &ids {
+            let mesh = scene.get_mut(id).unwrap();
+            mesh.ensure_topology();
+            for _ in 0..10 {
+                mesh.begin_edit();
+                mesh.geom.px[0] += 1.0;
+                assert!(mesh.end_edit());
+            }
+        }
+        let mesh = scene.get(ids[0]).unwrap();
+        let step = mesh.undo.held_bytes() / 10;
+        let corners = mesh.geom.tri_indices.len();
+        assert!(step > mesh.geom.clone_for_undo().held_bytes() + corners * 7 * 4);
+        scene.limit_history(step * 13);
+        let left = ids.iter().map(|id| scene.get(*id).unwrap().undo.held_bytes()).sum::<usize>();
+        assert!(left <= step * 13 && left >= step * 11, "{left} of {step} each");
+        let mesh = scene.get_mut(ids[1]).unwrap();
+        assert!(mesh.undo());
+        let topo = mesh.topo.as_ref().unwrap();
+        assert!((0..topo.total_edge_slots()).all(|e| topo.find_edge(topo.edge_v0[e], topo.edge_v1[e]) == Some(e as u32)));
     }
 
     #[test]

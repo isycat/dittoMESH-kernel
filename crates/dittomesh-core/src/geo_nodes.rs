@@ -592,7 +592,7 @@ impl GeoNodeGraph {
                 let mut out = self.get_cached(*input)?.clone().into_mesh();
                 out.ensure_topology();
                 let f_cnt = out.topo.as_ref().map(|t| t.face_alive.len()).unwrap_or(0);
-                out.attrs.face_select.resize(f_cnt, true);
+                out.attrs.face_select = crate::bitset::BitSet::filled(f_cnt, true);
                 let _ = out.extrude_selected_faces([0.0; 3], *offset);
                 Ok(GeoValue::Mesh(out))
             }
@@ -1051,4 +1051,71 @@ fn fbm3(mut p: [f32; 3], octaves: u32, seed: u32) -> f32 {
         amp *= 0.5;
     }
     if norm > 1e-6 { sum / norm } else { 0.0 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scene::Scene;
+
+    fn evaluated(ops: Vec<GeoNodeOp>) -> Mesh {
+        let mut graph = GeoNodeGraph::default();
+        let last = ops.into_iter().map(|op| graph.add_node(op)).last().unwrap();
+        graph.set_output(last);
+        graph.evaluate_output().unwrap()
+    }
+
+    #[test]
+    fn extrude_moves_every_face() {
+        let grid = || GeoNodeOp::PrimitiveGrid { width: 2.0, depth: 2.0, cols: 2, rows: 2 };
+        let flat = evaluated(vec![grid()]);
+        let thick = evaluated(vec![grid(), GeoNodeOp::ExtrudeMesh { input: GeoNodeId(0), offset: 0.5 }]);
+        assert!(thick.geom.vertex_count() > flat.geom.vertex_count());
+        assert!((thick.geom.aabb.extent()[1] - 0.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn a_mesh_made_again_stays_where_it_was_moved() {
+        let mut scene = Scene::new();
+        let id = scene.put_generated(0, crate::primitives::make_cube(2.0));
+        let mut to_the_right = Mesh::IDENTITY_MAT4;
+        to_the_right[12] = 5.0;
+        let mut twice = Mesh::IDENTITY_MAT4;
+        [0, 5, 10].iter().for_each(|&k| twice[k] = 2.0);
+        let mesh = scene.get_mut(id).unwrap();
+        mesh.transform_selected_mat4(&to_the_right);
+        // A drag of the gizmo goes through a session.
+        let mut session = std::mem::take(&mut mesh.transform_session);
+        session.begin(mesh);
+        session.update(mesh, &twice);
+        session.end(mesh);
+        mesh.transform_session = session;
+        let x = |scene: &Scene| {
+            let px = &scene.get(id).unwrap().geom.px;
+            (px.iter().copied().fold(f32::MAX, f32::min), px.iter().copied().fold(f32::MIN, f32::max))
+        };
+        assert_eq!(x(&scene), (8.0, 12.0));
+        assert_eq!(scene.put_generated(id, crate::primitives::make_cube(1.0)), id);
+        assert_eq!(x(&scene), (9.0, 11.0));
+
+        let bytes = crate::io_d3d::export_d3d(&[scene.get(id).unwrap()], &[]);
+        let mut opened = Scene::new();
+        let (ids, _) = crate::io_d3d::import_d3d(&mut opened, &bytes).unwrap();
+        assert_eq!(opened.get(ids[0]).unwrap().placement, scene.get(id).unwrap().placement);
+
+        let mesh = scene.get_mut(id).unwrap();
+        assert!(mesh.undo());
+        assert!(mesh.undo());
+        scene.put_generated(id, crate::primitives::make_cube(2.0));
+        assert_eq!(x(&scene), (-1.0, 1.0));
+    }
+
+    #[test]
+    fn a_mesh_of_the_scene_comes_without_its_modifiers() {
+        let mut source = crate::primitives::make_cube(1.0);
+        source.modifiers.push("Subdivision", crate::modifiers::Modifier::Subsurf { levels: 1 });
+        let made = evaluated(vec![GeoNodeOp::ExternalMesh(source.bare_copy())]);
+        assert!(made.modifiers.entries.is_empty());
+        assert_eq!(made.geom.vertex_count(), source.geom.vertex_count());
+    }
 }

@@ -72,6 +72,10 @@ impl EdgeTable {
         self.used = live;
     }
 
+    fn held_bytes(&self) -> usize {
+        self.keys.len() * 8 + self.vals.len() * 4
+    }
+
     #[inline]
     fn get(&self, a: u32, b: u32) -> Option<u32> {
         if self.keys.is_empty() {
@@ -619,7 +623,22 @@ impl HalfEdgeMesh {
         if a < b { (a, b) } else { (b, a) }
     }
 
-    fn ensure_edge_map(&mut self) {
+    /// The bytes this holds.
+    pub fn held_bytes(&self) -> usize {
+        let lists = self.vert_he.len()
+            + self.edge_v0.len() * 3
+            + self.he_origin.len() * 7
+            + self.face_first_he.len() * 2;
+        let flags = self.vert_alive.len() + self.edge_alive.len() + self.he_alive.len() + self.face_alive.len();
+        lists * 4 + flags / 8 + self.edge_map.held_bytes()
+    }
+
+    /// Drops the table that finds edges, which takes up to half of the memory, for a copy that is only kept.
+    pub(crate) fn drop_edge_map(&mut self) {
+        self.edge_map = EdgeTable::default();
+    }
+
+    pub(crate) fn ensure_edge_map(&mut self) {
         if self.edge_map.keys.is_empty() && !self.edge_v0.is_empty() {
             self.edge_map = EdgeTable::with_capacity(self.edge_v0.len());
             for e in self.edge_alive.iter_ones() {

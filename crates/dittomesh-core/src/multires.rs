@@ -145,7 +145,7 @@ impl MultiresStack {
     /// The bytes the levels hold, near enough for a budget.
     pub fn approx_bytes(&self) -> usize {
         let attrs = |level: &MultiresLevel| level.attrs.as_ref().map_or(0, |attrs| attrs.held_bytes());
-        self.levels.iter().map(|level| (level.base_px.len() * 9 + level.tri_indices.len() * 4) * 4 + attrs(level)).sum()
+        self.levels.iter().map(|level| (level.base_px.len() * 9 + level.tri_indices.len() * 4) * 4 + level.topo.held_bytes() + attrs(level)).sum()
     }
 
     pub fn is_active(&self) -> bool {

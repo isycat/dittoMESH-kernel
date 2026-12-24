@@ -2322,7 +2322,13 @@ pub unsafe extern "C" fn dm_mesh_end_edit(scene: *mut DmScene, mesh_id: u64) -> 
         let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else {
             return 0;
         };
-        i32::from(mesh.end_edit())
+        let changed = mesh.end_edit();
+        // Everything in the browser shares a memory of 4 GB.
+        #[cfg(target_pointer_width = "32")]
+        if changed {
+            unsafe { (*scene).inner.limit_history(1 << 30) };
+        }
+        i32::from(changed)
     })
 }
 
@@ -6882,7 +6888,7 @@ pub unsafe extern "C" fn dm_geo_graph_eval_bytecode(
                 | (((p[1].max(0.0) as u64) & 0xFFFF) << 16)
                 | (((p[2].max(0.0) as u64) & 0xFFFF) << 32);
             match sc_ref.get(src_id) {
-                Some(src_mesh) => dittomesh_core::GeoNodeOp::ExternalMesh(src_mesh.clone()),
+                Some(src_mesh) => dittomesh_core::GeoNodeOp::ExternalMesh(src_mesh.bare_copy()),
                 None => {
                     set_last_error(&format!("Scene mesh {src_id} not found for SceneObject node"));
                     return DM_INVALID_MESH_ID;
@@ -6909,19 +6915,7 @@ pub unsafe extern "C" fn dm_geo_graph_eval_bytecode(
         }
     };
     let sc = unsafe { &mut (*scene).inner };
-    if target_mesh_id != DM_INVALID_MESH_ID {
-        if let Some(existing) = sc.get_mut(target_mesh_id) {
-            existing.geom = mesh.geom;
-            existing.topo = mesh.topo;
-            existing.attrs = mesh.attrs;
-            existing.pbvh.invalidate();
-            existing.ray_bvh.invalidate();
-            existing.surface_cache.invalidate();
-            existing.dirty.mark_all_dirty(existing.geom.vertex_count() as u32);
-            return target_mesh_id;
-        }
-    }
-    sc.add_mesh(mesh)
+    sc.put_generated(target_mesh_id, mesh)
 })
 }
 
@@ -7833,6 +7827,7 @@ pub unsafe extern "C" fn dm_mesh_sync_surface_render_view(
 ) -> i32 {
     catch_ffi_panic("dm_mesh_sync_surface_render_view", FfiFallback::ffi_fallback(), || {
     if scene.is_null() || out_view.is_null() { return 0; }
+    unsafe { (*scene).inner.refresh_modifier_targets(mesh_id, false) };
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     let mut cache = std::mem::take(&mut mesh.surface_cache);
     cache.sync_with_modifiers(mesh);
@@ -7891,6 +7886,7 @@ pub unsafe extern "C" fn dm_mesh_take_upload(
         if scene.is_null() || out_upload.is_null() {
             return 0;
         }
+        unsafe { (*scene).inner.refresh_modifier_targets(mesh_id, false) };
         let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0 };
         mesh.take_surface_upload(held_state);
         let (upload, surface) = (mesh.surface_upload(), &mesh.surface_cache);
@@ -8961,14 +8957,10 @@ pub unsafe extern "C" fn dm_modifier_set_slot(
         let target_id = if p0.is_finite() && p0 > 0.0 { p0.round() as u64 } else { 0 };
         let offset = if p1.is_finite() { p1.clamp(-5.0, 5.0) } else { 0.0 };
         let mode = if p2.is_finite() { (p2.round() as i32).clamp(0, 1) as u32 } else { 0 };
-        let target_geom = if target_id != 0 && target_id != mesh_id {
-            unsafe { (*scene).inner.get(target_id) }
-                .map(|tm| tm.geom.clone())
-                .unwrap_or_default()
-        } else {
-            dittomesh_core::GeometryStore::default()
-        };
-        ("Shrinkwrap", dittomesh_core::Modifier::Shrinkwrap { target: target_geom, offset, mode })
+        let found = if target_id != mesh_id { unsafe { (*scene).inner.get(target_id) } } else { None };
+        let target = found.map(|mesh| mesh.geom.clone_for_undo()).unwrap_or_default();
+        let source = found.map(|mesh| dittomesh_core::modifiers::TargetSource::of(target_id, mesh));
+        ("Shrinkwrap", dittomesh_core::Modifier::Shrinkwrap { target, source, offset, mode })
     } else {
         let Some(built) = build_modifier_from_params(kind, p0, p1, p2, p3, p4, p5, p6, p7) else {
             return -1;
@@ -8995,6 +8987,7 @@ pub unsafe extern "C" fn dm_modifier_set_slot(
 pub unsafe extern "C" fn dm_modifier_apply_at(scene: *mut DmScene, mesh_id: u64, idx: u32) -> EditResult {
     catch_ffi_panic("dm_modifier_apply_at", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return EditResult::default(); }
+    unsafe { (*scene).inner.refresh_modifier_targets(mesh_id, true) };
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return EditResult::default(); };
     if (idx as usize) >= mesh.modifiers.entries.len() {
         return EditResult::default();
@@ -9025,6 +9018,7 @@ pub unsafe extern "C" fn dm_modifier_apply_painted(
     let mut report = DmDynaMeshReport { status: 4, ..Default::default() };
     if !scene.is_null() {
         report = catch_ffi_panic("dm_modifier_apply_painted", report, || {
+            unsafe { (*scene).inner.refresh_modifier_targets(mesh_id, true) };
             let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return report };
             let only = (idx != u32::MAX).then_some(idx as usize);
             if only.is_some_and(|i| i >= mesh.modifiers.entries.len()) {
@@ -9513,21 +9507,6 @@ pub unsafe extern "C" fn dm_sculpt_scene_project(
 })
 }
 
-fn upsert_generated_mesh(scene: &mut dittomesh_core::Scene, target_mesh_id: u64, generated: dittomesh_core::Mesh) -> u64 {
-    if target_mesh_id != 0
-        && let Some(existing) = scene.get_mut(target_mesh_id)
-    {
-        existing.geom = generated.geom;
-        existing.topo = generated.topo;
-        existing.attrs = generated.attrs;
-        existing.pbvh.invalidate();
-        existing.ray_bvh.invalidate();
-        existing.dirty.mark_all_dirty(existing.geom.vertex_count() as u32);
-        return target_mesh_id;
-    }
-    scene.add_mesh(generated)
-}
-
 /// Evaluates a 3D Cubic Bézier Spline with per-point `[x, y, z, radius, tilt]` and bevel profile
 /// (`0=Circle, 1=Square, 2=Ribbon, 3=Star`) into a quad mesh with UV0. Updates `target_mesh_id` if non-zero.
 #[unsafe(no_mangle)]
@@ -9573,7 +9552,7 @@ pub unsafe extern "C" fn dm_curve_bezier_mesh(
         }
         _ => spline.to_tube_mesh(sps, r, sides.clamp(3, 64), fill_caps != 0),
     };
-    upsert_generated_mesh(unsafe { &mut (*scene).inner }, target_mesh_id, mesh)
+    unsafe { &mut (*scene).inner }.put_generated(target_mesh_id, mesh)
 })
 }
 
@@ -9603,7 +9582,7 @@ pub unsafe extern "C" fn dm_nurbs_surface_mesh(
     let dv = (degree_v as usize).clamp(1, (nv as usize) - 1);
     let surf = dittomesh_core::NurbsSurface3D::clamped_uniform(nu as usize, nv as usize, du, dv, grid);
     let mesh = surf.to_mesh(res_u.clamp(2, 64), res_v.clamp(2, 64));
-    upsert_generated_mesh(unsafe { &mut (*scene).inner }, target_mesh_id, mesh)
+    unsafe { &mut (*scene).inner }.put_generated(target_mesh_id, mesh)
 })
 }
 
@@ -9638,7 +9617,7 @@ pub unsafe extern "C" fn dm_metaball_field_mesh(
         }
     }
     let mesh = field.to_mesh(voxel_size.clamp(0.02, 1.0));
-    upsert_generated_mesh(unsafe { &mut (*scene).inner }, target_mesh_id, mesh)
+    unsafe { &mut (*scene).inner }.put_generated(target_mesh_id, mesh)
 })
 }
 
@@ -9736,6 +9715,7 @@ pub unsafe extern "C" fn dm_modifier_add_array(scene: *mut DmScene, mesh_id: u64
 pub unsafe extern "C" fn dm_modifier_apply_all(scene: *mut DmScene, mesh_id: u64) -> EditResult {
     catch_ffi_panic("dm_modifier_apply_all", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return EditResult::default(); }
+    unsafe { (*scene).inner.refresh_modifier_targets(mesh_id, true) };
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return EditResult::default(); };
     if mesh.modifiers.entries.is_empty() {
         return EditResult {
