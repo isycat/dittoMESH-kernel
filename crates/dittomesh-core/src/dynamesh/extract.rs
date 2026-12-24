@@ -395,33 +395,47 @@ pub(super) fn slab_verts(inp: &VertInput, s: usize, sc: &mut VertScratch) -> Sla
     out.tri.reserve_exact(nv);
     out.bary.reserve_exact(nv);
     let project = inp.project.clamp(0.0, 1.0) as f64;
-    for v in 0..nv {
-        let inv = 1.0 / sc.count[v] as f64;
-        let mean = [sc.sum[v][0] * inv, sc.sum[v][1] * inv, sc.sum[v][2] * inv];
-        // The closest point on the triangles that made this cell's crossings.
-        let mut best: Option<(f64, [f64; 3], [f64; 3], u32)> = None;
-        for &tri in sc.cand[v].iter().take_while(|&&t| t != NO_TRI) {
-            let Some(pts) = inp.hits.tri_points(inp.src.tris, tri) else { continue };
-            let (q, w) = closest_on_triangle(mean, &pts);
-            let d = (q[0] - mean[0]).powi(2) + (q[1] - mean[1]).powi(2) + (q[2] - mean[2]).powi(2);
-            if best.is_none_or(|b| d < b.0) {
-                best = Some((d, q, w, tri));
+    // The corners of the candidate triangles are scattered over memory. Fetching them for a batch
+    // of vertices before any arithmetic lets the processor wait for many of them at once.
+    const BATCH: usize = 16;
+    let mut corners = [[None::<[[f64; 3]; 3]>; 4]; BATCH];
+    for from in (0..nv).step_by(BATCH) {
+        let to = (from + BATCH).min(nv);
+        for v in from..to {
+            for (slot, &tri) in corners[v - from].iter_mut().zip(sc.cand[v].iter()) {
+                *slot = if tri == NO_TRI { None } else { inp.hits.tri_points(inp.src.tris, tri) };
             }
         }
-        let (mut p, tri, bary) = match best {
-            Some((_, q, w, tri)) => {
-                ([mean[0] + (q[0] - mean[0]) * project, mean[1] + (q[1] - mean[1]) * project, mean[2] + (q[2] - mean[2]) * project], tri, [w[1] as f32, w[2] as f32])
+        for v in from..to {
+            let inv = 1.0 / sc.count[v] as f64;
+            let mean = [sc.sum[v][0] * inv, sc.sum[v][1] * inv, sc.sum[v][2] * inv];
+            // The closest point on the triangles that made this cell's crossings.
+            let mut best: Option<(f64, [f64; 3], [f64; 3], u32)> = None;
+            for (n, &tri) in sc.cand[v].iter().enumerate().take_while(|(_, t)| **t != NO_TRI) {
+                let Some(pts) = corners[v - from][n] else { continue };
+                let (q, w) = closest_on_triangle(mean, &pts);
+                let d = (q[0] - mean[0]).powi(2) + (q[1] - mean[1]).powi(2) + (q[2] - mean[2]).powi(2);
+                if best.is_none_or(|b| d < b.0) {
+                    best = Some((d, q, w, tri));
+                }
             }
-            None => (mean, NO_TRI, [0.0, 0.0]),
-        };
-        // A vertex stays inside its own cell, so neighbouring quads cannot fold over each other.
-        let cell_lo = [sc.cell[v][0] as f64 * h, sc.cell[v][1] as f64 * h, k as f64 * h];
-        for c in 0..3 {
-            p[c] = p[c].clamp(cell_lo[c], cell_lo[c] + h);
+            let (mut p, tri, bary) = match best {
+                Some((_, q, w, tri)) => (
+                    [mean[0] + (q[0] - mean[0]) * project, mean[1] + (q[1] - mean[1]) * project, mean[2] + (q[2] - mean[2]) * project],
+                    tri,
+                    [w[1] as f32, w[2] as f32],
+                ),
+                None => (mean, NO_TRI, [0.0, 0.0]),
+            };
+            // A vertex stays inside its own cell, so neighbouring quads cannot fold over each other.
+            let cell_lo = [sc.cell[v][0] as f64 * h, sc.cell[v][1] as f64 * h, k as f64 * h];
+            for c in 0..3 {
+                p[c] = p[c].clamp(cell_lo[c], cell_lo[c] + h);
+            }
+            out.pos.push([p[0] as f32, p[1] as f32, p[2] as f32]);
+            out.tri.push(tri);
+            out.bary.push(bary);
         }
-        out.pos.push([p[0] as f32, p[1] as f32, p[2] as f32]);
-        out.tri.push(tri);
-        out.bary.push(bary);
     }
     sc.table.clear();
     out
