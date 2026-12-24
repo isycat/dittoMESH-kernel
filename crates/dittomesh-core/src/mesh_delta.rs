@@ -468,16 +468,9 @@ pub fn looks_the_same(
     b_topo: &Option<HalfEdgeMesh>,
     b_attrs: &AttributeStore,
 ) -> bool {
-    const SELECTIONS: usize = 3;
     const ROUNDING: f32 = 1e-3;
     let floats = |a: &[f32], b: &[f32]| bytes_of(a) == bytes_of(b);
     let close = |a: &[f32], b: &[f32]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| (a - b).abs() < ROUNDING);
-    let columns_of = |here: &AttributeStore, there: &AttributeStore| {
-        here.columns.iter().all(|(key, column)| match there.columns.get(key) {
-            Some(other) => same_column(column, other) || (is_blank(column) && is_blank(other)),
-            None => is_blank(column),
-        })
-    };
     let edges = |topo: &Option<HalfEdgeMesh>| topo.as_ref().map(|topo| topo.edge_alive.iter_ones().count());
     let same_edges = match (edges(a_topo), edges(b_topo)) {
         (Some(a), Some(b)) => a == b,
@@ -492,10 +485,23 @@ pub fn looks_the_same(
         && close(&a_geom.ny, &b_geom.ny)
         && close(&a_geom.nz, &b_geom.nz)
         && same_edges
-        && columns_of(a_attrs, b_attrs)
-        && columns_of(b_attrs, a_attrs)
-        && flag_sets(a_attrs).iter().zip(flag_sets(b_attrs)).skip(SELECTIONS).all(|(a, b)| a.iter_ones().eq(b.iter_ones()))
-        && a_attrs.mask_disabled == b_attrs.mask_disabled
+        && same_attributes(a_attrs, b_attrs)
+}
+
+/// Whether two states of a mesh have the same attributes, such as colors and masks, whatever is
+/// selected. Tables that hold only zeros count as absent.
+pub fn same_attributes(a: &AttributeStore, b: &AttributeStore) -> bool {
+    const SELECTIONS: usize = 3;
+    let columns_of = |here: &AttributeStore, there: &AttributeStore| {
+        here.columns.iter().all(|(key, column)| match there.columns.get(key) {
+            Some(other) => same_column(column, other) || (is_blank(column) && is_blank(other)),
+            None => is_blank(column),
+        })
+    };
+    columns_of(a, b)
+        && columns_of(b, a)
+        && flag_sets(a).iter().zip(flag_sets(b)).skip(SELECTIONS).all(|(a, b)| a.iter_ones().eq(b.iter_ones()))
+        && a.mask_disabled == b.mask_disabled
 }
 
 /// Strokes that leave the topology alone before the copy is given up: it costs the memory of a

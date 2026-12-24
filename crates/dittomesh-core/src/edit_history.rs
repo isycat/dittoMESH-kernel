@@ -9,7 +9,7 @@
 
 use crate::attr::{AttrColumn, AttrDomain, AttributeStore};
 use crate::geometry::GeometryStore;
-use crate::mesh_delta::looks_the_same;
+use crate::mesh_delta::{looks_the_same, same_attributes};
 use crate::modifiers::ModifierStack;
 use crate::multires::MultiresStack;
 use crate::scene::{Mesh, MeshMode};
@@ -128,7 +128,12 @@ impl Mesh {
             self.undo.give_up_since(edit.position);
             return false;
         }
-        let own_step = self.undo.position() == edit.position + 1 && self.undo.next_names_vertices(false);
+        // The entry of a stroke knows the places of the vertices it moved. Whatever else the edit
+        // changed, such as the colors of a stroke that goes on with another brush, it does not.
+        let own_step = self.undo.position() == edit.position + 1
+            && self.undo.next_names_vertices(false)
+            && self.geom.tri_indices == edit.geom.tri_indices
+            && same_attributes(&self.attrs, &edit.attrs);
         if !(own_step && same_extras) {
             let label = self.undo.label_since(edit.position).unwrap_or("Edit");
             self.undo.truncate(edit.position);
@@ -550,6 +555,31 @@ mod tests {
         stroke(&mut mesh, 0.5);
         assert!(mesh.undo());
         assert!(mesh.attrs.get(AttrDomain::Vertex, semantic::FACE_SET).is_some());
+    }
+
+    #[test]
+    fn colors_painted_after_smoothing_in_one_stroke_are_undone_with_it() {
+        use crate::attr::semantic;
+        let mut mesh = primitives::make_icosphere(1.0, 4);
+        mesh.set_mode(MeshMode::Sculpt);
+        let colors = |mesh: &Mesh| {
+            mesh.attrs.get_vec4(AttrDomain::Vertex, semantic::COLOR0).map(<[_]>::to_vec)
+        };
+        let (before, plain) = (shape(&mesh), colors(&mesh));
+        mesh.begin_edit();
+        mesh.begin_sculpt_stroke(BrushKind::Smooth, [0.0, 1.0, 0.0]);
+        for kind in [BrushKind::Smooth, BrushKind::VertexPaint] {
+            let params = BrushParams { kind, radius: 0.5, strength: 0.9, ..BrushParams::default() };
+            mesh.sculpt_dab([0.0, 1.0, 0.0], [0.0, 1.0, 0.0], params);
+        }
+        mesh.end_sculpt_stroke();
+        assert!(mesh.end_edit());
+        let (after, painted) = (shape(&mesh), colors(&mesh));
+        assert!(after != before && painted != plain);
+        assert!(mesh.undo());
+        assert!(shape(&mesh) == before && colors(&mesh) == plain);
+        assert!(mesh.redo());
+        assert!(shape(&mesh) == after && colors(&mesh) == painted);
     }
 
     #[test]
