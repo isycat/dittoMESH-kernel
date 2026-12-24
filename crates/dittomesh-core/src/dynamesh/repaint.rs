@@ -479,7 +479,7 @@ pub(super) fn prepare(geom: &GeometryStore, attrs: &AttributeStore, state: &Pain
                 let at = (dir[first], [place[0] + PAD - b[0], place[1] + PAD - b[1]]);
                 let c = u16::try_from(charts.len()).ok()?;
                 charts.push(at);
-                tiles.mark([place[0] + PAD, place[1] + PAD, place[0] + PAD + b[2] - b[0], place[1] + PAD + b[3] - b[1]], 1);
+                tiles.mark([place[0] + PAD, place[1] + PAD, place[0] + PAD + b[2] - b[0], place[1] + PAD + b[3] - b[1]], 2);
                 for &(_, q) in group {
                     let corners = texels(&new_at[q as usize], at.0, at.1);
                     mine.clear();
@@ -534,6 +534,7 @@ pub(super) fn prepare(geom: &GeometryStore, attrs: &AttributeStore, state: &Pain
     let layout = Layout { uv: Vec::new(), dir: Vec::new(), quad_chart, charts, scale: state.scale, size: state.size };
     let near = |q: usize| work.quads[q].near;
     let mut remap = fill_remap(&old, Positions { px: &px, py: &py, pz: &pz }, &quads[..nr], &near, &layout, f64::from(voxel), &[], state.covered.clone(), src, Some(&work.around));
+    remap.widen(Some(&covered));
     remap.keep_part();
     report.stage_ms[1..4].copy_from_slice(&remap.stage_ms);
     report.stage_ms[1] = super::ms(clock) - remap.stage_ms[1] - remap.stage_ms[2];

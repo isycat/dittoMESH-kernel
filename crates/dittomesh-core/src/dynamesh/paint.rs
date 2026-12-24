@@ -21,7 +21,7 @@ use crate::attr::{AttrColumn, AttrDomain, AttributeStore, semantic};
 use crate::geometry::GeometryStore;
 use crate::material_graph::Texture;
 use crate::fill_maps::{FillMaps, PackedPbrMaps, sample_seamless};
-use crate::material_layers::{MaterialLayer, MaterialLayerKind, MaterialLayerStack, PaintChannels, ProjectionMode};
+use crate::material_layers::{MaterialLayer, MaterialLayerKind, MaterialLayerStack, PaintChannels, ProjectionMode, tri_uvs_to_atlas_px};
 use crate::pool::parallel_for;
 use crate::tiled_tex::TiledTex;
 
@@ -1578,30 +1578,70 @@ fn uv_fills(layers: &[MaterialLayer], out: &mut Vec<UvFill>) {
 }
 
 impl Remap {
-    /// For each texel within two of the surface but off it, the nearest texel on the surface. A
-    /// fill's maps are read between texels, so the rim of a chart must not show the blank beyond it.
-    fn rim(&self) -> Vec<(u32, u32)> {
-        let (w, h) = (self.size.0 as i32, self.size.1 as i32);
-        let on = |x: i32, y: i32| x >= 0 && y >= 0 && x < w && y < h && !self.src.at(x as usize, y as usize)[0].is_nan();
+    /// Gives every texel within two of the surface but off it the source of the nearest texel on it.
+    /// A quad about as small as a texel may hold no texel centre and shows the texel beside it, and
+    /// maps are read between texels, so the rim of a chart must not show the blank beyond it.
+    /// `covered` has the texels of the surface when only a part of them has a source here: the
+    /// others stay as they are.
+    pub(super) fn widen(&mut self, covered: Option<&[u64]>) {
+        let (w, h) = (self.size.0 as usize, self.size.1 as usize);
+        let src = &self.src;
+        let on = |x: usize, y: usize| match covered {
+            Some(bits) => bits[(y * w + x) >> 6] >> ((y * w + x) & 63) & 1 == 1,
+            None => !src.at(x, y)[0].is_nan(),
+        };
+        let words = w.div_ceil(64);
+        let rows: Vec<u64> = match covered {
+            Some(bits) if w % 64 == 0 => bits.to_vec(),
+            _ => par_fill(words * h, |i| {
+                let (x0, y) = (i % words * 64, i / words);
+                (x0..(x0 + 64).min(w)).fold(0, |bits, x| bits | u64::from(on(x, y)) << (x - x0))
+            }),
+        };
         // Nearest first.
         let mut around: Vec<(i32, i32)> = (-2..=2).flat_map(|dy| (-2..=2).map(move |dx| (dx, dy))).filter(|&d| d != (0, 0)).collect();
         around.sort_by_key(|&(dx, dy)| (dx * dx + dy * dy, dy, dx));
+        let source = |x: usize, y: usize| -> Option<[f32; 2]> {
+            let (nx, ny) = around.iter().find_map(|&(dx, dy)| {
+                let (nx, ny) = (x.checked_add_signed(dx as isize)?, y.checked_add_signed(dy as isize)?);
+                (nx < w && ny < h && on(nx, ny)).then_some((nx, ny))
+            })?;
+            let at = src.at(nx, ny);
+            if at[0].is_nan() {
+                return (src.at(x, y) == VACATED).then_some([nx as f32 + 0.5, ny as f32 + 0.5]);
+            }
+            (at != VACATED).then_some(at)
+        };
         let found = std::sync::Mutex::new(Vec::new());
-        parallel_for(h as usize, 16, |from, until| {
+        parallel_for(h, 16, |from, until| {
             let mut mine = Vec::new();
-            for y in from as i32..until as i32 {
-                for x in 0..w {
-                    if on(x, y) {
+            for y in from..until {
+                for k in 0..words {
+                    if src.index(k * 64, y).is_none() {
                         continue;
                     }
-                    if let Some(&(dx, dy)) = around.iter().find(|&&(dx, dy)| on(x + dx, y + dy)) {
-                        mine.push(((y * w + x) as u32, ((y + dy) * w + x + dx) as u32));
+                    let near = (y.saturating_sub(2)..(y + 3).min(h)).fold(0, |near, row| {
+                        let row = &rows[row * words..(row + 1) * words];
+                        let here = row[k];
+                        let before = if k > 0 { row[k - 1] } else { 0 };
+                        let after = row.get(k + 1).copied().unwrap_or(0);
+                        near | here | here << 1 | here << 2 | here >> 1 | here >> 2 | before >> 63 | before >> 62 | after << 63 | after << 62
+                    });
+                    let mut rim = near & !rows[y * words + k];
+                    while rim != 0 {
+                        let x = k * 64 + rim.trailing_zeros() as usize;
+                        rim &= rim - 1;
+                        if x < w && let Some(at) = source(x, y) {
+                            mine.push((x as u32, y as u32, at));
+                        }
                     }
                 }
             }
-            found.lock().unwrap().extend(mine);
+            found.lock().unwrap_or_else(|e| e.into_inner()).extend(mine);
         });
-        found.into_inner().unwrap()
+        for (x, y, at) in found.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            self.src.set(x as usize, y as usize, at);
+        }
     }
 
     /// One plane of a fill's maps in the new layout: `copy` reads a texel of the old plane as it
@@ -1614,7 +1654,6 @@ impl Remap {
         place: &(dyn Fn([f32; 2]) -> (f32, f32) + Sync),
         copy: &(dyn Fn(usize) -> T + Sync),
         sample: &(dyn Fn(f32, f32) -> T + Sync),
-        rim: &[(u32, u32)],
     ) -> Vec<T> {
         let (w, h) = (self.size.0 as usize, self.size.1 as usize);
         let mut out = vec![blank; w * h];
@@ -1638,9 +1677,6 @@ impl Remap {
                 }
             }
         });
-        for &(to, from) in rim {
-            out[to as usize] = out[from as usize];
-        }
         out
     }
 }
@@ -1670,7 +1706,6 @@ fn remap_fills(stack: &mut MaterialLayerStack, remap: &Remap) {
     if fills.is_empty() {
         return;
     }
-    let rim = remap.rim();
     let (w, h) = remap.size;
     for fill in fills {
         let (sin, cos) = fill.rotation.sin_cos();
@@ -1691,7 +1726,7 @@ fn remap_fills(stack: &mut MaterialLayerStack, remap: &Remap) {
                     remap.fill_plane(blank, copies, &place, &|i| map[i], &|u, v| {
                         let [b] = sample_seamless(u, v, blend, |u, v| [packed_bilinear(map, ow, oh, u, v)]);
                         b.iter().fold(0u32, |px, c| px << 8 | (c + 0.5).clamp(0.0, 255.0) as u32)
-                    }, &rim)
+                    })
                 };
                 // Mid grey; half height, no occlusion, half rough, no metal; no glow.
                 let new = PackedPbrMaps {
@@ -1709,7 +1744,7 @@ fn remap_fills(stack: &mut MaterialLayerStack, remap: &Remap) {
                         return Texture { width: tex.width, height: tex.height, data: Vec::new() };
                     }
                     let same = copies && (tex.width, tex.height) == remap.size;
-                    let data = remap.fill_plane(blank, same, &place, &|i| tex.data[i], &|u, v| sample_seamless(u, v, blend, |u, v| [tex.sample_wrap(u, v)])[0], &rim);
+                    let data = remap.fill_plane(blank, same, &place, &|i| tex.data[i], &|u, v| sample_seamless(u, v, blend, |u, v| [tex.sample_wrap(u, v)])[0]);
                     Texture { width: w, height: h, data }
                 };
                 let new = crate::material_graph::PbrTextureSet {
@@ -1751,7 +1786,7 @@ pub(super) fn transfer(
     let corner = old_attrs.get_vec2(AttrDomain::Corner, semantic::UV0).filter(|u| u.len() == tc * 3);
     let per_vertex = old_attrs.get_vec2(AttrDomain::Vertex, semantic::UV0).filter(|u| u.len() == vc);
     let expanded: Vec<[f32; 2]>;
-    let uv: &[[f32; 2]] = match (corner, per_vertex) {
+    let raw: &[[f32; 2]] = match (corner, per_vertex) {
         (Some(uv), _) => uv,
         (None, Some(uv)) => {
             expanded = old.tri_indices.iter().map(|&v| uv[v as usize]).collect();
@@ -1760,6 +1795,14 @@ pub(super) fn transfer(
         _ => return None,
     };
     let size = (stack.width, stack.height);
+    // Triangles outside the square are painted where they wrap to.
+    let wrapped: Vec<[f32; 2]>;
+    let uv = if raw.iter().flatten().all(|c| (0.0..=1.0).contains(c)) {
+        raw
+    } else {
+        wrapped = raw.chunks_exact(3).flat_map(|t| tri_uvs_to_atlas_px([t[0], t[1], t[2]], 1, 1, 1, 1)).collect();
+        &wrapped
+    };
     let key = |domain, name: &str| (domain, name.to_string());
     let old_dirs = match old_attrs.columns.get(&key(AttrDomain::Face, CHART_ATTR)) {
         Some(AttrColumn::U8(d)) => Some(d.as_slice()),
@@ -1791,8 +1834,10 @@ pub(super) fn transfer(
         let v = quads[q].map(|v| surf.vert_tri[v as usize]);
         [surf.quad_tri[q], v[0], v[1], v[2], v[3], u32::MAX]
     };
-    let remap = build_remap(&old_surface, &new.px, &new.py, &new.pz, quads, &near, &layout, voxel as f64);
+    let mut remap = build_remap(&old_surface, &new.px, &new.py, &new.pz, quads, &near, &layout, voxel as f64);
 
+    let covered = remap.covered(&new.px, &new.py, &new.pz, quads, &layout);
+    remap.widen(None);
     report.stage_ms[1..4].copy_from_slice(&remap.stage_ms);
     let clock = super::now();
     stack.begin_edit();
@@ -1812,7 +1857,7 @@ pub(super) fn transfer(
     report.texels_new = remap.unmatched;
     report.texel_scale = layout.scale;
     report.texel_scale_before = old_scale.unwrap_or(0.0);
-    let state = PaintState::after(size, layout.scale, remap.covered(&new.px, &new.py, &new.pz, quads, &layout), &layout.uv);
+    let state = PaintState::after(size, layout.scale, covered, &layout.uv);
     new_attrs.columns.insert(key(AttrDomain::Mesh, LAYOUT_ATTR), AttrColumn::U64(vec![state.name()]));
     new_attrs.columns.insert(key(AttrDomain::Corner, semantic::UV0), AttrColumn::Vec2(layout.uv));
     new_attrs.columns.insert(key(AttrDomain::Face, CHART_ATTR), AttrColumn::U8(layout.dir));
@@ -2212,6 +2257,47 @@ mod tests {
         assert!(shown(&mut mesh, &mut stack) == before);
         assert!(mesh.redo() && stack.redo());
         assert!(shown(&mut mesh, &mut stack) == after);
+    }
+
+    #[test]
+    fn paint_on_uvs_outside_the_square_follows_the_remesh() {
+        let mut mesh = primitives::make_uv_sphere(1.0, 96, 48);
+        let mut stack = MaterialLayerStack::new(512, 512);
+        stack.add_paint_layer("paint");
+        paint(&mesh, &mut stack);
+        // Painting wraps each triangle into the square, so the same paint shows on these.
+        let mut uv = corner_uvs(&mesh);
+        for (t, corners) in uv.chunks_exact_mut(3).enumerate() {
+            let by = [[0.0, 0.0], [1.0, 0.0], [-3.0, 2.0]][t / 7 % 3];
+            corners.iter_mut().for_each(|c| *c = [c[0] + by[0], c[1] + by[1]]);
+        }
+        mesh.attrs.columns.insert((AttrDomain::Corner, semantic::UV0.to_string()), AttrColumn::Vec2(uv));
+        let params = DynaMeshParams { size: DynaSize::EdgeLength(0.04), ..Default::default() };
+        assert!(mesh.dynamesh_painted(&params, None, &mut stack).expect("remesh").paint.transferred);
+        let after = accuracy(&mesh, &mut stack);
+        assert!(after.colour_db > 30.0, "{}", after.colour_db);
+        assert_eq!(after.wrong_cover, 0, "of {}", after.texels);
+    }
+
+    #[test]
+    fn quads_smaller_than_texels_show_their_paint() {
+        let mut mesh = primitives::make_uv_sphere(1.0, 96, 48);
+        let mut stack = MaterialLayerStack::new(256, 256);
+        stack.add_paint_layer("paint");
+        let (_, alpha) = paint_layer(&mut stack);
+        (0..256 * 256).for_each(|at| alpha.data[at] = [1.0; 4]);
+        let blank = |mesh: &Mesh, stack: &mut MaterialLayerStack| -> usize {
+            stack.sync_uv_gutter(mesh);
+            let uv = corner_uvs(mesh);
+            let (_, alpha) = paint_layer(stack);
+            let at = |c: f32| ((c / 3.0 * 256.0) as usize).min(255);
+            uv.chunks_exact(3).filter(|t| alpha.data[at(t[0][1] + t[1][1] + t[2][1]) * 256 + at(t[0][0] + t[1][0] + t[2][0])][0] < 0.99).count()
+        };
+        for size in [0.02, 0.015] {
+            let params = DynaMeshParams { size: DynaSize::EdgeLength(size), ..Default::default() };
+            assert!(mesh.dynamesh_painted(&params, None, &mut stack).expect("remesh").paint.transferred);
+            assert_eq!(blank(&mesh, &mut stack), 0, "at {size}");
+        }
     }
 
     #[test]
