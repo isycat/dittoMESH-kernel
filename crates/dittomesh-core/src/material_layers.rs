@@ -2162,7 +2162,7 @@ impl MaterialLayerStack {
     fn push_structure_undo(&mut self, layer_id: u32, layers: Vec<MaterialLayer>, next_id: u32) {
         let dims = (self.width, self.height, self.udim_cols, self.udim_rows);
         self.undo_stack.push(MaterialUndoPatch { layer_id, change: UndoChange::Structure { layers, next_id, dims }, strokes: StrokeRecords::Kept(0) });
-        self.set_redo_aside();
+        self.set_redo_aside(self.history_position() - 1);
         self.trim_history();
     }
 
@@ -2171,7 +2171,7 @@ impl MaterialLayerStack {
         let Some(layer) = find_layer_ref(&self.layers, layer_id) else { return };
         let change = UndoChange::Tiles(before.replaced_in(layer));
         self.undo_stack.push(MaterialUndoPatch { layer_id, change, strokes: StrokeRecords::Kept(0) });
-        self.set_redo_aside();
+        self.set_redo_aside(self.history_position() - 1);
         self.trim_history();
     }
 
@@ -2204,7 +2204,7 @@ impl MaterialLayerStack {
         let strokes = StrokeRecords::Kept(records.len());
         self.recorded_strokes.extend(records);
         self.undo_stack.push(MaterialUndoPatch { layer_id, change, strokes });
-        self.set_redo_aside();
+        self.set_redo_aside(self.history_position() - 1);
         self.trim_history();
         true
     }
@@ -6705,7 +6705,7 @@ impl MaterialLayerStack {
         if dims_changed && !has_dim_snapshot && self.open_edit.is_none() {
             self.forget_oldest_edits(self.undo_stack.len());
         }
-        self.set_redo_aside();
+        self.set_redo_aside(self.history_position());
         self.evaluate_full();
         replayed_dabs
     }

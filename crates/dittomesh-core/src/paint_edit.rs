@@ -28,10 +28,9 @@ impl MaterialLayerStack {
         self.forgotten_edits += count as u64;
     }
 
-    /// A new edit takes the place of what could be repeated.
-    pub(super) fn set_redo_aside(&mut self) {
+    /// A new edit takes the place of what could be repeated at the position `at`.
+    pub(super) fn set_redo_aside(&mut self, at: u64) {
         if !self.redo_stack.is_empty() {
-            let at = self.history_position() - 1;
             self.cleared_redo = Some((at, std::mem::take(&mut self.redo_stack)));
         }
     }
