@@ -993,6 +993,10 @@ uint32_t dm_skeleton_bone_count(const DmSkeleton* skel);
 int32_t dm_skeleton_get_bone_info(const DmSkeleton* skel, uint32_t bone_idx, DmBoneInfo* out_info);
 uint32_t dm_skeleton_get_bone_name(const DmSkeleton* skel, uint32_t bone_idx, uint8_t* out_utf8, uint32_t cap);
 int32_t dm_skeleton_set_bone_name(DmSkeleton* skel, uint32_t bone_idx, const uint8_t* name_utf8, size_t name_len);
+/* Changes the rest of a bone so that, in the pose it has now, it goes from a head to a tail. The roll is that at rest. */
+int32_t dm_skeleton_place_bone(DmSkeleton* skel, uint16_t bone_id, float hx, float hy, float hz, float tx, float ty, float tz, float roll);
+/* The rolls at rest in radians. Returns how many it wrote. */
+uint32_t dm_skeleton_get_rolls(const DmSkeleton* skel, float* out_rolls, uint32_t max_bones);
 /* Position of the skeleton as it is now in its history: a new one if it changed since the last call. It starts at 0. */
 uint64_t dm_skeleton_history_position(DmSkeleton* skel);
 /* Puts the skeleton back as it was at a position. 0, with nothing changed, if there is no such position. */

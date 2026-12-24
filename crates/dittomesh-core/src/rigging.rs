@@ -119,17 +119,16 @@ pub fn quat_from_axis_angle(axis: [f32; 3], angle_rad: f32) -> [f32; 4] {
 pub fn quat_from_two_vectors(from: [f32; 3], to: [f32; 3]) -> [f32; 4] {
     let f = norm3(from);
     let t = norm3(to);
-    let d = dot3(f, t).clamp(-1.0, 1.0);
-    if d > 0.999_99 {
-        return quat_identity();
-    }
-    if d < -0.999_99 {
+    // One plus their dot product, which would lose its digits where they point almost opposite ways.
+    let sum = add3(f, t);
+    let w = 0.5 * dot3(sum, sum);
+    if w < 1e-12 {
         let ortho = if f[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
         let ax = norm3(cross3(f, ortho));
         return [ax[0], ax[1], ax[2], 0.0];
     }
     let c = cross3(f, t);
-    quat_norm([c[0], c[1], c[2], 1.0 + d])
+    quat_norm([c[0], c[1], c[2], w])
 }
 
 #[inline]
@@ -810,6 +809,46 @@ impl Skeleton {
         b.head = head;
         b.tail = tail;
         b.roll = roll;
+        true
+    }
+
+    /// Changes the rest of a bone so that, in the pose it has now, it goes from `head` to `tail`. In rest that is
+    /// [`Self::set_bone_rest`]. `roll` is the roll at rest.
+    pub fn place_bone(&mut self, bone_id: u16, head: [f32; 3], tail: [f32; 3], roll: f32) -> bool {
+        if !head.iter().chain(&tail).all(|v| v.is_finite()) || !roll.is_finite() || len3(sub3(tail, head)) < 1e-4 {
+            return false;
+        }
+        let Some(bone) = self.bones.get(bone_id as usize).cloned() else {
+            return false;
+        };
+        let to_rest = match bone.parent.map(usize::from).filter(|&p| p < self.bones.len()) {
+            Some(p) => self.bones[p].rest_transform().mul(self.evaluate().world_transforms[p].inverse()),
+            None => BoneTransform::IDENTITY,
+        };
+        let from = to_rest.transform_point(head);
+        let along = sub3(to_rest.transform_point(tail), from);
+        let wanted = norm3(along);
+        let up = [0.0, 1.0, 0.0];
+        // At rest a bone is turned from upright about a level axis. The turn sought takes `shown`, where the roll and
+        // the pose point an upright bone, to `wanted`, so its axis is also square to the line between those two.
+        let shown = quat_rotate(quat_mul(quat_from_axis_angle(up, roll), quat_norm(bone.pose_rotation)), up);
+        let mut axis = cross3(up, sub3(shown, wanted));
+        if len3(axis) < 1e-7 {
+            axis = cross3(up, shown);
+        }
+        let axis = if len3(axis) < 1e-7 { [1.0, 0.0, 0.0] } else { norm3(axis) };
+        let square = |v: [f32; 3]| sub3(v, scale3(axis, dot3(v, axis)));
+        let (shown, turned) = (square(shown), square(wanted));
+        let angle = dot3(axis, cross3(shown, turned)).atan2(dot3(shown, turned));
+        let direction = quat_rotate(quat_from_axis_angle(axis, angle), up);
+        let bone = &mut self.bones[bone_id as usize];
+        bone.roll = roll;
+        bone.head = from;
+        bone.tail = add3(from, direction);
+        let moved = quat_rotate(bone.rest_transform().rotation, bone.pose_location);
+        let stretch = if bone.pose_scale[1].abs() > 1e-6 { bone.pose_scale[1] } else { 1.0 };
+        bone.head = sub3(from, moved);
+        bone.tail = add3(bone.head, scale3(direction, len3(along) / stretch));
         true
     }
 
@@ -1999,6 +2038,36 @@ pub fn mirror_bone_name(name: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_placed_bone_shows_where_it_was_put_in_any_pose() {
+        let mut state = 7u32;
+        let mut next = |scale: f32| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            ((state >> 8) as f32 / 8_388_608.0 - 1.0) * scale
+        };
+        for case in 0..2000 {
+            let posed = case % 4 != 0;
+            let mut skel = Skeleton::new("Rig");
+            for i in 0..3u16 {
+                let head = [next(1.0), next(1.0), next(1.0)];
+                let tail = add3(head, [next(1.0), 1.5 + next(1.0), next(1.0)]);
+                skel.add_bone("Bone", i.checked_sub(1), head, tail, next(3.0));
+                if posed {
+                    skel.bones[i as usize].pose_rotation = quat_norm([next(1.0), next(1.0), next(1.0), 1.0]);
+                }
+            }
+            let (head, roll) = ([next(2.0), next(2.0), next(2.0)], next(3.1));
+            // Every fifth is almost upright, where a small tilt is easily lost.
+            let tail = if case % 5 == 0 { add3(head, [0.001, 1.0, 0.0]) } else { add3(head, [next(1.0), next(1.0), next(1.0) + 0.1]) };
+            assert!(skel.place_bone(1, head, tail, roll));
+            let pose = skel.evaluate();
+            assert!(len3(sub3(pose.world_transforms[1].translation, head)) < 1e-4, "{case}");
+            let off = len3(sub3(pose.world_tails[1], tail));
+            assert!(off < 2e-4, "{case}: {off}");
+            assert_eq!(skel.bones[1].roll, roll);
+        }
+    }
 
     #[test]
     fn delete_bone_reparents_children_and_remaps_indices() {

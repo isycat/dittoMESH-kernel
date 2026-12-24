@@ -8489,6 +8489,33 @@ pub unsafe extern "C" fn dm_skeleton_set_bone_name(
 })
 }
 
+/// Changes the rest of a bone so that, in the pose it has now, it goes from a head to a tail. The roll is that at rest.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn dm_skeleton_place_bone(
+    skel: *mut DmSkeleton, bone_id: u16,
+    hx: f32, hy: f32, hz: f32, tx: f32, ty: f32, tz: f32, roll: f32,
+) -> i32 {
+    catch_ffi_panic("dm_skeleton_place_bone", FfiFallback::ffi_fallback(), || {
+    if skel.is_null() { return 0; }
+    i32::from(unsafe { &mut *skel }.inner.place_bone(bone_id, [hx, hy, hz], [tx, ty, tz], roll))
+})
+}
+
+/// Writes the roll at rest of up to `max_bones` bones, in radians, and returns how many it wrote.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_skeleton_get_rolls(skel: *const DmSkeleton, out_rolls: *mut f32, max_bones: u32) -> u32 {
+    catch_ffi_panic("dm_skeleton_get_rolls", FfiFallback::ffi_fallback(), || {
+    if skel.is_null() || out_rolls.is_null() { return 0; }
+    let bones = &unsafe { &*skel }.inner.bones;
+    let count = bones.len().min(max_bones as usize);
+    for (i, bone) in bones[..count].iter().enumerate() {
+        unsafe { out_rolls.add(i).write(bone.roll); }
+    }
+    count as u32
+})
+}
+
 /// Position of the skeleton as it is now in its history: a new one if it changed since the last call. It starts at 0.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_skeleton_history_position(skel: *mut DmSkeleton) -> u64 {
