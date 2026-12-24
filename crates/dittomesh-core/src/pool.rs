@@ -177,8 +177,10 @@ pub fn parallel_for<F: Fn(usize, usize) + Sync>(total: usize, min_chunk: usize, 
             spins += 1;
         } else {
             let guard = pool.done_lock.lock().unwrap();
+            // The last worker counts itself out and then looks for a waiting caller, while the caller says that it
+            // waits and then looks at the count. All four must be SeqCst, or both can miss the other.
             pool.caller_waiting.0.store(true, Ordering::SeqCst);
-            if pool.active_workers.0.load(Ordering::Acquire) > 0 {
+            if pool.active_workers.0.load(Ordering::SeqCst) > 0 {
                 drop(pool.done_cv.wait(guard).unwrap());
             }
             pool.caller_waiting.0.store(false, Ordering::Relaxed);
@@ -233,7 +235,7 @@ impl WorkerPool {
                 let job = unsafe { &*ptr };
                 self.drain_job(job);
             }
-            if self.active_workers.0.fetch_sub(1, Ordering::AcqRel) == 1
+            if self.active_workers.0.fetch_sub(1, Ordering::SeqCst) == 1
                 && self.caller_waiting.0.load(Ordering::SeqCst)
             {
                 let _g = self.done_lock.lock().unwrap();
