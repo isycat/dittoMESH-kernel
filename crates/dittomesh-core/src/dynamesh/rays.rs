@@ -1,0 +1,329 @@
+//! Lattice rays: every source triangle is intersected with the lattice lines that pass through it,
+//! along X, Y and Z. The hits are the only thing the remesh reads from the source geometry.
+
+use crate::pool::parallel_for;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// The source surface: positions and a flat triangle index list.
+#[derive(Clone, Copy)]
+pub struct Source<'a> {
+    pub px: &'a [f32],
+    pub py: &'a [f32],
+    pub pz: &'a [f32],
+    pub tris: &'a [u32],
+}
+
+
+/// One crossing of a lattice line with a source triangle.
+///
+/// For X rays `slab` is the node index along Z, `a` the node index along Y and `e` the lattice edge
+/// along X the hit falls on. For Y rays `slab` is Z, `a` is X and `e` the edge along Y. For Z rays
+/// `slab` is the edge along Z, `a` is Y and `e` is X. In every case a slab's hits sort by `(a, e, t)`.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Hit {
+    pub slab: i32,
+    pub a: i32,
+    pub e: i32,
+    /// Where on its lattice edge the hit lies, from 0 at the lower node to just under 1.
+    pub t: f32,
+    /// Triangle index shifted left by one, with the low bit set when the ray enters the solid.
+    pub tri: u32,
+}
+
+impl Hit {
+    #[inline(always)]
+    pub fn enters(&self) -> bool {
+        self.tri & 1 == 1
+    }
+    #[inline(always)]
+    pub fn triangle(&self) -> u32 {
+        self.tri >> 1
+    }
+}
+
+/// All hits, bucketed by slab and sorted inside each slab.
+pub struct Hits {
+    pub hits: [Vec<Hit>; 3],
+    pub offs: [Vec<u32>; 3],
+    /// Lowest lattice index of the padded bounds on each axis.
+    pub lo: [i32; 3],
+    /// Number of lattice indices of the padded bounds on each axis.
+    pub n: [usize; 3],
+    /// The source is inside out as a whole.
+    pub inside_out: bool,
+    /// The source vertices, packed for the stages that look triangles up again.
+    pub verts: Vec<LatticeVert>,
+}
+
+/// A source vertex with its place on the lattice.
+#[derive(Clone, Copy)]
+pub struct LatticeVert {
+    pub p: [f32; 3],
+    /// Lattice index at or below each coordinate, `i32::MAX` for a vertex that is not finite.
+    pub f: [i32; 3],
+    /// Bit per axis: the coordinate sits exactly on the lattice.
+    pub on: u32,
+}
+
+impl Hits {
+    /// The corners of source triangle `t`.
+    #[inline(always)]
+    pub fn tri_points(&self, tris: &[u32], t: u32) -> Option<[[f64; 3]; 3]> {
+        let b = t as usize * 3;
+        let idx = tris.get(b..b + 3)?;
+        let mut out = [[0.0f64; 3]; 3];
+        for c in 0..3 {
+            out[c] = self.verts.get(idx[c] as usize)?.p.map(|x| x as f64);
+        }
+        Some(out)
+    }
+    #[inline(always)]
+    pub fn slab(&self, axis: usize, s: usize) -> &[Hit] {
+        &self.hits[axis][self.offs[axis][s] as usize..self.offs[axis][s + 1] as usize]
+    }
+    pub fn total(&self) -> usize {
+        self.hits.iter().map(Vec::len).sum()
+    }
+}
+
+pub(super) struct SendPtr<T>(pub *mut T);
+impl<T> Clone for SendPtr<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<T> Copy for SendPtr<T> {}
+unsafe impl<T> Send for SendPtr<T> {}
+unsafe impl<T> Sync for SendPtr<T> {}
+
+/// Fills a vector of `n` values in parallel, one call of `f` per index. The values land at their
+/// index whatever thread makes them, so the result does not depend on the thread count.
+pub(super) fn par_fill<T: Send, F: Fn(usize) -> T + Sync>(n: usize, f: F) -> Vec<T> {
+    let mut out: Vec<T> = Vec::with_capacity(n);
+    let p = SendPtr(out.as_mut_ptr());
+    parallel_for(n, 1, |a, b| {
+        let p = p;
+        for i in a..b {
+            unsafe { p.0.add(i).write(f(i)) };
+        }
+    });
+    unsafe { out.set_len(n) };
+    out
+}
+
+#[inline(always)]
+fn orient(ax: f64, ay: f64, bx: f64, by: f64, px: f64, py: f64) -> f64 {
+    (bx - ax) * (py - ay) - (by - ay) * (px - ax)
+}
+
+/// Whether `p` is on the left of the directed edge `a -> b`, and the signed area that says so.
+/// A point exactly on the line is given to one side by the edge's own order in space, so the two
+/// triangles that share an edge always agree, and a ray through an edge or a vertex is counted once.
+#[inline(always)]
+fn left_of(ax: f64, ay: f64, bx: f64, by: f64, px: f64, py: f64) -> (bool, f64) {
+    if (ax, ay) < (bx, by) {
+        let c = orient(ax, ay, bx, by, px, py);
+        (c >= 0.0, c)
+    } else {
+        let c = orient(bx, by, ax, ay, px, py);
+        (c < 0.0, -c)
+    }
+}
+
+/// Last lattice index whose coordinate is at or below `x`. A node coordinate is an index times
+/// the voxel size in double precision, which is exact for the index range in use.
+#[inline(always)]
+pub fn lattice_floor(x: f64, h: f64, inv_h: f64) -> i32 {
+    let mut i = (x * inv_h).floor() as i64;
+    while (i as f64) * h > x {
+        i -= 1;
+    }
+    while ((i + 1) as f64) * h <= x {
+        i += 1;
+    }
+    i as i32
+}
+
+/// Crossings of one triangle with the lattice lines along `axis`. `(u, v)` are the two other axes
+/// in cyclic order, so the sign of the projected area is the sign of the normal along `axis`.
+/// `lo` and `hi` are the first and last lattice index inside the triangle's bounds on each axis.
+#[inline(always)]
+fn emit_axis(axis: usize, p: &[[f64; 3]; 3], lo: [i32; 3], hi: [i32; 3], tri: u32, h: f64, inv_h: f64, out: &mut Vec<Hit>) {
+    let (ua, va) = ((axis + 1) % 3, (axis + 2) % 3);
+    let (au, av) = (p[0][ua], p[0][va]);
+    let (bu, bv) = (p[1][ua], p[1][va]);
+    let (cu, cv) = (p[2][ua], p[2][va]);
+    let area = orient(au, av, bu, bv, cu, cv);
+    if area == 0.0 || !area.is_finite() {
+        return;
+    }
+    let ccw = area > 0.0;
+    let (xa, xb, xc) = (p[0][axis], p[1][axis], p[2][axis]);
+    let (xmin, xmax) = (xa.min(xb).min(xc), xa.max(xb).max(xc));
+    for iv in lo[va]..=hi[va] {
+        let pv = iv as f64 * h;
+        for iu in lo[ua]..=hi[ua] {
+            let pu = iu as f64 * h;
+            let (l0, w_c) = left_of(au, av, bu, bv, pu, pv);
+            if l0 != ccw {
+                continue;
+            }
+            let (l1, w_a) = left_of(bu, bv, cu, cv, pu, pv);
+            if l1 != ccw {
+                continue;
+            }
+            let (l2, w_b) = left_of(cu, cv, au, av, pu, pv);
+            if l2 != ccw {
+                continue;
+            }
+            let sum = w_a + w_b + w_c;
+            let x = if sum != 0.0 { (w_a * xa + w_b * xb + w_c * xc) / sum } else { xa };
+            let x = x.clamp(xmin, xmax);
+            let e = lattice_floor(x, h, inv_h);
+            let t = (((x - e as f64 * h) * inv_h) as f32).clamp(0.0, 0.999_999_9);
+            // A triangle whose normal points along the ray is left behind: the ray leaves the solid.
+            let tri = (tri << 1) | u32::from(!ccw);
+            out.push(match axis {
+                0 => Hit { slab: iv, a: iu, e, t, tri },
+                1 => Hit { slab: iu, a: iv, e, t, tri },
+                _ => Hit { slab: e, a: iv, e: iu, t, tri },
+            });
+        }
+    }
+}
+
+/// Casts the lattice rays of voxel size `h` through the source. Returns `None` when cancelled or
+/// when the source has no finite vertex.
+pub fn cast(src: &Source, h: f32, cancel: Option<&AtomicBool>) -> Option<Hits> {
+    let hd = h as f64;
+    let inv_h = 1.0 / hd;
+    let vc = src.px.len().min(src.py.len()).min(src.pz.len());
+    let tc = src.tris.len() / 3;
+    let cancelled = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
+
+    // One record per vertex, so a triangle reads three cache lines: the position, the lattice index
+    // at or below each coordinate, and which coordinates sit exactly on the lattice.
+    let mut verts = vec![LatticeVert { p: [0.0; 3], f: [i32::MAX; 3], on: 0 }; vc];
+    {
+        let pv = SendPtr(verts.as_mut_ptr());
+        parallel_for(vc, 16384, |b, e| {
+            let pv = pv;
+            for v in b..e {
+                let pf = [src.px[v], src.py[v], src.pz[v]];
+                let p = pf.map(|x| x as f64);
+                // Beyond this the index would not fit the lattice maths.
+                if !p.iter().all(|x| x.is_finite() && (x * inv_h).abs() < 5.0e8) {
+                    continue;
+                }
+                let (mut f, mut on) = ([0i32; 3], 0u32);
+                for a in 0..3 {
+                    f[a] = lattice_floor(p[a], hd, inv_h);
+                    on |= u32::from(f[a] as f64 * hd == p[a]) << a;
+                }
+                unsafe { *pv.0.add(v) = LatticeVert { p: pf, f, on } };
+            }
+        });
+    }
+    let mut lo = [i32::MAX; 3];
+    let mut hi = [i32::MIN; 3];
+    for v in &verts {
+        if v.f[0] != i32::MAX {
+            for a in 0..3 {
+                lo[a] = lo[a].min(v.f[a]);
+                hi[a] = hi[a].max(v.f[a]);
+            }
+        }
+    }
+    if lo[0] == i32::MAX || cancelled() {
+        return None;
+    }
+    // Two spare indices on each side stay empty, so no stage needs an edge case at the bounds.
+    let lo = lo.map(|x| x - 2);
+    let n = [0, 1, 2].map(|a| (hi[a] + 3 - lo[a] + 1) as usize);
+    let nk = n[2];
+
+    // Fixed chunks of triangles, so the hits do not depend on the thread count.
+    const CHUNK: usize = 8192;
+    let verts_ref = &verts;
+    let chunks: Vec<([Vec<Hit>; 3], f64)> = par_fill(tc.div_ceil(CHUNK), |c| {
+        let mut out: [Vec<Hit>; 3] = Default::default();
+        let mut vol6 = 0.0f64;
+        if cancelled() {
+            return (out, vol6);
+        }
+        for t in c * CHUNK..((c + 1) * CHUNK).min(tc) {
+            let (a, b, cc) = (src.tris[t * 3] as usize, src.tris[t * 3 + 1] as usize, src.tris[t * 3 + 2] as usize);
+            if a >= vc || b >= vc || cc >= vc {
+                continue;
+            }
+            let (va, vb, vcc) = (&verts_ref[a], &verts_ref[b], &verts_ref[cc]);
+            if va.f[0] == i32::MAX || vb.f[0] == i32::MAX || vcc.f[0] == i32::MAX {
+                continue;
+            }
+            let ceil = |v: &LatticeVert, x: usize| v.f[x] + i32::from(v.on >> x & 1 == 0);
+            let lo_t = [0, 1, 2].map(|x| ceil(va, x).min(ceil(vb, x)).min(ceil(vcc, x)));
+            let hi_t = [0, 1, 2].map(|x| va.f[x].max(vb.f[x]).max(vcc.f[x]));
+            let p = [va.p.map(|x| x as f64), vb.p.map(|x| x as f64), vcc.p.map(|x| x as f64)];
+            vol6 += p[0][0] * (p[1][1] * p[2][2] - p[1][2] * p[2][1]) - p[0][1] * (p[1][0] * p[2][2] - p[1][2] * p[2][0])
+                + p[0][2] * (p[1][0] * p[2][1] - p[1][1] * p[2][0]);
+            // A triangle smaller than a voxel usually has no lattice line through it.
+            let on = [lo_t[0] <= hi_t[0], lo_t[1] <= hi_t[1], lo_t[2] <= hi_t[2]];
+            for axis in 0..3 {
+                if on[(axis + 1) % 3] && on[(axis + 2) % 3] {
+                    emit_axis(axis, &p, lo_t, hi_t, t as u32, hd, inv_h, &mut out[axis]);
+                }
+            }
+        }
+        (out, vol6)
+    });
+    if cancelled() {
+        return None;
+    }
+    // A mesh that is inside out as a whole has negative volume: every ray then reads the other way.
+    let inside_out = chunks.iter().map(|c| c.1).sum::<f64>() < 0.0;
+    let flip = u32::from(inside_out);
+
+    // Bucket by slab with a count, a prefix sum and a fill, then sort each slab.
+    let mut hits: [Vec<Hit>; 3] = Default::default();
+    let mut offs: [Vec<u32>; 3] = Default::default();
+    for axis in 0..3 {
+        let mut counts = vec![0u32; nk + 1];
+        for ch in &chunks {
+            for hit in &ch.0[axis] {
+                counts[(hit.slab - lo[2]) as usize + 1] += 1;
+            }
+        }
+        for s in 0..nk {
+            counts[s + 1] += counts[s];
+        }
+        let mut flat = vec![Hit::default(); counts[nk] as usize];
+        let mut cur = counts.clone();
+        for ch in &chunks {
+            for hit in &ch.0[axis] {
+                let s = (hit.slab - lo[2]) as usize;
+                flat[cur[s] as usize] = Hit { tri: hit.tri ^ flip, ..*hit };
+                cur[s] += 1;
+            }
+        }
+        hits[axis] = flat;
+        offs[axis] = counts;
+    }
+    drop(chunks);
+    {
+        let ptrs = [0, 1, 2].map(|a| SendPtr(hits[a].as_mut_ptr()));
+        let offs = &offs;
+        parallel_for(3 * nk, 1, |b, e| {
+            let ptrs = ptrs;
+            for idx in b..e {
+                let (axis, s) = (idx / nk, idx % nk);
+                let (o0, o1) = (offs[axis][s] as usize, offs[axis][s + 1] as usize);
+                let slice = unsafe { std::slice::from_raw_parts_mut(ptrs[axis].0.add(o0), o1 - o0) };
+                slice.sort_unstable_by(|x, y| (x.a, x.e).cmp(&(y.a, y.e)).then(x.t.total_cmp(&y.t)).then(x.tri.cmp(&y.tri)));
+            }
+        });
+    }
+    if cancelled() {
+        return None;
+    }
+    Some(Hits { hits, offs, lo, n, inside_out, verts })
+}

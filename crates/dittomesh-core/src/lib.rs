@@ -11,6 +11,7 @@ pub mod decimate;
 pub mod det_hash;
 pub mod dirty;
 pub mod dittomat;
+pub mod dynamesh;
 pub mod edit;
 pub mod edit_advanced;
 pub mod edit_b5;
@@ -93,6 +94,7 @@ pub use retopo::{
     snap_point_to_surface, snap_query_scene,
 };
 pub use dirty::{DirtyFlags, DirtyRange, DirtyTracker};
+pub use dynamesh::{DynaMeshError, DynaMeshParams, DynaMeshReport, DynaSize, JobControl, RemeshEngine, remesh_engine, set_remesh_engine};
 pub use edit::EditResult;
 pub use edit_b5::{MiterMode, TriangulateMethod};
 pub use edit_b5_ext::CustomNormalOp;
