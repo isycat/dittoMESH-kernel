@@ -364,6 +364,51 @@ pub fn same_mesh_state(a_geom: &GeometryStore, a_attrs: &AttributeStore, b_geom:
         && a_attrs.mask_disabled == b_attrs.mask_disabled
 }
 
+/// Whether a column holds nothing but zeros, as one that an operation made and did not use.
+fn is_blank(column: &AttrColumn) -> bool {
+    columns_of_one_kind!(column, column, |x, _y| bytes_of(x).iter().all(|&byte| byte == 0)).unwrap_or(false)
+}
+
+/// Whether two states of a mesh differ in nothing but the selection. Normals worked out again may
+/// differ by rounding, and tables that hold only zeros count as absent.
+pub fn looks_the_same(
+    a_geom: &GeometryStore,
+    a_topo: &Option<HalfEdgeMesh>,
+    a_attrs: &AttributeStore,
+    b_geom: &GeometryStore,
+    b_topo: &Option<HalfEdgeMesh>,
+    b_attrs: &AttributeStore,
+) -> bool {
+    const SELECTIONS: usize = 3;
+    const ROUNDING: f32 = 1e-3;
+    let floats = |a: &[f32], b: &[f32]| bytes_of(a) == bytes_of(b);
+    let close = |a: &[f32], b: &[f32]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| (a - b).abs() < ROUNDING);
+    let columns_of = |here: &AttributeStore, there: &AttributeStore| {
+        here.columns.iter().all(|(key, column)| match there.columns.get(key) {
+            Some(other) => same_column(column, other) || (is_blank(column) && is_blank(other)),
+            None => is_blank(column),
+        })
+    };
+    let edges = |topo: &Option<HalfEdgeMesh>| topo.as_ref().map(|topo| topo.edge_alive.iter_ones().count());
+    let same_edges = match (edges(a_topo), edges(b_topo)) {
+        (Some(a), Some(b)) => a == b,
+        _ => true,
+    };
+    floats(&a_geom.px, &b_geom.px)
+        && floats(&a_geom.py, &b_geom.py)
+        && floats(&a_geom.pz, &b_geom.pz)
+        && a_geom.tri_indices == b_geom.tri_indices
+        && a_geom.tri_to_face == b_geom.tri_to_face
+        && close(&a_geom.nx, &b_geom.nx)
+        && close(&a_geom.ny, &b_geom.ny)
+        && close(&a_geom.nz, &b_geom.nz)
+        && same_edges
+        && columns_of(a_attrs, b_attrs)
+        && columns_of(b_attrs, a_attrs)
+        && flag_sets(a_attrs).iter().zip(flag_sets(b_attrs)).skip(SELECTIONS).all(|(a, b)| a.iter_ones().eq(b.iter_ones()))
+        && a_attrs.mask_disabled == b_attrs.mask_disabled
+}
+
 /// Strokes that leave the topology alone before the copy is given up: it costs the memory of a
 /// second mesh and a comparison at the end of every stroke. Many, because with dynamic topology
 /// switched on most strokes over a part that is already fine enough change no triangle.

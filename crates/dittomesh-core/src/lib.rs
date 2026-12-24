@@ -15,6 +15,7 @@ pub mod edit;
 pub mod edit_advanced;
 pub mod edit_b5;
 pub mod edit_b5_ext;
+pub mod edit_history;
 pub mod edit_ops;
 pub mod export_3mf;
 pub mod fluid;

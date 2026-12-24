@@ -53,6 +53,26 @@ fn vertex_frame(nx: f32, ny: f32, nz: f32) -> ([f32; 3], [f32; 3], [f32; 3]) {
 }
 
 impl MultiresStack {
+    /// Whether two stacks have the same levels with the same detail, and the same one in use.
+    pub fn same_as(&self, other: &Self) -> bool {
+        self.active_level == other.active_level
+            && self.levels.len() == other.levels.len()
+            && self.levels.iter().zip(&other.levels).all(|(a, b)| {
+                a.base_px == b.base_px
+                    && a.base_py == b.base_py
+                    && a.base_pz == b.base_pz
+                    && a.disp_t == b.disp_t
+                    && a.disp_b == b.disp_b
+                    && a.disp_n == b.disp_n
+                    && a.tri_indices == b.tri_indices
+            })
+    }
+
+    /// The bytes the levels hold, near enough for a budget.
+    pub fn approx_bytes(&self) -> usize {
+        self.levels.iter().map(|level| (level.base_px.len() * 9 + level.tri_indices.len() * 4) * 4).sum()
+    }
+
     pub fn is_active(&self) -> bool {
         !self.levels.is_empty()
     }

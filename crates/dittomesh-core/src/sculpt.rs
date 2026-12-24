@@ -875,7 +875,6 @@ impl SculptStroke {
             {
                 geom.recompute_normals_for_ranges_with_boundary(
                     &dirty_ranges,
-                    &[],
                     Some(&dirty_boundary_verts),
                 )
             } else {

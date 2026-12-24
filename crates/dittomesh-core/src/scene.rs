@@ -84,6 +84,8 @@ pub struct Mesh {
     pub skin: SkinData,
     pub dirty: DirtyTracker,
     pub undo: UndoStack,
+    /// The mesh as the edit in progress found it, between `begin_edit` and `end_edit`.
+    pub(crate) open_edit: Option<Box<crate::edit_history::OpenEdit>>,
     pub material_names: Vec<String>,
     pub transform_session: crate::viewport::EditTransformSession,
     pub edit_overlay: crate::viewport::EditOverlayCache,
@@ -155,6 +157,7 @@ impl Clone for Mesh {
             skin: self.skin.clone(),
             dirty: DirtyTracker::default(),
             undo: UndoStack::default(),
+            open_edit: None,
             material_names: self.material_names.clone(),
             transform_session: crate::viewport::EditTransformSession::default(),
             edit_overlay: crate::viewport::EditOverlayCache::default(),
@@ -216,6 +219,7 @@ impl Mesh {
             skin: SkinData::default(),
             dirty,
             undo: UndoStack::default(),
+            open_edit: None,
             material_names: Vec::new(),
             transform_session: crate::viewport::EditTransformSession::default(),
             edit_overlay: crate::viewport::EditOverlayCache::default(),
@@ -290,6 +294,7 @@ impl Mesh {
     /// Preserves quad & n-gon faces recorded in `geom.tri_to_face` instead of shattering them into triangles!
     pub fn ensure_topology(&mut self) -> &mut HalfEdgeMesh {
         if self.topo.is_none() {
+            let untouched_edit = self.open_edit_is_untouched();
             let t = if let Some((offsets, verts)) = reconstruct_polygons_from_tri_to_face(&self.geom) {
                 HalfEdgeMesh::from_polygons(self.geom.vertex_count(), &offsets, &verts)
             } else {
@@ -302,12 +307,16 @@ impl Mesh {
                 self.geom.tri_indices.len().max(t.total_corner_slots()),
             );
             self.topo = Some(t);
+            if untouched_edit {
+                self.renew_open_edit();
+            }
         }
         self.topo.as_mut().unwrap()
     }
 
     /// Ensures the Morton-sorted spatial PBVH is built and ready for sculpting or raycasting.
     /// When multiresolution is active, preserves hierarchical vertex indexing (`morton_reorder = false`).
+    /// Sculpt layers and shape keys hold a value per vertex too, so the numbers stay with them as well.
     pub fn ensure_pbvh(&mut self, morton_reorder: bool) {
         if !self.pbvh.valid {
             // A mesh that the history just gave back was sorted when the index was last built on
@@ -315,7 +324,12 @@ impl Mesh {
             // gain nothing and would cost the sort and the whole copies that keep the history right.
             let keeps_numbers = self.has_indexed_numbers();
             self.numbers_indexed = None;
-            let do_morton = morton_reorder && !self.multires.is_active() && !keeps_numbers;
+            let do_morton = morton_reorder
+                && !self.multires.is_active()
+                && !self.sculpt_layers.is_active()
+                && !self.shape_keys.is_active()
+                && !keeps_numbers;
+            let untouched_edit = do_morton && self.open_edit_is_untouched();
             if do_morton && !self.stroke.active {
                 self.keep_history_across_renumbering();
             }
@@ -329,6 +343,9 @@ impl Mesh {
                 self.ray_bvh.invalidate();
                 self.dirty.mark_all_dirty(self.geom.vertex_count() as u32);
             }
+            if untouched_edit {
+                self.renew_open_edit();
+            }
         }
     }
 
@@ -338,6 +355,7 @@ impl Mesh {
     /// next to redo each become a whole copy of the mesh on their far side: the mesh takes that step
     /// for real, is copied, and comes back. The steps beyond them follow from those copies.
     fn keep_history_across_renumbering(&mut self) {
+        self.undo.forget_cleared();
         for redo in [false, true] {
             if !self.undo.next_names_vertices(redo) {
                 continue;
@@ -523,6 +541,7 @@ impl Mesh {
         let changed_topology = was_active && self.stroke.dyntopo_snapshot_pushed;
         let snapshot_at = if changed_topology { self.stroke.dyntopo_snapshot_at } else { 0 };
         self.stroke.end(&mut self.undo);
+        let recorded_layer = self.sculpt_layers.active_layer.filter(|_| was_active && self.sculpt_layers.is_active());
         if remesh::dyntopo_refine() == remesh::DyntopoRefine::Focused {
             if snapshot_at != 0 && self.undo.undo_len() == snapshot_at {
                 self.keep_what_the_stroke_changed();
@@ -535,6 +554,9 @@ impl Mesh {
             }
         } else {
             self.dyntopo_shadow = None;
+        }
+        if recorded_layer.is_some() {
+            self.undo.note_layer(recorded_layer);
         }
         if self.multires.is_active() {
             self.multires.sync_from_active_geom(&self.geom);
@@ -1306,43 +1328,28 @@ impl Mesh {
     }
 
     pub fn undo(&mut self) -> bool {
-        self.pending_dyntopo_undo = false;
-        if self.stroke.active {
-            self.stroke.end(&mut self.undo);
-        }
-        let before = self.index_and_numbering();
-        let stroke_delta = self.undo.next_is_delta(false);
-        let ok = self.undo.undo(
-            &mut self.geom,
-            &mut self.topo,
-            &mut self.attrs,
-            &mut self.pbvh,
-            &mut self.dirty,
-        );
-        if ok {
-            self.ray_bvh.invalidate();
-            self.note_numbering_after_history_step(before, stroke_delta);
-        }
-        ok
+        self.undo.forget_cleared();
+        self.step_history(false)
     }
 
     pub fn redo(&mut self) -> bool {
+        self.undo.forget_cleared();
+        self.step_history(true)
+    }
+
+    pub(crate) fn step_history(&mut self, redo: bool) -> bool {
         self.pending_dyntopo_undo = false;
         if self.stroke.active {
             self.stroke.end(&mut self.undo);
         }
         let before = self.index_and_numbering();
-        let stroke_delta = self.undo.next_is_delta(true);
-        let ok = self.undo.redo(
-            &mut self.geom,
-            &mut self.topo,
-            &mut self.attrs,
-            &mut self.pbvh,
-            &mut self.dirty,
-        );
+        let stroke_delta = self.undo.next_is_delta(redo);
+        let (geom, topo, attrs, pbvh, dirty) = (&mut self.geom, &mut self.topo, &mut self.attrs, &mut self.pbvh, &mut self.dirty);
+        let ok = if redo { self.undo.redo(geom, topo, attrs, pbvh, dirty) } else { self.undo.undo(geom, topo, attrs, pbvh, dirty) };
         if ok {
             self.ray_bvh.invalidate();
             self.note_numbering_after_history_step(before, stroke_delta);
+            self.finish_history_step(redo);
         }
         ok
     }
@@ -2584,7 +2591,9 @@ impl Mesh {
 
     pub fn uv_seams_from_islands(&mut self) -> u32 {
         self.ensure_topology();
-        uv_ext::uv_seams_from_islands(&self.geom, self.topo.as_ref().unwrap(), &mut self.attrs)
+        let marked = uv_ext::uv_seams_from_islands(&self.geom, self.topo.as_ref().unwrap(), &mut self.attrs);
+        self.dirty.attribute_generation = self.dirty.attribute_generation.wrapping_add(1);
+        marked
     }
 
     pub fn uv_stitch(&mut self, selected_corners: &[u32], limit_dist: f32) -> usize {

@@ -17,7 +17,7 @@ pub enum SkinMode {
 }
 
 /// Named bone / vertex group metadata + rest-pose SoA cache for real-time posed deformation.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct SkinData {
     pub bone_names: Vec<String>,
     pub bone_parents: Vec<i32>,

@@ -2167,6 +2167,78 @@ pub unsafe extern "C" fn dm_mesh_redo(scene: *mut DmScene, mesh_id: u64) -> i32 
 })
 }
 
+/// Starts an edit that ends with [`dm_mesh_end_edit`] and is one step of the history of the mesh.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mesh_begin_edit(scene: *mut DmScene, mesh_id: u64) -> i32 {
+    catch_ffi_panic("dm_mesh_begin_edit", FfiFallback::ffi_fallback(), || {
+        if scene.is_null() {
+            return 0;
+        }
+        let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else {
+            return 0;
+        };
+        mesh.begin_edit();
+        1
+    })
+}
+
+/// Ends an edit. Returns `1` if it left a step to undo, `0` if it changed nothing.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mesh_end_edit(scene: *mut DmScene, mesh_id: u64) -> i32 {
+    catch_ffi_panic("dm_mesh_end_edit", FfiFallback::ffi_fallback(), || {
+        if scene.is_null() {
+            return 0;
+        }
+        let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else {
+            return 0;
+        };
+        i32::from(mesh.end_edit())
+    })
+}
+
+/// How many steps of history lie behind the mesh, counting those given up for memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mesh_history_position(scene: *mut DmScene, mesh_id: u64) -> u64 {
+    catch_ffi_panic("dm_mesh_history_position", FfiFallback::ffi_fallback(), || {
+        if scene.is_null() {
+            return 0;
+        }
+        let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else {
+            return 0;
+        };
+        mesh.undo.position()
+    })
+}
+
+/// Undoes or redoes up to a position. Returns `0` if the history no longer reaches that far.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mesh_seek_history(scene: *mut DmScene, mesh_id: u64, position: u64) -> i32 {
+    catch_ffi_panic("dm_mesh_seek_history", FfiFallback::ffi_fallback(), || {
+        if scene.is_null() {
+            return 0;
+        }
+        let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else {
+            return 0;
+        };
+        i32::from(mesh.seek_history(position))
+    })
+}
+
+/// Takes back all steps after a position as if they had never been done.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mesh_cancel_history(scene: *mut DmScene, mesh_id: u64, position: u64) -> i32 {
+    catch_ffi_panic("dm_mesh_cancel_history", FfiFallback::ffi_fallback(), || {
+        if scene.is_null() {
+            return 0;
+        }
+        let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else {
+            return 0;
+        };
+        mesh.cancel_history(position);
+        1
+    })
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_skin_capture_rest_pose(scene: *mut DmScene, mesh_id: u64) -> i32 {
     catch_ffi_panic("dm_skin_capture_rest_pose", FfiFallback::ffi_fallback(), || {
@@ -4988,6 +5060,55 @@ pub unsafe extern "C" fn dm_mat_stack_redo(stack: *mut DmMaterialStack) -> i32 {
     if stack.is_null() { return 0; }
     if unsafe { (*stack).inner.redo() } { 1 } else { 0 }
 })
+}
+
+/// Starts an edit of the layers that ends with [`dm_mat_stack_end_edit`] and is one step of the history.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mat_stack_begin_edit(stack: *mut DmMaterialStack) -> i32 {
+    catch_ffi_panic("dm_mat_stack_begin_edit", FfiFallback::ffi_fallback(), || {
+        if stack.is_null() {
+            return 0;
+        }
+        let stack = unsafe { &mut (*stack).inner };
+        stack.begin_edit();
+        1
+    })
+}
+
+/// Ends an edit. Returns `1` if it left a step: when it changed the material, or with `always`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mat_stack_end_edit(stack: *mut DmMaterialStack, always: i32) -> i32 {
+    catch_ffi_panic("dm_mat_stack_end_edit", FfiFallback::ffi_fallback(), || {
+        if stack.is_null() {
+            return 0;
+        }
+        let stack = unsafe { &mut (*stack).inner };
+        i32::from(stack.end_edit(always != 0))
+    })
+}
+
+/// How many steps of history lie behind the layers, counting those forgotten for memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mat_stack_history_position(stack: *mut DmMaterialStack) -> u64 {
+    catch_ffi_panic("dm_mat_stack_history_position", FfiFallback::ffi_fallback(), || {
+        if stack.is_null() {
+            return 0;
+        }
+        let stack = unsafe { &mut (*stack).inner };
+        stack.history_position()
+    })
+}
+
+/// Undoes or redoes up to a position. Returns `0` if the history no longer reaches that far.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mat_stack_seek_history(stack: *mut DmMaterialStack, position: u64) -> i32 {
+    catch_ffi_panic("dm_mat_stack_seek_history", FfiFallback::ffi_fallback(), || {
+        if stack.is_null() {
+            return 0;
+        }
+        let stack = unsafe { &mut (*stack).inner };
+        i32::from(stack.seek_history(position))
+    })
 }
 
 #[unsafe(no_mangle)]

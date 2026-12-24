@@ -203,7 +203,7 @@ impl MaterialLayerStack {
             kept += 1;
         }
         let forgotten = self.undo_stack.len() - kept;
-        self.undo_stack.drain(..forgotten);
+        self.forget_oldest_edits(forgotten);
     }
 }
 

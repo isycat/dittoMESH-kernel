@@ -164,6 +164,11 @@ pub struct ModifierStack {
 }
 
 impl ModifierStack {
+    /// A copy without the meshes kept from the last evaluation.
+    pub fn clone_without_cache(&self) -> Self {
+        Self { entries: self.entries.clone(), revision: self.revision, cache_base_gen: 0, cached_slots: vec![None; self.cached_slots.len()] }
+    }
+
     #[inline]
     pub fn has_enabled(&self) -> bool {
         self.entries.iter().any(|e| e.enabled)
@@ -892,4 +897,30 @@ fn apply_scatter_on_surface(
     mesh.pbvh.invalidate();
     mesh.ray_bvh.invalidate();
     mesh.dirty.mark_all_dirty(mesh.geom.vertex_count() as u32);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_mesh_moved_below_a_modifier_shows_where_it_is_once_the_modifier_is_hidden() {
+        let mut mesh = crate::primitives::make_icosphere(1.0, 2);
+        let mut shown = crate::viewport::SurfaceRenderCache::default();
+        mesh.modifiers.push("Subdivision", Modifier::Subsurf { levels: 1 });
+        shown.sync_with_modifiers(&mut mesh);
+        mesh.dirty.clear_gpu_dirty_ranges();
+        mesh.attrs.vert_select.set_all();
+        let mut to_the_right = [0.0; 16];
+        for diagonal in 0..4 {
+            to_the_right[diagonal * 5] = 1.0;
+        }
+        to_the_right[12] = 5.0;
+        assert!(mesh.transform_selected_mat4(&to_the_right) > 0);
+        shown.sync_with_modifiers(&mut mesh);
+        mesh.dirty.clear_gpu_dirty_ranges();
+        mesh.modifiers.set_enabled(0, false);
+        shown.sync_with_modifiers(&mut mesh);
+        assert!(shown.vertices.iter().all(|vertex| vertex.px > 3.0));
+    }
 }

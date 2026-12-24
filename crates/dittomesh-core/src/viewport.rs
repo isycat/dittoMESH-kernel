@@ -861,6 +861,9 @@ impl SurfaceRenderCache {
         {
             return;
         }
+        // Callers clear the marks of what moved after this, so the mesh below the modifiers has to be up
+        // to date by then: it is what shows once they are hidden or removed.
+        mesh.sync_moonshine_render_buffer();
         let mut stack = std::mem::take(&mut mesh.modifiers);
         let (mut eval, _) = stack.evaluate_cached(mesh);
         mesh.modifiers = stack;

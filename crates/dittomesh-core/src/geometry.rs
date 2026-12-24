@@ -491,22 +491,14 @@ impl GeometryStore {
         }
     }
 
-    /// Localized O(dirty) normal recomputation for a list of dirty vertex ranges, optionally also
-    /// recomputing precomputed 1-ring exterior boundary vertices `extra_boundary_verts` (from `Pbvh`).
-    /// Returns coalesced boundary ranges outside `ranges` so callers can mark them dirty for GPU upload.
-    pub fn recompute_normals_for_ranges(&mut self, ranges: &[DirtyRange], dirty_tris: &[u32]) -> Vec<DirtyRange> {
-        self.recompute_normals_for_ranges_with_boundary(ranges, dirty_tris, None)
-    }
-
     /// O(dirty + perimeter) normal recomputation using precomputed PBVH leaf boundary vertices when available.
     pub fn recompute_normals_for_ranges_with_boundary(
         &mut self,
         ranges: &[DirtyRange],
-        dirty_tris: &[u32],
         precomputed_boundary: Option<&[u32]>,
     ) -> Vec<DirtyRange> {
         let vc = self.vertex_count();
-        if ranges.is_empty() || (dirty_tris.is_empty() && precomputed_boundary.is_none()) || vc == 0 {
+        if ranges.is_empty() || vc == 0 {
             return Vec::new();
         }
         // Always ensure vertex->triangle CSR adjacency so the lock-free exact CSR path is used.

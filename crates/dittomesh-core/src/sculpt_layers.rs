@@ -11,7 +11,7 @@ use crate::geometry::GeometryStore;
 use crate::pbvh::Pbvh;
 use crate::pool::parallel_for;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SculptLayer {
     pub name: String,
     pub strength: f32,
@@ -21,7 +21,7 @@ pub struct SculptLayer {
     pub dz: Vec<f32>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct SculptLayerStack {
     pub base_px: Vec<f32>,
     pub base_py: Vec<f32>,
@@ -533,7 +533,6 @@ pub fn sculpt_topology_rake(
             DirtyTracker::coalesce_ranges(&mut dirty_ranges);
             let boundary_ranges = geom.recompute_normals_for_ranges_with_boundary(
                 &dirty_ranges,
-                &[],
                 Some(&dirty_boundary_verts),
             );
             let nrm_flags = crate::dirty::DirtyFlags::NORMALS.union(crate::dirty::DirtyFlags::RENDER_PACKED);

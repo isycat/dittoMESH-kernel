@@ -489,6 +489,16 @@ uint32_t dm_weight_transfer(DmScene* scene, DmMeshId src_mesh_id, DmMeshId dst_m
 /* --- Undo / Redo --- */
 int32_t dm_mesh_undo(DmScene* scene, DmMeshId mesh_id);
 int32_t dm_mesh_redo(DmScene* scene, DmMeshId mesh_id);
+/* One edit is one step of the history, whatever the calls in between save themselves. */
+int32_t dm_mesh_begin_edit(DmScene* scene, DmMeshId mesh_id);
+/* 1 if the edit left a step to undo, 0 if it changed nothing. */
+int32_t dm_mesh_end_edit(DmScene* scene, DmMeshId mesh_id);
+/* Steps behind the mesh, counting those given up for memory. */
+uint64_t dm_mesh_history_position(DmScene* scene, DmMeshId mesh_id);
+/* Undoes or redoes up to a position. 0 if the history no longer reaches that far. */
+int32_t dm_mesh_seek_history(DmScene* scene, DmMeshId mesh_id, uint64_t position);
+/* Takes back all steps after a position as if they had never been done. */
+int32_t dm_mesh_cancel_history(DmScene* scene, DmMeshId mesh_id, uint64_t position);
 
 /* --- Rigging, Skeletons (FK/IK/Limits/Constraints/B-Bones) & Skinning --- */
 typedef struct DmSkeleton DmSkeleton;
@@ -607,6 +617,12 @@ uint32_t dm_mat_stack_paint_particle_brush(
 );
 int32_t dm_mat_stack_undo(DmMaterialStack* stack);
 int32_t dm_mat_stack_redo(DmMaterialStack* stack);
+/* The same for the layers of a painted material. */
+int32_t dm_mat_stack_begin_edit(DmMaterialStack* stack);
+/* 1 if the edit left a step: when it changed the material, or with `always`. */
+int32_t dm_mat_stack_end_edit(DmMaterialStack* stack, int32_t always);
+uint64_t dm_mat_stack_history_position(DmMaterialStack* stack);
+int32_t dm_mat_stack_seek_history(DmMaterialStack* stack, uint64_t position);
 int32_t dm_mat_stack_set_color_format(DmMaterialStack* stack, uint32_t color_depth, uint32_t color_space, uint32_t hdr_unclamped);
 int32_t dm_mat_stack_register_custom_channel(
     DmMaterialStack* stack, const char* name,

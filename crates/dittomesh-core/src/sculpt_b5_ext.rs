@@ -314,7 +314,6 @@ pub fn sculpt_dab_textured(
         DirtyTracker::coalesce_ranges(&mut dirty_ranges);
         let boundary_ranges = geom.recompute_normals_for_ranges_with_boundary(
             &dirty_ranges,
-            &[],
             Some(&dirty_boundary_verts),
         );
         let nrm_flags = DirtyFlags::NORMALS.union(DirtyFlags::RENDER_PACKED);
@@ -426,7 +425,6 @@ pub fn sculpt_dab_vdm(
         DirtyTracker::coalesce_ranges(&mut dirty_ranges);
         let boundary_ranges = geom.recompute_normals_for_ranges_with_boundary(
             &dirty_ranges,
-            &[],
             Some(&dirty_boundary_verts),
         );
         let nrm_flags = DirtyFlags::NORMALS.union(DirtyFlags::RENDER_PACKED);

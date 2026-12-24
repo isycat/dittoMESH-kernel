@@ -8,7 +8,7 @@ use crate::geometry::GeometryStore;
 use crate::pbvh::Pbvh;
 use crate::pool::parallel_for;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ShapeKey {
     pub name: String,
     pub weight: f32,
@@ -21,7 +21,7 @@ pub struct ShapeKey {
     pub dz: Vec<f32>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct ShapeKeyStack {
     pub basis_px: Vec<f32>,
     pub basis_py: Vec<f32>,

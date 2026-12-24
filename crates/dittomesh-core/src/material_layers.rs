@@ -18,6 +18,8 @@
 mod paint_archive;
 #[path = "layer_diff.rs"]
 mod layer_diff;
+#[path = "paint_edit.rs"]
+mod paint_edit;
 #[path = "paint_memory.rs"]
 mod paint_memory;
 pub use paint_memory::PaintMemory;
@@ -1558,6 +1560,12 @@ pub struct MaterialLayerStack {
     /// O(dirty) Undo / Redo history stacks for interactive painting & mask strokes!
     pub undo_stack: Vec<MaterialUndoPatch>,
     pub redo_stack: Vec<MaterialUndoPatch>,
+    /// Edits forgotten at the old end of the history.
+    forgotten_edits: u64,
+    /// What could be repeated when a newer edit took its place, and the position it did so at.
+    cleared_redo: Option<(u64, Vec<MaterialUndoPatch>)>,
+    /// The layers as the edit in progress found them, between `begin_edit` and `end_edit`.
+    open_edit: Option<paint_edit::OpenPaintEdit>,
     /// Bytes that the history may hold on its own.
     history_budget: usize,
 }
@@ -1632,6 +1640,9 @@ impl MaterialLayerStack {
             replaying_strokes: false,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
+            forgotten_edits: 0,
+            cleared_redo: None,
+            open_edit: None,
             history_budget: paint_memory::HISTORY_BUDGET,
         }
     }
@@ -2142,19 +2153,16 @@ impl MaterialLayerStack {
     /// Captures a structural snapshot of the entire layer/mask hierarchy onto the undo stack
     /// (used before adding/removing/reordering layers, adding/clearing/inverting masks, or applying filters).
     pub fn push_structural_undo_snapshot(&mut self) {
-        const MAX_STRUCTURAL_UNDO: usize = 48;
+        const MAX_STRUCTURAL_UNDO: usize = 200;
         let layers = clone_layers_for_undo(&self.layers);
         self.push_structure_undo(0, layers, self.next_id);
-        if self.undo_stack.len() > MAX_STRUCTURAL_UNDO {
-            let excess = self.undo_stack.len() - MAX_STRUCTURAL_UNDO;
-            self.undo_stack.drain(0..excess);
-        }
+        self.forget_oldest_edits(self.undo_stack.len().saturating_sub(MAX_STRUCTURAL_UNDO));
     }
 
     fn push_structure_undo(&mut self, layer_id: u32, layers: Vec<MaterialLayer>, next_id: u32) {
         let dims = (self.width, self.height, self.udim_cols, self.udim_rows);
         self.undo_stack.push(MaterialUndoPatch { layer_id, change: UndoChange::Structure { layers, next_id, dims }, strokes: StrokeRecords::Kept(0) });
-        self.redo_stack.clear();
+        self.set_redo_aside();
         self.trim_history();
     }
 
@@ -2163,7 +2171,7 @@ impl MaterialLayerStack {
         let Some(layer) = find_layer_ref(&self.layers, layer_id) else { return };
         let change = UndoChange::Tiles(before.replaced_in(layer));
         self.undo_stack.push(MaterialUndoPatch { layer_id, change, strokes: StrokeRecords::Kept(0) });
-        self.redo_stack.clear();
+        self.set_redo_aside();
         self.trim_history();
     }
 
@@ -2196,7 +2204,7 @@ impl MaterialLayerStack {
         let strokes = StrokeRecords::Kept(records.len());
         self.recorded_strokes.extend(records);
         self.undo_stack.push(MaterialUndoPatch { layer_id, change, strokes });
-        self.redo_stack.clear();
+        self.set_redo_aside();
         self.trim_history();
         true
     }
@@ -4950,6 +4958,7 @@ impl MaterialLayerStack {
 
     /// Takes back the last stroke, fill, mask or layer edit.
     pub fn undo(&mut self) -> bool {
+        self.cleared_redo = None;
         let Some(patch) = self.undo_stack.pop() else { return false; };
         let Some(reverse) = self.apply_undo_patch(patch) else { return false; };
         self.redo_stack.push(reverse);
@@ -4958,6 +4967,7 @@ impl MaterialLayerStack {
 
     /// Repeats the last edit that was undone.
     pub fn redo(&mut self) -> bool {
+        self.cleared_redo = None;
         let Some(patch) = self.redo_stack.pop() else { return false; };
         let Some(reverse) = self.apply_undo_patch(patch) else { return false; };
         self.undo_stack.push(reverse);
@@ -6692,10 +6702,10 @@ impl MaterialLayerStack {
         self.active_face_group = saved_fg;
         let dims_changed = nw != prev_w || nh != prev_h || cols != prev_cols || rows != prev_rows;
         let has_dim_snapshot = self.undo_stack.last().is_some_and(|p| matches!(p.change, UndoChange::Structure { .. }));
-        if dims_changed && !has_dim_snapshot {
-            self.undo_stack.clear();
+        if dims_changed && !has_dim_snapshot && self.open_edit.is_none() {
+            self.forget_oldest_edits(self.undo_stack.len());
         }
-        self.redo_stack.clear();
+        self.set_redo_aside();
         self.evaluate_full();
         replayed_dabs
     }
