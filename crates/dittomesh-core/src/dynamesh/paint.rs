@@ -1873,7 +1873,7 @@ fn join(slots: &SlotMaps, (w, h): (u32, u32), source: &(dyn Fn(usize, usize) -> 
 }
 
 /// The material slot of every face.
-fn face_slots(attrs: &AttributeStore) -> Vec<u32> {
+pub(crate) fn face_slots(attrs: &AttributeStore) -> Vec<u32> {
     match attrs.columns.get(&(AttrDomain::Face, semantic::MATERIAL_SLOT.to_string())) {
         Some(AttrColumn::U32(slots)) => slots.clone(),
         Some(AttrColumn::I32(slots)) => slots.iter().map(|&s| s.max(0) as u32).collect(),

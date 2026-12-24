@@ -215,7 +215,7 @@ fn write_mesh(out: &mut Vec<u8>, mesh: &Mesh) {
     let mut face_mat_slots: Vec<u32> = Vec::new();
     let mut corner_uvs_out: Vec<[f32; 2]> = Vec::new();
     let has_corner_uv = mesh.attrs.uv0_corner().is_some();
-    let fslots = mesh.attrs.get_u32(AttrDomain::Face, semantic::MATERIAL_SLOT);
+    let fslots = crate::dynamesh::paint::face_slots(&mesh.attrs);
 
     if let Some(hm) = mesh.topo.as_ref() {
         let projected = projected_uvs(mesh).map(|uv| {
@@ -257,7 +257,7 @@ fn write_mesh(out: &mut Vec<u8>, mesh: &Mesh) {
             }
             if count >= 3 {
                 face_offsets.push(face_verts.len() as u32);
-                let ms = fslots.and_then(|s| s.get(f as usize).copied()).unwrap_or(0);
+                let ms = fslots.get(f as usize).copied().unwrap_or(0);
                 face_mat_slots.push(ms);
             } else {
                 face_verts.truncate(*face_offsets.last().unwrap() as usize);
@@ -278,7 +278,7 @@ fn write_mesh(out: &mut Vec<u8>, mesh: &Mesh) {
             face_verts.push(mesh.geom.tri_indices[t * 3 + 2]);
             face_offsets.push(face_verts.len() as u32);
             let f = mesh.geom.tri_to_face.get(t).copied().unwrap_or(t as u32) as usize;
-            face_mat_slots.push(fslots.and_then(|s| s.get(f).copied()).unwrap_or(0));
+            face_mat_slots.push(fslots.get(f).copied().unwrap_or(0));
             if let Some(ref tu) = tri_uvs {
                 corner_uvs_out.push(tu[t * 3]);
                 corner_uvs_out.push(tu[t * 3 + 1]);
@@ -622,6 +622,22 @@ fn read_skeleton(r: &mut Reader<'_>) -> Result<Skeleton, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn materials_of_faces_survive_in_either_number_type() {
+        for column in [AttrColumn::I32((0..6).collect()), AttrColumn::U32((0..6).collect())] {
+            let mut mesh = crate::primitives::make_cube(2.0);
+            mesh.ensure_topology();
+            mesh.attrs.columns.insert((AttrDomain::Face, semantic::MATERIAL_SLOT.to_string()), column);
+            let mut scene = Scene::new();
+            scene.add_mesh(mesh);
+            let bytes = export_d3d_scene(&scene, None);
+            let mut loaded = Scene::new();
+            let (ids, _) = import_d3d_scene(&mut loaded, &bytes).unwrap();
+            let slots = crate::dynamesh::paint::face_slots(&loaded.get(ids[0]).unwrap().attrs);
+            assert_eq!(slots, [0, 1, 2, 3, 4, 5]);
+        }
+    }
 
     #[test]
     fn projected_quad_uvs_survive_scene_roundtrip() {

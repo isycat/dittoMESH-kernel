@@ -2173,7 +2173,7 @@ pub fn import_fbx_binary(bytes: &[u8]) -> Result<SceneAsset, String> {
     let mut flat: Vec<u32> = Vec::new();
     let mut corner_uvs: Vec<[f32; 2]> = Vec::new();
     let mut has_any_uv = false;
-    let mut face_mat_ids: Vec<i32> = Vec::new();
+    let mut face_mat_ids: Vec<u32> = Vec::new();
     let mut geom_vert_base: BTreeMap<i64, (usize, usize)> = BTreeMap::new();
 
     for gnode in &geometries {
@@ -2320,7 +2320,7 @@ pub fn import_fbx_binary(bytes: &[u8]) -> Result<SceneAsset, String> {
                         .get(local_slot.max(0) as usize)
                         .copied()
                         .unwrap_or(local_slot.max(0));
-                    face_mat_ids.push(global_slot);
+                    face_mat_ids.push(global_slot.max(0) as u32);
                 }
                 poly.clear();
                 poly_uvs.clear();
@@ -2337,7 +2337,7 @@ pub fn import_fbx_binary(bytes: &[u8]) -> Result<SceneAsset, String> {
         attach_polygon_corner_uvs(&mut mesh, all_verts.len(), &offsets, &flat, &corner_uvs);
     }
     if !face_mat_ids.is_empty() && face_mat_ids.len() == mesh.topo.as_ref().map_or(0, |t| t.face_alive.len()) {
-        mesh.attrs.columns.insert((AttrDomain::Face, semantic::MATERIAL_SLOT.to_string()), AttrColumn::I32(face_mat_ids));
+        mesh.attrs.columns.insert((AttrDomain::Face, semantic::MATERIAL_SLOT.to_string()), AttrColumn::U32(face_mat_ids));
     }
 
     // 5. Build real Skeleton hierarchy from LimbNode models + Connections!
