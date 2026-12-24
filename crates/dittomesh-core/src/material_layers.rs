@@ -1875,6 +1875,7 @@ impl MaterialLayerStack {
         let vert_uvs = mesh.attrs.get_vec2(AttrDomain::Vertex, semantic::UV0);
         let cached_opt = (self.cached_tri_uvs.len() == tc * 3).then_some(self.cached_tri_uvs.as_slice());
         let uv_slice = corner_uvs.or(cached_opt);
+        let moved = self.uv_gutter_key != (0, 0, 0);
         self.uv_gutter_key = key;
         let w = self.width;
         let h = self.height;
@@ -2130,6 +2131,10 @@ impl MaterialLayerStack {
         self.seams = UvSeams::new(seam_pairs, frame, &self.composite);
         self.uv_gutter_source = gutter_src;
         self.surface_version = live_preview::new_surface_version();
+        if moved {
+            // The texels around the islands copy others now.
+            self.mark_full_dirty();
+        }
     }
 
     /// Sorts the `(gutter texel, its source)` pairs by the tiles that they touch.

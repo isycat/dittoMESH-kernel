@@ -1779,6 +1779,8 @@ mod tests {
         let gradient = MaskEffectOp::PositionGenerator { axis: 1, min_val: 0.3, max_val: 0.7, invert: false };
         stack.edit_layer_mask(id, |mask| mask.push_effect(gradient, LayerBlendMode::Normal, 1.0));
         let shown = |mesh: &mut Mesh, stack: &mut MaterialLayerStack| {
+            // A stack that was blended before it heard of the other UVs still ends up the same.
+            stack.evaluate_dirty();
             stack.sync_uv_gutter(mesh);
             stack.evaluate_dirty();
             stack.composite.base_color.data.clone()
