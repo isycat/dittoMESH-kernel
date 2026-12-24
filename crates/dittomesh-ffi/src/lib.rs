@@ -1466,6 +1466,114 @@ pub unsafe extern "C" fn dm_mesh_voxel_remesh(
     })
 }
 
+/// What `dm_mesh_dynamesh` did.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DmDynaMeshReport {
+    /// 0 remeshed, 1 cancelled, 2 over the quad budget, 3 nothing to remesh, 4 a bad argument. The
+    /// mesh and the layers are untouched unless this is 0.
+    pub status: u32,
+    pub result: EditResult,
+    pub voxel_size: f32,
+    /// When over the budget: the quads the size asked for, and an edge length that fits.
+    pub quads_needed: u64,
+    pub edge_length_that_fits: f32,
+    /// Rows of the lattice where the mesh had a hole.
+    pub leaking_rows: u32,
+    /// 1 when the mesh was inside out as a whole and was read the other way.
+    pub was_inside_out: u32,
+    /// 1 when the painted layers were moved to a new UV layout. Then the layers have one more step
+    /// of history, to be undone together with the remesh.
+    pub paint_transferred: u32,
+    pub paint_charts: u32,
+    /// Texels copied as they were, worked out from their neighbours, and left unpainted because
+    /// the old mesh had no surface there.
+    pub texels_copied: u64,
+    pub texels_resampled: u64,
+    pub texels_new: u64,
+    /// Texels per unit of length in the new layout, and in the old one if it was made here (else 0).
+    pub texel_scale: f32,
+    pub texel_scale_before: f32,
+    pub remesh_ms: f32,
+    pub paint_ms: f32,
+}
+
+/// Rebuilds the mesh as even quads (DynaMesh). `edge_length` is the size of the quads; when it is
+/// not above zero, `resolution` quads span the longest side of the mesh. `project` from 0 to 1
+/// pulls the new vertices onto the old surface (1 keeps the volume over repeated remeshes).
+/// `max_quads` of 0 means the kernel's own budget. With `stack`, the mesh gets a new UV layout
+/// and the painted layers of the stack move to it; without, the UVs are cleared. One undo step
+/// of the mesh. Returns 1 when the mesh was remeshed; `out_report`, if given, says what happened.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mesh_dynamesh(
+    scene: *mut DmScene,
+    mesh_id: u64,
+    edge_length: f32,
+    resolution: u32,
+    project: f32,
+    smooth_iterations: u32,
+    max_quads: u32,
+    stack: *mut DmMaterialStack,
+    out_report: *mut DmDynaMeshReport,
+) -> i32 {
+    let mut report = DmDynaMeshReport { status: 4, ..Default::default() };
+    if !scene.is_null() {
+        report = catch_ffi_panic("dm_mesh_dynamesh", report, || {
+            use dittomesh_core::{DynaMeshError, DynaMeshParams, DynaSize};
+            let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return report };
+            let mut params = DynaMeshParams {
+                size: if edge_length > 0.0 { DynaSize::EdgeLength(edge_length) } else { DynaSize::Resolution(resolution.max(1)) },
+                project: if project.is_finite() { project.clamp(0.0, 1.0) } else { 1.0 },
+                smooth_iterations: smooth_iterations.min(64),
+                ..Default::default()
+            };
+            if max_quads > 0 {
+                params.max_quads = max_quads;
+            }
+            let done = match unsafe { stack.as_mut() } {
+                Some(stack) => {
+                    let done = mesh.dynamesh_painted(&params, None, &mut stack.inner);
+                    if done.as_ref().is_ok_and(|r| r.paint.transferred) {
+                        stack.preview = None;
+                        stack.channel_views.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+                        stack.cached_brush_stamp = None;
+                    }
+                    done
+                }
+                None => mesh.dynamesh(&params, None),
+            };
+            match done {
+                Ok(r) => DmDynaMeshReport {
+                    status: 0,
+                    result: r.result,
+                    voxel_size: r.voxel_size,
+                    leaking_rows: r.leaking_rows,
+                    was_inside_out: u32::from(r.was_inside_out),
+                    paint_transferred: u32::from(r.paint.transferred),
+                    paint_charts: r.paint.charts,
+                    texels_copied: r.paint.texels_copied,
+                    texels_resampled: r.paint.texels_resampled,
+                    texels_new: r.paint.texels_new,
+                    texel_scale: r.paint.texel_scale,
+                    texel_scale_before: r.paint.texel_scale_before,
+                    remesh_ms: r.stage_ms.iter().sum(),
+                    paint_ms: r.paint.ms,
+                    ..Default::default()
+                },
+                Err(DynaMeshError::Cancelled) => DmDynaMeshReport { status: 1, ..Default::default() },
+                Err(DynaMeshError::OverBudget { quads_needed, edge_length_that_fits }) => {
+                    DmDynaMeshReport { status: 2, quads_needed, edge_length_that_fits, ..Default::default() }
+                }
+                Err(DynaMeshError::EmptyOrNonFinite) => DmDynaMeshReport { status: 3, ..Default::default() },
+            }
+        });
+    }
+    if !out_report.is_null() {
+        unsafe { *out_report = report };
+    }
+    i32::from(report.status == 0)
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mesh_dyntopo_refine(
     scene: *mut DmScene,

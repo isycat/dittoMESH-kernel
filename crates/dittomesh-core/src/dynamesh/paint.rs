@@ -204,17 +204,35 @@ pub fn layout(
         let (e, f) = ([c[0] - a[0], c[1] - a[1], c[2] - a[2]], [d[0] - b[0], d[1] - b[1], d[2] - b[2]]);
         normalize([(e[1] * f[2] - e[2] * f[1]) as f32, (e[2] * f[0] - e[0] * f[2]) as f32, (e[0] * f[1] - e[1] * f[0]) as f32])
     });
-    let mut smooth = face_normal.clone();
-    let mut at_vertex = vec![[0.0f32; 3]; nv];
-    for _ in 0..8 {
-        at_vertex.fill([0.0; 3]);
-        for (q, quad) in quads.iter().enumerate() {
-            for &v in quad {
-                let n = &mut at_vertex[v as usize];
-                (n[0], n[1], n[2]) = (n[0] + smooth[q][0], n[1] + smooth[q][1], n[2] + smooth[q][2]);
-            }
+    // The quads around each vertex.
+    let mut first = vec![0u32; nv + 1];
+    for quad in quads {
+        for &v in quad {
+            first[v as usize + 1] += 1;
         }
-        let at_vertex = &at_vertex;
+    }
+    for v in 0..nv {
+        first[v + 1] += first[v];
+    }
+    let mut around = vec![0u32; nq * 4];
+    let mut fill = first.clone();
+    for (q, quad) in quads.iter().enumerate() {
+        for &v in quad {
+            around[fill[v as usize] as usize] = q as u32;
+            fill[v as usize] += 1;
+        }
+    }
+    drop(fill);
+    let mut smooth = face_normal.clone();
+    for _ in 0..8 {
+        let at_vertex: Vec<[f32; 3]> = par_fill(nv, |v| {
+            let mut n = [0.0f32; 3];
+            for &q in &around[first[v] as usize..first[v + 1] as usize] {
+                let a = smooth[q as usize];
+                n = [n[0] + a[0], n[1] + a[1], n[2] + a[2]];
+            }
+            n
+        });
         smooth = par_fill(nq, |q| {
             let mut n = [0.0f32; 3];
             for &v in &quads[q] {
@@ -241,25 +259,6 @@ pub fn layout(
         best as u8
     });
 
-    // The quads around each vertex, to find the quad on the other side of an edge.
-    let mut first = vec![0u32; nv + 1];
-    for quad in quads {
-        for &v in quad {
-            first[v as usize + 1] += 1;
-        }
-    }
-    for v in 0..nv {
-        first[v + 1] += first[v];
-    }
-    let mut around = vec![0u32; nq * 4];
-    let mut fill = first.clone();
-    for (q, quad) in quads.iter().enumerate() {
-        for &v in quad {
-            around[fill[v as usize] as usize] = q as u32;
-            fill[v as usize] += 1;
-        }
-    }
-    drop(fill);
     // Per quad edge, the quad on its other side.
     let across: Vec<[u32; 4]> = par_fill(nq, |q| {
         std::array::from_fn(|k| {
@@ -1137,18 +1136,36 @@ impl Remap {
                 out.data.resize(((x1 - x0) * (y1 - y0)) as usize, blank);
                 return out;
             }
-            out.data.reserve_exact(((x1 - x0) * (y1 - y0)) as usize);
+            out.data.resize(((x1 - x0) * (y1 - y0)) as usize, blank);
+            let mut next = 0;
             for y in y0 as usize..y1 as usize {
-                for x in x0 as usize..x1 as usize {
+                let mut x = x0 as usize;
+                while x < x1 as usize {
+                    let slot = next;
+                    next += 1;
                     let from = from_at(x, y);
+                    x += 1;
                     if from[0].is_nan() {
-                        out.data.push(blank);
+                        continue;
+                    }
+                    // A run of copies from one row of one old tile: one slice.
+                    if same && !nearest && from[0] - from[0].floor() == 0.5 && from[1] - from[1].floor() == 0.5 {
+                        let (sx0, sy0) = (from[0] as usize, from[1] as usize);
+                        let room = ((1usize << TILE_SHIFT) - (sx0 & ((1 << TILE_SHIFT) - 1))).min(x1 as usize - (x - 1)).min(tw - sx0);
+                        let row = &self.src[y * w + x - 1..y * w + x - 1 + room];
+                        let mut len = 1;
+                        while len < room && row[len][0] == from[0] + len as f32 && row[len][1] == from[1] {
+                            len += 1;
+                        }
+                        out.data[slot..slot + len].copy_from_slice(tex.data.span(sy0.min(th - 1), sx0, sx0 + len));
+                        next += len - 1;
+                        x += len - 1;
                         continue;
                     }
                     let (fx, fy) = (from[0] * sx, from[1] * sy);
                     let (ix, iy) = ((fx.floor().max(0.0) as usize).min(tw - 1), (fy.floor().max(0.0) as usize).min(th - 1));
                     if nearest || (same && fx - fx.floor() == 0.5 && fy - fy.floor() == 0.5) {
-                        out.data.push(texel_at(tex, ix, iy));
+                        out.data[slot] = texel_at(tex, ix, iy);
                         continue;
                     }
                     // Four by four texels around the point, those on the old surface only.
@@ -1177,7 +1194,7 @@ impl Remap {
                                     }
                                 }
                             }
-                            out.data.push(std::array::from_fn(|c| if classes[c] == ALL { sum[c].clamp(lo[c], hi[c]) } else { blank[c] }));
+                            out.data[slot] = std::array::from_fn(|c| if classes[c] == ALL { sum[c].clamp(lo[c], hi[c]) } else { blank[c] });
                             continue;
                         }
                     }
@@ -1212,7 +1229,7 @@ impl Remap {
                     }
                     let Some((_, near)) = nearest_value else {
                         // No texel of the old surface around: the point is on a border, take what is there.
-                        out.data.push(texel_at(tex, ix, iy));
+                        out.data[slot] = texel_at(tex, ix, iy);
                         continue;
                     };
                     let mut px = [0.0f32; N];
@@ -1227,7 +1244,7 @@ impl Remap {
                             near[c].clamp(lo[c], hi[c])
                         };
                     }
-                    out.data.push(px);
+                    out.data[slot] = px;
                 }
             }
             out
