@@ -10,6 +10,7 @@ pub mod extract;
 pub mod pipeline;
 pub mod rays;
 pub mod runs;
+pub mod paint;
 mod transfer;
 
 #[cfg(test)]
@@ -143,6 +144,8 @@ pub struct DynaMeshReport {
     /// Rays, runs, sign repair, crossing edges, vertices and quads, smoothing and normals,
     /// attributes, hand-over. Milliseconds; zero in the browser.
     pub stage_ms: [f32; 8],
+    /// What became of the painted textures, when a paint stack was given.
+    pub paint: paint::PaintReport,
 }
 
 fn unchanged(geom: &GeometryStore, topo: &Option<HalfEdgeMesh>) -> EditResult {
@@ -235,6 +238,24 @@ pub fn dynamesh(
     params: &DynaMeshParams,
     job: Option<&JobControl>,
 ) -> Result<DynaMeshReport, DynaMeshError> {
+    dynamesh_painted(geom, topo, attrs, pbvh, dirty, undo, params, job, None)
+}
+
+/// [`dynamesh`] for a mesh with painted textures: the remeshed surface gets a new UV layout and
+/// the layers of `paint` move to it, as one step of that stack's own history. The caller pairs
+/// that step with the undo entry of the mesh.
+#[allow(clippy::too_many_arguments)]
+pub fn dynamesh_painted(
+    geom: &mut GeometryStore,
+    topo: &mut Option<HalfEdgeMesh>,
+    attrs: &mut AttributeStore,
+    pbvh: &mut Pbvh,
+    dirty: &mut DirtyTracker,
+    undo: Option<&mut UndoStack>,
+    params: &DynaMeshParams,
+    job: Option<&JobControl>,
+    paint: Option<&mut crate::material_layers::MaterialLayerStack>,
+) -> Result<DynaMeshReport, DynaMeshError> {
     if geom.tri_count() == 0 {
         return Err(DynaMeshError::EmptyOrNonFinite);
     }
@@ -319,6 +340,11 @@ pub fn dynamesh(
     report.stage_ms[6] = ms(t);
     if job.is_some_and(JobControl::is_cancelled) {
         return Err(DynaMeshError::Cancelled);
+    }
+    if let Some(stack) = paint {
+        let t = now();
+        report.paint = paint::transfer(geom, attrs, &new_geom, &surf.quads, &mut new_attrs, stack, voxel);
+        report.paint.ms = ms(t);
     }
 
     let t = now();

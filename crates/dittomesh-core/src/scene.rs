@@ -654,6 +654,33 @@ impl Mesh {
         Ok(report)
     }
 
+    /// [`Self::dynamesh`] that also gives the mesh a new UV layout and moves the painted layers of
+    /// `paint` to it. That is one step of the stack's own history, to be undone together with the
+    /// remesh.
+    pub fn dynamesh_painted(
+        &mut self,
+        params: &crate::dynamesh::DynaMeshParams,
+        job: Option<&crate::dynamesh::JobControl>,
+        paint: &mut crate::material_layers::MaterialLayerStack,
+    ) -> Result<crate::dynamesh::DynaMeshReport, crate::dynamesh::DynaMeshError> {
+        let report = crate::dynamesh::dynamesh_painted(
+            &mut self.geom,
+            &mut self.topo,
+            &mut self.attrs,
+            &mut self.pbvh,
+            &mut self.dirty,
+            Some(&mut self.undo),
+            params,
+            job,
+            Some(paint),
+        )?;
+        self.ray_bvh.invalidate();
+        if report.paint.transferred {
+            paint.sync_uv_gutter(self);
+        }
+        Ok(report)
+    }
+
     fn apply_simplify_dab(&mut self, center: [f32; 3], params: BrushParams) -> DabResult {
         if !self.pbvh.valid && self.geom.tri_count() >= 512 {
             self.ensure_pbvh(true);

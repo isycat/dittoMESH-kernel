@@ -2,11 +2,12 @@
 //! to carry over, then its undo and redo. Prints the time of each stage, the peak memory of the
 //! process and a fingerprint of the result, which must be the same on every run and machine.
 //!
-//! `cargo run --release -p dittomesh-bench --bin dynamesh_scale -- [subdivisions] [edge length in hundred-thousandths] [rounds] [0 new | 1 old remesh]`
+//! `cargo run --release -p dittomesh-bench --bin dynamesh_scale -- [subdivisions] [edge length in hundred-thousandths] [rounds] [0 new | 1 old remesh] [texture size, to also time a painted remesh]`
 
 use std::time::Instant;
 
 use dittomesh_core::attr::{AttrColumn, AttrDomain, semantic};
+use dittomesh_core::material_layers::{MaterialLayerKind, MaterialLayerStack};
 use dittomesh_core::{DynaMeshParams, DynaSize, Mesh, RemeshEngine, primitives, set_remesh_engine};
 
 fn ms(since: Instant) -> f64 {
@@ -53,6 +54,47 @@ fn source(subdivisions: u32) -> Mesh {
     mesh
 }
 
+/// Remeshes a UV sphere three times with a painted layer of `size` texels a side: the first
+/// remesh resamples every texel, the later ones copy them.
+fn paint(template: &Mesh, edge: f32, size: u32) {
+    let mut mesh = primitives::make_uv_sphere(1.0, 1024, 512);
+    mesh.geom.recompute_normals_full();
+    let _ = template;
+    let mut stack = MaterialLayerStack::new(size, size);
+    stack.add_paint_layer("paint");
+    if let MaterialLayerKind::Paint { channels, paint_alpha } = &mut stack.layers[0].kind {
+        let (channels, alpha) = (std::sync::Arc::make_mut(channels), std::sync::Arc::make_mut(paint_alpha));
+        for y in 0..size as usize {
+            for x in 0..size as usize {
+                let (u, v) = (x as f32 / size as f32, y as f32 / size as f32);
+                let at = y * size as usize + x;
+                channels.base_color.data[at] = [0.5 + 0.5 * (u * 300.0).sin(), 0.5 + 0.5 * (v * 300.0).sin(), u, 1.0];
+                channels.roughness.data[at] = [v];
+                channels.metallic.data[at] = [u, 1.0];
+                alpha.data[at] = [1.0; 4];
+            }
+        }
+    }
+    for round in 0..3 {
+        let t = Instant::now();
+        let report = mesh
+            .dynamesh_painted(&DynaMeshParams { size: DynaSize::EdgeLength(edge), max_quads: u32::MAX, ..Default::default() }, None, &mut stack)
+            .expect("remesh");
+        let p = report.paint;
+        println!(
+            "painted {size} round {round}: {:.1} ms, of which paint {:.1} ms | {} charts, {} texels copied, {} resampled, {} new, {:.1} texels per unit",
+            ms(t),
+            p.ms,
+            p.charts,
+            p.texels_copied,
+            p.texels_resampled,
+            p.texels_new,
+            p.texel_scale
+        );
+    }
+    println!("peak memory with paint {:.0} MiB", peak_mib());
+}
+
 fn main() {
     let args: Vec<u32> = std::env::args().skip(1).filter_map(|a| a.parse().ok()).collect();
     let subdivisions = args.first().copied().unwrap_or(8);
@@ -93,6 +135,9 @@ fn main() {
             );
         }
         last = Some(mesh);
+    }
+    if let Some(size) = args.get(4).copied().filter(|s| *s >= 64) {
+        paint(&template, edge, size);
     }
     let mut mesh = last.expect("one round");
     let after = fingerprint(&mesh);
