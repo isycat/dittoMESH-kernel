@@ -570,6 +570,15 @@ pub fn export_glb_scene_with_pbr(
                 ));
             }
         }
+        // No glTF extension covers subsurface yet: KHR_materials_diffuse_transmission is for thin sheets and would make
+        // a solid object translucent. `extras` keeps the painted weight for readers that look for it (red channel).
+        let extras_part = match find_custom(&["subsurface"]) {
+            Some(sss) if sss.data.iter().any(|p| p[0] > 1e-3) => {
+                let sss_tex = push_tex(&mut bin, &mut bvs, sss, false);
+                format!(",\"extras\":{{\"open_pbr_surface\":{{\"subsurface_weight\":1,\"subsurface_weight_texture\":{{\"index\":{sss_tex}}}}}}}")
+            }
+            _ => String::new(),
+        };
         let mat_ext_part = if mat_exts.is_empty() {
             String::new()
         } else {
@@ -591,7 +600,7 @@ pub fn export_glb_scene_with_pbr(
         images_json = format!(",\"images\":[{}]", img_entries.join(","));
         textures_json = format!(",\"textures\":[{}]", tex_entries.join(","));
         materials_json = format!(
-            ",\"materials\":[{{\"name\":\"{}\",\"pbrMetallicRoughness\":{{\"baseColorTexture\":{{\"index\":{bc_tex}}},\"metallicRoughnessTexture\":{{\"index\":{orm_tex}}},\"metallicFactor\":1,\"roughnessFactor\":1}},\"occlusionTexture\":{{\"index\":{orm_tex}}},\"normalTexture\":{{\"index\":{nrm_tex}}}{em_part}{alpha_part}{mat_ext_part}}}]",
+            ",\"materials\":[{{\"name\":\"{}\",\"pbrMetallicRoughness\":{{\"baseColorTexture\":{{\"index\":{bc_tex}}},\"metallicRoughnessTexture\":{{\"index\":{orm_tex}}},\"metallicFactor\":1,\"roughnessFactor\":1}},\"occlusionTexture\":{{\"index\":{orm_tex}}},\"normalTexture\":{{\"index\":{nrm_tex}}}{em_part}{alpha_part}{mat_ext_part}{extras_part}}}]",
             json_escape(mat_name)
         );
         prim_mat_suffix = ",\"material\":0".to_string();
@@ -1035,6 +1044,22 @@ pub fn import_glb_scene(bytes: &[u8]) -> Result<SceneAsset, String> {
                             }
                             set.custom.insert("sheen".to_string(), sheen);
                         }
+                    }
+                }
+                if let Some(sss) = m0.get("extras").and_then(|e| e.get("open_pbr_surface")) {
+                    let weight = sss.get("subsurface_weight").and_then(Json::as_f64).map_or(1.0, |v| v as f32);
+                    if let Some(st) = sss
+                        .get("subsurface_weight_texture")
+                        .and_then(|t| t.get("index"))
+                        .and_then(Json::as_usize)
+                        .and_then(|ti| decode_gltf_tex(ti, false))
+                    {
+                        let mut subsurface = Tex2D::new(st.width, st.height, [0.0, 0.0, 0.0, 1.0]);
+                        for (dst, src) in subsurface.data.iter_mut().zip(st.data.iter()) {
+                            let v = (src[0] * weight).clamp(0.0, 1.0);
+                            *dst = [v, v, v, 1.0];
+                        }
+                        set.custom.insert("subsurface".to_string(), subsurface);
                     }
                 }
                 if m0.get("alphaMode").and_then(Json::as_str).is_some_and(|m| m != "OPAQUE") {
@@ -2527,7 +2552,8 @@ impl OpenPbrMaterialDesc {
             base_weight: 1.0,
             base_color: bc,
             base_metalness: mean_scalar(&set.metallic, 0, 0.0).clamp(0.0, 1.0),
-            base_diffuse_roughness: rough.clamp(0.0, 1.0),
+            // No painted map drives it, so it stays at OpenPBR's default, which is also what the viewport shows.
+            base_diffuse_roughness: 0.0,
             specular_weight: 1.0,
             specular_color: [1.0, 1.0, 1.0],
             specular_roughness: rough.clamp(0.0, 1.0),
@@ -2732,7 +2758,7 @@ mod webp_glb_tests {
     }
 
     #[test]
-    fn glb_openpbr_clearcoat_sheen_and_opacity_roundtrip() {
+    fn glb_openpbr_clearcoat_sheen_subsurface_and_opacity_roundtrip() {
         let mesh = crate::primitives::make_cube(1.0);
         let mut set = PbrTextureSet::new(8, 8);
         for p in &mut set.base_color.data {
@@ -2741,6 +2767,7 @@ mod webp_glb_tests {
         set.custom.insert("Coat".into(), Tex2D::new(8, 8, [0.85, 0.85, 0.85, 1.0]));
         set.custom.insert("Coat Roughness".into(), Tex2D::new(8, 8, [0.15, 0.15, 0.15, 1.0]));
         set.custom.insert("Sheen".into(), Tex2D::new(8, 8, [0.7, 0.7, 0.7, 1.0]));
+        set.custom.insert("Subsurface".into(), Tex2D::new(8, 8, [0.4, 0.4, 0.4, 1.0]));
         set.custom.insert("Opacity".into(), Tex2D::new(8, 8, [0.5, 0.5, 0.5, 1.0]));
 
         let glb = export_glb_scene_with_pbr(&mesh, None, &[], Some(&set), false);
@@ -2755,6 +2782,7 @@ mod webp_glb_tests {
         assert!((tex.custom["coat"].data[0][0] - 0.85).abs() < 0.02);
         assert!((tex.custom["coat_roughness"].data[0][0] - 0.15).abs() < 0.02);
         assert!((tex.custom["sheen"].data[0][0] - 0.7).abs() < 0.02);
+        assert!((tex.custom["subsurface"].data[0][0] - 0.4).abs() < 0.02);
         assert!((tex.custom["opacity"].data[0][0] - 0.5).abs() < 0.02);
     }
 
@@ -2782,6 +2810,7 @@ mod webp_glb_tests {
         assert!((parsed.base_color[0] - 0.72).abs() < 1e-4);
         assert!((parsed.base_metalness - 0.25).abs() < 1e-4);
         assert!((parsed.specular_roughness - 0.42).abs() < 1e-4);
+        assert!(parsed.base_diffuse_roughness.abs() < 1e-4);
         assert!((parsed.coat_weight - 0.9).abs() < 1e-4);
         assert!((parsed.fuzz_weight - 0.4).abs() < 1e-4);
         assert!((parsed.subsurface_weight - 0.65).abs() < 1e-4);

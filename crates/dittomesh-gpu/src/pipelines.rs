@@ -204,6 +204,7 @@ pub struct GpuPipelines {
     pub overlay_bgl: wgpu::BindGroupLayout,
     pub mesh_bgl: wgpu::BindGroupLayout,
     pub tex_sample_bgl: wgpu::BindGroupLayout,
+    pub bloom_comp_bgl: wgpu::BindGroupLayout,
 
     pub backdrop: wgpu::RenderPipeline,
     pub mesh_opaque: wgpu::RenderPipeline,
@@ -256,6 +257,15 @@ impl GpuPipelines {
                 tex2d_entry(2),
             ],
         });
+        let bloom_comp_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("bgl_bloom_comp"),
+            entries: &[
+                uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT, None),
+                sampler_entry(1),
+                tex2d_entry(2),
+                tex2d_entry(3),
+            ],
+        });
 
         let backdrop_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("pl_backdrop"),
@@ -280,6 +290,11 @@ impl GpuPipelines {
         let tex_sample_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("pl_tex_sample"),
             bind_group_layouts: &[&tex_sample_bgl],
+            push_constant_ranges: &[],
+        });
+        let bloom_comp_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("pl_bloom_comp"),
+            bind_group_layouts: &[&bloom_comp_bgl],
             push_constant_ranges: &[],
         });
 
@@ -630,7 +645,7 @@ impl GpuPipelines {
 
         let bloom_comp = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("pipe_bloom_comp"),
-            layout: Some(&tex_sample_layout),
+            layout: Some(&bloom_comp_layout),
             vertex: wgpu::VertexState {
                 module: &bloom_mod,
                 entry_point: Some("vs_quad"),
@@ -666,6 +681,7 @@ impl GpuPipelines {
             overlay_bgl,
             mesh_bgl,
             tex_sample_bgl,
+            bloom_comp_bgl,
             backdrop,
             mesh_opaque,
             mesh_xray,

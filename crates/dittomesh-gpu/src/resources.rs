@@ -542,6 +542,9 @@ pub struct FrameTargets {
     pub outline_mask_view: wgpu::TextureView,
     pub bloom_w: u32,
     pub bloom_h: u32,
+    /// The emitted light itself, unblurred, so that the composite can add the halo alone.
+    pub _bloom_glow: wgpu::Texture,
+    pub bloom_glow_view: wgpu::TextureView,
     pub _bloom_a: wgpu::Texture,
     pub bloom_a_view: wgpu::TextureView,
     pub _bloom_b: wgpu::Texture,
@@ -622,6 +625,18 @@ impl FrameTargets {
             height: bloom_h,
             depth_or_array_layers: 1,
         };
+        let bloom_glow = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("viewport_bloom_glow"),
+            size: bloom_extent,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: BLOOM_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let bloom_glow_view = bloom_glow.create_view(&wgpu::TextureViewDescriptor::default());
+
         let bloom_a = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("viewport_bloom_a"),
             size: bloom_extent,
@@ -691,6 +706,8 @@ impl FrameTargets {
             outline_mask_view,
             bloom_w,
             bloom_h,
+            _bloom_glow: bloom_glow,
+            bloom_glow_view,
             _bloom_a: bloom_a,
             bloom_a_view,
             _bloom_b: bloom_b,
