@@ -303,6 +303,35 @@ impl Carry {
         }
     }
 
+    /// As [`Self::finish`], for a mesh whose faces are its triangles. The topology is left to be built
+    /// when it is needed, unless edges have values to keep.
+    pub(crate) fn finish_triangles(self, geom: &GeometryStore, topo: &mut Option<HalfEdgeMesh>, attrs: &mut AttributeStore) {
+        *topo = self.has_edges().then(|| HalfEdgeMesh::from_triangles(geom.vertex_count(), &geom.tri_indices));
+        self.finish(geom, topo.as_ref(), attrs);
+    }
+
+    /// The edges where the UV layout, the material or the face set changes, with the triangles on both sides.
+    pub(crate) fn borders(&self, geom: &GeometryStore, attrs: &AttributeStore) -> Vec<[u32; 4]> {
+        let Some(old) = &self.corners else { return Vec::new() };
+        let uvs = old.uvs();
+        let kinds = [semantic::MATERIAL_SLOT, semantic::FACE_SET].map(|name| attrs.get(AttrDomain::Face, name));
+        let face = |t: u32| geom.tri_to_face.get(t as usize).copied().unwrap_or(t) as usize;
+        let differ = |f: usize, g: usize| {
+            kinds.iter().flatten().any(|column| match column {
+                AttrColumn::U32(ids) => ids.get(f) != ids.get(g),
+                AttrColumn::I32(ids) => ids.get(f) != ids.get(g),
+                _ => false,
+            })
+        };
+        let mut out = Vec::new();
+        old.each_shared_edge(|a, b, c, d| {
+            if differ(face(c / 3), face(d / 3)) || uvs.is_some_and(|uvs| !old.uvs_agree(uvs, [a, b], c, d)) {
+                out.push([a, b, c / 3, d / 3]);
+            }
+        });
+        out
+    }
+
     fn carry_verts(&self, attrs: &mut AttributeStore) {
         if self.verts.iter().enumerate().all(|(v, &from)| v as u32 == from) && attrs.vert_select.len() == self.verts.len() {
             return;
@@ -551,13 +580,9 @@ impl OldCorners {
 
     /// The piece of the UV layout each triangle is in: pieces end where the UVs of two neighbours differ.
     fn charts(&self) -> Vec<u32> {
-        let uvs = self.columns.iter().find(|(name, _)| name == semantic::UV0).and_then(|(_, column)| match column {
-            AttrColumn::Vec2(uvs) => Some(uvs.as_slice()),
-            _ => None,
-        });
         let count = self.tris.len() / 3;
+        let Some(uvs) = self.uvs() else { return vec![0; count] };
         let mut parent: Vec<u32> = (0..count as u32).collect();
-        let Some(uvs) = uvs else { return vec![0; count] };
         fn root(parent: &mut [u32], mut t: u32) -> u32 {
             while parent[t as usize] != t {
                 parent[t as usize] = parent[parent[t as usize] as usize];
@@ -565,28 +590,51 @@ impl OldCorners {
             }
             t
         }
+        self.each_shared_edge(|a, b, c, d| {
+            if self.uvs_agree(uvs, [a, b], c, d) {
+                let (p, q) = (root(&mut parent, c / 3), root(&mut parent, d / 3));
+                parent[q as usize] = p;
+            }
+        });
+        (0..count as u32).map(|t| root(&mut parent, t)).collect()
+    }
+
+    fn uvs(&self) -> Option<&[[f32; 2]]> {
+        self.columns.iter().find(|(name, _)| name == semantic::UV0).and_then(|(_, column)| match column {
+            AttrColumn::Vec2(uvs) => Some(uvs.as_slice()),
+            _ => None,
+        })
+    }
+
+    /// Calls `visit` with both vertices of every edge that triangles share, and the corners where
+    /// that edge starts in two of them.
+    fn each_shared_edge(&self, mut visit: impl FnMut(u32, u32, u32, u32)) {
         let mut sides: Vec<(u32, u32, u32)> = (0..self.tris.len() as u32)
             .map(|c| {
-                let next = if c % 3 == 2 { c - 2 } else { c + 1 };
-                let (a, b) = pair(self.tris[c as usize], self.tris[next as usize]);
+                let (a, b) = pair(self.tris[c as usize], self.tris[next_corner(c) as usize]);
                 (a, b, c)
             })
             .collect();
         sides.sort_unstable();
-        let uv_at = |c: u32, vertex: u32| {
-            let next = if c % 3 == 2 { c - 2 } else { c + 1 };
-            uvs[if self.tris[c as usize] == vertex { c } else { next } as usize]
-        };
-        let same = |p: [f32; 2], q: [f32; 2]| (p[0] - q[0]).abs() < 1e-5 && (p[1] - q[1]).abs() < 1e-5;
         for two in sides.windows(2) {
             let ((a, b, c), (d, e, f)) = (two[0], two[1]);
-            if (a, b) == (d, e) && same(uv_at(c, a), uv_at(f, a)) && same(uv_at(c, b), uv_at(f, b)) {
-                let (p, q) = (root(&mut parent, c / 3), root(&mut parent, f / 3));
-                parent[q as usize] = p;
+            if (a, b) == (d, e) {
+                visit(a, b, c, f);
             }
         }
-        (0..count as u32).map(|t| root(&mut parent, t)).collect()
     }
+
+    /// Whether the edges that start at the corners `c` and `d`, with the same `ends`, have the same UVs.
+    fn uvs_agree(&self, uvs: &[[f32; 2]], ends: [u32; 2], c: u32, d: u32) -> bool {
+        ends.iter().all(|&v| {
+            let [p, q] = [c, d].map(|c| uvs[if self.tris[c as usize] == v { c } else { next_corner(c) } as usize]);
+            (p[0] - q[0]).abs() < 1e-5 && (p[1] - q[1]).abs() < 1e-5
+        })
+    }
+}
+
+fn next_corner(c: u32) -> u32 {
+    if c % 3 == 2 { c - 2 } else { c + 1 }
 }
 
 /// The flags and columns of the old edges, taken out of the store.

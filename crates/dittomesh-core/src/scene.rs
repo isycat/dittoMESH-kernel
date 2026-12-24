@@ -314,6 +314,20 @@ impl Mesh {
         Self::from_parts(name, geom, None)
     }
 
+    /// Sizes the attributes to the elements of the mesh. Values held per triangle corner stay as they are:
+    /// the topology counts its corners otherwise.
+    pub fn fit_attributes(&mut self) {
+        let Some(topo) = &self.topo else { return };
+        let corners = self.geom.tri_indices.len();
+        let kept: Vec<_> = self
+            .attrs
+            .columns
+            .extract_if(.., |(domain, _), column| *domain == AttrDomain::Corner && column.len() == corners)
+            .collect();
+        self.attrs.resize_domains(self.geom.vertex_count(), topo.total_edge_slots(), topo.total_face_slots(), corners.max(topo.total_corner_slots()));
+        self.attrs.columns.extend(kept);
+    }
+
     /// Ensures the compact Half-Edge + Radial topology is materialized (lazy promotion for Edit Mode).
     /// Preserves quad & n-gon faces recorded in `geom.tri_to_face` instead of shattering them into triangles!
     pub fn ensure_topology(&mut self) -> &mut HalfEdgeMesh {
@@ -330,13 +344,8 @@ impl Mesh {
                 }
                 HalfEdgeMesh::from_triangles(self.geom.vertex_count(), &self.geom.tri_indices)
             };
-            self.attrs.resize_domains(
-                self.geom.vertex_count(),
-                t.total_edge_slots(),
-                t.total_face_slots(),
-                self.geom.tri_indices.len().max(t.total_corner_slots()),
-            );
             self.topo = Some(t);
+            self.fit_attributes();
             if untouched_edit {
                 self.renew_open_edit();
             }
@@ -2836,6 +2845,23 @@ impl Mesh {
         let mut out = vec![0u32; tc];
         let has_face_sel = self.attrs.face_select.count_ones() > 0;
         let has_vert_sel = self.attrs.vert_select.count_ones() > 0;
+        if !has_face_sel && !has_vert_sel && self.attrs.edge_select.count_ones() > 0 {
+            let Some(topo) = &self.topo else { return out };
+            let mut ring = Vec::new();
+            let enclosed: Vec<bool> = (0..topo.total_face_slots() as u32)
+                .map(|f| {
+                    ring.clear();
+                    topo.face_vertices(f, &mut ring);
+                    let selected = |i: usize| topo.find_edge(ring[i], ring[(i + 1) % ring.len()]).is_some_and(|e| self.attrs.edge_select.get(e as usize));
+                    !ring.is_empty() && (0..ring.len()).all(selected)
+                })
+                .collect();
+            for (t, slot) in out.iter_mut().enumerate().take(tc) {
+                let f = self.geom.tri_to_face.get(t).copied().unwrap_or(t as u32) as usize;
+                *slot = u32::from(enclosed.get(f).copied().unwrap_or(false));
+            }
+            return out;
+        }
         for (t, slot) in out.iter_mut().enumerate().take(tc) {
             let f = self.geom.tri_to_face.get(t).copied().unwrap_or(t as u32) as usize;
             if has_face_sel && self.attrs.face_select.get(f) {

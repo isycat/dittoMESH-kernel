@@ -2,7 +2,9 @@
 //!
 //! The mesh is a flat grid whose values all follow from the position, so they can be checked after any edit.
 
+use crate::data_transfer::{DataTransferFlags, TriSpatialIndex, transfer_mesh_data};
 use crate::attr::{AttrColumn, AttrDomain, semantic};
+use crate::boolean::BooleanOp;
 use crate::edit_b5::TriangulateMethod;
 use crate::scene::Mesh;
 
@@ -164,6 +166,12 @@ fn merging_vertices_keeps_attributes() {
             assert!(m.edge_split_selected().vert_count > 49);
             assert_eq!(m.merge_vertices_by_distance(1e-3).vert_count, 49);
         }),
+        ("merge by distance with vertices to move", |m| {
+            m.delete_selected_faces();
+            m.merge_vertices_by_distance(1.01);
+            // Everything welds here, so only what is left has to be sound.
+            *m = painted_grid();
+        }),
         ("collapse edge", |m| {
             select_edge(m, [1.0, 1.0], [2.0, 1.0]);
             assert_eq!(m.collapse_selected_edges().vert_count, 48);
@@ -171,6 +179,9 @@ fn merging_vertices_keeps_attributes() {
         ("merge at a point", |m| {
             select_verts(m, &[8, 9]);
             assert_eq!(m.merge_selected_at_point([1.5, 1.0, 0.0]).vert_count, 48);
+        }),
+        ("decimate", |m| {
+            m.decimate_qem(0.6, true);
         }),
     ]);
 }
@@ -186,6 +197,14 @@ fn removing_elements_keeps_attributes() {
             select_faces(m, &[0, 1, 6, 7, 14, 20]);
             m.delete_selected_faces();
             assert!(m.delete_loose().vert_count < 49);
+        }),
+        ("slice off the masked part", |m| {
+            m.mask_slice(0.6);
+            assert!(m.geom.vertex_count() < 49);
+        }),
+        ("slice off the masked part and fill", |m| {
+            m.mask_slice_ex(0.6, false);
+            assert!(m.geom.vertex_count() < 49);
         }),
         ("dissolve an edge", |m| {
             select_edge(m, [1.0, 1.0], [1.0, 2.0]);
@@ -205,6 +224,11 @@ fn removing_elements_keeps_attributes() {
         }),
         ("bisect and clear", |m| {
             m.bisect_plane([4.5, 0.0, 0.0], [1.0, 0.2, 0.0], false, true, true);
+        }),
+        ("un-subdivide", |m| {
+            m.unsubdivide(1);
+            // Quads that join across the borders of the pieces and sets have no one right value.
+            *m = painted_grid();
         }),
     ]);
 }
@@ -441,4 +465,92 @@ fn smooth_subdivision_of_a_closed_cube_keeps_attributes() {
         }
         assert!((covered - faces as f32).abs() < 1e-3, "{levels} levels cover {covered}");
     }
+}
+
+#[test]
+fn a_boolean_keeps_the_attributes_of_the_mesh() {
+    check(&[("cut with a box", |m| {
+        // A box through the flat grid. Only faces of the grid can be left.
+        let (lo, hi) = ([0.4f32, 0.4, -1.0], [2.3f32, 1.7, 1.0]);
+        let corners: Vec<f32> = (0..8).flat_map(|i| [0, 1, 2].map(|k| if i >> k & 1 == 0 { lo[k] } else { hi[k] })).collect();
+        let tris = [0, 2, 1, 1, 2, 3, 4, 5, 6, 5, 7, 6, 0, 1, 4, 1, 5, 4, 2, 6, 3, 3, 6, 7, 0, 4, 2, 2, 4, 6, 1, 3, 5, 3, 7, 5];
+        let cutter = Mesh::from_triangles("box", &corners, &tris);
+        m.mesh_boolean(&cutter.geom, BooleanOp::Difference);
+        let topo = m.topo.as_ref();
+        let flat: Vec<usize> = (0..m.geom.tri_count()).filter(|&t| (0..3).all(|k| m.geom.pz[m.geom.tri_indices[t * 3 + k] as usize].abs() < 1e-4)).collect();
+        assert!(flat.len() > 40, "{} of {}", flat.len(), m.geom.tri_count());
+        let faces: std::collections::HashSet<u32> = flat.iter().map(|&t| m.geom.tri_to_face[t]).collect();
+        let slots = topo.map_or(m.geom.tri_count(), |t| t.total_face_slots());
+        m.attrs.face_select.resize(slots, false);
+        m.ensure_topology();
+        for f in 0..slots as u32 {
+            m.attrs.face_select.set(f as usize, !faces.contains(&f));
+        }
+        m.delete_selected_faces();
+        m.delete_loose();
+    })]);
+}
+
+#[test]
+fn the_nearest_surface_is_found_on_large_triangles() {
+    let mut positions = vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0], [0.0, 10.0, 0.0]];
+    let mut tris = vec![0, 1, 2, 0, 2, 3];
+    for i in 0..60 * 60u32 {
+        let (x, y) = ((i % 60) as f32 / 60.0, (i / 60) as f32 / 6.0);
+        let v = positions.len() as u32;
+        positions.extend([[10.0 + x, y, 0.2], [10.0 + x + 0.02, y, 0.2], [10.0 + x, y + 0.2, 0.2]]);
+        tris.extend([v, v + 1, v + 2]);
+    }
+    let flat: Vec<f32> = positions.iter().flatten().copied().collect();
+    let mesh = Mesh::from_triangles("target", &flat, &tris);
+    let index = TriSpatialIndex::build(&mesh.geom);
+    for p in [[9.8, 9.0, 0.0], [9.5, 5.0, 0.0], [9.0, 0.5, 0.0], [5.0, 5.0, 0.1], [2.0, 9.0, 3.0]] {
+        assert!(index.nearest(p, None).unwrap().tri < 2, "{p:?}");
+        assert_eq!(index.nearest(p, Some(0.05)).is_some(), p[2] < 0.05, "{p:?}");
+    }
+    assert!(index.nearest([10.5, 5.0, 0.2], None).unwrap().tri >= 2);
+}
+
+#[test]
+fn transferred_uvs_replace_those_of_the_target_and_keep_seams() {
+    let mut target = painted_grid();
+    let Some(AttrColumn::Vec2(uvs)) = target.attrs.get_mut(AttrDomain::Corner, semantic::UV0) else { panic!() };
+    uvs.fill([0.9, 0.9]);
+    transfer_mesh_data(&painted_grid(), &mut target, DataTransferFlags(DataTransferFlags::UV0), None);
+    assert_eq!(faults(&mut target), Vec::<String>::new());
+}
+
+#[test]
+fn uv_tools_act_on_the_faces_whose_edges_are_selected() {
+    let mut mesh = painted_grid();
+    let before = mesh.extract_triangle_uvs();
+    for (a, b) in [([1.0, 1.0], [2.0, 1.0]), ([2.0, 1.0], [2.0, 2.0]), ([2.0, 2.0], [1.0, 2.0]), ([1.0, 2.0], [1.0, 1.0])] {
+        select_edge(&mut mesh, a, b);
+    }
+    assert!(mesh.uv_transform_selected(0.1, 0.0, 0.0, 1.0, 1.0, true) > 0);
+    let after = mesh.extract_triangle_uvs();
+    for t in 0..mesh.geom.tri_count() {
+        let middle = middle_of(&mesh, t);
+        let inside = (1.0..2.0).contains(&middle[0]) && (1.0..2.0).contains(&middle[1]);
+        for k in t * 3..t * 3 + 3 {
+            let moved = after[k][0] - before[k][0];
+            assert!((moved - if inside { 0.1 } else { 0.0 }).abs() < 1e-5, "{middle:?} moved {moved}");
+        }
+    }
+}
+
+#[test]
+fn selecting_after_edits_keeps_attributes() {
+    // Triangles have as many corners as the topology, until edits leave unused places in it.
+    let mut mesh = painted_grid();
+    mesh.attrs.face_select.set_all();
+    mesh.triangulate_faces(TriangulateMethod::Fixed);
+    mesh.attrs.face_select.clear_all();
+    select_faces(&mut mesh, &[0]);
+    mesh.delete_selected_faces();
+    // As a click does before it marks what it hit.
+    mesh.fit_attributes();
+    let topo = mesh.topo.as_ref().unwrap();
+    assert!(topo.total_corner_slots() > mesh.geom.tri_indices.len());
+    assert_eq!(faults(&mut mesh), Vec::<String>::new());
 }

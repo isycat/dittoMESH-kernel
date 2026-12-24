@@ -42,6 +42,8 @@ pub(crate) struct TriSpatialIndex<'a> {
     geom: &'a GeometryStore,
     cell: f32,
     grid: HashMap<(i32, i32, i32), Vec<u32>>,
+    /// Triangles too large to be entered in every cell they cross. Every query looks at them all.
+    large: Vec<u32>,
     all_tris: usize,
 }
 
@@ -54,6 +56,7 @@ impl<'a> TriSpatialIndex<'a> {
         let cell = (diag / target_cells).max(1e-4);
         let inv = 1.0 / cell;
         let mut grid: HashMap<(i32, i32, i32), Vec<u32>> = HashMap::with_capacity(tc.min(65536));
+        let mut large = Vec::new();
         for t in 0..tc {
             let a = geom.tri_indices[t * 3] as usize;
             let b = geom.tri_indices[t * 3 + 1] as usize;
@@ -64,19 +67,19 @@ impl<'a> TriSpatialIndex<'a> {
             let max_y = (geom.py[a].max(geom.py[b]).max(geom.py[c]) * inv).floor() as i32;
             let min_z = (geom.pz[a].min(geom.pz[b]).min(geom.pz[c]) * inv).floor() as i32;
             let max_z = (geom.pz[a].max(geom.pz[b]).max(geom.pz[c]) * inv).floor() as i32;
-            // Clamp huge spanning triangles so cell insertion stays bounded
-            let span_x = (max_x - min_x).min(6);
-            let span_y = (max_y - min_y).min(6);
-            let span_z = (max_z - min_z).min(6);
-            for cz in min_z..=(min_z + span_z) {
-                for cy in min_y..=(min_y + span_y) {
-                    for cx in min_x..=(min_x + span_x) {
+            if (max_x - min_x).max(max_y - min_y).max(max_z - min_z) > 6 {
+                large.push(t as u32);
+                continue;
+            }
+            for cz in min_z..=max_z {
+                for cy in min_y..=max_y {
+                    for cx in min_x..=max_x {
                         grid.entry((cx, cy, cz)).or_default().push(t as u32);
                     }
                 }
             }
         }
-        Self { geom, cell, grid, all_tris: tc }
+        Self { geom, cell, grid, large, all_tris: tc }
     }
 
     pub(crate) fn nearest(&self, p: [f32; 3], max_dist: Option<f32>) -> Option<ClosestTriHit> {
@@ -91,10 +94,21 @@ impl<'a> TriSpatialIndex<'a> {
         let mut best_tri = usize::MAX;
         let mut best_bary = [1.0, 0.0, 0.0];
 
-        // Expand concentric shells until a hit is found and proven closer than next shell!
-        for r in 0..=4i32 {
+        for &t in &self.large {
+            let (d2, bary) = self.tri_dist2(t as usize, p);
+            if d2 < best_d2 {
+                best_d2 = d2;
+                best_tri = t as usize;
+                best_bary = bary;
+            }
+        }
+        // Look in shells around the point until the next can't hold anything closer.
+        let mut proven = false;
+        let mut in_reach = false;
+        for r in 0..=10i32 {
             let min_shell_d = ((r - 1).max(0) as f32) * self.cell;
-            if best_tri != usize::MAX && min_shell_d * min_shell_d >= best_d2 {
+            proven = min_shell_d * min_shell_d >= best_d2;
+            if proven || (r > 4 && !in_reach) {
                 break;
             }
             for dz in -r..=r {
@@ -104,6 +118,7 @@ impl<'a> TriSpatialIndex<'a> {
                             continue;
                         }
                         if let Some(bucket) = self.grid.get(&(cx + dx, cy + dy, cz + dz)) {
+                            in_reach = true;
                             for &ti in bucket {
                                 let t = ti as usize;
                                 let (d2, bary) = self.tri_dist2(t, p);
@@ -118,8 +133,8 @@ impl<'a> TriSpatialIndex<'a> {
                 }
             }
         }
-        // Fallback exact scan only if target lies far outside source grid bounds
-        if best_tri == usize::MAX {
+        // With nothing near, only a look at everything finds the closest.
+        if !proven {
             for t in 0..self.all_tris {
                 let (d2, bary) = self.tri_dist2(t, p);
                 if d2 < best_d2 {
@@ -147,6 +162,33 @@ impl<'a> TriSpatialIndex<'a> {
         let pc = [g.px[c], g.py[c], g.pz[c]];
         closest_point_on_triangle(p, pa, pb, pc)
     }
+}
+
+fn mix_uvs(corners: [[f32; 2]; 3], w: [f32; 3]) -> [f32; 2] {
+    [0, 1].map(|k| corners[0][k] * w[0] + corners[1][k] * w[1] + corners[2][k] * w[2])
+}
+
+/// Gives every triangle corner of `target` the UVs of the indexed surface below it, on the side of a
+/// seam that the triangle is on. `from` has the UVs of that surface per triangle corner. Corners further than `max_distance` keep theirs.
+fn transfer_corner_uvs(from: &[[f32; 2]], target: &mut Mesh, index: &TriSpatialIndex<'_>, max_distance: Option<f32>) {
+    let mut uvs = target.extract_triangle_uvs();
+    let geom = &target.geom;
+    let out = uvs.as_mut_ptr() as usize;
+    parallel_for(geom.tri_count(), 256, |begin, end| {
+        for t in begin..end {
+            let points = [0, 1, 2].map(|k| geom.vertex_pos(geom.tri_indices[t * 3 + k]));
+            let middle = [0, 1, 2].map(|k| (points[0][k] + points[1][k] + points[2][k]) / 3.0);
+            for (k, p) in points.into_iter().enumerate() {
+                let inward = [0, 1, 2].map(|k| p[k] + (middle[k] - p[k]) * 0.02);
+                let Some(hit) = index.nearest(inward, max_distance) else { continue };
+                let (_, weights) = index.tri_dist2(hit.tri, p);
+                let uv = mix_uvs([0, 1, 2].map(|k| from[hit.tri * 3 + k]), weights);
+                // SAFETY: every corner belongs to one triangle, and each triangle to one range.
+                unsafe { *(out as *mut [f32; 2]).add(t * 3 + k) = uv };
+            }
+        }
+    });
+    target.attrs.set_column(AttrDomain::Corner, semantic::UV0, AttrColumn::Vec2(uvs));
 }
 
 /// Transfers selected attributes from `source` onto `target` via exact nearest-surface barycentric projection.
@@ -199,40 +241,18 @@ pub fn transfer_mesh_data(
         }
     }
 
-    // 2. UV0 (supports Vertex UV0 and Corner UV0 fallback with exact barycentric corner interpolation)
+    // 2. UV0. Seams need UVs per corner; so does a target that has them, as they come before those per vertex.
     if (flags.0 & DataTransferFlags::UV0) != 0 {
-        if let Some(src_uvs) = source.attrs.uv0_vertex().map(|s| s.to_vec()) {
-            if src_uvs.len() == svc {
-                if let AttrColumn::Vec2(dst) =
-                    target.attrs.ensure_column(AttrDomain::Vertex, semantic::UV0, AttrType::Vec2, tvc)
-                {
-                    for (vi, h) in hits.iter().enumerate() {
-                        let Some((t, w)) = *h else { continue; };
-                        let a = sg.tri_indices[t * 3] as usize;
-                        let b = sg.tri_indices[t * 3 + 1] as usize;
-                        let c = sg.tri_indices[t * 3 + 2] as usize;
-                        dst[vi] = [
-                            src_uvs[a][0] * w[0] + src_uvs[b][0] * w[1] + src_uvs[c][0] * w[2],
-                            src_uvs[a][1] * w[0] + src_uvs[b][1] * w[1] + src_uvs[c][1] * w[2],
-                        ];
-                    }
-                }
+        let per_corner = source.attrs.uv0_corner().is_some();
+        if per_corner || source.attrs.uv0_vertex().is_some() {
+            let from = source.extract_triangle_uvs();
+            if per_corner || target.attrs.uv0_corner().is_some() {
+                transfer_corner_uvs(&from, target, &index, max_distance);
             }
-        } else if let Some(AttrColumn::Vec2(src_cuvs)) = source.attrs.get(AttrDomain::Corner, semantic::UV0) {
-            if src_cuvs.len() == stc * 3 {
-                let src_cuvs = src_cuvs.clone();
-                if let AttrColumn::Vec2(dst) =
-                    target.attrs.ensure_column(AttrDomain::Vertex, semantic::UV0, AttrType::Vec2, tvc)
-                {
-                    for (vi, h) in hits.iter().enumerate() {
-                        let Some((t, w)) = *h else { continue; };
-                        let u0 = src_cuvs[t * 3];
-                        let u1 = src_cuvs[t * 3 + 1];
-                        let u2 = src_cuvs[t * 3 + 2];
-                        dst[vi] = [
-                            u0[0] * w[0] + u1[0] * w[1] + u2[0] * w[2],
-                            u0[1] * w[0] + u1[1] * w[1] + u2[1] * w[2],
-                        ];
+            if let AttrColumn::Vec2(dst) = target.attrs.ensure_column(AttrDomain::Vertex, semantic::UV0, AttrType::Vec2, tvc) {
+                for (uv, hit) in dst.iter_mut().zip(&hits) {
+                    if let Some((t, w)) = *hit {
+                        *uv = mix_uvs([0, 1, 2].map(|k| from[t * 3 + k]), w);
                     }
                 }
             }

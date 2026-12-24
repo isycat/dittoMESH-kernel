@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::attr::{AttrColumn, AttrDomain, AttrType, AttributeStore, semantic};
 use crate::bitset::BitSet;
+use crate::carry::Carry;
 use crate::dirty::{DirtyFlags, DirtyTracker};
 use crate::edit::EditResult;
 use crate::geometry::GeometryStore;
@@ -1152,6 +1153,27 @@ pub fn mask_slice(
             tri_count: geom.tri_count() as u32,
         };
     };
+    let mut kept_tris = Vec::with_capacity(geom.tri_indices.len());
+    let mut from = Vec::with_capacity(geom.tri_count());
+    for (t, tri) in geom.tri_indices.chunks_exact(3).enumerate() {
+        let (a, b, c) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        if a >= vc || b >= vc || c >= vc {
+            continue;
+        }
+        let avg = (mask[a] + mask[b] + mask[c]) * (1.0 / 3.0);
+        if avg < threshold {
+            kept_tris.extend_from_slice(tri);
+            from.push(geom.tri_to_face.get(t).copied().unwrap_or(t as u32));
+        }
+    }
+    if from.len() == geom.tri_count() {
+        return EditResult {
+            vert_count: vc as u32,
+            edge_count: topo.as_ref().map_or(0, |t| t.live_edge_count() as u32),
+            face_count: topo.as_ref().map_or(geom.tri_count(), |t| t.live_face_count()) as u32,
+            tri_count: geom.tri_count() as u32,
+        };
+    }
     if let Some(u) = undo {
         u.push(UndoEntry::FullSnapshot {
             label: "Mask Slice",
@@ -1160,18 +1182,8 @@ pub fn mask_slice(
             attrs: attrs.clone(),
         });
     }
-
-    let mut kept_tris = Vec::with_capacity(geom.tri_indices.len());
-    for tri in geom.tri_indices.chunks_exact(3) {
-        let (a, b, c) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
-        if a >= vc || b >= vc || c >= vc {
-            continue;
-        }
-        let avg = (mask[a] + mask[b] + mask[c]) * (1.0 / 3.0);
-        if avg < threshold {
-            kept_tris.extend_from_slice(tri);
-        }
-    }
+    let mut carry = Carry::new(geom, topo.as_ref(), attrs);
+    let mut kept = Vec::with_capacity(vc);
 
     let mut remap = vec![u32::MAX; geom.vertex_count()];
     let mut new_geom = GeometryStore::with_capacity(geom.vertex_count(), kept_tris.len() / 3);
@@ -1181,6 +1193,7 @@ pub fn mask_slice(
             let old = tri[k] as usize;
             if remap[old] == u32::MAX {
                 remap[old] = new_geom.push_vertex([geom.px[old], geom.py[old], geom.pz[old]]);
+                kept.push(old as u32);
             }
             mapped[k] = remap[old];
         }
@@ -1192,9 +1205,10 @@ pub fn mask_slice(
 
     let vc = new_geom.vertex_count();
     let tc = new_geom.tri_count();
+    carry.keep_verts(&kept);
+    carry.faces_from(from);
+    carry.finish_triangles(&new_geom, topo, attrs);
     *geom = new_geom;
-    *topo = None;
-    attrs.resize_domains(vc, tc * 3 / 2, tc, tc * 3);
     pbvh.invalidate();
     dirty.mark_all_dirty(vc as u32);
     EditResult {

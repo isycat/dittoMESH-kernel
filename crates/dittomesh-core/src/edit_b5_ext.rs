@@ -678,6 +678,23 @@ pub fn edit_intersect_boolean(
         };
     }
 
+    // The selected faces are cut by the rest.
+    let mut rest = GeometryStore::with_capacity(geom.vertex_count(), geom.tri_count());
+    let mut place: HashMap<u32, u32> = HashMap::new();
+    let mut chosen = Vec::new();
+    for (t, tri) in geom.tri_indices.chunks_exact(3).enumerate() {
+        let f = geom.tri_to_face.get(t).copied().unwrap_or(t as u32);
+        if attrs.face_select.get(f as usize) {
+            chosen.push(t as u32);
+        } else {
+            let [a, b, c] = [tri[0], tri[1], tri[2]].map(|v| *place.entry(v).or_insert_with(|| rest.push_vertex(geom.vertex_pos(v))));
+            rest.push_triangle(a, b, c, rest.tri_count() as u32);
+        }
+    }
+    if rest.tri_count() == 0 {
+        return EditResult::of(geom, topo);
+    }
+
     if let Some(u) = undo {
         u.push(UndoEntry::FullSnapshot {
             label: "Edit Intersect Boolean",
@@ -687,56 +704,8 @@ pub fn edit_intersect_boolean(
         });
     }
 
-    let mut geom_a = GeometryStore::with_capacity(geom.vertex_count(), geom.tri_count());
-    let mut geom_b = GeometryStore::with_capacity(geom.vertex_count(), geom.tri_count());
-    let mut map_a: HashMap<u32, u32> = HashMap::new();
-    let mut map_b: HashMap<u32, u32> = HashMap::new();
-
-    for t in 0..geom.tri_count() {
-        let f = geom.tri_to_face.get(t).copied().unwrap_or(t as u32);
-        let tb = t * 3;
-        let tri = [geom.tri_indices[tb], geom.tri_indices[tb + 1], geom.tri_indices[tb + 2]];
-        if attrs.face_select.get(f as usize) {
-            let mut nt = [0u32; 3];
-            for k in 0..3 {
-                let ov = tri[k];
-                nt[k] = *map_a.entry(ov).or_insert_with(|| {
-                    geom_a.push_vertex([geom.px[ov as usize], geom.py[ov as usize], geom.pz[ov as usize]])
-                });
-            }
-            let fi = geom_a.tri_count() as u32;
-            geom_a.push_triangle(nt[0], nt[1], nt[2], fi);
-        } else {
-            let mut nt = [0u32; 3];
-            for k in 0..3 {
-                let ov = tri[k];
-                nt[k] = *map_b.entry(ov).or_insert_with(|| {
-                    geom_b.push_vertex([geom.px[ov as usize], geom.py[ov as usize], geom.pz[ov as usize]])
-                });
-            }
-            let fi = geom_b.tri_count() as u32;
-            geom_b.push_triangle(nt[0], nt[1], nt[2], fi);
-        }
-    }
-    geom_a.recompute_normals_full();
-    geom_a.recompute_aabb();
-    geom_b.recompute_normals_full();
-    geom_b.recompute_aabb();
-
-    let mut tmp_topo = None;
-    let mut tmp_attrs = AttributeStore::default();
-    let mut tmp_pbvh = Pbvh::new();
-    let mut tmp_dirty = DirtyTracker::new();
-    boolean::mesh_boolean(&mut geom_a, &mut tmp_topo, &mut tmp_attrs, &mut tmp_pbvh, &mut tmp_dirty, None, &geom_b, op);
-    let nt = HalfEdgeMesh::from_triangles(geom_a.vertex_count(), &geom_a.tri_indices);
-    let res = EditResult {
-        vert_count: geom_a.vertex_count() as u32,
-        edge_count: nt.live_edge_count() as u32,
-        face_count: nt.live_face_count() as u32,
-        tri_count: geom_a.tri_count() as u32,
-    };
-    attrs.resize_domains(geom_a.vertex_count(), nt.total_edge_slots(), nt.total_face_slots(), nt.total_corner_slots());
-    *geom = geom_a;
+    let (ng, nt, res) = boolean::combine(geom, Some(topo), attrs, Some(&chosen), &rest, op);
+    *geom = ng;
     *topo = nt;
     pbvh.invalidate();
     dirty.mark_all_dirty(res.vert_count);

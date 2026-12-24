@@ -1717,14 +1717,7 @@ pub unsafe extern "C" fn dm_edit_select_all(scene: *mut DmScene, mesh_id: u64, d
         return 0;
     };
     mesh.ensure_topology();
-    if let Some(hm) = mesh.topo.as_ref() {
-        mesh.attrs.resize_domains(
-            mesh.geom.vertex_count(),
-            hm.total_edge_slots(),
-            hm.total_face_slots(),
-            hm.total_corner_slots(),
-        );
-    }
+    mesh.fit_attributes();
     match domain_from_u32(domain) {
         AttrDomain::Vertex => mesh.attrs.vert_select.set_all(),
         AttrDomain::Edge => mesh.attrs.edge_select.set_all(),
@@ -1752,14 +1745,7 @@ pub unsafe extern "C" fn dm_edit_set_selected(
         return 0;
     };
     mesh.ensure_topology();
-    if let Some(hm) = mesh.topo.as_ref() {
-        mesh.attrs.resize_domains(
-            mesh.geom.vertex_count(),
-            hm.total_edge_slots(),
-            hm.total_face_slots(),
-            hm.total_corner_slots(),
-        );
-    }
+    mesh.fit_attributes();
     let idx = index as usize;
     let val = selected != 0;
     match domain_from_u32(domain) {
@@ -8332,6 +8318,31 @@ pub unsafe extern "C" fn dm_mesh_pick_edge_ndc(
 })
 }
 
+/// The two vertices of an edge, by the id that picking returns, and whether it is selected.
+/// Returns 0 if the mesh has no such edge. Either output may be null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mesh_edge(
+    scene: *const DmScene,
+    mesh_id: u64,
+    edge_id: u32,
+    out_vertices2: *mut u32,
+    out_selected: *mut u32,
+) -> i32 {
+    catch_ffi_panic("dm_mesh_edge", FfiFallback::ffi_fallback(), || {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return 0; };
+    let edge = edge_id as usize;
+    let Some(topo) = mesh.topo.as_ref().filter(|t| edge < t.total_edge_slots() && t.edge_alive.get(edge)) else { return 0; };
+    if !out_vertices2.is_null() {
+        unsafe { std::ptr::copy_nonoverlapping([topo.edge_v0[edge], topo.edge_v1[edge]].as_ptr(), out_vertices2, 2); }
+    }
+    if !out_selected.is_null() {
+        unsafe { *out_selected = u32::from(mesh.attrs.edge_select.get(edge)); }
+    }
+    1
+})
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_uv_project_box(scene: *mut DmScene, mesh_id: u64, scale: f32) -> i32 {
     catch_ffi_panic("dm_uv_project_box", FfiFallback::ffi_fallback(), || {
@@ -13406,6 +13417,31 @@ mod paint_archive_tests {
                 }
             }
             dm_skeleton_destroy(skel);
+            dm_scene_destroy(scene);
+        }
+    }
+
+    #[test]
+    fn an_edge_is_read_by_the_id_that_picking_returns() {
+        unsafe {
+            let scene = dm_scene_create();
+            let id = dm_mesh_create_cube(scene, 1.0);
+            dm_mesh_set_mode(scene, id, 1);
+            dm_edit_flip_normals(scene, id);
+            let (mut ends, mut selected) = ([0u32; 2], 0u32);
+            let slots = (*scene).inner.get(id).unwrap().topo.as_ref().unwrap().total_edge_slots() as u32;
+            let edges: Vec<u32> = (0..slots).filter(|&e| dm_mesh_edge(scene, id, e, ends.as_mut_ptr(), &mut selected) == 1).collect();
+            assert_eq!(edges.len(), 12);
+            let last = edges[11];
+            assert_eq!(dm_edit_set_selected(scene, id, 1, last, 1), 1);
+            for &e in &edges {
+                assert_eq!(dm_mesh_edge(scene, id, e, ends.as_mut_ptr(), &mut selected), 1);
+                assert_eq!(selected, u32::from(e == last));
+                let geom = &(*scene).inner.get(id).unwrap().geom;
+                let [a, b] = ends.map(|v| geom.vertex_pos(v));
+                assert_eq!((0..3).filter(|&k| a[k] != b[k]).count(), 1, "the ends of a cube's edge");
+            }
+            assert_eq!(dm_mesh_edge(scene, id, slots, std::ptr::null_mut(), std::ptr::null_mut()), 0);
             dm_scene_destroy(scene);
         }
     }

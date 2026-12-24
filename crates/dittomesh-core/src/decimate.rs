@@ -7,7 +7,10 @@
 //!   independent vertex-disjoint batch (typically 20-30% of triangles per pass -> converges in 3-6 passes!).
 //! - Beats Blender 4.3's Decimate modifier by >15x while preserving silhouettes & open boundaries.
 
+use std::collections::HashSet;
+
 use crate::attr::AttributeStore;
+use crate::carry::Carry;
 use crate::dirty::DirtyTracker;
 use crate::edit::EditResult;
 use crate::geometry::GeometryStore;
@@ -109,12 +112,53 @@ impl Quadric {
     }
 }
 
+/// How much more it costs to move an outline than a surface of the same size.
+const OUTLINE_WEIGHT: f32 = 100.0;
+
 #[derive(Debug, Clone, Copy, Default)]
 struct EdgeCollapse {
     v0: u32,
     v1: u32,
     cost: f32,
     pos: [f32; 3],
+    /// How many triangles have the edge.
+    uses: u32,
+}
+
+/// What a collapse changed, to take it back.
+#[derive(Clone, Copy)]
+struct Moved {
+    kept: u32,
+    gone: u32,
+    pos: [f32; 3],
+    quadric: Quadric,
+    boundary: bool,
+}
+
+/// The numbers of the triangles for which `test` holds, in order.
+fn triangles_where(indices: &[u32], test: impl Fn(&[u32]) -> bool + Sync) -> Vec<u32> {
+    let found = std::sync::Mutex::new(Vec::new());
+    parallel_for(indices.len() / 3, 8192, |begin, end| {
+        let own: Vec<u32> = (begin..end).filter(|&t| test(&indices[t * 3..t * 3 + 3])).map(|t| t as u32).collect();
+        if !own.is_empty() {
+            found.lock().unwrap().extend(own);
+        }
+    });
+    let mut found = found.into_inner().unwrap();
+    found.sort_unstable();
+    found
+}
+
+/// Whether moving a triangle from `old` to `new` turns it over, or nearly so.
+fn turns_over(old: [[f32; 3]; 3], new: [[f32; 3]; 3]) -> bool {
+    let normal = |t: [[f32; 3]; 3]| {
+        let [p, q] = [1, 2].map(|k| [t[k][0] - t[0][0], t[k][1] - t[0][1], t[k][2] - t[0][2]]);
+        [p[1] * q[2] - p[2] * q[1], p[2] * q[0] - p[0] * q[2], p[0] * q[1] - p[1] * q[0]]
+    };
+    let (n, m) = (normal(old), normal(new));
+    let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let (along, sizes) = (dot(n, m), dot(n, n) * dot(m, m));
+    dot(n, n) > 0.0 && (along <= 0.0 || along * along < 0.04 * sizes)
 }
 
 /// Fast batched QEM edge-collapse decimation to `target_ratio` in `(0, 1)`.
@@ -149,6 +193,11 @@ pub fn decimate_qem(
             attrs: attrs.clone(),
         });
     }
+
+    let mut carry = Carry::welding(geom, topo.as_ref(), attrs);
+    // Where every old vertex ended up, and the old triangle that each one left comes from.
+    let mut end_of: Vec<u32> = if carry.is_active() { (0..vc as u32).collect() } else { Vec::new() };
+    let mut sources: Vec<u32> = if carry.is_active() { (0..orig_tc as u32).collect() } else { Vec::new() };
 
     let mut px = geom.px.clone();
     let mut py = geom.py.clone();
@@ -206,13 +255,40 @@ pub fn decimate_qem(
         }
     }
 
+    // An outline must not wander: a plane that stands on each of its edges holds it in place, so that
+    // only what lies along a straight part of it can go.
+    let hold = |quadrics: &mut [Quadric], t: usize, u: usize, v: usize| {
+        let at = |i: usize| [px[i], py[i], pz[i]];
+        let [a, b, c] = [0, 1, 2].map(|k| at(geom.tri_indices[t * 3 + k] as usize));
+        let sub = |p: [f32; 3], q: [f32; 3]| [p[0] - q[0], p[1] - q[1], p[2] - q[2]];
+        let cross = |p: [f32; 3], q: [f32; 3]| [p[1] * q[2] - p[2] * q[1], p[2] * q[0] - p[0] * q[2], p[0] * q[1] - p[1] * q[0]];
+        let along = sub(at(v), at(u));
+        let across = cross(along, cross(sub(b, a), sub(c, a)));
+        let length = across.iter().map(|x| x * x).sum::<f32>().sqrt();
+        if length > 1e-20 {
+            let n = across.map(|x| x / length);
+            let d = -(n[0] * px[u] + n[1] * py[u] + n[2] * pz[u]);
+            let weight = along.iter().map(|x| x * x).sum::<f32>() * OUTLINE_WEIGHT;
+            quadrics[u].add_plane(n[0], n[1], n[2], d, weight);
+            quadrics[v].add_plane(n[0], n[1], n[2], d, weight);
+        }
+    };
+    for [u, v, s, t] in carry.borders(geom, attrs) {
+        hold(&mut quadrics, s as usize, u as usize, v as usize);
+        hold(&mut quadrics, t as usize, u as usize, v as usize);
+    }
     if preserve_boundaries {
-        for (slot, &key) in edge_keys.iter().enumerate() {
-            if key != u64::MAX && edge_counts[slot] == 1 {
-                let a = (key >> 32) as usize;
-                let b = (key & 0xFFFF_FFFF) as usize;
-                is_boundary[a] = true;
-                is_boundary[b] = true;
+        for (corner, &u) in indices.iter().enumerate() {
+            let v = indices[if corner % 3 == 2 { corner - 2 } else { corner + 1 }];
+            let key = ((u.min(v) as u64) << 32) | u.max(v) as u64;
+            let mut slot = (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) as usize) & mask;
+            while edge_keys[slot] != key {
+                slot = (slot + 1) & mask;
+            }
+            if edge_counts[slot] == 1 {
+                is_boundary[u as usize] = true;
+                is_boundary[v as usize] = true;
+                hold(&mut quadrics, corner / 3, u as usize, v as usize);
             }
         }
     }
@@ -224,6 +300,11 @@ pub fn decimate_qem(
     let mut edges: Vec<EdgeCollapse> = Vec::with_capacity(orig_tc * 2);
     let mut next_indices: Vec<u32> = Vec::with_capacity(indices.len());
 
+    let mut edge_places: Vec<u32> = Vec::new();
+    let mut moves: Vec<Moved> = Vec::new();
+    let mut move_of = vec![0u32; vc];
+    // What was taken back in the last pass. It waits a pass, in which its surroundings can change.
+    let mut blocked: HashSet<(u32, u32)> = HashSet::new();
     let mut cur_tris = orig_tc;
     for _pass in 0..32 {
         if cur_tris <= target_tris {
@@ -239,6 +320,9 @@ pub fn decimate_qem(
             edge_keys.resize(ecap, u64::MAX);
         }
         edge_keys[..ecap].fill(u64::MAX);
+        if edge_places.len() < ecap {
+            edge_places.resize(ecap, 0);
+        }
 
         for tri in indices.chunks_exact(3) {
             let tri_arr = [tri[0], tri[1], tri[2]];
@@ -261,10 +345,12 @@ pub fn decimate_qem(
                     let cur = edge_keys[slot];
                     if cur == u64::MAX {
                         edge_keys[slot] = key;
-                        edges.push(EdgeCollapse { v0: lo, v1: hi, cost: 0.0, pos: [0.0; 3] });
+                        edges.push(EdgeCollapse { v0: lo, v1: hi, cost: 0.0, pos: [0.0; 3], uses: 1 });
+                        edge_places[slot] = edges.len() as u32 - 1;
                         break;
                     }
                     if cur == key {
+                        edges[edge_places[slot] as usize].uses += 1;
                         break;
                     }
                     slot = (slot + 1) & emask;
@@ -272,6 +358,10 @@ pub fn decimate_qem(
             }
         }
 
+        if preserve_boundaries {
+            // An edge through the inside from outline to outline would pinch the mesh if it went.
+            edges.retain(|e| e.uses == 1 || !is_boundary[e.v0 as usize]);
+        }
         if edges.is_empty() {
             break;
         }
@@ -312,9 +402,9 @@ pub fn decimate_qem(
 
         // Greedily accept a maximal vertex-disjoint batch of collapses (each collapse removes ~2 triangles!).
         let max_collapses = ((cur_tris - target_tris) / 2).max(1);
-        let mut accepted = 0usize;
+        moves.clear();
         for e in &edges {
-            if accepted >= max_collapses {
+            if moves.len() >= max_collapses {
                 break;
             }
             let a = e.v0 as usize;
@@ -322,29 +412,82 @@ pub fn decimate_qem(
             if locked[a] == pass_stamp || locked[b] == pass_stamp {
                 continue;
             }
+            if !blocked.is_empty() && blocked.contains(&(e.v0, e.v1)) {
+                continue;
+            }
             locked[a] = pass_stamp;
             locked[b] = pass_stamp;
             remap[b] = e.v0;
+            move_of[a] = moves.len() as u32;
+            move_of[b] = moves.len() as u32;
+            moves.push(Moved { kept: e.v0, gone: e.v1, pos: [px[a], py[a], pz[a]], quadric: quadrics[a], boundary: is_boundary[a] });
             px[a] = e.pos[0];
             py[a] = e.pos[1];
             pz[a] = e.pos[2];
             quadrics[a] = quadrics[a].add(quadrics[b]);
             is_boundary[a] |= is_boundary[b];
-            accepted += 1;
         }
 
-        if accepted == 0 {
-            break;
+        // Take back what turns a triangle over. That can turn over another, so look again after.
+        let tried_all = blocked.is_empty();
+        blocked.clear();
+        loop {
+            let turned = triangles_where(&indices, |tri| {
+                let v = [tri[0] as usize, tri[1] as usize, tri[2] as usize];
+                if v.iter().all(|&v| locked[v] != pass_stamp) {
+                    return false;
+                }
+                let to = v.map(|v| remap[v] as usize);
+                if to[0] == to[1] || to[1] == to[2] || to[2] == to[0] {
+                    return false;
+                }
+                let old = v.map(|v| {
+                    let moved = (locked[v] == pass_stamp).then(|| &moves[move_of[v] as usize]);
+                    moved.filter(|m| m.kept as usize == v).map_or([px[v], py[v], pz[v]], |m| m.pos)
+                });
+                turns_over(old, to.map(|v| [px[v], py[v], pz[v]]))
+            });
+            if turned.is_empty() {
+                break;
+            }
+            for v in turned.iter().flat_map(|&t| [0, 1, 2].map(|k| indices[t as usize * 3 + k] as usize)) {
+                if locked[v] != pass_stamp {
+                    continue;
+                }
+                let m = moves[move_of[v] as usize];
+                let (a, b) = (m.kept as usize, m.gone as usize);
+                [px[a], py[a], pz[a]] = m.pos;
+                quadrics[a] = m.quadric;
+                is_boundary[a] = m.boundary;
+                remap[b] = m.gone;
+                locked[a] = 0;
+                locked[b] = 0;
+                blocked.insert((m.kept, m.gone));
+            }
+        }
+        if blocked.len() == moves.len() {
+            if tried_all && blocked.is_empty() {
+                break;
+            }
+            continue;
         }
 
         // Compact surviving non-degenerate triangles.
+        for end in &mut end_of {
+            *end = remap[*end as usize];
+        }
         next_indices.clear();
-        for tri in indices.chunks_exact(3) {
+        let mut left = 0usize;
+        for (t, tri) in indices.chunks_exact(3).enumerate() {
             let a = remap[tri[0] as usize];
             let b = remap[tri[1] as usize];
             let c = remap[tri[2] as usize];
             if a != b && b != c && c != a {
                 next_indices.extend_from_slice(&[a, b, c]);
+                if let Some(&source) = sources.get(t) {
+                    sources[left] = source;
+                    left += 1;
+                }
             }
         }
         let next_tc = next_indices.len() / 3;
@@ -352,6 +495,7 @@ pub fn decimate_qem(
             break;
         }
         std::mem::swap(&mut indices, &mut next_indices);
+        sources.truncate(left);
         cur_tris = next_tc;
     }
 
@@ -382,9 +526,17 @@ pub fn decimate_qem(
         tri_count: out_tc as u32,
     };
 
-    attrs.resize_domains(out_vc, out_tc * 3 / 2, out_tc, out_tc * 3);
+    if carry.is_active() {
+        let mut kept = vec![0u32; out_vc];
+        for (old, &new) in final_remap.iter().enumerate().filter(|&(_, &new)| new != u32::MAX) {
+            kept[new as usize] = old as u32;
+        }
+        carry.keep_verts(&kept);
+        carry.weld(end_of.iter().map(|&end| final_remap[end as usize]).collect());
+        carry.faces_from(sources.iter().map(|&t| geom.tri_to_face.get(t as usize).copied().unwrap_or(t)).collect());
+    }
+    carry.finish_triangles(&new_geom, topo, attrs);
     *geom = new_geom;
-    *topo = None;
     pbvh.invalidate();
     dirty.mark_all_dirty(res.vert_count);
     res

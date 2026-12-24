@@ -11,6 +11,8 @@
 use std::collections::HashMap;
 
 use crate::attr::{AttrColumn, AttrDomain, AttributeStore, semantic};
+use crate::carry::Carry;
+use crate::data_transfer::closest_point_on_triangle;
 use crate::dirty::DirtyTracker;
 use crate::edit::EditResult;
 use crate::geometry::{Aabb, GeometryStore};
@@ -18,7 +20,7 @@ use crate::pbvh::Pbvh;
 use crate::pool::parallel_for;
 use crate::ray_bvh::RayBvh;
 use crate::scene::Mesh;
-use crate::topology::HalfEdgeMesh;
+use crate::topology::{HalfEdgeMesh, NONE};
 use crate::undo::{UndoEntry, UndoStack};
 
 #[repr(u32)]
@@ -87,6 +89,8 @@ struct Tri3 {
     a: [f32; 3],
     b: [f32; 3],
     c: [f32; 3],
+    /// The triangle of its mesh that this is a piece of, or [`NONE`].
+    from: u32,
 }
 
 impl Tri3 {
@@ -125,7 +129,7 @@ impl Tri3 {
 
     #[inline]
     fn flipped(self) -> Self {
-        Self { a: self.a, b: self.c, c: self.b }
+        Self { b: self.c, c: self.b, ..self }
     }
 }
 
@@ -159,6 +163,31 @@ pub fn mesh_boolean(
         });
     }
 
+    let (ng, nt, res) = combine(geom_a, topo_a.as_ref(), attrs_a, None, geom_b, op);
+    *geom_a = ng;
+    *topo_a = Some(nt);
+    pbvh_a.invalidate();
+    dirty_a.mark_all_dirty(res.vert_count);
+    res
+}
+
+/// Builds the result of `op` between a mesh and the solid `geom_b`, and moves the attributes over to
+/// it. With `part`, only those triangles of the mesh take part and the others are left out.
+pub(crate) fn combine(
+    geom: &GeometryStore,
+    topo: Option<&HalfEdgeMesh>,
+    attrs: &mut AttributeStore,
+    part: Option<&[u32]>,
+    geom_b: &GeometryStore,
+    op: BooleanOp,
+) -> (GeometryStore, HalfEdgeMesh, EditResult) {
+    let only = part.map(|part| {
+        let mut only = geom.clone();
+        only.tri_indices = part.iter().flat_map(|&t| geom.tri_indices[t as usize * 3..][..3].iter().copied()).collect();
+        only.tri_to_face = (0..part.len() as u32).collect();
+        only
+    });
+    let geom_a = only.as_ref().unwrap_or(geom);
     let mut bvh_a = RayBvh::new();
     bvh_a.build(geom_a);
     let mut bvh_b = RayBvh::new();
@@ -168,7 +197,7 @@ pub fn mesh_boolean(
     let tris_b = extract_tris(geom_b);
     let bbs_a: Vec<Aabb> = tris_a.iter().map(Tri3::aabb).collect();
     let bbs_b: Vec<Aabb> = tris_b.iter().map(Tri3::aabb).collect();
-    let total_bb_a = geom_a.recompute_aabb();
+    let total_bb_a = bbs_a.iter().fold(Aabb::EMPTY, |all, bb| all.union(*bb));
     let mut gb_copy_bb = Aabb::EMPTY;
     for bb in &bbs_b {
         gb_copy_bb = gb_copy_bb.union(*bb);
@@ -228,6 +257,7 @@ pub fn mesh_boolean(
         let p_neg = [c[0] - n[0] * probe_eps, c[1] - n[1] * probe_eps, c[2] - n[2] * probe_eps];
         let in_pos = point_inside_mesh(geom_a, &bvh_a, p_pos, total_bb_a);
         let in_neg = point_inside_mesh(geom_a, &bvh_a, p_neg, total_bb_a);
+        let t = Tri3 { from: NONE, ..t };
         if in_pos == in_neg {
             let in_a = in_pos;
             match op {
@@ -251,52 +281,73 @@ pub fn mesh_boolean(
         // Coplanar B triangles are already tie-broken cleanly by A above (zero duplicates!).
     }
 
-    // 3. Spatial-hash weld seams into a clean watertight GeometryStore + HalfEdgeMesh!
-    let weld_eps = 1e-4f32;
-    let inv_eps = 1.0 / weld_eps;
-    let mut weld_map: HashMap<(i32, i32, i32), u32> = HashMap::with_capacity(kept.len());
-    let mut ng = GeometryStore::with_capacity(kept.len(), kept.len());
-
-    let mut get_v = |ng: &mut GeometryStore, p: [f32; 3]| -> u32 {
-        let key = (
-            (p[0] * inv_eps).round() as i32,
-            (p[1] * inv_eps).round() as i32,
-            (p[2] * inv_eps).round() as i32,
-        );
-        if let Some(&id) = weld_map.get(&key) {
-            return id;
+    // 3. Weld the pieces along the seams, and give what is left of A its attributes back. The faces
+    //    that come from B get none: its surface is not that of this mesh.
+    let mut carry = Carry::new(geom, topo, attrs);
+    let whole = |t: u32| part.map_or(t, |part| part[t as usize]);
+    let (mut ng, corners) = weld_tris(&kept);
+    if carry.is_active() {
+        let mut parts = vec![Vec::new(); ng.vertex_count()];
+        for (t, ids) in kept.iter().zip(&corners).filter(|(t, _)| t.from != NONE) {
+            let tri = tris_a[t.from as usize];
+            for (&v, p) in ids.iter().zip([t.a, t.b, t.c]) {
+                if parts[v as usize].is_empty() {
+                    // A vertex on an edge or a corner takes nothing from the rest of the triangle.
+                    let weights = closest_point_on_triangle(p, tri.a, tri.b, tri.c).1.map(|w| if w < 1e-4 { 0.0 } else { w });
+                    let sum: f32 = weights.iter().sum();
+                    parts[v as usize] =
+                        (0..3).filter(|&k| weights[k] > 0.0).map(|k| (geom_a.tri_indices[t.from as usize * 3 + k], weights[k] / sum)).collect();
+                }
+            }
         }
-        let id = ng.push_vertex(p);
-        weld_map.insert(key, id);
-        id
-    };
-
-    for (fi, t) in kept.iter().enumerate() {
-        let ia = get_v(&mut ng, t.a);
-        let ib = get_v(&mut ng, t.b);
-        let ic = get_v(&mut ng, t.c);
-        if ia != ib && ib != ic && ic != ia {
-            ng.push_triangle(ia, ib, ic, fi as u32);
-        }
+        carry.verts_from(parts);
     }
-    // 4. Heal any Boolean seam T-junctions: if a vertex lies strictly on an open boundary edge `(u, v)`,
-    //    split that triangle `(u, v, w)` into `(u, mid, w)` and `(mid, v, w)` for clean manifold topology!
     heal_t_junctions(&mut ng);
+    carry.faces_from(
+        ng.tri_to_face
+            .iter()
+            .map(|&piece| match kept[piece as usize].from {
+                NONE => NONE,
+                t => geom.tri_to_face.get(whole(t) as usize).copied().unwrap_or(whole(t)),
+            })
+            .collect(),
+    );
+    ng.tri_to_face = (0..ng.tri_count() as u32).collect();
     ng.recompute_normals_full();
     ng.recompute_aabb();
     let nt = HalfEdgeMesh::from_triangles(ng.vertex_count(), &ng.tri_indices);
-    let res = EditResult {
-        vert_count: ng.vertex_count() as u32,
-        edge_count: nt.live_edge_count() as u32,
-        face_count: nt.live_face_count() as u32,
-        tri_count: ng.tri_count() as u32,
+    let res = EditResult::of(&ng, &nt);
+    carry.finish(&ng, Some(&nt), attrs);
+    (ng, nt, res)
+}
+
+/// Joins triangles where their corners meet. Every triangle of the result has the place of its source
+/// in `tris` as its face. Also returns the vertices of each source triangle.
+fn weld_tris(tris: &[Tri3]) -> (GeometryStore, Vec<[u32; 3]>) {
+    const CELL: f32 = 1e-4;
+    let mut cells: HashMap<[i32; 3], u32> = HashMap::with_capacity(tris.len());
+    let mut geom = GeometryStore::with_capacity(tris.len(), tris.len());
+    let mut vertex = |geom: &mut GeometryStore, p: [f32; 3]| -> u32 {
+        let at = p.map(|x| x / CELL);
+        // Two cuts through one point can round to neighbouring cells.
+        let (low, high) = (at.map(|x| (x - 0.1).round() as i32), at.map(|x| (x + 0.1).round() as i32));
+        let near = (0..8).map(|i| [0, 1, 2].map(|k| if i >> k & 1 == 0 { low[k] } else { high[k] }));
+        let found = if low == high { cells.get(&low).copied() } else { near.into_iter().find_map(|cell| cells.get(&cell).copied()) };
+        found.unwrap_or_else(|| {
+            let id = geom.push_vertex(p);
+            cells.insert(at.map(|x| x.round() as i32), id);
+            id
+        })
     };
-    attrs_a.resize_domains(ng.vertex_count(), nt.total_edge_slots(), nt.total_face_slots(), nt.total_corner_slots());
-    *geom_a = ng;
-    *topo_a = Some(nt);
-    pbvh_a.invalidate();
-    dirty_a.mark_all_dirty(res.vert_count);
-    res
+    let mut corners = Vec::with_capacity(tris.len());
+    for (i, t) in tris.iter().enumerate() {
+        let [a, b, c] = [t.a, t.b, t.c].map(|p| vertex(&mut geom, p));
+        if a != b && b != c && c != a {
+            geom.push_triangle(a, b, c, i as u32);
+        }
+        corners.push([a, b, c]);
+    }
+    (geom, corners)
 }
 
 /// Splits triangles along open boundary edges that contain another mesh vertex strictly inside `(a, b)`,
@@ -304,7 +355,7 @@ pub fn mesh_boolean(
 fn heal_t_junctions(geom: &mut GeometryStore) {
     let eps = 2e-4f32;
     let eps2 = eps * eps;
-    for _pass in 0..4 {
+    for _pass in 0..32 {
         let tc = geom.tri_count();
         if tc == 0 { break; }
         let mut edge_cnt: HashMap<(u32, u32), u32> = HashMap::with_capacity(tc * 2);
@@ -354,24 +405,23 @@ fn heal_t_junctions(geom: &mut GeometryStore) {
                 let ab2 = dot3(ab, ab);
                 if ab2 < 1e-10 { continue; }
                 let mut best_v = u32::MAX;
-                let mut best_t = 0.5f32;
-                let mut best_d2 = eps2;
+                let mut off_middle = 0.5f32;
                 for &v in &bnd_verts {
                     if v == a || v == b || v == c { continue; }
                     let pv = [geom.px[v as usize], geom.py[v as usize], geom.pz[v as usize]];
                     let ap = sub3(pv, pa);
                     let u = dot3(ap, ab) / ab2;
-                    if u <= 1e-3 || u >= 1.0 - 1e-3 { continue; }
+                    if u <= 0.0 || u >= 1.0 { continue; }
                     let proj = [pa[0] + ab[0] * u, pa[1] + ab[1] * u, pa[2] + ab[2] * u];
                     let d = sub3(pv, proj);
                     let d2 = dot3(d, d);
-                    if d2 < best_d2 {
-                        best_d2 = d2;
+                    // The one nearest the middle, so that few passes are needed when there are many.
+                    if d2 < eps2 && (u - 0.5).abs() < off_middle {
+                        off_middle = (u - 0.5).abs();
                         best_v = v;
-                        best_t = u;
                     }
                 }
-                if best_v != u32::MAX && best_t > 0.0 {
+                if best_v != u32::MAX {
                     new_indices.extend_from_slice(&[a, best_v, c, best_v, b, c]);
                     new_t2f.push(fid);
                     new_t2f.push(fid);
@@ -405,6 +455,7 @@ fn extract_tris(geom: &GeometryStore) -> Vec<Tri3> {
             a: [geom.px[a], geom.py[a], geom.pz[a]],
             b: [geom.px[b], geom.py[b], geom.pz[b]],
             c: [geom.px[c], geom.py[c], geom.pz[c]],
+            from: t as u32,
         });
     }
     out
@@ -507,32 +558,51 @@ fn split_mesh_against(
                 continue;
             }
             let otri = other[oi];
-            let pn = otri.normal();
-            let po = otri.a;
             let tn = tri.normal();
-            let od0 = dot3(sub3(otri.a, tri.a), tn);
-            let od1 = dot3(sub3(otri.b, tri.a), tn);
-            let od2 = dot3(sub3(otri.c, tri.a), tn);
-            if (od0 > 1e-5 && od1 > 1e-5 && od2 > 1e-5) || (od0 < -1e-5 && od1 < -1e-5 && od2 < -1e-5) {
+            let od = [otri.a, otri.b, otri.c].map(|p| dot3(sub3(p, tri.a), tn));
+            if od.iter().all(|&d| d > 1e-5) || od.iter().all(|&d| d < -1e-5) {
                 continue;
             }
+            let pn = otri.normal();
+            // Where the other triangle meets the plane of this one: a piece beyond is not cut by it.
+            let line = cross3(tn, pn);
+            let reach = span_on_plane([otri.a, otri.b, otri.c], od, line);
+            let slack = 1e-4 * dot3(line, line).sqrt();
 
             next_work.clear();
             for &sub in &work {
-                if !aabbs_overlap(sub.aabb(), other_bbs[oi]) {
-                    next_work.push(sub);
-                    continue;
+                if aabbs_overlap(sub.aabb(), other_bbs[oi]) {
+                    let d = [sub.a, sub.b, sub.c].map(|p| dot3(sub3(p, otri.a), pn));
+                    let own = span_on_plane([sub.a, sub.b, sub.c], d, line);
+                    if own[0] <= reach[1] + slack && reach[0] <= own[1] + slack {
+                        split_tri_by_plane(sub, otri.a, pn, &mut next_work);
+                        continue;
+                    }
                 }
-                split_tri_by_plane(sub, po, pn, &mut next_work);
+                next_work.push(sub);
             }
             std::mem::swap(&mut work, &mut next_work);
-            if work.len() > 256 {
-                break;
-            }
         }
         out.extend_from_slice(&work);
     }
     out
+}
+
+/// How far along `line` the triangle `pts` meets a plane that its corners are `d` away from.
+fn span_on_plane(pts: [[f32; 3]; 3], d: [f32; 3], line: [f32; 3]) -> [f32; 2] {
+    let mut span = [f32::INFINITY, f32::NEG_INFINITY];
+    let mut add = |x: f32| span = [span[0].min(x), span[1].max(x)];
+    let along = pts.map(|p| dot3(p, line));
+    for i in 0..3 {
+        let j = (i + 1) % 3;
+        if d[i].abs() <= 1e-5 {
+            add(along[i]);
+        }
+        if (d[i] > 0.0) != (d[j] > 0.0) {
+            add(along[i] + (along[j] - along[i]) * (d[i] / (d[i] - d[j])));
+        }
+    }
+    span
 }
 
 /// Splits a triangle cleanly into 1, 2, or 3 sub-triangles along plane `(po, pn)` if it crosses the plane.
@@ -580,7 +650,7 @@ fn split_tri_by_plane(tri: Tri3, po: [f32; 3], pn: [f32; 3], out: &mut Vec<Tri3>
     for poly in [&front, &back] {
         if poly.len() >= 3 {
             for k in 1..(poly.len() - 1) {
-                let t = Tri3 { a: poly[0], b: poly[k], c: poly[k + 1] };
+                let t = Tri3 { a: poly[0], b: poly[k], c: poly[k + 1], from: tri.from };
                 if t.area_sq() > 1e-14 {
                     out.push(t);
                 }
@@ -651,33 +721,7 @@ fn norm3(a: [f32; 3]) -> [f32; 3] {
 // ============================================================================
 
 fn build_mesh_from_tris(name: &str, tris: &[Tri3]) -> Mesh {
-    let weld_eps = 1e-4f32;
-    let inv_eps = 1.0 / weld_eps;
-    let mut weld_map: HashMap<(i32, i32, i32), u32> = HashMap::with_capacity(tris.len());
-    let mut ng = GeometryStore::with_capacity(tris.len(), tris.len());
-    let mut get_v = |ng: &mut GeometryStore, p: [f32; 3]| -> u32 {
-        let key = (
-            (p[0] * inv_eps).round() as i32,
-            (p[1] * inv_eps).round() as i32,
-            (p[2] * inv_eps).round() as i32,
-        );
-        if let Some(&id) = weld_map.get(&key) {
-            return id;
-        }
-        let id = ng.push_vertex(p);
-        weld_map.insert(key, id);
-        id
-    };
-    for (fi, t) in tris.iter().enumerate() {
-        let ia = get_v(&mut ng, t.a);
-        let ib = get_v(&mut ng, t.b);
-        let ic = get_v(&mut ng, t.c);
-        if ia != ib && ib != ic && ic != ia {
-            ng.push_triangle(ia, ib, ic, fi as u32);
-        }
-    }
-    ng.recompute_normals_full();
-    ng.recompute_aabb();
+    let (ng, _) = weld_tris(tris);
     let mut pos = Vec::with_capacity(ng.vertex_count() * 3);
     for i in 0..ng.vertex_count() {
         pos.push(ng.px[i]);
@@ -1024,7 +1068,7 @@ fn triangulate_planar_loops_with_holes(loops: &[Vec<[f32; 3]>], plane_normal: [f
                     }
                 }
                 if !has_inner {
-                    let t = Tri3 { a: ring3[i_prev], b: ring3[i_cur], c: ring3[i_next] };
+                    let t = Tri3 { a: ring3[i_prev], b: ring3[i_cur], c: ring3[i_next], from: NONE };
                     if t.area_sq() > 1e-14 {
                         out.push(if flip_winding { t.flipped() } else { t });
                     }
@@ -1044,7 +1088,7 @@ fn triangulate_planar_loops_with_holes(loops: &[Vec<[f32; 3]>], plane_normal: [f
                     idx.remove(k);
                 } else {
                     for k in 1..(idx.len() - 1) {
-                        let t = Tri3 { a: ring3[idx[0]], b: ring3[idx[k]], c: ring3[idx[k + 1]] };
+                        let t = Tri3 { a: ring3[idx[0]], b: ring3[idx[k]], c: ring3[idx[k + 1]], from: NONE };
                         if t.area_sq() > 1e-14 {
                             out.push(if flip_winding { t.flipped() } else { t });
                         }
@@ -1055,7 +1099,7 @@ fn triangulate_planar_loops_with_holes(loops: &[Vec<[f32; 3]>], plane_normal: [f
             }
         }
         if idx.len() == 3 {
-            let t = Tri3 { a: ring3[idx[0]], b: ring3[idx[1]], c: ring3[idx[2]] };
+            let t = Tri3 { a: ring3[idx[0]], b: ring3[idx[1]], c: ring3[idx[2]], from: NONE };
             if t.area_sq() > 1e-14 {
                 out.push(if flip_winding { t.flipped() } else { t });
             }
@@ -1439,10 +1483,10 @@ pub fn line_drill_hole(mesh: &mut Mesh, line: InfiniteLine, radius: f32, segment
     }
     for i in 0..segs {
         let j = (i + 1) % segs;
-        tris.push(Tri3 { a: ring0[i], b: ring0[j], c: ring1[j] });
-        tris.push(Tri3 { a: ring0[i], b: ring1[j], c: ring1[i] });
-        tris.push(Tri3 { a: p0, b: ring0[j], c: ring0[i] });
-        tris.push(Tri3 { a: p1, b: ring1[i], c: ring1[j] });
+        tris.push(Tri3 { a: ring0[i], b: ring0[j], c: ring1[j], from: NONE });
+        tris.push(Tri3 { a: ring0[i], b: ring1[j], c: ring1[i], from: NONE });
+        tris.push(Tri3 { a: p0, b: ring0[j], c: ring0[i], from: NONE });
+        tris.push(Tri3 { a: p1, b: ring1[i], c: ring1[j], from: NONE });
     }
     let cyl = build_mesh_from_tris("DrillCylinder", &tris);
     let res = mesh_boolean(

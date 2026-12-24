@@ -997,6 +997,7 @@ uint32_t dm_mesh_redo_label(const DmScene* scene, DmMeshId mesh_id, uint32_t idx
 int32_t dm_mesh_clear_undo(DmScene* scene, DmMeshId mesh_id);
 uint32_t dm_mesh_pick_vertex_ndc(const DmScene* scene, DmMeshId mesh_id, const float* view_proj16, float ndc_x, float ndc_y, float max_ndc_dist);
 uint32_t dm_mesh_pick_edge_ndc(DmScene* scene, DmMeshId mesh_id, const float* view_proj16, float ndc_x, float ndc_y, float max_ndc_dist);
+int32_t dm_mesh_edge(const DmScene* scene, DmMeshId mesh_id, uint32_t edge_id, uint32_t* out_vertices2, uint32_t* out_selected);
 int32_t dm_edit_set_edge_seam(DmScene* scene, DmMeshId mesh_id, uint32_t edge_id, uint32_t seam);
 int32_t dm_edit_set_edge_sharp(DmScene* scene, DmMeshId mesh_id, uint32_t edge_id, uint32_t sharp);
 int32_t dm_edit_set_edge_crease(DmScene* scene, DmMeshId mesh_id, uint32_t edge_id, float crease);

@@ -9,6 +9,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::attr::{AttrDomain, AttributeStore, semantic};
+use crate::carry::Carry;
 use crate::dirty::{DirtyFlags, DirtyTracker};
 use crate::edit::EditResult;
 use crate::geometry::GeometryStore;
@@ -17,7 +18,7 @@ use crate::pool::parallel_for;
 use crate::remesh;
 use crate::scene::Mesh;
 use crate::sculpt::{BrushParams, DabResult, FalloffCurve, SymmetryFlags};
-use crate::topology::HalfEdgeMesh;
+use crate::topology::{HalfEdgeMesh, NONE};
 use crate::undo::{UndoEntry, UndoStack};
 
 #[repr(u32)]
@@ -775,6 +776,8 @@ pub fn mask_slice(
 
     let mask = attrs.get_f32(AttrDomain::Vertex, semantic::SCULPT_MASK);
     let mut kept_tris = Vec::new();
+    let mut from = Vec::new();
+    let mut carry = Carry::new(geom, topo.as_ref(), attrs);
     for t in 0..geom.tri_count() {
         let tb = t * 3;
         let a = geom.tri_indices[tb] as usize;
@@ -788,17 +791,20 @@ pub fn mask_slice(
         });
         if avg < threshold {
             kept_tris.push([a as u32, b as u32, c as u32]);
+            from.push(geom.tri_to_face.get(t).copied().unwrap_or(t as u32));
         }
     }
 
     let mut remap: HashMap<u32, u32> = HashMap::new();
     let mut ng = GeometryStore::with_capacity(geom.vertex_count(), kept_tris.len() + 64);
     let mut new_tris = Vec::with_capacity(kept_tris.len());
+    let mut kept = Vec::new();
     for tri in kept_tris {
         let mut nt = [0u32; 3];
         for k in 0..3 {
             let old = tri[k];
             let nv = *remap.entry(old).or_insert_with(|| {
+                kept.push(old);
                 ng.push_vertex([geom.px[old as usize], geom.py[old as usize], geom.pz[old as usize]])
             });
             nt[k] = nv;
@@ -812,6 +818,8 @@ pub fn mask_slice(
         fi += 1;
     }
 
+    carry.keep_verts(&kept);
+
     if fill_holes && !new_tris.is_empty() {
         let mut edge_counts: HashMap<(u32, u32), u32> = HashMap::new();
         for &[a, b, c] in &new_tris {
@@ -820,13 +828,13 @@ pub fn mask_slice(
                 *edge_counts.entry(key).or_insert(0) += 1;
             }
         }
-        let mut next_map: HashMap<u32, u32> = HashMap::new();
-        for &[a, b, c] in &new_tris {
+        let mut next_map: HashMap<u32, (u32, u32)> = HashMap::new();
+        for (&[a, b, c], &f) in new_tris.iter().zip(&from) {
             for (u, v) in [(a, b), (b, c), (c, a)] {
                 let key = if u < v { (u, v) } else { (v, u) };
                 if edge_counts.get(&key).copied().unwrap_or(0) == 1 {
                     // Reversed half-edge `(v -> u)` closes the hole with outward winding!
-                    next_map.insert(v, u);
+                    next_map.insert(v, (u, f));
                 }
             }
         }
@@ -841,7 +849,7 @@ pub fn mask_slice(
             while !visited.contains(&cur) {
                 visited.insert(cur);
                 loop_vs.push(cur);
-                if let Some(&nx) = next_map.get(&cur) {
+                if let Some(&(nx, _)) = next_map.get(&cur) {
                     cur = nx;
                     if cur == start {
                         break;
@@ -859,10 +867,12 @@ pub fn mask_slice(
                 }
                 let inv = 1.0 / loop_vs.len() as f32;
                 let center_v = ng.push_vertex([cx * inv, cy * inv, cz * inv]);
+                carry.vert_amid(center_v, &loop_vs);
                 for i in 0..loop_vs.len() {
                     let a = loop_vs[i];
                     let b = loop_vs[(i + 1) % loop_vs.len()];
                     ng.push_triangle(a, b, center_v, fi);
+                    from.push(next_map.get(&a).map_or(NONE, |&(_, f)| f));
                     fi += 1;
                 }
             }
@@ -873,9 +883,9 @@ pub fn mask_slice(
     ng.recompute_aabb();
     let vc = ng.vertex_count();
     let tc = ng.tri_count();
+    carry.faces_from(from);
+    carry.finish_triangles(&ng, topo, attrs);
     *geom = ng;
-    *topo = None;
-    attrs.resize_domains(vc, tc * 3 / 2, tc, tc * 3);
     pbvh.invalidate();
     dirty.mark_all_dirty(vc as u32);
     EditResult {

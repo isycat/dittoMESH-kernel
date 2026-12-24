@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use crate::boolean::BooleanOp;
 use crate::scene::Mesh;
 
 /// A box of `n` quads along each side, from the origin to `size`.
@@ -226,4 +227,69 @@ fn a_quad_with_a_notch_is_split_across_the_notch() {
         let mesh = Mesh::from_polygons("arrow", &positions, &[0, 4], &verts);
         assert!((area(&mesh) - 1.6).abs() < 1e-5, "turned {turn}: area {} in {:?}", area(&mesh), mesh.geom.tri_indices);
     }
+}
+
+fn solid(tris: &[[[f32; 3]; 3]]) -> Mesh {
+    let mut places: HashMap<[u32; 3], u32> = HashMap::new();
+    let (mut positions, mut indices) = (Vec::new(), Vec::new());
+    for p in tris.iter().flatten() {
+        let next = places.len() as u32;
+        let v = *places.entry(p.map(f32::to_bits)).or_insert(next);
+        if v == next {
+            positions.extend_from_slice(p);
+        }
+        indices.push(v);
+    }
+    Mesh::from_triangles("solid", &positions, &indices)
+}
+
+/// An upright column with a regular polygon as its base.
+fn column(sides: usize, radius: f32, low: f32, high: f32, turn: f32) -> Mesh {
+    let at = |i: usize, z: f32| {
+        let a = (i % sides) as f32 / sides as f32 * std::f32::consts::TAU + turn;
+        [a.cos() * radius, a.sin() * radius, z]
+    };
+    let mut tris = Vec::new();
+    for i in 0..sides {
+        tris.push([at(i, low), at(i + 1, low), at(i + 1, high)]);
+        tris.push([at(i, low), at(i + 1, high), at(i, high)]);
+        tris.push([at(i, high), at(i + 1, high), [0.0, 0.0, high]]);
+        tris.push([at(i + 1, low), at(i, low), [0.0, 0.0, low]]);
+    }
+    solid(&tris)
+}
+
+fn boundary(mesh: &Mesh) -> Vec<(u32, u32)> {
+    let mut uses = HashMap::new();
+    for t in mesh.geom.tri_indices.chunks_exact(3) {
+        for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+            *uses.entry((a.min(b), a.max(b))).or_insert(0) += 1;
+        }
+    }
+    uses.into_iter().filter(|&(_, n)| n == 1).map(|(edge, _)| edge).collect()
+}
+
+#[test]
+fn a_boolean_with_many_sides_cuts_all_the_way_round() {
+    for sides in [12, 100, 400] {
+        let mut block = column(4, 3.0, -1.0, 1.0, 0.1);
+        let drill = column(sides, 1.0, -2.0, 2.0, 0.0);
+        let hole = sides as f32 * (std::f32::consts::TAU / sides as f32).sin();
+        let expected = volume(&block) - hole;
+        block.mesh_boolean(&drill.geom, BooleanOp::Difference);
+        assert!((volume(&block) - expected).abs() < 1e-3, "{sides} sides: volume {} of {expected}", volume(&block));
+        if sides == 12 {
+            assert_eq!(boundary(&block), []);
+        }
+    }
+}
+
+#[test]
+fn decimate_keeps_the_outline_of_an_open_mesh() {
+    let n = 24;
+    let mut mesh = grid(n);
+    mesh.decimate_qem(0.1, true);
+    let area = area(&mesh);
+    assert!((area - (n * n) as f32).abs() < 0.5, "area {area}");
+    assert!(mesh.geom.tri_count() <= 140, "{} triangles", mesh.geom.tri_count());
 }
