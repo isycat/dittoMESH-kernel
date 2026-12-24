@@ -4,8 +4,9 @@ use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 
 use crate::attr::AttributeStore;
+use crate::carry::Carry;
 use crate::dirty::DirtyTracker;
-use crate::edit::{self, EditResult};
+use crate::edit::{self, EditResult, finish_topo_edit};
 use crate::geometry::GeometryStore;
 use crate::pbvh::Pbvh;
 use crate::sculpt::FalloffCurve;
@@ -27,32 +28,6 @@ fn push_undo(
             topo: topo.clone(),
             attrs: attrs.clone(),
         });
-    }
-}
-
-fn finalize_edit(
-    geom: &mut GeometryStore,
-    topo: &HalfEdgeMesh,
-    attrs: &mut AttributeStore,
-    pbvh: &mut Pbvh,
-    dirty: &mut DirtyTracker,
-) -> EditResult {
-    topo.extract_triangles(geom);
-    geom.recompute_normals_full();
-    geom.recompute_aabb();
-    attrs.resize_domains(
-        geom.vertex_count(),
-        topo.total_edge_slots(),
-        topo.total_face_slots(),
-        topo.total_corner_slots(),
-    );
-    pbvh.invalidate();
-    dirty.mark_all_dirty(geom.vertex_count() as u32);
-    EditResult {
-        vert_count: geom.vertex_count() as u32,
-        edge_count: topo.live_edge_count() as u32,
-        face_count: topo.live_face_count() as u32,
-        tri_count: geom.tri_count() as u32,
     }
 }
 
@@ -85,6 +60,7 @@ pub fn bisect_plane(
         };
     }
     push_undo("Bisect Plane", geom, &Some(topo.clone()), attrs, undo);
+    let mut carry = Carry::new(geom, Some(topo), attrs);
 
     let n = [plane_normal[0] / nlen, plane_normal[1] / nlen, plane_normal[2] / nlen];
     let eps = 1e-5f32;
@@ -94,9 +70,12 @@ pub fn bisect_plane(
             + (p[2] - plane_origin[2]) * n[2]
     };
 
+    let orig_vc = geom.vertex_count();
     let mut cut_verts: HashMap<(u32, u32), u32> = HashMap::new();
-    let mut new_faces: Vec<Vec<u32>> = Vec::with_capacity(topo.live_face_count() + 64);
-    let mut cut_segments: Vec<(u32, u32)> = Vec::new();
+    let mut new_faces: Vec<(Vec<u32>, u32)> = Vec::with_capacity(topo.live_face_count() + 64);
+    // The edges on the plane of the side that gets the cap: how many faces use each, the direction
+    // the last one runs in, and that face, or `NONE` if it lies in the plane as a whole.
+    let mut rim: HashMap<(u32, u32), (u32, (u32, u32), u32)> = HashMap::new();
     let mut ring = Vec::with_capacity(16);
 
     for f in topo.face_alive.iter_ones() {
@@ -107,7 +86,7 @@ pub fn bisect_plane(
         }
         let mut pos_poly: Vec<u32> = Vec::with_capacity(k + 2);
         let mut neg_poly: Vec<u32> = Vec::with_capacity(k + 2);
-        let mut cut_pair: Vec<u32> = Vec::new();
+        let mut in_plane = true;
 
         for i in 0..k {
             let v0 = ring[i];
@@ -116,6 +95,7 @@ pub fn bisect_plane(
             let p1 = geom.vertex_pos(v1);
             let d0 = signed_dist(p0);
             let d1 = signed_dist(p1);
+            in_plane &= d0.abs() <= eps;
 
             if d0 >= -eps {
                 pos_poly.push(v0);
@@ -132,91 +112,73 @@ pub fn bisect_plane(
                         p0[1] + (p1[1] - p0[1]) * t,
                         p0[2] + (p1[2] - p0[2]) * t,
                     ];
-                    geom.push_vertex(mp)
+                    let nv = geom.push_vertex(mp);
+                    carry.vert_between(nv, v0, v1, t);
+                    nv
                 });
                 pos_poly.push(mid_v);
                 neg_poly.push(mid_v);
-                cut_pair.push(mid_v);
             }
         }
 
         dedup_ring(&mut pos_poly);
         dedup_ring(&mut neg_poly);
 
+        if fill_cap && !(clear_inner && clear_outer) {
+            let side = if clear_outer { &neg_poly } else { &pos_poly };
+            for i in 0..if side.len() >= 3 { side.len() } else { 0 } {
+                let (v0, v1) = (side[i], side[(i + 1) % side.len()]);
+                let on_plane = |v: u32| v as usize >= orig_vc || signed_dist(geom.vertex_pos(v)).abs() <= eps;
+                if on_plane(v0) && on_plane(v1) {
+                    let used = rim.entry((v0.min(v1), v0.max(v1))).or_insert((0, (v0, v1), f));
+                    used.0 += 1;
+                    if in_plane {
+                        used.2 = NONE;
+                    }
+                }
+            }
+        }
+        // A face that lies in the plane is on both sides, but there is only one of it.
+        let twice = in_plane && !clear_outer && !clear_inner;
         if pos_poly.len() >= 3 && !clear_outer {
-            new_faces.push(pos_poly);
+            new_faces.push((pos_poly, f));
         }
-        if neg_poly.len() >= 3 && !clear_inner {
-            new_faces.push(neg_poly);
-        }
-        if fill_cap && cut_pair.len() == 2 && cut_pair[0] != cut_pair[1] {
-            cut_segments.push((cut_pair[0], cut_pair[1]));
+        if neg_poly.len() >= 3 && !clear_inner && !twice {
+            new_faces.push((neg_poly, f));
         }
     }
 
-    // Reconstruct cap polygon(s) from cut segments when `fill_cap` is requested.
-    if fill_cap && cut_segments.len() >= 3 {
-        let mut adj: HashMap<u32, Vec<u32>> = HashMap::new();
-        for &(a, b) in &cut_segments {
-            adj.entry(a).or_default().push(b);
-            adj.entry(b).or_default().push(a);
-        }
-        let mut visited = HashSet::new();
-        for &start in adj.keys() {
-            if visited.contains(&start) {
-                continue;
-            }
-            let mut cap_loop = vec![start];
-            visited.insert(start);
-            let mut cur = start;
-            loop {
-                let next = adj
-                    .get(&cur)
-                    .and_then(|nbs| nbs.iter().copied().find(|v| !visited.contains(v)));
-                match next {
-                    Some(nv) => {
-                        visited.insert(nv);
-                        cap_loop.push(nv);
-                        cur = nv;
-                    }
-                    None => break,
-                }
-            }
-            if cap_loop.len() >= 3 {
-                // Ensure cap normal aligns with cleared side (outward).
-                let cap_n = compute_poly_normal(geom, &cap_loop);
-                let dot = cap_n[0] * n[0] + cap_n[1] * n[1] + cap_n[2] * n[2];
-                let want_pos = clear_outer && !clear_inner;
-                if (want_pos && dot < 0.0) || (!want_pos && dot > 0.0) {
-                    cap_loop.reverse();
-                }
-                new_faces.push(cap_loop);
-            }
-        }
+    // The cap runs against the faces that end at the plane, so it faces the cleared side.
+    let open: HashMap<(u32, u32), u32> =
+        rim.into_values().filter(|&(uses, _, f)| uses == 1 && f != NONE).map(|(_, (a, b), f)| ((b, a), f)).collect();
+    for cap in crate::edit_b5::stitch_boundary_loops(&open.keys().copied().collect()) {
+        let beside = open[&(cap[0], cap[1])];
+        new_faces.push((cap, beside));
     }
 
     // Compact only vertices referenced by surviving faces so cleared halves leave zero orphans!
     let mut remap = vec![NONE; geom.vertex_count()];
     let mut compact_geom = GeometryStore::with_capacity(geom.vertex_count(), new_faces.len() * 2);
     let mut compact_topo = HalfEdgeMesh::new(0);
-    for poly in &new_faces {
-        if poly.len() < 3 {
-            continue;
-        }
+    let mut kept = Vec::with_capacity(geom.vertex_count());
+    for (poly, _) in &new_faces {
         let mut mapped = Vec::with_capacity(poly.len());
         for &v in poly {
             let vi = v as usize;
             if remap[vi] == NONE {
                 remap[vi] = compact_geom.push_vertex(geom.vertex_pos(v));
                 let _ = compact_topo.add_vertex();
+                kept.push(v);
             }
             mapped.push(remap[vi]);
         }
         compact_topo.add_face(&mapped);
     }
+    carry.keep_verts(&kept);
+    carry.faces_from(new_faces.into_iter().map(|(_, f)| f).collect());
     *geom = compact_geom;
     *topo = compact_topo;
-    finalize_edit(geom, topo, attrs, pbvh, dirty)
+    finish_topo_edit(geom, topo, attrs, pbvh, dirty, carry)
 }
 
 /// Solidifies (shells) the mesh by extruding a thickness copy along vertex normals and stitching all open rims.
@@ -239,6 +201,7 @@ pub fn solidify(
         };
     }
     push_undo("Solidify", geom, &Some(topo.clone()), attrs, undo);
+    let mut carry = Carry::new(geom, Some(topo), attrs);
     geom.recompute_normals_full();
 
     let orig_vc = geom.vertex_count();
@@ -260,12 +223,13 @@ pub fn solidify(
         ]);
         let topo_nv = topo.add_vertex();
         debug_assert_eq!(nv, topo_nv);
+        carry.vert(nv, &[(v as u32, 1.0)]);
         inner_map[v] = nv;
     }
 
     // Collect existing face loops and open boundary half-edges BEFORE adding new faces.
-    let mut orig_faces: Vec<Vec<u32>> = Vec::with_capacity(topo.live_face_count());
-    let mut boundary_edges: Vec<(u32, u32)> = Vec::new();
+    let mut orig_faces: Vec<(Vec<u32>, u32)> = Vec::with_capacity(topo.live_face_count());
+    let mut boundary_edges: Vec<(u32, u32, u32)> = Vec::new();
     let mut ring = Vec::with_capacity(8);
 
     for f in topo.face_alive.iter_ones() {
@@ -277,30 +241,27 @@ pub fn solidify(
             if let Some(eid) = topo.find_edge(v0, v1)
                 && topo.edge_radial_count(eid) == 1
             {
-                boundary_edges.push((v0, v1));
+                boundary_edges.push((v0, v1, f));
             }
         }
-        orig_faces.push(ring.clone());
+        orig_faces.push((ring.clone(), f));
     }
 
     // Add reversed inner shell faces.
-    for poly in &orig_faces {
+    for (poly, f) in &orig_faces {
         let rev: Vec<u32> = poly.iter().rev().map(|&v| inner_map[v as usize]).collect();
-        topo.add_face(&rev);
+        carry.face(topo.add_face(&rev), *f);
     }
 
     // Stitch boundary rims with clean quads.
-    for (v0, v1) in boundary_edges {
+    for (v0, v1, f) in boundary_edges {
         let iv0 = inner_map[v0 as usize];
         let iv1 = inner_map[v1 as usize];
-        if thickness > 0.0 {
-            topo.add_face(&[v1, v0, iv0, iv1]);
-        } else {
-            topo.add_face(&[v0, v1, iv1, iv0]);
-        }
+        let rim = if thickness > 0.0 { [v1, v0, iv0, iv1] } else { [v0, v1, iv1, iv0] };
+        carry.face(topo.add_face(&rim), f);
     }
 
-    finalize_edit(geom, topo, attrs, pbvh, dirty)
+    finish_topo_edit(geom, topo, attrs, pbvh, dirty, carry)
 }
 
 /// Mirrors the mesh across axis `0=X, 1=Y, 2=Z`, optionally bisecting the negative side first and welding seam vertices.
@@ -333,6 +294,7 @@ pub fn mirror_mesh(
         bisect_plane(geom, topo, attrs, pbvh, dirty, None, [0.0; 3], normal, true, false, false);
     }
 
+    let mut carry = Carry::new(geom, Some(topo), attrs);
     let orig_vc = geom.vertex_count();
     let mut mirror_map = vec![NONE; orig_vc];
     for v in 0..orig_vc {
@@ -345,27 +307,33 @@ pub fn mirror_mesh(
             p[ax] = -p[ax];
             let nv = geom.push_vertex(p);
             let _ = topo.add_vertex();
+            carry.vert(nv, &[(v as u32, 1.0)]);
             mirror_map[v] = nv;
         }
     }
 
-    let mut orig_faces: Vec<Vec<u32>> = Vec::with_capacity(topo.live_face_count());
+    let mut orig_faces: Vec<(Vec<u32>, u32)> = Vec::with_capacity(topo.live_face_count());
     let mut ring = Vec::with_capacity(8);
     for f in topo.face_alive.iter_ones() {
         topo.face_vertices(f, &mut ring);
-        orig_faces.push(ring.clone());
+        orig_faces.push((ring.clone(), f));
     }
 
-    for poly in &orig_faces {
+    for (poly, f) in &orig_faces {
         if poly.iter().all(|&v| mirror_map[v as usize] == v) {
             continue;
         }
         // Flip winding on mirrored side so normals stay outward!
         let mirrored: Vec<u32> = poly.iter().rev().map(|&v| mirror_map[v as usize]).collect();
-        topo.add_face(&mirrored);
+        carry.face(topo.add_face(&mirrored), *f);
     }
 
-    finalize_edit(geom, topo, attrs, pbvh, dirty)
+    finish_topo_edit(geom, topo, attrs, pbvh, dirty, carry)
+}
+
+/// A face on the edge from `a` to `b`, or [`NONE`].
+fn face_beside(topo: &HalfEdgeMesh, a: u32, b: u32) -> u32 {
+    topo.find_edge(a, b).map_or(NONE, |e| topo.edge_incident_faces(e).0)
 }
 
 /// Bridges two ordered vertex loops (`loop_a`, `loop_b`) of equal length with `segments` intermediate quad rings,
@@ -391,6 +359,7 @@ pub fn bridge_edge_loops(
         };
     }
     push_undo("Bridge Edge Loops", geom, &Some(topo.clone()), attrs, undo);
+    let mut carry = Carry::new(geom, Some(topo), attrs);
 
     // Find optimal cyclic shift & direction on `loop_b` minimizing total squared bridge edge length.
     let mut best_cost = f32::INFINITY;
@@ -438,22 +407,24 @@ pub fn bridge_edge_loops(
                 pa[2] + (pb[2] - pa[2]) * t,
             ]);
             let _ = topo.add_vertex();
+            carry.vert_between(nv, loop_a[i], aligned_b[i], t);
             mid_ring.push(nv);
         }
         rings.push(mid_ring);
     }
     rings.push(aligned_b);
 
+    let beside: Vec<u32> = (0..k).map(|i| face_beside(topo, loop_a[i], loop_a[(i + 1) % k])).collect();
     for s in 0..segs {
         let r0 = &rings[s];
         let r1 = &rings[s + 1];
         for i in 0..k {
             let ni = (i + 1) % k;
-            topo.add_face(&[r0[i], r0[ni], r1[ni], r1[i]]);
+            carry.face(topo.add_face(&[r0[i], r0[ni], r1[ni], r1[i]]), beside[i]);
         }
     }
 
-    finalize_edit(geom, topo, attrs, pbvh, dirty)
+    finish_topo_edit(geom, topo, attrs, pbvh, dirty, carry)
 }
 
 /// Automatically extracts two disjoint edge loops from `attrs.edge_select` (or open boundary loops
@@ -550,6 +521,7 @@ pub fn bridge_selected_edge_loops(
     }
 
     push_undo("Bridge Edge Loops", geom, &Some(topo.clone()), attrs, undo);
+    let mut carry = Carry::new(geom, Some(topo), attrs);
     let (la, lb) = if loops[ia].len() >= loops[ib].len() {
         (&loops[ia], &loops[ib])
     } else {
@@ -574,14 +546,12 @@ pub fn bridge_selected_edge_loops(
         let next_j = ((i + 1) * kb / ka) % kb;
         let b0 = lb[(best_b + prev_j) % kb];
         let b1 = lb[(best_b + next_j) % kb];
-        if b0 == b1 {
-            topo.add_face(&[la[i], la[ni], b0]);
-        } else {
-            topo.add_face(&[la[i], la[ni], b1, b0]);
-        }
+        let beside = face_beside(topo, la[i], la[ni]);
+        let nf = if b0 == b1 { topo.add_face(&[la[i], la[ni], b0]) } else { topo.add_face(&[la[i], la[ni], b1, b0]) };
+        carry.face(nf, beside);
         prev_j = next_j;
     }
-    finalize_edit(geom, topo, attrs, pbvh, dirty)
+    finish_topo_edit(geom, topo, attrs, pbvh, dirty, carry)
 }
 
 /// Converts coplanar adjacent triangle pairs into clean quads (`max_angle_rad` = max dihedral normal angle).
@@ -595,6 +565,7 @@ pub fn tris_to_quads(
     max_angle_rad: f32,
 ) -> EditResult {
     push_undo("Tris to Quads", geom, &Some(topo.clone()), attrs, undo);
+    let mut carry = Carry::new(geom, Some(topo), attrs);
     let (_, _, _, fnx, fny, fnz) = topo.compute_face_centroids_normals(geom);
     let cos_limit = max_angle_rad.cos();
 
@@ -631,7 +602,7 @@ pub fn tris_to_quads(
     let mut consumed = HashSet::new();
     let mut r0 = Vec::with_capacity(4);
     let mut r1 = Vec::with_capacity(4);
-    let mut quads_to_add: Vec<([u32; 4], u32)> = Vec::new();
+    let mut quads_to_add: Vec<([u32; 4], u32, [u32; 2])> = Vec::new();
     let mut faces_to_delete: Vec<u32> = Vec::new();
 
     for (_, e, f0, f1) in candidates {
@@ -670,30 +641,26 @@ pub fn tris_to_quads(
         consumed.insert(f1);
         faces_to_delete.push(f0);
         faces_to_delete.push(f1);
-        quads_to_add.push((quad, smooth_val));
+        quads_to_add.push((quad, smooth_val, [f0, f1]));
     }
 
     for f in faces_to_delete {
         topo.delete_face(f);
     }
     let mut added_smooth: Vec<(u32, u32)> = Vec::with_capacity(quads_to_add.len());
-    for (q, smooth_val) in quads_to_add {
+    for (q, smooth_val, from) in quads_to_add {
         let nf = topo.add_face(&q);
+        carry.face_joining(nf, &from);
         added_smooth.push((nf, smooth_val));
     }
 
-    let res = finalize_edit(geom, topo, attrs, pbvh, dirty);
-    if let Some(mut fs) = old_face_smooth {
-        fs.resize(topo.total_face_slots(), 1);
-        for (nf, sv) in added_smooth {
-            if (nf as usize) < fs.len() {
-                fs[nf as usize] = sv;
-            }
+    let res = finish_topo_edit(geom, topo, attrs, pbvh, dirty, carry);
+    if old_face_smooth.is_some()
+        && let Some(crate::attr::AttrColumn::U32(smooth)) = attrs.get_mut(crate::attr::AttrDomain::Face, "face_smooth")
+    {
+        for (nf, value) in added_smooth {
+            smooth[nf as usize] = value;
         }
-        attrs.columns.insert(
-            (crate::attr::AttrDomain::Face, "face_smooth".to_string()),
-            crate::attr::AttrColumn::U32(fs),
-        );
     }
     res
 }
@@ -722,6 +689,7 @@ pub fn poke_selected_faces(
         };
     }
     push_undo("Poke Faces", geom, &Some(topo.clone()), attrs, undo);
+    let mut carry = Carry::new(geom, Some(topo), attrs);
     let (fcx, fcy, fcz, fnx, fny, fnz) = topo.compute_face_centroids_normals(geom);
     let mut ring = Vec::with_capacity(16);
 
@@ -738,14 +706,14 @@ pub fn poke_selected_faces(
             fcz[fi] + fnz[fi] * offset,
         ]);
         let _ = topo.add_vertex();
-        let poly = ring.clone();
+        carry.vert_amid(center_v, &ring);
         topo.delete_face(f);
         for i in 0..k {
-            topo.add_face(&[poly[i], poly[(i + 1) % k], center_v]);
+            carry.face(topo.add_face(&[ring[i], ring[(i + 1) % k], center_v]), f);
         }
     }
     attrs.face_select.clear_all();
-    finalize_edit(geom, topo, attrs, pbvh, dirty)
+    finish_topo_edit(geom, topo, attrs, pbvh, dirty, carry)
 }
 
 /// Flips face winding of all selected faces (or all faces if none selected) and recomputes normals.
@@ -758,28 +726,22 @@ pub fn flip_normals(
     undo: Option<&mut UndoStack>,
 ) -> EditResult {
     push_undo("Flip Normals", geom, &Some(topo.clone()), attrs, undo);
-    let mut targets: Vec<u32> = attrs
-        .face_select
-        .iter_ones()
-        .filter(|&f| topo.face_alive.get(f as usize))
-        .collect();
-    if targets.is_empty() {
-        targets = topo.face_alive.iter_ones().collect();
-    }
-    let mut loops = Vec::with_capacity(targets.len());
+    let mut carry = Carry::new(geom, Some(topo), attrs);
+    let some = attrs.face_select.iter_ones().any(|f| topo.face_alive.get(f as usize));
+    let mut flipped = HalfEdgeMesh::new(geom.vertex_count());
+    let mut from = Vec::with_capacity(topo.live_face_count());
     let mut ring = Vec::with_capacity(8);
-    for &f in &targets {
+    for f in topo.face_alive.iter_ones() {
         topo.face_vertices(f, &mut ring);
-        ring.reverse();
-        loops.push(ring.clone());
+        if !some || attrs.face_select.get(f as usize) {
+            ring.reverse();
+        }
+        flipped.add_face(&ring);
+        from.push(f);
     }
-    for f in targets {
-        topo.delete_face(f);
-    }
-    for poly in loops {
-        topo.add_face(&poly);
-    }
-    finalize_edit(geom, topo, attrs, pbvh, dirty)
+    carry.faces_from(from);
+    *topo = flipped;
+    finish_topo_edit(geom, topo, attrs, pbvh, dirty, carry)
 }
 
 /// Unifies winding across connected face shells via BFS and ensures outward orientation via signed volume!
@@ -792,8 +754,9 @@ pub fn recalculate_normals_outside(
     undo: Option<&mut UndoStack>,
 ) -> EditResult {
     push_undo("Recalculate Normals Outside", geom, &Some(topo.clone()), attrs, undo);
+    let mut carry = Carry::new(geom, Some(topo), attrs);
     let mut visited = HashSet::new();
-    let mut oriented_loops: Vec<Vec<u32>> = Vec::with_capacity(topo.live_face_count());
+    let mut oriented_loops: Vec<(u32, Vec<u32>)> = Vec::with_capacity(topo.live_face_count());
     let mut ring = Vec::with_capacity(8);
 
     // Build face adjacency via undirected edges with directed edge check.
@@ -859,16 +822,18 @@ pub fn recalculate_normals_outside(
             if flip {
                 poly.reverse();
             }
-            oriented_loops.push(poly);
+            oriented_loops.push((f, poly));
         }
     }
 
     let mut new_topo = HalfEdgeMesh::new(geom.vertex_count());
-    for poly in oriented_loops {
-        new_topo.add_face(&poly);
+    oriented_loops.sort_unstable_by_key(|&(f, _)| f);
+    for (_, poly) in &oriented_loops {
+        new_topo.add_face(poly);
     }
+    carry.faces_from(oriented_loops.into_iter().map(|(f, _)| f).collect());
     *topo = new_topo;
-    finalize_edit(geom, topo, attrs, pbvh, dirty)
+    finish_topo_edit(geom, topo, attrs, pbvh, dirty, carry)
 }
 
 /// Applies a 4x4 column-major transform matrix to selected vertices in true O(touched)
@@ -1330,20 +1295,4 @@ fn dedup_ring(ring: &mut Vec<u32>) {
     if ring.len() >= 2 && ring.first() == ring.last() {
         ring.pop();
     }
-}
-
-fn compute_poly_normal(geom: &GeometryStore, poly: &[u32]) -> [f32; 3] {
-    let mut nx = 0.0f32;
-    let mut ny = 0.0f32;
-    let mut nz = 0.0f32;
-    let k = poly.len();
-    for i in 0..k {
-        let p0 = geom.vertex_pos(poly[i]);
-        let p1 = geom.vertex_pos(poly[(i + 1) % k]);
-        nx += (p0[1] - p1[1]) * (p0[2] + p1[2]);
-        ny += (p0[2] - p1[2]) * (p0[0] + p1[0]);
-        nz += (p0[0] - p1[0]) * (p0[1] + p1[1]);
-    }
-    let len = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-12);
-    [nx / len, ny / len, nz / len]
 }

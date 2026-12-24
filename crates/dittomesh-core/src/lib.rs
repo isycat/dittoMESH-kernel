@@ -2,9 +2,11 @@
 
 pub mod animation;
 pub mod attr;
+mod bevel;
 pub mod bitset;
 pub mod boolean;
 pub mod cad_bridge;
+mod carry;
 pub mod curves;
 pub mod data_transfer;
 pub mod decimate;
@@ -66,6 +68,10 @@ pub mod selection;
 pub mod shapekeys;
 pub mod skin;
 mod skin_rest;
+#[cfg(test)]
+mod edit_attr_tests;
+#[cfg(test)]
+mod edit_shape_tests;
 #[cfg(test)]
 mod posed_edit_tests;
 pub mod subdiv;

@@ -877,6 +877,7 @@ impl Mesh {
     // --- Mesh Editing ---
 
     pub fn subdivide_catmull_clark(&mut self, levels: u32) -> EditResult {
+        self.ensure_topology();
         self.ray_bvh.invalidate();
         subdiv::subdivide_catmull_clark_fast(
             &mut self.geom,
@@ -892,6 +893,7 @@ impl Mesh {
     /// Exact shape-preserving linear / simple subdivision (splits every face at exact edge/face midpoints
     /// without rounding or shrinking the mesh — a Cube stays a sharp Cube!).
     pub fn subdivide_simple(&mut self, levels: u32) -> EditResult {
+        self.ensure_topology();
         self.ray_bvh.invalidate();
         subdiv::subdivide_simple(
             &mut self.geom,

@@ -12,68 +12,14 @@ use std::collections::{HashMap, HashSet};
 
 use crate::attr::{AttrColumn, AttrDomain, AttributeStore, semantic};
 use crate::boolean::{self, BooleanOp};
+use crate::carry::Carry;
 use crate::dirty::DirtyTracker;
 use crate::edit::EditResult;
+use crate::edit_b5::{extract_polys, rebuild_from_polys};
 use crate::geometry::GeometryStore;
 use crate::pbvh::Pbvh;
 use crate::topology::HalfEdgeMesh;
 use crate::undo::{UndoEntry, UndoStack};
-
-fn rebuild_from_polys(
-    geom: &mut GeometryStore,
-    topo: &mut HalfEdgeMesh,
-    attrs: &mut AttributeStore,
-    pbvh: &mut Pbvh,
-    dirty: &mut DirtyTracker,
-    positions: Vec<[f32; 3]>,
-    polys: Vec<Vec<u32>>,
-) -> EditResult {
-    let mut ng = GeometryStore::with_capacity(positions.len(), polys.len() * 2);
-    for p in positions {
-        ng.push_vertex(p);
-    }
-    let mut offsets = Vec::with_capacity(polys.len() + 1);
-    let mut corners = Vec::new();
-    offsets.push(0);
-    for poly in &polys {
-        if poly.len() < 3 {
-            continue;
-        }
-        corners.extend_from_slice(poly);
-        offsets.push(corners.len() as u32);
-    }
-    let nt = HalfEdgeMesh::from_polygons(ng.vertex_count(), &offsets, &corners);
-    nt.extract_triangles(&mut ng);
-    ng.recompute_normals_full();
-    ng.recompute_aabb();
-    let res = EditResult {
-        vert_count: ng.vertex_count() as u32,
-        edge_count: nt.live_edge_count() as u32,
-        face_count: nt.live_face_count() as u32,
-        tri_count: ng.tri_count() as u32,
-    };
-    attrs.resize_domains(ng.vertex_count(), nt.total_edge_slots(), nt.total_face_slots(), nt.total_corner_slots());
-    *geom = ng;
-    *topo = nt;
-    pbvh.invalidate();
-    dirty.mark_all_dirty(res.vert_count);
-    res
-}
-
-fn extract_polys(geom: &GeometryStore, topo: &HalfEdgeMesh) -> (Vec<[f32; 3]>, Vec<Vec<u32>>) {
-    let positions: Vec<[f32; 3]> = (0..geom.vertex_count())
-        .map(|v| [geom.px[v], geom.py[v], geom.pz[v]])
-        .collect();
-    let mut polys = Vec::with_capacity(topo.live_face_count());
-    let mut ring = Vec::with_capacity(8);
-    for f in topo.face_alive.iter_ones() {
-        topo.face_vertices(f, &mut ring);
-        if ring.len() >= 3 {
-            polys.push(ring.clone());
-        }
-    }
-    (positions, polys)
-}
 
 #[inline]
 fn poly_normal(pos: &[[f32; 3]], poly: &[u32]) -> [f32; 3] {
@@ -199,7 +145,7 @@ pub fn shrink_fatten(
 
     let mut scale_per_v = vec![1.0f32; geom.vertex_count()];
     if offset_even {
-        let (positions, polys) = extract_polys(geom, topo);
+        let (positions, polys, _) = extract_polys(geom, topo);
         let mut dot_sum = vec![0.0f32; geom.vertex_count()];
         let mut dot_cnt = vec![0u32; geom.vertex_count()];
         for poly in &polys {
@@ -461,7 +407,9 @@ pub fn offset_edge_loop_slide(
     }
 
     let t = factor.clamp(0.05, 0.95);
-    let (mut positions, polys) = extract_polys(geom, topo);
+    let (mut positions, polys, faces) = extract_polys(geom, topo);
+    let mut carry = Carry::new(geom, Some(topo), attrs);
+    let mut from = Vec::with_capacity(faces.len());
     let mut split_cache: HashMap<(u32, u32), u32> = HashMap::new();
     let mut get_split = |positions: &mut Vec<[f32; 3]>, from: u32, to: u32| -> u32 {
         *split_cache.entry((from, to)).or_insert_with(|| {
@@ -469,12 +417,13 @@ pub fn offset_edge_loop_slide(
             let b = positions[to as usize];
             let id = positions.len() as u32;
             positions.push([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]);
+            carry.vert_between(id, from, to, t);
             id
         })
     };
 
     let mut new_polys = Vec::with_capacity(polys.len() * 2);
-    for poly in polys {
+    for (poly, f) in polys.into_iter().zip(faces) {
         let n = poly.len();
         if n == 4 {
             let mut hit_side = None;
@@ -496,13 +445,16 @@ pub fn offset_edge_loop_slide(
                 let mb = get_split(&mut positions, b, c);
                 new_polys.push(vec![a, b, mb, ma]);
                 new_polys.push(vec![ma, mb, c, d]);
+                from.extend([f, f]);
                 continue;
             }
         }
         new_polys.push(poly);
+        from.push(f);
     }
 
-    rebuild_from_polys(geom, topo, attrs, pbvh, dirty, positions, new_polys)
+    carry.faces_from(from);
+    rebuild_from_polys(geom, topo, attrs, pbvh, dirty, positions, new_polys, carry)
 }
 
 // ============================================================================
@@ -528,25 +480,29 @@ pub fn edit_solidify_faces(
         });
     }
 
-    let (mut positions, polys) = extract_polys(geom, topo);
+    let (mut positions, polys, faces) = extract_polys(geom, topo);
+    let mut carry = Carry::new(geom, Some(topo), attrs);
+    let mut from = Vec::with_capacity(faces.len());
     let has_sel = attrs.face_select.count_ones() > 0;
     let mut target_faces = Vec::new();
     let mut other_faces = Vec::new();
-    for (fi, poly) in polys.into_iter().enumerate() {
-        if !has_sel || attrs.face_select.get(fi) {
-            target_faces.push(poly);
+    for (poly, f) in polys.into_iter().zip(faces) {
+        if !has_sel || attrs.face_select.get(f as usize) {
+            target_faces.push((poly, f));
         } else {
             other_faces.push(poly);
+            from.push(f);
         }
     }
     if target_faces.is_empty() {
-        return rebuild_from_polys(geom, topo, attrs, pbvh, dirty, positions, other_faces);
+        carry.faces_from(from);
+        return rebuild_from_polys(geom, topo, attrs, pbvh, dirty, positions, other_faces, carry);
     }
 
     // Collect boundary edges of target region & duplicate target vertices.
     let mut edge_cnt: HashMap<(u32, u32), u32> = HashMap::new();
     let mut used_verts = HashSet::new();
-    for poly in &target_faces {
+    for (poly, _) in &target_faces {
         for i in 0..poly.len() {
             let a = poly[i];
             let b = poly[(i + 1) % poly.len()];
@@ -565,11 +521,12 @@ pub fn edit_solidify_faces(
             positions[vu][1] + geom.ny[vu] * thickness,
             positions[vu][2] + geom.nz[vu] * thickness,
         ]);
+        carry.vert(id, &[(v, 1.0)]);
         dup_map.insert(v, id);
     }
 
     let mut out_polys = other_faces;
-    for poly in &target_faces {
+    for (poly, f) in &target_faces {
         // Original face (reversed if thickness > 0 so normals point outward)
         let mut orig = poly.clone();
         if thickness > 0.0 {
@@ -597,9 +554,11 @@ pub fn edit_solidify_faces(
                 }
             }
         }
+        from.resize(out_polys.len(), *f);
     }
 
-    rebuild_from_polys(geom, topo, attrs, pbvh, dirty, positions, out_polys)
+    carry.faces_from(from);
+    rebuild_from_polys(geom, topo, attrs, pbvh, dirty, positions, out_polys, carry)
 }
 
 /// Blender Edit Mode **Wireframe Faces**: replaces selected (or all) faces with hollow beveled frames
@@ -623,15 +582,18 @@ pub fn edit_wireframe_faces(
         });
     }
 
-    let (mut positions, polys) = extract_polys(geom, topo);
+    let (mut positions, polys, faces) = extract_polys(geom, topo);
+    let mut carry = Carry::new(geom, Some(topo), attrs);
+    let mut from = Vec::with_capacity(faces.len());
     let has_sel = attrs.face_select.count_ones() > 0;
     let mut out_polys = Vec::new();
     let inset_t = thickness.clamp(0.02, 0.45);
     let half_d = depth * 0.5;
 
-    for (fi, poly) in polys.into_iter().enumerate() {
-        if has_sel && !attrs.face_select.get(fi) {
+    for (poly, f) in polys.into_iter().zip(faces) {
+        if has_sel && !attrs.face_select.get(f as usize) {
             out_polys.push(poly);
+            from.push(f);
             continue;
         }
         let n = poly.len();
@@ -661,6 +623,10 @@ pub fn edit_wireframe_faces(
             positions.push([p[0] - fnm[0] * half_d, p[1] - fnm[1] * half_d, p[2] - fnm[2] * half_d]);
             let ib = positions.len() as u32;
             positions.push([inp[0] - fnm[0] * half_d, inp[1] - fnm[1] * half_d, inp[2] - fnm[2] * half_d]);
+            let inner: Vec<(u32, f32)> = poly.iter().map(|&o| (o, inset_t * inv + if o == v { 1.0 - inset_t } else { 0.0 })).collect();
+            for (id, parts) in [(ot, &[(v, 1.0)][..]), (it, &inner), (ob, &[(v, 1.0)]), (ib, &inner)] {
+                carry.vert(id, parts);
+            }
             outer_top.push(ot);
             inner_top.push(it);
             outer_bot.push(ob);
@@ -680,9 +646,11 @@ pub fn edit_wireframe_faces(
                 out_polys.push(vec![outer_top[j], outer_top[i], outer_bot[i], outer_bot[j]]);
             }
         }
+        from.resize(out_polys.len(), f);
     }
 
-    rebuild_from_polys(geom, topo, attrs, pbvh, dirty, positions, out_polys)
+    carry.faces_from(from);
+    rebuild_from_polys(geom, topo, attrs, pbvh, dirty, positions, out_polys, carry)
 }
 
 // ============================================================================

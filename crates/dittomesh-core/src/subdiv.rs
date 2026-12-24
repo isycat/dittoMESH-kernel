@@ -10,6 +10,8 @@
 //!    (1.18 MB) allocations and avoiding single-threaded zero-fills!
 
 use crate::attr::{AttrColumn, AttrDomain, AttributeStore, semantic};
+use crate::bitset::BitSet;
+use crate::carry::{Carry, Weights};
 use crate::dirty::DirtyTracker;
 use crate::edit::EditResult;
 use crate::geometry::{Aabb, GeometryStore};
@@ -63,8 +65,11 @@ pub fn subdivide_catmull_clark_fast(
         });
     }
 
+    let mut carry = Carry::new(geom, topo.as_ref(), attrs);
+    let cage;
     let (mut flat, remaining_levels) = if let Some(t) = topo.as_ref() {
         let all_quads = t.face_alive.iter_ones().all(|f| t.face_vert_count[f as usize] == 4);
+        cage = Cage::of(geom, Some(t), &carry, all_quads);
         if all_quads && t.live_face_count() > 0 {
             (build_flat_quads_from_pure_quad_topo(geom, t, attrs), levels)
         } else {
@@ -72,6 +77,7 @@ pub fn subdivide_catmull_clark_fast(
         }
     } else {
         let tmp_topo = HalfEdgeMesh::from_triangles(geom.vertex_count(), &geom.tri_indices);
+        cage = Cage::of(geom, None, &carry, false);
         (refine_general_level0_to_quads(geom, &tmp_topo, attrs), levels - 1)
     };
 
@@ -85,8 +91,10 @@ pub fn subdivide_catmull_clark_fast(
         let (new_geom, total_edges, final_qc) = refine_closed_quad_patches(&flat, remaining_levels);
         let vc = new_geom.vertex_count();
         let tc = new_geom.tri_count();
-        *topo = None;
-        attrs.resize_domains(vc, total_edges, final_qc, final_qc * 4);
+        cage.fill(&mut carry, &new_geom, remaining_levels, Order::Rows);
+        // The topology is left to be built when it is needed, unless edges have values to keep.
+        *topo = carry.has_edges().then(|| topology_of_quads(&new_geom));
+        carry.finish(&new_geom, topo.as_ref(), attrs);
         *geom = new_geom;
         pbvh.invalidate();
         dirty.mark_all_dirty(vc as u32);
@@ -110,8 +118,10 @@ pub fn subdivide_catmull_clark_fast(
         let (new_geom, total_edges, final_qc) = refine_flat_quads_final_fused(flat);
         let vc = new_geom.vertex_count();
         let tc = new_geom.tri_count();
-        *topo = None;
-        attrs.resize_domains(vc, total_edges, final_qc, final_qc * 4);
+        cage.fill(&mut carry, &new_geom, remaining_levels, Order::Corners);
+        // The topology is left to be built when it is needed, unless edges have values to keep.
+        *topo = carry.has_edges().then(|| topology_of_quads(&new_geom));
+        carry.finish(&new_geom, topo.as_ref(), attrs);
         *geom = new_geom;
         pbvh.invalidate();
         dirty.mark_all_dirty(vc as u32);
@@ -196,7 +206,8 @@ pub fn subdivide_catmull_clark_fast(
         offsets.push((q * 4) as u32);
     }
     let t = HalfEdgeMesh::from_polygons(vc, &offsets, &flat.quads);
-    attrs.resize_domains(vc, t.total_edge_slots(), t.total_face_slots(), t.total_corner_slots());
+    cage.fill(&mut carry, &new_geom, remaining_levels, Order::Corners);
+    carry.finish(&new_geom, Some(&t), attrs);
     *topo = Some(t);
 
     *geom = new_geom;
@@ -209,6 +220,119 @@ pub fn subdivide_catmull_clark_fast(
         face_count: qc as u32,
         tri_count: tc as u32,
     }
+}
+
+/// How the quads that one quad of the cage is split into are numbered.
+#[derive(Clone, Copy)]
+enum Order {
+    /// Level by level, by the corner they are at.
+    Corners,
+    /// Row by row.
+    Rows,
+}
+
+/// The quads that the refinement starts from, as mixes of the vertices of the mesh.
+#[derive(Default)]
+struct Cage {
+    quads: Vec<(u32, [Weights; 4])>,
+}
+
+impl Cage {
+    /// `whole` if the faces are quads that are taken as they are, not split at their corners first.
+    fn of(geom: &GeometryStore, topo: Option<&HalfEdgeMesh>, carry: &Carry, whole: bool) -> Self {
+        let mut quads = Vec::new();
+        if !carry.is_active() {
+            return Self { quads };
+        }
+        let mut add = |f: u32, ring: &[u32]| {
+            let k = ring.len();
+            if whole {
+                quads.push((f, [0, 1, 2, 3].map(|i| vec![(ring[i], 1.0)])));
+                return;
+            }
+            let middle: Weights = ring.iter().map(|&v| (v, 1.0 / k as f32)).collect();
+            for i in 0..k {
+                let half = |a: usize, b: usize| vec![(ring[a], 0.5), (ring[b], 0.5)];
+                quads.push((f, [vec![(ring[i], 1.0)], half(i, (i + 1) % k), middle.clone(), half((i + k - 1) % k, i)]));
+            }
+        };
+        if let Some(topo) = topo {
+            let mut ring = Vec::with_capacity(8);
+            for f in topo.face_alive.iter_ones() {
+                topo.face_vertices(f, &mut ring);
+                add(f, &ring);
+            }
+        } else {
+            for (t, tri) in geom.tri_indices.chunks_exact(3).enumerate() {
+                add(geom.tri_to_face.get(t).copied().unwrap_or(t as u32), tri);
+            }
+        }
+        Self { quads }
+    }
+
+    /// Tells `carry` where the vertices and faces of `geom` come from, after `levels` refinements of the cage.
+    fn fill(&self, carry: &mut Carry, geom: &GeometryStore, levels: u32, order: Order) {
+        if !carry.is_active() {
+            return;
+        }
+        let places = places(levels, order);
+        let mut done = BitSet::new(geom.vertex_count());
+        let mut verts: Vec<Weights> = vec![Weights::new(); geom.vertex_count()];
+        let mut faces = Vec::with_capacity(self.quads.len() * places.len());
+        for (q, (face, corners)) in self.quads.iter().enumerate() {
+            for (i, place) in places.iter().enumerate() {
+                let t = (q * places.len() + i) * 6;
+                let ring = [geom.tri_indices[t], geom.tri_indices[t + 1], geom.tri_indices[t + 2], geom.tri_indices[t + 5]];
+                faces.push(*face);
+                for (&v, &[x, y]) in ring.iter().zip(place) {
+                    if done.get(v as usize) {
+                        continue;
+                    }
+                    done.set(v as usize, true);
+                    let parts = &mut verts[v as usize];
+                    for (corner, part) in corners.iter().zip([(1.0 - x) * (1.0 - y), x * (1.0 - y), x * y, (1.0 - x) * y]) {
+                        for &(old, weight) in corner.iter().filter(|_| part > 0.0) {
+                            match parts.iter_mut().find(|(have, _)| *have == old) {
+                                Some((_, sum)) => *sum += weight * part,
+                                None => parts.push((old, weight * part)),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        carry.verts_from(verts);
+        carry.faces_from(faces);
+    }
+}
+
+/// Where the corners of every small quad lie within a quad from (0, 0) to (1, 1) that is refined `levels` times.
+fn places(levels: u32, order: Order) -> Vec<[[f32; 2]; 4]> {
+    match order {
+        Order::Rows => {
+            let n = 1u32 << levels;
+            let at = |i: u32, j: u32| [i as f32 / n as f32, j as f32 / n as f32];
+            (0..n * n).map(|q| (q % n, q / n)).map(|(i, j)| [at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j + 1)]).collect()
+        }
+        Order::Corners => {
+            let mut quads = vec![[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]];
+            for _ in 0..levels {
+                let half = |a: [f32; 2], b: [f32; 2]| [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5];
+                quads = quads
+                    .iter()
+                    .flat_map(|c: &[[f32; 2]; 4]| [0, 1, 2, 3].map(|s| [c[s], half(c[s], c[(s + 1) % 4]), half(c[0], c[2]), half(c[(s + 3) % 4], c[s])]))
+                    .collect();
+            }
+            quads
+        }
+    }
+}
+
+/// The topology of a mesh whose triangles are the halves of quads, in order.
+fn topology_of_quads(geom: &GeometryStore) -> HalfEdgeMesh {
+    let offsets: Vec<u32> = (0..=geom.tri_count() as u32 / 2).map(|q| q * 4).collect();
+    let quads: Vec<u32> = geom.tri_indices.chunks_exact(6).flat_map(|t| [t[0], t[1], t[2], t[5]]).collect();
+    HalfEdgeMesh::from_polygons(geom.vertex_count(), &offsets, &quads)
 }
 
 /// Fused final-level Catmull-Clark step for large surfaces (`new_qc > 16,384`):
@@ -1224,7 +1348,12 @@ fn refine_general_level0_to_quads(
 ) -> FlatQuadMesh {
     let mut tmp_geom = geom.clone();
     let mut tmp_topo = topo.clone();
-    let mut dummy_attrs = attrs.clone();
+    // The refinement only needs the creases.
+    let mut dummy_attrs = AttributeStore::default();
+    if let Some(creases) = attrs.get(AttrDomain::Edge, semantic::EDGE_CREASE) {
+        dummy_attrs.resize_domains(geom.vertex_count(), topo.total_edge_slots(), topo.total_face_slots(), topo.total_corner_slots());
+        dummy_attrs.set_column(AttrDomain::Edge, semantic::EDGE_CREASE, creases.clone());
+    }
     let mut dummy_pbvh = Pbvh::new();
     let mut dummy_dirty = DirtyTracker::new();
     crate::edit::subdivide_catmull_clark(
@@ -1236,6 +1365,11 @@ fn refine_general_level0_to_quads(
         None,
         1,
     );
+    if let Some(AttrColumn::F32(creases)) = dummy_attrs.get_mut(AttrDomain::Edge, semantic::EDGE_CREASE) {
+        for crease in creases {
+            *crease = (*crease - 1.0).max(0.0);
+        }
+    }
     build_flat_quads_from_pure_quad_topo(&tmp_geom, &tmp_topo, &dummy_attrs)
 }
 
@@ -1572,6 +1706,8 @@ fn refine_flat_quads_once(src: FlatQuadMesh, build_twins: bool) -> (FlatQuadMesh
     )
 }
 
+/// The half-edge on the other side of every half-edge, or `NONE` at a border. An edge that more than
+/// two quads share is a border for all of them.
 fn build_quad_twins(quads: &[u32]) -> Vec<u32> {
     let hc = quads.len();
     let mut twins = vec![NONE; hc];
@@ -1598,8 +1734,18 @@ fn build_quad_twins(quads: &[u32]) -> Vec<u32> {
                 }
                 if keys[slot] == key {
                     let other = vals[slot];
-                    twins[h as usize] = other;
-                    twins[other as usize] = h;
+                    if other == NONE {
+                        break;
+                    }
+                    let third = twins[other as usize];
+                    if third == NONE {
+                        twins[h as usize] = other;
+                        twins[other as usize] = h;
+                    } else {
+                        twins[third as usize] = NONE;
+                        twins[other as usize] = NONE;
+                        vals[slot] = NONE;
+                    }
                     break;
                 }
                 slot = (slot + 1) & mask;
@@ -1656,6 +1802,8 @@ pub fn subdivide_simple(
         }
         if let Some(hm) = topo.as_ref() {
             let vc = geom.vertex_count();
+            let mut carry = Carry::new(geom, Some(hm), attrs);
+            let mut from: Vec<u32> = Vec::with_capacity(hm.live_face_count() * 4);
             let mut new_pos: Vec<[f32; 3]> = (0..vc)
                 .map(|i| [geom.px[i], geom.py[i], geom.pz[i]])
                 .collect();
@@ -1707,7 +1855,8 @@ pub fn subdivide_simple(
             let mut next_smooth: Vec<u32> = Vec::with_capacity(hm.live_face_count() * 4);
             let mut next_selected_faces: Vec<usize> = Vec::new();
 
-            let mut emit_poly = |poly: &[u32], smooth: u32, sel: bool| {
+            let mut emit_poly = |poly: &[u32], f: u32, smooth: u32, sel: bool| {
+                from.push(f);
                 let fid = face_offsets.len() - 1;
                 face_verts.extend_from_slice(poly);
                 face_offsets.push(face_verts.len() as u32);
@@ -1717,7 +1866,7 @@ pub fn subdivide_simple(
                 }
             };
 
-            let mut get_or_create_mid = |pos: &mut Vec<[f32; 3]>, a: u32, b: u32| -> u32 {
+            let mut get_or_create_mid = |pos: &mut Vec<[f32; 3]>, carry: &mut Carry, a: u32, b: u32| -> u32 {
                 let key = if a < b { (a, b) } else { (b, a) };
                 *edge_mid.entry(key).or_insert_with(|| {
                     let pa = pos[a as usize];
@@ -1728,6 +1877,7 @@ pub fn subdivide_simple(
                         0.5 * (pa[1] + pb[1]),
                         0.5 * (pa[2] + pb[2]),
                     ]);
+                    carry.vert_between(id, a, b, 0.5);
                     id
                 })
             };
@@ -1756,12 +1906,13 @@ pub fn subdivide_simple(
                     let inv_k = 1.0 / (k as f32);
                     let fc_idx = new_pos.len() as u32;
                     new_pos.push([cx * inv_k, cy * inv_k, cz * inv_k]);
+                    carry.vert_amid(fc_idx, &verts);
                     let mut mids = Vec::with_capacity(k);
                     for i in 0..k {
-                        mids.push(get_or_create_mid(&mut new_pos, verts[i], verts[(i + 1) % k]));
+                        mids.push(get_or_create_mid(&mut new_pos, &mut carry, verts[i], verts[(i + 1) % k]));
                     }
                     for i in 0..k {
-                        emit_poly(&[verts[i], mids[i], fc_idx, mids[(i + k - 1) % k]], is_smooth, false);
+                        emit_poly(&[verts[i], mids[i], fc_idx, mids[(i + k - 1) % k]], f, is_smooth, false);
                     }
                     continue;
                 }
@@ -1773,21 +1924,21 @@ pub fn subdivide_simple(
                     let b = verts[(i + 1) % k];
                     let key = if a < b { (a, b) } else { (b, a) };
                     if selected_edges.contains(&key) {
-                        mids.push(Some(get_or_create_mid(&mut new_pos, a, b)));
+                        mids.push(Some(get_or_create_mid(&mut new_pos, &mut carry, a, b)));
                         split_count += 1;
                     } else {
                         mids.push(None);
                     }
                 }
                 if split_count == 0 {
-                    emit_poly(&verts, is_smooth, false);
+                    emit_poly(&verts, f, is_smooth, false);
                 } else if split_count == k {
                     if k == 3 {
                         let (m0, m1, m2) = (mids[0].unwrap(), mids[1].unwrap(), mids[2].unwrap());
-                        emit_poly(&[verts[0], m0, m2], is_smooth, f_sel);
-                        emit_poly(&[m0, verts[1], m1], is_smooth, f_sel);
-                        emit_poly(&[m2, m1, verts[2]], is_smooth, f_sel);
-                        emit_poly(&[m0, m1, m2], is_smooth, f_sel);
+                        emit_poly(&[verts[0], m0, m2], f, is_smooth, f_sel);
+                        emit_poly(&[m0, verts[1], m1], f, is_smooth, f_sel);
+                        emit_poly(&[m2, m1, verts[2]], f, is_smooth, f_sel);
+                        emit_poly(&[m0, m1, m2], f, is_smooth, f_sel);
                     } else {
                         let mut cx = 0.0f32;
                         let mut cy = 0.0f32;
@@ -1801,9 +1952,11 @@ pub fn subdivide_simple(
                         let inv_k = 1.0 / (k as f32);
                         let fc_idx = new_pos.len() as u32;
                         new_pos.push([cx * inv_k, cy * inv_k, cz * inv_k]);
+                        carry.vert_amid(fc_idx, &verts);
                         for i in 0..k {
                             emit_poly(
                                 &[verts[i], mids[i].unwrap(), fc_idx, mids[(i + k - 1) % k].unwrap()],
+                                f,
                                 is_smooth,
                                 f_sel,
                             );
@@ -1811,12 +1964,12 @@ pub fn subdivide_simple(
                     }
                 } else if k == 4 && split_count == 2 && mids[0].is_some() && mids[2].is_some() {
                     let (m0, m2) = (mids[0].unwrap(), mids[2].unwrap());
-                    emit_poly(&[verts[0], m0, m2, verts[3]], is_smooth, f_sel);
-                    emit_poly(&[m0, verts[1], verts[2], m2], is_smooth, f_sel);
+                    emit_poly(&[verts[0], m0, m2, verts[3]], f, is_smooth, f_sel);
+                    emit_poly(&[m0, verts[1], verts[2], m2], f, is_smooth, f_sel);
                 } else if k == 4 && split_count == 2 && mids[1].is_some() && mids[3].is_some() {
                     let (m1, m3) = (mids[1].unwrap(), mids[3].unwrap());
-                    emit_poly(&[verts[0], verts[1], m1, m3], is_smooth, f_sel);
-                    emit_poly(&[m3, m1, verts[2], verts[3]], is_smooth, f_sel);
+                    emit_poly(&[verts[0], verts[1], m1, m3], f, is_smooth, f_sel);
+                    emit_poly(&[m3, m1, verts[2], verts[3]], f, is_smooth, f_sel);
                 } else if k == 4 && split_count == 1 {
                     let si = mids.iter().position(|m| m.is_some()).unwrap();
                     let m = mids[si].unwrap();
@@ -1824,17 +1977,17 @@ pub fn subdivide_simple(
                     let v1 = verts[(si + 1) % 4];
                     let v2 = verts[(si + 2) % 4];
                     let v3 = verts[(si + 3) % 4];
-                    emit_poly(&[v0, m, v3], is_smooth, f_sel);
-                    emit_poly(&[m, v1, v2], is_smooth, f_sel);
-                    emit_poly(&[m, v2, v3], is_smooth, f_sel);
+                    emit_poly(&[v0, m, v3], f, is_smooth, f_sel);
+                    emit_poly(&[m, v1, v2], f, is_smooth, f_sel);
+                    emit_poly(&[m, v2, v3], f, is_smooth, f_sel);
                 } else if k == 3 && split_count == 1 {
                     let si = mids.iter().position(|m| m.is_some()).unwrap();
                     let m = mids[si].unwrap();
                     let v0 = verts[si];
                     let v1 = verts[(si + 1) % 3];
                     let v2 = verts[(si + 2) % 3];
-                    emit_poly(&[v0, m, v2], is_smooth, f_sel);
-                    emit_poly(&[m, v1, v2], is_smooth, f_sel);
+                    emit_poly(&[v0, m, v2], f, is_smooth, f_sel);
+                    emit_poly(&[m, v1, v2], f, is_smooth, f_sel);
                 } else {
                     // Watertight transition fan with zero T-junctions on adjacent faces.
                     let mut ring: Vec<u32> = Vec::with_capacity(k + split_count);
@@ -1856,9 +2009,10 @@ pub fn subdivide_simple(
                     let inv_k = 1.0 / (k as f32);
                     let fc_idx = new_pos.len() as u32;
                     new_pos.push([cx * inv_k, cy * inv_k, cz * inv_k]);
+                    carry.vert_amid(fc_idx, &verts);
                     let rn = ring.len();
                     for i in 0..rn {
-                        emit_poly(&[ring[i], ring[(i + 1) % rn], fc_idx], is_smooth, f_sel);
+                        emit_poly(&[ring[i], ring[(i + 1) % rn], fc_idx], f, is_smooth, f_sel);
                     }
                 }
             }
@@ -1873,7 +2027,8 @@ pub fn subdivide_simple(
             next_geom.recompute_normals_full();
             next_geom.recompute_aabb();
             let next_fc = next_topo.total_face_slots();
-            attrs.resize_domains(nvc, next_topo.total_edge_slots(), next_fc, next_topo.total_corner_slots());
+            carry.faces_from(from);
+            carry.finish(&next_geom, Some(&next_topo), attrs);
             if prev_smooth.is_some() {
                 next_smooth.resize(next_fc, 1);
                 attrs.columns.insert(
@@ -1895,6 +2050,8 @@ pub fn subdivide_simple(
             // Triangle mesh path: exact 1-to-4 midpoint split preserving CCW winding and surface shape.
             let vc = geom.vertex_count();
             let tc = geom.tri_count();
+            let mut carry = Carry::new(geom, None, attrs);
+            let mut from: Vec<u32> = Vec::with_capacity(tc * 4);
             let mut new_pos: Vec<[f32; 3]> = (0..vc)
                 .map(|i| [geom.px[i], geom.py[i], geom.pz[i]])
                 .collect();
@@ -1918,6 +2075,7 @@ pub fn subdivide_simple(
                             0.5 * (pu[1] + pv[1]),
                             0.5 * (pu[2] + pv[2]),
                         ]);
+                        carry.vert_between(id, u, v, 0.5);
                         id
                     })
                 };
@@ -1927,6 +2085,7 @@ pub fn subdivide_simple(
                 new_tris.extend_from_slice(&[a, m0, m2, m0, b, m1, m2, m1, c, m0, m1, m2]);
                 let base_f = (new_t2f.len()) as u32;
                 new_t2f.extend_from_slice(&[base_f, base_f + 1, base_f + 2, base_f + 3]);
+                from.extend([geom.tri_to_face.get(t).copied().unwrap_or(t as u32); 4]);
             }
 
             let nvc = new_pos.len();
@@ -1938,16 +2097,14 @@ pub fn subdivide_simple(
             next_geom.tri_to_face = new_t2f;
             next_geom.recompute_normals_full();
             next_geom.recompute_aabb();
+            carry.faces_from(from);
+            carry.finish(&next_geom, None, attrs);
             *geom = next_geom;
         }
     }
 
     let vc = geom.vertex_count();
     let tc = geom.tri_count();
-    let (ec, fc, cc) = topo.as_ref().map_or((0, tc, tc * 3), |t| {
-        (t.total_edge_slots(), t.total_face_slots(), t.total_corner_slots())
-    });
-    attrs.resize_domains(vc, ec, fc, cc);
     pbvh.invalidate();
     dirty.mark_all_dirty(vc as u32);
 

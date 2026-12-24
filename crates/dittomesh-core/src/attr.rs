@@ -124,6 +124,21 @@ impl AttrColumn {
         self.len() == 0
     }
 
+    /// Whether the value at `idx` is anything but zero.
+    pub fn is_set(&self, idx: usize) -> bool {
+        match self {
+            Self::F32(v) => v.get(idx).is_some_and(|x| *x != 0.0),
+            Self::Vec2(v) => v.get(idx).is_some_and(|x| *x != [0.0; 2]),
+            Self::Vec3(v) => v.get(idx).is_some_and(|x| *x != [0.0; 3]),
+            Self::Vec4(v) => v.get(idx).is_some_and(|x| *x != [0.0; 4]),
+            Self::U32(v) => v.get(idx).is_some_and(|x| *x != 0),
+            Self::I32(v) => v.get(idx).is_some_and(|x| *x != 0),
+            Self::U8(v) => v.get(idx).is_some_and(|x| *x != 0),
+            Self::U16x4(v) => v.get(idx).is_some_and(|x| *x != [0; 4]),
+            Self::U64(v) => v.get(idx).is_some_and(|x| *x != 0),
+        }
+    }
+
     pub fn resize(&mut self, new_len: usize) {
         match self {
             Self::F32(v) => v.resize(new_len, 0.0),

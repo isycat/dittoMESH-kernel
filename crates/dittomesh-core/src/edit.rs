@@ -14,6 +14,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::attr::{AttrColumn, AttrDomain, AttributeStore, semantic};
+use crate::carry::Carry;
 use crate::dirty::DirtyTracker;
 use crate::geometry::GeometryStore;
 use crate::pbvh::Pbvh;
@@ -31,22 +32,31 @@ pub struct EditResult {
     pub tri_count: u32,
 }
 
-fn finish_topo_edit(
+impl EditResult {
+    /// The counts of a mesh as it is.
+    pub(crate) fn of(geom: &GeometryStore, topo: &HalfEdgeMesh) -> Self {
+        Self {
+            vert_count: geom.vertex_count() as u32,
+            edge_count: topo.live_edge_count() as u32,
+            face_count: topo.live_face_count() as u32,
+            tri_count: geom.tri_count() as u32,
+        }
+    }
+}
+
+/// Triangulates the edited topology and gives its elements the attributes of those they come from.
+pub(crate) fn finish_topo_edit(
     geom: &mut GeometryStore,
     topo: &HalfEdgeMesh,
     attrs: &mut AttributeStore,
     pbvh: &mut Pbvh,
     dirty: &mut DirtyTracker,
+    carry: Carry,
 ) -> EditResult {
     topo.extract_triangles(geom);
     geom.recompute_normals_full();
     geom.recompute_aabb();
-    attrs.resize_domains(
-        geom.vertex_count(),
-        topo.total_edge_slots(),
-        topo.total_face_slots(),
-        topo.total_corner_slots(),
-    );
+    carry.finish(geom, Some(topo), attrs);
     pbvh.invalidate();
     dirty.mark_all_dirty(geom.vertex_count() as u32);
     EditResult {
@@ -57,7 +67,7 @@ fn finish_topo_edit(
     }
 }
 
-fn push_topo_undo(
+pub(crate) fn push_topo_undo(
     label: &'static str,
     geom: &GeometryStore,
     topo: &Option<HalfEdgeMesh>,
@@ -94,16 +104,20 @@ pub fn subdivide_catmull_clark(
     }
     push_topo_undo("Catmull-Clark Subdivide", geom, &Some(topo.clone()), attrs, undo);
 
+    let mut res = EditResult::default();
     for _ in 0..levels {
-        subdivide_catmull_clark_once(geom, topo, attrs);
+        let mut carry = Carry::new(geom, Some(topo), attrs);
+        subdivide_catmull_clark_once(geom, topo, attrs, &mut carry);
+        res = finish_topo_edit(geom, topo, attrs, pbvh, dirty, carry);
     }
-    finish_topo_edit(geom, topo, attrs, pbvh, dirty)
+    res
 }
 
 fn subdivide_catmull_clark_once(
     geom: &mut GeometryStore,
     topo: &mut HalfEdgeMesh,
     attrs: &AttributeStore,
+    carry: &mut Carry,
 ) {
     let orig_v_count = geom.vertex_count();
     let orig_f_slots = topo.total_face_slots();
@@ -202,10 +216,13 @@ fn subdivide_catmull_clark_once(
     }
 
     // 2. Face center vertices
+    let mut ring = Vec::with_capacity(16);
     let mut face_vert_id = vec![NONE; orig_f_slots];
     for f in topo.face_alive.iter_ones() {
         let fi = f as usize;
         face_vert_id[fi] = new_geom.push_vertex([fcx[fi], fcy[fi], fcz[fi]]);
+        topo.face_vertices(f, &mut ring);
+        carry.vert_amid(face_vert_id[fi], &ring);
     }
 
     // 3. Edge midpoint vertices
@@ -213,11 +230,12 @@ fn subdivide_catmull_clark_once(
     for &e in &live_edges {
         let ei = e as usize;
         edge_vert_id[ei] = new_geom.push_vertex([out_epx[ei], out_epy[ei], out_epz[ei]]);
+        carry.vert_between(edge_vert_id[ei], topo.edge_v0[ei], topo.edge_v1[ei], 0.5);
     }
 
     // 4. Emit one quad per corner of every original face: (v_corner, e_next, f_center, e_prev)
     let mut new_topo = HalfEdgeMesh::new(new_geom.vertex_count());
-    let mut ring = Vec::with_capacity(16);
+    let mut faces_from = Vec::with_capacity(live_face_count * 4);
     for f in topo.face_alive.iter_ones() {
         let fv = face_vert_id[f as usize];
         topo.face_vertices(f, &mut ring);
@@ -235,8 +253,10 @@ fn subdivide_catmull_clark_once(
             let ev_next = edge_vert_id[e_next as usize];
             let ev_prev = edge_vert_id[e_prev as usize];
             new_topo.add_face(&[v_cur, ev_next, fv, ev_prev]);
+            faces_from.push(f);
         }
     }
+    carry.faces_from(faces_from);
 
     *geom = new_geom;
     *topo = new_topo;
@@ -269,6 +289,7 @@ pub fn extrude_selected_faces(
     }
 
     push_topo_undo("Extrude Faces", geom, &Some(topo.clone()), attrs, undo);
+    let mut carry = Carry::new(geom, Some(topo), attrs);
 
     let (_, _, _, fnx, fny, fnz) = topo.compute_face_centroids_normals(geom);
     let sel_set: HashSet<u32> = selected_faces.iter().copied().collect();
@@ -293,7 +314,7 @@ pub fn extrude_selected_faces(
 
     // Collect directed boundary edges `(v0, v1)` of the selected face region AND all original face loops.
     let mut orig_loops: Vec<Vec<u32>> = Vec::with_capacity(selected_faces.len());
-    let mut boundary_edges: Vec<(u32, u32)> = Vec::new();
+    let mut boundary_edges: Vec<(u32, u32, u32)> = Vec::new();
     let mut region_verts: HashSet<u32> = HashSet::new();
 
     let mut ring = Vec::with_capacity(8);
@@ -308,7 +329,7 @@ pub fn extrude_selected_faces(
                 let (f0, f1) = topo.edge_incident_faces(eid);
                 let other = if f0 == f { f1 } else { f0 };
                 if other == NONE || !sel_set.contains(&other) {
-                    boundary_edges.push((v0, v1));
+                    boundary_edges.push((v0, v1, f));
                 }
             }
         }
@@ -326,6 +347,7 @@ pub fn extrude_selected_faces(
         ]);
         let topo_nv = topo.add_vertex();
         debug_assert_eq!(nv, topo_nv);
+        carry.vert(nv, &[(v, 1.0)]);
         dup_map.insert(v, nv);
     }
 
@@ -335,17 +357,19 @@ pub fn extrude_selected_faces(
     }
 
     let mut new_cap_faces = Vec::with_capacity(orig_loops.len());
-    for loop_verts in &orig_loops {
+    for (loop_verts, &f) in orig_loops.iter().zip(&selected_faces) {
         let cap: Vec<u32> = loop_verts.iter().map(|v| dup_map[v]).collect();
-        new_cap_faces.push(topo.add_face(&cap));
+        let nf = topo.add_face(&cap);
+        carry.face(nf, f);
+        new_cap_faces.push(nf);
     }
-    for (v0, v1) in boundary_edges {
+    for (v0, v1, f) in boundary_edges {
         let nv0 = dup_map[&v0];
         let nv1 = dup_map[&v1];
-        topo.add_face(&[v0, v1, nv1, nv0]);
+        carry.face(topo.add_face(&[v0, v1, nv1, nv0]), f);
     }
 
-    let res = finish_topo_edit(geom, topo, attrs, pbvh, dirty);
+    let res = finish_topo_edit(geom, topo, attrs, pbvh, dirty, carry);
     attrs.face_select.clear_all();
     for f in new_cap_faces {
         attrs.face_select.set(f as usize, true);
@@ -380,6 +404,7 @@ pub fn inset_selected_faces(
     }
 
     push_topo_undo("Inset Faces", geom, &Some(topo.clone()), attrs, undo);
+    let mut carry = Carry::new(geom, Some(topo), attrs);
 
     let (fcx, fcy, fcz, fnx, fny, fnz) = topo.compute_face_centroids_normals(geom);
     let t = thickness.clamp(0.01, 0.99);
@@ -412,18 +437,23 @@ pub fn inset_selected_faces(
             let nv = geom.push_vertex(np);
             let topo_nv = topo.add_vertex();
             debug_assert_eq!(nv, topo_nv);
+            let toward_center = t / k as f32;
+            let parts: Vec<(u32, f32)> = outer.iter().map(|&o| (o, if o == v { 1.0 - t + toward_center } else { toward_center })).collect();
+            carry.vert(nv, &parts);
             inner.push(nv);
         }
 
         topo.delete_face(f);
-        new_inner_faces.push(topo.add_face(&inner));
+        let nf = topo.add_face(&inner);
+        carry.face(nf, f);
+        new_inner_faces.push(nf);
         for i in 0..k {
             let i_next = (i + 1) % k;
-            topo.add_face(&[outer[i], outer[i_next], inner[i_next], inner[i]]);
+            carry.face(topo.add_face(&[outer[i], outer[i_next], inner[i_next], inner[i]]), f);
         }
     }
 
-    let res = finish_topo_edit(geom, topo, attrs, pbvh, dirty);
+    let res = finish_topo_edit(geom, topo, attrs, pbvh, dirty, carry);
     attrs.face_select.clear_all();
     for f in new_inner_faces {
         attrs.face_select.set(f as usize, true);
@@ -442,161 +472,61 @@ pub fn bevel_selected_edges(
     undo: Option<&mut UndoStack>,
     width: f32,
 ) -> EditResult {
-    let selected_edges: Vec<u32> = attrs
-        .edge_select
-        .iter_ones()
-        .filter(|&e| topo.edge_alive.get(e as usize))
-        .collect();
-    if selected_edges.is_empty() || width <= 1e-6 {
-        return EditResult {
-            vert_count: geom.vertex_count() as u32,
-            edge_count: topo.live_edge_count() as u32,
-            face_count: topo.live_face_count() as u32,
-            tri_count: geom.tri_count() as u32,
-        };
-    }
+    crate::bevel::bevel_edges("Bevel Edges", geom, topo, attrs, pbvh, dirty, undo, width, 1, 0.5)
+}
 
-    push_topo_undo("Bevel Edges", geom, &Some(topo.clone()), attrs, undo);
+/// The edges that a loop cut through `start_edge` crosses, and the quads between them. Each edge comes
+/// with its end on the same side of the cut, the one that a cut off the middle is measured from.
+pub(crate) fn quad_ring(topo: &HalfEdgeMesh, start_edge: u32) -> (Vec<(u32, u32)>, Vec<u32>) {
+    let mut ring_edges: Vec<(u32, u32)> = vec![(start_edge, topo.edge_v0[start_edge as usize])];
+    let mut ring_faces: Vec<u32> = Vec::new();
+    let mut visited_edges: HashSet<u32> = HashSet::new();
+    let mut visited_faces: HashSet<u32> = HashSet::new();
+    visited_edges.insert(start_edge);
 
-    let sel_edge_set: HashSet<u32> = selected_edges.iter().copied().collect();
-    let mut touched_verts: HashSet<u32> = HashSet::new();
-    for &e in &selected_edges {
-        touched_verts.insert(topo.edge_v0[e as usize]);
-        touched_verts.insert(topo.edge_v1[e as usize]);
-    }
+    let (sf0, sf1) = topo.edge_incident_faces(start_edge);
+    let mut queue = VecDeque::new();
+    let start_from = topo.edge_v0[start_edge as usize];
+    if sf0 != NONE { queue.push_back((start_edge, start_from, sf0)); }
+    if sf1 != NONE { queue.push_back((start_edge, start_from, sf1)); }
 
-    // For every live face, create new displaced corner vertices wherever a corner touches a beveled edge.
-    let mut corner_map: HashMap<(u32, u32), u32> = HashMap::new(); // (face_id, old_vert) -> new_vert
-    let mut affected_faces: Vec<(u32, Vec<u32>)> = Vec::new();
-    let mut ring = Vec::with_capacity(8);
-
-    for f in topo.face_alive.iter_ones() {
-        topo.face_vertices(f, &mut ring);
-        if ring.iter().any(|v| touched_verts.contains(v)) {
-            affected_faces.push((f, ring.clone()));
-        }
-    }
-
-    let mut new_face_loops: Vec<(u32, Vec<u32>)> = Vec::with_capacity(affected_faces.len());
-    for (f, verts) in &affected_faces {
-        let k = verts.len();
-        let mut updated = Vec::with_capacity(k);
-        for i in 0..k {
-            let v = verts[i];
-            let v_prev = verts[(i + k - 1) % k];
-            let v_next = verts[(i + 1) % k];
-            let e_prev_sel = topo.find_edge(v_prev, v).is_some_and(|e| sel_edge_set.contains(&e));
-            let e_next_sel = topo.find_edge(v, v_next).is_some_and(|e| sel_edge_set.contains(&e));
-
-            if e_prev_sel || e_next_sel {
-                let p = geom.vertex_pos(v);
-                let mut shift = [0.0f32; 3];
-                if e_prev_sel {
-                    let pn = geom.vertex_pos(v_next);
-                    let d = [pn[0] - p[0], pn[1] - p[1], pn[2] - p[2]];
-                    let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt().max(1e-6);
-                    let step = width.min(len * 0.45) / len;
-                    shift[0] += d[0] * step;
-                    shift[1] += d[1] * step;
-                    shift[2] += d[2] * step;
-                }
-                if e_next_sel {
-                    let pp = geom.vertex_pos(v_prev);
-                    let d = [pp[0] - p[0], pp[1] - p[1], pp[2] - p[2]];
-                    let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt().max(1e-6);
-                    let step = width.min(len * 0.45) / len;
-                    shift[0] += d[0] * step;
-                    shift[1] += d[1] * step;
-                    shift[2] += d[2] * step;
-                }
-                let nv = geom.push_vertex([p[0] + shift[0], p[1] + shift[1], p[2] + shift[2]]);
-                let topo_nv = topo.add_vertex();
-                debug_assert_eq!(nv, topo_nv);
-                corner_map.insert((*f, v), nv);
-                updated.push(nv);
-            } else {
-                updated.push(v);
-            }
-        }
-        new_face_loops.push((*f, updated));
-    }
-
-    // Record beveled edge adjacencies BEFORE deleting affected faces.
-    let mut edge_quads: Vec<[u32; 4]> = Vec::new();
-    for &e in &selected_edges {
-        let (f0, f1) = topo.edge_incident_faces(e);
-        if f0 == NONE || f1 == NONE {
+    let mut poly = Vec::with_capacity(8);
+    while let Some((e_in, from, f)) = queue.pop_front() {
+        if !visited_faces.insert(f) {
             continue;
         }
-        let v0 = topo.edge_v0[e as usize];
-        let v1 = topo.edge_v1[e as usize];
-        // Determine orientation of (v0, v1) on f0 so chamfer quad winds outward cleanly.
-        let mut f0_has_v0_to_v1 = false;
-        topo.face_vertices(f0, &mut ring);
-        for i in 0..ring.len() {
-            if ring[i] == v0 && ring[(i + 1) % ring.len()] == v1 {
-                f0_has_v0_to_v1 = true;
+        topo.face_vertices(f, &mut poly);
+        if poly.len() != 4 {
+            continue; // Loop cut terminates cleanly at triangles / n-gons.
+        }
+        ring_faces.push(f);
+        let a = topo.edge_v0[e_in as usize];
+        let b = topo.edge_v1[e_in as usize];
+        for i in 0..4 {
+            let v0 = poly[i];
+            let v1 = poly[(i + 1) % 4];
+            if (v0 == a && v1 == b) || (v0 == b && v1 == a) {
+                let opp_v0 = poly[(i + 2) % 4];
+                let opp_v1 = poly[(i + 3) % 4];
+                if let Some(opp_e) = topo.find_edge(opp_v0, opp_v1) {
+                    if visited_edges.insert(opp_e) {
+                        // Across a quad `[v0, v1, opp_v0, opp_v1]`, `v0` faces `opp_v1`.
+                        let opp_from = if v0 == from { opp_v1 } else { opp_v0 };
+                        ring_edges.push((opp_e, opp_from));
+                        let (nf0, nf1) = topo.edge_incident_faces(opp_e);
+                        if nf0 != NONE && !visited_faces.contains(&nf0) {
+                            queue.push_back((opp_e, opp_from, nf0));
+                        }
+                        if nf1 != NONE && !visited_faces.contains(&nf1) {
+                            queue.push_back((opp_e, opp_from, nf1));
+                        }
+                    }
+                }
                 break;
             }
         }
-        let (a, b) = if f0_has_v0_to_v1 { (v0, v1) } else { (v1, v0) };
-        let c0a = corner_map.get(&(f0, a)).copied().unwrap_or(a);
-        let c0b = corner_map.get(&(f0, b)).copied().unwrap_or(b);
-        let c1b = corner_map.get(&(f1, b)).copied().unwrap_or(b);
-        let c1a = corner_map.get(&(f1, a)).copied().unwrap_or(a);
-        if c0a != c1a && c0b != c1b {
-            edge_quads.push([c0a, c0b, c1b, c1a]);
-        }
     }
-
-    // Collect corner polygons around vertices touched by >= 3 beveled faces.
-    let mut vert_corners: HashMap<u32, Vec<u32>> = HashMap::new();
-    for (&(_, v), &nv) in &corner_map {
-        vert_corners.entry(v).or_default().push(nv);
-    }
-
-    // Replace affected faces, emit chamfer edge quads, and cap corner polygons (ordered around vertex normal).
-    for (f, _) in &affected_faces {
-        topo.delete_face(*f);
-    }
-    for (_, updated) in new_face_loops {
-        topo.add_face(&updated);
-    }
-    for q in edge_quads {
-        topo.add_face(&q);
-    }
-    for (v, mut corners) in vert_corners {
-        if corners.len() >= 3 {
-            // Order corner polygon cyclic around vertex outward normal so it winds cleanly.
-            let vp = geom.vertex_pos(v);
-            let vn = geom.vertex_normal(v);
-            let ref_axis = if vn[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
-            let tx = vn[1] * ref_axis[2] - vn[2] * ref_axis[1];
-            let ty = vn[2] * ref_axis[0] - vn[0] * ref_axis[2];
-            let tz = vn[0] * ref_axis[1] - vn[1] * ref_axis[0];
-            let tlen = (tx * tx + ty * ty + tz * tz).sqrt().max(1e-6);
-            let u = [tx / tlen, ty / tlen, tz / tlen];
-            let b = [
-                vn[1] * u[2] - vn[2] * u[1],
-                vn[2] * u[0] - vn[0] * u[2],
-                vn[0] * u[1] - vn[1] * u[0],
-            ];
-            corners.sort_unstable_by(|&a, &c| {
-                let pa = geom.vertex_pos(a);
-                let pc = geom.vertex_pos(c);
-                let da = [pa[0] - vp[0], pa[1] - vp[1], pa[2] - vp[2]];
-                let dc = [pc[0] - vp[0], pc[1] - vp[1], pc[2] - vp[2]];
-                let ang_a = (da[0] * b[0] + da[1] * b[1] + da[2] * b[2])
-                    .atan2(da[0] * u[0] + da[1] * u[1] + da[2] * u[2]);
-                let ang_c = (dc[0] * b[0] + dc[1] * b[1] + dc[2] * b[2])
-                    .atan2(dc[0] * u[0] + dc[1] * u[1] + dc[2] * u[2]);
-                ang_a.total_cmp(&ang_c)
-            });
-            topo.add_face(&corners);
-        }
-    }
-
-    finish_topo_edit(geom, topo, attrs, pbvh, dirty)
+    (ring_edges, ring_faces)
 }
 
 /// Inserts a loop cut across the quad edge ring starting at `start_edge` at interpolation `factor` in `(0, 1)`.
@@ -620,59 +550,16 @@ pub fn loop_cut(
     }
 
     push_topo_undo("Loop Cut", geom, &Some(topo.clone()), attrs, undo);
+    let mut carry = Carry::new(geom, Some(topo), attrs);
 
-    // Collect edge ring across opposite edges of incident quads!
-    let mut ring_edges: Vec<u32> = vec![start_edge];
-    let mut ring_faces: Vec<u32> = Vec::new();
-    let mut visited_edges: HashSet<u32> = HashSet::new();
-    let mut visited_faces: HashSet<u32> = HashSet::new();
-    visited_edges.insert(start_edge);
-
-    let (sf0, sf1) = topo.edge_incident_faces(start_edge);
-    let mut queue = VecDeque::new();
-    if sf0 != NONE { queue.push_back((start_edge, sf0)); }
-    if sf1 != NONE { queue.push_back((start_edge, sf1)); }
-
+    let (ring_edges, ring_faces) = quad_ring(topo, start_edge);
     let mut poly = Vec::with_capacity(8);
-    while let Some((e_in, f)) = queue.pop_front() {
-        if !visited_faces.insert(f) {
-            continue;
-        }
-        topo.face_vertices(f, &mut poly);
-        if poly.len() != 4 {
-            continue; // Loop cut terminates cleanly at triangles / n-gons.
-        }
-        ring_faces.push(f);
-        let a = topo.edge_v0[e_in as usize];
-        let b = topo.edge_v1[e_in as usize];
-        for i in 0..4 {
-            let v0 = poly[i];
-            let v1 = poly[(i + 1) % 4];
-            if (v0 == a && v1 == b) || (v0 == b && v1 == a) {
-                let opp_v0 = poly[(i + 2) % 4];
-                let opp_v1 = poly[(i + 3) % 4];
-                if let Some(opp_e) = topo.find_edge(opp_v0, opp_v1) {
-                    if visited_edges.insert(opp_e) {
-                        ring_edges.push(opp_e);
-                        let (nf0, nf1) = topo.edge_incident_faces(opp_e);
-                        if nf0 != NONE && !visited_faces.contains(&nf0) {
-                            queue.push_back((opp_e, nf0));
-                        }
-                        if nf1 != NONE && !visited_faces.contains(&nf1) {
-                            queue.push_back((opp_e, nf1));
-                        }
-                    }
-                }
-                break;
-            }
-        }
-    }
-
     let t = factor.clamp(0.01, 0.99);
     let mut edge_mid: HashMap<u32, u32> = HashMap::with_capacity(ring_edges.len());
-    for &e in &ring_edges {
-        let p0 = geom.vertex_pos(topo.edge_v0[e as usize]);
-        let p1 = geom.vertex_pos(topo.edge_v1[e as usize]);
+    for &(e, from) in &ring_edges {
+        let to = if topo.edge_v0[e as usize] == from { topo.edge_v1[e as usize] } else { topo.edge_v0[e as usize] };
+        let p0 = geom.vertex_pos(from);
+        let p1 = geom.vertex_pos(to);
         let mp = [
             p0[0] + (p1[0] - p0[0]) * t,
             p0[1] + (p1[1] - p0[1]) * t,
@@ -681,6 +568,7 @@ pub fn loop_cut(
         let nv = geom.push_vertex(mp);
         let topo_nv = topo.add_vertex();
         debug_assert_eq!(nv, topo_nv);
+        carry.vert_between(nv, from, to, t);
         edge_mid.insert(e, nv);
     }
 
@@ -708,11 +596,11 @@ pub fn loop_cut(
 
     for (f, q0, q1) in splits {
         topo.delete_face(f);
-        topo.add_face(&q0);
-        topo.add_face(&q1);
+        carry.face(topo.add_face(&q0), f);
+        carry.face(topo.add_face(&q1), f);
     }
 
-    finish_topo_edit(geom, topo, attrs, pbvh, dirty)
+    finish_topo_edit(geom, topo, attrs, pbvh, dirty, carry)
 }
 
 /// Deletes all selected faces cleanly.
@@ -738,11 +626,12 @@ pub fn delete_selected_faces(
         };
     }
     push_topo_undo("Delete Faces", geom, &Some(topo.clone()), attrs, undo);
+    let carry = Carry::new(geom, Some(topo), attrs);
     for f in selected {
         topo.delete_face(f);
     }
     attrs.face_select.clear_all();
-    finish_topo_edit(geom, topo, attrs, pbvh, dirty)
+    finish_topo_edit(geom, topo, attrs, pbvh, dirty, carry)
 }
 
 /// Translates all selected vertices (or vertices of selected faces/edges) in true O(touched)
@@ -814,6 +703,7 @@ pub fn merge_vertices_by_distance(
     let mut new_px: Vec<f32> = Vec::with_capacity(n);
     let mut new_py: Vec<f32> = Vec::with_capacity(n);
     let mut new_pz: Vec<f32> = Vec::with_capacity(n);
+    let mut kept: Vec<u32> = Vec::with_capacity(n);
     let mut merged_count = 0usize;
 
     #[inline(always)]
@@ -858,6 +748,7 @@ pub fn merge_vertices_by_distance(
             merged_count += 1;
         } else {
             let nv = new_px.len() as u32;
+            kept.push(v_u32);
             new_px.push(px);
             new_py.push(py);
             new_pz.push(pz);
@@ -879,12 +770,14 @@ pub fn merge_vertices_by_distance(
     }
 
     push_topo_undo("Merge By Distance", geom, &Some(topo.clone()), attrs, undo);
+    let mut carry = Carry::welding(geom, Some(topo), attrs);
     let mut new_geom = GeometryStore::with_capacity(new_px.len(), geom.tri_count());
     for i in 0..new_px.len() {
         new_geom.push_vertex([new_px[i], new_py[i], new_pz[i]]);
     }
 
     let mut new_topo = HalfEdgeMesh::new(new_geom.vertex_count());
+    let mut faces_from = Vec::with_capacity(topo.live_face_count());
     let mut mapped = Vec::with_capacity(16);
     for f in topo.face_alive.iter_ones() {
         topo.face_vertices(f, &mut ring);
@@ -900,12 +793,16 @@ pub fn merge_vertices_by_distance(
         }
         if mapped.len() >= 3 {
             new_topo.add_face(&mapped);
+            faces_from.push(f);
         }
     }
+    carry.keep_verts(&kept);
+    carry.weld(remap);
+    carry.faces_from(faces_from);
 
     *geom = new_geom;
     *topo = new_topo;
-    finish_topo_edit(geom, topo, attrs, pbvh, dirty)
+    finish_topo_edit(geom, topo, attrs, pbvh, dirty, carry)
 }
 
 /// Collects all selected vertices (union of directly selected vertices, endpoints of selected edges, and corners of selected faces).

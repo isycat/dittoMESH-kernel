@@ -1,0 +1,746 @@
+//! Carries attributes across an edit that renumbers or adds vertices, edges and faces.
+//!
+//! An edit makes a [`Carry`] before it changes anything, tells it where each new vertex and face comes
+//! from, and calls [`Carry::finish`] once the new mesh stands. Vertex, edge, face and corner values,
+//! flags and the UV layout then follow the elements they belong to instead of their old numbers.
+
+use std::collections::HashMap;
+
+use crate::attr::{AttrColumn, AttrDomain, AttributeStore, semantic};
+use crate::bitset::BitSet;
+use crate::data_transfer::closest_point_on_triangle;
+use crate::geometry::GeometryStore;
+use crate::pool::parallel_for;
+use crate::scene::triangle_uvs;
+use crate::topology::{HalfEdgeMesh, NONE};
+
+/// Marks an entry of `verts` as a place in the list of blends rather than an old vertex.
+const BLEND: u32 = 1 << 31;
+
+/// Old values with their weights, as places in a column.
+pub(crate) type Weights = Vec<(u32, f32)>;
+
+pub(crate) struct Carry {
+    /// Whether the mesh has anything to carry. Without it every call returns at once.
+    active: bool,
+    /// The old vertex of every new one, a blend of several (see [`BLEND`]), or [`NONE`].
+    verts: Vec<u32>,
+    blend_starts: Vec<u32>,
+    blend_parts: Weights,
+    /// The old face of every new one, or [`NONE`].
+    faces: Vec<u32>,
+    /// The other old faces of a new face that joins several.
+    joined: HashMap<u32, Vec<u32>>,
+    /// The new vertex each old one became, for an edit that welds vertices.
+    welded: Option<Vec<u32>>,
+    /// The old edges that have a flag or a value: both ends and the number.
+    edges: Vec<(u32, u32, u32)>,
+    corners: Option<OldCorners>,
+}
+
+/// The old triangles and what their corners hold.
+struct OldCorners {
+    columns: Vec<(String, AttrColumn)>,
+    positions: Vec<[f32; 3]>,
+    tris: Vec<u32>,
+    /// The triangles of face `f` are `face_tris[face_starts[f]..face_starts[f + 1]]`.
+    face_starts: Vec<u32>,
+    face_tris: Vec<u32>,
+}
+
+/// The place on an old triangle that a welded vertex takes its corner values from.
+struct WeldedCorners {
+    chart_of_tri: Vec<u32>,
+    places: HashMap<(u32, u32), (u32, [f32; 3])>,
+}
+
+fn pair(a: u32, b: u32) -> (u32, u32) {
+    if a < b { (a, b) } else { (b, a) }
+}
+
+impl Carry {
+    /// Remembers what `finish` needs of the mesh as it is. Vertices and faces come from themselves until told otherwise.
+    pub(crate) fn new(geom: &GeometryStore, topo: Option<&HalfEdgeMesh>, attrs: &AttributeStore) -> Self {
+        Self::build(geom, topo, attrs, false)
+    }
+
+    /// As [`Self::new`], for an edit that welds vertices. UVs held per vertex move to the corners,
+    /// because a welded vertex on a UV seam needs one for each side.
+    pub(crate) fn welding(geom: &GeometryStore, topo: Option<&HalfEdgeMesh>, attrs: &AttributeStore) -> Self {
+        Self::build(geom, topo, attrs, true)
+    }
+
+    fn build(geom: &GeometryStore, topo: Option<&HalfEdgeMesh>, attrs: &AttributeStore, welds: bool) -> Self {
+        let flags = [
+            &attrs.vert_select,
+            &attrs.vert_hide,
+            &attrs.edge_select,
+            &attrs.edge_seam,
+            &attrs.edge_sharp,
+            &attrs.face_select,
+            &attrs.face_hide,
+        ];
+        let active = attrs.columns.keys().any(|(domain, _)| *domain != AttrDomain::Mesh) || flags.iter().any(|set| set.count_ones() > 0);
+        let mut carry = Self {
+            active,
+            verts: Vec::new(),
+            blend_starts: vec![0],
+            blend_parts: Vec::new(),
+            faces: Vec::new(),
+            joined: HashMap::new(),
+            welded: None,
+            edges: Vec::new(),
+            corners: None,
+        };
+        if !active {
+            return carry;
+        }
+        carry.verts = (0..geom.vertex_count() as u32).collect();
+        let face_slots = topo.map_or_else(|| geom.tri_to_face.iter().map(|&f| f as usize + 1).max().unwrap_or(0), HalfEdgeMesh::total_face_slots);
+        carry.faces = (0..face_slots as u32).collect();
+        if let Some(topo) = topo {
+            let columns: Vec<&AttrColumn> = attrs.columns.iter().filter(|((domain, _), _)| *domain == AttrDomain::Edge).map(|(_, column)| column).collect();
+            carry.edges = topo
+                .edge_alive
+                .iter_ones()
+                .filter(|&e| {
+                    let e = e as usize;
+                    [&attrs.edge_select, &attrs.edge_seam, &attrs.edge_sharp].iter().any(|set| set.get(e)) || columns.iter().any(|column| column.is_set(e))
+                })
+                .map(|e| (topo.edge_v0[e as usize], topo.edge_v1[e as usize], e))
+                .collect();
+        }
+        carry.corners = OldCorners::of(geom, topo, attrs, welds, face_slots);
+        carry
+    }
+
+    /// Whether edges have values, so that the new mesh needs a topology to hold them.
+    pub(crate) fn has_edges(&self) -> bool {
+        !self.edges.is_empty()
+    }
+
+    pub(crate) fn is_active(&self) -> bool {
+        self.active
+    }
+
+    /// Vertex `v` is a mix of vertices, given by their numbers in the mesh as it is being built.
+    pub(crate) fn vert(&mut self, v: u32, parts: &[(u32, f32)]) {
+        if !self.active {
+            return;
+        }
+        let mut whole: Weights = Vec::with_capacity(parts.len() * 2);
+        for &(from, weight) in parts {
+            for (old, part) in self.parts_of(from) {
+                let add = part * weight;
+                if add.abs() <= 1e-7 {
+                    continue;
+                }
+                match whole.iter_mut().find(|(have, _)| *have == old) {
+                    Some((_, sum)) => *sum += add,
+                    None => whole.push((old, add)),
+                }
+            }
+        }
+        self.set_vert(v, whole);
+    }
+
+    /// Vertex `v` is a mix of old vertices.
+    fn set_vert(&mut self, v: u32, parts: Weights) {
+        let source = match parts.as_slice() {
+            [] => NONE,
+            [(old, _)] => *old,
+            _ => {
+                self.blend_parts.extend_from_slice(&parts);
+                self.blend_starts.push(self.blend_parts.len() as u32);
+                (self.blend_starts.len() as u32 - 2) | BLEND
+            }
+        };
+        let v = v as usize;
+        if self.verts.len() <= v {
+            self.verts.resize(v + 1, NONE);
+        }
+        self.verts[v] = source;
+    }
+
+    /// Vertex `v` lies at `t` between `a` and `b`.
+    pub(crate) fn vert_between(&mut self, v: u32, a: u32, b: u32, t: f32) {
+        self.vert(v, &[(a, 1.0 - t), (b, t)]);
+    }
+
+    /// Vertex `v` lies in the middle of `ring`.
+    pub(crate) fn vert_amid(&mut self, v: u32, ring: &[u32]) {
+        if self.active {
+            let weight = 1.0 / ring.len().max(1) as f32;
+            let parts: Weights = ring.iter().map(|&r| (r, weight)).collect();
+            self.vert(v, &parts);
+        }
+    }
+
+    /// Face `f` is made from the old face `from`, or from none if that is [`NONE`].
+    pub(crate) fn face(&mut self, f: u32, from: u32) {
+        if !self.active {
+            return;
+        }
+        let f = f as usize;
+        if self.faces.len() <= f {
+            self.faces.resize(f + 1, NONE);
+        }
+        self.faces[f] = from;
+    }
+
+    /// Face `f` joins the old faces `from`. It takes the values of the first.
+    pub(crate) fn face_joining(&mut self, f: u32, from: &[u32]) {
+        self.face(f, from.first().copied().unwrap_or(NONE));
+        if self.active && from.len() > 1 {
+            self.joined.insert(f, from[1..].to_vec());
+        }
+    }
+
+    /// The new faces come from these old ones, in order.
+    pub(crate) fn faces_from(&mut self, from: Vec<u32>) {
+        if self.active {
+            self.faces = from;
+        }
+    }
+
+    /// The vertices are renumbered: vertex `i` is the one that was `order[i]`.
+    pub(crate) fn keep_verts(&mut self, order: &[u32]) {
+        if !self.active {
+            return;
+        }
+        if let Some(new_of) = &mut self.welded {
+            let mut place = vec![NONE; self.verts.len()];
+            for (i, &v) in order.iter().enumerate() {
+                place[v as usize] = i as u32;
+            }
+            for v in new_of.iter_mut().filter(|v| **v != NONE) {
+                *v = place[*v as usize];
+            }
+        }
+        self.verts = order.iter().map(|&v| self.verts.get(v as usize).copied().unwrap_or(NONE)).collect();
+    }
+
+    /// The vertices are made anew, each a mix of old ones.
+    pub(crate) fn verts_from(&mut self, parts: Vec<Weights>) {
+        if self.active {
+            self.verts = vec![NONE; parts.len()];
+            for (v, parts) in parts.into_iter().enumerate() {
+                self.set_vert(v as u32, parts);
+            }
+        }
+    }
+
+    /// The faces are renumbered: face `i` is the one that was `order[i]`.
+    pub(crate) fn keep_faces(&mut self, order: &[u32]) {
+        if self.active {
+            self.faces = order.iter().map(|&f| self.faces.get(f as usize).copied().unwrap_or(NONE)).collect();
+            let mut joined = std::mem::take(&mut self.joined);
+            self.joined = order.iter().enumerate().filter_map(|(i, f)| Some((i as u32, joined.remove(f)?))).collect();
+        }
+    }
+
+    /// Several old vertices became one: `new_of[old]` is the new vertex, or [`NONE`].
+    pub(crate) fn weld(&mut self, new_of: Vec<u32>) {
+        if self.active {
+            self.welded = Some(new_of);
+        }
+    }
+
+    fn parts_of(&self, v: u32) -> Weights {
+        match self.verts.get(v as usize) {
+            None | Some(&NONE) => Vec::new(),
+            Some(&code) if code & BLEND != 0 => self.blend(code).to_vec(),
+            Some(&old) => vec![(old, 1.0)],
+        }
+    }
+
+    fn blend(&self, code: u32) -> &[(u32, f32)] {
+        let i = (code & !BLEND) as usize;
+        &self.blend_parts[self.blend_starts[i] as usize..self.blend_starts[i + 1] as usize]
+    }
+
+    /// Gives `attrs`, which still has the old values, those of the new mesh, and sizes it to that mesh.
+    pub(crate) fn finish(mut self, geom: &GeometryStore, topo: Option<&HalfEdgeMesh>, attrs: &mut AttributeStore) {
+        let (verts, tris) = (geom.vertex_count(), geom.tri_count());
+        let (edges, faces, corners) = topo.map_or_else(
+            || (0, geom.tri_to_face.iter().map(|&f| f as usize + 1).max().unwrap_or(0), tris * 3),
+            |t| (t.total_edge_slots(), t.total_face_slots(), t.total_corner_slots()),
+        );
+        if !self.active {
+            attrs.resize_domains(verts, edges, faces, corners);
+            return;
+        }
+        self.verts.resize(verts, NONE);
+        self.faces.resize(faces, NONE);
+        self.part_joined();
+        let welded = self.place_welded(geom);
+        self.carry_verts(attrs);
+        if let Some(topo) = topo {
+            for (f, from) in self.faces.iter_mut().enumerate() {
+                if !topo.face_alive.get(f) {
+                    *from = NONE;
+                }
+            }
+        }
+        attrs.permute_faces(&self.faces);
+        let old_edges = OldEdges::take(attrs);
+        attrs.resize_domains(verts, edges, faces, corners);
+        if let Some(topo) = topo {
+            self.carry_edges(topo, old_edges, attrs);
+        }
+        self.carry_corners(geom, welded.as_ref(), attrs);
+    }
+
+    /// Corner values must not mix pieces of the UV layout, so a face only draws on those of the
+    /// faces it joins that are in the piece of the first.
+    fn part_joined(&mut self) {
+        let Some(old) = self.corners.as_ref().filter(|_| !self.joined.is_empty()) else { return };
+        let charts = old.charts();
+        let chart_of = |face: u32| old.tris_of(face).first().map(|&t| charts[t as usize]);
+        for (face, others) in &mut self.joined {
+            let chart = chart_of(self.faces[*face as usize]);
+            others.retain(|&other| chart_of(other) == chart);
+        }
+    }
+
+    fn carry_verts(&self, attrs: &mut AttributeStore) {
+        if self.verts.iter().enumerate().all(|(v, &from)| v as u32 == from) && attrs.vert_select.len() == self.verts.len() {
+            return;
+        }
+        let skin = blended_skin(self, attrs);
+        for ((domain, _), column) in &mut attrs.columns {
+            if *domain == AttrDomain::Vertex {
+                *column = gather(column, self.verts.len(), |v, parts| match self.verts[v] {
+                    NONE => {}
+                    code if code & BLEND != 0 => parts.extend_from_slice(self.blend(code)),
+                    old => parts.push((old, 1.0)),
+                });
+            }
+        }
+        if let Some((bones, weights)) = skin {
+            attrs.set_column(AttrDomain::Vertex, semantic::SKIN_INDICES4, AttrColumn::U16x4(bones));
+            attrs.set_column(AttrDomain::Vertex, semantic::SKIN_WEIGHTS4, AttrColumn::Vec4(weights));
+        }
+        for bits in [&mut attrs.vert_select, &mut attrs.vert_hide] {
+            let mut moved = BitSet::new(self.verts.len());
+            if bits.count_ones() > 0 {
+                for (v, &code) in self.verts.iter().enumerate() {
+                    let set = match code {
+                        NONE => false,
+                        code if code & BLEND != 0 => self.blend(code).iter().all(|&(old, _)| bits.get(old as usize)),
+                        old => bits.get(old as usize),
+                    };
+                    if set {
+                        moved.set(v, true);
+                    }
+                }
+            }
+            *bits = moved;
+        }
+    }
+
+    /// An edge takes the values of the old edge it lies on, which both its ends name.
+    fn carry_edges(&self, topo: &HalfEdgeMesh, mut old: OldEdges, attrs: &mut AttributeStore) {
+        if self.edges.is_empty() {
+            return;
+        }
+        let by_old: HashMap<(u32, u32), u32> = self.edges.iter().map(|&(a, b, e)| (pair(a, b), e)).collect();
+        let mut by_new: HashMap<(u32, u32), u32> = HashMap::new();
+        if let Some(new_of) = &self.welded {
+            for &(a, b, e) in &self.edges {
+                let (a, b) = (new_of[a as usize], new_of[b as usize]);
+                if a == NONE || b == NONE || a == b {
+                    continue;
+                }
+                let first = *by_new.entry(pair(a, b)).or_insert(e);
+                if first != e {
+                    for bits in &mut old.flags {
+                        if bits.get(e as usize) {
+                            bits.set(first as usize, true);
+                        }
+                    }
+                }
+            }
+        }
+        let mut from = vec![NONE; topo.total_edge_slots()];
+        for e in topo.edge_alive.iter_ones() {
+            let (a, b) = (topo.edge_v0[e as usize], topo.edge_v1[e as usize]);
+            let found = by_new.get(&pair(a, b)).or_else(|| self.old_line(a, b).and_then(|line| by_old.get(&line)));
+            if let Some(&slot) = found {
+                from[e as usize] = slot;
+            }
+        }
+        old.put(&from, attrs);
+    }
+
+    /// The two old vertices that the vertices `a` and `b` lie between, if there are exactly two.
+    fn old_line(&self, a: u32, b: u32) -> Option<(u32, u32)> {
+        let mut ends = [NONE; 2];
+        let mut add = |old: u32| {
+            if ends.contains(&old) {
+                return true;
+            }
+            let free = ends.iter().position(|&end| end == NONE);
+            if let Some(free) = free {
+                ends[free] = old;
+            }
+            free.is_some()
+        };
+        for v in [a, b] {
+            let fits = match self.verts[v as usize] {
+                NONE => false,
+                code if code & BLEND != 0 => self.blend(code).iter().all(|&(old, _)| add(old)),
+                old => add(old),
+            };
+            if !fits {
+                return None;
+            }
+        }
+        (ends[1] != NONE).then(|| pair(ends[0], ends[1]))
+    }
+
+    /// Finds the place of every welded vertex on the old surface: the nearest point of the
+    /// triangles that ended in it, one for each piece of the UV layout. Vertex values follow it too.
+    fn place_welded(&mut self, geom: &GeometryStore) -> Option<WeldedCorners> {
+        let (new_of, old) = (self.welded.as_ref()?, self.corners.as_ref()?);
+        let mut moved: HashMap<u32, (f32, u32, [f32; 3])> = HashMap::new();
+        let chart_of_tri = old.charts();
+        let mut nearest: HashMap<(u32, u32), (f32, u32, [f32; 3])> = HashMap::with_capacity(geom.vertex_count() * 2);
+        for (t, tri) in old.tris.chunks_exact(3).enumerate() {
+            for k in 0..3 {
+                let v = new_of[tri[k] as usize];
+                if v == NONE || tri[..k].iter().any(|&earlier| new_of[earlier as usize] == v) {
+                    continue;
+                }
+                let (distance, weights) = old.closest(t, geom.vertex_pos(v));
+                let best = nearest.entry((v, chart_of_tri[t])).or_insert((f32::INFINITY, NONE, [0.0; 3]));
+                if distance < best.0 {
+                    *best = (distance, t as u32, weights);
+                }
+                let stands = old.positions.get(self.verts[v as usize] as usize) == Some(&geom.vertex_pos(v));
+                if !stands {
+                    let best = moved.entry(v).or_insert((f32::INFINITY, NONE, [0.0; 3]));
+                    if distance < best.0 {
+                        *best = (distance, t as u32, weights);
+                    }
+                }
+            }
+        }
+        let moved: Vec<(u32, Weights)> = moved
+            .into_iter()
+            .map(|(v, (_, t, weights))| (v, (0..3).filter(|&k| weights[k] > 0.0).map(|k| (old.tris[t as usize * 3 + k], weights[k])).collect()))
+            .collect();
+        for (v, parts) in moved {
+            self.set_vert(v, parts);
+        }
+        Some(WeldedCorners { chart_of_tri, places: nearest.into_iter().map(|(key, (_, t, weights))| (key, (t, weights))).collect() })
+    }
+
+    fn carry_corners(&self, geom: &GeometryStore, welded: Option<&WeldedCorners>, attrs: &mut AttributeStore) {
+        let Some(old) = &self.corners else { return };
+        for (name, column) in &old.columns {
+            let moved = gather(column, geom.tri_count() * 3, |corner, parts| {
+                let face = geom.tri_to_face.get(corner / 3).copied().unwrap_or(corner as u32 / 3);
+                self.corner_parts(old, welded, geom, geom.tri_indices[corner], face, parts);
+            });
+            attrs.set_column(AttrDomain::Corner, name, moved);
+        }
+    }
+
+    /// The old corners that the corner of `face` at vertex `v` takes its values from.
+    fn corner_parts(&self, old: &OldCorners, welded: Option<&WeldedCorners>, geom: &GeometryStore, v: u32, face: u32, parts: &mut Weights) {
+        let first = self.faces.get(face as usize).copied().unwrap_or(NONE);
+        if first == NONE {
+            return;
+        }
+        let others = self.joined.get(&face).map_or(&[][..], Vec::as_slice);
+        let sources = || std::iter::once(first).chain(others.iter().copied());
+        if let Some(welded) = welded {
+            for f in sources() {
+                let Some(&t) = old.tris_of(f).first() else { continue };
+                if let Some((t, weights)) = welded.places.get(&(v, welded.chart_of_tri[t as usize])) {
+                    parts.extend((0..3).filter(|&k| weights[k] > 0.0).map(|k| (t * 3 + k as u32, weights[k])));
+                    return;
+                }
+            }
+        }
+        let corner_at = |vertex: u32| {
+            sources().flat_map(|f| old.tris_of(f)).flat_map(|&t| t * 3..t * 3 + 3).find(|&corner| old.tris[corner as usize] == vertex)
+        };
+        match self.verts[v as usize] {
+            NONE => {}
+            code if code & BLEND != 0 => {
+                for &(vertex, weight) in self.blend(code) {
+                    match corner_at(vertex) {
+                        Some(corner) => parts.push((corner, weight)),
+                        None => {
+                            parts.clear();
+                            break;
+                        }
+                    }
+                }
+            }
+            vertex => parts.extend(corner_at(vertex).map(|corner| (corner, 1.0))),
+        }
+        if parts.is_empty() {
+            // The vertex comes from beyond the source face: take the nearest point on it.
+            let p = geom.vertex_pos(v);
+            let nearest = sources()
+                .flat_map(|f| old.tris_of(f))
+                .map(|&t| (t, old.closest(t as usize, p)))
+                .min_by(|a, b| a.1.0.total_cmp(&b.1.0));
+            if let Some((t, (_, weights))) = nearest {
+                parts.extend((0..3).filter(|&k| weights[k] > 0.0).map(|k| (t * 3 + k as u32, weights[k])));
+            }
+        }
+    }
+}
+
+impl OldCorners {
+    fn of(geom: &GeometryStore, topo: Option<&HalfEdgeMesh>, attrs: &AttributeStore, welds: bool, face_slots: usize) -> Option<Self> {
+        let corner_count = geom.tri_count() * 3;
+        let mut columns: Vec<(String, AttrColumn)> = attrs
+            .columns
+            .iter()
+            .filter(|((domain, name), column)| *domain == AttrDomain::Corner && name != semantic::UV0 && column.len() == corner_count)
+            .map(|((_, name), column)| (name.clone(), column.clone()))
+            .collect();
+        if attrs.uv0_corner().is_some() || (welds && attrs.uv0_vertex().is_some()) {
+            columns.push((semantic::UV0.to_string(), AttrColumn::Vec2(triangle_uvs(geom, topo, attrs))));
+        }
+        if columns.is_empty() && !welds {
+            return None;
+        }
+        let face_of = |t: usize| geom.tri_to_face.get(t).copied().unwrap_or(t as u32) as usize;
+        let slots = (0..geom.tri_count()).map(|t| face_of(t) + 1).max().unwrap_or(0).max(face_slots);
+        let mut face_starts = vec![0u32; slots + 1];
+        for t in 0..geom.tri_count() {
+            face_starts[face_of(t) + 1] += 1;
+        }
+        for f in 0..slots {
+            face_starts[f + 1] += face_starts[f];
+        }
+        let mut next = face_starts.clone();
+        let mut face_tris = vec![0u32; geom.tri_count()];
+        for t in 0..geom.tri_count() {
+            let place = &mut next[face_of(t)];
+            face_tris[*place as usize] = t as u32;
+            *place += 1;
+        }
+        Some(Self {
+            columns,
+            positions: (0..geom.vertex_count()).map(|v| geom.vertex_pos(v as u32)).collect(),
+            tris: geom.tri_indices.clone(),
+            face_starts,
+            face_tris,
+        })
+    }
+
+    fn tris_of(&self, face: u32) -> &[u32] {
+        let f = face as usize;
+        if f + 1 >= self.face_starts.len() {
+            return &[];
+        }
+        &self.face_tris[self.face_starts[f] as usize..self.face_starts[f + 1] as usize]
+    }
+
+    fn closest(&self, t: usize, p: [f32; 3]) -> (f32, [f32; 3]) {
+        let [a, b, c] = [0, 1, 2].map(|k| self.positions[self.tris[t * 3 + k] as usize]);
+        closest_point_on_triangle(p, a, b, c)
+    }
+
+    /// The piece of the UV layout each triangle is in: pieces end where the UVs of two neighbours differ.
+    fn charts(&self) -> Vec<u32> {
+        let uvs = self.columns.iter().find(|(name, _)| name == semantic::UV0).and_then(|(_, column)| match column {
+            AttrColumn::Vec2(uvs) => Some(uvs.as_slice()),
+            _ => None,
+        });
+        let count = self.tris.len() / 3;
+        let mut parent: Vec<u32> = (0..count as u32).collect();
+        let Some(uvs) = uvs else { return vec![0; count] };
+        fn root(parent: &mut [u32], mut t: u32) -> u32 {
+            while parent[t as usize] != t {
+                parent[t as usize] = parent[parent[t as usize] as usize];
+                t = parent[t as usize];
+            }
+            t
+        }
+        let mut sides: Vec<(u32, u32, u32)> = (0..self.tris.len() as u32)
+            .map(|c| {
+                let next = if c % 3 == 2 { c - 2 } else { c + 1 };
+                let (a, b) = pair(self.tris[c as usize], self.tris[next as usize]);
+                (a, b, c)
+            })
+            .collect();
+        sides.sort_unstable();
+        let uv_at = |c: u32, vertex: u32| {
+            let next = if c % 3 == 2 { c - 2 } else { c + 1 };
+            uvs[if self.tris[c as usize] == vertex { c } else { next } as usize]
+        };
+        let same = |p: [f32; 2], q: [f32; 2]| (p[0] - q[0]).abs() < 1e-5 && (p[1] - q[1]).abs() < 1e-5;
+        for two in sides.windows(2) {
+            let ((a, b, c), (d, e, f)) = (two[0], two[1]);
+            if (a, b) == (d, e) && same(uv_at(c, a), uv_at(f, a)) && same(uv_at(c, b), uv_at(f, b)) {
+                let (p, q) = (root(&mut parent, c / 3), root(&mut parent, f / 3));
+                parent[q as usize] = p;
+            }
+        }
+        (0..count as u32).map(|t| root(&mut parent, t)).collect()
+    }
+}
+
+/// The flags and columns of the old edges, taken out of the store.
+struct OldEdges {
+    flags: [BitSet; 3],
+    columns: Vec<(String, AttrColumn)>,
+}
+
+impl OldEdges {
+    fn take(attrs: &mut AttributeStore) -> Self {
+        let flags = [&mut attrs.edge_select, &mut attrs.edge_seam, &mut attrs.edge_sharp].map(|bits| std::mem::replace(bits, BitSet::new(0)));
+        let mut columns = Vec::new();
+        for ((domain, name), column) in &mut attrs.columns {
+            if *domain == AttrDomain::Edge {
+                let empty = AttrColumn::new(column.attr_type(), 0);
+                columns.push((name.clone(), std::mem::replace(column, empty)));
+            }
+        }
+        Self { flags, columns }
+    }
+
+    fn put(self, from: &[u32], attrs: &mut AttributeStore) {
+        for (name, mut column) in self.columns {
+            column.permute(from);
+            attrs.set_column(AttrDomain::Edge, &name, column);
+        }
+        let [select, seam, sharp] = self.flags;
+        for (into, old) in [(&mut attrs.edge_select, select), (&mut attrs.edge_seam, seam), (&mut attrs.edge_sharp, sharp)] {
+            for (e, &slot) in from.iter().enumerate() {
+                if slot != NONE && old.get(slot as usize) {
+                    into.set(e, true);
+                }
+            }
+        }
+    }
+}
+
+/// Bones and weights of vertices that lie between others: the four strongest of all their bones.
+#[allow(clippy::type_complexity)]
+fn blended_skin(carry: &Carry, attrs: &AttributeStore) -> Option<(Vec<[u16; 4]>, Vec<[f32; 4]>)> {
+    let AttrColumn::U16x4(bones) = attrs.get(AttrDomain::Vertex, semantic::SKIN_INDICES4)? else { return None };
+    let AttrColumn::Vec4(weights) = attrs.get(AttrDomain::Vertex, semantic::SKIN_WEIGHTS4)? else { return None };
+    let mut out = (vec![[0u16; 4]; carry.verts.len()], vec![[0.0f32; 4]; carry.verts.len()]);
+    let mut all: Vec<(u16, f32)> = Vec::with_capacity(16);
+    for v in 0..carry.verts.len() {
+        let code = carry.verts[v];
+        if code == NONE {
+            continue;
+        }
+        if code & BLEND == 0 {
+            let old = code as usize;
+            out.0[v] = bones.get(old).copied().unwrap_or_default();
+            out.1[v] = weights.get(old).copied().unwrap_or_default();
+            continue;
+        }
+        all.clear();
+        for &(old, part) in carry.blend(code) {
+            let (Some(b), Some(w)) = (bones.get(old as usize), weights.get(old as usize)) else { continue };
+            for k in 0..4 {
+                if w[k] <= 0.0 {
+                    continue;
+                }
+                match all.iter_mut().find(|(bone, _)| *bone == b[k]) {
+                    Some((_, sum)) => *sum += w[k] * part,
+                    None => all.push((b[k], w[k] * part)),
+                }
+            }
+        }
+        let total: f32 = all.iter().map(|(_, w)| w).sum();
+        all.sort_by(|a, b| b.1.total_cmp(&a.1));
+        all.truncate(4);
+        let kept: f32 = all.iter().map(|(_, w)| w).sum();
+        for (k, &(bone, w)) in all.iter().enumerate() {
+            out.0[v][k] = bone;
+            out.1[v][k] = w * total / kept.max(1e-12);
+        }
+    }
+    Some(out)
+}
+
+/// A column of `len` values, each mixed from the old places and weights that `parts` lists for it.
+/// Numbers that name something, such as a material slot, come from the place with the most weight.
+fn gather(column: &AttrColumn, len: usize, parts: impl Fn(usize, &mut Weights) + Sync) -> AttrColumn {
+    fn fill<T: Copy + Default + Send + Sync>(old: &[T], len: usize, parts: &(impl Fn(usize, &mut Weights) + Sync), mix: impl Fn(&[T], &[(u32, f32)]) -> T + Sync) -> Vec<T> {
+        let mut out = vec![T::default(); len];
+        let place = out.as_mut_ptr() as usize;
+        parallel_for(len, 8192, |begin, end| {
+            let mut list = Weights::with_capacity(16);
+            for i in begin..end {
+                list.clear();
+                parts(i, &mut list);
+                list.retain(|&(from, _)| (from as usize) < old.len());
+                let value = match list.as_slice() {
+                    [] => continue,
+                    [(from, _)] => old[*from as usize],
+                    many => mix(old, many),
+                };
+                // SAFETY: the ranges of `parallel_for` do not overlap and lie within `out`.
+                unsafe { *(place as *mut T).add(i) = value }
+            }
+        });
+        out
+    }
+    fn number(value: impl Fn(u32) -> f32, list: &[(u32, f32)]) -> f32 {
+        let (mut sum, mut total, mut low, mut high) = (0.0f32, 0.0f32, f32::INFINITY, f32::NEG_INFINITY);
+        for &(from, weight) in list {
+            let x = value(from);
+            sum += x * weight;
+            total += weight;
+            low = low.min(x);
+            high = high.max(x);
+        }
+        // Rounding must not carry a value past those it is mixed from: a mask of 1 stays exactly 1.
+        (sum / total).max(low).min(high)
+    }
+    fn numbers<const N: usize>(old: &[[f32; N]], list: &[(u32, f32)]) -> [f32; N] {
+        std::array::from_fn(|n| number(|from| old[from as usize][n], list))
+    }
+    fn strongest<T: Copy>(old: &[T], list: &[(u32, f32)]) -> T {
+        let mut best = list[0];
+        for &part in list {
+            if part.1 > best.1 {
+                best = part;
+            }
+        }
+        old[best.0 as usize]
+    }
+    let parts = &parts;
+    match column {
+        AttrColumn::F32(old) => AttrColumn::F32(fill(old, len, parts, |old, list| number(|from| old[from as usize], list))),
+        AttrColumn::Vec2(old) => AttrColumn::Vec2(fill(old, len, parts, numbers)),
+        AttrColumn::Vec3(old) => AttrColumn::Vec3(fill(old, len, parts, numbers)),
+        AttrColumn::Vec4(old) => AttrColumn::Vec4(fill(old, len, parts, numbers)),
+        AttrColumn::U32(old) => AttrColumn::U32(fill(old, len, parts, strongest)),
+        AttrColumn::I32(old) => AttrColumn::I32(fill(old, len, parts, strongest)),
+        AttrColumn::U8(old) => AttrColumn::U8(fill(old, len, parts, strongest)),
+        AttrColumn::U16x4(old) => AttrColumn::U16x4(fill(old, len, parts, strongest)),
+        AttrColumn::U64(old) => AttrColumn::U64(fill(old, len, parts, strongest)),
+    }
+}
+
+/// The mix of the vertices of `ring` that stands for a point on its outline.
+pub(crate) fn on_outline(positions: &[[f32; 3]], ring: &[u32], p: [f32; 3]) -> Weights {
+    let mut best = (f32::INFINITY, Weights::new());
+    for (i, &a) in ring.iter().enumerate() {
+        let b = ring[(i + 1) % ring.len()];
+        let (pa, pb) = (positions[a as usize], positions[b as usize]);
+        let (along, to): ([f32; 3], [f32; 3]) = (std::array::from_fn(|k| pb[k] - pa[k]), std::array::from_fn(|k| p[k] - pa[k]));
+        let length2: f32 = along.iter().map(|x| x * x).sum();
+        let t = (along.iter().zip(&to).map(|(x, y)| x * y).sum::<f32>() / length2.max(1e-20)).clamp(0.0, 1.0);
+        let distance: f32 = (0..3).map(|k| (to[k] - along[k] * t).powi(2)).sum();
+        if distance < best.0 {
+            best = (distance, [(a, 1.0 - t), (b, t)].into_iter().filter(|&(_, weight)| weight > 1e-6).collect());
+        }
+    }
+    best.1
+}
