@@ -781,6 +781,23 @@ impl Skeleton {
         }
     }
 
+    /// Takes a bone out of use. Its number stays, and what it already moves follows its parent, as do its children.
+    pub fn retire_bone(&mut self, bone_id: u16) -> bool {
+        let Some(bone) = self.bones.get_mut(bone_id as usize) else { return false };
+        let parent = bone.parent;
+        bone.name.clear();
+        bone.deform = false;
+        bone.constraints.clear();
+        bone.pose_location = [0.0; 3];
+        bone.pose_rotation = quat_identity();
+        bone.pose_scale = [1.0; 3];
+        for child in self.bones.iter_mut().filter(|b| b.parent == Some(bone_id)) {
+            child.parent = parent;
+            child.connected = false;
+        }
+        true
+    }
+
     /// Renames `bone_id` in place. Returns `false` if out of range or `new_name` is blank.
     pub fn rename_bone(&mut self, bone_id: u16, new_name: impl Into<String>) -> bool {
         let trimmed = new_name.into().trim().to_string();

@@ -6,9 +6,10 @@ use crate::attr::{AttrColumn, AttrDomain, AttributeStore, semantic};
 use crate::boolean::{self, BooleanOp};
 use crate::cad_bridge::{self, CadFaceRef};
 use crate::decimate;
-use crate::dirty::{DirtyRange, DirtyTracker};
+use crate::dirty::{DirtyFlags, DirtyRange, DirtyTracker};
 use crate::edit::{self, EditResult};
 use crate::edit_advanced;
+use crate::edit_history::MeshExtras;
 use crate::edit_b5::{self, MiterMode, TriangulateMethod};
 use crate::edit_b5_ext::{self, CustomNormalOp};
 use crate::paint::{self, GradientKind, PaintBlendMode, PaintBrushParams, UdimTextureSet};
@@ -32,6 +33,7 @@ use crate::sculpt_filters::{self, AutoMaskFlags, ClothForceKind, ColorFilterKind
 use crate::sculpt_layers::{self, MeshAudit, SculptLayerStack};
 use crate::shapekeys::ShapeKeyStack;
 use crate::skin::SkinData;
+use crate::skin_rest::Palette;
 use crate::subdiv;
 use crate::topology::HalfEdgeMesh;
 use crate::undo::{UndoEntry, UndoStack};
@@ -84,6 +86,8 @@ pub struct Mesh {
     pub shape_keys: ShapeKeyStack,
     pub modifiers: ModifierStack,
     pub skin: SkinData,
+    /// The weights of a bone as colours, which are drawn in place of the mesh's own and belong to no file or step.
+    pub(crate) weight_colors: Option<Vec<[f32; 4]>>,
     pub dirty: DirtyTracker,
     pub undo: UndoStack,
     /// The mesh as the edit in progress found it, between `begin_edit` and `end_edit`.
@@ -162,6 +166,7 @@ impl Clone for Mesh {
             shape_keys: self.shape_keys.clone(),
             modifiers: self.modifiers.clone(),
             skin: self.skin.clone(),
+            weight_colors: None,
             dirty: DirtyTracker::default(),
             undo: UndoStack::default(),
             open_edit: None,
@@ -227,6 +232,7 @@ impl Mesh {
             shape_keys: ShapeKeyStack::default(),
             modifiers: ModifierStack::default(),
             skin: SkinData::default(),
+            weight_colors: None,
             dirty,
             undo: UndoStack::default(),
             open_edit: None,
@@ -363,7 +369,7 @@ impl Mesh {
 
     /// Ensures the Morton-sorted spatial PBVH is built and ready for sculpting or raycasting.
     /// When multiresolution is active, preserves hierarchical vertex indexing (`morton_reorder = false`).
-    /// Sculpt layers and shape keys hold a value per vertex too, so the numbers stay with them as well.
+    /// Sculpt layers, shape keys and the rest pose of a skin hold a value per vertex too, so the numbers stay with them as well.
     pub fn ensure_pbvh(&mut self, morton_reorder: bool) {
         if !self.pbvh.valid {
             // A mesh that the history just gave back was sorted when the index was last built on
@@ -375,6 +381,7 @@ impl Mesh {
                 && !self.multires.is_active()
                 && !self.sculpt_layers.is_active()
                 && !self.shape_keys.is_active()
+                && self.skin.rest_px.is_empty()
                 && !keeps_numbers;
             let untouched_edit = do_morton && self.open_edit_is_untouched();
             if do_morton && !self.stroke.active {
@@ -1119,6 +1126,7 @@ impl Mesh {
     }
 
     pub fn transform_selected_mat4(&mut self, mat4: &[f32; 16]) -> u32 {
+        let before = (self.shape_keys.is_active() && self.moves_as_a_whole()).then(|| Box::new(MeshExtras::of(self)));
         let count = edit_ops::transform_selected_mat4(
             &mut self.geom,
             self.topo.as_ref(),
@@ -1130,8 +1138,17 @@ impl Mesh {
         );
         if count > 0 {
             self.ray_bvh.invalidate();
+            if let Some(before) = before {
+                self.shape_keys.transform(mat4);
+                self.undo.put_extras_of_last_step(true, before);
+            }
         }
         count
+    }
+
+    /// Whether nothing is selected, so that a transform moves every vertex.
+    fn moves_as_a_whole(&self) -> bool {
+        crate::edit::collect_selected_vertices(self.geom.vertex_count(), self.topo.as_ref(), &self.attrs).is_empty()
     }
 
     pub fn proportional_translate(
@@ -1494,12 +1511,39 @@ impl Mesh {
         self.skin.capture_rest_pose(&self.geom);
     }
 
+    /// Poses the mesh from its shape at rest. What was sculpted or moved since the last pose is kept.
     pub fn evaluate_skin_lbs(&mut self, bones: &[BoneMat3x4]) -> bool {
-        self.skin.evaluate_lbs(&mut self.geom, &self.attrs, &mut self.dirty, bones)
+        self.skin.take_in_edits(&self.geom, &self.attrs);
+        let posed = self.skin.evaluate_lbs(&mut self.geom, &self.attrs, &mut self.dirty, bones);
+        self.finish_pose(posed.then(|| Palette::Linear(bones.to_vec())))
     }
 
+    /// As [`Self::evaluate_skin_lbs`], with dual quaternions, which keep the volume at a joint.
     pub fn evaluate_skin_dqs(&mut self, bones: &[DualQuat]) -> bool {
-        self.skin.evaluate_dqs(&mut self.geom, &self.attrs, &mut self.dirty, bones)
+        self.skin.take_in_edits(&self.geom, &self.attrs);
+        let posed = self.skin.evaluate_dqs(&mut self.geom, &self.attrs, &mut self.dirty, bones);
+        self.finish_pose(posed.then(|| Palette::Dual(bones.to_vec())))
+    }
+
+    fn finish_pose(&mut self, palette: Option<Palette>) -> bool {
+        let Some(palette) = palette else { return false };
+        self.skin.note_posed(&self.geom, palette);
+        self.pbvh.invalidate();
+        self.ray_bvh.invalidate();
+        true
+    }
+
+    /// Poses the mesh with bendy bones. They bend each vertex on its own, so later edits can't be brought back to rest.
+    pub fn deform_with_bendy_bones(&mut self, skeleton: &crate::rigging::Skeleton) -> bool {
+        self.skin.take_in_edits(&self.geom, &self.attrs);
+        let pose = skeleton.evaluate();
+        if !skeleton.deform_mesh_with_bbones(&pose, &self.skin, &mut self.geom, &self.attrs, &mut self.dirty) {
+            return false;
+        }
+        self.skin.posed = None;
+        self.pbvh.invalidate();
+        self.ray_bvh.invalidate();
+        true
     }
 
     // --- CAD Hybrid Provenance Bridge (dittoCAD) ---
@@ -3296,10 +3340,24 @@ impl Mesh {
         crate::menu_ops::uv_randomize_islands(self, max_offset, max_rot_rad, scale_range, seed)
     }
 
+    /// Draws the mesh in `colors`, one for each vertex, instead of its own, or in its own again.
+    pub fn show_weight_colors(&mut self, colors: Option<Vec<[f32; 4]>>) {
+        if colors.is_none() && self.weight_colors.is_none() {
+            return;
+        }
+        self.weight_colors = colors;
+        self.note_new_colors();
+    }
+
+    /// Says that the vertex colours were replaced, so that every vertex is sent for drawing again.
+    pub fn note_new_colors(&mut self) {
+        self.dirty.mark_attribute_dirty(DirtyFlags::COLORS_PAINT, None);
+    }
+
     // --- Zero-Copy Render Sync (moonshine 48B layout + raw SoA) ---
 
     pub fn sync_moonshine_render_buffer(&mut self) -> &[DirtyRange] {
-        self.geom.sync_moonshine_render_buffer(&self.attrs, &mut self.dirty)
+        self.geom.sync_moonshine_render_buffer(&self.attrs, self.weight_colors.as_deref(), &mut self.dirty)
     }
 
     #[inline]

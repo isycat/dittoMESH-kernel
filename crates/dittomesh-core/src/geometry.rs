@@ -976,6 +976,7 @@ impl GeometryStore {
     pub fn sync_moonshine_render_buffer<'a>(
         &mut self,
         attrs: &AttributeStore,
+        colors: Option<&[[f32; 4]]>,
         dirty: &'a mut DirtyTracker,
     ) -> &'a [DirtyRange] {
         let n = self.vertex_count();
@@ -1008,9 +1009,9 @@ impl GeometryStore {
             .tangent0_vertex()
             .filter(|s| s.len() == n)
             .map_or(std::ptr::null(), |s| s.as_ptr().cast::<f32>());
-        let col_ptr = attrs
-            .color0_vertex()
+        let col_ptr = colors
             .filter(|s| s.len() == n)
+            .or_else(|| attrs.color0_vertex().filter(|s| s.len() == n))
             .map_or(std::ptr::null(), |s| s.as_ptr().cast::<f32>());
         let uv0_ptr = attrs
             .uv0_vertex()

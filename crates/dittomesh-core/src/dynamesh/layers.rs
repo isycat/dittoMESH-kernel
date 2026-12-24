@@ -66,6 +66,7 @@ impl Mesh {
     /// Puts the offsets of both stacks in vertex columns. The first of each stack is that of the mesh
     /// from the base, which also holds what no layer has recorded.
     fn send_off(&mut self) {
+        self.shape_keys.take_in_edits(&self.geom);
         let vc = self.geom.vertex_count();
         let geom = &self.geom;
         let mut columns = Vec::new();
@@ -117,6 +118,9 @@ impl Mesh {
                     *d = values.map_or_else(|| vec![0.0; vc], |values| par_fill(vc, |v| values[v][a]));
                 }
             }
+        }
+        if self.shape_keys.basis_px.len() == vc {
+            self.shape_keys.note_shown(&self.geom);
         }
     }
 }

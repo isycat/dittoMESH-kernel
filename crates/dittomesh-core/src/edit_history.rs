@@ -75,7 +75,8 @@ impl MeshExtras {
             + layers.layers.iter().map(|layer| layer.dx.len() * 3).sum::<usize>()
             + keys.basis_px.len() * 3
             + keys.keys.iter().map(|key| key.dx.len() * 3).sum::<usize>()
-            + self.skin.rest_px.len() * 6;
+            + keys.shown.as_ref().map_or(0, |shown| shown[0].len() * 3)
+            + self.skin.rest_px.len() * 9;
         floats * 4 + self.multires.approx_bytes()
     }
 }

@@ -7,6 +7,7 @@ use crate::attr::{AttrColumn, AttrDomain, AttrType, AttributeStore, semantic};
 use crate::dirty::{DirtyFlags, DirtyRange, DirtyTracker};
 use crate::geometry::GeometryStore;
 use crate::pool::parallel_for;
+use crate::skin_rest::{Palette, PosedShape};
 use crate::zig_ffi::{BoneMat3x4, DualQuat, dm_zig_dqs_deform, dm_zig_lbs_deform};
 
 #[repr(u32)]
@@ -28,6 +29,8 @@ pub struct SkinData {
     pub rest_nx: Vec<f32>,
     pub rest_ny: Vec<f32>,
     pub rest_nz: Vec<f32>,
+    /// Where the last pose left the mesh. None if that is not known, as in files from before it was saved.
+    pub(crate) posed: Option<std::sync::Arc<PosedShape>>,
 }
 
 impl SkinData {
@@ -45,6 +48,7 @@ impl SkinData {
         self.rest_nx = geom.nx.clone();
         self.rest_ny = geom.ny.clone();
         self.rest_nz = geom.nz.clone();
+        self.note_posed(geom, Palette::Rest);
     }
 
     /// Ensures the 4-influence skin attribute columns exist on `attrs` and returns mutable slices.
@@ -1002,7 +1006,7 @@ fn is_bone_point_visible(bvh: &crate::ray_bvh::RayBvh, p: [f32; 3], closest: [f3
 }
 
 #[inline]
-fn max_bone_index(idx: &[[u16; 4]]) -> usize {
+pub(crate) fn max_bone_index(idx: &[[u16; 4]]) -> usize {
     let mut m0 = 0u16;
     let mut m1 = 0u16;
     let mut m2 = 0u16;

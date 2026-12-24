@@ -1002,6 +1002,10 @@ uint32_t dm_skeleton_get_bone_name(const DmSkeleton* skel, uint32_t bone_idx, ui
 int32_t dm_skeleton_set_bone_name(DmSkeleton* skel, uint32_t bone_idx, const uint8_t* name_utf8, size_t name_len);
 /* Changes the rest of a bone so that, in the pose it has now, it goes from a head to a tail. The roll is that at rest. */
 int32_t dm_skeleton_place_bone(DmSkeleton* skel, uint16_t bone_id, float hx, float hy, float hz, float tx, float ty, float tz, float roll);
+/* Makes the pose of a skeleton its rest. The meshes it moves take their shape as theirs with dm_skin_capture_rest_pose. */
+int32_t dm_skeleton_apply_pose(DmSkeleton* skel);
+/* Takes a bone out of use: no name, no weights when binding, its children go to its parent. Its number stays. */
+int32_t dm_skeleton_retire_bone(DmSkeleton* skel, uint16_t bone_id);
 /* The rolls at rest in radians. Returns how many it wrote. */
 uint32_t dm_skeleton_get_rolls(const DmSkeleton* skel, float* out_rolls, uint32_t max_bones);
 /* Position of the skeleton as it is now in its history: a new one if it changed since the last call. It starts at 0. */
@@ -1192,6 +1196,7 @@ int32_t dm_mesh_set_vertex_colors(DmScene* scene, DmMeshId mesh_id, const float*
 int32_t dm_mesh_set_corner_colors(DmScene* scene, DmMeshId mesh_id, const float* rgba_floats, uint32_t corner_count);
 uint32_t dm_sculpt_mask_by_face_set(DmScene* scene, DmMeshId mesh_id, int32_t face_set_id, float value);
 uint32_t dm_sculpt_topology_rake(DmScene* scene, DmMeshId mesh_id, float cx, float cy, float cz, float dx, float dy, float dz, float radius, float strength);
+/* Draws the mesh in a heatmap of the weights of a group, or in its own colours again if group_id < 0. */
 int32_t dm_weight_preview_to_color0(DmScene* scene, DmMeshId mesh_id, int32_t group_id);
 int32_t dm_mat_stack_bake_vertex_colors(DmMaterialStack* stack, const DmScene* scene, DmMeshId mesh_id, uint32_t layer_id);
 int32_t dm_mat_stack_sync_uv_gutter(DmMaterialStack* stack, const DmScene* scene, DmMeshId mesh_id);

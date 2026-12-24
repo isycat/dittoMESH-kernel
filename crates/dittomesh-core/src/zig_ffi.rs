@@ -120,7 +120,7 @@ pub struct MoonshineVertex48 {
 const _: () = assert!(std::mem::size_of::<MoonshineVertex48>() == 48);
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct BoneMat3x4 {
     pub m00: f32,
     pub m01: f32,
@@ -137,6 +137,15 @@ pub struct BoneMat3x4 {
 }
 
 impl BoneMat3x4 {
+    pub(crate) fn to_floats(self) -> [f32; 12] {
+        let Self { m00, m01, m02, tx, m10, m11, m12, ty, m20, m21, m22, tz } = self;
+        [m00, m01, m02, tx, m10, m11, m12, ty, m20, m21, m22, tz]
+    }
+
+    pub(crate) fn from_floats([m00, m01, m02, tx, m10, m11, m12, ty, m20, m21, m22, tz]: [f32; 12]) -> Self {
+        Self { m00, m01, m02, tx, m10, m11, m12, ty, m20, m21, m22, tz }
+    }
+
     pub const IDENTITY: Self = Self {
         m00: 1.0, m01: 0.0, m02: 0.0, tx: 0.0,
         m10: 0.0, m11: 1.0, m12: 0.0, ty: 0.0,
@@ -145,7 +154,7 @@ impl BoneMat3x4 {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct DualQuat {
     pub rx: f32,
     pub ry: f32,
@@ -158,6 +167,15 @@ pub struct DualQuat {
 }
 
 impl DualQuat {
+    pub(crate) fn to_floats(self) -> [f32; 8] {
+        let Self { rx, ry, rz, rw, dx, dy, dz, dw } = self;
+        [rx, ry, rz, rw, dx, dy, dz, dw]
+    }
+
+    pub(crate) fn from_floats([rx, ry, rz, rw, dx, dy, dz, dw]: [f32; 8]) -> Self {
+        Self { rx, ry, rz, rw, dx, dy, dz, dw }
+    }
+
     pub const IDENTITY: Self = Self {
         rx: 0.0, ry: 0.0, rz: 0.0, rw: 1.0,
         dx: 0.0, dy: 0.0, dz: 0.0, dw: 0.0,

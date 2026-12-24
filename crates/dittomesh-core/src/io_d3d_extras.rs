@@ -3,6 +3,8 @@
 //!
 //! These are chunks with a tag and a length, so readers skip those they don't know, and older ones stop before them.
 
+use std::sync::Arc;
+
 use super::{Reader, read_skeleton, write_f32, write_i32, write_skeleton, write_str, write_u8, write_u32};
 use crate::attr::{AttrColumn, AttrDomain, AttrType, AttributeStore, semantic};
 use crate::bitset::BitSet;
@@ -13,7 +15,9 @@ use crate::scene::Mesh;
 use crate::sculpt_layers::{SculptLayer, SculptLayerStack};
 use crate::shapekeys::{ShapeKey, ShapeKeyStack};
 use crate::skin::SkinData;
+use crate::skin_rest::{Palette, PosedShape};
 use crate::topology::{HalfEdgeMesh, NONE};
+use crate::zig_ffi::{BoneMat3x4, DualQuat};
 
 const PREFIX: &[u8; 4] = b"D3DX";
 const MESH: &[u8; 4] = b"MESH";
@@ -295,9 +299,9 @@ fn write_mesh(out: &mut Vec<u8>, source: &Source<'_>) {
         });
     }
     write_sculpt_layers(out, &mesh.sculpt_layers);
-    write_shape_keys(out, &mesh.shape_keys);
+    write_shape_keys(out, &mesh.shape_keys, &mesh.geom);
     write_levels(out, &mesh.multires, &mesh.geom);
-    write_skin(out, &mesh.skin);
+    write_skin(out, &mesh.skin, &mesh.geom);
 }
 
 fn read_mesh(r: &mut Reader<'_>, mesh: &mut Mesh) -> Result<(), String> {
@@ -310,7 +314,7 @@ fn read_mesh(r: &mut Reader<'_>, mesh: &mut Mesh) -> Result<(), String> {
             EDGE_COLUMNS => read_edge_columns(body, mesh)?,
             FLAGS => read_flags(body, mesh)?,
             SCULPT_LAYERS => mesh.sculpt_layers = read_sculpt_layers(body)?,
-            SHAPE_KEYS => mesh.shape_keys = read_shape_keys(body)?,
+            SHAPE_KEYS => mesh.shape_keys = read_shape_keys(body, &mesh.geom)?,
             LEVELS => {
                 let levels = read_levels(body)?;
                 let active = levels.levels.get(levels.active_level as usize).ok_or("invalid subdivision level in .d3d")?;
@@ -319,7 +323,7 @@ fn read_mesh(r: &mut Reader<'_>, mesh: &mut Mesh) -> Result<(), String> {
                 }
             }
             TRIANGLES => read_triangles(body, mesh)?,
-            SKIN => mesh.skin = read_skin(body)?,
+            SKIN => mesh.skin = read_skin(body, &mesh.geom)?,
             _ => {}
         }
     }
@@ -468,7 +472,31 @@ fn read_sculpt_layers(r: &mut Reader<'_>) -> Result<SculptLayerStack, String> {
     Ok(SculptLayerStack { base_px, base_py, base_pz, layers, active_layer })
 }
 
-fn write_shape_keys(out: &mut Vec<u8>, stack: &ShapeKeyStack) {
+/// Where a stack or a skin last left the mesh: a byte, then the places unless they are those of the mesh.
+fn write_places(out: &mut Vec<u8>, places: Option<&[Vec<f32>; 3]>, geom: &GeometryStore) {
+    let Some([x, y, z]) = places.filter(|places| places[0].len() == geom.vertex_count()) else {
+        return write_u8(out, 0);
+    };
+    if [x, y, z] == [&geom.px, &geom.py, &geom.pz] {
+        return write_u8(out, 1);
+    }
+    write_u8(out, 2);
+    write_all(out, &[x, y, z]);
+}
+
+fn read_places(r: &mut Reader<'_>, geom: &GeometryStore) -> Result<Option<[Vec<f32>; 3]>, String> {
+    // Files from before this was saved end here.
+    if r.pos == r.data.len() {
+        return Ok(None);
+    }
+    Ok(match r.read_u8()? {
+        1 => Some([&geom.px, &geom.py, &geom.pz].map(Vec::clone)),
+        2 => Some(read_xyz(r, geom.vertex_count())?),
+        _ => None,
+    })
+}
+
+fn write_shape_keys(out: &mut Vec<u8>, stack: &ShapeKeyStack, geom: &GeometryStore) {
     let len = stack.basis_px.len();
     let whole = stack.keys.iter().all(|key| [&key.dx, &key.dy, &key.dz].iter().all(|d| d.len() == len));
     if !stack.is_active() || !whole {
@@ -484,10 +512,11 @@ fn write_shape_keys(out: &mut Vec<u8>, stack: &ShapeKeyStack) {
             write_u8(out, u8::from(key.muted));
             write_all(out, &[&key.dx, &key.dy, &key.dz]);
         }
+        write_places(out, stack.shown.as_ref(), geom);
     });
 }
 
-fn read_shape_keys(r: &mut Reader<'_>) -> Result<ShapeKeyStack, String> {
+fn read_shape_keys(r: &mut Reader<'_>, geom: &GeometryStore) -> Result<ShapeKeyStack, String> {
     let len = r.read_u32()? as usize;
     let [basis_px, basis_py, basis_pz] = read_xyz(r, len)?;
     let mut keys = Vec::new();
@@ -497,7 +526,7 @@ fn read_shape_keys(r: &mut Reader<'_>) -> Result<ShapeKeyStack, String> {
         let [dx, dy, dz] = read_xyz(r, len)?;
         keys.push(ShapeKey { name, weight, min_weight, max_weight, muted, dx, dy, dz });
     }
-    Ok(ShapeKeyStack { basis_px, basis_py, basis_pz, keys })
+    Ok(ShapeKeyStack { basis_px, basis_py, basis_pz, keys, shown: read_places(r, geom)? })
 }
 
 /// The coarsest level in full, and of the finer ones only their detail: the rest follows from the level below.
@@ -584,7 +613,31 @@ fn read_indices(r: &mut Reader<'_>, end: usize) -> Result<Vec<u32>, String> {
     Ok(values)
 }
 
-fn write_skin(out: &mut Vec<u8>, skin: &SkinData) {
+fn write_palette(out: &mut Vec<u8>, palette: &Palette) {
+    let mut bones = |kind: u8, values: Vec<f32>| {
+        write_u8(out, kind);
+        write_u32(out, values.len() as u32);
+        write_floats(out, &values);
+    };
+    match palette {
+        Palette::Rest => bones(0, Vec::new()),
+        Palette::Linear(all) => bones(1, all.iter().flat_map(|b| b.to_floats()).collect()),
+        Palette::Dual(all) => bones(2, all.iter().flat_map(|b| b.to_floats()).collect()),
+    }
+}
+
+fn read_palette(r: &mut Reader<'_>) -> Result<Palette, String> {
+    let kind = r.read_u8()?;
+    let len = r.read_u32()? as usize;
+    let values = read_floats(r, len)?;
+    Ok(match kind {
+        1 => Palette::Linear(values.as_chunks().0.iter().map(|b| BoneMat3x4::from_floats(*b)).collect()),
+        2 => Palette::Dual(values.as_chunks().0.iter().map(|b| DualQuat::from_floats(*b)).collect()),
+        _ => Palette::Rest,
+    })
+}
+
+fn write_skin(out: &mut Vec<u8>, skin: &SkinData, geom: &GeometryStore) {
     if *skin == SkinData::default() {
         return;
     }
@@ -596,10 +649,12 @@ fn write_skin(out: &mut Vec<u8>, skin: &SkinData) {
         }
         write_u32(out, skin.rest_px.len() as u32);
         write_all(out, &[&skin.rest_px, &skin.rest_py, &skin.rest_pz, &skin.rest_nx, &skin.rest_ny, &skin.rest_nz]);
+        write_places(out, skin.posed.as_ref().map(|posed| &posed.at), geom);
+        write_palette(out, skin.posed.as_ref().map_or(&Palette::Rest, |posed| &posed.palette));
     });
 }
 
-fn read_skin(r: &mut Reader<'_>) -> Result<SkinData, String> {
+fn read_skin(r: &mut Reader<'_>, geom: &GeometryStore) -> Result<SkinData, String> {
     let mut skin = SkinData::default();
     for _ in 0..r.read_u32()? {
         let name = r.read_str()?;
@@ -608,6 +663,9 @@ fn read_skin(r: &mut Reader<'_>) -> Result<SkinData, String> {
     let len = r.read_u32()? as usize;
     [skin.rest_px, skin.rest_py, skin.rest_pz] = read_xyz(r, len)?;
     [skin.rest_nx, skin.rest_ny, skin.rest_nz] = read_xyz(r, len)?;
+    if let Some(at) = read_places(r, geom)? {
+        skin.posed = Some(Arc::new(PosedShape { at, palette: read_palette(r)? }));
+    }
     Ok(skin)
 }
 

@@ -13,6 +13,7 @@
 //!   exact 4×4 matrix inversion (`invert_mat4`) and world-space hit position/normal!
 
 use crate::edit::collect_selected_vertices;
+use crate::edit_history::MeshExtras;
 use crate::pbvh::RayHit;
 use crate::pool::parallel_for;
 use crate::scene::{Mesh, Scene};
@@ -91,6 +92,8 @@ pub struct EditTransformSession {
     soft_verts: Vec<u32>,
     soft_positions: Vec<[f32; 3]>,
     is_noted: Vec<bool>,
+    /// The last matrix of a drag, if it moves every vertex.
+    whole: Option<[f32; 16]>,
 }
 
 impl EditTransformSession {
@@ -138,6 +141,7 @@ impl EditTransformSession {
             self.rest_positions.push([mesh.geom.px[i], mesh.geom.py[i], mesh.geom.pz[i]]);
         }
         self.verts = verts;
+        self.whole = None;
         self.active = true;
         self.verts.len() as u32
     }
@@ -154,6 +158,7 @@ impl EditTransformSession {
             mesh.geom.py[i] = delta_mat4[1] * rp[0] + delta_mat4[5] * rp[1] + delta_mat4[9] * rp[2] + delta_mat4[13];
             mesh.geom.pz[i] = delta_mat4[2] * rp[0] + delta_mat4[6] * rp[1] + delta_mat4[10] * rp[2] + delta_mat4[14];
         }
+        self.whole = (self.verts.len() == vc).then_some(*delta_mat4);
         mesh.pbvh.invalidate();
         mesh.ray_bvh.invalidate();
         mesh.geom.update_touched_vertices_local(&self.verts, &mut mesh.dirty);
@@ -171,6 +176,10 @@ impl EditTransformSession {
             verts,
             positions,
         });
+        if let Some(matrix) = self.whole.take().filter(|_| mesh.shape_keys.is_active()) {
+            mesh.undo.put_extras_of_last_step(true, Box::new(MeshExtras::of(mesh)));
+            mesh.shape_keys.transform(&matrix);
+        }
         true
     }
 

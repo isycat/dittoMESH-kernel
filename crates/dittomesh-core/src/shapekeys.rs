@@ -27,6 +27,9 @@ pub struct ShapeKeyStack {
     pub basis_py: Vec<f32>,
     pub basis_pz: Vec<f32>,
     pub keys: Vec<ShapeKey>,
+    /// The mesh as the stack last made or read it. What differs from it was changed on the mesh since, and no key
+    /// holds it. None if that is not known, as in files from before it was saved.
+    pub(crate) shown: Option<[Vec<f32>; 3]>,
 }
 
 impl ShapeKeyStack {
@@ -38,6 +41,48 @@ impl ShapeKeyStack {
         self.basis_px = geom.px.clone();
         self.basis_py = geom.py.clone();
         self.basis_pz = geom.pz.clone();
+        self.note_shown(geom);
+    }
+
+    pub(crate) fn note_shown(&mut self, geom: &GeometryStore) {
+        let here = [&geom.px, &geom.py, &geom.pz];
+        match &mut self.shown {
+            Some(shown) => shown.iter_mut().zip(here).for_each(|(kept, now)| kept.clone_from(now)),
+            None => self.shown = Some(here.map(Vec::clone)),
+        }
+    }
+
+    /// Adds what changed on the mesh since the stack last made it to the basis, so that every key goes with it.
+    pub(crate) fn take_in_edits(&mut self, geom: &GeometryStore) {
+        let count = geom.vertex_count();
+        let Some(shown) = self.shown.as_ref().filter(|shown| shown[0].len() == count && self.basis_px.len() == count) else {
+            return;
+        };
+        let basis = [&mut self.basis_px, &mut self.basis_py, &mut self.basis_pz];
+        for ((basis, shown), now) in basis.into_iter().zip(shown).zip([&geom.px, &geom.py, &geom.pz]) {
+            if shown != now {
+                basis.iter_mut().zip(shown).zip(now).for_each(|((b, then), now)| *b += now - then);
+            }
+        }
+        self.note_shown(geom);
+    }
+
+    /// Moves the basis, and turns and scales the keys, along with a mesh that was transformed as a whole.
+    pub(crate) fn transform(&mut self, mat4: &[f32; 16]) {
+        let apply = |x: &mut [f32], y: &mut [f32], z: &mut [f32], w: f32| {
+            for ((x, y), z) in x.iter_mut().zip(y).zip(z) {
+                let p = [*x, *y, *z];
+                let row = |r: usize| mat4[r] * p[0] + mat4[4 + r] * p[1] + mat4[8 + r] * p[2] + mat4[12 + r] * w;
+                (*x, *y, *z) = (row(0), row(1), row(2));
+            }
+        };
+        apply(&mut self.basis_px, &mut self.basis_py, &mut self.basis_pz, 1.0);
+        if let Some([x, y, z]) = &mut self.shown {
+            apply(x, y, z, 1.0);
+        }
+        for key in &mut self.keys {
+            apply(&mut key.dx, &mut key.dy, &mut key.dz, 0.0);
+        }
     }
 
     /// Adds a new shape key recording the delta between `geom`'s current positions and Basis.
@@ -54,6 +99,7 @@ impl ShapeKeyStack {
             dy[v] = geom.py[v] - self.basis_py[v];
             dz[v] = geom.pz[v] - self.basis_pz[v];
         }
+        self.note_shown(geom);
         let idx = self.keys.len();
         self.keys.push(ShapeKey {
             name: name.into(),
@@ -93,7 +139,7 @@ impl ShapeKeyStack {
     }
 
     /// Resets `geom` to stored Basis positions without modifying key weights.
-    pub fn reset_to_basis(&self, geom: &mut GeometryStore, pbvh: &mut Pbvh, dirty: &mut DirtyTracker) -> bool {
+    pub fn reset_to_basis(&mut self, geom: &mut GeometryStore, pbvh: &mut Pbvh, dirty: &mut DirtyTracker) -> bool {
         let vc = self.basis_px.len();
         if vc == 0 || vc != geom.vertex_count() {
             return false;
@@ -103,17 +149,20 @@ impl ShapeKeyStack {
         geom.pz.copy_from_slice(&self.basis_pz);
         geom.recompute_normals_full();
         geom.recompute_aabb();
+        self.note_shown(geom);
         pbvh.invalidate();
         dirty.mark_all_dirty(vc as u32);
         true
     }
 
     /// Evaluates Basis + weighted sum of all unmuted Shape Keys in parallel directly into `geom`!
-    pub fn evaluate(&self, geom: &mut GeometryStore, pbvh: &mut Pbvh, dirty: &mut DirtyTracker) -> bool {
+    /// What was sculpted or moved since, and is in no key, goes into the basis first.
+    pub fn evaluate(&mut self, geom: &mut GeometryStore, pbvh: &mut Pbvh, dirty: &mut DirtyTracker) -> bool {
         let vc = self.basis_px.len();
         if vc == 0 || vc != geom.vertex_count() {
             return false;
         }
+        self.take_in_edits(geom);
         geom.px.copy_from_slice(&self.basis_px);
         geom.py.copy_from_slice(&self.basis_py);
         geom.pz.copy_from_slice(&self.basis_pz);
@@ -146,6 +195,7 @@ impl ShapeKeyStack {
 
         geom.recompute_normals_full();
         geom.recompute_aabb();
+        self.note_shown(geom);
         pbvh.invalidate();
         dirty.mark_all_dirty(vc as u32);
         true

@@ -478,10 +478,10 @@ fn apply_single_modifier(modifier: &Modifier, mesh: &mut Mesh) {
                     apply_lattice_ffd(mesh, *dims, *min, *max, offsets);
                 }
                 Modifier::SkeletonLbs { bones } => {
-                    mesh.evaluate_skin_lbs(bones);
+                    mesh.skin.evaluate_lbs(&mut mesh.geom, &mesh.attrs, &mut mesh.dirty, bones);
                 }
                 Modifier::SkeletonDqs { bones } => {
-                    mesh.evaluate_skin_dqs(bones);
+                    mesh.skin.evaluate_dqs(&mut mesh.geom, &mesh.attrs, &mut mesh.dirty, bones);
                 }
                 Modifier::Weld { threshold } => {
                     mesh.merge_vertices_by_distance(*threshold);

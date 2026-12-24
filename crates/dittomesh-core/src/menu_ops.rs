@@ -1295,6 +1295,7 @@ pub fn propagate_to_shapes(mesh: &mut Mesh) -> u32 {
     if mesh.shape_keys.basis_px.len() != vc { return 0; }
     let any_sel = mesh.attrs.vert_select.count_ones() > 0;
     let mut cnt = 0u32;
+    mesh.shape_keys.take_in_edits(&mesh.geom);
     for v in 0..vc {
         if any_sel && !mesh.attrs.vert_select.get(v) { continue; }
         mesh.shape_keys.basis_px[v] = mesh.geom.px[v];

@@ -59,6 +59,9 @@ pub mod sculpt_layers;
 pub mod selection;
 pub mod shapekeys;
 pub mod skin;
+mod skin_rest;
+#[cfg(test)]
+mod posed_edit_tests;
 pub mod subdiv;
 pub mod mesh_bake;
 pub mod tangents;

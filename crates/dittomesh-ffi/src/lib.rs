@@ -2501,7 +2501,7 @@ pub unsafe extern "C" fn dm_mesh_set_vertex_colors(
         dittomesh_core::attr::semantic::COLOR0,
         dittomesh_core::attr::AttrColumn::Vec4(cols),
     );
-    mesh.dirty.attribute_generation = mesh.dirty.attribute_generation.wrapping_add(1);
+    mesh.note_new_colors();
     1
 })
 }
@@ -3663,8 +3663,8 @@ pub unsafe extern "C" fn dm_weight_paint_dab(
 })
 }
 
-/// Writes a Blender-style weight-paint heatmap (`0.0` blue -> `0.25` cyan -> `0.5` green -> `0.75` yellow -> `1.0` red)
-/// for `group_id >= 0` into the mesh's `COLOR0` vertex attribute, or resets `COLOR0` to neutral white when `group_id < 0`.
+/// Draws the mesh in a heatmap of the weights of `group_id` (`0.0` blue -> `0.25` cyan -> `0.5` green -> `0.75` yellow -> `1.0` red),
+/// or in its own colours again when `group_id < 0`. The vertex colours of the mesh stay as they are.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_weight_preview_to_color0(
     scene: *mut DmScene,
@@ -3676,8 +3676,12 @@ pub unsafe extern "C" fn dm_weight_preview_to_color0(
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     let vc = mesh.geom.vertex_count();
     if vc == 0 { return 0; }
-    let mut colors = vec![[1.0f32, 1.0, 1.0, 1.0]; vc];
-    if group_id >= 0 {
+    if group_id < 0 {
+        mesh.show_weight_colors(None);
+        return 1;
+    }
+    let mut colors = vec![[1.0f32; 4]; vc];
+    {
         let gid = group_id as u16;
         let bones = match mesh.attrs.get(dittomesh_core::AttrDomain::Vertex, dittomesh_core::semantic::SKIN_INDICES4) {
             Some(dittomesh_core::AttrColumn::U16x4(b)) => Some(b.as_slice()),
@@ -3706,12 +3710,7 @@ pub unsafe extern "C" fn dm_weight_preview_to_color0(
             };
         }
     }
-    mesh.attrs.set_column(
-        dittomesh_core::AttrDomain::Vertex,
-        dittomesh_core::semantic::COLOR0,
-        dittomesh_core::AttrColumn::Vec4(colors),
-    );
-    mesh.dirty.attribute_generation = mesh.dirty.attribute_generation.wrapping_add(1);
+    mesh.show_weight_colors(Some(colors));
     1
 })
 }
@@ -3991,17 +3990,7 @@ pub unsafe extern "C" fn dm_skeleton_evaluate_and_skin(
     if skel.is_null() || scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
     let pose = unsafe { (*skel).inner.evaluate() };
-    let ok = if use_dqs != 0 {
-        mesh.skin.evaluate_dqs(&mut mesh.geom, &mesh.attrs, &mut mesh.dirty, &pose.skin_dqs)
-    } else {
-        mesh.skin.evaluate_lbs(&mut mesh.geom, &mesh.attrs, &mut mesh.dirty, &pose.skin_lbs)
-    };
-    if ok {
-        mesh.ray_bvh.invalidate();
-        1
-    } else {
-        0
-    }
+    i32::from(if use_dqs != 0 { mesh.evaluate_skin_dqs(&pose.skin_dqs) } else { mesh.evaluate_skin_lbs(&pose.skin_lbs) })
 })
 }
 
@@ -4012,15 +4001,7 @@ pub unsafe extern "C" fn dm_skeleton_deform_bbones(
     catch_ffi_panic("dm_skeleton_deform_bbones", FfiFallback::ffi_fallback(), || {
     if skel.is_null() || scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
-    let s = unsafe { &(*skel).inner };
-    let pose = s.evaluate();
-    let ok = s.deform_mesh_with_bbones(&pose, &mesh.skin, &mut mesh.geom, &mesh.attrs, &mut mesh.dirty);
-    if ok {
-        mesh.ray_bvh.invalidate();
-        1
-    } else {
-        0
-    }
+    i32::from(mesh.deform_with_bendy_bones(unsafe { &(*skel).inner }))
 })
 }
 
@@ -8599,6 +8580,25 @@ pub unsafe extern "C" fn dm_skeleton_place_bone(
     catch_ffi_panic("dm_skeleton_place_bone", FfiFallback::ffi_fallback(), || {
     if skel.is_null() { return 0; }
     i32::from(unsafe { &mut *skel }.inner.place_bone(bone_id, [hx, hy, hz], [tx, ty, tz], roll))
+})
+}
+
+/// Makes the pose of a skeleton its rest. The meshes it moves take their shape as theirs with `dm_skin_capture_rest_pose`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_skeleton_apply_pose(skel: *mut DmSkeleton) -> i32 {
+    catch_ffi_panic("dm_skeleton_apply_pose", FfiFallback::ffi_fallback(), || {
+    if skel.is_null() { return 0; }
+    i32::from(unsafe { &mut *skel }.inner.apply_pose_as_rest())
+})
+}
+
+/// Takes a bone out of use. Its number stays, as the numbers of bones are places in a list, but it has no name, binding
+/// gives it no weights and its children go to its parent. What it already moves follows that parent.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_skeleton_retire_bone(skel: *mut DmSkeleton, bone_id: u16) -> i32 {
+    catch_ffi_panic("dm_skeleton_retire_bone", FfiFallback::ffi_fallback(), || {
+    if skel.is_null() { return 0; }
+    i32::from(unsafe { &mut *skel }.inner.retire_bone(bone_id))
 })
 }
 
