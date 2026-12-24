@@ -85,4 +85,33 @@ fn main() {
         after.vbo_partial_uploads - before.vbo_partial_uploads,
         after.ibo_uploads - before.ibo_uploads,
     );
+
+    // Undoing the stroke, as the app does it: the step itself, the mesh sent to the graphics card,
+    // and the start of the next stroke. Then the same for redoing it.
+    gpu.sync_mesh(&mut scene, mesh_id);
+    for redo in [false, true] {
+        let before = gpu.stats();
+        let mesh = scene.get_mut(mesh_id).expect("the sphere");
+        let t = Instant::now();
+        let done = if redo { mesh.redo() } else { mesh.undo() };
+        let step = ms(t);
+        let t = Instant::now();
+        gpu.sync_mesh(&mut scene, mesh_id);
+        let sync = ms(t);
+        let mesh = scene.get_mut(mesh_id).expect("the sphere");
+        let t = Instant::now();
+        mesh.set_mode(MeshMode::Sculpt);
+        mesh.begin_sculpt_stroke(BrushKind::Draw, [0.0, 0.0, 1.0]);
+        mesh.end_sculpt_stroke();
+        let stroke = ms(t);
+        let t = Instant::now();
+        gpu.sync_mesh(&mut scene, mesh_id);
+        let again = ms(t);
+        let after = gpu.stats();
+        println!(
+            "  {} ({done}): step {step:.2} ms, sync to GPU {sync:.2} ms, start of the next stroke {stroke:.2} ms, sync after it {again:.2} ms, {:.1} MiB of vertices sent",
+            if redo { "redo" } else { "undo" },
+            (after.vbo_bytes_uploaded - before.vbo_bytes_uploaded) as f64 / 1048576.0,
+        );
+    }
 }

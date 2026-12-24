@@ -672,7 +672,7 @@ mod tests {
                     let before = shape(mesh);
                     if sorted_anyway {
                         mesh.pbvh.invalidate();
-                        mesh.numbering_indexed_at = None;
+                        mesh.numbers_indexed = None;
                     }
                     mesh.set_mode(MeshMode::Sculpt);
                     mesh.begin_sculpt_stroke(BrushKind::Draw, [0.0, 0.0, 1.0]);

@@ -71,9 +71,11 @@ pub struct Mesh {
     /// starting state for undo. Only the focused refine keeps one.
     pub dyntopo_shadow: Option<Box<DyntopoShadow>>,
     /// Set when undoing or redoing a topology-changing stroke dropped the spatial index: the
-    /// topology change counter right after it. While the counter still reads that, the mesh has the
-    /// vertex numbers the index was built on before, and building it again keeps them.
-    pub(crate) numbering_indexed_at: Option<u64>,
+    /// counts of vertices and triangle corners right after it. While the mesh stays in sculpt mode
+    /// with those counts, it has the vertex numbers the index was built on before, and building
+    /// the index again keeps them. The change counters cannot tell this: sending the mesh to the
+    /// graphics card after such a step raises them.
+    pub(crate) numbers_indexed: Option<(usize, usize)>,
     pub stroke_runner: StrokeRunner,
     pub multires: MultiresStack,
     pub sculpt_layers: SculptLayerStack,
@@ -144,7 +146,7 @@ impl Clone for Mesh {
             stroke: SculptStroke::default(),
             pending_dyntopo_undo: false,
             dyntopo_shadow: None,
-            numbering_indexed_at: None,
+            numbers_indexed: None,
             stroke_runner: StrokeRunner::new(StrokeConfig::default()),
             multires: self.multires.clone(),
             sculpt_layers: self.sculpt_layers.clone(),
@@ -205,7 +207,7 @@ impl Mesh {
             stroke: SculptStroke::default(),
             pending_dyntopo_undo: false,
             dyntopo_shadow: None,
-            numbering_indexed_at: None,
+            numbers_indexed: None,
             stroke_runner: StrokeRunner::new(StrokeConfig::default()),
             multires: MultiresStack::default(),
             sculpt_layers: SculptLayerStack::default(),
@@ -311,8 +313,8 @@ impl Mesh {
             // A mesh that the history just gave back was sorted when the index was last built on
             // it, and its leaves are the ranges of vertices they were then. Sorting it again would
             // gain nothing and would cost the sort and the whole copies that keep the history right.
-            let keeps_numbers = self.numbering_indexed_at == Some(self.dirty.topology_generation);
-            self.numbering_indexed_at = None;
+            let keeps_numbers = self.has_indexed_numbers();
+            self.numbers_indexed = None;
             let do_morton = morton_reorder && !self.multires.is_active() && !keeps_numbers;
             if do_morton && !self.stroke.active {
                 self.keep_history_across_renumbering();
@@ -363,6 +365,7 @@ impl Mesh {
         self.mode = mode;
         if mode != MeshMode::Sculpt {
             self.dyntopo_shadow = None;
+            self.numbers_indexed = None;
         }
         match mode {
             MeshMode::Edit => {
@@ -1287,14 +1290,19 @@ impl Mesh {
     /// Whether the mesh has the vertex numbers of a spatial index: one that is built, or one that a
     /// step of the history dropped with nothing changing the topology since.
     fn index_and_numbering(&self) -> bool {
-        self.pbvh.valid || self.numbering_indexed_at == Some(self.dirty.topology_generation)
+        self.pbvh.valid || self.has_indexed_numbers()
+    }
+
+    /// Whether a step of the history left the mesh with the vertex numbers of the index it dropped.
+    fn has_indexed_numbers(&self) -> bool {
+        self.numbers_indexed == Some((self.geom.vertex_count(), self.geom.tri_indices.len()))
     }
 
     /// After a step of the history: a topology-changing stroke kept as what it changed gives the
     /// mesh exactly as it was on its other side, numbers included, and the index was in use there.
     fn note_numbering_after_history_step(&mut self, indexed_before: bool, stroke_delta: bool) {
-        self.numbering_indexed_at =
-            (indexed_before && stroke_delta && !self.pbvh.valid).then_some(self.dirty.topology_generation);
+        self.numbers_indexed = (indexed_before && stroke_delta && !self.pbvh.valid && self.mode == MeshMode::Sculpt)
+            .then_some((self.geom.vertex_count(), self.geom.tri_indices.len()));
     }
 
     pub fn undo(&mut self) -> bool {

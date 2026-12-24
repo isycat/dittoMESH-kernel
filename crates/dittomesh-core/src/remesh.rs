@@ -4761,13 +4761,20 @@ mod spike_tests {
             assert!(mesh.pbvh.valid);
             assert_spatial_index_is_exact(&mesh, [0.35f32.sin(), 0.0, 0.35f32.cos()], 0.3, "after a stroke on the rebuilt index");
 
-            // Anything else that changes the topology ends that: the next index sorts the vertices.
+            // Sending the mesh to the graphics card in between, as the app does, changes nothing in that.
             assert!(mesh.undo());
-            mesh.dirty.mark_all_dirty(mesh.geom.vertex_count() as u32);
+            mesh.sync_moonshine_render_buffer();
+            mesh.clear_gpu_dirty_ranges();
+            start_a_stroke(&mut mesh, "after an undo and a sync");
+
+            // Leaving sculpt mode ends it: the next index sorts the vertices.
+            assert!(mesh.redo());
+            assert!(!mesh.pbvh.valid);
+            mesh.set_mode(MeshMode::Object);
             let x = mesh.geom.px.clone();
             mesh.set_mode(MeshMode::Sculpt);
             assert!(mesh.pbvh.valid);
-            assert!(mesh.geom.px != x, "a mesh changed since the undo is sorted again");
+            assert!(mesh.geom.px != x, "a mesh that left sculpt mode since the undo is sorted again");
         });
     }
 
