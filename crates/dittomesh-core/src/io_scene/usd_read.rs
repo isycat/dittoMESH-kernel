@@ -2,8 +2,9 @@
 
 use std::collections::BTreeMap;
 
+use crate::attr::{AttrColumn, AttrDomain, semantic};
 use super::{
-    SceneAsset, attach_face_slots, attach_polygon_corner_uvs, mat4_det3, mat4_euler_deg, mat4_euler_xyz_deg, mat4_identity, mat4_inverse, mat4_mul, mat4_point,
+    SceneAsset, attach_face_slots, attach_polygon_corner_uvs, bind_as_read, mat4_det3, mat4_euler_deg, mat4_euler_xyz_deg, mat4_identity, mat4_inverse, mat4_mul, mat4_point,
     mat4_scale, mat4_translation,
 };
 use crate::rigging::Skeleton;
@@ -288,6 +289,22 @@ struct Scene<'a> {
     without_material: bool,
     name: Option<&'a str>,
     skeleton: Option<Skeleton>,
+    /// The joints of the skeleton by their full names.
+    joints: Vec<&'a str>,
+    skins: Vec<Skin<'a>>,
+}
+
+/// How joints move the points of one mesh.
+struct Skin<'a> {
+    first: usize,
+    count: usize,
+    /// The joints that the numbers mean, if those are not all of the skeleton.
+    joints: Option<Vec<&'a str>>,
+    indices: Vec<f64>,
+    weights: Vec<f64>,
+    per_point: usize,
+    /// All points move alike.
+    rigid: bool,
 }
 
 const NO_MATERIAL: u32 = u32::MAX;
@@ -308,7 +325,10 @@ impl<'a> Scene<'a> {
         let material = prim.material().or(material);
         match prim.kind {
             "Mesh" => self.add_mesh(prim, &world, material),
-            "Skeleton" if self.skeleton.is_none() => self.skeleton = read_skeleton(prim, &world),
+            "Skeleton" if self.skeleton.is_none() => {
+                self.skeleton = read_skeleton(prim, &world);
+                self.joints = strings(prim.word("joints").unwrap_or(""));
+            }
             _ => {}
         }
         for child in &prim.children {
@@ -326,6 +346,14 @@ impl<'a> Scene<'a> {
         self.points.extend(points.as_chunks::<3>().0.iter().map(|p| mat4_point(world, *p)));
         let count = self.points.len() - first as usize;
         self.name = self.name.or(Some(prim.name));
+
+        if let (Some(indices), Some(weights)) = (prim.values("primvars:skel:jointIndices"), prim.values("primvars:skel:jointWeights")) {
+            let about = prim.properties.get("primvars:skel:jointIndices").map_or("", |p| p.about);
+            let size = about.split_once("elementSize").and_then(|(_, size)| numbers(size).first().copied()).unwrap_or(1.0);
+            let joints = prim.word("skel:joints").map(strings).filter(|j| !j.is_empty());
+            let rigid = strings(about).contains(&"constant");
+            self.skins.push(Skin { first: first as usize, count, joints, indices, weights, per_point: (size as usize).max(1), rigid });
+        }
 
         let own = self.slot(material);
         let mut slots = vec![own; counts.len()];
@@ -361,6 +389,41 @@ impl<'a> Scene<'a> {
             self.slots.push(slots[face]);
             self.without_material |= slots[face] == NO_MATERIAL;
         }
+    }
+}
+
+impl Scene<'_> {
+    /// The four strongest joints of every point, by their numbers in the skeleton.
+    fn attach_weights(&self, mesh: &mut Mesh) {
+        let count = self.points.len();
+        if self.skeleton.is_none() || self.skins.is_empty() || mesh.geom.vertex_count() != count {
+            return;
+        }
+        let mut bones = vec![[0u16; 4]; count];
+        let mut weights = vec![[0.0f32; 4]; count];
+        for skin in &self.skins {
+            let bone_of = |joint: f64| {
+                let Some(joints) = &skin.joints else { return Some(joint as usize).filter(|j| *j < self.joints.len()) };
+                let name = joints.get(joint as usize)?;
+                self.joints.iter().position(|j| j == name)
+            };
+            for point in 0..skin.count {
+                let from = if skin.rigid { 0 } else { point * skin.per_point };
+                let places = from..from + skin.per_point;
+                let (Some(joints), Some(strengths)) = (skin.indices.get(places.clone()), skin.weights.get(places)) else { break };
+                let mut all: Vec<(usize, f64)> =
+                    joints.iter().zip(strengths).filter(|(_, w)| **w > 0.0).filter_map(|(j, w)| Some((bone_of(*j)?, *w))).collect();
+                all.sort_by(|a, b| b.1.total_cmp(&a.1));
+                all.truncate(4);
+                let sum: f64 = all.iter().map(|(_, w)| w).sum();
+                for (k, (bone, weight)) in all.into_iter().enumerate() {
+                    bones[skin.first + point][k] = bone as u16;
+                    weights[skin.first + point][k] = (weight / sum) as f32;
+                }
+            }
+        }
+        mesh.attrs.set_column(AttrDomain::Vertex, semantic::SKIN_INDICES4, AttrColumn::U16x4(bones));
+        mesh.attrs.set_column(AttrDomain::Vertex, semantic::SKIN_WEIGHTS4, AttrColumn::Vec4(weights));
     }
 }
 
@@ -457,6 +520,7 @@ pub fn import_usda(src: &str) -> Result<SceneAsset, String> {
     if scene.has_uvs {
         attach_polygon_corner_uvs(&mut mesh, scene.points.len(), &scene.offsets, &scene.corners, &scene.uvs);
     }
+    scene.attach_weights(&mut mesh);
     let mut names: Vec<String> = scene.materials.iter().map(|m| m.rsplit('/').next().unwrap_or(m).to_string()).collect();
     if scene.without_material && !names.is_empty() {
         names.push("Default".into());
@@ -464,5 +528,6 @@ pub fn import_usda(src: &str) -> Result<SceneAsset, String> {
     let last = names.len().saturating_sub(1) as u32;
     attach_face_slots(&mut mesh, scene.slots.into_iter().map(|s| s.min(last)).collect());
     mesh.material_names.clone_from(&names);
+    bind_as_read(&mut mesh);
     Ok(SceneAsset { mesh, skeleton: scene.skeleton, actions: Vec::new(), material_names: names, pbr_textures: None })
 }

@@ -316,13 +316,19 @@ fn rigged_cube() -> (Mesh, Skeleton) {
     (cube, skeleton)
 }
 
-fn assert_same_rig(asset: &SceneAsset, skeleton: &Skeleton) {
+fn assert_same_rig(asset: &mut SceneAsset, skeleton: &Skeleton) {
     let bones = &asset.skeleton.as_ref().expect("skeleton").bones;
     assert_eq!(bones.len(), skeleton.bones.len());
     for (a, b) in bones.iter().zip(&skeleton.bones) {
         assert_eq!(a.parent, b.parent);
         assert!(a.head.iter().zip(b.head).all(|(a, b)| (a - b).abs() < 1e-5), "{:?} instead of {:?}", a.head, b.head);
     }
+    let Some(AttrColumn::U16x4(bones)) = asset.mesh.attrs.get(AttrDomain::Vertex, semantic::SKIN_INDICES4) else { panic!("no weights") };
+    assert!((0..asset.mesh.geom.vertex_count()).all(|v| bones[v][0] == u16::from(asset.mesh.geom.py[v] > 0.0)));
+    let mut posed = skeleton.clone();
+    posed.bones[1].pose_location = [0.0, 0.5, 0.0];
+    assert!(asset.mesh.evaluate_skin_dqs(&posed.evaluate().skin_dqs));
+    assert!((bounds(&asset.mesh).1[1] - 1.5).abs() < 1e-4, "the bones move the mesh: {:?}", bounds(&asset.mesh));
 }
 
 #[test]
@@ -334,16 +340,14 @@ fn fbx_files_have_settings_an_object_and_its_connections() {
         assert!(nodes.iter().any(|n| n.name == needed), "no {needed}");
     }
     for file in [text.into_bytes(), export_fbx_binary(&cube, Some(&skeleton))] {
-        let asset = import_fbx_auto(&file).unwrap();
+        let mut asset = import_fbx_auto(&file).unwrap();
         assert_bounds(&asset.mesh, [-1.0; 3], [1.0; 3]);
         assert_eq!(asset.mesh.material_names, cube.material_names);
         assert_eq!(slots(&asset.mesh), slots(&cube));
         for (a, b) in asset.mesh.extract_triangle_uvs().iter().zip(cube.extract_triangle_uvs()) {
             assert!((a[0] - b[0]).abs() < 1e-5 && (a[1] - b[1]).abs() < 1e-5);
         }
-        assert_same_rig(&asset, &skeleton);
-        let Some(AttrColumn::U16x4(bones)) = asset.mesh.attrs.get(AttrDomain::Vertex, semantic::SKIN_INDICES4) else { panic!("no weights") };
-        assert!((0..cube.geom.vertex_count()).all(|v| bones[v][0] == u16::from(cube.geom.py[v] > 0.0)));
+        assert_same_rig(&mut asset, &skeleton);
     }
 }
 
@@ -438,9 +442,9 @@ fn usd_files_have_valid_names_and_are_no_subdivision_cages() {
     assert!(text.contains("def Mesh \"Cube_001\"") && text.contains("def Skeleton \"_2_Rig\""), "{}", &text[..300]);
     assert!(text.contains("uniform token subdivisionScheme = \"none\""));
     assert!(text.contains("\"Hip_L\", \"Hip_L/Knee\""));
-    let asset = import_usda(&text).unwrap();
+    let mut asset = import_usda(&text).unwrap();
     assert_bounds(&asset.mesh, [-1.0; 3], [1.0; 3]);
-    assert_same_rig(&asset, &skeleton);
+    assert_same_rig(&mut asset, &skeleton);
 }
 
 #[test]

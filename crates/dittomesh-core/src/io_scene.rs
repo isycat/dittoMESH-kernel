@@ -237,6 +237,13 @@ fn gltf_vertices(mesh: &Mesh, colored: bool) -> GltfVertices {
     GltfVertices { source, indices, uvs: has_uvs.then_some(uvs), tangents: has_uvs.then_some(tangents), colors }
 }
 
+/// Bones pose a mesh from its shape at rest, which for one from a file is the shape that it came with.
+fn bind_as_read(mesh: &mut Mesh) {
+    if crate::skin_rest::influences(&mesh.attrs, mesh.geom.vertex_count()).is_some() {
+        mesh.skin.capture_rest_pose(&mesh.geom);
+    }
+}
+
 /// The bones for a file that shows `mesh` as it is posed now, so their place now is their rest there. None when nothing
 /// binds the mesh to them.
 pub fn exported_skeleton(mesh: &Mesh, skeleton: &Skeleton) -> Option<Skeleton> {
@@ -701,7 +708,7 @@ pub fn import_glb_scene(bytes: &[u8]) -> Result<SceneAsset, String> {
     let data = gltf_read::Accessors { views: bvs, accessors: accs, bin };
     let nodes = gltf_read::Nodes::of(&root);
     let rig = gltf_read::Rig::read(&root, &nodes, &data);
-    let mesh = gltf_read::read_mesh(&root, &nodes, rig.as_ref(), &data)?;
+    let mut mesh = gltf_read::read_mesh(&root, &nodes, rig.as_ref(), &data)?;
     let read_f32s = |acc_idx: usize, comps: usize| data.floats(acc_idx, comps);
     let mut actions = Vec::new();
     let (skeleton, node_to_bone, bone_rest_rel) = match rig {
@@ -947,6 +954,7 @@ pub fn import_glb_scene(bytes: &[u8]) -> Result<SceneAsset, String> {
             }
         }
     }
+    bind_as_read(&mut mesh);
     Ok(SceneAsset { mesh, skeleton, actions, material_names, pbr_textures })
 }
 
@@ -2121,6 +2129,7 @@ fn import_fbx_nodes(roots: &[FbxNode]) -> Result<SceneAsset, String> {
 
     mesh.material_names = material_names.clone();
     let skeleton = if skel.bones.is_empty() { None } else { Some(skel) };
+    bind_as_read(&mut mesh);
     Ok(SceneAsset { mesh, skeleton, actions: Vec::new(), material_names, pbr_textures: None })
 }
 
