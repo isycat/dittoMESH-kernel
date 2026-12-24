@@ -15,7 +15,7 @@
 
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
-use std::sync::atomic::{AtomicBool, Ordering as AtomicOrd};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrd};
 use std::sync::Mutex;
 
 use crate::geometry::GeometryStore;
@@ -870,6 +870,29 @@ enum PackScoreMode {
     Wavefront,
 }
 
+/// Runs attempts in parallel and returns what the first one in order that succeeds gives, so that the result doesn't
+/// depend on which thread is faster. The function passed to an attempt tells whether an earlier one has succeeded.
+fn first_success<T: Send>(attempts: usize, run: impl Fn(usize, &dyn Fn() -> bool) -> Option<T> + Sync) -> Option<T> {
+    let first = AtomicUsize::new(usize::MAX);
+    let winner: Mutex<Option<(usize, T)>> = Mutex::new(None);
+    parallel_for(attempts, 1, |from, to| {
+        for attempt in from..to {
+            let outrun = || first.load(AtomicOrd::Relaxed) < attempt;
+            if outrun() {
+                return;
+            }
+            let Some(result) = run(attempt, &outrun) else { continue };
+            let mut winner = winner.lock().unwrap();
+            if winner.as_ref().is_none_or(|(best, _)| attempt < *best) {
+                *winner = Some((attempt, result));
+                first.store(attempt, AtomicOrd::Relaxed);
+            }
+            return;
+        }
+    });
+    winner.into_inner().unwrap().map(|(_, result)| result)
+}
+
 /// Runs one greedy exact-shape placement pass over `order` using `mode`.
 /// Returns `Ok(placements)` on success, or `Err((placed_count, failing_island_idx))` for Guided Local Search!
 #[allow(clippy::too_many_arguments)]
@@ -886,7 +909,7 @@ fn run_single_strategy<const GRID: usize, const WORDS: usize>(
     cell_to_v: f32,
     usable_w: f32,
     usable_h: f32,
-    abort: &AtomicBool,
+    outrun: &dyn Fn() -> bool,
 ) -> Result<Vec<IslandPlacement>, (usize, usize)> {
     let n = order.len();
     let mut occ_dilated = [[0u64; WORDS]; GRID];
@@ -896,7 +919,7 @@ fn run_single_strategy<const GRID: usize, const WORDS: usize>(
     let mut used_h = 0usize;
 
     for (rank, &i) in order.iter().enumerate() {
-        if abort.load(AtomicOrd::Relaxed) {
+        if outrun() {
             return Err((rank, i));
         }
         let cands = &masks_per_island[i];
@@ -1093,45 +1116,29 @@ fn try_scale_on_grid<const GRID: usize, const WORDS: usize>(
     };
 
     // Step B: Race ALL complementary strategies in parallel sharing the exact same L1-cached bitset masks!
-    let found_any = AtomicBool::new(false);
-    let winner: Mutex<Option<Vec<IslandPlacement>>> = Mutex::new(None);
     let failures: Mutex<Vec<(usize, usize, usize)>> = Mutex::new(Vec::new()); // (placed_count, fail_idx, strat_idx)
-    parallel_for(strategies.len(), 1, |s, e| {
-        for si in s..e {
-            if found_any.load(AtomicOrd::Relaxed) {
-                return;
-            }
-            let (order, mode) = strategies[si];
-            match run_single_strategy::<GRID, WORDS>(
-                order,
-                mode,
-                &masks_per_island,
-                geoms,
-                scale,
-                margin_cells,
-                grid_w,
-                grid_h,
-                cell_to_u,
-                cell_to_v,
-                usable_w,
-                usable_h,
-                &found_any,
-            ) {
-                Ok(out) => {
-                    if !found_any.swap(true, AtomicOrd::AcqRel) {
-                        *winner.lock().unwrap() = Some(out);
-                    }
-                }
-                Err((placed_cnt, fail_idx)) => {
-                    if use_guided_local_search && !found_any.load(AtomicOrd::Relaxed) {
-                        failures.lock().unwrap().push((placed_cnt, fail_idx, si));
-                    }
-                }
-            }
-        }
+    let won = first_success(strategies.len(), |si, outrun| {
+        let (order, mode) = strategies[si];
+        run_single_strategy::<GRID, WORDS>(
+            order,
+            mode,
+            &masks_per_island,
+            geoms,
+            scale,
+            margin_cells,
+            grid_w,
+            grid_h,
+            cell_to_u,
+            cell_to_v,
+            usable_w,
+            usable_h,
+            outrun,
+        )
+        .map_err(|(placed_cnt, fail_idx)| failures.lock().unwrap().push((placed_cnt, fail_idx, si)))
+        .ok()
     });
-    if let Some(w) = winner.into_inner().unwrap() {
-        return Some(w);
+    if won.is_some() {
+        return won;
     }
 
     // Step C: Guided Blocker-First Local Search (Burke–Kendall / RizomUV):
@@ -1141,7 +1148,7 @@ fn try_scale_on_grid<const GRID: usize, const WORDS: usize>(
         return None;
     }
     let mut fail_list = failures.into_inner().unwrap();
-    fail_list.sort_by(|a, b| b.0.cmp(&a.0));
+    fail_list.sort_unstable_by_key(|&(placed_cnt, _, si)| (std::cmp::Reverse(placed_cnt), si));
     let min_progress = (n * 3) / 4;
     let mut retries: Vec<(Vec<usize>, PackScoreMode)> = Vec::with_capacity(4);
     for &(placed_cnt, fail_idx, si) in fail_list.iter().take(6) {
@@ -1181,36 +1188,25 @@ fn try_scale_on_grid<const GRID: usize, const WORDS: usize>(
         return None;
     }
 
-    let found_gls = AtomicBool::new(false);
-    let winner_gls: Mutex<Option<Vec<IslandPlacement>>> = Mutex::new(None);
-    parallel_for(retries.len(), 1, |s, e| {
-        for ri in s..e {
-            if found_gls.load(AtomicOrd::Relaxed) {
-                return;
-            }
-            let (ref order, mode) = retries[ri];
-            if let Ok(out) = run_single_strategy::<GRID, WORDS>(
-                order,
-                mode,
-                &masks_per_island,
-                geoms,
-                scale,
-                margin_cells,
-                grid_w,
-                grid_h,
-                cell_to_u,
-                cell_to_v,
-                usable_w,
-                usable_h,
-                &found_gls,
-            ) {
-                if !found_gls.swap(true, AtomicOrd::AcqRel) {
-                    *winner_gls.lock().unwrap() = Some(out);
-                }
-            }
-        }
-    });
-    winner_gls.into_inner().unwrap()
+    first_success(retries.len(), |ri, outrun| {
+        let (ref order, mode) = retries[ri];
+        run_single_strategy::<GRID, WORDS>(
+            order,
+            mode,
+            &masks_per_island,
+            geoms,
+            scale,
+            margin_cells,
+            grid_w,
+            grid_h,
+            cell_to_u,
+            cell_to_v,
+            usable_w,
+            usable_h,
+            outrun,
+        )
+        .ok()
+    })
 }
 
 /// **Beyond-RizomUV 2-Level Coarse-to-Fine Parallel Multi-Angle Exact-Shape Bitset Nesting Packer**:
@@ -1939,7 +1935,19 @@ fn cut_island_seam_tree(
 mod tests {
     use super::*;
     use crate::uv::UvIsland;
+    use crate::attr::{AttrDomain, semantic};
     use std::time::Instant;
+
+    #[test]
+    fn smart_project_gives_the_same_mesh_the_same_layout() {
+        let layout = || {
+            let mut mesh = crate::primitives::make_icosphere(1.0, 4);
+            mesh.uv_smart_project(66.0f32.to_radians(), 0.02);
+            mesh.attrs.get_vec2(AttrDomain::Corner, semantic::UV0).unwrap().to_vec()
+        };
+        let first = layout();
+        assert!((0..4).all(|_| layout() == first));
+    }
 
     #[test]
     fn concave_l_shape_nests_small_island_tighter_than_aabb_skyline() {

@@ -12,7 +12,7 @@
 //!   - **Topology**: Seams from Islands, Live Unwrap, Stitch, Weld, Split Selection, Align/Straighten/Distribute, Copy Mirrored
 //!   - **UV Sculpt Brushes**: 2D `Grab`, `Relax`, `Pinch` brushes with falloff & boundary locking.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use crate::attr::{AttrColumn, AttrDomain, AttributeStore, semantic};
 use crate::dirty::{DirtyFlags, DirtyTracker};
@@ -858,7 +858,8 @@ fn solve_slim_island_with_options(
 
         // Trace boundary loops and find the longest outer boundary loop using sorted local half-edges!
         local_he.sort_unstable_by_key(|&(k, _, _)| k);
-        let mut b_next: HashMap<u32, Vec<u32>> = HashMap::new();
+        // In vertex order, so that the same mesh always unfolds the same way.
+        let mut b_next: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
         let mut li = 0usize;
         while li < local_he.len() {
             let k = local_he[li].0;
