@@ -10200,6 +10200,20 @@ pub unsafe extern "C" fn dm_mat_stack_move_layer(stack: *mut DmMaterialStack, fr
 })
 }
 
+/// How many UV tiles the texture has across and up. Undo can change this without changing the size of the texture.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mat_stack_udim_grid(stack: *const DmMaterialStack, out_cols: *mut u32, out_rows: *mut u32) -> i32 {
+    catch_ffi_panic("dm_mat_stack_udim_grid", FfiFallback::ffi_fallback(), || {
+    if stack.is_null() || out_cols.is_null() || out_rows.is_null() { return 0; }
+    let st = unsafe { &(*stack).inner };
+    unsafe {
+        *out_cols = st.udim_cols;
+        *out_rows = st.udim_rows;
+    }
+    1
+})
+}
+
 /// Puts a layer directly above (`above != 0`) or below another one, into the list that holds it: the stack itself or a group.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mat_stack_place_layer(stack: *mut DmMaterialStack, layer_id: u32, target_id: u32, above: u32) -> i32 {
