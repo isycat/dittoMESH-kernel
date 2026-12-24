@@ -1,0 +1,575 @@
+//! From the runs to a quad mesh: every lattice edge with one node inside and one outside gives a
+//! quad between the four cells around it, and every such cell gets one vertex.
+
+use super::rays::{Hit, Hits, SendPtr, Source, par_fill};
+use super::runs::{NO_TRI, SlabRuns, xor_runs};
+use crate::pool::parallel_for;
+
+/// A lattice edge the surface crosses, in the slab it is stored with.
+#[derive(Clone, Copy, Debug)]
+pub struct Edge {
+    pub i: i32,
+    pub j: i32,
+    /// Bits 0-1: axis. Bit 2: the lower node is inside.
+    pub flags: u8,
+    /// Where on the edge the surface crosses.
+    pub t: f32,
+    /// The source triangle crossed, or [`NO_TRI`].
+    pub tri: u32,
+}
+
+/// The crossing edges of one slab: X and Y edges between its own nodes, Z edges up to the next slab.
+#[derive(Default)]
+pub struct SlabEdges {
+    pub edges: Vec<Edge>,
+    /// Edges whose crossing no ray recorded.
+    pub unplaced: u32,
+}
+
+/// The crossing a ray recorded on the lattice edge `(a, e)` of its slab, preferring one that passes
+/// in the direction the node signs ask for.
+#[inline]
+fn hit_on(hits: &[Hit], a: i32, e: i32, want_enter: bool) -> Option<(f32, u32)> {
+    let lo = hits.partition_point(|h| (h.a, h.e) < (a, e));
+    let mut first = None;
+    for h in &hits[lo..] {
+        if h.a != a || h.e != e {
+            break;
+        }
+        if h.enters() == want_enter {
+            return Some((h.t, h.triangle()));
+        }
+        if first.is_none() {
+            first = Some((h.t, h.triangle()));
+        }
+    }
+    first
+}
+
+/// A hit on `(a, e)` in the lower or the upper half of its edge.
+#[inline]
+fn hit_near(hits: &[Hit], a: i32, e: i32, upper_half: bool) -> Option<u32> {
+    let lo = hits.partition_point(|h| (h.a, h.e) < (a, e));
+    hits[lo..].iter().take_while(|h| h.a == a && h.e == e).find(|h| (h.t >= 0.5) == upper_half).map(Hit::triangle)
+}
+
+/// Builds the crossing edges of slab `s`. `runs` are the node signs; the hits only place the crossings.
+pub fn slab_edges(hits: &Hits, runs: &[SlabRuns], s: usize) -> SlabEdges {
+    let nk = runs.len();
+    let r = &runs[s];
+    let mut out = SlabEdges { edges: Vec::with_capacity(r.tr_e.len() * 3), unplaced: 0 };
+    // X edges are the transitions themselves.
+    for (idx, &j) in r.rows_j.iter().enumerate() {
+        for (n, q) in r.row(idx).enumerate() {
+            out.edges.push(Edge { i: r.tr_e[q], j, flags: u8::from(n % 2 == 1) << 2, t: r.tr_t[q], tri: r.tr_tri[q] });
+        }
+    }
+    // Y edges: where rows j and j + 1 of this slab differ.
+    let yh = hits.slab(1, s);
+    let y_pair = |ja: i32, a: &[i32], b: &[i32], out: &mut SlabEdges| {
+        xor_runs(a, b, |i, a_in| {
+            // When the rays and the runs disagree by rounding about the side of a node the surface
+            // passes on, the crossing is at the near end of the edge beside this one.
+            let (t, tri) = hit_on(yh, i, ja, !a_in)
+                .or_else(|| hit_near(yh, i, ja + 1, false).map(|tri| (0.999_999_9, tri)))
+                .or_else(|| hit_near(yh, i, ja - 1, true).map(|tri| (0.0, tri)))
+                .unwrap_or_else(|| {
+                    out.unplaced += 1;
+                    (0.5, NO_TRI)
+                });
+            out.edges.push(Edge { i, j: ja, flags: 1 | (u8::from(a_in) << 2), t, tri });
+        });
+    };
+    for (idx, &j) in r.rows_j.iter().enumerate() {
+        let this = &r.tr_e[r.row(idx)];
+        if idx == 0 || r.rows_j[idx - 1] != j - 1 {
+            y_pair(j - 1, &[], this, &mut out);
+        }
+        let next: &[i32] = if idx + 1 < r.rows_j.len() && r.rows_j[idx + 1] == j + 1 { &r.tr_e[r.row(idx + 1)] } else { &[] };
+        y_pair(j, this, next, &mut out);
+    }
+    // Z edges: where row j of this slab and row j of the next differ.
+    if s + 1 < nk {
+        let up = &runs[s + 1];
+        let zh = hits.slab(2, s);
+        let z_below: &[Hit] = if s > 0 { hits.slab(2, s - 1) } else { &[] };
+        let z_above: &[Hit] = if s + 1 < nk { hits.slab(2, s + 1) } else { &[] };
+        let (mut ia, mut ib) = (0usize, 0usize);
+        while ia < r.rows_j.len() || ib < up.rows_j.len() {
+            let ja = if ia < r.rows_j.len() { r.rows_j[ia] } else { i32::MAX };
+            let jb = if ib < up.rows_j.len() { up.rows_j[ib] } else { i32::MAX };
+            let j = ja.min(jb);
+            let a: &[i32] = if ja == j { &r.tr_e[r.row(ia)] } else { &[] };
+            let b: &[i32] = if jb == j { &up.tr_e[up.row(ib)] } else { &[] };
+            xor_runs(a, b, |i, a_in| {
+                let (t, tri) = hit_on(zh, j, i, !a_in)
+                    .or_else(|| hit_near(z_above, j, i, false).map(|tri| (0.999_999_9, tri)))
+                    .or_else(|| hit_near(z_below, j, i, true).map(|tri| (0.0, tri)))
+                    .unwrap_or_else(|| {
+                        out.unplaced += 1;
+                        (0.5, NO_TRI)
+                    });
+                out.edges.push(Edge { i, j, flags: 2 | (u8::from(a_in) << 2), t, tri });
+            });
+            if ja == j {
+                ia += 1;
+            }
+            if jb == j {
+                ib += 1;
+            }
+        }
+    }
+    out
+}
+
+/// Closest point to `p` on the triangle, as the point and its weights on the three corners.
+#[inline]
+pub fn closest_on_triangle(p: [f64; 3], t: &[[f64; 3]; 3]) -> ([f64; 3], [f64; 3]) {
+    let sub = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let (a, b, c) = (t[0], t[1], t[2]);
+    let (ab, ac, ap) = (sub(b, a), sub(c, a), sub(p, a));
+    let (d1, d2) = (dot(ab, ap), dot(ac, ap));
+    let w = if d1 <= 0.0 && d2 <= 0.0 {
+        [1.0, 0.0, 0.0]
+    } else {
+        let bp = sub(p, b);
+        let (d3, d4) = (dot(ab, bp), dot(ac, bp));
+        if d3 >= 0.0 && d4 <= d3 {
+            [0.0, 1.0, 0.0]
+        } else {
+            let vc = d1 * d4 - d3 * d2;
+            if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+                let v = if d1 - d3 != 0.0 { d1 / (d1 - d3) } else { 0.0 };
+                [1.0 - v, v, 0.0]
+            } else {
+                let cp = sub(p, c);
+                let (d5, d6) = (dot(ab, cp), dot(ac, cp));
+                if d6 >= 0.0 && d5 <= d6 {
+                    [0.0, 0.0, 1.0]
+                } else {
+                    let vb = d5 * d2 - d1 * d6;
+                    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+                        let w = if d2 - d6 != 0.0 { d2 / (d2 - d6) } else { 0.0 };
+                        [1.0 - w, 0.0, w]
+                    } else {
+                        let va = d3 * d6 - d5 * d4;
+                        if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+                            let den = (d4 - d3) + (d5 - d6);
+                            let w = if den != 0.0 { (d4 - d3) / den } else { 0.0 };
+                            [0.0, 1.0 - w, w]
+                        } else {
+                            let den = va + vb + vc;
+                            if den != 0.0 {
+                                let (v, w) = (vb / den, vc / den);
+                                [1.0 - v - w, v, w]
+                            } else {
+                                [1.0, 0.0, 0.0]
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    let q = [
+        a[0] * w[0] + b[0] * w[1] + c[0] * w[2],
+        a[1] * w[0] + b[1] * w[1] + c[1] * w[2],
+        a[2] * w[0] + b[2] * w[1] + c[2] * w[2],
+    ];
+    (q, w)
+}
+
+/// The vertices of one slab of cells, and where each quad corner in it goes.
+#[derive(Default)]
+pub struct SlabVerts {
+    pub pos: Vec<[f32; 3]>,
+    /// Source triangle the vertex lies on, or [`NO_TRI`].
+    pub tri: Vec<u32>,
+    /// Weights of the vertex on the second and third corner of that triangle.
+    pub bary: Vec<[f32; 2]>,
+    /// Quad corners that use a vertex of this slab: global quad index shifted left by two, plus the corner.
+    pub refs: Vec<u32>,
+    /// The slab-local vertex each of those corners uses.
+    pub locals: Vec<u32>,
+}
+
+/// Maps a cell of one slab to its slab-local vertex. A flat table while the slab is small enough to
+/// stay in cache, an open-addressed table otherwise. Both number vertices in the order cells are
+/// first seen, so the output is the same either way.
+pub(super) struct CellTable {
+    width: usize,
+    dense: Vec<u32>,
+    touched: Vec<u32>,
+    keys: Vec<u64>,
+    vals: Vec<u32>,
+    used: usize,
+}
+
+const DENSE_LIMIT: usize = 1 << 22;
+const EMPTY_KEY: u64 = u64::MAX;
+
+impl CellTable {
+    pub fn new(ni: usize, nj: usize) -> Self {
+        let width = ni + 2;
+        let len = width.saturating_mul(nj + 2);
+        let dense = if len <= DENSE_LIMIT { vec![u32::MAX; len] } else { Vec::new() };
+        Self { width, dense, touched: Vec::new(), keys: Vec::new(), vals: Vec::new(), used: 0 }
+    }
+    /// The local vertex of cell `(ci, cj)` (offsets from the padded lower bound), or `next` after
+    /// recording it as new.
+    #[inline(always)]
+    fn get_or_insert(&mut self, ci: usize, cj: usize, next: u32) -> u32 {
+        if !self.dense.is_empty() {
+            let cell = cj * self.width + ci;
+            let v = self.dense[cell];
+            if v != u32::MAX {
+                return v;
+            }
+            self.dense[cell] = next;
+            self.touched.push(cell as u32);
+            return next;
+        }
+        if (self.used + 1) * 2 > self.keys.len() {
+            self.grow();
+        }
+        let key = ((cj as u64) << 32) | ci as u64;
+        let mask = self.keys.len() - 1;
+        let mut slot = (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 20) as usize & mask;
+        loop {
+            let k = self.keys[slot];
+            if k == key {
+                return self.vals[slot];
+            }
+            if k == EMPTY_KEY {
+                self.keys[slot] = key;
+                self.vals[slot] = next;
+                self.used += 1;
+                return next;
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+    fn grow(&mut self) {
+        let cap = (self.keys.len() * 2).max(1024);
+        let (old_k, old_v) = (std::mem::replace(&mut self.keys, vec![EMPTY_KEY; cap]), std::mem::replace(&mut self.vals, vec![0; cap]));
+        let mask = cap - 1;
+        for (k, v) in old_k.into_iter().zip(old_v) {
+            if k != EMPTY_KEY {
+                let mut slot = (k.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 20) as usize & mask;
+                while self.keys[slot] != EMPTY_KEY {
+                    slot = (slot + 1) & mask;
+                }
+                self.keys[slot] = k;
+                self.vals[slot] = v;
+            }
+        }
+    }
+    fn clear(&mut self) {
+        for &c in &self.touched {
+            self.dense[c as usize] = u32::MAX;
+        }
+        self.touched.clear();
+        if self.used > 0 {
+            self.keys.fill(EMPTY_KEY);
+            self.used = 0;
+        }
+    }
+}
+
+/// Scratch arrays one thread reuses from slab to slab.
+pub(super) struct VertScratch {
+    table: CellTable,
+    sum: Vec<[f64; 3]>,
+    count: Vec<u32>,
+    cell: Vec<[i32; 2]>,
+    cand: Vec<[u32; 4]>,
+}
+
+impl VertScratch {
+    pub fn new(ni: usize, nj: usize) -> Self {
+        Self { table: CellTable::new(ni, nj), sum: Vec::new(), count: Vec::new(), cell: Vec::new(), cand: Vec::new() }
+    }
+}
+
+pub(super) struct VertInput<'a> {
+    pub src: &'a Source<'a>,
+    pub hits: &'a Hits,
+    pub edges: &'a [SlabEdges],
+    pub edge_base: &'a [usize],
+    pub lo: [i32; 3],
+    pub h: f64,
+    /// 0 keeps the vertex at the mean of its crossings, 1 puts it on the source surface.
+    pub project: f32,
+}
+
+/// Builds the vertices of the cells of slab `s`: each at the mean of the crossings on the edges of
+/// its cell, then moved onto the source surface. The crossings lie on the source surface, so the
+/// mean is already within a fraction of a voxel of it.
+pub(super) fn slab_verts(inp: &VertInput, s: usize, sc: &mut VertScratch) -> SlabVerts {
+    let mut out = SlabVerts::default();
+    sc.sum.clear();
+    sc.count.clear();
+    sc.cell.clear();
+    sc.cand.clear();
+    let (h, lo) = (inp.h, inp.lo);
+    let k = lo[2] + s as i32;
+    let nk = inp.edges.len();
+    let mut add = |ci: i32, cj: i32, gid: usize, slot: u32, p: [f64; 3], tri: u32, out: &mut SlabVerts| {
+        let next = sc.sum.len() as u32;
+        let local = sc.table.get_or_insert((ci - lo[0] + 1) as usize, (cj - lo[1] + 1) as usize, next);
+        if local == next {
+            sc.sum.push([0.0; 3]);
+            sc.count.push(0);
+            sc.cell.push([ci, cj]);
+            sc.cand.push([NO_TRI; 4]);
+        }
+        let a = &mut sc.sum[local as usize];
+        a[0] += p[0];
+        a[1] += p[1];
+        a[2] += p[2];
+        sc.count[local as usize] += 1;
+        if tri != NO_TRI {
+            let cand = &mut sc.cand[local as usize];
+            for c in cand.iter_mut() {
+                if *c == tri {
+                    break;
+                }
+                if *c == NO_TRI {
+                    *c = tri;
+                    break;
+                }
+            }
+        }
+        out.refs.push(((gid as u32) << 2) | slot);
+        out.locals.push(local);
+    };
+    // `upper` is 0 for the edges stored with this slab and 1 for those of the next one. A quad's
+    // corners are listed around its edge; when the lower node is outside the order is reversed, so
+    // every quad faces out of the solid.
+    for upper in 0..2usize {
+        if s + upper >= nk {
+            break;
+        }
+        let base = inp.edge_base[s + upper];
+        let kk = k + upper as i32;
+        for (n, e) in inp.edges[s + upper].edges.iter().enumerate() {
+            let gid = base + n;
+            let flip = e.flags & 4 == 0;
+            let fs = |slot: u32| if flip && slot & 1 == 1 { slot ^ 2 } else { slot };
+            match e.flags & 3 {
+                0 => {
+                    let p = [(e.i as f64 + e.t as f64) * h, e.j as f64 * h, kk as f64 * h];
+                    if upper == 0 {
+                        add(e.i, e.j, gid, fs(2), p, e.tri, &mut out);
+                        add(e.i, e.j - 1, gid, fs(3), p, e.tri, &mut out);
+                    } else {
+                        add(e.i, e.j - 1, gid, fs(0), p, e.tri, &mut out);
+                        add(e.i, e.j, gid, fs(1), p, e.tri, &mut out);
+                    }
+                }
+                1 => {
+                    let p = [e.i as f64 * h, (e.j as f64 + e.t as f64) * h, kk as f64 * h];
+                    if upper == 0 {
+                        add(e.i - 1, e.j, gid, fs(1), p, e.tri, &mut out);
+                        add(e.i, e.j, gid, fs(2), p, e.tri, &mut out);
+                    } else {
+                        add(e.i - 1, e.j, gid, fs(0), p, e.tri, &mut out);
+                        add(e.i, e.j, gid, fs(3), p, e.tri, &mut out);
+                    }
+                }
+                _ => {
+                    if upper == 0 {
+                        let p = [e.i as f64 * h, e.j as f64 * h, (kk as f64 + e.t as f64) * h];
+                        add(e.i - 1, e.j - 1, gid, fs(0), p, e.tri, &mut out);
+                        add(e.i, e.j - 1, gid, fs(1), p, e.tri, &mut out);
+                        add(e.i, e.j, gid, fs(2), p, e.tri, &mut out);
+                        add(e.i - 1, e.j, gid, fs(3), p, e.tri, &mut out);
+                    }
+                }
+            }
+        }
+    }
+    let nv = sc.sum.len();
+    out.pos.reserve_exact(nv);
+    out.tri.reserve_exact(nv);
+    out.bary.reserve_exact(nv);
+    let project = inp.project.clamp(0.0, 1.0) as f64;
+    for v in 0..nv {
+        let inv = 1.0 / sc.count[v] as f64;
+        let mean = [sc.sum[v][0] * inv, sc.sum[v][1] * inv, sc.sum[v][2] * inv];
+        // The closest point on the triangles that made this cell's crossings.
+        let mut best: Option<(f64, [f64; 3], [f64; 3], u32)> = None;
+        for &tri in sc.cand[v].iter().take_while(|&&t| t != NO_TRI) {
+            let Some(pts) = inp.hits.tri_points(inp.src.tris, tri) else { continue };
+            let (q, w) = closest_on_triangle(mean, &pts);
+            let d = (q[0] - mean[0]).powi(2) + (q[1] - mean[1]).powi(2) + (q[2] - mean[2]).powi(2);
+            if best.is_none_or(|b| d < b.0) {
+                best = Some((d, q, w, tri));
+            }
+        }
+        let (mut p, tri, bary) = match best {
+            Some((_, q, w, tri)) => {
+                ([mean[0] + (q[0] - mean[0]) * project, mean[1] + (q[1] - mean[1]) * project, mean[2] + (q[2] - mean[2]) * project], tri, [w[1] as f32, w[2] as f32])
+            }
+            None => (mean, NO_TRI, [0.0, 0.0]),
+        };
+        // A vertex stays inside its own cell, so neighbouring quads cannot fold over each other.
+        let cell_lo = [sc.cell[v][0] as f64 * h, sc.cell[v][1] as f64 * h, k as f64 * h];
+        for c in 0..3 {
+            p[c] = p[c].clamp(cell_lo[c], cell_lo[c] + h);
+        }
+        out.pos.push([p[0] as f32, p[1] as f32, p[2] as f32]);
+        out.tri.push(tri);
+        out.bary.push(bary);
+    }
+    sc.table.clear();
+    out
+}
+
+/// The remeshed surface.
+#[derive(Default)]
+pub struct Surface {
+    pub px: Vec<f32>,
+    pub py: Vec<f32>,
+    pub pz: Vec<f32>,
+    pub quads: Vec<[u32; 4]>,
+    /// Source triangle each quad's lattice edge crossed, or [`NO_TRI`].
+    pub quad_tri: Vec<u32>,
+    /// Source triangle each vertex lies on, or [`NO_TRI`].
+    pub vert_tri: Vec<u32>,
+    /// Weights of each vertex on the second and third corner of its source triangle.
+    pub vert_bary: Vec<[f32; 2]>,
+}
+
+/// Builds all vertices and quads from the crossing edges.
+pub(super) fn build_surface(src: &Source, hits: &Hits, edges: &[SlabEdges], h: f64, project: f32) -> Surface {
+    let nk = edges.len();
+    let mut edge_base = vec![0usize; nk + 1];
+    for s in 0..nk {
+        edge_base[s + 1] = edge_base[s] + edges[s].edges.len();
+    }
+    let total_quads = edge_base[nk];
+    let inp = VertInput { src, hits, edges, edge_base: &edge_base, lo: hits.lo, h, project };
+    let mut slabs: Vec<SlabVerts> = Vec::with_capacity(nk);
+    {
+        let p = SendPtr(slabs.as_mut_ptr());
+        let inp = &inp;
+        let (ni, nj) = (hits.n[0], hits.n[1]);
+        parallel_for(nk, 1, |b, e| {
+            let p = p;
+            let mut sc = VertScratch::new(ni, nj);
+            for s in b..e {
+                unsafe { p.0.add(s).write(slab_verts(inp, s, &mut sc)) };
+            }
+        });
+        unsafe { slabs.set_len(nk) };
+    }
+    let mut vert_base = vec![0usize; nk + 1];
+    for s in 0..nk {
+        vert_base[s + 1] = vert_base[s] + slabs[s].pos.len();
+    }
+    let total_verts = vert_base[nk];
+    let mut out = Surface {
+        px: vec![0.0; total_verts],
+        py: vec![0.0; total_verts],
+        pz: vec![0.0; total_verts],
+        quads: vec![[0; 4]; total_quads],
+        quad_tri: vec![NO_TRI; total_quads],
+        vert_tri: vec![NO_TRI; total_verts],
+        vert_bary: vec![[0.0; 2]; total_verts],
+    };
+    {
+        let (ppx, ppy, ppz) = (SendPtr(out.px.as_mut_ptr()), SendPtr(out.py.as_mut_ptr()), SendPtr(out.pz.as_mut_ptr()));
+        let (pvt, pvb) = (SendPtr(out.vert_tri.as_mut_ptr()), SendPtr(out.vert_bary.as_mut_ptr()));
+        let (pq, pqt) = (SendPtr(out.quads.as_mut_ptr()), SendPtr(out.quad_tri.as_mut_ptr()));
+        let (slabs, vert_base, edge_base) = (&slabs, &vert_base, &edge_base);
+        parallel_for(nk, 1, |b, e| {
+            let (ppx, ppy, ppz, pvt, pvb, pq, pqt) = (ppx, ppy, ppz, pvt, pvb, pq, pqt);
+            for s in b..e {
+                let sv = &slabs[s];
+                let base = vert_base[s];
+                for (n, p) in sv.pos.iter().enumerate() {
+                    unsafe {
+                        *ppx.0.add(base + n) = p[0];
+                        *ppy.0.add(base + n) = p[1];
+                        *ppz.0.add(base + n) = p[2];
+                        *pvt.0.add(base + n) = sv.tri[n];
+                        *pvb.0.add(base + n) = sv.bary[n];
+                    }
+                }
+                // Each corner of each quad belongs to one cell, so to one slab: no two threads write it.
+                for (&r, &l) in sv.refs.iter().zip(sv.locals.iter()) {
+                    unsafe { (*pq.0.add((r >> 2) as usize))[(r & 3) as usize] = base as u32 + l };
+                }
+                let eb = edge_base[s];
+                for (n, ed) in edges[s].edges.iter().enumerate() {
+                    unsafe { *pqt.0.add(eb + n) = ed.tri };
+                }
+            }
+        });
+    }
+    adopt_orphans(hits, src, &mut out, h, project);
+    out
+}
+
+/// Places the vertices none of whose own crossings named a triangle. That happens where the
+/// surface runs exactly along lattice lines, as on the edges of a box aligned with the lattice:
+/// such a vertex is projected onto the triangles of the vertices it shares a quad with.
+fn adopt_orphans(hits: &Hits, src: &Source, out: &mut Surface, h: f64, project: f32) {
+    let project = project.clamp(0.0, 1.0) as f64;
+    if project == 0.0 || !out.vert_tri.contains(&NO_TRI) {
+        return;
+    }
+    // Ring by ring, each ring reading only what the ring before it settled.
+    for _ in 0..4 {
+        let mut cand: Vec<(u32, u32)> = Vec::new();
+        for q in &out.quads {
+            if q.iter().all(|&v| out.vert_tri[v as usize] != NO_TRI) {
+                continue;
+            }
+            for &v in q {
+                if out.vert_tri[v as usize] != NO_TRI {
+                    continue;
+                }
+                cand.extend(q.iter().map(|&n| out.vert_tri[n as usize]).filter(|&t| t != NO_TRI).map(|t| (v, t)));
+            }
+        }
+        if cand.is_empty() {
+            return;
+        }
+        cand.sort_unstable();
+        cand.dedup();
+        let mut at = 0;
+        while at < cand.len() {
+            let v = cand[at].0 as usize;
+            let p = [out.px[v] as f64, out.py[v] as f64, out.pz[v] as f64];
+            let mut best: Option<(f64, [f64; 3], [f64; 3], u32)> = None;
+            while at < cand.len() && cand[at].0 as usize == v {
+                let tri = cand[at].1;
+                at += 1;
+                let Some(pts) = hits.tri_points(src.tris, tri) else { continue };
+                let (q, w) = closest_on_triangle(p, &pts);
+                let d = (q[0] - p[0]).powi(2) + (q[1] - p[1]).powi(2) + (q[2] - p[2]).powi(2);
+                if best.is_none_or(|b| d < b.0) {
+                    best = Some((d, q, w, tri));
+                }
+            }
+            let Some((_, q, w, tri)) = best else { continue };
+            // The unplaced vertex is in the middle of its cell, and stays in that cell.
+            let mut to = [0.0f64; 3];
+            for c in 0..3 {
+                let cell_lo = (p[c] / h).floor() * h;
+                to[c] = (p[c] + (q[c] - p[c]) * project).clamp(cell_lo, cell_lo + h);
+            }
+            (out.px[v], out.py[v], out.pz[v]) = (to[0] as f32, to[1] as f32, to[2] as f32);
+            out.vert_tri[v] = tri;
+            out.vert_bary[v] = [w[1] as f32, w[2] as f32];
+        }
+    }
+}
+
+/// All crossing edges, slab by slab.
+pub(super) fn all_edges(hits: &Hits, runs: &[SlabRuns]) -> Vec<SlabEdges> {
+    par_fill(runs.len(), |s| slab_edges(hits, runs, s))
+}

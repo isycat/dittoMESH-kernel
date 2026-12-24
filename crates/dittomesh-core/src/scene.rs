@@ -612,8 +612,14 @@ impl Mesh {
 
     // --- Remeshing, Dyntopo, Decimation & Multiresolution ---
 
+    /// Rebuilds the mesh as even quads of about `voxel_size`. Runs the engine that
+    /// [`crate::dynamesh::remesh_engine`] names.
     pub fn voxel_remesh(&mut self, voxel_size: f32, smooth_iterations: u32) -> EditResult {
-        remesh::voxel_remesh(
+        let remesh = match crate::dynamesh::remesh_engine() {
+            crate::dynamesh::RemeshEngine::Rays => crate::dynamesh::voxel_remesh,
+            crate::dynamesh::RemeshEngine::Legacy => remesh::voxel_remesh,
+        };
+        let result = remesh(
             &mut self.geom,
             &mut self.topo,
             &mut self.attrs,
@@ -622,7 +628,30 @@ impl Mesh {
             Some(&mut self.undo),
             voxel_size,
             smooth_iterations,
-        )
+        );
+        self.ray_bvh.invalidate();
+        result
+    }
+
+    /// Rebuilds the mesh as even quads on a lattice fixed in space. One undo step. On an error the
+    /// mesh is untouched.
+    pub fn dynamesh(
+        &mut self,
+        params: &crate::dynamesh::DynaMeshParams,
+        job: Option<&crate::dynamesh::JobControl>,
+    ) -> Result<crate::dynamesh::DynaMeshReport, crate::dynamesh::DynaMeshError> {
+        let report = crate::dynamesh::dynamesh(
+            &mut self.geom,
+            &mut self.topo,
+            &mut self.attrs,
+            &mut self.pbvh,
+            &mut self.dirty,
+            Some(&mut self.undo),
+            params,
+            job,
+        )?;
+        self.ray_bvh.invalidate();
+        Ok(report)
     }
 
     fn apply_simplify_dab(&mut self, center: [f32; 3], params: BrushParams) -> DabResult {
