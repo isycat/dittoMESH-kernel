@@ -846,12 +846,12 @@ impl SurfaceRenderCache {
         self.cached_mod_rev = mod_rev;
     }
 
-    /// Brings the render vertices up to date. While an edit is open, moved vertices keep the creases
+    /// Brings the render vertices up to date. During an edit or a drag, moved vertices keep the creases
     /// they had, which is quick. Once it is over the shading is that of a mesh built from scratch, so
     /// the same mesh always looks the same, whether it was just edited or came back from the history.
     pub fn sync(&mut self, mesh: &mut Mesh) {
         self.sync_changes(mesh);
-        if self.creases_kept && !mesh.has_open_edit() {
+        if self.creases_kept && !mesh.is_being_edited() {
             self.creases_kept = false;
             if !self.settle_normals(mesh) {
                 // A crease opened: vertices have to be split, which readers see as a new topology.

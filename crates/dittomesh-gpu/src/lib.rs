@@ -3507,8 +3507,6 @@ mod tests {
         gpu.reset_stats();
         {
             let m = scene.get_mut(mesh_id).unwrap();
-            // The app keeps an edit open for as long as a drag lasts.
-            m.begin_edit();
             let mut sess = std::mem::take(&mut m.transform_session);
             assert_eq!(sess.begin(m), 4);
             let mat: [f32; 16] = [

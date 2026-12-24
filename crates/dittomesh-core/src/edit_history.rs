@@ -138,8 +138,9 @@ impl Mesh {
         true
     }
 
-    pub(crate) fn has_open_edit(&self) -> bool {
-        self.open_edit.is_some()
+    /// Whether an edit or a drag of vertices, which records itself, is under way.
+    pub(crate) fn is_being_edited(&self) -> bool {
+        self.open_edit.is_some() || self.transform_session.active
     }
 
     /// Whether an open edit has changed nothing yet. Renumbering the vertices for an index then
