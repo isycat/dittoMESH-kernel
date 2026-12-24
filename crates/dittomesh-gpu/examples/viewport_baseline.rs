@@ -163,6 +163,21 @@ fn main() {
     };
     report("orbit, one mesh, waiting", orbit(&mut gpu, &mut scene, &plain, false));
     report("orbit, one mesh, pipelined", orbit(&mut gpu, &mut scene, &plain, true));
+    // The same while the GPU has nothing left to do: only what a frame costs the calling thread.
+    let mut out_idle = vec![0u8; (w * h * 4) as usize];
+    let mut calling = |gpu: &mut GpuViewport, scene: &mut Scene, draws: &[GpuMeshDraw]| -> Vec<f64> {
+        (0..repeats)
+            .map(|i| {
+                let desc = frame(w, h, i as f32 * 0.05);
+                let t = Instant::now();
+                gpu.render_frame_pipelined(scene, &desc, draws, &overlays, &mut out_idle).unwrap();
+                let time = ms(t);
+                gpu.flush_readback(&mut out_idle).unwrap();
+                time
+            })
+            .collect()
+    };
+    report("calling thread, one mesh", calling(&mut gpu, &mut scene, &plain));
     let selected = [GpuMeshDraw { selected: 1, ..plain[0] }];
     report("orbit, one selected mesh, waiting", orbit(&mut gpu, &mut scene, &selected, false));
 
@@ -182,13 +197,14 @@ fn main() {
         .collect();
     gpu.render_frame(&mut scene, &frame(w, h, 0.0), &many, &overlays, &mut out).unwrap();
     report("orbit, 500 small meshes, waiting", orbit(&mut gpu, &mut scene, &many, false));
+    report("calling thread, 500 small meshes", calling(&mut gpu, &mut scene, &many));
 
-    // Four textures of one material, as while painting.
+    // Four textures of one material, as while painting. On a small mesh, so that drawing it hides nothing.
     let pixels: Vec<u32> = (0..TEXTURE * TEXTURE).map(|i| 0xFF00_0000 | i.wrapping_mul(2_654_435_761) >> 8).collect();
     let keys = [11u64, 12, 13, 14];
     gpu.mark_colour_texture(keys[0]);
     let slot = GpuMaterialSlot { base_tex_key: keys[0], aorm_tex_key: keys[1], emissive_tex_key: keys[2], normal_tex_key: keys[3], openpbr_tex_key: 0, udim_cols: 1, udim_rows: 1 };
-    let painted = [GpuMeshDraw { slots_ptr: &slot, slot_count: 1, ..plain[0] }];
+    let painted = [GpuMeshDraw { slots_ptr: &slot, slot_count: 1, ..many[0] }];
     let mut revision = 1;
     let times = (0..3)
         .map(|_| {
