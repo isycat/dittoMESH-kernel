@@ -2313,8 +2313,27 @@ where
 
     // A split quad takes its diagonal from the template alone. Where a neighbouring face reaches the
     // same two corners, that diagonal can land on an edge the neighbour's own split just made.
+    // The focused refine asks the triangles at the new vertices which edges are doubled and looks
+    // only at the quads on those, where the thorough one builds a table of every edge of the set.
     if mutated && ops_done > 0 && has_tri_to_face {
-        swap_quad_diagonals_that_double_an_edge(geom, &local_tris, corner_uvs.as_mut(), &mut dirty_normal_verts);
+        if focused {
+            // In this crate's tests every step also runs the repair over every edge on a copy.
+            #[cfg(test)]
+            let over_every_edge = {
+                let (mut whole, mut uvs, mut dirty) = (geom.clone(), corner_uvs.clone(), dirty_normal_verts.clone());
+                swap_quad_diagonals_that_double_an_edge(&mut whole, &local_tris, uvs.as_mut(), &mut dirty);
+                (whole.tri_indices, uvs)
+            };
+            let doubled = edges_doubled_by_split(geom, &local_tris, init_vc as u32);
+            turn_quads_off_doubled_edges(geom, &local_tris, &doubled, corner_uvs.as_mut(), &mut dirty_normal_verts);
+            #[cfg(test)]
+            assert!(
+                geom.tri_indices == over_every_edge.0 && corner_uvs == over_every_edge.1,
+                "the repair at the doubled edges must turn the quads that the repair over every edge turns"
+            );
+        } else {
+            swap_quad_diagonals_that_double_an_edge(geom, &local_tris, corner_uvs.as_mut(), &mut dirty_normal_verts);
+        }
     }
 
     // 2. Manifold Delaunay / Quality Edge-Flip pass strictly over genuine non-quad local triangle pairs.
@@ -3845,6 +3864,109 @@ impl VertTris {
     }
 }
 
+/// The edges the split stage left with more than two triangles of the working set, in a set that had
+/// no such edge before it. An edge can be named more than once.
+///
+/// A split only adds edges inside the faces it splits, and every face piece that touches such an
+/// edge on one side or the other has one of the new midpoints as a corner: a piece made of old
+/// corners alone would have a midpoint in the middle of one of its edges. So it is enough to ask
+/// the triangles that have a vertex from `first_new` on, with the triangles around their corners.
+fn edges_doubled_by_split(geom: &GeometryStore, local_tris: &[usize], first_new: u32) -> Vec<(u32, u32)> {
+    let corners = |t: usize| [geom.tri_indices[t * 3], geom.tri_indices[t * 3 + 1], geom.tri_indices[t * 3 + 2]];
+    let with_new: Vec<usize> =
+        local_tris.iter().copied().filter(|&t| corners(t).iter().any(|&v| v >= first_new)).collect();
+    if with_new.is_empty() {
+        return Vec::new();
+    }
+    let mut at_new = Marks::new(geom.vertex_count());
+    for &t in &with_new {
+        for v in corners(t) {
+            at_new.set(v as usize);
+        }
+    }
+    let around = VertTris::build(&geom.tri_indices, &tris_touching(&geom.tri_indices, local_tris, &at_new, 1));
+    let mut doubled = Vec::new();
+    for &t in &with_new {
+        let tri = corners(t);
+        for k in 0..3 {
+            let (u, v) = (tri[k], tri[(k + 1) % 3]);
+            if around.of(u).iter().filter(|&&other| corners(other).contains(&v)).count() > 2 {
+                doubled.push((u, v));
+            }
+        }
+    }
+    doubled
+}
+
+/// What [`swap_quad_diagonals_that_double_an_edge`] does, given the doubled edges, without a table
+/// of every edge of the working set. Only a quad whose diagonal is doubled can turn, and turning
+/// one never doubles another edge, so the quads on the given edges are all that need a look. They
+/// are taken in the order the working set holds them, with every edge at their corners counted.
+fn turn_quads_off_doubled_edges(
+    geom: &mut GeometryStore,
+    local_tris: &[usize],
+    doubled: &[(u32, u32)],
+    mut corner_uvs: Option<&mut Vec<[f32; 2]>>,
+    dirty_normal_verts: &mut HashSet<u32>,
+) -> u32 {
+    let tc = geom.tri_count();
+    if geom.tri_to_face.len() != tc || doubled.is_empty() {
+        return 0;
+    }
+    // The faces with a triangle on a doubled edge, and of those the ones with exactly two triangles
+    // in the working set: (place of the first, first, second).
+    let mut at_doubled = Marks::new(geom.vertex_count());
+    for &(u, v) in doubled {
+        at_doubled.set(u as usize);
+        at_doubled.set(v as usize);
+    }
+    let on_doubled = tris_touching(&geom.tri_indices, local_tris, &at_doubled, 2);
+    let by_face = local_tris_by_face(geom, local_tris);
+    let mut quads: Vec<(u32, usize, usize)> = Vec::new();
+    for &t in &on_doubled {
+        let corners = &geom.tri_indices[t * 3..t * 3 + 3];
+        if !doubled.iter().any(|&(u, v)| corners.contains(&u) && corners.contains(&v)) {
+            continue;
+        }
+        let face = geom.tri_to_face[t];
+        let first = by_face.partition_point(|entry| entry.0 < face);
+        let has_face = |n: usize| by_face.get(n).is_some_and(|entry| entry.0 == face);
+        if has_face(first) && has_face(first + 1) && !has_face(first + 2) {
+            quads.push((by_face[first].1, local_tris[by_face[first].1 as usize], local_tris[by_face[first + 1].1 as usize]));
+        }
+    }
+    quads.sort_unstable();
+    quads.dedup();
+    if quads.is_empty() {
+        return 0;
+    }
+
+    // Every edge at a corner of those quads, counted over all of the working set around them.
+    let mut at_quads = Marks::new(geom.vertex_count());
+    for &(_, t0, t1) in &quads {
+        for t in [t0, t1] {
+            for &v in &geom.tri_indices[t * 3..t * 3 + 3] {
+                at_quads.set(v as usize);
+            }
+        }
+    }
+    let around = tris_touching(&geom.tri_indices, local_tris, &at_quads, 1);
+    let mut edge_use: HashMap<(u32, u32), u8> = det_map_with_capacity(around.len() * 2);
+    for &t in &around {
+        let base = t * 3;
+        let (a, b, c) = (geom.tri_indices[base], geom.tri_indices[base + 1], geom.tri_indices[base + 2]);
+        for (u, v) in [(a, b), (b, c), (c, a)] {
+            let uses = edge_use.entry(edge_key(u, v)).or_insert(0);
+            *uses = uses.saturating_add(1);
+        }
+    }
+    let mut swapped = 0u32;
+    for (_, t0, t1) in quads {
+        swapped += u32::from(turn_quad_off_a_doubled_edge(geom, t0, t1, corner_uvs.as_deref_mut(), &mut edge_use, dirty_normal_verts));
+    }
+    swapped
+}
+
 /// Keeps every edge at two triangles after a split.
 ///
 /// A quad is stored as two triangles that share a diagonal. When a triangle and a quad wrap around a
@@ -3862,7 +3984,6 @@ fn swap_quad_diagonals_that_double_an_edge(
     if geom.tri_to_face.len() != tc {
         return 0;
     }
-    let edge_key = |a: u32, b: u32| if a < b { (a, b) } else { (b, a) };
     let mut edge_use: HashMap<(u32, u32), u8> = det_map_with_capacity(local_tris.len() * 2);
     let mut crowded = false;
     for &t in local_tris {
@@ -3909,47 +4030,66 @@ fn swap_quad_diagonals_that_double_an_edge(
         if first != t0 {
             continue;
         }
-        let (b0, b1) = (t0 * 3, t1 * 3);
-        let a = [geom.tri_indices[b0], geom.tri_indices[b0 + 1], geom.tri_indices[b0 + 2]];
-        let b = [geom.tri_indices[b1], geom.tri_indices[b1 + 1], geom.tri_indices[b1 + 2]];
-        // The diagonal runs x -> y in the first triangle and y -> x in the second.
-        let mut diagonal: Option<(usize, usize)> = None;
-        let mut shared = 0u32;
-        for i in 0..3 {
-            for j in 0..3 {
-                if b[j] == a[(i + 1) % 3] && b[(j + 1) % 3] == a[i] {
-                    diagonal = Some((i, j));
-                    shared += 1;
-                }
-            }
-        }
-        let Some((i, j)) = diagonal.filter(|_| shared == 1) else {
-            continue;
-        };
-        let (x, y, p, q) = (a[i], a[(i + 1) % 3], a[(i + 2) % 3], b[(j + 2) % 3]);
-        if edge_use.get(&edge_key(x, y)).copied().unwrap_or(0) <= 2 {
-            continue;
-        }
-        if p == q || edge_use.get(&edge_key(p, q)).copied().unwrap_or(0) != 0 {
-            continue;
-        }
-        // The quad's outline is x, q, y, p. Cut it along p-q instead of x-y, keeping the winding.
-        geom.tri_indices[b0..b0 + 3].copy_from_slice(&[p, x, q]);
-        geom.tri_indices[b1..b1 + 3].copy_from_slice(&[q, y, p]);
-        if let Some(cuv) = corner_uvs.as_mut().filter(|c| c.len() >= tc * 3) {
-            let (uv_x, uv_p) = (cuv[b0 + i], cuv[b0 + (i + 2) % 3]);
-            let (uv_y, uv_q) = (cuv[b1 + j], cuv[b1 + (j + 2) % 3]);
-            cuv[b0..b0 + 3].copy_from_slice(&[uv_p, uv_x, uv_q]);
-            cuv[b1..b1 + 3].copy_from_slice(&[uv_q, uv_y, uv_p]);
-        }
-        if let Some(uses) = edge_use.get_mut(&edge_key(x, y)) {
-            *uses -= 2;
-        }
-        edge_use.insert(edge_key(p, q), 2);
-        dirty_normal_verts.extend([x, y, p, q]);
-        swapped += 1;
+        swapped += u32::from(turn_quad_off_a_doubled_edge(geom, t0, t1, corner_uvs.as_deref_mut(), &mut edge_use, dirty_normal_verts));
     }
     swapped
+}
+
+/// The edge `a`-`b` as a key, whichever way it runs.
+fn edge_key(a: u32, b: u32) -> (u32, u32) {
+    if a < b { (a, b) } else { (b, a) }
+}
+
+/// Turns the quad of triangles `t0` and `t1` to its other diagonal if its diagonal has more than two
+/// triangles and the other one is free, and keeps `edge_use` in step. Says whether it turned.
+fn turn_quad_off_a_doubled_edge(
+    geom: &mut GeometryStore,
+    t0: usize,
+    t1: usize,
+    corner_uvs: Option<&mut Vec<[f32; 2]>>,
+    edge_use: &mut HashMap<(u32, u32), u8>,
+    dirty_normal_verts: &mut HashSet<u32>,
+) -> bool {
+    let tc = geom.tri_count();
+    let (b0, b1) = (t0 * 3, t1 * 3);
+    let a = [geom.tri_indices[b0], geom.tri_indices[b0 + 1], geom.tri_indices[b0 + 2]];
+    let b = [geom.tri_indices[b1], geom.tri_indices[b1 + 1], geom.tri_indices[b1 + 2]];
+    // The diagonal runs x -> y in the first triangle and y -> x in the second.
+    let mut diagonal: Option<(usize, usize)> = None;
+    let mut shared = 0u32;
+    for i in 0..3 {
+        for j in 0..3 {
+            if b[j] == a[(i + 1) % 3] && b[(j + 1) % 3] == a[i] {
+                diagonal = Some((i, j));
+                shared += 1;
+            }
+        }
+    }
+    let Some((i, j)) = diagonal.filter(|_| shared == 1) else {
+        return false;
+    };
+    let (x, y, p, q) = (a[i], a[(i + 1) % 3], a[(i + 2) % 3], b[(j + 2) % 3]);
+    if edge_use.get(&edge_key(x, y)).copied().unwrap_or(0) <= 2 {
+        return false;
+    }
+    if p == q || edge_use.get(&edge_key(p, q)).copied().unwrap_or(0) != 0 {
+        return false;
+    }
+    // The quad's outline is x, q, y, p. Cut it along p-q instead of x-y, keeping the winding.
+    geom.tri_indices[b0..b0 + 3].copy_from_slice(&[p, x, q]);
+    geom.tri_indices[b1..b1 + 3].copy_from_slice(&[q, y, p]);
+    if let Some(cuv) = corner_uvs.filter(|c| c.len() >= tc * 3) {
+        let (uv_x, uv_p) = (cuv[b0 + i], cuv[b0 + (i + 2) % 3]);
+        let (uv_y, uv_q) = (cuv[b1 + j], cuv[b1 + (j + 2) % 3]);
+        cuv[b0..b0 + 3].copy_from_slice(&[uv_p, uv_x, uv_q]);
+        cuv[b1..b1 + 3].copy_from_slice(&[uv_q, uv_y, uv_p]);
+    }
+    if let Some(uses) = edge_use.get_mut(&edge_key(x, y)) {
+        *uses -= 2;
+    }
+    edge_use.insert(edge_key(p, q), 2);
+    dirty_normal_verts.extend([x, y, p, q]);
+    true
 }
 
 /// Reconstructs an ordered CCW quad `[v0, v1, v2, v3]` and its corner UVs from a pair of triangles
