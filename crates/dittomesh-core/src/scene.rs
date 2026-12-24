@@ -86,6 +86,8 @@ pub struct Mesh {
     pub undo: UndoStack,
     /// The mesh as the edit in progress found it, between `begin_edit` and `end_edit`.
     pub(crate) open_edit: Option<Box<crate::edit_history::OpenEdit>>,
+    /// Whether the mesh had creases when the stroke began.
+    stroke_found_creases: bool,
     pub material_names: Vec<String>,
     pub transform_session: crate::viewport::EditTransformSession,
     pub edit_overlay: crate::viewport::EditOverlayCache,
@@ -160,6 +162,7 @@ impl Clone for Mesh {
             dirty: DirtyTracker::default(),
             undo: UndoStack::default(),
             open_edit: None,
+            stroke_found_creases: false,
             material_names: self.material_names.clone(),
             transform_session: crate::viewport::EditTransformSession::default(),
             edit_overlay: crate::viewport::EditOverlayCache::default(),
@@ -223,6 +226,7 @@ impl Mesh {
             dirty,
             undo: UndoStack::default(),
             open_edit: None,
+            stroke_found_creases: false,
             material_names: Vec::new(),
             transform_session: crate::viewport::EditTransformSession::default(),
             edit_overlay: crate::viewport::EditOverlayCache::default(),
@@ -299,9 +303,15 @@ impl Mesh {
     pub fn ensure_topology(&mut self) -> &mut HalfEdgeMesh {
         if self.topo.is_none() {
             let untouched_edit = self.open_edit_is_untouched();
-            let t = if let Some((offsets, verts)) = reconstruct_polygons_from_tri_to_face(&self.geom) {
-                HalfEdgeMesh::from_polygons(self.geom.vertex_count(), &offsets, &verts)
+            let t = if let Some(faces) = PolygonFaces::of(&self.geom) {
+                let t = HalfEdgeMesh::from_polygons(self.geom.vertex_count(), &faces.offsets, &faces.verts);
+                self.renumber_faces(faces.tri_to_face, &faces.old_ids);
+                t
             } else {
+                if self.geom.tri_to_face.len() == self.geom.tri_count() {
+                    let old_ids = self.geom.tri_to_face.clone();
+                    self.renumber_faces((0..old_ids.len() as u32).collect(), &old_ids);
+                }
                 HalfEdgeMesh::from_triangles(self.geom.vertex_count(), &self.geom.tri_indices)
             };
             self.attrs.resize_domains(
@@ -316,6 +326,19 @@ impl Mesh {
             }
         }
         self.topo.as_mut().unwrap()
+    }
+
+    /// Gives the triangles the face numbers of a topology that is being built, and moves what the
+    /// faces carry along: dynamic topology leaves gaps in the numbers and breaks up faces, while a
+    /// topology numbers its faces without gaps.
+    fn renumber_faces(&mut self, tri_to_face: Vec<u32>, old_ids: &[u32]) {
+        if self.geom.tri_to_face == tri_to_face {
+            return;
+        }
+        self.keep_history_across_renumbering(UndoStack::next_names_faces);
+        self.geom.tri_to_face = tri_to_face;
+        self.attrs.permute_faces(old_ids);
+        self.dyntopo_shadow = None;
     }
 
     /// Ensures the Morton-sorted spatial PBVH is built and ready for sculpting or raycasting.
@@ -335,7 +358,7 @@ impl Mesh {
                 && !keeps_numbers;
             let untouched_edit = do_morton && self.open_edit_is_untouched();
             if do_morton && !self.stroke.active {
-                self.keep_history_across_renumbering();
+                self.keep_history_across_renumbering(UndoStack::next_names_vertices);
             }
             self.pbvh.build(
                 &mut self.geom,
@@ -358,10 +381,12 @@ impl Mesh {
     /// had, and would put them on other vertices afterwards. So the step next to undo and the step
     /// next to redo each become a whole copy of the mesh on their far side: the mesh takes that step
     /// for real, is copied, and comes back. The steps beyond them follow from those copies.
-    fn keep_history_across_renumbering(&mut self) {
+    fn keep_history_across_renumbering(&mut self, names_numbers: fn(&UndoStack, bool) -> bool) {
         self.undo.forget_cleared();
+        // Every step taken below is taken back, so an index of the mesh stays right.
+        let pbvh = std::mem::take(&mut self.pbvh);
         for redo in [false, true] {
-            if !self.undo.next_names_vertices(redo) {
+            if !names_numbers(&self.undo, redo) {
                 continue;
             }
             let step = |mesh: &mut Self, redo: bool| {
@@ -375,6 +400,7 @@ impl Mesh {
             step(self, !redo);
             self.undo.replace_next_with_snapshot(redo, far_side.0, far_side.1, far_side.2);
         }
+        self.pbvh = pbvh;
         self.ray_bvh.invalidate();
     }
 
@@ -438,6 +464,7 @@ impl Mesh {
     pub fn begin_sculpt_stroke(&mut self, kind: BrushKind, start_center: [f32; 3]) {
         self.ensure_pbvh(true);
         self.stroke.begin(kind, start_center);
+        self.stroke_found_creases = !self.shades_smooth();
         if self.pending_dyntopo_undo {
             self.stroke.dyntopo_snapshot_pushed = true;
             self.stroke.dyntopo_snapshot_at = self.undo.undo_len();
@@ -542,6 +569,7 @@ impl Mesh {
     pub fn end_sculpt_stroke(&mut self) {
         self.pending_dyntopo_undo = false;
         let was_active = self.stroke.active;
+        let steps_before = self.undo.position();
         let changed_topology = was_active && self.stroke.dyntopo_snapshot_pushed;
         let snapshot_at = if changed_topology { self.stroke.dyntopo_snapshot_at } else { 0 };
         self.stroke.end(&mut self.undo);
@@ -562,6 +590,10 @@ impl Mesh {
         if recorded_layer.is_some() {
             self.undo.note_layer(recorded_layer);
         }
+        if self.stroke_found_creases && self.shades_smooth() && (changed_topology || self.undo.position() != steps_before) {
+            self.undo.note_smoothed();
+        }
+        self.stroke_found_creases = false;
         if self.multires.is_active() {
             self.multires.sync_from_active_geom(&self.geom);
         }
@@ -3152,10 +3184,9 @@ impl Mesh {
                 *counts.entry(gid).or_insert(0) += 1;
             }
         } else {
-            let tc = self.geom.tri_count();
-            for t in 0..tc {
-                let fid = self.geom.tri_to_face.get(t).copied().unwrap_or(t as u32) as usize;
-                let gid = fsets.and_then(|s| s.get(fid).copied()).unwrap_or(0);
+            let faces = PolygonFaces::of(&self.geom).map_or_else(|| self.geom.polygon_faces(), |faces| faces.old_ids);
+            for f in faces {
+                let gid = fsets.and_then(|s| s.get(f as usize).copied()).unwrap_or(0);
                 *counts.entry(gid).or_insert(0) += 1;
             }
         }
@@ -3478,104 +3509,135 @@ fn uv_connected_tri_islands(uvs: &[[f32; 2]], tc: usize) -> Vec<u32> {
     (0..tc as u32).map(|t| uf_find(&mut parent, t)).collect()
 }
 
-/// Reconstructs quad & n-gon polygon loops from `geom.tri_to_face` so promoting a Catmull-Clark or
-/// polygon mesh into `HalfEdgeMesh` keeps pure quads instead of shattering them into triangles!
-fn reconstruct_polygons_from_tri_to_face(geom: &GeometryStore) -> Option<(Vec<u32>, Vec<u32>)> {
-    let tc = geom.tri_count();
-    if tc == 0 || geom.tri_to_face.len() != tc {
-        return None;
-    }
-    let max_fid = geom.tri_to_face.iter().copied().max().unwrap_or(0) as usize;
-    if max_fid > tc.saturating_mul(4).saturating_add(1024) {
-        return None;
-    }
-    let mut face_tris: Vec<Vec<usize>> = vec![Vec::new(); max_fid + 1];
-    let mut has_poly = false;
-    for t in 0..tc {
-        let bucket = &mut face_tris[geom.tri_to_face[t] as usize];
-        bucket.push(t);
-        if bucket.len() > 1 {
-            has_poly = true;
-        }
-    }
-    if !has_poly {
-        // Every triangle already has its own distinct face ID -> no quads/n-gons to reconstruct.
-        return None;
-    }
-    let mut offsets: Vec<u32> = Vec::with_capacity(max_fid + 2);
-    let mut verts: Vec<u32> = Vec::with_capacity(tc * 3);
-    offsets.push(0);
-    let mut next_map: std::collections::HashMap<u32, u32> = std::collections::HashMap::with_capacity(8);
-    let mut edge_set: std::collections::HashSet<(u32, u32)> = std::collections::HashSet::with_capacity(12);
+/// The faces that triangles were cut from, put back together and numbered without gaps. Triangles
+/// that share a number but do not make one simple face become faces of their own.
+struct PolygonFaces {
+    offsets: Vec<u32>,
+    verts: Vec<u32>,
+    tri_to_face: Vec<u32>,
+    /// The number each face had before.
+    old_ids: Vec<u32>,
+}
 
-    for tris in &face_tris {
-        if tris.is_empty() {
-            continue;
+impl PolygonFaces {
+    fn of(geom: &GeometryStore) -> Option<Self> {
+        let tc = geom.tri_count();
+        if tc == 0 || geom.tri_to_face.len() != tc {
+            return None;
         }
-        if tris.len() == 1 {
-            let tb = tris[0] * 3;
-            verts.extend_from_slice(&geom.tri_indices[tb..tb + 3]);
-            offsets.push(verts.len() as u32);
-            continue;
+        let max_fid = geom.tri_to_face.iter().copied().max().unwrap_or(0) as usize;
+        if max_fid > tc.saturating_mul(4).saturating_add(1024) {
+            return None;
         }
-        // Cancel internal diagonals `(a, b)` paired with `(b, a)` within the same polygon face.
-        edge_set.clear();
-        for &t in tris {
-            let tb = t * 3;
-            let tri = [geom.tri_indices[tb], geom.tri_indices[tb + 1], geom.tri_indices[tb + 2]];
-            for k in 0..3 {
-                let a = tri[k];
-                let b = tri[(k + 1) % 3];
-                if !edge_set.remove(&(b, a)) {
-                    edge_set.insert((a, b));
-                }
+        let mut face_tris: Vec<Vec<usize>> = vec![Vec::new(); max_fid + 1];
+        let mut has_poly = false;
+        for t in 0..tc {
+            let bucket = &mut face_tris[geom.tri_to_face[t] as usize];
+            bucket.push(t);
+            if bucket.len() > 1 {
+                has_poly = true;
             }
         }
-        let boundary_len = edge_set.len();
-        if boundary_len < 3 {
+        if !has_poly {
+            // Every triangle already has its own distinct face ID -> no quads/n-gons to reconstruct.
+            return None;
+        }
+        let mut offsets: Vec<u32> = Vec::with_capacity(max_fid + 2);
+        let mut verts: Vec<u32> = Vec::with_capacity(tc * 3);
+        offsets.push(0);
+        let mut tri_to_face = vec![0u32; tc];
+        let mut old_ids: Vec<u32> = Vec::with_capacity(max_fid + 1);
+        let mut next_map: std::collections::HashMap<u32, u32> = std::collections::HashMap::with_capacity(8);
+        let mut edge_set: std::collections::HashSet<(u32, u32)> = std::collections::HashSet::with_capacity(12);
+
+        for (old_id, tris) in face_tris.iter().enumerate() {
+            if tris.is_empty() {
+                continue;
+            }
+            if tris.len() == 1 {
+                tri_to_face[tris[0]] = old_ids.len() as u32;
+                old_ids.push(old_id as u32);
+                let tb = tris[0] * 3;
+                verts.extend_from_slice(&geom.tri_indices[tb..tb + 3]);
+                offsets.push(verts.len() as u32);
+                continue;
+            }
+            // Cancel internal diagonals `(a, b)` paired with `(b, a)` within the same polygon face.
+            edge_set.clear();
             for &t in tris {
+                let tb = t * 3;
+                let tri = [geom.tri_indices[tb], geom.tri_indices[tb + 1], geom.tri_indices[tb + 2]];
+                for k in 0..3 {
+                    let a = tri[k];
+                    let b = tri[(k + 1) % 3];
+                    if !edge_set.remove(&(b, a)) {
+                        edge_set.insert((a, b));
+                    }
+                }
+            }
+            let boundary_len = edge_set.len();
+            if boundary_len < 3 {
+                for &t in tris {
+                    tri_to_face[t] = old_ids.len() as u32;
+                    old_ids.push(old_id as u32);
+                    let tb = t * 3;
+                    verts.extend_from_slice(&geom.tri_indices[tb..tb + 3]);
+                    offsets.push(verts.len() as u32);
+                }
+                continue;
+            }
+            next_map.clear();
+            // A face cut into triangles has two fewer of them than corners. One that surrounds a vertex
+            // or lies in several pieces has not.
+            let mut simple = tris.len() + 2 == boundary_len;
+            // The first corner of the face that is on its rim, so that the same face always starts there.
+            let start = tris
+                .iter()
+                .flat_map(|&t| (0..3).map(move |k| (t * 3 + k, t * 3 + (k + 1) % 3)))
+                .map(|(a, b)| (geom.tri_indices[a], geom.tri_indices[b]))
+                .find(|edge| edge_set.contains(edge))
+                .map_or(0, |edge| edge.0);
+            for &(a, b) in &edge_set {
+                if next_map.insert(a, b).is_some() {
+                    simple = false;
+                    break;
+                }
+            }
+            if simple {
+                let base_len = verts.len();
+                let mut cur = start;
+                let mut ok = true;
+                for walked in 0..boundary_len {
+                    verts.push(cur);
+                    if let Some(&nx) = next_map.get(&cur) {
+                        cur = nx;
+                        if cur == start && walked + 1 < boundary_len {
+                            ok = false;
+                            break;
+                        }
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok && cur == start {
+                    tris.iter().for_each(|&t| tri_to_face[t] = old_ids.len() as u32);
+                    old_ids.push(old_id as u32);
+                    offsets.push(verts.len() as u32);
+                    continue;
+                }
+                verts.truncate(base_len);
+            }
+            for &t in tris {
+                tri_to_face[t] = old_ids.len() as u32;
+                old_ids.push(old_id as u32);
                 let tb = t * 3;
                 verts.extend_from_slice(&geom.tri_indices[tb..tb + 3]);
                 offsets.push(verts.len() as u32);
             }
-            continue;
         }
-        next_map.clear();
-        let mut simple = true;
-        let mut start = 0u32;
-        for &(a, b) in &edge_set {
-            start = a;
-            if next_map.insert(a, b).is_some() {
-                simple = false;
-                break;
-            }
-        }
-        if simple {
-            let base_len = verts.len();
-            let mut cur = start;
-            let mut ok = true;
-            for _ in 0..boundary_len {
-                verts.push(cur);
-                if let Some(&nx) = next_map.get(&cur) {
-                    cur = nx;
-                } else {
-                    ok = false;
-                    break;
-                }
-            }
-            if ok && cur == start {
-                offsets.push(verts.len() as u32);
-                continue;
-            }
-            verts.truncate(base_len);
-        }
-        for &t in tris {
-            let tb = t * 3;
-            verts.extend_from_slice(&geom.tri_indices[tb..tb + 3]);
-            offsets.push(verts.len() as u32);
-        }
+        Some(Self { offsets, verts, tri_to_face, old_ids })
     }
-    Some((offsets, verts))
 }
 
 #[cfg(test)]

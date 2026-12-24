@@ -214,48 +214,15 @@ impl EditOverlayCache {
                 self.edge_flags.push(f);
             }
         } else {
-            // Fast polygon-preserving wireframe fallback when HalfEdgeMesh isn't promoted yet:
-            // skips internal quad/n-gon triangulation diagonals shared within the same `tri_to_face` ID!
-            let tc = mesh.geom.tri_count();
-            let has_poly_faces = mesh.geom.tri_to_face.len() == tc
-                && mesh.geom.tri_to_face.iter().enumerate().any(|(i, &f)| {
-                    (i > 0 && f == mesh.geom.tri_to_face[i - 1]) || f != i as u32
-                });
-            let mut internal_diags: std::collections::HashSet<(u32, u32, u32)> = std::collections::HashSet::new();
-            if has_poly_faces {
-                let mut seen: std::collections::HashSet<(u32, u32, u32)> = std::collections::HashSet::with_capacity(tc * 2);
-                for t in 0..tc {
-                    let f = mesh.geom.tri_to_face[t];
-                    let tri = [mesh.geom.tri_indices[t * 3], mesh.geom.tri_indices[t * 3 + 1], mesh.geom.tri_indices[t * 3 + 2]];
-                    for k in 0..3 {
-                        let a = tri[k];
-                        let b = tri[(k + 1) % 3];
-                        let key = if a < b { (f, a, b) } else { (f, b, a) };
-                        if !seen.insert(key) {
-                            internal_diags.insert(key);
-                        }
-                    }
-                }
-            }
-            self.edge_pairs.reserve(tc * 4);
-            self.edge_flags.reserve(tc * 2);
-            for t in 0..tc {
-                let f = mesh.geom.tri_to_face.get(t).copied().unwrap_or(t as u32);
-                let tri = [mesh.geom.tri_indices[t * 3], mesh.geom.tri_indices[t * 3 + 1], mesh.geom.tri_indices[t * 3 + 2]];
-                for k in 0..3 {
-                    let a = tri[k];
-                    let b = tri[(k + 1) % 3];
-                    if has_poly_faces {
-                        let key = if a < b { (f, a, b) } else { (f, b, a) };
-                        if internal_diags.contains(&key) {
-                            continue;
-                        }
-                    }
-                    self.edge_pairs.push(a);
-                    self.edge_pairs.push(b);
-                    let key = if a < b { (a, b) } else { (b, a) };
-                    self.edge_flags.push(if uv_cuts.contains(&key) { EDGE_FLAG_UV_CUT } else { 0 });
-                }
+            // Without a topology the edges are those of the faces that the triangles were cut from.
+            let edges = mesh.geom.polygon_edges();
+            self.edge_pairs.reserve(edges.len() * 2);
+            self.edge_flags.reserve(edges.len());
+            for (a, b, boundary) in edges {
+                self.edge_pairs.extend_from_slice(&[a, b]);
+                let mut f = if boundary { EDGE_FLAG_BOUNDARY } else { 0 };
+                if uv_cuts.contains(&(a, b)) { f |= EDGE_FLAG_UV_CUT; }
+                self.edge_flags.push(f);
             }
         }
         self.cached_topo_gen = tgen;
@@ -306,6 +273,8 @@ pub struct SurfaceRenderCache {
     /// What a sculpt mesh with UV seams needs to follow topology changes triangle by triangle. Kept
     /// only while such changes keep coming (dynamic topology), see [`UvSeamState`].
     uv_seams: Option<UvSeamState>,
+    /// Vertices moved while the creases stayed as they were, see [`Self::sync`].
+    creases_kept: bool,
 }
 
 /// The mesh as the seam-split copy last saw it, to find the triangles a topology change touched and
@@ -877,7 +846,48 @@ impl SurfaceRenderCache {
         self.cached_mod_rev = mod_rev;
     }
 
+    /// Brings the render vertices up to date. While an edit is open, moved vertices keep the creases
+    /// they had, which is quick. Once it is over the shading is that of a mesh built from scratch, so
+    /// the same mesh always looks the same, whether it was just edited or came back from the history.
     pub fn sync(&mut self, mesh: &mut Mesh) {
+        self.sync_changes(mesh);
+        if self.creases_kept && !mesh.has_open_edit() {
+            self.creases_kept = false;
+            if !self.settle_normals(mesh) {
+                // A crease opened: vertices have to be split, which readers see as a new topology.
+                mesh.dirty.topology_generation = mesh.dirty.topology_generation.wrapping_add(1);
+                self.sync_changes(mesh);
+            }
+        }
+    }
+
+    /// Gives every render vertex the normal a rebuild would. False when corners that share a render
+    /// vertex need different ones.
+    fn settle_normals(&mut self, mesh: &Mesh) -> bool {
+        const UNSET: u64 = u64::MAX;
+        let corners = edit_corner_normals(mesh);
+        if corners.len() != self.tri_indices.len() {
+            return false;
+        }
+        let mut normals = vec![UNSET; self.vertices.len()];
+        for (&rv, &normal) in self.tri_indices.iter().zip(&corners) {
+            let held = &mut normals[rv as usize];
+            if *held != UNSET && *held != u64::from(normal) {
+                return false;
+            }
+            *held = u64::from(normal);
+        }
+        for (vertex, normal) in self.vertices.iter_mut().zip(normals) {
+            if normal != UNSET {
+                vertex.oct_normal = normal as u32;
+            }
+        }
+        self.dirty_render_full = true;
+        self.dirty_render_ranges.clear();
+        true
+    }
+
+    fn sync_changes(&mut self, mesh: &mut Mesh) {
         mesh.sync_moonshine_render_buffer();
         let ggen = mesh.dirty.geometry_generation;
         let tgen = mesh.dirty.topology_generation;
@@ -1018,6 +1028,7 @@ impl SurfaceRenderCache {
                     return;
                 } else if !smooth_sculpt && self.vert_to_render_head.len() == vc {
                     self.sync_local_edit_dirty_ranges(src_mv, dirty_ranges, vc);
+                    self.creases_kept = true;
                     self.cached_geom_gen = ggen;
                     self.cached_attr_gen = agen;
                     return;
@@ -1056,6 +1067,7 @@ impl SurfaceRenderCache {
                     dst.unorm8_color = s.unorm8_color;
                 }
                 recompute_split_normals(&mut self.vertices, &self.tri_indices, &self.normal_groups, self.normal_group_count);
+                self.creases_kept = true;
             }
             self.dirty_render_full = true;
             self.dirty_render_ranges.clear();
@@ -1109,6 +1121,7 @@ impl SurfaceRenderCache {
             self.bounds_max = [0.0; 3];
         }
 
+        self.creases_kept = false;
         // Full topology/attribute rebuild with UV-seam + 45-degree auto-smooth crease normal splitting.
         if !patched {
             self.patch.clear();
@@ -1196,49 +1209,7 @@ impl SurfaceRenderCache {
                 } else {
                     Vec::new()
                 };
-                let use_custom = !smooth_sculpt
-                    && mesh
-                        .attrs
-                        .get_u32(crate::attr::AttrDomain::Mesh, "use_custom_normals")
-                        .and_then(|c| c.first().copied())
-                        .unwrap_or(0)
-                        != 0;
-                let corner_normals = if use_custom && mesh.geom.nx.len() >= vc {
-                    (0..(tc * 3))
-                        .map(|c| {
-                            let vi = mesh.geom.tri_indices[c] as usize;
-                            if vi < vc {
-                                pack_oct_normal(mesh.geom.nx[vi], mesh.geom.ny[vi], mesh.geom.nz[vi])
-                            } else {
-                                pack_oct_normal(0.0, 1.0, 0.0)
-                            }
-                        })
-                        .collect()
-                } else {
-                    let crease_cos = if smooth_sculpt {
-                        -1.1
-                    } else {
-                        mesh.attrs
-                            .get_f32(crate::attr::AttrDomain::Mesh, "auto_smooth_cos")
-                            .and_then(|c| c.first().copied())
-                            .unwrap_or(0.70710678)
-                    };
-                    let face_smooth = if smooth_sculpt {
-                        None
-                    } else {
-                        mesh.attrs.get_u32(crate::attr::AttrDomain::Face, "face_smooth")
-                    };
-                    compute_auto_smooth_corner_normals(
-                        &mesh.geom.px,
-                        &mesh.geom.py,
-                        &mesh.geom.pz,
-                        &mesh.geom.tri_indices,
-                        &mesh.geom.tri_to_face,
-                        face_smooth,
-                        vc,
-                        crease_cos,
-                    )
-                };
+                let corner_normals = edit_corner_normals(mesh);
                 let mut map: std::collections::HashMap<(u32, u32, u32, u32), u32> =
                     std::collections::HashMap::with_capacity(vc + vc / 2);
                 let mut ngroup_map: std::collections::HashMap<(u32, u32), u32> =
@@ -1629,7 +1600,10 @@ fn compute_auto_smooth_corner_normals(
     }
 
     let mut out = vec![0u32; tc * 3];
-    for t in 0..tc {
+    let out_at = out.as_mut_ptr() as usize;
+    crate::pool::parallel_for(tc, 4096, |first, last| for t in first..last {
+        // Every triangle writes its own three corners only.
+        let out = unsafe { std::slice::from_raw_parts_mut((out_at as *mut u32).add(t * 3), 3) };
         let fn_t = tri_unit[t];
         let is_flat = face_smooth
             .map(|fs| {
@@ -1639,9 +1613,9 @@ fn compute_auto_smooth_corner_normals(
             .unwrap_or(false);
         if is_flat || crease_cos > 1.0 {
             let flat_oct = pack_oct_normal(fn_t[0], fn_t[1], fn_t[2]);
-            out[t * 3] = flat_oct;
-            out[t * 3 + 1] = flat_oct;
-            out[t * 3 + 2] = flat_oct;
+            out[0] = flat_oct;
+            out[1] = flat_oct;
+            out[2] = flat_oct;
             continue;
         }
         for k in 0..3 {
@@ -1669,13 +1643,56 @@ fn compute_auto_smooth_corner_normals(
             let len = (sx * sx + sy * sy + sz * sz).sqrt();
             if len > 1e-12 {
                 let inv = 1.0 / len;
-                out[c] = pack_oct_normal(sx * inv, sy * inv, sz * inv);
+                out[k] = pack_oct_normal(sx * inv, sy * inv, sz * inv);
             } else {
-                out[c] = pack_oct_normal(fn_t[0], fn_t[1], fn_t[2]);
+                out[k] = pack_oct_normal(fn_t[0], fn_t[1], fn_t[2]);
             }
         }
-    }
+    });
     out
+}
+
+/// The packed normal of every triangle corner of a mesh outside sculpt mode.
+fn edit_corner_normals(mesh: &Mesh) -> Vec<u32> {
+    use crate::attr::AttrDomain;
+    let geom = &mesh.geom;
+    let vc = geom.vertex_count();
+    let use_custom = mesh
+        .attrs
+        .get_u32(AttrDomain::Mesh, "use_custom_normals")
+        .and_then(|c| c.first().copied())
+        .unwrap_or(0)
+        != 0;
+    if use_custom && geom.nx.len() >= vc {
+        return geom
+            .tri_indices
+            .iter()
+            .map(|&v| {
+                let vi = v as usize;
+                if vi < vc {
+                    pack_oct_normal(geom.nx[vi], geom.ny[vi], geom.nz[vi])
+                } else {
+                    pack_oct_normal(0.0, 1.0, 0.0)
+                }
+            })
+            .collect();
+    }
+    let crease_cos = mesh
+        .attrs
+        .get_f32(AttrDomain::Mesh, "auto_smooth_cos")
+        .and_then(|c| c.first().copied())
+        .unwrap_or(0.70710678);
+    let face_smooth = mesh.attrs.get_u32(AttrDomain::Face, "face_smooth");
+    compute_auto_smooth_corner_normals(
+        &geom.px,
+        &geom.py,
+        &geom.pz,
+        &geom.tri_indices,
+        &geom.tri_to_face,
+        face_smooth,
+        vc,
+        crease_cos,
+    )
 }
 
 /// Fast O(V + T) normal recomputation preserving hard auto-smooth creases while keeping smooth UV seams welded.
@@ -1779,6 +1796,11 @@ impl UvOverlayCache {
                 &owned_tri_uvs
             };
             let topo_ref = mesh.topo.as_ref();
+            let rim: std::collections::HashSet<(u32, u32)> = if topo_ref.is_some() || dense_uv_preview {
+                std::collections::HashSet::new()
+            } else {
+                mesh.geom.polygon_edges().into_iter().filter(|e| e.2).map(|e| (e.0, e.1)).collect()
+            };
             // Detect internal triangulation diagonals of quads/n-gons so the 2D UV view stays quad-first!
             let has_poly_faces = !dense_uv_preview
                 && topo_ref.is_none()
@@ -1844,6 +1866,7 @@ impl UvOverlayCache {
                         let uv_key = if va < vb { (va, vb) } else { (vb, va) };
                         if uv_cuts.contains(&uv_key) { fl |= EDGE_FLAG_UV_CUT; }
                     }
+                    if rim.contains(&(va.min(vb), va.max(vb))) { fl |= EDGE_FLAG_BOUNDARY; }
                     if let (Some(hm), Some(e)) = (topo_ref, topo_edge) {
                         let ei = e as usize;
                         if mesh.attrs.edge_select.get(ei) { fl |= EDGE_FLAG_SELECTED; }
@@ -3013,6 +3036,7 @@ mod surface_cache_tests {
             mesh.attrs.vert_select.set(v, true);
         }
         let mut sess = EditTransformSession::default();
+        mesh.begin_edit();
         assert_eq!(sess.begin(&mesh), 3);
         let delta: [f32; 16] = [
             1.0, 0.0, 0.0, 0.0,

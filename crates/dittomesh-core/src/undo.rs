@@ -97,6 +97,8 @@ struct Step {
     extras: Option<Box<MeshExtras>>,
     /// The sculpt layer that a stroke was recorded into.
     layer: Option<usize>,
+    /// Whether the mesh had creases before this stroke smoothed its shading.
+    smoothed: bool,
 }
 
 impl Step {
@@ -107,7 +109,7 @@ impl Step {
 
 impl From<UndoEntry> for Step {
     fn from(entry: UndoEntry) -> Self {
-        Self { entry, extras: None, layer: None }
+        Self { entry, extras: None, layer: None, smoothed: false }
     }
 }
 
@@ -159,6 +161,11 @@ impl UndoStack {
         self.given_up + self.undo.len() as u64
     }
 
+    /// Whether undoing or redoing can get to a position.
+    pub fn reaches(&self, position: u64) -> bool {
+        (self.given_up..=self.position() + self.redo.len() as u64).contains(&position)
+    }
+
     /// Label of undo entry `idx` (`0` = oldest, `undo_len() - 1` = next to undo).
     #[inline]
     pub fn undo_label(&self, idx: usize) -> Option<&'static str> {
@@ -184,7 +191,7 @@ impl UndoStack {
 
     /// Pushes a whole-mesh snapshot with what the mesh held beside its geometry.
     pub(crate) fn push_with_extras(&mut self, entry: UndoEntry, extras: Box<MeshExtras>) {
-        self.push_step(Step { entry, extras: Some(extras), layer: None });
+        self.push_step(Step { entry, extras: Some(extras), layer: None, smoothed: false });
     }
 
     fn push_step(&mut self, step: Step) {
@@ -200,6 +207,17 @@ impl UndoStack {
         if let Some(step) = self.undo.last_mut() {
             step.layer = layer;
         }
+    }
+
+    /// Notes that the newest step, a stroke, made the shading of a mesh with creases smooth.
+    pub(crate) fn note_smoothed(&mut self) {
+        if let Some(step) = self.undo.last_mut() {
+            step.smoothed = true;
+        }
+    }
+
+    pub(crate) fn last_step_smoothed(&mut self, redone: bool) -> bool {
+        self.last_step(redone).is_some_and(|step| step.smoothed)
     }
 
     /// The label of the newest step after a position.
@@ -285,6 +303,17 @@ impl UndoStack {
     /// numbering the mesh has now: every kind but a whole copy of the mesh names vertices by number.
     pub fn next_names_vertices(&self, redo: bool) -> bool {
         self.next(redo).is_some_and(|entry| !matches!(entry, UndoEntry::FullSnapshot { .. }))
+    }
+
+    /// Whether going back, or with `redo` forward, reaches an entry that names faces by number before
+    /// one that brings a whole mesh with its own numbers.
+    pub fn next_names_faces(&self, redo: bool) -> bool {
+        let steps = if redo { &self.redo } else { &self.undo };
+        steps
+            .iter()
+            .rev()
+            .take_while(|step| !matches!(step.entry, UndoEntry::FullSnapshot { .. }))
+            .any(|step| matches!(step.entry, UndoEntry::MeshDelta { .. }))
     }
 
     /// Puts a whole copy of the mesh in place of the entry next to undo, or with `redo` of the one

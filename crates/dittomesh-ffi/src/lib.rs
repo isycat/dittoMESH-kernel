@@ -2326,7 +2326,7 @@ pub unsafe extern "C" fn dm_mesh_history_position(scene: *mut DmScene, mesh_id: 
     })
 }
 
-/// Undoes or redoes up to a position. Returns `0` if the history no longer reaches that far.
+/// Undoes or redoes up to a position. Returns `0`, with nothing changed, if the history no longer reaches it.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mesh_seek_history(scene: *mut DmScene, mesh_id: u64, position: u64) -> i32 {
     catch_ffi_panic("dm_mesh_seek_history", FfiFallback::ffi_fallback(), || {
@@ -5215,7 +5215,7 @@ pub unsafe extern "C" fn dm_mat_stack_history_position(stack: *mut DmMaterialSta
     })
 }
 
-/// Undoes or redoes up to a position. Returns `0` if the history no longer reaches that far.
+/// Undoes or redoes up to a position. Returns `0`, with nothing changed, if the history no longer reaches it.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mat_stack_seek_history(stack: *mut DmMaterialStack, position: u64) -> i32 {
     catch_ffi_panic("dm_mat_stack_seek_history", FfiFallback::ffi_fallback(), || {
@@ -8074,7 +8074,7 @@ pub unsafe extern "C" fn dm_mesh_audit_stats(
         .topo
         .as_ref()
         .map(|t| (t.live_edge_count() as u32, t.live_face_count() as u32))
-        .unwrap_or((a.tri_count * 3 / 2, a.tri_count));
+        .unwrap_or_else(|| (mesh.geom.polygon_edges().len() as u32, mesh.geom.polygon_faces().len() as u32));
     unsafe {
         *out_stats = DmMeshStats {
             vertex_count: a.vertex_count,

@@ -475,6 +475,24 @@ impl AttributeStore {
         self.vert_hide = new_hide;
     }
 
+    /// Permutes all `Face`-domain columns & face bitsets according to `new_to_old`.
+    pub fn permute_faces(&mut self, new_to_old: &[u32]) {
+        for (&(domain, _), col) in &mut self.columns {
+            if domain == AttrDomain::Face {
+                col.permute(new_to_old);
+            }
+        }
+        for bits in [&mut self.face_select, &mut self.face_hide] {
+            let mut moved = BitSet::new(new_to_old.len());
+            for (new_i, &old_i) in new_to_old.iter().enumerate() {
+                if bits.get(old_i as usize) {
+                    moved.set(new_i, true);
+                }
+            }
+            *bits = moved;
+        }
+    }
+
     /// Moves what belongs to a few vertices between their places: afterwards vertex `to[k]` has the
     /// values, selection and hiding that vertex `from[k]` had. `from` is the vertices of `to` in
     /// another order, as when part of a mesh is sorted by position. Every other vertex is left alone.

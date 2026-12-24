@@ -413,6 +413,61 @@ impl GeometryStore {
         self.aabb
     }
 
+    /// The edges of the faces that the triangles were cut from, each once with its lower vertex first,
+    /// and whether only one face uses it. The cuts inside a face are left out.
+    pub fn polygon_edges(&self) -> Vec<(u32, u32, bool)> {
+        let corner_edge = |c: usize| {
+            let (a, b) = (self.tri_indices[c], self.tri_indices[if c % 3 == 2 { c - 2 } else { c + 1 }]);
+            (a.min(b), a.max(b))
+        };
+        let corners = self.tri_count() * 3;
+        // Sorted by lower vertex in one counting pass, then by the other vertex within each vertex.
+        let mut ends = vec![0u32; self.vertex_count() + 1];
+        for c in 0..corners {
+            ends[corner_edge(c).0 as usize + 1] += 1;
+        }
+        for v in 1..ends.len() {
+            ends[v] += ends[v - 1];
+        }
+        let mut uses = vec![(0u32, 0u32); corners];
+        for c in 0..corners {
+            let (a, b) = corner_edge(c);
+            let at = &mut ends[a as usize];
+            uses[*at as usize] = (b, self.face_of_tri(c / 3));
+            *at += 1;
+        }
+        let mut edges = Vec::with_capacity(corners / 2 + 1);
+        let mut start = 0usize;
+        for (a, &end) in ends[..self.vertex_count()].iter().enumerate() {
+            let around = &mut uses[start..end as usize];
+            around.sort_unstable();
+            for edge in around.chunk_by(|x, y| x.0 == y.0) {
+                // A face that comes twice was cut along this line.
+                let faces = edge.chunk_by(|x, y| x.1 == y.1).filter(|same_face| same_face.len() == 1).count();
+                if faces > 0 {
+                    edges.push((a as u32, edge[0].0, faces == 1));
+                }
+            }
+            start = end as usize;
+        }
+        edges
+    }
+
+    /// The face a triangle was cut from.
+    pub fn face_of_tri(&self, tri: usize) -> u32 {
+        self.tri_to_face.get(tri).copied().unwrap_or(tri as u32)
+    }
+
+    /// The faces that the triangles were cut from, each once, in the order of their first triangle.
+    pub fn polygon_faces(&self) -> Vec<u32> {
+        let slots = self.tri_to_face.iter().max().map_or(0, |&f| f as usize + 1).max(self.tri_count());
+        let mut seen = vec![false; slots];
+        (0..self.tri_count())
+            .map(|t| self.face_of_tri(t))
+            .filter(|&f| !std::mem::replace(&mut seen[f as usize], true))
+            .collect()
+    }
+
     /// Full mesh area-weighted normal recomputation via 16-core Zig SIMD kernel.
     pub fn recompute_normals_full(&mut self) {
         let n = self.vertex_count();

@@ -7,12 +7,12 @@
 //! included. Steps are named by their position in the history, which stays right when old steps are
 //! given up for memory.
 
-use crate::attr::AttributeStore;
+use crate::attr::{AttrColumn, AttrDomain, AttributeStore};
 use crate::geometry::GeometryStore;
 use crate::mesh_delta::looks_the_same;
 use crate::modifiers::ModifierStack;
 use crate::multires::MultiresStack;
-use crate::scene::Mesh;
+use crate::scene::{Mesh, MeshMode};
 use crate::sculpt_layers::SculptLayerStack;
 use crate::shapekeys::ShapeKeyStack;
 use crate::skin::SkinData;
@@ -88,6 +88,7 @@ pub struct OpenEdit {
     attrs: AttributeStore,
     extras: Box<MeshExtras>,
     position: u64,
+    mode: MeshMode,
     generations: [u64; 3],
 }
 
@@ -106,16 +107,21 @@ impl Mesh {
             attrs: self.attrs.clone_for_undo(),
             extras: Box::new(MeshExtras::of(self)),
             position: self.undo.position(),
+            mode: self.mode,
             generations: self.change_counters(),
         }));
     }
 
     /// Ends an edit and says whether it left a step. One that changed nothing but the selection
-    /// leaves none, and what could be redone before it still can be.
+    /// leaves none, and what could be redone before it still can be. A mesh being sculpted stays in
+    /// sculpt mode, with its smooth shading, even if the edit needed another mode.
     pub fn end_edit(&mut self) -> bool {
         self.end_open_stroke();
         self.pending_dyntopo_undo = false;
         let Some(edit) = self.open_edit.take() else { return false };
+        if edit.mode == MeshMode::Sculpt {
+            self.mode = MeshMode::Sculpt;
+        }
         let same_extras = edit.extras.matches(self);
         if same_extras && looks_the_same(&self.geom, &self.topo, &self.attrs, &edit.geom, &edit.topo, &edit.attrs) {
             self.undo.give_up_since(edit.position);
@@ -132,6 +138,10 @@ impl Mesh {
         true
     }
 
+    pub(crate) fn has_open_edit(&self) -> bool {
+        self.open_edit.is_some()
+    }
+
     /// Whether an open edit has changed nothing yet. Renumbering the vertices for an index then
     /// belongs to the state the edit found, not to the edit.
     pub(crate) fn open_edit_is_untouched(&self) -> bool {
@@ -140,15 +150,19 @@ impl Mesh {
 
     /// Takes the state of the mesh at hand as the one the open edit found.
     pub(crate) fn renew_open_edit(&mut self) {
-        let position = self.open_edit.as_ref().map(|edit| edit.position);
+        let began = self.open_edit.as_ref().map(|edit| (edit.position, edit.mode));
         self.begin_edit();
-        if let (Some(edit), Some(position)) = (&mut self.open_edit, position) {
-            edit.position = position;
+        if let (Some(edit), Some(began)) = (&mut self.open_edit, began) {
+            (edit.position, edit.mode) = began;
         }
     }
 
-    /// Goes back or forward to a position in the history, as far as the history reaches.
+    /// Goes back or forward to a position in the history. If the history no longer reaches it, the
+    /// mesh stays as it is.
     pub fn seek_history(&mut self, position: u64) -> bool {
+        if !self.undo.reaches(position) {
+            return false;
+        }
         while self.undo.position() > position && self.undo() {}
         while self.undo.position() < position && self.redo() {}
         self.undo.position() == position
@@ -165,6 +179,9 @@ impl Mesh {
     /// Swaps what a step holds beside the geometry with what the mesh holds, after the step itself.
     /// A step without it is a stroke, and a stroke on a sculpt layer is a change of that layer.
     pub(crate) fn finish_history_step(&mut self, redone: bool) {
+        if self.undo.last_step_smoothed(redone) {
+            self.set_shades_smooth(redone);
+        }
         if let Some(mut extras) = self.undo.take_extras_of_last_step(redone) {
             extras.swap(self);
             self.undo.put_extras_of_last_step(redone, extras);
@@ -182,6 +199,21 @@ impl Mesh {
         }
     }
 
+    /// Whether the mesh says itself how sharp an edge must be to show as a crease, which the first
+    /// stroke on it sets to never.
+    pub(crate) fn shades_smooth(&self) -> bool {
+        self.attrs.get_f32(AttrDomain::Mesh, "auto_smooth_cos").is_some()
+    }
+
+    fn set_shades_smooth(&mut self, smooth: bool) {
+        if smooth {
+            self.attrs.set_column(AttrDomain::Mesh, "auto_smooth_cos", AttrColumn::F32(vec![-1.1]));
+        } else {
+            self.attrs.remove(AttrDomain::Mesh, "auto_smooth_cos");
+        }
+        self.dirty.attribute_generation = self.dirty.attribute_generation.wrapping_add(1);
+    }
+
     fn end_open_stroke(&mut self) {
         if self.stroke.active {
             self.end_sculpt_stroke();
@@ -193,7 +225,6 @@ impl Mesh {
 mod tests {
     use super::*;
     use crate::primitives;
-    use crate::scene::MeshMode;
     use crate::sculpt::{BrushKind, BrushParams};
 
     fn shape(mesh: &Mesh) -> Vec<[u32; 3]> {
@@ -249,6 +280,141 @@ mod tests {
         assert_eq!(shape(&mesh), edited);
     }
 
+    fn shading(mesh: &mut Mesh) -> Vec<[u32; 4]> {
+        let mut cache = std::mem::take(&mut mesh.surface_cache);
+        cache.sync_with_modifiers(mesh);
+        mesh.clear_gpu_dirty_ranges();
+        let corners = cache.tri_indices.iter().map(|&v| &cache.vertices[v as usize]);
+        let seen = corners.map(|v| [v.px.to_bits(), v.py.to_bits(), v.pz.to_bits(), v.oct_normal]).collect();
+        mesh.surface_cache = cache;
+        seen
+    }
+
+    #[test]
+    fn a_mesh_looks_the_same_after_an_edit_as_when_the_history_gives_it_back() {
+        for moved_every in [1, 7, 40] {
+            let mut mesh = primitives::make_quad_sphere(1.0, 6);
+            shading(&mut mesh);
+            let mut states = Vec::new();
+            for step in 0..3 {
+                mesh.begin_edit();
+                for _ in 0..4 {
+                    let moved: Vec<u32> = (step..mesh.geom.vertex_count() as u32).step_by(moved_every).collect();
+                    for &v in &moved {
+                        mesh.geom.py[v as usize] *= 1.3;
+                    }
+                    mesh.geom.update_touched_vertices_local(&moved, &mut mesh.dirty);
+                    shading(&mut mesh);
+                }
+                assert!(mesh.end_edit());
+                states.push(shading(&mut mesh));
+                mesh.surface_cache.invalidate();
+                assert!(states.last() == Some(&shading(&mut mesh)), "a rebuild changes nothing");
+            }
+            assert!(mesh.undo());
+            assert!(shading(&mut mesh) == states[1]);
+            assert!(mesh.undo());
+            assert!(shading(&mut mesh) == states[0]);
+            assert!(mesh.redo());
+            assert!(shading(&mut mesh) == states[1]);
+        }
+    }
+
+    #[test]
+    fn undoing_the_first_stroke_gives_the_creases_back() {
+        let mut mesh = primitives::make_cube(1.0);
+        mesh.subdivide_catmull_clark(3);
+        let creased = shading(&mut mesh);
+        for _ in 0..2 {
+            dab(&mut mesh);
+        }
+        mesh.set_mode(MeshMode::Object);
+        let smooth = shading(&mut mesh);
+        assert!(mesh.undo() && mesh.shades_smooth());
+        assert!(mesh.undo());
+        assert!(shading(&mut mesh).len() == creased.len() && !mesh.shades_smooth());
+        assert!(mesh.redo() && mesh.redo());
+        assert!(shading(&mut mesh) == smooth);
+    }
+
+    #[test]
+    fn a_sculpted_mesh_stays_in_sculpt_mode_after_an_edit() {
+        let mut mesh = primitives::make_quad_sphere(1.0, 3);
+        mesh.topo = None;
+        mesh.set_mode(MeshMode::Sculpt);
+        mesh.begin_edit();
+        mesh.set_mode(MeshMode::Edit);
+        mesh.geom.px[0] += 1.0;
+        assert!(mesh.end_edit());
+        assert_eq!(mesh.mode, MeshMode::Sculpt);
+    }
+
+    #[test]
+    fn faces_and_edges_are_counted_alike_with_and_without_a_topology() {
+        let mut mesh = primitives::make_quad_sphere(1.0, 4);
+        mesh.topo = None;
+        let count = |mesh: &Mesh| {
+            let mut overlay = crate::viewport::EditOverlayCache::default();
+            overlay.sync(mesh);
+            let mut edges: Vec<_> = overlay
+                .edge_pairs
+                .chunks(2)
+                .zip(&overlay.edge_flags)
+                .map(|(e, &flags)| (e[0].min(e[1]), e[0].max(e[1]), flags))
+                .collect();
+            edges.sort_unstable();
+            (edges, mesh.list_face_groups())
+        };
+        let without = count(&mesh);
+        assert!(without.0.len() < mesh.geom.tri_count() * 3 / 2, "the cuts inside faces are left out");
+        mesh.ensure_topology();
+        assert!(without == count(&mesh));
+    }
+
+    #[test]
+    fn faces_keep_what_they_carry_when_a_sculpted_mesh_gets_a_topology() {
+        use crate::attr::semantic;
+        let mut mesh = primitives::make_quad_sphere(1.0, 4);
+        let faces = mesh.ensure_topology().total_face_slots();
+        mesh.attrs.set_column(AttrDomain::Face, semantic::FACE_SET, AttrColumn::I32((0..faces as i32).map(|f| f % 5).collect()));
+        let stroke = |mesh: &mut Mesh| {
+            mesh.set_mode(MeshMode::Sculpt);
+            mesh.begin_sculpt_stroke(BrushKind::Draw, [0.0, 1.0, 0.0]);
+            let params = BrushParams { kind: BrushKind::Draw, radius: 0.6, strength: 0.5, ..BrushParams::default() };
+            for step in 0..6 {
+                let at = [step as f32 * 0.05, 1.0, 0.0];
+                mesh.dyntopo_refine_in_sphere(at, 0.6, 0.05);
+                mesh.sculpt_dab(at, [0.0, 1.0, 0.0], params);
+            }
+            mesh.end_sculpt_stroke();
+        };
+        stroke(&mut mesh);
+        let groups = |mesh: &Mesh| (0..mesh.geom.tri_count()).map(|t| mesh.face_group_at_tri(t)).collect::<Vec<_>>();
+        let (once, groups_once, counted_once) = (shape(&mesh), groups(&mesh), mesh.list_face_groups());
+        stroke(&mut mesh);
+        assert!(mesh.topo.is_none(), "dynamic topology gives the topology up");
+        let (before, counted) = (groups(&mesh), mesh.list_face_groups());
+        mesh.set_mode(MeshMode::Sculpt);
+        dab(&mut mesh);
+        let twice = shape(&mesh);
+        mesh.ensure_topology();
+        assert_eq!(groups(&mesh), before);
+        assert_eq!(mesh.list_face_groups(), counted);
+        let topo = mesh.topo.as_ref().unwrap();
+        let mut rim = Vec::new();
+        for (tri, corners) in mesh.geom.tri_indices.chunks(3).enumerate() {
+            topo.face_vertices(mesh.geom.tri_to_face[tri], &mut rim);
+            assert!(corners.iter().all(|v| rim.contains(v)), "triangle {tri} is part of its face");
+        }
+        assert!(mesh.undo() && mesh.undo());
+        assert_eq!(shape(&mesh), once);
+        assert_eq!(groups(&mesh).len(), groups_once.len());
+        assert_eq!(mesh.list_face_groups(), counted_once);
+        assert!(mesh.redo() && mesh.redo());
+        assert_eq!(shape(&mesh), twice);
+        assert_eq!(groups(&mesh), before);
+    }
+
     #[test]
     fn a_cancelled_stroke_leaves_the_history_as_it_was() {
         let mut mesh = primitives::make_icosphere(1.0, 4);
@@ -301,6 +467,8 @@ mod tests {
             states.push(shape(&mesh));
         }
         assert!(!mesh.seek_history(first), "that step was given up");
+        assert_eq!(shape(&mesh), states[5]);
+        assert!(mesh.seek_history(first + 2));
         assert_eq!(shape(&mesh), states[2]);
         assert!(mesh.seek_history(first + 4));
         assert_eq!(shape(&mesh), states[4]);

@@ -527,7 +527,7 @@ int32_t dm_mesh_begin_edit(DmScene* scene, DmMeshId mesh_id);
 int32_t dm_mesh_end_edit(DmScene* scene, DmMeshId mesh_id);
 /* Steps behind the mesh, counting those given up for memory. */
 uint64_t dm_mesh_history_position(DmScene* scene, DmMeshId mesh_id);
-/* Undoes or redoes up to a position. 0 if the history no longer reaches that far. */
+/* Undoes or redoes up to a position. 0, with nothing changed, if the history no longer reaches it. */
 int32_t dm_mesh_seek_history(DmScene* scene, DmMeshId mesh_id, uint64_t position);
 /* Takes back all steps after a position as if they had never been done. */
 int32_t dm_mesh_cancel_history(DmScene* scene, DmMeshId mesh_id, uint64_t position);

@@ -90,8 +90,12 @@ impl MaterialLayerStack {
         changed
     }
 
-    /// Goes back or forward to a position in the history, as far as the history reaches.
+    /// Goes back or forward to a position in the history. If the history no longer reaches it, the
+    /// layers stay as they are.
     pub fn seek_history(&mut self, position: u64) -> bool {
+        if !(self.forgotten_edits..=self.history_position() + self.redo_stack.len() as u64).contains(&position) {
+            return false;
+        }
         while self.history_position() > position && self.undo() {}
         while self.history_position() < position && self.redo() {}
         self.history_position() == position
@@ -101,6 +105,23 @@ impl MaterialLayerStack {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn layers_stay_as_they_are_when_the_history_no_longer_reaches_a_position() {
+        let mut stack = MaterialLayerStack::new(64, 64);
+        let start = stack.history_position();
+        for name in ["One", "Two", "Three"] {
+            stack.begin_edit();
+            stack.add_paint_layer(name);
+            assert!(stack.end_edit(true));
+        }
+        stack.forget_oldest_edits(1);
+        let layers = stack.layers.len();
+        assert!(!stack.seek_history(start));
+        assert_eq!((stack.history_position(), stack.layers.len()), (start + 3, layers));
+        assert!(stack.seek_history(start + 1));
+        assert_eq!(stack.layers.len(), layers - 2);
+    }
 
     fn painted() -> (MaterialLayerStack, u32) {
         let mut stack = MaterialLayerStack::new(128, 128);
