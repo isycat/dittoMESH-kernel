@@ -1020,6 +1020,16 @@ uint32_t dm_modifier_add_voxel_remesh(DmScene* scene, DmMeshId mesh_id, float vo
 uint32_t dm_modifier_add_smooth(DmScene* scene, DmMeshId mesh_id, float strength, uint32_t iterations);
 uint32_t dm_modifier_add_array(DmScene* scene, DmMeshId mesh_id, uint32_t count, float ox, float oy, float oz);
 DmEditResult dm_modifier_apply_all(DmScene* scene, DmMeshId mesh_id);
+/// Applies the modifier at `idx`, or with UINT32_MAX every enabled one, to a mesh with painted textures. A Voxel Remesh
+/// among them moves the layers of `stack` (may be null) to a new UV layout. The status codes are those of
+/// dm_mesh_dynamesh; on an error, 0 is returned and nothing has changed.
+int32_t dm_modifier_apply_painted(
+    DmScene* scene,
+    DmMeshId mesh_id,
+    uint32_t idx,
+    DmMaterialStack* stack,
+    DmDynaMeshReport* out_report
+);
 
 uint32_t dm_mat_stack_layer_count(const DmMaterialStack* stack);
 uint32_t dm_mat_stack_layer_info(const DmMaterialStack* stack, uint32_t idx, uint32_t* out_id, uint32_t* out_kind, uint32_t* out_visible, float* out_opacity, uint32_t* out_blend, uint32_t* out_channels, uint8_t* out_name_utf8, uint32_t name_cap);

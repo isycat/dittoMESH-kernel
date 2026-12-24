@@ -5,6 +5,7 @@
 //! Skeleton (Zig SIMD LBS/DQS), Weld, Triangulate, EdgeSplit, Screw, CurveToTube (5.0), ScatterOnSurface (5.0).
 
 use crate::boolean::BooleanOp;
+use crate::dynamesh::{DynaMeshError, DynaMeshParams, DynaMeshReport, DynaSize};
 use crate::edit_b5::{MiterMode, TriangulateMethod};
 use crate::geometry::GeometryStore;
 use crate::scene::Mesh;
@@ -292,16 +293,6 @@ impl ModifierStack {
         (out, executed)
     }
 
-    /// Applies one modifier at `idx` directly onto `mesh` and removes that slot from the stack.
-    pub fn apply_entry_in_place(&mut self, idx: usize, mesh: &mut Mesh) -> bool {
-        let Some(entry) = self.remove(idx) else {
-            return false;
-        };
-        apply_single_modifier(&entry.modifier, mesh);
-        self.invalidate_from(0);
-        true
-    }
-
     /// Evaluates the entire enabled modifier stack non-destructively, returning a new evaluated `Mesh`.
     pub fn evaluate(&self, base: &Mesh) -> Mesh {
         let mut out = Mesh::from_parts(
@@ -325,6 +316,71 @@ impl ModifierStack {
     }
 }
 
+impl Mesh {
+    /// Applies the modifier at `only`, or every enabled one, to the mesh itself and takes them off it. One undo step.
+    /// A Voxel Remesh moves the layers of `paint` to a new UV layout, each time as one step of that stack's own history;
+    /// the report is that of the last one. On an error everything is as before.
+    pub fn apply_modifiers(
+        &mut self,
+        only: Option<usize>,
+        mut paint: Option<&mut crate::material_layers::MaterialLayerStack>,
+    ) -> Result<Option<DynaMeshReport>, DynaMeshError> {
+        let chosen = |i: usize, entry: &ModifierEntry| only.map_or(entry.enabled, |o| o == i);
+        let mut out = Mesh::from_parts(self.name.clone(), self.geom.clone(), self.topo.clone());
+        out.attrs = self.attrs.clone();
+        out.skin = self.skin.clone();
+        let mut last = None;
+        let mut painted_steps = 0;
+        for (i, entry) in self.modifiers.entries.iter().enumerate() {
+            if !chosen(i, entry) {
+                continue;
+            }
+            match (&entry.modifier, paint.as_deref_mut()) {
+                (Modifier::VoxelRemesh { voxel_size, smooth_iterations }, Some(stack)) => {
+                    let params = DynaMeshParams {
+                        size: DynaSize::EdgeLength(*voxel_size),
+                        smooth_iterations: *smooth_iterations,
+                        ..Default::default()
+                    };
+                    match out.dynamesh_painted(&params, None, stack) {
+                        Ok(report) => {
+                            painted_steps += u32::from(report.paint.transferred);
+                            last = Some(report);
+                        }
+                        Err(error) => {
+                            for _ in 0..painted_steps {
+                                stack.undo();
+                            }
+                            return Err(error);
+                        }
+                    }
+                }
+                (Modifier::VoxelRemesh { voxel_size, smooth_iterations }, None) => {
+                    out.voxel_remesh(*voxel_size, *smooth_iterations);
+                }
+                (modifier, _) => apply_single_modifier(modifier, &mut out),
+            }
+        }
+        self.push_undo_snapshot("Apply Modifiers");
+        match only {
+            Some(i) => {
+                self.modifiers.remove(i);
+            }
+            None => self.modifiers.clear(),
+        }
+        self.modifiers.invalidate_from(0);
+        self.geom = out.geom;
+        self.topo = out.topo;
+        self.attrs = out.attrs;
+        self.dyna_state = None;
+        self.pbvh.invalidate();
+        self.ray_bvh.invalidate();
+        self.dirty.mark_all_dirty(self.geom.vertex_count() as u32);
+        Ok(last)
+    }
+}
+
+/// What a modifier does while it stays on the mesh.
 fn apply_single_modifier(modifier: &Modifier, mesh: &mut Mesh) {
     match modifier {
                 Modifier::Subsurf { levels } => {
@@ -391,7 +447,7 @@ fn apply_single_modifier(modifier: &Modifier, mesh: &mut Mesh) {
                     mesh.decimate_qem(*ratio, *preserve_boundaries);
                 }
                 Modifier::VoxelRemesh { voxel_size, smooth_iterations } => {
-                    mesh.voxel_remesh(*voxel_size, *smooth_iterations);
+                    mesh.voxel_remesh_following_uvs(*voxel_size, *smooth_iterations);
                 }
                 Modifier::Boolean { op, operand } => {
                     mesh.mesh_boolean(operand, *op);

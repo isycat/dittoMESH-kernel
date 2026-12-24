@@ -106,15 +106,15 @@ pub struct Layout {
     pub size: (u32, u32),
 }
 
-struct Positions<'a> {
-    px: &'a [f32],
-    py: &'a [f32],
-    pz: &'a [f32],
+pub(super) struct Positions<'a> {
+    pub(super) px: &'a [f32],
+    pub(super) py: &'a [f32],
+    pub(super) pz: &'a [f32],
 }
 
 impl Positions<'_> {
     #[inline]
-    fn at(&self, v: u32) -> [f64; 3] {
+    pub(super) fn at(&self, v: u32) -> [f64; 3] {
         let v = v as usize;
         [self.px[v] as f64, self.py[v] as f64, self.pz[v] as f64]
     }
@@ -452,8 +452,8 @@ pub struct OldSurface<'a> {
 }
 
 /// Old triangles by the cell of a grid they pass through.
-struct Grid {
-    cell: f64,
+pub(super) struct Grid {
+    pub(super) cell: f64,
     start: Vec<u32>,
     tris: Vec<u32>,
     keys: Vec<u64>,
@@ -462,13 +462,13 @@ struct Grid {
 }
 
 #[inline]
-fn cell_key(c: [i64; 3]) -> u64 {
+pub(super) fn cell_key(c: [i64; 3]) -> u64 {
     const OFF: i64 = 1 << 20;
     (((c[0] + OFF) as u64) << 42) | (((c[1] + OFF) as u64) << 21) | ((c[2] + OFF) as u64)
 }
 
 /// The cells within half a cell of a quad.
-fn cells_around(world: &[[f64; 3]; 4], cell: f64) -> [[i64; 3]; 2] {
+pub(super) fn cells_around(world: &[[f64; 3]; 4], cell: f64) -> [[i64; 3]; 2] {
     [
         std::array::from_fn(|a| ((world.iter().map(|p| p[a]).fold(f64::MAX, f64::min)) / cell - 0.5).floor() as i64),
         std::array::from_fn(|a| ((world.iter().map(|p| p[a]).fold(f64::MIN, f64::max)) / cell + 0.5).floor() as i64),
@@ -476,18 +476,18 @@ fn cells_around(world: &[[f64; 3]; 4], cell: f64) -> [[i64; 3]; 2] {
 }
 
 /// A set of cells.
-struct CellSet {
+pub(super) struct CellSet {
     table: Vec<u64>,
     shift: u32,
 }
 
 impl CellSet {
-    fn with_room(n: usize) -> Self {
+    pub(super) fn with_room(n: usize) -> Self {
         let bits = (n.max(8) * 2).next_power_of_two().trailing_zeros();
         Self { table: vec![u64::MAX; 1 << bits], shift: 64 - bits }
     }
 
-    fn insert(&mut self, key: u64) {
+    pub(super) fn insert(&mut self, key: u64) {
         let mut at = (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> self.shift) as usize;
         while self.table[at] != u64::MAX && self.table[at] != key {
             at = (at + 1) & (self.table.len() - 1);
@@ -512,7 +512,7 @@ impl CellSet {
 
 impl Grid {
     /// The old triangles by cell, for all cells or only the `wanted` ones.
-    fn build(old: &OldSurface, cell: f64, wanted: Option<&CellSet>) -> Self {
+    pub(super) fn build(old: &OldSurface, cell: f64, wanted: Option<&CellSet>) -> Self {
         let nt = old.tris.len() / 3;
         let pos = Positions { px: old.px, py: old.py, pz: old.pz };
         const CHUNK: usize = 8192;
@@ -559,7 +559,7 @@ impl Grid {
     }
 
     #[inline]
-    fn at(&self, key: u64) -> &[u32] {
+    pub(super) fn at(&self, key: u64) -> &[u32] {
         let mut at = (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> self.shift) as usize;
         loop {
             let i = self.table[at];

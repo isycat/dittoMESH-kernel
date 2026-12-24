@@ -18,7 +18,7 @@ struct VertexSources {
     nearest: Vec<u32>,
 }
 
-/// Gives every vertex a source. A vertex made only by filled nodes or by a cap over a hole has
+/// Gives every vertex an old triangle. One made only by filled nodes or by a cap over a hole has
 /// none of its own and takes that of a neighbour across a quad edge, ring by ring.
 pub(super) fn spread_sources(quads: &[[u32; 4]], tri: &mut [u32], bary: &mut [[f32; 2]]) {
     if tri.contains(&NO_TRI) {
@@ -46,12 +46,19 @@ pub(super) fn spread_sources(quads: &[[u32; 4]], tri: &mut [u32], bary: &mut [[f
     }
 }
 
-fn vertex_sources(old: &GeometryStore, surf: &Surface) -> VertexSources {
-    let nv = surf.vert_tri.len();
-    let old_vc = old.vertex_count() as u32;
+/// The old triangle of every vertex, and the weights of its second and third corner there.
+pub(super) fn vertex_triangles(surf: &Surface) -> (Vec<u32>, Vec<[f32; 2]>) {
     let mut tri = surf.vert_tri.clone();
     let mut bary = surf.vert_bary.clone();
     spread_sources(&surf.quads, &mut tri, &mut bary);
+    (tri, bary)
+}
+
+/// Gives every vertex a source.
+fn vertex_sources(old: &GeometryStore, surf: &Surface) -> VertexSources {
+    let nv = surf.vert_tri.len();
+    let old_vc = old.vertex_count() as u32;
+    let (tri, bary) = vertex_triangles(surf);
     let mut out = VertexSources { corners: vec![[0; 3]; nv], weights: vec![[0.0; 3]; nv], nearest: vec![u32::MAX; nv] };
     let (pc, pw, pn) = (SendPtr(out.corners.as_mut_ptr()), SendPtr(out.weights.as_mut_ptr()), SendPtr(out.nearest.as_mut_ptr()));
     let (tri, bary) = (&tri, &bary);
@@ -106,6 +113,21 @@ fn pick<T: Copy + Default + Send + Sync>(data: &[T], from: &[u32]) -> Vec<T> {
     par_fill(from.len(), |i| data.get(from[i] as usize).copied().unwrap_or_default())
 }
 
+/// The values of `col` at `from`.
+pub(super) fn pick_column(col: &AttrColumn, from: &[u32]) -> AttrColumn {
+    match col {
+        AttrColumn::F32(d) => AttrColumn::F32(pick(d, from)),
+        AttrColumn::Vec2(d) => AttrColumn::Vec2(pick(d, from)),
+        AttrColumn::Vec3(d) => AttrColumn::Vec3(pick(d, from)),
+        AttrColumn::Vec4(d) => AttrColumn::Vec4(pick(d, from)),
+        AttrColumn::U32(d) => AttrColumn::U32(pick(d, from)),
+        AttrColumn::I32(d) => AttrColumn::I32(pick(d, from)),
+        AttrColumn::U8(d) => AttrColumn::U8(pick(d, from)),
+        AttrColumn::U16x4(d) => AttrColumn::U16x4(pick(d, from)),
+        AttrColumn::U64(d) => AttrColumn::U64(pick(d, from)),
+    }
+}
+
 /// The old face each new quad takes its face values from, `u32::MAX` for none: the face of the
 /// triangle the quad's own lattice edge crossed, else that of a triangle one of its corners lies on.
 fn face_sources(old: &GeometryStore, surf: &Surface) -> Vec<u32> {
@@ -156,20 +178,7 @@ pub(super) fn transfer_attributes(old: &GeometryStore, old_attrs: &AttributeStor
                     AttrColumn::U64(d) => AttrColumn::U64(nearest(d, src)),
                 }
             }
-            AttrDomain::Face => {
-                let from = faces.as_ref().unwrap();
-                match col {
-                    AttrColumn::F32(d) => AttrColumn::F32(pick(d, from)),
-                    AttrColumn::Vec2(d) => AttrColumn::Vec2(pick(d, from)),
-                    AttrColumn::Vec3(d) => AttrColumn::Vec3(pick(d, from)),
-                    AttrColumn::Vec4(d) => AttrColumn::Vec4(pick(d, from)),
-                    AttrColumn::U32(d) => AttrColumn::U32(pick(d, from)),
-                    AttrColumn::I32(d) => AttrColumn::I32(pick(d, from)),
-                    AttrColumn::U8(d) => AttrColumn::U8(pick(d, from)),
-                    AttrColumn::U16x4(d) => AttrColumn::U16x4(pick(d, from)),
-                    AttrColumn::U64(d) => AttrColumn::U64(pick(d, from)),
-                }
-            }
+            AttrDomain::Face => pick_column(col, faces.as_ref().unwrap()),
             AttrDomain::Mesh => col.clone(),
             // Edges and corners have no counterpart on the new topology. The columns stay, empty of
             // values, so code that expects them still finds them at the right length.

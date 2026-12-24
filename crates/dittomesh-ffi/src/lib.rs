@@ -1499,6 +1499,44 @@ pub struct DmDynaMeshReport {
     pub paint_ms: f32,
 }
 
+fn dynamesh_report(done: Result<dittomesh_core::DynaMeshReport, dittomesh_core::DynaMeshError>) -> DmDynaMeshReport {
+    use dittomesh_core::DynaMeshError;
+    match done {
+        Ok(r) => DmDynaMeshReport {
+            status: 0,
+            result: r.result,
+            voxel_size: r.voxel_size,
+            leaking_rows: r.leaking_rows,
+            was_inside_out: u32::from(r.was_inside_out),
+            paint_transferred: u32::from(r.paint.transferred),
+            paint_charts: r.paint.charts,
+            texels_copied: r.paint.texels_copied,
+            texels_resampled: r.paint.texels_resampled,
+            texels_new: r.paint.texels_new,
+            texel_scale: r.paint.texel_scale,
+            texel_scale_before: r.paint.texel_scale_before,
+            remesh_ms: r.stage_ms.iter().sum(),
+            paint_ms: r.paint.ms,
+            ..Default::default()
+        },
+        Err(DynaMeshError::Cancelled) => DmDynaMeshReport { status: 1, ..Default::default() },
+        Err(DynaMeshError::OverBudget { quads_needed, edge_length_that_fits }) => {
+            DmDynaMeshReport { status: 2, quads_needed, edge_length_that_fits, ..Default::default() }
+        }
+        Err(DynaMeshError::EmptyOrNonFinite) => DmDynaMeshReport { status: 3, ..Default::default() },
+        Err(DynaMeshError::PaintCannotFollow) => DmDynaMeshReport { status: 5, ..Default::default() },
+    }
+}
+
+impl DmMaterialStack {
+    /// Drops everything worked out from the layers, after they moved to another UV layout.
+    fn forget_views(&mut self) {
+        self.preview = None;
+        self.channel_views.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+        self.cached_brush_stamp = None;
+    }
+}
+
 /// Rebuilds the mesh as even quads (DynaMesh). `edge_length` is the size of the quads; when it is
 /// not above zero, `resolution` quads span the longest side of the mesh. `project` from 0 to 1
 /// pulls the new vertices onto the old surface (1 keeps the volume over repeated remeshes).
@@ -1521,7 +1559,7 @@ pub unsafe extern "C" fn dm_mesh_dynamesh(
     let mut report = DmDynaMeshReport { status: 4, ..Default::default() };
     if !scene.is_null() {
         report = catch_ffi_panic("dm_mesh_dynamesh", report, || {
-            use dittomesh_core::{DynaMeshError, DynaMeshParams, DynaSize};
+            use dittomesh_core::{DynaMeshParams, DynaSize};
             let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return report };
             let mut params = DynaMeshParams {
                 size: if edge_length > 0.0 { DynaSize::EdgeLength(edge_length) } else { DynaSize::Resolution(resolution.max(1)) },
@@ -1536,9 +1574,7 @@ pub unsafe extern "C" fn dm_mesh_dynamesh(
                 Some(stack) => {
                     let done = mesh.dynamesh_painted(&params, None, &mut stack.inner);
                     if done.as_ref().is_ok_and(|r| r.paint.transferred) {
-                        stack.preview = None;
-                        stack.channel_views.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
-                        stack.cached_brush_stamp = None;
+                        stack.forget_views();
                     }
                     done
                 }
@@ -1549,31 +1585,7 @@ pub unsafe extern "C" fn dm_mesh_dynamesh(
                 }
                 None => mesh.dynamesh(&params, None),
             };
-            match done {
-                Ok(r) => DmDynaMeshReport {
-                    status: 0,
-                    result: r.result,
-                    voxel_size: r.voxel_size,
-                    leaking_rows: r.leaking_rows,
-                    was_inside_out: u32::from(r.was_inside_out),
-                    paint_transferred: u32::from(r.paint.transferred),
-                    paint_charts: r.paint.charts,
-                    texels_copied: r.paint.texels_copied,
-                    texels_resampled: r.paint.texels_resampled,
-                    texels_new: r.paint.texels_new,
-                    texel_scale: r.paint.texel_scale,
-                    texel_scale_before: r.paint.texel_scale_before,
-                    remesh_ms: r.stage_ms.iter().sum(),
-                    paint_ms: r.paint.ms,
-                    ..Default::default()
-                },
-                Err(DynaMeshError::Cancelled) => DmDynaMeshReport { status: 1, ..Default::default() },
-                Err(DynaMeshError::OverBudget { quads_needed, edge_length_that_fits }) => {
-                    DmDynaMeshReport { status: 2, quads_needed, edge_length_that_fits, ..Default::default() }
-                }
-                Err(DynaMeshError::EmptyOrNonFinite) => DmDynaMeshReport { status: 3, ..Default::default() },
-                Err(DynaMeshError::PaintCannotFollow) => DmDynaMeshReport { status: 5, ..Default::default() },
-            }
+            dynamesh_report(done)
         });
     }
     if !out_report.is_null() {
@@ -6682,6 +6694,7 @@ fn build_geo_node_op(
             input: id0,
             voxel_size: f(0, 0.12).clamp(0.02, 2.0),
             smooth_iters: u(1, 2, 0, 12),
+            follow_uvs: f(2, 0.0) >= 0.5,
         }),
         26 => Some(GeoNodeOp::MergeByDistance { input: id0, threshold: f(0, 0.02).clamp(0.0, 2.0) }),
         27 => Some(GeoNodeOp::DualMesh { input: id0 }),
@@ -8832,13 +8845,8 @@ pub unsafe extern "C" fn dm_modifier_apply_at(scene: *mut DmScene, mesh_id: u64,
     if (idx as usize) >= mesh.modifiers.entries.len() {
         return EditResult::default();
     }
-    mesh.push_undo_snapshot("Apply Modifier");
-    let mut stack = std::mem::take(&mut mesh.modifiers);
-    stack.apply_entry_in_place(idx as usize, mesh);
-    mesh.modifiers = stack;
-    mesh.pbvh.invalidate();
-    mesh.ray_bvh.invalidate();
-    mesh.dirty.mark_all_dirty(mesh.geom.vertex_count() as u32);
+    // Without paint to move there is nothing that can fail.
+    let _ = mesh.apply_modifiers(Some(idx as usize), None);
     EditResult {
         vert_count: mesh.geom.vertex_count() as u32,
         edge_count: mesh.topo.as_ref().map_or(0, |t| t.live_edge_count() as u32),
@@ -8846,6 +8854,42 @@ pub unsafe extern "C" fn dm_modifier_apply_at(scene: *mut DmScene, mesh_id: u64,
         tri_count: mesh.geom.tri_count() as u32,
     }
 })
+}
+
+/// Applies the modifier at `idx`, or with `u32::MAX` every enabled one, to a mesh with painted textures: a Voxel Remesh
+/// among them moves the layers of `stack` to a new UV layout, as steps of the stack's own history. `out_report` tells how
+/// the last such remesh went, with the status codes of [`dm_mesh_dynamesh`]. On an error, `0` is returned and the mesh,
+/// its modifiers and its layers are as before. `stack` may be null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_modifier_apply_painted(
+    scene: *mut DmScene,
+    mesh_id: u64,
+    idx: u32,
+    stack: *mut DmMaterialStack,
+    out_report: *mut DmDynaMeshReport,
+) -> i32 {
+    let mut report = DmDynaMeshReport { status: 4, ..Default::default() };
+    if !scene.is_null() {
+        report = catch_ffi_panic("dm_modifier_apply_painted", report, || {
+            let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return report };
+            let only = (idx != u32::MAX).then_some(idx as usize);
+            if only.is_some_and(|i| i >= mesh.modifiers.entries.len()) {
+                return report;
+            }
+            let mut stack = unsafe { stack.as_mut() };
+            let done = mesh.apply_modifiers(only, stack.as_deref_mut().map(|s| &mut s.inner));
+            if let (Ok(Some(r)), Some(stack)) = (&done, stack)
+                && r.paint.transferred
+            {
+                stack.forget_views();
+            }
+            dynamesh_report(done.map(Option::unwrap_or_default))
+        });
+    }
+    if !out_report.is_null() {
+        unsafe { *out_report = report };
+    }
+    i32::from(report.status == 0)
 }
 
 /// Creates a clean empty mesh object in the scene (e.g. for starting a fresh retopology cage).
@@ -9547,15 +9591,8 @@ pub unsafe extern "C" fn dm_modifier_apply_all(scene: *mut DmScene, mesh_id: u64
             tri_count: mesh.geom.tri_count() as u32,
         };
     }
-    mesh.push_undo_snapshot("Apply Modifiers");
-    let mut stack = std::mem::take(&mut mesh.modifiers);
-    let (eval, _) = stack.evaluate_cached(mesh);
-    mesh.geom = eval.geom;
-    mesh.topo = eval.topo;
-    mesh.attrs = eval.attrs;
-    mesh.pbvh.invalidate();
-    mesh.ray_bvh.invalidate();
-    mesh.dirty.mark_all_dirty(mesh.geom.vertex_count() as u32);
+    // Without paint to move there is nothing that can fail.
+    let _ = mesh.apply_modifiers(None, None);
     EditResult {
         vert_count: mesh.geom.vertex_count() as u32,
         edge_count: mesh.topo.as_ref().map_or(0, |t| t.live_edge_count() as u32),

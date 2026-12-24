@@ -125,6 +125,8 @@ pub enum GeoNodeOp {
         input: GeoNodeId,
         voxel_size: f32,
         smooth_iters: u32,
+        /// Goes on showing the texture of the input, see [`crate::dynamesh::DynaMeshParams::follow_uvs`].
+        follow_uvs: bool,
     },
     MergeByDistance {
         input: GeoNodeId,
@@ -594,9 +596,14 @@ impl GeoNodeGraph {
                 let _ = out.extrude_selected_faces([0.0; 3], *offset);
                 Ok(GeoValue::Mesh(out))
             }
-            GeoNodeOp::VoxelRemesh { input, voxel_size, smooth_iters } => {
+            GeoNodeOp::VoxelRemesh { input, voxel_size, smooth_iters, follow_uvs } => {
                 let mut out = self.get_cached(*input)?.clone().into_mesh();
-                let _ = out.voxel_remesh(voxel_size.max(1e-3), (*smooth_iters).min(16));
+                let (voxel_size, smooth_iters) = (voxel_size.max(1e-3), (*smooth_iters).min(16));
+                if *follow_uvs {
+                    out.voxel_remesh_following_uvs(voxel_size, smooth_iters);
+                } else {
+                    let _ = out.voxel_remesh(voxel_size, smooth_iters);
+                }
                 Ok(GeoValue::Mesh(out))
             }
             GeoNodeOp::MergeByDistance { input, threshold } => {

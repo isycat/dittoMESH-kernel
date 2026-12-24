@@ -13,6 +13,7 @@ pub mod pipeline;
 pub mod rays;
 pub mod runs;
 mod votes;
+mod follow;
 pub mod paint;
 mod transfer;
 
@@ -161,11 +162,14 @@ pub struct DynaMeshParams {
     /// Taubin smoothing passes over the result. They soften detail; 0 keeps it.
     pub smooth_iterations: u32,
     pub max_quads: u32,
+    /// Without a paint stack: gives the result the UVs of the surface under it, so that it goes on
+    /// showing the old texture. Quads that a UV seam crosses are cut into triangles along it.
+    pub follow_uvs: bool,
 }
 
 impl Default for DynaMeshParams {
     fn default() -> Self {
-        Self { size: DynaSize::Resolution(128), project: 1.0, smooth_iterations: 0, max_quads: DEFAULT_MAX_QUADS }
+        Self { size: DynaSize::Resolution(128), project: 1.0, smooth_iterations: 0, max_quads: DEFAULT_MAX_QUADS, follow_uvs: false }
     }
 }
 
@@ -461,6 +465,8 @@ pub fn dynamesh_painted(
         report.paint =
             paint::transfer(geom, attrs, &new_geom, &surf, &mut new_attrs, stack, voxel).ok_or(DynaMeshError::PaintCannotFollow)?;
         report.paint.ms = ms(t);
+    } else if params.follow_uvs {
+        follow::follow_uvs(geom, attrs, &surf, &mut new_geom, &mut new_attrs, voxel);
     }
 
     let t = now();
@@ -474,7 +480,12 @@ pub fn dynamesh_painted(
         u.push(UndoEntry::FullSnapshot { label: "Voxel Remesh", geom: old_geom, topo: old_topo, attrs: old_attrs });
     }
     pbvh.invalidate();
-    report.result = EditResult { vert_count: nv as u32, edge_count: (nq * 2) as u32, face_count: nq as u32, tri_count: (nq * 2) as u32 };
+    report.result = EditResult {
+        vert_count: geom.vertex_count() as u32,
+        edge_count: attrs.edge_select.len() as u32,
+        face_count: attrs.face_select.len() as u32,
+        tri_count: geom.tri_count() as u32,
+    };
     dirty.mark_all_dirty(report.result.vert_count);
     report.stage_ms[7] = ms(t);
     if let Some(j) = job {
@@ -501,5 +512,21 @@ pub fn voxel_remesh(
     match dynamesh(geom, topo, attrs, pbvh, dirty, undo, state, &params, None) {
         Ok(report) => report.result,
         Err(_) => unchanged(geom, topo),
+    }
+}
+
+impl crate::Mesh {
+    /// [`Self::voxel_remesh`] that goes on showing the texture of the mesh, see
+    /// [`DynaMeshParams::follow_uvs`]. Takes no undo step.
+    pub(crate) fn voxel_remesh_following_uvs(&mut self, voxel_size: f32, smooth_iterations: u32) {
+        if remesh_engine() == RemeshEngine::Legacy {
+            self.voxel_remesh(voxel_size, smooth_iterations);
+            return;
+        }
+        let params = DynaMeshParams { size: DynaSize::EdgeLength(voxel_size), smooth_iterations, follow_uvs: true, ..Default::default() };
+        // Like the plain remesh, one that cannot be done leaves the mesh as it is.
+        let _ = dynamesh(&mut self.geom, &mut self.topo, &mut self.attrs, &mut self.pbvh, &mut self.dirty, None, None, &params, None);
+        self.dyna_state = None;
+        self.ray_bvh.invalidate();
     }
 }
