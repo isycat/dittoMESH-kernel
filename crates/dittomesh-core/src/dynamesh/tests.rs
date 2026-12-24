@@ -284,7 +284,7 @@ fn repeated_remeshes_do_not_shrink_the_model() {
     remesh(&mut mesh, 0.1);
     let first = volume(&mesh);
     for _ in 0..20 {
-        remesh(&mut mesh, 0.1);
+        with_test_incremental(false, || remesh(&mut mesh, 0.1));
         assert_eq!(defects(&mesh), (0, 0));
     }
     // Ten voxels of radius is far coarser than any real use, and still under one percent.
@@ -376,7 +376,7 @@ fn a_hole_facing_no_axis_still_closes() {
     assert!(volume(&mesh) > whole - 0.3 && volume(&mesh) < whole, "{}", volume(&mesh));
     // A second remesh reads a closed mesh: no ray leaks, and only a crossing here and there has
     // no surface under it, where a node was filled to keep the result manifold.
-    let again = remesh(&mut mesh, 0.04);
+    let again = with_test_incremental(false, || remesh(&mut mesh, 0.04));
     assert_eq!(again.leaking_rows, 0);
     assert!(again.hole_caps < 16, "{}", again.hole_caps);
     assert_eq!(defects(&mesh), (0, 0));
@@ -422,4 +422,318 @@ fn a_mirrored_shape_stays_mirrored() {
     }
     remesh(&mut mirrored, voxel);
     assert_eq!(mirrored.geom.tri_count() / 2, quads);
+}
+
+/// Colours that tell places apart, for the attribute checks of incremental remeshes.
+fn paint_by_place(mesh: &mut Mesh) {
+    let sets: Vec<i32> = (0..mesh.geom.tri_to_face.iter().max().map_or(0, |f| f + 1) as i32).map(|f| f % 977).collect();
+    mesh.attrs.columns.insert((AttrDomain::Face, semantic::FACE_SET.to_string()), AttrColumn::I32(sets));
+    let g = &mesh.geom;
+    let colours: Vec<[f32; 4]> = (0..g.vertex_count()).map(|v| [g.px[v] * 0.5 + 0.5, (g.py[v] * 9.0).sin() * 0.5 + 0.5, g.pz[v] * 0.5 + 0.5, 1.0]).collect();
+    mesh.attrs.columns.insert((AttrDomain::Vertex, semantic::COLOR0.to_string()), AttrColumn::Vec4(colours));
+}
+
+/// A repeatable source of numbers from 0 to 1.
+struct Dice(u64);
+
+impl Dice {
+    fn next(&mut self) -> f32 {
+        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (self.0 >> 40) as f32 / (1u64 << 24) as f32
+    }
+    fn between(&mut self, a: f32, b: f32) -> f32 {
+        a + (b - a) * self.next()
+    }
+}
+
+/// Moves the vertices within `radius` of `at` by `by`, less towards the rim.
+fn push(mesh: &mut Mesh, at: [f32; 3], radius: f32, by: [f32; 3]) {
+    for v in 0..mesh.geom.vertex_count() {
+        let p = [mesh.geom.px[v], mesh.geom.py[v], mesh.geom.pz[v]];
+        let d = ((p[0] - at[0]).powi(2) + (p[1] - at[1]).powi(2) + (p[2] - at[2]).powi(2)).sqrt() / radius;
+        if d < 1.0 {
+            let k = (1.0 - d * d).powi(2);
+            mesh.geom.px[v] += by[0] * k;
+            mesh.geom.py[v] += by[1] * k;
+            mesh.geom.pz[v] += by[2] * k;
+        }
+    }
+    mesh.pbvh.invalidate();
+    mesh.geom.recompute_normals_full();
+}
+
+/// Remeshes `mesh` twice, in full on a copy and as it comes, and holds the second against the
+/// first: the same solid and the same quads everywhere, the same vertices bit for bit in every
+/// redone cell, and nothing changed at all in the others. Up to `flicker` in a thousand cells may
+/// be read another way by the full remesh. Says whether it was incremental.
+fn remesh_against_full(mesh: &mut Mesh, voxel: f32, flicker: usize, what: &str) -> bool {
+    with_test_incremental(true, || {
+        let mut full = mesh.clone();
+        assert!(!remesh(&mut full, voxel).incremental);
+        let before = (mesh.geom.clone(), mesh.attrs.clone());
+        let had = mesh.dyna_state.clone();
+        let report = remesh(mesh, voxel);
+        assert_eq!(defects(mesh), (0, 0), "{what}");
+        if !report.incremental {
+            assert_eq!(fingerprint(mesh), fingerprint(&full), "{what}: a remesh in full");
+            return false;
+        }
+        assert_eq!(report.result.vert_count as usize, mesh.geom.vertex_count());
+        let (edges, cells) = mesh.dyna_state.as_ref().unwrap().layout(&mesh.geom);
+        let (full_edges, full_cells) = full.dyna_state.as_ref().unwrap().layout(&full.geom);
+        assert_eq!(cells.len(), mesh.geom.vertex_count(), "{what}");
+        // Where a vertex was pressed against the side of its cell the surface can run exactly through
+        // a lattice node, and a remesh in full may then read that node the other way, edit or none.
+        // The kept solid does not flicker like that. So the two may differ in a few places, and there
+        // the vertices around them cannot be compared.
+        let (ours, theirs): (std::collections::BTreeSet<u64>, std::collections::BTreeSet<u64>) = (edges.iter().copied().collect(), full_edges.iter().copied().collect());
+        let mut unlike = std::collections::BTreeSet::new();
+        for &e in ours.symmetric_difference(&theirs) {
+            unlike.extend(incremental::cells_of_edge(e));
+        }
+        let inside = unlike.iter().filter(|c| report.redone_cells.binary_search_by(|r| [r[2], r[1], r[0]].cmp(&[c[2], c[1], c[0]])).is_ok()).count();
+        println!("{what}: {} of {} cells differ, {inside} of them among the {} redone", unlike.len(), cells.len(), report.redone[1]);
+        assert!(unlike.len() * 1000 <= cells.len() * flicker, "{what}: {} of {} cells differ from a full remesh", unlike.len(), cells.len());
+        // What was there before, by place.
+        let mut old_at = det_map_with_capacity::<[u32; 3], u32>(before.0.vertex_count());
+        for v in 0..before.0.vertex_count() {
+            old_at.insert([before.0.px[v], before.0.py[v], before.0.pz[v]].map(f32::to_bits), v as u32);
+        }
+        let colours = |a: &AttributeStore| match a.columns.get(&(AttrDomain::Vertex, semantic::COLOR0.to_string())) {
+            Some(AttrColumn::Vec4(c)) => c.clone(),
+            _ => Vec::new(),
+        };
+        let (now, then, whole) = (colours(&mesh.attrs), colours(&before.1), colours(&full.attrs));
+        let redone: std::collections::BTreeSet<[i32; 3]> = report.redone_cells.iter().copied().collect();
+        let at = |g: &GeometryStore, v: u32| [g.px[v as usize], g.py[v as usize], g.pz[v as usize]].map(f32::to_bits);
+        for (cell, &v) in &cells {
+            let p = at(&mesh.geom, v);
+            if unlike.contains(cell) {
+                continue;
+            }
+            if redone.contains(cell) {
+                let f = full_cells[cell];
+                assert_eq!(p, at(&full.geom, f), "{what}: cell {cell:?} is rebuilt as a full remesh builds it");
+                if !now.is_empty() {
+                    assert_eq!(now[v as usize], whole[f as usize], "{what}: colour in cell {cell:?}");
+                }
+            } else {
+                let o = *old_at.get(&p).unwrap_or_else(|| panic!("{what}: cell {cell:?} was to stay"));
+                if !now.is_empty() {
+                    assert_eq!(now[v as usize], then[o as usize], "{what}: colour in cell {cell:?} was to stay");
+                }
+            }
+            let n = [mesh.geom.nx[v as usize], mesh.geom.ny[v as usize], mesh.geom.nz[v as usize]];
+            assert!((n[0] * n[0] + n[1] * n[1] + n[2] * n[2] - 1.0).abs() < 1e-3, "{what}: normal");
+        }
+        // Face sets: a new quad has that of the full remesh, a kept one its own.
+        let sets = |m: &AttributeStore| match m.columns.get(&(AttrDomain::Face, semantic::FACE_SET.to_string())) {
+            Some(AttrColumn::I32(c)) => c.clone(),
+            _ => Vec::new(),
+        };
+        let (now, whole) = (sets(&mesh.attrs), sets(&full.attrs));
+        let by_edge: std::collections::BTreeMap<u64, i32> = full.dyna_state.as_ref().unwrap().edges().iter().copied().zip(whole).collect();
+        for (q, e) in mesh.dyna_state.as_ref().unwrap().edges().iter().enumerate() {
+            if incremental::cells_of_edge(*e).iter().all(|c| redone.contains(c) && !unlike.contains(c)) {
+                assert_eq!(now[q], by_edge[e], "{what}: face set of quad {q}");
+            }
+        }
+        // Normals follow the new surface.
+        let mut again = mesh.geom.clone();
+        again.invalidate_adjacency();
+        again.recompute_normals_full();
+        for v in 0..again.vertex_count() {
+            let d = (again.nx[v] - mesh.geom.nx[v]).abs() + (again.ny[v] - mesh.geom.ny[v]).abs() + (again.nz[v] - mesh.geom.nz[v]).abs();
+            assert!(d < 1e-3, "{what}: normal of vertex {v} is off by {d}");
+        }
+        // One step of the history, both ways, bit for bit.
+        let after = (mesh.geom.clone(), mesh.attrs.clone());
+        use crate::mesh_delta::same_mesh_state;
+        assert!(mesh.undo());
+        assert!(same_mesh_state(&mesh.geom, &mesh.attrs, &before.0, &before.1), "{what}: undo");
+        assert!(mesh.redo());
+        assert!(same_mesh_state(&mesh.geom, &mesh.attrs, &after.0, &after.1), "{what}: redo");
+        drop(had);
+        true
+    })
+}
+
+/// A mesh that was just remeshed with a state for the next remesh.
+fn remeshed(mut mesh: Mesh, voxel: f32) -> Mesh {
+    paint_by_place(&mut mesh);
+    with_test_incremental(true, || remesh(&mut mesh, voxel));
+    assert!(mesh.dyna_state.is_some());
+    mesh
+}
+
+#[test]
+fn an_incremental_remesh_equals_a_full_one_where_the_edit_was() {
+    let voxel = 0.03;
+    let mut mesh = remeshed(primitives::make_icosphere(1.0, 5), voxel);
+    let mut dice = Dice(5);
+    let mut incremental = 0;
+    for round in 0..40 {
+        let v = (dice.next() * mesh.geom.vertex_count() as f32) as usize;
+        let at = [mesh.geom.px[v], mesh.geom.py[v], mesh.geom.pz[v]];
+        let n = [mesh.geom.nx[v], mesh.geom.ny[v], mesh.geom.nz[v]];
+        // From under a voxel to many voxels, in and out.
+        let (radius, by) = (dice.between(0.1, 0.4), dice.between(-0.2, 0.25));
+        push(&mut mesh, at, radius, n.map(|x| x * by));
+        incremental += usize::from(remesh_against_full(&mut mesh, voxel, 0, &format!("round {round}")));
+    }
+    println!("{incremental} of 40 incremental");
+    assert!(incremental >= 38, "{incremental} of 40");
+}
+
+#[test]
+fn noise_under_the_brush_and_renumbered_vertices_do_not_matter() {
+    let voxel = 0.03;
+    let mut mesh = remeshed(primitives::make_icosphere(1.0, 5), voxel);
+    let mut dice = Dice(11);
+    let mut incremental = 0;
+    for round in 0..25 {
+        let v = (dice.next() * mesh.geom.vertex_count() as f32) as usize;
+        let at = [mesh.geom.px[v], mesh.geom.py[v], mesh.geom.pz[v]];
+        for v in 0..mesh.geom.vertex_count() {
+            let p = [mesh.geom.px[v] - at[0], mesh.geom.py[v] - at[1], mesh.geom.pz[v] - at[2]];
+            if p[0] * p[0] + p[1] * p[1] + p[2] * p[2] < 0.04 {
+                mesh.geom.px[v] += dice.between(-0.03, 0.03);
+                mesh.geom.py[v] += dice.between(-0.03, 0.03);
+                mesh.geom.pz[v] += dice.between(-0.03, 0.03);
+            }
+        }
+        mesh.pbvh.invalidate();
+        if round % 2 == 0 {
+            mesh.ensure_pbvh(true);
+        }
+        incremental += usize::from(remesh_against_full(&mut mesh, voxel, 5, &format!("round {round}")));
+    }
+    println!("{incremental} of 25 incremental");
+    assert!(incremental >= 20, "{incremental} of 25");
+}
+
+#[test]
+fn a_remesh_with_no_edit_changes_nothing() {
+    let mut mesh = remeshed(primitives::make_icosphere(1.0, 5), 0.04);
+    let before = fingerprint(&mesh);
+    let steps = mesh.undo.undo_len();
+    let report = with_test_incremental(true, || remesh(&mut mesh, 0.04));
+    assert!(report.incremental && report.redone == [0; 3]);
+    assert_eq!(fingerprint(&mesh), before);
+    assert_eq!(mesh.undo.undo_len(), steps + 1);
+    assert!(mesh.undo() && fingerprint(&mesh) == before);
+}
+
+#[test]
+fn a_cube_on_the_lattice_remeshes_in_part() {
+    for voxel in [0.125f32, 0.1, 0.07] {
+        let mut mesh = remeshed(primitives::make_cube(2.0), voxel);
+        for (n, at) in [[1.0f32, 0.1, 0.2], [0.3, 1.0, 1.0], [-1.0, -1.0, -1.0]].into_iter().enumerate() {
+            push(&mut mesh, at, 0.4, [0.13, 0.21, -0.11]);
+            with_test_incremental(true, || remesh(&mut mesh, voxel));
+            assert_eq!(defects(&mesh), (0, 0), "voxel {voxel} push {n}");
+            mesh.dyna_state.as_ref().unwrap().layout(&mesh.geom);
+        }
+    }
+}
+
+/// Every leaf of the spatial index lists the triangles that have a vertex in it, and its box holds them.
+fn index_is_exact(mesh: &Mesh, what: &str) {
+    let (g, pbvh) = (&mesh.geom, &mesh.pbvh);
+    assert!(pbvh.is_consistent_with(g), "{what}");
+    let size = pbvh.leaf_size.max(64) as usize;
+    let mut lists = vec![Vec::new(); g.vertex_count().div_ceil(size)];
+    for (t, tri) in g.tri_indices.chunks_exact(3).enumerate() {
+        let mut leaves: Vec<usize> = tri.iter().map(|&v| v as usize / size).collect();
+        leaves.sort_unstable();
+        leaves.dedup();
+        leaves.into_iter().for_each(|l| lists[l].push(t as u32));
+    }
+    assert_eq!(lists.len(), pbvh.leaf_count(), "{what}");
+    for (l, list) in lists.iter().enumerate() {
+        let mut listed = pbvh.leaf_tris_slice(l).to_vec();
+        listed.sort_unstable();
+        assert!(listed == *list, "{what}: leaf {l} lists other triangles");
+        let b = pbvh.leaf_aabb(l);
+        for &v in list.iter().flat_map(|&t| &g.tri_indices[t as usize * 3..t as usize * 3 + 3]) {
+            let p = [g.px[v as usize], g.py[v as usize], g.pz[v as usize]];
+            assert!((0..3).all(|a| b.min[a] <= p[a] && p[a] <= b.max[a]), "{what}: vertex {v} lies outside the box of leaf {l}");
+        }
+    }
+}
+
+#[test]
+fn brush_strokes_and_the_spatial_index_go_with_incremental_remeshes() {
+    use crate::{BrushKind, BrushParams, MeshMode};
+    let voxel = 0.025;
+    let mut mesh = remeshed(primitives::make_icosphere(1.0, 5), voxel);
+    mesh.set_mode(MeshMode::Sculpt);
+    let mut dice = Dice(3);
+    let mut incremental = 0;
+    // What the app draws from. It takes only the vertices marked as changed.
+    let mut drawn = crate::viewport::SurfaceRenderCache::default();
+    let mut draw = |mesh: &mut Mesh, what: &str| {
+        let marked: u32 = mesh.sync_moonshine_render_buffer().iter().map(|r| r.count).sum();
+        let mut whole = mesh.clone();
+        whole.geom.moonshine_vertices.clear();
+        whole.sync_moonshine_render_buffer();
+        assert!(mesh.geom.moonshine_vertices == whole.geom.moonshine_vertices, "{what}: every changed vertex is marked");
+        drawn.sync(mesh);
+        mesh.clear_gpu_dirty_ranges();
+        assert!(drawn.vertices == whole.geom.moonshine_vertices, "{what}: the drawn vertices are those of the mesh");
+        assert!(drawn.tri_indices == mesh.geom.tri_indices, "{what}: and so are the triangles");
+        marked as usize
+    };
+    draw(&mut mesh, "before");
+    let (mut sent_little, mut patched) = (0, 0);
+    for round in 0..200 {
+        let v = (dice.next() * mesh.geom.vertex_count() as f32) as usize;
+        let at = [mesh.geom.px[v], mesh.geom.py[v], mesh.geom.pz[v]];
+        let n = [mesh.geom.nx[v], mesh.geom.ny[v], mesh.geom.nz[v]];
+        mesh.ensure_pbvh(true);
+        mesh.begin_sculpt_stroke(BrushKind::Draw, at);
+        for d in 0..3 {
+            let to = [at[0] + d as f32 * 0.03, at[1], at[2]];
+            mesh.sculpt_dab(to, n, BrushParams { kind: BrushKind::Draw, radius: 0.2, strength: dice.between(-1.0, 1.0), ..Default::default() });
+        }
+        mesh.end_sculpt_stroke();
+        let report = with_test_incremental(true, || remesh(&mut mesh, voxel));
+        incremental += usize::from(report.incremental);
+        sent_little += usize::from(draw(&mut mesh, &format!("round {round}")) * 3 < mesh.geom.vertex_count());
+        if round % 5 == 0 {
+            assert_eq!(defects(&mesh), (0, 0), "round {round}");
+            if mesh.pbvh.valid {
+                index_is_exact(&mesh, &format!("round {round}"));
+                patched += 1;
+            }
+        }
+    }
+    assert!(patched >= 25, "the index is patched and not built again: {patched} of 40");
+    assert!(sent_little >= 120, "most remeshes send a small part of the mesh: {sent_little} of 200");
+    assert!(incremental >= 195, "{incremental} of 200");
+    assert_eq!(defects(&mesh), (0, 0));
+}
+
+#[test]
+fn an_edit_that_changes_the_topology_is_found_too() {
+    use crate::MeshMode;
+    let voxel = 0.04;
+    let mut mesh = remeshed(primitives::make_icosphere(1.0, 5), voxel);
+    mesh.set_mode(MeshMode::Sculpt);
+    for round in 0..6 {
+        let a = round as f32;
+        let at = [a.cos(), a.sin(), 0.0];
+        assert!(mesh.dyntopo_refine_in_sphere(at, 0.25, 0.02) > 0);
+        push(&mut mesh, at, 0.25, [0.0, 0.1, 0.05]);
+        remesh_against_full(&mut mesh, voxel, 0, &format!("refined {round}"));
+    }
+}
+
+#[test]
+fn an_open_mesh_falls_back_to_a_full_remesh() {
+    let voxel = 0.04;
+    let mut mesh = remeshed(primitives::make_icosphere(1.0, 5), voxel);
+    mesh.geom.tri_indices.truncate(mesh.geom.tri_indices.len() - 60);
+    mesh.geom.tri_to_face.truncate(mesh.geom.tri_to_face.len() - 20);
+    assert!(!remesh_against_full(&mut mesh, voxel, 0, "cut open"));
 }

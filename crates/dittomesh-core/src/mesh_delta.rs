@@ -79,6 +79,30 @@ impl ArrayDelta {
         Self { len: then.len(), runs, data }
     }
 
+    /// What will turn an array back into `now` once the elements at `places` (rising) have been
+    /// written and its length has become `len`. A place stands for `each` elements in a row.
+    fn before_writes<T: Copy>(now: &[T], places: &[u32], each: usize, len: usize) -> Self {
+        // A gap this small costs less to keep than a run of its own.
+        const GAP: usize = 32;
+        let size = std::mem::size_of::<T>();
+        let bytes = bytes_of(now);
+        let kept = now.len().min(len) * size;
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        let tail = (kept < bytes.len()).then_some((kept, bytes.len()));
+        for (from, to) in places.iter().map(|&p| (p as usize * each * size, (p as usize + 1) * each * size)).filter(|r| r.0 < kept).chain(tail) {
+            let to = if from < kept { to.min(kept) } else { to };
+            match runs.last_mut() {
+                Some((at, len)) if from <= *at + *len + GAP => *len = (*len).max(to - *at),
+                _ => runs.push((from, to - from)),
+            }
+        }
+        let mut data = Vec::with_capacity(runs.iter().map(|&(_, len)| len).sum());
+        for &(at, len) in &runs {
+            data.extend_from_slice(&bytes[at..at + len]);
+        }
+        Self { len: now.len(), runs, data }
+    }
+
     /// Makes `then` equal to `now`, given that this is what turned `now` into `then`.
     fn sync<T: Copy + Default>(&self, now: &[T], then: &mut Vec<T>) {
         debug_assert_eq!(then.len(), self.len);
@@ -255,6 +279,61 @@ impl MeshDelta {
         let (now_flags, then_flags) = (flag_sets(attrs), flag_sets(then_attrs));
         let flags = std::array::from_fn(|set| (now_flags[set] != then_flags[set]).then(|| then_flags[set].clone()));
         Self { arrays, aabb: then_geom.aabb, columns, flags, mask_disabled: then_attrs.mask_disabled, topo: then_topo }
+    }
+
+    /// What will turn a mesh back into the one at hand once a patch has been written: the vertices
+    /// `verts` and the quads in the face slots `slots`, both rising, on a mesh of quads that comes to
+    /// have `new_vc` vertices and `new_nq` quads. Flag sets are kept whole until
+    /// [`Self::drop_equal_flags`]. Edge and corner columns hold only zeros on such a mesh.
+    pub(crate) fn before_patch(
+        geom: &GeometryStore,
+        attrs: &AttributeStore,
+        topo: Option<HalfEdgeMesh>,
+        verts: &[u32],
+        new_vc: usize,
+        slots: &[u32],
+        new_nq: usize,
+    ) -> Self {
+        let vert = |values: &[f32]| ArrayDelta::before_writes(values, verts, 1, new_vc);
+        let arrays = [
+            vert(&geom.px),
+            vert(&geom.py),
+            vert(&geom.pz),
+            vert(&geom.nx),
+            vert(&geom.ny),
+            vert(&geom.nz),
+            ArrayDelta::before_writes(&geom.tri_indices, slots, 6, new_nq * 6),
+            ArrayDelta::before_writes(&geom.tri_to_face, slots, 2, new_nq * 2),
+        ];
+        let mut columns = Vec::new();
+        for (key, column) in &attrs.columns {
+            let (places, len): (&[u32], usize) = match key.0 {
+                AttrDomain::Vertex => (verts, new_vc),
+                AttrDomain::Face => (slots, new_nq),
+                AttrDomain::Edge => (&[], new_nq * 2),
+                AttrDomain::Corner => (&[], new_nq * if key.1 == crate::attr::semantic::UV0 { 6 } else { 4 }),
+                AttrDomain::Mesh => {
+                    columns.push((key.clone(), ColumnDelta::Whole(Some(column.clone()))));
+                    continue;
+                }
+            };
+            columns.push((key.clone(), ColumnDelta::Parts(column_vector!(column, |values| ArrayDelta::before_writes(values, places, 1, len)))));
+        }
+        let auto_smooth = (AttrDomain::Mesh, "auto_smooth_cos".to_string());
+        if !attrs.columns.contains_key(&auto_smooth) {
+            columns.push((auto_smooth, ColumnDelta::Whole(None)));
+        }
+        let flags = flag_sets(attrs).map(|set| Some(set.clone()));
+        Self { arrays, aabb: geom.aabb, columns, flags, mask_disabled: attrs.mask_disabled, topo }
+    }
+
+    /// Lets go of the flag sets that are the same in the mesh at hand.
+    pub(crate) fn drop_equal_flags(&mut self, attrs: &AttributeStore) {
+        for (kept, now) in self.flags.iter_mut().zip(flag_sets(attrs)) {
+            if kept.as_ref() == Some(now) {
+                *kept = None;
+            }
+        }
     }
 
     /// Makes the state `then` equal to the mesh at hand, given that this is what [`Self::between`]

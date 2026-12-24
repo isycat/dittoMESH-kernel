@@ -6,7 +6,9 @@
 //! ([`extract`]), and attributes follow through the source triangle every vertex and quad
 //! already knows ([`transfer`]). Time and memory follow the surface area.
 
+mod bits;
 pub mod extract;
+mod incremental;
 pub mod pipeline;
 pub mod rays;
 pub mod runs;
@@ -17,6 +19,7 @@ mod transfer;
 #[cfg(test)]
 mod tests;
 
+pub use incremental::DynaState;
 pub use pipeline::{CoreStats, JobControl};
 
 use crate::attr::{AttrColumn, AttrDomain, AttrType, AttributeStore};
@@ -90,6 +93,50 @@ pub fn with_test_engine<R>(engine: RemeshEngine, f: impl FnOnce() -> R) -> R {
     out
 }
 
+/// Set to `0` when the process starts, this environment variable makes every remesh redo the whole
+/// mesh, and not only what changed since the last one.
+pub const REMESH_INCREMENTAL_ENV: &str = "DITTOMESH_REMESH_INCREMENTAL";
+
+static INCREMENTAL: AtomicU8 = AtomicU8::new(ENGINE_UNSET);
+
+#[cfg(test)]
+thread_local! {
+    static TEST_INCREMENTAL: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Chooses for this process whether a remesh redoes only what changed since the last one. It does
+/// unless this or [`REMESH_INCREMENTAL_ENV`] says otherwise.
+pub fn set_incremental_remesh(on: bool) {
+    INCREMENTAL.store(u8::from(on), Ordering::Relaxed);
+}
+
+/// Whether a remesh redoes only what changed since the last one, where it can. Every mesh then
+/// keeps about 20 bytes a quad between remeshes.
+pub fn incremental_remesh() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_INCREMENTAL.with(std::cell::Cell::get) {
+        return on;
+    }
+    match INCREMENTAL.load(Ordering::Relaxed) {
+        0 => false,
+        1 => true,
+        _ => {
+            let on = !std::env::var(REMESH_INCREMENTAL_ENV).is_ok_and(|v| v.trim() == "0");
+            set_incremental_remesh(on);
+            on
+        }
+    }
+}
+
+/// Runs `f` with incremental remeshing on or off on this thread only.
+#[cfg(test)]
+pub fn with_test_incremental<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let before = TEST_INCREMENTAL.with(|e| e.replace(Some(on)));
+    let out = f();
+    TEST_INCREMENTAL.with(|e| e.set(before));
+    out
+}
+
 /// How fine the new mesh is.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum DynaSize {
@@ -151,6 +198,14 @@ pub struct DynaMeshReport {
     /// Rays, runs, sign repair, crossing edges, vertices and quads, smoothing and normals,
     /// attributes, hand-over. Milliseconds; zero in the browser.
     pub stage_ms: [f32; 8],
+    /// Only what changed since the last remesh was redone. `stage_ms` then holds finding the edit,
+    /// sweeping rows, crossings near the edit, vertices, attributes and undo, writing the mesh,
+    /// and the spatial index with the graphics card marks.
+    pub incremental: bool,
+    /// Lattice nodes, vertices and quads an incremental remesh redid.
+    pub redone: [u32; 3],
+    #[cfg(test)]
+    redone_cells: Vec<[i32; 3]>,
     /// What became of the painted textures, when a paint stack was given.
     pub paint: paint::PaintReport,
 }
@@ -233,6 +288,8 @@ fn taubin_smooth(px: &mut [f32], py: &mut [f32], pz: &mut [f32], quads: &[[u32; 
 }
 
 /// Rebuilds the mesh as even quads. The old mesh goes into one undo entry, moved and not copied.
+/// With `state`, what the last remesh of this mesh left there, and [`incremental_remesh`] on, only
+/// what changed since is redone.
 /// On an error the mesh is untouched.
 #[allow(clippy::too_many_arguments)]
 pub fn dynamesh(
@@ -242,10 +299,11 @@ pub fn dynamesh(
     pbvh: &mut Pbvh,
     dirty: &mut DirtyTracker,
     undo: Option<&mut UndoStack>,
+    state: Option<&mut Option<Box<DynaState>>>,
     params: &DynaMeshParams,
     job: Option<&JobControl>,
 ) -> Result<DynaMeshReport, DynaMeshError> {
-    dynamesh_painted(geom, topo, attrs, pbvh, dirty, undo, params, job, None)
+    dynamesh_painted(geom, topo, attrs, pbvh, dirty, undo, state, params, job, None)
 }
 
 /// [`dynamesh`] for a mesh with painted textures: the remeshed surface gets a new UV layout and
@@ -259,7 +317,8 @@ pub fn dynamesh_painted(
     attrs: &mut AttributeStore,
     pbvh: &mut Pbvh,
     dirty: &mut DirtyTracker,
-    undo: Option<&mut UndoStack>,
+    mut undo: Option<&mut UndoStack>,
+    state: Option<&mut Option<Box<DynaState>>>,
     params: &DynaMeshParams,
     job: Option<&JobControl>,
     paint: Option<&mut crate::material_layers::MaterialLayerStack>,
@@ -271,7 +330,23 @@ pub fn dynamesh_painted(
     if !aabb.min.iter().chain(aabb.max.iter()).all(|v| v.is_finite()) {
         return Err(DynaMeshError::EmptyOrNonFinite);
     }
-    let voxel = voxel_size_for(params.size, &aabb);
+    let resolution = match params.size {
+        DynaSize::Resolution(n) => Some(n),
+        DynaSize::EdgeLength(_) => None,
+    };
+    let mut state = state;
+    if !(incremental_remesh() && params.smooth_iterations == 0) {
+        if let Some(state) = state.take() {
+            *state = None;
+        }
+    }
+    let mut voxel = voxel_size_for(params.size, &aabb);
+    // A stroke that makes the model a little longer must not move the whole lattice.
+    if let Some(kept) = state.as_ref().and_then(|s| s.as_ref()).filter(|s| resolution.is_some() && s.resolution == resolution) {
+        if (voxel / kept.voxel - 1.0).abs() < 0.25 {
+            voxel = kept.voxel;
+        }
+    }
     if !voxel.is_finite() || voxel <= 1e-9 {
         return Err(DynaMeshError::EmptyOrNonFinite);
     }
@@ -284,6 +359,29 @@ pub fn dynamesh_painted(
         },
         None => None,
     };
+
+    if paint.is_none() && !job.is_some_and(JobControl::is_cancelled) {
+        let kept = state.as_deref_mut().and_then(Option::as_mut);
+        if let Some(kept) = kept.filter(|s| s.voxel.to_bits() == voxel.to_bits() && s.project.to_bits() == params.project.to_bits()) {
+            let undo = undo.as_deref_mut();
+            if let Some(done) = incremental::redo_changed(geom, topo, attrs, pbvh, dirty, undo, kept, params.max_quads as usize) {
+                let quads = geom.tri_count() as u32 / 2;
+                report.result = EditResult { vert_count: geom.vertex_count() as u32, edge_count: quads * 2, face_count: quads, tri_count: quads * 2 };
+                report.incremental = true;
+                report.redone = [done.nodes as u32, done.vertices as u32, done.quads as u32];
+                report.nodes_filled = done.nodes_filled as u32;
+                report.stage_ms[..7].copy_from_slice(&done.stage_ms);
+                #[cfg(test)]
+                {
+                    report.redone_cells = done.cells;
+                }
+                if let Some(j) = job {
+                    j.set_progress(1.0);
+                }
+                return Ok(report);
+            }
+        }
+    }
 
     let src = Source { px: &geom.px, py: &geom.py, pz: &geom.pz, tris: &geom.tri_indices };
     let core = remesh_core(&src, &CoreParams { voxel, project: params.project, max_quads: u64::from(params.max_quads) }, job).map_err(|e| match e {
@@ -366,6 +464,9 @@ pub fn dynamesh_painted(
     }
 
     let t = now();
+    if let Some(state) = state {
+        *state = DynaState::after(&new_geom, &core.edges, &core.runs, core.lo, voxel, params.project, resolution).map(Box::new);
+    }
     let old_geom = std::mem::replace(geom, new_geom);
     let old_topo = topo.take();
     let old_attrs = std::mem::replace(attrs, new_attrs);
@@ -392,11 +493,12 @@ pub fn voxel_remesh(
     pbvh: &mut Pbvh,
     dirty: &mut DirtyTracker,
     undo: Option<&mut UndoStack>,
+    state: Option<&mut Option<Box<DynaState>>>,
     voxel_size: f32,
     smooth_iterations: u32,
 ) -> EditResult {
     let params = DynaMeshParams { size: DynaSize::EdgeLength(voxel_size), smooth_iterations, ..Default::default() };
-    match dynamesh(geom, topo, attrs, pbvh, dirty, undo, &params, None) {
+    match dynamesh(geom, topo, attrs, pbvh, dirty, undo, state, &params, None) {
         Ok(report) => report.result,
         Err(_) => unchanged(geom, topo),
     }

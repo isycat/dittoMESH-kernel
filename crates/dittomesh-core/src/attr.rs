@@ -205,6 +205,31 @@ impl AttrColumn {
         }
     }
 
+    /// Writes the values of `values` to the given places, in order. A column of another kind is ignored.
+    pub fn set_places(&mut self, places: &[u32], values: &Self) {
+        macro_rules! put {
+            ($into:expr, $from:expr) => {
+                for (&place, value) in places.iter().zip($from) {
+                    if let Some(slot) = $into.get_mut(place as usize) {
+                        *slot = *value;
+                    }
+                }
+            };
+        }
+        match (self, values) {
+            (Self::F32(a), Self::F32(b)) => put!(a, b),
+            (Self::Vec2(a), Self::Vec2(b)) => put!(a, b),
+            (Self::Vec3(a), Self::Vec3(b)) => put!(a, b),
+            (Self::Vec4(a), Self::Vec4(b)) => put!(a, b),
+            (Self::U32(a), Self::U32(b)) => put!(a, b),
+            (Self::I32(a), Self::I32(b)) => put!(a, b),
+            (Self::U8(a), Self::U8(b)) => put!(a, b),
+            (Self::U16x4(a), Self::U16x4(b)) => put!(a, b),
+            (Self::U64(a), Self::U64(b)) => put!(a, b),
+            _ => debug_assert!(false, "columns of two kinds"),
+        }
+    }
+
     /// Zero-copy raw byte pointer and byte length for C ABI / Java FFM `MemorySegment`.
     pub fn as_raw_bytes(&self) -> (*const u8, usize) {
         match self {

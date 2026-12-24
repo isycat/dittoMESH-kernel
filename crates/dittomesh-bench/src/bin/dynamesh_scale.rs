@@ -2,13 +2,13 @@
 //! to carry over, then its undo and redo. Prints the time of each stage, the peak memory of the
 //! process and a fingerprint of the result, which must be the same on every run and machine.
 //!
-//! `cargo run --release -p dittomesh-bench --bin dynamesh_scale -- [subdivisions] [edge length in hundred-thousandths] [rounds] [0 new | 1 old remesh] [texture size, to also time a painted remesh]`
+//! `cargo run --release -p dittomesh-bench --bin dynamesh_scale -- [subdivisions] [edge length in hundred-thousandths] [rounds] [0 new | 1 old remesh] [texture size, to also time a painted remesh, or 0] [percent of the surface under a stroke, to time remeshes after strokes]`
 
 use std::time::Instant;
 
 use dittomesh_core::attr::{AttrColumn, AttrDomain, semantic};
 use dittomesh_core::material_layers::{MaterialLayerKind, MaterialLayerStack};
-use dittomesh_core::{DynaMeshParams, DynaSize, Mesh, RemeshEngine, primitives, set_remesh_engine};
+use dittomesh_core::{BrushKind, BrushParams, DynaMeshParams, DynaSize, Mesh, MeshMode, RemeshEngine, primitives, set_incremental_remesh, set_remesh_engine};
 
 fn ms(since: Instant) -> f64 {
     since.elapsed().as_secs_f64() * 1e3
@@ -52,6 +52,51 @@ fn source(subdivisions: u32) -> Mesh {
     mesh.attrs.columns.insert((AttrDomain::Vertex, semantic::SCULPT_MASK.to_string()), AttrColumn::F32(mask));
     mesh.attrs.columns.insert((AttrDomain::Face, semantic::FACE_SET.to_string()), AttrColumn::I32(sets));
     mesh
+}
+
+/// Times remeshes after strokes that cover `percent` of the surface: in full, and redoing only what
+/// the stroke changed. With `sculpt`, the mesh is in sculpt mode, with a spatial index to patch.
+fn strokes(template: &Mesh, edge: f32, percent: f32, sculpt: bool) {
+    let params = DynaMeshParams { size: DynaSize::EdgeLength(edge), max_quads: u32::MAX, ..Default::default() };
+    set_incremental_remesh(true);
+    let mut mesh = template.clone();
+    let t = Instant::now();
+    mesh.dynamesh(&params, None).expect("remesh");
+    println!("strokes over {percent}% of the surface, sculpt mode {sculpt}: first remesh {:.1} ms", ms(t));
+    if sculpt {
+        mesh.set_mode(MeshMode::Sculpt);
+        mesh.ensure_pbvh(true);
+    }
+    // A cap of the unit sphere with this share of its area.
+    let radius = (4.0 * percent / 100.0).sqrt();
+    let (mut times, mut best_full) = (Vec::new(), f64::MAX);
+    // The mask would hold the brush back.
+    mesh.mask_clear();
+    for round in 0..8 {
+        let a = round as f32 * 2.4;
+        let z = 1.0 - (round as f32 + 0.5) / 4.0;
+        let at = [(1.0 - z * z).sqrt() * a.cos(), (1.0 - z * z).sqrt() * a.sin(), z];
+        mesh.begin_sculpt_stroke(BrushKind::Draw, at);
+        mesh.sculpt_dab(at, at, BrushParams { kind: BrushKind::Draw, radius, strength: 0.6, ..Default::default() });
+        mesh.end_sculpt_stroke();
+        // A copy starts without what the last remesh left, so it is remeshed in full.
+        let mut full = mesh.clone();
+        let t = Instant::now();
+        full.dynamesh(&params, None).expect("remesh");
+        best_full = best_full.min(ms(t));
+        drop(full);
+        let t = Instant::now();
+        let report = mesh.dynamesh(&params, None).expect("remesh");
+        let took = ms(t);
+        times.push(took);
+        let s = report.stage_ms;
+        println!(
+            "stroke {round}: {took:.1} ms, incremental {}, redone {} of {} quads | edit {:.1} rows {:.1} near {:.1} surface {:.1} plan and attributes {:.1} write {:.1} index {:.1}",
+            report.incremental, report.redone[2], report.result.face_count, s[0], s[1], s[2], s[3], s[4], s[5], s[6]
+        );
+    }
+    times.sort_by(f64::total_cmp);
+    println!("after a stroke: best {:.1} ms, median {:.1} ms; best in full {best_full:.1} ms, {:.0} MiB kept between remeshes, fingerprint {:016x}", times[0], times[times.len() / 2], mesh.dyna_state.as_ref().map_or(0.0, |s| s.bytes() as f64 / 1048576.0), fingerprint(&mesh));
 }
 
 /// Remeshes a UV sphere three times with a painted layer of `size` texels a side: the first
@@ -115,6 +160,11 @@ fn main() {
         template.geom.tri_count(),
         if old { "old" } else { "new" }
     );
+    if let Some(percent) = args.get(5).copied().filter(|p| *p > 0) {
+        strokes(&template, edge, percent as f32, false);
+        strokes(&template, edge, percent as f32, true);
+        return;
+    }
     let start_mib = peak_mib();
 
     let mut best = f64::MAX;

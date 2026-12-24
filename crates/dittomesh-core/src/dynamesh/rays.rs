@@ -192,6 +192,74 @@ fn emit_axis(axis: usize, p: &[[f64; 3]; 3], lo: [i32; 3], hi: [i32; 3], tri: u3
     }
 }
 
+/// A vertex with its place on the lattice, or `None` when it is not finite or so far out that its
+/// index would not fit the lattice maths.
+#[inline(always)]
+fn lattice_vert(p: [f32; 3], h: f64, inv_h: f64) -> Option<LatticeVert> {
+    let pd = p.map(|x| x as f64);
+    if !pd.iter().all(|x| x.is_finite() && (x * inv_h).abs() < 5.0e8) {
+        return None;
+    }
+    let (mut f, mut on) = ([0i32; 3], 0u32);
+    for a in 0..3 {
+        f[a] = lattice_floor(pd[a], h, inv_h);
+        on |= u32::from(f[a] as f64 * h == pd[a]) << a;
+    }
+    Some(LatticeVert { p, f, on })
+}
+
+/// First and last lattice index inside the bounds of a triangle on each axis.
+#[inline(always)]
+fn index_bounds(v: [&LatticeVert; 3]) -> ([i32; 3], [i32; 3]) {
+    let ceil = |v: &LatticeVert, x: usize| v.f[x] + i32::from(v.on >> x & 1 == 0);
+    (
+        [0, 1, 2].map(|x| ceil(v[0], x).min(ceil(v[1], x)).min(ceil(v[2], x))),
+        [0, 1, 2].map(|x| v[0].f[x].max(v[1].f[x]).max(v[2].f[x])),
+    )
+}
+
+/// Adds the hits of source triangle `t` with the lattice lines along the first `axes` axes, the
+/// same ones [`cast`] finds for it in a source that is not inside out.
+pub(super) fn cast_triangle(src: &Source, t: u32, h: f64, inv_h: f64, axes: usize, out: &mut [Vec<Hit>; 3]) {
+    let corners = [0, 1, 2].map(|c| source_vert(src, src.tris[t as usize * 3 + c], h, inv_h));
+    if let [Some(a), Some(b), Some(c)] = &corners {
+        cast_corners([a, b, c], t, h, inv_h, axes, out);
+    }
+}
+
+/// [`cast_triangle`] for the two triangles `(0, 1, 2)` and `(0, 2, 3)` of the quad in face slot `q`.
+pub(super) fn cast_quad(src: &Source, q: u32, h: f64, inv_h: f64, axes: usize, out: &mut [Vec<Hit>; 3]) {
+    let corners = [0, 1, 2, 5].map(|c| source_vert(src, src.tris[q as usize * 6 + c], h, inv_h));
+    if let [Some(a), Some(b), Some(c), Some(d)] = &corners {
+        cast_corners([a, b, c], q * 2, h, inv_h, axes, out);
+        cast_corners([a, c, d], q * 2 + 1, h, inv_h, axes, out);
+    }
+}
+
+#[inline(always)]
+fn source_vert(src: &Source, v: u32, h: f64, inv_h: f64) -> Option<LatticeVert> {
+    let v = v as usize;
+    lattice_vert([*src.px.get(v)?, *src.py.get(v)?, *src.pz.get(v)?], h, inv_h)
+}
+
+#[inline(always)]
+fn cast_corners(v: [&LatticeVert; 3], t: u32, h: f64, inv_h: f64, axes: usize, out: &mut [Vec<Hit>; 3]) {
+    let (lo, hi) = index_bounds(v);
+    let p = v.map(|v| v.p.map(|x| x as f64));
+    let on = [lo[0] <= hi[0], lo[1] <= hi[1], lo[2] <= hi[2]];
+    for axis in 0..axes {
+        if on[(axis + 1) % 3] && on[(axis + 2) % 3] {
+            emit_axis(axis, &p, lo, hi, t, h, inv_h, &mut out[axis]);
+        }
+    }
+}
+
+/// The order of the hits of one slab.
+#[inline(always)]
+pub(super) fn hit_order(x: &Hit, y: &Hit) -> std::cmp::Ordering {
+    (x.a, x.e).cmp(&(y.a, y.e)).then(x.t.total_cmp(&y.t)).then(x.tri.cmp(&y.tri))
+}
+
 /// Casts the lattice rays of voxel size `h` through the source. Returns `None` when cancelled or
 /// when the source has no finite vertex.
 pub fn cast(src: &Source, h: f32, cancel: Option<&AtomicBool>) -> Option<Hits> {
@@ -209,18 +277,9 @@ pub fn cast(src: &Source, h: f32, cancel: Option<&AtomicBool>) -> Option<Hits> {
         parallel_for(vc, 16384, |b, e| {
             let pv = pv;
             for v in b..e {
-                let pf = [src.px[v], src.py[v], src.pz[v]];
-                let p = pf.map(|x| x as f64);
-                // Beyond this the index would not fit the lattice maths.
-                if !p.iter().all(|x| x.is_finite() && (x * inv_h).abs() < 5.0e8) {
-                    continue;
+                if let Some(vert) = lattice_vert([src.px[v], src.py[v], src.pz[v]], hd, inv_h) {
+                    unsafe { *pv.0.add(v) = vert };
                 }
-                let (mut f, mut on) = ([0i32; 3], 0u32);
-                for a in 0..3 {
-                    f[a] = lattice_floor(p[a], hd, inv_h);
-                    on |= u32::from(f[a] as f64 * hd == p[a]) << a;
-                }
-                unsafe { *pv.0.add(v) = LatticeVert { p: pf, f, on } };
             }
         });
     }
@@ -260,9 +319,7 @@ pub fn cast(src: &Source, h: f32, cancel: Option<&AtomicBool>) -> Option<Hits> {
             if va.f[0] == i32::MAX || vb.f[0] == i32::MAX || vcc.f[0] == i32::MAX {
                 continue;
             }
-            let ceil = |v: &LatticeVert, x: usize| v.f[x] + i32::from(v.on >> x & 1 == 0);
-            let lo_t = [0, 1, 2].map(|x| ceil(va, x).min(ceil(vb, x)).min(ceil(vcc, x)));
-            let hi_t = [0, 1, 2].map(|x| va.f[x].max(vb.f[x]).max(vcc.f[x]));
+            let (lo_t, hi_t) = index_bounds([va, vb, vcc]);
             let p = [va.p.map(|x| x as f64), vb.p.map(|x| x as f64), vcc.p.map(|x| x as f64)];
             vol6 += p[0][0] * (p[1][1] * p[2][2] - p[1][2] * p[2][1]) - p[0][1] * (p[1][0] * p[2][2] - p[1][2] * p[2][0])
                 + p[0][2] * (p[1][0] * p[2][1] - p[1][1] * p[2][0]);
@@ -318,7 +375,7 @@ pub fn cast(src: &Source, h: f32, cancel: Option<&AtomicBool>) -> Option<Hits> {
                 let (axis, s) = (idx / nk, idx % nk);
                 let (o0, o1) = (offs[axis][s] as usize, offs[axis][s + 1] as usize);
                 let slice = unsafe { std::slice::from_raw_parts_mut(ptrs[axis].0.add(o0), o1 - o0) };
-                slice.sort_unstable_by(|x, y| (x.a, x.e).cmp(&(y.a, y.e)).then(x.t.total_cmp(&y.t)).then(x.tri.cmp(&y.tri)));
+                slice.sort_unstable_by(hit_order);
             }
         });
     }

@@ -20,16 +20,12 @@ struct VertexSources {
 
 /// Gives every vertex a source. A vertex made only by filled nodes or by a cap over a hole has
 /// none of its own and takes that of a neighbour across a quad edge, ring by ring.
-fn vertex_sources(old: &GeometryStore, surf: &Surface) -> VertexSources {
-    let nv = surf.vert_tri.len();
-    let old_vc = old.vertex_count() as u32;
-    let mut tri = surf.vert_tri.clone();
-    let mut bary = surf.vert_bary.clone();
+pub(super) fn spread_sources(quads: &[[u32; 4]], tri: &mut [u32], bary: &mut [[f32; 2]]) {
     if tri.contains(&NO_TRI) {
         for _ in 0..64 {
             let mut changed = false;
-            let before = tri.clone();
-            for q in &surf.quads {
+            let before = tri.to_vec();
+            for q in quads {
                 for s in 0..4 {
                     let (a, b) = (q[s] as usize, q[(s + 1) & 3] as usize);
                     if before[a] == NO_TRI && before[b] != NO_TRI && tri[a] == NO_TRI {
@@ -48,6 +44,14 @@ fn vertex_sources(old: &GeometryStore, surf: &Surface) -> VertexSources {
             }
         }
     }
+}
+
+fn vertex_sources(old: &GeometryStore, surf: &Surface) -> VertexSources {
+    let nv = surf.vert_tri.len();
+    let old_vc = old.vertex_count() as u32;
+    let mut tri = surf.vert_tri.clone();
+    let mut bary = surf.vert_bary.clone();
+    spread_sources(&surf.quads, &mut tri, &mut bary);
     let mut out = VertexSources { corners: vec![[0; 3]; nv], weights: vec![[0.0; 3]; nv], nearest: vec![u32::MAX; nv] };
     let (pc, pw, pn) = (SendPtr(out.corners.as_mut_ptr()), SendPtr(out.weights.as_mut_ptr()), SendPtr(out.nearest.as_mut_ptr()));
     let (tri, bary) = (&tri, &bary);

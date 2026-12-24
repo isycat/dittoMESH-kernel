@@ -1,6 +1,6 @@
 //! The remesh from source triangles to a quad surface, stage by stage.
 
-use super::extract::{Surface, all_edges, build_surface};
+use super::extract::{SlabEdges, Surface, all_edges, build_surface};
 use super::rays::{self, Source};
 use super::runs::{self, SlabRuns};
 use super::votes;
@@ -68,6 +68,8 @@ pub struct CoreStats {
 
 pub struct CoreOutput {
     pub surface: Surface,
+    /// The lattice edge of every quad, slab by slab.
+    pub edges: Vec<SlabEdges>,
     /// The solid the surface was built from.
     pub runs: Vec<SlabRuns>,
     /// Lowest lattice index of the padded bounds on each axis.
@@ -148,5 +150,5 @@ pub fn remesh_core(src: &Source, p: &CoreParams, job: Option<&JobControl>) -> Re
     let surface = build_surface(src, &hits, &edges, p.voxel as f64, p.project);
     stats.stage_ms[4] = ms(t);
     step(0.95)?;
-    Ok(CoreOutput { surface, runs, lo: hits.lo, stats })
+    Ok(CoreOutput { surface, edges, runs, lo: hits.lo, stats })
 }

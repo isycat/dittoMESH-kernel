@@ -352,6 +352,16 @@ const PATCH_VERTEX_BLOCK: usize = 64;
 /// Indices compared and copied together: 2 KiB.
 const PATCH_INDEX_BLOCK: usize = 512;
 
+/// Joins the ranges of a patch and cuts them off at `len`: a patch nobody has sent yet may still name
+/// places past the end of a buffer that shrank since.
+fn settle_ranges(ranges: &mut Vec<crate::dirty::DirtyRange>, len: usize) {
+    ranges.retain_mut(|r| {
+        r.count = (r.end() as usize).min(len).saturating_sub(r.start as usize) as u32;
+        r.count > 0
+    });
+    crate::dirty::DirtyTracker::coalesce_ranges(ranges);
+}
+
 /// Makes `dst` equal to `src` by writing only the blocks whose bytes differ, and adds each written
 /// block to `ranges`. Returns how many elements were written. The blocks are compared on all cores.
 fn copy_changed_blocks<T: Copy + Sync>(dst: &mut Vec<T>, src: &[T], block: usize, ranges: &mut Vec<crate::dirty::DirtyRange>) -> usize {
@@ -504,8 +514,8 @@ impl SurfaceRenderCache {
         self.source_verts.extend(known as u32..vc as u32);
         // Past half of either buffer the ranges save nothing over sending it whole.
         if self.patch.valid && written_verts * 2 < vc.max(1) && written_indices * 2 < self.tri_indices.len().max(1) {
-            crate::dirty::DirtyTracker::coalesce_ranges(&mut vertex_ranges);
-            crate::dirty::DirtyTracker::coalesce_ranges(&mut index_ranges);
+            settle_ranges(&mut vertex_ranges, self.vertices.len());
+            settle_ranges(&mut index_ranges, self.tri_indices.len());
             self.patch.vertex_ranges = vertex_ranges;
             self.patch.index_ranges = index_ranges;
         } else {
@@ -782,8 +792,8 @@ impl SurfaceRenderCache {
         let written_indices = flagged_ranges(&index_dirty, PATCH_INDEX_BLOCK, new_len, &mut index_ranges);
         // Past half of either buffer the ranges save nothing over sending it whole.
         if written_verts * 2 < n.max(1) && written_indices * 2 < new_len.max(1) {
-            crate::dirty::DirtyTracker::coalesce_ranges(&mut vertex_ranges);
-            crate::dirty::DirtyTracker::coalesce_ranges(&mut index_ranges);
+            settle_ranges(&mut vertex_ranges, self.vertices.len());
+            settle_ranges(&mut index_ranges, self.tri_indices.len());
             self.patch.vertex_ranges = vertex_ranges;
             self.patch.index_ranges = index_ranges;
         } else {

@@ -76,6 +76,8 @@ pub struct Mesh {
     /// the index again keeps them. The change counters cannot tell this: sending the mesh to the
     /// graphics card after such a step raises them.
     pub(crate) numbers_indexed: Option<(usize, usize)>,
+    /// What the last remesh leaves for the next one to redo only what changed.
+    pub dyna_state: Option<Box<crate::dynamesh::DynaState>>,
     pub stroke_runner: StrokeRunner,
     pub multires: MultiresStack,
     pub sculpt_layers: SculptLayerStack,
@@ -153,6 +155,7 @@ impl Clone for Mesh {
             pending_dyntopo_undo: false,
             dyntopo_shadow: None,
             numbers_indexed: None,
+            dyna_state: None,
             stroke_runner: StrokeRunner::new(StrokeConfig::default()),
             multires: self.multires.clone(),
             sculpt_layers: self.sculpt_layers.clone(),
@@ -217,6 +220,7 @@ impl Mesh {
             pending_dyntopo_undo: false,
             dyntopo_shadow: None,
             numbers_indexed: None,
+            dyna_state: None,
             stroke_runner: StrokeRunner::new(StrokeConfig::default()),
             multires: MultiresStack::default(),
             sculpt_layers: SculptLayerStack::default(),
@@ -651,20 +655,15 @@ impl Mesh {
     /// Rebuilds the mesh as even quads of about `voxel_size`. Runs the engine that
     /// [`crate::dynamesh::remesh_engine`] names.
     pub fn voxel_remesh(&mut self, voxel_size: f32, smooth_iterations: u32) -> EditResult {
-        let remesh = match crate::dynamesh::remesh_engine() {
-            crate::dynamesh::RemeshEngine::Rays => crate::dynamesh::voxel_remesh,
-            crate::dynamesh::RemeshEngine::Legacy => remesh::voxel_remesh,
+        let (geom, topo, attrs, pbvh, dirty) = (&mut self.geom, &mut self.topo, &mut self.attrs, &mut self.pbvh, &mut self.dirty);
+        let undo = Some(&mut self.undo);
+        let result = match crate::dynamesh::remesh_engine() {
+            crate::dynamesh::RemeshEngine::Rays => {
+                let state = Some(&mut self.dyna_state);
+                crate::dynamesh::voxel_remesh(geom, topo, attrs, pbvh, dirty, undo, state, voxel_size, smooth_iterations)
+            }
+            crate::dynamesh::RemeshEngine::Legacy => remesh::voxel_remesh(geom, topo, attrs, pbvh, dirty, undo, voxel_size, smooth_iterations),
         };
-        let result = remesh(
-            &mut self.geom,
-            &mut self.topo,
-            &mut self.attrs,
-            &mut self.pbvh,
-            &mut self.dirty,
-            Some(&mut self.undo),
-            voxel_size,
-            smooth_iterations,
-        );
         self.ray_bvh.invalidate();
         result
     }
@@ -683,6 +682,7 @@ impl Mesh {
             &mut self.pbvh,
             &mut self.dirty,
             Some(&mut self.undo),
+            Some(&mut self.dyna_state),
             params,
             job,
         )?;
@@ -706,6 +706,7 @@ impl Mesh {
             &mut self.pbvh,
             &mut self.dirty,
             Some(&mut self.undo),
+            Some(&mut self.dyna_state),
             params,
             job,
             Some(paint),
