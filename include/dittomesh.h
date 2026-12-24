@@ -289,6 +289,37 @@ DmEditResult dm_sculpt_mask_slice(DmScene* scene, DmMeshId mesh_id, float thresh
 
 /* --- Remesh, Dyntopo, Decimation & Multiresolution --- */
 DmEditResult dm_mesh_voxel_remesh(DmScene* scene, DmMeshId mesh_id, float voxel_size, uint32_t smooth_iterations);
+
+typedef struct DmDynaMeshReport {
+    /* 0 remeshed, 1 cancelled, 2 over the quad budget, 3 nothing to remesh, 4 a bad argument, 5 the painted
+       layers cannot move to a new UV layout (UDIM tiles). The mesh and the layers are untouched unless this is 0. */
+    uint32_t status;
+    DmEditResult result;
+    float voxel_size;
+    /* When over the budget: the quads the size asked for, and an edge length that fits. */
+    uint64_t quads_needed;
+    float edge_length_that_fits;
+    uint32_t leaking_rows;
+    uint32_t was_inside_out;
+    /* 1 when the painted layers moved to a new UV layout, which is one step of their own history. */
+    uint32_t paint_transferred;
+    uint32_t paint_charts;
+    uint64_t texels_copied;
+    uint64_t texels_resampled;
+    uint64_t texels_new;
+    float texel_scale;
+    float texel_scale_before;
+    float remesh_ms;
+    float paint_ms;
+} DmDynaMeshReport;
+/* Rebuilds the mesh as even quads. edge_length is the size of the quads; when it is not above zero, resolution quads
+   span the longest side. project from 0 to 1 pulls the new vertices onto the old surface. max_quads of 0 means the
+   kernel's own budget. With a stack, the mesh gets a new UV layout and the painted layers move to it; stack and
+   out_report may be NULL. One undo step of the mesh, and one of the stack. Returns 1 when the mesh was remeshed. */
+int32_t dm_mesh_dynamesh(
+    DmScene* scene, DmMeshId mesh_id, float edge_length, uint32_t resolution, float project,
+    uint32_t smooth_iterations, uint32_t max_quads, struct DmMaterialStack* stack, DmDynaMeshReport* out_report
+);
 uint32_t dm_mesh_dyntopo_refine(DmScene* scene, DmMeshId mesh_id, float cx, float cy, float cz, float radius, float detail_size);
 /* Which refine dynamic topology steps run: 0 thorough (every triangle under the brush), 1 focused (only
    those that can change). The environment variable DITTOMESH_DYNTOPO_REFINE=thorough|focused sets the start value. */

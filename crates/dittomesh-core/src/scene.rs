@@ -677,6 +677,7 @@ impl Mesh {
         self.ray_bvh.invalidate();
         if report.paint.transferred {
             paint.sync_uv_gutter(self);
+            paint.bake_mesh_maps_again(self);
         }
         Ok(report)
     }

@@ -74,6 +74,14 @@ impl Tally {
         }
     }
 
+    fn maps<'a>(&mut self, maps: impl Iterator<Item = (&'a MeshMapKind, &'a BakedMap)>) {
+        for (_, map) in maps {
+            if self.seen.insert(map.shared()) {
+                self.bytes += map.bytes();
+            }
+        }
+    }
+
     fn evaluated_masks(&mut self, layers: &[MaterialLayer]) {
         for layer in layers {
             layer.cached_mask.iter().for_each(|mask| self.tiles(mask));
@@ -85,7 +93,8 @@ impl Tally {
 
     fn change(&mut self, change: &UndoChange) {
         match change {
-            UndoChange::Structure { layers, .. } => {
+            UndoChange::Structure { layers, mesh_maps, .. } => {
+                self.maps(mesh_maps.iter().flatten());
                 self.layers(layers);
                 self.evaluated_masks(layers);
             }
@@ -178,7 +187,8 @@ impl MaterialLayerStack {
     pub fn memory(&self) -> PaintMemory {
         let mut tally = Tally::default();
         tally.layers(&self.layers);
-        let layers = tally.take() + self.mesh_maps.values().map(BakedMap::bytes).sum::<usize>();
+        tally.maps(self.mesh_maps.iter());
+        let layers = tally.take();
         self.undo_stack.iter().chain(&self.redo_stack).for_each(|patch| tally.change(&patch.change));
         let below = self.below_cache.iter().flat_map(|cache| &cache.tiles).flatten().map(|tile| std::mem::size_of_val(&**tile));
         PaintMemory {
@@ -193,6 +203,7 @@ impl MaterialLayerStack {
     pub(super) fn trim_history(&mut self) {
         let mut tally = Tally::default();
         tally.layers(&self.layers);
+        tally.maps(self.mesh_maps.iter());
         tally.take();
         let mut kept = 0;
         for patch in self.undo_stack.iter().rev() {

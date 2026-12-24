@@ -1,17 +1,18 @@
 //! Baked mesh maps, stored in 16 bits a number and with only the channels that differ from texel to texel.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::material_graph::Tex2D;
 use crate::pool::parallel_for;
 use crate::rect_tex::Rect;
 
-/// A map baked from a mesh, read as colors.
+/// A map baked from a mesh, read as colors. Copies share the texels.
 #[derive(Debug, Clone)]
 pub struct BakedMap {
     pub width: u32,
     pub height: u32,
-    texels: Texels,
+    texels: Arc<Texels>,
 }
 
 #[derive(Debug, Clone)]
@@ -42,7 +43,7 @@ impl From<Tex2D> for BakedMap {
         let texels = if one_alpha && all(&map.data, |px| (0..3).all(|k| same(px[k], first[k]))) {
             Texels::Even(first)
         } else if !all(&map.data, |px| px.iter().all(|v| (0.0..=1.0).contains(v))) {
-            return Self { width: map.width, height: map.height, texels: Texels::Wide(map.data) };
+            return Self { width: map.width, height: map.height, texels: Arc::new(Texels::Wide(map.data)) };
         } else if gray {
             Texels::Gray(narrow(&map), first[3])
         } else if one_alpha {
@@ -50,14 +51,14 @@ impl From<Tex2D> for BakedMap {
         } else {
             Texels::Full(narrow(&map))
         };
-        Self { width: map.width, height: map.height, texels }
+        Self { width: map.width, height: map.height, texels: Arc::new(texels) }
     }
 }
 
 impl BakedMap {
     #[inline]
     pub fn texel(&self, i: usize) -> [f32; 4] {
-        match &self.texels {
+        match &*self.texels {
             Texels::Even(color) => *color,
             Texels::Gray(data, alpha) => widen(data[i], *alpha),
             Texels::Color(data, alpha) => widen(data[i], *alpha),
@@ -71,7 +72,7 @@ impl BakedMap {
         fn read<T>(data: &[T], first: usize, out: &mut [f32], value: impl Fn(&T) -> f32) {
             out.iter_mut().zip(&data[first..]).for_each(|(out, px)| *out = value(px));
         }
-        match &self.texels {
+        match &*self.texels {
             Texels::Even(color) => out.fill(color[k]),
             Texels::Gray(_, alpha) | Texels::Color(_, alpha) if k == 3 => out.fill(*alpha),
             Texels::Gray(data, _) => read(data, first, out, |px| number(px[0])),
@@ -86,7 +87,7 @@ impl BakedMap {
         out.data.reserve_exact((x1 - x0) as usize * (y1 - y0) as usize);
         for y in y0..y1 {
             let row = (y * self.width + x0) as usize..(y * self.width + x1) as usize;
-            match &self.texels {
+            match &*self.texels {
                 Texels::Even(color) => out.data.extend(row.map(|_| *color)),
                 Texels::Gray(data, alpha) => out.data.extend(data[row].iter().map(|px| widen(*px, *alpha))),
                 Texels::Color(data, alpha) => out.data.extend(data[row].iter().map(|px| widen(*px, *alpha))),
@@ -101,9 +102,14 @@ impl BakedMap {
         self.crop([0, 0, self.width, self.height])
     }
 
+    /// The texels that copies of this map share.
+    pub(crate) fn shared(&self) -> usize {
+        Arc::as_ptr(&self.texels) as usize
+    }
+
     /// Bytes of texels in memory.
     pub fn bytes(&self) -> usize {
-        let texel = match &self.texels {
+        let texel = match &*self.texels {
             Texels::Even(_) => 0,
             Texels::Gray(..) => 2,
             Texels::Color(..) => 6,

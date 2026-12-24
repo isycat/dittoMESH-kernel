@@ -1301,9 +1301,28 @@ fn remap_layers(layers: &mut [MaterialLayer], remap: &Remap) {
     }
 }
 
+/// Whether [`transfer`] can take the paint of a mesh along.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Readable {
+    Yes,
+    /// The mesh has no UVs, so the layers are not on its surface.
+    NothingShows,
+    No,
+}
+
+pub(super) fn readable(old: &GeometryStore, old_attrs: &AttributeStore, stack: &MaterialLayerStack) -> Readable {
+    let corner = old_attrs.get_vec2(AttrDomain::Corner, semantic::UV0).filter(|u| !u.is_empty());
+    let per_vertex = old_attrs.get_vec2(AttrDomain::Vertex, semantic::UV0).filter(|u| !u.is_empty());
+    if corner.is_none() && per_vertex.is_none() {
+        return Readable::NothingShows;
+    }
+    let fits = corner.is_some_and(|u| u.len() == old.tri_count() * 3) || per_vertex.is_some_and(|u| u.len() == old.vertex_count());
+    if fits && stack.udim_cols * stack.udim_rows == 1 { Readable::Yes } else { Readable::No }
+}
+
 /// Lays out new UVs for the remeshed surface and moves the painted layers of `stack` to them, as
 /// one step of the stack's history. Writes the UVs and the chart of each face into `new_attrs`.
-/// Does nothing when the old mesh has no UVs or the stack is split into UDIM tiles.
+/// Returns `None`, with the stack untouched, when that is not possible.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn transfer(
     old: &GeometryStore,
@@ -1313,12 +1332,12 @@ pub(super) fn transfer(
     new_attrs: &mut AttributeStore,
     stack: &mut MaterialLayerStack,
     voxel: f32,
-) -> PaintReport {
+) -> Option<PaintReport> {
     let mut report = PaintReport::default();
     let quads = surf.quads.as_slice();
     let (tc, vc) = (old.tri_count(), old.vertex_count());
     if stack.udim_cols * stack.udim_rows != 1 {
-        return report;
+        return None;
     }
     let corner = old_attrs.get_vec2(AttrDomain::Corner, semantic::UV0).filter(|u| u.len() == tc * 3);
     let per_vertex = old_attrs.get_vec2(AttrDomain::Vertex, semantic::UV0).filter(|u| u.len() == vc);
@@ -1329,7 +1348,7 @@ pub(super) fn transfer(
             expanded = old.tri_indices.iter().map(|&v| uv[v as usize]).collect();
             &expanded
         }
-        _ => return report,
+        _ => return None,
     };
     let size = (stack.width, stack.height);
     let key = |domain, name: &str| (domain, name.to_string());
@@ -1348,7 +1367,7 @@ pub(super) fn transfer(
     };
     let clock = super::now();
     let Some(layout) = layout(&new.px, &new.py, &new.pz, quads, prior.as_deref(), old_scale, size) else {
-        return report;
+        return None;
     };
     report.stage_ms[0] = super::ms(clock);
     let old_surface = OldSurface {
@@ -1368,6 +1387,7 @@ pub(super) fn transfer(
     report.stage_ms[1..4].copy_from_slice(&remap.stage_ms);
     let clock = super::now();
     stack.begin_edit();
+    stack.keep_mesh_maps_for_undo();
     remap_layers(&mut stack.layers, &remap);
     report.stage_ms[4] = super::ms(clock);
     let clock = super::now();
@@ -1385,13 +1405,13 @@ pub(super) fn transfer(
     new_attrs.columns.insert(key(AttrDomain::Corner, semantic::UV0), AttrColumn::Vec2(layout.uv));
     new_attrs.columns.insert(key(AttrDomain::Face, CHART_ATTR), AttrColumn::U8(layout.dir));
     new_attrs.columns.insert(key(AttrDomain::Mesh, TEXEL_SCALE_ATTR), AttrColumn::F32(vec![layout.scale]));
-    report
+    Some(report)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dynamesh::{DynaMeshParams, DynaSize};
+    use crate::dynamesh::{DynaMeshError, DynaMeshParams, DynaSize};
     use crate::{Mesh, primitives};
 
     fn corner_uvs(mesh: &Mesh) -> Vec<[f32; 2]> {
@@ -1550,6 +1570,68 @@ mod tests {
         assert_eq!(paint_layer(&mut stack).0.base_color.to_texture().data, original.data);
         let again = accuracy(&mesh, &mut stack);
         assert!(again.colour_db > 80.0);
+    }
+
+    #[test]
+    fn a_remesh_that_would_lose_the_paint_changes_nothing() {
+        let params = DynaMeshParams { size: DynaSize::EdgeLength(0.1), ..Default::default() };
+        let mut mesh = primitives::make_uv_sphere(1.0, 32, 16);
+        let mut tiles = MaterialLayerStack::new_udim(64, 64, 2, 1);
+        tiles.add_paint_layer("paint");
+        let (before, steps) = (mesh.geom.px.clone(), tiles.history_position());
+        assert_eq!(mesh.dynamesh_painted(&params, None, &mut tiles).unwrap_err(), DynaMeshError::PaintCannotFollow);
+        assert_eq!(mesh.geom.px, before);
+        assert_eq!(tiles.history_position(), steps);
+        assert!(!mesh.undo(), "a refused remesh leaves no step");
+    }
+
+    #[test]
+    fn a_mask_made_from_the_shape_follows_a_remesh_and_its_undo() {
+        use crate::material_graph::LayerBlendMode;
+        use crate::material_layers::{MaskEffectOp, bake_mesh_maps};
+        let mut mesh = primitives::make_uv_sphere(1.0, 48, 24);
+        let mut stack = MaterialLayerStack::new(256, 256);
+        let id = stack.add_fill_layer("paint", [1.0, 0.0, 0.0, 1.0], 0.0, 0.5, 0.0);
+        stack.set_mesh_maps(bake_mesh_maps(&mut mesh, 256, 256, 8, 4));
+        let gradient = MaskEffectOp::PositionGenerator { axis: 1, min_val: 0.3, max_val: 0.7, invert: false };
+        stack.edit_layer_mask(id, |mask| mask.push_effect(gradient, LayerBlendMode::Normal, 1.0));
+        let shown = |mesh: &mut Mesh, stack: &mut MaterialLayerStack| {
+            stack.sync_uv_gutter(mesh);
+            stack.evaluate_dirty();
+            stack.composite.base_color.data.clone()
+        };
+        let contrast_of_the_halves = |mesh: &Mesh, image: &[[f32; 4]]| {
+            let (mut low, mut high) = ((0.0, 0), (0.0, 0));
+            texels(mesh, (256, 256), |at, p| {
+                let side = if p[1] < -0.6 { &mut low } else if p[1] > 0.6 { &mut high } else { return };
+                *side = (side.0 + image[at][0] as f64, side.1 + 1);
+            });
+            (low.0 / low.1 as f64 - high.0 / high.1 as f64).abs()
+        };
+        let before = shown(&mut mesh, &mut stack);
+        let contrast = contrast_of_the_halves(&mesh, &before);
+        assert!(contrast > 0.3, "{contrast}");
+        mesh.dynamesh_painted(&DynaMeshParams { size: DynaSize::EdgeLength(0.05), ..Default::default() }, None, &mut stack).expect("remesh");
+        let after = shown(&mut mesh, &mut stack);
+        let kept = contrast_of_the_halves(&mesh, &after);
+        assert!((kept - contrast).abs() < 0.05, "{contrast} then {kept}");
+        assert!(mesh.undo() && stack.undo());
+        assert!(shown(&mut mesh, &mut stack) == before);
+        assert!(mesh.redo() && stack.redo());
+        assert!(shown(&mut mesh, &mut stack) == after);
+    }
+
+    #[test]
+    fn a_mesh_without_uvs_is_remeshed_beside_its_layers() {
+        let params = DynaMeshParams { size: DynaSize::EdgeLength(0.1), ..Default::default() };
+        let mut mesh = primitives::make_uv_sphere(1.0, 32, 16);
+        mesh.attrs.columns.retain(|(_, name), _| name != semantic::UV0);
+        let mut stack = MaterialLayerStack::new(64, 64);
+        stack.add_paint_layer("paint");
+        let steps = stack.history_position();
+        let report = mesh.dynamesh_painted(&params, None, &mut stack).expect("remesh");
+        assert!(!report.paint.transferred);
+        assert_eq!(stack.history_position(), steps);
     }
 
     #[test]

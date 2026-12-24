@@ -129,6 +129,9 @@ pub enum DynaMeshError {
     OverBudget { quads_needed: u64, edge_length_that_fits: f32 },
     /// The mesh has no triangle with finite corners, or the size is not a positive number.
     EmptyOrNonFinite,
+    /// The mesh has painted layers that cannot move to a new UV layout, because they are split into
+    /// UDIM tiles or the UVs cannot be read. A remesh would lose them.
+    PaintCannotFollow,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -243,7 +246,8 @@ pub fn dynamesh(
 
 /// [`dynamesh`] for a mesh with painted textures: the remeshed surface gets a new UV layout and
 /// the layers of `paint` move to it, as one step of that stack's own history. The caller pairs
-/// that step with the undo entry of the mesh.
+/// that step with the undo entry of the mesh. A mesh that has no UVs, and so shows no paint, is
+/// remeshed without touching the layers.
 #[allow(clippy::too_many_arguments)]
 pub fn dynamesh_painted(
     geom: &mut GeometryStore,
@@ -268,6 +272,14 @@ pub fn dynamesh_painted(
         return Err(DynaMeshError::EmptyOrNonFinite);
     }
     let mut report = DynaMeshReport { voxel_size: voxel, ..Default::default() };
+    let paint = match paint {
+        Some(stack) => match paint::readable(geom, attrs, stack) {
+            paint::Readable::Yes => Some(stack),
+            paint::Readable::NothingShows => None,
+            paint::Readable::No => return Err(DynaMeshError::PaintCannotFollow),
+        },
+        None => None,
+    };
 
     let src = Source { px: &geom.px, py: &geom.py, pz: &geom.pz, tris: &geom.tri_indices };
     let core = remesh_core(&src, &CoreParams { voxel, project: params.project, max_quads: u64::from(params.max_quads) }, job).map_err(|e| match e {
@@ -343,7 +355,8 @@ pub fn dynamesh_painted(
     }
     if let Some(stack) = paint {
         let t = now();
-        report.paint = paint::transfer(geom, attrs, &new_geom, &surf, &mut new_attrs, stack, voxel);
+        report.paint =
+            paint::transfer(geom, attrs, &new_geom, &surf, &mut new_attrs, stack, voxel).ok_or(DynaMeshError::PaintCannotFollow)?;
         report.paint.ms = ms(t);
     }
 

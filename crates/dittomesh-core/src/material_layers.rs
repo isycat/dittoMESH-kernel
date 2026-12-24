@@ -452,7 +452,8 @@ enum StrokeRecords {
 #[derive(Debug, Clone)]
 pub enum UndoChange {
     /// The whole layer list, for edits to its structure. `dims` is `(width, height, udim_cols, udim_rows)`.
-    Structure { layers: Vec<MaterialLayer>, next_id: u32, dims: (u32, u32, u32, u32) },
+    /// `mesh_maps` are the maps baked for the UV layout before the edit, when it changed the layout.
+    Structure { layers: Vec<MaterialLayer>, next_id: u32, dims: (u32, u32, u32, u32), mesh_maps: Option<HashMap<MeshMapKind, BakedMap>> },
     /// The tiles that a stroke replaced. They stay shared with the layer wherever it still uses them.
     Tiles(Vec<TileSwap>),
 }
@@ -2161,7 +2162,7 @@ impl MaterialLayerStack {
 
     fn push_structure_undo(&mut self, layer_id: u32, layers: Vec<MaterialLayer>, next_id: u32) {
         let dims = (self.width, self.height, self.udim_cols, self.udim_rows);
-        self.undo_stack.push(MaterialUndoPatch { layer_id, change: UndoChange::Structure { layers, next_id, dims }, strokes: StrokeRecords::Kept(0) });
+        self.undo_stack.push(MaterialUndoPatch { layer_id, change: UndoChange::Structure { layers, next_id, dims, mesh_maps: None }, strokes: StrokeRecords::Kept(0) });
         self.set_redo_aside(self.history_position() - 1);
         self.trim_history();
     }
@@ -2241,7 +2242,7 @@ impl MaterialLayerStack {
     fn stroke_change(&self, stroke: ActivePaintStrokeUndo) -> Option<UndoChange> {
         if let Some((layers, next_id)) = stroke.structural_snapshot {
             let dims = (self.width, self.height, self.udim_cols, self.udim_rows);
-            return Some(UndoChange::Structure { layers, next_id, dims });
+            return Some(UndoChange::Structure { layers, next_id, dims, mesh_maps: None });
         }
         let replaced = stroke.before.replaced_in(find_layer_ref(&self.layers, stroke.layer_id)?);
         (stroke.rect.is_some() || !replaced.is_empty()).then_some(UndoChange::Tiles(replaced))
@@ -3835,6 +3836,14 @@ impl MaterialLayerStack {
         self.mark_full_dirty();
     }
 
+    /// Makes the maps that were baked for the old UV layout or surface of a mesh anew, if there are any.
+    pub(crate) fn bake_mesh_maps_again(&mut self, mesh: &mut Mesh) {
+        if !self.mesh_maps.is_empty() {
+            let maps = bake_mesh_maps_udim(mesh, self.width, self.height, self.udim_cols, self.udim_rows, 8, 4);
+            self.set_mesh_maps(maps);
+        }
+    }
+
     pub fn set_mesh_maps(&mut self, maps: HashMap<MeshMapKind, Tex2D>) {
         self.mesh_maps.clear();
         self.merge_mesh_maps(maps);
@@ -5004,7 +5013,7 @@ impl MaterialLayerStack {
     fn apply_undo_patch(&mut self, patch: MaterialUndoPatch) -> Option<MaterialUndoPatch> {
         let layer_id = patch.layer_id;
         let change = match patch.change {
-            UndoChange::Structure { layers, next_id, dims } => {
+            UndoChange::Structure { layers, next_id, dims, mesh_maps } => {
                 let current_dims = (self.width, self.height, self.udim_cols, self.udim_rows);
                 let next_id = std::mem::replace(&mut self.next_id, next_id);
                 let layers = if dims == current_dims {
@@ -5019,7 +5028,13 @@ impl MaterialLayerStack {
                     layers
                 };
                 self.below_cache = None;
-                UndoChange::Structure { layers, next_id, dims: current_dims }
+                let mesh_maps = mesh_maps.map(|maps| {
+                    let was = std::mem::replace(&mut self.mesh_maps, maps);
+                    self.surface_version = live_preview::new_surface_version();
+                    self.invalidate_layer_caches();
+                    was
+                });
+                UndoChange::Structure { layers, next_id, dims: current_dims, mesh_maps }
             }
             UndoChange::Tiles(mut swaps) => {
                 let (w, h, cols) = (self.width, self.height, self.dirty_tiles.cols);
@@ -6666,10 +6681,8 @@ impl MaterialLayerStack {
         resize_layers(&mut self.layers, &self.custom_channels, nw, nh);
         self.uv_gutter_key = (0, 0, 0);
         self.sync_uv_gutter(mesh);
-        if !self.mesh_maps.is_empty() {
-            let maps = bake_mesh_maps_udim(mesh, nw, nh, cols, rows, 8, 4);
-            self.set_mesh_maps(maps);
-        }
+        self.keep_mesh_maps_for_undo();
+        self.bake_mesh_maps_again(mesh);
 
         let strokes = self.recorded_strokes.clone();
         let saved_align = self.brush_alignment;

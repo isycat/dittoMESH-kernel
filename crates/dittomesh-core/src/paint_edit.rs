@@ -15,6 +15,8 @@ pub(super) struct OpenPaintEdit {
     dims: (u32, u32, u32, u32),
     position: u64,
     strokes: usize,
+    /// The baked maps, if the edit gives the mesh another UV layout.
+    mesh_maps: Option<HashMap<MeshMapKind, BakedMap>>,
 }
 
 impl MaterialLayerStack {
@@ -47,7 +49,16 @@ impl MaterialLayerStack {
             dims: (self.width, self.height, self.udim_cols, self.udim_rows),
             position: self.history_position(),
             strokes: self.recorded_strokes.len(),
+            mesh_maps: None,
         });
+    }
+
+    /// Lets undoing the open edit bring back the baked maps as they are now. An edit calls it before it
+    /// gives the mesh another UV layout.
+    pub(crate) fn keep_mesh_maps_for_undo(&mut self) {
+        if let Some(edit) = &mut self.open_edit {
+            edit.mesh_maps.get_or_insert_with(|| self.mesh_maps.clone());
+        }
     }
 
     /// Ends an edit and says whether it left a step: it does when it changed the material, and with
@@ -62,9 +73,10 @@ impl MaterialLayerStack {
         let dims = (self.width, self.height, self.udim_cols, self.udim_rows);
         let changed = always
             || dims != edit.dims
+            || edit.mesh_maps.as_ref().is_some_and(|maps| !maps.is_empty())
             || layer_diff::changed_tiles(&self.layers, &edit.layers, self.dirty_tiles.tile_count()).is_none_or(|slots| !slots.is_empty());
         if changed {
-            let change = UndoChange::Structure { layers: edit.layers, next_id: edit.next_id, dims: edit.dims };
+            let change = UndoChange::Structure { layers: edit.layers, next_id: edit.next_id, dims: edit.dims, mesh_maps: edit.mesh_maps };
             let strokes = StrokeRecords::Kept(self.recorded_strokes.len().saturating_sub(edit.strokes));
             self.undo_stack.push(MaterialUndoPatch { layer_id: 0, change, strokes });
             self.redo_stack.clear();

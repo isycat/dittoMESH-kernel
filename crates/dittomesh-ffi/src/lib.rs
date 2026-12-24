@@ -1470,8 +1470,9 @@ pub unsafe extern "C" fn dm_mesh_voxel_remesh(
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DmDynaMeshReport {
-    /// 0 remeshed, 1 cancelled, 2 over the quad budget, 3 nothing to remesh, 4 a bad argument. The
-    /// mesh and the layers are untouched unless this is 0.
+    /// 0 remeshed, 1 cancelled, 2 over the quad budget, 3 nothing to remesh, 4 a bad argument, 5
+    /// the painted layers cannot move to a new UV layout (UDIM tiles). The mesh and the layers are
+    /// untouched unless this is 0.
     pub status: u32,
     pub result: EditResult,
     pub voxel_size: f32,
@@ -1565,6 +1566,7 @@ pub unsafe extern "C" fn dm_mesh_dynamesh(
                     DmDynaMeshReport { status: 2, quads_needed, edge_length_that_fits, ..Default::default() }
                 }
                 Err(DynaMeshError::EmptyOrNonFinite) => DmDynaMeshReport { status: 3, ..Default::default() },
+                Err(DynaMeshError::PaintCannotFollow) => DmDynaMeshReport { status: 5, ..Default::default() },
             }
         });
     }
