@@ -3878,6 +3878,11 @@ impl MaterialLayerStack {
     }
 
     pub fn mark_dirty_rect_channels(&mut self, x0: u32, y0: u32, x1: u32, y1: u32, channels: u32) {
+        self.mark_rect_for_edit(x0, y0, x1, y1, channels, None);
+    }
+
+    /// Marks a rectangle that `edit` changed, or any number of layers without it. What is kept of the layers below the edited one stays.
+    fn mark_rect_for_edit(&mut self, x0: u32, y0: u32, x1: u32, y1: u32, channels: u32, edit: Option<u32>) {
         let nx0 = x0.min(self.width);
         let ny0 = y0.min(self.height);
         let nx1 = x1.min(self.width);
@@ -3891,6 +3896,10 @@ impl MaterialLayerStack {
         });
         self.dirty_tiles.mark_rect(nx0, ny0, nx1, ny1);
         self.dirty_channels |= channels;
+        if let Some(id) = edit {
+            self.note_layer_edit(id);
+            return;
+        }
         self.last_edited_layer_id = None;
         if let Some(bc) = &mut self.below_cache {
             bc.invalidate();
@@ -4391,7 +4400,9 @@ impl MaterialLayerStack {
         if let Some(before) = before {
             self.push_texel_undo(layer_id, &before);
         }
-        self.mark_dirty_rect_channels(x0, y0, x1, y1, pack_channels_for_pbr_mask(brush.channels, false));
+        if painted > 0 {
+            self.mark_rect_for_edit(x0, y0, x1, y1, pack_channels_for_pbr_mask(brush.channels, false), Some(layer_id));
+        }
         painted
     }
 
@@ -9441,5 +9452,119 @@ mod symmetry_and_artifact_tests {
             std::sync::Arc::ptr_eq(rec_maps, &stamp_arc.source),
             "RecordedPaintStroke must share Arc<PbrTextureSet> with BrushMaterialStamp (zero 7.34 MB clone)"
         );
+    }
+}
+
+#[cfg(test)]
+mod incremental_paint_tests {
+    use super::*;
+
+    fn check_full(stack: &MaterialLayerStack) {
+        let mut reference = stack.clone();
+        reference.evaluate_full();
+        fn close<const N: usize>(name: &str, a: &[[f32; N]], b: &[[f32; N]]) {
+            assert_eq!(a.len(), b.len());
+            for (i, (x, y)) in a.iter().zip(b).enumerate() {
+                assert!((0..N).all(|c| (x[c] - y[c]).abs() < 1e-5), "{name} texel {i}: {x:?} vs {y:?}");
+            }
+        }
+        let (a, b) = (&stack.composite, &reference.composite);
+        close("base color", &a.base_color.data, &b.base_color.data);
+        close("metallic", &a.metallic.data, &b.metallic.data);
+        close("roughness", &a.roughness.data, &b.roughness.data);
+        close("height", &a.height.data, &b.height.data);
+        close("normal", &a.normal.data, &b.normal.data);
+        close("ao", &a.ao.data, &b.ao.data);
+        close("emissive", &a.emissive.data, &b.emissive.data);
+        for (name, plane) in &a.custom {
+            close(name, &plane.data, &b.custom[name].data);
+        }
+    }
+
+    fn dab(stack: &mut MaterialLayerStack, id: u32, u: f32) {
+        let brush = MultiChannelBrush {
+            channels: PbrChannelMask(PbrChannelMask::BASE_COLOR.0 | PbrChannelMask::ROUGHNESS.0),
+            base_color: [0.8, 0.1, 0.4, 1.0],
+            roughness: 0.15,
+            strength: 0.8,
+            ..Default::default()
+        };
+        assert!(stack.paint_2d_dab(id, u, 0.12, brush, 0.025, true) > 0);
+        stack.evaluate_dirty();
+    }
+
+    #[test]
+    fn nested_dabs_keep_the_layers_below_their_group() {
+        for custom in [false, true] {
+            let mut s = MaterialLayerStack::new(257, 147);
+            if custom {
+                s.register_custom_channel("Wear", [0.1; 4], ColorDepth::default(), ColorSpace::default(), false);
+            }
+            s.add_fill_layer("Base", [0.2, 0.3, 0.6, 0.4], 0.25, 0.6, 0.5);
+            let tint = s.add_fill_layer("Tint", [0.7, 0.4, 0.3, 0.7], 0.2, 0.75, 0.5);
+            let lower = s.add_group_layer("Lower", vec![], false);
+            assert!(s.move_layer_into_group(tint, lower));
+            let paint = s.add_paint_layer("Paint");
+            let inner = s.add_group_layer("Inner", vec![], false);
+            let outer = s.add_group_layer("Outer", vec![], false);
+            assert!(s.move_layer_into_group(paint, inner));
+            assert!(s.move_layer_into_group(inner, outer));
+            let group = s.get_layer_mut(outer).unwrap();
+            group.opacity = 0.7;
+            group.mask.enabled = true;
+            group.mask.bitmap = Some(std::sync::Arc::new(TiledTex::new(257, 147, [0.65])));
+            s.evaluate_dirty();
+            dab(&mut s, paint, 0.85);
+            check_full(&s);
+            dab(&mut s, paint, 0.86);
+            assert_eq!(s.below_cache.is_some(), !custom);
+            assert_eq!(s.last_eval_layer_pass_count(), if custom { 3 } else { 1 });
+            check_full(&s);
+            assert!(s.undo());
+            s.evaluate_dirty();
+            check_full(&s);
+            assert!(s.redo());
+            s.evaluate_dirty();
+            check_full(&s);
+            dab(&mut s, paint, 0.5);
+            check_full(&s);
+        }
+    }
+
+    #[test]
+    fn separated_dabs_preserve_opacity_and_skip_untouched_tiles() {
+        let mut s = MaterialLayerStack::new(192, 192);
+        s.add_fill_layer("Translucent", [0.3, 0.5, 0.7, 0.42], 0.1, 0.4, 0.5);
+        s.add_paint_layer("Between");
+        let id = s.add_paint_layer("Paint");
+        // The first upload takes every tile, and tiles are counted since the last upload.
+        let (mut base, mut aorm) = (vec![0; 192 * 192], vec![0; 192 * 192]);
+        s.pack_dirty_pbr_tiles_argb_flipped(&mut base, &mut aorm, None, None, &mut [[0; 4]; 9], true);
+        let brush = MultiChannelBrush {
+            channels: PbrChannelMask::BASE_COLOR,
+            base_color: [0.9, 0.1, 0.3, 1.0],
+            strength: 1.0,
+            ..Default::default()
+        };
+        for u in [0.0, 1.0] {
+            assert!(s.paint_2d_dab(id, u, u, brush, 0.02, false) > 0);
+        }
+        s.evaluate_dirty();
+        assert_eq!(s.last_eval_tile_count(), 2);
+        assert_eq!(s.last_eval_layer_pass_count(), 1);
+        check_full(&s);
+    }
+
+    #[test]
+    fn switching_layers_forgets_what_was_kept_below_the_other() {
+        let mut s = MaterialLayerStack::new(146, 80);
+        s.add_fill_layer("Base", [0.3, 0.5, 0.7, 1.0], 0.1, 0.4, 0.5);
+        let a = s.add_paint_layer("A");
+        let b = s.add_paint_layer("B");
+        s.evaluate_dirty();
+        for (id, u) in [(b, 0.66), (a, 0.66), (b, 0.67)] {
+            dab(&mut s, id, u);
+            check_full(&s);
+        }
     }
 }
