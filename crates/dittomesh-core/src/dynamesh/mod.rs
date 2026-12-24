@@ -343,7 +343,7 @@ pub fn dynamesh_painted(
     }
     if let Some(stack) = paint {
         let t = now();
-        report.paint = paint::transfer(geom, attrs, &new_geom, &surf.quads, &mut new_attrs, stack, voxel);
+        report.paint = paint::transfer(geom, attrs, &new_geom, &surf, &mut new_attrs, stack, voxel);
         report.paint.ms = ms(t);
     }
 

@@ -82,9 +82,15 @@ fn paint(template: &Mesh, edge: f32, size: u32) {
             .expect("remesh");
         let p = report.paint;
         println!(
-            "painted {size} round {round}: {:.1} ms, of which paint {:.1} ms | {} charts, {} texels copied, {} resampled, {} new, {:.1} texels per unit",
+            "painted {size} round {round}: {:.1} ms, of which paint {:.1} ms (layout {:.0}, old cover {:.0}, texel map {:.0}, doubtful quads {:.0}, textures {:.0}, history {:.0}) | {} charts, {} texels copied, {} resampled, {} new, {:.1} texels per unit",
             ms(t),
             p.ms,
+            p.stage_ms[0],
+            p.stage_ms[1],
+            p.stage_ms[2],
+            p.stage_ms[3],
+            p.stage_ms[4],
+            p.stage_ms[5],
             p.charts,
             p.texels_copied,
             p.texels_resampled,
