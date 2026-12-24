@@ -541,6 +541,8 @@ int32_t dm_mesh_cancel_history(DmScene* scene, DmMeshId mesh_id, uint64_t positi
 /* --- Rigging, Skeletons (FK/IK/Limits/Constraints/B-Bones) & Skinning --- */
 typedef struct DmSkeleton DmSkeleton;
 DmSkeleton* dm_skeleton_create(void);
+/* A copy with the same bones and pose, which the caller owns. It starts a history of its own. */
+DmSkeleton* dm_skeleton_duplicate(const DmSkeleton* skel);
 void dm_skeleton_destroy(DmSkeleton* skel);
 uint16_t dm_skeleton_add_bone(DmSkeleton* skel, int32_t parent_or_neg1, float hx, float hy, float hz, float tx, float ty, float tz, float roll);
 uint32_t dm_skeleton_subdivide_bone(DmSkeleton* skel, uint16_t bone_id, uint32_t cuts);

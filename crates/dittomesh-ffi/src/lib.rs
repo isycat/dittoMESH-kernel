@@ -3805,6 +3805,15 @@ pub extern "C" fn dm_skeleton_create() -> *mut DmSkeleton {
 })
 }
 
+/// A copy of the skeleton with its bones, which keep their numbers, and their pose. The copy starts a history of its own, and the
+/// caller owns it. Null without a skeleton.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_skeleton_duplicate(skel: *const DmSkeleton) -> *mut DmSkeleton {
+    catch_ffi_panic("dm_skeleton_duplicate", FfiFallback::ffi_fallback(), || {
+    unsafe { skel.as_ref() }.map_or(std::ptr::null_mut(), |skel| Box::into_raw(Box::new(DmSkeleton::new(skel.inner.clone()))))
+})
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_skeleton_destroy(skel: *mut DmSkeleton) {
     catch_ffi_panic("dm_skeleton_destroy", FfiFallback::ffi_fallback(), || {
