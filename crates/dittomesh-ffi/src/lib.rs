@@ -6219,6 +6219,11 @@ fn exported(mesh: &Mesh) -> std::borrow::Cow<'_, Mesh> {
     std::borrow::Cow::Owned(shown)
 }
 
+fn exported_skeleton(mesh: &Mesh, skel: *const DmSkeleton) -> Option<dittomesh_core::Skeleton> {
+    let skel = unsafe { skel.as_ref() }?;
+    dittomesh_core::io_scene::exported_skeleton(mesh, &skel.inner)
+}
+
 fn into_boxed_c_bytes(mut v: Vec<u8>, out_len: *mut usize) -> *mut u8 {
     if v.is_empty() {
         if !out_len.is_null() { unsafe { *out_len = 0; } }
@@ -6253,8 +6258,8 @@ pub unsafe extern "C" fn dm_io_export_glb_scene(
     catch_ffi_panic("dm_io_export_glb_scene", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return std::ptr::null_mut(); }
     let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return std::ptr::null_mut(); };
-    let skel_ref = if skel.is_null() { None } else { Some(unsafe { &(*skel).inner }) };
-    let bytes = dittomesh_core::io_scene::export_glb_scene(&exported(mesh), skel_ref, &[]);
+    let bones = exported_skeleton(mesh, skel);
+    let bytes = dittomesh_core::io_scene::export_glb_scene(&exported(mesh), bones.as_ref(), &[]);
     into_boxed_c_bytes(bytes, out_len)
 })
 }
@@ -6271,9 +6276,9 @@ pub unsafe extern "C" fn dm_io_export_glb_scene_pbr(
     catch_ffi_panic("dm_io_export_glb_scene_pbr", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return std::ptr::null_mut(); }
     let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return std::ptr::null_mut(); };
-    let skel_ref = if skel.is_null() { None } else { Some(unsafe { &(*skel).inner }) };
+    let bones = exported_skeleton(mesh, skel);
     let pbr_ref = if stack.is_null() { None } else { Some(blended(stack).composite.to_pbr()) };
-    let bytes = dittomesh_core::io_scene::export_glb_scene_with_pbr(&exported(mesh), skel_ref, &[], pbr_ref.as_ref(), use_webp != 0);
+    let bytes = dittomesh_core::io_scene::export_glb_scene_with_pbr(&exported(mesh), bones.as_ref(), &[], pbr_ref.as_ref(), use_webp != 0);
     into_boxed_c_bytes(bytes, out_len)
 })
 }
@@ -6313,8 +6318,8 @@ pub unsafe extern "C" fn dm_io_export_usda(
     catch_ffi_panic("dm_io_export_usda", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return std::ptr::null_mut(); }
     let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return std::ptr::null_mut(); };
-    let skel_ref = if skel.is_null() { None } else { Some(unsafe { &(*skel).inner }) };
-    let text = dittomesh_core::io_scene::export_usda(&exported(mesh), skel_ref);
+    let bones = exported_skeleton(mesh, skel);
+    let text = dittomesh_core::io_scene::export_usda(&exported(mesh), bones.as_ref());
     into_boxed_c_bytes(text.into_bytes(), out_len)
 })
 }
@@ -6355,8 +6360,8 @@ pub unsafe extern "C" fn dm_io_export_fbx_ascii(
     catch_ffi_panic("dm_io_export_fbx_ascii", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return std::ptr::null_mut(); }
     let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return std::ptr::null_mut(); };
-    let skel_ref = if skel.is_null() { None } else { Some(unsafe { &(*skel).inner }) };
-    let text = dittomesh_core::io_scene::export_fbx_ascii(&exported(mesh), skel_ref);
+    let bones = exported_skeleton(mesh, skel);
+    let text = dittomesh_core::io_scene::export_fbx_ascii(&exported(mesh), bones.as_ref());
     into_boxed_c_bytes(text.into_bytes(), out_len)
 })
 }
@@ -7236,8 +7241,8 @@ pub unsafe extern "C" fn dm_io_export_fbx_binary(
     catch_ffi_panic("dm_io_export_fbx_binary", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return std::ptr::null_mut(); }
     let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return std::ptr::null_mut(); };
-    let skel_ref = if skel.is_null() { None } else { Some(unsafe { &(*skel).inner }) };
-    let bytes = dittomesh_core::io_scene::export_fbx_binary(&exported(mesh), skel_ref);
+    let bones = exported_skeleton(mesh, skel);
+    let bytes = dittomesh_core::io_scene::export_fbx_binary(&exported(mesh), bones.as_ref());
     into_boxed_c_bytes(bytes, out_len)
 })
 }
@@ -13368,6 +13373,39 @@ mod paint_archive_tests {
             assert_eq!(length, 84 + shown * 50);
             dm_bytes_free(bytes, length);
             assert_eq!((*scene).inner.get(id).unwrap().geom.tri_count(), plain);
+            dm_scene_destroy(scene);
+        }
+    }
+
+    #[test]
+    fn files_have_the_bones_where_they_are_posed_and_only_those_of_the_mesh() {
+        unsafe {
+            let scene = dm_scene_create();
+            let bound = dm_mesh_create_cube(scene, 2.0);
+            let loose = dm_mesh_create_cube(scene, 2.0);
+            let skel = dm_skeleton_create();
+            dm_skeleton_add_bone(skel, -1, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+            dm_skeleton_add_bone(skel, 0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0);
+            assert_eq!(dm_skeleton_compute_heat_weights(skel, scene, bound, 6), 1);
+            let half = std::f32::consts::FRAC_1_SQRT_2;
+            dm_skeleton_set_pose_trs(skel, 0, 0.0, 0.0, 0.0, 0.0, 0.0, half, half, 1.0, 1.0, 1.0);
+            assert_eq!(dm_skeleton_evaluate_and_skin(skel, scene, bound, 1), 1);
+            let elbow = (*skel).inner.evaluate().world_transforms[1].translation;
+            assert!(elbow[1] < -0.9, "the arm lies down: {elbow:?}");
+            for mesh in [bound, loose] {
+                let mut length = 0;
+                let bytes = dm_io_export_glb_scene(scene, mesh, skel, &mut length);
+                let mut read = std::ptr::null_mut();
+                assert_ne!(dm_io_import_glb_scene(scene, bytes, length, &mut read), 0);
+                dm_bytes_free(bytes, length);
+                assert_eq!(read.is_null(), mesh == loose);
+                if !read.is_null() {
+                    let head = (&(*read).inner.bones)[1].head;
+                    assert!(head.iter().zip(elbow).all(|(a, b)| (a - b).abs() < 1e-4), "{head:?} instead of {elbow:?}");
+                    dm_skeleton_destroy(read);
+                }
+            }
+            dm_skeleton_destroy(skel);
             dm_scene_destroy(scene);
         }
     }

@@ -237,6 +237,18 @@ fn gltf_vertices(mesh: &Mesh, colored: bool) -> GltfVertices {
     GltfVertices { source, indices, uvs: has_uvs.then_some(uvs), tangents: has_uvs.then_some(tangents), colors }
 }
 
+/// The bones for a file that shows `mesh` as it is posed now, so their place now is their rest there. None when nothing
+/// binds the mesh to them.
+pub fn exported_skeleton(mesh: &Mesh, skeleton: &Skeleton) -> Option<Skeleton> {
+    let (bones, _) = crate::skin_rest::influences(&mesh.attrs, mesh.geom.vertex_count())?;
+    if crate::skin::max_bone_index(bones) >= skeleton.bones.len() {
+        return None;
+    }
+    let mut posed = skeleton.clone();
+    posed.apply_pose_as_rest();
+    Some(posed)
+}
+
 /// Exports a full **glTF 2.0 `.glb`** containing Mesh (`POSITION`, `NORMAL`, `TANGENT`, `TEXCOORD_0`, `COLOR_0`,
 /// `JOINTS_0`, `WEIGHTS_0`), optional **`Skeleton` hierarchy + Inverse Bind Matrices**, and **`RigAction` animations**!
 pub fn export_glb_scene(mesh: &Mesh, skeleton: Option<&Skeleton>, actions: &[RigAction]) -> Vec<u8> {
