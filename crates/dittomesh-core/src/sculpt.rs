@@ -185,9 +185,11 @@ impl SculptStroke {
     }
 
     /// Restores pre-stroke vertex positions into a cloned `GeometryStore` before pushing a lazy
-    /// mid-stroke Dyntopo `FullSnapshot` so Ctrl+Z still reverts to exact stroke start.
+    /// mid-stroke Dyntopo `FullSnapshot` so Ctrl+Z still reverts to exact stroke start. The normals
+    /// are worked out again from them.
     pub fn restore_saved_pos_leaves_into(&self, geom: &mut GeometryStore) {
         let vc = geom.vertex_count();
+        let mut ranges = Vec::with_capacity(self.saved_pos_leaves.len());
         for delta in self.saved_pos_leaves.values() {
             let s = delta.start as usize;
             let e = s + delta.count as usize;
@@ -195,7 +197,51 @@ impl SculptStroke {
                 geom.px[s..e].copy_from_slice(&delta.px);
                 geom.py[s..e].copy_from_slice(&delta.py);
                 geom.pz[s..e].copy_from_slice(&delta.pz);
+                ranges.push(DirtyRange::new(delta.start, delta.count));
             }
+        }
+        DirtyTracker::coalesce_ranges(&mut ranges);
+        geom.recompute_normals_for_ranges_with_boundary(&ranges, None);
+    }
+
+    /// Notes where the vertices of `leaves` are, unless the stroke has noted them already.
+    fn save_positions(&mut self, geom: &GeometryStore, pbvh: &Pbvh, leaves: &[u32]) {
+        for &li in leaves {
+            let leaf = pbvh.leaves[li as usize];
+            let s = leaf.vert_start as usize;
+            let cnt = leaf.vert_count as usize;
+            if s + cnt > geom.vertex_count() {
+                continue;
+            }
+            let stale = self.saved_pos_leaves.get(&li).is_none_or(|d| {
+                d.start != leaf.vert_start
+                    || d.count != leaf.vert_count
+                    || d.px.len() != cnt
+                    || d.py.len() != cnt
+                    || d.pz.len() != cnt
+            });
+            if stale {
+                self.saved_pos_leaves.insert(
+                    li,
+                    LeafPosDelta {
+                        leaf_index: li,
+                        start: leaf.vert_start,
+                        count: leaf.vert_count,
+                        px: geom.px[s..s + cnt].to_vec(),
+                        py: geom.py[s..s + cnt].to_vec(),
+                        pz: geom.pz[s..s + cnt].to_vec(),
+                    },
+                );
+            }
+        }
+    }
+
+    /// Notes where the vertices are that something other than a dab is about to move in a sphere.
+    pub(crate) fn save_sphere(&mut self, geom: &GeometryStore, pbvh: &Pbvh, center: [f32; 3], radius: f32) {
+        if self.active && !self.dyntopo_snapshot_pushed && pbvh.is_consistent_with(geom) {
+            let mut leaves = Vec::new();
+            pbvh.query_sphere(center, radius, &mut leaves);
+            self.save_positions(geom, pbvh, &leaves);
         }
     }
 
@@ -206,17 +252,19 @@ impl SculptStroke {
         }
         self.active = false;
         if !self.dyntopo_snapshot_pushed {
-            if !self.saved_pos_leaves.is_empty() {
-                let leaves: Vec<LeafPosDelta> = self.saved_pos_leaves.drain().map(|(_, v)| v).collect();
-                undo.push(UndoEntry::SculptPositions {
-                    label: "Sculpt Stroke",
-                    leaves,
-                });
-            } else if !self.saved_mask_leaves.is_empty() {
+            // A stroke whose brush changed on the way can have both.
+            if !self.saved_mask_leaves.is_empty() {
                 let leaves: Vec<LeafScalarDelta> =
                     self.saved_mask_leaves.drain().map(|(_, v)| v).collect();
                 undo.push(UndoEntry::SculptMask {
                     label: "Sculpt Mask",
+                    leaves,
+                });
+            }
+            if !self.saved_pos_leaves.is_empty() {
+                let leaves: Vec<LeafPosDelta> = self.saved_pos_leaves.drain().map(|(_, v)| v).collect();
+                undo.push(UndoEntry::SculptPositions {
+                    label: "Sculpt Stroke",
                     leaves,
                 });
             }
@@ -635,31 +683,7 @@ impl SculptStroke {
             }
 
             // Capture pre-stroke position snapshot ONCE per touched leaf (O(touched) undo + Grab origin!).
-            for &li in hit_leaves {
-                let leaf = pbvh.leaves[li as usize];
-                let s = leaf.vert_start as usize;
-                let cnt = leaf.vert_count as usize;
-                let stale = self.saved_pos_leaves.get(&li).is_none_or(|d| {
-                    d.start != leaf.vert_start
-                        || d.count != leaf.vert_count
-                        || d.px.len() != cnt
-                        || d.py.len() != cnt
-                        || d.pz.len() != cnt
-                });
-                if stale {
-                    self.saved_pos_leaves.insert(
-                        li,
-                        LeafPosDelta {
-                            leaf_index: li,
-                            start: leaf.vert_start,
-                            count: leaf.vert_count,
-                            px: geom.px[s..s + cnt].to_vec(),
-                            py: geom.py[s..s + cnt].to_vec(),
-                            pz: geom.pz[s..s + cnt].to_vec(),
-                        },
-                    );
-                }
-            }
+            self.save_positions(geom, pbvh, hit_leaves);
 
             // Sample area average position & normal when needed.
             let (area_pos, area_norm_raw) = if matches!(

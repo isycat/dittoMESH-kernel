@@ -189,6 +189,11 @@ impl UndoStack {
         self.push_step(entry.into());
     }
 
+    /// Takes the newest step out of the history without undoing it.
+    pub(crate) fn take_last(&mut self) -> Option<UndoEntry> {
+        self.undo.pop().map(|step| step.entry)
+    }
+
     /// Pushes a whole-mesh snapshot with what the mesh held beside its geometry.
     pub(crate) fn push_with_extras(&mut self, entry: UndoEntry, extras: Box<MeshExtras>) {
         self.push_step(Step { entry, extras: Some(extras), layer: None, smoothed: false });
@@ -425,18 +430,6 @@ fn apply_and_invert(
                     std::mem::swap(&mut geom.py[s + k], &mut leaf.py[k]);
                     std::mem::swap(&mut geom.pz[s + k], &mut leaf.pz[k]);
                 }
-                if pbvh.valid && (leaf.leaf_index as usize) < pbvh.leaf_count() {
-                    let r = unsafe {
-                        crate::zig_ffi::dm_zig_compute_aabb_range(
-                            geom.px.as_ptr().add(s),
-                            geom.py.as_ptr().add(s),
-                            geom.pz.as_ptr().add(s),
-                            leaf.count as usize,
-                        )
-                    };
-                    pbvh.set_leaf_aabb(leaf.leaf_index as usize, crate::geometry::Aabb::from_zig(r));
-                    outside_verts.extend_from_slice(pbvh.leaf_boundary_verts_slice(leaf.leaf_index as usize));
-                }
                 ranges.push(DirtyRange::new(leaf.start, leaf.count));
                 dirty.mark_vertex_range(
                     leaf.start,
@@ -447,6 +440,28 @@ fn apply_and_invert(
                 );
             }
             if pbvh.valid {
+                // The triangles of a leaf reach to vertices of its neighbours, which must be back in place first.
+                for leaf in &leaves {
+                    let (index, s, count) = (leaf.leaf_index as usize, leaf.start as usize, leaf.count as usize);
+                    if index >= pbvh.leaf_count() || s + count > vc {
+                        continue;
+                    }
+                    let own = unsafe {
+                        crate::zig_ffi::dm_zig_compute_aabb_range(
+                            geom.px.as_ptr().add(s),
+                            geom.py.as_ptr().add(s),
+                            geom.pz.as_ptr().add(s),
+                            count,
+                        )
+                    };
+                    let mut aabb = crate::geometry::Aabb::from_zig(own);
+                    let outside = pbvh.leaf_boundary_verts_slice(index);
+                    for &v in outside.iter().filter(|&&v| (v as usize) < vc) {
+                        aabb.expand_point(geom.vertex_pos(v));
+                    }
+                    outside_verts.extend_from_slice(outside);
+                    pbvh.set_leaf_aabb(index, aabb);
+                }
                 pbvh.refit_hierarchy();
             }
             DirtyTracker::coalesce_ranges(&mut ranges);

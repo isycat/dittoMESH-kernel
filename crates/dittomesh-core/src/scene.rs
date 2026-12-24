@@ -1141,18 +1141,25 @@ impl Mesh {
         falloff: FalloffCurve,
         connected_only: bool,
     ) -> u32 {
-        edit_ops::proportional_translate(
+        // A drag is one step, which its session records when it ends.
+        let mut step = UndoStack::default();
+        let dragged = self.transform_session.active;
+        let moved = edit_ops::proportional_translate(
             &mut self.geom,
             self.topo.as_ref(),
             &self.attrs,
             &mut self.pbvh,
             &mut self.dirty,
-            Some(&mut self.undo),
+            Some(if dragged { &mut step } else { &mut self.undo }),
             delta,
             radius,
             falloff,
             connected_only,
-        )
+        );
+        if let Some(UndoEntry::VertexPositionsDelta { verts, positions, .. }) = step.take_last() {
+            self.transform_session.note_soft(self.geom.vertex_count(), &verts, &positions);
+        }
+        moved
     }
 
     pub fn select_more_vertices(&mut self) -> u32 {
@@ -1693,53 +1700,70 @@ impl Mesh {
         )
     }
 
+    /// Copies of the mesh, such as the one kept for undoing dynamic topology, go by this count.
+    fn note_attributes_changed(&mut self) {
+        self.dirty.attribute_generation = self.dirty.attribute_generation.wrapping_add(1);
+    }
+
     pub fn face_set_init_from_loose_parts(&mut self) -> u32 {
+        self.note_attributes_changed();
         sculpt_b5::face_set_init_from_loose_parts(&mut self.geom, &mut self.attrs)
     }
 
     pub fn face_set_init_from_sharp_edges(&mut self) -> u32 {
+        self.note_attributes_changed();
         self.ensure_topology();
         sculpt_b5::face_set_init_from_edge_boundaries(&self.geom, self.topo.as_ref().unwrap(), &mut self.attrs, false)
     }
 
     pub fn face_set_init_from_uv_seams(&mut self) -> u32 {
+        self.note_attributes_changed();
         self.ensure_topology();
         sculpt_b5::face_set_init_from_edge_boundaries(&self.geom, self.topo.as_ref().unwrap(), &mut self.attrs, true)
     }
 
     pub fn face_set_grow_shrink(&mut self, target_face_set: i32, grow: bool) -> u32 {
+        self.note_attributes_changed();
         sculpt_b5::face_set_grow_shrink(&mut self.geom, &mut self.attrs, target_face_set, grow)
     }
 
     pub fn face_set_hide_toggle(&mut self, keep_face_set: i32) -> u32 {
+        self.note_attributes_changed();
         sculpt_b5::face_set_hide_toggle(&self.geom, &mut self.attrs, keep_face_set)
     }
 
     pub fn visibility_reveal_all(&mut self) {
+        self.note_attributes_changed();
         sculpt_b5::visibility_reveal_all(&mut self.attrs);
     }
 
     pub fn visibility_invert(&mut self) -> u32 {
+        self.note_attributes_changed();
         sculpt_b5::visibility_invert(&self.geom, &mut self.attrs)
     }
 
     pub fn box_hide(&mut self, min: [f32; 3], max: [f32; 3], hide: bool) -> u32 {
+        self.note_attributes_changed();
         sculpt_b5::box_hide(&self.geom, &mut self.attrs, min, max, hide)
     }
 
     pub fn box_face_set(&mut self, min: [f32; 3], max: [f32; 3], face_set_id: i32) -> u32 {
+        self.note_attributes_changed();
         sculpt_b5::box_face_set(&self.geom, &mut self.attrs, min, max, face_set_id)
     }
 
     pub fn lasso_mask(&mut self, poly_2d: &[[f32; 2]], axis_u: [f32; 3], axis_v: [f32; 3], value: f32) -> u32 {
+        self.note_attributes_changed();
         sculpt_b5::lasso_mask(&self.geom, &mut self.attrs, poly_2d, axis_u, axis_v, value)
     }
 
     pub fn lasso_hide(&mut self, poly_2d: &[[f32; 2]], axis_u: [f32; 3], axis_v: [f32; 3], hide: bool) -> u32 {
+        self.note_attributes_changed();
         sculpt_b5::lasso_hide(&self.geom, &mut self.attrs, poly_2d, axis_u, axis_v, hide)
     }
 
     pub fn lasso_face_set(&mut self, poly_2d: &[[f32; 2]], axis_u: [f32; 3], axis_v: [f32; 3], face_set_id: i32) -> u32 {
+        self.note_attributes_changed();
         sculpt_b5::lasso_face_set(&self.geom, &mut self.attrs, poly_2d, axis_u, axis_v, face_set_id)
     }
 
@@ -2085,6 +2109,7 @@ impl Mesh {
 
     pub fn sculpt_topology_rake(&mut self, center: [f32; 3], stroke_dir: [f32; 3], radius: f32, strength: f32) -> u32 {
         self.ray_bvh.invalidate();
+        self.stroke.save_sphere(&self.geom, &self.pbvh, center, radius);
         sculpt_layers::sculpt_topology_rake(&mut self.geom, &self.attrs, &mut self.pbvh, &mut self.dirty, center, stroke_dir, radius, strength)
     }
 

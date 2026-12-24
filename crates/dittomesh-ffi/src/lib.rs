@@ -3235,16 +3235,7 @@ pub unsafe extern "C" fn dm_sculpt_topology_rake(
     catch_ffi_panic("dm_sculpt_topology_rake", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
-    dittomesh_core::sculpt_layers::sculpt_topology_rake(
-        &mut mesh.geom,
-        &mesh.attrs,
-        &mut mesh.pbvh,
-        &mut mesh.dirty,
-        [cx, cy, cz],
-        [dx, dy, dz],
-        radius,
-        strength,
-    )
+    mesh.sculpt_topology_rake([cx, cy, cz], [dx, dy, dz], radius, strength)
 })
 }
 

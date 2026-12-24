@@ -87,9 +87,38 @@ pub struct EditTransformSession {
     pub active: bool,
     pub verts: Vec<u32>,
     pub rest_positions: Vec<[f32; 3]>,
+    /// The other vertices that a drag with a soft selection moved, and where each was before.
+    soft_verts: Vec<u32>,
+    soft_positions: Vec<[f32; 3]>,
+    is_noted: Vec<bool>,
 }
 
 impl EditTransformSession {
+    /// Notes where a step of a drag with a soft selection found the vertices it moved.
+    pub(crate) fn note_soft(&mut self, vertex_count: usize, verts: &[u32], positions: &[[f32; 3]]) {
+        if self.is_noted.is_empty() {
+            self.is_noted.resize(vertex_count, false);
+            for &v in &self.verts {
+                self.is_noted[v as usize] = true;
+            }
+        }
+        for (&v, &position) in verts.iter().zip(positions) {
+            if !std::mem::replace(&mut self.is_noted[v as usize], true) {
+                self.soft_verts.push(v);
+                self.soft_positions.push(position);
+            }
+        }
+    }
+
+    /// The vertices that the drag moved, with their places before it.
+    fn take_moved(&mut self) -> (Vec<u32>, Vec<[f32; 3]>) {
+        self.is_noted.clear();
+        let (mut verts, mut positions) = (std::mem::take(&mut self.verts), std::mem::take(&mut self.rest_positions));
+        verts.append(&mut self.soft_verts);
+        positions.append(&mut self.soft_positions);
+        (verts, positions)
+    }
+
     pub fn begin(&mut self, mesh: &Mesh) -> u32 {
         let mut verts = collect_selected_vertices(mesh.geom.vertex_count(), mesh.topo.as_ref(), &mesh.attrs);
         if verts.is_empty() {
@@ -102,7 +131,7 @@ impl EditTransformSession {
             }
             verts = (0..vc as u32).collect();
         }
-        self.rest_positions.clear();
+        self.take_moved();
         self.rest_positions.reserve(verts.len());
         for &v in &verts {
             let i = v as usize;
@@ -135,8 +164,7 @@ impl EditTransformSession {
         if !self.active {
             return false;
         }
-        let verts = std::mem::take(&mut self.verts);
-        let positions = std::mem::take(&mut self.rest_positions);
+        let (verts, positions) = self.take_moved();
         self.active = false;
         mesh.undo.push(UndoEntry::VertexPositionsDelta {
             label: "Transform Drag",
@@ -151,15 +179,14 @@ impl EditTransformSession {
             return false;
         }
         let vc = mesh.geom.vertex_count();
-        for (&v, &rp) in self.verts.iter().zip(self.rest_positions.iter()) {
+        let (verts, positions) = self.take_moved();
+        for (&v, &rp) in verts.iter().zip(&positions) {
             let i = v as usize;
             if i >= vc { continue; }
             mesh.geom.px[i] = rp[0];
             mesh.geom.py[i] = rp[1];
             mesh.geom.pz[i] = rp[2];
         }
-        let verts = std::mem::take(&mut self.verts);
-        self.rest_positions.clear();
         self.active = false;
         mesh.pbvh.invalidate();
         mesh.ray_bvh.invalidate();

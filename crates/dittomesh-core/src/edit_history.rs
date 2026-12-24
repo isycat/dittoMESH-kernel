@@ -134,7 +134,6 @@ impl Mesh {
             let entry = UndoEntry::FullSnapshot { label, geom: edit.geom, topo: edit.topo, attrs: edit.attrs };
             self.undo.push_with_extras(entry, edit.extras);
         }
-        self.undo.forget_cleared();
         true
     }
 
@@ -173,6 +172,9 @@ impl Mesh {
     /// what could be redone at that position can be again.
     pub fn cancel_history(&mut self, position: u64) {
         self.end_open_stroke();
+        if self.undo.position() <= position {
+            return;
+        }
         while self.undo.position() > position && self.step_history(false) {}
         self.undo.give_up_undone();
     }
@@ -414,6 +416,169 @@ mod tests {
         assert!(mesh.redo() && mesh.redo());
         assert_eq!(shape(&mesh), twice);
         assert_eq!(groups(&mesh), before);
+    }
+
+    #[test]
+    fn a_gesture_that_is_cancelled_keeps_what_could_be_redone() {
+        for (opens_edit, moves) in [(false, false), (true, false), (true, true)] {
+            let mut mesh = primitives::make_icosphere(1.0, 3);
+            mesh.begin_edit();
+            mesh.geom.px[0] += 1.0;
+            assert!(mesh.end_edit());
+            let edited = shape(&mesh);
+            assert!(mesh.undo());
+            let (position, before) = (mesh.undo.position(), shape(&mesh));
+            if opens_edit {
+                mesh.begin_edit();
+                if moves {
+                    mesh.push_undo_snapshot("By the operation");
+                    mesh.geom.px[1] += 1.0;
+                }
+                assert_eq!(mesh.end_edit(), moves);
+            }
+            mesh.cancel_history(position);
+            assert_eq!(shape(&mesh), before);
+            assert!(mesh.redo(), "{opens_edit} {moves}");
+            assert_eq!(shape(&mesh), edited);
+        }
+    }
+
+    /// Whether a ray at the middle of every triangle from outside finds it.
+    fn every_triangle_is_hit(mesh: &mut Mesh) -> bool {
+        let middles: Vec<[f32; 3]> = mesh
+            .geom
+            .tri_indices
+            .chunks(3)
+            .map(|t| {
+                let sum = |a: &[f32]| t.iter().map(|&v| a[v as usize]).sum::<f32>() / 3.0;
+                [sum(&mesh.geom.px), sum(&mesh.geom.py), sum(&mesh.geom.pz)]
+            })
+            .collect();
+        middles.iter().all(|m| {
+            let length = (m[0] * m[0] + m[1] * m[1] + m[2] * m[2]).sqrt();
+            let away = m.map(|c| c / length);
+            let from = std::array::from_fn(|k| m[k] + away[k]);
+            mesh.raycast(from, away.map(|c| -c), 10.0).is_some_and(|hit| (hit.t - 1.0).abs() < 1e-3)
+        })
+    }
+
+    #[test]
+    fn rays_find_every_triangle_after_a_stroke_is_undone() {
+        let mut mesh = primitives::make_icosphere(1.0, 5);
+        dab(&mut mesh);
+        assert!(every_triangle_is_hit(&mut mesh));
+        assert!(mesh.undo());
+        assert!(every_triangle_is_hit(&mut mesh));
+        assert!(mesh.redo());
+        assert!(every_triangle_is_hit(&mut mesh));
+    }
+
+    #[test]
+    fn a_stroke_that_first_moves_and_then_refines_gets_its_normals_back() {
+        let mut mesh = primitives::make_icosphere(1.0, 4);
+        mesh.set_mode(MeshMode::Sculpt);
+        mesh.begin_sculpt_stroke(BrushKind::Draw, [0.0, 1.0, 0.0]);
+        let params = BrushParams { kind: BrushKind::Draw, radius: 0.6, strength: 0.9, ..BrushParams::default() };
+        for _ in 0..4 {
+            mesh.sculpt_dab([0.0, 1.0, 0.0], [0.0, 1.0, 0.0], params);
+        }
+        mesh.dyntopo_refine_in_sphere([0.0, 1.0, 0.0], 0.6, 0.02);
+        mesh.end_sculpt_stroke();
+        assert!(mesh.undo());
+        for v in 0..mesh.geom.vertex_count() {
+            // On a sphere of radius 1 a normal is almost the place itself.
+            let along = mesh.geom.px[v] * mesh.geom.nx[v] + mesh.geom.py[v] * mesh.geom.ny[v] + mesh.geom.pz[v] * mesh.geom.nz[v];
+            assert!(along > 0.998, "{v}: {along}");
+        }
+    }
+
+    #[test]
+    fn a_stroke_that_changes_its_brush_is_undone_whole() {
+        for kinds in [[BrushKind::Mask, BrushKind::Smooth], [BrushKind::Smooth, BrushKind::Mask]] {
+            let mut mesh = primitives::make_icosphere(1.0, 4);
+            mesh.set_mode(MeshMode::Sculpt);
+            let state = |mesh: &Mesh| (shape(mesh), mesh.attrs.active_sculpt_mask().map(|m| m.iter().sum::<f32>()).unwrap_or(0.0));
+            let (position, before) = (mesh.undo.position(), state(&mesh));
+            mesh.begin_sculpt_stroke(kinds[0], [0.0, 1.0, 0.0]);
+            for kind in kinds {
+                let params = BrushParams { kind, radius: 0.6, strength: 0.9, ..BrushParams::default() };
+                mesh.sculpt_dab([0.1, 1.0, 0.0], [0.0, 1.0, 0.0], params);
+            }
+            mesh.end_sculpt_stroke();
+            let (end, after) = (mesh.undo.position(), state(&mesh));
+            assert!(after.0 != before.0 && after.1 > 0.0);
+            assert!(mesh.seek_history(position) && state(&mesh) == before);
+            assert!(mesh.seek_history(end) && state(&mesh) == after);
+        }
+    }
+
+    #[test]
+    fn aligning_edges_beside_the_dab_is_undone_with_the_stroke() {
+        let mut mesh = primitives::make_icosphere(1.0, 5);
+        mesh.set_mode(MeshMode::Sculpt);
+        let before = shape(&mesh);
+        mesh.begin_sculpt_stroke(BrushKind::Draw, [0.0, 1.0, 0.0]);
+        let params = BrushParams { kind: BrushKind::Draw, radius: 0.1, strength: 0.5, ..BrushParams::default() };
+        mesh.sculpt_dab([0.0, 1.0, 0.0], [0.0, 1.0, 0.0], params);
+        assert!(mesh.sculpt_topology_rake([0.0, 1.0, 0.0], [1.0, 0.0, 0.0], 0.8, 0.8) > 0);
+        mesh.sculpt_dab([0.4, 0.9, 0.0], [0.0, 1.0, 0.0], params);
+        mesh.end_sculpt_stroke();
+        let after = shape(&mesh);
+        assert!(mesh.undo());
+        assert!(shape(&mesh) == before);
+        assert!(mesh.redo());
+        assert!(shape(&mesh) == after);
+    }
+
+    #[test]
+    fn face_sets_made_between_two_strokes_stay_when_the_second_is_undone() {
+        use crate::attr::semantic;
+        let mut mesh = primitives::make_icosphere(1.0, 4);
+        let stroke = |mesh: &mut Mesh, x: f32| {
+            mesh.set_mode(MeshMode::Sculpt);
+            mesh.begin_sculpt_stroke(BrushKind::Draw, [x, 1.0, 0.0]);
+            mesh.dyntopo_refine_in_sphere([x, 1.0, 0.0], 0.4, 0.03);
+            let params = BrushParams { kind: BrushKind::Draw, radius: 0.4, strength: 0.5, ..BrushParams::default() };
+            mesh.sculpt_dab([x, 1.0, 0.0], [0.0, 1.0, 0.0], params);
+            mesh.end_sculpt_stroke();
+        };
+        stroke(&mut mesh, 0.0);
+        mesh.begin_edit();
+        assert!(mesh.face_set_init_from_loose_parts() > 0);
+        assert!(mesh.end_edit());
+        stroke(&mut mesh, 0.5);
+        assert!(mesh.undo());
+        assert!(mesh.attrs.get(AttrDomain::Vertex, semantic::FACE_SET).is_some());
+    }
+
+    #[test]
+    fn a_soft_drag_is_one_step_and_can_be_cancelled() {
+        for cancel in [false, true] {
+            let mut mesh = primitives::make_icosphere(1.0, 4);
+            mesh.ensure_topology();
+            mesh.attrs.vert_select.set(0, true);
+            let (position, before) = (mesh.undo.position(), shape(&mesh));
+            let mut session = std::mem::take(&mut mesh.transform_session);
+            session.begin(&mesh);
+            mesh.transform_session = session;
+            for _ in 0..20 {
+                assert!(mesh.proportional_translate([0.02, 0.01, 0.0], 0.7, crate::sculpt::FalloffCurve::Smooth, false) > 1);
+            }
+            assert_eq!(mesh.undo.position(), position, "steps of a drag are not steps of the history");
+            let after = shape(&mesh);
+            let mut session = std::mem::take(&mut mesh.transform_session);
+            assert!(if cancel { session.cancel(&mut mesh) } else { session.end(&mut mesh) });
+            mesh.transform_session = session;
+            if !cancel {
+                assert_eq!(mesh.undo.position(), position + 1);
+                assert!(mesh.undo());
+                assert_eq!(shape(&mesh), before);
+                assert!(mesh.redo());
+                assert_eq!(shape(&mesh), after);
+                assert!(mesh.undo());
+            }
+            assert_eq!(shape(&mesh), before);
+        }
     }
 
     #[test]
