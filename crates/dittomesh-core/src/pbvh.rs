@@ -1,7 +1,8 @@
-//! Morton-sorted spatial PBVH (Partitioned Bounding Volume Hierarchy) for lock-free multi-threaded SIMD sculpting and O(log N) raycasting.
+//! Spatially sorted PBVH (Partitioned Bounding Volume Hierarchy) for lock-free multi-threaded SIMD sculpting and O(log N) raycasting.
 //!
 //! Key architectural advantages over Blender's PBVH:
-//! - Vertices are spatially sorted along a 30-bit Morton Z-curve using an O(N) 3-pass radix sort,
+//! - Vertices are spatially sorted along a 30-bit space-filling curve (Hilbert, or Morton with the
+//!   thorough dyntopo refine) using an O(N) 3-pass radix sort,
 //!   so every PBVH leaf is a 100% contiguous slice `[vert_start .. vert_start + vert_count)` in SoA memory.
 //! - Leaf AABBs are stored in SoA arrays (`min_x/y/z`, `max_x/y/z`) and culled 8-wide in Zig AVX2/SIMD,
 //!   fronted by a flat binary BVH hierarchy for O(log N) culling on multi-million-vertex meshes.
@@ -235,7 +236,7 @@ impl Pbvh {
         &self.leaf_boundary_verts[s..e]
     }
 
-    /// Rebuilds the PBVH with optional O(N) Morton-Z-curve spatial vertex reordering so each leaf is
+    /// Rebuilds the PBVH with optional O(N) spatial vertex reordering along a space-filling curve so each leaf is
     /// cache-contiguous in SoA memory.
     pub fn build(
         &mut self,
@@ -271,7 +272,7 @@ impl Pbvh {
         let leaf_size = self.leaf_size.max(64) as usize;
 
         if morton_reorder && n > leaf_size {
-            let (new_to_old, old_to_new) = compute_morton_permutation(geom, global_aabb);
+            let (new_to_old, old_to_new) = compute_spatial_permutation(geom, global_aabb);
             geom.permute_vertices(&new_to_old, &old_to_new);
             attrs.permute_vertices(&new_to_old);
             if let Some(t) = topo {
@@ -1392,7 +1393,6 @@ fn morton3d_10bit(x: u32, y: u32, z: u32) -> u32 {
     expand_bits_10(x) | (expand_bits_10(y) << 1) | (expand_bits_10(z) << 2)
 }
 
-/// O(N) 3-pass 10-bit radix sort on 30-bit Morton Z-curve codes -> returns `(new_to_old, old_to_new)`.
 /// How far along a Hilbert curve through a grid of `bits` bits per axis the cell `(x, y, z)` lies
 /// (Skilling's transform). Cells that follow each other on the curve share a face, so any run of
 /// the curve is one compact piece of space, which a run of a Morton curve is not.
@@ -1432,13 +1432,20 @@ fn hilbert3d(x: u32, y: u32, z: u32, bits: u32) -> u32 {
     along
 }
 
-fn compute_morton_permutation(geom: &GeometryStore, aabb: Aabb) -> (Vec<u32>, Vec<u32>) {
+/// O(N) 3-pass 10-bit radix sort on 30-bit codes of a space-filling curve, Hilbert or Morton
+/// -> returns `(new_to_old, old_to_new)`.
+fn compute_spatial_permutation(geom: &GeometryStore, aabb: Aabb) -> (Vec<u32>, Vec<u32>) {
     let n = geom.vertex_count();
     let ext = aabb.extent();
     let sx = if ext[0] > 1e-12 { 1023.0 / ext[0] } else { 0.0 };
     let sy = if ext[1] > 1e-12 { 1023.0 / ext[1] } else { 0.0 };
     let sz = if ext[2] > 1e-12 { 1023.0 / ext[2] } else { 0.0 };
 
+    // A run of the Hilbert curve is one compact piece of space, where a run of the Morton curve
+    // jumps at every middle plane it crosses: leaves cut from it are smaller, so a brush or a pick
+    // reads fewer of them. The order decides how vertices are numbered, which the thorough dyntopo
+    // refine's results depend on, so that refine keeps the Morton order it always had.
+    let hilbert = crate::remesh::dyntopo_refine() == crate::remesh::DyntopoRefine::Focused;
     let mut pairs: Vec<(u32, u32)> = vec![(0, 0); n];
     let pairs_ptr = pairs.as_mut_ptr() as usize;
     let px_p = geom.px.as_ptr() as usize;
@@ -1454,7 +1461,8 @@ fn compute_morton_permutation(geom: &GeometryStore, aabb: Aabb) -> (Vec<u32>, Ve
                 let qx = ((*px.add(i) - aabb.min[0]) * sx).clamp(0.0, 1023.0) as u32;
                 let qy = ((*py.add(i) - aabb.min[1]) * sy).clamp(0.0, 1023.0) as u32;
                 let qz = ((*pz.add(i) - aabb.min[2]) * sz).clamp(0.0, 1023.0) as u32;
-                *pp.add(i) = (morton3d_10bit(qx, qy, qz), i as u32);
+                let along = if hilbert { hilbert3d(qx, qy, qz, 10) } else { morton3d_10bit(qx, qy, qz) };
+                *pp.add(i) = (along, i as u32);
             }
         }
     });
@@ -1505,6 +1513,35 @@ mod scaling_tests {
             let step: u32 = (0..3).map(|k| pair[0].1[k].abs_diff(pair[1].1[k])).sum();
             assert_eq!(step, 1, "{:?} and {:?} follow each other and must share a face", pair[0].1, pair[1].1);
         }
+    }
+
+    /// A fresh index ordered along the Hilbert curve has smaller leaves than one ordered along the
+    /// Morton curve: brushes at many places of a sphere read fewer leaves and fewer listed triangles.
+    #[test]
+    fn a_fresh_index_in_hilbert_order_lists_fewer_triangles_under_a_brush_than_morton_order() {
+        use crate::remesh::{DyntopoRefine, with_test_refine};
+        let read_by_brushes = |refine| {
+            with_test_refine(refine, || {
+                let mut mesh = crate::primitives::make_icosphere(1.0, 7);
+                mesh.geom.recompute_normals_full();
+                mesh.set_mode(crate::MeshMode::Sculpt);
+                mesh.ensure_pbvh(true);
+                let (mut leaves, mut listed) = (0usize, 0usize);
+                let mut near = Vec::new();
+                for i in 0..200 {
+                    let z = 1.0 - 2.0 * (i as f32 + 0.5) / 200.0;
+                    let (r, turn) = ((1.0 - z * z).sqrt(), i as f32 * 2.399_963);
+                    mesh.pbvh.query_sphere([r * turn.cos(), r * turn.sin(), z], 0.1, &mut near);
+                    leaves += near.len();
+                    listed += near.iter().map(|&l| mesh.pbvh.leaf_tris_slice(l as usize).len()).sum::<usize>();
+                }
+                (leaves, listed)
+            })
+        };
+        let (morton_leaves, morton_listed) = read_by_brushes(DyntopoRefine::Thorough);
+        let (hilbert_leaves, hilbert_listed) = read_by_brushes(DyntopoRefine::Focused);
+        assert!(hilbert_leaves * 100 < morton_leaves * 95, "leaves read: {hilbert_leaves} in Hilbert order, {morton_leaves} in Morton order");
+        assert!(hilbert_listed * 100 < morton_listed * 95, "triangles listed: {hilbert_listed} in Hilbert order, {morton_listed} in Morton order");
     }
 
     /// A pick ray aimed at a point of an edge stops there. The camera is far away and the triangles
