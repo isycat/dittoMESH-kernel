@@ -163,6 +163,25 @@ impl UndoStack {
         self.enforce_budget();
     }
 
+    /// Whether the entry next to undo, or with `redo` the one next to redo, fits only the vertex
+    /// numbering the mesh has now: every kind but a whole copy of the mesh names vertices by number.
+    pub fn next_names_vertices(&self, redo: bool) -> bool {
+        let next = if redo { self.redo.last() } else { self.undo.last() };
+        next.is_some_and(|entry| !matches!(entry, UndoEntry::FullSnapshot { .. }))
+    }
+
+    /// Puts a whole copy of the mesh in place of the entry next to undo, or with `redo` of the one
+    /// next to redo. The copy is the mesh as that entry leaves it.
+    pub fn replace_next_with_snapshot(&mut self, redo: bool, geom: GeometryStore, topo: Option<HalfEdgeMesh>, attrs: AttributeStore) {
+        let stack = if redo { &mut self.redo } else { &mut self.undo };
+        if let Some(entry) = stack.last_mut() {
+            *entry = UndoEntry::FullSnapshot { label: entry.label(), geom, topo, attrs };
+        }
+        if !redo {
+            self.enforce_budget();
+        }
+    }
+
     /// Whether the newest entry holds only the parts of the mesh that a stroke changed.
     pub fn last_is_delta(&self) -> bool {
         matches!(self.undo.last(), Some(UndoEntry::MeshDelta { .. }))

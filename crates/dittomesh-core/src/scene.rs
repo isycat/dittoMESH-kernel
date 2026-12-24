@@ -303,6 +303,9 @@ impl Mesh {
     pub fn ensure_pbvh(&mut self, morton_reorder: bool) {
         if !self.pbvh.valid {
             let do_morton = morton_reorder && !self.multires.is_active();
+            if do_morton && !self.stroke.active {
+                self.keep_history_across_renumbering();
+            }
             self.pbvh.build(
                 &mut self.geom,
                 self.topo.as_mut(),
@@ -314,6 +317,30 @@ impl Mesh {
                 self.dirty.mark_all_dirty(self.geom.vertex_count() as u32);
             }
         }
+    }
+
+    /// Building the spatial index renumbers the vertices, and no step of the history records
+    /// that. A step that puts back positions or parts of arrays names vertices by the numbers they
+    /// had, and would put them on other vertices afterwards. So the step next to undo and the step
+    /// next to redo each become a whole copy of the mesh on their far side: the mesh takes that step
+    /// for real, is copied, and comes back. The steps beyond them follow from those copies.
+    fn keep_history_across_renumbering(&mut self) {
+        for redo in [false, true] {
+            if !self.undo.next_names_vertices(redo) {
+                continue;
+            }
+            let step = |mesh: &mut Self, redo: bool| {
+                let (geom, topo, attrs, pbvh, dirty) = (&mut mesh.geom, &mut mesh.topo, &mut mesh.attrs, &mut mesh.pbvh, &mut mesh.dirty);
+                if redo { mesh.undo.redo(geom, topo, attrs, pbvh, dirty) } else { mesh.undo.undo(geom, topo, attrs, pbvh, dirty) }
+            };
+            if !step(self, redo) {
+                continue;
+            }
+            let far_side = (self.geom.clone_for_undo(), self.topo.clone(), self.attrs.clone_for_undo());
+            step(self, !redo);
+            self.undo.replace_next_with_snapshot(redo, far_side.0, far_side.1, far_side.2);
+        }
+        self.ray_bvh.invalidate();
     }
 
     /// Switches editing mode, lazily preparing the required acceleration structure.

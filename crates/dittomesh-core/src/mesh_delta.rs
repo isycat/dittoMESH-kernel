@@ -626,6 +626,84 @@ mod tests {
         });
     }
 
+    /// What the mesh is, whatever numbers its vertices carry: every triangle as the positions and
+    /// mask values of its corners, in a fixed order.
+    fn shape(mesh: &mut Mesh) -> Vec<[[u32; 4]; 3]> {
+        let mask = mesh.attrs.ensure_sculpt_mask(mesh.geom.vertex_count()).to_vec();
+        let corner = |v: u32| {
+            let v = v as usize;
+            [mesh.geom.px[v].to_bits(), mesh.geom.py[v].to_bits(), mesh.geom.pz[v].to_bits(), mask[v].to_bits()]
+        };
+        let mut triangles: Vec<[[u32; 4]; 3]> = mesh
+            .geom
+            .tri_indices
+            .chunks_exact(3)
+            .map(|t| {
+                let mut corners = [corner(t[0]), corner(t[1]), corner(t[2])];
+                let first = (0..3).min_by_key(|&k| corners[k]).unwrap_or(0);
+                corners.rotate_left(first);
+                corners
+            })
+            .collect();
+        triangles.sort_unstable();
+        triangles
+    }
+
+    /// Building the spatial index again renumbers the vertices, and the app's first call of a
+    /// stroke builds it after an undo or redo that changed the topology. What is left to undo and
+    /// to redo must still give the meshes it gave: it names vertices by the numbers they had.
+    #[test]
+    fn undo_and_redo_survive_the_renumbering_of_a_rebuilt_index() {
+        for refine in [DyntopoRefine::Focused, DyntopoRefine::Thorough] {
+            with_test_refine(refine, || {
+                let mut mesh = sphere_with_attributes();
+                let strokes: [(f32, Option<f32>); 5] = [(0.0, Some(0.02)), (0.1, None), (0.4, Some(0.02)), (0.5, None), (0.9, Some(0.02))];
+                let mut shapes = vec![shape(&mut mesh)];
+                for &(turn, detail) in &strokes {
+                    stroke(&mut mesh, turn, 6, detail, false);
+                    shapes.push(shape(&mut mesh));
+                }
+                // What the app does when a stroke starts, here one that touches nothing.
+                let renumbered = std::cell::Cell::new(0usize);
+                let start_a_stroke = |mesh: &mut Mesh, what: &str| {
+                    let (history, x) = ((mesh.undo.undo_len(), mesh.undo.redo_len()), mesh.geom.px.clone());
+                    let before = shape(mesh);
+                    mesh.set_mode(MeshMode::Sculpt);
+                    mesh.begin_sculpt_stroke(BrushKind::Draw, [0.0, 0.0, 1.0]);
+                    mesh.end_sculpt_stroke();
+                    assert_eq!((mesh.undo.undo_len(), mesh.undo.redo_len()), history, "{what}: the history keeps its steps");
+                    assert!(shape(mesh) == before, "{what}: starting a stroke leaves the mesh as it is");
+                    renumbered.set(renumbered.get() + usize::from(mesh.geom.px != x));
+                    assert_packed_vertices_follow(mesh, what);
+                };
+                for round in 0..2 {
+                    for n in (0..strokes.len()).rev() {
+                        let what = format!("{refine:?}, round {round}, undoing stroke {n}");
+                        assert!(mesh.undo(), "{what}");
+                        assert!(shape(&mut mesh) == shapes[n], "{what} gives the mesh as it was before it");
+                        start_a_stroke(&mut mesh, &what);
+                    }
+                    for n in 0..strokes.len() {
+                        let what = format!("{refine:?}, round {round}, redoing stroke {n}");
+                        assert!(mesh.redo(), "{what}");
+                        assert!(shape(&mut mesh) == shapes[n + 1], "{what} gives the mesh as it was after it");
+                        start_a_stroke(&mut mesh, &what);
+                    }
+                }
+                assert!(renumbered.get() > 0, "the test needs the vertices renumbered between steps of the history");
+                // Sculpting goes on from there, and is undone.
+                assert!(mesh.undo());
+                start_a_stroke(&mut mesh, "before a new stroke");
+                stroke(&mut mesh, 1.3, 4, Some(0.02), false);
+                assert_eq!(mesh.undo.redo_len(), 0);
+                assert!(mesh.undo());
+                assert!(shape(&mut mesh) == shapes[strokes.len() - 1], "a stroke after that is undone to the mesh it found");
+                assert!(mesh.undo());
+                assert!(shape(&mut mesh) == shapes[strokes.len() - 2], "and so is the one before it");
+            });
+        }
+    }
+
     #[test]
     fn the_second_dyntopo_stroke_starts_from_the_kept_copy() {
         with_test_refine(DyntopoRefine::Focused, || {

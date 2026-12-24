@@ -85,5 +85,15 @@ fn main() {
     let t = Instant::now();
     let redone = mesh.redo();
     println!("  redo                      {:.2} ms ({redone})", ms(t));
+    // An undo that changed the topology leaves the spatial index to be built again when the next
+    // stroke starts, and what is left to undo and redo is made to fit the new vertex numbers.
+    let undone = mesh.undo();
+    let t = Instant::now();
+    mesh.set_mode(MeshMode::Sculpt);
+    println!("  set mode after an undo    {:.2} ms ({undone})", ms(t));
+    println!(
+        "  held to undo and redo after it  {:.1} MiB",
+        mesh.undo.held_bytes() as f64 / (1024.0 * 1024.0)
+    );
     println!("  {} vertices and {} triangles at the end", mesh.geom.vertex_count(), mesh.geom.tri_count());
 }
