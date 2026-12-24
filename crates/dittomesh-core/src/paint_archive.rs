@@ -1,27 +1,48 @@
 //! Portable material stack archive. No native layouts, pointers, caches or history are serialized.
 //! All numbers are little endian. Texture runs compare bit patterns to preserve HDR and signed zero.
+//!
+//! Archives are written as version 2, `DMPAINT2`. Version 1 stored four numbers for every texel of every texture, and
+//! the brush images of every stroke once more; it is still read.
 
 use super::*;
 use crate::material_graph::{
     GraphGradientKind, GraphMathOp, GraphNodeOp, PixelOp, ShapeKind, VoronoiMode, WeaveOutput, WeavePattern,
 };
 use crate::sculpt_b5_ext::TextureMappingMode;
-use crate::tiled_tex::widen;
+use crate::baked_map::Texels;
 use std::sync::Arc;
 
-const MAGIC: &[u8; 8] = b"DMPAINT1";
+const MAGIC_1: &[u8; 8] = b"DMPAINT1";
+const MAGIC: &[u8; 8] = b"DMPAINT2";
 type Result<T> = std::result::Result<T, &'static str>;
 const INVALID: &str = "Invalid material stack archive";
 const LARGE: &str = "Paint archive exceeds memory budget";
-const MAX_PIXELS: usize = 8192 * 8192;
+/// Ten by four tiles of 4096 texels, the most that a stack can have.
+const MAX_WIDTH: u32 = 40960;
+const MAX_HEIGHT: u32 = 16384;
+const MAX_PIXELS: usize = MAX_WIDTH as usize * MAX_HEIGHT as usize;
+/// The memory that reading an archive may take.
+const BUDGET: u64 = if cfg!(target_pointer_width = "32") { 3584 << 20 } else { 64 << 30 };
+/// Bytes per texel that a stack needs besides its layers.
+const COMPOSITE_BYTES: usize = 56;
 
 struct Reader<'a> {
     bytes: &'a [u8],
     budget: usize,
     depth: usize,
+    version: u8,
+    seen_maps: Seen<'a, PbrTextureSet>,
+    seen_alphas: Seen<'a, BrushTextureStamp>,
 }
 
+/// The images read so far, with the bytes that each was read from.
+type Seen<'a, T> = Vec<(&'a [u8], Arc<T>)>;
+
 impl<'a> Reader<'a> {
+    fn new(bytes: &'a [u8], version: u8) -> Self {
+        let budget = usize::try_from(BUDGET).unwrap_or(usize::MAX);
+        Self { bytes, budget, depth: 0, version, seen_maps: Vec::new(), seen_alphas: Vec::new() }
+    }
     fn take(&mut self, n: usize) -> Result<&'a [u8]> {
         let (head, tail) = self.bytes.split_at_checked(n).ok_or(INVALID)?;
         self.bytes = tail;
@@ -52,6 +73,10 @@ impl<'a> Reader<'a> {
 trait Codec: Sized {
     fn put(&self, out: &mut Vec<u8>);
     fn get(r: &mut Reader<'_>) -> Result<Self>;
+    /// Where the reader keeps values of this type, if equal ones share memory.
+    fn seen<'r, 'a>(_: &'r mut Reader<'a>) -> Option<&'r mut Seen<'a, Self>> {
+        None
+    }
 }
 
 macro_rules! number {
@@ -69,6 +94,7 @@ macro_rules! number {
     };
 }
 number!(u8);
+number!(u16);
 number!(i32);
 number!(u32);
 number!(f32);
@@ -128,7 +154,19 @@ impl<T: Codec> Codec for Arc<T> {
         (**self).put(out)
     }
     fn get(r: &mut Reader<'_>) -> Result<Self> {
-        Ok(Arc::new(T::get(r)?))
+        let bytes = r.bytes;
+        // The same bytes always read as the same value, and tell their own length.
+        let known = T::seen(r).and_then(|seen| seen.iter().find(|(known, _)| bytes.starts_with(known)).cloned());
+        if let Some((known, value)) = known {
+            r.take(known.len())?;
+            return Ok(value);
+        }
+        let value = Arc::new(T::get(r)?);
+        let used = &bytes[..bytes.len() - r.bytes.len()];
+        if let Some(seen) = T::seen(r) {
+            seen.push((used, Arc::clone(&value)));
+        }
+        Ok(value)
     }
 }
 impl<A: Codec, B: Codec> Codec for (A, B) {
@@ -140,20 +178,26 @@ impl<A: Codec, B: Codec> Codec for (A, B) {
         Ok((A::get(r)?, B::get(r)?))
     }
 }
-impl<const N: usize> Codec for [f32; N] {
-    fn put(&self, out: &mut Vec<u8>) {
-        for x in self {
-            x.put(out)
+macro_rules! numbers {
+    ($t:ty) => {
+        impl<const N: usize> Codec for [$t; N] {
+            fn put(&self, out: &mut Vec<u8>) {
+                for x in self {
+                    x.put(out)
+                }
+            }
+            fn get(r: &mut Reader<'_>) -> Result<Self> {
+                let mut v = [<$t>::default(); N];
+                for x in &mut v {
+                    *x = Codec::get(r)?;
+                }
+                Ok(v)
+            }
         }
-    }
-    fn get(r: &mut Reader<'_>) -> Result<Self> {
-        let mut v = [0.; N];
-        for x in &mut v {
-            *x = f32::get(r)?;
-        }
-        Ok(v)
-    }
+    };
 }
+numbers!(f32);
+numbers!(u16);
 impl<T: Codec> Codec for Vec<T> {
     fn put(&self, out: &mut Vec<u8>) {
         self.len().put(out);
@@ -194,7 +238,7 @@ impl<T: Codec> Codec for BTreeMap<String, T> {
     }
 }
 
-// Tags and record field order are part of DMPAINT1. Do not reuse or reorder them.
+// Tags and record field order are part of both versions. Do not reuse or reorder them.
 macro_rules! tagged {
     ($name:ident { $($tag:literal => $variant:ident $( { $($field:ident),* } )? $(($inner:ident))? ,)* }) => {
         impl Codec for $name {
@@ -233,9 +277,9 @@ impl Codec for PbrTextureSet {
         self.metallic.put(out);
         self.roughness.put(out);
         self.height.put(out);
-        put_tex_or_default(&self.normal, PbrTextureSet::DEFAULT_NORMAL, out);
-        put_tex_or_default(&self.ao, PbrTextureSet::DEFAULT_AO, out);
-        put_tex_or_default(&self.emissive, PbrTextureSet::DEFAULT_EMISSIVE, out);
+        self.normal.put(out);
+        self.ao.put(out);
+        self.emissive.put(out);
         self.custom.put(out);
     }
     fn get(r: &mut Reader<'_>) -> Result<Self> {
@@ -252,6 +296,9 @@ impl Codec for PbrTextureSet {
             })
         })
     }
+    fn seen<'r, 'a>(r: &'r mut Reader<'a>) -> Option<&'r mut Seen<'a, Self>> {
+        Some(&mut r.seen_maps)
+    }
 }
 
 impl Codec for PaintChannels {
@@ -260,9 +307,9 @@ impl Codec for PaintChannels {
         self.metallic.put(out);
         self.roughness.put(out);
         self.height.put(out);
-        put_tiled_or_default(&self.normal, PbrTextureSet::DEFAULT_NORMAL, out);
-        put_tiled_or_default(&self.ao, PbrTextureSet::DEFAULT_AO, out);
-        put_tiled_or_default(&self.emissive, PbrTextureSet::DEFAULT_EMISSIVE, out);
+        self.normal.put(out);
+        self.ao.put(out);
+        self.emissive.put(out);
         self.custom.put(out);
     }
     fn get(r: &mut Reader<'_>) -> Result<Self> {
@@ -412,7 +459,7 @@ impl Codec for PackedPbrMaps {
             if !present {
                 return Ok(Vec::new());
             }
-            r.charge(len * 4)?;
+            r.charge(len.saturating_mul(4))?;
             Ok(r.take(len * 4)?.chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect())
         };
         Ok(Self { width, height, base: map(true)?, aorm: map(present & 1 != 0)?, emissive: map(present & 2 != 0)? })
@@ -726,92 +773,172 @@ tagged!(GraphMathOp {
 });
 fn pixels(width: u32, height: u32) -> Result<usize> {
     let n = (width as usize).checked_mul(height as usize).ok_or(LARGE)?;
-    if n == 0 || n > MAX_PIXELS || width > 20480 || height > 8192 {
+    if n == 0 || n > MAX_PIXELS || width > MAX_WIDTH || height > MAX_HEIGHT {
         return Err(INVALID);
     }
     Ok(n)
 }
 
-fn put_tex_or_default(tex: &Tex2D, default_fill: [f32; 4], out: &mut Vec<u8>) {
-    if tex.data.is_empty() {
-        tex.width.put(out);
-        tex.height.put(out);
-        let len = (tex.width as usize) * (tex.height as usize);
-        len.put(out);
-        default_fill.put(out);
-    } else {
-        tex.put(out);
+/// A texel whose bits tell whether it is the same as the one before it.
+trait Texel: Codec + Copy {
+    const NUMBERS: usize;
+    fn same(self, other: Self) -> bool;
+}
+impl<const N: usize> Texel for [f32; N] {
+    const NUMBERS: usize = N;
+    fn same(self, other: Self) -> bool {
+        self.map(f32::to_bits) == other.map(f32::to_bits)
+    }
+}
+impl<const N: usize> Texel for [u16; N] {
+    const NUMBERS: usize = N.div_ceil(2);
+    fn same(self, other: Self) -> bool {
+        self == other
+    }
+}
+
+/// Texels as packets. The first bit of a packet's head tells whether it holds one texel to repeat or a list, and the
+/// other bits for how many texels it stands.
+fn put_packets<T: Texel>(texels: &[T], out: &mut Vec<u8>) {
+    let list = |texels: &[T], out: &mut Vec<u8>| {
+        if !texels.is_empty() {
+            (texels.len() << 1 | 1).put(out);
+            texels.iter().for_each(|px| px.put(out));
+        }
+    };
+    let (mut listed, mut at) = (0, 0);
+    while at < texels.len() {
+        let run = texels[at..].iter().take_while(|px| px.same(texels[at])).count();
+        // A run also splits the list around it, which takes another head.
+        if run * T::NUMBERS > T::NUMBERS + 2 {
+            list(&texels[listed..at], out);
+            (run << 1).put(out);
+            texels[at].put(out);
+            listed = at + run;
+        }
+        at += run;
+    }
+    list(&texels[listed..], out);
+}
+
+/// Reads the packets of `len` texels. `write` gets the index of the first one, how many there are, and their value.
+fn get_packets<T: Texel>(r: &mut Reader<'_>, len: usize, mut write: impl FnMut(&mut Reader<'_>, usize, usize, T) -> Result<()>) -> Result<()> {
+    let mut at = 0;
+    while at < len {
+        let head = usize::get(r)?;
+        let n = head >> 1;
+        if n == 0 || n > len - at {
+            return Err(INVALID);
+        }
+        if head & 1 == 0 {
+            let value = T::get(r)?;
+            write(r, at, n, value)?;
+        } else {
+            for i in at..at + n {
+                let value = T::get(r)?;
+                write(r, i, 1, value)?;
+            }
+        }
+        at += n;
+    }
+    Ok(())
+}
+
+fn get_texels<T: Texel>(r: &mut Reader<'_>, len: usize) -> Result<Vec<T>> {
+    r.charge(len.saturating_mul(size_of::<T>()))?;
+    let mut data = Vec::new();
+    data.try_reserve_exact(len).map_err(|_| LARGE)?;
+    get_packets(r, len, |_, _, n, value| {
+        data.resize(data.len() + n, value);
+        Ok(())
+    })?;
+    Ok(data)
+}
+
+/// How many numbers a texture keeps for each texel: 1 for a gray, 3 for opaque colors. 0 is a texture without texels.
+fn numbers_needed(tex: &Tex2D) -> u8 {
+    let opaque = tex.data.iter().all(|px| px[3].to_bits() == 1f32.to_bits());
+    let gray = || tex.data.iter().all(|px| px[1].to_bits() == px[0].to_bits() && px[2].to_bits() == px[0].to_bits());
+    match opaque {
+        _ if tex.data.is_empty() => 0,
+        true if gray() => 1,
+        true => 3,
+        false => 4,
     }
 }
 
 impl Codec for Tex2D {
     fn put(&self, out: &mut Vec<u8>) {
+        fn part<const N: usize>(tex: &Tex2D, out: &mut Vec<u8>) {
+            let texels: Vec<[f32; N]> = tex.data.iter().map(|px| std::array::from_fn(|k| px[k])).collect();
+            put_packets(&texels, out);
+        }
         self.width.put(out);
         self.height.put(out);
-        let mut data = self.data.as_slice();
-        while let Some(first) = data.first() {
-            let bits = first.map(f32::to_bits);
-            let len = data
-                .iter()
-                .take_while(|px| px.map(f32::to_bits) == bits)
-                .count();
-            len.put(out);
-            first.put(out);
-            data = &data[len..];
+        let numbers = numbers_needed(self);
+        numbers.put(out);
+        match numbers {
+            0 => {}
+            1 => part::<1>(self, out),
+            3 => part::<3>(self, out),
+            _ => put_packets(&self.data, out),
         }
     }
     fn get(r: &mut Reader<'_>) -> Result<Self> {
+        fn part<const N: usize>(r: &mut Reader<'_>, len: usize, widen: impl Fn([f32; N]) -> [f32; 4]) -> Result<Vec<[f32; 4]>> {
+            r.charge(len.saturating_mul(16))?;
+            let mut data = Vec::new();
+            data.try_reserve_exact(len).map_err(|_| LARGE)?;
+            get_packets(r, len, |_, _, n, value| {
+                data.resize(data.len() + n, widen(value));
+                Ok(())
+            })?;
+            Ok(data)
+        }
         let width = u32::get(r)?;
         let height = u32::get(r)?;
         let len = pixels(width, height)?;
-        r.charge(len * 16)?;
-        let mut data = Vec::new();
-        data.try_reserve_exact(len).map_err(|_| LARGE)?;
-        while data.len() < len {
-            let n = usize::get(r)?;
-            if n == 0 || n > len - data.len() {
-                return Err(INVALID);
-            }
-            let color = Codec::get(r)?;
-            data.resize(data.len() + n, color);
+        if r.version == 1 {
+            return Ok(Self { width, height, data: get_colors_1(r, len)? });
         }
-        Ok(Self {
-            width,
-            height,
-            data,
-        })
-    }
-}
-/// Same bytes as for a [`Tex2D`] with the same colors.
-impl<const N: usize> Codec for TiledTex<N> {
-    fn put(&self, out: &mut Vec<u8>) {
-        put_tiles(self, out);
-    }
-    fn get(r: &mut Reader<'_>) -> Result<Self> {
-        get_tiled(r, None)
+        let data = match u8::get(r)? {
+            0 => Vec::new(),
+            1 => part(r, len, |[v]| [v, v, v, 1.0])?,
+            3 => part(r, len, |[x, y, z]| [x, y, z, 1.0])?,
+            4 => part(r, len, |color| color)?,
+            _ => return Err(INVALID),
+        };
+        Ok(Self { width, height, data })
     }
 }
 
-fn put_tiles<const N: usize>(tex: &TiledTex<N>, out: &mut Vec<u8>) {
-    tex.width.put(out);
-    tex.height.put(out);
-    let mut run: Option<(usize, [f32; N])> = None;
-    tex.for_each_span(|span| {
-        for &px in span {
-            match &mut run {
-                Some((len, texel)) if texel.map(f32::to_bits) == px.map(f32::to_bits) => *len += 1,
-                _ => {
-                    if let Some((len, texel)) = run.replace((1, px)) {
-                        len.put(out);
-                        widen(texel).put(out);
-                    }
-                }
-            }
+fn get_colors_1(r: &mut Reader<'_>, len: usize) -> Result<Vec<[f32; 4]>> {
+    r.charge(len.saturating_mul(16))?;
+    let mut data = Vec::new();
+    data.try_reserve_exact(len).map_err(|_| LARGE)?;
+    while data.len() < len {
+        let n = usize::get(r)?;
+        if n == 0 || n > len - data.len() {
+            return Err(INVALID);
         }
-    });
-    if let Some((len, texel)) = run {
-        len.put(out);
-        widen(texel).put(out);
+        let color = Codec::get(r)?;
+        data.resize(data.len() + n, color);
+    }
+    Ok(data)
+}
+
+impl<const N: usize> Codec for TiledTex<N> {
+    fn put(&self, out: &mut Vec<u8>) {
+        self.width.put(out);
+        self.height.put(out);
+        out.push(if self.is_empty() { 0 } else { N as u8 });
+        if !self.is_empty() {
+            self.blank_value().put(out);
+            put_packets(&self.to_texture().data, out);
+        }
+    }
+    fn get(r: &mut Reader<'_>) -> Result<Self> {
+        get_tiled(r, None)
     }
 }
 
@@ -819,10 +946,29 @@ fn put_tiles<const N: usize>(tex: &TiledTex<N>, out: &mut Vec<u8>) {
 fn get_tiled<const N: usize>(r: &mut Reader<'_>, blank: Option<[f32; N]>) -> Result<TiledTex<N>> {
     let width = u32::get(r)?;
     let height = u32::get(r)?;
-    get_tiles(r, width, height, blank)
+    if r.version == 1 { get_tiles_1(r, width, height, blank) } else { get_tiles(r, width, height) }
 }
 
-fn get_tiles<const N: usize>(
+fn get_tiles<const N: usize>(r: &mut Reader<'_>, width: u32, height: u32) -> Result<TiledTex<N>> {
+    let len = pixels(width, height)?;
+    match u8::get(r)? {
+        0 => return Ok(TiledTex::empty(width, height)),
+        n if usize::from(n) == N => {}
+        _ => return Err(INVALID),
+    }
+    let blank = <[f32; N]>::get(r)?;
+    let mut tex = TiledTex::new(width, height, blank);
+    get_packets(r, len, |r, at, n, value: [f32; N]| {
+        if value.same(blank) {
+            return Ok(());
+        }
+        let new_tiles = tex.write_run(at, n, value);
+        r.charge(new_tiles * size_of::<Tile<N>>())
+    })?;
+    Ok(tex)
+}
+
+fn get_tiles_1<const N: usize>(
     r: &mut Reader<'_>,
     width: u32,
     height: u32,
@@ -847,20 +993,12 @@ fn get_tiles<const N: usize>(
     tex.ok_or(INVALID)
 }
 
-fn put_tiled_or_default<const N: usize>(tex: &TiledTex<N>, default_fill: [f32; 4], out: &mut Vec<u8>) {
-    if tex.is_empty() {
-        tex.width.put(out);
-        tex.height.put(out);
-        ((tex.width as usize) * (tex.height as usize)).put(out);
-        default_fill.put(out);
-    } else {
-        tex.put(out);
-    }
-}
-
 fn get_tiled_or_lazy<const N: usize>(r: &mut Reader<'_>, default_fill: [f32; 4]) -> Result<TiledTex<N>> {
     let width = u32::get(r)?;
     let height = u32::get(r)?;
+    if r.version != 1 {
+        return get_tiles(r, width, height);
+    }
     let len = pixels(width, height)?;
     let mut ahead = r.bytes;
     let (Some((n, rest)), true) = (ahead.split_at_checked(4), ahead.len() >= 20) else { return Err(INVALID) };
@@ -871,7 +1009,57 @@ fn get_tiled_or_lazy<const N: usize>(r: &mut Reader<'_>, default_fill: [f32; 4])
         r.take(20)?;
         return Ok(TiledTex::empty(width, height));
     }
-    get_tiles(r, width, height, None)
+    get_tiles_1(r, width, height, None)
+}
+
+impl Codec for BakedMap {
+    fn put(&self, out: &mut Vec<u8>) {
+        self.width.put(out);
+        self.height.put(out);
+        match self.texels() {
+            Texels::Even(color) => {
+                out.push(0);
+                color.put(out);
+            }
+            Texels::Gray(data, alpha) => {
+                out.push(1);
+                alpha.put(out);
+                put_packets(data, out);
+            }
+            Texels::Color(data, alpha) => {
+                out.push(2);
+                alpha.put(out);
+                put_packets(data, out);
+            }
+            Texels::Full(data) => {
+                out.push(3);
+                put_packets(data, out);
+            }
+            Texels::Wide(data) => {
+                out.push(4);
+                put_packets(data, out);
+            }
+        }
+    }
+    fn get(r: &mut Reader<'_>) -> Result<Self> {
+        if r.version == 1 {
+            return Ok(Tex2D::get(r)?.into());
+        }
+        let width = u32::get(r)?;
+        let height = u32::get(r)?;
+        let len = pixels(width, height)?;
+        let texels = match u8::get(r)? {
+            0 => Texels::Even(Codec::get(r)?),
+            kind @ (1 | 2) => {
+                let alpha = f32::get(r)?;
+                if kind == 1 { Texels::Gray(get_texels(r, len)?, alpha) } else { Texels::Color(get_texels(r, len)?, alpha) }
+            }
+            3 => Texels::Full(get_texels(r, len)?),
+            4 => Texels::Wide(get_texels(r, len)?),
+            _ => return Err(INVALID),
+        };
+        Ok(Self::from_texels(width, height, texels))
+    }
 }
 
 impl Codec for BrushTextureStamp {
@@ -903,7 +1091,77 @@ impl Codec for BrushTextureStamp {
             mid_level: Codec::get(r)?,
         })
     }
+    fn seen<'r, 'a>(r: &'r mut Reader<'a>) -> Option<&'r mut Seen<'a, Self>> {
+        Some(&mut r.seen_alphas)
+    }
 }
+
+/// Stands for no image in the lists that [`put_images`] returns.
+const NO_IMAGE: u32 = u32::MAX;
+
+/// Stores each distinct image once, and returns the place of every one of `images`.
+fn put_images<'a, T: Codec + 'a>(images: impl Iterator<Item = Option<&'a Arc<T>>>, out: &mut Vec<u8>) -> Vec<u32> {
+    let mut places = HashMap::new();
+    let mut stored: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut bytes = Vec::new();
+    let of_images = images
+        .map(|image| {
+            let Some(image) = image else { return NO_IMAGE };
+            *places.entry(Arc::as_ptr(image)).or_insert_with(|| {
+                let start = bytes.len();
+                image.put(&mut bytes);
+                if let Some(place) = stored.iter().position(|other| bytes[other.clone()] == bytes[start..]) {
+                    bytes.truncate(start);
+                    return place as u32;
+                }
+                stored.push(start..bytes.len());
+                stored.len() as u32 - 1
+            })
+        })
+        .collect();
+    stored.len().put(out);
+    out.append(&mut bytes);
+    of_images
+}
+
+fn image_at<T>(images: &[Arc<T>], place: u32) -> Result<Option<Arc<T>>> {
+    if place == NO_IMAGE {
+        return Ok(None);
+    }
+    images.get(place as usize).cloned().map(Some).ok_or(INVALID)
+}
+
+fn put_strokes(strokes: &[RecordedPaintStroke], out: &mut Vec<u8>) {
+    let maps = put_images(strokes.iter().map(|stroke| stroke.maps.as_ref()), out);
+    let alphas = put_images(strokes.iter().map(|stroke| stroke.brush_alpha.as_ref()), out);
+    strokes.len().put(out);
+    for ((stroke, maps), alpha) in strokes.iter().zip(maps).zip(alphas) {
+        RecordedPaintStroke { maps: None, brush_alpha: None, ..stroke.clone() }.put(out);
+        maps.put(out);
+        alpha.put(out);
+        stroke.continues.put(out);
+    }
+}
+
+fn get_strokes(r: &mut Reader<'_>) -> Result<Vec<RecordedPaintStroke>> {
+    if r.version == 1 {
+        return Codec::get(r);
+    }
+    let maps = Vec::<Arc<PbrTextureSet>>::get(r)?;
+    let alphas = Vec::<Arc<BrushTextureStamp>>::get(r)?;
+    let count = r.count()?;
+    r.charge(count * size_of::<RecordedPaintStroke>())?;
+    (0..count)
+        .map(|i| {
+            let mut stroke = RecordedPaintStroke::get(r)?;
+            stroke.maps = image_at(&maps, Codec::get(r)?)?;
+            stroke.brush_alpha = image_at(&alphas, Codec::get(r)?)?;
+            stroke.continues = Codec::get(r)?;
+            if stroke.continues && i == 0 { Err(INVALID) } else { Ok(stroke) }
+        })
+        .collect()
+}
+
 impl Codec for MaterialGraph {
     fn put(&self, out: &mut Vec<u8>) {
         self.name.put(out);
@@ -1021,44 +1279,25 @@ impl MaterialLayerStack {
         self.height_normal_strength.put(out);
         self.custom_channels.put(out);
         self.layers.put(out);
-        // A record that continues a stroke shares the brush images of the one before it, which are stored only once.
-        self.recorded_strokes.len().put(out);
-        for stroke in &self.recorded_strokes {
-            if stroke.continues {
-                RecordedPaintStroke { maps: None, brush_alpha: None, ..stroke.clone() }.put(out);
-            } else {
-                stroke.put(out);
-            }
-        }
+        put_strokes(&self.recorded_strokes, out);
         // Keep baked maps verbatim. Their generation may depend on a mesh no longer present.
         let mut maps: Vec<_> = self.mesh_maps.iter().collect();
         maps.sort_by_key(|(kind, _)| **kind as u32);
         maps.len().put(out);
         for (kind, map) in maps {
             kind.put(out);
-            map.to_tex2d().put(out);
-        }
-        // Archives without divided strokes end here, as all did before strokes could be divided.
-        let continued: Vec<usize> = (0..self.recorded_strokes.len()).filter(|&i| self.recorded_strokes[i].continues).collect();
-        if !continued.is_empty() {
-            continued.put(out);
+            map.put(out);
         }
         bytes
     }
 
     pub fn from_archive(bytes: &[u8]) -> Result<Self> {
-        let r = &mut Reader {
-            bytes,
-            depth: 0,
-            budget: if cfg!(target_arch = "wasm32") {
-                1536 * 1024 * 1024
-            } else {
-                usize::try_from(8_589_934_592u64).unwrap_or(usize::MAX)
-            },
+        let version = match bytes.split_first_chunk() {
+            Some((MAGIC_1, _)) => 1,
+            Some((MAGIC, _)) => 2,
+            _ => return Err(INVALID),
         };
-        if r.take(8)? != MAGIC {
-            return Err(INVALID);
-        }
+        let r = &mut Reader::new(&bytes[MAGIC.len()..], version);
         let width = u32::get(r)?;
         let height = u32::get(r)?;
         let cols = u32::get(r)?;
@@ -1070,7 +1309,10 @@ impl MaterialLayerStack {
         {
             return Err(INVALID);
         }
-        r.charge(pixels(width, height)?.checked_mul(128).ok_or(LARGE)?)?;
+        let composite = pixels(width, height)?.checked_mul(COMPOSITE_BYTES).ok_or(LARGE)?;
+        r.charge(composite)?;
+        // Creating the stack ends the program if there is no memory for it, so ask first.
+        Vec::<u8>::new().try_reserve_exact(composite).map_err(|_| LARGE)?;
         let next = u32::get(r)?;
         if next == 0 || next == u32::MAX {
             return Err(INVALID);
@@ -1087,7 +1329,7 @@ impl MaterialLayerStack {
         let custom_channels = Codec::get(r)?;
         let layers = Vec::<MaterialLayer>::get(r)?;
         check_layers(&layers, width, height, next)?;
-        let mut recorded_strokes = Vec::<RecordedPaintStroke>::get(r)?;
+        let mut recorded_strokes = get_strokes(r)?;
         for s in &recorded_strokes {
             if let Some(m) = &s.maps {
                 check_maps(&**m, m.base_color.width, m.base_color.height)?;
@@ -1100,12 +1342,13 @@ impl MaterialLayerStack {
         let mut mesh_maps = HashMap::new();
         for _ in 0..count {
             let kind = MeshMapKind::get(r)?;
-            let map = Tex2D::get(r)?;
-            if (map.width, map.height) != (width, height) || mesh_maps.insert(kind, map.into()).is_some() {
+            let map = BakedMap::get(r)?;
+            if (map.width, map.height) != (width, height) || mesh_maps.insert(kind, map).is_some() {
                 return Err(INVALID);
             }
         }
-        if !r.bytes.is_empty() {
+        // Version 1 lists the records that go on with the stroke before them at the end, and stores no images for them.
+        if version == 1 && !r.bytes.is_empty() {
             for i in Vec::<usize>::get(r)? {
                 let before = i.checked_sub(1).and_then(|before| recorded_strokes.get(before)).ok_or(INVALID)?;
                 let (maps, brush_alpha) = (before.maps.clone(), before.brush_alpha.clone());
@@ -1186,19 +1429,106 @@ mod tests {
         assert!(MaterialLayerStack::from_archive(&invalid).is_err());
     }
 
+    fn sample() -> MaterialLayerStack {
+        let mut stack = MaterialLayerStack::new_udim(16, 8, 2, 1);
+        let id = stack.add_fill_layer("Metal", [1.1, 0.2, 0.3, 1.0], 0.4, 0.5, 0.6);
+        let paint = stack.add_paint_layer("Paint");
+        stack.get_layer_mut(id).unwrap().mask = MaskStack::black(32, 8);
+        if let MaterialLayerKind::Paint { channels, paint_alpha } = &mut stack.get_layer_mut(paint).unwrap().kind {
+            Arc::make_mut(channels).base_color.data[3] = [0.8, -0.0, 7.5, 1.];
+            Arc::make_mut(paint_alpha).data[3] = [1.; 4];
+        }
+        let mut occlusion = Tex2D::new(32, 8, [0.0, 0.0, 0.0, 1.0]);
+        occlusion.data.iter_mut().enumerate().for_each(|(i, px)| *px = [i as f32 / 256.0, i as f32 / 256.0, i as f32 / 256.0, 1.0]);
+        stack.mesh_maps.insert(MeshMapKind::AmbientOcclusion, occlusion.into());
+        let alpha = Arc::new(BrushTextureStamp {
+            width: 4, height: 2, data: (0..8).map(|i| i as f32 / 8.0).collect(),
+            mapping: TextureMappingMode::Tiled, angle: 0.5, scale: [1.0; 2], offset: [0.0; 2], mid_level: 0.25,
+        });
+        let maps = Arc::new(PbrTextureSet::new(4, 4));
+        for (layer_id, continues) in [(paint, false), (paint, true), (paint, false)] {
+            stack.recorded_strokes.push(RecordedPaintStroke {
+                layer_id, brush: Default::default(), hardness: 0.5, alignment: BrushAlignment::Uv, tiling: 2.0,
+                sym_origin: [0.0; 3], radial_count: 1, radial_axis: 2, eraser: false, face_group: None,
+                brush_alpha: Some(alpha.clone()), brush_angle_rad: 0.1, maps: Some(maps.clone()), dabs: Vec::new(), continues,
+            });
+        }
+        stack
+    }
+
+    /// `paint-v1.bin` is what the last version that wrote `DMPAINT1` made of [`sample`].
     #[test]
-    fn a_mask_is_stored_like_a_gray_texture() {
+    fn a_version_1_archive_still_opens() {
+        let old = include_bytes!("fixtures/paint-v1.bin");
+        assert!(old.starts_with(MAGIC_1));
+        let stack = MaterialLayerStack::from_archive(old).unwrap();
+        assert_eq!(stack.to_archive(), MaterialLayerStack::from_archive(&sample().to_archive()).unwrap().to_archive());
+        let [first, second, third] = &stack.recorded_strokes[..] else { panic!("three strokes") };
+        assert!(second.continues && !third.continues);
+        for other in [second, third] {
+            assert!(Arc::ptr_eq(first.maps.as_ref().unwrap(), other.maps.as_ref().unwrap()));
+            assert!(Arc::ptr_eq(first.brush_alpha.as_ref().unwrap(), other.brush_alpha.as_ref().unwrap()));
+        }
+        for n in 0..old.len() {
+            assert!(MaterialLayerStack::from_archive(&old[..n]).is_err() || n + 8 == old.len());
+        }
+    }
+
+    #[test]
+    fn strokes_store_their_images_once() {
+        let mut stack = sample();
+        let once = stack.to_archive().len();
+        let mut again = stack.recorded_strokes[0].clone();
+        // Equal images count as one, even if each stroke loaded its own.
+        again.maps = again.maps.map(|maps| Arc::new((*maps).clone()));
+        again.brush_alpha = again.brush_alpha.map(|alpha| Arc::new((*alpha).clone()));
+        stack.recorded_strokes.extend(std::iter::repeat_n(again, 50));
+        let bytes = stack.to_archive();
+        assert!(bytes.len() < once + 50 * 250, "{} from {once}", bytes.len());
+        let loaded = MaterialLayerStack::from_archive(&bytes).unwrap();
+        assert_eq!(loaded.recorded_strokes.len(), 53);
+        assert!(Arc::ptr_eq(loaded.recorded_strokes[0].maps.as_ref().unwrap(), loaded.recorded_strokes[52].maps.as_ref().unwrap()));
+        assert_eq!(loaded.to_archive(), bytes);
+    }
+
+    #[test]
+    fn forty_tiles_of_the_largest_size_fit() {
+        assert_eq!(pixels(4096 * 10, 4096 * 4), Ok(MAX_PIXELS));
+        assert!(MAX_PIXELS * COMPOSITE_BYTES < 64 << 30);
+        assert!(pixels(4096 * 10 + 1, 4096).is_err());
+    }
+
+    #[test]
+    fn textures_come_back_bit_by_bit_and_take_only_the_numbers_they_need() {
+        fn same(tex: Tex2D, bytes_per_texel: usize) {
+            let mut bytes = Vec::new();
+            tex.put(&mut bytes);
+            assert!(bytes.len() <= 9 + 4 + 16 + tex.data.len() * bytes_per_texel, "{}", bytes.len());
+            let copy = Tex2D::get(&mut Reader::new(&bytes, 2)).unwrap();
+            assert_eq!((copy.width, copy.height), (tex.width, tex.height));
+            let bits = |tex: &Tex2D| tex.data.iter().map(|px| px.map(f32::to_bits)).collect::<Vec<_>>();
+            assert_eq!(bits(&copy), bits(&tex));
+        }
+        let of = |texel: fn(f32) -> [f32; 4]| {
+            let mut tex = Tex2D::new(70, 9, [0.0; 4]);
+            tex.data.iter_mut().enumerate().for_each(|(i, px)| *px = texel((i / 3) as f32));
+            tex
+        };
+        same(of(|v| [v, v, v, 1.0]), 4);
+        same(of(|v| [v, -0.0, 2.0, 1.0]), 6);
+        same(of(|v| [v, 0.0, f32::NAN, v]), 8);
+        same(Tex2D::new(70, 9, [0.25; 4]), 0);
+        same(Tex2D::empty(70, 9), 0);
+
         let mut mask = TiledTex::new(130, 70, [0.0]);
-        let mut gray = Tex2D::new(130, 70, [0.0, 0.0, 0.0, 1.0]);
         for (texel, value) in [(5, 0.25), (6, 0.25), (129, 1.0), (9000, -0.0)] {
             mask.data[texel] = [value];
-            gray.data[texel] = [value, value, value, 1.0];
         }
-        let (mut bytes, mut expected) = (Vec::new(), Vec::new());
+        let mut bytes = Vec::new();
         mask.put(&mut bytes);
-        gray.put(&mut expected);
-        assert_eq!(bytes, expected);
-        let copy = <TiledTex<1>>::get(&mut Reader { bytes: &bytes, budget: usize::MAX, depth: 0 }).unwrap();
-        assert_eq!(copy.to_texture().data, mask.to_texture().data);
+        assert!(bytes.len() < 100);
+        let copy = <TiledTex<1>>::get(&mut Reader::new(&bytes, 2)).unwrap();
+        assert_eq!(copy.painted_tile_count(), mask.painted_tile_count());
+        assert!((0..130 * 70).all(|i| copy.data[i][0].to_bits() == mask.data[i][0].to_bits()));
     }
 }

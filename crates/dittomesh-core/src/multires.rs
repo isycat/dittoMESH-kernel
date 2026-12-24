@@ -52,6 +52,49 @@ fn vertex_frame(nx: f32, ny: f32, nz: f32) -> ([f32; 3], [f32; 3], [f32; 3]) {
     (t, b, n)
 }
 
+impl MultiresLevel {
+    /// The displacements that give this level the positions of `geom`.
+    pub(crate) fn detail_of(&self, geom: &GeometryStore) -> [Vec<f32>; 3] {
+        let mut detail = [const { Vec::new() }; 3];
+        for v in 0..geom.vertex_count() {
+            let moved = [geom.px[v] - self.base_px[v], geom.py[v] - self.base_py[v], geom.pz[v] - self.base_pz[v]];
+            let (t, b, n) = vertex_frame(self.base_nx[v], self.base_ny[v], self.base_nz[v]);
+            for (along, axis) in detail.iter_mut().zip([t, b, n]) {
+                along.push(moved[0] * axis[0] + moved[1] * axis[1] + moved[2] * axis[2]);
+            }
+        }
+        detail
+    }
+
+    /// The next finer level, without detail of its own.
+    pub(crate) fn subdivided(&self) -> Self {
+        let vc = self.base_px.len();
+        let mut geom = GeometryStore::with_capacity(vc, self.tri_indices.len() / 3);
+        for v in 0..vc {
+            geom.push_vertex(MultiresStack::eval_world_pos(self, v));
+        }
+        let mut topo = self.topo.clone();
+        let (mut attrs, mut pbvh, mut dirty) = (AttributeStore::default(), Pbvh::new(), DirtyTracker::new());
+        edit::subdivide_catmull_clark(&mut geom, &mut topo, &mut attrs, &mut pbvh, &mut dirty, None, 1);
+        let none = vec![0.0; geom.vertex_count()];
+        Self {
+            level: self.level + 1,
+            base_px: geom.px,
+            base_py: geom.py,
+            base_pz: geom.pz,
+            base_nx: geom.nx,
+            base_ny: geom.ny,
+            base_nz: geom.nz,
+            disp_t: none.clone(),
+            disp_b: none.clone(),
+            disp_n: none,
+            topo,
+            tri_indices: geom.tri_indices,
+            tri_to_face: geom.tri_to_face,
+        }
+    }
+}
+
 impl MultiresStack {
     /// Whether two stacks have the same levels with the same detail, and the same one in use.
     pub fn same_as(&self, other: &Self) -> bool {

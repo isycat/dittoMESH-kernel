@@ -3,6 +3,10 @@
 //! Losslessly saves and restores an entire `Scene` (every mesh's name, transform, visibility,
 //! mode, positions, topology polygons, vertex/corner UV0, vertex COLOR0, face MATERIAL_SLOT,
 //! material names, edge seams/sharpness/creases, skin weights) plus an optional `Skeleton`.
+//! The rest of a mesh, and further skeletons, follow in chunks that older readers don't look at (`io_d3d_extras.rs`).
+
+#[path = "io_d3d_extras.rs"]
+mod extras;
 
 use crate::attr::{AttrColumn, AttrDomain, semantic};
 use crate::rigging::{Bone, Skeleton};
@@ -43,7 +47,7 @@ impl<'a> Reader<'a> {
         Self { data, pos: 0 }
     }
     fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
-        if self.pos + n > self.data.len() {
+        if n > self.data.len() - self.pos {
             return Err(format!("unexpected EOF in .d3d at byte {}", self.pos));
         }
         let s = &self.data[self.pos..self.pos + n];
@@ -76,19 +80,29 @@ impl<'a> Reader<'a> {
 
 /// Serializes every mesh in `scene` and an optional `skeleton` into a `.d3d` binary archive.
 pub fn export_d3d_scene(scene: &Scene, skeleton: Option<&Skeleton>) -> Vec<u8> {
+    export_d3d(&scene.meshes.values().collect::<Vec<_>>(), skeleton.as_slice())
+}
+
+/// Serializes `meshes` and `skeletons` in this order. Readers that know a single skeleton get the first one.
+pub fn export_d3d(meshes: &[&Mesh], skeletons: &[&Skeleton]) -> Vec<u8> {
+    // Quads and n-gons of a mesh without a topology are only known from the numbers of its triangles.
+    let with_polygons: Vec<Option<Mesh>> = meshes.iter().map(|mesh| mesh.with_polygons()).collect();
+    let shapes: Vec<&Mesh> = meshes.iter().zip(&with_polygons).map(|(mesh, shape)| shape.as_ref().unwrap_or(mesh)).collect();
     let mut out = Vec::with_capacity(64 * 1024);
     out.extend_from_slice(D3D_MAGIC);
     write_u32(&mut out, D3D_VERSION);
-    write_u32(&mut out, scene.meshes.len() as u32);
-    write_u8(&mut out, u8::from(skeleton.is_some()));
+    write_u32(&mut out, meshes.len() as u32);
+    write_u8(&mut out, u8::from(!skeletons.is_empty()));
 
-    for mesh in scene.meshes.values() {
+    for mesh in &shapes {
         write_mesh(&mut out, mesh);
     }
-    if let Some(skel) = skeleton {
+    if let Some(skel) = skeletons.first() {
         write_skeleton(&mut out, skel);
     }
-    write_triangle_uvs(&mut out, scene);
+    write_triangle_uvs(&mut out, &shapes);
+    let sources: Vec<_> = meshes.iter().zip(shapes).map(|(mesh, shape)| extras::Source { mesh, shape }).collect();
+    extras::write(&mut out, &sources, skeletons.get(1..).unwrap_or_default());
     out
 }
 
@@ -110,12 +124,12 @@ fn projected_uvs(mesh: &Mesh) -> Option<&[[f32; 2]]> {
         .then_some(uv)
 }
 
-fn write_triangle_uvs(out: &mut Vec<u8>, scene: &Scene) {
-    let count = scene.meshes.values().filter(|mesh| projected_uvs(mesh).is_some()).count();
+fn write_triangle_uvs(out: &mut Vec<u8>, meshes: &[&Mesh]) {
+    let count = meshes.iter().filter(|mesh| projected_uvs(mesh).is_some()).count();
     if count == 0 { return; }
     out.extend_from_slice(TRIANGLE_UV_MAGIC);
     write_u32(out, count as u32);
-    for (ordinal, mesh) in scene.meshes.values().enumerate() {
+    for (ordinal, mesh) in meshes.iter().enumerate() {
         let Some(uv) = projected_uvs(mesh) else { continue; };
         let topo = mesh.topo.as_ref().unwrap();
         let mut face_ids = vec![NONE; topo.total_face_slots()];
@@ -237,7 +251,7 @@ fn write_mesh(out: &mut Vec<u8>, mesh: &Mesh) {
                 count += 1;
                 he = hm.he_next[he as usize];
                 guard += 1;
-                if he == start || he == NONE || guard > 1024 {
+                if he == start || he == NONE || guard > hm.total_corner_slots() {
                     break;
                 }
             }
@@ -389,6 +403,11 @@ fn write_skeleton(out: &mut Vec<u8>, skel: &Skeleton) {
 
 /// Imports a `.d3d` binary scene archive into `scene`, returning `(loaded_mesh_ids, optional_skeleton)`.
 pub fn import_d3d_scene(scene: &mut Scene, bytes: &[u8]) -> Result<(Vec<u64>, Option<Skeleton>), String> {
+    import_d3d(scene, bytes).map(|(ids, skeletons)| (ids, skeletons.into_iter().next()))
+}
+
+/// Imports a `.d3d` archive into `scene`, and returns the ids of its meshes and all of its skeletons, in stored order.
+pub fn import_d3d(scene: &mut Scene, bytes: &[u8]) -> Result<(Vec<u64>, Vec<Skeleton>), String> {
     let mut r = Reader::new(bytes);
     let magic = r.take(8)?;
     if magic != D3D_MAGIC {
@@ -405,9 +424,13 @@ pub fn import_d3d_scene(scene: &mut Scene, bytes: &[u8]) -> Result<(Vec<u64>, Op
     for _ in 0..mesh_count {
         meshes.push(read_mesh(&mut r)?);
     }
-    let skel = if has_skel { Some(read_skeleton(&mut r)?) } else { None };
+    let mut skeletons = Vec::new();
+    if has_skel {
+        skeletons.push(read_skeleton(&mut r)?);
+    }
     read_triangle_uvs(&mut r, &mut meshes)?;
-    Ok((meshes.into_iter().map(|mesh| scene.add_mesh(mesh)).collect(), skel))
+    extras::read(&mut r, &mut meshes, &mut skeletons)?;
+    Ok((meshes.into_iter().map(|mesh| scene.add_mesh(mesh)).collect(), skeletons))
 }
 
 fn read_mesh(r: &mut Reader<'_>) -> Result<Mesh, String> {
@@ -500,7 +523,7 @@ fn read_mesh(r: &mut Reader<'_>) -> Result<Mesh, String> {
                     cur += 1;
                     he = hm.he_next[he as usize];
                     guard += 1;
-                    if he == start || he == NONE || guard > 1024 {
+                    if he == start || he == NONE || guard > hm.total_corner_slots() {
                         break;
                     }
                 }

@@ -198,6 +198,8 @@ unsafe fn copy_utf8_to_c(src: &str, out: *mut u8, cap: u32) -> u32 {
 
 pub struct DmScene {
     inner: Scene,
+    /// Skeletons that `dm_scene_import_project` read and `dm_scene_take_skeleton` has not handed out yet.
+    read_skeletons: std::collections::VecDeque<dittomesh_core::Skeleton>,
 }
 
 #[repr(C)]
@@ -668,7 +670,7 @@ pub extern "C" fn dm_zig_version() -> u32 {
 pub extern "C" fn dm_scene_create() -> *mut DmScene {
     catch_ffi_panic("dm_scene_create", FfiFallback::ffi_fallback(), || {
     install_rust_panic_hook();
-    Box::into_raw(Box::new(DmScene { inner: Scene::new() }))
+    Box::into_raw(Box::new(DmScene { inner: Scene::new(), read_skeletons: Default::default() }))
 })
 }
 
@@ -3064,6 +3066,51 @@ pub unsafe extern "C" fn dm_sculpt_layer_add(scene: *mut DmScene, mesh_id: u64, 
         std::str::from_utf8(bytes).unwrap_or("Layer")
     };
     mesh.sculpt_layer_add(name) as u32
+})
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_sculpt_layer_count(scene: *const DmScene, mesh_id: u64) -> u32 {
+    catch_ffi_panic("dm_sculpt_layer_count", FfiFallback::ffi_fallback(), || {
+    let mesh = (unsafe { scene.as_ref() }).and_then(|scene| scene.inner.get(mesh_id));
+    mesh.map_or(0, |mesh| mesh.sculpt_layers.layers.len() as u32)
+})
+}
+
+/// The layer that strokes go to, or -1.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_sculpt_layer_active(scene: *const DmScene, mesh_id: u64) -> i32 {
+    catch_ffi_panic("dm_sculpt_layer_active", -1, || {
+    let mesh = (unsafe { scene.as_ref() }).and_then(|scene| scene.inner.get(mesh_id));
+    mesh.and_then(|mesh| mesh.sculpt_layers.active_layer).map_or(-1, |layer| layer as i32)
+})
+}
+
+/// Returns 0 if there is no such layer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_sculpt_layer_get(
+    scene: *const DmScene,
+    mesh_id: u64,
+    layer_idx: u32,
+    out_strength: *mut f32,
+    out_muted: *mut u32,
+) -> i32 {
+    catch_ffi_panic("dm_sculpt_layer_get", FfiFallback::ffi_fallback(), || {
+    let mesh = (unsafe { scene.as_ref() }).and_then(|scene| scene.inner.get(mesh_id));
+    let Some(layer) = mesh.and_then(|mesh| mesh.sculpt_layers.layers.get(layer_idx as usize)) else { return 0 };
+    if !out_strength.is_null() { unsafe { *out_strength = layer.strength; } }
+    if !out_muted.is_null() { unsafe { *out_muted = u32::from(layer.muted); } }
+    1
+})
+}
+
+/// Copies the name with a closing zero and returns its length. Without a buffer, returns the length that it needs.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_sculpt_layer_name(scene: *const DmScene, mesh_id: u64, layer_idx: u32, out_utf8: *mut u8, cap: u32) -> u32 {
+    catch_ffi_panic("dm_sculpt_layer_name", FfiFallback::ffi_fallback(), || {
+    let mesh = (unsafe { scene.as_ref() }).and_then(|scene| scene.inner.get(mesh_id));
+    let Some(layer) = mesh.and_then(|mesh| mesh.sculpt_layers.layers.get(layer_idx as usize)) else { return 0 };
+    unsafe { copy_utf8_to_c(&layer.name, out_utf8, cap) }
 })
 }
 
@@ -7478,6 +7525,14 @@ pub unsafe extern "C" fn dm_mesh_set_visible(scene: *mut DmScene, mesh_id: u64, 
 })
 }
 
+/// Whether the mesh is shown. 0 for one that is hidden or missing.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mesh_get_visible(scene: *const DmScene, mesh_id: u64) -> i32 {
+    catch_ffi_panic("dm_mesh_get_visible", FfiFallback::ffi_fallback(), || {
+    i32::from((unsafe { scene.as_ref() }).and_then(|scene| scene.inner.get(mesh_id)).is_some_and(|mesh| mesh.visible))
+})
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_scene_raycast(
     scene: *mut DmScene,
@@ -10225,6 +10280,68 @@ pub unsafe extern "C" fn dm_scene_import_d3d(
 })
 }
 
+/// Serializes the given meshes and skeletons, in this order, into a `.d3d` archive. Null on failure, with the reason in
+/// `dm_last_error`. Free the archive with `dm_bytes_free`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_scene_export_project(
+    scene: *const DmScene,
+    mesh_ids: *const u64,
+    mesh_count: u32,
+    skeletons: *const *const DmSkeleton,
+    skeleton_count: u32,
+    out_len: *mut usize,
+) -> *mut u8 {
+    catch_ffi_panic("dm_scene_export_project", FfiFallback::ffi_fallback(), || {
+    clear_last_error();
+    if !out_len.is_null() { unsafe { *out_len = 0; } }
+    let Some(scene) = (unsafe { scene.as_ref() }) else {
+        set_last_error("dm_scene_export_project: null scene");
+        return std::ptr::null_mut();
+    };
+    let ids = if mesh_ids.is_null() { &[][..] } else { unsafe { slice::from_raw_parts(mesh_ids, mesh_count as usize) } };
+    let skeletons = if skeletons.is_null() { &[][..] } else { unsafe { slice::from_raw_parts(skeletons, skeleton_count as usize) } };
+    let meshes: Option<Vec<_>> = ids.iter().map(|&id| scene.inner.get(id)).collect();
+    let skeletons: Option<Vec<_>> = skeletons.iter().map(|&skel| unsafe { skel.as_ref() }.map(|skel| &skel.inner)).collect();
+    let (Some(meshes), Some(skeletons)) = (meshes, skeletons) else {
+        set_last_error("dm_scene_export_project: a mesh or skeleton is missing");
+        return std::ptr::null_mut();
+    };
+    into_boxed_c_bytes(dittomesh_core::io_d3d::export_d3d(&meshes, &skeletons), out_len)
+})
+}
+
+/// Adds the meshes of a `.d3d` archive to `scene`, and returns how many there were, or -1 with the reason in
+/// `dm_last_error`. They are the last ones that `dm_scene_mesh_ids` lists. `dm_scene_take_skeleton` hands out the skeletons.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_scene_import_project(scene: *mut DmScene, bytes: *const u8, len: usize) -> i32 {
+    catch_ffi_panic("dm_scene_import_project", -1, || {
+    clear_last_error();
+    let Some(scene) = (unsafe { scene.as_mut() }).filter(|_| !bytes.is_null() && len <= isize::MAX as usize) else {
+        set_last_error("dm_scene_import_project: null scene or empty input");
+        return -1;
+    };
+    match dittomesh_core::io_d3d::import_d3d(&mut scene.inner, unsafe { slice::from_raw_parts(bytes, len) }) {
+        Ok((ids, skeletons)) => {
+            scene.read_skeletons = skeletons.into();
+            ids.len() as i32
+        }
+        Err(e) => {
+            set_last_error(format!(".d3d import failed: {e}"));
+            -1
+        }
+    }
+})
+}
+
+/// The next skeleton that `dm_scene_import_project` read, in stored order, or null after the last one. The caller owns it.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_scene_take_skeleton(scene: *mut DmScene) -> *mut DmSkeleton {
+    catch_ffi_panic("dm_scene_take_skeleton", FfiFallback::ffi_fallback(), || {
+    let skeleton = unsafe { scene.as_mut() }.and_then(|scene| scene.read_skeletons.pop_front());
+    skeleton.map_or(std::ptr::null_mut(), |skeleton| Box::into_raw(Box::new(DmSkeleton::new(skeleton))))
+})
+}
+
 // ============================================================================
 // Face Groups, Multi-Tile UDIMs, Seamless UV Tiling & Crack-Free Displacement
 // ============================================================================
@@ -11150,6 +11267,52 @@ pub unsafe extern "C" fn dm_mat_stack_import_mtlx(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_project_keeps_the_given_meshes_and_every_skeleton() {
+        unsafe {
+            let scene = dm_scene_create();
+            let ids = [(); 3].map(|()| dm_mesh_create_sculpt_grid(scene, 2.0, 2.0, 4, 4));
+            assert_eq!(dm_mesh_set_visible(scene, ids[0], 0), 1);
+            assert_eq!(dm_sculpt_layer_add(scene, ids[0], b"Pores".as_ptr(), 5), 0);
+            dm_sculpt_layer_set_strength(scene, ids[0], 0, 0.5);
+            dm_sculpt_layer_set_muted(scene, ids[0], 0, 1);
+            let skeletons = [dm_skeleton_create(), dm_skeleton_create()];
+            dm_skeleton_add_bone(skeletons[1], -1, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0);
+            let kept = [ids[2], ids[0]];
+            let given = skeletons.map(<*mut _>::cast_const);
+            let mut len = 0;
+            let bytes = dm_scene_export_project(scene, kept.as_ptr(), 2, given.as_ptr(), 2, &mut len);
+            assert!(!bytes.is_null());
+
+            let opened = dm_scene_create();
+            assert_eq!(dm_scene_import_project(opened, bytes, len), 2);
+            let mut loaded = [0u64; 2];
+            assert_eq!(dm_scene_mesh_ids(opened, loaded.as_mut_ptr(), 2), 2);
+            assert_eq!(loaded.map(|id| dm_mesh_get_visible(opened, id)), [1, 0]);
+            assert_eq!(loaded.map(|id| dm_sculpt_layer_count(opened, id)), [0, 1]);
+            assert_eq!(dm_sculpt_layer_active(opened, loaded[0]), -1);
+            assert_eq!(dm_sculpt_layer_active(opened, loaded[1]), 0);
+            let (mut strength, mut muted, mut name) = (0.0, 0, [0u8; 8]);
+            assert_eq!(dm_sculpt_layer_get(opened, loaded[1], 0, &mut strength, &mut muted), 1);
+            assert_eq!((strength, muted), (0.5, 1));
+            assert_eq!(dm_sculpt_layer_name(opened, loaded[1], 0, name.as_mut_ptr(), 8), 5);
+            assert_eq!(&name[..5], b"Pores");
+            for (from, bones) in skeletons.into_iter().zip([0, 1]) {
+                let taken = dm_scene_take_skeleton(opened);
+                assert_eq!(dm_skeleton_bone_count(taken), bones);
+                dm_skeleton_destroy(taken);
+                dm_skeleton_destroy(from);
+            }
+            assert!(dm_scene_take_skeleton(opened).is_null());
+
+            assert_eq!(dm_scene_import_project(opened, bytes, len - 1), -1);
+            assert_eq!(dm_scene_mesh_count(opened), 2);
+            assert!(dm_scene_export_project(scene, [99].as_ptr(), 1, std::ptr::null(), 0, &mut len).is_null());
+            dm_scene_destroy(opened);
+            dm_scene_destroy(scene);
+        }
+    }
 
     #[test]
     fn the_dyntopo_refine_setting_refuses_a_value_it_does_not_know() {

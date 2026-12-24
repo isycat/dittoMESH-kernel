@@ -16,7 +16,7 @@ pub struct BakedMap {
 }
 
 #[derive(Debug, Clone)]
-enum Texels {
+pub(crate) enum Texels {
     Even([f32; 4]),
     /// The same number for red, green and blue, and one alpha for the whole map.
     Gray(Vec<[u16; 1]>, f32),
@@ -56,6 +56,14 @@ impl From<Tex2D> for BakedMap {
 }
 
 impl BakedMap {
+    pub(crate) fn from_texels(width: u32, height: u32, texels: Texels) -> Self {
+        Self { width, height, texels: Arc::new(texels) }
+    }
+
+    pub(crate) fn texels(&self) -> &Texels {
+        &self.texels
+    }
+
     #[inline]
     pub fn texel(&self, i: usize) -> [f32; 4] {
         match &*self.texels {

@@ -332,6 +332,22 @@ impl Mesh {
         self.topo.as_mut().unwrap()
     }
 
+    /// A copy of the shape and attributes with a topology, if this mesh has faces that only their numbers tell from triangles.
+    pub(crate) fn with_polygons(&self) -> Option<Self> {
+        if self.topo.is_some() {
+            return None;
+        }
+        PolygonFaces::of(&self.geom)?;
+        let mut copy = Self::from_parts(self.name.clone(), self.geom.clone(), None);
+        copy.attrs = self.attrs.clone();
+        copy.transform = self.transform;
+        copy.visible = self.visible;
+        copy.mode = self.mode;
+        copy.material_names = self.material_names.clone();
+        copy.ensure_topology();
+        Some(copy)
+    }
+
     /// Gives the triangles the face numbers of a topology that is being built, and moves what the
     /// faces carry along: dynamic topology leaves gaps in the numbers and breaks up faces, while a
     /// topology numbers its faces without gaps.

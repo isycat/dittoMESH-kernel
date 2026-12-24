@@ -516,6 +516,75 @@ impl HalfEdgeMesh {
         self.edge_alive.count_ones()
     }
 
+    fn lists(&mut self) -> [&mut Vec<u32>; 13] {
+        [
+            &mut self.vert_he,
+            &mut self.edge_v0,
+            &mut self.edge_v1,
+            &mut self.edge_he,
+            &mut self.he_origin,
+            &mut self.he_next,
+            &mut self.he_prev,
+            &mut self.he_face,
+            &mut self.he_edge,
+            &mut self.he_radial_next,
+            &mut self.he_radial_prev,
+            &mut self.face_first_he,
+            &mut self.face_vert_count,
+        ]
+    }
+
+    /// Appends the topology with all its numbers, so that subdividing what [`Self::read`] returns gives the same vertices.
+    pub(crate) fn write(&self, out: &mut Vec<u8>) {
+        for list in self.clone().lists() {
+            out.extend_from_slice(&(list.len() as u32).to_le_bytes());
+            list.iter().for_each(|v| out.extend_from_slice(&v.to_le_bytes()));
+        }
+        for alive in [&self.vert_alive, &self.edge_alive, &self.he_alive, &self.face_alive] {
+            out.extend((0..alive.len()).map(|i| u8::from(alive.get(i))));
+        }
+    }
+
+    /// Reads what [`Self::write`] wrote at `at`. `None` if the bytes end early or an index leads nowhere.
+    pub(crate) fn read(bytes: &[u8], at: &mut usize) -> Option<Self> {
+        let mut take = |n: usize| {
+            let part = bytes.get(*at..at.checked_add(n)?)?;
+            *at += n;
+            Some(part)
+        };
+        let mut topo = Self::new(0);
+        for list in topo.lists() {
+            let len = u32::from_le_bytes(take(4)?.try_into().ok()?) as usize;
+            *list = take(len.checked_mul(4)?)?.as_chunks().0.iter().map(|b| u32::from_le_bytes(*b)).collect();
+        }
+        topo.vert_count = topo.vert_he.len();
+        let (vertices, edges) = (topo.vert_count, topo.edge_v0.len());
+        let (corners, faces) = (topo.he_origin.len(), topo.face_first_he.len());
+        let mut flags = |len: usize| -> Option<BitSet> {
+            let mut set = BitSet::new(len);
+            take(len)?.iter().enumerate().for_each(|(i, &alive)| set.set(i, alive != 0));
+            Some(set)
+        };
+        topo.vert_alive = flags(vertices)?;
+        topo.edge_alive = flags(edges)?;
+        topo.he_alive = flags(corners)?;
+        topo.face_alive = flags(faces)?;
+        let sizes = [vertices, edges, edges, edges, corners, corners, corners, corners, corners, corners, corners, faces, faces];
+        let ends = [corners, vertices, vertices, corners, vertices, corners, corners, faces, edges, corners, corners, corners, usize::MAX];
+        let fits = topo.lists().into_iter().zip(sizes).zip(ends).all(|((list, size), end)| {
+            list.len() == size && list.iter().all(|&v| v == NONE || (v as usize) < end)
+        });
+        // A live corner has a vertex, neighbors, a face and an edge.
+        let whole = |he: u32| {
+            let he = he as usize;
+            [&topo.he_origin, &topo.he_next, &topo.he_prev, &topo.he_face, &topo.he_edge, &topo.he_radial_next, &topo.he_radial_prev]
+                .iter()
+                .all(|list| list[he] != NONE)
+        };
+        let live = fits && topo.he_alive.iter_ones().all(whole) && topo.face_alive.iter_ones().all(|f| topo.face_first_he[f as usize] != NONE);
+        live.then_some(topo)
+    }
+
     #[inline]
     pub fn live_face_count(&self) -> usize {
         self.face_alive.count_ones()

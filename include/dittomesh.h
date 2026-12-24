@@ -427,6 +427,12 @@ int32_t dm_shapekey_get_info(
 
 /* --- Beyond-Blender 5: Sculpt Layers, Procedural Masks, UV Engine & Audit --- */
 uint32_t dm_sculpt_layer_add(DmScene* scene, DmMeshId mesh_id, const char* name_utf8, size_t name_len);
+uint32_t dm_sculpt_layer_count(const DmScene* scene, DmMeshId mesh_id);
+/* The layer that strokes go to, or -1. */
+int32_t dm_sculpt_layer_active(const DmScene* scene, DmMeshId mesh_id);
+int32_t dm_sculpt_layer_get(const DmScene* scene, DmMeshId mesh_id, uint32_t layer_idx, float* out_strength, uint32_t* out_muted);
+/* Copies the name with a closing zero and returns its length. Without a buffer, returns the length that it needs. */
+uint32_t dm_sculpt_layer_name(const DmScene* scene, DmMeshId mesh_id, uint32_t layer_idx, char* out_utf8, uint32_t cap);
 int32_t dm_sculpt_layer_record_active(DmScene* scene, DmMeshId mesh_id);
 int32_t dm_sculpt_layer_set_strength(DmScene* scene, DmMeshId mesh_id, uint32_t layer_idx, float strength);
 int32_t dm_sculpt_layer_evaluate(DmScene* scene, DmMeshId mesh_id);
@@ -901,6 +907,7 @@ DmMeshId dm_scene_duplicate_mesh(DmScene* scene, DmMeshId mesh_id);
 int32_t dm_mesh_set_transform(DmScene* scene, DmMeshId mesh_id, const float* mat4_col_major);
 int32_t dm_mesh_get_transform(const DmScene* scene, DmMeshId mesh_id, float* out_mat4_col_major);
 int32_t dm_mesh_set_visible(DmScene* scene, DmMeshId mesh_id, uint32_t visible);
+int32_t dm_mesh_get_visible(const DmScene* scene, DmMeshId mesh_id);
 DmSceneRayHit dm_scene_raycast(DmScene* scene, float ox, float oy, float oz, float dx, float dy, float dz, float t_max);
 int32_t dm_mesh_sync_edit_overlay(DmScene* scene, DmMeshId mesh_id, DmEditOverlayView* out_view);
 uint32_t dm_edit_begin_transform(DmScene* scene, DmMeshId mesh_id);
@@ -1053,6 +1060,14 @@ uint32_t dm_mat_stack_paint_3d_material_dab(DmMaterialStack* stack, const DmScen
 
 uint8_t* dm_scene_export_d3d(const DmScene* scene, const DmSkeleton* skel, size_t* out_len);
 uint32_t dm_scene_import_d3d(DmScene* scene, const uint8_t* bytes, size_t len, DmMeshId* out_mesh_ids, uint32_t max_ids, DmSkeleton** out_skel);
+
+/* Serializes the given meshes and skeletons, in this order. Null on failure, see dm_last_error. */
+uint8_t* dm_scene_export_project(const DmScene* scene, const DmMeshId* mesh_ids, uint32_t mesh_count, const DmSkeleton* const* skeletons, uint32_t skeleton_count, size_t* out_len);
+/* Adds the meshes of a .d3d archive and returns how many there were, or -1, see dm_last_error. They are the last ones
+   that dm_scene_mesh_ids lists. */
+int32_t dm_scene_import_project(DmScene* scene, const uint8_t* bytes, size_t len);
+/* The next skeleton that dm_scene_import_project read, or null after the last one. The caller owns it. */
+DmSkeleton* dm_scene_take_skeleton(DmScene* scene);
 
 /* Cross-platform Vulkan/Metal hardware 3D viewport renderer (dittomesh-gpu via wgpu). */
 typedef struct DmGpuContext DmGpuContext;
