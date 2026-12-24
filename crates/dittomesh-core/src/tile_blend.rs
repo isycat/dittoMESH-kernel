@@ -39,6 +39,14 @@ const FAINT: f32 = 1e-6;
 
 type Lane = [f32; SPAN];
 
+/// Which of the two channels that make up the relief to store.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Relief {
+    Both,
+    Height,
+    Normal,
+}
+
 /// What every layer of a stack is blended with.
 #[derive(Clone, Copy)]
 pub(crate) struct StackView<'a> {
@@ -844,11 +852,11 @@ impl Canvas {
         }
     }
 
-    /// Stores the channels in `gate`, and returns whether a height changed. Without `normals`, that channel is left alone.
+    /// Stores the channels in `gate`, and returns whether a height changed. Of heights and normals, those of `relief`.
     ///
     /// # Safety
     /// The composite must be alive and unborrowed, and no other thread may write within the piece's rectangle.
-    unsafe fn store(&self, piece: &Piece, gate: u32, normals: bool) -> bool {
+    unsafe fn store(&self, piece: &Piece, gate: u32, relief: Relief) -> bool {
         let count = texels(piece.rect);
         let plane = |plane: usize| &piece.planes[plane * count..(plane + 1) * count];
         let color = |first: usize| [plane(first), plane(first + 1), plane(first + 2)];
@@ -873,13 +881,15 @@ impl Canvas {
             }
         }
         if gate & PACK_CH_NORMAL != 0 {
-            self.rows(piece.rect, height, |row: &mut [[f32; 1]], at| {
-                for ([old], &new) in row.iter_mut().zip(&plane(HEIGHT)[at..]) {
-                    height_changed |= (*old - new).abs() > 1e-6;
-                    *old = new;
-                }
-            });
-            if normals {
+            if relief != Relief::Normal {
+                self.rows(piece.rect, height, |row: &mut [[f32; 1]], at| {
+                    for ([old], &new) in row.iter_mut().zip(&plane(HEIGHT)[at..]) {
+                        height_changed |= (*old - new).abs() > 1e-6;
+                        *old = new;
+                    }
+                });
+            }
+            if relief != Relief::Height {
                 self.colors(piece.rect, self.normal, color(NORMAL));
             }
         }
@@ -917,14 +927,14 @@ impl Canvas {
 
 /// Composites `layers` within `rects`, on what the cache holds of the layers below them if there is one.
 /// With `whole`, each rectangle is blended in one piece, for layers that read the surroundings of a texel.
-/// With `keep_normals`, the normals are left for later. Returns whether a height changed.
+/// Returns whether a height changed.
 pub(crate) fn composite(
     layers: &mut [MaterialLayer],
     dst: &mut Composite,
     rects: &[Rect],
     below: Option<&BelowLayerCache>,
     whole: bool,
-    keep_normals: bool,
+    relief: Relief,
     view: &StackView,
 ) -> bool {
     prepare(layers, rects, view);
@@ -939,7 +949,7 @@ pub(crate) fn composite(
         let mut piece = tile.map_or_else(|| Piece::ground(rect, view), |tile| Piece::from_below(tile, rect, view.gate));
         piece.blend_layers(layers, view);
         // SAFETY: `dst` is borrowed for the whole call, and the rectangles don't overlap.
-        if unsafe { canvas.store(&piece, view.gate, !keep_normals) } {
+        if unsafe { canvas.store(&piece, view.gate, relief) } {
             height_changed.store(true, Ordering::Relaxed);
         }
     };

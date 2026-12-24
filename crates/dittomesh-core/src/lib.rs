@@ -69,6 +69,7 @@ pub mod undo;
 pub mod uv;
 pub mod uv_ext;
 pub mod uv_pack_pro;
+mod uv_seams;
 pub mod viewport;
 pub mod webp_io;
 pub mod weight_paint;

@@ -47,7 +47,7 @@ use crate::material_graph::{
 };
 use crate::texture_pack::{self, Images};
 use crate::rect_tex::{MaskPlane, Rect, RectTex, crop};
-use crate::tile_blend::{StackView, composite, fill_below, fill_sampler};
+use crate::tile_blend::{Relief, StackView, composite, fill_below, fill_sampler};
 use crate::paint_tile_engine::{
     BelowLayerCache, DIRTY_TILE_SHIFT, DirtyTileGrid, PACK_CH_ALL, PACK_CH_AORM,
     PACK_CH_BASE, PACK_CH_EMISSIVE, PACK_CH_NORMAL,
@@ -61,6 +61,7 @@ use crate::sculpt::{FalloffCurve, SymmetryFlags};
 use crate::sculpt_b5_ext::BrushTextureStamp;
 use crate::surface_map::{Dabs, Painted, SurfaceMap, UvMesh};
 use crate::tiled_tex::{PlaneRef, TexelPlane, Tile, TiledTex, narrow, tile_columns};
+use crate::uv_seams::{MAX_RADIUS, SeamFrame, SeamPair, SeamSide, UvSeams};
 
 // ============================================================================
 // 1. High-Speed AVX2 BVH8 Mesh Map Baker (AO, Curvature, Normal, Position, Thickness, BentNormal, ID)
@@ -1459,16 +1460,6 @@ impl RecordedPaintStroke {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-struct UvSeamPair {
-    idx_a: u32,
-    idx_b: u32,
-    dir_a: [f32; 2],
-    in_a: [f32; 2],
-    dir_b: [f32; 2],
-    in_b: [f32; 2],
-}
-
 /// Complete Photoshop / Substance Painter / Substance Designer Layered PBR Material Stack
 /// with **16-bit/32-bit HDR color depths**, **ACEScg/Rec.2020/sRGB color spaces**, **Multi-Tile UDIMs**,
 /// **Face Group isolation/masking**, **3D cross-seam edge blending**, and **arbitrary Custom Channels**!
@@ -1509,7 +1500,8 @@ pub struct MaterialLayerStack {
     uv_gutter_source: Vec<u32>,
     uv_inside_mask: Vec<u8>,
     uv_strict_inside: Vec<u8>,
-    uv_seam_pairs: Vec<UvSeamPair>,
+    /// The texels that meet at UV seams.
+    seams: UvSeams,
     uv_gutter_key: (usize, usize, u64),
     /// Changes with the UV islands and the baked maps.
     surface_version: u64,
@@ -1542,8 +1534,6 @@ pub struct MaterialLayerStack {
     last_eval_tiles: DirtyTileGrid,
     dirty_channels: u32,
     last_eval_channels: u32,
-    /// Spatial index mapping each 64×64 UV tile to the `uv_seam_pairs` indices touching it.
-    seam_pairs_by_tile: Vec<Vec<u32>>,
     /// Per-tile flag (1 = tile contains at least one outward UV gutter pixel) to avoid 9× interior tile bloat.
     tile_has_gutter: Vec<u8>,
     /// Spatial index mapping each 64×64 tile to `(dst_gutter_idx, src_interior_idx)` pairs whose
@@ -1553,8 +1543,6 @@ pub struct MaterialLayerStack {
     dirty_height_varied: bool,
     /// Reusable zero-alloc scratch for dirty gutter `(dst, src)` copies in `evaluate_dirty`.
     eval_gutter_scratch: Vec<(u32, u32)>,
-    /// Reusable zero-alloc scratch for sort-and-reduce cross-seam blending (eliminates per-dab `HashMap`!).
-    seam_accum_scratch: Vec<(u32, [f32; 3], f32, f32, f32, [f32; 3], f32)>,
     /// Shared by every brush that paints texels under a stroke.
     surface: SurfaceMap,
     /// Lazy per-tile cache of flattened layers strictly below `last_edited_layer_id` (O(1) compositing!).
@@ -1611,7 +1599,7 @@ impl MaterialLayerStack {
             uv_gutter_source: Vec::new(),
             uv_inside_mask: Vec::new(),
             uv_strict_inside: Vec::new(),
-            uv_seam_pairs: Vec::new(),
+            seams: UvSeams::default(),
             uv_gutter_key: (0, 0, 0),
             surface_version: live_preview::new_surface_version(),
             cached_tri_uvs: Vec::new(),
@@ -1631,12 +1619,10 @@ impl MaterialLayerStack {
             last_eval_tiles,
             dirty_channels: PACK_CH_ALL,
             last_eval_channels: PACK_CH_ALL,
-            seam_pairs_by_tile: Vec::new(),
             tile_has_gutter: Vec::new(),
             gutter_by_tile: Vec::new(),
             dirty_height_varied: false,
             eval_gutter_scratch: Vec::new(),
-            seam_accum_scratch: Vec::new(),
             surface: SurfaceMap::default(),
             below_cache: None,
             last_edited_layer_id: None,
@@ -1960,7 +1946,7 @@ impl MaterialLayerStack {
             dir: [f32; 2],
             inward: [f32; 2],
         }
-        let mut seam_pairs: Vec<UvSeamPair> = Vec::new();
+        let mut seam_pairs: Vec<SeamPair> = Vec::new();
         // Seams join edges with the same two vertices that lie apart in the atlas.
         if self.seam_blend_px > 0 || tc <= 65_536 {
             let half_at = |corner: u32| -> Option<SeamEdgeHalf> {
@@ -2043,14 +2029,10 @@ impl MaterialLayerStack {
                         let idx_a = ay * wu + ax;
                         let idx_b = by * wu + bx;
                         if idx_a != idx_b && strict_inside[idx_a] != 0 && strict_inside[idx_b] != 0 {
-                            seam_pairs.push(UvSeamPair {
-                                idx_a: idx_a as u32,
-                                idx_b: idx_b as u32,
-                                dir_a: other.dir,
-                                in_a: other.inward,
-                                dir_b: half.dir,
-                                in_b: half.inward,
-                            });
+                            seam_pairs.push([
+                                SeamSide { texel: idx_a as u32, along: other.dir, inward: other.inward },
+                                SeamSide { texel: idx_b as u32, along: half.dir, inward: half.inward },
+                            ]);
                         }
                     }
                 }
@@ -2129,26 +2111,11 @@ impl MaterialLayerStack {
             std::mem::swap(&mut frontier, &mut next_frontier);
         }
         padded.sort_unstable();
-        let tile_cols = self.dirty_tiles.cols as usize;
-        let tile_rows = self.dirty_tiles.rows as usize;
         self.index_gutter(padded.iter().map(|&dst| (dst, gutter_src[dst as usize])));
-        let mut pairs_by_tile: Vec<Vec<u32>> = vec![Vec::new(); tile_cols * tile_rows];
-        for (pi, pair) in seam_pairs.iter().enumerate() {
-            let ia = pair.idx_a as usize;
-            let ib = pair.idx_b as usize;
-            let ta = ((ia / wu) >> DIRTY_TILE_SHIFT) * tile_cols + ((ia % wu) >> DIRTY_TILE_SHIFT);
-            let tb = ((ib / wu) >> DIRTY_TILE_SHIFT) * tile_cols + ((ib % wu) >> DIRTY_TILE_SHIFT);
-            if ta < pairs_by_tile.len() {
-                pairs_by_tile[ta].push(pi as u32);
-            }
-            if tb != ta && tb < pairs_by_tile.len() {
-                pairs_by_tile[tb].push(pi as u32);
-            }
-        }
         self.uv_inside_mask = inside;
         self.uv_strict_inside = strict_inside;
-        self.uv_seam_pairs = seam_pairs;
-        self.seam_pairs_by_tile = pairs_by_tile;
+        let frame = SeamFrame { size: (w, h), udim: (tile_w as u32, tile_h as u32) };
+        self.seams = UvSeams::new(seam_pairs, frame, &self.composite);
         self.uv_gutter_source = gutter_src;
         self.surface_version = live_preview::new_surface_version();
     }
@@ -4969,7 +4936,7 @@ impl MaterialLayerStack {
         self.dirty_channels = PACK_CH_ALL;
         self.last_eval_channels = PACK_CH_ALL;
         self.last_edited_layer_id = None;
-        self.seam_pairs_by_tile.clear();
+        self.seams = UvSeams::default();
         self.tile_has_gutter.clear();
         self.gutter_by_tile.clear();
         self.dirty_height_varied = false;
@@ -6123,85 +6090,16 @@ impl MaterialLayerStack {
         // Defer ±1px Scharr halo & normal seam expansion ONLY when a fast top paint stroke may leave height unchanged
         // (skipping Pass 2 re-composite & 2nd-hop seam cascade completely for textured height materials like Brushed Copper!).
         let defer_normal = !is_full && need_normal && top_fast && !top_has_direct_normal && !height_known_varied;
-        let eager_normal_expand = !is_full && need_normal && !defer_normal;
-
-        // Expand ONLY exact per-tile dirty pixel bounds by ±1px for 3×3 Scharr halos (never exploding into 8 untouched neighbor tiles!).
-        if eager_normal_expand {
-            eval_tiles.expand_for_normals();
+        let seams_fit = !self.seams.is_empty() && self.uv_inside_mask.len() == (w as usize) * (h as usize);
+        let has_gutter = self.uv_gutter_source.len() == (w as usize) * (h as usize);
+        let seam_blend = Some(self.seam_blend_px.min(MAX_RADIUS)).filter(|&radius| radius > 0 && seams_fit);
+        if let Some(radius) = seam_blend.filter(|_| !is_full) {
+            self.seams.spread(&mut eval_tiles, radius);
         }
-        // Include ONLY 1-hop seam partner pixel boxes for seam pairs within `halo` of actually dirty pixels
-        // (queries neighbor tile seam buckets ONLY when dirty pixels lie within `halo` of a tile border).
-        if !is_full && (self.seam_blend_px > 0 || eager_normal_expand) && !self.seam_pairs_by_tile.is_empty() {
-            let wu_t = w as usize;
-            let halo = self.seam_blend_px.min(8) + if eager_normal_expand { 1 } else { 0 };
-            let mut query_grid = eval_tiles.clone();
-            query_grid.expand_pixels_by(halo);
-            let mut query_ids: Vec<u32> = Vec::new();
-            query_grid.collect_dirty_tile_indices(&mut query_ids);
-            let mut partner_marks: Vec<[u32; 4]> = Vec::new();
-            for tid in query_ids {
-                if let Some(bucket) = self.seam_pairs_by_tile.get(tid as usize) {
-                    for &pi in bucket {
-                        let pair = self.uv_seam_pairs[pi as usize];
-                        let ia = pair.idx_a as usize;
-                        let ib = pair.idx_b as usize;
-                        let ax = (ia % wu_t) as u32;
-                        let ay = (ia / wu_t) as u32;
-                        let bx = (ib % wu_t) as u32;
-                        let by = (ib / wu_t) as u32;
-                        if !query_grid.contains_pixel(ax, ay) && !query_grid.contains_pixel(bx, by) {
-                            continue;
-                        }
-                        partner_marks.push([
-                            ax.saturating_sub(halo),
-                            ay.saturating_sub(halo),
-                            (ax + halo + 1).min(w),
-                            (ay + halo + 1).min(h),
-                        ]);
-                        partner_marks.push([
-                            bx.saturating_sub(halo),
-                            by.saturating_sub(halo),
-                            (bx + halo + 1).min(w),
-                            (by + halo + 1).min(h),
-                        ]);
-                    }
-                }
-            }
-            for [mx0, my0, mx1, my1] in partner_marks {
-                eval_tiles.mark_rect(mx0, my0, mx1, my1);
-            }
-            // Close any unpaired seam endpoints touched by narrow-island partner halos so
-            // incremental seam/normal stitching never mixes a freshly recomputed side with a stale partner.
-            let mut closure_ids: Vec<u32> = Vec::new();
-            eval_tiles.collect_dirty_tile_indices(&mut closure_ids);
-            let mut closure_marks: Vec<[u32; 4]> = Vec::new();
-            for tid in closure_ids {
-                if let Some(bucket) = self.seam_pairs_by_tile.get(tid as usize) {
-                    for &pi in bucket {
-                        let pair = self.uv_seam_pairs[pi as usize];
-                        let ia = pair.idx_a as usize;
-                        let ib = pair.idx_b as usize;
-                        let ax = (ia % wu_t) as u32;
-                        let ay = (ia / wu_t) as u32;
-                        let bx = (ib % wu_t) as u32;
-                        let by = (ib / wu_t) as u32;
-                        let a_in = eval_tiles.contains_pixel(ax, ay);
-                        let b_in = eval_tiles.contains_pixel(bx, by);
-                        if a_in != b_in {
-                            let (mx, my) = if a_in { (bx, by) } else { (ax, ay) };
-                            closure_marks.push([
-                                mx.saturating_sub(halo),
-                                my.saturating_sub(halo),
-                                (mx + halo + 1).min(w),
-                                (my + halo + 1).min(h),
-                            ]);
-                        }
-                    }
-                }
-            }
-            for [mx0, my0, mx1, my1] in closure_marks {
-                eval_tiles.mark_rect(mx0, my0, mx1, my1);
-            }
+        // A changed height tilts the texels next to it, and those next to the gutter that copies it.
+        let expand_for_normals = |tiles: &mut DirtyTileGrid| (0..=u32::from(has_gutter)).for_each(|_| tiles.expand_for_normals());
+        if !is_full && need_normal && !defer_normal {
+            expand_for_normals(&mut eval_tiles);
         }
 
         let mut comp_rects: Vec<[u32; 4]> = Vec::new();
@@ -6255,63 +6153,26 @@ impl MaterialLayerStack {
             };
             let layers = &mut self.layers[if keeps_below { edit_idx } else { 0 }..];
             layer_passes = layers.len() as u32;
-            let height_changed = composite(layers, &mut self.composite, &comp_rects, below, false, defer_normal, &view);
+            let height_changed = composite(layers, &mut self.composite, &comp_rects, below, false, if defer_normal { Relief::Height } else { Relief::Both }, &view);
             if defer_normal && !height_changed {
                 actual_need_normal = false;
                 eval_channels &= !PACK_CH_NORMAL;
             }
         } else {
-            composite(&mut self.layers, &mut self.composite, &comp_rects, None, spreads, false, &view);
+            composite(&mut self.layers, &mut self.composite, &comp_rects, None, spreads, Relief::Both, &view);
             layer_passes += self.layers.len() as u32;
         }
         self.last_eval_layer_passes = layer_passes;
         self.layers.iter_mut().for_each(|layer| layer.settle_mask(true));
 
-        // If deferred height check detected actual height changes (non-textured bumpy brush),
-        // expand ONLY exact per-tile dirty pixel bounds by ±1px and 1-hop touched seam partners.
-        let pre_defer_tiles = if defer_normal && actual_need_normal { Some(eval_tiles.clone()) } else { None };
+        // Blended here, while `eval_tiles` holds just the texels that were composited.
+        if let Some(radius) = seam_blend {
+            self.seams.blend(&mut self.composite, &eval_tiles, radius, if is_full { PACK_CH_ALL } else { eval_channels }, &self.uv_inside_mask);
+        }
+
+        // The stroke did change heights, so the normals around them need to be composited.
         if defer_normal && actual_need_normal {
-            eval_tiles.expand_for_normals();
-            if !self.seam_pairs_by_tile.is_empty() {
-                let wu_t = w as usize;
-                let halo = self.seam_blend_px.min(8) + 1;
-                let mut query_grid = eval_tiles.clone();
-                query_grid.expand_pixels_by(halo);
-                let mut query_ids: Vec<u32> = Vec::new();
-                query_grid.collect_dirty_tile_indices(&mut query_ids);
-                let mut partner_marks: Vec<[u32; 4]> = Vec::new();
-                for tid in query_ids {
-                    if let Some(bucket) = self.seam_pairs_by_tile.get(tid as usize) {
-                        for &pi in bucket {
-                            let pair = self.uv_seam_pairs[pi as usize];
-                            let ia = pair.idx_a as usize;
-                            let ib = pair.idx_b as usize;
-                            let ax = (ia % wu_t) as u32;
-                            let ay = (ia / wu_t) as u32;
-                            let bx = (ib % wu_t) as u32;
-                            let by = (ib / wu_t) as u32;
-                            if !query_grid.contains_pixel(ax, ay) && !query_grid.contains_pixel(bx, by) {
-                                continue;
-                            }
-                            partner_marks.push([
-                                ax.saturating_sub(halo),
-                                ay.saturating_sub(halo),
-                                (ax + halo + 1).min(w),
-                                (ay + halo + 1).min(h),
-                            ]);
-                            partner_marks.push([
-                                bx.saturating_sub(halo),
-                                by.saturating_sub(halo),
-                                (bx + halo + 1).min(w),
-                                (by + halo + 1).min(h),
-                            ]);
-                        }
-                    }
-                }
-                for [mx0, my0, mx1, my1] in partner_marks {
-                    eval_tiles.mark_rect(mx0, my0, mx1, my1);
-                }
-            }
+            expand_for_normals(&mut eval_tiles);
             eval_tiles.collect_tight_merged_rects(&mut normal_comp_rects);
             for &r in &normal_comp_rects {
                 union_comp[0] = union_comp[0].min(r[0]);
@@ -6326,7 +6187,7 @@ impl MaterialLayerStack {
                     fill_below(&mut self.layers[..edit_idx], cache, &normal_comp_rects, &view);
                 }
                 let layers = &mut self.layers[if keeps_below { edit_idx } else { 0 }..];
-                composite(layers, &mut self.composite, &normal_comp_rects, below.as_deref(), false, false, &view);
+                composite(layers, &mut self.composite, &normal_comp_rects, below.as_deref(), false, Relief::Normal, &view);
             }
         }
         let active_normal_rects: &[[u32; 4]] = if !normal_comp_rects.is_empty() {
@@ -6335,16 +6196,6 @@ impl MaterialLayerStack {
             &comp_rects
         };
 
-        // O(dirty_seams) 3D Cross-Seam Edge Blending across paired UV seam texels (strictly on dirty channels)!
-        // Use pre-defer tiles when Pass 2 expanded normal-only pixels so non-recomposited height/color never double-blends.
-        let seam_margin = self.seam_blend_px.min(8);
-        let seam_ch_gate = if is_full { PACK_CH_ALL } else { eval_channels };
-        if seam_margin > 0 && !self.uv_seam_pairs.is_empty() && self.uv_inside_mask.len() == (w as usize) * (h as usize) {
-            let seam_tiles = pre_defer_tiles.as_ref().unwrap_or(&eval_tiles);
-            self.apply_3d_seam_blend_tiles(seam_tiles, is_full, seam_margin, seam_ch_gate);
-        }
-
-        let has_gutter = self.uv_gutter_source.len() == (w as usize) * (h as usize);
         let tile_cols = self.last_eval_tiles.cols as usize;
         let tile_rows = self.last_eval_tiles.rows as usize;
         let has_gutter_index = has_gutter && self.gutter_by_tile.len() == tile_cols * tile_rows;
@@ -6414,8 +6265,22 @@ impl MaterialLayerStack {
                 self.height_normal_strength * res_scale,
                 inside_opt,
             );
-            if !self.uv_seam_pairs.is_empty() && self.uv_inside_mask.len() == (w as usize) * (h as usize) {
-                self.apply_3d_normal_seam_blend_tiles(&eval_tiles, is_full);
+            if seams_fit {
+                for texel in self.seams.stitch_normals(&mut self.composite, &eval_tiles) {
+                    let mut show = |texel: u32| {
+                        let (x, y) = (texel % w, texel / w);
+                        self.last_eval_tiles.mark_pixel(x, y);
+                        union_pad = [union_pad[0].min(x), union_pad[1].min(y), union_pad[2].max(x + 1), union_pad[3].max(y + 1)];
+                    };
+                    show(texel);
+                    // The gutter that copies the texel, unless it is copied already.
+                    let tile = (texel / w >> DIRTY_TILE_SHIFT) as usize * tile_cols + (texel % w >> DIRTY_TILE_SHIFT) as usize;
+                    let copies = self.gutter_by_tile.get(tile).into_iter().flatten().filter(|&&(_, source)| source == texel);
+                    for &(copy, source) in copies.filter(|&&(copy, _)| !eval_tiles.contains_pixel(copy % w, copy / w)) {
+                        show(copy);
+                        gutter_pairs.push((copy, source));
+                    }
+                }
             }
         }
 
@@ -6449,256 +6314,6 @@ impl MaterialLayerStack {
             None => union_pad,
         });
         union_comp
-    }
-
-    /// O(dirty_seams) 3D Cross-Seam Edge Blending using `seam_pairs_by_tile` + reusable sort-and-reduce scratch (zero HashMap!).
-    fn apply_3d_seam_blend_tiles(&mut self, eval_tiles: &DirtyTileGrid, is_full: bool, radius_px: u32, ch_gate: u32) {
-        let do_bc = (ch_gate & PACK_CH_BASE) != 0;
-        let do_aorm = (ch_gate & PACK_CH_AORM) != 0;
-        let do_ht = (ch_gate & PACK_CH_NORMAL) != 0;
-        let do_em = (ch_gate & PACK_CH_EMISSIVE) != 0;
-        if !do_bc && !do_aorm && !do_ht && !do_em {
-            return;
-        }
-        let w = self.width as i32;
-        let h = self.height as i32;
-        let wu = self.width as usize;
-        let tile_w = self.tile_width() as i32;
-        let tile_h = self.tile_height() as i32;
-        let rad = radius_px.clamp(1, 8) as i32;
-        let inv_rad = 1.0 / (rad as f32 + 0.5);
-        let inside = &self.uv_inside_mask;
-
-        #[inline]
-        fn blend<const N: usize>(dst: &mut [f32; N], target: [f32; 3], w: f32) {
-            for k in 0..N.min(3) {
-                dst[k] += (target[k] - dst[k]) * w;
-            }
-        }
-
-        let mut pair_indices: Vec<u32> = Vec::new();
-        if is_full || self.seam_pairs_by_tile.is_empty() {
-            pair_indices.extend(0..self.uv_seam_pairs.len() as u32);
-        } else {
-            let mut dirty_ids: Vec<u32> = Vec::new();
-            eval_tiles.collect_dirty_tile_indices(&mut dirty_ids);
-            for tid in dirty_ids {
-                if let Some(bucket) = self.seam_pairs_by_tile.get(tid as usize) {
-                    pair_indices.extend_from_slice(bucket);
-                }
-            }
-            pair_indices.sort_unstable();
-            pair_indices.dedup();
-        }
-        if pair_indices.is_empty() {
-            return;
-        }
-
-        // Precompute step weights once outside the inner loop.
-        let mut step_wts = [0.0f32; 9];
-        step_wts[0] = 1.0;
-        for step in 1..=(rad as usize) {
-            step_wts[step] = smoothstep01(1.0 - step as f32 * inv_rad) * 0.25;
-        }
-
-        // Accumulate into reusable flat Vec + sort_unstable_by_key + linear reduce (zero HashMap / SipHash!).
-        let mut accum = std::mem::take(&mut self.seam_accum_scratch);
-        accum.clear();
-        for &pi in &pair_indices {
-            let pair = self.uv_seam_pairs[pi as usize];
-            let ia = pair.idx_a as usize;
-            let ib = pair.idx_b as usize;
-            if inside[ia] == 0 || inside[ib] == 0 {
-                continue;
-            }
-            let ax0 = (ia % wu) as i32;
-            let ay0 = (ia / wu) as i32;
-            let bx0 = (ib % wu) as i32;
-            let by0 = (ib / wu) as i32;
-            // Only blend seam pairs whose BOTH endpoints were freshly recomposited in `eval_tiles`
-            // (prevents 2nd-hop untouched tiles from ever drifting across incremental strokes!).
-            if !is_full
-                && (!eval_tiles.contains_pixel(ax0 as u32, ay0 as u32)
-                    || !eval_tiles.contains_pixel(bx0 as u32, by0 as u32))
-            {
-                continue;
-            }
-            let mid_bc = if do_bc {
-                let a = self.composite.base_color.data[ia];
-                let b = self.composite.base_color.data[ib];
-                [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1]), 0.5 * (a[2] + b[2])]
-            } else {
-                [0.0; 3]
-            };
-            let (mid_mt, mid_rg) = if do_aorm {
-                (
-                    0.5 * (self.composite.metallic.data[ia][0] + self.composite.metallic.data[ib][0]),
-                    0.5 * (self.composite.roughness.data[ia][0] + self.composite.roughness.data[ib][0]),
-                )
-            } else {
-                (0.0, 0.0)
-            };
-            let mid_ht = if do_ht {
-                0.5 * (self.composite.height.data[ia][0] + self.composite.height.data[ib][0])
-            } else {
-                0.0
-            };
-            let mid_em = if do_em {
-                let a = self.composite.emissive.data[ia];
-                let b = self.composite.emissive.data[ib];
-                [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1]), 0.5 * (a[2] + b[2])]
-            } else {
-                [0.0; 3]
-            };
-            let endpoints = [
-                (ax0, ay0, ax0 / tile_w, ay0 / tile_h, pair.in_a),
-                (bx0, by0, bx0 / tile_w, by0 / tile_h, pair.in_b),
-            ];
-            for (ex0, ey0, tx0, ty0, inward) in endpoints {
-                for step in 0..=rad {
-                    let wt = step_wts[step as usize];
-                    let fs = step as f32;
-                    let px = (ex0 as f32 + inward[0] * fs).round() as i32;
-                    let py = (ey0 as f32 + inward[1] * fs).round() as i32;
-                    if px >= 0 && px < w && py >= 0 && py < h && (px / tile_w) == tx0 && (py / tile_h) == ty0 {
-                        if !is_full && !eval_tiles.contains_pixel(px as u32, py as u32) {
-                            continue;
-                        }
-                        let idx = py as usize * wu + px as usize;
-                        if step == 0 || inside[idx] != 0 {
-                            accum.push((idx as u32, mid_bc, mid_mt, mid_rg, mid_ht, mid_em, wt));
-                        }
-                    }
-                }
-            }
-        }
-        if accum.is_empty() {
-            self.seam_accum_scratch = accum;
-            return;
-        }
-        accum.sort_unstable_by_key(|e| e.0);
-        let mut cursor = 0usize;
-        let len = accum.len();
-        while cursor < len {
-            let idx_u32 = accum[cursor].0;
-            let mut bc_s = [0.0f32; 3];
-            let mut mt_s = 0.0f32;
-            let mut rg_s = 0.0f32;
-            let mut ht_s = 0.0f32;
-            let mut em_s = [0.0f32; 3];
-            let mut w_sum = 0.0f32;
-            let mut max_wt = 0.0f32;
-            while cursor < len && accum[cursor].0 == idx_u32 {
-                let (_, bc, mt, rg, ht, em, wt) = accum[cursor];
-                bc_s[0] += bc[0] * wt;
-                bc_s[1] += bc[1] * wt;
-                bc_s[2] += bc[2] * wt;
-                mt_s += mt * wt;
-                rg_s += rg * wt;
-                ht_s += ht * wt;
-                em_s[0] += em[0] * wt;
-                em_s[1] += em[1] * wt;
-                em_s[2] += em[2] * wt;
-                w_sum += wt;
-                if wt > max_wt {
-                    max_wt = wt;
-                }
-                cursor += 1;
-            }
-            if w_sum <= 1e-6 {
-                continue;
-            }
-            let idx = idx_u32 as usize;
-            let inv_w = 1.0 / w_sum;
-            let blend_w = max_wt.clamp(0.0, 1.0);
-            if do_bc {
-                blend(&mut self.composite.base_color.data[idx], [bc_s[0] * inv_w, bc_s[1] * inv_w, bc_s[2] * inv_w], blend_w);
-            }
-            if do_aorm {
-                let mt_avg = mt_s * inv_w;
-                let rg_avg = rg_s * inv_w;
-                blend(&mut self.composite.metallic.data[idx], [mt_avg; 3], blend_w);
-                blend(&mut self.composite.roughness.data[idx], [rg_avg; 3], blend_w);
-            }
-            if do_ht {
-                let ht_avg = ht_s * inv_w;
-                blend(&mut self.composite.height.data[idx], [ht_avg; 3], blend_w);
-            }
-            if do_em {
-                blend(&mut self.composite.emissive.data[idx], [em_s[0] * inv_w, em_s[1] * inv_w, em_s[2] * inv_w], blend_w);
-            }
-            let px = (idx % wu) as u32;
-            let py = (idx / wu) as u32;
-            self.last_eval_tiles.mark_pixel(px, py);
-        }
-        self.seam_accum_scratch = accum;
-    }
-
-    /// O(dirty_seams) Re-oriented tangent-space normal stitching across 3D UV seams.
-    fn apply_3d_normal_seam_blend_tiles(&mut self, eval_tiles: &DirtyTileGrid, is_full: bool) {
-        let wu = self.width as usize;
-        let inside = &self.uv_inside_mask;
-        let mut pair_indices: Vec<u32> = Vec::new();
-        if is_full || self.seam_pairs_by_tile.is_empty() {
-            pair_indices.extend(0..self.uv_seam_pairs.len() as u32);
-        } else {
-            let mut dirty_ids: Vec<u32> = Vec::new();
-            eval_tiles.collect_dirty_tile_indices(&mut dirty_ids);
-            for tid in dirty_ids {
-                if let Some(bucket) = self.seam_pairs_by_tile.get(tid as usize) {
-                    pair_indices.extend_from_slice(bucket);
-                }
-            }
-            pair_indices.sort_unstable();
-            pair_indices.dedup();
-        }
-        for pi in pair_indices {
-            let pair = self.uv_seam_pairs[pi as usize];
-            let ia = pair.idx_a as usize;
-            let ib = pair.idx_b as usize;
-            if inside[ia] == 0 || inside[ib] == 0 {
-                continue;
-            }
-            let ax = (ia % wu) as u32;
-            let ay = (ia / wu) as u32;
-            let bx = (ib % wu) as u32;
-            let by = (ib / wu) as u32;
-            let a_dirty = is_full || eval_tiles.contains_pixel(ax, ay);
-            let b_dirty = is_full || eval_tiles.contains_pixel(bx, by);
-            if !a_dirty && !b_dirty {
-                continue;
-            }
-            let na = self.composite.normal.data[ia];
-            let nb = self.composite.normal.data[ib];
-            let (ax_n, ay_n) = (na[0] * 2.0 - 1.0, na[1] * 2.0 - 1.0);
-            let (bx_n, by_n) = (nb[0] * 2.0 - 1.0, nb[1] * 2.0 - 1.0);
-            let ta = ax_n * pair.dir_a[0] + ay_n * pair.dir_a[1];
-            let ba = ax_n * pair.in_a[0] + ay_n * pair.in_a[1];
-            let tb = bx_n * pair.dir_b[0] + by_n * pair.dir_b[1];
-            let bb = -(bx_n * pair.in_b[0] + by_n * pair.in_b[1]);
-            // When only one endpoint was freshly recomposited (2nd-hop partner tile), mirror the untouched
-            // already-stitched neighbor normal instead of re-averaging it so incremental eval is 100% idempotent!
-            let (t_mid, b_mid) = match (a_dirty, b_dirty) {
-                (true, true) => (0.5 * (ta + tb), 0.5 * (ba + bb)),
-                (true, false) => (tb, bb),
-                (false, true) => (ta, ba),
-                (false, false) => continue,
-            };
-            if a_dirty {
-                let nax = (t_mid * pair.dir_a[0] + b_mid * pair.in_a[0]).clamp(-0.98, 0.98);
-                let nay = (t_mid * pair.dir_a[1] + b_mid * pair.in_a[1]).clamp(-0.98, 0.98);
-                let naz = (1.0 - nax * nax - nay * nay).max(0.01).sqrt();
-                self.composite.normal.data[ia] = [nax * 0.5 + 0.5, nay * 0.5 + 0.5, naz * 0.5 + 0.5];
-                self.last_eval_tiles.mark_pixel(ax, ay);
-            }
-            if b_dirty {
-                let nbx = (t_mid * pair.dir_b[0] - b_mid * pair.in_b[0]).clamp(-0.98, 0.98);
-                let nby = (t_mid * pair.dir_b[1] - b_mid * pair.in_b[1]).clamp(-0.98, 0.98);
-                let nbz = (1.0 - nbx * nbx - nby * nby).max(0.01).sqrt();
-                self.composite.normal.data[ib] = [nbx * 0.5 + 0.5, nby * 0.5 + 0.5, nbz * 0.5 + 0.5];
-                self.last_eval_tiles.mark_pixel(bx, by);
-            }
-        }
     }
 
     /// **Crack-Free Seamless Geometric Height Displacement**: displaces mesh vertices along their smooth normals
@@ -6999,7 +6614,7 @@ impl MaterialLayerStack {
         self.last_eval_channels = PACK_CH_ALL;
         self.below_cache = None;
         self.last_edited_layer_id = None;
-        self.seam_pairs_by_tile.clear();
+        self.seams = UvSeams::default();
         self.tile_has_gutter.clear();
         self.gutter_by_tile.clear();
         self.dirty_height_varied = false;

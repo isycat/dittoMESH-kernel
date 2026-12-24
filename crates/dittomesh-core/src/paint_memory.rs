@@ -149,7 +149,6 @@ impl MaterialLayerStack {
         self.below_cache = None;
         self.surface = SurfaceMap::default();
         self.eval_gutter_scratch = Vec::new();
-        self.seam_accum_scratch = Vec::new();
         self.composite = Composite::new(1, 1);
     }
 
@@ -185,7 +184,7 @@ impl MaterialLayerStack {
         PaintMemory {
             layers,
             composite: composite_bytes(&self.composite),
-            caches: cache_bytes(&self.layers) + below.sum::<usize>() + self.surface.bytes(),
+            caches: cache_bytes(&self.layers) + below.sum::<usize>() + self.surface.bytes() + self.seams.bytes(),
             history: tally.take(),
         }
     }

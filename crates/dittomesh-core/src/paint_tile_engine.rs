@@ -1104,9 +1104,9 @@ mod tests {
                 max_ht = max_ht.max((hta - htb).abs());
             }
         }
-        assert!(max_bc < 2e-2, "Brushed Copper base_color drift vs evaluate_full: {max_bc}");
-        assert!(max_ht < 2e-2, "Brushed Copper height drift vs evaluate_full: {max_ht}");
-        assert!(max_nr < 5e-2, "Brushed Copper normal drift vs evaluate_full: {max_nr}");
+        assert!(max_bc < 1e-4, "Brushed Copper base_color drift vs evaluate_full: {max_bc}");
+        assert!(max_ht < 1e-4, "Brushed Copper height drift vs evaluate_full: {max_ht}");
+        assert!(max_nr < 1e-4, "Brushed Copper normal drift vs evaluate_full: {max_nr}");
 
         // With seam_blend_px = 0, incremental eval must match evaluate_full() across all UV samples to < 1e-4!
         let mut stack0 = MaterialLayerStack::new(512, 512);

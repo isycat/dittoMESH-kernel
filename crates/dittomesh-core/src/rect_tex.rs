@@ -285,18 +285,17 @@ mod tests {
         }
     }
 
-    #[test]
-    fn painting_any_stack_step_by_step_equals_a_full_refresh() {
-        let mut mesh = primitives::make_grid(2.0, 2.0, 12, 12);
-        mesh.ensure_topology();
+    /// Paints and edits random stacks in small steps, and checks that every texel looks as after a full refresh.
+    fn check_steps(mesh: &Mesh, seeds: std::ops::RangeInclusive<u64>, seam_blend: impl Fn(&mut Dice) -> u32, tolerance: f32) {
         let mut bad = Vec::new();
-        for seed in 1..=150 {
+        for seed in seeds {
             let mut dice = Dice(0x9E37_79B9_7F4A_7C15_u64.wrapping_mul(seed));
             let (mut stack, paints) = random_stack(&mut dice, SIZE);
-            stack.sync_uv_gutter(&mesh);
+            stack.seam_blend_px = seam_blend(&mut dice);
+            stack.sync_uv_gutter(mesh);
             stack.evaluate_full();
             for _ in 0..8 {
-                step(&mut dice, &mut stack, &mesh, &paints);
+                step(&mut dice, &mut stack, mesh, &paints);
                 if dice.roll(2) == 0 {
                     if dice.roll(3) != 0 {
                         stack.push_structural_undo_snapshot();
@@ -322,11 +321,26 @@ mod tests {
                 set.normal.data.clone(), set.ao.data.clone(), set.emissive.data.clone(),
             ];
             for (name, (a, b)) in names.iter().zip(planes(&shown).iter().zip(&planes(&stack.composite.to_pbr()))) {
-                let wrong = a.iter().zip(b).filter(|(a, b)| (0..4).any(|k| (a[k] - b[k]).abs() > 2e-3)).count();
+                let wrong = a.iter().zip(b).filter(|(a, b)| (0..4).any(|k| (a[k] - b[k]).abs() > tolerance)).count();
                 if wrong > 0 { bad.push((seed, name.to_string(), wrong)); }
             }
         }
         assert!(bad.is_empty(), "{} {bad:?}", bad.len());
+    }
+
+    #[test]
+    fn painting_any_stack_step_by_step_equals_a_full_refresh() {
+        let mut mesh = primitives::make_grid(2.0, 2.0, 12, 12);
+        mesh.ensure_topology();
+        check_steps(&mesh, 1..=150, |_| 0, 2e-3);
+    }
+
+    #[test]
+    fn painting_across_uv_seams_step_by_step_equals_a_full_refresh() {
+        let mut mesh = primitives::make_icosphere(0.7, 3);
+        mesh.uv_smart_project(66.0f32.to_radians(), 0.02);
+        mesh.ensure_topology();
+        check_steps(&mesh, 1..=150, |dice| [0, 0, 1, 4, 8][dice.roll(5) as usize], 2e-3);
     }
 
     #[test]
