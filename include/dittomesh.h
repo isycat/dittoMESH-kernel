@@ -865,6 +865,9 @@ int32_t dm_cloth_set_self_collision(DmClothSim* sim, uint32_t enabled, float sel
 /* --- Binary FBX 7.4, Hair Grooming/XPBD, 3D Smoke/Fluid & Grease Pencil v3 --- */
 uint8_t* dm_io_export_fbx_binary(const DmScene* scene, DmMeshId mesh_id, const DmSkeleton* skel, size_t* out_len);
 DmMeshId dm_io_import_fbx_auto(DmScene* scene, const uint8_t* bytes, size_t len, DmSkeleton** out_skel);
+/* Takes the mesh of an imported file apart into the objects of the file. Returns their number, or 0 for a single one.
+   When they fit in out_ids, the mesh is gone and the new meshes are written there. */
+size_t dm_mesh_split_imported_parts(DmScene* scene, DmMeshId mesh_id, DmMeshId* out_ids, size_t cap);
 typedef struct DmHairGroom DmHairGroom;
 DmHairGroom* dm_hair_scatter_on_mesh(const DmScene* scene, DmMeshId mesh_id, uint32_t strand_count, uint32_t points_per_strand, float length, float root_radius, float tip_radius, uint32_t seed);
 void dm_hair_destroy(DmHairGroom* h);

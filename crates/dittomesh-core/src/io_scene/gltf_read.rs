@@ -2,7 +2,8 @@
 
 use std::collections::BTreeMap;
 
-use super::{Json, attach_face_slots, mat4_det3, mat4_identity, mat4_mul, mat4_point};
+use super::parts::note_parts;
+use super::{ImportedPart, Json, attach_face_slots, mat4_det3, mat4_identity, mat4_mul, mat4_point};
 use crate::attr::{AttrColumn, AttrDomain, semantic};
 use crate::material_graph::linear_to_srgb;
 use crate::rigging::Skeleton;
@@ -353,12 +354,20 @@ pub(super) fn read_mesh(root: &Json, nodes: &Nodes, rig: Option<&Rig>, data: &Ac
     };
     let materials = root.get("materials").and_then(Json::as_arr).map_or(0, <[Json]>::len);
     let mut name = None;
+    let mut objects = Vec::new();
     for (index, node) in placed {
         let mesh = meshes.get(index).ok_or("mesh OOB")?;
+        let (vertices, faces) = (parts.positions.len() / 3, parts.slots.len());
         name = name.or_else(|| mesh.get("name").and_then(Json::as_str));
         for primitive in mesh.get("primitives").and_then(Json::as_arr).unwrap_or(&[]) {
             parts.add(primitive, node, nodes, rig, data, materials)?;
         }
+        let own = node.and_then(|n| nodes.nodes[n].get("name")).or_else(|| mesh.get("name")).and_then(Json::as_str);
+        objects.push(ImportedPart {
+            name: own.unwrap_or("Mesh").to_string(),
+            vertices: vertices..parts.positions.len() / 3,
+            faces: faces..parts.slots.len(),
+        });
     }
     if parts.indices.is_empty() {
         return Err("no triangles in the file".into());
@@ -387,6 +396,7 @@ pub(super) fn read_mesh(root: &Json, nodes: &Nodes, rig: Option<&Rig>, data: &Ac
         mesh.material_names.push("Default".into());
     }
     attach_face_slots(&mut mesh, parts.slots);
+    note_parts(&mut mesh, objects);
     Ok(mesh)
 }
 

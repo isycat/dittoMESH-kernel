@@ -3,8 +3,9 @@
 use std::collections::BTreeMap;
 
 use crate::attr::{AttrColumn, AttrDomain, semantic};
+use super::parts::note_parts;
 use super::{
-    SceneAsset, attach_face_slots, attach_polygon_corner_uvs, bind_as_read, mat4_det3, mat4_euler_deg, mat4_euler_xyz_deg, mat4_identity, mat4_inverse, mat4_mul, mat4_point,
+    ImportedPart, SceneAsset, attach_face_slots, attach_polygon_corner_uvs, bind_as_read, mat4_det3, mat4_euler_deg, mat4_euler_xyz_deg, mat4_identity, mat4_inverse, mat4_mul, mat4_point,
     mat4_scale, mat4_translation,
 };
 use crate::rigging::Skeleton;
@@ -292,6 +293,7 @@ struct Scene<'a> {
     /// The joints of the skeleton by their full names.
     joints: Vec<&'a str>,
     skins: Vec<Skin<'a>>,
+    parts: Vec<ImportedPart>,
 }
 
 /// How joints move the points of one mesh.
@@ -345,6 +347,7 @@ impl<'a> Scene<'a> {
         let first = self.points.len() as u32;
         self.points.extend(points.as_chunks::<3>().0.iter().map(|p| mat4_point(world, *p)));
         let count = self.points.len() - first as usize;
+        let first_face = self.slots.len();
         self.name = self.name.or(Some(prim.name));
 
         if let (Some(indices), Some(weights)) = (prim.values("primvars:skel:jointIndices"), prim.values("primvars:skel:jointWeights")) {
@@ -389,6 +392,11 @@ impl<'a> Scene<'a> {
             self.slots.push(slots[face]);
             self.without_material |= slots[face] == NO_MATERIAL;
         }
+        self.parts.push(ImportedPart {
+            name: prim.name.to_string(),
+            vertices: first as usize..self.points.len(),
+            faces: first_face..self.slots.len(),
+        });
     }
 }
 
@@ -529,5 +537,6 @@ pub fn import_usda(src: &str) -> Result<SceneAsset, String> {
     attach_face_slots(&mut mesh, scene.slots.into_iter().map(|s| s.min(last)).collect());
     mesh.material_names.clone_from(&names);
     bind_as_read(&mut mesh);
+    note_parts(&mut mesh, scene.parts);
     Ok(SceneAsset { mesh, skeleton: scene.skeleton, actions: Vec::new(), material_names: names, pbr_textures: None })
 }

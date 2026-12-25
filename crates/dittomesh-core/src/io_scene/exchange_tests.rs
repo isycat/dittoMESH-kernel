@@ -510,3 +510,80 @@ fn stl_is_in_millimeters_with_z_up_and_keeps_detail_at_any_size() {
         assert!((top / (2.0 * scale) - 1.0).abs() < 1e-5, "{top} at {scale}");
     }
 }
+
+#[test]
+fn a_file_with_several_objects_comes_apart_into_them() {
+    let nodes = r#""scenes":[{"nodes":[0,1,2]}],"nodes":[
+        {"name":"Crab","mesh":0},{"name":"Old","mesh":1,"translation":[0,0,4]},{"mesh":0,"translation":[9,0,0]}]"#;
+    let meshes = r#""materials":[{"name":"Skin"},{"name":"Eyes"}],"meshes":[
+        {"name":"Body","primitives":[{"attributes":{"POSITION":0},"material":0},{"attributes":{"POSITION":0},"material":1}]},
+        {"primitives":[{"attributes":{"POSITION":0},"material":1}]}]"#;
+    let whole = import_glb_scene(&triangle_glb(nodes, meshes, "", &[])).unwrap().mesh;
+    let parts = whole.split_imported_parts().expect("three objects");
+    assert_eq!(parts.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Crab", "Old", "Body"]);
+    assert_eq!(parts[0].material_names, ["Skin", "Eyes"]);
+    assert_eq!(slots(&parts[0]), [0, 1]);
+    assert_eq!(parts[1].material_names, ["Eyes"]);
+    assert_bounds(&parts[1], [0.0, 0.0, 4.0], [1.0, 1.0, 4.0]);
+    assert_bounds(&parts[2], [9.0, 0.0, 0.0], [10.0, 1.0, 0.0]);
+    assert!(import_glb_scene(&export_glb_scene(&parts[0], None, &[])).unwrap().mesh.split_imported_parts().is_none());
+}
+
+#[test]
+fn bodies_of_an_fbx_keep_their_own_weights_and_uvs() {
+    // The same body twice, as two geometries on the same two bones, the second one half a meter up and with other weights.
+    let geometry = |id: u32, y: f32, u: f32| {
+        format!(
+            "Geometry: {id}, \"Geometry::\", \"Mesh\" {{
+                Vertices: *12 {{ a: 0,{y},0, 100,{y},0, 100,{y},-100, 0,{y},-100 }}
+                PolygonVertexIndex: *4 {{ a: 0,1,2,-4 }}
+                LayerElementUV: 0 {{
+                    MappingInformationType: \"ByPolygonVertex\"
+                    ReferenceInformationType: \"Direct\"
+                    UV: *8 {{ a: {u},0, 1,0, 1,1, 0,1 }}
+                }}
+            }}\n"
+        )
+    };
+    let skin = |id: u32, bone_of: [u32; 2]| {
+        let cluster = |n: u32, points: &str| {
+            format!("Deformer: {}, \"SubDeformer::\", \"Cluster\" {{ Indexes: *2 {{ a: {points} }} Weights: *2 {{ a: 1,1 }} }}\n", id + n)
+        };
+        let objects = format!("Deformer: {id}, \"Deformer::\", \"Skin\" {{ }}\n") + &cluster(1, "0,1") + &cluster(2, "2,3");
+        let links = format!(
+            "C: \"OO\",{0},{id}\nC: \"OO\",{1},{id}\nC: \"OO\",{2},{0}\nC: \"OO\",{3},{1}\n",
+            id + 1, id + 2, bone_of[0], bone_of[1]
+        );
+        (objects, links)
+    };
+    let (skin_a, links_a) = skin(50, [30, 31]);
+    let (skin_b, links_b) = skin(60, [31, 30]);
+    let file = format!(
+        "; FBX 7.4.0 project file\nGlobalSettings: {{ Properties70: {{ P: \"UpAxis\", \"int\", \"Integer\", \"\",1\nP: \"UnitScaleFactor\", \"double\", \"Number\", \"\",1 }} }}
+        Objects: {{\n{}{}
+            Model: 20, \"Model::body\", \"Mesh\" {{ }}
+            Model: 21, \"Model::body.old\", \"Mesh\" {{ }}
+            Model: 30, \"Model::Root\", \"LimbNode\" {{ }}
+            Model: 31, \"Model::Tip\", \"LimbNode\" {{ }}
+            {skin_a}{skin_b}
+        }}
+        Connections: {{
+            C: \"OO\",10,20\nC: \"OO\",11,21\nC: \"OO\",20,0\nC: \"OO\",21,0\nC: \"OO\",30,0\nC: \"OO\",31,30
+            C: \"OO\",50,10\nC: \"OO\",60,11
+            {links_a}{links_b}
+        }}\n",
+        geometry(10, 0.0, 0.25), geometry(11, 50.0, 0.75)
+    );
+    let asset = import_fbx_ascii(&file).unwrap();
+    assert_eq!(asset.skeleton.as_ref().unwrap().bones.len(), 2);
+    let parts = asset.mesh.split_imported_parts().expect("two bodies");
+    assert_eq!(parts.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["body", "body.old"]);
+    assert_bounds(&parts[1], [0.0, 0.5, -1.0], [1.0, 0.5, 0.0]);
+    for (part, bones, u) in [(&parts[0], [0, 0, 1, 1], 0.25), (&parts[1], [1, 1, 0, 0], 0.75)] {
+        assert_eq!(part.topo.as_ref().unwrap().face_alive.len(), 1, "a quad stays one");
+        let (joints, _) = crate::skin_rest::influences(&part.attrs, 4).expect("weights");
+        assert_eq!(joints.iter().map(|j| j[0]).collect::<Vec<_>>(), bones);
+        assert_eq!(part.attrs.uv0_vertex().unwrap()[0], [u, 0.0]);
+        assert!(exported_skeleton(part, asset.skeleton.as_ref().unwrap()).is_some());
+    }
+}

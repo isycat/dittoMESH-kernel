@@ -18,11 +18,13 @@ use crate::scene::Mesh;
 mod fbx_text;
 mod fbx_write;
 mod gltf_read;
+mod parts;
 mod usd_read;
 #[cfg(test)]
 mod exchange_tests;
 
 pub use fbx_write::{export_fbx_ascii, export_fbx_binary};
+pub use parts::ImportedPart;
 pub use usd_read::import_usda;
 
 /// Full imported/exported 3D scene bundle (Mesh + optional Skeleton + Animation Clips + Material Names + PBR Textures).
@@ -1862,6 +1864,7 @@ fn import_fbx_nodes(roots: &[FbxNode]) -> Result<SceneAsset, String> {
     let mut has_any_uv = false;
     let mut face_mat_ids: Vec<u32> = Vec::new();
     let mut geom_vert_base: BTreeMap<i64, Vec<(usize, usize)>> = BTreeMap::new();
+    let mut parts: Vec<ImportedPart> = Vec::new();
 
     // Where the vertices of each geometry are, once for every object that shows it.
     for gnode in &geometries {
@@ -1953,6 +1956,7 @@ fn import_fbx_nodes(roots: &[FbxNode]) -> Result<SceneAsset, String> {
                 .unwrap_or_default();
 
             let v_base = all_verts.len();
+            let first_face = face_mat_ids.len();
             for p in &raw_verts {
                 all_verts.push(mat4_point(&xform, *p));
             }
@@ -2014,6 +2018,11 @@ fn import_fbx_nodes(roots: &[FbxNode]) -> Result<SceneAsset, String> {
                     local_poly_idx += 1;
                 }
             }
+            parts.push(ImportedPart {
+                name: owner_model_id.map_or_else(|| "Mesh".to_string(), |id| models[&id].name.clone()),
+                vertices: v_base..all_verts.len(),
+                faces: first_face..face_mat_ids.len(),
+            });
         }
     }
 
@@ -2130,6 +2139,7 @@ fn import_fbx_nodes(roots: &[FbxNode]) -> Result<SceneAsset, String> {
     mesh.material_names = material_names.clone();
     let skeleton = if skel.bones.is_empty() { None } else { Some(skel) };
     bind_as_read(&mut mesh);
+    parts::note_parts(&mut mesh, parts);
     Ok(SceneAsset { mesh, skeleton, actions: Vec::new(), material_names, pbr_textures: None })
 }
 

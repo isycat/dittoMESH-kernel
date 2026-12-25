@@ -7258,6 +7258,26 @@ pub unsafe extern "C" fn dm_io_import_fbx_auto(
 })
 }
 
+/// Takes the mesh of an imported file apart into the objects that the file has. Returns how many there are, or 0 when it
+/// has a single one. When they fit in `out_ids`, the mesh is gone and its place is taken by the meshes written there.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mesh_split_imported_parts(scene: *mut DmScene, mesh_id: u64, out_ids: *mut u64, cap: usize) -> usize {
+    catch_ffi_panic("dm_mesh_split_imported_parts", FfiFallback::ffi_fallback(), || {
+    if scene.is_null() { return 0; }
+    let scene = unsafe { &mut (*scene).inner };
+    let Some(mesh) = scene.get(mesh_id) else { return 0; };
+    let count = mesh.imported_parts.len();
+    if count == 0 || out_ids.is_null() || cap < count { return count; }
+    let Some(parts) = mesh.split_imported_parts() else { return 0; };
+    scene.remove_mesh(mesh_id);
+    for (i, part) in parts.into_iter().enumerate() {
+        let id = scene.add_mesh(part);
+        unsafe { *out_ids.add(i) = id; }
+    }
+    count
+})
+}
+
 pub struct DmHairGroom {
     pub inner: dittomesh_core::HairGroom,
 }

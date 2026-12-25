@@ -99,6 +99,8 @@ pub struct Mesh {
     /// Whether the mesh had creases when the stroke began.
     stroke_found_creases: bool,
     pub material_names: Vec<String>,
+    /// The objects of the file that this mesh was read from, if it had several.
+    pub imported_parts: Vec<crate::io_scene::ImportedPart>,
     pub transform_session: crate::viewport::EditTransformSession,
     pub edit_overlay: crate::viewport::EditOverlayCache,
     pub surface_cache: crate::viewport::SurfaceRenderCache,
@@ -177,6 +179,7 @@ impl Clone for Mesh {
             open_edit: None,
             stroke_found_creases: false,
             material_names: self.material_names.clone(),
+            imported_parts: self.imported_parts.clone(),
             transform_session: crate::viewport::EditTransformSession::default(),
             edit_overlay: crate::viewport::EditOverlayCache::default(),
             surface_cache: crate::viewport::SurfaceRenderCache::default(),
@@ -244,6 +247,7 @@ impl Mesh {
             open_edit: None,
             stroke_found_creases: false,
             material_names: Vec::new(),
+            imported_parts: Vec::new(),
             transform_session: crate::viewport::EditTransformSession::default(),
             edit_overlay: crate::viewport::EditOverlayCache::default(),
             surface_cache: crate::viewport::SurfaceRenderCache::default(),
