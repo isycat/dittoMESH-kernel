@@ -587,3 +587,31 @@ fn bodies_of_an_fbx_keep_their_own_weights_and_uvs() {
         assert!(exported_skeleton(part, asset.skeleton.as_ref().unwrap()).is_some());
     }
 }
+
+#[test]
+fn bones_that_nothing_hangs_on_go_on_as_long_as_the_one_above() {
+    let (cube, _) = rigged_cube();
+    let mut skeleton = Skeleton::new("Leg");
+    let thigh = skeleton.add_bone("Thigh", None, [0.0; 3], [0.02, 0.0, 0.0], 0.0);
+    skeleton.add_bone("Foot", Some(thigh), [0.02, 0.0, 0.0], [0.03, 0.0, 0.0], 0.0);
+    skeleton.add_bone("Claw", Some(thigh), [0.0, 0.0, 0.05], [0.0, 0.0, 0.06], 0.0);
+    // The files that ditto3D writes as GLB say where a bone ends. Those of others don't.
+    let mut glb = export_glb_scene(&cube, Some(&skeleton), &[]);
+    let named: Vec<usize> = (0..glb.len() - 6).filter(|&i| glb[i..].starts_with(b"\"tail\"")).collect();
+    assert_eq!(named.len(), 3);
+    for at in named {
+        glb[at + 1] = b'_';
+    }
+    let read = [
+        ("fbx", import_fbx_auto(&export_fbx_binary(&cube, Some(&skeleton)))),
+        ("glb", import_glb_scene(&glb)),
+        ("usd", import_usda(&export_usda(&cube, Some(&skeleton)))),
+    ];
+    for (kind, asset) in read {
+        let bones = asset.unwrap().skeleton.expect("skeleton").bones;
+        for (name, end) in [("Thigh", [0.02, 0.0, 0.0]), ("Foot", [0.04, 0.0, 0.0]), ("Claw", [0.0, 0.0, 0.07])] {
+            let bone = bones.iter().find(|b| b.name == name).unwrap();
+            assert!(bone.tail.iter().zip(end).all(|(a, b)| (a - b).abs() < 1e-5), "{kind} {name}: {:?} instead of {end:?}", bone.tail);
+        }
+    }
+}

@@ -241,7 +241,7 @@ impl Rig {
                     let next = found.iter().find(|&&c| nodes.above(c).find(|&a| known[a]) == Some(n))?;
                     Some(head(*next)).filter(|t| (0..3).any(|k| (t[k] - at[k]).abs() > 1e-6))
                 })
-                .unwrap_or([at[0], at[1] + 0.25, at[2]]);
+                .unwrap_or_else(|| super::end_of_last_bone(&skeleton, parent, at));
             let roll = extras.and_then(|e| e.get("roll")).and_then(Json::as_f64).unwrap_or(0.0) as f32;
             skeleton.add_bone(node.get("name").and_then(Json::as_str).unwrap_or("Bone"), parent, at, tail, roll);
             rest.push(numbers(node, "translation", [0.0; 3]).map(|v| v as f32));

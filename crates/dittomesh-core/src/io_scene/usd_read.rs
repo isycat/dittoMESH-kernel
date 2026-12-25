@@ -481,7 +481,9 @@ fn read_skeleton(prim: &Prim, world: &Mat4) -> Option<Skeleton> {
         let at = head(i);
         let next = joints.iter().position(|j| j.strip_prefix(joint).is_some_and(|rest| rest.starts_with('/')));
         let tail = next.map(head).filter(|t| (0..3).any(|k| (t[k] - at[k]).abs() > 1e-6));
-        skeleton.add_bone(name, parent.map(|p| p as u16), at, tail.unwrap_or([at[0], at[1] + 0.25, at[2]]), 0.0);
+        let parent = parent.map(|p| p as u16);
+        let tail = tail.unwrap_or_else(|| super::end_of_last_bone(&skeleton, parent, at));
+        skeleton.add_bone(name, parent, at, tail, 0.0);
     }
     Some(skeleton)
 }

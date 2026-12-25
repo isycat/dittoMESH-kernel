@@ -2094,7 +2094,7 @@ fn import_fbx_nodes(roots: &[FbxNode]) -> Result<SceneAsset, String> {
                         let d2 = (t[0] - head[0]).powi(2) + (t[1] - head[1]).powi(2) + (t[2] - head[2]).powi(2);
                         d2 > 1e-6
                     })
-                    .unwrap_or([head[0], head[1] + 0.25, head[2]]);
+                    .unwrap_or_else(|| end_of_last_bone(&skel, parent_idx, head));
                 let bidx = skel.add_bone(&models[&lid].name, parent_idx, head, tail, 0.0);
                 bone_id_map.insert(lid, bidx);
             }
@@ -2141,6 +2141,20 @@ fn import_fbx_nodes(roots: &[FbxNode]) -> Result<SceneAsset, String> {
     bind_as_read(&mut mesh);
     parts::note_parts(&mut mesh, parts);
     Ok(SceneAsset { mesh, skeleton, actions: Vec::new(), material_names, pbr_textures: None })
+}
+
+/// Where a bone ends that no other bone hangs on. A file of joints doesn't say, so the bone goes on in the direction
+/// from the bone it hangs on, and is as long as that one.
+fn end_of_last_bone(skeleton: &Skeleton, parent: Option<u16>, head: [f32; 3]) -> [f32; 3] {
+    let Some(above) = parent.and_then(|p| skeleton.bones.get(usize::from(p))) else {
+        return [head[0], head[1] + 0.25, head[2]];
+    };
+    let length = |v: [f32; 3]| v.iter().map(|x| x * x).sum::<f32>().sqrt();
+    let along = |to: [f32; 3]| std::array::from_fn::<f32, 3, _>(|k| to[k] - above.head[k]);
+    let whole = along(above.tail);
+    let way = if length(along(head)) > 1e-5 { along(head) } else { whole };
+    let scale = length(whole) / length(way).max(1e-9);
+    std::array::from_fn(|k| head[k] + way[k] * scale)
 }
 
 /// Auto-detects **Binary FBX 7.4/7.5+** vs **ASCII FBX** and imports into `SceneAsset`!
