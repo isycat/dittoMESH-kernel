@@ -1143,7 +1143,7 @@ impl<const N: usize> FbxLayer<N> {
 
 /// Expands values of polygon corners (`len == flat.len()`), UVs or normals, into those of triangle corners
 /// (`len == tri_count * 3`), preserving seams across shortest-diagonal quad splits and ear-clipped n-gons.
-fn expand_polygon_corners_to_triangles<const N: usize>(
+pub(crate) fn expand_polygon_corners_to_triangles<const N: usize>(
     mesh: &Mesh,
     offsets: &[u32],
     flat: &[u32],

@@ -3,7 +3,8 @@
 use std::fmt::Write as _;
 
 use crate::geometry::GeometryStore;
-use crate::io_scene::{attach_face_slots, attach_polygon_corner_uvs};
+use crate::io_scene::{attach_face_slots, attach_polygon_corner_uvs, expand_polygon_corners_to_triangles};
+use crate::own_normals;
 use crate::scene::Mesh;
 
 /// Parses Wavefront `.obj` text into a `Mesh`, preserving arbitrary n-gons.
@@ -14,6 +15,9 @@ pub fn import_obj(name: &str, obj_text: &str) -> Result<Mesh, String> {
     let mut uvs: Vec<[f32; 2]> = Vec::new();
     // The UV of every corner in `face_verts`.
     let mut corner_uvs: Vec<Option<[f32; 2]>> = Vec::new();
+    let mut normals: Vec<[f32; 3]> = Vec::new();
+    // The normal of every corner in `face_verts`, zeros without one.
+    let mut corner_normals: Vec<[f32; 3]> = Vec::new();
     let mut materials: Vec<String> = Vec::new();
     let mut slots: Vec<u32> = Vec::new();
     // Faces before the first material.
@@ -41,6 +45,7 @@ pub fn import_obj(name: &str, obj_text: &str) -> Result<Mesh, String> {
                 let v = parts.next().map_or(Ok(0.0), |v| parse_f32(Some(v), line_no))?;
                 uvs.push([u, v]);
             }
+            "vn" => normals.push([parse_f32(parts.next(), line_no)?, parse_f32(parts.next(), line_no)?, parse_f32(parts.next(), line_no)?]),
             "usemtl" => {
                 let name = line["usemtl".len()..].trim();
                 let known = materials.iter().position(|m| m == name).unwrap_or_else(|| {
@@ -54,8 +59,8 @@ pub fn import_obj(name: &str, obj_text: &str) -> Result<Mesh, String> {
                 for tok in parts {
                     let mut refs = tok.split('/');
                     let v_str = refs.next().unwrap_or("");
-                    let uv = refs.next().and_then(|t| t.parse::<i64>().ok());
-                    let uv = uv.and_then(|t| if t < 0 { uvs.len().checked_add_signed(t as isize) } else { (t as usize).checked_sub(1) });
+                    let uv = refs.next().and_then(|t| listed(&uvs, t));
+                    let normal = refs.next().and_then(|n| listed(&normals, n));
                     let raw_idx: i64 = v_str
                         .parse()
                         .map_err(|_| format!("line {}: invalid face vertex index '{tok}'", line_no + 1))?;
@@ -74,7 +79,8 @@ pub fn import_obj(name: &str, obj_text: &str) -> Result<Mesh, String> {
                         return Err(format!("line {}: vertex index {} out of bounds", line_no + 1, idx));
                     }
                     face_verts.push(idx as u32);
-                    corner_uvs.push(uv.and_then(|t| uvs.get(t).copied()));
+                    corner_uvs.push(uv);
+                    corner_normals.push(normal.unwrap_or_default());
                 }
                 if face_verts.len() - start_len >= 3 {
                     face_offsets.push(face_verts.len() as u32);
@@ -82,6 +88,7 @@ pub fn import_obj(name: &str, obj_text: &str) -> Result<Mesh, String> {
                 } else {
                     face_verts.truncate(start_len);
                     corner_uvs.truncate(start_len);
+                    corner_normals.truncate(start_len);
                 }
             }
             _ => {}
@@ -93,6 +100,10 @@ pub fn import_obj(name: &str, obj_text: &str) -> Result<Mesh, String> {
         let corner_uvs: Vec<[f32; 2]> = corner_uvs.into_iter().map(Option::unwrap_or_default).collect();
         attach_polygon_corner_uvs(&mut mesh, positions.len(), &face_offsets, &face_verts, &corner_uvs);
     }
+    if !normals.is_empty() {
+        let corner_normals = expand_polygon_corners_to_triangles(&mesh, &face_offsets, &face_verts, &corner_normals);
+        own_normals::keep_imported(&mut mesh, &corner_normals);
+    }
     if !materials.is_empty() && slots.contains(&NO_MATERIAL) {
         materials.push("Default".into());
     }
@@ -100,6 +111,13 @@ pub fn import_obj(name: &str, obj_text: &str) -> Result<Mesh, String> {
     attach_face_slots(&mut mesh, slots.into_iter().map(|s| s.min(last)).collect());
     mesh.material_names = materials;
     Ok(mesh)
+}
+
+/// What a corner of a face names: counted from 1, or back from the last one so far if it is negative.
+fn listed<T: Copy>(list: &[T], number: &str) -> Option<T> {
+    let number: isize = number.parse().ok()?;
+    let at = if number < 0 { list.len().checked_add_signed(number) } else { number.unsigned_abs().checked_sub(1) };
+    list.get(at?).copied()
 }
 
 /// Exports a `Mesh` to Wavefront `.obj` text (preserving n-gon faces when topology is present).

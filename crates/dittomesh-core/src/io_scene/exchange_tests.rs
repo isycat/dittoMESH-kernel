@@ -486,6 +486,17 @@ fn obj_keeps_uvs_and_materials() {
 }
 
 #[test]
+fn obj_keeps_its_own_normals() {
+    let text = "v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nvn 0 0 1\nvn 0.6 0 0.8\nf 1//1 2//2 3//-1 4//-2\n";
+    let mesh = crate::io::import_obj("a", text).unwrap();
+    let shown = mesh.shown_corner_normals();
+    for (&corner, normal) in mesh.geom.tri_indices.iter().zip(shown) {
+        let expected: [f32; 3] = if corner == 0 || corner == 3 { [0.0, 0.0, 1.0] } else { [0.6, 0.0, 0.8] };
+        assert!(normal.iter().zip(expected).all(|(a, b)| (a - b).abs() < 1e-3), "corner {corner}: {normal:?}");
+    }
+}
+
+#[test]
 fn stl_is_in_millimeters_with_z_up_and_keeps_detail_at_any_size() {
     let binary = |scale: f32| {
         let corners = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 2.0]];
