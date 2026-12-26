@@ -233,9 +233,13 @@ pub fn stamps_of(ground: &Ground, brush: &StrokeBrush, stroke: &Stroke, stamp: i
     let foot = Foot { place: [0.0; 3], normal: [0.0; 3] };
     let mut walker = Walker { ground, brush, pressure, random, stamps: 0, until_next: 0.0, until_try: Some(0.0), last_step: 0.0, foot, stamp };
     let points: Vec<ViewPoint> = stroke.points.iter().copied().filter(|point| point.iter().all(|n| n.is_finite())).collect();
-    let mut last = None;
+    let mut last: Option<Leg> = None;
     for pair in points.windows(2).filter(|pair| distance(pair[0], pair[1]) > 0.0) {
         let mut leg = Leg::of(&mut walker, pair[0], pair[1]);
+        // Where the path turns back, the tries begin anew.
+        if walker.until_try.is_some() && last.as_ref().is_some_and(|last| last.is_turned_back_by(&leg)) {
+            walker.until_try = Some(RETRY);
+        }
         while walker.stamps < MAX_STAMPS && leg.go_on(&mut walker) {
             leg.try_at(&mut walker);
         }
@@ -273,6 +277,11 @@ impl Leg {
         let (across_view, up_view) = (to[0] - from[0], to[1] - from[1]);
         let direction = add(scaled(right, across_view), scaled(up, up_view));
         Self { from, to, direction, in_view: across_view.abs().max(up_view.abs()), part: 0.0 }
+    }
+
+    fn is_turned_back_by(&self, next: &Self) -> bool {
+        let [one, other] = [self, next].map(|leg| [leg.to[0] - leg.from[0], leg.to[1] - leg.from[1]]);
+        one[0] * other[0] + one[1] * other[1] < 0.0
     }
 
     /// Goes to the next stamp, or to the next try for one. False if that is after this leg.
