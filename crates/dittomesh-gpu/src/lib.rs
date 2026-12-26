@@ -34,6 +34,9 @@ fn unpack_shading_and_displacement(packed: i32) -> (i32, i32) {
     (mode, disp_fixed)
 }
 
+/// The part of the light a surface emits that a lens spreads around it. More of it lies over dark surfaces like fog.
+const GLOW_INTENSITY: f32 = 0.06;
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct GpuMaterialSlot {
@@ -1511,7 +1514,7 @@ impl GpuViewport {
                 &self.bloom_comp_ubo,
                 0,
                 bytemuck::bytes_of(&BlurUniforms {
-                    step_intensity: [0.0, 0.0, 1.56, 0.0],
+                    step_intensity: [0.0, 0.0, GLOW_INTENSITY, 0.0],
                 }),
             );
         }

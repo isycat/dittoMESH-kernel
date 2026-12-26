@@ -168,6 +168,9 @@ const STUDIO_SOFT2_DIR: vec3<f32> = vec3<f32>(-0.7014, 0.3808, -0.6012);
 const KEY_LIGHT_DIR: vec3<f32> = vec3<f32>(0.5767, 0.6596, 0.4797);
 const FILL_LIGHT_DIR: vec3<f32> = vec3<f32>(-0.6801, 0.2800, -0.6781);
 const RIM_LIGHT_DIR: vec3<f32> = vec3<f32>(-0.1800, 0.5200, -0.8350);
+const KEY_LIGHT: vec3<f32> = vec3<f32>(2.45, 2.42, 2.38);
+const FILL_LIGHT: vec3<f32> = vec3<f32>(0.78, 0.82, 0.90);
+const RIM_LIGHT: vec3<f32> = vec3<f32>(0.52, 0.55, 0.62);
 
 fn perturb_normal(n: vec3<f32>, dp1: vec3<f32>, dp2: vec3<f32>, duv1: vec2<f32>, duv2: vec2<f32>, map_n: vec3<f32>) -> vec3<f32> {
     let dp2perp = cross(dp2, n);
@@ -209,11 +212,14 @@ fn linear_to_srgb(c_in: vec3<f32>) -> vec3<f32> {
     return mix(lo, hi, step(vec3<f32>(0.0031308), c));
 }
 
-fn pbr_neutral_tone_map(color_in: vec3<f32>) -> vec3<f32> {
+// Khronos PBR Neutral. It takes away the light that a surface reflects of an evenly bright sky, so that colours look the way
+// they were painted. `reflected` is how much of that there is: a dim studio or a view without reflections adds less, and
+// taking away more would make dark colours black and garish.
+fn pbr_neutral_tone_map(color_in: vec3<f32>, reflected: f32) -> vec3<f32> {
     let start_compression = 0.76;
     let desaturation = 0.15;
     let x = min(color_in.r, min(color_in.g, color_in.b));
-    let offset = select(0.04, x - 6.25 * x * x, x < 0.08);
+    let offset = min(select(0.04, x - 6.25 * x * x, x < 0.08), reflected);
     var color = color_in - vec3<f32>(offset);
     let peak = max(color.r, max(color.g, color.b));
     if (peak < start_compression) {
@@ -402,7 +408,7 @@ fn eval_view_space_matcap(n: vec3<f32>, view_dir: vec3<f32>, cam_right: vec3<f32
     let spec = pow(max(dot(vn, normalize(vec3<f32>(-0.22, 0.42, 0.88))), 0.0), 28.0);
     let diffuse_light = vec3<f32>(0.24) + vec3<f32>(0.88, 0.87, 0.86) * key + vec3<f32>(0.26, 0.28, 0.32) * fill;
     let hdr = base_lin * diffuse_light + vec3<f32>(0.18) * spec + base_lin * rim * 0.32;
-    return linear_to_srgb(pbr_neutral_tone_map(hdr));
+    return linear_to_srgb(pbr_neutral_tone_map(hdr, 0.18 * spec));
 }
 
 fn parallax_occlusion_uv(
@@ -635,20 +641,20 @@ fn fs_main(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0)
             + vec3<f32>(0.22, 0.24, 0.28) * fill + vec3<f32>(0.10) * wrap;
         let hdr_clay = base_lin * clay_light * (0.35 + 0.65 * ao) + vec3<f32>(0.075) * spec
             + base_lin * rim * 0.16 + em_lin;
-        return vec4<f32>(clamp(linear_to_srgb(pbr_neutral_tone_map(hdr_clay)), vec3<f32>(0.0), vec3<f32>(1.0)), tex_alpha * opacity);
+        return vec4<f32>(clamp(linear_to_srgb(pbr_neutral_tone_map(hdr_clay, 0.075 * spec)), vec3<f32>(0.0), vec3<f32>(1.0)), tex_alpha * opacity);
     }
     if (shading == 5) {
         let hemi = clamp(n.y * 0.5 + 0.5, 0.0, 1.0);
         let head = clamp(dot(n, view_dir), 0.0, 1.0);
         let simple_light = mix(vec3<f32>(0.28, 0.29, 0.32), vec3<f32>(0.54, 0.55, 0.58), hemi) + vec3<f32>(0.44) * head;
         let hdr_simple = base_lin * simple_light * (0.45 + 0.55 * ao) + em_lin;
-        return vec4<f32>(clamp(linear_to_srgb(pbr_neutral_tone_map(hdr_simple)), vec3<f32>(0.0), vec3<f32>(1.0)), tex_alpha * opacity);
+        return vec4<f32>(clamp(linear_to_srgb(pbr_neutral_tone_map(hdr_simple, 0.0)), vec3<f32>(0.0), vec3<f32>(1.0)), tex_alpha * opacity);
     }
 
     let slab = open_pbr_slab(base_lin, rough, metal, coat_w, coat_r, fuzz_w, sss_w, max(ndotv, 1e-4));
-    let direct = eval_open_pbr_light(n, view_dir, KEY_LIGHT_DIR, vec3<f32>(2.45, 2.42, 2.38), slab)
-        + eval_open_pbr_light(n, view_dir, FILL_LIGHT_DIR, vec3<f32>(0.78, 0.82, 0.90), slab)
-        + eval_open_pbr_light(n, view_dir, RIM_LIGHT_DIR, vec3<f32>(0.52, 0.55, 0.62), slab);
+    let direct = eval_open_pbr_light(n, view_dir, KEY_LIGHT_DIR, KEY_LIGHT, slab)
+        + eval_open_pbr_light(n, view_dir, FILL_LIGHT_DIR, FILL_LIGHT, slab)
+        + eval_open_pbr_light(n, view_dir, RIM_LIGHT_DIR, RIM_LIGHT, slab);
 
     // Ambient occlusion dims only the sky's light, as in glTF. OpenPBR itself has no such input.
     let irrad = eval_studio_irradiance(n) * ao;
@@ -662,7 +668,10 @@ fn fs_main(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0)
 
     let glow = em_lin * ((1.0 - slab.coat_albedo) * (1.0 - slab.fuzz));
     let hdr = direct + ibl + glow;
-    let lit = linear_to_srgb(pbr_neutral_tone_map(hdr));
+    let studio = max(dot(n, KEY_LIGHT_DIR), 0.0) * KEY_LIGHT + max(dot(n, FILL_LIGHT_DIR), 0.0) * FILL_LIGHT
+        + max(dot(n, RIM_LIGHT_DIR), 0.0) * RIM_LIGHT;
+    let reflected = max(direct + ibl - (slab.diffuse + slab.subsurface) * (studio * 0.318309886 + irrad), vec3<f32>(0.0));
+    let lit = linear_to_srgb(pbr_neutral_tone_map(hdr, min(reflected.r, min(reflected.g, reflected.b))));
     let xray_fresnel = pow(1.0 - ndotv, 2.2);
     let xray_alpha = mix(0.28, 0.62, xray_fresnel);
     let alpha = select(tex_alpha * opacity, xray_alpha * tex_alpha * opacity, shading == 3);
@@ -1055,11 +1064,24 @@ fn fs_blur(in: QuadVsOut) -> @location(0) vec4<f32> {
     return vec4<f32>(acc, 1.0);
 }
 
+// The light of the glowing area itself, without its rim of one texel. The texels are larger than the pixels of the picture, so
+// near a rim, and all along a thin line, they also cover pixels that don't glow.
+fn glow_within(uv: vec2<f32>) -> vec3<f32> {
+    let texel = 1.0 / vec2<f32>(textureDimensions(u_glow_tex));
+    var least = textureSampleLevel(u_glow_tex, u_blur_sampler, uv, 0.0).rgb;
+    for (var i = 0; i < 4; i++) {
+        let side = f32((i & 1) * 2 - 1);
+        let offset = select(vec2<f32>(0.0, side), vec2<f32>(side, 0.0), i < 2) * texel;
+        least = min(least, textureSampleLevel(u_glow_tex, u_blur_sampler, uv + offset, 0.0).rgb);
+    }
+    return least;
+}
+
 @fragment
 fn fs_comp(in: QuadVsOut) -> @location(0) vec4<f32> {
     // Only the halo around a glowing area. The area itself already shows the light its material emits.
     let blurred = textureSampleLevel(u_blur_tex, u_blur_sampler, in.uv, 0.0).rgb;
-    let glow = textureSampleLevel(u_glow_tex, u_blur_sampler, in.uv, 0.0).rgb;
+    let glow = glow_within(in.uv);
     let hdr = max(blurred - glow, vec3<f32>(0.0)) * u_blur.step_intensity.z;
     let c = hdr / (vec3<f32>(1.0) + hdr);
     let lo = c * 12.92;

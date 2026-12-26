@@ -187,11 +187,12 @@ fn alpha_blend() -> wgpu::BlendState {
     wgpu::BlendState::ALPHA_BLENDING
 }
 
-fn additive_blend() -> wgpu::BlendState {
+/// Adds light to what is there, and less of it where that is already bright.
+fn screen_blend() -> wgpu::BlendState {
     wgpu::BlendState {
         color: wgpu::BlendComponent {
             src_factor: wgpu::BlendFactor::One,
-            dst_factor: wgpu::BlendFactor::One,
+            dst_factor: wgpu::BlendFactor::OneMinusSrc,
             operation: wgpu::BlendOperation::Add,
         },
         alpha: wgpu::BlendComponent::OVER,
@@ -673,7 +674,7 @@ impl GpuPipelines {
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: COLOR_FORMAT,
-                    blend: Some(additive_blend()),
+                    blend: Some(screen_blend()),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
             }),
