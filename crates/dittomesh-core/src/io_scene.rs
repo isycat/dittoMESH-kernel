@@ -883,6 +883,10 @@ fn read_glb(bytes: &[u8], decode: bool) -> Result<SceneAsset, String> {
                     }
                 }
                 set.custom.extend(gltf_graph::read_channels(&root, m0, &decode_gltf_tex));
+                if let Some(height) = set.custom.remove(gltf_graph::HEIGHT) {
+                    let one = (height.data.len() == 1).then(|| Tex2D::new(set.base_color.width, set.base_color.height, height.data[0]));
+                    set.height = one.unwrap_or(height);
+                }
                 if m0.get("alphaMode").and_then(Json::as_str).is_some_and(|m| m != "OPAQUE") {
                     let mut op = Tex2D::new(set.base_color.width, set.base_color.height, [1.0, 1.0, 1.0, 1.0]);
                     for (dst, src) in op.data.iter_mut().zip(set.base_color.data.iter()) {

@@ -895,6 +895,7 @@ fn stack_with_channels() -> MaterialLayerStack {
     stack.set_fill_custom_channel(layer, "Flow", [2.0, -1.0, 0.0, 1.0]);
     stack.set_fill_custom_channel(layer, "Subsurface", [0.2, 0.2, 0.2, 1.0]);
     stack.evaluate_full();
+    stack.composite.height.data.iter_mut().for_each(|px| *px = [0.25]);
     stack.composite.emissive.data.iter_mut().enumerate().for_each(|(i, px)| *px = if i == 0 { [4.0, 2.0, 0.0] } else { [0.0; 3] });
     stack
 }
@@ -920,16 +921,50 @@ fn glb_keeps_bright_glow_and_every_channel() {
         ("Flow", "vector3"),
         ("base_color", "color3"),
         ("emission_mask_2", "float"),
+        ("height", "float"),
         ("subsurface_color", "color3"),
         ("subsurface_weight", "float"),
     ];
     assert_eq!(found, expected);
     assert_eq!(outputs["Emission_mask"].get("uiname").and_then(Json::as_str), Some("Emission mask"));
 
-    let custom = import_glb_scene(&file).unwrap().pbr_textures.unwrap().custom;
+    let maps = import_glb_scene(&file).unwrap().pbr_textures.unwrap();
+    assert!(is_near(&maps.height.data[0], &[0.25]) && maps.height.data.len() == 16, "{:?}", maps.height.data);
+    let custom = maps.custom;
+    assert!(!custom.contains_key("height"));
     let first = |name: &str| custom[name].data[0];
     assert!(is_near(&first("Emission mask"), &[0.6]) && is_near(&first("emission_mask"), &[-3.0]), "{:?}", first("emission_mask"));
     assert!(is_near(&first("Flow"), &[2.0, -1.0, 0.0]) && is_near(&first("subsurface"), &[0.2]));
+}
+
+#[test]
+fn glb_keeps_fine_steps_and_height_beyond_the_range_of_a_picture() {
+    let mut cube = make_cube(1.0);
+    cube.uv_smart_project(1.0, 0.02);
+    let mut stack = MaterialLayerStack::new(4, 4);
+    let layer = stack.add_fill_layer("Base", [0.8, 0.4, 0.2, 1.0], 0.0, 0.5, 0.5);
+    for (name, value) in [("Opacity", 0.5012), ("Anisotropy", 0.3012), ("Fuzz", 1.0), ("Fuzz roughness", 0.7012)] {
+        stack.register_custom_channel(name, [0.0; 4], ColorDepth::F16Half, ColorSpace::Data, true);
+        stack.set_fill_custom_channel(layer, name, [value, value, value, 1.0]);
+    }
+    stack.evaluate_full();
+    let plain = json_of(&export_glb_scene_painted(&cube, None, &[], &stack, false));
+    assert!(plain.get("extensions").is_none(), "without a height or channels of its own, it needs no graph");
+
+    stack.composite.height.data.iter_mut().enumerate().for_each(|(i, px)| *px = [i as f32 / 10.0 - 0.3]);
+    for webp in [false, true] {
+        let file = export_glb_scene_painted(&cube, None, &[], &stack, webp);
+        let json = json_of(&file);
+        let fine = |image: &str, at: usize, value: f32| {
+            let found = texel(&json, &file, image, 0, false)[at];
+            assert!((found - value).abs() < 1e-4, "{image}: {found} is not {value}");
+        };
+        fine("Material_base_color", 3, 0.5012);
+        fine("Material_specular_roughness_anisotropy", 2, 0.3012);
+        fine("Material_sheen_color", 3, 0.7012);
+        let height = import_glb_scene(&file).unwrap().pbr_textures.unwrap().height;
+        assert!(height.data.iter().enumerate().all(|(i, px)| (px[0] - (i as f32 / 10.0 - 0.3)).abs() < 1e-4), "{:?}", height.data);
+    }
 }
 
 #[test]

@@ -103,7 +103,7 @@ pub(super) const EMISSION: u32 = 6;
 pub(super) struct Channel {
     /// The input of OpenPBR that it drives, or the user's name in the letters that MaterialX allows.
     pub(super) name: String,
-    /// The name that the user gave.
+    /// The name that the user gave. Empty for the height, which every material has.
     pub(super) label: String,
     /// Whether `name` is one of OpenPBR's.
     pub(super) standard: bool,
@@ -228,6 +228,25 @@ impl<'a> Look<'a> {
         out
     }
 
+    /// The height, if there is any.
+    pub(super) fn height(&self) -> Option<Channel> {
+        const NONE: f32 = 0.5;
+        let values: Cow<[[f32; 1]]> = match *self {
+            Self::Set(set) => set.height.data.iter().map(|px| [px[0]]).collect(),
+            Self::Packed(maps) => maps.to_pbr().height.data.iter().map(|px| [px[0]]).collect(),
+            Self::Layers(stack) => Cow::Borrowed(&stack.composite.height.data),
+        };
+        let first = values.first()?[0];
+        let (mut low, mut high, mut most) = (0.0f32, 1.0f32, f32::NEG_INFINITY);
+        for [v] in values.iter().filter(|[v]| v.is_finite()) {
+            (low, high, most) = (low.min(*v), high.max(*v), most.max(*v));
+        }
+        let fine = !matches!(self, Self::Packed(_));
+        let flat = values.iter().all(|[v]| *v == first);
+        let is_none = flat && (first - NONE).abs() < 1.0 / 255.0;
+        (!is_none).then(|| Channel { name: "height".into(), label: String::new(), standard: false, kind: Kind::Float, range: (low, high), fine, flat, most })
+    }
+
     /// What it shows on one UV tile.
     pub(super) fn tile(self, tile: (u32, u32)) -> Tile<'a> {
         let set = match self {
@@ -279,10 +298,14 @@ impl Tile<'_> {
 
     /// A channel as its picture holds it, from 0 to 1.
     pub(super) fn channel(&self, channel: &Channel) -> Tex2D {
-        let Some((_, whole)) = self.look.customs().find(|(label, _)| **label == channel.label) else { return Tex2D::new_gray(1, 1, 0.0) };
-        let mut tex = match self.look {
-            Look::Layers(stack) if self.look.grid() != (1, 1) => stack.tile_of(whole, self.tile),
-            _ => whole.clone(),
+        let mut tex = if channel.label.is_empty() {
+            self.map(HEIGHT)
+        } else {
+            let Some((_, whole)) = self.look.customs().find(|(label, _)| **label == channel.label) else { return Tex2D::new_gray(1, 1, 0.0) };
+            match self.look {
+                Look::Layers(stack) if self.look.grid() != (1, 1) => stack.tile_of(whole, self.tile),
+                _ => whole.clone(),
+            }
         };
         let (low, high) = channel.range;
         let place = |v: f32| ((v - low) / (high - low)).clamp(0.0, 1.0);

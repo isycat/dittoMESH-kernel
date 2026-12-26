@@ -2,8 +2,8 @@
 //! several UV tiles has one for each, since a glTF texture is a single picture. UVs go on past 1 there, so textures repeat,
 //! as they do in glTF without a sampler.
 //!
-//! Channels that glTF has no place for are outputs of a MaterialX graph (`KHR_texture_procedurals`), where other programs
-//! find them by name.
+//! Nothing that is painted stays out. The height, and channels that glTF has no place for, are outputs of a MaterialX graph
+//! (`KHR_texture_procedurals`), where other programs find them by name.
 
 use super::surface::{self, Channel, Kind, Look, Tile};
 use super::{SceneMaps, SlotPart, json_escape, push_bv};
@@ -169,7 +169,7 @@ impl Graph {
                 node = self.node(&format!("{name}__{step}"), step, kind, &inputs);
             }
         }
-        self.output(name, kind, node, Some(&channel.label));
+        self.output(name, kind, node, Some(channel.label.as_str()).filter(|label| !label.is_empty()));
     }
 }
 
@@ -220,14 +220,13 @@ impl Writer<'_> {
         self.textures.len() - 1
     }
 
-    fn picture(&mut self, name: &str, tex: &Tex2D, pixels: PngPixels, srgb: bool, dither: bool) -> usize {
+    /// `fine` is for pictures that 256 steps are too few for.
+    fn picture(&mut self, name: &str, tex: &Tex2D, pixels: PngPixels, fine: bool, srgb: bool, dither: bool) -> usize {
         let tex = tex.flipped_v();
-        let encoded = if self.use_webp {
-            image_io::encode_webp_lossless(&tex, srgb)
-        } else {
-            image_io::encode_png_as(&tex, pixels, false, srgb, dither)
-        };
-        self.embed(name, &encoded, self.use_webp)
+        // WebP has 256 steps at most.
+        let webp = self.use_webp && !fine;
+        let encoded = if webp { image_io::encode_webp_lossless(&tex, srgb) } else { image_io::encode_png_as(&tex, pixels, fine, srgb, dither) };
+        self.embed(name, &encoded, webp)
     }
 
     /// The picture of a channel. One that is the same all over needs a single pixel.
@@ -249,13 +248,15 @@ impl Writer<'_> {
         let mut channels = look.channels();
 
         let mut base = tile.map(surface::BASE_COLOR);
+        let mut fine = false;
         if let Some(opacity) = take(&mut channels, "geometry_opacity") {
+            fine = opacity.fine;
             let opacity = tile.channel(&opacity);
             base.data.iter_mut().zip(&opacity.data).for_each(|(px, opacity)| px[3] = opacity[0]);
         }
         let see_through = base.data.iter().any(|px| px[3] < 0.995);
         let pixels = if see_through { PngPixels::Rgba } else { PngPixels::Rgb };
-        let base = self.picture(&format!("{name}_base_color"), &base, pixels, true, true);
+        let base = self.picture(&format!("{name}_base_color"), &base, pixels, fine && see_through, true, true);
 
         // Occlusion in red, roughness in green, metalness in blue.
         let [occlusion, roughness, metalness] = [surface::OCCLUSION, surface::ROUGHNESS, surface::METALNESS].map(|code| tile.map(code));
@@ -263,14 +264,14 @@ impl Writer<'_> {
         for (i, px) in orm.data.iter_mut().enumerate() {
             *px = [occlusion.data.get(i).map_or(1.0, |p| p[0]), px[0], metalness.data.get(i).map_or(0.0, |p| p[0]), 1.0];
         }
-        let orm = self.picture(&format!("{name}_occlusion_roughness_metalness"), &orm, PngPixels::Rgb, false, false);
-        let normal = self.picture(&format!("{name}_geometry_normal"), &tile.map(surface::NORMAL), PngPixels::Rgb, false, true);
+        let orm = self.picture(&format!("{name}_occlusion_roughness_metalness"), &orm, PngPixels::Rgb, false, false, false);
+        let normal = self.picture(&format!("{name}_geometry_normal"), &tile.map(surface::NORMAL), PngPixels::Rgb, false, false, true);
 
         let mut extensions: Vec<String> = Vec::new();
         let glow = look.glow();
         let emission = if glow > 1e-3 {
             let strength = glow.max(1.0);
-            let texture = self.picture(&format!("{name}_emission_color"), &tile.emission(strength), PngPixels::Rgb, true, false);
+            let texture = self.picture(&format!("{name}_emission_color"), &tile.emission(strength), PngPixels::Rgb, false, true, false);
             if strength > 1.0 {
                 self.uses("KHR_materials_emissive_strength");
                 extensions.push(format!("\"KHR_materials_emissive_strength\":{{\"emissiveStrength\":{strength}}}"));
@@ -293,7 +294,7 @@ impl Writer<'_> {
             self.uses("KHR_materials_anisotropy");
             // The direction in red and green is that of the tangent.
             let tex = moved(&tile.channel(&anisotropy), |v| [1.0, 0.5, v, 1.0]);
-            let texture = self.picture(&format!("{name}_{}", anisotropy.name), &tex, PngPixels::Rgb, false, false);
+            let texture = self.picture(&format!("{name}_{}", anisotropy.name), &tex, PngPixels::Rgb, anisotropy.fine, false, false);
             extensions.push(format!("\"KHR_materials_anisotropy\":{{\"anisotropyStrength\":1,\"anisotropyTexture\":{{\"index\":{texture}}}}}"));
         }
         let single = [
@@ -308,6 +309,7 @@ impl Writer<'_> {
             }
         }
 
+        channels.extend(look.height());
         let graph = (!channels.is_empty()).then(|| self.graph(name, &tile, &channels, base, see_through));
         let extensions = if extensions.is_empty() { String::new() } else { format!(",\"extensions\":{{{}}}", extensions.join(",")) };
         let alpha = if see_through { ",\"alphaMode\":\"BLEND\"" } else { "" };
@@ -373,7 +375,7 @@ impl Writer<'_> {
             sheen.data.iter_mut().zip(&tile.channel(roughness).data).for_each(|(px, roughness)| px[3] = roughness[0]);
         }
         let pixels = if roughness.is_some() { PngPixels::Rgba } else { PngPixels::Rgb };
-        let sheen = self.picture(&format!("{name}_sheen_color"), &sheen, pixels, true, false);
+        let sheen = self.picture(&format!("{name}_sheen_color"), &sheen, pixels, roughness.as_ref().is_some_and(|r| r.fine), true, false);
         let mut fallback = format!("\"sheenColorFactor\":[1,1,1],\"sheenColorTexture\":{{\"index\":{sheen}}}");
         if roughness.is_some() {
             fuzz.push_str(&format!(",\"fuzzRoughnessFactor\":1,\"fuzzRoughnessTexture\":{{\"index\":{sheen}}}"));

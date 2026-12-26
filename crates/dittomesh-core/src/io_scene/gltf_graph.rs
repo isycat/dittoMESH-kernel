@@ -21,6 +21,9 @@ fn graph_of(material: &Json) -> Option<usize> {
     }
 }
 
+/// The name of the height, which ditto3D keeps with the maps that every material has.
+pub(super) const HEIGHT: &str = "height";
+
 /// The channels of `material` that no field of glTF holds, by the names that people read.
 pub(super) fn read_channels(root: &Json, material: &Json, decode: Decode) -> Vec<(String, Tex2D)> {
     let Some(graphs) = root.get("extensions").and_then(|e| e.get(GRAPHS)).and_then(|g| g.get("procedurals")).and_then(Json::as_arr) else {
