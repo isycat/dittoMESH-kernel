@@ -90,7 +90,7 @@ fn nearest_rows(island: &[bool], (w, h): (usize, usize)) -> Vec<u32> {
 
 /// Gives every texel of the part that is on no island the value of the nearest one that is, after Meijster. Of two that are as
 /// near, the upper or the right one counts.
-fn fill<const N: usize>(data: &mut [[f32; N]], part: Part, island: &[bool]) {
+fn fill<T: Copy + Send>(data: &mut [T], part: Part, island: &[bool]) {
     let (w, h) = part.size;
     if !island.contains(&true) || !island.contains(&false) {
         return;
@@ -135,6 +135,13 @@ fn fill<const N: usize>(data: &mut [[f32; N]], part: Part, island: &[bool]) {
     });
 }
 
+/// Makes the first row the last one.
+fn turn_over(pixels: &mut [u32], row: usize) {
+    let rows = pixels.len() / row.max(1);
+    let (above, below) = pixels.split_at_mut(rows.div_ceil(2) * row);
+    above.chunks_exact_mut(row).zip(below.chunks_exact_mut(row).rev()).for_each(|(one, other)| one.swap_with_slice(other));
+}
+
 impl MaterialLayerStack {
     /// Which texels of a UV tile belong to an island. None if the texture isn't known to fit a mesh.
     fn islands_of(&self, (tile_u, tile_v): (u32, u32)) -> Option<Vec<bool>> {
@@ -154,14 +161,31 @@ impl MaterialLayerStack {
 
     /// Fills the space between the UV islands in textures of all UV tiles, for a file.
     pub fn fill_gaps<'a, const N: usize>(&self, textures: impl IntoIterator<Item = &'a mut Texture<N>>) {
+        let size = (self.width, self.height);
+        self.fill_all_gaps(textures.into_iter().filter(|tex| (tex.width, tex.height) == size).map(|tex| &mut tex.data[..]));
+    }
+
+    /// The same for the pixels of a picture as large as the texture, with the top row first. False if it has another size.
+    pub fn fill_picture_gaps(&self, pixels: &mut [u32]) -> bool {
+        let row = self.width as usize;
+        if pixels.len() != row * self.height as usize {
+            return false;
+        }
+        turn_over(pixels, row);
+        self.fill_all_gaps([&mut *pixels]);
+        turn_over(pixels, row);
+        true
+    }
+
+    fn fill_all_gaps<'a, T: Copy + Send + 'a>(&self, textures: impl IntoIterator<Item = &'a mut [T]>) {
         let (cols, rows) = (self.udim_cols.max(1), self.udim_rows.max(1));
         let size = (self.tile_width() as usize, self.tile_height() as usize);
         let stride = self.width as usize;
         let tiles: Vec<_> = (0..rows).flat_map(|v| (0..cols).map(move |u| (u, v))).filter_map(|tile| Some((tile, self.islands_of(tile)?))).collect();
-        for tex in textures.into_iter().filter(|tex| (tex.width, tex.height) == (self.width, self.height)) {
+        for texels in textures {
             for ((u, v), island) in &tiles {
                 let first = *v as usize * size.1 * stride + *u as usize * size.0;
-                fill(&mut tex.data, Part { first, stride, size }, island);
+                fill(texels, Part { first, stride, size }, island);
             }
         }
     }
@@ -255,5 +279,17 @@ mod tests {
         assert_eq!(stack.composite.roughness.data, shown);
         let packed = stack.build_packed_export_tex(0);
         assert_eq!(packed.data[127 * SIZE as usize + 127][1], 0.75);
+    }
+
+    #[test]
+    fn pictures_are_filled_like_textures() {
+        const SIZE: usize = 128;
+        let stack = painted(SIZE as u32);
+        let mut picture: Vec<u32> = stack.composite.roughness.data.rchunks_exact(SIZE).flatten().map(|[v]| (v * 100.0) as u32).collect();
+        assert!(stack.fill_picture_gaps(&mut picture));
+        let filled = stack.export_set().roughness;
+        let expected: Vec<u32> = filled.data.rchunks_exact(SIZE).flatten().map(|v| (v[0] * 100.0) as u32).collect();
+        assert_eq!(picture, expected);
+        assert!(!stack.fill_picture_gaps(&mut picture[1..]));
     }
 }

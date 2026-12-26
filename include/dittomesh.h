@@ -1283,6 +1283,8 @@ int32_t dm_mat_stack_pack_dirty_base_aorm(DmMaterialStack* stack, uint32_t* out_
 int32_t dm_mat_stack_push_undo_snapshot(DmMaterialStack* stack);
 uint8_t* dm_io_export_glb_scene_pbr(const DmScene* scene, DmMeshId mesh_id, const DmSkeleton* skel, const DmMaterialStack* stack, uint32_t use_webp, size_t* out_len);
 uint8_t* dm_mat_stack_export_webp(const DmMaterialStack* stack, uint32_t channel_idx, uint32_t srgb, size_t* out_len);
+/* Fills the space between the UV islands in a picture that was packed from the stack, for a file. It has as many pixels as the texture, with the top row first. Returns 0 if count is another number. */
+int32_t dm_mat_stack_fill_gaps_argb_flipped(const DmMaterialStack* stack, int32_t* pixels, uint32_t count);
 int32_t dm_mesh_surface_consume_dirty_ranges(DmScene* scene, DmMeshId mesh_id, DmDirtyRange* out_ranges, uint32_t max_ranges);
 
 /* One part of a mesh's indices, drawn with the material of one slot. */

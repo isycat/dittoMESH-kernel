@@ -6684,6 +6684,20 @@ pub unsafe extern "C" fn dm_mat_stack_export_png(
 })
 }
 
+/// Fills the space between the UV islands in a picture that was packed from the stack, for a file. `pixels` has as many as
+/// the texture, with the top row first. Returns 0 if `count` is another number.
+///
+/// # Safety
+/// `pixels` holds `count` numbers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mat_stack_fill_gaps_argb_flipped(stack: *const DmMaterialStack, pixels: *mut i32, count: u32) -> i32 {
+    catch_ffi_panic("dm_mat_stack_fill_gaps_argb_flipped", FfiFallback::ffi_fallback(), || {
+    if stack.is_null() || pixels.is_null() { return 0; }
+    let pixels = unsafe { std::slice::from_raw_parts_mut(pixels.cast::<u32>(), count as usize) };
+    i32::from(blended(stack).fill_picture_gaps(pixels))
+})
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mat_stack_export_webp(
     stack: *const DmMaterialStack,
