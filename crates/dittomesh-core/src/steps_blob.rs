@@ -156,7 +156,7 @@ impl Writer<'_> {
             brush.culling.unwrap_or(0.0),
             brush.least_size,
             brush.least_flow,
-            brush.start,
+            brush.depth_slack,
             brush.size_jitter,
             brush.flow_jitter,
             brush.rotation_jitter,
@@ -418,7 +418,7 @@ impl<'a> Reader<'a> {
         };
         let [flow, spacing, rotation] = self.floats()?;
         let (follows_path, culls) = (self.flag()?, self.flag()?);
-        let [culling, least_size, least_flow, start, size_jitter, flow_jitter, rotation_jitter, position_jitter] = self.floats()?;
+        let [culling, least_size, least_flow, depth_slack, size_jitter, flow_jitter, rotation_jitter, position_jitter] = self.floats()?;
         Some(StrokeBrush {
             tip,
             size,
@@ -431,7 +431,7 @@ impl<'a> Reader<'a> {
             culling: culls.then_some(culling),
             least_size,
             least_flow,
-            start,
+            depth_slack,
             size_jitter,
             flow_jitter,
             rotation_jitter,

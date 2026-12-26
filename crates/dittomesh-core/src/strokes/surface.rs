@@ -103,6 +103,11 @@ impl PaintSurface {
         if dot(flat, add(add(n[0], n[1]), n[2])) < 0.0 { scaled(flat, -1.0) } else { flat }
     }
 
+    /// Half of the way across the box around the model.
+    pub(crate) fn radius(&self) -> f32 {
+        self.nodes.first().map_or(0.0, |whole| length(sub(whole.high, whole.low)) / 2.0)
+    }
+
     /// How long a side of the texture is on the model, on average over some triangles.
     pub(crate) fn texture_scale(&self, triangles: impl Iterator<Item = usize>) -> f32 {
         let (mut on_model, mut on_texture) = (0.0f64, 0.0f64);

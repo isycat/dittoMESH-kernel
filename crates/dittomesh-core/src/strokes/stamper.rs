@@ -4,17 +4,17 @@ use super::path::Stamp;
 use super::surface::PaintSurface;
 use super::{CULLING_EDGE, StoredValues, StrokeBrush, StrokePicture, TipLaying, TipShape, V3, add, dot, scaled, sub, unit};
 use crate::material_layers::tri_uvs_to_atlas_px;
-use crate::steady_math::{asin, srgb_to_linear};
+use crate::steady_math::srgb_to_linear;
 use crate::tiled_tex::TILE_TEXELS;
 
 const SIDE: usize = 64;
 /// Texels right on the edge between two triangles belong to both.
 const EDGE: f32 = 1e-3;
 const CLEARLY: f32 = 0.1;
-/// Flat stamps are gone at this depth, in half widths, and at full strength as far as it goes beyond 1.
-const FULL_DEPTH: f32 = 1.0093;
-/// Below this the surface counts as flat.
-const BENT: f32 = 0.02;
+/// Everything painted lies this little bit off the middles of the texels, on textures of all sizes.
+const READ: [f32; 2] = [0.5 - 0.027, 0.5 + 0.02];
+/// How much a wrapped stamp closes in around the surface where that drops away.
+const CLOSING_IN: f32 = 0.9;
 const MAX_SAMPLES: usize = 8;
 const ROUNDING: f32 = 0.01;
 
@@ -106,7 +106,7 @@ impl<'a> Sampler<'a> {
         if alpha > 0.0 { (color.map(|c| c / alpha), alpha) } else { (color, alpha) }
     }
 
-    /// What a stamp of the picture shows at a place that counts like those of [`TipShape::strength`].
+    /// What a stamp of the picture shows at a place that counts like those of [`TipShape::at_detail`].
     fn stamp(&self, x: f32, y: f32, detail: f32) -> (V3, f32) {
         let (u, v, wide) = ((x + 1.0) / 2.0, (y + 1.0) / 2.0, detail / 2.0);
         let count = |size: u32| ((wide * size as f32 - ROUNDING).ceil() as usize).clamp(1, MAX_SAMPLES);
@@ -224,35 +224,43 @@ struct OnTip {
     across: V3,
     up: V3,
     detail: f32,
-    laying: TipLaying,
+    is_wrapped: bool,
+    slack: f32,
 }
 
 impl OnTip {
     fn of(at: &Stamp, triangle: &Unwrapped) -> Self {
         let to_tip = |way: V3| scaled([dot(way, at.pose.right), dot(way, at.pose.up), dot(way, at.pose.normal)], 1.0 / at.radius);
         let (across, up) = (to_tip(triangle.across), to_tip(triangle.up));
-        let detail = (across[0].abs() + up[0].abs()).max(across[1].abs() + up[1].abs());
-        Self { start: to_tip(sub(triangle.start, at.center)), across, up, detail, laying: at.laying }
+        let detail = ((across[0] * across[0] + across[1] * across[1] + up[0] * up[0] + up[1] * up[1]) / 2.0).sqrt();
+        Self { start: to_tip(sub(triangle.start, at.center)), across, up, detail, is_wrapped: at.laying == TipLaying::Wrapped, slack: at.slack }
     }
 
-    /// The place on the tip, and how much of the tip's strength is left there. `facing` is the cosine of the angle between the
-    /// surface and the tip.
-    fn place(&self, x: i32, y: i32, facing: f32) -> (f32, f32, f32) {
-        let (cx, cy) = (x as f32 + 0.5, y as f32 + 0.5);
+    /// The place on the tip, and how much of the tip's strength is left there.
+    fn place(&self, x: i32, y: i32) -> (f32, f32, f32) {
+        let (cx, cy) = (x as f32 + READ[0], y as f32 + READ[1]);
         let [x, y, z]: V3 = std::array::from_fn(|k| self.start[k] + cx * self.across[k] + cy * self.up[k]);
         let deep = z.abs();
-        if self.laying != TipLaying::Wrapped {
-            return (x, y, (FULL_DEPTH - deep).min(1.0));
+        if !self.is_wrapped {
+            return (x, y, (1.0 + self.slack - deep).min(1.0));
         }
-        // Along the surface it is further than straight through the air. A ball bends from here to there like the normals do.
-        let flat = (x * x + y * y).sqrt();
-        let half = ((1.0 - facing) / 2.0).clamp(0.0, 1.0).sqrt();
-        if flat > 0.0 && half > BENT {
-            let along = (flat * flat + deep * deep).sqrt() * asin(half) / half;
-            return (x * along / flat, y * along / flat, 1.0);
+        if deep >= 1.0 {
+            return (x, y, 0.0);
         }
-        (x, y, 1.0)
+        let left = 1.0 - CLOSING_IN * deep * deep;
+        (x / left, y / left, 1.0)
     }
+}
+
+/// How far around its middle a stamp may paint anything on the model.
+fn reach_of(at: &Stamp, tip: &TipShape) -> f32 {
+    let reach = tip.reach();
+    if at.laying == TipLaying::Wrapped {
+        return at.radius * reach;
+    }
+    // It goes as deep as it is wide to one side, and at a slant if it lies along the view.
+    let slant = (1.0 - 1.0 / dot(at.pose.normal, at.pose.normal)).max(0.0).sqrt();
+    at.radius * (reach * reach + 1.0 + 2.0 * reach * slant).sqrt()
 }
 
 /// The texels with their middle on a triangle, one bit each. Another triangle that only touches them has no say there.
@@ -313,13 +321,13 @@ impl<'a> Stamper<'a> {
         if at.laying == TipLaying::Texture {
             return self.add_flat(at, tip, picture);
         }
-        let surface = self.surface;
-        surface.each_near(at.center, at.radius * tip.reach(), |t| {
+        let (surface, reach) = (self.surface, reach_of(at, tip));
+        surface.each_near(at.center, reach, |t| {
             if self.slot.is_some_and(|slot| surface.slots[t] != slot) {
                 return;
             }
             if let Some(triangle) = Unwrapped::of(surface, t, self.size, self.udims) {
-                self.add_on(at, tip, culling, picture, &triangle);
+                self.add_on(at, reach, tip, culling, picture, &triangle);
             }
         });
     }
@@ -329,18 +337,19 @@ impl<'a> Stamper<'a> {
         // With several UDIM tiles, the stroke is on the first one.
         let (w, h) = ((self.size.0 / self.udims.0) as f32, (self.size.1 / self.udims.1) as f32);
         let detail = 1.0 / (at.radius * w.min(h));
+        let tip = tip.at_detail(detail);
         let from_to = |k: usize, size: f32| ((at.center[k] - reach) * size).floor() as i32..=((at.center[k] + reach) * size).ceil() as i32;
         for y in from_to(1, h) {
             for x in from_to(0, w) {
-                let away = sub([(x as f32 + 0.5) / w, (y as f32 + 0.5) / h, 0.0], at.center);
+                let away = sub([(x as f32 + READ[0]) / w, (y as f32 + READ[1]) / h, 0.0], at.center);
                 let (tip_x, tip_y) = (dot(away, at.pose.right) / at.radius, dot(away, at.pose.up) / at.radius);
-                let strength = tip.strength(tip_x, tip_y, detail) * at.strength;
+                let strength = tip.strength(tip_x, tip_y) * at.strength;
                 self.paint(x, y, strength, picture.map(|picture| (picture, tip_x, tip_y, detail)));
             }
         }
     }
 
-    fn add_on(&mut self, at: &Stamp, tip: &TipShape, culling: Option<f32>, picture: Option<&Sampler>, triangle: &Unwrapped) {
+    fn add_on(&mut self, at: &Stamp, reach: f32, tip: &TipShape, culling: Option<f32>, picture: Option<&Sampler>, triangle: &Unwrapped) {
         if culling.is_some_and(|culling| triangle.is_turned_away(at.axis, culling)) {
             return;
         }
@@ -354,21 +363,20 @@ impl<'a> Stamper<'a> {
         }
         let x = (dot(offset, across) * bb - dot(offset, up) * ab) / determinant;
         let y = (dot(offset, up) * aa - dot(offset, across) * ab) / determinant;
-        let reach = at.radius * tip.reach();
         let (half_width, half_height) = (reach * (bb / determinant).sqrt() + 1.0, reach * (aa / determinant).sqrt() + 1.0);
         let on_tip = OnTip::of(at, triangle);
-        let needs_normal = at.laying == TipLaying::Wrapped || culling.is_some();
+        let tip = tip.at_detail(on_tip.detail);
         let from = [(x - half_width).floor() as i32, (y - half_height).floor() as i32];
         let to = [(x + half_width).ceil() as i32, (y + half_height).ceil() as i32];
         triangle.each_texel(from, to, |px, py, holds| {
             if !holds && self.is_owned(px, py) {
                 return;
             }
-            let facing = if needs_normal { dot(triangle.normal_at(px, py), at.axis) } else { 1.0 };
-            let (tip_x, tip_y, left) = on_tip.place(px, py, facing);
-            let left = left * StrokeBrush::share_at(culling, facing);
+            let share = if culling.is_some() { StrokeBrush::share_at(culling, dot(triangle.normal_at(px, py), at.axis)) } else { 1.0 };
+            let (tip_x, tip_y, left) = on_tip.place(px, py);
+            let left = left * share;
             if left > 0.0 {
-                let strength = tip.strength(tip_x, tip_y, on_tip.detail) * at.strength * left;
+                let strength = tip.strength(tip_x, tip_y) * at.strength * left;
                 self.paint(px, py, strength, picture.map(|picture| (picture, tip_x, tip_y, on_tip.detail)));
             }
         });

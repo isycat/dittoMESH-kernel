@@ -19,7 +19,7 @@ fn brush(tip: BrushTip) -> StrokeBrush {
         culling: None,
         least_size: 1.0,
         least_flow: 1.0,
-        start: 0.13,
+        depth_slack: 0.0016,
         size_jitter: 0.0,
         flow_jitter: 0.0,
         rotation_jitter: 0.0,
@@ -95,9 +95,6 @@ fn the_next_stamp_is_as_far_away_as_this_one_is_large() {
     close(0.05, found[0].radius, 1e-5);
     found.windows(2).for_each(|pair| close(pair[0].radius, pair[1].center[0] - pair[0].center[0], 1e-4));
     assert!(found.last().unwrap().radius > 0.09);
-    // Of a stroke that begins without any pressure, the first part leaves nothing.
-    let late = stamps(&StrokeBrush { least_size: 0.0, ..half }, &stroke(&[0.0, 1.0]));
-    close(0.132, late[0].radius / 0.1, 5e-3);
 }
 
 #[test]
@@ -159,11 +156,15 @@ fn surfaces_that_face_away_are_culled() {
 
 /// How strong a square stamp on the front of the ball is at some angles to the side.
 fn on_ball(laying: TipLaying, radius: f32, degrees: &[f32]) -> Vec<f32> {
+    let pose = StampPose { normal: [0.0, 0.0, 1.0], right: [1.0, 0.0, 0.0], up: [0.0, 1.0, 0.0] };
+    posed_on_ball(laying, radius, pose, degrees)
+}
+
+fn posed_on_ball(laying: TipLaying, radius: f32, pose: StampPose, degrees: &[f32]) -> Vec<f32> {
     let surface = ball();
     let owned = Owned::of(&surface, None, (PIXELS, PIXELS), (1, 1));
     let mut stamper = Stamper::new(&surface, &owned, None, (PIXELS, PIXELS), (1, 1));
-    let pose = StampPose { normal: [0.0, 0.0, 1.0], right: [1.0, 0.0, 0.0], up: [0.0, 1.0, 0.0] };
-    let stamp = Stamp { center: [0.0, 0.0, 1.0], pose, radius, strength: 1.0, laying, axis: pose.normal };
+    let stamp = Stamp { center: [0.0, 0.0, 1.0], pose, radius, strength: 1.0, laying, axis: pose.normal, slack: 0.002 };
     stamper.add(&stamp, &TipShape::of(&BrushTip::Square), None, None);
     let all = amounts(&mut stamper);
     degrees.iter().map(|d| all[(PIXELS / 2 * PIXELS) as usize + ((d / 360.0 + 0.5) * PIXELS as f32) as usize]).collect()
@@ -179,6 +180,61 @@ fn flat_stamps_fade_with_depth_and_wrapped_ones_keep_their_length() {
     assert_eq!(on_ball(TipLaying::View, 0.8, &[1.0]), [1.0]);
     // The edge was seen at 73.3 degrees, and 1.3 along the surface are 74.5.
     assert_eq!(on_ball(TipLaying::Wrapped, 1.3, &[71.0, 77.0]), [1.0, 0.0]);
+    assert_eq!(on_ball(TipLaying::Wrapped, 0.8, &[40.0]), [1.0]);
+}
+
+#[test]
+fn stamps_come_down_along_a_slanted_view() {
+    // The eye is far to the side, so that a place behind the middle counts as further to that side.
+    let slope = std::f32::consts::SQRT_2;
+    let pose = StampPose { normal: [0.0, 0.0, slope], right: [1.0, 0.0, -1.0], up: [0.0, 1.0, 0.0] };
+    let found = posed_on_ball(TipLaying::View, 0.5, pose, &[28.0, -28.0]);
+    // At 24 degrees to the right it is 0.41 to the side and 0.09 deep, and to the left it reaches further.
+    assert!(found[0] == 0.0 && found[1] > 0.5, "{found:?}");
+}
+
+/// The stamps of a stroke from one place to another on a square, seen straight on, as in the measured rows.
+fn row_of(from: f32, to: f32, pressure: &[f32], change: impl FnOnce(&mut StrokeBrush)) -> Vec<Stamp> {
+    let corners = [[-1.0f32, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]];
+    let uvs = corners.map(|[x, y]| [(x + 1.0) / 2.0, (y + 1.0) / 2.0]).to_vec();
+    let surface = PaintSurface::new(corners.map(|[x, y]| [x, y, 0.0]).to_vec(), vec![[0.0, 0.0, 1.0]; 6], uvs, vec![0; 2]);
+    let (distance, middle, zoom) = (1.70199, -0.285_714, 2.144_506_9);
+    #[rustfmt::skip]
+    let view = StrokeView {
+        view: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, -middle, 0.0, -distance, 1.0],
+        projection: [zoom, 0.0, 0.0, 0.0, 0.0, zoom, 0.0, 0.0, 0.0, 0.0, -1.02, -1.0, 0.0, 0.0, -0.202, 0.0],
+        mirror: None,
+    };
+    let camera = crate::strokes::StrokeCamera::of(&view, false).unwrap();
+    let points = [from, to].map(|x| ((x - middle) * zoom / distance + 1.0) / 2.0);
+    let points = vec![[points[0], 0.5, 0.0], [points[1], 0.5, 1.0]];
+    let mut brush = StrokeBrush { size: 0.05, size_space: SizeSpace::Model, spacing: 1.1, ..brush(BrushTip::Square) };
+    change(&mut brush);
+    let mut stamps = Vec::new();
+    let stroke = Stroke { points, view: Some(view), ..stroke(pressure) };
+    stamps_of(&Ground::Model { surface: &surface, camera }, &brush, &stroke, |stamp| stamps.push(stamp));
+    stamps
+}
+
+#[test]
+fn stamps_stand_where_they_were_measured() {
+    let (start, end) = (-0.928_571_4, -0.328_571_4);
+    let places = |expected: &[f32], found: &[Stamp]| {
+        assert!(found.len() >= expected.len());
+        expected.iter().zip(found).for_each(|(place, stamp)| close(*place, stamp.center[0] - start, 2e-4));
+    };
+    let even = row_of(start, 0.357_142_9, &[], |brush| brush.spacing = 1.25);
+    assert_eq!(even.len(), 21);
+    places(&std::array::from_fn::<f32, 21, _>(|i| i as f32 * 0.0625), &even);
+    // Without any pressure there is no stamp, and the next try is a part of the view further.
+    let flow = row_of(start, end, &[0.0, 1.0], |brush| brush.least_flow = 0.0);
+    places(&[0.07936, 0.13434, 0.18932, 0.24431], &flow);
+    [0.132, 0.224, 0.316, 0.407].iter().zip(&flow).for_each(|(peak, stamp)| close(*peak, stamp.strength, 1e-3));
+    let size = row_of(start, end, &[0.0, 1.0], |brush| brush.least_size = 0.0);
+    places(&[0.11271, 0.12303, 0.13431, 0.14662, 0.16005, 0.17472, 0.19073, 0.2082], &size[4..]);
+    // A stroke that begins beside the model tries again in the same way.
+    let outside = row_of(-1.15, 0.0, &[], |brush| brush.spacing = 1.0);
+    close(-1.15 + 0.05 * 2.0 * 1.5873, outside[0].center[0], 1e-3);
 }
 
 /// Looks at the front of the ball from 4 away, with a field of view of 90 degrees.
