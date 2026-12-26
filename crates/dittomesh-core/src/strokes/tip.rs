@@ -12,6 +12,8 @@ const ROUND_REACH: f32 = 1.1;
 /// How far around the middle of a texel the tip is read, and in how much larger a version than one that fits.
 const AROUND: f32 = 0.35;
 const AROUND_SIZE: f32 = 1.5;
+/// How many pixels beside a picture still blend with its edge, in half pixels and a little more than that.
+const BESIDE: f32 = 1.5;
 
 /// Brings half tones nearer to full strength.
 pub fn harden(value: f32, hardness: f32) -> f32 {
@@ -22,6 +24,12 @@ pub fn harden(value: f32, hardness: f32) -> f32 {
     } else {
         (value / (1.0 - hardness)).min(1.0)
     }
+}
+
+/// Much faster than the one of the standard library where the processor has no instruction for it.
+fn floor(value: f32) -> i32 {
+    let whole = value as i32;
+    whole - i32::from(whole as f32 > value)
 }
 
 struct Gray {
@@ -49,15 +57,24 @@ impl Gray {
     /// Between the pixels, with nothing outside of the picture.
     fn at(&self, u: f32, v: f32) -> f32 {
         let (x, y) = (u * self.width as f32 - 0.5, v * self.height as f32 - 0.5);
-        let (left, top) = (x.floor(), y.floor());
+        let (column, row) = (floor(x), floor(y));
+        let (left, top) = (column as f32, row as f32);
+        let blended = |[a, b, c, d]: [f32; 4]| {
+            let upper = a * (left + 1.0 - x) + b * (x - left);
+            let lower = c * (left + 1.0 - x) + d * (x - left);
+            upper * (top + 1.0 - y) + lower * (y - top)
+        };
+        if column >= 0 && row >= 0 && column + 1 < self.width as i32 && row + 1 < self.height as i32 {
+            let first = row as usize * self.width + column as usize;
+            let (upper, lower) = (&self.values[first..][..2], &self.values[first + self.width..][..2]);
+            return blended([upper[0], upper[1], lower[0], lower[1]]);
+        }
         let value = |dx: i32, dy: i32| {
-            let (x, y) = (left as i32 + dx, top as i32 + dy);
+            let (x, y) = (column + dx, row + dy);
             let inside = (0..self.width as i32).contains(&x) && (0..self.height as i32).contains(&y);
             if inside { self.values[y as usize * self.width + x as usize] } else { 0.0 }
         };
-        let upper = value(0, 0) * (left + 1.0 - x) + value(1, 0) * (x - left);
-        let lower = value(0, 1) * (left + 1.0 - x) + value(1, 1) * (x - left);
-        upper * (top + 1.0 - y) + lower * (y - top)
+        blended([value(0, 0), value(1, 0), value(0, 1), value(1, 1)])
     }
 }
 
@@ -74,16 +91,16 @@ impl Drawn {
         detail / 2.0 * self.sizes[0].width as f32 <= 1.0
     }
 
-    fn strength(&self, x: f32, y: f32, detail: f32) -> f32 {
-        if self.is_larger_than(detail) {
-            return self.read(x, y, 0.0);
-        }
-        let pixels = detail / 2.0 * self.sizes[0].width as f32;
-        // Where it shrinks, a texel is the average of its middle and of four places around it.
-        let size = (log2(pixels) - AROUND_SIZE).clamp(0.0, (self.sizes.len() - 1) as f32);
-        let step = detail * AROUND;
-        let places = [(x, y), (x - step, y), (x + step, y), (x, y - step), (x, y + step)];
-        places.iter().map(|&(x, y)| self.read(x, y, size)).sum::<f32>() / places.len() as f32
+    fn at_detail(&self, detail: f32) -> SizedPicture<'_> {
+        let (size, step) = if self.is_larger_than(detail) {
+            (0.0, 0.0)
+        } else {
+            let pixels = detail / 2.0 * self.sizes[0].width as f32;
+            ((log2(pixels) - AROUND_SIZE).clamp(0.0, (self.sizes.len() - 1) as f32), detail * AROUND)
+        };
+        let coarsest = &self.sizes[size.ceil() as usize];
+        let reach = [1.0 + BESIDE / coarsest.width as f32 + step, self.roundness * (1.0 + BESIDE / coarsest.height as f32) + step];
+        SizedPicture { drawn: self, size, step, reach }
     }
 
     /// Between the pixels and, for a `size` that isn't whole, between two of the versions.
@@ -92,6 +109,30 @@ impl Drawn {
         let part = size.fract();
         let value = self.sizes[size as usize].at(u, v);
         if part == 0.0 { value } else { value + (self.sizes[size as usize + 1].at(u, v) - value) * part }
+    }
+}
+
+/// A picture for stamps where one texel shows a certain part of it.
+pub struct SizedPicture<'a> {
+    drawn: &'a Drawn,
+    size: f32,
+    /// Where the picture shrinks, a texel is the average of its middle and of four places this far around it.
+    step: f32,
+    /// Further from the middle than this it reads nothing.
+    reach: [f32; 2],
+}
+
+impl SizedPicture<'_> {
+    fn strength(&self, x: f32, y: f32) -> f32 {
+        if x.abs() > self.reach[0] || y.abs() > self.reach[1] {
+            return 0.0;
+        }
+        let (size, step) = (self.size, self.step);
+        if step == 0.0 {
+            return self.drawn.read(x, y, size);
+        }
+        let places = [(x, y), (x - step, y), (x + step, y), (x, y - step), (x, y + step)];
+        places.iter().map(|&(x, y)| self.drawn.read(x, y, size)).sum::<f32>() / places.len() as f32
     }
 }
 
@@ -125,7 +166,8 @@ impl Slopes {
             // Halfway between the axes and the diagonals.
             let [across, up] = [0.92388, 0.38268];
             let distance = |at: usize| at as f32 * WIDEST / FAR as f32;
-            (0..=FAR).map(|at| drawn.strength(distance(at) * across, distance(at) * up, fitting)).collect()
+            let sized = drawn.at_detail(fitting);
+            (0..=FAR).map(|at| sized.strength(distance(at) * across, distance(at) * up)).collect()
         })
     }
 }
@@ -142,7 +184,7 @@ pub struct TipShape(Shape);
 /// A tip for stamps of one size.
 pub enum SizedTip<'a> {
     Slope(&'a [f32]),
-    Drawn(&'a Drawn, f32),
+    Picture(SizedPicture<'a>),
     Square,
 }
 
@@ -169,7 +211,7 @@ impl TipShape {
     pub fn at_detail(&self, detail: f32) -> SizedTip<'_> {
         match &self.0 {
             Shape::Round(drawn, slopes) if !drawn.is_larger_than(detail) => SizedTip::Slope(slopes.of(drawn, detail)),
-            Shape::Round(drawn, _) | Shape::Picture(drawn) => SizedTip::Drawn(drawn, detail),
+            Shape::Round(drawn, _) | Shape::Picture(drawn) => SizedTip::Picture(drawn.at_detail(detail)),
             Shape::Square => SizedTip::Square,
         }
     }
@@ -185,7 +227,7 @@ impl SizedTip<'_> {
                 let before = at as usize;
                 if before >= FAR { 0.0 } else { slope[before] + (slope[before + 1] - slope[before]) * (at - before as f32) }
             }
-            Self::Drawn(drawn, detail) => drawn.strength(x, y, *detail),
+            Self::Picture(picture) => picture.strength(x, y),
             Self::Square => f32::from(u8::from(x.abs() <= 1.0 && y.abs() <= 1.0)),
         }
     }

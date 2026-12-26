@@ -224,6 +224,21 @@ fn strokes_on_a_mask_are_kept_too() {
     assert_eq!(bitmap(&stack), painted);
 }
 
+#[test]
+fn looking_at_the_steps_during_a_stroke_adds_none() {
+    let (mut stack, layer) = stack();
+    let mesh = square();
+    dab(&mut stack, &mesh, layer, [-0.4, 0.2, 0.0], 0.9, 0.3);
+    assert!(stack.begin_paint_stroke(layer));
+    for x in [0.0, 0.2] {
+        stack.paint_3d_material_ribbon_stamped(&mesh, layer, &[[x, 0.0, 0.0]], MultiChannelBrush { radius: 0.2, ..Default::default() }, None, 1.0, [0.0; 3], 0, 0, false);
+        assert_eq!(stack.layer_steps(layer, false).unwrap().steps.len(), 1);
+    }
+    assert!(stack.end_paint_stroke());
+    let steps = stack.layer_steps(layer, false).unwrap();
+    assert!(matches!(steps.steps[..], [_, _]) && steps.steps.iter().all(|step| matches!(step.kind, StepKind::Painted(_))));
+}
+
 /// A group with all that a brush can have, and pictures as its tip and paint.
 fn rich_group() -> Arc<LayerStep> {
     let picture = |components: u32, srgb| {

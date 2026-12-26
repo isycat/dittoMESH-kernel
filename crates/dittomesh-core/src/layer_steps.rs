@@ -619,10 +619,14 @@ impl MaterialLayerStack {
         true
     }
 
-    /// The steps of a layer or mask, with one for what other tools have painted since the last.
+    /// The steps of a layer or mask, with one for what other tools have painted since the last. A stroke that is still being
+    /// painted becomes a step only when it ends.
     pub fn layer_steps(&mut self, layer_id: u32, of_mask: bool) -> Option<Arc<LayerSteps>> {
+        let is_painting = self.stroke_undo.as_ref().is_some_and(|stroke| stroke.layer_id == layer_id);
         let layer = find_layer_mut(&mut self.layers, layer_id)?;
-        layer.settle_steps();
+        if !is_painting {
+            layer.settle_steps();
+        }
         layer.steps(of_mask).cloned()
     }
 
