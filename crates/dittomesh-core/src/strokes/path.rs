@@ -143,6 +143,15 @@ pub struct StampPose {
     pub up: V3,
 }
 
+impl StampPose {
+    /// The cosine of the angle between the stamp and a surface with the normal `of`, as it is on the tip, slanted like the places there.
+    pub fn facing(&self, of: V3) -> f32 {
+        let (across, along, towards) = (dot(of, self.right), dot(of, self.up), dot(of, self.normal));
+        let length = (across * across + along * along + towards * towards).sqrt();
+        if length > 0.0 { towards / length } else { 1.0 }
+    }
+}
+
 /// One stamp with its middle at `center`, on the model or, for [`TipLaying::Texture`], at a place u and v of the texture.
 #[derive(Debug, Clone, Copy)]
 pub struct Stamp {
@@ -151,8 +160,6 @@ pub struct Stamp {
     pub radius: f32,
     pub strength: f32,
     pub laying: TipLaying,
-    /// From where a brush with culling judges what faces away: the normal of the surface under its middle.
-    pub axis: V3,
     /// How deep a flat stamp is at its full strength, in half widths of it.
     pub slack: f32,
 }
@@ -383,11 +390,11 @@ impl<F: FnMut(Stamp)> Walker<'_, F> {
 
     fn stamp_at(&self, hit: &SurfaceHit, center: V3, pose: StampPose, radius: f32, strength: f32) -> Option<Stamp> {
         if self.ground.is_texture() {
-            return Some(Stamp { center, pose, radius, strength, laying: TipLaying::Texture, axis: pose.normal, slack: 0.0 });
+            return Some(Stamp { center, pose, radius, strength, laying: TipLaying::Texture, slack: 0.0 });
         }
         if self.brush.laying != TipLaying::Texture {
             let pose = if self.brush.laying == TipLaying::View { along_view(pose, self.ground.towards_eye(hit.position)) } else { pose };
-            return Some(Stamp { center, pose, radius, strength, laying: self.brush.laying, axis: hit.normal, slack: DEEPEST_SLACK.min(self.brush.depth_slack / radius) });
+            return Some(Stamp { center, pose, radius, strength, laying: self.brush.laying, slack: DEEPEST_SLACK.min(self.brush.depth_slack / radius) });
         }
         // From the model onto the texture, where the tip stands upright.
         let scale = hit.texture_scale;
@@ -403,7 +410,6 @@ impl<F: FnMut(Stamp)> Walker<'_, F> {
             radius: radius / scale,
             strength,
             laying: TipLaying::Texture,
-            axis: [0.0, 0.0, 1.0],
             slack: 0.0,
         })
     }

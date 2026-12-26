@@ -1,6 +1,6 @@
 //! Puts stamps into the texture of a mesh, through the UVs of the triangles that they lie on.
 
-use super::path::Stamp;
+use super::path::{Stamp, StampPose};
 use super::surface::PaintSurface;
 use super::{CULLING_EDGE, StoredValues, StrokeBrush, StrokePicture, TipLaying, TipShape, V3, add, dot, scaled, sub, unit};
 use crate::material_layers::tri_uvs_to_atlas_px;
@@ -201,8 +201,8 @@ impl Unwrapped {
     }
 
     /// Whether a brush that stops at the cosine `culling` paints nothing on any of its corners.
-    fn is_turned_away(&self, axis: V3, culling: f32) -> bool {
-        self.corners.iter().all(|&corner| dot(corner, axis) < culling - CULLING_EDGE - CLEARLY)
+    fn is_turned_away(&self, pose: &StampPose, culling: f32) -> bool {
+        self.corners.iter().all(|&corner| pose.facing(corner) < culling - CULLING_EDGE - CLEARLY)
     }
 
     /// The texels that the triangle touches.
@@ -452,7 +452,7 @@ impl<'a> Stamper<'a> {
     }
 
     fn add_on(&mut self, at: &Stamp, reach: f32, tip: &TipShape, culling: Option<f32>, picture: Option<&Sampler>, triangle: &Unwrapped) {
-        if culling.is_some_and(|culling| triangle.is_turned_away(at.axis, culling)) {
+        if culling.is_some_and(|culling| triangle.is_turned_away(&at.pose, culling)) {
             return;
         }
         // The part of the texture that the ball around the stamp cuts out of the plane of the triangle.
@@ -483,7 +483,7 @@ impl<'a> Stamper<'a> {
             if !holds && self.is_owned(texel) || picture.is_none() && self.is_full(texel.0, texel.1) {
                 return;
             }
-            let share = if culling.is_some() { StrokeBrush::share_at(culling, dot(triangle.normal_at(px, py), at.axis)) } else { 1.0 };
+            let share = if culling.is_some() { StrokeBrush::share_at(culling, at.pose.facing(triangle.normal_at(px, py))) } else { 1.0 };
             let (tip_x, tip_y, left) = on_tip.place(px, py);
             let left = left * share;
             if left > 0.0 {

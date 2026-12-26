@@ -1,6 +1,6 @@
 //! The numbers that are expected here were measured on another painting program, and the same as in ditto3D's importer.
 
-use super::super::path::{Ground, StampPose, stamps_of};
+use super::super::path::{Ground, stamps_of};
 use super::super::{BrushTip, SizeSpace, Stroke, StrokeView, length};
 use super::*;
 
@@ -155,6 +155,11 @@ fn surfaces_that_face_away_are_culled() {
         close(value, share(0.5, degrees), 5e-3);
     }
     assert_eq!(StrokeBrush::share_at(None, -1.0), 1.0);
+    let straight = StampPose { normal: [0.0, 0.0, 1.0], right: [1.0, 0.0, 0.0], up: [0.0, 1.0, 0.0] };
+    close(0.6, straight.facing([0.8, 0.0, 0.6]), 1e-6);
+    // A stamp along the view counts the angle on its slanted tip, here with the eye at 45 degrees to the side.
+    let slanted = StampPose { normal: [0.0, 0.0, std::f32::consts::SQRT_2], right: [1.0, 0.0, -1.0], ..straight };
+    close((2.0f32 / 3.0).sqrt(), slanted.facing([0.0, 0.0, 1.0]), 1e-6);
 }
 
 /// How strong a square stamp on the front of the ball is at some angles to the side.
@@ -167,7 +172,7 @@ fn posed_on_ball(laying: TipLaying, radius: f32, pose: StampPose, degrees: &[f32
     let surface = ball();
     let owned = Owned::of(&surface, None, (PIXELS, PIXELS), (1, 1));
     let mut stamper = Stamper::new(&surface, &owned, (PIXELS, PIXELS), (1, 1));
-    let stamp = Stamp { center: [0.0, 0.0, 1.0], pose, radius, strength: 1.0, laying, axis: pose.normal, slack: 0.002 };
+    let stamp = Stamp { center: [0.0, 0.0, 1.0], pose, radius, strength: 1.0, laying, slack: 0.002 };
     stamper.add(&stamp, &TipShape::of(&BrushTip::Square), None, None);
     let all = amounts(&mut stamper);
     degrees.iter().map(|d| all[(PIXELS / 2 * PIXELS) as usize + ((d / 360.0 + 0.5) * PIXELS as f32) as usize]).collect()
