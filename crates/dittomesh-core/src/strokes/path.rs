@@ -18,6 +18,8 @@ const PIECE_OF_VIEW: f32 = 0.0125;
 const SHORTEST_STEP: f32 = 1e-3;
 /// Where there is no surface or no pressure for a stamp, the next try is this much of the view further.
 const RETRY: f32 = 0.05;
+/// The most by which the view may change a step.
+const MOST_CHANGE: f32 = 0.25;
 /// How well the way to a stamp must fit, as a part of it.
 const WAY_TOLERANCE: f32 = 1e-4;
 /// Stamps are not laid along a view that is more slanted than this cosine.
@@ -99,6 +101,17 @@ impl Ground<'_> {
             Self::Model { camera, .. } => camera.height_at(place),
             Self::Texture { .. } => 1.0,
         }
+    }
+
+    /// Painting programs measure a step in two halves, each by the scale of the view where it begins. So a `step` is a little short where
+    /// the surface comes nearer.
+    fn step_as_seen(&self, place: V3, direction: V3, step: f32) -> f32 {
+        let width = self.view_width_at(place);
+        if width <= 0.0 {
+            return step;
+        }
+        let change = (self.view_width_at(add(place, scaled(direction, step))) / width - 1.0) / 2.0;
+        step * (1.0 + change.clamp(-MOST_CHANGE, MOST_CHANGE))
     }
 
     fn shortest_piece(&self) -> f32 {
@@ -332,7 +345,8 @@ impl Leg {
             [Some(start), Some(end)] => sub(end, start),
             _ => self.direction(walker.ground),
         };
-        if let Some(step) = hit.and_then(|hit| walker.place(&hit, way, time)) {
+        if let Some((step, place)) = hit.and_then(|hit| walker.place(&hit, way, time).map(|step| (step, hit.position))) {
+            let step = walker.ground.step_as_seen(place, unit(way), step);
             walker.until_try = None;
             walker.until_next = step;
             walker.last_step = step;

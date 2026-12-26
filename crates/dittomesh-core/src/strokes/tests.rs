@@ -195,25 +195,51 @@ fn stamps_come_down_along_a_slanted_view() {
 
 /// The stamps of a stroke from one place to another on a square, seen straight on, as in the measured rows.
 fn row_of(from: f32, to: f32, pressure: &[f32], change: impl FnOnce(&mut StrokeBrush)) -> Vec<Stamp> {
+    let view = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.285_714, 0.0, -1.70199, 1.0];
+    row_seen(view, [[from, 0.0], [to, 0.0]], pressure, change)
+}
+
+fn row_seen(view: [f32; 16], ends: [[f32; 2]; 2], pressure: &[f32], change: impl FnOnce(&mut StrokeBrush)) -> Vec<Stamp> {
     let corners = [[-1.0f32, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]];
     let uvs = corners.map(|[x, y]| [(x + 1.0) / 2.0, (y + 1.0) / 2.0]).to_vec();
     let surface = PaintSurface::new(corners.map(|[x, y]| [x, y, 0.0]).to_vec(), vec![[0.0, 0.0, 1.0]; 6], uvs, vec![0; 2]);
-    let (distance, middle, zoom) = (1.70199, -0.285_714, 2.144_506_9);
-    #[rustfmt::skip]
-    let view = StrokeView {
-        view: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, -middle, 0.0, -distance, 1.0],
-        projection: [zoom, 0.0, 0.0, 0.0, 0.0, zoom, 0.0, 0.0, 0.0, 0.0, -1.02, -1.0, 0.0, 0.0, -0.202, 0.0],
-        mirror: None,
+    let zoom = 2.144_506_9;
+    let seen = |[x, y]: [f32; 2]| {
+        let [across, up, back] = std::array::from_fn(|k| x * view[k] + y * view[4 + k] + view[12 + k]);
+        [across, up].map(|way| (way * zoom / -back + 1.0) / 2.0)
     };
+    let [[from_x, from_y], [to_x, to_y]] = ends.map(seen);
+    #[rustfmt::skip]
+    let projection = [
+        zoom, 0.0, 0.0, 0.0, 0.0, zoom, 0.0, 0.0,
+        0.0, 0.0, -1.000_628_5, -1.0, 0.0, 0.0, -0.020_791_14, 0.0,
+    ];
+    let view = StrokeView { view, projection, mirror: None };
     let camera = crate::strokes::StrokeCamera::of(&view, false).unwrap();
-    let points = [from, to].map(|x| ((x - middle) * zoom / distance + 1.0) / 2.0);
-    let points = vec![[points[0], 0.5, 0.0], [points[1], 0.5, 1.0]];
     let mut brush = StrokeBrush { size: 0.05, size_space: SizeSpace::Model, spacing: 1.1, ..brush(BrushTip::Square) };
     change(&mut brush);
     let mut stamps = Vec::new();
-    let stroke = Stroke { points, view: Some(view), ..stroke(pressure) };
+    let stroke = Stroke { points: vec![[from_x, from_y, 0.0], [to_x, to_y, 1.0]], view: Some(view), ..stroke(pressure) };
     stamps_of(&Ground::Model { surface: &surface, camera }, &brush, &stroke, |stamp| stamps.push(stamp));
     stamps
+}
+
+#[test]
+fn steps_are_short_where_the_surface_comes_nearer() {
+    #[rustfmt::skip]
+    let view = [
+        0.621_61, 0.0, 0.783_326_9, 0.0, 0.0, 1.0, 0.0, 0.0,
+        -0.783_326_9, 0.0, 0.621_61, 0.0, 0.177_602_84, 0.0, -2.276_192_4, 1.0,
+    ];
+    let start = -0.642_857_1;
+    let found = row_seen(view, [[start, 0.357_142_9], [0.071_428_6, 0.357_142_9]], &[], |brush| (brush.size, brush.spacing) = (0.03, 1.5));
+    let measured = [
+        0.0, 0.044818, 0.089597, 0.134289, 0.178954, 0.223696, 0.268418, 0.313071, 0.357838, 0.402496, 0.447098, 0.491823, 0.53661, 0.581385,
+        0.626032, 0.670717,
+    ];
+    assert_eq!(measured.len(), found.len());
+    // Even steps of 0.045 would be 0.0043 too far at the end.
+    measured.iter().zip(&found).for_each(|(place, stamp)| close(*place, stamp.center[0] - start, 7e-4));
 }
 
 #[test]
