@@ -3067,8 +3067,7 @@ impl MaterialLayerStack {
             let anchor = if ci < stroke_anchors.len() {
                 stroke_anchors[ci]
             } else {
-                let local_n = estimate_local_surface_normal(&mesh.geom, bvh_ref, pbvh_ref, cpos, brush.radius);
-                let init = init_anchor_frame(cpos, local_n);
+                let init = stroke_frame(&mesh.geom, bvh_ref, pbvh_ref, cpos, brush.radius);
                 stroke_anchors.push(init);
                 init
             };
@@ -6096,8 +6095,7 @@ impl MaterialLayerStack {
             let anchor = if ci < stroke_anchors.len() {
                 stroke_anchors[ci]
             } else {
-                let local_n = estimate_local_surface_normal(&mesh.geom, bvh_ref, pbvh_ref, cpos, radius);
-                let init = init_anchor_frame(cpos, local_n);
+                let init = stroke_frame(&mesh.geom, bvh_ref, pbvh_ref, cpos, radius);
                 stroke_anchors.push(init);
                 init
             };
@@ -7098,6 +7096,61 @@ fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
+/// The triangles that may lie within `radius` of `center`, or all of them without a tree to ask.
+fn triangles_near(
+    geom: &GeometryStore,
+    ray_bvh: Option<&crate::ray_bvh::RayBvh>,
+    pbvh: Option<&crate::pbvh::Pbvh>,
+    center: [f32; 3],
+    radius: f32,
+) -> Vec<u32> {
+    let mut near: Vec<u32> = Vec::new();
+    if ray_bvh.is_some_and(|bvh| bvh.query_sphere(center, radius, &mut near)) {
+        return near;
+    }
+    let Some(tree) = pbvh.filter(|tree| tree.valid && !tree.leaves.is_empty()) else {
+        return (0..geom.tri_count() as u32).collect();
+    };
+    let mut leaves = Vec::new();
+    tree.query_sphere(center, radius, &mut leaves);
+    near.clear();
+    for leaf in leaves {
+        near.extend_from_slice(tree.leaf_tris_slice(leaf as usize));
+    }
+    near
+}
+
+/// The direction that the face at `center` looks. It needs no vertex nearby, so it also holds in the middle of a large face.
+fn face_normal_at(geom: &GeometryStore, triangles: &[u32], center: [f32; 3]) -> Option<[f32; 3]> {
+    let mut nearest = f32::INFINITY;
+    let mut normal = None;
+    for &triangle in triangles.iter().filter(|&&triangle| (triangle as usize) < geom.tri_count()) {
+        let [a, b, c] = std::array::from_fn(|k| {
+            let v = geom.tri_indices[triangle as usize * 3 + k] as usize;
+            [geom.px[v], geom.py[v], geom.pz[v]]
+        });
+        let away = crate::data_transfer::closest_point_on_triangle(center, a, b, c).0;
+        let across = cross3([b[0] - a[0], b[1] - a[1], b[2] - a[2]], [c[0] - a[0], c[1] - a[1], c[2] - a[2]]);
+        if away < nearest && dot3(across, across) > 0.0 {
+            nearest = away;
+            normal = Some(normalize3(across));
+        }
+    }
+    normal
+}
+
+/// The plane in which a brush lays its tip where a stroke begins.
+fn stroke_frame(
+    geom: &GeometryStore,
+    ray_bvh: Option<&crate::ray_bvh::RayBvh>,
+    pbvh: Option<&crate::pbvh::Pbvh>,
+    center: [f32; 3],
+    radius: f32,
+) -> StrokeAnchorFrame {
+    let near = triangles_near(geom, ray_bvh, pbvh, center, radius);
+    init_anchor_frame(center, face_normal_at(geom, &near, center).unwrap_or([0.0, 0.0, 1.0]))
+}
+
 fn estimate_local_surface_normal(
     geom: &GeometryStore,
     ray_bvh: Option<&crate::ray_bvh::RayBvh>,
@@ -7105,27 +7158,13 @@ fn estimate_local_surface_normal(
     center: [f32; 3],
     radius: f32,
 ) -> [f32; 3] {
-    let tc = geom.tri_count();
     let probe_r = radius.clamp(0.02, 0.35);
     let r2 = probe_r * probe_r;
-    let mut cand: Vec<u32> = Vec::new();
-    let use_bvh = if ray_bvh.is_some_and(|bvh| bvh.query_sphere(center, probe_r, &mut cand)) {
-        true
-    } else if let Some(p) = pbvh.filter(|p| p.valid && !p.leaves.is_empty()) {
-        let mut leaves = Vec::new();
-        p.query_sphere(center, probe_r, &mut leaves);
-        for li in leaves {
-            cand.extend_from_slice(p.leaf_tris_slice(li as usize));
-        }
-        true
-    } else {
-        false
-    };
-    let n_iter = if use_bvh { cand.len() } else { tc };
+    let near = triangles_near(geom, ray_bvh, pbvh, center, probe_r);
     let mut sum = [0.0f32; 3];
-    for i in 0..n_iter {
-        let t = if use_bvh { cand[i] as usize } else { i };
-        if t >= tc { continue; }
+    for &t in &near {
+        let t = t as usize;
+        if t >= geom.tri_count() { continue; }
         let tb = t * 3;
         for k in 0..3 {
             let v = geom.tri_indices[tb + k] as usize;
@@ -7145,7 +7184,7 @@ fn estimate_local_surface_normal(
     if len > 1e-5 {
         [sum[0] / len, sum[1] / len, sum[2] / len]
     } else {
-        [0.0, 0.0, 1.0]
+        face_normal_at(geom, &near, center).unwrap_or([0.0, 0.0, 1.0])
     }
 }
 
@@ -7354,7 +7393,7 @@ pub fn displace_mesh_from_heights(stacks: &[(Option<u32>, &MaterialLayerStack)],
 fn stroke_frames(mesh: &Mesh, copies: &[Vec<[f32; 3]>], radius: f32) -> Vec<StrokeAnchorFrame> {
     let bvh = mesh.ray_bvh.is_valid().then_some(&mesh.ray_bvh);
     let pbvh = (mesh.pbvh.valid && !mesh.pbvh.leaves.is_empty()).then_some(&mesh.pbvh);
-    copies.iter().map(|points| init_anchor_frame(points[0], estimate_local_surface_normal(&mesh.geom, bvh, pbvh, points[0], radius))).collect()
+    copies.iter().map(|points| stroke_frame(&mesh.geom, bvh, pbvh, points[0], radius)).collect()
 }
 
 fn init_anchor_frame(pos: [f32; 3], normal: [f32; 3]) -> StrokeAnchorFrame {

@@ -753,10 +753,14 @@ fn u8_norm(v: f32) -> u32 {
     (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u32
 }
 
+/// The height that is level with the surface.
+const LEVEL_HEIGHT: u32 = 128;
+
 fn pack_pbr_to_argb(
     pbr: &PbrTextureSet,
     has_emissive: bool,
     has_normal: bool,
+    has_height: bool,
     out_base: &mut [u32],
     out_aorm: &mut [u32],
     out_emissive: &mut [u32],
@@ -769,6 +773,7 @@ fn pack_pbr_to_argb(
     let mt = &pbr.metallic.data;
     let em = &pbr.emissive.data;
     let nm = &pbr.normal.data;
+    let ht = &pbr.height.data;
 
     let bp = out_base.as_mut_ptr() as usize;
     let ap = out_aorm.as_mut_ptr() as usize;
@@ -793,7 +798,8 @@ fn pack_pbr_to_argb(
                 let aov = u8_norm(ao[i][0]);
                 let rgv = u8_norm(rg[i][0]);
                 let mtv = u8_norm(mt[i][0]);
-                *da.add(i) = 0xFF00_0000 | (aov << 16) | (rgv << 8) | mtv;
+                let htv = if has_height { u8_norm(ht[i][0]) } else { LEVEL_HEIGHT };
+                *da.add(i) = (htv << 24) | (aov << 16) | (rgv << 8) | mtv;
             }
             if has_emissive && i < em_len {
                 let e = em[i];
@@ -968,6 +974,7 @@ impl MaterialGraphRunner {
             &pbr,
             has_emissive,
             has_normal,
+            graph.out_height.is_some(),
             &mut self.cached_base,
             &mut self.cached_aorm,
             &mut self.cached_emissive,
@@ -1098,6 +1105,18 @@ mod tests {
             assert!(flags >= 0, "Node kind {kind} failed evaluation");
             assert!(base.iter().all(|&px| (px >> 24) == 0xFF), "Node kind {kind} produced invalid alpha");
         }
+    }
+
+    #[test]
+    fn a_graph_hands_on_its_height_and_is_level_without_one() {
+        let grey = node(0, &[], &[0.25, 0.25, 0.25, 1.0]);
+        let height_of = |outputs| {
+            let (mut base, mut aorm) = (vec![0u32; 16 * 16], vec![0u32; 16 * 16]);
+            MaterialGraphRunner::default().eval_sync(16, &[grey], outputs, &mut base, &mut aorm, &mut [], &mut []);
+            aorm[0] >> 24
+        };
+        assert_eq!(height_of([0, -1, -1, 0, -1, -1, -1]), 64);
+        assert_eq!(height_of([0, -1, -1, -1, -1, -1, -1]), LEVEL_HEIGHT);
     }
 
     const SIZE: u32 = 64;

@@ -265,3 +265,31 @@ fn the_eraser_works_on_a_reopened_layer_that_is_painted_all_over() {
     let MaterialLayerKind::Paint { paint_alpha, .. } = &stack.get_layer(paint).expect("the layer").kind else { panic!() };
     assert!(paint_alpha.to_texture().data.iter().any(|px| px[0] == 0.0), "the eraser took paint away");
 }
+
+/// A cube has no vertex near the middle of a face, which is where a tip once took every face to look along Z.
+#[test]
+fn a_tip_keeps_its_shape_on_every_side_of_a_cube() {
+    let mut mesh = primitives::make_cube(2.0);
+    if !mesh.has_uvs() {
+        mesh.uv_unwrap_slim(4, 0.02);
+    }
+    let spot = |i: u32| (i as f32 / 63.0 - 0.5).powi(2);
+    let tip = (0..64 * 64).map(|i| if spot(i % 64) + spot(i / 64) < 0.01 { 1.0 } else { 0.0 }).collect();
+    let tip = crate::sculpt_b5_ext::BrushTextureStamp::new(64, 64, tip);
+    let texels = |at: [f32; 3]| {
+        let mut stack = MaterialLayerStack::new(512, 512);
+        let layer = stack.add_paint_layer("Paint");
+        stack.sync_uv_gutter(&mesh);
+        stack.brush_alpha = Some(tip.clone());
+        stack.begin_paint_stroke(layer);
+        let painted = stack.paint_3d_material_ribbon(&mesh, layer, &[at], brush(RED, 0.5), None, 1.0, [0.0; 3], 1, 1, false);
+        stack.end_paint_stroke();
+        painted
+    };
+    let front = texels([0.0, 0.0, 1.0]);
+    assert!(front > 0);
+    for side in [[0.0, 0.0, -1.0], [1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, -1.0, 0.0]] {
+        let painted = texels(side);
+        assert!(painted.abs_diff(front) * 4 < front, "{side:?}: {painted} texels, {front} in front");
+    }
+}
