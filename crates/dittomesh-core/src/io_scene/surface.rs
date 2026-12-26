@@ -303,7 +303,7 @@ impl Tile<'_> {
         } else {
             let Some((_, whole)) = self.look.customs().find(|(label, _)| **label == channel.label) else { return Tex2D::new_gray(1, 1, 0.0) };
             match self.look {
-                Look::Layers(stack) if self.look.grid() != (1, 1) => stack.tile_of(whole, self.tile),
+                Look::Layers(stack) => stack.tile_of(whole, self.tile),
                 _ => whole.clone(),
             }
         };

@@ -6651,9 +6651,7 @@ pub unsafe extern "C" fn dm_mat_stack_export_exr(
         dittomesh_core::ColorDepth::F32Float
     };
     let st = blended(stack);
-    let mut set = st.composite.to_pbr();
-    set.normal = st.export_normal();
-    let bytes = dittomesh_core::image_io::encode_exr_pbr_set(&set, depth);
+    let bytes = dittomesh_core::image_io::encode_exr_pbr_set(&st.export_set(), depth);
     into_boxed_c_bytes(bytes, out_len)
 })
 }
@@ -6679,6 +6677,8 @@ pub unsafe extern "C" fn dm_mat_stack_export_png(
         },
         code => st.composite.channel(code).unwrap_or(std::borrow::Cow::Borrowed(&st.composite.base_color)),
     };
+    let mut tex = tex.into_owned();
+    st.fill_gaps([&mut tex]);
     let bytes = dittomesh_core::image_io::encode_png(&tex.flipped_v(), bits16 != 0 || channel_idx == 7, srgb != 0);
     into_boxed_c_bytes(bytes, out_len)
 })
@@ -6700,6 +6700,8 @@ pub unsafe extern "C" fn dm_mat_stack_export_webp(
         6 => std::borrow::Cow::Owned(st.composite.ao.to_tex2d()),
         code => st.composite.channel(code).unwrap_or(std::borrow::Cow::Borrowed(&st.composite.base_color)),
     };
+    let mut tex = tex.into_owned();
+    st.fill_gaps([&mut tex]);
     let bytes = dittomesh_core::image_io::encode_webp_lossless(&tex.flipped_v(), srgb != 0);
     into_boxed_c_bytes(bytes, out_len)
 })

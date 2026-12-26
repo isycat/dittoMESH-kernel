@@ -31,6 +31,8 @@ mod layer_pixels;
 mod paint_edit;
 #[path = "relayout.rs"]
 mod relayout;
+#[path = "uv_gaps.rs"]
+mod uv_gaps;
 #[path = "mesh_map_set.rs"]
 mod mesh_map_set;
 #[path = "paint_memory.rs"]
@@ -2004,12 +2006,17 @@ impl MaterialLayerStack {
         glow
     }
 
-    /// The part of a whole texture that belongs to one UV tile.
+    /// The part of a whole texture that belongs to one UV tile, with the space between the UV islands filled.
     pub(crate) fn tile_of<const N: usize>(&self, whole: &Texture<N>, (tile_u, tile_v): (u32, u32)) -> Texture<N> {
+        if (whole.width, whole.height) != (self.width, self.height) {
+            return whole.clone();
+        }
         let (width, height) = (self.tile_width(), self.tile_height());
         let first = (tile_u * width) as usize;
         let rows = whole.data.chunks_exact(self.width as usize).skip((tile_v * height) as usize).take(height as usize);
-        Texture { width, height, data: rows.flat_map(|row| &row[first..first + width as usize]).copied().collect() }
+        let mut tile = Texture { width, height, data: rows.flat_map(|row| &row[first..first + width as usize]).copied().collect() };
+        self.fill_tile_gaps(&mut tile, (tile_u, tile_v));
+        tile
     }
 
     /// O(1) UV fingerprint (64 strided samples directly on raw Corner/Vertex UV0, zero full-mesh copy).
@@ -4059,6 +4066,7 @@ impl MaterialLayerStack {
                 };
             }
         });
+        self.fill_gaps([&mut out]);
         out
     }
 
