@@ -626,7 +626,7 @@ mod tests {
             _ => panic!("packed maps expected"),
         });
         assert!(Arc::ptr_eq(&maps[0], &maps[1]));
-        stack.get_layer_mut(ids[1]).unwrap().filters.push(LayerFilter::Invert);
+        stack.get_layer_mut(ids[1]).unwrap().filters.push(LayerFilter::Invert.into());
         stack.evaluate_full();
         let bytes = stack.to_archive();
         let mut loaded = MaterialLayerStack::from_archive(&bytes).unwrap();

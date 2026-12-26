@@ -434,7 +434,29 @@ tagged!(LayerFilter {
     5 => Sharpen { intensity },
     6 => GradientMap { stops },
     7 => Invert,
+    8 => PerceptiveHsl { hue_shift, saturation, lightness },
 });
+/// Stands in place of the filter's own tag before a filter with channels. Without them it changes the base color, as it did
+/// before filters had channels.
+const FILTERED_CHANNELS: u8 = 64;
+
+impl Codec for ChannelFilter {
+    fn put(&self, out: &mut Vec<u8>) {
+        if !self.enabled || self.channels != PbrChannelMask::BASE_COLOR {
+            out.push(FILTERED_CHANNELS);
+            self.channels.put(out);
+            self.enabled.put(out);
+        }
+        self.filter.put(out);
+    }
+    fn get(r: &mut Reader<'_>) -> Result<Self> {
+        if r.bytes.first() != Some(&FILTERED_CHANNELS) {
+            return Ok(LayerFilter::get(r)?.into());
+        }
+        r.take(1)?;
+        Ok(Self { channels: Codec::get(r)?, enabled: Codec::get(r)?, filter: Codec::get(r)? })
+    }
+}
 /// Layer kind of a Fill layer with [`PackedPbrMaps`]. Kind 0 holds float maps or none.
 const PACKED_FILL: u8 = 5;
 
@@ -1414,7 +1436,7 @@ mod tests {
             in_high: 0.8,
             out_low: 0.,
             out_high: 1.,
-        });
+        }.into());
         layer.anchor_name = Some("Anchor".to_owned());
         layer.channel_overrides.normal = Some((LayerBlendMode::NormalCombine, 0.75));
         if let MaterialLayerKind::Paint {

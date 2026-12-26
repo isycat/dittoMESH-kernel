@@ -88,7 +88,7 @@ fn describe(op: &MaskEffectOp) -> Option<(u32, bool, u32, [f32; MASK_EFFECT_PARA
         )),
         Op::Filter(LayerFilter::Invert) => plain(12, params([])),
         Op::Filter(LayerFilter::Sharpen { intensity }) => plain(13, params([*intensity])),
-        Op::Filter(LayerFilter::Hsl { .. } | LayerFilter::GradientMap { .. }) => None,
+        Op::Filter(LayerFilter::Hsl { .. } | LayerFilter::PerceptiveHsl { .. } | LayerFilter::GradientMap { .. }) => None,
         Op::ThicknessGenerator { balance, contrast, invert, grunge_amount, grunge_scale, seed } => {
             Some((14, *invert, *seed, params([*balance, *contrast, *grunge_amount, *grunge_scale]), ""))
         }

@@ -17,6 +17,7 @@ pub(super) struct OpenPaintEdit {
     strokes: usize,
     /// The baked maps, if the edit gives the mesh another UV layout.
     mesh_maps: Option<HashMap<MeshMapKind, BakedMap>>,
+    height_normal_strength: f32,
 }
 
 impl MaterialLayerStack {
@@ -75,6 +76,7 @@ impl MaterialLayerStack {
             position: self.history_position(),
             strokes: self.recorded_strokes.len(),
             mesh_maps: None,
+            height_normal_strength: self.height_normal_strength,
         });
     }
 
@@ -98,10 +100,17 @@ impl MaterialLayerStack {
         let dims = (self.width, self.height, self.udim_cols, self.udim_rows);
         let changed = always
             || dims != edit.dims
+            || edit.height_normal_strength != self.height_normal_strength
             || edit.mesh_maps.as_ref().is_some_and(|maps| !maps.is_empty())
             || layer_diff::changed_tiles(&self.layers, &edit.layers, self.dirty_tiles.tile_count()).is_none_or(|slots| !slots.is_empty());
         if changed {
-            let change = UndoChange::Structure { layers: edit.layers, next_id: edit.next_id, dims: edit.dims, mesh_maps: edit.mesh_maps };
+            let change = UndoChange::Structure {
+                layers: edit.layers,
+                next_id: edit.next_id,
+                dims: edit.dims,
+                mesh_maps: edit.mesh_maps,
+                height_normal_strength: edit.height_normal_strength,
+            };
             let strokes = StrokeRecords::Kept(self.recorded_strokes.len().saturating_sub(edit.strokes));
             self.undo_stack.push(MaterialUndoPatch { layer_id: 0, change, strokes });
             self.redo_stack.clear();
@@ -180,6 +189,30 @@ mod tests {
         assert_eq!(shown(&mut stack), before);
         assert!(stack.seek_history(position + 1));
         assert_eq!(shown(&mut stack), after);
+    }
+
+    #[test]
+    fn the_strength_of_bumps_is_a_step_that_changes_only_the_normals() {
+        let mut stack = MaterialLayerStack::new(64, 64);
+        let id = stack.add_paint_layer("Paint");
+        stack.paint_2d_dab(id, 0.5, 0.5, MultiChannelBrush { height: 1.0, ..Default::default() }, 0.3, false);
+        let relief = |stack: &mut MaterialLayerStack| {
+            stack.evaluate_dirty();
+            (stack.composite.normal.data.clone(), stack.composite.height.data.clone())
+        };
+        let (usual, height) = relief(&mut stack);
+        let position = stack.history_position();
+        stack.begin_edit();
+        assert!(stack.set_height_normal_strength(0.0) && !stack.set_height_normal_strength(f32::NAN));
+        assert!(stack.end_edit(false));
+        let (smooth, same_height) = relief(&mut stack);
+        assert!(usual != smooth && height == same_height);
+        assert!(smooth.iter().all(|n| (n[2] - 1.0).abs() < 1e-3));
+        assert!(stack.seek_history(position));
+        assert!(relief(&mut stack).0 == usual);
+        assert!(stack.seek_history(position + 1));
+        assert!(relief(&mut stack).0 == smooth);
+        assert_eq!(MaterialLayerStack::from_archive(&stack.to_archive()).unwrap().height_normal_strength, 0.0);
     }
 
     #[test]

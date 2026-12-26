@@ -81,7 +81,7 @@ mod tests {
         AnchorChannel, LayerFilter, MaskEffectOp, MaterialLayer, MaterialLayerKind, MaterialLayerStack, MultiChannelBrush, PbrChannelMask, ProjectionMode,
     };
     use crate::scene::Mesh;
-    use crate::{PackedPbrMaps, primitives};
+    use crate::{ChannelFilter, PackedPbrMaps, primitives};
 
     const SIZE: u32 = 200;
 
@@ -109,12 +109,13 @@ mod tests {
     }
 
     fn filter(dice: &mut Dice) -> LayerFilter {
-        match dice.roll(7) {
+        match dice.roll(8) {
             0 => LayerFilter::Invert,
             1 => LayerFilter::Levels { in_low: 0.1, in_mid: 0.8, in_high: 0.9, out_low: 0.0, out_high: 1.0 },
             2 => LayerFilter::HistogramScan { position: 0.5, contrast: 0.3 },
             3 => LayerFilter::GradientMap { stops: vec![(0.0, [0.1, 0.0, 0.4, 1.0]), (1.0, [1.0, 0.8, 0.2, 1.0])] },
             4 => LayerFilter::Blur { radius: 3.0 },
+            5 => LayerFilter::PerceptiveHsl { hue_shift: 0.3, saturation: 1.4, lightness: 0.1 },
             _ => LayerFilter::Hsl { hue_shift: 0.2, saturation: 0.7, lightness: -0.1 },
         }
     }
@@ -274,7 +275,8 @@ mod tests {
                 stack.edit_layer_mask(id, |mask| mask.push_effect(op, LayerBlendMode::Normal, 0.7));
             }
             7 => {
-                let filter = filter(dice);
+                let channels = PbrChannelMask(1 << dice.roll(7) | 1 << dice.roll(7));
+                let filter = ChannelFilter { filter: filter(dice), channels, enabled: dice.roll(5) != 0 };
                 stack.edit_layer_filters(id, |filters| filters.push(filter));
             }
             8 => drop(stack.set_layer_uv_transform(id, ProjectionMode::Uv, 1.0 + 3.0 * dice.unit(), dice.unit(), 0.0, 0.3, 4.0, 0.0)),

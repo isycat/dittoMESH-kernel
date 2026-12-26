@@ -9,6 +9,7 @@ use crate::material_layers::{
 };
 use crate::baked_map::BakedMap;
 use crate::fill_maps::{FillSampler, FillTexel};
+use crate::layer_filters::{ChannelFilter, FILTERED};
 use crate::paint_tile_engine::{
     BelowLayerCache, DirtyTileGrid, DIRTY_TILE_SHIFT, DIRTY_TILE_SIZE, PACK_CH_ALL, PACK_CH_AORM, PACK_CH_BASE,
     PACK_CH_EMISSIVE, PACK_CH_NORMAL,
@@ -476,12 +477,12 @@ impl Piece {
                 }
             }
             MaterialLayerKind::Paint { channels, paint_alpha } => {
-                let filtered = filtered_paint(layer, rect);
-                self.blend_maps(&**channels, Some(paint_alpha), filtered.as_ref(), layer, view, mask, rules);
+                let filtered = filtered_paint(layer, rect, |group| rules.on[group as usize]);
+                self.blend_maps(&**channels, Some(paint_alpha), &filtered, layer, view, mask, rules);
             }
             MaterialLayerKind::ProceduralGraph { .. } => {
                 if let Some(maps) = &layer.cached_pbr {
-                    self.blend_maps(maps, None, None, layer, view, mask, rules);
+                    self.blend_maps(maps, None, &[], layer, view, mask, rules);
                 }
             }
             MaterialLayerKind::Adjustment { filter } => self.adjust(filter, layer, mask, &rules),
@@ -614,7 +615,7 @@ impl Piece {
     fn blend_fill(&mut self, layer: &MaterialLayer, view: &StackView, mask: Option<&MaskPlane>, rules: Rules) {
         let MaterialLayerKind::Fill { base_color, metallic, roughness, height, emissive, maps, .. } = &layer.kind else { return };
         let mask_row = |span: Span| mask.map(|mask| mask.row(span.y, span.x0, span.x1));
-        if maps.is_none() && layer.filters.is_empty() {
+        if maps.is_none() && !layer.is_filtered() {
             let rules = rules.off(&[Group::Normal, Group::Ao]);
             let uniform = || {
                 let mut source = Source::new();
@@ -632,7 +633,7 @@ impl Piece {
         }
         let rules = if maps.is_some() { rules.off(&[Group::Opacity]) } else { rules.off(&[Group::Opacity, Group::Normal, Group::Ao]) };
         let sampler = fill_sampler(layer, view);
-        let direct = sampler.as_ref().filter(|_| layer.filters.is_empty());
+        let direct = sampler.as_ref().filter(|_| !layer.is_filtered());
         if let Some(sampler) = direct.filter(|sampler| sampler.runs_on_rows()) {
             // Packed maps without normals leave these as they are.
             let flat = || {
@@ -693,7 +694,7 @@ impl Piece {
         &mut self,
         maps: &'t S,
         paint_alpha: Option<&TiledTex>,
-        filtered: Option<&Tex2D>,
+        filtered: &[(usize, Tex2D)],
         layer: &MaterialLayer,
         view: &StackView,
         mask: Option<&MaskPlane>,
@@ -730,7 +731,8 @@ impl Piece {
                 let weights = &mut source.weights[group as usize][..row.len];
                 rules.weigh(group, weights, mask, cover, texels.colors().filter(|_| own));
                 if any_above_zero(weights) {
-                    let filtered = filtered.filter(|_| first == BASE).map(|tex| &tex.data[(y - top) * (right - left) + x0 - left..][..row.len]);
+                    let filtered = filtered.iter().find(|(plane, _)| *plane == first);
+                    let filtered = filtered.map(|(_, tex)| &tex.data[(y - top) * (right - left) + x0 - left..][..row.len]);
                     for k in 0..count {
                         let lane = &mut source.planes[first + k][..row.len];
                         if let Some(colors) = filtered {
@@ -880,10 +882,10 @@ fn anchor_of(layer: &MaterialLayer, view: &StackView, rect: Rect, mask: Option<&
                 metallic: gray(*metallic),
                 custom: custom.iter().map(|(name, &value)| (name.clone(), even(value))).collect(),
             };
-            if maps.is_none() && layer.filters.is_empty() {
+            if maps.is_none() && !layer.is_filtered() {
                 return Some(snapshot);
             }
-            let sampler = fill_sampler(layer, view).filter(|_| layer.filters.is_empty());
+            let sampler = fill_sampler(layer, view).filter(|_| !layer.is_filtered());
             let width = view.size.0 as usize;
             let texels = spans(rect).flat_map(|span| span.y * width + span.x0..span.y * width + span.x1);
             for (at, i) in texels.enumerate() {
@@ -907,8 +909,14 @@ fn anchor_of(layer: &MaterialLayer, view: &StackView, rect: Rect, mask: Option<&
                 *px = [most, most, most, 1.0];
             });
             let mut snapshot = anchor_of_maps(&**channels, shape, rect);
-            if let Some(filtered) = filtered_paint(layer, rect) {
-                snapshot.base_color = filtered;
+            for (plane, tex) in filtered_paint(layer, rect, |_| true) {
+                match plane {
+                    BASE => snapshot.base_color = tex,
+                    METALLIC => snapshot.metallic = tex,
+                    ROUGHNESS => snapshot.roughness = tex,
+                    HEIGHT => snapshot.height = tex,
+                    _ => {}
+                }
             }
             Some(snapshot)
         }
@@ -938,30 +946,56 @@ pub(crate) fn anchors_below(layers: &[MaterialLayer], id: u32, view: &StackView,
     anchors
 }
 
-/// The base color within `rect` that a painted layer shows, if it has filters.
-fn filtered_paint(layer: &MaterialLayer, rect: Rect) -> Option<Tex2D> {
-    let MaterialLayerKind::Paint { channels, paint_alpha } = &layer.kind else { return None };
-    if layer.filters.is_empty() {
-        return None;
+/// What a painted layer shows within `rect` in the `wanted` channels that its filters change, each with its first plane.
+fn filtered_paint(layer: &MaterialLayer, rect: Rect, wanted: impl Fn(Group) -> bool) -> Vec<(usize, Tex2D)> {
+    let MaterialLayerKind::Paint { channels, paint_alpha } = &layer.kind else { return Vec::new() };
+    if !layer.is_filtered() {
+        return Vec::new();
     }
-    let mut colors = crop(&channels.base_color, rect);
-    if layer.filters.iter().any(|filter| !filter.is_local()) {
-        // Texels without paint take the color of the paint around, or a filter that reads neighbours would mix them in.
-        let alpha = crop(&**paint_alpha, rect);
-        let mut around = colors.clone();
-        around.data.iter_mut().zip(&alpha.data).for_each(|(px, a)| *px = [px[0] * a[0], px[1] * a[0], px[2] * a[0], a[0]]);
-        let spread = [0, 1, 2, 3].map(|k| {
-            let lane = Tex2D { width: around.width, height: around.height, data: around.data.iter().map(|px| [px[k], px[k], px[k], 1.0]).collect() };
-            LayerFilter::Blur { radius: BLEED }.apply(&lane)
-        });
-        for (i, (px, a)) in colors.data.iter_mut().zip(&alpha.data).enumerate() {
-            let near = spread[3].data[i][0];
-            if a[0] <= FAINT && near > 1e-4 {
-                (0..3).for_each(|k| px[k] = spread[k].data[i][0] / near);
-            }
+    let [base, metallic, roughness, height, _, ao, emissive] = channels.planes();
+    // With where the coverage of each channel is kept.
+    let covered = [
+        (Group::Base, BASE, base, Some(0)),
+        (Group::Metallic, METALLIC, metallic, Some(1)),
+        (Group::Roughness, ROUGHNESS, roughness, Some(2)),
+        (Group::Height, HEIGHT, height, Some(3)),
+        (Group::Ao, AO, ao, Some(0)),
+        (Group::Emissive, EMISSIVE, emissive, None),
+    ];
+    let mut alpha = None;
+    let mut out = Vec::new();
+    for (channel, (group, first, plane, cover)) in FILTERED.into_iter().zip(covered) {
+        let filters: Vec<&ChannelFilter> = layer.filters.iter().filter(|filter| filter.changes(channel)).collect();
+        if filters.is_empty() || !plane.has_texels() || !wanted(group) {
+            continue;
+        }
+        let mut colors = plane.crop(rect);
+        if filters.iter().any(|filter| !filter.filter.is_local()) {
+            let coverage: Vec<f32> = match cover {
+                Some(k) => alpha.get_or_insert_with(|| crop(&**paint_alpha, rect)).data.iter().map(|px| px[k]).collect(),
+                None => colors.data.iter().map(|px| px[3]).collect(),
+            };
+            bleed(&mut colors, &coverage);
+        }
+        out.push((first, filters.iter().fold(colors, |colors, filter| filter.apply(channel, &colors))));
+    }
+    out
+}
+
+/// Gives texels without paint the color of the paint around, or a filter that reads neighbours would mix them in.
+fn bleed(colors: &mut Tex2D, coverage: &[f32]) {
+    let mut around = colors.clone();
+    around.data.iter_mut().zip(coverage).for_each(|(px, a)| *px = [px[0] * a, px[1] * a, px[2] * a, *a]);
+    let spread = [0, 1, 2, 3].map(|k| {
+        let lane = Tex2D { width: around.width, height: around.height, data: around.data.iter().map(|px| [px[k], px[k], px[k], 1.0]).collect() };
+        LayerFilter::Blur { radius: BLEED }.apply(&lane)
+    });
+    for (i, (px, a)) in colors.data.iter_mut().zip(coverage).enumerate() {
+        let near = spread[3].data[i][0];
+        if *a <= FAINT && near > 1e-4 {
+            (0..3).for_each(|k| px[k] = spread[k].data[i][0] / near);
         }
     }
-    Some(layer.filters.iter().fold(colors, |colors, filter| filter.apply(&colors)))
 }
 
 fn anchor_of_maps<S: PbrPlanes>(maps: &S, mask: Tex2D, rect: Rect) -> AnchorSnapshot {

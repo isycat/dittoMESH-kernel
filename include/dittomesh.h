@@ -1306,6 +1306,25 @@ int32_t dm_mat_stack_set_mask_effects(DmMaterialStack* stack, uint32_t layer_id,
 /* Copies a baked map as width * height linear RGBA floats. kind as in DmMatGraphMeshMap. Returns 0 when it is not baked. */
 int32_t dm_mat_stack_baked_map(const DmMaterialStack* stack, uint32_t kind, uint32_t width, uint32_t height, float* out_rgba);
 int32_t dm_mat_stack_add_layer_filter(DmMaterialStack* stack, uint32_t layer_id, uint32_t filter_kind, float p0, float p1, float p2);
+
+/* One filter of a layer. It changes the layer's own maps before they are blended. Kinds and their params:
+   0 levels {in low, in mid, in high, out low, out high}; 1 hue, saturation and lightness {hue in turns, saturation as a factor,
+   lightness to add}; 2 blur {radius}; 3 sharpen {intensity}; 4 invert; 5 the same as 1, by how the eye sees colors;
+   6 histogram scan {position, contrast}; 7 slope blur {intensity, samples, mode, noise scale};
+   255 a filter that does not fit here: written back, it keeps the filter that source names. */
+typedef struct DmLayerFilter {
+    uint32_t kind;
+    uint32_t channels; /* bits: 1 base color, 2 metallic, 4 roughness, 8 height, 32 AO, 64 glow */
+    uint32_t enabled;
+    uint32_t seed;
+    uint32_t source; /* its place in the list it was read from */
+    float params[5];
+} DmLayerFilter;
+
+/* Returns how many filters the layer has, or -1 without such a layer, and writes at most cap of them. */
+int32_t dm_mat_stack_layer_filters(DmMaterialStack* stack, uint32_t layer_id, DmLayerFilter* out_filters, uint32_t cap);
+/* Replaces the filters. Returns 0 and changes nothing when one is invalid. */
+int32_t dm_mat_stack_set_layer_filters(DmMaterialStack* stack, uint32_t layer_id, const DmLayerFilter* filters, uint32_t count);
 int32_t dm_mat_stack_set_brush_alignment(DmMaterialStack* stack, uint32_t alignment_mode);
 int32_t dm_mat_stack_clear_layer_filters(DmMaterialStack* stack, uint32_t layer_id);
 int32_t dm_mat_stack_rename_layer(DmMaterialStack* stack, uint32_t layer_id, const uint8_t* name_utf8, size_t name_len);
@@ -1327,6 +1346,10 @@ DmMaterialStack* dm_mat_stack_create_udim(uint32_t tile_w, uint32_t tile_h, uint
 int32_t dm_mat_stack_set_layer_uv_transform(DmMaterialStack* stack, uint32_t layer_id, uint32_t proj_mode, float tiling, float offset_u, float offset_v, float rotation_rad, float triplanar_hardness, float tile_edge_blend);
 int32_t dm_mat_stack_set_active_face_group(DmMaterialStack* stack, uint32_t enabled, int32_t group_id);
 int32_t dm_mat_stack_set_seam_blend(DmMaterialStack* stack, uint32_t seam_blend_px);
+/* How steep the bumps are that height makes in the normal map: 8 in a new stack, 0 for a smooth surface, 256 at most.
+   It belongs to the stack, is saved with it and can be undone. Setting returns 0 when the strength is not a number. */
+float dm_mat_stack_height_strength(const DmMaterialStack* stack);
+int32_t dm_mat_stack_set_height_strength(DmMaterialStack* stack, float strength);
 int32_t dm_mat_stack_add_mask_face_group(DmMaterialStack* stack, uint32_t layer_id, int32_t group_id, float feather_px);
 uint32_t dm_mat_stack_displace_mesh(DmMaterialStack* stack, DmScene* scene, DmMeshId mesh_id, float strength, float midlevel);
 size_t dm_mat_stack_export_udim_tile_png(const DmMaterialStack* stack, uint32_t channel_code, uint32_t tile_u, uint32_t tile_v, uint8_t* out_ptr, size_t out_cap);

@@ -34,6 +34,7 @@ pub mod io_d3d;
 pub mod io_scene;
 pub mod mask_effects;
 mod mask_lanes;
+pub mod layer_filters;
 pub mod material_graph;
 pub mod mat_graph_runner;
 pub mod face_sets;
@@ -131,6 +132,7 @@ pub use material_graph::{
     VoronoiMode, convert_color_space, f16_to_f32, f32_to_f16, linear_to_srgb, srgb_to_linear,
 };
 pub use fill_maps::{FillMaps, PackedPbrMaps};
+pub use layer_filters::ChannelFilter;
 pub use material_layers::{
     AnchorChannel, ChannelBlendOverrides, CustomChannelSpec, LayerFilter, MaskEffect, MaskEffectOp,
     MaskStack, MaterialLayer, MaterialLayerKind, MaterialLayerStack, MaterialUndoPatch,

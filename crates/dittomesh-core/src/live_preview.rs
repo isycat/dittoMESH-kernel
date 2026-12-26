@@ -21,7 +21,6 @@ struct Frame {
     size: [u32; 4],
     factor: u32,
     surface: u64,
-    normal_strength: f32,
     hdr: bool,
     custom: Vec<(String, [f32; 4], bool)>,
 }
@@ -63,7 +62,6 @@ impl LivePreview {
             size: [stack.width, stack.height, stack.udim_cols, stack.udim_rows],
             factor,
             surface: stack.surface_version,
-            normal_strength: stack.height_normal_strength,
             hdr: stack.hdr_unclamped,
             custom: stack.custom_channels.iter().map(|(name, spec)| (name.clone(), spec.default_value, spec.hdr_unclamped)).collect(),
         };
@@ -78,11 +76,12 @@ impl LivePreview {
         layers.iter_mut().for_each(|layer| self.reduce_layer(layer, &last, &reduce));
         small.next_id = stack.next_id;
         small.replace_layers(layers);
+        small.set_height_normal_strength(stack.height_normal_strength);
         true
     }
 
     fn reduce_layer(&mut self, layer: &mut MaterialLayer, last: &Self, by: &Reduce) {
-        layer.filters.iter_mut().for_each(|filter| by.reduce_filter(filter));
+        layer.filters.iter_mut().for_each(|filter| by.reduce_filter(&mut filter.filter));
         for effect in &mut layer.mask.effects {
             match &mut effect.op {
                 MaskEffectOp::Filter(filter) => by.reduce_filter(filter),
@@ -286,7 +285,6 @@ fn small_frame(stack: &MaterialLayerStack, factor: u32) -> MaterialLayerStack {
     small.color_space = stack.color_space;
     small.hdr_unclamped = stack.hdr_unclamped;
     small.normal_flip_green = stack.normal_flip_green;
-    small.height_normal_strength = stack.height_normal_strength;
     small.custom_channels = stack.custom_channels.clone();
     for (name, spec) in &small.custom_channels {
         small.composite.custom.insert(name.clone(), Tex2D::new(small.width, small.height, spec.default_value));

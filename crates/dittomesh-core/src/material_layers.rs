@@ -45,6 +45,7 @@ pub use crate::mesh_bake::{
 };
 use crate::baked_map::BakedMap;
 use crate::fill_maps::{FillMaps, PackedPbrMaps};
+use crate::layer_filters::{ChannelFilter, eval_oklab, filter_maps, shift_oklab};
 use crate::material_graph::{
     histogram_scan_range, levels_lane, shift_hsl,
     ColorDepth, ColorSpace, Composite, LayerBlendMode, MaterialGraph, MeshMapKind, PbrTextureSet, Texture,
@@ -511,7 +512,13 @@ enum StrokeRecords {
 pub enum UndoChange {
     /// The whole layer list, for edits to its structure. `dims` is `(width, height, udim_cols, udim_rows)`.
     /// `mesh_maps` are the maps baked for the UV layout before the edit, when it changed the layout.
-    Structure { layers: Vec<MaterialLayer>, next_id: u32, dims: (u32, u32, u32, u32), mesh_maps: Option<HashMap<MeshMapKind, BakedMap>> },
+    Structure {
+        layers: Vec<MaterialLayer>,
+        next_id: u32,
+        dims: (u32, u32, u32, u32),
+        mesh_maps: Option<HashMap<MeshMapKind, BakedMap>>,
+        height_normal_strength: f32,
+    },
     /// The tiles that a stroke replaced. They stay shared with the layer wherever it still uses them.
     Tiles(Vec<TileSwap>),
 }
@@ -691,26 +698,34 @@ pub enum LayerFilter {
     Sharpen { intensity: f32 },
     GradientMap { stops: Vec<(f32, [f32; 4])> },
     Invert,
+    /// Like [`Self::Hsl`], but by how the eye sees colors: turning the hue keeps them as bright as they looked.
+    PerceptiveHsl { hue_shift: f32, saturation: f32, lightness: f32 },
 }
 
 impl LayerFilter {
     /// True when each texel depends on nothing but itself, so that a piece can be filtered by itself.
     pub(crate) fn is_local(&self) -> bool {
         match self {
-            Self::Levels { .. } | Self::HistogramScan { .. } | Self::Hsl { .. } | Self::GradientMap { .. } | Self::Invert => true,
+            Self::Levels { .. }
+            | Self::HistogramScan { .. }
+            | Self::Hsl { .. }
+            | Self::PerceptiveHsl { .. }
+            | Self::GradientMap { .. }
+            | Self::Invert => true,
             Self::Blur { .. } | Self::SlopeBlur { .. } | Self::Sharpen { .. } => false,
         }
     }
 
     /// Whether [`Self::apply_lanes`] and [`Self::apply_gray_lane`] can stand in for [`Self::apply`].
     pub(crate) fn runs_on_lanes(&self) -> bool {
-        matches!(self, Self::Levels { .. } | Self::HistogramScan { .. } | Self::Hsl { .. } | Self::Invert)
+        matches!(self, Self::Levels { .. } | Self::HistogramScan { .. } | Self::Hsl { .. } | Self::PerceptiveHsl { .. } | Self::Invert)
     }
 
     /// Filters colors given as one slice per channel.
     pub(crate) fn apply_lanes(&self, lanes: [&mut [f32]; 3]) {
         match self {
             Self::Hsl { hue_shift, saturation, lightness } => shift_hsl(lanes, *hue_shift, *saturation, *lightness),
+            Self::PerceptiveHsl { hue_shift, saturation, lightness } => shift_oklab(lanes, *hue_shift, *saturation, *lightness),
             _ => lanes.into_iter().for_each(|lane| self.apply_gray_lane(lane)),
         }
     }
@@ -725,6 +740,10 @@ impl LayerFilter {
                 levels_lane(lane, low, 1.0, high, 0.0, 1.0);
             }
             Self::Hsl { lightness, .. } => lane.iter_mut().for_each(|v| *v = (*v + lightness).clamp(0.0, 1.0)),
+            Self::PerceptiveHsl { lightness, .. } => {
+                let (mut green, mut blue) = (lane.to_vec(), lane.to_vec());
+                shift_oklab([lane, &mut green, &mut blue], 0.0, 0.0, *lightness);
+            }
             Self::Invert => lane.iter_mut().for_each(|v| *v = 1.0 - *v),
             _ => unreachable!("see runs_on_lanes"),
         }
@@ -737,6 +756,7 @@ impl LayerFilter {
             }
             Self::HistogramScan { position, contrast } => eval_histogram_scan(src, *position, *contrast),
             Self::Hsl { hue_shift, saturation, lightness } => eval_hsl(src, *hue_shift, *saturation, *lightness),
+            Self::PerceptiveHsl { hue_shift, saturation, lightness } => eval_oklab(src, *hue_shift, *saturation, *lightness),
             Self::Blur { radius } => eval_gaussian_blur(src, *radius),
             Self::SlopeBlur { intensity, samples, mode, noise_scale, seed } => {
                 let slope = eval_perlin(src.width, src.height, (*noise_scale).max(2), *seed);
@@ -1061,7 +1081,7 @@ pub struct MaterialLayer {
     pub tile_edge_blend: f32,
     pub kind: MaterialLayerKind,
     pub mask: MaskStack,
-    pub filters: Vec<LayerFilter>,
+    pub filters: Vec<ChannelFilter>,
     /// Optional Substance Painter Anchor Point name exposed to upper layers.
     pub anchor_name: Option<String>,
     /// Cached evaluated mask & procedural output for O(dirty) sub-millisecond incremental compositing!
@@ -1090,9 +1110,14 @@ impl MaterialLayer {
         test(self) || matches!(&self.kind, MaterialLayerKind::Group { children, .. } if children.iter().any(|l| l.any(test)))
     }
 
+    /// Whether a filter changes the layer's own maps.
+    pub(crate) fn is_filtered(&self) -> bool {
+        self.filters.iter().any(ChannelFilter::is_active)
+    }
+
     /// Whether the layer covers everything below it with one value per channel.
     fn is_plain_fill(&self) -> bool {
-        !self.mask.enabled && self.filters.is_empty() && matches!(self.kind, MaterialLayerKind::Fill { maps: None, .. })
+        !self.mask.enabled && !self.is_filtered() && matches!(self.kind, MaterialLayerKind::Fill { maps: None, .. })
     }
 
     /// True when a change in a few tiles changes texels elsewhere too.
@@ -1104,7 +1129,7 @@ impl MaterialLayer {
         mask_spreads
             || match &self.kind {
                 MaterialLayerKind::Adjustment { filter } => !filter.is_local(),
-                MaterialLayerKind::Paint { .. } => self.filters.iter().any(|filter| !filter.is_local()),
+                MaterialLayerKind::Paint { .. } => self.filters.iter().any(|filter| filter.is_active() && !filter.filter.is_local()),
                 MaterialLayerKind::Group { children, .. } => children.iter().any(MaterialLayer::spreads_changes),
                 _ => false,
             }
@@ -1118,7 +1143,7 @@ impl MaterialLayer {
         self.refresh_mask(rect, view.size, view.mesh_maps);
         // Fills without filters are sampled where they are composited.
         let keeps_maps = match &self.kind {
-            MaterialLayerKind::Fill { .. } => !self.filters.is_empty(),
+            MaterialLayerKind::Fill { .. } => self.is_filtered(),
             MaterialLayerKind::ProceduralGraph { .. } => true,
             _ => false,
         };
@@ -1192,9 +1217,7 @@ impl MaterialLayer {
             }
             _ => return None,
         };
-        for filter in &self.filters {
-            set.base_color = filter.apply(&set.base_color);
-        }
+        filter_maps(&self.filters, &mut set);
         Some(set)
     }
 
@@ -1540,6 +1563,10 @@ impl SlotMaps {
     }
 }
 
+/// The [`MaterialLayerStack::height_normal_strength`] of a new stack.
+pub const DEFAULT_HEIGHT_NORMAL_STRENGTH: f32 = 8.0;
+const MAX_HEIGHT_NORMAL_STRENGTH: f32 = 256.0;
+
 /// Complete Photoshop / Substance Painter / Substance Designer Layered PBR Material Stack
 /// with **16-bit/32-bit HDR color depths**, **ACEScg/Rec.2020/sRGB color spaces**, **Multi-Tile UDIMs**,
 /// **Face Group isolation/masking**, **3D cross-seam edge blending**, and **arbitrary Custom Channels**!
@@ -1680,7 +1707,7 @@ impl MaterialLayerStack {
             layers: Vec::new(),
             mesh_maps: HashMap::new(),
             composite: Composite::new(w, h),
-            height_normal_strength: 8.0,
+            height_normal_strength: DEFAULT_HEIGHT_NORMAL_STRENGTH,
             slot_maps: None,
             next_id: 1,
             dirty_rect: Some([0, 0, w, h]),
@@ -1788,8 +1815,21 @@ impl MaterialLayerStack {
         true
     }
 
+    /// Sets how steep the bumps are that height makes in the normal map. Zero leaves the surface smooth.
+    pub fn set_height_normal_strength(&mut self, strength: f32) -> bool {
+        if !strength.is_finite() {
+            return false;
+        }
+        let strength = strength.clamp(0.0, MAX_HEIGHT_NORMAL_STRENGTH);
+        if strength != self.height_normal_strength {
+            self.height_normal_strength = strength;
+            self.mark_full_dirty();
+        }
+        true
+    }
+
     /// Changes the filters that run over a layer's own maps.
-    pub fn edit_layer_filters(&mut self, layer_id: u32, edit: impl FnOnce(&mut Vec<LayerFilter>)) -> bool {
+    pub fn edit_layer_filters(&mut self, layer_id: u32, edit: impl FnOnce(&mut Vec<ChannelFilter>)) -> bool {
         let Some(layer) = find_layer_mut(&mut self.layers, layer_id) else { return false };
         edit(&mut layer.filters);
         layer.forget_maps();
@@ -2415,7 +2455,8 @@ impl MaterialLayerStack {
 
     fn push_structure_undo(&mut self, layer_id: u32, layers: Vec<MaterialLayer>, next_id: u32) {
         let dims = (self.width, self.height, self.udim_cols, self.udim_rows);
-        self.undo_stack.push(MaterialUndoPatch { layer_id, change: UndoChange::Structure { layers, next_id, dims, mesh_maps: None }, strokes: StrokeRecords::Kept(0) });
+        let change = UndoChange::Structure { layers, next_id, dims, mesh_maps: None, height_normal_strength: self.height_normal_strength };
+        self.undo_stack.push(MaterialUndoPatch { layer_id, change, strokes: StrokeRecords::Kept(0) });
         self.set_redo_aside(self.history_position() - 1);
         self.trim_history();
     }
@@ -2493,7 +2534,7 @@ impl MaterialLayerStack {
     fn stroke_change(&self, stroke: ActivePaintStrokeUndo) -> Option<UndoChange> {
         if let Some((layers, next_id)) = stroke.structural_snapshot {
             let dims = (self.width, self.height, self.udim_cols, self.udim_rows);
-            return Some(UndoChange::Structure { layers, next_id, dims, mesh_maps: None });
+            return Some(UndoChange::Structure { layers, next_id, dims, mesh_maps: None, height_normal_strength: self.height_normal_strength });
         }
         let replaced = stroke.before.replaced_in(find_layer_ref(&self.layers, stroke.layer_id)?);
         (stroke.rect.is_some() || !replaced.is_empty()).then_some(UndoChange::Tiles(replaced))
@@ -5288,7 +5329,8 @@ impl MaterialLayerStack {
     fn apply_undo_patch(&mut self, patch: MaterialUndoPatch) -> Option<MaterialUndoPatch> {
         let layer_id = patch.layer_id;
         let change = match patch.change {
-            UndoChange::Structure { layers, next_id, dims, mesh_maps } => {
+            UndoChange::Structure { layers, next_id, dims, mesh_maps, height_normal_strength } => {
+                let was_strength = self.height_normal_strength;
                 let current_dims = (self.width, self.height, self.udim_cols, self.udim_rows);
                 let next_id = std::mem::replace(&mut self.next_id, next_id);
                 let layers = if dims == current_dims {
@@ -5309,7 +5351,8 @@ impl MaterialLayerStack {
                     self.invalidate_layer_caches();
                     was
                 });
-                UndoChange::Structure { layers, next_id, dims: current_dims, mesh_maps }
+                self.set_height_normal_strength(height_normal_strength);
+                UndoChange::Structure { layers, next_id, dims: current_dims, mesh_maps, height_normal_strength: was_strength }
             }
             UndoChange::Tiles(mut swaps) => {
                 let (w, h, cols) = (self.width, self.height, self.dirty_tiles.cols);

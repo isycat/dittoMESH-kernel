@@ -226,13 +226,13 @@ fn filters_change_painted_color() {
     stack.add_fill_layer("Grey", [0.5, 0.5, 0.5, 1.0], 0.0, 0.5, 0.5);
     let paint = stack.add_paint_layer("Paint");
     dab_2d(&mut stack, paint, [0.25, 0.5], 0.2, false, 0.0);
-    stack.edit_layer_filters(paint, |filters| filters.push(LayerFilter::Invert));
+    stack.edit_layer_filters(paint, |filters| filters.push(LayerFilter::Invert.into()));
     assert!(is(color(&mut stack, 32, 64), [0.1, 0.9, 0.9, 1.0]));
     dab_2d(&mut stack, paint, [0.75, 0.5], 0.1, false, 0.0);
     assert!(is(color(&mut stack, 96, 64), [0.1, 0.9, 0.9, 1.0]));
     assert_shown(&mut stack);
     // The rim of the paint keeps the paint's color.
-    stack.edit_layer_filters(paint, |filters| *filters = vec![LayerFilter::Blur { radius: 4.0 }]);
+    stack.edit_layer_filters(paint, |filters| *filters = vec![LayerFilter::Blur { radius: 4.0 }.into()]);
     assert!(is(color(&mut stack, 32, 64), RED));
     assert!(is(color(&mut stack, 32, 64 - 24), RED));
     assert!(is(color(&mut stack, 120, 4), [0.5, 0.5, 0.5, 1.0]));

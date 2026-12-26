@@ -8,6 +8,7 @@
 #![allow(clippy::missing_safety_doc)]
 
 mod dittomat_ffi;
+mod layer_filters_ffi;
 mod mask_effects_ffi;
 mod mat_graph_ffi;
 #[cfg(not(target_arch = "wasm32"))]
@@ -9916,7 +9917,7 @@ pub unsafe extern "C" fn dm_mat_stack_add_layer_filter(
         3 => dittomesh_core::LayerFilter::Sharpen { intensity: p0.clamp(0.0, 4.0) },
         _ => dittomesh_core::LayerFilter::Invert,
     };
-    i32::from(st.edit_layer_filters(layer_id, |filters| filters.push(filter)))
+    i32::from(st.edit_layer_filters(layer_id, |filters| filters.push(filter.into())))
 })
 }
 
@@ -10518,6 +10519,23 @@ pub unsafe extern "C" fn dm_mat_stack_set_seam_blend(
     st.mark_full_dirty();
     1
 })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mat_stack_height_strength(stack: *const DmMaterialStack) -> f32 {
+    catch_ffi_panic("dm_mat_stack_height_strength", 0.0, || {
+        if stack.is_null() { 0.0 } else { unsafe { (*stack).inner.height_normal_strength } }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mat_stack_set_height_strength(stack: *mut DmMaterialStack, strength: f32) -> i32 {
+    catch_ffi_panic("dm_mat_stack_set_height_strength", FfiFallback::ffi_fallback(), || {
+        if stack.is_null() {
+            return 0;
+        }
+        i32::from(unsafe { (*stack).inner.set_height_normal_strength(strength) })
+    })
 }
 
 #[unsafe(no_mangle)]
