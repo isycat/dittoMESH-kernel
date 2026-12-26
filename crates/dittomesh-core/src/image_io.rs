@@ -11,6 +11,7 @@
 
 use std::collections::BTreeMap;
 
+use crate::deflate::{adler32, filter_rows, paeth, zlib_encode};
 use crate::material_graph::{ColorDepth, PbrTextureSet, Tex2D, f16_to_f32, f32_to_f16, linear_to_srgb, srgb_to_linear};
 pub use crate::webp_io::{decode_webp, encode_webp_lossless, is_webp};
 
@@ -18,24 +19,43 @@ pub use crate::webp_io::{decode_webp, encode_webp_lossless, is_webp};
 // CRC32 + Adler32 + Full RFC 1951 INFLATE / Zlib Encode-Decode
 // ============================================================================
 
+/// Table `k` tells what a byte does to the sum `k` bytes later.
+static CRC_TABLES: [[u32; 256]; 8] = {
+    let mut tables = [[0u32; 256]; 8];
+    let mut i = 0;
+    while i < 256 {
+        let (mut crc, mut bit) = (i as u32, 0);
+        while bit < 8 {
+            crc = if crc & 1 != 0 { crc >> 1 ^ 0xEDB8_8320 } else { crc >> 1 };
+            bit += 1;
+        }
+        tables[0][i] = crc;
+        i += 1;
+    }
+    let mut k = 1;
+    while k < 8 {
+        let mut i = 0;
+        while i < 256 {
+            let crc = tables[k - 1][i];
+            tables[k][i] = crc >> 8 ^ tables[0][(crc & 0xFF) as usize];
+            i += 1;
+        }
+        k += 1;
+    }
+    tables
+};
+
 fn crc32(data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
-    for &b in data {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            crc = if (crc & 1) != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
-        }
+    let mut words = data.chunks_exact(8);
+    for word in &mut words {
+        let bytes = (u64::from_le_bytes(word.try_into().unwrap()) ^ u64::from(crc)).to_le_bytes();
+        crc = (0..8).fold(0, |sum, i| sum ^ CRC_TABLES[7 - i][bytes[i] as usize]);
+    }
+    for &b in words.remainder() {
+        crc = crc >> 8 ^ CRC_TABLES[0][((crc ^ u32::from(b)) & 0xFF) as usize];
     }
     !crc
-}
-
-fn adler32(data: &[u8]) -> u32 {
-    let (mut s1, mut s2) = (1u32, 0u32);
-    for &b in data {
-        s1 = (s1 + b as u32) % 65521;
-        s2 = (s2 + s1) % 65521;
-    }
-    (s2 << 16) | s1
 }
 
 /// Fast zlib wrapper using stored DEFLATE blocks (100% RFC 1950/1951 compliant, instant encode, readable by every PNG viewer!).
@@ -352,20 +372,21 @@ pub fn encode_png_as(tex: &Tex2D, pixels: PngPixels, bit_depth_16: bool, srgb: b
         PngPixels::Rgba => (4, 6),
     };
     let row_numbers = w as usize * 4;
-    let mut raw = Vec::with_capacity((w as usize * kept * if bit_depth_16 { 2 } else { 1 } + 1) * h as usize);
+    let bpp = kept * if bit_depth_16 { 2 } else { 1 };
+    let stride = w as usize * bpp;
+    let mut raw = Vec::with_capacity(stride * h as usize);
     if bit_depth_16 {
         for row in tex.pack_rgba16_unorm(srgb).chunks_exact(row_numbers) {
-            raw.push(0); // Filter None
             raw.extend(row.chunks_exact(4).flat_map(|px| &px[..kept]).flat_map(|v| v.to_be_bytes()));
         }
     } else {
         for row in tex.pack_rgba8_dithered(srgb, dither).chunks_exact(row_numbers) {
-            raw.push(0);
             if kept == 4 { raw.extend_from_slice(row) } else { raw.extend(row.chunks_exact(4).flat_map(|px| &px[..kept])) }
         }
     }
 
-    let mut out = Vec::with_capacity(raw.len() + 128);
+    let z = zlib_encode(&filter_rows(&raw, stride, bpp));
+    let mut out = Vec::with_capacity(z.len() + 128);
     out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
     let mut ihdr = [0u8; 13];
     ihdr[0..4].copy_from_slice(&w.to_be_bytes());
@@ -373,20 +394,9 @@ pub fn encode_png_as(tex: &Tex2D, pixels: PngPixels, bit_depth_16: bool, srgb: b
     ihdr[8] = if bit_depth_16 { 16 } else { 8 };
     ihdr[9] = color_type;
     png_push_chunk(&mut out, b"IHDR", &ihdr);
-    let z = zlib_encode_stored(&raw);
     png_push_chunk(&mut out, b"IDAT", &z);
     png_push_chunk(&mut out, b"IEND", &[]);
     out
-}
-
-#[inline]
-fn paeth(a: u8, b: u8, c: u8) -> u8 {
-    let (ai, bi, ci) = (a as i32, b as i32, c as i32);
-    let p = ai + bi - ci;
-    let pa = (p - ai).abs();
-    let pb = (p - bi).abs();
-    let pc = (p - ci).abs();
-    if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
 }
 
 /// Decodes an 8-bit or 16-bit PNG (Gray, Gray+Alpha, RGB, RGBA, all 5 scanline filters) into linear/sRGB `Tex2D`!
@@ -979,4 +989,42 @@ pub fn decode_tga(bytes: &[u8], decode_srgb: bool) -> Result<Tex2D, String> {
         }
     }
     Ok(tex)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn png_keeps_every_number() {
+        // Smooth, noisy and even rows, so that every filter and kind of block has its turn.
+        let (width, height) = (97u32, 60u32);
+        let mut seed = 1u32;
+        let mut noise = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 16) as f32 / 65535.0
+        };
+        let mut tex = Tex2D::new(width, height, [0.25, 0.5, 0.75, 1.0]);
+        for (i, px) in tex.data.iter_mut().enumerate() {
+            let (x, y) = (i as u32 % width, i as u32 / width);
+            match y / 20 {
+                0 => *px = [x as f32 / 96.0, y as f32 / 60.0, 0.5, (x + y) as f32 / 160.0],
+                1 => *px = [noise(), noise(), noise(), noise()],
+                _ => {}
+            }
+        }
+        for (pixels, kept) in [(PngPixels::Gray, 1), (PngPixels::Rgb, 3), (PngPixels::Rgba, 4)] {
+            for fine in [false, true] {
+                for srgb in [false, true] {
+                    let back = decode_png(&encode_png_as(&tex, pixels, fine, srgb, false), srgb).unwrap();
+                    assert_eq!((back.width, back.height), (width, height));
+                    let numbers = |tex: &Tex2D| -> Vec<u16> {
+                        if fine { tex.pack_rgba16_unorm(srgb) } else { tex.pack_rgba8_dithered(srgb, false).into_iter().map(u16::from).collect() }
+                    };
+                    let (sent, found) = (numbers(&tex), numbers(&back));
+                    assert!(sent.chunks(4).zip(found.chunks(4)).all(|(a, b)| a[..kept] == b[..kept]), "{kept} numbers, fine: {fine}, sRGB: {srgb}");
+                }
+            }
+        }
+    }
 }

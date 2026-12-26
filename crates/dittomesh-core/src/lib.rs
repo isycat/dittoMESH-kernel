@@ -11,6 +11,7 @@ pub mod clips;
 pub mod curves;
 pub mod data_transfer;
 pub mod decimate;
+mod deflate;
 pub mod det_hash;
 pub mod dirty;
 pub mod dittomat;
