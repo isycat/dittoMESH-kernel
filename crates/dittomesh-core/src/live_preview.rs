@@ -33,6 +33,8 @@ pub struct LivePreview {
     alphas: Copies<usize, TiledTex>,
     paints: Copies<(usize, usize), PaintChannels>,
     fills: Copies<(usize, u32), PackedPbrMaps>,
+    /// Apart from the fills, since masks read the bytes of a color as they are.
+    pictures: Copies<(usize, u32), PackedPbrMaps>,
 }
 
 /// A number that no other call returns.
@@ -85,6 +87,13 @@ impl LivePreview {
         for effect in &mut layer.mask.effects {
             match &mut effect.op {
                 MaskEffectOp::Filter(filter) => by.reduce_filter(filter),
+                MaskEffectOp::Picture(MaskPicture { maps: Some(maps), tiling, .. }) => {
+                    let factor = by.fill_factor(maps, *tiling);
+                    if factor > 1 {
+                        let key = (Arc::as_ptr(maps) as usize, factor);
+                        *maps = keep(&mut self.pictures, &last.pictures, key, maps, || reduce_maps(maps, factor, false));
+                    }
+                }
                 MaskEffectOp::FaceGroupSelect { feather_px, .. } => *feather_px /= by.factor as f32,
                 _ => {}
             }
@@ -108,7 +117,7 @@ impl LivePreview {
                 let factor = by.fill_factor(maps, tiling.abs().max(detail.abs()));
                 if factor > 1 {
                     let key = (Arc::as_ptr(maps) as usize, factor);
-                    *maps = keep(&mut self.fills, &last.fills, key, maps, || reduce_fill(maps, factor));
+                    *maps = keep(&mut self.fills, &last.fills, key, maps, || reduce_maps(maps, factor, true));
                 }
             }
             MaterialLayerKind::Adjustment { filter } => by.reduce_filter(filter),
@@ -241,7 +250,8 @@ impl<'a> Reduce<'a> {
     }
 }
 
-fn reduce_fill(maps: &PackedPbrMaps, factor: u32) -> PackedPbrMaps {
+/// Averages blocks of texels. With `color`, those of the base color by the light they stand for.
+fn reduce_maps(maps: &PackedPbrMaps, factor: u32, color: bool) -> PackedPbrMaps {
     let (w, h) = (maps.width / factor, maps.height / factor);
     let to_linear: [f32; 256] = std::array::from_fn(|i| srgb_to_linear(i as f32 / 255.0));
     let count = (factor * factor) as f32;
@@ -275,7 +285,7 @@ fn reduce_fill(maps: &PackedPbrMaps, factor: u32) -> PackedPbrMaps {
         });
         out
     };
-    PackedPbrMaps { width: w, height: h, base: reduce(&maps.base, true), aorm: reduce(&maps.aorm, false), emissive: reduce(&maps.emissive, false), normal: reduce(&maps.normal, false) }
+    PackedPbrMaps { width: w, height: h, base: reduce(&maps.base, color), aorm: reduce(&maps.aorm, false), emissive: reduce(&maps.emissive, false), normal: reduce(&maps.normal, false) }
 }
 
 /// A small stack without layers that shows the same surface as `stack`.

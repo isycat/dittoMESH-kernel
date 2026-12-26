@@ -1,12 +1,18 @@
 //! Editable descriptions of a layer's mask effects, and the generators that read more than one baked map.
 
 use crate::material_graph::{LayerBlendMode, MeshMapKind, SlopeBlurMode, Tex2D};
-use crate::material_layers::{AnchorChannel, LayerFilter, MaskEffect, MaskEffectOp, MaterialLayerStack};
+use crate::mask_pictures::{MaskPicture, PictureChannel};
+use crate::material_layers::{AnchorChannel, LayerFilter, MaskEffect, MaskEffectOp, MaterialLayerStack, ProjectionMode};
 
 /// How far from the edge of a UV island the position map measures, as a share of the texture's width.
 pub const UV_EDGE_REACH: f32 = 1.0 / 16.0;
 
 pub const MASK_EFFECT_PARAMS: usize = 8;
+
+/// The kind of a picture, and of a material that an editor finds again by the name in `anchor`. Their texels stay out of the
+/// description: they come from the effect that `source` names if it shows the same, or from [`MaterialLayerStack::set_mask_maps`].
+pub const MASK_PICTURE: u32 = 19;
+pub const MASK_MATERIAL: u32 = 20;
 
 /// The kind of an effect that a description cannot hold. Writing it back keeps the effect that `source` names.
 pub const MASK_EFFECT_KEPT: u32 = 255;
@@ -103,6 +109,11 @@ fn describe(op: &MaskEffectOp) -> Option<(u32, bool, u32, [f32; MASK_EFFECT_PARA
         }
         Op::UvEdgeGenerator { width, softness, invert, grunge_amount, grunge_scale, seed } => {
             Some((18, *invert, *seed, params([*width, *softness, *grunge_amount, *grunge_scale]), ""))
+        }
+        Op::Picture(picture) => {
+            let MaskPicture { channel, projection, tiling, offset: [u, v], rotation_rad, triplanar_hardness, tile_edge_blend, .. } = *picture;
+            let placed = [channel as u32 as f32, projection as u32 as f32, tiling, u, v, rotation_rad, triplanar_hardness, tile_edge_blend];
+            Some((if picture.material { MASK_MATERIAL } else { MASK_PICTURE }, picture.invert, 0, placed, &picture.name))
         }
     }
 }
@@ -225,6 +236,27 @@ impl MaskEffectDesc {
                 grunge_scale: scale(d),
                 seed,
             },
+            MASK_PICTURE | MASK_MATERIAL => {
+                let [channel, projection, tiling, u, v, rotation_rad, triplanar_hardness, tile_edge_blend] = self.params;
+                let material = self.kind == MASK_MATERIAL;
+                let was = before.get(self.source as usize).and_then(|effect| match &effect.op {
+                    Op::Picture(was) if was.material == material && was.name == self.anchor => was.maps.clone(),
+                    _ => None,
+                });
+                Op::Picture(MaskPicture {
+                    maps: was,
+                    name: self.anchor.clone(),
+                    material,
+                    channel: PictureChannel::from_u32(channel as u32),
+                    projection: ProjectionMode::from_u32(projection as u32),
+                    tiling: tiling.clamp(0.05, 256.0),
+                    offset: [u, v],
+                    rotation_rad,
+                    triplanar_hardness: triplanar_hardness.clamp(0.5, 16.0),
+                    tile_edge_blend: tile_edge_blend.clamp(0.0, 0.45),
+                    invert,
+                })
+            }
             MASK_EFFECT_KEPT => before.get(self.source as usize)?.op.clone(),
             _ => return None,
         })
@@ -359,15 +391,19 @@ mod tests {
             desc(16, &[0.2, 0.8, 1.0, 1.0, 0.0]),
             desc(17, &[0.4, 0.5, 0.5, 1.0, 0.5]),
             desc(18, &[0.03, 0.5, 0.3, 9.0]),
+            desc(19, &[2.0, 0.0, 3.0, 0.1, 0.2, 0.5, 4.0, 0.2]),
+            desc(20, &[5.0, 1.0, 0.5, 0.0, 0.0, 0.0, 8.0, 0.0]),
         ];
         all[5].anchor = "Trim".to_owned();
+        all[19].anchor = "leaves.png".to_owned();
+        all[20].anchor = "bark".to_owned();
         for (i, effect) in all.iter_mut().enumerate() {
             effect.source = i as u32;
             effect.blend = LayerBlendMode::Multiply as u32;
             effect.opacity = 0.25;
             effect.enabled = i % 2 == 0;
-            effect.invert = matches!(effect.kind, 0 | 1 | 3 | 5 | 14 | 16 | 17 | 18);
-            if matches!(effect.kind, 2 | 3 | 5..=10 | 12 | 13 | 16 | 17) {
+            effect.invert = matches!(effect.kind, 0 | 1 | 3 | 5 | 14 | 16..=20);
+            if matches!(effect.kind, 2 | 3 | 5..=10 | 12 | 13 | 16 | 17 | 19 | 20) {
                 effect.seed = 0;
             }
         }
@@ -404,6 +440,26 @@ mod tests {
         assert!(stack.set_mask_effects(layer, &effects));
         let kept = &stack.get_layer_mut(layer).unwrap().mask.effects[1].op;
         assert!(matches!(kept, MaskEffectOp::AnchorRef { channel: AnchorChannel::Custom(name), .. } if name == "wetness"));
+    }
+
+    #[test]
+    fn a_picture_keeps_its_texels_while_its_settings_change() {
+        let mut stack = MaterialLayerStack::new(16, 16);
+        let layer = stack.add_fill_layer("Fill", [1.0; 4], 0.0, 0.5, 0.5);
+        let picture = MaskEffectDesc { anchor: "leaves.png".into(), ..desc(MASK_PICTURE, &[0.0, 0.0, 1.0]) };
+        assert!(stack.set_mask_effects(layer, &[picture]));
+        assert!(stack.set_mask_maps(layer, 0, crate::PackedPbrMaps::new(1, 1, &[-1], None, None).unwrap()));
+        let mut has_texels = |effects: &[MaskEffectDesc]| {
+            assert!(stack.set_mask_effects(layer, effects));
+            let edges = (0..effects.len()).map(|i| stack.mask_map_detail(layer, i).map(|(edge, _)| edge > 0));
+            edges.collect::<Vec<_>>()
+        };
+        let moved = MaskEffectDesc { anchor: "leaves.png".into(), ..desc(MASK_PICTURE, &[1.0, 0.0, 4.0]) };
+        assert_eq!(has_texels(&[desc(12, &[]), moved.clone()]), [None, Some(true)]);
+        let moved = MaskEffectDesc { source: 1, ..moved };
+        let other = MaskEffectDesc { anchor: "bark.png".into(), ..moved.clone() };
+        let new = MaskEffectDesc { source: u32::MAX, ..moved.clone() };
+        assert_eq!(has_texels(&[moved, other, new]), [Some(true), Some(false), Some(false)]);
     }
 
     #[test]

@@ -8,6 +8,7 @@ use super::*;
 use crate::material_graph::{
     GraphGradientKind, GraphMathOp, GraphNodeOp, PixelOp, ShapeKind, VoronoiMode, WeaveOutput, WeavePattern,
 };
+use crate::mask_pictures::PictureChannel;
 use crate::sculpt_b5_ext::TextureMappingMode;
 use crate::baked_map::Texels;
 use std::sync::Arc;
@@ -424,6 +425,22 @@ tagged!(MaskEffectOp {
     11 => GradientGenerator { direction, start, end, invert },
     12 => DistanceGenerator { center, radius, softness, invert },
     13 => UvEdgeGenerator { width, softness, invert, grunge_amount, grunge_scale, seed },
+    14 => Picture(inner),
+});
+record!(MaskPicture {
+    maps, name, material, channel, projection, tiling, offset, rotation_rad, triplanar_hardness, tile_edge_blend, invert
+});
+tagged!(PictureChannel {
+    0 => Brightness,
+    1 => Red,
+    2 => Green,
+    3 => Blue,
+    4 => Alpha,
+    5 => Height,
+    6 => Roughness,
+    7 => Metallic,
+    8 => Ao,
+    9 => Glow,
 });
 tagged!(LayerFilter {
     0 => Levels { in_low, in_mid, in_high, out_low, out_high },

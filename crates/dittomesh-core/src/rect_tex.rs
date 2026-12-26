@@ -81,7 +81,7 @@ mod tests {
         AnchorChannel, LayerFilter, MaskEffectOp, MaterialLayer, MaterialLayerKind, MaterialLayerStack, MultiChannelBrush, PbrChannelMask, ProjectionMode,
     };
     use crate::scene::Mesh;
-    use crate::{ChannelFilter, PackedPbrMaps, primitives};
+    use crate::{ChannelFilter, MaskPicture, PackedPbrMaps, PictureChannel, primitives};
 
     const SIZE: u32 = 200;
 
@@ -121,7 +121,23 @@ mod tests {
     }
 
     fn mask_effect(dice: &mut Dice) -> MaskEffectOp {
-        match dice.roll(6) {
+        match dice.roll(7) {
+            6 => {
+                let texels: Vec<i32> = (0..64 * 64).map(|_| dice.roll(u32::MAX) as i32).collect();
+                MaskEffectOp::Picture(MaskPicture {
+                    maps: PackedPbrMaps::new(64, 64, &texels, None, None).map(std::sync::Arc::new),
+                    name: "noise".into(),
+                    material: false,
+                    channel: PictureChannel::Green,
+                    projection: [ProjectionMode::Uv, ProjectionMode::Triplanar][dice.roll(2) as usize],
+                    tiling: 2.0,
+                    offset: [0.2, 0.0],
+                    rotation_rad: 0.3,
+                    triplanar_hardness: 4.0,
+                    tile_edge_blend: 0.1,
+                    invert: false,
+                })
+            }
             0 => MaskEffectOp::CurvatureGenerator { balance: 0.5, contrast: 0.4, invert: false, grunge_amount: 0.3, grunge_scale: 5.0, seed: 3 },
             1 => MaskEffectOp::WorldNormalGenerator { direction: [0.2, 1.0, 0.0], balance: 0.6, contrast: 0.2 },
             2 => MaskEffectOp::Filter(filter(dice)),

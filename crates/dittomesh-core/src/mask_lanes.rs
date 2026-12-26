@@ -15,9 +15,17 @@ use crate::tiled_tex::{TexelPlane, tile_columns};
 const SPAN: usize = 64;
 type Lane = [f32; SPAN];
 
+/// What masks read of the stack they are in.
+#[derive(Clone, Copy)]
+pub(crate) struct MaskView<'a> {
+    pub mesh_maps: &'a HashMap<MeshMapKind, BakedMap>,
+    pub size: (u32, u32),
+    pub udims: (u32, u32),
+}
+
 /// The baked maps at a run of texels.
 struct Maps<'a> {
-    maps: &'a HashMap<MeshMapKind, BakedMap>,
+    view: MaskView<'a>,
     x: usize,
     y: usize,
     len: usize,
@@ -26,7 +34,7 @@ struct Maps<'a> {
 impl Maps<'_> {
     fn lane(&self, kind: MeshMapKind, channel: usize) -> Option<Lane> {
         let mut lane = [0.0; SPAN];
-        let map = self.maps.get(&kind)?;
+        let map = self.view.mesh_maps.get(&kind)?;
         map.lane(channel, self.y * map.width as usize + self.x, &mut lane[..self.len]);
         Some(lane)
     }
@@ -196,6 +204,7 @@ fn generate(op: &MaskEffectOp, maps: &Maps) -> Option<Lane> {
                 out[s] = flip(((reach - away[s]) / fade).clamp(0.0, 1.0), invert);
             }
         }
+        MaskEffectOp::Picture(ref picture) => return picture.lane(&maps.view, maps.x, maps.y, maps.len),
         MaskEffectOp::AnchorRef { .. } | MaskEffectOp::Filter(_) => return None,
     }
     Some(out)
@@ -221,9 +230,9 @@ fn gray(rect: Rect, value: impl Fn(usize, usize, &mut [f32]) + Sync) -> Texture<
 }
 
 /// The texels of a generator within `rect`, for maps of the size of the texture.
-pub(crate) fn generated(op: &MaskEffectOp, rect: Rect, maps: &HashMap<MeshMapKind, BakedMap>) -> Texture<1> {
+pub(crate) fn generated(op: &MaskEffectOp, rect: Rect, view: MaskView) -> Texture<1> {
     gray(rect, |x, y, run| {
-        let maps = Maps { maps, x, y, len: run.len() };
+        let maps = Maps { view, x, y, len: run.len() };
         if let Some(lane) = generate(op, &maps) {
             run.copy_from_slice(&lane[..run.len()]);
         }
@@ -262,10 +271,10 @@ impl MaskStack {
     }
 
     /// The texels of an enabled mask that [runs on lanes](Self::runs_on_lanes).
-    pub(crate) fn evaluate_lanes(&self, rect: Rect, maps: &HashMap<MeshMapKind, BakedMap>) -> Texture<1> {
+    pub(crate) fn evaluate_lanes(&self, rect: Rect, view: MaskView) -> Texture<1> {
         let empty = if self.effects.is_empty() { 1.0 } else { 0.0 };
         gray(rect, |x, y, run| {
-            let maps = Maps { maps, x, y, len: run.len() };
+            let maps = Maps { view, x, y, len: run.len() };
             let mut mask = [empty; SPAN];
             if let Some(bitmap) = &self.bitmap {
                 mask.iter_mut().zip(bitmap.row(y, x, x + run.len())).for_each(|(value, [painted])| *value = *painted);
@@ -317,8 +326,9 @@ mod tests {
                     mask.push_effect(op, mode, 0.8);
                     assert!(mask.runs_on_lanes());
                     let rect = [5, 3, 97, 70];
-                    let textures = mask.apply_effects(rect, maps, &HashMap::new()).first_channel();
-                    assert!(mask.evaluate_lanes(rect, maps).data == textures.data, "{mode:?} {:?}", mask.effects.last());
+                    let view = MaskView { mesh_maps: maps, size: (w, h), udims: (1, 1) };
+                    let textures = mask.apply_effects(rect, view, &HashMap::new()).first_channel();
+                    assert!(mask.evaluate_lanes(rect, view).data == textures.data, "{mode:?} {:?}", mask.effects.last());
                 }
             }
         }

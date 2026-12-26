@@ -54,10 +54,19 @@ impl Tally {
         self.tiles(metallic);
     }
 
+    fn packed(&mut self, maps: &Arc<PackedPbrMaps>) {
+        self.block(maps, (maps.base.len() + maps.aorm.len() + maps.emissive.len() + maps.normal.len()) * size_of::<u32>());
+    }
+
     fn layers(&mut self, layers: &[MaterialLayer]) {
         for layer in layers {
             if let Some(mask) = &layer.mask.bitmap {
                 self.tiles(mask);
+            }
+            for effect in &layer.mask.effects {
+                if let MaskEffectOp::Picture(MaskPicture { maps: Some(maps), .. }) = &effect.op {
+                    self.packed(maps);
+                }
             }
             match &layer.kind {
                 MaterialLayerKind::Paint { channels, paint_alpha } => {
@@ -65,9 +74,7 @@ impl Tally {
                     self.tiles(paint_alpha);
                 }
                 MaterialLayerKind::Fill { maps: Some(FillMaps::Float(maps)), .. } => self.block(maps, set_bytes(maps)),
-                MaterialLayerKind::Fill { maps: Some(FillMaps::Packed(maps)), .. } => {
-                    self.block(maps, (maps.base.len() + maps.aorm.len() + maps.emissive.len()) * size_of::<u32>());
-                }
+                MaterialLayerKind::Fill { maps: Some(FillMaps::Packed(maps)), .. } => self.packed(maps),
                 MaterialLayerKind::Group { children, .. } => self.layers(children),
                 _ => {}
             }

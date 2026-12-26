@@ -45,6 +45,8 @@ pub use crate::mesh_bake::{
 };
 use crate::baked_map::BakedMap;
 use crate::fill_maps::{FillMaps, PackedPbrMaps};
+use crate::mask_lanes::{MaskView, generated};
+use crate::mask_pictures::{MaskPicture, find_maps};
 use crate::layer_filters::{ChannelFilter, eval_oklab, filter_maps, shift_oklab};
 use crate::material_graph::{
     histogram_scan_range, levels_lane, shift_hsl,
@@ -61,7 +63,6 @@ use crate::paint_tile_engine::{
     PACK_CH_BASE, PACK_CH_EMISSIVE, PACK_CH_NORMAL,
     pack_channels_for_pbr_mask, triangle_normal,
 };
-use crate::mask_lanes::generated;
 use crate::pool::parallel_for;
 use crate::ray_bvh::RayBvh;
 use crate::scene::Mesh;
@@ -438,6 +439,18 @@ pub enum ProjectionMode {
     Planar = 2,
     Cylindrical = 3,
     Spherical = 4,
+}
+
+impl ProjectionMode {
+    pub fn from_u32(code: u32) -> Self {
+        match code {
+            1 => Self::Triplanar,
+            2 => Self::Planar,
+            3 => Self::Cylindrical,
+            4 => Self::Spherical,
+            _ => Self::Uv,
+        }
+    }
 }
 
 #[repr(u32)]
@@ -856,6 +869,8 @@ pub enum MaskEffectOp {
         grunge_scale: f32,
         seed: u32,
     },
+    /// A picture or a material laid over the surface.
+    Picture(MaskPicture),
 }
 
 impl MaskEffectOp {
@@ -931,17 +946,18 @@ impl MaskStack {
         mesh_maps: &HashMap<MeshMapKind, BakedMap>,
         anchors: &HashMap<String, AnchorSnapshot>,
     ) -> Tex2D {
-        self.evaluate_rect([0, 0, w, h], mesh_maps, anchors).to_tex2d()
+        self.evaluate_rect([0, 0, w, h], MaskView { mesh_maps, size: (w, h), udims: (1, 1) }, anchors).to_tex2d()
     }
 
     /// The whole of a mask that reads no anchor.
-    fn evaluate_tiled(&self, (w, h): (u32, u32), mesh_maps: &HashMap<MeshMapKind, BakedMap>) -> TiledTex<1> {
+    fn evaluate_tiled(&self, view: MaskView) -> TiledTex<1> {
+        let (w, h) = view.size;
         let blank = [0.0];
         let anchors = HashMap::new();
         if self.is_local() {
-            TiledTex::from_pieces(w, h, blank, |rect| self.evaluate_rect(rect, mesh_maps, &anchors))
+            TiledTex::from_pieces(w, h, blank, |rect| self.evaluate_rect(rect, view, &anchors))
         } else {
-            TiledTex::from_tex2d(&self.evaluate_rect([0, 0, w, h], mesh_maps, &anchors), blank)
+            TiledTex::from_tex2d(&self.evaluate_rect([0, 0, w, h], view, &anchors), blank)
         }
     }
 
@@ -949,19 +965,19 @@ impl MaskStack {
     fn evaluate_rect(
         &self,
         rect: Rect,
-        mesh_maps: &HashMap<MeshMapKind, BakedMap>,
+        view: MaskView,
         anchors: &HashMap<String, AnchorSnapshot>,
     ) -> Texture<1> {
         if self.enabled && self.runs_on_lanes() {
-            return self.evaluate_lanes(rect, mesh_maps);
+            return self.evaluate_lanes(rect, view);
         }
-        self.apply_effects(rect, mesh_maps, anchors).first_channel()
+        self.apply_effects(rect, view, anchors).first_channel()
     }
 
     pub(crate) fn apply_effects(
         &self,
         rect: Rect,
-        mesh_maps: &HashMap<MeshMapKind, BakedMap>,
+        view: MaskView,
         anchors: &HashMap<String, AnchorSnapshot>,
     ) -> Tex2D {
         let (w, h) = (rect[2] - rect[0], rect[3] - rect[1]);
@@ -978,7 +994,7 @@ impl MaskStack {
                     mask = crate::material_graph::eval_blend(&mask, &filtered, None, fx.blend, fx.opacity);
                 }
                 _ => {
-                    let generated = eval_mask_generator(&fx.op, rect, mesh_maps, anchors);
+                    let generated = eval_mask_generator(&fx.op, rect, view, anchors);
                     mask = crate::material_graph::eval_blend(&mask, &generated, None, fx.blend, fx.opacity);
                 }
             }
@@ -1004,11 +1020,11 @@ pub struct AnchorSnapshot {
 fn eval_mask_generator(
     op: &MaskEffectOp,
     rect: Rect,
-    mesh_maps: &HashMap<MeshMapKind, BakedMap>,
+    view: MaskView,
     anchors: &HashMap<String, AnchorSnapshot>,
 ) -> Tex2D {
     let MaskEffectOp::AnchorRef { anchor_name, channel, levels_lo, levels_hi, invert } = op else {
-        let mask = generated(op, rect, mesh_maps).to_tex2d();
+        let mask = generated(op, rect, view).to_tex2d();
         return match op {
             MaskEffectOp::FaceGroupSelect { feather_px, .. } if !op.is_local() => eval_gaussian_blur(&mask, feather_px.clamp(0.25, 24.0)),
             _ => mask,
@@ -1140,7 +1156,7 @@ impl MaterialLayer {
         if !self.shows() {
             return;
         }
-        self.refresh_mask(rect, view.size, view.mesh_maps);
+        self.refresh_mask(rect, view.masks());
         // Fills without filters are sampled where they are composited.
         let keeps_maps = match &self.kind {
             MaterialLayerKind::Fill { .. } => self.is_filtered(),
@@ -1225,8 +1241,7 @@ impl MaterialLayer {
     pub(crate) fn mask_within(
         &self,
         rect: Rect,
-        size: (u32, u32),
-        mesh_maps: &HashMap<MeshMapKind, BakedMap>,
+        view: MaskView,
         anchors: &HashMap<String, AnchorSnapshot>,
     ) -> Option<MaskPlane<'_>> {
         if !self.mask.enabled {
@@ -1234,19 +1249,14 @@ impl MaterialLayer {
         } else if self.has_plain_mask() {
             self.mask.bitmap.as_deref().map(MaskPlane::Whole)
         } else if self.mask.reads_anchor() {
-            Some(MaskPlane::Piece(RectTex::new(self.mask.evaluate_rect(rect, mesh_maps, anchors), rect, size)))
+            Some(MaskPlane::Piece(RectTex::new(self.mask.evaluate_rect(rect, view, anchors), rect, view.size)))
         } else {
             self.cached_mask.as_ref().map(MaskPlane::Whole)
         }
     }
 
     /// Brings `cached_mask` up to date within `rect`. A mask that reads an anchor or is just a bitmap is not cached.
-    fn refresh_mask(
-        &mut self,
-        rect: Rect,
-        size: (u32, u32),
-        mesh_maps: &HashMap<MeshMapKind, BakedMap>,
-    ) {
+    fn refresh_mask(&mut self, rect: Rect, view: MaskView) {
         if !self.mask.enabled || self.has_plain_mask() || self.mask.reads_anchor() {
             self.cached_mask = None;
             return;
@@ -1255,10 +1265,10 @@ impl MaterialLayer {
         let touched = self.mask_touched && !self.cache_dirty;
         match &mut self.cached_mask {
             Some(cached) if touched && self.mask.is_local() => {
-                let piece = self.mask.evaluate_rect(rect, mesh_maps, anchors);
+                let piece = self.mask.evaluate_rect(rect, view, anchors);
                 let width = (rect[2] - rect[0]) as usize;
                 for (row, texels) in piece.data.chunks_exact(width).enumerate() {
-                    let at = (rect[1] as usize + row) * size.0 as usize + rect[0] as usize;
+                    let at = (rect[1] as usize + row) * view.size.0 as usize + rect[0] as usize;
                     for (x, &texel) in texels.iter().enumerate() {
                         cached.data[at + x] = texel;
                     }
@@ -1266,7 +1276,7 @@ impl MaterialLayer {
             }
             Some(_) if !touched && !self.cache_dirty => {}
             stale => {
-                *stale = Some(self.mask.evaluate_tiled(size, mesh_maps));
+                *stale = Some(self.mask.evaluate_tiled(view));
                 self.mask_touched = false;
             }
         }
@@ -2876,16 +2886,9 @@ impl MaterialLayerStack {
         self.set_fill_maps(layer_id, pbr_maps.map(|maps| FillMaps::Float(std::sync::Arc::new(maps))))
     }
 
-    /// Gives a `Fill` layer packed maps, shared with any other layer that has the same ones.
+    /// Gives a `Fill` layer packed maps, shared with every fill and mask that has the same ones.
     pub fn set_fill_packed_maps(&mut self, layer_id: u32, maps: PackedPbrMaps) -> bool {
-        fn find(layers: &[MaterialLayer], wanted: &PackedPbrMaps) -> Option<std::sync::Arc<PackedPbrMaps>> {
-            layers.iter().find_map(|layer| match &layer.kind {
-                MaterialLayerKind::Fill { maps: Some(maps), .. } => maps.same_packed(wanted).cloned(),
-                MaterialLayerKind::Group { children, .. } => find(children, wanted),
-                _ => None,
-            })
-        }
-        let shared = find(&self.layers, &maps).unwrap_or_else(|| std::sync::Arc::new(maps));
+        let shared = find_maps(&self.layers, &maps).unwrap_or_else(|| std::sync::Arc::new(maps));
         self.set_fill_maps(layer_id, Some(FillMaps::Packed(shared)))
     }
 
@@ -6173,14 +6176,15 @@ impl MaterialLayerStack {
             let rect = [0, 0, size.0, size.1];
             let anchors = anchors_below(&self.layers, layer_id, &view, rect);
             let mask = &find_layer_ref(&self.layers, layer_id)?.mask;
-            return Some((TiledTex::from_tex2d(&mask.evaluate_rect(rect, &self.mesh_maps, &anchors), [0.0]), false));
+            return Some((TiledTex::from_tex2d(&mask.evaluate_rect(rect, view.masks(), &anchors), [0.0]), false));
         }
         if !layer.cache_dirty && !layer.mask_touched {
             if let Some(evaluated) = layer.cached_mask.take() {
                 return Some((evaluated, true));
             }
         }
-        Some((layer.mask.evaluate_tiled(size, &self.mesh_maps), false))
+        let view = MaskView { mesh_maps: &self.mesh_maps, size, udims: (self.udim_cols, self.udim_rows) };
+        Some((layer.mask.evaluate_tiled(view), false))
     }
 
     /// Gets the mask of a layer ready for a brush that paints `value`: there is one, and it is a bitmap instead of generators. An
@@ -7646,7 +7650,7 @@ fn sample_pbr_triplanar(
     (bc, mt, rg, ht, [em[0], em[1], em[2]])
 }
 
-fn find_layer_mut(list: &mut [MaterialLayer], id: u32) -> Option<&mut MaterialLayer> {
+pub(crate) fn find_layer_mut(list: &mut [MaterialLayer], id: u32) -> Option<&mut MaterialLayer> {
     for l in list.iter_mut() {
         if l.id == id {
             return Some(l);

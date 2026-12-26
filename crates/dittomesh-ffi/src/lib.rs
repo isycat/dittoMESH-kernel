@@ -4739,6 +4739,37 @@ pub unsafe extern "C" fn dm_mat_stack_set_fill_pbr_maps(
 })
 }
 
+/// Gives the picture or material at place `effect` among a layer's mask effects its texels. The maps are as in
+/// `dm_mat_stack_set_fill_pbr_maps`, with the opacity of a picture in the top byte of `base_argb`.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn dm_mat_stack_set_mask_maps(
+    stack: *mut DmMaterialStack,
+    layer_id: u32,
+    effect: u32,
+    tex_w: u32,
+    tex_h: u32,
+    base_argb: *const i32,
+    aorm_argb: *const i32,
+    emissive_argb: *const i32,
+) -> i32 {
+    catch_ffi_panic("dm_mat_stack_set_mask_maps", 0, || {
+        let Some(stack) = (unsafe { stack.as_mut() }) else { return 0 };
+        let Some(maps) = (unsafe { packed_maps_from_argb_ptrs(tex_w, tex_h, base_argb, aorm_argb, emissive_argb) }) else { return 0 };
+        i32::from(stack.inner.set_mask_maps(layer_id, effect as usize, maps))
+    })
+}
+
+/// Like `dm_mat_stack_fill_map_detail`, for the picture or material at place `effect` among a layer's mask effects.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mat_stack_mask_map_detail(stack: *mut DmMaterialStack, layer_id: u32, effect: u32) -> u64 {
+    catch_ffi_panic("dm_mat_stack_mask_map_detail", 0, || {
+        let Some(stack) = (unsafe { stack.as_mut() }) else { return 0 };
+        let detail = stack.inner.mask_map_detail(layer_id, effect as usize);
+        detail.map_or(0, |(edge, wanted)| u64::from(wanted) << 32 | u64::from(edge))
+    })
+}
+
 /// Notes what a Fill layer that was just added shows on the faces of material `slot`, for a mesh with
 /// several materials. The maps are as in `dm_mat_stack_set_fill_pbr_maps`; `normal_argb` holds tangent
 /// normals with green along V. Every pointer but `base_argb` may be null. The notes hold until the next
@@ -4905,13 +4936,7 @@ pub unsafe extern "C" fn dm_mat_stack_set_layer_projection(
     if stack.is_null() { return 0; }
     let st = unsafe { &mut (*stack).inner };
     let Some(layer) = st.get_layer_mut(layer_id) else { return 0; };
-    layer.projection = match proj_mode {
-        1 => dittomesh_core::ProjectionMode::Triplanar,
-        2 => dittomesh_core::ProjectionMode::Planar,
-        3 => dittomesh_core::ProjectionMode::Cylindrical,
-        4 => dittomesh_core::ProjectionMode::Spherical,
-        _ => dittomesh_core::ProjectionMode::Uv,
-    };
+    layer.projection = dittomesh_core::ProjectionMode::from_u32(proj_mode);
     layer.projection_tiling = tiling.max(1e-3);
     layer.triplanar_hardness = triplanar_hardness.max(0.5);
     st.invalidate_layer_caches();
@@ -10473,13 +10498,7 @@ pub unsafe extern "C" fn dm_mat_stack_set_layer_uv_transform(
     catch_ffi_panic("dm_mat_stack_set_layer_uv_transform", FfiFallback::ffi_fallback(), || {
     if stack.is_null() { return 0; }
     let st = unsafe { &mut (*stack).inner };
-    let mode = match proj_mode {
-        1 => dittomesh_core::ProjectionMode::Triplanar,
-        2 => dittomesh_core::ProjectionMode::Planar,
-        3 => dittomesh_core::ProjectionMode::Cylindrical,
-        4 => dittomesh_core::ProjectionMode::Spherical,
-        _ => dittomesh_core::ProjectionMode::Uv,
-    };
+    let mode = dittomesh_core::ProjectionMode::from_u32(proj_mode);
     i32::from(st.set_layer_uv_transform(
         layer_id,
         mode,

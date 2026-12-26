@@ -1285,6 +1285,11 @@ int32_t dm_mat_stack_add_mask_noise(DmMaterialStack* stack, uint32_t layer_id, f
    11 slope blur {intensity, samples, mode, noise scale}; 12 invert; 13 sharpen {intensity};
    15 runoff {balance, contrast, scale, length, crevices}; 16 gradient {start, end, direction xyz};
    17 distance {radius, softness, center xyz}; 18 UV edges {width up to 1/16 of the texture, softness, grunge amount, grunge scale};
+   19 a picture and 20 a material laid over the surface {channel, projection (0 UV, 1 triplanar, 2 planar, 3 cylindrical, 4 spherical),
+   tiling, offset u, offset v, rotation in radians, triplanar hardness, tile edge blend}, with channel 0 brightness, 1 red, 2 green,
+   3 blue, 4 opacity, 5 height, 6 roughness, 7 metallic, 8 AO, 9 glow. anchor holds the name of the picture, or what the editor calls
+   the material. Written back, they keep the texels of the effect that source names if that has the same kind and anchor, and
+   otherwise have none, which leaves the mask black, until dm_mat_stack_set_mask_maps;
    255 an effect that does not fit here: written back, it keeps the effect that source names. */
 typedef struct DmMaskEffect {
     uint32_t kind;
@@ -1303,6 +1308,11 @@ typedef struct DmMaskEffect {
 int32_t dm_mat_stack_mask_effects(DmMaterialStack* stack, uint32_t layer_id, DmMaskEffect* out_effects, uint32_t cap);
 /* Replaces the effects and keeps the painted mask. Returns 0 and changes nothing when one is invalid. */
 int32_t dm_mat_stack_set_mask_effects(DmMaterialStack* stack, uint32_t layer_id, const DmMaskEffect* effects, uint32_t count);
+/* Gives the picture or material at place `effect` in the list its texels, as in dm_mat_stack_set_fill_pbr_maps and with the
+   opacity of a picture in the top byte of base_argb. Returns 0 for any other effect. */
+int32_t dm_mat_stack_set_mask_maps(DmMaterialStack* stack, uint32_t layer_id, uint32_t effect, uint32_t tex_w, uint32_t tex_h, const int32_t* base_argb, const int32_t* aorm_argb, const int32_t* emissive_argb);
+/* As dm_mat_stack_fill_map_detail, for the picture or material at that place. 0 for any other effect. */
+uint64_t dm_mat_stack_mask_map_detail(DmMaterialStack* stack, uint32_t layer_id, uint32_t effect);
 /* Copies a baked map as width * height linear RGBA floats. kind as in DmMatGraphMeshMap. Returns 0 when it is not baked. */
 int32_t dm_mat_stack_baked_map(const DmMaterialStack* stack, uint32_t kind, uint32_t width, uint32_t height, float* out_rgba);
 int32_t dm_mat_stack_add_layer_filter(DmMaterialStack* stack, uint32_t layer_id, uint32_t filter_kind, float p0, float p1, float p2);

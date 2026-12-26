@@ -148,6 +148,15 @@ mod tests {
             assert_eq!(dm_mat_stack_set_mask_effects(stack, layer, read.as_ptr(), 2), 1);
             assert_eq!(dm_mat_stack_mask_effects(stack, layer, read.as_mut_ptr(), 2), 2);
             assert_eq!(&read[1].anchor[..read[1].anchor_len as usize], b"Joint");
+
+            read[1] = DmMaskEffect { kind: 19, params: [1.0, 0.0, 2.0, 0.0, 0.0, 0.0, 4.0, 0.0], ..read[1] };
+            assert_eq!(dm_mat_stack_set_mask_effects(stack, layer, read.as_ptr(), 2), 1);
+            assert_eq!(dm_mat_stack_mask_map_detail(stack, layer, 1), 16 << 32);
+            let red = [0x00FF_0000; 2];
+            let give = |effect| dm_mat_stack_set_mask_maps(stack, layer, effect, 2, 1, red.as_ptr(), std::ptr::null(), std::ptr::null());
+            assert_eq!((give(0), give(1), give(2)), (0, 1, 0));
+            assert_eq!(dm_mat_stack_mask_map_detail(stack, layer, 1), 16 << 32 | 2);
+            assert_eq!(dm_mat_stack_mask_map_detail(stack, layer, 0), 0);
             read[1].anchor_len = 65;
             assert_eq!(dm_mat_stack_set_mask_effects(stack, layer, read.as_ptr(), 2), 0);
             assert_eq!(dm_mat_stack_set_mask_effects(stack, layer, std::ptr::null(), 0), 1);

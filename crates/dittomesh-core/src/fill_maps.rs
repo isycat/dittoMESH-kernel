@@ -159,6 +159,17 @@ impl PackedPbrMaps {
         normal
     }
 
+    /// One plane of the maps as shades of gray, which `read` takes from a texel. Bilinear and wrapping.
+    #[inline]
+    pub(crate) fn sample_gray(&self, plane: &[u32], read: fn(u32) -> f32, u: f32, v: f32) -> f32 {
+        let (left, right, tx) = neighbors(u, self.width);
+        let (top, bottom, ty) = neighbors(v, self.height);
+        let (upper, lower) = (top * self.width as usize, bottom * self.width as usize);
+        let [c00, c10, c01, c11] = [upper + left, upper + right, lower + left, lower + right].map(|i| read(plane[i]));
+        let (a, b) = (c00 + (c10 - c00) * tx, c01 + (c11 - c01) * tx);
+        a + (b - a) * ty
+    }
+
     /// Bilinear and wrapping, like [`Tex2D::sample_wrap`].
     #[inline]
     fn sample_wrap(&self, u: f32, v: f32) -> [[f32; 4]; 3] {
@@ -384,6 +395,12 @@ pub(crate) fn sample_seamless<const N: usize>(
 /// Lays [`FillMaps`] over the texels of a stack with a layer's projection and UV transform.
 pub(crate) struct FillSampler<'a> {
     pub maps: &'a FillMaps,
+    pub place: Placement<'a>,
+    pub emissive: [f32; 3],
+}
+
+/// Where a repeating picture lies on the texels of a stack.
+pub(crate) struct Placement<'a> {
     pub projection: ProjectionMode,
     pub position: Option<&'a BakedMap>,
     pub world_normal: Option<&'a BakedMap>,
@@ -392,15 +409,26 @@ pub(crate) struct FillSampler<'a> {
     pub offset: [f32; 2],
     pub hardness: f32,
     pub edge_blend: f32,
-    pub emissive: [f32; 3],
     pub width: usize,
     /// Texels of one UDIM tile.
     pub tile: (usize, usize),
 }
 
-impl<'a> FillSampler<'a> {
-    pub fn mesh_maps(maps: &'a HashMap<MeshMapKind, BakedMap>) -> (Option<&'a BakedMap>, Option<&'a BakedMap>) {
-        (maps.get(&MeshMapKind::Position), maps.get(&MeshMapKind::WorldNormal))
+impl<'a> Placement<'a> {
+    /// The picture once over each UDIM tile of a stack of `size` texels.
+    pub fn over(mesh_maps: &'a HashMap<MeshMapKind, BakedMap>, (width, height): (u32, u32), (columns, rows): (u32, u32)) -> Self {
+        Self {
+            projection: ProjectionMode::Uv,
+            position: mesh_maps.get(&MeshMapKind::Position),
+            world_normal: mesh_maps.get(&MeshMapKind::WorldNormal),
+            tiling: 1.0,
+            rotation: (0.0, 1.0),
+            offset: [0.0; 2],
+            hardness: 4.0,
+            edge_blend: 0.0,
+            width: width as usize,
+            tile: ((width / columns.max(1)).max(1) as usize, (height / rows.max(1)).max(1) as usize),
+        }
     }
 
     #[inline]
@@ -413,27 +441,22 @@ impl<'a> FillSampler<'a> {
         )
     }
 
-    /// The material at texel `i` of the stack.
+    /// What the texel in column `x` of row `y` shows of a picture that `at` reads at its own coordinates.
     #[inline]
-    pub fn texel(&self, i: usize) -> FillTexel {
-        let mut texel = self.source(i);
-        let [r, g, b, _] = texel.emissive;
-        texel.emissive = [r + self.emissive[0], g + self.emissive[1], b + self.emissive[2], 1.0];
-        texel
-    }
-
-    #[inline]
-    fn source(&self, i: usize) -> FillTexel {
+    pub fn sample<const N: usize>(&self, x: usize, y: usize, at: impl Fn(f32, f32) -> [f32; N]) -> [f32; N] {
+        let i = y * self.width + x;
+        let at = |(u, v): (f32, f32)| {
+            let (u, v) = self.transform(u, v);
+            at(u, v)
+        };
         if self.projection == ProjectionMode::Triplanar {
             if let Some(p) = self.surface(i) {
-                return self.triplanar(i, p);
+                let weights = self.triplanar_weights(i);
+                let sides = triplanar_sides(p).map(at);
+                return std::array::from_fn(|k| (0..3).map(|side| sides[side][k] * weights[side]).sum());
             }
         }
-        let (u, v) = self.projected(i).unwrap_or_else(|| {
-            let (tw, th) = self.tile;
-            self.centre((i % self.width) % tw, (i / self.width) % th)
-        });
-        self.at(u, v)
+        at(self.projected(i).unwrap_or_else(|| self.centre(x % self.tile.0, y % self.tile.1)))
     }
 
     /// Where texel `i` lies on the object, if a projection needs that and the texel is on the surface.
@@ -469,9 +492,52 @@ impl<'a> FillSampler<'a> {
         })
     }
 
+    /// How much of each side of the object texel `i` shows. They add up to one.
+    fn triplanar_weights(&self, i: usize) -> [f32; 3] {
+        let n = self.world_normal.map_or([0.0, 1.0, 0.0], |m| {
+            let n = m.texel(i);
+            [n[0] * 2.0 - 1.0, n[1] * 2.0 - 1.0, n[2] * 2.0 - 1.0]
+        });
+        let weights = n.map(|c| c.abs().powf(self.hardness));
+        let inv = 1.0 / weights.iter().sum::<f32>().max(1e-6);
+        weights.map(|w| w * inv)
+    }
+}
+
+/// The coordinates at a point of the object on the pictures laid over it from the side, the top and the front.
+#[inline]
+fn triplanar_sides(p: [f32; 4]) -> [(f32, f32); 3] {
+    [(p[2], p[1]), (p[0], p[2]), (p[0], p[1])]
+}
+
+impl FillSampler<'_> {
+    /// The material at texel `i` of the stack.
+    #[inline]
+    pub fn texel(&self, i: usize) -> FillTexel {
+        let mut texel = self.source(i);
+        let [r, g, b, _] = texel.emissive;
+        texel.emissive = [r + self.emissive[0], g + self.emissive[1], b + self.emissive[2], 1.0];
+        texel
+    }
+
+    #[inline]
+    fn source(&self, i: usize) -> FillTexel {
+        let place = &self.place;
+        if place.projection == ProjectionMode::Triplanar {
+            if let Some(p) = place.surface(i) {
+                return self.triplanar(i, p);
+            }
+        }
+        let (u, v) = place.projected(i).unwrap_or_else(|| {
+            let (tw, th) = place.tile;
+            place.centre((i % place.width) % tw, (i / place.width) % th)
+        });
+        self.at(u, v)
+    }
+
     /// Whether [`Self::row`] gives the same as [`Self::texel`].
     pub fn runs_on_rows(&self) -> bool {
-        let triplanar = self.projection == ProjectionMode::Triplanar && self.position.is_some();
+        let triplanar = self.place.projection == ProjectionMode::Triplanar && self.place.position.is_some();
         matches!(self.maps, FillMaps::Packed(_)) && !triplanar
     }
 
@@ -480,18 +546,20 @@ impl<'a> FillSampler<'a> {
     /// is left as it is by maps without normals.
     pub fn row(&self, y: usize, x0: usize, len: usize, mut out: [&mut Lane; 10], normal: [&mut Lane; 3]) {
         let FillMaps::Packed(maps) = self.maps else { return };
-        let (tw, th) = self.tile;
+        let place = &self.place;
+        let edge_blend = place.edge_blend;
+        let (tw, th) = place.tile;
         let tile_y = y % th;
         let (mut u, mut v) = ([0.0; SPAN], [0.0; SPAN]);
         for s in 0..len {
-            (u[s], v[s]) = self.projected(y * self.width + x0 + s).unwrap_or_else(|| self.centre((x0 + s) % tw, tile_y));
+            (u[s], v[s]) = place.projected(y * place.width + x0 + s).unwrap_or_else(|| place.centre((x0 + s) % tw, tile_y));
         }
         for s in 0..SPAN {
-            (u[s], v[s]) = self.transform(u[s], v[s]);
+            (u[s], v[s]) = place.transform(u[s], v[s]);
         }
-        if self.edge_blend > 1e-4 && (0..len).any(|s| near_edge(u[s], self.edge_blend) | near_edge(v[s], self.edge_blend)) {
+        if edge_blend > 1e-4 && (0..len).any(|s| near_edge(u[s], edge_blend) | near_edge(v[s], edge_blend)) {
             for s in 0..len {
-                let [[r, g, b, _], aorm, [er, eg, eb, _]] = sample_seamless(u[s], v[s], self.edge_blend, |u, v| maps.sample_wrap(u, v));
+                let [[r, g, b, _], aorm, [er, eg, eb, _]] = sample_seamless(u[s], v[s], edge_blend, |u, v| maps.sample_wrap(u, v));
                 for (lane, value) in out.iter_mut().zip([r, g, b].into_iter().chain(aorm).chain([er, eg, eb])) {
                     lane[s] = value;
                 }
@@ -504,7 +572,7 @@ impl<'a> FillSampler<'a> {
         }
         if !maps.normal.is_empty() {
             for s in 0..len {
-                let texel = maps.sample_normal(u[s], v[s], self.edge_blend);
+                let texel = maps.sample_normal(u[s], v[s], edge_blend);
                 (normal[0][s], normal[1][s], normal[2][s]) = (texel[0], texel[1], texel[2]);
             }
         }
@@ -512,21 +580,16 @@ impl<'a> FillSampler<'a> {
 
     #[inline]
     fn at(&self, u: f32, v: f32) -> FillTexel {
-        let (u, v) = self.transform(u, v);
-        self.maps.sample(u, v, self.edge_blend)
+        let (u, v) = self.place.transform(u, v);
+        self.maps.sample(u, v, self.place.edge_blend)
     }
 
     fn triplanar(&self, i: usize, p: [f32; 4]) -> FillTexel {
-        let n = self.world_normal.map_or([0.0, 1.0, 0.0], |m| {
-            let n = m.texel(i);
-            [n[0] * 2.0 - 1.0, n[1] * 2.0 - 1.0, n[2] * 2.0 - 1.0]
-        });
-        let [wx, wy, wz] = n.map(|c| c.abs().powf(self.hardness));
-        let inv = 1.0 / (wx + wy + wz).max(1e-6);
-        let (x, y, z) = (self.at(p[2], p[1]), self.at(p[0], p[2]), self.at(p[0], p[1]));
+        let [wx, wy, wz] = self.place.triplanar_weights(i);
+        let [x, y, z] = triplanar_sides(p).map(|(u, v)| self.at(u, v));
         let mix = |channel: fn(&FillTexel) -> [f32; 4]| {
             let (x, y, z) = (channel(&x), channel(&y), channel(&z));
-            let at = |k: usize| (x[k] * wx + y[k] * wy + z[k] * wz) * inv;
+            let at = |k: usize| x[k] * wx + y[k] * wy + z[k] * wz;
             [at(0), at(1), at(2), 1.0]
         };
         FillTexel {

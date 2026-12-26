@@ -8,8 +8,9 @@ use crate::material_layers::{
     AnchorSnapshot, ChannelBlendOverrides, CustomChannelSpec, LayerFilter, MaterialLayer, MaterialLayerKind, PbrChannelMask, PbrPlanes,
 };
 use crate::baked_map::BakedMap;
-use crate::fill_maps::{FillSampler, FillTexel};
+use crate::fill_maps::{FillSampler, FillTexel, Placement};
 use crate::layer_filters::{ChannelFilter, FILTERED};
+use crate::mask_lanes::MaskView;
 use crate::paint_tile_engine::{
     BelowLayerCache, DirtyTileGrid, DIRTY_TILE_SHIFT, DIRTY_TILE_SIZE, PACK_CH_ALL, PACK_CH_AORM, PACK_CH_BASE,
     PACK_CH_EMISSIVE, PACK_CH_NORMAL,
@@ -60,6 +61,12 @@ pub(crate) struct StackView<'a> {
     pub custom: &'a BTreeMap<String, CustomChannelSpec>,
     /// The packed channels to composite.
     pub gate: u32,
+}
+
+impl<'a> StackView<'a> {
+    pub fn masks(&self) -> MaskView<'a> {
+        MaskView { mesh_maps: self.mesh_maps, size: self.size, udims: self.udims }
+    }
 }
 
 /// Channels that blend in a way of their own. The opacity follows the base color's.
@@ -461,7 +468,7 @@ impl Piece {
             return;
         }
         let rect = self.rect;
-        let mask = layer.mask_within(rect, view.size, view.mesh_maps, anchors);
+        let mask = layer.mask_within(rect, view.masks(), anchors);
         let mask = mask.as_ref();
         let rules = Rules::of(layer, view);
         if let Some(name) = &layer.anchor_name {
@@ -849,21 +856,18 @@ fn planes_of(gate: u32) -> impl Iterator<Item = usize> {
 /// Lays the maps of a Fill layer over the texture.
 pub(crate) fn fill_sampler<'a>(layer: &'a MaterialLayer, view: &StackView<'a>) -> Option<FillSampler<'a>> {
     let MaterialLayerKind::Fill { maps: Some(maps), emissive, .. } = &layer.kind else { return None };
-    let (position, world_normal) = FillSampler::mesh_maps(view.mesh_maps);
-    let ((w, h), (columns, rows)) = (view.size, view.udims);
     Some(FillSampler {
         maps,
-        projection: layer.projection,
-        position,
-        world_normal,
-        tiling: layer.projection_tiling.max(0.05),
-        rotation: layer.uv_rotation_rad.sin_cos(),
-        offset: layer.uv_offset,
-        hardness: layer.triplanar_hardness.clamp(0.5, 16.0),
-        edge_blend: layer.tile_edge_blend,
+        place: Placement {
+            projection: layer.projection,
+            tiling: layer.projection_tiling.max(0.05),
+            rotation: layer.uv_rotation_rad.sin_cos(),
+            offset: layer.uv_offset,
+            hardness: layer.triplanar_hardness.clamp(0.5, 16.0),
+            edge_blend: layer.tile_edge_blend,
+            ..Placement::over(view.mesh_maps, view.size, view.udims)
+        },
         emissive: *emissive,
-        width: w as usize,
-        tile: ((w / columns.max(1)).max(1) as usize, (h / rows.max(1)).max(1) as usize),
     })
 }
 
@@ -933,7 +937,7 @@ pub(crate) fn anchors_below(layers: &[MaterialLayer], id: u32, view: &StackView,
                 return true;
             }
             if let Some(name) = layer.anchor_name.as_ref().filter(|_| layer.shows()) {
-                let mask = layer.mask_within(rect, view.size, view.mesh_maps, anchors);
+                let mask = layer.mask_within(rect, view.masks(), anchors);
                 if let Some(snapshot) = anchor_of(layer, view, rect, mask.as_ref()) {
                     anchors.insert(name.clone(), snapshot);
                 }

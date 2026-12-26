@@ -34,6 +34,7 @@ pub mod io_d3d;
 pub mod io_scene;
 pub mod mask_effects;
 mod mask_lanes;
+pub mod mask_pictures;
 pub mod layer_filters;
 pub mod material_graph;
 pub mod mat_graph_runner;
@@ -133,6 +134,7 @@ pub use material_graph::{
 };
 pub use fill_maps::{FillMaps, PackedPbrMaps};
 pub use layer_filters::ChannelFilter;
+pub use mask_pictures::{MaskPicture, PictureChannel};
 pub use material_layers::{
     AnchorChannel, ChannelBlendOverrides, CustomChannelSpec, LayerFilter, MaskEffect, MaskEffectOp,
     MaskStack, MaterialLayer, MaterialLayerKind, MaterialLayerStack, MaterialUndoPatch,
