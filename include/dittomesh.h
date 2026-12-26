@@ -1110,6 +1110,19 @@ int32_t dm_mat_stack_udim_grid(const DmMaterialStack* stack, uint32_t* out_cols,
    component and the same size, and may be null for all of it. Normals share theirs with the height and AO with the base color.
    Pictures of another size than the texture set are resampled. Returns 1 when set. */
 int32_t dm_mat_stack_set_layer_pixels(DmMaterialStack* stack, uint32_t layer_id, uint32_t channel, const char* name, uint32_t width, uint32_t height, uint32_t components, uint32_t depth, const void* texels, uint32_t srgb, uint32_t coverage_depth, const void* coverage);
+/* Paint layers and masks can keep how they were painted: steps, the lowest first, which are strokes or finished pixels. The layer
+   shows what they come out as, and is painted again when they change. Strokes of the paint brush become steps by themselves.
+   docs/layer-steps.md describes the bytes. */
+/* Hands over a picture for the next dm_mat_stack_set_layer_steps, where it is named by the number that this returns (from 0,
+   or -1). The top row comes first, components is 1 to 4 with an opacity as the last of 2 or 4, and depth and srgb are as in
+   dm_mat_stack_set_layer_pixels. */
+int32_t dm_mat_stack_stage_step_picture(DmMaterialStack* stack, uint32_t width, uint32_t height, uint32_t components, uint32_t depth, uint32_t srgb, const void* texels);
+/* Gives a Paint layer other steps, or the mask of any layer if of_mask != 0, and paints them on the mesh. One step of the
+   history. With len 0 the layer stays as it is and forgets its steps. Forgets the staged pictures. Returns 1, or 0 when nothing
+   changed because something in the bytes is wrong. */
+int32_t dm_mat_stack_set_layer_steps(DmMaterialStack* stack, const DmScene* scene, DmMeshId mesh_id, uint32_t layer_id, uint32_t of_mask, const uint8_t* bytes, size_t len);
+/* The steps of a layer or its mask, or null without any. Free them with dm_bytes_free. */
+uint8_t* dm_mat_stack_layer_steps(DmMaterialStack* stack, uint32_t layer_id, uint32_t of_mask, size_t* out_len);
 int32_t dm_mat_stack_load_png_into_paint_layer(DmMaterialStack* stack, uint32_t layer_id, uint32_t channel_id, const uint8_t* png_bytes, size_t png_len, uint32_t srgb_to_linear);
 uint32_t dm_mat_stack_paint_2d_dab(DmMaterialStack* stack, uint32_t layer_id, float u, float v, uint32_t channel_mask, float r, float g, float b, float a, float metallic, float roughness, float height, float radius_uv, float strength, uint32_t falloff, uint32_t record_undo);
 uint32_t dm_mat_stack_pack_channel_rgba8(const DmMaterialStack* stack, uint32_t channel_id, uint32_t srgb, uint8_t* out_rgba8, uint32_t out_cap);

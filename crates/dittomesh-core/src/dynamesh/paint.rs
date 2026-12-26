@@ -1591,6 +1591,7 @@ pub(super) fn planes_fit(layers: &[MaterialLayer], size: (u32, u32)) -> bool {
                 MaterialLayerKind::Paint { channels: c, paint_alpha } => {
                     // Painted normals have to turn with the UVs, which only a remesh in full does.
                     c.normal.painted_tile_count() == 0
+                        && !layer.steps_have_normals()
                         && [&c.base_color, &c.normal, &c.emissive, &**paint_alpha].into_iter().chain(c.custom.values()).all(|tex| fits(tex, size))
                         && fits(&c.metallic, size)
                         && fits(&c.roughness, size)
@@ -1652,6 +1653,7 @@ pub(super) fn remap_layers(layers: &mut [MaterialLayer], remap: &Remap) {
             MaterialLayerKind::Group { children, .. } => remap_layers(children, remap),
             _ => {}
         }
+        layer.move_steps(|layers| remap_layers(layers, remap));
     }
 }
 
@@ -1733,7 +1735,7 @@ fn uv_fills(layers: &[MaterialLayer], out: &mut Vec<UvFill>) {
 /// Whether a layer that follows the UVs has a normal map.
 pub(crate) fn has_normals(layers: &[MaterialLayer]) -> bool {
     layers.iter().any(|layer| match &layer.kind {
-        MaterialLayerKind::Paint { channels, .. } => channels.normal.painted_tile_count() > 0,
+        MaterialLayerKind::Paint { channels, .. } => channels.normal.painted_tile_count() > 0 || layer.steps_have_normals(),
         MaterialLayerKind::Fill { maps: Some(FillMaps::Packed(maps)), .. } => layer.projection == ProjectionMode::Uv && !maps.normal.is_empty(),
         MaterialLayerKind::Fill { maps: Some(FillMaps::Float(maps)), .. } => layer.projection == ProjectionMode::Uv && !maps.normal.data.is_empty(),
         MaterialLayerKind::Group { children, .. } => has_normals(children),

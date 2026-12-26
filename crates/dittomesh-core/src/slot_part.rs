@@ -33,7 +33,7 @@ impl SlotPaint<'_> {
         let Some(slot) = self.slot else { return self.stack.reproject_strokes(mesh, tile.0, tile.1, grid.0, grid.1) };
         let mut part = SlotPart::of(mesh, slot);
         part.mesh.open_edit = mesh.open_edit.as_ref().map(|edit| Box::new(edit.of_slot(slot, &part.mesh)));
-        self.stack.reproject_strokes(&mut part.mesh, tile.0, tile.1, grid.0, grid.1)
+        self.stack.reproject_strokes_on(&mut part.mesh, Some((mesh, slot)), tile.0, tile.1, grid.0, grid.1)
     }
 }
 

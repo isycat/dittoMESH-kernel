@@ -2,8 +2,11 @@
 //! All numbers are little endian. Texture runs compare bit patterns to preserve HDR and signed zero.
 //!
 //! Archives are written as version 2, `DMPAINT2`. Version 1 stored four numbers for every texel of every texture, and
-//! the brush images of every stroke once more; it is still read.
+//! the brush images of every stroke once more; it is still read. Layers that keep how they were painted make it version 3,
+//! `DMPAINT3`, which has their steps after all else.
 
+use super::layer_steps::{LayerStep, StepPatch, StepPicture, StepPixels, all_steps};
+use super::steps_blob;
 use super::*;
 use crate::material_graph::{
     GraphGradientKind, GraphMathOp, GraphNodeOp, PixelOp, ShapeKind, VoronoiMode, WeaveOutput, WeavePattern,
@@ -11,10 +14,13 @@ use crate::material_graph::{
 use crate::mask_pictures::PictureChannel;
 use crate::sculpt_b5_ext::TextureMappingMode;
 use crate::baked_map::Texels;
+use crate::strokes::{StoredValues, StrokePicture};
+use crate::tiled_tex::TILE_TEXELS;
 use std::sync::Arc;
 
 const MAGIC_1: &[u8; 8] = b"DMPAINT1";
 const MAGIC: &[u8; 8] = b"DMPAINT2";
+const MAGIC_3: &[u8; 8] = b"DMPAINT3";
 type Result<T> = std::result::Result<T, &'static str>;
 const INVALID: &str = "Invalid material stack archive";
 const LARGE: &str = "Paint archive exceeds memory budget";
@@ -356,7 +362,7 @@ record!(MaskStack {
     invert_final,
     bitmap,
     effects
-});
+}; steps: None);
 record!(MultiChannelBrush {
     channels,
     base_color,
@@ -392,7 +398,7 @@ record!(MaterialLayer {
     id, name, visible, opacity, blend_mode, channels, channel_overrides, projection,
     triplanar_hardness, projection_tiling, uv_offset, uv_rotation_rad, tile_edge_blend,
     kind, mask, filters, anchor_name
-}; cached_mask: None, cached_pbr: None, cache_dirty: true, mask_touched: false);
+}; steps: None, cached_mask: None, cached_pbr: None, cache_dirty: true, mask_touched: false);
 
 impl Codec for PbrChannelMask {
     fn put(&self, out: &mut Vec<u8>) {
@@ -1318,9 +1324,221 @@ fn check_layers(layers: &[MaterialLayer], width: u32, height: u32, next: u32) ->
     Ok(())
 }
 
+impl Codec for StrokePicture {
+    fn put(&self, out: &mut Vec<u8>) {
+        [self.width, self.height, self.components].into_iter().for_each(|n| n.put(out));
+        self.srgb.put(out);
+        match &self.values {
+            StoredValues::Bits8(values) => {
+                out.push(0);
+                out.extend_from_slice(values);
+            }
+            StoredValues::Bits16(values) => {
+                out.push(1);
+                out.extend(values.iter().flat_map(|value| value.to_le_bytes()));
+            }
+            StoredValues::Float(values) => {
+                out.push(2);
+                out.extend(values.iter().flat_map(|value| value.to_le_bytes()));
+            }
+        }
+    }
+    fn get(r: &mut Reader<'_>) -> Result<Self> {
+        let (width, height, components, srgb) = (u32::get(r)?, u32::get(r)?, u32::get(r)?, bool::get(r)?);
+        if !(1..=4).contains(&components) {
+            return Err(INVALID);
+        }
+        let len = pixels(width, height)?.checked_mul(components as usize).ok_or(LARGE)?;
+        let depth = u8::get(r)?;
+        let mut bytes = |size: usize| -> Result<Vec<u8>> {
+            let bytes = len.checked_mul(size).ok_or(LARGE)?;
+            r.charge(bytes)?;
+            Ok(r.take(bytes)?.to_vec())
+        };
+        let values = match depth {
+            0 => StoredValues::Bits8(bytes(1)?),
+            1 => StoredValues::Bits16(bytes(2)?.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect()),
+            2 => StoredValues::Float(bytes(4)?.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect()),
+            _ => return Err(INVALID),
+        };
+        Ok(Self { width, height, components, srgb, values })
+    }
+}
+
+impl Codec for StepContent {
+    fn put(&self, out: &mut Vec<u8>) {
+        self.channels.put(out);
+        self.alpha.blank_value().put(out);
+        self.alpha.put(out);
+    }
+    fn get(r: &mut Reader<'_>) -> Result<Self> {
+        let channels = Codec::get(r)?;
+        let blank = Codec::get(r)?;
+        Ok(Self { channels, alpha: Arc::new(with_blank(TiledTex::get(r)?, blank)) })
+    }
+}
+
+record!(MaskStroke {
+    dabs, value, radius, strength, falloff, symmetry, sym_origin, radial_count, radial_axis, front_face, hardness, face_group,
+    brush_angle_rad
+}; brush_alpha: None);
+
+/// The place of a picture that is not there.
+const NO_PICTURE: u32 = u32::MAX;
+
+/// Writes the steps of all layers. What `steps_blob` only names comes before: pictures, finished texels, and the strokes of the
+/// brush, whose images are stored once for all of them.
+fn put_steps(lists: &[(u32, bool, Arc<LayerSteps>)], out: &mut Vec<u8>) {
+    let steps = || lists.iter().flat_map(|(.., steps)| &steps.steps);
+    let (mut painted, mut masked) = (Vec::new(), Vec::new());
+    for step in steps() {
+        match &step.kind {
+            StepKind::Painted(records) => painted.extend(records.iter().cloned()),
+            StepKind::PaintedMask(records) => masked.extend(records.iter()),
+            _ => {}
+        }
+    }
+    put_strokes(&painted, out);
+    let alphas = put_images(masked.iter().map(|stroke| stroke.brush_alpha.as_ref()), out);
+    masked.len().put(out);
+    for (stroke, alpha) in masked.iter().zip(alphas) {
+        stroke.put(out);
+        alpha.put(out);
+    }
+    let pictures = steps_blob::pictures_of(&steps().cloned().collect::<Vec<_>>());
+    pictures.put(out);
+    let place = |picture: &Arc<StrokePicture>| pictures.iter().position(|known| Arc::ptr_eq(known, picture)).map_or(NO_PICTURE, |at| at as u32);
+    lists.len().put(out);
+    for (layer_id, of_mask, steps) in lists {
+        layer_id.put(out);
+        of_mask.put(out);
+        steps_blob::pictures_of(&steps.steps).iter().map(place).collect::<Vec<_>>().put(out);
+        steps.steps.len().put(out);
+        for step in &steps.steps {
+            match &step.kind {
+                StepKind::Strokes(_) => out.push(0),
+                StepKind::Pixels(pixels) => match &**pixels {
+                    StepPixels::Texels(content) => {
+                        out.push(1);
+                        content.put(out);
+                    }
+                    StepPixels::Pictures(shown) => {
+                        out.push(2);
+                        shown.len().put(out);
+                        for picture in shown {
+                            steps_blob::plane_code(&picture.plane).put(out);
+                            steps_blob::plane_name(&picture.plane).to_owned().put(out);
+                            place(&picture.pixels).put(out);
+                            picture.coverage.as_ref().map_or(NO_PICTURE, place).put(out);
+                        }
+                    }
+                },
+                StepKind::Patch(patch) => {
+                    out.push(3);
+                    patch.after.put(out);
+                    patch.which.len().put(out);
+                    for (tile, bits) in &patch.which {
+                        tile.put(out);
+                        out.extend(bits.iter().flat_map(|word| word.to_le_bytes()));
+                    }
+                }
+                StepKind::Painted(records) => {
+                    out.push(4);
+                    records.len().put(out);
+                }
+                StepKind::PaintedMask(records) => {
+                    out.push(5);
+                    records.len().put(out);
+                }
+            }
+        }
+        let bytes = steps_blob::write_steps(steps.start, &steps.steps);
+        bytes.len().put(out);
+        out.extend_from_slice(&bytes);
+    }
+}
+
+fn get_content(r: &mut Reader<'_>, size: (u32, u32)) -> Result<StepContent> {
+    let content = StepContent::get(r)?;
+    check_maps(&*content.channels, size.0, size.1)?;
+    if content.size() == size { Ok(content) } else { Err(INVALID) }
+}
+
+fn get_patch(r: &mut Reader<'_>, size: (u32, u32)) -> Result<StepPatch> {
+    let after = get_content(r, size)?;
+    let mut which = Vec::new();
+    for _ in 0..r.count()? {
+        let tile = u32::get(r)?;
+        if tile as usize >= after.alpha.tile_count() {
+            return Err(INVALID);
+        }
+        let mut bits = Box::new([0u64; TILE_TEXELS / 64]);
+        for (word, bytes) in bits.iter_mut().zip(r.take(TILE_TEXELS / 8)?.chunks_exact(8)) {
+            *word = bytes.try_into().map(u64::from_le_bytes).map_err(|_| INVALID)?;
+        }
+        which.push((tile, bits));
+    }
+    Ok(StepPatch { after, which })
+}
+
+/// The next records of a step that has `count` of them.
+fn next_records<T>(records: &mut std::vec::IntoIter<T>, count: usize) -> Result<Arc<Vec<T>>> {
+    if count == 0 || count > records.len() { Err(INVALID) } else { Ok(Arc::new(records.by_ref().take(count).collect())) }
+}
+
+fn get_steps(r: &mut Reader<'_>, layers: &mut [MaterialLayer], size: (u32, u32)) -> Result<()> {
+    let mut painted = get_strokes(r)?.into_iter();
+    let alphas = Vec::<Arc<BrushTextureStamp>>::get(r)?;
+    let count = r.count()?;
+    r.charge(count * size_of::<MaskStroke>())?;
+    let mut masked = Vec::new();
+    for _ in 0..count {
+        let stroke = MaskStroke::get(r)?;
+        masked.push(MaskStroke { brush_alpha: image_at(&alphas, Codec::get(r)?)?, ..stroke });
+    }
+    let mut masked = masked.into_iter();
+    let pictures = Vec::<Arc<StrokePicture>>::get(r)?;
+    let picture = |at: u32| pictures.get(at as usize).cloned().ok_or(INVALID);
+    for _ in 0..r.count()? {
+        let (layer_id, of_mask) = (u32::get(r)?, bool::get(r)?);
+        let shown = Vec::<u32>::get(r)?.into_iter().map(picture).collect::<Result<Vec<_>>>()?;
+        let mut known = Vec::new();
+        for _ in 0..r.count()? {
+            let kind = match u8::get(r)? {
+                0 => StepKind::Strokes(Arc::default()),
+                1 => StepKind::Pixels(Arc::new(StepPixels::Texels(get_content(r, size)?))),
+                2 => {
+                    let mut all = Vec::new();
+                    for _ in 0..r.count()? {
+                        let (code, name) = (u32::get(r)?, String::get(r)?);
+                        let plane = steps_blob::plane_of(code, &name).ok_or(INVALID)?;
+                        let pixels = picture(Codec::get(r)?)?;
+                        let coverage = Some(u32::get(r)?).filter(|&at| at != NO_PICTURE).map(picture).transpose()?;
+                        all.push(StepPicture { plane, pixels, coverage });
+                    }
+                    StepKind::Pixels(Arc::new(StepPixels::Pictures(all)))
+                }
+                3 => StepKind::Patch(Arc::new(get_patch(r, size)?)),
+                4 => StepKind::Painted(next_records(&mut painted, usize::get(r)?)?),
+                5 => StepKind::PaintedMask(next_records(&mut masked, usize::get(r)?)?),
+                _ => return Err(INVALID),
+            };
+            known.push(LayerStep::new("", kind));
+        }
+        let bytes = r.count()?;
+        let read = steps_blob::read_kept(r.take(bytes)?, &known, &shown, of_mask).ok_or(INVALID)?;
+        let layer = find_layer_mut(layers, layer_id).ok_or(INVALID)?;
+        if !layer.keep_steps(of_mask, read.start, read.steps) {
+            return Err(INVALID);
+        }
+    }
+    Ok(())
+}
+
 impl MaterialLayerStack {
     pub fn to_archive(&self) -> Vec<u8> {
-        let mut bytes = MAGIC.to_vec();
+        let steps = all_steps(&self.layers);
+        let mut bytes = if steps.is_empty() { MAGIC } else { MAGIC_3 }.to_vec();
         let out = &mut bytes;
         self.width.put(out);
         self.height.put(out);
@@ -1344,6 +1562,9 @@ impl MaterialLayerStack {
             kind.put(out);
             map.put(out);
         }
+        if !steps.is_empty() {
+            put_steps(&steps, out);
+        }
         bytes
     }
 
@@ -1351,6 +1572,7 @@ impl MaterialLayerStack {
         let version = match bytes.split_first_chunk() {
             Some((MAGIC_1, _)) => 1,
             Some((MAGIC, _)) => 2,
+            Some((MAGIC_3, _)) => 3,
             _ => return Err(INVALID),
         };
         let r = &mut Reader::new(&bytes[MAGIC.len()..], version);
@@ -1383,7 +1605,7 @@ impl MaterialLayerStack {
         let hdr_unclamped = Codec::get(r)?;
         let height_normal_strength = Codec::get(r)?;
         let custom_channels = Codec::get(r)?;
-        let layers = Vec::<MaterialLayer>::get(r)?;
+        let mut layers = Vec::<MaterialLayer>::get(r)?;
         check_layers(&layers, width, height, next)?;
         let mut recorded_strokes = get_strokes(r)?;
         for s in &recorded_strokes {
@@ -1411,6 +1633,9 @@ impl MaterialLayerStack {
                 let stroke = recorded_strokes.get_mut(i).ok_or(INVALID)?;
                 (stroke.maps, stroke.brush_alpha, stroke.continues) = (maps, brush_alpha, true);
             }
+        }
+        if version == 3 {
+            get_steps(r, &mut layers, (width, height))?;
         }
         if !r.bytes.is_empty() {
             return Err(INVALID);

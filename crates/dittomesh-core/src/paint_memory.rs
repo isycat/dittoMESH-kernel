@@ -2,6 +2,8 @@
 
 use super::*;
 use crate::material_graph::{Composite, PbrTextureSet, Texture};
+use super::layer_steps::StepPixels;
+use crate::strokes::{BrushTip, PaintSource, StrokePicture};
 use std::collections::HashSet;
 use std::mem::size_of;
 use std::sync::Arc;
@@ -54,6 +56,41 @@ impl Tally {
         self.tiles(metallic);
     }
 
+    fn content(&mut self, content: &StepContent) {
+        self.channels(&content.channels);
+        self.tiles(&content.alpha);
+    }
+
+    fn picture(&mut self, picture: &Arc<StrokePicture>) {
+        self.block(picture, picture.bytes());
+    }
+
+    fn steps(&mut self, steps: &LayerSteps) {
+        for step in &steps.steps {
+            match &step.kind {
+                StepKind::Strokes(runs) => {
+                    for run in runs.iter() {
+                        if let BrushTip::Picture { picture, .. } = &run.brush.tip {
+                            self.picture(picture);
+                        }
+                        for paint in &run.paints {
+                            if let PaintSource::Picture { picture, .. } = &paint.source {
+                                self.picture(picture);
+                            }
+                        }
+                    }
+                }
+                StepKind::Pixels(pixels) => match &**pixels {
+                    StepPixels::Texels(content) => self.content(content),
+                    StepPixels::Pictures(pictures) => pictures.iter().flat_map(|p| [Some(&p.pixels), p.coverage.as_ref()]).flatten().for_each(|p| self.picture(p)),
+                },
+                StepKind::Patch(patch) => self.content(&patch.after),
+                StepKind::Painted(_) | StepKind::PaintedMask(_) => {}
+            }
+        }
+        self.content(&steps.result);
+    }
+
     fn packed(&mut self, maps: &Arc<PackedPbrMaps>) {
         self.block(maps, (maps.base.len() + maps.aorm.len() + maps.emissive.len() + maps.normal.len()) * size_of::<u32>());
     }
@@ -63,6 +100,7 @@ impl Tally {
             if let Some(mask) = &layer.mask.bitmap {
                 self.tiles(mask);
             }
+            layer.steps(false).into_iter().chain(layer.steps(true)).for_each(|steps| self.steps(steps));
             for effect in &layer.mask.effects {
                 if let MaskEffectOp::Picture(MaskPicture { maps: Some(maps), .. }) = &effect.op {
                     self.packed(maps);
@@ -98,8 +136,9 @@ impl Tally {
         }
     }
 
-    fn change(&mut self, change: &UndoChange) {
-        match change {
+    fn patch(&mut self, patch: &MaterialUndoPatch) {
+        patch.steps.iter().flatten().flatten().for_each(|steps| self.steps(steps));
+        match &patch.change {
             UndoChange::Structure { layers, mesh_maps, .. } => {
                 self.maps(mesh_maps.iter().flatten());
                 self.layers(layers);
@@ -163,6 +202,7 @@ impl MaterialLayerStack {
         self.invalidate_layer_caches();
         strip_layers_derived_caches(&mut self.layers);
         self.below_cache = None;
+        self.steps_cache = Default::default();
         self.surface = SurfaceMap::default();
         self.eval_gutter_scratch = Vec::new();
         self.composite = Composite::new(1, 1);
@@ -196,12 +236,12 @@ impl MaterialLayerStack {
         tally.layers(&self.layers);
         tally.maps(self.mesh_maps.iter());
         let layers = tally.take();
-        self.undo_stack.iter().chain(&self.redo_stack).for_each(|patch| tally.change(&patch.change));
+        self.undo_stack.iter().chain(&self.redo_stack).for_each(|patch| tally.patch(patch));
         let below = self.below_cache.iter().flat_map(|cache| &cache.tiles).flatten().map(|tile| std::mem::size_of_val(&**tile));
         PaintMemory {
             layers,
             composite: composite_bytes(&self.composite),
-            caches: cache_bytes(&self.layers) + below.sum::<usize>() + self.surface.bytes() + self.seams.bytes(),
+            caches: cache_bytes(&self.layers) + below.sum::<usize>() + self.steps_cache.bytes() + self.surface.bytes() + self.seams.bytes(),
             history: tally.take(),
         }
     }
@@ -214,7 +254,7 @@ impl MaterialLayerStack {
         tally.take();
         let mut kept = 0;
         for patch in self.undo_stack.iter().rev() {
-            tally.change(&patch.change);
+            tally.patch(patch);
             if tally.bytes > self.history_budget && kept > 0 {
                 break;
             }

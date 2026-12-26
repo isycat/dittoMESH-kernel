@@ -445,7 +445,7 @@ mod tests {
             stack.paint_3d_material_ribbon(&mesh, layer, &[[x, 0.0, 0.0]], pen, None, 1.0, [0.0; 3], 1, 1, false);
         }
         stack.end_paint_stroke();
-        assert_eq!((stack.stroke_count(), stack.recorded_strokes.len()), (1, 3));
+        assert_eq!((stack.stroke_count(), stack.stroke_records().len()), (1, 3));
 
         let painted = |stack: &MaterialLayerStack| {
             stack.composite.base_color.data.iter().filter(|c| c[0] > 0.8 && c[1] < 0.2).count()
@@ -453,7 +453,7 @@ mod tests {
         stack.evaluate_dirty();
         let live = painted(&stack);
         let mut loaded = MaterialLayerStack::from_archive(&stack.to_archive()).expect("an archive");
-        assert_eq!((loaded.stroke_count(), loaded.recorded_strokes.len()), (1, 3));
+        assert_eq!((loaded.stroke_count(), loaded.stroke_records().len()), (1, 3));
         loaded.reproject_strokes(&mut mesh.clone(), SIZE, SIZE, 1, 1);
         assert_eq!(painted(&loaded), live, "Each part of the stroke is repeated with its own pen");
 
@@ -474,7 +474,7 @@ mod tests {
             stack.paint_3d_material_ribbon(&mesh, layer, &[[x, 0.0, 0.0]], MultiChannelBrush::default(), None, 1.0, [0.0; 3], 1, 1, false);
             stack.end_paint_stroke();
         }
-        let records = |stack: &MaterialLayerStack| stack.recorded_strokes.iter().map(|s| s.dabs[0][0]).collect::<Vec<_>>();
+        let records = |stack: &MaterialLayerStack| stack.stroke_records().iter().map(|s| s.dabs[0][0]).collect::<Vec<_>>();
         stack.undo();
         assert_eq!(records(&stack), [-0.5]);
         stack.undo();

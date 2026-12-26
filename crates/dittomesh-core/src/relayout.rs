@@ -1,5 +1,6 @@
 //! Paint through a change of the texture size, the UDIM tiles or the UVs.
 
+use super::layer_steps::{StepGround, count_dabs};
 use super::*;
 use crate::dynamesh::paint::{Move, Sheet, has_normals, move_fills, take_sharper};
 
@@ -43,6 +44,7 @@ fn resize_masks(layers: &mut [MaterialLayer], size: (u32, u32)) {
             let resized = resample_tex(&mask.to_texture().to_tex2d(), size.0, size.1).first_channel();
             layer.mask.bitmap = Some(std::sync::Arc::new(TiledTex::from_tex2d(&resized, mask.blank_value())));
         }
+        layer.drop_step_texels();
         if let MaterialLayerKind::Group { children, .. } = &mut layer.kind {
             resize_masks(children, size);
         }
@@ -72,13 +74,19 @@ impl MaterialLayerStack {
     ///
     /// Returns the number of recorded dabs.
     pub fn reproject_strokes(&mut self, mesh: &mut Mesh, new_tile_w: u32, new_tile_h: u32, new_cols: u32, new_rows: u32) -> u32 {
+        self.reproject_strokes_on(mesh, None, new_tile_w, new_tile_h, new_cols, new_rows)
+    }
+
+    /// [`Self::reproject_strokes`] on a part of a model: `whole` is all of it, with the material slot of the part.
+    pub fn reproject_strokes_on(&mut self, mesh: &mut Mesh, whole: Option<(&Mesh, u32)>, new_tile_w: u32, new_tile_h: u32, new_cols: u32, new_rows: u32) -> u32 {
         let was = (self.width, self.height, self.udim_cols, self.udim_rows);
         let (cols, rows) = (new_cols.clamp(1, 10), new_rows.clamp(1, 4));
         let size = (new_tile_w.max(16) * cols, new_tile_h.max(16) * rows);
         let resized = was != (size.0, size.1, cols, rows);
         let before = self.uvs_before(mesh);
         let uv = mesh.extract_triangle_uvs();
-        let dabs = self.recorded_strokes.iter().map(|stroke| stroke.dabs.len() as u32).sum();
+        let dabs = self.recorded_strokes.iter().map(|stroke| stroke.dabs.len()).sum::<usize>() + count_dabs(&self.layers);
+        let dabs = dabs as u32;
         let moved = before.as_ref().is_none_or(|before| before.was.is_some() || before.uv != uv);
         if !resized && !moved {
             self.sync_uv_gutter(mesh);
@@ -132,6 +140,10 @@ impl MaterialLayerStack {
             }
             self.invalidate_layer_caches();
         }
+        // Texels only move where nothing would paint them more finely.
+        if (moved || resized) && self.repaint_all_steps(StepGround { mesh, whole }) {
+            self.invalidate_layer_caches();
+        }
 
         let has_dim_snapshot = self.undo_stack.last().is_some_and(|p| matches!(p.change, UndoChange::Structure { .. }));
         if resized && !has_dim_snapshot && self.open_edit.is_none() {
@@ -166,37 +178,23 @@ impl MaterialLayerStack {
 
     /// Paints every recorded stroke on the layers as they are.
     fn paint_strokes_again(&mut self, mesh: &Mesh) {
-        let strokes = self.recorded_strokes.clone();
+        let strokes = std::mem::take(&mut self.recorded_strokes);
+        self.paint_records(&strokes, None, mesh);
+        self.recorded_strokes = strokes;
+    }
+
+    /// Paints with other brushes, and brings back those of the artist. The strokes leave no records, steps or history.
+    pub(super) fn with_brush_kept(&mut self, paint: impl FnOnce(&mut Self)) {
         let saved_align = self.brush_alignment;
         let saved_alpha = self.brush_alpha.clone();
         let saved_angle = self.brush_angle_rad;
         let saved_hardness = self.brush_falloff_hardness;
         let saved_fg = self.active_face_group;
+        let saved_front = self.brush_front_face.take();
+        let saved_stroke = self.stroke_undo.take();
         self.replaying_strokes = true;
-        for st in &strokes {
-            self.brush_alignment = st.alignment;
-            self.brush_alpha = st.brush_alpha.as_deref().cloned();
-            self.brush_angle_rad = st.brush_angle_rad;
-            self.brush_falloff_hardness = st.hardness;
-            self.active_face_group = st.face_group;
-            if !st.continues {
-                self.stroke_anchors.clear();
-            }
-            if !st.dabs.is_empty() {
-                self.paint_3d_material_ribbon(
-                    mesh,
-                    st.layer_id,
-                    &st.dabs,
-                    st.brush,
-                    st.maps.as_deref(),
-                    st.tiling,
-                    st.sym_origin,
-                    st.radial_count,
-                    st.radial_axis,
-                    st.eraser,
-                );
-            }
-        }
+        self.stroke_anchors.clear();
+        paint(self);
         self.stroke_anchors.clear();
         self.replaying_strokes = false;
         self.brush_alignment = saved_align;
@@ -204,6 +202,38 @@ impl MaterialLayerStack {
         self.brush_angle_rad = saved_angle;
         self.brush_falloff_hardness = saved_hardness;
         self.active_face_group = saved_fg;
+        self.brush_front_face = saved_front;
+        self.stroke_undo = saved_stroke;
+    }
+
+    /// Paints recorded strokes on the layers they were on, or on `layer_id`.
+    pub(super) fn paint_records(&mut self, strokes: &[RecordedPaintStroke], layer_id: Option<u32>, mesh: &Mesh) {
+        self.with_brush_kept(|stack| {
+            for st in strokes {
+                stack.brush_alignment = st.alignment;
+                stack.brush_alpha = st.brush_alpha.as_deref().cloned();
+                stack.brush_angle_rad = st.brush_angle_rad;
+                stack.brush_falloff_hardness = st.hardness;
+                stack.active_face_group = st.face_group;
+                if !st.continues {
+                    stack.stroke_anchors.clear();
+                }
+                if !st.dabs.is_empty() {
+                    stack.paint_3d_material_ribbon(
+                        mesh,
+                        layer_id.unwrap_or(st.layer_id),
+                        &st.dabs,
+                        st.brush,
+                        st.maps.as_deref(),
+                        st.tiling,
+                        st.sym_origin,
+                        st.radial_count,
+                        st.radial_axis,
+                        st.eraser,
+                    );
+                }
+            }
+        });
     }
 }
 

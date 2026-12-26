@@ -20,6 +20,15 @@ pub(super) struct OpenPaintEdit {
     height_normal_strength: f32,
 }
 
+fn settle_all(layers: &mut [MaterialLayer]) {
+    for layer in layers {
+        layer.settle_steps();
+        if let MaterialLayerKind::Group { children, .. } = &mut layer.kind {
+            settle_all(children);
+        }
+    }
+}
+
 impl MaterialLayerStack {
     /// How many edits lie behind the layers, counting the ones forgotten for memory.
     pub fn history_position(&self) -> u64 {
@@ -69,6 +78,7 @@ impl MaterialLayerStack {
             self.end_paint_stroke();
         }
         self.cleared_redo = None;
+        settle_all(&mut self.layers);
         self.open_edit = Some(OpenPaintEdit {
             layers: clone_layers_for_undo(&self.layers),
             next_id: self.next_id,
@@ -96,6 +106,7 @@ impl MaterialLayerStack {
             self.end_paint_stroke();
         }
         let Some(edit) = self.open_edit.take() else { return false };
+        settle_all(&mut self.layers);
         self.undo_stack.truncate(edit.position.saturating_sub(self.forgotten_edits) as usize);
         let dims = (self.width, self.height, self.udim_cols, self.udim_rows);
         let changed = always
@@ -112,7 +123,7 @@ impl MaterialLayerStack {
                 height_normal_strength: edit.height_normal_strength,
             };
             let strokes = StrokeRecords::Kept(self.recorded_strokes.len().saturating_sub(edit.strokes));
-            self.undo_stack.push(MaterialUndoPatch { layer_id: 0, change, strokes });
+            self.undo_stack.push(MaterialUndoPatch { layer_id: 0, change, strokes, steps: None });
             self.redo_stack.clear();
             self.trim_history();
         } else if let Some((at, steps)) = self.cleared_redo.take() {

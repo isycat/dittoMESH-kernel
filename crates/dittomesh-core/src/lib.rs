@@ -89,6 +89,8 @@ pub mod tangents;
 pub mod baked_map;
 mod rect_tex;
 pub mod slot_part;
+mod steady_math;
+pub mod strokes;
 mod surface_map;
 pub mod surface_upload;
 mod texture_pack;

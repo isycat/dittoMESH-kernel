@@ -93,7 +93,7 @@ impl MaterialLayerStack {
         if matches!(target, LayerPlane::Mask) {
             let covered = |x, y| coverage.map_or(1.0, |c| c.sample(x, y, size)[0]);
             let shown = plane(size, [0.0], |x, y| [(pixels.sample(x, y, size)[0] * covered(x, y)).clamp(0.0, 1.0)]);
-            let mask = MaskStack { enabled: true, invert_final: false, bitmap: Some(std::sync::Arc::new(shown)), effects: Vec::new() };
+            let mask = MaskStack { enabled: true, invert_final: false, bitmap: Some(std::sync::Arc::new(shown)), effects: Vec::new(), steps: None };
             return self.edit_layer_mask(layer_id, |old| *old = mask);
         }
         let Some(layer) = find_layer_mut(&mut self.layers, layer_id) else { return false };

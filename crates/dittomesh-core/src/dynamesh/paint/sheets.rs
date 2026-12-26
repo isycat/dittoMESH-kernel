@@ -224,6 +224,7 @@ fn reduce_layers(layers: &mut [MaterialLayer], by: &Reduce) {
             MaterialLayerKind::Group { children, .. } => reduce_layers(children, by),
             _ => {}
         }
+        layer.move_steps(|layers| reduce_layers(layers, by));
     }
 }
 

@@ -319,6 +319,10 @@ unsafe impl<const N: usize> Send for TileSlots<N> {}
 unsafe impl<const N: usize> Sync for TileSlots<N> {}
 
 impl<const N: usize> TileSlots<N> {
+    pub fn len(self) -> usize {
+        self.len
+    }
+
     /// The slot's own texels, copied first if they are shared.
     ///
     /// # Safety

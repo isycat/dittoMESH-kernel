@@ -10,6 +10,7 @@
 mod dittomat_ffi;
 mod layer_filters_ffi;
 mod layer_pixels_ffi;
+mod layer_steps_ffi;
 mod mask_effects_ffi;
 mod mat_graph_ffi;
 #[cfg(not(target_arch = "wasm32"))]
@@ -4270,6 +4271,8 @@ pub struct DmMaterialStack {
     slot: Option<u32>,
     /// The part of the mesh with that material, as the layers last saw it.
     part: Option<Box<dittomesh_core::SlotPart>>,
+    /// Pictures for the next steps, see `dm_mat_stack_stage_step_picture`.
+    staged: Vec<std::sync::Arc<dittomesh_core::strokes::StrokePicture>>,
 }
 
 impl DmMaterialStack {
@@ -4282,6 +4285,7 @@ impl DmMaterialStack {
             preview: None,
             slot: None,
             part: None,
+            staged: Vec::new(),
         }
     }
 
@@ -13747,11 +13751,11 @@ mod paint_archive_tests {
             let cached_arc = &(*stack).cached_brush_stamp.as_ref().expect("cached stamp").1.source;
             let rec_arc = (*stack)
                 .inner
-                .recorded_strokes
+                .stroke_records()
                 .last()
-                .and_then(|s| s.maps.as_ref())
+                .and_then(|s| s.maps.clone())
                 .expect("recorded stroke maps");
-            assert!(std::sync::Arc::ptr_eq(cached_arc, rec_arc));
+            assert!(std::sync::Arc::ptr_eq(cached_arc, &rec_arc));
 
             // Switching to a second material cleanly invalidates the fingerprint and unpacks once more.
             let pts = [0.0f32, 0.0, 1.0, 0.05, 0.0, 0.998];
