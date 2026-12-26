@@ -14,7 +14,7 @@ pub use camera::StrokeCamera;
 pub use path::{Stamp, StampPose, Ground, stamps_of};
 pub use stamper::{Owned, Sampler, Stamper, TileAmounts};
 pub use surface::PaintSurface;
-pub use tip::{TipShape, harden};
+pub use tip::{SizedTip, TipShape, harden};
 
 use std::sync::Arc;
 
@@ -172,8 +172,8 @@ pub struct StrokeBrush {
     /// The part of the size and of the flow that is left without any pressure.
     pub least_size: f32,
     pub least_flow: f32,
-    /// A stroke begins where the size and the flow reach this part of their full values.
-    pub start: f32,
+    /// How deep a flat tip still paints at its full strength, as a length on the model.
+    pub depth_slack: f32,
     pub size_jitter: f32,
     pub flow_jitter: f32,
     pub rotation_jitter: f32,
@@ -196,7 +196,7 @@ pub(crate) fn smooth_step(part: f32) -> f32 {
 impl BrushTip {
     /// The round tip as brushes usually have it.
     pub fn round(hardness: f32) -> Self {
-        Self::Round { hardness, thinnest_rim: 1e-4, size: 512 }
+        Self::Round { hardness, thinnest_rim: 1e-4, size: 1024 }
     }
 }
 
@@ -227,7 +227,7 @@ impl StrokeBrush {
             self.culling.unwrap_or(0.0),
             self.least_size,
             self.least_flow,
-            self.start,
+            self.depth_slack,
             self.size_jitter,
             self.flow_jitter,
             self.rotation_jitter,
@@ -237,11 +237,12 @@ impl StrokeBrush {
 
     pub fn is_sound(&self) -> bool {
         let unit = 0.0..=1.0;
-        let parts = [self.flow, self.least_size, self.least_flow, self.start, self.size_jitter, self.flow_jitter];
+        let parts = [self.flow, self.least_size, self.least_flow, self.size_jitter, self.flow_jitter];
         self.numbers().iter().all(|n| n.is_finite())
             && self.size >= 0.0
             && self.spacing > 0.0
             && self.position_jitter >= 0.0
+            && self.depth_slack >= 0.0
             && self.numbers()[..2].iter().chain(&parts).all(|part| unit.contains(part))
             && self.numbers()[1] > 0.0
             && match &self.tip {

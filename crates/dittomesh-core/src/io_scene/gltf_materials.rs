@@ -182,6 +182,17 @@ fn take_used(channels: &mut Vec<Channel>, input: &str) -> Option<Channel> {
     channels.iter().any(|c| c.standard && c.name == input && c.most > 1e-3).then(|| take(channels, input)).flatten()
 }
 
+/// The number of a channel that is the same all over and not below `least`. It stays among the channels otherwise.
+fn take_even(channels: &mut Vec<Channel>, tile: &Tile, input: &str, least: f32) -> Option<f32> {
+    let at = channels.iter().position(|c| c.standard && c.name == input && c.flat)?;
+    let (low, high) = channels[at].range;
+    let value = low + tile.channel(&channels[at]).data[0][0] * (high - low);
+    (value >= least).then(|| {
+        channels.remove(at);
+        value
+    })
+}
+
 /// Where the red number of a colour goes for textures that are read in another place.
 fn moved(tex: &Tex2D, to: impl Fn(f32) -> [f32; 4]) -> Tex2D {
     Tex2D { width: tex.width, height: tex.height, data: tex.data.iter().map(|px| to(px[0])).collect() }
@@ -309,6 +320,10 @@ impl Writer<'_> {
             }
         }
 
+        self.specular(name, &tile, &mut channels, &mut extensions);
+        if let Some(weight) = take_used(&mut channels, "thin_film_weight") {
+            self.thin_film(name, &tile, &weight, &mut channels, &mut extensions);
+        }
         channels.extend(look.height());
         let graph = (!channels.is_empty()).then(|| self.graph(name, &tile, &channels, base, see_through));
         let extensions = if extensions.is_empty() { String::new() } else { format!(",\"extensions\":{{{}}}", extensions.join(",")) };
@@ -337,6 +352,51 @@ impl Writer<'_> {
             graph.output("subsurface_color", "color3", below, None);
         }
         (graph.nodes.join(","), graph.outputs.join(","))
+    }
+
+    /// How strong the reflection is, its colour, and the index of refraction, for which glTF has no picture.
+    fn specular(&mut self, name: &str, tile: &Tile, channels: &mut Vec<Channel>, extensions: &mut Vec<String>) {
+        if let Some(ior) = take_even(channels, tile, "specular_ior", 1.0) {
+            self.uses("KHR_materials_ior");
+            extensions.push(format!("\"KHR_materials_ior\":{{\"ior\":{ior}}}"));
+        }
+        let mut fields = Vec::new();
+        // Only the alpha of its picture counts.
+        if let Some(weight) = take(channels, "specular_weight") {
+            let tex = moved(&tile.channel(&weight), |v| [1.0, 1.0, 1.0, v]);
+            let texture = self.picture(&format!("{name}_specular_weight"), &tex, PngPixels::Rgba, weight.fine, false, false);
+            fields.push(format!("\"specularTexture\":{{\"index\":{texture}}}"));
+        }
+        if let Some(color) = take(channels, "specular_color") {
+            fields.push(format!("\"specularColorTexture\":{{\"index\":{}}}", self.channel(name, tile, &color)));
+        }
+        if !fields.is_empty() {
+            self.uses("KHR_materials_specular");
+            extensions.push(format!("\"KHR_materials_specular\":{{{}}}", fields.join(",")));
+        }
+    }
+
+    /// The thin film, whose thickness is in micrometres in OpenPBR and in nanometres in glTF.
+    fn thin_film(&mut self, name: &str, tile: &Tile, weight: &Channel, channels: &mut Vec<Channel>, extensions: &mut Vec<String>) {
+        // What OpenPBR takes when nothing says otherwise.
+        const THICKNESS: f32 = 0.5;
+        const IOR: f32 = 1.4;
+        let weight = self.channel(name, tile, weight);
+        let ior = take_even(channels, tile, "thin_film_ior", 1.0).unwrap_or(IOR);
+        let mut film = format!("\"iridescenceFactor\":1,\"iridescenceTexture\":{{\"index\":{weight}}},\"iridescenceIor\":{ior}");
+        let is_thickness = |c: &Channel| c.standard && c.name == "thin_film_thickness" && c.range.0 >= 0.0;
+        if let Some(at) = channels.iter().position(is_thickness) {
+            let thickness = channels.remove(at);
+            let (low, high) = (thickness.range.0 * 1000.0, thickness.range.1 * 1000.0);
+            let texture = self.channel(name, tile, &thickness);
+            film.push_str(&format!(
+                ",\"iridescenceThicknessMinimum\":{low},\"iridescenceThicknessMaximum\":{high},\"iridescenceThicknessTexture\":{{\"index\":{texture}}}"
+            ));
+        } else {
+            film.push_str(&format!(",\"iridescenceThicknessMaximum\":{}", THICKNESS * 1000.0));
+        }
+        self.uses("KHR_materials_iridescence");
+        extensions.push(format!("\"KHR_materials_iridescence\":{{{film}}}"));
     }
 
     /// The coat, as the draft has it and as programs without the draft read it.

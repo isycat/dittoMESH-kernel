@@ -67,7 +67,7 @@ use crate::material_graph::{
 };
 use crate::texture_pack::{self, Images};
 use crate::rect_tex::{MaskPlane, Rect, RectTex, crop};
-use crate::tile_blend::{Relief, StackView, anchors_below, composite, fill_below, fill_sampler};
+use crate::tile_blend::{Pass, Relief, StackView, anchors_below, composite, fill_below, fill_sampler};
 use crate::paint_tile_engine::{
     BelowLayerCache, DIRTY_TILE_SHIFT, DirtyTileGrid, PACK_CH_ALL, PACK_CH_AORM,
     PACK_CH_BASE, PACK_CH_EMISSIVE, PACK_CH_NORMAL,
@@ -6281,6 +6281,7 @@ impl MaterialLayerStack {
                 hdr: self.hdr_unclamped,
                 custom: &self.custom_channels,
                 gate: PACK_CH_ALL,
+                pass: Pass::Channels,
             };
             let rect = [0, 0, size.0, size.1];
             let anchors = anchors_below(&self.layers, layer_id, &view, rect);
@@ -6600,7 +6601,7 @@ impl MaterialLayerStack {
         let wu = w as usize;
         let hdr_mode = self.hdr_unclamped;
         let ch_gate = if is_full { PACK_CH_ALL } else { eval_channels };
-        let view = StackView { size: (w, h), udims: (self.udim_cols, self.udim_rows), mesh_maps, hdr: hdr_mode, custom: &self.custom_channels, gate: ch_gate };
+        let view = StackView { size: (w, h), udims: (self.udim_cols, self.udim_rows), mesh_maps, hdr: hdr_mode, custom: &self.custom_channels, gate: ch_gate, pass: Pass::Channels };
 
         let mut layer_passes = 0u32;
         let mut actual_need_normal = need_normal;
@@ -9529,6 +9530,60 @@ mod symmetry_and_artifact_tests {
         assert!(fill_stack.set_fill_values(fl, [0.4, 0.5, 0.6, 1.0], 0.0, 0.5, 0.5, [0.0; 3]));
         fill_stack.evaluate_dirty();
         assert_eq!(fill_stack.composite.height.data[0][0], 0.5, "Fill height=0.5 must apply immediately");
+    }
+
+    #[test]
+    fn added_and_subtracted_heights_count_from_the_level_surface() {
+        for (mode, raised, level) in [(LayerBlendMode::Add, 0.85, 0.6), (LayerBlendMode::Subtract, 0.35, 0.6)] {
+            for grouped in [false, true] {
+                let mut stack = MaterialLayerStack::new(64, 64);
+                let color = [0.4, 0.5, 0.6, 1.0];
+                stack.add_fill_layer("Ground", color, 0.0, 0.5, 0.6);
+                let upper = stack.add_fill_layer("Upper", color, 0.0, 0.5, 0.75);
+                let mut blended = upper;
+                if grouped {
+                    blended = stack.add_group_layer("Group", Vec::new(), false);
+                    assert!(stack.move_layer_into_group(upper, blended));
+                }
+                stack.get_layer_mut(blended).unwrap().channel_overrides.height = Some((mode, 1.0));
+                stack.evaluate_full();
+                assert!((stack.composite.height.data[0][0] - raised).abs() < 1e-6, "{mode:?} grouped={grouped}: {:?}", stack.composite.height.data[0]);
+                assert!(stack.set_fill_values(upper, color, 0.0, 0.5, 0.5, [0.0; 3]));
+                stack.evaluate_full();
+                assert!((stack.composite.height.data[0][0] - level).abs() < 1e-6, "{mode:?} grouped={grouped}: a level layer changes nothing");
+            }
+        }
+    }
+
+    #[test]
+    fn a_group_adds_up_its_own_heights_and_covers_what_its_layers_cover() {
+        let add = |layer: &mut MaterialLayer| layer.channel_overrides.height = Some((LayerBlendMode::Add, 1.0));
+        // A group at a quarter, over ground at 0.6, with a layer at 0.9 that is added within the group.
+        for (group_adds, half_covered, expected) in [
+            (true, false, 0.6 + 0.25 * 0.4),
+            (true, true, 0.6 + 0.25 * 0.5 * 0.4),
+            (false, false, 0.6 + 0.25 * (0.9 - 0.6)),
+            (false, true, 0.6 + 0.25 * 0.5 * (0.9 - 0.6)),
+        ] {
+            let mut stack = MaterialLayerStack::new(64, 64);
+            let color = [0.4, 0.5, 0.6, 1.0];
+            stack.add_fill_layer("Ground", color, 0.0, 0.5, 0.6);
+            let upper = stack.add_fill_layer("Upper", color, 0.0, 0.5, 0.9);
+            add(stack.get_layer_mut(upper).unwrap());
+            if half_covered {
+                stack.get_layer_mut(upper).unwrap().channel_overrides.height = Some((LayerBlendMode::Add, 0.5));
+            }
+            let group = stack.add_group_layer("Group", Vec::new(), false);
+            assert!(stack.move_layer_into_group(upper, group));
+            let layer = stack.get_layer_mut(group).unwrap();
+            layer.opacity = 0.25;
+            if group_adds {
+                layer.channel_overrides.height = Some((LayerBlendMode::Add, 0.25));
+            }
+            stack.evaluate_full();
+            let height = stack.composite.height.data[0][0];
+            assert!((height - expected).abs() < 1e-5, "group adds {group_adds}, half covered {half_covered}: {height} instead of {expected}");
+        }
     }
 
     #[test]

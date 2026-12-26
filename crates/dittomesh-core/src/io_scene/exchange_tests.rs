@@ -866,6 +866,12 @@ fn glb_has_a_material_for_every_uv_tile() {
     let names: Vec<_> = list(&json, "materials").iter().filter_map(|m| m.get("name").and_then(Json::as_str)).collect();
     assert_eq!(names, ["Coat.1001", "Eyes", "Coat.1002"]);
 
+    // So do programs that count by the primitives.
+    both.attrs.set_column(AttrDomain::Face, semantic::MATERIAL_SLOT, AttrColumn::U32(vec![0, 1, 0, 0]));
+    let json = json_of(&export_glb_scene_painted(&both, None, &[], &stack, false));
+    let order: Vec<_> = list(&list(&json, "meshes")[0], "primitives").iter().filter_map(|p| p.get("material").and_then(Json::as_usize)).collect();
+    assert_eq!(order, [0, 1, 2]);
+
     // A mesh that lies on one of them has a material with its own name.
     let mut right = two_tiles();
     let uvs = right.extract_triangle_uvs().into_iter().map(|[u, v]| [u / 2.0 + 1.0, v]).collect();
@@ -935,6 +941,32 @@ fn glb_keeps_bright_glow_and_every_channel() {
     let first = |name: &str| custom[name].data[0];
     assert!(is_near(&first("Emission mask"), &[0.6]) && is_near(&first("emission_mask"), &[-3.0]), "{:?}", first("emission_mask"));
     assert!(is_near(&first("Flow"), &[2.0, -1.0, 0.0]) && is_near(&first("subsurface"), &[0.2]));
+}
+
+#[test]
+fn glb_has_reflections_and_thin_films_where_gltf_puts_them() {
+    let mut cube = make_cube(1.0);
+    cube.uv_smart_project(1.0, 0.02);
+    let mut stack = MaterialLayerStack::new(4, 4);
+    let layer = stack.add_fill_layer("Base", [0.8, 0.4, 0.2, 1.0], 0.0, 0.5, 0.5);
+    let channels = [("Specular IOR", 1.8), ("Specular weight", 0.0), ("Thin film", 0.6), ("Thin film thickness", 2.0), ("Thin film IOR", 0.5)];
+    for (name, value) in channels {
+        stack.register_custom_channel(name, [0.0; 4], ColorDepth::F16Half, ColorSpace::Data, true);
+        stack.set_fill_custom_channel(layer, name, [value, value, value, 1.0]);
+    }
+    stack.evaluate_full();
+    let file = export_glb_scene_painted(&cube, None, &[], &stack, false);
+    let json = json_of(&file);
+    let extensions = list(&json, "materials")[0].get("extensions").unwrap();
+    let number = |extension: &str, field: &str| extensions.get(extension).and_then(|e| e.get(field)).and_then(Json::as_f64).unwrap() as f32;
+    assert!((number("KHR_materials_ior", "ior") - 1.8).abs() < 1e-3);
+    assert_eq!(number("KHR_materials_iridescence", "iridescenceThicknessMaximum"), 2000.0);
+    assert_eq!(number("KHR_materials_iridescence", "iridescenceIor"), 1.4, "glTF allows none below 1");
+    assert!(extensions.get("KHR_materials_specular").and_then(|e| e.get("specularTexture")).is_some());
+    assert_eq!(texel(&json, &file, "Material_specular_weight", 0, false)[3], 0.0, "no reflection is not the same as nothing said");
+    let graph = &list(json.get("extensions").unwrap().get("KHR_texture_procedurals").unwrap(), "procedurals")[0];
+    let Some(Json::Obj(outputs)) = graph.get("outputs") else { panic!("no outputs") };
+    assert_eq!(outputs.keys().collect::<Vec<_>>(), ["base_color", "thin_film_ior"]);
 }
 
 #[test]

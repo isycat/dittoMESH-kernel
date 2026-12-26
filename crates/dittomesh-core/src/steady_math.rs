@@ -1,9 +1,9 @@
-//! Sine, arcsine, logarithm and power that give the same bits on every platform.
+//! Sine, logarithm and power that give the same bits on every platform.
 //!
 //! The standard library asks the C library of the platform for them, and those differ in the last digits. Only sums,
 //! products, quotients and square roots are used here, which IEEE 754 defines exactly.
 
-use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, LN_2, PI};
+use std::f64::consts::{FRAC_PI_2, LN_2, PI};
 
 /// x + x³ (…) for the sum of `terms` in x², from the first to the last.
 fn series(x: f64, terms: &[f64]) -> f64 {
@@ -44,22 +44,6 @@ pub(crate) fn sin_cos(angle: f32) -> (f32, f32) {
 
 pub(crate) fn cos(angle: f32) -> f32 {
     sin_cos(angle).1
-}
-
-fn arctangent(x: f64) -> f64 {
-    // Halving the angle twice leaves an argument below 0.2.
-    let half = |x: f64| x / (1.0 + (1.0 + x * x).sqrt());
-    let small = half(half(x));
-    let terms: [f64; 14] = std::array::from_fn(|k| if k % 2 == 0 { 1.0 } else { -1.0 } / (2 * k + 1) as f64);
-    4.0 * small * series(small, &terms)
-}
-
-/// The arcsine of a number from 0 to 1.
-pub(crate) fn asin(x: f32) -> f32 {
-    let x = f64::from(x).clamp(0.0, 1.0);
-    let other = (1.0 - x * x).sqrt();
-    let angle = if x < other { arctangent(x / other) } else { 2.0 * FRAC_PI_4 - arctangent(other / x) };
-    angle as f32
 }
 
 fn logarithm(x: f64) -> f64 {
@@ -120,7 +104,6 @@ mod tests {
             let angle = (x - 0.5) * 40.0;
             assert!((sin_cos(angle).0 - angle.sin()).abs() < 2e-7, "sin {angle}");
             assert!((cos(angle) - angle.cos()).abs() < 2e-7, "cos {angle}");
-            assert!((asin(x) - x.asin()).abs() < 3e-7, "asin {x}");
             let y = x * 9.0 + 1e-3;
             assert!((ln(y) - y.ln()).abs() < 1e-6, "ln {y}");
             assert!((log2(y) - y.log2()).abs() < 1e-6, "log2 {y}");
@@ -131,8 +114,8 @@ mod tests {
     #[test]
     fn some_results_are_known_to_the_last_bit() {
         // The same numbers have to come out in the browser and on every desktop.
-        let bits = [sin_cos(1.0).0, cos(1.0), asin(0.3), ln(0.7), log2(5.0), srgb_to_linear(0.5)].map(f32::to_bits);
-        let right = [0.841_470_984_807_896_5_f64, 0.540_302_305_868_139_8, 0.304_692_654_015_397_5, -0.356_674_943_938_732_4, 2.321_928_094_887_362_4, 0.214_041_140_482_232_55];
+        let bits = [sin_cos(1.0).0, cos(1.0), ln(0.7), log2(5.0), srgb_to_linear(0.5)].map(f32::to_bits);
+        let right = [0.841_470_984_807_896_5_f64, 0.540_302_305_868_139_8, -0.356_674_943_938_732_4, 2.321_928_094_887_362_4, 0.214_041_140_482_232_55];
         // The arguments are rounded to 32 bits first, so the last digit may differ from the exact result by one.
         for (bits, right) in bits.into_iter().zip(right) {
             assert!(bits.abs_diff((right as f32).to_bits()) <= 1, "{right}");

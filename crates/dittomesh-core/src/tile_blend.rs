@@ -61,6 +61,18 @@ pub(crate) struct StackView<'a> {
     pub custom: &'a BTreeMap<String, CustomChannelSpec>,
     /// The packed channels to composite.
     pub gate: u32,
+    pub pass: Pass,
+}
+
+/// What blending a group's layers is for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Pass {
+    /// All channels.
+    Channels,
+    /// The heights of an isolated group, on level ground.
+    Heights,
+    /// How much of what is below those heights cover, in place of the heights.
+    HeightCover,
 }
 
 impl<'a> StackView<'a> {
@@ -89,6 +101,7 @@ struct Rules {
     mode: [LayerBlendMode; GROUPS],
     opacity: [f32; GROUPS],
     hdr: bool,
+    pass: Pass,
 }
 
 impl Rules {
@@ -121,7 +134,16 @@ impl Rules {
             mode: rules.map(|(mode, _)| mode),
             opacity: rules.map(|(_, opacity)| opacity),
             hdr: view.hdr,
+            pass: view.pass,
         }
+        .for_pass()
+    }
+
+    fn for_pass(mut self) -> Self {
+        if self.pass != Pass::Channels {
+            (0..GROUPS).filter(|&group| group != Group::Height as usize).for_each(|group| self.on[group] = false);
+        }
+        self
     }
 
     fn off(mut self, groups: &[Group]) -> Self {
@@ -249,14 +271,16 @@ impl Row {
                 *d = if *w > 0.0 { (*d + (s - *d) * w).clamp(0.0, 1.0) } else { *d };
             }
         }
-        for (group, plane, hdr) in [
-            (Group::Metallic, METALLIC, false),
-            (Group::Roughness, ROUGHNESS, false),
-            (Group::Height, HEIGHT, rules.hdr),
-            (Group::Ao, AO, false),
-        ] {
+        for (group, plane) in [(Group::Metallic, METALLIC), (Group::Roughness, ROUGHNESS), (Group::Ao, AO)] {
             if let Some(w) = weights(group) {
-                blend_planes(self.planes::<1>(plane), source, plane, w, rules.mode[group as usize], hdr);
+                blend_planes(self.planes::<1>(plane), source, plane, w, rules.mode[group as usize], false);
+            }
+        }
+        if let Some(w) = weights(Group::Height) {
+            if rules.pass == Pass::HeightCover {
+                mix(self.planes::<1>(HEIGHT), source, HEIGHT, w, |_, _| 1.0);
+            } else {
+                blend_heights(self.planes(HEIGHT), source, w, rules.mode[Group::Height as usize], rules.hdr);
             }
         }
         if let Some(w) = weights(Group::Normal) {
@@ -306,6 +330,16 @@ fn blend_planes<const N: usize>(
                 dst.iter_mut().zip(out).for_each(|(dst, v)| dst[s] = v);
             }
         }
+    }
+}
+
+/// Blends heights, whose middle 0.5 is the level surface: a layer at that height raises and lowers nothing.
+fn blend_heights(dst: [&mut [f32]; 1], source: &Source, weights: &[f32], mode: LayerBlendMode, hdr: bool) {
+    let range = |v: f32| if hdr { v } else { v.clamp(0.0, 1.0) };
+    match mode {
+        LayerBlendMode::Add => mix(dst, source, HEIGHT, weights, |b, s| range(b + (s - 0.5))),
+        LayerBlendMode::Subtract => mix(dst, source, HEIGHT, weights, |b, s| range(b - (s - 0.5))),
+        _ => blend_planes(dst, source, HEIGHT, weights, mode, hdr),
     }
 }
 
@@ -492,6 +526,8 @@ impl Piece {
                     self.blend_maps(maps, None, &[], layer, view, mask, rules);
                 }
             }
+            // An adjustment covers nothing by itself.
+            MaterialLayerKind::Adjustment { .. } if view.pass == Pass::HeightCover => {}
             MaterialLayerKind::Adjustment { filter } => self.adjust(filter, layer, mask, &rules),
             MaterialLayerKind::Group { children, pass_through: true } => {
                 let even = layer.opacity >= 1.0 && mask.is_none() && layer.channels.0 == PbrChannelMask::ALL.0;
@@ -504,6 +540,15 @@ impl Piece {
                 }
             }
             MaterialLayerKind::Group { children, pass_through: false } => {
+                let raised = rules.on[Group::Height as usize] && children.iter().any(sets_height);
+                let relief = raised && (view.pass == Pass::HeightCover || blends(rules.mode[Group::Height as usize]) || children.iter().any(adds_height));
+                if relief {
+                    self.blend_group_heights(children, layer, view, mask, anchors);
+                }
+                let rules = if raised && !relief { rules } else { rules.off(&[Group::Height]) };
+                if view.pass != Pass::Channels && !rules.on[Group::Height as usize] {
+                    return;
+                }
                 // Normals, occlusion and glow add to what is there, so a group collects its own from nothing.
                 let alone = |ground: Option<f32>| {
                     let mut inner = self.clone();
@@ -518,8 +563,7 @@ impl Piece {
                     }
                     inner
                 };
-                let blends = |mode: LayerBlendMode| !matches!(mode, LayerBlendMode::Normal | LayerBlendMode::PassThrough);
-                let own = [Group::Base, Group::Metallic, Group::Roughness, Group::Height].iter().any(|&group| blends(rules.mode[group as usize]));
+                let own = [Group::Base, Group::Metallic, Group::Roughness].iter().any(|&group| blends(rules.mode[group as usize]));
                 if own || (!self.custom.is_empty() && blends(layer.blend_mode)) {
                     // On black and on white, the group's layers differ by what they let through.
                     let (mut black, mut white) = (alone(Some(0.0)), alone(Some(1.0)));
@@ -534,6 +578,43 @@ impl Piece {
                 }
             }
         }
+    }
+
+    /// Blends the heights of an isolated group. They count from the level surface, so the group adds up its own on level ground and
+    /// lays them over what is below as far as they cover it.
+    fn blend_group_heights(
+        &mut self,
+        children: &[MaterialLayer],
+        layer: &MaterialLayer,
+        view: &StackView,
+        mask: Option<&MaskPlane>,
+        anchors: &HashMap<String, AnchorSnapshot>,
+    ) {
+        let count = texels(self.rect);
+        let collect = |pass: Pass, ground: f32| {
+            let mut inner = Self::uninit(self.rect);
+            inner.planes.fill(ground);
+            let view = StackView { pass, ..*view };
+            let mut seen = anchors.clone();
+            children.iter().for_each(|child| inner.blend_layer(child, &view, &mut seen));
+            inner
+        };
+        let cover = collect(Pass::HeightCover, 0.0);
+        let heights = (view.pass != Pass::HeightCover).then(|| collect(Pass::Heights, 0.5));
+        let mut rules = Rules::of(layer, view);
+        (0..GROUPS).for_each(|group| rules.on[group] &= group == Group::Height as usize);
+        let [left, top, right, _] = self.rect.map(|v| v as usize);
+        self.for_spans(|span, row, source| {
+            let at = HEIGHT * count + (span.y - top) * (right - left) + span.x0 - left;
+            let covered = &cover.planes[at..][..row.len];
+            source.weigh_evenly(&rules, mask.map(|mask| mask.row(span.y, span.x0, span.x1)), row.len);
+            source.weights[Group::Height as usize].iter_mut().zip(covered).for_each(|(w, covered)| *w *= covered);
+            if let Some(heights) = &heights {
+                let lane = source.planes[HEIGHT].iter_mut().zip(&heights.planes[at..][..row.len]).zip(covered);
+                lane.for_each(|((value, height), covered)| *value = 0.5 + (height - 0.5) / covered.max(FAINT));
+            }
+            row.blend(source, &rules);
+        });
     }
 
     /// Goes part of the way to `other`, which has the layers of a group on top of this.
@@ -591,7 +672,7 @@ impl Piece {
             }
             return;
         }
-        let mut rules = Rules { on: [false; GROUPS], mode: [layer.blend_mode; GROUPS], opacity: [layer.opacity; GROUPS], hdr: false };
+        let mut rules = Rules { on: [false; GROUPS], mode: [layer.blend_mode; GROUPS], opacity: [layer.opacity; GROUPS], hdr: false, pass: rules.pass };
         adjusted.for_each(|(group, _)| rules.on[group as usize] = true);
         rules.on[Group::Opacity as usize] = rules.on[Group::Base as usize];
         self.for_spans(|span, row, source| {
@@ -824,6 +905,30 @@ impl Piece {
             at += span.x1 - span.x0;
         }
     }
+}
+
+/// Whether a blend mode takes what is below into account.
+fn blends(mode: LayerBlendMode) -> bool {
+    !matches!(mode, LayerBlendMode::Normal | LayerBlendMode::PassThrough)
+}
+
+/// Whether a layer, or one within it, has heights.
+fn sets_height(layer: &MaterialLayer) -> bool {
+    layer.shows()
+        && layer.channels.contains(PbrChannelMask::HEIGHT)
+        && match &layer.kind {
+            MaterialLayerKind::Group { children, .. } => children.iter().any(sets_height),
+            _ => true,
+        }
+}
+
+/// Whether a layer's heights change those below it in its group instead of taking their place.
+fn adds_height(layer: &MaterialLayer) -> bool {
+    sets_height(layer)
+        && match &layer.kind {
+            MaterialLayerKind::Group { children, pass_through: true } => children.iter().any(adds_height),
+            _ => blends(layer.channel_overrides.height.map_or(layer.blend_mode, |(mode, _)| mode)),
+        }
 }
 
 fn texels([x0, y0, x1, y1]: Rect) -> usize {

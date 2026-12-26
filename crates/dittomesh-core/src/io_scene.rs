@@ -638,11 +638,13 @@ fn write_glb(mesh: &Mesh, skeleton: Option<&Skeleton>, actions: &[RigAction], ma
 
     // 7. A material for every slot, with its textures
     let materials = gltf_materials::write(mesh, &parts, &maps, use_webp, &mut bin, &mut bvs);
-    let primitives: Vec<String> = part_attrs
-        .iter()
-        .zip(&part_indices)
-        .enumerate()
-        .map(|(part, (attrs, indices))| {
+    // Blender numbers the materials by the primitives that use them, so those come in the order of the materials.
+    let mut order: Vec<usize> = (0..parts.len()).collect();
+    order.sort_by_key(|&part| materials.of_parts.get(part));
+    let primitives: Vec<String> = order
+        .into_iter()
+        .map(|part| {
+            let (attrs, indices) = (&part_attrs[part], part_indices[part]);
             let material = materials.of_parts.get(part).map_or_else(String::new, |material| format!(",\"material\":{material}"));
             format!("{{\"attributes\":{{{}}},\"indices\":{indices}{material}}}", attrs.join(","))
         })
