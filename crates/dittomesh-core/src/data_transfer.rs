@@ -14,6 +14,7 @@ use std::collections::HashMap;
 
 use crate::attr::{AttrColumn, AttrDomain, AttrType, semantic};
 use crate::geometry::GeometryStore;
+use crate::own_normals;
 use crate::pool::parallel_for;
 use crate::scene::Mesh;
 use crate::topology::NONE;
@@ -505,6 +506,7 @@ pub fn apply_mesh_transform(mesh: &mut Mesh) {
     let c22 = m[0] * m[5] - m[1] * m[4];
     let det = m[0] * c00 + m[1] * c01 + m[2] * c02;
     let n_sign = if det < 0.0 { -1.0f32 } else { 1.0f32 };
+    let own_normals = own_normals::read(&mesh.geom, &mesh.attrs);
 
     for i in 0..vc {
         let (x, y, z) = (mesh.geom.px[i], mesh.geom.py[i], mesh.geom.pz[i]);
@@ -528,6 +530,16 @@ pub fn apply_mesh_transform(mesh: &mut Mesh) {
             mesh.geom.tri_indices.swap(t * 3 + 1, t * 3 + 2);
         }
         mesh.topo = None;
+    }
+    if let Some(mut normals) = own_normals {
+        for n in &mut normals {
+            let [x, y, z] = *n;
+            *n = [c00 * x + c10 * y + c20 * z, c01 * x + c11 * y + c21 * z, c02 * x + c12 * y + c22 * z].map(|c| c * n_sign);
+        }
+        if det < 0.0 {
+            normals.chunks_exact_mut(3).for_each(|corners| corners.swap(1, 2));
+        }
+        own_normals::write(&mesh.geom, &mut mesh.attrs, &normals);
     }
     mesh.transform = Mesh::IDENTITY_MAT4;
     mesh.geom.recompute_aabb();

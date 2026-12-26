@@ -319,7 +319,7 @@ fn blend(matrices: &[Mat4], joints: [u16; 4], weights: [f32; 4]) -> Option<Mat4>
 }
 
 /// A normal after `m`, whatever `m` does to its length.
-fn mat4_normal(m: &Mat4, n: [f32; 3]) -> [f32; 3] {
+pub(super) fn mat4_normal(m: &Mat4, n: [f32; 3]) -> [f32; 3] {
     let [x, y, z] = n.map(f64::from);
     let side = mat4_det3(m).signum();
     // The columns of the cofactor matrix are the cross products of the other two columns.
@@ -374,10 +374,14 @@ pub(super) fn read_mesh(root: &Json, nodes: &Nodes, rig: Option<&Rig>, data: &Ac
     }
     let count = parts.positions.len() / 3;
     let mut mesh = Mesh::from_triangles(name.unwrap_or("GltfMesh"), &parts.positions, &parts.indices);
-    for (v, normal) in parts.normals.finish(count).into_iter().flatten().enumerate() {
-        if let Some([x, y, z]) = normal {
-            (mesh.geom.nx[v], mesh.geom.ny[v], mesh.geom.nz[v]) = (x, y, z);
+    if let Some(normals) = parts.normals.finish(count) {
+        for (v, normal) in normals.iter().enumerate() {
+            if let Some([x, y, z]) = *normal {
+                (mesh.geom.nx[v], mesh.geom.ny[v], mesh.geom.nz[v]) = (x, y, z);
+            }
         }
+        let of_corners: Vec<[f32; 3]> = mesh.geom.tri_indices.iter().map(|&v| normals[v as usize].unwrap_or_default()).collect();
+        crate::own_normals::keep_imported(&mut mesh, &of_corners);
     }
     let mut set = |name: &str, column: Option<AttrColumn>| {
         if let Some(column) = column {

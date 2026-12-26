@@ -71,16 +71,15 @@ struct TriFrame {
 
 /// One `[x, y, z, w]` tangent per triangle corner (`tri_count * 3`), in `tri_indices` order.
 ///
-/// `tri_uvs` holds one UV per corner with V up. `xyz` is a unit vector at right angles to the vertex
-/// normal and `w` is `1`, or `-1` on mirrored UVs, so that `w * cross(normal, xyz)` points towards
+/// `tri_uvs` holds one UV per corner with V up, `normals` one unit normal. `xyz` is a unit vector at right
+/// angles to that normal and `w` is `1`, or `-1` on mirrored UVs, so that `w * cross(normal, xyz)` points towards
 /// increasing V. Corners with the same position, normal and UV share a frame unless their triangles
 /// disagree on mirroring. Corners without a usable UV direction get an arbitrary frame with `w = 1`.
-pub fn corner_tangents(geom: &GeometryStore, tri_uvs: &[[f32; 2]]) -> Vec<[f32; 4]> {
+pub fn corner_tangents(geom: &GeometryStore, tri_uvs: &[[f32; 2]], normals: &[[f32; 3]]) -> Vec<[f32; 4]> {
     let tc = geom.tri_count();
-    if tri_uvs.len() != tc * 3 {
+    if tri_uvs.len() != tc * 3 || normals.len() != tc * 3 {
         return Vec::new();
     }
-    let vert_normal = |v: usize| unit([geom.nx[v], geom.ny[v], geom.nz[v]]).unwrap_or([0.0, 1.0, 0.0]);
     let vert_pos = |v: usize| [geom.px[v], geom.py[v], geom.pz[v]];
 
     // 1. Weld corners by value, not by index: an unwrapped mesh may or may not share vertices.
@@ -88,7 +87,8 @@ pub fn corner_tangents(geom: &GeometryStore, tri_uvs: &[[f32; 2]]) -> Vec<[f32; 
     let mut ids: HashMap<[u32; 8], u32> = HashMap::with_capacity(geom.vertex_count());
     for (corner, &uv) in tri_uvs.iter().enumerate() {
         let v = geom.tri_indices[corner] as usize;
-        let key = [geom.px[v], geom.py[v], geom.pz[v], geom.nx[v], geom.ny[v], geom.nz[v], uv[0], uv[1]]
+        let n = normals[corner];
+        let key = [geom.px[v], geom.py[v], geom.pz[v], n[0], n[1], n[2], uv[0], uv[1]]
             .map(|x| (x + 0.0).to_bits()); // `+ 0.0` turns -0.0 into 0.0
         let next = ids.len() as u32;
         welded[corner] = *ids.entry(key).or_insert(next);
@@ -143,7 +143,7 @@ pub fn corner_tangents(geom: &GeometryStore, tri_uvs: &[[f32; 2]]) -> Vec<[f32; 
             let corners = &around[start[w] as usize..start[w + 1] as usize];
             let other = |corner: u32, step: u32| welded[(corner / 3 * 3 + (corner % 3 + step) % 3) as usize];
             let frame = |corner: u32| &frames[corner as usize / 3];
-            let n = vert_normal(geom.tri_indices[corners[0] as usize] as usize);
+            let n = unit(normals[corners[0] as usize]).unwrap_or([0.0, 1.0, 0.0]);
 
             group.clear();
             group.extend(0..corners.len());
@@ -266,7 +266,7 @@ mod tests {
     /// triangle's centre with the U and V directions its own UVs define, as the viewport does.
     fn worst_error(low: &Mesh, high: &Mesh) -> (f32, usize) {
         let map = bake(low, high);
-        let (g, uvs) = (&low.geom, low.extract_triangle_uvs());
+        let (g, uvs, shown) = (&low.geom, low.extract_triangle_uvs(), low.shown_corner_normals());
         let mut worst = 0.0f32;
         let mut checked = 0;
         for t in 0..g.tri_count() {
@@ -285,18 +285,15 @@ mod tests {
             let texel = mid.map(|x| ((x * SIZE as f32) as usize).min(SIZE as usize - 1));
             let q = sub2(texel.map(|x| (x as f32 + 0.5) / SIZE as f32), uvs[c]);
             let (w1, w2) = ((q[0] * b[1] - b[0] * q[1]) / area, (a[0] * q[1] - q[0] * a[1]) / area);
-            let mix = |g: &GeometryStore| {
-                let at = |s: &[f32]| s[vs[0]] * (1.0 - w1 - w2) + s[vs[1]] * w1 + s[vs[2]] * w2;
-                unit([at(&g.nx), at(&g.ny), at(&g.nz)]).unwrap()
-            };
-            let n = mix(g);
+            let mix = |of: [V3; 3]| unit([0, 1, 2].map(|k| of[0][k] * (1.0 - w1 - w2) + of[1][k] * w1 + of[2][k] * w2)).unwrap();
+            let n = mix([shown[c], shown[c + 1], shown[c + 2]]);
             let dp_du = [0, 1, 2].map(|k| (b[1] * d1[k] - a[1] * d2[k]) / area);
             let dp_dv = [0, 1, 2].map(|k| (a[0] * d2[k] - b[0] * d1[k]) / area);
             let (tu, tv) = (on_plane(dp_du, n).unwrap(), on_plane(dp_dv, n).unwrap());
             let px = map.data[texel[1] * SIZE as usize + texel[0]];
             let m = [0, 1, 2].map(|k| px[k] * 2.0 - 1.0);
             let got = unit([0, 1, 2].map(|k| tu[k] * m[0] + tv[k] * m[1] + n[k] * m[2])).unwrap();
-            worst = worst.max(dot(got, mix(&high.geom)).clamp(-1.0, 1.0).acos().to_degrees());
+            worst = worst.max(dot(got, mix(vs.map(|v| [high.geom.nx[v], high.geom.ny[v], high.geom.nz[v]]))).clamp(-1.0, 1.0).acos().to_degrees());
             checked += 1;
         }
         (worst, checked)
@@ -349,7 +346,7 @@ mod tests {
     fn frames_are_orthonormal_and_shared_across_smooth_edges() {
         let mesh = make_uv_sphere(1.0, 24, 12);
         let uvs = mesh.extract_triangle_uvs();
-        let frames = corner_tangents(&mesh.geom, &uvs);
+        let frames = corner_tangents(&mesh.geom, &uvs, &mesh.shown_corner_normals());
         let mut at: HashMap<[u32; 3], [f32; 4]> = HashMap::new();
         for (c, t) in frames.iter().enumerate() {
             let v = mesh.geom.tri_indices[c] as usize;
@@ -368,7 +365,7 @@ mod tests {
         let mut collapsed = make_grid(1.0, 1.0, 2, 2);
         collapsed.geom.px.iter_mut().for_each(|x| *x = 0.0);
         for mesh in [flat, collapsed] {
-            for t in corner_tangents(&mesh.geom, &mesh.extract_triangle_uvs()) {
+            for t in corner_tangents(&mesh.geom, &mesh.extract_triangle_uvs(), &mesh.shown_corner_normals()) {
                 assert!(t.iter().all(|c| c.is_finite()));
                 assert!((dot([t[0], t[1], t[2]], [t[0], t[1], t[2]]) - 1.0).abs() < 1e-4 && t[3].abs() == 1.0);
             }

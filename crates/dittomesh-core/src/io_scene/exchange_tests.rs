@@ -659,7 +659,7 @@ fn glb_keeps_the_material_slots() {
         assert_eq!(back.material_names, cube.material_names);
         assert_eq!(slot_triangles(&back), slot_triangles(&cube));
         assert!((volume(&back) - volume(&cube)).abs() < 1e-5);
-        assert!(back.geom.vertex_count() <= cube.geom.vertex_count() + 4, "only the border between the materials is repeated");
+        assert_eq!(back.geom.vertex_count(), 24, "each side has its own vertices, for its edges are sharp");
     }
 }
 
@@ -684,4 +684,107 @@ fn glb_gives_every_material_its_own_maps() {
     let colour: Vec<f64> = list(look(1), "baseColorFactor").iter().filter_map(Json::as_f64).collect();
     assert_eq!(colour, [0.0, 1.0, 0.0, 1.0], "a material without textures keeps its plain colour");
     assert_eq!(list(&json, "images").len(), 3);
+}
+
+/// Two triangles with a material each, in a text FBX. The first leans although it is flat.
+const TWO_LOOKS: &str = r#"; FBX 7.4.0 project file
+Definitions: {
+    ObjectType: "Material" {
+        PropertyTemplate: "FbxSurfacePhong" {
+            Properties70: {
+                P: "DiffuseColor", "Color", "", "A",0.5,0.5,0.5
+                P: "DiffuseFactor", "Number", "", "A",0.5
+            }
+        }
+    }
+}
+Objects: {
+    Geometry: 1, "Geometry::", "Mesh" {
+        Vertices: *12 { a: 0,0,0, 1,0,0, 0,1,0, 1,1,0 }
+        PolygonVertexIndex: *6 { a: 0,1,-3,1,3,-3 }
+        LayerElementNormal: 0 {
+            MappingInformationType: "ByPolygonVertex"
+            ReferenceInformationType: "IndexToDirect"
+            Normals: *6 { a: 0.6,0,0.8, 0,0,1 }
+            NormalsIndex: *6 { a: 0,0,0,1,1,1 }
+        }
+        LayerElementMaterial: 0 {
+            MappingInformationType: "ByPolygon"
+            ReferenceInformationType: "IndexToDirect"
+            Materials: *2 { a: 0,1 }
+        }
+    }
+    Model: 2, "Model::Flag", "Mesh" {
+        Properties70: { P: "Lcl Scaling", "Lcl Scaling", "", "A",SCALE }
+    }
+    Material: 3, "Material::Cloth", "" {
+        Properties70: { P: "DiffuseColor", "Color", "", "A",0.2,0.4,1 }
+    }
+    Material: 4, "Material::Glow", "" {
+        Properties70: {
+            P: "EmissiveColor", "Color", "", "A",0,1,0.5
+            P: "EmissiveFactor", "Number", "", "A",3
+        }
+    }
+}
+Connections: {
+    C: "OO",1,2
+    C: "OO",2,0
+    C: "OO",3,2
+    C: "OO",4,2
+}
+"#;
+
+#[test]
+fn fbx_keeps_normals_and_plain_colours() {
+    // Stretched and mirrored in X: the normal leans the other way, and less than before.
+    let lean = |x: f32, z: f32| [x / x.hypot(z), 0.0, z / x.hypot(z)];
+    for (scale, leaning) in [("1,1,1", lean(0.6, 0.8)), ("-2,1,1", lean(-0.3, 0.8))] {
+        let mesh = import_fbx_ascii(&TWO_LOOKS.replace("SCALE", scale)).unwrap().mesh;
+        assert_eq!(mesh.material_names, ["Cloth", "Glow"]);
+        let shown = mesh.shown_corner_normals();
+        for (corners, slot) in shown.chunks_exact(3).zip(slots(&mesh)) {
+            let expected = if slot == 0 { leaning } else { [0.0, 0.0, 1.0] };
+            for n in corners {
+                assert!(n.iter().zip(expected).all(|(a, b)| (a - b).abs() < 1e-3), "{n:?} instead of {expected:?} at scale {scale}");
+            }
+        }
+        let cloth = mesh.imported_materials.slot(0).unwrap();
+        assert_eq!((cloth.base_color, cloth.emissive), ([0.1, 0.2, 0.5, 1.0], [0.0; 3]));
+        let glow = mesh.imported_materials.slot(1).unwrap();
+        assert_eq!((glow.base_color, glow.emissive), ([0.25, 0.25, 0.25, 1.0], [0.0, 3.0, 1.5]));
+        assert_eq!((glow.base_picture, glow.metallic, glow.roughness), (None, 0.0, 0.5));
+    }
+}
+
+#[test]
+fn glb_hands_out_its_colours_and_pictures() {
+    let nodes = r#""scenes":[{"nodes":[0,1]}],"nodes":[{"mesh":0},{"mesh":1}]"#;
+    let meshes = r#""materials":[
+        {"name":"Unused"},
+        {"name":"Skin","pbrMetallicRoughness":{"baseColorTexture":{"index":1},"metallicRoughnessTexture":{"index":0}},
+         "occlusionTexture":{"index":0,"strength":0.5},"normalTexture":{"index":2,"scale":2}},
+        {"name":"Glass","alphaMode":"BLEND","emissiveFactor":[0.5,0,1],"extensions":{"KHR_materials_emissive_strength":{"emissiveStrength":4}},
+         "pbrMetallicRoughness":{"baseColorFactor":[0.1,0.2,0.3,0.4],"metallicFactor":0.25}}],
+        "textures":[{"source":1},{"source":0,"extensions":{"EXT_texture_webp":{"source":2}}},{"source":7}],
+        "images":[{"bufferView":1},{"bufferView":1,"name":"orm.PNG"},{"bufferView":1,"name":"skin"}],
+        "meshes":[{"name":"A","primitives":[{"attributes":{"POSITION":0},"material":2}]},
+                  {"name":"B","primitives":[{"attributes":{"POSITION":0},"material":1},{"attributes":{"POSITION":0}}]}]"#;
+    let picture = b"\x89PNG and not a picture";
+    let whole = import_glb_scene_undecoded(&triangle_glb(nodes, meshes, "", picture)).unwrap().mesh;
+    let parts = whole.split_imported_parts().unwrap();
+    assert_eq!(parts[0].material_names, ["Glass"]);
+    let glass = parts[0].imported_materials.slot(0).unwrap();
+    assert_eq!((glass.base_color, glass.metallic, glass.roughness), ([0.1, 0.2, 0.3, 0.4], 0.25, 1.0));
+    assert_eq!((glass.emissive, glass.opaque, glass.base_picture), ([2.0, 0.0, 4.0], false, None));
+
+    assert_eq!(parts[1].material_names, ["Skin", "Default"]);
+    let looks = &parts[1].imported_materials;
+    let skin = looks.slot(0).unwrap();
+    assert_eq!(skin.metal_rough_picture, skin.occlusion_picture, "one picture serves both");
+    assert_eq!((skin.normal_picture, skin.occlusion_strength), (None, 0.5), "a missing picture is left out");
+    let named = |at: Option<u32>| looks.pictures[at.unwrap() as usize].name.as_str();
+    assert_eq!((named(skin.base_picture), named(skin.metal_rough_picture)), ("skin.png", "orm.PNG"));
+    assert_eq!((looks.pictures.len(), looks.pictures[0].bytes.as_slice()), (2, picture.as_slice()));
+    assert!(looks.slot(1).is_none(), "a part without a material says nothing");
 }

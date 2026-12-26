@@ -297,6 +297,8 @@ pub mod semantic {
     pub const CAD_FACE_ID: &str = "cad_face_id";
     pub const CAD_EDGE_ID: &str = "cad_edge_id";
     pub const CUSTOM_NORMAL: &str = "custom_normal";
+    /// The normals a model came with, one number per triangle corner, see [`crate::own_normals`].
+    pub const OWN_NORMAL: &str = "own_normal";
 }
 
 /// Complete attribute & bitset container attached to a mesh.
@@ -408,6 +410,8 @@ impl AttributeStore {
                 AttrDomain::Vertex => col.resize(vert_count),
                 AttrDomain::Edge => col.resize(edge_count),
                 AttrDomain::Face => col.resize(face_count),
+                // One per triangle corner whatever the number of half-edges. A list that no longer fits counts as none.
+                AttrDomain::Corner if name == semantic::OWN_NORMAL => {}
                 AttrDomain::Corner => {
                     // Triangle-corner UV0 (`len == tri_count * 3`) must never be truncated to half-edge count on quad meshes.
                     if !(name == semantic::UV0 && col.len() > corner_count) {

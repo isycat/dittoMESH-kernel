@@ -99,6 +99,7 @@ impl Mesh {
             .iter()
             .map(|&s| self.material_names.get(s as usize).cloned().unwrap_or_else(|| "Default".into()))
             .collect();
+        mesh.imported_materials = self.imported_materials.only(&used);
         mesh.attrs.columns.remove(&(AttrDomain::Face, semantic::MATERIAL_SLOT.to_string()));
         let own = of_file.iter().map(|s| used.partition_point(|u| u < s) as u32).collect();
         attach_face_slots(mesh, own);

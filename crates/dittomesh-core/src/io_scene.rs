@@ -20,12 +20,14 @@ mod fbx_text;
 mod fbx_write;
 mod gltf_materials;
 mod gltf_read;
+mod imported_materials;
 mod parts;
 mod usd_read;
 #[cfg(test)]
 mod exchange_tests;
 
 pub use fbx_write::{export_fbx_ascii, export_fbx_binary};
+pub use imported_materials::{ImportedMaterial, ImportedMaterials, ImportedPicture};
 pub use parts::ImportedPart;
 pub use usd_read::import_usda;
 
@@ -205,12 +207,13 @@ fn position_range(bytes: &[u8]) -> String {
     format!(",\"min\":[{},{},{}],\"max\":[{},{},{}]", min[0], min[1], min[2], max[0], max[1], max[2])
 }
 
-/// The vertex buffer glTF needs: one UV and one tangent per vertex. A vertex on a UV seam or between
-/// mirrored islands, or between coloured faces, is repeated; the copies follow the original vertices.
+/// The vertex buffer glTF needs: one normal, one UV and one tangent per vertex. A vertex on a crease or a UV
+/// seam, or between mirrored islands, or between coloured faces, is repeated; the copies follow the original vertices.
 struct GltfVertices {
     /// Mesh vertex behind each exported vertex. The first `vertex_count` entries are the mesh's own.
     source: Vec<u32>,
     indices: Vec<u32>,
+    normals: Vec<[f32; 3]>,
     /// UVs with V up, as in the mesh.
     uvs: Option<Vec<[f32; 2]>>,
     tangents: Option<Vec<[f32; 4]>>,
@@ -223,18 +226,20 @@ fn gltf_vertices(mesh: &Mesh, colored: bool) -> GltfVertices {
     let vc = g.vertex_count();
     let mut source: Vec<u32> = (0..vc as u32).collect();
     let mut indices = g.tri_indices.clone();
+    let corner_normals = mesh.shown_corner_normals();
+    // A vertex no triangle uses keeps its own.
+    let mut normals: Vec<[f32; 3]> = (0..vc).map(|v| [g.nx[v], g.ny[v], g.nz[v]]).collect();
     let corner_colors = if colored { mesh.corner_colors() } else { None };
     let mut colors = if colored { mesh.attrs.color0_vertex().filter(|c| c.len() == vc).map(<[_]>::to_vec) } else { None };
     if let (Some(corner_colors), None) = (&corner_colors, &colors) {
         colors = Some(vec![corner_colors[0]; vc]);
     }
-    if (!mesh.has_uv0() && corner_colors.is_none()) || indices.is_empty() {
-        return GltfVertices { source, indices, uvs: None, tangents: None, colors };
+    if indices.is_empty() {
+        return GltfVertices { source, indices, normals, uvs: None, tangents: None, colors };
     }
     let has_uvs = mesh.has_uv0();
-    let tri_uvs = mesh.extract_triangle_uvs();
-    let corner_tangents = crate::tangents::corner_tangents(g, &tri_uvs);
-    // A vertex no triangle uses keeps these.
+    let tri_uvs = if has_uvs { mesh.extract_triangle_uvs() } else { Vec::new() };
+    let corner_tangents = if has_uvs { crate::tangents::corner_tangents(g, &tri_uvs, &corner_normals) } else { Vec::new() };
     let mut uvs = vec![[0.0f32; 2]; vc];
     let mut tangents: Vec<[f32; 4]> = (0..vc)
         .map(|v| {
@@ -242,26 +247,28 @@ fn gltf_vertices(mesh: &Mesh, colored: bool) -> GltfVertices {
             [t[0], t[1], t[2], 1.0]
         })
         .collect();
-    // Triangles without UVs keep one tangent per vertex: theirs would only split it.
-    let bits = |uv: [f32; 2], t: [f32; 4], c: [f32; 4]| {
-        let t = if has_uvs { t } else { [0.0; 4] };
-        [uv[0], uv[1], t[0], t[1], t[2], t[3], c[0], c[1], c[2], c[3]].map(f32::to_bits)
+    let bits = |n: [f32; 3], uv: [f32; 2], t: [f32; 4], c: [f32; 4]| {
+        [n[0], n[1], n[2], uv[0], uv[1], t[0], t[1], t[2], t[3], c[0], c[1], c[2], c[3]].map(f32::to_bits)
     };
     let mut used = vec![false; vc];
-    let mut copies: std::collections::HashMap<(u32, [u32; 10]), u32> = std::collections::HashMap::new();
+    let mut copies: std::collections::HashMap<(u32, [u32; 13]), u32> = std::collections::HashMap::new();
     for (corner, index) in indices.iter_mut().enumerate() {
         let v = *index as usize;
-        let (uv, t) = (tri_uvs[corner], corner_tangents[corner]);
+        let n = corner_normals[corner];
+        // Triangles without UVs have none to split a vertex by.
+        let (uv, t) = if has_uvs { (tri_uvs[corner], corner_tangents[corner]) } else { (uvs[v], tangents[v]) };
         let own = |at: usize| colors.as_ref().map_or([0.0; 4], |c| c[at]);
         let color = corner_colors.as_ref().map_or_else(|| own(v), |c| c[corner]);
         if !used[v] {
             used[v] = true;
+            normals[v] = n;
             uvs[v] = uv;
             tangents[v] = t;
             if let Some(colors) = &mut colors { colors[v] = color; }
-        } else if bits(uvs[v], tangents[v], own(v)) != bits(uv, t, color) {
-            *index = *copies.entry((v as u32, bits(uv, t, color))).or_insert_with(|| {
+        } else if bits(normals[v], uvs[v], tangents[v], own(v)) != bits(n, uv, t, color) {
+            *index = *copies.entry((v as u32, bits(n, uv, t, color))).or_insert_with(|| {
                 source.push(v as u32);
+                normals.push(n);
                 uvs.push(uv);
                 tangents.push(t);
                 if let Some(colors) = &mut colors { colors.push(color); }
@@ -269,7 +276,7 @@ fn gltf_vertices(mesh: &Mesh, colored: bool) -> GltfVertices {
             });
         }
     }
-    GltfVertices { source, indices, uvs: has_uvs.then_some(uvs), tangents: has_uvs.then_some(tangents), colors }
+    GltfVertices { source, indices, normals, uvs: has_uvs.then_some(uvs), tangents: has_uvs.then_some(tangents), colors }
 }
 
 /// The triangles of one material slot, which become a primitive with vertices of its own.
@@ -319,12 +326,30 @@ impl GltfVertices {
             *values = from.iter().map(|&v| values[v as usize]).collect();
         }
         pick(&mut self.source, &from);
+        pick(&mut self.normals, &from);
         if let Some(uvs) = &mut self.uvs { pick(uvs, &from); }
         if let Some(tangents) = &mut self.tangents { pick(tangents, &from); }
         if let Some(colors) = &mut self.colors { pick(colors, &from); }
         self.indices = indices;
         parts
     }
+}
+
+/// How a mesh is shaded: one normal for each vertex if that is enough, or one for each triangle corner.
+enum ShownNormals {
+    OfVertices(Vec<[f32; 3]>),
+    OfCorners(Vec<[f32; 3]>),
+}
+
+fn shown_normals(mesh: &Mesh) -> ShownNormals {
+    let g = &mesh.geom;
+    let corners = mesh.shown_corner_normals();
+    let mut of_vertices = vec![None; g.vertex_count()];
+    let one_each = corners.iter().zip(&g.tri_indices).all(|(n, &v)| of_vertices[v as usize].get_or_insert(*n) == n);
+    if !one_each {
+        return ShownNormals::OfCorners(corners);
+    }
+    ShownNormals::OfVertices(of_vertices.into_iter().enumerate().map(|(v, n)| n.unwrap_or([g.nx[v], g.ny[v], g.nz[v]])).collect())
 }
 
 /// The material slot of every triangle.
@@ -453,10 +478,8 @@ fn write_glb(mesh: &Mesh, skeleton: Option<&Skeleton>, actions: &[RigAction], ma
 
     // 2. Normals (VEC3 f32)
     let mut nrm_bytes = Vec::with_capacity(vc * 12);
-    for v in source() {
-        for val in [g.nx.get(v).copied().unwrap_or(0.0), g.ny.get(v).copied().unwrap_or(1.0), g.nz.get(v).copied().unwrap_or(0.0)] {
-            nrm_bytes.extend_from_slice(&val.to_le_bytes());
-        }
+    for normal in &verts.normals {
+        for val in normal { nrm_bytes.extend_from_slice(&val.to_le_bytes()); }
     }
     push_attribute(&mut bin, &mut bvs, &mut accs, "NORMAL", (5126, "VEC3"), &nrm_bytes);
 
@@ -668,6 +691,16 @@ fn write_glb(mesh: &Mesh, skeleton: Option<&Skeleton>, actions: &[RigAction], ma
 
 /// Imports a full **glTF 2.0 `.glb`** binary into `SceneAsset { mesh, skeleton, actions }`!
 pub fn import_glb_scene(bytes: &[u8]) -> Result<SceneAsset, String> {
+    read_glb(bytes, true)
+}
+
+/// As [`import_glb_scene`], without decoding the pictures of the first material, which takes a while. All pictures are in
+/// [`Mesh::imported_materials`] as they lie in the file.
+pub fn import_glb_scene_undecoded(bytes: &[u8]) -> Result<SceneAsset, String> {
+    read_glb(bytes, false)
+}
+
+fn read_glb(bytes: &[u8], decode: bool) -> Result<SceneAsset, String> {
     if bytes.len() < 20 || &bytes[0..4] != b"glTF" {
         return Err("invalid GLB magic".into());
     }
@@ -694,6 +727,7 @@ pub fn import_glb_scene(bytes: &[u8]) -> Result<SceneAsset, String> {
     let nodes = gltf_read::Nodes::of(&root);
     let rig = gltf_read::Rig::read(&root, &nodes, &data);
     let mut mesh = gltf_read::read_mesh(&root, &nodes, rig.as_ref(), &data)?;
+    mesh.imported_materials = imported_materials::of_gltf(&root, bin);
     let read_f32s = |acc_idx: usize, comps: usize| data.floats(acc_idx, comps);
     let mut actions = Vec::new();
     let (skeleton, node_to_bone, bone_rest_rel) = match rig {
@@ -803,7 +837,7 @@ pub fn import_glb_scene(bytes: &[u8]) -> Result<SceneAsset, String> {
         tex.map(|t| t.flipped_v())
     };
 
-    if let Some(mats) = root.get("materials").and_then(Json::as_arr) {
+    if let Some(mats) = root.get("materials").and_then(Json::as_arr).filter(|_| decode) {
         if let Some(m0) = mats.first() {
             let pbr_obj = m0.get("pbrMetallicRoughness");
             let bc = pbr_obj
@@ -988,11 +1022,15 @@ pub fn export_usda(mesh: &Mesh, skeleton: Option<&Skeleton>) -> String {
         out.push_str(&format!("({}, {}, {})", g.px[v], g.py[v], g.pz[v]));
     }
     out.push_str("]\n        normal3f[] normals = [");
-    for v in 0..vc {
-        if v > 0 { out.push_str(", "); }
-        out.push_str(&format!("({}, {}, {})", g.nx[v], g.ny[v], g.nz[v]));
+    let (normals, interpolation) = match shown_normals(mesh) {
+        ShownNormals::OfVertices(normals) => (normals, "vertex"),
+        ShownNormals::OfCorners(normals) => (normals, "faceVarying"),
+    };
+    for (i, n) in normals.iter().enumerate() {
+        if i > 0 { out.push_str(", "); }
+        out.push_str(&format!("({}, {}, {})", n[0], n[1], n[2]));
     }
-    out.push_str("] (\n            interpolation = \"vertex\"\n        )\n");
+    out.push_str(&format!("] (\n            interpolation = \"{interpolation}\"\n        )\n"));
     // Per corner when the mesh has corner UVs: per-vertex UVs cannot hold a seam.
     let per_vertex = || mesh.attrs.uv0_vertex().filter(|u| u.len() == vc).map(<[_]>::to_vec);
     let st = match mesh.attrs.uv0_corner() {
@@ -1064,57 +1102,68 @@ pub fn export_usda(mesh: &Mesh, skeleton: Option<&Skeleton>) -> String {
 // 3. Autodesk FBX ASCII (`.fbx` v7.4) Export & Import (Mesh + UVs + Skeleton!)
 // ============================================================================
 
-fn fbx_resolve_uv(
-    uv_mapping: &str,
-    uv_ref: &str,
-    uv_raw: &[[f32; 2]],
-    uv_idx: &[i32],
-    vert_count: usize,
-    pvi_len: usize,
-    pv_i: usize,
-    local_vi: u32,
-    local_poly_idx: usize,
-) -> [f32; 2] {
-    if uv_raw.is_empty() {
-        return [0.0, 0.0];
+/// The values of a layer of an FBX geometry, UVs or normals, and how they belong to its corners.
+struct FbxLayer<const N: usize> {
+    layer: i32,
+    mapping: String,
+    reference: String,
+    values: Vec<[f32; N]>,
+    index: Vec<i32>,
+}
+
+/// A corner of a polygon in an FBX geometry.
+struct FbxCorner {
+    /// Its place in the list of all corners.
+    at: usize,
+    vertex: u32,
+    polygon: usize,
+}
+
+impl<const N: usize> FbxLayer<N> {
+    /// Reads a layer whose values and numbers are in the children of these names. None if it has no values.
+    fn read(node: &FbxNode, values_name: &str, index_name: &str) -> Option<Self> {
+        let layer = match node.props.first() {
+            Some(FbxProp::I32(v)) => *v,
+            Some(FbxProp::I64(v)) => *v as i32,
+            _ => 0,
+        };
+        let child = |name: &str| node.children.iter().find(|c| c.name == name);
+        let word = |name: &str| match child(name).and_then(|c| c.props.first()) {
+            Some(FbxProp::Str(s)) => s.clone(),
+            _ => String::new(),
+        };
+        let values: Vec<[f32; N]> = fbx_floats(child(values_name)?)?.as_chunks().0.iter().map(|v: &[f64; N]| v.map(|c| c as f32)).collect();
+        let index = child(index_name).and_then(fbx_integers).unwrap_or_default();
+        (!values.is_empty()).then(|| Self { layer, mapping: word("MappingInformationType"), reference: word("ReferenceInformationType"), values, index })
     }
-    let indexed = !uv_idx.is_empty() && (uv_ref.is_empty() || uv_ref == "IndexToDirect" || uv_ref == "Index");
-    let map_i = match uv_mapping {
-        "ByControlPoint" | "ByVertice" => local_vi as usize,
-        "ByPolygon" => local_poly_idx,
-        "AllSame" => 0,
-        "ByPolygonVertex" => pv_i,
-        _ => {
-            let domain_len = if indexed { uv_idx.len() } else { uv_raw.len() };
-            if domain_len == vert_count && domain_len != pvi_len {
-                local_vi as usize
-            } else {
-                pv_i
+
+    fn at(&self, corner: &FbxCorner, vertices: usize, corners: usize) -> Option<[f32; N]> {
+        let indexed = !self.index.is_empty() && ["", "IndexToDirect", "Index"].contains(&self.reference.as_str());
+        let place = match self.mapping.as_str() {
+            "ByControlPoint" | "ByVertice" | "ByVertex" => corner.vertex as usize,
+            "ByPolygon" => corner.polygon,
+            "AllSame" => 0,
+            "ByPolygonVertex" => corner.at,
+            _ => {
+                let len = if indexed { self.index.len() } else { self.values.len() };
+                if len == vertices && len != corners { corner.vertex as usize } else { corner.at }
             }
-        }
-    };
-    let lookup = if indexed {
-        uv_idx.get(map_i).copied().unwrap_or(-1)
-    } else {
-        map_i as i32
-    };
-    if lookup >= 0 && (lookup as usize) < uv_raw.len() {
-        uv_raw[lookup as usize]
-    } else {
-        [0.0, 0.0]
+        };
+        let place = if indexed { usize::try_from(*self.index.get(place)?).ok()? } else { place };
+        self.values.get(place).copied()
     }
 }
 
-/// Expands polygon-corner UVs (`len == flat.len()`) into exact triangle-corner UVs (`len == tri_count * 3`),
-/// preserving per-corner UV seams across shortest-diagonal quad splits and ear-clipped n-gons.
-fn expand_polygon_corner_uvs_to_triangles(
+/// Expands values of polygon corners (`len == flat.len()`), UVs or normals, into those of triangle corners
+/// (`len == tri_count * 3`), preserving seams across shortest-diagonal quad splits and ear-clipped n-gons.
+fn expand_polygon_corners_to_triangles<const N: usize>(
     mesh: &Mesh,
     offsets: &[u32],
     flat: &[u32],
-    poly_corner_uvs: &[[f32; 2]],
-) -> Vec<[f32; 2]> {
+    poly_corner_uvs: &[[f32; N]],
+) -> Vec<[f32; N]> {
     let tc = mesh.geom.tri_count();
-    let mut tri_uvs = vec![[0.0f32; 2]; tc * 3];
+    let mut tri_uvs = vec![[0.0f32; N]; tc * 3];
     if tc == 0 || poly_corner_uvs.len() != flat.len() {
         return tri_uvs;
     }
@@ -1173,7 +1222,7 @@ pub(crate) fn attach_polygon_corner_uvs(
     if poly_corner_uvs.len() != flat.len() || mesh.geom.tri_count() == 0 {
         return;
     }
-    let tri_uvs = expand_polygon_corner_uvs_to_triangles(mesh, offsets, flat, poly_corner_uvs);
+    let tri_uvs = expand_polygon_corners_to_triangles(mesh, offsets, flat, poly_corner_uvs);
     let mut vert_uvs = vec![[0.0f32; 2]; vert_count];
     let mut seen = vec![false; vert_count];
     for (&vi, &uv) in flat.iter().zip(poly_corner_uvs.iter()) {
@@ -1739,6 +1788,8 @@ fn import_fbx_nodes(roots: &[FbxNode]) -> Result<SceneAsset, String> {
     let mut geometries: Vec<&FbxNode> = Vec::new();
     let mut material_id_to_slot: BTreeMap<i64, usize> = BTreeMap::new();
     let mut material_names: Vec<String> = Vec::new();
+    let mut looks: Vec<Option<ImportedMaterial>> = Vec::new();
+    let template = imported_materials::fbx_template(roots);
     let mut skin_ids: std::collections::BTreeSet<i64> = std::collections::BTreeSet::new();
     let mut clusters: BTreeMap<i64, FbxClusterInfo> = BTreeMap::new();
 
@@ -1753,6 +1804,7 @@ fn import_fbx_nodes(roots: &[FbxNode]) -> Result<SceneAsset, String> {
                     let mname = fbx_clean_name(ch, "Material");
                     let slot = material_names.len();
                     material_names.push(mname);
+                    looks.push(Some(imported_materials::of_fbx(ch, template)));
                     if id != 0 { material_id_to_slot.insert(id, slot); }
                 }
                 "Model" => {
@@ -1845,6 +1897,8 @@ fn import_fbx_nodes(roots: &[FbxNode]) -> Result<SceneAsset, String> {
     let mut flat: Vec<u32> = Vec::new();
     let mut corner_uvs: Vec<[f32; 2]> = Vec::new();
     let mut has_any_uv = false;
+    // Zeros for corners without a normal.
+    let mut corner_normals: Vec<[f32; 3]> = Vec::new();
     let mut face_mat_ids: Vec<u32> = Vec::new();
     let mut geom_vert_base: BTreeMap<i64, Vec<(usize, usize)>> = BTreeMap::new();
     let mut parts: Vec<ImportedPart> = Vec::new();
@@ -1854,11 +1908,8 @@ fn import_fbx_nodes(roots: &[FbxNode]) -> Result<SceneAsset, String> {
         let gid = fbx_node_id(gnode);
         let mut raw_verts: Vec<[f64; 3]> = Vec::new();
         let mut pvi: Vec<i32> = Vec::new();
-        let mut uv_best_layer = i32::MAX;
-        let mut uv_raw: Vec<[f32; 2]> = Vec::new();
-        let mut uv_idx: Vec<i32> = Vec::new();
-        let mut uv_mapping = String::new();
-        let mut uv_ref = String::new();
+        let mut uvs: Option<FbxLayer<2>> = None;
+        let mut normals: Option<FbxLayer<3>> = None;
         let mut mat_indices: Vec<i32> = Vec::new();
         let mut mat_mapping = String::new();
 
@@ -1873,33 +1924,12 @@ fn import_fbx_nodes(roots: &[FbxNode]) -> Result<SceneAsset, String> {
                     pvi = fbx_integers(gch).unwrap_or_default();
                 }
                 "LayerElementUV" => {
-                    let layer_idx = match gch.props.first() {
-                        Some(FbxProp::I32(v)) => *v,
-                        Some(FbxProp::I64(v)) => *v as i32,
-                        _ => 0,
-                    };
-                    let mut cand_raw: Vec<[f32; 2]> = Vec::new();
-                    let mut cand_idx: Vec<i32> = Vec::new();
-                    let mut cand_mapping = String::new();
-                    let mut cand_ref = String::new();
-                    for sc in &gch.children {
-                        match sc.name.as_str() {
-                            "MappingInformationType" => if let Some(FbxProp::Str(s)) = sc.props.first() { cand_mapping = s.clone(); },
-                            "ReferenceInformationType" => if let Some(FbxProp::Str(s)) = sc.props.first() { cand_ref = s.clone(); },
-                            "UV" => if let Some(a) = fbx_floats(sc) {
-                                cand_raw = a.chunks_exact(2).map(|c| [c[0] as f32, c[1] as f32]).collect();
-                            },
-                            "UVIndex" => cand_idx = fbx_integers(sc).unwrap_or_default(),
-                            _ => {}
-                        }
-                    }
-                    if !cand_raw.is_empty() && layer_idx < uv_best_layer {
-                        uv_best_layer = layer_idx;
-                        uv_raw = cand_raw;
-                        uv_idx = cand_idx;
-                        uv_mapping = cand_mapping;
-                        uv_ref = cand_ref;
-                    }
+                    let found = FbxLayer::read(gch, "UV", "UVIndex");
+                    uvs = [uvs, found].into_iter().flatten().min_by_key(|l| l.layer);
+                }
+                "LayerElementNormal" => {
+                    let found = FbxLayer::read(gch, "Normals", "NormalsIndex");
+                    normals = [normals, found].into_iter().flatten().min_by_key(|l| l.layer);
                 }
                 "LayerElementMaterial" if mat_indices.is_empty() => {
                     for sc in &gch.children {
@@ -1947,42 +1977,34 @@ fn import_fbx_nodes(roots: &[FbxNode]) -> Result<SceneAsset, String> {
 
             let flip_winding = mat4_det3(&xform) < 0.0;
             let max_local = raw_verts.len() as u32;
-            let pvi_len = pvi.len();
-            if !uv_raw.is_empty() {
-                has_any_uv = true;
-            }
+            has_any_uv |= uvs.is_some();
             let mut poly: Vec<u32> = Vec::with_capacity(8);
             let mut poly_uvs: Vec<[f32; 2]> = Vec::with_capacity(8);
+            let mut poly_normals: Vec<[f32; 3]> = Vec::with_capacity(8);
             let mut local_poly_idx = 0usize;
 
             for (pv_i, &iv) in pvi.iter().enumerate() {
                 let is_end = iv < 0;
                 let local_vi = if is_end { (!iv) as u32 } else { iv as u32 };
-                let uv_pt = fbx_resolve_uv(
-                    &uv_mapping,
-                    &uv_ref,
-                    &uv_raw,
-                    &uv_idx,
-                    raw_verts.len(),
-                    pvi_len,
-                    pv_i,
-                    local_vi,
-                    local_poly_idx,
-                );
+                let corner = FbxCorner { at: pv_i, vertex: local_vi, polygon: local_poly_idx };
 
                 poly.push(local_vi);
-                poly_uvs.push(uv_pt);
+                poly_uvs.push(uvs.as_ref().and_then(|uvs| uvs.at(&corner, raw_verts.len(), pvi.len())).unwrap_or_default());
+                let normal = normals.as_ref().and_then(|normals| normals.at(&corner, raw_verts.len(), pvi.len()));
+                poly_normals.push(normal.map_or([0.0; 3], |n| gltf_read::mat4_normal(&xform, n)));
 
                 if is_end {
                     if poly.len() >= 3 && poly.iter().all(|&vi| vi < max_local) {
                         if flip_winding {
                             poly.reverse();
                             poly_uvs.reverse();
+                            poly_normals.reverse();
                         }
                         for &vi in &poly {
                             flat.push((v_base as u32) + vi);
                         }
                         corner_uvs.extend_from_slice(&poly_uvs);
+                        corner_normals.extend_from_slice(&poly_normals);
                         offsets.push(flat.len() as u32);
 
                         let local_slot = if mat_mapping == "AllSame" {
@@ -1998,6 +2020,7 @@ fn import_fbx_nodes(roots: &[FbxNode]) -> Result<SceneAsset, String> {
                     }
                     poly.clear();
                     poly_uvs.clear();
+                    poly_normals.clear();
                     local_poly_idx += 1;
                 }
             }
@@ -2017,6 +2040,8 @@ fn import_fbx_nodes(roots: &[FbxNode]) -> Result<SceneAsset, String> {
     if has_any_uv && corner_uvs.len() == flat.len() {
         attach_polygon_corner_uvs(&mut mesh, all_verts.len(), &offsets, &flat, &corner_uvs);
     }
+    let normals = expand_polygon_corners_to_triangles(&mesh, &offsets, &flat, &corner_normals);
+    crate::own_normals::keep_imported(&mut mesh, &normals);
     if !face_mat_ids.is_empty() && face_mat_ids.len() == mesh.topo.as_ref().map_or(0, |t| t.face_alive.len()) {
         mesh.attrs.columns.insert((AttrDomain::Face, semantic::MATERIAL_SLOT.to_string()), AttrColumn::U32(face_mat_ids));
     }
@@ -2120,6 +2145,7 @@ fn import_fbx_nodes(roots: &[FbxNode]) -> Result<SceneAsset, String> {
     }
 
     mesh.material_names = material_names.clone();
+    mesh.imported_materials = ImportedMaterials { slots: looks, ..Default::default() };
     let skeleton = if skel.bones.is_empty() { None } else { Some(skel) };
     bind_as_read(&mut mesh);
     parts::note_parts(&mut mesh, parts);

@@ -596,6 +596,8 @@ struct Bake<'a> {
     low: &'a Mesh,
     high: Option<&'a HighPoly<'a>>,
     texels: &'a Texels,
+    /// By triangle corner, as the low-poly mesh is shaded: a tangent normal bends these.
+    shaded: Vec<V3>,
     tangents: Vec<[f32; 4]>,
     curvature: Vec<f32>,
     ao_dirs: Vec<Vec<V3>>,
@@ -610,15 +612,18 @@ struct Bake<'a> {
 impl<'a> Bake<'a> {
     fn new(low: &'a Mesh, high: Option<&'a HighPoly<'a>>, texels: &'a Texels, ao_rays: u32, mask: u32, flip_green: bool) -> Self {
         let wants = |bits: u32| mask & bits != 0;
-        let tangents = if wants(BAKE_MAP_TANGENT_NORMAL) && high.is_some() && low.has_uv0() {
-            corner_tangents(&low.geom, &low.extract_triangle_uvs())
+        let (shaded, tangents) = if wants(BAKE_MAP_TANGENT_NORMAL) && high.is_some() && low.has_uv0() {
+            let shaded = low.shown_corner_normals();
+            let tangents = corner_tangents(&low.geom, &low.extract_triangle_uvs(), &shaded);
+            (shaded, tangents)
         } else {
-            Vec::new()
+            (Vec::new(), Vec::new())
         };
         Self {
             low,
             high,
             texels,
+            shaded,
             tangents,
             curvature: if wants(BAKE_MAP_CURVATURE) { vertex_curvature(&low.geom) } else { Vec::new() },
             ao_dirs: if wants(BAKE_MAP_AO | BAKE_MAP_BENT_NORMAL) { ray_patterns(ao_rays) } else { Vec::new() },
@@ -714,7 +719,7 @@ impl<'a> Bake<'a> {
             MeshMapKind::TangentNormal => {
                 hit?;
                 // Neither is normalized after interpolation: `encode_tangent_normal` undoes a decode that does not either.
-                let n = mix3(corners(g, tri).map(|v| normal(g, v)), w);
+                let n = mix3([0, 1, 2].map(|k| self.shaded[tri * 3 + k]), w);
                 let t = [0, 1, 2].map(|k| self.tangents[tri * 3 + k]);
                 let tangent = mix3(t.map(|t| [t[0], t[1], t[2]]), w);
                 let [x, y, z] = encode_tangent_normal(surface.nrm, n, tangent, t[0][3])?;

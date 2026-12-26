@@ -296,6 +296,24 @@ pub struct DmRayHit {
     pub norm_z: f32,
 }
 
+/// The look of an imported material. Channels are linear and multiply the pictures, which are numbers or -1.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DmImportedMaterial {
+    pub base_color: [f32; 4],
+    pub metallic: f32,
+    pub roughness: f32,
+    pub emissive: [f32; 3],
+    pub normal_scale: f32,
+    pub occlusion_strength: f32,
+    pub opaque: u32,
+    pub base_picture: i32,
+    pub metal_rough_picture: i32,
+    pub occlusion_picture: i32,
+    pub normal_picture: i32,
+    pub emissive_picture: i32,
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DmCadFaceRef {
@@ -6476,7 +6494,7 @@ pub unsafe extern "C" fn dm_io_import_glb_scene(
         return DM_INVALID_MESH_ID;
     }
     let slice = unsafe { slice::from_raw_parts(bytes, len) };
-    let asset = match dittomesh_core::io_scene::import_glb_scene(slice) {
+    let asset = match dittomesh_core::io_scene::import_glb_scene_undecoded(slice) {
         Ok(a) => { clear_last_error(); a }
         Err(e) => { set_last_error(format!("GLB import failed: {e}")); return DM_INVALID_MESH_ID; }
     };
@@ -8238,6 +8256,69 @@ pub unsafe extern "C" fn dm_mesh_material_name(
     let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return 0; };
     let Some(name) = mesh.material_names.get(slot_idx as usize) else { return 0; };
     unsafe { copy_utf8_to_c(name, out_utf8, cap) }
+})
+}
+
+/// What the file that a mesh was read from says about the material of a slot, as [`DmImportedMaterial`]. Returns 0 if it
+/// says nothing.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mesh_imported_material(scene: *const DmScene, mesh_id: u64, slot_idx: u32, out: *mut DmImportedMaterial) -> u32 {
+    catch_ffi_panic("dm_mesh_imported_material", FfiFallback::ffi_fallback(), || {
+    if scene.is_null() || out.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return 0; };
+    let Some(material) = mesh.imported_materials.slot(slot_idx as usize) else { return 0; };
+    let picture = |at: Option<u32>| at.map_or(-1, |at| at as i32);
+    let material = DmImportedMaterial {
+        base_color: material.base_color,
+        metallic: material.metallic,
+        roughness: material.roughness,
+        emissive: material.emissive,
+        normal_scale: material.normal_scale,
+        occlusion_strength: material.occlusion_strength,
+        opaque: u32::from(material.opaque),
+        base_picture: picture(material.base_picture),
+        metal_rough_picture: picture(material.metal_rough_picture),
+        occlusion_picture: picture(material.occlusion_picture),
+        normal_picture: picture(material.normal_picture),
+        emissive_picture: picture(material.emissive_picture),
+    };
+    unsafe { *out = material; }
+    1
+})
+}
+
+/// A picture that lies in the file a mesh was read from, by its number in [`DmImportedMaterial`], as the file has it: a PNG,
+/// JPEG or WebP file. Null if there is none. The bytes stay until `dm_mesh_forget_imported_materials`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mesh_imported_picture(scene: *const DmScene, mesh_id: u64, picture: u32, out_len: *mut usize) -> *const u8 {
+    catch_ffi_panic("dm_mesh_imported_picture", std::ptr::null(), || {
+    if scene.is_null() || out_len.is_null() { return std::ptr::null(); }
+    let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return std::ptr::null(); };
+    let Some(picture) = mesh.imported_materials.pictures.get(picture as usize) else { return std::ptr::null(); };
+    unsafe { *out_len = picture.bytes.len(); }
+    picture.bytes.as_ptr()
+})
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mesh_imported_picture_name(scene: *const DmScene, mesh_id: u64, picture: u32, out_utf8: *mut u8, cap: u32) -> u32 {
+    catch_ffi_panic("dm_mesh_imported_picture_name", FfiFallback::ffi_fallback(), || {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return 0; };
+    let Some(picture) = mesh.imported_materials.pictures.get(picture as usize) else { return 0; };
+    unsafe { copy_utf8_to_c(&picture.name, out_utf8, cap) }
+})
+}
+
+/// Lets go of the materials and pictures of the file, once they have been read. Meshes of one file share the pictures, so
+/// their memory is free when the last mesh has let go.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mesh_forget_imported_materials(scene: *mut DmScene, mesh_id: u64) {
+    catch_ffi_panic("dm_mesh_forget_imported_materials", FfiFallback::ffi_fallback(), || {
+    if scene.is_null() { return; }
+    if let Some(mesh) = unsafe { (*scene).inner.get_mut(mesh_id) } {
+        mesh.imported_materials = Default::default();
+    }
 })
 }
 
@@ -13668,6 +13749,37 @@ mod paint_archive_tests {
             assert_eq!(up.mode, 2, "a state this mesh never had");
             assert_eq!(dm_mesh_take_upload(scene, id + 1000, 0, &mut up), 0);
             assert_eq!(std::mem::size_of::<DmMeshUpload>(), 72);
+            dm_scene_destroy(scene);
+        }
+    }
+
+    #[test]
+    fn a_program_reads_the_materials_of_a_file_and_lets_go_of_them() {
+        unsafe {
+            let scene = dm_scene_create();
+            let id = dm_mesh_create_cube(scene, 2.0);
+            let mut out = DmImportedMaterial::default();
+            assert_eq!(dm_mesh_imported_material(scene, id, 0, &mut out), 0, "not from a file");
+            let materials = dittomesh_core::io_scene::ImportedMaterials {
+                slots: vec![Some(dittomesh_core::io_scene::ImportedMaterial { roughness: 0.25, normal_picture: Some(0), ..Default::default() })],
+                pictures: std::sync::Arc::new(vec![dittomesh_core::io_scene::ImportedPicture { name: "bark.jpg".into(), bytes: vec![1, 2, 3] }]),
+            };
+            (*scene).inner.get_mut(id).unwrap().imported_materials = materials;
+            assert_eq!(std::mem::size_of::<DmImportedMaterial>(), 68);
+            assert_eq!(dm_mesh_imported_material(scene, id, 0, &mut out), 1);
+            assert_eq!((out.roughness, out.opaque, out.normal_picture, out.base_picture), (0.25, 1, 0, -1));
+            assert_eq!(dm_mesh_imported_material(scene, id, 1, &mut out), 0);
+
+            let (mut length, mut name) = (0, [0u8; 16]);
+            let bytes = dm_mesh_imported_picture(scene, id, 0, &mut length);
+            assert_eq!(slice::from_raw_parts(bytes, length), [1, 2, 3]);
+            assert!(dm_mesh_imported_picture(scene, id, 1, &mut length).is_null());
+            let written = dm_mesh_imported_picture_name(scene, id, 0, name.as_mut_ptr(), 16) as usize;
+            assert_eq!(&name[..written], b"bark.jpg");
+
+            dm_mesh_forget_imported_materials(scene, id);
+            assert_eq!(dm_mesh_imported_material(scene, id, 0, &mut out), 0);
+            assert!(dm_mesh_imported_picture(scene, id, 0, &mut length).is_null());
             dm_scene_destroy(scene);
         }
     }

@@ -101,6 +101,8 @@ pub struct Mesh {
     pub material_names: Vec<String>,
     /// The objects of the file that this mesh was read from, if it had several.
     pub imported_parts: Vec<crate::io_scene::ImportedPart>,
+    /// What that file says about the materials.
+    pub imported_materials: crate::io_scene::ImportedMaterials,
     pub transform_session: crate::viewport::EditTransformSession,
     pub edit_overlay: crate::viewport::EditOverlayCache,
     pub surface_cache: crate::viewport::SurfaceRenderCache,
@@ -180,6 +182,7 @@ impl Clone for Mesh {
             stroke_found_creases: false,
             material_names: self.material_names.clone(),
             imported_parts: self.imported_parts.clone(),
+            imported_materials: self.imported_materials.clone(),
             transform_session: crate::viewport::EditTransformSession::default(),
             edit_overlay: crate::viewport::EditOverlayCache::default(),
             surface_cache: crate::viewport::SurfaceRenderCache::default(),
@@ -248,6 +251,7 @@ impl Mesh {
             stroke_found_creases: false,
             material_names: Vec::new(),
             imported_parts: Vec::new(),
+            imported_materials: Default::default(),
             transform_session: crate::viewport::EditTransformSession::default(),
             edit_overlay: crate::viewport::EditOverlayCache::default(),
             surface_cache: crate::viewport::SurfaceRenderCache::default(),

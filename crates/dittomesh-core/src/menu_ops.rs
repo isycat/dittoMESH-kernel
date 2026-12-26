@@ -25,6 +25,7 @@ use crate::dirty::DirtyFlags;
 use crate::edit::EditResult;
 use crate::edit_b5;
 use crate::geometry::GeometryStore;
+use crate::own_normals;
 use crate::pool::parallel_for;
 use crate::scene::Mesh;
 use crate::selection::SelectionDomain;
@@ -313,6 +314,9 @@ pub fn shade_faces(mesh: &mut Mesh, smooth: bool) -> u32 {
             }
         }
     }
+    // What the model came with gives way to what was asked for.
+    let faces = &mesh.geom.tri_to_face;
+    own_normals::forget_triangles(&mut mesh.attrs, |t| !any_sel || faces.get(t).is_some_and(|&f| face_sel.get(f as usize)));
     if let AttrColumn::U32(col) = mesh.attrs.ensure_column(AttrDomain::Mesh, "use_custom_normals", AttrType::U32, 1) {
         col[0] = 0;
     }

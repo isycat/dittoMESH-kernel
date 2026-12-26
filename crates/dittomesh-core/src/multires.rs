@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::attr::AttributeStore;
+use crate::attr::{AttrColumn, AttrDomain, AttributeStore, semantic};
 use crate::dirty::DirtyTracker;
 use crate::edit;
 use crate::geometry::GeometryStore;
@@ -257,10 +257,12 @@ impl MultiresStack {
             attrs: None,
         };
         *attrs = in_numbers_of(coarse, geom, topo.as_ref(), std::mem::take(attrs));
+        let normals = own_normals_alone(attrs);
         *attrs = Origins::finer(&coarse.faces(), &fine.faces()).carry(attrs, &coarse.faces(), &fine.faces());
         fine_geom.recompute_aabb();
         *topo = Some(fine.topo.clone());
         *geom = fine_geom;
+        self.levels[new_level_id as usize - 1].attrs = normals;
         self.levels.push(fine);
         self.active_level = new_level_id;
         pbvh.invalidate();
@@ -305,11 +307,15 @@ impl MultiresStack {
     fn carry_attrs(&mut self, from: usize, to: usize, mut attrs: AttributeStore) -> AttributeStore {
         for level in (to..from).rev() {
             let (fine, coarse) = (self.levels[level + 1].faces(), self.levels[level].faces());
-            let below = Origins::coarser(&fine, &coarse).carry(&attrs, &fine, &coarse);
+            let mut below = Origins::coarser(&fine, &coarse).carry(&attrs, &fine, &coarse);
+            if let Some(normals) = self.levels[level].attrs.take() {
+                below.columns.extend(Arc::unwrap_or_clone(normals).columns);
+            }
             self.levels[level + 1].attrs = Some(Arc::new(std::mem::replace(&mut attrs, below)));
         }
         for level in from..to {
             let own = self.levels[level + 1].attrs.take();
+            self.levels[level].attrs = own_normals_alone(&attrs);
             let (coarse, fine) = (self.levels[level].faces(), self.levels[level + 1].faces());
             let up = Origins::finer(&coarse, &fine);
             let now = up.carry(&attrs, &coarse, &fine);
@@ -528,6 +534,13 @@ impl MultiresStack {
             }
         }
     }
+}
+
+/// The normals that a mesh came with, for its level to remember: finer ones are smooth and have no use for them.
+fn own_normals_alone(attrs: &AttributeStore) -> Option<Arc<AttributeStore>> {
+    let key = (AttrDomain::Corner, semantic::OWN_NORMAL.to_string());
+    let column = attrs.columns.get(&key).filter(|column| matches!(column, AttrColumn::U32(codes) if codes.iter().any(|&code| code != 0)))?.clone();
+    Some(Arc::new(AttributeStore { columns: [(key, column)].into(), ..Default::default() }))
 }
 
 /// `attrs` with the edges and corners numbered as in `level`. A mesh that was opened from a file can

@@ -9,6 +9,7 @@ use super::{Reader, read_skeleton, write_f32, write_i32, write_skeleton, write_s
 use crate::attr::{AttrColumn, AttrDomain, AttrType, AttributeStore, semantic};
 use crate::bitset::BitSet;
 use crate::geometry::GeometryStore;
+use crate::own_normals;
 use crate::multires::{MultiresLevel, MultiresStack};
 use crate::rigging::Skeleton;
 use crate::scene::Mesh;
@@ -34,6 +35,7 @@ const SKIN: u8 = 7;
 const TRIANGLES: u8 = 8;
 const LEVEL_ATTRIBUTES: u8 = 9;
 const PLACEMENT: u8 = 10;
+const OWN_NORMALS: u8 = 11;
 
 /// A mesh to write: `shape` has its polygons, and `mesh` everything that belongs to vertices.
 pub(super) struct Source<'a> {
@@ -190,7 +192,7 @@ fn stored_elsewhere(domain: AttrDomain, name: &str) -> bool {
             [semantic::UV0, semantic::COLOR0, semantic::SKIN_INDICES4, semantic::SKIN_WEIGHTS4, semantic::TANGENT0].contains(&name)
         }
         AttrDomain::Face => name == semantic::MATERIAL_SLOT,
-        AttrDomain::Corner => name == semantic::UV0 || name == semantic::TANGENT0,
+        AttrDomain::Corner => [semantic::UV0, semantic::TANGENT0, semantic::OWN_NORMAL].contains(&name),
         AttrDomain::Edge => name == semantic::EDGE_CREASE,
         AttrDomain::Mesh => false,
     }
@@ -289,6 +291,7 @@ fn write_mesh(out: &mut Vec<u8>, source: &Source<'_>) {
     {
         record(out, TRIANGLES, |out| write_cuts(out, &cuts));
     }
+    write_own_normals(out, shape);
     write_columns(out, shape, &places);
     write_edge_columns(out, shape);
     let flags = &shape.attrs;
@@ -329,6 +332,7 @@ fn read_mesh(r: &mut Reader<'_>, mesh: &mut Mesh) -> Result<(), String> {
                 }
             }
             TRIANGLES => read_triangles(body, mesh)?,
+            OWN_NORMALS => read_own_normals(body, mesh)?,
             LEVEL_ATTRIBUTES => read_level_attributes(body, &mut mesh.multires)?,
             PLACEMENT => {
                 let mut placement = [0.0; 16];
@@ -352,6 +356,27 @@ fn read_triangles(r: &mut Reader<'_>, mesh: &mut Mesh) -> Result<(), String> {
         mesh.geom.adjacency = Default::default();
         mesh.geom.recompute_normals_full();
     }
+    Ok(())
+}
+
+/// The normals that the model came with, by the corners of its triangles: a mesh that is read numbers these anew.
+fn write_own_normals(out: &mut Vec<u8>, mesh: &Mesh) {
+    let Some(codes) = own_normals::codes(&mesh.geom, &mesh.attrs) else { return };
+    record(out, OWN_NORMALS, |out| {
+        write_indices(out, &mesh.geom.tri_indices);
+        write_indices(out, codes);
+    });
+}
+
+fn read_own_normals(r: &mut Reader<'_>, mesh: &mut Mesh) -> Result<(), String> {
+    let triangles = read_indices(r, mesh.geom.vertex_count())?;
+    let codes = read_indices(r, usize::MAX)?;
+    if triangles.len() != codes.len() || !codes.len().is_multiple_of(3) {
+        return Err("invalid normals in .d3d".into());
+    }
+    let from = own_normals::same_triangles(&triangles, |v| v, &mesh.geom.tri_indices, |v| v);
+    let codes = from.iter().map(|&corner| codes.get(corner as usize).copied().unwrap_or(0)).collect();
+    mesh.attrs.set_column(AttrDomain::Corner, semantic::OWN_NORMAL, AttrColumn::U32(codes));
     Ok(())
 }
 

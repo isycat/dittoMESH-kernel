@@ -984,6 +984,30 @@ int32_t dm_mesh_sync_uv_overlay(DmScene* scene, DmMeshId mesh_id, DmUvOverlayVie
 uint32_t dm_mesh_material_count(const DmScene* scene, DmMeshId mesh_id);
 uint32_t dm_mesh_material_name(const DmScene* scene, DmMeshId mesh_id, uint32_t slot_idx, uint8_t* out_utf8, uint32_t cap);
 
+/* What an imported FBX or GLB file says about a material. Channels are linear and multiply the pictures, which are numbers
+   for dm_mesh_imported_picture, or -1. The opacity in base_color counts only when opaque is 0. */
+typedef struct DmImportedMaterial {
+    float base_color[4];
+    float metallic;
+    float roughness;
+    float emissive[3];
+    float normal_scale;
+    float occlusion_strength;
+    uint32_t opaque;
+    int32_t base_picture;
+    int32_t metal_rough_picture; /* roughness in green, metal in blue */
+    int32_t occlusion_picture;   /* in red */
+    int32_t normal_picture;
+    int32_t emissive_picture;
+} DmImportedMaterial;
+/* Returns 0 when the file says nothing about the slot. */
+uint32_t dm_mesh_imported_material(const DmScene* scene, DmMeshId mesh_id, uint32_t slot_idx, DmImportedMaterial* out);
+/* A PNG, JPEG or WebP file from inside the imported file. The bytes stay until the materials are forgotten. */
+const uint8_t* dm_mesh_imported_picture(const DmScene* scene, DmMeshId mesh_id, uint32_t picture, size_t* out_len);
+uint32_t dm_mesh_imported_picture_name(const DmScene* scene, DmMeshId mesh_id, uint32_t picture, uint8_t* out_utf8, uint32_t cap);
+/* Call this once they have been read. Pictures shared with other meshes of the file stay for those. */
+void dm_mesh_forget_imported_materials(DmScene* scene, DmMeshId mesh_id);
+
 uint8_t* dm_image_decode_png_rgba8(const uint8_t* png_bytes, size_t png_len, uint32_t* out_width, uint32_t* out_height, size_t* out_byte_len);
 float* dm_image_decode_png_rgba32f(const uint8_t* png_bytes, size_t png_len, uint32_t srgb_to_linear, uint32_t* out_width, uint32_t* out_height, size_t* out_float_len);
 void dm_floats_free(float* ptr, size_t float_len);

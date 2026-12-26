@@ -10,6 +10,7 @@ use std::collections::HashMap;
 
 use crate::attr::{AttrColumn, AttrDomain, AttributeStore, semantic};
 use crate::bitset::BitSet;
+use crate::own_normals;
 use crate::topology::{HalfEdgeMesh, NONE};
 
 /// Which old elements make up each new one, and by how much.
@@ -375,6 +376,7 @@ impl Origins {
                     AttrDomain::Vertex => self.vertices.column(column),
                     AttrDomain::Edge => self.edges.column(column),
                     AttrDomain::Face => self.faces.column(column),
+                    AttrDomain::Corner if name == semantic::OWN_NORMAL => self.own_normals(column, old, new),
                     AttrDomain::Corner if by_triangle(name, column.len()) => triangle_corners().column(column),
                     AttrDomain::Corner => self.corners.column(column),
                     AttrDomain::Mesh => column.clone(),
@@ -398,6 +400,17 @@ impl Origins {
             uv_pinned: self.corners.bits(&attrs.uv_pinned),
             mask_disabled: attrs.mask_disabled,
         }
+    }
+
+    /// Triangles that are the same in both meshes keep the normals that they came with. The others get none.
+    fn own_normals(&self, column: &AttrColumn, old: &Faces<'_>, new: &Faces<'_>) -> AttrColumn {
+        let AttrColumn::U32(codes) = column else { return column.clone() };
+        let was = |v: u32| match self.vertices.of(v as usize) {
+            [(vertex, _)] => *vertex,
+            _ => NONE,
+        };
+        let from = own_normals::same_triangles(old.tri_indices, |v| v, new.tri_indices, was);
+        AttrColumn::U32(from.into_iter().map(|corner| codes.get(corner as usize).copied().unwrap_or(0)).collect())
     }
 
     /// The mix of [`Self::corners`], by corner of a triangle on both sides.

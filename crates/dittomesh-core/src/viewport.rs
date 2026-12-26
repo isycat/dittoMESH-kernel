@@ -14,6 +14,7 @@
 
 use crate::edit::collect_selected_vertices;
 use crate::edit_history::MeshExtras;
+use crate::own_normals;
 use crate::pbvh::RayHit;
 use crate::pool::parallel_for;
 use crate::scene::{Mesh, Scene};
@@ -290,6 +291,8 @@ pub struct SurfaceRenderCache {
     /// Intrusive per-mesh-vertex linked list into `self.vertices` for O(touched) UV-seamed & Edit-mode updates.
     vert_to_render_head: Vec<u32>,
     vert_to_render_next: Vec<u32>,
+    /// The normals of its own of every triangle corner, see [`crate::own_normals`]. Empty without any.
+    own_normals: Vec<u32>,
     /// Lazy CSR adjacency for O(touched) Edit-mode split-normal recomputation (`normal_group -> tris/verts`).
     group_tri_offsets: Vec<u32>,
     group_tris: Vec<u32>,
@@ -939,7 +942,7 @@ impl SurfaceRenderCache {
         true
     }
 
-    fn sync_changes(&mut self, mesh: &mut Mesh) {
+    pub(crate) fn sync_changes(&mut self, mesh: &mut Mesh) {
         mesh.sync_moonshine_render_buffer();
         let ggen = mesh.dirty.geometry_generation;
         let tgen = mesh.dirty.topology_generation;
@@ -1118,7 +1121,7 @@ impl SurfaceRenderCache {
                     dst.snorm8_tangent = s.snorm8_tangent;
                     dst.unorm8_color = s.unorm8_color;
                 }
-                recompute_split_normals(&mut self.vertices, &self.tri_indices, &self.normal_groups, self.normal_group_count);
+                recompute_split_normals(&mut self.vertices, &self.tri_indices, &self.own_normals, &self.normal_groups, self.normal_group_count);
                 self.creases_kept = true;
             }
             self.dirty_render_full = true;
@@ -1184,6 +1187,7 @@ impl SurfaceRenderCache {
             self.tri_indices.clear();
             self.vert_to_render_head.clear();
             self.vert_to_render_next.clear();
+            self.own_normals.clear();
             self.group_tri_offsets.clear();
             self.group_tris.clear();
             self.group_vert_offsets.clear();
@@ -1262,6 +1266,9 @@ impl SurfaceRenderCache {
                     Vec::new()
                 };
                 let corner_normals = edit_corner_normals(mesh);
+                if !uses_vertex_normals(mesh) {
+                    self.own_normals.extend_from_slice(own_normals::codes(&mesh.geom, &mesh.attrs).unwrap_or_default());
+                }
                 let mut map: std::collections::HashMap<(u32, u32, u32, u32), u32> =
                     std::collections::HashMap::with_capacity(vc + vc / 2);
                 let mut ngroup_map: std::collections::HashMap<(u32, u32), u32> =
@@ -1504,6 +1511,17 @@ impl SurfaceRenderCache {
                 let v0 = self.vertices[self.tri_indices[b] as usize];
                 let v1 = self.vertices[self.tri_indices[b + 1] as usize];
                 let v2 = self.vertices[self.tri_indices[b + 2] as usize];
+                if !self.own_normals.is_empty() {
+                    let corner = (0..3).find(|&k| {
+                        let rv = self.tri_indices[b + k];
+                        g == if use_groups { self.normal_groups[rv as usize] } else { rv }
+                    });
+                    let own = corner.and_then(|k| own_corner_normal(&self.own_normals, b, k, [v0, v1, v2]));
+                    if let Some([x, y, z]) = own {
+                        (ax, ay, az) = (ax + x, ay + y, az + z);
+                        continue;
+                    }
+                }
                 let e1x = v1.px - v0.px;
                 let e1y = v1.py - v0.py;
                 let e1z = v1.pz - v0.pz;
@@ -1704,18 +1722,43 @@ fn compute_auto_smooth_corner_normals(
     out
 }
 
+/// The normal of its own of corner `k` of the triangle whose corners start at `first`, as long as twice its area.
+#[inline]
+fn own_corner_normal(own_normals: &[u32], first: usize, k: usize, tri: [crate::zig_ffi::MoonshineVertex48; 3]) -> Option<[f32; 3]> {
+    let code = *own_normals.get(first + k)?;
+    own_normals::weighted_normal(code, [0, 1, 2].map(|step| tri[(k + step) % 3]).map(|v| [v.px, v.py, v.pz]))
+}
+
+pub(crate) fn unpack_oct_normal(packed: u32) -> [f32; 3] {
+    let part = |bits: u32| f32::from(bits as u16 as i16) / 32767.0;
+    let (mut x, mut z) = (part(packed), part(packed >> 16));
+    let y = 1.0 - x.abs() - z.abs();
+    if y < 0.0 {
+        (x, z) = ((1.0 - z.abs()).copysign(x), (1.0 - x.abs()).copysign(z));
+    }
+    let length = (x * x + y * y + z * z).sqrt();
+    [x, y, z].map(|c| c / length)
+}
+
+impl Mesh {
+    /// The unit normal of every triangle corner as the mesh is shaded outside sculpt mode.
+    pub fn shown_corner_normals(&self) -> Vec<[f32; 3]> {
+        edit_corner_normals(self).into_iter().map(unpack_oct_normal).collect()
+    }
+}
+
+/// Whether the shading takes the normals of the vertices as they are.
+fn uses_vertex_normals(mesh: &Mesh) -> bool {
+    let set = mesh.attrs.get_u32(crate::attr::AttrDomain::Mesh, "use_custom_normals").and_then(|c| c.first().copied()).unwrap_or(0) != 0;
+    set && mesh.geom.nx.len() >= mesh.geom.vertex_count()
+}
+
 /// The packed normal of every triangle corner of a mesh outside sculpt mode.
 fn edit_corner_normals(mesh: &Mesh) -> Vec<u32> {
     use crate::attr::AttrDomain;
     let geom = &mesh.geom;
     let vc = geom.vertex_count();
-    let use_custom = mesh
-        .attrs
-        .get_u32(AttrDomain::Mesh, "use_custom_normals")
-        .and_then(|c| c.first().copied())
-        .unwrap_or(0)
-        != 0;
-    if use_custom && geom.nx.len() >= vc {
+    if uses_vertex_normals(mesh) {
         return geom
             .tri_indices
             .iter()
@@ -1735,7 +1778,12 @@ fn edit_corner_normals(mesh: &Mesh) -> Vec<u32> {
         .and_then(|c| c.first().copied())
         .unwrap_or(0.70710678);
     let face_smooth = mesh.attrs.get_u32(AttrDomain::Face, "face_smooth");
-    compute_auto_smooth_corner_normals(
+    let own = own_normals::read(geom, &mesh.attrs);
+    let packed = |n: &[f32; 3]| (*n != [0.0; 3]).then(|| pack_oct_normal(n[0], n[1], n[2]));
+    if let Some(all) = own.as_ref().and_then(|own| own.iter().map(packed).collect()) {
+        return all;
+    }
+    let mut shaded = compute_auto_smooth_corner_normals(
         &geom.px,
         &geom.py,
         &geom.pz,
@@ -1744,13 +1792,18 @@ fn edit_corner_normals(mesh: &Mesh) -> Vec<u32> {
         face_smooth,
         vc,
         crease_cos,
-    )
+    );
+    for (shaded, own) in shaded.iter_mut().zip(own.iter().flatten()) {
+        *shaded = packed(own).unwrap_or(*shaded);
+    }
+    shaded
 }
 
 /// Fast O(V + T) normal recomputation preserving hard auto-smooth creases while keeping smooth UV seams welded.
 fn recompute_split_normals(
     verts: &mut [crate::zig_ffi::MoonshineVertex48],
     tri_indices: &[u32],
+    own_normals: &[u32],
     normal_groups: &[u32],
     group_count: usize,
 ) {
@@ -1758,7 +1811,7 @@ fn recompute_split_normals(
     let use_groups = normal_groups.len() == n && group_count > 0;
     let accum_len = if use_groups { group_count } else { n };
     let mut accum = vec![[0.0f32; 3]; accum_len];
-    for tri in tri_indices.chunks_exact(3) {
+    for (t, tri) in tri_indices.chunks_exact(3).enumerate() {
         let i0 = tri[0] as usize;
         let i1 = tri[1] as usize;
         let i2 = tri[2] as usize;
@@ -1777,12 +1830,13 @@ fn recompute_split_normals(
         let cx = e1y * e2z - e1z * e2y;
         let cy = e1z * e2x - e1x * e2z;
         let cz = e1x * e2y - e1y * e2x;
-        for idx in [i0, i1, i2] {
+        for (k, idx) in [i0, i1, i2].into_iter().enumerate() {
             let g = if use_groups { normal_groups[idx] as usize } else { idx };
             if g < accum_len {
-                accum[g][0] += cx;
-                accum[g][1] += cy;
-                accum[g][2] += cz;
+                let [x, y, z] = own_corner_normal(own_normals, t * 3, k, [v0, v1, v2]).unwrap_or([cx, cy, cz]);
+                accum[g][0] += x;
+                accum[g][1] += y;
+                accum[g][2] += z;
             }
         }
     }
@@ -3106,7 +3160,7 @@ mod surface_cache_tests {
 
         // Compare incremental split normals against a fresh full recompute_split_normals!
         let mut reference = sc.vertices.clone();
-        recompute_split_normals(&mut reference, &sc.tri_indices, &sc.normal_groups, sc.normal_group_count);
+        recompute_split_normals(&mut reference, &sc.tri_indices, &[], &sc.normal_groups, sc.normal_group_count);
         for (i, (got, want)) in sc.vertices.iter().zip(reference.iter()).enumerate() {
             assert_eq!(got.px.to_bits(), want.px.to_bits(), "px mismatch at render vert {i}");
             assert_eq!(got.py.to_bits(), want.py.to_bits(), "py mismatch at render vert {i}");

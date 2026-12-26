@@ -10,6 +10,7 @@ use crate::attr::{AttrColumn, AttrDomain, AttributeStore, semantic};
 use crate::bitset::BitSet;
 use crate::data_transfer::closest_point_on_triangle;
 use crate::geometry::GeometryStore;
+use crate::own_normals;
 use crate::pool::parallel_for;
 use crate::scene::triangle_uvs;
 use crate::topology::{HalfEdgeMesh, NONE};
@@ -36,6 +37,7 @@ pub(crate) struct Carry {
     /// The old edges that have a flag or a value: both ends and the number.
     edges: Vec<(u32, u32, u32)>,
     corners: Option<OldCorners>,
+    own_normals: Option<own_normals::Before>,
 }
 
 /// The old triangles and what their corners hold.
@@ -91,6 +93,7 @@ impl Carry {
             welded: None,
             edges: Vec::new(),
             corners: None,
+            own_normals: None,
         };
         if !active {
             return carry;
@@ -110,6 +113,7 @@ impl Carry {
                 .map(|e| (topo.edge_v0[e as usize], topo.edge_v1[e as usize], e))
                 .collect();
         }
+        carry.own_normals = own_normals::Before::of(geom, attrs);
         carry.corners = OldCorners::of(geom, topo, attrs, welds, face_slots);
         carry
     }
@@ -289,6 +293,28 @@ impl Carry {
             self.carry_edges(topo, old_edges, attrs);
         }
         self.carry_corners(geom, welded.as_ref(), attrs);
+        self.carry_own_normals(geom, attrs);
+    }
+
+    /// Triangles that are still there keep the normals that they came with. So do those of a face that is only cut
+    /// into triangles another way.
+    fn carry_own_normals(&self, geom: &GeometryStore, attrs: &mut AttributeStore) {
+        let Some(before) = &self.own_normals else { return };
+        let whole = |v: u32| self.verts[v as usize];
+        let was = |v: u32| if whole(v) & BLEND == 0 { whole(v) } else { NONE };
+        let recut = |t: usize| {
+            let old = self.corners.as_ref()?;
+            let from = *self.faces.get(*geom.tri_to_face.get(t)? as usize)?;
+            let corner_at = |v: u32| old.tris_of(from).iter().flat_map(|&t| t * 3..t * 3 + 3).find(|&corner| old.tris[corner as usize] == v);
+            let places = [0, 1, 2].map(|k| corner_at(was(geom.tri_indices[t * 3 + k])).unwrap_or(NONE));
+            // The sides of an extrusion have the same old vertex twice.
+            let [a, b, c] = places;
+            (!places.contains(&NONE) && a != b && b != c && c != a).then_some(places)
+        };
+        match &self.welded {
+            Some(new_of) => before.hand_on(geom, attrs, |v| new_of[v as usize], |v| v, |_| None),
+            None => before.hand_on(geom, attrs, |v| v, was, recut),
+        }
     }
 
     /// Corner values must not mix pieces of the UV layout, so a face only draws on those of the
@@ -531,13 +557,15 @@ impl OldCorners {
         let mut columns: Vec<(String, AttrColumn)> = attrs
             .columns
             .iter()
-            .filter(|((domain, name), column)| *domain == AttrDomain::Corner && name != semantic::UV0 && column.len() == corner_count)
+            .filter(|((domain, name), column)| {
+                *domain == AttrDomain::Corner && ![semantic::UV0, semantic::OWN_NORMAL].contains(&name.as_str()) && column.len() == corner_count
+            })
             .map(|((_, name), column)| (name.clone(), column.clone()))
             .collect();
         if attrs.uv0_corner().is_some() || (welds && attrs.uv0_vertex().is_some()) {
             columns.push((semantic::UV0.to_string(), AttrColumn::Vec2(triangle_uvs(geom, topo, attrs))));
         }
-        if columns.is_empty() && !welds {
+        if columns.is_empty() && !welds && own_normals::codes(geom, attrs).is_none() {
             return None;
         }
         let face_of = |t: usize| geom.tri_to_face.get(t).copied().unwrap_or(t as u32) as usize;

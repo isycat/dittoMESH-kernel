@@ -1,6 +1,6 @@
 //! Writes a mesh and its skeleton as an FBX scene: the settings of the file, its objects and how they are connected.
 
-use super::{FBX_BIN_MAGIC, FbxNode, FbxProp, fbx_text, fbx_write_node};
+use super::{FBX_BIN_MAGIC, FbxNode, FbxProp, ShownNormals, fbx_text, fbx_write_node};
 use crate::attr::{AttrColumn, AttrDomain, semantic};
 use crate::rigging::Skeleton;
 use crate::scene::Mesh;
@@ -119,9 +119,11 @@ fn geometry(mesh: &Mesh) -> FbxNode {
         children.push(node(kind, vec![FbxProp::I32(0)], parts));
         layer.push(node("LayerElement", Vec::new(), vec![word("Type", kind), number("TypedIndex", 0)]));
     };
-    if [&g.nx, &g.ny, &g.nz].iter().all(|n| n.len() == vertices) {
-        add("LayerElementNormal", 101, "ByVertice", "Direct", "", vec![floats("Normals", points(&g.nx, &g.ny, &g.nz))]);
-    }
+    let (by, normals) = match super::shown_normals(mesh) {
+        ShownNormals::OfVertices(normals) => ("ByVertice", normals),
+        ShownNormals::OfCorners(normals) => ("ByPolygonVertex", normals),
+    };
+    add("LayerElementNormal", 101, by, "Direct", "", vec![floats("Normals", normals.iter().flat_map(|n| n.map(f64::from)).collect())]);
     let flat = |uvs: &[[f32; 2]]| uvs.iter().flat_map(|uv| uv.map(f64::from)).collect();
     if let Some(uvs) = mesh.attrs.uv0_corner().filter(|u| u.len() == triangles * 3) {
         let index = (0..uvs.len() as i32).collect();
