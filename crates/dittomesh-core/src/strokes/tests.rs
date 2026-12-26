@@ -43,22 +43,25 @@ fn stamps(brush: &StrokeBrush, stroke: &Stroke) -> Vec<Stamp> {
 
 /// A ball with a radius of 1. Its front, towards +z, is in the middle of the texture.
 fn ball() -> PaintSurface {
-    const ROWS: usize = 64;
-    let place = |i: usize| ((i % (ROWS + 1)) as f32 / ROWS as f32, (i / (ROWS + 1)) as f32 / ROWS as f32);
+    ball_of(64)
+}
+
+fn ball_of(rows: usize) -> PaintSurface {
+    let place = |i: usize| ((i % (rows + 1)) as f32 / rows as f32, (i / (rows + 1)) as f32 / rows as f32);
     let position = |i: usize| {
         let (u, v) = place(i);
         let (around, up) = ((u - 0.5) * std::f32::consts::TAU, (v - 0.5) * std::f32::consts::PI);
         [up.cos() * around.sin(), up.sin(), up.cos() * around.cos()]
     };
-    let corners: Vec<usize> = (0..ROWS * ROWS)
+    let corners: Vec<usize> = (0..rows * rows)
         .flat_map(|q| {
-            let a = q / ROWS * (ROWS + 1) + q % ROWS;
-            [a, a + 1, a + ROWS + 2, a, a + ROWS + 2, a + ROWS + 1]
+            let a = q / rows * (rows + 1) + q % rows;
+            [a, a + 1, a + rows + 2, a, a + rows + 2, a + rows + 1]
         })
         .collect();
     let positions: Vec<V3> = corners.iter().map(|&i| position(i)).collect();
     let uvs = corners.iter().map(|&i| place(i).into()).collect();
-    PaintSurface::new(positions.clone(), positions, uvs, vec![0; ROWS * ROWS * 2])
+    PaintSurface::new(positions.clone(), positions, uvs, vec![0; rows * rows * 2])
 }
 
 fn close(expected: f32, found: f32, by: f32) {
@@ -196,16 +199,20 @@ fn stamps_come_down_along_a_slanted_view() {
 /// The stamps of a stroke from one place to another on a square, seen straight on, as in the measured rows.
 fn row_of(from: f32, to: f32, pressure: &[f32], change: impl FnOnce(&mut StrokeBrush)) -> Vec<Stamp> {
     let view = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.285_714, 0.0, -1.70199, 1.0];
-    row_seen(view, [[from, 0.0], [to, 0.0]], pressure, change)
+    row_on_square(view, [[from, 0.0], [to, 0.0]], pressure, change)
 }
 
-fn row_seen(view: [f32; 16], ends: [[f32; 2]; 2], pressure: &[f32], change: impl FnOnce(&mut StrokeBrush)) -> Vec<Stamp> {
+fn row_on_square(view: [f32; 16], ends: [[f32; 2]; 2], pressure: &[f32], change: impl FnOnce(&mut StrokeBrush)) -> Vec<Stamp> {
     let corners = [[-1.0f32, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]];
     let uvs = corners.map(|[x, y]| [(x + 1.0) / 2.0, (y + 1.0) / 2.0]).to_vec();
     let surface = PaintSurface::new(corners.map(|[x, y]| [x, y, 0.0]).to_vec(), vec![[0.0, 0.0, 1.0]; 6], uvs, vec![0; 2]);
+    row_seen(&surface, view, ends.map(|[x, y]| [x, y, 0.0]), pressure, change)
+}
+
+fn row_seen(surface: &PaintSurface, view: [f32; 16], ends: [V3; 2], pressure: &[f32], change: impl FnOnce(&mut StrokeBrush)) -> Vec<Stamp> {
     let zoom = 2.144_506_9;
-    let seen = |[x, y]: [f32; 2]| {
-        let [across, up, back] = std::array::from_fn(|k| x * view[k] + y * view[4 + k] + view[12 + k]);
+    let seen = |[x, y, z]: V3| {
+        let [across, up, back] = std::array::from_fn(|k| x * view[k] + y * view[4 + k] + z * view[8 + k] + view[12 + k]);
         [across, up].map(|way| (way * zoom / -back + 1.0) / 2.0)
     };
     let [[from_x, from_y], [to_x, to_y]] = ends.map(seen);
@@ -220,7 +227,7 @@ fn row_seen(view: [f32; 16], ends: [[f32; 2]; 2], pressure: &[f32], change: impl
     change(&mut brush);
     let mut stamps = Vec::new();
     let stroke = Stroke { points: vec![[from_x, from_y, 0.0], [to_x, to_y, 1.0]], view: Some(view), ..stroke(pressure) };
-    stamps_of(&Ground::Model { surface: &surface, camera }, &brush, &stroke, |stamp| stamps.push(stamp));
+    stamps_of(&Ground::Model { surface, camera }, &brush, &stroke, |stamp| stamps.push(stamp));
     stamps
 }
 
@@ -232,7 +239,7 @@ fn steps_are_short_where_the_surface_comes_nearer() {
         -0.783_326_9, 0.0, 0.621_61, 0.0, 0.177_602_84, 0.0, -2.276_192_4, 1.0,
     ];
     let start = -0.642_857_1;
-    let found = row_seen(view, [[start, 0.357_142_9], [0.071_428_6, 0.357_142_9]], &[], |brush| (brush.size, brush.spacing) = (0.03, 1.5));
+    let found = row_on_square(view, [[start, 0.357_142_9], [0.071_428_6, 0.357_142_9]], &[], |brush| (brush.size, brush.spacing) = (0.03, 1.5));
     let measured = [
         0.0, 0.044818, 0.089597, 0.134289, 0.178954, 0.223696, 0.268418, 0.313071, 0.357838, 0.402496, 0.447098, 0.491823, 0.53661, 0.581385,
         0.626032, 0.670717,
@@ -240,6 +247,31 @@ fn steps_are_short_where_the_surface_comes_nearer() {
     assert_eq!(measured.len(), found.len());
     // Even steps of 0.045 would be 0.0043 too far at the end.
     measured.iter().zip(&found).for_each(|(place, stamp)| close(*place, stamp.center[0] - start, 7e-4));
+}
+
+#[test]
+fn steps_follow_the_plane_that_touches_a_ball() {
+    let ball = ball_of(96);
+    let view = |side: f32| [side, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, side, 0.0, 0.0, 0.0, -4.0, 1.0];
+    let distances = |side: f32, ends: [V3; 2]| -> Vec<f32> {
+        let found = row_seen(&ball, view(side), ends, &[], |brush| (brush.size, brush.spacing) = (0.08, 1.5));
+        found.windows(2).map(|pair| length(sub(pair[1].center, pair[0].center))).collect()
+    };
+    let alike = |expected: &[f32], found: &[f32]| {
+        assert_eq!(expected.len(), found.len());
+        expected.iter().zip(found).for_each(|(one, other)| close(*one, *other, 2e-3));
+    };
+    alike(&[0.1167, 0.1182, 0.1196, 0.1215, 0.1228], &distances(-1.0, [[0.3, 0.1, -0.9487], [-0.3, 0.1, -0.9487]]));
+    let mut across = distances(1.0, [[-0.8, -0.3, 0.5196], [0.8, 0.3, 0.5196]]);
+    alike(&[0.1037, 0.1083, 0.1081, 0.112, 0.1128, 0.1145, 0.116, 0.1173], &across[..8]);
+    across.reverse();
+    alike(&[0.1415, 0.1344, 0.1311, 0.1277, 0.1257, 0.1235, 0.1223], &across[..7]);
+    // The path ends beside the ball. Close to its outline, a step on the plane is a long way on the surface.
+    let outwards = distances(1.0, [[0.0, 0.2, 1.0], [1.5, 0.2, 1.0]]);
+    alike(&[0.1205, 0.1225, 0.1243, 0.1265, 0.1288, 0.1322, 0.1368], &outwards[..7]);
+    close(0.1477, outwards[7], 3e-3);
+    // The last measured step, 0.2108 further and almost on the outline, ends just beside this ball.
+    assert!((8..=9).contains(&outwards.len()));
 }
 
 #[test]
@@ -303,12 +335,12 @@ fn a_stroke_in_a_view_lands_on_the_model_and_its_mirror_image_on_the_other_side(
 
 #[test]
 fn no_texel_that_a_stamp_can_paint_is_left_out() {
-    let surface = ball();
+    let surface = ball_of(24);
     let owned = Owned::of(&surface, None, (PIXELS, PIXELS), (1, 1));
     let everywhere = ([0; 2], [PIXELS as i32 - 1; 2]);
     let mut painted = 0;
     for (seed, laying) in [TipLaying::Wrapped, TipLaying::Tangent, TipLaying::View].into_iter().enumerate() {
-        let brush = StrokeBrush { size_space: SizeSpace::Model, size: 0.3, rotation: 0.4, laying, ..brush(BrushTip::round(0.0)) };
+        let brush = StrokeBrush { size_space: SizeSpace::Model, size: 0.3, spacing: 0.5, rotation: 0.4, laying, ..brush(BrushTip::round(0.0)) };
         let tip = TipShape::of(&brush.tip);
         let stroke = Stroke { points: vec![[0.42, 0.45, 0.0], [0.6, 0.57, 1.0]], pressure: Vec::new(), view: Some(front_view(None)), seed: seed as u32 };
         let camera = crate::strokes::StrokeCamera::of(&front_view(None), false).unwrap();

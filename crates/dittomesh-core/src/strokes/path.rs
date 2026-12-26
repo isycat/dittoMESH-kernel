@@ -2,27 +2,21 @@
 
 use super::camera::StrokeCamera;
 use super::surface::{PaintSurface, SurfaceHit};
-use super::{SizeSpace, Stroke, StrokeBrush, TipLaying, V3, add, cross, dot, length, scaled, sub, unit};
+use super::{SizeSpace, Stroke, StrokeBrush, TipLaying, V3, add, cross, dot, scaled, sub, unit};
 use crate::steady_math::{HALF_TURN, cos, ln, sin_cos};
 
 const MAX_STAMPS: usize = 200_000;
-const MAX_PIECES: usize = 256;
-/// How long a straight piece of the path may be, in parts of the brush's width and of the size of the model.
-const PIECE: f32 = 0.25;
-const SHORTEST_PIECE: f32 = 1e-4;
+/// The least way between two stamps, in parts of the size of the model.
+const SHORTEST_WAY: f32 = 1e-7;
 /// Flat stamps are at their full strength no deeper than this, in half widths.
 const DEEPEST_SLACK: f32 = 0.0093;
-/// The same in parts of the view, where the stroke is beside the model.
-const PIECE_OF_VIEW: f32 = 0.0125;
 /// The least way between two stamps, as a part of the usual one, so that the smallest stamps don't hold up the stroke.
 const SHORTEST_STEP: f32 = 1e-3;
 /// Where there is no surface or no pressure for a stamp, the next try is this much of the view further.
 const RETRY: f32 = 0.05;
 /// The most by which the view may change a step.
 const MOST_CHANGE: f32 = 0.25;
-/// How well the way to a stamp must fit, as a part of it.
-const WAY_TOLERANCE: f32 = 1e-4;
-/// Stamps are not laid along a view that is more slanted than this cosine.
+/// Views that are more slanted than this cosine count as if they weren't: no stamp is laid along them, and no step gets longer.
 const LEAST_ALONG: f32 = 0.05;
 /// How much of a step may be missing before the last stamp.
 const END_TOLERANCE: f32 = 1e-3;
@@ -95,6 +89,14 @@ impl Ground<'_> {
         }
     }
 
+    /// Where `place` is seen, from 0 to 1 across and up. Nothing if it can't be.
+    fn seen_at(&self, place: V3) -> Option<[f32; 2]> {
+        match self {
+            Self::Model { camera, .. } => camera.seen_at(place),
+            Self::Texture { .. } => Some([place[0], place[1]]),
+        }
+    }
+
     /// How wide the ground is that can be seen at the depth of `place`.
     fn view_width_at(&self, place: V3) -> f32 {
         match self {
@@ -114,10 +116,10 @@ impl Ground<'_> {
         step * (1.0 + change.clamp(-MOST_CHANGE, MOST_CHANGE))
     }
 
-    fn shortest_piece(&self) -> f32 {
+    fn shortest_way(&self) -> f32 {
         match self {
-            Self::Model { surface, .. } => SHORTEST_PIECE * surface.radius(),
-            Self::Texture { .. } => SHORTEST_PIECE,
+            Self::Model { surface, .. } => SHORTEST_WAY * surface.radius(),
+            Self::Texture { .. } => SHORTEST_WAY,
         }
     }
 
@@ -205,8 +207,22 @@ struct Walker<'a, F> {
     /// The way left until the next try after one that set no stamp, in the view. Nothing while the stroke is under way.
     until_try: Option<f32>,
     last_step: f32,
-    last_hit: Option<SurfaceHit>,
+    foot: Foot,
     stamp: F,
+}
+
+/// Where the way to the next stamp begins: at the last stamp, or at the last corner of the path after it.
+#[derive(Clone, Copy)]
+struct Foot {
+    place: V3,
+    /// Of the plane that touches the model there.
+    normal: V3,
+}
+
+impl Foot {
+    fn at(hit: &SurfaceHit) -> Self {
+        Self { place: hit.position, normal: hit.normal }
+    }
 }
 
 /// Gives `stamp` the stamps of a stroke, in order.
@@ -214,12 +230,12 @@ pub fn stamps_of(ground: &Ground, brush: &StrokeBrush, stroke: &Stroke, stamp: i
     let mut pressure: Vec<[f32; 2]> = stroke.pressure.iter().copied().filter(|moment| moment.iter().all(|n| n.is_finite())).collect();
     pressure.sort_by(|a, b| a[0].total_cmp(&b[0]));
     let random = SteadyRandom::new(stroke.seed);
-    let mut walker =
-        Walker { ground, brush, pressure, random, stamps: 0, until_next: 0.0, until_try: Some(0.0), last_step: 0.0, last_hit: None, stamp };
+    let foot = Foot { place: [0.0; 3], normal: [0.0; 3] };
+    let mut walker = Walker { ground, brush, pressure, random, stamps: 0, until_next: 0.0, until_try: Some(0.0), last_step: 0.0, foot, stamp };
     let points: Vec<ViewPoint> = stroke.points.iter().copied().filter(|point| point.iter().all(|n| n.is_finite())).collect();
     let mut last = None;
     for pair in points.windows(2).filter(|pair| distance(pair[0], pair[1]) > 0.0) {
-        let mut leg = Leg::of(&walker, pair[0], pair[1]);
+        let mut leg = Leg::of(&mut walker, pair[0], pair[1]);
         while walker.stamps < MAX_STAMPS && leg.go_on(&mut walker) {
             leg.try_at(&mut walker);
         }
@@ -230,150 +246,98 @@ pub fn stamps_of(ground: &Ground, brush: &StrokeBrush, stroke: &Stroke, stamp: i
     let is_due = if walker.until_try.is_none() { walker.until_next <= walker.last_step * END_TOLERANCE } else { last.is_none() };
     if is_due && walker.stamps < MAX_STAMPS {
         if let Some(hit) = ground.hit(end[0], end[1]) {
-            walker.place(&hit, last.map_or([0.0; 3], |leg| leg.direction(ground)), end[2]);
+            walker.place(&hit, last.map_or([0.0; 3], |leg| leg.direction), end[2]);
         }
     }
 }
 
-/// The straight way in the view from one point of the path to the next, in pieces that are short enough to follow the surface.
+/// The straight way in the view from one point of the path to the next.
 struct Leg {
     from: ViewPoint,
     to: ViewPoint,
-    count: usize,
-    /// What lies between the pieces, as far as it was looked for.
-    hits: Vec<Option<Option<SurfaceHit>>>,
+    direction: V3,
     /// How far the leg goes, counted across or up the view, whichever is more.
     in_view: f32,
-    /// Where on the leg the stroke has got to, in pieces.
-    piece: usize,
+    /// Where on the leg the stroke has got to, from 0 to 1.
     part: f32,
 }
 
 impl Leg {
-    fn of<F>(walker: &Walker<F>, from: ViewPoint, to: ViewPoint) -> Self {
-        let count = Self::pieces(walker, from, to);
-        let in_view = (to[0] - from[0]).abs().max((to[1] - from[1]).abs());
-        Self { from, to, count, hits: vec![None; count + 1], in_view, piece: 0, part: 0.0 }
-    }
-
-    fn pieces<F>(walker: &Walker<F>, from: ViewPoint, to: ViewPoint) -> usize {
-        if walker.ground.is_texture() {
-            return 1;
+    fn of<F>(walker: &mut Walker<F>, from: ViewPoint, to: ViewPoint) -> Self {
+        let ground = walker.ground;
+        // Beside the model the stroke stays on the plane where it was.
+        if walker.until_try.is_none() {
+            walker.foot = ground.hit(from[0], from[1]).map_or(walker.foot, |hit| Foot::at(&hit));
         }
-        let ends = walker.ground.hit(from[0], from[1]).zip(walker.ground.hit(to[0], to[1]));
-        let count = ends.map_or(distance(from, to) / PIECE_OF_VIEW, |(start, end)| {
-            let piece = (walker.ground.width_of(walker.brush, &start) * PIECE).max(walker.ground.shortest_piece());
-            length(sub(end.position, start.position)) / piece
-        });
-        (count.ceil() as usize).clamp(1, MAX_PIECES)
-    }
-
-    fn direction(&self, ground: &Ground) -> V3 {
         let [right, up, _] = ground.axes();
-        add(scaled(right, self.to[0] - self.from[0]), scaled(up, self.to[1] - self.from[1]))
-    }
-
-    fn point(&self, index: usize, part: f32) -> ViewPoint {
-        towards(self.from, self.to, (index as f32 + part) / self.count as f32)
-    }
-
-    fn hit(&mut self, ground: &Ground, index: usize) -> Option<SurfaceHit> {
-        let point = self.point(index, 0.0);
-        *self.hits[index].get_or_insert_with(|| ground.hit(point[0], point[1]))
-    }
-
-    /// The places on the surface where a piece begins and ends.
-    fn ends(&mut self, ground: &Ground, index: usize) -> [Option<V3>; 2] {
-        [index, index + 1].map(|at| self.hit(ground, at).map(|hit| hit.position))
+        let (across_view, up_view) = (to[0] - from[0], to[1] - from[1]);
+        let direction = add(scaled(right, across_view), scaled(up, up_view));
+        Self { from, to, direction, in_view: across_view.abs().max(up_view.abs()), part: 0.0 }
     }
 
     /// Goes to the next stamp, or to the next try for one. False if that is after this leg.
     fn go_on<F>(&mut self, walker: &mut Walker<F>) -> bool {
         match walker.until_try {
             Some(left) => self.skip(walker, left),
-            None => self.follow_surface(walker),
+            None => self.step(walker),
         }
     }
 
     fn skip<F>(&mut self, walker: &mut Walker<F>, left: f32) -> bool {
-        let count = self.count as f32;
-        let now = (self.piece as f32 + self.part) / count;
-        let next = now + left / self.in_view;
+        let next = self.part + left / self.in_view;
         if next > 1.0 {
-            walker.until_try = Some(left - (1.0 - now) * self.in_view);
+            walker.until_try = Some(left - (1.0 - self.part) * self.in_view);
             return false;
         }
-        let place = next * count;
-        self.piece = (place as usize).min(self.count - 1);
-        self.part = place - self.piece as f32;
+        self.part = next;
         true
     }
 
-    fn follow_surface<F>(&mut self, walker: &mut Walker<F>) -> bool {
-        loop {
-            let whole = self.length_of(walker, self.piece);
-            let left = whole * (1.0 - self.part);
-            if walker.until_next <= left {
-                if whole > 0.0 {
-                    self.part = (self.part + walker.until_next / whole).min(1.0);
-                }
-                return true;
-            }
-            walker.until_next -= left;
-            if self.piece == self.count - 1 {
-                return false;
-            }
-            self.piece += 1;
-            self.part = 0.0;
+    /// Painting programs step along the plane that touches the surface at the last stamp, and take what is seen behind the place where
+    /// that ends.
+    fn step<F>(&mut self, walker: &mut Walker<F>) -> bool {
+        let (ground, foot) = (walker.ground, walker.foot);
+        let way = self.way_from(ground, foot);
+        let next = add(foot.place, scaled(way, walker.until_next));
+        let reached = self.part_at(ground, next).max(self.part);
+        if reached <= 1.0 {
+            self.part = reached;
+            return true;
         }
+        // Things further away look smaller, so the end of the leg isn't at the same part of the way on the plane as in the view.
+        let before = (1.0 - self.part) * ground.view_width_at(foot.place);
+        let after = (reached - 1.0) * ground.view_width_at(next);
+        let done = if before + after > 0.0 { before / (before + after) } else { 1.0 };
+        walker.foot.place = add(foot.place, scaled(way, walker.until_next * done));
+        walker.until_next *= 1.0 - done;
+        false
     }
 
-    fn length_of<F>(&mut self, walker: &Walker<F>, index: usize) -> f32 {
-        if let [Some(start), Some(end)] = self.ends(walker.ground, index) {
-            return length(sub(end, start));
-        }
-        // Beside the model it goes on at the depth where it was.
-        let width = walker.last_hit.map_or(0.0, |hit| walker.ground.view_width_at(hit.position));
-        distance(self.point(index, 0.0), self.point(index + 1, 0.0)) * width
+    /// The direction of the leg along the plane at `from`.
+    fn way_from(&self, ground: &Ground, from: Foot) -> V3 {
+        let eye = ground.towards_eye(from.place);
+        unit(sub(self.direction, scaled(eye, dot(self.direction, from.normal) / dot(eye, from.normal).max(LEAST_ALONG))))
+    }
+
+    /// Where on the leg `place` is seen.
+    fn part_at(&self, ground: &Ground, place: V3) -> f32 {
+        let Some([x, y]) = ground.seen_at(place) else { return self.part };
+        let (across, up) = (self.to[0] - self.from[0], self.to[1] - self.from[1]);
+        ((x - self.from[0]) * across + (y - self.from[1]) * up) / (across * across + up * up)
     }
 
     fn try_at<F: FnMut(Stamp)>(&mut self, walker: &mut Walker<F>) {
-        let hit = self.hit_there(walker);
-        walker.last_hit = hit.or(walker.last_hit);
-        let time = self.point(self.piece, self.part)[2];
-        let way = match self.ends(walker.ground, self.piece) {
-            [Some(start), Some(end)] => sub(end, start),
-            _ => self.direction(walker.ground),
-        };
-        if let Some((step, place)) = hit.and_then(|hit| walker.place(&hit, way, time).map(|step| (step, hit.position))) {
-            let step = walker.ground.step_as_seen(place, unit(way), step);
-            walker.until_try = None;
-            walker.until_next = step;
-            walker.last_step = step;
-        } else {
-            walker.until_try = Some(RETRY);
-        }
-    }
-
-    /// What the stroke meets where it has got to.
-    fn hit_there<F>(&mut self, walker: &Walker<F>) -> Option<SurfaceHit> {
         let ground = walker.ground;
-        let point = self.point(self.piece, self.part);
-        let hit = ground.hit(point[0], point[1])?;
-        if ground.is_texture() || walker.until_try.is_some() {
-            return Some(hit);
-        }
-        let [Some(start), Some(end)] = self.ends(ground, self.piece) else { return Some(hit) };
-        // Seen at a slant, equal parts of the view aren't equal on the surface.
-        let wanted = self.part * length(sub(end, start));
-        let reached = length(sub(hit.position, start));
-        if reached <= 0.0 || (reached - wanted).abs() <= wanted * WAY_TOLERANCE {
-            return Some(hit);
-        }
-        let point = self.point(self.piece, (self.part * wanted / reached).min(1.0));
-        // The piece may lead over an edge, where this makes it worse.
-        let better = ground.hit(point[0], point[1]);
-        Some(better.filter(|better| (length(sub(better.position, start)) - wanted).abs() < (reached - wanted).abs()).unwrap_or(hit))
+        let [x, y, time] = towards(self.from, self.to, self.part);
+        walker.until_try = Some(RETRY);
+        let Some(hit) = ground.hit(x, y) else { return };
+        let here = Foot::at(&hit);
+        let way = self.way_from(ground, here);
+        let Some(step) = walker.place(&hit, way, time) else { return };
+        walker.foot = here;
+        walker.until_try = None;
+        walker.until_next = ground.step_as_seen(here.place, way, step);
+        walker.last_step = walker.until_next;
     }
 }
 
@@ -405,7 +369,7 @@ impl<F: FnMut(Stamp)> Walker<'_, F> {
                 (self.stamp)(stamp);
             }
         }
-        Some((width * brush.spacing).max(full * brush.spacing * SHORTEST_STEP).max(self.ground.shortest_piece() * SHORTEST_STEP))
+        Some((width * brush.spacing).max(full * brush.spacing * SHORTEST_STEP).max(self.ground.shortest_way()))
     }
 
     fn stamp_at(&self, hit: &SurfaceHit, center: V3, pose: StampPose, radius: f32, strength: f32) -> Option<Stamp> {

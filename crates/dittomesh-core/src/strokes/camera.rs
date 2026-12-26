@@ -105,6 +105,11 @@ impl StrokeCamera {
         if dot(way, self.back) > 0.0 { way } else { self.back }
     }
 
+    /// Where `place` is in the view, both from 0 to 1.
+    pub fn seen_at(&self, place: V3) -> Option<[f32; 2]> {
+        transform(&self.to_view, place.map(f64::from)).map(|[x, y, _]| [((x + 1.0) / 2.0) as f32, ((y + 1.0) / 2.0) as f32])
+    }
+
     /// How much of the model the view shows from top to bottom at the depth of `place`.
     pub fn height_at(&self, place: V3) -> f32 {
         let m = &self.to_view;
