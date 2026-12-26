@@ -2,6 +2,7 @@
 
 use super::{V3, add, cross, dot, length, scaled, sub, unit};
 use crate::dynamesh::paint::face_slots;
+use crate::hidden_backs::HiddenBacks;
 use crate::scene::Mesh;
 
 /// Rounding may leave a gap this wide between two triangles.
@@ -43,6 +44,8 @@ pub struct PaintSurface {
     pub(crate) normals: Vec<V3>,
     pub(crate) uvs: Vec<[f32; 2]>,
     pub(crate) slots: Vec<u32>,
+    /// A ray goes through these, as a stroke does while it is painted.
+    hidden_backs: HiddenBacks,
     order: Vec<u32>,
     nodes: Vec<Node>,
 }
@@ -52,17 +55,19 @@ impl PaintSurface {
         let geom = &mesh.geom;
         let faces = face_slots(&mesh.attrs);
         let slot = |t: usize| geom.tri_to_face.get(t).and_then(|&f| faces.get(f as usize)).copied().unwrap_or(0);
-        Self::new(
+        let surface = Self::new(
             geom.tri_indices.iter().map(|&v| geom.vertex_pos(v)).collect(),
             mesh.shown_corner_normals(),
             mesh.extract_triangle_uvs(),
             (0..geom.tri_count()).map(slot).collect(),
-        )
+        );
+        Self { hidden_backs: mesh.hidden_backs.clone(), ..surface }
     }
 
     pub(crate) fn new(positions: Vec<V3>, normals: Vec<V3>, uvs: Vec<[f32; 2]>, slots: Vec<u32>) -> Self {
         let count = slots.len();
-        let mut surface = Self { positions, normals, uvs, slots, order: (0..count as u32).collect(), nodes: Vec::with_capacity(count) };
+        let (order, nodes) = ((0..count as u32).collect(), Vec::with_capacity(count));
+        let mut surface = Self { positions, normals, uvs, slots, hidden_backs: HiddenBacks::default(), order, nodes };
         if count > 0 {
             let centers: Vec<V3> = surface.positions.chunks_exact(3).map(|p| add(add(p[0], p[1]), p[2])).collect();
             let mut order = std::mem::take(&mut surface.order);
@@ -135,6 +140,9 @@ impl PaintSurface {
         let b = dot(from, across) / determinant;
         // Beside the triangle, or along it, where the division gives no number.
         if determinant == 0.0 || b < -EDGE {
+            return None;
+        }
+        if determinant < 0.0 && self.hidden_backs.contains(self.slots[triangle]) {
             return None;
         }
         let over = cross(from, ab);

@@ -109,6 +109,7 @@ fn from_behind(geom: &GeometryStore, triangle: u32, dir: [f32; 3]) -> bool {
 mod tests {
     use super::*;
     use crate::scene::{MeshMode, Scene};
+    use crate::strokes::PaintSurface;
 
     /// A square that faces +Z in slot 0, and one before it that faces away in slot 1.
     fn body_and_shell() -> Mesh {
@@ -134,6 +135,17 @@ mod tests {
             mesh.hidden_backs.set(0, true);
             assert_eq!([depth(above, &mut mesh), depth(below, &mut mesh)], [Some(5.0), Some(5.5)]);
         }
+    }
+
+    #[test]
+    fn a_kept_stroke_passes_through_hidden_backs() {
+        let mut mesh = body_and_shell();
+        let depth = |mesh: &Mesh| PaintSurface::of(mesh).cast([0.2, 0.3, 5.0], [0.0, 0.0, -1.0]).map(|hit| hit.position[2]);
+        assert_eq!(depth(&mesh), Some(0.5));
+        mesh.hidden_backs.set(1, true);
+        assert_eq!(depth(&mesh), Some(0.0));
+        mesh.hidden_backs.set(0, true);
+        assert_eq!(depth(&mesh), Some(0.0));
     }
 
     #[test]
