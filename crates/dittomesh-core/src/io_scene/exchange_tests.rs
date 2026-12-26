@@ -1,6 +1,7 @@
 //! Files as other programs write them, and what other programs need in the files written here.
 
 use super::*;
+use crate::material_graph::{ColorDepth, ColorSpace};
 use crate::primitives::make_cube;
 
 fn bounds(mesh: &Mesh) -> ([f32; 3], [f32; 3]) {
@@ -787,4 +788,158 @@ fn glb_hands_out_its_colours_and_pictures() {
     assert_eq!((named(skin.base_picture), named(skin.metal_rough_picture)), ("skin.png", "orm.PNG"));
     assert_eq!((looks.pictures.len(), looks.pictures[0].bytes.as_slice()), (2, picture.as_slice()));
     assert!(looks.slot(1).is_none(), "a part without a material says nothing");
+}
+
+/// Two squares beside each other, each on a UV tile of its own.
+fn two_tiles() -> Mesh {
+    let positions = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 2.0, 0.0, 0.0, 2.0, 1.0, 0.0];
+    let triangles = [0, 1, 2, 0, 2, 3, 1, 4, 5, 1, 5, 2];
+    let mut mesh = Mesh::from_triangles("Two tiles", &positions, &triangles);
+    let uvs = triangles.iter().map(|&v| [positions[v as usize * 3], positions[v as usize * 3 + 1]]).collect();
+    mesh.attrs.set_column(AttrDomain::Corner, semantic::UV0, AttrColumn::Vec2(uvs));
+    mesh.material_names = vec!["Coat".into()];
+    mesh
+}
+
+/// The value of texel `x` in the lowest row, of an image that a file holds.
+fn texel(json: &Json, file: &[u8], image: &str, x: usize, srgb: bool) -> [f32; 4] {
+    let images = list(json, "images");
+    let found = images.iter().find(|i| i.get("name").and_then(Json::as_str) == Some(image)).unwrap_or_else(|| panic!("no {image}"));
+    let view = &list(json, "bufferViews")[found.get("bufferView").and_then(Json::as_usize).unwrap()];
+    let number = |key: &str| view.get(key).and_then(Json::as_usize).unwrap();
+    let bin = 28 + u32::from_le_bytes(file[12..16].try_into().unwrap()) as usize + number("byteOffset");
+    let tex = crate::image_io::decode_png(&file[bin..bin + number("byteLength")], srgb).unwrap();
+    tex.data[(tex.height as usize - 1) * tex.width as usize + x]
+}
+
+fn is_near(a: &[f32], b: &[f32]) -> bool {
+    a.iter().zip(b).all(|(a, b)| (a - b).abs() < 0.01)
+}
+
+#[test]
+fn glb_has_a_material_for_every_uv_tile() {
+    let mesh = two_tiles();
+    let mut stack = MaterialLayerStack::new_udim(8, 8, 2, 1);
+    stack.add_fill_layer("Base", [1.0; 4], 0.0, 0.5, 0.5);
+    stack.evaluate_full();
+    for (i, px) in stack.composite.base_color.data.iter_mut().enumerate() {
+        *px = if i % 16 < 8 { [1.0, 0.0, 0.0, 1.0] } else { [0.0, 0.0, 1.0, 1.0] };
+    }
+    let file = export_glb_scene_painted(&mesh, None, &[], &stack, false);
+    let json = json_of(&file);
+    let names: Vec<_> = list(&json, "materials").iter().filter_map(|m| m.get("name").and_then(Json::as_str)).collect();
+    assert_eq!(names, ["Coat.1001", "Coat.1002"]);
+    assert_eq!(list(&list(&json, "meshes")[0], "primitives").len(), 2);
+    assert!(is_near(&texel(&json, &file, "Coat_1001_base_color", 7, true), &[1.0, 0.0, 0.0]));
+    assert!(is_near(&texel(&json, &file, "Coat_1002_base_color", 0, true), &[0.0, 0.0, 1.0]));
+    let back = import_glb_scene(&file).unwrap().mesh;
+    assert_eq!(slots(&back), [0, 0, 1, 1]);
+    assert!(back.extract_triangle_uvs().iter().any(|uv| uv[0] == 2.0), "the UVs stay where they were");
+
+    // The number of a slot stays the same.
+    let mut both = two_tiles();
+    both.material_names = vec!["Coat".into(), "Eyes".into()];
+    let json = json_of(&export_glb_scene_painted(&both, None, &[], &stack, false));
+    let names: Vec<_> = list(&json, "materials").iter().filter_map(|m| m.get("name").and_then(Json::as_str)).collect();
+    assert_eq!(names, ["Coat.1001", "Eyes", "Coat.1002"]);
+
+    // A mesh that lies on one of them has a material with its own name.
+    let mut right = two_tiles();
+    let uvs = right.extract_triangle_uvs().into_iter().map(|[u, v]| [u / 2.0 + 1.0, v]).collect();
+    right.attrs.set_column(AttrDomain::Corner, semantic::UV0, AttrColumn::Vec2(uvs));
+    let file = export_glb_scene_painted(&right, None, &[], &stack, false);
+    let json = json_of(&file);
+    assert_eq!(list(&json, "materials").len(), 1);
+    assert!(is_near(&texel(&json, &file, "Coat_base_color", 0, true), &[0.0, 0.0, 1.0]));
+
+    let paths: Vec<String> = (0..).map_while(|i| export_material_file(&mesh, &[(None, &stack)], "Cup 1", "tex", i)).map(|f| f.path).collect();
+    assert_eq!(paths[..3], ["Cup 1.mtlx", "tex/Coat_base_color.1001.png", "tex/Coat_base_color.1002.png"]);
+    assert_eq!(paths.len(), 1 + 6 * 2);
+    let xml = String::from_utf8(export_material_file(&mesh, &[(None, &stack)], "Cup 1", "tex", 0).unwrap().bytes).unwrap();
+    assert!(xml.contains("value=\"tex/Coat_base_color.&lt;UDIM&gt;.png\" colorspace=\"srgb_texture\""), "{xml}");
+}
+
+/// Layers with a glow of 4, one channel that OpenPBR has and three that it doesn't.
+fn stack_with_channels() -> MaterialLayerStack {
+    let mut stack = MaterialLayerStack::new(4, 4);
+    let layer = stack.add_fill_layer("Base", [0.8, 0.4, 0.2, 1.0], 0.0, 0.5, 0.5);
+    stack.register_custom_channel("Emission mask", [0.0; 4], ColorDepth::U8Linear, ColorSpace::Data, false);
+    stack.register_custom_channel("emission_mask", [0.0; 4], ColorDepth::F16Half, ColorSpace::Data, true);
+    stack.register_custom_channel("Flow", [0.0; 4], ColorDepth::F16Half, ColorSpace::LinearSrgb, true);
+    stack.register_custom_channel("Subsurface", [0.0; 4], ColorDepth::U8Linear, ColorSpace::Data, false);
+    stack.set_fill_custom_channel(layer, "Emission mask", [0.6, 0.6, 0.6, 1.0]);
+    stack.set_fill_custom_channel(layer, "emission_mask", [-3.0, -3.0, -3.0, 1.0]);
+    stack.set_fill_custom_channel(layer, "Flow", [2.0, -1.0, 0.0, 1.0]);
+    stack.set_fill_custom_channel(layer, "Subsurface", [0.2, 0.2, 0.2, 1.0]);
+    stack.evaluate_full();
+    stack.composite.emissive.data.iter_mut().enumerate().for_each(|(i, px)| *px = if i == 0 { [4.0, 2.0, 0.0] } else { [0.0; 3] });
+    stack
+}
+
+#[test]
+fn glb_keeps_bright_glow_and_every_channel() {
+    let mut cube = make_cube(1.0);
+    cube.uv_smart_project(1.0, 0.02);
+    let stack = stack_with_channels();
+    let file = export_glb_scene_painted(&cube, None, &[], &stack, false);
+    let json = json_of(&file);
+    let material = &list(&json, "materials")[0];
+    let strength = material.get("extensions").and_then(|e| e.get("KHR_materials_emissive_strength")).and_then(|e| e.get("emissiveStrength"));
+    assert_eq!(strength.and_then(Json::as_f64), Some(4.0));
+    assert!(is_near(&texel(&json, &file, "Material_emission_color", 0, true), &[1.0, 0.5, 0.0]));
+    assert_eq!(texel(&json, &file, "Material_emission_color", 1, true)[..3], [0.0; 3], "what doesn't glow stays black");
+
+    let graph = &list(json.get("extensions").unwrap().get("KHR_texture_procedurals").unwrap(), "procedurals")[0];
+    let Some(Json::Obj(outputs)) = graph.get("outputs") else { panic!("no outputs") };
+    let found: Vec<_> = outputs.iter().map(|(name, o)| (name.as_str(), o.get("type").and_then(Json::as_str).unwrap())).collect();
+    let expected = [
+        ("Emission_mask", "float"),
+        ("Flow", "vector3"),
+        ("base_color", "color3"),
+        ("emission_mask_2", "float"),
+        ("subsurface_color", "color3"),
+        ("subsurface_weight", "float"),
+    ];
+    assert_eq!(found, expected);
+    assert_eq!(outputs["Emission_mask"].get("uiname").and_then(Json::as_str), Some("Emission mask"));
+
+    let custom = import_glb_scene(&file).unwrap().pbr_textures.unwrap().custom;
+    let first = |name: &str| custom[name].data[0];
+    assert!(is_near(&first("Emission mask"), &[0.6]) && is_near(&first("emission_mask"), &[-3.0]), "{:?}", first("emission_mask"));
+    assert!(is_near(&first("Flow"), &[2.0, -1.0, 0.0]) && is_near(&first("subsurface"), &[0.2]));
+}
+
+#[test]
+fn materialx_has_a_surface_for_every_slot_and_all_channels() {
+    let cube = two_material_cube();
+    let stack = stack_with_channels();
+    let files: Vec<_> = (0..).map_while(|i| export_material_file(&cube, &[(Some(0), &stack)], "Cup", "", i)).collect();
+    let xml = std::str::from_utf8(&files[0].bytes).unwrap();
+    for needed in [
+        "<surfacematerial name=\"Body\" type=\"material\">",
+        "<surfacematerial name=\"Outline__glow_\" type=\"material\" uiname=\"Outline &quot;glow&quot;\">",
+        "<surfacematerial name=\"Spare\"",
+        "<input name=\"base_color\" type=\"color3\" nodegraph=\"NG_Body\" output=\"base_color\" ditto3d_average=\"0.8",
+        "<input name=\"emission_luminance\" type=\"float\" value=\"4\" />",
+        "<input name=\"subsurface_weight\" type=\"float\" nodegraph=\"NG_Body\"",
+        "<output name=\"Emission_mask\" type=\"float\" nodename=\"Emission_mask__image\" uiname=\"Emission mask\" />",
+        "<output name=\"height\" type=\"float\"",
+    ] {
+        assert!(xml.contains(needed), "no {needed} in {xml}");
+    }
+    assert!(!xml.contains("<input name=\"Emission_mask\""), "the surface has no such input");
+    let names: Vec<_> = files[1..].iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(names[..2], ["Body_base_color.png", "Body_base_metalness.png"]);
+    assert!(names.iter().all(|name| xml.contains(name)) && names.len() == 11, "{names:?}");
+    assert!(files[1..].iter().all(|f| crate::image_io::decode_png(&f.bytes, false).is_ok()));
+}
+
+#[test]
+fn usd_keeps_the_material_slots() {
+    let mut cube = two_material_cube();
+    let back = import_usda(&export_usda(&cube, None)).unwrap().mesh;
+    assert_eq!(back.material_names, cube.material_names[..2]);
+    assert_eq!(slot_triangles(&back), slot_triangles(&cube));
+    cube.attrs.remove(AttrDomain::Face, semantic::MATERIAL_SLOT);
+    assert_eq!(import_usda(&export_usda(&cube, None)).unwrap().mesh.material_names, ["Body"]);
 }

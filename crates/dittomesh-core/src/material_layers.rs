@@ -1931,25 +1931,45 @@ impl MaterialLayerStack {
         if tile_u >= self.udim_cols || tile_v >= self.udim_rows {
             return None;
         }
-        let src = match channel_code {
-            7 => Cow::Owned(self.mesh_maps.get(&MeshMapKind::Height)?.to_tex2d()),
-            code => self.composite.channel(code)?,
-        };
-        let tw = self.tile_width();
-        let th = self.tile_height();
-        let ox = tile_u * tw;
-        let oy = tile_v * th;
-        let wu = self.width as usize;
-        let mut out = Tex2D::new(tw, th, [0.0, 0.0, 0.0, 1.0]);
-        for y in 0..th {
-            let src_off = (oy + y) as usize * wu + ox as usize;
-            let dst_off = (y * tw) as usize;
-            out.data[dst_off..dst_off + tw as usize].copy_from_slice(&src.data[src_off..src_off + tw as usize]);
+        let composite = &self.composite;
+        let tile = (tile_u, tile_v);
+        Some(match channel_code {
+            0 => self.tile_of(&composite.base_color, tile),
+            1 => self.tile_of(&composite.metallic, tile).to_tex2d(),
+            2 => self.tile_of(&composite.roughness, tile).to_tex2d(),
+            3 => self.tile_of(&composite.height, tile).to_tex2d(),
+            4 => self.tile_of(&composite.normal, tile).to_tex2d(),
+            5 => self.tile_of(&composite.ao, tile).to_tex2d(),
+            6 => self.tile_of(&composite.emissive, tile).to_tex2d(),
+            7 => {
+                let mut height = self.tile_of(&self.mesh_maps.get(&MeshMapKind::Height)?.to_tex2d(), tile);
+                height.data.iter_mut().for_each(|texel| texel[3] = 1.0);
+                height
+            }
+            _ => return None,
+        })
+    }
+
+    /// The largest number of the glow, and 1 for a glow that a picture can hold as it is. Exported pictures are divided by it.
+    pub fn glow_strength(&self) -> f32 {
+        self.composite.emissive.data.iter().flatten().copied().filter(|v| v.is_finite()).fold(1.0, f32::max)
+    }
+
+    /// Makes room in [`extract_udim_tile_tex`](Self::extract_udim_tile_tex) or a whole texture of the glow for what is above 1.
+    pub fn fit_glow(&self, mut glow: Tex2D) -> Tex2D {
+        let strength = self.glow_strength();
+        if strength > 1.0 {
+            glow.data.iter_mut().for_each(|px| px[..3].iter_mut().for_each(|v| *v /= strength));
         }
-        if channel_code == 7 {
-            out.data.iter_mut().for_each(|texel| texel[3] = 1.0);
-        }
-        Some(out)
+        glow
+    }
+
+    /// The part of a whole texture that belongs to one UV tile.
+    pub(crate) fn tile_of<const N: usize>(&self, whole: &Texture<N>, (tile_u, tile_v): (u32, u32)) -> Texture<N> {
+        let (width, height) = (self.tile_width(), self.tile_height());
+        let first = (tile_u * width) as usize;
+        let rows = whole.data.chunks_exact(self.width as usize).skip((tile_v * height) as usize).take(height as usize);
+        Texture { width, height, data: rows.flat_map(|row| &row[first..first + width as usize]).copied().collect() }
     }
 
     /// O(1) UV fingerprint (64 strided samples directly on raw Corner/Vertex UV0, zero full-mesh copy).

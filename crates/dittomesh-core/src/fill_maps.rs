@@ -3,6 +3,7 @@
 use crate::baked_map::BakedMap;
 use crate::material_graph::{MeshMapKind, PbrTextureSet, Tex2D};
 use crate::material_layers::{ProjectionMode, smoothstep01};
+use crate::texture_pack::glow_of;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
@@ -11,7 +12,7 @@ pub(crate) const SPAN: usize = 64;
 pub(crate) type Lane = [f32; SPAN];
 
 /// Maps as an editor hands them over: 12 bytes per texel at most, decoded where they are sampled.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PackedPbrMaps {
     pub width: u32,
     pub height: u32,
@@ -21,6 +22,8 @@ pub struct PackedPbrMaps {
     pub(crate) aorm: Vec<u32>,
     /// `0x__RRGGBB`, linear. Empty without a glow.
     pub(crate) emissive: Vec<u32>,
+    /// How many times brighter the glow is than `emissive`.
+    pub(crate) glow: f32,
     /// Tangent normals, `0x__XXYYZZ` with green along V. Empty for a smooth surface.
     pub(crate) normal: Vec<u32>,
 }
@@ -69,7 +72,8 @@ impl FillTexel {
 }
 
 impl PackedPbrMaps {
-    /// Copies maps of `width * height` texels. Returns nothing when a length doesn't fit.
+    /// Copies maps of `width * height` texels. Returns nothing when a length doesn't fit. The alpha of `emissive` tells
+    /// how bright it is, as in packed textures.
     pub fn new(width: u32, height: u32, base: &[i32], aorm: Option<&[i32]>, emissive: Option<&[i32]>) -> Option<Self> {
         let count = (width as usize).checked_mul(height as usize)?;
         let fits = |map: Option<&[i32]>| map.is_none_or(|m| m.len() == count);
@@ -77,13 +81,14 @@ impl PackedPbrMaps {
             return None;
         }
         let copy = |map: &[i32]| map.iter().map(|&px| px as u32).collect::<Vec<u32>>();
-        let lit = emissive.filter(|m| m.iter().any(|px| px & 0x00FF_FFFF != 0));
+        let (emissive, glow) = emissive.map_or((Vec::new(), 1.0), |map| even_glow(copy(map)));
         Some(Self {
             width,
             height,
             base: copy(base),
             aorm: aorm.map(copy).unwrap_or_default(),
-            emissive: lit.map(copy).unwrap_or_default(),
+            emissive,
+            glow,
             normal: Vec::new(),
         })
     }
@@ -134,7 +139,10 @@ impl PackedPbrMaps {
 
     #[inline]
     fn emissive_at(&self, i: usize) -> [f32; 4] {
-        self.emissive.get(i).map_or(PbrTextureSet::DEFAULT_EMISSIVE, |px| [byte(px >> 16), byte(px >> 8), byte(*px), 1.0])
+        self.emissive.get(i).map_or(PbrTextureSet::DEFAULT_EMISSIVE, |px| {
+            let lit = |shift: u32| byte(px >> shift) * self.glow;
+            [lit(16), lit(8), lit(0), 1.0]
+        })
     }
 
     #[inline]
@@ -243,9 +251,30 @@ impl PackedPbrMaps {
         if self.emissive.is_empty() {
             [er, eg, eb].into_iter().zip(self.emissive_at(0)).for_each(|(lane, value)| lane.fill(value));
         } else {
-            lay(&self.emissive, &mut [(er, 16), (eg, 8), (eb, 0)], &linear);
+            lay(&self.emissive, &mut [(er, 16), (eg, 8), (eb, 0)], &|texels, shift, lane| {
+                lane.iter_mut().zip(texels).for_each(|(value, texel)| *value = byte(texel >> shift) * self.glow);
+            });
         }
     }
+}
+
+/// A glow whose texels all have the same strength, and that strength. No texels for no glow.
+fn even_glow(mut map: Vec<u32>) -> (Vec<u32>, f32) {
+    let lit = map.iter().filter(|&px| px & 0x00FF_FFFF != 0);
+    let Some(strongest) = lit.map(|px| glow_of(px >> 24)).reduce(f32::max) else { return (Vec::new(), 1.0) };
+    if strongest > 1.0 {
+        map.iter_mut().for_each(|px| *px = dimmed(*px, glow_of(*px >> 24) / strongest));
+    }
+    (map, strongest)
+}
+
+/// Linear colours with less light.
+pub(crate) fn dimmed(px: u32, by: f32) -> u32 {
+    if by == 1.0 {
+        return px;
+    }
+    let part = |shift: u32| (((px >> shift & 0xFF) as f32 * by + 0.5) as u32) << shift;
+    px & 0xFF00_0000 | part(16) | part(8) | part(0)
 }
 
 fn srgb_to_linear() -> &'static [f32; 256] {
@@ -653,6 +682,17 @@ mod tests {
         ] {
             assert!(a.data == b.data, "{what}");
         }
+    }
+
+    #[test]
+    fn a_glow_above_one_comes_back_from_its_alpha() {
+        let glow = |texels: [u32; 2]| {
+            let maps = PackedPbrMaps::new(2, 1, &[0; 2], None, Some(&texels.map(|px| px as i32))).unwrap();
+            maps.to_pbr().emissive.data.iter().map(|px| px[0]).collect::<Vec<f32>>()
+        };
+        assert_eq!(glow([0xFFFF_0000, 0]), [1.0, 0.0]);
+        assert_eq!(glow([0xCCFF_0000, 0xCC00_00FF]), [4.0, 0.0]);
+        assert_eq!(glow([0xCCFF_0000, 0xFFFF_0000]), [4.0, 4.0 * 64.0 / 255.0], "One strength for both");
     }
 
     #[test]

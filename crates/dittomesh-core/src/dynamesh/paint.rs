@@ -24,7 +24,7 @@ use crate::attr::{AttrColumn, AttrDomain, AttributeStore, semantic};
 use crate::baked_map::BakedMap;
 use crate::geometry::GeometryStore;
 use crate::material_graph::{MeshMapKind, Texture};
-use crate::fill_maps::{AORM_PLANE, BASE_PLANE, EMISSIVE_PLANE, FillMaps, NORMAL_PLANE, PackedPbrMaps, PackedPlane, sample_seamless};
+use crate::fill_maps::{AORM_PLANE, BASE_PLANE, EMISSIVE_PLANE, FillMaps, NORMAL_PLANE, PackedPbrMaps, PackedPlane, dimmed, sample_seamless};
 use crate::mask_pictures::MaskPicture;
 use crate::material_layers::{MaskEffectOp, MaterialLayer, MaterialLayerKind, MaterialLayerStack, PaintChannels, ProjectionMode, SlotMaps, tri_uvs_to_atlas_px};
 use crate::pool::parallel_for;
@@ -1936,7 +1936,16 @@ fn join(slots: &SlotMaps, (w, h): (u32, u32), source: &(dyn Fn(usize, usize) -> 
             texel.iter().fold(0u32, |px, c| px << 8 | (c + 0.5).clamp(0.0, 255.0) as u32)
         })
     };
-    PackedPbrMaps { width: w, height: h, base: plane(BASE_PLANE), aorm: plane(AORM_PLANE), emissive: plane(EMISSIVE_PLANE), normal: plane(NORMAL_PLANE) }
+    // One strength for the glow of all slots.
+    let glow = slots.maps.values().filter(|maps| !maps.emissive.is_empty()).map(|maps| maps.glow).fold(1.0, f32::max);
+    let mut emissive = plane(EMISSIVE_PLANE);
+    if glow > 1.0 {
+        emissive.iter_mut().enumerate().for_each(|(i, px)| {
+            let maps = source(i % w as usize, i / w as usize).and_then(|(_, slot)| slots.of(slot));
+            *px = dimmed(*px, maps.map_or(1.0, |maps| maps.glow / glow));
+        });
+    }
+    PackedPbrMaps { width: w, height: h, base: plane(BASE_PLANE), aorm: plane(AORM_PLANE), emissive, glow, normal: plane(NORMAL_PLANE) }
 }
 
 /// The material slot of every face.
@@ -2075,6 +2084,7 @@ fn remap_fill(stack: &mut MaterialLayerStack, fill: &UvFill, remap: &Remap) {
                 base: plane(BASE_PLANE),
                 aorm: plane(AORM_PLANE),
                 emissive: plane(EMISSIVE_PLANE),
+                glow: old.glow,
                 normal: plane(NORMAL_PLANE),
             };
             remap.turn_packed(&mut new.normal);

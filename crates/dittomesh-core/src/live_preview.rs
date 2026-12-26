@@ -285,7 +285,7 @@ fn reduce_maps(maps: &PackedPbrMaps, factor: u32, color: bool) -> PackedPbrMaps 
         });
         out
     };
-    PackedPbrMaps { width: w, height: h, base: reduce(&maps.base, color), aorm: reduce(&maps.aorm, false), emissive: reduce(&maps.emissive, false), normal: reduce(&maps.normal, false) }
+    PackedPbrMaps { width: w, height: h, base: reduce(&maps.base, color), aorm: reduce(&maps.aorm, false), emissive: reduce(&maps.emissive, false), glow: maps.glow, normal: reduce(&maps.normal, false) }
 }
 
 /// A small stack without layers that shows the same surface as `stack`.

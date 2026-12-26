@@ -18,16 +18,20 @@ use crate::scene::Mesh;
 
 mod fbx_text;
 mod fbx_write;
+mod gltf_graph;
 mod gltf_materials;
 mod gltf_read;
 mod imported_materials;
+mod materialx_files;
 mod parts;
+mod surface;
 mod usd_read;
 #[cfg(test)]
 mod exchange_tests;
 
 pub use fbx_write::{export_fbx_ascii, export_fbx_binary};
 pub use imported_materials::{ImportedMaterial, ImportedMaterials, ImportedPicture};
+pub use materialx_files::{MaterialFile, export_material_file};
 pub use parts::ImportedPart;
 pub use usd_read::import_usda;
 
@@ -187,6 +191,17 @@ enum SceneMaps<'a> {
     Layers(&'a [(Option<u32>, &'a MaterialLayerStack)]),
 }
 
+impl<'a> SceneMaps<'a> {
+    /// What these layers show. A single set for the whole mesh can still hold separate maps for each material.
+    fn of(stacks: &'a [(Option<u32>, &'a MaterialLayerStack)]) -> Self {
+        match stacks {
+            [] => Self::None,
+            [(None, stack)] => stack.current_slot_maps().map_or(Self::Layers(stacks), Self::Slots),
+            _ => Self::Layers(stacks),
+        }
+    }
+}
+
 /// Appends `bytes` as a buffer view, and returns its number.
 fn push_bv(bin: &mut Vec<u8>, bvs: &mut Vec<String>, bytes: &[u8], target: Option<u32>) -> usize {
     while bin.len() % 4 != 0 { bin.push(0); }
@@ -279,32 +294,35 @@ fn gltf_vertices(mesh: &Mesh, colored: bool) -> GltfVertices {
     GltfVertices { source, indices, normals, uvs: has_uvs.then_some(uvs), tangents: has_uvs.then_some(tangents), colors }
 }
 
-/// The triangles of one material slot, which become a primitive with vertices of its own.
+/// The triangles of one material slot on one UV tile, which become a primitive with vertices of its own.
 struct SlotPart {
     slot: u32,
+    /// Counted from the lower left. The first one for a material whose textures have no tiles.
+    tile: (u32, u32),
     vertices: std::ops::Range<usize>,
     /// Counted from the first of `vertices`.
     indices: std::ops::Range<usize>,
 }
 
 impl GltfVertices {
-    /// Puts the triangles of every material slot together. A vertex between two of them is repeated.
-    fn split_by_slot(&mut self, slots: &[u32]) -> Vec<SlotPart> {
-        let mut used = slots.to_vec();
+    /// Puts the triangles of every material slot and UV tile together. A vertex between two of them is repeated.
+    fn split(&mut self, places: &[Place]) -> Vec<SlotPart> {
+        let mut used = places.to_vec();
         used.sort_unstable();
         used.dedup();
+        let place_of = |Place { slot, v, u }: Place| (slot, (u, v));
         if used.len() < 2 {
-            let slot = used.first().copied().unwrap_or(0);
-            return vec![SlotPart { slot, vertices: 0..self.source.len(), indices: 0..self.indices.len() }];
+            let (slot, tile) = place_of(used.first().copied().unwrap_or_default());
+            return vec![SlotPart { slot, tile, vertices: 0..self.source.len(), indices: 0..self.indices.len() }];
         }
-        let mut order: Vec<u32> = (0..slots.len() as u32).collect();
-        order.sort_by_key(|&t| slots[t as usize]);
+        let mut order: Vec<u32> = (0..places.len() as u32).collect();
+        order.sort_by_key(|&t| places[t as usize]);
         const NOWHERE: u32 = u32::MAX;
         let mut place = vec![NOWHERE; self.source.len()];
         let mut from: Vec<u32> = Vec::with_capacity(self.source.len());
         let mut indices = Vec::with_capacity(self.indices.len());
         let mut parts = Vec::with_capacity(used.len());
-        for triangles in order.chunk_by(|&a, &b| slots[a as usize] == slots[b as usize]) {
+        for triangles in order.chunk_by(|&a, &b| places[a as usize] == places[b as usize]) {
             let (first_vertex, first_index) = (from.len(), indices.len());
             for v in triangles.iter().flat_map(|&t| &self.indices[t as usize * 3..t as usize * 3 + 3]) {
                 let at = &mut place[*v as usize];
@@ -315,7 +333,8 @@ impl GltfVertices {
                 }
                 indices.push(*at - first_vertex as u32);
             }
-            parts.push(SlotPart { slot: slots[triangles[0] as usize], vertices: first_vertex..from.len(), indices: first_index..indices.len() });
+            let (slot, tile) = place_of(places[triangles[0] as usize]);
+            parts.push(SlotPart { slot, tile, vertices: first_vertex..from.len(), indices: first_index..indices.len() });
         }
         // Vertices without a triangle go with the last part.
         from.extend((0..place.len() as u32).filter(|&v| place[v as usize] == NOWHERE));
@@ -350,6 +369,31 @@ fn shown_normals(mesh: &Mesh) -> ShownNormals {
         return ShownNormals::OfCorners(corners);
     }
     ShownNormals::OfVertices(of_vertices.into_iter().enumerate().map(|(v, n)| n.unwrap_or([g.nx[v], g.ny[v], g.nz[v]])).collect())
+}
+
+/// Where a triangle belongs. In the order that the materials have in a file.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+struct Place {
+    slot: u32,
+    /// The UV tile, counted upwards and to the right.
+    v: u32,
+    u: u32,
+}
+
+/// The material slot of every triangle, and the UV tile for materials whose textures have several.
+fn triangle_places(mesh: &Mesh, maps: &SceneMaps) -> Vec<Place> {
+    let slots = triangle_slots(mesh);
+    let count = slots.iter().max().map_or(0, |&slot| slot + 1);
+    let grids: Vec<(u32, u32)> = (0..count).map(|slot| maps.look(slot).map_or((1, 1), |look| look.grid())).collect();
+    let tiled = grids.iter().any(|&grid| grid != (1, 1)) && mesh.has_uv0();
+    let uvs = if tiled { mesh.extract_triangle_uvs() } else { Vec::new() };
+    let place = |(t, &slot): (usize, &u32)| {
+        let Some(corners) = uvs.get(t * 3..t * 3 + 3) else { return Place { slot, u: 0, v: 0 } };
+        let (columns, rows) = grids[slot as usize];
+        let tile = |axis: usize, count: u32| (corners.iter().map(|uv| uv[axis]).sum::<f32>() / 3.0).clamp(0.0, count as f32 - 1.0) as u32;
+        Place { slot, u: tile(0, columns), v: tile(1, rows) }
+    };
+    slots.iter().enumerate().map(place).collect()
 }
 
 /// The material slot of every triangle.
@@ -405,10 +449,7 @@ pub fn export_glb_scene_painted(
     stack: &MaterialLayerStack,
     use_webp: bool,
 ) -> Vec<u8> {
-    match stack.current_slot_maps() {
-        Some(slots) => write_glb(mesh, skeleton, actions, SceneMaps::Slots(slots), use_webp),
-        None => write_glb(mesh, skeleton, actions, SceneMaps::One(&stack.composite.to_pbr()), use_webp),
-    }
+    export_glb_scene_with_stacks(mesh, skeleton, actions, &[(None, stack)], use_webp)
 }
 
 /// [`export_glb_scene_painted`] for a mesh with several sets of layers, each with the material slot that it belongs to.
@@ -419,11 +460,7 @@ pub fn export_glb_scene_with_stacks(
     stacks: &[(Option<u32>, &MaterialLayerStack)],
     use_webp: bool,
 ) -> Vec<u8> {
-    match stacks {
-        [] => write_glb(mesh, skeleton, actions, SceneMaps::None, use_webp),
-        [(None, stack)] => export_glb_scene_painted(mesh, skeleton, actions, stack, use_webp),
-        _ => write_glb(mesh, skeleton, actions, SceneMaps::Layers(stacks), use_webp),
-    }
+    write_glb(mesh, skeleton, actions, SceneMaps::of(stacks), use_webp)
 }
 
 fn write_glb(mesh: &Mesh, skeleton: Option<&Skeleton>, actions: &[RigAction], maps: SceneMaps, use_webp: bool) -> Vec<u8> {
@@ -431,7 +468,7 @@ fn write_glb(mesh: &Mesh, skeleton: Option<&Skeleton>, actions: &[RigAction], ma
     let mesh_vc = g.vertex_count();
     // glTF multiplies vertex colours with the base colour, which already has them once the mesh is painted.
     let mut verts = gltf_vertices(mesh, matches!(maps, SceneMaps::None));
-    let parts = verts.split_by_slot(&triangle_slots(mesh));
+    let parts = verts.split(&triangle_places(mesh, &maps));
     let source = || verts.source.iter().map(|&v| v as usize);
     let vc = verts.source.len();
     let ic = verts.indices.len();
@@ -649,11 +686,12 @@ fn write_glb(mesh: &Mesh, skeleton: Option<&Skeleton>, actions: &[RigAction], ma
 
     // 7. A material for every slot, with its textures
     let materials = gltf_materials::write(mesh, &parts, &maps, use_webp, &mut bin, &mut bvs);
-    let primitives: Vec<String> = parts
+    let primitives: Vec<String> = part_attrs
         .iter()
-        .zip(part_attrs.iter().zip(&part_indices))
+        .zip(&part_indices)
+        .enumerate()
         .map(|(part, (attrs, indices))| {
-            let material = if materials.any { format!(",\"material\":{}", part.slot) } else { String::new() };
+            let material = materials.of_parts.get(part).map_or_else(String::new, |material| format!(",\"material\":{material}"));
             format!("{{\"attributes\":{{{}}},\"indices\":{indices}{material}}}", attrs.join(","))
         })
         .collect();
@@ -962,6 +1000,7 @@ fn read_glb(bytes: &[u8], decode: bool) -> Result<SceneAsset, String> {
                         set.custom.insert("subsurface".to_string(), subsurface);
                     }
                 }
+                set.custom.extend(gltf_graph::read_channels(&root, m0, &decode_gltf_tex));
                 if m0.get("alphaMode").and_then(Json::as_str).is_some_and(|m| m != "OPAQUE") {
                     let mut op = Tex2D::new(set.base_color.width, set.base_color.height, [1.0, 1.0, 1.0, 1.0]);
                     for (dst, src) in op.data.iter_mut().zip(set.base_color.data.iter()) {
@@ -990,6 +1029,57 @@ fn usd_name(name: &str) -> String {
     out
 }
 
+fn has_materials(mesh: &Mesh) -> bool {
+    !mesh.material_names.is_empty() || triangle_slots(mesh).iter().any(|&slot| slot > 0)
+}
+
+/// The material slots of a mesh as USD has them.
+#[derive(Default)]
+struct UsdMaterials {
+    /// What the mesh says about them.
+    on_mesh: String,
+    /// The materials, beside the mesh.
+    scope: String,
+}
+
+/// `taken` are the names beside the mesh that are in use.
+fn usd_materials(mesh: &Mesh, taken: &[&str]) -> UsdMaterials {
+    if !has_materials(mesh) {
+        return UsdMaterials::default();
+    }
+    let slots = triangle_slots(mesh);
+    let count = slots.iter().max().map_or(0, |&slot| slot as usize + 1).max(mesh.material_names.len());
+    let labels: Vec<String> = (0..count).map(|slot| mesh.material_names.get(slot).cloned().unwrap_or_else(|| format!("Material_{slot}"))).collect();
+    let names = surface::file_names(labels.iter().map(String::as_str));
+    let mut scope = "Materials".to_string();
+    while taken.contains(&scope.as_str()) { scope.push('_'); }
+
+    let mut out = UsdMaterials::default();
+    let mut used = slots.clone();
+    used.sort_unstable();
+    used.dedup();
+    if let [slot] = used[..] {
+        out.on_mesh = format!("        rel material:binding = </Root/{scope}/{}>\n", names[slot as usize]);
+    } else {
+        out.on_mesh.push_str("        uniform token subsetFamily:materialBind:familyType = \"partition\"\n");
+        for slot in used {
+            let name = &names[slot as usize];
+            let faces: Vec<String> = (0..slots.len()).filter(|&t| slots[t] == slot).map(|t| t.to_string()).collect();
+            out.on_mesh.push_str(&format!(
+                "\n        def GeomSubset \"{name}\" (\n            prepend apiSchemas = [\"MaterialBindingAPI\"]\n        )\n        {{\n            uniform token elementType = \"face\"\n            uniform token familyName = \"materialBind\"\n            int[] indices = [{}]\n            rel material:binding = </Root/{scope}/{name}>\n        }}\n",
+                faces.join(", "),
+            ));
+        }
+    }
+    out.scope = format!("    def Scope \"{scope}\"\n    {{\n");
+    for (name, label) in names.iter().zip(&labels) {
+        let shown = if name == label { String::new() } else { format!(" (\n            displayName = \"{}\"\n        )", json_escape(label)) };
+        out.scope.push_str(&format!("        def Material \"{name}\"{shown}\n        {{\n        }}\n"));
+    }
+    out.scope.push_str("    }\n");
+    out
+}
+
 /// Exports `Mesh` (plus optional `Skeleton`) as standard **OpenUSD ASCII (`.usda` v1.0)**!
 pub fn export_usda(mesh: &Mesh, skeleton: Option<&Skeleton>) -> String {
     let g = &mesh.geom;
@@ -1002,7 +1092,11 @@ pub fn export_usda(mesh: &Mesh, skeleton: Option<&Skeleton>) -> String {
     let mesh_name = usd_name(&mesh.name);
     let skeleton_name = skeleton.map(|s| usd_name(&s.name)).map(|n| if n == mesh_name { format!("{n}_Skeleton") } else { n }).unwrap_or_default();
     let root = if skeleton.is_some() { "SkelRoot" } else { "Xform" };
-    let schemas = if influences.is_some() { " (\n        prepend apiSchemas = [\"SkelBindingAPI\"]\n    )" } else { "" };
+    let schemas: Vec<&str> = [(influences.is_some(), "\"SkelBindingAPI\""), (has_materials(mesh), "\"MaterialBindingAPI\"")]
+        .into_iter()
+        .filter_map(|(used, name)| used.then_some(name))
+        .collect();
+    let schemas = if schemas.is_empty() { String::new() } else { format!(" (\n        prepend apiSchemas = [{}]\n    )", schemas.join(", ")) };
     out.push_str(&format!("def {root} \"Root\"\n{{\n    def Mesh \"{mesh_name}\"{schemas}\n    {{\n"));
     // Without this a mesh is the cage of a subdivision surface.
     out.push_str("        uniform token subdivisionScheme = \"none\"\n");
@@ -1064,7 +1158,10 @@ pub fn export_usda(mesh: &Mesh, skeleton: Option<&Skeleton>) -> String {
         out.push_str("        matrix4d primvars:skel:geomBindTransform = ((1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0), (0, 0, 0, 1))\n");
         out.push_str(&format!("        rel skel:skeleton = </Root/{skeleton_name}>\n"));
     }
+    let materials = usd_materials(mesh, &[&mesh_name, &skeleton_name]);
+    out.push_str(&materials.on_mesh);
     out.push_str("    }\n");
+    out.push_str(&materials.scope);
     if let Some(skel) = skeleton {
         let parent = |i: usize| skel.bones[i].parent.map(usize::from).filter(|&p| p < skel.bones.len());
         // Bones of the same name under the same parent would be one joint.

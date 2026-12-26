@@ -27,6 +27,8 @@ struct Property<'a> {
 struct Prim<'a> {
     kind: &'a str,
     name: &'a str,
+    /// The name to show, if it has letters that `name` can't have.
+    label: Option<String>,
     properties: BTreeMap<&'a str, Property<'a>>,
     children: Vec<Prim<'a>>,
 }
@@ -144,6 +146,7 @@ impl<'a> Reader<'a> {
                     self.skip();
                     if self.peek() == Some(b'(') {
                         let about = self.block()?;
+                        child.label = label_in(about);
                         active = !about.lines().any(|l| l.split_whitespace().eq(["active", "=", "false"]));
                         self.skip();
                     }
@@ -198,6 +201,14 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// The `displayName` in what stands behind the name of an object.
+fn label_in(about: &str) -> Option<String> {
+    let line = about.lines().map(str::trim).find_map(|l| l.strip_prefix("displayName"))?;
+    let text = line.trim_start().strip_prefix('=')?.trim_start();
+    let text = Reader { text, at: 0 }.quoted().ok()?;
+    Some(text.replace("\\\"", "\"").replace("\\\\", "\\"))
+}
+
 fn numbers(text: &str) -> Vec<f64> {
     text.split(|c: char| !matches!(c, '0'..='9' | '-' | '+' | '.' | 'e' | 'E')).filter_map(|t| t.parse().ok()).collect()
 }
@@ -207,6 +218,11 @@ fn strings(text: &str) -> Vec<&str> {
 }
 
 impl Prim<'_> {
+    /// The object at a path from here.
+    fn find(&self, path: &str) -> Option<&Self> {
+        path.split('/').filter(|part| !part.is_empty()).try_fold(self, |at, part| at.children.iter().find(|child| child.name == part))
+    }
+
     /// The value of a property, or the first of its values over time.
     fn values(&self, name: &str) -> Option<Vec<f64>> {
         if let Some(p) = self.properties.get(name).filter(|p| !p.value.is_empty() && p.value != "None") {
@@ -531,7 +547,11 @@ pub fn import_usda(src: &str) -> Result<SceneAsset, String> {
         attach_polygon_corner_uvs(&mut mesh, scene.points.len(), &scene.offsets, &scene.corners, &scene.uvs);
     }
     scene.attach_weights(&mut mesh);
-    let mut names: Vec<String> = scene.materials.iter().map(|m| m.rsplit('/').next().unwrap_or(m).to_string()).collect();
+    let mut names: Vec<String> = scene
+        .materials
+        .iter()
+        .map(|m| root.find(m).and_then(|prim| prim.label.clone()).unwrap_or_else(|| m.rsplit('/').next().unwrap_or(m).to_string()))
+        .collect();
     if scene.without_material && !names.is_empty() {
         names.push("Default".into());
     }

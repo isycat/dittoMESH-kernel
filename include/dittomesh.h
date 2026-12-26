@@ -666,6 +666,7 @@ int32_t dm_mat_stack_begin_edit(DmMaterialStack* stack);
 int32_t dm_mat_stack_end_edit(DmMaterialStack* stack, int32_t always);
 uint64_t dm_mat_stack_history_position(DmMaterialStack* stack);
 int32_t dm_mat_stack_seek_history(DmMaterialStack* stack, uint64_t position);
+/* color_space: 0 linear Rec.709, 1 sRGB, 2 ACEScg, 3 linear Rec.2020, 4 no colour but one number, such as a mask. */
 int32_t dm_mat_stack_set_color_format(DmMaterialStack* stack, uint32_t color_depth, uint32_t color_space, uint32_t hdr_unclamped);
 int32_t dm_mat_stack_register_custom_channel(
     DmMaterialStack* stack, const char* name,
@@ -1101,6 +1102,7 @@ uint32_t dm_mat_stack_pack_channel_rgba8(const DmMaterialStack* stack, uint32_t 
 int32_t dm_mat_stack_dirty_rect(const DmMaterialStack* stack, uint32_t* out_rect4);
 const uint32_t* dm_mesh_tri_to_face(const DmScene* scene, DmMeshId mesh_id, uint32_t* out_count);
 int32_t dm_mat_stack_set_fill_values(DmMaterialStack* stack, uint32_t layer_id, float r, float g, float b, float a, float metallic, float roughness, float height, float em_r, float em_g, float em_b);
+/* The emissive map of a fill or a brush is linear. Its alpha tells how bright it is, as in dm_mat_stack_pack_dirty_pbr. */
 int32_t dm_mat_stack_set_fill_pbr_maps(DmMaterialStack* stack, uint32_t layer_id, uint32_t tex_w, uint32_t tex_h, const int32_t* base_argb, const int32_t* aorm_argb, const int32_t* emissive_argb);
 /* For a mesh with several materials: notes what a Fill layer that was just added shows on the faces of material `slot`.
    normal_argb holds tangent normals with green along V. Every pointer but base_argb may be null. The notes hold until
@@ -1248,6 +1250,7 @@ int32_t dm_mat_stack_sync_uv_gutter(DmMaterialStack* stack, const DmScene* scene
 int32_t dm_mat_stack_begin_paint_stroke(DmMaterialStack* stack, uint32_t layer_id);
 int32_t dm_mat_stack_end_paint_stroke(DmMaterialStack* stack);
 int32_t dm_mat_stack_cancel_paint_stroke(DmMaterialStack* stack);
+/* The alpha of the emissive image tells how bright it is: its colour as it is at 255, up to 16 times that at 0. */
 int32_t dm_mat_stack_pack_dirty_pbr(DmMaterialStack* stack, uint32_t* out_base_argb, uint32_t* out_aorm_argb, uint32_t* out_normal_argb, uint32_t* out_emissive_argb, uint32_t pixel_cap, uint32_t full_repack, uint32_t* out_rect4);
 int32_t dm_mat_stack_pack_dirty_base_aorm(DmMaterialStack* stack, uint32_t* out_base_argb, uint32_t* out_aorm_argb, uint32_t pixel_cap, uint32_t full_repack, uint32_t* out_rect4);
 int32_t dm_mat_stack_push_undo_snapshot(DmMaterialStack* stack);
@@ -1411,6 +1414,7 @@ int32_t dm_mat_stack_set_brush_symmetry_frame(DmMaterialStack* stack, float ox, 
 int32_t dm_mat_stack_set_brush_material_maps(DmMaterialStack* stack, uint32_t tex_w, uint32_t tex_h, const int32_t* base_argb, const int32_t* aorm_argb, const int32_t* emissive_argb);
 uint32_t dm_mat_stack_paint_3d_material_ribbon(DmMaterialStack* stack, const DmScene* scene, DmMeshId mesh_id, uint32_t layer_id, const float* points_xyz, uint32_t point_count, uint32_t channel_mask, float r, float g, float b, float a, float metallic, float roughness, float height, float radius, float strength, uint32_t falloff, uint32_t symmetry, float sym_ox, float sym_oy, float sym_oz, uint32_t radial_count, uint32_t radial_axis, uint32_t eraser, float tiling, uint32_t tex_w, uint32_t tex_h, const int32_t* base_argb, const int32_t* aorm_argb, const int32_t* emissive_argb);
 uint32_t dm_mat_stack_paint_mask_3d_ribbon(DmMaterialStack* stack, const DmScene* scene, DmMeshId mesh_id, uint32_t layer_id, const float* points_xyz, uint32_t point_count, float target_value, float radius, float strength, uint32_t falloff, uint32_t symmetry);
+/* As dm_mat_stack_pack_dirty_pbr. */
 int32_t dm_mat_stack_pack_dirty_pbr_tiles_argb_flipped(DmMaterialStack* stack, int32_t* out_base_argb, int32_t* out_aorm_argb, int32_t* out_normal_argb, int32_t* out_emissive_argb, uint32_t pixel_cap, int32_t full_repack, int32_t* out_rects_xywh, uint32_t max_rects, int32_t* out_channel_mask);
 uint64_t dm_mat_stack_memory(const DmMaterialStack* stack);
 // Frees all that can be computed again. The next use blends the texture anew.
@@ -1423,6 +1427,8 @@ uint8_t* dm_mat_stack_export_mtlx(const DmMaterialStack* stack, const char* mate
 uint8_t* dm_mesh_export_3mf(const DmScene* scene, DmMeshId mesh_id, const DmMaterialStack* stack, const char* model_name, uint32_t max_colors, float scale_to_mm, uint32_t max_subdiv, size_t* out_len);
 uint8_t* dm_mesh_export_3mf_with_mode(const DmScene* scene, DmMeshId mesh_id, const DmMaterialStack* stack, const char* model_name, uint32_t max_colors, float scale_to_mm, uint32_t max_subdiv, uint32_t paint_mode, size_t* out_len);
 uint32_t dm_mat_stack_stroke_count(const DmMaterialStack* stack);
+/* How many times brighter the glow is than its exported pictures, from 1 on. */
+float dm_mat_stack_glow_strength(const DmMaterialStack* stack);
 float dm_mat_stack_baked_height_range(const DmMaterialStack* stack);
 void dm_mat_stack_set_normal_flip_green(DmMaterialStack* stack, uint32_t flip_green);
 int32_t dm_mat_stack_bake_from_highpoly(DmMaterialStack* stack, DmScene* scene, DmMeshId low_mesh_id, DmMeshId high_mesh_id, float cage_extrusion, uint32_t ao_rays, uint32_t seam_dilation_px, uint32_t map_mask, uint32_t flip_green);
@@ -1449,6 +1455,10 @@ int32_t dm_mesh_dynamesh_with_stacks(
 int32_t dm_modifier_apply_with_stacks(DmScene* scene, DmMeshId mesh_id, uint32_t idx, DmMaterialStack* const* stacks, uint32_t stack_count, DmDynaMeshReport* out_report);
 uint32_t dm_mesh_displace_by_stacks(DmScene* scene, DmMeshId mesh_id, DmMaterialStack* const* stacks, uint32_t stack_count, float strength, float midlevel);
 uint8_t* dm_io_export_glb_scene_with_stacks(const DmScene* scene, DmMeshId mesh_id, const DmSkeleton* skel, DmMaterialStack* const* stacks, uint32_t stack_count, uint32_t use_webp, size_t* out_len);
+/* File `index` of a MaterialX document with an OpenPBR material for every material slot of the mesh: `<name>.mtlx` first, then
+   its textures, which belong in `folder` beside it (next to it when that is empty). The buffer holds the length of the path as
+   four little-endian bytes, the path in UTF-8, and then the file. NULL after the last one. */
+uint8_t* dm_io_export_material_file(const DmScene* scene, DmMeshId mesh_id, DmMaterialStack* const* stacks, uint32_t stack_count, const char* name, const char* folder, uint32_t index, size_t* out_len);
 uint8_t* dm_mesh_export_3mf_with_stacks(const DmScene* scene, DmMeshId mesh_id, DmMaterialStack* const* stacks, uint32_t stack_count, const char* model_name, uint32_t max_colors, float scale_to_mm, uint32_t max_subdiv, uint32_t paint_mode, size_t* out_len);
 
 /* --- 16-Core Procedural .dittomat Layer-Stack Evaluator with Bounded DAG Cache --- */

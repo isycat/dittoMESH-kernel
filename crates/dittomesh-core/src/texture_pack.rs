@@ -10,6 +10,7 @@ use crate::tile_blend::tiles_of;
 
 const SPAN: usize = 1 << DIRTY_TILE_SHIFT;
 const SRGB_STEPS: usize = 4096;
+const STRONGEST_GLOW: f32 = 16.0;
 
 /// `0xAARRGGBB` images to write, all of the texture's size. An image that is `None` is left out.
 pub(crate) struct Images<'a> {
@@ -19,7 +20,7 @@ pub(crate) struct Images<'a> {
     pub aorm: Option<&'a mut [u32]>,
     /// With its green turned over, like the rows.
     pub normal: Option<&'a mut [u32]>,
-    /// sRGB.
+    /// sRGB. Its alpha tells how bright it is: the colour as it is at 255, up to [`STRONGEST_GLOW`] times that at 0.
     pub emissive: Option<&'a mut [u32]>,
 }
 
@@ -63,7 +64,7 @@ pub(crate) fn pack(composite: &Composite, (w, h): (u32, u32), rects: &[Rect], im
                 }
                 if let Some(image) = emissive {
                     let colors = &composite.emissive.data[src];
-                    touched |= PACK_CH_EMISSIVE * write(row(image), |out| pack_color(srgb, colors, 0xFF00_0000, out));
+                    touched |= PACK_CH_EMISSIVE * write(row(image), |out| pack_glow(srgb, colors, out));
                 }
             }
             changed.store(touched, Ordering::Relaxed);
@@ -102,9 +103,28 @@ fn byte(v: f32) -> u32 {
 #[inline(always)]
 fn pack_color<const N: usize>(srgb: &[u8; SRGB_STEPS + 1], colors: &[[f32; N]], alpha: u32, out: &mut [u32]) {
     for (out, color) in out.iter_mut().zip(colors) {
-        let tone = |k: usize| u32::from(srgb[(whole(color[k], SRGB_STEPS as f32) as usize).min(SRGB_STEPS)]);
         let opacity = if N > 3 { byte(color[N - 1]) << 24 } else { 0 };
-        *out = alpha | opacity | (tone(0) << 16) | (tone(1) << 8) | tone(2);
+        *out = alpha | opacity | tones(srgb, [color[0], color[1], color[2]]);
+    }
+}
+
+#[inline(always)]
+fn tones(srgb: &[u8; SRGB_STEPS + 1], color: [f32; 3]) -> u32 {
+    let [r, g, b] = color.map(|v| u32::from(srgb[(whole(v, SRGB_STEPS as f32) as usize).min(SRGB_STEPS)]));
+    (r << 16) | (g << 8) | b
+}
+
+/// How many times brighter than its colour a glow with this alpha is.
+pub(crate) fn glow_of(alpha: u32) -> f32 {
+    1.0 + (255 - alpha.min(255)) as f32 * (STRONGEST_GLOW - 1.0) / 255.0
+}
+
+#[inline(always)]
+fn pack_glow(srgb: &[u8; SRGB_STEPS + 1], colors: &[[f32; 3]], out: &mut [u32]) {
+    for (out, &color) in out.iter_mut().zip(colors) {
+        let strength = color[0].max(color[1]).max(color[2]).max(1.0).min(STRONGEST_GLOW);
+        let alpha = byte((STRONGEST_GLOW - strength) / (STRONGEST_GLOW - 1.0));
+        *out = (alpha << 24) | tones(srgb, color.map(|v| v / strength));
     }
 }
 
@@ -184,6 +204,13 @@ mod tests {
 
         props(&mut stack, 0.5001);
         assert_eq!(pack_stack(&mut stack, &mut kept, false), (vec![], 0));
+    }
+
+    #[test]
+    fn glow_above_one_keeps_its_colour_and_tells_its_strength() {
+        let mut out = [0; 4];
+        pack_glow(srgb_table(), &[[1.0, 0.0, 0.0], [4.0, 0.0, 4.0], [16.0, 16.0, 0.0], [40.0, 0.0, 0.0]], &mut out);
+        assert_eq!(out, [0xFFFF_0000, 0xCCFF_00FF, 0x00FF_FF00, 0x00FF_0000]);
     }
 
     #[test]

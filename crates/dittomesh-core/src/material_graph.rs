@@ -165,6 +165,8 @@ pub enum ColorSpace {
     AcesCg = 2,
     /// Linear Rec.2020 wide-gamut HDR display space.
     LinearRec2020 = 3,
+    /// No colour: one number, such as a mask.
+    Data = 4,
 }
 
 impl ColorSpace {
@@ -173,6 +175,7 @@ impl ColorSpace {
             1 => Self::Srgb,
             2 => Self::AcesCg,
             3 => Self::LinearRec2020,
+            4 => Self::Data,
             _ => Self::LinearSrgb,
         }
     }
@@ -319,13 +322,13 @@ pub fn convert_color_space(rgb: [f32; 3], from: ColorSpace, to: ColorSpace) -> [
     ];
 
     let lin_srgb = match from {
-        ColorSpace::LinearSrgb => rgb,
+        ColorSpace::LinearSrgb | ColorSpace::Data => rgb,
         ColorSpace::Srgb => [srgb_to_linear(rgb[0]), srgb_to_linear(rgb[1]), srgb_to_linear(rgb[2])],
         ColorSpace::AcesCg => mat3_mul(ACESCG_TO_SRGB, rgb),
         ColorSpace::LinearRec2020 => mat3_mul(REC2020_TO_SRGB, rgb),
     };
     match to {
-        ColorSpace::LinearSrgb => lin_srgb,
+        ColorSpace::LinearSrgb | ColorSpace::Data => lin_srgb,
         ColorSpace::Srgb => [linear_to_srgb(lin_srgb[0]), linear_to_srgb(lin_srgb[1]), linear_to_srgb(lin_srgb[2])],
         ColorSpace::AcesCg => mat3_mul(SRGB_TO_ACESCG, lin_srgb),
         ColorSpace::LinearRec2020 => mat3_mul(SRGB_TO_REC2020, lin_srgb),

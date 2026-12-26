@@ -4677,6 +4677,14 @@ pub unsafe extern "C" fn dm_mat_stack_baked_height_range(stack: *const DmMateria
 })
 }
 
+/// How many times brighter the glow is than its exported pictures, from 1 on.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mat_stack_glow_strength(stack: *const DmMaterialStack) -> f32 {
+    catch_ffi_panic("dm_mat_stack_glow_strength", FfiFallback::ffi_fallback(), || {
+        if stack.is_null() { 1.0 } else { blended(stack).glow_strength() }
+    })
+}
+
 /// Returns `1` if the stack currently holds a baked map for `map_bit` (`0=TangentNormal, 1=AO, 2=Curvature, 3=WorldNormal, 4=BentNormal, 5=Thickness, 6=Position, 7=IdMap, 8=Height`).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mat_stack_has_baked_map(stack: *const DmMaterialStack, map_index: u32) -> i32 {
@@ -6481,6 +6489,38 @@ pub unsafe extern "C" fn dm_io_export_glb_scene_with_stacks(
 })
 }
 
+/// File `index` of a MaterialX document with an OpenPBR material for every material slot of a mesh: the document
+/// `<name>.mtlx` first, then its textures one by one, which belong in `folder` beside it. An empty `folder` puts them next to
+/// the document. The buffer holds the length of the file's path as four little-endian bytes, the path in UTF-8, and then the
+/// file. Returns null after the last file. Caller frees the buffer with `dm_bytes_free`.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn dm_io_export_material_file(
+    scene: *const DmScene,
+    mesh_id: u64,
+    stacks: *const *mut DmMaterialStack,
+    stack_count: u32,
+    name: *const std::ffi::c_char,
+    folder: *const std::ffi::c_char,
+    index: u32,
+    out_len: *mut usize,
+) -> *mut u8 {
+    catch_ffi_panic("dm_io_export_material_file", FfiFallback::ffi_fallback(), || {
+        if !out_len.is_null() {
+            unsafe { *out_len = 0 };
+        }
+        let Some(mesh) = (unsafe { scene.as_ref() }).and_then(|scene| scene.inner.get(mesh_id)) else { return std::ptr::null_mut() };
+        let text = |text: *const std::ffi::c_char| if text.is_null() { "" } else { unsafe { std::ffi::CStr::from_ptr(text) }.to_str().unwrap_or("") };
+        let mut stacks = unsafe { stacks_in(stacks, stack_count) };
+        let file = dittomesh_core::io_scene::export_material_file(&exported(mesh), &shown(&mut stacks), text(name), text(folder), index as usize);
+        let Some(file) = file else { return std::ptr::null_mut() };
+        let mut bytes = (file.path.len() as u32).to_le_bytes().to_vec();
+        bytes.extend_from_slice(file.path.as_bytes());
+        bytes.extend_from_slice(&file.bytes);
+        into_boxed_c_bytes(bytes, out_len)
+    })
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_io_import_glb_scene(
     scene: *mut DmScene,
@@ -6617,7 +6657,7 @@ pub unsafe extern "C" fn dm_mat_stack_export_png(
     let st = blended(stack);
     let tex = match channel_idx {
         4 => std::borrow::Cow::Owned(st.export_normal()),
-        5 => std::borrow::Cow::Owned(st.composite.emissive.to_tex2d()),
+        5 => std::borrow::Cow::Owned(st.fit_glow(st.composite.emissive.to_tex2d())),
         6 => std::borrow::Cow::Owned(st.composite.ao.to_tex2d()),
         7 => match st.export_baked_height() {
             Some(map) => std::borrow::Cow::Owned(map),
@@ -6642,7 +6682,7 @@ pub unsafe extern "C" fn dm_mat_stack_export_webp(
     let st = blended(stack);
     let tex = match channel_idx {
         4 => std::borrow::Cow::Owned(st.export_normal()),
-        5 => std::borrow::Cow::Owned(st.composite.emissive.to_tex2d()),
+        5 => std::borrow::Cow::Owned(st.fit_glow(st.composite.emissive.to_tex2d())),
         6 => std::borrow::Cow::Owned(st.composite.ao.to_tex2d()),
         code => st.composite.channel(code).unwrap_or(std::borrow::Cow::Borrowed(&st.composite.base_color)),
     };
@@ -10886,6 +10926,9 @@ pub unsafe extern "C" fn dm_mat_stack_export_udim_tile_png(
     if channel_code == 4 && st.normal_flip_green {
         for px in &mut tex.data { px[1] = 1.0 - px[1]; }
     }
+    if channel_code == 6 {
+        tex = st.fit_glow(tex);
+    }
     let srgb = channel_code == 0 || channel_code == 6;
     let bytes = dittomesh_core::image_io::encode_png(&tex.flipped_v(), channel_code == 7, srgb);
     if !out_ptr.is_null() && out_cap >= bytes.len() {
@@ -13245,6 +13288,39 @@ mod paint_archive_tests {
     }
 
     #[test]
+    fn a_material_goes_out_as_a_document_and_its_pictures() {
+        unsafe {
+            let scene = dm_scene_create();
+            let id = dm_mesh_create_cube(scene, 2.0);
+            let stack = dm_mat_stack_create(16, 16);
+            let fill = dm_mat_stack_add_fill_layer(stack, 0.5, 0.4, 0.3, 1.0, 0.0, 0.5, 0.5);
+            assert_eq!(dm_mat_stack_glow_strength(stack), 1.0);
+            assert_eq!(dm_mat_stack_set_fill_values(stack, fill, 0.5, 0.4, 0.3, 1.0, 0.0, 0.5, 0.5, 4.0, 1.0, 0.0), 1);
+            assert_eq!(dm_mat_stack_register_custom_channel(stack, c"Wetness".as_ptr(), 0.0, 0.0, 0.0, 1.0, 1, 4, 0), 1);
+            dm_mat_stack_set_fill_custom_channel(stack, fill, c"Wetness".as_ptr(), 0.5, 0.5, 0.5, 1.0);
+            dm_mat_stack_evaluate_dirty(stack);
+            assert_eq!(dm_mat_stack_glow_strength(stack), 4.0);
+            let file = |index| {
+                let mut size = 0;
+                let bytes = dm_io_export_material_file(scene, id, [stack].as_ptr(), 1, c"Cube".as_ptr(), c"maps".as_ptr(), index, &mut size);
+                (!bytes.is_null()).then(|| {
+                    let all = std::slice::from_raw_parts(bytes, size).to_vec();
+                    dm_bytes_free(bytes, size);
+                    let path = 4 + u32::from_le_bytes(all[..4].try_into().unwrap()) as usize;
+                    (String::from_utf8(all[4..path].to_vec()).unwrap(), all[path..].to_vec())
+                })
+            };
+            let files: Vec<_> = (0..).map_while(file).collect();
+            assert_eq!(files[0].0, "Cube.mtlx");
+            let document = String::from_utf8(files[0].1.clone()).unwrap();
+            assert!(files.len() > 5 && files[1..].iter().all(|(path, bytes)| document.contains(path.as_str()) && bytes.starts_with(b"\x89PNG")));
+            assert!(files.iter().any(|(path, _)| path.ends_with("_Wetness.png")), "{document}");
+            dm_mat_stack_destroy(stack);
+            dm_scene_destroy(scene);
+        }
+    }
+
+    #[test]
     fn a_stack_for_one_material_reaches_only_its_faces() {
         unsafe {
             let scene = dm_scene_create();
@@ -13268,7 +13344,7 @@ mod paint_archive_tests {
             assert_eq!(down(lid).tri_index, top.tri_index);
             assert!((down(rest).pos_y + 1.0).abs() < 1e-4, "through the top, to the bottom");
 
-            let layers = [rest, lid].map(|stack| unsafe { dm_mat_stack_add_paint_layer(stack) });
+            let layers = [rest, lid].map(|stack| dm_mat_stack_add_paint_layer(stack));
             let fill = |stack, layer| dm_mat_stack_polygon_fill_3d(stack, scene, id, layer, top.tri_index, 1, 0, 31, 0.8, 0.2, 0.4, 1.0, 0.1, 0.3, 0.5, 1.0);
             assert_eq!(fill(rest, layers[0]), 0);
             assert!(fill(lid, layers[1]) > 0);

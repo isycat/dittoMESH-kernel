@@ -481,9 +481,12 @@ impl Codec for PackedPbrMaps {
     fn put(&self, out: &mut Vec<u8>) {
         self.width.put(out);
         self.height.put(out);
-        out.push(u8::from(!self.aorm.is_empty()) | u8::from(!self.emissive.is_empty()) << 1 | u8::from(!self.normal.is_empty()) << 2);
+        out.push(u8::from(!self.aorm.is_empty()) | u8::from(!self.emissive.is_empty()) << 1 | u8::from(!self.normal.is_empty()) << 2 | u8::from(self.glow != 1.0) << 3);
         for map in [&self.base, &self.aorm, &self.emissive, &self.normal] {
             out.extend(map.iter().flat_map(|px| px.to_le_bytes()));
+        }
+        if self.glow != 1.0 {
+            self.glow.put(out);
         }
     }
     fn get(r: &mut Reader<'_>) -> Result<Self> {
@@ -491,7 +494,7 @@ impl Codec for PackedPbrMaps {
         let height = u32::get(r)?;
         let len = pixels(width, height)?;
         let present = u8::get(r)?;
-        if present > 7 {
+        if present > 15 {
             return Err(INVALID);
         }
         let mut map = |present: bool| -> Result<Vec<u32>> {
@@ -501,7 +504,9 @@ impl Codec for PackedPbrMaps {
             r.charge(len.saturating_mul(4))?;
             Ok(r.take(len * 4)?.chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect())
         };
-        Ok(Self { width, height, base: map(true)?, aorm: map(present & 1 != 0)?, emissive: map(present & 2 != 0)?, normal: map(present & 4 != 0)? })
+        let (base, aorm, emissive, normal) = (map(true)?, map(present & 1 != 0)?, map(present & 2 != 0)?, map(present & 4 != 0)?);
+        let glow = if present & 8 != 0 { f32::get(r)? } else { 1.0 };
+        Ok(Self { width, height, base, aorm, emissive, glow, normal })
     }
 }
 
@@ -720,6 +725,7 @@ tagged!(ColorSpace {
     1 => Srgb,
     2 => AcesCg,
     3 => LinearRec2020,
+    4 => Data,
 });
 tagged!(ProjectionMode {
     0 => Uv,

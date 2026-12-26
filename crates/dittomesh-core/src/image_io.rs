@@ -327,29 +327,41 @@ fn png_push_chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
     out.extend_from_slice(&c.to_be_bytes());
 }
 
+/// The numbers that a PNG holds for each pixel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PngPixels {
+    /// The first number of each texel.
+    Gray,
+    Rgb,
+    Rgba,
+}
+
 /// Encodes `Tex2D` as a standard **PNG** in either **8-bit RGBA** or **16-bit UNORM RGBA** (`bit_depth_16 = true`)!
 pub fn encode_png(tex: &Tex2D, bit_depth_16: bool, srgb: bool) -> Vec<u8> {
+    encode_png_as(tex, PngPixels::Rgba, bit_depth_16, srgb, true)
+}
+
+/// Encodes a **PNG** with only the numbers that are needed. `dither` hides the steps of 8 bits and is for colours: plain
+/// numbers would come back changed.
+pub fn encode_png_as(tex: &Tex2D, pixels: PngPixels, bit_depth_16: bool, srgb: bool, dither: bool) -> Vec<u8> {
     let w = tex.width.max(1);
     let h = tex.height.max(1);
-    let bpc = if bit_depth_16 { 2usize } else { 1usize };
-    let stride = w as usize * 4 * bpc;
-    let mut raw = Vec::with_capacity((stride + 1) * h as usize);
-
+    let (kept, color_type) = match pixels {
+        PngPixels::Gray => (1, 0),
+        PngPixels::Rgb => (3, 2),
+        PngPixels::Rgba => (4, 6),
+    };
+    let row_numbers = w as usize * 4;
+    let mut raw = Vec::with_capacity((w as usize * kept * if bit_depth_16 { 2 } else { 1 } + 1) * h as usize);
     if bit_depth_16 {
-        let u16s = tex.pack_rgba16_unorm(srgb);
-        for y in 0..h as usize {
+        for row in tex.pack_rgba16_unorm(srgb).chunks_exact(row_numbers) {
             raw.push(0); // Filter None
-            let row = y * w as usize * 4;
-            for i in 0..(w as usize * 4) {
-                raw.extend_from_slice(&u16s[row + i].to_be_bytes());
-            }
+            raw.extend(row.chunks_exact(4).flat_map(|px| &px[..kept]).flat_map(|v| v.to_be_bytes()));
         }
     } else {
-        let u8s = tex.pack_rgba8_dithered(srgb, true);
-        for y in 0..h as usize {
+        for row in tex.pack_rgba8_dithered(srgb, dither).chunks_exact(row_numbers) {
             raw.push(0);
-            let row = y * w as usize * 4;
-            raw.extend_from_slice(&u8s[row..row + w as usize * 4]);
+            if kept == 4 { raw.extend_from_slice(row) } else { raw.extend(row.chunks_exact(4).flat_map(|px| &px[..kept])) }
         }
     }
 
@@ -359,7 +371,7 @@ pub fn encode_png(tex: &Tex2D, bit_depth_16: bool, srgb: bool) -> Vec<u8> {
     ihdr[0..4].copy_from_slice(&w.to_be_bytes());
     ihdr[4..8].copy_from_slice(&h.to_be_bytes());
     ihdr[8] = if bit_depth_16 { 16 } else { 8 };
-    ihdr[9] = 6; // RGBA
+    ihdr[9] = color_type;
     png_push_chunk(&mut out, b"IHDR", &ihdr);
     let z = zlib_encode_stored(&raw);
     png_push_chunk(&mut out, b"IDAT", &z);
