@@ -6405,6 +6405,7 @@ fn exported(mesh: &Mesh) -> std::borrow::Cow<'_, Mesh> {
     let mut shown = mesh.evaluate_modifiers();
     shown.name.clone_from(&mesh.name);
     shown.material_names.clone_from(&mesh.material_names);
+    shown.hidden_backs.clone_from(&mesh.hidden_backs);
     std::borrow::Cow::Owned(shown)
 }
 
@@ -8296,6 +8297,27 @@ pub unsafe extern "C" fn dm_mesh_material_name(
     let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return 0; };
     let Some(name) = mesh.material_names.get(slot_idx as usize) else { return 0; };
     unsafe { copy_utf8_to_c(name, out_utf8, cap) }
+})
+}
+
+/// Whether a material slot shows only the fronts of its faces.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mesh_material_hides_backs(scene: *const DmScene, mesh_id: u64, slot_idx: u32) -> u32 {
+    catch_ffi_panic("dm_mesh_material_hides_backs", FfiFallback::ffi_fallback(), || {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return 0; };
+    u32::from(mesh.hidden_backs.contains(slot_idx))
+})
+}
+
+/// Rays pass through hidden backs too. Between `dm_mesh_begin_edit` and `dm_mesh_end_edit` this can be undone. Returns
+/// whether it changed anything.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mesh_set_material_hides_backs(scene: *mut DmScene, mesh_id: u64, slot_idx: u32, hides: u32) -> u32 {
+    catch_ffi_panic("dm_mesh_set_material_hides_backs", FfiFallback::ffi_fallback(), || {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    u32::from(mesh.hidden_backs.set(slot_idx, hides != 0))
 })
 }
 

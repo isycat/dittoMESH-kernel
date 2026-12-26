@@ -890,6 +890,7 @@ impl SurfaceRenderCache {
         mesh.modifiers = stack;
         eval.mode = mesh.mode;
         eval.material_names = mesh.material_names.clone();
+        eval.hidden_backs = mesh.hidden_backs.clone();
         // The same goes for the result. A generation raised after this would be the one of the next edit,
         // which would then look as if it was shown already.
         eval.sync_moonshine_render_buffer();
@@ -2095,7 +2096,7 @@ pub fn pick_vertex_ndc(
                     let dist = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
                     if dist > 1e-4 {
                         let dir = [d[0] / dist, d[1] / dist, d[2] / dist];
-                        if let Some(hit) = mesh.ray_bvh.raycast(&mesh.geom, eye, dir, dist - 1e-3) {
+                        if let Some(hit) = mesh.raycast_shown(eye, dir, dist - 1e-3) {
                             let ti = hit.tri_index as usize;
                             let h0 = mesh.geom.tri_indices[ti * 3] as usize;
                             let h1 = mesh.geom.tri_indices[ti * 3 + 1] as usize;
@@ -2182,7 +2183,7 @@ pub fn pick_edge_ndc(
                     let eps = (dist * 2e-3).max(1e-3);
                     if dist > eps {
                         let dir = [d[0] / dist, d[1] / dist, d[2] / dist];
-                        if let Some(hit) = mesh.ray_bvh.raycast(&mesh.geom, eye, dir, dist - eps) {
+                        if let Some(hit) = mesh.raycast_shown(eye, dir, dist - eps) {
                             let ti = hit.tri_index as usize;
                             let h0 = mesh.geom.tri_indices[ti * 3] as usize;
                             let h1 = mesh.geom.tri_indices[ti * 3 + 1] as usize;
@@ -2513,7 +2514,6 @@ fn select_screen_shape(
             let px = &mesh.geom.px;
             let py = &mesh.geom.py;
             let pz = &mesh.geom.pz;
-            let rbvh = &mesh.ray_bvh;
             parallel_for(vc, 1024, |s, e| {
                 for i in s..e {
                     let p = [px[i], py[i], pz[i]];
@@ -2525,7 +2525,7 @@ fn select_screen_shape(
                         let dist = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
                         if dist > 1e-4 {
                             let dir = [d[0] / dist, d[1] / dist, d[2] / dist];
-                            if let Some(hit) = rbvh.raycast(&mesh.geom, eye, dir, dist - 1e-3) {
+                            if let Some(hit) = mesh.raycast_shown(eye, dir, dist - 1e-3) {
                                 let ti = hit.tri_index as usize;
                                 let h0 = mesh.geom.tri_indices[ti * 3] as usize;
                                 let h1 = mesh.geom.tri_indices[ti * 3 + 1] as usize;
@@ -2557,7 +2557,6 @@ fn select_screen_shape(
             let mut hits = vec![0u8; ec];
             let hm = mesh.topo.as_ref().unwrap();
             let geom = &mesh.geom;
-            let rbvh = &mesh.ray_bvh;
             for e in hm.edge_alive.iter_ones() {
                 let ei = e as usize;
                 let a = hm.edge_v0[ei] as usize;
@@ -2576,7 +2575,7 @@ fn select_screen_shape(
                     let d = [p[0] - eye[0], p[1] - eye[1], p[2] - eye[2]];
                     let dist = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
                     if dist > 1e-4 {
-                        if let Some(hit) = rbvh.raycast(geom, eye, [d[0] / dist, d[1] / dist, d[2] / dist], dist - 1e-3) {
+                        if let Some(hit) = mesh.raycast_shown(eye, [d[0] / dist, d[1] / dist, d[2] / dist], dist - 1e-3) {
                             let ti = hit.tri_index as usize;
                             let h0 = geom.tri_indices[ti * 3] as usize;
                             let h1 = geom.tri_indices[ti * 3 + 1] as usize;
@@ -2609,7 +2608,6 @@ fn select_screen_shape(
             let mut hits = vec![0u8; fc];
             let hm = mesh.topo.as_ref().unwrap();
             let geom = &mesh.geom;
-            let rbvh = &mesh.ray_bvh;
             let mut ring = Vec::with_capacity(8);
             let mut proj_ring: Vec<[f32; 2]> = Vec::with_capacity(8);
             for f in hm.face_alive.iter_ones() {
@@ -2645,7 +2643,7 @@ fn select_screen_shape(
                         if dist <= 1e-4 {
                             return true;
                         }
-                        let Some(hit) = rbvh.raycast(geom, eye, [d[0] / dist, d[1] / dist, d[2] / dist], dist - 1e-3) else {
+                        let Some(hit) = mesh.raycast_shown(eye, [d[0] / dist, d[1] / dist, d[2] / dist], dist - 1e-3) else {
                             return true;
                         };
                         if hit.face_index == f {

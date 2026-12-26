@@ -1,5 +1,5 @@
 //! What a `.d3d` archive keeps after the records that every reader knows: the other skeletons, and for each mesh its
-//! other attributes, hidden parts, sculpt layers, shape keys, subdivision levels and the pose that its skin rests in.
+//! other attributes, hidden parts, material slots with hidden backs, sculpt layers, shape keys, subdivision levels and the pose that its skin rests in.
 //!
 //! These are chunks with a tag and a length, so readers skip those they don't know, and older ones stop before them.
 
@@ -36,6 +36,7 @@ const TRIANGLES: u8 = 8;
 const LEVEL_ATTRIBUTES: u8 = 9;
 const PLACEMENT: u8 = 10;
 const OWN_NORMALS: u8 = 11;
+const HIDDEN_BACKS: u8 = 12;
 
 /// A mesh to write: `shape` has its polygons, and `mesh` everything that belongs to vertices.
 pub(super) struct Source<'a> {
@@ -311,6 +312,9 @@ fn write_mesh(out: &mut Vec<u8>, source: &Source<'_>) {
     if let Some(placement) = &mesh.placement {
         record(out, PLACEMENT, |out| placement.iter().for_each(|&v| write_f32(out, v)));
     }
+    if !mesh.hidden_backs.is_empty() {
+        record(out, HIDDEN_BACKS, |out| write_indices(out, mesh.hidden_backs.slots()));
+    }
 }
 
 fn read_mesh(r: &mut Reader<'_>, mesh: &mut Mesh) -> Result<(), String> {
@@ -341,6 +345,7 @@ fn read_mesh(r: &mut Reader<'_>, mesh: &mut Mesh) -> Result<(), String> {
                 }
                 mesh.placement = Some(placement);
             }
+            HIDDEN_BACKS => mesh.hidden_backs = read_indices(body, usize::MAX)?.into_iter().collect(),
             SKIN => mesh.skin = read_skin(body, &mesh.geom)?,
             _ => {}
         }

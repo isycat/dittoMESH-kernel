@@ -10,6 +10,7 @@ use std::sync::LazyLock;
 use std::sync::mpsc;
 
 use dittomesh_core::Scene;
+use dittomesh_core::hidden_backs::HiddenBacks;
 use pipelines::GpuPipelines;
 use resources::{
     BackdropUniforms, BlurUniforms, COLOR_FORMAT, DefaultTextures, EmissiveUniforms, FrameTargets,
@@ -293,8 +294,11 @@ pub struct GpuViewport {
     depth_tris_vbo: DynamicVertexBuffer,
     overlay_gens: GpuOverlayGenerations,
     mip_upload_scratch: Vec<u32>,
-    draw_batches_scratch: Vec<(u64, u32, u32, usize, bool)>,
-    emissive_batches_scratch: Vec<(u64, u32, u32, usize)>,
+    /// Of each run: mesh, first index, number of indices, bind group, whether it is selected, and which of a pair of pipelines draws it.
+    draw_batches_scratch: Vec<(u64, u32, u32, usize, bool, usize)>,
+    emissive_batches_scratch: Vec<(u64, u32, u32, usize, usize)>,
+    /// The material slots of the meshes that show only the fronts of their faces.
+    hidden_backs: HashMap<u64, HiddenBacks>,
     stats: GpuViewportStats,
     next_frame_seq: u64,
     /// Goes up whenever vertex or index data of any mesh is uploaded or a mesh is dropped.
@@ -435,6 +439,7 @@ impl GpuViewport {
             mip_upload_scratch: Vec::new(),
             draw_batches_scratch: Vec::new(),
             emissive_batches_scratch: Vec::new(),
+            hidden_backs: HashMap::new(),
             stats: GpuViewportStats::default(),
             next_frame_seq: 1,
             geometry_epoch: 0,
@@ -484,9 +489,14 @@ impl GpuViewport {
         scene.refresh_modifier_targets(mesh_id, false);
         let Some(mesh) = scene.get_mut(mesh_id) else {
             self.meshes.remove(&mesh_id);
+            self.hidden_backs.remove(&mesh_id);
             return false;
         };
         let sync_stats = GpuMeshBuffers::sync_from_mesh(&mut self.meshes, &self.device, &self.queue, mesh_id, mesh);
+        if self.hidden_backs.get(&mesh_id) != Some(&mesh.hidden_backs) {
+            self.hidden_backs.insert(mesh_id, mesh.hidden_backs.clone());
+            self.geometry_epoch += 1;
+        }
         self.record_mesh_sync_stats(sync_stats);
         self.meshes.contains_key(&mesh_id)
     }
@@ -509,6 +519,7 @@ impl GpuViewport {
 
     pub fn remove_mesh(&mut self, mesh_id: u64) {
         self.meshes.remove(&mesh_id);
+        self.hidden_backs.remove(&mesh_id);
         self.geometry_epoch += 1;
     }
 
@@ -1185,11 +1196,7 @@ impl GpuViewport {
 
         // 2. Sync all referenced meshes from Scene into resident GPU VBOs/IBOs.
         for d in draws {
-            scene.refresh_modifier_targets(d.mesh_id, false);
-            if let Some(mesh) = scene.get_mut(d.mesh_id) {
-                let s = GpuMeshBuffers::sync_from_mesh(&mut self.meshes, &self.device, &self.queue, d.mesh_id, mesh);
-                self.record_mesh_sync_stats(s);
-            }
+            self.sync_mesh(scene, d.mesh_id);
         }
 
         // 3. Gather per-draw-call mesh bind group indices (cached by UBO slot + texture view generations).
@@ -1342,7 +1349,8 @@ impl GpuViewport {
                     self.mesh_bgs[ubo_idx] = Some((bg_key, bg));
                     self.mesh_bg_create_count += 1;
                 }
-                draw_batches.push((d.mesh_id, run.first_index, run.index_count, ubo_idx, d.selected != 0));
+                let front = usize::from(self.hidden_backs.get(&d.mesh_id).is_some_and(|hidden| hidden.contains(run.slot)));
+                draw_batches.push((d.mesh_id, run.first_index, run.index_count, ubo_idx, d.selected != 0, front));
                 ubo_idx += 1;
 
                 if want_bloom {
@@ -1394,7 +1402,7 @@ impl GpuViewport {
                         self.emissive_bgs[em_ubo_idx] = Some((em_key, em_bg));
                         self.mesh_bg_create_count += 1;
                     }
-                    emissive_batches.push((d.mesh_id, run.first_index, run.index_count, em_ubo_idx));
+                    emissive_batches.push((d.mesh_id, run.first_index, run.index_count, em_ubo_idx, front));
                     em_ubo_idx += 1;
                 }
             }
@@ -1468,7 +1476,7 @@ impl GpuViewport {
         if any_selected && disp_scale_fixed == 0 {
             mask_key.push(self.geometry_epoch);
             mask_key.extend(desc.view_proj.iter().map(|f| u64::from(f.to_bits())));
-            for &(mesh_id, first_index, index_count, _, selected) in &draw_batches {
+            for &(mesh_id, first_index, index_count, _, selected, _) in &draw_batches {
                 if selected {
                     mask_key.extend([mesh_id, u64::from(first_index), u64::from(index_count)]);
                 }
@@ -1565,11 +1573,11 @@ impl GpuViewport {
                 depth_stencil_attachment: None,
                 ..Default::default()
             });
-            pass.set_pipeline(&self.pipelines.outline_mask);
-            for &(mesh_id, first_index, index_count, bg_idx, selected) in &draw_batches {
+            for &(mesh_id, first_index, index_count, bg_idx, selected, front) in &draw_batches {
                 if !selected {
                     continue;
                 }
+                pass.set_pipeline(&self.pipelines.outline_mask[front]);
                 if let (Some(mb), Some((_, bg))) = (self.meshes.get(&mesh_id), self.mesh_bgs[bg_idx].as_ref()) {
                     pass.set_bind_group(0, bg, &[]);
                     pass.set_vertex_buffer(0, mb.vertex_buf.slice(..));
@@ -1602,8 +1610,8 @@ impl GpuViewport {
                     }),
                     ..Default::default()
                 });
-                pass.set_pipeline(&self.pipelines.bloom_emissive);
-                for &(mesh_id, first_index, index_count, bg_idx) in &emissive_batches {
+                for &(mesh_id, first_index, index_count, bg_idx, front) in &emissive_batches {
+                    pass.set_pipeline(&self.pipelines.bloom_emissive[front]);
                     if let (Some(mb), Some((_, bg))) = (self.meshes.get(&mesh_id), self.emissive_bgs[bg_idx].as_ref()) {
                         pass.set_bind_group(0, bg, &[]);
                         pass.set_vertex_buffer(0, mb.vertex_buf.slice(..));
@@ -1695,13 +1703,10 @@ impl GpuViewport {
 
             // 3b. Meshes (unless pure Wireframe mode = 2).
             if shading_mode != 2 {
-                let mesh_pipe = if shading_mode == 3 {
-                    &self.pipelines.mesh_xray
-                } else {
-                    &self.pipelines.mesh_opaque
-                };
-                pass.set_pipeline(mesh_pipe);
-                for &(mesh_id, first_index, index_count, bg_idx, _) in &draw_batches {
+                for &(mesh_id, first_index, index_count, bg_idx, _, front) in &draw_batches {
+                    // X-ray shows what lies behind a surface, so it leaves no side out.
+                    let xray = shading_mode == 3;
+                    pass.set_pipeline(if xray { &self.pipelines.mesh_xray } else { &self.pipelines.mesh_opaque[front] });
                     if let (Some(mb), Some((_, bg))) = (self.meshes.get(&mesh_id), self.mesh_bgs[bg_idx].as_ref()) {
                         pass.set_bind_group(0, bg, &[]);
                         pass.set_vertex_buffer(0, mb.vertex_buf.slice(..));
@@ -3566,6 +3571,34 @@ mod tests {
             "Expected partial edit VBO bytes < 20% of full ({edit_full_bytes}), got {}",
             s_edit.vbo_bytes_uploaded
         );
+    }
+
+    #[test]
+    fn hidden_backs_are_not_drawn_and_give_no_outline() {
+        let Ok(mut gpu) = GpuViewport::new() else {
+            return;
+        };
+        let mut scene = Scene::new();
+        // The camera is inside, so it sees only backs.
+        let mesh_id = scene.add_mesh(dittomesh_core::primitives::make_cube(10.0));
+        let (w, h) = (32u32, 32u32);
+        let mut picture = |scene: &mut Scene, draws: &[GpuMeshDraw], shading: i32| {
+            let mut out = vec![0u8; (w * h * 4) as usize];
+            let desc = GpuFrameDesc { shading_mode: shading, ..test_frame_desc(w, h, [0.0, 0.0, 1.0]) };
+            gpu.render_frame(scene, &desc, draws, &GpuOverlayDesc::default(), &mut out).unwrap();
+            out
+        };
+        for selected in [0, 1] {
+            let draws = [GpuMeshDraw { mesh_id, selected, opacity: 1.0, slots_ptr: std::ptr::null(), slot_count: 0, _pad: 0 }];
+            let nothing = picture(&mut scene, &[], 0);
+            assert!(picture(&mut scene, &draws, 0) != nothing);
+            let xray = picture(&mut scene, &draws, 3);
+            scene.get_mut(mesh_id).unwrap().hidden_backs.set(0, true);
+            assert!(picture(&mut scene, &draws, 0) == nothing);
+            assert!(picture(&mut scene, &draws, 3) != nothing);
+            scene.get_mut(mesh_id).unwrap().hidden_backs.set(0, false);
+            assert!(picture(&mut scene, &draws, 3) == xray);
+        }
     }
 
     #[test]

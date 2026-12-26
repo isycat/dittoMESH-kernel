@@ -1100,6 +1100,8 @@ pub fn export_usda(mesh: &Mesh, skeleton: Option<&Skeleton>) -> String {
     out.push_str(&format!("def {root} \"Root\"\n{{\n    def Mesh \"{mesh_name}\"{schemas}\n    {{\n"));
     // Without this a mesh is the cage of a subdivision surface.
     out.push_str("        uniform token subdivisionScheme = \"none\"\n");
+    // USD has this only for a whole mesh, and not for a material.
+    out.push_str(&format!("        uniform bool doubleSided = {}\n", u8::from(!mesh.hides_all_backs())));
     out.push_str("        int[] faceVertexCounts = [");
     for t in 0..tc {
         if t > 0 { out.push_str(", "); }
@@ -1826,6 +1828,9 @@ pub fn import_fbx_ascii(src: &str) -> Result<SceneAsset, String> {
     import_fbx_nodes(&fbx_text::read(src)?)
 }
 
+/// What a `Culling` says when an object shows only the fronts of its faces.
+const FBX_HIDES_BACKS: &str = "CullingOnCCW";
+
 /// The scene that the nodes of a binary or a text file describe.
 fn import_fbx_nodes(roots: &[FbxNode]) -> Result<SceneAsset, String> {
     // 1. Read GlobalSettings: UpAxis (2 = Z-up -> convert to Y-up via Rx(-90°)) and UnitScaleFactor, the size of a unit in
@@ -1872,6 +1877,7 @@ fn import_fbx_nodes(roots: &[FbxNode]) -> Result<SceneAsset, String> {
         kind: String,
         lcl_mat: [f64; 16],
         geom_mat: [f64; 16],
+        hides_backs: bool,
     }
     struct FbxClusterInfo {
         id: i64,
@@ -1929,6 +1935,9 @@ fn import_fbx_nodes(roots: &[FbxNode]) -> Result<SceneAsset, String> {
                         kind,
                         lcl_mat: local.matrix(),
                         geom_mat: FbxTransform { translation: geo_t, rotation: geo_r, scaling: geo_s, ..Default::default() }.matrix(),
+                        hides_backs: ch.children.iter().any(|n| {
+                            n.name == "Culling" && matches!(n.props.first(), Some(FbxProp::Str(culling)) if culling == FBX_HIDES_BACKS)
+                        }),
                     };
                     models.insert(id, info);
                     model_order.push(id);
@@ -1999,6 +2008,7 @@ fn import_fbx_nodes(roots: &[FbxNode]) -> Result<SceneAsset, String> {
     let mut face_mat_ids: Vec<u32> = Vec::new();
     let mut geom_vert_base: BTreeMap<i64, Vec<(usize, usize)>> = BTreeMap::new();
     let mut parts: Vec<ImportedPart> = Vec::new();
+    let mut parts_hide_backs: Vec<bool> = Vec::new();
 
     // Where the vertices of each geometry are, once for every object that shows it.
     for gnode in &geometries {
@@ -2126,6 +2136,7 @@ fn import_fbx_nodes(roots: &[FbxNode]) -> Result<SceneAsset, String> {
                 vertices: v_base..all_verts.len(),
                 faces: first_face..face_mat_ids.len(),
             });
+            parts_hide_backs.push(owner_model_id.is_some_and(|id| models[&id].hides_backs));
         }
     }
 
@@ -2139,6 +2150,7 @@ fn import_fbx_nodes(roots: &[FbxNode]) -> Result<SceneAsset, String> {
     }
     let normals = expand_polygon_corners_to_triangles(&mesh, &offsets, &flat, &corner_normals);
     crate::own_normals::keep_imported(&mut mesh, &normals);
+    mesh.hidden_backs = parts::hidden_backs(&parts, &parts_hide_backs, &face_mat_ids);
     if !face_mat_ids.is_empty() && face_mat_ids.len() == mesh.topo.as_ref().map_or(0, |t| t.face_alive.len()) {
         mesh.attrs.columns.insert((AttrDomain::Face, semantic::MATERIAL_SLOT.to_string()), AttrColumn::U32(face_mat_ids));
     }

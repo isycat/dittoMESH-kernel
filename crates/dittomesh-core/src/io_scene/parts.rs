@@ -1,9 +1,11 @@
 //! The objects of an imported file. Reading makes one mesh of them, which [`Mesh::split_imported_parts`] takes apart.
 
+use std::collections::BTreeMap;
 use std::ops::Range;
 
 use super::{attach_face_slots, bind_as_read};
 use crate::attr::{AttrColumn, AttrDomain, semantic};
+use crate::hidden_backs::HiddenBacks;
 use crate::scene::Mesh;
 
 /// The place of one object of a file in the mesh that holds them all.
@@ -18,6 +20,17 @@ pub struct ImportedPart {
 pub(super) fn note_parts(mesh: &mut Mesh, mut parts: Vec<ImportedPart>) {
     parts.retain(|p| !p.faces.is_empty());
     mesh.imported_parts = if parts.len() > 1 { parts } else { Vec::new() };
+}
+
+/// The slots that show only on parts that hide the backs of their faces, for files that say so of an object.
+pub(super) fn hidden_backs(parts: &[ImportedPart], hide: &[bool], slots: &[u32]) -> HiddenBacks {
+    let mut all_hide = BTreeMap::new();
+    for (part, hides) in parts.iter().zip(hide) {
+        for slot in slots.get(part.faces.clone()).unwrap_or_default() {
+            *all_hide.entry(*slot).or_insert(true) &= hides;
+        }
+    }
+    all_hide.into_iter().filter(|(_, hides)| *hides).map(|(slot, _)| slot).collect()
 }
 
 fn cut(column: &AttrColumn, range: Range<usize>) -> Option<AttrColumn> {
@@ -99,6 +112,7 @@ impl Mesh {
             .iter()
             .map(|&s| self.material_names.get(s as usize).cloned().unwrap_or_else(|| "Default".into()))
             .collect();
+        mesh.hidden_backs = self.hidden_backs.only(&used);
         mesh.imported_materials = self.imported_materials.only(&used);
         mesh.attrs.columns.remove(&(AttrDomain::Face, semantic::MATERIAL_SLOT.to_string()));
         let own = of_file.iter().map(|s| used.partition_point(|u| u < s) as u32).collect();

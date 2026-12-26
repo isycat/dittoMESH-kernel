@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use crate::attr::{AttrColumn, AttrDomain, semantic};
-use super::parts::note_parts;
+use super::parts::{hidden_backs, note_parts};
 use super::{
     ImportedPart, SceneAsset, attach_face_slots, attach_polygon_corner_uvs, bind_as_read, mat4_det3, mat4_euler_deg, mat4_euler_xyz_deg, mat4_identity, mat4_inverse, mat4_mul, mat4_point,
     mat4_scale, mat4_translation,
@@ -310,6 +310,8 @@ struct Scene<'a> {
     joints: Vec<&'a str>,
     skins: Vec<Skin<'a>>,
     parts: Vec<ImportedPart>,
+    /// Whether each of them says that only the fronts of its faces show.
+    parts_hide_backs: Vec<bool>,
 }
 
 /// How joints move the points of one mesh.
@@ -413,6 +415,7 @@ impl<'a> Scene<'a> {
             vertices: first as usize..self.points.len(),
             faces: first_face..self.slots.len(),
         });
+        self.parts_hide_backs.push(matches!(prim.word("doubleSided"), Some("0" | "false")));
     }
 }
 
@@ -556,7 +559,9 @@ pub fn import_usda(src: &str) -> Result<SceneAsset, String> {
         names.push("Default".into());
     }
     let last = names.len().saturating_sub(1) as u32;
-    attach_face_slots(&mut mesh, scene.slots.into_iter().map(|s| s.min(last)).collect());
+    let slots: Vec<u32> = scene.slots.into_iter().map(|s| s.min(last)).collect();
+    mesh.hidden_backs = hidden_backs(&scene.parts, &scene.parts_hide_backs, &slots);
+    attach_face_slots(&mut mesh, slots);
     mesh.material_names.clone_from(&names);
     bind_as_read(&mut mesh);
     note_parts(&mut mesh, scene.parts);

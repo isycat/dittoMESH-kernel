@@ -396,6 +396,8 @@ pub(super) fn read_mesh(root: &Json, nodes: &Nodes, rig: Option<&Rig>, data: &Ac
     mesh.material_names = (material_names.iter().enumerate())
         .map(|(i, m)| m.get("name").and_then(Json::as_str).map_or_else(|| format!("Material_{i}"), str::to_string))
         .collect();
+    let two_sided = |m: &Json| matches!(m.get("doubleSided"), Some(Json::Bool(true)));
+    mesh.hidden_backs = (0u32..).zip(material_names).filter(|(_, m)| !two_sided(m)).map(|(slot, _)| slot).collect();
     if parts.without_material && materials > 0 {
         mesh.material_names.push("Default".into());
     }

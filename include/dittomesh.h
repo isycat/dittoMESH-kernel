@@ -984,6 +984,9 @@ int32_t dm_mesh_sync_surface_render_view(DmScene* scene, DmMeshId mesh_id, DmSur
 int32_t dm_mesh_sync_uv_overlay(DmScene* scene, DmMeshId mesh_id, DmUvOverlayView* out_view);
 uint32_t dm_mesh_material_count(const DmScene* scene, DmMeshId mesh_id);
 uint32_t dm_mesh_material_name(const DmScene* scene, DmMeshId mesh_id, uint32_t slot_idx, uint8_t* out_utf8, uint32_t cap);
+/* Whether a material slot shows only the fronts of its faces. Rays pass through hidden backs too. */
+uint32_t dm_mesh_material_hides_backs(const DmScene* scene, DmMeshId mesh_id, uint32_t slot_idx);
+uint32_t dm_mesh_set_material_hides_backs(DmScene* scene, DmMeshId mesh_id, uint32_t slot_idx, uint32_t hides);
 
 /* What an imported FBX or GLB file says about a material. Channels are linear and multiply the pictures, which are numbers
    for dm_mesh_imported_picture, or -1. The opacity in base_color counts only when opaque is 0. */

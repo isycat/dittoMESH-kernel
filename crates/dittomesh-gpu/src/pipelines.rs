@@ -198,6 +198,12 @@ fn additive_blend() -> wgpu::BlendState {
     }
 }
 
+/// The pipeline that draws both sides of a surface, and the one that leaves out the backs.
+fn both_and_front(make: impl Fn(Option<wgpu::Face>) -> wgpu::RenderPipeline) -> [wgpu::RenderPipeline; 2] {
+    [make(None), make(Some(wgpu::Face::Back))]
+}
+
+/// Those that come in pairs draw both sides of a surface, or leave out the backs.
 pub struct GpuPipelines {
     pub backdrop_bgl: wgpu::BindGroupLayout,
     pub grid_bgl: wgpu::BindGroupLayout,
@@ -207,10 +213,10 @@ pub struct GpuPipelines {
     pub bloom_comp_bgl: wgpu::BindGroupLayout,
 
     pub backdrop: wgpu::RenderPipeline,
-    pub mesh_opaque: wgpu::RenderPipeline,
+    pub mesh_opaque: [wgpu::RenderPipeline; 2],
     pub mesh_xray: wgpu::RenderPipeline,
     pub grid: wgpu::RenderPipeline,
-    pub outline_mask: wgpu::RenderPipeline,
+    pub outline_mask: [wgpu::RenderPipeline; 2],
     pub outline_comp: wgpu::RenderPipeline,
     pub line_depth: wgpu::RenderPipeline,
     pub line_overlay: wgpu::RenderPipeline,
@@ -218,7 +224,7 @@ pub struct GpuPipelines {
     pub point_depth: wgpu::RenderPipeline,
     pub point_overlay: wgpu::RenderPipeline,
     pub sym_plane: wgpu::RenderPipeline,
-    pub bloom_emissive: wgpu::RenderPipeline,
+    pub bloom_emissive: [wgpu::RenderPipeline; 2],
     pub bloom_blur: wgpu::RenderPipeline,
     pub bloom_comp: wgpu::RenderPipeline,
 }
@@ -344,7 +350,7 @@ impl GpuPipelines {
             cache: None,
         });
 
-        let mesh_opaque = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let mesh_opaque = both_and_front(|cull_mode| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("pipe_mesh_opaque"),
             layout: Some(&mesh_layout),
             vertex: wgpu::VertexState {
@@ -356,7 +362,7 @@ impl GpuPipelines {
             primitive: wgpu::PrimitiveState {
                 topology: wgpu::PrimitiveTopology::TriangleList,
                 front_face: wgpu::FrontFace::Ccw,
-                cull_mode: None,
+                cull_mode,
                 ..Default::default()
             },
             depth_stencil: Some(wgpu::DepthStencilState {
@@ -383,7 +389,7 @@ impl GpuPipelines {
             }),
             multiview: None,
             cache: None,
-        });
+        }));
 
         let mesh_xray = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("pipe_mesh_xray"),
@@ -454,7 +460,7 @@ impl GpuPipelines {
             cache: None,
         });
 
-        let outline_mask = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let outline_mask = both_and_front(|cull_mode| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("pipe_outline_mask"),
             layout: Some(&mesh_layout),
             vertex: wgpu::VertexState {
@@ -463,7 +469,7 @@ impl GpuPipelines {
                 compilation_options: Default::default(),
                 buffers: &[moonshine_vbuf_layout()],
             },
-            primitive: wgpu::PrimitiveState::default(),
+            primitive: wgpu::PrimitiveState { cull_mode, ..Default::default() },
             depth_stencil: None,
             multisample: single_sample,
             fragment: Some(wgpu::FragmentState {
@@ -478,7 +484,7 @@ impl GpuPipelines {
             }),
             multiview: None,
             cache: None,
-        });
+        }));
 
         let outline_comp = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("pipe_outline_comp"),
@@ -585,7 +591,7 @@ impl GpuPipelines {
             msaa,
         );
 
-        let bloom_emissive = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let bloom_emissive = both_and_front(|cull_mode| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("pipe_bloom_emissive"),
             layout: Some(&tex_sample_layout),
             vertex: wgpu::VertexState {
@@ -594,7 +600,7 @@ impl GpuPipelines {
                 compilation_options: Default::default(),
                 buffers: &[moonshine_pos_uv_layout()],
             },
-            primitive: wgpu::PrimitiveState::default(),
+            primitive: wgpu::PrimitiveState { cull_mode, ..Default::default() },
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: DEPTH_FORMAT,
                 depth_write_enabled: true,
@@ -615,7 +621,7 @@ impl GpuPipelines {
             }),
             multiview: None,
             cache: None,
-        });
+        }));
 
         let bloom_blur = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("pipe_bloom_blur"),

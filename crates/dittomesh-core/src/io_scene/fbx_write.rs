@@ -139,13 +139,13 @@ fn geometry(mesh: &Mesh) -> FbxNode {
     object("Geometry", GEOMETRY, &mesh.name, "Mesh", children)
 }
 
-fn model(id: i64, name: &str, kind: &str, place: [f32; 3]) -> FbxNode {
+fn model(id: i64, name: &str, kind: &str, place: [f32; 3], culling: &str) -> FbxNode {
     let place = place.map(|v| FbxProp::F64(f64::from(v))).to_vec();
     let list = vec![
         property("Lcl Translation", "Lcl Translation", "", "A", place),
         property("DefaultAttributeIndex", "int", "Integer", "", vec![FbxProp::I32(0)]),
     ];
-    object("Model", id, name, kind, vec![number("Version", 232), properties(list), node("Shading", vec![FbxProp::Bool(true)], Vec::new()), word("Culling", "CullingOff")])
+    object("Model", id, name, kind, vec![number("Version", 232), properties(list), node("Shading", vec![FbxProp::Bool(true)], Vec::new()), word("Culling", culling)])
 }
 
 fn material(id: i64, name: &str) -> FbxNode {
@@ -163,7 +163,7 @@ fn rig(mesh: &Mesh, skeleton: &Skeleton, objects: &mut Vec<FbxNode>, links: &mut
         let from = parent.map_or([0.0; 3], |p| skeleton.bones[p].head);
         let size = property("Size", "double", "Number", "", vec![FbxProp::F64(1.0)]);
         objects.push(object("NodeAttribute", BONE_ATTRIBUTES + i as i64, &bone.name, "LimbNode", vec![word("TypeFlags", "Skeleton"), properties(vec![size])]));
-        objects.push(model(id, &bone.name, "LimbNode", std::array::from_fn(|k| bone.head[k] - from[k])));
+        objects.push(model(id, &bone.name, "LimbNode", std::array::from_fn(|k| bone.head[k] - from[k]), "CullingOff"));
         links.push((BONE_ATTRIBUTES + i as i64, id));
         links.push((id, parent.map_or(0, |p| BONES + p as i64)));
         pose.push(node("PoseNode", Vec::new(), vec![node("Node", vec![FbxProp::I64(id)], Vec::new()), floats("Matrix", at(bone.head))]));
@@ -218,7 +218,9 @@ fn rig(mesh: &Mesh, skeleton: &Skeleton, objects: &mut Vec<FbxNode>, links: &mut
 }
 
 fn scene(mesh: &Mesh, skeleton: Option<&Skeleton>) -> Vec<FbxNode> {
-    let mut objects = vec![geometry(mesh), model(MODEL, &mesh.name, "Mesh", [0.0; 3])];
+    // FBX has this only for a whole object, and not for a material.
+    let culling = if mesh.hides_all_backs() { super::FBX_HIDES_BACKS } else { "CullingOff" };
+    let mut objects = vec![geometry(mesh), model(MODEL, &mesh.name, "Mesh", [0.0; 3], culling)];
     let mut links = vec![(MODEL, 0), (GEOMETRY, MODEL)];
     for (i, name) in mesh.material_names.iter().enumerate() {
         objects.push(material(MATERIALS + i as i64, name));

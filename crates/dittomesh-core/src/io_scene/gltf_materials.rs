@@ -47,7 +47,7 @@ struct Writer<'a> {
 pub(super) fn write(mesh: &Mesh, parts: &[SlotPart], maps: &SceneMaps, use_webp: bool, bin: &mut Vec<u8>, views: &mut Vec<String>) -> Materials {
     let shown = parts.iter().map(|part| part.slot as usize + 1).max().unwrap_or(1);
     let painted = !matches!(maps, SceneMaps::None);
-    if !painted && mesh.material_names.is_empty() && shown == 1 {
+    if !painted && mesh.material_names.is_empty() && mesh.hidden_backs.is_empty() && shown == 1 {
         return Materials { of_parts: Vec::new(), extensions: String::new(), json: String::new() };
     }
     let count = shown.max(mesh.material_names.len());
@@ -100,7 +100,8 @@ pub(super) fn write(mesh: &Mesh, parts: &[SlotPart], maps: &SceneMaps, use_webp:
         let base = body.base.map_or_else(String::new, |texture| {
             format!(",\"pbrMetallicRoughness\":{{\"baseColorTexture\":{{\"index\":{texture}{drawn}}}")
         });
-        materials.push(format!("{{\"name\":\"{name}\"{base}{}}}", body.json));
+        let sides = if mesh.hidden_backs.contains(*slot) { "" } else { ",\"doubleSided\":true" };
+        materials.push(format!("{{\"name\":\"{name}\"{base}{}{sides}}}", body.json));
     }
     let mut json = format!(",\"materials\":[{}]", materials.join(","));
     if !writer.textures.is_empty() {

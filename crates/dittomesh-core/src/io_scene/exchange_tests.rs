@@ -687,6 +687,28 @@ fn glb_gives_every_material_its_own_maps() {
     assert_eq!(list(&json, "images").len(), 3);
 }
 
+#[test]
+fn files_say_which_materials_hide_their_backs() {
+    let mut cube = two_material_cube();
+    let glb = |cube: &Mesh| import_glb_scene(&export_glb_scene(cube, None, &[])).unwrap().mesh.hidden_backs.slots().to_vec();
+    let of_objects = |cube: &Mesh| {
+        let files = [import_fbx_binary(&export_fbx_binary(cube, None)), import_usda(&export_usda(cube, None))];
+        files.map(|read| read.unwrap().mesh.hidden_backs.slots().to_vec())
+    };
+    assert!(glb(&cube).is_empty() && of_objects(&cube).iter().all(Vec::is_empty));
+    cube.hidden_backs.set(1, true);
+    assert_eq!(glb(&cube), [1]);
+    assert!(of_objects(&cube).iter().all(Vec::is_empty), "FBX and USD can say it only of a whole object");
+    cube.hidden_backs.set(0, true);
+    assert_eq!(glb(&cube), [0, 1]);
+    assert_eq!(of_objects(&cube)[0], [0, 1]);
+    assert!(!of_objects(&cube)[1].is_empty());
+    let mut bare = make_cube(1.0);
+    assert!(glb(&bare).is_empty());
+    bare.hidden_backs.set(0, true);
+    assert_eq!(glb(&bare), [0]);
+}
+
 /// Two triangles with a material each, in a text FBX. The first leans although it is flat.
 const TWO_LOOKS: &str = r#"; FBX 7.4.0 project file
 Definitions: {
@@ -775,6 +797,7 @@ fn glb_hands_out_its_colours_and_pictures() {
     let whole = import_glb_scene_undecoded(&triangle_glb(nodes, meshes, "", picture)).unwrap().mesh;
     let parts = whole.split_imported_parts().unwrap();
     assert_eq!(parts[0].material_names, ["Glass"]);
+    assert_eq!([&parts[0], &parts[1]].map(|part| part.hidden_backs.slots()), [[0], [0]], "only a material shows one side unless it says otherwise");
     let glass = parts[0].imported_materials.slot(0).unwrap();
     assert_eq!((glass.base_color, glass.metallic, glass.roughness), ([0.1, 0.2, 0.3, 0.4], 0.25, 1.0));
     assert_eq!((glass.emissive, glass.opaque, glass.base_picture), ([2.0, 0.0, 4.0], false, None));

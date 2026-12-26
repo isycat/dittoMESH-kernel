@@ -99,6 +99,8 @@ pub struct Mesh {
     /// Whether the mesh had creases when the stroke began.
     stroke_found_creases: bool,
     pub material_names: Vec<String>,
+    /// The material slots that show only the fronts of their faces.
+    pub hidden_backs: crate::hidden_backs::HiddenBacks,
     /// The objects of the file that this mesh was read from, if it had several.
     pub imported_parts: Vec<crate::io_scene::ImportedPart>,
     /// What that file says about the materials.
@@ -181,6 +183,7 @@ impl Clone for Mesh {
             open_edit: None,
             stroke_found_creases: false,
             material_names: self.material_names.clone(),
+            hidden_backs: self.hidden_backs.clone(),
             imported_parts: self.imported_parts.clone(),
             imported_materials: self.imported_materials.clone(),
             transform_session: crate::viewport::EditTransformSession::default(),
@@ -250,6 +253,7 @@ impl Mesh {
             open_edit: None,
             stroke_found_creases: false,
             material_names: Vec::new(),
+            hidden_backs: Default::default(),
             imported_parts: Vec::new(),
             imported_materials: Default::default(),
             transform_session: crate::viewport::EditTransformSession::default(),
@@ -373,6 +377,7 @@ impl Mesh {
         copy.visible = self.visible;
         copy.mode = self.mode;
         copy.material_names = self.material_names.clone();
+        copy.hidden_backs = self.hidden_backs.clone();
         copy.ensure_topology();
         Some(copy)
     }
@@ -498,15 +503,25 @@ impl Mesh {
         }
     }
 
+    /// The first face that a ray meets and that shows from there: see [`Self::hidden_backs`].
     pub fn raycast(&mut self, origin: [f32; 3], dir: [f32; 3], t_max: f32) -> Option<RayHit> {
         if (self.mode == MeshMode::Sculpt || self.stroke.active)
             && self.pbvh.valid
             && !self.pbvh.leaves.is_empty()
         {
-            return self.pbvh.raycast(&self.geom, origin, dir, t_max);
+            return self.hidden_backs.first_shown(&self.geom, &self.attrs, origin, dir, t_max, |from, t_max| {
+                self.pbvh.raycast(&self.geom, from, dir, t_max)
+            });
         }
         self.ensure_ray_bvh();
-        self.ray_bvh.raycast(&self.geom, origin, dir, t_max)
+        self.raycast_shown(origin, dir, t_max)
+    }
+
+    /// As [`Self::raycast`], with the tree as it is.
+    pub(crate) fn raycast_shown(&self, origin: [f32; 3], dir: [f32; 3], t_max: f32) -> Option<RayHit> {
+        self.hidden_backs.first_shown(&self.geom, &self.attrs, origin, dir, t_max, |from, t_max| {
+            self.ray_bvh.raycast(&self.geom, from, dir, t_max)
+        })
     }
 
     // --- Sculpting ---
@@ -1248,6 +1263,7 @@ impl Mesh {
         let mut copy = Self::from_parts(self.name.clone(), self.geom.clone(), self.topo.clone());
         copy.attrs = self.attrs.clone();
         copy.material_names = self.material_names.clone();
+        copy.hidden_backs = self.hidden_backs.clone();
         copy
     }
 

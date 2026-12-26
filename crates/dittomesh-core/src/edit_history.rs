@@ -9,6 +9,7 @@
 
 use crate::attr::{AttrColumn, AttrDomain, AttributeStore};
 use crate::geometry::GeometryStore;
+use crate::hidden_backs::HiddenBacks;
 use crate::mesh_delta::{looks_the_same, same_attributes};
 use crate::modifiers::ModifierStack;
 use crate::multires::MultiresStack;
@@ -25,6 +26,7 @@ pub struct MeshExtras {
     transform: [f32; 16],
     placement: Option<[f32; 16]>,
     material_names: Vec<String>,
+    hidden_backs: HiddenBacks,
     multires: MultiresStack,
     sculpt_layers: SculptLayerStack,
     shape_keys: ShapeKeyStack,
@@ -38,6 +40,7 @@ impl MeshExtras {
             transform: mesh.transform,
             placement: mesh.placement,
             material_names: mesh.material_names.clone(),
+            hidden_backs: mesh.hidden_backs.clone(),
             multires: mesh.multires.clone(),
             sculpt_layers: mesh.sculpt_layers.clone(),
             shape_keys: mesh.shape_keys.clone(),
@@ -50,6 +53,7 @@ impl MeshExtras {
         std::mem::swap(&mut self.transform, &mut mesh.transform);
         std::mem::swap(&mut self.placement, &mut mesh.placement);
         std::mem::swap(&mut self.material_names, &mut mesh.material_names);
+        std::mem::swap(&mut self.hidden_backs, &mut mesh.hidden_backs);
         std::mem::swap(&mut self.multires, &mut mesh.multires);
         std::mem::swap(&mut self.sculpt_layers, &mut mesh.sculpt_layers);
         std::mem::swap(&mut self.shape_keys, &mut mesh.shape_keys);
@@ -65,6 +69,7 @@ impl MeshExtras {
         self.transform == mesh.transform
             && self.placement == mesh.placement
             && self.material_names == mesh.material_names
+            && self.hidden_backs == mesh.hidden_backs
             && self.multires.same_as(&mesh.multires)
             && self.sculpt_layers == mesh.sculpt_layers
             && self.shape_keys == mesh.shape_keys

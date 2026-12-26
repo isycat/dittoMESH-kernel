@@ -27,6 +27,7 @@ pub mod geo_nodes;
 pub mod geometry;
 pub mod grease_pencil;
 pub mod hair;
+pub mod hidden_backs;
 pub mod image_io;
 pub mod io;
 mod corner_colors;
