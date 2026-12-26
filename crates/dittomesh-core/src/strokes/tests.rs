@@ -82,7 +82,7 @@ fn stamps_of_a_stroke_add_up() {
     let brush = StrokeBrush { spacing: 0.1, flow: 0.3, ..brush(BrushTip::round(0.0)) };
     let surface = ball();
     let owned = Owned::of(&surface, None, (PIXELS, PIXELS), (1, 1));
-    let mut stamper = Stamper::new(&surface, &owned, None, (PIXELS, PIXELS), (1, 1));
+    let mut stamper = Stamper::new(&surface, &owned, (PIXELS, PIXELS), (1, 1));
     let tip = TipShape::of(&brush.tip);
     stamps(&brush, &stroke(&[])).iter().for_each(|stamp| stamper.add(stamp, &tip, None, None));
     close(0.874, amounts(&mut stamper)[(PIXELS * PIXELS / 2 + PIXELS / 2) as usize], 2e-3);
@@ -163,7 +163,7 @@ fn on_ball(laying: TipLaying, radius: f32, degrees: &[f32]) -> Vec<f32> {
 fn posed_on_ball(laying: TipLaying, radius: f32, pose: StampPose, degrees: &[f32]) -> Vec<f32> {
     let surface = ball();
     let owned = Owned::of(&surface, None, (PIXELS, PIXELS), (1, 1));
-    let mut stamper = Stamper::new(&surface, &owned, None, (PIXELS, PIXELS), (1, 1));
+    let mut stamper = Stamper::new(&surface, &owned, (PIXELS, PIXELS), (1, 1));
     let stamp = Stamp { center: [0.0, 0.0, 1.0], pose, radius, strength: 1.0, laying, axis: pose.normal, slack: 0.002 };
     stamper.add(&stamp, &TipShape::of(&BrushTip::Square), None, None);
     let all = amounts(&mut stamper);
@@ -299,4 +299,37 @@ fn a_stroke_in_a_view_lands_on_the_model_and_its_mirror_image_on_the_other_side(
         close(-a.center[0], b.center[0], 1e-5);
         close(a.center[1], b.center[1], 1e-5);
     }
+}
+
+#[test]
+fn no_texel_that_a_stamp_can_paint_is_left_out() {
+    let surface = ball();
+    let owned = Owned::of(&surface, None, (PIXELS, PIXELS), (1, 1));
+    let everywhere = ([0; 2], [PIXELS as i32 - 1; 2]);
+    let mut painted = 0;
+    for (seed, laying) in [TipLaying::Wrapped, TipLaying::Tangent, TipLaying::View].into_iter().enumerate() {
+        let brush = StrokeBrush { size_space: SizeSpace::Model, size: 0.3, rotation: 0.4, laying, ..brush(BrushTip::round(0.0)) };
+        let tip = TipShape::of(&brush.tip);
+        let stroke = Stroke { points: vec![[0.42, 0.45, 0.0], [0.6, 0.57, 1.0]], pressure: Vec::new(), view: Some(front_view(None)), seed: seed as u32 };
+        let camera = crate::strokes::StrokeCamera::of(&front_view(None), false).unwrap();
+        stamps_of(&Ground::Model { surface: &surface, camera }, &brush, &stroke, |stamp| {
+            for triangle in &owned.triangles {
+                let on_tip = OnTip::of(&stamp, triangle);
+                let tip = tip.at_detail(on_tip.detail);
+                let mut visited = std::collections::HashSet::new();
+                triangle.each_texel(everywhere.0, everywhere.1, &on_tip.strips(tip.reach(), triangle), |x, y, _| {
+                    visited.insert((x, y));
+                });
+                let may_reach = [tip.reach()[0], tip.reach()[1], on_tip.deepest()].into_iter().enumerate().all(|(axis, limit)| on_tip.may_reach(axis, limit, triangle));
+                triangle.each_texel(everywhere.0, everywhere.1, &[], |x, y, _| {
+                    let (tip_x, tip_y, left) = on_tip.place(x, y);
+                    if left > 0.0 && tip.strength(tip_x, tip_y) > 0.0 {
+                        assert!(may_reach && visited.contains(&(x, y)));
+                        painted += 1;
+                    }
+                });
+            }
+        });
+    }
+    assert!(painted > 10_000, "{painted}");
 }

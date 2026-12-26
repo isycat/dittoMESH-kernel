@@ -189,6 +189,7 @@ impl Unwrapped {
         })
     }
 
+    #[inline]
     fn weights(&self, x: i32, y: i32) -> [f32; 2] {
         let (dx, dy) = (x as f32 + 0.5 - self.origin[0], y as f32 + 0.5 - self.origin[1]);
         [dx * self.b[0] + dy * self.b[1], dx * self.c[0] + dy * self.c[1]]
@@ -204,17 +205,65 @@ impl Unwrapped {
         self.corners.iter().all(|&corner| dot(corner, axis) < culling - CULLING_EDGE - CLEARLY)
     }
 
+    /// The texels that the triangle touches.
+    fn strips(&self) -> [Strip; 3] {
+        let start = |w: [f32; 2]| (0.5 - self.origin[0]) * w[0] + (0.5 - self.origin[1]) * w[1];
+        let both = [self.b[0] + self.c[0], self.b[1] + self.c[1]];
+        [
+            Strip::of(start(self.b), self.b, [-self.loose[1], f32::INFINITY], self),
+            Strip::of(start(self.c), self.c, [-self.loose[2], f32::INFINITY], self),
+            Strip::of(start(both), both, [f32::NEG_INFINITY, 1.0 + self.loose[0]], self),
+        ]
+    }
+
     /// Visits the texels of the triangle in a part of the texture, with those that it only touches. `visit` also gets
-    /// whether the middle of the texel lies on the triangle.
-    fn each_texel(&self, from: [i32; 2], to: [i32; 2], mut visit: impl FnMut(i32, i32, bool)) {
+    /// whether the middle of the texel lies on the triangle. Texels outside of the `strips` may be left out.
+    fn each_texel(&self, from: [i32; 2], to: [i32; 2], strips: &[Strip], mut visit: impl FnMut(i32, i32, bool)) {
         for y in self.low[1].max(from[1])..=self.high[1].min(to[1]) {
-            for x in self.low[0].max(from[0])..=self.high[0].min(to[0]) {
+            let columns = [self.low[0].max(from[0]), self.high[0].min(to[0])];
+            let [mut first, mut last] = columns;
+            for strip in strips {
+                [first, last] = strip.narrow([first, last], y);
+            }
+            for x in first..=last {
                 let [b, c] = self.weights(x, y);
                 if b >= -self.loose[1] && c >= -self.loose[2] && b + c <= 1.0 + self.loose[0] {
                     visit(x, y, b >= -EDGE && c >= -EDGE && b + c <= 1.0 + EDGE);
                 }
             }
         }
+    }
+}
+
+/// The texels at which a number stays within limits that grows evenly over the texture. It is a little wider than that, so that
+/// rounding never leaves one out.
+struct Strip {
+    /// Where the lower and the upper end of the strip cross the row 0, and how much further they do with every row.
+    ends: [f32; 2],
+    slope: f32,
+}
+
+impl Strip {
+    const ROUNDING: f32 = 2e-6;
+
+    /// For the number that is `start` at the texel 0, 0 and grows by `growth` with every column and row.
+    fn of(start: f32, growth: [f32; 2], limits: [f32; 2], triangle: &Unwrapped) -> Self {
+        let far = |k: usize| triangle.low[k].abs().max(triangle.high[k].abs()) as f32 + 1.0;
+        let error = Self::ROUNDING * (start.abs() + growth[0].abs() * far(0) + growth[1].abs() * far(1) + 1.0);
+        let by_column = 1.0 / growth[0];
+        let ends = [(limits[0] - error - start) * by_column, (limits[1] + error - start) * by_column];
+        let ends = if by_column < 0.0 { [ends[1], ends[0]] } else { ends };
+        let slope = growth[1] * by_column;
+        // Where it hardly changes along a row, it can't tell where to begin.
+        let is_steep = slope.abs() < 1e3 && ends.iter().all(|end| !end.is_nan());
+        if is_steep { Self { ends: [ends[0] - 1.0, ends[1] + 1.0], slope } } else { Self { ends: [f32::NEG_INFINITY, f32::INFINITY], slope: 0.0 } }
+    }
+
+    #[inline]
+    fn narrow(&self, [first, last]: [i32; 2], row: i32) -> [i32; 2] {
+        let moved = row as f32 * self.slope;
+        // Numbers that are too large for a column become the largest there is.
+        [first.max((self.ends[0] - moved) as i32), last.min((self.ends[1] - moved) as i32)]
     }
 }
 
@@ -236,7 +285,34 @@ impl OnTip {
         Self { start: to_tip(sub(triangle.start, at.center)), across, up, detail, is_wrapped: at.laying == TipLaying::Wrapped, slack: at.slack }
     }
 
+    /// How far from its plane the tip paints anything.
+    fn deepest(&self) -> f32 {
+        if self.is_wrapped { 1.0 } else { 1.0 + self.slack }
+    }
+
+    /// Whether any texel around the triangle may come as near as `limit` on one of the axes of the tip.
+    #[inline]
+    fn may_reach(&self, axis: usize, limit: f32, triangle: &Unwrapped) -> bool {
+        let middle = |k: usize| (triangle.low[k] + triangle.high[k] + 1) as f32 / 2.0;
+        // One texel more, so that rounding never leaves one out.
+        let half = |k: usize| (triangle.high[k] - triangle.low[k]) as f32 / 2.0 + 1.0;
+        let (across, up) = (self.across[axis], self.up[axis]);
+        let place = self.start[axis] + middle(0) * across + middle(1) * up;
+        let rounding = Strip::ROUNDING * (self.start[axis].abs() + 1.0);
+        place.abs() - (half(0) * across.abs() + half(1) * up.abs()) - rounding <= limit
+    }
+
+    /// The texels that a tip can paint which reaches this far to its sides.
+    fn strips(&self, reach: [f32; 2], triangle: &Unwrapped) -> [Strip; 3] {
+        let limits = [reach[0], reach[1], self.deepest()];
+        std::array::from_fn(|k| {
+            let start = self.start[k] + READ[0] * self.across[k] + READ[1] * self.up[k];
+            Strip::of(start, [self.across[k], self.up[k]], [-limits[k], limits[k]], triangle)
+        })
+    }
+
     /// The place on the tip, and how much of the tip's strength is left there.
+    #[inline]
     fn place(&self, x: i32, y: i32) -> (f32, f32, f32) {
         let (cx, cy) = (x as f32 + READ[0], y as f32 + READ[1]);
         let [x, y, z]: V3 = std::array::from_fn(|k| self.start[k] + cx * self.across[k] + cy * self.up[k]);
@@ -263,28 +339,49 @@ fn reach_of(at: &Stamp, tip: &TipShape) -> f32 {
     at.radius * (reach * reach + 1.0 + 2.0 * reach * slant).sqrt()
 }
 
-/// The texels with their middle on a triangle, one bit each. Another triangle that only touches them has no say there.
-pub struct Owned(Vec<u64>);
+/// The triangles of a surface on a texture of one size, ready to be painted.
+pub struct Owned {
+    /// The texels with their middle on a triangle, one bit each. Another triangle that only touches them has no say there.
+    texels: Vec<u64>,
+    triangles: Vec<Unwrapped>,
+    /// The place of each triangle of the surface among `triangles`, or [`NOT_PAINTED`].
+    places: Vec<u32>,
+}
+
+const NOT_PAINTED: u32 = u32::MAX;
 
 impl Owned {
+    /// Only triangles with the material `slot` are painted, or all of them without one.
     pub fn of(surface: &PaintSurface, slot: Option<u32>, size: (u32, u32), udims: (u32, u32)) -> Self {
         let mut bits = vec![0; (size.0 as usize * size.1 as usize).div_ceil(64)];
-        for triangle in surface.triangles_of(slot).filter_map(|t| Unwrapped::of(surface, t, size, udims)) {
-            triangle.each_texel([0; 2], [size.0 as i32 - 1, size.1 as i32 - 1], |x, y, holds| {
+        let (mut triangles, mut places) = (Vec::new(), vec![NOT_PAINTED; surface.slots.len()]);
+        for t in surface.triangles_of(slot) {
+            let Some(triangle) = Unwrapped::of(surface, t, size, udims) else { continue };
+            triangle.each_texel([0; 2], [size.0 as i32 - 1, size.1 as i32 - 1], &triangle.strips(), |x, y, holds| {
                 if holds {
                     let at = y as usize * size.0 as usize + x as usize;
                     bits[at / 64] |= 1 << (at % 64);
                 }
             });
+            places[t] = triangles.len() as u32;
+            triangles.push(triangle);
         }
-        Self(bits)
+        Self { texels: bits, triangles, places }
+    }
+
+    #[inline]
+    fn triangle(&self, of_surface: usize) -> Option<&Unwrapped> {
+        self.triangles.get(self.places[of_surface] as usize)
+    }
+
+    pub fn bytes(&self) -> usize {
+        size_of_val(&self.texels[..]) + size_of_val(&self.triangles[..]) + size_of_val(&self.places[..])
     }
 }
 
 /// Paints strokes for a texture, each on its own.
 pub struct Stamper<'a> {
     pub surface: &'a PaintSurface,
-    slot: Option<u32>,
     size: (u32, u32),
     udims: (u32, u32),
     columns: usize,
@@ -295,20 +392,27 @@ pub struct Stamper<'a> {
 }
 
 impl<'a> Stamper<'a> {
-    /// Only triangles with the material `slot` are painted, or all of them without one.
-    pub fn new(surface: &'a PaintSurface, owned: &'a Owned, slot: Option<u32>, size: (u32, u32), udims: (u32, u32)) -> Self {
+    /// `owned` was made for the same surface and size.
+    pub fn new(surface: &'a PaintSurface, owned: &'a Owned, size: (u32, u32), udims: (u32, u32)) -> Self {
         let columns = (size.0 as usize).div_ceil(SIDE);
         let tiles = (0..columns * (size.1 as usize).div_ceil(SIDE)).map(|_| None).collect();
-        Self { surface, slot, size, udims, columns, owned, tiles, touched: Vec::new(), stamp: 0 }
+        Self { surface, size, udims, columns, owned, tiles, touched: Vec::new(), stamp: 0 }
     }
 
     /// The texel, or none outside of the square. A single texture repeats there.
+    #[inline]
     fn texel(&self, x: i32, y: i32) -> Option<(usize, usize)> {
         let (w, h) = (self.size.0 as i32, self.size.1 as i32);
-        if self.udims == (1, 1) {
-            return Some((x.rem_euclid(w) as usize, y.rem_euclid(h) as usize));
+        if (0..w).contains(&x) && (0..h).contains(&y) {
+            return Some((x as usize, y as usize));
         }
-        ((0..w).contains(&x) && (0..h).contains(&y)).then_some((x as usize, y as usize))
+        (self.udims == (1, 1)).then(|| (x.rem_euclid(w) as usize, y.rem_euclid(h) as usize))
+    }
+
+    /// Whether a stamp without colors of its own can't change this texel any more.
+    #[inline]
+    fn is_full(&self, x: usize, y: usize) -> bool {
+        self.tiles[y / SIDE * self.columns + x / SIDE].as_ref().is_some_and(|texels| texels.amounts[y % SIDE * SIDE + x % SIDE] == 1.0)
     }
 
     /// With a `picture`, the stamp shows it as far as it can be seen, and otherwise it has no color of its own. `culling` is the
@@ -321,13 +425,10 @@ impl<'a> Stamper<'a> {
         if at.laying == TipLaying::Texture {
             return self.add_flat(at, tip, picture);
         }
-        let (surface, reach) = (self.surface, reach_of(at, tip));
+        let (surface, owned, reach) = (self.surface, self.owned, reach_of(at, tip));
         surface.each_near(at.center, reach, |t| {
-            if self.slot.is_some_and(|slot| surface.slots[t] != slot) {
-                return;
-            }
-            if let Some(triangle) = Unwrapped::of(surface, t, self.size, self.udims) {
-                self.add_on(at, reach, tip, culling, picture, &triangle);
+            if let Some(triangle) = owned.triangle(t) {
+                self.add_on(at, reach, tip, culling, picture, triangle);
             }
         });
     }
@@ -341,10 +442,11 @@ impl<'a> Stamper<'a> {
         let from_to = |k: usize, size: f32| ((at.center[k] - reach) * size).floor() as i32..=((at.center[k] + reach) * size).ceil() as i32;
         for y in from_to(1, h) {
             for x in from_to(0, w) {
+                let Some(texel) = self.texel(x, y).filter(|&(x, y)| picture.is_some() || !self.is_full(x, y)) else { continue };
                 let away = sub([(x as f32 + READ[0]) / w, (y as f32 + READ[1]) / h, 0.0], at.center);
                 let (tip_x, tip_y) = (dot(away, at.pose.right) / at.radius, dot(away, at.pose.up) / at.radius);
                 let strength = tip.strength(tip_x, tip_y) * at.strength;
-                self.paint(x, y, strength, picture.map(|picture| (picture, tip_x, tip_y, detail)));
+                self.paint(texel, strength, picture.map(|picture| (picture, tip_x, tip_y, detail)));
             }
         }
     }
@@ -365,11 +467,20 @@ impl<'a> Stamper<'a> {
         let y = (dot(offset, up) * aa - dot(offset, across) * ab) / determinant;
         let (half_width, half_height) = (reach * (bb / determinant).sqrt() + 1.0, reach * (aa / determinant).sqrt() + 1.0);
         let on_tip = OnTip::of(at, triangle);
+        if !on_tip.may_reach(2, on_tip.deepest(), triangle) {
+            return;
+        }
         let tip = tip.at_detail(on_tip.detail);
+        let sides = tip.reach();
+        if !(on_tip.may_reach(0, sides[0], triangle) && on_tip.may_reach(1, sides[1], triangle)) {
+            return;
+        }
         let from = [(x - half_width).floor() as i32, (y - half_height).floor() as i32];
         let to = [(x + half_width).ceil() as i32, (y + half_height).ceil() as i32];
-        triangle.each_texel(from, to, |px, py, holds| {
-            if !holds && self.is_owned(px, py) {
+        let ([a, b, c], [d, e, f]) = (triangle.strips(), on_tip.strips(sides, triangle));
+        triangle.each_texel(from, to, &[a, b, c, d, e, f], |px, py, holds| {
+            let Some(texel) = self.texel(px, py) else { return };
+            if !holds && self.is_owned(texel) || picture.is_none() && self.is_full(texel.0, texel.1) {
                 return;
             }
             let share = if culling.is_some() { StrokeBrush::share_at(culling, dot(triangle.normal_at(px, py), at.axis)) } else { 1.0 };
@@ -377,25 +488,23 @@ impl<'a> Stamper<'a> {
             let left = left * share;
             if left > 0.0 {
                 let strength = tip.strength(tip_x, tip_y) * at.strength * left;
-                self.paint(px, py, strength, picture.map(|picture| (picture, tip_x, tip_y, on_tip.detail)));
+                self.paint(texel, strength, picture.map(|picture| (picture, tip_x, tip_y, on_tip.detail)));
             }
         });
     }
 
-    fn is_owned(&self, x: i32, y: i32) -> bool {
-        self.texel(x, y).is_none_or(|(x, y)| {
-            let at = y * self.size.0 as usize + x;
-            self.owned.0[at / 64] >> (at % 64) & 1 != 0
-        })
+    #[inline]
+    fn is_owned(&self, (x, y): (usize, usize)) -> bool {
+        let at = y * self.size.0 as usize + x;
+        self.owned.texels[at / 64] >> (at % 64) & 1 != 0
     }
 
     /// Neighbouring triangles share the texels between them, so each counts once for a stamp.
     #[inline]
-    fn paint(&mut self, x: i32, y: i32, strength: f32, picture: Option<(&Sampler, f32, f32, f32)>) {
+    fn paint(&mut self, (x, y): (usize, usize), strength: f32, picture: Option<(&Sampler, f32, f32, f32)>) {
         if strength.is_nan() || strength <= 0.0 {
             return;
         }
-        let Some((x, y)) = self.texel(x, y) else { return };
         let tile = y / SIDE * self.columns + x / SIDE;
         let at = y % SIDE * SIDE + x % SIDE;
         let texels = &mut self.tiles[tile];

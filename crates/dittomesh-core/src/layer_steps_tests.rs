@@ -340,3 +340,29 @@ fn a_painted_stroke_takes_other_numbers() {
     assert!(stack.set_layer_steps(layer, false, 0.0, read.steps, &[], on(&mesh)));
     assert!(covered(&stack) < was * 2 / 3);
 }
+
+#[test]
+fn the_model_is_prepared_again_only_when_it_has_changed() {
+    let mut mesh = square();
+    let (size, udims) = ((SIZE, SIZE), (1, 1));
+    let first = StepSurface::of(on(&mesh), size, udims, None);
+    let is_kept = |mesh: &Mesh, size, udims| Arc::ptr_eq(&first, &StepSurface::of(on(mesh), size, udims, Some(&first)));
+    assert!(is_kept(&mesh, size, udims));
+    assert!(!is_kept(&mesh, (SIZE * 2, SIZE), udims));
+    assert!(!is_kept(&mesh, size, (2, 1)));
+    let whole = StepGround { mesh: &mesh, whole: Some((&mesh, 0)) };
+    assert!(!Arc::ptr_eq(&first, &StepSurface::of(whole, size, udims, Some(&first))));
+    let Some(AttrColumn::Vec2(uvs)) = mesh.attrs.columns.get_mut(&(AttrDomain::Corner, semantic::UV0.to_string())) else { panic!() };
+    uvs[0][0] += 0.01;
+    assert!(!is_kept(&mesh, size, udims));
+    let mut mesh = square();
+    mesh.hidden_backs.set(0, true);
+    assert!(!is_kept(&mesh, size, udims));
+}
+
+#[test]
+fn strokes_that_paint_much_are_worked_out_a_few_at_a_time() {
+    assert_eq!(next_side_by_side(SIDE_BY_SIDE, 0), (SIDE_BY_SIDE * 4).min(MOST_SIDE_BY_SIDE));
+    assert_eq!(next_side_by_side(64, 64), MOST_SIDE_BY_SIDE);
+    assert_eq!(next_side_by_side(64, 64 * TILES_SIDE_BY_SIDE), SIDE_BY_SIDE);
+}

@@ -37,6 +37,12 @@ struct Node {
     count: u32,
 }
 
+/// Whether all numbers are the same to the last bit.
+fn is_same<const N: usize>(one: &[[f32; N]], other: &[[f32; N]]) -> bool {
+    let bits = |of: &[f32; N]| of.map(f32::to_bits);
+    one.len() == other.len() && one.iter().zip(other).all(|(a, b)| bits(a) == bits(b))
+}
+
 #[derive(Debug)]
 pub struct PaintSurface {
     /// Three of each for every triangle.
@@ -50,18 +56,53 @@ pub struct PaintSurface {
     nodes: Vec<Node>,
 }
 
+/// What a surface is made from: three of each for every triangle, and the material slots of the triangles.
+struct Corners {
+    positions: Vec<V3>,
+    normals: Vec<V3>,
+    uvs: Vec<[f32; 2]>,
+    slots: Vec<u32>,
+}
+
 impl PaintSurface {
     pub fn of(mesh: &Mesh) -> Self {
+        Self::of_corners(Self::corners_of(mesh), mesh)
+    }
+
+    /// The surface of the mesh, or none if it is the `known` one.
+    pub fn other_than(known: &Self, mesh: &Mesh) -> Option<Self> {
+        let corners = Self::corners_of(mesh);
+        let is_known = known.hidden_backs == mesh.hidden_backs
+            && known.slots == corners.slots
+            && is_same(&known.positions, &corners.positions)
+            && is_same(&known.normals, &corners.normals)
+            && is_same(&known.uvs, &corners.uvs);
+        (!is_known).then(|| Self::of_corners(corners, mesh))
+    }
+
+    fn of_corners(Corners { positions, normals, uvs, slots }: Corners, mesh: &Mesh) -> Self {
+        Self { hidden_backs: mesh.hidden_backs.clone(), ..Self::new(positions, normals, uvs, slots) }
+    }
+
+    fn corners_of(mesh: &Mesh) -> Corners {
         let geom = &mesh.geom;
         let faces = face_slots(&mesh.attrs);
         let slot = |t: usize| geom.tri_to_face.get(t).and_then(|&f| faces.get(f as usize)).copied().unwrap_or(0);
-        let surface = Self::new(
-            geom.tri_indices.iter().map(|&v| geom.vertex_pos(v)).collect(),
-            mesh.shown_corner_normals(),
-            mesh.extract_triangle_uvs(),
-            (0..geom.tri_count()).map(slot).collect(),
-        );
-        Self { hidden_backs: mesh.hidden_backs.clone(), ..surface }
+        Corners {
+            positions: geom.tri_indices.iter().map(|&v| geom.vertex_pos(v)).collect(),
+            normals: mesh.shown_corner_normals(),
+            uvs: mesh.extract_triangle_uvs(),
+            slots: (0..geom.tri_count()).map(slot).collect(),
+        }
+    }
+
+    pub fn bytes(&self) -> usize {
+        size_of_val(&self.positions[..])
+            + size_of_val(&self.normals[..])
+            + size_of_val(&self.uvs[..])
+            + size_of_val(&self.slots[..])
+            + size_of_val(&self.order[..])
+            + size_of_val(&self.nodes[..])
     }
 
     pub(crate) fn new(positions: Vec<V3>, normals: Vec<V3>, uvs: Vec<[f32; 2]>, slots: Vec<u32>) -> Self {

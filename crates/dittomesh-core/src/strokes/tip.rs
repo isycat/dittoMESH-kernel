@@ -27,6 +27,7 @@ pub fn harden(value: f32, hardness: f32) -> f32 {
 }
 
 /// Much faster than the one of the standard library where the processor has no instruction for it.
+#[inline(always)]
 fn floor(value: f32) -> i32 {
     let whole = value as i32;
     whole - i32::from(whole as f32 > value)
@@ -54,27 +55,87 @@ impl Gray {
         Some(Self { width, height, values })
     }
 
-    /// Between the pixels, with nothing outside of the picture.
-    fn at(&self, u: f32, v: f32) -> f32 {
-        let (x, y) = (u * self.width as f32 - 0.5, v * self.height as f32 - 0.5);
-        let (column, row) = (floor(x), floor(y));
-        let (left, top) = (column as f32, row as f32);
-        let blended = |[a, b, c, d]: [f32; 4]| {
-            let upper = a * (left + 1.0 - x) + b * (x - left);
-            let lower = c * (left + 1.0 - x) + d * (x - left);
-            upper * (top + 1.0 - y) + lower * (y - top)
+    /// Between the pixels, with nothing outside of the picture: where the first `u` and `v` cross, and at the four places where one of
+    /// them is another. These are worked out side by side.
+    #[inline(always)]
+    fn cross_at(&self, u: &Between<3>, v: &Between<3>) -> (f32, [f32; 4]) {
+        let is_inside = |at: &[i32; 3], size: usize| at[0].min(at[1]).min(at[2]) >= 0 && at[0].max(at[1]).max(at[2]) < size as i32 - 1;
+        let is_inside = is_inside(&u.first, self.width) && is_inside(&v.first, self.height);
+        let corners = |column: i32, row: i32| {
+            // SAFETY: only where it was just checked.
+            if is_inside { unsafe { self.corners_inside(column, row) } } else { self.corners(column, row) }
         };
-        if column >= 0 && row >= 0 && column + 1 < self.width as i32 && row + 1 < self.height as i32 {
-            let first = row as usize * self.width + column as usize;
-            let (upper, lower) = (&self.values[first..][..2], &self.values[first + self.width..][..2]);
-            return blended([upper[0], upper[1], lower[0], lower[1]]);
+        let [a, b, c, d] = corners(u.first[0], v.first[0]);
+        let middle = (a * u.before[0] + b * u.after[0]) * v.before[0] + (c * u.before[0] + d * u.after[0]) * v.after[0];
+        let one = corners(u.first[1], v.first[0]);
+        let two = corners(u.first[2], v.first[0]);
+        let three = corners(u.first[0], v.first[1]);
+        let four = corners(u.first[0], v.first[2]);
+        let sides = |of: &[f32; 3]| [of[1], of[2], of[0], of[0]];
+        let levels = |of: &[f32; 3]| [of[0], of[0], of[1], of[2]];
+        let (left, right, above, below) = (sides(&u.before), sides(&u.after), levels(&v.before), levels(&v.after));
+        let lane = |k: usize| [one[k], two[k], three[k], four[k]];
+        let (a, b, c, d) = (lane(0), lane(1), lane(2), lane(3));
+        let mut around = [0.0; 4];
+        for k in 0..4 {
+            around[k] = (a[k] * left[k] + b[k] * right[k]) * above[k] + (c[k] * left[k] + d[k] * right[k]) * below[k];
         }
-        let value = |dx: i32, dy: i32| {
-            let (x, y) = (column + dx, row + dy);
-            let inside = (0..self.width as i32).contains(&x) && (0..self.height as i32).contains(&y);
-            if inside { self.values[y as usize * self.width + x as usize] } else { 0.0 }
-        };
-        blended([value(0, 0), value(1, 0), value(0, 1), value(1, 1)])
+        (middle, around)
+    }
+
+    /// A pixel, the next one, and the two below.
+    ///
+    /// # Safety
+    /// The pixel must be in the picture, and not in its last column or row.
+    #[inline(always)]
+    unsafe fn corners_inside(&self, column: i32, row: i32) -> [f32; 4] {
+        let first = row as usize * self.width + column as usize;
+        // SAFETY: as the caller promises, and `values` holds `width` times `height` numbers.
+        let at = |at: usize| unsafe { *self.values.get_unchecked(at) };
+        [at(first), at(first + 1), at(first + self.width), at(first + self.width + 1)]
+    }
+
+    #[inline(never)]
+    fn corners(&self, column: i32, row: i32) -> [f32; 4] {
+        [self.pixel(column, row), self.pixel(column + 1, row), self.pixel(column, row + 1), self.pixel(column + 1, row + 1)]
+    }
+
+    #[inline]
+    fn pixel(&self, x: i32, y: i32) -> f32 {
+        let is_inside = x >= 0 && y >= 0 && x < self.width as i32 && y < self.height as i32;
+        if is_inside { self.values[y as usize * self.width + x as usize] } else { 0.0 }
+    }
+
+    /// Between the pixels at a single place.
+    #[inline]
+    fn at(&self, u: f32, v: f32) -> f32 {
+        let (u, v) = (Between::of([u], self.width), Between::of([v], self.height));
+        let ([column], [row]) = (u.first, v.first);
+        let upper = self.pixel(column, row) * u.before[0] + self.pixel(column + 1, row) * u.after[0];
+        let lower = self.pixel(column, row + 1) * u.before[0] + self.pixel(column + 1, row + 1) * u.after[0];
+        upper * v.before[0] + lower * v.after[0]
+    }
+}
+
+/// Places between two pixels of a row or a column, and how much of each they show.
+struct Between<const N: usize> {
+    first: [i32; N],
+    before: [f32; N],
+    after: [f32; N],
+}
+
+impl<const N: usize> Between<N> {
+    #[inline]
+    fn of(parts: [f32; N], size: usize) -> Self {
+        let mut found = Self { first: [0; N], before: [0.0; N], after: [0.0; N] };
+        for (k, part) in parts.into_iter().enumerate() {
+            let place = part * size as f32 - 0.5;
+            let first = floor(place);
+            found.first[k] = first;
+            found.before[k] = first as f32 + 1.0 - place;
+            found.after[k] = place - first as f32;
+        }
+        found
     }
 }
 
@@ -100,22 +161,18 @@ impl Drawn {
         };
         let coarsest = &self.sizes[size.ceil() as usize];
         let reach = [1.0 + BESIDE / coarsest.width as f32 + step, self.roundness * (1.0 + BESIDE / coarsest.height as f32) + step];
-        SizedPicture { drawn: self, size, step, reach }
-    }
-
-    /// Between the pixels and, for a `size` that isn't whole, between two of the versions.
-    fn read(&self, x: f32, y: f32, size: f32) -> f32 {
-        let (u, v) = ((x + 1.0) / 2.0, (1.0 - y / self.roundness) / 2.0);
-        let part = size.fract();
-        let value = self.sizes[size as usize].at(u, v);
-        if part == 0.0 { value } else { value + (self.sizes[size as usize + 1].at(u, v) - value) * part }
+        let (at, part) = (size as usize, size.fract());
+        let smaller = (part != 0.0).then(|| (&self.sizes[at + 1], part));
+        SizedPicture { roundness: self.roundness, larger: &self.sizes[at], smaller, step, reach }
     }
 }
 
 /// A picture for stamps where one texel shows a certain part of it.
 pub struct SizedPicture<'a> {
-    drawn: &'a Drawn,
-    size: f32,
+    roundness: f32,
+    larger: &'a Gray,
+    /// The next smaller version, and how much of it is mixed in.
+    smaller: Option<(&'a Gray, f32)>,
     /// Where the picture shrinks, a texel is the average of its middle and of four places this far around it.
     step: f32,
     /// Further from the middle than this it reads nothing.
@@ -123,22 +180,38 @@ pub struct SizedPicture<'a> {
 }
 
 impl SizedPicture<'_> {
+    #[inline]
     fn strength(&self, x: f32, y: f32) -> f32 {
         if x.abs() > self.reach[0] || y.abs() > self.reach[1] {
             return 0.0;
         }
-        let (size, step) = (self.size, self.step);
+        let step = self.step;
+        let across = |x: f32| (x + 1.0) / 2.0;
+        let down = |y: f32| (1.0 - y / self.roundness) / 2.0;
         if step == 0.0 {
-            return self.drawn.read(x, y, size);
+            return self.larger.at(across(x), down(y));
         }
-        let places = [(x, y), (x - step, y), (x + step, y), (x, y - step), (x, y + step)];
-        places.iter().map(|&(x, y)| self.drawn.read(x, y, size)).sum::<f32>() / places.len() as f32
+        let (u, v) = ([across(x), across(x - step), across(x + step)], [down(y), down(y - step), down(y + step)]);
+        let read = |from: &Gray| from.cross_at(&Between::of(u, from.width), &Between::of(v, from.height));
+        let (mut middle, mut around) = read(self.larger);
+        if let Some((smaller, part)) = self.smaller {
+            let (smaller_middle, smaller_around) = read(smaller);
+            middle += (smaller_middle - middle) * part;
+            for k in 0..4 {
+                around[k] += (smaller_around[k] - around[k]) * part;
+            }
+        }
+        (middle + around[0] + around[1] + around[2] + around[3]) / 5.0
     }
 }
 
 /// How strong a round tip is from its middle to its edge at one size. It is the same in every direction, so that shrinking it has to
 /// be worked out only once.
-type Slope = Box<[f32]>;
+pub struct Slope {
+    strengths: Box<[f32]>,
+    /// Further from the middle than this it is 0.
+    reach: f32,
+}
 
 const FAR: usize = 1024;
 const WIDEST: f32 = 1.5;
@@ -150,7 +223,7 @@ const SMALLEST: i32 = 8 * PER_HALVING;
 struct Slopes(Vec<OnceLock<Slope>>);
 
 impl Slopes {
-    fn of(&self, drawn: &Drawn, detail: f32) -> &[f32] {
+    fn of(&self, drawn: &Drawn, detail: f32) -> &Slope {
         let size = ((log2(detail) * PER_HALVING as f32 + 0.5).floor() as i32).clamp(LARGEST, SMALLEST);
         self.0[(size - LARGEST) as usize].get_or_init(|| {
             // Two to the power of this size, by roots that are the same on every platform.
@@ -167,7 +240,9 @@ impl Slopes {
             let [across, up] = [0.92388, 0.38268];
             let distance = |at: usize| at as f32 * WIDEST / FAR as f32;
             let sized = drawn.at_detail(fitting);
-            (0..=FAR).map(|at| sized.strength(distance(at) * across, distance(at) * up)).collect()
+            let strengths: Box<[f32]> = (0..=FAR).map(|at| sized.strength(distance(at) * across, distance(at) * up)).collect();
+            let reach = strengths.iter().rposition(|&strength| strength != 0.0).map_or(0.0, |last| distance(last + 1));
+            Slope { strengths, reach }
         })
     }
 }
@@ -183,7 +258,7 @@ pub struct TipShape(Shape);
 
 /// A tip for stamps of one size.
 pub enum SizedTip<'a> {
-    Slope(&'a [f32]),
+    Slope(&'a Slope),
     Picture(SizedPicture<'a>),
     Square,
 }
@@ -218,11 +293,20 @@ impl TipShape {
 }
 
 impl SizedTip<'_> {
+    /// How far to the sides, and up and down, the tip paints anything.
+    pub fn reach(&self) -> [f32; 2] {
+        match self {
+            Self::Slope(slope) => [slope.reach; 2],
+            Self::Picture(picture) => picture.reach,
+            Self::Square => [1.0; 2],
+        }
+    }
+
     /// How strongly the tip paints at a place between -1 and 1 on both of its axes, with `y` going up.
     #[inline]
     pub fn strength(&self, x: f32, y: f32) -> f32 {
         match self {
-            Self::Slope(slope) => {
+            Self::Slope(Slope { strengths: slope, .. }) => {
                 let at = (x * x + y * y).sqrt() * (FAR as f32 / WIDEST);
                 let before = at as usize;
                 if before >= FAR { 0.0 } else { slope[before] + (slope[before + 1] - slope[before]) * (at - before as f32) }

@@ -145,8 +145,16 @@ pub struct StepGround<'a> {
 pub(super) struct StepSurface {
     surface: PaintSurface,
     slot: Option<u32>,
+    size: (u32, u32),
+    udims: (u32, u32),
     owned: Owned,
     scale: f32,
+}
+
+impl std::fmt::Debug for StepSurface {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StepSurface").field("slot", &self.slot).field("size", &self.size).field("udims", &self.udims).finish_non_exhaustive()
+    }
 }
 
 /// What repainting keeps for the next time, so that a slider can be dragged. All of it can be made again.
@@ -156,12 +164,14 @@ pub(super) struct StepsCache {
     groups: Vec<(Arc<Vec<StrokeRun>>, StepContent)>,
     /// How the steps up to one came out.
     stage: Option<Stage>,
+    /// The model that the last strokes were painted on.
+    surface: Option<Arc<StepSurface>>,
 }
 
 impl StepsCache {
     pub fn bytes(&self) -> usize {
         let tiles = self.groups.iter().map(|(_, content)| content).chain(self.stage.iter().map(|stage| &stage.content)).map(StepContent::painted_tiles).sum::<usize>();
-        tiles * std::mem::size_of::<Tile>()
+        tiles * std::mem::size_of::<Tile>() + self.surface.as_ref().map_or(0, |surface| surface.bytes())
     }
 }
 
@@ -176,8 +186,18 @@ struct Stage {
 
 /// Tiles of a cached group count this much together at most.
 const CACHED_TILES: usize = if cfg!(target_pointer_width = "32") { 1024 } else { 8192 };
-/// Strokes that are worked out side by side before they are laid.
+/// A larger model isn't kept for the next strokes.
+const CACHED_SURFACE_BYTES: usize = if cfg!(target_pointer_width = "32") { 48 << 20 } else { 384 << 20 };
+/// Strokes that are worked out side by side before they are laid: few at first, and more while they paint little.
 const SIDE_BY_SIDE: usize = 16;
+const MOST_SIDE_BY_SIDE: usize = if cfg!(target_pointer_width = "32") { SIDE_BY_SIDE } else { 128 };
+/// The tiles that all of them may paint together, as far as the strokes before them tell.
+const TILES_SIDE_BY_SIDE: usize = 4096;
+
+/// How many strokes come next after `count` that painted this many tiles.
+fn next_side_by_side(count: usize, tiles: usize) -> usize {
+    (count * TILES_SIDE_BY_SIDE / tiles.max(1)).min(count * 4).clamp(SIDE_BY_SIDE, MOST_SIDE_BY_SIDE)
+}
 
 fn sampled(picture: &StrokePicture, is_gray: bool) -> impl Fn(u32, u32, (u32, u32)) -> ([f32; 3], f32) + Sync + '_ {
     let reader = Sampler::of(picture, is_gray, 1.0, 0.0);
@@ -291,16 +311,28 @@ fn passes(run: &StrokeRun) -> Vec<Pass<'_>> {
 }
 
 impl StepSurface {
-    fn of(ground: StepGround, size: (u32, u32), udims: (u32, u32)) -> Self {
+    /// The `known` one if it still is the same.
+    fn of(ground: StepGround, size: (u32, u32), udims: (u32, u32), known: Option<&Arc<Self>>) -> Arc<Self> {
         let (mesh, slot) = ground.whole.map_or((ground.mesh, None), |(mesh, slot)| (mesh, Some(slot)));
-        let surface = PaintSurface::of(mesh);
+        let known = known.filter(|known| (known.slot, known.size, known.udims) == (slot, size, udims));
+        let surface = match known {
+            Some(known) => match PaintSurface::other_than(&known.surface, mesh) {
+                Some(surface) => surface,
+                None => return known.clone(),
+            },
+            None => PaintSurface::of(mesh),
+        };
         let owned = Owned::of(&surface, slot, size, udims);
         let scale = surface.texture_scale(surface.triangles_of(slot));
-        Self { surface, slot, owned, scale }
+        Arc::new(Self { surface, slot, size, udims, owned, scale })
+    }
+
+    fn bytes(&self) -> usize {
+        self.surface.bytes() + self.owned.bytes()
     }
 
     /// The paint of one stroke with its mirrored half, for each pass.
-    fn amounts(&self, run: &StrokeRun, stroke: &Stroke, passes: &[Pass], tip: &TipShape, size: (u32, u32), udims: (u32, u32)) -> Vec<Vec<(u32, TileAmounts)>> {
+    fn amounts(&self, run: &StrokeRun, stroke: &Stroke, passes: &[Pass], tip: &TipShape) -> Vec<Vec<(u32, TileAmounts)>> {
         let is_flat = stroke.view.is_none();
         let grounds: Vec<Ground> = match &stroke.view {
             Some(view) => [false, true].into_iter().filter_map(|mirrored| StrokeCamera::of(view, mirrored)).map(|camera| Ground::Model { surface: &self.surface, camera }).collect(),
@@ -311,7 +343,7 @@ impl StepSurface {
             stamps_of(ground, &run.brush, stroke, |stamp| stamps.push(stamp));
         }
         let culling = run.brush.culling_cosine().filter(|_| !is_flat);
-        let mut stamper = Stamper::new(&self.surface, &self.owned, self.slot, size, udims);
+        let mut stamper = Stamper::new(&self.surface, &self.owned, self.size, self.udims);
         passes
             .iter()
             .map(|pass| {
@@ -322,21 +354,26 @@ impl StepSurface {
     }
 
     /// Paints runs of strokes over each other on nothing.
-    fn paint(&self, runs: &[StrokeRun], size: (u32, u32), udims: (u32, u32), is_mask: bool) -> StepContent {
-        let mut content = StepContent::blank(size, &BTreeMap::new(), None);
+    fn paint(&self, runs: &[StrokeRun], is_mask: bool) -> StepContent {
+        let mut content = StepContent::blank(self.size, &BTreeMap::new(), None);
         content.open(runs.iter().filter(|run| !run.erases).flat_map(|run| &run.paints).map(|paint| paint.plane.clone()));
+        let mut side_by_side = SIDE_BY_SIDE;
         for run in runs {
             let (passes, tip) = (passes(run), TipShape::of(&run.brush.tip));
-            for strokes in run.strokes.chunks(SIDE_BY_SIDE) {
+            let mut rest = &run.strokes[..];
+            while !rest.is_empty() {
+                let (strokes, later) = rest.split_at(side_by_side.min(rest.len()));
+                rest = later;
                 let mut painted: Vec<Vec<Vec<(u32, TileAmounts)>>> = strokes.iter().map(|_| Vec::new()).collect();
                 let slots = painted.as_mut_ptr() as usize;
                 parallel_for(strokes.len(), 1, |from, to| {
                     for (at, stroke) in strokes.iter().enumerate().take(to).skip(from) {
-                        let amounts = self.amounts(run, stroke, &passes, &tip, size, udims);
+                        let amounts = self.amounts(run, stroke, &passes, &tip);
                         // SAFETY: each place is written by one thread, and `painted` outlives the loop.
                         unsafe { *(slots as *mut Vec<Vec<(u32, TileAmounts)>>).add(at) = amounts };
                     }
                 });
+                side_by_side = next_side_by_side(strokes.len(), painted.iter().flatten().map(Vec::len).sum());
                 let mut tiles: BTreeMap<u32, Vec<Vec<StrokeLaying>>> = BTreeMap::new();
                 for stroke in &painted {
                     let mut parts: BTreeMap<u32, Vec<StrokeLaying>> = BTreeMap::new();
@@ -590,8 +627,8 @@ impl MaterialLayerStack {
         let (size, udims) = self.dims();
         for &at in flat {
             let Some(StepKind::Strokes(runs)) = steps.get(at).map(|step| &step.kind) else { continue };
-            let surface = surface.get_or_insert_with(|| StepSurface::of(ground, size, udims));
-            let kind = StepKind::Pixels(Arc::new(StepPixels::Texels(surface.paint(runs, size, udims, of_mask))));
+            let surface = surface.get_or_insert_with(|| StepSurface::of(ground, size, udims, self.steps_cache.surface.as_ref()));
+            let kind = StepKind::Pixels(Arc::new(StepPixels::Texels(surface.paint(runs, of_mask))));
             steps[at] = Arc::new(LayerStep { kind, ..LayerStep::clone(&steps[at]) });
         }
         self.repaint_steps(layer_id, of_mask, start, steps, ground, &mut surface);
@@ -630,7 +667,7 @@ impl MaterialLayerStack {
         layer.steps(of_mask).cloned()
     }
 
-    fn repaint_steps(&mut self, layer_id: u32, of_mask: bool, start: f32, steps: Vec<Arc<LayerStep>>, ground: StepGround, surface: &mut Option<StepSurface>) {
+    fn repaint_steps(&mut self, layer_id: u32, of_mask: bool, start: f32, steps: Vec<Arc<LayerStep>>, ground: StepGround, surface: &mut Option<Arc<StepSurface>>) {
         let (size, udims) = self.dims();
         let mut cache = std::mem::take(&mut self.steps_cache);
         let was = find_layer_ref(&self.layers, layer_id).and_then(|layer| layer.steps(of_mask)).cloned();
@@ -654,7 +691,7 @@ impl MaterialLayerStack {
             match &step.kind {
                 StepKind::Strokes(runs) => {
                     let known = cache.groups.iter().position(|(known, painted)| Arc::ptr_eq(known, runs) && painted.size() == size).map(|at| cache.groups.swap_remove(at).1);
-                    let painted = known.unwrap_or_else(|| surface.get_or_insert_with(|| StepSurface::of(ground, size, udims)).paint(runs, size, udims, of_mask));
+                    let painted = known.unwrap_or_else(|| surface.get_or_insert_with(|| StepSurface::of(ground, size, udims, cache.surface.as_ref())).paint(runs, of_mask));
                     content.lay_over(&painted, step.opacity, step.blend, of_mask);
                     groups.push((runs.clone(), painted));
                 }
@@ -687,6 +724,9 @@ impl MaterialLayerStack {
             fits
         });
         cache.groups = groups;
+        if let Some(surface) = surface {
+            cache.surface = (surface.bytes() <= CACHED_SURFACE_BYTES).then(|| surface.clone());
+        }
         self.steps_cache = cache;
         if let Some(was) = &was {
             content.share_with(&was.result);
