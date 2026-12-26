@@ -1062,6 +1062,15 @@ int32_t dm_mat_stack_move_layer(DmMaterialStack* stack, uint32_t from_idx, uint3
 // Puts a layer directly above (above != 0) or below another one, into the list or group that holds it.
 int32_t dm_mat_stack_place_layer(DmMaterialStack* stack, uint32_t layer_id, uint32_t target_id, uint32_t above);
 int32_t dm_mat_stack_udim_grid(const DmMaterialStack* stack, uint32_t* out_cols, uint32_t* out_rows);
+/* Replaces a channel of a Paint layer with finished pixels, the row at v = 0 first. channel is 0 to 6 as in
+   dm_mat_stack_load_png_into_paint_layer, 7 for opacity, or 8 for the custom channel `name`, which must be registered.
+   9 is the mask of a layer of any kind, which starts anew from the picture: 0 hides and 1 shows, and what coverage leaves
+   out is hidden.
+   components is 1, 3 or 4 (the fourth is left out). depth is 0 for uint8_t and 1 for uint16_t, whose largest value stands
+   for 1, or 2 for float. srgb != 0 converts colors to linear light. coverage says how much of each texel is painted, has one
+   component and the same size, and may be null for all of it. Normals share theirs with the height and AO with the base color.
+   Pictures of another size than the texture set are resampled. Returns 1 when set. */
+int32_t dm_mat_stack_set_layer_pixels(DmMaterialStack* stack, uint32_t layer_id, uint32_t channel, const char* name, uint32_t width, uint32_t height, uint32_t components, uint32_t depth, const void* texels, uint32_t srgb, uint32_t coverage_depth, const void* coverage);
 int32_t dm_mat_stack_load_png_into_paint_layer(DmMaterialStack* stack, uint32_t layer_id, uint32_t channel_id, const uint8_t* png_bytes, size_t png_len, uint32_t srgb_to_linear);
 uint32_t dm_mat_stack_paint_2d_dab(DmMaterialStack* stack, uint32_t layer_id, float u, float v, uint32_t channel_mask, float r, float g, float b, float a, float metallic, float roughness, float height, float radius_uv, float strength, uint32_t falloff, uint32_t record_undo);
 uint32_t dm_mat_stack_pack_channel_rgba8(const DmMaterialStack* stack, uint32_t channel_id, uint32_t srgb, uint8_t* out_rgba8, uint32_t out_cap);

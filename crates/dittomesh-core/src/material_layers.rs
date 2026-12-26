@@ -18,6 +18,8 @@
 mod paint_archive;
 #[path = "layer_diff.rs"]
 mod layer_diff;
+#[path = "layer_pixels.rs"]
+mod layer_pixels;
 #[path = "paint_edit.rs"]
 mod paint_edit;
 #[path = "relayout.rs"]
@@ -38,6 +40,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 
 use crate::attr::{AttrColumn, AttrDomain, semantic};
 use crate::geometry::GeometryStore;
+pub use layer_pixels::{LayerPixels, PixelValues};
 pub use crate::mesh_bake::{
     BAKE_MAP_ALL, BAKE_MAP_AO, BAKE_MAP_BENT_NORMAL, BAKE_MAP_CURVATURE, BAKE_MAP_ID, BAKE_MAP_POSITION,
     BAKE_MAP_HEIGHT, BAKE_MAP_TANGENT_NORMAL, BAKE_MAP_THICKNESS, BAKE_MAP_WORLD_NORMAL, bake_from_highpoly_udim, bake_mesh_maps,
