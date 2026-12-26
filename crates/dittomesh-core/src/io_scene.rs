@@ -12,11 +12,13 @@ use std::collections::BTreeMap;
 use crate::attr::{AttrColumn, AttrDomain, semantic};
 use crate::image_io;
 use crate::material_graph::{PbrTextureSet, Tex2D, srgb_to_linear};
+use crate::material_layers::{MaterialLayerStack, SlotMaps};
 use crate::rigging::{BoneKeyframe, KeyframeInterp, RigAction, Skeleton};
 use crate::scene::Mesh;
 
 mod fbx_text;
 mod fbx_write;
+mod gltf_materials;
 mod gltf_read;
 mod parts;
 mod usd_read;
@@ -172,6 +174,35 @@ fn json_escape(s: &str) -> String {
 // 1. Full glTF 2.0 `.glb` Export & Import (Mesh + Skeleton + Skin + RigActions!)
 // ============================================================================
 
+/// The painted maps that go into a file.
+enum SceneMaps<'a> {
+    None,
+    /// One set for the whole mesh.
+    One(&'a PbrTextureSet),
+    /// Every material slot has its own.
+    Slots(&'a SlotMaps),
+}
+
+/// Appends `bytes` as a buffer view, and returns its number.
+fn push_bv(bin: &mut Vec<u8>, bvs: &mut Vec<String>, bytes: &[u8], target: Option<u32>) -> usize {
+    while bin.len() % 4 != 0 { bin.push(0); }
+    let target = target.map_or(String::new(), |t| format!(",\"target\":{t}"));
+    bvs.push(format!("{{\"buffer\":0,\"byteOffset\":{},\"byteLength\":{}{target}}}", bin.len(), bytes.len()));
+    bin.extend_from_slice(bytes);
+    bvs.len() - 1
+}
+
+/// The bounds that glTF asks for with positions.
+fn position_range(bytes: &[u8]) -> String {
+    let (mut min, mut max) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+    for (i, b) in bytes.chunks_exact(4).enumerate() {
+        let c = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        (min[i % 3], max[i % 3]) = (min[i % 3].min(c), max[i % 3].max(c));
+    }
+    if bytes.is_empty() { (min, max) = ([0.0; 3], [0.0; 3]); }
+    format!(",\"min\":[{},{},{}],\"max\":[{},{},{}]", min[0], min[1], min[2], max[0], max[1], max[2])
+}
+
 /// The vertex buffer glTF needs: one UV and one tangent per vertex. A vertex on a UV seam or between
 /// mirrored islands, or between coloured faces, is repeated; the copies follow the original vertices.
 struct GltfVertices {
@@ -239,6 +270,68 @@ fn gltf_vertices(mesh: &Mesh, colored: bool) -> GltfVertices {
     GltfVertices { source, indices, uvs: has_uvs.then_some(uvs), tangents: has_uvs.then_some(tangents), colors }
 }
 
+/// The triangles of one material slot, which become a primitive with vertices of its own.
+struct SlotPart {
+    slot: u32,
+    vertices: std::ops::Range<usize>,
+    /// Counted from the first of `vertices`.
+    indices: std::ops::Range<usize>,
+}
+
+impl GltfVertices {
+    /// Puts the triangles of every material slot together. A vertex between two of them is repeated.
+    fn split_by_slot(&mut self, slots: &[u32]) -> Vec<SlotPart> {
+        let mut used = slots.to_vec();
+        used.sort_unstable();
+        used.dedup();
+        if used.len() < 2 {
+            let slot = used.first().copied().unwrap_or(0);
+            return vec![SlotPart { slot, vertices: 0..self.source.len(), indices: 0..self.indices.len() }];
+        }
+        let mut order: Vec<u32> = (0..slots.len() as u32).collect();
+        order.sort_by_key(|&t| slots[t as usize]);
+        const NOWHERE: u32 = u32::MAX;
+        let mut place = vec![NOWHERE; self.source.len()];
+        let mut from: Vec<u32> = Vec::with_capacity(self.source.len());
+        let mut indices = Vec::with_capacity(self.indices.len());
+        let mut parts = Vec::with_capacity(used.len());
+        for triangles in order.chunk_by(|&a, &b| slots[a as usize] == slots[b as usize]) {
+            let (first_vertex, first_index) = (from.len(), indices.len());
+            for v in triangles.iter().flat_map(|&t| &self.indices[t as usize * 3..t as usize * 3 + 3]) {
+                let at = &mut place[*v as usize];
+                // A place from an earlier part doesn't count.
+                if *at == NOWHERE || (*at as usize) < first_vertex {
+                    *at = from.len() as u32;
+                    from.push(*v);
+                }
+                indices.push(*at - first_vertex as u32);
+            }
+            parts.push(SlotPart { slot: slots[triangles[0] as usize], vertices: first_vertex..from.len(), indices: first_index..indices.len() });
+        }
+        // Vertices without a triangle go with the last part.
+        from.extend((0..place.len() as u32).filter(|&v| place[v as usize] == NOWHERE));
+        if let Some(last) = parts.last_mut() {
+            last.vertices.end = from.len();
+        }
+        fn pick<T: Copy>(values: &mut Vec<T>, from: &[u32]) {
+            *values = from.iter().map(|&v| values[v as usize]).collect();
+        }
+        pick(&mut self.source, &from);
+        if let Some(uvs) = &mut self.uvs { pick(uvs, &from); }
+        if let Some(tangents) = &mut self.tangents { pick(tangents, &from); }
+        if let Some(colors) = &mut self.colors { pick(colors, &from); }
+        self.indices = indices;
+        parts
+    }
+}
+
+/// The material slot of every triangle.
+fn triangle_slots(mesh: &Mesh) -> Vec<u32> {
+    let of_face = crate::dynamesh::paint::face_slots(&mesh.attrs);
+    let faces = &mesh.geom.tri_to_face;
+    (0..mesh.geom.tri_count()).map(|t| of_face.get(faces.get(t).map_or(t, |&f| f as usize)).copied().unwrap_or(0)).collect()
+}
+
 /// Bones pose a mesh from its shape at rest, which for one from a file is the shape that it came with.
 fn bind_as_read(mesh: &mut Mesh) {
     if crate::skin_rest::influences(&mesh.attrs, mesh.geom.vertex_count()).is_some() {
@@ -273,10 +366,30 @@ pub fn export_glb_scene_with_pbr(
     pbr: Option<&PbrTextureSet>,
     use_webp: bool,
 ) -> Vec<u8> {
+    write_glb(mesh, skeleton, actions, pbr.map_or(SceneMaps::None, SceneMaps::One), use_webp)
+}
+
+/// Exports a `.glb` with what the layers of `stack` show. While these still hold separate maps for the material slots
+/// of the mesh, every material gets its own.
+pub fn export_glb_scene_painted(
+    mesh: &Mesh,
+    skeleton: Option<&Skeleton>,
+    actions: &[RigAction],
+    stack: &MaterialLayerStack,
+    use_webp: bool,
+) -> Vec<u8> {
+    match stack.current_slot_maps() {
+        Some(slots) => write_glb(mesh, skeleton, actions, SceneMaps::Slots(slots), use_webp),
+        None => write_glb(mesh, skeleton, actions, SceneMaps::One(&stack.composite.to_pbr()), use_webp),
+    }
+}
+
+fn write_glb(mesh: &Mesh, skeleton: Option<&Skeleton>, actions: &[RigAction], maps: SceneMaps, use_webp: bool) -> Vec<u8> {
     let g = &mesh.geom;
     let mesh_vc = g.vertex_count();
     // glTF multiplies vertex colours with the base colour, which already has them once the mesh is painted.
-    let verts = gltf_vertices(mesh, pbr.is_none());
+    let mut verts = gltf_vertices(mesh, matches!(maps, SceneMaps::None));
+    let parts = verts.split_by_slot(&triangle_slots(mesh));
     let source = || verts.source.iter().map(|&v| v as usize);
     let vc = verts.source.len();
     let ic = verts.indices.len();
@@ -284,40 +397,42 @@ pub fn export_glb_scene_with_pbr(
     let mut bvs: Vec<String> = Vec::new();
     let mut accs: Vec<String> = Vec::new();
 
-    let push_bv = |bin: &mut Vec<u8>, bvs: &mut Vec<String>, bytes: &[u8], target: Option<u32>| -> usize {
-        while bin.len() % 4 != 0 { bin.push(0); }
-        let off = bin.len();
-        bin.extend_from_slice(bytes);
-        let id = bvs.len();
-        if let Some(t) = target {
-            bvs.push(format!("{{\"buffer\":0,\"byteOffset\":{off},\"byteLength\":{},\"target\":{t}}}", bytes.len()));
-        } else {
-            bvs.push(format!("{{\"buffer\":0,\"byteOffset\":{off},\"byteLength\":{}}}", bytes.len()));
-        }
-        id
-    };
-
     // 0. Indices (u32 SCALAR)
     let mut idx_bytes = Vec::with_capacity(ic * 4);
     for &i in &verts.indices { idx_bytes.extend_from_slice(&i.to_le_bytes()); }
     let bv_idx = push_bv(&mut bin, &mut bvs, &idx_bytes, Some(34963));
-    let acc_idx = accs.len();
-    accs.push(format!("{{\"bufferView\":{bv_idx},\"componentType\":5125,\"count\":{ic},\"type\":\"SCALAR\"}}"));
+    let part_indices: Vec<usize> = parts
+        .iter()
+        .map(|part| {
+            let (offset, count) = (part.indices.start * 4, part.indices.len());
+            accs.push(format!("{{\"bufferView\":{bv_idx},\"byteOffset\":{offset},\"componentType\":5125,\"count\":{count},\"type\":\"SCALAR\"}}"));
+            accs.len() - 1
+        })
+        .collect();
+    // Every part reads its own stretch of the same attributes.
+    let mut part_attrs: Vec<Vec<String>> = vec![Vec::new(); parts.len()];
+    let mut push_attribute = |bin: &mut Vec<u8>, bvs: &mut Vec<String>, accs: &mut Vec<String>, name: &str, kind: (u32, &str), bytes: &[u8]| {
+        let stride = bytes.len().checked_div(vc).unwrap_or(0);
+        let bv = push_bv(bin, bvs, bytes, Some(34962));
+        if parts.len() > 1 {
+            // Accessors that share a view need its stride.
+            let view = bvs[bv].len() - 1;
+            bvs[bv].insert_str(view, &format!(",\"byteStride\":{stride}"));
+        }
+        for (part, attrs) in parts.iter().zip(&mut part_attrs) {
+            let (offset, count) = (part.vertices.start * stride, part.vertices.len());
+            let range = if name == "POSITION" { position_range(&bytes[offset..offset + count * stride]) } else { String::new() };
+            attrs.push(format!("\"{name}\":{}", accs.len()));
+            accs.push(format!("{{\"bufferView\":{bv},\"byteOffset\":{offset},\"componentType\":{},\"count\":{count},\"type\":\"{}\"{range}}}", kind.0, kind.1));
+        }
+    };
 
     // 1. Positions (VEC3 f32 + min/max)
     let mut pos_bytes = Vec::with_capacity(vc * 12);
-    let (mut mn, mut mx) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
     for v in source() {
-        let p = [g.px[v], g.py[v], g.pz[v]];
-        for k in 0..3 { mn[k] = mn[k].min(p[k]); mx[k] = mx[k].max(p[k]); pos_bytes.extend_from_slice(&p[k].to_le_bytes()); }
+        for c in [g.px[v], g.py[v], g.pz[v]] { pos_bytes.extend_from_slice(&c.to_le_bytes()); }
     }
-    if vc == 0 { mn = [0.0; 3]; mx = [0.0; 3]; }
-    let bv_pos = push_bv(&mut bin, &mut bvs, &pos_bytes, Some(34962));
-    let acc_pos = accs.len();
-    accs.push(format!(
-        "{{\"bufferView\":{bv_pos},\"componentType\":5126,\"count\":{vc},\"type\":\"VEC3\",\"min\":[{},{},{}],\"max\":[{},{},{}]}}",
-        mn[0], mn[1], mn[2], mx[0], mx[1], mx[2]
-    ));
+    push_attribute(&mut bin, &mut bvs, &mut accs, "POSITION", (5126, "VEC3"), &pos_bytes);
 
     // 2. Normals (VEC3 f32)
     let mut nrm_bytes = Vec::with_capacity(vc * 12);
@@ -326,28 +441,18 @@ pub fn export_glb_scene_with_pbr(
             nrm_bytes.extend_from_slice(&val.to_le_bytes());
         }
     }
-    let bv_nrm = push_bv(&mut bin, &mut bvs, &nrm_bytes, Some(34962));
-    let acc_nrm = accs.len();
-    accs.push(format!("{{\"bufferView\":{bv_nrm},\"componentType\":5126,\"count\":{vc},\"type\":\"VEC3\"}}"));
-
-    let mut prim_attrs = vec![format!("\"POSITION\":{acc_pos}"), format!("\"NORMAL\":{acc_nrm}")];
+    push_attribute(&mut bin, &mut bvs, &mut accs, "NORMAL", (5126, "VEC3"), &nrm_bytes);
 
     // 3. Optional UV0 (glTF counts V downwards) and MikkTSpace tangents. With V up in `uvs`, the
     //    bitangent `w * cross(normal, tangent)` points to the top of the image, as glTF expects.
     if let (Some(uvs), Some(tangents)) = (&verts.uvs, &verts.tangents) {
         let mut b = Vec::with_capacity(vc * 8);
         for uv in uvs { b.extend_from_slice(&uv[0].to_le_bytes()); b.extend_from_slice(&(1.0 - uv[1]).to_le_bytes()); }
-        let bv = push_bv(&mut bin, &mut bvs, &b, Some(34962));
-        let acc = accs.len();
-        accs.push(format!("{{\"bufferView\":{bv},\"componentType\":5126,\"count\":{vc},\"type\":\"VEC2\"}}"));
-        prim_attrs.push(format!("\"TEXCOORD_0\":{acc}"));
+        push_attribute(&mut bin, &mut bvs, &mut accs, "TEXCOORD_0", (5126, "VEC2"), &b);
 
         let mut b = Vec::with_capacity(vc * 16);
         for t in tangents { for c in t { b.extend_from_slice(&c.to_le_bytes()); } }
-        let bv = push_bv(&mut bin, &mut bvs, &b, Some(34962));
-        let acc = accs.len();
-        accs.push(format!("{{\"bufferView\":{bv},\"componentType\":5126,\"count\":{vc},\"type\":\"VEC4\"}}"));
-        prim_attrs.push(format!("\"TANGENT\":{acc}"));
+        push_attribute(&mut bin, &mut bvs, &mut accs, "TANGENT", (5126, "VEC4"), &b);
     }
 
     // 4. Optional COLOR_0, which is linear in glTF
@@ -356,10 +461,7 @@ pub fn export_glb_scene_with_pbr(
         for &[r, g, bl, a] in colors {
             for c in [srgb_to_linear(r), srgb_to_linear(g), srgb_to_linear(bl), a] { b.extend_from_slice(&c.to_le_bytes()); }
         }
-        let bv = push_bv(&mut bin, &mut bvs, &b, Some(34962));
-        let acc = accs.len();
-        accs.push(format!("{{\"bufferView\":{bv},\"componentType\":5126,\"count\":{vc},\"type\":\"VEC4\"}}"));
-        prim_attrs.push(format!("\"COLOR_0\":{acc}"));
+        push_attribute(&mut bin, &mut bvs, &mut accs, "COLOR_0", (5126, "VEC4"), &b);
     }
 
     // 5. Optional Skin JOINTS_0 & WEIGHTS_0
@@ -370,17 +472,11 @@ pub fn export_glb_scene_with_pbr(
         (Some(AttrColumn::U16x4(ji)), Some(wi)) if ji.len() == mesh_vc && wi.len() == mesh_vc => {
             let mut jb = Vec::with_capacity(vc * 8);
             for v in source() { for k in 0..4 { jb.extend_from_slice(&ji[v][k].to_le_bytes()); } }
-            let bv_j = push_bv(&mut bin, &mut bvs, &jb, Some(34962));
-            let acc_j = accs.len();
-            accs.push(format!("{{\"bufferView\":{bv_j},\"componentType\":5123,\"count\":{vc},\"type\":\"VEC4\"}}"));
-            prim_attrs.push(format!("\"JOINTS_0\":{acc_j}"));
+            push_attribute(&mut bin, &mut bvs, &mut accs, "JOINTS_0", (5123, "VEC4"), &jb);
 
             let mut wb = Vec::with_capacity(vc * 16);
             for v in source() { for k in 0..4 { wb.extend_from_slice(&wi[v][k].to_le_bytes()); } }
-            let bv_w = push_bv(&mut bin, &mut bvs, &wb, Some(34962));
-            let acc_w = accs.len();
-            accs.push(format!("{{\"bufferView\":{bv_w},\"componentType\":5126,\"count\":{vc},\"type\":\"VEC4\"}}"));
-            prim_attrs.push(format!("\"WEIGHTS_0\":{acc_w}"));
+            push_attribute(&mut bin, &mut bvs, &mut accs, "WEIGHTS_0", (5126, "VEC4"), &wb);
             true
         }
         _ => false,
@@ -511,157 +607,27 @@ pub fn export_glb_scene_with_pbr(
         nodes.push(format!("{{\"name\":\"{}\",\"mesh\":0}}", json_escape(&mesh.name)));
     }
 
-    // 7. Optional embedded PBR textures (glTF 2.0 PNG or Khronos `EXT_texture_webp`!)
-    let mut extensions_json = String::new();
-    let mut materials_json = String::new();
-    let mut textures_json = String::new();
-    let mut images_json = String::new();
-    let mut prim_mat_suffix = String::new();
-
-    if let Some(set) = pbr {
-        let mime = if use_webp { "image/webp" } else { "image/png" };
-        let encode_img = |tex: &Tex2D, srgb: bool| -> Vec<u8> {
-            let tex = tex.flipped_v();
-            if use_webp {
-                image_io::encode_webp_lossless(&tex, srgb)
-            } else {
-                image_io::encode_png(&tex, false, srgb)
-            }
-        };
-        let mut img_entries: Vec<String> = Vec::new();
-        let mut tex_entries: Vec<String> = Vec::new();
-        let mut push_tex = |bin: &mut Vec<u8>, bvs: &mut Vec<String>, tex: &Tex2D, srgb: bool| -> usize {
-            let encoded = encode_img(tex, srgb);
-            let bv = push_bv(bin, bvs, &encoded, None);
-            let img_idx = img_entries.len();
-            img_entries.push(format!("{{\"bufferView\":{bv},\"mimeType\":\"{mime}\"}}"));
-            let tex_idx = tex_entries.len();
-            if use_webp {
-                tex_entries.push(format!("{{\"extensions\":{{\"EXT_texture_webp\":{{\"source\":{img_idx}}}}}}}"));
-            } else {
-                tex_entries.push(format!("{{\"source\":{img_idx}}}"));
-            }
-            tex_idx
-        };
-
-        let find_custom = |names: &[&str]| -> Option<&Tex2D> {
-            set.custom.iter().find_map(|(k, v)| {
-                let kl = k.to_ascii_lowercase();
-                if names.iter().any(|&n| kl == n) { Some(v) } else { None }
-            })
-        };
-        let opacity_custom = find_custom(&["opacity"]);
-        let mut base_for_glb = set.base_color.clone();
-        let mut has_alpha = false;
-        for (i, p) in base_for_glb.data.iter_mut().enumerate() {
-            if let Some(op) = opacity_custom {
-                let a = op.data.get(i).map_or(p[3], |o| o[0]).clamp(0.0, 1.0);
-                p[3] = a;
-            }
-            if p[3] < 0.995 {
-                has_alpha = true;
-            }
-        }
-        let bc_tex = push_tex(&mut bin, &mut bvs, &base_for_glb, true);
-        // glTF standard ORM packing: R = AO, G = Roughness, B = Metallic, A = 1
-        let mut orm = Tex2D::new(set.roughness.width, set.roughness.height, [1.0, 0.5, 0.0, 1.0]);
-        for i in 0..orm.data.len() {
-            let ao = set.ao.data.get(i).map_or(1.0, |p| p[0]);
-            let rg = set.roughness.data.get(i).map_or(0.5, |p| p[0]);
-            let mt = set.metallic.data.get(i).map_or(0.0, |p| p[0]);
-            orm.data[i] = [ao, rg, mt, 1.0];
-        }
-        let orm_tex = push_tex(&mut bin, &mut bvs, &orm, false);
-        let nrm_tex = push_tex(&mut bin, &mut bvs, &set.normal, false);
-        let has_emissive = set.emissive.data.iter().any(|p| p[0] > 1e-3 || p[1] > 1e-3 || p[2] > 1e-3);
-        let em_part = if has_emissive {
-            let em_tex = push_tex(&mut bin, &mut bvs, &set.emissive, true);
-            format!(",\"emissiveTexture\":{{\"index\":{em_tex}}},\"emissiveFactor\":[1,1,1]")
-        } else {
-            String::new()
-        };
-
-        let mut used_exts: Vec<&str> = Vec::new();
-        let mut req_exts: Vec<&str> = Vec::new();
-        if use_webp {
-            used_exts.push("EXT_texture_webp");
-            req_exts.push("EXT_texture_webp");
-        }
-        let mut mat_exts: Vec<String> = Vec::new();
-        if let Some(coat_tex_data) = find_custom(&["coat", "clearcoat"]) {
-            if coat_tex_data.data.iter().any(|p| p[0] > 1e-3) {
-                used_exts.push("KHR_materials_clearcoat");
-                let cc_tex = push_tex(&mut bin, &mut bvs, coat_tex_data, false);
-                let mut cc_fields = format!("\"clearcoatFactor\":1,\"clearcoatTexture\":{{\"index\":{cc_tex}}}");
-                if let Some(cr_data) = find_custom(&["coat_roughness", "coat roughness", "clearcoat_roughness"]) {
-                    let mut cr_g = Tex2D::new(cr_data.width, cr_data.height, [0.0, 0.1, 0.0, 1.0]);
-                    for (dst, src) in cr_g.data.iter_mut().zip(cr_data.data.iter()) {
-                        let v = src[0].clamp(0.0, 1.0);
-                        *dst = [v, v, v, 1.0];
-                    }
-                    let cr_tex = push_tex(&mut bin, &mut bvs, &cr_g, false);
-                    cc_fields.push_str(&format!(
-                        ",\"clearcoatRoughnessFactor\":1,\"clearcoatRoughnessTexture\":{{\"index\":{cr_tex}}}"
-                    ));
-                } else {
-                    cc_fields.push_str(",\"clearcoatRoughnessFactor\":0.1");
-                }
-                mat_exts.push(format!("\"KHR_materials_clearcoat\":{{{cc_fields}}}"));
-            }
-        }
-        if let Some(sheen_data) = find_custom(&["sheen", "fuzz"]) {
-            if sheen_data.data.iter().any(|p| p[0] > 1e-3) {
-                used_exts.push("KHR_materials_sheen");
-                let sh_tex = push_tex(&mut bin, &mut bvs, sheen_data, true);
-                mat_exts.push(format!(
-                    "\"KHR_materials_sheen\":{{\"sheenColorFactor\":[1,1,1],\"sheenRoughnessFactor\":0.5,\"sheenColorTexture\":{{\"index\":{sh_tex}}}}}"
-                ));
-            }
-        }
-        // No glTF extension covers subsurface yet: KHR_materials_diffuse_transmission is for thin sheets and would make
-        // a solid object translucent. `extras` keeps the painted weight for readers that look for it (red channel).
-        let extras_part = match find_custom(&["subsurface"]) {
-            Some(sss) if sss.data.iter().any(|p| p[0] > 1e-3) => {
-                let sss_tex = push_tex(&mut bin, &mut bvs, sss, false);
-                format!(",\"extras\":{{\"open_pbr_surface\":{{\"subsurface_weight\":1,\"subsurface_weight_texture\":{{\"index\":{sss_tex}}}}}}}")
-            }
-            _ => String::new(),
-        };
-        let mat_ext_part = if mat_exts.is_empty() {
-            String::new()
-        } else {
-            format!(",\"extensions\":{{{}}}", mat_exts.join(","))
-        };
-        let alpha_part = if has_alpha { ",\"alphaMode\":\"BLEND\"" } else { "" };
-
-        let mat_name = mesh.material_names.first().map(|s| s.as_str()).unwrap_or("Material");
-        if !used_exts.is_empty() {
-            let u_json: Vec<String> = used_exts.iter().map(|e| format!("\"{e}\"")).collect();
-            let r_part = if req_exts.is_empty() {
-                String::new()
-            } else {
-                let r_json: Vec<String> = req_exts.iter().map(|e| format!("\"{e}\"")).collect();
-                format!(",\"extensionsRequired\":[{}]", r_json.join(","))
-            };
-            extensions_json = format!(",\"extensionsUsed\":[{}]{r_part}", u_json.join(","));
-        }
-        images_json = format!(",\"images\":[{}]", img_entries.join(","));
-        textures_json = format!(",\"textures\":[{}]", tex_entries.join(","));
-        materials_json = format!(
-            ",\"materials\":[{{\"name\":\"{}\",\"pbrMetallicRoughness\":{{\"baseColorTexture\":{{\"index\":{bc_tex}}},\"metallicRoughnessTexture\":{{\"index\":{orm_tex}}},\"metallicFactor\":1,\"roughnessFactor\":1}},\"occlusionTexture\":{{\"index\":{orm_tex}}},\"normalTexture\":{{\"index\":{nrm_tex}}}{em_part}{alpha_part}{mat_ext_part}{extras_part}}}]",
-            json_escape(mat_name)
-        );
-        prim_mat_suffix = ",\"material\":0".to_string();
-    }
+    // 7. A material for every slot, with its textures
+    let materials = gltf_materials::write(mesh, &parts, &maps, use_webp, &mut bin, &mut bvs);
+    let primitives: Vec<String> = parts
+        .iter()
+        .zip(part_attrs.iter().zip(&part_indices))
+        .map(|(part, (attrs, indices))| {
+            let material = if materials.any { format!(",\"material\":{}", part.slot) } else { String::new() };
+            format!("{{\"attributes\":{{{}}},\"indices\":{indices}{material}}}", attrs.join(","))
+        })
+        .collect();
 
     while bin.len() % 4 != 0 { bin.push(0); }
     let roots_str: Vec<String> = scene_roots.iter().map(|r| r.to_string()).collect();
     let json = format!(
-        "{{\"asset\":{{\"version\":\"2.0\",\"generator\":\"dittomesh\"}}{extensions_json},\"scene\":0,\"scenes\":[{{\"nodes\":[{}]}}],\"nodes\":[{}],\"meshes\":[{{\"name\":\"{}\",\"primitives\":[{{\"attributes\":{{{}}},\"indices\":{acc_idx}{prim_mat_suffix}}}]}}]{materials_json}{textures_json}{images_json}{skins_json}{anims_json},\"buffers\":[{{\"byteLength\":{}}}],\"bufferViews\":[{}],\"accessors\":[{}]}}",
+        "{{\"asset\":{{\"version\":\"2.0\",\"generator\":\"dittomesh\"}}{},\"scene\":0,\"scenes\":[{{\"nodes\":[{}]}}],\"nodes\":[{}],\"meshes\":[{{\"name\":\"{}\",\"primitives\":[{}]}}]{}{skins_json}{anims_json},\"buffers\":[{{\"byteLength\":{}}}],\"bufferViews\":[{}],\"accessors\":[{}]}}",
+        materials.extensions,
         roots_str.join(","),
         nodes.join(","),
         json_escape(&mesh.name),
-        prim_attrs.join(","),
+        primitives.join(","),
+        materials.json,
         bin.len(),
         bvs.join(","),
         accs.join(","),

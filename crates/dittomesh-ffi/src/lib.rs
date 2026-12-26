@@ -6263,8 +6263,12 @@ pub unsafe extern "C" fn dm_io_export_glb_scene_pbr(
     if scene.is_null() { return std::ptr::null_mut(); }
     let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return std::ptr::null_mut(); };
     let bones = exported_skeleton(mesh, skel);
-    let pbr_ref = if stack.is_null() { None } else { Some(blended(stack).composite.to_pbr()) };
-    let bytes = dittomesh_core::io_scene::export_glb_scene_with_pbr(&exported(mesh), bones.as_ref(), &[], pbr_ref.as_ref(), use_webp != 0);
+    let mesh = exported(mesh);
+    let bytes = if stack.is_null() {
+        dittomesh_core::io_scene::export_glb_scene(&mesh, bones.as_ref(), &[])
+    } else {
+        dittomesh_core::io_scene::export_glb_scene_painted(&mesh, bones.as_ref(), &[], blended(stack), use_webp != 0)
+    };
     into_boxed_c_bytes(bytes, out_len)
 })
 }

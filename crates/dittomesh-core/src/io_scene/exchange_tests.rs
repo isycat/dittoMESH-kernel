@@ -615,3 +615,73 @@ fn bones_that_nothing_hangs_on_go_on_as_long_as_the_one_above() {
         }
     }
 }
+
+/// A cube with a top of its own material, and one more material that no face has.
+fn two_material_cube() -> Mesh {
+    let mut cube = make_cube(1.0);
+    let g = &cube.geom;
+    let mut slots = vec![0u32; g.tri_to_face.iter().max().map_or(0, |&f| f as usize + 1)];
+    for t in 0..g.tri_count() {
+        if g.tri_indices[t * 3..t * 3 + 3].iter().all(|&v| g.py[v as usize] > 0.0) {
+            slots[g.tri_to_face[t] as usize] = 1;
+        }
+    }
+    attach_face_slots(&mut cube, slots);
+    cube.material_names = vec!["Body".into(), "Outline \"glow\"".into(), "Spare".into()];
+    cube
+}
+
+/// The slot, height of the middle and winding of every triangle, in no particular order.
+fn slot_triangles(mesh: &Mesh) -> Vec<(u32, [i32; 3])> {
+    let g = &mesh.geom;
+    let middle = |c: &[f32], t: usize| (g.tri_indices[t * 3..t * 3 + 3].iter().map(|&v| c[v as usize]).sum::<f32>() * 100.0).round() as i32;
+    let mut found: Vec<_> = slots(mesh).into_iter().enumerate().map(|(t, s)| (s, [middle(&g.px, t), middle(&g.py, t), middle(&g.pz, t)])).collect();
+    found.sort_unstable();
+    found
+}
+
+fn list<'a>(json: &'a Json, key: &str) -> &'a [Json] {
+    json.get(key).and_then(Json::as_arr).unwrap_or(&[])
+}
+
+#[test]
+fn glb_keeps_the_material_slots() {
+    let cube = two_material_cube();
+    let set = PbrTextureSet::new(4, 4);
+    for maps in [None, Some(&set)] {
+        let file = export_glb_scene_with_pbr(&cube, None, &[], maps, false);
+        let json = json_of(&file);
+        let primitives = list(&list(&json, "meshes")[0], "primitives");
+        let materials: Vec<_> = primitives.iter().map(|p| p.get("material").and_then(Json::as_usize)).collect();
+        assert_eq!(materials, [Some(0), Some(1)]);
+        assert_eq!(list(&json, "images").len(), if maps.is_some() { 3 } else { 0 }, "materials share the maps of the mesh");
+        let back = import_glb_scene(&file).unwrap().mesh;
+        assert_eq!(back.material_names, cube.material_names);
+        assert_eq!(slot_triangles(&back), slot_triangles(&cube));
+        assert!((volume(&back) - volume(&cube)).abs() < 1e-5);
+        assert!(back.geom.vertex_count() <= cube.geom.vertex_count() + 4, "only the border between the materials is repeated");
+    }
+}
+
+#[test]
+fn glb_gives_every_material_its_own_maps() {
+    use crate::fill_maps::PackedPbrMaps;
+    let mut cube = two_material_cube();
+    let vertices = cube.geom.vertex_count();
+    cube.attrs.set_column(AttrDomain::Vertex, semantic::UV0, AttrColumn::Vec2(vec![[0.25, 0.75]; vertices]));
+    let flat = |size: u32, colour: i32| PackedPbrMaps::new(size, size, &vec![colour; (size * size) as usize], None, None).unwrap();
+    let mut stack = MaterialLayerStack::new(8, 8);
+    let layer = stack.add_fill_layer("Imported Material", [1.0; 4], 0.0, 0.5, 0.5);
+    stack.set_slot_maps(layer, 0, flat(8, 0x00FF_0000));
+    stack.set_slot_maps(layer, 1, flat(1, 0x0000_FF00));
+    stack.set_slot_maps(layer, 2, flat(8, 0x00FF_0000));
+    stack.evaluate_dirty();
+    let json = json_of(&export_glb_scene_painted(&cube, None, &[], &stack, false));
+    let materials = list(&json, "materials");
+    let look = |slot: usize| materials[slot].get("pbrMetallicRoughness").unwrap();
+    let texture = |slot: usize| look(slot).get("baseColorTexture").and_then(|t| t.get("index")).and_then(Json::as_usize);
+    assert_eq!((materials.len(), texture(0), texture(1), texture(2)), (3, Some(0), None, Some(0)));
+    let colour: Vec<f64> = list(look(1), "baseColorFactor").iter().filter_map(Json::as_f64).collect();
+    assert_eq!(colour, [0.0, 1.0, 0.0, 1.0], "a material without textures keeps its plain colour");
+    assert_eq!(list(&json, "images").len(), 3);
+}

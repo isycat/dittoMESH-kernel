@@ -1984,7 +1984,12 @@ impl MaterialLayerStack {
 
     /// Whether the layers show the first material on the faces of every other one, until a remesh.
     pub fn has_slot_maps(&self) -> bool {
-        self.slot_maps.as_ref().is_some_and(|slots| slots.step == self.history_position())
+        self.current_slot_maps().is_some()
+    }
+
+    /// The maps of each material slot, while no one set can stand for them.
+    pub(crate) fn current_slot_maps(&self) -> Option<&SlotMaps> {
+        self.slot_maps.as_deref().filter(|slots| slots.step == self.history_position())
     }
 }
 
