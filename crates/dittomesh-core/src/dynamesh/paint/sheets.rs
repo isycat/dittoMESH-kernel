@@ -227,7 +227,7 @@ fn reduce_layers(layers: &mut [MaterialLayer], by: &Reduce) {
     }
 }
 
-/// Lays the pictures that fills show over the old UVs out for the new ones. Patterns that repeat go with the UVs.
+/// Lays the pictures that fills and masks show over the old UVs out for the new ones. Patterns that repeat go with the UVs.
 pub(crate) fn move_fills(stack: &mut MaterialLayerStack, geom: &GeometryStore, old: Sheet, new: Sheet, was: &(dyn Fn(usize) -> u32 + Sync)) {
     if old.grid != (1, 1) || new.grid != (1, 1) {
         return;

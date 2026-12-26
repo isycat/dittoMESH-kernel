@@ -1,6 +1,6 @@
 use super::*;
 use crate::mesh_bake::{BAKE_MAP_HEIGHT, bake_from_highpoly_udim};
-use crate::primitives;
+use crate::{PictureChannel, primitives};
 
 const RED: [f32; 4] = [0.9, 0.1, 0.1, 1.0];
 
@@ -227,4 +227,73 @@ fn painted_normals_turn_with_the_uvs() {
             assert!((0..3).all(|k| (a[k] - b[k]).abs() < 0.02), "mirror {mirror}: {a:?} became {b:?}");
         }
     }
+}
+
+/// The maps and the placement of the fill of `layers[0]` and of the picture in the mask of `layers[1]`.
+fn maps_of_both(stack: &MaterialLayerStack) -> [(PackedPbrMaps, f32, [f32; 2], f32); 2] {
+    let (fill, masked) = (&stack.layers[0], &stack.layers[1]);
+    let MaterialLayerKind::Fill { maps: Some(FillMaps::Packed(maps)), .. } = &fill.kind else { panic!("a fill with maps") };
+    let MaskEffectOp::Picture(picture) = &masked.mask.effects[0].op else { panic!("a picture") };
+    [
+        ((**maps).clone(), fill.projection_tiling, fill.uv_offset, fill.uv_rotation_rad),
+        (picture.maps.as_deref().expect("texels").clone(), picture.tiling, picture.offset, picture.rotation_rad),
+    ]
+}
+
+#[test]
+fn a_picture_in_a_mask_goes_with_new_uvs_like_that_of_a_fill() {
+    const SIZE: u32 = 256;
+    let base: Vec<i32> = (0..64 * 64).map(|i| (i % 64 * 4) << 16 | (i / 64 * 4) << 8).collect();
+    let made = |tiling: f32, offset: f32, rotation: f32| {
+        let mut mesh = primitives::make_cube(2.0);
+        mesh.uv_auto_seams(60.0);
+        mesh.uv_unwrap_slim(6, 0.03);
+        let mut stack = MaterialLayerStack::new(SIZE, SIZE);
+        let fill = stack.add_fill_layer("Picture", [1.0; 4], 0.0, 0.5, 0.5);
+        let masked = stack.add_fill_layer("Masked", [1.0; 4], 0.0, 0.5, 0.5);
+        let maps = PackedPbrMaps::new(64, 64, &base, None, None).expect("maps");
+        assert!(stack.set_fill_packed_maps(fill, maps.clone()));
+        assert!(stack.set_layer_uv_transform(fill, ProjectionMode::Uv, tiling, offset, 0.0, rotation, 4.0, 0.0));
+        let picture = MaskPicture {
+            maps: Some(std::sync::Arc::new(maps)),
+            name: "Picture".into(),
+            material: false,
+            channel: PictureChannel::Red,
+            projection: ProjectionMode::Uv,
+            tiling,
+            offset: [offset, 0.0],
+            rotation_rad: rotation,
+            triplanar_hardness: 4.0,
+            tile_edge_blend: 0.0,
+            invert: false,
+        };
+        stack.edit_layer_mask(masked, |mask| {
+            mask.enabled = true;
+            mask.push_effect(MaskEffectOp::Picture(picture), LayerBlendMode::Normal, 1.0);
+        });
+        stack.sync_uv_gutter(&mesh);
+        (mesh, stack)
+    };
+
+    let (mut mesh, mut stack) = made(1.0, 0.0, 0.0);
+    let before = maps_of_both(&stack);
+    move_uvs(&mut mesh, &mut stack, |mesh| {
+        let mut uv = mesh.extract_triangle_uvs();
+        uv.iter_mut().for_each(|uv| *uv = [1.0 - uv[1], uv[0]]);
+        mesh.attrs.columns.insert((AttrDomain::Corner, semantic::UV0.to_string()), AttrColumn::Vec2(uv));
+    }, SIZE, 1);
+    let [fill, mask] = maps_of_both(&stack);
+    assert!(fill == mask && fill != before[0]);
+    assert!(stack.undo());
+    assert!(maps_of_both(&stack) == before);
+
+    // A pattern that repeats goes with the UVs, but a remesh has other charts and draws it out.
+    let (mut mesh, mut stack) = made(3.0, 0.2, 0.4);
+    let before = maps_of_both(&stack);
+    let params = crate::dynamesh::DynaMeshParams { size: crate::dynamesh::DynaSize::EdgeLength(0.08), ..Default::default() };
+    assert!(mesh.dynamesh_painted(&params, None, &mut stack).expect("remesh").paint.transferred);
+    let [fill, mask] = maps_of_both(&stack);
+    assert!(fill == mask && mask.1 == 1.0 && fill.0 != before[0].0);
+    assert!(stack.undo());
+    assert!(maps_of_both(&stack) == before);
 }

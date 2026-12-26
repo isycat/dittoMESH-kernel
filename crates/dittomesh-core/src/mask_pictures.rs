@@ -141,6 +141,15 @@ impl MaterialLayerStack {
         self.edit_layer_mask(layer_id, |_| {})
     }
 
+    /// Gives a picture in a mask the maps that show the same on new UVs without tiling, offset or rotation.
+    pub(crate) fn lay_out_mask_maps(&mut self, layer_id: u32, effect: usize, maps: PackedPbrMaps) {
+        let layer = find_layer_mut(&mut self.layers, layer_id);
+        if let Some(MaskEffectOp::Picture(picture)) = layer.and_then(|layer| layer.mask.effects.get_mut(effect)).map(|effect| &mut effect.op) {
+            (picture.tiling, picture.offset, picture.rotation_rad, picture.tile_edge_blend) = (1.0, [0.0; 2], 0.0, 0.0);
+            self.set_mask_maps(layer_id, effect, maps);
+        }
+    }
+
     /// The longer edge of a mask effect's picture, and the edge that gives every texel of the texture set its own detail at
     /// the picture's tiling. Nothing for any other effect.
     pub fn mask_map_detail(&mut self, layer_id: u32, effect: usize) -> Option<(u32, u32)> {

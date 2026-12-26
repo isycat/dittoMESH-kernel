@@ -25,7 +25,8 @@ use crate::baked_map::BakedMap;
 use crate::geometry::GeometryStore;
 use crate::material_graph::{MeshMapKind, Texture};
 use crate::fill_maps::{AORM_PLANE, BASE_PLANE, EMISSIVE_PLANE, FillMaps, NORMAL_PLANE, PackedPbrMaps, PackedPlane, sample_seamless};
-use crate::material_layers::{MaterialLayer, MaterialLayerKind, MaterialLayerStack, PaintChannels, ProjectionMode, SlotMaps, tri_uvs_to_atlas_px};
+use crate::mask_pictures::MaskPicture;
+use crate::material_layers::{MaskEffectOp, MaterialLayer, MaterialLayerKind, MaterialLayerStack, PaintChannels, ProjectionMode, SlotMaps, tri_uvs_to_atlas_px};
 use crate::pool::parallel_for;
 use crate::tiled_tex::TiledTex;
 
@@ -1576,7 +1577,7 @@ impl Remap {
     }
 }
 
-/// Whether every painted plane has `size`, and no fill has maps that are laid over the UVs: what it
+/// Whether every painted plane has `size`, and no fill or mask has maps that are laid over the UVs: what it
 /// takes to change the paint in some tiles only.
 pub(super) fn planes_fit(layers: &[MaterialLayer], size: (u32, u32)) -> bool {
     fn fits<const N: usize>(tex: &TiledTex<N>, size: (u32, u32)) -> bool {
@@ -1584,6 +1585,7 @@ pub(super) fn planes_fit(layers: &[MaterialLayer], size: (u32, u32)) -> bool {
     }
     layers.iter().all(|layer| {
         layer.mask.bitmap.as_ref().is_none_or(|mask| fits(mask, size))
+            && uv_picture(layer).next().is_none()
             && match &layer.kind {
                 MaterialLayerKind::Paint { channels: c, paint_alpha } => {
                     // Painted normals have to turn with the UVs, which only a remesh in full does.
@@ -1671,9 +1673,11 @@ pub(super) fn readable(old: &GeometryStore, old_attrs: &AttributeStore, stack: &
     if fits && stack.udim_cols * stack.udim_rows == 1 { Readable::Yes } else { Readable::No }
 }
 
-/// A fill layer whose maps are laid over the UVs.
+/// A fill layer, or a picture in a mask, whose maps are laid over the UVs.
 struct UvFill {
     id: u32,
+    /// Which effect of the layer's mask shows the maps, if it is not the layer itself.
+    mask_effect: Option<usize>,
     maps: FillMaps,
     tiling: f32,
     offset: [f32; 2],
@@ -1688,11 +1692,30 @@ impl UvFill {
     }
 }
 
+/// The pictures in the mask of `layer` that are laid over the UVs, with their place among the effects.
+fn uv_picture(layer: &MaterialLayer) -> impl Iterator<Item = (usize, &MaskPicture, &std::sync::Arc<PackedPbrMaps>)> {
+    layer.mask.effects.iter().enumerate().filter_map(|(at, effect)| match &effect.op {
+        MaskEffectOp::Picture(picture) if picture.projection == ProjectionMode::Uv => Some((at, picture, picture.maps.as_ref()?)),
+        _ => None,
+    })
+}
+
 fn uv_fills(layers: &[MaterialLayer], out: &mut Vec<UvFill>) {
     for layer in layers {
+        out.extend(uv_picture(layer).map(|(at, picture, maps)| UvFill {
+            id: layer.id,
+            mask_effect: Some(at),
+            maps: FillMaps::Packed(maps.clone()),
+            tiling: picture.tiling,
+            offset: picture.offset,
+            rotation: picture.rotation_rad,
+            hardness: picture.triplanar_hardness,
+            edge_blend: picture.tile_edge_blend,
+        }));
         match &layer.kind {
             MaterialLayerKind::Fill { maps: Some(maps), .. } if layer.projection == ProjectionMode::Uv => out.push(UvFill {
                 id: layer.id,
+                mask_effect: None,
                 maps: maps.clone(),
                 tiling: layer.projection_tiling,
                 offset: layer.uv_offset,
@@ -1993,13 +2016,13 @@ impl MaterialLayerStack {
     }
 }
 
-/// Lays the maps of the fill layers that follow the UVs out again in the new layout, with their
+/// Lays the maps of the fill layers and masks that follow the UVs out again in the new layout, with their
 /// tiling, offset and rotation applied, and resets those. Packed maps stay packed.
 fn remap_fills(stack: &mut MaterialLayerStack, remap: &Remap, slots: Option<&SlotMaps>) {
     let mut fills = Vec::new();
     uv_fills(&stack.layers, &mut fills);
     if let Some(slots) = slots {
-        fills.retain(|fill| fill.id != slots.layer);
+        fills.retain(|fill| fill.id != slots.layer || fill.mask_effect.is_some());
         let mut joined = join(slots, remap.size, &|x, y| {
             let i = remap.src.index(x, y)?;
             let at = remap.src.at(x, y);
@@ -2045,6 +2068,10 @@ fn remap_fill(stack: &mut MaterialLayerStack, fill: &UvFill, remap: &Remap) {
                 normal: plane(NORMAL_PLANE),
             };
             remap.turn_packed(&mut new.normal);
+            if let Some(effect) = fill.mask_effect {
+                stack.lay_out_mask_maps(fill.id, effect, new);
+                return;
+            }
             stack.set_fill_packed_maps(fill.id, new);
         }
         FillMaps::Float(old) => {
