@@ -728,7 +728,7 @@ impl Mesh {
         params: &crate::dynamesh::DynaMeshParams,
         job: Option<&crate::dynamesh::JobControl>,
     ) -> Result<crate::dynamesh::DynaMeshReport, crate::dynamesh::DynaMeshError> {
-        self.dynamesh_with_layers(params, job, None)
+        self.dynamesh_with_layers(params, job, &mut [])
     }
 
     /// [`Self::dynamesh`] that also gives the mesh a new UV layout and moves the painted layers of
@@ -740,10 +740,24 @@ impl Mesh {
         job: Option<&crate::dynamesh::JobControl>,
         paint: &mut crate::material_layers::MaterialLayerStack,
     ) -> Result<crate::dynamesh::DynaMeshReport, crate::dynamesh::DynaMeshError> {
-        let report = self.dynamesh_with_layers(params, job, Some(paint))?;
+        self.dynamesh_with_stacks(params, job, &mut [crate::slot_part::SlotPaint { slot: None, stack: paint }])
+    }
+
+    /// [`Self::dynamesh_painted`] for a mesh with several sets of layers. All move to the same new UV layout.
+    pub fn dynamesh_with_stacks(
+        &mut self,
+        params: &crate::dynamesh::DynaMeshParams,
+        job: Option<&crate::dynamesh::JobControl>,
+        paint: &mut [crate::slot_part::SlotPaint],
+    ) -> Result<crate::dynamesh::DynaMeshReport, crate::dynamesh::DynaMeshError> {
+        let report = self.dynamesh_with_layers(params, job, paint)?;
         if report.paint.transferred {
-            paint.sync_uv_gutter(self);
-            paint.bake_mesh_maps_again(self);
+            for layers in paint {
+                layers.on_surface(self, |stack, mesh| {
+                    stack.sync_uv_gutter(mesh);
+                    stack.bake_mesh_maps_again(mesh);
+                });
+            }
         }
         Ok(report)
     }
@@ -752,7 +766,7 @@ impl Mesh {
         &mut self,
         params: &crate::dynamesh::DynaMeshParams,
         job: Option<&crate::dynamesh::JobControl>,
-        paint: Option<&mut crate::material_layers::MaterialLayerStack>,
+        paint: &mut [crate::slot_part::SlotPaint],
     ) -> Result<crate::dynamesh::DynaMeshReport, crate::dynamesh::DynaMeshError> {
         self.with_layers_following(|mesh| {
             let done = crate::dynamesh::dynamesh_painted(

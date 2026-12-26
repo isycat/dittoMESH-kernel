@@ -1033,7 +1033,12 @@ pub unsafe extern "C" fn dm_mesh_raycast(
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else {
         return DmRayHit { tri_index: DM_NO_HIT, face_index: DM_NO_HIT, ..Default::default() };
     };
-    match mesh.raycast([ox, oy, oz], [dx, dy, dz], t_max) {
+    ray_hit(mesh.raycast([ox, oy, oz], [dx, dy, dz], t_max))
+})
+}
+
+fn ray_hit(hit: Option<dittomesh_core::RayHit>) -> DmRayHit {
+    match hit {
         Some(h) => DmRayHit {
             t: h.t,
             u: h.u,
@@ -1050,7 +1055,6 @@ pub unsafe extern "C" fn dm_mesh_raycast(
         },
         None => DmRayHit { tri_index: DM_NO_HIT, face_index: DM_NO_HIT, ..Default::default() },
     }
-})
 }
 
 fn world_to_local_sculpt(mesh: &Mesh, pos: [f32; 3], norm: [f32; 3], radius: f32) -> ([f32; 3], [f32; 3], f32) {
@@ -1539,6 +1543,11 @@ impl DmMaterialStack {
     }
 }
 
+/// The layers of these stacks with the material that each belongs to.
+fn layers_of<'a>(stacks: &'a mut [&mut DmMaterialStack]) -> Vec<dittomesh_core::SlotPaint<'a>> {
+    stacks.iter_mut().map(|stack| dittomesh_core::SlotPaint { slot: stack.slot, stack: &mut stack.inner }).collect()
+}
+
 /// Rebuilds the mesh as even quads (DynaMesh). `edge_length` is the size of the quads; when it is
 /// not above zero, `resolution` quads span the longest side of the mesh. `project` from 0 to 1
 /// pulls the new vertices onto the old surface (1 keeps the volume over repeated remeshes).
@@ -1558,9 +1567,29 @@ pub unsafe extern "C" fn dm_mesh_dynamesh(
     stack: *mut DmMaterialStack,
     out_report: *mut DmDynaMeshReport,
 ) -> i32 {
+    unsafe { dm_mesh_dynamesh_with_stacks(scene, mesh_id, edge_length, resolution, project, smooth_iterations, max_quads, &raw const stack, 1, out_report) }
+}
+
+/// `dm_mesh_dynamesh` for a mesh with several stacks, each with the material that it belongs to: all move to the same new UV
+/// layout. Their sizes have to be whole multiples of the smallest one.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn dm_mesh_dynamesh_with_stacks(
+    scene: *mut DmScene,
+    mesh_id: u64,
+    edge_length: f32,
+    resolution: u32,
+    project: f32,
+    smooth_iterations: u32,
+    max_quads: u32,
+    stacks: *const *mut DmMaterialStack,
+    stack_count: u32,
+    out_report: *mut DmDynaMeshReport,
+) -> i32 {
     let mut report = DmDynaMeshReport { status: 4, ..Default::default() };
     if !scene.is_null() {
         report = catch_ffi_panic("dm_mesh_dynamesh", report, || {
+            let mut stacks = unsafe { stacks_in(stacks, stack_count) };
             use dittomesh_core::{DynaMeshParams, DynaSize};
             let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return report };
             let mut params = DynaMeshParams {
@@ -1572,21 +1601,15 @@ pub unsafe extern "C" fn dm_mesh_dynamesh(
             if max_quads > 0 {
                 params.max_quads = max_quads;
             }
-            let done = match unsafe { stack.as_mut() } {
-                Some(stack) => {
-                    let done = mesh.dynamesh_painted(&params, None, &mut stack.inner);
-                    if done.as_ref().is_ok_and(|r| r.paint.transferred) {
-                        stack.forget_views();
-                    }
-                    done
-                }
-                // The switch back to the old remesh holds here too. That one knows nothing of paint.
-                None if dittomesh_core::remesh_engine() == dittomesh_core::RemeshEngine::Legacy && edge_length > 0.0 => {
-                    let result = mesh.voxel_remesh(edge_length, params.smooth_iterations);
-                    return DmDynaMeshReport { status: 0, result, voxel_size: edge_length, ..Default::default() };
-                }
-                None => mesh.dynamesh(&params, None),
-            };
+            // The switch back to the old remesh holds here too. That one knows nothing of paint.
+            if stacks.is_empty() && dittomesh_core::remesh_engine() == dittomesh_core::RemeshEngine::Legacy && edge_length > 0.0 {
+                let result = mesh.voxel_remesh(edge_length, params.smooth_iterations);
+                return DmDynaMeshReport { status: 0, result, voxel_size: edge_length, ..Default::default() };
+            }
+            let done = mesh.dynamesh_with_stacks(&params, None, &mut layers_of(&mut stacks));
+            if done.as_ref().is_ok_and(|r| r.paint.transferred) {
+                stacks.iter_mut().for_each(|stack| stack.forget_views());
+            }
             dynamesh_report(done)
         });
     }
@@ -4224,34 +4247,163 @@ pub struct DmMaterialStack {
     channel_views: std::sync::Mutex<std::collections::BTreeMap<u32, dittomesh_core::Tex2D>>,
     /// See `dm_mat_stack_live_preview`.
     preview: Option<(dittomesh_core::material_layers::LivePreview, Box<DmMaterialStack>)>,
+    /// The material of the mesh that the layers belong to, if not to the whole of it.
+    slot: Option<u32>,
+    /// The part of the mesh with that material, as the layers last saw it.
+    part: Option<Box<dittomesh_core::SlotPart>>,
+}
+
+impl DmMaterialStack {
+    fn holding(inner: dittomesh_core::MaterialLayerStack) -> Self {
+        Self {
+            inner,
+            cached_brush_stamp: None,
+            brush_stamp_unpack_count: 0,
+            channel_views: std::sync::Mutex::default(),
+            preview: None,
+            slot: None,
+            part: None,
+        }
+    }
+
+    /// The part of `mesh` that the layers lie on, if they belong to one material.
+    fn part_of(&mut self, mesh: &Mesh) -> Option<&mut dittomesh_core::SlotPart> {
+        let slot = self.slot?;
+        if !self.part.as_ref().is_some_and(|part| part.is_current(mesh, slot)) {
+            self.part = Some(Box::new(dittomesh_core::SlotPart::of(mesh, slot)));
+        }
+        self.part.as_deref_mut()
+    }
+}
+
+/// What the layers of `stack` lie on: the mesh, or its part with their material.
+///
+/// # Safety
+/// Both pointers are live, and nothing else uses the scene or the part while the surface is in use.
+unsafe fn surface_of<'a>(stack: *mut DmMaterialStack, scene: *const DmScene, mesh_id: u64) -> Option<&'a Mesh> {
+    let mesh = unsafe { &(*scene).inner }.get(mesh_id)?;
+    match unsafe { &mut *stack }.part_of(mesh) {
+        Some(part) => Some(&part.mesh),
+        None => Some(mesh),
+    }
+}
+
+/// [`surface_of`] to build its indices and bounds.
+///
+/// # Safety
+/// As for [`surface_of`].
+unsafe fn surface_of_mut<'a>(stack: *mut DmMaterialStack, scene: *mut DmScene, mesh_id: u64) -> Option<&'a mut Mesh> {
+    let mesh = unsafe { &mut (*scene).inner }.get_mut(mesh_id)?;
+    match unsafe { &mut *stack }.part_of(mesh) {
+        Some(part) => Some(&mut part.mesh),
+        None => Some(mesh),
+    }
+}
+
+/// The stacks in an array of `count` pointers, without the missing ones.
+///
+/// # Safety
+/// The array holds that many pointers, each null or live and different from the others.
+unsafe fn stacks_in<'a>(stacks: *const *mut DmMaterialStack, count: u32) -> Vec<&'a mut DmMaterialStack> {
+    if stacks.is_null() {
+        return Vec::new();
+    }
+    unsafe { slice::from_raw_parts(stacks, count as usize) }.iter().filter_map(|&stack| unsafe { stack.as_mut() }).collect()
+}
+
+/// The layers of these stacks as they show, with the material that each belongs to.
+fn shown<'a>(stacks: &'a mut [&mut DmMaterialStack]) -> Vec<(Option<u32>, &'a dittomesh_core::MaterialLayerStack)> {
+    stacks.iter_mut().map(|stack| (stack.slot, blended(&raw const **stack))).collect()
+}
+
+/// Makes the layers belong to one material of their mesh: painting, baking and changes of the UVs then only reach the faces
+/// that have it. `slot` below zero makes them belong to the whole mesh. Not part of the history or of a saved stack.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mat_stack_set_material_slot(stack: *mut DmMaterialStack, slot: i32) -> i32 {
+    catch_ffi_panic("dm_mat_stack_set_material_slot", 0, || {
+        let Some(stack) = (unsafe { stack.as_mut() }) else { return 0 };
+        let slot = u32::try_from(slot).ok();
+        if stack.slot != slot {
+            (stack.slot, stack.part) = (slot, None);
+            if let Some(slot) = slot {
+                stack.inner.keep_maps_of_slot(slot);
+            }
+        }
+        1
+    })
+}
+
+/// The material that the layers belong to, or -1 for the whole mesh.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mat_stack_material_slot(stack: *const DmMaterialStack) -> i32 {
+    catch_ffi_panic("dm_mat_stack_material_slot", -1, || unsafe { stack.as_ref() }.and_then(|stack| stack.slot).map_or(-1, |slot| slot as i32))
+}
+
+/// Like `dm_mesh_raycast`, but the ray passes through every material that the layers don't belong to.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn dm_mat_stack_raycast(
+    stack: *mut DmMaterialStack,
+    scene: *mut DmScene,
+    mesh_id: u64,
+    ox: f32,
+    oy: f32,
+    oz: f32,
+    dx: f32,
+    dy: f32,
+    dz: f32,
+    t_max: f32,
+) -> DmRayHit {
+    catch_ffi_panic("dm_mat_stack_raycast", FfiFallback::ffi_fallback(), || {
+        let (Some(stack), Some(scene)) = (unsafe { stack.as_mut() }, unsafe { scene.as_mut() }) else { return ray_hit(None) };
+        let Some(mesh) = scene.inner.get_mut(mesh_id) else { return ray_hit(None) };
+        let (origin, dir) = ([ox, oy, oz], [dx, dy, dz]);
+        ray_hit(match stack.part_of(mesh) {
+            Some(part) => part.raycast(origin, dir, t_max),
+            None => mesh.raycast(origin, dir, t_max),
+        })
+    })
+}
+
+/// The material that a stroke is for which starts along this ray, or -1 if it meets nothing. That is `chosen` where this
+/// material lies in front or close behind, as with a shell around a model, and otherwise the one in front. `chosen` below zero
+/// means that none is.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn dm_mesh_pick_material_slot(
+    scene: *mut DmScene,
+    mesh_id: u64,
+    ox: f32,
+    oy: f32,
+    oz: f32,
+    dx: f32,
+    dy: f32,
+    dz: f32,
+    t_max: f32,
+    chosen: i32,
+) -> i32 {
+    catch_ffi_panic("dm_mesh_pick_material_slot", -1, || {
+        let mesh = unsafe { scene.as_mut() }.and_then(|scene| scene.inner.get_mut(mesh_id));
+        let slot = mesh.and_then(|mesh| mesh.pick_material_slot([ox, oy, oz], [dx, dy, dz], t_max, u32::try_from(chosen).ok()));
+        slot.map_or(-1, |slot| slot as i32)
+    })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn dm_mat_stack_create(width: u32, height: u32) -> *mut DmMaterialStack {
     catch_ffi_panic("dm_mat_stack_create", FfiFallback::ffi_fallback(), || {
-    Box::into_raw(Box::new(DmMaterialStack {
-        inner: dittomesh_core::MaterialLayerStack::new(width, height),
-        cached_brush_stamp: None,
-        brush_stamp_unpack_count: 0,
-        channel_views: std::sync::Mutex::default(),
-        preview: None,
-    }))
+    Box::into_raw(Box::new(DmMaterialStack::holding(dittomesh_core::MaterialLayerStack::new(width, height))))
 })
 }
 
-/// A copy of the layers for another mesh with the same UVs, without their undo history. Texels are shared until either
+/// A copy of the layers for another mesh with the same UVs, for the same material, without their undo history. Texels are shared until either
 /// is painted.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mat_stack_clone(stack: *const DmMaterialStack) -> *mut DmMaterialStack {
     catch_ffi_panic("dm_mat_stack_clone", std::ptr::null_mut(), || {
         let Some(stack) = (unsafe { stack.as_ref() }) else { return std::ptr::null_mut() };
-        Box::into_raw(Box::new(DmMaterialStack {
-            inner: stack.inner.clone_without_history(),
-            cached_brush_stamp: None,
-            brush_stamp_unpack_count: 0,
-            channel_views: std::sync::Mutex::default(),
-            preview: None,
-        }))
+        let slot = stack.slot;
+        Box::into_raw(Box::new(DmMaterialStack { slot, ..DmMaterialStack::holding(stack.inner.clone_without_history()) }))
     })
 }
 
@@ -4324,13 +4476,7 @@ pub unsafe extern "C" fn dm_mat_stack_live_preview(stack: *mut DmMaterialStack, 
     }
     let stack = unsafe { &mut *stack };
     let (mut copies, mut small) = stack.preview.take().unwrap_or_else(|| {
-        let small = DmMaterialStack {
-            inner: dittomesh_core::MaterialLayerStack::new(1, 1),
-            cached_brush_stamp: None,
-            brush_stamp_unpack_count: 0,
-            channel_views: std::sync::Mutex::default(),
-            preview: None,
-        };
+        let small = DmMaterialStack::holding(dittomesh_core::MaterialLayerStack::new(1, 1));
         (Default::default(), Box::new(small))
     });
     if !copies.sync(&mut small.inner, &stack.inner, max_edge) {
@@ -4350,7 +4496,7 @@ pub unsafe extern "C" fn dm_mat_stack_bake_vertex_colors(
 ) -> i32 {
     catch_ffi_panic("dm_mat_stack_bake_vertex_colors", FfiFallback::ffi_fallback(), || {
     if stack.is_null() || scene.is_null() { return 0; }
-    let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return 0; };
+    let Some(mesh) = (unsafe { surface_of(stack, scene, mesh_id) }) else { return 0; };
     if unsafe { (*stack).inner.bake_vertex_colors_to_layer(mesh, layer_id) } { 1 } else { 0 }
 })
 }
@@ -4361,7 +4507,7 @@ pub unsafe extern "C" fn dm_mat_stack_sync_uv_gutter(
 ) -> i32 {
     catch_ffi_panic("dm_mat_stack_sync_uv_gutter", FfiFallback::ffi_fallback(), || {
     if stack.is_null() || scene.is_null() { return 0; }
-    let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return 0; };
+    let Some(mesh) = (unsafe { surface_of(stack, scene, mesh_id) }) else { return 0; };
     unsafe { (*stack).inner.sync_uv_gutter(mesh) };
     1
 })
@@ -4373,7 +4519,7 @@ pub unsafe extern "C" fn dm_mat_stack_bake_mesh_maps(
 ) -> i32 {
     catch_ffi_panic("dm_mat_stack_bake_mesh_maps", FfiFallback::ffi_fallback(), || {
     if stack.is_null() || scene.is_null() { return 0; }
-    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    let Some(mesh) = (unsafe { surface_of_mut(stack, scene, mesh_id) }) else { return 0; };
     let st = unsafe { &mut (*stack).inner };
     st.sync_uv_gutter(mesh);
     st.bake_own_mesh_maps(mesh, ao_rays, seam_dilation_px);
@@ -4389,7 +4535,7 @@ pub unsafe extern "C" fn dm_mat_stack_bake_missing_mesh_maps(
 ) -> i32 {
     catch_ffi_panic("dm_mat_stack_bake_missing_mesh_maps", -1, || {
     if stack.is_null() || scene.is_null() { return -1; }
-    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return -1; };
+    let Some(mesh) = (unsafe { surface_of_mut(stack, scene, mesh_id) }) else { return -1; };
     let st = unsafe { &mut (*stack).inner };
     st.sync_uv_gutter(mesh);
     st.bake_missing_mesh_maps(mesh, ao_rays, seam_dilation_px) as i32
@@ -4401,7 +4547,7 @@ pub unsafe extern "C" fn dm_mat_stack_bake_missing_mesh_maps(
 pub unsafe extern "C" fn dm_mat_stack_bake_face_groups(stack: *mut DmMaterialStack, scene: *mut DmScene, mesh_id: u64) -> i32 {
     catch_ffi_panic("dm_mat_stack_bake_face_groups", FfiFallback::ffi_fallback(), || {
     if stack.is_null() || scene.is_null() { return 0; }
-    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    let Some(mesh) = (unsafe { surface_of_mut(stack, scene, mesh_id) }) else { return 0; };
     let st = unsafe { &mut (*stack).inner };
     st.sync_uv_gutter(mesh);
     st.bake_face_groups(mesh);
@@ -4436,7 +4582,7 @@ pub unsafe extern "C" fn dm_mat_stack_bake_from_highpoly(
 
     // Prepare low-poly mesh acceleration structures + UV gutter.
     {
-        let Some(low) = sc.get_mut(low_mesh_id) else {
+        let Some(low) = (unsafe { surface_of_mut(stack, scene, low_mesh_id) }) else {
             return 0;
         };
         low.geom.ensure_adjacency();
@@ -4455,7 +4601,7 @@ pub unsafe extern "C" fn dm_mat_stack_bake_from_highpoly(
         high.ensure_ray_bvh();
     }
 
-    let Some(low) = sc.get(low_mesh_id) else {
+    let Some(low) = (unsafe { surface_of(stack, scene, low_mesh_id) }) else {
         return 0;
     };
     let high = if use_high { sc.get(high_mesh_id) } else { None };
@@ -4861,7 +5007,7 @@ pub unsafe extern "C" fn dm_mat_stack_paint_3d_material_dab(
 ) -> u32 {
     catch_ffi_panic("dm_mat_stack_paint_3d_material_dab", FfiFallback::ffi_fallback(), || {
     if stack.is_null() || scene.is_null() { return 0; }
-    let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return 0; };
+    let Some(mesh) = (unsafe { surface_of(stack, scene, mesh_id) }) else { return 0; };
     let stamp = unsafe {
         cached_brush_stamp_from_argb_ptrs(&mut *stack, tex_w, tex_h, base_argb, aorm_argb, emissive_argb)
     };
@@ -5025,7 +5171,7 @@ pub unsafe extern "C" fn dm_mat_stack_paint_3d_dab(
 ) -> u32 {
     catch_ffi_panic("dm_mat_stack_paint_3d_dab", FfiFallback::ffi_fallback(), || {
     if stack.is_null() || scene.is_null() { return 0; }
-    let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return 0; };
+    let Some(mesh) = (unsafe { surface_of(stack, scene, mesh_id) }) else { return 0; };
     let st = unsafe { &mut (*stack).inner };
     st.paint_3d_dab(
         mesh,
@@ -5059,7 +5205,7 @@ pub unsafe extern "C" fn dm_mat_stack_paint_3d_dab_ex(
 ) -> u32 {
     catch_ffi_panic("dm_mat_stack_paint_3d_dab_ex", FfiFallback::ffi_fallback(), || {
     if stack.is_null() || scene.is_null() { return 0; }
-    let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return 0; };
+    let Some(mesh) = (unsafe { surface_of(stack, scene, mesh_id) }) else { return 0; };
     let st = unsafe { &mut (*stack).inner };
     let t = match tool {
         1 => dittomesh_core::PainterTool::Eraser,
@@ -5101,7 +5247,11 @@ pub unsafe extern "C" fn dm_mat_stack_polygon_fill_3d(
 ) -> u32 {
     catch_ffi_panic("dm_mat_stack_polygon_fill_3d", FfiFallback::ffi_fallback(), || {
     if stack.is_null() || scene.is_null() { return 0; }
-    let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return 0; };
+    let Some(mesh) = (unsafe { surface_of(stack, scene, mesh_id) }) else { return 0; };
+    let Some(seed_tri) = (match unsafe { &(*stack).part } {
+        Some(part) if unsafe { (*stack).slot }.is_some() => part.triangle(seed_tri),
+        _ => Some(seed_tri),
+    }) else { return 0; };
     let st = unsafe { &mut (*stack).inner };
     let mode = match fill_mode {
         0 => dittomesh_core::PolygonFillMode::Triangle,
@@ -5141,7 +5291,7 @@ pub unsafe extern "C" fn dm_mat_stack_paint_particle_brush(
 ) -> u32 {
     catch_ffi_panic("dm_mat_stack_paint_particle_brush", FfiFallback::ffi_fallback(), || {
     if stack.is_null() || scene.is_null() { return 0; }
-    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    let Some(mesh) = (unsafe { surface_of_mut(stack, scene, mesh_id) }) else { return 0; };
     let st = unsafe { &mut (*stack).inner };
     let pk = match kind {
         1 => dittomesh_core::ParticleBrushKind::Leaks,
@@ -5398,7 +5548,7 @@ pub unsafe extern "C" fn dm_mat_stack_paint_custom_3d_dab(
     catch_ffi_panic("dm_mat_stack_paint_custom_3d_dab", FfiFallback::ffi_fallback(), || {
     if stack.is_null() || scene.is_null() || name.is_null() { return 0; }
     let Ok(cname) = (unsafe { std::ffi::CStr::from_ptr(name) }).to_str() else { return 0; };
-    let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return 0; };
+    let Some(mesh) = (unsafe { surface_of(stack, scene, mesh_id) }) else { return 0; };
     let st = unsafe { &mut (*stack).inner };
     st.paint_custom_3d_dab(
         mesh, layer_id, cname, [cx, cy, cz], [r, g, b, a], radius, strength,
@@ -5669,7 +5819,7 @@ pub unsafe extern "C" fn dm_mat_stack_paint_mask_3d_dab(
 ) -> u32 {
     catch_ffi_panic("dm_mat_stack_paint_mask_3d_dab", FfiFallback::ffi_fallback(), || {
     if stack.is_null() || scene.is_null() { return 0; }
-    let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return 0; };
+    let Some(mesh) = (unsafe { surface_of(stack, scene, mesh_id) }) else { return 0; };
     let st = unsafe { &mut (*stack).inner };
     st.paint_mask_3d_dab(mesh, layer_id, [cx, cy, cz], target_value, radius, strength, falloff_from_u32(falloff), SymmetryFlags(symmetry))
 })
@@ -5730,7 +5880,7 @@ pub unsafe extern "C" fn dm_mat_stack_paint_3d_box_projection(
 ) -> u32 {
     catch_ffi_panic("dm_mat_stack_paint_3d_box_projection", FfiFallback::ffi_fallback(), || {
     if stack.is_null() || scene.is_null() { return 0; }
-    let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return 0; };
+    let Some(mesh) = (unsafe { surface_of(stack, scene, mesh_id) }) else { return 0; };
     unsafe {
         (*stack).inner.paint_3d_box_projection(
             mesh,
@@ -6285,16 +6435,29 @@ pub unsafe extern "C" fn dm_io_export_glb_scene_pbr(
     use_webp: u32,
     out_len: *mut usize,
 ) -> *mut u8 {
+    let stack = stack.cast_mut();
+    unsafe { dm_io_export_glb_scene_with_stacks(scene, mesh_id, skel, &raw const stack, 1, use_webp, out_len) }
+}
+
+/// `dm_io_export_glb_scene_pbr` for a mesh with several stacks: each material gets the textures of the stack that belongs to
+/// it. A material without a stack has no textures.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_io_export_glb_scene_with_stacks(
+    scene: *const DmScene,
+    mesh_id: u64,
+    skel: *const DmSkeleton,
+    stacks: *const *mut DmMaterialStack,
+    stack_count: u32,
+    use_webp: u32,
+    out_len: *mut usize,
+) -> *mut u8 {
     catch_ffi_panic("dm_io_export_glb_scene_pbr", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return std::ptr::null_mut(); }
     let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return std::ptr::null_mut(); };
     let bones = exported_skeleton(mesh, skel);
     let mesh = exported(mesh);
-    let bytes = if stack.is_null() {
-        dittomesh_core::io_scene::export_glb_scene(&mesh, bones.as_ref(), &[])
-    } else {
-        dittomesh_core::io_scene::export_glb_scene_painted(&mesh, bones.as_ref(), &[], blended(stack), use_webp != 0)
-    };
+    let mut stacks = unsafe { stacks_in(stacks, stack_count) };
+    let bytes = dittomesh_core::io_scene::export_glb_scene_with_stacks(&mesh, bones.as_ref(), &[], &shown(&mut stacks), use_webp != 0);
     into_boxed_c_bytes(bytes, out_len)
 })
 }
@@ -9051,7 +9214,7 @@ pub unsafe extern "C" fn dm_modifier_apply_at(scene: *mut DmScene, mesh_id: u64,
         return EditResult::default();
     }
     // Without paint to move there is nothing that can fail.
-    let _ = mesh.apply_modifiers(Some(idx as usize), None);
+    let _ = mesh.apply_modifiers(Some(idx as usize), &mut []);
     EditResult {
         vert_count: mesh.geom.vertex_count() as u32,
         edge_count: mesh.topo.as_ref().map_or(0, |t| t.live_edge_count() as u32),
@@ -9073,6 +9236,19 @@ pub unsafe extern "C" fn dm_modifier_apply_painted(
     stack: *mut DmMaterialStack,
     out_report: *mut DmDynaMeshReport,
 ) -> i32 {
+    unsafe { dm_modifier_apply_with_stacks(scene, mesh_id, idx, &raw const stack, 1, out_report) }
+}
+
+/// `dm_modifier_apply_painted` for a mesh with several stacks, each with the material that it belongs to.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_modifier_apply_with_stacks(
+    scene: *mut DmScene,
+    mesh_id: u64,
+    idx: u32,
+    stacks: *const *mut DmMaterialStack,
+    stack_count: u32,
+    out_report: *mut DmDynaMeshReport,
+) -> i32 {
     let mut report = DmDynaMeshReport { status: 4, ..Default::default() };
     if !scene.is_null() {
         report = catch_ffi_panic("dm_modifier_apply_painted", report, || {
@@ -9082,12 +9258,12 @@ pub unsafe extern "C" fn dm_modifier_apply_painted(
             if only.is_some_and(|i| i >= mesh.modifiers.entries.len()) {
                 return report;
             }
-            let mut stack = unsafe { stack.as_mut() };
-            let done = mesh.apply_modifiers(only, stack.as_deref_mut().map(|s| &mut s.inner));
-            if let (Ok(Some(r)), Some(stack)) = (&done, stack)
+            let mut stacks = unsafe { stacks_in(stacks, stack_count) };
+            let done = mesh.apply_modifiers(only, &mut layers_of(&mut stacks));
+            if let Ok(Some(r)) = &done
                 && r.paint.transferred
             {
-                stack.forget_views();
+                stacks.iter_mut().for_each(|stack| stack.forget_views());
             }
             dynamesh_report(done.map(Option::unwrap_or_default))
         });
@@ -9784,7 +9960,7 @@ pub unsafe extern "C" fn dm_modifier_apply_all(scene: *mut DmScene, mesh_id: u64
         };
     }
     // Without paint to move there is nothing that can fail.
-    let _ = mesh.apply_modifiers(None, None);
+    let _ = mesh.apply_modifiers(None, &mut []);
     EditResult {
         vert_count: mesh.geom.vertex_count() as u32,
         edge_count: mesh.topo.as_ref().map_or(0, |t| t.live_edge_count() as u32),
@@ -10120,7 +10296,7 @@ pub unsafe extern "C" fn dm_mat_stack_paint_3d_smudge(
 ) -> u32 {
     catch_ffi_panic("dm_mat_stack_paint_3d_smudge", FfiFallback::ffi_fallback(), || {
     if stack.is_null() || scene.is_null() { return 0; }
-    let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return 0; };
+    let Some(mesh) = (unsafe { surface_of(stack, scene, mesh_id) }) else { return 0; };
     let f = falloff_from_u32(falloff);
     unsafe { (*stack).inner.paint_3d_smudge_dab(mesh, layer_id, [px, py, pz], [cx, cy, cz], radius, strength, f) }
 })
@@ -10222,7 +10398,7 @@ pub unsafe extern "C" fn dm_mat_stack_sample_pbr_at_world(
 ) -> i32 {
     catch_ffi_panic("dm_mat_stack_sample_pbr_at_world", FfiFallback::ffi_fallback(), || {
     if stack.is_null() || scene.is_null() || out_pbr6.is_null() { return 0; }
-    let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return 0; };
+    let Some(mesh) = (unsafe { surface_of(stack.cast_mut(), scene, mesh_id) }) else { return 0; };
     let Some(vals) = blended(stack).sample_pbr_at_world(mesh, [px, py, pz]) else { return 0; };
     unsafe { std::ptr::copy_nonoverlapping(vals.as_ptr(), out_pbr6, 6); }
     1
@@ -10472,13 +10648,7 @@ pub unsafe extern "C" fn dm_mat_stack_create_udim(
     udim_rows: u32,
 ) -> *mut DmMaterialStack {
     catch_ffi_panic("dm_mat_stack_create_udim", FfiFallback::ffi_fallback(), || {
-    Box::into_raw(Box::new(DmMaterialStack {
-        inner: dittomesh_core::MaterialLayerStack::new_udim(tile_w, tile_h, udim_cols, udim_rows),
-        cached_brush_stamp: None,
-        brush_stamp_unpack_count: 0,
-        channel_views: std::sync::Mutex::default(),
-        preview: None,
-    }))
+    Box::into_raw(Box::new(DmMaterialStack::holding(dittomesh_core::MaterialLayerStack::new_udim(tile_w, tile_h, udim_cols, udim_rows))))
 })
 }
 
@@ -10593,6 +10763,29 @@ pub unsafe extern "C" fn dm_mat_stack_displace_mesh(
     }
     st.displace_mesh_from_height(mesh, strength, midlevel)
 })
+}
+
+/// `dm_mat_stack_displace_mesh` for a mesh with several stacks, each with the material that it belongs to.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mesh_displace_by_stacks(
+    scene: *mut DmScene,
+    mesh_id: u64,
+    stacks: *const *mut DmMaterialStack,
+    stack_count: u32,
+    strength: f32,
+    midlevel: f32,
+) -> u32 {
+    catch_ffi_panic("dm_mesh_displace_by_stacks", FfiFallback::ffi_fallback(), || {
+        if scene.is_null() { return 0; }
+        let mut stacks = unsafe { stacks_in(stacks, stack_count) };
+        for stack in &mut stacks {
+            let stack = &raw mut **stack;
+            let Some(mesh) = (unsafe { surface_of(stack, scene, mesh_id) }) else { return 0; };
+            unsafe { (*stack).inner.sync_uv_gutter(mesh) };
+        }
+        let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+        dittomesh_core::material_layers::displace_mesh_from_heights(&shown(&mut stacks), mesh, strength, midlevel)
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -10764,8 +10957,9 @@ pub unsafe extern "C" fn dm_mat_stack_reproject_strokes(
     catch_ffi_panic("dm_mat_stack_reproject_strokes", FfiFallback::ffi_fallback(), || {
     if stack.is_null() || scene.is_null() { return 0; }
     let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
-    let st = unsafe { &mut (*stack).inner };
-    st.reproject_strokes(mesh, new_tile_w, new_tile_h, new_cols, new_rows)
+    let stack = unsafe { &mut *stack };
+    let mut layers = dittomesh_core::SlotPaint { slot: stack.slot, stack: &mut stack.inner };
+    layers.reproject_strokes(mesh, (new_tile_w, new_tile_h), (new_cols, new_rows))
 })
 }
 
@@ -10876,7 +11070,7 @@ pub unsafe extern "C" fn dm_mat_stack_paint_3d_material_ribbon(
     if stack.is_null() || scene.is_null() || points_xyz.is_null() || point_count == 0 {
         return 0;
     }
-    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    let Some(mesh) = (unsafe { surface_of_mut(stack, scene, mesh_id) }) else { return 0; };
     mesh.ensure_ray_bvh();
     let n = (point_count as usize).min(256);
     let raw = unsafe { std::slice::from_raw_parts(points_xyz, n * 3) };
@@ -10934,7 +11128,7 @@ pub unsafe extern "C" fn dm_mat_stack_paint_mask_3d_ribbon(
     if stack.is_null() || scene.is_null() || points_xyz.is_null() || point_count == 0 {
         return 0;
     }
-    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    let Some(mesh) = (unsafe { surface_of_mut(stack, scene, mesh_id) }) else { return 0; };
     mesh.ensure_ray_bvh();
     let st = unsafe { &mut (*stack).inner };
     let n = (point_count as usize).min(256);
@@ -11142,6 +11336,27 @@ pub unsafe extern "C" fn dm_mesh_export_3mf_with_mode(
     paint_mode: u32,
     out_len: *mut usize,
 ) -> *mut u8 {
+    let stack = stack.cast_mut();
+    unsafe {
+        dm_mesh_export_3mf_with_stacks(scene, mesh_id, &raw const stack, 1, model_name, max_colors, scale_to_mm, max_subdiv, paint_mode, out_len)
+    }
+}
+
+/// `dm_mesh_export_3mf_with_mode` for a mesh with several stacks, each with the material that it belongs to.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn dm_mesh_export_3mf_with_stacks(
+    scene: *const DmScene,
+    mesh_id: u64,
+    stacks: *const *mut DmMaterialStack,
+    stack_count: u32,
+    model_name: *const std::ffi::c_char,
+    max_colors: u32,
+    scale_to_mm: f32,
+    max_subdiv: u32,
+    paint_mode: u32,
+    out_len: *mut usize,
+) -> *mut u8 {
     catch_ffi_panic("dm_mesh_export_3mf_with_mode", FfiFallback::ffi_fallback(), || {
     if scene.is_null() || out_len.is_null() {
         return std::ptr::null_mut();
@@ -11149,7 +11364,7 @@ pub unsafe extern "C" fn dm_mesh_export_3mf_with_mode(
     let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else {
         return std::ptr::null_mut();
     };
-    let stack_ref = if stack.is_null() { None } else { Some(blended(stack)) };
+    let mut stacks = unsafe { stacks_in(stacks, stack_count) };
     let name = if model_name.is_null() {
         mesh.name.clone()
     } else {
@@ -11165,7 +11380,7 @@ pub unsafe extern "C" fn dm_mesh_export_3mf_with_mode(
         model_name: name,
         paint_method: dittomesh_core::export_3mf::ThreeMfPaintMethod::from_u32(paint_mode),
     };
-    let bytes = dittomesh_core::export_3mf::export_painted_3mf(&exported(mesh), stack_ref, &opts);
+    let bytes = dittomesh_core::export_3mf::export_3mf_with_stacks(&exported(mesh), &shown(&mut stacks), &opts).bytes;
     into_boxed_c_bytes(bytes, out_len)
 })
 }
@@ -11288,7 +11503,7 @@ pub unsafe extern "C" fn dm_mat_stack_paint_3d_clone(
 ) -> u32 {
     catch_ffi_panic("dm_mat_stack_paint_3d_clone", FfiFallback::ffi_fallback(), || {
     if stack.is_null() || scene.is_null() { return 0; }
-    let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return 0; };
+    let Some(mesh) = (unsafe { surface_of(stack, scene, mesh_id) }) else { return 0; };
     let st = unsafe { &mut (*stack).inner };
     let sym = dittomesh_core::SymmetryFlags(symmetry_mask);
     let sym_origin = st.brush_sym_origin;
@@ -11338,7 +11553,7 @@ pub unsafe extern "C" fn dm_mat_stack_paint_3d_stencil(
 ) -> u32 {
     catch_ffi_panic("dm_mat_stack_paint_3d_stencil", FfiFallback::ffi_fallback(), || {
     if stack.is_null() || scene.is_null() { return 0; }
-    let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return 0; };
+    let Some(mesh) = (unsafe { surface_of(stack, scene, mesh_id) }) else { return 0; };
     let st = unsafe { &mut (*stack).inner };
     let rgba_slice = if !stencil_rgba.is_null() && stencil_w > 0 && stencil_h > 0 {
         let len = (stencil_w as usize)
@@ -12895,13 +13110,7 @@ pub unsafe extern "C" fn dm_mat_stack_deserialize(
     match dittomesh_core::MaterialLayerStack::from_archive(data) {
         Ok(mut inner) => {
             inner.sync_uv_gutter(mesh);
-            Box::into_raw(Box::new(DmMaterialStack {
-                inner,
-                cached_brush_stamp: None,
-                brush_stamp_unpack_count: 0,
-                channel_views: std::sync::Mutex::default(),
-                preview: None,
-            }))
+            Box::into_raw(Box::new(DmMaterialStack::holding(inner)))
         }
         Err(msg) => {
             set_last_error(msg);
@@ -12949,6 +13158,53 @@ mod paint_archive_tests {
             assert!(dm_mat_stack_reproject_strokes(restored, scene, other, 64, 64, 1, 1) > 0);
             dm_mat_stack_destroy(stack);
             dm_mat_stack_destroy(restored);
+            dm_scene_destroy(scene);
+        }
+    }
+
+    #[test]
+    fn a_stack_for_one_material_reaches_only_its_faces() {
+        unsafe {
+            let scene = dm_scene_create();
+            let id = dm_mesh_create_cube(scene, 2.0);
+            dm_uv_smart_project(scene, id, 0.95, 0.02);
+            let down = |stack: *mut DmMaterialStack| dm_mat_stack_raycast(stack, scene, id, 0.1, 5.0, 0.2, 0.0, -1.0, 0.0, 100.0);
+            let top = dm_mesh_raycast(scene, id, 0.1, 5.0, 0.2, 0.0, -1.0, 0.0, 100.0);
+            // The top of the cube has the second material.
+            let mesh = (*scene).inner.get_mut(id).unwrap();
+            let faces = mesh.geom.tri_to_face.iter().max().unwrap() + 1;
+            let slots = (0..faces).map(|f| u32::from(f == top.face_index)).collect();
+            mesh.attrs.set_column(dittomesh_core::AttrDomain::Face, dittomesh_core::semantic::MATERIAL_SLOT, dittomesh_core::AttrColumn::U32(slots));
+
+            let rest = dm_mat_stack_create(64, 64);
+            assert_eq!(dm_mat_stack_material_slot(rest), -1);
+            assert_eq!(down(rest).tri_index, top.tri_index);
+            dm_mat_stack_set_material_slot(rest, 0);
+            let lid = dm_mat_stack_clone(rest);
+            assert_eq!(dm_mat_stack_material_slot(lid), 0);
+            dm_mat_stack_set_material_slot(lid, 1);
+            assert_eq!(down(lid).tri_index, top.tri_index);
+            assert!((down(rest).pos_y + 1.0).abs() < 1e-4, "through the top, to the bottom");
+
+            let layers = [rest, lid].map(|stack| unsafe { dm_mat_stack_add_paint_layer(stack) });
+            let fill = |stack, layer| dm_mat_stack_polygon_fill_3d(stack, scene, id, layer, top.tri_index, 1, 0, 31, 0.8, 0.2, 0.4, 1.0, 0.1, 0.3, 0.5, 1.0);
+            assert_eq!(fill(rest, layers[0]), 0);
+            assert!(fill(lid, layers[1]) > 0);
+            let dab = |stack, layer| dm_mat_stack_paint_3d_dab(stack, scene, id, layer, 0.0, 1.0, 0.0, 31, 0.8, 0.2, 0.4, 1.0, 0.1, 0.3, 0.5, 0.4, 1.0, 0, 0);
+            assert_eq!(dab(rest, layers[0]), 0);
+            assert!(dab(lid, layers[1]) > 0);
+
+            let mut size = 0;
+            let glb = dm_io_export_glb_scene_with_stacks(scene, id, std::ptr::null(), [rest, lid].as_ptr(), 2, 0, &mut size);
+            assert!(!glb.is_null() && size > 1000);
+            dm_bytes_free(glb, size);
+            let mut report = DmDynaMeshReport::default();
+            assert_eq!(dm_mesh_dynamesh_with_stacks(scene, id, 0.2, 0, 1.0, 0, 0, [rest, lid].as_ptr(), 2, &mut report), 1);
+            assert_eq!(report.status, 0);
+            assert!(down(lid).hit == 1 && (down(lid).pos_y - 1.0).abs() < 0.05);
+            assert_eq!(dm_mesh_dynamesh(scene, id, 0.3, 0, 1.0, 0, 0, std::ptr::null_mut(), &mut report), 1);
+            dm_mat_stack_destroy(rest);
+            dm_mat_stack_destroy(lid);
             dm_scene_destroy(scene);
         }
     }

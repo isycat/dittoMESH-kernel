@@ -84,6 +84,7 @@ pub mod mesh_bake;
 pub mod tangents;
 pub mod baked_map;
 mod rect_tex;
+pub mod slot_part;
 mod surface_map;
 pub mod surface_upload;
 mod texture_pack;
@@ -170,6 +171,7 @@ pub use selection::{
     SelectionDomain,
 };
 pub use shapekeys::{ShapeKey, ShapeKeyStack};
+pub use slot_part::{SlotPaint, SlotPart};
 pub use skin::{SkinData, SkinMode};
 pub use topology::{HalfEdgeMesh, NONE};
 pub use undo::UndoStack;

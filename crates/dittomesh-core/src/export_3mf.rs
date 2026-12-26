@@ -121,6 +121,16 @@ pub fn export_painted_3mf_detailed(
     stack: Option<&MaterialLayerStack>,
     options: &ThreeMfExportOptions,
 ) -> ThreeMfExportResult {
+    let whole = stack.map(|stack| (None, stack));
+    export_3mf_with_stacks(mesh, whole.as_slice(), options)
+}
+
+/// [`export_painted_3mf_detailed`] for a mesh with several sets of layers, each with the material that it belongs to.
+pub fn export_3mf_with_stacks(
+    mesh: &Mesh,
+    stacks: &[(Option<u32>, &MaterialLayerStack)],
+    options: &ThreeMfExportOptions,
+) -> ThreeMfExportResult {
     let max_colors = options.max_colors.clamp(1, MAX_AMS_SLOTS) as usize;
     let scale_to_mm = if options.scale_to_mm.is_finite() && options.scale_to_mm > 1e-6 {
         options.scale_to_mm
@@ -163,9 +173,9 @@ pub fn export_painted_3mf_detailed(
         };
     }
 
-    let texture_sampler = stack.and_then(|st| TextureColorSampler::from_mesh_and_stack(mesh, st));
-    let mut tri_uvs: Vec<[[f32; 2]; 3]> = if let Some(ref ts) = texture_sampler {
-        ts.initial_tri_uvs.clone()
+    let texture_sampler = PaintedColors::of(mesh, stacks);
+    let mut tri_uvs: Vec<TriTexture> = if let Some(ref ts) = texture_sampler {
+        ts.triangles.clone()
     } else {
         Vec::new()
     };
@@ -281,14 +291,14 @@ pub fn export_painted_3mf_detailed(
 fn assign_triangle_slot(
     t: usize,
     tri: [u32; 3],
-    tri_uvs: &[[[f32; 2]; 3]],
-    texture_sampler: Option<&TextureColorSampler<'_>>,
+    tri_uvs: &[TriTexture],
+    texture_sampler: Option<&PaintedColors<'_>>,
     corner_colors: Option<&[[u8; 3]]>,
     vertex_colors: Option<&[[u8; 3]]>,
     palette: &[[u8; 3]],
 ) -> usize {
     if let Some(ts) = texture_sampler {
-        vote_triangle_texture_slot(tri_uvs[t], ts, palette)
+        vote_triangle_texture_slot(tri_uvs[t].uv, ts.set(tri_uvs[t]), palette)
     } else if let Some(cc) = corner_colors {
         let c = average_rgb(&[cc[t * 3], cc[t * 3 + 1], cc[t * 3 + 2]]);
         nearest_palette_slot(c, palette)
@@ -307,8 +317,8 @@ fn assign_triangle_slot(
 fn build_quantized_palette(
     positions: &[[f32; 3]],
     tris: &[[u32; 3]],
-    texture_sampler: Option<&TextureColorSampler<'_>>,
-    tri_uvs: &[[[f32; 2]; 3]],
+    texture_sampler: Option<&PaintedColors<'_>>,
+    tri_uvs: &[TriTexture],
     corner_colors: Option<&[[u8; 3]]>,
     vertex_colors: Option<&[[u8; 3]]>,
     max_colors: usize,
@@ -361,15 +371,15 @@ fn accumulate_tri_color_hist(
     t: usize,
     positions: &[[f32; 3]],
     tri: [u32; 3],
-    texture_sampler: Option<&TextureColorSampler<'_>>,
-    tri_uvs: &[[[f32; 2]; 3]],
+    texture_sampler: Option<&PaintedColors<'_>>,
+    tri_uvs: &[TriTexture],
     corner_colors: Option<&[[u8; 3]]>,
     vertex_colors: Option<&[[u8; 3]]>,
     hist: &mut HashMap<[u8; 3], f64>,
 ) {
     let area = triangle_area(positions, tri).max(1e-9);
     if let Some(ts) = texture_sampler {
-        let uvs = tri_uvs[t];
+        let (uvs, ts) = (tri_uvs[t].uv, ts.set(tri_uvs[t]));
         let w = area * 0.25;
         *hist.entry(ts.sample_uv(bary_uv(uvs, 1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0))).or_insert(0.0) += w;
         *hist.entry(ts.sample_uv(bary_uv(uvs, 0.7, 0.15, 0.15))).or_insert(0.0) += w;
@@ -397,33 +407,57 @@ struct TextureColorSampler<'a> {
     udim_cols: u32,
     udim_rows: u32,
     is_linear: bool,
-    initial_tri_uvs: Vec<[[f32; 2]; 3]>,
+}
+
+/// Where a triangle finds its colours.
+#[derive(Clone, Copy)]
+struct TriTexture {
+    /// Which of [`PaintedColors::sets`].
+    set: u32,
+    uv: [[f32; 2]; 3],
+}
+
+/// The painted colours of a mesh.
+struct PaintedColors<'a> {
+    sets: Vec<TextureColorSampler<'a>>,
+    triangles: Vec<TriTexture>,
+}
+
+impl<'a> PaintedColors<'a> {
+    fn of(mesh: &Mesh, stacks: &[(Option<u32>, &'a MaterialLayerStack)]) -> Option<Self> {
+        let mut sets: Vec<_> = stacks.iter().map(|(_, stack)| TextureColorSampler::of_stack(stack)).collect::<Option<_>>()?;
+        let uvs = Some(mesh.extract_triangle_uvs()).filter(|_| !sets.is_empty() && mesh.has_uvs())?;
+        let of_face = crate::dynamesh::paint::face_slots(&mesh.attrs);
+        let plain = sets.len() as u32;
+        let set_of = |t: usize| {
+            let slot = mesh.geom.tri_to_face.get(t).and_then(|&f| of_face.get(f as usize)).copied().unwrap_or(0);
+            crate::slot_part::set_for(stacks, slot).map_or(plain, |set| set as u32)
+        };
+        let triangles = uvs.chunks_exact(3).enumerate().map(|(t, uv)| TriTexture { set: set_of(t), uv: [uv[0], uv[1], uv[2]] }).collect();
+        sets.push(TextureColorSampler::PLAIN);
+        Some(Self { sets, triangles })
+    }
+
+    fn set(&self, triangle: TriTexture) -> &TextureColorSampler<'a> {
+        &self.sets[triangle.set as usize]
+    }
 }
 
 impl<'a> TextureColorSampler<'a> {
-    fn from_mesh_and_stack(mesh: &Mesh, stack: &'a MaterialLayerStack) -> Option<Self> {
+    /// For materials without layers.
+    const PLAIN: TextureColorSampler<'static> = TextureColorSampler {
+        data: &[[DEFAULT_FILAMENT_RGB[0] as f32 / 255.0, DEFAULT_FILAMENT_RGB[1] as f32 / 255.0, DEFAULT_FILAMENT_RGB[2] as f32 / 255.0, 1.0]],
+        width: 1,
+        height: 1,
+        udim_cols: 1,
+        udim_rows: 1,
+        is_linear: false,
+    };
+
+    fn of_stack(stack: &'a MaterialLayerStack) -> Option<Self> {
         if stack.width == 0 || stack.height == 0 || stack.composite.base_color.data.is_empty() {
             return None;
         }
-        let tc = mesh.geom.tri_count();
-        let flat_uvs = mesh.extract_triangle_uvs();
-        let initial_tri_uvs = if flat_uvs.len() == tc * 3 {
-            (0..tc).map(|t| [flat_uvs[t * 3], flat_uvs[t * 3 + 1], flat_uvs[t * 3 + 2]]).collect()
-        } else if let Some(v_uvs) = mesh.attrs.get_vec2(AttrDomain::Vertex, semantic::UV0) {
-            if v_uvs.len() < mesh.geom.vertex_count() {
-                return None;
-            }
-            (0..tc)
-                .map(|t| {
-                    let i0 = mesh.geom.tri_indices[t * 3] as usize;
-                    let i1 = mesh.geom.tri_indices[t * 3 + 1] as usize;
-                    let i2 = mesh.geom.tri_indices[t * 3 + 2] as usize;
-                    [v_uvs[i0], v_uvs[i1], v_uvs[i2]]
-                })
-                .collect()
-        } else {
-            return None;
-        };
         Some(Self {
             data: &stack.composite.base_color.data,
             width: stack.width,
@@ -431,7 +465,6 @@ impl<'a> TextureColorSampler<'a> {
             udim_cols: stack.udim_cols.max(1),
             udim_rows: stack.udim_rows.max(1),
             is_linear: !matches!(stack.color_space, ColorSpace::Srgb),
-            initial_tri_uvs,
         })
     }
 
@@ -704,8 +737,8 @@ fn max_tri_edge_len_sq(positions: &[[f32; 3]], tri: [u32; 3]) -> f32 {
 fn refine_boundary_triangles(
     positions: &mut Vec<[f32; 3]>,
     tris: &mut Vec<[u32; 3]>,
-    tri_uvs: &mut Vec<[[f32; 2]; 3]>,
-    ts: &TextureColorSampler<'_>,
+    tri_uvs: &mut Vec<TriTexture>,
+    painted: &PaintedColors<'_>,
     palette: &[[u8; 3]],
     min_edge_sq: f32,
 ) -> usize {
@@ -716,7 +749,7 @@ fn refine_boundary_triangles(
         if max_tri_edge_len_sq(positions, *tri) <= min_edge_sq {
             continue;
         }
-        let uvs = tri_uvs[t];
+        let (uvs, ts) = (tri_uvs[t].uv, painted.set(tri_uvs[t]));
         let s0 = nearest_palette_slot(ts.sample_uv(bary_uv(uvs, 0.85, 0.075, 0.075)), palette);
         let s1 = nearest_palette_slot(ts.sample_uv(bary_uv(uvs, 0.075, 0.85, 0.075)), palette);
         let s2 = nearest_palette_slot(ts.sample_uv(bary_uv(uvs, 0.075, 0.075, 0.85)), palette);
@@ -748,7 +781,8 @@ fn refine_boundary_triangles(
 
     let orig_count = tris.len();
     let mut new_tris = Vec::with_capacity(orig_count + edge_midpoints.len() * 2);
-    let mut new_uvs = Vec::with_capacity(orig_count + edge_midpoints.len() * 2);
+    let mut new_uvs: Vec<[[f32; 2]; 3]> = Vec::with_capacity(orig_count + edge_midpoints.len() * 2);
+    let mut new_sets = Vec::with_capacity(orig_count + edge_midpoints.len() * 2);
 
     let lookup_mid = |a: u32, b: u32| -> Option<u32> {
         let key = if a < b { (a, b) } else { (b, a) };
@@ -756,7 +790,7 @@ fn refine_boundary_triangles(
     };
 
     for (t, &tri) in tris.iter().enumerate() {
-        let uv = tri_uvs[t];
+        let TriTexture { set, uv } = tri_uvs[t];
         let m01 = lookup_mid(tri[0], tri[1]);
         let m12 = lookup_mid(tri[1], tri[2]);
         let m20 = lookup_mid(tri[2], tri[0]);
@@ -814,11 +848,12 @@ fn refine_boundary_triangles(
                 b,
             ),
         }
+        new_sets.resize(new_tris.len(), set);
     }
 
     let added = new_tris.len().saturating_sub(orig_count);
     *tris = new_tris;
-    *tri_uvs = new_uvs;
+    *tri_uvs = new_uvs.into_iter().zip(new_sets).map(|(uv, set)| TriTexture { set, uv }).collect();
     added
 }
 

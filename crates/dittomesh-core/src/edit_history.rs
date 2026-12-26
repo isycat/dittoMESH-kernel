@@ -102,6 +102,27 @@ impl OpenEdit {
         &self.geom
     }
 
+    pub(crate) fn topology(&self) -> Option<&HalfEdgeMesh> {
+        self.topo.as_ref()
+    }
+
+    pub(crate) fn attributes(&self) -> &AttributeStore {
+        &self.attrs
+    }
+
+    /// An edit of `mesh` that found this.
+    pub(crate) fn found(mesh: &Mesh, geom: GeometryStore, attrs: AttributeStore) -> Self {
+        Self {
+            geom,
+            topo: None,
+            attrs,
+            extras: Box::new(MeshExtras::of(mesh)),
+            position: mesh.undo.position(),
+            mode: mesh.mode,
+            generations: mesh.change_counters(),
+        }
+    }
+
     pub(crate) fn triangle_uvs(&self) -> Vec<[f32; 2]> {
         crate::scene::triangle_uvs(&self.geom, self.topo.as_ref(), &self.attrs)
     }

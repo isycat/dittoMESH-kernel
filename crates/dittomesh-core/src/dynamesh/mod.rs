@@ -310,7 +310,7 @@ pub fn dynamesh(
     params: &DynaMeshParams,
     job: Option<&JobControl>,
 ) -> Result<DynaMeshReport, DynaMeshError> {
-    dynamesh_painted(geom, topo, attrs, pbvh, dirty, undo, state, params, job, None)
+    dynamesh_painted(geom, topo, attrs, pbvh, dirty, undo, state, params, job, &mut [])
 }
 
 /// [`dynamesh`] for a mesh with painted textures: the remeshed surface gets a new UV layout and
@@ -328,7 +328,7 @@ pub fn dynamesh_painted(
     state: Option<&mut Option<Box<DynaState>>>,
     params: &DynaMeshParams,
     job: Option<&JobControl>,
-    paint: Option<&mut crate::material_layers::MaterialLayerStack>,
+    paint: &mut [crate::slot_part::SlotPaint],
 ) -> Result<DynaMeshReport, DynaMeshError> {
     if geom.tri_count() == 0 {
         return Err(DynaMeshError::EmptyOrNonFinite);
@@ -358,21 +358,22 @@ pub fn dynamesh_painted(
         return Err(DynaMeshError::EmptyOrNonFinite);
     }
     let mut report = DynaMeshReport { voxel_size: voxel, ..Default::default() };
-    let paint = match paint {
-        Some(stack) => match paint::readable(geom, attrs, stack) {
-            paint::Readable::Yes => Some(stack),
-            paint::Readable::NothingShows => None,
-            paint::Readable::No => return Err(DynaMeshError::PaintCannotFollow),
-        },
-        None => None,
-    };
-
     let mut paint = paint;
+    if let Some(first) = paint.first() {
+        match paint::readable(geom, attrs, first.stack) {
+            paint::Readable::NothingShows => paint = &mut [],
+            _ if paint.iter().all(|p| paint::readable(geom, attrs, p.stack) == paint::Readable::Yes) => {}
+            _ => return Err(DynaMeshError::PaintCannotFollow),
+        }
+    }
+    // Only one set of layers for the whole mesh is redone in part.
+    let in_part = matches!(paint, [] | [crate::slot_part::SlotPaint { slot: None, .. }]);
+
     if !job.is_some_and(JobControl::is_cancelled) {
-        let kept = state.as_deref_mut().and_then(Option::as_mut);
+        let kept = state.as_deref_mut().and_then(Option::as_mut).filter(|_| in_part);
         if let Some(kept) = kept.filter(|s| s.voxel.to_bits() == voxel.to_bits() && s.project.to_bits() == params.project.to_bits()) {
             let undo = undo.as_deref_mut();
-            if let Some(done) = incremental::redo_changed(geom, topo, attrs, pbvh, dirty, undo, kept, params.max_quads as usize, paint.as_deref_mut()) {
+            if let Some(done) = incremental::redo_changed(geom, topo, attrs, pbvh, dirty, undo, kept, params.max_quads as usize, paint.first_mut().map(|p| &mut *p.stack)) {
                 let quads = geom.tri_count() as u32 / 2;
                 report.result = EditResult { vert_count: geom.vertex_count() as u32, edge_count: quads * 2, face_count: quads, tri_count: quads * 2 };
                 report.incremental = true;
@@ -466,11 +467,10 @@ pub fn dynamesh_painted(
         return Err(DynaMeshError::Cancelled);
     }
     let mut layout = None;
-    if let Some(stack) = paint {
+    if !paint.is_empty() {
         let t = now();
-        let (moved, state) =
-            paint::transfer(geom, attrs, &new_geom, &surf, &mut new_attrs, stack, voxel).ok_or(DynaMeshError::PaintCannotFollow)?;
-        (report.paint, layout) = (moved, Some(state));
+        (report.paint, layout) =
+            paint::transfer(geom, attrs, &new_geom, &surf, &mut new_attrs, paint, voxel).ok_or(DynaMeshError::PaintCannotFollow)?;
         report.paint.ms = ms(t);
     } else if params.follow_uvs {
         follow::follow_uvs(geom, attrs, &surf, &mut new_geom, &mut new_attrs, voxel);

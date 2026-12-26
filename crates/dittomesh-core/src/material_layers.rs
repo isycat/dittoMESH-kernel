@@ -6666,93 +6666,7 @@ impl MaterialLayerStack {
     /// using the composited Height map (supporting multi-tile UDIMs!). Averages Height samples AND normals across
     /// all incident UV corners AND any coincident 3D seam-split vertices so UV seams NEVER crack, step, or pinch!
     pub fn displace_mesh_from_height(&self, mesh: &mut Mesh, strength: f32, midlevel: f32) -> u32 {
-        let vc = mesh.geom.vertex_count();
-        let tc = mesh.geom.tri_count();
-        if vc == 0 || tc == 0 || !strength.is_finite() || strength.abs() < 1e-6 {
-            return 0;
-        }
-        let corner_uvs = mesh.attrs.get_vec2(AttrDomain::Corner, semantic::UV0).filter(|u| u.len() == tc * 3);
-        let vert_uvs = mesh.attrs.get_vec2(AttrDomain::Vertex, semantic::UV0);
-        let cols = self.udim_cols.max(1);
-        let rows = self.udim_rows.max(1);
-        let tile_w = self.tile_width() as f32;
-        let tile_h = self.tile_height() as f32;
-        let w = self.width as f32;
-        let h = self.height as f32;
-
-        // Bilinear height sample strictly inside each UDIM tile!
-        let sample_height = |uv: [f32; 2]| -> f32 {
-            if cols == 1 && rows == 1 {
-                return self.composite.height.sample_wrap(uv[0], uv[1])[0];
-            }
-            let tu = (uv[0].floor() as i32).clamp(0, cols as i32 - 1) as f32;
-            let tv = (uv[1].floor() as i32).clamp(0, rows as i32 - 1) as f32;
-            let lu = (uv[0] - tu).clamp(0.0005, 0.9995);
-            let lv = (uv[1] - tv).clamp(0.0005, 0.9995);
-            let au = (tu + lu) * tile_w / w;
-            let av = (tv + lv) * tile_h / h;
-            self.composite.height.sample_clamp(au, av)[0]
-        };
-
-        // Accumulate height & normal per quantized 3D world position so even split UV-seam vertices
-        // receive the EXACT SAME displacement vector (mathematically guaranteed 0 cracks!).
-        #[inline]
-        fn quant_pos(x: f32, y: f32, z: f32) -> (i64, i64, i64) {
-            (
-                (x as f64 * 10_000.0).round() as i64,
-                (y as f64 * 10_000.0).round() as i64,
-                (z as f64 * 10_000.0).round() as i64,
-            )
-        }
-        let mut pos_acc: HashMap<(i64, i64, i64), (f64, u32, [f64; 3])> = HashMap::with_capacity(vc);
-        for t in 0..tc {
-            let tb = t * 3;
-            for k in 0..3 {
-                let v = mesh.geom.tri_indices[tb + k] as usize;
-                let uv = if let Some(cu) = corner_uvs {
-                    cu[tb + k]
-                } else if let Some(vu) = vert_uvs {
-                    if v >= vu.len() { continue; }
-                    vu[v]
-                } else {
-                    continue;
-                };
-                let hv = sample_height(uv) as f64;
-                let key = quant_pos(mesh.geom.px[v], mesh.geom.py[v], mesh.geom.pz[v]);
-                let entry = pos_acc.entry(key).or_insert((0.0, 0, [0.0; 3]));
-                entry.0 += hv;
-                entry.1 += 1;
-                entry.2[0] += mesh.geom.nx[v] as f64;
-                entry.2[1] += mesh.geom.ny[v] as f64;
-                entry.2[2] += mesh.geom.nz[v] as f64;
-            }
-        }
-        let mut moved = 0u32;
-        for v in 0..vc {
-            let key = quant_pos(mesh.geom.px[v], mesh.geom.py[v], mesh.geom.pz[v]);
-            let Some(&(h_sum, cnt, n_sum)) = pos_acc.get(&key) else { continue; };
-            if cnt == 0 { continue; }
-            let avg_h = (h_sum / cnt as f64) as f32;
-            let disp = (avg_h - midlevel) * strength;
-            let nlen = (n_sum[0] * n_sum[0] + n_sum[1] * n_sum[1] + n_sum[2] * n_sum[2]).sqrt();
-            if nlen > 1e-8 && disp.abs() > 1e-7 {
-                let nx = (n_sum[0] / nlen) as f32;
-                let ny = (n_sum[1] / nlen) as f32;
-                let nz = (n_sum[2] / nlen) as f32;
-                mesh.geom.px[v] += nx * disp;
-                mesh.geom.py[v] += ny * disp;
-                mesh.geom.pz[v] += nz * disp;
-                moved += 1;
-            }
-        }
-        if moved > 0 {
-            mesh.geom.recompute_normals_full();
-            mesh.geom.recompute_aabb();
-            mesh.dirty.mark_all_dirty(vc as u32);
-            mesh.ray_bvh.invalidate();
-            mesh.pbvh.invalidate();
-        }
-        moved
+        displace_mesh_from_heights(&[(None, self)], mesh, strength, midlevel)
     }
 
     /// Multi-Tile UDIM **2D Texture Canvas Dab** (supports painting Paint layers, Eraser, OR Layer Masks
@@ -7333,6 +7247,104 @@ fn brush_copies(
         }
     }
     (sym_groups, group_normals)
+}
+
+/// [`MaterialLayerStack::displace_mesh_from_height`] for a mesh with several sets of layers, each with the material slot that
+/// it belongs to. Vertices on the border between two materials move by the average of both, so that no crack opens.
+pub fn displace_mesh_from_heights(stacks: &[(Option<u32>, &MaterialLayerStack)], mesh: &mut Mesh, strength: f32, midlevel: f32) -> u32 {
+    let vc = mesh.geom.vertex_count();
+    let tc = mesh.geom.tri_count();
+    if vc == 0 || tc == 0 || !strength.is_finite() || strength.abs() < 1e-6 {
+        return 0;
+    }
+    let corner_uvs = mesh.attrs.get_vec2(AttrDomain::Corner, semantic::UV0).filter(|u| u.len() == tc * 3);
+    let vert_uvs = mesh.attrs.get_vec2(AttrDomain::Vertex, semantic::UV0);
+    let slots = if matches!(stacks, [(None, _)]) { Vec::new() } else { crate::dynamesh::paint::face_slots(&mesh.attrs) };
+    let stack_of = |t: usize| {
+        let slot = mesh.geom.tri_to_face.get(t).and_then(|&f| slots.get(f as usize)).copied().unwrap_or(0);
+        crate::slot_part::set_for(stacks, slot).map(|set| stacks[set].1)
+    };
+
+    // Bilinear height sample strictly inside each UDIM tile!
+    let sample_height = |stack: &MaterialLayerStack, uv: [f32; 2]| -> f32 {
+        let cols = stack.udim_cols.max(1);
+        let rows = stack.udim_rows.max(1);
+        let tile_w = stack.tile_width() as f32;
+        let tile_h = stack.tile_height() as f32;
+        let w = stack.width as f32;
+        let h = stack.height as f32;
+        if cols == 1 && rows == 1 {
+            return stack.composite.height.sample_wrap(uv[0], uv[1])[0];
+        }
+        let tu = (uv[0].floor() as i32).clamp(0, cols as i32 - 1) as f32;
+        let tv = (uv[1].floor() as i32).clamp(0, rows as i32 - 1) as f32;
+        let lu = (uv[0] - tu).clamp(0.0005, 0.9995);
+        let lv = (uv[1] - tv).clamp(0.0005, 0.9995);
+        let au = (tu + lu) * tile_w / w;
+        let av = (tv + lv) * tile_h / h;
+        stack.composite.height.sample_clamp(au, av)[0]
+    };
+
+    // Accumulate height & normal per quantized 3D world position so even split UV-seam vertices
+    // receive the EXACT SAME displacement vector (mathematically guaranteed 0 cracks!).
+    #[inline]
+    fn quant_pos(x: f32, y: f32, z: f32) -> (i64, i64, i64) {
+        (
+            (x as f64 * 10_000.0).round() as i64,
+            (y as f64 * 10_000.0).round() as i64,
+            (z as f64 * 10_000.0).round() as i64,
+        )
+    }
+    let mut pos_acc: HashMap<(i64, i64, i64), (f64, u32, [f64; 3])> = HashMap::with_capacity(vc);
+    for t in 0..tc {
+        let tb = t * 3;
+        let stack = stack_of(t);
+        for k in 0..3 {
+            let v = mesh.geom.tri_indices[tb + k] as usize;
+            let uv = if let Some(cu) = corner_uvs {
+                cu[tb + k]
+            } else if let Some(vu) = vert_uvs {
+                if v >= vu.len() { continue; }
+                vu[v]
+            } else {
+                continue;
+            };
+            let hv = stack.map_or(midlevel, |stack| sample_height(stack, uv)) as f64;
+            let key = quant_pos(mesh.geom.px[v], mesh.geom.py[v], mesh.geom.pz[v]);
+            let entry = pos_acc.entry(key).or_insert((0.0, 0, [0.0; 3]));
+            entry.0 += hv;
+            entry.1 += 1;
+            entry.2[0] += mesh.geom.nx[v] as f64;
+            entry.2[1] += mesh.geom.ny[v] as f64;
+            entry.2[2] += mesh.geom.nz[v] as f64;
+        }
+    }
+    let mut moved = 0u32;
+    for v in 0..vc {
+        let key = quant_pos(mesh.geom.px[v], mesh.geom.py[v], mesh.geom.pz[v]);
+        let Some(&(h_sum, cnt, n_sum)) = pos_acc.get(&key) else { continue; };
+        if cnt == 0 { continue; }
+        let avg_h = (h_sum / cnt as f64) as f32;
+        let disp = (avg_h - midlevel) * strength;
+        let nlen = (n_sum[0] * n_sum[0] + n_sum[1] * n_sum[1] + n_sum[2] * n_sum[2]).sqrt();
+        if nlen > 1e-8 && disp.abs() > 1e-7 {
+            let nx = (n_sum[0] / nlen) as f32;
+            let ny = (n_sum[1] / nlen) as f32;
+            let nz = (n_sum[2] / nlen) as f32;
+            mesh.geom.px[v] += nx * disp;
+            mesh.geom.py[v] += ny * disp;
+            mesh.geom.pz[v] += nz * disp;
+            moved += 1;
+        }
+    }
+    if moved > 0 {
+        mesh.geom.recompute_normals_full();
+        mesh.geom.recompute_aabb();
+        mesh.dirty.mark_all_dirty(vc as u32);
+        mesh.ray_bvh.invalidate();
+        mesh.pbvh.invalidate();
+    }
+    moved
 }
 
 /// The frame in which each copy of a brush starts its stroke.

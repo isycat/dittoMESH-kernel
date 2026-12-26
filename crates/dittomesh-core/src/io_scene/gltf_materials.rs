@@ -54,6 +54,12 @@ pub(super) fn write(mesh: &Mesh, parts: &[SlotPart], maps: &SceneMaps, use_webp:
                 })
                 .collect()
         }
+        SceneMaps::Layers(stacks) => (0..count as u32)
+            .map(|slot| {
+                let set = crate::slot_part::set_for(stacks, slot);
+                set.map_or_else(|| PLAIN.to_string(), |set| writer.look(&stacks[set].1.composite.to_pbr()))
+            })
+            .collect(),
     };
     let name = |slot: usize| match mesh.material_names.get(slot) {
         Some(name) => json_escape(name),

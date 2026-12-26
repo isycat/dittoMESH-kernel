@@ -369,7 +369,7 @@ impl Mesh {
     pub fn apply_modifiers(
         &mut self,
         only: Option<usize>,
-        mut paint: Option<&mut crate::material_layers::MaterialLayerStack>,
+        paint: &mut [crate::slot_part::SlotPaint],
     ) -> Result<Option<DynaMeshReport>, DynaMeshError> {
         let chosen = |i: usize, entry: &ModifierEntry| only.map_or(entry.enabled, |o| o == i);
         let mut out = Mesh::from_parts(self.name.clone(), self.geom.clone(), self.topo.clone());
@@ -379,29 +379,29 @@ impl Mesh {
         // A later remesh can fail when an earlier one has already moved the layers.
         let remeshes = |(i, entry): &(usize, &ModifierEntry)| chosen(*i, entry) && matches!(entry.modifier, Modifier::VoxelRemesh { .. });
         let several = self.modifiers.entries.iter().enumerate().filter(remeshes).count() > 1;
-        let before = paint.as_deref().filter(|_| several).cloned();
+        let before: Vec<_> = paint.iter().filter(|_| several).map(|layers| layers.stack.clone()).collect();
         for (i, entry) in self.modifiers.entries.iter().enumerate() {
             if !chosen(i, entry) {
                 continue;
             }
-            match (&entry.modifier, paint.as_deref_mut()) {
-                (Modifier::VoxelRemesh { voxel_size, smooth_iterations }, Some(stack)) => {
+            match (&entry.modifier, paint.is_empty()) {
+                (Modifier::VoxelRemesh { voxel_size, smooth_iterations }, false) => {
                     let params = DynaMeshParams {
                         size: DynaSize::EdgeLength(*voxel_size),
                         smooth_iterations: *smooth_iterations,
                         ..Default::default()
                     };
-                    match out.dynamesh_painted(&params, None, stack) {
+                    match out.dynamesh_with_stacks(&params, None, paint) {
                         Ok(report) => last = Some(report),
                         Err(error) => {
-                            if let Some(before) = before {
-                                *stack = before;
+                            for (layers, before) in paint.iter_mut().zip(before) {
+                                *layers.stack = before;
                             }
                             return Err(error);
                         }
                     }
                 }
-                (Modifier::VoxelRemesh { voxel_size, smooth_iterations }, None) => {
+                (Modifier::VoxelRemesh { voxel_size, smooth_iterations }, true) => {
                     out.voxel_remesh(*voxel_size, *smooth_iterations);
                 }
                 (modifier, _) => apply_single_modifier(modifier, &mut out),
@@ -1140,7 +1140,7 @@ mod tests {
         });
         for applied in [false, true] {
             let mut out = if applied {
-                mesh.apply_modifiers(None, None).unwrap();
+                mesh.apply_modifiers(None, &mut []).unwrap();
                 mesh.clone()
             } else {
                 mesh.evaluate_modifiers()

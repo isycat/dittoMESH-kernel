@@ -28,6 +28,7 @@ use crate::fill_maps::{AORM_PLANE, BASE_PLANE, EMISSIVE_PLANE, FillMaps, NORMAL_
 use crate::mask_pictures::MaskPicture;
 use crate::material_layers::{MaskEffectOp, MaterialLayer, MaterialLayerKind, MaterialLayerStack, PaintChannels, ProjectionMode, SlotMaps, tri_uvs_to_atlas_px};
 use crate::pool::parallel_for;
+use crate::slot_part::SlotPaint;
 use crate::tiled_tex::TiledTex;
 
 pub(crate) use sheets::{Move, Sheet, move_fills, take_sharper};
@@ -2005,6 +2006,15 @@ impl MaterialLayerStack {
         true
     }
 
+    /// Ends the wait for [`Self::join_slot_maps`] by showing only what belongs to this material.
+    pub fn keep_maps_of_slot(&mut self, slot: u32) {
+        let step = self.history_position();
+        let Some(slots) = self.slot_maps.take().filter(|slots| slots.step == step) else { return };
+        if let Some(maps) = slots.of(slot) {
+            self.set_fill_packed_maps(slots.layer, maps.clone());
+        }
+    }
+
     /// Whether the layers show the first material on the faces of every other one, until a remesh.
     pub fn has_slot_maps(&self) -> bool {
         self.current_slot_maps().is_some()
@@ -2100,9 +2110,20 @@ fn remap_fill(stack: &mut MaterialLayerStack, fill: &UvFill, remap: &Remap) {
     stack.set_layer_uv_transform(fill.id, ProjectionMode::Uv, 1.0, 0.0, 0.0, 0.0, fill.hardness, 0.0);
 }
 
-/// Lays out new UVs for the remeshed surface and moves the painted layers of `stack` to them, as
-/// one step of the stack's history. Writes the UVs and the chart of each face into `new_attrs`.
-/// Returns `None`, with the stack untouched, when that is not possible.
+/// The texture size that the sizes of all these layers are whole multiples of.
+fn common_size(paint: &[SlotPaint]) -> Option<(u32, u32)> {
+    let size = (paint.iter().map(|p| p.stack.width).min()?, paint.iter().map(|p| p.stack.height).min()?);
+    let fits = |p: &SlotPaint| times_of(p.stack, size).is_some_and(|k| (size.0 * k, size.1 * k) == (p.stack.width, p.stack.height));
+    paint.iter().all(fits).then_some(size)
+}
+
+fn times_of(stack: &MaterialLayerStack, size: (u32, u32)) -> Option<u32> {
+    stack.width.checked_div(size.0)
+}
+
+/// Lays out new UVs for the remeshed surface and moves the painted layers in `paint` to them, as
+/// one step of the history of each. Writes the UVs and the chart of each face into `new_attrs`.
+/// Returns `None`, with the layers untouched, when that is not possible.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn transfer(
     old: &GeometryStore,
@@ -2110,13 +2131,13 @@ pub(super) fn transfer(
     new: &GeometryStore,
     surf: &super::extract::Surface,
     new_attrs: &mut AttributeStore,
-    stack: &mut MaterialLayerStack,
+    paint: &mut [SlotPaint],
     voxel: f32,
-) -> Option<(PaintReport, PaintState)> {
+) -> Option<(PaintReport, Option<PaintState>)> {
     let mut report = PaintReport::default();
     let quads = surf.quads.as_slice();
     let (tc, vc) = (old.tri_count(), old.vertex_count());
-    if stack.udim_cols * stack.udim_rows != 1 {
+    if paint.iter().any(|p| p.stack.udim_cols * p.stack.udim_rows != 1) {
         return None;
     }
     let corner = old_attrs.get_vec2(AttrDomain::Corner, semantic::UV0).filter(|u| u.len() == tc * 3);
@@ -2130,7 +2151,7 @@ pub(super) fn transfer(
         }
         _ => return None,
     };
-    let size = (stack.width, stack.height);
+    let size = common_size(paint)?;
     // Triangles outside the square are painted where they wrap to.
     let wrapped: Vec<[f32; 2]>;
     let uv = if raw.iter().flatten().all(|c| (0.0..=1.0).contains(c)) {
@@ -2158,55 +2179,125 @@ pub(super) fn transfer(
         return None;
     };
     report.stage_ms[0] = super::ms(clock);
+    let old_side = OldSide { geom: old, attrs: old_attrs, uv, charts: old_dirs.zip(old_scale) };
+    let mut state = None;
+    match paint {
+        [SlotPaint { slot: None, stack }] => {
+            let covered = move_layers(&old_side, new, surf, quads, &layout, None, stack, voxel, &mut report);
+            let kept = PaintState::after(size, layout.scale, covered, &layout.uv);
+            new_attrs.columns.insert(key(AttrDomain::Mesh, LAYOUT_ATTR), AttrColumn::U64(vec![kept.name()]));
+            state = Some(kept);
+        }
+        _ => {
+            new_attrs.columns.remove(&key(AttrDomain::Mesh, LAYOUT_ATTR));
+            let slots = face_slots(new_attrs);
+            for SlotPaint { slot, stack } in paint {
+                let mine: Vec<u32> = (0..quads.len() as u32).filter(|&q| slot.is_none_or(|slot| slots.get(q as usize).copied().unwrap_or(0) == slot)).collect();
+                let quads: Vec<[u32; 4]> = mine.iter().map(|&q| quads[q as usize]).collect();
+                // Whole multiples keep every chart on whole texels.
+                let times = times_of(stack, size)?;
+                let part = Layout {
+                    uv: Vec::new(),
+                    dir: Vec::new(),
+                    quad_chart: mine.iter().map(|&q| layout.quad_chart[q as usize]).collect(),
+                    charts: layout.charts.iter().map(|&(d, at)| (d, at.map(|c| c * times as i32))).collect(),
+                    scale: layout.scale * times as f32,
+                    size: (stack.width, stack.height),
+                };
+                let side = OldSide { charts: old_side.charts.map(|(d, s)| (d, s * times as f32)), ..old_side };
+                move_layers(&side, new, surf, &quads, &part, Some((*slot, &mine)), stack, voxel, &mut report);
+            }
+        }
+    }
+    report.transferred = true;
+    report.charts = layout.charts.len() as u32;
+    report.texel_scale = layout.scale;
+    report.texel_scale_before = old_scale.unwrap_or(0.0);
+    new_attrs.columns.insert(key(AttrDomain::Corner, semantic::UV0), AttrColumn::Vec2(layout.uv));
+    new_attrs.columns.insert(key(AttrDomain::Face, CHART_ATTR), AttrColumn::U8(layout.dir));
+    new_attrs.columns.insert(key(AttrDomain::Mesh, TEXEL_SCALE_ATTR), AttrColumn::F32(vec![layout.scale]));
+    Some((report, state))
+}
+
+/// The surface before a remesh.
+#[derive(Clone, Copy)]
+struct OldSide<'a> {
+    geom: &'a GeometryStore,
+    attrs: &'a AttributeStore,
+    /// Three corners per triangle, within the square.
+    uv: &'a [[f32; 2]],
+    /// The chart of each face with the texels per unit of length, if the layout was made here.
+    charts: Option<(&'a [u8], f32)>,
+}
+
+/// Moves the layers of `stack` to `layout`. With `only`, `quads` and the layout are for these quads of the new mesh, and the
+/// paint comes from the old faces of that material. Returns the texels that the quads cover, if they are all quads.
+#[allow(clippy::too_many_arguments)]
+fn move_layers(
+    side: &OldSide,
+    new: &GeometryStore,
+    surf: &super::extract::Surface,
+    quads: &[[u32; 4]],
+    layout: &Layout,
+    only: Option<(Option<u32>, &[u32])>,
+    stack: &mut MaterialLayerStack,
+    voxel: f32,
+    report: &mut PaintReport,
+) -> Vec<u64> {
+    let old = side.geom;
     let slot_maps = stack.slot_maps.clone().filter(|slots| slots.step == stack.history_position());
-    let old_slots = if slot_maps.is_some() { face_slots(old_attrs) } else { Vec::new() };
+    // What a material shows comes from its own triangles.
+    let mine = only.and_then(|(slot, _)| slot).map(|slot| crate::slot_part::triangles_of(old, side.attrs, slot));
+    let pick = |all: &[u32], each: usize| -> Option<Vec<u32>> {
+        mine.as_ref().map(|mine| mine.iter().flat_map(|&t| all[t as usize * each..][..each].iter().copied()).collect())
+    };
+    let (tris, faces) = (pick(&old.tri_indices, 3), pick(&old.tri_to_face, 1));
+    let uv: Option<Vec<[f32; 2]>> = mine.as_ref().map(|mine| mine.iter().flat_map(|&t| side.uv[t as usize * 3..][..3].iter().copied()).collect());
+    let faces = faces.as_deref().unwrap_or(&old.tri_to_face);
+    let old_slots = if slot_maps.is_some() { face_slots(side.attrs) } else { Vec::new() };
     let wanted = Wanted {
         turns: slot_maps.as_ref().is_some_and(|slots| slots.maps.values().any(|maps| !maps.normal.is_empty())) || has_normals(&stack.layers) || stack.has_foreign_normals(),
-        slots: slot_maps.is_some().then_some((&old_slots, &old.tri_to_face)),
+        slots: slot_maps.is_some().then_some((&old_slots, faces)),
     };
     let old_surface = OldSurface {
         px: &old.px,
         py: &old.py,
         pz: &old.pz,
-        tris: &old.tri_indices,
-        uv,
+        tris: tris.as_deref().unwrap_or(&old.tri_indices),
+        uv: uv.as_deref().unwrap_or(side.uv),
         // Texels of the old layout do not tell the materials apart, so none is taken over as it is.
-        chart: old_dirs.zip(old_scale).filter(|_| slot_maps.is_none()).map(|(d, s)| (d, old.tri_to_face.as_slice(), s)),
+        chart: side.charts.filter(|_| slot_maps.is_none()).map(|(d, s)| (d, faces, s)),
     };
     let near = |q: usize| {
-        let v = quads[q].map(|v| surf.vert_tri[v as usize]);
-        [surf.quad_tri[q], v[0], v[1], v[2], v[3], u32::MAX]
+        let q = only.map_or(q, |(_, whole)| whole[q] as usize);
+        let v = surf.quads[q].map(|v| surf.vert_tri[v as usize]);
+        let near = [surf.quad_tri[q], v[0], v[1], v[2], v[3], u32::MAX];
+        match &mine {
+            Some(mine) => near.map(|t| mine.binary_search(&t).map_or(u32::MAX, |t| t as u32)),
+            None => near,
+        }
     };
-    let mut remap = build_remap(&old_surface, &new.px, &new.py, &new.pz, quads, &near, &layout, voxel as f64, wanted);
-
-    let covered = remap.covered(&new.px, &new.py, &new.pz, quads, &layout);
+    let mut remap = build_remap(&old_surface, &new.px, &new.py, &new.pz, quads, &near, layout, voxel as f64, wanted);
+    let covered = if only.is_none() { remap.covered(&new.px, &new.py, &new.pz, quads, layout) } else { Vec::new() };
     remap.widen(None);
-    report.stage_ms[1..4].copy_from_slice(&remap.stage_ms);
+    for (sum, ms) in report.stage_ms[1..4].iter_mut().zip(remap.stage_ms) {
+        *sum += ms;
+    }
     let clock = super::now();
     stack.begin_edit();
     stack.keep_mesh_maps_for_undo();
     remap_layers(&mut stack.layers, &remap);
     remap.move_maps(stack);
     remap_fills(stack, &remap, slot_maps.as_deref());
-    report.stage_ms[4] = super::ms(clock);
+    report.stage_ms[4] += super::ms(clock);
     let clock = super::now();
     stack.invalidate_layer_caches();
     stack.end_edit(true);
-    report.stage_ms[5] = super::ms(clock);
-
-    report.transferred = true;
-    report.charts = layout.charts.len() as u32;
-    report.texels_copied = remap.copied;
-    report.texels_resampled = remap.resampled;
-    report.texels_new = remap.unmatched;
-    report.texel_scale = layout.scale;
-    report.texel_scale_before = old_scale.unwrap_or(0.0);
-    let state = PaintState::after(size, layout.scale, covered, &layout.uv);
-    new_attrs.columns.insert(key(AttrDomain::Mesh, LAYOUT_ATTR), AttrColumn::U64(vec![state.name()]));
-    new_attrs.columns.insert(key(AttrDomain::Corner, semantic::UV0), AttrColumn::Vec2(layout.uv));
-    new_attrs.columns.insert(key(AttrDomain::Face, CHART_ATTR), AttrColumn::U8(layout.dir));
-    new_attrs.columns.insert(key(AttrDomain::Mesh, TEXEL_SCALE_ATTR), AttrColumn::F32(vec![layout.scale]));
-    Some((report, state))
+    report.stage_ms[5] += super::ms(clock);
+    report.texels_copied += remap.copied;
+    report.texels_resampled += remap.resampled;
+    report.texels_new += remap.unmatched;
+    covered
 }
 
 #[cfg(test)]

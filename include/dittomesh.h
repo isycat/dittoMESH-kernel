@@ -1395,6 +1395,29 @@ void dm_mat_stack_set_normal_flip_green(DmMaterialStack* stack, uint32_t flip_gr
 int32_t dm_mat_stack_bake_from_highpoly(DmMaterialStack* stack, DmScene* scene, DmMeshId low_mesh_id, DmMeshId high_mesh_id, float cage_extrusion, uint32_t ao_rays, uint32_t seam_dilation_px, uint32_t map_mask, uint32_t flip_green);
 int32_t dm_mat_stack_has_baked_map(const DmMaterialStack* stack, uint32_t map_index);
 
+/* --- Layers that belong to one material of a mesh --- */
+/* Makes the layers belong to the faces with this material slot, or with slot -1 to the whole mesh. Every function that
+   takes a stack with its mesh then works on those faces alone, also where materials share UVs. A copy of the stack belongs
+   to the same slot. The slot is not part of the undo history, nor of a saved stack. */
+int32_t dm_mat_stack_set_material_slot(DmMaterialStack* stack, int32_t slot);
+/* The slot that the layers belong to, or -1. */
+int32_t dm_mat_stack_material_slot(const DmMaterialStack* stack);
+/* Like dm_mesh_raycast, through every material that the layers do not belong to. Triangles have the numbers of the mesh. */
+DmRayHit dm_mat_stack_raycast(DmMaterialStack* stack, DmScene* scene, DmMeshId mesh_id, float ox, float oy, float oz, float dx, float dy, float dz, float t_max);
+/* The slot that a stroke along this ray is for, or -1 if it meets nothing: the chosen one where it lies in front or close
+   behind, as with a shell around a model, otherwise the one in front. chosen is -1 when none is. */
+int32_t dm_mesh_pick_material_slot(DmScene* scene, DmMeshId mesh_id, float ox, float oy, float oz, float dx, float dy, float dz, float t_max, int32_t chosen);
+/* These do for a mesh with several stacks what the functions with one stack do. Of the stacks, each either belongs to one
+   slot or to the whole mesh. For a remesh their sizes have to be whole multiples of the smallest one (status 5 otherwise). */
+int32_t dm_mesh_dynamesh_with_stacks(
+    DmScene* scene, DmMeshId mesh_id, float edge_length, uint32_t resolution, float project, uint32_t smooth_iterations,
+    uint32_t max_quads, DmMaterialStack* const* stacks, uint32_t stack_count, DmDynaMeshReport* out_report
+);
+int32_t dm_modifier_apply_with_stacks(DmScene* scene, DmMeshId mesh_id, uint32_t idx, DmMaterialStack* const* stacks, uint32_t stack_count, DmDynaMeshReport* out_report);
+uint32_t dm_mesh_displace_by_stacks(DmScene* scene, DmMeshId mesh_id, DmMaterialStack* const* stacks, uint32_t stack_count, float strength, float midlevel);
+uint8_t* dm_io_export_glb_scene_with_stacks(const DmScene* scene, DmMeshId mesh_id, const DmSkeleton* skel, DmMaterialStack* const* stacks, uint32_t stack_count, uint32_t use_webp, size_t* out_len);
+uint8_t* dm_mesh_export_3mf_with_stacks(const DmScene* scene, DmMeshId mesh_id, DmMaterialStack* const* stacks, uint32_t stack_count, const char* model_name, uint32_t max_colors, float scale_to_mm, uint32_t max_subdiv, uint32_t paint_mode, size_t* out_len);
+
 /* --- 16-Core Procedural .dittomat Layer-Stack Evaluator with Bounded DAG Cache --- */
 typedef struct DmDittoMatEvaluator DmDittoMatEvaluator;
 

@@ -181,6 +181,8 @@ enum SceneMaps<'a> {
     One(&'a PbrTextureSet),
     /// Every material slot has its own.
     Slots(&'a SlotMaps),
+    /// What layers show on the material slot they belong to, or on all.
+    Layers(&'a [(Option<u32>, &'a MaterialLayerStack)]),
 }
 
 /// Appends `bytes` as a buffer view, and returns its number.
@@ -381,6 +383,21 @@ pub fn export_glb_scene_painted(
     match stack.current_slot_maps() {
         Some(slots) => write_glb(mesh, skeleton, actions, SceneMaps::Slots(slots), use_webp),
         None => write_glb(mesh, skeleton, actions, SceneMaps::One(&stack.composite.to_pbr()), use_webp),
+    }
+}
+
+/// [`export_glb_scene_painted`] for a mesh with several sets of layers, each with the material slot that it belongs to.
+pub fn export_glb_scene_with_stacks(
+    mesh: &Mesh,
+    skeleton: Option<&Skeleton>,
+    actions: &[RigAction],
+    stacks: &[(Option<u32>, &MaterialLayerStack)],
+    use_webp: bool,
+) -> Vec<u8> {
+    match stacks {
+        [] => write_glb(mesh, skeleton, actions, SceneMaps::None, use_webp),
+        [(None, stack)] => export_glb_scene_painted(mesh, skeleton, actions, stack, use_webp),
+        _ => write_glb(mesh, skeleton, actions, SceneMaps::Layers(stacks), use_webp),
     }
 }
 

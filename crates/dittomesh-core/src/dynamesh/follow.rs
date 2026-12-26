@@ -525,7 +525,7 @@ mod tests {
         let history = stack.history_position();
         mesh.modifiers.push("Smooth", Modifier::Smooth { strength: 0.2, iterations: 1 });
         mesh.modifiers.push("Voxel Remesh", Modifier::VoxelRemesh { voxel_size: 0.11, smooth_iterations: 0 });
-        let report = mesh.apply_modifiers(None, Some(&mut stack)).expect("applied").expect("remeshed");
+        let report = mesh.apply_modifiers(None, &mut [crate::SlotPaint { slot: None, stack: &mut stack }]).expect("applied").expect("remeshed");
         assert!(report.paint.transferred);
         assert!(mesh.modifiers.entries.is_empty());
         assert_ne!(stack.history_position(), history);
@@ -541,7 +541,7 @@ mod tests {
         mesh.modifiers.push("Voxel Remesh", Modifier::VoxelRemesh { voxel_size: 0.11, smooth_iterations: 0 });
         mesh.modifiers.push("Voxel Remesh", Modifier::VoxelRemesh { voxel_size: 5e-4, smooth_iterations: 0 });
         let before = mesh.geom.tri_indices.clone();
-        assert!(mesh.apply_modifiers(None, Some(&mut stack)).is_err());
+        assert!(mesh.apply_modifiers(None, &mut [crate::SlotPaint { slot: None, stack: &mut stack }]).is_err());
         assert_eq!(mesh.geom.tri_indices, before);
         assert_eq!(mesh.modifiers.entries.len(), 2);
         assert_eq!(stack.history_position(), history);
