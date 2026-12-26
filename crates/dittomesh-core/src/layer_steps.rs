@@ -5,7 +5,7 @@
 use super::step_canvas::StrokeLaying;
 pub use super::step_canvas::{StepBlend, StepContent};
 use super::*;
-use crate::strokes::{Ground, Owned, PaintSource, PaintSurface, Sampler, Stamper, Stroke, StrokeCamera, StrokePicture, StrokeRun, TileAmounts, TipShape, stamps_of};
+use crate::strokes::{BrushTip, Ground, Owned, PaintSource, PaintSurface, Sampler, Stamper, Stroke, StrokeCamera, StrokePicture, StrokeRun, TileAmounts, TipShape, stamps_of};
 use crate::tiled_tex::TILE_TEXELS;
 use std::sync::Arc;
 
@@ -358,8 +358,14 @@ impl StepSurface {
         let mut content = StepContent::blank(self.size, &BTreeMap::new(), None);
         content.open(runs.iter().filter(|run| !run.erases).flat_map(|run| &run.paints).map(|paint| paint.plane.clone()));
         let mut side_by_side = SIDE_BY_SIDE;
+        let mut known: Option<(&BrushTip, TipShape)> = None;
         for run in runs {
-            let (passes, tip) = (passes(run), TipShape::of(&run.brush.tip));
+            let passes = passes(run);
+            // A brush is often used for several runs, and making its tip takes a while.
+            let (_, tip) = match known.take() {
+                Some(same) if same.0 == &run.brush.tip => known.insert(same),
+                _ => known.insert((&run.brush.tip, TipShape::of(&run.brush.tip))),
+            };
             let mut rest = &run.strokes[..];
             while !rest.is_empty() {
                 let (strokes, later) = rest.split_at(side_by_side.min(rest.len()));
@@ -368,7 +374,7 @@ impl StepSurface {
                 let slots = painted.as_mut_ptr() as usize;
                 parallel_for(strokes.len(), 1, |from, to| {
                     for (at, stroke) in strokes.iter().enumerate().take(to).skip(from) {
-                        let amounts = self.amounts(run, stroke, &passes, &tip);
+                        let amounts = self.amounts(run, stroke, &passes, tip);
                         // SAFETY: each place is written by one thread, and `painted` outlives the loop.
                         unsafe { *(slots as *mut Vec<Vec<(u32, TileAmounts)>>).add(at) = amounts };
                     }

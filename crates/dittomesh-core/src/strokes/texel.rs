@@ -76,17 +76,3 @@ impl Texel {
         Self { right: [size, 0.0], down: [0.0, -size] }
     }
 }
-
-/// All readings together, each as much as it counts.
-#[inline(always)]
-pub fn total(readings: &[f32; READINGS]) -> f32 {
-    let mut parts = [0.0; READINGS];
-    for k in 0..READINGS {
-        parts[k] = readings[k] * Texel::SHARES[k];
-    }
-    let mut halves = [0.0; 4];
-    for k in 0..4 {
-        halves[k] = parts[k] + parts[k + 4];
-    }
-    (halves[0] + halves[2]) + (halves[1] + halves[3])
-}

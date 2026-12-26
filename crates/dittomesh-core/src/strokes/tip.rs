@@ -1,8 +1,8 @@
 //! The shape that a brush leaves with one stamp.
 
-use super::texel::{READINGS, Texel, total};
+use super::gray::Gray;
+use super::texel::{READINGS, Texel};
 use super::{BrushTip, StrokePicture, smooth_step};
-use std::sync::OnceLock;
 
 const DIAGONAL: f32 = 1.4143;
 /// The round tip is at its full strength up to this distance from its edge.
@@ -14,8 +14,6 @@ const BESIDE: f32 = 1.5;
 /// Shrunk round tips lie this much of a texel to the right, and hard ones also this much further down.
 const OFF_RIGHT: f32 = 0.0085;
 const OFF_DOWN: f32 = 0.01;
-/// From this many texels for the fading on, it is the same in every direction, less than 0.001 off. Then a line through the tip is enough.
-const SOFT: f32 = 40.0;
 /// This many pixels inside of the edge of its full strength, a round tip isn't blended with what fades any more.
 const PIXELS_AROUND: f32 = 6.0;
 
@@ -27,93 +25,6 @@ pub fn harden(value: f32, hardness: f32) -> f32 {
         1.0
     } else {
         (value / (1.0 - hardness)).min(1.0)
-    }
-}
-
-/// Much faster than the one of the standard library where the processor has no instruction for it.
-#[inline(always)]
-fn floor(value: f32) -> i32 {
-    let whole = value as i32;
-    whole - i32::from(whole as f32 > value)
-}
-
-/// This many empty pixels lie around a [`Gray`], so that a place beside it reads nothing without a check of its own.
-const BORDER: usize = 2;
-
-struct Gray {
-    width: usize,
-    height: usize,
-    /// With the border.
-    values: Vec<f32>,
-}
-
-impl Gray {
-    fn of(width: usize, height: usize, value: impl Fn(usize, usize) -> f32) -> Self {
-        let across = width + 2 * BORDER;
-        let mut values = vec![0.0; across * (height + 2 * BORDER)];
-        for y in 0..height {
-            for x in 0..width {
-                values[(y + BORDER) * across + x + BORDER] = value(x, y);
-            }
-        }
-        Self { width, height, values }
-    }
-
-    fn half(&self) -> Option<Self> {
-        if self.width < 2 || self.height < 2 {
-            return None;
-        }
-        let four = |x: usize, y: usize| self.pixel(x, y) + self.pixel(x + 1, y) + self.pixel(x, y + 1) + self.pixel(x + 1, y + 1);
-        Some(Self::of(self.width / 2, self.height / 2, |x, y| four(x * 2, y * 2) / 4.0))
-    }
-
-    fn pixel(&self, x: usize, y: usize) -> f32 {
-        self.values[(y + BORDER) * (self.width + 2 * BORDER) + x + BORDER]
-    }
-
-    /// Between the pixels at several places, with nothing outside of the picture. The places are worked out side by side.
-    #[inline(always)]
-    fn at<const N: usize>(&self, u: &[f32; N], v: &[f32; N]) -> [f32; N] {
-        let (u, v) = (Between::of(u, self.width), Between::of(v, self.height));
-        let across = self.width + 2 * BORDER;
-        let mut corners = [[0.0; N]; 4];
-        for k in 0..N {
-            let first = v.first[k] as usize * across + u.first[k] as usize;
-            for (corner, at) in [first, first + 1, first + across, first + across + 1].into_iter().enumerate() {
-                // SAFETY: `Between` gives no place after the next to last one of a row or column with its border.
-                corners[corner][k] = unsafe { *self.values.get_unchecked(at) };
-            }
-        }
-        let [a, b, c, d] = &corners;
-        let mut found = [0.0; N];
-        for k in 0..N {
-            found[k] = (a[k] * u.before[k] + b[k] * u.after[k]) * v.before[k] + (c[k] * u.before[k] + d[k] * u.after[k]) * v.after[k];
-        }
-        found
-    }
-}
-
-/// Places between two pixels of a row or a column, and how much of each they show.
-struct Between<const N: usize> {
-    /// Counted from the start of the border, and never more than the pixels and three.
-    first: [u32; N],
-    before: [f32; N],
-    after: [f32; N],
-}
-
-impl<const N: usize> Between<N> {
-    #[inline(always)]
-    fn of(parts: &[f32; N], size: usize) -> Self {
-        let mut found = Self { first: [0; N], before: [0.0; N], after: [0.0; N] };
-        for k in 0..N {
-            let place = parts[k] * size as f32 - 0.5;
-            let first = floor(place);
-            // What lies further out reads the border, too.
-            found.first[k] = (first.clamp(-(BORDER as i32), size as i32) + BORDER as i32) as u32;
-            found.before[k] = first as f32 + 1.0 - place;
-            found.after[k] = place - first as f32;
-        }
-        found
     }
 }
 
@@ -152,30 +63,13 @@ impl Drawn {
         SizedTip { shown, reach, roundness: self.roundness, shift: [0.0; 2], inside: 0.0 }
     }
 
-    /// Between the pixels of one version.
-    fn read(&self, version: usize, x: f32, y: f32) -> f32 {
-        self.sizes[version].at(&[(x + 1.0) / 2.0], &[(1.0 - y / self.roundness) / 2.0])[0]
-    }
 }
-
-/// How strong a version of a round tip is from its middle outwards.
-struct Line {
-    strengths: Box<Strengths>,
-    /// Further from the middle than this it is 0.
-    reach: f32,
-}
-
-const FAR: usize = 2048;
-const WIDEST: f32 = 2.0;
-/// The last two are 0.
-type Strengths = [f32; FAR + 2];
 
 struct Round {
     drawn: Drawn,
     hardness: f32,
     /// How far from the middle it is at its full strength.
     full: f32,
-    lines: Vec<OnceLock<Line>>,
 }
 
 impl Round {
@@ -183,22 +77,7 @@ impl Round {
         let drawn = Drawn { sizes: sizes_of(round(hardness, thinnest_rim, size)), roundness: 1.0 };
         let half = size / 2;
         let full = (half..size).take_while(|&x| drawn.sizes[0].pixel(x, half) == 1.0).count();
-        let lines = drawn.sizes.iter().map(|_| OnceLock::new()).collect();
-        Self { hardness, full: (full as f32 - 1.0) * 2.0 / size as f32, lines, drawn }
-    }
-
-    fn line(&self, version: usize) -> &Line {
-        self.lines[version].get_or_init(|| {
-            // Halfway between the axes and the diagonals.
-            let [across, up] = [0.92388, 0.38268];
-            let distance = |at: usize| at as f32 * WIDEST / FAR as f32;
-            let mut strengths = Box::new([0.0; FAR + 2]);
-            for (at, strength) in strengths[..FAR].iter_mut().enumerate() {
-                *strength = self.drawn.read(version, distance(at) * across, distance(at) * up);
-            }
-            let reach = strengths.iter().rposition(|&strength| strength != 0.0).map_or(0.0, |last| distance(last + 1));
-            Line { strengths, reach }
-        })
+        Self { hardness, full: (full as f32 - 1.0) * 2.0 / size as f32, drawn }
     }
 
     fn shown_on(&self, texel: &Texel) -> SizedTip<'_> {
@@ -212,12 +91,6 @@ impl Round {
         let inside = self.full - texel.size() - PIXELS_AROUND * (1u32 << coarsest) as f32 / width as f32;
         tip.inside = inside.max(0.0).powi(2);
         tip.shift = [0, 1].map(|axis| OFF_RIGHT * texel.right[axis] + OFF_DOWN * self.hardness * texel.down[axis]);
-        if (1.0 - self.hardness) * 2.0 >= SOFT * texel.size() {
-            let (larger, smaller) = (self.line(at), next.map(|(next, part)| (self.line(next), part)));
-            let reach = smaller.map_or(larger.reach, |(smaller, _)| smaller.reach.max(larger.reach));
-            tip.reach = texel.spread().map(|spread| reach + spread);
-            tip.shown = Shown::Line { larger: &larger.strengths, smaller: smaller.map(|(line, part)| (&*line.strengths, part)), places: texel.places() };
-        }
         tip
     }
 }
@@ -238,8 +111,6 @@ enum Shown<'a> {
     Picture(&'a Gray),
     /// From a version and maybe the next smaller one, with how much of that is mixed in.
     Shrunk { larger: &'a Gray, smaller: Option<(&'a Gray, f32)>, places: [[f32; READINGS]; 2] },
-    /// The same for a round tip, by the distance from its middle.
-    Line { larger: &'a Strengths, smaller: Option<(&'a Strengths, f32)>, places: [[f32; READINGS]; 2] },
 }
 
 /// A tip for stamps on texels of one kind.
@@ -288,27 +159,6 @@ fn moved(from: f32, by: &[f32; READINGS]) -> [f32; READINGS] {
     places
 }
 
-/// Between the numbers of a line at several places, none of them after `FAR`.
-#[inline(always)]
-fn along(line: &Strengths, places: &[f32; READINGS]) -> [f32; READINGS] {
-    let mut found = [0.0; READINGS];
-    for k in 0..READINGS {
-        let before = (places[k] as usize).min(FAR);
-        found[k] = line[before] + (line[before + 1] - line[before]) * (places[k] - before as f32);
-    }
-    found
-}
-
-#[inline(always)]
-fn mixed(mut larger: [f32; READINGS], smaller: Option<([f32; READINGS], f32)>) -> f32 {
-    if let Some((smaller, part)) = smaller {
-        for k in 0..READINGS {
-            larger[k] += (smaller[k] - larger[k]) * part;
-        }
-    }
-    total(&larger)
-}
-
 impl SizedTip<'_> {
     /// How far to the sides, and up and down, the tip paints anything.
     pub fn reach(&self) -> [f32; 2] {
@@ -330,20 +180,16 @@ impl SizedTip<'_> {
             Shown::Square => 1.0,
             Shown::Picture(picture) => {
                 let (u, v) = on_picture();
-                picture.at(&[u], &[v])[0]
+                picture.at(u, v)
             }
             Shown::Shrunk { larger, smaller, places: [right, down] } => {
                 let (u, v) = on_picture();
                 let (u, v) = (moved(u, right), moved(v, down));
-                mixed(larger.at(&u, &v), smaller.map(|(smaller, part)| (smaller.at(&u, &v), part)))
-            }
-            Shown::Line { larger, smaller, places: [right, up] } => {
-                let mut far = [0.0; READINGS];
-                for k in 0..READINGS {
-                    let (x, y) = (x + right[k], y + up[k]);
-                    far[k] = ((x * x + y * y).sqrt() * (FAR as f32 / WIDEST)).min(FAR as f32);
+                let first = larger.total(&u, &v);
+                match smaller {
+                    Some((smaller, part)) => first + (smaller.total(&u, &v) - first) * part,
+                    None => first,
                 }
-                mixed(along(larger, &far), smaller.map(|(smaller, part)| (along(smaller, &far), part)))
             }
         }
     }
@@ -407,21 +253,5 @@ mod tests {
         let stripes = TipShape::of(&BrushTip::Picture { picture, hardness: 0.0, roundness: 1.0 });
         assert!((stripes.shown_on(&Texel::upright(0.25)).strength(0.1, 0.1) - 0.5).abs() < 1e-3);
         assert!((stripes.shown_on(&Texel::upright(0.0)).strength(1.0 / 64.0, 0.0) - 1.0).abs() < 1e-3);
-    }
-
-    #[test]
-    fn round_tips_are_the_same_read_along_a_line_or_all_around() {
-        for (hardness, size) in [(0.0, 0.049), (0.5, 0.024), (1.0, 0.1)] {
-            let texel = Texel::upright(size);
-            let round = Round::of(hardness, 1e-4, 1024);
-            let (picture, shown) = (round.drawn.shown_on(&texel), round.shown_on(&texel));
-            assert_eq!(matches!(shown.shown, Shown::Line { .. }), hardness < 1.0);
-            for place in -60..=60 {
-                let x = place as f32 / 50.0;
-                // The disc itself lies a hundredth of a texel further to the right and down.
-                let expected = picture.strength(x - 0.0085 * size, 0.3 + 0.01 * hardness * size);
-                assert!((expected - shown.strength(x, 0.3)).abs() < 1e-3, "{hardness} at {x}");
-            }
-        }
     }
 }

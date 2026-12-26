@@ -5,6 +5,7 @@
 //! strokes on the same model give the same bits on every platform.
 
 mod camera;
+mod gray;
 mod path;
 mod stamper;
 mod surface;
