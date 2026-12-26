@@ -293,3 +293,60 @@ fn a_tip_keeps_its_shape_on_every_side_of_a_cube() {
         assert!(painted.abs_diff(front) * 4 < front, "{side:?}: {painted} texels, {front} in front");
     }
 }
+
+/// Paints along each diagonal of a plate with a tip that is a thin upright line, and mirrors it.
+#[test]
+fn a_tip_can_follow_the_path_and_its_copies_mirror_it() {
+    let (mesh, _) = plane(64);
+    let line = (0..64 * 64).map(|i| if (i % 64u32).abs_diff(32) < 4 { 1.0 } else { 0.0 }).collect();
+    let line = crate::sculpt_b5_ext::BrushTextureStamp::new(64, 64, line);
+    let normal = [mesh.geom.nx[0], mesh.geom.ny[0], mesh.geom.nz[0]];
+    let flat: Vec<usize> = (0..3).filter(|&k| normal[k].abs() < 0.5).collect();
+    let across = [SymmetryFlags::X, SymmetryFlags::Y, SymmetryFlags::Z][flat[0]];
+    let place = |a: f32, b: f32| {
+        let mut at = [0.0; 3];
+        (at[flat[0]], at[flat[1]]) = (a, b);
+        at
+    };
+    for ahead in [place(1.0, 1.0), place(1.0, -1.0), place(-1.0, 0.0)] {
+        let mut stack = MaterialLayerStack::new(256, 256);
+        let layer = stack.add_paint_layer("Paint");
+        stack.sync_uv_gutter(&mesh);
+        stack.begin_paint_stroke(layer);
+        let at = place(0.5, 0.1);
+        let mut brush = brush(RED, 0.3);
+        brush.symmetry = across;
+        stack.brush_angle_rad = stack.path_angle(&mesh, at, ahead, 0.3);
+        stack.brush_alpha = Some(line.clone());
+        assert!(stack.paint_3d_material_ribbon(&mesh, layer, &[at], brush, None, 1.0, [0.0; 3], 1, 1, false) > 0);
+        stack.end_paint_stroke();
+        stack.evaluate_dirty();
+        let sideways = normalize3(cross3(ahead, normal));
+        let ahead = normalize3(ahead);
+        for mirror in [1.0, -1.0] {
+            let mut painted = |direction: [f32; 3]| {
+                let point = [0, 1, 2].map(|k| at[k] + direction[k] * 0.2);
+                let uv = uv_at(&mesh, place(point[flat[0]] * mirror, point[flat[1]]));
+                is(color(&mut stack, (uv[0] * 256.0) as u32, (uv[1] * 256.0) as u32), RED)
+            };
+            assert!(painted(ahead), "{ahead:?} is painted, mirrored {mirror}");
+            assert!(!painted(sideways), "beside {ahead:?} is free, mirrored {mirror}");
+        }
+    }
+}
+
+/// Where the texture shows a place on a flat mesh.
+fn uv_at(mesh: &Mesh, at: [f32; 3]) -> [f32; 2] {
+    let corners = mesh.attrs.get_vec2(AttrDomain::Corner, semantic::UV0);
+    let vertices = mesh.attrs.get_vec2(AttrDomain::Vertex, semantic::UV0);
+    for t in 0..mesh.geom.tri_count() {
+        let v: [usize; 3] = std::array::from_fn(|k| mesh.geom.tri_indices[t * 3 + k] as usize);
+        let [a, b, c] = v.map(|v| [mesh.geom.px[v], mesh.geom.py[v], mesh.geom.pz[v]]);
+        let (away, share) = crate::data_transfer::closest_point_on_triangle(at, a, b, c);
+        if away < 1e-9 {
+            let uv = |k: usize| corners.map_or_else(|| vertices.expect("UVs")[v[k]], |uvs| uvs[t * 3 + k]);
+            return std::array::from_fn(|axis| (0..3).map(|k| uv(k)[axis] * share[k]).sum());
+        }
+    }
+    panic!("{at:?} is not on the mesh");
+}

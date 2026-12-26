@@ -2552,6 +2552,15 @@ impl MaterialLayerStack {
         self.trim_history();
     }
 
+    /// The angle for `brush_angle_rad` that points the top of the tip along `ahead`. `at` is where the next dab goes.
+    /// The stroke's copies point along theirs with the same angle.
+    pub fn path_angle(&self, mesh: &Mesh, at: [f32; 3], ahead: [f32; 3], radius: f32) -> f32 {
+        let begun = self.stroke_anchors.first().copied();
+        let frame = begun.unwrap_or_else(|| stroke_frames(mesh, &[at], radius, SymmetryFlags::NONE, 1, 1)[0]);
+        let (across, along) = (dot3(ahead, frame.tangent), dot3(ahead, frame.bitangent));
+        if across == 0.0 && along == 0.0 { 0.0 } else { across.atan2(along) }
+    }
+
     /// Starts an atomic interactive paint or mask stroke on `layer_id` so every dab before `end_paint_stroke()`
     /// collapses into a single O(dirty) `MaterialUndoPatch`.
     pub fn begin_paint_stroke(&mut self, layer_id: u32) -> bool {
@@ -3161,20 +3170,14 @@ impl MaterialLayerStack {
         let pbvh_ref = (mesh.pbvh.valid && !mesh.pbvh.leaves.is_empty()).then_some(&mesh.pbvh);
         let reset_frames = stroke_anchors.len() != centers.len();
         if reset_frames {
-            stroke_anchors.clear();
+            stroke_anchors = stroke_frames(mesh, &centers, brush.radius, brush.symmetry, radial_count, radial_axis);
         }
         let mut total_hits = 0u32;
         let mut union_rect: Option<[u32; 4]> = None;
         for (ci, cpos) in centers.into_iter().enumerate() {
             // Capture an IMMUTABLE stroke-start tangent frame ONCE per symmetry copy so BrushAligned
             // NEVER drifts or slides during the same brushstroke / mouse-hold!
-            let anchor = if ci < stroke_anchors.len() {
-                stroke_anchors[ci]
-            } else {
-                let init = stroke_frame(&mesh.geom, bvh_ref, pbvh_ref, cpos, brush.radius);
-                stroke_anchors.push(init);
-                init
-            };
+            let anchor = stroke_anchors[ci];
             let (hits, rect) = rasterize_3d_dab_generic(
                 &mesh.geom,
                 &mesh.attrs,
@@ -3462,7 +3465,7 @@ impl MaterialLayerStack {
         let (copies, fronts) = brush_copies(mesh, points, r, brush.symmetry, sym_origin, radial_count, radial_axis, eff_front_face);
         let mut stroke_anchors = std::mem::take(&mut self.stroke_anchors);
         if stroke_anchors.len() != copies.len() {
-            stroke_anchors = stroke_frames(mesh, &copies, r);
+            stroke_anchors = stroke_frames(mesh, &first_points(&copies), r, brush.symmetry, radial_count, radial_axis);
         }
         let mut stroke_undo = self.stroke_undo.take_if(|undo| undo.layer_id == layer_id);
         let mut surface = std::mem::take(&mut self.surface);
@@ -6203,18 +6206,12 @@ impl MaterialLayerStack {
         let bvh_ref = mesh.ray_bvh.is_valid().then_some(&mesh.ray_bvh);
         let pbvh_ref = (mesh.pbvh.valid && !mesh.pbvh.leaves.is_empty()).then_some(&mesh.pbvh);
         if stroke_anchors.len() != centers.len() {
-            stroke_anchors.clear();
+            stroke_anchors = stroke_frames(mesh, &centers, radius, symmetry, radial_count, radial_axis);
         }
         let mut total_hits = 0u32;
         let mut union_rect: Option<[u32; 4]> = None;
         for (ci, cpos) in centers.into_iter().enumerate() {
-            let anchor = if ci < stroke_anchors.len() {
-                stroke_anchors[ci]
-            } else {
-                let init = stroke_frame(&mesh.geom, bvh_ref, pbvh_ref, cpos, radius);
-                stroke_anchors.push(init);
-                init
-            };
+            let anchor = stroke_anchors[ci];
             let (hits, rect) = rasterize_3d_dab_generic(
                 &mesh.geom,
                 &mesh.attrs,
@@ -6374,7 +6371,7 @@ impl MaterialLayerStack {
         let (copies, fronts) = brush_copies(mesh, points, r, symmetry, sym_origin, radial_count, radial_axis, front_face);
         let mut stroke_anchors = std::mem::take(&mut self.stroke_anchors);
         if stroke_anchors.len() != copies.len() {
-            stroke_anchors = stroke_frames(mesh, &copies, r);
+            stroke_anchors = stroke_frames(mesh, &first_points(&copies), r, symmetry, radial_count, radial_axis);
         }
         let tile_cols = self.dirty_tiles.cols;
         let Some((tv, full_dirty)) = self.open_mask(layer_id, target_value) else {
@@ -7327,6 +7324,37 @@ fn estimate_local_surface_normal(
     }
 }
 
+/// What symmetry does to a brush for each of its copies: the sine and cosine of a turn, and then the sign of each axis.
+fn symmetry_copies(symmetry: SymmetryFlags, radial_count: u32) -> Vec<(f32, f32, [f32; 3])> {
+    let mut copies = Vec::with_capacity(16);
+    let turns = radial_count.clamp(1, 16);
+    for turn in 0..turns {
+        let (sin, cos) = (turn as f32 * std::f32::consts::TAU / turns as f32).sin_cos();
+        let mut signs = vec![[1.0f32; 3]];
+        for (axis, flag) in [SymmetryFlags::X, SymmetryFlags::Y, SymmetryFlags::Z].into_iter().enumerate() {
+            if symmetry.0 & flag.0 != 0 {
+                for i in 0..signs.len() {
+                    let mut mirrored = signs[i];
+                    mirrored[axis] = -mirrored[axis];
+                    signs.push(mirrored);
+                }
+            }
+        }
+        copies.extend(signs.into_iter().map(|sign| (sin, cos, sign)));
+    }
+    copies
+}
+
+/// The direction `n` as one of the [`symmetry_copies`] has it.
+fn copied_direction((sin, cos, sign): (f32, f32, [f32; 3]), radial_axis: u32, n: [f32; 3]) -> [f32; 3] {
+    let turned = match radial_axis {
+        0 => [n[0], n[1] * cos - n[2] * sin, n[1] * sin + n[2] * cos],
+        2 => [n[0] * cos - n[1] * sin, n[0] * sin + n[1] * cos, n[2]],
+        _ => [n[0] * cos + n[2] * sin, n[1], -n[0] * sin + n[2] * cos],
+    };
+    normalize3([turned[0] * sign[0], turned[1] * sign[1], turned[2] * sign[2]])
+}
+
 /// The copies of a brush step that symmetry makes: the dab centers of each, and the direction its faces must look, if they must.
 #[allow(clippy::too_many_arguments)]
 fn brush_copies(
@@ -7339,28 +7367,7 @@ fn brush_copies(
     radial_axis: u32,
     front_face: Option<[f32; 3]>,
 ) -> (Vec<Vec<[f32; 3]>>, Vec<Option<[f32; 3]>>) {
-    let mut sym_xforms: Vec<(f32, f32, [f32; 3])> = Vec::with_capacity(16);
-    let rad_n = radial_count.clamp(1, 16);
-    for ri in 0..rad_n {
-        let ang = (ri as f32) * std::f32::consts::TAU / (rad_n as f32);
-        let (sa, ca) = ang.sin_cos();
-        let mut signs = vec![[1.0f32, 1.0, 1.0]];
-        if symmetry.0 & SymmetryFlags::X.0 != 0 {
-            let n = signs.len();
-            for i in 0..n { signs.push([-signs[i][0], signs[i][1], signs[i][2]]); }
-        }
-        if symmetry.0 & SymmetryFlags::Y.0 != 0 {
-            let n = signs.len();
-            for i in 0..n { signs.push([signs[i][0], -signs[i][1], signs[i][2]]); }
-        }
-        if symmetry.0 & SymmetryFlags::Z.0 != 0 {
-            let n = signs.len();
-            for i in 0..n { signs.push([signs[i][0], signs[i][1], -signs[i][2]]); }
-        }
-        for sgn in signs {
-            sym_xforms.push((sa, ca, sgn));
-        }
-    }
+    let sym_xforms = symmetry_copies(symmetry, radial_count);
     let ext = mesh.geom.aabb.extent();
     let aabb_center = mesh.geom.aabb.center();
     let bvh_ref = mesh.ray_bvh.is_valid().then_some(&mesh.ray_bvh);
@@ -7374,14 +7381,7 @@ fn brush_copies(
     let mut sym_groups: Vec<Vec<[f32; 3]>> = Vec::with_capacity(sym_xforms.len());
     let mut group_normals: Vec<Option<[f32; 3]>> = Vec::with_capacity(sym_xforms.len());
     for (xi, &(sa, ca, sgn)) in sym_xforms.iter().enumerate() {
-        let xform_dir = |n: [f32; 3]| -> [f32; 3] {
-            let rn = match radial_axis {
-                0 => [n[0], n[1] * ca - n[2] * sa, n[1] * sa + n[2] * ca],
-                2 => [n[0] * ca - n[1] * sa, n[0] * sa + n[1] * ca, n[2]],
-                _ => [n[0] * ca + n[2] * sa, n[1], -n[0] * sa + n[2] * ca],
-            };
-            normalize3([rn[0] * sgn[0], rn[1] * sgn[1], rn[2] * sgn[2]])
-        };
+        let xform_dir = |n: [f32; 3]| copied_direction((sa, ca, sgn), radial_axis, n);
         let proj_dir = proj_base_n.map(xform_dir);
         let mut pts = Vec::with_capacity(points.len());
         let mut last_hit_norm: Option<[f32; 3]> = None;
@@ -7421,7 +7421,7 @@ fn brush_copies(
         group_normals.push(gn);
     }
     // Radial copies must face along the surface they land on.
-    if rad_n > 1 && front_face.is_some() {
+    if radial_count > 1 && front_face.is_some() {
         for (points, normal) in sym_groups.iter().zip(&mut group_normals).skip(1).filter(|(_, normal)| normal.is_none()) {
             let local = estimate_local_surface_normal(&mesh.geom, bvh_ref, pbvh_ref, points[points.len() / 2], r);
             *normal = (dot3(local, local) > 0.25).then_some(local);
@@ -7528,11 +7528,33 @@ pub fn displace_mesh_from_heights(stacks: &[(Option<u32>, &MaterialLayerStack)],
     moved
 }
 
-/// The frame in which each copy of a brush starts its stroke.
-fn stroke_frames(mesh: &Mesh, copies: &[Vec<[f32; 3]>], radius: f32) -> Vec<StrokeAnchorFrame> {
+fn first_points(copies: &[Vec<[f32; 3]>]) -> Vec<[f32; 3]> {
+    copies.iter().map(|points| points[0]).collect()
+}
+
+/// The frame in which each copy of a brush starts its stroke at `starts`. The copies mirror and turn the frame of the first
+/// one, and with it the tip, and lay it on the surface where they start.
+fn stroke_frames(mesh: &Mesh, starts: &[[f32; 3]], radius: f32, symmetry: SymmetryFlags, radial_count: u32, radial_axis: u32) -> Vec<StrokeAnchorFrame> {
     let bvh = mesh.ray_bvh.is_valid().then_some(&mesh.ray_bvh);
     let pbvh = (mesh.pbvh.valid && !mesh.pbvh.leaves.is_empty()).then_some(&mesh.pbvh);
-    copies.iter().map(|points| stroke_frame(&mesh.geom, bvh, pbvh, points[0], radius)).collect()
+    let mut frames: Vec<StrokeAnchorFrame> = Vec::with_capacity(starts.len());
+    for (&start, copy) in starts.iter().zip(symmetry_copies(symmetry, radial_count)) {
+        let mut frame = stroke_frame(&mesh.geom, bvh, pbvh, start, radius);
+        if let Some(first) = frames.first() {
+            let normal = cross3(frame.tangent, frame.bitangent);
+            let up = copied_direction(copy, radial_axis, first.bitangent);
+            let side = copied_direction(copy, radial_axis, first.tangent);
+            let lean = dot3(up, normal);
+            let laid = std::array::from_fn(|k| up[k] - normal[k] * lean);
+            if dot3(laid, laid) > 1e-6 {
+                frame.bitangent = normalize3(laid);
+                let across = cross3(frame.bitangent, normal);
+                frame.tangent = if dot3(across, side) < 0.0 { across.map(|k| -k) } else { across };
+            }
+        }
+        frames.push(frame);
+    }
+    frames
 }
 
 fn init_anchor_frame(pos: [f32; 3], normal: [f32; 3]) -> StrokeAnchorFrame {
