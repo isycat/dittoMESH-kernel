@@ -2,10 +2,16 @@
 
 use super::{BrushTip, StrokePicture, smooth_step};
 use crate::steady_math::log2;
+use std::sync::OnceLock;
 
 const DIAGONAL: f32 = 1.4143;
 /// The round tip is at its full strength up to this distance from its edge.
 const FADE: f32 = 0.8;
+/// Goes a little over the edge of the round tip, where the texels of small ones do too.
+const ROUND_REACH: f32 = 1.1;
+/// How far around the middle of a texel the tip is read, and in how much larger a version than one that fits.
+const AROUND: f32 = 0.35;
+const AROUND_SIZE: f32 = 1.5;
 
 /// Brings half tones nearer to full strength.
 pub fn harden(value: f32, hardness: f32) -> f32 {
@@ -55,52 +61,132 @@ impl Gray {
     }
 }
 
+/// A picture, and smaller versions of it, each half as large as the one before.
+pub struct Drawn {
+    sizes: Vec<Gray>,
+    /// Below 1 it squeezes the height.
+    roundness: f32,
+}
+
+impl Drawn {
+    /// Whether a texel shows less than one pixel of the picture.
+    fn is_larger_than(&self, detail: f32) -> bool {
+        detail / 2.0 * self.sizes[0].width as f32 <= 1.0
+    }
+
+    fn strength(&self, x: f32, y: f32, detail: f32) -> f32 {
+        if self.is_larger_than(detail) {
+            return self.read(x, y, 0.0);
+        }
+        let pixels = detail / 2.0 * self.sizes[0].width as f32;
+        // Where it shrinks, a texel is the average of its middle and of four places around it.
+        let size = (log2(pixels) - AROUND_SIZE).clamp(0.0, (self.sizes.len() - 1) as f32);
+        let step = detail * AROUND;
+        let places = [(x, y), (x - step, y), (x + step, y), (x, y - step), (x, y + step)];
+        places.iter().map(|&(x, y)| self.read(x, y, size)).sum::<f32>() / places.len() as f32
+    }
+
+    /// Between the pixels and, for a `size` that isn't whole, between two of the versions.
+    fn read(&self, x: f32, y: f32, size: f32) -> f32 {
+        let (u, v) = ((x + 1.0) / 2.0, (1.0 - y / self.roundness) / 2.0);
+        let part = size.fract();
+        let value = self.sizes[size as usize].at(u, v);
+        if part == 0.0 { value } else { value + (self.sizes[size as usize + 1].at(u, v) - value) * part }
+    }
+}
+
+/// How strong a round tip is from its middle to its edge at one size. It is the same in every direction, so that shrinking it has to
+/// be worked out only once.
+type Slope = Box<[f32]>;
+
+const FAR: usize = 1024;
+const WIDEST: f32 = 1.5;
+/// Slopes are kept for sixteen sizes from one to its half, the largest first.
+const PER_HALVING: i32 = 16;
+const LARGEST: i32 = -12 * PER_HALVING;
+const SMALLEST: i32 = 8 * PER_HALVING;
+
+struct Slopes(Vec<OnceLock<Slope>>);
+
+impl Slopes {
+    fn of(&self, drawn: &Drawn, detail: f32) -> &[f32] {
+        let size = ((log2(detail) * PER_HALVING as f32 + 0.5).floor() as i32).clamp(LARGEST, SMALLEST);
+        self.0[(size - LARGEST) as usize].get_or_init(|| {
+            // Two to the power of this size, by roots that are the same on every platform.
+            let whole = size.div_euclid(PER_HALVING);
+            let mut fitting = if whole < 0 { 1.0 / (1u32 << -whole) as f32 } else { (1u32 << whole) as f32 };
+            let mut root = 2.0f32;
+            for bit in [8, 4, 2, 1] {
+                root = root.sqrt();
+                if size.rem_euclid(PER_HALVING) & bit != 0 {
+                    fitting *= root;
+                }
+            }
+            // Halfway between the axes and the diagonals.
+            let [across, up] = [0.92388, 0.38268];
+            let distance = |at: usize| at as f32 * WIDEST / FAR as f32;
+            (0..=FAR).map(|at| drawn.strength(distance(at) * across, distance(at) * up, fitting)).collect()
+        })
+    }
+}
+
 enum Shape {
-    Round(Gray),
+    Round(Drawn, Slopes),
     Square,
-    /// The picture, and smaller versions of it, each half as large as the one before.
-    Picture { sizes: Vec<Gray>, roundness: f32 },
+    Picture(Drawn),
 }
 
 /// A [`BrushTip`] ready to be stamped.
 pub struct TipShape(Shape);
 
+/// A tip for stamps of one size.
+pub enum SizedTip<'a> {
+    Slope(&'a [f32]),
+    Drawn(&'a Drawn, f32),
+    Square,
+}
+
 impl TipShape {
     pub fn of(tip: &BrushTip) -> Self {
         Self(match tip {
-            &BrushTip::Round { hardness, thinnest_rim, size } => Shape::Round(round(hardness, thinnest_rim, size as usize)),
+            &BrushTip::Round { hardness, thinnest_rim, size } => {
+                let slopes = (LARGEST..=SMALLEST).map(|_| OnceLock::new()).collect();
+                Shape::Round(Drawn { sizes: sizes_of(round(hardness, thinnest_rim, size as usize)), roundness: 1.0 }, Slopes(slopes))
+            }
             BrushTip::Square => Shape::Square,
             BrushTip::Picture { picture, hardness, roundness } => {
-                Shape::Picture { sizes: sizes_of(picture, *hardness), roundness: *roundness }
+                Shape::Picture(Drawn { sizes: sizes_of(gray_of(picture, *hardness)), roundness: *roundness })
             }
         })
     }
 
     /// How far the tip reaches from its middle, as a part of its half width.
     pub fn reach(&self) -> f32 {
-        match &self.0 {
-            // The reading between the pixels goes a little over the edge.
-            Shape::Round(drawn) => 1.0 + 2.0 / drawn.width as f32,
-            _ => DIAGONAL,
-        }
+        if matches!(self.0, Shape::Round(..)) { ROUND_REACH } else { DIAGONAL }
     }
 
-    /// How strongly the tip paints at a place between -1 and 1 on both of its axes, with `y` going up. `detail` is the size of
-    /// what one texel shows of it, in the same measure.
-    #[inline]
-    pub fn strength(&self, x: f32, y: f32, detail: f32) -> f32 {
+    /// The tip where one texel shows `detail` of it, in half widths.
+    pub fn at_detail(&self, detail: f32) -> SizedTip<'_> {
         match &self.0 {
-            Shape::Round(drawn) => drawn.at((x + 1.0) / 2.0, (1.0 - y) / 2.0),
-            Shape::Square => f32::from(u8::from(x.abs() <= 1.0 && y.abs() <= 1.0)),
-            Shape::Picture { sizes, roundness } => {
-                let high = y / roundness;
-                if x.abs() >= 1.0 || high.abs() >= 1.0 {
-                    return 0.0;
-                }
-                let pixels = detail / 2.0 * sizes[0].width as f32;
-                let size = if pixels <= 1.0 { 0 } else { ((log2(pixels) + 0.5).floor() as usize).min(sizes.len() - 1) };
-                sizes[size].at((x + 1.0) / 2.0, (1.0 - high) / 2.0)
+            Shape::Round(drawn, slopes) if !drawn.is_larger_than(detail) => SizedTip::Slope(slopes.of(drawn, detail)),
+            Shape::Round(drawn, _) | Shape::Picture(drawn) => SizedTip::Drawn(drawn, detail),
+            Shape::Square => SizedTip::Square,
+        }
+    }
+}
+
+impl SizedTip<'_> {
+    /// How strongly the tip paints at a place between -1 and 1 on both of its axes, with `y` going up.
+    #[inline]
+    pub fn strength(&self, x: f32, y: f32) -> f32 {
+        match self {
+            Self::Slope(slope) => {
+                let at = (x * x + y * y).sqrt() * (FAR as f32 / WIDEST);
+                let before = at as usize;
+                if before >= FAR { 0.0 } else { slope[before] + (slope[before + 1] - slope[before]) * (at - before as f32) }
             }
+            Self::Drawn(drawn, detail) => drawn.strength(x, y, *detail),
+            Self::Square => f32::from(u8::from(x.abs() <= 1.0 && y.abs() <= 1.0)),
         }
     }
 }
@@ -110,21 +196,22 @@ fn round(hardness: f32, thinnest_rim: f32, size: usize) -> Gray {
     let values = (0..size * size)
         .map(|at| {
             let (x, y) = (place(at % size), place(at / size));
-            let left = smooth_step((1.0 - (x * x + y * y).sqrt()) / FADE);
+            // The fading is kept in 16 bits.
+            let left = (smooth_step((1.0 - (x * x + y * y).sqrt()) / FADE) * 65535.0).round() / 65535.0;
             (left / (1.0 - hardness).max(thinnest_rim)).min(1.0)
         })
         .collect();
     Gray { width: size, height: size, values }
 }
 
-fn sizes_of(picture: &StrokePicture, hardness: f32) -> Vec<Gray> {
+fn gray_of(picture: &StrokePicture, hardness: f32) -> Gray {
     let (width, height) = (picture.width as usize, picture.height as usize);
     let values = (0..width * height).map(|pixel| harden(picture.gray(pixel) * picture.opacity(pixel), hardness)).collect();
-    let mut sizes = vec![Gray { width, height, values }];
-    while let Some(next) = sizes[sizes.len() - 1].half() {
-        sizes.push(next);
-    }
-    sizes
+    Gray { width, height, values }
+}
+
+fn sizes_of(largest: Gray) -> Vec<Gray> {
+    std::iter::successors(Some(largest), Gray::half).collect()
 }
 
 #[cfg(test)]
@@ -137,15 +224,23 @@ mod tests {
     fn the_round_tip_falls_off_smoothly() {
         let soft = TipShape::of(&BrushTip::round(0.0));
         for (distance, value) in [(0.2, 1.0), (0.3, 0.957), (0.4, 0.844), (0.6, 0.5), (0.8, 0.156), (0.9, 0.043)] {
-            assert!((soft.strength(distance, 0.0, 0.0) - value).abs() < 1e-3, "{distance}");
+            assert!((soft.at_detail(0.0).strength(distance, 0.0) - value).abs() < 1e-3, "{distance}");
         }
-        assert!((TipShape::of(&BrushTip::round(0.5)).strength(0.6, 0.0, 0.0) - 1.0).abs() < 2e-3);
+        assert!((TipShape::of(&BrushTip::round(0.5)).at_detail(0.0).strength(0.6, 0.0) - 1.0).abs() < 2e-3);
         let hard = TipShape::of(&BrushTip::round(1.0));
-        assert_eq!([hard.strength(0.0, 0.985, 0.0), hard.strength(0.0, 1.01, 0.0)], [1.0, 0.0]);
+        assert_eq!([hard.at_detail(0.0).strength(0.0, 0.985), hard.at_detail(0.0).strength(0.0, 1.01)], [1.0, 0.0]);
         // One version of the tip has a rim about 0.03 wide.
-        let rim = TipShape::of(&BrushTip::Round { hardness: 1.0, thinnest_rim: 5e-3, size: 512 });
-        assert_eq!(rim.strength(0.96, 0.0, 0.0), 1.0);
-        assert!((0.2..0.6).contains(&rim.strength(0.98, 0.0, 0.0)));
+        let rim = TipShape::of(&BrushTip::Round { hardness: 1.0, thinnest_rim: 5e-3, size: 1024 });
+        assert_eq!(rim.at_detail(0.0).strength(0.96, 0.0), 1.0);
+        assert!((0.2..0.6).contains(&rim.at_detail(0.0).strength(0.98, 0.0)));
+    }
+
+    #[test]
+    fn small_round_tips_stay_close_to_their_shape() {
+        let soft = TipShape::of(&BrushTip::round(0.0));
+        for (distance, value) in [(0.2, 1.0), (0.3, 0.957), (0.4, 0.844), (0.6, 0.5), (0.8, 0.156), (0.9, 0.043)] {
+            assert!((soft.at_detail(0.1).strength(distance, 0.0) - value).abs() < 6e-3, "{distance}");
+        }
     }
 
     #[test]
@@ -153,7 +248,7 @@ mod tests {
         let values = StoredValues::Float((0..64 * 64).map(|i| if i % 2 == 0 { 1.0 } else { 0.0 }).collect());
         let picture = Arc::new(StrokePicture { width: 64, height: 64, components: 1, srgb: false, values });
         let stripes = TipShape::of(&BrushTip::Picture { picture, hardness: 0.0, roundness: 1.0 });
-        assert!((stripes.strength(0.1, 0.1, 0.25) - 0.5).abs() < 1e-3);
-        assert!((stripes.strength(1.0 / 64.0, 0.0, 0.0) - 1.0).abs() < 1e-3);
+        assert!((stripes.at_detail(0.25).strength(0.1, 0.1) - 0.5).abs() < 1e-3);
+        assert!((stripes.at_detail(0.0).strength(1.0 / 64.0, 0.0) - 1.0).abs() < 1e-3);
     }
 }

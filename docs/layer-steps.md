@@ -29,7 +29,7 @@ step     kind · its number among the current steps · text name · visible · b
   kind 3, painted   on a mask · erases · has a material · channels · dabs · 14 f32
 run      erases · f32 opacity · brush · count · paint… · count · stroke…
 brush    tip · f32 size · size space · laying · f32 flow, spacing, rotation · follows the path · culls · f32 culling angle,
-         least size, least flow, start, jitter of size, flow, rotation, position · jitters nearby · jitters along the path
+         least size, least flow, depth slack, jitter of size, flow, rotation, position · jitters nearby · jitters along the path
 tip      0 · f32 hardness, thinnest rim · size, or 1 for a square, or 2 · picture · f32 hardness, roundness
 paint    plane · f32 opacity · 0 · 3 f32 color, or plane · f32 opacity · 1 · picture · f32 gain, bias
 stroke   seed · 0 = on the texture, 1 = in a view, 2 = with a mirror · matrices of 16 f32 (view, projection, mirror) ·
@@ -37,9 +37,10 @@ stroke   seed · 0 = on the texture, 1 = in a view, 2 = with a mirror · matrice
 plane    0 to 9 as in dm_mat_stack_set_layer_pixels · text name of a custom channel
 ```
 
-Size spaces are 0 the height of the view, 1 the model, 2 the side of the texture. Layings are 0 flat to the view, 1 flat on the
-surface, 2 flat on the texture, 3 wrapped along the surface. The 14 numbers of a painted stroke are radius, strength, hardness,
-red, green, blue, opacity, metallic, roughness, height, the glow in red, green and blue, and the value on a mask.
+Size spaces are 0 the height of the view, 1 the model, 2 the side of the texture. Layings are 0 flat to the view, 1 flat on
+the surface, 2 flat on the texture, 3 wrapped along the surface. Lengths, places and matrices are in the coordinates of the
+mesh. The 14 numbers of a painted stroke are radius, strength, hardness, red, green, blue, opacity, metallic, roughness,
+height, the glow in red, green and blue, and the value on a mask.
 
 Any step can be handed back as kind 2, which keeps its content by its number and costs nothing to read or paint. Of the numbers
 about a picture and about a painted stroke, only the 14 are taken; the others are there to be shown.

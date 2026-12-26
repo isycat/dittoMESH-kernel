@@ -97,6 +97,14 @@ impl StrokeCamera {
         surface.cast(near.map(|c| c as f32), way.map(|c| (c / length) as f32))
     }
 
+    /// The direction on the model from `place` to the eye.
+    pub fn towards_eye(&self, place: V3) -> V3 {
+        let place = place.map(f64::from);
+        let near = transform(&self.to_view, place).and_then(|seen| transform(&self.to_model, [seen[0], seen[1], -1.0]));
+        let way = near.map_or(self.back, |near| unit(std::array::from_fn(|k| (near[k] - place[k]) as f32)));
+        if dot(way, self.back) > 0.0 { way } else { self.back }
+    }
+
     /// How much of the model the view shows from top to bottom at the depth of `place`.
     pub fn height_at(&self, place: V3) -> f32 {
         let m = &self.to_view;

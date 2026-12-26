@@ -25,7 +25,7 @@ fn brush(size: f32) -> StrokeBrush {
         culling: None,
         least_size: 1.0,
         least_flow: 1.0,
-        start: 0.0,
+        depth_slack: 0.0,
         size_jitter: 0.0,
         flow_jitter: 0.0,
         rotation_jitter: 0.0,
