@@ -8,6 +8,7 @@ mod camera;
 mod path;
 mod stamper;
 mod surface;
+mod texel;
 mod tip;
 
 pub use camera::StrokeCamera;
@@ -172,7 +173,8 @@ pub struct StrokeBrush {
     /// The part of the size and of the flow that is left without any pressure.
     pub least_size: f32,
     pub least_flow: f32,
-    /// How deep a flat tip still paints at its full strength, as a length on the model.
+    /// How much less deep than they are places count, as a length on the model. It is taken 0.375 times, and once more where the surface
+    /// faces the stamp, less by the cosine where it turns away.
     pub depth_slack: f32,
     pub size_jitter: f32,
     pub flow_jitter: f32,

@@ -2,21 +2,23 @@
 
 use super::path::{Stamp, StampPose};
 use super::surface::PaintSurface;
+use super::texel::Texel;
 use super::{CULLING_EDGE, StoredValues, StrokeBrush, StrokePicture, TipLaying, TipShape, V3, add, dot, scaled, sub, unit};
 use crate::material_layers::tri_uvs_to_atlas_px;
 use crate::steady_math::srgb_to_linear;
 use crate::tiled_tex::TILE_TEXELS;
+use std::sync::OnceLock;
 
 const SIDE: usize = 64;
 /// Texels right on the edge between two triangles belong to both.
 const EDGE: f32 = 1e-3;
 const CLEARLY: f32 = 0.1;
-/// Everything painted lies this little bit off the middles of the texels, on textures of all sizes.
-const READ: [f32; 2] = [0.5 - 0.027, 0.5 + 0.02];
+/// Every place counts as this much of the brush's slack less deep where the surface stands upright to the stamp, and as all of it
+/// more where it faces it. But never more than the last number, in half widths.
+const SLACK_ON_EDGE: f32 = 0.375;
+const MOST_SLACK: f32 = 0.0093;
 /// How much a wrapped stamp closes in around the surface where that drops away.
 const CLOSING_IN: f32 = 0.9;
-const MAX_SAMPLES: usize = 8;
-const ROUNDING: f32 = 0.01;
 
 /// What a stroke has painted on the texels of one tile.
 pub struct TileAmounts {
@@ -36,6 +38,29 @@ pub struct Sampler<'a> {
     bias: f32,
     /// Linear light for the stored whole numbers of an sRGB picture.
     light: Vec<f32>,
+    /// Smaller versions of the picture, each half as large as the one before.
+    smaller: OnceLock<Vec<Smaller>>,
+}
+
+/// A picture that got smaller. The colors are multiplied by the opacity, which comes last.
+struct Smaller {
+    width: usize,
+    height: usize,
+    pixels: Vec<[f32; 4]>,
+}
+
+impl Smaller {
+    fn half(width: usize, height: usize, pixel: impl Fn(usize, usize) -> [f32; 4]) -> Self {
+        let (half_width, half_height) = (width / 2, height / 2);
+        let pixels = (0..half_width * half_height)
+            .map(|at| {
+                let (x, y) = (at % half_width * 2, at / half_width * 2);
+                let four = [pixel(x, y), pixel(x + 1, y), pixel(x, y + 1), pixel(x + 1, y + 1)];
+                std::array::from_fn(|k| (four[0][k] + four[1][k] + four[2][k] + four[3][k]) / 4.0)
+            })
+            .collect();
+        Self { width: half_width, height: half_height, pixels }
+    }
 }
 
 impl<'a> Sampler<'a> {
@@ -47,7 +72,7 @@ impl<'a> Sampler<'a> {
             _ => 0,
         };
         let light = (0..steps).map(|i| srgb_to_linear(i as f32 / (steps - 1) as f32)).collect();
-        Self { picture, is_gray, gain, bias, light }
+        Self { picture, is_gray, gain, bias, light, smaller: OnceLock::new() }
     }
 
     #[inline]
@@ -87,44 +112,67 @@ impl<'a> Sampler<'a> {
         mix(mix(color(x0, y0), color(x1, y0), fx), mix(color(x0, y1), color(x1, y1), fx), fy)
     }
 
-    /// The color and the opacity. Pixels that can't be seen don't count for the color.
-    fn sample(&self, u: f32, v: f32) -> (V3, f32) {
-        let (w, h) = (self.picture.width as i64, self.picture.height as i64);
+    /// A pixel with its color multiplied by its opacity, which comes last.
+    fn seen(&self, pixel: usize) -> [f32; 4] {
+        let opacity = self.picture.opacity(pixel);
+        let [r, g, b] = self.read(pixel);
+        [r * opacity, g * opacity, b * opacity, opacity]
+    }
+
+    fn smaller(&self) -> &[Smaller] {
+        self.smaller.get_or_init(|| {
+            let (width, height) = (self.picture.width as usize, self.picture.height as usize);
+            let mut versions: Vec<Smaller> = Vec::new();
+            for _ in 0..width.min(height).max(1).ilog2() {
+                versions.push(match versions.last() {
+                    None => Smaller::half(width, height, |x, y| self.seen(y * width + x)),
+                    Some(last) => Smaller::half(last.width, last.height, |x, y| last.pixels[y * last.width + x]),
+                });
+            }
+            versions
+        })
+    }
+
+    /// Adds what is between the pixels of a version to `sum`. The picture repeats.
+    fn add(&self, version: usize, u: f32, v: f32, share: f32, sum: &mut [f32; 4]) {
+        let smaller = version.checked_sub(1).map(|at| &self.smaller()[at]);
+        let (w, h) = smaller.map_or((self.picture.width as i64, self.picture.height as i64), |smaller| (smaller.width as i64, smaller.height as i64));
         let (x, y) = (u * w as f32 - 0.5, (1.0 - v) * h as f32 - 0.5);
         let (left, top) = (x.floor(), y.floor());
         let (fx, fy) = (x - left, y - top);
-        let (mut color, mut alpha) = ([0.0f32; 3], 0.0f32);
-        for (dx, dy, share) in [(0, 0, (1.0 - fx) * (1.0 - fy)), (1, 0, fx * (1.0 - fy)), (0, 1, (1.0 - fx) * fy), (1, 1, fx * fy)] {
-            if share <= 0.0 {
+        for (dx, dy, part) in [(0, 0, (1.0 - fx) * (1.0 - fy)), (1, 0, fx * (1.0 - fy)), (0, 1, (1.0 - fx) * fy), (1, 1, fx * fy)] {
+            let weight = share * part;
+            if weight <= 0.0 {
                 continue;
             }
             let pixel = ((top as i64 + dy).rem_euclid(h) * w + (left as i64 + dx).rem_euclid(w)) as usize;
-            let weight = share * self.picture.opacity(pixel);
-            color = add(color, scaled(self.read(pixel), weight));
-            alpha += weight;
+            let seen = smaller.map_or_else(|| self.seen(pixel), |smaller| smaller.pixels[pixel]);
+            *sum = std::array::from_fn(|k| sum[k] + seen[k] * weight);
         }
-        if alpha > 0.0 { (color.map(|c| c / alpha), alpha) } else { (color, alpha) }
     }
 
-    /// What a stamp of the picture shows at a place that counts like those of [`TipShape::at_detail`].
-    fn stamp(&self, x: f32, y: f32, detail: f32) -> (V3, f32) {
-        let (u, v, wide) = ((x + 1.0) / 2.0, (y + 1.0) / 2.0, detail / 2.0);
-        let count = |size: u32| ((wide * size as f32 - ROUNDING).ceil() as usize).clamp(1, MAX_SAMPLES);
-        let (columns, rows) = (count(self.picture.width), count(self.picture.height));
-        let (color, alpha) = if columns == 1 && rows == 1 {
-            self.sample(u, v)
-        } else {
-            let (mut sum, mut weight) = ([0.0f32; 3], 0.0f32);
-            for row in 0..rows {
-                for column in 0..columns {
-                    let along = |at: usize, of: usize| ((at as f32 + 0.5) / of as f32 - 0.5) * wide;
-                    let (color, alpha) = self.sample(u + along(column, columns), v + along(row, rows));
-                    sum = add(sum, scaled(color, alpha));
-                    weight += alpha;
+    /// What a stamp of the picture shows on a texel, whose middle is at a place that counts like those of [`SizedTip::strength`].
+    /// Pixels that can't be seen don't count for the color.
+    fn stamp(&self, x: f32, y: f32, texel: &Texel) -> (V3, f32) {
+        let (u, v) = ((x + 1.0) / 2.0, (y + 1.0) / 2.0);
+        let widest = self.picture.width.max(self.picture.height) as usize;
+        let mut sum = [0.0; 4];
+        if texel.shrinks(widest) {
+            let version = texel.version_of(widest).min(self.smaller().len() as f32);
+            let (larger, part) = (version as usize, version.fract());
+            let [right, up] = texel.places();
+            for (k, share) in Texel::SHARES.into_iter().enumerate() {
+                let (u, v) = (u + right[k] / 2.0, v + up[k] / 2.0);
+                self.add(larger, u, v, share * (1.0 - part), &mut sum);
+                if part > 0.0 {
+                    self.add(larger + 1, u, v, share * part, &mut sum);
                 }
             }
-            (if weight > 0.0 { sum.map(|c| c / weight) } else { [0.0; 3] }, weight / (columns * rows) as f32)
-        };
+        } else {
+            self.add(0, u, v, 1.0, &mut sum);
+        }
+        let [r, g, b, alpha] = sum;
+        let color = if alpha > 0.0 { [r / alpha, g / alpha, b / alpha] } else { [0.0; 3] };
         (color.map(|c| c * self.gain + self.bias), alpha)
     }
 }
@@ -141,6 +189,7 @@ struct Unwrapped {
     c: [f32; 2],
     /// By how much a triangle may miss the middle of a texel that it still touches.
     loose: [f32; 3],
+    flat: V3,
     normal: V3,
     normal_across: V3,
     normal_up: V3,
@@ -180,6 +229,7 @@ impl Unwrapped {
             b: weight_b,
             c: weight_c,
             loose: [half([weight_b[0] + weight_c[0], weight_b[1] + weight_c[1]]), half(weight_b), half(weight_c)],
+            flat,
             normal: corners[0],
             normal_across: change(0),
             normal_up: change(1),
@@ -272,7 +322,7 @@ struct OnTip {
     start: V3,
     across: V3,
     up: V3,
-    detail: f32,
+    texel: Texel,
     is_wrapped: bool,
     slack: f32,
 }
@@ -281,13 +331,14 @@ impl OnTip {
     fn of(at: &Stamp, triangle: &Unwrapped) -> Self {
         let to_tip = |way: V3| scaled([dot(way, at.pose.right), dot(way, at.pose.up), dot(way, at.pose.normal)], 1.0 / at.radius);
         let (across, up) = (to_tip(triangle.across), to_tip(triangle.up));
-        let detail = ((across[0] * across[0] + across[1] * across[1] + up[0] * up[0] + up[1] * up[1]) / 2.0).sqrt();
-        Self { start: to_tip(sub(triangle.start, at.center)), across, up, detail, is_wrapped: at.laying == TipLaying::Wrapped, slack: at.slack }
+        let faces = at.pose.facing(triangle.flat).max(0.0);
+        let slack = MOST_SLACK.min(at.slack * (SLACK_ON_EDGE + faces));
+        Self { start: to_tip(sub(triangle.start, at.center)), across, up, texel: Texel::of(across, up), is_wrapped: at.laying == TipLaying::Wrapped, slack }
     }
 
     /// How far from its plane the tip paints anything.
     fn deepest(&self) -> f32 {
-        if self.is_wrapped { 1.0 } else { 1.0 + self.slack }
+        1.0 + self.slack
     }
 
     /// Whether any texel around the triangle may come as near as `limit` on one of the axes of the tip.
@@ -306,7 +357,7 @@ impl OnTip {
     fn strips(&self, reach: [f32; 2], triangle: &Unwrapped) -> [Strip; 3] {
         let limits = [reach[0], reach[1], self.deepest()];
         std::array::from_fn(|k| {
-            let start = self.start[k] + READ[0] * self.across[k] + READ[1] * self.up[k];
+            let start = self.start[k] + 0.5 * self.across[k] + 0.5 * self.up[k];
             Strip::of(start, [self.across[k], self.up[k]], [-limits[k], limits[k]], triangle)
         })
     }
@@ -314,11 +365,11 @@ impl OnTip {
     /// The place on the tip, and how much of the tip's strength is left there.
     #[inline]
     fn place(&self, x: i32, y: i32) -> (f32, f32, f32) {
-        let (cx, cy) = (x as f32 + READ[0], y as f32 + READ[1]);
+        let (cx, cy) = (x as f32 + 0.5, y as f32 + 0.5);
         let [x, y, z]: V3 = std::array::from_fn(|k| self.start[k] + cx * self.across[k] + cy * self.up[k]);
-        let deep = z.abs();
+        let deep = (z.abs() - self.slack).max(0.0);
         if !self.is_wrapped {
-            return (x, y, (1.0 + self.slack - deep).min(1.0));
+            return (x, y, 1.0 - deep);
         }
         if deep >= 1.0 {
             return (x, y, 0.0);
@@ -437,16 +488,17 @@ impl<'a> Stamper<'a> {
         let reach = at.radius * tip.reach();
         // With several UDIM tiles, the stroke is on the first one.
         let (w, h) = ((self.size.0 / self.udims.0) as f32, (self.size.1 / self.udims.1) as f32);
-        let detail = 1.0 / (at.radius * w.min(h));
-        let tip = tip.at_detail(detail);
+        let on_tip = |way: V3| [dot(way, at.pose.right) / at.radius, dot(way, at.pose.up) / at.radius, 0.0];
+        let texel = Texel::of(on_tip([1.0 / w, 0.0, 0.0]), on_tip([0.0, 1.0 / h, 0.0]));
+        let tip = tip.shown_on(&texel);
         let from_to = |k: usize, size: f32| ((at.center[k] - reach) * size).floor() as i32..=((at.center[k] + reach) * size).ceil() as i32;
         for y in from_to(1, h) {
             for x in from_to(0, w) {
-                let Some(texel) = self.texel(x, y).filter(|&(x, y)| picture.is_some() || !self.is_full(x, y)) else { continue };
-                let away = sub([(x as f32 + READ[0]) / w, (y as f32 + READ[1]) / h, 0.0], at.center);
-                let (tip_x, tip_y) = (dot(away, at.pose.right) / at.radius, dot(away, at.pose.up) / at.radius);
+                let Some(place) = self.texel(x, y).filter(|&(x, y)| picture.is_some() || !self.is_full(x, y)) else { continue };
+                let away = sub([(x as f32 + 0.5) / w, (y as f32 + 0.5) / h, 0.0], at.center);
+                let [tip_x, tip_y, _] = on_tip(away);
                 let strength = tip.strength(tip_x, tip_y) * at.strength;
-                self.paint(texel, strength, picture.map(|picture| (picture, tip_x, tip_y, detail)));
+                self.paint(place, strength, picture.map(|picture| (picture, tip_x, tip_y, &texel)));
             }
         }
     }
@@ -470,7 +522,7 @@ impl<'a> Stamper<'a> {
         if !on_tip.may_reach(2, on_tip.deepest(), triangle) {
             return;
         }
-        let tip = tip.at_detail(on_tip.detail);
+        let tip = tip.shown_on(&on_tip.texel);
         let sides = tip.reach();
         if !(on_tip.may_reach(0, sides[0], triangle) && on_tip.may_reach(1, sides[1], triangle)) {
             return;
@@ -488,7 +540,7 @@ impl<'a> Stamper<'a> {
             let left = left * share;
             if left > 0.0 {
                 let strength = tip.strength(tip_x, tip_y) * at.strength * left;
-                self.paint(texel, strength, picture.map(|picture| (picture, tip_x, tip_y, on_tip.detail)));
+                self.paint(texel, strength, picture.map(|picture| (picture, tip_x, tip_y, &on_tip.texel)));
             }
         });
     }
@@ -501,7 +553,7 @@ impl<'a> Stamper<'a> {
 
     /// Neighbouring triangles share the texels between them, so each counts once for a stamp.
     #[inline]
-    fn paint(&mut self, (x, y): (usize, usize), strength: f32, picture: Option<(&Sampler, f32, f32, f32)>) {
+    fn paint(&mut self, (x, y): (usize, usize), strength: f32, picture: Option<(&Sampler, f32, f32, &Texel)>) {
         if strength.is_nan() || strength <= 0.0 {
             return;
         }
@@ -511,7 +563,7 @@ impl<'a> Stamper<'a> {
         if texels.as_ref().is_some_and(|texels| texels.last_stamp[at] == self.stamp) {
             return;
         }
-        let (color, alpha) = picture.map_or(([0.0; 3], 1.0), |(picture, x, y, detail)| picture.stamp(x, y, detail));
+        let (color, alpha) = picture.map_or(([0.0; 3], 1.0), |(picture, x, y, texel)| picture.stamp(x, y, texel));
         let amount = strength * alpha;
         if amount.is_nan() || amount <= 0.0 {
             return;

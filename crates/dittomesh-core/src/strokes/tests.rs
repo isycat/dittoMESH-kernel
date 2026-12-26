@@ -366,7 +366,7 @@ fn no_texel_that_a_stamp_can_paint_is_left_out() {
         stamps_of(&Ground::Model { surface: &surface, camera }, &brush, &stroke, |stamp| {
             for triangle in &owned.triangles {
                 let on_tip = OnTip::of(&stamp, triangle);
-                let tip = tip.at_detail(on_tip.detail);
+                let tip = tip.shown_on(&on_tip.texel);
                 let mut visited = std::collections::HashSet::new();
                 triangle.each_texel(everywhere.0, everywhere.1, &on_tip.strips(tip.reach(), triangle), |x, y, _| {
                     visited.insert((x, y));
@@ -383,4 +383,22 @@ fn no_texel_that_a_stamp_can_paint_is_left_out() {
         });
     }
     assert!(painted > 10_000, "{painted}");
+}
+
+#[test]
+fn pictures_are_read_in_eight_places_around_the_texel() {
+    // The brightness of each pixel tells its place, so that the average of the places comes out.
+    let values = StoredValues::Bits8((0..64 * 64).map(|i| (i % 64 + 3 * (i / 64)) as u8).collect());
+    let slope = StrokePicture { width: 64, height: 64, components: 1, srgb: false, values };
+    let sampler = Sampler::of(&slope, true, 1.0, 0.0);
+    let brightness = |texel: Texel| {
+        let ([value, ..], alpha) = sampler.stamp(0.0, 0.0, &texel);
+        close(1.0, alpha, 1e-5);
+        value * 255.0
+    };
+    let middle = 31.5 * 4.0;
+    close(middle, brightness(Texel::upright(1.01 / 32.0)), 1e-3);
+    // Without the lower right corner, the average lies a 48th of a texel to the upper left.
+    close(middle - 4.0 * 6.0 / 48.0, brightness(Texel::upright(6.0 / 32.0)), 1e-3);
+    close(middle + 2.0 * 6.0 / 48.0, brightness(Texel { right: [0.0, 6.0 / 32.0], down: [6.0 / 32.0, 0.0] }), 1e-3);
 }

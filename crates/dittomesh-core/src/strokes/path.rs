@@ -8,8 +8,6 @@ use crate::steady_math::{HALF_TURN, cos, ln, sin_cos};
 const MAX_STAMPS: usize = 200_000;
 /// The least way between two stamps, in parts of the size of the model.
 const SHORTEST_WAY: f32 = 1e-7;
-/// Flat stamps are at their full strength no deeper than this, in half widths.
-const DEEPEST_SLACK: f32 = 0.0093;
 /// The least way between two stamps, as a part of the usual one, so that the smallest stamps don't hold up the stroke.
 const SHORTEST_STEP: f32 = 1e-3;
 /// Where there is no surface or no pressure for a stamp, the next try is this much of the view further.
@@ -160,7 +158,7 @@ pub struct Stamp {
     pub radius: f32,
     pub strength: f32,
     pub laying: TipLaying,
-    /// How deep a flat stamp is at its full strength, in half widths of it.
+    /// The brush's slack in depth, in half widths of the stamp.
     pub slack: f32,
 }
 
@@ -394,7 +392,7 @@ impl<F: FnMut(Stamp)> Walker<'_, F> {
         }
         if self.brush.laying != TipLaying::Texture {
             let pose = if self.brush.laying == TipLaying::View { along_view(pose, self.ground.towards_eye(hit.position)) } else { pose };
-            return Some(Stamp { center, pose, radius, strength, laying: self.brush.laying, slack: DEEPEST_SLACK.min(self.brush.depth_slack / radius) });
+            return Some(Stamp { center, pose, radius, strength, laying: self.brush.laying, slack: self.brush.depth_slack / radius });
         }
         // From the model onto the texture, where the tip stands upright.
         let scale = hit.texture_scale;
