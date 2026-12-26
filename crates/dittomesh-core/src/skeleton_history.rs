@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use crate::rigging::{Bone, BoneCollection, CorrectiveShapeDriver, Skeleton};
+use crate::rigging::{Bone, BoneCollection, CorrectiveShapeDriver, RigAction, Skeleton};
 
 /// One state of a skeleton. Bones that did not change since the state before are shared with it.
 #[derive(Debug)]
@@ -11,6 +11,7 @@ struct SkeletonState {
     bones: Vec<Arc<Bone>>,
     collections: Vec<BoneCollection>,
     drivers: Vec<CorrectiveShapeDriver>,
+    actions: Vec<Arc<RigAction>>,
 }
 
 impl SkeletonState {
@@ -29,6 +30,7 @@ impl SkeletonState {
             bones,
             collections: skeleton.collections.clone(),
             drivers: skeleton.drivers.clone(),
+            actions: skeleton.actions.clone(),
         }
     }
 
@@ -38,6 +40,8 @@ impl SkeletonState {
             && self.bones.iter().zip(&skeleton.bones).all(|(kept, bone)| **kept == *bone)
             && self.collections == skeleton.collections
             && self.drivers == skeleton.drivers
+            && self.actions.len() == skeleton.actions.len()
+            && self.actions.iter().zip(&skeleton.actions).all(|(kept, clip)| Arc::ptr_eq(kept, clip) || kept == clip)
     }
 
     fn skeleton(&self) -> Skeleton {
@@ -46,6 +50,7 @@ impl SkeletonState {
             bones: self.bones.iter().map(|bone| (**bone).clone()).collect(),
             collections: self.collections.clone(),
             drivers: self.drivers.clone(),
+            actions: self.actions.clone(),
         }
     }
 }
@@ -87,12 +92,17 @@ impl SkeletonHistory {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rigging::RollRecalcMode;
+    use crate::rigging::{KeyframeInterp, RollRecalcMode};
 
     fn arm() -> Skeleton {
         let mut skeleton = Skeleton::new("Rig");
         let root = skeleton.add_bone("Root", None, [0.0; 3], [0.0, 1.0, 0.0], 0.0);
-        skeleton.add_bone("Arm.L", Some(root), [0.0, 1.0, 0.0], [1.0, 1.5, 0.0], 0.3);
+        let arm = skeleton.add_bone("Arm.L", Some(root), [0.0, 1.0, 0.0], [1.0, 1.5, 0.0], 0.3);
+        let mut wave = RigAction::new("Wave");
+        for bone in [root, arm] {
+            wave.add_keyframe(1.0, bone, [0.0; 3], [0.0, 0.6, 0.0, 0.8], [1.0; 3], KeyframeInterp::Linear);
+        }
+        skeleton.actions.push(Arc::new(wave));
         skeleton
     }
 
@@ -100,13 +110,14 @@ mod tests {
     fn every_edit_is_undone_and_redone() {
         let mut skeleton = arm();
         let mut history = SkeletonHistory::new(&skeleton);
-        let edits: [fn(&mut Skeleton); 6] = [
+        let edits: [fn(&mut Skeleton); 7] = [
             |s| assert_eq!(s.subdivide_bone(0, 1).len(), 2),
             |s| assert_eq!(s.symmetrize_x(), 1),
             |s| assert!(s.recalculate_roll(RollRecalcMode::GlobalPosX, [0.0; 3]) > 0),
             |s| s.bones[1].pose_rotation = [0.6, 0.0, 0.0, 0.8],
             |s| assert!(s.rename_bone(0, "Hip")),
             |s| assert!(s.delete_bone(1)),
+            |s| s.actions.clear(),
         ];
         let mut seen = vec![(history.position(&skeleton), skeleton.clone())];
         for edit in edits {

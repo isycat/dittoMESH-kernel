@@ -8,16 +8,20 @@
 //!   `LayerElementNormal`, `LayerElementUV`) + `Model::LimbNode` Skeleton hierarchy!
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use crate::attr::{AttrColumn, AttrDomain, semantic};
 use crate::image_io;
 use crate::material_graph::{PbrTextureSet, Tex2D, srgb_to_linear};
 use crate::material_layers::{MaterialLayerStack, SlotMaps};
-use crate::rigging::{BoneKeyframe, KeyframeInterp, RigAction, Skeleton};
+use crate::rigging::{RigAction, Skeleton};
 use crate::scene::Mesh;
 
+mod clip_keys;
+mod fbx_clips;
 mod fbx_text;
 mod fbx_write;
+mod gltf_clips;
 mod gltf_graph;
 mod gltf_materials;
 mod gltf_read;
@@ -27,6 +31,8 @@ mod parts;
 mod surface;
 mod usd_read;
 #[cfg(test)]
+mod clip_tests;
+#[cfg(test)]
 mod exchange_tests;
 
 pub use fbx_write::{export_fbx_ascii, export_fbx_binary};
@@ -35,12 +41,11 @@ pub use materialx_files::{MaterialFile, export_material_file};
 pub use parts::ImportedPart;
 pub use usd_read::import_usda;
 
-/// Full imported/exported 3D scene bundle (Mesh + optional Skeleton + Animation Clips + Material Names + PBR Textures).
+/// Full imported/exported 3D scene bundle (Mesh + optional Skeleton with its Animation Clips + Material Names + PBR Textures).
 #[derive(Debug, Clone)]
 pub struct SceneAsset {
     pub mesh: Mesh,
     pub skeleton: Option<Skeleton>,
-    pub actions: Vec<RigAction>,
     pub material_names: Vec<String>,
     pub pbr_textures: Option<PbrTextureSet>,
 }
@@ -422,8 +427,22 @@ pub fn exported_skeleton(mesh: &Mesh, skeleton: &Skeleton) -> Option<Skeleton> {
     Some(posed)
 }
 
+/// The mesh and the bones for a file that has clips: the mesh as it is at rest, and the bones with their clips and the pose
+/// that they have now. None when the skeleton has no clips or nothing binds the mesh to it.
+pub fn exported_clips(mesh: &Mesh, skeleton: &Skeleton) -> Option<(Mesh, Skeleton)> {
+    if skeleton.actions.is_empty() {
+        return None;
+    }
+    let (bones, _) = crate::skin_rest::influences(&mesh.attrs, mesh.geom.vertex_count())?;
+    if crate::skin::max_bone_index(bones) >= skeleton.bones.len() {
+        return None;
+    }
+    Some((mesh.at_rest()?, skeleton.clone()))
+}
+
 /// Exports a full **glTF 2.0 `.glb`** containing Mesh (`POSITION`, `NORMAL`, `TANGENT`, `TEXCOORD_0`, `COLOR_0`,
-/// `JOINTS_0`, `WEIGHTS_0`), optional **`Skeleton` hierarchy + Inverse Bind Matrices**, and **`RigAction` animations**!
+/// `JOINTS_0`, `WEIGHTS_0`), optional **`Skeleton` hierarchy + Inverse Bind Matrices**, and its clips, with those of `actions`
+/// after them. `mesh` is the shape at rest, and the nodes have the pose of the skeleton.
 pub fn export_glb_scene(mesh: &Mesh, skeleton: Option<&Skeleton>, actions: &[RigAction]) -> Vec<u8> {
     export_glb_scene_with_pbr(mesh, skeleton, actions, None, false)
 }
@@ -579,13 +598,10 @@ fn write_glb(mesh: &Mesh, skeleton: Option<&Skeleton>, actions: &[RigAction], ma
                     scene_roots.push(base_node + bi);
                 }
             }
-            for (bi, b) in skel.bones.iter().enumerate() {
-                let rel_pos = if let Some(p) = b.parent {
-                    let ph = skel.bones[p as usize].head;
-                    [b.head[0] - ph[0], b.head[1] - ph[1], b.head[2] - ph[2]]
-                } else {
-                    b.head
-                };
+            // The nodes show the bones as they are posed, and so do the ends of the bones, which glTF doesn't know.
+            let mut posed = Skeleton { bones: skel.bones.clone(), ..Skeleton::default() };
+            posed.apply_pose_as_rest();
+            for (bi, b) in posed.bones.iter().enumerate() {
                 let ch_str = if children[bi].is_empty() {
                     String::new()
                 } else {
@@ -593,23 +609,17 @@ fn write_glb(mesh: &Mesh, skeleton: Option<&Skeleton>, actions: &[RigAction], ma
                     format!(",\"children\":[{}]", list.join(","))
                 };
                 nodes.push(format!(
-                    "{{\"name\":\"{}\",\"translation\":[{},{},{}],\"extras\":{{\"tail\":[{},{},{}],\"roll\":{}}}{ch_str}}}",
+                    "{{\"name\":\"{}\",{},\"extras\":{{\"tail\":[{},{},{}],\"roll\":{}}}{ch_str}}}",
                     json_escape(&b.name),
-                    rel_pos[0], rel_pos[1], rel_pos[2],
+                    gltf_clips::node_place(skel, bi),
                     b.tail[0], b.tail[1], b.tail[2],
                     b.roll
                 ));
             }
-            // Inverse Bind Matrices (column-major 4x4 translation = -head)
             let mut ibm_bytes = Vec::with_capacity(nb * 64);
             for b in &skel.bones {
-                let m: [f32; 16] = [
-                    1.0, 0.0, 0.0, 0.0,
-                    0.0, 1.0, 0.0, 0.0,
-                    0.0, 0.0, 1.0, 0.0,
-                    -b.head[0], -b.head[1], -b.head[2], 1.0,
-                ];
-                for val in m { ibm_bytes.extend_from_slice(&val.to_le_bytes()); }
+                let bind = clip_keys::matrix_of(&b.rest_transform().inverse());
+                for val in bind { ibm_bytes.extend_from_slice(&(val as f32).to_le_bytes()); }
             }
             let bv_ibm = push_bv(&mut bin, &mut bvs, &ibm_bytes, None);
             let acc_ibm = accs.len();
@@ -617,66 +627,8 @@ fn write_glb(mesh: &Mesh, skeleton: Option<&Skeleton>, actions: &[RigAction], ma
             let j_list: Vec<String> = (0..nb).map(|i| (base_node + i).to_string()).collect();
             skins_json = format!(",\"skins\":[{{\"name\":\"{}\",\"inverseBindMatrices\":{acc_ibm},\"joints\":[{}]}}]", json_escape(&skel.name), j_list.join(","));
 
-            // Serialize RigActions as glTF `animations`!
-            if !actions.is_empty() {
-                let mut anim_entries = Vec::new();
-                for act in actions {
-                    let mut channels = Vec::new();
-                    let mut samplers = Vec::new();
-                    // Group flat RigAction keyframes by bone_id for glTF channels
-                    let mut grouped: BTreeMap<u16, Vec<&BoneKeyframe>> = BTreeMap::new();
-                    for kf in &act.keyframes {
-                        grouped.entry(kf.bone_id).or_default().push(kf);
-                    }
-                    for (bone_idx, kfs) in grouped {
-                        if (bone_idx as usize) >= nb || kfs.is_empty() { continue; }
-                        let mut tb = Vec::with_capacity(kfs.len() * 4);
-                        let mut rb = Vec::with_capacity(kfs.len() * 16);
-                        let mut trb = Vec::with_capacity(kfs.len() * 12);
-                        let (mut tmin, mut tmax) = (f32::INFINITY, f32::NEG_INFINITY);
-                        let rest_rel = if let Some(p) = skel.bones[bone_idx as usize].parent {
-                            let ph = skel.bones[p as usize].head;
-                            let h = skel.bones[bone_idx as usize].head;
-                            [h[0] - ph[0], h[1] - ph[1], h[2] - ph[2]]
-                        } else {
-                            skel.bones[bone_idx as usize].head
-                        };
-                        for kf in &kfs {
-                            let sec = kf.time;
-                            tmin = tmin.min(sec); tmax = tmax.max(sec);
-                            tb.extend_from_slice(&sec.to_le_bytes());
-                            for c in kf.rotation { rb.extend_from_slice(&c.to_le_bytes()); }
-                            for k in 0..3 { trb.extend_from_slice(&(rest_rel[k] + kf.location[k]).to_le_bytes()); }
-                        }
-                        let bv_t = push_bv(&mut bin, &mut bvs, &tb, None);
-                        let acc_t = accs.len();
-                        accs.push(format!("{{\"bufferView\":{bv_t},\"componentType\":5126,\"count\":{},\"type\":\"SCALAR\",\"min\":[{tmin}],\"max\":[{tmax}]}}", kfs.len()));
-
-                        let bv_r = push_bv(&mut bin, &mut bvs, &rb, None);
-                        let acc_r = accs.len();
-                        accs.push(format!("{{\"bufferView\":{bv_r},\"componentType\":5126,\"count\":{},\"type\":\"VEC4\"}}", kfs.len()));
-                        let samp_r = samplers.len();
-                        samplers.push(format!("{{\"input\":{acc_t},\"interpolation\":\"LINEAR\",\"output\":{acc_r}}}"));
-                        channels.push(format!("{{\"sampler\":{samp_r},\"target\":{{\"node\":{},\"path\":\"rotation\"}}}}", base_node + bone_idx as usize));
-
-                        let bv_tr = push_bv(&mut bin, &mut bvs, &trb, None);
-                        let acc_tr = accs.len();
-                        accs.push(format!("{{\"bufferView\":{bv_tr},\"componentType\":5126,\"count\":{},\"type\":\"VEC3\"}}", kfs.len()));
-                        let samp_tr = samplers.len();
-                        samplers.push(format!("{{\"input\":{acc_t},\"interpolation\":\"LINEAR\",\"output\":{acc_tr}}}"));
-                        channels.push(format!("{{\"sampler\":{samp_tr},\"target\":{{\"node\":{},\"path\":\"translation\"}}}}", base_node + bone_idx as usize));
-                    }
-                    if !channels.is_empty() {
-                        anim_entries.push(format!(
-                            "{{\"name\":\"{}\",\"channels\":[{}],\"samplers\":[{}]}}",
-                            json_escape(&act.name), channels.join(","), samplers.join(",")
-                        ));
-                    }
-                }
-                if !anim_entries.is_empty() {
-                    anims_json = format!(",\"animations\":[{}]", anim_entries.join(","));
-                }
-            }
+            let clips: Vec<&RigAction> = skel.actions.iter().map(Arc::as_ref).chain(actions).collect();
+            anims_json = gltf_clips::write(skel, &clips, base_node, &mut bin, &mut bvs, &mut accs);
         } else {
             nodes.push(format!("{{\"name\":\"{}\",\"mesh\":0}}", json_escape(&mesh.name)));
         }
@@ -727,7 +679,7 @@ fn write_glb(mesh: &Mesh, skeleton: Option<&Skeleton>, actions: &[RigAction], ma
     glb
 }
 
-/// Imports a full **glTF 2.0 `.glb`** binary into `SceneAsset { mesh, skeleton, actions }`!
+/// Imports a full **glTF 2.0 `.glb`** binary, with the animations of its joints as clips of the skeleton.
 pub fn import_glb_scene(bytes: &[u8]) -> Result<SceneAsset, String> {
     read_glb(bytes, true)
 }
@@ -766,80 +718,10 @@ fn read_glb(bytes: &[u8], decode: bool) -> Result<SceneAsset, String> {
     let rig = gltf_read::Rig::read(&root, &nodes, &data);
     let mut mesh = gltf_read::read_mesh(&root, &nodes, rig.as_ref(), &data)?;
     mesh.imported_materials = imported_materials::of_gltf(&root, bin);
-    let read_f32s = |acc_idx: usize, comps: usize| data.floats(acc_idx, comps);
-    let mut actions = Vec::new();
-    let (skeleton, node_to_bone, bone_rest_rel) = match rig {
-        Some(rig) => (Some(rig.skeleton), rig.bone_of_node, rig.rest),
-        None => (None, BTreeMap::new(), Vec::new()),
-    };
-
-    if let Some(anims) = root.get("animations").and_then(Json::as_arr) {
-        for an in anims {
-            let aname = an.get("name").and_then(Json::as_str).unwrap_or("Action");
-            let mut act = RigAction::new(aname);
-            let samplers = an.get("samplers").and_then(Json::as_arr).unwrap_or(&[]);
-            let channels = an.get("channels").and_then(Json::as_arr).unwrap_or(&[]);
-            // Collect per-bone keyframes keyed by timestamp index
-            let mut bone_kfs: BTreeMap<u16, Vec<BoneKeyframe>> = BTreeMap::new();
-            for ch in channels {
-                let Some(si) = ch.get("sampler").and_then(Json::as_usize) else { continue; };
-                let Some(samp) = samplers.get(si) else { continue; };
-                let Some(tgt) = ch.get("target") else { continue; };
-                let Some(nid) = tgt.get("node").and_then(Json::as_usize) else { continue; };
-                let Some(&bi) = node_to_bone.get(&nid) else { continue; };
-                let path = tgt.get("path").and_then(Json::as_str).unwrap_or("");
-                let (Some(in_acc), Some(out_acc)) = (samp.get("input").and_then(Json::as_usize), samp.get("output").and_then(Json::as_usize)) else { continue; };
-                let times = read_f32s(in_acc, 1).unwrap_or_default();
-                let entry = bone_kfs.entry(bi).or_insert_with(|| {
-                    times.iter().map(|&t| BoneKeyframe {
-                        time: t,
-                        bone_id: bi,
-                        location: [0.0; 3],
-                        rotation: [0.0, 0.0, 0.0, 1.0],
-                        scale: [1.0; 3],
-                        interp: KeyframeInterp::Linear,
-                    }).collect()
-                });
-                match path {
-                    "rotation" => {
-                        if let Ok(rots) = read_f32s(out_acc, 4) {
-                            for (k, kf) in entry.iter_mut().enumerate() {
-                                if (k + 1) * 4 <= rots.len() {
-                                    kf.rotation = [rots[k * 4], rots[k * 4 + 1], rots[k * 4 + 2], rots[k * 4 + 3]];
-                                }
-                            }
-                        }
-                    }
-                    "translation" => {
-                        if let Ok(trs) = read_f32s(out_acc, 3) {
-                            let rest = bone_rest_rel.get(bi as usize).copied().unwrap_or([0.0; 3]);
-                            for (k, kf) in entry.iter_mut().enumerate() {
-                                if (k + 1) * 3 <= trs.len() {
-                                    kf.location = [trs[k * 3] - rest[0], trs[k * 3 + 1] - rest[1], trs[k * 3 + 2] - rest[2]];
-                                }
-                            }
-                        }
-                    }
-                    "scale" => {
-                        if let Ok(scs) = read_f32s(out_acc, 3) {
-                            for (k, kf) in entry.iter_mut().enumerate() {
-                                if (k + 1) * 3 <= scs.len() {
-                                    kf.scale = [scs[k * 3], scs[k * 3 + 1], scs[k * 3 + 2]];
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            for (_bi, kfs) in bone_kfs {
-                for kf in kfs {
-                    act.add_keyframe(kf.time, kf.bone_id, kf.location, kf.rotation, kf.scale, kf.interp);
-                }
-            }
-            actions.push(act);
-        }
-    }
+    let skeleton = rig.map(|mut rig| {
+        rig.skeleton.actions = gltf_clips::read(&root, &nodes, &rig, &data).into_iter().map(Arc::new).collect();
+        rig.skeleton
+    });
 
     let material_names = mesh.material_names.clone();
     let mut pbr_textures: Option<PbrTextureSet> = None;
@@ -1013,7 +895,7 @@ fn read_glb(bytes: &[u8], decode: bool) -> Result<SceneAsset, String> {
         }
     }
     bind_as_read(&mut mesh);
-    Ok(SceneAsset { mesh, skeleton, actions, material_names, pbr_textures })
+    Ok(SceneAsset { mesh, skeleton, material_names, pbr_textures })
 }
 
 // ============================================================================
@@ -1348,7 +1230,9 @@ enum FbxProp {
     F64(f64),
     Str(String),
     ArrF64(Vec<f64>),
+    ArrF32(Vec<f32>),
     ArrI32(Vec<i32>),
+    ArrI64(Vec<i64>),
     Bool(bool),
     Raw(Vec<u8>),
     Other,
@@ -1359,6 +1243,17 @@ struct FbxNode {
     name: String,
     props: Vec<FbxProp>,
     children: Vec<FbxNode>,
+}
+
+fn fbx_write_array<const N: usize>(out: &mut Vec<u8>, kind: u8, values: impl ExactSizeIterator<Item = [u8; N]>, compress: bool) {
+    out.push(kind);
+    out.extend_from_slice(&(values.len() as u32).to_le_bytes());
+    let raw: Vec<u8> = values.flatten().collect();
+    let packed = (compress && raw.len() > 64).then(|| crate::image_io::zlib_encode_stored(&raw));
+    out.extend_from_slice(&u32::from(packed.is_some()).to_le_bytes());
+    let bytes = packed.as_ref().unwrap_or(&raw);
+    out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(bytes);
 }
 
 fn fbx_write_node(out: &mut Vec<u8>, node: &FbxNode, compress_arrays: bool) {
@@ -1389,38 +1284,10 @@ fn fbx_write_node(out: &mut Vec<u8>, node: &FbxNode, compress_arrays: bool) {
                 out.extend_from_slice(&(sb.len() as u32).to_le_bytes());
                 out.extend_from_slice(sb);
             }
-            FbxProp::ArrF64(arr) => {
-                out.push(b'd');
-                let mut raw = Vec::with_capacity(arr.len() * 8);
-                for &v in arr { raw.extend_from_slice(&v.to_le_bytes()); }
-                out.extend_from_slice(&(arr.len() as u32).to_le_bytes());
-                if compress_arrays && raw.len() > 64 {
-                    let z = crate::image_io::zlib_encode_stored(&raw);
-                    out.extend_from_slice(&1u32.to_le_bytes());
-                    out.extend_from_slice(&(z.len() as u32).to_le_bytes());
-                    out.extend_from_slice(&z);
-                } else {
-                    out.extend_from_slice(&0u32.to_le_bytes());
-                    out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
-                    out.extend_from_slice(&raw);
-                }
-            }
-            FbxProp::ArrI32(arr) => {
-                out.push(b'i');
-                let mut raw = Vec::with_capacity(arr.len() * 4);
-                for &v in arr { raw.extend_from_slice(&v.to_le_bytes()); }
-                out.extend_from_slice(&(arr.len() as u32).to_le_bytes());
-                if compress_arrays && raw.len() > 64 {
-                    let z = crate::image_io::zlib_encode_stored(&raw);
-                    out.extend_from_slice(&1u32.to_le_bytes());
-                    out.extend_from_slice(&(z.len() as u32).to_le_bytes());
-                    out.extend_from_slice(&z);
-                } else {
-                    out.extend_from_slice(&0u32.to_le_bytes());
-                    out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
-                    out.extend_from_slice(&raw);
-                }
-            }
+            FbxProp::ArrF64(arr) => fbx_write_array(out, b'd', arr.iter().map(|v| v.to_le_bytes()), compress_arrays),
+            FbxProp::ArrF32(arr) => fbx_write_array(out, b'f', arr.iter().map(|v| v.to_le_bytes()), compress_arrays),
+            FbxProp::ArrI32(arr) => fbx_write_array(out, b'i', arr.iter().map(|v| v.to_le_bytes()), compress_arrays),
+            FbxProp::ArrI64(arr) => fbx_write_array(out, b'l', arr.iter().map(|v| v.to_le_bytes()), compress_arrays),
             FbxProp::Bool(v) => {
                 out.push(b'C');
                 out.push(u8::from(*v));
@@ -1544,6 +1411,10 @@ fn fbx_read_node(b: &[u8], pos: &mut usize, is_64: bool, depth: usize) -> Result
                         let v: Vec<f64> = (0..arr_len).map(|k| f64::from_le_bytes(raw[k * 8..k * 8 + 8].try_into().unwrap())).collect();
                         FbxProp::ArrF64(v)
                     }
+                    b'l' => {
+                        if arr_len.checked_mul(8).is_none_or(|n| n > raw.len()) { return Err("truncated i64 FBX array".into()); }
+                        FbxProp::ArrI64((0..arr_len).map(|k| i64::from_le_bytes(raw[k * 8..k * 8 + 8].try_into().unwrap())).collect())
+                    }
                     b'f' => {
                         if arr_len.checked_mul(4).is_none_or(|n| n > raw.len()) { return Err("truncated f32 FBX array".into()); }
                         let v: Vec<f64> = (0..arr_len).map(|k| f32::from_le_bytes(raw[k * 4..k * 4 + 4].try_into().unwrap()) as f64).collect();
@@ -1650,6 +1521,7 @@ fn mat4_inverse(m: &[f64; 16]) -> Option<[f64; 16]> {
 }
 
 /// The local transform of an FBX object: `T Roff Rp Rpre R Rpost⁻¹ Rp⁻¹ Soff Sp S Sp⁻¹`.
+#[derive(Clone)]
 struct FbxTransform {
     translation: [f64; 3],
     rotation: [f64; 3],
@@ -1774,6 +1646,8 @@ fn fbx_prop_f64_triple(pn: &FbxNode) -> Option<[f64; 3]> {
 fn fbx_floats(node: &FbxNode) -> Option<Vec<f64>> {
     match node.props.first()? {
         FbxProp::ArrF64(a) => Some(a.clone()),
+        FbxProp::ArrF32(a) => Some(a.iter().map(|&v| f64::from(v)).collect()),
+        FbxProp::ArrI64(a) => Some(a.iter().map(|&v| v as f64).collect()),
         FbxProp::ArrI32(a) => Some(a.iter().map(|&v| f64::from(v)).collect()),
         _ => None,
     }
@@ -1875,7 +1749,7 @@ fn import_fbx_nodes(roots: &[FbxNode]) -> Result<SceneAsset, String> {
     struct FbxModelInfo {
         name: String,
         kind: String,
-        lcl_mat: [f64; 16],
+        local: FbxTransform,
         geom_mat: [f64; 16],
         hides_backs: bool,
     }
@@ -1933,7 +1807,7 @@ fn import_fbx_nodes(roots: &[FbxNode]) -> Result<SceneAsset, String> {
                     let info = FbxModelInfo {
                         name: mname,
                         kind,
-                        lcl_mat: local.matrix(),
+                        local,
                         geom_mat: FbxTransform { translation: geo_t, rotation: geo_r, scaling: geo_s, ..Default::default() }.matrix(),
                         hides_backs: ch.children.iter().any(|n| {
                             n.name == "Culling" && matches!(n.props.first(), Some(FbxProp::Str(culling)) if culling == FBX_HIDES_BACKS)
@@ -1990,7 +1864,7 @@ fn import_fbx_nodes(roots: &[FbxNode]) -> Result<SceneAsset, String> {
             .and_then(|ps| ps.iter().copied().find(|pid| models.contains_key(pid)))
             .map(|pid| compute_model_world(pid, models, child_to_parents, cache, depth + 1))
             .unwrap_or_else(mat4_identity);
-        let w = mat4_mul(&parent_m, &info.lcl_mat);
+        let w = mat4_mul(&parent_m, &info.local.matrix());
         cache.insert(id, w);
         w
     }
@@ -2178,12 +2052,14 @@ fn import_fbx_nodes(roots: &[FbxNode]) -> Result<SceneAsset, String> {
         let limb_set: std::collections::BTreeSet<i64> = limb_ids.iter().copied().collect();
         let mut bone_id_map: BTreeMap<i64, u16> = BTreeMap::new();
         let mut head_by_id: BTreeMap<i64, [f32; 3]> = BTreeMap::new();
+        let mut place_by_id: BTreeMap<i64, [f64; 16]> = BTreeMap::new();
         for &lid in &limb_ids {
             let m = bone_bind_world.get(&lid).copied().unwrap_or_else(|| {
                 compute_model_world(lid, &models, &child_to_parents, &mut world_cache, 0)
             });
             let w = mat4_mul(&axis_fix, &m);
             head_by_id.insert(lid, [w[12] as f32, w[13] as f32, w[14] as f32]);
+            place_by_id.insert(lid, w);
         }
 
         let mut remaining = limb_ids.clone();
@@ -2217,6 +2093,21 @@ fn import_fbx_nodes(roots: &[FbxNode]) -> Result<SceneAsset, String> {
             }
             remaining = next_rem;
         }
+
+        // A bone moves with all objects between it and the bone that it hangs on.
+        let holder = |id: i64| child_to_parents.get(&id).and_then(|ps| ps.iter().copied().find(|p| models.contains_key(p)));
+        let file_bones: Vec<fbx_clips::FileBone> = bone_id_map
+            .iter()
+            .filter_map(|(&lid, &bone)| {
+                let hangs_on = |id: &i64| skel.bones[usize::from(bone)].parent.is_some_and(|p| bone_id_map.get(id) == Some(&p));
+                let mut way: Vec<i64> = std::iter::successors(Some(lid), |&id| holder(id)).take(models.len()).take_while(|id| !hangs_on(id)).collect();
+                let above = way.last().and_then(|&top| holder(top)).and_then(|id| place_by_id.get(&id)).unwrap_or(&axis_fix);
+                way.reverse();
+                Some(fbx_clips::FileBone { way, place: clip_keys::BonePlace::new(&skel, bone, above, &place_by_id[&lid])? })
+            })
+            .collect();
+        let transforms = models.iter().map(|(&id, model)| (id, &model.local)).collect();
+        skel.actions = fbx_clips::read(roots, &transforms, &file_bones).into_iter().map(Arc::new).collect();
 
         // 6. Populate real Deformer/Cluster skin weights -> SparseWeightTable -> GPU Top-4!
         let mut sw = crate::rigging::SparseWeightTable::new(all_verts.len());
@@ -2258,7 +2149,7 @@ fn import_fbx_nodes(roots: &[FbxNode]) -> Result<SceneAsset, String> {
     let skeleton = if skel.bones.is_empty() { None } else { Some(skel) };
     bind_as_read(&mut mesh);
     parts::note_parts(&mut mesh, parts);
-    Ok(SceneAsset { mesh, skeleton, actions: Vec::new(), material_names, pbr_textures: None })
+    Ok(SceneAsset { mesh, skeleton, material_names, pbr_textures: None })
 }
 
 /// Where a bone ends that no other bone hangs on. A file of joints doesn't say, so the bone goes on in the direction

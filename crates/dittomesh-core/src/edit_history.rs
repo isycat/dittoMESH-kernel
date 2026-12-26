@@ -145,6 +145,7 @@ impl Mesh {
 
     /// Starts an edit: what follows, up to [`Self::end_edit`], is one step of the history.
     pub fn begin_edit(&mut self) {
+        self.end_clip();
         self.end_open_stroke();
         self.undo.forget_cleared();
         self.open_edit = Some(Box::new(OpenEdit {

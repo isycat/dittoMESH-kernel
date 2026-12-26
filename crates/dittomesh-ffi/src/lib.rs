@@ -6399,8 +6399,9 @@ pub unsafe extern "C" fn dm_uv_randomize_islands(scene: *mut DmScene, mesh_id: u
 
 /// The mesh as it shows, with its live modifiers. Files have no place for those.
 fn exported(mesh: &Mesh) -> std::borrow::Cow<'_, Mesh> {
+    let mesh = mesh.without_clip();
     if !mesh.modifiers.has_enabled() {
-        return std::borrow::Cow::Borrowed(mesh);
+        return mesh;
     }
     let mut shown = mesh.evaluate_modifiers();
     shown.name.clone_from(&mesh.name);
@@ -6412,6 +6413,15 @@ fn exported(mesh: &Mesh) -> std::borrow::Cow<'_, Mesh> {
 fn exported_skeleton(mesh: &Mesh, skel: *const DmSkeleton) -> Option<dittomesh_core::Skeleton> {
     let skel = unsafe { skel.as_ref() }?;
     dittomesh_core::io_scene::exported_skeleton(mesh, &skel.inner)
+}
+
+/// The mesh and the bones for a file that has room for clips.
+fn exported_rig(mesh: &Mesh, skel: *const DmSkeleton) -> (std::borrow::Cow<'_, Mesh>, Option<dittomesh_core::Skeleton>) {
+    let clips = unsafe { skel.as_ref() }.and_then(|skel| dittomesh_core::io_scene::exported_clips(mesh, &skel.inner));
+    match clips {
+        Some((rest, bones)) => (std::borrow::Cow::Owned(exported(&rest).into_owned()), Some(bones)),
+        None => (exported(mesh), exported_skeleton(mesh, skel)),
+    }
 }
 
 fn into_boxed_c_bytes(mut v: Vec<u8>, out_len: *mut usize) -> *mut u8 {
@@ -6448,8 +6458,8 @@ pub unsafe extern "C" fn dm_io_export_glb_scene(
     catch_ffi_panic("dm_io_export_glb_scene", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return std::ptr::null_mut(); }
     let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return std::ptr::null_mut(); };
-    let bones = exported_skeleton(mesh, skel);
-    let bytes = dittomesh_core::io_scene::export_glb_scene(&exported(mesh), bones.as_ref(), &[]);
+    let (mesh, bones) = exported_rig(mesh, skel);
+    let bytes = dittomesh_core::io_scene::export_glb_scene(&mesh, bones.as_ref(), &[]);
     into_boxed_c_bytes(bytes, out_len)
 })
 }
@@ -6482,8 +6492,7 @@ pub unsafe extern "C" fn dm_io_export_glb_scene_with_stacks(
     catch_ffi_panic("dm_io_export_glb_scene_pbr", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return std::ptr::null_mut(); }
     let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return std::ptr::null_mut(); };
-    let bones = exported_skeleton(mesh, skel);
-    let mesh = exported(mesh);
+    let (mesh, bones) = exported_rig(mesh, skel);
     let mut stacks = unsafe { stacks_in(stacks, stack_count) };
     let bytes = dittomesh_core::io_scene::export_glb_scene_with_stacks(&mesh, bones.as_ref(), &[], &shown(&mut stacks), use_webp != 0);
     into_boxed_c_bytes(bytes, out_len)
@@ -6599,8 +6608,8 @@ pub unsafe extern "C" fn dm_io_export_fbx_ascii(
     catch_ffi_panic("dm_io_export_fbx_ascii", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return std::ptr::null_mut(); }
     let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return std::ptr::null_mut(); };
-    let bones = exported_skeleton(mesh, skel);
-    let text = dittomesh_core::io_scene::export_fbx_ascii(&exported(mesh), bones.as_ref());
+    let (mesh, bones) = exported_rig(mesh, skel);
+    let text = dittomesh_core::io_scene::export_fbx_ascii(&mesh, bones.as_ref());
     into_boxed_c_bytes(text.into_bytes(), out_len)
 })
 }
@@ -7480,8 +7489,8 @@ pub unsafe extern "C" fn dm_io_export_fbx_binary(
     catch_ffi_panic("dm_io_export_fbx_binary", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return std::ptr::null_mut(); }
     let Some(mesh) = (unsafe { (*scene).inner.get(mesh_id) }) else { return std::ptr::null_mut(); };
-    let bones = exported_skeleton(mesh, skel);
-    let bytes = dittomesh_core::io_scene::export_fbx_binary(&exported(mesh), bones.as_ref());
+    let (mesh, bones) = exported_rig(mesh, skel);
+    let bytes = dittomesh_core::io_scene::export_fbx_binary(&mesh, bones.as_ref());
     into_boxed_c_bytes(bytes, out_len)
 })
 }
@@ -8923,6 +8932,72 @@ pub unsafe extern "C" fn dm_skeleton_get_bone_name(
     if skel.is_null() { return 0; }
     let Some(b) = unsafe { &(*skel).inner }.bones.get(bone_idx as usize) else { return 0; };
     unsafe { copy_utf8_to_c(&b.name, out_utf8, cap) }
+})
+}
+
+/// How many clips a skeleton has.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_skeleton_clip_count(skel: *const DmSkeleton) -> u32 {
+    catch_ffi_panic("dm_skeleton_clip_count", FfiFallback::ffi_fallback(), || {
+    unsafe { skel.as_ref() }.map_or(0, |skel| skel.inner.actions.len() as u32)
+})
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_skeleton_get_clip_name(skel: *const DmSkeleton, clip: u32, out_utf8: *mut u8, cap: u32) -> u32 {
+    catch_ffi_panic("dm_skeleton_get_clip_name", FfiFallback::ffi_fallback(), || {
+    let Some(clip) = unsafe { skel.as_ref() }.and_then(|skel| skel.inner.actions.get(clip as usize)) else { return 0; };
+    unsafe { copy_utf8_to_c(&clip.name, out_utf8, cap) }
+})
+}
+
+/// The seconds from the start of a clip to its last key.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_skeleton_get_clip_length(skel: *const DmSkeleton, clip: u32) -> f32 {
+    catch_ffi_panic("dm_skeleton_get_clip_length", FfiFallback::ffi_fallback(), || {
+    unsafe { skel.as_ref() }.and_then(|skel| skel.inner.actions.get(clip as usize)).map_or(0.0, |clip| clip.length())
+})
+}
+
+/// Writes where the bones are at a moment of a clip, as the head and the tail of each. Returns how many bones there are.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_skeleton_eval_clip_bones(
+    skel: *const DmSkeleton, clip: u32, time: f32, out_heads_tails: *mut f32, max_bones: u32,
+) -> u32 {
+    catch_ffi_panic("dm_skeleton_eval_clip_bones", FfiFallback::ffi_fallback(), || {
+    let Some(pose) = unsafe { skel.as_ref() }.and_then(|skel| skel.inner.clip_pose(clip as usize, time)) else { return 0; };
+    if !out_heads_tails.is_null() {
+        let out = unsafe { slice::from_raw_parts_mut(out_heads_tails, max_bones as usize * 6) };
+        for (out, (head, tail)) in out.chunks_exact_mut(6).zip(pose.heads.iter().zip(&pose.tails)) {
+            out[..3].copy_from_slice(head);
+            out[3..].copy_from_slice(tail);
+        }
+    }
+    pose.heads.len() as u32
+})
+}
+
+/// Shows a mesh at a moment of a clip, until `dm_mesh_end_clip`. That is no edit: files, and the next edit, have the mesh as
+/// it was before. The skeleton keeps its pose.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_skeleton_show_clip(
+    skel: *const DmSkeleton, scene: *mut DmScene, mesh_id: u64, clip: u32, time: f32,
+) -> i32 {
+    catch_ffi_panic("dm_skeleton_show_clip", FfiFallback::ffi_fallback(), || {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    let Some(pose) = unsafe { skel.as_ref() }.and_then(|skel| skel.inner.clip_pose(clip as usize, time)) else { return 0; };
+    i32::from(mesh.show_clip(&pose))
+})
+}
+
+/// Gives a mesh the shape back that it had before a clip was shown on it.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_mesh_end_clip(scene: *mut DmScene, mesh_id: u64) -> i32 {
+    catch_ffi_panic("dm_mesh_end_clip", FfiFallback::ffi_fallback(), || {
+    if scene.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    i32::from(mesh.end_clip())
 })
 }
 
@@ -13944,6 +14019,64 @@ mod paint_archive_tests {
                     dm_skeleton_destroy(read);
                 }
             }
+            dm_skeleton_destroy(skel);
+            dm_scene_destroy(scene);
+        }
+    }
+
+    #[test]
+    fn a_clip_plays_and_files_have_it_with_the_mesh_at_rest() {
+        unsafe {
+            let scene = dm_scene_create();
+            let id = dm_mesh_create_cube(scene, 2.0);
+            let skel = dm_skeleton_create();
+            dm_skeleton_add_bone(skel, -1, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+            dm_skeleton_add_bone(skel, 0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0);
+            assert_eq!(dm_skeleton_compute_heat_weights(skel, scene, id, 6), 1);
+            assert_eq!((dm_skeleton_clip_count(skel), dm_skeleton_show_clip(skel, scene, id, 0, 0.0)), (0, 0));
+            let mut clip = dittomesh_core::RigAction::new("Lift");
+            for (time, height) in [(0.0, 0.0), (2.0, 4.0)] {
+                clip.add_keyframe(time, 0, [0.0, height, 0.0], [0.0, 0.0, 0.0, 1.0], [1.0; 3], dittomesh_core::KeyframeInterp::Linear);
+            }
+            (*skel).inner.actions.push(std::sync::Arc::new(clip));
+            // Lying down, which the files have as a pose of the bones, not as the shape of the mesh.
+            let half = std::f32::consts::FRAC_1_SQRT_2;
+            dm_skeleton_set_pose_trs(skel, 1, 0.0, 0.0, 0.0, 0.0, 0.0, half, half, 1.0, 1.0, 1.0);
+            assert_eq!(dm_skeleton_evaluate_and_skin(skel, scene, id, 1), 1);
+            let shape = |id: u64| (*scene).inner.get(id).unwrap().geom.py.clone();
+            let lying = shape(id);
+
+            let mut name = [0u8; 16];
+            let length = dm_skeleton_get_clip_name(skel, 0, name.as_mut_ptr(), 16) as usize;
+            assert_eq!((&name[..4], length >= 4, dm_skeleton_get_clip_length(skel, 0)), (&b"Lift"[..], true, 2.0));
+            let mut bones = [0.0f32; 12];
+            assert_eq!(dm_skeleton_eval_clip_bones(skel, 0, 1.0, bones.as_mut_ptr(), 1), 2);
+            assert_eq!(bones, [0.0, 1.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], "no more than there is room for");
+
+            assert_eq!(dm_skeleton_show_clip(skel, scene, id, 0, 1.0), 1);
+            assert!(shape(id).iter().zip(&lying).all(|(a, b)| (a - b - 2.0).abs() < 0.5), "{:?} above {lying:?}", shape(id));
+            type Export = unsafe extern "C" fn(*const DmScene, u64, *const DmSkeleton, *mut usize) -> *mut u8;
+            type Import = unsafe extern "C" fn(*mut DmScene, *const u8, usize, *mut *mut DmSkeleton) -> u64;
+            let formats: [(Export, Import); 3] = [
+                (dm_io_export_glb_scene, dm_io_import_glb_scene),
+                (dm_io_export_fbx_ascii, dm_io_import_fbx_auto),
+                (dm_io_export_fbx_binary, dm_io_import_fbx_auto),
+            ];
+            for (export, import) in formats {
+                let mut length = 0;
+                let bytes = export(scene, id, skel, &mut length);
+                let mut read = std::ptr::null_mut();
+                let back = import(scene, bytes, length, &mut read);
+                dm_bytes_free(bytes, length);
+                assert_eq!(dm_skeleton_clip_count(read), 1);
+                let mut there = [0.0f32; 12];
+                dm_skeleton_eval_clip_bones(read, 0, 1.0, there.as_mut_ptr(), 2);
+                assert!((there[7] - 2.0).abs() < 1e-4, "{there:?}");
+                assert_eq!(dm_skeleton_show_clip(read, scene, back, 0, 0.0), 1);
+                dm_skeleton_destroy(read);
+            }
+            assert_eq!(dm_mesh_end_clip(scene, id), 1);
+            assert_eq!((dm_mesh_end_clip(scene, id), shape(id)), (0, lying));
             dm_skeleton_destroy(skel);
             dm_scene_destroy(scene);
         }

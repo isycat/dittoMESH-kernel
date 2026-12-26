@@ -122,13 +122,13 @@ impl Accessors<'_> {
 
 /// The nodes of a file, with where each of them is.
 pub(super) struct Nodes<'a> {
-    nodes: &'a [Json],
+    pub(super) nodes: &'a [Json],
     parent: Vec<Option<usize>>,
-    world: Vec<Mat4>,
+    pub(super) world: Vec<Mat4>,
     in_scene: Vec<bool>,
 }
 
-fn numbers<const N: usize>(node: &Json, key: &str, fallback: [f64; N]) -> [f64; N] {
+pub(super) fn numbers<const N: usize>(node: &Json, key: &str, fallback: [f64; N]) -> [f64; N] {
     let Some(values) = node.get(key).and_then(Json::as_arr) else { return fallback };
     let mut out = fallback;
     for (o, v) in out.iter_mut().zip(values) {
@@ -141,9 +141,10 @@ fn local_matrix(node: &Json) -> Mat4 {
     if node.get("matrix").is_some() {
         return numbers(node, "matrix", mat4_identity());
     }
-    let t = numbers(node, "translation", [0.0; 3]);
-    let [x, y, z, w] = numbers(node, "rotation", [0.0, 0.0, 0.0, 1.0]);
-    let s = numbers(node, "scale", [1.0; 3]);
+    transform(numbers(node, "translation", [0.0; 3]), numbers(node, "rotation", [0.0, 0.0, 0.0, 1.0]), numbers(node, "scale", [1.0; 3]))
+}
+
+pub(super) fn transform(t: [f64; 3], [x, y, z, w]: [f64; 4], s: [f64; 3]) -> Mat4 {
     [
         (1.0 - 2.0 * (y * y + z * z)) * s[0], 2.0 * (x * y + z * w) * s[0], 2.0 * (x * z - y * w) * s[0], 0.0,
         2.0 * (x * y - z * w) * s[1], (1.0 - 2.0 * (x * x + z * z)) * s[1], 2.0 * (y * z + x * w) * s[1], 0.0,
@@ -183,7 +184,11 @@ impl<'a> Nodes<'a> {
         Self { nodes, parent, world, in_scene }
     }
 
-    fn above(&self, node: usize) -> impl Iterator<Item = usize> + '_ {
+    pub(super) fn local(&self, node: usize) -> Mat4 {
+        local_matrix(&self.nodes[node])
+    }
+
+    pub(super) fn above(&self, node: usize) -> impl Iterator<Item = usize> + '_ {
         std::iter::successors(self.parent[node], |&n| self.parent[n]).take(self.nodes.len())
     }
 }
@@ -198,8 +203,6 @@ struct Skin {
 pub(super) struct Rig {
     pub(super) skeleton: Skeleton,
     pub(super) bone_of_node: BTreeMap<usize, u16>,
-    /// The translation of each bone's node.
-    pub(super) rest: Vec<[f32; 3]>,
     skins: Vec<Skin>,
 }
 
@@ -228,7 +231,6 @@ impl Rig {
 
         let mut skeleton = Skeleton::new(skins[0].get("name").and_then(Json::as_str).unwrap_or("Skeleton"));
         let head = |n: usize| [12, 13, 14].map(|k| nodes.world[n][k] as f32);
-        let mut rest = Vec::with_capacity(found.len());
         for &n in &found {
             let node = &nodes.nodes[n];
             let parent = nodes.above(n).find_map(|a| bone_of_node.get(&a).copied());
@@ -244,7 +246,6 @@ impl Rig {
                 .unwrap_or_else(|| super::end_of_last_bone(&skeleton, parent, at));
             let roll = extras.and_then(|e| e.get("roll")).and_then(Json::as_f64).unwrap_or(0.0) as f32;
             skeleton.add_bone(node.get("name").and_then(Json::as_str).unwrap_or("Bone"), parent, at, tail, roll);
-            rest.push(numbers(node, "translation", [0.0; 3]).map(|v| v as f32));
         }
         let skins = skins.iter().zip(&joints).map(|(skin, joints)| {
             let inverse = skin.get("inverseBindMatrices").and_then(Json::as_usize).and_then(|a| data.floats(a, 16).ok()).unwrap_or_default();
@@ -255,7 +256,7 @@ impl Rig {
             Skin { bones: joints.iter().map(|n| bone_of_node[n]).collect(), matrices: joints.iter().enumerate().map(matrix).collect() }
         });
         let skins = skins.collect();
-        Some(Self { skeleton, bone_of_node, rest, skins })
+        Some(Self { skeleton, bone_of_node, skins })
     }
 }
 

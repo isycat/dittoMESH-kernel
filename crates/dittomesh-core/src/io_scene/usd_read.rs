@@ -565,5 +565,5 @@ pub fn import_usda(src: &str) -> Result<SceneAsset, String> {
     mesh.material_names.clone_from(&names);
     bind_as_read(&mut mesh);
     note_parts(&mut mesh, scene.parts);
-    Ok(SceneAsset { mesh, skeleton: scene.skeleton, actions: Vec::new(), material_names: names, pbr_textures: None })
+    Ok(SceneAsset { mesh, skeleton: scene.skeleton, material_names: names, pbr_textures: None })
 }

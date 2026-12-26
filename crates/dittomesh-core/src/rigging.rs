@@ -15,6 +15,8 @@
 //! - **Rig Actions & Pose Keyframe Interpolation (`RigAction`)** + **Pose-Space Corrective Shape Drivers**!
 //! - **Zero-Alloc Skin Output**: `evaluate()` outputs `Vec<BoneMat3x4>` (LBS) and `Vec<DualQuat>` (DQS)!
 
+use std::sync::Arc;
+
 use crate::attr::{AttrColumn, AttrDomain, AttributeStore, semantic};
 use crate::dirty::{DirtyFlags, DirtyTracker};
 use crate::geometry::GeometryStore;
@@ -433,7 +435,7 @@ pub enum KeyframeInterp {
     SmoothStep = 2,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct BoneKeyframe {
     pub time: f32,
     pub bone_id: u16,
@@ -444,7 +446,7 @@ pub struct BoneKeyframe {
 }
 
 /// Reusable Pose Library / Animation Action clip evaluated at any timestamp `t`.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct RigAction {
     pub name: String,
     pub keyframes: Vec<BoneKeyframe>,
@@ -689,6 +691,8 @@ pub struct Skeleton {
     pub bones: Vec<Bone>,
     pub collections: Vec<BoneCollection>,
     pub drivers: Vec<CorrectiveShapeDriver>,
+    /// The animations of this skeleton. Their keys are in seconds, relative to the bones at rest.
+    pub actions: Vec<Arc<RigAction>>,
 }
 
 impl Skeleton {
@@ -698,6 +702,7 @@ impl Skeleton {
             bones: Vec::new(),
             collections: Vec::new(),
             drivers: Vec::new(),
+            actions: Vec::new(),
         }
     }
 
@@ -795,6 +800,7 @@ impl Skeleton {
             child.parent = parent;
             child.connected = false;
         }
+        self.forget_bone_in_clips(bone_id, false);
         true
     }
 
@@ -963,6 +969,7 @@ impl Skeleton {
                 true
             }
         });
+        self.forget_bone_in_clips(bone_id, true);
         true
     }
 
@@ -972,6 +979,7 @@ impl Skeleton {
             return false;
         }
         let pose = self.evaluate();
+        let before = Skeleton { bones: self.bones.clone(), ..Skeleton::default() };
         for (i, b) in self.bones.iter_mut().enumerate() {
             let wt = pose.world_transforms[i];
             let new_head = wt.translation;
@@ -993,6 +1001,7 @@ impl Skeleton {
             b.roll = new_roll;
         }
         self.reset_pose();
+        self.rebase_clips(&before);
         true
     }
 

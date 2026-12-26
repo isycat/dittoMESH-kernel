@@ -7,6 +7,7 @@ pub mod bitset;
 pub mod boolean;
 pub mod cad_bridge;
 mod carry;
+pub mod clips;
 pub mod curves;
 pub mod data_transfer;
 pub mod decimate;
@@ -2238,8 +2239,8 @@ mod tests {
         assert_eq!(imp_skel.bones.len(), 3);
         assert_eq!(imp_skel.bones[1].name, "Spine");
         assert_eq!(imp_skel.bones[1].parent, Some(0));
-        assert_eq!(asset.actions.len(), 1);
-        assert!(asset.actions[0].keyframes.len() >= 2);
+        assert_eq!(imp_skel.actions.len(), 1);
+        assert!(imp_skel.actions[0].keyframes.len() >= 2);
 
         // 2. OpenUSD ASCII (.usda) roundtrip
         let usda = io_scene::export_usda(&mesh, Some(&skel));

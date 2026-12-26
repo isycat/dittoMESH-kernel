@@ -94,6 +94,9 @@ pub fn export_d3d_scene(scene: &Scene, skeleton: Option<&Skeleton>) -> Vec<u8> {
 
 /// Serializes `meshes` and `skeletons` in this order. Readers that know a single skeleton get the first one.
 pub fn export_d3d(meshes: &[&Mesh], skeletons: &[&Skeleton]) -> Vec<u8> {
+    // What a clip shows is no edit, so files don't have it.
+    let still: Vec<_> = meshes.iter().map(|mesh| mesh.without_clip()).collect();
+    let meshes: Vec<&Mesh> = still.iter().map(|mesh| &**mesh).collect();
     // Quads and n-gons of a mesh without a topology are only known from the numbers of its triangles.
     let with_polygons: Vec<Option<Mesh>> = meshes.iter().map(|mesh| mesh.with_polygons()).collect();
     let shapes: Vec<&Mesh> = meshes.iter().zip(&with_polygons).map(|(mesh, shape)| shape.as_ref().unwrap_or(mesh)).collect();
@@ -111,7 +114,7 @@ pub fn export_d3d(meshes: &[&Mesh], skeletons: &[&Skeleton]) -> Vec<u8> {
     }
     write_triangle_uvs(&mut out, &shapes);
     let sources: Vec<_> = meshes.iter().zip(shapes).map(|(mesh, shape)| extras::Source { mesh, shape }).collect();
-    extras::write(&mut out, &sources, skeletons.get(1..).unwrap_or_default());
+    extras::write(&mut out, &sources, skeletons);
     out
 }
 

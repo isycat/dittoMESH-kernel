@@ -169,7 +169,9 @@ fn write_node(out: &mut String, node: &FbxNode, depth: usize) {
                 write!(out, "\"{}\"", named.replace('"', "&quot;").replace('\r', "&cr;").replace('\n', "&lf;"))
             }
             FbxProp::ArrF64(values) => write_array(out, &indent, values),
+            FbxProp::ArrF32(values) => write_array(out, &indent, values),
             FbxProp::ArrI32(values) => write_array(out, &indent, values),
+            FbxProp::ArrI64(values) => write_array(out, &indent, values),
             FbxProp::Raw(_) | FbxProp::Other => write!(out, "\"\""),
         };
     }

@@ -1,4 +1,4 @@
-//! What a `.d3d` archive keeps after the records that every reader knows: the other skeletons, and for each mesh its
+//! What a `.d3d` archive keeps after the records that every reader knows: the other skeletons, all clips, and for each mesh its
 //! other attributes, hidden parts, material slots with hidden backs, sculpt layers, shape keys, subdivision levels and the pose that its skin rests in.
 //!
 //! These are chunks with a tag and a length, so readers skip those they don't know, and older ones stop before them.
@@ -11,7 +11,7 @@ use crate::bitset::BitSet;
 use crate::geometry::GeometryStore;
 use crate::own_normals;
 use crate::multires::{MultiresLevel, MultiresStack};
-use crate::rigging::Skeleton;
+use crate::rigging::{BoneKeyframe, KeyframeInterp, RigAction, Skeleton};
 use crate::scene::Mesh;
 use crate::sculpt_layers::{SculptLayer, SculptLayerStack};
 use crate::shapekeys::{ShapeKey, ShapeKeyStack};
@@ -23,6 +23,7 @@ use crate::zig_ffi::{BoneMat3x4, DualQuat};
 const PREFIX: &[u8; 4] = b"D3DX";
 const MESH: &[u8; 4] = b"MESH";
 const SKELETON: &[u8; 4] = b"SKEL";
+const CLIP: &[u8; 4] = b"CLIP";
 
 // The parts of a mesh chunk. Do not reuse the numbers.
 const COLUMNS: u8 = 1;
@@ -44,9 +45,18 @@ pub(super) struct Source<'a> {
     pub shape: &'a Mesh,
 }
 
+/// Writes what the records before the chunks don't have. Of the skeletons, that is all but the first, and every clip.
 pub(super) fn write(out: &mut Vec<u8>, meshes: &[Source<'_>], skeletons: &[&Skeleton]) {
-    for skeleton in skeletons {
+    for skeleton in skeletons.iter().skip(1) {
         chunk(out, SKELETON, |out| write_skeleton(out, skeleton));
+    }
+    for (ordinal, skeleton) in skeletons.iter().enumerate() {
+        for clip in &skeleton.actions {
+            chunk(out, CLIP, |out| {
+                write_u32(out, ordinal as u32);
+                write_clip(out, clip);
+            });
+        }
     }
     for (ordinal, source) in meshes.iter().enumerate() {
         let start = out.len();
@@ -71,12 +81,50 @@ pub(super) fn read(r: &mut Reader<'_>, meshes: &mut [Mesh], skeletons: &mut Vec<
         let mut body = Reader::new(r.take(len)?);
         if tag == SKELETON {
             skeletons.push(read_skeleton(&mut body)?);
+        } else if tag == CLIP {
+            let ordinal = body.read_u32()? as usize;
+            let skeleton = skeletons.get_mut(ordinal).ok_or("missing skeleton of a clip")?;
+            let clip = read_clip(&mut body, skeleton.bones.len())?;
+            skeleton.actions.push(Arc::new(clip));
         } else if tag == MESH {
             let ordinal = body.read_u32()? as usize;
             read_mesh(&mut body, meshes.get_mut(ordinal).ok_or("missing mesh of a chunk")?)?;
         }
     }
     Ok(())
+}
+
+fn write_clip(out: &mut Vec<u8>, clip: &RigAction) {
+    write_str(out, &clip.name);
+    write_u32(out, clip.keyframes.len() as u32);
+    for key in &clip.keyframes {
+        write_u32(out, u32::from(key.bone_id));
+        write_u8(out, key.interp as u8);
+        write_f32(out, key.time);
+        key.location.iter().chain(&key.rotation).chain(&key.scale).for_each(|&v| write_f32(out, v));
+    }
+}
+
+fn read_clip(r: &mut Reader<'_>, bones: usize) -> Result<RigAction, String> {
+    let name = r.read_str()?;
+    // The bytes of one key.
+    let count = r.read_count(49)?;
+    let mut keyframes = Vec::with_capacity(count);
+    for _ in 0..count {
+        let bone_id = u16::try_from(r.read_u32()?).ok().filter(|&b| usize::from(b) < bones).ok_or("invalid bone of a clip in .d3d")?;
+        let interp = match r.read_u8()? {
+            0 => KeyframeInterp::Step,
+            2 => KeyframeInterp::SmoothStep,
+            _ => KeyframeInterp::Linear,
+        };
+        let mut v = [0.0; 11];
+        for value in &mut v {
+            *value = r.read_f32()?;
+        }
+        let [time, x, y, z, rx, ry, rz, rw, sx, sy, sz] = v;
+        keyframes.push(BoneKeyframe { time, bone_id, location: [x, y, z], rotation: [rx, ry, rz, rw], scale: [sx, sy, sz], interp });
+    }
+    Ok(crate::clips::in_order(name, keyframes))
 }
 
 fn sized(out: &mut Vec<u8>, write: impl FnOnce(&mut Vec<u8>)) {
@@ -956,6 +1004,12 @@ mod tests {
         skeletons[0].add_bone("Spine", None, [0.0; 3], [0.0, 1.0, 0.0], 0.0);
         let id = skeletons[1].add_bone("Tip", None, [0.0; 3], [1.0, 0.0, 0.0], 0.5);
         skeletons[1].bones[id as usize].pose_rotation = [0.0, 0.6, 0.0, 0.8];
+        for (skeleton, name) in [(0, "Walk"), (1, "Wag"), (1, "Rest")] {
+            let mut clip = RigAction::new(name);
+            clip.add_keyframe(0.0, 0, [0.0; 3], [0.0, 0.0, 0.0, 1.0], [1.0; 3], KeyframeInterp::Step);
+            clip.add_keyframe(0.5, 0, [1.0, 2.0, 3.0], [0.0, 0.6, 0.0, 0.8], [1.0, 2.0, 1.0], KeyframeInterp::SmoothStep);
+            skeletons[skeleton].actions.push(Arc::new(clip));
+        }
         let mut bytes = export_d3d(&[&cube()], &skeletons.iter().collect::<Vec<_>>());
         chunk(&mut bytes, b"NEW!", |out| out.extend_from_slice(b"from a later version"));
         // The paint of a project follows, and readers of a whole project file get to see it.

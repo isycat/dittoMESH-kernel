@@ -90,6 +90,8 @@ pub struct Mesh {
     pub shape_keys: ShapeKeyStack,
     pub modifiers: ModifierStack,
     pub skin: SkinData,
+    /// The shape of the mesh while a clip is shown on it.
+    pub(crate) before_clip: Option<Box<crate::clips::ShapeBeforeClip>>,
     /// The weights of a bone as colours, which are drawn in place of the mesh's own and belong to no file or step.
     pub(crate) weight_colors: Option<Vec<[f32; 4]>>,
     pub dirty: DirtyTracker,
@@ -177,6 +179,7 @@ impl Clone for Mesh {
             shape_keys: self.shape_keys.clone(),
             modifiers: self.modifiers.clone(),
             skin: self.skin.clone(),
+            before_clip: self.before_clip.clone(),
             weight_colors: None,
             dirty: DirtyTracker::default(),
             undo: UndoStack::default(),
@@ -247,6 +250,7 @@ impl Mesh {
             shape_keys: ShapeKeyStack::default(),
             modifiers: ModifierStack::default(),
             skin: SkinData::default(),
+            before_clip: None,
             weight_colors: None,
             dirty,
             undo: UndoStack::default(),
@@ -1635,6 +1639,7 @@ impl Mesh {
 
     /// Poses the mesh from its shape at rest. What was sculpted or moved since the last pose is kept.
     pub fn evaluate_skin_lbs(&mut self, bones: &[BoneMat3x4]) -> bool {
+        self.end_clip();
         self.skin.take_in_edits(&self.geom, &self.attrs);
         let posed = self.skin.evaluate_lbs(&mut self.geom, &self.attrs, &mut self.dirty, bones);
         self.finish_pose(posed.then(|| Palette::Linear(bones.to_vec())))
@@ -1642,6 +1647,7 @@ impl Mesh {
 
     /// As [`Self::evaluate_skin_lbs`], with dual quaternions, which keep the volume at a joint.
     pub fn evaluate_skin_dqs(&mut self, bones: &[DualQuat]) -> bool {
+        self.end_clip();
         self.skin.take_in_edits(&self.geom, &self.attrs);
         let posed = self.skin.evaluate_dqs(&mut self.geom, &self.attrs, &mut self.dirty, bones);
         self.finish_pose(posed.then(|| Palette::Dual(bones.to_vec())))

@@ -33,7 +33,7 @@ fn slots(mesh: &Mesh) -> Vec<u32> {
     mesh.geom.tri_to_face.iter().map(|&f| slots[f as usize]).collect()
 }
 
-fn glb(json: &str, bin: &[u8]) -> Vec<u8> {
+pub(super) fn glb(json: &str, bin: &[u8]) -> Vec<u8> {
     let mut json = json.as_bytes().to_vec();
     json.resize(json.len().next_multiple_of(4), b' ');
     let mut out = b"glTF\x02\0\0\0".to_vec();
@@ -299,7 +299,7 @@ fn fbx_uses_the_order_of_rotation_and_both_kinds_of_pivots() {
 }
 
 /// A cube on two bones, with two materials.
-fn rigged_cube() -> (Mesh, Skeleton) {
+pub(super) fn rigged_cube() -> (Mesh, Skeleton) {
     let mut cube = make_cube(2.0);
     cube.name = "Cube.001".into();
     cube.uv_smart_project(1.0, 0.02);

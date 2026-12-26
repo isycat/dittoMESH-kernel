@@ -1036,6 +1036,17 @@ int32_t dm_edit_set_edge_crease(DmScene* scene, DmMeshId mesh_id, uint32_t edge_
 uint32_t dm_skeleton_bone_count(const DmSkeleton* skel);
 int32_t dm_skeleton_get_bone_info(const DmSkeleton* skel, uint32_t bone_idx, DmBoneInfo* out_info);
 uint32_t dm_skeleton_get_bone_name(const DmSkeleton* skel, uint32_t bone_idx, uint8_t* out_utf8, uint32_t cap);
+/* The clips of a skeleton. Imported files bring them, and projects, GLB and FBX files keep them. */
+uint32_t dm_skeleton_clip_count(const DmSkeleton* skel);
+uint32_t dm_skeleton_get_clip_name(const DmSkeleton* skel, uint32_t clip, uint8_t* out_utf8, uint32_t cap);
+/* The seconds from the start of a clip to its last key. */
+float dm_skeleton_get_clip_length(const DmSkeleton* skel, uint32_t clip);
+/* Writes where the bones are at a moment of a clip, six numbers each: head and tail. Returns how many bones there are. */
+uint32_t dm_skeleton_eval_clip_bones(const DmSkeleton* skel, uint32_t clip, float time, float* out_heads_tails, uint32_t max_bones);
+/* Shows a mesh at a moment of a clip, until dm_mesh_end_clip. That is no edit: files, and the next edit, have the mesh as it
+   was before. The skeleton keeps its pose. */
+int32_t dm_skeleton_show_clip(const DmSkeleton* skel, DmScene* scene, DmMeshId mesh_id, uint32_t clip, float time);
+int32_t dm_mesh_end_clip(DmScene* scene, DmMeshId mesh_id);
 int32_t dm_skeleton_set_bone_name(DmSkeleton* skel, uint32_t bone_idx, const uint8_t* name_utf8, size_t name_len);
 /* Changes the rest of a bone so that, in the pose it has now, it goes from a head to a tail. The roll is that at rest. */
 int32_t dm_skeleton_place_bone(DmSkeleton* skel, uint16_t bone_id, float hx, float hy, float hz, float tx, float ty, float tz, float roll);
