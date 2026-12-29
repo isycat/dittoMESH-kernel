@@ -1669,22 +1669,30 @@ pub fn connect_vertex_pairs(mesh: &mut Mesh) -> EditResult {
     let mut new_polys = Vec::with_capacity(polys.len() + 8);
     let mut from = Vec::with_capacity(polys.len() + 8);
     for (f, p) in polys {
-        let sel_pos: Vec<usize> = p
-            .iter()
-            .enumerate()
-            .filter(|&(_, &v)| mesh.attrs.vert_select.get(v as usize))
-            .map(|(i, _)| i)
-            .collect();
-        if sel_pos.len() == 2 {
-            let (i0, i1) = (sel_pos[0], sel_pos[1]);
+        let mut sel_cnt = 0usize;
+        let (mut i0, mut i1) = (0usize, 0usize);
+        for (i, &v) in p.iter().enumerate() {
+            if mesh.attrs.vert_select.get(v as usize) {
+                if sel_cnt == 0 {
+                    i0 = i;
+                } else if sel_cnt == 1 {
+                    i1 = i;
+                }
+                sel_cnt += 1;
+                if sel_cnt > 2 {
+                    break;
+                }
+            }
+        }
+        if sel_cnt == 2 {
             let n = p.len();
             let adj = (i1 == i0 + 1) || (i0 == 0 && i1 == n - 1);
             if !adj {
-                let mut f1 = Vec::new();
-                for k in i0..=i1 { f1.push(p[k]); }
-                let mut f2 = Vec::new();
-                for k in i1..n { f2.push(p[k]); }
-                for k in 0..=i0 { f2.push(p[k]); }
+                let mut f1 = Vec::with_capacity(i1 - i0 + 1);
+                f1.extend_from_slice(&p[i0..=i1]);
+                let mut f2 = Vec::with_capacity((n - i1) + i0 + 1);
+                f2.extend_from_slice(&p[i1..n]);
+                f2.extend_from_slice(&p[0..=i0]);
                 new_polys.push(f1);
                 new_polys.push(f2);
                 from.extend([f, f]);
@@ -1865,13 +1873,29 @@ pub fn beautify_fill(mesh: &mut Mesh, max_angle_rad: f32, max_passes: u32) -> u3
         norm3(cross3(sub3(pb, pa), sub3(pc, pa)))
     };
 
-    // Precompute triangle normals once and update only flipped pairs in place (avoids 3x redundant recompute per edge).
-    let mut tri_nrms: Vec<[f32; 3]> = (0..tc)
-        .map(|t| {
-            let tb = t * 3;
-            tri_nrm(&mesh.geom, mesh.geom.tri_indices[tb], mesh.geom.tri_indices[tb + 1], mesh.geom.tri_indices[tb + 2])
-        })
-        .collect();
+    // Precompute triangle normals once (parallel on dense meshes) and update only flipped pairs in place.
+    let mut tri_nrms: Vec<[f32; 3]> = if tc >= 8192 {
+        let mut out = Vec::with_capacity(tc);
+        // SAFETY: Copy POD; `parallel_for` writes every index `0..tc` below.
+        unsafe { out.set_len(tc); }
+        let dst_p = out.as_mut_ptr() as usize;
+        let g = &mesh.geom;
+        crate::pool::parallel_for(tc, 2048, |beg, end| unsafe {
+            let dst = dst_p as *mut [f32; 3];
+            for t in beg..end {
+                let tb = t * 3;
+                *dst.add(t) = tri_nrm(g, g.tri_indices[tb], g.tri_indices[tb + 1], g.tri_indices[tb + 2]);
+            }
+        });
+        out
+    } else {
+        (0..tc)
+            .map(|t| {
+                let tb = t * 3;
+                tri_nrm(&mesh.geom, mesh.geom.tri_indices[tb], mesh.geom.tri_indices[tb + 1], mesh.geom.tri_indices[tb + 2])
+            })
+            .collect()
+    };
 
     // Inline edge incidence slots `(t0, t1, count)` reused across passes (zero per-edge Vec allocs).
     let mut edge_tris: DetHashMap<u64, (u32, u32, u8)> = det_map_with_capacity(tc * 3 / 2 + 16);
@@ -2027,34 +2051,34 @@ pub fn unsubdivide(mesh: &mut Mesh, iterations: u32) -> EditResult {
                 ring_edges[ei] = (next, prev);
             }
             if !valid { continue; }
-            // Chain the 4 outer corners around `v`!
+            // Chain the 4 outer corners around `v` on the stack (zero alloc on rejected vertices).
             let mut used_e = [false; 4];
             used_e[0] = true;
-            // Find quads sharing `next` / `prev` to order the 4 neighbors cyclically
-            let mut ordered = vec![ring_edges[0].0];
+            let mut ordered = [0u32; 4];
+            ordered[0] = ring_edges[0].0;
             let mut prev_target = ring_edges[0].1;
-            for _ in 0..3 {
+            for slot in &mut ordered[1..] {
                 if let Some(j) = (0..4).find(|&j| !used_e[j] && ring_edges[j].0 == prev_target) {
                     used_e[j] = true;
-                    ordered.push(ring_edges[j].0);
+                    *slot = ring_edges[j].0;
                     prev_target = ring_edges[j].1;
                 } else {
                     valid = false;
                     break;
                 }
             }
-            if !valid || ordered.len() != 4 { continue; }
+            if !valid { continue; }
             for &pi in v_qs { consumed[pi] = true; }
             let joined = [polys[v_qs[0]].0, polys[v_qs[1]].0, polys[v_qs[2]].0, polys[v_qs[3]].0];
             carry.face_joining(new_polys.len() as u32, &joined);
             from.push(joined[0]);
-            new_polys.push(ordered);
+            new_polys.push(ordered.to_vec());
         }
-        // Keep any unconsumed faces (boundaries/non-quads).
-        for (pi, (f, p)) in polys.iter().enumerate() {
+        // Keep any unconsumed faces (boundaries/non-quads) by moving instead of cloning.
+        for (pi, (f, p)) in polys.into_iter().enumerate() {
             if !consumed[pi] {
-                new_polys.push(p.clone());
-                from.push(*f);
+                new_polys.push(p);
+                from.push(f);
             }
         }
         // Compact remaining vertices
@@ -2070,13 +2094,14 @@ pub fn unsubdivide(mesh: &mut Mesh, iterations: u32) -> EditResult {
                 verts.push([mesh.geom.px[v], mesh.geom.py[v], mesh.geom.pz[v]]);
             }
         }
-        let remapped: Vec<Vec<u32>> = new_polys
-            .into_iter()
-            .map(|p| p.into_iter().map(|v| remap[v as usize]).collect())
-            .collect();
+        for p in &mut new_polys {
+            for v in p.iter_mut() {
+                *v = remap[*v as usize];
+            }
+        }
         carry.keep_verts(&kept);
         carry.faces_from(from);
-        rebuild_mesh_from_polys(mesh, verts, remapped, carry);
+        rebuild_mesh_from_polys(mesh, verts, new_polys, carry);
     }
     EditResult {
         vert_count: mesh.geom.vertex_count() as u32,
@@ -2178,15 +2203,31 @@ pub fn mask_sharpen(mesh: &mut Mesh, contrast: f32) -> u32 {
 /// **Sculpt → Face Sets → Face Set from Masked**: assigns `new_face_set_id` to every face whose vertices average `mask >= threshold`!
 pub fn face_set_from_masked(mesh: &mut Mesh, threshold: f32, new_face_set_id: i32) -> u32 {
     mesh.ensure_topology();
-    let polys = extract_live_polygons(mesh.topo.as_ref().unwrap());
     let fc = mesh.topo.as_ref().unwrap().face_first_he.len();
     let mask = mesh.attrs.get_f32(AttrDomain::Vertex, semantic::SCULPT_MASK).map(|s| s.to_vec()).unwrap_or_default();
     let mut updated = 0u32;
+    let topo = mesh.topo.as_ref().unwrap();
     if let AttrColumn::I32(fs) = mesh.attrs.ensure_column(AttrDomain::Face, semantic::FACE_SET, AttrType::I32, fc) {
-        for (fid, verts) in polys {
-            let avg: f32 = verts.iter().map(|&v| mask.get(v as usize).copied().unwrap_or(0.0)).sum::<f32>() / verts.len().max(1) as f32;
-            if avg >= threshold {
-                fs[fid as usize] = new_face_set_id;
+        for fid in topo.face_alive.iter_ones() {
+            let f = fid as usize;
+            let start = topo.face_first_he[f];
+            if start == NONE {
+                continue;
+            }
+            let mut sum = 0.0f32;
+            let mut n = 0u32;
+            let mut cur = start;
+            loop {
+                let v = topo.he_origin[cur as usize] as usize;
+                sum += mask.get(v).copied().unwrap_or(0.0);
+                n += 1;
+                cur = topo.he_next[cur as usize];
+                if cur == start || cur == NONE || n > 256 {
+                    break;
+                }
+            }
+            if n >= 3 && sum / (n as f32) >= threshold {
+                fs[f] = new_face_set_id;
                 updated += 1;
             }
         }

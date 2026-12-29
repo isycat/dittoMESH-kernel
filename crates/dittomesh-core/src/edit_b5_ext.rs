@@ -837,23 +837,17 @@ pub fn edit_solidify_faces(
 
     let mut out_polys = other_faces;
     out_polys.reserve(target_faces.len() * 2);
-    for (poly, f) in &target_faces {
-        // Original face (reversed if thickness > 0 so normals point outward)
-        let mut orig = poly.clone();
-        if thickness > 0.0 {
-            orig.reverse();
-        }
-        out_polys.push(orig);
+    for (mut poly, f) in target_faces {
         let mut shifted: Vec<u32> = poly.iter().map(|&v| dup_map[v as usize]).collect();
         if thickness <= 0.0 {
             shifted.reverse();
         }
-        out_polys.push(shifted);
-
-        // Rim quads on boundary edges
-        for i in 0..poly.len() {
+        // Rim quads on boundary edges (computed before reversing `poly`)
+        let base_len = out_polys.len();
+        let n = poly.len();
+        for i in 0..n {
             let a = poly[i];
-            let b = poly[(i + 1) % poly.len()];
+            let b = poly[(i + 1) % n];
             let key = if a < b { (a, b) } else { (b, a) };
             if edge_cnt.get(&key).copied().unwrap_or(0) == 1 {
                 let a2 = dup_map[a as usize];
@@ -865,7 +859,17 @@ pub fn edit_solidify_faces(
                 }
             }
         }
-        from.resize(out_polys.len(), *f);
+        let rim_count = out_polys.len() - base_len;
+        // Original face (reversed if thickness > 0 so normals point outward)
+        if thickness > 0.0 {
+            poly.reverse();
+        }
+        out_polys.push(poly);
+        out_polys.push(shifted);
+        if rim_count > 0 {
+            out_polys[base_len..].rotate_right(2);
+        }
+        from.resize(out_polys.len(), f);
     }
 
     carry.faces_from(from);
@@ -892,9 +896,15 @@ pub fn edit_wireframe_faces(
     let mut carry = Carry::new(geom, Some(topo), attrs);
     let mut from = Vec::with_capacity(faces.len());
     let has_sel = attrs.face_select.count_ones() > 0;
-    let mut out_polys = Vec::new();
+    let has_depth = depth.abs() > 1e-6;
+    let mut out_polys = Vec::with_capacity(polys.len() * if has_depth { 16 } else { 4 });
     let inset_t = thickness.clamp(0.02, 0.45);
     let half_d = depth * 0.5;
+    let mut outer_top = Vec::with_capacity(8);
+    let mut inner_top = Vec::with_capacity(8);
+    let mut outer_bot = Vec::with_capacity(8);
+    let mut inner_bot = Vec::with_capacity(8);
+    let mut inner_weights: Vec<(u32, f32)> = Vec::with_capacity(8);
 
     for (poly, f) in polys.into_iter().zip(faces) {
         if has_sel && !attrs.face_select.get(f as usize) {
@@ -913,10 +923,10 @@ pub fn edit_wireframe_faces(
         let inv = 1.0 / n as f32;
         let c = [cx * inv, cy * inv, cz * inv];
 
-        let mut outer_top = Vec::with_capacity(n);
-        let mut inner_top = Vec::with_capacity(n);
-        let mut outer_bot = Vec::with_capacity(n);
-        let mut inner_bot = Vec::with_capacity(n);
+        outer_top.clear();
+        inner_top.clear();
+        outer_bot.clear();
+        inner_bot.clear();
 
         for &v in &poly {
             let p = positions[v as usize];
@@ -929,8 +939,9 @@ pub fn edit_wireframe_faces(
             positions.push([p[0] - fnm[0] * half_d, p[1] - fnm[1] * half_d, p[2] - fnm[2] * half_d]);
             let ib = positions.len() as u32;
             positions.push([inp[0] - fnm[0] * half_d, inp[1] - fnm[1] * half_d, inp[2] - fnm[2] * half_d]);
-            let inner: Vec<(u32, f32)> = poly.iter().map(|&o| (o, inset_t * inv + if o == v { 1.0 - inset_t } else { 0.0 })).collect();
-            for (id, parts) in [(ot, &[(v, 1.0)][..]), (it, &inner), (ob, &[(v, 1.0)]), (ib, &inner)] {
+            inner_weights.clear();
+            inner_weights.extend(poly.iter().map(|&o| (o, inset_t * inv + if o == v { 1.0 - inset_t } else { 0.0 })));
+            for (id, parts) in [(ot, &[(v, 1.0)][..]), (it, &inner_weights), (ob, &[(v, 1.0)]), (ib, &inner_weights)] {
                 carry.vert(id, parts);
             }
             outer_top.push(ot);
@@ -943,7 +954,7 @@ pub fn edit_wireframe_faces(
             let j = (i + 1) % n;
             // Top frame face
             out_polys.push(vec![outer_top[i], outer_top[j], inner_top[j], inner_top[i]]);
-            if depth.abs() > 1e-6 {
+            if has_depth {
                 // Bottom frame face
                 out_polys.push(vec![outer_bot[j], outer_bot[i], inner_bot[i], inner_bot[j]]);
                 // Inner cutout wall
