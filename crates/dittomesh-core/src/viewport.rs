@@ -121,12 +121,37 @@ impl EditTransformSession {
             return 0;
         }
         let vc = mesh.geom.vertex_count();
-        for (&v, &rp) in self.verts.iter().zip(self.rest_positions.iter()) {
-            let i = v as usize;
-            if i >= vc { continue; }
-            mesh.geom.px[i] = delta_mat4[0] * rp[0] + delta_mat4[4] * rp[1] + delta_mat4[8] * rp[2] + delta_mat4[12];
-            mesh.geom.py[i] = delta_mat4[1] * rp[0] + delta_mat4[5] * rp[1] + delta_mat4[9] * rp[2] + delta_mat4[13];
-            mesh.geom.pz[i] = delta_mat4[2] * rp[0] + delta_mat4[6] * rp[1] + delta_mat4[10] * rp[2] + delta_mat4[14];
+        let m = *delta_mat4;
+        if self.verts.len() >= 16_384 {
+            let px_p = SharedMut(mesh.geom.px.as_mut_ptr());
+            let py_p = SharedMut(mesh.geom.py.as_mut_ptr());
+            let pz_p = SharedMut(mesh.geom.pz.as_mut_ptr());
+            let verts = &self.verts;
+            let rest = &self.rest_positions;
+            parallel_for(verts.len(), 4096, |s, e| {
+                let (px_p, py_p, pz_p) = (&px_p, &py_p, &pz_p);
+                for k in s..e {
+                    let i = verts[k] as usize;
+                    if i >= vc {
+                        continue;
+                    }
+                    let rp = rest[k];
+                    // SAFETY: `self.verts` contains unique vertex indices.
+                    unsafe {
+                        *px_p.0.add(i) = m[0] * rp[0] + m[4] * rp[1] + m[8] * rp[2] + m[12];
+                        *py_p.0.add(i) = m[1] * rp[0] + m[5] * rp[1] + m[9] * rp[2] + m[13];
+                        *pz_p.0.add(i) = m[2] * rp[0] + m[6] * rp[1] + m[10] * rp[2] + m[14];
+                    }
+                }
+            });
+        } else {
+            for (&v, &rp) in self.verts.iter().zip(self.rest_positions.iter()) {
+                let i = v as usize;
+                if i >= vc { continue; }
+                mesh.geom.px[i] = m[0] * rp[0] + m[4] * rp[1] + m[8] * rp[2] + m[12];
+                mesh.geom.py[i] = m[1] * rp[0] + m[5] * rp[1] + m[9] * rp[2] + m[13];
+                mesh.geom.pz[i] = m[2] * rp[0] + m[6] * rp[1] + m[10] * rp[2] + m[14];
+            }
         }
         self.whole = (self.verts.len() == vc).then_some(*delta_mat4);
         mesh.pbvh.invalidate();
@@ -264,8 +289,27 @@ impl EditOverlayCache {
                 }
                 self.read_from_triangles = triangles;
             }
-            for (flags, edge) in self.edge_flags.iter_mut().zip(self.edge_pairs.chunks_exact(2)) {
-                *flags = *flags & EDGE_FLAG_BOUNDARY | if uv_cuts.contains(edge[0], edge[1]) { EDGE_FLAG_UV_CUT } else { 0 };
+            if uv_cuts.is_empty() {
+                for flags in &mut self.edge_flags {
+                    *flags &= EDGE_FLAG_BOUNDARY;
+                }
+            } else if self.edge_flags.len() >= 16_384 {
+                let flags_p = SharedMut(self.edge_flags.as_mut_ptr());
+                let pairs = &self.edge_pairs;
+                parallel_for(self.edge_flags.len(), 8192, |s, e| {
+                    let flags_p = &flags_p;
+                    for i in s..e {
+                        // SAFETY: disjoint range per chunk.
+                        let f = unsafe { &mut *flags_p.0.add(i) };
+                        let a = pairs[i * 2];
+                        let b = pairs[i * 2 + 1];
+                        *f = (*f & EDGE_FLAG_BOUNDARY) | if uv_cuts.contains(a, b) { EDGE_FLAG_UV_CUT } else { 0 };
+                    }
+                });
+            } else {
+                for (flags, edge) in self.edge_flags.iter_mut().zip(self.edge_pairs.chunks_exact(2)) {
+                    *flags = (*flags & EDGE_FLAG_BOUNDARY) | if uv_cuts.contains(edge[0], edge[1]) { EDGE_FLAG_UV_CUT } else { 0 };
+                }
             }
         }
         self.cached_topo_gen = tgen;
@@ -1723,18 +1767,34 @@ fn compute_auto_smooth_corner_normals(
     }
     // Triangles sharing a single quad or n-gon face (`face_tri_counts[f] > 1`) use the face's unified Newell normal
     // so quads and dissolved n-gons shade cleanly as one planar face instead of creased internal diagonals.
-    for t in 0..if face_accum_n.is_empty() { 0 } else { tc } {
-        if let Some(&fid) = tri_to_face.get(t) {
-            let f = fid as usize;
+    if !face_accum_n.is_empty() {
+        for f in 0..faces {
             if face_tri_counts[f] > 1 {
                 let fn_acc = face_accum_n[f];
                 let flen = (fn_acc[0] * fn_acc[0] + fn_acc[1] * fn_acc[1] + fn_acc[2] * fn_acc[2]).sqrt();
                 if flen > 1e-12 {
                     let inv = 1.0 / flen;
-                    tri_unit[t] = [fn_acc[0] * inv, fn_acc[1] * inv, fn_acc[2] * inv];
+                    face_accum_n[f] = [fn_acc[0] * inv, fn_acc[1] * inv, fn_acc[2] * inv];
+                } else {
+                    face_tri_counts[f] = 0;
                 }
             }
         }
+        let unit_p = SharedMut(tri_unit.as_mut_ptr());
+        let ftc = &face_tri_counts;
+        let fnorm = &face_accum_n;
+        parallel_for(tc, 8192, |first, last| {
+            let unit_p = &unit_p;
+            for t in first..last {
+                if let Some(&fid) = tri_to_face.get(t) {
+                    let f = fid as usize;
+                    if ftc[f] > 1 {
+                        // SAFETY: disjoint range per chunk.
+                        unsafe { *unit_p.0.add(t) = fnorm[f] };
+                    }
+                }
+            }
+        });
     }
 
     let mut owned_around;
