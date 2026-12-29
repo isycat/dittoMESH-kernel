@@ -113,40 +113,256 @@ struct ChannelSnapshot {
     custom: Vec<Vec<f32>>,
 }
 
-impl ChannelSnapshot {
-    fn new(count: usize, custom_defaults: &[f32]) -> Self {
+const PARALLEL_PLANE_THRESHOLD: usize = 16_384;
+const PARALLEL_COPY_U32_THRESHOLD: usize = 65_536;
+
+fn alloc_uninit_f32(count: usize) -> Vec<f32> {
+    let mut v = Vec::with_capacity(count);
+    // SAFETY: `f32` is `Copy`; callers fill every slot `0..count` before reading.
+    unsafe { v.set_len(count) };
+    v
+}
+
+fn copy_u32_slice_parallel(dst: &mut [u32], src: &[u32]) {
+    let len = dst.len().min(src.len());
+    if len < PARALLEL_COPY_U32_THRESHOLD {
+        dst[..len].copy_from_slice(&src[..len]);
+        return;
+    }
+    let dst_ptr = dst.as_mut_ptr() as usize;
+    let src_ptr = src.as_ptr() as usize;
+    parallel_for(len, 16_384, |s, e| unsafe {
+        std::ptr::copy_nonoverlapping((src_ptr as *const u32).add(s), (dst_ptr as *mut u32).add(s), e - s);
+    });
+}
+
+fn clone_u32_vec_parallel(src: &[u32]) -> Vec<u32> {
+    let len = src.len();
+    if len < PARALLEL_COPY_U32_THRESHOLD {
+        return src.to_vec();
+    }
+    let mut out = Vec::with_capacity(len);
+    // SAFETY: `u32` is `Copy`; `copy_u32_slice_parallel` writes every slot `0..len`.
+    unsafe { out.set_len(len) };
+    copy_u32_slice_parallel(&mut out, src);
+    out
+}
+
+struct InitChannelValues {
+    r: f32,
+    g: f32,
+    b: f32,
+    ao: f32,
+    rough: f32,
+    metal: f32,
+    height: f32,
+    em: f32,
+    custom: Vec<f32>,
+}
+
+impl InitChannelValues {
+    fn defaults(custom_defaults: &[f32]) -> Self {
         Self {
-            r: vec![DEFAULT_BASE; count],
-            g: vec![DEFAULT_BASE; count],
-            b: vec![DEFAULT_BASE; count],
-            ao: vec![1.0; count],
-            rough: vec![DEFAULT_ROUGH; count],
-            metal: vec![0.0; count],
-            height: vec![0.0; count],
-            em: vec![0.0; count],
-            custom: custom_defaults
-                .iter()
-                .map(|&d| vec![d.clamp(0.0, 1.0); count])
-                .collect(),
+            r: DEFAULT_BASE,
+            g: DEFAULT_BASE,
+            b: DEFAULT_BASE,
+            ao: 1.0,
+            rough: DEFAULT_ROUGH,
+            metal: 0.0,
+            height: 0.0,
+            em: 0.0,
+            custom: custom_defaults.iter().map(|&d| d.clamp(0.0, 1.0)).collect(),
         }
     }
 
-    fn reset(&mut self, count: usize, custom_defaults: &[f32]) {
-        fn reset_plane(v: &mut Vec<f32>, count: usize, val: f32) {
-            v.clear();
-            v.resize(count, val);
+    fn from_layer0_if_opaque_uniform(
+        layer: &DittoMatEvalLayer,
+        custom_defaults: &[f32],
+        custom_slots: &[DittoMatCustomSlot],
+    ) -> Option<Self> {
+        let opacity = layer.opacity.clamp(0.0, 1.0);
+        if opacity < 1.0 || layer.blend_mode != 0 || layer_needs_pattern_buffer(layer) {
+            return None;
         }
-        reset_plane(&mut self.r, count, DEFAULT_BASE);
-        reset_plane(&mut self.g, count, DEFAULT_BASE);
-        reset_plane(&mut self.b, count, DEFAULT_BASE);
-        reset_plane(&mut self.ao, count, 1.0);
-        reset_plane(&mut self.rough, count, DEFAULT_ROUGH);
-        reset_plane(&mut self.metal, count, 0.0);
-        reset_plane(&mut self.height, count, 0.0);
-        reset_plane(&mut self.em, count, 0.0);
-        for (plane, &d) in self.custom.iter_mut().zip(custom_defaults) {
-            reset_plane(plane, count, d.clamp(0.0, 1.0));
+        let mut vals = Self::defaults(custom_defaults);
+        if (layer.enable_flags & DITTOMAT_ENABLE_BASE_COLOR) != 0 {
+            vals.r = layer.base_r.clamp(0.0, 2.0);
+            vals.g = layer.base_g.clamp(0.0, 2.0);
+            vals.b = layer.base_b.clamp(0.0, 2.0);
         }
+        if (layer.enable_flags & DITTOMAT_ENABLE_ROUGHNESS) != 0 {
+            vals.rough = layer.roughness.clamp(0.0, 2.0);
+        }
+        if (layer.enable_flags & DITTOMAT_ENABLE_METALLIC) != 0 {
+            vals.metal = layer.metallic.clamp(0.0, 2.0);
+        }
+        if (layer.enable_flags & DITTOMAT_ENABLE_EMISSIVE) != 0 {
+            vals.em = layer.emissive.clamp(0.0, 2.0);
+        }
+        if (layer.enable_flags & DITTOMAT_ENABLE_HEIGHT) != 0 {
+            vals.height = layer.height.clamp(0.0, 2.0);
+            let ao_sub = layer.height.abs() * opacity * AO_HEIGHT_STRENGTH;
+            if ao_sub > 0.0 {
+                vals.ao = (1.0 - ao_sub).clamp(MIN_AO, 1.0);
+            }
+        }
+        let c_start = (layer.custom_offset as usize).min(custom_slots.len());
+        let c_end = c_start.saturating_add(layer.custom_count as usize).min(custom_slots.len());
+        for slot in &custom_slots[c_start..c_end] {
+            let ci = slot.channel_index as usize;
+            if ci < vals.custom.len() {
+                vals.custom[ci] = slot.value.clamp(0.0, 2.0);
+            }
+        }
+        Some(vals)
+    }
+}
+
+impl ChannelSnapshot {
+    fn new_with_values(count: usize, vals: &InitChannelValues) -> Self {
+        if count < PARALLEL_PLANE_THRESHOLD {
+            return Self {
+                r: vec![vals.r; count],
+                g: vec![vals.g; count],
+                b: vec![vals.b; count],
+                ao: vec![vals.ao; count],
+                rough: vec![vals.rough; count],
+                metal: vec![vals.metal; count],
+                height: vec![vals.height; count],
+                em: vec![vals.em; count],
+                custom: vals.custom.iter().map(|&v| vec![v; count]).collect(),
+            };
+        }
+        let mut snap = Self {
+            r: alloc_uninit_f32(count),
+            g: alloc_uninit_f32(count),
+            b: alloc_uninit_f32(count),
+            ao: alloc_uninit_f32(count),
+            rough: alloc_uninit_f32(count),
+            metal: alloc_uninit_f32(count),
+            height: alloc_uninit_f32(count),
+            em: alloc_uninit_f32(count),
+            custom: vals.custom.iter().map(|_| alloc_uninit_f32(count)).collect(),
+        };
+        snap.fill_all_parallel(count, vals);
+        snap
+    }
+
+    fn reset_with_values(&mut self, count: usize, vals: &InitChannelValues) {
+        fn resize_plane(v: &mut Vec<f32>, count: usize) {
+            if v.capacity() < count {
+                v.reserve(count - v.len());
+            }
+            // SAFETY: `f32` is `Copy`; caller overwrites every slot `0..count` immediately below.
+            unsafe { v.set_len(count) };
+        }
+        resize_plane(&mut self.r, count);
+        resize_plane(&mut self.g, count);
+        resize_plane(&mut self.b, count);
+        resize_plane(&mut self.ao, count);
+        resize_plane(&mut self.rough, count);
+        resize_plane(&mut self.metal, count);
+        resize_plane(&mut self.height, count);
+        resize_plane(&mut self.em, count);
+        for plane in &mut self.custom {
+            resize_plane(plane, count);
+        }
+        if count < PARALLEL_PLANE_THRESHOLD {
+            self.r.fill(vals.r);
+            self.g.fill(vals.g);
+            self.b.fill(vals.b);
+            self.ao.fill(vals.ao);
+            self.rough.fill(vals.rough);
+            self.metal.fill(vals.metal);
+            self.height.fill(vals.height);
+            self.em.fill(vals.em);
+            for (plane, &v) in self.custom.iter_mut().zip(&vals.custom) {
+                plane.fill(v);
+            }
+        } else {
+            self.fill_all_parallel(count, vals);
+        }
+    }
+
+    fn fill_all_parallel(&mut self, count: usize, vals: &InitChannelValues) {
+        let r_ptr = self.r.as_mut_ptr() as usize;
+        let g_ptr = self.g.as_mut_ptr() as usize;
+        let b_ptr = self.b.as_mut_ptr() as usize;
+        let ao_ptr = self.ao.as_mut_ptr() as usize;
+        let rough_ptr = self.rough.as_mut_ptr() as usize;
+        let metal_ptr = self.metal.as_mut_ptr() as usize;
+        let height_ptr = self.height.as_mut_ptr() as usize;
+        let em_ptr = self.em.as_mut_ptr() as usize;
+        let custom_ptrs: Vec<(usize, f32)> = self
+            .custom
+            .iter_mut()
+            .zip(&vals.custom)
+            .map(|(plane, &v)| (plane.as_mut_ptr() as usize, v))
+            .collect();
+        let (vr, vg, vb, vao, vrough, vmetal, vheight, vem) = (
+            vals.r, vals.g, vals.b, vals.ao, vals.rough, vals.metal, vals.height, vals.em,
+        );
+        parallel_for(count, 4096, |s, e| {
+            let len = e - s;
+            unsafe {
+                std::slice::from_raw_parts_mut((r_ptr as *mut f32).add(s), len).fill(vr);
+                std::slice::from_raw_parts_mut((g_ptr as *mut f32).add(s), len).fill(vg);
+                std::slice::from_raw_parts_mut((b_ptr as *mut f32).add(s), len).fill(vb);
+                std::slice::from_raw_parts_mut((ao_ptr as *mut f32).add(s), len).fill(vao);
+                std::slice::from_raw_parts_mut((rough_ptr as *mut f32).add(s), len).fill(vrough);
+                std::slice::from_raw_parts_mut((metal_ptr as *mut f32).add(s), len).fill(vmetal);
+                std::slice::from_raw_parts_mut((height_ptr as *mut f32).add(s), len).fill(vheight);
+                std::slice::from_raw_parts_mut((em_ptr as *mut f32).add(s), len).fill(vem);
+                for &(cp, v) in &custom_ptrs {
+                    std::slice::from_raw_parts_mut((cp as *mut f32).add(s), len).fill(v);
+                }
+            }
+        });
+    }
+
+    fn clone_parallel(&self) -> Self {
+        let count = self.r.len();
+        if count < PARALLEL_PLANE_THRESHOLD {
+            return self.clone();
+        }
+        let mut out = Self {
+            r: alloc_uninit_f32(count),
+            g: alloc_uninit_f32(count),
+            b: alloc_uninit_f32(count),
+            ao: alloc_uninit_f32(count),
+            rough: alloc_uninit_f32(count),
+            metal: alloc_uninit_f32(count),
+            height: alloc_uninit_f32(count),
+            em: alloc_uninit_f32(count),
+            custom: self.custom.iter().map(|_| alloc_uninit_f32(count)).collect(),
+        };
+        let pairs: Vec<(usize, usize)> = [
+            (out.r.as_mut_ptr() as usize, self.r.as_ptr() as usize),
+            (out.g.as_mut_ptr() as usize, self.g.as_ptr() as usize),
+            (out.b.as_mut_ptr() as usize, self.b.as_ptr() as usize),
+            (out.ao.as_mut_ptr() as usize, self.ao.as_ptr() as usize),
+            (out.rough.as_mut_ptr() as usize, self.rough.as_ptr() as usize),
+            (out.metal.as_mut_ptr() as usize, self.metal.as_ptr() as usize),
+            (out.height.as_mut_ptr() as usize, self.height.as_ptr() as usize),
+            (out.em.as_mut_ptr() as usize, self.em.as_ptr() as usize),
+        ]
+        .into_iter()
+        .chain(
+            out.custom
+                .iter_mut()
+                .zip(&self.custom)
+                .map(|(d, s)| (d.as_mut_ptr() as usize, s.as_ptr() as usize)),
+        )
+        .collect();
+        parallel_for(count, 4096, |s, e| {
+            let len = e - s;
+            unsafe {
+                for &(dp, sp) in &pairs {
+                    std::ptr::copy_nonoverlapping((sp as *const f32).add(s), (dp as *mut f32).add(s), len);
+                }
+            }
+        });
+        out
     }
 
     fn approx_bytes(&self) -> usize {
@@ -328,24 +544,30 @@ impl DittoMatEvaluatorEngine {
         if let Some(hit) = self.results.get_mut(&result_key) {
             hit.last_used = now;
             self.stats.cache_hits += 1;
-            out_base[..count].copy_from_slice(&hit.base[..count]);
+            copy_u32_slice_parallel(&mut out_base[..count], &hit.base[..count]);
             if solo_custom_idx < 0 {
                 if out_aorm.len() >= count && hit.aorm.len() >= count {
-                    out_aorm[..count].copy_from_slice(&hit.aorm[..count]);
+                    copy_u32_slice_parallel(&mut out_aorm[..count], &hit.aorm[..count]);
                 }
                 if (hit.flags & DITTOMAT_FLAG_HAS_EMISSIVE) != 0 && out_emissive.len() >= count && hit.emissive.len() >= count {
-                    out_emissive[..count].copy_from_slice(&hit.emissive[..count]);
+                    copy_u32_slice_parallel(&mut out_emissive[..count], &hit.emissive[..count]);
                 }
                 if (hit.flags & DITTOMAT_FLAG_HAS_NORMAL) != 0 && out_normal.len() >= count && hit.normal.len() >= count {
-                    out_normal[..count].copy_from_slice(&hit.normal[..count]);
+                    copy_u32_slice_parallel(&mut out_normal[..count], &hit.normal[..count]);
                 }
                 if (hit.flags & DITTOMAT_FLAG_HAS_OPENPBR) != 0 && out_openpbr.len() >= count && hit.openpbr.len() >= count {
-                    out_openpbr[..count].copy_from_slice(&hit.openpbr[..count]);
+                    copy_u32_slice_parallel(&mut out_openpbr[..count], &hit.openpbr[..count]);
                 }
             }
             return Ok(hit.flags);
         }
 
+        let any_em_layer = layers
+            .iter()
+            .any(|l| l.opacity > 0.0 && (l.enable_flags & DITTOMAT_ENABLE_EMISSIVE) != 0 && l.emissive > 0.0);
+        let any_height_layer = layers
+            .iter()
+            .any(|l| l.opacity > 0.0 && (l.enable_flags & DITTOMAT_ENABLE_HEIGHT) != 0 && l.height != 0.0);
         let texel_bytes = (8 + custom_defaults.len()) * std::mem::size_of::<f32>();
         if solo_custom_idx < 0 && sz > BAND_ROWS && count.saturating_mul(texel_bytes) > self.max_cache_bytes / 2 {
             // Nothing in between fits in the cache, so nothing in between has to exist for the whole texture at once.
@@ -353,7 +575,18 @@ impl DittoMatEvaluatorEngine {
                 return Err(format!("Output channel buffer too small for {size}x{size}"));
             }
             let flags = evaluate_in_bands(
-                sz, layers, custom_defaults, custom_slots, role_indices, out_base, out_aorm, out_emissive, out_normal, out_openpbr,
+                sz,
+                layers,
+                custom_defaults,
+                custom_slots,
+                role_indices,
+                any_em_layer,
+                any_height_layer,
+                out_base,
+                out_aorm,
+                out_emissive,
+                out_normal,
+                out_openpbr,
             );
             self.stats.layers_blended += layers.len() as u64;
             self.stats.patterns_computed += layers.iter().filter(|l| l.opacity > 0.0 && layer_needs_pattern_buffer(l)).count() as u64;
@@ -369,13 +602,41 @@ impl DittoMatEvaluatorEngine {
             let pkey = prefix_hashes[idx];
             if let Some(pre) = self.prefixes.get_mut(&pkey) {
                 pre.last_used = now;
-                channels = Some(pre.snapshot.clone());
+                channels = Some(pre.snapshot.clone_parallel());
                 start_layer = idx;
                 self.stats.prefix_layers_reused += idx as u64;
                 break;
             }
         }
-        let mut ch = channels.unwrap_or_else(|| ChannelSnapshot::new(count, custom_defaults));
+        let mut ch = if let Some(cached) = channels {
+            cached
+        } else if let Some(folded) = layers
+            .first()
+            .and_then(|l0| InitChannelValues::from_layer0_if_opaque_uniform(l0, custom_defaults, custom_slots))
+        {
+            let snap = ChannelSnapshot::new_with_values(count, &folded);
+            self.stats.layers_blended += 1;
+            let snap_bytes = snap.approx_bytes();
+            if 1 < layers.len() && snap_bytes <= self.max_cache_bytes / 2 {
+                let pkey = prefix_hashes[1];
+                if !self.prefixes.contains_key(&pkey) {
+                    let ptick = self.next_tick();
+                    self.evict_if_needed(snap_bytes);
+                    self.cache_bytes += snap_bytes;
+                    self.prefixes.insert(
+                        pkey,
+                        CachedPrefix {
+                            snapshot: snap.clone_parallel(),
+                            last_used: ptick,
+                        },
+                    );
+                }
+            }
+            start_layer = 1;
+            snap
+        } else {
+            ChannelSnapshot::new_with_values(count, &InitChannelValues::defaults(custom_defaults))
+        };
 
         // 3. Evaluate remaining layers start_layer..layers.len() using cached/parallel pattern×mask.
         for li in start_layer..layers.len() {
@@ -426,7 +687,7 @@ impl DittoMatEvaluatorEngine {
                     self.prefixes.insert(
                         pkey,
                         CachedPrefix {
-                            snapshot: ch.clone(),
+                            snapshot: ch.clone_parallel(),
                             last_used: ptick,
                         },
                     );
@@ -463,6 +724,8 @@ impl DittoMatEvaluatorEngine {
                 sz,
                 0,
                 role_indices,
+                any_em_layer,
+                any_height_layer,
                 out_base,
                 out_aorm,
                 out_emissive,
@@ -500,20 +763,20 @@ impl DittoMatEvaluatorEngine {
             return;
         }
         let mut cached = CachedPackedResult {
-            base: out_base[..count].to_vec(),
-            aorm: if !is_solo { out_aorm[..count].to_vec() } else { Vec::new() },
+            base: clone_u32_vec_parallel(&out_base[..count]),
+            aorm: if !is_solo { clone_u32_vec_parallel(&out_aorm[..count]) } else { Vec::new() },
             emissive: if !is_solo && (flags & DITTOMAT_FLAG_HAS_EMISSIVE) != 0 {
-                out_emissive[..count].to_vec()
+                clone_u32_vec_parallel(&out_emissive[..count])
             } else {
                 Vec::new()
             },
             normal: if !is_solo && (flags & DITTOMAT_FLAG_HAS_NORMAL) != 0 {
-                out_normal[..count].to_vec()
+                clone_u32_vec_parallel(&out_normal[..count])
             } else {
                 Vec::new()
             },
             openpbr: if !is_solo && (flags & DITTOMAT_FLAG_HAS_OPENPBR) != 0 {
-                out_openpbr[..count].to_vec()
+                clone_u32_vec_parallel(&out_openpbr[..count])
             } else {
                 Vec::new()
             },
@@ -539,6 +802,8 @@ fn evaluate_in_bands(
     custom_defaults: &[f32],
     custom_slots: &[DittoMatCustomSlot],
     role_indices: [i32; 5],
+    any_em_layer: bool,
+    any_height_layer: bool,
     out_base: &mut [u32],
     out_aorm: &mut [u32],
     out_emissive: &mut [u32],
@@ -546,16 +811,23 @@ fn evaluate_in_bands(
     out_openpbr: &mut [u32],
 ) -> u32 {
     let mut all: Option<PackedRows> = None;
+    let (init_vals, remaining_layers) = match layers
+        .first()
+        .and_then(|l0| InitChannelValues::from_layer0_if_opaque_uniform(l0, custom_defaults, custom_slots))
+    {
+        Some(vals) => (vals, &layers[1..]),
+        None => (InitChannelValues::defaults(custom_defaults), layers),
+    };
     let max_band = (BAND_ROWS.min(size) + 2) * size;
-    let mut ch = ChannelSnapshot::new(max_band, custom_defaults);
+    let mut ch = ChannelSnapshot::new_with_values(max_band, &init_vals);
     let mut pattern: Vec<f32> = Vec::new();
     for first in (0..size).step_by(BAND_ROWS) {
         let rows = BAND_ROWS.min(size - first);
         let band_count = (rows + 2) * size;
         if first > 0 || band_count != max_band {
-            ch.reset(band_count, custom_defaults);
+            ch.reset_with_values(band_count, &init_vals);
         }
-        for layer in layers {
+        for layer in remaining_layers {
             let opacity = layer.opacity.clamp(0.0, 1.0);
             if opacity <= 0.0 {
                 continue;
@@ -573,6 +845,8 @@ fn evaluate_in_bands(
             size,
             1,
             role_indices,
+            any_em_layer,
+            any_height_layer,
             &mut out_base[texels.clone()],
             &mut out_aorm[texels.clone()],
             &mut out_emissive[texels.clone()],
@@ -900,6 +1174,8 @@ fn pack_pbr_textures_parallel(
     size: usize,
     halo: usize,
     role_indices: [i32; 5],
+    check_emissive: bool,
+    check_height: bool,
     out_base: &mut [u32],
     out_aorm: &mut [u32],
     out_emissive: &mut [u32],
@@ -947,18 +1223,25 @@ fn pack_pbr_textures_parallel(
             let cr = ch.r[i];
             let cg = ch.g[i];
             let cb = ch.b[i];
-            let em_v = ch.em[i];
-            let hv = ch.height[i];
-            local_min_h = local_min_h.min(hv);
-            local_max_h = local_max_h.max(hv);
+            let hv = if check_height {
+                let h = ch.height[i];
+                local_min_h = local_min_h.min(h);
+                local_max_h = local_max_h.max(h);
+                h
+            } else {
+                0.0
+            };
             unsafe {
                 *bp.add(texel) = pack_rgba(cr, cg, cb, alpha);
                 *ap.add(texel) = pack_rgba(ch.ao[i], ch.rough[i], ch.metal[i], hv);
-                if em_v > EMISSIVE_EPSILON {
-                    local_em = true;
-                    *ep.add(texel) = pack_rgb(cr * em_v, cg * em_v, cb * em_v);
-                } else {
-                    *ep.add(texel) = ALPHA_OPAQUE;
+                if check_emissive {
+                    let em_v = ch.em[i];
+                    if em_v > EMISSIVE_EPSILON {
+                        local_em = true;
+                        *ep.add(texel) = pack_rgb(cr * em_v, cg * em_v, cb * em_v);
+                    } else {
+                        *ep.add(texel) = ALPHA_OPAQUE;
+                    }
                 }
             }
         }
@@ -983,7 +1266,7 @@ fn pack_pbr_textures_parallel(
         if local_op {
             has_openpbr.store(true, Ordering::Relaxed);
         }
-        if local_min_h <= local_max_h {
+        if check_height && local_min_h <= local_max_h {
             let mut bounds = height_bounds.lock().unwrap();
             if local_min_h < bounds.0 {
                 bounds.0 = local_min_h;
@@ -994,9 +1277,11 @@ fn pack_pbr_textures_parallel(
         }
     });
 
-    let (min_h, max_h) = {
+    let (min_h, max_h) = if check_height {
         let (lo, hi) = height_bounds.into_inner().unwrap();
         if lo <= hi { (lo, hi) } else { (0.0, 0.0) }
+    } else {
+        (0.0, 0.0)
     };
     let packed = PackedRows {
         has_emissive: has_emissive.load(Ordering::Relaxed),
@@ -1005,7 +1290,7 @@ fn pack_pbr_textures_parallel(
         highest: max_h,
     };
     // With a halo, another band may have the heights that make the texture need normals.
-    if packed.has_normal() || halo > 0 {
+    if check_height && (packed.has_normal() || halo > 0) {
         let norm_ptr = out_normal.as_mut_ptr() as usize;
         let height = &ch.height;
         let last_x = size.saturating_sub(1);

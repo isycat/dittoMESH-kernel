@@ -65,9 +65,14 @@ impl Skeleton {
         let rest: Vec<BoneTransform> = bones.iter().map(|b| b.rest_transform()).collect();
         let mut world: Vec<Option<BoneMat3x4>> = vec![None; bones.len()];
         let parent = |b: usize| bones[b].parent.map(usize::from).filter(|&p| p < bones.len());
+        let mut open = Vec::with_capacity(bones.len());
         for bone in 0..bones.len() {
+            if world[bone].is_some() {
+                continue;
+            }
             // A parent can come after its child in the list.
-            let mut open = vec![bone];
+            open.clear();
+            open.push(bone);
             while let Some(&b) = open.last() {
                 let above = parent(b).filter(|_| open.len() <= bones.len());
                 if world[b].is_none()

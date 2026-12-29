@@ -597,6 +597,9 @@ pub fn uv_unwrap_lscm(
         }
         let r_tol2 = (b2 * 1e-8).max(1e-20);
         let max_cg = (relax_iters as usize * 12).clamp(100, 320);
+        const CG_CHUNK: usize = 2048;
+        let n_cg_chunks = if use_par_lscm { nl.div_ceil(CG_CHUNK) } else { 0 };
+        let mut chunk_sums = vec![0.0f64; n_cg_chunks];
         for _ in 0..max_cg {
             let mut pap = 0.0f64;
             if use_par_lscm {
@@ -606,35 +609,44 @@ pub fn uv_unwrap_lscm(
                 let ip_p = is_pinned.as_ptr() as usize;
                 let pp_p = p.as_ptr() as usize;
                 let ap_p = ap.as_mut_ptr() as usize;
-                crate::pool::parallel_for(nl, 2048, |beg, end| unsafe {
+                let cs_p = chunk_sums.as_mut_ptr() as usize;
+                crate::pool::parallel_for(n_cg_chunks, 1, |cb, ce| unsafe {
                     let rp = rp_p as *const u32;
                     let ci = ci_p as *const u32;
                     let ac = ac_p as *const [f64; 2];
                     let ip = ip_p as *const bool;
                     let pp = pp_p as *const [f64; 2];
                     let apo = ap_p as *mut [f64; 2];
-                    for i in beg..end {
-                        if *ip.add(i) { *apo.add(i) = [0.0, 0.0]; continue; }
-                        let s = *rp.add(i) as usize;
-                        let e = *rp.add(i + 1) as usize;
-                        let (mut ax, mut ay) = (0.0f64, 0.0f64);
-                        for idx in s..e {
-                            let nb = *ci.add(idx) as usize;
-                            if !*ip.add(nb) {
-                                let [c, k] = *ac.add(idx);
-                                let v = *pp.add(nb);
-                                ax += c * v[0] - k * v[1];
-                                ay += k * v[0] + c * v[1];
+                    let cs = cs_p as *mut f64;
+                    for ch in cb..ce {
+                        let beg = ch * CG_CHUNK;
+                        let end = (beg + CG_CHUNK).min(nl);
+                        let mut local_pap = 0.0f64;
+                        for i in beg..end {
+                            if *ip.add(i) {
+                                *apo.add(i) = [0.0, 0.0];
+                                continue;
                             }
+                            let s = *rp.add(i) as usize;
+                            let e = *rp.add(i + 1) as usize;
+                            let (mut ax, mut ay) = (0.0f64, 0.0f64);
+                            for idx in s..e {
+                                let nb = *ci.add(idx) as usize;
+                                if !*ip.add(nb) {
+                                    let [c, k] = *ac.add(idx);
+                                    let v = *pp.add(nb);
+                                    ax += c * v[0] - k * v[1];
+                                    ay += k * v[0] + c * v[1];
+                                }
+                            }
+                            *apo.add(i) = [ax, ay];
+                            let pi = *pp.add(i);
+                            local_pap += pi[0] * ax + pi[1] * ay;
                         }
-                        *apo.add(i) = [ax, ay];
+                        *cs.add(ch) = local_pap;
                     }
                 });
-                for i in 0..nl {
-                    if !is_pinned[i] {
-                        pap += p[i][0] * ap[i][0] + p[i][1] * ap[i][1];
-                    }
-                }
+                pap = chunk_sums.iter().sum();
             } else {
                 for i in 0..nl {
                     if is_pinned[i] { continue; }
@@ -656,27 +668,109 @@ pub fn uv_unwrap_lscm(
             }
             if pap <= 1e-28 { break; }
             let alpha = rz / pap;
-            let mut r2 = 0.0f64;
-            for i in 0..nl {
-                if is_pinned[i] { continue; }
-                uv[i][0] += alpha * p[i][0];
-                uv[i][1] += alpha * p[i][1];
-                r[i][0] -= alpha * ap[i][0];
-                r[i][1] -= alpha * ap[i][1];
-                r2 += r[i][0] * r[i][0] + r[i][1] * r[i][1];
-            }
+            let r2: f64 = if use_par_lscm {
+                let ip_p = is_pinned.as_ptr() as usize;
+                let pp_p = p.as_ptr() as usize;
+                let ap_p = ap.as_ptr() as usize;
+                let uv_p = uv.as_mut_ptr() as usize;
+                let rr_p = r.as_mut_ptr() as usize;
+                let cs_p = chunk_sums.as_mut_ptr() as usize;
+                crate::pool::parallel_for(n_cg_chunks, 1, |cb, ce| unsafe {
+                    let ip = ip_p as *const bool;
+                    let pp = pp_p as *const [f64; 2];
+                    let app = ap_p as *const [f64; 2];
+                    let uvo = uv_p as *mut [f64; 2];
+                    let ro = rr_p as *mut [f64; 2];
+                    let cs = cs_p as *mut f64;
+                    for ch in cb..ce {
+                        let beg = ch * CG_CHUNK;
+                        let end = (beg + CG_CHUNK).min(nl);
+                        let mut local_r2 = 0.0f64;
+                        for i in beg..end {
+                            if *ip.add(i) { continue; }
+                            let pi = *pp.add(i);
+                            let api = *app.add(i);
+                            let uvi = &mut *uvo.add(i);
+                            uvi[0] += alpha * pi[0];
+                            uvi[1] += alpha * pi[1];
+                            let ri = &mut *ro.add(i);
+                            ri[0] -= alpha * api[0];
+                            ri[1] -= alpha * api[1];
+                            local_r2 += ri[0] * ri[0] + ri[1] * ri[1];
+                        }
+                        *cs.add(ch) = local_r2;
+                    }
+                });
+                chunk_sums.iter().sum()
+            } else {
+                let mut sum = 0.0f64;
+                for i in 0..nl {
+                    if is_pinned[i] { continue; }
+                    uv[i][0] += alpha * p[i][0];
+                    uv[i][1] += alpha * p[i][1];
+                    r[i][0] -= alpha * ap[i][0];
+                    r[i][1] -= alpha * ap[i][1];
+                    sum += r[i][0] * r[i][0] + r[i][1] * r[i][1];
+                }
+                sum
+            };
             if r2 <= r_tol2 { break; }
             apply_ssor(&r, &mut z);
-            let mut new_rz = 0.0f64;
-            for i in 0..nl {
-                if is_pinned[i] { continue; }
-                new_rz += r[i][0] * z[i][0] + r[i][1] * z[i][1];
-            }
+            let new_rz: f64 = if use_par_lscm {
+                let ip_p = is_pinned.as_ptr() as usize;
+                let rr_p = r.as_ptr() as usize;
+                let zz_p = z.as_ptr() as usize;
+                let cs_p = chunk_sums.as_mut_ptr() as usize;
+                crate::pool::parallel_for(n_cg_chunks, 1, |cb, ce| unsafe {
+                    let ip = ip_p as *const bool;
+                    let rp = rr_p as *const [f64; 2];
+                    let zp = zz_p as *const [f64; 2];
+                    let cs = cs_p as *mut f64;
+                    for ch in cb..ce {
+                        let beg = ch * CG_CHUNK;
+                        let end = (beg + CG_CHUNK).min(nl);
+                        let mut local_rz = 0.0f64;
+                        for i in beg..end {
+                            if *ip.add(i) { continue; }
+                            let ri = *rp.add(i);
+                            let zi = *zp.add(i);
+                            local_rz += ri[0] * zi[0] + ri[1] * zi[1];
+                        }
+                        *cs.add(ch) = local_rz;
+                    }
+                });
+                chunk_sums.iter().sum()
+            } else {
+                let mut sum = 0.0f64;
+                for i in 0..nl {
+                    if is_pinned[i] { continue; }
+                    sum += r[i][0] * z[i][0] + r[i][1] * z[i][1];
+                }
+                sum
+            };
             let beta = if rz > 1e-28 { new_rz / rz } else { 0.0 };
-            for i in 0..nl {
-                if is_pinned[i] { continue; }
-                p[i][0] = z[i][0] + beta * p[i][0];
-                p[i][1] = z[i][1] + beta * p[i][1];
+            if use_par_lscm {
+                let ip_p = is_pinned.as_ptr() as usize;
+                let zz_p = z.as_ptr() as usize;
+                let pp_p = p.as_mut_ptr() as usize;
+                crate::pool::parallel_for(nl, CG_CHUNK, |beg, end| unsafe {
+                    let ip = ip_p as *const bool;
+                    let zp = zz_p as *const [f64; 2];
+                    let po = pp_p as *mut [f64; 2];
+                    for i in beg..end {
+                        if *ip.add(i) { continue; }
+                        let zi = *zp.add(i);
+                        let pi = &mut *po.add(i);
+                        pi[0] = zi[0] + beta * pi[0];
+                        pi[1] = zi[1] + beta * pi[1];
+                    }
+                });
+            } else {
+                for i in 0..nl {
+                    if is_pinned[i] { continue; }
+                    p[i][0] = z[i][0] + beta * p[i][0];
+                    p[i][1] = z[i][1] + beta * p[i][1];
+                }
             }
             rz = new_rz;
         }
@@ -738,9 +832,14 @@ pub fn uv_smart_project(
     let islands = extract_uv_islands(geom, Some(topo), attrs);
     if is_dense {
         let mut corner_uvs = vec![[0.0f32; 2]; geom.tri_count() * 3];
-        for island in &islands {
-            project_island(geom, &island.tris, &mut corner_uvs);
-        }
+        let cuv_p = corner_uvs.as_mut_ptr() as usize;
+        crate::pool::parallel_for(islands.len(), 1, |beg, end| {
+            let dst = cuv_p as *mut [f32; 2];
+            for idx in beg..end {
+                // SAFETY: islands partition `0..tc` into disjoint triangle indices.
+                unsafe { project_island_raw(geom, &islands[idx].tris, dst) };
+            }
+        });
         uv_pack_corner_islands(geom, &islands, &mut corner_uvs, margin, [0.0, 0.0], [1.0, 1.0], true);
         crate::uv_ext::store_corner_uvs(geom, attrs, dirty, corner_uvs);
     } else {
@@ -761,8 +860,11 @@ pub fn uv_smart_project(
     islands.len() as u32
 }
 
-/// Projects triangles along the way they face on average.
-fn project_island(geom: &GeometryStore, tris: &[u32], corner_uvs: &mut [[f32; 2]]) {
+/// Projects triangles along the way they face on average into disjoint corner slots at `dst`.
+///
+/// # Safety
+/// Every `t` in `tris` must satisfy `t * 3 + 2 < len` and be exclusive to this caller.
+unsafe fn project_island_raw(geom: &GeometryStore, tris: &[u32], dst: *mut [f32; 2]) {
     let at = |v: u32| [geom.px[v as usize], geom.py[v as usize], geom.pz[v as usize]];
     let mut facing = [0.0f32; 3];
     for &t in tris {
@@ -779,7 +881,7 @@ fn project_island(geom: &GeometryStore, tris: &[u32], corner_uvs: &mut [[f32; 2]
     for &t in tris {
         for corner in t as usize * 3..t as usize * 3 + 3 {
             let p = at(geom.tri_indices[corner]);
-            corner_uvs[corner] = [dot3(p, right), dot3(p, up)];
+            unsafe { *dst.add(corner) = [dot3(p, right), dot3(p, up)] };
         }
     }
 }
@@ -845,15 +947,52 @@ pub fn uv_pack_corner_islands(
 
     let base_u = region_min[0] + pad;
     let base_v = region_min[1] + pad;
-    for (bi, p) in placed.iter().enumerate() {
-        let b = &boxes[bi];
-        let isl = &islands[b.idx];
-        let affine = p.affine(b.td_scale * norm_scale, base_u, base_v);
-        for &ti in &isl.tris {
-            let tb = ti as usize * 3;
-            corner_uvs[tb] = affine.apply(corner_uvs[tb]);
-            corner_uvs[tb + 1] = affine.apply(corner_uvs[tb + 1]);
-            corner_uvs[tb + 2] = affine.apply(corner_uvs[tb + 2]);
+    let cuv_p = corner_uvs.as_mut_ptr() as usize;
+    if boxes.len() >= 2 && geom.tri_count() >= 4096 {
+        crate::pool::parallel_for(boxes.len(), 1, |beg, end| {
+            let dst = cuv_p as *mut [f32; 2];
+            for bi in beg..end {
+                let b = &boxes[bi];
+                let isl = &islands[b.idx];
+                let affine = placed[bi].affine(b.td_scale * norm_scale, base_u, base_v);
+                for &ti in &isl.tris {
+                    let tb = ti as usize * 3;
+                    // SAFETY: islands partition `0..tc` into disjoint triangle indices.
+                    unsafe {
+                        *dst.add(tb) = affine.apply(*dst.add(tb));
+                        *dst.add(tb + 1) = affine.apply(*dst.add(tb + 1));
+                        *dst.add(tb + 2) = affine.apply(*dst.add(tb + 2));
+                    }
+                }
+            }
+        });
+    } else if boxes.len() == 1 && islands[boxes[0].idx].tris.len() >= 4096 {
+        let b = &boxes[0];
+        let tris = &islands[b.idx].tris;
+        let affine = placed[0].affine(b.td_scale * norm_scale, base_u, base_v);
+        crate::pool::parallel_for(tris.len(), 4096, |beg, end| {
+            let dst = cuv_p as *mut [f32; 2];
+            for &ti in &tris[beg..end] {
+                let tb = ti as usize * 3;
+                // SAFETY: each triangle index appears once in `tris`.
+                unsafe {
+                    *dst.add(tb) = affine.apply(*dst.add(tb));
+                    *dst.add(tb + 1) = affine.apply(*dst.add(tb + 1));
+                    *dst.add(tb + 2) = affine.apply(*dst.add(tb + 2));
+                }
+            }
+        });
+    } else {
+        for (bi, p) in placed.iter().enumerate() {
+            let b = &boxes[bi];
+            let isl = &islands[b.idx];
+            let affine = p.affine(b.td_scale * norm_scale, base_u, base_v);
+            for &ti in &isl.tris {
+                let tb = ti as usize * 3;
+                corner_uvs[tb] = affine.apply(corner_uvs[tb]);
+                corner_uvs[tb + 1] = affine.apply(corner_uvs[tb + 1]);
+                corner_uvs[tb + 2] = affine.apply(corner_uvs[tb + 2]);
+            }
         }
     }
     true
@@ -864,38 +1003,50 @@ pub fn uv_project_box(geom: &GeometryStore, attrs: &mut AttributeStore, dirty: &
     let vc = geom.vertex_count();
     let tc = geom.tri_count();
     let s = if scale.abs() > 1e-6 { scale } else { 1.0 };
-    let mut corner_uvs = vec![[0.0f32; 2]; tc * 3];
+    let mut corner_uvs: Vec<[f32; 2]> = Vec::with_capacity(tc * 3);
     let mut vert_uvs = vec![[0.0f32; 2]; vc];
     let c = geom.aabb.center();
     let ext = geom.aabb.extent();
     let span = ext[0].max(ext[1]).max(ext[2]).max(1e-5);
     let inv_span = s / span;
+    let cuv_p = corner_uvs.as_mut_ptr() as usize;
+    crate::pool::parallel_for(tc, 4096, |beg, end| {
+        let dst = cuv_p as *mut [f32; 2];
+        for t in beg..end {
+            let tb = t * 3;
+            let (a, b, d) = (
+                geom.tri_indices[tb] as usize,
+                geom.tri_indices[tb + 1] as usize,
+                geom.tri_indices[tb + 2] as usize,
+            );
+            let e1 = [geom.px[b] - geom.px[a], geom.py[b] - geom.py[a], geom.pz[b] - geom.pz[a]];
+            let e2 = [geom.px[d] - geom.px[a], geom.py[d] - geom.py[a], geom.pz[d] - geom.pz[a]];
+            let fnx = (e1[1] * e2[2] - e1[2] * e2[1]).abs();
+            let fny = (e1[2] * e2[0] - e1[0] * e2[2]).abs();
+            let fnz = (e1[0] * e2[1] - e1[1] * e2[0]).abs();
+            for (k, &vi) in [a, b, d].iter().enumerate() {
+                let px = (geom.px[vi] - c[0]) * inv_span + 0.5;
+                let py = (geom.py[vi] - c[1]) * inv_span + 0.5;
+                let pz = (geom.pz[vi] - c[2]) * inv_span + 0.5;
+                let uv = if fnx >= fny && fnx >= fnz {
+                    [pz, py]
+                } else if fny >= fnx && fny >= fnz {
+                    [px, pz]
+                } else {
+                    [px, py]
+                };
+                // SAFETY: disjoint `[beg..end)` triangle ranges within `0..tc * 3`.
+                unsafe { *dst.add(tb + k) = uv };
+            }
+        }
+    });
+    // SAFETY: `parallel_for` wrote every slot in `0..tc * 3`.
+    unsafe { corner_uvs.set_len(tc * 3) };
     for t in 0..tc {
         let tb = t * 3;
-        let (a, b, d) = (
-            geom.tri_indices[tb] as usize,
-            geom.tri_indices[tb + 1] as usize,
-            geom.tri_indices[tb + 2] as usize,
-        );
-        let e1 = [geom.px[b] - geom.px[a], geom.py[b] - geom.py[a], geom.pz[b] - geom.pz[a]];
-        let e2 = [geom.px[d] - geom.px[a], geom.py[d] - geom.py[a], geom.pz[d] - geom.pz[a]];
-        let fnx = (e1[1] * e2[2] - e1[2] * e2[1]).abs();
-        let fny = (e1[2] * e2[0] - e1[0] * e2[2]).abs();
-        let fnz = (e1[0] * e2[1] - e1[1] * e2[0]).abs();
-        for (k, &vi) in [a, b, d].iter().enumerate() {
-            let px = (geom.px[vi] - c[0]) * inv_span + 0.5;
-            let py = (geom.py[vi] - c[1]) * inv_span + 0.5;
-            let pz = (geom.pz[vi] - c[2]) * inv_span + 0.5;
-            let uv = if fnx >= fny && fnx >= fnz {
-                [pz, py]
-            } else if fny >= fnx && fny >= fnz {
-                [px, pz]
-            } else {
-                [px, py]
-            };
-            corner_uvs[tb + k] = uv;
-            vert_uvs[vi] = uv;
-        }
+        vert_uvs[geom.tri_indices[tb] as usize] = corner_uvs[tb];
+        vert_uvs[geom.tri_indices[tb + 1] as usize] = corner_uvs[tb + 1];
+        vert_uvs[geom.tri_indices[tb + 2] as usize] = corner_uvs[tb + 2];
     }
     attrs.columns.insert((AttrDomain::Corner, semantic::UV0.to_string()), AttrColumn::Vec2(corner_uvs));
     attrs.columns.insert((AttrDomain::Vertex, semantic::UV0.to_string()), AttrColumn::Vec2(vert_uvs));
@@ -927,26 +1078,42 @@ pub fn uv_project_cylindrical(geom: &GeometryStore, attrs: &mut AttributeStore, 
     let inv_h = 1.0 / (bb.max[1] - bb.min[1]).max(1e-6);
     let cx = 0.5 * (bb.min[0] + bb.max[0]);
     let cz = 0.5 * (bb.min[2] + bb.max[2]);
-    let vert_uvs: Vec<[f32; 2]> = (0..vc)
-        .map(|v| {
+    let mut vert_uvs: Vec<[f32; 2]> = Vec::with_capacity(vc);
+    let vuv_p = vert_uvs.as_mut_ptr() as usize;
+    crate::pool::parallel_for(vc, 4096, |beg, end| {
+        let dst = vuv_p as *mut [f32; 2];
+        for v in beg..end {
             let u = (geom.pz[v] - cz).atan2(geom.px[v] - cx) * INV_TAU + 0.5;
             let vv = (geom.py[v] - bb.min[1]) * inv_h;
-            [u, vv]
-        })
-        .collect();
-    let mut corner_uvs = vec![[0.0f32; 2]; tc * 3];
-    for t in 0..tc {
-        let tb = t * 3;
-        let mut tri = [
-            vert_uvs[geom.tri_indices[tb] as usize],
-            vert_uvs[geom.tri_indices[tb + 1] as usize],
-            vert_uvs[geom.tri_indices[tb + 2] as usize],
-        ];
-        unwrap_dateline_tri(&mut tri);
-        corner_uvs[tb] = tri[0];
-        corner_uvs[tb + 1] = tri[1];
-        corner_uvs[tb + 2] = tri[2];
-    }
+            // SAFETY: disjoint `[beg..end)` vertex ranges within `0..vc`.
+            unsafe { *dst.add(v) = [u, vv] };
+        }
+    });
+    // SAFETY: `parallel_for` wrote every slot in `0..vc`.
+    unsafe { vert_uvs.set_len(vc) };
+    let mut corner_uvs: Vec<[f32; 2]> = Vec::with_capacity(tc * 3);
+    let cuv_p = corner_uvs.as_mut_ptr() as usize;
+    let vuv_ref = &vert_uvs;
+    crate::pool::parallel_for(tc, 4096, |beg, end| {
+        let dst = cuv_p as *mut [f32; 2];
+        for t in beg..end {
+            let tb = t * 3;
+            let mut tri = [
+                vuv_ref[geom.tri_indices[tb] as usize],
+                vuv_ref[geom.tri_indices[tb + 1] as usize],
+                vuv_ref[geom.tri_indices[tb + 2] as usize],
+            ];
+            unwrap_dateline_tri(&mut tri);
+            // SAFETY: disjoint `[beg..end)` triangle ranges within `0..tc * 3`.
+            unsafe {
+                *dst.add(tb) = tri[0];
+                *dst.add(tb + 1) = tri[1];
+                *dst.add(tb + 2) = tri[2];
+            }
+        }
+    });
+    // SAFETY: `parallel_for` wrote every slot in `0..tc * 3`.
+    unsafe { corner_uvs.set_len(tc * 3) };
     attrs.columns.insert((AttrDomain::Corner, semantic::UV0.to_string()), AttrColumn::Vec2(corner_uvs));
     attrs.columns.insert((AttrDomain::Vertex, semantic::UV0.to_string()), AttrColumn::Vec2(vert_uvs));
     dirty.mark_attribute_dirty(DirtyFlags::UVS.union(DirtyFlags::RENDER_PACKED), None);
@@ -959,30 +1126,46 @@ pub fn uv_project_spherical(geom: &GeometryStore, attrs: &mut AttributeStore, di
     const INV_TAU: f32 = 1.0 / std::f32::consts::TAU;
     const INV_PI: f32 = 1.0 / std::f32::consts::PI;
     let c = geom.aabb.center();
-    let vert_uvs: Vec<[f32; 2]> = (0..vc)
-        .map(|v| {
+    let mut vert_uvs: Vec<[f32; 2]> = Vec::with_capacity(vc);
+    let vuv_p = vert_uvs.as_mut_ptr() as usize;
+    crate::pool::parallel_for(vc, 4096, |beg, end| {
+        let dst = vuv_p as *mut [f32; 2];
+        for v in beg..end {
             let dx = geom.px[v] - c[0];
             let dy = geom.py[v] - c[1];
             let dz = geom.pz[v] - c[2];
             let len = (dx * dx + dy * dy + dz * dz).sqrt().max(1e-12);
             let u = dz.atan2(dx) * INV_TAU + 0.5;
             let vv = (dy / len).clamp(-1.0, 1.0).asin() * INV_PI + 0.5;
-            [u, vv]
-        })
-        .collect();
-    let mut corner_uvs = vec![[0.0f32; 2]; tc * 3];
-    for t in 0..tc {
-        let tb = t * 3;
-        let mut tri = [
-            vert_uvs[geom.tri_indices[tb] as usize],
-            vert_uvs[geom.tri_indices[tb + 1] as usize],
-            vert_uvs[geom.tri_indices[tb + 2] as usize],
-        ];
-        unwrap_dateline_tri(&mut tri);
-        corner_uvs[tb] = tri[0];
-        corner_uvs[tb + 1] = tri[1];
-        corner_uvs[tb + 2] = tri[2];
-    }
+            // SAFETY: disjoint `[beg..end)` vertex ranges within `0..vc`.
+            unsafe { *dst.add(v) = [u, vv] };
+        }
+    });
+    // SAFETY: `parallel_for` wrote every slot in `0..vc`.
+    unsafe { vert_uvs.set_len(vc) };
+    let mut corner_uvs: Vec<[f32; 2]> = Vec::with_capacity(tc * 3);
+    let cuv_p = corner_uvs.as_mut_ptr() as usize;
+    let vuv_ref = &vert_uvs;
+    crate::pool::parallel_for(tc, 4096, |beg, end| {
+        let dst = cuv_p as *mut [f32; 2];
+        for t in beg..end {
+            let tb = t * 3;
+            let mut tri = [
+                vuv_ref[geom.tri_indices[tb] as usize],
+                vuv_ref[geom.tri_indices[tb + 1] as usize],
+                vuv_ref[geom.tri_indices[tb + 2] as usize],
+            ];
+            unwrap_dateline_tri(&mut tri);
+            // SAFETY: disjoint `[beg..end)` triangle ranges within `0..tc * 3`.
+            unsafe {
+                *dst.add(tb) = tri[0];
+                *dst.add(tb + 1) = tri[1];
+                *dst.add(tb + 2) = tri[2];
+            }
+        }
+    });
+    // SAFETY: `parallel_for` wrote every slot in `0..tc * 3`.
+    unsafe { corner_uvs.set_len(tc * 3) };
     attrs.columns.insert((AttrDomain::Corner, semantic::UV0.to_string()), AttrColumn::Vec2(corner_uvs));
     attrs.columns.insert((AttrDomain::Vertex, semantic::UV0.to_string()), AttrColumn::Vec2(vert_uvs));
     dirty.mark_attribute_dirty(DirtyFlags::UVS.union(DirtyFlags::RENDER_PACKED), None);

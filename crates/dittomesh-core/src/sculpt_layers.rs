@@ -743,6 +743,7 @@ pub fn audit_mesh(geom: &GeometryStore) -> MeshAudit {
     // Flat open-addressed u64 edge frequency table (zero SipHash overhead).
     let cap = (tc * 4).next_power_of_two().max(64);
     let mask = cap - 1;
+    let shift = 64 - cap.trailing_zeros();
     let mut edge_keys = vec![u64::MAX; cap];
     let mut edge_counts = vec![0u32; cap];
     let mut area = 0.0f64;
@@ -761,7 +762,7 @@ pub fn audit_mesh(geom: &GeometryStore) -> MeshAudit {
         for (u, v) in [(a, b), (b, c), (c, a)] {
             let (lo, hi) = if u < v { (u, v) } else { (v, u) };
             let key = ((lo as u64) << 32) | (hi as u64);
-            let mut slot = (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) as usize) & mask;
+            let mut slot = (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> shift) as usize;
             loop {
                 if edge_keys[slot] == u64::MAX {
                     edge_keys[slot] = key;

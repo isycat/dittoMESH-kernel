@@ -608,20 +608,21 @@ impl NlaStack {
         idx
     }
 
-    fn active_track_indices(&self) -> Vec<usize> {
+    fn active_track_indices(&self) -> impl Iterator<Item = usize> + '_ {
         let any_solo = self.tracks.iter().any(|t| t.solo);
         self.tracks
             .iter()
             .enumerate()
-            .filter(|(_, t)| !t.muted && (!any_solo || t.solo))
+            .filter(move |(_, t)| !t.muted && (!any_solo || t.solo))
             .map(|(i, _)| i)
-            .collect()
     }
 
     /// Evaluates all active F-Curve strips bottom-to-top, returning a map of
     /// `data_path` (or `data_path[idx]`) -> final blended scalar value!
     pub fn evaluate_fcurves(&self, frame: f32) -> BTreeMap<String, f32> {
+        use std::fmt::Write;
         let mut out: BTreeMap<String, f32> = BTreeMap::new();
+        let mut key_buf = String::new();
         for ti in self.active_track_indices() {
             for strip in &self.tracks[ti].strips {
                 let Some((local_t, w)) = strip.sample_time_and_weight(frame) else { continue; };
@@ -630,19 +631,24 @@ impl NlaStack {
                         continue;
                     }
                     let v = fc.evaluate(local_t);
-                    let key = if fc.array_index == 0 {
-                        fc.data_path.clone()
+                    let key_str: &str = if fc.array_index == 0 {
+                        fc.data_path.as_str()
                     } else {
-                        format!("{}[{}]", fc.data_path, fc.array_index)
+                        key_buf.clear();
+                        let _ = write!(key_buf, "{}[{}]", fc.data_path, fc.array_index);
+                        key_buf.as_str()
                     };
-                    let cur = out.get(&key).copied().unwrap_or(0.0);
-                    let next = match strip.blend_mode {
+                    let blend = |cur: f32| match strip.blend_mode {
                         NlaBlendMode::Replace => cur + (v - cur) * w,
                         NlaBlendMode::Add | NlaBlendMode::Combine => cur + v * w,
                         NlaBlendMode::Subtract => cur - v * w,
                         NlaBlendMode::Multiply => cur * (1.0 + (v - 1.0) * w),
                     };
-                    out.insert(key, next);
+                    if let Some(slot) = out.get_mut(key_str) {
+                        *slot = blend(*slot);
+                    } else {
+                        out.insert(key_str.to_owned(), blend(0.0));
+                    }
                 }
             }
         }
@@ -653,11 +659,19 @@ impl NlaStack {
     /// matching either exact shape key name or `"shapekey.<name>"`!
     pub fn apply_to_shape_keys(&self, frame: f32, stack: &mut ShapeKeyStack) -> u32 {
         let vals = self.evaluate_fcurves(frame);
+        if vals.is_empty() {
+            return 0;
+        }
         let mut updated = 0u32;
+        let mut prefixed_key = String::from("shapekey.");
         for sk in &mut stack.keys {
             let direct = vals.get(&sk.name).copied();
-            let prefixed = vals.get(&format!("shapekey.{}", sk.name)).copied();
-            if let Some(v) = direct.or(prefixed) {
+            let val = direct.or_else(|| {
+                prefixed_key.truncate("shapekey.".len());
+                prefixed_key.push_str(&sk.name);
+                vals.get(&prefixed_key).copied()
+            });
+            if let Some(v) = val {
                 sk.weight = v.clamp(sk.min_weight, sk.max_weight);
                 updated += 1;
             }

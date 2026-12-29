@@ -43,14 +43,19 @@ pub(super) fn first_uses(triangles: &[u32], vertex_count: usize) -> Vec<u32> {
         starts[v + 1] += starts[v];
     }
     let mut next = starts.clone();
-    let mut uses = vec![(0u32, 0u32); triangles.len()];
-    for c in 0..triangles.len() {
+    let n = triangles.len();
+    let mut uses: Vec<(u32, u32)> = Vec::with_capacity(n);
+    // SAFETY: `(u32, u32)` is Copy, `starts[vertex_count] == n`, and every index `0..n` is written once below.
+    unsafe { uses.set_len(n) };
+    for c in 0..n {
         let (low, high) = edge_corners(triangles, c);
         let at = &mut next[triangles[low] as usize];
         uses[*at as usize] = (triangles[high], c as u32);
         *at += 1;
     }
-    let mut first_use = vec![0u32; triangles.len()];
+    let mut first_use: Vec<u32> = Vec::with_capacity(n);
+    // SAFETY: `u32` is Copy and every corner `c` in `0..n` appears once across `uses` and is written in `parallel_for`.
+    unsafe { first_use.set_len(n) };
     let out = SharedMut(first_use.as_mut_ptr());
     parallel_for(vertex_count, 4096, |first, last| {
         let out = &out;

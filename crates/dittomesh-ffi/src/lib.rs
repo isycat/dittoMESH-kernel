@@ -25,7 +25,7 @@ use dittomesh_core::{
     AttrDomain, AutoMaskFlags, BoneMat3x4, BooleanOp, BrushAlpha, BrushKind, BrushParams,
     ClothForceKind, ColorFilterKind, DabResult, DirtyRange, DualQuat, EditResult, FalloffCurve,
     Mesh, MeshFilterKind, MeshMode, MoonshineVertex48, Scene, SculptPrimitiveKind, SymmetryFlags,
-    TriangulateMethod, io, primitives, skin::SkinData, undo::UndoEntry, zig_abi_version,
+    TriangulateMethod, io, primitives, skin::SkinData, zig_abi_version,
 };
 
 pub const DM_ABI_VERSION: u32 = 1;
@@ -2543,11 +2543,7 @@ pub unsafe extern "C" fn dm_mesh_set_vertex_colors(
     if vert_count as usize != expected {
         return 0;
     }
-    let raw = unsafe { slice::from_raw_parts(rgba_floats, expected * 4) };
-    let mut cols = Vec::with_capacity(expected);
-    for chunk in raw.chunks_exact(4) {
-        cols.push([chunk[0], chunk[1], chunk[2], chunk[3]]);
-    }
+    let cols = unsafe { slice::from_raw_parts(rgba_floats.cast::<[f32; 4]>(), expected) }.to_vec();
     mesh.attrs.set_column(
         dittomesh_core::attr::AttrDomain::Vertex,
         dittomesh_core::attr::semantic::COLOR0,
@@ -2911,19 +2907,47 @@ pub unsafe extern "C" fn dm_edit_symmetrize_ex(
 })
 }
 
+fn with_mesh_pair_mut<R>(
+    scene: &mut Scene,
+    dst_id: u64,
+    src_id: u64,
+    f: impl FnOnce(&mut Mesh, Option<&Mesh>) -> R,
+) -> Option<R> {
+    if src_id == 0 || src_id == dst_id {
+        return scene.meshes.get_mut(&dst_id).map(|dst| f(dst, None));
+    }
+    let mut dst = scene.meshes.remove(&dst_id)?;
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let src = scene.meshes.get(&src_id);
+        f(&mut dst, src)
+    }));
+    scene.meshes.insert(dst_id, dst);
+    match res {
+        Ok(v) => Some(v),
+        Err(e) => std::panic::resume_unwind(e),
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mesh_boolean(scene: *mut DmScene, mesh_a: u64, mesh_b: u64, boolean_op: u32) -> EditResult {
     catch_ffi_panic("dm_mesh_boolean", FfiFallback::ffi_fallback(), || {
     if scene.is_null() { return EditResult::default(); }
     let inner = unsafe { &mut (*scene).inner };
-    let Some(geom_b) = inner.get(mesh_b).map(|m| m.geom.clone()) else { return EditResult::default(); };
-    let Some(ma) = inner.get_mut(mesh_a) else { return EditResult::default(); };
     let op = match boolean_op {
         1 => BooleanOp::Difference,
         2 => BooleanOp::Intersect,
         _ => BooleanOp::Union,
     };
-    ma.mesh_boolean(&geom_b, op)
+    if mesh_a == mesh_b {
+        let Some(geom_b) = inner.get(mesh_b).map(|m| m.geom.clone()) else { return EditResult::default(); };
+        let Some(ma) = inner.get_mut(mesh_a) else { return EditResult::default(); };
+        return ma.mesh_boolean(&geom_b, op);
+    }
+    with_mesh_pair_mut(inner, mesh_a, mesh_b, |ma, mb| {
+        let Some(mb) = mb else { return EditResult::default(); };
+        ma.mesh_boolean(&mb.geom, op)
+    })
+    .unwrap_or_default()
 })
 }
 
@@ -3765,11 +3789,13 @@ pub unsafe extern "C" fn dm_weight_transfer(scene: *mut DmScene, src_mesh_id: u6
     catch_ffi_panic("dm_weight_transfer", FfiFallback::ffi_fallback(), || {
     if scene.is_null() || src_mesh_id == dst_mesh_id { return 0; }
     let inner = unsafe { &mut (*scene).inner };
-    let Some(src_clone) = inner.get(src_mesh_id).map(|m| (m.geom.clone(), m.attrs.clone())) else { return 0; };
-    let Some(dst) = inner.get_mut(dst_mesh_id) else { return 0; };
-    let out = dittomesh_core::weight_paint::weight_transfer(&src_clone.0, &src_clone.1, &dst.geom, &mut dst.attrs);
-    dst.invalidate_weight_preview();
-    out
+    with_mesh_pair_mut(inner, dst_mesh_id, src_mesh_id, |dst, src| {
+        let Some(src) = src else { return 0; };
+        let out = dittomesh_core::weight_paint::weight_transfer(&src.geom, &src.attrs, &dst.geom, &mut dst.attrs);
+        dst.invalidate_weight_preview();
+        out
+    })
+    .unwrap_or(0)
 })
 }
 
@@ -7588,16 +7614,13 @@ pub unsafe extern "C" fn dm_mesh_transfer_data(
     catch_ffi_panic("dm_mesh_transfer_data", FfiFallback::ffi_fallback(), || {
     if scene.is_null() || source_id == target_id { return 0; }
     let inner = unsafe { &mut (*scene).inner };
-    let Some(src) = inner.get(source_id).cloned() else { return 0; };
-    let Some(dst) = inner.get_mut(target_id) else { return 0; };
-    dst.undo.push(UndoEntry::FullSnapshot {
-        label: "Data Transfer",
-        geom: dst.geom.clone(),
-        topo: dst.topo.clone(),
-        attrs: dst.attrs.clone(),
-    });
     let max_d = if max_distance > 0.0 && max_distance.is_finite() { Some(max_distance) } else { None };
-    dittomesh_core::transfer_mesh_data(&src, dst, dittomesh_core::DataTransferFlags(flags), max_d)
+    with_mesh_pair_mut(inner, target_id, source_id, |dst, src| {
+        let Some(src) = src else { return 0; };
+        dst.push_undo_snapshot("Data Transfer");
+        dittomesh_core::transfer_mesh_data(src, dst, dittomesh_core::DataTransferFlags(flags), max_d)
+    })
+    .unwrap_or(0)
 })
 }
 
@@ -8600,11 +8623,7 @@ pub unsafe extern "C" fn dm_image_decode_png_rgba32f(
     };
     if !out_width.is_null() { unsafe { *out_width = tex.width; } }
     if !out_height.is_null() { unsafe { *out_height = tex.height; } }
-    let mut flat = Vec::with_capacity(tex.data.len() * 4);
-    for px in &tex.data {
-        flat.extend_from_slice(px);
-    }
-    let boxed = flat.into_boxed_slice();
+    let boxed = tex.data.as_flattened().to_vec().into_boxed_slice();
     let flen = boxed.len();
     if !out_float_len.is_null() { unsafe { *out_float_len = flen; } }
     Box::into_raw(boxed) as *mut f32
@@ -9755,16 +9774,11 @@ pub unsafe extern "C" fn dm_retopo_add_quad(
         [c[6], c[7], c[8]],
         [c[9], c[10], c[11]],
     ];
-    let target_geom = if target_id != 0 && target_id != mesh_id {
-        sc.get(target_id).map(|m| m.geom.clone())
-    } else {
-        None
-    };
-    let Some(mesh) = sc.get_mut(mesh_id) else {
-        return EditResult::default();
-    };
-    mesh.push_undo_snapshot("Retopo Add Quad");
-    dittomesh_core::retopo_add_quad(mesh, target_geom.as_ref(), corners, weld_radius, offset)
+    with_mesh_pair_mut(sc, mesh_id, target_id, |mesh, target| {
+        mesh.push_undo_snapshot("Retopo Add Quad");
+        dittomesh_core::retopo_add_quad(mesh, target.map(|m| &m.geom), corners, weld_radius, offset)
+    })
+    .unwrap_or_default()
 })
 }
 
@@ -9786,16 +9800,11 @@ pub unsafe extern "C" fn dm_retopo_extrude_edge(
         return EditResult::default();
     }
     let sc = unsafe { &mut (*scene).inner };
-    let target_geom = if target_id != 0 && target_id != mesh_id {
-        sc.get(target_id).map(|m| m.geom.clone())
-    } else {
-        None
-    };
-    let Some(mesh) = sc.get_mut(mesh_id) else {
-        return EditResult::default();
-    };
-    mesh.push_undo_snapshot("Retopo Extrude Edge");
-    dittomesh_core::retopo_extrude_boundary_edge(mesh, target_geom.as_ref(), [x, y, z], weld_radius, offset)
+    with_mesh_pair_mut(sc, mesh_id, target_id, |mesh, target| {
+        mesh.push_undo_snapshot("Retopo Extrude Edge");
+        dittomesh_core::retopo_extrude_boundary_edge(mesh, target.map(|m| &m.geom), [x, y, z], weld_radius, offset)
+    })
+    .unwrap_or_default()
 })
 }
 
@@ -9816,14 +9825,12 @@ pub unsafe extern "C" fn dm_retopo_snap_relax(
         return 0;
     }
     let sc = unsafe { &mut (*scene).inner };
-    let Some(target_geom) = sc.get(target_id).map(|m| m.geom.clone()) else {
-        return 0;
-    };
-    let Some(mesh) = sc.get_mut(mesh_id) else {
-        return 0;
-    };
-    mesh.push_undo_snapshot(if relax_strength > 1e-4 { "Retopo Relax" } else { "Retopo Snap" });
-    dittomesh_core::retopo_snap_and_relax(mesh, &target_geom, offset, relax_strength, iterations, selected_only != 0)
+    with_mesh_pair_mut(sc, mesh_id, target_id, |mesh, target| {
+        let Some(target) = target else { return 0; };
+        mesh.push_undo_snapshot(if relax_strength > 1e-4 { "Retopo Relax" } else { "Retopo Snap" });
+        dittomesh_core::retopo_snap_and_relax(mesh, &target.geom, offset, relax_strength, iterations, selected_only != 0)
+    })
+    .unwrap_or(0)
 })
 }
 
@@ -10188,18 +10195,16 @@ pub unsafe extern "C" fn dm_sculpt_scene_project(
         return 0;
     }
     let sc = unsafe { &mut (*scene).inner };
-    let Some(target_clone) = sc.get(target_id).cloned() else {
-        return 0;
-    };
-    let Some(mesh) = sc.get_mut(mesh_id) else {
-        return 0;
-    };
     let params = dittomesh_core::BrushParams {
         radius: radius.max(1e-4),
         strength: strength.clamp(0.0, 1.0),
         ..dittomesh_core::BrushParams::default()
     };
-    mesh.sculpt_scene_project_dab(&target_clone, [cx, cy, cz], [dx, dy, dz], params, max_dist.max(0.05)).modified_vertices
+    with_mesh_pair_mut(sc, mesh_id, target_id, |mesh, target| {
+        let Some(target) = target else { return 0; };
+        mesh.sculpt_scene_project_dab(target, [cx, cy, cz], [dx, dy, dz], params, max_dist.max(0.05)).modified_vertices
+    })
+    .unwrap_or(0)
 })
 }
 
@@ -11603,11 +11608,7 @@ pub unsafe extern "C" fn dm_mat_stack_paint_3d_material_ribbon(
     let Some(mesh) = (unsafe { surface_of_mut(stack, scene, mesh_id) }) else { return 0; };
     mesh.ensure_ray_bvh();
     let n = (point_count as usize).min(256);
-    let raw = unsafe { std::slice::from_raw_parts(points_xyz, n * 3) };
-    let mut pts = Vec::with_capacity(n);
-    for i in 0..n {
-        pts.push([raw[i * 3], raw[i * 3 + 1], raw[i * 3 + 2]]);
-    }
+    let pts = unsafe { std::slice::from_raw_parts(points_xyz.cast::<[f32; 3]>(), n) };
     let stamp = unsafe {
         cached_brush_stamp_from_argb_ptrs(&mut *stack, tex_w, tex_h, base_argb, aorm_argb, emissive_argb)
     };
@@ -11615,7 +11616,7 @@ pub unsafe extern "C" fn dm_mat_stack_paint_3d_material_ribbon(
     st.paint_3d_material_ribbon_stamped(
         mesh,
         layer_id,
-        &pts,
+        pts,
         dittomesh_core::MultiChannelBrush {
             channels: dittomesh_core::PbrChannelMask(channel_mask),
             base_color: [r, g, b, a],
@@ -11662,15 +11663,11 @@ pub unsafe extern "C" fn dm_mat_stack_paint_mask_3d_ribbon(
     mesh.ensure_ray_bvh();
     let st = unsafe { &mut (*stack).inner };
     let n = (point_count as usize).min(256);
-    let raw = unsafe { std::slice::from_raw_parts(points_xyz, n * 3) };
-    let mut pts = Vec::with_capacity(n);
-    for i in 0..n {
-        pts.push([raw[i * 3], raw[i * 3 + 1], raw[i * 3 + 2]]);
-    }
+    let pts = unsafe { std::slice::from_raw_parts(points_xyz.cast::<[f32; 3]>(), n) };
     st.paint_mask_3d_ribbon(
         mesh,
         layer_id,
-        &pts,
+        pts,
         target_value,
         radius,
         strength,
@@ -11713,13 +11710,13 @@ pub unsafe extern "C" fn dm_mat_stack_pack_dirty_pbr_tiles_argb_flipped(
         Some(unsafe { std::slice::from_raw_parts_mut(out_emissive_argb as *mut u32, cap) })
     };
     let mr = (max_rects as usize).min(256);
-    let mut rects_buf = vec![[0u32; 4]; mr];
+    let mut rects_buf = [[0u32; 4]; 256];
     let (cnt, ch_mask) = st.pack_dirty_pbr_tiles_argb_flipped(
         base_s,
         aorm_s,
         nrm_s,
         em_s,
-        &mut rects_buf,
+        &mut rects_buf[..mr],
         full_repack != 0,
     );
     let out_r = unsafe { std::slice::from_raw_parts_mut(out_rects_xywh, (cnt as usize) * 4) };
@@ -11783,7 +11780,8 @@ pub unsafe extern "C" fn dm_mat_stack_pack_openpbr_lobes_argb_flipped(
     };
     let rc = (rect_count as usize).min(256);
     let raw_r = unsafe { std::slice::from_raw_parts(rects_xywh, rc * 4) };
-    let mut rects = Vec::with_capacity(rc);
+    let mut rects = [[0u32; 4]; 256];
+    let mut n_rects = 0usize;
     for i in 0..rc {
         let x = raw_r[i * 4].max(0) as u32;
         let y = raw_r[i * 4 + 1].max(0) as u32;
@@ -11793,10 +11791,11 @@ pub unsafe extern "C" fn dm_mat_stack_pack_openpbr_lobes_argb_flipped(
             // Convert Y-flipped output rect back to stack Y coordinates.
             let sy1 = st.height.saturating_sub(y);
             let sy0 = sy1.saturating_sub(rh);
-            rects.push([x, sy0, (x + rw).min(st.width), sy1]);
+            rects[n_rects] = [x, sy0, (x + rw).min(st.width), sy1];
+            n_rects += 1;
         }
     }
-    i32::from(st.pack_openpbr_lobes_argb_flipped(lobe_s, base_s, &rects))
+    i32::from(st.pack_openpbr_lobes_argb_flipped(lobe_s, base_s, &rects[..n_rects]))
 })
 }
 

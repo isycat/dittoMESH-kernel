@@ -522,11 +522,30 @@ impl Parts {
                 let joints: Vec<[u16; 4]> = joints.chunks_exact(4).map(|j| std::array::from_fn(|k| j[k].min(u32::from(u16::MAX)) as u16)).collect();
                 let weights: Vec<[f32; 4]> = weights.chunks_exact(4).map(|w| std::array::from_fn(|k| w[k])).collect();
                 if !skin.matrices.iter().all(near_identity) {
-                    for v in 0..count {
-                        if let Some(m) = blend(&skin.matrices, joints[v], weights[v]) {
-                            move_vertex(&m, v, &mut positions, normals.as_deref_mut());
+                    let p_ptr = positions.as_mut_ptr() as usize;
+                    let n_ptr = normals.as_deref_mut().map_or(0usize, |n| n.as_mut_ptr() as usize);
+                    let skin_mats = &skin.matrices;
+                    let j_ref = &joints;
+                    let w_ref = &weights;
+                    crate::pool::parallel_for(count, 4096, |beg, end| unsafe {
+                        let p_base = p_ptr as *mut f32;
+                        let n_base = n_ptr as *mut f32;
+                        for v in beg..end {
+                            if let Some(m) = blend(skin_mats, j_ref[v], w_ref[v]) {
+                                let off = v * 3;
+                                let moved = mat4_point(&m, [f64::from(*p_base.add(off)), f64::from(*p_base.add(off + 1)), f64::from(*p_base.add(off + 2))]);
+                                *p_base.add(off) = moved[0];
+                                *p_base.add(off + 1) = moved[1];
+                                *p_base.add(off + 2) = moved[2];
+                                if !n_base.is_null() {
+                                    let turned = mat4_normal(&m, [*n_base.add(off), *n_base.add(off + 1), *n_base.add(off + 2)]);
+                                    *n_base.add(off) = turned[0];
+                                    *n_base.add(off + 1) = turned[1];
+                                    *n_base.add(off + 2) = turned[2];
+                                }
+                            }
                         }
-                    }
+                    });
                 }
                 let bone = |j: u16| skin.bones.get(usize::from(j)).copied().unwrap_or(0);
                 self.joints.put(first, joints.into_iter().map(|j| j.map(bone)));
@@ -561,8 +580,8 @@ impl Parts {
                 // A part that hangs on a joint moves with it.
                 let holder = node.zip(rig).and_then(|(n, r)| std::iter::once(n).chain(nodes.above(n)).find_map(|a| r.bone_of_node.get(&a).copied()));
                 if let Some(bone) = holder {
-                    self.joints.put(first, vec![[bone, 0, 0, 0]; count]);
-                    self.weights.put(first, vec![[1.0, 0.0, 0.0, 0.0]; count]);
+                    self.joints.put(first, std::iter::repeat_n([bone, 0, 0, 0], count));
+                    self.weights.put(first, std::iter::repeat_n([1.0, 0.0, 0.0, 0.0], count));
                 }
             }
         }
@@ -582,20 +601,12 @@ impl Parts {
         let slot = primitive.get("material").and_then(Json::as_usize).filter(|&m| m < materials);
         self.without_material |= slot.is_none();
         self.slots.resize(self.slots.len() + indices.len() / 3, slot.unwrap_or(materials) as u32);
-        self.indices.extend(indices.iter().map(|&i| i + first as u32));
+        if first == 0 {
+            self.indices.append(&mut indices);
+        } else {
+            self.indices.extend(indices.iter().map(|&i| i + first as u32));
+        }
         self.positions.append(&mut positions);
         Ok(())
-    }
-}
-
-fn move_vertex(m: &Mat4, v: usize, positions: &mut [f32], normals: Option<&mut [f32]>) {
-    let at = v * 3..v * 3 + 3;
-    let p = &mut positions[at.clone()];
-    let moved = mat4_point(m, [f64::from(p[0]), f64::from(p[1]), f64::from(p[2])]);
-    p.copy_from_slice(&moved);
-    if let Some(normals) = normals {
-        let n = &mut normals[at];
-        let turned = mat4_normal(m, [n[0], n[1], n[2]]);
-        n.copy_from_slice(&turned);
     }
 }

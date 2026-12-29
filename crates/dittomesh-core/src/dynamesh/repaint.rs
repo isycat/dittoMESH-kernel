@@ -80,7 +80,7 @@ impl PaintState {
     pub fn fits(&self, geom: &GeometryStore, attrs: &AttributeStore, stack: &MaterialLayerStack) -> bool {
         let Some(uv) = attrs.get_vec2(AttrDomain::Corner, semantic::UV0) else { return false };
         let nq = geom.tri_count() / 2;
-        let scale = match attrs.columns.get(&(AttrDomain::Mesh, TEXEL_SCALE_ATTR.to_string())) {
+        let scale = match attrs.get(AttrDomain::Mesh, TEXEL_SCALE_ATTR) {
             Some(AttrColumn::F32(s)) => s.first().copied(),
             _ => None,
         };
@@ -99,7 +99,7 @@ impl PaintState {
 }
 
 pub(super) fn chart_column(attrs: &AttributeStore) -> Option<&[u8]> {
-    match attrs.columns.get(&(AttrDomain::Face, CHART_ATTR.to_string())) {
+    match attrs.get(AttrDomain::Face, CHART_ATTR) {
         Some(AttrColumn::U8(d)) => Some(d),
         _ => None,
     }

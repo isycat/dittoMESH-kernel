@@ -426,12 +426,7 @@ pub fn apply_mesh_filter(
         return 0;
     }
     if let Some(u) = undo {
-        u.push(UndoEntry::FullSnapshot {
-            label: "Mesh Filter",
-            geom: geom.clone(),
-            topo: None,
-            attrs: attrs.clone(),
-        });
+        u.push(UndoEntry::snapshot("Mesh Filter", geom, None, attrs));
     }
 
     let mask_slice = attrs.active_sculpt_mask().filter(|m| m.len() == vc);
@@ -651,12 +646,7 @@ pub fn cloth_sim_step(
         return 0;
     }
     if let Some(u) = undo {
-        u.push(UndoEntry::FullSnapshot {
-            label: "Cloth Simulation",
-            geom: geom.clone(),
-            topo: None,
-            attrs: attrs.clone(),
-        });
+        u.push(UndoEntry::snapshot("Cloth Simulation", geom, None, attrs));
     }
 
     // Strictly O(K) localized Cloth Brush fast path when `radius > 0` and PBVH is valid!
@@ -946,39 +936,105 @@ pub fn cloth_sim_step(
     let mut vx = vec![0.0f32; vc];
     let mut vy = vec![0.0f32; vc];
     let mut vz = vec![0.0f32; vc];
-    let mut prev_x = geom.px.clone();
-    let mut prev_y = geom.py.clone();
-    let mut prev_z = geom.pz.clone();
+    let mut prev_x = vec![0.0f32; vc];
+    let mut prev_y = vec![0.0f32; vc];
+    let mut prev_z = vec![0.0f32; vc];
+
+    let par_active = active_verts.len() >= 8192;
+    let active_ref = &active_verts;
+    let inv_mass_ref = &inv_mass;
+    let nx_ref = &geom.nx;
+    let ny_ref = &geom.ny;
+    let nz_ref = &geom.nz;
+    let px_p = geom.px.as_mut_ptr() as usize;
+    let py_p = geom.py.as_mut_ptr() as usize;
+    let pz_p = geom.pz.as_mut_ptr() as usize;
+    let vx_p = vx.as_mut_ptr() as usize;
+    let vy_p = vy.as_mut_ptr() as usize;
+    let vz_p = vz.as_mut_ptr() as usize;
+    let prx_p = prev_x.as_mut_ptr() as usize;
+    let pry_p = prev_y.as_mut_ptr() as usize;
+    let prz_p = prev_z.as_mut_ptr() as usize;
 
     for _ in 0..steps {
-        for &v in &active_verts {
-            prev_x[v] = geom.px[v];
-            prev_y[v] = geom.py[v];
-            prev_z[v] = geom.pz[v];
-            let (fx, fy, fz) = match force_kind {
-                ClothForceKind::Gravity => (force_dir[0] * strength, force_dir[1] * strength, force_dir[2] * strength),
-                ClothForceKind::Inflate => (geom.nx[v] * strength, geom.ny[v] * strength, geom.nz[v] * strength),
-                ClothForceKind::Expand => {
-                    let dx = geom.px[v] - force_center[0];
-                    let dy = geom.py[v] - force_center[1];
-                    let dz = geom.pz[v] - force_center[2];
-                    let s = strength / (dx * dx + dy * dy + dz * dz).sqrt().max(1e-6);
-                    (dx * s, dy * s, dz * s)
+        if par_active {
+            // `active_verts` holds strictly distinct vertex indices in `0..vc`.
+            parallel_for(active_ref.len(), 4096, |beg, end| unsafe {
+                let px = px_p as *mut f32;
+                let py = py_p as *mut f32;
+                let pz = pz_p as *mut f32;
+                let vx_m = vx_p as *mut f32;
+                let vy_m = vy_p as *mut f32;
+                let vz_m = vz_p as *mut f32;
+                let prx = prx_p as *mut f32;
+                let pry = pry_p as *mut f32;
+                let prz = prz_p as *mut f32;
+                for i in beg..end {
+                    let v = active_ref[i];
+                    let x = *px.add(v);
+                    let y = *py.add(v);
+                    let z = *pz.add(v);
+                    *prx.add(v) = x;
+                    *pry.add(v) = y;
+                    *prz.add(v) = z;
+                    let (fx, fy, fz) = match force_kind {
+                        ClothForceKind::Gravity => (force_dir[0] * strength, force_dir[1] * strength, force_dir[2] * strength),
+                        ClothForceKind::Inflate => (nx_ref[v] * strength, ny_ref[v] * strength, nz_ref[v] * strength),
+                        ClothForceKind::Expand => {
+                            let dx = x - force_center[0];
+                            let dy = y - force_center[1];
+                            let dz = z - force_center[2];
+                            let s = strength / (dx * dx + dy * dy + dz * dz).sqrt().max(1e-6);
+                            (dx * s, dy * s, dz * s)
+                        }
+                        ClothForceKind::Pinch => (
+                            (force_center[0] - x) * strength,
+                            (force_center[1] - y) * strength,
+                            (force_center[2] - z) * strength,
+                        ),
+                    };
+                    let w = inv_mass_ref[v];
+                    let nvx = (*vx_m.add(v) + fx * dt) * 0.92;
+                    let nvy = (*vy_m.add(v) + fy * dt) * 0.92;
+                    let nvz = (*vz_m.add(v) + fz * dt) * 0.92;
+                    *vx_m.add(v) = nvx;
+                    *vy_m.add(v) = nvy;
+                    *vz_m.add(v) = nvz;
+                    *px.add(v) = x + nvx * dt * w;
+                    *py.add(v) = y + nvy * dt * w;
+                    *pz.add(v) = z + nvz * dt * w;
                 }
-                ClothForceKind::Pinch => {
-                    let dx = force_center[0] - geom.px[v];
-                    let dy = force_center[1] - geom.py[v];
-                    let dz = force_center[2] - geom.pz[v];
-                    (dx * strength, dy * strength, dz * strength)
-                }
-            };
-            let w = inv_mass[v];
-            vx[v] = (vx[v] + fx * dt) * 0.92;
-            vy[v] = (vy[v] + fy * dt) * 0.92;
-            vz[v] = (vz[v] + fz * dt) * 0.92;
-            geom.px[v] += vx[v] * dt * w;
-            geom.py[v] += vy[v] * dt * w;
-            geom.pz[v] += vz[v] * dt * w;
+            });
+        } else {
+            for &v in active_ref {
+                prev_x[v] = geom.px[v];
+                prev_y[v] = geom.py[v];
+                prev_z[v] = geom.pz[v];
+                let (fx, fy, fz) = match force_kind {
+                    ClothForceKind::Gravity => (force_dir[0] * strength, force_dir[1] * strength, force_dir[2] * strength),
+                    ClothForceKind::Inflate => (geom.nx[v] * strength, geom.ny[v] * strength, geom.nz[v] * strength),
+                    ClothForceKind::Expand => {
+                        let dx = geom.px[v] - force_center[0];
+                        let dy = geom.py[v] - force_center[1];
+                        let dz = geom.pz[v] - force_center[2];
+                        let s = strength / (dx * dx + dy * dy + dz * dz).sqrt().max(1e-6);
+                        (dx * s, dy * s, dz * s)
+                    }
+                    ClothForceKind::Pinch => {
+                        let dx = force_center[0] - geom.px[v];
+                        let dy = force_center[1] - geom.py[v];
+                        let dz = force_center[2] - geom.pz[v];
+                        (dx * strength, dy * strength, dz * strength)
+                    }
+                };
+                let w = inv_mass[v];
+                vx[v] = (vx[v] + fx * dt) * 0.92;
+                vy[v] = (vy[v] + fy * dt) * 0.92;
+                vz[v] = (vz[v] + fz * dt) * 0.92;
+                geom.px[v] += vx[v] * dt * w;
+                geom.py[v] += vy[v] * dt * w;
+                geom.pz[v] += vz[v] * dt * w;
+            }
         }
 
         // XPBD edge distance constraint projection (3 Gauss-Seidel iterations per substep).
@@ -1004,10 +1060,30 @@ pub fn cloth_sim_step(
             }
         }
 
-        for &v in &active_verts {
-            vx[v] = (geom.px[v] - prev_x[v]) * inv_dt;
-            vy[v] = (geom.py[v] - prev_y[v]) * inv_dt;
-            vz[v] = (geom.pz[v] - prev_z[v]) * inv_dt;
+        if par_active {
+            parallel_for(active_ref.len(), 4096, |beg, end| unsafe {
+                let px = px_p as *const f32;
+                let py = py_p as *const f32;
+                let pz = pz_p as *const f32;
+                let vx_m = vx_p as *mut f32;
+                let vy_m = vy_p as *mut f32;
+                let vz_m = vz_p as *mut f32;
+                let prx = prx_p as *const f32;
+                let pry = pry_p as *const f32;
+                let prz = prz_p as *const f32;
+                for i in beg..end {
+                    let v = active_ref[i];
+                    *vx_m.add(v) = (*px.add(v) - *prx.add(v)) * inv_dt;
+                    *vy_m.add(v) = (*py.add(v) - *pry.add(v)) * inv_dt;
+                    *vz_m.add(v) = (*pz.add(v) - *prz.add(v)) * inv_dt;
+                }
+            });
+        } else {
+            for &v in active_ref {
+                vx[v] = (geom.px[v] - prev_x[v]) * inv_dt;
+                vy[v] = (geom.py[v] - prev_y[v]) * inv_dt;
+                vz[v] = (geom.pz[v] - prev_z[v]) * inv_dt;
+            }
         }
     }
 
@@ -1232,12 +1308,7 @@ pub fn mask_slice(
         };
     }
     if let Some(u) = undo {
-        u.push(UndoEntry::FullSnapshot {
-            label: "Mask Slice",
-            geom: geom.clone(),
-            topo: topo.clone(),
-            attrs: attrs.clone(),
-        });
+        u.push(UndoEntry::snapshot("Mask Slice", geom, topo.as_ref(), attrs));
     }
     let mut carry = Carry::new(geom, topo.as_ref(), attrs);
     let mut kept = Vec::with_capacity(vc);
@@ -1322,33 +1393,64 @@ pub fn line_project(
         return 0;
     }
     if let Some(u) = undo {
-        u.push(UndoEntry::FullSnapshot {
-            label: "Line Project",
-            geom: geom.clone(),
-            topo: None,
-            attrs: attrs.clone(),
-        });
+        u.push(UndoEntry::snapshot("Line Project", geom, None, attrs));
     }
     let n = [plane_normal[0] / nlen, plane_normal[1] / nlen, plane_normal[2] / nlen];
     let vc = geom.vertex_count();
     let mask = attrs.sculpt_mask().filter(|m| m.len() == vc);
-    let mut moved = 0u32;
-    for v in 0..vc {
-        let mf = mask.map_or(1.0, |m| (1.0 - m[v]).max(0.0));
-        if mf <= 0.0 {
-            continue;
+    let moved = if vc >= 8192 {
+        let moved_cnt = std::sync::atomic::AtomicU32::new(0);
+        let mask_p = mask.map_or(0usize, |m| m.as_ptr() as usize);
+        let px_p = geom.px.as_mut_ptr() as usize;
+        let py_p = geom.py.as_mut_ptr() as usize;
+        let pz_p = geom.pz.as_mut_ptr() as usize;
+        parallel_for(vc, 4096, |beg, end| unsafe {
+            let px = px_p as *mut f32;
+            let py = py_p as *mut f32;
+            let pz = pz_p as *mut f32;
+            let mut local = 0u32;
+            for v in beg..end {
+                let mf = if mask_p != 0 { (1.0 - *(mask_p as *const f32).add(v)).max(0.0) } else { 1.0 };
+                if mf <= 0.0 {
+                    continue;
+                }
+                let x = *px.add(v);
+                let y = *py.add(v);
+                let z = *pz.add(v);
+                let d = (x - plane_origin[0]) * n[0] + (y - plane_origin[1]) * n[1] + (z - plane_origin[2]) * n[2];
+                if d > 0.0 {
+                    let shift = d * mf;
+                    *px.add(v) = x - n[0] * shift;
+                    *py.add(v) = y - n[1] * shift;
+                    *pz.add(v) = z - n[2] * shift;
+                    local += 1;
+                }
+            }
+            if local > 0 {
+                moved_cnt.fetch_add(local, std::sync::atomic::Ordering::Relaxed);
+            }
+        });
+        moved_cnt.into_inner()
+    } else {
+        let mut local = 0u32;
+        for v in 0..vc {
+            let mf = mask.map_or(1.0, |m| (1.0 - m[v]).max(0.0));
+            if mf <= 0.0 {
+                continue;
+            }
+            let d = (geom.px[v] - plane_origin[0]) * n[0]
+                + (geom.py[v] - plane_origin[1]) * n[1]
+                + (geom.pz[v] - plane_origin[2]) * n[2];
+            if d > 0.0 {
+                let shift = d * mf;
+                geom.px[v] -= n[0] * shift;
+                geom.py[v] -= n[1] * shift;
+                geom.pz[v] -= n[2] * shift;
+                local += 1;
+            }
         }
-        let d = (geom.px[v] - plane_origin[0]) * n[0]
-            + (geom.py[v] - plane_origin[1]) * n[1]
-            + (geom.pz[v] - plane_origin[2]) * n[2];
-        if d > 0.0 {
-            let shift = d * mf;
-            geom.px[v] -= n[0] * shift;
-            geom.py[v] -= n[1] * shift;
-            geom.pz[v] -= n[2] * shift;
-            moved += 1;
-        }
-    }
+        local
+    };
     if moved > 0 {
         geom.recompute_normals_full();
         geom.recompute_aabb();

@@ -167,6 +167,16 @@ impl<const N: usize> TiledTex<N> {
         self.data.tiles.len()
     }
 
+    #[inline]
+    pub(crate) fn tile_cols(&self) -> usize {
+        self.data.cols
+    }
+
+    #[inline]
+    pub(crate) fn tile_mut(&mut self, slot: usize) -> &mut Tile<N> {
+        Arc::make_mut(&mut self.data.tiles[slot])
+    }
+
     /// Tiles with texels of their own.
     pub fn painted_tile_count(&self) -> usize {
         (0..self.data.tiles.len()).filter(|&t| !self.data.is_blank(t)).count()
@@ -633,7 +643,7 @@ impl<'a> PlaneRef<'a> {
 impl<'a> PlaneRow<'a> {
     /// Calls `each` with every value and component `k` of the texel that it belongs to, taken as a color.
     #[inline(always)]
-    pub fn zip(self, values: &mut [f32], k: usize, each: impl Fn(&mut f32, f32)) {
+    pub fn zip(self, values: &mut [f32], k: usize, mut each: impl FnMut(&mut f32, f32)) {
         match self {
             Self::Color(texels) => values.iter_mut().zip(texels).for_each(|(value, texel)| each(value, texel[k])),
             Self::Covered(texels) => values.iter_mut().zip(texels).for_each(|(value, texel)| each(value, texel[usize::from(k == 3)])),

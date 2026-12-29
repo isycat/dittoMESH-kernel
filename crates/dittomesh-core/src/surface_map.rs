@@ -713,6 +713,7 @@ pub(crate) struct Painted {
 }
 
 /// Room to work out one sheet's weights in.
+#[derive(Debug)]
 struct Work {
     weight: [f32; TEXELS],
     copy: [u8; TEXELS],
@@ -720,6 +721,17 @@ struct Work {
     strength: Vec<f32>,
     /// How much each face looks at the brush, for each copy of it.
     toward: Vec<f32>,
+}
+
+impl Work {
+    fn new() -> Box<Self> {
+        Box::new(Self {
+            weight: [0.0; TEXELS],
+            copy: [0; TEXELS],
+            strength: Vec::new(),
+            toward: Vec::new(),
+        })
+    }
 }
 
 type Lanes = [f32; LANES];
@@ -740,13 +752,19 @@ impl Dabs<'_> {
 
     /// Works out what is the same for all texels of a face.
     fn look_at(&self, patch: &Patch, work: &mut Work) {
-        let painted = |face: &Face| self.face_group.is_none_or(|group| face.group == group);
         work.strength.clear();
-        work.strength.extend(patch.faces.iter().map(|face| if painted(face) { self.strength } else { 0.0 }));
+        if let Some(group) = self.face_group {
+            work.strength.extend(patch.faces.iter().map(|face| if face.group == group { self.strength } else { 0.0 }));
+        }
         work.toward.clear();
-        for front in self.fronts {
-            let front = front.unwrap_or_default();
-            work.toward.extend(patch.faces.iter().map(|face| (0..3).map(|k| face.normal[k] * front[k]).sum::<f32>()));
+        if self.fronts.iter().any(Option::is_some) {
+            for front in self.fronts {
+                if let Some(front) = front {
+                    work.toward.extend(patch.faces.iter().map(|face| face.normal[0] * front[0] + face.normal[1] * front[1] + face.normal[2] * front[2]));
+                } else {
+                    work.toward.resize(work.toward.len() + patch.faces.len(), 0.0);
+                }
+            }
         }
     }
 
@@ -816,26 +834,37 @@ impl Dabs<'_> {
                     })
                 });
                 let facing = facing.get_or_insert_with(|| {
+                    let has_group = self.face_group.is_some();
+                    let Some(front) = self.fronts[copy] else {
+                        if !has_group {
+                            return [[self.strength; LANES]; LANES];
+                        }
+                        return std::array::from_fn(|row| {
+                            if row_masks[row] == 0 {
+                                return [0.0; LANES];
+                            }
+                            std::array::from_fn(|l| work.strength[usize::from(sheet.face[start + row * SIDE + l])])
+                        });
+                    };
+                    let copy_off = copy * patch.faces.len();
                     let mut facing: [Lanes; LANES] = std::array::from_fn(|row| {
                         if row_masks[row] == 0 {
                             return [0.0; LANES];
                         }
                         let faces: [usize; LANES] = std::array::from_fn(|l| usize::from(sheet.face[start + row * SIDE + l]));
-                        let strength: Lanes = faces.map(|face| work.strength[face]);
-                        let Some(front) = self.fronts[copy] else { return strength };
-                        let own: Lanes = faces.map(|face| work.toward[copy * patch.faces.len() + face]);
                         let normal: [Lanes; 3] = std::array::from_fn(|k| lanes(&sheet.normal[k], row));
                         std::array::from_fn(|l| {
-                            let toward = (normal[0][l] * front[0] + normal[1][l] * front[1] + normal[2][l] * front[2]).max(own[l]);
-                            strength[l] * self.facing(toward)
+                            let face = faces[l];
+                            let s = if has_group { work.strength[face] } else { self.strength };
+                            let toward = (normal[0][l] * front[0] + normal[1][l] * front[1] + normal[2][l] * front[2]).max(work.toward[copy_off + face]);
+                            s * self.facing(toward)
                         })
                     });
-                    if self.fronts[copy].is_some() {
-                        for bend in bends {
-                            let (texel, face) = (usize::from(bend.texel), usize::from(bend.face));
-                            let facing = &mut facing[texel / SIDE % LANES][texel % LANES];
-                            *facing = facing.max(work.strength[face] * self.facing(work.toward[copy * patch.faces.len() + face]));
-                        }
+                    for bend in bends {
+                        let (texel, face) = (usize::from(bend.texel), usize::from(bend.face));
+                        let s = if has_group { work.strength[face] } else { self.strength };
+                        let facing = &mut facing[texel / SIDE % LANES][texel % LANES];
+                        *facing = facing.max(s * self.facing(work.toward[copy_off + face]));
                     }
                     facing
                 });
@@ -1014,7 +1043,10 @@ impl TileTris {
             starts[tile + 1] += starts[tile];
         }
         let mut next = starts.clone();
-        let mut tris = vec![0; starts[tiles] as usize];
+        let total_tris = starts[tiles] as usize;
+        let mut tris: Vec<u32> = Vec::with_capacity(total_tris);
+        // SAFETY: `u32` is Copy and every index `0..total_tris` is written exactly once below.
+        unsafe { tris.set_len(total_tris) };
         let mut bounds_of = vec![Bounds::EMPTY; tiles];
         for (tile, tri, bounds) in entries() {
             let slot = &mut next[*tile as usize];
@@ -1037,6 +1069,8 @@ pub(crate) struct SurfaceMap {
     step: u32,
     held: usize,
     budget: usize,
+    /// Reusable per-worker workspaces across brush dabs (zero 20 KB alloc/zero-fill per tile).
+    work_pool: Vec<Box<Work>>,
 }
 
 impl Default for SurfaceMap {
@@ -1049,6 +1083,7 @@ impl Default for SurfaceMap {
             step: 0,
             held: 0,
             budget: BUDGET,
+            work_pool: Vec::new(),
         }
     }
 }
@@ -1112,6 +1147,9 @@ impl SurfaceMap {
         }).collect();
         let near = |bounds: &Bounds| around.iter().any(|around| around.meets(bounds, dabs.radius)) && dabs.reaches(bounds, dabs.radius);
         let tiles: Vec<usize> = (0..self.index.tiles()).filter(|&tile| near(&self.index.bounds[tile])).collect();
+        if tiles.is_empty() {
+            return Vec::new();
+        }
         let mut missing = 0;
         for &tile in &tiles {
             self.used[tile] = self.step;
@@ -1133,54 +1171,82 @@ impl SurfaceMap {
         } else {
             Vec::new()
         };
-        let index = &self.index;
-        let (held, budget) = (AtomicUsize::new(self.held), self.budget);
-        let patches = self.patches.as_mut_ptr() as usize;
-        let painted = Mutex::new(Vec::with_capacity(tiles.len()));
-        parallel_for(tiles.len(), 1, |from, to| {
-            let mut work = Box::new(Work { weight: [0.0; TEXELS], copy: [0; TEXELS], strength: Vec::new(), toward: Vec::new() });
-            for &tile in &tiles[from..to] {
-                // SAFETY: a tile is in `tiles` once, and `self.patches` stays as it is until the loop ends.
-                let kept = unsafe { &mut *(patches as *mut Option<Box<Patch>>).add(tile) };
-                let mut passing = None;
-                let patch = match kept {
-                    Some(patch) => &**patch,
-                    None => {
-                        let corner = index.corner(tile).map(|at| at as i32);
-                        let patch = Box::new(Patch::draw(source, index.of_tile(tile), corner));
-                        let bytes = patch.bytes();
-                        if held.fetch_add(bytes, Ordering::Relaxed) + bytes <= budget {
-                            &**kept.insert(patch)
-                        } else {
-                            held.fetch_sub(bytes, Ordering::Relaxed);
-                            &**passing.insert(patch)
-                        }
-                    }
-                };
-                dabs.look_at(patch, &mut work);
-                let mut done = [0u64; SIDE];
-                for (at, sheet) in patch.sheets.iter().enumerate() {
-                    let mut rows = dabs.cover_with_falloff(patch, at, &around, &rot_axes, &mut work);
-                    rows.iter_mut().zip(&mut done).for_each(|(row, done)| {
-                        *row &= !*done;
-                        *done |= *row;
-                    });
-                    if rows.iter().any(|&row| row != 0) {
-                        apply(tile as u32, &Hits { weight: &work.weight, copy: &work.copy, rows: &rows, sheet });
+        let paint_one = |tile: usize,
+                         kept: &mut Option<Box<Patch>>,
+                         index: &TileTris,
+                         held: &AtomicUsize,
+                         budget: usize,
+                         work: &mut Work|
+         -> Option<Painted> {
+            let mut passing = None;
+            let patch = match kept {
+                Some(patch) => &**patch,
+                None => {
+                    let corner = index.corner(tile).map(|at| at as i32);
+                    let patch = Box::new(Patch::draw(source, index.of_tile(tile), corner));
+                    let bytes = patch.bytes();
+                    if held.fetch_add(bytes, Ordering::Relaxed) + bytes <= budget {
+                        &**kept.insert(patch)
+                    } else {
+                        held.fetch_sub(bytes, Ordering::Relaxed);
+                        &**passing.insert(patch)
                     }
                 }
-                let texels = done.iter().map(|row| row.count_ones()).sum();
-                if texels > 0 {
-                    let across = done.iter().fold(0, |all, row| all | row);
-                    let down = |row: &u64| *row != 0;
-                    let (y0, y1) = (done.iter().position(down).unwrap_or(0), done.iter().rposition(down).unwrap_or(0) + 1);
-                    let bounds = [across.trailing_zeros() as u8, y0 as u8, (64 - across.leading_zeros()) as u8, y1 as u8];
-                    painted.lock().unwrap().push(Painted { tile: tile as u32, texels, bounds });
+            };
+            dabs.look_at(patch, work);
+            let mut done = [0u64; SIDE];
+            for (at, sheet) in patch.sheets.iter().enumerate() {
+                let mut rows = dabs.cover_with_falloff(patch, at, &around, &rot_axes, work);
+                rows.iter_mut().zip(&mut done).for_each(|(row, done)| {
+                    *row &= !*done;
+                    *done |= *row;
+                });
+                if rows.iter().any(|&row| row != 0) {
+                    apply(tile as u32, &Hits { weight: &work.weight, copy: &work.copy, rows: &rows, sheet });
                 }
             }
+            let texels = done.iter().map(|row| row.count_ones()).sum();
+            if texels > 0 {
+                let across = done.iter().fold(0, |all, row| all | row);
+                let down = |row: &u64| *row != 0;
+                let (y0, y1) = (done.iter().position(down).unwrap_or(0), done.iter().rposition(down).unwrap_or(0) + 1);
+                let bounds = [across.trailing_zeros() as u8, y0 as u8, (64 - across.leading_zeros()) as u8, y1 as u8];
+                Some(Painted { tile: tile as u32, texels, bounds })
+            } else {
+                None
+            }
+        };
+        let (held, budget) = (AtomicUsize::new(self.held), self.budget);
+        if tiles.len() == 1 {
+            let tile = tiles[0];
+            let mut work = self.work_pool.pop().unwrap_or_else(Work::new);
+            let out = paint_one(tile, &mut self.patches[tile], &self.index, &held, budget, &mut work);
+            self.work_pool.push(work);
+            self.held = held.into_inner();
+            return out.into_iter().collect();
+        }
+        let index = &self.index;
+        let patches = self.patches.as_mut_ptr() as usize;
+        let pool = Mutex::new(std::mem::take(&mut self.work_pool));
+        let mut slots: Vec<Option<Painted>> = vec![None; tiles.len()];
+        let slots_ptr = slots.as_mut_ptr() as usize;
+        parallel_for(tiles.len(), 1, |from, to| {
+            let mut work = pool.lock().unwrap().pop().unwrap_or_else(Work::new);
+            let out_slots = slots_ptr as *mut Option<Painted>;
+            for idx in from..to {
+                let tile = tiles[idx];
+                // SAFETY: a tile is in `tiles` once, `self.patches` stays as it is until the loop ends,
+                // and `idx` is unique to this worker range.
+                let kept = unsafe { &mut *(patches as *mut Option<Box<Patch>>).add(tile) };
+                if let Some(p) = paint_one(tile, kept, index, &held, budget, &mut work) {
+                    unsafe { *out_slots.add(idx) = Some(p) };
+                }
+            }
+            pool.lock().unwrap().push(work);
         });
+        self.work_pool = pool.into_inner().unwrap();
         self.held = held.into_inner();
-        let mut painted = painted.into_inner().unwrap();
+        let mut painted: Vec<Painted> = slots.into_iter().flatten().collect();
         painted.sort_unstable_by_key(|tile| tile.tile);
         painted
     }

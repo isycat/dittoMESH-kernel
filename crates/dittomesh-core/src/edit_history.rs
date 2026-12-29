@@ -150,7 +150,7 @@ impl Mesh {
         self.undo.forget_cleared();
         self.open_edit = Some(Box::new(OpenEdit {
             geom: self.geom.clone_for_undo(),
-            topo: self.topo.clone(),
+            topo: self.topo.as_ref().map(HalfEdgeMesh::clone_for_undo),
             attrs: self.attrs.clone_for_undo(),
             extras: Box::new(MeshExtras::of(self)),
             position: self.undo.position(),

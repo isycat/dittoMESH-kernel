@@ -60,11 +60,13 @@ pub(super) fn changed_tiles(now: &[MaterialLayer], was: &[MaterialLayer], slots:
         return None;
     }
     let mut changed = vec![false; slots];
-    let mut mark = |test: &dyn Fn(usize) -> bool| changed.iter_mut().enumerate().for_each(|(slot, changed)| *changed = *changed || test(slot));
+    let mark = |changed: &mut [bool], test: &dyn Fn(usize) -> bool| {
+        changed.iter_mut().enumerate().for_each(|(slot, flag)| if !*flag && test(slot) { *flag = true; });
+    };
     let reaches = |layer: &MaterialLayer, slot: usize| layer.shows() && layer.reaches(slot);
     for layer in now {
         match was.iter().find(|other| other.id == layer.id) {
-            None => mark(&|slot| reaches(layer, slot)),
+            None => mark(&mut changed, &|slot| reaches(layer, slot)),
             Some(other) if !layer.shows() && !other.shows() => {}
             Some(other) => {
                 let mask = same_mask(&layer.mask, &other.mask);
@@ -75,7 +77,7 @@ pub(super) fn changed_tiles(now: &[MaterialLayer], was: &[MaterialLayer], slots:
                     }
                     if !mask {
                         if let (Some(a), Some(b)) = (layer.whole_mask(), other.whole_mask()) {
-                            mark(&|slot| differs(a, b, slot));
+                            mark(&mut changed, &|slot| differs(a, b, slot));
                             continue;
                         }
                     }
@@ -89,15 +91,19 @@ pub(super) fn changed_tiles(now: &[MaterialLayer], was: &[MaterialLayer], slots:
                     && !layer.is_filtered()
                     && let Some(inside) = changed_tiles(a, b, slots)
                 {
-                    mark(&|slot| inside.binary_search(&slot).is_ok() && !layer.masks_out(slot));
+                    for &slot in &inside {
+                        if !changed[slot] && !layer.masks_out(slot) {
+                            changed[slot] = true;
+                        }
+                    }
                     continue;
                 }
-                mark(&|slot| reaches(layer, slot) || reaches(other, slot));
+                mark(&mut changed, &|slot| reaches(layer, slot) || reaches(other, slot));
             }
         }
     }
     for layer in was.iter().filter(|layer| !now.iter().any(|other| other.id == layer.id)) {
-        mark(&|slot| reaches(layer, slot));
+        mark(&mut changed, &|slot| reaches(layer, slot));
     }
     Some(changed.iter().enumerate().filter(|(_, changed)| **changed).map(|(slot, _)| slot).collect())
 }

@@ -3,7 +3,6 @@
 //! The packing is the LZ4 block format, which costs little more time than copying. A file is written as often as an artist saves, so
 //! that counts for more than the last tenth of its size. The result does not depend on the number of threads.
 
-use crate::deflate::parallel_map;
 use crate::pool::parallel_for;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,14 +26,62 @@ const MAX_DISTANCE: usize = 0xFFFF;
 const LAST_PLAIN: usize = 5;
 const LAST_START: usize = 12;
 
+struct PackScratch {
+    places: Vec<u32>,
+    shuffled: Vec<u8>,
+    probe: Vec<u8>,
+}
+
+impl PackScratch {
+    fn new() -> Self {
+        Self {
+            places: vec![0u32; 1 << HASH_BITS],
+            shuffled: Vec::new(),
+            probe: Vec::new(),
+        }
+    }
+}
+
 /// Writes `count` blocks. `raw` adds the bytes of one to an empty list, or leaves it empty for a block that the reader can do without.
 /// `width` is how many bytes the values take that repeat in it.
 pub(crate) fn put_blocks(count: usize, width: usize, out: &mut Vec<u8>, raw: impl Fn(usize, &mut Vec<u8>) + Sync) {
-    let blocks = parallel_map(count, |i| {
-        let mut bytes = Vec::new();
-        raw(i, &mut bytes);
-        if bytes.is_empty() { bytes } else { pack(&bytes, width) }
+    let mut blocks: Vec<Vec<u8>> = vec![Vec::new(); count];
+    let slots = blocks.as_mut_ptr() as usize;
+    parallel_for(count, 1, |from, to| {
+        let mut buf = Vec::new();
+        let mut scratch = PackScratch::new();
+        for i in from..to {
+            buf.clear();
+            raw(i, &mut buf);
+            if !buf.is_empty() {
+                let packed = pack_with_scratch(&buf, width, &mut scratch);
+                // SAFETY: each index `i` in `from..to` belongs exclusively to this worker range.
+                unsafe { *(slots as *mut Vec<u8>).add(i) = packed };
+            }
+        }
     });
+    write_packed_blocks(&blocks, out);
+}
+
+/// Writes `count` blocks directly from borrowed slices without copying each block into a temporary buffer.
+pub(crate) fn put_block_slices<'a>(count: usize, width: usize, out: &mut Vec<u8>, slice: impl Fn(usize) -> &'a [u8] + Sync) {
+    let mut blocks: Vec<Vec<u8>> = vec![Vec::new(); count];
+    let slots = blocks.as_mut_ptr() as usize;
+    parallel_for(count, 1, |from, to| {
+        let mut scratch = PackScratch::new();
+        for i in from..to {
+            let bytes = slice(i);
+            if !bytes.is_empty() {
+                let packed = pack_with_scratch(bytes, width, &mut scratch);
+                // SAFETY: each index `i` in `from..to` belongs exclusively to this worker range.
+                unsafe { *(slots as *mut Vec<u8>).add(i) = packed };
+            }
+        }
+    });
+    write_packed_blocks(&blocks, out);
+}
+
+fn write_packed_blocks(blocks: &[Vec<u8>], out: &mut Vec<u8>) {
     out.reserve(blocks.iter().map(|block| 4 + block.len()).sum());
     out.extend(blocks.iter().flat_map(|block| (block.len() as u32).to_le_bytes()));
     blocks.iter().for_each(|block| out.extend_from_slice(block));
@@ -57,13 +104,26 @@ pub(crate) fn find_blocks(bytes: &[u8], count: usize) -> Option<(Vec<Range<usize
 pub(crate) fn get_blocks(bytes: &[u8], places: &[Range<usize>], width: usize, size: impl Fn(usize) -> usize + Sync, take: impl Fn(usize, &[u8]) + Sync) -> Option<()> {
     let sound = AtomicBool::new(true);
     parallel_for(places.len(), 1, |from, to| {
+        let mut scratch = Vec::new();
+        let mut unshuffled = Vec::new();
         for i in from..to {
             if places[i].is_empty() || !sound.load(Ordering::Relaxed) {
                 continue;
             }
-            match unpack(&bytes[places[i].clone()], width, size(i)) {
-                Some(raw) => take(i, &raw),
-                None => sound.store(false, Ordering::Relaxed),
+            let packed = &bytes[places[i].clone()];
+            let expected = size(i);
+            let Some((&kind, body)) = packed.split_first() else {
+                sound.store(false, Ordering::Relaxed);
+                continue;
+            };
+            match kind {
+                AS_IT_IS if body.len() == expected => take(i, body),
+                PACKED if un_lz4_into(body, expected, &mut scratch) => take(i, &scratch),
+                SHUFFLED if un_lz4_into(body, expected, &mut scratch) => {
+                    unshuffle_into(&scratch, width, &mut unshuffled);
+                    take(i, &unshuffled);
+                }
+                _ => sound.store(false, Ordering::Relaxed),
             }
         }
     });
@@ -73,43 +133,74 @@ pub(crate) fn get_blocks(bytes: &[u8], places: &[Range<usize>], width: usize, si
 /// Writes bytes whose number the reader knows.
 pub(crate) fn put_bytes(bytes: &[u8], width: usize, out: &mut Vec<u8>) {
     let block = BLOCK / width * width;
-    put_blocks(bytes.len().div_ceil(block), width, out, |i, raw| raw.extend_from_slice(&bytes[i * block..((i + 1) * block).min(bytes.len())]));
+    put_block_slices(bytes.len().div_ceil(block), width, out, |i| &bytes[i * block..((i + 1) * block).min(bytes.len())]);
 }
 
-/// Reads `len` bytes, and tells how many bytes they took.
-pub(crate) fn get_bytes(bytes: &[u8], len: usize, width: usize) -> Option<(Vec<u8>, usize)> {
+/// Reads `out.len()` bytes directly into `out`, and tells how many packed bytes they took.
+pub(crate) fn get_bytes_into(bytes: &[u8], out: &mut [u8], width: usize) -> Option<usize> {
+    let len = out.len();
     let block = BLOCK / width * width;
     let (places, taken) = find_blocks(bytes, len.div_ceil(block))?;
     if places.iter().any(Range::is_empty) {
         return None;
     }
-    let mut out = Vec::new();
-    out.try_reserve_exact(len).ok()?;
-    // SAFETY: `u8` is `Copy`; `get_blocks` writes every byte `0..len` before `Some(())` returns.
-    unsafe { out.set_len(len) };
     let start = out.as_mut_ptr() as usize;
     get_blocks(bytes, &places, width, |i| block.min(len - i * block), |i, raw| {
         // SAFETY: each block has its own part of `out`, which outlives the loop, and `raw` is as long as that.
         unsafe { std::ptr::copy_nonoverlapping(raw.as_ptr(), (start as *mut u8).add(i * block), raw.len()) }
     })?;
+    Some(taken)
+}
+
+/// Reads `len` bytes, and tells how many bytes they took.
+#[cfg(test)]
+pub(crate) fn get_bytes(bytes: &[u8], len: usize, width: usize) -> Option<(Vec<u8>, usize)> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(len).ok()?;
+    // SAFETY: `u8` is `Copy`; `get_bytes_into` writes every byte `0..len` before `Some` returns.
+    unsafe { out.set_len(len) };
+    let taken = get_bytes_into(bytes, &mut out, width)?;
     Some((out, taken))
 }
 
+#[cfg(test)]
 fn pack(raw: &[u8], width: usize) -> Vec<u8> {
-    let mut places = vec![0u32; 1 << HASH_BITS];
+    let mut scratch = PackScratch::new();
+    pack_with_scratch(raw, width, &mut scratch)
+}
+
+fn pack_with_scratch(raw: &[u8], width: usize, scratch: &mut PackScratch) -> Vec<u8> {
     // Numbers that have been worked out differ in their last bytes, while the first ones repeat. A look at the middle tells.
     let sample = (raw.len() / 8).clamp(raw.len().min(SAMPLE), 4 * SAMPLE) / width * width;
-    let middle = &raw[(raw.len() - sample) / 2 / width * width..][..sample];
-    let plain = lz4_with_table(PACKED, middle, &mut places).len();
-    let is_shuffled = width > 1 && plain > sample / 3 && {
-        places.fill(0);
-        lz4_with_table(SHUFFLED, &shuffle(middle, width), &mut places).len() < plain
-    };
-    places.fill(0);
-    let mut best = if is_shuffled {
-        lz4_with_table(SHUFFLED, &shuffle(raw, width), &mut places)
+    let mut best = if sample == raw.len() {
+        let mut plain_out = Vec::with_capacity(raw.len() / 2 + 16);
+        lz4_into(PACKED, raw, &mut scratch.places, &mut plain_out);
+        if width > 1 && plain_out.len() > sample / 3 {
+            shuffle_into(raw, width, &mut scratch.shuffled);
+            lz4_into(SHUFFLED, &scratch.shuffled, &mut scratch.places, &mut scratch.probe);
+            if scratch.probe.len() < plain_out.len() {
+                plain_out.clear();
+                plain_out.extend_from_slice(&scratch.probe);
+            }
+        }
+        plain_out
     } else {
-        lz4_with_table(PACKED, raw, &mut places)
+        let middle = &raw[(raw.len() - sample) / 2 / width * width..][..sample];
+        lz4_into(PACKED, middle, &mut scratch.places, &mut scratch.probe);
+        let plain = scratch.probe.len();
+        let is_shuffled = width > 1 && plain > sample / 3 && {
+            shuffle_into(middle, width, &mut scratch.shuffled);
+            lz4_into(SHUFFLED, &scratch.shuffled, &mut scratch.places, &mut scratch.probe);
+            scratch.probe.len() < plain
+        };
+        let mut out = Vec::with_capacity(raw.len() / 2 + 16);
+        if is_shuffled {
+            shuffle_into(raw, width, &mut scratch.shuffled);
+            lz4_into(SHUFFLED, &scratch.shuffled, &mut scratch.places, &mut out);
+        } else {
+            lz4_into(PACKED, raw, &mut scratch.places, &mut out);
+        }
+        out
     };
     if best.len() > raw.len() {
         best.clear();
@@ -119,33 +210,44 @@ fn pack(raw: &[u8], width: usize) -> Vec<u8> {
     best
 }
 
+#[cfg(test)]
 fn unpack(packed: &[u8], width: usize, size: usize) -> Option<Vec<u8>> {
     let (kind, packed) = packed.split_first()?;
+    let mut scratch = Vec::new();
     match *kind {
         AS_IT_IS => (packed.len() == size).then(|| packed.to_vec()),
-        PACKED => un_lz4(packed, size),
-        SHUFFLED => un_lz4(packed, size).map(|shuffled| unshuffle(&shuffled, width)),
+        PACKED => un_lz4_into(packed, size, &mut scratch).then_some(scratch),
+        SHUFFLED => {
+            if !un_lz4_into(packed, size, &mut scratch) {
+                return None;
+            }
+            let mut out = Vec::new();
+            unshuffle_into(&scratch, width, &mut out);
+            Some(out)
+        }
         _ => None,
     }
 }
 
 #[inline]
-fn uninit_bytes(len: usize) -> Vec<u8> {
-    let mut v = Vec::with_capacity(len);
-    // SAFETY: `u8` is `Copy`; callers overwrite all `len` bytes before returning.
-    unsafe { v.set_len(len) };
-    v
+fn resize_uninit(out: &mut Vec<u8>, len: usize) {
+    out.clear();
+    out.reserve(len);
+    // SAFETY: `u8` is `Copy`; callers overwrite all `len` bytes before reading.
+    unsafe { out.set_len(len) };
 }
 
-fn shuffle(raw: &[u8], width: usize) -> Vec<u8> {
+fn shuffle_into(raw: &[u8], width: usize, out: &mut Vec<u8>) {
     let count = raw.len() / width;
     if count == 0 {
-        return raw.to_vec();
+        out.clear();
+        out.extend_from_slice(raw);
+        return;
     }
     let body = count * width;
     match width {
         2 => {
-            let mut out = uninit_bytes(raw.len());
+            resize_uninit(out, raw.len());
             let (planes, tail) = out.split_at_mut(body);
             let (p0, p1) = planes.split_at_mut(count);
             for (i, chunk) in raw[..body].chunks_exact(2).enumerate() {
@@ -153,10 +255,9 @@ fn shuffle(raw: &[u8], width: usize) -> Vec<u8> {
                 p1[i] = chunk[1];
             }
             tail.copy_from_slice(&raw[body..]);
-            out
         }
         4 => {
-            let mut out = uninit_bytes(raw.len());
+            resize_uninit(out, raw.len());
             let (planes, tail) = out.split_at_mut(body);
             let (p0, rest) = planes.split_at_mut(count);
             let (p1, rest) = rest.split_at_mut(count);
@@ -168,10 +269,9 @@ fn shuffle(raw: &[u8], width: usize) -> Vec<u8> {
                 p3[i] = chunk[3];
             }
             tail.copy_from_slice(&raw[body..]);
-            out
         }
         8 => {
-            let mut out = uninit_bytes(raw.len());
+            resize_uninit(out, raw.len());
             let (planes, tail) = out.split_at_mut(body);
             let mut iter = planes.chunks_exact_mut(count);
             let ps: [&mut [u8]; 8] = std::array::from_fn(|_| iter.next().unwrap());
@@ -181,10 +281,9 @@ fn shuffle(raw: &[u8], width: usize) -> Vec<u8> {
                 }
             }
             tail.copy_from_slice(&raw[body..]);
-            out
         }
         16 => {
-            let mut out = uninit_bytes(raw.len());
+            resize_uninit(out, raw.len());
             let (planes, tail) = out.split_at_mut(body);
             let mut iter = planes.chunks_exact_mut(count);
             let ps: [&mut [u8]; 16] = std::array::from_fn(|_| iter.next().unwrap());
@@ -194,21 +293,23 @@ fn shuffle(raw: &[u8], width: usize) -> Vec<u8> {
                 }
             }
             tail.copy_from_slice(&raw[body..]);
-            out
         }
         _ => {
-            let mut out = Vec::with_capacity(raw.len());
+            out.clear();
+            out.reserve(raw.len());
             (0..width).for_each(|k| out.extend(raw[..body].iter().skip(k).step_by(width)));
             out.extend_from_slice(&raw[body..]);
-            out
         }
     }
 }
 
-fn unshuffle(shuffled: &[u8], width: usize) -> Vec<u8> {
+fn unshuffle_into(shuffled: &[u8], width: usize, out: &mut Vec<u8>) {
     let count = shuffled.len() / width;
     let body = count * width;
-    let mut out = uninit_bytes(shuffled.len());
+    out.clear();
+    out.reserve(shuffled.len());
+    // SAFETY: `u8` is `Copy`; all `shuffled.len()` bytes are written below before returning.
+    unsafe { out.set_len(shuffled.len()) };
     if count > 0 {
         match width {
             2 => {
@@ -255,7 +356,6 @@ fn unshuffle(shuffled: &[u8], width: usize) -> Vec<u8> {
         }
     }
     out[body..].copy_from_slice(&shuffled[body..]);
-    out
 }
 
 #[inline(always)]
@@ -287,9 +387,11 @@ fn put_sequence(plain: &[u8], repeat: Option<(usize, usize)>, out: &mut Vec<u8>)
     }
 }
 
-/// `first` and then `raw` as an LZ4 block using a caller-owned zeroed hash table.
-fn lz4_with_table(first: u8, raw: &[u8], places: &mut [u32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(raw.len() / 2 + 16);
+/// Writes `first` and then `raw` as an LZ4 block into `out` using a caller-owned hash table (cleared on entry).
+fn lz4_into(first: u8, raw: &[u8], places: &mut [u32], out: &mut Vec<u8>) {
+    places.fill(0);
+    out.clear();
+    out.reserve(raw.len() / 2 + 16);
     out.push(first);
     let (mut at, mut written, mut misses) = (0, 0, 0);
     let last_start = raw.len().saturating_sub(LAST_START);
@@ -310,11 +412,10 @@ fn lz4_with_table(first: u8, raw: &[u8], places: &mut [u32]) -> Vec<u8> {
             start -= 1;
         }
         let end = at + MIN_MATCH + common(raw, at + MIN_MATCH - distance, at + MIN_MATCH, raw.len() - LAST_PLAIN);
-        put_sequence(&raw[written..start], Some((distance, end - start)), &mut out);
+        put_sequence(&raw[written..start], Some((distance, end - start)), out);
         (at, written, misses) = (end, end, 0);
     }
-    put_sequence(&raw[written..], None, &mut out);
-    out
+    put_sequence(&raw[written..], None, out);
 }
 
 /// How many bytes are the same from `a` and `b` on, with `b` before `end`.
@@ -332,8 +433,8 @@ fn common(data: &[u8], a: usize, b: usize, end: usize) -> usize {
     n + earlier[n..].iter().zip(&later[n..]).take_while(|(x, y)| x == y).count()
 }
 
-/// The `size` bytes of an LZ4 block.
-fn un_lz4(packed: &[u8], size: usize) -> Option<Vec<u8>> {
+/// Writes the `size` bytes of an LZ4 block into `out`.
+fn un_lz4_into(packed: &[u8], size: usize, out: &mut Vec<u8>) -> bool {
     fn length(short: u8, bytes: &mut &[u8]) -> Option<usize> {
         let mut length = usize::from(short);
         if length == 15 {
@@ -351,29 +452,31 @@ fn un_lz4(packed: &[u8], size: usize) -> Option<Vec<u8>> {
 
     // A byte stands for 255 at most, so the size is known to be sound before the memory is taken.
     if size / 255 > packed.len() {
-        return None;
+        return false;
     }
-    let mut out = Vec::with_capacity(size);
+    out.clear();
+    out.reserve(size);
     let mut bytes = packed;
     loop {
-        let (token, rest) = bytes.split_first()?;
+        let Some((token, rest)) = bytes.split_first() else { return false };
         bytes = rest;
-        let plain = length(token >> 4, &mut bytes)?;
+        let Some(plain) = length(token >> 4, &mut bytes) else { return false };
         if plain > size - out.len() {
-            return None;
+            return false;
         }
-        let (now, rest) = bytes.split_at_checked(plain)?;
+        let Some((now, rest)) = bytes.split_at_checked(plain) else { return false };
         out.extend_from_slice(now);
         bytes = rest;
         if bytes.is_empty() {
-            return (out.len() == size).then_some(out);
+            return out.len() == size;
         }
-        let (distance, rest) = bytes.split_first_chunk()?;
+        let Some((distance, rest)) = bytes.split_first_chunk() else { return false };
         bytes = rest;
         let distance = usize::from(u16::from_le_bytes(*distance));
-        let mut count = length(token & 15, &mut bytes)? + MIN_MATCH;
+        let Some(extra) = length(token & 15, &mut bytes) else { return false };
+        let mut count = extra + MIN_MATCH;
         if distance == 0 || distance > out.len() || count > size - out.len() {
-            return None;
+            return false;
         }
         let start = out.len() - distance;
         if distance >= count {

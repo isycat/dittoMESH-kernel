@@ -17,11 +17,12 @@ pub fn import_obj(name: &str, obj_text: &str) -> Result<Mesh, String> {
     face_offsets.push(0);
     let mut face_verts: Vec<u32> = Vec::with_capacity(est * 3);
     let mut uvs: Vec<[f32; 2]> = Vec::new();
-    // The UV of every corner in `face_verts`.
-    let mut corner_uvs: Vec<Option<[f32; 2]>> = Vec::with_capacity(est * 3);
+    // Lazily populated only once a face corner references a `vt` / `vn` entry.
+    let mut corner_uvs: Vec<[f32; 2]> = Vec::new();
+    let mut any_uv = false;
     let mut normals: Vec<[f32; 3]> = Vec::new();
-    // The normal of every corner in `face_verts`, zeros without one.
-    let mut corner_normals: Vec<[f32; 3]> = Vec::with_capacity(est * 3);
+    let mut corner_normals: Vec<[f32; 3]> = Vec::new();
+    let mut any_normal = false;
     let mut materials: Vec<String> = Vec::new();
     let mut slots: Vec<u32> = Vec::with_capacity(est);
     // Faces before the first material.
@@ -60,6 +61,8 @@ pub fn import_obj(name: &str, obj_text: &str) -> Result<Mesh, String> {
             }
             "f" => {
                 let start_len = face_verts.len();
+                let mut face_had_uv = false;
+                let mut face_had_normal = false;
                 for tok in parts {
                     let mut refs = tok.split('/');
                     let v_str = refs.next().unwrap_or("");
@@ -83,16 +86,44 @@ pub fn import_obj(name: &str, obj_text: &str) -> Result<Mesh, String> {
                         return Err(format!("line {}: vertex index {} out of bounds", line_no + 1, idx));
                     }
                     face_verts.push(idx as u32);
-                    corner_uvs.push(uv);
-                    corner_normals.push(normal.unwrap_or_default());
+                    if let Some(uv) = uv {
+                        if corner_uvs.is_empty() {
+                            corner_uvs.reserve(est.saturating_mul(3).max(face_verts.len()));
+                            corner_uvs.resize(face_verts.len() - 1, [0.0; 2]);
+                        }
+                        corner_uvs.push(uv);
+                        face_had_uv = true;
+                    } else if !corner_uvs.is_empty() {
+                        corner_uvs.push([0.0; 2]);
+                    }
+                    if let Some(normal) = normal {
+                        if corner_normals.is_empty() {
+                            corner_normals.reserve(est.saturating_mul(3).max(face_verts.len()));
+                            corner_normals.resize(face_verts.len() - 1, [0.0; 3]);
+                        }
+                        corner_normals.push(normal);
+                        face_had_normal = true;
+                    } else if !corner_normals.is_empty() {
+                        corner_normals.push([0.0; 3]);
+                    }
                 }
                 if face_verts.len() - start_len >= 3 {
                     face_offsets.push(face_verts.len() as u32);
                     slots.push(slot);
+                    any_uv |= face_had_uv;
+                    any_normal |= face_had_normal;
                 } else {
                     face_verts.truncate(start_len);
-                    corner_uvs.truncate(start_len);
-                    corner_normals.truncate(start_len);
+                    if any_uv {
+                        corner_uvs.truncate(start_len);
+                    } else {
+                        corner_uvs.clear();
+                    }
+                    if any_normal {
+                        corner_normals.truncate(start_len);
+                    } else {
+                        corner_normals.clear();
+                    }
                 }
             }
             _ => {}
@@ -100,11 +131,10 @@ pub fn import_obj(name: &str, obj_text: &str) -> Result<Mesh, String> {
     }
 
     let mut mesh = Mesh::from_polygons(name, &positions, &face_offsets, &face_verts);
-    if corner_uvs.iter().any(Option::is_some) {
-        let corner_uvs: Vec<[f32; 2]> = corner_uvs.into_iter().map(Option::unwrap_or_default).collect();
+    if any_uv {
         attach_polygon_corner_uvs(&mut mesh, positions.len(), &face_offsets, &face_verts, &corner_uvs);
     }
-    if !normals.is_empty() {
+    if any_normal {
         let corner_normals = expand_polygon_corners_to_triangles(&mesh, &face_offsets, &face_verts, &corner_normals);
         own_normals::keep_imported(&mut mesh, &corner_normals);
     }
@@ -112,7 +142,10 @@ pub fn import_obj(name: &str, obj_text: &str) -> Result<Mesh, String> {
         materials.push("Default".into());
     }
     let last = materials.len().saturating_sub(1) as u32;
-    attach_face_slots(&mut mesh, slots.into_iter().map(|s| s.min(last)).collect());
+    for s in &mut slots {
+        *s = (*s).min(last);
+    }
+    attach_face_slots(&mut mesh, slots);
     mesh.material_names = materials;
     Ok(mesh)
 }
@@ -318,14 +351,22 @@ pub fn import_stl_binary(name: impl Into<String>, bytes: &[u8]) -> Option<Mesh> 
 
 /// Imports an **ASCII STL** text in millimeters with Z up into a watertight `Mesh`.
 pub fn import_stl_ascii(name: impl Into<String>, text: &str) -> Option<Mesh> {
-    let mut triangles: Vec<[[f32; 3]; 3]> = Vec::new();
+    let mut triangles: Vec<[[f32; 3]; 3]> = Vec::with_capacity(text.len() / 220);
     let mut corners: Vec<[f32; 3]> = Vec::with_capacity(3);
+    let mut max_abs = 0.0f32;
     for line in text.lines() {
         let mut parts = line.split_whitespace();
         let Some(tag) = parts.next() else { continue };
         if tag.eq_ignore_ascii_case("vertex") {
             let mut next = || parts.next()?.parse::<f32>().ok();
-            corners.push([next()?, next()?, next()?]);
+            let p = [next()?, next()?, next()?];
+            for c in p {
+                let a = c.abs();
+                if a.is_finite() && a > max_abs {
+                    max_abs = a;
+                }
+            }
+            corners.push(p);
             if let Ok(triangle) = <[_; 3]>::try_from(corners.as_slice()) {
                 triangles.push(triangle);
                 corners.clear();
@@ -334,7 +375,7 @@ pub fn import_stl_ascii(name: impl Into<String>, text: &str) -> Option<Mesh> {
             corners.clear();
         }
     }
-    let mut mesh = StlWelder::new(largest(triangles.iter().flatten().flatten().copied()), triangles.len());
+    let mut mesh = StlWelder::new(max_abs, triangles.len());
     let mut face = 0;
     for triangle in triangles {
         face += u32::from(mesh.add(triangle, face));
@@ -356,7 +397,7 @@ pub fn import_stl_auto(name: impl Into<String>, bytes: &[u8]) -> Option<Mesh> {
         }
     }
     if let Ok(text) = std::str::from_utf8(bytes)
-        && text.trim_start().to_ascii_lowercase().starts_with("solid")
+        && text.trim_start().get(..5).is_some_and(|head| head.eq_ignore_ascii_case("solid"))
         && let Some(mesh) = import_stl_ascii(label.clone(), text)
     {
         return Some(mesh);

@@ -155,6 +155,14 @@ impl MeshPointCache {
         out.extend_from_slice(&1.0f32.to_le_bytes()); // sampleRate = 1 frame/sample
         out.extend_from_slice(&(nf as i32).to_le_bytes());
         for fr in &self.frames {
+            #[cfg(target_endian = "little")]
+            {
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(fr.as_ptr().cast::<u8>(), fr.len() * std::mem::size_of::<[f32; 3]>())
+                };
+                out.extend_from_slice(bytes);
+            }
+            #[cfg(not(target_endian = "little"))]
             for p in fr {
                 out.extend_from_slice(&p[0].to_le_bytes());
                 out.extend_from_slice(&p[1].to_le_bytes());
@@ -189,7 +197,18 @@ impl MeshPointCache {
         let mut frames = Vec::with_capacity(nf);
         for f in 0..nf {
             timestamps.push((start_frame + f as f32 * sample_rate) / eff_fps);
-            let mut fr = Vec::with_capacity(np);
+            let mut fr: Vec<[f32; 3]> = Vec::with_capacity(np);
+            #[cfg(target_endian = "little")]
+            {
+                let byte_len = np * std::mem::size_of::<[f32; 3]>();
+                // SAFETY: `pos + byte_len <= bytes.len()` verified above; `[f32; 3]` is plain little-endian data.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(bytes.as_ptr().add(pos), fr.as_mut_ptr().cast::<u8>(), byte_len);
+                    fr.set_len(np);
+                }
+                pos += byte_len;
+            }
+            #[cfg(not(target_endian = "little"))]
             for _ in 0..np {
                 let x = f32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap());
                 let y = f32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap());

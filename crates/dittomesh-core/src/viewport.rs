@@ -1257,7 +1257,13 @@ impl SurfaceRenderCache {
                 // Zero-HashMap linear-array UV-seam dedup for smooth sculpt / Dyntopo:
                 // skips auto-smooth normal recomputation completely (reuses src_mv smooth oct_normal)
                 // and populates vert_to_render_head/next for O(touched) follow-up sculpt dabs.
-                let tri_uvs = mesh.extract_triangle_uvs();
+                let owned_tri_uvs;
+                let tri_uvs: &[[f32; 2]] = if let Some(cu) = mesh.attrs.uv0_corner().filter(|c| c.len() == tc * 3) {
+                    cu
+                } else {
+                    owned_tri_uvs = mesh.extract_triangle_uvs();
+                    &owned_tri_uvs
+                };
                 self.vert_to_render_head.resize(vc, u32::MAX);
                 self.vertices.reserve(vc + vc / 4);
                 self.source_verts.reserve(vc + vc / 4);
@@ -1301,15 +1307,25 @@ impl SurfaceRenderCache {
                     for &id in &self.tri_indices {
                         uses[id as usize] += 1;
                     }
-                    self.uv_seams = Some(UvSeamState { src_tris: mesh.geom.tri_indices.clone(), src_uvs: tri_uvs, uses, free: Vec::new(), released: Vec::new() });
+                    self.uv_seams = Some(UvSeamState {
+                        src_tris: mesh.geom.tri_indices.clone(),
+                        src_uvs: tri_uvs.to_vec(),
+                        uses,
+                        free: Vec::new(),
+                        released: Vec::new(),
+                    });
                     // Updates go through each mesh vertex's list of render vertices from here on.
                     self.is_identity = false;
                 }
             } else {
-                let tri_uvs = if has_corner_uv {
-                    mesh.extract_triangle_uvs()
+                let owned_tri_uvs;
+                let tri_uvs: &[[f32; 2]] = if !has_corner_uv {
+                    &[]
+                } else if let Some(cu) = mesh.attrs.uv0_corner().filter(|c| c.len() == tc * 3) {
+                    cu
                 } else {
-                    Vec::new()
+                    owned_tri_uvs = mesh.extract_triangle_uvs();
+                    &owned_tri_uvs
                 };
                 let corner_normals = edit_corner_normals(mesh);
                 if !uses_vertex_normals(mesh) {
@@ -1647,6 +1663,7 @@ fn pack_oct_normal(nx: f32, ny: f32, nz: f32) -> u32 {
 }
 
 /// Computes per-corner octahedral normals with configurable crease cosine threshold using flat CSR adjacency.
+#[allow(clippy::too_many_arguments)]
 fn compute_auto_smooth_corner_normals(
     px: &[f32],
     py: &[f32],
@@ -1654,6 +1671,7 @@ fn compute_auto_smooth_corner_normals(
     tri_indices: &[u32],
     tri_to_face: &[u32],
     face_smooth: Option<&[u32]>,
+    existing_adj: Option<&VertexAdjacency>,
     vc: usize,
     crease_cos: f32,
 ) -> Vec<u32> {
@@ -1719,8 +1737,14 @@ fn compute_auto_smooth_corner_normals(
         }
     }
 
-    let mut around = VertexAdjacency::default();
-    around.rebuild_vert_tris(vc, tri_indices);
+    let mut owned_around;
+    let around: &VertexAdjacency = if let Some(adj) = existing_adj.filter(|a| a.vert_tris_valid && a.vert_tri_offsets.len() == vc + 1) {
+        adj
+    } else {
+        owned_around = VertexAdjacency::default();
+        owned_around.rebuild_vert_tris(vc, tri_indices);
+        &owned_around
+    };
     let (offsets, csr_tris) = (&around.vert_tri_offsets, &around.vert_tris);
 
     let mut out = vec![0u32; tc * 3];
@@ -1875,6 +1899,7 @@ fn edit_corner_normals(mesh: &Mesh) -> Vec<u32> {
         &geom.tri_indices,
         &geom.tri_to_face,
         face_smooth,
+        Some(&geom.adjacency),
         vc,
         crease_cos,
     );
@@ -2076,6 +2101,33 @@ impl UvOverlayCache {
     }
 }
 
+/// Pre-projects all mesh vertices through `mvp`, storing `[0.0; 4]` for vertices behind/outside clip Z.
+/// Valid projected points always have `w > 1e-6`, so `p[3] > 0.0` is an exact validity check.
+fn project_vertices_clip_w(geom: &crate::geometry::GeometryStore, mvp: &[f32; 16]) -> Vec<[f32; 4]> {
+    let vc = geom.vertex_count();
+    let mut out = vec![[0.0f32; 4]; vc];
+    if vc >= 4096 {
+        let out_p = SharedMut(out.as_mut_ptr());
+        let (px, py, pz) = (&geom.px, &geom.py, &geom.pz);
+        parallel_for(vc, 4096, |s, e| {
+            let out_p = &out_p;
+            for v in s..e {
+                if let Some(p) = project_clip_w(mvp, [px[v], py[v], pz[v]]) {
+                    // SAFETY: disjoint range per chunk.
+                    unsafe { *out_p.0.add(v) = p };
+                }
+            }
+        });
+    } else {
+        for v in 0..vc {
+            if let Some(p) = project_clip_w(mvp, [geom.px[v], geom.py[v], geom.pz[v]]) {
+                out[v] = p;
+            }
+        }
+    }
+    out
+}
+
 /// Picks the closest projected mesh vertex to `(ndc_x, ndc_y)` within `max_ndc_dist`.
 /// Returns `(vertex_index, ndc_distance)`.
 pub fn pick_vertex_ndc(
@@ -2088,56 +2140,72 @@ pub fn pick_vertex_ndc(
     if !view_proj.iter().all(|v| v.is_finite()) || !ndc_x.is_finite() || !ndc_y.is_finite() || max_ndc_dist <= 0.0 {
         return None;
     }
+    let vc = mesh.geom.vertex_count();
+    if vc == 0 {
+        return None;
+    }
     let mvp = mul_mat4(view_proj, &mesh.transform);
     let inv_mvp = invert_mat4(&mvp);
     let max_d2 = max_ndc_dist * max_ndc_dist;
-    let mut best: Option<(u32, f32, f32)> = None; // (idx, score, ndc_dist)
-    for v in 0..mesh.geom.vertex_count() {
-        let pos = [mesh.geom.px[v], mesh.geom.py[v], mesh.geom.pz[v]];
-        let Some(p) = project_clip(&mvp, pos) else {
-            continue;
-        };
-        let dx = p[0] - ndc_x;
-        let dy = p[1] - ndc_y;
-        let d2 = dx * dx + dy * dy;
-        if d2 <= max_d2 {
-            // Penalize occluded back-face vertices heavily when BVH is available, while ranking
-            // visible front vertices primarily by true screen distance (with tiny depth tie-break).
-            let mut occluded = false;
-            if let Some(ref inv) = inv_mvp {
-                if mesh.ray_bvh.is_valid() {
-                    let eye = project_point(inv, [p[0], p[1], -1.0]);
-                    let d = [pos[0] - eye[0], pos[1] - eye[1], pos[2] - eye[2]];
-                    let dist = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
-                    if dist > 1e-4 {
-                        let dir = [d[0] / dist, d[1] / dist, d[2] / dist];
-                        if let Some(hit) = mesh.raycast_shown(eye, dir, dist - 1e-3) {
-                            let ti = hit.tri_index as usize;
-                            let h0 = mesh.geom.tri_indices[ti * 3] as usize;
-                            let h1 = mesh.geom.tri_indices[ti * 3 + 1] as usize;
-                            let h2 = mesh.geom.tri_indices[ti * 3 + 2] as usize;
-                            if h0 != v && h1 != v && h2 != v {
-                                occluded = true;
-                            }
-                        }
+    let (px, py, pz) = (&mesh.geom.px, &mesh.geom.py, &mesh.geom.pz);
+    let collect_range = |s: usize, e: usize, out: &mut Vec<(u32, f32, f32, [f32; 2])>| {
+        for v in s..e {
+            let Some(p) = project_clip(&mvp, [px[v], py[v], pz[v]]) else {
+                continue;
+            };
+            let dx = p[0] - ndc_x;
+            let dy = p[1] - ndc_y;
+            let d2 = dx * dx + dy * dy;
+            if d2 <= max_d2 {
+                let ndc_dist = d2.sqrt();
+                let score = ndc_dist + p[2] * 0.005;
+                out.push((v as u32, score, ndc_dist, [p[0], p[1]]));
+            }
+        }
+    };
+    let mut candidates: Vec<(u32, f32, f32, [f32; 2])> = Vec::new();
+    if vc >= 8192 {
+        let shared = std::sync::Mutex::new(Vec::new());
+        parallel_for(vc, 4096, |s, e| {
+            let mut local = Vec::new();
+            collect_range(s, e, &mut local);
+            if !local.is_empty() {
+                shared.lock().unwrap().extend_from_slice(&local);
+            }
+        });
+        candidates = shared.into_inner().unwrap();
+    } else {
+        collect_range(0, vc, &mut candidates);
+    }
+    if candidates.is_empty() {
+        return None;
+    }
+    candidates.sort_unstable_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+    let has_occ = inv_mvp.is_some() && mesh.ray_bvh.is_valid();
+    for (v, _score, ndc_dist, pxy) in candidates {
+        if has_occ {
+            let inv = inv_mvp.as_ref().unwrap();
+            let vu = v as usize;
+            let pos = [px[vu], py[vu], pz[vu]];
+            let eye = project_point(inv, [pxy[0], pxy[1], -1.0]);
+            let d = [pos[0] - eye[0], pos[1] - eye[1], pos[2] - eye[2]];
+            let dist = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+            if dist > 1e-4 {
+                let dir = [d[0] / dist, d[1] / dist, d[2] / dist];
+                if let Some(hit) = mesh.raycast_shown(eye, dir, dist - 1e-3) {
+                    let ti = hit.tri_index as usize;
+                    let h0 = mesh.geom.tri_indices[ti * 3] as usize;
+                    let h1 = mesh.geom.tri_indices[ti * 3 + 1] as usize;
+                    let h2 = mesh.geom.tri_indices[ti * 3 + 2] as usize;
+                    if h0 != vu && h1 != vu && h2 != vu {
+                        continue;
                     }
                 }
             }
-            if occluded {
-                continue;
-            }
-            let ndc_dist = d2.sqrt();
-            let score = ndc_dist + p[2] * 0.005;
-            let better = match best {
-                None => true,
-                Some((_, bscore, _)) => score < bscore,
-            };
-            if better {
-                best = Some((v as u32, score, ndc_dist));
-            }
         }
+        return Some((v, ndc_dist));
     }
-    best.map(|(v, _, dist)| (v, dist))
+    None
 }
 
 /// Picks the closest visible (non-occluded) projected mesh edge to `(ndc_x, ndc_y)` within `max_ndc_dist`.
@@ -2155,18 +2223,49 @@ pub fn pick_edge_ndc(
     mesh.ensure_topology();
     mesh.ensure_ray_bvh();
     let Some(hm) = mesh.topo.as_ref() else { return None; };
+    let ec = hm.edge_alive.len();
+    if ec == 0 {
+        return None;
+    }
     let mvp = mul_mat4(view_proj, &mesh.transform);
     let inv_mvp = invert_mat4(&mvp);
     let max_d2 = max_ndc_dist * max_ndc_dist;
-    let mut best: Option<(u32, f32, f32)> = None;
-    for e in hm.edge_alive.iter_ones() {
-        let ei = e as usize;
+    let min_x = ndc_x - max_ndc_dist;
+    let max_x = ndc_x + max_ndc_dist;
+    let min_y = ndc_y - max_ndc_dist;
+    let max_y = ndc_y + max_ndc_dist;
+
+    struct EdgeCand {
+        e: u32,
+        score: f32,
+        ndc_dist: f32,
+        px: f32,
+        py: f32,
+        t: f32,
+        wa: f32,
+        wb: f32,
+    }
+
+    let proj = (ec >= 4096).then(|| project_vertices_clip_w(&mesh.geom, &mvp));
+    let geom = &mesh.geom;
+    let test_edge = |ei: usize, out: &mut Vec<EdgeCand>| {
         let v0 = hm.edge_v0[ei] as usize;
         let v1 = hm.edge_v1[ei] as usize;
-        let pa = [mesh.geom.px[v0], mesh.geom.py[v0], mesh.geom.pz[v0]];
-        let pb = [mesh.geom.px[v1], mesh.geom.py[v1], mesh.geom.pz[v1]];
-        let Some(a) = project_clip_w(&mvp, pa) else { continue; };
-        let Some(b) = project_clip_w(&mvp, pb) else { continue; };
+        let (a, b) = if let Some(ref pv) = proj {
+            let a = pv[v0];
+            let b = pv[v1];
+            if a[3] == 0.0 || b[3] == 0.0 {
+                return;
+            }
+            (a, b)
+        } else {
+            let Some(a) = project_clip_w(&mvp, [geom.px[v0], geom.py[v0], geom.pz[v0]]) else { return; };
+            let Some(b) = project_clip_w(&mvp, [geom.px[v1], geom.py[v1], geom.pz[v1]]) else { return; };
+            (a, b)
+        };
+        if a[0].max(b[0]) < min_x || a[0].min(b[0]) > max_x || a[1].max(b[1]) < min_y || a[1].min(b[1]) > max_y {
+            return;
+        }
         let abx = b[0] - a[0];
         let aby = b[1] - a[1];
         let ab2 = abx * abx + aby * aby;
@@ -2177,53 +2276,79 @@ pub fn pick_edge_ndc(
         };
         let px = a[0] + abx * t;
         let py = a[1] + aby * t;
-        let pz = a[2] + (b[2] - a[2]) * t;
         let d2 = (px - ndc_x) * (px - ndc_x) + (py - ndc_y) * (py - ndc_y);
         if d2 <= max_d2 {
-            // Reject edges occluded behind front-facing geometry at the exact perspective-correct clicked point.
-            if let Some(ref inv) = inv_mvp {
-                if mesh.ray_bvh.is_valid() {
-                    let inv_wa = 1.0 / a[3];
-                    let inv_wb = 1.0 / b[3];
-                    let denom = (1.0 - t) * inv_wa + t * inv_wb;
-                    let t_3d = if denom > 1e-12 { ((t * inv_wb) / denom).clamp(0.0, 1.0) } else { t };
-                    let pos = [
-                        pa[0] + (pb[0] - pa[0]) * t_3d,
-                        pa[1] + (pb[1] - pa[1]) * t_3d,
-                        pa[2] + (pb[2] - pa[2]) * t_3d,
-                    ];
-                    let eye = project_point(inv, [px, py, -1.0]);
-                    let d = [pos[0] - eye[0], pos[1] - eye[1], pos[2] - eye[2]];
-                    let dist = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
-                    let eps = (dist * 2e-3).max(1e-3);
-                    if dist > eps {
-                        let dir = [d[0] / dist, d[1] / dist, d[2] / dist];
-                        if let Some(hit) = mesh.raycast_shown(eye, dir, dist - eps) {
-                            let ti = hit.tri_index as usize;
-                            let h0 = mesh.geom.tri_indices[ti * 3] as usize;
-                            let h1 = mesh.geom.tri_indices[ti * 3 + 1] as usize;
-                            let h2 = mesh.geom.tri_indices[ti * 3 + 2] as usize;
-                            let has_v0 = h0 == v0 || h1 == v0 || h2 == v0;
-                            let has_v1 = h0 == v1 || h1 == v1 || h2 == v1;
-                            if !(has_v0 && has_v1) {
-                                continue;
-                            }
-                        }
+            let pz = a[2] + (b[2] - a[2]) * t;
+            let ndc_dist = d2.sqrt();
+            let score = ndc_dist + pz * 0.005;
+            out.push(EdgeCand { e: ei as u32, score, ndc_dist, px, py, t, wa: a[3], wb: b[3] });
+        }
+    };
+
+    let mut candidates: Vec<EdgeCand> = Vec::new();
+    if ec >= 8192 {
+        let shared = std::sync::Mutex::new(Vec::new());
+        parallel_for(ec, 4096, |s, e| {
+            let mut local = Vec::new();
+            for ei in s..e {
+                if hm.edge_alive.get(ei) {
+                    test_edge(ei, &mut local);
+                }
+            }
+            if !local.is_empty() {
+                shared.lock().unwrap().extend(local);
+            }
+        });
+        candidates = shared.into_inner().unwrap();
+    } else {
+        for e in hm.edge_alive.iter_ones() {
+            test_edge(e as usize, &mut candidates);
+        }
+    }
+    if candidates.is_empty() {
+        return None;
+    }
+    candidates.sort_unstable_by(|a, b| a.score.total_cmp(&b.score).then_with(|| a.e.cmp(&b.e)));
+    let has_occ = inv_mvp.is_some() && mesh.ray_bvh.is_valid();
+    for c in candidates {
+        if has_occ {
+            let inv = inv_mvp.as_ref().unwrap();
+            let ei = c.e as usize;
+            let v0 = hm.edge_v0[ei] as usize;
+            let v1 = hm.edge_v1[ei] as usize;
+            let pa = [geom.px[v0], geom.py[v0], geom.pz[v0]];
+            let pb = [geom.px[v1], geom.py[v1], geom.pz[v1]];
+            let inv_wa = 1.0 / c.wa;
+            let inv_wb = 1.0 / c.wb;
+            let denom = (1.0 - c.t) * inv_wa + c.t * inv_wb;
+            let t_3d = if denom > 1e-12 { ((c.t * inv_wb) / denom).clamp(0.0, 1.0) } else { c.t };
+            let pos = [
+                pa[0] + (pb[0] - pa[0]) * t_3d,
+                pa[1] + (pb[1] - pa[1]) * t_3d,
+                pa[2] + (pb[2] - pa[2]) * t_3d,
+            ];
+            let eye = project_point(inv, [c.px, c.py, -1.0]);
+            let d = [pos[0] - eye[0], pos[1] - eye[1], pos[2] - eye[2]];
+            let dist = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+            let eps = (dist * 2e-3).max(1e-3);
+            if dist > eps {
+                let dir = [d[0] / dist, d[1] / dist, d[2] / dist];
+                if let Some(hit) = mesh.raycast_shown(eye, dir, dist - eps) {
+                    let ti = hit.tri_index as usize;
+                    let h0 = geom.tri_indices[ti * 3] as usize;
+                    let h1 = geom.tri_indices[ti * 3 + 1] as usize;
+                    let h2 = geom.tri_indices[ti * 3 + 2] as usize;
+                    let has_v0 = h0 == v0 || h1 == v0 || h2 == v0;
+                    let has_v1 = h0 == v1 || h1 == v1 || h2 == v1;
+                    if !(has_v0 && has_v1) {
+                        continue;
                     }
                 }
             }
-            let ndc_dist = d2.sqrt();
-            let score = ndc_dist + pz * 0.005;
-            let better = match best {
-                None => true,
-                Some((_, bscore, _)) => score < bscore,
-            };
-            if better {
-                best = Some((e, score, ndc_dist));
-            }
         }
+        return Some((c.e, c.ndc_dist));
     }
-    best.map(|(e, _, dist)| (e, dist))
+    None
 }
 
 /// Multi-object scene raycast result in world space.
@@ -2290,11 +2415,19 @@ pub fn raycast_scene(scene: &mut Scene, origin: [f32; 3], dir: [f32; 3], t_max: 
 #[derive(Clone)]
 enum ScreenShape<'a> {
     Box { lo: [f32; 2], hi: [f32; 2] },
-    Circle { center: [f32; 2], r2: f32, aspect: f32 },
+    Circle { center: [f32; 2], r2: f32, aspect: f32, bmin: [f32; 2], bmax: [f32; 2] },
     Lasso { poly: &'a [[f32; 2]], bmin: [f32; 2], bmax: [f32; 2] },
 }
 
 impl<'a> ScreenShape<'a> {
+    #[inline]
+    fn bounds(&self) -> ([f32; 2], [f32; 2]) {
+        match *self {
+            Self::Box { lo, hi } => (lo, hi),
+            Self::Circle { bmin, bmax, .. } | Self::Lasso { bmin, bmax, .. } => (bmin, bmax),
+        }
+    }
+
     #[inline]
     fn sample_interior_point(&self) -> [f32; 2] {
         match *self {
@@ -2320,10 +2453,7 @@ impl<'a> ScreenShape<'a> {
     }
 
     #[inline]
-    fn intersects_segment(&self, a: [f32; 2], b: [f32; 2]) -> bool {
-        if self.contains_point(a) || self.contains_point(b) {
-            return true;
-        }
+    fn intersects_segment_edges_only(&self, a: [f32; 2], b: [f32; 2]) -> bool {
         match *self {
             Self::Box { lo, hi } => segment_intersects_aabb_2d(a, b, lo, hi),
             Self::Circle { center, r2, aspect, .. } => {
@@ -2360,6 +2490,22 @@ impl<'a> ScreenShape<'a> {
         }
     }
 
+    #[inline]
+    fn intersects_segment(&self, a: [f32; 2], b: [f32; 2]) -> bool {
+        let (smin, smax) = self.bounds();
+        if a[0].max(b[0]) < smin[0]
+            || a[0].min(b[0]) > smax[0]
+            || a[1].max(b[1]) < smin[1]
+            || a[1].min(b[1]) > smax[1]
+        {
+            return false;
+        }
+        if self.contains_point(a) || self.contains_point(b) {
+            return true;
+        }
+        self.intersects_segment_edges_only(a, b)
+    }
+
     fn intersects_polygon(&self, pts: &[[f32; 2]]) -> bool {
         if pts.is_empty() {
             return false;
@@ -2371,7 +2517,7 @@ impl<'a> ScreenShape<'a> {
         }
         let n = pts.len();
         for i in 0..n {
-            if self.intersects_segment(pts[i], pts[(i + 1) % n]) {
+            if self.intersects_segment_edges_only(pts[i], pts[(i + 1) % n]) {
                 return true;
             }
         }
@@ -2465,7 +2611,10 @@ pub fn select_in_screen_circle(
         return 0;
     }
     let asp = aspect.max(1e-4);
-    let shape = ScreenShape::Circle { center: center_ndc, r2: radius_ndc * radius_ndc, aspect: asp };
+    let rx = radius_ndc / asp;
+    let bmin = [center_ndc[0] - rx, center_ndc[1] - radius_ndc];
+    let bmax = [center_ndc[0] + rx, center_ndc[1] + radius_ndc];
+    let shape = ScreenShape::Circle { center: center_ndc, r2: radius_ndc * radius_ndc, aspect: asp, bmin, bmax };
     select_screen_shape(mesh, view_proj, domain, op, xray, &shape)
 }
 
@@ -2572,21 +2721,28 @@ fn select_screen_shape(
             let mut hits = vec![0u8; ec];
             let hm = mesh.topo.as_ref().unwrap();
             let geom = &mesh.geom;
+            let proj = (ec >= 4096).then(|| project_vertices_clip_w(geom, &mvp));
             let hits_p = SharedMut(hits.as_mut_ptr());
             parallel_for(ec, 1024, |s, e| {
             let hits_p = &hits_p;
             for ei in (s..e).filter(|&ei| hm.edge_alive.get(ei)) {
                 let a = hm.edge_v0[ei] as usize;
                 let b = hm.edge_v1[ei] as usize;
-                let pa = [geom.px[a], geom.py[a], geom.pz[a]];
-                let pb = [geom.px[b], geom.py[b], geom.pz[b]];
-                let Some(na) = project_clip(&mvp, pa) else { continue; };
-                let Some(nb) = project_clip(&mvp, pb) else { continue; };
-                if !shape.intersects_segment([na[0], na[1]], [nb[0], nb[1]]) {
+                let (na, nb) = if let Some(ref pv) = proj {
+                    let na = pv[a];
+                    let nb = pv[b];
+                    if na[3] == 0.0 || nb[3] == 0.0 { continue; }
+                    ([na[0], na[1]], [nb[0], nb[1]])
+                } else {
+                    let Some(na) = project_clip(&mvp, [geom.px[a], geom.py[a], geom.pz[a]]) else { continue; };
+                    let Some(nb) = project_clip(&mvp, [geom.px[b], geom.py[b], geom.pz[b]]) else { continue; };
+                    ([na[0], na[1]], [nb[0], nb[1]])
+                };
+                if !shape.intersects_segment(na, nb) {
                     continue;
                 }
                 if let Some(ref inv) = inv_mvp {
-                    let p = [0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1]), 0.5 * (pa[2] + pb[2])];
+                    let p = [0.5 * (geom.px[a] + geom.px[b]), 0.5 * (geom.py[a] + geom.py[b]), 0.5 * (geom.pz[a] + geom.pz[b])];
                     let Some(ndc) = project_clip(&mvp, p) else { continue; };
                     let eye = project_point(inv, [ndc[0], ndc[1], -1.0]);
                     let d = [p[0] - eye[0], p[1] - eye[1], p[2] - eye[2]];
@@ -2627,6 +2783,8 @@ fn select_screen_shape(
             let mut hits = vec![0u8; fc];
             let hm = mesh.topo.as_ref().unwrap();
             let geom = &mesh.geom;
+            let proj = (fc >= 4096).then(|| project_vertices_clip_w(geom, &mvp));
+            let (smin, smax) = shape.bounds();
             let hits_p = SharedMut(hits.as_mut_ptr());
             parallel_for(fc, 1024, |s, e| {
             let hits_p = &hits_p;
@@ -2636,16 +2794,59 @@ fn select_screen_shape(
                 hm.face_vertices(f, &mut ring);
                 if ring.is_empty() { continue; }
                 proj_ring.clear();
-                let mut p = [0.0f32; 3];
+                let mut fmin_x = f32::INFINITY;
+                let mut fmax_x = f32::NEG_INFINITY;
+                let mut fmin_y = f32::INFINITY;
+                let mut fmax_y = f32::NEG_INFINITY;
                 let mut all_valid = true;
-                for &v in &ring {
-                    let vi = v as usize;
-                    let vp = [geom.px[vi], geom.py[vi], geom.pz[vi]];
-                    p[0] += vp[0]; p[1] += vp[1]; p[2] += vp[2];
-                    if let Some(ndc) = project_clip(&mvp, vp) {
-                        proj_ring.push([ndc[0], ndc[1]]);
-                    } else {
-                        all_valid = false;
+                let mut p = [0.0f32; 3];
+                if let Some(ref pv) = proj {
+                    for &v in &ring {
+                        let q = pv[v as usize];
+                        if q[3] > 0.0 {
+                            let xy = [q[0], q[1]];
+                            fmin_x = fmin_x.min(xy[0]);
+                            fmax_x = fmax_x.max(xy[0]);
+                            fmin_y = fmin_y.min(xy[1]);
+                            fmax_y = fmax_y.max(xy[1]);
+                            proj_ring.push(xy);
+                        } else {
+                            all_valid = false;
+                        }
+                    }
+                    // When all vertices have clip w > 0, the projected 3D centroid is a convex
+                    // combination of `proj_ring`, so a 2D AABB miss rejects the whole face early.
+                    if all_valid
+                        && (fmax_x < smin[0] || fmin_x > smax[0] || fmax_y < smin[1] || fmin_y > smax[1])
+                    {
+                        continue;
+                    }
+                    for &v in &ring {
+                        let vi = v as usize;
+                        p[0] += geom.px[vi];
+                        p[1] += geom.py[vi];
+                        p[2] += geom.pz[vi];
+                    }
+                } else {
+                    for &v in &ring {
+                        let vi = v as usize;
+                        let vp = [geom.px[vi], geom.py[vi], geom.pz[vi]];
+                        p[0] += vp[0]; p[1] += vp[1]; p[2] += vp[2];
+                        if let Some(ndc) = project_clip(&mvp, vp) {
+                            let xy = [ndc[0], ndc[1]];
+                            fmin_x = fmin_x.min(xy[0]);
+                            fmax_x = fmax_x.max(xy[0]);
+                            fmin_y = fmin_y.min(xy[1]);
+                            fmax_y = fmax_y.max(xy[1]);
+                            proj_ring.push(xy);
+                        } else {
+                            all_valid = false;
+                        }
+                    }
+                    if all_valid
+                        && (fmax_x < smin[0] || fmin_x > smax[0] || fmax_y < smin[1] || fmin_y > smax[1])
+                    {
+                        continue;
                     }
                 }
                 let inv_n = 1.0 / ring.len() as f32;
@@ -3382,5 +3583,44 @@ mod surface_cache_tests {
             "cache bounds {:?}..{:?} must tighten to {:?}..{:?} on inward sculpt",
             cache.bounds_min, cache.bounds_max, indent_min, indent_max
         );
+    }
+
+    #[test]
+    fn screen_shape_aabb_cull_matches_dense_box_circle_lasso_and_large_face_interior() {
+        // Dense grid (>4096 faces) exercises the pre-projected vertex + 2D AABB cull fast path.
+        let mut grid = crate::primitives::make_sculpt_grid(2.0, 2.0, 72, 72);
+        grid.ensure_topology();
+        assert!(grid.topo.as_ref().unwrap().live_face_count() > 4096);
+        let id = Mesh::IDENTITY_MAT4;
+
+        // Small box/circle/lasso in the center of the grid (rotated to XY via view_proj).
+        let rot_xz_to_xy: [f32; 16] = [
+            1.0, 0.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        ];
+        let f_box = select_in_screen_box(&mut grid, &rot_xz_to_xy, SelectionDomain::Face, [-0.15, -0.15], [0.15, 0.15], SelectOpMode::Replace, true);
+        let e_box = select_in_screen_box(&mut grid, &rot_xz_to_xy, SelectionDomain::Edge, [-0.15, -0.15], [0.15, 0.15], SelectOpMode::Replace, true);
+        let f_circ = select_in_screen_circle(&mut grid, &rot_xz_to_xy, SelectionDomain::Face, [0.0, 0.0], 0.15, 1.5, SelectOpMode::Replace, true);
+        let e_circ = select_in_screen_circle(&mut grid, &rot_xz_to_xy, SelectionDomain::Edge, [0.0, 0.0], 0.15, 1.5, SelectOpMode::Replace, true);
+        let lasso = [[-0.15, -0.15], [0.15, -0.15], [0.15, 0.15], [-0.15, 0.15]];
+        let f_lasso = select_in_screen_lasso(&mut grid, &rot_xz_to_xy, SelectionDomain::Face, &lasso, SelectOpMode::Replace, true);
+        assert!(f_box > 10 && f_box < 500, "box face count={f_box}");
+        assert!(e_box > f_box, "box edge count={e_box} vs face={f_box}");
+        assert!(f_circ > 5 && f_circ < f_box, "aspect-scaled circle must select subset of box: {f_circ} vs {f_box}");
+        assert!(e_circ > 5 && e_circ < e_box, "circle edge count={e_circ}");
+        assert_eq!(f_lasso, f_box, "square lasso must match identical NDC box exactly");
+
+        // Tiny selection strictly inside a single huge face must still select that face!
+        let mut cube = crate::primitives::make_cube(2.0);
+        cube.ensure_topology();
+        let tiny_box = select_in_screen_box(&mut cube, &id, SelectionDomain::Face, [-0.01, -0.01], [0.01, 0.01], SelectOpMode::Replace, true);
+        let tiny_circ = select_in_screen_circle(&mut cube, &id, SelectionDomain::Face, [0.0, 0.0], 0.01, 1.0, SelectOpMode::Replace, true);
+        let tiny_lasso = [[-0.01, -0.01], [0.01, -0.01], [0.0, 0.01]];
+        let tiny_l = select_in_screen_lasso(&mut cube, &id, SelectionDomain::Face, &tiny_lasso, SelectOpMode::Replace, true);
+        assert_eq!(tiny_box, 2, "front & back cube faces enclose tiny box");
+        assert_eq!(tiny_circ, 2, "front & back cube faces enclose tiny circle");
+        assert_eq!(tiny_l, 2, "front & back cube faces enclose tiny lasso");
     }
 }

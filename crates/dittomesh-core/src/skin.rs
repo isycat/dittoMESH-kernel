@@ -42,12 +42,13 @@ impl SkinData {
     }
 
     pub fn capture_rest_pose(&mut self, geom: &GeometryStore) {
-        self.rest_px = geom.px.clone();
-        self.rest_py = geom.py.clone();
-        self.rest_pz = geom.pz.clone();
-        self.rest_nx = geom.nx.clone();
-        self.rest_ny = geom.ny.clone();
-        self.rest_nz = geom.nz.clone();
+        use crate::geometry::copy_on_all_cores;
+        self.rest_px = copy_on_all_cores(&geom.px);
+        self.rest_py = copy_on_all_cores(&geom.py);
+        self.rest_pz = copy_on_all_cores(&geom.pz);
+        self.rest_nx = copy_on_all_cores(&geom.nx);
+        self.rest_ny = copy_on_all_cores(&geom.ny);
+        self.rest_nz = copy_on_all_cores(&geom.nz);
         self.note_posed(geom, Palette::Rest);
     }
 
@@ -846,8 +847,8 @@ impl SkinData {
             }
         });
 
-        attrs.columns.insert((AttrDomain::Vertex, semantic::SKIN_INDICES4.to_string()), AttrColumn::U16x4(idx4));
-        attrs.columns.insert((AttrDomain::Vertex, semantic::SKIN_WEIGHTS4.to_string()), AttrColumn::Vec4(wts4));
+        attrs.set_column(AttrDomain::Vertex, semantic::SKIN_INDICES4, AttrColumn::U16x4(idx4));
+        attrs.set_column(AttrDomain::Vertex, semantic::SKIN_WEIGHTS4, AttrColumn::Vec4(wts4));
         true
     }
 

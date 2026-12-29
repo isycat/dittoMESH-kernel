@@ -257,32 +257,81 @@ unsafe fn lay(slots: &ContentSlots, tile: usize, laid: &[Laid], is_mask: bool) {
             let Some(place) = place_of(laid.plane) else { continue };
             let Some(values) = (unsafe { slots.values(laid.plane, tile) }) else { continue };
             let is_normal = laid.blend == StepBlend::Normal;
+            let blend = laid.blend;
+            let opacity = laid.opacity;
             let t_start = (laid.rows.0 * SIDE).min(TILE_TEXELS);
             let t_end = ((laid.rows.1 + 1) * SIDE).min(TILE_TEXELS);
-            for texel in t_start..t_end {
-                let amount = laid.amounts.0[at(texel, laid.amounts.1)] * laid.opacity;
-                if amount.is_nan() || amount <= 0.0 {
-                    continue;
+            let amounts_slice = laid.amounts.0;
+            let amount_stride = laid.amounts.1.stride;
+            let amount_offset = laid.amounts.1.offset;
+            let val_stride = place.values.stride;
+            let val_offset = place.values.offset;
+            let count = place.count;
+            #[inline(always)]
+            fn mix_one(cur: f32, new: f32, bef: f32, amount: f32, kept: f32, covered: f32, is_normal: bool, blend: StepBlend, is_mask: bool) -> f32 {
+                let mut mixed = if is_normal { new } else { new * (1.0 - bef) + blend.mix(cur, new) * bef };
+                if is_mask {
+                    mixed = mixed.clamp(0.0, 1.0);
                 }
-                let bef = before[texel];
-                let kept = bef * (1.0 - amount);
-                let covered = amount + kept;
-                let into = at(texel, place.values);
-                for (k, value) in values[into..into + place.count].iter_mut().enumerate() {
-                    let new = match &laid.source {
-                        Source::Plain(color) => color[k],
-                        Source::Colors(colors) => colors[texel][k],
-                        Source::Texels(texels, column) => texels[at(texel, *column) + k],
-                    };
-                    // Where nothing is below, there is nothing to mix with.
-                    let mut mixed =
-                        if is_normal { new } else { new * (1.0 - bef) + laid.blend.mix(*value, new) * bef };
-                    if is_mask {
-                        mixed = mixed.clamp(0.0, 1.0);
+                if kept > 0.0 { (mixed * amount + cur * kept) / covered } else { mixed }
+            }
+            macro_rules! run_source {
+                ($read_new:expr) => {
+                    if count == 1 {
+                        for texel in t_start..t_end {
+                            let amount = amounts_slice[texel * amount_stride + amount_offset] * opacity;
+                            if amount.is_nan() || amount <= 0.0 {
+                                continue;
+                            }
+                            let bef = before[texel];
+                            let kept = bef * (1.0 - amount);
+                            let covered = amount + kept;
+                            let into = texel * val_stride + val_offset;
+                            let new = $read_new(texel, 0);
+                            values[into] = mix_one(values[into], new, bef, amount, kept, covered, is_normal, blend, is_mask);
+                            after[texel] = after[texel].max(covered);
+                        }
+                    } else if count == 3 {
+                        for texel in t_start..t_end {
+                            let amount = amounts_slice[texel * amount_stride + amount_offset] * opacity;
+                            if amount.is_nan() || amount <= 0.0 {
+                                continue;
+                            }
+                            let bef = before[texel];
+                            let kept = bef * (1.0 - amount);
+                            let covered = amount + kept;
+                            let into = texel * val_stride + val_offset;
+                            values[into] = mix_one(values[into], $read_new(texel, 0), bef, amount, kept, covered, is_normal, blend, is_mask);
+                            values[into + 1] = mix_one(values[into + 1], $read_new(texel, 1), bef, amount, kept, covered, is_normal, blend, is_mask);
+                            values[into + 2] = mix_one(values[into + 2], $read_new(texel, 2), bef, amount, kept, covered, is_normal, blend, is_mask);
+                            after[texel] = after[texel].max(covered);
+                        }
+                    } else {
+                        for texel in t_start..t_end {
+                            let amount = amounts_slice[texel * amount_stride + amount_offset] * opacity;
+                            if amount.is_nan() || amount <= 0.0 {
+                                continue;
+                            }
+                            let bef = before[texel];
+                            let kept = bef * (1.0 - amount);
+                            let covered = amount + kept;
+                            let into = texel * val_stride + val_offset;
+                            for (k, value) in values[into..into + count].iter_mut().enumerate() {
+                                *value = mix_one(*value, $read_new(texel, k), bef, amount, kept, covered, is_normal, blend, is_mask);
+                            }
+                            after[texel] = after[texel].max(covered);
+                        }
                     }
-                    *value = if kept > 0.0 { (mixed * amount + *value * kept) / covered } else { mixed };
+                };
+            }
+            match &laid.source {
+                Source::Plain(color) => run_source!(|_texel: usize, k: usize| color[k]),
+                Source::Colors(colors) => run_source!(|texel: usize, k: usize| colors[texel][k]),
+                Source::Texels(texels, column) => {
+                    let cs = column.stride;
+                    let co = column.offset;
+                    run_source!(|texel: usize, k: usize| texels[texel * cs + co + k]);
                 }
-                after[texel] = after[texel].max(covered);
             }
         }
         let Some(coverage) = (unsafe { slots.coverage(first.plane, tile) }) else { continue };
@@ -451,6 +500,19 @@ impl StepContent {
         }
     }
 
+    fn is_coverage_zero(&self, plane: &LayerPlane, tile: usize) -> bool {
+        let c = &*self.channels;
+        match plane {
+            LayerPlane::Alpha => c.metallic.is_unpainted(tile) && c.metallic.blank_value()[1] <= 0.0,
+            LayerPlane::Emissive => c.emissive.is_unpainted(tile) && c.emissive.blank_value()[3] <= 0.0,
+            LayerPlane::Custom(name) => c.custom.get(&**name).is_none_or(|tex| tex.is_unpainted(tile) && tex.blank_value()[3] <= 0.0),
+            _ => {
+                let Some(place) = place_of(plane) else { return true };
+                self.alpha.is_unpainted(tile) && self.alpha.blank_value()[place.coverage.offset] <= 0.0
+            }
+        }
+    }
+
     fn coverage(&self, plane: &LayerPlane, tile: usize) -> Option<&[f32]> {
         match plane {
             LayerPlane::Alpha => self.values(&LayerPlane::Metallic, tile),
@@ -528,6 +590,9 @@ impl StepContent {
         let count = other.alpha.tile_count();
         let slots = self.slots();
         let is_covered = |plane: &LayerPlane, tile: usize| {
+            if other.is_coverage_zero(plane, tile) {
+                return false;
+            }
             let (Some(place), Some(coverage)) = (place_of(plane), other.coverage(plane, tile)) else { return false };
             coverage.iter().skip(place.coverage.offset).step_by(place.coverage.stride).any(|&amount| amount > 0.0)
         };
@@ -617,8 +682,14 @@ impl StepContent {
                 }
                 let Some(mut texels) = to.tiles().get(tile).cloned() else { continue };
                 let into = Arc::make_mut(&mut texels);
-                for at in (0..TILE_TEXELS).filter(|at| bits[at / 64] >> (at % 64) & 1 != 0) {
-                    into[at] = source[at];
+                for (w, &word_init) in bits.iter().enumerate() {
+                    let mut word = word_init;
+                    let base = w << 6;
+                    while word != 0 {
+                        let at = base + word.trailing_zeros() as usize;
+                        into[at] = source[at];
+                        word &= word - 1;
+                    }
                 }
                 to.swap_tile(tile, texels);
             }

@@ -290,14 +290,14 @@ impl ModifierStack {
             .find_map(|i| self.cached_slots[i].as_ref().map(|slot| (i, slot)));
         let (start_idx, mut out) = match cached {
             Some((i, (g, attrs))) => {
-                let mut m = Mesh::from_parts(format!("{}_Eval", base.name), g.clone(), None);
-                m.attrs = attrs.clone();
+                let mut m = Mesh::from_parts(format!("{}_Eval", base.name), g.clone_for_undo(), None);
+                m.attrs = attrs.clone_for_undo();
                 m.skin = base.skin.clone();
                 (i + 1, m)
             }
             None => {
-                let mut m = Mesh::from_parts(format!("{}_Eval", base.name), base.geom.clone(), base.topo.clone());
-                m.attrs = base.attrs.clone();
+                let mut m = Mesh::from_parts(format!("{}_Eval", base.name), base.geom.clone_for_undo(), base.topo.clone());
+                m.attrs = base.attrs.clone_for_undo();
                 m.skin = base.skin.clone();
                 (0, m)
             }
@@ -309,8 +309,8 @@ impl ModifierStack {
             if entry.enabled {
                 apply_single_modifier(&entry.modifier, &mut out);
                 executed += 1;
+                self.cached_slots[i] = Some((out.geom.clone_for_undo(), out.attrs.clone_for_undo()));
             }
-            self.cached_slots[i] = Some((out.geom.clone(), out.attrs.clone()));
         }
         (out, executed)
     }
@@ -319,10 +319,10 @@ impl ModifierStack {
     pub fn evaluate(&self, base: &Mesh) -> Mesh {
         let mut out = Mesh::from_parts(
             format!("{}_Eval", base.name),
-            base.geom.clone(),
+            base.geom.clone_for_undo(),
             base.topo.clone(),
         );
-        out.attrs = base.attrs.clone();
+        out.attrs = base.attrs.clone_for_undo();
         out.skin = base.skin.clone();
         self.apply_in_place(&mut out);
         out
@@ -376,8 +376,8 @@ impl Mesh {
         paint: &mut [crate::slot_part::SlotPaint],
     ) -> Result<Option<DynaMeshReport>, DynaMeshError> {
         let chosen = |i: usize, entry: &ModifierEntry| only.map_or(entry.enabled, |o| o == i);
-        let mut out = Mesh::from_parts(self.name.clone(), self.geom.clone(), self.topo.clone());
-        out.attrs = self.attrs.clone();
+        let mut out = Mesh::from_parts(self.name.clone(), self.geom.clone_for_undo(), self.topo.clone());
+        out.attrs = self.attrs.clone_for_undo();
         out.skin = self.skin.clone();
         let mut last = None;
         // A later remesh can fail when an earlier one has already moved the layers.
@@ -867,23 +867,21 @@ fn mark_edges(mesh: &mut Mesh, marked: &MarkedEdges, count: u32, vc: u32) {
 /// Gives `count` copies of a mesh, one after the other, the values that its vertices, faces and corners have. Those of
 /// corners come out per corner of a triangle, because the copies have no topology.
 fn repeat_attributes(mesh: &mut Mesh, count: usize) {
-    let repeated = |len: usize| -> Vec<u32> { (0..count).flat_map(|_| 0..len as u32).collect() };
     let corners = mesh.geom.tri_indices.len();
-    if mesh.attrs.uv0_corner().is_some() {
+    if mesh.attrs.uv0_corner().is_some_and(|u| u.len() != corners) {
         let uvs = mesh.extract_triangle_uvs();
         mesh.attrs.set_column(AttrDomain::Corner, semantic::UV0, AttrColumn::Vec2(uvs));
     }
     // Other values per corner of a polygon have no place on a triangle.
     mesh.attrs.columns.retain(|(domain, _), column| *domain != AttrDomain::Corner || column.len() == corners);
-    let order = repeated(corners);
     for ((domain, _), column) in &mut mesh.attrs.columns {
         if *domain == AttrDomain::Corner {
-            column.permute(&order);
+            column.repeat_n(corners, count);
         }
     }
     let faces = mesh.geom.tri_to_face.iter().max().map_or(0, |&last| last as usize + 1);
-    mesh.attrs.permute_faces(&repeated(faces));
-    mesh.attrs.permute_vertices(&repeated(mesh.geom.vertex_count()));
+    mesh.attrs.repeat_faces(faces, count);
+    mesh.attrs.repeat_vertices(mesh.geom.vertex_count(), count);
     mesh.attrs.uv_pinned = BitSet::new(corners * count);
 }
 

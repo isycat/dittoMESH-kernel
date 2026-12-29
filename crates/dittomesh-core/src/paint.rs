@@ -387,31 +387,70 @@ pub fn vertex_paint_dab(
             PaintBrushKind::Clone => {
                 // Read from `colors` into a local O(|cand|) buffer first so we never clone the whole mesh's color array!
                 let mut updates = Vec::with_capacity(cand.len());
-                for &(v, w) in &cand {
-                    let tx = geom.px[v] + params.clone_offset[0];
-                    let ty = geom.py[v] + params.clone_offset[1];
-                    let tz = geom.pz[v] + params.clone_offset[2];
-                    let mut best_v = v;
-                    let mut best_d2 = f32::INFINITY;
-                    if use_pbvh {
-                        probe_hits.clear();
-                        pbvh.query_sphere([tx, ty, tz], r, &mut probe_hits);
+                if use_pbvh && cand.len() >= 32 {
+                    // Single PBVH query over the shifted 2*r envelope covers every leaf any per-vertex probe can touch.
+                    let src_center = [
+                        sc[0] + params.clone_offset[0],
+                        sc[1] + params.clone_offset[1],
+                        sc[2] + params.clone_offset[2],
+                    ];
+                    probe_hits.clear();
+                    pbvh.query_sphere(src_center, r * 2.0, &mut probe_hits);
+                    let mut src_count = 0usize;
+                    for &li in &probe_hits {
+                        src_count += pbvh.leaves[li as usize].vert_count as usize;
+                    }
+                    if src_count > 0 {
+                        let mut src_items = Vec::with_capacity(src_count);
                         for &li in &probe_hits {
                             let leaf = pbvh.leaves[li as usize];
                             for vid in leaf.vert_start..(leaf.vert_start + leaf.vert_count) {
                                 let vu = vid as usize;
-                                let ddx = geom.px[vu] - tx;
-                                let ddy = geom.py[vu] - ty;
-                                let ddz = geom.pz[vu] - tz;
-                                let d2 = ddx * ddx + ddy * ddy + ddz * ddz;
-                                if d2 < best_d2 {
-                                    best_d2 = d2;
-                                    best_v = vu;
+                                src_items.push(([geom.px[vu], geom.py[vu], geom.pz[vu]], vid));
+                            }
+                        }
+                        let kd = crate::weight_paint::VertexKdTree::from_points(src_items);
+                        for &(v, w) in &cand {
+                            let target = [
+                                geom.px[v] + params.clone_offset[0],
+                                geom.py[v] + params.clone_offset[1],
+                                geom.pz[v] + params.clone_offset[2],
+                            ];
+                            let best_v = kd.nearest(target);
+                            updates.push((v, blend_rgba(colors[v], colors[best_v], w, params.blend)));
+                        }
+                    } else {
+                        for &(v, w) in &cand {
+                            updates.push((v, blend_rgba(colors[v], colors[v], w, params.blend)));
+                        }
+                    }
+                } else {
+                    for &(v, w) in &cand {
+                        let tx = geom.px[v] + params.clone_offset[0];
+                        let ty = geom.py[v] + params.clone_offset[1];
+                        let tz = geom.pz[v] + params.clone_offset[2];
+                        let mut best_v = v;
+                        let mut best_d2 = f32::INFINITY;
+                        if use_pbvh {
+                            probe_hits.clear();
+                            pbvh.query_sphere([tx, ty, tz], r, &mut probe_hits);
+                            for &li in &probe_hits {
+                                let leaf = pbvh.leaves[li as usize];
+                                for vid in leaf.vert_start..(leaf.vert_start + leaf.vert_count) {
+                                    let vu = vid as usize;
+                                    let ddx = geom.px[vu] - tx;
+                                    let ddy = geom.py[vu] - ty;
+                                    let ddz = geom.pz[vu] - tz;
+                                    let d2 = ddx * ddx + ddy * ddy + ddz * ddz;
+                                    if d2 < best_d2 {
+                                        best_d2 = d2;
+                                        best_v = vu;
+                                    }
                                 }
                             }
                         }
+                        updates.push((v, blend_rgba(colors[v], colors[best_v], w, params.blend)));
                     }
-                    updates.push((v, blend_rgba(colors[v], colors[best_v], w, params.blend)));
                 }
                 for (v, c) in updates {
                     colors[v] = c;
@@ -1381,44 +1420,89 @@ pub fn dilate_uv_seams(
         let tw = tile.width as usize;
         let th = tile.height as usize;
 
-        // Collect initial uncovered pixels adjacent to covered pixels (16-core parallel row scan).
-        let mut row_frontiers: Vec<Vec<u32>> = vec![Vec::new(); th];
-        let rf_p = row_frontiers.as_mut_ptr() as usize;
+        // Collect initial uncovered pixels adjacent to covered pixels (chunked 16-core parallel scan).
+        const CHUNK_ROWS: usize = 32;
+        let n_chunks = th.div_ceil(CHUNK_ROWS);
+        let mut chunk_frontiers: Vec<Vec<u32>> = vec![Vec::new(); n_chunks];
+        let cf_p = chunk_frontiers.as_mut_ptr() as usize;
         let cov_ref = cov.as_slice();
-        parallel_for(th, 32, |y_beg, y_end| unsafe {
-            let rf = rf_p as *mut Vec<u32>;
-            for y in y_beg..y_end {
+        parallel_for(n_chunks, 1, |c_beg, c_end| unsafe {
+            let cf = cf_p as *mut Vec<u32>;
+            for ci in c_beg..c_end {
+                let y_start = ci * CHUNK_ROWS;
+                let y_stop = (y_start + CHUNK_ROWS).min(th);
                 let mut local = Vec::new();
-                let y_lo = y.saturating_sub(1);
-                let y_hi = (y + 1).min(th - 1);
-                let row = y * tw;
-                for x in 0..tw {
-                    if cov_ref[row + x] != 0 { continue; }
-                    let x_lo = x.saturating_sub(1);
-                    let x_hi = (x + 1).min(tw - 1);
-                    let mut adj = false;
-                    'outer: for ny in y_lo..=y_hi {
-                        let nrow = ny * tw;
-                        for nx in x_lo..=x_hi {
-                            if cov_ref[nrow + nx] != 0 {
-                                adj = true;
-                                break 'outer;
+                for y in y_start..y_stop {
+                    let row = y * tw;
+                    if y > 0 && y + 1 < th && tw >= 3 {
+                        let prev = row - tw;
+                        let next = row + tw;
+                        if cov_ref[row] == 0
+                            && (cov_ref[prev] | cov_ref[prev + 1] | cov_ref[row + 1] | cov_ref[next] | cov_ref[next + 1]) != 0
+                        {
+                            local.push(row as u32);
+                        }
+                        for x in 1..tw - 1 {
+                            if cov_ref[row + x] != 0 {
+                                continue;
+                            }
+                            let adj = cov_ref[prev + x - 1]
+                                | cov_ref[prev + x]
+                                | cov_ref[prev + x + 1]
+                                | cov_ref[row + x - 1]
+                                | cov_ref[row + x + 1]
+                                | cov_ref[next + x - 1]
+                                | cov_ref[next + x]
+                                | cov_ref[next + x + 1];
+                            if adj != 0 {
+                                local.push((row + x) as u32);
+                            }
+                        }
+                        let last = tw - 1;
+                        if cov_ref[row + last] == 0
+                            && (cov_ref[prev + last - 1]
+                                | cov_ref[prev + last]
+                                | cov_ref[row + last - 1]
+                                | cov_ref[next + last - 1]
+                                | cov_ref[next + last])
+                                != 0
+                        {
+                            local.push((row + last) as u32);
+                        }
+                    } else {
+                        let y_lo = y.saturating_sub(1);
+                        let y_hi = (y + 1).min(th - 1);
+                        for x in 0..tw {
+                            if cov_ref[row + x] != 0 {
+                                continue;
+                            }
+                            let x_lo = x.saturating_sub(1);
+                            let x_hi = (x + 1).min(tw - 1);
+                            let mut adj = false;
+                            'outer: for ny in y_lo..=y_hi {
+                                let nrow = ny * tw;
+                                for nx in x_lo..=x_hi {
+                                    if cov_ref[nrow + nx] != 0 {
+                                        adj = true;
+                                        break 'outer;
+                                    }
+                                }
+                            }
+                            if adj {
+                                local.push((row + x) as u32);
                             }
                         }
                     }
-                    if adj {
-                        local.push((row + x) as u32);
-                    }
                 }
                 if !local.is_empty() {
-                    *rf.add(y) = local;
+                    *cf.add(ci) = local;
                 }
             }
         });
 
-        let mut frontier: Vec<u32> = Vec::with_capacity(row_frontiers.iter().map(|v| v.len()).sum());
-        for mut rf in row_frontiers {
-            frontier.append(&mut rf);
+        let mut frontier: Vec<u32> = Vec::with_capacity(chunk_frontiers.iter().map(|v| v.len()).sum());
+        for mut cf in chunk_frontiers {
+            frontier.append(&mut cf);
         }
         // Mark queued pixels as 2 so they aren't enqueued twice.
         for &idx in &frontier {

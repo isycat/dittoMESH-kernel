@@ -276,13 +276,17 @@ fn push_bv(bin: &mut Vec<u8>, bvs: &mut Vec<String>, bytes: &[u8], target: Optio
 }
 
 /// The bounds that glTF asks for with positions.
-fn position_range(bytes: &[u8]) -> String {
-    let (mut min, mut max) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
-    for (i, b) in bytes.chunks_exact(4).enumerate() {
-        let c = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-        (min[i % 3], max[i % 3]) = (min[i % 3].min(c), max[i % 3].max(c));
+fn position_range_vec3(positions: &[[f32; 3]]) -> String {
+    if positions.is_empty() {
+        return ",\"min\":[0,0,0],\"max\":[0,0,0]".to_string();
     }
-    if bytes.is_empty() { (min, max) = ([0.0; 3], [0.0; 3]); }
+    let (mut min, mut max) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+    for p in positions {
+        for k in 0..3 {
+            min[k] = min[k].min(p[k]);
+            max[k] = max[k].max(p[k]);
+        }
+    }
     format!(",\"min\":[{},{},{}],\"max\":[{},{},{}]", min[0], min[1], min[2], max[0], max[1], max[2])
 }
 
@@ -317,15 +321,30 @@ fn gltf_vertices(mesh: &Mesh, colored: bool) -> GltfVertices {
         return GltfVertices { source, indices, normals, uvs: None, tangents: None, colors };
     }
     let has_uvs = mesh.has_uv0();
-    let tri_uvs = if has_uvs { mesh.extract_triangle_uvs() } else { Vec::new() };
-    let corner_tangents = if has_uvs { crate::tangents::corner_tangents(g, &tri_uvs, &corner_normals) } else { Vec::new() };
-    let mut uvs = vec![[0.0f32; 2]; vc];
-    let mut tangents: Vec<[f32; 4]> = (0..vc)
-        .map(|v| {
-            let t = crate::tangents::any_tangent([g.nx[v], g.ny[v], g.nz[v]]);
-            [t[0], t[1], t[2], 1.0]
-        })
-        .collect();
+    let owned_tri_uvs;
+    let tri_uvs: &[[f32; 2]] = if has_uvs {
+        match mesh.attrs.uv0_corner() {
+            Some(cuv) if cuv.len() == indices.len() => cuv,
+            _ => {
+                owned_tri_uvs = mesh.extract_triangle_uvs();
+                &owned_tri_uvs
+            }
+        }
+    } else {
+        &[]
+    };
+    let corner_tangents = if has_uvs { crate::tangents::corner_tangents(g, tri_uvs, &corner_normals) } else { Vec::new() };
+    let mut uvs = if has_uvs { vec![[0.0f32; 2]; vc] } else { Vec::new() };
+    let mut tangents: Vec<[f32; 4]> = if has_uvs {
+        (0..vc)
+            .map(|v| {
+                let t = crate::tangents::any_tangent([g.nx[v], g.ny[v], g.nz[v]]);
+                [t[0], t[1], t[2], 1.0]
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let bits = |n: [f32; 3], uv: [f32; 2], t: [f32; 4], c: [f32; 4]| {
         [n[0], n[1], n[2], uv[0], uv[1], t[0], t[1], t[2], t[3], c[0], c[1], c[2], c[3]].map(f32::to_bits)
     };
@@ -335,24 +354,33 @@ fn gltf_vertices(mesh: &Mesh, colored: bool) -> GltfVertices {
         let v = *index as usize;
         let n = corner_normals[corner];
         // Triangles without UVs have none to split a vertex by.
-        let (uv, t) = if has_uvs { (tri_uvs[corner], corner_tangents[corner]) } else { (uvs[v], tangents[v]) };
+        let (uv, t) = if has_uvs { (tri_uvs[corner], corner_tangents[corner]) } else { ([0.0; 2], [0.0; 4]) };
         let own = |at: usize| colors.as_ref().map_or([0.0; 4], |c| c[at]);
         let color = corner_colors.as_ref().map_or_else(|| own(v), |c| c[corner]);
         if !used[v] {
             used[v] = true;
             normals[v] = n;
-            uvs[v] = uv;
-            tangents[v] = t;
+            if has_uvs {
+                uvs[v] = uv;
+                tangents[v] = t;
+            }
             if let Some(colors) = &mut colors { colors[v] = color; }
-        } else if bits(normals[v], uvs[v], tangents[v], own(v)) != bits(n, uv, t, color) {
-            *index = *copies.entry((v as u32, bits(n, uv, t, color))).or_insert_with(|| {
-                source.push(v as u32);
-                normals.push(n);
-                uvs.push(uv);
-                tangents.push(t);
-                if let Some(colors) = &mut colors { colors.push(color); }
-                source.len() as u32 - 1
-            });
+        } else {
+            let cur_uv = if has_uvs { uvs[v] } else { [0.0; 2] };
+            let cur_t = if has_uvs { tangents[v] } else { [0.0; 4] };
+            let key_bits = bits(n, uv, t, color);
+            if bits(normals[v], cur_uv, cur_t, own(v)) != key_bits {
+                *index = *copies.entry((v as u32, key_bits)).or_insert_with(|| {
+                    source.push(v as u32);
+                    normals.push(n);
+                    if has_uvs {
+                        uvs.push(uv);
+                        tangents.push(t);
+                    }
+                    if let Some(colors) = &mut colors { colors.push(color); }
+                    source.len() as u32 - 1
+                });
+            }
         }
     }
     GltfVertices { source, indices, normals, uvs: has_uvs.then_some(uvs), tangents: has_uvs.then_some(tangents), colors }
@@ -450,7 +478,18 @@ fn triangle_places(mesh: &Mesh, maps: &SceneMaps) -> Vec<Place> {
     let count = slots.iter().max().map_or(0, |&slot| slot + 1);
     let grids: Vec<(u32, u32)> = (0..count).map(|slot| maps.look(slot).map_or((1, 1), |look| look.grid())).collect();
     let tiled = grids.iter().any(|&grid| grid != (1, 1)) && mesh.has_uv0();
-    let uvs = if tiled { mesh.extract_triangle_uvs() } else { Vec::new() };
+    let owned_uvs;
+    let uvs: &[[f32; 2]] = if tiled {
+        match mesh.attrs.uv0_corner() {
+            Some(cuv) if cuv.len() == mesh.geom.tri_count() * 3 => cuv,
+            _ => {
+                owned_uvs = mesh.extract_triangle_uvs();
+                &owned_uvs
+            }
+        }
+    } else {
+        &[]
+    };
     let place = |(t, &slot): (usize, &u32)| {
         let Some(corners) = uvs.get(t * 3..t * 3 + 3) else { return Place { slot, u: 0, v: 0 } };
         let (columns, rows) = grids[slot as usize];
@@ -578,7 +617,7 @@ fn write_glb(mesh: &Mesh, skeleton: Option<&Skeleton>, actions: &[RigAction], ma
         .collect();
     // Every part reads its own stretch of the same attributes.
     let mut part_attrs: Vec<Vec<String>> = vec![Vec::new(); parts.len()];
-    let mut push_attribute = |bin: &mut Vec<u8>, bvs: &mut Vec<String>, accs: &mut Vec<String>, name: &str, kind: (u32, &str), bytes: &[u8]| {
+    let mut push_attribute = |bin: &mut Vec<u8>, bvs: &mut Vec<String>, accs: &mut Vec<String>, name: &str, kind: (u32, &str), bytes: &[u8], positions_for_range: Option<&[[f32; 3]]>| {
         let stride = bytes.len().checked_div(vc).unwrap_or(0);
         let bv = push_bv(bin, bvs, bytes, Some(34962));
         if parts.len() > 1 {
@@ -588,21 +627,18 @@ fn write_glb(mesh: &Mesh, skeleton: Option<&Skeleton>, actions: &[RigAction], ma
         }
         for (part, attrs) in parts.iter().zip(&mut part_attrs) {
             let (offset, count) = (part.vertices.start * stride, part.vertices.len());
-            let range = if name == "POSITION" { position_range(&bytes[offset..offset + count * stride]) } else { String::new() };
+            let range = positions_for_range.map_or_else(String::new, |p| position_range_vec3(&p[part.vertices.clone()]));
             attrs.push(format!("\"{name}\":{}", accs.len()));
             accs.push(format!("{{\"bufferView\":{bv},\"byteOffset\":{offset},\"componentType\":{},\"count\":{count},\"type\":\"{}\"{range}}}", kind.0, kind.1));
         }
     };
 
     // 1. Positions (VEC3 f32 + min/max)
-    let mut pos_bytes = Vec::with_capacity(vc * 12);
-    for v in source() {
-        for c in [g.px[v], g.py[v], g.pz[v]] { pos_bytes.extend_from_slice(&c.to_le_bytes()); }
-    }
-    push_attribute(&mut bin, &mut bvs, &mut accs, "POSITION", (5126, "VEC3"), &pos_bytes);
+    let positions: Vec<[f32; 3]> = source().map(|v| [g.px[v], g.py[v], g.pz[v]]).collect();
+    push_attribute(&mut bin, &mut bvs, &mut accs, "POSITION", (5126, "VEC3"), slice_le_bytes(&positions), Some(&positions));
 
     // 2. Normals (VEC3 f32)
-    push_attribute(&mut bin, &mut bvs, &mut accs, "NORMAL", (5126, "VEC3"), slice_le_bytes(&verts.normals));
+    push_attribute(&mut bin, &mut bvs, &mut accs, "NORMAL", (5126, "VEC3"), slice_le_bytes(&verts.normals), None);
 
     // 3. Optional UV0 (glTF counts V downwards) and MikkTSpace tangents. With V up in `uvs`, the
     //    bitangent `w * cross(normal, tangent)` points to the top of the image, as glTF expects.
@@ -611,18 +647,18 @@ fn write_glb(mesh: &Mesh, skeleton: Option<&Skeleton>, actions: &[RigAction], ma
         for uv in uvs {
             flipped_uvs.push([uv[0], 1.0 - uv[1]]);
         }
-        push_attribute(&mut bin, &mut bvs, &mut accs, "TEXCOORD_0", (5126, "VEC2"), slice_le_bytes(&flipped_uvs));
+        push_attribute(&mut bin, &mut bvs, &mut accs, "TEXCOORD_0", (5126, "VEC2"), slice_le_bytes(&flipped_uvs), None);
 
-        push_attribute(&mut bin, &mut bvs, &mut accs, "TANGENT", (5126, "VEC4"), slice_le_bytes(tangents));
+        push_attribute(&mut bin, &mut bvs, &mut accs, "TANGENT", (5126, "VEC4"), slice_le_bytes(tangents), None);
     }
 
     // 4. Optional COLOR_0, which is linear in glTF
     if let Some(colors) = &verts.colors {
-        let mut b = Vec::with_capacity(vc * 16);
-        for &[r, g, bl, a] in colors {
-            for c in [srgb_to_linear(r), srgb_to_linear(g), srgb_to_linear(bl), a] { b.extend_from_slice(&c.to_le_bytes()); }
-        }
-        push_attribute(&mut bin, &mut bvs, &mut accs, "COLOR_0", (5126, "VEC4"), &b);
+        let lin_colors: Vec<[f32; 4]> = colors
+            .iter()
+            .map(|&[r, g, bl, a]| [srgb_to_linear(r), srgb_to_linear(g), srgb_to_linear(bl), a])
+            .collect();
+        push_attribute(&mut bin, &mut bvs, &mut accs, "COLOR_0", (5126, "VEC4"), slice_le_bytes(&lin_colors), None);
     }
 
     // 5. Optional Skin JOINTS_0 & WEIGHTS_0
@@ -631,13 +667,16 @@ fn write_glb(mesh: &Mesh, skeleton: Option<&Skeleton>, actions: &[RigAction], ma
         mesh.attrs.get_vec4(AttrDomain::Vertex, semantic::SKIN_WEIGHTS4),
     ) {
         (Some(AttrColumn::U16x4(ji)), Some(wi)) if ji.len() == mesh_vc && wi.len() == mesh_vc => {
-            let mut jb = Vec::with_capacity(vc * 8);
-            for v in source() { for k in 0..4 { jb.extend_from_slice(&ji[v][k].to_le_bytes()); } }
-            push_attribute(&mut bin, &mut bvs, &mut accs, "JOINTS_0", (5123, "VEC4"), &jb);
+            if vc == mesh_vc && parts.len() == 1 {
+                push_attribute(&mut bin, &mut bvs, &mut accs, "JOINTS_0", (5123, "VEC4"), slice_le_bytes(ji), None);
+                push_attribute(&mut bin, &mut bvs, &mut accs, "WEIGHTS_0", (5126, "VEC4"), slice_le_bytes(wi), None);
+            } else {
+                let joints: Vec<[u16; 4]> = source().map(|v| ji[v]).collect();
+                push_attribute(&mut bin, &mut bvs, &mut accs, "JOINTS_0", (5123, "VEC4"), slice_le_bytes(&joints), None);
 
-            let mut wb = Vec::with_capacity(vc * 16);
-            for v in source() { for k in 0..4 { wb.extend_from_slice(&wi[v][k].to_le_bytes()); } }
-            push_attribute(&mut bin, &mut bvs, &mut accs, "WEIGHTS_0", (5126, "VEC4"), &wb);
+                let weights: Vec<[f32; 4]> = source().map(|v| wi[v]).collect();
+                push_attribute(&mut bin, &mut bvs, &mut accs, "WEIGHTS_0", (5126, "VEC4"), slice_le_bytes(&weights), None);
+            }
             true
         }
         _ => false,
@@ -905,66 +944,62 @@ fn read_glb(bytes: &[u8], decode: bool) -> Result<SceneAsset, String> {
                 if let Some(exts) = m0.get("extensions") {
                     if let Some(cc) = exts.get("KHR_materials_clearcoat") {
                         let cf = cc.get("clearcoatFactor").and_then(Json::as_f64).map_or(0.0, |v| v as f32);
-                        if let Some(ct) = cc
+                        if let Some(mut ct) = cc
                             .get("clearcoatTexture")
                             .and_then(|t| t.get("index"))
                             .and_then(Json::as_usize)
                             .and_then(|ti| decode_gltf_tex(ti, false))
                         {
-                            let mut coat = Tex2D::new(ct.width, ct.height, [0.0, 0.0, 0.0, 1.0]);
-                            for (dst, src) in coat.data.iter_mut().zip(ct.data.iter()) {
-                                let v = (src[0] * cf).clamp(0.0, 1.0);
-                                *dst = [v, v, v, 1.0];
+                            for px in &mut ct.data {
+                                let v = (px[0] * cf).clamp(0.0, 1.0);
+                                *px = [v, v, v, 1.0];
                             }
-                            set.custom.insert("coat".to_string(), coat);
+                            set.custom.insert("coat".to_string(), ct);
                         } else if cf > 1e-4 {
                             set.custom.insert("coat".to_string(), Tex2D::new(set.base_color.width, set.base_color.height, [cf, cf, cf, 1.0]));
                         }
                         let crf = cc.get("clearcoatRoughnessFactor").and_then(Json::as_f64).map_or(0.1, |v| v as f32);
-                        if let Some(crt) = cc
+                        if let Some(mut crt) = cc
                             .get("clearcoatRoughnessTexture")
                             .and_then(|t| t.get("index"))
                             .and_then(Json::as_usize)
                             .and_then(|ti| decode_gltf_tex(ti, false))
                         {
-                            let mut cr = Tex2D::new(crt.width, crt.height, [0.1, 0.1, 0.1, 1.0]);
-                            for (dst, src) in cr.data.iter_mut().zip(crt.data.iter()) {
-                                let v = (src[1] * crf).clamp(0.0, 1.0);
-                                *dst = [v, v, v, 1.0];
+                            for px in &mut crt.data {
+                                let v = (px[1] * crf).clamp(0.0, 1.0);
+                                *px = [v, v, v, 1.0];
                             }
-                            set.custom.insert("coat_roughness".to_string(), cr);
+                            set.custom.insert("coat_roughness".to_string(), crt);
                         }
                     }
                     if let Some(sh) = exts.get("KHR_materials_sheen") {
-                        if let Some(st) = sh
+                        if let Some(mut st) = sh
                             .get("sheenColorTexture")
                             .and_then(|t| t.get("index"))
                             .and_then(Json::as_usize)
                             .and_then(|ti| decode_gltf_tex(ti, true))
                         {
-                            let mut sheen = Tex2D::new(st.width, st.height, [0.0, 0.0, 0.0, 1.0]);
-                            for (dst, src) in sheen.data.iter_mut().zip(st.data.iter()) {
-                                let v = src[0].max(src[1]).max(src[2]).clamp(0.0, 1.0);
-                                *dst = [v, v, v, 1.0];
+                            for px in &mut st.data {
+                                let v = px[0].max(px[1]).max(px[2]).clamp(0.0, 1.0);
+                                *px = [v, v, v, 1.0];
                             }
-                            set.custom.insert("sheen".to_string(), sheen);
+                            set.custom.insert("sheen".to_string(), st);
                         }
                     }
                 }
                 if let Some(sss) = m0.get("extras").and_then(|e| e.get("open_pbr_surface")) {
                     let weight = sss.get("subsurface_weight").and_then(Json::as_f64).map_or(1.0, |v| v as f32);
-                    if let Some(st) = sss
+                    if let Some(mut st) = sss
                         .get("subsurface_weight_texture")
                         .and_then(|t| t.get("index"))
                         .and_then(Json::as_usize)
                         .and_then(|ti| decode_gltf_tex(ti, false))
                     {
-                        let mut subsurface = Tex2D::new(st.width, st.height, [0.0, 0.0, 0.0, 1.0]);
-                        for (dst, src) in subsurface.data.iter_mut().zip(st.data.iter()) {
-                            let v = (src[0] * weight).clamp(0.0, 1.0);
-                            *dst = [v, v, v, 1.0];
+                        for px in &mut st.data {
+                            let v = (px[0] * weight).clamp(0.0, 1.0);
+                            *px = [v, v, v, 1.0];
                         }
-                        set.custom.insert("subsurface".to_string(), subsurface);
+                        set.custom.insert("subsurface".to_string(), st);
                     }
                 }
                 set.custom.extend(gltf_graph::read_channels(&root, m0, &decode_gltf_tex));
@@ -1034,21 +1069,23 @@ fn usd_materials(mesh: &Mesh, taken: &[&str]) -> UsdMaterials {
     } else {
         use std::fmt::Write as _;
         out.on_mesh.push_str("        uniform token subsetFamily:materialBind:familyType = \"partition\"\n");
+        let mut by_slot: Vec<Vec<usize>> = vec![Vec::new(); count];
+        for (t, &s) in slots.iter().enumerate() {
+            if let Some(bucket) = by_slot.get_mut(s as usize) {
+                bucket.push(t);
+            }
+        }
         for slot in used {
             let name = &names[slot as usize];
             let _ = write!(
                 out.on_mesh,
                 "\n        def GeomSubset \"{name}\" (\n            prepend apiSchemas = [\"MaterialBindingAPI\"]\n        )\n        {{\n            uniform token elementType = \"face\"\n            uniform token familyName = \"materialBind\"\n            int[] indices = ["
             );
-            let mut first = true;
-            for (t, &s) in slots.iter().enumerate() {
-                if s == slot {
-                    if !first {
-                        out.on_mesh.push_str(", ");
-                    }
-                    let _ = write!(out.on_mesh, "{t}");
-                    first = false;
+            for (i, &t) in by_slot[slot as usize].iter().enumerate() {
+                if i > 0 {
+                    out.on_mesh.push_str(", ");
                 }
+                let _ = write!(out.on_mesh, "{t}");
             }
             let _ = write!(
                 out.on_mesh,
@@ -1114,10 +1151,14 @@ pub fn export_usda(mesh: &Mesh, skeleton: Option<&Skeleton>) -> String {
     }
     let _ = write!(out, "] (\n            interpolation = \"{interpolation}\"\n        )\n");
     // Per corner when the mesh has corner UVs: per-vertex UVs cannot hold a seam.
-    let per_vertex = || mesh.attrs.uv0_vertex().filter(|u| u.len() == vc).map(<[_]>::to_vec);
-    let st = match mesh.attrs.uv0_corner() {
-        Some(c) if !c.is_empty() => Some((mesh.extract_triangle_uvs(), "faceVarying")),
-        _ => per_vertex().map(|u| (u, "vertex")),
+    let owned_st;
+    let st: Option<(&[[f32; 2]], &str)> = match mesh.attrs.uv0_corner() {
+        Some(c) if c.len() == tc * 3 && !c.is_empty() => Some((c, "faceVarying")),
+        Some(c) if !c.is_empty() => {
+            owned_st = mesh.extract_triangle_uvs();
+            Some((&owned_st, "faceVarying"))
+        }
+        _ => mesh.attrs.uv0_vertex().filter(|u| u.len() == vc).map(|u| (u, "vertex")),
     };
     if let Some((uvs, interpolation)) = st {
         out.push_str("        texCoord2f[] primvars:st = [");
@@ -1279,47 +1320,59 @@ pub(crate) fn expand_polygon_corners_to_triangles<const N: usize>(
         return tri_uvs;
     }
     let face_count = offsets.len().saturating_sub(1);
-    for t in 0..tc {
-        let f = mesh.geom.tri_to_face.get(t).copied().unwrap_or(u32::MAX) as usize;
-        if f >= face_count {
-            continue;
-        }
-        let beg = offsets[f] as usize;
-        let end = (offsets[f + 1] as usize).min(flat.len());
-        let tb = t * 3;
-        if end - beg == 3
-            && flat[beg] == mesh.geom.tri_indices[tb]
-            && flat[beg + 1] == mesh.geom.tri_indices[tb + 1]
-            && flat[beg + 2] == mesh.geom.tri_indices[tb + 2]
-        {
-            tri_uvs[tb..tb + 3].copy_from_slice(&poly_corner_uvs[beg..beg + 3]);
-            continue;
-        }
-        let mut used_mask = 0u64;
-        for c in 0..3 {
-            let v = mesh.geom.tri_indices[tb + c];
-            let mut chosen = None;
-            let mut first_match = None;
-            for k in beg..end {
-                if flat[k] == v {
-                    if first_match.is_none() {
-                        first_match = Some(k);
-                    }
-                    let bit = k - beg;
-                    if bit >= 64 || (used_mask & (1u64 << bit)) == 0 {
-                        if bit < 64 {
-                            used_mask |= 1u64 << bit;
+    let tri_indices = &mesh.geom.tri_indices;
+    let tri_to_face = &mesh.geom.tri_to_face;
+    let dst_ptr = tri_uvs.as_mut_ptr() as usize;
+    crate::pool::parallel_for(tc, 4096, |beg_t, end_t| {
+        let dst = dst_ptr as *mut [f32; N];
+        for t in beg_t..end_t {
+            let f = tri_to_face.get(t).copied().unwrap_or(u32::MAX) as usize;
+            if f >= face_count {
+                continue;
+            }
+            let beg = offsets[f] as usize;
+            let end = (offsets[f + 1] as usize).min(flat.len());
+            let tb = t * 3;
+            if end - beg == 3
+                && flat[beg] == tri_indices[tb]
+                && flat[beg + 1] == tri_indices[tb + 1]
+                && flat[beg + 2] == tri_indices[tb + 2]
+            {
+                // SAFETY: each `t` writes disjoint slots `tb..tb + 3` within `0..tc * 3`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(poly_corner_uvs.as_ptr().add(beg), dst.add(tb), 3);
+                }
+                continue;
+            }
+            let mut used_mask = 0u64;
+            for c in 0..3 {
+                let v = tri_indices[tb + c];
+                let mut chosen = None;
+                let mut first_match = None;
+                for k in beg..end {
+                    if flat[k] == v {
+                        if first_match.is_none() {
+                            first_match = Some(k);
                         }
-                        chosen = Some(k);
-                        break;
+                        let bit = k - beg;
+                        if bit >= 64 || (used_mask & (1u64 << bit)) == 0 {
+                            if bit < 64 {
+                                used_mask |= 1u64 << bit;
+                            }
+                            chosen = Some(k);
+                            break;
+                        }
+                    }
+                }
+                if let Some(k) = chosen.or(first_match) {
+                    // SAFETY: each `t` writes disjoint slots `tb + c` within `0..tc * 3`.
+                    unsafe {
+                        *dst.add(tb + c) = poly_corner_uvs[k];
                     }
                 }
             }
-            if let Some(k) = chosen.or(first_match) {
-                tri_uvs[tb + c] = poly_corner_uvs[k];
-            }
         }
-    }
+    });
     tri_uvs
 }
 
@@ -1544,9 +1597,13 @@ fn fbx_read_node(b: &[u8], pos: &mut usize, is_64: bool, depth: usize) -> Result
                 let sl = u32::from_le_bytes(b[*pos..*pos + 4].try_into().unwrap()) as usize;
                 *pos += 4;
                 if pos.checked_add(sl).is_none_or(|e| e > props_end) { return Err("truncated S/R payload".into()); }
-                let s = String::from_utf8_lossy(&b[*pos..*pos + sl]).to_string();
+                let prop = if code == b'S' {
+                    FbxProp::Str(String::from_utf8_lossy(&b[*pos..*pos + sl]).into_owned())
+                } else {
+                    FbxProp::Other
+                };
                 *pos += sl;
-                if code == b'S' { FbxProp::Str(s) } else { FbxProp::Other }
+                prop
             }
             b'd' | b'f' | b'i' | b'l' | b'b' => {
                 if *pos + 12 > props_end { return Err("truncated FBX array header".into()); }
@@ -2045,6 +2102,7 @@ fn import_fbx_nodes(roots: &[FbxNode]) -> Result<SceneAsset, String> {
     let mut has_any_uv = false;
     // Zeros for corners without a normal.
     let mut corner_normals: Vec<[f32; 3]> = Vec::new();
+    let mut has_any_normal = false;
     let mut face_mat_ids: Vec<u32> = Vec::new();
     let mut geom_vert_base: BTreeMap<i64, Vec<(usize, usize)>> = BTreeMap::new();
     let mut parts: Vec<ImportedPart> = Vec::new();
@@ -2137,7 +2195,24 @@ fn import_fbx_nodes(roots: &[FbxNode]) -> Result<SceneAsset, String> {
 
             let flip_winding = mat4_det3(&xform) < 0.0;
             let max_local = raw_vert_count as u32;
-            has_any_uv |= uvs.is_some();
+            let est_polys = pvi.len() / 3;
+            flat.reserve(pvi.len());
+            offsets.reserve(est_polys);
+            face_mat_ids.reserve(est_polys);
+            if uvs.is_some() && !has_any_uv {
+                has_any_uv = true;
+                corner_uvs.resize(flat.len(), [0.0; 2]);
+            }
+            if has_any_uv {
+                corner_uvs.reserve(pvi.len());
+            }
+            if normals.is_some() && !has_any_normal {
+                has_any_normal = true;
+                corner_normals.resize(flat.len(), [0.0; 3]);
+            }
+            if has_any_normal {
+                corner_normals.reserve(pvi.len());
+            }
             let mut poly: Vec<u32> = Vec::with_capacity(8);
             let mut poly_uvs: Vec<[f32; 2]> = Vec::with_capacity(8);
             let mut poly_normals: Vec<[f32; 3]> = Vec::with_capacity(8);
@@ -2149,22 +2224,34 @@ fn import_fbx_nodes(roots: &[FbxNode]) -> Result<SceneAsset, String> {
                 let corner = FbxCorner { at: pv_i, vertex: local_vi, polygon: local_poly_idx };
 
                 poly.push(local_vi);
-                poly_uvs.push(uvs.as_ref().and_then(|uvs| uvs.at(&corner, raw_vert_count, pvi.len())).unwrap_or_default());
-                let normal = normals.as_ref().and_then(|normals| normals.at(&corner, raw_vert_count, pvi.len()));
-                poly_normals.push(normal.map_or([0.0; 3], |n| nmat.apply(n)));
+                if has_any_uv {
+                    poly_uvs.push(uvs.as_ref().and_then(|uvs| uvs.at(&corner, raw_vert_count, pvi.len())).unwrap_or_default());
+                }
+                if has_any_normal {
+                    let normal = normals.as_ref().and_then(|normals| normals.at(&corner, raw_vert_count, pvi.len()));
+                    poly_normals.push(normal.map_or([0.0; 3], |n| nmat.apply(n)));
+                }
 
                 if is_end {
                     if poly.len() >= 3 && poly.iter().all(|&vi| vi < max_local) {
                         if flip_winding {
                             poly.reverse();
-                            poly_uvs.reverse();
-                            poly_normals.reverse();
+                            if has_any_uv {
+                                poly_uvs.reverse();
+                            }
+                            if has_any_normal {
+                                poly_normals.reverse();
+                            }
                         }
                         for &vi in &poly {
                             flat.push((v_base as u32) + vi);
                         }
-                        corner_uvs.extend_from_slice(&poly_uvs);
-                        corner_normals.extend_from_slice(&poly_normals);
+                        if has_any_uv {
+                            corner_uvs.extend_from_slice(&poly_uvs);
+                        }
+                        if has_any_normal {
+                            corner_normals.extend_from_slice(&poly_normals);
+                        }
                         offsets.push(flat.len() as u32);
 
                         let local_slot = if mat_mapping == "AllSame" {
@@ -2201,8 +2288,10 @@ fn import_fbx_nodes(roots: &[FbxNode]) -> Result<SceneAsset, String> {
     if has_any_uv && corner_uvs.len() == flat.len() {
         attach_polygon_corner_uvs(&mut mesh, all_verts.len(), &offsets, &flat, &corner_uvs);
     }
-    let normals = expand_polygon_corners_to_triangles(&mesh, &offsets, &flat, &corner_normals);
-    crate::own_normals::keep_imported(&mut mesh, &normals);
+    if has_any_normal && corner_normals.len() == flat.len() {
+        let normals = expand_polygon_corners_to_triangles(&mesh, &offsets, &flat, &corner_normals);
+        crate::own_normals::keep_imported(&mut mesh, &normals);
+    }
     mesh.hidden_backs = parts::hidden_backs(&parts, &parts_hide_backs, &face_mat_ids);
     if !face_mat_ids.is_empty() && face_mat_ids.len() == mesh.topo.as_ref().map_or(0, |t| t.face_alive.len()) {
         mesh.attrs.columns.insert((AttrDomain::Face, semantic::MATERIAL_SLOT.to_string()), AttrColumn::U32(face_mat_ids));

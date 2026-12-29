@@ -415,6 +415,13 @@ pub fn dynamesh_painted(
     if params.smooth_iterations > 0 {
         taubin_smooth(&mut surf.px, &mut surf.py, &mut surf.pz, &surf.quads, params.smooth_iterations);
     }
+    // SAFETY: `u32` is Copy POD, and the `parallel_for` loop below writes every slot in `0..nq*6` and `0..nq*2`.
+    let mut tri_indices = Vec::with_capacity(nq * 6);
+    let mut tri_to_face = Vec::with_capacity(nq * 2);
+    unsafe {
+        tri_indices.set_len(nq * 6);
+        tri_to_face.set_len(nq * 2);
+    }
     let mut new_geom = GeometryStore {
         px: std::mem::take(&mut surf.px),
         py: std::mem::take(&mut surf.py),
@@ -422,8 +429,8 @@ pub fn dynamesh_painted(
         nx: vec![0.0; nv],
         ny: vec![0.0; nv],
         nz: vec![0.0; nv],
-        tri_indices: vec![0; nq * 6],
-        tri_to_face: vec![0; nq * 2],
+        tri_indices,
+        tri_to_face,
         moonshine_vertices: Vec::new(),
         adjacency: Default::default(),
         aabb: Default::default(),

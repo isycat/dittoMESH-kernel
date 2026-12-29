@@ -4,6 +4,7 @@
 //! where the rest of the surface says the solid ends, and the answer does not depend on which way
 //! the hole faces.
 
+use super::extract::{advance_hits_a, advance_hits_e};
 use super::rays::{Hit, Hits, par_fill};
 use super::runs::{NO_TRI, SlabRuns};
 
@@ -53,13 +54,17 @@ impl Rows {
             self.start.push(begin as u32);
         }
     }
-    fn row_of(&self, j: i32) -> &[i32] {
-        match self.rows_j.binary_search(&j) {
-            Ok(idx) => {
-                let end = self.start.get(idx + 1).map_or(self.tr.len(), |&e| e as usize);
-                &self.tr[self.start[idx] as usize..end]
-            }
-            Err(_) => &[],
+    #[inline]
+    fn row_at_cursor(&self, cur: &mut usize, j: i32) -> &[i32] {
+        while *cur < self.rows_j.len() && self.rows_j[*cur] < j {
+            *cur += 1;
+        }
+        if *cur < self.rows_j.len() && self.rows_j[*cur] == j {
+            let idx = *cur;
+            let end = self.start.get(idx + 1).map_or(self.tr.len(), |&e| e as usize);
+            &self.tr[self.start[idx] as usize..end]
+        } else {
+            &[]
         }
     }
 }
@@ -257,8 +262,11 @@ fn vote_slab(swept: &SlabRuns, x: &Pair, y: &Pair, z: &Pair, hs: &[Hit]) -> (Sla
     js.dedup();
     let mut out = SlabRuns::default();
     let mut caps = 0u32;
+    let mut list_cur = [0usize; 6];
+    let mut swept_cur = 0usize;
+    let mut hs_cur = 0usize;
     for j in js {
-        let rows = lists.map(|l| l.row_of(j));
+        let rows: [&[i32]; 6] = std::array::from_fn(|l| lists[l].row_at_cursor(&mut list_cur[l], j));
         let begin = out.tr_e.len();
         let (mut at, mut votes, mut inside) = ([0usize; 6], 0u32, false);
         loop {
@@ -281,24 +289,30 @@ fn vote_slab(swept: &SlabRuns, x: &Pair, y: &Pair, z: &Pair, hs: &[Hit]) -> (Sla
         }
         out.rows_j.push(j);
         out.row_start.push(begin as u32);
-        let old = match swept.rows_j.binary_search(&j) {
-            Ok(idx) => swept.row(idx),
-            Err(_) => 0..0,
+        while swept_cur < swept.rows_j.len() && swept.rows_j[swept_cur] < j {
+            swept_cur += 1;
+        }
+        let old = if swept_cur < swept.rows_j.len() && swept.rows_j[swept_cur] == j {
+            swept.row(swept_cur)
+        } else {
+            0..0
         };
-        let row = {
-            let from = hs.partition_point(|h| h.a < j);
-            &hs[from..from + hs[from..].partition_point(|h| h.a == j)]
-        };
+        let old_tr = &swept.tr_e[old.clone()];
+        let row = advance_hits_a(hs, &mut hs_cur, j);
+        let mut old_at = 0usize;
+        let mut row_cur = 0usize;
         for (nth, idx) in (begin..out.tr_e.len()).enumerate() {
             let (e, enters) = (out.tr_e[idx], nth % 2 == 0);
-            let same = swept.tr_e[old.clone()].binary_search(&e).ok().filter(|at| (at % 2 == 0) == enters);
-            if let Some(at) = same {
-                out.tr_t.push(swept.tr_t[old.start + at]);
-                out.tr_tri.push(swept.tr_tri[old.start + at]);
+            while old_at < old_tr.len() && old_tr[old_at] < e {
+                old_at += 1;
+            }
+            if old_at < old_tr.len() && old_tr[old_at] == e && (old_at % 2 == 0) == enters {
+                out.tr_t.push(swept.tr_t[old.start + old_at]);
+                out.tr_tri.push(swept.tr_tri[old.start + old_at]);
                 continue;
             }
-            let from = row.partition_point(|h| h.e < e);
-            let hit = row[from..].iter().take_while(|h| h.e == e).filter(|h| h.enters() == enters).last();
+            let at_e = advance_hits_e(row, &mut row_cur, e);
+            let hit = at_e.iter().rev().find(|h| h.enters() == enters);
             match hit {
                 Some(h) => {
                     out.tr_t.push(h.t);

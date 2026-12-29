@@ -184,8 +184,12 @@ pub fn export_3mf_with_stacks(
         None => (None, Vec::new()),
     };
 
-    let corner_colors = extract_corner_colors_srgb(mesh, tc);
-    let vertex_colors = extract_vertex_colors_srgb(mesh, vc);
+    let corner_colors = if texture_sampler.is_none() { extract_corner_colors_srgb(mesh, tc) } else { None };
+    let vertex_colors = if texture_sampler.is_none() && corner_colors.is_none() {
+        extract_vertex_colors_srgb(mesh, vc)
+    } else {
+        None
+    };
 
     // 1. Collect area-weighted color histogram across the mesh (parallelized for mega-meshes).
     let mut palette = build_quantized_palette(
@@ -453,7 +457,18 @@ struct PaintedColors<'a> {
 impl<'a> PaintedColors<'a> {
     fn of(mesh: &Mesh, stacks: &[(Option<u32>, &'a MaterialLayerStack)]) -> Option<(Self, Vec<TriTexture>)> {
         let mut sets: Vec<_> = stacks.iter().map(|(_, stack)| TextureColorSampler::of_stack(stack)).collect::<Option<_>>()?;
-        let uvs = Some(mesh.extract_triangle_uvs()).filter(|_| !sets.is_empty() && mesh.has_uvs())?;
+        if sets.is_empty() || !mesh.has_uvs() {
+            return None;
+        }
+        let tc = mesh.geom.tri_count();
+        let owned_uvs;
+        let uvs: &[[f32; 2]] = match mesh.attrs.uv0_corner().filter(|u| u.len() == tc * 3) {
+            Some(cuv) => cuv,
+            None => {
+                owned_uvs = mesh.extract_triangle_uvs();
+                &owned_uvs
+            }
+        };
         let of_face = crate::dynamesh::paint::face_slots(&mesh.attrs);
         let plain = sets.len() as u32;
         let set_of = |t: usize| {

@@ -26,6 +26,68 @@ pub struct SlabEdges {
     pub unplaced: u32,
 }
 
+/// Advances `cur` to the subslice of `hits` (sorted by `(h.a, h.e)`) where `h.a == a`,
+/// assuming `a` increases monotonically across calls.
+#[inline]
+pub(super) fn advance_hits_a<'a>(hits: &'a [Hit], cur: &mut usize, a: i32) -> &'a [Hit] {
+    let mut i = *cur;
+    let n = hits.len();
+    if i < n && hits[i].a < a {
+        let mut step = 1usize;
+        while i + step < n && hits[i + step].a < a {
+            i += step;
+            step <<= 1;
+        }
+        let hi = (i + step).min(n);
+        i += hits[i..hi].partition_point(|h| h.a < a);
+    }
+    let start = i;
+    while i < n && hits[i].a == a {
+        i += 1;
+    }
+    *cur = i;
+    &hits[start..i]
+}
+
+/// Advances `cur` to the subslice of `row` (all with identical `h.a`, sorted by `h.e`) where
+/// `h.e == e`, assuming `e` increases monotonically across calls.
+#[inline]
+pub(super) fn advance_hits_e<'a>(row: &'a [Hit], cur: &mut usize, e: i32) -> &'a [Hit] {
+    let mut i = *cur;
+    let n = row.len();
+    if i < n && row[i].e < e {
+        let mut step = 1usize;
+        while i + step < n && row[i + step].e < e {
+            i += step;
+            step <<= 1;
+        }
+        let hi = (i + step).min(n);
+        i += row[i..hi].partition_point(|h| h.e < e);
+    }
+    let start = i;
+    while i < n && row[i].e == e {
+        i += 1;
+    }
+    *cur = i;
+    &row[start..i]
+}
+
+/// Picks the crossing from `hits` (all on one lattice edge), preferring one that passes in
+/// `want_enter`.
+#[inline]
+pub(super) fn hit_on_slice(hits: &[Hit], want_enter: bool) -> Option<(f32, u32)> {
+    let mut first = None;
+    for h in hits {
+        if h.enters() == want_enter {
+            return Some((h.t, h.triangle()));
+        }
+        if first.is_none() {
+            first = Some((h.t, h.triangle()));
+        }
+    }
+    first
+}
+
 /// The crossing a ray recorded on the lattice edge `(a, e)` of its slab, preferring one that passes
 /// in the direction the node signs ask for.
 #[inline]
@@ -64,11 +126,11 @@ pub(super) fn place_y(yh: &[Hit], i: i32, j: i32, low_in: bool) -> Option<(f32, 
         .or_else(|| hit_near(yh, i, j - 1, true).map(|tri| (0.0, tri)))
 }
 
-/// [`place_y`] for the Z edge from node `(i, j)` of a slab to the next slab. `zh` are the Z hits
-/// between the two, `below` and `above` those of the slabs beside them.
+/// [`place_y`] for the Z edge from node `(i, j)` of a slab to the next slab. `z_at` are the Z hits
+/// on `(j, i)` between the two, `below` and `above` those of the slabs beside them.
 #[inline]
-pub(super) fn place_z(zh: &[Hit], below: &[Hit], above: &[Hit], i: i32, j: i32, low_in: bool) -> Option<(f32, u32)> {
-    hit_on(zh, j, i, !low_in)
+pub(super) fn place_z_at(z_at: &[Hit], below: &[Hit], above: &[Hit], i: i32, j: i32, low_in: bool) -> Option<(f32, u32)> {
+    hit_on_slice(z_at, !low_in)
         .or_else(|| hit_near(above, j, i, false).map(|tri| (0.999_999_9, tri)))
         .or_else(|| hit_near(below, j, i, true).map(|tri| (0.0, tri)))
 }
@@ -87,12 +149,13 @@ pub fn slab_edges(hits: &Hits, runs: &[SlabRuns], s: usize) -> SlabEdges {
     // Y edges: where rows j and j + 1 of this slab differ.
     let yh = hits.slab(1, s);
     let y_pair = |ja: i32, a: &[i32], b: &[i32], out: &mut SlabEdges| {
+        let mut yi = 0usize;
         xor_runs(a, b, |i, a_in| {
-            let (t, tri) = place_y(yh, i, ja, a_in)
-                .unwrap_or_else(|| {
-                    out.unplaced += 1;
-                    (0.5, NO_TRI)
-                });
+            let col = advance_hits_a(yh, &mut yi, i);
+            let (t, tri) = if col.is_empty() { None } else { place_y(col, i, ja, a_in) }.unwrap_or_else(|| {
+                out.unplaced += 1;
+                (0.5, NO_TRI)
+            });
             out.edges.push(Edge { i, j: ja, flags: 1 | (u8::from(a_in) << 2), t, tri });
         });
     };
@@ -110,15 +173,18 @@ pub fn slab_edges(hits: &Hits, runs: &[SlabRuns], s: usize) -> SlabEdges {
         let zh = hits.slab(2, s);
         let z_below: &[Hit] = if s > 0 { hits.slab(2, s - 1) } else { &[] };
         let z_above: &[Hit] = if s + 1 < nk { hits.slab(2, s + 1) } else { &[] };
-        let (mut ia, mut ib) = (0usize, 0usize);
+        let (mut ia, mut ib, mut z_cur) = (0usize, 0usize, 0usize);
         while ia < r.rows_j.len() || ib < up.rows_j.len() {
             let ja = if ia < r.rows_j.len() { r.rows_j[ia] } else { i32::MAX };
             let jb = if ib < up.rows_j.len() { up.rows_j[ib] } else { i32::MAX };
             let j = ja.min(jb);
             let a: &[i32] = if ja == j { &r.tr_e[r.row(ia)] } else { &[] };
             let b: &[i32] = if jb == j { &up.tr_e[up.row(ib)] } else { &[] };
+            let z_row = advance_hits_a(zh, &mut z_cur, j);
+            let mut ze_cur = 0usize;
             xor_runs(a, b, |i, a_in| {
-                let (t, tri) = place_z(zh, z_below, z_above, i, j, a_in)
+                let z_at = advance_hits_e(z_row, &mut ze_cur, i);
+                let (t, tri) = place_z_at(z_at, z_below, z_above, i, j, a_in)
                     .unwrap_or_else(|| {
                         out.unplaced += 1;
                         (0.5, NO_TRI)

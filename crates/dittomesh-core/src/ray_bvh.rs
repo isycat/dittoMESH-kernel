@@ -460,6 +460,90 @@ impl RayBvh {
         true
     }
 
+    /// Walks BVH8 leaves whose padded AABB intersects ray segment `origin + t * dir` (`t in [0, t_max]`),
+    /// returning `Some(true)` as soon as `pred(tri_id)` holds, `Some(false)` if none match, or `None` if invalid.
+    pub(crate) fn any_ray_tri_matching(
+        &self,
+        origin: [f32; 3],
+        dir: [f32; 3],
+        t_max: f32,
+        mut pred: impl FnMut(u32) -> bool,
+    ) -> Option<bool> {
+        if !self.valid || self.packets.is_empty() || self.root == ZIG_NO_HIT {
+            return None;
+        }
+        if (self.root & LEAF_BIT) != 0 {
+            let p_idx = (self.root & !LEAF_BIT) as usize;
+            if let Some(pkt) = self.packets.get(p_idx) {
+                for &tid in &pkt.tri_id {
+                    if tid != ZIG_NO_HIT && pred(tid) {
+                        return Some(true);
+                    }
+                }
+            }
+            return Some(false);
+        }
+        let inv = [
+            if dir[0].abs() > 1e-30 { 1.0 / dir[0] } else { 1e30_f32.copysign(dir[0]) },
+            if dir[1].abs() > 1e-30 { 1.0 / dir[1] } else { 1e30_f32.copysign(dir[1]) },
+            if dir[2].abs() > 1e-30 { 1.0 / dir[2] } else { 1e30_f32.copysign(dir[2]) },
+        ];
+        let mut stack = [0u32; 256];
+        let mut sp = 1usize;
+        stack[0] = self.root;
+        let mut overflow: Vec<u32> = Vec::new();
+        while sp > 0 || !overflow.is_empty() {
+            let n_idx = if let Some(v) = overflow.pop() {
+                v as usize
+            } else {
+                sp -= 1;
+                stack[sp] as usize
+            };
+            let Some(node) = self.nodes.get(n_idx) else { continue; };
+            let (ox, oy, oz) = (node.origin_x - origin[0], node.origin_y - origin[1], node.origin_z - origin[2]);
+            let (sx, sy, sz) = (node.scale_x, node.scale_y, node.scale_z);
+            let pad_x = sx.max(1e-5);
+            let pad_y = sy.max(1e-5);
+            let pad_z = sz.max(1e-5);
+            for lane in 0..8 {
+                let ch = node.child[lane];
+                if ch == ZIG_NO_HIT { continue; }
+                let tx0 = (ox + node.qmin_x[lane] as f32 * sx - pad_x) * inv[0];
+                let tx1 = (ox + node.qmax_x[lane] as f32 * sx + pad_x) * inv[0];
+                let mut tmin = tx0.min(tx1).max(0.0);
+                let mut tmax = tx0.max(tx1).min(t_max);
+                if tmin > tmax { continue; }
+                let ty0 = (oy + node.qmin_y[lane] as f32 * sy - pad_y) * inv[1];
+                let ty1 = (oy + node.qmax_y[lane] as f32 * sy + pad_y) * inv[1];
+                tmin = tmin.max(ty0.min(ty1));
+                tmax = tmax.min(ty0.max(ty1));
+                if tmin > tmax { continue; }
+                let tz0 = (oz + node.qmin_z[lane] as f32 * sz - pad_z) * inv[2];
+                let tz1 = (oz + node.qmax_z[lane] as f32 * sz + pad_z) * inv[2];
+                tmin = tmin.max(tz0.min(tz1));
+                tmax = tmax.min(tz0.max(tz1));
+                if tmin > tmax { continue; }
+
+                if (ch & LEAF_BIT) != 0 {
+                    let p_idx = (ch & !LEAF_BIT) as usize;
+                    if let Some(pkt) = self.packets.get(p_idx) {
+                        for &tid in &pkt.tri_id {
+                            if tid != ZIG_NO_HIT && pred(tid) {
+                                return Some(true);
+                            }
+                        }
+                    }
+                } else if sp < stack.len() {
+                    stack[sp] = ch;
+                    sp += 1;
+                } else {
+                    overflow.push(ch);
+                }
+            }
+        }
+        Some(false)
+    }
+
     /// Counts all ray-triangle intersections (`t > 0.0`) along `origin + t * dir` in a single `f64` BVH traversal.
     /// Reads triangle data directly from L1-resident `TriPacket8` lanes and hoists per-node slab terms out of the 8-lane loop.
     pub(crate) fn count_ray_hits_f64(&self, origin: [f64; 3], dir: [f64; 3]) -> u32 {

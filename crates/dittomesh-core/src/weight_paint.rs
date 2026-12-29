@@ -232,7 +232,12 @@ impl VertexKdTree {
     const NONE: u32 = u32::MAX;
 
     pub(crate) fn build(geom: &GeometryStore) -> Self {
+        Self::build_shifted(geom, [0.0, 0.0, 0.0])
+    }
+
+    pub(crate) fn build_shifted(geom: &GeometryStore, origin: [f32; 3]) -> Self {
         let vc = geom.vertex_count();
+        let (ox, oy, oz) = (origin[0], origin[1], origin[2]);
         let items: Vec<([f32; 3], u32)> = if vc >= 4096 {
             let mut items: Vec<([f32; 3], u32)> = Vec::with_capacity(vc);
             // SAFETY: `([f32; 3], u32)` is Copy; `parallel_for` writes every slot `0..vc`.
@@ -241,12 +246,12 @@ impl VertexKdTree {
             parallel_for(vc, 4096, |s, e| unsafe {
                 let dst = ptr as *mut ([f32; 3], u32);
                 for v in s..e {
-                    *dst.add(v) = ([geom.px[v], geom.py[v], geom.pz[v]], v as u32);
+                    *dst.add(v) = ([geom.px[v] - ox, geom.py[v] - oy, geom.pz[v] - oz], v as u32);
                 }
             });
             items
         } else {
-            (0..vc).map(|v| ([geom.px[v], geom.py[v], geom.pz[v]], v as u32)).collect()
+            (0..vc).map(|v| ([geom.px[v] - ox, geom.py[v] - oy, geom.pz[v] - oz], v as u32)).collect()
         };
         Self::from_points(items)
     }
@@ -1219,8 +1224,8 @@ pub fn weight_smooth(
     }
 
     {
-        let Some(AttrColumn::U16x4(bones)) = attrs.columns.get(&(AttrDomain::Vertex, semantic::SKIN_INDICES4.to_string())) else { return 0; };
-        let Some(AttrColumn::Vec4(weights)) = attrs.columns.get(&(AttrDomain::Vertex, semantic::SKIN_WEIGHTS4.to_string())) else { return 0; };
+        let Some(AttrColumn::U16x4(bones)) = attrs.get(AttrDomain::Vertex, semantic::SKIN_INDICES4) else { return 0; };
+        let Some(AttrColumn::Vec4(weights)) = attrs.get(AttrDomain::Vertex, semantic::SKIN_WEIGHTS4) else { return 0; };
         let cur_p = cur.as_mut_ptr() as usize;
         parallel_for(vc, 4096, |s, e| unsafe {
             let dst = cur_p as *mut f32;
@@ -1477,7 +1482,7 @@ pub fn weight_smooth_region(
 /// Blender **Weights -> Limit Total** (keeps at most `max_influences` strongest weights per vertex and re-normalizes in parallel).
 pub fn weight_limit_total(attrs: &mut AttributeStore, max_influences: usize) -> u32 {
     let lim = max_influences.clamp(1, 4);
-    let Some(AttrColumn::Vec4(weights)) = attrs.columns.get_mut(&(AttrDomain::Vertex, semantic::SKIN_WEIGHTS4.to_string())) else { return 0; };
+    let Some(AttrColumn::Vec4(weights)) = attrs.get_mut(AttrDomain::Vertex, semantic::SKIN_WEIGHTS4) else { return 0; };
     let n = weights.len();
     let wp = weights.as_mut_ptr() as usize;
     parallel_for(n, 4096, |s, e| unsafe {
@@ -1521,8 +1526,8 @@ pub fn weight_transfer(
     if svc == 0 || dvc == 0 {
         return 0;
     }
-    let Some(AttrColumn::U16x4(src_bones)) = src_attrs.columns.get(&(AttrDomain::Vertex, semantic::SKIN_INDICES4.to_string())) else { return 0; };
-    let Some(AttrColumn::Vec4(src_weights)) = src_attrs.columns.get(&(AttrDomain::Vertex, semantic::SKIN_WEIGHTS4.to_string())) else { return 0; };
+    let Some(AttrColumn::U16x4(src_bones)) = src_attrs.get(AttrDomain::Vertex, semantic::SKIN_INDICES4) else { return 0; };
+    let Some(AttrColumn::Vec4(src_weights)) = src_attrs.get(AttrDomain::Vertex, semantic::SKIN_WEIGHTS4) else { return 0; };
 
     let tree = VertexKdTree::build(src_geom);
     let mut out_bones = vec![[0u16; 4]; dvc];

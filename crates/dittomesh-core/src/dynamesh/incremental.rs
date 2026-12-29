@@ -17,7 +17,7 @@
 
 use super::bits::{Bits, Frame, Ranks, above, below, for_bits};
 use super::extract::{
-    Cells, Corners, Edge, NO_VERT, SlabEdges, Surface, VertInput, adopt_orphans, all_slab_verts, edge_bases, hit_near, hit_on, join_slabs, place_y, place_z,
+    Cells, Corners, Edge, NO_VERT, SlabEdges, Surface, VertInput, adopt_orphans, advance_hits_a, advance_hits_e, all_slab_verts, edge_bases, hit_near, hit_on, join_slabs, place_y, place_z_at,
 };
 use super::paint::{CHART_ATTR, LAYOUT_ATTR, NEAR, PaintReport};
 use super::pipeline::HITS_PER_QUAD;
@@ -694,6 +694,8 @@ fn build_patch(src: &Source, region: &Region, wanted: &Bits, hits: &[SlabHits; 3
         let get = |bits: &'_ Bits, r: Option<usize>, w: usize| r.map_or(0, |r| bits.w[r * f.words + w]);
         let under = |bits: &'_ Bits, r: Option<usize>, w: usize| r.map_or(0, |r| below(bits.row(r), w));
         let down = s.checked_sub(1);
+        let xh_slab = xh.slab(k);
+        let mut x_cur = 0usize;
         for jr in 0..f.ny {
             let j = f.lo[1] + jr as i32;
             let around = [at(wanted, jr, Some(s)), jr.checked_sub(1).and_then(|p| at(wanted, p, Some(s))), at(wanted, jr, down), jr.checked_sub(1).and_then(|p| at(wanted, p, down))];
@@ -705,6 +707,7 @@ fn build_patch(src: &Source, region: &Region, wanted: &Bits, hits: &[SlabHits; 3
                 continue;
             }
             let a = solid.row(r);
+            let x_row = if !region.was_swept[r] { advance_hits_a(xh_slab, &mut x_cur, j) } else { &[] };
             for w in 0..f.words {
                 let mask = around.iter().fold(0, |m, &c| m | get(wanted, c, w));
                 for_bits((a[w] ^ above(a, w)) & mask, |bit| {
@@ -718,7 +721,7 @@ fn build_patch(src: &Source, region: &Region, wanted: &Bits, hits: &[SlabHits; 3
                             runs.tr_e[row.clone()].binary_search(&i).ok().map(|n| (runs.tr_t[row.start + n], runs.tr_tri[row.start + n]))
                         })
                     } else {
-                        place_x(xh.slab(k), j, i, low_in)
+                        place_x(x_row, j, i, low_in)
                     };
                     let (t, tri) = place.unwrap_or_else(|| {
                         out.unplaced += 1;
@@ -728,7 +731,12 @@ fn build_patch(src: &Source, region: &Region, wanted: &Bits, hits: &[SlabHits; 3
                 });
             }
         }
+        let yh_slab = yh.slab(k);
+        let zh_slab = zh.slab(k);
+        let zh_below = zh.slab(k - 1);
+        let zh_above = zh.slab(k + 1);
         for axis in 1..3usize {
+            let mut z_cur = 0usize;
             for jr in 0..f.ny {
                 let j = f.lo[1] + jr as i32;
                 let r = s * f.ny + jr;
@@ -744,14 +752,19 @@ fn build_patch(src: &Source, region: &Region, wanted: &Bits, hits: &[SlabHits; 3
                     continue;
                 }
                 let (a, b) = (if solid.live[r] { solid.row(r) } else { &empty[..] }, if solid.live[other] { solid.row(other) } else { &empty[..] });
+                let mut y_cur = 0usize;
+                let z_row = if axis == 2 { advance_hits_a(zh_slab, &mut z_cur, j) } else { &[] };
+                let mut ze_cur = 0usize;
                 for w in 0..f.words {
                     let mask = get(wanted, own, w) | get(wanted, beside, w) | under(wanted, own, w) | under(wanted, beside, w);
                     for_bits((a[w] ^ b[w]) & mask, |bit| {
                         let (i, low_in) = (f.lo[0] + (w * 64 + bit) as i32, a[w] >> bit & 1 == 1);
                         let place = if axis == 1 {
-                            place_y(yh.slab(k), i, j, low_in)
+                            let col = advance_hits_a(yh_slab, &mut y_cur, i);
+                            if col.is_empty() { None } else { place_y(col, i, j, low_in) }
                         } else {
-                            place_z(zh.slab(k), zh.slab(k - 1), zh.slab(k + 1), i, j, low_in)
+                            let z_at = advance_hits_e(z_row, &mut ze_cur, i);
+                            place_z_at(z_at, zh_below, zh_above, i, j, low_in)
                         };
                         let (t, tri) = place.unwrap_or_else(|| {
                             out.unplaced += 1;
@@ -1347,7 +1360,6 @@ pub(super) fn redo_changed(
             }
         }
     }
-    touched.sort_unstable();
     let quad_to: DetHashMap<u32, u32> = plan.quad_moves.iter().copied().collect();
 
     // Everything that will be written, for the undo step.
@@ -1396,7 +1408,7 @@ pub(super) fn redo_changed(
         let clock = super::now();
         let key = MaterialLayerStack::layout_key(geom, attrs);
         let changing = || slots.iter().map(|&q| q as usize).filter(|&q| q < old_nq.min(plan.new_nq));
-        if let Some(AttrColumn::Vec2(uv)) = attrs.columns.get_mut(&(AttrDomain::Corner, semantic::UV0.to_string())) {
+        if let Some(AttrColumn::Vec2(uv)) = attrs.get_mut(AttrDomain::Corner, semantic::UV0) {
             let was = PaintState::part_sum(uv, changing().chain(plan.new_nq..old_nq));
             roomy(uv, old_nq.max(plan.new_nq) * 6);
             uv.resize(old_nq.max(plan.new_nq) * 6, [0.0; 2]);
@@ -1496,9 +1508,9 @@ pub(super) fn redo_changed(
         column.resize(room);
         column.permute_places(to, from);
         // A kept quad stays in its chart, whatever triangle its other values come from.
-        if let (Some(redo), true) = (&repainted, name == CHART_ATTR) {
-            column.set_places(&redo.slots, &AttrColumn::U8(redo.dir.clone()));
-        } else if let Some(new) = fresh.columns.get(&(*domain, name.clone())) {
+        if let (Some(redo), true) = (&mut repainted, name == CHART_ATTR) {
+            column.set_places(&redo.slots, &AttrColumn::U8(std::mem::take(&mut redo.dir)));
+        } else if let Some(new) = fresh.get(*domain, name) {
             column.set_places(at, new);
         }
         column.resize(len);
@@ -1593,10 +1605,6 @@ pub(super) fn redo_changed(
 /// Works the normals of the listed vertices out again, weighted by area as in a remesh in full.
 /// `quads` holds every quad around them.
 fn renew_normals(geom: &mut GeometryStore, quads: &[u32], verts: &[u32]) {
-    let mut at = vec![u32::MAX; geom.vertex_count()];
-    for (n, &v) in verts.iter().enumerate() {
-        at[v as usize] = n as u32;
-    }
     let crosses: Vec<[[f32; 3]; 2]> = par_fill(quads.len(), |n| {
         let q = quads[n] as usize * 6;
         [&geom.tri_indices[q..q + 3], &geom.tri_indices[q + 3..q + 6]].map(|t| {
@@ -1607,11 +1615,33 @@ fn renew_normals(geom: &mut GeometryStore, quads: &[u32], verts: &[u32]) {
         })
     });
     let mut sum = vec![[0.0f32; 3]; verts.len()];
-    for (&q, crosses) in quads.iter().zip(&crosses) {
-        for (t, n) in geom.tri_indices[q as usize * 6..q as usize * 6 + 6].chunks_exact(3).zip(crosses) {
-            for s in t.iter().map(|&v| at[v as usize]).filter(|&s| s != u32::MAX) {
-                for x in 0..3 {
-                    sum[s as usize][x] += n[x];
+    if verts.len().saturating_mul(16) < geom.vertex_count() {
+        let mut at: DetHashMap<u32, u32> = DetHashMap::with_capacity_and_hasher(verts.len(), Default::default());
+        for (n, &v) in verts.iter().enumerate() {
+            at.insert(v, n as u32);
+        }
+        for (&q, crosses) in quads.iter().zip(&crosses) {
+            for (t, n) in geom.tri_indices[q as usize * 6..q as usize * 6 + 6].chunks_exact(3).zip(crosses) {
+                for &v in t {
+                    if let Some(&s) = at.get(&v) {
+                        for x in 0..3 {
+                            sum[s as usize][x] += n[x];
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        let mut at = vec![u32::MAX; geom.vertex_count()];
+        for (n, &v) in verts.iter().enumerate() {
+            at[v as usize] = n as u32;
+        }
+        for (&q, crosses) in quads.iter().zip(&crosses) {
+            for (t, n) in geom.tri_indices[q as usize * 6..q as usize * 6 + 6].chunks_exact(3).zip(crosses) {
+                for s in t.iter().map(|&v| at[v as usize]).filter(|&s| s != u32::MAX) {
+                    for x in 0..3 {
+                        sum[s as usize][x] += n[x];
+                    }
                 }
             }
         }

@@ -652,13 +652,16 @@ pub fn decode_png(bytes: &[u8], decode_srgb: bool) -> Result<Tex2D, String> {
 // 2. OpenEXR (`.exr`) 16-bit Half-Float & 32-bit Float HDR + Arbitrary Custom Channels!
 // ============================================================================
 
-/// Encodes one or more named channels (`BTreeMap<String, Vec<f32>>` of `width * height` floats) into a standard
-/// **OpenEXR 2.0** scanline file (`use_half_float = true` -> `HALF` 16f, `false` -> `FLOAT` 32f)!
-/// Readable by Blender, Nuke, Houdini, Photoshop, and `decode_exr_channels`!
-pub fn encode_exr_channels(
+#[derive(Clone, Copy)]
+enum ExrChannelSrc<'a> {
+    Slice(&'a [f32]),
+    Tex2D { data: &'a [[f32; 4]], stride: usize, rows: usize, comp: usize, flip_v: bool },
+}
+
+fn encode_exr_sources(
     width: u32,
     height: u32,
-    channels: &BTreeMap<String, Vec<f32>>,
+    channels: &[(&str, ExrChannelSrc<'_>)],
     use_half_float: bool,
 ) -> Vec<u8> {
     let w = width.max(1);
@@ -678,9 +681,9 @@ pub fn encode_exr_channels(
         buf.extend_from_slice(val);
     };
 
-    // 1. `channels` attribute (alphabetically sorted by BTreeMap, required by OpenEXR spec!)
+    // 1. `channels` attribute (alphabetically sorted by caller, required by OpenEXR spec!)
     let mut ch_list = Vec::new();
-    for name in channels.keys() {
+    for &(name, _) in channels {
         ch_list.extend_from_slice(name.as_bytes());
         ch_list.push(0);
         ch_list.extend_from_slice(&ptype.to_le_bytes());
@@ -721,8 +724,6 @@ pub fn encode_exr_channels(
     out.reserve(total_payload);
     // SAFETY: `u8` is Copy; `parallel_for(h, ...)` below writes every byte of each scanline block `0..h`.
     unsafe { out.set_len(payload_start + total_payload); }
-    let ch_slices: Vec<&[f32]> = channels.values().map(Vec::as_slice).collect();
-    let ch_ref = &ch_slices;
     let wu = w as usize;
     let out_p = out.as_mut_ptr() as usize;
     crate::pool::parallel_for(h as usize, 16, |y_beg, y_end| unsafe {
@@ -732,19 +733,40 @@ pub fn encode_exr_channels(
             block[0..4].copy_from_slice(&(y as i32).to_le_bytes());
             block[4..8].copy_from_slice(&(line_payload_bytes as i32).to_le_bytes());
             let mut pos = 8usize;
-            let row = y * wu;
-            for vals in ch_ref {
-                if use_half_float {
-                    for x in 0..wu {
-                        let v = vals.get(row + x).copied().unwrap_or(0.0);
-                        block[pos..pos + 2].copy_from_slice(&f32_to_f16(v).to_le_bytes());
-                        pos += 2;
+            for &(_, src) in channels {
+                match src {
+                    ExrChannelSrc::Slice(vals) => {
+                        let row = y * wu;
+                        if use_half_float {
+                            for x in 0..wu {
+                                let v = vals.get(row + x).copied().unwrap_or(0.0);
+                                block[pos..pos + 2].copy_from_slice(&f32_to_f16(v).to_le_bytes());
+                                pos += 2;
+                            }
+                        } else {
+                            for x in 0..wu {
+                                let v = vals.get(row + x).copied().unwrap_or(0.0);
+                                block[pos..pos + 4].copy_from_slice(&v.to_le_bytes());
+                                pos += 4;
+                            }
+                        }
                     }
-                } else {
-                    for x in 0..wu {
-                        let v = vals.get(row + x).copied().unwrap_or(0.0);
-                        block[pos..pos + 4].copy_from_slice(&v.to_le_bytes());
-                        pos += 4;
+                    ExrChannelSrc::Tex2D { data, stride, rows, comp, flip_v } => {
+                        let src_y = if flip_v { rows.saturating_sub(1).saturating_sub(y) } else { y };
+                        let row = src_y * stride;
+                        if use_half_float {
+                            for x in 0..wu {
+                                let v = data.get(row + x).map_or(0.0, |p| p[comp]);
+                                block[pos..pos + 2].copy_from_slice(&f32_to_f16(v).to_le_bytes());
+                                pos += 2;
+                            }
+                        } else {
+                            for x in 0..wu {
+                                let v = data.get(row + x).map_or(0.0, |p| p[comp]);
+                                block[pos..pos + 4].copy_from_slice(&v.to_le_bytes());
+                                pos += 4;
+                            }
+                        }
                     }
                 }
             }
@@ -753,22 +775,29 @@ pub fn encode_exr_channels(
     out
 }
 
+/// Encodes one or more named channels (`BTreeMap<String, Vec<f32>>` of `width * height` floats) into a standard
+/// **OpenEXR 2.0** scanline file (`use_half_float = true` -> `HALF` 16f, `false` -> `FLOAT` 32f)!
+/// Readable by Blender, Nuke, Houdini, Photoshop, and `decode_exr_channels`!
+pub fn encode_exr_channels(
+    width: u32,
+    height: u32,
+    channels: &BTreeMap<String, Vec<f32>>,
+    use_half_float: bool,
+) -> Vec<u8> {
+    let sources: Vec<(&str, ExrChannelSrc<'_>)> = channels
+        .iter()
+        .map(|(name, vals)| (name.as_str(), ExrChannelSrc::Slice(vals.as_slice())))
+        .collect();
+    encode_exr_sources(width, height, &sources, use_half_float)
+}
+
 /// Encodes a single `Tex2D` (RGBA) directly as an OpenEXR 16-bit half-float or 32-bit float HDR image!
 pub fn encode_exr_tex2d(tex: &Tex2D, use_half_float: bool) -> Vec<u8> {
-    let n = tex.data.len();
-    let mut r = Vec::with_capacity(n);
-    let mut g = Vec::with_capacity(n);
-    let mut b = Vec::with_capacity(n);
-    let mut a = Vec::with_capacity(n);
-    for px in &tex.data {
-        r.push(px[0]); g.push(px[1]); b.push(px[2]); a.push(px[3]);
-    }
-    let mut ch = BTreeMap::new();
-    ch.insert("A".to_string(), a);
-    ch.insert("B".to_string(), b);
-    ch.insert("G".to_string(), g);
-    ch.insert("R".to_string(), r);
-    encode_exr_channels(tex.width, tex.height, &ch, use_half_float)
+    let stride = tex.width.max(1) as usize;
+    let rows = tex.data.len() / stride;
+    let make = |comp: usize| ExrChannelSrc::Tex2D { data: &tex.data, stride, rows, comp, flip_v: false };
+    let sources = [("A", make(3)), ("B", make(2)), ("G", make(1)), ("R", make(0))];
+    encode_exr_sources(tex.width, tex.height, &sources, use_half_float)
 }
 
 /// Encodes an entire `PbrTextureSet` — **including ALL arbitrary Custom Channels** — into a single Multi-Channel OpenEXR!
@@ -777,32 +806,37 @@ pub fn encode_exr_pbr_set(set: &PbrTextureSet, depth: ColorDepth) -> Vec<u8> {
     let use_half = matches!(depth, ColorDepth::F16Half);
     let w = set.base_color.width;
     let h = set.base_color.height;
-    let mut ch = BTreeMap::new();
-    fn top_down(tex: &Tex2D) -> impl Iterator<Item = &[f32; 4]> {
-        tex.data.chunks_exact(tex.width.max(1) as usize).rev().flatten()
+    let mut ch: BTreeMap<String, ExrChannelSrc<'_>> = BTreeMap::new();
+    fn tex_src<'a>(tex: &'a Tex2D, comp: usize) -> ExrChannelSrc<'a> {
+        let stride = tex.width.max(1) as usize;
+        let rows = tex.data.len() / stride;
+        ExrChannelSrc::Tex2D { data: &tex.data, stride, rows, comp, flip_v: true }
     }
-    fn push_rgba(ch: &mut BTreeMap<String, Vec<f32>>, prefix: &str, tex: &Tex2D) {
-        let n = tex.data.len();
-        let (mut r, mut g, mut b, mut a) = (Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n));
-        for px in top_down(tex) { r.push(px[0]); g.push(px[1]); b.push(px[2]); a.push(px[3]); }
+    fn insert_rgba<'a>(ch: &mut BTreeMap<String, ExrChannelSrc<'a>>, prefix: &str, tex: &'a Tex2D) {
         if prefix.is_empty() {
-            ch.insert("R".into(), r); ch.insert("G".into(), g); ch.insert("B".into(), b); ch.insert("A".into(), a);
+            ch.insert("R".into(), tex_src(tex, 0));
+            ch.insert("G".into(), tex_src(tex, 1));
+            ch.insert("B".into(), tex_src(tex, 2));
+            ch.insert("A".into(), tex_src(tex, 3));
         } else {
-            ch.insert(format!("{prefix}.R"), r); ch.insert(format!("{prefix}.G"), g);
-            ch.insert(format!("{prefix}.B"), b); ch.insert(format!("{prefix}.A"), a);
+            ch.insert(format!("{prefix}.R"), tex_src(tex, 0));
+            ch.insert(format!("{prefix}.G"), tex_src(tex, 1));
+            ch.insert(format!("{prefix}.B"), tex_src(tex, 2));
+            ch.insert(format!("{prefix}.A"), tex_src(tex, 3));
         }
     }
-    push_rgba(&mut ch, "", &set.base_color);
-    push_rgba(&mut ch, "normal", &set.normal);
-    push_rgba(&mut ch, "emissive", &set.emissive);
-    ch.insert("metallic.Y".into(), top_down(&set.metallic).map(|p| p[0]).collect());
-    ch.insert("roughness.Y".into(), top_down(&set.roughness).map(|p| p[0]).collect());
-    ch.insert("height.Y".into(), top_down(&set.height).map(|p| p[0]).collect());
-    ch.insert("ao.Y".into(), top_down(&set.ao).map(|p| p[0]).collect());
+    insert_rgba(&mut ch, "", &set.base_color);
+    insert_rgba(&mut ch, "normal", &set.normal);
+    insert_rgba(&mut ch, "emissive", &set.emissive);
+    ch.insert("metallic.Y".into(), tex_src(&set.metallic, 0));
+    ch.insert("roughness.Y".into(), tex_src(&set.roughness, 0));
+    ch.insert("height.Y".into(), tex_src(&set.height, 0));
+    ch.insert("ao.Y".into(), tex_src(&set.ao, 0));
     for (name, ctex) in &set.custom {
-        push_rgba(&mut ch, name, ctex);
+        insert_rgba(&mut ch, name, ctex);
     }
-    encode_exr_channels(w, h, &ch, use_half)
+    let sources: Vec<(&str, ExrChannelSrc<'_>)> = ch.iter().map(|(k, &v)| (k.as_str(), v)).collect();
+    encode_exr_sources(w, h, &sources, use_half)
 }
 
 /// Decodes a scanline uncompressed OpenEXR (`.exr`, `HALF` 16f or `FLOAT` 32f, arbitrary custom channels)!
@@ -1189,15 +1223,16 @@ pub fn decode_tga(bytes: &[u8], decode_srgb: bool) -> Result<Tex2D, String> {
         return Err("invalid or truncated TGA payload".into());
     }
     let total_pix = (w as usize) * (h as usize);
-    let mut raw = Vec::with_capacity(total_pix * bpp);
-    if !is_rle {
+    let owned_raw;
+    let raw: &[u8] = if !is_rle {
         if start + total_pix * bpp > bytes.len() {
             return Err("truncated uncompressed TGA payload".into());
         }
-        raw.extend_from_slice(&bytes[start..start + total_pix * bpp]);
+        &bytes[start..start + total_pix * bpp]
     } else {
+        let mut decoded = Vec::with_capacity(total_pix * bpp);
         let mut p = start;
-        while raw.len() < total_pix * bpp {
+        while decoded.len() < total_pix * bpp {
             if p >= bytes.len() { return Err("truncated RLE TGA".into()); }
             let hdr = bytes[p];
             p += 1;
@@ -1205,40 +1240,50 @@ pub fn decode_tga(bytes: &[u8], decode_srgb: bool) -> Result<Tex2D, String> {
             if (hdr & 0x80) != 0 {
                 if p + bpp > bytes.len() { return Err("truncated RLE TGA packet".into()); }
                 for _ in 0..count {
-                    if raw.len() + bpp <= total_pix * bpp {
-                        raw.extend_from_slice(&bytes[p..p + bpp]);
+                    if decoded.len() + bpp <= total_pix * bpp {
+                        decoded.extend_from_slice(&bytes[p..p + bpp]);
                     }
                 }
                 p += bpp;
             } else {
                 let nbytes = count * bpp;
                 if p + nbytes > bytes.len() { return Err("truncated RLE TGA raw packet".into()); }
-                let take = nbytes.min(total_pix * bpp - raw.len());
-                raw.extend_from_slice(&bytes[p..p + take]);
+                let take = nbytes.min(total_pix * bpp - decoded.len());
+                decoded.extend_from_slice(&bytes[p..p + take]);
                 p += nbytes;
             }
         }
-    }
-    let mut tex = Tex2D::new(w, h, [0.0, 0.0, 0.0, 1.0]);
+        owned_raw = decoded;
+        &owned_raw
+    };
+    let mut data: Vec<[f32; 4]> = Vec::with_capacity(total_pix);
+    // SAFETY: `[f32; 4]` is Copy; `parallel_for(h, ...)` below writes every pixel `0..total_pix`.
+    unsafe { data.set_len(total_pix); }
     const INV_255: f32 = 1.0 / 255.0;
     let lut8: [f32; 256] = std::array::from_fn(|i| {
         let v = i as f32 * INV_255;
         if decode_srgb { srgb_to_linear(v) } else { v }
     });
-    for y in 0..h as usize {
-        let dst_y = if top_origin { y } else { h as usize - 1 - y };
-        let dst_row = dst_y * w as usize;
-        let src_row = y * w as usize * bpp;
-        for x in 0..w as usize {
-            let off = src_row + x * bpp;
-            let b = lut8[raw[off] as usize];
-            let g = lut8[raw[off + 1] as usize];
-            let r = lut8[raw[off + 2] as usize];
-            let a = if bpp == 4 { raw[off + 3] as f32 * INV_255 } else { 1.0 };
-            tex.data[dst_row + x] = [r, g, b, a];
+    let wu = w as usize;
+    let hu = h as usize;
+    let dst_p = data.as_mut_ptr() as usize;
+    crate::pool::parallel_for(hu, 16, |y_beg, y_end| unsafe {
+        let dst = dst_p as *mut [f32; 4];
+        for y in y_beg..y_end {
+            let dst_y = if top_origin { y } else { hu - 1 - y };
+            let dst_row = dst_y * wu;
+            let src_row = y * wu * bpp;
+            for x in 0..wu {
+                let off = src_row + x * bpp;
+                let b = lut8[raw[off] as usize];
+                let g = lut8[raw[off + 1] as usize];
+                let r = lut8[raw[off + 2] as usize];
+                let a = if bpp == 4 { raw[off + 3] as f32 * INV_255 } else { 1.0 };
+                *dst.add(dst_row + x) = [r, g, b, a];
+            }
         }
-    }
-    Ok(tex)
+    });
+    Ok(Tex2D { width: w, height: h, data })
 }
 
 #[cfg(test)]

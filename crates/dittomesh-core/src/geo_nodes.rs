@@ -19,7 +19,7 @@
 use crate::det_hash::DetHashMap;
 use std::f32::consts::TAU;
 
-use crate::attr::{AttrColumn, AttrDomain, AttrType, semantic};
+use crate::attr::{AttrColumn, AttrDomain, semantic};
 use crate::boolean::{BooleanOp, mesh_boolean};
 use crate::curves::{BezierSpline3D, MetaballField, NurbsSurface3D};
 use crate::data_transfer::{DataTransferFlags, dual_mesh, transfer_mesh_data};
@@ -52,6 +52,15 @@ impl GeoValue {
     pub fn into_mesh(self) -> Mesh {
         match self {
             GeoValue::Mesh(m) => m,
+            GeoValue::Points(_) | GeoValue::Curve { .. } => {
+                Mesh::from_parts("Empty", GeometryStore::with_capacity(0, 0), None)
+            }
+        }
+    }
+
+    fn clone_mesh(&self) -> Mesh {
+        match self {
+            GeoValue::Mesh(m) => m.bare_copy(),
             GeoValue::Points(_) | GeoValue::Curve { .. } => {
                 Mesh::from_parts("Empty", GeometryStore::with_capacity(0, 0), None)
             }
@@ -294,7 +303,10 @@ impl GeoNodeGraph {
 
         self.cache
             .get(&target.0)
-            .map(|c| c.value.clone())
+            .map(|c| match &c.value {
+                GeoValue::Mesh(m) => GeoValue::Mesh(m.bare_copy()),
+                other => other.clone(),
+            })
             .ok_or_else(|| "Internal GeoNodeGraph cache miss".to_string())
     }
 
@@ -333,7 +345,7 @@ impl GeoNodeGraph {
 
     fn exec_node(&self, id: GeoNodeId) -> Result<GeoValue, String> {
         match &self.nodes[id.0 as usize].op {
-            GeoNodeOp::ExternalMesh(m) => Ok(GeoValue::Mesh(m.clone())),
+            GeoNodeOp::ExternalMesh(m) => Ok(GeoValue::Mesh(m.bare_copy())),
             GeoNodeOp::PrimitiveCube { size } => Ok(GeoValue::Mesh(primitives::make_cube(size.max(1e-4)))),
             GeoNodeOp::PrimitiveGrid { width, depth, cols, rows } => Ok(GeoValue::Mesh(
                 primitives::make_grid(width.max(1e-4), depth.max(1e-4), (*cols).clamp(1, 256), (*rows).clamp(1, 256)),
@@ -379,27 +391,27 @@ impl GeoNodeGraph {
             GeoNodeOp::TransferData { source, target, flags, max_distance } => {
                 let mut empty = None;
                 let src = self.cached_mesh_or_empty(*source, &mut empty)?;
-                let mut dst = self.get_cached(*target)?.clone().into_mesh();
+                let mut dst = self.get_cached(*target)?.clone_mesh();
                 transfer_mesh_data(src, &mut dst, DataTransferFlags(*flags), *max_distance);
                 Ok(GeoValue::Mesh(dst))
             }
             GeoNodeOp::ConvexHull { input } => {
-                let mut out = self.get_cached(*input)?.clone().into_mesh();
+                let mut out = self.get_cached(*input)?.clone_mesh();
                 let _ = out.convex_hull();
                 Ok(GeoValue::Mesh(out))
             }
             GeoNodeOp::Triangulate { input } => {
-                let mut out = self.get_cached(*input)?.clone().into_mesh();
+                let mut out = self.get_cached(*input)?.clone_mesh();
                 let _ = out.triangulate_faces(TriangulateMethod::Beauty);
                 Ok(GeoValue::Mesh(out))
             }
             GeoNodeOp::Solidify { input, thickness, offset } => {
-                let mut out = self.get_cached(*input)?.clone().into_mesh();
+                let mut out = self.get_cached(*input)?.clone_mesh();
                 let _ = out.solidify(*thickness, *offset);
                 Ok(GeoValue::Mesh(out))
             }
             GeoNodeOp::FlipFaces { input } => {
-                let mut out = self.get_cached(*input)?.clone().into_mesh();
+                let mut out = self.get_cached(*input)?.clone_mesh();
                 let _ = out.flip_normals();
                 Ok(GeoValue::Mesh(out))
             }
@@ -483,7 +495,7 @@ impl GeoNodeGraph {
                 let tz = translate[2];
                 match self.get_cached(*input)? {
                     GeoValue::Mesh(m) => {
-                        let mut out = m.clone();
+                        let mut out = m.bare_copy();
                         let vc = out.geom.vertex_count();
                         let px_p = out.geom.px.as_mut_ptr() as usize;
                         let py_p = out.geom.py.as_mut_ptr() as usize;
@@ -545,7 +557,7 @@ impl GeoNodeGraph {
                 }
             }
             GeoNodeOp::SetPositionOffset { input, offset } => {
-                let mut out = self.get_cached(*input)?.clone().into_mesh();
+                let mut out = self.get_cached(*input)?.clone_mesh();
                 let vc = out.geom.vertex_count();
                 let (ox, oy, oz) = (offset[0], offset[1], offset[2]);
                 let px_p = out.geom.px.as_mut_ptr() as usize;
@@ -565,7 +577,7 @@ impl GeoNodeGraph {
                 Ok(GeoValue::Mesh(out))
             }
             GeoNodeOp::SetPositionNoise { input, scale, amplitude, octaves, seed, along_normal } => {
-                let mut out = self.get_cached(*input)?.clone().into_mesh();
+                let mut out = self.get_cached(*input)?.clone_mesh();
                 if *along_normal {
                     out.geom.recompute_normals_full();
                 }
@@ -633,7 +645,7 @@ impl GeoNodeGraph {
                 }
             }
             GeoNodeOp::Boolean { a, b, op } => {
-                let mut ma = self.get_cached(*a)?.clone().into_mesh();
+                let mut ma = self.get_cached(*a)?.clone_mesh();
                 let mut empty = None;
                 let mb = self.cached_mesh_or_empty(*b, &mut empty)?;
                 let _ = mesh_boolean(
@@ -649,7 +661,7 @@ impl GeoNodeGraph {
                 Ok(GeoValue::Mesh(ma))
             }
             GeoNodeOp::SubdivideMesh { input, levels } => {
-                let mut out = self.get_cached(*input)?.clone().into_mesh();
+                let mut out = self.get_cached(*input)?.clone_mesh();
                 let lv = (*levels).min(4);
                 if lv > 0 {
                     let _ = out.subdivide_catmull_clark(lv);
@@ -657,7 +669,7 @@ impl GeoNodeGraph {
                 Ok(GeoValue::Mesh(out))
             }
             GeoNodeOp::ExtrudeMesh { input, offset } => {
-                let mut out = self.get_cached(*input)?.clone().into_mesh();
+                let mut out = self.get_cached(*input)?.clone_mesh();
                 out.ensure_topology();
                 let f_cnt = out.topo.as_ref().map(|t| t.face_alive.len()).unwrap_or(0);
                 out.attrs.face_select = crate::bitset::BitSet::filled(f_cnt, true);
@@ -665,7 +677,7 @@ impl GeoNodeGraph {
                 Ok(GeoValue::Mesh(out))
             }
             GeoNodeOp::VoxelRemesh { input, voxel_size, smooth_iters, follow_uvs } => {
-                let mut out = self.get_cached(*input)?.clone().into_mesh();
+                let mut out = self.get_cached(*input)?.clone_mesh();
                 let (voxel_size, smooth_iters) = (voxel_size.max(1e-3), (*smooth_iters).min(16));
                 if *follow_uvs {
                     out.voxel_remesh_following_uvs(voxel_size, smooth_iters);
@@ -675,12 +687,12 @@ impl GeoNodeGraph {
                 Ok(GeoValue::Mesh(out))
             }
             GeoNodeOp::MergeByDistance { input, threshold } => {
-                let mut out = self.get_cached(*input)?.clone().into_mesh();
+                let mut out = self.get_cached(*input)?.clone_mesh();
                 let _ = out.merge_vertices_by_distance(threshold.max(1e-6));
                 Ok(GeoValue::Mesh(out))
             }
             GeoNodeOp::SetShadeSmooth { input, smooth } => {
-                let mut out = self.get_cached(*input)?.clone().into_mesh();
+                let mut out = self.get_cached(*input)?.clone_mesh();
                 let _ = shade_faces(&mut out, *smooth);
                 Ok(GeoValue::Mesh(out))
             }
@@ -819,8 +831,7 @@ fn join_meshes(meshes: &[&Mesh]) -> Mesh {
     let total_v: usize = meshes.iter().map(|m| m.geom.vertex_count()).sum();
     let total_t: usize = meshes.iter().map(|m| m.geom.tri_count()).sum();
     let mut geom = GeometryStore::with_capacity(total_v, total_t);
-    let mut uvs: Vec<[f32; 2]> = Vec::with_capacity(total_v);
-    let mut any_uv = false;
+    let mut uvs: Vec<[f32; 2]> = Vec::new();
     for m in meshes {
         let base = geom.vertex_count() as u32;
         let vc = m.geom.vertex_count();
@@ -833,25 +844,24 @@ fn join_meshes(meshes: &[&Mesh]) -> Mesh {
         for &idx in &m.geom.tri_indices {
             geom.tri_indices.push(idx + base);
         }
-        if let Some(AttrColumn::Vec2(uv_col)) = m.attrs.get(AttrDomain::Vertex, semantic::UV0) {
-            if uv_col.len() == vc {
-                any_uv = true;
-                uvs.extend_from_slice(uv_col);
-                continue;
+        if let Some(AttrColumn::Vec2(uv_col)) = m.attrs.get(AttrDomain::Vertex, semantic::UV0)
+            && uv_col.len() == vc
+        {
+            if uvs.is_empty() {
+                uvs.reserve(total_v);
+                uvs.resize(base as usize, [0.0, 0.0]);
             }
+            uvs.extend_from_slice(uv_col);
+        } else if !uvs.is_empty() {
+            uvs.resize(uvs.len() + vc, [0.0, 0.0]);
         }
-        uvs.resize(uvs.len() + vc, [0.0, 0.0]);
     }
     let tc = geom.tri_count();
     geom.tri_to_face = (0..tc as u32).collect();
     geom.recompute_aabb();
     let mut out = Mesh::from_parts("JoinedGeometry", geom, None);
-    if any_uv {
-        if let AttrColumn::Vec2(col) =
-            out.attrs.ensure_column(AttrDomain::Vertex, semantic::UV0, AttrType::Vec2, total_v)
-        {
-            *col = uvs;
-        }
+    if !uvs.is_empty() {
+        out.attrs.set_column(AttrDomain::Vertex, semantic::UV0, AttrColumn::Vec2(uvs));
     }
     out
 }
@@ -924,9 +934,10 @@ fn distribute_points_on_faces(src: &Mesh, count: u32, min_distance: f32, seed: u
     let use_poisson = min_distance > 1e-5;
     let inv_cell = 1.0 / min_distance.max(1e-4);
     let min_d2 = min_distance * min_distance;
-    let mut grid: DetHashMap<(i32, i32, i32), Vec<usize>> = DetHashMap::default();
-    let max_attempts = if use_poisson { (count as usize).saturating_mul(12).min(500_000) } else { count as usize };
     let cap = count as usize;
+    let mut grid: DetHashMap<(i32, i32, i32), Vec<usize>> =
+        DetHashMap::with_capacity_and_hasher(if use_poisson { cap } else { 0 }, Default::default());
+    let max_attempts = if use_poisson { (count as usize).saturating_mul(12).min(500_000) } else { count as usize };
     pc.positions.reserve(cap);
     pc.normals.reserve(cap);
     pc.rotations.reserve(cap);

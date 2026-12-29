@@ -137,10 +137,6 @@ impl<'a> Charts<'a> {
         faces.iter().map(|&f| self.data.face_area[f]).sum()
     }
 
-    fn share(&self, faces: &[usize]) -> f32 {
-        self.area(faces) / self.total_area.max(f32::MIN_POSITIVE)
-    }
-
     /// Cuts every piece that would unwrap badly, and opens the others into disks. The seams that are `kept` are
     /// there already, and mark out pieces that are only cut if they need it badly.
     pub fn cut(&self, is_seam: &mut [bool], kept: &[bool], scratch: &mut SeamScratch) {
@@ -301,15 +297,17 @@ impl<'a> Charts<'a> {
                 piece_of[f] = id as u32;
             }
         }
+        let mut piece_areas: Vec<f32> = pieces.iter().map(|p| self.area(p)).collect();
+        let inv_total_area = 1.0 / self.total_area.max(f32::MIN_POSITIVE);
         let mut order: Vec<usize> = (0..pieces.len()).collect();
-        order.sort_by(|&a, &b| self.area(&pieces[a]).total_cmp(&self.area(&pieces[b])));
+        order.sort_by(|&a, &b| piece_areas[a].total_cmp(&piece_areas[b]));
         let mut waiting: VecDeque<usize> = order.into();
         let mut refused: DetHashSet<(usize, usize)> = DetHashSet::default();
         while let Some(id) = waiting.pop_front() {
             if pieces[id].is_empty() {
                 continue;
             }
-            let speck = self.share(&pieces[id]) < SPECK_SHARE;
+            let speck = piece_areas[id] * inv_total_area < SPECK_SHARE;
             // How long the border to each neighbour is, and how much of it is a crease that has to stay.
             let mut borders: DetHashMap<usize, (f32, f32, Vec<u32>)> = DetHashMap::default();
             for &f in &pieces[id] {
@@ -349,6 +347,8 @@ impl<'a> Charts<'a> {
                         piece_of[f] = other as u32;
                     }
                     pieces[id].clear();
+                    piece_areas[other] += piece_areas[id];
+                    piece_areas[id] = 0.0;
                     pieces[other] = joined;
                     refused.retain(|&(a, b)| a != other && b != other);
                     waiting.push_back(other);
@@ -647,39 +647,47 @@ impl FaceGraph {
     fn absorb_strays(&self, areas: &[f32], label: &mut [u32]) {
         let mut seen = vec![false; label.len()];
         let mut around: Vec<(u32, f32)> = Vec::with_capacity(8);
+        let mut comp_faces: Vec<u32> = Vec::with_capacity(label.len());
+        let mut comp_spans: Vec<(usize, usize, f32)> = Vec::new();
+        let mut largest: DetHashMap<u32, f32> = DetHashMap::default();
         for _ in 0..3 {
             seen.fill(false);
-            let mut largest: DetHashMap<u32, f32> = DetHashMap::default();
-            let mut parts: Vec<(f32, Vec<u32>)> = Vec::new();
+            largest.clear();
+            comp_faces.clear();
+            comp_spans.clear();
             for start in 0..label.len() {
                 if std::mem::replace(&mut seen[start], true) {
                     continue;
                 }
-                let mut part = vec![start as u32];
-                let mut at = 0;
-                while at < part.len() {
-                    let f = part[at];
+                let begin = comp_faces.len();
+                comp_faces.push(start as u32);
+                let mut at = begin;
+                let mut area = 0.0f32;
+                let lbl = label[start];
+                while at < comp_faces.len() {
+                    let f = comp_faces[at];
                     at += 1;
+                    area += areas[f as usize];
                     for &link in self.links(f) {
                         let other = self.across(link, f);
-                        if label[other as usize] == label[f as usize] && !std::mem::replace(&mut seen[other as usize], true) {
-                            part.push(other);
+                        if label[other as usize] == lbl && !std::mem::replace(&mut seen[other as usize], true) {
+                            comp_faces.push(other);
                         }
                     }
                 }
-                let area = part.iter().map(|&f| areas[f as usize]).sum();
-                let most = largest.entry(label[start]).or_default();
+                let most = largest.entry(lbl).or_default();
                 *most = most.max(area);
-                parts.push((area, part));
+                comp_spans.push((begin, comp_faces.len(), area));
             }
             let mut moved = false;
-            for (area, part) in parts {
+            for &(begin, end, area) in &comp_spans {
+                let part = &comp_faces[begin..end];
                 let own = label[part[0] as usize];
                 if area >= largest[&own] * 0.1 {
                     continue;
                 }
                 around.clear();
-                for &f in &part {
+                for &f in part {
                     for &link in self.links(f) {
                         let other = label[self.across(link, f) as usize];
                         if other != own {
@@ -812,38 +820,47 @@ impl FaceGraph {
     /// Gives parts that are too small to stand on their own to the side around them.
     fn drop_small_parts(&self, data: &MeshSeamData, faces: &[usize], mut side: Vec<bool>, least: f32) -> Vec<bool> {
         let mut seen = vec![false; faces.len()];
+        let mut comp_faces: Vec<u32> = Vec::with_capacity(faces.len());
+        let mut comp_spans: Vec<(usize, usize, f32)> = Vec::new();
         for _ in 0..4 {
             seen.fill(false);
-            let mut parts: Vec<(f32, Vec<u32>)> = Vec::new();
+            comp_faces.clear();
+            comp_spans.clear();
             for start in 0..faces.len() {
                 if std::mem::replace(&mut seen[start], true) {
                     continue;
                 }
-                let mut part = vec![start as u32];
-                let mut at = 0;
-                while at < part.len() {
-                    let f = part[at];
+                let begin = comp_faces.len();
+                comp_faces.push(start as u32);
+                let mut at = begin;
+                let mut area = 0.0f32;
+                let side_s = side[start];
+                while at < comp_faces.len() {
+                    let f = comp_faces[at];
                     at += 1;
+                    area += data.face_area[faces[f as usize]];
                     for &link in self.links(f) {
                         let (a, b, _, _) = self.edges[link as usize];
                         let other = if a == f { b } else { a };
-                        if side[other as usize] == side[f as usize] && !std::mem::replace(&mut seen[other as usize], true) {
-                            part.push(other);
+                        if side[other as usize] == side_s && !std::mem::replace(&mut seen[other as usize], true) {
+                            comp_faces.push(other);
                         }
                     }
                 }
-                parts.push((part.iter().map(|&f| data.face_area[faces[f as usize]]).sum(), part));
+                comp_spans.push((begin, comp_faces.len(), area));
             }
-            if parts.len() < 2 {
+            if comp_spans.len() < 2 {
                 break;
             }
-            let smallest = parts.iter().min_by(|a, b| a.0.total_cmp(&b.0)).map_or(0.0, |part| part.0);
+            let smallest = comp_spans.iter().map(|&(_, _, a)| a).fold(f32::INFINITY, f32::min);
             if smallest >= least {
                 break;
             }
-            for (_, part) in parts.iter().filter(|part| part.0 < least) {
-                for &f in part {
-                    side[f as usize] = !side[f as usize];
+            for &(begin, end, area) in &comp_spans {
+                if area < least {
+                    for &f in &comp_faces[begin..end] {
+                        side[f as usize] = !side[f as usize];
+                    }
                 }
             }
         }
@@ -1166,7 +1183,7 @@ pub(crate) fn straighten(charts: &Charts, is_seam: &mut [bool], is_fixed: &[bool
     }
 
     let arc_length = ((data.face_count() as f32).sqrt() * 0.35).max(8.0) as usize;
-    let mut router = Router { charts, edges_starts: &edges_starts, edges_flat: &edges_flat, near: DetHashMap::default() };
+    let mut router = Router::new(charts, &edges_starts, &edges_flat);
     for (verts, edges) in chains {
         let closed = verts.first() == verts.last();
         if edges.len() < if closed { 9 } else { 3 } {
@@ -1199,28 +1216,108 @@ fn chain_vertices(data: &MeshSeamData, start: u32, edges: &[u32]) -> Vec<u32> {
     out
 }
 
+#[inline]
+fn bump_gen(epoch: &mut u32, stamps: &mut [u32]) -> u32 {
+    *epoch = epoch.wrapping_add(1);
+    if *epoch == 0 {
+        stamps.fill(0);
+        *epoch = 1;
+    }
+    *epoch
+}
+
 struct Router<'a> {
     charts: &'a Charts<'a>,
     edges_starts: &'a [u32],
     edges_flat: &'a [u32],
-    near: DetHashMap<u32, u32>,
+    near_stamp: Vec<u32>,
+    near_depth: Vec<u32>,
+    near_gen: u32,
+    best_stamp: Vec<u32>,
+    best_cost: Vec<f32>,
+    best_prev: Vec<u32>,
+    route_gen: u32,
+    vert_seen_stamp: Vec<u32>,
+    vert_seen_gen: u32,
+    edge_stamp: Vec<u32>,
+    edge_bits: Vec<u8>,
+    edge_gen: u32,
+    face_swept_stamp: Vec<u32>,
+    face_swept_plain: Vec<bool>,
+    face_swept_gen: u32,
+    face_seen_stamp: Vec<u32>,
+    face_seen_gen: u32,
+    ring: Vec<u32>,
+    wider: Vec<u32>,
+    heap: BinaryHeap<Reached>,
+    changed_edges: Vec<u32>,
+    part_stack: Vec<u32>,
+    seen_faces: Vec<u32>,
 }
 
-impl Router<'_> {
-    #[inline]
-    fn edges_at(&self, v: u32) -> &[u32] {
-        let vu = v as usize;
-        &self.edges_flat[self.edges_starts[vu] as usize..self.edges_starts[vu + 1] as usize]
+impl<'a> Router<'a> {
+    fn new(charts: &'a Charts<'a>, edges_starts: &'a [u32], edges_flat: &'a [u32]) -> Self {
+        Self {
+            charts,
+            edges_starts,
+            edges_flat,
+            near_stamp: Vec::new(),
+            near_depth: Vec::new(),
+            near_gen: 0,
+            best_stamp: Vec::new(),
+            best_cost: Vec::new(),
+            best_prev: Vec::new(),
+            route_gen: 0,
+            vert_seen_stamp: Vec::new(),
+            vert_seen_gen: 0,
+            edge_stamp: Vec::new(),
+            edge_bits: Vec::new(),
+            edge_gen: 0,
+            face_swept_stamp: Vec::new(),
+            face_swept_plain: Vec::new(),
+            face_swept_gen: 0,
+            face_seen_stamp: Vec::new(),
+            face_seen_gen: 0,
+            ring: Vec::new(),
+            wider: Vec::new(),
+            heap: BinaryHeap::new(),
+            changed_edges: Vec::new(),
+            part_stack: Vec::new(),
+            seen_faces: Vec::new(),
+        }
     }
+
+    fn ensure_route_buffers(&mut self, edge_count: usize) {
+        let vc = self.charts.data.is_bnd_vert.len();
+        if self.near_stamp.len() != vc {
+            self.near_stamp.resize(vc, 0);
+            self.near_depth.resize(vc, 0);
+            self.vert_seen_stamp.resize(vc, 0);
+        }
+        let states = edge_count * 2;
+        if self.best_stamp.len() != states {
+            self.best_stamp.resize(states, 0);
+            self.best_cost.resize(states, 0.0);
+            self.best_prev.resize(states, u32::MAX);
+        }
+    }
+
+    fn ensure_sweep_buffers(&mut self, edge_count: usize) {
+        if self.edge_stamp.len() != edge_count {
+            self.edge_stamp.resize(edge_count, 0);
+            self.edge_bits.resize(edge_count, 0);
+        }
+        let fc = self.charts.data.face_count();
+        if self.face_swept_stamp.len() != fc {
+            self.face_swept_stamp.resize(fc, 0);
+            self.face_swept_plain.resize(fc, false);
+            self.face_seen_stamp.resize(fc, 0);
+        }
+    }
+
     fn at(&self, v: u32) -> [f32; 3] {
         let (g, v) = (self.charts.geom, v as usize);
         [g.px[v], g.py[v], g.pz[v]]
-    }
-
-    fn turn(&self, from: u32, mid: u32, to: u32) -> f32 {
-        let (a, b) = (sub(self.at(mid), self.at(from)), sub(self.at(to), self.at(mid)));
-        let cos = dot(a, b) / (dot(a, a) * dot(b, b)).sqrt().max(1e-20);
-        (1.0 - cos).max(0.0)
     }
 
     /// Draws a chain of edges anew in so many arcs of one length each, and notes which vertices it takes.
@@ -1235,9 +1332,15 @@ impl Router<'_> {
             }
             let old = &edges[from..to];
             set(is_seam, old, false);
-            let found = self.route(&verts[from..=to], old, is_seam, on_seam).filter(|new| {
-                self.stays_close(&verts[from..=to], &chain_vertices(data, verts[from], new)) && self.sweeps_nothing(old, new, is_seam)
-            });
+            let found = match self.route(&verts[from..=to], old, is_seam, on_seam) {
+                Some(new)
+                    if self.stays_close(&verts[from..=to], &chain_vertices(data, verts[from], &new))
+                        && self.sweeps_nothing(old, &new, is_seam) =>
+                {
+                    Some(new)
+                }
+                _ => None,
+            };
             let drawn = found.as_deref().unwrap_or(old);
             set(is_seam, drawn, true);
             for pair in chain_vertices(data, verts[from], drawn).windows(2) {
@@ -1250,42 +1353,114 @@ impl Router<'_> {
 
     /// Whether no old vertex is far from the new way, as the tip of a finger would be that got skipped.
     fn stays_close(&self, old: &[u32], new: &[u32]) -> bool {
-        let far = |a: u32, b: u32| {
-            let way = sub(self.at(a), self.at(b));
+        if old.is_empty() {
+            return true;
+        }
+        if new.is_empty() {
+            return false;
+        }
+        let dist2 = |a: [f32; 3], b: [f32; 3]| {
+            let way = sub(a, b);
             dot(way, way)
         };
-        let length: f32 = old.windows(2).map(|pair| far(pair[0], pair[1]).sqrt()).sum();
-        let mean = length / (old.len() - 1) as f32;
+        let new_pts: Vec<[f32; 3]> = new.iter().map(|&w| self.at(w)).collect();
+        let mut length = 0.0f32;
+        let mut prev_p = self.at(old[0]);
+        for &v in &old[1..] {
+            let cur_p = self.at(v);
+            length += dist2(prev_p, cur_p).sqrt();
+            prev_p = cur_p;
+        }
+        let mean = length / (old.len().saturating_sub(1).max(1)) as f32;
         let most = (length * 0.08).max(mean * 1.6);
-        old.iter().all(|&v| new.iter().any(|&w| far(v, w) <= most * most))
+        let most2 = most * most;
+        let n_old = old.len();
+        let n_new = new_pts.len();
+        for (i, &v) in old.iter().enumerate() {
+            let vp = self.at(v);
+            // Probe outward from the proportional index along `new_pts` (hits in O(1) for aligned arcs).
+            let j0 = (i * n_new / n_old).min(n_new - 1);
+            if dist2(vp, new_pts[j0]) <= most2 {
+                continue;
+            }
+            let mut found = false;
+            let mut step = 1usize;
+            while j0 >= step || j0 + step < n_new {
+                if j0 >= step && dist2(vp, new_pts[j0 - step]) <= most2 {
+                    found = true;
+                    break;
+                }
+                if j0 + step < n_new && dist2(vp, new_pts[j0 + step]) <= most2 {
+                    found = true;
+                    break;
+                }
+                step += 1;
+            }
+            if !found {
+                return false;
+            }
+        }
+        true
     }
 
     /// Whether only plain faces lie between the old and the new way, so that both part the same things. The new
     /// one could otherwise run along the other side of an arm or a leg.
-    fn sweeps_nothing(&self, old: &[u32], new: &[u32], is_seam: &[bool]) -> bool {
+    fn sweeps_nothing(&mut self, old: &[u32], new: &[u32], is_seam: &[bool]) -> bool {
+        self.ensure_sweep_buffers(is_seam.len());
         let data = self.charts.data;
-        let (was, is): (DetHashSet<u32>, DetHashSet<u32>) = (old.iter().copied().collect(), new.iter().copied().collect());
-        let changed: DetHashSet<u32> = was.symmetric_difference(&is).copied().collect();
-        let mut swept: DetHashMap<u32, bool> = DetHashMap::default();
+        let eg = bump_gen(&mut self.edge_gen, &mut self.edge_stamp);
+        for &e in old {
+            let eu = e as usize;
+            if self.edge_stamp[eu] != eg {
+                self.edge_stamp[eu] = eg;
+                self.edge_bits[eu] = 1;
+            } else {
+                self.edge_bits[eu] |= 1;
+            }
+        }
+        for &e in new {
+            let eu = e as usize;
+            if self.edge_stamp[eu] != eg {
+                self.edge_stamp[eu] = eg;
+                self.edge_bits[eu] = 2;
+            } else {
+                self.edge_bits[eu] |= 2;
+            }
+        }
+        self.changed_edges.clear();
+        for &e in old.iter().chain(new.iter()) {
+            let eu = e as usize;
+            if self.edge_bits[eu] == 1 || self.edge_bits[eu] == 2 {
+                self.edge_bits[eu] |= 4;
+                self.changed_edges.push(e);
+            }
+        }
+        let fsg = bump_gen(&mut self.face_swept_gen, &mut self.face_swept_stamp);
+        let ng = self.near_gen;
         let length: f32 = old.iter().map(|&e| data.edge_length[e as usize]).sum();
         let most = length * length * (0.03 + 1.0 / old.len() as f32);
-        let mut area = 0.0;
-        for &e in &changed {
-            let mut sides = 0;
+        let mut area = 0.0f32;
+        for ci in 0..self.changed_edges.len() {
+            let e = self.changed_edges[ci];
+            let mut sides = 0u32;
             for f in data.edge_faces[e as usize] {
-                if let Some(&known) = swept.get(&f) {
-                    sides += u32::from(known);
+                if self.face_swept_stamp[f as usize] == fsg {
+                    sides += u32::from(self.face_swept_plain[f as usize]);
                     continue;
                 }
-                let mut part = vec![f];
-                let mut seen: DetHashSet<u32> = DetHashSet::default();
-                seen.insert(f);
+                let fseen = bump_gen(&mut self.face_seen_gen, &mut self.face_seen_stamp);
+                self.part_stack.clear();
+                self.part_stack.push(f);
+                self.seen_faces.clear();
+                self.seen_faces.push(f);
+                self.face_seen_stamp[f as usize] = fseen;
                 let mut plain = true;
-                while let Some(f) = part.pop() {
-                    for &e in data.face_edges_slice(f as usize) {
-                        let eu = e as usize;
-                        plain &= self.near.contains_key(&data.edge_v0[eu]) && self.near.contains_key(&data.edge_v1[eu]);
-                        if changed.contains(&e) {
+                while let Some(cur_f) = self.part_stack.pop() {
+                    for &fe in data.face_edges_slice(cur_f as usize) {
+                        let eu = fe as usize;
+                        plain &= self.near_stamp[data.edge_v0[eu] as usize] == ng
+                            && self.near_stamp[data.edge_v1[eu] as usize] == ng;
+                        if self.edge_stamp[eu] == eg && (self.edge_bits[eu] & 4) != 0 {
                             continue;
                         }
                         plain &= !is_seam[eu] && data.edge_face_cnt[eu] == 2;
@@ -1293,9 +1468,11 @@ impl Router<'_> {
                             break;
                         }
                         let [f0, f1] = data.edge_faces[eu];
-                        let other = if f0 == f { f1 } else { f0 };
-                        if seen.insert(other) {
-                            part.push(other);
+                        let other = if f0 == cur_f { f1 } else { f0 };
+                        if self.face_seen_stamp[other as usize] != fseen {
+                            self.face_seen_stamp[other as usize] = fseen;
+                            self.seen_faces.push(other);
+                            self.part_stack.push(other);
                         }
                     }
                     if !plain {
@@ -1303,9 +1480,12 @@ impl Router<'_> {
                     }
                 }
                 if plain {
-                    area += seen.iter().map(|&f| data.face_area[f as usize]).sum::<f32>();
+                    area += self.seen_faces.iter().map(|&sf| data.face_area[sf as usize]).sum::<f32>();
                 }
-                swept.extend(seen.into_iter().map(|f| (f, plain)));
+                for &sf in &self.seen_faces {
+                    self.face_swept_stamp[sf as usize] = fsg;
+                    self.face_swept_plain[sf as usize] = plain;
+                }
                 sides += u32::from(plain);
             }
             if sides != 1 || area > most {
@@ -1322,56 +1502,87 @@ impl Router<'_> {
         if start == goal || old.len() < 3 {
             return None;
         }
+        self.ensure_route_buffers(is_seam.len());
         let reach = (verts.len() as u32 / 6).max(2);
-        self.near.clear();
-        let mut ring: Vec<u32> = verts.to_vec();
+        let ng = bump_gen(&mut self.near_gen, &mut self.near_stamp);
+        self.ring.clear();
+        self.ring.extend_from_slice(verts);
         for &v in verts {
-            self.near.insert(v, 0);
+            let vu = v as usize;
+            self.near_stamp[vu] = ng;
+            self.near_depth[vu] = 0;
         }
         let (edges_starts, edges_flat) = (self.edges_starts, self.edges_flat);
         for depth in 1..=reach {
-            let mut wider = Vec::new();
-            for v in ring {
+            self.wider.clear();
+            for &v in &self.ring {
                 let vu = v as usize;
                 for &e in &edges_flat[edges_starts[vu] as usize..edges_starts[vu + 1] as usize] {
                     let to = if data.edge_v0[e as usize] == v { data.edge_v1[e as usize] } else { data.edge_v0[e as usize] };
-                    if let std::collections::hash_map::Entry::Vacant(slot) = self.near.entry(to) {
-                        slot.insert(depth);
-                        wider.push(to);
+                    let tu = to as usize;
+                    if self.near_stamp[tu] != ng {
+                        self.near_stamp[tu] = ng;
+                        self.near_depth[tu] = depth;
+                        self.wider.push(to);
                     }
                 }
             }
-            ring = wider;
+            std::mem::swap(&mut self.ring, &mut self.wider);
         }
         let mean: f32 = old.iter().map(|&e| data.edge_length[e as usize]).sum::<f32>() / old.len() as f32;
+        let inv_reach_scale = 0.2 / reach as f32;
+        let turn_scale = TURN_COST * mean;
 
         // A state is an edge and the way it is walked, so that turns can be counted.
         let ends = |state: u32| {
             let e = (state >> 1) as usize;
             if state & 1 == 0 { (data.edge_v0[e], data.edge_v1[e]) } else { (data.edge_v1[e], data.edge_v0[e]) }
         };
-        let mut best: DetHashMap<u32, (f32, u32)> = DetHashMap::default();
-        let mut heap = BinaryHeap::new();
-        let step = |v: u32| {
-            self.edges_at(v).iter().filter_map(move |&e| {
-                let eu = e as usize;
-                let (to, state) = if data.edge_v0[eu] == v { (data.edge_v1[eu], e * 2) } else { (data.edge_v0[eu], e * 2 + 1) };
-                (data.edge_face_cnt[eu] == 2 && !is_seam[eu]).then_some((to, state))
-            })
+        let rg = bump_gen(&mut self.route_gen, &mut self.best_stamp);
+        self.heap.clear();
+        let near_stamp = &self.near_stamp;
+        let near_depth = &self.near_depth;
+        let open = |to: u32| {
+            let tu = to as usize;
+            to == goal || (near_stamp[tu] == ng && on_seam[tu] == 0 && !data.is_bnd_vert[tu])
         };
-        let open = |to: u32| to == goal || (self.near.contains_key(&to) && on_seam[to as usize] == 0 && !data.is_bnd_vert[to as usize]);
         let price = |state: u32, to: u32| {
             let e = (state >> 1) as usize;
-            data.edge_border_cost[e] * (1.0 + 0.2 * self.near.get(&to).copied().unwrap_or(0) as f32 / reach as f32)
+            let tu = to as usize;
+            let d = if near_stamp[tu] == ng { near_depth[tu] } else { 0 };
+            data.edge_border_cost[e] * (1.0 + d as f32 * inv_reach_scale)
         };
-        for (to, state) in step(start).filter(|&(to, _)| open(to)) {
-            let cost = price(state, to);
-            best.insert(state, (cost, u32::MAX));
-            heap.push(Reached { cost, state });
+        {
+            let su = start as usize;
+            for &e in &edges_flat[edges_starts[su] as usize..edges_starts[su + 1] as usize] {
+                let eu = e as usize;
+                if data.edge_face_cnt[eu] != 2 || is_seam[eu] {
+                    continue;
+                }
+                let (to, state) = if data.edge_v0[eu] == start { (data.edge_v1[eu], e * 2) } else { (data.edge_v0[eu], e * 2 + 1) };
+                if !open(to) {
+                    continue;
+                }
+                let cost = price(state, to);
+                let st = state as usize;
+                self.best_stamp[st] = rg;
+                self.best_cost[st] = cost;
+                self.best_prev[st] = u32::MAX;
+                self.heap.push(Reached { cost, state });
+            }
         }
+        let geom = self.charts.geom;
+        let turn_at = |from: u32, mid: u32, to: u32| -> f32 {
+            let (fu, mu, tu) = (from as usize, mid as usize, to as usize);
+            let a = [geom.px[mu] - geom.px[fu], geom.py[mu] - geom.py[fu], geom.pz[mu] - geom.pz[fu]];
+            let b = [geom.px[tu] - geom.px[mu], geom.py[tu] - geom.py[mu], geom.pz[tu] - geom.pz[mu]];
+            let cos = dot(a, b) / (dot(a, a) * dot(b, b)).sqrt().max(1e-20);
+            (1.0 - cos).max(0.0)
+        };
         let mut last = None;
-        while let Some(Reached { cost, state }) = heap.pop() {
-            if best.get(&state).is_some_and(|b| b.0 < cost) {
+        while let Some(Reached { cost, state }) = self.heap.pop() {
+            let st = state as usize;
+            if self.best_stamp[st] == rg && self.best_cost[st] < cost {
                 continue;
             }
             let (from, mid) = ends(state);
@@ -1379,25 +1590,39 @@ impl Router<'_> {
                 last = Some(state);
                 break;
             }
-            for (to, next) in step(mid).filter(|&(to, _)| to != from && open(to)) {
-                let turned = cost + price(next, to) + TURN_COST * mean * self.turn(from, mid, to);
-                if best.get(&next).is_none_or(|b| turned < b.0) {
-                    best.insert(next, (turned, state));
-                    heap.push(Reached { cost: turned, state: next });
+            let mu = mid as usize;
+            for &e in &edges_flat[edges_starts[mu] as usize..edges_starts[mu + 1] as usize] {
+                let eu = e as usize;
+                if data.edge_face_cnt[eu] != 2 || is_seam[eu] {
+                    continue;
+                }
+                let (to, next) = if data.edge_v0[eu] == mid { (data.edge_v1[eu], e * 2) } else { (data.edge_v0[eu], e * 2 + 1) };
+                if to == from || !open(to) {
+                    continue;
+                }
+                let turned = cost + price(next, to) + turn_scale * turn_at(from, mid, to);
+                let nxt = next as usize;
+                if self.best_stamp[nxt] != rg || turned < self.best_cost[nxt] {
+                    self.best_stamp[nxt] = rg;
+                    self.best_cost[nxt] = turned;
+                    self.best_prev[nxt] = state;
+                    self.heap.push(Reached { cost: turned, state: next });
                 }
             }
         }
-        let mut path = Vec::new();
-        let mut seen: DetHashSet<u32> = DetHashSet::default();
-        seen.insert(start);
         let mut state = last?;
+        let mut path = Vec::new();
+        let vsg = bump_gen(&mut self.vert_seen_gen, &mut self.vert_seen_stamp);
+        self.vert_seen_stamp[start as usize] = vsg;
         while state != u32::MAX {
             // A way that crosses itself would cut off a piece of its own.
-            if !seen.insert(ends(state).1) {
+            let v = ends(state).1 as usize;
+            if self.vert_seen_stamp[v] == vsg {
                 return None;
             }
+            self.vert_seen_stamp[v] = vsg;
             path.push(state >> 1);
-            state = best[&state].1;
+            state = self.best_prev[state as usize];
         }
         path.reverse();
         Some(path)

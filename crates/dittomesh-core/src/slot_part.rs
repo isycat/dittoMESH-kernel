@@ -95,13 +95,14 @@ fn has_uvs(attrs: &AttributeStore) -> bool {
 
 /// These triangles with all vertices and the faces they had, and the attributes that paint reads.
 fn keep(geom: &GeometryStore, topo: Option<&HalfEdgeMesh>, attrs: &AttributeStore, triangles: &[u32]) -> (GeometryStore, AttributeStore) {
+    use crate::geometry::copy_on_all_cores as copy;
     let part = GeometryStore {
-        px: geom.px.clone(),
-        py: geom.py.clone(),
-        pz: geom.pz.clone(),
-        nx: geom.nx.clone(),
-        ny: geom.ny.clone(),
-        nz: geom.nz.clone(),
+        px: copy(&geom.px),
+        py: copy(&geom.py),
+        pz: copy(&geom.pz),
+        nx: copy(&geom.nx),
+        ny: copy(&geom.ny),
+        nz: copy(&geom.nz),
         tri_indices: pick(&geom.tri_indices, triangles),
         tri_to_face: triangles.iter().map(|&t| geom.tri_to_face.get(t as usize).copied().unwrap_or(t)).collect(),
         moonshine_vertices: Vec::new(),
@@ -121,8 +122,14 @@ fn keep(geom: &GeometryStore, topo: Option<&HalfEdgeMesh>, attrs: &AttributeStor
         }
     }
     if has_uvs(attrs) {
-        let uvs = triangle_uvs(geom, topo, attrs);
-        kept.set_column(AttrDomain::Corner, semantic::UV0, AttrColumn::Vec2(pick(&uvs, triangles)));
+        let picked = match attrs.uv0_corner().filter(|u| u.len() == geom.tri_indices.len()) {
+            Some(cuv) => pick(cuv, triangles),
+            None => {
+                let uvs = triangle_uvs(geom, topo, attrs);
+                pick(&uvs, triangles)
+            }
+        };
+        kept.set_column(AttrDomain::Corner, semantic::UV0, AttrColumn::Vec2(picked));
     }
     (part, kept)
 }
@@ -142,7 +149,7 @@ impl SlotPart {
         let triangles = triangles_of(&mesh.geom, &mesh.attrs, slot);
         let (geom, mut attrs) = keep(&mesh.geom, mesh.topo.as_ref(), &mesh.attrs, &triangles);
         if let Some(corners) = mesh.corner_colors() {
-            attrs.columns.remove(&(AttrDomain::Vertex, semantic::COLOR0.to_string()));
+            attrs.remove(AttrDomain::Vertex, semantic::COLOR0);
             attrs.set_column(AttrDomain::Corner, semantic::COLOR0, AttrColumn::Vec4(pick(&corners, &triangles)));
         }
         let mut part = Mesh::from_parts(mesh.name.clone(), geom, None);
@@ -196,9 +203,14 @@ impl Mesh {
         let length = dir.iter().map(|c| c * c).sum::<f32>().sqrt();
         let extent = self.geom.aabb.extent();
         let reach = front.t + REACH * extent.iter().map(|c| c * c).sum::<f32>().sqrt();
-        let ray = (origin, dir.map(|c| c / length), reach.min(t_max));
+        let max_t = reach.min(t_max);
+        let ray = (origin, dir.map(|c| c / length), max_t);
         // Of surfaces in the same place the hits name only one, so the triangles themselves are asked.
-        let reached = triangles_of(&self.geom, &self.attrs, chosen).into_iter().any(|t| meets(&self.geom, t, ray));
+        let reached = hits.iter().any(|h| h.t <= max_t && slot_of(h.tri_index) == chosen)
+            || self
+                .ray_bvh
+                .any_ray_tri_matching(ray.0, ray.1, ray.2, |t| slot_of(t) == chosen && meets(&self.geom, t, ray))
+                .unwrap_or_else(|| triangles_of(&self.geom, &self.attrs, chosen).into_iter().any(|t| meets(&self.geom, t, ray)));
         Some(if reached { chosen } else { in_front })
     }
 }

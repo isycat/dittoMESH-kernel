@@ -713,12 +713,7 @@ pub fn sculpt_transform(
         return 0;
     }
     if let Some(u) = undo {
-        u.push(UndoEntry::FullSnapshot {
-            label: "Sculpt Transform",
-            geom: geom.clone(),
-            topo: None,
-            attrs: attrs.clone(),
-        });
+        u.push(UndoEntry::snapshot("Sculpt Transform", geom, None, attrs));
     }
 
     let alen = (rot_axis[0] * rot_axis[0] + rot_axis[1] * rot_axis[1] + rot_axis[2] * rot_axis[2]).sqrt();
@@ -954,12 +949,7 @@ pub fn mask_slice(
     fill_holes: bool,
 ) -> EditResult {
     if let Some(u) = undo {
-        u.push(UndoEntry::FullSnapshot {
-            label: if fill_holes { "Mask Slice & Fill Holes" } else { "Mask Slice" },
-            geom: geom.clone(),
-            topo: topo.clone(),
-            attrs: attrs.clone(),
-        });
+        u.push(UndoEntry::snapshot(if fill_holes { "Mask Slice & Fill Holes" } else { "Mask Slice" }, geom, topo.as_ref(), attrs));
     }
 
     let mask = attrs.get_f32(AttrDomain::Vertex, semantic::SCULPT_MASK);
@@ -1108,12 +1098,7 @@ pub fn sculpt_line_project(
     let n = [plane_normal[0] / len, plane_normal[1] / len, plane_normal[2] / len];
 
     if let Some(u) = undo {
-        u.push(UndoEntry::FullSnapshot {
-            label: "Line Project",
-            geom: geom.clone(),
-            topo: None,
-            attrs: attrs.clone(),
-        });
+        u.push(UndoEntry::snapshot("Line Project", geom, None, attrs));
     }
 
     let mask_opt = attrs.get_f32(AttrDomain::Vertex, semantic::SCULPT_MASK);
@@ -1202,12 +1187,7 @@ pub fn dyntopo_detail_flood_fill(
     max_passes: u32,
 ) -> EditResult {
     if let Some(u) = undo {
-        u.push(UndoEntry::FullSnapshot {
-            label: "Dyntopo Detail Flood Fill",
-            geom: geom.clone(),
-            topo: topo.clone(),
-            attrs: attrs.clone(),
-        });
+        u.push(UndoEntry::snapshot("Dyntopo Detail Flood Fill", geom, topo.as_ref(), attrs));
     }
     let aabb = geom.recompute_aabb();
     let center = aabb.center();

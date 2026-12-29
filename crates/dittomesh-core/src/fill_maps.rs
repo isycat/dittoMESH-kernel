@@ -28,6 +28,15 @@ pub struct PackedPbrMaps {
     pub(crate) normal: Vec<u32>,
 }
 
+pub(crate) const FILL_BASE: u8 = 1 << 0;
+pub(crate) const FILL_AO: u8 = 1 << 1;
+pub(crate) const FILL_ROUGHNESS: u8 = 1 << 2;
+pub(crate) const FILL_METALLIC: u8 = 1 << 3;
+pub(crate) const FILL_HEIGHT: u8 = 1 << 4;
+pub(crate) const FILL_EMISSIVE: u8 = 1 << 5;
+pub(crate) const FILL_NORMAL: u8 = 1 << 6;
+const FILL_AORM_ALL: u8 = FILL_AO | FILL_ROUGHNESS | FILL_METALLIC | FILL_HEIGHT;
+
 /// The planes of [`PackedPbrMaps`] with the texel that stands for nothing in each: mid grey; half
 /// height, no occlusion, half rough, no metal; no glow; straight up.
 pub(crate) type PackedPlane = (fn(&PackedPbrMaps) -> &Vec<u32>, u32);
@@ -315,7 +324,15 @@ impl PackedPbrMaps {
     }
 
     /// [`Self::sample_wrap`] for a run of texels, with the same results (including normals when present).
-    fn sample_lanes(&self, u: &Lane, v: &Lane, len: usize, out: &mut [&mut Lane; 10], normal: Option<[&mut Lane; 3]>) {
+    /// Only decodes and filters the channels selected in `channels`.
+    fn sample_lanes(&self, u: &Lane, v: &Lane, len: usize, channels: u8, out: &mut [&mut Lane; 10], normal: Option<[&mut Lane; 3]>) {
+        let want_base = (channels & FILL_BASE) != 0;
+        let want_aorm = (channels & FILL_AORM_ALL) != 0;
+        let want_emissive = (channels & FILL_EMISSIVE) != 0;
+        let want_normal = (channels & FILL_NORMAL) != 0 && normal.is_some() && !self.normal.is_empty();
+        if !want_base && !want_aorm && !want_emissive && !want_normal {
+            return;
+        }
         let n = len.min(SPAN);
         let (left, right, tx) = neighbor_lanes(u, self.width, n);
         let (top, bottom, ty) = neighbor_lanes(v, self.height, n);
@@ -329,36 +346,54 @@ impl PackedPbrMaps {
         let [r, g, b, ao, roughness, metallic, height, er, eg, eb] = out;
         let lut = srgb_to_linear();
         if exact {
-            for s in 0..n {
-                let px = self.base[tap00[s]];
-                r[s] = lut[(px >> 16 & 0xFF) as usize];
-                g[s] = lut[(px >> 8 & 0xFF) as usize];
-                b[s] = lut[(px & 0xFF) as usize];
-            }
-            if self.aorm.is_empty() {
-                [ao, roughness, metallic, height].into_iter().zip(self.aorm_at(0)).for_each(|(lane, value)| lane[..n].fill(value));
-            } else {
+            if want_base {
                 for s in 0..n {
-                    let px = self.aorm[tap00[s]];
-                    ao[s] = byte(px >> 16);
-                    roughness[s] = byte(px >> 8);
-                    metallic[s] = byte(px);
-                    height[s] = byte(px >> 24);
+                    let px = self.base[tap00[s]];
+                    r[s] = lut[(px >> 16 & 0xFF) as usize];
+                    g[s] = lut[(px >> 8 & 0xFF) as usize];
+                    b[s] = lut[(px & 0xFF) as usize];
                 }
             }
-            if self.emissive.is_empty() {
-                [er, eg, eb].into_iter().zip(self.emissive_at(0)).for_each(|(lane, value)| lane[..n].fill(value));
-            } else {
-                let glow = self.glow;
-                for s in 0..n {
-                    let px = self.emissive[tap00[s]];
-                    er[s] = byte(px >> 16) * glow;
-                    eg[s] = byte(px >> 8) * glow;
-                    eb[s] = byte(px) * glow;
+            if want_aorm {
+                if self.aorm.is_empty() {
+                    let [a0, r0, m0, h0] = self.aorm_at(0);
+                    if (channels & FILL_AO) != 0 { ao[..n].fill(a0); }
+                    if (channels & FILL_ROUGHNESS) != 0 { roughness[..n].fill(r0); }
+                    if (channels & FILL_METALLIC) != 0 { metallic[..n].fill(m0); }
+                    if (channels & FILL_HEIGHT) != 0 { height[..n].fill(h0); }
+                } else if (channels & FILL_AORM_ALL) == FILL_AORM_ALL {
+                    for s in 0..n {
+                        let px = self.aorm[tap00[s]];
+                        ao[s] = byte(px >> 16);
+                        roughness[s] = byte(px >> 8);
+                        metallic[s] = byte(px);
+                        height[s] = byte(px >> 24);
+                    }
+                } else {
+                    for s in 0..n {
+                        let px = self.aorm[tap00[s]];
+                        if (channels & FILL_AO) != 0 { ao[s] = byte(px >> 16); }
+                        if (channels & FILL_ROUGHNESS) != 0 { roughness[s] = byte(px >> 8); }
+                        if (channels & FILL_METALLIC) != 0 { metallic[s] = byte(px); }
+                        if (channels & FILL_HEIGHT) != 0 { height[s] = byte(px >> 24); }
+                    }
                 }
             }
-            if let Some([nx, ny, nz]) = normal {
-                if !self.normal.is_empty() {
+            if want_emissive {
+                if self.emissive.is_empty() {
+                    [er, eg, eb].into_iter().zip(self.emissive_at(0)).for_each(|(lane, value)| lane[..n].fill(value));
+                } else {
+                    let glow = self.glow;
+                    for s in 0..n {
+                        let px = self.emissive[tap00[s]];
+                        er[s] = byte(px >> 16) * glow;
+                        eg[s] = byte(px >> 8) * glow;
+                        eb[s] = byte(px) * glow;
+                    }
+                }
+            }
+            if want_normal {
+                if let Some([nx, ny, nz]) = normal {
                     for s in 0..n {
                         let px = self.normal[tap00[s]];
                         nx[s] = byte(px >> 16);
@@ -413,20 +448,60 @@ impl PackedPbrMaps {
                 }
             }
         }
-        lay_bilerp(&self.base, taps, &tx, &ty, n, &mut [(r, 16), (g, 8), (b, 0)], |v| lut[(v & 0xFF) as usize]);
-        if self.aorm.is_empty() {
-            [ao, roughness, metallic, height].into_iter().zip(self.aorm_at(0)).for_each(|(lane, value)| lane[..n].fill(value));
-        } else {
-            lay_bilerp(&self.aorm, taps, &tx, &ty, n, &mut [(ao, 16), (roughness, 8), (metallic, 0), (height, 24)], byte);
+        if want_base {
+            lay_bilerp(&self.base, taps, &tx, &ty, n, &mut [(r, 16), (g, 8), (b, 0)], |v| lut[(v & 0xFF) as usize]);
         }
-        if self.emissive.is_empty() {
-            [er, eg, eb].into_iter().zip(self.emissive_at(0)).for_each(|(lane, value)| lane[..n].fill(value));
-        } else {
-            let glow = self.glow;
-            lay_bilerp(&self.emissive, taps, &tx, &ty, n, &mut [(er, 16), (eg, 8), (eb, 0)], |v| byte(v) * glow);
+        if want_aorm {
+            if self.aorm.is_empty() {
+                let [a0, r0, m0, h0] = self.aorm_at(0);
+                if (channels & FILL_AO) != 0 { ao[..n].fill(a0); }
+                if (channels & FILL_ROUGHNESS) != 0 { roughness[..n].fill(r0); }
+                if (channels & FILL_METALLIC) != 0 { metallic[..n].fill(m0); }
+                if (channels & FILL_HEIGHT) != 0 { height[..n].fill(h0); }
+            } else if (channels & FILL_AORM_ALL) == FILL_AORM_ALL {
+                lay_bilerp(&self.aorm, taps, &tx, &ty, n, &mut [(ao, 16), (roughness, 8), (metallic, 0), (height, 24)], byte);
+            } else {
+                let mut t00 = [0u32; SPAN];
+                let mut t10 = [0u32; SPAN];
+                let mut t01 = [0u32; SPAN];
+                let mut t11 = [0u32; SPAN];
+                for s in 0..n {
+                    t00[s] = self.aorm[taps[0][s]];
+                    t10[s] = self.aorm[taps[1][s]];
+                    t01[s] = self.aorm[taps[2][s]];
+                    t11[s] = self.aorm[taps[3][s]];
+                }
+                for (bit, lane, sh) in [
+                    (FILL_AO, ao, 16u32),
+                    (FILL_ROUGHNESS, roughness, 8),
+                    (FILL_METALLIC, metallic, 0),
+                    (FILL_HEIGHT, height, 24),
+                ] {
+                    if (channels & bit) == 0 {
+                        continue;
+                    }
+                    for s in 0..n {
+                        let c00 = byte(t00[s] >> sh);
+                        let c10 = byte(t10[s] >> sh);
+                        let c01 = byte(t01[s] >> sh);
+                        let c11 = byte(t11[s] >> sh);
+                        let a = c00 + (c10 - c00) * tx[s];
+                        let b = c01 + (c11 - c01) * tx[s];
+                        lane[s] = a + (b - a) * ty[s];
+                    }
+                }
+            }
         }
-        if let Some([nx, ny, nz]) = normal {
-            if !self.normal.is_empty() {
+        if want_emissive {
+            if self.emissive.is_empty() {
+                [er, eg, eb].into_iter().zip(self.emissive_at(0)).for_each(|(lane, value)| lane[..n].fill(value));
+            } else {
+                let glow = self.glow;
+                lay_bilerp(&self.emissive, taps, &tx, &ty, n, &mut [(er, 16), (eg, 8), (eb, 0)], |v| byte(v) * glow);
+            }
+        }
+        if want_normal {
+            if let Some([nx, ny, nz]) = normal {
                 lay_bilerp(&self.normal, taps, &tx, &ty, n, &mut [(nx, 16), (ny, 8), (nz, 0)], byte);
             }
         }
@@ -802,9 +877,12 @@ impl FillSampler<'_> {
 
     /// Samples the `len` texels from column `x0` of row `y` on, into one lane per channel:
     /// red, green, blue, AO, roughness, metallic, height, and the glow's red, green and blue. `normal`
-    /// is left as it is by maps without normals.
-    pub fn row(&self, y: usize, x0: usize, len: usize, mut out: [&mut Lane; 10], normal: [&mut Lane; 3]) {
+    /// is left as it is by maps without normals. Only channels selected in `channels` are decoded.
+    pub fn row(&self, y: usize, x0: usize, len: usize, channels: u8, mut out: [&mut Lane; 10], normal: [&mut Lane; 3]) {
         let FillMaps::Packed(maps) = self.maps else { return };
+        if channels == 0 {
+            return;
+        }
         let place = &self.place;
         let edge_blend = place.edge_blend;
         let (tw, th) = place.tile;
@@ -834,12 +912,14 @@ impl FillSampler<'_> {
         for s in 0..len {
             (u[s], v[s]) = place.transform(u[s], v[s]);
         }
-        let has_normal = !maps.normal.is_empty();
+        let has_normal = (channels & FILL_NORMAL) != 0 && !maps.normal.is_empty();
         if edge_blend > 1e-4 && (0..len).any(|s| near_edge(u[s], edge_blend) | near_edge(v[s], edge_blend)) {
-            for s in 0..len {
-                let [[r, g, b, _], aorm, [er, eg, eb, _]] = sample_seamless(u[s], v[s], edge_blend, |u, v| maps.sample_wrap(u, v));
-                for (lane, value) in out.iter_mut().zip([r, g, b].into_iter().chain(aorm).chain([er, eg, eb])) {
-                    lane[s] = value;
+            if (channels & (FILL_BASE | FILL_AORM_ALL | FILL_EMISSIVE)) != 0 {
+                for s in 0..len {
+                    let [[r, g, b, _], aorm, [er, eg, eb, _]] = sample_seamless(u[s], v[s], edge_blend, |u, v| maps.sample_wrap(u, v));
+                    for (lane, value) in out.iter_mut().zip([r, g, b].into_iter().chain(aorm).chain([er, eg, eb])) {
+                        lane[s] = value;
+                    }
                 }
             }
             if has_normal {
@@ -849,11 +929,13 @@ impl FillSampler<'_> {
                 }
             }
         } else {
-            maps.sample_lanes(&u, &v, len, &mut out, has_normal.then_some(normal));
+            maps.sample_lanes(&u, &v, len, channels, &mut out, has_normal.then_some(normal));
         }
-        for (lane, glow) in out[7..].iter_mut().zip(self.emissive) {
-            if glow != 0.0 {
-                lane[..len].iter_mut().for_each(|value| *value += glow);
+        if (channels & FILL_EMISSIVE) != 0 {
+            for (lane, glow) in out[7..].iter_mut().zip(self.emissive) {
+                if glow != 0.0 {
+                    lane[..len].iter_mut().for_each(|value| *value += glow);
+                }
             }
         }
     }

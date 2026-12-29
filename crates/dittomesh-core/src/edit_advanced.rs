@@ -21,17 +21,12 @@ use crate::undo::{UndoEntry, UndoStack};
 fn push_undo(
     label: &'static str,
     geom: &GeometryStore,
-    topo: &Option<HalfEdgeMesh>,
+    topo: Option<&HalfEdgeMesh>,
     attrs: &AttributeStore,
     undo: Option<&mut UndoStack>,
 ) {
     if let Some(u) = undo {
-        u.push(UndoEntry::FullSnapshot {
-            label,
-            geom: geom.clone(),
-            topo: topo.clone(),
-            attrs: attrs.clone(),
-        });
+        u.push(UndoEntry::snapshot(label, geom, topo, attrs));
     }
 }
 
@@ -75,7 +70,7 @@ pub fn bevel_selected_vertices(
             tri_count: geom.tri_count() as u32,
         };
     }
-    push_undo("Bevel Vertices", geom, &Some(topo.clone()), attrs, undo);
+    push_undo("Bevel Vertices", geom, Some(topo), attrs, undo);
     let mut carry = Carry::new(geom, Some(topo), attrs);
 
     // For every `(selected_vert, neighbor_vert)` along an incident edge, create a chamfer vertex.
@@ -180,7 +175,7 @@ pub fn dissolve_selected_edges(
             tri_count: geom.tri_count() as u32,
         };
     }
-    push_undo("Dissolve Edges", geom, &Some(topo.clone()), attrs, undo);
+    push_undo("Dissolve Edges", geom, Some(topo), attrs, undo);
     let mut carry = Carry::new(geom, Some(topo), attrs);
 
     // Group faces connected across dissolved edges via union-find so dissolving a grid/ring
@@ -292,8 +287,9 @@ pub fn dissolve_selected_edges(
     let res = crate::edit_b5::compact_and_rebuild(geom, topo, attrs, pbvh, dirty, positions, keep_polys, carry);
     if old_face_smooth.is_some() {
         keep_smooth.resize(topo.total_face_slots(), 1);
-        attrs.columns.insert(
-            (crate::attr::AttrDomain::Face, "face_smooth".to_string()),
+        attrs.set_column(
+            crate::attr::AttrDomain::Face,
+            "face_smooth",
             crate::attr::AttrColumn::U32(keep_smooth),
         );
     }
@@ -344,7 +340,7 @@ pub fn fill_holes(
     undo: Option<&mut UndoStack>,
     max_sides: u32,
 ) -> EditResult {
-    push_undo("Fill Holes", geom, &Some(topo.clone()), attrs, undo);
+    push_undo("Fill Holes", geom, Some(topo), attrs, undo);
     let mut carry = Carry::new(geom, Some(topo), attrs);
     // Find directed boundary half-edges: a boundary edge has exactly 1 half-edge `v0 -> v1`,
     // so the hole cap traverses the REVERSE direction `v1 -> v0`!
@@ -426,7 +422,7 @@ pub fn knife_cut_polyline(
             tri_count: geom.tri_count() as u32,
         };
     }
-    push_undo("Knife Cut", geom, &Some(topo.clone()), attrs, undo);
+    push_undo("Knife Cut", geom, Some(topo), attrs, undo);
     for seg in points.windows(2) {
         let a = seg[0];
         let b = seg[1];
@@ -454,7 +450,7 @@ pub fn shrink_fatten(
     undo: Option<&mut UndoStack>,
     distance: f32,
 ) -> u32 {
-    push_undo("Shrink/Fatten", geom, &topo.cloned(), attrs, undo);
+    push_undo("Shrink/Fatten", geom, topo, attrs, undo);
     let vc = geom.vertex_count();
     let sel = edit::collect_selected_vertices(vc, topo, attrs);
     let count = if sel.is_empty() {
@@ -500,7 +496,7 @@ pub fn vertex_slide(
     if sel.is_empty() {
         return 0;
     }
-    push_undo("Vertex Slide", geom, &topo.cloned(), attrs, undo);
+    push_undo("Vertex Slide", geom, topo, attrs, undo);
     geom.ensure_adjacency();
     let t = factor.clamp(-1.0, 1.0);
     let mut updates = Vec::with_capacity(sel.len());
@@ -567,7 +563,7 @@ pub fn spin_extrude(
             tri_count: geom.tri_count() as u32,
         };
     }
-    push_undo("Spin Extrude", geom, &Some(topo.clone()), attrs, undo);
+    push_undo("Spin Extrude", geom, Some(topo), attrs, undo);
     let mut carry = Carry::new(geom, Some(topo), attrs);
     let alen = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt().max(1e-8);
     let ax = [axis[0] / alen, axis[1] / alen, axis[2] / alen];
@@ -637,7 +633,7 @@ pub fn duplicate_selected_faces(
             tri_count: geom.tri_count() as u32,
         };
     }
-    push_undo("Duplicate Faces", geom, &Some(topo.clone()), attrs, undo);
+    push_undo("Duplicate Faces", geom, Some(topo), attrs, undo);
     let mut carry = Carry::new(geom, Some(topo), attrs);
     let mut vmap: DetHashMap<u32, u32> = det_map_with_capacity(selected.len() * 2);
     let mut ring = Vec::with_capacity(8);

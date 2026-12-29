@@ -114,8 +114,36 @@ impl Writer<'_> {
         self.int(u32::from(value));
     }
 
+    fn ints(&mut self, values: &[u32]) {
+        #[cfg(target_endian = "little")]
+        {
+            // SAFETY: `[u32]` has no padding and little-endian wire layout matches host layout.
+            let bytes = unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), std::mem::size_of_val(values)) };
+            self.out.extend_from_slice(bytes);
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            self.out.reserve(values.len() * 4);
+            for value in values {
+                self.out.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+    }
+
     fn floats(&mut self, values: &[f32]) {
-        values.iter().for_each(|value| self.out.extend_from_slice(&value.to_le_bytes()));
+        #[cfg(target_endian = "little")]
+        {
+            // SAFETY: `[f32]` has no padding and little-endian wire layout matches host layout.
+            let bytes = unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), std::mem::size_of_val(values)) };
+            self.out.extend_from_slice(bytes);
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            self.out.reserve(values.len() * 4);
+            for value in values {
+                self.out.extend_from_slice(&value.to_le_bytes());
+            }
+        }
     }
 
     fn text(&mut self, text: &str) {
@@ -298,7 +326,7 @@ pub fn write_steps(start: f32, steps: &[Arc<LayerStep>]) -> Vec<u8> {
             StoredValues::Bits16(_) => 1,
             StoredValues::Float(_) => 2,
         };
-        [0, at as u32, picture.width, picture.height, picture.components, depth, u32::from(picture.srgb)].into_iter().for_each(|n| w.int(n));
+        w.ints(&[0, at as u32, picture.width, picture.height, picture.components, depth, u32::from(picture.srgb)]);
     }
     w.int(steps.len() as u32);
     for (at, step) in steps.iter().enumerate() {
@@ -531,7 +559,7 @@ pub fn write_amounts(runs: &[Vec<PaintAmounts>]) -> Vec<u8> {
                 w.int(0);
                 w.int(own.components as u32);
                 w.int(own.texels.len() as u32);
-                w.out.extend(own.texels.iter().flat_map(|texel| texel.to_le_bytes()));
+                w.ints(&own.texels);
                 w.floats(&own.amounts);
                 w.floats(&own.colors);
             }

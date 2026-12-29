@@ -533,13 +533,69 @@ impl HalfEdgeMesh {
         ]
     }
 
+    fn list_slices(&self) -> [&[u32]; 13] {
+        [
+            &self.vert_he,
+            &self.edge_v0,
+            &self.edge_v1,
+            &self.edge_he,
+            &self.he_origin,
+            &self.he_next,
+            &self.he_prev,
+            &self.he_face,
+            &self.he_edge,
+            &self.he_radial_next,
+            &self.he_radial_prev,
+            &self.face_first_he,
+            &self.face_vert_count,
+        ]
+    }
+
+    /// Parallel copy of the topology without the derived `edge_map` hash table (rebuilt lazily on demand),
+    /// halving undo-snapshot memory and faulting pages across all cores.
+    pub fn clone_for_undo(&self) -> Self {
+        use crate::geometry::copy_on_all_cores;
+        Self {
+            vert_count: self.vert_count,
+            vert_he: copy_on_all_cores(&self.vert_he),
+            vert_alive: self.vert_alive.clone(),
+            edge_v0: copy_on_all_cores(&self.edge_v0),
+            edge_v1: copy_on_all_cores(&self.edge_v1),
+            edge_he: copy_on_all_cores(&self.edge_he),
+            edge_alive: self.edge_alive.clone(),
+            he_origin: copy_on_all_cores(&self.he_origin),
+            he_next: copy_on_all_cores(&self.he_next),
+            he_prev: copy_on_all_cores(&self.he_prev),
+            he_face: copy_on_all_cores(&self.he_face),
+            he_edge: copy_on_all_cores(&self.he_edge),
+            he_radial_next: copy_on_all_cores(&self.he_radial_next),
+            he_radial_prev: copy_on_all_cores(&self.he_radial_prev),
+            he_alive: self.he_alive.clone(),
+            face_first_he: copy_on_all_cores(&self.face_first_he),
+            face_vert_count: copy_on_all_cores(&self.face_vert_count),
+            face_alive: self.face_alive.clone(),
+            edge_map: EdgeTable::default(),
+        }
+    }
+
     /// Appends the topology with all its numbers, so that subdividing what [`Self::read`] returns gives the same vertices.
     pub(crate) fn write(&self, out: &mut Vec<u8>) {
-        for list in self.clone().lists() {
+        let slices = self.list_slices();
+        let alives = [&self.vert_alive, &self.edge_alive, &self.he_alive, &self.face_alive];
+        let total_bytes: usize = slices.iter().map(|s| 4 + s.len() * 4).sum::<usize>()
+            + alives.iter().map(|a| a.len()).sum::<usize>();
+        out.reserve(total_bytes);
+        for list in slices {
             out.extend_from_slice(&(list.len() as u32).to_le_bytes());
-            list.iter().for_each(|v| out.extend_from_slice(&v.to_le_bytes()));
+            if cfg!(target_endian = "little") {
+                // SAFETY: `u32` has no padding bytes and on little-endian targets its byte layout matches `to_le_bytes()`.
+                let raw = unsafe { std::slice::from_raw_parts(list.as_ptr().cast::<u8>(), list.len() * 4) };
+                out.extend_from_slice(raw);
+            } else {
+                list.iter().for_each(|v| out.extend_from_slice(&v.to_le_bytes()));
+            }
         }
-        for alive in [&self.vert_alive, &self.edge_alive, &self.he_alive, &self.face_alive] {
+        for alive in alives {
             out.extend((0..alive.len()).map(|i| u8::from(alive.get(i))));
         }
     }
@@ -925,7 +981,12 @@ impl HalfEdgeMesh {
     /// Triangulates all live faces (triangles, shortest-diagonal quads, ear-clipped n-gons via Zig)
     /// into `geom.tri_indices` and `geom.tri_to_face`.
     pub fn extract_triangles(&self, geom: &mut GeometryStore) {
-        let (_, _, _, fnx, fny, fnz) = self.compute_face_centroids_normals(geom);
+        let needs_face_normals = self.face_vert_count.iter().any(|&k| k > 3);
+        let (_, _, _, fnx, fny, fnz) = if needs_face_normals {
+            self.compute_face_centroids_normals(geom)
+        } else {
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new())
+        };
         geom.tri_indices.clear();
         geom.tri_to_face.clear();
 

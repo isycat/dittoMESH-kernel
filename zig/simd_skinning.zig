@@ -65,16 +65,41 @@ pub export fn dm_zig_lbs_deform(
         var ny: f32 = 0.0;
         var nz: f32 = 0.0;
 
-        inline for (0..4) |inf| {
-            const w = bone_weights[base + inf];
-            if (w > 0.0) {
-                const b = bones[bone_indices[base + inf]];
-                px += w * (b.m00 * rpx + b.m01 * rpy + b.m02 * rpz + b.tx);
-                py += w * (b.m10 * rpx + b.m11 * rpy + b.m12 * rpz + b.ty);
-                pz += w * (b.m20 * rpx + b.m21 * rpy + b.m22 * rpz + b.tz);
-                nx += w * (b.m00 * rnx + b.m01 * rny + b.m02 * rnz);
-                ny += w * (b.m10 * rnx + b.m11 * rny + b.m12 * rnz);
-                nz += w * (b.m20 * rnx + b.m21 * rny + b.m22 * rnz);
+        const w0 = bone_weights[base];
+        const w1 = bone_weights[base + 1];
+        const w2 = bone_weights[base + 2];
+        const w3 = bone_weights[base + 3];
+        if (w1 == 0.0 and w2 == 0.0 and w3 == 0.0) {
+            if (w0 > 0.0) {
+                const b = bones[bone_indices[base]];
+                px = b.m00 * rpx + b.m01 * rpy + b.m02 * rpz + b.tx;
+                py = b.m10 * rpx + b.m11 * rpy + b.m12 * rpz + b.ty;
+                pz = b.m20 * rpx + b.m21 * rpy + b.m22 * rpz + b.tz;
+                nx = b.m00 * rnx + b.m01 * rny + b.m02 * rnz;
+                ny = b.m10 * rnx + b.m11 * rny + b.m12 * rnz;
+                nz = b.m20 * rnx + b.m21 * rny + b.m22 * rnz;
+                if (w0 != 1.0) {
+                    px *= w0;
+                    py *= w0;
+                    pz *= w0;
+                    nx *= w0;
+                    ny *= w0;
+                    nz *= w0;
+                }
+            }
+        } else {
+            const ws = [4]f32{ w0, w1, w2, w3 };
+            inline for (0..4) |inf| {
+                const w = ws[inf];
+                if (w > 0.0) {
+                    const b = bones[bone_indices[base + inf]];
+                    px += w * (b.m00 * rpx + b.m01 * rpy + b.m02 * rpz + b.tx);
+                    py += w * (b.m10 * rpx + b.m11 * rpy + b.m12 * rpz + b.ty);
+                    pz += w * (b.m20 * rpx + b.m21 * rpy + b.m22 * rpz + b.tz);
+                    nx += w * (b.m00 * rnx + b.m01 * rny + b.m02 * rnz);
+                    ny += w * (b.m10 * rnx + b.m11 * rny + b.m12 * rnz);
+                    nz += w * (b.m20 * rnx + b.m21 * rny + b.m22 * rnz);
+                }
             }
         }
 
@@ -124,7 +149,11 @@ pub export fn dm_zig_dqs_deform(
         const v = start + k;
         const base = v * 4;
 
-        const q0 = bones[bone_indices[base]];
+        const w0 = bone_weights[base];
+        const w1 = bone_weights[base + 1];
+        const w2 = bone_weights[base + 2];
+        const w3 = bone_weights[base + 3];
+
         var brx: f32 = 0.0;
         var bry: f32 = 0.0;
         var brz: f32 = 0.0;
@@ -134,35 +163,53 @@ pub export fn dm_zig_dqs_deform(
         var bdz: f32 = 0.0;
         var bdw: f32 = 0.0;
 
-        inline for (0..4) |inf| {
-            var w = bone_weights[base + inf];
-            if (w > 0.0) {
-                const q = bones[bone_indices[base + inf]];
-                if (inf > 0) {
-                    const dot = q0.rx * q.rx + q0.ry * q.ry + q0.rz * q.rz + q0.rw * q.rw;
-                    if (dot < 0.0) w = -w;
+        if (w1 == 0.0 and w2 == 0.0 and w3 == 0.0) {
+            if (w0 > 0.0) {
+                const q0 = bones[bone_indices[base]];
+                brx = q0.rx;
+                bry = q0.ry;
+                brz = q0.rz;
+                brw = q0.rw;
+                bdx = q0.dx;
+                bdy = q0.dy;
+                bdz = q0.dz;
+                bdw = q0.dw;
+            }
+        } else {
+            const q0 = bones[bone_indices[base]];
+            const ws = [4]f32{ w0, w1, w2, w3 };
+            inline for (0..4) |inf| {
+                var w = ws[inf];
+                if (w > 0.0) {
+                    const q = if (inf == 0) q0 else bones[bone_indices[base + inf]];
+                    if (inf > 0) {
+                        const dot = q0.rx * q.rx + q0.ry * q.ry + q0.rz * q.rz + q0.rw * q.rw;
+                        if (dot < 0.0) w = -w;
+                    }
+                    brx += w * q.rx;
+                    bry += w * q.ry;
+                    brz += w * q.rz;
+                    brw += w * q.rw;
+                    bdx += w * q.dx;
+                    bdy += w * q.dy;
+                    bdz += w * q.dz;
+                    bdw += w * q.dw;
                 }
-                brx += w * q.rx;
-                bry += w * q.ry;
-                brz += w * q.rz;
-                brw += w * q.rw;
-                bdx += w * q.dx;
-                bdy += w * q.dy;
-                bdz += w * q.dz;
-                bdw += w * q.dw;
             }
         }
 
         const rlen_sq = brx * brx + bry * bry + brz * brz + brw * brw;
-        const inv_len = if (rlen_sq > 1e-20) 1.0 / @sqrt(rlen_sq) else 1.0;
-        brx *= inv_len;
-        bry *= inv_len;
-        brz *= inv_len;
-        brw *= inv_len;
-        bdx *= inv_len;
-        bdy *= inv_len;
-        bdz *= inv_len;
-        bdw *= inv_len;
+        if (@abs(rlen_sq - 1.0) > 1e-6 and rlen_sq > 1e-20) {
+            const inv_len = 1.0 / @sqrt(rlen_sq);
+            brx *= inv_len;
+            bry *= inv_len;
+            brz *= inv_len;
+            brw *= inv_len;
+            bdx *= inv_len;
+            bdy *= inv_len;
+            bdz *= inv_len;
+            bdw *= inv_len;
+        }
 
         // Extract translation t = 2 * (dual * conj(real))
         const tx = 2.0 * (bdx * brw - bdw * brx + bdy * brz - bdz * bry);

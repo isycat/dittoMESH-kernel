@@ -422,6 +422,50 @@ fn face_normal_area_perim(geom: &GeometryStore, topo: &HalfEdgeMesh, face: usize
 }
 
 #[inline]
+fn face_normal_only(geom: &GeometryStore, topo: &HalfEdgeMesh, face: usize) -> [f32; 3] {
+    let mut verts = [0u32; 16];
+    let mut n = 0usize;
+    for_each_face_he(topo, face, |he| {
+        if n < 16 {
+            verts[n] = topo.he_origin[he as usize];
+            n += 1;
+        }
+    });
+    if n < 3 {
+        return [0.0, 1.0, 0.0];
+    }
+    let a0 = verts[0] as usize;
+    let (px0, py0, pz0) = (geom.px[a0], geom.py[a0], geom.pz[a0]);
+    let (mut nx, mut ny, mut nz) = (0.0f32, 0.0f32, 0.0f32);
+    for i in 1..(n - 1) {
+        let b = verts[i] as usize;
+        let c = verts[i + 1] as usize;
+        let e1 = [geom.px[b] - px0, geom.py[b] - py0, geom.pz[b] - pz0];
+        let e2 = [geom.px[c] - px0, geom.py[c] - py0, geom.pz[c] - pz0];
+        nx += e1[1] * e2[2] - e1[2] * e2[1];
+        ny += e1[2] * e2[0] - e1[0] * e2[2];
+        nz += e1[0] * e2[1] - e1[1] * e2[0];
+    }
+    let len = (nx * nx + ny * ny + nz * nz).sqrt();
+    if len > 1e-12 {
+        let inv = 1.0 / len;
+        [nx * inv, ny * inv, nz * inv]
+    } else {
+        [0.0, 1.0, 0.0]
+    }
+}
+
+#[inline]
+fn edge_len(geom: &GeometryStore, topo: &HalfEdgeMesh, e: usize) -> f32 {
+    let a = topo.edge_v0[e] as usize;
+    let b = topo.edge_v1[e] as usize;
+    let dx = geom.px[b] - geom.px[a];
+    let dy = geom.py[b] - geom.py[a];
+    let dz = geom.pz[b] - geom.pz[a];
+    (dx * dx + dy * dy + dz * dz).sqrt()
+}
+
+#[inline]
 fn edge_dir_len(geom: &GeometryStore, topo: &HalfEdgeMesh, e: usize) -> ([f32; 3], f32) {
     let a = topo.edge_v0[e] as usize;
     let b = topo.edge_v1[e] as usize;
@@ -438,19 +482,34 @@ fn edge_dir_len(geom: &GeometryStore, topo: &HalfEdgeMesh, e: usize) -> ([f32; 3
 }
 
 #[inline]
-fn edge_dihedral_angle(geom: &GeometryStore, topo: &HalfEdgeMesh, e: usize) -> f32 {
+fn edge_two_faces(topo: &HalfEdgeMesh, e: usize) -> Option<(usize, usize)> {
     let mut f0 = NONE;
     let mut f1 = NONE;
     for_each_edge_face(topo, e, |f| {
         if f0 == NONE { f0 = f; } else if f1 == NONE && f != f0 { f1 = f; }
     });
-    if f0 == NONE || f1 == NONE {
-        return std::f32::consts::PI;
+    (f0 != NONE && f1 != NONE).then_some((f0 as usize, f1 as usize))
+}
+
+fn precompute_face_normals(geom: &GeometryStore, topo: &HalfEdgeMesh) -> Vec<[f32; 3]> {
+    let fc = topo.face_first_he.len();
+    let mut normals = vec![[0.0f32, 1.0, 0.0]; fc];
+    for (f, dst) in normals.iter_mut().enumerate() {
+        if topo.face_alive.get(f) {
+            *dst = face_normal_only(geom, topo, f);
+        }
     }
-    let (n0, _, _) = face_normal_centroid_area(geom, topo, f0 as usize);
-    let (n1, _, _) = face_normal_centroid_area(geom, topo, f1 as usize);
-    let d = (n0[0] * n1[0] + n0[1] * n1[1] + n0[2] * n1[2]).clamp(-1.0, 1.0);
-    d.acos()
+    normals
+}
+
+#[inline]
+fn edge_dihedral_from_normals(topo: &HalfEdgeMesh, face_normals: &[[f32; 3]], e: usize) -> f32 {
+    let Some((f0, f1)) = edge_two_faces(topo, e) else {
+        return std::f32::consts::PI;
+    };
+    let n0 = face_normals[f0];
+    let n1 = face_normals[f1];
+    (n0[0] * n1[0] + n0[1] * n1[1] + n0[2] * n1[2]).clamp(-1.0, 1.0).acos()
 }
 
 fn ensure_select_bitsets(topo: &HalfEdgeMesh, attrs: &mut AttributeStore) {
@@ -650,15 +709,14 @@ pub fn select_loop_inner_region(topo: &HalfEdgeMesh, attrs: &mut AttributeStore,
         return 0;
     }
     let mut comp = vec![u32::MAX; fc];
-    let mut regions: Vec<Vec<u32>> = Vec::new();
+    let mut region_sizes: Vec<u32> = Vec::new();
     let mut q = Vec::with_capacity(256);
 
     for start in 0..fc {
         if !topo.face_alive.get(start) || comp[start] != u32::MAX {
             continue;
         }
-        let cid = regions.len() as u32;
-        let mut faces = Vec::new();
+        let cid = region_sizes.len() as u32;
         comp[start] = cid;
         q.clear();
         q.push(start as u32);
@@ -666,7 +724,6 @@ pub fn select_loop_inner_region(topo: &HalfEdgeMesh, attrs: &mut AttributeStore,
         while head < q.len() {
             let f = q[head] as usize;
             head += 1;
-            faces.push(f as u32);
             for_each_face_he(topo, f, |he| {
                 let e = topo.he_edge[he as usize] as usize;
                 if attrs.edge_select.get(e) {
@@ -681,21 +738,23 @@ pub fn select_loop_inner_region(topo: &HalfEdgeMesh, attrs: &mut AttributeStore,
                 });
             });
         }
-        regions.push(faces);
+        region_sizes.push(q.len() as u32);
     }
-    if regions.len() < 2 {
+    if region_sizes.len() < 2 {
         return 0;
     }
-    let chosen_idx = if pick_smaller {
-        regions.iter().enumerate().min_by_key(|(_, r)| r.len()).map(|(i, _)| i).unwrap_or(0)
+    let chosen_cid = if pick_smaller {
+        region_sizes.iter().enumerate().min_by_key(|&(_, &sz)| sz).map(|(i, _)| i as u32).unwrap_or(0)
     } else {
-        regions.iter().enumerate().max_by_key(|(_, r)| r.len()).map(|(i, _)| i).unwrap_or(0)
+        region_sizes.iter().enumerate().max_by_key(|&(_, &sz)| sz).map(|(i, _)| i as u32).unwrap_or(0)
     };
     attrs.face_select.clear_all();
-    for &f in &regions[chosen_idx] {
-        attrs.face_select.set(f as usize, true);
+    for (f, &cid) in comp.iter().enumerate() {
+        if cid == chosen_cid {
+            attrs.face_select.set(f, true);
+        }
     }
-    regions[chosen_idx].len() as u32
+    region_sizes[chosen_cid as usize]
 }
 
 // ============================================================================
@@ -1111,6 +1170,22 @@ pub fn select_linked_delimited(
         None
     };
     let cos_lim = normal_angle_rad.cos();
+    let check_normal = delimit.contains(LinkedDelimitFlags::NORMAL_ANGLE);
+    let mut normal_cache: Vec<[f32; 3]> = if check_normal {
+        vec![[f32::NAN; 3]; fc]
+    } else {
+        Vec::new()
+    };
+    let mut get_normal = |face: usize| -> [f32; 3] {
+        let cached = normal_cache[face];
+        if !cached[0].is_nan() {
+            cached
+        } else {
+            let n = face_normal_only(geom, topo, face);
+            normal_cache[face] = n;
+            n
+        }
+    };
 
     let mut visited = vec![false; fc];
     let mut q = vec![seed_face];
@@ -1126,8 +1201,8 @@ pub fn select_linked_delimited(
             let he = topo.face_first_he[f];
             c.get(topo.he_origin[he as usize] as usize).copied()
         }).unwrap_or(0);
-        let f_nrm = if delimit.contains(LinkedDelimitFlags::NORMAL_ANGLE) {
-            face_normal_centroid_area(geom, topo, f).0
+        let f_nrm = if check_normal {
+            get_normal(f)
         } else {
             [0.0, 1.0, 0.0]
         };
@@ -1152,8 +1227,8 @@ pub fn select_linked_delimited(
                     }).unwrap_or(0);
                     if n_isl != f_isl { return; }
                 }
-                if delimit.contains(LinkedDelimitFlags::NORMAL_ANGLE) {
-                    let nn = face_normal_centroid_area(geom, topo, nfu).0;
+                if check_normal {
+                    let nn = get_normal(nfu);
                     if nn[0] * f_nrm[0] + nn[1] * f_nrm[1] + nn[2] * f_nrm[2] < cos_lim { return; }
                 }
                 visited[nfu] = true;
@@ -1245,7 +1320,7 @@ pub fn select_shortest_path_edge(
         for v in [v0, v1] {
             for &ne in csr.edges_of(v) {
                 if ne == node { continue; }
-                let step = if topology_distance { 1.0 } else { edge_dir_len(geom, topo, ne as usize).1.max(1e-5) };
+                let step = if topology_distance { 1.0 } else { edge_len(geom, topo, ne as usize).max(1e-5) };
                 let nd = cost + step;
                 if nd < dist[ne as usize] {
                     dist[ne as usize] = nd;
@@ -1285,55 +1360,106 @@ pub fn select_shortest_path_face(
         attrs.face_select.set(start_face as usize, true);
         return vec![start_face];
     }
-    let centroids: Vec<[f32; 3]> = (0..fc)
-        .map(|f| if topo.face_alive.get(f) { face_centroid(geom, topo, f) } else { [0.0; 3] })
-        .collect();
+    let mut centroids: Vec<[f32; 3]> = vec![[f32::NAN; 3]; fc];
+    let centroid_of = |f: usize, centroids: &mut [[f32; 3]]| -> [f32; 3] {
+        let c = centroids[f];
+        if !c[0].is_nan() {
+            c
+        } else {
+            let computed = if topo.face_alive.get(f) { face_centroid(geom, topo, f) } else { [0.0; 3] };
+            centroids[f] = computed;
+            computed
+        }
+    };
 
-    let run_dijkstra = |src: u32, stop_at: Option<u32>| -> (Vec<f32>, Vec<u32>) {
-        let mut dist = vec![f32::INFINITY; fc];
-        let mut prev = vec![NONE; fc];
+    if fill_region {
+        // Bounded bidirectional corridor search: all step weights are strictly positive, so any face
+        // satisfying `d0[f] + d1[f] <= lim` must satisfy both `d0[f] <= lim` and `d1[f] <= lim`.
+        let mut d0 = vec![f32::INFINITY; fc];
         let mut heap = BinaryHeap::new();
-        dist[src as usize] = 0.0;
-        heap.push(HeapItem { cost: 0.0, node: src });
+        d0[start_face as usize] = 0.0;
+        heap.push(HeapItem { cost: 0.0, node: start_face });
+        let mut limit = f32::INFINITY;
         while let Some(HeapItem { cost, node }) = heap.pop() {
-            if Some(node) == stop_at { break; }
-            if cost > dist[node as usize] { continue; }
-            let c0 = centroids[node as usize];
+            if cost > limit { break; }
+            if cost > d0[node as usize] { continue; }
+            if node == end_face {
+                limit = cost * 1.05 + 1e-4;
+            }
+            let c0 = centroid_of(node as usize, &mut centroids);
             for_each_face_he(topo, node as usize, |he| {
                 let e = topo.he_edge[he as usize] as usize;
                 for_each_edge_face(topo, e, |nf| {
                     if nf == node { return; }
-                    let c1 = centroids[nf as usize];
+                    let c1 = centroid_of(nf as usize, &mut centroids);
                     let step = ((c1[0] - c0[0]).powi(2) + (c1[1] - c0[1]).powi(2) + (c1[2] - c0[2]).powi(2)).sqrt().max(1e-5);
                     let nd = cost + step;
-                    if nd < dist[nf as usize] {
-                        dist[nf as usize] = nd;
-                        prev[nf as usize] = node;
+                    if nd <= limit && nd < d0[nf as usize] {
+                        d0[nf as usize] = nd;
                         heap.push(HeapItem { cost: nd, node: nf });
                     }
                 });
             });
         }
-        (dist, prev)
-    };
-
-    if fill_region {
-        let (d0, _) = run_dijkstra(start_face, None);
         let target_d = d0[end_face as usize];
         if !target_d.is_finite() { return Vec::new(); }
-        let (d1, _) = run_dijkstra(end_face, None);
         let lim = target_d * 1.05 + 1e-4;
+
+        let mut d1 = vec![f32::INFINITY; fc];
+        heap.clear();
+        d1[end_face as usize] = 0.0;
+        heap.push(HeapItem { cost: 0.0, node: end_face });
         let mut filled = Vec::new();
-        for f in 0..fc {
-            if topo.face_alive.get(f) && d0[f] + d1[f] <= lim {
-                attrs.face_select.set(f, true);
-                filled.push(f as u32);
+        while let Some(HeapItem { cost, node }) = heap.pop() {
+            if cost > lim { break; }
+            if cost > d1[node as usize] { continue; }
+            if d0[node as usize] + cost <= lim && topo.face_alive.get(node as usize) {
+                attrs.face_select.set(node as usize, true);
+                filled.push(node);
             }
+            let c0 = centroid_of(node as usize, &mut centroids);
+            for_each_face_he(topo, node as usize, |he| {
+                let e = topo.he_edge[he as usize] as usize;
+                for_each_edge_face(topo, e, |nf| {
+                    if nf == node { return; }
+                    let c1 = centroid_of(nf as usize, &mut centroids);
+                    let step = ((c1[0] - c0[0]).powi(2) + (c1[1] - c0[1]).powi(2) + (c1[2] - c0[2]).powi(2)).sqrt().max(1e-5);
+                    let nd = cost + step;
+                    if nd <= lim && nd < d1[nf as usize] {
+                        d1[nf as usize] = nd;
+                        heap.push(HeapItem { cost: nd, node: nf });
+                    }
+                });
+            });
         }
+        filled.sort_unstable();
         return filled;
     }
 
-    let (_, prev) = run_dijkstra(start_face, Some(end_face));
+    let mut dist = vec![f32::INFINITY; fc];
+    let mut prev = vec![NONE; fc];
+    let mut heap = BinaryHeap::new();
+    dist[start_face as usize] = 0.0;
+    heap.push(HeapItem { cost: 0.0, node: start_face });
+    while let Some(HeapItem { cost, node }) = heap.pop() {
+        if node == end_face { break; }
+        if cost > dist[node as usize] { continue; }
+        let c0 = centroid_of(node as usize, &mut centroids);
+        for_each_face_he(topo, node as usize, |he| {
+            let e = topo.he_edge[he as usize] as usize;
+            for_each_edge_face(topo, e, |nf| {
+                if nf == node { return; }
+                let c1 = centroid_of(nf as usize, &mut centroids);
+                let step = ((c1[0] - c0[0]).powi(2) + (c1[1] - c0[1]).powi(2) + (c1[2] - c0[2]).powi(2)).sqrt().max(1e-5);
+                let nd = cost + step;
+                if nd < dist[nf as usize] {
+                    dist[nf as usize] = nd;
+                    prev[nf as usize] = node;
+                    heap.push(HeapItem { cost: nd, node: nf });
+                }
+            });
+        });
+    }
     if prev[end_face as usize] == NONE { return Vec::new(); }
     let mut path = Vec::new();
     let mut cur = end_face;
@@ -1544,29 +1670,26 @@ pub fn select_all(topo: &HalfEdgeMesh, attrs: &mut AttributeStore, domain: Selec
     ensure_select_bitsets(topo, attrs);
     match domain {
         SelectionDomain::Vertex => {
-            attrs.vert_select.clear_all();
             if select {
-                for v in 0..topo.vert_count {
-                    if topo.vert_alive.get(v) { attrs.vert_select.set(v, true); }
-                }
+                attrs.vert_select.copy_masked(&topo.vert_alive, topo.vert_count);
+            } else {
+                attrs.vert_select.clear_all();
             }
             attrs.vert_select.count_ones() as u32
         }
         SelectionDomain::Edge => {
-            attrs.edge_select.clear_all();
             if select {
-                for e in 0..topo.edge_v0.len() {
-                    if topo.edge_alive.get(e) { attrs.edge_select.set(e, true); }
-                }
+                attrs.edge_select.copy_masked(&topo.edge_alive, topo.edge_v0.len());
+            } else {
+                attrs.edge_select.clear_all();
             }
             attrs.edge_select.count_ones() as u32
         }
         SelectionDomain::Face => {
-            attrs.face_select.clear_all();
             if select {
-                for f in 0..topo.face_first_he.len() {
-                    if topo.face_alive.get(f) { attrs.face_select.set(f, true); }
-                }
+                attrs.face_select.copy_masked(&topo.face_alive, topo.face_first_he.len());
+            } else {
+                attrs.face_select.clear_all();
             }
             attrs.face_select.count_ones() as u32
         }
@@ -1578,27 +1701,15 @@ pub fn select_invert(topo: &HalfEdgeMesh, attrs: &mut AttributeStore, domain: Se
     ensure_select_bitsets(topo, attrs);
     match domain {
         SelectionDomain::Vertex => {
-            for v in 0..topo.vert_count {
-                if topo.vert_alive.get(v) {
-                    if attrs.vert_select.get(v) { attrs.vert_select.set(v, false); } else { attrs.vert_select.set(v, true); }
-                }
-            }
+            attrs.vert_select.xor_masked(&topo.vert_alive, topo.vert_count);
             attrs.vert_select.count_ones() as u32
         }
         SelectionDomain::Edge => {
-            for e in 0..topo.edge_v0.len() {
-                if topo.edge_alive.get(e) {
-                    if attrs.edge_select.get(e) { attrs.edge_select.set(e, false); } else { attrs.edge_select.set(e, true); }
-                }
-            }
+            attrs.edge_select.xor_masked(&topo.edge_alive, topo.edge_v0.len());
             attrs.edge_select.count_ones() as u32
         }
         SelectionDomain::Face => {
-            for f in 0..topo.face_first_he.len() {
-                if topo.face_alive.get(f) {
-                    if attrs.face_select.get(f) { attrs.face_select.set(f, false); } else { attrs.face_select.set(f, true); }
-                }
-            }
+            attrs.face_select.xor_masked(&topo.face_alive, topo.face_first_he.len());
             attrs.face_select.count_ones() as u32
         }
     }
@@ -2038,10 +2149,17 @@ pub fn select_similar(
                     }
                 }
                 SelectSimilarKind::EdgeDihedralAngle => {
-                    let matcher = ScalarMatcher::build(compare, tol, seeds.iter().map(|&se| edge_dihedral_angle(geom, topo, se as usize)));
+                    let face_normals = precompute_face_normals(geom, topo);
+                    let matcher = ScalarMatcher::build(
+                        compare,
+                        tol,
+                        seeds.iter().map(|&se| edge_dihedral_from_normals(topo, &face_normals, se as usize)),
+                    );
                     for e in 0..ec {
                         if !topo.edge_alive.get(e) || attrs.edge_select.get(e) { continue; }
-                        if matcher.matches(edge_dihedral_angle(geom, topo, e)) { attrs.edge_select.set(e, true); }
+                        if matcher.matches(edge_dihedral_from_normals(topo, &face_normals, e)) {
+                            attrs.edge_select.set(e, true);
+                        }
                     }
                 }
                 SelectSimilarKind::EdgeCrease => {
@@ -2147,10 +2265,10 @@ pub fn select_similar(
                     }
                 }
                 SelectSimilarKind::FaceNormal => {
-                    let matcher = DirMatcher::build(seeds.iter().map(|&sf| face_normal_centroid_area(geom, topo, sf as usize).0), false);
+                    let matcher = DirMatcher::build(seeds.iter().map(|&sf| face_normal_only(geom, topo, sf as usize)), false);
                     for f in 0..fc {
                         if !topo.face_alive.get(f) || attrs.face_select.get(f) { continue; }
-                        if matcher.matches(face_normal_centroid_area(geom, topo, f).0, dot_lim) {
+                        if matcher.matches(face_normal_only(geom, topo, f), dot_lim) {
                             attrs.face_select.set(f, true);
                         }
                     }
@@ -2264,10 +2382,20 @@ pub fn select_by_trait(
         }
         SelectTraitKind::SharpEdges => {
             let ang = if param > 0.0 { param } else { 30.0f32.to_radians() };
+            let cos_lim = ang.cos();
+            let face_normals = precompute_face_normals(geom, topo);
             attrs.edge_select.clear_all();
             for e in 0..ec {
-                if topo.edge_alive.get(e) && edge_face_count(topo, e) == 2 && edge_dihedral_angle(geom, topo, e) >= ang {
-                    attrs.edge_select.set(e, true);
+                if topo.edge_alive.get(e)
+                    && edge_face_count(topo, e) == 2
+                    && let Some((f0, f1)) = edge_two_faces(topo, e)
+                {
+                    let n0 = face_normals[f0];
+                    let n1 = face_normals[f1];
+                    let dot = (n0[0] * n1[0] + n0[1] * n1[1] + n0[2] * n1[2]).clamp(-1.0, 1.0);
+                    if dot <= cos_lim {
+                        attrs.edge_select.set(e, true);
+                    }
                 }
             }
             attrs.edge_select.count_ones() as u32
@@ -2436,5 +2564,61 @@ mod mirror_tests {
                 assert_eq!(matcher.matches(v), exp, "ScalarMatcher({cmp:?}) mismatch at {v}");
             }
         }
+    }
+
+    #[test]
+    fn bounded_face_fill_region_and_precomputed_dihedral_match_exact_reference() {
+        let mut grid = primitives::make_grid(4.0, 4.0, 12, 12);
+        grid.ensure_topology();
+        let topo = grid.topo.as_ref().unwrap();
+        let fc = topo.face_first_he.len();
+        let start = 15u32;
+        let end = 68u32;
+
+        // Reference full double-Dijkstra over all faces.
+        let full_dijkstra = |src: u32| -> Vec<f32> {
+            let centroids: Vec<[f32; 3]> = (0..fc)
+                .map(|f| if topo.face_alive.get(f) { face_centroid(&grid.geom, topo, f) } else { [0.0; 3] })
+                .collect();
+            let mut dist = vec![f32::INFINITY; fc];
+            let mut heap = BinaryHeap::new();
+            dist[src as usize] = 0.0;
+            heap.push(HeapItem { cost: 0.0, node: src });
+            while let Some(HeapItem { cost, node }) = heap.pop() {
+                if cost > dist[node as usize] { continue; }
+                let c0 = centroids[node as usize];
+                for_each_face_he(topo, node as usize, |he| {
+                    let e = topo.he_edge[he as usize] as usize;
+                    for_each_edge_face(topo, e, |nf| {
+                        if nf == node { return; }
+                        let c1 = centroids[nf as usize];
+                        let step = ((c1[0] - c0[0]).powi(2) + (c1[1] - c0[1]).powi(2) + (c1[2] - c0[2]).powi(2)).sqrt().max(1e-5);
+                        let nd = cost + step;
+                        if nd < dist[nf as usize] {
+                            dist[nf as usize] = nd;
+                            heap.push(HeapItem { cost: nd, node: nf });
+                        }
+                    });
+                });
+            }
+            dist
+        };
+        let d0 = full_dijkstra(start);
+        let d1 = full_dijkstra(end);
+        let lim = d0[end as usize] * 1.05 + 1e-4;
+        let expected_fill: Vec<u32> = (0..fc)
+            .filter(|&f| topo.face_alive.get(f) && d0[f] + d1[f] <= lim)
+            .map(|f| f as u32)
+            .collect();
+
+        grid.select_all(SelectionDomain::Face, false);
+        let got_fill = select_shortest_path_face(&grid.geom, grid.topo.as_ref().unwrap(), &mut grid.attrs, start, end, true);
+        assert_eq!(got_fill, expected_fill, "bounded corridor fill_region must match full double-Dijkstra bit-for-bit");
+
+        // Precomputed face-normal SharpEdges on a cube must select all 12 90-degree edges.
+        let mut cube = primitives::make_cube(2.0);
+        cube.ensure_topology();
+        let sharp_count = select_by_trait(&cube.geom, cube.topo.as_ref().unwrap(), &mut cube.attrs, SelectTraitKind::SharpEdges, 45.0f32.to_radians());
+        assert_eq!(sharp_count, 12);
     }
 }

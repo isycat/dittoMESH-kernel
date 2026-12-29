@@ -155,11 +155,16 @@ fn save_for_dyntopo_undo(
                 (snap_geom, attrs.clone_for_undo())
             }
         };
-        undo.push(UndoEntry::FullSnapshot { label, geom: snap_geom, topo: topo.clone(), attrs: snap_attrs });
+        undo.push(UndoEntry::FullSnapshot {
+            label,
+            geom: snap_geom,
+            topo: topo.as_ref().map(HalfEdgeMesh::clone_for_undo),
+            attrs: snap_attrs,
+        });
         stroke.dyntopo_snapshot_pushed = true;
         stroke.dyntopo_snapshot_at = undo.undo_len();
     } else if !*pending {
-        undo.push(UndoEntry::FullSnapshot { label, geom: geom.clone_for_undo(), topo: topo.clone(), attrs: attrs.clone_for_undo() });
+        undo.push(UndoEntry::snapshot(label, geom, topo.as_ref(), attrs));
         *pending = true;
     }
 }
@@ -287,12 +292,12 @@ impl Mesh {
 
     /// Pushes a named full-state snapshot onto this mesh's undo stack.
     pub fn push_undo_snapshot(&mut self, label: &'static str) {
-        self.undo.push(crate::undo::UndoEntry::FullSnapshot {
+        self.undo.push(crate::undo::UndoEntry::snapshot(
             label,
-            geom: self.geom.clone(),
-            topo: self.topo.clone(),
-            attrs: self.attrs.clone(),
-        });
+            &self.geom,
+            self.topo.as_ref(),
+            &self.attrs,
+        ));
     }
 
     /// Computes exact local-space AABB `(min, max)` via Zig SIMD.
@@ -1296,8 +1301,12 @@ impl Mesh {
 
     /// A copy of the shape and attributes alone, for a mesh to be made from.
     pub fn bare_copy(&self) -> Self {
-        let mut copy = Self::from_parts(self.name.clone(), self.geom.clone(), self.topo.clone());
-        copy.attrs = self.attrs.clone();
+        let mut copy = Self::from_parts(
+            self.name.clone(),
+            self.geom.clone_for_undo(),
+            self.topo.as_ref().map(HalfEdgeMesh::clone_for_undo),
+        );
+        copy.attrs = self.attrs.clone_for_undo();
         copy.material_names = self.material_names.clone();
         copy.hidden_backs = self.hidden_backs.clone();
         copy
@@ -1443,12 +1452,7 @@ impl Mesh {
     }
 
     pub fn apply_color_filter(&mut self, kind: ColorFilterKind, param: [f32; 4], strength: f32) -> u32 {
-        self.undo.push(crate::undo::UndoEntry::FullSnapshot {
-            label: "Color Filter",
-            geom: self.geom.clone(),
-            topo: None,
-            attrs: self.attrs.clone(),
-        });
+        self.undo.push(crate::undo::UndoEntry::snapshot("Color Filter", &self.geom, None, &self.attrs));
         sculpt_filters::apply_color_filter(&mut self.geom, &mut self.attrs, &mut self.dirty, kind, param, strength)
     }
 
@@ -2767,9 +2771,10 @@ impl Mesh {
         if tc == 0 {
             return 0;
         }
-        let uvs = self.extract_triangle_uvs();
-        let islands = crate::viewport::uv_elements::uv_islands(self, &uvs);
-        let hit = uv_triangle_near([u, v], &uvs);
+        let (islands, hit) = {
+            let uvs = self.borrow_triangle_uvs();
+            (crate::viewport::uv_elements::uv_islands(self, &uvs), uv_triangle_near([u, v], &uvs))
+        };
         let mut sel = self.uv_selected_tris_mut(tc);
         if !additive {
             sel.fill(0);
@@ -2797,18 +2802,21 @@ impl Mesh {
         if tc == 0 {
             return 0;
         }
-        let uvs = self.extract_triangle_uvs();
-        let islands = crate::viewport::uv_elements::uv_islands(self, &uvs);
-        let mut hit_islands: crate::det_hash::DetHashSet<u32> = crate::det_hash::DetHashSet::default();
-        for t in 0..tc {
-            for k in 0..3 {
-                let p = uvs[t * 3 + k];
-                if p[0] >= min_u && p[0] <= max_u && p[1] >= min_v && p[1] <= max_v {
-                    hit_islands.insert(islands[t]);
-                    break;
+        let (islands, hit_islands) = {
+            let uvs = self.borrow_triangle_uvs();
+            let islands = crate::viewport::uv_elements::uv_islands(self, &uvs);
+            let mut hit_islands: crate::det_hash::DetHashSet<u32> = crate::det_hash::DetHashSet::default();
+            for t in 0..tc {
+                for k in 0..3 {
+                    let p = uvs[t * 3 + k];
+                    if p[0] >= min_u && p[0] <= max_u && p[1] >= min_v && p[1] <= max_v {
+                        hit_islands.insert(islands[t]);
+                        break;
+                    }
                 }
             }
-        }
+            (islands, hit_islands)
+        };
         let mut sel = self.uv_selected_tris_mut(tc);
         if op == 0 {
             sel.fill(0);
@@ -2832,22 +2840,13 @@ impl Mesh {
         if tc == 0 {
             return 0;
         }
-        let uvs = self.extract_triangle_uvs();
-        let selected_corners = self.uv_selected_corners(&uvs);
+        let (selected_corners, pivot) = self.uv_selected_corners_and_pivot();
         if selected_corners.is_empty() {
             return 0;
         }
         if record_undo {
             self.push_undo_snapshot("Transform UVs");
         }
-        let mut sum = [0.0f32; 2];
-        for &c in &selected_corners {
-            let p = uvs[c as usize];
-            sum[0] += p[0];
-            sum[1] += p[1];
-        }
-        let inv = 1.0 / selected_corners.len() as f32;
-        let pivot = [sum[0] * inv, sum[1] * inv];
         uv_ext::uv_transform(&self.geom, &mut self.attrs, &mut self.dirty, &selected_corners, pivot, [du, dv], rot_rad, [scale_u, scale_v], 0.0) as u32
     }
 
@@ -3554,10 +3553,13 @@ impl Mesh {
         if !additive {
             self.attrs.face_select.clear_all();
         }
-        let fsets = self.attrs.get_i32(AttrDomain::Face, semantic::FACE_SET).map(|s| s.to_vec());
+        let fsets = match self.attrs.columns.get(&(AttrDomain::Face, semantic::FACE_SET.to_string())) {
+            Some(AttrColumn::I32(s)) => Some(s.as_slice()),
+            _ => None,
+        };
         let mut selected = 0u32;
         for f in hm.face_alive.iter_ones() {
-            let gid = fsets.as_ref().and_then(|s| s.get(f as usize).copied()).unwrap_or(0);
+            let gid = fsets.and_then(|s| s.get(f as usize).copied()).unwrap_or(0);
             if gid == group_id {
                 self.attrs.face_select.set(f as usize, true);
                 selected += 1;
@@ -3763,17 +3765,30 @@ impl Mesh {
     pub fn extract_triangle_uvs(&self) -> Vec<[f32; 2]> {
         triangle_uvs(&self.geom, self.topo.as_ref(), &self.attrs)
     }
+
+    /// Borrows `UV0` zero-copy when already stored per triangle corner (`len == tri_count * 3`),
+    /// falling back to [`Self::extract_triangle_uvs`] otherwise.
+    pub fn borrow_triangle_uvs(&self) -> std::borrow::Cow<'_, [[f32; 2]]> {
+        let tc = self.geom.tri_count();
+        if tc == 0 {
+            return std::borrow::Cow::Borrowed(&[]);
+        }
+        if let Some(cuv) = self.attrs.uv0_corner() {
+            if cuv.len() == tc * 3 {
+                return std::borrow::Cow::Borrowed(cuv);
+            }
+        }
+        std::borrow::Cow::Owned(triangle_uvs(&self.geom, self.topo.as_ref(), &self.attrs))
+    }
 }
 
 /// [`Mesh::extract_triangle_uvs`] of the parts of a mesh.
 pub(crate) fn triangle_uvs(geom: &GeometryStore, topo: Option<&HalfEdgeMesh>, attrs: &AttributeStore) -> Vec<[f32; 2]> {
     let tc = geom.tri_count();
-    let mut out = vec![[0.0f32; 2]; tc * 3];
     if tc == 0 {
-        return out;
+        return Vec::new();
     }
     let corner_uvs = attrs.uv0_corner();
-    let vert_uvs = attrs.uv0_vertex();
     // Triangle-corner UV layout (`len == tc * 3`, written by `uv_smart_project`, `uv_unwrap_slim`, `uv_unwrap_lscm`, etc.)
     // maps 1:1 with `geom.tri_indices` — never index it by HalfEdge ID!
     if let Some(cuv) = corner_uvs {
@@ -3781,6 +3796,8 @@ pub(crate) fn triangle_uvs(geom: &GeometryStore, topo: Option<&HalfEdgeMesh>, at
             return cuv.to_vec();
         }
     }
+    let vert_uvs = attrs.uv0_vertex();
+    let mut out = vec![[0.0f32; 2]; tc * 3];
     if let (Some(cuv), Some(topo)) = (corner_uvs, topo) {
         let mut face_verts = Vec::with_capacity(8);
         let mut face_hes = Vec::with_capacity(8);

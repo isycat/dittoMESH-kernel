@@ -16,7 +16,7 @@ use crate::sculpt_b5_ext::TextureMappingMode;
 use crate::baked_map::Texels;
 use crate::strokes::{StoredValues, StrokePicture};
 use crate::paint_tile_engine::DIRTY_TILE_SIZE;
-use crate::packed_blocks::{find_blocks, get_blocks, get_bytes, put_blocks, put_bytes};
+use crate::packed_blocks::{find_blocks, get_blocks, get_bytes_into, put_block_slices, put_blocks, put_bytes};
 use crate::tiled_tex::TILE_TEXELS;
 use std::sync::Arc;
 
@@ -60,12 +60,24 @@ impl<'a> Reader<'a> {
         self.bytes = tail;
         Ok(head)
     }
-    /// Bytes that [`put_bytes`] wrote for values of `width` bytes each.
-    fn unpack(&mut self, len: usize, width: usize) -> Result<Vec<u8>> {
-        self.charge(len)?;
-        let (bytes, taken) = get_bytes(self.bytes, len, width).ok_or(INVALID)?;
-        self.take(taken)?;
-        Ok(bytes)
+    /// Reads `len` little-endian values directly into a `Vec<T>`, unpacking v4 blocks in place.
+    fn read_le_vec<T: Copy>(&mut self, len: usize) -> Result<Vec<T>> {
+        const { assert!(cfg!(target_endian = "little"), "Archives are little endian") };
+        let byte_len = len.checked_mul(size_of::<T>()).ok_or(LARGE)?;
+        self.charge(byte_len)?;
+        let mut out: Vec<T> = Vec::new();
+        out.try_reserve_exact(len).map_err(|_| LARGE)?;
+        // SAFETY: `out` has reserved `len` elements (`byte_len` bytes) of plain little-endian `T`,
+        // and all `byte_len` bytes are initialized before `set_len(len)`.
+        let dst = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), byte_len) };
+        if self.version >= 4 {
+            let taken = get_bytes_into(self.bytes, dst, size_of::<T>()).ok_or(INVALID)?;
+            self.take(taken)?;
+        } else {
+            dst.copy_from_slice(self.take(byte_len)?);
+        }
+        unsafe { out.set_len(len) };
+        Ok(out)
     }
     fn charge(&mut self, n: usize) -> Result<()> {
         self.budget = self.budget.checked_sub(n).ok_or(LARGE)?;
@@ -528,21 +540,7 @@ impl Codec for PackedPbrMaps {
             if !present {
                 return Ok(Vec::new());
             }
-            let copy_u32 = |bytes: &[u8]| -> Result<Vec<u32>> {
-                let mut out: Vec<u32> = Vec::new();
-                out.try_reserve_exact(len).map_err(|_| LARGE)?;
-                // SAFETY: little-endian platform asserted above; `bytes` has exact length `len * 4`.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), out.as_mut_ptr().cast::<u8>(), len * 4);
-                    out.set_len(len);
-                }
-                Ok(out)
-            };
-            if r.version >= 4 {
-                return copy_u32(&r.unpack(len * 4, 4)?);
-            }
-            r.charge(len.saturating_mul(4))?;
-            copy_u32(r.take(len * 4)?)
+            r.read_le_vec::<u32>(len)
         };
         let (base, aorm, emissive, normal) = (map(true)?, map(present & 1 != 0)?, map(present & 2 != 0)?, map(present & 4 != 0)?);
         let glow = if present & 8 != 0 { f32::get(r)? } else { 1.0 };
@@ -899,8 +897,8 @@ impl<const N: usize> Texel for [u16; N] {
 const BLOCK: usize = 1 << 14;
 
 fn put_texels<T: Texel>(texels: &[T], out: &mut Vec<u8>) {
-    put_blocks(texels.len().div_ceil(BLOCK), size_of::<T>(), out, |i, raw| {
-        raw.extend_from_slice(T::bytes(&texels[i * BLOCK..((i + 1) * BLOCK).min(texels.len())]));
+    put_block_slices(texels.len().div_ceil(BLOCK), size_of::<T>(), out, |i| {
+        T::bytes(&texels[i * BLOCK..((i + 1) * BLOCK).min(texels.len())])
     });
 }
 
@@ -1304,19 +1302,37 @@ const NO_IMAGE: u32 = u32::MAX;
 fn put_images<'a, T: Codec + 'a>(images: impl Iterator<Item = Option<&'a Arc<T>>>, out: &mut Vec<u8>) -> Vec<u32> {
     let mut places = HashMap::new();
     let mut stored: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut by_hash: HashMap<(usize, u64), Vec<u32>> = HashMap::new();
     let mut bytes = Vec::new();
+    let hash_slice = |s: &[u8]| -> u64 {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        let chunks = s.chunks_exact(8);
+        let rem = chunks.remainder();
+        for c in chunks {
+            h = (h ^ u64::from_le_bytes(c.try_into().unwrap())).wrapping_mul(0x1000_0000_01b3);
+        }
+        for &b in rem {
+            h = (h ^ u64::from(b)).wrapping_mul(0x1000_0000_01b3);
+        }
+        h
+    };
     let of_images = images
         .map(|image| {
             let Some(image) = image else { return NO_IMAGE };
             *places.entry(Arc::as_ptr(image)).or_insert_with(|| {
                 let start = bytes.len();
                 image.put(&mut bytes);
-                if let Some(place) = stored.iter().position(|other| bytes[other.clone()] == bytes[start..]) {
+                let slice = &bytes[start..];
+                let key = (slice.len(), hash_slice(slice));
+                let bucket = by_hash.entry(key).or_default();
+                if let Some(&place) = bucket.iter().find(|&&place| &bytes[stored[place as usize].clone()] == slice) {
                     bytes.truncate(start);
-                    return place as u32;
+                    return place;
                 }
+                let place = stored.len() as u32;
                 stored.push(start..bytes.len());
-                stored.len() as u32 - 1
+                bucket.push(place);
+                place
             })
         })
         .collect();
@@ -1337,7 +1353,21 @@ fn put_strokes(strokes: &[RecordedPaintStroke], out: &mut Vec<u8>) {
     let alphas = put_images(strokes.iter().map(|stroke| stroke.brush_alpha.as_ref()), out);
     strokes.len().put(out);
     for ((stroke, maps), alpha) in strokes.iter().zip(maps).zip(alphas) {
-        RecordedPaintStroke { maps: None, brush_alpha: None, ..stroke.clone() }.put(out);
+        // Match `record!(RecordedPaintStroke { ... })` wire layout with `brush_alpha = None` and `maps = None` without cloning `dabs`.
+        stroke.layer_id.put(out);
+        stroke.brush.put(out);
+        stroke.hardness.put(out);
+        stroke.alignment.put(out);
+        stroke.tiling.put(out);
+        stroke.sym_origin.put(out);
+        stroke.radial_count.put(out);
+        stroke.radial_axis.put(out);
+        stroke.eraser.put(out);
+        stroke.face_group.put(out);
+        false.put(out);
+        stroke.brush_angle_rad.put(out);
+        false.put(out);
+        stroke.dabs.put(out);
         maps.put(out);
         alpha.put(out);
         stroke.continues.put(out);
@@ -1473,12 +1503,18 @@ impl Codec for StrokePicture {
                 put_bytes(values, 1, out);
             }
             StoredValues::Bits16(values) => {
+                const { assert!(cfg!(target_endian = "little"), "Archives are little endian") };
                 out.push(1);
-                put_bytes(&values.iter().flat_map(|value| value.to_le_bytes()).collect::<Vec<_>>(), 2, out);
+                // SAFETY: little-endian platform asserted above; `[u16]` has no padding.
+                let bytes = unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), size_of_val(values.as_slice())) };
+                put_bytes(bytes, 2, out);
             }
             StoredValues::Float(values) => {
+                const { assert!(cfg!(target_endian = "little"), "Archives are little endian") };
                 out.push(2);
-                put_bytes(&values.iter().flat_map(|value| value.to_le_bytes()).collect::<Vec<_>>(), 4, out);
+                // SAFETY: little-endian platform asserted above; `[f32]` has no padding.
+                let bytes = unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), size_of_val(values.as_slice())) };
+                put_bytes(bytes, 4, out);
             }
         }
     }
@@ -1489,18 +1525,10 @@ impl Codec for StrokePicture {
         }
         let len = pixels(width, height)?.checked_mul(components as usize).ok_or(LARGE)?;
         let depth = u8::get(r)?;
-        let mut bytes = |size: usize| -> Result<Vec<u8>> {
-            let bytes = len.checked_mul(size).ok_or(LARGE)?;
-            if r.version >= 4 {
-                return r.unpack(bytes, size);
-            }
-            r.charge(bytes)?;
-            Ok(r.take(bytes)?.to_vec())
-        };
         let values = match depth {
-            0 => StoredValues::Bits8(bytes(1)?),
-            1 => StoredValues::Bits16(bytes(2)?.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect()),
-            2 => StoredValues::Float(bytes(4)?.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect()),
+            0 => StoredValues::Bits8(r.read_le_vec(len)?),
+            1 => StoredValues::Bits16(r.read_le_vec(len)?),
+            2 => StoredValues::Float(r.read_le_vec(len)?),
             _ => return Err(INVALID),
         };
         Ok(Self { width, height, components, srgb, values })

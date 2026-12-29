@@ -87,12 +87,27 @@ fn sorted_by_edge(count: usize, vert_count: usize, edge_of: impl Fn(usize) -> u6
 impl EdgeTable {
     /// A table with room for `expected` edges that holds these ones. No edge may come twice.
     pub(super) fn of_edges(expected: usize, v0: &[u32], v1: &[u32], numbers: &[u32]) -> Self {
-        let mut table = Self::with_capacity(expected.max(numbers.len()));
+        Self::build_table(expected, numbers.len(), v0, v1, |idx| numbers[idx])
+    }
+
+    /// A table with room for `expected` edges that holds `0..count`. No edge may come twice.
+    pub(super) fn of_all_edges(expected: usize, v0: &[u32], v1: &[u32], count: usize) -> Self {
+        Self::build_table(expected, count, v0, v1, |idx| idx as u32)
+    }
+
+    fn build_table(expected: usize, count: usize, v0: &[u32], v1: &[u32], edge_at: impl Fn(usize) -> u32 + Sync) -> Self {
+        const {
+            assert!(std::mem::size_of::<AtomicU64>() == std::mem::size_of::<u64>());
+            assert!(std::mem::align_of::<AtomicU64>() == std::mem::align_of::<u64>());
+        }
+        let mut table = Self::with_capacity(expected.max(count));
         let mask = table.keys.len() - 1;
-        let keys: Vec<AtomicU64> = std::mem::take(&mut table.keys).into_iter().map(AtomicU64::new).collect();
+        // SAFETY: `AtomicU64` has the same size and alignment as `u64`, and `table.keys` is uniquely borrowed here.
+        let keys = unsafe { std::slice::from_raw_parts(table.keys.as_mut_ptr().cast::<AtomicU64>(), table.keys.len()) };
         let vals = Slots::of(&mut table.vals);
-        parallel_for(numbers.len(), CHUNK, |first, last| {
-            for &e in &numbers[first..last] {
+        parallel_for(count, CHUNK, |first, last| {
+            for idx in first..last {
+                let e = edge_at(idx);
                 let key = Self::pack(v0[e as usize], v1[e as usize]);
                 let mut slot = (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) as usize) & mask;
                 while keys[slot].compare_exchange(EMPTY_KEY, key, Relaxed, Relaxed).is_err() {
@@ -102,8 +117,7 @@ impl EdgeTable {
                 unsafe { vals.set(slot, e) };
             }
         });
-        table.keys = keys.into_iter().map(AtomicU64::into_inner).collect();
-        table.used = numbers.len();
+        table.used = count;
         table
     }
 }
@@ -119,8 +133,14 @@ pub(super) fn from_polygons(vert_count: usize, face_offsets: &[u32], face_verts:
     let mut face_vert_count = uninit_vec::<u32>(face_count);
     let [mut he_next, mut he_prev, mut he_face, mut he_edge] = [(); 4].map(|()| uninit_vec::<u32>(count));
     let [mut he_radial_next, mut he_radial_prev, mut first_with_edge] = [(); 3].map(|()| uninit_vec::<u32>(count));
-    let vert_he: Vec<AtomicU32> = std::iter::repeat_with(|| AtomicU32::new(NONE)).take(vert_count).collect();
+    let mut vert_he = vec![NONE; vert_count];
     {
+        const {
+            assert!(std::mem::size_of::<AtomicU32>() == std::mem::size_of::<u32>());
+            assert!(std::mem::align_of::<AtomicU32>() == std::mem::align_of::<u32>());
+        }
+        // SAFETY: `AtomicU32` has the same size and alignment as `u32`, and `vert_he` is uniquely borrowed here.
+        let vert_he_atomic = unsafe { std::slice::from_raw_parts(vert_he.as_mut_ptr().cast::<AtomicU32>(), vert_he.len()) };
         let [first_he, counts] = [&mut face_first_he, &mut face_vert_count].map(|list| Slots::of(list));
         let [next, prev, face] = [&mut he_next, &mut he_prev, &mut he_face].map(|list| Slots::of(list));
         parallel_for(face_count, CHUNK / 4, |first, last| {
@@ -137,7 +157,7 @@ pub(super) fn from_polygons(vert_count: usize, face_offsets: &[u32], face_verts:
                     }
                 }
                 for h in start..end {
-                    vert_he[corners[h] as usize].fetch_min(h as u32, Relaxed);
+                    vert_he_atomic[corners[h] as usize].fetch_min(h as u32, Relaxed);
                 }
             }
         });
@@ -204,10 +224,11 @@ pub(super) fn from_polygons(vert_count: usize, face_offsets: &[u32], face_verts:
         }
     });
 
-    let every: Vec<u32> = (0..edge_count as u32).collect();
+    let edge_map = EdgeTable::of_all_edges(count, &edge_v0, &edge_v1, edge_count);
     HalfEdgeMesh {
-        edge_map: EdgeTable::of_edges(count, &edge_v0, &edge_v1, &every),
-        vert_he: vert_he.into_iter().map(AtomicU32::into_inner).collect(),
+        vert_count,
+        vert_he,
+        vert_alive: BitSet::filled(vert_count, true),
         edge_v0,
         edge_v1,
         edge_he,
@@ -223,7 +244,7 @@ pub(super) fn from_polygons(vert_count: usize, face_offsets: &[u32], face_verts:
         face_first_he,
         face_vert_count,
         face_alive: BitSet::filled(face_count, true),
-        ..HalfEdgeMesh::new(vert_count)
+        edge_map,
     }
 }
 

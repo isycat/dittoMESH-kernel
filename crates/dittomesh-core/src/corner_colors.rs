@@ -19,7 +19,7 @@ impl Mesh {
         if has_edges {
             self.attrs.set_column(AttrDomain::Corner, semantic::COLOR0, AttrColumn::Vec4(corners));
         } else {
-            self.attrs.columns.remove(&(AttrDomain::Corner, semantic::COLOR0.to_string()));
+            self.attrs.remove(AttrDomain::Corner, semantic::COLOR0);
         }
         self.attrs.set_column(AttrDomain::Vertex, semantic::COLOR0, AttrColumn::Vec4(vertices));
         self.dirty.mark_attribute_dirty(crate::dirty::DirtyFlags::COLORS_PAINT, None);

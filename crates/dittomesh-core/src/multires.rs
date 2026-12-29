@@ -411,7 +411,26 @@ impl MultiresStack {
     fn all_positions(&mut self) -> Vec<Vec<[f32; 3]>> {
         // Levels above the one in use still stand on the shape it had when they were last shown.
         self.rebase(self.active_level as usize, self.levels.len() - 1);
-        self.levels.iter().map(|level| (0..level.base_px.len()).map(|v| Self::eval_world_pos(level, v)).collect()).collect()
+        self.levels
+            .iter()
+            .map(|level| {
+                let vc = level.base_px.len();
+                if vc >= 8192 {
+                    let mut out: Vec<[f32; 3]> = Vec::with_capacity(vc);
+                    let out_p = out.as_mut_ptr() as usize;
+                    parallel_for(vc, 4096, |beg, end| unsafe {
+                        let dst = out_p as *mut [f32; 3];
+                        for v in beg..end {
+                            *dst.add(v) = Self::eval_world_pos(level, v);
+                        }
+                    });
+                    unsafe { out.set_len(vc) };
+                    out
+                } else {
+                    (0..vc).map(|v| Self::eval_world_pos(level, v)).collect()
+                }
+            })
+            .collect()
     }
 
     /// Moves the vertices of the base, which then has no detail of its own.
@@ -582,18 +601,34 @@ impl MultiresStack {
         for lvl_i in 0..(self.levels.len() - 1) {
             let (smooth, _) = self.levels[lvl_i].smoothed(1);
             let next = &mut self.levels[lvl_i + 1];
-            if smooth.vertex_count() == next.base_px.len() {
+            let vc = next.base_px.len();
+            if smooth.vertex_count() == vc {
                 next.put_base(smooth);
-                for v in 0..next.base_px.len() {
-                    let target = saved_worlds[lvl_i + 1][v];
-                    let wx = target[0] - next.base_px[v];
-                    let wy = target[1] - next.base_py[v];
-                    let wz = target[2] - next.base_pz[v];
-                    let (t, b, n) = vertex_frame(next.base_nx[v], next.base_ny[v], next.base_nz[v]);
-                    next.disp_t[v] = wx * t[0] + wy * t[1] + wz * t[2];
-                    next.disp_b[v] = wx * b[0] + wy * b[1] + wz * b[2];
-                    next.disp_n[v] = wx * n[0] + wy * n[1] + wz * n[2];
-                }
+                let targets = &saved_worlds[lvl_i + 1];
+                let base_px = &next.base_px;
+                let base_py = &next.base_py;
+                let base_pz = &next.base_pz;
+                let base_nx = &next.base_nx;
+                let base_ny = &next.base_ny;
+                let base_nz = &next.base_nz;
+                let dt_p = next.disp_t.as_mut_ptr() as usize;
+                let db_p = next.disp_b.as_mut_ptr() as usize;
+                let dn_p = next.disp_n.as_mut_ptr() as usize;
+                parallel_for(vc, 4096, |beg, end| unsafe {
+                    let dt = dt_p as *mut f32;
+                    let db = db_p as *mut f32;
+                    let dn = dn_p as *mut f32;
+                    for v in beg..end {
+                        let target = targets[v];
+                        let wx = target[0] - base_px[v];
+                        let wy = target[1] - base_py[v];
+                        let wz = target[2] - base_pz[v];
+                        let (t, b, n) = vertex_frame(base_nx[v], base_ny[v], base_nz[v]);
+                        *dt.add(v) = wx * t[0] + wy * t[1] + wz * t[2];
+                        *db.add(v) = wx * b[0] + wy * b[1] + wz * b[2];
+                        *dn.add(v) = wx * n[0] + wy * n[1] + wz * n[2];
+                    }
+                });
             }
         }
     }
@@ -663,27 +698,40 @@ fn coarsen_quad_grid_once(geom: &GeometryStore, topo: &HalfEdgeMesh) -> Option<C
     }
 
     let mut quads: Vec<[u32; 4]> = Vec::with_capacity(fc);
-    let mut vert_quads: Vec<Vec<usize>> = vec![Vec::new(); vc];
+    let mut vert_deg: Vec<u32> = vec![0u32; vc];
     let mut ring = Vec::with_capacity(4);
     for f in topo.face_alive.iter_ones() {
         topo.face_vertices(f, &mut ring);
         if ring.len() != 4 {
             return None;
         }
-        let qi = quads.len();
         let q = [ring[0], ring[1], ring[2], ring[3]];
         quads.push(q);
         for &v in &q {
-            vert_quads[v as usize].push(qi);
+            vert_deg[v as usize] += 1;
         }
     }
+    let mut vert_quad_off = vec![0u32; vc + 1];
+    for v in 0..vc {
+        vert_quad_off[v + 1] = vert_quad_off[v] + vert_deg[v];
+    }
+    let mut vert_quad_flat = vec![0usize; vert_quad_off[vc] as usize];
+    let mut cursor = vert_quad_off[..vc].to_vec();
+    for (qi, q) in quads.iter().enumerate() {
+        for &v in q {
+            let vu = v as usize;
+            vert_quad_flat[cursor[vu] as usize] = qi;
+            cursor[vu] += 1;
+        }
+    }
+    let vq_slice = |v: usize| -> &[usize] { &vert_quad_flat[vert_quad_off[v] as usize..vert_quad_off[v + 1] as usize] };
 
     // Build candidate `(seed_vertex, seed_role)` trials:
     // Any extraordinary vertex (`valence != 4`, e.g. valence-3 cube corner) is GUARANTEED to be an Original vertex (role 3)!
     // On an all-valence-4 mesh (e.g. torus/grid), trying vertex `0` as role 1, its edge neighbor as role 1,
     // and its opposite quad diagonal as role 1 exhaustively covers all 3 sub-lattices!
     let mut candidates: Vec<(usize, u8)> = Vec::with_capacity(4);
-    if let Some(extra) = (0..vc).find(|&v| vert_quads[v].len() != 4 && !vert_quads[v].is_empty()) {
+    if let Some(extra) = (0..vc).find(|&v| vert_deg[v] != 4 && vert_deg[v] != 0) {
         candidates.push((extra, 3));
     } else if !quads.is_empty() {
         let q0 = quads[0];
@@ -702,11 +750,12 @@ fn coarsen_quad_grid_once(geom: &GeometryStore, topo: &HalfEdgeMesh) -> Option<C
         let mut ok = true;
         while let Some(u) = queue.pop_front() {
             let ru = role[u];
-            if ru == 1 && vert_quads[u].len() != 4 {
+            let u_quads = vq_slice(u);
+            if ru == 1 && u_quads.len() != 4 {
                 ok = false;
                 break;
             }
-            for &qi in &vert_quads[u] {
+            for &qi in u_quads {
                 let q = quads[qi];
                 let Some(pos) = q.iter().position(|&x| x as usize == u) else { ok = false; break; };
                 let adj1 = q[(pos + 1) & 3] as usize;
@@ -747,9 +796,10 @@ fn coarsen_quad_grid_once(geom: &GeometryStore, topo: &HalfEdgeMesh) -> Option<C
     let role = chosen_role?;
 
     // Collect every face-center vertex (role == 1, valence == 4) and emit its coarse parent quad from its 4 opposite corners!
+    let coarse_face_est = fc / 4;
     let mut old_to_new = vec![u32::MAX; vc];
-    let mut coarse_geom = GeometryStore::default();
-    let mut finer_corners = Vec::new();
+    let mut coarse_geom = GeometryStore::with_capacity(vc / 4 + 4, coarse_face_est * 2);
+    let mut finer_corners = Vec::with_capacity(vc / 4 + 4);
     for (v, &r) in role.iter().enumerate() {
         if r == 3 {
             old_to_new[v] = coarse_geom.push_vertex([geom.px[v], geom.py[v], geom.pz[v]]);
@@ -760,30 +810,41 @@ fn coarsen_quad_grid_once(geom: &GeometryStore, topo: &HalfEdgeMesh) -> Option<C
         return None;
     }
 
-    let mut offsets = vec![0u32];
-    let mut corners = Vec::new();
-    let mut centres = DetHashMap::default();
-    let mut middles: DetHashMap<(u32, u32), u32> = DetHashMap::default();
+    let mut offsets = Vec::with_capacity(coarse_face_est + 1);
+    offsets.push(0u32);
+    let mut corners = Vec::with_capacity(coarse_face_est * 4);
+    let mut centres = crate::det_hash::det_map_with_capacity(coarse_face_est);
+    let mut middles: DetHashMap<(u32, u32), u32> = crate::det_hash::det_map_with_capacity(coarse_face_est * 2);
     for (fc_v, &r) in role.iter().enumerate() {
         if r != 1 {
             continue;
         }
-        if vert_quads[fc_v].len() != 4 {
+        let fq = vq_slice(fc_v);
+        if fq.len() != 4 {
             return None;
         }
-        // Order the 4 quads cyclically around `fc_v` by matching shared edge-mid vertices!
-        let mut qs = vert_quads[fc_v].clone();
-        let mut ordered = vec![qs.remove(0)];
-        while !qs.is_empty() {
-            let last_q = quads[*ordered.last().unwrap()];
+        // Order the 4 quads cyclically around `fc_v` by matching shared edge-mid vertices (stack-allocated)!
+        let mut ordered = [fq[0], 0, 0, 0];
+        let mut used = [true, false, false, false];
+        for step in 1..4 {
+            let last_q = quads[ordered[step - 1]];
             let p = last_q.iter().position(|&x| x as usize == fc_v)?;
             let next_edge_mid = last_q[(p + 3) & 3];
-            let next_i = qs.iter().position(|&qi| {
-                let q = quads[qi];
+            let mut found = None;
+            for cand in 1..4 {
+                if used[cand] {
+                    continue;
+                }
+                let q = quads[fq[cand]];
                 let pp = q.iter().position(|&x| x as usize == fc_v).unwrap_or(0);
-                q[(pp + 1) & 3] == next_edge_mid
-            })?;
-            ordered.push(qs.remove(next_i));
+                if q[(pp + 1) & 3] == next_edge_mid {
+                    found = Some(cand);
+                    break;
+                }
+            }
+            let next_i = found?;
+            used[next_i] = true;
+            ordered[step] = fq[next_i];
         }
         for &qi in &ordered {
             let q = quads[qi];

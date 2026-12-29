@@ -129,10 +129,50 @@ pub fn xor_runs(a: &[i32], b: &[i32], mut f: impl FnMut(i32, bool)) {
     }
 }
 
-/// State of node `i` in a row of transitions.
+/// Finds all X-face saddle nodes across the four sorted transition rows `(a, b, c, d)` corresponding
+/// to `(j, k)`, `(j + 1, k)`, `(j, k + 1)`, `(j + 1, k + 1)` in O(|a| + |b| + |c| + |d|) via a
+/// 4-way merge instead of per-node binary searches.
 #[inline]
-pub fn inside_at(tr: &[i32], i: i32) -> bool {
-    tr.partition_point(|&e| e < i) % 2 == 1
+fn saddle_across_x(a: &[i32], b: &[i32], c: &[i32], d: &[i32], s: u32, j: i32, out: &mut Vec<(u32, i32, i32)>) {
+    if (a.is_empty() && b.is_empty()) || (c.is_empty() && d.is_empty()) {
+        return;
+    }
+    let (mut ia, mut ib, mut ic, mut id) = (0usize, 0usize, 0usize, 0usize);
+    let (mut sa, mut sb, mut sc, mut sd) = (false, false, false, false);
+    let mut prev = i32::MIN;
+    loop {
+        let na = if ia < a.len() { a[ia] } else { i32::MAX };
+        let nb = if ib < b.len() { b[ib] } else { i32::MAX };
+        let nc = if ic < c.len() { c[ic] } else { i32::MAX };
+        let nd = if id < d.len() { d[id] } else { i32::MAX };
+        let next = na.min(nb).min(nc).min(nd);
+        if next == i32::MAX {
+            break;
+        }
+        if sa != sb && sa == sd && sa != sc {
+            let row_j = if sa { j + 1 } else { j };
+            for i in prev + 1..=next {
+                out.push((s, row_j, i));
+            }
+        }
+        if na == next {
+            sa = !sa;
+            ia += 1;
+        }
+        if nb == next {
+            sb = !sb;
+            ib += 1;
+        }
+        if nc == next {
+            sc = !sc;
+            ic += 1;
+        }
+        if nd == next {
+            sd = !sd;
+            id += 1;
+        }
+        prev = next;
+    }
 }
 
 /// Calls `f(i, low_inside)` where both rows have a transition at edge `i` in opposite directions:
@@ -204,13 +244,21 @@ pub fn fix_saddles(runs: &mut [SlabRuns]) -> usize {
             }
             js.sort_unstable();
             js.dedup();
+            let (mut ir, mut iu) = (0usize, 0usize);
             for &j in &js {
-                let (a, b, c, d) = (r.row_of(j), r.row_of(j + 1), up.row_of(j), up.row_of(j + 1));
-                xor_runs(a, b, |i, a_in| {
-                    if a_in == inside_at(d, i) && a_in != inside_at(c, i) {
-                        out.push((s as u32, if a_in { j + 1 } else { j }, i));
-                    }
-                });
+                while ir < r.rows_j.len() && r.rows_j[ir] < j {
+                    ir += 1;
+                }
+                while iu < up.rows_j.len() && up.rows_j[iu] < j {
+                    iu += 1;
+                }
+                let a: &[i32] = if ir < r.rows_j.len() && r.rows_j[ir] == j { &r.tr_e[r.row(ir)] } else { &[] };
+                let b_idx = if ir < r.rows_j.len() && r.rows_j[ir] == j { ir + 1 } else { ir };
+                let b: &[i32] = if b_idx < r.rows_j.len() && r.rows_j[b_idx] == j + 1 { &r.tr_e[r.row(b_idx)] } else { &[] };
+                let c: &[i32] = if iu < up.rows_j.len() && up.rows_j[iu] == j { &up.tr_e[up.row(iu)] } else { &[] };
+                let d_idx = if iu < up.rows_j.len() && up.rows_j[iu] == j { iu + 1 } else { iu };
+                let d: &[i32] = if d_idx < up.rows_j.len() && up.rows_j[d_idx] == j + 1 { &up.tr_e[up.row(d_idx)] } else { &[] };
+                saddle_across_x(a, b, c, d, s as u32, j, &mut out);
             }
             out
         });
@@ -278,4 +326,42 @@ pub fn fill_nodes(r: &mut SlabRuns, fills: &[(u32, i32, i32)]) {
     }
     out.row_start.push(out.tr_e.len() as u32);
     *r = out;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn inside_at_ref(tr: &[i32], i: i32) -> bool {
+        tr.partition_point(|&e| e < i) % 2 == 1
+    }
+
+    #[test]
+    fn saddle_across_x_matches_reference_exhaustively() {
+        let cases: [&[i32]; 6] = [
+            &[],
+            &[0, 5],
+            &[0, 3, 6, 10],
+            &[2, 5, 8, 12],
+            &[-4, -1, 2, 7],
+            &[1, 2, 3, 4, 5, 6],
+        ];
+        for a in cases {
+            for b in cases {
+                for c in cases {
+                    for d in cases {
+                        let mut expected = Vec::new();
+                        xor_runs(a, b, |i, a_in| {
+                            if a_in == inside_at_ref(d, i) && a_in != inside_at_ref(c, i) {
+                                expected.push((3u32, if a_in { 8 } else { 7 }, i));
+                            }
+                        });
+                        let mut got = Vec::new();
+                        saddle_across_x(a, b, c, d, 3u32, 7, &mut got);
+                        assert_eq!(got, expected, "mismatch for a={a:?} b={b:?} c={c:?} d={d:?}");
+                    }
+                }
+            }
+        }
+    }
 }

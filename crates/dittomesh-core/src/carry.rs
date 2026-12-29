@@ -27,6 +27,7 @@ pub(crate) struct Carry {
     verts: Vec<u32>,
     blend_starts: Vec<u32>,
     blend_parts: Weights,
+    scratch: Weights,
     /// The old face of every new one, or [`NONE`].
     faces: Vec<u32>,
     /// The other old faces of a new face that joins several.
@@ -87,6 +88,7 @@ impl Carry {
             verts: Vec::new(),
             blend_starts: vec![0],
             blend_parts: Vec::new(),
+            scratch: Vec::new(),
             faces: Vec::new(),
             joined: DetHashMap::default(),
             welded: None,
@@ -102,15 +104,19 @@ impl Carry {
         carry.faces = (0..face_slots as u32).collect();
         if let Some(topo) = topo {
             let columns: Vec<&AttrColumn> = attrs.columns.iter().filter(|((domain, _), _)| *domain == AttrDomain::Edge).map(|(_, column)| column).collect();
-            carry.edges = topo
-                .edge_alive
-                .iter_ones()
-                .filter(|&e| {
-                    let e = e as usize;
-                    [&attrs.edge_select, &attrs.edge_seam, &attrs.edge_sharp].iter().any(|set| set.get(e)) || columns.iter().any(|column| column.is_set(e))
-                })
-                .map(|e| (topo.edge_v0[e as usize], topo.edge_v1[e as usize], e))
-                .collect();
+            let has_edge_flags = [&attrs.edge_select, &attrs.edge_seam, &attrs.edge_sharp].iter().any(|set| set.count_ones() > 0);
+            if has_edge_flags || !columns.is_empty() {
+                carry.edges = topo
+                    .edge_alive
+                    .iter_ones()
+                    .filter(|&e| {
+                        let e = e as usize;
+                        [&attrs.edge_select, &attrs.edge_seam, &attrs.edge_sharp].iter().any(|set| set.get(e))
+                            || columns.iter().any(|column| column.is_set(e))
+                    })
+                    .map(|e| (topo.edge_v0[e as usize], topo.edge_v1[e as usize], e))
+                    .collect();
+            }
         }
         carry.own_normals = own_normals::Before::of(geom, attrs);
         carry.corners = OldCorners::of(geom, topo, attrs, welds, face_slots);
@@ -131,20 +137,48 @@ impl Carry {
         if !self.active {
             return;
         }
-        let mut whole: Weights = Vec::with_capacity(parts.len() * 2);
-        for &(from, weight) in parts {
-            for (old, part) in self.parts_of(from) {
+        self.blend_weighted(v, parts.iter().copied());
+    }
+
+    fn blend_weighted(&mut self, v: u32, parts: impl Iterator<Item = (u32, f32)>) {
+        let Self { verts, blend_starts, blend_parts, scratch, .. } = self;
+        scratch.clear();
+        for (from, weight) in parts {
+            let mut add_part = |old: u32, part: f32| {
                 let add = part * weight;
                 if add.abs() <= 1e-7 {
-                    continue;
+                    return;
                 }
-                match whole.iter_mut().find(|(have, _)| *have == old) {
+                match scratch.iter_mut().find(|(have, _)| *have == old) {
                     Some((_, sum)) => *sum += add,
-                    None => whole.push((old, add)),
+                    None => scratch.push((old, add)),
                 }
+            };
+            match verts.get(from as usize) {
+                None | Some(&NONE) => {}
+                Some(&code) if code & BLEND != 0 => {
+                    let i = (code & !BLEND) as usize;
+                    for &(old, part) in &blend_parts[blend_starts[i] as usize..blend_starts[i + 1] as usize] {
+                        add_part(old, part);
+                    }
+                }
+                Some(&old) => add_part(old, 1.0),
             }
         }
-        self.set_vert(v, whole);
+        let source = match scratch.as_slice() {
+            [] => NONE,
+            [(old, _)] => *old,
+            slice => {
+                blend_parts.extend_from_slice(slice);
+                blend_starts.push(blend_parts.len() as u32);
+                (blend_starts.len() as u32 - 2) | BLEND
+            }
+        };
+        let v = v as usize;
+        if verts.len() <= v {
+            verts.resize(v + 1, NONE);
+        }
+        verts[v] = source;
     }
 
     /// Vertex `v` is a mix of old vertices.
@@ -187,8 +221,7 @@ impl Carry {
     pub(crate) fn vert_amid(&mut self, v: u32, ring: &[u32]) {
         if self.active {
             let weight = 1.0 / ring.len().max(1) as f32;
-            let parts: Weights = ring.iter().map(|&r| (r, weight)).collect();
-            self.vert(v, &parts);
+            self.blend_weighted(v, ring.iter().map(|&r| (r, weight)));
         }
     }
 
@@ -259,14 +292,6 @@ impl Carry {
     pub(crate) fn weld(&mut self, new_of: Vec<u32>) {
         if self.active {
             self.welded = Some(new_of);
-        }
-    }
-
-    fn parts_of(&self, v: u32) -> Weights {
-        match self.verts.get(v as usize) {
-            None | Some(&NONE) => Vec::new(),
-            Some(&code) if code & BLEND != 0 => self.blend(code).to_vec(),
-            Some(&old) => vec![(old, 1.0)],
         }
     }
 
@@ -493,12 +518,22 @@ impl Carry {
                 }
             }
         }
-        let moved: Vec<(u32, Weights)> = moved
+        let moved: Vec<(u32, [(u32, f32); 3], usize)> = moved
             .into_iter()
-            .map(|(v, (_, t, weights))| (v, (0..3).filter(|&k| weights[k] > 0.0).map(|k| (old.tris[t as usize * 3 + k], weights[k])).collect()))
+            .map(|(v, (_, t, weights))| {
+                let mut buf = [(0u32, 0.0f32); 3];
+                let mut len = 0;
+                for k in 0..3 {
+                    if weights[k] > 0.0 {
+                        buf[len] = (old.tris[t as usize * 3 + k], weights[k]);
+                        len += 1;
+                    }
+                }
+                (v, buf, len)
+            })
             .collect();
-        for (v, parts) in moved {
-            self.set_vert(v, parts);
+        for (v, buf, len) in moved {
+            self.set_vert_slice(v, &buf[..len]);
         }
         Some(WeldedCorners { chart_of_tri, places: nearest.into_iter().map(|(key, (_, t, weights))| (key, (t, weights))).collect() })
     }

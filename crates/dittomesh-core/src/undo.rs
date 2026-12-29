@@ -62,6 +62,21 @@ pub enum UndoEntry {
 }
 
 impl UndoEntry {
+    /// Builds a parallel full-state snapshot omitting derived caches (packed vertices, adjacency, `edge_map`).
+    pub fn snapshot(
+        label: &'static str,
+        geom: &GeometryStore,
+        topo: Option<&HalfEdgeMesh>,
+        attrs: &AttributeStore,
+    ) -> Self {
+        Self::FullSnapshot {
+            label,
+            geom: geom.clone_for_undo(),
+            topo: topo.map(HalfEdgeMesh::clone_for_undo),
+            attrs: attrs.clone_for_undo(),
+        }
+    }
+
     pub fn label(&self) -> &'static str {
         match self {
             Self::SculptPositions { label, .. }
@@ -208,8 +223,11 @@ impl UndoStack {
     }
 
     fn push_step(&mut self, mut step: Step) {
-        if let UndoEntry::FullSnapshot { topo: Some(topo), .. } = &mut step.entry {
-            topo.drop_edge_map();
+        if let UndoEntry::FullSnapshot { geom, topo, .. } = &mut step.entry {
+            geom.drop_derived_caches();
+            if let Some(topo) = topo {
+                topo.drop_edge_map();
+            }
         }
         if !self.redo.is_empty() {
             self.cleared = Some((self.position(), std::mem::take(&mut self.redo)));
@@ -480,8 +498,14 @@ fn apply_and_invert(
                     pbvh.set_leaf_aabb(index, aabb);
                 }
                 pbvh.refit_hierarchy();
+                if let Some(root) = pbvh.root_aabb() {
+                    geom.aabb = root;
+                } else {
+                    geom.recompute_aabb();
+                }
+            } else {
+                geom.recompute_aabb();
             }
-            geom.recompute_aabb();
             DirtyTracker::coalesce_ranges(&mut ranges);
             let boundary_ranges = geom.recompute_normals_for_ranges_with_boundary(
                 &ranges,
@@ -552,7 +576,8 @@ fn apply_and_invert(
             topo: saved_topo,
             attrs: saved_attrs,
         } => {
-            let prev_geom = std::mem::replace(geom, saved_geom);
+            let mut prev_geom = std::mem::replace(geom, saved_geom);
+            prev_geom.drop_derived_caches();
             let mut prev_topo = std::mem::replace(topo, saved_topo);
             if let Some(kept) = &mut prev_topo {
                 kept.drop_edge_map();

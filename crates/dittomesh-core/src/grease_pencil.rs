@@ -65,12 +65,15 @@ impl GpStroke {
     /// Laplacian stroke smoothing (preserving endpoints for open strokes).
     pub fn smooth(&mut self, factor: f32, iterations: u32) {
         let n = self.points.len();
-        if n < 3 { return; }
+        let iters = iterations.min(32);
+        if n < 3 || iters == 0 { return; }
         let f = factor.clamp(0.0, 1.0);
-        for _ in 0..iterations.min(32) {
-            let prev = self.points.clone();
-            let start = if self.cyclic { 0 } else { 1 };
-            let end = if self.cyclic { n } else { n - 1 };
+        let start = if self.cyclic { 0 } else { 1 };
+        let end = if self.cyclic { n } else { n - 1 };
+        let mut prev = Vec::with_capacity(n);
+        for _ in 0..iters {
+            prev.clear();
+            prev.extend_from_slice(&self.points);
             for i in start..end {
                 let a = prev[(i + n - 1) % n];
                 let b = prev[(i + 1) % n];

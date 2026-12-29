@@ -98,7 +98,11 @@ fn same_bytes(a: &MoonshineVertex48, b: &MoonshineVertex48) -> bool {
 
 /// The value that the corners around each render vertex have in common. `None` when two of them differ.
 fn shared_by_corners(corner_vertex: &[u32], vertices: usize, of_corner: impl Fn(usize) -> u64 + Sync) -> Option<Vec<u64>> {
-    let shared: Vec<AtomicU64> = std::iter::repeat_with(|| AtomicU64::new(0)).take(vertices).collect();
+    const { assert!(std::mem::size_of::<AtomicU64>() == std::mem::size_of::<u64>() && std::mem::align_of::<AtomicU64>() == std::mem::align_of::<u64>()) };
+    let out = vec![0u64; vertices];
+    // SAFETY: `out` is uniquely owned here, `AtomicU64` has the same size and alignment as `u64`,
+    // and the atomic slice borrow ends before `out` is returned or dropped.
+    let shared: &[AtomicU64] = unsafe { std::slice::from_raw_parts(out.as_ptr().cast::<AtomicU64>(), vertices) };
     parallel_for(corner_vertex.len(), CORNERS_PER_CHUNK, |first, last| {
         for (c, &rv) in corner_vertex.iter().enumerate().take(last).skip(first) {
             shared[rv as usize].store(of_corner(c), Relaxed);
@@ -111,7 +115,7 @@ fn shared_by_corners(corner_vertex: &[u32], vertices: usize, of_corner: impl Fn(
             agree.store(false, Relaxed);
         }
     });
-    agree.into_inner().then(|| shared.into_iter().map(AtomicU64::into_inner).collect())
+    agree.into_inner().then_some(out)
 }
 
 impl SurfaceRenderCache {
@@ -208,12 +212,50 @@ impl SurfaceRenderCache {
         self.shading_key = key.filter(|_| settled);
         self.write_changed(&mesh.geom.moonshine_vertices, normals.as_deref(), uvs.as_deref());
 
-        let slots = material_slots(mesh);
-        if slots != self.tri_material_slots {
-            self.tri_material_slots = slots;
+        if self.sync_material_slots_in_place(mesh) {
             self.renew_layout();
         }
         true
+    }
+
+    /// Updates `self.tri_material_slots` in place without allocating a temporary Vec when unchanged.
+    fn sync_material_slots_in_place(&mut self, mesh: &Mesh) -> bool {
+        let tc = mesh.geom.tri_count();
+        let update_from = |slots: &mut Vec<u32>, read: &(dyn Fn(usize) -> u32 + Sync)| -> bool {
+            if slots.len() == tc {
+                let same = AtomicBool::new(true);
+                parallel_for(tc, CORNERS_PER_CHUNK, |first, last| {
+                    if same.load(Relaxed) && !(first..last).all(|t| slots[t] == read(t)) {
+                        same.store(false, Relaxed);
+                    }
+                });
+                if same.into_inner() {
+                    return false;
+                }
+            } else {
+                slots.resize(tc, 0);
+            }
+            let out = SharedMut(slots.as_mut_ptr());
+            parallel_for(tc, CORNERS_PER_CHUNK, |first, last| {
+                let out = &out;
+                for t in first..last {
+                    // SAFETY: every triangle belongs to one chunk.
+                    unsafe { *out.0.add(t) = read(t) };
+                }
+            });
+            true
+        };
+        if let Some(of_face) = mesh.attrs.get_u32(AttrDomain::Face, semantic::MATERIAL_SLOT) {
+            update_from(&mut self.tri_material_slots, &|t| of_face.get(mesh.geom.face_of_tri(t) as usize).copied().unwrap_or(0))
+        } else if let Some(of_face) = mesh.attrs.get_i32(AttrDomain::Face, semantic::MATERIAL_SLOT) {
+            update_from(&mut self.tri_material_slots, &|t| of_face.get(mesh.geom.face_of_tri(t) as usize).map_or(0, |&s| s.max(0) as u32))
+        } else if self.tri_material_slots.len() == tc && self.tri_material_slots.iter().all(|&s| s == 0) {
+            false
+        } else {
+            self.tri_material_slots.clear();
+            self.tri_material_slots.resize(tc, 0);
+            true
+        }
     }
 
     /// Writes the vertices that differ from their mesh vertex with these normals and UVs, and marks them.

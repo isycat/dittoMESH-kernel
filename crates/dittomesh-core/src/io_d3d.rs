@@ -19,9 +19,6 @@ const D3D_VERSION: u32 = 1;
 fn write_u8(out: &mut Vec<u8>, v: u8) {
     out.push(v);
 }
-fn write_u16(out: &mut Vec<u8>, v: u16) {
-    out.extend_from_slice(&v.to_le_bytes());
-}
 fn write_i32(out: &mut Vec<u8>, v: i32) {
     out.extend_from_slice(&v.to_le_bytes());
 }
@@ -79,9 +76,6 @@ impl<'a> Reader<'a> {
     }
     fn read_u8(&mut self) -> Result<u8, String> {
         Ok(self.take(1)?[0])
-    }
-    fn read_u16(&mut self) -> Result<u16, String> {
-        Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap()))
     }
     /// Reads how many items follow, which take `size` bytes each or more. A damaged count is found here, before
     /// anyone reserves memory for it.
@@ -171,13 +165,15 @@ fn write_triangle_uvs(out: &mut Vec<u8>, meshes: &[&Mesh]) {
         for (i, face) in topo.face_alive.iter_ones().enumerate() {
             face_ids[face as usize] = i as u32;
         }
+        let tc = mesh.geom.tri_count();
         write_u32(out, ordinal as u32);
-        write_u32(out, mesh.geom.tri_count() as u32);
+        write_u32(out, tc as u32);
+        out.reserve(tc * 40);
         for (tri, indices) in mesh.geom.tri_indices.chunks_exact(3).enumerate() {
             write_u32(out, face_ids[mesh.geom.tri_to_face[tri] as usize]);
             for (j, &vertex) in indices.iter().enumerate() {
                 write_u32(out, vertex);
-                for value in uv[3 * tri + j] { write_f32(out, value); }
+                write_le_slice(out, &uv[3 * tri + j]);
             }
         }
     }
@@ -223,9 +219,7 @@ fn read_triangle_uvs(r: &mut Reader<'_>, meshes: &mut [Mesh]) -> Result<(), Stri
 
 fn write_mesh(out: &mut Vec<u8>, mesh: &Mesh) {
     write_str(out, &mesh.name);
-    for &m in &mesh.transform {
-        write_f32(out, m);
-    }
+    write_le_slice(out, &mesh.transform);
     write_u8(out, u8::from(mesh.visible));
     write_u32(out, mesh.mode as u32);
 
@@ -240,27 +234,35 @@ fn write_mesh(out: &mut Vec<u8>, mesh: &Mesh) {
     let tc_est = mesh.geom.tri_count();
     out.reserve(vc * 20 + tc_est * 24 + 512);
     write_u32(out, vc as u32);
-    for i in 0..vc {
-        write_f32(out, mesh.geom.px[i]);
-        write_f32(out, mesh.geom.py[i]);
-        write_f32(out, mesh.geom.pz[i]);
+    let mut pos_chunk = [[0.0f32; 3]; 256];
+    let mut base = 0usize;
+    while base < vc {
+        let count = (vc - base).min(pos_chunk.len());
+        for k in 0..count {
+            let idx = base + k;
+            pos_chunk[k] = [mesh.geom.px[idx], mesh.geom.py[idx], mesh.geom.pz[idx]];
+        }
+        write_le_slice(out, &pos_chunk[..count]);
+        base += count;
     }
 
     // Polygons (prefer HalfEdgeMesh faces to preserve quads/n-gons + corner UVs; else triangles)
     let mut face_offsets: Vec<u32> = vec![0];
-    let mut face_verts: Vec<u32> = Vec::new();
+    let mut face_verts_owned: Vec<u32> = Vec::new();
     let mut face_mat_slots: Vec<u32> = Vec::new();
-    let mut corner_uvs_out: Vec<[f32; 2]> = Vec::new();
+    let mut corner_uvs_owned: Vec<[f32; 2]> = Vec::new();
+    let mut borrowed_face_verts: Option<&[u32]> = None;
+    let mut borrowed_corner_uvs: Option<&[[f32; 2]]> = None;
     let has_corner_uv = mesh.attrs.uv0_corner().is_some();
     let fslots = crate::dynamesh::paint::face_slots(&mesh.attrs);
 
     if let Some(hm) = mesh.topo.as_ref() {
         let live_f = hm.live_face_count();
         face_offsets.reserve(live_f);
-        face_verts.reserve(hm.total_corner_slots());
+        face_verts_owned.reserve(hm.total_corner_slots());
         face_mat_slots.reserve(live_f);
         if has_corner_uv {
-            corner_uvs_out.reserve(hm.total_corner_slots());
+            corner_uvs_owned.reserve(hm.total_corner_slots());
         }
         let projected = projected_uvs(mesh).map(|uv| {
             let mut corners = vec![[0.0; 2]; hm.total_corner_slots()];
@@ -288,9 +290,9 @@ fn write_mesh(out: &mut Vec<u8>, mesh: &Mesh) {
             let mut guard = 0usize;
             let mut count = 0usize;
             loop {
-                face_verts.push(hm.he_origin[he as usize]);
+                face_verts_owned.push(hm.he_origin[he as usize]);
                 if let Some(cuv) = corner_uvs {
-                    corner_uvs_out.push(cuv.get(he as usize).copied().unwrap_or([0.0, 0.0]));
+                    corner_uvs_owned.push(cuv.get(he as usize).copied().unwrap_or([0.0, 0.0]));
                 }
                 count += 1;
                 he = hm.he_next[he as usize];
@@ -300,42 +302,41 @@ fn write_mesh(out: &mut Vec<u8>, mesh: &Mesh) {
                 }
             }
             if count >= 3 {
-                face_offsets.push(face_verts.len() as u32);
+                face_offsets.push(face_verts_owned.len() as u32);
                 let ms = fslots.get(f as usize).copied().unwrap_or(0);
                 face_mat_slots.push(ms);
             } else {
-                face_verts.truncate(*face_offsets.last().unwrap() as usize);
+                face_verts_owned.truncate(*face_offsets.last().unwrap() as usize);
                 if has_corner_uv {
-                    corner_uvs_out.truncate(*face_offsets.last().unwrap() as usize);
+                    corner_uvs_owned.truncate(*face_offsets.last().unwrap() as usize);
                 }
             }
         }
     } else {
         let tc = mesh.geom.tri_count();
-        face_verts.reserve(tc * 3);
-        face_offsets.reserve(tc + 1);
+        face_offsets.reserve(tc);
         face_mat_slots.reserve(tc);
-        let tri_uvs = if has_corner_uv { Some(mesh.extract_triangle_uvs()) } else { None };
+        borrowed_face_verts = Some(&mesh.geom.tri_indices[..tc * 3]);
         for t in 0..tc {
-            face_verts.push(mesh.geom.tri_indices[t * 3]);
-            face_verts.push(mesh.geom.tri_indices[t * 3 + 1]);
-            face_verts.push(mesh.geom.tri_indices[t * 3 + 2]);
-            face_offsets.push(face_verts.len() as u32);
+            face_offsets.push(((t + 1) * 3) as u32);
             let f = mesh.geom.tri_to_face.get(t).copied().unwrap_or(t as u32) as usize;
             face_mat_slots.push(fslots.get(f).copied().unwrap_or(0));
-            if let Some(ref tu) = tri_uvs {
-                corner_uvs_out.push(tu[t * 3]);
-                corner_uvs_out.push(tu[t * 3 + 1]);
-                corner_uvs_out.push(tu[t * 3 + 2]);
+        }
+        if has_corner_uv {
+            match mesh.attrs.uv0_corner() {
+                Some(cuv) if cuv.len() == tc * 3 => borrowed_corner_uvs = Some(cuv),
+                _ => corner_uvs_owned = mesh.extract_triangle_uvs(),
             }
         }
     }
 
+    let face_verts = borrowed_face_verts.unwrap_or(&face_verts_owned);
+    let corner_uvs_out = borrowed_corner_uvs.unwrap_or(&corner_uvs_owned);
     let fc = face_offsets.len().saturating_sub(1);
     write_u32(out, fc as u32);
     write_le_slice(out, &face_offsets);
     write_u32(out, face_verts.len() as u32);
-    write_le_slice(out, &face_verts);
+    write_le_slice(out, face_verts);
 
     // Face material slots
     let has_mats = face_mat_slots.iter().any(|&s| s != 0);
@@ -355,7 +356,7 @@ fn write_mesh(out: &mut Vec<u8>, mesh: &Mesh) {
     let write_cuv = has_corner_uv && corner_uvs_out.len() == face_verts.len();
     write_u8(out, u8::from(write_cuv));
     if write_cuv {
-        write_le_slice(out, &corner_uvs_out);
+        write_le_slice(out, corner_uvs_out);
     }
 
     // Vertex Color0
@@ -377,13 +378,10 @@ fn write_mesh(out: &mut Vec<u8>, mesh: &Mesh) {
     let has_skin = skin_idx.is_some() && skin_wgt.is_some();
     write_u8(out, u8::from(has_skin));
     if let (Some(si), Some(sw)) = (skin_idx, skin_wgt) {
+        out.reserve(vc * 24);
         for i in 0..vc {
-            for k in 0..4 {
-                write_u16(out, si[i][k]);
-            }
-            for k in 0..4 {
-                write_f32(out, sw[i][k]);
-            }
+            write_le_slice(out, &si[i]);
+            write_le_slice(out, &sw[i]);
         }
     }
 
@@ -553,11 +551,23 @@ fn read_mesh(r: &mut Reader<'_>) -> Result<Mesh, String> {
 
     // Skin weights
     if r.read_u8()? != 0 {
+        let byte_len = vc.checked_mul(24).ok_or_else(|| "overflow in .d3d".to_string())?;
+        let raw = r.take(byte_len)?;
         let mut si = Vec::with_capacity(vc);
         let mut sw = Vec::with_capacity(vc);
-        for _ in 0..vc {
-            si.push([r.read_u16()?, r.read_u16()?, r.read_u16()?, r.read_u16()?]);
-            sw.push([r.read_f32()?, r.read_f32()?, r.read_f32()?, r.read_f32()?]);
+        for chunk in raw.chunks_exact(24) {
+            si.push([
+                u16::from_le_bytes(chunk[0..2].try_into().unwrap()),
+                u16::from_le_bytes(chunk[2..4].try_into().unwrap()),
+                u16::from_le_bytes(chunk[4..6].try_into().unwrap()),
+                u16::from_le_bytes(chunk[6..8].try_into().unwrap()),
+            ]);
+            sw.push([
+                f32::from_le_bytes(chunk[8..12].try_into().unwrap()),
+                f32::from_le_bytes(chunk[12..16].try_into().unwrap()),
+                f32::from_le_bytes(chunk[16..20].try_into().unwrap()),
+                f32::from_le_bytes(chunk[20..24].try_into().unwrap()),
+            ]);
         }
         mesh.attrs.set_column(AttrDomain::Vertex, semantic::SKIN_INDICES4, AttrColumn::U16x4(si));
         mesh.attrs.set_column(AttrDomain::Vertex, semantic::SKIN_WEIGHTS4, AttrColumn::Vec4(sw));
@@ -566,12 +576,13 @@ fn read_mesh(r: &mut Reader<'_>) -> Result<Mesh, String> {
     // Edge tags
     let tag_count = r.read_count(13)?;
     if tag_count > 0 {
+        let raw = r.take(tag_count * 13)?;
         let mut tags = Vec::with_capacity(tag_count);
-        for _ in 0..tag_count {
-            let a = r.read_u32()?;
-            let b = r.read_u32()?;
-            let fl = r.read_u8()?;
-            let cr = r.read_f32()?;
+        for chunk in raw.chunks_exact(13) {
+            let a = u32::from_le_bytes(chunk[0..4].try_into().unwrap());
+            let b = u32::from_le_bytes(chunk[4..8].try_into().unwrap());
+            let fl = chunk[8];
+            let cr = f32::from_le_bytes(chunk[9..13].try_into().unwrap());
             tags.push((a, b, fl, cr));
         }
         mesh.ensure_topology();

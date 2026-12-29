@@ -57,12 +57,7 @@ pub fn subdivide_catmull_clark_fast(
     }
 
     if let Some(u) = undo {
-        u.push(UndoEntry::FullSnapshot {
-            label: "Catmull-Clark Subdivide",
-            geom: geom.clone(),
-            topo: topo.clone(),
-            attrs: attrs.clone(),
-        });
+        u.push(UndoEntry::snapshot("Catmull-Clark Subdivide", geom, topo.as_ref(), attrs));
     }
 
     let mut carry = Carry::new(geom, topo.as_ref(), attrs);
@@ -1775,12 +1770,7 @@ pub fn subdivide_simple(
     }
 
     if let Some(u) = undo {
-        u.push(UndoEntry::FullSnapshot {
-            label: "Subdivide",
-            geom: geom.clone(),
-            topo: topo.clone(),
-            attrs: attrs.clone(),
-        });
+        u.push(UndoEntry::snapshot("Subdivide", geom, topo.as_ref(), attrs));
     }
 
     for _ in 0..levels {

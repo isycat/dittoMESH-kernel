@@ -266,7 +266,7 @@ pub(crate) fn write(geom: &GeometryStore, attrs: &mut AttributeStore, normals: &
 
 /// Takes the normals of its own from the mesh: its shading follows from its angles again.
 pub(crate) fn forget(attrs: &mut AttributeStore) {
-    attrs.columns.remove(&(AttrDomain::Corner, semantic::OWN_NORMAL.to_string()));
+    attrs.remove(AttrDomain::Corner, semantic::OWN_NORMAL);
 }
 
 /// Takes them from the triangles that `picked` names by their number.

@@ -222,24 +222,112 @@ pub export fn dm_zig_pack_moonshine_vertices(
     const default_col: u32 = 0xFFFFFFFF;
 
     var k: usize = 0;
+    while (k + LANE <= count) : (k += LANE) {
+        const v0 = start + k;
+        const pxs: [LANE]f32 = px[v0..][0..LANE].*;
+        const pys: [LANE]f32 = py[v0..][0..LANE].*;
+        const pzs: [LANE]f32 = pz[v0..][0..LANE].*;
+        const nxs: V8 = nx[v0..][0..LANE].*;
+        const nys: V8 = ny[v0..][0..LANE].*;
+        const nzs: V8 = nz[v0..][0..LANE].*;
+        const octs: [LANE]u32 = m.packOctahedral8(nxs, nys, nzs);
+
+        var tans: [LANE]u32 = @splat(default_tan);
+        if (tangents_xyzw) |tp| {
+            inline for (0..LANE) |lane| {
+                const b = (v0 + lane) * 4;
+                tans[lane] = m.packSnorm8x4(tp[b..][0..4].*);
+            }
+        }
+
+        var cols: [LANE]u32 = @splat(default_col);
+        if (colors_rgba) |cp| {
+            inline for (0..LANE) |lane| {
+                const b = (v0 + lane) * 4;
+                cols[lane] = m.packUnorm8x4(cp[b..][0..4].*);
+            }
+        }
+
+        if (uv1 == null and uv2 == null) {
+            if (uv0) |p0| {
+                inline for (0..LANE) |lane| {
+                    const v = v0 + lane;
+                    const uv_idx = v * 2;
+                    out[v] = .{
+                        .px = pxs[lane],
+                        .py = pys[lane],
+                        .pz = pzs[lane],
+                        .oct_normal = octs[lane],
+                        .snorm8_tangent = tans[lane],
+                        .unorm8_color = cols[lane],
+                        .uv0_u = p0[uv_idx],
+                        .uv0_v = p0[uv_idx + 1],
+                        .uv1_u = 0.0,
+                        .uv1_v = 0.0,
+                        .uv2_u = 0.0,
+                        .uv2_v = 0.0,
+                    };
+                }
+            } else {
+                inline for (0..LANE) |lane| {
+                    const v = v0 + lane;
+                    out[v] = .{
+                        .px = pxs[lane],
+                        .py = pys[lane],
+                        .pz = pzs[lane],
+                        .oct_normal = octs[lane],
+                        .snorm8_tangent = tans[lane],
+                        .unorm8_color = cols[lane],
+                        .uv0_u = 0.0,
+                        .uv0_v = 0.0,
+                        .uv1_u = 0.0,
+                        .uv1_v = 0.0,
+                        .uv2_u = 0.0,
+                        .uv2_v = 0.0,
+                    };
+                }
+            }
+        } else {
+            inline for (0..LANE) |lane| {
+                const v = v0 + lane;
+                const uv_idx = v * 2;
+                const t_u0, const t_v0 = if (uv0) |p| .{ p[uv_idx], p[uv_idx + 1] } else .{ @as(f32, 0.0), @as(f32, 0.0) };
+                const t_u1, const t_v1 = if (uv1) |p| .{ p[uv_idx], p[uv_idx + 1] } else .{ @as(f32, 0.0), @as(f32, 0.0) };
+                const t_u2, const t_v2 = if (uv2) |p| .{ p[uv_idx], p[uv_idx + 1] } else .{ @as(f32, 0.0), @as(f32, 0.0) };
+                out[v] = .{
+                    .px = pxs[lane],
+                    .py = pys[lane],
+                    .pz = pzs[lane],
+                    .oct_normal = octs[lane],
+                    .snorm8_tangent = tans[lane],
+                    .unorm8_color = cols[lane],
+                    .uv0_u = t_u0,
+                    .uv0_v = t_v0,
+                    .uv1_u = t_u1,
+                    .uv1_v = t_v1,
+                    .uv2_u = t_u2,
+                    .uv2_v = t_v2,
+                };
+            }
+        }
+    }
+
     while (k < count) : (k += 1) {
         const v = start + k;
         const packed_n = m.packOctahedral(nx[v], ny[v], nz[v]);
         const packed_t = if (tangents_xyzw) |tp| blk: {
             const b = v * 4;
-            break :blk m.snorm8(tp[b]) | (m.snorm8(tp[b + 1]) << 8) | (m.snorm8(tp[b + 2]) << 16) | (m.snorm8(tp[b + 3]) << 24);
+            break :blk m.packSnorm8x4(tp[b..][0..4].*);
         } else default_tan;
         const packed_c = if (colors_rgba) |cp| blk: {
             const b = v * 4;
-            break :blk m.unorm8(cp[b]) | (m.unorm8(cp[b + 1]) << 8) | (m.unorm8(cp[b + 2]) << 16) | (m.unorm8(cp[b + 3]) << 24);
+            break :blk m.packUnorm8x4(cp[b..][0..4].*);
         } else default_col;
 
-        const t_u0 = if (uv0) |p| p[v * 2] else 0.0;
-        const t_v0 = if (uv0) |p| p[v * 2 + 1] else 0.0;
-        const t_u1 = if (uv1) |p| p[v * 2] else 0.0;
-        const t_v1 = if (uv1) |p| p[v * 2 + 1] else 0.0;
-        const t_u2 = if (uv2) |p| p[v * 2] else 0.0;
-        const t_v2 = if (uv2) |p| p[v * 2 + 1] else 0.0;
+        const uv_idx = v * 2;
+        const t_u0, const t_v0 = if (uv0) |p| .{ p[uv_idx], p[uv_idx + 1] } else .{ @as(f32, 0.0), @as(f32, 0.0) };
+        const t_u1, const t_v1 = if (uv1) |p| .{ p[uv_idx], p[uv_idx + 1] } else .{ @as(f32, 0.0), @as(f32, 0.0) };
+        const t_u2, const t_v2 = if (uv2) |p| .{ p[uv_idx], p[uv_idx + 1] } else .{ @as(f32, 0.0), @as(f32, 0.0) };
 
         out[v] = .{
             .px = px[v],

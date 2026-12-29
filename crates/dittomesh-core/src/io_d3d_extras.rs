@@ -287,8 +287,7 @@ fn read_column(r: &mut Reader<'_>) -> Result<(AttrDomain, String, AttrColumn), S
 /// The set bits, by their place in `order`.
 fn write_bits(out: &mut Vec<u8>, bits: &BitSet, order: impl Iterator<Item = u32>) {
     let set: Vec<u32> = (0u32..).zip(order).filter(|&(_, at)| bits.get(at as usize)).map(|(i, _)| i).collect();
-    write_u32(out, set.len() as u32);
-    set.iter().for_each(|&i| write_u32(out, i));
+    write_indices(out, &set);
 }
 
 fn read_bits(r: &mut Reader<'_>, bits: &mut BitSet, len: usize, place: impl Fn(usize) -> Option<u32>) -> Result<(), String> {
@@ -445,9 +444,22 @@ fn read_own_normals(r: &mut Reader<'_>, mesh: &mut Mesh) -> Result<(), String> {
 
 fn write_columns(out: &mut Vec<u8>, mesh: &Mesh, places: &Places) {
     let vertices = mesh.geom.vertex_count();
+    let faces_identity = places.faces.iter().enumerate().all(|(i, &f)| i as u32 == f);
+    let corners_identity = places.corners.iter().enumerate().all(|(i, &c)| i as u32 == c);
     for ((domain, name), column) in &mesh.attrs.columns {
         let empty_mask = name == semantic::SCULPT_MASK && is_zero(column);
         if *domain == AttrDomain::Edge || column.is_empty() || empty_mask || stored_elsewhere(*domain, name) {
+            continue;
+        }
+        let borrowed = match domain {
+            AttrDomain::Vertex => column.len() == vertices,
+            AttrDomain::Face => faces_identity && column.len() == places.faces.len(),
+            AttrDomain::Corner => corners_identity && column.len() == places.corners.len(),
+            AttrDomain::Mesh => true,
+            AttrDomain::Edge => false,
+        };
+        if borrowed {
+            record(out, COLUMNS, |out| write_column(out, *domain, name, column));
             continue;
         }
         let mut column = column.clone();
@@ -498,6 +510,7 @@ fn write_edge_columns(out: &mut Vec<u8>, mesh: &Mesh) {
     let edges: Vec<u32> = topo.edge_alive.iter_ones().collect();
     record(out, EDGE_COLUMNS, |out| {
         write_u32(out, edges.len() as u32);
+        out.reserve(edges.len() * 8);
         for &edge in &edges {
             write_u32(out, topo.edge_v0[edge as usize]);
             write_u32(out, topo.edge_v1[edge as usize]);

@@ -145,6 +145,37 @@ impl BitSet {
         }
     }
 
+    /// Sets bits `0..count` to match `mask` (word-wise) and clears all bits beyond `count`.
+    pub fn copy_masked(&mut self, mask: &BitSet, count: usize) {
+        let n = count.min(self.len).min(mask.len);
+        self.clear_all();
+        if n == 0 {
+            return;
+        }
+        let full = n / 64;
+        self.words[..full].copy_from_slice(&mask.words[..full]);
+        let rem = n % 64;
+        if rem != 0 {
+            self.words[full] = mask.words[full] & ((1u64 << rem) - 1);
+        }
+    }
+
+    /// Toggles every bit in `0..count` where `mask` is set (word-wise).
+    pub fn xor_masked(&mut self, mask: &BitSet, count: usize) {
+        let n = count.min(self.len).min(mask.len);
+        if n == 0 {
+            return;
+        }
+        let full = n / 64;
+        for w in 0..full {
+            self.words[w] ^= mask.words[w];
+        }
+        let rem = n % 64;
+        if rem != 0 {
+            self.words[full] ^= mask.words[full] & ((1u64 << rem) - 1);
+        }
+    }
+
     pub fn count_ones(&self) -> usize {
         self.words.iter().map(|w| w.count_ones() as usize).sum()
     }

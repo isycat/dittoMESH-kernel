@@ -872,10 +872,26 @@ impl LayerSteps {
     pub(super) fn add_patch(&mut self, after: StepContent, mut which: Vec<(u32, TileBits)>) {
         // One patch after another is one with both.
         if let Some(StepKind::Patch(last)) = self.steps.last().map(|step| &step.kind).filter(|_| self.steps.last().is_some_and(|step| step.name.is_empty() && step.shows() && step.opacity == 1.0 && step.blend == StepBlend::Normal)) {
-            for (tile, bits) in &last.which {
-                match which.iter_mut().find(|(known, _)| known == tile) {
-                    Some((_, known)) => known.iter_mut().zip(bits.iter()).for_each(|(known, bits)| *known |= bits),
-                    None => which.push((*tile, bits.clone())),
+            if which.len().saturating_mul(last.which.len()) > 256 {
+                let mut index: crate::det_hash::DetHashMap<u32, usize> =
+                    crate::det_hash::det_map_with_capacity(which.len() + last.which.len());
+                for (i, &(tile, _)) in which.iter().enumerate() {
+                    index.insert(tile, i);
+                }
+                for (tile, bits) in &last.which {
+                    if let Some(&at) = index.get(tile) {
+                        which[at].1.iter_mut().zip(bits.iter()).for_each(|(known, bits)| *known |= bits);
+                    } else {
+                        index.insert(*tile, which.len());
+                        which.push((*tile, bits.clone()));
+                    }
+                }
+            } else {
+                for (tile, bits) in &last.which {
+                    match which.iter_mut().find(|(known, _)| known == tile) {
+                        Some((_, known)) => known.iter_mut().zip(bits.iter()).for_each(|(known, bits)| *known |= bits),
+                        None => which.push((*tile, bits.clone())),
+                    }
                 }
             }
             self.steps.pop();
@@ -986,17 +1002,17 @@ impl MaterialLayerStack {
                 }
                 StepKind::Pixels(pixels) => content.lay_over(&pixels.texels(size), step.opacity, step.blend, of_mask),
                 StepKind::Patch(patch) if patch.after.size() == size => {
-                    let below = content.clone();
+                    let below = (step.opacity < 1.0).then(|| content.clone());
                     content.copy_from(&patch.after, &patch.which);
-                    if step.opacity < 1.0 {
+                    if let Some(below) = below {
                         content = below.mixed_with(&content, step.opacity);
                     }
                 }
                 StepKind::Patch(_) => {}
                 StepKind::Painted(_) | StepKind::PaintedMask(_) => {
-                    let below = content.clone();
+                    let below = (step.opacity < 1.0).then(|| content.clone());
                     content = self.paint_step(layer_id, of_mask, content, &step.kind, ground.mesh);
-                    if step.opacity < 1.0 {
+                    if let Some(below) = below {
                         content = below.mixed_with(&content, step.opacity);
                     }
                 }

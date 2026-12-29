@@ -46,7 +46,7 @@ pub(crate) fn bevel_edges(
     if edges.is_empty() || width <= 1e-6 {
         return EditResult::of(geom, topo);
     }
-    push_topo_undo(label, geom, &Some(topo.clone()), attrs, undo);
+    push_topo_undo(label, geom, Some(topo), attrs, undo);
     let mut bevel = Bevel::of(topo, &edges, Carry::new(geom, Some(topo), attrs));
     bevel.place_corners(geom, topo, width);
     let strips = bevel.strips(geom, topo, segments.max(1) as usize, profile);

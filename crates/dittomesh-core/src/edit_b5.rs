@@ -180,12 +180,7 @@ pub fn make_edge_or_face(
     }
 
     if let Some(u) = undo {
-        u.push(UndoEntry::FullSnapshot {
-            label: "Make Face (F)",
-            geom: geom.clone(),
-            topo: Some(topo.clone()),
-            attrs: attrs.clone(),
-        });
+        u.push(UndoEntry::snapshot("Make Face (F)", geom, Some(topo), attrs));
     }
 
     let (positions, mut polys, mut from) = extract_polys(geom, topo);
@@ -300,12 +295,7 @@ pub fn connect_vertex_path(
     }
 
     if let Some(u) = undo {
-        u.push(UndoEntry::FullSnapshot {
-            label: "Connect Vertex Path (J)",
-            geom: geom.clone(),
-            topo: Some(topo.clone()),
-            attrs: attrs.clone(),
-        });
+        u.push(UndoEntry::snapshot("Connect Vertex Path (J)", geom, Some(topo), attrs));
     }
 
     let (positions, polys, faces) = extract_polys(geom, topo);
@@ -522,12 +512,7 @@ pub fn grid_fill(
     ring.rotate_left(rot);
 
     if let Some(u) = undo {
-        u.push(UndoEntry::FullSnapshot {
-            label: "Grid Fill",
-            geom: geom.clone(),
-            topo: Some(topo.clone()),
-            attrs: attrs.clone(),
-        });
+        u.push(UndoEntry::snapshot("Grid Fill", geom, Some(topo), attrs));
     }
 
     let (mut positions, mut polys, mut from) = extract_polys(geom, topo);
@@ -616,12 +601,7 @@ pub fn edge_slide(
         return 0;
     }
     if let Some(u) = undo {
-        u.push(UndoEntry::FullSnapshot {
-            label: "Edge Slide",
-            geom: geom.clone(),
-            topo: Some(topo.clone()),
-            attrs: attrs.clone(),
-        });
+        u.push(UndoEntry::snapshot("Edge Slide", geom, Some(topo), attrs));
     }
     let mut touched: Vec<u32> = Vec::with_capacity(moves.len());
     for &(v, to) in &moves {
@@ -822,12 +802,7 @@ pub fn loop_cut_multi(
     let places = loop_cut_places(cuts, offset);
     let n_cuts = places.len() as u32;
     if let Some(u) = undo {
-        u.push(UndoEntry::FullSnapshot {
-            label: "Multi-Cut Loop Cut",
-            geom: geom.clone(),
-            topo: Some(topo.clone()),
-            attrs: attrs.clone(),
-        });
+        u.push(UndoEntry::snapshot("Multi-Cut Loop Cut", geom, Some(topo), attrs));
     }
     if n_cuts == 1 {
         return crate::edit::loop_cut(geom, topo, attrs, pbvh, dirty, None, start_edge, places[0]);
@@ -925,12 +900,7 @@ pub fn extrude_individual_faces(
         };
     }
     if let Some(u) = undo {
-        u.push(UndoEntry::FullSnapshot {
-            label: "Extrude Individual Faces",
-            geom: geom.clone(),
-            topo: Some(topo.clone()),
-            attrs: attrs.clone(),
-        });
+        u.push(UndoEntry::snapshot("Extrude Individual Faces", geom, Some(topo), attrs));
     }
 
     let mut positions = extract_positions(geom);
@@ -991,12 +961,7 @@ pub fn extrude_manifold(
     distance: f32,
 ) -> EditResult {
     if let Some(u) = undo {
-        u.push(UndoEntry::FullSnapshot {
-            label: "Extrude Manifold",
-            geom: geom.clone(),
-            topo: Some(topo.clone()),
-            attrs: attrs.clone(),
-        });
+        u.push(UndoEntry::snapshot("Extrude Manifold", geom, Some(topo), attrs));
     }
     crate::edit::extrude_selected_faces(geom, topo, attrs, pbvh, dirty, None, [0.0; 3], distance);
     crate::edit::merge_vertices_by_distance(geom, topo, attrs, pbvh, dirty, None, 1e-4);
@@ -1023,12 +988,7 @@ pub fn extrude_edges(
         };
     }
     if let Some(u) = undo {
-        u.push(UndoEntry::FullSnapshot {
-            label: "Extrude Edges",
-            geom: geom.clone(),
-            topo: Some(topo.clone()),
-            attrs: attrs.clone(),
-        });
+        u.push(UndoEntry::snapshot("Extrude Edges", geom, Some(topo), attrs));
     }
     let (mut positions, mut polys, mut from) = extract_polys(geom, topo);
     let mut carry = Carry::new(geom, Some(topo), attrs);
@@ -1082,12 +1042,7 @@ pub fn inset_faces_ex(
             };
         }
         if let Some(u) = undo {
-            u.push(UndoEntry::FullSnapshot {
-                label: "Inset Individual Faces",
-                geom: geom.clone(),
-                topo: Some(topo.clone()),
-                attrs: attrs.clone(),
-            });
+            u.push(UndoEntry::snapshot("Inset Individual Faces", geom, Some(topo), attrs));
         }
         let mut positions = extract_positions(geom);
         let mut carry = Carry::new(geom, Some(topo), attrs);
@@ -1222,12 +1177,7 @@ pub fn dissolve_selected_vertices(
         };
     }
     if let Some(u) = undo {
-        u.push(UndoEntry::FullSnapshot {
-            label: "Dissolve Vertices",
-            geom: geom.clone(),
-            topo: Some(topo.clone()),
-            attrs: attrs.clone(),
-        });
+        u.push(UndoEntry::snapshot("Dissolve Vertices", geom, Some(topo), attrs));
     }
     let (positions, polys, faces) = extract_polys(geom, topo);
     let mut carry = Carry::new(geom, Some(topo), attrs);
@@ -1305,12 +1255,7 @@ pub fn dissolve_selected_faces(
         };
     }
     if let Some(u) = undo {
-        u.push(UndoEntry::FullSnapshot {
-            label: "Dissolve Faces",
-            geom: geom.clone(),
-            topo: Some(topo.clone()),
-            attrs: attrs.clone(),
-        });
+        u.push(UndoEntry::snapshot("Dissolve Faces", geom, Some(topo), attrs));
     }
     let positions = extract_positions(geom);
     let mut carry = Carry::new(geom, Some(topo), attrs);
@@ -1425,12 +1370,7 @@ pub fn collapse_selected_edges(
         };
     }
     if let Some(u) = undo {
-        u.push(UndoEntry::FullSnapshot {
-            label: "Collapse Edges",
-            geom: geom.clone(),
-            topo: Some(topo.clone()),
-            attrs: attrs.clone(),
-        });
+        u.push(UndoEntry::snapshot("Collapse Edges", geom, Some(topo), attrs));
     }
     let (mut positions, polys, faces) = extract_polys(geom, topo);
     let mut carry = Carry::welding(geom, Some(topo), attrs);
@@ -1505,12 +1445,7 @@ pub fn edge_split_selected(
         };
     }
     if let Some(u) = undo {
-        u.push(UndoEntry::FullSnapshot {
-            label: "Edge Split",
-            geom: geom.clone(),
-            topo: Some(topo.clone()),
-            attrs: attrs.clone(),
-        });
+        u.push(UndoEntry::snapshot("Edge Split", geom, Some(topo), attrs));
     }
 
     let (mut positions, mut polys, from) = extract_polys(geom, topo);
@@ -1549,17 +1484,19 @@ pub fn edge_split_selected(
             while let Some(u) = q.pop_front() {
                 group.push(faces[u]);
                 let fu = &polys[faces[u]];
-                let mut u_nbs = Vec::new();
+                let mut u_nbs = [0u32; 2];
+                let mut u_nbs_len = 0usize;
                 if let Some(pos) = fu.iter().position(|&x| x == v) {
-                    u_nbs.push(fu[(pos + 1) % fu.len()]);
-                    u_nbs.push(fu[(pos + fu.len() - 1) % fu.len()]);
+                    u_nbs[0] = fu[(pos + 1) % fu.len()];
+                    u_nbs[1] = fu[(pos + fu.len() - 1) % fu.len()];
+                    u_nbs_len = 2;
                 }
                 for w in 0..faces.len() {
                     if visited[w] {
                         continue;
                     }
                     let fw = &polys[faces[w]];
-                    let shares_unsplit = u_nbs.iter().any(|&nb| {
+                    let shares_unsplit = u_nbs[..u_nbs_len].iter().any(|&nb| {
                         let key = if v < nb { (v, nb) } else { (nb, v) };
                         !sel_edges.contains(&key) && fw.contains(&nb)
                     });
@@ -1612,12 +1549,7 @@ pub fn rip_selected_vertices(
         };
     }
     if let Some(u) = undo {
-        u.push(UndoEntry::FullSnapshot {
-            label: if fill { "Rip Fill" } else { "Rip Vertices" },
-            geom: geom.clone(),
-            topo: Some(topo.clone()),
-            attrs: attrs.clone(),
-        });
+        u.push(UndoEntry::snapshot(if fill { "Rip Fill" } else { "Rip Vertices" }, geom, Some(topo), attrs));
     }
     let (mut positions, mut polys, mut from) = extract_polys(geom, topo);
     let mut carry = Carry::new(geom, Some(topo), attrs);
@@ -1717,21 +1649,19 @@ pub fn bevel_edges_b5(
                 f_normals[f as usize] = poly_normal_geom(geom, &ring);
             }
         }
-        let weights = if use_weights {
-            match attrs.get(AttrDomain::Edge, semantic::BEVEL_WEIGHT) {
-                Some(AttrColumn::F32(w)) => Some(w.clone()),
-                _ => None,
-            }
-        } else {
-            None
-        };
+        let weights_key = use_weights.then(|| (AttrDomain::Edge, semantic::BEVEL_WEIGHT.to_string()));
+        let weights: Option<&[f32]> = weights_key.as_ref().and_then(|k| match attrs.columns.get(k) {
+            Some(AttrColumn::F32(w)) => Some(w.as_slice()),
+            _ => None,
+        });
+        let edge_select = &mut attrs.edge_select;
         let cos_thresh = angle_limit_rad.cos();
         for e in topo.edge_alive.iter_ones() {
-            if let Some(ref w) = weights
+            if let Some(w) = weights
                 && (e as usize) < w.len()
                 && w[e as usize] > 0.0
             {
-                attrs.edge_select.set(e as usize, true);
+                edge_select.set(e as usize, true);
                 continue;
             }
             if angle_limit_rad > 0.0 {
@@ -1757,11 +1687,11 @@ pub fn bevel_edges_b5(
                     let n1 = f_normals[adj_f[1] as usize];
                     let dot = (n0[0] * n1[0] + n0[1] * n1[1] + n0[2] * n1[2]).clamp(-1.0, 1.0);
                     if dot < cos_thresh {
-                        attrs.edge_select.set(e as usize, true);
+                        edge_select.set(e as usize, true);
                     }
                 }
             } else if weights.is_none() {
-                attrs.edge_select.set(e as usize, true);
+                edge_select.set(e as usize, true);
             }
         }
     }
@@ -1802,14 +1732,12 @@ pub fn shear_vertices(
     pivot: [f32; 3],
 ) -> u32 {
     let vc = geom.vertex_count();
-    let use_sel = attrs.vert_select.count_ones() > 0;
+    let sel_count = attrs.vert_select.count_ones();
+    let use_sel = sel_count > 0;
     let sa = shear_axis.min(2);
     let oa = ortho_axis.min(2);
     let mut moved = 0u32;
-    for v in 0..vc {
-        if use_sel && !attrs.vert_select.get(v) {
-            continue;
-        }
+    let mut apply_v = |geom: &mut GeometryStore, v: usize| {
         let p = [geom.px[v], geom.py[v], geom.pz[v]];
         let delta = (p[oa] - pivot[oa]) * factor;
         match sa {
@@ -1818,12 +1746,36 @@ pub fn shear_vertices(
             _ => geom.pz[v] += delta,
         }
         moved += 1;
-    }
-    if moved > 0 {
-        geom.recompute_normals_full();
-        geom.recompute_aabb();
-        pbvh.invalidate();
-        dirty.mark_all_dirty(vc as u32);
+    };
+    if use_sel {
+        let mut touched = Vec::with_capacity(sel_count);
+        for vu in attrs.vert_select.iter_ones() {
+            let v = vu as usize;
+            if v < vc {
+                apply_v(geom, v);
+                touched.push(vu);
+            }
+        }
+        if moved > 0 {
+            pbvh.invalidate();
+            if touched.len() * 4 < vc {
+                geom.update_touched_vertices_local(&touched, dirty);
+            } else {
+                geom.recompute_normals_full();
+                geom.recompute_aabb();
+                dirty.mark_all_dirty(vc as u32);
+            }
+        }
+    } else {
+        for v in 0..vc {
+            apply_v(geom, v);
+        }
+        if moved > 0 {
+            geom.recompute_normals_full();
+            geom.recompute_aabb();
+            pbvh.invalidate();
+            dirty.mark_all_dirty(vc as u32);
+        }
     }
     moved
 }
@@ -1837,20 +1789,31 @@ pub fn to_sphere(
     factor: f32,
 ) -> u32 {
     let vc = geom.vertex_count();
-    let use_sel = attrs.vert_select.count_ones() > 0;
-    let mut count = 0usize;
-    let mut c = [0.0f32; 3];
-    for v in 0..vc {
-        if use_sel && !attrs.vert_select.get(v) {
-            continue;
-        }
-        c[0] += geom.px[v];
-        c[1] += geom.py[v];
-        c[2] += geom.pz[v];
-        count += 1;
-    }
+    let sel_count = attrs.vert_select.count_ones();
+    let use_sel = sel_count > 0;
+    let selected: Vec<u32> = if use_sel {
+        attrs.vert_select.iter_ones().filter(|&v| (v as usize) < vc).collect()
+    } else {
+        Vec::new()
+    };
+    let count = if use_sel { selected.len() } else { vc };
     if count == 0 {
         return 0;
+    }
+    let mut c = [0.0f32; 3];
+    if use_sel {
+        for &vu in &selected {
+            let v = vu as usize;
+            c[0] += geom.px[v];
+            c[1] += geom.py[v];
+            c[2] += geom.pz[v];
+        }
+    } else {
+        for v in 0..vc {
+            c[0] += geom.px[v];
+            c[1] += geom.py[v];
+            c[2] += geom.pz[v];
+        }
     }
     let inv_cnt = 1.0 / count as f32;
     c[0] *= inv_cnt;
@@ -1858,22 +1821,26 @@ pub fn to_sphere(
     c[2] *= inv_cnt;
 
     let mut avg_r = 0.0f32;
-    for v in 0..vc {
-        if use_sel && !attrs.vert_select.get(v) {
-            continue;
+    if use_sel {
+        for &vu in &selected {
+            let v = vu as usize;
+            let dx = geom.px[v] - c[0];
+            let dy = geom.py[v] - c[1];
+            let dz = geom.pz[v] - c[2];
+            avg_r += (dx * dx + dy * dy + dz * dz).sqrt();
         }
-        let dx = geom.px[v] - c[0];
-        let dy = geom.py[v] - c[1];
-        let dz = geom.pz[v] - c[2];
-        avg_r += (dx * dx + dy * dy + dz * dz).sqrt();
+    } else {
+        for v in 0..vc {
+            let dx = geom.px[v] - c[0];
+            let dy = geom.py[v] - c[1];
+            let dz = geom.pz[v] - c[2];
+            avg_r += (dx * dx + dy * dy + dz * dz).sqrt();
+        }
     }
     avg_r *= inv_cnt;
 
     let f = factor.clamp(0.0, 1.0);
-    for v in 0..vc {
-        if use_sel && !attrs.vert_select.get(v) {
-            continue;
-        }
+    let apply_v = |geom: &mut GeometryStore, v: usize| {
         let dx = geom.px[v] - c[0];
         let dy = geom.py[v] - c[1];
         let dz = geom.pz[v] - c[2];
@@ -1884,11 +1851,28 @@ pub fn to_sphere(
         geom.px[v] += (tx - geom.px[v]) * f;
         geom.py[v] += (ty - geom.py[v]) * f;
         geom.pz[v] += (tz - geom.pz[v]) * f;
+    };
+    if use_sel {
+        for &vu in &selected {
+            apply_v(geom, vu as usize);
+        }
+        pbvh.invalidate();
+        if selected.len() * 4 < vc {
+            geom.update_touched_vertices_local(&selected, dirty);
+        } else {
+            geom.recompute_normals_full();
+            geom.recompute_aabb();
+            dirty.mark_all_dirty(vc as u32);
+        }
+    } else {
+        for v in 0..vc {
+            apply_v(geom, v);
+        }
+        geom.recompute_normals_full();
+        geom.recompute_aabb();
+        pbvh.invalidate();
+        dirty.mark_all_dirty(vc as u32);
     }
-    geom.recompute_normals_full();
-    geom.recompute_aabb();
-    pbvh.invalidate();
-    dirty.mark_all_dirty(vc as u32);
     count as u32
 }
 
@@ -1901,30 +1885,38 @@ pub fn push_pull(
     distance: f32,
 ) -> u32 {
     let vc = geom.vertex_count();
-    let use_sel = attrs.vert_select.count_ones() > 0;
-    let mut count = 0usize;
-    let mut c = [0.0f32; 3];
-    for v in 0..vc {
-        if use_sel && !attrs.vert_select.get(v) {
-            continue;
-        }
-        c[0] += geom.px[v];
-        c[1] += geom.py[v];
-        c[2] += geom.pz[v];
-        count += 1;
-    }
+    let sel_count = attrs.vert_select.count_ones();
+    let use_sel = sel_count > 0;
+    let selected: Vec<u32> = if use_sel {
+        attrs.vert_select.iter_ones().filter(|&v| (v as usize) < vc).collect()
+    } else {
+        Vec::new()
+    };
+    let count = if use_sel { selected.len() } else { vc };
     if count == 0 {
         return 0;
+    }
+    let mut c = [0.0f32; 3];
+    if use_sel {
+        for &vu in &selected {
+            let v = vu as usize;
+            c[0] += geom.px[v];
+            c[1] += geom.py[v];
+            c[2] += geom.pz[v];
+        }
+    } else {
+        for v in 0..vc {
+            c[0] += geom.px[v];
+            c[1] += geom.py[v];
+            c[2] += geom.pz[v];
+        }
     }
     let inv_cnt = 1.0 / count as f32;
     c[0] *= inv_cnt;
     c[1] *= inv_cnt;
     c[2] *= inv_cnt;
 
-    for v in 0..vc {
-        if use_sel && !attrs.vert_select.get(v) {
-            continue;
-        }
+    let apply_v = |geom: &mut GeometryStore, v: usize| {
         let dx = geom.px[v] - c[0];
         let dy = geom.py[v] - c[1];
         let dz = geom.pz[v] - c[2];
@@ -1932,11 +1924,28 @@ pub fn push_pull(
         geom.px[v] += dx * scale;
         geom.py[v] += dy * scale;
         geom.pz[v] += dz * scale;
+    };
+    if use_sel {
+        for &vu in &selected {
+            apply_v(geom, vu as usize);
+        }
+        pbvh.invalidate();
+        if selected.len() * 4 < vc {
+            geom.update_touched_vertices_local(&selected, dirty);
+        } else {
+            geom.recompute_normals_full();
+            geom.recompute_aabb();
+            dirty.mark_all_dirty(vc as u32);
+        }
+    } else {
+        for v in 0..vc {
+            apply_v(geom, v);
+        }
+        geom.recompute_normals_full();
+        geom.recompute_aabb();
+        pbvh.invalidate();
+        dirty.mark_all_dirty(vc as u32);
     }
-    geom.recompute_normals_full();
-    geom.recompute_aabb();
-    pbvh.invalidate();
-    dirty.mark_all_dirty(vc as u32);
     count as u32
 }
 
@@ -1952,7 +1961,8 @@ pub fn randomize_vertices(
     seed: u64,
 ) -> u32 {
     let vc = geom.vertex_count();
-    let use_sel = attrs.vert_select.count_ones() > 0;
+    let sel_count = attrs.vert_select.count_ones();
+    let use_sel = sel_count > 0;
     let mut s = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
     let mut next_r = || -> f32 {
         s ^= s << 13;
@@ -1960,26 +1970,47 @@ pub fn randomize_vertices(
         s ^= s << 17;
         ((s & 0xFFFF) as f32 / 32767.5) - 1.0
     };
+    let nb = normal_bias.clamp(0.0, 1.0);
     let mut moved = 0u32;
-    for v in 0..vc {
-        if use_sel && !attrs.vert_select.get(v) {
-            continue;
-        }
+    let mut apply_v = |geom: &mut GeometryStore, v: usize| {
         let u = next_r();
         let rx = next_r() * (1.0 - uniform) + u * uniform;
         let ry = next_r() * (1.0 - uniform) + u * uniform;
         let rz = next_r() * (1.0 - uniform) + u * uniform;
-        let nb = normal_bias.clamp(0.0, 1.0);
         geom.px[v] += (rx * (1.0 - nb) + geom.nx[v] * u * nb) * amount;
         geom.py[v] += (ry * (1.0 - nb) + geom.ny[v] * u * nb) * amount;
         geom.pz[v] += (rz * (1.0 - nb) + geom.nz[v] * u * nb) * amount;
         moved += 1;
-    }
-    if moved > 0 {
-        geom.recompute_normals_full();
-        geom.recompute_aabb();
-        pbvh.invalidate();
-        dirty.mark_all_dirty(vc as u32);
+    };
+    if use_sel {
+        let mut touched = Vec::with_capacity(sel_count);
+        for vu in attrs.vert_select.iter_ones() {
+            let v = vu as usize;
+            if v < vc {
+                apply_v(geom, v);
+                touched.push(vu);
+            }
+        }
+        if moved > 0 {
+            pbvh.invalidate();
+            if touched.len() * 4 < vc {
+                geom.update_touched_vertices_local(&touched, dirty);
+            } else {
+                geom.recompute_normals_full();
+                geom.recompute_aabb();
+                dirty.mark_all_dirty(vc as u32);
+            }
+        }
+    } else {
+        for v in 0..vc {
+            apply_v(geom, v);
+        }
+        if moved > 0 {
+            geom.recompute_normals_full();
+            geom.recompute_aabb();
+            pbvh.invalidate();
+            dirty.mark_all_dirty(vc as u32);
+        }
     }
     moved
 }
@@ -2042,12 +2073,7 @@ pub fn symmetrize_mesh_with_symmetry(
     }
 
     if let Some(u) = undo {
-        u.push(UndoEntry::FullSnapshot {
-            label: "Symmetrize",
-            geom: geom.clone(),
-            topo: Some(topo.clone()),
-            attrs: attrs.clone(),
-        });
+        u.push(UndoEntry::snapshot("Symmetrize", geom, Some(topo), attrs));
     }
 
     let o = [
@@ -2379,12 +2405,7 @@ pub fn triangulate_faces(
     method: TriangulateMethod,
 ) -> EditResult {
     if let Some(u) = undo {
-        u.push(UndoEntry::FullSnapshot {
-            label: "Triangulate Faces",
-            geom: geom.clone(),
-            topo: Some(topo.clone()),
-            attrs: attrs.clone(),
-        });
+        u.push(UndoEntry::snapshot("Triangulate Faces", geom, Some(topo), attrs));
     }
     let use_sel = attrs.face_select.count_ones() > 0;
     let positions = extract_positions(geom);
@@ -2443,12 +2464,7 @@ pub fn split_concave_faces(
     undo: Option<&mut UndoStack>,
 ) -> EditResult {
     if let Some(u) = undo {
-        u.push(UndoEntry::FullSnapshot {
-            label: "Split Concave Faces",
-            geom: geom.clone(),
-            topo: Some(topo.clone()),
-            attrs: attrs.clone(),
-        });
+        u.push(UndoEntry::snapshot("Split Concave Faces", geom, Some(topo), attrs));
     }
     let (positions, polys, faces) = extract_polys(geom, topo);
     let mut carry = Carry::new(geom, Some(topo), attrs);
@@ -2550,12 +2566,7 @@ pub fn split_non_planar_faces(
     angle_limit_rad: f32,
 ) -> EditResult {
     if let Some(u) = undo {
-        u.push(UndoEntry::FullSnapshot {
-            label: "Split Non-Planar Faces",
-            geom: geom.clone(),
-            topo: Some(topo.clone()),
-            attrs: attrs.clone(),
-        });
+        u.push(UndoEntry::snapshot("Split Non-Planar Faces", geom, Some(topo), attrs));
     }
     let cos_lim = angle_limit_rad.cos();
     let (positions, polys, faces) = extract_polys(geom, topo);
@@ -2611,12 +2622,7 @@ pub fn convex_hull(
         };
     }
     if let Some(u) = undo {
-        u.push(UndoEntry::FullSnapshot {
-            label: "Convex Hull",
-            geom: geom.clone(),
-            topo: Some(topo.clone()),
-            attrs: attrs.clone(),
-        });
+        u.push(UndoEntry::snapshot("Convex Hull", geom, Some(topo), attrs));
     }
     let use_sel = attrs.vert_select.count_ones() >= 4;
     let pts: Vec<[f32; 3]> = (0..vc)

@@ -246,54 +246,156 @@ pub fn compute_weighted_normals(mesh: &mut Mesh, mode: WeightedNormalMode, weigh
         }
     };
 
-    for t in 0..tc {
-        let tb = t * 3;
-        let ids = [g.tri_indices[tb] as usize, g.tri_indices[tb + 1] as usize, g.tri_indices[tb + 2] as usize];
-        let pts = [
-            [g.px[ids[0]], g.py[ids[0]], g.pz[ids[0]]],
-            [g.px[ids[1]], g.py[ids[1]], g.pz[ids[1]]],
-            [g.px[ids[2]], g.py[ids[2]], g.pz[ids[2]]],
-        ];
-        let e01 = sub3(pts[1], pts[0]);
-        let e02 = sub3(pts[2], pts[0]);
-        let cr = cross3(e01, e02);
-        let area2 = dot3(cr, cr).sqrt();
-        if area2 < 1e-12 { continue; }
-        let inv_a2 = 1.0 / area2;
-        let fnrm = [cr[0] * inv_a2, cr[1] * inv_a2, cr[2] * inv_a2];
-
+    if tc >= 8192 {
         match mode {
             WeightedNormalMode::FaceArea => {
-                let w = pow_w(0.5 * area2);
-                let wx = fnrm[0] * w;
-                let wy = fnrm[1] * w;
-                let wz = fnrm[2] * w;
-                for &vi in &ids {
-                    ax[vi] += wx;
-                    ay[vi] += wy;
-                    az[vi] += wz;
+                let mut tri_w: Vec<[f32; 3]> = Vec::with_capacity(tc);
+                // SAFETY: `[f32; 3]` is `Copy`; `parallel_for` writes every slot `0..tc`.
+                unsafe { tri_w.set_len(tc) };
+                let out_p = tri_w.as_mut_ptr() as usize;
+                let tri_idx = &g.tri_indices;
+                let (px, py, pz) = (&g.px, &g.py, &g.pz);
+                parallel_for(tc, 2048, |s, e| unsafe {
+                    let dst = out_p as *mut [f32; 3];
+                    for t in s..e {
+                        let tb = t * 3;
+                        let i0 = tri_idx[tb] as usize;
+                        let i1 = tri_idx[tb + 1] as usize;
+                        let i2 = tri_idx[tb + 2] as usize;
+                        let p0 = [px[i0], py[i0], pz[i0]];
+                        let e01 = [px[i1] - p0[0], py[i1] - p0[1], pz[i1] - p0[2]];
+                        let e02 = [px[i2] - p0[0], py[i2] - p0[1], pz[i2] - p0[2]];
+                        let cr = cross3(e01, e02);
+                        let area2 = dot3(cr, cr).sqrt();
+                        if area2 < 1e-12 {
+                            *dst.add(t) = [0.0; 3];
+                        } else {
+                            let scale = pow_w(0.5 * area2) / area2;
+                            *dst.add(t) = [cr[0] * scale, cr[1] * scale, cr[2] * scale];
+                        }
+                    }
+                });
+                for (t, w) in tri_w.iter().enumerate() {
+                    if w[0] == 0.0 && w[1] == 0.0 && w[2] == 0.0 {
+                        continue;
+                    }
+                    let tb = t * 3;
+                    for k in 0..3 {
+                        let vi = g.tri_indices[tb + k] as usize;
+                        ax[vi] += w[0];
+                        ay[vi] += w[1];
+                        az[vi] += w[2];
+                    }
                 }
             }
             WeightedNormalMode::CornerAngle | WeightedNormalMode::AreaAndAngle => {
-                let u01 = norm3(e01);
-                let u02 = norm3(e02);
-                let u12 = norm3(sub3(pts[2], pts[1]));
-                let angs = [
-                    dot3(u01, u02).clamp(-1.0, 1.0).acos().max(1e-4),
-                    (-dot3(u01, u12)).clamp(-1.0, 1.0).acos().max(1e-4),
-                    dot3(u02, u12).clamp(-1.0, 1.0).acos().max(1e-4),
-                ];
-                let area_w = if mode == WeightedNormalMode::AreaAndAngle { pow_w(0.5 * area2) } else { 0.0 };
-                for k in 0..3 {
-                    let w = if mode == WeightedNormalMode::CornerAngle {
-                        pow_w(angs[k])
-                    } else {
-                        area_w * angs[k]
-                    };
-                    let vi = ids[k];
-                    ax[vi] += fnrm[0] * w;
-                    ay[vi] += fnrm[1] * w;
-                    az[vi] += fnrm[2] * w;
+                let mut tri_w: Vec<([f32; 3], [f32; 3])> = Vec::with_capacity(tc);
+                // SAFETY: `([f32; 3], [f32; 3])` is `Copy`; `parallel_for` writes every slot `0..tc`.
+                unsafe { tri_w.set_len(tc) };
+                let out_p = tri_w.as_mut_ptr() as usize;
+                let tri_idx = &g.tri_indices;
+                let (px, py, pz) = (&g.px, &g.py, &g.pz);
+                let is_area_angle = mode == WeightedNormalMode::AreaAndAngle;
+                parallel_for(tc, 1024, |s, e| unsafe {
+                    let dst = out_p as *mut ([f32; 3], [f32; 3]);
+                    for t in s..e {
+                        let tb = t * 3;
+                        let i0 = tri_idx[tb] as usize;
+                        let i1 = tri_idx[tb + 1] as usize;
+                        let i2 = tri_idx[tb + 2] as usize;
+                        let p0 = [px[i0], py[i0], pz[i0]];
+                        let p1 = [px[i1], py[i1], pz[i1]];
+                        let p2 = [px[i2], py[i2], pz[i2]];
+                        let e01 = sub3(p1, p0);
+                        let e02 = sub3(p2, p0);
+                        let cr = cross3(e01, e02);
+                        let area2 = dot3(cr, cr).sqrt();
+                        if area2 < 1e-12 {
+                            *dst.add(t) = ([0.0; 3], [0.0; 3]);
+                            continue;
+                        }
+                        let inv_a2 = 1.0 / area2;
+                        let fnrm = [cr[0] * inv_a2, cr[1] * inv_a2, cr[2] * inv_a2];
+                        let u01 = norm3(e01);
+                        let u02 = norm3(e02);
+                        let u12 = norm3(sub3(p2, p1));
+                        let a0 = dot3(u01, u02).clamp(-1.0, 1.0).acos().max(1e-4);
+                        let a1 = (-dot3(u01, u12)).clamp(-1.0, 1.0).acos().max(1e-4);
+                        let a2 = dot3(u02, u12).clamp(-1.0, 1.0).acos().max(1e-4);
+                        let ws = if is_area_angle {
+                            let area_w = pow_w(0.5 * area2);
+                            [area_w * a0, area_w * a1, area_w * a2]
+                        } else {
+                            [pow_w(a0), pow_w(a1), pow_w(a2)]
+                        };
+                        *dst.add(t) = (fnrm, ws);
+                    }
+                });
+                for (t, &(fnrm, ws)) in tri_w.iter().enumerate() {
+                    if ws[0] == 0.0 && ws[1] == 0.0 && ws[2] == 0.0 {
+                        continue;
+                    }
+                    let tb = t * 3;
+                    for k in 0..3 {
+                        let vi = g.tri_indices[tb + k] as usize;
+                        let w = ws[k];
+                        ax[vi] += fnrm[0] * w;
+                        ay[vi] += fnrm[1] * w;
+                        az[vi] += fnrm[2] * w;
+                    }
+                }
+            }
+        }
+    } else {
+        for t in 0..tc {
+            let tb = t * 3;
+            let ids = [g.tri_indices[tb] as usize, g.tri_indices[tb + 1] as usize, g.tri_indices[tb + 2] as usize];
+            let pts = [
+                [g.px[ids[0]], g.py[ids[0]], g.pz[ids[0]]],
+                [g.px[ids[1]], g.py[ids[1]], g.pz[ids[1]]],
+                [g.px[ids[2]], g.py[ids[2]], g.pz[ids[2]]],
+            ];
+            let e01 = sub3(pts[1], pts[0]);
+            let e02 = sub3(pts[2], pts[0]);
+            let cr = cross3(e01, e02);
+            let area2 = dot3(cr, cr).sqrt();
+            if area2 < 1e-12 { continue; }
+            let inv_a2 = 1.0 / area2;
+            let fnrm = [cr[0] * inv_a2, cr[1] * inv_a2, cr[2] * inv_a2];
+
+            match mode {
+                WeightedNormalMode::FaceArea => {
+                    let w = pow_w(0.5 * area2);
+                    let wx = fnrm[0] * w;
+                    let wy = fnrm[1] * w;
+                    let wz = fnrm[2] * w;
+                    for &vi in &ids {
+                        ax[vi] += wx;
+                        ay[vi] += wy;
+                        az[vi] += wz;
+                    }
+                }
+                WeightedNormalMode::CornerAngle | WeightedNormalMode::AreaAndAngle => {
+                    let u01 = norm3(e01);
+                    let u02 = norm3(e02);
+                    let u12 = norm3(sub3(pts[2], pts[1]));
+                    let angs = [
+                        dot3(u01, u02).clamp(-1.0, 1.0).acos().max(1e-4),
+                        (-dot3(u01, u12)).clamp(-1.0, 1.0).acos().max(1e-4),
+                        dot3(u02, u12).clamp(-1.0, 1.0).acos().max(1e-4),
+                    ];
+                    let area_w = if mode == WeightedNormalMode::AreaAndAngle { pow_w(0.5 * area2) } else { 0.0 };
+                    for k in 0..3 {
+                        let w = if mode == WeightedNormalMode::CornerAngle {
+                            pow_w(angs[k])
+                        } else {
+                            area_w * angs[k]
+                        };
+                        let vi = ids[k];
+                        ax[vi] += fnrm[0] * w;
+                        ay[vi] += fnrm[1] * w;
+                        az[vi] += fnrm[2] * w;
+                    }
                 }
             }
         }
@@ -458,20 +560,30 @@ pub fn shade_faces(mesh: &mut Mesh, smooth: bool) -> u32 {
     mesh.ensure_topology();
     let fc = mesh.topo.as_ref().unwrap().face_first_he.len();
     let any_sel = mesh.attrs.face_select.count_ones() > 0;
-    let face_sel = mesh.attrs.face_select.clone();
+    let face_sel = any_sel.then(|| mesh.attrs.face_select.clone());
     let mut updated = 0u32;
     if let AttrColumn::U32(col) = mesh.attrs.ensure_column(AttrDomain::Face, "face_smooth", AttrType::U32, fc) {
         let val = if smooth { 1u32 } else { 0u32 };
-        for f in 0..fc {
-            if !any_sel || face_sel.get(f) {
-                col[f] = val;
-                updated += 1;
+        if let Some(sel) = &face_sel {
+            for f in sel.iter_ones() {
+                let fi = f as usize;
+                if fi < fc {
+                    col[fi] = val;
+                    updated += 1;
+                }
             }
+        } else {
+            col.fill(val);
+            updated = fc as u32;
         }
     }
     // What the model came with gives way to what was asked for.
     let faces = &mesh.geom.tri_to_face;
-    own_normals::forget_triangles(&mut mesh.attrs, |t| !any_sel || faces.get(t).is_some_and(|&f| face_sel.get(f as usize)));
+    if let Some(sel) = &face_sel {
+        own_normals::forget_triangles(&mut mesh.attrs, |t| faces.get(t).is_some_and(|&f| sel.get(f as usize)));
+    } else {
+        own_normals::forget_triangles(&mut mesh.attrs, |_| true);
+    }
     if let AttrColumn::U32(col) = mesh.attrs.ensure_column(AttrDomain::Mesh, "use_custom_normals", AttrType::U32, 1) {
         col[0] = 0;
     }
@@ -573,24 +685,37 @@ pub fn make_planar_faces(mesh: &mut Mesh, factor: f32, iterations: u32) -> u32 {
     }
     touched_verts.sort_unstable();
     touched_verts.dedup();
-    let mut acc = vec![[0.0f32; 3]; vc];
-    let mut cnt = vec![0u32; vc];
+    let k = touched_verts.len();
+    let mut local_polys: Vec<Vec<usize>> = Vec::with_capacity(target_polys.len());
+    for verts in &target_polys {
+        let mut lp = Vec::with_capacity(verts.len());
+        for &v in verts {
+            if let Ok(li) = touched_verts.binary_search(&(v as usize)) {
+                lp.push(li);
+            }
+        }
+        if lp.len() >= 4 {
+            local_polys.push(lp);
+        }
+    }
+    let mut pos: Vec<[f32; 3]> = touched_verts
+        .iter()
+        .map(|&v| [mesh.geom.px[v], mesh.geom.py[v], mesh.geom.pz[v]])
+        .collect();
+    let mut acc = vec![[0.0f32; 3]; k];
+    let mut cnt = vec![0u32; k];
     let mut moved = 0u32;
 
     for _ in 0..iterations.clamp(1, 64) {
-        for &v in &touched_verts {
-            acc[v] = [0.0; 3];
-            cnt[v] = 0;
-        }
-        for verts in &target_polys {
+        acc.fill([0.0; 3]);
+        cnt.fill(0);
+        for verts in &local_polys {
             let n = verts.len();
             let mut c = [0.0f32; 3];
             let mut nrm = [0.0f32; 3];
             for i in 0..n {
-                let a = verts[i] as usize;
-                let b = verts[(i + 1) % n] as usize;
-                let pa = [mesh.geom.px[a], mesh.geom.py[a], mesh.geom.pz[a]];
-                let pb = [mesh.geom.px[b], mesh.geom.py[b], mesh.geom.pz[b]];
+                let pa = pos[verts[i]];
+                let pb = pos[verts[(i + 1) % n]];
                 c[0] += pa[0]; c[1] += pa[1]; c[2] += pa[2];
                 // Newell's method exact best-fit normal!
                 nrm[0] += (pa[1] - pb[1]) * (pa[2] + pb[2]);
@@ -600,26 +725,30 @@ pub fn make_planar_faces(mesh: &mut Mesh, factor: f32, iterations: u32) -> u32 {
             let inv = 1.0 / n as f32;
             c = [c[0] * inv, c[1] * inv, c[2] * inv];
             let nrm = norm3(nrm);
-            for &v in verts {
-                let vu = v as usize;
-                let p = [mesh.geom.px[vu], mesh.geom.py[vu], mesh.geom.pz[vu]];
+            for &li in verts {
+                let p = pos[li];
                 let dist = dot3(sub3(p, c), nrm);
-                acc[vu][0] -= nrm[0] * dist;
-                acc[vu][1] -= nrm[1] * dist;
-                acc[vu][2] -= nrm[2] * dist;
-                cnt[vu] += 1;
+                acc[li][0] -= nrm[0] * dist;
+                acc[li][1] -= nrm[1] * dist;
+                acc[li][2] -= nrm[2] * dist;
+                cnt[li] += 1;
             }
         }
         moved = 0;
-        for &v in &touched_verts {
-            if cnt[v] > 0 {
-                let s = f / cnt[v] as f32;
-                mesh.geom.px[v] += acc[v][0] * s;
-                mesh.geom.py[v] += acc[v][1] * s;
-                mesh.geom.pz[v] += acc[v][2] * s;
+        for li in 0..k {
+            if cnt[li] > 0 {
+                let s = f / cnt[li] as f32;
+                pos[li][0] += acc[li][0] * s;
+                pos[li][1] += acc[li][1] * s;
+                pos[li][2] += acc[li][2] * s;
                 moved += 1;
             }
         }
+    }
+    for (&v, p) in touched_verts.iter().zip(&pos) {
+        mesh.geom.px[v] = p[0];
+        mesh.geom.py[v] = p[1];
+        mesh.geom.pz[v] = p[2];
     }
     mesh.geom.recompute_normals_full();
     mesh.geom.recompute_aabb();
@@ -707,11 +836,7 @@ pub fn snap_to_symmetry_with_symmetry(
         let passes = if active_axes.len() > 1 { 2 } else { 1 };
         for _ in 0..passes {
             for &ax in &active_axes {
-                let kd = VertexKdTree::from_points(
-                    (0..vc)
-                        .map(|v| ([mesh.geom.px[v] - o[0], mesh.geom.py[v] - o[1], mesh.geom.pz[v] - o[2]], v as u32))
-                        .collect(),
-                );
+                let kd = VertexKdTree::build_shifted(&mesh.geom, o);
 
                 let mut visited = vec![false; vc];
                 for v in 0..vc {
@@ -786,11 +911,7 @@ pub fn snap_to_symmetry_with_symmetry(
         let r_ax = radial_axis.min(2);
         let alpha = std::f32::consts::TAU / radial_n as f32;
 
-        let kd = VertexKdTree::from_points(
-            (0..vc)
-                .map(|v| ([mesh.geom.px[v] - o[0], mesh.geom.py[v] - o[1], mesh.geom.pz[v] - o[2]], v as u32))
-                .collect(),
-        );
+        let kd = VertexKdTree::build_shifted(&mesh.geom, o);
 
         // Prioritize vertices in the canonical sector [0, 2pi/N) as orbit sources.
         let mut order: Vec<usize> = (0..vc).collect();
@@ -1609,13 +1730,28 @@ pub fn rotate_edge(mesh: &mut Mesh, edge_id: u32, cw: bool) -> bool {
     let va = topo.edge_v0[eu];
     let vb = topo.edge_v1[eu];
     let tc = mesh.geom.tri_count();
-    // Find the two triangles sharing `(va, vb)`.
+    // Find the two triangles sharing `(va, vb)` in O(deg) when vertex-tri adjacency is available.
     let mut found = Vec::with_capacity(2);
-    for t in 0..tc {
-        let tb = t * 3;
-        let vs = [mesh.geom.tri_indices[tb], mesh.geom.tri_indices[tb + 1], mesh.geom.tri_indices[tb + 2]];
-        if vs.contains(&va) && vs.contains(&vb) {
-            found.push((t, vs));
+    let vc = mesh.geom.vertex_count();
+    if mesh.geom.adjacency.vert_tri_offsets.len() == vc + 1 && (va as usize) < vc {
+        for &tu in mesh.geom.adjacency.tris_of(va) {
+            let t = tu as usize;
+            let tb = t * 3;
+            let vs = [mesh.geom.tri_indices[tb], mesh.geom.tri_indices[tb + 1], mesh.geom.tri_indices[tb + 2]];
+            if vs.contains(&vb) {
+                found.push((t, vs));
+                if found.len() > 2 {
+                    break;
+                }
+            }
+        }
+    } else {
+        for t in 0..tc {
+            let tb = t * 3;
+            let vs = [mesh.geom.tri_indices[tb], mesh.geom.tri_indices[tb + 1], mesh.geom.tri_indices[tb + 2]];
+            if vs.contains(&va) && vs.contains(&vb) {
+                found.push((t, vs));
+            }
         }
     }
     if found.len() != 2 { return false; }
@@ -1655,7 +1791,7 @@ pub fn beautify_fill(mesh: &mut Mesh, max_angle_rad: f32, max_passes: u32) -> u3
     let mut flipped = Vec::new();
     let carry = Carry::new(&mesh.geom, mesh.topo.as_ref(), &mesh.attrs);
 
-    let min_angle_score = |g: &GeometryStore, a: u32, b: u32, c: u32| -> f32 {
+    let max_corner_cos = |g: &GeometryStore, a: u32, b: u32, c: u32| -> f32 {
         let pa = [g.px[a as usize], g.py[a as usize], g.pz[a as usize]];
         let pb = [g.px[b as usize], g.py[b as usize], g.pz[b as usize]];
         let pc = [g.px[c as usize], g.py[c as usize], g.pz[c as usize]];
@@ -1665,9 +1801,8 @@ pub fn beautify_fill(mesh: &mut Mesh, max_angle_rad: f32, max_passes: u32) -> u3
         let ba = [-ab[0], -ab[1], -ab[2]];
         let ca = [-ac[0], -ac[1], -ac[2]];
         let cb = [-bc[0], -bc[1], -bc[2]];
-        // Minimum interior angle corresponds to maximum cosine among the three corners (1 acos instead of 3).
-        let max_cos = dot3(ab, ac).max(dot3(ba, bc)).max(dot3(ca, cb)).clamp(-1.0, 1.0);
-        max_cos.acos()
+        // Minimum interior angle corresponds to maximum cosine among the three corners.
+        dot3(ab, ac).max(dot3(ba, bc)).max(dot3(ca, cb)).clamp(-1.0, 1.0)
     };
     let tri_nrm = |g: &GeometryStore, a: u32, b: u32, c: u32| -> [f32; 3] {
         let pa = [g.px[a as usize], g.py[a as usize], g.pz[a as usize]];
@@ -1675,6 +1810,14 @@ pub fn beautify_fill(mesh: &mut Mesh, max_angle_rad: f32, max_passes: u32) -> u3
         let pc = [g.px[c as usize], g.py[c as usize], g.pz[c as usize]];
         norm3(cross3(sub3(pb, pa), sub3(pc, pa)))
     };
+
+    // Precompute triangle normals once and update only flipped pairs in place (avoids 3x redundant recompute per edge).
+    let mut tri_nrms: Vec<[f32; 3]> = (0..tc)
+        .map(|t| {
+            let tb = t * 3;
+            tri_nrm(&mesh.geom, mesh.geom.tri_indices[tb], mesh.geom.tri_indices[tb + 1], mesh.geom.tri_indices[tb + 2])
+        })
+        .collect();
 
     // Inline edge incidence slots `(t0, t1, count)` reused across passes (zero per-edge Vec allocs).
     let mut edge_tris: DetHashMap<u64, (u32, u32, u8)> = det_map_with_capacity(tc * 3 / 2 + 16);
@@ -1709,11 +1852,11 @@ pub fn beautify_fill(mesh: &mut Mesh, max_angle_rad: f32, max_passes: u32) -> u3
             if cnt != 2 { continue; }
             let (t0, t1) = (t0u as usize, t1u as usize);
             if flipped_tri[t0] || flipped_tri[t1] { continue; }
+            let n0 = tri_nrms[t0];
+            let n1 = tri_nrms[t1];
+            if dot3(n0, n1) < cos_lim { continue; } // Preserve sharp crease edges!
             let vs0 = [mesh.geom.tri_indices[t0 * 3], mesh.geom.tri_indices[t0 * 3 + 1], mesh.geom.tri_indices[t0 * 3 + 2]];
             let vs1 = [mesh.geom.tri_indices[t1 * 3], mesh.geom.tri_indices[t1 * 3 + 1], mesh.geom.tri_indices[t1 * 3 + 2]];
-            let n0 = tri_nrm(&mesh.geom, vs0[0], vs0[1], vs0[2]);
-            let n1 = tri_nrm(&mesh.geom, vs1[0], vs1[1], vs1[2]);
-            if dot3(n0, n1) < cos_lim { continue; } // Preserve sharp crease edges!
             let mut u = va;
             let mut v = vb;
             let mut c0 = NONE;
@@ -1733,11 +1876,14 @@ pub fn beautify_fill(mesh: &mut Mesh, max_angle_rad: f32, max_passes: u32) -> u3
             let fn0 = tri_nrm(&mesh.geom, c0, u, c1);
             let fn1 = tri_nrm(&mesh.geom, c1, v, c0);
             if dot3(fn0, n0) < 0.7 || dot3(fn1, n1) < 0.7 { continue; }
-            let cur_min = min_angle_score(&mesh.geom, u, v, c0).min(min_angle_score(&mesh.geom, v, u, c1));
-            let new_min = min_angle_score(&mesh.geom, c0, u, c1).min(min_angle_score(&mesh.geom, c1, v, c0));
-            if new_min > cur_min + 1e-4 {
+            // acos is strictly decreasing on [-1, 1]: reject non-improving flips without calling acos().
+            let cur_max_cos = max_corner_cos(&mesh.geom, u, v, c0).max(max_corner_cos(&mesh.geom, v, u, c1));
+            let new_max_cos = max_corner_cos(&mesh.geom, c0, u, c1).max(max_corner_cos(&mesh.geom, c1, v, c0));
+            if new_max_cos < cur_max_cos && new_max_cos.acos() > cur_max_cos.acos() + 1e-4 {
                 mesh.geom.tri_indices[t0 * 3..t0 * 3 + 3].copy_from_slice(&[c0, u, c1]);
                 mesh.geom.tri_indices[t1 * 3..t1 * 3 + 3].copy_from_slice(&[c1, v, c0]);
+                tri_nrms[t0] = fn0;
+                tri_nrms[t1] = fn1;
                 flipped_tri[t0] = true;
                 flipped_tri[t1] = true;
                 flips += 1;
@@ -1762,24 +1908,32 @@ pub fn unsubdivide(mesh: &mut Mesh, iterations: u32) -> EditResult {
         let mut carry = Carry::new(&mesh.geom, Some(topo), &mesh.attrs);
         let vc = topo.vert_count;
         let polys = extract_live_polygons(topo);
-        // Build vertex->quad incident lists & vertex adjacency for 2-coloring checkerboard!
-        let mut v_quads: Vec<Vec<usize>> = vec![Vec::new(); vc];
-        let mut v_adj: Vec<Vec<usize>> = vec![Vec::new(); vc];
+        // Flat CSR vertex->quad incidence (zero per-vertex Vec allocs); BFS derives quad-edge neighbors directly.
+        let mut q_off = vec![0u32; vc + 1];
+        for (_, p) in &polys {
+            if p.len() != 4 { continue; }
+            for &u in p {
+                q_off[u as usize + 1] += 1;
+            }
+        }
+        for v in 0..vc {
+            q_off[v + 1] += q_off[v];
+        }
+        let mut q_idx = vec![0usize; q_off[vc] as usize];
+        let mut q_cur = q_off[..vc].to_vec();
         for (pi, (_, p)) in polys.iter().enumerate() {
             if p.len() != 4 { continue; }
-            for k in 0..4 {
-                let u = p[k] as usize;
-                let v = p[(k + 1) % 4] as usize;
-                v_quads[u].push(pi);
-                v_adj[u].push(v);
-                v_adj[v].push(u);
+            for &u in p {
+                let slot = q_cur[u as usize] as usize;
+                q_idx[slot] = pi;
+                q_cur[u as usize] += 1;
             }
         }
         // BFS 2-color the regular quad grid; color 1 interior 4-valent vertices become collapsed quad centers!
         let mut color = vec![-1i8; vc];
         let mut q = Vec::new();
         for start in 0..vc {
-            if color[start] != -1 || v_adj[start].is_empty() { continue; }
+            if color[start] != -1 || q_off[start] == q_off[start + 1] { continue; }
             color[start] = 0;
             q.clear();
             q.push(start);
@@ -1788,10 +1942,15 @@ pub fn unsubdivide(mesh: &mut Mesh, iterations: u32) -> EditResult {
                 let u = q[h];
                 h += 1;
                 let nc = 1 - color[u];
-                for &nb in &v_adj[u] {
-                    if color[nb] == -1 {
-                        color[nb] = nc;
-                        q.push(nb);
+                for &pi in &q_idx[q_off[u] as usize..q_off[u + 1] as usize] {
+                    let p = &polys[pi].1;
+                    if let Some(pos) = p.iter().position(|&x| x as usize == u) {
+                        for nb in [p[(pos + 3) & 3] as usize, p[(pos + 1) & 3] as usize] {
+                            if color[nb] == -1 {
+                                color[nb] = nc;
+                                q.push(nb);
+                            }
+                        }
                     }
                 }
             }
@@ -1800,19 +1959,20 @@ pub fn unsubdivide(mesh: &mut Mesh, iterations: u32) -> EditResult {
         let mut from = Vec::with_capacity(polys.len() / 2);
         let mut new_polys: Vec<Vec<u32>> = Vec::with_capacity(polys.len() / 2);
         for v in 0..vc {
-            if color[v] != 1 || v_quads[v].len() != 4 { continue; }
-            if v_quads[v].iter().any(|&pi| consumed[pi]) { continue; }
+            let v_qs = &q_idx[q_off[v] as usize..q_off[v + 1] as usize];
+            if color[v] != 1 || v_qs.len() != 4 { continue; }
+            if v_qs.iter().any(|&pi| consumed[pi]) { continue; }
             // Collect the 4 opposite diagonal corner vertices in cyclic order around `v`!
-            let mut ring_edges: Vec<(u32, u32)> = Vec::with_capacity(4);
+            let mut ring_edges = [(0u32, 0u32); 4];
             let mut valid = true;
-            for &pi in &v_quads[v] {
+            for (ei, &pi) in v_qs.iter().enumerate() {
                 let p = &polys[pi].1;
                 let Some(pos) = p.iter().position(|&x| x as usize == v) else { valid = false; break; };
-                let prev = p[(pos + 3) % 4];
-                let next = p[(pos + 1) % 4];
-                ring_edges.push((next, prev));
+                let prev = p[(pos + 3) & 3];
+                let next = p[(pos + 1) & 3];
+                ring_edges[ei] = (next, prev);
             }
-            if !valid || ring_edges.len() != 4 { continue; }
+            if !valid { continue; }
             // Chain the 4 outer corners around `v`!
             let mut used_e = [false; 4];
             used_e[0] = true;
@@ -1830,8 +1990,8 @@ pub fn unsubdivide(mesh: &mut Mesh, iterations: u32) -> EditResult {
                 }
             }
             if !valid || ordered.len() != 4 { continue; }
-            for &pi in &v_quads[v] { consumed[pi] = true; }
-            let joined: Vec<u32> = v_quads[v].iter().map(|&pi| polys[pi].0).collect();
+            for &pi in v_qs { consumed[pi] = true; }
+            let joined = [polys[v_qs[0]].0, polys[v_qs[1]].0, polys[v_qs[2]].0, polys[v_qs[3]].0];
             carry.face_joining(new_polys.len() as u32, &joined);
             from.push(joined[0]);
             new_polys.push(ordered);

@@ -7,7 +7,6 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use dittomesh_core::mat_graph_runner::{
     MatGraphEvalStats, MatGraphNodeDesc, MatGraphSources, MaterialGraphRunner, mesh_map_kind,
 };
-use dittomesh_core::material_graph::Tex2D;
 
 use crate::{clear_last_error, set_last_error};
 
@@ -145,19 +144,21 @@ pub unsafe extern "C" fn dm_mat_graph_eval(
     };
     let descs = unsafe { slice_or_empty(nodes_ptr, node_count as usize) };
     let outs: [i32; 7] = unsafe { slice_or_empty(outputs_7, 7) }.try_into().unwrap_or([-1; 7]);
-    let mut maps = HashMap::new();
-    for map in unsafe { slice_or_empty(mesh_maps, mesh_map_count as usize) } {
-        let pixels = map.width as usize * map.height as usize;
-        if map.rgba.is_null() || pixels == 0 {
-            continue;
+    let mut borrowed_maps = HashMap::new();
+    if mesh_map_count > 0 && descs.iter().any(|d| d.kind == 52) {
+        for map in unsafe { slice_or_empty(mesh_maps, mesh_map_count as usize) } {
+            let pixels = map.width as usize * map.height as usize;
+            if map.rgba.is_null() || pixels == 0 {
+                continue;
+            }
+            let data = unsafe { slice::from_raw_parts(map.rgba.cast::<[f32; 4]>(), pixels) };
+            borrowed_maps.insert(mesh_map_kind(map.kind as f32), (map.width, map.height, data));
         }
-        let mut texture = Tex2D::new(map.width, map.height, [0.0; 4]);
-        texture.data.copy_from_slice(unsafe { slice::from_raw_parts(map.rgba.cast::<[f32; 4]>(), pixels) });
-        maps.insert(mesh_map_kind(map.kind as f32), texture);
     }
     let sources = MatGraphSources {
         programs: unsafe { slice_or_empty(programs, program_len as usize) },
-        mesh_maps: maps,
+        mesh_maps: HashMap::new(),
+        borrowed_mesh_maps: borrowed_maps,
     };
     // SAFETY: the caller keeps `cancel` valid, and AtomicI32 has the layout of i32.
     let cancel = unsafe { cancel.cast::<AtomicI32>().as_ref() };

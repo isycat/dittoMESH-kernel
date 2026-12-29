@@ -2,13 +2,13 @@
 //! several places there, so what is chosen in the UV view is kept for each triangle corner beside the
 //! selection of the mesh.
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
 use super::refresh::{fingerprint, triangles_key};
 use super::uv_cuts::{JOINED, edge_corners, first_uses};
 use super::{EDGE_FLAG_SELECTED, SelectOpMode, segment_intersects_aabb_2d};
 use crate::bitset::BitSet;
+use crate::det_hash::det_map_with_capacity;
 use crate::pool::parallel_for;
 use crate::scene::Mesh;
 use crate::selection::SelectionDomain;
@@ -217,7 +217,9 @@ impl Mesh {
         if domain == SelectionDomain::Edge {
             let mut open_faces = BitSet::new((0..corners / 3).map(|t| face(t * 3) + 1).max().unwrap_or(0));
             (0..corners / 3).filter(|&t| open[t]).for_each(|t| open_faces.set(face(t * 3), true));
-            open = (0..corners / 3).map(|t| open_faces.get(face(t * 3))).collect();
+            for (t, slot) in open.iter_mut().enumerate() {
+                *slot = open_faces.get(face(t * 3));
+            }
         }
         let id = |c: usize| match domain {
             SelectionDomain::Vertex => triangles[c] as usize,
@@ -270,24 +272,37 @@ impl Mesh {
         });
     }
 
-    /// The triangle corners that move with what is selected in the UV view. Neighbours stay attached to it: a corner
-    /// that shares its vertex and its place with a selected one goes along.
-    pub(crate) fn uv_selected_corners(&mut self, uvs: &[[f32; 2]]) -> Vec<u32> {
+    /// Returns the selected UV corners (with joined seam neighbors) and their average UV pivot without cloning UV0.
+    pub(crate) fn uv_selected_corners_and_pivot(&mut self) -> (Vec<u32>, [f32; 2]) {
         let links = self.take_corner_edges();
-        let marks = self.uv_marks(&links, uvs);
-        self.uv_overlay.links = links;
-        let Some(marks) = marks else { return Vec::new() };
-        let mut moving = marks.corners;
-        if marks.domain == SelectionDomain::Edge {
-            for c in 0..moving.len() / 3 {
-                let t = [moving[c * 3], moving[c * 3 + 1], moving[c * 3 + 2]];
-                for k in 0..3 {
-                    moving[c * 3 + k] = t[k] || t[(k + 2) % 3];
+        let out = {
+            let uvs = self.borrow_triangle_uvs();
+            let Some(marks) = self.uv_marks(&links, &uvs) else {
+                self.uv_overlay.links = links;
+                return (Vec::new(), [0.0; 2]);
+            };
+            let mut moving = marks.corners;
+            if marks.domain == SelectionDomain::Edge {
+                for c in 0..moving.len() / 3 {
+                    let t = [moving[c * 3], moving[c * 3 + 1], moving[c * 3 + 2]];
+                    for k in 0..3 {
+                        moving[c * 3 + k] = t[k] || t[(k + 2) % 3];
+                    }
                 }
             }
-        }
-        self.mark_joined_corners(&mut moving, uvs);
-        (0..moving.len() as u32).filter(|&c| moving[c as usize]).collect()
+            self.mark_joined_corners(&mut moving, &uvs);
+            let corners: Vec<u32> = (0..moving.len() as u32).filter(|&c| moving[c as usize]).collect();
+            let mut sum = [0.0f32; 2];
+            for &c in &corners {
+                let p = uvs[c as usize];
+                sum[0] += p[0];
+                sum[1] += p[1];
+            }
+            let inv = if corners.is_empty() { 0.0 } else { 1.0 / corners.len() as f32 };
+            (corners, [sum[0] * inv, sum[1] * inv])
+        };
+        self.uv_overlay.links = links;
+        out
     }
 
     /// Selects the vertices, edges or faces that a box in the UV view covers: vertices inside it, edges that it
@@ -295,17 +310,25 @@ impl Mesh {
     pub fn uv_select_elements_in_box(&mut self, domain: SelectionDomain, min: [f32; 2], max: [f32; 2], op: SelectOpMode) -> u32 {
         self.ensure_topology();
         let area = UvBox { lo: [min[0].min(max[0]), min[1].min(max[1])], hi: [min[0].max(max[0]), min[1].max(max[1])] };
-        let uvs = self.extract_triangle_uvs();
         let links = self.take_corner_edges();
-        let hits = match domain {
-            SelectionDomain::Vertex => filled(uvs.len(), |c| area.holds(uvs[c])),
-            SelectionDomain::Edge => filled(uvs.len(), |c| links.is_edge(c) && area.crosses_line(uvs[c], uvs[next_corner(c)])),
-            SelectionDomain::Face => {
-                let touched = filled(uvs.len() / 3, |t| area.touches_triangle([uvs[t * 3], uvs[t * 3 + 1], uvs[t * 3 + 2]]));
-                filled(uvs.len(), |c| touched[c / 3])
-            }
+        let (hits, before) = {
+            let uvs = self.borrow_triangle_uvs();
+            let hits = match domain {
+                SelectionDomain::Vertex => filled(uvs.len(), |c| area.holds(uvs[c])),
+                SelectionDomain::Edge => filled(uvs.len(), |c| links.is_edge(c) && area.crosses_line(uvs[c], uvs[next_corner(c)])),
+                SelectionDomain::Face => {
+                    let touched = filled(uvs.len() / 3, |t| area.touches_triangle([uvs[t * 3], uvs[t * 3 + 1], uvs[t * 3 + 2]]));
+                    filled(uvs.len(), |c| touched[c / 3])
+                }
+            };
+            let before = if op == SelectOpMode::Replace {
+                None
+            } else {
+                self.uv_marks(&links, &uvs).filter(|marks| marks.domain == domain).map(|marks| marks.corners)
+            };
+            (hits, before)
         };
-        let covered = self.apply_uv_hits(&links, &uvs, domain, &hits, op);
+        let covered = self.apply_uv_hits(&links, domain, &hits, before, op);
         self.uv_overlay.links = links;
         covered
     }
@@ -314,34 +337,37 @@ impl Mesh {
     /// selection. With `toggle` the island joins the selection, or leaves it when it was in it.
     pub fn uv_select_island_elements(&mut self, domain: SelectionDomain, u: f32, v: f32, toggle: bool) -> u32 {
         self.ensure_topology();
-        let uvs = self.extract_triangle_uvs();
         let links = self.take_corner_edges();
-        let hit = crate::scene::uv_triangle_near([u, v], &uvs);
-        let islands = if hit.is_some() { uv_islands(self, &uvs) } else { Vec::new() };
-        let hits = filled(uvs.len(), |c| {
-            hit.is_some_and(|t| islands[c / 3] == islands[t]) && (domain != SelectionDomain::Edge || links.is_edge(c))
-        });
-        let was_in = toggle
-            && hit.is_some_and(|t| {
-                let marks = self.uv_marks(&links, &uvs).filter(|marks| marks.domain == domain);
-                marks.is_some_and(|marks| (t * 3..t * 3 + 3).all(|c| marks.corners[c] || !hits[c]))
+        let (hits, before, op) = {
+            let uvs = self.borrow_triangle_uvs();
+            let hit = crate::scene::uv_triangle_near([u, v], &uvs);
+            let islands = if hit.is_some() { uv_islands(self, &uvs) } else { Vec::new() };
+            let hits = filled(uvs.len(), |c| {
+                hit.is_some_and(|t| islands[c / 3] == islands[t]) && (domain != SelectionDomain::Edge || links.is_edge(c))
             });
-        let op = match (toggle, was_in) {
-            (false, _) => SelectOpMode::Replace,
-            (true, false) => SelectOpMode::Add,
-            (true, true) => SelectOpMode::Subtract,
+            let existing = if toggle {
+                self.uv_marks(&links, &uvs).filter(|marks| marks.domain == domain).map(|marks| marks.corners)
+            } else {
+                None
+            };
+            let was_in = toggle
+                && hit.is_some_and(|t| {
+                    existing.as_ref().is_some_and(|corners| (t * 3..t * 3 + 3).all(|c| corners[c] || !hits[c]))
+                });
+            let op = match (toggle, was_in) {
+                (false, _) => SelectOpMode::Replace,
+                (true, false) => SelectOpMode::Add,
+                (true, true) => SelectOpMode::Subtract,
+            };
+            let before = if op == SelectOpMode::Replace { None } else { existing };
+            (hits, before, op)
         };
-        let covered = self.apply_uv_hits(&links, &uvs, domain, &hits, op);
+        let covered = self.apply_uv_hits(&links, domain, &hits, before, op);
         self.uv_overlay.links = links;
         covered
     }
 
-    fn apply_uv_hits(&mut self, links: &CornerEdges, uvs: &[[f32; 2]], domain: SelectionDomain, hits: &[bool], op: SelectOpMode) -> u32 {
-        let before = if op == SelectOpMode::Replace {
-            None
-        } else {
-            self.uv_marks(links, uvs).filter(|marks| marks.domain == domain).map(|marks| marks.corners)
-        };
+    fn apply_uv_hits(&mut self, links: &CornerEdges, domain: SelectionDomain, hits: &[bool], before: Option<Vec<bool>>, op: SelectOpMode) -> u32 {
         let marks = filled(hits.len(), |c| {
             let was = before.as_ref().is_some_and(|before| before[c]);
             if op == SelectOpMode::Subtract { was && !hits[c] } else { was || hits[c] }
@@ -402,7 +428,7 @@ fn mark_joined_edges(marks: &mut [bool], links: &CornerEdges, triangles: &[u32],
 pub(crate) fn uv_islands(mesh: &Mesh, uvs: &[[f32; 2]]) -> Vec<u32> {
     let geom = &mesh.geom;
     // Files can hold a vertex twice along a sharp edge.
-    let mut at_place: HashMap<[u32; 3], u32> = HashMap::with_capacity(geom.vertex_count());
+    let mut at_place = det_map_with_capacity::<[u32; 3], u32>(geom.vertex_count());
     let place: Vec<u32> = (0..geom.vertex_count())
         .map(|v| *at_place.entry([geom.px[v] + 0.0, geom.py[v] + 0.0, geom.pz[v] + 0.0].map(f32::to_bits)).or_insert(v as u32))
         .collect();
@@ -453,7 +479,10 @@ pub(super) fn uv_lines(
             _ => if marks.corners[c] { EDGE_FLAG_SELECTED } else { 0 },
         }
     };
-    let flags: Vec<AtomicU8> = std::iter::repeat_with(|| AtomicU8::new(0)).take(corners).collect();
+    const { assert!(std::mem::size_of::<AtomicU8>() == 1 && std::mem::align_of::<AtomicU8>() == 1) };
+    let flags_buf = vec![0u8; corners];
+    // SAFETY: `flags_buf` is uniquely owned here and `AtomicU8` has identical size and alignment to `u8`.
+    let flags: &[AtomicU8] = unsafe { std::slice::from_raw_parts(flags_buf.as_ptr().cast::<AtomicU8>(), corners) };
     parallel_for(corners, CORNERS_PER_CHUNK, |begin, end| {
         for c in begin..end {
             if !links.is_edge(c) {

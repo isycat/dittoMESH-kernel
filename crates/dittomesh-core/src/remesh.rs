@@ -98,8 +98,8 @@ pub fn voxel_remesh(
         };
     }
 
-    let aabb_check = geom.recompute_aabb();
-    if !aabb_check.min.iter().all(|v| v.is_finite()) || !aabb_check.max.iter().all(|v| v.is_finite()) {
+    let aabb = geom.recompute_aabb();
+    if !aabb.min.iter().all(|v| v.is_finite()) || !aabb.max.iter().all(|v| v.is_finite()) {
         return EditResult {
             vert_count: geom.vertex_count() as u32,
             edge_count: topo.as_ref().map_or(0, |t| t.live_edge_count() as u32),
@@ -109,15 +109,9 @@ pub fn voxel_remesh(
     }
 
     if let Some(u) = undo {
-        u.push(UndoEntry::FullSnapshot {
-            label: "Voxel Remesh",
-            geom: geom.clone(),
-            topo: topo.clone(),
-            attrs: attrs.clone(),
-        });
+        u.push(UndoEntry::snapshot("Voxel Remesh", geom, topo.as_ref(), attrs));
     }
 
-    let aabb = geom.recompute_aabb();
     let pad = voxel_size * 2.5;
     let origin = [aabb.min[0] - pad, aabb.min[1] - pad, aabb.min[2] - pad];
     let ext = [
@@ -227,19 +221,31 @@ pub fn voxel_remesh(
                 let ab = [pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]];
                 let ac = [pc[0] - pa[0], pc[1] - pa[1], pc[2] - pa[2]];
                 let bc = [pc[0] - pb[0], pc[1] - pb[1], pc[2] - pb[2]];
+                let fnx = ab[1] * ac[2] - ab[2] * ac[1];
+                let fny = ab[2] * ac[0] - ab[0] * ac[2];
+                let fnz = ab[0] * ac[1] - ab[1] * ac[0];
+                let fn_len_sq = fnx * fnx + fny * fny + fnz * fnz;
+                let has_plane = fn_len_sq > 1e-20;
+                let plane_z = fnz * (gz - pa[2]);
+                let plane_dx = fnx * voxel_size;
 
                 for iy in iy0..=iy1 {
                     let gy = origin[1] + iy as f32 * voxel_size;
                     let row_base = slice_base + iy * nx;
+                    let mut plane_d = plane_z + fny * (gy - pa[1]) + fnx * (origin[0] + ix0 as f32 * voxel_size - pa[0]);
                     for ix in ix0..=ix1 {
-                        let gx = origin[0] + ix as f32 * voxel_size;
-                        let d2 = point_triangle_dist_sq_pre([gx, gy, gz], pa, pb, pc, ab, ac, bc);
                         unsafe {
                             let cell = (sdf_ptr as *mut f32).add(row_base + ix);
-                            if d2 < *cell {
-                                *cell = d2;
+                            let cur = *cell;
+                            if !has_plane || plane_d * plane_d < cur * fn_len_sq {
+                                let gx = origin[0] + ix as f32 * voxel_size;
+                                let d2 = point_triangle_dist_sq_pre([gx, gy, gz], pa, pb, pc, ab, ac, bc);
+                                if d2 < cur {
+                                    *cell = d2;
+                                }
                             }
                         }
+                        plane_d += plane_dx;
                     }
                 }
 
@@ -343,33 +349,37 @@ pub fn voxel_remesh(
             for iy in 0..ny {
                 let y0 = z0 + iy * nx;
                 let has_y1 = iy + 1 < ny;
+                let r00 = sp.add(y0);
+                let r10 = if has_y1 { r00.add(nx) } else { r00 };
+                let r01 = if has_z1 { r00.add(slice_stride) } else { r00 };
+                let r11 = if has_y1 && has_z1 { r01.add(nx) } else { r00 };
+                let mut s00 = *r00 < 0.0;
+                let mut s10 = if has_y1 { *r10 < 0.0 } else { false };
+                let mut s01 = if has_z1 { *r01 < 0.0 } else { false };
                 for ix in 0..nx {
-                    let i00 = y0 + ix;
-                    let s0 = *sp.add(i00) < 0.0;
-                    let has_x1 = ix + 1 < nx;
-                    if has_x1 && has_y1 {
-                        let s1 = *sp.add(i00 + 1) < 0.0;
-                        let s2 = *sp.add(i00 + nx) < 0.0;
-                        let s3 = *sp.add(i00 + nx + 1) < 0.0;
-                        if s0 == s3 && s1 == s2 && s0 != s1 {
-                            local.push((iz, iy, ix, 0));
-                        }
-                    }
-                    if has_x1 && has_z1 {
-                        let s1 = *sp.add(i00 + 1) < 0.0;
-                        let s2 = *sp.add(i00 + slice_stride) < 0.0;
-                        let s3 = *sp.add(i00 + slice_stride + 1) < 0.0;
-                        if s0 == s3 && s1 == s2 && s0 != s1 {
-                            local.push((iz, iy, ix, 1));
-                        }
-                    }
                     if has_y1 && has_z1 {
-                        let s1 = *sp.add(i00 + nx) < 0.0;
-                        let s2 = *sp.add(i00 + slice_stride) < 0.0;
-                        let s3 = *sp.add(i00 + slice_stride + nx) < 0.0;
-                        if s0 == s3 && s1 == s2 && s0 != s1 {
+                        let s11 = *r11.add(ix) < 0.0;
+                        if s00 == s11 && s10 == s01 && s00 != s10 {
                             local.push((iz, iy, ix, 2));
                         }
+                    }
+                    if ix + 1 < nx {
+                        let n00 = *r00.add(ix + 1) < 0.0;
+                        if has_y1 {
+                            let n10 = *r10.add(ix + 1) < 0.0;
+                            if s00 == n10 && n00 == s10 && s00 != n00 {
+                                local.push((iz, iy, ix, 0));
+                            }
+                            s10 = n10;
+                        }
+                        if has_z1 {
+                            let n01 = *r01.add(ix + 1) < 0.0;
+                            if s00 == n01 && n00 == s01 && s00 != n00 {
+                                local.push((iz, iy, ix, 1));
+                            }
+                            s01 = n01;
+                        }
+                        s00 = n00;
                     }
                 }
             }
@@ -457,47 +467,66 @@ pub fn voxel_remesh(
         for iz in z_beg..z_end {
             let verts = &mut *(sv_p as *mut Vec<[f32; 3]>).add(iz);
             let coords = &mut *(sc_p as *mut Vec<usize>).add(iz);
+            let z0_base = iz * slice_stride;
+            let z1_base = z0_base + slice_stride;
             for iy in 0..cy_n {
+                let y0_off = iy * nx;
+                let y1_off = y0_off + nx;
+                let r00 = sdf_p.add(z0_base + y0_off);
+                let r10 = sdf_p.add(z0_base + y1_off);
+                let r01 = sdf_p.add(z1_base + y0_off);
+                let r11 = sdf_p.add(z1_base + y1_off);
+                let cell_row = (iz * cy_n + iy) * cx_n;
+                let mut v0 = *r00;
+                let mut v2 = *r10;
+                let mut v4 = *r01;
+                let mut v6 = *r11;
+                let mut lmask = u8::from(v0 < 0.0)
+                    | (u8::from(v2 < 0.0) << 1)
+                    | (u8::from(v4 < 0.0) << 2)
+                    | (u8::from(v6 < 0.0) << 3);
                 for ix in 0..cx_n {
-                    let mut vals = [0.0f32; 8];
-                    let mut mask = 0u8;
-                    for c in 0..8 {
-                        let gx = ix + CORNER_OFF[c][0];
-                        let gy = iy + CORNER_OFF[c][1];
-                        let gz = iz + CORNER_OFF[c][2];
-                        let v = *sdf_p.add((gz * ny + gy) * nx + gx);
-                        vals[c] = v;
-                        if v < 0.0 {
-                            mask |= 1 << c;
+                    let x1 = ix + 1;
+                    let v1 = *r00.add(x1);
+                    let v3 = *r10.add(x1);
+                    let v5 = *r01.add(x1);
+                    let v7 = *r11.add(x1);
+                    let rmask = u8::from(v1 < 0.0)
+                        | (u8::from(v3 < 0.0) << 1)
+                        | (u8::from(v5 < 0.0) << 2)
+                        | (u8::from(v7 < 0.0) << 3);
+                    if (lmask | rmask) != 0 && (lmask & rmask) != 0x0F {
+                        let vals = [v0, v1, v2, v3, v4, v5, v6, v7];
+                        let mut sum = [0.0f32; 3];
+                        let mut count = 0u32;
+                        for &(e0, e1) in &CUBE_EDGES {
+                            let a = vals[e0];
+                            let b = vals[e1];
+                            if (a < 0.0) != (b < 0.0) {
+                                let t = (a / (a - b)).clamp(0.0, 1.0);
+                                let c0 = CORNER_OFF[e0];
+                                let c1 = CORNER_OFF[e1];
+                                sum[0] += c0[0] as f32 + (c1[0] as f32 - c0[0] as f32) * t;
+                                sum[1] += c0[1] as f32 + (c1[1] as f32 - c0[1] as f32) * t;
+                                sum[2] += c0[2] as f32 + (c1[2] as f32 - c0[2] as f32) * t;
+                                count += 1;
+                            }
+                        }
+                        if count > 0 {
+                            let inv = 1.0 / count as f32;
+                            verts.push([
+                                origin[0] + (ix as f32 + sum[0] * inv) * voxel_size,
+                                origin[1] + (iy as f32 + sum[1] * inv) * voxel_size,
+                                origin[2] + (iz as f32 + sum[2] * inv) * voxel_size,
+                            ]);
+                            coords.push(cell_row + ix);
                         }
                     }
-                    if mask == 0 || mask == 255 {
-                        continue;
-                    }
-                    let mut sum = [0.0f32; 3];
-                    let mut count = 0u32;
-                    for &(e0, e1) in &CUBE_EDGES {
-                        let v0 = vals[e0];
-                        let v1 = vals[e1];
-                        if (v0 < 0.0) != (v1 < 0.0) {
-                            let t = (v0 / (v0 - v1)).clamp(0.0, 1.0);
-                            let c0 = CORNER_OFF[e0];
-                            let c1 = CORNER_OFF[e1];
-                            sum[0] += c0[0] as f32 + (c1[0] as f32 - c0[0] as f32) * t;
-                            sum[1] += c0[1] as f32 + (c1[1] as f32 - c0[1] as f32) * t;
-                            sum[2] += c0[2] as f32 + (c1[2] as f32 - c0[2] as f32) * t;
-                            count += 1;
-                        }
-                    }
-                    if count > 0 {
-                        let inv = 1.0 / count as f32;
-                        verts.push([
-                            origin[0] + (ix as f32 + sum[0] * inv) * voxel_size,
-                            origin[1] + (iy as f32 + sum[1] * inv) * voxel_size,
-                            origin[2] + (iz as f32 + sum[2] * inv) * voxel_size,
-                        ]);
-                        coords.push((iz * cy_n + iy) * cx_n + ix);
-                    }
+                    v0 = v1;
+                    v2 = v3;
+                    v4 = v5;
+                    v6 = v7;
+                    lmask = rmask;
                 }
             }
         }
@@ -563,7 +592,6 @@ pub fn voxel_remesh(
     parallel_for(cz_n.saturating_sub(1), 2, |z_beg, z_end| unsafe {
         let sdf_p = sdf_ro as *const f32;
         let cv = cv_ro as *const u32;
-        let idx3 = |x: usize, y: usize, z: usize| -> usize { (z * ny + y) * nx + x };
         let cid = |x: usize, y: usize, z: usize| -> u32 { *cv.add((z * cy_n + y) * cx_n + x) };
         for z_off in z_beg..z_end {
             let iz = z_off + 1;
@@ -578,21 +606,29 @@ pub fn voxel_remesh(
                     quads.push(q);
                 }
             };
+            let z_base = iz * slice_stride;
             for iy in 1..cy_n {
+                let p00 = sdf_p.add(z_base + iy * nx);
+                let p10 = p00.add(nx);
+                let p01 = p00.add(slice_stride);
+                if cx_n <= 1 {
+                    continue;
+                }
+                let mut s0 = *p00.add(1) < 0.0;
                 for ix in 1..cx_n {
-                    let v0 = *sdf_p.add(idx3(ix, iy, iz));
-                    let vx = *sdf_p.add(idx3(ix + 1, iy, iz));
-                    if (v0 < 0.0) != (vx < 0.0) {
-                        push_q([cid(ix, iy - 1, iz - 1), cid(ix, iy, iz - 1), cid(ix, iy, iz), cid(ix, iy - 1, iz)], v0 >= 0.0);
+                    let sx = *p00.add(ix + 1) < 0.0;
+                    let sy = *p10.add(ix) < 0.0;
+                    let sz = *p01.add(ix) < 0.0;
+                    if s0 != sx {
+                        push_q([cid(ix, iy - 1, iz - 1), cid(ix, iy, iz - 1), cid(ix, iy, iz), cid(ix, iy - 1, iz)], !s0);
                     }
-                    let vy = *sdf_p.add(idx3(ix, iy + 1, iz));
-                    if (v0 < 0.0) != (vy < 0.0) {
-                        push_q([cid(ix - 1, iy, iz - 1), cid(ix - 1, iy, iz), cid(ix, iy, iz), cid(ix, iy, iz - 1)], v0 >= 0.0);
+                    if s0 != sy {
+                        push_q([cid(ix - 1, iy, iz - 1), cid(ix - 1, iy, iz), cid(ix, iy, iz), cid(ix, iy, iz - 1)], !s0);
                     }
-                    let vz = *sdf_p.add(idx3(ix, iy, iz + 1));
-                    if (v0 < 0.0) != (vz < 0.0) {
-                        push_q([cid(ix - 1, iy - 1, iz), cid(ix, iy - 1, iz), cid(ix, iy, iz), cid(ix - 1, iy, iz)], v0 >= 0.0);
+                    if s0 != sz {
+                        push_q([cid(ix - 1, iy - 1, iz), cid(ix, iy - 1, iz), cid(ix, iy, iz), cid(ix - 1, iy, iz)], !s0);
                     }
+                    s0 = sx;
                 }
             }
         }
@@ -1468,10 +1504,9 @@ where
                     .get_vec2(crate::attr::AttrDomain::Corner, crate::attr::semantic::UV0)
                     .is_some_and(|u| u.len() == init_tc * 3)
                 {
-                    if let Some(crate::attr::AttrColumn::Vec2(v)) = attrs.columns.remove(&(
-                        crate::attr::AttrDomain::Corner,
-                        crate::attr::semantic::UV0.to_string(),
-                    )) {
+                    if let Some(crate::attr::AttrColumn::Vec2(v)) =
+                        attrs.remove(crate::attr::AttrDomain::Corner, crate::attr::semantic::UV0)
+                    {
                         corner_uvs = Some(v);
                     }
                 }
@@ -1479,10 +1514,9 @@ where
                     .get_vec2(crate::attr::AttrDomain::Vertex, crate::attr::semantic::UV0)
                     .is_some_and(|u| u.len() == init_vc)
                 {
-                    if let Some(crate::attr::AttrColumn::Vec2(v)) = attrs.columns.remove(&(
-                        crate::attr::AttrDomain::Vertex,
-                        crate::attr::semantic::UV0.to_string(),
-                    )) {
+                    if let Some(crate::attr::AttrColumn::Vec2(v)) =
+                        attrs.remove(crate::attr::AttrDomain::Vertex, crate::attr::semantic::UV0)
+                    {
                         vert_uvs = Some(v);
                     }
                 }
@@ -1490,10 +1524,9 @@ where
                     .sculpt_mask()
                     .is_some_and(|m| m.len() == init_vc)
                 {
-                    if let Some(crate::attr::AttrColumn::F32(v)) = attrs.columns.remove(&(
-                        crate::attr::AttrDomain::Vertex,
-                        crate::attr::semantic::SCULPT_MASK.to_string(),
-                    )) {
+                    if let Some(crate::attr::AttrColumn::F32(v)) =
+                        attrs.remove(crate::attr::AttrDomain::Vertex, crate::attr::semantic::SCULPT_MASK)
+                    {
                         vert_mask = Some(v);
                     }
                 }
@@ -1501,10 +1534,9 @@ where
                     .color0_vertex()
                     .is_some_and(|c| c.len() == init_vc)
                 {
-                    if let Some(crate::attr::AttrColumn::Vec4(v)) = attrs.columns.remove(&(
-                        crate::attr::AttrDomain::Vertex,
-                        crate::attr::semantic::COLOR0.to_string(),
-                    )) {
+                    if let Some(crate::attr::AttrColumn::Vec4(v)) =
+                        attrs.remove(crate::attr::AttrDomain::Vertex, crate::attr::semantic::COLOR0)
+                    {
                         vert_colors = Some(v);
                     }
                 }

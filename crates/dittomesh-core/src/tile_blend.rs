@@ -8,7 +8,9 @@ use crate::material_layers::{
     AnchorSnapshot, ChannelBlendOverrides, CustomChannelSpec, LayerFilter, MaterialLayer, MaterialLayerKind, PbrChannelMask, PbrPlanes,
 };
 use crate::baked_map::BakedMap;
-use crate::fill_maps::{FillSampler, FillTexel, Placement};
+use crate::fill_maps::{
+    FILL_AO, FILL_BASE, FILL_EMISSIVE, FILL_HEIGHT, FILL_METALLIC, FILL_NORMAL, FILL_ROUGHNESS, FillSampler, FillTexel, Placement,
+};
 use crate::layer_filters::{ChannelFilter, FILTERED};
 use crate::mask_lanes::MaskView;
 use crate::paint_tile_engine::{
@@ -17,7 +19,7 @@ use crate::paint_tile_engine::{
 };
 use crate::pool::parallel_for;
 use crate::rect_tex::{MaskPlane, Rect, crop};
-use crate::tiled_tex::{PlaneRef, PlaneRow, TexelPlane, TiledTex, tile_columns};
+use crate::tiled_tex::{PlaneRow, TexelPlane, TiledTex, tile_columns};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -152,6 +154,7 @@ impl Rules {
     }
 
     /// The weights of a row, from the mask, a component of the painted coverage, and the texels' own fourth component.
+    /// Returns `(any_nonzero, all_one)` in a single pass so callers skip redundant scans over `weights`.
     #[inline]
     fn weigh(
         &self,
@@ -160,7 +163,7 @@ impl Rules {
         mask: Option<&[[f32; 1]]>,
         cover: Option<(PlaneRow, usize)>,
         own: Option<&[[f32; 4]]>,
-    ) {
+    ) -> (bool, bool) {
         let opacity = self.opacity[group as usize];
         let settle = |alpha: f32, own_a: f32| {
             let weight = (opacity * alpha * own_a).clamp(0.0, 1.0);
@@ -168,25 +171,77 @@ impl Rules {
         };
         if mask.is_none() && own.is_none() {
             match cover {
-                None => weights.fill(settle(1.0, 1.0)),
-                Some((cover, k)) => cover.zip(weights, k, |w, c| {
-                    let alpha = c.clamp(0.0, 1.0);
-                    *w = settle(alpha, 1.0);
-                }),
+                None => {
+                    let w = settle(1.0, 1.0);
+                    weights.fill(w);
+                    return (w > 0.0, w == 1.0);
+                }
+                Some((cover, k)) => {
+                    let mut any = false;
+                    let mut all = true;
+                    cover.zip(weights, k, |w, c| {
+                        let out = settle(c.clamp(0.0, 1.0), 1.0);
+                        *w = out;
+                        any |= out > 0.0;
+                        all &= out == 1.0;
+                    });
+                    return (any, all);
+                }
             }
-            return;
         }
-        weights.fill(1.0);
-        if let Some(mask) = mask {
-            weights.iter_mut().zip(mask).for_each(|(w, mask)| *w = if mask[0] > FAINT { mask[0] } else { 0.0 });
+        if mask.is_none() {
+            let own = own.unwrap();
+            let mut any = false;
+            let mut all = true;
+            match cover {
+                None => {
+                    for (w, own) in weights.iter_mut().zip(own) {
+                        let out = settle(1.0, own[3]);
+                        *w = out;
+                        any |= out > 0.0;
+                        all &= out == 1.0;
+                    }
+                }
+                Some((cover, k)) => {
+                    cover.zip(weights, k, |w, c| *w = c.clamp(0.0, 1.0));
+                    for (w, own) in weights.iter_mut().zip(own) {
+                        let out = settle(*w, own[3]);
+                        *w = out;
+                        any |= out > 0.0;
+                        all &= out == 1.0;
+                    }
+                }
+            }
+            return (any, all);
+        }
+        let mask = mask.unwrap();
+        for (w, m) in weights.iter_mut().zip(mask) {
+            *w = if m[0] > FAINT { m[0] } else { 0.0 };
         }
         if let Some((cover, k)) = cover {
-            cover.zip(weights, k, |w, cover| *w = (*w * cover).clamp(0.0, 1.0));
+            cover.zip(weights, k, |w, c| *w = (*w * c).clamp(0.0, 1.0));
         }
+        let mut any = false;
+        let mut all = true;
         match own {
-            Some(own) => weights.iter_mut().zip(own).for_each(|(w, own)| *w = settle(*w, own[3])),
-            None => weights.iter_mut().for_each(|w| *w = settle(*w, 1.0)),
+            Some(own) => {
+                for (w, own) in weights.iter_mut().zip(own) {
+                    let out = settle(*w, own[3]);
+                    *w = out;
+                    any |= out > 0.0;
+                    all &= out == 1.0;
+                }
+            }
+            None => {
+                for w in weights.iter_mut() {
+                    let out = settle(*w, 1.0);
+                    *w = out;
+                    any |= out > 0.0;
+                    all &= out == 1.0;
+                }
+            }
         }
+        (any, all)
     }
 
     /// The weight of a texel with the coverage `alpha`, whose own fourth component is `own`.
@@ -270,25 +325,34 @@ impl Row {
     }
 
     fn blend(&mut self, source: &Source, rules: &Rules) {
-        self.blend_masked(source, rules, None);
+        self.blend_masked(source, rules, None, None);
     }
 
-    fn blend_masked(&mut self, source: &Source, rules: &Rules, active_mask: Option<u8>) {
+    fn blend_masked(&mut self, source: &Source, rules: &Rules, active_mask: Option<u8>, full_mask: Option<u8>) {
         let len = self.len;
-        let weights = |group: Group| {
+        let weights = |group: Group| -> Option<(&[f32], bool)> {
             let idx = group as usize;
-            if let Some(mask) = active_mask {
-                return (mask & (1u8 << idx) != 0).then_some(&source.weights[idx][..len]);
-            }
+            let bit = 1u8 << idx;
             let lane = &source.weights[idx][..len];
-            (rules.on[idx] && any_above_zero(lane)).then_some(lane)
+            let active = match active_mask {
+                Some(mask) => mask & bit != 0,
+                None => rules.on[idx] && any_above_zero(lane),
+            };
+            if !active {
+                return None;
+            }
+            let full = match full_mask {
+                Some(mask) => mask & bit != 0,
+                None => all_one(lane),
+            };
+            Some((lane, full))
         };
-        if let Some(w) = weights(Group::Base) {
-            blend_planes(self.planes::<3>(BASE), source, BASE, w, rules.mode[Group::Base as usize], rules.hdr);
+        if let Some((w, full)) = weights(Group::Base) {
+            blend_planes(self.planes::<3>(BASE), source, BASE, w, full, rules.mode[Group::Base as usize], rules.hdr);
         }
-        if let Some(w) = weights(Group::Opacity) {
+        if let Some((w, full)) = weights(Group::Opacity) {
             let [dst] = self.planes(OPACITY);
-            if all_one(w) {
+            if full {
                 for (d, &s) in dst.iter_mut().zip(&source.planes[OPACITY]) {
                     *d = s.clamp(0.0, 1.0);
                 }
@@ -299,22 +363,22 @@ impl Row {
             }
         }
         for (group, plane) in [(Group::Metallic, METALLIC), (Group::Roughness, ROUGHNESS), (Group::Ao, AO)] {
-            if let Some(w) = weights(group) {
-                blend_planes(self.planes::<1>(plane), source, plane, w, rules.mode[group as usize], false);
+            if let Some((w, full)) = weights(group) {
+                blend_planes(self.planes::<1>(plane), source, plane, w, full, rules.mode[group as usize], false);
             }
         }
-        if let Some(w) = weights(Group::Height) {
+        if let Some((w, full)) = weights(Group::Height) {
             if rules.pass == Pass::HeightCover {
-                mix(self.planes::<1>(HEIGHT), source, HEIGHT, w, |_, _| 1.0);
+                mix(self.planes::<1>(HEIGHT), source, HEIGHT, w, full, |_, _| 1.0);
             } else {
-                blend_heights(self.planes(HEIGHT), source, w, rules.mode[Group::Height as usize], rules.hdr);
+                blend_heights(self.planes(HEIGHT), source, w, full, rules.mode[Group::Height as usize], rules.hdr);
             }
         }
-        if let Some(w) = weights(Group::Normal) {
+        if let Some((w, _)) = weights(Group::Normal) {
             combine_normals(self.planes(NORMAL), source, w);
         }
-        if let Some(w) = weights(Group::Emissive) {
-            blend_planes(self.planes::<3>(EMISSIVE), source, EMISSIVE, w, rules.mode[Group::Emissive as usize], true);
+        if let Some((w, full)) = weights(Group::Emissive) {
+            blend_planes(self.planes::<3>(EMISSIVE), source, EMISSIVE, w, full, rules.mode[Group::Emissive as usize], true);
         }
     }
 }
@@ -331,8 +395,15 @@ fn all_one(weights: &[f32]) -> bool {
 }
 
 #[inline]
-fn mix<const N: usize>(dst: [&mut [f32]; N], source: &Source, first: usize, weights: &[f32], blend: impl Fn(f32, f32) -> f32) {
-    if all_one(weights) {
+fn mix<const N: usize>(
+    dst: [&mut [f32]; N],
+    source: &Source,
+    first: usize,
+    weights: &[f32],
+    full: bool,
+    blend: impl Fn(f32, f32) -> f32,
+) {
+    if full {
         for (k, dst) in dst.into_iter().enumerate() {
             for (d, &s) in dst.iter_mut().zip(&source.planes[first + k]) {
                 *d = blend(*d, s);
@@ -354,34 +425,35 @@ fn blend_planes<const N: usize>(
     source: &Source,
     first: usize,
     weights: &[f32],
+    full: bool,
     mode: LayerBlendMode,
     hdr: bool,
 ) {
     match mode {
-        LayerBlendMode::Normal | LayerBlendMode::PassThrough if all_one(weights) => {
+        LayerBlendMode::Normal | LayerBlendMode::PassThrough if full => {
             let len = weights.len();
             for (k, dst) in dst.into_iter().enumerate() {
                 dst.copy_from_slice(&source.planes[first + k][..len]);
             }
         }
-        LayerBlendMode::Normal | LayerBlendMode::PassThrough => mix(dst, source, first, weights, |_, s| s),
-        LayerBlendMode::Multiply => mix(dst, source, first, weights, |b, s| b * s),
-        LayerBlendMode::Add if hdr => mix(dst, source, first, weights, |b, s| b + s),
-        LayerBlendMode::Add => mix(dst, source, first, weights, |b, s| (b + s).min(1.0)),
-        LayerBlendMode::Subtract if hdr => mix(dst, source, first, weights, |b, s| b - s),
-        LayerBlendMode::Subtract => mix(dst, source, first, weights, |b, s| (b - s).max(0.0)),
-        LayerBlendMode::Screen => mix(dst, source, first, weights, |b, s| 1.0 - (1.0 - b) * (1.0 - s)),
-        LayerBlendMode::Overlay => mix(dst, source, first, weights, |b, s| {
+        LayerBlendMode::Normal | LayerBlendMode::PassThrough => mix(dst, source, first, weights, false, |_, s| s),
+        LayerBlendMode::Multiply => mix(dst, source, first, weights, full, |b, s| b * s),
+        LayerBlendMode::Add if hdr => mix(dst, source, first, weights, full, |b, s| b + s),
+        LayerBlendMode::Add => mix(dst, source, first, weights, full, |b, s| (b + s).min(1.0)),
+        LayerBlendMode::Subtract if hdr => mix(dst, source, first, weights, full, |b, s| b - s),
+        LayerBlendMode::Subtract => mix(dst, source, first, weights, full, |b, s| (b - s).max(0.0)),
+        LayerBlendMode::Screen => mix(dst, source, first, weights, full, |b, s| 1.0 - (1.0 - b) * (1.0 - s)),
+        LayerBlendMode::Overlay => mix(dst, source, first, weights, full, |b, s| {
             if b < 0.5 { 2.0 * b * s } else { 1.0 - 2.0 * (1.0 - b) * (1.0 - s) }
         }),
-        LayerBlendMode::SoftLight => mix(dst, source, first, weights, |b, s| (1.0 - 2.0 * s) * b * b + 2.0 * s * b),
-        LayerBlendMode::HardLight => mix(dst, source, first, weights, |b, s| {
+        LayerBlendMode::SoftLight => mix(dst, source, first, weights, full, |b, s| (1.0 - 2.0 * s) * b * b + 2.0 * s * b),
+        LayerBlendMode::HardLight => mix(dst, source, first, weights, full, |b, s| {
             if s < 0.5 { 2.0 * b * s } else { 1.0 - 2.0 * (1.0 - b) * (1.0 - s) }
         }),
-        LayerBlendMode::Darken => mix(dst, source, first, weights, |b, s| b.min(s)),
-        LayerBlendMode::Lighten => mix(dst, source, first, weights, |b, s| b.max(s)),
-        LayerBlendMode::Difference => mix(dst, source, first, weights, |b, s| (b - s).abs()),
-        LayerBlendMode::Exclusion => mix(dst, source, first, weights, |b, s| b + s - 2.0 * b * s),
+        LayerBlendMode::Darken => mix(dst, source, first, weights, full, |b, s| b.min(s)),
+        LayerBlendMode::Lighten => mix(dst, source, first, weights, full, |b, s| b.max(s)),
+        LayerBlendMode::Difference => mix(dst, source, first, weights, full, |b, s| (b - s).abs()),
+        LayerBlendMode::Exclusion => mix(dst, source, first, weights, full, |b, s| b + s - 2.0 * b * s),
         _ => {
             for (s, &w) in weights.iter().enumerate().filter(|(_, w)| **w > 0.0) {
                 let below: [f32; 3] = std::array::from_fn(|k| dst[k.min(N - 1)][s]);
@@ -395,12 +467,12 @@ fn blend_planes<const N: usize>(
 }
 
 /// Blends heights, whose middle 0.5 is the level surface: a layer at that height raises and lowers nothing.
-fn blend_heights(dst: [&mut [f32]; 1], source: &Source, weights: &[f32], mode: LayerBlendMode, hdr: bool) {
+fn blend_heights(dst: [&mut [f32]; 1], source: &Source, weights: &[f32], full: bool, mode: LayerBlendMode, hdr: bool) {
     let range = |v: f32| if hdr { v } else { v.clamp(0.0, 1.0) };
     match mode {
-        LayerBlendMode::Add => mix(dst, source, HEIGHT, weights, |b, s| range(b + (s - 0.5))),
-        LayerBlendMode::Subtract => mix(dst, source, HEIGHT, weights, |b, s| range(b - (s - 0.5))),
-        _ => blend_planes(dst, source, HEIGHT, weights, mode, hdr),
+        LayerBlendMode::Add => mix(dst, source, HEIGHT, weights, full, |b, s| range(b + (s - 0.5))),
+        LayerBlendMode::Subtract => mix(dst, source, HEIGHT, weights, full, |b, s| range(b - (s - 0.5))),
+        _ => blend_planes(dst, source, HEIGHT, weights, full, mode, hdr),
     }
 }
 
@@ -471,12 +543,23 @@ impl Piece {
         let mut piece = Self::uninit(rect);
         let count = texels(rect);
         const GROUND: [f32; PLANES] = [0.5, 0.5, 0.5, 1.0, 0.0, 0.5, 0.5, 1.0, 0.5, 0.5, 1.0, 0.0, 0.0, 0.0];
-        for (plane, value) in piece.planes.chunks_exact_mut(count).zip(GROUND) {
-            plane.fill(value);
+        if view.gate == PACK_CH_ALL {
+            for (plane, value) in piece.planes.chunks_exact_mut(count).zip(GROUND) {
+                plane.fill(value);
+            }
+        } else {
+            for plane in planes_of(view.gate) {
+                piece.planes[plane * count..(plane + 1) * count].fill(GROUND[plane]);
+            }
         }
-        for (kind, first, channels) in [(MeshMapKind::AmbientOcclusion, AO, 1), (MeshMapKind::TangentNormal, NORMAL, 3)] {
-            if let Some(map) = view.mesh_maps.get(&kind) {
-                piece.lay(map, first, channels);
+        if view.gate & PACK_CH_AORM != 0 {
+            if let Some(map) = view.mesh_maps.get(&MeshMapKind::AmbientOcclusion) {
+                piece.lay(map, AO, 1);
+            }
+        }
+        if view.gate & PACK_CH_NORMAL != 0 {
+            if let Some(map) = view.mesh_maps.get(&MeshMapKind::TangentNormal) {
+                piece.lay(map, NORMAL, 3);
             }
         }
         piece.custom = view.custom.iter().map(|(name, spec)| (name.clone(), vec![spec.default_value; count])).collect();
@@ -489,6 +572,16 @@ impl Piece {
         let width = (x1 - x0) as usize;
         let count = texels(self.rect);
         let stride = src.width as usize;
+        if channels == 3 {
+            let (p0, rest) = self.planes[first * count..(first + 3) * count].split_at_mut(count);
+            let (p1, p2) = rest.split_at_mut(count);
+            for (row_i, y) in (y0..y1).enumerate() {
+                let off = row_i * width;
+                let end = off + width;
+                src.lanes3(y as usize * stride + x0 as usize, &mut p0[off..end], &mut p1[off..end], &mut p2[off..end]);
+            }
+            return;
+        }
         for k in 0..channels {
             let plane = &mut self.planes[(first + k) * count..(first + k + 1) * count];
             for (row_i, y) in (y0..y1).enumerate() {
@@ -788,9 +881,29 @@ impl Piece {
     fn blend_fill(&mut self, layer: &MaterialLayer, view: &StackView, mask: Option<&MaskPlane>, rules: Rules) {
         let MaterialLayerKind::Fill { base_color, metallic, roughness, height, emissive, maps, .. } = &layer.kind else { return };
         let mask_row = |span: Span| mask.map(|mask| mask.row(span.y, span.x0, span.x1));
+        let uniform_masks = |rules: &Rules| -> (u8, u8) {
+            let (mut active, mut full) = (0u8, 0u8);
+            for g in 0..GROUPS {
+                if !rules.on[g] {
+                    continue;
+                }
+                let w = rules.opacity[g].clamp(0.0, 1.0);
+                if w > FAINT {
+                    active |= 1u8 << g;
+                    if w == 1.0 {
+                        full |= 1u8 << g;
+                    }
+                }
+            }
+            (active, full)
+        };
         if maps.is_none() && !layer.is_filtered() {
             let rules = rules.off(&[Group::Normal, Group::Ao]);
             let has_mask = mask.is_some();
+            let (u_active, u_full) = if !has_mask { uniform_masks(&rules) } else { (0, 0) };
+            if !has_mask && u_active == 0 {
+                return;
+            }
             let uniform = || {
                 let mut source = Source::new();
                 let [r, g, b, a] = *base_color;
@@ -805,8 +918,10 @@ impl Piece {
             self.for_spans_from(uniform, |span, row, source| {
                 if has_mask {
                     source.weigh_evenly(&rules, mask_row(span), row.len);
+                    row.blend(source, &rules);
+                } else {
+                    row.blend_masked(source, &rules, Some(u_active), Some(u_full));
                 }
-                row.blend(source, &rules);
             });
             return;
         }
@@ -815,7 +930,22 @@ impl Piece {
         let direct = sampler.as_ref().filter(|_| !layer.is_filtered());
         if let Some(sampler) = direct.filter(|sampler| sampler.runs_on_rows()) {
             let rules = if sampler.has_normal() { rules } else { rules.off(&[Group::Normal]) };
+            let mut fill_ch = 0u8;
+            if rules.on[Group::Base as usize] { fill_ch |= FILL_BASE; }
+            if rules.on[Group::Ao as usize] { fill_ch |= FILL_AO; }
+            if rules.on[Group::Roughness as usize] { fill_ch |= FILL_ROUGHNESS; }
+            if rules.on[Group::Metallic as usize] { fill_ch |= FILL_METALLIC; }
+            if rules.on[Group::Height as usize] { fill_ch |= FILL_HEIGHT; }
+            if rules.on[Group::Emissive as usize] { fill_ch |= FILL_EMISSIVE; }
+            if rules.on[Group::Normal as usize] { fill_ch |= FILL_NORMAL; }
+            if fill_ch == 0 {
+                return;
+            }
             let has_mask = mask.is_some();
+            let (u_active, u_full) = if !has_mask { uniform_masks(&rules) } else { (0, 0) };
+            if !has_mask && u_active == 0 {
+                return;
+            }
             // Packed maps without normals leave these as they are.
             let flat = || {
                 let mut source = Source::new();
@@ -831,11 +961,13 @@ impl Piece {
                     return;
                 }
                 let [r, g, b, _, metallic, roughness, height, ao, nx, ny, nz, er, eg, eb] = &mut source.planes;
-                sampler.row(span.y, span.x0, row.len, [r, g, b, ao, roughness, metallic, height, er, eg, eb], [nx, ny, nz]);
+                sampler.row(span.y, span.x0, row.len, fill_ch, [r, g, b, ao, roughness, metallic, height, er, eg, eb], [nx, ny, nz]);
                 if has_mask {
                     source.weigh_evenly(&rules, mask, row.len);
+                    row.blend(source, &rules);
+                } else {
+                    row.blend_masked(source, &rules, Some(u_active), Some(u_full));
                 }
-                row.blend(source, &rules);
             });
             return;
         }
@@ -891,36 +1023,58 @@ impl Piece {
         let rules = missing.into_iter().filter(|(_, plane)| !plane.has_texels()).fold(rules, |rules, (group, _)| rules.off(&[group]));
         let glows = rules.on[Group::Emissive as usize];
         let [left, top, right, _] = self.rect.map(|v| v as usize);
+        let has_filtered = !filtered.is_empty();
         self.for_spans(|span, row, source| {
             let Span { y, x0, x1 } = span;
-            if paint_alpha.is_some_and(|alpha| alpha.zero_at(x0, y)) && metallic.zero_at(x0, y) && (!glows || emissive.zero_at(x0, y)) {
+            let alpha_zero = paint_alpha.is_some_and(|alpha| alpha.zero_at(x0, y));
+            if alpha_zero && metallic.zero_at(x0, y) && (!glows || emissive.zero_at(x0, y)) {
                 return;
             }
             let mask = mask.map(|mask| mask.row(y, x0, x1));
             // Painted texels carry their coverage per channel. Those of a graph cover everything.
-            let alpha = paint_alpha.map(|alpha| PlaneRow::Color(alpha.row(y, x0, x1)));
-            let kept_in = |plane: PlaneRef<'t>| paint_alpha.map(|_| (plane.row(y, x0, x1), 3));
+            let alpha = if alpha_zero { None } else { paint_alpha.map(|alpha| PlaneRow::Color(alpha.row(y, x0, x1))) };
             let mut active_mask = 0u8;
-            for (group, plane, (first, count), component, cover, own) in [
-                (Group::Base, base, (BASE, 3), 0, alpha.map(|a| (a, 0)), false),
-                (Group::Opacity, base, (OPACITY, 1), 3, kept_in(metallic), false),
-                (Group::Metallic, metallic, (METALLIC, 1), 0, alpha.map(|a| (a, 1)), false),
-                (Group::Roughness, roughness, (ROUGHNESS, 1), 0, alpha.map(|a| (a, 2)), true),
-                (Group::Height, height, (HEIGHT, 1), 0, alpha.map(|a| (a, 3)), true),
-                (Group::Normal, normal, (NORMAL, 3), 0, alpha.map(|a| (a, 3)), false),
-                (Group::Ao, ao, (AO, 1), 0, alpha.map(|a| (a, 0)), true),
-                (Group::Emissive, emissive, (EMISSIVE, 3), 0, kept_in(emissive), false),
+            let mut full_mask = 0u8;
+            // Cover source: 0..4 = component of `paint_alpha`, 4 = `metallic.w`, 5 = `emissive.w`.
+            for (group, plane, (first, count), component, cover_src, own) in [
+                (Group::Base, base, (BASE, 3), 0, 0u8, false),
+                (Group::Opacity, base, (OPACITY, 1), 3, 4u8, false),
+                (Group::Metallic, metallic, (METALLIC, 1), 0, 1u8, false),
+                (Group::Roughness, roughness, (ROUGHNESS, 1), 0, 2u8, true),
+                (Group::Height, height, (HEIGHT, 1), 0, 3u8, true),
+                (Group::Normal, normal, (NORMAL, 3), 0, 3u8, false),
+                (Group::Ao, ao, (AO, 1), 0, 0u8, true),
+                (Group::Emissive, emissive, (EMISSIVE, 3), 0, 5u8, false),
             ] {
                 if !rules.on[group as usize] {
                     continue;
                 }
+                if alpha_zero && cover_src < 4 {
+                    continue;
+                }
+                let cover = if paint_alpha.is_some() {
+                    match cover_src {
+                        0..=3 => alpha.map(|a| (a, cover_src as usize)),
+                        4 => Some((metallic.row(y, x0, x1), 3)),
+                        _ => Some((emissive.row(y, x0, x1), 3)),
+                    }
+                } else {
+                    None
+                };
                 let texels = plane.row(y, x0, x1);
                 let weights = &mut source.weights[group as usize][..row.len];
-                rules.weigh(group, weights, mask, cover, texels.colors().filter(|_| own));
-                if any_above_zero(weights) {
-                    active_mask |= 1u8 << (group as usize);
-                    let filtered = filtered.iter().find(|(plane, _)| *plane == first);
-                    let filtered = filtered.map(|(_, tex)| &tex.data[(y - top) * (right - left) + x0 - left..][..row.len]);
+                let (any, full) = rules.weigh(group, weights, mask, cover, texels.colors().filter(|_| own));
+                if any {
+                    let bit = 1u8 << (group as usize);
+                    active_mask |= bit;
+                    if full {
+                        full_mask |= bit;
+                    }
+                    let filtered = if has_filtered {
+                        filtered.iter().find(|(p, _)| *p == first).map(|(_, tex)| &tex.data[(y - top) * (right - left) + x0 - left..][..row.len])
+                    } else {
+                        None
+                    };
                     if count == 3 && component == 0 {
                         if let Some(colors) = filtered {
                             let [p0, p1, p2, ..] = &mut source.planes[first..] else { unreachable!() };
@@ -952,7 +1106,7 @@ impl Piece {
                 }
             }
             if active_mask != 0 {
-                row.blend_masked(source, &rules, Some(active_mask));
+                row.blend_masked(source, &rules, Some(active_mask), Some(full_mask));
             }
         });
         for (name, tex) in maps.custom() {
@@ -1230,16 +1384,24 @@ fn filtered_paint(layer: &MaterialLayer, rect: Rect, wanted: impl Fn(Group) -> b
 
 /// Gives texels without paint the color of the paint around, or a filter that reads neighbours would mix them in.
 fn bleed(colors: &mut Tex2D, coverage: &[f32]) {
-    let mut around = colors.clone();
-    around.data.iter_mut().zip(coverage).for_each(|(px, a)| *px = [px[0] * a, px[1] * a, px[2] * a, *a]);
-    let spread = [0, 1, 2, 3].map(|k| {
-        let lane = Tex2D { width: around.width, height: around.height, data: around.data.iter().map(|px| [px[k], px[k], px[k], 1.0]).collect() };
-        LayerFilter::Blur { radius: BLEED }.apply(&lane)
-    });
-    for (i, (px, a)) in colors.data.iter_mut().zip(coverage).enumerate() {
-        let near = spread[3].data[i][0];
-        if *a <= FAINT && near > 1e-4 {
-            (0..3).for_each(|k| px[k] = spread[k].data[i][0] / near);
+    let around = Tex2D {
+        width: colors.width,
+        height: colors.height,
+        data: colors
+            .data
+            .iter()
+            .zip(coverage)
+            .map(|(px, &a)| [px[0] * a, px[1] * a, px[2] * a, a])
+            .collect(),
+    };
+    let spread = LayerFilter::Blur { radius: BLEED }.apply(&around);
+    for (i, (px, &a)) in colors.data.iter_mut().zip(coverage).enumerate() {
+        let s = spread.data[i];
+        if a <= FAINT && s[3] > 1e-4 {
+            let inv = 1.0 / s[3];
+            px[0] = s[0] * inv;
+            px[1] = s[1] * inv;
+            px[2] = s[2] * inv;
         }
     }
 }

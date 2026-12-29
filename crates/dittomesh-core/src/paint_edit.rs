@@ -37,27 +37,81 @@ impl MaterialLayerStack {
 
     /// A copy of the layers that starts a history of its own.
     pub fn clone_without_history(&self) -> Self {
-        let mut copy = self.clone();
-        copy.undo_stack.clear();
-        copy.redo_stack.clear();
-        copy.forgotten_edits = 0;
-        copy.cleared_redo = None;
-        copy.open_edit = None;
         let step = self.history_position();
-        copy.slot_maps = copy.slot_maps.filter(|slots| slots.step == step).map(|slots| {
-            let mut slots = std::sync::Arc::unwrap_or_clone(slots);
-            slots.step = 0;
-            std::sync::Arc::new(slots)
+        let slot_maps = self.slot_maps.as_ref().filter(|slots| slots.step == step).map(|slots| {
+            let mut cloned = (**slots).clone();
+            cloned.step = 0;
+            std::sync::Arc::new(cloned)
         });
-        // What was worked out about the surface belongs to the other mesh.
-        copy.uv_gutter_key = (0, 0, 0);
-        copy.cached_tri_uvs_key = (0, 0, 0);
-        copy.surface = Default::default();
-        copy.surface_version = super::live_preview::new_surface_version();
-        copy.dirty_rect = Some([0, 0, copy.width, copy.height]);
-        copy.dirty_tiles.mark_all();
-        copy.dirty_channels = super::PACK_CH_ALL;
-        copy
+        let mut dirty_tiles = DirtyTileGrid::new(self.width, self.height);
+        dirty_tiles.mark_all();
+        Self {
+            width: self.width,
+            height: self.height,
+            udim_cols: self.udim_cols,
+            udim_rows: self.udim_rows,
+            active_face_group: self.active_face_group,
+            seam_blend_px: self.seam_blend_px,
+            normal_flip_green: self.normal_flip_green,
+            color_depth: self.color_depth,
+            color_space: self.color_space,
+            hdr_unclamped: self.hdr_unclamped,
+            custom_channels: self.custom_channels.clone(),
+            layers: self.layers.clone(),
+            mesh_maps: self.mesh_maps.clone(),
+            composite: self.composite.clone(),
+            height_normal_strength: self.height_normal_strength,
+            slot_maps,
+            next_id: self.next_id,
+            dirty_rect: Some([0, 0, self.width, self.height]),
+            last_eval_rect: self.last_eval_rect,
+            // What was worked out about the surface belongs to the other mesh.
+            uv_gutter_source: Vec::new(),
+            uv_inside_mask: Vec::new(),
+            uv_strict_inside: Vec::new(),
+            seams: UvSeams::default(),
+            uv_gutter_key: (0, 0, 0),
+            surface_version: super::live_preview::new_surface_version(),
+            cached_tri_uvs: Vec::new(),
+            cached_tri_uvs_key: (0, 0, 0),
+            stroke_undo: None,
+            stroke_anchors: Vec::new(),
+            brush_alignment: self.brush_alignment,
+            brush_alpha: self.brush_alpha.clone(),
+            brush_angle_rad: self.brush_angle_rad,
+            brush_emissive: self.brush_emissive,
+            brush_front_face: self.brush_front_face,
+            brush_sym_origin: self.brush_sym_origin,
+            brush_radial_count: self.brush_radial_count,
+            brush_radial_axis: self.brush_radial_axis,
+            brush_falloff_hardness: self.brush_falloff_hardness,
+            dirty_tiles,
+            last_eval_tiles: self.last_eval_tiles.clone(),
+            dirty_channels: super::PACK_CH_ALL,
+            last_eval_channels: self.last_eval_channels,
+            tile_has_gutter: Vec::new(),
+            gutter_by_tile: Vec::new(),
+            dirty_height_varied: self.dirty_height_varied,
+            eval_gutter_scratch: Vec::new(),
+            eval_tiles_scratch: None,
+            eval_dirty_ids_scratch: Vec::new(),
+            eval_rects_scratch: Vec::new(),
+            surface: Default::default(),
+            below_cache: None,
+            last_edited_layer_id: None,
+            last_eval_layer_passes: 0,
+            recorded_strokes: self.recorded_strokes.clone(),
+            active_records: Vec::new(),
+            active_mask_records: Vec::new(),
+            steps_cache: super::layer_steps::StepsCache::default(),
+            replaying_strokes: false,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            forgotten_edits: 0,
+            cleared_redo: None,
+            open_edit: None,
+            history_budget: self.history_budget,
+        }
     }
 
     pub(super) fn forget_oldest_edits(&mut self, count: usize) {

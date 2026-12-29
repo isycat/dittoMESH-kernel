@@ -265,13 +265,12 @@ pub fn shrinkwrap_vertices(mesh: &mut Mesh, target: &GeometryStore, offset: f32,
         return 0;
     }
     let vc = mesh.geom.vertex_count();
-    let index = TriSpatialIndex::build(target);
-    let ray_bvh = if mode == ShrinkwrapMode::Project {
+    let (index, ray_bvh) = if mode == ShrinkwrapMode::Project {
         let mut b = RayBvh::new();
         b.build(target);
-        Some(b)
+        (None, Some(b))
     } else {
-        None
+        (Some(TriSpatialIndex::build(target)), None)
     };
     let max_d = target.aabb.extent().iter().copied().fold(10.0f32, f32::max) * 4.0;
 
@@ -304,9 +303,13 @@ pub fn shrinkwrap_vertices(mesh: &mut Mesh, target: &GeometryStore, offset: f32,
                         ]);
                     }
                 }
-            }
-            if snapped.is_none()
-                && let Some(hit) = index.nearest(p, None)
+                if snapped.is_none()
+                    && let Some((tri, _, bary)) = bvh.nearest_triangle(p, None)
+                {
+                    snapped = Some(eval_tri_hit(target, tri, bary, offset).0);
+                }
+            } else if let Some(ref idx) = index
+                && let Some(hit) = idx.nearest(p, None)
             {
                 snapped = Some(eval_tri_hit(target, hit.tri, hit.bary, offset).0);
             }

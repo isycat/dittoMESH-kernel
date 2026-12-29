@@ -489,6 +489,12 @@ impl GeometryStore {
         self.adjacency.invalidate();
     }
 
+    /// Releases derived render and adjacency caches so stored snapshots hold only geometry data.
+    pub fn drop_derived_caches(&mut self) {
+        self.moonshine_vertices = Vec::new();
+        self.adjacency = VertexAdjacency::default();
+    }
+
     /// A copy to restore the mesh from: positions, normals and triangles, made on all cores. The
     /// packed render vertices and the adjacency tables are left out. They are caches of twice the
     /// size of the rest, and are filled again from it after a restore.
@@ -587,93 +593,31 @@ impl GeometryStore {
             .collect()
     }
 
+    /// Computes area-weighted vertex normals into `nx/ny/nz` for arbitrary positions sharing this mesh's triangles.
+    pub(crate) fn recompute_normals_for_positions(
+        &self,
+        px: &[f32],
+        py: &[f32],
+        pz: &[f32],
+        nx: &mut Vec<f32>,
+        ny: &mut Vec<f32>,
+        nz: &mut Vec<f32>,
+    ) {
+        recompute_normals_buffers(px, py, pz, &self.tri_indices, &self.adjacency, nx, ny, nz);
+    }
+
     /// Full mesh area-weighted normal recomputation via 16-core Zig SIMD kernel.
     pub fn recompute_normals_full(&mut self) {
-        let n = self.vertex_count();
-        if n == 0 || self.tri_indices.is_empty() {
-            self.nx.clear();
-            self.nx.resize(n, 0.0);
-            self.ny.clear();
-            self.ny.resize(n, 0.0);
-            self.nz.clear();
-            self.nz.resize(n, 0.0);
-            return;
-        }
-        if self.adjacency.vert_tris_valid && n >= 4096 {
-            for buf in [&mut self.nx, &mut self.ny, &mut self.nz] {
-                if buf.len() != n {
-                    buf.clear();
-                    buf.reserve(n);
-                    // SAFETY: `f32` is `Copy`; `dm_zig_recompute_normals_range_csr` initializes every index `0..n`.
-                    unsafe { buf.set_len(n) };
-                }
-            }
-            let px_p = self.px.as_ptr() as usize;
-            let py_p = self.py.as_ptr() as usize;
-            let pz_p = self.pz.as_ptr() as usize;
-            let tri_p = self.tri_indices.as_ptr() as usize;
-            let off_p = self.adjacency.vert_tri_offsets.as_ptr() as usize;
-            let vt_p = self.adjacency.vert_tris.as_ptr() as usize;
-            let nx_p = self.nx.as_mut_ptr() as usize;
-            let ny_p = self.ny.as_mut_ptr() as usize;
-            let nz_p = self.nz.as_mut_ptr() as usize;
-            parallel_for(n, 4096, |s, e| unsafe {
-                dm_zig_recompute_normals_range_csr(
-                    px_p as *const f32,
-                    py_p as *const f32,
-                    pz_p as *const f32,
-                    tri_p as *const u32,
-                    off_p as *const u32,
-                    vt_p as *const u32,
-                    nx_p as *mut f32,
-                    ny_p as *mut f32,
-                    nz_p as *mut f32,
-                    s,
-                    e - s,
-                );
-            });
-            return;
-        }
-        self.nx.resize(n, 0.0);
-        self.ny.resize(n, 0.0);
-        self.nz.resize(n, 0.0);
-        self.nx.fill(0.0);
-        self.ny.fill(0.0);
-        self.nz.fill(0.0);
-        unsafe {
-            dm_zig_accum_tri_normals(
-                self.px.as_ptr(),
-                self.py.as_ptr(),
-                self.pz.as_ptr(),
-                self.tri_indices.as_ptr(),
-                self.tri_count(),
-                self.nx.as_mut_ptr(),
-                self.ny.as_mut_ptr(),
-                self.nz.as_mut_ptr(),
-            );
-        }
-        if n >= 16_384 {
-            let nx_p = self.nx.as_mut_ptr() as usize;
-            let ny_p = self.ny.as_mut_ptr() as usize;
-            let nz_p = self.nz.as_mut_ptr() as usize;
-            parallel_for(n, 8192, |s, e| unsafe {
-                dm_zig_normalize_normals_range(
-                    (nx_p as *mut f32).add(s),
-                    (ny_p as *mut f32).add(s),
-                    (nz_p as *mut f32).add(s),
-                    e - s,
-                );
-            });
-        } else {
-            unsafe {
-                dm_zig_normalize_normals_range(
-                    self.nx.as_mut_ptr(),
-                    self.ny.as_mut_ptr(),
-                    self.nz.as_mut_ptr(),
-                    n,
-                );
-            }
-        }
+        recompute_normals_buffers(
+            &self.px,
+            &self.py,
+            &self.pz,
+            &self.tri_indices,
+            &self.adjacency,
+            &mut self.nx,
+            &mut self.ny,
+            &mut self.nz,
+        );
     }
 
     /// O(dirty + perimeter) normal recomputation using precomputed PBVH leaf boundary vertices when available.
@@ -1382,6 +1326,99 @@ impl GeometryStore {
 
         self.moonshine_vertices.clear();
         self.adjacency.invalidate();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn recompute_normals_buffers(
+    px: &[f32],
+    py: &[f32],
+    pz: &[f32],
+    tri_indices: &[u32],
+    adjacency: &VertexAdjacency,
+    nx: &mut Vec<f32>,
+    ny: &mut Vec<f32>,
+    nz: &mut Vec<f32>,
+) {
+    let n = px.len();
+    if n == 0 || tri_indices.is_empty() {
+        nx.clear();
+        nx.resize(n, 0.0);
+        ny.clear();
+        ny.resize(n, 0.0);
+        nz.clear();
+        nz.resize(n, 0.0);
+        return;
+    }
+    if adjacency.vert_tris_valid && n >= 4096 {
+        for buf in [&mut *nx, &mut *ny, &mut *nz] {
+            if buf.len() != n {
+                buf.clear();
+                buf.reserve(n);
+                // SAFETY: `f32` is `Copy`; `dm_zig_recompute_normals_range_csr` initializes every index `0..n`.
+                unsafe { buf.set_len(n) };
+            }
+        }
+        let px_p = px.as_ptr() as usize;
+        let py_p = py.as_ptr() as usize;
+        let pz_p = pz.as_ptr() as usize;
+        let tri_p = tri_indices.as_ptr() as usize;
+        let off_p = adjacency.vert_tri_offsets.as_ptr() as usize;
+        let vt_p = adjacency.vert_tris.as_ptr() as usize;
+        let nx_p = nx.as_mut_ptr() as usize;
+        let ny_p = ny.as_mut_ptr() as usize;
+        let nz_p = nz.as_mut_ptr() as usize;
+        parallel_for(n, 4096, |s, e| unsafe {
+            dm_zig_recompute_normals_range_csr(
+                px_p as *const f32,
+                py_p as *const f32,
+                pz_p as *const f32,
+                tri_p as *const u32,
+                off_p as *const u32,
+                vt_p as *const u32,
+                nx_p as *mut f32,
+                ny_p as *mut f32,
+                nz_p as *mut f32,
+                s,
+                e - s,
+            );
+        });
+        return;
+    }
+    nx.resize(n, 0.0);
+    ny.resize(n, 0.0);
+    nz.resize(n, 0.0);
+    nx.fill(0.0);
+    ny.fill(0.0);
+    nz.fill(0.0);
+    unsafe {
+        dm_zig_accum_tri_normals(
+            px.as_ptr(),
+            py.as_ptr(),
+            pz.as_ptr(),
+            tri_indices.as_ptr(),
+            tri_indices.len() / 3,
+            nx.as_mut_ptr(),
+            ny.as_mut_ptr(),
+            nz.as_mut_ptr(),
+        );
+    }
+    if n >= 16_384 {
+        let nx_p = nx.as_mut_ptr() as usize;
+        let ny_p = ny.as_mut_ptr() as usize;
+        let nz_p = nz.as_mut_ptr() as usize;
+        parallel_for(n, 8192, |s, e| unsafe {
+            dm_zig_normalize_normals_range(
+                (nx_p as *mut f32).add(s),
+                (ny_p as *mut f32).add(s),
+                (nz_p as *mut f32).add(s),
+                e - s,
+            );
+        });
+    } else {
+        unsafe {
+            dm_zig_normalize_normals_range(nx.as_mut_ptr(), ny.as_mut_ptr(), nz.as_mut_ptr(), n);
+        }
     }
 }
 

@@ -205,10 +205,12 @@ pub fn bake_from_highpoly_udim(
     flip_green: bool,
 ) -> HashMap<MeshMapKind, Tex2D> {
     let (size, udims) = ((width.max(1), height.max(1)), (udim_cols, udim_rows));
-    let expanded = low.has_uv0().then(|| low.extract_triangle_uvs());
+    let tc = low.geom.tri_count();
+    let expanded = (low.has_uv0() && !low.attrs.uv0_corner().is_some_and(|u| u.len() == tc * 3))
+        .then(|| low.extract_triangle_uvs());
     let index = TileTris::of(&UvMesh { mesh: low, expanded: expanded.as_deref(), size, udims });
     let settings = BakeSettings { cage_extrusion, ao_rays, seam_dilation_px, map_mask, flip_green };
-    bake_maps(low, high, &index, size, udims, &settings)
+    bake_maps(low, high, expanded.as_deref(), &index, size, udims, &settings)
 }
 
 pub(crate) struct BakeSettings {
@@ -263,15 +265,18 @@ pub fn bake_matched_with_cage_udim(
     settings: &MatchedBakeSettings,
 ) -> HashMap<MeshMapKind, Tex2D> {
     let (size, udims) = ((width.max(1), height.max(1)), (udim_cols, udim_rows));
-    let expanded = low.has_uv0().then(|| low.extract_triangle_uvs());
+    let tc = low.geom.tri_count();
+    let expanded = (low.has_uv0() && !low.attrs.uv0_corner().is_some_and(|u| u.len() == tc * 3))
+        .then(|| low.extract_triangle_uvs());
     let index = TileTris::of(&UvMesh { mesh: low, expanded: expanded.as_deref(), size, udims });
-    bake_maps_matched_with_cage(low, highs, occluders, cage, &index, size, udims, settings)
+    bake_maps_matched_with_cage(low, highs, occluders, cage, expanded.as_deref(), &index, size, udims, settings)
 }
 
 /// [`bake_from_highpoly_udim`] with the triangles that `index` found for each tile of the texture.
 pub(crate) fn bake_maps(
     low: &Mesh,
     high: Option<&Mesh>,
+    cached_low_uvs: Option<&[[f32; 2]]>,
     index: &TileTris,
     size: (u32, u32),
     udims: (u32, u32),
@@ -287,7 +292,7 @@ pub(crate) fn bake_maps(
         ao_occlusion: BakeAoOcclusion::Always,
     };
     let highs = high.map(|h| vec![h]).unwrap_or_default();
-    bake_maps_matched_with_cage(low, &highs, &[], None, index, size, udims, &matched)
+    bake_maps_matched_with_cage(low, &highs, &[], None, cached_low_uvs, index, size, udims, &matched)
 }
 
 /// [`bake_matched_with_cage_udim`] with a precomputed `TileTris` index.
@@ -297,6 +302,7 @@ pub(crate) fn bake_maps_matched_with_cage(
     highs: &[&Mesh],
     occluders: &[&Mesh],
     cage: Option<&Mesh>,
+    cached_low_uvs: Option<&[[f32; 2]]>,
     index: &TileTris,
     size: (u32, u32),
     udims: (u32, u32),
@@ -316,8 +322,19 @@ pub(crate) fn bake_maps_matched_with_cage(
         match_mode,
         ao_occlusion,
     } = settings;
-    let low_uvs = if low.has_uv0() { low.extract_triangle_uvs() } else { Vec::new() };
-    let texels = Texels::rasterize(low, &low_uvs, index, size, udims);
+    let tc = low.geom.tri_count();
+    let owned_low_uvs;
+    let low_uvs: &[[f32; 2]] = match cached_low_uvs {
+        Some(uvs) if uvs.len() == tc * 3 => uvs,
+        _ => match low.attrs.uv0_corner().filter(|u| u.len() == tc * 3) {
+            Some(cuv) => cuv,
+            None => {
+                owned_low_uvs = if low.has_uv0() { low.extract_triangle_uvs() } else { Vec::new() };
+                &owned_low_uvs
+            }
+        },
+    };
+    let texels = Texels::rasterize(low, low_uvs, index, size, udims);
     let diag = diagonal(&low.geom);
 
     // Place optional custom cage mesh into `low`'s local space (zero-copy when transforms already match).
@@ -412,7 +429,7 @@ pub(crate) fn bake_maps_matched_with_cage(
     };
 
     let ao_occluder_refs: Vec<&Mesh> = occluder_storage.iter().map(|m| &**m).collect();
-    let bake = Bake::new(low, &low_uvs, &targets, &ao_occluder_refs, ao_occlusion, &texels, ao_rays, map_mask, flip_green);
+    let bake = Bake::new(low, low_uvs, &targets, &ao_occluder_refs, ao_occlusion, &texels, ao_rays, map_mask, flip_green);
     let mut maps = bake.run();
     if let Some((_, height)) = maps.iter_mut().find(|(kind, _)| *kind == MeshMapKind::Height) {
         scale_height(height);
@@ -547,8 +564,8 @@ pub fn placed_over(low: &Mesh, high: &Mesh) -> Option<Mesh> {
         return None;
     }
     let to_low = mul_mat4(&invert_mat4(&low.transform)?, &high.transform);
-    let mut placed = Mesh::from_parts(high.name.clone(), high.geom.clone(), None);
-    placed.attrs = high.attrs.clone();
+    let mut placed = Mesh::from_parts(high.name.clone(), high.geom.clone_for_undo(), None);
+    placed.attrs = high.attrs.clone_for_undo();
     placed.transform = to_low;
     apply_mesh_transform(&mut placed);
     let (a, b) = (&low.geom.aabb, &placed.geom.aabb);

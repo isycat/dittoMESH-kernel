@@ -31,6 +31,8 @@ pub struct MatGraphSources<'a> {
     /// The encoded programs of all function nodes. Each node holds the start and length of its own.
     pub programs: &'a [f32],
     pub mesh_maps: HashMap<MeshMapKind, Tex2D>,
+    /// Zero-copy borrowed mesh maps (`(width, height, rgba_pixels)`), materialized into `Tex2D` only on cache miss.
+    pub borrowed_mesh_maps: HashMap<MeshMapKind, (u32, u32, &'a [[f32; 4]])>,
 }
 
 /// Flat C-compatible descriptor for one Substance Designer node in a `.dittomat` procedural graph (72 bytes).
@@ -225,14 +227,17 @@ impl<'a> NodeKeys<'a> {
     }
 
     fn map_key(&mut self, kind: MeshMapKind) -> u128 {
-        let maps = &self.sources.mesh_maps;
+        let borrowed = self.sources.borrowed_mesh_maps.get(&kind).copied();
+        let owned = self.sources.mesh_maps.get(&kind);
         *self.map_keys.entry(kind).or_insert_with(|| {
             let mut hash = ContentHash::new();
-            if let Some(map) = maps.get(&kind) {
-                hash.word(map.width);
-                hash.word(map.data.len() as u32);
+            let slice: Option<(u32, &[[f32; 4]])> = borrowed
+                .map(|(w, _, data)| (w, data))
+                .or_else(|| owned.map(|m| (m.width, m.data.as_slice())));
+            if let Some((width, data)) = slice {
+                hash.word(width);
+                hash.word(data.len() as u32);
                 const CHUNK_PIXELS: usize = 16_384;
-                let data = &map.data;
                 if data.len() <= CHUNK_PIXELS {
                     for p in data {
                         let lo = u64::from(p[0].to_bits()) | (u64::from(p[1].to_bits()) << 32);
@@ -973,9 +978,18 @@ impl MaterialGraphRunner {
             graph.add_node(format!("N{i}"), build_node_op(desc, n, sources.programs));
         }
         graph.add_node("Unconnected", GraphNodeOp::UniformColor { color: [0.0, 0.0, 0.0, 1.0] });
+        let mut uncached_mesh_maps: Option<HashMap<MeshMapKind, Tex2D>> = None;
         for (id, key) in keys.iter().enumerate() {
             if let Some(texture) = key.and_then(|key| self.store.get(key)) {
                 graph.supply_texture(id, size, size, texture);
+            } else if descs[id].kind == KIND_MESH_MAP && !sources.borrowed_mesh_maps.is_empty() {
+                let kind = mesh_map_kind(descs[id].params[0]);
+                if let Some(&(width, height, data)) = sources.borrowed_mesh_maps.get(&kind) {
+                    uncached_mesh_maps
+                        .get_or_insert_with(HashMap::new)
+                        .entry(kind)
+                        .or_insert_with(|| Tex2D { width, height, data: data.to_vec() });
+                }
             }
         }
 
@@ -989,7 +1003,8 @@ impl MaterialGraphRunner {
         graph.out_emissive = map_out(outputs_7[6]);
 
         let reachable = Self::count_reachable(&graph, &outputs_7.map(map_out));
-        let (textures, executed) = graph.evaluate_pbr_until(size, size, &sources.mesh_maps, &HashMap::new(), stop);
+        let eval_maps = uncached_mesh_maps.as_ref().unwrap_or(&sources.mesh_maps);
+        let (textures, executed) = graph.evaluate_pbr_until(size, size, eval_maps, &HashMap::new(), stop);
         for (id, key) in keys.iter().enumerate() {
             if let (Some(key), Some(texture)) = (*key, graph.cached_texture(id)) {
                 self.store.put(key, texture);

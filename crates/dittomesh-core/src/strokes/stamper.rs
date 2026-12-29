@@ -13,6 +13,8 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const SIDE: usize = 64;
+const SIDE_SHIFT: usize = 6;
+const SIDE_MASK: usize = SIDE - 1;
 /// Texels right on the edge between two triangles belong to both.
 const EDGE: f32 = 1e-3;
 const CLEARLY: f32 = 0.1;
@@ -705,7 +707,15 @@ impl RowShare {
     /// Whether it has a row of a texture of this height, or the one that the row repeats.
     #[inline]
     fn has(self, y: i32, height: u32) -> bool {
-        self.of == 1 || (y.rem_euclid(height as i32) as usize / SIDE) as u32 % self.of == self.at
+        if self.of == 1 {
+            return true;
+        }
+        let uy = if y >= 0 && y < height as i32 {
+            y as usize
+        } else {
+            y.rem_euclid(height as i32) as usize
+        };
+        ((uy >> SIDE_SHIFT) as u32) % self.of == self.at
     }
 }
 
@@ -816,10 +826,14 @@ impl<'a> Stamper<'a> {
         (self.udims == (1, 1)).then(|| (x.rem_euclid(w) as usize, y.rem_euclid(h) as usize))
     }
 
-    /// Whether a stamp without colors of its own can't change this texel any more.
+    /// Whether this texel was already stamped by the current stamp, or (without a picture) is already full.
     #[inline]
-    fn is_full(&self, x: usize, y: usize) -> bool {
-        self.tiles[y / SIDE * self.columns + x / SIDE].as_ref().is_some_and(|texels| texels.amounts[y % SIDE * SIDE + x % SIDE] == 1.0)
+    fn is_done(&self, x: usize, y: usize, has_picture: bool) -> bool {
+        let tile = (y >> SIDE_SHIFT) * self.columns + (x >> SIDE_SHIFT);
+        let at = ((y & SIDE_MASK) << SIDE_SHIFT) | (x & SIDE_MASK);
+        self.tiles[tile].as_ref().is_some_and(|texels| {
+            texels.last_stamp[at] == self.stamp || (!has_picture && texels.amounts[at] == 1.0)
+        })
     }
 
     /// With a `picture`, the stamp shows it as far as it can be seen, and otherwise it has no color of its own. `culling` is the
@@ -840,7 +854,7 @@ impl<'a> Stamper<'a> {
         let first = self.stamp + 1;
         let (owned, share, height) = (self.owned, self.share, self.size.1);
         for &Meeting { stamp, triangle, texels } in meetings {
-            if (texels.0[1]..=texels.1[1]).any(|y| share.has(y, height)) {
+            if share.of == 1 || (texels.0[1]..=texels.1[1]).any(|y| share.has(y, height)) {
                 self.stamp = first + stamp;
                 self.add_on(&stamps[stamp as usize], tip, culling, picture, &owned.triangles[triangle as usize], texels);
             }
@@ -866,8 +880,9 @@ impl<'a> Stamper<'a> {
         if strength.is_nan() || strength <= 0.0 {
             return;
         }
-        let tile = y / SIDE * self.columns + x / SIDE;
-        let at = y % SIDE * SIDE + x % SIDE;
+        let tile = (y >> SIDE_SHIFT) * self.columns + (x >> SIDE_SHIFT);
+        let row = y & SIDE_MASK;
+        let at = (row << SIDE_SHIFT) | (x & SIDE_MASK);
         let texels = &mut self.tiles[tile];
         if texels.as_ref().is_some_and(|texels| texels.last_stamp[at] == self.stamp) {
             return;
@@ -882,7 +897,7 @@ impl<'a> Stamper<'a> {
             TileAmounts { amounts: zeros(), last_stamp: zeros(), colors: None, rows: (SIDE - 1, 0) }
         });
         texels.last_stamp[at] = self.stamp;
-        texels.rows = (texels.rows.0.min(at / SIDE), texels.rows.1.max(at / SIDE));
+        texels.rows = (texels.rows.0.min(row), texels.rows.1.max(row));
         let before = texels.amounts[at];
         let after = before + (1.0 - before) * amount;
         texels.amounts[at] = after;
@@ -914,7 +929,7 @@ impl Stamped for Painting<'_, '_, '_> {
     fn open(&self, x: i32, y: i32, is_on: bool) -> Option<(usize, usize)> {
         let texel = self.stamper.texel(x, y)?;
         let has_say = is_on || !self.stamper.owned.has(texel, self.stamper.size.0);
-        (has_say && (self.picture.is_some() || !self.stamper.is_full(texel.0, texel.1))).then_some(texel)
+        (has_say && !self.stamper.is_done(texel.0, texel.1, self.picture.is_some())).then_some(texel)
     }
 
     #[inline]

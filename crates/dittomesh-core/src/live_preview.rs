@@ -237,9 +237,10 @@ impl<'a> Reduce<'a> {
     fn average<const N: usize>(&self, tex: &TiledTex<N>, alpha: Option<&TiledTex>, [x0, y0, x1, y1]: Rect, origin: [u32; 2], out_w: u32, out: &mut [[f32; N]]) {
         let factor = self.factor as usize;
         let count = (x1 - x0) as usize;
+        let out_count = count / factor;
         let mut sums = [([0.0f32; N], 0.0f32); SIDE as usize];
         for row in (y0..y1).step_by(factor) {
-            sums.fill(([0.0; N], 0.0));
+            sums[..out_count].fill(([0.0; N], 0.0));
             for y in row as usize..(row as usize + factor) {
                 let texels = tex.data.span(y, x0 as usize, x1 as usize);
                 let paint = alpha.map(|alpha| alpha.data.span(y, x0 as usize, x1 as usize));
@@ -267,10 +268,12 @@ impl<'a> Reduce<'a> {
 
 /// Averages blocks of texels. With `color`, those of the base color by the light they stand for.
 fn reduce_maps(maps: &PackedPbrMaps, factor: u32, color: bool) -> PackedPbrMaps {
+    static SRGB_TO_LINEAR: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
     let (w, h) = (maps.width / factor, maps.height / factor);
-    let to_linear: [f32; 256] = std::array::from_fn(|i| srgb_to_linear(i as f32 / 255.0));
-    let inv_count = 1.0 / (factor * factor) as f32;
-    const INV_255: f32 = 1.0 / 255.0;
+    let block_count = factor * factor;
+    let inv_count = 1.0 / block_count as f32;
+    let half_block = block_count >> 1;
+    let block_shift = block_count.trailing_zeros();
     let reduce = |map: &[u32], color: bool| -> Vec<u32> {
         if map.is_empty() {
             return Vec::new();
@@ -281,6 +284,7 @@ fn reduce_maps(maps: &PackedPbrMaps, factor: u32, color: bool) -> PackedPbrMaps 
         unsafe { out.set_len(total) };
         let texels = out.as_mut_ptr() as usize;
         if color {
+            let to_linear = SRGB_TO_LINEAR.get_or_init(|| std::array::from_fn(|i| srgb_to_linear(i as f32 / 255.0)));
             parallel_for(h as usize, 8, |from, to| {
                 for y in from..to {
                     for x in 0..w as usize {
@@ -303,24 +307,53 @@ fn reduce_maps(maps: &PackedPbrMaps, factor: u32, color: bool) -> PackedPbrMaps 
                     }
                 }
             });
+        } else if block_count.is_power_of_two() {
+            parallel_for(h as usize, 8, |from, to| {
+                for y in from..to {
+                    for x in 0..w as usize {
+                        let mut s0 = 0u32;
+                        let mut s1 = 0u32;
+                        let mut s2 = 0u32;
+                        let mut s3 = 0u32;
+                        for sy in 0..factor as usize {
+                            let first = (y * factor as usize + sy) * maps.width as usize + x * factor as usize;
+                            for &px in &map[first..first + factor as usize] {
+                                s0 += px >> 24;
+                                s1 += (px >> 16) & 0xFF;
+                                s2 += (px >> 8) & 0xFF;
+                                s3 += px & 0xFF;
+                            }
+                        }
+                        let px = (((s0 + half_block) >> block_shift) << 24)
+                            | (((s1 + half_block) >> block_shift) << 16)
+                            | (((s2 + half_block) >> block_shift) << 8)
+                            | ((s3 + half_block) >> block_shift);
+                        // SAFETY: every row belongs to one call, and `out` outlives the loop.
+                        unsafe { *(texels as *mut u32).add(y * w as usize + x) = px };
+                    }
+                }
+            });
         } else {
             parallel_for(h as usize, 8, |from, to| {
                 for y in from..to {
                     for x in 0..w as usize {
-                        let mut sums = [0.0f32; 4];
+                        let mut s0 = 0u32;
+                        let mut s1 = 0u32;
+                        let mut s2 = 0u32;
+                        let mut s3 = 0u32;
                         for sy in 0..factor as usize {
                             let first = (y * factor as usize + sy) * maps.width as usize + x * factor as usize;
                             for &px in &map[first..first + factor as usize] {
-                                sums[0] += f32::from((px >> 24) as u8) * INV_255;
-                                sums[1] += f32::from(((px >> 16) & 0xFF) as u8) * INV_255;
-                                sums[2] += f32::from(((px >> 8) & 0xFF) as u8) * INV_255;
-                                sums[3] += f32::from((px & 0xFF) as u8) * INV_255;
+                                s0 += px >> 24;
+                                s1 += (px >> 16) & 0xFF;
+                                s2 += (px >> 8) & 0xFF;
+                                s3 += px & 0xFF;
                             }
                         }
-                        let px = sums.iter().fold(0u32, |px, sum| {
-                            let value = sum * inv_count;
-                            px << 8 | (value * 255.0 + 0.5) as u32
-                        });
+                        let px = (((s0 + half_block) / block_count) << 24)
+                            | (((s1 + half_block) / block_count) << 16)
+                            | (((s2 + half_block) / block_count) << 8)
+                            | ((s3 + half_block) / block_count);
                         // SAFETY: every row belongs to one call, and `out` outlives the loop.
                         unsafe { *(texels as *mut u32).add(y * w as usize + x) = px };
                     }
@@ -344,37 +377,111 @@ fn small_frame(stack: &MaterialLayerStack, factor: u32) -> MaterialLayerStack {
         small.composite.custom.insert(name.clone(), Tex2D::new(small.width, small.height, spec.default_value));
     }
     let (width, wide) = (small.width as usize, stack.width as usize);
-    let count = width * small.height as usize;
-    let block = |i: usize| {
-        let first = i / width * factor as usize * wide + i % width * factor as usize;
-        (0..factor as usize).flat_map(move |y| (0..factor as usize).map(move |x| first + y * wide + x))
-    };
+    let height = small.height as usize;
+    let count = width * height;
+    let f = factor as usize;
     let inside = stack.inside_texels();
     // The texel of each block that stands for it, inside an island if the block touches one.
-    let picked: Vec<usize> = (0..count)
-        .map(|i| {
-            let middle = block(i).nth((factor * (factor + 1) / 2) as usize).unwrap_or_default();
-            if inside.is_empty() || inside[middle] != 0 { middle } else { block(i).find(|&t| inside[t] != 0).unwrap_or(middle) }
-        })
-        .collect();
+    let half = f / 2;
+    let mut picked: Vec<usize> = Vec::with_capacity(count);
+    // SAFETY: `usize` is Copy and every index `0..count` is written in `parallel_for` below before read.
+    unsafe { picked.set_len(count) };
+    let picked_ptr = picked.as_mut_ptr() as usize;
+    parallel_for(height, 16, |from, to| {
+        let out = picked_ptr as *mut usize;
+        for y in from..to {
+            let row_base = y * width;
+            let src_y = y * f * wide;
+            for x in 0..width {
+                let first = src_y + x * f;
+                let middle = first + half * wide + half;
+                let pick = if inside.is_empty() || inside[middle] != 0 {
+                    middle
+                } else {
+                    let mut found = middle;
+                    'block: for dy in 0..f {
+                        let row = first + dy * wide;
+                        for dx in 0..f {
+                            if inside[row + dx] != 0 {
+                                found = row + dx;
+                                break 'block;
+                            }
+                        }
+                    }
+                    found
+                };
+                // SAFETY: each row `y` belongs to one chunk, and `picked` outlives the loop.
+                unsafe { *out.add(row_base + x) = pick };
+            }
+        }
+    });
     let size = (stack.width, stack.height);
+    let picked_ref = &picked;
     small.mesh_maps = stack
         .mesh_maps
         .iter()
         .filter(|(_, map)| (map.width, map.height) == size)
         .map(|(kind, map)| {
-            let data = picked.iter().map(|&t| map.texel(t)).collect();
+            let mut data: Vec<[f32; 4]> = Vec::with_capacity(count);
+            // SAFETY: `[f32; 4]` is Copy and every index `0..count` is written in `parallel_for` below before read.
+            unsafe { data.set_len(count) };
+            let data_ptr = data.as_mut_ptr() as usize;
+            parallel_for(count, 4096, |from, to| {
+                let out = data_ptr as *mut [f32; 4];
+                for i in from..to {
+                    // SAFETY: disjoint `[from..to)` ranges, and `data` outlives the loop.
+                    unsafe { *out.add(i) = map.texel(picked_ref[i]) };
+                }
+            });
             (*kind, Tex2D { width: small.width, height: small.height, data }.into())
         })
         .collect();
     if !inside.is_empty() && stack.uv_gutter_source.len() == inside.len() {
-        small.uv_inside_mask = picked.iter().map(|&t| u8::from(inside[t] != 0)).collect();
-        let shrink = |t: u32| (t as usize / wide / factor as usize * width + t as usize % wide / factor as usize) as u32;
-        let sources = (0..count).map(|i| match small.uv_inside_mask[i] {
-            0 => block(i).map(|t| stack.uv_gutter_source[t]).find(|&source| source != u32::MAX).map_or(u32::MAX, shrink),
-            _ => u32::MAX,
+        let mut mask: Vec<u8> = Vec::with_capacity(count);
+        let mut sources: Vec<u32> = Vec::with_capacity(count);
+        // SAFETY: `u8` and `u32` are Copy and every index `0..count` is written in `parallel_for` below before read.
+        unsafe {
+            mask.set_len(count);
+            sources.set_len(count);
+        }
+        let mask_ptr = mask.as_mut_ptr() as usize;
+        let src_ptr = sources.as_mut_ptr() as usize;
+        let gutter_src = &stack.uv_gutter_source;
+        parallel_for(height, 16, |from, to| {
+            let m_out = mask_ptr as *mut u8;
+            let s_out = src_ptr as *mut u32;
+            for y in from..to {
+                let row_base = y * width;
+                let src_y = y * f * wide;
+                for x in 0..width {
+                    let i = row_base + x;
+                    let in_island = u8::from(inside[picked_ref[i]] != 0);
+                    let source = if in_island == 0 {
+                        let first = src_y + x * f;
+                        let mut found = u32::MAX;
+                        'block: for dy in 0..f {
+                            let row = first + dy * wide;
+                            for dx in 0..f {
+                                let s = gutter_src[row + dx];
+                                if s != u32::MAX {
+                                    found = (s as usize / wide / f * width + s as usize % wide / f) as u32;
+                                    break 'block;
+                                }
+                            }
+                        }
+                        found
+                    } else {
+                        u32::MAX
+                    };
+                    // SAFETY: each row `y` belongs to one chunk, and both vectors outlive the loop.
+                    unsafe {
+                        *m_out.add(i) = in_island;
+                        *s_out.add(i) = source;
+                    }
+                }
+            }
         });
-        let sources: Vec<u32> = sources.collect();
+        small.uv_inside_mask = mask;
         small.index_gutter((0u32..).zip(sources.iter().copied()).filter(|(_, source)| *source != u32::MAX));
         small.uv_gutter_source = sources;
     }

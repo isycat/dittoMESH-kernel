@@ -71,17 +71,12 @@ pub(crate) fn finish_topo_edit(
 pub(crate) fn push_topo_undo(
     label: &'static str,
     geom: &GeometryStore,
-    topo: &Option<HalfEdgeMesh>,
+    topo: Option<&HalfEdgeMesh>,
     attrs: &AttributeStore,
     undo: Option<&mut UndoStack>,
 ) {
     if let Some(u) = undo {
-        u.push(UndoEntry::FullSnapshot {
-            label,
-            geom: geom.clone(),
-            topo: topo.clone(),
-            attrs: attrs.clone(),
-        });
+        u.push(UndoEntry::snapshot(label, geom, topo, attrs));
     }
 }
 
@@ -104,7 +99,7 @@ pub fn subdivide_catmull_clark(
         };
     }
     if undo.is_some() {
-        push_topo_undo("Catmull-Clark Subdivide", geom, &Some(topo.clone()), attrs, undo);
+        push_topo_undo("Catmull-Clark Subdivide", geom, Some(topo), attrs, undo);
     }
 
     let mut res = EditResult::default();
@@ -300,11 +295,10 @@ pub fn extrude_selected_faces(
         };
     }
 
-    push_topo_undo("Extrude Faces", geom, &Some(topo.clone()), attrs, undo);
+    push_topo_undo("Extrude Faces", geom, Some(topo), attrs, undo);
     let mut carry = Carry::new(geom, Some(topo), attrs);
 
     let (_, _, _, fnx, fny, fnz) = topo.compute_face_centroids_normals(geom);
-    let sel_set: DetHashSet<u32> = selected_faces.iter().copied().collect();
 
     // Compute average region normal when `distance_along_normal != 0`.
     let mut avg_n = [0.0f32; 3];
@@ -324,16 +318,18 @@ pub fn extrude_selected_faces(
         offset
     };
 
-    // Collect directed boundary edges `(v0, v1)` of the selected face region AND all original face loops.
-    let mut orig_loops: Vec<Vec<u32>> = Vec::with_capacity(selected_faces.len());
+    // Collect directed boundary edges `(v0, v1)` of the selected face region AND all original face loops in flat CSR.
+    let mut orig_loop_starts: Vec<u32> = Vec::with_capacity(selected_faces.len() + 1);
+    orig_loop_starts.push(0);
+    let mut orig_loop_verts: Vec<u32> = Vec::with_capacity(selected_faces.len() * 4);
     let mut boundary_edges: Vec<(u32, u32, u32)> = Vec::new();
-    let mut region_verts: DetHashSet<u32> = DetHashSet::default();
+    let mut dup_of: Vec<u32> = vec![NONE; geom.vertex_count()];
+    let mut region_verts: Vec<u32> = Vec::with_capacity(selected_faces.len() * 2);
 
-    let mut ring = Vec::with_capacity(8);
     for &f in &selected_faces {
-        ring.clear();
         let start = topo.face_first_he[f as usize];
         if start == NONE {
+            orig_loop_starts.push(orig_loop_verts.len() as u32);
             continue;
         }
         let mut h = start;
@@ -343,13 +339,16 @@ pub fn extrude_selected_faces(
             let v0 = topo.he_origin[hu];
             let next_h = topo.he_next[hu];
             let v1 = topo.he_origin[next_h as usize];
-            ring.push(v0);
-            region_verts.insert(v0);
+            orig_loop_verts.push(v0);
+            if dup_of[v0 as usize] == NONE {
+                dup_of[v0 as usize] = 0;
+                region_verts.push(v0);
+            }
             let eid = topo.he_edge[hu];
             if eid != NONE {
                 let (f0, f1) = topo.edge_incident_faces(eid);
                 let other = if f0 == f { f1 } else { f0 };
-                if other == NONE || !sel_set.contains(&other) {
+                if other == NONE || !attrs.face_select.get(other as usize) || !topo.face_alive.get(other as usize) {
                     boundary_edges.push((v0, v1, f));
                 }
             }
@@ -359,11 +358,10 @@ pub fn extrude_selected_faces(
                 break;
             }
         }
-        orig_loops.push(ring.clone());
+        orig_loop_starts.push(orig_loop_verts.len() as u32);
     }
 
     // Duplicate all vertices used by the extruded face region.
-    let mut dup_map: DetHashMap<u32, u32> = det_map_with_capacity(region_verts.len());
     for &v in &region_verts {
         let p = geom.vertex_pos(v);
         let nv = geom.push_vertex([
@@ -374,7 +372,7 @@ pub fn extrude_selected_faces(
         let topo_nv = topo.add_vertex();
         debug_assert_eq!(nv, topo_nv);
         carry.vert(nv, &[(v, 1.0)]);
-        dup_map.insert(v, nv);
+        dup_of[v as usize] = nv;
     }
 
     // Delete original selected faces, build extruded cap faces + boundary side quads!
@@ -382,16 +380,23 @@ pub fn extrude_selected_faces(
         topo.delete_face(f);
     }
 
-    let mut new_cap_faces = Vec::with_capacity(orig_loops.len());
-    for (loop_verts, &f) in orig_loops.iter().zip(&selected_faces) {
-        let cap: Vec<u32> = loop_verts.iter().map(|v| dup_map[v]).collect();
+    let mut new_cap_faces = Vec::with_capacity(selected_faces.len());
+    let mut cap = Vec::with_capacity(8);
+    for (idx, &f) in selected_faces.iter().enumerate() {
+        let beg = orig_loop_starts[idx] as usize;
+        let end = orig_loop_starts[idx + 1] as usize;
+        if beg == end {
+            continue;
+        }
+        cap.clear();
+        cap.extend(orig_loop_verts[beg..end].iter().map(|&v| dup_of[v as usize]));
         let nf = topo.add_face(&cap);
         carry.face(nf, f);
         new_cap_faces.push(nf);
     }
     for (v0, v1, f) in boundary_edges {
-        let nv0 = dup_map[&v0];
-        let nv1 = dup_map[&v1];
+        let nv0 = dup_of[v0 as usize];
+        let nv1 = dup_of[v1 as usize];
         carry.face(topo.add_face(&[v0, v1, nv1, nv0]), f);
     }
 
@@ -429,13 +434,15 @@ pub fn inset_selected_faces(
         };
     }
 
-    push_topo_undo("Inset Faces", geom, &Some(topo.clone()), attrs, undo);
+    push_topo_undo("Inset Faces", geom, Some(topo), attrs, undo);
     let mut carry = Carry::new(geom, Some(topo), attrs);
 
     let (fcx, fcy, fcz, fnx, fny, fnz) = topo.compute_face_centroids_normals(geom);
     let t = thickness.clamp(0.01, 0.99);
     let mut new_inner_faces = Vec::with_capacity(selected_faces.len());
     let mut ring = Vec::with_capacity(8);
+    let mut inner = Vec::with_capacity(8);
+    let mut parts: Vec<(u32, f32)> = Vec::with_capacity(8);
 
     for &f in &selected_faces {
         topo.face_vertices(f, &mut ring);
@@ -451,9 +458,9 @@ pub fn inset_selected_faces(
         let ny = fny[fi];
         let nz = fnz[fi];
 
-        let outer = ring.clone();
-        let mut inner = Vec::with_capacity(k);
-        for &v in &outer {
+        inner.clear();
+        let toward_center = t / k as f32;
+        for &v in &ring {
             let p = geom.vertex_pos(v);
             let np = [
                 p[0] + (cx - p[0]) * t + nx * depth,
@@ -463,8 +470,8 @@ pub fn inset_selected_faces(
             let nv = geom.push_vertex(np);
             let topo_nv = topo.add_vertex();
             debug_assert_eq!(nv, topo_nv);
-            let toward_center = t / k as f32;
-            let parts: Vec<(u32, f32)> = outer.iter().map(|&o| (o, if o == v { 1.0 - t + toward_center } else { toward_center })).collect();
+            parts.clear();
+            parts.extend(ring.iter().map(|&o| (o, if o == v { 1.0 - t + toward_center } else { toward_center })));
             carry.vert(nv, &parts);
             inner.push(nv);
         }
@@ -475,7 +482,7 @@ pub fn inset_selected_faces(
         new_inner_faces.push(nf);
         for i in 0..k {
             let i_next = (i + 1) % k;
-            carry.face(topo.add_face(&[outer[i], outer[i_next], inner[i_next], inner[i]]), f);
+            carry.face(topo.add_face(&[ring[i], ring[i_next], inner[i_next], inner[i]]), f);
         }
     }
 
@@ -575,7 +582,7 @@ pub fn loop_cut(
         };
     }
 
-    push_topo_undo("Loop Cut", geom, &Some(topo.clone()), attrs, undo);
+    push_topo_undo("Loop Cut", geom, Some(topo), attrs, undo);
     let mut carry = Carry::new(geom, Some(topo), attrs);
 
     let (ring_edges, ring_faces) = quad_ring(topo, start_edge);
@@ -651,7 +658,7 @@ pub fn delete_selected_faces(
             tri_count: geom.tri_count() as u32,
         };
     }
-    push_topo_undo("Delete Faces", geom, &Some(topo.clone()), attrs, undo);
+    push_topo_undo("Delete Faces", geom, Some(topo), attrs, undo);
     let carry = Carry::new(geom, Some(topo), attrs);
     for f in selected {
         topo.delete_face(f);
@@ -795,7 +802,7 @@ pub fn merge_vertices_by_distance(
         };
     }
 
-    push_topo_undo("Merge By Distance", geom, &Some(topo.clone()), attrs, undo);
+    push_topo_undo("Merge By Distance", geom, Some(topo), attrs, undo);
     let mut carry = Carry::welding(geom, Some(topo), attrs);
     let mut new_geom = GeometryStore::with_capacity(new_px.len(), geom.tri_count());
     for i in 0..new_px.len() {

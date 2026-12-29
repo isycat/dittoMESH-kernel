@@ -75,7 +75,8 @@ impl MaterialLayerStack {
         let (size, udims) = ((self.width, self.height), (self.udim_cols, self.udim_rows));
         let index = self.surface.index(&surface_dabs::uv_mesh(low, &self.cached_tri_uvs, size, udims));
         let settings = BakeSettings { cage_extrusion, ao_rays, seam_dilation_px, map_mask: mask, flip_green: false };
-        bake_maps(low, high, index, size, udims, &settings)
+        let cached = (!self.cached_tri_uvs.is_empty()).then_some(self.cached_tri_uvs.as_slice());
+        bake_maps(low, high, cached, index, size, udims, &settings)
     }
 
     /// Bakes the maps in `settings.map_mask` at the size of this stack with name-matched parts and AO occluders.
@@ -101,7 +102,8 @@ impl MaterialLayerStack {
         self.ensure_cached_tri_uvs(low);
         let (size, udims) = ((self.width, self.height), (self.udim_cols, self.udim_rows));
         let index = self.surface.index(&surface_dabs::uv_mesh(low, &self.cached_tri_uvs, size, udims));
-        bake_maps_matched_with_cage(low, highs, occluders, cage, index, size, udims, settings)
+        let cached = (!self.cached_tri_uvs.is_empty()).then_some(self.cached_tri_uvs.as_slice());
+        bake_maps_matched_with_cage(low, highs, occluders, cage, cached, index, size, udims, settings)
     }
 
     /// Takes over the maps of a bake: in place of all others when it was a `whole` one, and as the mesh's `own` if no other mesh gave them.

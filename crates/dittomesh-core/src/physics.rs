@@ -288,17 +288,46 @@ impl ClothSim {
                 }
             }
 
-            for i in 0..vc {
-                let p = [mesh.geom.px[i], mesh.geom.py[i], mesh.geom.pz[i]];
-                self.prev_pos[i] = p;
-                if self.inv_mass[i] <= 0.0 {
-                    continue;
+            if vc >= 8192 {
+                let px_p = mesh.geom.px.as_mut_ptr() as usize;
+                let py_p = mesh.geom.py.as_mut_ptr() as usize;
+                let pz_p = mesh.geom.pz.as_mut_ptr() as usize;
+                let prev_p = self.prev_pos.as_mut_ptr() as usize;
+                let vel_p = self.velocities.as_mut_ptr() as usize;
+                let inv_m = &self.inv_mass;
+                let grav = self.params.gravity;
+                parallel_for(vc, 4096, |s, e| unsafe {
+                    let px_ptr = px_p as *mut f32;
+                    let py_ptr = py_p as *mut f32;
+                    let pz_ptr = pz_p as *mut f32;
+                    let prev_ptr = prev_p as *mut [f32; 3];
+                    let vel_ptr = vel_p as *mut [f32; 3];
+                    for i in s..e {
+                        let p = [*px_ptr.add(i), *py_ptr.add(i), *pz_ptr.add(i)];
+                        *prev_ptr.add(i) = p;
+                        if inv_m[i] <= 0.0 {
+                            continue;
+                        }
+                        let v = scale3(add3(*vel_ptr.add(i), scale3(grav, h)), damp);
+                        *vel_ptr.add(i) = v;
+                        *px_ptr.add(i) = p[0] + v[0] * h;
+                        *py_ptr.add(i) = p[1] + v[1] * h;
+                        *pz_ptr.add(i) = p[2] + v[2] * h;
+                    }
+                });
+            } else {
+                for i in 0..vc {
+                    let p = [mesh.geom.px[i], mesh.geom.py[i], mesh.geom.pz[i]];
+                    self.prev_pos[i] = p;
+                    if self.inv_mass[i] <= 0.0 {
+                        continue;
+                    }
+                    let v = scale3(add3(self.velocities[i], scale3(self.params.gravity, h)), damp);
+                    self.velocities[i] = v;
+                    mesh.geom.px[i] = p[0] + v[0] * h;
+                    mesh.geom.py[i] = p[1] + v[1] * h;
+                    mesh.geom.pz[i] = p[2] + v[2] * h;
                 }
-                let v = scale3(add3(self.velocities[i], scale3(self.params.gravity, h)), damp);
-                self.velocities[i] = v;
-                mesh.geom.px[i] = p[0] + v[0] * h;
-                mesh.geom.py[i] = p[1] + v[1] * h;
-                mesh.geom.pz[i] = p[2] + v[2] * h;
             }
 
             // 2. Solve XPBD stretch distance constraints.
@@ -419,16 +448,36 @@ impl ClothSim {
 
             // 6. Derive XPBD velocities from corrected positions.
             let inv_h = 1.0 / h;
-            for i in 0..vc {
-                if self.inv_mass[i] <= 0.0 {
-                    self.velocities[i] = [0.0; 3];
-                    continue;
+            if vc >= 8192 {
+                let px_r = &mesh.geom.px;
+                let py_r = &mesh.geom.py;
+                let pz_r = &mesh.geom.pz;
+                let prev_r = &self.prev_pos;
+                let inv_m = &self.inv_mass;
+                let vel_p = self.velocities.as_mut_ptr() as usize;
+                parallel_for(vc, 4096, |s, e| unsafe {
+                    let vel_ptr = vel_p as *mut [f32; 3];
+                    for i in s..e {
+                        *vel_ptr.add(i) = if inv_m[i] <= 0.0 {
+                            [0.0; 3]
+                        } else {
+                            let prev = prev_r[i];
+                            [(px_r[i] - prev[0]) * inv_h, (py_r[i] - prev[1]) * inv_h, (pz_r[i] - prev[2]) * inv_h]
+                        };
+                    }
+                });
+            } else {
+                for i in 0..vc {
+                    if self.inv_mass[i] <= 0.0 {
+                        self.velocities[i] = [0.0; 3];
+                        continue;
+                    }
+                    self.velocities[i] = [
+                        (mesh.geom.px[i] - self.prev_pos[i][0]) * inv_h,
+                        (mesh.geom.py[i] - self.prev_pos[i][1]) * inv_h,
+                        (mesh.geom.pz[i] - self.prev_pos[i][2]) * inv_h,
+                    ];
                 }
-                self.velocities[i] = [
-                    (mesh.geom.px[i] - self.prev_pos[i][0]) * inv_h,
-                    (mesh.geom.py[i] - self.prev_pos[i][1]) * inv_h,
-                    (mesh.geom.pz[i] - self.prev_pos[i][2]) * inv_h,
-                ];
             }
         }
 
@@ -715,17 +764,42 @@ impl RigidBody {
     /// Copies transformed rest-pose `base_mesh` vertices into `out_mesh` using this body's pose!
     pub fn apply_to_mesh(&self, base_mesh: &Mesh, out_mesh: &mut Mesh) {
         let vc = base_mesh.geom.vertex_count().min(out_mesh.geom.vertex_count());
-        for i in 0..vc {
-            let p = [base_mesh.geom.px[i], base_mesh.geom.py[i], base_mesh.geom.pz[i]];
-            let n = [base_mesh.geom.nx[i], base_mesh.geom.ny[i], base_mesh.geom.nz[i]];
-            let rp = add3(quat_rotate(self.rot, p), self.pos);
-            let rn = norm3(quat_rotate(self.rot, n));
-            out_mesh.geom.px[i] = rp[0];
-            out_mesh.geom.py[i] = rp[1];
-            out_mesh.geom.pz[i] = rp[2];
-            out_mesh.geom.nx[i] = rn[0];
-            out_mesh.geom.ny[i] = rn[1];
-            out_mesh.geom.nz[i] = rn[2];
+        if vc >= 4096 {
+            let (rot, pos) = (self.rot, self.pos);
+            let bg = &base_mesh.geom;
+            let ox_p = out_mesh.geom.px.as_mut_ptr() as usize;
+            let oy_p = out_mesh.geom.py.as_mut_ptr() as usize;
+            let oz_p = out_mesh.geom.pz.as_mut_ptr() as usize;
+            let onx_p = out_mesh.geom.nx.as_mut_ptr() as usize;
+            let ony_p = out_mesh.geom.ny.as_mut_ptr() as usize;
+            let onz_p = out_mesh.geom.nz.as_mut_ptr() as usize;
+            parallel_for(vc, 2048, |s, e| unsafe {
+                let (ox, oy, oz) = (ox_p as *mut f32, oy_p as *mut f32, oz_p as *mut f32);
+                let (onx, ony, onz) = (onx_p as *mut f32, ony_p as *mut f32, onz_p as *mut f32);
+                for i in s..e {
+                    let rp = add3(quat_rotate(rot, [bg.px[i], bg.py[i], bg.pz[i]]), pos);
+                    let rn = norm3(quat_rotate(rot, [bg.nx[i], bg.ny[i], bg.nz[i]]));
+                    *ox.add(i) = rp[0];
+                    *oy.add(i) = rp[1];
+                    *oz.add(i) = rp[2];
+                    *onx.add(i) = rn[0];
+                    *ony.add(i) = rn[1];
+                    *onz.add(i) = rn[2];
+                }
+            });
+        } else {
+            for i in 0..vc {
+                let p = [base_mesh.geom.px[i], base_mesh.geom.py[i], base_mesh.geom.pz[i]];
+                let n = [base_mesh.geom.nx[i], base_mesh.geom.ny[i], base_mesh.geom.nz[i]];
+                let rp = add3(quat_rotate(self.rot, p), self.pos);
+                let rn = norm3(quat_rotate(self.rot, n));
+                out_mesh.geom.px[i] = rp[0];
+                out_mesh.geom.py[i] = rp[1];
+                out_mesh.geom.pz[i] = rp[2];
+                out_mesh.geom.nx[i] = rn[0];
+                out_mesh.geom.ny[i] = rn[1];
+                out_mesh.geom.nz[i] = rn[2];
+            }
         }
         out_mesh.geom.recompute_aabb();
     }

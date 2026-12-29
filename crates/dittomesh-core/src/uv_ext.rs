@@ -1829,6 +1829,11 @@ fn solve_slim_island_with_options(
         let mut p = vec![[0.0f64; 2]; nl];
         let mut ap = vec![[0.0f64; 2]; nl];
         let mut trial = vec![[0.0f64; 2]; nl];
+        let mut slim_tri_m: Vec<([f64; 4], [f64; 3])> = if use_par_tris {
+            vec![([0.0; 4], [0.0; 3]); n_ref]
+        } else {
+            Vec::new()
+        };
 
         let prox_mu = (total_area_3d / nl.max(1) as f64) * 1e-4;
         let pin_w = (total_area_3d / nl.max(1) as f64) * 1e5;
@@ -1845,43 +1850,117 @@ fn solve_slim_island_with_options(
             rhs.fill([0.0, 0.0]);
 
             // Assemble exact SLIM 2x2-block global SPD matrix A and RHS b.
-            for rt in &ref_tris {
-                let u0 = uv[rt.lv[0] as usize];
-                let u1 = uv[rt.lv[1] as usize];
-                let u2 = uv[rt.lv[2] as usize];
-                let j00 = u0[0] * rt.d[0][0] + u1[0] * rt.d[1][0] + u2[0] * rt.d[2][0];
-                let j01 = u0[0] * rt.d[0][1] + u1[0] * rt.d[1][1] + u2[0] * rt.d[2][1];
-                let j10 = u0[1] * rt.d[0][0] + u1[1] * rt.d[1][0] + u2[1] * rt.d[2][0];
-                let j11 = u0[1] * rt.d[0][1] + u1[1] * rt.d[1][1] + u2[1] * rt.d[2][1];
+            if use_par_tris {
+                let tri_m_p = slim_tri_m.as_mut_ptr() as usize;
+                let uv_ref: &[[f64; 2]] = &uv;
+                let tris_ref: &[RefTri] = &ref_tris;
+                crate::pool::parallel_for(n_ref, 2048, |beg, end| unsafe {
+                    let out = tri_m_p as *mut ([f64; 4], [f64; 3]);
+                    for ti in beg..end {
+                        let rt = &tris_ref[ti];
+                        let u0 = uv_ref[rt.lv[0] as usize];
+                        let u1 = uv_ref[rt.lv[1] as usize];
+                        let u2 = uv_ref[rt.lv[2] as usize];
+                        let j00 = u0[0] * rt.d[0][0] + u1[0] * rt.d[1][0] + u2[0] * rt.d[2][0];
+                        let j01 = u0[0] * rt.d[0][1] + u1[0] * rt.d[1][1] + u2[0] * rt.d[2][1];
+                        let j10 = u0[1] * rt.d[0][0] + u1[1] * rt.d[1][0] + u2[1] * rt.d[2][0];
+                        let j11 = u0[1] * rt.d[0][1] + u1[1] * rt.d[1][1] + u2[1] * rt.d[2][1];
+                        let (rot, cos2a, sin2a, s1_raw, s2_raw) = svd_2x2_signed(j00, j01, j10, j11);
+                        let s1 = s1_raw.clamp(0.02, 50.0);
+                        let s2 = s2_raw.abs().clamp(0.02, 50.0);
+                        let s1_2 = s1 * s1;
+                        let s1_3 = s1_2 * s1;
+                        let w1_sq = ((s1_3 + s1_2 + s1 + 1.0) / (2.0 * s1_3)).min(1e4);
+                        let s2_2 = s2 * s2;
+                        let s2_3 = s2_2 * s2;
+                        let w2_sq = ((s2_3 + s2_2 + s2 + 1.0) / (2.0 * s2_3)).min(1e4);
+                        let w_avg = 0.5 * (w1_sq + w2_sq);
+                        let w_half_diff = 0.5 * (w1_sq - w2_sq);
+                        *out.add(ti) = (
+                            [rot[0][0], rot[0][1], rot[1][0], rot[1][1]],
+                            [w_avg + w_half_diff * cos2a, w_half_diff * sin2a, w_avg - w_half_diff * cos2a],
+                        );
+                    }
+                });
+                for (rt, &(r4, [m00, m01, m11])) in ref_tris.iter().zip(&slim_tri_m) {
+                    for i in 0..3 {
+                        let vi = rt.lv[i] as usize;
+                        let rdx = r4[0] * rt.d[i][0] + r4[1] * rt.d[i][1];
+                        let rdy = r4[2] * rt.d[i][0] + r4[3] * rt.d[i][1];
+                        rhs[vi][0] += rt.area * (m00 * rdx + m01 * rdy);
+                        rhs[vi][1] += rt.area * (m01 * rdx + m11 * rdy);
+                        let cii = rt.c[i][i];
+                        let diag = &mut a_blocks[rt.csr_idx[i][i] as usize];
+                        diag[0] += cii * m00;
+                        diag[1] += cii * m01;
+                        diag[2] += cii * m11;
+                        for j in (i + 1)..3 {
+                            let cij = rt.c[i][j];
+                            let a0 = cij * m00;
+                            let a1 = cij * m01;
+                            let a2 = cij * m11;
+                            let s_ij = &mut a_blocks[rt.csr_idx[i][j] as usize];
+                            s_ij[0] += a0;
+                            s_ij[1] += a1;
+                            s_ij[2] += a2;
+                            let s_ji = &mut a_blocks[rt.csr_idx[j][i] as usize];
+                            s_ji[0] += a0;
+                            s_ji[1] += a1;
+                            s_ji[2] += a2;
+                        }
+                    }
+                }
+            } else {
+                for rt in &ref_tris {
+                    let u0 = uv[rt.lv[0] as usize];
+                    let u1 = uv[rt.lv[1] as usize];
+                    let u2 = uv[rt.lv[2] as usize];
+                    let j00 = u0[0] * rt.d[0][0] + u1[0] * rt.d[1][0] + u2[0] * rt.d[2][0];
+                    let j01 = u0[0] * rt.d[0][1] + u1[0] * rt.d[1][1] + u2[0] * rt.d[2][1];
+                    let j10 = u0[1] * rt.d[0][0] + u1[1] * rt.d[1][0] + u2[1] * rt.d[2][0];
+                    let j11 = u0[1] * rt.d[0][1] + u1[1] * rt.d[1][1] + u2[1] * rt.d[2][1];
 
-                let (rot, cos2a, sin2a, s1_raw, s2_raw) = svd_2x2_signed(j00, j01, j10, j11);
-                let s1 = s1_raw.clamp(0.02, 50.0);
-                let s2 = s2_raw.abs().clamp(0.02, 50.0);
-                // Singularity-free exact SLIM Symmetric-Dirichlet weight squared: (s^3 + s^2 + s + 1) / (2 * s^3)!
-                let s1_2 = s1 * s1;
-                let s1_3 = s1_2 * s1;
-                let w1_sq = ((s1_3 + s1_2 + s1 + 1.0) / (2.0 * s1_3)).min(1e4);
-                let s2_2 = s2 * s2;
-                let s2_3 = s2_2 * s2;
-                let w2_sq = ((s2_3 + s2_2 + s2 + 1.0) / (2.0 * s2_3)).min(1e4);
-                let w_avg = 0.5 * (w1_sq + w2_sq);
-                let w_half_diff = 0.5 * (w1_sq - w2_sq);
-                let m00 = w_avg + w_half_diff * cos2a;
-                let m01 = w_half_diff * sin2a;
-                let m11 = w_avg - w_half_diff * cos2a;
+                    let (rot, cos2a, sin2a, s1_raw, s2_raw) = svd_2x2_signed(j00, j01, j10, j11);
+                    let s1 = s1_raw.clamp(0.02, 50.0);
+                    let s2 = s2_raw.abs().clamp(0.02, 50.0);
+                    // Singularity-free exact SLIM Symmetric-Dirichlet weight squared: (s^3 + s^2 + s + 1) / (2 * s^3)!
+                    let s1_2 = s1 * s1;
+                    let s1_3 = s1_2 * s1;
+                    let w1_sq = ((s1_3 + s1_2 + s1 + 1.0) / (2.0 * s1_3)).min(1e4);
+                    let s2_2 = s2 * s2;
+                    let s2_3 = s2_2 * s2;
+                    let w2_sq = ((s2_3 + s2_2 + s2 + 1.0) / (2.0 * s2_3)).min(1e4);
+                    let w_avg = 0.5 * (w1_sq + w2_sq);
+                    let w_half_diff = 0.5 * (w1_sq - w2_sq);
+                    let m00 = w_avg + w_half_diff * cos2a;
+                    let m01 = w_half_diff * sin2a;
+                    let m11 = w_avg - w_half_diff * cos2a;
 
-                for i in 0..3 {
-                    let vi = rt.lv[i] as usize;
-                    let rdx = rot[0][0] * rt.d[i][0] + rot[0][1] * rt.d[i][1];
-                    let rdy = rot[1][0] * rt.d[i][0] + rot[1][1] * rt.d[i][1];
-                    rhs[vi][0] += rt.area * (m00 * rdx + m01 * rdy);
-                    rhs[vi][1] += rt.area * (m01 * rdx + m11 * rdy);
-                    for j in 0..3 {
-                        let cij = rt.c[i][j];
-                        let slot = &mut a_blocks[rt.csr_idx[i][j] as usize];
-                        slot[0] += cij * m00;
-                        slot[1] += cij * m01;
-                        slot[2] += cij * m11;
+                    for i in 0..3 {
+                        let vi = rt.lv[i] as usize;
+                        let rdx = rot[0][0] * rt.d[i][0] + rot[0][1] * rt.d[i][1];
+                        let rdy = rot[1][0] * rt.d[i][0] + rot[1][1] * rt.d[i][1];
+                        rhs[vi][0] += rt.area * (m00 * rdx + m01 * rdy);
+                        rhs[vi][1] += rt.area * (m01 * rdx + m11 * rdy);
+                        let cii = rt.c[i][i];
+                        let diag = &mut a_blocks[rt.csr_idx[i][i] as usize];
+                        diag[0] += cii * m00;
+                        diag[1] += cii * m01;
+                        diag[2] += cii * m11;
+                        for j in (i + 1)..3 {
+                            let cij = rt.c[i][j];
+                            let a0 = cij * m00;
+                            let a1 = cij * m01;
+                            let a2 = cij * m11;
+                            let s_ij = &mut a_blocks[rt.csr_idx[i][j] as usize];
+                            s_ij[0] += a0;
+                            s_ij[1] += a1;
+                            s_ij[2] += a2;
+                            let s_ji = &mut a_blocks[rt.csr_idx[j][i] as usize];
+                            s_ji[0] += a0;
+                            s_ji[1] += a1;
+                            s_ji[2] += a2;
+                        }
                     }
                 }
             }
@@ -3055,39 +3134,44 @@ pub fn uv_snap_to_pixels(
 
 /// Blender **UV -> Seams from Islands**: marks every 3D edge whose incident triangle corners have split UV coordinates!
 pub fn uv_seams_from_islands(geom: &GeometryStore, topo: &HalfEdgeMesh, attrs: &mut AttributeStore) -> u32 {
-    let uvs = ensure_corner_uvs(geom, attrs);
     let tc = geom.tri_count();
+    let cc = tc * 3;
+    if !attrs.get_vec2(AttrDomain::Corner, semantic::UV0).is_some_and(|u| u.len() == cc) {
+        let _ = ensure_corner_uvs(geom, attrs);
+    }
     let mut edge_uvs: DetHashMap<u64, ([f32; 2], [f32; 2], bool)> = det_map_with_capacity(tc * 3 / 2);
-    for t in 0..tc {
-        let tb = t * 3;
-        let vs = [geom.tri_indices[tb], geom.tri_indices[tb + 1], geom.tri_indices[tb + 2]];
-        let ts = [uvs[tb], uvs[tb + 1], uvs[tb + 2]];
-        for e in 0..3 {
-            let (a, b) = (vs[e], vs[(e + 1) % 3]);
-            let (ua, ub) = (ts[e], ts[(e + 1) % 3]);
-            let (key, a1, b1) = if a < b {
-                (((a as u64) << 32) | b as u64, ua, ub)
-            } else {
-                (((b as u64) << 32) | a as u64, ub, ua)
-            };
-            match edge_uvs.get_mut(&key) {
-                Some(slot) => {
-                    if !slot.2 {
-                        let (a0, b0) = (slot.0, slot.1);
-                        let da0 = a0[0] - a1[0];
-                        let da1 = a0[1] - a1[1];
-                        let db0 = b0[0] - b1[0];
-                        let db1 = b0[1] - b1[1];
-                        if da0.abs() + da1.abs() + db0.abs() + db1.abs() > 1e-4 {
-                            let d = (da0 * da0 + da1 * da1).sqrt() + (db0 * db0 + db1 * db1).sqrt();
-                            if d > 1e-4 {
-                                slot.2 = true;
+    if let Some(uvs) = attrs.get_vec2(AttrDomain::Corner, semantic::UV0) {
+        for t in 0..tc {
+            let tb = t * 3;
+            let vs = [geom.tri_indices[tb], geom.tri_indices[tb + 1], geom.tri_indices[tb + 2]];
+            let ts = [uvs[tb], uvs[tb + 1], uvs[tb + 2]];
+            for e in 0..3 {
+                let (a, b) = (vs[e], vs[(e + 1) % 3]);
+                let (ua, ub) = (ts[e], ts[(e + 1) % 3]);
+                let (key, a1, b1) = if a < b {
+                    (((a as u64) << 32) | b as u64, ua, ub)
+                } else {
+                    (((b as u64) << 32) | a as u64, ub, ua)
+                };
+                match edge_uvs.get_mut(&key) {
+                    Some(slot) => {
+                        if !slot.2 {
+                            let (a0, b0) = (slot.0, slot.1);
+                            let da0 = a0[0] - a1[0];
+                            let da1 = a0[1] - a1[1];
+                            let db0 = b0[0] - b1[0];
+                            let db1 = b0[1] - b1[1];
+                            if da0.abs() + da1.abs() + db0.abs() + db1.abs() > 1e-4 {
+                                let d = (da0 * da0 + da1 * da1).sqrt() + (db0 * db0 + db1 * db1).sqrt();
+                                if d > 1e-4 {
+                                    slot.2 = true;
+                                }
                             }
                         }
                     }
-                }
-                None => {
-                    edge_uvs.insert(key, (a1, b1, false));
+                    None => {
+                        edge_uvs.insert(key, (a1, b1, false));
+                    }
                 }
             }
         }
@@ -3140,26 +3224,38 @@ pub fn uv_weld_seam_edges(
         return edge_ids.len() as u32;
     }
 
-    let mut uvs = existing.to_vec();
-    let islands = extract_uv_islands_from_corners(geom, &uvs);
-    let mut tri_isl = vec![0usize; tc];
-    let mut isl_tris: Vec<Vec<u32>> = Vec::with_capacity(islands.len());
-    for (ii, isl) in islands.into_iter().enumerate() {
-        for &t in &isl.tris {
-            tri_isl[t as usize] = ii;
+    // Collect only the requested target seam edges and their endpoint vertices before scanning triangles,
+    // avoiding O(E) heap Vec allocations across the whole mesh when welding a handful of seams.
+    let mut target_edges: DetHashMap<(u32, u32), ([(usize, usize, usize); 2], u8)> =
+        det_map_with_capacity(edge_ids.len());
+    let mut target_vert_corners: DetHashMap<u32, Vec<usize>> = det_map_with_capacity(edge_ids.len() * 2);
+    for &eid in edge_ids {
+        let eu = eid as usize;
+        if eu >= ec || !topo.edge_alive.get(eu) {
+            continue;
         }
-        isl_tris.push(isl.tris);
+        let a = topo.edge_v0[eu];
+        let b = topo.edge_v1[eu];
+        let key = if a < b { (a, b) } else { (b, a) };
+        target_edges.entry(key).or_insert(([(0, 0, 0); 2], 0));
+        if (a as usize) < vc {
+            target_vert_corners.entry(a).or_default();
+        }
+        if (b as usize) < vc {
+            target_vert_corners.entry(b).or_default();
+        }
+    }
+    if target_edges.is_empty() {
+        dirty.attribute_generation = dirty.attribute_generation.wrapping_add(1);
+        return edge_ids.len() as u32;
     }
 
-    let mut edge_to_tris: DetHashMap<(u32, u32), Vec<(usize, usize, usize)>> = det_map_with_capacity(tc * 2);
-    let mut vert_to_corners: Vec<Vec<usize>> = vec![Vec::new(); vc];
     for t in 0..tc {
         let tb = t * 3;
         let vs = [geom.tri_indices[tb], geom.tri_indices[tb + 1], geom.tri_indices[tb + 2]];
         for k in 0..3 {
-            let vi = vs[k] as usize;
-            if vi < vc {
-                vert_to_corners[vi].push(tb + k);
+            if let Some(corners) = target_vert_corners.get_mut(&vs[k]) {
+                corners.push(tb + k);
             }
             let k1 = (k + 1) % 3;
             let (a, b, ca, cb) = if vs[k] < vs[k1] {
@@ -3167,10 +3263,17 @@ pub fn uv_weld_seam_edges(
             } else {
                 (vs[k1], vs[k], tb + k1, tb + k)
             };
-            edge_to_tris.entry((a, b)).or_default().push((t, ca, cb));
+            if let Some((slots, cnt)) = target_edges.get_mut(&(a, b)) {
+                if (*cnt as usize) < 2 {
+                    slots[*cnt as usize] = (t, ca, cb);
+                    *cnt += 1;
+                }
+            }
         }
     }
 
+    let mut uvs = existing.to_vec();
+    let mut island_state: Option<(Vec<usize>, Vec<Vec<u32>>)> = None;
     let mut modified_uv = false;
     for &eid in edge_ids {
         let eu = eid as usize;
@@ -3180,21 +3283,33 @@ pub fn uv_weld_seam_edges(
         let a = topo.edge_v0[eu];
         let b = topo.edge_v1[eu];
         let key = if a < b { (a, b) } else { (b, a) };
-        let Some(inc) = edge_to_tris.get(&key) else {
+        let Some(&(slots, cnt)) = target_edges.get(&key) else {
             continue;
         };
-        if inc.len() < 2 {
+        if cnt < 2 {
             continue;
         }
-        let (t0, c0a, c0b) = inc[0];
-        let (t1, c1a, c1b) = inc[1];
+        let (t0, c0a, c0b) = slots[0];
+        let (t1, c1a, c1b) = slots[1];
         let gap = (uvs[c0a][0] - uvs[c1a][0]).hypot(uvs[c0a][1] - uvs[c1a][1])
             + (uvs[c0b][0] - uvs[c1b][0]).hypot(uvs[c0b][1] - uvs[c1b][1]);
         if gap < 1e-5 {
             continue;
         }
 
-        // Cross-island seam: rigid-snap (translate + rotate + uniform scale) the smaller island onto the larger island!
+        // Cross-island seam: lazily extract UV islands on the first real gap, then rigid-snap the smaller island.
+        let (tri_isl, isl_tris) = island_state.get_or_insert_with(|| {
+            let islands = extract_uv_islands_from_corners(geom, &uvs);
+            let mut ti = vec![0usize; tc];
+            let mut it: Vec<Vec<u32>> = Vec::with_capacity(islands.len());
+            for (ii, isl) in islands.into_iter().enumerate() {
+                for &t in &isl.tris {
+                    ti[t as usize] = ii;
+                }
+                it.push(isl.tris);
+            }
+            (ti, it)
+        });
         let i0 = tri_isl[t0];
         let i1 = tri_isl[t1];
         if i0 != i1 {
@@ -3233,7 +3348,7 @@ pub fn uv_weld_seam_edges(
             let u0 = uvs[ca];
             let u1 = uvs[cb];
             let mid = [0.5 * (u0[0] + u1[0]), 0.5 * (u0[1] + u1[1])];
-            if let Some(corners) = vert_to_corners.get(v as usize) {
+            if let Some(corners) = target_vert_corners.get(&v) {
                 for &c in corners {
                     let cu = uvs[c];
                     let d0 = (cu[0] - u0[0]).abs() + (cu[1] - u0[1]).abs();
@@ -3287,11 +3402,12 @@ pub fn uv_relax_corner_islands(
                 })
                 .collect();
         }
-        // Group continuous corners within this island into local UV vertices `0..nl` by `(vert_id, quantized UV)`.
+        // Group continuous corners within this island into local UV vertices `0..nl` via intrusive chain (zero per-vertex Vec allocs).
         let mut corner_lid = vec![0u32; nt * 3];
         let mut uv_init: Vec<[f64; 2]> = Vec::with_capacity(isl.verts.len() + 16);
         let mut local_pinned: Vec<bool> = Vec::with_capacity(isl.verts.len() + 16);
-        let mut vert_bins: DetHashMap<u32, Vec<u32>> = det_map_with_capacity(isl.verts.len());
+        let mut lid_next: Vec<u32> = Vec::with_capacity(isl.verts.len() + 16);
+        let mut vert_head: DetHashMap<u32, u32> = det_map_with_capacity(isl.verts.len());
         let (mut orig_min_u, mut orig_min_v) = (f64::INFINITY, f64::INFINITY);
         let (mut orig_max_u, mut orig_max_v) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
 
@@ -3305,14 +3421,16 @@ pub fn uv_relax_corner_islands(
                 orig_min_v = orig_min_v.min(u64[1]);
                 orig_max_u = orig_max_u.max(u64[0]);
                 orig_max_v = orig_max_v.max(u64[1]);
-                let entry = vert_bins.entry(gv).or_default();
+                let head = vert_head.get(&gv).copied().unwrap_or(u32::MAX);
+                let mut cur = head;
                 let mut found = u32::MAX;
-                for &lid in entry.iter() {
-                    let p = uv_init[lid as usize];
+                while cur != u32::MAX {
+                    let p = uv_init[cur as usize];
                     if (p[0] - u64[0]).abs() + (p[1] - u64[1]).abs() < 1e-4 {
-                        found = lid;
+                        found = cur;
                         break;
                     }
+                    cur = lid_next[cur as usize];
                 }
                 let lid = if found != u32::MAX {
                     found
@@ -3320,7 +3438,8 @@ pub fn uv_relax_corner_islands(
                     let id = uv_init.len() as u32;
                     uv_init.push(u64);
                     local_pinned.push((gv as usize) < attrs.uv_pinned.len() && attrs.uv_pinned.get(gv as usize));
-                    entry.push(id);
+                    lid_next.push(head);
+                    vert_head.insert(gv, id);
                     id
                 };
                 corner_lid[lt * 3 + k] = lid;
@@ -3580,6 +3699,11 @@ pub fn uv_relax_corner_islands(
         let mut p = vec![[0.0f64; 2]; nl];
         let mut ap = vec![[0.0f64; 2]; nl];
         let mut trial = vec![[0.0f64; 2]; nl];
+        let mut relax_tri_m: Vec<([f64; 4], [f64; 3])> = if use_par_tris {
+            vec![([0.0; 4], [0.0; 3]); n_ref]
+        } else {
+            Vec::new()
+        };
         let prox_mu = (total_3d / nl.max(1) as f64) * 5e-4;
         let pin_w = (total_3d / nl.max(1) as f64) * 1e5;
         let max_pcg = if nl > 40_000 { 12 } else { 28 };
@@ -3676,39 +3800,115 @@ pub fn uv_relax_corner_islands(
         for _ in 0..iters {
             a_blocks.fill([0.0, 0.0, 0.0]);
             rhs.fill([0.0, 0.0]);
-            for rt in &ref_tris {
-                let (u0, u1, u2) = (uv[rt.lv[0] as usize], uv[rt.lv[1] as usize], uv[rt.lv[2] as usize]);
-                let j00 = u0[0] * rt.d[0][0] + u1[0] * rt.d[1][0] + u2[0] * rt.d[2][0];
-                let j01 = u0[0] * rt.d[0][1] + u1[0] * rt.d[1][1] + u2[0] * rt.d[2][1];
-                let j10 = u0[1] * rt.d[0][0] + u1[1] * rt.d[1][0] + u2[1] * rt.d[2][0];
-                let j11 = u0[1] * rt.d[0][1] + u1[1] * rt.d[1][1] + u2[1] * rt.d[2][1];
-                let (rot, cos2a, sin2a, s1_raw, s2_raw) = svd_2x2_signed(j00, j01, j10, j11);
-                let s1 = s1_raw.clamp(0.04, 40.0);
-                let s2 = if s2_raw < 0.0 {
-                    // Gently boost inverted singular value weight so flipped tris untangle cleanly!
-                    0.15
-                } else {
-                    s2_raw.clamp(0.04, 40.0)
-                };
-                let w1_sq = ((s1 * s1 * s1 + s1 * s1 + s1 + 1.0) / (2.0 * s1 * s1 * s1)).min(1e4);
-                let w2_sq = ((s2 * s2 * s2 + s2 * s2 + s2 + 1.0) / (2.0 * s2 * s2 * s2)).min(1e4);
-                let w_avg = 0.5 * (w1_sq + w2_sq);
-                let w_half_diff = 0.5 * (w1_sq - w2_sq);
-                let m00 = w_avg + w_half_diff * cos2a;
-                let m01 = w_half_diff * sin2a;
-                let m11 = w_avg - w_half_diff * cos2a;
-                for i in 0..3 {
-                    let vi = rt.lv[i] as usize;
-                    let rdx = rot[0][0] * rt.d[i][0] + rot[0][1] * rt.d[i][1];
-                    let rdy = rot[1][0] * rt.d[i][0] + rot[1][1] * rt.d[i][1];
-                    rhs[vi][0] += rt.area * (m00 * rdx + m01 * rdy);
-                    rhs[vi][1] += rt.area * (m01 * rdx + m11 * rdy);
-                    for j in 0..3 {
-                        let cij = rt.c[i][j];
-                        let slot = &mut a_blocks[rt.csr_idx[i][j] as usize];
-                        slot[0] += cij * m00;
-                        slot[1] += cij * m01;
-                        slot[2] += cij * m11;
+            if use_par_tris {
+                let tri_m_p = relax_tri_m.as_mut_ptr() as usize;
+                let uv_ref: &[[f64; 2]] = &uv;
+                let tris_ref: &[RelaxTri] = &ref_tris;
+                crate::pool::parallel_for(n_ref, 2048, |beg, end| unsafe {
+                    let out = tri_m_p as *mut ([f64; 4], [f64; 3]);
+                    for ti in beg..end {
+                        let rt = &tris_ref[ti];
+                        let (u0, u1, u2) = (uv_ref[rt.lv[0] as usize], uv_ref[rt.lv[1] as usize], uv_ref[rt.lv[2] as usize]);
+                        let j00 = u0[0] * rt.d[0][0] + u1[0] * rt.d[1][0] + u2[0] * rt.d[2][0];
+                        let j01 = u0[0] * rt.d[0][1] + u1[0] * rt.d[1][1] + u2[0] * rt.d[2][1];
+                        let j10 = u0[1] * rt.d[0][0] + u1[1] * rt.d[1][0] + u2[1] * rt.d[2][0];
+                        let j11 = u0[1] * rt.d[0][1] + u1[1] * rt.d[1][1] + u2[1] * rt.d[2][1];
+                        let (rot, cos2a, sin2a, s1_raw, s2_raw) = svd_2x2_signed(j00, j01, j10, j11);
+                        let s1 = s1_raw.clamp(0.04, 40.0);
+                        let s2 = if s2_raw < 0.0 { 0.15 } else { s2_raw.clamp(0.04, 40.0) };
+                        let s1_2 = s1 * s1;
+                        let s1_3 = s1_2 * s1;
+                        let w1_sq = ((s1_3 + s1_2 + s1 + 1.0) / (2.0 * s1_3)).min(1e4);
+                        let s2_2 = s2 * s2;
+                        let s2_3 = s2_2 * s2;
+                        let w2_sq = ((s2_3 + s2_2 + s2 + 1.0) / (2.0 * s2_3)).min(1e4);
+                        let w_avg = 0.5 * (w1_sq + w2_sq);
+                        let w_half_diff = 0.5 * (w1_sq - w2_sq);
+                        *out.add(ti) = (
+                            [rot[0][0], rot[0][1], rot[1][0], rot[1][1]],
+                            [w_avg + w_half_diff * cos2a, w_half_diff * sin2a, w_avg - w_half_diff * cos2a],
+                        );
+                    }
+                });
+                for (rt, &(r4, [m00, m01, m11])) in ref_tris.iter().zip(&relax_tri_m) {
+                    for i in 0..3 {
+                        let vi = rt.lv[i] as usize;
+                        let rdx = r4[0] * rt.d[i][0] + r4[1] * rt.d[i][1];
+                        let rdy = r4[2] * rt.d[i][0] + r4[3] * rt.d[i][1];
+                        rhs[vi][0] += rt.area * (m00 * rdx + m01 * rdy);
+                        rhs[vi][1] += rt.area * (m01 * rdx + m11 * rdy);
+                        let cii = rt.c[i][i];
+                        let diag = &mut a_blocks[rt.csr_idx[i][i] as usize];
+                        diag[0] += cii * m00;
+                        diag[1] += cii * m01;
+                        diag[2] += cii * m11;
+                        for j in (i + 1)..3 {
+                            let cij = rt.c[i][j];
+                            let a0 = cij * m00;
+                            let a1 = cij * m01;
+                            let a2 = cij * m11;
+                            let s_ij = &mut a_blocks[rt.csr_idx[i][j] as usize];
+                            s_ij[0] += a0;
+                            s_ij[1] += a1;
+                            s_ij[2] += a2;
+                            let s_ji = &mut a_blocks[rt.csr_idx[j][i] as usize];
+                            s_ji[0] += a0;
+                            s_ji[1] += a1;
+                            s_ji[2] += a2;
+                        }
+                    }
+                }
+            } else {
+                for rt in &ref_tris {
+                    let (u0, u1, u2) = (uv[rt.lv[0] as usize], uv[rt.lv[1] as usize], uv[rt.lv[2] as usize]);
+                    let j00 = u0[0] * rt.d[0][0] + u1[0] * rt.d[1][0] + u2[0] * rt.d[2][0];
+                    let j01 = u0[0] * rt.d[0][1] + u1[0] * rt.d[1][1] + u2[0] * rt.d[2][1];
+                    let j10 = u0[1] * rt.d[0][0] + u1[1] * rt.d[1][0] + u2[1] * rt.d[2][0];
+                    let j11 = u0[1] * rt.d[0][1] + u1[1] * rt.d[1][1] + u2[1] * rt.d[2][1];
+                    let (rot, cos2a, sin2a, s1_raw, s2_raw) = svd_2x2_signed(j00, j01, j10, j11);
+                    let s1 = s1_raw.clamp(0.04, 40.0);
+                    let s2 = if s2_raw < 0.0 {
+                        // Gently boost inverted singular value weight so flipped tris untangle cleanly!
+                        0.15
+                    } else {
+                        s2_raw.clamp(0.04, 40.0)
+                    };
+                    let s1_2 = s1 * s1;
+                    let s1_3 = s1_2 * s1;
+                    let w1_sq = ((s1_3 + s1_2 + s1 + 1.0) / (2.0 * s1_3)).min(1e4);
+                    let s2_2 = s2 * s2;
+                    let s2_3 = s2_2 * s2;
+                    let w2_sq = ((s2_3 + s2_2 + s2 + 1.0) / (2.0 * s2_3)).min(1e4);
+                    let w_avg = 0.5 * (w1_sq + w2_sq);
+                    let w_half_diff = 0.5 * (w1_sq - w2_sq);
+                    let m00 = w_avg + w_half_diff * cos2a;
+                    let m01 = w_half_diff * sin2a;
+                    let m11 = w_avg - w_half_diff * cos2a;
+                    for i in 0..3 {
+                        let vi = rt.lv[i] as usize;
+                        let rdx = rot[0][0] * rt.d[i][0] + rot[0][1] * rt.d[i][1];
+                        let rdy = rot[1][0] * rt.d[i][0] + rot[1][1] * rt.d[i][1];
+                        rhs[vi][0] += rt.area * (m00 * rdx + m01 * rdy);
+                        rhs[vi][1] += rt.area * (m01 * rdx + m11 * rdy);
+                        let cii = rt.c[i][i];
+                        let diag = &mut a_blocks[rt.csr_idx[i][i] as usize];
+                        diag[0] += cii * m00;
+                        diag[1] += cii * m01;
+                        diag[2] += cii * m11;
+                        for j in (i + 1)..3 {
+                            let cij = rt.c[i][j];
+                            let a0 = cij * m00;
+                            let a1 = cij * m01;
+                            let a2 = cij * m11;
+                            let s_ij = &mut a_blocks[rt.csr_idx[i][j] as usize];
+                            s_ij[0] += a0;
+                            s_ij[1] += a1;
+                            s_ij[2] += a2;
+                            let s_ji = &mut a_blocks[rt.csr_idx[j][i] as usize];
+                            s_ji[0] += a0;
+                            s_ji[1] += a1;
+                            s_ji[2] += a2;
+                        }
                     }
                 }
             }
@@ -4257,30 +4457,31 @@ pub fn uv_select_overlapping(geom: &GeometryStore, attrs: &AttributeStore) -> Ve
     if gw > 0 && gh > 0 && gw.saturating_mul(gh) <= 512 * 512 {
         let gw_u = gw as usize;
         let n_cells = (gw * gh) as usize;
-        let mut counts = vec![0u32; n_cells];
+        let mut cursor = vec![0u32; n_cells];
         let mut total_entries = 0usize;
         for &[x0, x1, y0, y1] in &tri_cells {
             for y in y0..=y1 {
                 let row = ((y - gy_min) as usize) * gw_u;
                 for x in x0..=x1 {
                     let cell = row + (x - gx_min) as usize;
-                    counts[cell] += 1;
+                    cursor[cell] += 1;
                     total_entries += 1;
                 }
             }
         }
-        let mut offsets = Vec::with_capacity(n_cells + 1);
+        // In-place exclusive prefix sum turns `cursor` directly into scatter write cursors.
         let mut sum = 0usize;
-        for &c in &counts {
-            offsets.push(sum as u32);
+        for slot in &mut cursor {
+            let c = *slot as usize;
+            *slot = sum as u32;
             if c >= 2 {
-                spans.push((sum, sum + c as usize));
+                spans.push((sum, sum + c));
             }
-            sum += c as usize;
+            sum += c;
         }
-        offsets.push(sum as u32);
-        let mut flat = vec![0u32; total_entries];
-        let mut cursor = offsets[..n_cells].to_vec();
+        let mut flat: Vec<u32> = Vec::with_capacity(total_entries);
+        // SAFETY: `u32` is Copy POD, and the scatter loop below writes every slot in `0..total_entries` exactly once.
+        unsafe { flat.set_len(total_entries) };
         for (t, &[x0, x1, y0, y1]) in tri_cells.iter().enumerate() {
             for y in y0..=y1 {
                 let row = ((y - gy_min) as usize) * gw_u;
@@ -4423,13 +4624,13 @@ pub fn uv_sculpt_dab(
 
     // Phase 1: collect only corners inside the 2D brush disk (zero full-mesh clones or Vec<Vec> allocs).
     let mut hits: Vec<(usize, f32)> = Vec::new();
+    let has_pinned = attrs.uv_pinned.count_ones() > 0;
     {
         let Some(uvs) = attrs.get_vec2(AttrDomain::Corner, semantic::UV0) else {
             return 0;
         };
         for (c, uv) in uvs.iter().enumerate().take(cc) {
-            let v = geom.tri_indices[c];
-            if attrs.uv_pinned.get(v as usize) {
+            if has_pinned && attrs.uv_pinned.get(geom.tri_indices[c] as usize) {
                 continue;
             }
             let dx = uv[0] - center_uv[0];
@@ -4438,16 +4639,21 @@ pub fn uv_sculpt_dab(
             if d2 >= r2 {
                 continue;
             }
-            let d_norm = d2.sqrt() * inv_r;
-            let t = (1.0 - d_norm).clamp(0.0, 1.0);
-            let f = match falloff {
-                FalloffCurve::Smooth => t * t * (3.0 - 2.0 * t),
-                FalloffCurve::Sphere => (1.0 - d_norm * d_norm).max(0.0).sqrt(),
-                FalloffCurve::Root => t.sqrt(),
-                FalloffCurve::Sharp => t * t,
-                FalloffCurve::Linear => t,
-                FalloffCurve::Constant => 1.0,
-            } * clamped_strength;
+            let f = if matches!(falloff, FalloffCurve::Constant) {
+                clamped_strength
+            } else {
+                let d_norm = d2.sqrt() * inv_r;
+                let t = (1.0 - d_norm).clamp(0.0, 1.0);
+                let curve = match falloff {
+                    FalloffCurve::Smooth => t * t * (3.0 - 2.0 * t),
+                    FalloffCurve::Sphere => (1.0 - d_norm * d_norm).max(0.0).sqrt(),
+                    FalloffCurve::Root => t.sqrt(),
+                    FalloffCurve::Sharp => t * t,
+                    FalloffCurve::Linear => t,
+                    FalloffCurve::Constant => 1.0,
+                };
+                curve * clamped_strength
+            };
             hits.push((c, f));
         }
     }
@@ -4460,14 +4666,13 @@ pub fn uv_sculpt_dab(
         let vc = geom.vertex_count();
         let has_vert_tris = geom.adjacency.vert_tri_offsets.len() == vc + 1;
         if has_vert_tris {
-            let mut nb_counts: Vec<(u32, u8)> = Vec::with_capacity(16);
             hits.retain(|&(c, _)| {
                 let tb = (c / 3) * 3;
                 let k = c - tb;
                 let v = geom.tri_indices[c];
                 let v_next = geom.tri_indices[tb + (k + 1) % 3];
                 let v_prev = geom.tri_indices[tb + (k + 2) % 3];
-                nb_counts.clear();
+                let (mut cnt_next, mut cnt_prev) = (0u8, 0u8);
                 for &ti in geom.adjacency.tris_of(v) {
                     let b = ti as usize * 3;
                     for j in 0..3 {
@@ -4475,16 +4680,18 @@ pub fn uv_sculpt_dab(
                         if u == v {
                             continue;
                         }
-                        if let Some(e) = nb_counts.iter_mut().find(|x| x.0 == u) {
-                            e.1 = e.1.saturating_add(1);
-                        } else {
-                            nb_counts.push((u, 1));
+                        if u == v_next {
+                            cnt_next = cnt_next.saturating_add(1);
+                        }
+                        if u == v_prev {
+                            cnt_prev = cnt_prev.saturating_add(1);
                         }
                     }
+                    if cnt_next >= 2 && cnt_prev >= 2 {
+                        return true;
+                    }
                 }
-                let next_bnd = nb_counts.iter().any(|&(u, cnt)| u == v_next && cnt == 1);
-                let prev_bnd = nb_counts.iter().any(|&(u, cnt)| u == v_prev && cnt == 1);
-                !next_bnd && !prev_bnd
+                cnt_next != 1 && cnt_prev != 1
             });
         } else {
             let mut hit_verts: DetHashSet<u32> = det_set_with_capacity(hits.len());

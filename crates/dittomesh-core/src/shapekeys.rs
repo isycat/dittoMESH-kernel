@@ -155,7 +155,7 @@ impl ShapeKeyStack {
         true
     }
 
-    /// Evaluates Basis + weighted sum of all unmuted Shape Keys in parallel directly into `geom`!
+    /// Evaluates Basis + weighted sum of all unmuted Shape Keys in a single parallel pass directly into `geom`!
     /// What was sculpted or moved since, and is in no key, goes into the basis first.
     pub fn evaluate(&mut self, geom: &mut GeometryStore, pbvh: &mut Pbvh, dirty: &mut DirtyTracker) -> bool {
         let vc = self.basis_px.len();
@@ -163,32 +163,40 @@ impl ShapeKeyStack {
             return false;
         }
         self.take_in_edits(geom);
-        geom.px.copy_from_slice(&self.basis_px);
-        geom.py.copy_from_slice(&self.basis_py);
-        geom.pz.copy_from_slice(&self.basis_pz);
-
-        for k in &self.keys {
-            if k.muted || k.weight.abs() < 1e-7 || k.dx.len() != vc {
-                continue;
-            }
-            let w = k.weight;
+        let active: Vec<(usize, usize, usize, f32)> = self
+            .keys
+            .iter()
+            .filter(|k| !k.muted && k.weight.abs() >= 1e-7 && k.dx.len() == vc && k.dy.len() == vc && k.dz.len() == vc)
+            .map(|k| (k.dx.as_ptr() as usize, k.dy.as_ptr() as usize, k.dz.as_ptr() as usize, k.weight))
+            .collect();
+        if active.is_empty() {
+            geom.px.copy_from_slice(&self.basis_px);
+            geom.py.copy_from_slice(&self.basis_py);
+            geom.pz.copy_from_slice(&self.basis_pz);
+        } else {
             let px_p = geom.px.as_mut_ptr() as usize;
             let py_p = geom.py.as_mut_ptr() as usize;
             let pz_p = geom.pz.as_mut_ptr() as usize;
-            let dx_p = k.dx.as_ptr() as usize;
-            let dy_p = k.dy.as_ptr() as usize;
-            let dz_p = k.dz.as_ptr() as usize;
+            let bx = &self.basis_px;
+            let by = &self.basis_py;
+            let bz = &self.basis_pz;
+            let active_ref = &active;
             parallel_for(vc, 8192, |beg, end| unsafe {
                 let px = px_p as *mut f32;
                 let py = py_p as *mut f32;
                 let pz = pz_p as *mut f32;
-                let dx = dx_p as *const f32;
-                let dy = dy_p as *const f32;
-                let dz = dz_p as *const f32;
                 for v in beg..end {
-                    *px.add(v) += *dx.add(v) * w;
-                    *py.add(v) += *dy.add(v) * w;
-                    *pz.add(v) += *dz.add(v) * w;
+                    let mut x = bx[v];
+                    let mut y = by[v];
+                    let mut z = bz[v];
+                    for &(dx_p, dy_p, dz_p, w) in active_ref {
+                        x += *(dx_p as *const f32).add(v) * w;
+                        y += *(dy_p as *const f32).add(v) * w;
+                        z += *(dz_p as *const f32).add(v) * w;
+                    }
+                    *px.add(v) = x;
+                    *py.add(v) = y;
+                    *pz.add(v) = z;
                 }
             });
         }

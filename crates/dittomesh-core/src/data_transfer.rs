@@ -534,13 +534,13 @@ pub fn transfer_mesh_data(
     if (flags.0 & DataTransferFlags::UV0) != 0 {
         let per_corner = source.attrs.uv0_corner().is_some();
         if per_corner || source.attrs.uv0_vertex().is_some() {
-            let from = source.extract_triangle_uvs();
+            let from = source.borrow_triangle_uvs();
             if per_corner || target.attrs.uv0_corner().is_some() {
                 transfer_corner_uvs(&from, target, &index, max_distance);
             }
             if let AttrColumn::Vec2(dst) = target.attrs.ensure_column(AttrDomain::Vertex, semantic::UV0, AttrType::Vec2, tvc) {
                 let hits_ref = &hits;
-                let from_ref = &from;
+                let from_ref: &[[f32; 2]] = &from;
                 let dst_ptr = dst.as_mut_ptr() as usize;
                 parallel_for(tvc, 4096, |start, end| unsafe {
                     let out = dst_ptr as *mut [f32; 2];

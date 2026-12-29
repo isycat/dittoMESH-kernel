@@ -42,22 +42,27 @@ pub fn ingest_cad_tessellation(
     let tri_count = tri_indices.len() / 3;
 
     let mut new_geom = GeometryStore::with_capacity(vert_count, tri_count);
-    for v in 0..vert_count {
-        let base = v * 3;
-        new_geom.px.push(positions_xyz[base]);
-        new_geom.py.push(positions_xyz[base + 1]);
-        new_geom.pz.push(positions_xyz[base + 2]);
-        if let Some(norms) = normals_xyz
-            && base + 2 < norms.len()
-        {
-            new_geom.nx.push(norms[base]);
-            new_geom.ny.push(norms[base + 1]);
-            new_geom.nz.push(norms[base + 2]);
-        } else {
-            new_geom.nx.push(0.0);
-            new_geom.ny.push(1.0);
-            new_geom.nz.push(0.0);
+    for chunk in positions_xyz[..vert_count * 3].chunks_exact(3) {
+        new_geom.px.push(chunk[0]);
+        new_geom.py.push(chunk[1]);
+        new_geom.pz.push(chunk[2]);
+    }
+    if let Some(norms) = normals_xyz {
+        let n_provided = (norms.len() / 3).min(vert_count);
+        for chunk in norms[..n_provided * 3].chunks_exact(3) {
+            new_geom.nx.push(chunk[0]);
+            new_geom.ny.push(chunk[1]);
+            new_geom.nz.push(chunk[2]);
         }
+        if n_provided < vert_count {
+            new_geom.nx.resize(vert_count, 0.0);
+            new_geom.ny.resize(vert_count, 1.0);
+            new_geom.nz.resize(vert_count, 0.0);
+        }
+    } else {
+        new_geom.nx.resize(vert_count, 0.0);
+        new_geom.ny.resize(vert_count, 1.0);
+        new_geom.nz.resize(vert_count, 0.0);
     }
     new_geom.tri_indices.extend_from_slice(&tri_indices[..tri_count * 3]);
     new_geom.tri_to_face = (0..tri_count as u32).collect();
@@ -122,23 +127,21 @@ pub fn cad_provenance_of_face(attrs: &AttributeStore, mesh_face: u32) -> Option<
 
 /// Selects all mesh faces belonging to a specific `dittoCAD` `(body_id, cad_face_id)`.
 pub fn select_by_cad_face(attrs: &mut AttributeStore, body_id: u64, cad_face_id: u32) -> u32 {
-    let matches: Vec<usize> = match (
-        attrs.get(AttrDomain::Face, semantic::CAD_BODY_ID),
-        attrs.get(AttrDomain::Face, semantic::CAD_FACE_ID),
-    ) {
-        (Some(AttrColumn::U64(bodies)), Some(AttrColumn::U32(faces))) => bodies
-            .iter()
-            .zip(faces.iter())
-            .enumerate()
-            .filter_map(|(i, (&b, &f))| (b == body_id && f == cad_face_id).then_some(i))
-            .collect(),
-        _ => return 0,
+    let body_key = (AttrDomain::Face, semantic::CAD_BODY_ID.to_string());
+    let face_key = (AttrDomain::Face, semantic::CAD_FACE_ID.to_string());
+    let (Some(AttrColumn::U64(bodies)), Some(AttrColumn::U32(faces))) =
+        (attrs.columns.get(&body_key), attrs.columns.get(&face_key))
+    else {
+        return 0;
     };
-
-    let count = matches.len() as u32;
-    for fi in matches {
-        if fi < attrs.face_select.len() {
-            attrs.face_select.set(fi, true);
+    let sel_len = attrs.face_select.len();
+    let mut count = 0u32;
+    for (fi, (&b, &f)) in bodies.iter().zip(faces.iter()).enumerate() {
+        if b == body_id && f == cad_face_id {
+            count += 1;
+            if fi < sel_len {
+                attrs.face_select.set(fi, true);
+            }
         }
     }
     count

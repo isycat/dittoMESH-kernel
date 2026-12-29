@@ -90,7 +90,7 @@ impl FromIterator<u32> for HiddenBacks {
 }
 
 fn slot_of(attrs: &AttributeStore, face: u32) -> u32 {
-    match attrs.columns.get(&(AttrDomain::Face, semantic::MATERIAL_SLOT.to_string())) {
+    match attrs.get(AttrDomain::Face, semantic::MATERIAL_SLOT) {
         Some(AttrColumn::U32(slots)) => slots.get(face as usize).copied().unwrap_or(0),
         Some(AttrColumn::I32(slots)) => slots.get(face as usize).map_or(0, |&slot| slot.max(0) as u32),
         _ => 0,

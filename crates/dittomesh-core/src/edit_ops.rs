@@ -19,17 +19,12 @@ use crate::zig_ffi::dm_zig_transform_mat4_range;
 fn push_undo(
     label: &'static str,
     geom: &GeometryStore,
-    topo: &Option<HalfEdgeMesh>,
+    topo: Option<&HalfEdgeMesh>,
     attrs: &AttributeStore,
     undo: Option<&mut UndoStack>,
 ) {
     if let Some(u) = undo {
-        u.push(UndoEntry::FullSnapshot {
-            label,
-            geom: geom.clone(),
-            topo: topo.clone(),
-            attrs: attrs.clone(),
-        });
+        u.push(UndoEntry::snapshot(label, geom, topo, attrs));
     }
 }
 
@@ -61,7 +56,7 @@ pub fn bisect_plane(
             tri_count: geom.tri_count() as u32,
         };
     }
-    push_undo("Bisect Plane", geom, &Some(topo.clone()), attrs, undo);
+    push_undo("Bisect Plane", geom, Some(topo), attrs, undo);
     let mut carry = Carry::new(geom, Some(topo), attrs);
 
     let n = [plane_normal[0] / nlen, plane_normal[1] / nlen, plane_normal[2] / nlen];
@@ -209,7 +204,7 @@ pub fn solidify(
             tri_count: geom.tri_count() as u32,
         };
     }
-    push_undo("Solidify", geom, &Some(topo.clone()), attrs, undo);
+    push_undo("Solidify", geom, Some(topo), attrs, undo);
     let mut carry = Carry::new(geom, Some(topo), attrs);
     geom.recompute_normals_full();
 
@@ -217,6 +212,12 @@ pub fn solidify(
     let shift_a = thickness * (offset - 1.0) * 0.5;
     let shift_b = thickness * (offset + 1.0) * 0.5;
 
+    geom.px.reserve(orig_vc);
+    geom.py.reserve(orig_vc);
+    geom.pz.reserve(orig_vc);
+    geom.nx.reserve(orig_vc);
+    geom.ny.reserve(orig_vc);
+    geom.nz.reserve(orig_vc);
     let mut inner_map = vec![NONE; orig_vc];
     for v in 0..orig_vc {
         let p = geom.vertex_pos(v as u32);
@@ -311,7 +312,7 @@ pub fn mirror_mesh(
     weld_threshold: f32,
 ) -> EditResult {
     let ax = (axis as usize).min(2);
-    push_undo("Mirror Mesh", geom, &Some(topo.clone()), attrs, undo);
+    push_undo("Mirror Mesh", geom, Some(topo), attrs, undo);
 
     if bisect_first {
         // Snap near-seam vertices onto the mirror plane before bisecting so edges crossing near zero
@@ -330,6 +331,13 @@ pub fn mirror_mesh(
 
     let mut carry = Carry::new(geom, Some(topo), attrs);
     let orig_vc = geom.vertex_count();
+    let extra_vc = (0..orig_vc).filter(|&v| geom.vertex_pos(v as u32)[ax].abs() > weld_threshold).count();
+    geom.px.reserve(extra_vc);
+    geom.py.reserve(extra_vc);
+    geom.pz.reserve(extra_vc);
+    geom.nx.reserve(extra_vc);
+    geom.ny.reserve(extra_vc);
+    geom.nz.reserve(extra_vc);
     let mut mirror_map = vec![NONE; orig_vc];
     for v in 0..orig_vc {
         let mut p = geom.vertex_pos(v as u32);
@@ -402,10 +410,12 @@ pub fn bridge_edge_loops(
             tri_count: geom.tri_count() as u32,
         };
     }
-    push_undo("Bridge Edge Loops", geom, &Some(topo.clone()), attrs, undo);
+    push_undo("Bridge Edge Loops", geom, Some(topo), attrs, undo);
     let mut carry = Carry::new(geom, Some(topo), attrs);
 
     // Find optimal cyclic shift & direction on `loop_b` minimizing total squared bridge edge length.
+    let pos_a: Vec<[f32; 3]> = loop_a.iter().map(|&v| geom.vertex_pos(v)).collect();
+    let pos_b: Vec<[f32; 3]> = loop_b.iter().map(|&v| geom.vertex_pos(v)).collect();
     let mut best_cost = f32::INFINITY;
     let mut best_shift = 0usize;
     let mut best_rev = false;
@@ -414,12 +424,15 @@ pub fn bridge_edge_loops(
             let mut cost = 0.0f32;
             for i in 0..k {
                 let b_idx = if rev { (k + shift - i) % k } else { (i + shift) % k };
-                let pa = geom.vertex_pos(loop_a[i]);
-                let pb = geom.vertex_pos(loop_b[b_idx]);
+                let pa = pos_a[i];
+                let pb = pos_b[b_idx];
                 let dx = pa[0] - pb[0];
                 let dy = pa[1] - pb[1];
                 let dz = pa[2] - pb[2];
                 cost += dx * dx + dy * dy + dz * dz;
+                if cost >= best_cost {
+                    break;
+                }
             }
             if cost < best_cost {
                 best_cost = cost;
@@ -564,7 +577,7 @@ pub fn bridge_selected_edge_loops(
         return bridge_edge_loops(geom, topo, attrs, pbvh, dirty, undo, &loops[ia], &loops[ib], segments);
     }
 
-    push_undo("Bridge Edge Loops", geom, &Some(topo.clone()), attrs, undo);
+    push_undo("Bridge Edge Loops", geom, Some(topo), attrs, undo);
     let mut carry = Carry::new(geom, Some(topo), attrs);
     let (la, lb) = if loops[ia].len() >= loops[ib].len() {
         (&loops[ia], &loops[ib])
@@ -608,7 +621,7 @@ pub fn tris_to_quads(
     undo: Option<&mut UndoStack>,
     max_angle_rad: f32,
 ) -> EditResult {
-    push_undo("Tris to Quads", geom, &Some(topo.clone()), attrs, undo);
+    push_undo("Tris to Quads", geom, Some(topo), attrs, undo);
     let mut carry = Carry::new(geom, Some(topo), attrs);
     let (_, _, _, fnx, fny, fnz) = topo.compute_face_centroids_normals(geom);
     let cos_limit = max_angle_rad.cos();
@@ -732,7 +745,7 @@ pub fn poke_selected_faces(
             tri_count: geom.tri_count() as u32,
         };
     }
-    push_undo("Poke Faces", geom, &Some(topo.clone()), attrs, undo);
+    push_undo("Poke Faces", geom, Some(topo), attrs, undo);
     let mut carry = Carry::new(geom, Some(topo), attrs);
     let (fcx, fcy, fcz, fnx, fny, fnz) = topo.compute_face_centroids_normals(geom);
     let mut ring = Vec::with_capacity(16);
@@ -769,7 +782,7 @@ pub fn flip_normals(
     dirty: &mut DirtyTracker,
     undo: Option<&mut UndoStack>,
 ) -> EditResult {
-    push_undo("Flip Normals", geom, &Some(topo.clone()), attrs, undo);
+    push_undo("Flip Normals", geom, Some(topo), attrs, undo);
     let mut carry = Carry::new(geom, Some(topo), attrs);
     let some = attrs.face_select.iter_ones().any(|f| topo.face_alive.get(f as usize));
     let live_fc = topo.live_face_count();
@@ -805,7 +818,6 @@ pub fn recalculate_normals_outside(
     dirty: &mut DirtyTracker,
     undo: Option<&mut UndoStack>,
 ) -> EditResult {
-    push_undo("Recalculate Normals Outside", geom, &Some(topo.clone()), attrs, undo);
     let face_slots = topo.face_alive.len();
     let live_fc = topo.live_face_count();
     let mut visited = crate::bitset::BitSet::new(face_slots);
@@ -891,6 +903,7 @@ pub fn recalculate_normals_outside(
         return EditResult::of(geom, topo);
     }
 
+    push_undo("Recalculate Normals Outside", geom, Some(topo), attrs, undo);
     let mut carry = Carry::new(geom, Some(topo), attrs);
     let mut face_offsets: Vec<u32> = Vec::with_capacity(live_fc + 1);
     let mut face_verts: Vec<u32> = Vec::with_capacity(live_fc * 4);
@@ -930,7 +943,7 @@ pub fn transform_selected_mat4(
     }
     let selected = edit::collect_selected_vertices(geom.vertex_count(), topo, attrs);
     if selected.is_empty() {
-        push_undo("Transform", geom, &topo.cloned(), attrs, undo);
+        push_undo("Transform", geom, topo, attrs, undo);
         let n = geom.vertex_count();
         if n > 0 {
             unsafe {
@@ -1167,28 +1180,36 @@ pub fn select_shortest_path(
         return Vec::new();
     }
     geom.ensure_adjacency();
+    let end_p = geom.vertex_pos(end_vert);
+    let heuristic = |p: [f32; 3]| -> f32 {
+        let dx = p[0] - end_p[0];
+        let dy = p[1] - end_p[1];
+        let dz = p[2] - end_p[2];
+        (dx * dx + dy * dy + dz * dz).sqrt()
+    };
     let mut dist = vec![f32::INFINITY; vc];
     let mut prev = vec![NONE; vc];
     let mut heap = BinaryHeap::new();
     dist[start_vert as usize] = 0.0;
-    heap.push(DistNode { dist: 0.0, v: start_vert });
+    heap.push(DistNode { dist: heuristic(geom.vertex_pos(start_vert)), v: start_vert });
 
-    while let Some(DistNode { dist: d, v }) = heap.pop() {
+    while let Some(DistNode { dist: f_score, v }) = heap.pop() {
         if v == end_vert {
             break;
         }
-        if d > dist[v as usize] {
+        let g = dist[v as usize];
+        let pv = geom.vertex_pos(v);
+        if f_score > g + heuristic(pv) + 1e-5 {
             continue;
         }
-        let pv = geom.vertex_pos(v);
         for &nb in geom.adjacency.neighbors_of(v) {
             let pn = geom.vertex_pos(nb);
             let w = ((pn[0] - pv[0]).powi(2) + (pn[1] - pv[1]).powi(2) + (pn[2] - pv[2]).powi(2)).sqrt();
-            let nd = d + w;
+            let nd = g + w;
             if nd < dist[nb as usize] {
                 dist[nb as usize] = nd;
                 prev[nb as usize] = v;
-                heap.push(DistNode { dist: nd, v: nb });
+                heap.push(DistNode { dist: nd + heuristic(pn), v: nb });
             }
         }
     }
@@ -1272,8 +1293,38 @@ pub fn select_coplanar_faces(
     } else {
         return 0;
     };
-    let (_, _, _, fnx, fny, fnz) = topo.compute_face_centroids_normals(geom);
-    let sn = [fnx[seed_face as usize], fny[seed_face as usize], fnz[seed_face as usize]];
+    let face_normal = |f: u32| -> [f32; 3] {
+        let start = topo.face_first_he[f as usize];
+        if start == NONE {
+            return [0.0, 1.0, 0.0];
+        }
+        let mut he = start;
+        let mut nx = 0.0f32;
+        let mut ny = 0.0f32;
+        let mut nz = 0.0f32;
+        let mut guard = 0usize;
+        loop {
+            let v0 = topo.he_origin[he as usize] as usize;
+            let next = topo.he_next[he as usize];
+            if next == NONE {
+                break;
+            }
+            let v1 = topo.he_origin[next as usize] as usize;
+            let (x0, y0, z0) = (geom.px[v0], geom.py[v0], geom.pz[v0]);
+            let (x1, y1, z1) = (geom.px[v1], geom.py[v1], geom.pz[v1]);
+            nx += (y0 - y1) * (z0 + z1);
+            ny += (z0 - z1) * (x0 + x1);
+            nz += (x0 - x1) * (y0 + y1);
+            he = next;
+            guard += 1;
+            if he == start || guard > 65536 {
+                break;
+            }
+        }
+        let len = (nx * nx + ny * ny + nz * nz).sqrt();
+        if len > 1e-12 { [nx / len, ny / len, nz / len] } else { [0.0, 1.0, 0.0] }
+    };
+    let sn = face_normal(seed_face);
     let cos_lim = max_angle_rad.cos();
     let mut visited = crate::bitset::BitSet::new(topo.face_alive.len());
     let mut queue = VecDeque::new();
@@ -1296,7 +1347,8 @@ pub fn select_coplanar_faces(
                 let nb = topo.he_face[twin as usize];
                 if nb != NONE && topo.face_alive.get(nb as usize) && !visited.get(nb as usize) {
                     visited.set(nb as usize, true);
-                    let dot = fnx[nb as usize] * sn[0] + fny[nb as usize] * sn[1] + fnz[nb as usize] * sn[2];
+                    let nn = face_normal(nb);
+                    let dot = nn[0] * sn[0] + nn[1] * sn[1] + nn[2] * sn[2];
                     if dot >= cos_lim {
                         attrs.face_select.set(nb as usize, true);
                         queue.push_back(nb);

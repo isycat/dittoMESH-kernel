@@ -111,17 +111,21 @@ pub(crate) fn bit_reverse(v: u32, len: u32) -> u32 {
     if len == 0 { 0 } else { v.reverse_bits() >> (32 - len) }
 }
 
+const ROOT_BITS: u32 = 9;
+const SUBTABLE_FLAG: u32 = 0x8000_0000;
+
 struct PrefixTree {
     single_symbol: Option<u16>,
     max_bits: u32,
-    mask: u64,
-    /// Packed `(sym << 8) | len` table indexed by LSB-first `max_bits` bits.
+    root_mask: u64,
+    /// Two-level lookup table: root `[0 .. 1<<root_bits)` followed by compact secondary subtables.
+    /// Leaf entry: `(sym << 8) | len`. Subtable link: `SUBTABLE_FLAG | (sub_offset << 8) | sub_bits`.
     table: Vec<u32>,
 }
 
 impl PrefixTree {
     fn single(sym: u16) -> Self {
-        Self { single_symbol: Some(sym), max_bits: 0, mask: 0, table: Vec::new() }
+        Self { single_symbol: Some(sym), max_bits: 0, root_mask: 0, table: Vec::new() }
     }
 
     fn from_lengths(lengths: &[u8]) -> Result<Self, String> {
@@ -152,8 +156,11 @@ impl PrefixTree {
             code = (code + counts[b - 1]) << 1;
             next_code[b] = code;
         }
-        let table_len = 1usize << max_bits;
-        let mut table = vec![0u32; table_len];
+        let root_bits = max_bits.min(ROOT_BITS);
+        let root_len = 1usize << root_bits;
+        let root_mask = (root_len - 1) as u64;
+        let mut table = vec![0u32; root_len];
+        let mut long_syms: Vec<(u16, u32, u32)> = Vec::new();
         for (sym, &len) in lengths.iter().enumerate() {
             if len == 0 {
                 continue;
@@ -162,18 +169,56 @@ impl PrefixTree {
             let c = next_code[len as usize];
             next_code[len as usize] += 1;
             let rev = bit_reverse(c, l) as usize;
-            let step = 1usize << l;
-            let entry = ((sym as u32) << 8) | l;
-            let mut idx = rev;
-            while idx < table_len {
-                table[idx] = entry;
-                idx += step;
+            if l <= root_bits {
+                let step = 1usize << l;
+                let entry = ((sym as u32) << 8) | l;
+                let mut idx = rev;
+                while idx < root_len {
+                    table[idx] = entry;
+                    idx += step;
+                }
+            } else {
+                long_syms.push((sym as u16, l, rev as u32));
             }
         }
-        Ok(Self { single_symbol: None, max_bits, mask: (1u64 << max_bits) - 1, table })
+        if !long_syms.is_empty() {
+            let mut max_extra = [0u32; 1 << ROOT_BITS];
+            for &(_, l, rev) in &long_syms {
+                let prefix = (rev as usize) & (root_len - 1);
+                let extra = l - ROOT_BITS;
+                if extra > max_extra[prefix] {
+                    max_extra[prefix] = extra;
+                }
+            }
+            for prefix in 0..root_len {
+                let sub_bits = max_extra[prefix];
+                if sub_bits > 0 {
+                    let sub_off = table.len();
+                    table[prefix] = SUBTABLE_FLAG | ((sub_off as u32) << 8) | sub_bits;
+                    table.resize(sub_off + (1usize << sub_bits), 0);
+                }
+            }
+            for &(sym, l, rev) in &long_syms {
+                let prefix = (rev as usize) & (root_len - 1);
+                let link = table[prefix];
+                let sub_bits = link & 0xFF;
+                let sub_off = ((link & !SUBTABLE_FLAG) >> 8) as usize;
+                let sub_len = l - ROOT_BITS;
+                let suffix = (rev as usize) >> ROOT_BITS;
+                let step = 1usize << sub_len;
+                let sub_size = 1usize << sub_bits;
+                let entry = ((sym as u32) << 8) | sub_len;
+                let mut idx = suffix;
+                while idx < sub_size {
+                    table[sub_off + idx] = entry;
+                    idx += step;
+                }
+            }
+        }
+        Ok(Self { single_symbol: None, max_bits, root_mask, table })
     }
 
-    #[inline]
+    #[inline(always)]
     fn decode(&self, br: &mut BitReader<'_>) -> Result<u16, String> {
         if let Some(s) = self.single_symbol {
             return Ok(s);
@@ -181,17 +226,37 @@ impl PrefixTree {
         if br.bits < self.max_bits {
             br.fill();
         }
-        let entry = self.table[(br.buf & self.mask) as usize];
-        let len = entry & 0xFF;
-        if len == 0 {
-            return Err("invalid VP8L Huffman symbol".into());
+        let entry = self.table[(br.buf & self.root_mask) as usize];
+        if entry & SUBTABLE_FLAG == 0 {
+            let len = entry & 0xFF;
+            if len == 0 {
+                return Err("invalid VP8L Huffman symbol".into());
+            }
+            if br.bits < len {
+                return Err("truncated VP8L bitstream".into());
+            }
+            br.buf >>= len;
+            br.bits -= len;
+            return Ok((entry >> 8) as u16);
         }
-        if br.bits < len {
+        let sub_bits = entry & 0xFF;
+        let sub_off = ((entry & !SUBTABLE_FLAG) >> 8) as usize;
+        if br.bits < ROOT_BITS {
             return Err("truncated VP8L bitstream".into());
         }
-        br.buf >>= len;
-        br.bits -= len;
-        Ok((entry >> 8) as u16)
+        let sub_idx = ((br.buf >> ROOT_BITS) & ((1u64 << sub_bits) - 1)) as usize;
+        let sub_entry = self.table[sub_off + sub_idx];
+        let sub_len = sub_entry & 0xFF;
+        if sub_len == 0 {
+            return Err("invalid VP8L Huffman symbol".into());
+        }
+        let total_len = ROOT_BITS + sub_len;
+        if br.bits < total_len {
+            return Err("truncated VP8L bitstream".into());
+        }
+        br.buf >>= total_len;
+        br.bits -= total_len;
+        Ok((sub_entry >> 8) as u16)
     }
 }
 
@@ -213,7 +278,7 @@ fn read_prefix_tree(br: &mut BitReader<'_>, alphabet_size: usize) -> Result<Pref
         }
         // RFC 9649 simple 2-symbol code explicitly assigns code 0 to sym0 and code 1 to sym1.
         let table = vec![((sym0 as u32) << 8) | 1, ((sym1 as u32) << 8) | 1];
-        return Ok(PrefixTree { single_symbol: None, max_bits: 1, mask: 1, table });
+        return Ok(PrefixTree { single_symbol: None, max_bits: 1, root_mask: 1, table });
     }
 
     let num_cl = (br.read_bits(4)? + 4) as usize;
@@ -339,20 +404,30 @@ fn decode_vp8l_image_data(
     let total = width.checked_mul(height).ok_or("VP8L dimensions overflow")?;
     let mut out = vec![0u32; total];
     let mut idx = 0usize;
-    let mut x = 0usize;
-    let mut y = 0usize;
     let cache_shift = 32u32.saturating_sub(cache_bits);
     let single_group = huff_image.is_empty();
     let max_group = groups.len() - 1;
+    let group_ids: Vec<u16> = if single_group {
+        Vec::new()
+    } else {
+        huff_image
+            .iter()
+            .map(|&px| (((px >> 8) & 0xFFFF) as usize).min(max_group) as u16)
+            .collect()
+    };
+    let tile_mask = if single_group { 0 } else { (1usize << huff_bits) - 1 };
+    let mut g = &groups[0];
+    let mut next_switch = if single_group { total } else { 0 };
 
     while idx < total {
-        let g = if single_group {
-            &groups[0]
-        } else {
+        if idx >= next_switch {
+            let y = idx / width;
+            let x = idx - y * width;
             let mi = (y >> huff_bits) * huff_xsize + (x >> huff_bits);
-            let gid = ((huff_image[mi] >> 8) & 0xFFFF) as usize;
-            &groups[gid.min(max_group)]
-        };
+            g = &groups[group_ids[mi] as usize];
+            let tile_end_x = ((x | tile_mask) + 1).min(width);
+            next_switch = idx + (tile_end_x - x);
+        }
 
         let sym = g.green.decode(br)? as u32;
         if sym < 256 {
@@ -366,13 +441,6 @@ fn decode_vp8l_image_data(
                 color_cache[key] = argb;
             }
             idx += 1;
-            if !single_group {
-                x += 1;
-                if x >= width {
-                    x = 0;
-                    y += 1;
-                }
-            }
         } else if sym < 256 + 24 {
             let len = decode_prefix_val(br, sym - 256)?;
             let dist_sym = g.dist.decode(br)? as u32;
@@ -399,9 +467,12 @@ fn decode_vp8l_image_data(
                 out.copy_within(idx - dist..idx - dist + len, idx);
                 idx += len;
             } else if cache_size == 0 {
-                for _ in 0..len {
-                    out[idx] = out[idx - dist];
-                    idx += 1;
+                let mut copied = 0usize;
+                while copied < len {
+                    let chunk = (len - copied).min(dist);
+                    out.copy_within(idx - dist..idx - dist + chunk, idx);
+                    idx += chunk;
+                    copied += chunk;
                 }
             } else {
                 for _ in 0..len {
@@ -412,10 +483,6 @@ fn decode_vp8l_image_data(
                     idx += 1;
                 }
             }
-            if !single_group {
-                y = idx / width;
-                x = idx - y * width;
-            }
         } else {
             let ci = (sym - 280) as usize;
             if ci >= color_cache.len() {
@@ -424,13 +491,6 @@ fn decode_vp8l_image_data(
             let argb = color_cache[ci];
             out[idx] = argb;
             idx += 1;
-            if !single_group {
-                x += 1;
-                if x >= width {
-                    x = 0;
-                    y += 1;
-                }
-            }
         }
     }
     Ok(out)
@@ -826,5 +886,61 @@ mod tests {
         let one_dec = decode_webp(&one_bytes, false).expect("decode 1x1 WebP");
         assert_eq!((one_dec.width, one_dec.height), (1, 1));
         assert!((one_dec.data[0][3] - 0.8).abs() < 0.01);
+    }
+
+    #[test]
+    fn prefix_tree_two_level_decodes_up_to_15_bit_codes() {
+        // Skewed complete canonical tree with lengths 1, 2, ..., 14, 15, 15 (Kraft sum = 1).
+        let mut lengths = vec![0u8; 32];
+        for i in 0..14 {
+            lengths[i] = (i + 1) as u8;
+        }
+        lengths[14] = 15;
+        lengths[15] = 15;
+        let tree = PrefixTree::from_lengths(&lengths).expect("build 15-bit tree");
+        assert!(tree.table.len() < 1024, "two-level table stays compact (got {})", tree.table.len());
+
+        // Compute canonical LSB-first codes and encode every symbol twice.
+        let mut counts = [0u32; 16];
+        for &l in &lengths {
+            if l > 0 {
+                counts[l as usize] += 1;
+            }
+        }
+        let mut next_code = [0u32; 16];
+        let mut code = 0u32;
+        for b in 1..=15 {
+            code = (code + counts[b - 1]) << 1;
+            next_code[b] = code;
+        }
+        let mut bytes: Vec<u8> = Vec::new();
+        let mut buf = 0u64;
+        let mut nbits = 0u32;
+        let seq: Vec<u16> = (0u16..16).chain((0u16..16).rev()).collect();
+        let mut sym_codes = [(0u32, 0u32); 16];
+        for sym in 0..16 {
+            let l = lengths[sym] as u32;
+            let c = next_code[l as usize];
+            next_code[l as usize] += 1;
+            sym_codes[sym] = (bit_reverse(c, l), l);
+        }
+        for &sym in &seq {
+            let (rev, l) = sym_codes[sym as usize];
+            buf |= u64::from(rev) << nbits;
+            nbits += l;
+            while nbits >= 8 {
+                bytes.push((buf & 0xFF) as u8);
+                buf >>= 8;
+                nbits -= 8;
+            }
+        }
+        if nbits > 0 {
+            bytes.push((buf & 0xFF) as u8);
+        }
+        let mut br = BitReader::new(&bytes);
+        for &expected in &seq {
+            let got = tree.decode(&mut br).expect("decode long symbol");
+            assert_eq!(got, expected);
+        }
     }
 }

@@ -196,7 +196,7 @@ pub(crate) fn in_low_space<'a>(low: &Mesh, other: &'a Mesh) -> Option<MaybeOwned
         return Some(MaybeOwnedMesh::Borrowed(other));
     }
     let to_low = mul_mat4(&invert_mat4(&low.transform)?, &other.transform);
-    let mut placed = Mesh::from_parts(other.name.clone(), other.geom.clone(), None);
+    let mut placed = Mesh::from_parts(other.name.clone(), other.geom.clone_for_undo(), None);
     placed.attrs = other.attrs.clone();
     placed.imported_parts = other.imported_parts.clone();
     placed.transform = to_low;
@@ -282,14 +282,20 @@ pub(crate) fn low_triangle_parts(low: &Mesh) -> Option<Vec<u32>> {
     if low.imported_parts.len() <= 1 || low.geom.tri_to_face.len() != low.geom.tri_count() {
         return None;
     }
-    let mut tri_part = vec![u32::MAX; low.geom.tri_count()];
+    let max_end = low.imported_parts.iter().map(|p| p.faces.end).max().unwrap_or(0);
+    let mut face_to_part = vec![u32::MAX; max_end];
     for (part_idx, part) in low.imported_parts.iter().enumerate() {
-        for (tri, &face) in low.geom.tri_to_face.iter().enumerate() {
-            if part.faces.contains(&(face as usize)) {
-                tri_part[tri] = part_idx as u32;
-            }
+        let p = part_idx as u32;
+        for f in part.faces.clone() {
+            face_to_part[f] = p;
         }
     }
+    let tri_part = low
+        .geom
+        .tri_to_face
+        .iter()
+        .map(|&face| face_to_part.get(face as usize).copied().unwrap_or(u32::MAX))
+        .collect();
     Some(tri_part)
 }
 

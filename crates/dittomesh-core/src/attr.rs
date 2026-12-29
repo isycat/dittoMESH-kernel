@@ -169,6 +169,35 @@ impl AttrColumn {
         }
     }
 
+    /// Repeats the first `len` elements (zero-padded if shorter) `count` times in place with contiguous copies.
+    pub fn repeat_n(&mut self, len: usize, count: usize) {
+        fn rep<T: Copy + Default>(vec: &mut Vec<T>, len: usize, count: usize) {
+            vec.resize(len, T::default());
+            if count == 0 {
+                vec.clear();
+                return;
+            }
+            if count == 1 || len == 0 {
+                return;
+            }
+            vec.reserve(len * (count - 1));
+            for _ in 1..count {
+                vec.extend_from_within(0..len);
+            }
+        }
+        match self {
+            Self::F32(v) => rep(v, len, count),
+            Self::Vec2(v) => rep(v, len, count),
+            Self::Vec3(v) => rep(v, len, count),
+            Self::Vec4(v) => rep(v, len, count),
+            Self::U32(v) => rep(v, len, count),
+            Self::I32(v) => rep(v, len, count),
+            Self::U8(v) => rep(v, len, count),
+            Self::U16x4(v) => rep(v, len, count),
+            Self::U64(v) => rep(v, len, count),
+        }
+    }
+
     /// Reorders or compacts elements according to `new_to_old` (used by PBVH Morton sorting and Dyntopo compaction).
     /// Uses bounds-safe lookup so grown/compacted vertex buffers never panic across FFI.
     pub fn permute(&mut self, new_to_old: &[u32]) {
@@ -447,35 +476,65 @@ impl AttributeStore {
         ty: AttrType,
         len: usize,
     ) -> &mut AttrColumn {
-        let key = (domain, name.to_string());
-        self.columns
-            .entry(key)
-            .and_modify(|col| {
-                if col.attr_type() != ty {
-                    *col = AttrColumn::new(ty, len);
-                } else if col.len() != len {
-                    col.resize(len);
-                }
-            })
-            .or_insert_with(|| AttrColumn::new(ty, len))
+        if self.get(domain, name).is_some() {
+            let col = self.get_mut(domain, name).expect("column just found");
+            if col.attr_type() != ty {
+                *col = AttrColumn::new(ty, len);
+            } else if col.len() != len {
+                col.resize(len);
+            }
+            return col;
+        }
+        self.columns.entry((domain, name.to_string())).or_insert_with(|| AttrColumn::new(ty, len))
     }
 
     #[inline]
     pub fn get(&self, domain: AttrDomain, name: &str) -> Option<&AttrColumn> {
+        if self.columns.len() <= 32 {
+            for ((d, n), c) in &self.columns {
+                if *d == domain {
+                    if n == name {
+                        return Some(c);
+                    }
+                } else if *d > domain {
+                    return None;
+                }
+            }
+            return None;
+        }
         self.columns.get(&(domain, name.to_string()))
     }
 
     #[inline]
     pub fn get_mut(&mut self, domain: AttrDomain, name: &str) -> Option<&mut AttrColumn> {
+        if self.columns.len() <= 32 {
+            for ((d, n), c) in &mut self.columns {
+                if *d == domain {
+                    if n == name {
+                        return Some(c);
+                    }
+                } else if *d > domain {
+                    return None;
+                }
+            }
+            return None;
+        }
         self.columns.get_mut(&(domain, name.to_string()))
     }
 
     pub fn remove(&mut self, domain: AttrDomain, name: &str) -> Option<AttrColumn> {
+        if self.get(domain, name).is_none() {
+            return None;
+        }
         self.columns.remove(&(domain, name.to_string()))
     }
 
     pub fn set_column(&mut self, domain: AttrDomain, name: &str, col: AttrColumn) {
-        self.columns.insert((domain, name.to_string()), col);
+        if let Some(existing) = self.get_mut(domain, name) {
+            *existing = col;
+        } else {
+            self.columns.insert((domain, name.to_string()), col);
+        }
     }
 
     /// O(1) swap-remove of a collapsed vertex across vertex bitsets and every `AttrDomain::Vertex` column.
@@ -552,6 +611,28 @@ impl AttributeStore {
             }
             *bits = moved;
         }
+    }
+
+    /// Repeats all `Vertex`-domain columns & vertex bitsets `count` times without building a permutation index table.
+    pub fn repeat_vertices(&mut self, len: usize, count: usize) {
+        for (&(domain, _), col) in &mut self.columns {
+            if domain == AttrDomain::Vertex {
+                col.repeat_n(len, count);
+            }
+        }
+        repeat_bits(&mut self.vert_select, len, count);
+        repeat_bits(&mut self.vert_hide, len, count);
+    }
+
+    /// Repeats all `Face`-domain columns & face bitsets `count` times without building a permutation index table.
+    pub fn repeat_faces(&mut self, len: usize, count: usize) {
+        for (&(domain, _), col) in &mut self.columns {
+            if domain == AttrDomain::Face {
+                col.repeat_n(len, count);
+            }
+        }
+        repeat_bits(&mut self.face_select, len, count);
+        repeat_bits(&mut self.face_hide, len, count);
     }
 
     /// Moves what belongs to a few vertices between their places: afterwards vertex `to[k]` has the
@@ -676,4 +757,22 @@ impl AttributeStore {
             _ => None,
         }
     }
+}
+
+fn repeat_bits(bits: &mut BitSet, len: usize, count: usize) {
+    let total = len * count;
+    if bits.count_ones() == 0 {
+        *bits = BitSet::new(total);
+        return;
+    }
+    let mut out = BitSet::new(total);
+    for old_i in bits.iter_ones() {
+        let idx = old_i as usize;
+        if idx < len {
+            for copy in 0..count {
+                out.set(copy * len + idx, true);
+            }
+        }
+    }
+    *bits = out;
 }

@@ -147,6 +147,7 @@ fn pack(sizes: &[[i32; 2]], w: i32, h: i32) -> Option<Vec<[i32; 2]>> {
     order.sort_unstable_by_key(|&c| (std::cmp::Reverse(sizes[c as usize][1]), std::cmp::Reverse(sizes[c as usize][0]), c));
     // The skyline: (x, width, height) from left to right.
     let mut sky: Vec<[i32; 3]> = vec![[0, w, 0]];
+    let mut next: Vec<[i32; 3]> = Vec::new();
     let mut out = vec![[0; 2]; sizes.len()];
     for &c in &order {
         let [rw, rh] = sizes[c as usize];
@@ -173,7 +174,7 @@ fn pack(sizes: &[[i32; 2]], w: i32, h: i32) -> Option<Vec<[i32; 2]>> {
         out[c as usize] = [x, y];
         // Replace the covered part of the skyline by the top of the rectangle.
         let end = x + rw;
-        let mut next: Vec<[i32; 3]> = Vec::with_capacity(sky.len() + 2);
+        next.clear();
         next.extend_from_slice(&sky[..start]);
         next.push([x, rw, y + rh]);
         for seg in &sky[start..] {
@@ -183,7 +184,7 @@ fn pack(sizes: &[[i32; 2]], w: i32, h: i32) -> Option<Vec<[i32; 2]>> {
                 next.push([from, seg_end - from, seg[2]]);
             }
         }
-        sky = next;
+        std::mem::swap(&mut sky, &mut next);
     }
     Some(out)
 }
@@ -355,6 +356,7 @@ pub(super) fn join_charts(facing: &mut Facing, fixed: &[bool]) -> Vec<u32> {
             break;
         }
         borders.sort_unstable();
+        members.sort_unstable();
         let mut changed = false;
         let (mut at, mut m) = (0, 0);
         while at < borders.len() {
@@ -1223,19 +1225,27 @@ pub(super) fn cover(uv: &[[f32; 2]], size: (u32, u32)) -> Vec<u64> {
 
 /// [`cover`] for corners in texels.
 fn cover_corners(count: usize, size: (u32, u32), corners: impl Fn(usize) -> [[f64; 2]; 3] + Sync) -> Vec<u64> {
+    const {
+        assert!(std::mem::size_of::<AtomicU64>() == std::mem::size_of::<u64>());
+        assert!(std::mem::align_of::<AtomicU64>() == std::mem::align_of::<u64>());
+    }
     let (w, h) = (size.0 as usize, size.1 as usize);
-    let words: Vec<AtomicU64> = (0..(w * h).div_ceil(64)).map(|_| AtomicU64::new(0)).collect();
-    parallel_for(count, 4096, |from, to| {
-        for c in (from..to).map(&corners) {
-            if c.iter().flatten().all(|x| x.is_finite()) {
-                raster(c, (w as i32, h as i32), |x, y, _| {
-                    let i = y as usize * w + x as usize;
-                    words[i >> 6].fetch_or(1 << (i & 63), Ordering::Relaxed);
-                });
+    let mut words = vec![0u64; (w * h).div_ceil(64)];
+    {
+        // SAFETY: `AtomicU64` has the same size and alignment as `u64`, and `words` is uniquely borrowed here.
+        let atomic = unsafe { std::slice::from_raw_parts(words.as_mut_ptr().cast::<AtomicU64>(), words.len()) };
+        parallel_for(count, 4096, |from, to| {
+            for c in (from..to).map(&corners) {
+                if c.iter().flatten().all(|x| x.is_finite()) {
+                    raster(c, (w as i32, h as i32), |x, y, _| {
+                        let i = y as usize * w + x as usize;
+                        atomic[i >> 6].fetch_or(1 << (i & 63), Ordering::Relaxed);
+                    });
+                }
             }
-        }
-    });
-    words.into_iter().map(AtomicU64::into_inner).collect()
+        });
+    }
+    words
 }
 
 /// The 64 × 64 tiles in which every texel is among `inside`.
@@ -1388,10 +1398,32 @@ pub(super) fn fill_remap(
     });
     let turns = if wanted.turns && noted {
         let frames = &filler.frames;
-        par_fill(from.len(), |i| match from[i] {
-            u32::MAX => Turn::NONE,
-            from => Turn::between(old, (from >> 4) as usize, &frames[(from & 15) as usize]).map_or(Turn::NONE, Turn::pack),
-        })
+        let len = from.len();
+        let mut out: Vec<u32> = Vec::with_capacity(len);
+        // SAFETY: `u32` is `Copy`, and every element in `0..len` is initialized in `parallel_for`.
+        unsafe { out.set_len(len) };
+        let dst = SendPtr(out.as_mut_ptr());
+        let from_ref = &from;
+        parallel_for(len, 4096, |beg, end| {
+            let dst = dst;
+            let mut last_key = u32::MAX;
+            let mut last_val = Turn::NONE;
+            for i in beg..end {
+                let f = from_ref[i];
+                let val = if f == u32::MAX {
+                    Turn::NONE
+                } else if f == last_key {
+                    last_val
+                } else {
+                    last_key = f;
+                    last_val = Turn::between(old, (f >> 4) as usize, &frames[(f & 15) as usize]).map_or(Turn::NONE, Turn::pack);
+                    last_val
+                };
+                // SAFETY: each worker writes its own disjoint range `beg..end`.
+                unsafe { *dst.0.add(i) = val };
+            }
+        });
+        out
     } else {
         Vec::new()
     };
@@ -1488,21 +1520,29 @@ impl Remap {
             });
         }
         let (pos, frames, s) = (Positions { px, py, pz }, frames(), layout.scale as f64);
-        let words: Vec<AtomicU64> = (0..(w * h).div_ceil(64)).map(|_| AtomicU64::new(0)).collect();
-        parallel_for(quads.len(), 2048, |from, to| {
-            for q in from..to {
-                let (d, origin) = layout.charts[layout.quad_chart[q] as usize];
-                let f = &frames[d as usize];
-                let c = quads[q].map(|v| pos.at(v)).map(|p| [dot(p, f[1]) * s + origin[0] as f64, dot(p, f[2]) * s + origin[1] as f64]);
-                for t in [[c[0], c[1], c[2]], [c[0], c[2], c[3]]] {
-                    raster(t, (w as i32, h as i32), |x, y, _| {
-                        let i = y as usize * w + x as usize;
-                        words[i >> 6].fetch_or(1 << (i & 63), Ordering::Relaxed);
-                    });
+        const {
+            assert!(std::mem::size_of::<AtomicU64>() == std::mem::size_of::<u64>());
+            assert!(std::mem::align_of::<AtomicU64>() == std::mem::align_of::<u64>());
+        }
+        let mut words = vec![0u64; (w * h).div_ceil(64)];
+        {
+            // SAFETY: `AtomicU64` has the same size and alignment as `u64`, and `words` is uniquely borrowed here.
+            let atomic = unsafe { std::slice::from_raw_parts(words.as_mut_ptr().cast::<AtomicU64>(), words.len()) };
+            parallel_for(quads.len(), 2048, |from, to| {
+                for q in from..to {
+                    let (d, origin) = layout.charts[layout.quad_chart[q] as usize];
+                    let f = &frames[d as usize];
+                    let c = quads[q].map(|v| pos.at(v)).map(|p| [dot(p, f[1]) * s + origin[0] as f64, dot(p, f[2]) * s + origin[1] as f64]);
+                    for t in [[c[0], c[1], c[2]], [c[0], c[2], c[3]]] {
+                        raster(t, (w as i32, h as i32), |x, y, _| {
+                            let i = y as usize * w + x as usize;
+                            atomic[i >> 6].fetch_or(1 << (i & 63), Ordering::Relaxed);
+                        });
+                    }
                 }
-            }
-        });
-        words.into_iter().map(AtomicU64::into_inner).collect()
+            });
+        }
+        words
     }
 
     /// Where the texel comes from, if anywhere.
@@ -1895,12 +1935,12 @@ impl Remap {
             None => !src.at(x, y)[0].is_nan(),
         };
         let words = w.div_ceil(64);
-        let rows: Vec<u64> = match covered {
-            Some(bits) if w % 64 == 0 => bits.to_vec(),
-            _ => par_fill(words * h, |i| {
+        let rows: std::borrow::Cow<'_, [u64]> = match covered {
+            Some(bits) if w % 64 == 0 => std::borrow::Cow::Borrowed(bits),
+            _ => std::borrow::Cow::Owned(par_fill(words * h, |i| {
                 let (x0, y) = (i % words * 64, i / words);
                 (x0..(x0 + 64).min(w)).fold(0, |bits, x| bits | u64::from(on(x, y)) << (x - x0))
-            }),
+            })),
         };
         // Nearest first.
         let mut around: Vec<(i32, i32)> = (-2..=2).flat_map(|dy| (-2..=2).map(move |dx| (dx, dy))).filter(|&d| d != (0, 0)).collect();
@@ -1998,7 +2038,12 @@ impl Remap {
         if self.turns.is_empty() || (tex.width, tex.height) != self.size || tex.painted_tile_count() == 0 {
             return tex;
         }
-        tex.with_tiles(&(0..tex.tile_count() as u32).collect::<Vec<_>>(), |[x0, y0, x1, y1], out| {
+        let blank = tex.blank_value();
+        let blank_fixed = blank[0] == 0.5 && blank[1] == 0.5;
+        let tiles: Vec<u32> = (0..tex.tile_count() as u32)
+            .filter(|&t| !blank_fixed || !tex.is_unpainted(t as usize))
+            .collect();
+        tex.with_tiles(&tiles, |[x0, y0, x1, y1], out| {
             for (texel, (x, y)) in out.iter_mut().zip((y0..y1).flat_map(|y| (x0..x1).map(move |x| (x as usize, y as usize)))) {
                 if let Some(bits) = self.src.index(x, y).map(|at| self.turns[at]).filter(|&bits| bits != Turn::NONE) {
                     *texel = Turn::unpack(bits).apply(*texel);
@@ -2111,7 +2156,7 @@ fn join(slots: &SlotMaps, (w, h): (u32, u32), source: &(dyn Fn(usize, usize) -> 
 
 /// The material slot of every face.
 pub(crate) fn face_slots(attrs: &AttributeStore) -> Vec<u32> {
-    match attrs.columns.get(&(AttrDomain::Face, semantic::MATERIAL_SLOT.to_string())) {
+    match attrs.get(AttrDomain::Face, semantic::MATERIAL_SLOT) {
         Some(AttrColumn::U32(slots)) => slots.clone(),
         Some(AttrColumn::I32(slots)) => slots.iter().map(|&s| s.max(0) as u32).collect(),
         _ => Vec::new(),
@@ -2335,17 +2380,16 @@ pub(super) fn transfer(
         wrapped = raw.chunks_exact(3).flat_map(|t| tri_uvs_to_atlas_px([t[0], t[1], t[2]], 1, 1, 1, 1)).collect();
         &wrapped
     };
-    let key = |domain, name: &str| (domain, name.to_string());
-    let old_dirs = match old_attrs.columns.get(&key(AttrDomain::Face, CHART_ATTR)) {
+    let old_dirs = match old_attrs.get(AttrDomain::Face, CHART_ATTR) {
         Some(AttrColumn::U8(d)) => Some(d.as_slice()),
         _ => None,
     };
-    let old_scale = match old_attrs.columns.get(&key(AttrDomain::Mesh, TEXEL_SCALE_ATTR)) {
+    let old_scale = match old_attrs.get(AttrDomain::Mesh, TEXEL_SCALE_ATTR) {
         Some(AttrColumn::F32(s)) => s.first().copied().filter(|s| s.is_finite() && *s > 0.0),
         _ => None,
     };
     // The faces took the direction of the surface they came from along with the other face values.
-    let prior = match new_attrs.columns.get(&key(AttrDomain::Face, CHART_ATTR)) {
+    let prior = match new_attrs.get(AttrDomain::Face, CHART_ATTR) {
         Some(AttrColumn::U8(d)) if d.len() == quads.len() && old_scale.is_some() => Some(d.clone()),
         _ => None,
     };
@@ -2360,11 +2404,11 @@ pub(super) fn transfer(
         [SlotPaint { slot: None, stack }] => {
             let covered = move_layers(&old_side, new, surf, quads, &layout, None, stack, voxel, &mut report);
             let kept = PaintState::after(size, layout.scale, covered, &layout.uv);
-            new_attrs.columns.insert(key(AttrDomain::Mesh, LAYOUT_ATTR), AttrColumn::U64(vec![kept.name()]));
+            new_attrs.set_column(AttrDomain::Mesh, LAYOUT_ATTR, AttrColumn::U64(vec![kept.name()]));
             state = Some(kept);
         }
         _ => {
-            new_attrs.columns.remove(&key(AttrDomain::Mesh, LAYOUT_ATTR));
+            new_attrs.remove(AttrDomain::Mesh, LAYOUT_ATTR);
             let slots = face_slots(new_attrs);
             for SlotPaint { slot, stack } in paint {
                 let mine: Vec<u32> = (0..quads.len() as u32).filter(|&q| slot.is_none_or(|slot| slots.get(q as usize).copied().unwrap_or(0) == slot)).collect();
@@ -2388,9 +2432,9 @@ pub(super) fn transfer(
     report.charts = layout.charts.len() as u32;
     report.texel_scale = layout.scale;
     report.texel_scale_before = old_scale.unwrap_or(0.0);
-    new_attrs.columns.insert(key(AttrDomain::Corner, semantic::UV0), AttrColumn::Vec2(layout.uv));
-    new_attrs.columns.insert(key(AttrDomain::Face, CHART_ATTR), AttrColumn::U8(layout.dir));
-    new_attrs.columns.insert(key(AttrDomain::Mesh, TEXEL_SCALE_ATTR), AttrColumn::F32(vec![layout.scale]));
+    new_attrs.set_column(AttrDomain::Corner, semantic::UV0, AttrColumn::Vec2(layout.uv));
+    new_attrs.set_column(AttrDomain::Face, CHART_ATTR, AttrColumn::U8(layout.dir));
+    new_attrs.set_column(AttrDomain::Mesh, TEXEL_SCALE_ATTR, AttrColumn::F32(vec![layout.scale]));
     Some((report, state))
 }
 

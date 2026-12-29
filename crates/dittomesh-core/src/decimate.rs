@@ -186,12 +186,7 @@ pub fn decimate_qem(
     }
 
     if let Some(u) = undo {
-        u.push(UndoEntry::FullSnapshot {
-            label: "Decimate QEM",
-            geom: geom.clone(),
-            topo: topo.clone(),
-            attrs: attrs.clone(),
-        });
+        u.push(UndoEntry::snapshot("Decimate QEM", geom, topo.as_ref(), attrs));
     }
 
     let mut carry = Carry::welding(geom, topo.as_ref(), attrs);
@@ -208,8 +203,8 @@ pub fn decimate_qem(
     let mut quadrics = vec![Quadric::default(); vc];
     let mut is_boundary = vec![false; vc];
 
-    let cap = (orig_tc * 4).next_power_of_two().max(64);
-    let mask = cap - 1;
+    let cap = if preserve_boundaries { (orig_tc * 4).next_power_of_two().max(64) } else { 0 };
+    let mask = cap.saturating_sub(1);
     let mut edge_keys = vec![u64::MAX; cap];
     let mut edge_counts = vec![0u16; cap];
 

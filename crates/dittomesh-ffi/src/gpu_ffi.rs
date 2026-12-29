@@ -135,20 +135,12 @@ pub unsafe extern "C" fn dm_gpu_upload_texture_rects_bgra(
     let count = (full_width as usize).saturating_mul(full_height as usize);
     let pixels = unsafe { slice::from_raw_parts(full_pixels_argb, count) };
     let rc = (rect_count as usize).min(256);
-    let raw_rects = unsafe { slice::from_raw_parts(rects_xywh, rc * 4) };
-    let mut rects = Vec::with_capacity(rc);
-    for i in 0..rc {
-        rects.push([
-            raw_rects[i * 4],
-            raw_rects[i * 4 + 1],
-            raw_rects[i * 4 + 2],
-            raw_rects[i * 4 + 3],
-        ]);
-    }
+    // SAFETY: `[u32; 4]` has the same alignment (4) and layout as 4 contiguous `u32` elements.
+    let rects = unsafe { slice::from_raw_parts(rects_xywh.cast::<[u32; 4]>(), rc) };
     i32::from(catch_ffi_panic("dm_gpu_upload_texture_rects_bgra", false, || unsafe {
         (*gpu)
             .inner
-            .upload_texture_rects_bgra(tex_key, full_width, full_height, &rects, pixels, revision)
+            .upload_texture_rects_bgra(tex_key, full_width, full_height, rects, pixels, revision)
     }))
 }
 

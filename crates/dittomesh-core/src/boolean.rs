@@ -181,12 +181,7 @@ pub fn mesh_boolean(
     }
 
     if let Some(u) = undo {
-        u.push(UndoEntry::FullSnapshot {
-            label: "Mesh Boolean",
-            geom: geom_a.clone(),
-            topo: topo_a.clone(),
-            attrs: attrs_a.clone(),
-        });
+        u.push(UndoEntry::snapshot("Mesh Boolean", geom_a, topo_a.as_ref(), attrs_a));
     }
 
     let (ng, nt, res) = combine(geom_a, topo_a.as_ref(), attrs_a, None, geom_b, op);
@@ -208,7 +203,7 @@ pub(crate) fn combine(
     op: BooleanOp,
 ) -> (GeometryStore, HalfEdgeMesh, EditResult) {
     let only = part.map(|part| {
-        let mut only = geom.clone();
+        let mut only = geom.clone_for_undo();
         only.tri_indices = part.iter().flat_map(|&t| geom.tri_indices[t as usize * 3..][..3].iter().copied()).collect();
         only.tri_to_face = (0..part.len() as u32).collect();
         only
@@ -283,9 +278,21 @@ pub(crate) fn combine(
 
     // 3. Weld the pieces along the seams, and give what is left of A its attributes back. The faces
     //    that come from B get none: its surface is not that of this mesh.
+    finish_combine(geom, geom_a, topo, attrs, part, &tris_a, &kept)
+}
+
+fn finish_combine(
+    geom: &GeometryStore,
+    geom_a: &GeometryStore,
+    topo: Option<&HalfEdgeMesh>,
+    attrs: &mut AttributeStore,
+    part: Option<&[u32]>,
+    tris_a: &[Tri3],
+    kept: &[Tri3],
+) -> (GeometryStore, HalfEdgeMesh, EditResult) {
     let mut carry = Carry::new(geom, topo, attrs);
     let whole = |t: u32| part.map_or(t, |part| part[t as usize]);
-    let (mut ng, corners) = weld_tris(&kept);
+    let (mut ng, corners) = weld_tris(kept);
     if carry.is_active() {
         let vc = ng.vertex_count();
         let mut seen = BitSet::new(vc);
@@ -1345,33 +1352,67 @@ fn build_mesh_from_tris(name: &str, tris: &[Tri3]) -> Mesh {
     Mesh::from_triangles(name, &pos, &ng.tri_indices)
 }
 
-fn clone_mesh_for_split(src: &Mesh, name: String) -> Mesh {
-    let mut pos = Vec::with_capacity(src.geom.vertex_count() * 3);
-    for i in 0..src.geom.vertex_count() {
-        pos.push(src.geom.px[i]);
-        pos.push(src.geom.py[i]);
-        pos.push(src.geom.pz[i]);
-    }
-    let mut out = Mesh::from_triangles(name, &pos, &src.geom.tri_indices);
-    out.attrs = src.attrs.clone();
-    out
-}
-
 /// First-class **Boolean Split**: splits mesh `A` by closed cutter `B` into TWO separate watertight
-/// meshes `(outside = A - B, inside = A ∩ B)` in one pass!
+/// meshes `(outside = A - B, inside = A ∩ B)` in one pass (sharing BVH build, triangle splitting, and classification)!
 pub fn mesh_boolean_split(mesh_a: &Mesh, mesh_b: &Mesh) -> (Mesh, Mesh) {
-    let mut outside = clone_mesh_for_split(mesh_a, format!("{}_outer", mesh_a.name));
-    let mut inside = clone_mesh_for_split(mesh_a, format!("{}_inner", mesh_a.name));
-    mesh_boolean(
-        &mut outside.geom, &mut outside.topo, &mut outside.attrs, &mut outside.pbvh, &mut outside.dirty,
-        None, &mesh_b.geom, BooleanOp::Difference,
-    );
-    mesh_boolean(
-        &mut inside.geom, &mut inside.topo, &mut inside.attrs, &mut inside.pbvh, &mut inside.dirty,
-        None, &mesh_b.geom, BooleanOp::Intersect,
-    );
-    outside.ray_bvh.invalidate();
-    inside.ray_bvh.invalidate();
+    let outer_name = format!("{}_outer", mesh_a.name);
+    let inner_name = format!("{}_inner", mesh_a.name);
+    if mesh_a.geom.tri_count() == 0 || mesh_b.geom.tri_count() == 0 {
+        let mut outside = Mesh::from_parts(outer_name, mesh_a.geom.clone_for_undo(), mesh_a.topo.clone());
+        outside.attrs = mesh_a.attrs.clone();
+        let mut inside = Mesh::from_parts(inner_name, mesh_a.geom.clone_for_undo(), mesh_a.topo.clone());
+        inside.attrs = mesh_a.attrs.clone();
+        return (outside, inside);
+    }
+
+    let geom_a = &mesh_a.geom;
+    let geom_b = &mesh_b.geom;
+    let mut bvh_a = RayBvh::new();
+    bvh_a.build(geom_a);
+    let mut bvh_b = RayBvh::new();
+    bvh_b.build(geom_b);
+
+    let (tris_a, bbs_a, normals_a, total_bb_a) = extract_tris_with_meta(geom_a);
+    let (tris_b, bbs_b, normals_b, gb_copy_bb) = extract_tris_with_meta(geom_b);
+
+    let split_a = split_mesh_against(&tris_a, &bbs_a, &normals_a, &tris_b, &bbs_b, &normals_b, &bvh_b, gb_copy_bb);
+    let split_b = split_mesh_against(&tris_b, &bbs_b, &normals_b, &tris_a, &bbs_a, &normals_a, &bvh_a, total_bb_a);
+
+    let mut kept_outer: Vec<Tri3> = Vec::with_capacity(split_a.len());
+    let mut kept_inner: Vec<Tri3> = Vec::with_capacity(split_a.len() / 2 + split_b.len() / 2);
+
+    for (t, [in_pos, in_neg]) in sides_inside(split_a, &tris_b, &normals_b, &bvh_b, gb_copy_bb) {
+        if in_pos == in_neg {
+            if !in_pos {
+                kept_outer.push(t);
+            } else {
+                kept_inner.push(t);
+            }
+        } else if !in_pos && in_neg {
+            kept_inner.push(t);
+        } else {
+            kept_outer.push(t);
+        }
+    }
+
+    for (t, [in_pos, in_neg]) in sides_inside(split_b, &tris_a, &normals_a, &bvh_a, total_bb_a) {
+        if in_pos == in_neg && in_pos {
+            let t = Tri3 { from: NONE, ..t };
+            kept_outer.push(t.flipped());
+            kept_inner.push(t);
+        }
+    }
+
+    let mut attrs_outer = mesh_a.attrs.clone();
+    let (ng_outer, nt_outer, _) = finish_combine(geom_a, geom_a, mesh_a.topo.as_ref(), &mut attrs_outer, None, &tris_a, &kept_outer);
+    let mut outside = Mesh::from_parts(outer_name, ng_outer, Some(nt_outer));
+    outside.attrs = attrs_outer;
+
+    let mut attrs_inner = mesh_a.attrs.clone();
+    let (ng_inner, nt_inner, _) = finish_combine(geom_a, geom_a, mesh_a.topo.as_ref(), &mut attrs_inner, None, &tris_a, &kept_inner);
+    let mut inside = Mesh::from_parts(inner_name, ng_inner, Some(nt_inner));
+    inside.attrs = attrs_inner;
+
     (outside, inside)
 }
 
@@ -1780,28 +1821,38 @@ pub fn planar_split(mesh: &Mesh, plane_origin: [f32; 3], plane_normal: [f32; 3],
             neg_tris.push(verts);
             continue;
         }
-        let mut front = Vec::with_capacity(4);
-        let mut back = Vec::with_capacity(4);
+        let mut front = [verts[0]; 4];
+        let mut front_n = 0usize;
+        let mut back = [verts[0]; 4];
+        let mut back_n = 0usize;
         let mut p_enter = [0.0f32; 3];
         let mut p_exit = [0.0f32; 3];
         for i in 0..3 {
             let j = (i + 1) % 3;
-            if pos[i] { front.push(verts[i]); } else { back.push(verts[i]); }
+            if pos[i] {
+                front[front_n] = verts[i];
+                front_n += 1;
+            } else {
+                back[back_n] = verts[i];
+                back_n += 1;
+            }
             if pos[i] != pos[j] {
                 let f = (d[i] / (d[i] - d[j])).clamp(0.0, 1.0);
                 let m = lerp_v(verts[i], verts[j], f);
-                front.push(m);
-                back.push(m);
+                front[front_n] = m;
+                front_n += 1;
+                back[back_n] = m;
+                back_n += 1;
                 if pos[i] && !pos[j] { p_exit = m.p; } else { p_enter = m.p; }
             }
         }
-        if front.len() >= 3 {
-            for k in 1..(front.len() - 1) {
+        if front_n >= 3 {
+            for k in 1..(front_n - 1) {
                 pos_tris.push([front[0], front[k], front[k + 1]]);
             }
         }
-        if back.len() >= 3 {
-            for k in 1..(back.len() - 1) {
+        if back_n >= 3 {
+            for k in 1..(back_n - 1) {
                 neg_tris.push([back[0], back[k], back[k + 1]]);
             }
         }
@@ -1812,20 +1863,16 @@ pub fn planar_split(mesh: &Mesh, plane_origin: [f32; 3], plane_normal: [f32; 3],
 
     if cap_holes && !cap_segs.is_empty() {
         let loops = chain_segments_into_loops(&cap_segs);
-        // Positive half cap faces `-pn` (flip_winding = true); Negative half cap faces `+pn` (flip_winding = false)!
-        for ct in triangulate_planar_loops_with_holes(&loops, pn, true) {
-            pos_tris.push([
-                AttrVert { p: to_f32(ct.a), uv: [0.0, 0.0], col: [1.0; 4] },
-                AttrVert { p: to_f32(ct.b), uv: [0.0, 0.0], col: [1.0; 4] },
-                AttrVert { p: to_f32(ct.c), uv: [0.0, 0.0], col: [1.0; 4] },
-            ]);
-        }
-        for ct in triangulate_planar_loops_with_holes(&loops, pn, false) {
-            neg_tris.push([
-                AttrVert { p: to_f32(ct.a), uv: [0.0, 0.0], col: [1.0; 4] },
-                AttrVert { p: to_f32(ct.b), uv: [0.0, 0.0], col: [1.0; 4] },
-                AttrVert { p: to_f32(ct.c), uv: [0.0, 0.0], col: [1.0; 4] },
-            ]);
+        // Positive half cap faces `-pn` (flipped winding); Negative half cap faces `+pn`!
+        let cap_tris = triangulate_planar_loops_with_holes(&loops, pn, false);
+        pos_tris.reserve(cap_tris.len());
+        neg_tris.reserve(cap_tris.len());
+        for ct in cap_tris {
+            let a = AttrVert { p: to_f32(ct.a), uv: [0.0, 0.0], col: [1.0; 4] };
+            let b = AttrVert { p: to_f32(ct.b), uv: [0.0, 0.0], col: [1.0; 4] };
+            let c = AttrVert { p: to_f32(ct.c), uv: [0.0, 0.0], col: [1.0; 4] };
+            pos_tris.push([a, c, b]);
+            neg_tris.push([a, b, c]);
         }
     }
 
@@ -1879,12 +1926,7 @@ pub fn planar_cut(
     keep_positive: bool,
     cap_holes: bool,
 ) -> EditResult {
-    mesh.undo.push(UndoEntry::FullSnapshot {
-        label: "Planar Cut",
-        geom: mesh.geom.clone(),
-        topo: mesh.topo.clone(),
-        attrs: mesh.attrs.clone(),
-    });
+    mesh.undo.push(UndoEntry::snapshot("Planar Cut", &mesh.geom, mesh.topo.as_ref(), &mesh.attrs));
     let (pos_m, neg_m) = planar_split(mesh, plane_origin, plane_normal, cap_holes);
     let chosen = if keep_positive { pos_m } else { neg_m };
     mesh.geom = chosen.geom;
@@ -2299,5 +2341,22 @@ mod tests {
                 assert_watertight_manifold(&sa.geom, &format!("spheres256 i={i} {op_name}"));
             }
         }
+    }
+
+    #[test]
+    fn mesh_boolean_split_matches_difference_and_intersect_watertight() {
+        let a = make_cube(2.0);
+        let mut b = make_uv_sphere(1.0, 24, 12);
+        transform_geom(&mut b.geom, 0.25, 0.15, [0.65, 0.12, 0.08]);
+        let (outer, inner) = mesh_boolean_split(&a, &b);
+        assert_watertight_manifold(&outer.geom, "split outer");
+        assert_watertight_manifold(&inner.geom, "split inner");
+
+        let mut diff = make_cube(2.0);
+        mesh_boolean(&mut diff.geom, &mut diff.topo, &mut diff.attrs, &mut diff.pbvh, &mut diff.dirty, None, &b.geom, BooleanOp::Difference);
+        let mut inter = make_cube(2.0);
+        mesh_boolean(&mut inter.geom, &mut inter.topo, &mut inter.attrs, &mut inter.pbvh, &mut inter.dirty, None, &b.geom, BooleanOp::Intersect);
+        assert_eq!(outer.geom.tri_count(), diff.geom.tri_count());
+        assert_eq!(inner.geom.tri_count(), inter.geom.tri_count());
     }
 }

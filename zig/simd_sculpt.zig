@@ -142,18 +142,19 @@ pub export fn dm_zig_sample_brush_area(
         const dy = vy - cyv;
         const dz = vz - czv;
         const d2 = dx * dx + dy * dy + dz * dz;
-        const w = m.evalFalloff8(d2, inv_r2, m.FALLOFF_SMOOTH);
-        const mask_int: @Vector(LANE, u32) = @select(u32, w > m.ZERO8, @as(@Vector(LANE, u32), @splat(1)), @as(@Vector(LANE, u32), @splat(0)));
-        const lane_hits = @reduce(.Add, mask_int);
-        if (lane_hits > 0) {
-            hits += lane_hits;
-            sum_px += vx * w;
-            sum_py += vy * w;
-            sum_pz += vz * w;
-            sum_nx += load8(nx, i) * w;
-            sum_ny += load8(ny, i) * w;
-            sum_nz += load8(nz, i) * w;
-            sum_w += w;
+        if (@as(u8, @bitCast(d2 * inv_r2 < m.ONE8)) != 0) {
+            const w = m.evalFalloff8(d2, inv_r2, m.FALLOFF_SMOOTH);
+            const lane_hits = m.countMask8(w > m.ZERO8);
+            if (lane_hits > 0) {
+                hits += lane_hits;
+                sum_px += vx * w;
+                sum_py += vy * w;
+                sum_pz += vz * w;
+                sum_nx += load8(nx, i) * w;
+                sum_ny += load8(ny, i) * w;
+                sum_nz += load8(nz, i) * w;
+                sum_w += w;
+            }
         }
     }
 
@@ -243,17 +244,18 @@ pub export fn dm_zig_sculpt_draw(
         const ry = vy - cyv;
         const rz = vz - czv;
         const d2 = rx * rx + ry * ry + rz * rz;
-        const f = m.evalFalloff8(d2, inv_r2, falloff_curve) * loadMaskFactor8(mask, i);
-        const hits: @Vector(LANE, u32) = @select(u32, f > m.ZERO8, @as(@Vector(LANE, u32), @splat(1)), @as(@Vector(LANE, u32), @splat(0)));
-        const h = @reduce(.Add, hits);
-        if (h > 0) {
-            modified += h;
-            vx += dx_scale * f;
-            vy += dy_scale * f;
-            vz += dz_scale * f;
-            store8(px, i, vx);
-            store8(py, i, vy);
-            store8(pz, i, vz);
+        if (@as(u8, @bitCast(d2 * inv_r2 < m.ONE8)) != 0) {
+            const f = m.evalFalloff8(d2, inv_r2, falloff_curve) * loadMaskFactor8(mask, i);
+            const h = m.countMask8(f > m.ZERO8);
+            if (h > 0) {
+                modified += h;
+                vx += dx_scale * f;
+                vy += dy_scale * f;
+                vz += dz_scale * f;
+                store8(px, i, vx);
+                store8(py, i, vy);
+                store8(pz, i, vz);
+            }
         }
         min_xv = @min(min_xv, vx);
         min_yv = @min(min_yv, vy);
@@ -333,18 +335,20 @@ pub export fn dm_zig_sculpt_inflate(
         const rx = vx - cxv;
         const ry = vy - cyv;
         const rz = vz - czv;
-        const f = m.evalFalloff8(rx * rx + ry * ry + rz * rz, inv_r2, falloff_curve) * loadMaskFactor8(mask, i);
-        const hits: @Vector(LANE, u32) = @select(u32, f > m.ZERO8, @as(@Vector(LANE, u32), @splat(1)), @as(@Vector(LANE, u32), @splat(0)));
-        const h = @reduce(.Add, hits);
-        if (h > 0) {
-            modified += h;
-            const s = f * str_v;
-            vx += load8(nx, i) * s;
-            vy += load8(ny, i) * s;
-            vz += load8(nz, i) * s;
-            store8(px, i, vx);
-            store8(py, i, vy);
-            store8(pz, i, vz);
+        const d2 = rx * rx + ry * ry + rz * rz;
+        if (@as(u8, @bitCast(d2 * inv_r2 < m.ONE8)) != 0) {
+            const f = m.evalFalloff8(d2, inv_r2, falloff_curve) * loadMaskFactor8(mask, i);
+            const h = m.countMask8(f > m.ZERO8);
+            if (h > 0) {
+                modified += h;
+                const s = f * str_v;
+                vx += load8(nx, i) * s;
+                vy += load8(ny, i) * s;
+                vz += load8(nz, i) * s;
+                store8(px, i, vx);
+                store8(py, i, vy);
+                store8(pz, i, vz);
+            }
         }
         min_xv = @min(min_xv, vx);
         min_yv = @min(min_yv, vy);
@@ -435,24 +439,26 @@ pub export fn dm_zig_sculpt_plane(
         const rx = vx - cxv;
         const ry = vy - cyv;
         const rz = vz - czv;
-        const f = m.evalFalloff8(rx * rx + ry * ry + rz * rz, inv_r2, falloff_curve) * loadMaskFactor8(mask, i);
-        const hits: @Vector(LANE, u32) = @select(u32, f > m.ZERO8, @as(@Vector(LANE, u32), @splat(1)), @as(@Vector(LANE, u32), @splat(0)));
-        const h = @reduce(.Add, hits);
-        if (h > 0) {
-            const signed_dist = (vx - p0x) * pnx + (vy - p0y) * pny + (vz - p0z) * pnz;
-            const active_dist: V8 = switch (mode) {
-                1 => @max(m.ZERO8, signed_dist), // Scrape: push down only what's above plane
-                2 => @min(m.ZERO8, signed_dist), // Fill: pull up only what's below plane
-                else => signed_dist, // Flatten / Clay: pull toward plane
-            };
-            const disp = -active_dist * f * str_v;
-            vx += pnx * disp;
-            vy += pny * disp;
-            vz += pnz * disp;
-            store8(px, i, vx);
-            store8(py, i, vy);
-            store8(pz, i, vz);
-            modified += h;
+        const d2 = rx * rx + ry * ry + rz * rz;
+        if (@as(u8, @bitCast(d2 * inv_r2 < m.ONE8)) != 0) {
+            const f = m.evalFalloff8(d2, inv_r2, falloff_curve) * loadMaskFactor8(mask, i);
+            const h = m.countMask8(f > m.ZERO8);
+            if (h > 0) {
+                const signed_dist = (vx - p0x) * pnx + (vy - p0y) * pny + (vz - p0z) * pnz;
+                const active_dist: V8 = switch (mode) {
+                    1 => @max(m.ZERO8, signed_dist), // Scrape: push down only what's above plane
+                    2 => @min(m.ZERO8, signed_dist), // Fill: pull up only what's below plane
+                    else => signed_dist, // Flatten / Clay: pull toward plane
+                };
+                const disp = -active_dist * f * str_v;
+                vx += pnx * disp;
+                vy += pny * disp;
+                vz += pnz * disp;
+                store8(px, i, vx);
+                store8(py, i, vy);
+                store8(pz, i, vz);
+                modified += h;
+            }
         }
         min_xv = @min(min_xv, vx);
         min_yv = @min(min_yv, vy);
@@ -544,17 +550,22 @@ pub export fn dm_zig_sculpt_grab(
         const rx = ox - cxv;
         const ry = oy - cyv;
         const rz = oz - czv;
-        const f = m.evalFalloff8(rx * rx + ry * ry + rz * rz, inv_r2, falloff_curve) * loadMaskFactor8(mask, i);
-        const hits: @Vector(LANE, u32) = @select(u32, f > m.ZERO8, @as(@Vector(LANE, u32), @splat(1)), @as(@Vector(LANE, u32), @splat(0)));
-        const h = @reduce(.Add, hits);
-        const vx = ox + dxv * f;
-        const vy = oy + dyv * f;
-        const vz = oz + dzv * f;
-        if (h > 0) {
-            modified += h;
-            store8(px, i, vx);
-            store8(py, i, vy);
-            store8(pz, i, vz);
+        const d2 = rx * rx + ry * ry + rz * rz;
+        var vx = ox;
+        var vy = oy;
+        var vz = oz;
+        if (@as(u8, @bitCast(d2 * inv_r2 < m.ONE8)) != 0) {
+            const f = m.evalFalloff8(d2, inv_r2, falloff_curve) * loadMaskFactor8(mask, i);
+            const h = m.countMask8(f > m.ZERO8);
+            if (h > 0) {
+                vx = ox + dxv * f;
+                vy = oy + dyv * f;
+                vz = oz + dzv * f;
+                modified += h;
+                store8(px, i, vx);
+                store8(py, i, vy);
+                store8(pz, i, vz);
+            }
         }
         min_xv = @min(min_xv, vx);
         min_yv = @min(min_yv, vy);
@@ -651,19 +662,21 @@ pub export fn dm_zig_sculpt_layer(
         const rx = ox - cxv;
         const ry = oy - cyv;
         const rz = oz - czv;
-        const f = m.evalFalloff8(rx * rx + ry * ry + rz * rz, inv_r2, falloff_curve) * loadMaskFactor8(mask, i);
-        const missing = hv * f - ((vx - ox) * dxv + (vy - oy) * dyv + (vz - oz) * dzv);
-        const push = @select(f32, f > m.ZERO8, sidev * @max(m.ZERO8, sidev * missing), m.ZERO8);
-        const hits: @Vector(LANE, u32) = @select(u32, push != m.ZERO8, @as(@Vector(LANE, u32), @splat(1)), @as(@Vector(LANE, u32), @splat(0)));
-        const h = @reduce(.Add, hits);
-        if (h > 0) {
-            modified += h;
-            vx += dxv * push;
-            vy += dyv * push;
-            vz += dzv * push;
-            store8(px, i, vx);
-            store8(py, i, vy);
-            store8(pz, i, vz);
+        const d2 = rx * rx + ry * ry + rz * rz;
+        if (@as(u8, @bitCast(d2 * inv_r2 < m.ONE8)) != 0) {
+            const f = m.evalFalloff8(d2, inv_r2, falloff_curve) * loadMaskFactor8(mask, i);
+            const missing = hv * f - ((vx - ox) * dxv + (vy - oy) * dyv + (vz - oz) * dzv);
+            const push = @select(f32, f > m.ZERO8, sidev * @max(m.ZERO8, sidev * missing), m.ZERO8);
+            const h = m.countMask8(push != m.ZERO8);
+            if (h > 0) {
+                modified += h;
+                vx += dxv * push;
+                vy += dyv * push;
+                vz += dzv * push;
+                store8(px, i, vx);
+                store8(py, i, vy);
+                store8(pz, i, vz);
+            }
         }
         min_xv = @min(min_xv, vx);
         min_yv = @min(min_yv, vy);
@@ -743,18 +756,20 @@ pub export fn dm_zig_sculpt_pinch_crease(
         const rx = cxv - vx;
         const ry = cyv - vy;
         const rz = czv - vz;
-        const f = m.evalFalloff8(rx * rx + ry * ry + rz * rz, inv_r2, falloff_curve) * loadMaskFactor8(mask, i);
-        const hits: @Vector(LANE, u32) = @select(u32, f > m.ZERO8, @as(@Vector(LANE, u32), @splat(1)), @as(@Vector(LANE, u32), @splat(0)));
-        const h = @reduce(.Add, hits);
-        if (h > 0) {
-            modified += h;
-            const pf = f * pstr;
-            vx += rx * pf + ndx * f;
-            vy += ry * pf + ndy * f;
-            vz += rz * pf + ndz * f;
-            store8(px, i, vx);
-            store8(py, i, vy);
-            store8(pz, i, vz);
+        const d2 = rx * rx + ry * ry + rz * rz;
+        if (@as(u8, @bitCast(d2 * inv_r2 < m.ONE8)) != 0) {
+            const f = m.evalFalloff8(d2, inv_r2, falloff_curve) * loadMaskFactor8(mask, i);
+            const h = m.countMask8(f > m.ZERO8);
+            if (h > 0) {
+                modified += h;
+                const pf = f * pstr;
+                vx += rx * pf + ndx * f;
+                vy += ry * pf + ndy * f;
+                vz += rz * pf + ndz * f;
+                store8(px, i, vx);
+                store8(py, i, vy);
+                store8(pz, i, vz);
+            }
         }
         min_xv = @min(min_xv, vx);
         min_yv = @min(min_yv, vy);
@@ -816,11 +831,82 @@ pub export fn dm_zig_sculpt_smooth_range(
     falloff_curve: u32,
 ) callconv(.c) AabbResult {
     const inf: f32 = 3.402823466e+38;
-    var res = AabbResult{ .min_x = inf, .min_y = inf, .min_z = inf, .max_x = -inf, .max_y = -inf, .max_z = -inf, .modified_count = 0, ._pad = 0 };
+    var min_xv: V8 = @splat(inf);
+    var min_yv: V8 = @splat(inf);
+    var min_zv: V8 = @splat(inf);
+    var max_xv: V8 = @splat(-inf);
+    var max_yv: V8 = @splat(-inf);
+    var max_zv: V8 = @splat(-inf);
     const inv_r2 = if (radius_sq > 1e-20) 1.0 / radius_sq else 0.0;
     const str = @min(1.0, @max(0.0, strength));
+    const cxv: V8 = @splat(cx);
+    const cyv: V8 = @splat(cy);
+    const czv: V8 = @splat(cz);
+    const inv_r2v: V8 = @splat(inv_r2);
 
+    var modified: u32 = 0;
     var local: usize = 0;
+    while (local + LANE <= count) : (local += LANE) {
+        const v_base = start + local;
+        var vx = load8(src_px, v_base);
+        var vy = load8(src_py, v_base);
+        var vz = load8(src_pz, v_base);
+        store8(dst_px, local, vx);
+        store8(dst_py, local, vy);
+        store8(dst_pz, local, vz);
+        const rx = vx - cxv;
+        const ry = vy - cyv;
+        const rz = vz - czv;
+        var inside_bits: u8 = @bitCast((rx * rx + ry * ry + rz * rz) * inv_r2v < m.ONE8);
+        if (inside_bits != 0) {
+            while (inside_bits != 0) {
+                const lane = @ctz(inside_bits);
+                inside_bits &= inside_bits - 1;
+                const v = v_base + lane;
+                const sx = src_px[v];
+                const sy = src_py[v];
+                const sz = src_pz[v];
+                const lrx = sx - cx;
+                const lry = sy - cy;
+                const lrz = sz - cz;
+                const f = m.evalFalloffScalar(lrx * lrx + lry * lry + lrz * lrz, inv_r2, falloff_curve) * loadMaskFactorScalar(mask, v);
+                if (f > 0.0) {
+                    const beg = adj_offsets[v];
+                    const end = adj_offsets[v + 1];
+                    const deg = end - beg;
+                    if (deg > 0) {
+                        var ax: f32 = 0.0;
+                        var ay: f32 = 0.0;
+                        var az: f32 = 0.0;
+                        var k: u32 = beg;
+                        while (k < end) : (k += 1) {
+                            const nb = adj_neighbors[k];
+                            ax += src_px[nb];
+                            ay += src_py[nb];
+                            az += src_pz[nb];
+                        }
+                        const inv_deg = 1.0 / @as(f32, @floatFromInt(deg));
+                        const t = f * str;
+                        dst_px[local + lane] = sx + (ax * inv_deg - sx) * t;
+                        dst_py[local + lane] = sy + (ay * inv_deg - sy) * t;
+                        dst_pz[local + lane] = sz + (az * inv_deg - sz) * t;
+                        modified += 1;
+                    }
+                }
+            }
+            vx = load8(dst_px, local);
+            vy = load8(dst_py, local);
+            vz = load8(dst_pz, local);
+        }
+        min_xv = @min(min_xv, vx);
+        min_yv = @min(min_yv, vy);
+        min_zv = @min(min_zv, vz);
+        max_xv = @max(max_xv, vx);
+        max_yv = @max(max_yv, vy);
+        max_zv = @max(max_zv, vz);
+    }
+
+    var res = finishAabb(min_xv, min_yv, min_zv, max_xv, max_yv, max_zv, modified);
     while (local < count) : (local += 1) {
         const v = start + local;
         var vx = src_px[v];
@@ -889,11 +975,101 @@ pub export fn dm_zig_sculpt_smooth_vert_tris(
     falloff_curve: u32,
 ) callconv(.c) AabbResult {
     const inf: f32 = 3.402823466e+38;
-    var res = AabbResult{ .min_x = inf, .min_y = inf, .min_z = inf, .max_x = -inf, .max_y = -inf, .max_z = -inf, .modified_count = 0, ._pad = 0 };
+    var min_xv: V8 = @splat(inf);
+    var min_yv: V8 = @splat(inf);
+    var min_zv: V8 = @splat(inf);
+    var max_xv: V8 = @splat(-inf);
+    var max_yv: V8 = @splat(-inf);
+    var max_zv: V8 = @splat(-inf);
     const inv_r2 = if (radius_sq > 1e-20) 1.0 / radius_sq else 0.0;
     const str = @min(1.0, @max(0.0, strength));
+    const cxv: V8 = @splat(cx);
+    const cyv: V8 = @splat(cy);
+    const czv: V8 = @splat(cz);
+    const inv_r2v: V8 = @splat(inv_r2);
 
+    var modified: u32 = 0;
     var local: usize = 0;
+    while (local + LANE <= count) : (local += LANE) {
+        const v_base = start + local;
+        var vx = load8(src_px, v_base);
+        var vy = load8(src_py, v_base);
+        var vz = load8(src_pz, v_base);
+        store8(dst_px, local, vx);
+        store8(dst_py, local, vy);
+        store8(dst_pz, local, vz);
+        const rx = vx - cxv;
+        const ry = vy - cyv;
+        const rz = vz - czv;
+        var inside_bits: u8 = @bitCast((rx * rx + ry * ry + rz * rz) * inv_r2v < m.ONE8);
+        if (inside_bits != 0) {
+            while (inside_bits != 0) {
+                const lane = @ctz(inside_bits);
+                inside_bits &= inside_bits - 1;
+                const v = v_base + lane;
+                const sx = src_px[v];
+                const sy = src_py[v];
+                const sz = src_pz[v];
+                const lrx = sx - cx;
+                const lry = sy - cy;
+                const lrz = sz - cz;
+                const f = m.evalFalloffScalar(lrx * lrx + lry * lry + lrz * lrz, inv_r2, falloff_curve) * loadMaskFactorScalar(mask, v);
+                if (f > 0.0) {
+                    const beg = vert_tri_offsets[v];
+                    const end = vert_tri_offsets[v + 1];
+                    const vu: u32 = @intCast(v);
+                    var ax: f32 = 0.0;
+                    var ay: f32 = 0.0;
+                    var az: f32 = 0.0;
+                    var nb_count: u32 = 0;
+                    var k: u32 = beg;
+                    while (k < end) : (k += 1) {
+                        const base = @as(usize, vert_tris[k]) * 3;
+                        const a = tri_indices[base];
+                        const b = tri_indices[base + 1];
+                        const c = tri_indices[base + 2];
+                        if (a != vu) {
+                            ax += src_px[a];
+                            ay += src_py[a];
+                            az += src_pz[a];
+                            nb_count += 1;
+                        }
+                        if (b != vu) {
+                            ax += src_px[b];
+                            ay += src_py[b];
+                            az += src_pz[b];
+                            nb_count += 1;
+                        }
+                        if (c != vu) {
+                            ax += src_px[c];
+                            ay += src_py[c];
+                            az += src_pz[c];
+                            nb_count += 1;
+                        }
+                    }
+                    if (nb_count > 0) {
+                        const inv_deg = 1.0 / @as(f32, @floatFromInt(nb_count));
+                        const t = f * str;
+                        dst_px[local + lane] = sx + (ax * inv_deg - sx) * t;
+                        dst_py[local + lane] = sy + (ay * inv_deg - sy) * t;
+                        dst_pz[local + lane] = sz + (az * inv_deg - sz) * t;
+                        modified += 1;
+                    }
+                }
+            }
+            vx = load8(dst_px, local);
+            vy = load8(dst_py, local);
+            vz = load8(dst_pz, local);
+        }
+        min_xv = @min(min_xv, vx);
+        min_yv = @min(min_yv, vy);
+        min_zv = @min(min_zv, vz);
+        max_xv = @max(max_xv, vx);
+        max_yv = @max(max_yv, vy);
+        max_zv = @max(max_zv, vz);
+    }
+
+    var res = finishAabb(min_xv, min_yv, min_zv, max_xv, max_yv, max_zv, modified);
     while (local < count) : (local += 1) {
         const v = start + local;
         var vx = src_px[v];
@@ -987,15 +1163,17 @@ pub export fn dm_zig_paint_scalar_range(
         const rx = load8(px, i) - cxv;
         const ry = load8(py, i) - cyv;
         const rz = load8(pz, i) - czv;
-        const f = m.evalFalloff8(rx * rx + ry * ry + rz * rz, inv_r2, falloff_curve);
-        const hits: @Vector(LANE, u32) = @select(u32, f > m.ZERO8, @as(@Vector(LANE, u32), @splat(1)), @as(@Vector(LANE, u32), @splat(0)));
-        const h = @reduce(.Add, hits);
-        if (h > 0) {
-            modified += h;
-            const cur = load8(values, i);
-            const alpha = f * str_v;
-            const next = @max(m.ZERO8, @min(m.ONE8, cur + (tgt - cur) * alpha));
-            store8(values, i, next);
+        const d2 = rx * rx + ry * ry + rz * rz;
+        if (@as(u8, @bitCast(d2 * inv_r2 < m.ONE8)) != 0) {
+            const f = m.evalFalloff8(d2, inv_r2, falloff_curve);
+            const h = m.countMask8(f > m.ZERO8);
+            if (h > 0) {
+                modified += h;
+                const cur = load8(values, i);
+                const alpha = f * str_v;
+                const next = @max(m.ZERO8, @min(m.ONE8, cur + (tgt - cur) * alpha));
+                store8(values, i, next);
+            }
         }
     }
 
@@ -1080,8 +1258,7 @@ pub export fn dm_zig_sculpt_elastic(
         const rz = oz - czv;
         const r2 = rx * rx + ry * ry + rz * rz;
         const inside = r2 < cut_v;
-        const hits: @Vector(LANE, u32) = @select(u32, inside, @as(@Vector(LANE, u32), @splat(1)), @as(@Vector(LANE, u32), @splat(0)));
-        const h = @reduce(.Add, hits);
+        const h = m.countMask8(inside);
         var vx = ox;
         var vy = oy;
         var vz = oz;
@@ -1191,25 +1368,27 @@ pub export fn dm_zig_sculpt_twist(
         const rx = vx - cxv;
         const ry = vy - cyv;
         const rz = vz - czv;
-        const f = m.evalFalloff8(rx * rx + ry * ry + rz * rz, inv_r2, falloff_curve) * loadMaskFactor8(mask, i);
-        const hits: @Vector(LANE, u32) = @select(u32, f > m.ZERO8, @as(@Vector(LANE, u32), @splat(1)), @as(@Vector(LANE, u32), @splat(0)));
-        const h = @reduce(.Add, hits);
-        if (h > 0) {
-            modified += h;
-            const theta = f * ang_v;
-            const c = @cos(theta);
-            const s = @sin(theta);
-            const omc = m.ONE8 - c;
-            const dot = axv * rx + ayv * ry + azv * rz;
-            const crx = ayv * rz - azv * ry;
-            const cry = azv * rx - axv * rz;
-            const crz = axv * ry - ayv * rx;
-            vx = cxv + rx * c + crx * s + axv * (dot * omc);
-            vy = cyv + ry * c + cry * s + ayv * (dot * omc);
-            vz = czv + rz * c + crz * s + azv * (dot * omc);
-            store8(px, i, vx);
-            store8(py, i, vy);
-            store8(pz, i, vz);
+        const d2 = rx * rx + ry * ry + rz * rz;
+        if (@as(u8, @bitCast(d2 * inv_r2 < m.ONE8)) != 0) {
+            const f = m.evalFalloff8(d2, inv_r2, falloff_curve) * loadMaskFactor8(mask, i);
+            const h = m.countMask8(f > m.ZERO8);
+            if (h > 0) {
+                modified += h;
+                const theta = f * ang_v;
+                const c = @cos(theta);
+                const s = @sin(theta);
+                const omc = m.ONE8 - c;
+                const dot = axv * rx + ayv * ry + azv * rz;
+                const crx = ayv * rz - azv * ry;
+                const cry = azv * rx - axv * rz;
+                const crz = axv * ry - ayv * rx;
+                vx = cxv + rx * c + crx * s + axv * (dot * omc);
+                vy = cyv + ry * c + cry * s + ayv * (dot * omc);
+                vz = czv + rz * c + crz * s + azv * (dot * omc);
+                store8(px, i, vx);
+                store8(py, i, vy);
+                store8(pz, i, vz);
+            }
         }
         min_xv = @min(min_xv, vx);
         min_yv = @min(min_yv, vy);
@@ -1282,11 +1461,93 @@ pub export fn dm_zig_sculpt_slide_relax(
     falloff_curve: u32,
 ) callconv(.c) AabbResult {
     const inf: f32 = 3.402823466e+38;
-    var res = AabbResult{ .min_x = inf, .min_y = inf, .min_z = inf, .max_x = -inf, .max_y = -inf, .max_z = -inf, .modified_count = 0, ._pad = 0 };
+    var min_xv: V8 = @splat(inf);
+    var min_yv: V8 = @splat(inf);
+    var min_zv: V8 = @splat(inf);
+    var max_xv: V8 = @splat(-inf);
+    var max_yv: V8 = @splat(-inf);
+    var max_zv: V8 = @splat(-inf);
     const inv_r2 = if (radius_sq > 1e-20) 1.0 / radius_sq else 0.0;
     const str = @min(1.0, @max(0.0, strength));
+    const cxv: V8 = @splat(cx);
+    const cyv: V8 = @splat(cy);
+    const czv: V8 = @splat(cz);
+    const inv_r2v: V8 = @splat(inv_r2);
 
+    var modified: u32 = 0;
     var local: usize = 0;
+    while (local + LANE <= count) : (local += LANE) {
+        const v_base = start + local;
+        var vx = load8(src_px, v_base);
+        var vy = load8(src_py, v_base);
+        var vz = load8(src_pz, v_base);
+        store8(dst_px, local, vx);
+        store8(dst_py, local, vy);
+        store8(dst_pz, local, vz);
+        const rx = vx - cxv;
+        const ry = vy - cyv;
+        const rz = vz - czv;
+        var inside_bits: u8 = @bitCast((rx * rx + ry * ry + rz * rz) * inv_r2v < m.ONE8);
+        if (inside_bits != 0) {
+            while (inside_bits != 0) {
+                const lane = @ctz(inside_bits);
+                inside_bits &= inside_bits - 1;
+                const v = v_base + lane;
+                const sx = src_px[v];
+                const sy = src_py[v];
+                const sz = src_pz[v];
+                const lrx = sx - cx;
+                const lry = sy - cy;
+                const lrz = sz - cz;
+                const f = m.evalFalloffScalar(lrx * lrx + lry * lry + lrz * lrz, inv_r2, falloff_curve) * loadMaskFactorScalar(mask, v);
+                if (f > 0.0) {
+                    const beg = vert_tri_offsets[v];
+                    const end = vert_tri_offsets[v + 1];
+                    const vu: u32 = @intCast(v);
+                    var ax: f32 = 0.0;
+                    var ay: f32 = 0.0;
+                    var az: f32 = 0.0;
+                    var nb_count: u32 = 0;
+                    var k: u32 = beg;
+                    while (k < end) : (k += 1) {
+                        const base = @as(usize, vert_tris[k]) * 3;
+                        const a = tri_indices[base];
+                        const b = tri_indices[base + 1];
+                        const c = tri_indices[base + 2];
+                        if (a != vu) { ax += src_px[a]; ay += src_py[a]; az += src_pz[a]; nb_count += 1; }
+                        if (b != vu) { ax += src_px[b]; ay += src_py[b]; az += src_pz[b]; nb_count += 1; }
+                        if (c != vu) { ax += src_px[c]; ay += src_py[c]; az += src_pz[c]; nb_count += 1; }
+                    }
+                    if (nb_count > 0) {
+                        const inv_deg = 1.0 / @as(f32, @floatFromInt(nb_count));
+                        const lx = ax * inv_deg - sx;
+                        const ly = ay * inv_deg - sy;
+                        const lz = az * inv_deg - sz;
+                        const vnx = src_nx[v];
+                        const vny = src_ny[v];
+                        const vnz = src_nz[v];
+                        const ldn = lx * vnx + ly * vny + lz * vnz;
+                        const t = f * str;
+                        dst_px[local + lane] = sx + (lx - ldn * vnx) * t;
+                        dst_py[local + lane] = sy + (ly - ldn * vny) * t;
+                        dst_pz[local + lane] = sz + (lz - ldn * vnz) * t;
+                        modified += 1;
+                    }
+                }
+            }
+            vx = load8(dst_px, local);
+            vy = load8(dst_py, local);
+            vz = load8(dst_pz, local);
+        }
+        min_xv = @min(min_xv, vx);
+        min_yv = @min(min_yv, vy);
+        min_zv = @min(min_zv, vz);
+        max_xv = @max(max_xv, vx);
+        max_yv = @max(max_yv, vy);
+        max_zv = @max(max_zv, vz);
+    }
+
+    var res = finishAabb(min_xv, min_yv, min_zv, max_xv, max_yv, max_zv, modified);
     while (local < count) : (local += 1) {
         const v = start + local;
         var vx = src_px[v];
@@ -1371,14 +1632,83 @@ pub export fn dm_zig_sculpt_draw_textured(
     tex_h: u32,
 ) callconv(.c) AabbResult {
     const inf: f32 = 3.402823466e+38;
-    var res = AabbResult{ .min_x = inf, .min_y = inf, .min_z = inf, .max_x = -inf, .max_y = -inf, .max_z = -inf, .modified_count = 0, ._pad = 0 };
+    var min_xv: V8 = @splat(inf);
+    var min_yv: V8 = @splat(inf);
+    var min_zv: V8 = @splat(inf);
+    var max_xv: V8 = @splat(-inf);
+    var max_yv: V8 = @splat(-inf);
+    var max_zv: V8 = @splat(-inf);
     const r2 = radius * radius;
     const inv_r2 = if (r2 > 1e-20) 1.0 / r2 else 0.0;
     const inv_2r = if (radius > 1e-10) 0.5 / radius else 0.0;
     const wf = @as(f32, @floatFromInt(tex_w - 1));
     const hf = @as(f32, @floatFromInt(tex_h - 1));
+    const cxv: V8 = @splat(cx);
+    const cyv: V8 = @splat(cy);
+    const czv: V8 = @splat(cz);
+    const inv_r2v: V8 = @splat(inv_r2);
+    const w_usize = @as(usize, tex_w);
 
+    var modified: u32 = 0;
     var i: usize = 0;
+    while (i + LANE <= count) : (i += LANE) {
+        var vx = load8(px, i);
+        var vy = load8(py, i);
+        var vz = load8(pz, i);
+        const rx = vx - cxv;
+        const ry = vy - cyv;
+        const rz = vz - czv;
+        var inside_bits: u8 = @bitCast((rx * rx + ry * ry + rz * rz) * inv_r2v < m.ONE8);
+        if (inside_bits != 0) {
+            while (inside_bits != 0) {
+                const lane = @ctz(inside_bits);
+                inside_bits &= inside_bits - 1;
+                const idx = i + lane;
+                const sx = px[idx];
+                const sy = py[idx];
+                const sz = pz[idx];
+                const lrx = sx - cx;
+                const lry = sy - cy;
+                const lrz = sz - cz;
+                const f = m.evalFalloffScalar(lrx * lrx + lry * lry + lrz * lrz, inv_r2, falloff_curve) * loadMaskFactorScalar(mask, idx);
+                if (f > 0.0) {
+                    const u = @max(0.0, @min(1.0, (lrx * tan_x + lry * tan_y + lrz * tan_z) * inv_2r + 0.5));
+                    const v = @max(0.0, @min(1.0, (lrx * bit_x + lry * bit_y + lrz * bit_z) * inv_2r + 0.5));
+                    const fx = u * wf;
+                    const fy = v * hf;
+                    const x0: u32 = @intFromFloat(fx);
+                    const y0: u32 = @intFromFloat(fy);
+                    const x1 = @min(x0 + 1, tex_w - 1);
+                    const y1 = @min(y0 + 1, tex_h - 1);
+                    const tx = fx - @as(f32, @floatFromInt(x0));
+                    const ty = fy - @as(f32, @floatFromInt(y0));
+                    const a00 = alpha_tex[@as(usize, y0) * w_usize + x0];
+                    const a10 = alpha_tex[@as(usize, y0) * w_usize + x1];
+                    const a01 = alpha_tex[@as(usize, y1) * w_usize + x0];
+                    const a11 = alpha_tex[@as(usize, y1) * w_usize + x1];
+                    const sample = (a00 * (1.0 - tx) + a10 * tx) * (1.0 - ty) + (a01 * (1.0 - tx) + a11 * tx) * ty;
+                    const s = strength * f * sample;
+                    if (s != 0.0) {
+                        px[idx] = sx + dir_x * s;
+                        py[idx] = sy + dir_y * s;
+                        pz[idx] = sz + dir_z * s;
+                        modified += 1;
+                    }
+                }
+            }
+            vx = load8(px, i);
+            vy = load8(py, i);
+            vz = load8(pz, i);
+        }
+        min_xv = @min(min_xv, vx);
+        min_yv = @min(min_yv, vy);
+        min_zv = @min(min_zv, vz);
+        max_xv = @max(max_xv, vx);
+        max_yv = @max(max_yv, vy);
+        max_zv = @max(max_zv, vz);
+    }
+
+    var res = finishAabb(min_xv, min_yv, min_zv, max_xv, max_yv, max_zv, modified);
     while (i < count) : (i += 1) {
         var vx = px[i];
         var vy = py[i];
@@ -1398,7 +1728,6 @@ pub export fn dm_zig_sculpt_draw_textured(
             const y1 = @min(y0 + 1, tex_h - 1);
             const tx = fx - @as(f32, @floatFromInt(x0));
             const ty = fy - @as(f32, @floatFromInt(y0));
-            const w_usize = @as(usize, tex_w);
             const a00 = alpha_tex[@as(usize, y0) * w_usize + x0];
             const a10 = alpha_tex[@as(usize, y0) * w_usize + x1];
             const a01 = alpha_tex[@as(usize, y1) * w_usize + x0];

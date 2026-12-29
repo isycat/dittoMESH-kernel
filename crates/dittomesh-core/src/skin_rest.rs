@@ -120,6 +120,15 @@ impl SkinData {
             for chunk in first..last {
                 let start = chunk * CHUNK;
                 let end = (start + CHUNK).min(count);
+                if same_vertices
+                    && (start..end).all(|v| {
+                        here[0][v] == posed.at[0][v]
+                            && here[1][v] == posed.at[1][v]
+                            && here[2][v] == posed.at[2][v]
+                    })
+                {
+                    continue;
+                }
                 if let Some(bones) = &bones {
                     let points = [[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
                     for (point, to) in points.into_iter().zip(&mut carried) {
@@ -148,10 +157,8 @@ impl SkinData {
                 }
             }
         });
-        let mut shape = geom.clone_for_undo();
-        [shape.px, shape.py, shape.pz] = rest;
-        shape.recompute_normals_full();
-        (self.rest_px, self.rest_py, self.rest_pz) = (shape.px, shape.py, shape.pz);
-        (self.rest_nx, self.rest_ny, self.rest_nz) = (shape.nx, shape.ny, shape.nz);
+        let [rx, ry, rz] = rest;
+        geom.recompute_normals_for_positions(&rx, &ry, &rz, &mut self.rest_nx, &mut self.rest_ny, &mut self.rest_nz);
+        (self.rest_px, self.rest_py, self.rest_pz) = (rx, ry, rz);
     }
 }

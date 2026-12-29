@@ -102,6 +102,12 @@ pub struct Pbvh {
     /// Where each vertex went in the sort at hand, `u32::MAX` for the rest. Kept between sorts so
     /// that a sort costs what it moves and not the size of the mesh.
     sort_scratch: Vec<u32>,
+    /// Reusable all-zero vertex bitset scratch (`u64` words) for O(k) dyntopo patching and local sorts.
+    seen_scratch: Vec<u64>,
+    /// Reusable all-zero triangle bitset scratch (`u64` words) for O(k) dyntopo patching and local sorts.
+    tri_scratch: Vec<u64>,
+    /// Reusable `u32::MAX`-filled leaf-index scratch for O(k) local sorts.
+    leaf_place_scratch: Vec<u32>,
     /// How often [`Pbvh::sort_leaves_by_position`] moved vertices, for tests and measurements.
     pub position_sorts: u32,
 }
@@ -261,6 +267,9 @@ impl Pbvh {
         self.nodes.clear();
         self.node_parent.clear();
         self.leaf_to_node.clear();
+        self.seen_scratch.clear();
+        self.tri_scratch.clear();
+        self.leaf_place_scratch.clear();
         self.last_refit_nodes = 0;
 
         if n == 0 {
@@ -688,7 +697,11 @@ impl Pbvh {
         // Every triangle that uses one of these vertices is listed by one of these leaves. One bit
         // each drops the repeats and gives them back in slot order.
         let tc = geom.tri_count();
-        let mut listed = vec![0u64; tc.div_ceil(64)];
+        let mut listed = std::mem::take(&mut self.tri_scratch);
+        let t_words = tc.div_ceil(64);
+        if listed.len() < t_words {
+            listed.resize(t_words, 0);
+        }
         let (mut lowest, mut highest) = (usize::MAX, 0usize);
         for &l in &leaves {
             for &t in self.leaf_tris_slice(l as usize) {
@@ -702,15 +715,16 @@ impl Pbvh {
         }
         let mut tris: Vec<u32> = Vec::new();
         if lowest <= highest {
-            for (w, &word) in listed[lowest..=highest].iter().enumerate() {
-                let mut bits = word;
+            for (w, word) in listed[lowest..=highest].iter_mut().enumerate() {
+                let mut bits = *word;
+                *word = 0;
                 while bits != 0 {
                     tris.push(((lowest + w) * 64 + bits.trailing_zeros() as usize) as u32);
                     bits &= bits - 1;
                 }
             }
         }
-        drop(listed);
+        self.tri_scratch = listed;
 
         geom.permute_vertex_places(&places, &from);
         attrs.permute_vertex_places(&places, &from);
@@ -732,7 +746,17 @@ impl Pbvh {
         // Each of the leaves lists the triangles that now have a vertex in it. A leaf outside them
         // keeps its triangles, since its own vertices stayed, but names the moved vertices anew.
         let ls = self.leaf_size.max(64) as usize;
-        let mut place_of_leaf = vec![u32::MAX; lc];
+        let ls_shift = ls.is_power_of_two().then(|| ls.trailing_zeros());
+        let leaf_of = |v: u32| -> usize {
+            match ls_shift {
+                Some(sh) => (v >> sh) as usize,
+                None => v as usize / ls,
+            }
+        };
+        let mut place_of_leaf = std::mem::take(&mut self.leaf_place_scratch);
+        if place_of_leaf.len() < lc {
+            place_of_leaf.resize(lc, u32::MAX);
+        }
         for (at, &l) in leaves.iter().enumerate() {
             place_of_leaf[l as usize] = at as u32;
         }
@@ -743,7 +767,7 @@ impl Pbvh {
         let mut beside: Vec<u32> = Vec::new();
         for &t in &tris {
             let at = t as usize * 3;
-            let of = [0, 1, 2].map(|k| geom.tri_indices[at + k] as usize / ls);
+            let of = [0, 1, 2].map(|k| leaf_of(geom.tri_indices[at + k]));
             for k in 0..3 {
                 if of[..k].contains(&of[k]) || of[k] >= lc {
                     continue;
@@ -758,6 +782,13 @@ impl Pbvh {
                 }
             }
         }
+        for &l in &leaves {
+            place_of_leaf[l as usize] = u32::MAX;
+        }
+        for &l in &beside {
+            place_of_leaf[l as usize] = u32::MAX;
+        }
+        self.leaf_place_scratch = place_of_leaf;
         for &l in &beside {
             let mut outside = self.leaf_boundary_verts_slice(l as usize).to_vec();
             for v in &mut outside {
@@ -774,7 +805,11 @@ impl Pbvh {
         }
         self.sort_scratch = moved_to;
 
-        let mut noted = vec![0u64; vc.div_ceil(64)];
+        let mut noted = std::mem::take(&mut self.seen_scratch);
+        let v_words = vc.div_ceil(64);
+        if noted.len() < v_words {
+            noted.resize(v_words, 0);
+        }
         for (&l, list) in leaves.iter().zip(lists) {
             let leaf = self.leaves[l as usize];
             let own = leaf.vert_start..leaf.vert_start + leaf.vert_count;
@@ -807,6 +842,7 @@ impl Pbvh {
             self.leaf_tris_override.insert(l, list);
             self.leaf_boundary_override.insert(l, outside);
         }
+        self.seen_scratch = noted;
         self.refit_leaves(&leaves);
         self.patches_since_sort = 0;
         self.position_sorts += 1;
@@ -835,6 +871,11 @@ impl Pbvh {
             return false;
         }
         let ls = self.leaf_size.max(64) as usize;
+        let ls_shift = ls.is_power_of_two().then(|| ls.trailing_zeros());
+        let leaf_of = |v: usize| match ls_shift {
+            Some(sh) => v >> sh,
+            None => v / ls,
+        };
         let final_vc = geom.vertex_count();
         let final_tc = geom.tri_count();
         if final_vc == 0 || final_tc == 0 {
@@ -873,8 +914,8 @@ impl Pbvh {
         if !vert_swaps.is_empty() {
             let mut tail_leaves: Vec<usize> = Vec::new();
             for &(old_last_v, dead_v) in vert_swaps {
-                let ol = (old_last_v as usize) / ls;
-                let dl = (dead_v as usize) / ls;
+                let ol = leaf_of(old_last_v as usize);
+                let dl = leaf_of(dead_v as usize);
                 if ol < old_lc && !tail_leaves.contains(&ol) {
                     tail_leaves.push(ol);
                 }
@@ -921,9 +962,9 @@ impl Pbvh {
             if a >= final_vc || b >= final_vc || c >= final_vc {
                 continue;
             }
-            let la = a / ls;
-            let lb = b / ls;
-            let lc = c / ls;
+            let la = leaf_of(a);
+            let lb = leaf_of(b);
+            let lc = leaf_of(c);
             let tu = t as u32;
             dirty_leaf_set.insert(la);
             add_by_leaf.entry(la).or_default().push(tu);
@@ -987,13 +1028,21 @@ impl Pbvh {
         dirty_leaves.sort_unstable();
 
         // Triangles that moved to another slot, one bit per old slot, so that the common case of a
-        // triangle that stayed costs no hash lookup.
-        let mut moved = vec![0u64; orig_tri_slot.keys().max().map_or(0, |&t| t / 64 + 1)];
+        // triangle that stayed costs no hash lookup. Reuses `tri_scratch` and `seen_scratch` to stay O(k).
+        let mut moved = std::mem::take(&mut self.tri_scratch);
+        let moved_words = orig_tri_slot.keys().max().map_or(0, |&t| t / 64 + 1);
+        if moved.len() < moved_words {
+            moved.resize(moved_words, 0);
+        }
         for &t in orig_tri_slot.keys() {
             moved[t >> 6] |= 1u64 << (t & 63);
         }
         // Vertices already noted as outside the leaf at hand, one bit per vertex, cleared after each leaf.
-        let mut seen = vec![0u64; final_vc.div_ceil(64)];
+        let mut seen = std::mem::take(&mut self.seen_scratch);
+        let seen_words = final_vc.div_ceil(64);
+        if seen.len() < seen_words {
+            seen.resize(seen_words, 0);
+        }
         let mut added_sorted: Vec<u32> = Vec::new();
         let mut kept: Vec<u32> = Vec::new();
 
@@ -1104,6 +1153,12 @@ impl Pbvh {
             self.leaf_tris_override.insert(li_u32, new_tris);
             self.leaf_boundary_override.insert(li_u32, bnd);
         }
+
+        for &t in orig_tri_slot.keys() {
+            moved[t >> 6] = 0;
+        }
+        self.tri_scratch = moved;
+        self.seen_scratch = seen;
 
         if new_lc != old_lc {
             self.rebuild_hierarchy();

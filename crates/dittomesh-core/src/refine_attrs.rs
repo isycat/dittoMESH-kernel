@@ -606,20 +606,28 @@ pub fn append_vertices(attrs: &mut AttributeStore, count_before: usize, from: &[
         return;
     }
     // Taken out while they grow, so that the mesh is not copied for every step of a brush.
-    let bone_columns = [semantic::SKIN_INDICES4, semantic::SKIN_WEIGHTS4].map(|name| (AttrDomain::Vertex, name.to_string()));
-    let mut bones = [attrs.columns.remove(&bone_columns[0]), attrs.columns.remove(&bone_columns[1])];
-    if let [Some(AttrColumn::U16x4(ids)), Some(AttrColumn::Vec4(weights))] = &mut bones
-        && ids.len() == count_before
-        && weights.len() == count_before
+    let bones = if attrs.get(AttrDomain::Vertex, semantic::SKIN_INDICES4).is_some()
+        && attrs.get(AttrDomain::Vertex, semantic::SKIN_WEIGHTS4).is_some()
     {
-        for parts in from {
-            let known = || parts.iter().filter(|&&v| v != NONE);
-            let share = 1.0 / known().count().max(1) as f32;
-            let mixed = mix_bones(known().map(|&v| (ids[v as usize], weights[v as usize], share)));
-            ids.push(mixed.0);
-            weights.push(mixed.1);
+        let keys = [semantic::SKIN_INDICES4, semantic::SKIN_WEIGHTS4].map(|name| (AttrDomain::Vertex, name.to_string()));
+        let mut cols = [attrs.columns.remove(&keys[0]), attrs.columns.remove(&keys[1])];
+        if let [Some(AttrColumn::U16x4(ids)), Some(AttrColumn::Vec4(weights))] = &mut cols
+            && ids.len() == count_before
+            && weights.len() == count_before
+        {
+            let mut scratch: Vec<(u16, f32)> = Vec::with_capacity(16);
+            for parts in from {
+                let known = || parts.iter().filter(|&&v| v != NONE);
+                let share = 1.0 / known().count().max(1) as f32;
+                let mixed = mix_bones_into(known().map(|&v| (ids[v as usize], weights[v as usize], share)), &mut scratch);
+                ids.push(mixed.0);
+                weights.push(mixed.1);
+            }
         }
-    }
+        Some((keys, cols))
+    } else {
+        None
+    };
     for ((domain, _), column) in &mut attrs.columns {
         if *domain != AttrDomain::Vertex || column.len() != count_before {
             continue;
@@ -673,9 +681,11 @@ pub fn append_vertices(attrs: &mut AttributeStore, count_before: usize, from: &[
             }
         }
     }
-    for (key, column) in bone_columns.into_iter().zip(bones) {
-        if let Some(column) = column {
-            attrs.columns.insert(key, column);
+    if let Some((keys, cols)) = bones {
+        for (key, column) in keys.into_iter().zip(cols) {
+            if let Some(column) = column {
+                attrs.columns.insert(key, column);
+            }
         }
     }
 }
