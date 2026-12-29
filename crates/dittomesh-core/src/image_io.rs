@@ -12,7 +12,10 @@
 use std::collections::BTreeMap;
 
 use crate::deflate::{adler32, filter_rows, paeth, zlib_encode};
-use crate::material_graph::{ColorDepth, PbrTextureSet, Tex2D, f16_to_f32, f32_to_f16, linear_to_srgb_lut, srgb_to_linear};
+use crate::material_graph::{
+    ColorDepth, PbrTextureSet, Tex2D, f16_to_f32, f32_to_f16, linear_to_srgb_lut,
+    srgb8_to_linear_lut, srgb16_to_linear_lut, u8_to_linear_lut,
+};
 pub use crate::webp_encode::encode_webp_lossless;
 pub use crate::webp_io::{decode_webp, is_webp};
 
@@ -744,26 +747,12 @@ pub fn decode_png(bytes: &[u8], decode_srgb: bool) -> Result<Tex2D, String> {
     // SAFETY: `[f32; 4]` is Copy; `parallel_for(npix, ...)` below writes every pixel `0..npix` unconditionally.
     unsafe { out_data.set_len(npix); }
     let mut out = Tex2D { width: w, height: h, data: out_data };
-    let lut8: [f32; 256] = std::array::from_fn(|i| {
-        let v = i as f32 * (1.0 / 255.0);
-        if decode_srgb { srgb_to_linear(v) } else { v }
-    });
-    let lut16_srgb: Option<Vec<f32>> = if bit_depth == 16 && decode_srgb && npix >= 16_384 {
-        let mut lut: Vec<f32> = Vec::with_capacity(65_536);
-        // SAFETY: `f32` is Copy; `parallel_for(65_536, ...)` below writes every entry `0..65_536`.
-        unsafe { lut.set_len(65_536); }
-        let lp = lut.as_mut_ptr() as usize;
-        crate::pool::parallel_for(65_536, 4096, |beg, end| unsafe {
-            let dst = lp as *mut f32;
-            for i in beg..end {
-                *dst.add(i) = srgb_to_linear(i as f32 * (1.0 / 65535.0));
-            }
-        });
-        Some(lut)
+    let lut8 = if decode_srgb { srgb8_to_linear_lut() } else { u8_to_linear_lut() };
+    let lut16_ref: Option<&'static [f32; 65536]> = if bit_depth == 16 && decode_srgb {
+        Some(srgb16_to_linear_lut())
     } else {
         None
     };
-    let lut16_ref = lut16_srgb.as_deref();
     let dst_p = out.data.as_mut_ptr() as usize;
     let recon_ref = &recon;
     crate::pool::parallel_for(npix, 4096, |p_beg, p_end| {
@@ -819,8 +808,7 @@ pub fn decode_png(bytes: &[u8], decode_srgb: bool) -> Result<Tex2D, String> {
                 if let Some(lut) = lut16_ref {
                     lut[raw16 as usize]
                 } else {
-                    let v = raw16 as f32 * INV_65535;
-                    if decode_srgb { srgb_to_linear(v) } else { v }
+                    raw16 as f32 * INV_65535
                 }
             };
             match color_type {
@@ -1515,10 +1503,7 @@ pub fn decode_tga(bytes: &[u8], decode_srgb: bool) -> Result<Tex2D, String> {
     // SAFETY: `[f32; 4]` is Copy; `parallel_for(h, ...)` below writes every pixel `0..total_pix`.
     unsafe { data.set_len(total_pix); }
     const INV_255: f32 = 1.0 / 255.0;
-    let lut8: [f32; 256] = std::array::from_fn(|i| {
-        let v = i as f32 * INV_255;
-        if decode_srgb { srgb_to_linear(v) } else { v }
-    });
+    let lut8 = if decode_srgb { srgb8_to_linear_lut() } else { u8_to_linear_lut() };
     let wu = w as usize;
     let hu = h as usize;
     let dst_p = data.as_mut_ptr() as usize;
