@@ -1085,3 +1085,24 @@ fn glb_preserves_utf8_and_json_escaped_material_and_mesh_names() {
     let parsed = JsonParser { b: raw, i: 0, depth: 0 }.parse_val().unwrap();
     assert_eq!(parsed.as_str(), Some("Café 🐰 \u{0008}\u{000C}"));
 }
+
+#[test]
+fn parallel_usda_and_fbx_ascii_export_roundtrip() {
+    // 10,242 verts and 20,480 tris (61,440 corner indices) exercises parallel chunks in both USDA and FBX ASCII.
+    let mesh = crate::primitives::make_icosphere(1.0, 5);
+    let vc = mesh.geom.vertex_count();
+    let tc = mesh.geom.tri_count();
+    assert!(vc >= 8_192 && tc * 3 >= 16_384);
+
+    let usda = export_usda(&mesh, None);
+    let back_usd = import_usda(&usda).unwrap().mesh;
+    assert_eq!(back_usd.geom.vertex_count(), vc);
+    assert_eq!(back_usd.geom.tri_count(), tc);
+    assert_eq!(back_usd.geom.tri_indices, mesh.geom.tri_indices);
+
+    let fbx = export_fbx_ascii(&mesh, None);
+    let back_fbx = import_fbx_ascii(&fbx).unwrap().mesh;
+    assert_eq!(back_fbx.geom.vertex_count(), vc);
+    assert_eq!(back_fbx.geom.tri_count(), tc);
+    assert_eq!(back_fbx.geom.tri_indices, mesh.geom.tri_indices);
+}

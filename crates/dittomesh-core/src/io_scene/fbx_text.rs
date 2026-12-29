@@ -245,21 +245,45 @@ fn write_node(out: &mut String, node: &FbxNode, depth: usize) {
     out.push('\n');
 }
 
-fn write_array<T: std::fmt::Display>(out: &mut String, depth: usize, values: &[T]) -> std::fmt::Result {
+fn write_array<T: std::fmt::Display + Sync>(out: &mut String, depth: usize, values: &[T]) -> std::fmt::Result {
     out.reserve(values.len().saturating_mul(10) + depth * 2 + 16);
     write!(out, "*{} {{\n", values.len())?;
     push_indent(out, depth + 1);
     out.push_str("a: ");
-    for (i, value) in values.iter().enumerate() {
-        // Some readers have a limit on the length of a line.
-        if i > 0 {
-            if i & 31 == 0 {
-                out.push_str(",\n");
-            } else {
-                out.push(',');
+    if values.len() >= 16_384 {
+        // Chunk in multiples of 32 so `i & 31 == 0` line wrapping matches sequential output byte-for-byte.
+        let groups = values.len().div_ceil(32);
+        let bytes = crate::pool::map_parts(groups, 256, |range| {
+            let beg = range.start * 32;
+            let end = (range.end * 32).min(values.len());
+            let mut buf = String::with_capacity((end - beg) * 10);
+            for (offset, value) in values[beg..end].iter().enumerate() {
+                let i = beg + offset;
+                if i > 0 {
+                    if i & 31 == 0 {
+                        buf.push_str(",\n");
+                    } else {
+                        buf.push(',');
+                    }
+                }
+                let _ = write!(buf, "{value}");
             }
+            buf.into_bytes()
+        });
+        // SAFETY: every chunk was written into a valid UTF-8 `String` and concatenated in order.
+        out.push_str(unsafe { std::str::from_utf8_unchecked(&bytes) });
+    } else {
+        for (i, value) in values.iter().enumerate() {
+            // Some readers have a limit on the length of a line.
+            if i > 0 {
+                if i & 31 == 0 {
+                    out.push_str(",\n");
+                } else {
+                    out.push(',');
+                }
+            }
+            write!(out, "{value}")?;
         }
-        write!(out, "{value}")?;
     }
     out.push('\n');
     push_indent(out, depth);

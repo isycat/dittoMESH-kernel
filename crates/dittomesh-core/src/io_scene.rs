@@ -1102,6 +1102,31 @@ fn usd_materials(mesh: &Mesh, taken: &[&str]) -> UsdMaterials {
     out
 }
 
+fn push_usda_list(out: &mut String, count: usize, bytes_per_item: usize, write_item: impl Fn(&mut String, usize) + Sync) {
+    if count >= 8_192 {
+        let bytes = crate::pool::map_parts(count, 4_096, |range| {
+            let mut buf = String::with_capacity((range.end - range.start) * bytes_per_item);
+            for i in range {
+                if i > 0 {
+                    buf.push_str(", ");
+                }
+                write_item(&mut buf, i);
+            }
+            buf.into_bytes()
+        });
+        // SAFETY: every chunk was written into a valid UTF-8 `String` and concatenated in order.
+        out.push_str(unsafe { std::str::from_utf8_unchecked(&bytes) });
+    } else {
+        out.reserve(count * bytes_per_item);
+        for i in 0..count {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            write_item(out, i);
+        }
+    }
+}
+
 /// Exports `Mesh` (plus optional `Skeleton`) as standard **OpenUSD ASCII (`.usda` v1.0)**!
 pub fn export_usda(mesh: &Mesh, skeleton: Option<&Skeleton>) -> String {
     use std::fmt::Write as _;
@@ -1126,29 +1151,36 @@ pub fn export_usda(mesh: &Mesh, skeleton: Option<&Skeleton>) -> String {
     // USD has this only for a whole mesh, and not for a material.
     let _ = writeln!(out, "        uniform bool doubleSided = {}", u8::from(!mesh.hides_all_backs()));
     out.push_str("        int[] faceVertexCounts = [");
-    for t in 0..tc {
-        if t > 0 { out.push_str(", "); }
+    if tc > 0 {
+        const THREES: &str = ", 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3";
+        out.reserve(tc * 3);
         out.push('3');
+        let mut rem = tc - 1;
+        while rem >= 16 {
+            out.push_str(THREES);
+            rem -= 16;
+        }
+        if rem > 0 {
+            out.push_str(&THREES[..rem * 3]);
+        }
     }
     out.push_str("]\n        int[] faceVertexIndices = [");
-    for (i, &idx) in g.tri_indices.iter().enumerate() {
-        if i > 0 { out.push_str(", "); }
-        let _ = write!(out, "{idx}");
-    }
+    push_usda_list(&mut out, g.tri_indices.len(), 8, |buf, i| {
+        let _ = write!(buf, "{}", g.tri_indices[i]);
+    });
     out.push_str("]\n        point3f[] points = [");
-    for v in 0..vc {
-        if v > 0 { out.push_str(", "); }
-        let _ = write!(out, "({}, {}, {})", g.px[v], g.py[v], g.pz[v]);
-    }
+    push_usda_list(&mut out, vc, 32, |buf, v| {
+        let _ = write!(buf, "({}, {}, {})", g.px[v], g.py[v], g.pz[v]);
+    });
     out.push_str("]\n        normal3f[] normals = [");
     let (normals, interpolation) = match shown_normals(mesh) {
         ShownNormals::OfVertices(normals) => (normals, "vertex"),
         ShownNormals::OfCorners(normals) => (normals, "faceVarying"),
     };
-    for (i, n) in normals.iter().enumerate() {
-        if i > 0 { out.push_str(", "); }
-        let _ = write!(out, "({}, {}, {})", n[0], n[1], n[2]);
-    }
+    push_usda_list(&mut out, normals.len(), 32, |buf, i| {
+        let n = normals[i];
+        let _ = write!(buf, "({}, {}, {})", n[0], n[1], n[2]);
+    });
     let _ = write!(out, "] (\n            interpolation = \"{interpolation}\"\n        )\n");
     // Per corner when the mesh has corner UVs: per-vertex UVs cannot hold a seam.
     let owned_st;
@@ -1162,32 +1194,28 @@ pub fn export_usda(mesh: &Mesh, skeleton: Option<&Skeleton>) -> String {
     };
     if let Some((uvs, interpolation)) = st {
         out.push_str("        texCoord2f[] primvars:st = [");
-        for (i, uv) in uvs.iter().enumerate() {
-            if i > 0 { out.push_str(", "); }
-            let _ = write!(out, "({}, {})", uv[0], uv[1]);
-        }
+        push_usda_list(&mut out, uvs.len(), 24, |buf, i| {
+            let uv = uvs[i];
+            let _ = write!(buf, "({}, {})", uv[0], uv[1]);
+        });
         let _ = write!(out, "] (\n            interpolation = \"{interpolation}\"\n        )\n");
     }
     if let Some((bones, weights)) = influences {
         let last = skeleton.map_or(0, |s| s.bones.len() - 1);
         let held = |b: u16, w: f32| if usize::from(b) <= last { (b, w) } else { (0, 0.0) };
         out.push_str("        int[] primvars:skel:jointIndices = [");
-        for v in 0..vc {
-            for k in 0..4 {
-                if v + k > 0 { out.push_str(", "); }
-                let (b, _) = held(bones[v][k], weights[v][k]);
-                let _ = write!(out, "{b}");
-            }
-        }
+        push_usda_list(&mut out, vc * 4, 4, |buf, i| {
+            let (v, k) = (i >> 2, i & 3);
+            let (b, _) = held(bones[v][k], weights[v][k]);
+            let _ = write!(buf, "{b}");
+        });
         out.push_str("] (\n            elementSize = 4\n            interpolation = \"vertex\"\n        )\n");
         out.push_str("        float[] primvars:skel:jointWeights = [");
-        for v in 0..vc {
-            for k in 0..4 {
-                if v + k > 0 { out.push_str(", "); }
-                let (_, w) = held(bones[v][k], weights[v][k]);
-                let _ = write!(out, "{w}");
-            }
-        }
+        push_usda_list(&mut out, vc * 4, 10, |buf, i| {
+            let (v, k) = (i >> 2, i & 3);
+            let (_, w) = held(bones[v][k], weights[v][k]);
+            let _ = write!(buf, "{w}");
+        });
         out.push_str("] (\n            elementSize = 4\n            interpolation = \"vertex\"\n        )\n");
         out.push_str("        matrix4d primvars:skel:geomBindTransform = ((1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0), (0, 0, 0, 1))\n");
         let _ = writeln!(out, "        rel skel:skeleton = </Root/{skeleton_name}>");
