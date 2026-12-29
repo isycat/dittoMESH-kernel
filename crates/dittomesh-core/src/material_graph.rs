@@ -559,11 +559,212 @@ impl<const N: usize> Texture<N> {
 impl Tex2D {
     /// Rows in the opposite order. `Tex2D` keeps V = 0 in the first row, image files keep V = 1 there.
     pub fn flipped_v(&self) -> Self {
-        let mut data = Vec::with_capacity(self.data.len());
-        for row in self.data.chunks_exact(self.width.max(1) as usize).rev() {
-            data.extend_from_slice(row);
+        let w = self.width.max(1) as usize;
+        let rows = self.data.len() / w;
+        let out_len = rows * w;
+        if out_len == 0 {
+            return Self { width: self.width, height: self.height, data: Vec::new() };
         }
+        let mut data = Vec::with_capacity(out_len);
+        // SAFETY: `[f32; 4]` is `Copy` and every row `0..rows` is fully copied below.
+        unsafe { data.set_len(out_len) };
+        let src = self.data.as_ptr() as usize;
+        let dst = data.as_mut_ptr() as usize;
+        let min_rows = (16_384 / w).max(1);
+        parallel_for(rows, min_rows, |beg, end| unsafe {
+            let sp = src as *const [f32; 4];
+            let dp = dst as *mut [f32; 4];
+            for y in beg..end {
+                let sy = rows - 1 - y;
+                std::ptr::copy_nonoverlapping(sp.add(sy * w), dp.add(y * w), w);
+            }
+        });
         Self { width: self.width, height: self.height, data }
+    }
+
+    /// Reverses rows in place without allocating a second texture buffer.
+    pub fn flip_v_in_place(&mut self) {
+        let w = self.width.max(1) as usize;
+        let rows = self.data.len() / w;
+        self.data.truncate(rows * w);
+        let half = rows / 2;
+        if half == 0 {
+            return;
+        }
+        let ptr = self.data.as_mut_ptr() as usize;
+        let min_rows = (8_192 / w).max(1);
+        parallel_for(half, min_rows, |beg, end| unsafe {
+            let p = ptr as *mut [f32; 4];
+            for y in beg..end {
+                let sy = rows - 1 - y;
+                std::ptr::swap_nonoverlapping(p.add(y * w), p.add(sy * w), w);
+            }
+        });
+    }
+
+    /// Packs `kept` channels (`1`, `3`, or `4`) into 8-bit bytes directly, with optional vertical flip and dithering.
+    pub(crate) fn pack_channels_8(&self, flip_v: bool, kept: usize, srgb: bool, dither: bool) -> Vec<u8> {
+        debug_assert!(kept == 1 || kept == 3 || kept == 4);
+        let w = self.width.max(1) as usize;
+        let rows = self.data.len() / w;
+        let n = rows * w;
+        if n == 0 {
+            return Vec::new();
+        }
+        let row_bytes = w * kept;
+        let out_len = rows * row_bytes;
+        let mut out = Vec::with_capacity(out_len);
+        // SAFETY: `u8` is `Copy` and every output row `0..rows` writes all `row_bytes`.
+        unsafe { out.set_len(out_len) };
+        let out_p = out.as_mut_ptr() as usize;
+        let data = &self.data[..n];
+        let min_rows = (4096 / w).max(1);
+
+        if !dither {
+            parallel_for(rows, min_rows, |beg, end| unsafe {
+                let dst = out_p as *mut u8;
+                for y in beg..end {
+                    let sy = if flip_v { rows - 1 - y } else { y };
+                    let src_row = &data[sy * w..(sy + 1) * w];
+                    let mut d = dst.add(y * row_bytes);
+                    match (kept, srgb) {
+                        (1, true) => {
+                            for c in src_row {
+                                *d = (linear_to_srgb_lut(c[0].clamp(0.0, 1.0)) * 255.0 + 0.5) as u8;
+                                d = d.add(1);
+                            }
+                        }
+                        (1, false) => {
+                            for c in src_row {
+                                *d = (c[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                                d = d.add(1);
+                            }
+                        }
+                        (3, true) => {
+                            for c in src_row {
+                                *d = (linear_to_srgb_lut(c[0].clamp(0.0, 1.0)) * 255.0 + 0.5) as u8;
+                                *d.add(1) = (linear_to_srgb_lut(c[1].clamp(0.0, 1.0)) * 255.0 + 0.5) as u8;
+                                *d.add(2) = (linear_to_srgb_lut(c[2].clamp(0.0, 1.0)) * 255.0 + 0.5) as u8;
+                                d = d.add(3);
+                            }
+                        }
+                        (3, false) => {
+                            for c in src_row {
+                                *d = (c[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                                *d.add(1) = (c[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                                *d.add(2) = (c[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                                d = d.add(3);
+                            }
+                        }
+                        (_, true) => {
+                            for c in src_row {
+                                *d = (linear_to_srgb_lut(c[0].clamp(0.0, 1.0)) * 255.0 + 0.5) as u8;
+                                *d.add(1) = (linear_to_srgb_lut(c[1].clamp(0.0, 1.0)) * 255.0 + 0.5) as u8;
+                                *d.add(2) = (linear_to_srgb_lut(c[2].clamp(0.0, 1.0)) * 255.0 + 0.5) as u8;
+                                *d.add(3) = (c[3].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                                d = d.add(4);
+                            }
+                        }
+                        (_, false) => {
+                            for c in src_row {
+                                *d = (c[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                                *d.add(1) = (c[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                                *d.add(2) = (c[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                                *d.add(3) = (c[3].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                                d = d.add(4);
+                            }
+                        }
+                    }
+                }
+            });
+            return out;
+        }
+
+        const EXACT: f32 = 0.02;
+        let first = data[0];
+        let mut even = [true; 3];
+        for c in &data[1..] {
+            if c[0] != first[0] { even[0] = false; }
+            if kept > 1 {
+                if c[1] != first[1] { even[1] = false; }
+                if c[2] != first[2] { even[2] = false; }
+            }
+            if !even[0] && (kept == 1 || (!even[1] && !even[2])) {
+                break;
+            }
+        }
+        parallel_for(rows, min_rows, |beg, end| unsafe {
+            let dst = out_p as *mut u8;
+            for y in beg..end {
+                let sy = if flip_v { rows - 1 - y } else { y };
+                let src_row = &data[sy * w..(sy + 1) * w];
+                let mut d = dst.add(y * row_bytes);
+                let ym = (y as u32).wrapping_mul(668_265_263);
+                for (x, c) in src_row.iter().enumerate() {
+                    let h1 = hash_u32((x as u32).wrapping_mul(374_761_393) ^ ym);
+                    let h2 = hash_u32(h1 ^ 0x9E37_79B9);
+                    let u1 = (h1 & 0xFFFF) as f32 * (1.0 / 65536.0);
+                    let u2 = (h2 & 0xFFFF) as f32 * (1.0 / 65536.0);
+                    let dith = (u1 + u2 - 1.0) * (1.0 / 255.0);
+                    let enc = |k: usize| -> u8 {
+                        let cl = c[k].clamp(0.0, 1.0);
+                        let g = if srgb { linear_to_srgb_lut(cl) } else { cl };
+                        let off = if even[k] || (g * 255.0 - (g * 255.0).round()).abs() < EXACT { 0.0 } else { dith };
+                        ((g + off).clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+                    };
+                    *d = enc(0);
+                    if kept >= 3 {
+                        *d.add(1) = enc(1);
+                        *d.add(2) = enc(2);
+                    }
+                    if kept == 4 {
+                        *d.add(3) = (c[3].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                    }
+                    d = d.add(kept);
+                }
+            }
+        });
+        out
+    }
+
+    /// Packs `kept` channels (`1`, `3`, or `4`) into 16-bit big-endian UNORM bytes directly, with optional vertical flip.
+    pub(crate) fn pack_channels_16be(&self, flip_v: bool, kept: usize, srgb: bool) -> Vec<u8> {
+        debug_assert!(kept == 1 || kept == 3 || kept == 4);
+        let w = self.width.max(1) as usize;
+        let rows = self.data.len() / w;
+        let n = rows * w;
+        if n == 0 {
+            return Vec::new();
+        }
+        let bpp = kept * 2;
+        let row_bytes = w * bpp;
+        let out_len = rows * row_bytes;
+        let mut out = Vec::with_capacity(out_len);
+        // SAFETY: `u8` is `Copy` and every output row `0..rows` writes all `row_bytes`.
+        unsafe { out.set_len(out_len) };
+        let out_p = out.as_mut_ptr() as usize;
+        let data = &self.data[..n];
+        let min_rows = (4096 / w).max(1);
+        parallel_for(rows, min_rows, |beg, end| unsafe {
+            let dst = out_p as *mut u8;
+            for y in beg..end {
+                let sy = if flip_v { rows - 1 - y } else { y };
+                let src_row = &data[sy * w..(sy + 1) * w];
+                let mut d = dst.add(y * row_bytes);
+                for c in src_row {
+                    for k in 0..kept {
+                        let cl = c[k].clamp(0.0, 1.0);
+                        let g = if srgb && k < 3 { linear_to_srgb_lut(cl) } else { cl };
+                        let v = (g * 65535.0 + 0.5) as u16;
+                        let be = v.to_be_bytes();
+                        *d = be[0];
+                        *d.add(1) = be[1];
+                        d = d.add(2);
+                    }
+                }
+            }
+        });
+        out
     }
 
     pub fn new_gray(width: u32, height: u32, v: f32) -> Self {
@@ -2647,11 +2848,15 @@ pub fn eval_scratches(
     angle_spread: f32,
     seed: u32,
 ) -> Tex2D {
-    let mut out = Tex2D::new_gray(w, h, 0.0);
+    use std::sync::atomic::{AtomicU32, Ordering};
     let wu = w as i32;
     let hu = h as i32;
     let w_usize = w as usize;
     let h_usize = h as usize;
+    let total = w_usize * h_usize;
+    if total == 0 || count == 0 {
+        return Tex2D::new_gray(w, h, 0.0);
+    }
     let w_pow2 = w_usize.is_power_of_two();
     let h_pow2 = h_usize.is_power_of_two();
     let w_mask = w_usize.wrapping_sub(1);
@@ -2660,114 +2865,154 @@ pub fn eval_scratches(
     let line_w2 = line_w * line_w;
     let inv_line_w = 1.0 / line_w;
     let pad = line_w.ceil() as i32 + 1;
+    let dim = w.max(h) as f32;
 
-    for i in 0..count {
-        let cx = hash2_f32(i as i32, 0, seed) * w as f32;
-        let cy = hash2_f32(i as i32, 1, seed) * h as f32;
-        let len = (length_min + (length_max - length_min) * hash2_f32(i as i32, 2, seed)).max(0.005) * w.max(h) as f32;
-        let ang = angle_rad + (hash2_f32(i as i32, 3, seed) - 0.5) * 2.0 * angle_spread;
-        let lum = 0.45 + 0.55 * hash2_f32(i as i32, 4, seed);
-        let (dy, dx) = ang.sin_cos();
-        let half = 0.5 * len;
-        let p0x = cx - half * dx;
-        let p0y = cy - half * dy;
-        let p1x = cx + half * dx;
-        let p1y = cy + half * dy;
-        let inv_len = 1.0 / len.max(1e-6);
-        let len_dx = len * dx;
-        let len_dy = len * dy;
+    let gray_bits: Vec<AtomicU32> = (0..total).map(|_| AtomicU32::new(0)).collect();
+    let bits_ref = &gray_bits;
+    parallel_for(count as usize, 16, |i0, i1| {
+        for i in i0..i1 {
+            let cx = hash2_f32(i as i32, 0, seed) * w as f32;
+            let cy = hash2_f32(i as i32, 1, seed) * h as f32;
+            let len = (length_min + (length_max - length_min) * hash2_f32(i as i32, 2, seed)).max(0.005) * dim;
+            let ang = angle_rad + (hash2_f32(i as i32, 3, seed) - 0.5) * 2.0 * angle_spread;
+            let lum = 0.45 + 0.55 * hash2_f32(i as i32, 4, seed);
+            let (dy, dx) = ang.sin_cos();
+            let half = 0.5 * len;
+            let p0x = cx - half * dx;
+            let p0y = cy - half * dy;
+            let p1x = cx + half * dx;
+            let p1y = cy + half * dy;
+            let inv_len = 1.0 / len.max(1e-6);
+            let len_dx = len * dx;
+            let len_dy = len * dy;
 
-        let min_x = p0x.min(p1x).floor() as i32 - pad;
-        let max_x = p0x.max(p1x).ceil() as i32 + pad;
-        let min_y = p0y.min(p1y).floor() as i32 - pad;
-        let max_y = p0y.max(p1y).ceil() as i32 + pad;
-        let use_row_clip = dy.abs() > 1e-4;
-        let slope_x = if use_row_clip { dx / dy } else { 0.0 };
-        let half_x = if use_row_clip { line_w / dy.abs() } else { 0.0 };
-        for gy in min_y..=max_y {
-            let py = gy as f32 + 0.5 - p0y;
-            let (gx_lo, gx_hi) = if use_row_clip {
-                let cx_row = p0x + py * slope_x - 0.5;
-                let lo = ((cx_row - half_x).floor() as i32 - 1).max(min_x);
-                let hi = ((cx_row + half_x).ceil() as i32 + 1).min(max_x);
-                if lo > hi {
-                    continue;
-                }
-                (lo, hi)
-            } else {
-                (min_x, max_x)
-            };
-            let wy = if h_pow2 { (gy as usize) & h_mask } else { gy.rem_euclid(hu) as usize };
-            let row = wy * w_usize;
-            for gx in gx_lo..=gx_hi {
-                let px = gx as f32 + 0.5 - p0x;
-                let proj = px * dx + py * dy;
-                let t = (proj * inv_len).clamp(0.0, 1.0);
-                let ex = px - t * len_dx;
-                let ey = py - t * len_dy;
-                let d2 = ex * ex + ey * ey;
-                if d2 < line_w2 {
-                    let d = d2.sqrt() * inv_line_w;
-                    let taper = (1.0 - (t * 2.0 - 1.0).abs()).powf(0.4);
-                    let v = (1.0 - d) * taper * lum;
-                    let wx = if w_pow2 { (gx as usize) & w_mask } else { gx.rem_euclid(wu) as usize };
-                    let cell = &mut out.data[row + wx];
-                    if v > cell[0] {
-                        *cell = [v, v, v, 1.0];
+            let min_x = p0x.min(p1x).floor() as i32 - pad;
+            let max_x = p0x.max(p1x).ceil() as i32 + pad;
+            let min_y = p0y.min(p1y).floor() as i32 - pad;
+            let max_y = p0y.max(p1y).ceil() as i32 + pad;
+            let use_row_clip = dy.abs() > 1e-4;
+            let slope_x = if use_row_clip { dx / dy } else { 0.0 };
+            let half_x = if use_row_clip { line_w / dy.abs() } else { 0.0 };
+            for gy in min_y..=max_y {
+                let py = gy as f32 + 0.5 - p0y;
+                let (gx_lo, gx_hi) = if use_row_clip {
+                    let cx_row = p0x + py * slope_x - 0.5;
+                    let lo = ((cx_row - half_x).floor() as i32 - 1).max(min_x);
+                    let hi = ((cx_row + half_x).ceil() as i32 + 1).min(max_x);
+                    if lo > hi {
+                        continue;
+                    }
+                    (lo, hi)
+                } else {
+                    (min_x, max_x)
+                };
+                let wy = if h_pow2 { (gy as usize) & h_mask } else { gy.rem_euclid(hu) as usize };
+                let row = wy * w_usize;
+                for gx in gx_lo..=gx_hi {
+                    let px = gx as f32 + 0.5 - p0x;
+                    let proj = px * dx + py * dy;
+                    let t = (proj * inv_len).clamp(0.0, 1.0);
+                    let ex = px - t * len_dx;
+                    let ey = py - t * len_dy;
+                    let d2 = ex * ex + ey * ey;
+                    if d2 < line_w2 {
+                        let d = d2.sqrt() * inv_line_w;
+                        let taper = (1.0 - (t * 2.0 - 1.0).abs()).powf(0.4);
+                        let v = (1.0 - d) * taper * lum;
+                        if v > 0.0 {
+                            let wx = if w_pow2 { (gx as usize) & w_mask } else { gx.rem_euclid(wu) as usize };
+                            let bits = v.to_bits();
+                            let slot = &bits_ref[row + wx];
+                            if bits > slot.load(Ordering::Relaxed) {
+                                slot.fetch_max(bits, Ordering::Relaxed);
+                            }
+                        }
                     }
                 }
             }
         }
-    }
+    });
+
+    let mut out = unsafe { Tex2D::new_uninit(w, h) };
+    let dst_p = out.data.as_mut_ptr() as usize;
+    parallel_for(total, 4096, |s, e| unsafe {
+        let dst = dst_p as *mut [f32; 4];
+        for i in s..e {
+            let v = f32::from_bits(bits_ref[i].load(Ordering::Relaxed));
+            *dst.add(i) = [v, v, v, 1.0];
+        }
+    });
     out
 }
 
 pub fn eval_splatter(w: u32, h: u32, count: u32, radius_min: f32, radius_max: f32, luminance_var: f32, seed: u32) -> Tex2D {
-    let mut out = Tex2D::new_gray(w, h, 0.0);
+    use std::sync::atomic::{AtomicU32, Ordering};
     let wu = w as i32;
     let hu = h as i32;
     let w_usize = w as usize;
     let h_usize = h as usize;
+    let total = w_usize * h_usize;
+    if total == 0 || count == 0 {
+        return Tex2D::new_gray(w, h, 0.0);
+    }
     let w_pow2 = w_usize.is_power_of_two();
     let h_pow2 = h_usize.is_power_of_two();
     let w_mask = w_usize.wrapping_sub(1);
     let h_mask = h_usize.wrapping_sub(1);
     let dim = w.max(h) as f32;
     let lum_var = luminance_var.clamp(0.0, 0.9);
-    for i in 0..count {
-        let cx = hash2_f32(i as i32, 10, seed) * w as f32;
-        let cy = hash2_f32(i as i32, 11, seed) * h as f32;
-        let r = (radius_min + (radius_max - radius_min) * hash2_f32(i as i32, 12, seed)).max(0.002) * dim;
-        let r2 = r * r;
-        let inv_r2 = 1.0 / r2;
-        let lum = 1.0 - lum_var * hash2_f32(i as i32, 13, seed);
-        let ri = r.ceil() as i32;
-        let ix0 = cx.floor() as i32;
-        let iy0 = cy.floor() as i32;
-        for oy in -ri..=ri {
-            let gy = iy0 + oy;
-            let dy = gy as f32 + 0.5 - cy;
-            let dy2 = dy * dy;
-            if dy2 >= r2 { continue; }
-            let wy = if h_pow2 { (gy as usize) & h_mask } else { gy.rem_euclid(hu) as usize };
-            let row = wy * w_usize;
-            let max_dx = (r2 - dy2).sqrt();
-            let gx_lo = ((cx - max_dx - 0.5).floor() as i32).max(ix0 - ri);
-            let gx_hi = ((cx + max_dx - 0.5).ceil() as i32).min(ix0 + ri);
-            for gx in gx_lo..=gx_hi {
-                let dx = gx as f32 + 0.5 - cx;
-                let d2 = (dx * dx + dy2) * inv_r2;
-                if d2 < 1.0 {
-                    let v = ((1.0 - d2) * lum).clamp(0.0, 1.0);
-                    let wx = if w_pow2 { (gx as usize) & w_mask } else { gx.rem_euclid(wu) as usize };
-                    let cell = &mut out.data[row + wx];
-                    if v > cell[0] {
-                        *cell = [v, v, v, 1.0];
+
+    let gray_bits: Vec<AtomicU32> = (0..total).map(|_| AtomicU32::new(0)).collect();
+    let bits_ref = &gray_bits;
+    parallel_for(count as usize, 16, |i0, i1| {
+        for i in i0..i1 {
+            let cx = hash2_f32(i as i32, 10, seed) * w as f32;
+            let cy = hash2_f32(i as i32, 11, seed) * h as f32;
+            let r = (radius_min + (radius_max - radius_min) * hash2_f32(i as i32, 12, seed)).max(0.002) * dim;
+            let r2 = r * r;
+            let inv_r2 = 1.0 / r2;
+            let lum = 1.0 - lum_var * hash2_f32(i as i32, 13, seed);
+            let ri = r.ceil() as i32;
+            let ix0 = cx.floor() as i32;
+            let iy0 = cy.floor() as i32;
+            for oy in -ri..=ri {
+                let gy = iy0 + oy;
+                let dy = gy as f32 + 0.5 - cy;
+                let dy2 = dy * dy;
+                if dy2 >= r2 { continue; }
+                let wy = if h_pow2 { (gy as usize) & h_mask } else { gy.rem_euclid(hu) as usize };
+                let row = wy * w_usize;
+                let max_dx = (r2 - dy2).sqrt();
+                let gx_lo = ((cx - max_dx - 0.5).floor() as i32).max(ix0 - ri);
+                let gx_hi = ((cx + max_dx - 0.5).ceil() as i32).min(ix0 + ri);
+                for gx in gx_lo..=gx_hi {
+                    let dx = gx as f32 + 0.5 - cx;
+                    let d2 = (dx * dx + dy2) * inv_r2;
+                    if d2 < 1.0 {
+                        let v = ((1.0 - d2) * lum).clamp(0.0, 1.0);
+                        if v > 0.0 {
+                            let wx = if w_pow2 { (gx as usize) & w_mask } else { gx.rem_euclid(wu) as usize };
+                            let bits = v.to_bits();
+                            let slot = &bits_ref[row + wx];
+                            if bits > slot.load(Ordering::Relaxed) {
+                                slot.fetch_max(bits, Ordering::Relaxed);
+                            }
+                        }
                     }
                 }
             }
         }
-    }
+    });
+
+    let mut out = unsafe { Tex2D::new_uninit(w, h) };
+    let dst_p = out.data.as_mut_ptr() as usize;
+    parallel_for(total, 4096, |s, e| unsafe {
+        let dst = dst_p as *mut [f32; 4];
+        for i in s..e {
+            let v = f32::from_bits(bits_ref[i].load(Ordering::Relaxed));
+            *dst.add(i) = [v, v, v, 1.0];
+        }
+    });
     out
 }
 
@@ -3832,6 +4077,29 @@ pub fn eval_quantize(src: &Tex2D, steps: u32) -> Tex2D {
     out
 }
 
+#[inline(always)]
+fn eval_math_binary<F: Fn(f32, f32) -> f32 + Sync>(a: &Tex2D, b: Option<&Tex2D>, scalar: f32, dst_p: usize, apply: F) {
+    let n = a.data.len();
+    if let Some(tb) = b {
+        parallel_for(n, 4096, |s, e| unsafe {
+            let dst = dst_p as *mut [f32; 4];
+            for i in s..e {
+                let ca = a.data[i];
+                let cb = tb.data[i];
+                *dst.add(i) = [apply(ca[0], cb[0]), apply(ca[1], cb[1]), apply(ca[2], cb[2]), ca[3]];
+            }
+        });
+    } else {
+        parallel_for(n, 4096, |s, e| unsafe {
+            let dst = dst_p as *mut [f32; 4];
+            for i in s..e {
+                let ca = a.data[i];
+                *dst.add(i) = [apply(ca[0], scalar), apply(ca[1], scalar), apply(ca[2], scalar), ca[3]];
+            }
+        });
+    }
+}
+
 pub fn eval_math_op(a: &Tex2D, b: Option<&Tex2D>, op: GraphMathOp, scalar: f32) -> Tex2D {
     let n = a.data.len();
     if n != (a.width as usize) * (a.height as usize) {
@@ -3839,34 +4107,14 @@ pub fn eval_math_op(a: &Tex2D, b: Option<&Tex2D>, op: GraphMathOp, scalar: f32) 
     }
     let mut out = unsafe { Tex2D::new_uninit(a.width, a.height) };
     let dst_p = out.data.as_mut_ptr() as usize;
-    let eval_with = |apply: fn(f32, f32) -> f32| {
-        if let Some(tb) = b {
-            parallel_for(n, 4096, |s, e| unsafe {
-                let dst = dst_p as *mut [f32; 4];
-                for i in s..e {
-                    let ca = a.data[i];
-                    let cb = tb.data[i];
-                    *dst.add(i) = [apply(ca[0], cb[0]), apply(ca[1], cb[1]), apply(ca[2], cb[2]), ca[3]];
-                }
-            });
-        } else {
-            parallel_for(n, 4096, |s, e| unsafe {
-                let dst = dst_p as *mut [f32; 4];
-                for i in s..e {
-                    let ca = a.data[i];
-                    *dst.add(i) = [apply(ca[0], scalar), apply(ca[1], scalar), apply(ca[2], scalar), ca[3]];
-                }
-            });
-        }
-    };
     match op {
-        GraphMathOp::Add => eval_with(|x, y| x + y),
-        GraphMathOp::Subtract => eval_with(|x, y| x - y),
-        GraphMathOp::Multiply => eval_with(|x, y| x * y),
-        GraphMathOp::Divide => eval_with(|x, y| x / y.max(1e-5)),
-        GraphMathOp::Power => eval_with(|x, y| x.max(0.0).powf(y.max(1e-4))),
-        GraphMathOp::Min => eval_with(|x, y| x.min(y)),
-        GraphMathOp::Max => eval_with(|x, y| x.max(y)),
+        GraphMathOp::Add => eval_math_binary(a, b, scalar, dst_p, |x, y| x + y),
+        GraphMathOp::Subtract => eval_math_binary(a, b, scalar, dst_p, |x, y| x - y),
+        GraphMathOp::Multiply => eval_math_binary(a, b, scalar, dst_p, |x, y| x * y),
+        GraphMathOp::Divide => eval_math_binary(a, b, scalar, dst_p, |x, y| x / y.max(1e-5)),
+        GraphMathOp::Power => eval_math_binary(a, b, scalar, dst_p, |x, y| x.max(0.0).powf(y.max(1e-4))),
+        GraphMathOp::Min => eval_math_binary(a, b, scalar, dst_p, |x, y| x.min(y)),
+        GraphMathOp::Max => eval_math_binary(a, b, scalar, dst_p, |x, y| x.max(y)),
         GraphMathOp::Clamp01 => {
             parallel_for(n, 4096, |s, e| unsafe {
                 let dst = dst_p as *mut [f32; 4];
@@ -4351,19 +4599,25 @@ pub fn eval_distance(mask: &Tex2D, source: Option<&Tex2D>, max_distance: f32, co
         return Tex2D::new(mask.width, mask.height, [0.0, 0.0, 0.0, 1.0]);
     }
     let inf = 1e12f32;
+    let has_source = source.is_some();
     let mut col_d: Vec<f32> = Vec::with_capacity(w * h);
-    let mut col_y: Vec<usize> = Vec::with_capacity(w * h);
-    unsafe {
-        col_d.set_len(w * h);
-        col_y.set_len(w * h);
-    }
+    // SAFETY: `f32` is `Copy`; Pass 1 initializes every index `0..w * h` before Pass 2 reads it.
+    unsafe { col_d.set_len(w * h) };
+    let mut col_y: Vec<u32> = if has_source {
+        let mut v = Vec::with_capacity(w * h);
+        // SAFETY: `u32` is `Copy`; Pass 1 initializes every index `0..w * h` when `has_source` is true.
+        unsafe { v.set_len(w * h) };
+        v
+    } else {
+        Vec::new()
+    };
 
     // Pass 1: Parallel 1D EDT along every column (disjoint column slices).
     let col_d_p = col_d.as_mut_ptr() as usize;
     let col_y_p = col_y.as_mut_ptr() as usize;
     parallel_for(w, 16, |x0, x1| unsafe {
         let cd = col_d_p as *mut f32;
-        let cy = col_y_p as *mut usize;
+        let cy = col_y_p as *mut u32;
         let mut f = vec![0.0f32; h];
         let mut d = vec![0.0f32; h];
         let mut arg = vec![0usize; h];
@@ -4374,9 +4628,16 @@ pub fn eval_distance(mask: &Tex2D, source: Option<&Tex2D>, max_distance: f32, co
                 f[y] = if mask.data[y * w + x][0] >= 0.5 { 0.0 } else { inf };
             }
             edt_1d(&f, &mut d, &mut arg, &mut v, &mut z);
-            for y in 0..h {
-                *cd.add(y * w + x) = d[y];
-                *cy.add(y * w + x) = arg[y];
+            if has_source {
+                for y in 0..h {
+                    let idx = y * w + x;
+                    *cd.add(idx) = d[y];
+                    *cy.add(idx) = arg[y] as u32;
+                }
+            } else {
+                for y in 0..h {
+                    *cd.add(y * w + x) = d[y];
+                }
             }
         }
     });
@@ -4390,15 +4651,13 @@ pub fn eval_distance(mask: &Tex2D, source: Option<&Tex2D>, max_distance: f32, co
     let col_y_ref = &col_y;
     parallel_for(h, 16, |y0, y1| unsafe {
         let dst = dst_p as *mut [f32; 4];
-        let mut fx = vec![0.0f32; w];
         let mut dx = vec![0.0f32; w];
         let mut argx = vec![0usize; w];
         let mut vx = vec![0usize; w];
         let mut zx = vec![0.0f32; w + 1];
         for y in y0..y1 {
             let row = y * w;
-            fx.copy_from_slice(&col_d_ref[row..row + w]);
-            edt_1d(&fx, &mut dx, &mut argx, &mut vx, &mut zx);
+            edt_1d(&col_d_ref[row..row + w], &mut dx, &mut argx, &mut vx, &mut zx);
             for x in 0..w {
                 if dx[x] >= inf * 0.5 {
                     *dst.add(row + x) = [0.0, 0.0, 0.0, 1.0];
@@ -4410,7 +4669,7 @@ pub fn eval_distance(mask: &Tex2D, source: Option<&Tex2D>, max_distance: f32, co
                     let sw = src.width as usize;
                     let sh = src.height as usize;
                     let nx = argx[x].min(sw.saturating_sub(1));
-                    let ny = col_y_ref[row + argx[x]].min(sh.saturating_sub(1));
+                    let ny = (col_y_ref[row + argx[x]] as usize).min(sh.saturating_sub(1));
                     let sc = src.data.get(ny * sw + nx).copied().unwrap_or([0.0, 0.0, 0.0, 1.0]);
                     if combine_source {
                         [sc[0] * falloff, sc[1] * falloff, sc[2] * falloff, 1.0]
@@ -4447,14 +4706,36 @@ pub fn eval_tile_sampler(
     color_map: Option<&Tex2D>,
     seed: u32,
 ) -> Tex2D {
-    let mut out = Tex2D::new(w, h, [0.0, 0.0, 0.0, 1.0]);
+    let w_us = w as usize;
+    let h_us = h as usize;
+    if w_us == 0 || h_us == 0 {
+        return Tex2D::new(w, h, [0.0, 0.0, 0.0, 1.0]);
+    }
     let nx = cols.max(1);
     let ny = rows.max(1);
     let wu = w as i32;
     let hu = h as i32;
     let cell_w = w as f32 / nx as f32;
     let cell_h = h as f32 / ny as f32;
+    let w_pow2 = w_us.is_power_of_two();
+    let h_pow2 = h_us.is_power_of_two();
+    let w_mask = w_us.wrapping_sub(1);
+    let h_mask = h_us.wrapping_sub(1);
 
+    struct TileStamp {
+        cx: f32,
+        cy: f32,
+        ca: f32,
+        sa: f32,
+        inv_hw: f32,
+        inv_hh: f32,
+        ix0: i32,
+        iy0: i32,
+        rad: i32,
+        tint: [f32; 4],
+    }
+
+    let mut tiles = Vec::with_capacity((nx as usize).saturating_mul(ny as usize));
     for ry in 0..ny as i32 {
         for rx in 0..nx as i32 {
             let cu = (rx as f32 + 0.5) / nx as f32;
@@ -4469,7 +4750,7 @@ pub fn eval_tile_sampler(
             let eff_scale = (scale * s_map * s_rand).clamp(0.05, 4.0);
             let rot_map = rotation_map.map(|m| m.sample_gray_wrap(cu, cv) * std::f32::consts::TAU).unwrap_or(0.0);
             let rot = rot_map + (hash2_f32(rx, ry, seed.wrapping_add(29)) - 0.5) * std::f32::consts::TAU * rotation_random;
-            let (ca, sa) = ((-rot).cos(), (-rot).sin());
+            let (sa, ca) = (-rot).sin_cos();
             let jx = (hash2_f32(rx, ry, seed.wrapping_add(43)) - 0.5) * pos_random * cell_w;
             let jy = (hash2_f32(rx, ry, seed.wrapping_add(59)) - 0.5) * pos_random * cell_h;
             let cx = (rx as f32 + 0.5) * cell_w + jx;
@@ -4478,39 +4759,73 @@ pub fn eval_tile_sampler(
             let half_h = cell_h * 0.5 * eff_scale;
             let rad = half_w.hypot(half_h).ceil() as i32;
             let tint = color_map.map(|cm| cm.sample_wrap(cu, cv)).unwrap_or([1.0, 1.0, 1.0, 1.0]);
+            tiles.push(TileStamp {
+                cx,
+                cy,
+                ca,
+                sa,
+                inv_hw: 1.0 / half_w.max(1e-4),
+                inv_hh: 1.0 / half_h.max(1e-4),
+                ix0: cx.floor() as i32,
+                iy0: cy.floor() as i32,
+                rad,
+                tint,
+            });
+        }
+    }
 
-            let ix0 = cx.floor() as i32;
-            let iy0 = cy.floor() as i32;
-            let inv_hw = 1.0 / half_w.max(1e-4);
-            let inv_hh = 1.0 / half_h.max(1e-4);
-            let w_us = w as usize;
-            let h_us = h as usize;
-            let w_pow2 = w_us.is_power_of_two();
-            let h_pow2 = h_us.is_power_of_two();
-            let w_mask = w_us.wrapping_sub(1);
-            let h_mask = h_us.wrapping_sub(1);
-            for oy in -rad..=rad {
-                let gy = iy0 + oy;
-                let dy = (gy as f32 + 0.5 - cy) * inv_hh;
-                let wy = if h_pow2 { (gy as usize) & h_mask } else { gy.rem_euclid(hu) as usize };
+    let mut out = unsafe { Tex2D::new_uninit(w, h) };
+    let dst_p = out.data.as_mut_ptr() as usize;
+    let tiles_ref = &tiles;
+    parallel_for(h_us, 16, |y0, y1| unsafe {
+        let dst = dst_p as *mut [f32; 4];
+        let band_start = y0 * w_us;
+        let band_len = (y1 - y0) * w_us;
+        std::slice::from_raw_parts_mut(dst.add(band_start), band_len).fill([0.0, 0.0, 0.0, 1.0]);
+        let wrap_y = |gy: i32| -> usize {
+            if h_pow2 { (gy as usize) & h_mask } else { gy.rem_euclid(hu) as usize }
+        };
+        for t in tiles_ref {
+            if (2 * t.rad + 1) < hu {
+                let wy_lo = wrap_y(t.iy0 - t.rad);
+                let wy_hi = wrap_y(t.iy0 + t.rad);
+                if wy_lo <= wy_hi {
+                    if wy_hi < y0 || wy_lo >= y1 {
+                        continue;
+                    }
+                } else if wy_hi < y0 && wy_lo >= y1 {
+                    continue;
+                }
+            }
+            for oy in -t.rad..=t.rad {
+                let gy = t.iy0 + oy;
+                let wy = wrap_y(gy);
+                if wy < y0 || wy >= y1 {
+                    continue;
+                }
+                let dy = (gy as f32 + 0.5 - t.cy) * t.inv_hh;
                 let row = wy * w_us;
-                for ox in -rad..=rad {
-                    let gx = ix0 + ox;
-                    let dx = (gx as f32 + 0.5 - cx) * inv_hw;
-                    let pu = (dx * ca - dy * sa) * 0.5 + 0.5;
-                    let pv = (dx * sa + dy * ca) * 0.5 + 0.5;
-                    if pu < 0.0 || pu > 1.0 || pv < 0.0 || pv > 1.0 { continue; }
+                let neg_dy_sa = -dy * t.sa;
+                let dy_ca = dy * t.ca;
+                for ox in -t.rad..=t.rad {
+                    let gx = t.ix0 + ox;
+                    let dx = (gx as f32 + 0.5 - t.cx) * t.inv_hw;
+                    let pu = (dx * t.ca + neg_dy_sa) * 0.5 + 0.5;
+                    let pv = (dx * t.sa + dy_ca) * 0.5 + 0.5;
+                    if pu < 0.0 || pu > 1.0 || pv < 0.0 || pv > 1.0 {
+                        continue;
+                    }
                     let s = pattern.sample_clamp(pu, pv);
                     let wx = if w_pow2 { (gx as usize) & w_mask } else { gx.rem_euclid(wu) as usize };
-                    let cell = &mut out.data[row + wx];
-                    let c = [s[0] * tint[0], s[1] * tint[1], s[2] * tint[2], 1.0];
+                    let cell = &mut *dst.add(row + wx);
+                    let c = [s[0] * t.tint[0], s[1] * t.tint[1], s[2] * t.tint[2], 1.0];
                     if c[0] + c[1] + c[2] > cell[0] + cell[1] + cell[2] {
                         *cell = c;
                     }
                 }
             }
         }
-    }
+    });
     out
 }
 
@@ -4672,8 +4987,20 @@ pub fn eval_non_uniform_blur(src: &Tex2D, intensity_map: &Tex2D, max_radius: f32
                     continue;
                 }
                 let mut acc = [0.0f32; 4];
-                let mut cnt = 0.0f32;
                 let step = (rad / 3).max(1);
+                let mut wx_buf = [0usize; 16];
+                let mut wx_len = 0usize;
+                let mut ox = -rad;
+                while ox <= rad {
+                    wx_buf[wx_len] = if w_pow2 {
+                        ((x as i32 + ox) as usize) & w_mask
+                    } else {
+                        (x as i32 + ox).rem_euclid(w as i32) as usize
+                    };
+                    wx_len += 1;
+                    ox += step;
+                }
+                let mut cnt = 0u32;
                 let mut oy = -rad;
                 while oy <= rad {
                     let wy = if h_pow2 {
@@ -4682,21 +5009,17 @@ pub fn eval_non_uniform_blur(src: &Tex2D, intensity_map: &Tex2D, max_radius: f32
                         (y as i32 + oy).rem_euclid(h as i32) as usize
                     };
                     let srow = &src.data[wy * w..wy * w + w];
-                    let mut ox = -rad;
-                    while ox <= rad {
-                        let wx = if w_pow2 {
-                            ((x as i32 + ox) as usize) & w_mask
-                        } else {
-                            (x as i32 + ox).rem_euclid(w as i32) as usize
-                        };
+                    for &wx in &wx_buf[..wx_len] {
                         let c = srow[wx];
-                        for k in 0..4 { acc[k] += c[k]; }
-                        cnt += 1.0;
-                        ox += step;
+                        acc[0] += c[0];
+                        acc[1] += c[1];
+                        acc[2] += c[2];
+                        acc[3] += c[3];
                     }
+                    cnt += wx_len as u32;
                     oy += step;
                 }
-                let inv = 1.0 / cnt.max(1.0);
+                let inv = 1.0 / (cnt.max(1) as f32);
                 *dst.add(row + x) = [acc[0] * inv, acc[1] * inv, acc[2] * inv, acc[3] * inv];
             }
         }
@@ -4984,12 +5307,16 @@ pub fn eval_wood_grain(w: u32, h: u32, rings: u32, waviness: f32, knots: u32, kn
             // The grain parts around a knot, which is longer than it is wide and has rings of its own.
             let (du, dv) = (nearest(u - cu) * inv_size, nearest(v - cv) * inv_size_v);
             let dist_sq = du * du + dv * dv;
-            let distance = dist_sq.sqrt();
-            phase -= knot_w * du * (-dist_sq * 0.5).exp();
-            let inside = 1.0 - fade5(((distance - 0.6) * (1.0 / 0.15)).clamp(0.0, 1.0));
-            if inside > knot {
-                knot = inside;
-                knot_phase = (distance + 0.25 * fine) * 5.0;
+            if dist_sq < 40.0 {
+                phase -= knot_w * du * (-dist_sq * 0.5).exp();
+            }
+            if dist_sq < 0.5625 {
+                let distance = dist_sq.sqrt();
+                let inside = 1.0 - fade5(((distance - 0.6) * (1.0 / 0.15)).clamp(0.0, 1.0));
+                if inside > knot {
+                    knot = inside;
+                    knot_phase = (distance + 0.25 * fine) * 5.0;
+                }
             }
         }
         let ring = phase.floor();

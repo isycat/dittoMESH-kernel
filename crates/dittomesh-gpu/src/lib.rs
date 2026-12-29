@@ -563,6 +563,7 @@ impl GpuViewport {
                     revision,
                     alloc_gen,
                     mip_levels_cpu: Vec::new(),
+                    has_non_black_rgb: false,
                 },
             );
         }
@@ -593,6 +594,7 @@ impl GpuViewport {
             }
             let (mut pw, mut ph) = (width, height);
             let base_slice = &pixels_argb[..(width as usize) * (height as usize)];
+            entry.has_non_black_rgb = base_slice.iter().any(|&p| (p & 0x00FF_FFFF) != 0);
             for level in 1..mip_levels {
                 let (nw, nh) = ((pw / 2).max(1), (ph / 2).max(1));
                 let dst_idx = (level - 1) as usize;
@@ -711,7 +713,11 @@ impl GpuViewport {
             if rw == full_width {
                 let first_px = (y0 as usize) * fw;
                 let last_px = (y1 as usize) * fw;
-                let raw = bytemuck::cast_slice::<u32, u8>(&full_pixels_argb[first_px..last_px]);
+                let span = &full_pixels_argb[first_px..last_px];
+                if !entry.has_non_black_rgb && span.iter().any(|&p| (p & 0x00FF_FFFF) != 0) {
+                    entry.has_non_black_rgb = true;
+                }
+                let raw = bytemuck::cast_slice::<u32, u8>(span);
                 self.queue.write_texture(
                     wgpu::TexelCopyTextureInfo {
                         texture: &entry.texture,
@@ -737,6 +743,9 @@ impl GpuViewport {
                     let dst_off = row * rw_u;
                     upload_scratch[dst_off..dst_off + rw_u]
                         .copy_from_slice(&full_pixels_argb[src_off..src_off + rw_u]);
+                }
+                if !entry.has_non_black_rgb && upload_scratch[..total_px].iter().any(|&p| (p & 0x00FF_FFFF) != 0) {
+                    entry.has_non_black_rgb = true;
                 }
                 self.queue.write_texture(
                     wgpu::TexelCopyTextureInfo {
@@ -1151,13 +1160,32 @@ impl GpuViewport {
         draw_batches.clear();
         emissive_batches.clear();
         let mut any_selected = false;
-        let mut any_emissive = false;
 
         let (shading_mode, disp_scale_fixed) = unpack_shading_and_displacement(desc.shading_mode);
 
         let want_bloom = desc.bloom != 0
             && desc.channel_solo == 0
             && matches!(shading_mode, 0 | 4 | 5);
+
+        let any_emissive = want_bloom
+            && draws.iter().any(|d| {
+                let Some(mesh_buf) = self.meshes.get(&d.mesh_id) else {
+                    return false;
+                };
+                let slots: &[GpuMaterialSlot] = if d.slots_ptr.is_null() || d.slot_count == 0 {
+                    &[]
+                } else {
+                    unsafe { std::slice::from_raw_parts(d.slots_ptr, d.slot_count as usize) }
+                };
+                mesh_buf.runs.iter().any(|run| {
+                    let slot_cfg = slots
+                        .get(run.slot as usize)
+                        .or_else(|| slots.first())
+                        .copied()
+                        .unwrap_or_default();
+                    self.textures.get(&slot_cfg.emissive_tex_key).is_some_and(|e| e.has_non_black_rgb)
+                })
+            });
 
         let mut ubo_idx = 0usize;
         let mut em_ubo_idx = 0usize;
@@ -1187,10 +1215,6 @@ impl GpuViewport {
                 let em_entry = self.textures.get(&slot_cfg.emissive_tex_key);
                 let norm_entry = self.textures.get(&slot_cfg.normal_tex_key);
                 let openpbr_entry = self.textures.get(&slot_cfg.openpbr_tex_key);
-
-                if em_entry.is_some() {
-                    any_emissive = true;
-                }
 
                 ensure_ubo_pool(&self.device, &mut self.mesh_ubos, ubo_idx + 1, "ubo_mesh", std::mem::size_of::<MeshUniforms>());
                 if self.mesh_bgs.len() < self.mesh_ubos.len() {
@@ -1299,7 +1323,7 @@ impl GpuViewport {
                 draw_batches.push((d.mesh_id, run.first_index, run.index_count, ubo_idx, d.selected != 0, front));
                 ubo_idx += 1;
 
-                if want_bloom {
+                if any_emissive {
                     ensure_ubo_pool(
                         &self.device,
                         &mut self.emissive_ubos,
@@ -2671,12 +2695,12 @@ mod tests {
             3,
             "Changing only depth_lines must re-upload depth_lines while keeping depth_tris cached"
         );
-        // Across all 11 frames (initial + 9 orbits + 1 overlay edit), mesh + emissive bind groups
-        // were allocated ONLY ONCE on frame 1 (zero descriptor churn per steady-state frame).
+        // Across all 11 frames (initial + 9 orbits + 1 overlay edit), the mesh bind group was
+        // allocated ONLY ONCE on frame 1 (zero emissive bind groups without glowing textures, and zero descriptor churn).
         assert_eq!(
             gpu.mesh_bg_create_count(),
-            2,
-            "1 mesh + 1 emissive bind group should be created once on frame 1 and reused across all 10 follow-up frames"
+            1,
+            "1 mesh bind group should be created once on frame 1 and reused across all 10 follow-up frames"
         );
 
         // Uploading a new texture + updating it in-place must allocate 1 bind group on first attach,
@@ -2694,19 +2718,59 @@ mod tests {
         };
         gpu.render_frame(&mut scene, &desc, &[tex_draw], &updated_overlays, &mut pixels)
             .expect("Textured frame 1 failed");
-        assert_eq!(gpu.mesh_bg_create_count(), 3, "Attaching new base texture updates mesh bind group once");
+        assert_eq!(gpu.mesh_bg_create_count(), 2, "Attaching new base texture updates mesh bind group once");
 
         let tex_a_updated = vec![0xFFCC8844u32; 16];
         assert!(gpu.upload_texture_bgra(7, 4, 4, &tex_a_updated, 2));
         gpu.render_frame(&mut scene, &desc, &[tex_draw], &updated_overlays, &mut pixels)
             .expect("Textured frame 2 failed");
-        assert_eq!(gpu.mesh_bg_create_count(), 3, "In-place pixel update reuses the same TextureView and BindGroup");
+        assert_eq!(gpu.mesh_bg_create_count(), 2, "In-place pixel update reuses the same TextureView and BindGroup");
 
         let tex_resized = vec![0xFF22AA66u32; 64];
         assert!(gpu.upload_texture_bgra(7, 8, 8, &tex_resized, 3));
         gpu.render_frame(&mut scene, &desc, &[tex_draw], &updated_overlays, &mut pixels)
             .expect("Resized texture frame failed");
-        assert_eq!(gpu.mesh_bg_create_count(), 4, "Texture resize allocates new TextureView and refreshes BindGroup");
+        assert_eq!(gpu.mesh_bg_create_count(), 3, "Texture resize allocates new TextureView and refreshes BindGroup");
+    }
+
+    #[test]
+    fn all_black_emissive_texture_skips_bloom_until_glow_is_painted() {
+        let Ok(mut gpu) = GpuViewport::new() else {
+            return;
+        };
+        let mut scene = Scene::new();
+        let id = scene.add_mesh(dittomesh_core::primitives::make_cube(1.0));
+        assert!(gpu.upload_texture_bgra(501, 4, 4, &[0xFF10_1010; 16], 1));
+        let mut em_pixels = vec![0xFF00_0000u32; 16];
+        assert!(gpu.upload_texture_bgra(502, 4, 4, &em_pixels, 1));
+        let slot = GpuMaterialSlot { base_tex_key: 501, emissive_tex_key: 502, udim_cols: 1, udim_rows: 1, ..Default::default() };
+        let draw = [GpuMeshDraw { mesh_id: id, selected: 0, opacity: 1.0, slots_ptr: &slot, slot_count: 1, _pad: 0 }];
+        let side = 160u32;
+        let desc = GpuFrameDesc { bloom: 1, ..test_frame_desc(side, side, [0.0, 0.0, 4.0]) };
+        let mut out = vec![0u8; (side * side * 4) as usize];
+        gpu.render_frame(&mut scene, &desc, &draw, &GpuOverlayDesc::default(), &mut out).unwrap();
+        assert!(
+            gpu.targets.as_ref().is_some_and(|t| t.bloom.is_none()),
+            "All-black emissive texture must skip allocating and running the bloom pipeline"
+        );
+
+        // Painting a glowing sub-rect (covering `(0, 3)` where `make_cube`'s `(0, 0)` UVs sample)
+        // must immediately activate bloom and spread light outside the cube.
+        em_pixels.fill(0xFFC0_6020);
+        assert!(gpu.upload_texture_rect_bgra(502, 4, 4, 0, 2, 2, 2, &em_pixels, 2));
+        let mut out_glow = vec![0u8; (side * side * 4) as usize];
+        gpu.render_frame(&mut scene, &desc, &draw, &GpuOverlayDesc::default(), &mut out_glow).unwrap();
+        assert!(
+            gpu.targets.as_ref().is_some_and(|t| t.bloom.is_some()),
+            "Non-black emissive sub-rect upload must immediately enable bloom"
+        );
+        let probe = ((side / 2 * side + 120) * 4 + 2) as usize;
+        assert!(
+            out_glow[probe] > out[probe],
+            "Bloom should spread red light into the backdrop once emissive is painted: before={} after={}",
+            out[probe],
+            out_glow[probe]
+        );
     }
 
     #[test]

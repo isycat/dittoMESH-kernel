@@ -86,21 +86,52 @@ impl MaskPicture {
         let (plane, read, none) = self.plane(maps);
         let mut out = [none; SPAN];
         if !plane.is_empty() {
-            let place = Placement {
-                projection: self.projection,
-                tiling: self.tiling.max(0.05),
-                rotation: self.rotation_rad.sin_cos(),
-                offset: self.offset,
-                hardness: self.triplanar_hardness.clamp(0.5, 16.0),
-                edge_blend: self.tile_edge_blend,
-                ..Placement::over(view.mesh_maps, view.size, view.udims)
-            };
-            let at = |u: f32, v: f32| {
-                let [[value, ..]] = sample_seamless(u, v, self.tile_edge_blend, |u, v| [[maps.sample_gray(plane, read, u, v), 0.0, 0.0, 0.0]]);
-                value
-            };
-            for (s, value) in out[..len].iter_mut().enumerate() {
-                *value = place.sample(x + s, y, |u, v| [at(u, v)])[0];
+            let n = len.min(SPAN);
+            let tiling = self.tiling.max(0.05);
+            let (sin, cos) = if self.rotation_rad == 0.0 { (0.0, 1.0) } else { self.rotation_rad.sin_cos() };
+            if self.projection == ProjectionMode::Uv && self.tile_edge_blend <= 1e-4 {
+                let tw = (view.size.0 / view.udims.0.max(1)).max(1) as usize;
+                let th = (view.size.1 / view.udims.1.max(1)).max(1) as usize;
+                let ty = if th.is_power_of_two() { y & (th - 1) } else { y % th };
+                let v_base = (ty as f32 + 0.5) * (1.0 / th as f32) - 0.5;
+                let inv_tw = 1.0 / tw as f32;
+                let (ox, oy) = (0.5 + self.offset[0], 0.5 + self.offset[1]);
+                let mut u_lane = [0.0f32; SPAN];
+                let mut v_lane = [0.0f32; SPAN];
+                if tw.is_power_of_two() {
+                    let mask = tw - 1;
+                    for s in 0..n {
+                        let tx = (x + s) & mask;
+                        let cu = (tx as f32 + 0.5) * inv_tw - 0.5;
+                        u_lane[s] = (cu * cos - v_base * sin) * tiling + ox;
+                        v_lane[s] = (cu * sin + v_base * cos) * tiling + oy;
+                    }
+                } else {
+                    for s in 0..n {
+                        let tx = (x + s) % tw;
+                        let cu = (tx as f32 + 0.5) * inv_tw - 0.5;
+                        u_lane[s] = (cu * cos - v_base * sin) * tiling + ox;
+                        v_lane[s] = (cu * sin + v_base * cos) * tiling + oy;
+                    }
+                }
+                maps.sample_gray_lanes(plane, read, &u_lane, &v_lane, n, &mut out);
+            } else {
+                let place = Placement {
+                    projection: self.projection,
+                    tiling,
+                    rotation: (sin, cos),
+                    offset: self.offset,
+                    hardness: self.triplanar_hardness.clamp(0.5, 16.0),
+                    edge_blend: self.tile_edge_blend,
+                    ..Placement::over(view.mesh_maps, view.size, view.udims)
+                };
+                let at = |u: f32, v: f32| {
+                    let [[value, ..]] = sample_seamless(u, v, self.tile_edge_blend, |u, v| [[maps.sample_gray(plane, read, u, v), 0.0, 0.0, 0.0]]);
+                    value
+                };
+                for (s, value) in out[..n].iter_mut().enumerate() {
+                    *value = place.sample(x + s, y, |u, v| [at(u, v)])[0];
+                }
             }
         }
         if self.invert {

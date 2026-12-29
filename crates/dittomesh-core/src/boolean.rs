@@ -219,17 +219,8 @@ pub(crate) fn combine(
     let mut bvh_b = RayBvh::new();
     bvh_b.build(geom_b);
 
-    let tris_a = extract_tris(geom_a);
-    let tris_b = extract_tris(geom_b);
-    let bbs_a: Vec<Aabb> = tris_a.iter().map(Tri3::aabb).collect();
-    let bbs_b: Vec<Aabb> = tris_b.iter().map(Tri3::aabb).collect();
-    let normals_a: Vec<[f64; 3]> = tris_a.iter().map(Tri3::normal).collect();
-    let normals_b: Vec<[f64; 3]> = tris_b.iter().map(Tri3::normal).collect();
-    let total_bb_a = bbs_a.iter().fold(Aabb::EMPTY, |all, bb| all.union(*bb));
-    let mut gb_copy_bb = Aabb::EMPTY;
-    for bb in &bbs_b {
-        gb_copy_bb = gb_copy_bb.union(*bb);
-    }
+    let (tris_a, bbs_a, normals_a, total_bb_a) = extract_tris_with_meta(geom_a);
+    let (tris_b, bbs_b, normals_b, gb_copy_bb) = extract_tris_with_meta(geom_b);
 
     // 1. Split every triangle of A that overlaps B's AABB against intersecting triangles of B (and vice versa).
     let split_a = split_mesh_against(&tris_a, &bbs_a, &normals_a, &tris_b, &bbs_b, &normals_b, &bvh_b, gb_copy_bb);
@@ -296,22 +287,34 @@ pub(crate) fn combine(
     let whole = |t: u32| part.map_or(t, |part| part[t as usize]);
     let (mut ng, corners) = weld_tris(&kept);
     if carry.is_active() {
-        let mut parts = vec![Vec::new(); ng.vertex_count()];
+        let vc = ng.vertex_count();
+        let mut seen = BitSet::new(vc);
+        carry.reset_verts(vc);
+        let mut buf = [(0u32, 0.0f32); 3];
         for (t, ids) in kept.iter().zip(&corners).filter(|(t, _)| t.from != NONE) {
             let tri = tris_a[t.from as usize];
+            let base = t.from as usize * 3;
             for (&v, p) in ids.iter().zip([t.a, t.b, t.c]) {
-                if parts[v as usize].is_empty() {
+                if !seen.get(v as usize) {
                     // A vertex on an edge or a corner takes nothing from the rest of the triangle.
                     let weights = closest_point_on_triangle(to_f32(p), to_f32(tri.a), to_f32(tri.b), to_f32(tri.c))
                         .1
                         .map(|w| if w < 1e-4 { 0.0 } else { w });
                     let sum: f32 = weights.iter().sum();
-                    parts[v as usize] =
-                        (0..3).filter(|&k| weights[k] > 0.0).map(|k| (geom_a.tri_indices[t.from as usize * 3 + k], weights[k] / sum)).collect();
+                    let mut n = 0usize;
+                    for k in 0..3 {
+                        if weights[k] > 0.0 {
+                            buf[n] = (geom_a.tri_indices[base + k], weights[k] / sum);
+                            n += 1;
+                        }
+                    }
+                    if n > 0 {
+                        seen.set(v as usize, true);
+                        carry.set_vert_slice(v, &buf[..n]);
+                    }
                 }
             }
         }
-        carry.verts_from(parts);
     }
     heal_t_junctions(&mut ng);
     carry.faces_from(
@@ -1010,22 +1013,71 @@ fn heal_t_junctions(geom: &mut GeometryStore) {
     }
 }
 
-fn extract_tris(geom: &GeometryStore) -> Vec<Tri3> {
+fn extract_tris_with_meta(geom: &GeometryStore) -> (Vec<Tri3>, Vec<Aabb>, Vec<[f64; 3]>, Aabb) {
     let tc = geom.tri_count();
-    let mut out = Vec::with_capacity(tc);
-    for t in 0..tc {
-        let tb = t * 3;
-        let a = geom.tri_indices[tb] as usize;
-        let b = geom.tri_indices[tb + 1] as usize;
-        let c = geom.tri_indices[tb + 2] as usize;
-        out.push(Tri3 {
-            a: [geom.px[a] as f64, geom.py[a] as f64, geom.pz[a] as f64],
-            b: [geom.px[b] as f64, geom.py[b] as f64, geom.pz[b] as f64],
-            c: [geom.px[c] as f64, geom.py[c] as f64, geom.pz[c] as f64],
-            from: t as u32,
-        });
+    let mut tris: Vec<Tri3> = Vec::with_capacity(tc);
+    let mut bbs: Vec<Aabb> = Vec::with_capacity(tc);
+    let mut normals: Vec<[f64; 3]> = Vec::with_capacity(tc);
+    let mut total_bb = Aabb::EMPTY;
+    if tc < 4096 {
+        for t in 0..tc {
+            let tb = t * 3;
+            let a = geom.tri_indices[tb] as usize;
+            let b = geom.tri_indices[tb + 1] as usize;
+            let c = geom.tri_indices[tb + 2] as usize;
+            let tri = Tri3 {
+                a: [geom.px[a] as f64, geom.py[a] as f64, geom.pz[a] as f64],
+                b: [geom.px[b] as f64, geom.py[b] as f64, geom.pz[b] as f64],
+                c: [geom.px[c] as f64, geom.py[c] as f64, geom.pz[c] as f64],
+                from: t as u32,
+            };
+            let bb = tri.aabb();
+            total_bb = total_bb.union(bb);
+            normals.push(tri.normal());
+            bbs.push(bb);
+            tris.push(tri);
+        }
+        return (tris, bbs, normals, total_bb);
     }
-    out
+    let tris_p = tris.as_mut_ptr() as usize;
+    let bbs_p = bbs.as_mut_ptr() as usize;
+    let nrms_p = normals.as_mut_ptr() as usize;
+    let ti = &geom.tri_indices;
+    let (px, py, pz) = (&geom.px, &geom.py, &geom.pz);
+    let total_bb_mu = std::sync::Mutex::new(Aabb::EMPTY);
+    parallel_for(tc, 2048, |beg, end| unsafe {
+        let dt = tris_p as *mut Tri3;
+        let db = bbs_p as *mut Aabb;
+        let dn = nrms_p as *mut [f64; 3];
+        let mut local_bb = Aabb::EMPTY;
+        for t in beg..end {
+            let tb = t * 3;
+            let a = ti[tb] as usize;
+            let b = ti[tb + 1] as usize;
+            let c = ti[tb + 2] as usize;
+            let tri = Tri3 {
+                a: [px[a] as f64, py[a] as f64, pz[a] as f64],
+                b: [px[b] as f64, py[b] as f64, pz[b] as f64],
+                c: [px[c] as f64, py[c] as f64, pz[c] as f64],
+                from: t as u32,
+            };
+            let bb = tri.aabb();
+            local_bb = local_bb.union(bb);
+            *dt.add(t) = tri;
+            *db.add(t) = bb;
+            *dn.add(t) = tri.normal();
+        }
+        let mut g = total_bb_mu.lock().unwrap_or_else(|e| e.into_inner());
+        *g = g.union(local_bb);
+    });
+    // SAFETY: `parallel_for` wrote every slot in `0..tc`.
+    unsafe {
+        tris.set_len(tc);
+        bbs.set_len(tc);
+        normals.set_len(tc);
+    }
+    total_bb = total_bb_mu.into_inner().unwrap_or_else(|e| e.into_inner());
+    (tris, bbs, normals, total_bb)
 }
 
 #[inline]

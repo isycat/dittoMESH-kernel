@@ -22,9 +22,10 @@ struct VertexSources {
 /// none of its own and takes that of a neighbour across a quad edge, ring by ring.
 pub(super) fn spread_sources(quads: &[[u32; 4]], tri: &mut [u32], bary: &mut [[f32; 2]]) {
     if tri.contains(&NO_TRI) {
+        let mut before = vec![0u32; tri.len()];
         for _ in 0..64 {
             let mut changed = false;
-            let before = tri.to_vec();
+            before.copy_from_slice(tri);
             for q in quads {
                 for s in 0..4 {
                     let (a, b) = (q[s] as usize, q[(s + 1) & 3] as usize);
@@ -59,31 +60,45 @@ fn vertex_sources(old: &GeometryStore, surf: &Surface) -> VertexSources {
     let nv = surf.vert_tri.len();
     let old_vc = old.vertex_count() as u32;
     let (tri, bary) = vertex_triangles(surf);
-    let mut out = VertexSources { corners: vec![[0; 3]; nv], weights: vec![[0.0; 3]; nv], nearest: vec![u32::MAX; nv] };
-    let (pc, pw, pn) = (SendPtr(out.corners.as_mut_ptr()), SendPtr(out.weights.as_mut_ptr()), SendPtr(out.nearest.as_mut_ptr()));
+    let mut corners: Vec<[u32; 3]> = Vec::with_capacity(nv);
+    let mut weights: Vec<[f32; 3]> = Vec::with_capacity(nv);
+    let mut nearest: Vec<u32> = Vec::with_capacity(nv);
+    // SAFETY: primitive `Copy` types; every index `0..nv` is written below.
+    unsafe {
+        corners.set_len(nv);
+        weights.set_len(nv);
+        nearest.set_len(nv);
+    }
+    let (pc, pw, pn) = (SendPtr(corners.as_mut_ptr()), SendPtr(weights.as_mut_ptr()), SendPtr(nearest.as_mut_ptr()));
     let (tri, bary) = (&tri, &bary);
     parallel_for(nv, 8192, |b, e| {
         let (pc, pw, pn) = (pc, pw, pn);
         for v in b..e {
             let t = tri[v];
-            if t == NO_TRI {
-                continue;
-            }
-            let base = t as usize * 3;
-            let Some(idx) = old.tri_indices.get(base..base + 3) else { continue };
-            if idx.iter().any(|&i| i >= old_vc) {
-                continue;
-            }
-            let w = [1.0 - bary[v][0] - bary[v][1], bary[v][0], bary[v][1]];
-            let near = if w[0] >= w[1] && w[0] >= w[2] { idx[0] } else if w[1] >= w[2] { idx[1] } else { idx[2] };
-            unsafe {
-                *pc.0.add(v) = [idx[0], idx[1], idx[2]];
-                *pw.0.add(v) = w;
-                *pn.0.add(v) = near;
+            let valid = if t != NO_TRI {
+                let base = t as usize * 3;
+                old.tri_indices.get(base..base + 3).filter(|idx| idx.iter().all(|&i| i < old_vc))
+            } else {
+                None
+            };
+            if let Some(idx) = valid {
+                let w = [1.0 - bary[v][0] - bary[v][1], bary[v][0], bary[v][1]];
+                let near = if w[0] >= w[1] && w[0] >= w[2] { idx[0] } else if w[1] >= w[2] { idx[1] } else { idx[2] };
+                unsafe {
+                    *pc.0.add(v) = [idx[0], idx[1], idx[2]];
+                    *pw.0.add(v) = w;
+                    *pn.0.add(v) = near;
+                }
+            } else {
+                unsafe {
+                    *pc.0.add(v) = [0; 3];
+                    *pw.0.add(v) = [0.0; 3];
+                    *pn.0.add(v) = u32::MAX;
+                }
             }
         }
     });
-    out
+    VertexSources { corners, weights, nearest }
 }
 
 fn blend<const N: usize>(data: &[[f32; N]], src: &VertexSources) -> Vec<[f32; N]> {
@@ -102,6 +117,19 @@ fn blend<const N: usize>(data: &[[f32; N]], src: &VertexSources) -> Vec<[f32; N]
             out[n] = if x >= lo && x <= hi { x } else if x > hi { hi } else { lo };
         }
         out
+    })
+}
+
+fn blend_f32(data: &[f32], src: &VertexSources) -> Vec<f32> {
+    par_fill(src.nearest.len(), |v| {
+        if src.nearest[v] == u32::MAX {
+            return 0.0;
+        }
+        let (c, w) = (src.corners[v], src.weights[v]);
+        let (d0, d1, d2) = (data[c[0] as usize], data[c[1] as usize], data[c[2] as usize]);
+        let (lo, hi) = (d0.min(d1).min(d2), d0.max(d1).max(d2));
+        let x = d0 * w[0] + d1 * w[1] + d2 * w[2];
+        if x >= lo && x <= hi { x } else if x > hi { hi } else { lo }
     })
 }
 
@@ -163,10 +191,7 @@ pub(super) fn transfer_attributes(old: &GeometryStore, old_attrs: &AttributeStor
                 // Skin weights go with their joint indices, which cannot be blended.
                 let whole = name == semantic::SKIN_WEIGHTS4;
                 match col {
-                    AttrColumn::F32(d) => {
-                        let wrapped: Vec<[f32; 1]> = blend(bytemuck_f32(d), src);
-                        AttrColumn::F32(wrapped.into_iter().map(|x| x[0]).collect())
-                    }
+                    AttrColumn::F32(d) => AttrColumn::F32(blend_f32(d, src)),
                     AttrColumn::Vec2(d) => AttrColumn::Vec2(blend(d, src)),
                     AttrColumn::Vec3(d) => AttrColumn::Vec3(blend(d, src)),
                     AttrColumn::Vec4(d) if !whole => AttrColumn::Vec4(blend(d, src)),
@@ -211,10 +236,4 @@ pub(super) fn transfer_attributes(old: &GeometryStore, old_attrs: &AttributeStor
         out.face_hide = hide;
     }
     out
-}
-
-/// A slice of floats seen as a slice of one-float arrays.
-fn bytemuck_f32(d: &[f32]) -> &[[f32; 1]] {
-    // SAFETY: `[f32; 1]` has the size and alignment of `f32`.
-    unsafe { std::slice::from_raw_parts(d.as_ptr().cast(), d.len()) }
 }

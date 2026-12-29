@@ -11,17 +11,19 @@ use crate::scene::Mesh;
 
 /// Parses Wavefront `.obj` text into a `Mesh`, preserving arbitrary n-gons.
 pub fn import_obj(name: &str, obj_text: &str) -> Result<Mesh, String> {
-    let mut positions: Vec<[f32; 3]> = Vec::new();
-    let mut face_offsets: Vec<u32> = vec![0];
-    let mut face_verts: Vec<u32> = Vec::new();
+    let est = obj_text.len() / 64;
+    let mut positions: Vec<[f32; 3]> = Vec::with_capacity(est);
+    let mut face_offsets: Vec<u32> = Vec::with_capacity(est + 1);
+    face_offsets.push(0);
+    let mut face_verts: Vec<u32> = Vec::with_capacity(est * 3);
     let mut uvs: Vec<[f32; 2]> = Vec::new();
     // The UV of every corner in `face_verts`.
-    let mut corner_uvs: Vec<Option<[f32; 2]>> = Vec::new();
+    let mut corner_uvs: Vec<Option<[f32; 2]>> = Vec::with_capacity(est * 3);
     let mut normals: Vec<[f32; 3]> = Vec::new();
     // The normal of every corner in `face_verts`, zeros without one.
-    let mut corner_normals: Vec<[f32; 3]> = Vec::new();
+    let mut corner_normals: Vec<[f32; 3]> = Vec::with_capacity(est * 3);
     let mut materials: Vec<String> = Vec::new();
-    let mut slots: Vec<u32> = Vec::new();
+    let mut slots: Vec<u32> = Vec::with_capacity(est);
     // Faces before the first material.
     const NO_MATERIAL: u32 = u32::MAX;
     let mut slot = NO_MATERIAL;
@@ -165,21 +167,21 @@ pub fn export_ply_binary(mesh: &Mesh) -> Vec<u8> {
     let hlen = header.len();
     let vbytes = vc * 24;
     let total = hlen + vbytes + tc * 13;
-    let mut bytes = vec![0u8; total];
-    bytes[..hlen].copy_from_slice(header.as_bytes());
+    let mut bytes: Vec<u8> = Vec::with_capacity(total);
+    bytes.extend_from_slice(header.as_bytes());
 
     let out_addr = bytes.as_mut_ptr() as usize;
     let g = &mesh.geom;
     parallel_for(vc, 4096, |beg, end| unsafe {
         let base = (out_addr as *mut u8).add(hlen);
         for v in beg..end {
-            let dst = std::slice::from_raw_parts_mut(base.add(v * 24), 24);
-            dst[0..4].copy_from_slice(&g.px[v].to_le_bytes());
-            dst[4..8].copy_from_slice(&g.py[v].to_le_bytes());
-            dst[8..12].copy_from_slice(&g.pz[v].to_le_bytes());
-            dst[12..16].copy_from_slice(&g.nx[v].to_le_bytes());
-            dst[16..20].copy_from_slice(&g.ny[v].to_le_bytes());
-            dst[20..24].copy_from_slice(&g.nz[v].to_le_bytes());
+            let dst = base.add(v * 24);
+            std::ptr::copy_nonoverlapping(g.px[v].to_le_bytes().as_ptr(), dst, 4);
+            std::ptr::copy_nonoverlapping(g.py[v].to_le_bytes().as_ptr(), dst.add(4), 4);
+            std::ptr::copy_nonoverlapping(g.pz[v].to_le_bytes().as_ptr(), dst.add(8), 4);
+            std::ptr::copy_nonoverlapping(g.nx[v].to_le_bytes().as_ptr(), dst.add(12), 4);
+            std::ptr::copy_nonoverlapping(g.ny[v].to_le_bytes().as_ptr(), dst.add(16), 4);
+            std::ptr::copy_nonoverlapping(g.nz[v].to_le_bytes().as_ptr(), dst.add(20), 4);
         }
     });
     let tri_base = hlen + vbytes;
@@ -187,14 +189,16 @@ pub fn export_ply_binary(mesh: &Mesh) -> Vec<u8> {
     parallel_for(tc, 4096, |beg, end| unsafe {
         let base = (out_addr as *mut u8).add(tri_base);
         for t in beg..end {
-            let dst = std::slice::from_raw_parts_mut(base.add(t * 13), 13);
+            let dst = base.add(t * 13);
             let tb = t * 3;
-            dst[0] = 3u8;
-            dst[1..5].copy_from_slice(&(indices[tb] as i32).to_le_bytes());
-            dst[5..9].copy_from_slice(&(indices[tb + 1] as i32).to_le_bytes());
-            dst[9..13].copy_from_slice(&(indices[tb + 2] as i32).to_le_bytes());
+            *dst = 3u8;
+            std::ptr::copy_nonoverlapping((indices[tb] as i32).to_le_bytes().as_ptr(), dst.add(1), 4);
+            std::ptr::copy_nonoverlapping((indices[tb + 1] as i32).to_le_bytes().as_ptr(), dst.add(5), 4);
+            std::ptr::copy_nonoverlapping((indices[tb + 2] as i32).to_le_bytes().as_ptr(), dst.add(9), 4);
         }
     });
+    // SAFETY: header plus all `vc * 24` vertex bytes and `tc * 13` triangle bytes were written.
+    unsafe { bytes.set_len(total) };
     bytes
 }
 
@@ -259,10 +263,13 @@ fn largest(coordinates: impl Iterator<Item = f32>) -> f32 {
 /// Exports triangles to **Binary STL** in millimeters with Z up (`80B header + u32 tri_count + 50B per triangle`).
 pub fn export_stl_binary(geom: &GeometryStore) -> Vec<u8> {
     let tc = geom.tri_count();
-    let mut buf = vec![0u8; 84 + tc * 50];
+    let total = 84 + tc * 50;
+    let mut buf: Vec<u8> = Vec::with_capacity(total);
     let label = b"dittomesh binary STL";
-    buf[..label.len()].copy_from_slice(label);
-    buf[80..84].copy_from_slice(&(tc as u32).to_le_bytes());
+    let mut header = [0u8; 84];
+    header[..label.len()].copy_from_slice(label);
+    header[80..84].copy_from_slice(&(tc as u32).to_le_bytes());
+    buf.extend_from_slice(&header);
 
     let buf_addr = buf.as_mut_ptr() as usize;
     parallel_for(tc, 4096, |beg, end| unsafe {
@@ -278,18 +285,20 @@ pub fn export_stl_binary(geom: &GeometryStore) -> Vec<u8> {
             let cr = [e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]];
             let l = (cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2]).sqrt().max(f32::MIN_POSITIVE);
             let n = [cr[0] / l, cr[1] / l, cr[2] / l];
-            let dst = std::slice::from_raw_parts_mut(base.add(t * 50), 50);
+            let dst = base.add(t * 50);
             let mut off = 0usize;
             for v in [n, pa, pb, pc] {
                 for f in v {
-                    dst[off..off + 4].copy_from_slice(&f.to_le_bytes());
+                    std::ptr::copy_nonoverlapping(f.to_le_bytes().as_ptr(), dst.add(off), 4);
                     off += 4;
                 }
             }
-            dst[48] = 0;
-            dst[49] = 0;
+            *dst.add(48) = 0;
+            *dst.add(49) = 0;
         }
     });
+    // SAFETY: 84-byte header plus all `tc * 50` triangle bytes were written.
+    unsafe { buf.set_len(total) };
     buf
 }
 

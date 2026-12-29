@@ -567,9 +567,7 @@ fn write_glb(mesh: &Mesh, skeleton: Option<&Skeleton>, actions: &[RigAction], ma
     let mut accs: Vec<String> = Vec::new();
 
     // 0. Indices (u32 SCALAR)
-    let mut idx_bytes = Vec::with_capacity(ic * 4);
-    for &i in &verts.indices { idx_bytes.extend_from_slice(&i.to_le_bytes()); }
-    let bv_idx = push_bv(&mut bin, &mut bvs, &idx_bytes, Some(34963));
+    let bv_idx = push_bv(&mut bin, &mut bvs, slice_le_bytes(&verts.indices), Some(34963));
     let part_indices: Vec<usize> = parts
         .iter()
         .map(|part| {
@@ -604,22 +602,18 @@ fn write_glb(mesh: &Mesh, skeleton: Option<&Skeleton>, actions: &[RigAction], ma
     push_attribute(&mut bin, &mut bvs, &mut accs, "POSITION", (5126, "VEC3"), &pos_bytes);
 
     // 2. Normals (VEC3 f32)
-    let mut nrm_bytes = Vec::with_capacity(vc * 12);
-    for normal in &verts.normals {
-        for val in normal { nrm_bytes.extend_from_slice(&val.to_le_bytes()); }
-    }
-    push_attribute(&mut bin, &mut bvs, &mut accs, "NORMAL", (5126, "VEC3"), &nrm_bytes);
+    push_attribute(&mut bin, &mut bvs, &mut accs, "NORMAL", (5126, "VEC3"), slice_le_bytes(&verts.normals));
 
     // 3. Optional UV0 (glTF counts V downwards) and MikkTSpace tangents. With V up in `uvs`, the
     //    bitangent `w * cross(normal, tangent)` points to the top of the image, as glTF expects.
     if let (Some(uvs), Some(tangents)) = (&verts.uvs, &verts.tangents) {
-        let mut b = Vec::with_capacity(vc * 8);
-        for uv in uvs { b.extend_from_slice(&uv[0].to_le_bytes()); b.extend_from_slice(&(1.0 - uv[1]).to_le_bytes()); }
-        push_attribute(&mut bin, &mut bvs, &mut accs, "TEXCOORD_0", (5126, "VEC2"), &b);
+        let mut flipped_uvs: Vec<[f32; 2]> = Vec::with_capacity(vc);
+        for uv in uvs {
+            flipped_uvs.push([uv[0], 1.0 - uv[1]]);
+        }
+        push_attribute(&mut bin, &mut bvs, &mut accs, "TEXCOORD_0", (5126, "VEC2"), slice_le_bytes(&flipped_uvs));
 
-        let mut b = Vec::with_capacity(vc * 16);
-        for t in tangents { for c in t { b.extend_from_slice(&c.to_le_bytes()); } }
-        push_attribute(&mut bin, &mut bvs, &mut accs, "TANGENT", (5126, "VEC4"), &b);
+        push_attribute(&mut bin, &mut bvs, &mut accs, "TANGENT", (5126, "VEC4"), slice_le_bytes(tangents));
     }
 
     // 4. Optional COLOR_0, which is linear in glTF
@@ -827,37 +821,34 @@ fn read_glb(bytes: &[u8], decode: bool) -> Result<SceneAsset, String> {
         } else {
             None
         };
-        tex.map(|t| t.flipped_v())
+        tex.map(|mut t| {
+            t.flip_v_in_place();
+            t
+        })
     };
 
     if let Some(mats) = root.get("materials").and_then(Json::as_arr).filter(|_| decode) {
         if let Some(m0) = mats.first() {
             let pbr_obj = m0.get("pbrMetallicRoughness");
-            let bc = pbr_obj
-                .and_then(|p| p.get("baseColorTexture"))
-                .and_then(|t| t.get("index"))
-                .and_then(Json::as_usize)
-                .and_then(|ti| decode_gltf_tex(ti, true));
-            let mr = pbr_obj
-                .and_then(|p| p.get("metallicRoughnessTexture"))
-                .and_then(|t| t.get("index"))
-                .and_then(Json::as_usize)
-                .and_then(|ti| decode_gltf_tex(ti, false));
-            let occ = m0
-                .get("occlusionTexture")
-                .and_then(|t| t.get("index"))
-                .and_then(Json::as_usize)
-                .and_then(|ti| decode_gltf_tex(ti, false));
-            let nrm = m0
-                .get("normalTexture")
-                .and_then(|t| t.get("index"))
-                .and_then(Json::as_usize)
-                .and_then(|ti| decode_gltf_tex(ti, false));
-            let em = m0
-                .get("emissiveTexture")
-                .and_then(|t| t.get("index"))
-                .and_then(Json::as_usize)
-                .and_then(|ti| decode_gltf_tex(ti, true));
+            let tex_specs: [(Option<usize>, bool); 5] = [
+                (pbr_obj.and_then(|p| p.get("baseColorTexture")).and_then(|t| t.get("index")).and_then(Json::as_usize), true),
+                (pbr_obj.and_then(|p| p.get("metallicRoughnessTexture")).and_then(|t| t.get("index")).and_then(Json::as_usize), false),
+                (m0.get("occlusionTexture").and_then(|t| t.get("index")).and_then(Json::as_usize), false),
+                (m0.get("normalTexture").and_then(|t| t.get("index")).and_then(Json::as_usize), false),
+                (m0.get("emissiveTexture").and_then(|t| t.get("index")).and_then(Json::as_usize), true),
+            ];
+            let mut decoded: [Option<Tex2D>; 5] = [None, None, None, None, None];
+            let dec_ptr = decoded.as_mut_ptr() as usize;
+            crate::pool::parallel_for(5, 1, |s, e| {
+                for idx in s..e {
+                    if let (Some(ti), srgb) = tex_specs[idx] {
+                        let tex = decode_gltf_tex(ti, srgb);
+                        // SAFETY: each slot `0..5` is written exclusively by one task.
+                        unsafe { *(dec_ptr as *mut Option<Tex2D>).add(idx) = tex; }
+                    }
+                }
+            });
+            let [bc, mr, occ, nrm, em] = decoded;
 
             if let Some(ref sample) = bc.as_ref().or(mr.as_ref()).or(nrm.as_ref()).or(em.as_ref()) {
                 let mut set = PbrTextureSet::new(sample.width, sample.height);
@@ -865,24 +856,45 @@ fn read_glb(bytes: &[u8], decode: bool) -> Result<SceneAsset, String> {
                     set.base_color = t;
                 }
                 if let Some(ref mtex) = mr {
-                    let mut mt = Tex2D::new(mtex.width, mtex.height, [0.0, 0.0, 0.0, 1.0]);
-                    let mut rg = Tex2D::new(mtex.width, mtex.height, [0.5, 0.5, 0.5, 1.0]);
-                    for i in 0..mtex.data.len() {
-                        let r_val = mtex.data[i][1];
-                        let m_val = mtex.data[i][2];
-                        rg.data[i] = [r_val, r_val, r_val, 1.0];
-                        mt.data[i] = [m_val, m_val, m_val, 1.0];
+                    let n = mtex.data.len();
+                    let mut mt_data: Vec<[f32; 4]> = Vec::with_capacity(n);
+                    let mut rg_data: Vec<[f32; 4]> = Vec::with_capacity(n);
+                    // SAFETY: `[f32; 4]` is Copy; `parallel_for` writes every pixel `0..n`.
+                    unsafe {
+                        mt_data.set_len(n);
+                        rg_data.set_len(n);
                     }
-                    set.metallic = mt;
-                    set.roughness = rg;
+                    let mt_p = mt_data.as_mut_ptr() as usize;
+                    let rg_p = rg_data.as_mut_ptr() as usize;
+                    let src = &mtex.data;
+                    crate::pool::parallel_for(n, 4096, |s, e| unsafe {
+                        let mtd = mt_p as *mut [f32; 4];
+                        let rgd = rg_p as *mut [f32; 4];
+                        for i in s..e {
+                            let r_val = src[i][1];
+                            let m_val = src[i][2];
+                            *rgd.add(i) = [r_val, r_val, r_val, 1.0];
+                            *mtd.add(i) = [m_val, m_val, m_val, 1.0];
+                        }
+                    });
+                    set.metallic = Tex2D { width: mtex.width, height: mtex.height, data: mt_data };
+                    set.roughness = Tex2D { width: mtex.width, height: mtex.height, data: rg_data };
                 }
                 if let Some(ref otex) = occ {
-                    let mut ao = Tex2D::new(otex.width, otex.height, [1.0, 1.0, 1.0, 1.0]);
-                    for i in 0..otex.data.len() {
-                        let a_val = otex.data[i][0];
-                        ao.data[i] = [a_val, a_val, a_val, 1.0];
-                    }
-                    set.ao = ao;
+                    let n = otex.data.len();
+                    let mut ao_data: Vec<[f32; 4]> = Vec::with_capacity(n);
+                    // SAFETY: `[f32; 4]` is Copy; `parallel_for` writes every pixel `0..n`.
+                    unsafe { ao_data.set_len(n); }
+                    let ao_p = ao_data.as_mut_ptr() as usize;
+                    let src = &otex.data;
+                    crate::pool::parallel_for(n, 4096, |s, e| unsafe {
+                        let aod = ao_p as *mut [f32; 4];
+                        for i in s..e {
+                            let a_val = src[i][0];
+                            *aod.add(i) = [a_val, a_val, a_val, 1.0];
+                        }
+                    });
+                    set.ao = Tex2D { width: otex.width, height: otex.height, data: ao_data };
                 }
                 if let Some(t) = nrm {
                     set.normal = t;
@@ -1219,7 +1231,7 @@ impl<const N: usize> FbxLayer<N> {
             Some(FbxProp::Str(s)) => s.as_str(),
             _ => "",
         };
-        let values: Vec<[f32; N]> = fbx_floats(child(values_name)?)?.as_chunks().0.iter().map(|v: &[f64; N]| v.map(|c| c as f32)).collect();
+        let values: Vec<[f32; N]> = fbx_floats_cow(child(values_name)?)?.as_chunks().0.iter().map(|v: &[f64; N]| v.map(|c| c as f32)).collect();
         let index = child(index_name).and_then(fbx_integers).unwrap_or_default();
         if values.is_empty() {
             return None;
@@ -1371,13 +1383,36 @@ struct FbxNode {
     children: Vec<FbxNode>,
 }
 
-fn fbx_write_array<const N: usize>(out: &mut Vec<u8>, kind: u8, values: impl ExactSizeIterator<Item = [u8; N]>, compress: bool) {
+/// Reinterprets a slice of plain little-endian numbers as raw bytes without copying.
+#[inline]
+fn slice_le_bytes<T: Copy>(slice: &[T]) -> &[u8] {
+    const { assert!(cfg!(target_endian = "little"), "little-endian target required") };
+    // SAFETY: `T` is a plain numeric primitive or tightly packed array of primitives with no padding.
+    unsafe { std::slice::from_raw_parts(slice.as_ptr().cast::<u8>(), std::mem::size_of_val(slice)) }
+}
+
+fn read_le_vec<T: Copy>(raw: &[u8], arr_len: usize, err: &str) -> Result<Vec<T>, String> {
+    const { assert!(cfg!(target_endian = "little"), "little-endian target required") };
+    let byte_len = arr_len.checked_mul(std::mem::size_of::<T>()).ok_or(err)?;
+    if byte_len > raw.len() {
+        return Err(err.into());
+    }
+    let mut v: Vec<T> = Vec::with_capacity(arr_len);
+    // SAFETY: `v` has capacity `arr_len`, `raw` has at least `byte_len` bytes, and `T` is a plain little-endian number.
+    unsafe {
+        std::ptr::copy_nonoverlapping(raw.as_ptr(), v.as_mut_ptr().cast::<u8>(), byte_len);
+        v.set_len(arr_len);
+    }
+    Ok(v)
+}
+
+fn fbx_write_slice<T: Copy>(out: &mut Vec<u8>, kind: u8, arr: &[T], compress: bool) {
     out.push(kind);
-    out.extend_from_slice(&(values.len() as u32).to_le_bytes());
-    let raw: Vec<u8> = values.flatten().collect();
-    let packed = (compress && raw.len() > 64).then(|| crate::image_io::zlib_encode_stored(&raw));
+    out.extend_from_slice(&(arr.len() as u32).to_le_bytes());
+    let raw = slice_le_bytes(arr);
+    let packed = (compress && raw.len() > 64).then(|| crate::image_io::zlib_encode_stored(raw));
     out.extend_from_slice(&u32::from(packed.is_some()).to_le_bytes());
-    let bytes = packed.as_ref().unwrap_or(&raw);
+    let bytes = packed.as_deref().unwrap_or(raw);
     out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
     out.extend_from_slice(bytes);
 }
@@ -1410,10 +1445,10 @@ fn fbx_write_node(out: &mut Vec<u8>, node: &FbxNode, compress_arrays: bool) {
                 out.extend_from_slice(&(sb.len() as u32).to_le_bytes());
                 out.extend_from_slice(sb);
             }
-            FbxProp::ArrF64(arr) => fbx_write_array(out, b'd', arr.iter().map(|v| v.to_le_bytes()), compress_arrays),
-            FbxProp::ArrF32(arr) => fbx_write_array(out, b'f', arr.iter().map(|v| v.to_le_bytes()), compress_arrays),
-            FbxProp::ArrI32(arr) => fbx_write_array(out, b'i', arr.iter().map(|v| v.to_le_bytes()), compress_arrays),
-            FbxProp::ArrI64(arr) => fbx_write_array(out, b'l', arr.iter().map(|v| v.to_le_bytes()), compress_arrays),
+            FbxProp::ArrF64(arr) => fbx_write_slice(out, b'd', arr, compress_arrays),
+            FbxProp::ArrF32(arr) => fbx_write_slice(out, b'f', arr, compress_arrays),
+            FbxProp::ArrI32(arr) => fbx_write_slice(out, b'i', arr, compress_arrays),
+            FbxProp::ArrI64(arr) => fbx_write_slice(out, b'l', arr, compress_arrays),
             FbxProp::Bool(v) => {
                 out.push(b'C');
                 out.push(u8::from(*v));
@@ -1532,25 +1567,18 @@ fn fbx_read_node(b: &[u8], pos: &mut usize, is_64: bool, depth: usize) -> Result
                     return Err(format!("unsupported FBX array encoding {encoding}"));
                 };
                 match code {
-                    b'd' => {
-                        if arr_len.checked_mul(8).is_none_or(|n| n > raw.len()) { return Err("truncated f64 FBX array".into()); }
-                        let v: Vec<f64> = (0..arr_len).map(|k| f64::from_le_bytes(raw[k * 8..k * 8 + 8].try_into().unwrap())).collect();
-                        FbxProp::ArrF64(v)
-                    }
-                    b'l' => {
-                        if arr_len.checked_mul(8).is_none_or(|n| n > raw.len()) { return Err("truncated i64 FBX array".into()); }
-                        FbxProp::ArrI64((0..arr_len).map(|k| i64::from_le_bytes(raw[k * 8..k * 8 + 8].try_into().unwrap())).collect())
-                    }
+                    b'd' => FbxProp::ArrF64(read_le_vec::<f64>(raw, arr_len, "truncated f64 FBX array")?),
+                    b'l' => FbxProp::ArrI64(read_le_vec::<i64>(raw, arr_len, "truncated i64 FBX array")?),
                     b'f' => {
-                        if arr_len.checked_mul(4).is_none_or(|n| n > raw.len()) { return Err("truncated f32 FBX array".into()); }
-                        let v: Vec<f64> = (0..arr_len).map(|k| f32::from_le_bytes(raw[k * 4..k * 4 + 4].try_into().unwrap()) as f64).collect();
+                        let byte_len = arr_len.checked_mul(4).ok_or("truncated f32 FBX array")?;
+                        if byte_len > raw.len() { return Err("truncated f32 FBX array".into()); }
+                        let mut v = Vec::with_capacity(arr_len);
+                        for chunk in raw[..byte_len].chunks_exact(4) {
+                            v.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as f64);
+                        }
                         FbxProp::ArrF64(v)
                     }
-                    b'i' => {
-                        if arr_len.checked_mul(4).is_none_or(|n| n > raw.len()) { return Err("truncated i32 FBX array".into()); }
-                        let v: Vec<i32> = (0..arr_len).map(|k| i32::from_le_bytes(raw[k * 4..k * 4 + 4].try_into().unwrap())).collect();
-                        FbxProp::ArrI32(v)
-                    }
+                    b'i' => FbxProp::ArrI32(read_le_vec::<i32>(raw, arr_len, "truncated i32 FBX array")?),
                     _ => FbxProp::Other,
                 }
             }
@@ -1768,23 +1796,35 @@ fn fbx_prop_f64_triple(pn: &FbxNode) -> Option<[f64; 3]> {
     values.last_chunk().copied()
 }
 
-/// The numbers of an array. Text files do not say whether they are whole.
-fn fbx_floats(node: &FbxNode) -> Option<Vec<f64>> {
+/// Borrowed or converted float array from an FBX node (zero-copy for binary `ArrF64`).
+fn fbx_floats_cow(node: &FbxNode) -> Option<std::borrow::Cow<'_, [f64]>> {
+    use std::borrow::Cow;
     match node.props.first()? {
-        FbxProp::ArrF64(a) => Some(a.clone()),
-        FbxProp::ArrF32(a) => Some(a.iter().map(|&v| f64::from(v)).collect()),
-        FbxProp::ArrI64(a) => Some(a.iter().map(|&v| v as f64).collect()),
-        FbxProp::ArrI32(a) => Some(a.iter().map(|&v| f64::from(v)).collect()),
+        FbxProp::ArrF64(a) => Some(Cow::Borrowed(a.as_slice())),
+        FbxProp::ArrF32(a) => Some(Cow::Owned(a.iter().map(|&v| f64::from(v)).collect())),
+        FbxProp::ArrI64(a) => Some(Cow::Owned(a.iter().map(|&v| v as f64).collect())),
+        FbxProp::ArrI32(a) => Some(Cow::Owned(a.iter().map(|&v| f64::from(v)).collect())),
         _ => None,
     }
 }
 
-fn fbx_integers(node: &FbxNode) -> Option<Vec<i32>> {
+/// Borrowed or converted integer array from an FBX node (zero-copy for binary `ArrI32`).
+fn fbx_integers_cow(node: &FbxNode) -> Option<std::borrow::Cow<'_, [i32]>> {
+    use std::borrow::Cow;
     match node.props.first()? {
-        FbxProp::ArrI32(a) => Some(a.clone()),
-        FbxProp::ArrF64(a) => Some(a.iter().map(|&v| v as i32).collect()),
+        FbxProp::ArrI32(a) => Some(Cow::Borrowed(a.as_slice())),
+        FbxProp::ArrF64(a) => Some(Cow::Owned(a.iter().map(|&v| v as i32).collect())),
         _ => None,
     }
+}
+
+/// The numbers of an array. Text files do not say whether they are whole.
+fn fbx_floats(node: &FbxNode) -> Option<Vec<f64>> {
+    fbx_floats_cow(node).map(std::borrow::Cow::into_owned)
+}
+
+fn fbx_integers(node: &FbxNode) -> Option<Vec<i32>> {
+    fbx_integers_cow(node).map(std::borrow::Cow::into_owned)
 }
 
 fn fbx_node_id(n: &FbxNode) -> i64 {
@@ -2013,22 +2053,24 @@ fn import_fbx_nodes(roots: &[FbxNode]) -> Result<SceneAsset, String> {
     // Where the vertices of each geometry are, once for every object that shows it.
     for gnode in &geometries {
         let gid = fbx_node_id(gnode);
-        let mut raw_verts: Vec<[f64; 3]> = Vec::new();
-        let mut pvi: Vec<i32> = Vec::new();
+        let mut raw_verts: std::borrow::Cow<'_, [f64]> = std::borrow::Cow::Borrowed(&[]);
+        let mut pvi: std::borrow::Cow<'_, [i32]> = std::borrow::Cow::Borrowed(&[]);
         let mut uvs: Option<FbxLayer<2>> = None;
         let mut normals: Option<FbxLayer<3>> = None;
-        let mut mat_indices: Vec<i32> = Vec::new();
+        let mut mat_indices: std::borrow::Cow<'_, [i32]> = std::borrow::Cow::Borrowed(&[]);
         let mut mat_mapping = String::new();
 
         for gch in &gnode.children {
             match gch.name.as_str() {
                 "Vertices" => {
-                    if let Some(a) = fbx_floats(gch) {
-                        raw_verts = a.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect();
+                    if let Some(a) = fbx_floats_cow(gch) {
+                        raw_verts = a;
                     }
                 }
                 "PolygonVertexIndex" => {
-                    pvi = fbx_integers(gch).unwrap_or_default();
+                    if let Some(a) = fbx_integers_cow(gch) {
+                        pvi = a;
+                    }
                 }
                 "LayerElementUV" => {
                     let found = FbxLayer::read(gch, "UV", "UVIndex");
@@ -2042,7 +2084,7 @@ fn import_fbx_nodes(roots: &[FbxNode]) -> Result<SceneAsset, String> {
                     for sc in &gch.children {
                         match sc.name.as_str() {
                             "MappingInformationType" => if let Some(FbxProp::Str(s)) = sc.props.first() { mat_mapping = s.clone(); },
-                            "Materials" => mat_indices = fbx_integers(sc).unwrap_or_default(),
+                            "Materials" => if let Some(a) = fbx_integers_cow(sc) { mat_indices = a; },
                             _ => {}
                         }
                     }
@@ -2050,7 +2092,8 @@ fn import_fbx_nodes(roots: &[FbxNode]) -> Result<SceneAsset, String> {
                 _ => {}
             }
         }
-        if raw_verts.is_empty() || pvi.is_empty() {
+        let raw_vert_count = raw_verts.len() / 3;
+        if raw_vert_count == 0 || pvi.is_empty() {
             continue;
         }
 
@@ -2065,6 +2108,7 @@ fn import_fbx_nodes(roots: &[FbxNode]) -> Result<SceneAsset, String> {
             } else {
                 axis_fix
             };
+            let nmat = gltf_read::NormalMat::from_mat4(&xform);
             let model_mats: Vec<i32> = owner_model_id
                 .and_then(|mid| parent_to_children.get(&mid))
                 .map(|ch_ids| {
@@ -2077,13 +2121,22 @@ fn import_fbx_nodes(roots: &[FbxNode]) -> Result<SceneAsset, String> {
 
             let v_base = all_verts.len();
             let first_face = face_mat_ids.len();
-            for p in &raw_verts {
-                all_verts.push(mat4_point(&xform, *p));
-            }
-            geom_vert_base.entry(gid).or_default().push((v_base, raw_verts.len()));
+            all_verts.reserve(raw_vert_count);
+            let dst_ptr = unsafe { all_verts.as_mut_ptr().add(v_base) } as usize;
+            let src_floats: &[f64] = &raw_verts;
+            crate::pool::parallel_for(raw_vert_count, 4096, |beg, end| unsafe {
+                let dst = dst_ptr as *mut [f32; 3];
+                for i in beg..end {
+                    let off = i * 3;
+                    dst.add(i).write(mat4_point(&xform, [src_floats[off], src_floats[off + 1], src_floats[off + 2]]));
+                }
+            });
+            // SAFETY: `parallel_for` wrote every element in `v_base..v_base + raw_vert_count`.
+            unsafe { all_verts.set_len(v_base + raw_vert_count) };
+            geom_vert_base.entry(gid).or_default().push((v_base, raw_vert_count));
 
             let flip_winding = mat4_det3(&xform) < 0.0;
-            let max_local = raw_verts.len() as u32;
+            let max_local = raw_vert_count as u32;
             has_any_uv |= uvs.is_some();
             let mut poly: Vec<u32> = Vec::with_capacity(8);
             let mut poly_uvs: Vec<[f32; 2]> = Vec::with_capacity(8);
@@ -2096,9 +2149,9 @@ fn import_fbx_nodes(roots: &[FbxNode]) -> Result<SceneAsset, String> {
                 let corner = FbxCorner { at: pv_i, vertex: local_vi, polygon: local_poly_idx };
 
                 poly.push(local_vi);
-                poly_uvs.push(uvs.as_ref().and_then(|uvs| uvs.at(&corner, raw_verts.len(), pvi.len())).unwrap_or_default());
-                let normal = normals.as_ref().and_then(|normals| normals.at(&corner, raw_verts.len(), pvi.len()));
-                poly_normals.push(normal.map_or([0.0; 3], |n| gltf_read::mat4_normal(&xform, n)));
+                poly_uvs.push(uvs.as_ref().and_then(|uvs| uvs.at(&corner, raw_vert_count, pvi.len())).unwrap_or_default());
+                let normal = normals.as_ref().and_then(|normals| normals.at(&corner, raw_vert_count, pvi.len()));
+                poly_normals.push(normal.map_or([0.0; 3], |n| nmat.apply(n)));
 
                 if is_end {
                     if poly.len() >= 3 && poly.iter().all(|&vi| vi < max_local) {

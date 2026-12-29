@@ -1,6 +1,7 @@
 //! A picture with one number for each pixel, read between its pixels.
 
 use super::texel::{READINGS, Texel};
+use crate::pool::parallel_for;
 
 /// Much faster than the one of the standard library where the processor has no instruction for it.
 #[inline(always)]
@@ -37,33 +38,53 @@ struct Painted {
 const AROUND: usize = 8;
 
 impl Painted {
-    fn of(width: usize, height: usize, across_stride: usize, values: &[[f32; 4]]) -> Self {
+    fn of_raw(width: usize, height: usize, raw_stride: usize, raw: &[f32]) -> Self {
         let shift = (width.max(height) / 64).max(4).ilog2();
         let [across, down] = [width, height].map(|side| (side >> shift) + 1);
         let mut squares = vec![false; across * down];
         let mut furthest = [0.0f32; 2];
         let inv_w = 1.0 / width as f32;
         let inv_h = 1.0 / height as f32;
+        let mut row_hit = vec![false; across];
         for y in 0..height {
-            let row_base = (y + BORDER) * across_stride + BORDER;
-            let row_start = y.saturating_sub(AROUND) >> shift;
-            let row_end = ((y + AROUND) >> shift).min(down - 1);
-            let fy = ((2 * y + 1) as f32 * inv_h - 1.0).abs() + inv_h;
-            let mut any_in_row = false;
-            for x in 0..width {
-                if values[row_base + x][0] == 0.0 {
+            let row = &raw[(y + 1) * raw_stride + 1..(y + 1) * raw_stride + 1 + width];
+            let mut min_x = usize::MAX;
+            let mut max_x = 0usize;
+            let mut prev_r: Option<usize> = None;
+            row_hit.fill(false);
+            for (x, &v) in row.iter().enumerate() {
+                if v == 0.0 {
                     continue;
                 }
-                any_in_row = true;
-                let (left, right) = (x.saturating_sub(AROUND) >> shift, ((x + AROUND) >> shift).min(across - 1));
-                for row in row_start..=row_end {
-                    squares[row * across + left..=row * across + right].fill(true);
+                if min_x == usize::MAX {
+                    min_x = x;
                 }
-                let fx = ((2 * x + 1) as f32 * inv_w - 1.0).abs() + inv_w;
-                furthest[0] = furthest[0].max(fx);
+                max_x = x;
+                let left = x.saturating_sub(AROUND) >> shift;
+                let right = ((x + AROUND) >> shift).min(across - 1);
+                let start = match prev_r {
+                    Some(pr) => left.max(pr + 1),
+                    None => left,
+                };
+                if start <= right {
+                    row_hit[start..=right].fill(true);
+                }
+                prev_r = Some(right);
             }
-            if any_in_row {
+            if min_x != usize::MAX {
+                let fy = ((2 * y + 1) as f32 * inv_h - 1.0).abs() + inv_h;
                 furthest[1] = furthest[1].max(fy);
+                let fx_min = ((2 * min_x + 1) as f32 * inv_w - 1.0).abs() + inv_w;
+                let fx_max = ((2 * max_x + 1) as f32 * inv_w - 1.0).abs() + inv_w;
+                furthest[0] = furthest[0].max(fx_min).max(fx_max);
+                let row_start = y.saturating_sub(AROUND) >> shift;
+                let row_end = ((y + AROUND) >> shift).min(down - 1);
+                for sq_row in row_start..=row_end {
+                    let dst = &mut squares[sq_row * across..(sq_row + 1) * across];
+                    for (d, &h) in dst.iter_mut().zip(row_hit.iter()) {
+                        *d |= h;
+                    }
+                }
             }
         }
         Self { shift, across, down, squares, furthest }
@@ -71,21 +92,69 @@ impl Painted {
 }
 
 impl Gray {
-    pub fn of(width: usize, height: usize, value: impl Fn(usize, usize) -> f32) -> Self {
+    pub fn of(width: usize, height: usize, value: impl Fn(usize, usize) -> f32 + Sync) -> Self {
         let across = width + 2 * BORDER;
-        let mut values = vec![[0.0; 4]; across * (height + 2 * BORDER)];
-        for y in 0..height {
-            let row_base = (y + BORDER) * across + BORDER;
-            for x in 0..width {
-                let at = row_base + x;
-                let v = value(x, y);
-                values[at][0] = v;
-                values[at - 1][1] = v;
-                values[at - across][2] = v;
-                values[at - across - 1][3] = v;
+        let rows = height + 2 * BORDER;
+        let rw = width + 2;
+        let rh = height + 2;
+        let mut raw = vec![0.0f32; rw * rh];
+        if width * height >= 4096 {
+            let raw_ptr = raw.as_mut_ptr() as usize;
+            parallel_for(height, 16, |y_start, y_end| {
+                // SAFETY: each chunk owns disjoint rows `(y + 1) * rw .. (y + 2) * rw` of `raw`.
+                let base = raw_ptr as *mut f32;
+                for y in y_start..y_end {
+                    let row = unsafe { std::slice::from_raw_parts_mut(base.add((y + 1) * rw + 1), width) };
+                    for (x, dst) in row.iter_mut().enumerate() {
+                        *dst = value(x, y);
+                    }
+                }
+            });
+        } else {
+            for y in 0..height {
+                let row = &mut raw[(y + 1) * rw + 1..(y + 1) * rw + 1 + width];
+                for (x, dst) in row.iter_mut().enumerate() {
+                    *dst = value(x, y);
+                }
             }
         }
-        let painted = Painted::of(width, height, across, &values);
+
+        let total = across * rows;
+        let mut values: Vec<[f32; 4]> = Vec::with_capacity(total);
+        // SAFETY: every row `0..rows` of `values` is completely initialized below before read.
+        unsafe { values.set_len(total) };
+        let pack_row = |r: usize, dst: &mut [[f32; 4]]| {
+            if r < BORDER - 1 || r >= height + BORDER {
+                dst.fill([0.0; 4]);
+                return;
+            }
+            let ry0 = (r - (BORDER - 1)) * rw;
+            let r0 = &raw[ry0..ry0 + rw];
+            let r1 = &raw[ry0 + rw..ry0 + 2 * rw];
+            dst[0] = [0.0; 4];
+            for c in 1..=(width + 1) {
+                let rx = c - 1;
+                dst[c] = [r0[rx], r0[rx + 1], r1[rx], r1[rx + 1]];
+            }
+            dst[width + 2..across].fill([0.0; 4]);
+        };
+        if width * height >= 4096 {
+            let val_ptr = values.as_mut_ptr() as usize;
+            parallel_for(rows, 16, |r_start, r_end| {
+                // SAFETY: each chunk owns disjoint rows `r * across .. (r + 1) * across` of `values`.
+                let base = val_ptr as *mut [f32; 4];
+                for r in r_start..r_end {
+                    let dst = unsafe { std::slice::from_raw_parts_mut(base.add(r * across), across) };
+                    pack_row(r, dst);
+                }
+            });
+        } else {
+            for r in 0..rows {
+                pack_row(r, &mut values[r * across..(r + 1) * across]);
+            }
+        }
+
+        let painted = Painted::of_raw(width, height, rw, &raw);
         Self { width, height, values, painted }
     }
 
@@ -93,8 +162,12 @@ impl Gray {
         if self.width < 2 || self.height < 2 {
             return None;
         }
-        let four = |x: usize, y: usize| self.pixel(x, y) + self.pixel(x + 1, y) + self.pixel(x, y + 1) + self.pixel(x + 1, y + 1);
-        Some(Self::of(self.width / 2, self.height / 2, |x, y| four(x * 2, y * 2) / 4.0))
+        let self_across = self.width + 2 * BORDER;
+        let values = &self.values;
+        Some(Self::of(self.width / 2, self.height / 2, |x, y| {
+            let [a, b, c, d] = values[(y * 2 + BORDER) * self_across + (x * 2 + BORDER)];
+            (a + b + c + d) * 0.25
+        }))
     }
 
     pub fn pixel(&self, x: usize, y: usize) -> f32 {

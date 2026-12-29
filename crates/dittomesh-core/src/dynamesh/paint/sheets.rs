@@ -78,7 +78,7 @@ impl Move {
         let (w, h) = (new.size.0 as usize, new.size.1 as usize);
         let tris = new.uv.len() / 3;
         // Texels between the islands stay where they are when the islands do.
-        let stays = old.uv == new.uv && par_fill(tris, |t| was(t) == t as u32).into_iter().all(|same| same);
+        let stays = old.uv == new.uv && (0..tris).all(|t| was(t) == t as u32);
         let whole = stays && old.grid == new.grid;
 
         let owner: Vec<AtomicU32> = par_fill(if whole { 0 } else { w * h }, |_| AtomicU32::new(FREE));

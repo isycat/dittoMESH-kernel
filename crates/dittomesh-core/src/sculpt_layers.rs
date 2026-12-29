@@ -248,8 +248,24 @@ impl SculptLayerStack {
                 }
             };
             let ratio = layer.strength / strength;
-            for (into, offsets) in into.into_iter().zip([&layer.dx, &layer.dy, &layer.dz]) {
-                into.iter_mut().zip(offsets).for_each(|(into, offset)| *into += offset * ratio);
+            if vc >= 16_384 {
+                let [ix, iy, iz] = into;
+                let (ixp, iyp, izp) = (ix.as_mut_ptr() as usize, iy.as_mut_ptr() as usize, iz.as_mut_ptr() as usize);
+                let (ox, oy, oz) = (&layer.dx, &layer.dy, &layer.dz);
+                parallel_for(vc, 8192, |beg, end| unsafe {
+                    let dx = ixp as *mut f32;
+                    let dy = iyp as *mut f32;
+                    let dz = izp as *mut f32;
+                    for v in beg..end {
+                        *dx.add(v) += ox[v] * ratio;
+                        *dy.add(v) += oy[v] * ratio;
+                        *dz.add(v) += oz[v] * ratio;
+                    }
+                });
+            } else {
+                for (into, offsets) in into.into_iter().zip([&layer.dx, &layer.dy, &layer.dz]) {
+                    into.iter_mut().zip(offsets).for_each(|(into, offset)| *into += offset * ratio);
+                }
             }
         }
         self.active_layer = if self.layers.is_empty() {
@@ -270,32 +286,40 @@ impl SculptLayerStack {
         {
             return false;
         }
-        geom.px.copy_from_slice(&self.base_px);
-        geom.py.copy_from_slice(&self.base_py);
-        geom.pz.copy_from_slice(&self.base_pz);
-
-        for l in &self.layers {
-            if !l.shows(vc) {
-                continue;
-            }
-            let s = l.strength;
+        let shown_layers: Vec<(usize, usize, usize, f32)> = self
+            .layers
+            .iter()
+            .filter(|layer| layer.shows(vc))
+            .map(|layer| (layer.dx.as_ptr() as usize, layer.dy.as_ptr() as usize, layer.dz.as_ptr() as usize, layer.strength))
+            .collect();
+        if shown_layers.is_empty() {
+            geom.px.copy_from_slice(&self.base_px);
+            geom.py.copy_from_slice(&self.base_py);
+            geom.pz.copy_from_slice(&self.base_pz);
+        } else {
             let px_p = geom.px.as_mut_ptr() as usize;
             let py_p = geom.py.as_mut_ptr() as usize;
             let pz_p = geom.pz.as_mut_ptr() as usize;
-            let dx_p = l.dx.as_ptr() as usize;
-            let dy_p = l.dy.as_ptr() as usize;
-            let dz_p = l.dz.as_ptr() as usize;
+            let bx = &self.base_px;
+            let by = &self.base_py;
+            let bz = &self.base_pz;
+            let layers_ref = &shown_layers;
             parallel_for(vc, 8192, |beg, end| unsafe {
                 let px = px_p as *mut f32;
                 let py = py_p as *mut f32;
                 let pz = pz_p as *mut f32;
-                let dx = dx_p as *const f32;
-                let dy = dy_p as *const f32;
-                let dz = dz_p as *const f32;
                 for v in beg..end {
-                    *px.add(v) += *dx.add(v) * s;
-                    *py.add(v) += *dy.add(v) * s;
-                    *pz.add(v) += *dz.add(v) * s;
+                    let mut x = bx[v];
+                    let mut y = by[v];
+                    let mut z = bz[v];
+                    for &(dx_p, dy_p, dz_p, s) in layers_ref {
+                        x += *(dx_p as *const f32).add(v) * s;
+                        y += *(dy_p as *const f32).add(v) * s;
+                        z += *(dz_p as *const f32).add(v) * s;
+                    }
+                    *px.add(v) = x;
+                    *py.add(v) = y;
+                    *pz.add(v) = z;
                 }
             });
         }

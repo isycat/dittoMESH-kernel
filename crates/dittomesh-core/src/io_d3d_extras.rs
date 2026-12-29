@@ -302,24 +302,34 @@ fn read_bits(r: &mut Reader<'_>, bits: &mut BitSet, len: usize, place: impl Fn(u
 
 /// Numbers of which often all are zero.
 fn write_floats(out: &mut Vec<u8>, values: &[f32]) {
+    const { assert!(cfg!(target_endian = "little"), "little-endian target required") };
     write_u32(out, values.len() as u32);
     let zero = values.iter().all(|v| v.to_bits() == 0);
     write_u8(out, u8::from(!zero));
     if !zero {
-        out.reserve(values.len() * 4);
-        values.iter().for_each(|&v| write_f32(out, v));
+        // SAFETY: `f32` values are little-endian with no padding.
+        let bytes = unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), std::mem::size_of_val(values)) };
+        out.extend_from_slice(bytes);
     }
 }
 
 fn read_floats(r: &mut Reader<'_>, len: usize) -> Result<Vec<f32>, String> {
+    const { assert!(cfg!(target_endian = "little"), "little-endian target required") };
     if r.read_u32()? as usize != len {
         return Err("invalid number of values in .d3d".into());
     }
     if r.read_u8()? == 0 {
         return Ok(vec![0.0; len]);
     }
-    let bytes = r.take(len.checked_mul(4).ok_or("too many values in .d3d")?)?;
-    Ok(bytes.as_chunks().0.iter().map(|b| f32::from_le_bytes(*b)).collect())
+    let byte_len = len.checked_mul(4).ok_or("too many values in .d3d")?;
+    let bytes = r.take(byte_len)?;
+    let mut out: Vec<f32> = Vec::with_capacity(len);
+    // SAFETY: `out` has capacity `len`, `bytes.len() == len * 4`, little-endian target.
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), out.as_mut_ptr().cast::<u8>(), byte_len);
+        out.set_len(len);
+    }
+    Ok(out)
 }
 
 /// Three lists of `len` numbers.
@@ -505,7 +515,7 @@ fn read_edge_columns(r: &mut Reader<'_>, mesh: &mut Mesh) -> Result<(), String> 
     let topo = mesh.ensure_topology();
     let slots = topo.total_edge_slots();
     let count = r.read_u32()? as usize;
-    let mut edges = Vec::new();
+    let mut edges = Vec::with_capacity(count.min(slots));
     for _ in 0..count {
         let (a, b) = (r.read_u32()?, r.read_u32()?);
         // `set_places` passes over an edge that is not there.
@@ -743,15 +753,25 @@ fn read_level_attributes(r: &mut Reader<'_>, stack: &mut MultiresStack) -> Resul
 }
 
 fn write_indices(out: &mut Vec<u8>, values: &[u32]) {
+    const { assert!(cfg!(target_endian = "little"), "little-endian target required") };
     write_u32(out, values.len() as u32);
-    values.iter().for_each(|&v| write_u32(out, v));
+    // SAFETY: `u32` values are little-endian with no padding.
+    let bytes = unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), std::mem::size_of_val(values)) };
+    out.extend_from_slice(bytes);
 }
 
 /// Reads indices that are all below `end`.
 fn read_indices(r: &mut Reader<'_>, end: usize) -> Result<Vec<u32>, String> {
+    const { assert!(cfg!(target_endian = "little"), "little-endian target required") };
     let len = r.read_u32()? as usize;
-    let bytes = r.take(len.checked_mul(4).ok_or("too many indices in .d3d")?)?;
-    let values: Vec<u32> = bytes.as_chunks().0.iter().map(|b| u32::from_le_bytes(*b)).collect();
+    let byte_len = len.checked_mul(4).ok_or("too many indices in .d3d")?;
+    let bytes = r.take(byte_len)?;
+    let mut values: Vec<u32> = Vec::with_capacity(len);
+    // SAFETY: `values` has capacity `len`, `bytes.len() == len * 4`, little-endian target.
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), values.as_mut_ptr().cast::<u8>(), byte_len);
+        values.set_len(len);
+    }
     if values.iter().any(|&v| v as usize >= end) {
         return Err("invalid index in .d3d".into());
     }

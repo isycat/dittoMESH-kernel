@@ -281,13 +281,18 @@ impl Pbvh {
         }
 
         let leaf_count = n.div_ceil(leaf_size);
-        self.leaves.reserve(leaf_count);
-        self.leaf_min_x.resize(leaf_count, 0.0);
-        self.leaf_min_y.resize(leaf_count, 0.0);
-        self.leaf_min_z.resize(leaf_count, 0.0);
-        self.leaf_max_x.resize(leaf_count, 0.0);
-        self.leaf_max_y.resize(leaf_count, 0.0);
-        self.leaf_max_z.resize(leaf_count, 0.0);
+        for buf in [
+            &mut self.leaf_min_x,
+            &mut self.leaf_min_y,
+            &mut self.leaf_min_z,
+            &mut self.leaf_max_x,
+            &mut self.leaf_max_y,
+            &mut self.leaf_max_z,
+        ] {
+            buf.reserve(leaf_count);
+            // SAFETY: `f32` is `Copy` and every index `0..leaf_count` is written below before read.
+            unsafe { buf.set_len(leaf_count) };
+        }
 
         // List each triangle in the leaf of each of its vertices, and for each leaf the vertices
         // of its triangles that lie in other leaves. The triangles are cut into one run per core.
@@ -369,9 +374,15 @@ impl Pbvh {
             offsets[l + 1] = tris_next;
             outside_offsets[l + 1] = outside_next;
         }
+        let total_leaf_tris = offsets[leaf_count] as usize;
         self.leaf_tris.clear();
-        self.leaf_tris.resize(offsets[leaf_count] as usize, 0);
-        let mut outside_verts = vec![0u32; outside_offsets[leaf_count] as usize];
+        self.leaf_tris.reserve(total_leaf_tris);
+        // SAFETY: `u32` is `Copy` and every index `0..total_leaf_tris` is written in the parallel scatter below.
+        unsafe { self.leaf_tris.set_len(total_leaf_tris) };
+        let total_outside = outside_offsets[leaf_count] as usize;
+        let mut outside_verts: Vec<u32> = Vec::with_capacity(total_outside);
+        // SAFETY: `u32` is `Copy` and every index `0..total_outside` is written in the parallel scatter below.
+        unsafe { outside_verts.set_len(total_outside) };
         let (lists_p, outside_p) = (self.leaf_tris.as_mut_ptr() as usize, outside_verts.as_mut_ptr() as usize);
         parallel_for(runs, 1, |from, to| {
             for run in from..to {
@@ -436,15 +447,9 @@ impl Pbvh {
             self.leaf_boundary_offsets.push(self.leaf_boundary_verts.len() as u32);
         }
 
-        self.leaves.resize(
-            leaf_count,
-            PbvhLeaf {
-                vert_start: 0,
-                vert_count: 0,
-                tri_offset: 0,
-                tri_count: 0,
-            },
-        );
+        self.leaves.reserve(leaf_count);
+        // SAFETY: `PbvhLeaf` is `Copy` and every index `0..leaf_count` is written in the parallel loop below.
+        unsafe { self.leaves.set_len(leaf_count) };
         let leaves_p = self.leaves.as_mut_ptr() as usize;
         let min_xp = self.leaf_min_x.as_mut_ptr() as usize;
         let min_yp = self.leaf_min_y.as_mut_ptr() as usize;

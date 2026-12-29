@@ -1490,15 +1490,8 @@ pub fn visibility_reveal_all(attrs: &mut AttributeStore) {
 pub fn visibility_invert(geom: &GeometryStore, attrs: &mut AttributeStore) -> u32 {
     let vc = geom.vertex_count();
     attrs.vert_hide.resize(vc, false);
-    let mut hidden = 0u32;
-    for v in 0..vc {
-        let next = !attrs.vert_hide.get(v);
-        attrs.vert_hide.set(v, next);
-        if next {
-            hidden += 1;
-        }
-    }
-    hidden
+    attrs.vert_hide.invert_all();
+    attrs.vert_hide.count_ones() as u32
 }
 
 // ============================================================================
@@ -1508,15 +1501,41 @@ pub fn visibility_invert(geom: &GeometryStore, attrs: &mut AttributeStore) -> u3
 pub fn box_hide(geom: &GeometryStore, attrs: &mut AttributeStore, min: [f32; 3], max: [f32; 3], hide: bool) -> u32 {
     let vc = geom.vertex_count();
     attrs.vert_hide.resize(vc, false);
-    let mut affected = 0u32;
-    for v in 0..vc {
-        let (x, y, z) = (geom.px[v], geom.py[v], geom.pz[v]);
-        if x >= min[0] && x <= max[0] && y >= min[1] && y <= max[1] && z >= min[2] && z <= max[2] {
-            attrs.vert_hide.set(v, hide);
-            affected += 1;
+    let words = attrs.vert_hide.as_words_mut();
+    let word_count = words.len();
+    let words_p = words.as_mut_ptr() as usize;
+    let affected = std::sync::atomic::AtomicU32::new(0);
+    let px = &geom.px;
+    let py = &geom.py;
+    let pz = &geom.pz;
+    parallel_for(word_count, 64, |w_beg, w_end| unsafe {
+        let wp = words_p as *mut u64;
+        let mut local = 0u32;
+        for wi in w_beg..w_end {
+            let v_beg = wi << 6;
+            let v_end = (v_beg + 64).min(vc);
+            let mut hit_mask = 0u64;
+            for v in v_beg..v_end {
+                let (x, y, z) = (px[v], py[v], pz[v]);
+                if x >= min[0] && x <= max[0] && y >= min[1] && y <= max[1] && z >= min[2] && z <= max[2] {
+                    hit_mask |= 1u64 << (v - v_beg);
+                }
+            }
+            if hit_mask != 0 {
+                let slot = wp.add(wi);
+                if hide {
+                    *slot |= hit_mask;
+                } else {
+                    *slot &= !hit_mask;
+                }
+                local += hit_mask.count_ones();
+            }
         }
-    }
-    affected
+        if local > 0 {
+            affected.fetch_add(local, std::sync::atomic::Ordering::Relaxed);
+        }
+    });
+    affected.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 pub fn box_face_set(geom: &GeometryStore, attrs: &mut AttributeStore, min: [f32; 3], max: [f32; 3], face_set_id: i32) -> u32 {
@@ -1632,16 +1651,42 @@ pub fn lasso_hide(
     if poly.edges.is_empty() {
         return 0;
     }
-    let mut affected = 0u32;
-    for v in 0..vc {
-        let u = geom.px[v] * axis_u[0] + geom.py[v] * axis_u[1] + geom.pz[v] * axis_u[2];
-        let w = geom.px[v] * axis_v[0] + geom.py[v] * axis_v[1] + geom.pz[v] * axis_v[2];
-        if poly.contains(u, w) {
-            attrs.vert_hide.set(v, hide);
-            affected += 1;
+    let words = attrs.vert_hide.as_words_mut();
+    let word_count = words.len();
+    let words_p = words.as_mut_ptr() as usize;
+    let affected = std::sync::atomic::AtomicU32::new(0);
+    let px = &geom.px;
+    let py = &geom.py;
+    let pz = &geom.pz;
+    parallel_for(word_count, 64, |w_beg, w_end| unsafe {
+        let wp = words_p as *mut u64;
+        let mut local = 0u32;
+        for wi in w_beg..w_end {
+            let v_beg = wi << 6;
+            let v_end = (v_beg + 64).min(vc);
+            let mut hit_mask = 0u64;
+            for v in v_beg..v_end {
+                let u = px[v] * axis_u[0] + py[v] * axis_u[1] + pz[v] * axis_u[2];
+                let w = px[v] * axis_v[0] + py[v] * axis_v[1] + pz[v] * axis_v[2];
+                if poly.contains(u, w) {
+                    hit_mask |= 1u64 << (v - v_beg);
+                }
+            }
+            if hit_mask != 0 {
+                let slot = wp.add(wi);
+                if hide {
+                    *slot |= hit_mask;
+                } else {
+                    *slot &= !hit_mask;
+                }
+                local += hit_mask.count_ones();
+            }
         }
-    }
-    affected
+        if local > 0 {
+            affected.fetch_add(local, std::sync::atomic::Ordering::Relaxed);
+        }
+    });
+    affected.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Lasso Face Set assignment over a 2D polygon projected onto `(axis_u, axis_v)`.

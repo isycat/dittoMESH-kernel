@@ -155,6 +155,11 @@ impl BitSet {
     }
 
     #[inline]
+    pub fn as_words_mut(&mut self) -> &mut [u64] {
+        &mut self.words
+    }
+
+    #[inline]
     pub fn iter_ones(&self) -> BitSetOnes<'_> {
         BitSetOnes {
             words: &self.words,

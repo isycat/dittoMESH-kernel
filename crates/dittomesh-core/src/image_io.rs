@@ -409,6 +409,18 @@ pub fn encode_png(tex: &Tex2D, bit_depth_16: bool, srgb: bool) -> Vec<u8> {
 /// Encodes a **PNG** with only the numbers that are needed. `dither` hides the steps of 8 bits and is for colours: plain
 /// numbers would come back changed.
 pub fn encode_png_as(tex: &Tex2D, pixels: PngPixels, bit_depth_16: bool, srgb: bool, dither: bool) -> Vec<u8> {
+    encode_png_as_flipped(tex, false, pixels, bit_depth_16, srgb, dither)
+}
+
+/// Like [`encode_png_as`], optionally reading rows bottom-to-top (`flip_v = true`) without cloning the texture.
+pub(crate) fn encode_png_as_flipped(
+    tex: &Tex2D,
+    flip_v: bool,
+    pixels: PngPixels,
+    bit_depth_16: bool,
+    srgb: bool,
+    dither: bool,
+) -> Vec<u8> {
     let w = tex.width.max(1);
     let h = tex.height.max(1);
     let (kept, color_type) = match pixels {
@@ -416,23 +428,12 @@ pub fn encode_png_as(tex: &Tex2D, pixels: PngPixels, bit_depth_16: bool, srgb: b
         PngPixels::Rgb => (3, 2),
         PngPixels::Rgba => (4, 6),
     };
-    let row_numbers = w as usize * 4;
     let bpp = kept * if bit_depth_16 { 2 } else { 1 };
     let stride = w as usize * bpp;
     let raw = if bit_depth_16 {
-        let mut raw = Vec::with_capacity(stride * h as usize);
-        for row in tex.pack_rgba16_unorm(srgb).chunks_exact(row_numbers) {
-            raw.extend(row.chunks_exact(4).flat_map(|px| &px[..kept]).flat_map(|v| v.to_be_bytes()));
-        }
-        raw
-    } else if kept == 4 {
-        tex.pack_rgba8_dithered(srgb, dither)
+        tex.pack_channels_16be(flip_v, kept, srgb)
     } else {
-        let mut raw = Vec::with_capacity(stride * h as usize);
-        for row in tex.pack_rgba8_dithered(srgb, dither).chunks_exact(row_numbers) {
-            raw.extend(row.chunks_exact(4).flat_map(|px| &px[..kept]));
-        }
-        raw
+        tex.pack_channels_8(flip_v, kept, srgb, dither)
     };
 
     let z = zlib_encode(&filter_rows(&raw, stride, bpp));
@@ -456,7 +457,8 @@ pub fn decode_png(bytes: &[u8], decode_srgb: bool) -> Result<Tex2D, String> {
     }
     let mut pos = 8usize;
     let (mut w, mut h, mut bit_depth, mut color_type) = (0u32, 0u32, 0u8, 0u8);
-    let mut idat = Vec::new();
+    let mut single_idat: Option<&[u8]> = None;
+    let mut idat_buf = Vec::new();
     while pos + 12 <= bytes.len() {
         let len = u32::from_be_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
         let tag = &bytes[pos + 4..pos + 8];
@@ -470,12 +472,25 @@ pub fn decode_png(bytes: &[u8], decode_srgb: bool) -> Result<Tex2D, String> {
                 bit_depth = payload[8];
                 color_type = payload[9];
             }
-            b"IDAT" => idat.extend_from_slice(payload),
+            b"IDAT" => {
+                if idat_buf.is_empty() {
+                    if let Some(prev) = single_idat.take() {
+                        idat_buf.reserve(prev.len() + payload.len());
+                        idat_buf.extend_from_slice(prev);
+                        idat_buf.extend_from_slice(payload);
+                    } else {
+                        single_idat = Some(payload);
+                    }
+                } else {
+                    idat_buf.extend_from_slice(payload);
+                }
+            }
             b"IEND" => break,
             _ => {}
         }
         pos = chunk_end;
     }
+    let idat: &[u8] = single_idat.unwrap_or(&idat_buf);
     if w == 0 || h == 0 || w > 32768 || h > 32768 || (bit_depth != 8 && bit_depth != 16) {
         return Err(format!("unsupported PNG geometry/depth: {w}x{h} {bit_depth}b"));
     }
@@ -488,12 +503,15 @@ pub fn decode_png(bytes: &[u8], decode_srgb: bool) -> Result<Tex2D, String> {
     };
     let bpp = ch * (bit_depth as usize / 8);
     let stride = w as usize * bpp;
-    let raw = zlib_decode_with_capacity(&idat, h as usize * (stride + 1))?;
+    let raw = zlib_decode_with_capacity(idat, h as usize * (stride + 1))?;
     if raw.len() < h as usize * (stride + 1) {
         return Err("truncated PNG scanlines".into());
     }
 
-    let mut recon = vec![0u8; h as usize * stride];
+    let recon_len = h as usize * stride;
+    let mut recon: Vec<u8> = Vec::with_capacity(recon_len);
+    // SAFETY: `u8` is Copy; the reconstruction loop below writes every row `0..h` in order before any later row reads it.
+    unsafe { recon.set_len(recon_len); }
     for y in 0..h as usize {
         let filt = raw[y * (stride + 1)];
         let src = &raw[y * (stride + 1) + 1..y * (stride + 1) + 1 + stride];
@@ -554,12 +572,15 @@ pub fn decode_png(bytes: &[u8], decode_srgb: bool) -> Result<Tex2D, String> {
         }
     }
 
-    let mut out = Tex2D::new(w, h, [0.0, 0.0, 0.0, 1.0]);
+    let npix = w as usize * h as usize;
+    let mut out_data: Vec<[f32; 4]> = Vec::with_capacity(npix);
+    // SAFETY: `[f32; 4]` is Copy; `parallel_for(npix, ...)` below writes every pixel `0..npix` unconditionally.
+    unsafe { out_data.set_len(npix); }
+    let mut out = Tex2D { width: w, height: h, data: out_data };
     let lut8: [f32; 256] = std::array::from_fn(|i| {
         let v = i as f32 * (1.0 / 255.0);
         if decode_srgb { srgb_to_linear(v) } else { v }
     });
-    let npix = w as usize * h as usize;
     let dst_p = out.data.as_mut_ptr() as usize;
     let recon_ref = &recon;
     crate::pool::parallel_for(npix, 4096, |p_beg, p_end| {
@@ -695,21 +716,40 @@ pub fn encode_exr_channels(
     }
 
     // 4. Scanline data blocks (y: i32, payload_size: i32, then channel-planar scanline data in alphabetical order!)
-    for y in 0..h as usize {
-        out.extend_from_slice(&(y as i32).to_le_bytes());
-        out.extend_from_slice(&(line_payload_bytes as i32).to_le_bytes());
-        let row = y * w as usize;
-        for vals in channels.values() {
-            for x in 0..w as usize {
-                let v = vals.get(row + x).copied().unwrap_or(0.0);
+    let payload_start = out.len();
+    let total_payload = (h as usize) * line_block_bytes;
+    out.reserve(total_payload);
+    // SAFETY: `u8` is Copy; `parallel_for(h, ...)` below writes every byte of each scanline block `0..h`.
+    unsafe { out.set_len(payload_start + total_payload); }
+    let ch_slices: Vec<&[f32]> = channels.values().map(Vec::as_slice).collect();
+    let ch_ref = &ch_slices;
+    let wu = w as usize;
+    let out_p = out.as_mut_ptr() as usize;
+    crate::pool::parallel_for(h as usize, 16, |y_beg, y_end| unsafe {
+        let base_ptr = (out_p as *mut u8).add(payload_start);
+        for y in y_beg..y_end {
+            let block = std::slice::from_raw_parts_mut(base_ptr.add(y * line_block_bytes), line_block_bytes);
+            block[0..4].copy_from_slice(&(y as i32).to_le_bytes());
+            block[4..8].copy_from_slice(&(line_payload_bytes as i32).to_le_bytes());
+            let mut pos = 8usize;
+            let row = y * wu;
+            for vals in ch_ref {
                 if use_half_float {
-                    out.extend_from_slice(&f32_to_f16(v).to_le_bytes());
+                    for x in 0..wu {
+                        let v = vals.get(row + x).copied().unwrap_or(0.0);
+                        block[pos..pos + 2].copy_from_slice(&f32_to_f16(v).to_le_bytes());
+                        pos += 2;
+                    }
                 } else {
-                    out.extend_from_slice(&v.to_le_bytes());
+                    for x in 0..wu {
+                        let v = vals.get(row + x).copied().unwrap_or(0.0);
+                        block[pos..pos + 4].copy_from_slice(&v.to_le_bytes());
+                        pos += 4;
+                    }
                 }
             }
         }
-    }
+    });
     out
 }
 
@@ -823,44 +863,125 @@ pub fn decode_exr_channels(bytes: &[u8]) -> Result<(u32, u32, BTreeMap<String, V
         return Err("empty or invalid EXR dimensions or channels".into());
     }
     let (w, h) = (w64 as u32, h64 as u32);
-    let npix = (w as usize) * (h as usize);
-    let mut out_chs: Vec<Vec<f32>> = vec![vec![0.0f32; npix]; ch_meta.len()];
+    let wu = w as usize;
+    let hu = h as usize;
+    let npix = wu * hu;
 
-    if pos.checked_add((h as usize) * 8).is_none_or(|end| end > bytes.len()) { return Err("truncated EXR offset table".into()); }
-    for row_i in 0..h as usize {
+    let mut expected_row_bytes = 0usize;
+    let mut ptypes: Vec<i32> = Vec::with_capacity(ch_meta.len());
+    for &(_, ptype) in &ch_meta {
+        let ch_bytes = match ptype {
+            1 => wu.checked_mul(2),
+            0 | 2 => wu.checked_mul(4),
+            _ => return Err(format!("unknown EXR pixel type {ptype}")),
+        }
+        .ok_or_else(|| "EXR scanline size overflow".to_string())?;
+        expected_row_bytes = expected_row_bytes
+            .checked_add(ch_bytes)
+            .ok_or_else(|| "EXR scanline size overflow".to_string())?;
+        ptypes.push(ptype);
+    }
+
+    if pos.checked_add(hu * 8).is_none_or(|end| end > bytes.len()) { return Err("truncated EXR offset table".into()); }
+    let mut scanlines: Vec<(usize, usize)> = Vec::with_capacity(hu);
+    let mut seen_row = vec![false; hu];
+    let mut all_unique = true;
+    for row_i in 0..hu {
         let off = u64::from_le_bytes(bytes[pos + row_i * 8..pos + row_i * 8 + 8].try_into().unwrap()) as usize;
         if off.checked_add(8).is_none_or(|end| end > bytes.len()) { return Err("truncated EXR scanline header".into()); }
         let y_coord = (i32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()) as i64) - (data_win[1] as i64);
         let payload_i = i32::from_le_bytes(bytes[off + 4..off + 8].try_into().unwrap());
         if payload_i < 0 { return Err("negative EXR scanline payload".into()); }
         let payload_sz = payload_i as usize;
-        if y_coord < 0 || y_coord >= h as i64 || off.checked_add(8).and_then(|v| v.checked_add(payload_sz)).is_none_or(|end| end > bytes.len()) {
+        if y_coord < 0
+            || y_coord >= h as i64
+            || payload_sz < expected_row_bytes
+            || off.checked_add(8).and_then(|v| v.checked_add(payload_sz)).is_none_or(|end| end > bytes.len())
+        {
             return Err("invalid EXR scanline bounds".into());
         }
-        let mut dp = off + 8;
-        let row_base = (y_coord as usize) * (w as usize);
-        for (ci, &(_, ptype)) in ch_meta.iter().enumerate() {
-            match ptype {
-                1 => { // HALF
-                    for x in 0..w as usize {
-                        let bits = u16::from_le_bytes([bytes[dp], bytes[dp + 1]]);
-                        out_chs[ci][row_base + x] = f16_to_f32(bits);
-                        dp += 2;
+        let yu = y_coord as usize;
+        if seen_row[yu] {
+            all_unique = false;
+        } else {
+            seen_row[yu] = true;
+        }
+        scanlines.push((off + 8, yu));
+    }
+
+    let mut out_chs: Vec<Vec<f32>> = if all_unique {
+        (0..ch_meta.len())
+            .map(|_| {
+                let mut v = Vec::with_capacity(npix);
+                // SAFETY: `f32` is Copy; `all_unique` guarantees every row `0..hu` is written exactly once below.
+                unsafe { v.set_len(npix); }
+                v
+            })
+            .collect()
+    } else {
+        vec![vec![0.0f32; npix]; ch_meta.len()]
+    };
+
+    if all_unique && npix >= 4096 {
+        let ch_ptrs: Vec<usize> = out_chs.iter_mut().map(|v| v.as_mut_ptr() as usize).collect();
+        let ch_ptrs_ref = &ch_ptrs;
+        let ptypes_ref = &ptypes;
+        let scan_ref = &scanlines;
+        crate::pool::parallel_for(hu, 16, |r_beg, r_end| unsafe {
+            for r in r_beg..r_end {
+                let (mut dp, yu) = scan_ref[r];
+                let row_base = yu * wu;
+                for (ci, &ptype) in ptypes_ref.iter().enumerate() {
+                    let dst = (ch_ptrs_ref[ci] as *mut f32).add(row_base);
+                    match ptype {
+                        1 => {
+                            for x in 0..wu {
+                                let bits = u16::from_le_bytes([bytes[dp], bytes[dp + 1]]);
+                                *dst.add(x) = f16_to_f32(bits);
+                                dp += 2;
+                            }
+                        }
+                        2 => {
+                            for x in 0..wu {
+                                *dst.add(x) = f32::from_le_bytes(bytes[dp..dp + 4].try_into().unwrap());
+                                dp += 4;
+                            }
+                        }
+                        _ => {
+                            for x in 0..wu {
+                                *dst.add(x) = u32::from_le_bytes(bytes[dp..dp + 4].try_into().unwrap()) as f32;
+                                dp += 4;
+                            }
+                        }
                     }
                 }
-                2 => { // FLOAT
-                    for x in 0..w as usize {
-                        out_chs[ci][row_base + x] = f32::from_le_bytes(bytes[dp..dp + 4].try_into().unwrap());
-                        dp += 4;
+            }
+        });
+    } else {
+        for &(mut dp, yu) in &scanlines {
+            let row_base = yu * wu;
+            for (ci, &ptype) in ptypes.iter().enumerate() {
+                match ptype {
+                    1 => {
+                        for x in 0..wu {
+                            let bits = u16::from_le_bytes([bytes[dp], bytes[dp + 1]]);
+                            out_chs[ci][row_base + x] = f16_to_f32(bits);
+                            dp += 2;
+                        }
+                    }
+                    2 => {
+                        for x in 0..wu {
+                            out_chs[ci][row_base + x] = f32::from_le_bytes(bytes[dp..dp + 4].try_into().unwrap());
+                            dp += 4;
+                        }
+                    }
+                    _ => {
+                        for x in 0..wu {
+                            out_chs[ci][row_base + x] = u32::from_le_bytes(bytes[dp..dp + 4].try_into().unwrap()) as f32;
+                            dp += 4;
+                        }
                     }
                 }
-                0 => { // UINT
-                    for x in 0..w as usize {
-                        out_chs[ci][row_base + x] = u32::from_le_bytes(bytes[dp..dp + 4].try_into().unwrap()) as f32;
-                        dp += 4;
-                    }
-                }
-                _ => return Err(format!("unknown EXR pixel type {ptype}")),
             }
         }
     }
@@ -876,20 +997,26 @@ pub fn decode_exr_channels(bytes: &[u8]) -> Result<(u32, u32, BTreeMap<String, V
 pub fn decode_exr_tex2d(bytes: &[u8]) -> Result<Tex2D, String> {
     let (w, h, ch) = decode_exr_channels(bytes)?;
     let n = (w as usize) * (h as usize);
-    let r = ch.get("R").or_else(|| ch.get("Y"));
-    let g = ch.get("G").or(r);
-    let b = ch.get("B").or(r);
-    let a = ch.get("A");
-    let mut tex = Tex2D::new(w, h, [0.0, 0.0, 0.0, 1.0]);
-    for i in 0..n {
-        tex.data[i] = [
-            r.and_then(|v| v.get(i).copied()).unwrap_or(0.0),
-            g.and_then(|v| v.get(i).copied()).unwrap_or(0.0),
-            b.and_then(|v| v.get(i).copied()).unwrap_or(0.0),
-            a.and_then(|v| v.get(i).copied()).unwrap_or(1.0),
-        ];
-    }
-    Ok(tex)
+    let r = ch.get("R").or_else(|| ch.get("Y")).map(Vec::as_slice);
+    let g = ch.get("G").map(Vec::as_slice).or(r);
+    let b = ch.get("B").map(Vec::as_slice).or(r);
+    let a = ch.get("A").map(Vec::as_slice);
+    let mut data: Vec<[f32; 4]> = Vec::with_capacity(n);
+    // SAFETY: `[f32; 4]` is Copy; `parallel_for(n, ...)` writes every pixel `0..n` unconditionally.
+    unsafe { data.set_len(n); }
+    let dst_p = data.as_mut_ptr() as usize;
+    crate::pool::parallel_for(n, 4096, |s, e| unsafe {
+        let dst = dst_p as *mut [f32; 4];
+        for i in s..e {
+            *dst.add(i) = [
+                r.and_then(|v| v.get(i).copied()).unwrap_or(0.0),
+                g.and_then(|v| v.get(i).copied()).unwrap_or(0.0),
+                b.and_then(|v| v.get(i).copied()).unwrap_or(0.0),
+                a.and_then(|v| v.get(i).copied()).unwrap_or(1.0),
+            ];
+        }
+    });
+    Ok(Tex2D { width: w, height: h, data })
 }
 
 // ============================================================================
@@ -899,23 +1026,37 @@ pub fn decode_exr_tex2d(bytes: &[u8]) -> Result<Tex2D, String> {
 /// Encodes an unclamped HDR `Tex2D` into **Radiance `.hdr` (RGBE)** format!
 pub fn encode_hdr_rgbe(tex: &Tex2D) -> Vec<u8> {
     let mut out = format!("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y {} +X {}\n", tex.height, tex.width).into_bytes();
-    out.reserve(tex.data.len() * 4);
-    for px in &tex.data {
-        let r = px[0].max(0.0);
-        let g = px[1].max(0.0);
-        let b = px[2].max(0.0);
-        let max_c = r.max(g).max(b);
-        if max_c < 1e-32 {
-            out.extend_from_slice(&[0, 0, 0, 0]);
-        } else {
-            let exp = max_c.log2().floor() as i32 + 1;
-            let scale = 2.0f32.powi(-exp) * 256.0;
-            out.push((r * scale).clamp(0.0, 255.0) as u8);
-            out.push((g * scale).clamp(0.0, 255.0) as u8);
-            out.push((b * scale).clamp(0.0, 255.0) as u8);
-            out.push((exp + 128).clamp(0, 255) as u8);
+    let hdr_len = out.len();
+    let n = tex.data.len();
+    out.reserve(n * 4);
+    // SAFETY: `u8` is Copy; `parallel_for(n, ...)` writes all `4` bytes for every pixel `0..n`.
+    unsafe { out.set_len(hdr_len + n * 4); }
+    let dst_p = out.as_mut_ptr() as usize;
+    let src = &tex.data;
+    crate::pool::parallel_for(n, 4096, |s, e| unsafe {
+        let dst = (dst_p as *mut u8).add(hdr_len);
+        for i in s..e {
+            let px = src[i];
+            let r = px[0].max(0.0);
+            let g = px[1].max(0.0);
+            let b = px[2].max(0.0);
+            let max_c = r.max(g).max(b);
+            let base = i * 4;
+            if max_c < 1e-32 {
+                *dst.add(base) = 0;
+                *dst.add(base + 1) = 0;
+                *dst.add(base + 2) = 0;
+                *dst.add(base + 3) = 0;
+            } else {
+                let exp = max_c.log2().floor() as i32 + 1;
+                let scale = 2.0f32.powi(-exp) * 256.0;
+                *dst.add(base) = (r * scale).clamp(0.0, 255.0) as u8;
+                *dst.add(base + 1) = (g * scale).clamp(0.0, 255.0) as u8;
+                *dst.add(base + 2) = (b * scale).clamp(0.0, 255.0) as u8;
+                *dst.add(base + 3) = (exp + 128).clamp(0, 255) as u8;
+            }
         }
-    }
+    });
     out
 }
 
@@ -1003,7 +1144,8 @@ pub fn decode_hdr_rgbe(bytes: &[u8]) -> Result<Tex2D, String> {
 
 /// Encodes `Tex2D` as a standard 32-bit uncompressed **TGA** (BGRA, top-left origin)!
 pub fn encode_tga(tex: &Tex2D, srgb: bool) -> Vec<u8> {
-    let mut out = Vec::with_capacity(18 + tex.data.len() * 4);
+    let n = tex.data.len();
+    let mut out = Vec::with_capacity(18 + n * 4);
     let mut hdr = [0u8; 18];
     hdr[2] = 2; // uncompressed true-color
     hdr[12..14].copy_from_slice(&(tex.width as u16).to_le_bytes());
@@ -1011,13 +1153,25 @@ pub fn encode_tga(tex: &Tex2D, srgb: bool) -> Vec<u8> {
     hdr[16] = 32;
     hdr[17] = 0x28; // top-left origin + 8-bit alpha
     out.extend_from_slice(&hdr);
-    for px in &tex.data {
-        let c = |v: f32| {
-            let x = if srgb { linear_to_srgb_lut(v) } else { v.clamp(0.0, 1.0) };
-            (x * 255.0 + 0.5) as u8
-        };
-        out.extend_from_slice(&[c(px[2]), c(px[1]), c(px[0]), (px[3].clamp(0.0, 1.0) * 255.0 + 0.5) as u8]);
-    }
+    // SAFETY: `u8` is Copy; `parallel_for(n, ...)` writes all 4 bytes for every pixel `0..n`.
+    unsafe { out.set_len(18 + n * 4); }
+    let dst_p = out.as_mut_ptr() as usize;
+    let src = &tex.data;
+    crate::pool::parallel_for(n, 4096, |s, e| unsafe {
+        let dst = (dst_p as *mut u8).add(18);
+        for i in s..e {
+            let px = src[i];
+            let c = |v: f32| {
+                let x = if srgb { linear_to_srgb_lut(v) } else { v.clamp(0.0, 1.0) };
+                (x * 255.0 + 0.5) as u8
+            };
+            let base = i * 4;
+            *dst.add(base) = c(px[2]);
+            *dst.add(base + 1) = c(px[1]);
+            *dst.add(base + 2) = c(px[0]);
+            *dst.add(base + 3) = (px[3].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+        }
+    });
     out
 }
 

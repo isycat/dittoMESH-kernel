@@ -74,10 +74,9 @@ impl LayerPixels<'_> {
     }
 
     #[inline(always)]
-    fn texel(&self, x: u32, y: u32) -> [f32; 3] {
-        let at = (y as usize * self.width as usize + x as usize) * self.components as usize;
+    fn texel_with(&self, x: usize, y: usize, lut: &[f32; 256]) -> [f32; 3] {
+        let at = (y * self.width as usize + x) * self.components as usize;
         if self.srgb {
-            let lut = srgb_u8_to_linear_lut();
             if self.components == 1 {
                 [self.values.at_linear(at, lut); 3]
             } else {
@@ -94,33 +93,175 @@ impl LayerPixels<'_> {
         }
     }
 
-    /// The color at a texel of a texture of `w` by `h`: the very same one if the picture has that size, else blended from the nearest four.
-    #[inline]
-    fn sample(&self, x: u32, y: u32, (w, h): (u32, u32)) -> [f32; 3] {
+    #[inline(always)]
+    fn gray_with(&self, x: usize, y: usize, lut: &[f32; 256]) -> f32 {
+        let at = (y * self.width as usize + x) * self.components as usize;
+        if self.srgb {
+            self.values.at_linear(at, lut)
+        } else {
+            self.values.at(at)
+        }
+    }
+
+    /// Reads one contiguous row span `x0..x1` at row `y` into `out` (length `x1 - x0`), hoisting format/sRGB/size dispatch.
+    fn read_row_rgb(&self, y: u32, x0: u32, x1: u32, (w, h): (u32, u32), lut: &[f32; 256], out: &mut [[f32; 3]]) {
+        let tw = (x1 - x0) as usize;
         if (self.width, self.height) == (w, h) {
-            return self.texel(x, y);
+            let comps = self.components as usize;
+            let row_base = (y as usize * self.width as usize + x0 as usize) * comps;
+            match (self.values, self.srgb, comps) {
+                (PixelValues::Bits8(vals), false, 1) => {
+                    for (dx, dst) in out[..tw].iter_mut().enumerate() {
+                        *dst = [U8_TO_F32[usize::from(vals[row_base + dx])]; 3];
+                    }
+                }
+                (PixelValues::Bits8(vals), true, 1) => {
+                    for (dx, dst) in out[..tw].iter_mut().enumerate() {
+                        *dst = [lut[usize::from(vals[row_base + dx])]; 3];
+                    }
+                }
+                (PixelValues::Bits8(vals), false, c) => {
+                    for (dx, dst) in out[..tw].iter_mut().enumerate() {
+                        let i = row_base + dx * c;
+                        *dst = [U8_TO_F32[usize::from(vals[i])], U8_TO_F32[usize::from(vals[i + 1])], U8_TO_F32[usize::from(vals[i + 2])]];
+                    }
+                }
+                (PixelValues::Bits8(vals), true, c) => {
+                    for (dx, dst) in out[..tw].iter_mut().enumerate() {
+                        let i = row_base + dx * c;
+                        *dst = [lut[usize::from(vals[i])], lut[usize::from(vals[i + 1])], lut[usize::from(vals[i + 2])]];
+                    }
+                }
+                (PixelValues::Bits16(vals), false, 1) => {
+                    const INV16: f32 = 1.0 / 65535.0;
+                    for (dx, dst) in out[..tw].iter_mut().enumerate() {
+                        *dst = [f32::from(vals[row_base + dx]) * INV16; 3];
+                    }
+                }
+                (PixelValues::Bits16(vals), false, c) => {
+                    const INV16: f32 = 1.0 / 65535.0;
+                    for (dx, dst) in out[..tw].iter_mut().enumerate() {
+                        let i = row_base + dx * c;
+                        *dst = [f32::from(vals[i]) * INV16, f32::from(vals[i + 1]) * INV16, f32::from(vals[i + 2]) * INV16];
+                    }
+                }
+                (PixelValues::Float(vals), false, 1) => {
+                    for (dx, dst) in out[..tw].iter_mut().enumerate() {
+                        *dst = [vals[row_base + dx]; 3];
+                    }
+                }
+                (PixelValues::Float(vals), false, c) => {
+                    for (dx, dst) in out[..tw].iter_mut().enumerate() {
+                        let i = row_base + dx * c;
+                        *dst = [vals[i], vals[i + 1], vals[i + 2]];
+                    }
+                }
+                _ => {
+                    let y = y as usize;
+                    for (dx, dst) in out[..tw].iter_mut().enumerate() {
+                        *dst = self.texel_with(x0 as usize + dx, y, lut);
+                    }
+                }
+            }
+            return;
         }
         let place = |at: u32, size: u32, own: u32| {
             let at = ((at as f32 + 0.5) * (own as f32 / size as f32) - 0.5).clamp(0.0, (own - 1) as f32);
-            (at as u32, (at as u32 + 1).min(own - 1), at.fract())
+            (at as usize, (at as usize + 1).min(own as usize - 1), at.fract())
         };
-        let (x0, x1, fx) = place(x, w, self.width);
         let (y0, y1, fy) = place(y, h, self.height);
-        let c00 = self.texel(x0, y0);
-        let c10 = self.texel(x1, y0);
-        let c01 = self.texel(x0, y1);
-        let c11 = self.texel(x1, y1);
-        let m0 = [c00[0] + (c10[0] - c00[0]) * fx, c00[1] + (c10[1] - c00[1]) * fx, c00[2] + (c10[2] - c00[2]) * fx];
-        let m1 = [c01[0] + (c11[0] - c01[0]) * fx, c01[1] + (c11[1] - c01[1]) * fx, c01[2] + (c11[2] - c01[2]) * fx];
-        [m0[0] + (m1[0] - m0[0]) * fy, m0[1] + (m1[1] - m0[1]) * fy, m0[2] + (m1[2] - m0[2]) * fy]
+        for (dx, dst) in out[..tw].iter_mut().enumerate() {
+            let (ix0, ix1, fx) = place(x0 + dx as u32, w, self.width);
+            let c00 = self.texel_with(ix0, y0, lut);
+            let c10 = self.texel_with(ix1, y0, lut);
+            let c01 = self.texel_with(ix0, y1, lut);
+            let c11 = self.texel_with(ix1, y1, lut);
+            let m0 = [c00[0] + (c10[0] - c00[0]) * fx, c00[1] + (c10[1] - c00[1]) * fx, c00[2] + (c10[2] - c00[2]) * fx];
+            let m1 = [c01[0] + (c11[0] - c01[0]) * fx, c01[1] + (c11[1] - c01[1]) * fx, c01[2] + (c11[2] - c01[2]) * fx];
+            *dst = [m0[0] + (m1[0] - m0[0]) * fy, m0[1] + (m1[1] - m0[1]) * fy, m0[2] + (m1[2] - m0[2]) * fy];
+        }
+    }
+
+    /// Reads channel 0 of one contiguous row span `x0..x1` at row `y` into `out` (length `x1 - x0`).
+    fn read_row_gray(&self, y: u32, x0: u32, x1: u32, (w, h): (u32, u32), lut: &[f32; 256], out: &mut [f32]) {
+        let tw = (x1 - x0) as usize;
+        if (self.width, self.height) == (w, h) {
+            let comps = self.components as usize;
+            let row_base = (y as usize * self.width as usize + x0 as usize) * comps;
+            match (self.values, self.srgb, comps) {
+                (PixelValues::Bits8(vals), false, 1) => {
+                    for (dx, dst) in out[..tw].iter_mut().enumerate() {
+                        *dst = U8_TO_F32[usize::from(vals[row_base + dx])];
+                    }
+                }
+                (PixelValues::Bits8(vals), true, 1) => {
+                    for (dx, dst) in out[..tw].iter_mut().enumerate() {
+                        *dst = lut[usize::from(vals[row_base + dx])];
+                    }
+                }
+                (PixelValues::Bits8(vals), false, c) => {
+                    for (dx, dst) in out[..tw].iter_mut().enumerate() {
+                        *dst = U8_TO_F32[usize::from(vals[row_base + dx * c])];
+                    }
+                }
+                (PixelValues::Bits8(vals), true, c) => {
+                    for (dx, dst) in out[..tw].iter_mut().enumerate() {
+                        *dst = lut[usize::from(vals[row_base + dx * c])];
+                    }
+                }
+                (PixelValues::Bits16(vals), false, 1) => {
+                    const INV16: f32 = 1.0 / 65535.0;
+                    for (dx, dst) in out[..tw].iter_mut().enumerate() {
+                        *dst = f32::from(vals[row_base + dx]) * INV16;
+                    }
+                }
+                (PixelValues::Bits16(vals), false, c) => {
+                    const INV16: f32 = 1.0 / 65535.0;
+                    for (dx, dst) in out[..tw].iter_mut().enumerate() {
+                        *dst = f32::from(vals[row_base + dx * c]) * INV16;
+                    }
+                }
+                (PixelValues::Float(vals), false, 1) => {
+                    out[..tw].copy_from_slice(&vals[row_base..row_base + tw]);
+                }
+                (PixelValues::Float(vals), false, c) => {
+                    for (dx, dst) in out[..tw].iter_mut().enumerate() {
+                        *dst = vals[row_base + dx * c];
+                    }
+                }
+                _ => {
+                    let y = y as usize;
+                    for (dx, dst) in out[..tw].iter_mut().enumerate() {
+                        *dst = self.gray_with(x0 as usize + dx, y, lut);
+                    }
+                }
+            }
+            return;
+        }
+        let place = |at: u32, size: u32, own: u32| {
+            let at = ((at as f32 + 0.5) * (own as f32 / size as f32) - 0.5).clamp(0.0, (own - 1) as f32);
+            (at as usize, (at as usize + 1).min(own as usize - 1), at.fract())
+        };
+        let (y0, y1, fy) = place(y, h, self.height);
+        for (dx, dst) in out[..tw].iter_mut().enumerate() {
+            let (ix0, ix1, fx) = place(x0 + dx as u32, w, self.width);
+            let c00 = self.gray_with(ix0, y0, lut);
+            let c10 = self.gray_with(ix1, y0, lut);
+            let c01 = self.gray_with(ix0, y1, lut);
+            let c11 = self.gray_with(ix1, y1, lut);
+            let m0 = c00 + (c10 - c00) * fx;
+            let m1 = c01 + (c11 - c01) * fx;
+            *dst = m0 + (m1 - m0) * fy;
+        }
     }
 }
 
-fn plane<const N: usize>((w, h): (u32, u32), blank: [f32; N], texel: impl Fn(u32, u32) -> [f32; N] + Sync) -> TiledTex<N> {
-    TiledTex::from_pieces(w, h, blank, |[x0, y0, x1, y1]| Texture {
-        width: x1 - x0,
-        height: y1 - y0,
-        data: (y0..y1).flat_map(|y| (x0..x1).map(move |x| (x, y))).map(|(x, y)| texel(x, y)).collect(),
+fn plane_rows<const N: usize>((w, h): (u32, u32), blank: [f32; N], row_fill: impl Fn(u32, u32, u32, &mut [[f32; N]]) + Sync) -> TiledTex<N> {
+    TiledTex::from_tile_buf(w, h, blank, |[x0, y0, x1, _y1], buf| {
+        let tw = (x1 - x0) as usize;
+        for (dy, row) in buf.chunks_exact_mut(tw).enumerate() {
+            row_fill(y0 + dy as u32, x0, x1, row);
+        }
     })
 }
 
@@ -135,54 +276,128 @@ impl MaterialLayerStack {
             return false;
         }
         let size = (self.width, self.height);
+        let lut = srgb_u8_to_linear_lut();
         if matches!(target, LayerPlane::Mask) {
-            let covered = |x, y| coverage.map_or(1.0, |c| c.sample(x, y, size)[0]);
-            let shown = plane(size, [0.0], |x, y| [(pixels.sample(x, y, size)[0] * covered(x, y)).clamp(0.0, 1.0)]);
+            let shown = plane_rows(size, [0.0], |y, x0, x1, dst| {
+                let tw = (x1 - x0) as usize;
+                let mut val = [0.0f32; 64];
+                pixels.read_row_gray(y, x0, x1, size, lut, &mut val[..tw]);
+                if let Some(cov) = coverage {
+                    let mut cbuf = [0.0f32; 64];
+                    cov.read_row_gray(y, x0, x1, size, lut, &mut cbuf[..tw]);
+                    for dx in 0..tw {
+                        dst[dx] = [(val[dx] * cbuf[dx]).clamp(0.0, 1.0)];
+                    }
+                } else {
+                    for dx in 0..tw {
+                        dst[dx] = [val[dx].clamp(0.0, 1.0)];
+                    }
+                }
+            });
             let mask = MaskStack { enabled: true, invert_final: false, bitmap: Some(std::sync::Arc::new(shown)), effects: Vec::new(), steps: None };
             return self.edit_layer_mask(layer_id, |old| *old = mask);
         }
         let Some(layer) = find_layer_mut(&mut self.layers, layer_id) else { return false };
         let MaterialLayerKind::Paint { channels, paint_alpha } = &mut layer.kind else { return false };
         let channels = std::sync::Arc::make_mut(channels);
-        let covered = |x, y| coverage.map_or(1.0, |c| c.sample(x, y, size)[0].clamp(0.0, 1.0));
-        let gray = |blank| plane(size, blank, |x, y| [pixels.sample(x, y, size)[0]]);
+        let gray = |blank| {
+            plane_rows(size, blank, |y, x0, x1, dst| {
+                let tw = (x1 - x0) as usize;
+                let mut val = [0.0f32; 64];
+                pixels.read_row_gray(y, x0, x1, size, lut, &mut val[..tw]);
+                for dx in 0..tw {
+                    dst[dx] = [val[dx]];
+                }
+            })
+        };
         let color = |blank| {
-            plane(size, blank, |x, y| {
-                let [r, g, b] = pixels.sample(x, y, size);
-                [r, g, b, covered(x, y)]
+            plane_rows(size, blank, |y, x0, x1, dst| {
+                let tw = (x1 - x0) as usize;
+                let mut rgb = [[0.0f32; 3]; 64];
+                pixels.read_row_rgb(y, x0, x1, size, lut, &mut rgb[..tw]);
+                if let Some(cov) = coverage {
+                    let mut cbuf = [0.0f32; 64];
+                    cov.read_row_gray(y, x0, x1, size, lut, &mut cbuf[..tw]);
+                    for dx in 0..tw {
+                        let [r, g, b] = rgb[dx];
+                        dst[dx] = [r, g, b, cbuf[dx].clamp(0.0, 1.0)];
+                    }
+                } else {
+                    for dx in 0..tw {
+                        let [r, g, b] = rgb[dx];
+                        dst[dx] = [r, g, b, 1.0];
+                    }
+                }
             })
         };
         match target {
             LayerPlane::BaseColor => {
                 let opacity = &channels.base_color;
-                channels.base_color = plane(size, PaintChannels::BLANK_BASE_COLOR, |x, y| {
-                    let [r, g, b] = pixels.sample(x, y, size);
-                    [r, g, b, opacity.data[(y * size.0 + x) as usize][3]]
+                channels.base_color = plane_rows(size, PaintChannels::BLANK_BASE_COLOR, |y, x0, x1, dst| {
+                    let tw = (x1 - x0) as usize;
+                    let mut rgb = [[0.0f32; 3]; 64];
+                    pixels.read_row_rgb(y, x0, x1, size, lut, &mut rgb[..tw]);
+                    let prev = opacity.data.span(y as usize, x0 as usize, x1 as usize);
+                    for dx in 0..tw {
+                        let [r, g, b] = rgb[dx];
+                        dst[dx] = [r, g, b, prev[dx][3]];
+                    }
                 });
             }
             LayerPlane::Metallic => {
                 let opacity = &channels.metallic;
-                channels.metallic = plane(size, PaintChannels::BLANK_METALLIC, |x, y| {
-                    [pixels.sample(x, y, size)[0], opacity.data[(y * size.0 + x) as usize][1]]
+                channels.metallic = plane_rows(size, PaintChannels::BLANK_METALLIC, |y, x0, x1, dst| {
+                    let tw = (x1 - x0) as usize;
+                    let mut val = [0.0f32; 64];
+                    pixels.read_row_gray(y, x0, x1, size, lut, &mut val[..tw]);
+                    let prev = opacity.data.span(y as usize, x0 as usize, x1 as usize);
+                    for dx in 0..tw {
+                        dst[dx] = [val[dx], prev[dx][1]];
+                    }
                 });
             }
             LayerPlane::Alpha => {
                 // The opacity stands beside the base color, and how much of it is painted beside the metallic value.
                 let (base, metallic) = (&channels.base_color, &channels.metallic);
-                let opaque = plane(size, PaintChannels::BLANK_BASE_COLOR, |x, y| {
-                    let [r, g, b, _] = base.data[(y * size.0 + x) as usize];
-                    [r, g, b, pixels.sample(x, y, size)[0]]
+                let opaque = plane_rows(size, PaintChannels::BLANK_BASE_COLOR, |y, x0, x1, dst| {
+                    let tw = (x1 - x0) as usize;
+                    let mut val = [0.0f32; 64];
+                    pixels.read_row_gray(y, x0, x1, size, lut, &mut val[..tw]);
+                    let prev = base.data.span(y as usize, x0 as usize, x1 as usize);
+                    for dx in 0..tw {
+                        let [r, g, b, _] = prev[dx];
+                        dst[dx] = [r, g, b, val[dx]];
+                    }
                 });
-                let painted = plane(size, PaintChannels::BLANK_METALLIC, |x, y| [metallic.data[(y * size.0 + x) as usize][0], covered(x, y)]);
+                let painted = plane_rows(size, PaintChannels::BLANK_METALLIC, |y, x0, x1, dst| {
+                    let tw = (x1 - x0) as usize;
+                    let prev = metallic.data.span(y as usize, x0 as usize, x1 as usize);
+                    if let Some(cov) = coverage {
+                        let mut cbuf = [0.0f32; 64];
+                        cov.read_row_gray(y, x0, x1, size, lut, &mut cbuf[..tw]);
+                        for dx in 0..tw {
+                            dst[dx] = [prev[dx][0], cbuf[dx].clamp(0.0, 1.0)];
+                        }
+                    } else {
+                        for dx in 0..tw {
+                            dst[dx] = [prev[dx][0], 1.0];
+                        }
+                    }
+                });
                 (channels.base_color, channels.metallic) = (opaque, painted);
             }
             LayerPlane::Roughness => channels.roughness = gray(PaintChannels::BLANK_GRAY),
             LayerPlane::Height => channels.height = gray(PaintChannels::BLANK_GRAY),
             LayerPlane::Ao => channels.ao = gray([1.0]),
             LayerPlane::Normal => {
-                channels.normal = plane(size, PbrTextureSet::DEFAULT_NORMAL, |x, y| {
-                    let [r, g, b] = pixels.sample(x, y, size);
-                    [r, g, b, 1.0]
+                channels.normal = plane_rows(size, PbrTextureSet::DEFAULT_NORMAL, |y, x0, x1, dst| {
+                    let tw = (x1 - x0) as usize;
+                    let mut rgb = [[0.0f32; 3]; 64];
+                    pixels.read_row_rgb(y, x0, x1, size, lut, &mut rgb[..tw]);
+                    for dx in 0..tw {
+                        let [r, g, b] = rgb[dx];
+                        dst[dx] = [r, g, b, 1.0];
+                    }
                 });
             }
             LayerPlane::Emissive => channels.emissive = color(PbrTextureSet::DEFAULT_PAINT_EMISSIVE),
@@ -201,10 +416,24 @@ impl MaterialLayerStack {
         };
         if let Some(slot) = slot {
             let before = &**paint_alpha;
-            let after = plane(size, [0.0; 4], |x, y| {
-                let mut alpha = before.data[(y * size.0 + x) as usize];
-                alpha[slot] = covered(x, y);
-                alpha
+            let after = plane_rows(size, [0.0; 4], |y, x0, x1, dst| {
+                let tw = (x1 - x0) as usize;
+                let prev = before.data.span(y as usize, x0 as usize, x1 as usize);
+                if let Some(cov) = coverage {
+                    let mut cbuf = [0.0f32; 64];
+                    cov.read_row_gray(y, x0, x1, size, lut, &mut cbuf[..tw]);
+                    for dx in 0..tw {
+                        let mut alpha = prev[dx];
+                        alpha[slot] = cbuf[dx].clamp(0.0, 1.0);
+                        dst[dx] = alpha;
+                    }
+                } else {
+                    for dx in 0..tw {
+                        let mut alpha = prev[dx];
+                        alpha[slot] = 1.0;
+                        dst[dx] = alpha;
+                    }
+                }
             });
             *paint_alpha = std::sync::Arc::new(after);
         }

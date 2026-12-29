@@ -204,77 +204,130 @@ fn is_gray(plane: &LayerPlane) -> bool {
 /// The pixels of one picture in the form of a layer.
 fn content_of(picture: &StepPicture, (w, h): (u32, u32)) -> StepContent {
     fn tiled<const N: usize>((w, h): (u32, u32), blank: [f32; N], texel: impl Fn(u32, u32) -> [f32; N] + Sync) -> TiledTex<N> {
-        TiledTex::from_pieces(w, h, blank, |[x0, y0, x1, y1]| Texture {
-            width: x1 - x0,
-            height: y1 - y0,
-            data: (y0..y1).flat_map(|y| (x0..x1).map(move |x| (x, y))).map(|(x, y)| texel(x, y)).collect(),
+        TiledTex::from_tile_buf(w, h, blank, |[x0, y0, x1, y1], buf| {
+            let mut idx = 0;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    buf[idx] = texel(x, y);
+                    idx += 1;
+                }
+            }
+        })
+    }
+    fn tiled_with_alpha<const N: usize>(
+        (w, h): (u32, u32),
+        blank: [f32; N],
+        slot: usize,
+        texel: impl Fn(u32, u32) -> ([f32; N], f32) + Sync,
+    ) -> (TiledTex<N>, TiledTex<4>) {
+        TiledTex::from_tile_pair(w, h, blank, [0.0; 4], |[x0, y0, x1, y1], val_buf, alpha_buf| {
+            let mut idx = 0;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let (v, cov) = texel(x, y);
+                    val_buf[idx] = v;
+                    let mut a = [0.0f32; 4];
+                    a[slot] = cov;
+                    alpha_buf[idx] = a;
+                    idx += 1;
+                }
+            }
         })
     }
     let size = (w, h);
     let mut content = StepContent::blank(size, &BTreeMap::new(), None);
     let read = sampled(&picture.pixels, is_gray(&picture.plane));
     let cover = picture.coverage.as_deref().map(|coverage| sampled(coverage, true));
-    let color = |x, y| read(x, y, size).0;
-    let covered = |x, y| {
-        let coverage = cover.as_ref().map_or(1.0, |cover| cover(x, y, size).0[0]);
-        (coverage * read(x, y, size).1).clamp(0.0, 1.0)
+    let read_cov = |x: u32, y: u32| -> ([f32; 3], f32) {
+        let (rgb, a) = read(x, y, size);
+        let cov = cover.as_ref().map_or(1.0, |c| c(x, y, size).0[0]);
+        (rgb, (cov * a).clamp(0.0, 1.0))
     };
-    let gray = |blank| tiled(size, blank, |x, y| [color(x, y)[0]]);
     let with_coverage = |blank| {
         tiled(size, blank, |x, y| {
-            let ([r, g, b], a) = read(x, y, size);
-            let coverage = cover.as_ref().map_or(1.0, |cover| cover(x, y, size).0[0]);
-            [r, g, b, (coverage * a).clamp(0.0, 1.0)]
-        })
-    };
-    let opaque = |blank: [f32; 4]| {
-        tiled(size, blank, |x, y| {
-            let [r, g, b] = color(x, y);
-            [r, g, b, 1.0]
+            let ([r, g, b], a) = read_cov(x, y);
+            [r, g, b, a]
         })
     };
     let channels = Arc::make_mut(&mut content.channels);
-    let slot = match &picture.plane {
+    match &picture.plane {
         LayerPlane::BaseColor => {
-            channels.base_color = opaque(PaintChannels::BLANK_BASE_COLOR);
-            0
+            let (plane, alpha) = tiled_with_alpha(size, PaintChannels::BLANK_BASE_COLOR, 0, |x, y| {
+                let ([r, g, b], cov) = read_cov(x, y);
+                ([r, g, b, 1.0], cov)
+            });
+            channels.base_color = plane;
+            content.alpha = Arc::new(alpha);
         }
         LayerPlane::Ao => {
-            channels.ao = gray([1.0]);
-            0
+            let (plane, alpha) = tiled_with_alpha(size, [1.0], 0, |x, y| {
+                let (rgb, cov) = read_cov(x, y);
+                ([rgb[0]], cov)
+            });
+            channels.ao = plane;
+            content.alpha = Arc::new(alpha);
         }
         LayerPlane::Metallic => {
-            channels.metallic = tiled(size, PaintChannels::BLANK_METALLIC, |x, y| [color(x, y)[0], 0.0]);
-            1
+            let (plane, alpha) = tiled_with_alpha(size, PaintChannels::BLANK_METALLIC, 1, |x, y| {
+                let (rgb, cov) = read_cov(x, y);
+                ([rgb[0], 0.0], cov)
+            });
+            channels.metallic = plane;
+            content.alpha = Arc::new(alpha);
         }
         LayerPlane::Roughness | LayerPlane::Mask => {
-            channels.roughness = gray(PaintChannels::BLANK_GRAY);
-            2
+            let (plane, alpha) = tiled_with_alpha(size, PaintChannels::BLANK_GRAY, 2, |x, y| {
+                let (rgb, cov) = read_cov(x, y);
+                ([rgb[0]], cov)
+            });
+            channels.roughness = plane;
+            content.alpha = Arc::new(alpha);
         }
         LayerPlane::Height => {
-            channels.height = gray(PaintChannels::BLANK_GRAY);
-            3
+            let (plane, alpha) = tiled_with_alpha(size, PaintChannels::BLANK_GRAY, 3, |x, y| {
+                let (rgb, cov) = read_cov(x, y);
+                ([rgb[0]], cov)
+            });
+            channels.height = plane;
+            content.alpha = Arc::new(alpha);
         }
         LayerPlane::Normal => {
-            channels.normal = opaque(PbrTextureSet::DEFAULT_NORMAL);
-            3
+            let (plane, alpha) = tiled_with_alpha(size, PbrTextureSet::DEFAULT_NORMAL, 3, |x, y| {
+                let ([r, g, b], cov) = read_cov(x, y);
+                ([r, g, b, 1.0], cov)
+            });
+            channels.normal = plane;
+            content.alpha = Arc::new(alpha);
         }
         LayerPlane::Alpha => {
             let [r, g, b, _] = PaintChannels::BLANK_BASE_COLOR;
-            channels.base_color = tiled(size, PaintChannels::BLANK_BASE_COLOR, |x, y| [r, g, b, color(x, y)[0]]);
-            channels.metallic = tiled(size, PaintChannels::BLANK_METALLIC, |x, y| [0.0, covered(x, y)]);
-            return content;
+            let (base_color, metallic) = TiledTex::from_tile_pair(
+                w,
+                h,
+                PaintChannels::BLANK_BASE_COLOR,
+                PaintChannels::BLANK_METALLIC,
+                |[x0, y0, x1, y1], bc_buf, mt_buf| {
+                    let mut idx = 0;
+                    for y in y0..y1 {
+                        for x in x0..x1 {
+                            let (rgb, cov) = read_cov(x, y);
+                            bc_buf[idx] = [r, g, b, rgb[0]];
+                            mt_buf[idx] = [0.0, cov];
+                            idx += 1;
+                        }
+                    }
+                },
+            );
+            channels.base_color = base_color;
+            channels.metallic = metallic;
         }
         LayerPlane::Emissive => {
             channels.emissive = with_coverage(PbrTextureSet::DEFAULT_PAINT_EMISSIVE);
-            return content;
         }
         LayerPlane::Custom(name) => {
             channels.custom.insert(name.to_string(), with_coverage([0.0; 4]));
-            return content;
         }
-    };
-    content.alpha = Arc::new(tiled(size, [0.0; 4], |x, y| std::array::from_fn(|k| if k == slot { covered(x, y) } else { 0.0 })));
+    }
     content
 }
 
@@ -581,18 +634,19 @@ impl Drop for Looking<'_, '_> {
 
 /// What each tile gets from the strokes, in their order.
 fn laid_by_tile<'a>(strokes: &'a [(&PlannedRun, &Stroke)], painted: &'a [PaintedShare]) -> Vec<(u32, Vec<Vec<StrokeLaying<'a>>>)> {
-    let mut tiles: BTreeMap<u32, Vec<Vec<StrokeLaying>>> = BTreeMap::new();
+    let mut tiles: crate::det_hash::DetHashMap<u32, Vec<Vec<StrokeLaying>>> = crate::det_hash::DetHashMap::default();
+    let mut parts: crate::det_hash::DetHashMap<u32, Vec<StrokeLaying>> = crate::det_hash::DetHashMap::default();
     for share in painted {
         let run = strokes[share.stroke].0;
-        let mut parts: BTreeMap<u32, Vec<StrokeLaying>> = BTreeMap::new();
+        parts.clear();
         for (pass, amounts) in run.passes.iter().zip(&share.passes) {
             for (tile, texels) in amounts {
-                let parts = parts.entry(*tile).or_default();
+                let entry = parts.entry(*tile).or_default();
                 if run.run.erases && pass.planes.is_empty() {
-                    parts.push(StrokeLaying::Erase { plane: None, opacity: run.run.opacity, texels });
+                    entry.push(StrokeLaying::Erase { plane: None, opacity: run.run.opacity, texels });
                 }
                 for &(plane, color, opacity) in &pass.planes {
-                    parts.push(if run.run.erases {
+                    entry.push(if run.run.erases {
                         StrokeLaying::Erase { plane: Some(plane), opacity, texels }
                     } else {
                         StrokeLaying::Paint { plane, color, opacity, texels }
@@ -600,9 +654,13 @@ fn laid_by_tile<'a>(strokes: &'a [(&PlannedRun, &Stroke)], painted: &'a [Painted
                 }
             }
         }
-        parts.into_iter().for_each(|(tile, parts)| tiles.entry(tile).or_default().push(parts));
+        for (tile, list) in parts.drain() {
+            tiles.entry(tile).or_default().push(list);
+        }
     }
-    tiles.into_iter().collect()
+    let mut out: Vec<_> = tiles.into_iter().collect();
+    out.sort_unstable_by_key(|(tile, _)| *tile);
+    out
 }
 
 impl MaterialLayer {
@@ -753,23 +811,45 @@ impl MaterialLayer {
 fn plane_of(which: &[(u32, TileBits)], (w, h): (u32, u32)) -> TiledTex<1> {
     let mut plane = TiledTex::new(w, h, [0.0]);
     for (tile, bits) in which {
-        let texels: Vec<[f32; 1]> = (0..TILE_TEXELS).map(|at| [(bits[at / 64] >> (at % 64) & 1) as f32]).collect();
-        if let Ok(texels) = <Box<[[f32; 1]; TILE_TEXELS]>>::try_from(texels.into_boxed_slice()) {
-            plane.swap_tile(*tile as usize, Arc::from(texels));
+        let mut texels = Box::new([[0.0f32; 1]; TILE_TEXELS]);
+        for (wi, &word) in bits.iter().enumerate() {
+            let mut w = word;
+            let base = wi * 64;
+            while w != 0 {
+                let bit = w.trailing_zeros() as usize;
+                texels[base + bit] = [1.0];
+                w &= w - 1;
+            }
         }
+        plane.swap_tile(*tile as usize, Arc::from(texels));
     }
     plane
 }
 
 fn bits_of(plane: &TiledTex<1>) -> Vec<(u32, TileBits)> {
-    (0..plane.tile_count())
-        .filter(|&tile| !plane.is_unpainted(tile))
-        .map(|tile| {
-            let mut bits = Box::new([0; TILE_TEXELS / 64]);
-            plane.tiles()[tile].iter().enumerate().filter(|(_, [on])| *on >= 0.5).for_each(|(at, _)| bits[at / 64] |= 1 << (at % 64));
-            (tile as u32, bits)
-        })
-        .collect()
+    let n = plane.tile_count();
+    let tiles = plane.tiles();
+    let tile_bits = |tile: usize| -> TileBits {
+        let mut bits = Box::new([0u64; TILE_TEXELS / 64]);
+        for (at, &[on]) in tiles[tile].iter().enumerate() {
+            if on >= 0.5 {
+                bits[at >> 6] |= 1u64 << (at & 63);
+            }
+        }
+        bits
+    };
+    if n < 64 {
+        return (0..n).filter(|&tile| !plane.is_unpainted(tile)).map(|tile| (tile as u32, tile_bits(tile))).collect();
+    }
+    crate::pool::map_parts(n, 32, |range| {
+        let mut out = Vec::new();
+        for tile in range {
+            if !plane.is_unpainted(tile) {
+                out.push((tile as u32, tile_bits(tile)));
+            }
+        }
+        out
+    })
 }
 
 impl StepPixels {
@@ -973,7 +1053,7 @@ impl MaterialLayerStack {
             for stroke in strokes {
                 (stack.brush_sym_origin, stack.brush_radial_count, stack.brush_radial_axis) = (stroke.sym_origin, stroke.radial_count, stroke.radial_axis);
                 stack.brush_front_face = stroke.front_face;
-                stack.brush_alpha = stroke.brush_alpha.as_deref().cloned();
+                stack.brush_alpha = stroke.brush_alpha.clone();
                 stack.brush_angle_rad = stroke.brush_angle_rad;
                 stack.brush_falloff_hardness = stroke.hardness;
                 stack.active_face_group = stroke.face_group;

@@ -718,8 +718,8 @@ fn blended_skin(carry: &Carry, attrs: &AttributeStore) -> Option<(Vec<[u16; 4]>,
     let AttrColumn::U16x4(bones) = attrs.get(AttrDomain::Vertex, semantic::SKIN_INDICES4)? else { return None };
     let AttrColumn::Vec4(weights) = attrs.get(AttrDomain::Vertex, semantic::SKIN_WEIGHTS4)? else { return None };
     let n = carry.verts.len();
-    let mut out_bones = vec![[0u16; 4]; n];
-    let mut out_weights = vec![[0.0f32; 4]; n];
+    let mut out_bones: Vec<[u16; 4]> = Vec::with_capacity(n);
+    let mut out_weights: Vec<[f32; 4]> = Vec::with_capacity(n);
     let bones_ptr = out_bones.as_mut_ptr() as usize;
     let weights_ptr = out_weights.as_mut_ptr() as usize;
     parallel_for(n, 4096, |start, end| {
@@ -727,6 +727,11 @@ fn blended_skin(carry: &Carry, attrs: &AttributeStore) -> Option<(Vec<[u16; 4]>,
         for v in start..end {
             let code = carry.verts[v];
             if code == NONE {
+                // SAFETY: disjoint ranges in `0..n`.
+                unsafe {
+                    *(bones_ptr as *mut [u16; 4]).add(v) = [0u16; 4];
+                    *(weights_ptr as *mut [f32; 4]).add(v) = [0.0f32; 4];
+                }
                 continue;
             }
             if code & BLEND == 0 {
@@ -768,6 +773,11 @@ fn blended_skin(carry: &Carry, attrs: &AttributeStore) -> Option<(Vec<[u16; 4]>,
             }
         }
     });
+    // SAFETY: `parallel_for` wrote every slot in `0..n`.
+    unsafe {
+        out_bones.set_len(n);
+        out_weights.set_len(n);
+    }
     Some((out_bones, out_weights))
 }
 
@@ -775,7 +785,7 @@ fn blended_skin(carry: &Carry, attrs: &AttributeStore) -> Option<(Vec<[u16; 4]>,
 /// Numbers that name something, such as a material slot, come from the place with the most weight.
 fn gather(column: &AttrColumn, len: usize, parts: impl Fn(usize, &mut Weights) + Sync) -> AttrColumn {
     fn fill<T: Copy + Default + Send + Sync>(old: &[T], len: usize, parts: &(impl Fn(usize, &mut Weights) + Sync), mix: impl Fn(&[T], &[(u32, f32)]) -> T + Sync) -> Vec<T> {
-        let mut out = vec![T::default(); len];
+        let mut out: Vec<T> = Vec::with_capacity(len);
         let place = out.as_mut_ptr() as usize;
         parallel_for(len, 8192, |begin, end| {
             let mut list = Weights::with_capacity(16);
@@ -784,7 +794,7 @@ fn gather(column: &AttrColumn, len: usize, parts: impl Fn(usize, &mut Weights) +
                 parts(i, &mut list);
                 list.retain(|&(from, _)| (from as usize) < old.len());
                 let value = match list.as_slice() {
-                    [] => continue,
+                    [] => T::default(),
                     [(from, _)] => old[*from as usize],
                     many => mix(old, many),
                 };
@@ -792,6 +802,8 @@ fn gather(column: &AttrColumn, len: usize, parts: impl Fn(usize, &mut Weights) +
                 unsafe { *(place as *mut T).add(i) = value }
             }
         });
+        // SAFETY: `parallel_for` wrote every slot in `0..len`.
+        unsafe { out.set_len(len); }
         out
     }
     fn number(value: impl Fn(u32) -> f32, list: &[(u32, f32)]) -> f32 {

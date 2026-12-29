@@ -6,7 +6,7 @@
 use super::gltf_materials::udim;
 use super::surface::{self, Channel, Kind, Look, Tile};
 use super::{SceneMaps, triangle_places, xml_escape_attr};
-use crate::image_io::{PngPixels, encode_png_as};
+use crate::image_io::{PngPixels, encode_png_as_flipped};
 use crate::material_graph::Tex2D;
 use crate::material_layers::MaterialLayerStack;
 use crate::scene::Mesh;
@@ -69,7 +69,19 @@ impl Map {
             Self::Own(_, code, _) => tile.map(*code),
             Self::Opacity => {
                 let mut tex = tile.map(surface::BASE_COLOR);
-                tex.data.iter_mut().for_each(|px| *px = [px[3], px[3], px[3], 1.0]);
+                let n = tex.data.len();
+                if n >= 16_384 {
+                    let dst = tex.data.as_mut_ptr() as usize;
+                    crate::pool::parallel_for(n, 4096, |beg, end| unsafe {
+                        let dp = dst as *mut [f32; 4];
+                        for i in beg..end {
+                            let a = (*dp.add(i))[3];
+                            *dp.add(i) = [a, a, a, 1.0];
+                        }
+                    });
+                } else {
+                    tex.data.iter_mut().for_each(|px| *px = [px[3], px[3], px[3], 1.0]);
+                }
                 tex
             }
             Self::Emission(strength) => tile.emission(*strength),
@@ -87,7 +99,7 @@ impl Map {
             Self::Own(..) | Self::Opacity => (PngPixels::Gray, false, false, false),
             Self::Emission(_) => (PngPixels::Rgb, false, true, false),
         };
-        encode_png_as(&tex.flipped_v(), pixels, fine, srgb, dither)
+        encode_png_as_flipped(&tex, true, pixels, fine, srgb, dither)
     }
 }
 

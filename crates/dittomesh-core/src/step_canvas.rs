@@ -216,31 +216,56 @@ const AMOUNTS: Column = Column { stride: 1, offset: 0 };
 /// # Safety
 /// As for [`ContentSlots::values`].
 unsafe fn lay(slots: &ContentSlots, tile: usize, laid: &[Laid], is_mask: bool) {
-    let mut done: Vec<(u32, &str)> = Vec::new();
+    let mut done_mask = 0u8;
+    let mut done_custom: Vec<&str> = Vec::new();
     let (mut before, mut after) = ([0.0f32; TILE_TEXELS], [0.0f32; TILE_TEXELS]);
     for first in laid {
         let shared = coverage_plane(first.plane);
-        if done.contains(&shared) {
+        if shared.0 < 6 {
+            let bit = 1u8 << shared.0;
+            if (done_mask & bit) != 0 {
+                continue;
+            }
+            done_mask |= bit;
+        } else {
+            if done_custom.contains(&shared.1) {
+                continue;
+            }
+            done_custom.push(shared.1);
+        }
+        let Some(place) = place_of(first.plane) else { continue };
+        let (mut row_min, mut row_max) = first.rows;
+        for other in laid {
+            if coverage_plane(other.plane) == shared {
+                row_min = row_min.min(other.rows.0);
+                row_max = row_max.max(other.rows.1);
+            }
+        }
+        let span_start = (row_min * SIDE).min(TILE_TEXELS);
+        let span_end = ((row_max + 1) * SIDE).min(TILE_TEXELS);
+        if span_start >= span_end {
             continue;
         }
-        done.push(shared);
-        let Some(place) = place_of(first.plane) else { continue };
         // SAFETY: as the caller promises. No two of the borrowed tiles are in use at the same time.
         let Some(coverage) = (unsafe { slots.coverage(first.plane, tile) }) else { continue };
         let at = |texel: usize, column: Column| texel * column.stride + column.offset;
-        for texel in 0..TILE_TEXELS {
+        for texel in span_start..span_end {
             before[texel] = coverage[at(texel, place.coverage)];
         }
-        after.copy_from_slice(&before);
+        after[span_start..span_end].copy_from_slice(&before[span_start..span_end]);
         for laid in laid.iter().filter(|laid| coverage_plane(laid.plane) == shared) {
             let Some(place) = place_of(laid.plane) else { continue };
             let Some(values) = (unsafe { slots.values(laid.plane, tile) }) else { continue };
-            for texel in laid.rows.0 * SIDE..(laid.rows.1 + 1) * SIDE {
+            let is_normal = laid.blend == StepBlend::Normal;
+            let t_start = (laid.rows.0 * SIDE).min(TILE_TEXELS);
+            let t_end = ((laid.rows.1 + 1) * SIDE).min(TILE_TEXELS);
+            for texel in t_start..t_end {
                 let amount = laid.amounts.0[at(texel, laid.amounts.1)] * laid.opacity;
                 if amount.is_nan() || amount <= 0.0 {
                     continue;
                 }
-                let kept = before[texel] * (1.0 - amount);
+                let bef = before[texel];
+                let kept = bef * (1.0 - amount);
                 let covered = amount + kept;
                 let into = at(texel, place.values);
                 for (k, value) in values[into..into + place.count].iter_mut().enumerate() {
@@ -251,7 +276,7 @@ unsafe fn lay(slots: &ContentSlots, tile: usize, laid: &[Laid], is_mask: bool) {
                     };
                     // Where nothing is below, there is nothing to mix with.
                     let mut mixed =
-                        if laid.blend == StepBlend::Normal { new } else { new * (1.0 - before[texel]) + laid.blend.mix(*value, new) * before[texel] };
+                        if is_normal { new } else { new * (1.0 - bef) + laid.blend.mix(*value, new) * bef };
                     if is_mask {
                         mixed = mixed.clamp(0.0, 1.0);
                     }
@@ -261,7 +286,7 @@ unsafe fn lay(slots: &ContentSlots, tile: usize, laid: &[Laid], is_mask: bool) {
             }
         }
         let Some(coverage) = (unsafe { slots.coverage(first.plane, tile) }) else { continue };
-        for texel in 0..TILE_TEXELS {
+        for texel in span_start..span_end {
             coverage[at(texel, place.coverage)] = after[texel];
         }
     }
@@ -439,10 +464,12 @@ impl StepContent {
         let planes = self.planes();
         let slots = self.slots();
         parallel_for(tiles.len(), 1, |from, to| {
+            let mut laid = Vec::new();
+            let mut done_custom: Vec<&str> = Vec::new();
             for (tile, strokes) in &tiles[from..to] {
                 let tile = *tile as usize;
                 for stroke in strokes {
-                    let mut laid = Vec::with_capacity(stroke.len());
+                    laid.clear();
                     for part in stroke {
                         match part {
                             StrokeLaying::Paint { plane, color, opacity, texels } => laid.push(Laid {
@@ -455,12 +482,22 @@ impl StepContent {
                             }),
                             StrokeLaying::Erase { plane, opacity, texels } => {
                                 let all = planes.iter();
-                                let mut done = Vec::new();
+                                let mut done_mask = 0u8;
+                                done_custom.clear();
                                 for plane in all.filter(|known| plane.is_none_or(|plane| coverage_plane(plane) == coverage_plane(known))) {
-                                    if done.contains(&coverage_plane(plane)) {
-                                        continue;
+                                    let cp = coverage_plane(plane);
+                                    if cp.0 < 6 {
+                                        let bit = 1u8 << cp.0;
+                                        if (done_mask & bit) != 0 {
+                                            continue;
+                                        }
+                                        done_mask |= bit;
+                                    } else {
+                                        if done_custom.contains(&cp.1) {
+                                            continue;
+                                        }
+                                        done_custom.push(cp.1);
                                     }
-                                    done.push(coverage_plane(plane));
                                     // SAFETY: each tile is given to one thread, and the content outlives the loop.
                                     let (Some(place), Some(coverage)) = (place_of(plane), unsafe { slots.coverage(plane, tile) }) else { continue };
                                     for texel in texels.rows.0 * SIDE..(texels.rows.1 + 1) * SIDE {
@@ -470,8 +507,10 @@ impl StepContent {
                             }
                         }
                     }
-                    // SAFETY: as above.
-                    unsafe { lay(&slots, tile, &laid, is_mask) };
+                    if !laid.is_empty() {
+                        // SAFETY: as above.
+                        unsafe { lay(&slots, tile, &laid, is_mask) };
+                    }
                 }
             }
         });
@@ -493,8 +532,9 @@ impl StepContent {
             coverage.iter().skip(place.coverage.offset).step_by(place.coverage.stride).any(|&amount| amount > 0.0)
         };
         parallel_for(count, 4, |from, to| {
+            let mut laid = Vec::with_capacity(planes.len());
             for tile in from..to {
-                let mut laid = Vec::new();
+                laid.clear();
                 for plane in &planes {
                     // Color and occlusion are covered together, and so are height and normal: one that has no paint stays out.
                     if !is_mask && other.is_plane_unpainted(plane, tile) && planes.iter().any(|p| p != plane && coverage_plane(p) == coverage_plane(plane) && !other.is_plane_unpainted(p, tile)) {
@@ -531,21 +571,34 @@ impl StepContent {
             }
         }
         let (a, b) = (&*self.channels, &*other.channels);
-        (0..self.alpha.tile_count())
-            .filter_map(|tile| {
-                let mut bits = Box::new([0; TILE_TEXELS / 64]);
-                compare(&self.alpha, &other.alpha, tile, &mut bits);
-                compare(&a.metallic, &b.metallic, tile, &mut bits);
-                for (a, b) in [(&a.roughness, &b.roughness), (&a.height, &b.height), (&a.ao, &b.ao)] {
-                    compare(a, b, tile, &mut bits);
+        let tile_count = self.alpha.tile_count();
+        let diff_tile = |tile: usize| -> Option<Box<[u64; TILE_TEXELS / 64]>> {
+            let mut bits = [0u64; TILE_TEXELS / 64];
+            compare(&self.alpha, &other.alpha, tile, &mut bits);
+            compare(&a.metallic, &b.metallic, tile, &mut bits);
+            for (a, b) in [(&a.roughness, &b.roughness), (&a.height, &b.height), (&a.ao, &b.ao)] {
+                compare(a, b, tile, &mut bits);
+            }
+            for (a, b) in [(&a.base_color, &b.base_color), (&a.normal, &b.normal), (&a.emissive, &b.emissive)] {
+                compare(a, b, tile, &mut bits);
+            }
+            a.custom.iter().filter_map(|(name, tex)| Some((tex, b.custom.get(name)?))).for_each(|(a, b)| compare(a, b, tile, &mut bits));
+            bits.iter().any(|&word| word != 0).then(|| Box::new(bits))
+        };
+        if tile_count < 16 {
+            return (0..tile_count).filter_map(|tile| diff_tile(tile).map(|bits| (tile as u32, bits))).collect();
+        }
+        let mut results: Vec<Option<Box<[u64; TILE_TEXELS / 64]>>> = (0..tile_count).map(|_| None).collect();
+        let res_p = results.as_mut_ptr() as usize;
+        parallel_for(tile_count, 8, |from, to| {
+            for tile in from..to {
+                if let Some(bits) = diff_tile(tile) {
+                    // SAFETY: disjoint ranges within `0..tile_count`.
+                    unsafe { *(res_p as *mut Option<Box<[u64; TILE_TEXELS / 64]>>).add(tile) = Some(bits); }
                 }
-                for (a, b) in [(&a.base_color, &b.base_color), (&a.normal, &b.normal), (&a.emissive, &b.emissive)] {
-                    compare(a, b, tile, &mut bits);
-                }
-                a.custom.iter().filter_map(|(name, tex)| Some((tex, b.custom.get(name)?))).for_each(|(a, b)| compare(a, b, tile, &mut bits));
-                bits.iter().any(|&word| word != 0).then_some((tile as u32, bits))
-            })
-            .collect()
+            }
+        });
+        results.into_iter().enumerate().filter_map(|(tile, bits)| bits.map(|b| (tile as u32, b))).collect()
     }
 
     /// Takes over the texels of `other` that have their bit set.
@@ -639,16 +692,39 @@ impl StepContent {
     /// Shares the tiles with `other` that came out the same, so that they take no memory twice and count as unchanged.
     pub(super) fn share_with(&mut self, other: &StepContent) {
         fn share<const N: usize>(now: &mut TiledTex<N>, was: &TiledTex<N>) {
-            if now.tiles().len() != was.tiles().len() || (now.width, now.height) != (was.width, was.height) {
+            let n = now.tiles().len();
+            if n != was.tiles().len() || (now.width, now.height) != (was.width, was.height) {
                 return;
             }
-            let same = |tile: usize| {
-                let (now, was) = (&now.tiles()[tile], &was.tiles()[tile]);
-                !Arc::ptr_eq(now, was) && now.iter().zip(was.iter()).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits))
-            };
-            let alike: Vec<usize> = (0..now.tiles().len()).filter(|&tile| same(tile)).collect();
-            for tile in alike {
-                now.swap_tile(tile, was.tiles()[tile].clone());
+            if n < 16 {
+                let alike: Vec<usize> = (0..n)
+                    .filter(|&tile| {
+                        let (a, b) = (&now.tiles()[tile], &was.tiles()[tile]);
+                        !Arc::ptr_eq(a, b) && a.iter().zip(b.iter()).all(|(x, y)| x.map(f32::to_bits) == y.map(f32::to_bits))
+                    })
+                    .collect();
+                for tile in alike {
+                    now.swap_tile(tile, was.tiles()[tile].clone());
+                }
+                return;
+            }
+            let now_tiles = now.tiles();
+            let was_tiles = was.tiles();
+            let mut flags = vec![0u8; n];
+            let fp = flags.as_mut_ptr() as usize;
+            parallel_for(n, 8, |from, to| {
+                for tile in from..to {
+                    let (a, b) = (&now_tiles[tile], &was_tiles[tile]);
+                    if !Arc::ptr_eq(a, b) && a.iter().zip(b.iter()).all(|(x, y)| x.map(f32::to_bits) == y.map(f32::to_bits)) {
+                        // SAFETY: disjoint ranges within `0..n`.
+                        unsafe { *(fp as *mut u8).add(tile) = 1; }
+                    }
+                }
+            });
+            for (tile, &same) in flags.iter().enumerate() {
+                if same != 0 {
+                    now.swap_tile(tile, was.tiles()[tile].clone());
+                }
             }
         }
         share(Arc::make_mut(&mut self.alpha), &other.alpha);

@@ -3,7 +3,7 @@
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 
-use super::{EMPTY_KEY, EdgeTable, HalfEdgeMesh, NONE};
+use super::{EMPTY_KEY, EdgeTable, HalfEdgeMesh, NONE, uninit_vec};
 use crate::bitset::BitSet;
 use crate::pool::parallel_for;
 
@@ -59,7 +59,7 @@ fn sorted_by_edge(count: usize, vert_count: usize, edge_of: impl Fn(usize) -> u6
     }
     starts.push(total);
 
-    let mut sorted = vec![(0u64, 0u32); count];
+    let mut sorted = uninit_vec::<(u64, u32)>(count);
     let slots = Slots::of(&mut sorted);
     parallel_for(blocks, 1, |first, last| {
         for block in first..last {
@@ -115,10 +115,10 @@ pub(super) fn from_polygons(vert_count: usize, face_offsets: &[u32], face_verts:
     let corners = &face_verts[first_corner..face_offsets[face_count] as usize];
     let count = corners.len();
 
-    let mut face_first_he = vec![0u32; face_count];
-    let mut face_vert_count = vec![0u32; face_count];
-    let [mut he_next, mut he_prev, mut he_face, mut he_edge] = [(); 4].map(|()| vec![0u32; count]);
-    let [mut he_radial_next, mut he_radial_prev, mut first_with_edge] = [(); 3].map(|()| vec![0u32; count]);
+    let mut face_first_he = uninit_vec::<u32>(face_count);
+    let mut face_vert_count = uninit_vec::<u32>(face_count);
+    let [mut he_next, mut he_prev, mut he_face, mut he_edge] = [(); 4].map(|()| uninit_vec::<u32>(count));
+    let [mut he_radial_next, mut he_radial_prev, mut first_with_edge] = [(); 3].map(|()| uninit_vec::<u32>(count));
     let vert_he: Vec<AtomicU32> = std::iter::repeat_with(|| AtomicU32::new(NONE)).take(vert_count).collect();
     {
         let [first_he, counts] = [&mut face_first_he, &mut face_vert_count].map(|list| Slots::of(list));
@@ -178,7 +178,7 @@ pub(super) fn from_polygons(vert_count: usize, face_offsets: &[u32], face_verts:
         numbers[chunk + 1] += numbers[chunk];
     }
     let edge_count = numbers[chunks];
-    let [mut edge_v0, mut edge_v1, mut edge_he] = [(); 3].map(|()| vec![0u32; edge_count]);
+    let [mut edge_v0, mut edge_v1, mut edge_he] = [(); 3].map(|()| uninit_vec::<u32>(edge_count));
     let edge = Slots::of(&mut he_edge);
     {
         let [v0, v1, first_he] = [&mut edge_v0, &mut edge_v1, &mut edge_he].map(|list| Slots::of(list));

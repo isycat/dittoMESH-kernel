@@ -533,9 +533,15 @@ pub fn apply_mesh_filter(
         | MeshFilterKind::Sharpen
         | MeshFilterKind::RelaxFaceSets => {
             geom.ensure_adjacency();
-            let mut tx = vec![0.0f32; vc];
-            let mut ty = vec![0.0f32; vc];
-            let mut tz = vec![0.0f32; vc];
+            let alloc = |len: usize| -> Vec<f32> {
+                let mut v = Vec::with_capacity(len);
+                // SAFETY: `f32` is `Copy`; every index `0..len` is written by `parallel_for` before swap.
+                unsafe { v.set_len(len) };
+                v
+            };
+            let mut tx = alloc(vc);
+            let mut ty = alloc(vc);
+            let mut tz = alloc(vc);
             let factors: &[f32] = match kind {
                 MeshFilterKind::SurfaceSmooth => &[strength.clamp(0.0, 0.7), -strength.clamp(0.0, 0.7) * 1.03],
                 MeshFilterKind::Sharpen => &[-strength.clamp(0.0, 0.5)],

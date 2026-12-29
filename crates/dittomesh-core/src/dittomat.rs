@@ -131,6 +131,24 @@ impl ChannelSnapshot {
         }
     }
 
+    fn reset(&mut self, count: usize, custom_defaults: &[f32]) {
+        fn reset_plane(v: &mut Vec<f32>, count: usize, val: f32) {
+            v.clear();
+            v.resize(count, val);
+        }
+        reset_plane(&mut self.r, count, DEFAULT_BASE);
+        reset_plane(&mut self.g, count, DEFAULT_BASE);
+        reset_plane(&mut self.b, count, DEFAULT_BASE);
+        reset_plane(&mut self.ao, count, 1.0);
+        reset_plane(&mut self.rough, count, DEFAULT_ROUGH);
+        reset_plane(&mut self.metal, count, 0.0);
+        reset_plane(&mut self.height, count, 0.0);
+        reset_plane(&mut self.em, count, 0.0);
+        for (plane, &d) in self.custom.iter_mut().zip(custom_defaults) {
+            reset_plane(plane, count, d.clamp(0.0, 1.0));
+        }
+    }
+
     fn approx_bytes(&self) -> usize {
         (8 + self.custom.len()) * self.r.len() * std::mem::size_of::<f32>()
     }
@@ -528,16 +546,22 @@ fn evaluate_in_bands(
     out_openpbr: &mut [u32],
 ) -> u32 {
     let mut all: Option<PackedRows> = None;
+    let max_band = (BAND_ROWS.min(size) + 2) * size;
+    let mut ch = ChannelSnapshot::new(max_band, custom_defaults);
+    let mut pattern: Vec<f32> = Vec::new();
     for first in (0..size).step_by(BAND_ROWS) {
         let rows = BAND_ROWS.min(size - first);
-        let mut ch = ChannelSnapshot::new((rows + 2) * size, custom_defaults);
+        let band_count = (rows + 2) * size;
+        if first > 0 || band_count != max_band {
+            ch.reset(band_count, custom_defaults);
+        }
         for layer in layers {
             let opacity = layer.opacity.clamp(0.0, 1.0);
             if opacity <= 0.0 {
                 continue;
             }
             if layer_needs_pattern_buffer(layer) {
-                let pattern = compute_layer_pattern_parallel(size, first + size - 1..first + size + rows + 1, layer);
+                compute_layer_pattern_into(size, first + size - 1..first + size + rows + 1, layer, &mut pattern);
                 blend_layer_with_pattern_parallel(&mut ch, layer, custom_slots, &pattern, opacity);
             } else {
                 blend_layer_uniform_parallel(&mut ch, layer, custom_slots, opacity);
@@ -605,8 +629,17 @@ fn layer_needs_pattern_buffer(layer: &DittoMatEvalLayer) -> bool {
 
 /// The pattern of `rows`, which start again at the top after the last one.
 fn compute_layer_pattern_parallel(size: usize, rows: std::ops::Range<usize>, layer: &DittoMatEvalLayer) -> Vec<f32> {
+    let mut out = Vec::with_capacity(rows.len() * size);
+    compute_layer_pattern_into(size, rows, layer, &mut out);
+    out
+}
+
+fn compute_layer_pattern_into(size: usize, rows: std::ops::Range<usize>, layer: &DittoMatEvalLayer, out: &mut Vec<f32>) {
     let count = rows.len() * size;
-    let mut out = vec![0.0f32; count];
+    out.clear();
+    out.reserve(count);
+    // SAFETY: `f32` is Copy and every index `0..count` is written below.
+    unsafe { out.set_len(count) };
     let inv = 1.0f32 / (size as f32);
     let out_ptr = out.as_mut_ptr() as usize;
     let eval = LayerPatternLut::new(*layer);
@@ -625,7 +658,6 @@ fn compute_layer_pattern_parallel(size: usize, rows: std::ops::Range<usize>, lay
             }
         }
     });
-    out
 }
 
 fn blend_layer_with_pattern_parallel(
@@ -739,34 +771,59 @@ fn blend_layer_uniform_parallel(
     let mode = l.blend_mode;
     let ao_sub = l.height.abs() * mask * AO_HEIGHT_STRENGTH;
     if mode == 0 && mask >= 1.0 {
-        if en_base {
-            ch.r.fill(l.base_r.clamp(0.0, 2.0));
-            ch.g.fill(l.base_g.clamp(0.0, 2.0));
-            ch.b.fill(l.base_b.clamp(0.0, 2.0));
-        }
-        if en_rough {
-            ch.rough.fill(l.roughness.clamp(0.0, 2.0));
-        }
-        if en_metal {
-            ch.metal.fill(l.metallic.clamp(0.0, 2.0));
-        }
-        if en_em {
-            ch.em.fill(l.emissive.clamp(0.0, 2.0));
-        }
-        if en_height {
-            ch.height.fill(l.height.clamp(0.0, 2.0));
-            if ao_sub > 0.0 {
-                for v in &mut ch.ao {
-                    *v = (*v - ao_sub).clamp(MIN_AO, 1.0);
+        let br = l.base_r.clamp(0.0, 2.0);
+        let bg = l.base_g.clamp(0.0, 2.0);
+        let bb = l.base_b.clamp(0.0, 2.0);
+        let rough_v = l.roughness.clamp(0.0, 2.0);
+        let metal_v = l.metallic.clamp(0.0, 2.0);
+        let em_v = l.emissive.clamp(0.0, 2.0);
+        let height_v = l.height.clamp(0.0, 2.0);
+        let r_ptr = ch.r.as_mut_ptr() as usize;
+        let g_ptr = ch.g.as_mut_ptr() as usize;
+        let b_ptr = ch.b.as_mut_ptr() as usize;
+        let ao_ptr = ch.ao.as_mut_ptr() as usize;
+        let rough_ptr = ch.rough.as_mut_ptr() as usize;
+        let metal_ptr = ch.metal.as_mut_ptr() as usize;
+        let height_ptr = ch.height.as_mut_ptr() as usize;
+        let em_ptr = ch.em.as_mut_ptr() as usize;
+        let custom_ptrs: Vec<(usize, f32)> = c_slice
+            .iter()
+            .filter_map(|slot| {
+                let ci = slot.channel_index as usize;
+                (ci < ch.custom.len()).then(|| (ch.custom[ci].as_mut_ptr() as usize, slot.value.clamp(0.0, 2.0)))
+            })
+            .collect();
+        parallel_for(count, 4096, |s, e| {
+            let len = e - s;
+            unsafe {
+                if en_base {
+                    std::slice::from_raw_parts_mut((r_ptr as *mut f32).add(s), len).fill(br);
+                    std::slice::from_raw_parts_mut((g_ptr as *mut f32).add(s), len).fill(bg);
+                    std::slice::from_raw_parts_mut((b_ptr as *mut f32).add(s), len).fill(bb);
+                }
+                if en_rough {
+                    std::slice::from_raw_parts_mut((rough_ptr as *mut f32).add(s), len).fill(rough_v);
+                }
+                if en_metal {
+                    std::slice::from_raw_parts_mut((metal_ptr as *mut f32).add(s), len).fill(metal_v);
+                }
+                if en_em {
+                    std::slice::from_raw_parts_mut((em_ptr as *mut f32).add(s), len).fill(em_v);
+                }
+                if en_height {
+                    std::slice::from_raw_parts_mut((height_ptr as *mut f32).add(s), len).fill(height_v);
+                    if ao_sub > 0.0 {
+                        let ao_slice = std::slice::from_raw_parts_mut((ao_ptr as *mut f32).add(s), len);
+                        for v in ao_slice {
+                            *v = (*v - ao_sub).clamp(MIN_AO, 1.0);
+                        }
+                    }
+                }
+                for &(cp, val) in &custom_ptrs {
+                    std::slice::from_raw_parts_mut((cp as *mut f32).add(s), len).fill(val);
                 }
             }
-        }
-        for slot in c_slice {
-            let ci = slot.channel_index as usize;
-            if ci < ch.custom.len() {
-                ch.custom[ci].fill(slot.value.clamp(0.0, 2.0));
-            }
-        }
+        });
         return;
     }
 

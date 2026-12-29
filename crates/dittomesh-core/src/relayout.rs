@@ -15,7 +15,10 @@ struct Before {
 fn same_triangles(old: &GeometryStore, new: &GeometryStore) -> Option<Vec<u32>> {
     let corner = |g: &GeometryStore, v: u32| [&g.px, &g.py, &g.pz].map(|axis| axis[v as usize].to_bits());
     let key = |g: &GeometryStore, t: usize| [0, 1, 2].map(|k| corner(g, g.tri_indices[t * 3 + k]));
-    let known: HashMap<_, u32> = (0..old.tri_count()).map(|t| (key(old, t), t as u32)).collect();
+    let mut known = crate::det_hash::det_map_with_capacity(old.tri_count());
+    for t in 0..old.tri_count() {
+        known.insert(key(old, t), t as u32);
+    }
     let was: Vec<u32> = (0..new.tri_count()).map(|t| known.get(&key(new, t)).copied().unwrap_or(u32::MAX)).collect();
     was.iter().any(|&t| t != u32::MAX).then_some(was)
 }
@@ -211,7 +214,7 @@ impl MaterialLayerStack {
         self.with_brush_kept(|stack| {
             for st in strokes {
                 stack.brush_alignment = st.alignment;
-                stack.brush_alpha = st.brush_alpha.as_deref().cloned();
+                stack.brush_alpha = st.brush_alpha.clone();
                 stack.brush_angle_rad = st.brush_angle_rad;
                 stack.brush_falloff_hardness = st.hardness;
                 stack.active_face_group = st.face_group;

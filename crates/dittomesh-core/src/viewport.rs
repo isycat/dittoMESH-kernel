@@ -1118,23 +1118,62 @@ impl SurfaceRenderCache {
 
             self.fit_bounds(mesh);
             if smooth_sculpt {
-                for (dst, &sv) in self.vertices.iter_mut().zip(self.source_verts.iter()) {
-                    let s = src_mv[sv as usize];
-                    dst.px = s.px;
-                    dst.py = s.py;
-                    dst.pz = s.pz;
-                    dst.oct_normal = s.oct_normal;
-                    dst.snorm8_tangent = s.snorm8_tangent;
-                    dst.unorm8_color = s.unorm8_color;
+                let n = self.vertices.len();
+                if n >= 8192 {
+                    let verts_p = SharedMut(self.vertices.as_mut_ptr());
+                    let svs = &self.source_verts;
+                    parallel_for(n, 4096, |first, last| {
+                        let verts_p = &verts_p;
+                        for i in first..last {
+                            let s = src_mv[svs[i] as usize];
+                            // SAFETY: disjoint slice per chunk.
+                            let dst = unsafe { &mut *verts_p.0.add(i) };
+                            dst.px = s.px;
+                            dst.py = s.py;
+                            dst.pz = s.pz;
+                            dst.oct_normal = s.oct_normal;
+                            dst.snorm8_tangent = s.snorm8_tangent;
+                            dst.unorm8_color = s.unorm8_color;
+                        }
+                    });
+                } else {
+                    for (dst, &sv) in self.vertices.iter_mut().zip(self.source_verts.iter()) {
+                        let s = src_mv[sv as usize];
+                        dst.px = s.px;
+                        dst.py = s.py;
+                        dst.pz = s.pz;
+                        dst.oct_normal = s.oct_normal;
+                        dst.snorm8_tangent = s.snorm8_tangent;
+                        dst.unorm8_color = s.unorm8_color;
+                    }
                 }
             } else {
-                for (dst, &sv) in self.vertices.iter_mut().zip(self.source_verts.iter()) {
-                    let s = src_mv[sv as usize];
-                    dst.px = s.px;
-                    dst.py = s.py;
-                    dst.pz = s.pz;
-                    dst.snorm8_tangent = s.snorm8_tangent;
-                    dst.unorm8_color = s.unorm8_color;
+                let n = self.vertices.len();
+                if n >= 8192 {
+                    let verts_p = SharedMut(self.vertices.as_mut_ptr());
+                    let svs = &self.source_verts;
+                    parallel_for(n, 4096, |first, last| {
+                        let verts_p = &verts_p;
+                        for i in first..last {
+                            let s = src_mv[svs[i] as usize];
+                            // SAFETY: disjoint slice per chunk.
+                            let dst = unsafe { &mut *verts_p.0.add(i) };
+                            dst.px = s.px;
+                            dst.py = s.py;
+                            dst.pz = s.pz;
+                            dst.snorm8_tangent = s.snorm8_tangent;
+                            dst.unorm8_color = s.unorm8_color;
+                        }
+                    });
+                } else {
+                    for (dst, &sv) in self.vertices.iter_mut().zip(self.source_verts.iter()) {
+                        let s = src_mv[sv as usize];
+                        dst.px = s.px;
+                        dst.py = s.py;
+                        dst.pz = s.pz;
+                        dst.snorm8_tangent = s.snorm8_tangent;
+                        dst.unorm8_color = s.unorm8_color;
+                    }
                 }
                 recompute_split_normals(&mut self.vertices, &self.tri_indices, &self.own_normals, &self.normal_groups, self.normal_group_count);
                 self.creases_kept = true;
@@ -1774,18 +1813,49 @@ fn edit_corner_normals(mesh: &Mesh) -> Vec<u32> {
     let geom = &mesh.geom;
     let vc = geom.vertex_count();
     if uses_vertex_normals(mesh) {
-        return geom
-            .tri_indices
-            .iter()
-            .map(|&v| {
-                let vi = v as usize;
-                if vi < vc {
-                    pack_oct_normal(geom.nx[vi], geom.ny[vi], geom.nz[vi])
-                } else {
-                    pack_oct_normal(0.0, 1.0, 0.0)
+        let mut vert_oct: Vec<u32> = Vec::with_capacity(vc);
+        // SAFETY: every index `0..vc` is initialized below before read.
+        unsafe { vert_oct.set_len(vc) };
+        if vc >= 4096 {
+            let vo = SharedMut(vert_oct.as_mut_ptr());
+            let (nx, ny, nz) = (&geom.nx, &geom.ny, &geom.nz);
+            parallel_for(vc, 4096, |first, last| {
+                let vo = &vo;
+                for vi in first..last {
+                    // SAFETY: disjoint range per chunk.
+                    unsafe { *vo.0.add(vi) = pack_oct_normal(nx[vi], ny[vi], nz[vi]) };
                 }
-            })
-            .collect();
+            });
+        } else {
+            for vi in 0..vc {
+                vert_oct[vi] = pack_oct_normal(geom.nx[vi], geom.ny[vi], geom.nz[vi]);
+            }
+        }
+        let fallback = pack_oct_normal(0.0, 1.0, 0.0);
+        let cn = geom.tri_indices.len();
+        let mut out: Vec<u32> = Vec::with_capacity(cn);
+        // SAFETY: every index `0..cn` is initialized below before read.
+        unsafe { out.set_len(cn) };
+        if cn >= 16_384 {
+            let out_p = SharedMut(out.as_mut_ptr());
+            let tris = &geom.tri_indices;
+            let vo = &vert_oct;
+            parallel_for(cn, 8192, |first, last| {
+                let out_p = &out_p;
+                for c in first..last {
+                    let vi = tris[c] as usize;
+                    let packed = if vi < vc { vo[vi] } else { fallback };
+                    // SAFETY: disjoint range per chunk.
+                    unsafe { *out_p.0.add(c) = packed };
+                }
+            });
+        } else {
+            for (c, &v) in geom.tri_indices.iter().enumerate() {
+                let vi = v as usize;
+                out[c] = if vi < vc { vert_oct[vi] } else { fallback };
+            }
+        }
+        return out;
     }
     let crease_cos = mesh
         .attrs
@@ -1855,13 +1925,31 @@ fn recompute_split_normals(
             }
         }
     }
-    for (i, v) in verts.iter_mut().enumerate() {
-        let g = if use_groups { normal_groups[i] as usize } else { i };
-        let a = accum[g.min(accum_len - 1)];
-        let len = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
-        if len > 1e-12 {
-            let inv = 1.0 / len;
-            v.oct_normal = pack_oct_normal(a[0] * inv, a[1] * inv, a[2] * inv);
+    if n >= 8192 {
+        let verts_p = SharedMut(verts.as_mut_ptr());
+        let max_g = accum_len - 1;
+        parallel_for(n, 4096, |first, last| {
+            let verts_p = &verts_p;
+            for i in first..last {
+                let g = if use_groups { normal_groups[i] as usize } else { i };
+                let a = accum[g.min(max_g)];
+                let len = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
+                if len > 1e-12 {
+                    let inv = 1.0 / len;
+                    // SAFETY: disjoint range per chunk.
+                    unsafe { (*verts_p.0.add(i)).oct_normal = pack_oct_normal(a[0] * inv, a[1] * inv, a[2] * inv) };
+                }
+            }
+        });
+    } else {
+        for (i, v) in verts.iter_mut().enumerate() {
+            let g = if use_groups { normal_groups[i] as usize } else { i };
+            let a = accum[g.min(accum_len - 1)];
+            let len = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
+            if len > 1e-12 {
+                let inv = 1.0 / len;
+                v.oct_normal = pack_oct_normal(a[0] * inv, a[1] * inv, a[2] * inv);
+            }
         }
     }
 }

@@ -62,65 +62,237 @@ fn aabb_point_dist2(p: [f32; 3], min: [f32; 3], max: [f32; 3]) -> f32 {
     dx * dx + dy * dy + dz * dz
 }
 
+#[derive(Clone, Copy)]
+struct LeafTri {
+    tri: u32,
+    pa: [f32; 3],
+    pb: [f32; 3],
+    pc: [f32; 3],
+}
+
+#[derive(Clone, Copy)]
+enum TopSkeleton {
+    Internal { min: [f32; 3], max: [f32; 3], left: usize, right: usize },
+    Subtree(usize),
+}
+
 /// Flat DFS pre-order Binary AABB BVH over source triangles for exact O(log T) nearest-surface queries
 /// at any distance and across arbitrary mixes of large and small triangles.
 pub(crate) struct TriSpatialIndex<'a> {
     geom: &'a GeometryStore,
     nodes: Vec<TriBvhNode>,
-    tri_ids: Vec<u32>,
+    leaf_tris: Vec<LeafTri>,
 }
 
 impl<'a> TriSpatialIndex<'a> {
     const LEAF_SIZE: usize = 4;
 
     pub(crate) fn build(geom: &'a GeometryStore) -> Self {
-        Self::build_from_iter(geom, 0..geom.tri_count())
+        let tc = geom.tri_count();
+        if tc == 0 {
+            return Self { geom, nodes: Vec::new(), leaf_tris: Vec::new() };
+        }
+        let mut entries: Vec<TriBuildEntry> = Vec::with_capacity(tc);
+        // SAFETY: `TriBuildEntry` is `Copy`; every slot `0..tc` is initialized below.
+        unsafe { entries.set_len(tc) };
+        let ep = entries.as_mut_ptr() as usize;
+        parallel_for(tc, 4096, |start, end| {
+            let dst = ep as *mut TriBuildEntry;
+            for t in start..end {
+                let entry = Self::make_entry(geom, t);
+                // SAFETY: disjoint `[start..end)` within `0..tc`.
+                unsafe { *dst.add(t) = entry };
+            }
+        });
+        Self::build_from_entries(geom, entries)
     }
 
     pub(crate) fn build_subset(geom: &'a GeometryStore, tris: &[usize]) -> Self {
-        Self::build_from_iter(geom, tris.iter().copied())
+        let tc = tris.len();
+        if tc == 0 {
+            return Self { geom, nodes: Vec::new(), leaf_tris: Vec::new() };
+        }
+        let mut entries: Vec<TriBuildEntry> = Vec::with_capacity(tc);
+        // SAFETY: `TriBuildEntry` is `Copy`; every slot `0..tc` is initialized below.
+        unsafe { entries.set_len(tc) };
+        let ep = entries.as_mut_ptr() as usize;
+        parallel_for(tc, 4096, |start, end| {
+            let dst = ep as *mut TriBuildEntry;
+            for i in start..end {
+                let entry = Self::make_entry(geom, tris[i]);
+                // SAFETY: disjoint `[start..end)` within `0..tc`.
+                unsafe { *dst.add(i) = entry };
+            }
+        });
+        Self::build_from_entries(geom, entries)
     }
 
-    fn build_from_iter(geom: &'a GeometryStore, tris: impl IntoIterator<Item = usize>) -> Self {
-        let mut entries: Vec<TriBuildEntry> = tris
-            .into_iter()
-            .map(|t| {
-                let a = geom.tri_indices[t * 3] as usize;
-                let b = geom.tri_indices[t * 3 + 1] as usize;
-                let c = geom.tri_indices[t * 3 + 2] as usize;
-                let min = [
-                    geom.px[a].min(geom.px[b]).min(geom.px[c]),
-                    geom.py[a].min(geom.py[b]).min(geom.py[c]),
-                    geom.pz[a].min(geom.pz[b]).min(geom.pz[c]),
-                ];
-                let max = [
-                    geom.px[a].max(geom.px[b]).max(geom.px[c]),
-                    geom.py[a].max(geom.py[b]).max(geom.py[c]),
-                    geom.pz[a].max(geom.pz[b]).max(geom.pz[c]),
-                ];
-                let centroid = [
-                    (min[0] + max[0]) * 0.5,
-                    (min[1] + max[1]) * 0.5,
-                    (min[2] + max[2]) * 0.5,
-                ];
-                TriBuildEntry { tri: t as u32, min, max, centroid }
-            })
-            .collect();
+    #[inline(always)]
+    fn make_entry(geom: &GeometryStore, t: usize) -> TriBuildEntry {
+        let a = geom.tri_indices[t * 3] as usize;
+        let b = geom.tri_indices[t * 3 + 1] as usize;
+        let c = geom.tri_indices[t * 3 + 2] as usize;
+        let min = [
+            geom.px[a].min(geom.px[b]).min(geom.px[c]),
+            geom.py[a].min(geom.py[b]).min(geom.py[c]),
+            geom.pz[a].min(geom.pz[b]).min(geom.pz[c]),
+        ];
+        let max = [
+            geom.px[a].max(geom.px[b]).max(geom.px[c]),
+            geom.py[a].max(geom.py[b]).max(geom.py[c]),
+            geom.pz[a].max(geom.pz[b]).max(geom.pz[c]),
+        ];
+        let centroid = [
+            (min[0] + max[0]) * 0.5,
+            (min[1] + max[1]) * 0.5,
+            (min[2] + max[2]) * 0.5,
+        ];
+        TriBuildEntry { tri: t as u32, min, max, centroid }
+    }
 
+    #[inline(always)]
+    fn make_leaf_tri(geom: &GeometryStore, tri: u32) -> LeafTri {
+        let t = tri as usize;
+        let a = geom.tri_indices[t * 3] as usize;
+        let b = geom.tri_indices[t * 3 + 1] as usize;
+        let c = geom.tri_indices[t * 3 + 2] as usize;
+        LeafTri {
+            tri,
+            pa: [geom.px[a], geom.py[a], geom.pz[a]],
+            pb: [geom.px[b], geom.py[b], geom.pz[b]],
+            pc: [geom.px[c], geom.py[c], geom.pz[c]],
+        }
+    }
+
+    fn build_from_entries(geom: &'a GeometryStore, mut entries: Vec<TriBuildEntry>) -> Self {
         let tc = entries.len();
         if tc == 0 {
-            return Self { geom, nodes: Vec::new(), tri_ids: Vec::new() };
+            return Self { geom, nodes: Vec::new(), leaf_tris: Vec::new() };
         }
-        let mut nodes = Vec::with_capacity(tc.div_ceil(2) + 1);
-        let mut tri_ids = Vec::with_capacity(tc);
-        Self::build_node(&mut entries, &mut nodes, &mut tri_ids);
-        Self { geom, nodes, tri_ids }
+        if tc < 16_384 {
+            let mut nodes = Vec::with_capacity(tc.div_ceil(2) + 1);
+            let mut leaf_tris = Vec::with_capacity(tc);
+            Self::build_node(geom, &mut entries, &mut nodes, &mut leaf_tris);
+            return Self { geom, nodes, leaf_tris };
+        }
+
+        // Partition top 4 levels into up to 16 balanced subtrees, build all subtrees in parallel,
+        // then stitch into the identical flat DFS pre-order BVH layout.
+        const TOP_DEPTH: usize = 4;
+        let mut skeleton: Vec<TopSkeleton> = Vec::with_capacity(32);
+        let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(1 << TOP_DEPTH);
+        Self::partition_top(&mut entries, 0, TOP_DEPTH, &mut skeleton, &mut ranges);
+
+        let n_tasks = ranges.len();
+        let mut sub_nodes: Vec<Vec<TriBvhNode>> = (0..n_tasks).map(|_| Vec::new()).collect();
+        let mut sub_tris: Vec<Vec<LeafTri>> = (0..n_tasks).map(|_| Vec::new()).collect();
+        let entries_ptr = entries.as_mut_ptr() as usize;
+        let sn_ptr = sub_nodes.as_mut_ptr() as usize;
+        let st_ptr = sub_tris.as_mut_ptr() as usize;
+        let ranges_ref = &ranges;
+        parallel_for(n_tasks, 1, |start, end| {
+            for ti in start..end {
+                let (s, len) = ranges_ref[ti];
+                // SAFETY: `ranges` partition `entries` into disjoint slices; `sub_nodes[ti]`/`sub_tris[ti]` are exclusive to `ti`.
+                unsafe {
+                    let slice = std::slice::from_raw_parts_mut((entries_ptr as *mut TriBuildEntry).add(s), len);
+                    let nodes = &mut *(sn_ptr as *mut Vec<TriBvhNode>).add(ti);
+                    let tris = &mut *(st_ptr as *mut Vec<LeafTri>).add(ti);
+                    nodes.reserve(len.div_ceil(2) + 1);
+                    tris.reserve(len);
+                    Self::build_node(geom, slice, nodes, tris);
+                }
+            }
+        });
+
+        let total_nodes = skeleton.len().saturating_sub(n_tasks) + sub_nodes.iter().map(Vec::len).sum::<usize>();
+        let mut nodes = Vec::with_capacity(total_nodes);
+        let mut leaf_tris = Vec::with_capacity(tc);
+        Self::stitch_top(&skeleton, 0, &sub_nodes, &sub_tris, &mut nodes, &mut leaf_tris);
+        Self { geom, nodes, leaf_tris }
+    }
+
+    fn partition_top(
+        slice: &mut [TriBuildEntry],
+        base: usize,
+        depth_left: usize,
+        skeleton: &mut Vec<TopSkeleton>,
+        ranges: &mut Vec<(usize, usize)>,
+    ) -> usize {
+        if depth_left == 0 || slice.len() <= Self::LEAF_SIZE {
+            let task_id = ranges.len();
+            ranges.push((base, slice.len()));
+            let idx = skeleton.len();
+            skeleton.push(TopSkeleton::Subtree(task_id));
+            return idx;
+        }
+        let mut bmin = slice[0].min;
+        let mut bmax = slice[0].max;
+        let mut cmin = slice[0].centroid;
+        let mut cmax = slice[0].centroid;
+        for e in slice.iter().skip(1) {
+            for k in 0..3 {
+                bmin[k] = bmin[k].min(e.min[k]);
+                bmax[k] = bmax[k].max(e.max[k]);
+                cmin[k] = cmin[k].min(e.centroid[k]);
+                cmax[k] = cmax[k].max(e.centroid[k]);
+            }
+        }
+        let ext = [cmax[0] - cmin[0], cmax[1] - cmin[1], cmax[2] - cmin[2]];
+        let axis = if ext[1] > ext[0] && ext[1] >= ext[2] {
+            1usize
+        } else if ext[2] > ext[0] {
+            2usize
+        } else {
+            0usize
+        };
+        let mid = slice.len() / 2;
+        slice.select_nth_unstable_by(mid, |a, b| a.centroid[axis].total_cmp(&b.centroid[axis]));
+        let idx = skeleton.len();
+        skeleton.push(TopSkeleton::Internal { min: bmin, max: bmax, left: 0, right: 0 });
+        let (left_slice, right_slice) = slice.split_at_mut(mid);
+        let left = Self::partition_top(left_slice, base, depth_left - 1, skeleton, ranges);
+        let right = Self::partition_top(right_slice, base + mid, depth_left - 1, skeleton, ranges);
+        skeleton[idx] = TopSkeleton::Internal { min: bmin, max: bmax, left, right };
+        idx
+    }
+
+    fn stitch_top(
+        skeleton: &[TopSkeleton],
+        idx: usize,
+        sub_nodes: &[Vec<TriBvhNode>],
+        sub_tris: &[Vec<LeafTri>],
+        nodes: &mut Vec<TriBvhNode>,
+        leaf_tris: &mut Vec<LeafTri>,
+    ) {
+        match skeleton[idx] {
+            TopSkeleton::Internal { min, max, left, right } => {
+                let node_idx = nodes.len();
+                nodes.push(TriBvhNode { min, max, right_or_first: 0, count: 0 });
+                Self::stitch_top(skeleton, left, sub_nodes, sub_tris, nodes, leaf_tris);
+                let right_idx = nodes.len() as u32;
+                nodes[node_idx].right_or_first = right_idx;
+                Self::stitch_top(skeleton, right, sub_nodes, sub_tris, nodes, leaf_tris);
+            }
+            TopSkeleton::Subtree(ti) => {
+                let node_base = nodes.len() as u32;
+                let tri_base = leaf_tris.len() as u32;
+                leaf_tris.extend_from_slice(&sub_tris[ti]);
+                nodes.extend(sub_nodes[ti].iter().map(|n| TriBvhNode {
+                    min: n.min,
+                    max: n.max,
+                    right_or_first: n.right_or_first + if n.count > 0 { tri_base } else { node_base },
+                    count: n.count,
+                }));
+            }
+        }
     }
 
     fn build_node(
+        geom: &GeometryStore,
         slice: &mut [TriBuildEntry],
         nodes: &mut Vec<TriBvhNode>,
-        tri_ids: &mut Vec<u32>,
+        leaf_tris: &mut Vec<LeafTri>,
     ) -> ([f32; 3], [f32; 3]) {
         let mut bmin = slice[0].min;
         let mut bmax = slice[0].max;
@@ -135,9 +307,9 @@ impl<'a> TriSpatialIndex<'a> {
             }
         }
         if slice.len() <= Self::LEAF_SIZE {
-            let first = tri_ids.len() as u32;
+            let first = leaf_tris.len() as u32;
             for e in slice.iter() {
-                tri_ids.push(e.tri);
+                leaf_tris.push(Self::make_leaf_tri(geom, e.tri));
             }
             nodes.push(TriBvhNode {
                 min: bmin,
@@ -162,10 +334,10 @@ impl<'a> TriSpatialIndex<'a> {
         let node_idx = nodes.len();
         nodes.push(TriBvhNode { min: bmin, max: bmax, right_or_first: 0, count: 0 });
         let (left_slice, right_slice) = slice.split_at_mut(mid);
-        Self::build_node(left_slice, nodes, tri_ids);
+        Self::build_node(geom, left_slice, nodes, leaf_tris);
         let right_idx = nodes.len() as u32;
         nodes[node_idx].right_or_first = right_idx;
-        Self::build_node(right_slice, nodes, tri_ids);
+        Self::build_node(geom, right_slice, nodes, leaf_tris);
         (bmin, bmax)
     }
 
@@ -214,13 +386,12 @@ impl<'a> TriSpatialIndex<'a> {
             if node.count > 0 {
                 let first = node.right_or_first as usize;
                 let end = first + node.count as usize;
-                for &ti in &self.tri_ids[first..end] {
+                for lt in &self.leaf_tris[first..end] {
                     tested += 1;
-                    let t = ti as usize;
-                    let (d2, bary) = self.tri_dist2(t, p);
+                    let (d2, bary) = closest_point_on_triangle(p, lt.pa, lt.pb, lt.pc);
                     if d2 < best_d2 {
                         best_d2 = d2;
-                        best_tri = t;
+                        best_tri = lt.tri as usize;
                         best_bary = bary;
                     }
                 }
@@ -313,7 +484,9 @@ pub fn transfer_mesh_data(
         return 0;
     }
     let index = TriSpatialIndex::build(&source.geom);
-    let mut hits: Vec<Option<(usize, [f32; 3])>> = vec![None; tvc];
+    let mut hits: Vec<Option<(usize, [f32; 3])>> = Vec::with_capacity(tvc);
+    // SAFETY: `Option<(usize, [f32; 3])>` is `Copy`; every slot `0..tvc` is written in `parallel_for` below.
+    unsafe { hits.set_len(tvc) };
     let tpx = &target.geom.px;
     let tpy = &target.geom.py;
     let tpz = &target.geom.pz;
@@ -568,7 +741,9 @@ pub fn transfer_mesh_data(
         if let Some(src_fs) = source.attrs.get_i32(AttrDomain::Face, semantic::FACE_SET) {
             let ttc = target.geom.tri_count();
             let tfc = target.topo.as_ref().map(|t| t.face_alive.len()).unwrap_or(ttc).max(ttc);
-            let mut tri_fs = vec![None::<i32>; ttc];
+            let mut tri_fs: Vec<Option<i32>> = Vec::with_capacity(ttc);
+            // SAFETY: `Option<i32>` is `Copy`; every slot `0..ttc` is initialized in `parallel_for` below.
+            unsafe { tri_fs.set_len(ttc) };
             let tf_ptr = tri_fs.as_mut_ptr() as usize;
             let tg = &target.geom;
             parallel_for(ttc, 256, |start, end| unsafe {
@@ -582,12 +757,11 @@ pub fn transfer_mesh_data(
                         (tg.py[a] + tg.py[b] + tg.py[c]) * (1.0 / 3.0),
                         (tg.pz[a] + tg.pz[b] + tg.pz[c]) * (1.0 / 3.0),
                     ];
-                    if let Some(hit) = index.nearest(cen, max_distance) {
+                    let val = index.nearest(cen, max_distance).and_then(|hit| {
                         let sf = sg.tri_to_face.get(hit.tri).copied().unwrap_or(hit.tri as u32) as usize;
-                        if sf < src_fs.len() {
-                            *dst.add(t) = Some(src_fs[sf]);
-                        }
-                    }
+                        src_fs.get(sf).copied()
+                    });
+                    *dst.add(t) = val;
                 }
             });
             if let AttrColumn::I32(dst) =

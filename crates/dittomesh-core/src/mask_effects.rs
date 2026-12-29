@@ -300,7 +300,18 @@ impl MaterialLayerStack {
     pub fn baked_map(&self, kind: MeshMapKind, width: u32, height: u32) -> Option<Tex2D> {
         let map = self.mesh_maps.get(&kind)?.to_tex2d();
         let mut out = if (map.width, map.height) == (width, height) { map } else { resized(&map, width, height) };
-        out.data.iter_mut().for_each(|texel| texel[3] = 1.0);
+        let n = out.data.len();
+        if n >= 16_384 {
+            let dst = out.data.as_mut_ptr() as usize;
+            crate::pool::parallel_for(n, 4096, |beg, end| unsafe {
+                let dp = dst as *mut [f32; 4];
+                for i in beg..end {
+                    (*dp.add(i))[3] = 1.0;
+                }
+            });
+        } else {
+            out.data.iter_mut().for_each(|texel| texel[3] = 1.0);
+        }
         Some(out)
     }
 }
@@ -310,7 +321,11 @@ fn resized(map: &Tex2D, width: u32, height: u32) -> Tex2D {
     let w = width as usize;
     let h = height as usize;
     let sw = map.width as usize;
-    let mut out = Tex2D::new(width, height, [0.0; 4]);
+    let total = w * h;
+    let mut data = Vec::with_capacity(total);
+    // SAFETY: `[f32; 4]` is `Copy`; `parallel_for` below writes every texel `0..total`.
+    unsafe { data.set_len(total) };
+    let mut out = Tex2D { width, height, data };
     let span = |i: u32, to: u32, from: u32| {
         let start = (u64::from(i) * u64::from(from) / u64::from(to)) as usize;
         let end = (u64::from(i + 1) * u64::from(from) / u64::from(to)) as usize;

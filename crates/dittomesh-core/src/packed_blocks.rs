@@ -85,7 +85,8 @@ pub(crate) fn get_bytes(bytes: &[u8], len: usize, width: usize) -> Option<(Vec<u
     }
     let mut out = Vec::new();
     out.try_reserve_exact(len).ok()?;
-    out.resize(len, 0);
+    // SAFETY: `u8` is `Copy`; `get_blocks` writes every byte `0..len` before `Some(())` returns.
+    unsafe { out.set_len(len) };
     let start = out.as_mut_ptr() as usize;
     get_blocks(bytes, &places, width, |i| block.min(len - i * block), |i, raw| {
         // SAFETY: each block has its own part of `out`, which outlives the loop, and `raw` is as long as that.
@@ -128,6 +129,14 @@ fn unpack(packed: &[u8], width: usize, size: usize) -> Option<Vec<u8>> {
     }
 }
 
+#[inline]
+fn uninit_bytes(len: usize) -> Vec<u8> {
+    let mut v = Vec::with_capacity(len);
+    // SAFETY: `u8` is `Copy`; callers overwrite all `len` bytes before returning.
+    unsafe { v.set_len(len) };
+    v
+}
+
 fn shuffle(raw: &[u8], width: usize) -> Vec<u8> {
     let count = raw.len() / width;
     if count == 0 {
@@ -136,7 +145,7 @@ fn shuffle(raw: &[u8], width: usize) -> Vec<u8> {
     let body = count * width;
     match width {
         2 => {
-            let mut out = vec![0u8; raw.len()];
+            let mut out = uninit_bytes(raw.len());
             let (planes, tail) = out.split_at_mut(body);
             let (p0, p1) = planes.split_at_mut(count);
             for (i, chunk) in raw[..body].chunks_exact(2).enumerate() {
@@ -147,7 +156,7 @@ fn shuffle(raw: &[u8], width: usize) -> Vec<u8> {
             out
         }
         4 => {
-            let mut out = vec![0u8; raw.len()];
+            let mut out = uninit_bytes(raw.len());
             let (planes, tail) = out.split_at_mut(body);
             let (p0, rest) = planes.split_at_mut(count);
             let (p1, rest) = rest.split_at_mut(count);
@@ -162,7 +171,7 @@ fn shuffle(raw: &[u8], width: usize) -> Vec<u8> {
             out
         }
         8 => {
-            let mut out = vec![0u8; raw.len()];
+            let mut out = uninit_bytes(raw.len());
             let (planes, tail) = out.split_at_mut(body);
             let mut iter = planes.chunks_exact_mut(count);
             let ps: [&mut [u8]; 8] = std::array::from_fn(|_| iter.next().unwrap());
@@ -175,7 +184,7 @@ fn shuffle(raw: &[u8], width: usize) -> Vec<u8> {
             out
         }
         16 => {
-            let mut out = vec![0u8; raw.len()];
+            let mut out = uninit_bytes(raw.len());
             let (planes, tail) = out.split_at_mut(body);
             let mut iter = planes.chunks_exact_mut(count);
             let ps: [&mut [u8]; 16] = std::array::from_fn(|_| iter.next().unwrap());
@@ -199,7 +208,7 @@ fn shuffle(raw: &[u8], width: usize) -> Vec<u8> {
 fn unshuffle(shuffled: &[u8], width: usize) -> Vec<u8> {
     let count = shuffled.len() / width;
     let body = count * width;
-    let mut out = vec![0u8; shuffled.len()];
+    let mut out = uninit_bytes(shuffled.len());
     if count > 0 {
         match width {
             2 => {

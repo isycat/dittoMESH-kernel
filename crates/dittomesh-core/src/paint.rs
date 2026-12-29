@@ -636,7 +636,7 @@ pub fn vertex_paint_dirty_colors(
 
     let bs = blur_strength.clamp(0.0, 1.0);
     if blur_iterations > 0 {
-        let mut next_vals = vec![0.0f32; vc];
+        let mut next_vals: Vec<f32> = Vec::with_capacity(vc);
         for _ in 0..blur_iterations {
             let src: &[f32] = &vals;
             let dst_p = next_vals.as_mut_ptr() as usize;
@@ -656,6 +656,8 @@ pub fn vertex_paint_dirty_colors(
                     *dp.add(v) = src[v] + (avg - src[v]) * bs;
                 }
             });
+            // SAFETY: `parallel_for` wrote every slot in `0..vc`.
+            unsafe { next_vals.set_len(vc); }
             std::mem::swap(&mut vals, &mut next_vals);
         }
     }
@@ -781,59 +783,73 @@ impl TextureTile {
     pub fn pack_rgba8(&self) -> Vec<u8> {
         let srgb = self.color_depth == ColorDepth::U8Srgb;
         let n = self.pixels.len();
-        let mut out = vec![0u8; n * 4];
+        let mut out: Vec<u8> = Vec::with_capacity(n * 4);
         let src = &self.pixels;
         let dst_p = out.as_mut_ptr() as usize;
         parallel_for(n, 8192, |beg, end| unsafe {
             let dst = dst_p as *mut u8;
-            for i in beg..end {
-                let p = src[i];
-                let b = i * 4;
-                if srgb {
+            if srgb {
+                for i in beg..end {
+                    let p = src[i];
+                    let b = i * 4;
                     *dst.add(b) = (linear_to_srgb_lut(p[0]) * 255.0 + 0.5) as u8;
                     *dst.add(b + 1) = (linear_to_srgb_lut(p[1]) * 255.0 + 0.5) as u8;
                     *dst.add(b + 2) = (linear_to_srgb_lut(p[2]) * 255.0 + 0.5) as u8;
-                } else {
+                    *dst.add(b + 3) = (p[3].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                }
+            } else {
+                for i in beg..end {
+                    let p = src[i];
+                    let b = i * 4;
                     *dst.add(b) = (p[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
                     *dst.add(b + 1) = (p[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
                     *dst.add(b + 2) = (p[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                    *dst.add(b + 3) = (p[3].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
                 }
-                *dst.add(b + 3) = (p[3].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
             }
         });
+        // SAFETY: `parallel_for` wrote every byte in `0..n * 4`.
+        unsafe { out.set_len(n * 4); }
         out
     }
 
     /// Packs tile pixels into **16-bit unsigned integer (`u16`, 0..65535)** RGBA samples (64 bpp).
     pub fn pack_rgba16_unorm(&self, srgb: bool) -> Vec<u16> {
         let n = self.pixels.len();
-        let mut out = vec![0u16; n * 4];
+        let mut out: Vec<u16> = Vec::with_capacity(n * 4);
         let src = &self.pixels;
         let dst_p = out.as_mut_ptr() as usize;
         parallel_for(n, 8192, |beg, end| unsafe {
             let dst = dst_p as *mut u16;
-            for i in beg..end {
-                let p = src[i];
-                let b = i * 4;
-                if srgb {
+            if srgb {
+                for i in beg..end {
+                    let p = src[i];
+                    let b = i * 4;
                     *dst.add(b) = (linear_to_srgb_lut(p[0]) * 65535.0 + 0.5) as u16;
                     *dst.add(b + 1) = (linear_to_srgb_lut(p[1]) * 65535.0 + 0.5) as u16;
                     *dst.add(b + 2) = (linear_to_srgb_lut(p[2]) * 65535.0 + 0.5) as u16;
-                } else {
+                    *dst.add(b + 3) = (p[3].clamp(0.0, 1.0) * 65535.0 + 0.5) as u16;
+                }
+            } else {
+                for i in beg..end {
+                    let p = src[i];
+                    let b = i * 4;
                     *dst.add(b) = (p[0].clamp(0.0, 1.0) * 65535.0 + 0.5) as u16;
                     *dst.add(b + 1) = (p[1].clamp(0.0, 1.0) * 65535.0 + 0.5) as u16;
                     *dst.add(b + 2) = (p[2].clamp(0.0, 1.0) * 65535.0 + 0.5) as u16;
+                    *dst.add(b + 3) = (p[3].clamp(0.0, 1.0) * 65535.0 + 0.5) as u16;
                 }
-                *dst.add(b + 3) = (p[3].clamp(0.0, 1.0) * 65535.0 + 0.5) as u16;
             }
         });
+        // SAFETY: `parallel_for` wrote every sample in `0..n * 4`.
+        unsafe { out.set_len(n * 4); }
         out
     }
 
     /// Packs unclamped HDR tile pixels into **16-bit IEEE 754 half-float (`u16`)** RGBA samples (64 bpp `RGBA16F`).
     pub fn pack_rgba16f(&self) -> Vec<u16> {
         let n = self.pixels.len();
-        let mut out = vec![0u16; n * 4];
+        let mut out: Vec<u16> = Vec::with_capacity(n * 4);
         let src = &self.pixels;
         let dst_p = out.as_mut_ptr() as usize;
         parallel_for(n, 8192, |beg, end| unsafe {
@@ -847,6 +863,8 @@ impl TextureTile {
                 *dst.add(b + 3) = f32_to_f16(p[3]);
             }
         });
+        // SAFETY: `parallel_for` wrote every sample in `0..n * 4`.
+        unsafe { out.set_len(n * 4); }
         out
     }
 
@@ -1288,7 +1306,9 @@ pub fn dilate_uv_seams(
                     for px in x0..=x1 {
                         let l2 = 1.0 - l0 - l1;
                         if l0 >= -1e-4 && l1 >= -1e-4 && l2 >= -1e-4 {
-                            *dcov.add(row + px as usize) = 1;
+                            // SAFETY: `AtomicU8` has identical size and alignment to `u8`, and no non-atomic accesses run concurrently.
+                            std::sync::atomic::AtomicU8::from_ptr(dcov.add(row + px as usize))
+                                .store(1, std::sync::atomic::Ordering::Relaxed);
                         }
                         l0 += dl0_dx;
                         l1 += dl1_dx;
@@ -1409,7 +1429,10 @@ pub fn dilate_uv_seams(
         let mut next_frontier: Vec<u32> = Vec::new();
         for _ in 0..margin_px {
             if frontier.is_empty() { break; }
-            out_colors.resize(frontier.len(), [0.0; 4]);
+            out_colors.clear();
+            out_colors.reserve(frontier.len());
+            // SAFETY: `[f32; 4]` is `Copy`; every index `0..frontier.len()` is written in `parallel_for` below.
+            unsafe { out_colors.set_len(frontier.len()) };
             let f_ref = &frontier;
             let px_ref = &tile.pixels;
             let cov_r = &*cov;
@@ -1435,10 +1458,12 @@ pub fn dilate_uv_seams(
                             }
                         }
                     }
-                    if cnt > 0 {
+                    *oc.add(i) = if cnt > 0 {
                         let inv = 1.0 / cnt as f32;
-                        *oc.add(i) = [sr * inv, sg * inv, sb * inv, sa * inv];
-                    }
+                        [sr * inv, sg * inv, sb * inv, sa * inv]
+                    } else {
+                        [0.0; 4]
+                    };
                 }
             });
 
@@ -1491,71 +1516,182 @@ pub fn bake_vertex_colors_to_texture(
         return 0;
     }
     let mut written = 0u32;
-    for t in 0..tc {
-        let tb = t * 3;
-        let a = geom.tri_indices[tb] as usize;
-        let b = geom.tri_indices[tb + 1] as usize;
-        let c = geom.tri_indices[tb + 2] as usize;
-        let uvs = if let Some(cu) = corner_uvs {
-            [cu[tb], cu[tb + 1], cu[tb + 2]]
-        } else if let Some(vu) = vert_uvs {
-            if a >= vu.len() || b >= vu.len() || c >= vu.len() { continue; }
-            [vu[a], vu[b], vu[c]]
-        } else {
-            continue;
-        };
-        let c0 = colors[a];
-        let c1 = colors[b];
-        let c2 = colors[c];
-        let mean_u = (uvs[0][0] + uvs[1][0] + uvs[2][0]) * (1.0 / 3.0);
-        let mean_v = (uvs[0][1] + uvs[1][1] + uvs[2][1]) * (1.0 / 3.0);
-        let (udim, _, _) = UdimTextureSet::uv_to_udim(mean_u, mean_v);
-        let Some(tile) = canvas.tiles.get_mut(&udim) else { continue; };
+    if canvas.tiles.len() == 1 && tc >= 1024 {
+        let (&udim, tile) = canvas.tiles.iter_mut().next().unwrap();
         let tile_u0 = ((udim - 1001) % 10) as f32;
         let tile_v0 = ((udim - 1001) / 10) as f32;
+        let tw = tile.width as usize;
+        let th = tile.height as usize;
         let w = tile.width as f32;
         let h = tile.height as f32;
-        let p0 = [(uvs[0][0] - tile_u0) * w, (uvs[0][1] - tile_v0) * h];
-        let p1 = [(uvs[1][0] - tile_u0) * w, (uvs[1][1] - tile_v0) * h];
-        let p2 = [(uvs[2][0] - tile_u0) * w, (uvs[2][1] - tile_v0) * h];
-        let denom = (p1[1] - p2[1]) * (p0[0] - p2[0]) + (p2[0] - p1[0]) * (p0[1] - p2[1]);
-        if denom.abs() < 1e-8 { continue; }
-        let inv_d = 1.0 / denom;
-        let x0 = (p0[0].min(p1[0]).min(p2[0]).floor() as i32).clamp(0, tile.width as i32 - 1) as u32;
-        let x1 = (p0[0].max(p1[0]).max(p2[0]).ceil() as i32).clamp(0, tile.width as i32 - 1) as u32;
-        let y0 = (p0[1].min(p1[1]).min(p2[1]).floor() as i32).clamp(0, tile.height as i32 - 1) as u32;
-        let y1 = (p0[1].max(p1[1]).max(p2[1]).ceil() as i32).clamp(0, tile.height as i32 - 1) as u32;
-        let tw = tile.width as usize;
-        let dl0_dx = (p1[1] - p2[1]) * inv_d;
-        let dl1_dx = (p2[1] - p0[1]) * inv_d;
-        let dl0_dy = (p2[0] - p1[0]) * inv_d;
-        let dl1_dy = (p0[0] - p2[0]) * inv_d;
-        let fx0 = x0 as f32 + 0.5;
-        let fy0 = y0 as f32 + 0.5;
-        let mut l0_row = dl0_dx * (fx0 - p2[0]) + dl0_dy * (fy0 - p2[1]);
-        let mut l1_row = dl1_dx * (fx0 - p2[0]) + dl1_dy * (fy0 - p2[1]);
-        for py in y0..=y1 {
-            let mut l0 = l0_row;
-            let mut l1 = l1_row;
-            let row = py as usize * tw;
-            for px in x0..=x1 {
-                let l2 = 1.0 - l0 - l1;
-                if l0 >= -1e-4 && l1 >= -1e-4 && l2 >= -1e-4 {
-                    tile.pixels[row + px as usize] = [
-                        c0[0] * l0 + c1[0] * l1 + c2[0] * l2,
-                        c0[1] * l0 + c1[1] * l1 + c2[1] * l2,
-                        c0[2] * l0 + c1[2] * l1 + c2[2] * l2,
-                        c0[3] * l0 + c1[3] * l1 + c2[3] * l2,
-                    ];
-                    written += 1;
-                }
-                l0 += dl0_dx;
-                l1 += dl1_dx;
+        let w_max = tile.width as i32 - 1;
+        let h_max = tile.height as i32 - 1;
+        const BAND_ROWS: usize = 64;
+        let bands = th.div_ceil(BAND_ROWS).max(1);
+        let mut band_tris: Vec<Vec<u32>> = vec![Vec::new(); bands];
+        for t in 0..tc {
+            let tb = t * 3;
+            let uvs = if let Some(cu) = corner_uvs {
+                [cu[tb], cu[tb + 1], cu[tb + 2]]
+            } else if let Some(vu) = vert_uvs {
+                let (a, b, c) = (geom.tri_indices[tb] as usize, geom.tri_indices[tb + 1] as usize, geom.tri_indices[tb + 2] as usize);
+                if a >= vu.len() || b >= vu.len() || c >= vu.len() { continue; }
+                [vu[a], vu[b], vu[c]]
+            } else { continue; };
+            let mean_u = (uvs[0][0] + uvs[1][0] + uvs[2][0]) * (1.0 / 3.0);
+            let mean_v = (uvs[0][1] + uvs[1][1] + uvs[2][1]) * (1.0 / 3.0);
+            if UdimTextureSet::uv_to_udim(mean_u, mean_v).0 != udim {
+                continue;
             }
-            l0_row += dl0_dy;
-            l1_row += dl1_dy;
+            let p0y = (uvs[0][1] - tile_v0) * h;
+            let p1y = (uvs[1][1] - tile_v0) * h;
+            let p2y = (uvs[2][1] - tile_v0) * h;
+            let y0 = (p0y.min(p1y).min(p2y).floor() as i32).clamp(0, h_max) as usize;
+            let y1 = (p0y.max(p1y).max(p2y).ceil() as i32).clamp(0, h_max) as usize;
+            for b in (y0 / BAND_ROWS)..=(y1 / BAND_ROWS) {
+                band_tris[b].push(t as u32);
+            }
         }
-        tile.mark_dirty_rect(x0, y0, (x1 + 1).min(tile.width), (y1 + 1).min(tile.height));
+        let mut band_written = vec![0u32; bands];
+        let px_p = tile.pixels.as_mut_ptr() as usize;
+        let bw_p = band_written.as_mut_ptr() as usize;
+        let band_tris_ref = &band_tris;
+        parallel_for(bands, 1, |b_beg, b_end| unsafe {
+            let dst = px_p as *mut [f32; 4];
+            let bw_out = bw_p as *mut u32;
+            for b in b_beg..b_end {
+                let row_lo = (b * BAND_ROWS) as u32;
+                let row_hi = (((b + 1) * BAND_ROWS).min(th) - 1) as u32;
+                let mut local_written = 0u32;
+                for &tu in &band_tris_ref[b] {
+                    let t = tu as usize;
+                    let tb = t * 3;
+                    let a = geom.tri_indices[tb] as usize;
+                    let b_v = geom.tri_indices[tb + 1] as usize;
+                    let c = geom.tri_indices[tb + 2] as usize;
+                    let uvs = if let Some(cu) = corner_uvs {
+                        [cu[tb], cu[tb + 1], cu[tb + 2]]
+                    } else if let Some(vu) = vert_uvs {
+                        [vu[a], vu[b_v], vu[c]]
+                    } else { continue; };
+                    let c0 = colors[a];
+                    let c1 = colors[b_v];
+                    let c2 = colors[c];
+                    let p0 = [(uvs[0][0] - tile_u0) * w, (uvs[0][1] - tile_v0) * h];
+                    let p1 = [(uvs[1][0] - tile_u0) * w, (uvs[1][1] - tile_v0) * h];
+                    let p2 = [(uvs[2][0] - tile_u0) * w, (uvs[2][1] - tile_v0) * h];
+                    let denom = (p1[1] - p2[1]) * (p0[0] - p2[0]) + (p2[0] - p1[0]) * (p0[1] - p2[1]);
+                    if denom.abs() < 1e-8 { continue; }
+                    let inv_d = 1.0 / denom;
+                    let x0 = (p0[0].min(p1[0]).min(p2[0]).floor() as i32).clamp(0, w_max) as u32;
+                    let x1 = (p0[0].max(p1[0]).max(p2[0]).ceil() as i32).clamp(0, w_max) as u32;
+                    let y0 = ((p0[1].min(p1[1]).min(p2[1]).floor() as i32).clamp(0, h_max) as u32).max(row_lo);
+                    let y1 = ((p0[1].max(p1[1]).max(p2[1]).ceil() as i32).clamp(0, h_max) as u32).min(row_hi);
+                    if y0 > y1 { continue; }
+                    let dl0_dx = (p1[1] - p2[1]) * inv_d;
+                    let dl1_dx = (p2[1] - p0[1]) * inv_d;
+                    let dl0_dy = (p2[0] - p1[0]) * inv_d;
+                    let dl1_dy = (p0[0] - p2[0]) * inv_d;
+                    let fx0 = x0 as f32 + 0.5;
+                    let fy0 = y0 as f32 + 0.5;
+                    let mut l0_row = dl0_dx * (fx0 - p2[0]) + dl0_dy * (fy0 - p2[1]);
+                    let mut l1_row = dl1_dx * (fx0 - p2[0]) + dl1_dy * (fy0 - p2[1]);
+                    for py in y0..=y1 {
+                        let mut l0 = l0_row;
+                        let mut l1 = l1_row;
+                        let row = py as usize * tw;
+                        for px in x0..=x1 {
+                            let l2 = 1.0 - l0 - l1;
+                            if l0 >= -1e-4 && l1 >= -1e-4 && l2 >= -1e-4 {
+                                *dst.add(row + px as usize) = [
+                                    c0[0] * l0 + c1[0] * l1 + c2[0] * l2,
+                                    c0[1] * l0 + c1[1] * l1 + c2[1] * l2,
+                                    c0[2] * l0 + c1[2] * l1 + c2[2] * l2,
+                                    c0[3] * l0 + c1[3] * l1 + c2[3] * l2,
+                                ];
+                                local_written += 1;
+                            }
+                            l0 += dl0_dx;
+                            l1 += dl1_dx;
+                        }
+                        l0_row += dl0_dy;
+                        l1_row += dl1_dy;
+                    }
+                }
+                *bw_out.add(b) = local_written;
+            }
+        });
+        written = band_written.into_iter().sum();
+        if written > 0 {
+            tile.mark_dirty_rect(0, 0, tile.width, tile.height);
+        }
+    } else {
+        for t in 0..tc {
+            let tb = t * 3;
+            let a = geom.tri_indices[tb] as usize;
+            let b = geom.tri_indices[tb + 1] as usize;
+            let c = geom.tri_indices[tb + 2] as usize;
+            let uvs = if let Some(cu) = corner_uvs {
+                [cu[tb], cu[tb + 1], cu[tb + 2]]
+            } else if let Some(vu) = vert_uvs {
+                if a >= vu.len() || b >= vu.len() || c >= vu.len() { continue; }
+                [vu[a], vu[b], vu[c]]
+            } else {
+                continue;
+            };
+            let c0 = colors[a];
+            let c1 = colors[b];
+            let c2 = colors[c];
+            let mean_u = (uvs[0][0] + uvs[1][0] + uvs[2][0]) * (1.0 / 3.0);
+            let mean_v = (uvs[0][1] + uvs[1][1] + uvs[2][1]) * (1.0 / 3.0);
+            let (udim, _, _) = UdimTextureSet::uv_to_udim(mean_u, mean_v);
+            let Some(tile) = canvas.tiles.get_mut(&udim) else { continue; };
+            let tile_u0 = ((udim - 1001) % 10) as f32;
+            let tile_v0 = ((udim - 1001) / 10) as f32;
+            let w = tile.width as f32;
+            let h = tile.height as f32;
+            let p0 = [(uvs[0][0] - tile_u0) * w, (uvs[0][1] - tile_v0) * h];
+            let p1 = [(uvs[1][0] - tile_u0) * w, (uvs[1][1] - tile_v0) * h];
+            let p2 = [(uvs[2][0] - tile_u0) * w, (uvs[2][1] - tile_v0) * h];
+            let denom = (p1[1] - p2[1]) * (p0[0] - p2[0]) + (p2[0] - p1[0]) * (p0[1] - p2[1]);
+            if denom.abs() < 1e-8 { continue; }
+            let inv_d = 1.0 / denom;
+            let x0 = (p0[0].min(p1[0]).min(p2[0]).floor() as i32).clamp(0, tile.width as i32 - 1) as u32;
+            let x1 = (p0[0].max(p1[0]).max(p2[0]).ceil() as i32).clamp(0, tile.width as i32 - 1) as u32;
+            let y0 = (p0[1].min(p1[1]).min(p2[1]).floor() as i32).clamp(0, tile.height as i32 - 1) as u32;
+            let y1 = (p0[1].max(p1[1]).max(p2[1]).ceil() as i32).clamp(0, tile.height as i32 - 1) as u32;
+            let tw = tile.width as usize;
+            let dl0_dx = (p1[1] - p2[1]) * inv_d;
+            let dl1_dx = (p2[1] - p0[1]) * inv_d;
+            let dl0_dy = (p2[0] - p1[0]) * inv_d;
+            let dl1_dy = (p0[0] - p2[0]) * inv_d;
+            let fx0 = x0 as f32 + 0.5;
+            let fy0 = y0 as f32 + 0.5;
+            let mut l0_row = dl0_dx * (fx0 - p2[0]) + dl0_dy * (fy0 - p2[1]);
+            let mut l1_row = dl1_dx * (fx0 - p2[0]) + dl1_dy * (fy0 - p2[1]);
+            for py in y0..=y1 {
+                let mut l0 = l0_row;
+                let mut l1 = l1_row;
+                let row = py as usize * tw;
+                for px in x0..=x1 {
+                    let l2 = 1.0 - l0 - l1;
+                    if l0 >= -1e-4 && l1 >= -1e-4 && l2 >= -1e-4 {
+                        tile.pixels[row + px as usize] = [
+                            c0[0] * l0 + c1[0] * l1 + c2[0] * l2,
+                            c0[1] * l0 + c1[1] * l1 + c2[1] * l2,
+                            c0[2] * l0 + c1[2] * l1 + c2[2] * l2,
+                            c0[3] * l0 + c1[3] * l1 + c2[3] * l2,
+                        ];
+                        written += 1;
+                    }
+                    l0 += dl0_dx;
+                    l1 += dl1_dx;
+                }
+                l0_row += dl0_dy;
+                l1_row += dl1_dy;
+            }
+            tile.mark_dirty_rect(x0, y0, (x1 + 1).min(tile.width), (y1 + 1).min(tile.height));
+        }
     }
     if seam_bleed_px > 0 {
         dilate_uv_seams(geom, attrs, canvas, seam_bleed_px);

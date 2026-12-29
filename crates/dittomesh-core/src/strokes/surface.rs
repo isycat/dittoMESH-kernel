@@ -3,6 +3,7 @@
 use super::{V3, add, cross, dot, length, scaled, sub, unit};
 use crate::dynamesh::paint::face_slots;
 use crate::hidden_backs::HiddenBacks;
+use crate::pool::parallel_for;
 use crate::scene::Mesh;
 
 /// Rounding may leave a gap this wide between two triangles.
@@ -82,13 +83,50 @@ impl PaintSurface {
 
     /// The surface of the mesh, or none if it is the `known` one.
     pub fn other_than(known: &Self, mesh: &Mesh) -> Option<Self> {
-        let corners = Self::corners_of(mesh);
-        let is_known = known.hidden_backs == mesh.hidden_backs
-            && known.slots == corners.slots
-            && is_same(&known.positions, &corners.positions)
-            && is_same(&known.normals, &corners.normals)
-            && is_same(&known.uvs, &corners.uvs);
-        (!is_known).then(|| Self::of_corners(corners, mesh))
+        let geom = &mesh.geom;
+        let tc = geom.tri_count();
+        let corners_len = geom.tri_indices.len();
+        let faces = face_slots(&mesh.attrs);
+        let slot_of = |t: usize| geom.tri_to_face.get(t).and_then(|&f| faces.get(f as usize)).copied().unwrap_or(0);
+
+        if known.hidden_backs != mesh.hidden_backs || known.positions.len() != corners_len || known.slots.len() != tc {
+            return Some(Self::of_corners(Self::corners_of(mesh), mesh));
+        }
+        if (0..tc).any(|t| known.slots[t] != slot_of(t)) {
+            return Some(Self::of_corners(Self::corners_of(mesh), mesh));
+        }
+        let pos_same = (0..corners_len).all(|i| {
+            let v = geom.tri_indices[i] as usize;
+            let p = known.positions[i];
+            p[0].to_bits() == geom.px[v].to_bits()
+                && p[1].to_bits() == geom.py[v].to_bits()
+                && p[2].to_bits() == geom.pz[v].to_bits()
+        });
+        if !pos_same {
+            return Some(Self::of_corners(Self::corners_of(mesh), mesh));
+        }
+        let cached_uvs: Option<Vec<[f32; 2]>> = if let Some(corner_uvs) =
+            mesh.attrs.get_vec2(crate::attr::AttrDomain::Corner, crate::attr::semantic::UV0).filter(|u| u.len() == corners_len)
+        {
+            if !is_same(&known.uvs, corner_uvs) {
+                return Some(Self::of_corners(Self::corners_of(mesh), mesh));
+            }
+            None
+        } else {
+            let uvs = mesh.extract_triangle_uvs();
+            if !is_same(&known.uvs, &uvs) {
+                let mut corners = Self::corners_of_with_uvs(mesh, uvs, None);
+                corners.normals = mesh.shown_corner_normals();
+                return Some(Self::of_corners(corners, mesh));
+            }
+            Some(uvs)
+        };
+        let normals = mesh.shown_corner_normals();
+        if is_same(&known.normals, &normals) {
+            return None;
+        }
+        let uvs = cached_uvs.unwrap_or_else(|| mesh.extract_triangle_uvs());
+        Some(Self::of_corners(Self::corners_of_with_uvs(mesh, uvs, Some(normals)), mesh))
     }
 
     fn of_corners(Corners { positions, normals, uvs, slots }: Corners, mesh: &Mesh) -> Self {
@@ -96,14 +134,55 @@ impl PaintSurface {
     }
 
     fn corners_of(mesh: &Mesh) -> Corners {
+        let uvs = mesh.extract_triangle_uvs();
+        let normals = mesh.shown_corner_normals();
+        Self::corners_of_with_uvs(mesh, uvs, Some(normals))
+    }
+
+    fn corners_of_with_uvs(mesh: &Mesh, uvs: Vec<[f32; 2]>, normals: Option<Vec<V3>>) -> Corners {
         let geom = &mesh.geom;
         let faces = face_slots(&mesh.attrs);
-        let slot = |t: usize| geom.tri_to_face.get(t).and_then(|&f| faces.get(f as usize)).copied().unwrap_or(0);
+        let corners_len = geom.tri_indices.len();
+        let tc = geom.tri_count();
+        let positions = if corners_len < 12_288 {
+            geom.tri_indices.iter().map(|&v| geom.vertex_pos(v)).collect()
+        } else {
+            let mut out: Vec<V3> = Vec::with_capacity(corners_len);
+            let out_p = out.as_mut_ptr() as usize;
+            let ti = &geom.tri_indices;
+            let (px, py, pz) = (&geom.px, &geom.py, &geom.pz);
+            parallel_for(corners_len, 4096, |beg, end| unsafe {
+                let dst = out_p as *mut V3;
+                for i in beg..end {
+                    let v = ti[i] as usize;
+                    *dst.add(i) = [px[v], py[v], pz[v]];
+                }
+            });
+            // SAFETY: `parallel_for` wrote every slot in `0..corners_len`.
+            unsafe { out.set_len(corners_len); }
+            out
+        };
+        let slots = if tc < 4096 {
+            (0..tc).map(|t| geom.tri_to_face.get(t).and_then(|&f| faces.get(f as usize)).copied().unwrap_or(0)).collect()
+        } else {
+            let mut out: Vec<u32> = Vec::with_capacity(tc);
+            let out_p = out.as_mut_ptr() as usize;
+            let ttf = &geom.tri_to_face;
+            parallel_for(tc, 4096, |beg, end| unsafe {
+                let dst = out_p as *mut u32;
+                for t in beg..end {
+                    *dst.add(t) = ttf.get(t).and_then(|&f| faces.get(f as usize)).copied().unwrap_or(0);
+                }
+            });
+            // SAFETY: `parallel_for` wrote every slot in `0..tc`.
+            unsafe { out.set_len(tc); }
+            out
+        };
         Corners {
-            positions: geom.tri_indices.iter().map(|&v| geom.vertex_pos(v)).collect(),
-            normals: mesh.shown_corner_normals(),
-            uvs: mesh.extract_triangle_uvs(),
-            slots: (0..geom.tri_count()).map(slot).collect(),
+            positions,
+            normals: normals.unwrap_or_default(),
+            uvs,
+            slots,
         }
     }
 
@@ -248,18 +327,128 @@ impl PaintSurface {
     }
 }
 
+#[derive(Clone, Copy)]
+enum TopTreeNode {
+    Branch { low: V3, high: V3, left: usize, right: usize },
+    Subtree(usize),
+}
+
 impl Tree {
     /// Of all triangles with these corners.
     fn of(positions: &[V3]) -> Self {
         let count = positions.len() / 3;
+        if count == 0 {
+            return Self::default();
+        }
         let mut order: Vec<u32> = (0..count as u32).collect();
-        let mut tree = Self { order: Vec::new(), nodes: Vec::with_capacity(count) };
-        if count > 0 {
-            let centers: Vec<V3> = positions.chunks_exact(3).map(|p| add(add(p[0], p[1]), p[2])).collect();
+        let mut centers: Vec<V3> = Vec::with_capacity(count);
+        // SAFETY: `V3` (`[f32; 3]`) is `Copy`; every slot `0..count` is written below.
+        unsafe { centers.set_len(count) };
+        let cptr = centers.as_mut_ptr() as usize;
+        parallel_for(count, 4096, |start, end| {
+            let dst = cptr as *mut V3;
+            for t in start..end {
+                let p = &positions[t * 3..t * 3 + 3];
+                // SAFETY: disjoint `[start..end)` within `0..count`.
+                unsafe { *dst.add(t) = add(add(p[0], p[1]), p[2]) };
+            }
+        });
+        if count < 16_384 {
+            let mut tree = Self { order: Vec::new(), nodes: Vec::with_capacity(count) };
             tree.build(positions, &mut order, 0, &centers);
             tree.order = order;
+            return tree;
         }
-        tree
+        // Partition top 4 levels into up to 16 balanced subtrees, build all subtrees in parallel,
+        // then stitch into the identical DFS pre-order BVH layout.
+        const TOP_DEPTH: usize = 4;
+        let mut skeleton: Vec<TopTreeNode> = Vec::with_capacity(32);
+        let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(1 << TOP_DEPTH);
+        Self::partition_top(positions, &mut order, 0, &centers, TOP_DEPTH, &mut skeleton, &mut ranges);
+
+        let n_tasks = ranges.len();
+        let mut sub_nodes: Vec<Vec<Node>> = (0..n_tasks).map(|_| Vec::new()).collect();
+        let order_ptr = order.as_mut_ptr() as usize;
+        let sn_ptr = sub_nodes.as_mut_ptr() as usize;
+        let ranges_ref = &ranges;
+        let centers_ref = &centers;
+        parallel_for(n_tasks, 1, |start, end| {
+            for ti in start..end {
+                let (first, len) = ranges_ref[ti];
+                // SAFETY: `ranges` partition `order` into disjoint slices; `sub_nodes[ti]` is exclusive to `ti`.
+                unsafe {
+                    let slice = std::slice::from_raw_parts_mut((order_ptr as *mut u32).add(first), len);
+                    let nodes = &mut *(sn_ptr as *mut Vec<Node>).add(ti);
+                    nodes.reserve(len);
+                    let mut tmp = Self { order: Vec::new(), nodes: std::mem::take(nodes) };
+                    tmp.build(positions, slice, first, centers_ref);
+                    *nodes = tmp.nodes;
+                }
+            }
+        });
+
+        let total_nodes = skeleton.len().saturating_sub(n_tasks) + sub_nodes.iter().map(Vec::len).sum::<usize>();
+        let mut nodes = Vec::with_capacity(total_nodes);
+        Self::stitch_top(&skeleton, 0, &sub_nodes, &mut nodes);
+        Self { order, nodes }
+    }
+
+    fn partition_top(
+        positions: &[V3],
+        order: &mut [u32],
+        first: usize,
+        centers: &[V3],
+        depth_left: usize,
+        skeleton: &mut Vec<TopTreeNode>,
+        ranges: &mut Vec<(usize, usize)>,
+    ) -> usize {
+        if depth_left == 0 || order.len() <= LEAF {
+            let task_id = ranges.len();
+            ranges.push((first, order.len()));
+            let idx = skeleton.len();
+            skeleton.push(TopTreeNode::Subtree(task_id));
+            return idx;
+        }
+        let (mut low, mut high) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+        for p in order.iter().flat_map(|&t| &positions[t as usize * 3..][..3]) {
+            for k in 0..3 {
+                low[k] = low[k].min(p[k]);
+                high[k] = high[k].max(p[k]);
+            }
+        }
+        let size = sub(high, low);
+        let axis = if size[0] >= size[1] && size[0] >= size[2] { 0 } else if size[1] >= size[2] { 1 } else { 2 };
+        let middle = order.len() / 2;
+        order.select_nth_unstable_by(middle, |&a, &b| centers[a as usize][axis].total_cmp(&centers[b as usize][axis]).then(a.cmp(&b)));
+        let idx = skeleton.len();
+        skeleton.push(TopTreeNode::Branch { low, high, left: 0, right: 0 });
+        let (one, other) = order.split_at_mut(middle);
+        let left = Self::partition_top(positions, one, first, centers, depth_left - 1, skeleton, ranges);
+        let right = Self::partition_top(positions, other, first + middle, centers, depth_left - 1, skeleton, ranges);
+        skeleton[idx] = TopTreeNode::Branch { low, high, left, right };
+        idx
+    }
+
+    fn stitch_top(skeleton: &[TopTreeNode], idx: usize, sub_nodes: &[Vec<Node>], nodes: &mut Vec<Node>) {
+        match skeleton[idx] {
+            TopTreeNode::Branch { low, high, left, right } => {
+                let place = nodes.len();
+                nodes.push(Node { low, high, link: 0, count: 0 });
+                Self::stitch_top(skeleton, left, sub_nodes, nodes);
+                let link = nodes.len() as u32;
+                nodes[place].link = link;
+                Self::stitch_top(skeleton, right, sub_nodes, nodes);
+            }
+            TopTreeNode::Subtree(ti) => {
+                let base = nodes.len() as u32;
+                nodes.extend(sub_nodes[ti].iter().map(|n| Node {
+                    low: n.low,
+                    high: n.high,
+                    link: if n.count == 0 { n.link + base } else { n.link },
+                    count: n.count,
+                }));
+            }
+        }
     }
 
     pub(crate) fn bytes(&self) -> usize {
@@ -292,54 +481,91 @@ impl Tree {
 
     /// A tree with only those triangles that `keeps` tells. It visits them in the same order as this one.
     pub(crate) fn only(&self, keeps: impl Fn(usize) -> bool) -> Self {
-        let mut tree = Self::default();
-        if !self.nodes.is_empty() {
-            self.copy_to(&mut tree, 0, &keeps);
+        let n = self.nodes.len();
+        if n == 0 {
+            return Self::default();
         }
+        // Bottom-up non-empty mask in O(N) so we skip single-child wrappers directly without O(N²) Vec::remove shifts.
+        let mut has = vec![false; n];
+        for at in (0..n).rev() {
+            let node = self.nodes[at];
+            has[at] = if node.count > 0 {
+                self.order[node.link as usize..][..node.count as usize].iter().any(|&t| keeps(t as usize))
+            } else {
+                has[at + 1] || has[node.link as usize]
+            };
+        }
+        if !has[0] {
+            return Self::default();
+        }
+        let mut tree = Self::default();
+        self.copy_to(&mut tree, 0, &has, &keeps);
         tree
     }
 
-    /// Adds what is left of a node, if anything is.
-    fn copy_to(&self, tree: &mut Self, at: usize, keeps: &impl Fn(usize) -> bool) -> bool {
-        let (node, place, first) = (self.nodes[at], tree.nodes.len(), tree.order.len());
+    fn copy_to(&self, tree: &mut Self, at: usize, has: &[bool], keeps: &impl Fn(usize) -> bool) {
+        let node = self.nodes[at];
         if node.count > 0 {
+            let first = tree.order.len();
             tree.order.extend(self.order[node.link as usize..][..node.count as usize].iter().filter(|&&t| keeps(t as usize)));
             let count = (tree.order.len() - first) as u32;
-            if count > 0 {
-                tree.nodes.push(Node { link: first as u32, count, ..node });
+            tree.nodes.push(Node { link: first as u32, count, ..node });
+            return;
+        }
+        let (left, right) = (at + 1, node.link as usize);
+        match (has[left], has[right]) {
+            (true, true) => {
+                let place = tree.nodes.len();
+                tree.nodes.push(node);
+                self.copy_to(tree, left, has, keeps);
+                let link = tree.nodes.len() as u32;
+                tree.nodes[place].link = link;
+                self.copy_to(tree, right, has, keeps);
             }
-            return count > 0;
+            (true, false) => self.copy_to(tree, left, has, keeps),
+            (false, true) => self.copy_to(tree, right, has, keeps),
+            (false, false) => {}
         }
-        tree.nodes.push(node);
-        if !self.copy_to(tree, at + 1, keeps) {
-            tree.nodes.pop();
-            return self.copy_to(tree, node.link as usize, keeps);
-        }
-        let link = tree.nodes.len() as u32;
-        if self.copy_to(tree, node.link as usize, keeps) {
-            tree.nodes[place].link = link;
-        } else {
-            // One half is enough, without the box around both.
-            tree.nodes.remove(place);
-            tree.nodes[place..].iter_mut().filter(|node| node.count == 0).for_each(|node| node.link -= 1);
-        }
-        true
     }
 
     /// Gives `visit` every triangle whose box comes within `radius` of `center`.
     pub(crate) fn each_near(&self, center: V3, radius: f32, mut visit: impl FnMut(usize)) {
-        let mut stack = vec![0u32; usize::from(!self.nodes.is_empty())];
-        while let Some(at) = stack.pop() {
+        if self.nodes.is_empty() {
+            return;
+        }
+        let r2 = radius * radius;
+        let mut stack = [0u32; 64];
+        let mut overflow: Vec<u32> = Vec::new();
+        let mut sp = 1usize;
+        stack[0] = 0;
+        while sp > 0 || !overflow.is_empty() {
+            let at = if let Some(idx) = overflow.pop() {
+                idx
+            } else {
+                sp -= 1;
+                stack[sp]
+            };
             let node = &self.nodes[at as usize];
-            let gap: V3 = std::array::from_fn(|k| (node.low[k] - center[k]).max(center[k] - node.high[k]).max(0.0));
-            if dot(gap, gap) > radius * radius {
+            let gx = (node.low[0] - center[0]).max(center[0] - node.high[0]).max(0.0);
+            let gy = (node.low[1] - center[1]).max(center[1] - node.high[1]).max(0.0);
+            let gz = (node.low[2] - center[2]).max(center[2] - node.high[2]).max(0.0);
+            if gx * gx + gy * gy + gz * gz > r2 {
                 continue;
             }
             if node.count == 0 {
-                stack.extend([node.link, at + 1]);
+                if sp + 2 <= stack.len() && overflow.is_empty() {
+                    stack[sp] = node.link;
+                    stack[sp + 1] = at + 1;
+                    sp += 2;
+                } else {
+                    overflow.push(node.link);
+                    overflow.push(at + 1);
+                }
                 continue;
             }
-            self.order[node.link as usize..][..node.count as usize].iter().for_each(|&t| visit(t as usize));
+            for &t in &self.order[node.link as usize..][..node.count as usize] {
+                visit(t as usize);
+            }
         }
     }
 }

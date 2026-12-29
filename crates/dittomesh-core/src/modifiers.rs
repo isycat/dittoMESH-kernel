@@ -612,66 +612,170 @@ fn apply_array_modifier(
     let axis_clamped = circular_axis.min(2);
     let ang_step = circular_angle_rad / count as f32;
     let has_ttf = mesh.geom.tri_to_face.len() >= tc;
+    let copies = count as usize - 1;
 
+    struct CopyTransform {
+        sa: f32,
+        ca: f32,
+        ox: f32,
+        oy: f32,
+        oz: f32,
+        jx: f32,
+        jy: f32,
+        jz: f32,
+    }
+    let mut transforms = Vec::with_capacity(copies);
     for i in 1..count {
-        let base_v = (i as usize * vc) as u32;
-        let base_f = i * face_span;
         let jx = next_r() * randomize_pos;
         let jy = next_r() * randomize_pos;
         let jz = next_r() * randomize_pos;
         let fi = i as f32;
+        let (sa, ca) = if circular { (ang_step * fi).sin_cos() } else { (0.0, 1.0) };
+        transforms.push(CopyTransform {
+            sa,
+            ca,
+            ox: offset[0] * fi + jx,
+            oy: offset[1] * fi + jy,
+            oz: offset[2] * fi + jz,
+            jx,
+            jy,
+            jz,
+        });
+    }
 
-        if circular {
-            let (sa, ca) = (ang_step * fi).sin_cos();
-            let ox = offset[0] * fi + jx;
-            let oy = offset[1] * fi + jy;
-            let oz = offset[2] * fi + jz;
-            match axis_clamped {
-                0 => {
-                    for v in 0..vc {
-                        let (x, y, z) = (mesh.geom.px[v], mesh.geom.py[v], mesh.geom.pz[v]);
-                        mesh.geom.push_vertex([x + ox, y * ca - z * sa + jy, y * sa + z * ca + jz]);
+    let total_vc = count as usize * vc;
+    let total_tc = count as usize * tc;
+    let base_ttf_len = mesh.geom.tri_to_face.len();
+    let px_p = mesh.geom.px.as_mut_ptr() as usize;
+    let py_p = mesh.geom.py.as_mut_ptr() as usize;
+    let pz_p = mesh.geom.pz.as_mut_ptr() as usize;
+    let nx_p = mesh.geom.nx.as_mut_ptr() as usize;
+    let ny_p = mesh.geom.ny.as_mut_ptr() as usize;
+    let nz_p = mesh.geom.nz.as_mut_ptr() as usize;
+    if extra_verts > 0 {
+        parallel_for(extra_verts, 4096, |beg, end| unsafe {
+            let px = px_p as *mut f32;
+            let py = py_p as *mut f32;
+            let pz = pz_p as *mut f32;
+            let nx = nx_p as *mut f32;
+            let ny = ny_p as *mut f32;
+            let nz = nz_p as *mut f32;
+            let mut cur = beg;
+            while cur < end {
+                let c = cur / vc;
+                let v_start = cur - c * vc;
+                let v_end = vc.min(v_start + (end - cur));
+                let dst_base = (c + 1) * vc;
+                let tr = &transforms[c];
+                if circular {
+                    let (sa, ca) = (tr.sa, tr.ca);
+                    match axis_clamped {
+                        0 => {
+                            let (ox, jy, jz) = (tr.ox, tr.jy, tr.jz);
+                            for v in v_start..v_end {
+                                let (x, y, z) = (*px.add(v), *py.add(v), *pz.add(v));
+                                let d = dst_base + v;
+                                *px.add(d) = x + ox;
+                                *py.add(d) = y * ca - z * sa + jy;
+                                *pz.add(d) = y * sa + z * ca + jz;
+                                *nx.add(d) = 0.0;
+                                *ny.add(d) = 1.0;
+                                *nz.add(d) = 0.0;
+                            }
+                        }
+                        1 => {
+                            let (jx, oy, jz) = (tr.jx, tr.oy, tr.jz);
+                            for v in v_start..v_end {
+                                let (x, y, z) = (*px.add(v), *py.add(v), *pz.add(v));
+                                let d = dst_base + v;
+                                *px.add(d) = x * ca + z * sa + jx;
+                                *py.add(d) = y + oy;
+                                *pz.add(d) = -x * sa + z * ca + jz;
+                                *nx.add(d) = 0.0;
+                                *ny.add(d) = 1.0;
+                                *nz.add(d) = 0.0;
+                            }
+                        }
+                        _ => {
+                            let (jx, jy, oz) = (tr.jx, tr.jy, tr.oz);
+                            for v in v_start..v_end {
+                                let (x, y, z) = (*px.add(v), *py.add(v), *pz.add(v));
+                                let d = dst_base + v;
+                                *px.add(d) = x * ca - y * sa + jx;
+                                *py.add(d) = x * sa + y * ca + jy;
+                                *pz.add(d) = z + oz;
+                                *nx.add(d) = 0.0;
+                                *ny.add(d) = 1.0;
+                                *nz.add(d) = 0.0;
+                            }
+                        }
+                    }
+                } else {
+                    let (dx, dy, dz) = (tr.ox, tr.oy, tr.oz);
+                    for v in v_start..v_end {
+                        let d = dst_base + v;
+                        *px.add(d) = *px.add(v) + dx;
+                        *py.add(d) = *py.add(v) + dy;
+                        *pz.add(d) = *pz.add(v) + dz;
+                        *nx.add(d) = 0.0;
+                        *ny.add(d) = 1.0;
+                        *nz.add(d) = 0.0;
                     }
                 }
-                1 => {
-                    for v in 0..vc {
-                        let (x, y, z) = (mesh.geom.px[v], mesh.geom.py[v], mesh.geom.pz[v]);
-                        mesh.geom.push_vertex([x * ca + z * sa + jx, y + oy, -x * sa + z * ca + jz]);
-                    }
-                }
-                _ => {
-                    for v in 0..vc {
-                        let (x, y, z) = (mesh.geom.px[v], mesh.geom.py[v], mesh.geom.pz[v]);
-                        mesh.geom.push_vertex([x * ca - y * sa + jx, x * sa + y * ca + jy, z + oz]);
-                    }
-                }
+                cur += v_end - v_start;
             }
-        } else {
-            let dx = offset[0] * fi + jx;
-            let dy = offset[1] * fi + jy;
-            let dz = offset[2] * fi + jz;
-            for v in 0..vc {
-                mesh.geom.push_vertex([mesh.geom.px[v] + dx, mesh.geom.py[v] + dy, mesh.geom.pz[v] + dz]);
-            }
+        });
+        unsafe {
+            mesh.geom.px.set_len(total_vc);
+            mesh.geom.py.set_len(total_vc);
+            mesh.geom.pz.set_len(total_vc);
+            mesh.geom.nx.set_len(total_vc);
+            mesh.geom.ny.set_len(total_vc);
+            mesh.geom.nz.set_len(total_vc);
         }
+    }
 
-        if has_ttf {
-            for t in 0..tc {
-                let tb = t * 3;
-                let a = mesh.geom.tri_indices[tb] + base_v;
-                let b = mesh.geom.tri_indices[tb + 1] + base_v;
-                let c = mesh.geom.tri_indices[tb + 2] + base_v;
-                let f = mesh.geom.tri_to_face[t];
-                mesh.geom.push_triangle(a, b, c, base_f + f);
+    if extra_tris > 0 {
+        let tri_p = mesh.geom.tri_indices.as_mut_ptr() as usize;
+        let ttf_p = mesh.geom.tri_to_face.as_mut_ptr() as usize;
+        parallel_for(extra_tris, 4096, |beg, end| unsafe {
+            let tri = tri_p as *mut u32;
+            let ttf = ttf_p as *mut u32;
+            let mut cur = beg;
+            while cur < end {
+                let c = cur / tc;
+                let t_start = cur - c * tc;
+                let t_end = tc.min(t_start + (end - cur));
+                let i = c as u32 + 1;
+                let base_v = (i as usize * vc) as u32;
+                let base_f = i * face_span;
+                let dst_t_base = (c + 1) * tc;
+                let dst_ttf_base = base_ttf_len + c * tc;
+                if has_ttf {
+                    for t in t_start..t_end {
+                        let sb = t * 3;
+                        let db = (dst_t_base + t) * 3;
+                        *tri.add(db) = *tri.add(sb) + base_v;
+                        *tri.add(db + 1) = *tri.add(sb + 1) + base_v;
+                        *tri.add(db + 2) = *tri.add(sb + 2) + base_v;
+                        *ttf.add(dst_ttf_base + t) = base_f + *ttf.add(t);
+                    }
+                } else {
+                    for t in t_start..t_end {
+                        let sb = t * 3;
+                        let db = (dst_t_base + t) * 3;
+                        *tri.add(db) = *tri.add(sb) + base_v;
+                        *tri.add(db + 1) = *tri.add(sb + 1) + base_v;
+                        *tri.add(db + 2) = *tri.add(sb + 2) + base_v;
+                        *ttf.add(dst_ttf_base + t) = base_f + t as u32;
+                    }
+                }
+                cur += t_end - t_start;
             }
-        } else {
-            for t in 0..tc {
-                let tb = t * 3;
-                let a = mesh.geom.tri_indices[tb] + base_v;
-                let b = mesh.geom.tri_indices[tb + 1] + base_v;
-                let c = mesh.geom.tri_indices[tb + 2] + base_v;
-                mesh.geom.push_triangle(a, b, c, base_f + t as u32);
-            }
+        });
+        unsafe {
+            mesh.geom.tri_indices.set_len(total_tc * 3);
+            mesh.geom.tri_to_face.set_len(base_ttf_len + extra_tris);
         }
     }
     mesh.geom.recompute_normals_full();
@@ -1138,20 +1242,19 @@ fn apply_scatter_on_surface(
         (s & 0x00FF_FFFF) as f32 * (1.0 / 16_777_216.0)
     };
 
-    let mut next_face = mesh.geom.tri_to_face.iter().copied().max().map_or(0, |m| m + 1);
+    let host_vc = mesh.geom.vertex_count();
+    let base_face = mesh.geom.tri_to_face.iter().copied().max().map_or(0, |m| m + 1);
     let inst_face_span = inst.tri_to_face.iter().copied().max().map_or(inst_tc as u32, |m| m + 1);
     let inst_has_ttf = inst.tri_to_face.len() >= inst_tc;
     let extra_verts = count as usize * inst_vc;
     let extra_tris = count as usize * inst_tc;
-    mesh.geom.px.reserve(extra_verts);
-    mesh.geom.py.reserve(extra_verts);
-    mesh.geom.pz.reserve(extra_verts);
-    mesh.geom.nx.reserve(extra_verts);
-    mesh.geom.ny.reserve(extra_verts);
-    mesh.geom.nz.reserve(extra_verts);
-    mesh.geom.tri_indices.reserve(extra_tris * 3);
-    mesh.geom.tri_to_face.reserve(extra_tris);
 
+    struct ScatterSample {
+        pos: [f32; 3],
+        scale: f32,
+        basis: [f32; 9],
+    }
+    let mut samples = Vec::with_capacity(count as usize);
     for _ in 0..count {
         let r = next_u01() * total_area;
         let ti = cdf.partition_point(|&x| x < r).min(host_tc - 1);
@@ -1173,7 +1276,7 @@ fn apply_scatter_on_surface(
         ];
         let scale = scale_min + (scale_max - scale_min) * next_u01();
 
-        let (ux, uy, uz, vx, vy, vz, nx, ny, nz) = if align_normal {
+        let basis = if align_normal {
             let n_raw = [
                 mesh.geom.nx[a] * wa + mesh.geom.nx[b] * wb + mesh.geom.nx[c] * wc,
                 mesh.geom.ny[a] * wa + mesh.geom.ny[b] * wb + mesh.geom.ny[c] * wc,
@@ -1186,59 +1289,126 @@ fn apply_scatter_on_surface(
             let inv_tl = 1.0 / (t[0] * t[0] + t[1] * t[1] + t[2] * t[2]).sqrt().max(1e-12);
             let u = [t[0] * inv_tl, t[1] * inv_tl, t[2] * inv_tl];
             let v = [n[1] * u[2] - n[2] * u[1], n[2] * u[0] - n[0] * u[2], n[0] * u[1] - n[1] * u[0]];
-            (
+            [
                 u[0] * scale, u[1] * scale, u[2] * scale,
                 n[0] * scale, n[1] * scale, n[2] * scale,
                 v[0] * scale, v[1] * scale, v[2] * scale,
-            )
+            ]
         } else {
-            (scale, 0.0, 0.0, 0.0, scale, 0.0, 0.0, 0.0, scale)
+            [scale, 0.0, 0.0, 0.0, scale, 0.0, 0.0, 0.0, scale]
         };
+        samples.push(ScatterSample { pos, scale, basis });
+    }
 
-        let base_v = mesh.geom.vertex_count() as u32;
-        let base_f = next_face;
-        next_face += inst_face_span;
-        if align_normal {
-            for iv in 0..inst_vc {
-                let x = inst.px[iv];
-                let y = inst.py[iv];
-                let z = inst.pz[iv];
-                mesh.geom.push_vertex([
-                    pos[0] + ux * x + vx * y + nx * z,
-                    pos[1] + uy * x + vy * y + ny * z,
-                    pos[2] + uz * x + vz * y + nz * z,
-                ]);
+    let base_ttf_len = mesh.geom.tri_to_face.len();
+    mesh.geom.px.reserve(extra_verts);
+    mesh.geom.py.reserve(extra_verts);
+    mesh.geom.pz.reserve(extra_verts);
+    mesh.geom.nx.reserve(extra_verts);
+    mesh.geom.ny.reserve(extra_verts);
+    mesh.geom.nz.reserve(extra_verts);
+    mesh.geom.tri_indices.reserve(extra_tris * 3);
+    mesh.geom.tri_to_face.reserve(extra_tris);
+
+    let px_p = mesh.geom.px.as_mut_ptr() as usize;
+    let py_p = mesh.geom.py.as_mut_ptr() as usize;
+    let pz_p = mesh.geom.pz.as_mut_ptr() as usize;
+    let nx_p = mesh.geom.nx.as_mut_ptr() as usize;
+    let ny_p = mesh.geom.ny.as_mut_ptr() as usize;
+    let nz_p = mesh.geom.nz.as_mut_ptr() as usize;
+    parallel_for(extra_verts, 4096, |beg, end| unsafe {
+        let px = px_p as *mut f32;
+        let py = py_p as *mut f32;
+        let pz = pz_p as *mut f32;
+        let nx = nx_p as *mut f32;
+        let ny = ny_p as *mut f32;
+        let nz = nz_p as *mut f32;
+        let mut cur = beg;
+        while cur < end {
+            let c = cur / inst_vc;
+            let iv_start = cur - c * inst_vc;
+            let iv_end = inst_vc.min(iv_start + (end - cur));
+            let dst_base = host_vc + c * inst_vc;
+            let s = &samples[c];
+            let pos = s.pos;
+            if align_normal {
+                let [ux, uy, uz, vx, vy, vz, bx, by, bz] = s.basis;
+                for iv in iv_start..iv_end {
+                    let x = inst.px[iv];
+                    let y = inst.py[iv];
+                    let z = inst.pz[iv];
+                    let d = dst_base + iv;
+                    *px.add(d) = pos[0] + ux * x + vx * y + bx * z;
+                    *py.add(d) = pos[1] + uy * x + vy * y + by * z;
+                    *pz.add(d) = pos[2] + uz * x + vz * y + bz * z;
+                    *nx.add(d) = 0.0;
+                    *ny.add(d) = 1.0;
+                    *nz.add(d) = 0.0;
+                }
+            } else {
+                let sc = s.scale;
+                for iv in iv_start..iv_end {
+                    let d = dst_base + iv;
+                    *px.add(d) = pos[0] + inst.px[iv] * sc;
+                    *py.add(d) = pos[1] + inst.py[iv] * sc;
+                    *pz.add(d) = pos[2] + inst.pz[iv] * sc;
+                    *nx.add(d) = 0.0;
+                    *ny.add(d) = 1.0;
+                    *nz.add(d) = 0.0;
+                }
             }
-        } else {
-            for iv in 0..inst_vc {
-                mesh.geom.push_vertex([
-                    pos[0] + inst.px[iv] * scale,
-                    pos[1] + inst.py[iv] * scale,
-                    pos[2] + inst.pz[iv] * scale,
-                ]);
-            }
+            cur += iv_end - iv_start;
         }
-        if inst_has_ttf {
-            for it in 0..inst_tc {
-                let itb = it * 3;
-                mesh.geom.push_triangle(
-                    inst.tri_indices[itb] + base_v,
-                    inst.tri_indices[itb + 1] + base_v,
-                    inst.tri_indices[itb + 2] + base_v,
-                    base_f + inst.tri_to_face[it],
-                );
+    });
+    unsafe {
+        let total_vc = host_vc + extra_verts;
+        mesh.geom.px.set_len(total_vc);
+        mesh.geom.py.set_len(total_vc);
+        mesh.geom.pz.set_len(total_vc);
+        mesh.geom.nx.set_len(total_vc);
+        mesh.geom.ny.set_len(total_vc);
+        mesh.geom.nz.set_len(total_vc);
+    }
+
+    let tri_p = mesh.geom.tri_indices.as_mut_ptr() as usize;
+    let ttf_p = mesh.geom.tri_to_face.as_mut_ptr() as usize;
+    parallel_for(extra_tris, 4096, |beg, end| unsafe {
+        let tri = tri_p as *mut u32;
+        let ttf = ttf_p as *mut u32;
+        let mut cur = beg;
+        while cur < end {
+            let c = cur / inst_tc;
+            let it_start = cur - c * inst_tc;
+            let it_end = inst_tc.min(it_start + (end - cur));
+            let base_v = (host_vc + c * inst_vc) as u32;
+            let base_f = base_face + c as u32 * inst_face_span;
+            let dst_t_base = host_tc + c * inst_tc;
+            let dst_ttf_base = base_ttf_len + c * inst_tc;
+            if inst_has_ttf {
+                for it in it_start..it_end {
+                    let sb = it * 3;
+                    let db = (dst_t_base + it) * 3;
+                    *tri.add(db) = inst.tri_indices[sb] + base_v;
+                    *tri.add(db + 1) = inst.tri_indices[sb + 1] + base_v;
+                    *tri.add(db + 2) = inst.tri_indices[sb + 2] + base_v;
+                    *ttf.add(dst_ttf_base + it) = base_f + inst.tri_to_face[it];
+                }
+            } else {
+                for it in it_start..it_end {
+                    let sb = it * 3;
+                    let db = (dst_t_base + it) * 3;
+                    *tri.add(db) = inst.tri_indices[sb] + base_v;
+                    *tri.add(db + 1) = inst.tri_indices[sb + 1] + base_v;
+                    *tri.add(db + 2) = inst.tri_indices[sb + 2] + base_v;
+                    *ttf.add(dst_ttf_base + it) = base_f + it as u32;
+                }
             }
-        } else {
-            for it in 0..inst_tc {
-                let itb = it * 3;
-                mesh.geom.push_triangle(
-                    inst.tri_indices[itb] + base_v,
-                    inst.tri_indices[itb + 1] + base_v,
-                    inst.tri_indices[itb + 2] + base_v,
-                    base_f + it as u32,
-                );
-            }
+            cur += it_end - it_start;
         }
+    });
+    unsafe {
+        mesh.geom.tri_indices.set_len((host_tc + extra_tris) * 3);
+        mesh.geom.tri_to_face.set_len(base_ttf_len + extra_tris);
     }
     mesh.geom.recompute_normals_full();
     mesh.geom.recompute_aabb();

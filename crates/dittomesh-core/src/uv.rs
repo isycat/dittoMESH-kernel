@@ -219,9 +219,17 @@ pub fn uv_unwrap_lscm(
         for &v in &island.verts {
             island_ids[v as usize] = island.id;
         }
+    }
+
+    let allow_inner_par = islands.len() < 2;
+    let existing_ref = existing_vuv.as_deref();
+    let uv_pinned = &attrs.uv_pinned;
+    let corner_uvs_p = corner_uvs.as_mut_ptr() as usize;
+
+    let solve_island = |island: &UvIsland| {
         let nt = island.tris.len();
         if nt == 0 {
-            continue;
+            return;
         }
         let n_corners = nt * 3;
         let mut uf: Vec<u32> = (0..n_corners as u32).collect();
@@ -272,7 +280,7 @@ pub fn uv_unwrap_lscm(
                     root_to_lid[root] = id;
                     let gv = geom.tri_indices[tb + k];
                     lid_to_global.push(gv);
-                    is_pinned.push((gv as usize) < attrs.uv_pinned.len() && attrs.uv_pinned.get(gv as usize));
+                    is_pinned.push((gv as usize) < uv_pinned.len() && uv_pinned.get(gv as usize));
                     id
                 } else {
                     root_to_lid[root]
@@ -282,7 +290,7 @@ pub fn uv_unwrap_lscm(
         }
         let nl = lid_to_global.len();
         if nl < 3 {
-            continue;
+            return;
         }
 
         // Build adjacency + boundary flags + exact local triangle gradient operators.
@@ -340,7 +348,7 @@ pub fn uv_unwrap_lscm(
         let mut pin_count = 0usize;
         for i in 0..nl {
             if is_pinned[i] {
-                if let Some(ref ev) = existing_vuv {
+                if let Some(ev) = existing_ref {
                     let gv = lid_to_global[i] as usize;
                     if gv < ev.len() {
                         uv[i] = [ev[gv][0] as f64, ev[gv][1] as f64];
@@ -477,8 +485,8 @@ pub fn uv_unwrap_lscm(
             rhs[i] = [bx, by];
         }
 
-        // Solve exact global SPD LSCM system via `f64` SSOR-PCG (parallel Chunked-SSOR + SpMV for large islands!).
-        let use_par_lscm = nl >= 12_000;
+        // Solve exact global SPD LSCM system via `f64` SSOR-PCG (parallel Chunked-SSOR + SpMV for large single islands!).
+        let use_par_lscm = allow_inner_par && nl >= 12_000;
         let apply_ssor = |r_in: &[[f64; 2]], z_out: &mut [[f64; 2]]| {
             if use_par_lscm {
                 let rp_p = row_ptr.as_ptr() as usize;
@@ -673,13 +681,27 @@ pub fn uv_unwrap_lscm(
             rz = new_rz;
         }
 
-        // Write seam-split corner UVs!
+        // Write seam-split corner UVs directly into this island's disjoint triangle slots!
+        let dst = corner_uvs_p as *mut [f32; 2];
         for (lt, &gt) in island.tris.iter().enumerate() {
             let tb = gt as usize * 3;
             for k in 0..3 {
                 let q = uv[corner_lid[lt * 3 + k] as usize];
-                corner_uvs[tb + k] = [q[0] as f32, q[1] as f32];
+                // SAFETY: islands partition `0..tc`, so `tb + k` is exclusive to this island.
+                unsafe { *dst.add(tb + k) = [q[0] as f32, q[1] as f32] };
             }
+        }
+    };
+
+    if islands.len() >= 2 {
+        crate::pool::parallel_for(islands.len(), 1, |s, e| {
+            for idx in s..e {
+                solve_island(&islands[idx]);
+            }
+        });
+    } else {
+        for island in &islands {
+            solve_island(island);
         }
     }
 

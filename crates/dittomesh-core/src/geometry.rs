@@ -170,8 +170,11 @@ impl VertexAdjacency {
         for i in 1..=vert_count {
             self.vert_tri_offsets[i] += self.vert_tri_offsets[i - 1];
         }
+        let total = self.vert_tri_offsets[vert_count] as usize;
         self.vert_tris.clear();
-        self.vert_tris.resize(self.vert_tri_offsets[vert_count] as usize, 0);
+        self.vert_tris.reserve(total);
+        // SAFETY: `u32` is `Copy`; every slot `0..total` is written once in `parallel_for` below.
+        unsafe { self.vert_tris.set_len(total) };
         let offsets: &[u32] = &self.vert_tri_offsets;
         let out = self.vert_tris.as_mut_ptr() as usize;
         parallel_for(vert_count, per_range, |from, to| {
@@ -293,7 +296,9 @@ impl VertexAdjacency {
         }
         let total = self.offsets[vert_count] as usize;
         self.neighbors.clear();
-        self.neighbors.resize(total, 0);
+        self.neighbors.reserve(total);
+        // SAFETY: `u32` is `Copy`; every chunk span `offsets[v_start]..offsets[v_end]` is written in `parallel_for` below.
+        unsafe { self.neighbors.set_len(total) };
         let dst_ptr = self.neighbors.as_mut_ptr() as usize;
         let offsets: &[u32] = &self.offsets;
         let bufs_ref: &[Vec<u32>] = &chunk_bufs;
@@ -585,16 +590,24 @@ impl GeometryStore {
     /// Full mesh area-weighted normal recomputation via 16-core Zig SIMD kernel.
     pub fn recompute_normals_full(&mut self) {
         let n = self.vertex_count();
-        self.nx.resize(n, 0.0);
-        self.ny.resize(n, 0.0);
-        self.nz.resize(n, 0.0);
         if n == 0 || self.tri_indices.is_empty() {
-            self.nx.fill(0.0);
-            self.ny.fill(0.0);
-            self.nz.fill(0.0);
+            self.nx.clear();
+            self.nx.resize(n, 0.0);
+            self.ny.clear();
+            self.ny.resize(n, 0.0);
+            self.nz.clear();
+            self.nz.resize(n, 0.0);
             return;
         }
         if self.adjacency.vert_tris_valid && n >= 4096 {
+            for buf in [&mut self.nx, &mut self.ny, &mut self.nz] {
+                if buf.len() != n {
+                    buf.clear();
+                    buf.reserve(n);
+                    // SAFETY: `f32` is `Copy`; `dm_zig_recompute_normals_range_csr` initializes every index `0..n`.
+                    unsafe { buf.set_len(n) };
+                }
+            }
             let px_p = self.px.as_ptr() as usize;
             let py_p = self.py.as_ptr() as usize;
             let pz_p = self.pz.as_ptr() as usize;
@@ -621,6 +634,9 @@ impl GeometryStore {
             });
             return;
         }
+        self.nx.resize(n, 0.0);
+        self.ny.resize(n, 0.0);
+        self.nz.resize(n, 0.0);
         self.nx.fill(0.0);
         self.ny.fill(0.0);
         self.nz.fill(0.0);
@@ -1293,12 +1309,18 @@ impl GeometryStore {
         let n = new_to_old.len();
         debug_assert_eq!(n, self.vertex_count());
 
-        let mut npx = vec![0.0f32; n];
-        let mut npy = vec![0.0f32; n];
-        let mut npz = vec![0.0f32; n];
-        let mut nnx = vec![0.0f32; n];
-        let mut nny = vec![0.0f32; n];
-        let mut nnz = vec![0.0f32; n];
+        let alloc = |len: usize| -> Vec<f32> {
+            let mut v = Vec::with_capacity(len);
+            // SAFETY: `f32` is `Copy` and every index `0..len` is initialized in `parallel_for` below.
+            unsafe { v.set_len(len) };
+            v
+        };
+        let mut npx = alloc(n);
+        let mut npy = alloc(n);
+        let mut npz = alloc(n);
+        let mut nnx = alloc(n);
+        let mut nny = alloc(n);
+        let mut nnz = alloc(n);
 
         let src_px = self.px.as_ptr() as usize;
         let src_py = self.py.as_ptr() as usize;

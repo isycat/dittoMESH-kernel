@@ -179,9 +179,11 @@ pub fn voxel_remesh(
         }
     }
 
-    // Step 1: Parallel squared-distance narrow-band splat (ZERO `sqrt` in inner triple loop!) +
+    // Step 1: Parallel per-slice init + squared-distance narrow-band splat (ZERO `sqrt` in inner triple loop!) +
     // inverted-loop exact +X ray-parity sign per Z-slice (each triangle visits only the 1-4 Y rows it spans!).
-    let mut sdf = vec![band_dist_sq; total_nodes];
+    let mut sdf: Vec<f32> = Vec::with_capacity(total_nodes);
+    // SAFETY: `f32` is Copy; each Z-slice `iz` initializes its full `nx * ny` range below before reading/splatting.
+    unsafe { sdf.set_len(total_nodes); }
     let sdf_ptr = sdf.as_mut_ptr() as usize;
     let slice_tris_ref = &slice_tris;
     let slice_offsets_ref = &slice_offsets;
@@ -191,6 +193,12 @@ pub fn voxel_remesh(
         let slice_stride = nx * ny;
         let mut row_crossings: Vec<Vec<(f32, i32)>> = (0..ny).map(|_| Vec::with_capacity(8)).collect();
         for iz in z_beg..z_end {
+            let slice_base = iz * slice_stride;
+            // SAFETY: each Z-slice `iz` is owned exclusively by this thread and covers `slice_stride` elements.
+            unsafe {
+                std::slice::from_raw_parts_mut((sdf_ptr as *mut f32).add(slice_base), slice_stride)
+                    .fill(band_dist_sq);
+            }
             let gz = origin[2] + iz as f32 * voxel_size;
             let rz = gz + voxel_size * 1.37e-4;
             let t_beg = slice_offsets_ref[iz] as usize;
@@ -202,7 +210,6 @@ pub fn voxel_remesh(
             }
 
             // Single pass over `tris`: BOTH squared-distance narrow-band splat AND Y-clipped ray-parity crossings!
-            let slice_base = iz * slice_stride;
             for &tid in tris {
                 let [pa, pb, pc] = tri_pos_ref[tid as usize];
                 let xmin = pa[0].min(pb[0]).min(pc[0]);
@@ -423,7 +430,11 @@ pub fn voxel_remesh(
     let cx_n = nx - 1;
     let cy_n = ny - 1;
     let cz_n = nz - 1;
-    let mut cell_vert = vec![u32::MAX; cx_n * cy_n * cz_n];
+    let cell_slice_stride = cx_n * cy_n;
+    let total_cells = cell_slice_stride * cz_n;
+    let mut cell_vert: Vec<u32> = Vec::with_capacity(total_cells);
+    // SAFETY: `u32` is Copy; each Z-slice `iz` fills its own `cx_n * cy_n` slice below before Step 3 reads it.
+    unsafe { cell_vert.set_len(total_cells); }
     let mut slice_verts: Vec<Vec<[f32; 3]>> = (0..cz_n).map(|_| Vec::new()).collect();
     let mut slice_coords: Vec<Vec<usize>> = (0..cz_n).map(|_| Vec::new()).collect();
 
@@ -529,6 +540,8 @@ pub fn voxel_remesh(
         let py = gpy_p as *mut f32;
         let pz = gpz_p as *mut f32;
         for iz in z_beg..z_end {
+            std::slice::from_raw_parts_mut(cv.add(iz * cell_slice_stride), cell_slice_stride)
+                .fill(u32::MAX);
             let base = *(vo_ro as *const usize).add(iz);
             let verts = &*(sv_ro as *const Vec<[f32; 3]>).add(iz);
             let coords = &*(sc_ro as *const Vec<usize>).add(iz);
@@ -621,48 +634,82 @@ pub fn voxel_remesh(
         }
     });
 
-    // Optional parallel Taubin volume-preserving smooth directly over quad neighbor accumulation (zero CSR build!).
+    // Optional 2-color Z-slice parallel Taubin volume-preserving smooth directly over quad slices (zero CSR, zero atomics!).
+    // Each `slice_quads[iz]` (`iz >= 1`) only references vertices from Z-slices `iz - 1` and `iz`, so slices of the
+    // same parity (`iz` and `iz + 2`) touch strictly disjoint vertex ranges `[vert_offsets[iz - 1], vert_offsets[iz + 1])`.
     if smooth_iterations > 0 && total_verts > 0 {
-        let mut sx = vec![0.0f32; total_verts];
-        let mut sy = vec![0.0f32; total_verts];
-        let mut sz = vec![0.0f32; total_verts];
-        let mut cnt = vec![0u32; total_verts];
-        for quads in &slice_quads {
-            for &q in quads {
-                for s in 0..4 {
-                    cnt[q[s] as usize] += 2;
-                }
-            }
+        let mut sx: Vec<f32> = Vec::with_capacity(total_verts);
+        let mut sy: Vec<f32> = Vec::with_capacity(total_verts);
+        let mut sz: Vec<f32> = Vec::with_capacity(total_verts);
+        let mut cnt: Vec<u32> = Vec::with_capacity(total_verts);
+        // SAFETY: Copy POD types; initialized in parallel below before any read.
+        unsafe {
+            sx.set_len(total_verts);
+            sy.set_len(total_verts);
+            sz.set_len(total_verts);
+            cnt.set_len(total_verts);
         }
-        for _ in 0..smooth_iterations {
-            for &factor in &[0.33f32, -0.34f32] {
-                sx.fill(0.0);
-                sy.fill(0.0);
-                sz.fill(0.0);
-                for quads in &slice_quads {
-                    for &q in quads {
+        let sx_m = sx.as_mut_ptr() as usize;
+        let sy_m = sy.as_mut_ptr() as usize;
+        let sz_m = sz.as_mut_ptr() as usize;
+        let cnt_m = cnt.as_mut_ptr() as usize;
+        parallel_for(total_verts, 8192, |beg, end| unsafe {
+            let len = end - beg;
+            std::slice::from_raw_parts_mut((sx_m as *mut f32).add(beg), len).fill(0.0);
+            std::slice::from_raw_parts_mut((sy_m as *mut f32).add(beg), len).fill(0.0);
+            std::slice::from_raw_parts_mut((sz_m as *mut f32).add(beg), len).fill(0.0);
+            std::slice::from_raw_parts_mut((cnt_m as *mut u32).add(beg), len).fill(0);
+        });
+        let sq_ref = &slice_quads;
+        for parity in 0..2usize {
+            let n_slices = if cz_n > parity { (cz_n - 1 - parity) / 2 + 1 } else { 0 };
+            parallel_for(n_slices, 2, |k_beg, k_end| unsafe {
+                let cn = cnt_m as *mut u32;
+                for k in k_beg..k_end {
+                    let iz = parity + k * 2;
+                    for &q in &sq_ref[iz] {
                         for s in 0..4 {
-                            let a = q[s] as usize;
-                            let b = q[(s + 1) & 3] as usize;
-                            sx[a] += new_geom.px[b]; sy[a] += new_geom.py[b]; sz[a] += new_geom.pz[b];
-                            sx[b] += new_geom.px[a]; sy[b] += new_geom.py[a]; sz[b] += new_geom.pz[a];
+                            *cn.add(q[s] as usize) += 2;
                         }
                     }
                 }
-                let px_m = new_geom.px.as_mut_ptr() as usize;
-                let py_m = new_geom.py.as_mut_ptr() as usize;
-                let pz_m = new_geom.pz.as_mut_ptr() as usize;
-                let sx_r = sx.as_ptr() as usize;
-                let sy_r = sy.as_ptr() as usize;
-                let sz_r = sz.as_ptr() as usize;
-                let cnt_r = cnt.as_ptr() as usize;
+            });
+        }
+        let px_m = new_geom.px.as_mut_ptr() as usize;
+        let py_m = new_geom.py.as_mut_ptr() as usize;
+        let pz_m = new_geom.pz.as_mut_ptr() as usize;
+        let cnt_r = cnt.as_ptr() as usize;
+        for _ in 0..smooth_iterations {
+            for &factor in &[0.33f32, -0.34f32] {
+                for parity in 0..2usize {
+                    let n_slices = if cz_n > parity { (cz_n - 1 - parity) / 2 + 1 } else { 0 };
+                    parallel_for(n_slices, 2, |k_beg, k_end| unsafe {
+                        let px = px_m as *const f32;
+                        let py = py_m as *const f32;
+                        let pz = pz_m as *const f32;
+                        let s_x = sx_m as *mut f32;
+                        let s_y = sy_m as *mut f32;
+                        let s_z = sz_m as *mut f32;
+                        for k in k_beg..k_end {
+                            let iz = parity + k * 2;
+                            for &q in &sq_ref[iz] {
+                                for s in 0..4 {
+                                    let a = q[s] as usize;
+                                    let b = q[(s + 1) & 3] as usize;
+                                    *s_x.add(a) += *px.add(b); *s_y.add(a) += *py.add(b); *s_z.add(a) += *pz.add(b);
+                                    *s_x.add(b) += *px.add(a); *s_y.add(b) += *py.add(a); *s_z.add(b) += *pz.add(a);
+                                }
+                            }
+                        }
+                    });
+                }
                 parallel_for(total_verts, 4096, |beg, end| unsafe {
                     let px = px_m as *mut f32;
                     let py = py_m as *mut f32;
                     let pz = pz_m as *mut f32;
-                    let s_x = sx_r as *const f32;
-                    let s_y = sy_r as *const f32;
-                    let s_z = sz_r as *const f32;
+                    let s_x = sx_m as *mut f32;
+                    let s_y = sy_m as *mut f32;
+                    let s_z = sz_m as *mut f32;
                     let cn = cnt_r as *const u32;
                     for v in beg..end {
                         let c = *cn.add(v);
@@ -672,6 +719,9 @@ pub fn voxel_remesh(
                             *py.add(v) += (*s_y.add(v) * inv - *py.add(v)) * factor;
                             *pz.add(v) += (*s_z.add(v) * inv - *pz.add(v)) * factor;
                         }
+                        *s_x.add(v) = 0.0;
+                        *s_y.add(v) = 0.0;
+                        *s_z.add(v) = 0.0;
                     }
                 });
             }
@@ -731,7 +781,9 @@ fn interpolate_vertex_attrs_after_remesh(
 
     // Exact O((new_vc + old_vc) log old_vc) parallel 4-nearest-vertex interpolation via balanced 3D KD-tree.
     let tree = crate::weight_paint::VertexKdTree::build(old_geom);
-    let mut nbrs: Vec<([u32; 4], [f32; 4], usize)> = vec![([0; 4], [0.0; 4], 0); new_vc];
+    let mut nbrs: Vec<([u32; 4], [f32; 4], usize)> = Vec::with_capacity(new_vc);
+    // SAFETY: Copy POD tuple; `parallel_for(new_vc, ...)` below writes every index `0..new_vc` unconditionally.
+    unsafe { nbrs.set_len(new_vc); }
     let nbrs_p = nbrs.as_mut_ptr() as usize;
 
     parallel_for(new_vc, 1024, |beg, end| unsafe {
@@ -765,7 +817,9 @@ fn interpolate_vertex_attrs_after_remesh(
         }
         match col {
             AttrColumn::F32(data) if data.len() == old_vc => {
-                let mut next = vec![0.0f32; new_vc];
+                let mut next: Vec<f32> = Vec::with_capacity(new_vc);
+                // SAFETY: Copy POD; `parallel_for` writes every index `0..new_vc`.
+                unsafe { next.set_len(new_vc); }
                 let src_ref: &[f32] = data;
                 let out_p = next.as_mut_ptr() as usize;
                 parallel_for(new_vc, 4096, |beg, end| unsafe {
@@ -782,7 +836,9 @@ fn interpolate_vertex_attrs_after_remesh(
                 *data = next;
             }
             AttrColumn::Vec2(data) if data.len() == old_vc => {
-                let mut next = vec![[0.0f32; 2]; new_vc];
+                let mut next: Vec<[f32; 2]> = Vec::with_capacity(new_vc);
+                // SAFETY: Copy POD; `parallel_for` writes every index `0..new_vc`.
+                unsafe { next.set_len(new_vc); }
                 let src_ref: &[[f32; 2]] = data;
                 let out_p = next.as_mut_ptr() as usize;
                 parallel_for(new_vc, 4096, |beg, end| unsafe {
@@ -801,7 +857,9 @@ fn interpolate_vertex_attrs_after_remesh(
                 *data = next;
             }
             AttrColumn::Vec3(data) if data.len() == old_vc => {
-                let mut next = vec![[0.0f32; 3]; new_vc];
+                let mut next: Vec<[f32; 3]> = Vec::with_capacity(new_vc);
+                // SAFETY: Copy POD; `parallel_for` writes every index `0..new_vc`.
+                unsafe { next.set_len(new_vc); }
                 let src_ref: &[[f32; 3]] = data;
                 let out_p = next.as_mut_ptr() as usize;
                 parallel_for(new_vc, 4096, |beg, end| unsafe {
@@ -821,7 +879,9 @@ fn interpolate_vertex_attrs_after_remesh(
                 *data = next;
             }
             AttrColumn::Vec4(data) if data.len() == old_vc => {
-                let mut next = vec![[0.0f32; 4]; new_vc];
+                let mut next: Vec<[f32; 4]> = Vec::with_capacity(new_vc);
+                // SAFETY: Copy POD; `parallel_for` writes every index `0..new_vc`.
+                unsafe { next.set_len(new_vc); }
                 let src_ref: &[[f32; 4]] = data;
                 let out_p = next.as_mut_ptr() as usize;
                 parallel_for(new_vc, 4096, |beg, end| unsafe {
@@ -841,7 +901,9 @@ fn interpolate_vertex_attrs_after_remesh(
                 *data = next;
             }
             AttrColumn::I32(data) if data.len() == old_vc => {
-                let mut next = vec![0i32; new_vc];
+                let mut next: Vec<i32> = Vec::with_capacity(new_vc);
+                // SAFETY: Copy POD; `parallel_for` writes every index `0..new_vc`.
+                unsafe { next.set_len(new_vc); }
                 let src_ref: &[i32] = data;
                 let out_p = next.as_mut_ptr() as usize;
                 parallel_for(new_vc, 4096, |beg, end| unsafe {
@@ -853,7 +915,9 @@ fn interpolate_vertex_attrs_after_remesh(
                 *data = next;
             }
             AttrColumn::U32(data) if data.len() == old_vc => {
-                let mut next = vec![0u32; new_vc];
+                let mut next: Vec<u32> = Vec::with_capacity(new_vc);
+                // SAFETY: Copy POD; `parallel_for` writes every index `0..new_vc`.
+                unsafe { next.set_len(new_vc); }
                 let src_ref: &[u32] = data;
                 let out_p = next.as_mut_ptr() as usize;
                 parallel_for(new_vc, 4096, |beg, end| unsafe {
@@ -865,7 +929,9 @@ fn interpolate_vertex_attrs_after_remesh(
                 *data = next;
             }
             AttrColumn::U8(data) if data.len() == old_vc => {
-                let mut next = vec![0u8; new_vc];
+                let mut next: Vec<u8> = Vec::with_capacity(new_vc);
+                // SAFETY: Copy POD; `parallel_for` writes every index `0..new_vc`.
+                unsafe { next.set_len(new_vc); }
                 let src_ref: &[u8] = data;
                 let out_p = next.as_mut_ptr() as usize;
                 parallel_for(new_vc, 4096, |beg, end| unsafe {
@@ -877,7 +943,9 @@ fn interpolate_vertex_attrs_after_remesh(
                 *data = next;
             }
             AttrColumn::U16x4(data) if data.len() == old_vc => {
-                let mut next = vec![[0u16; 4]; new_vc];
+                let mut next: Vec<[u16; 4]> = Vec::with_capacity(new_vc);
+                // SAFETY: Copy POD; `parallel_for` writes every index `0..new_vc`.
+                unsafe { next.set_len(new_vc); }
                 let src_ref: &[[u16; 4]] = data;
                 let out_p = next.as_mut_ptr() as usize;
                 parallel_for(new_vc, 4096, |beg, end| unsafe {
@@ -889,7 +957,9 @@ fn interpolate_vertex_attrs_after_remesh(
                 *data = next;
             }
             AttrColumn::U64(data) if data.len() == old_vc => {
-                let mut next = vec![0u64; new_vc];
+                let mut next: Vec<u64> = Vec::with_capacity(new_vc);
+                // SAFETY: Copy POD; `parallel_for` writes every index `0..new_vc`.
+                unsafe { next.set_len(new_vc); }
                 let src_ref: &[u64] = data;
                 let out_p = next.as_mut_ptr() as usize;
                 parallel_for(new_vc, 4096, |beg, end| unsafe {

@@ -42,47 +42,106 @@ impl<T: Copy> Shared<T> {
 }
 
 /// The texels of a part that belong to an island: those that a triangle has, and one more all around.
-fn islands(owned: &[u8], part: Part) -> Vec<bool> {
+fn islands(owned: &[u8], part: Part) -> (Vec<bool>, bool, bool) {
     let (w, h) = part.size;
-    let mut out = vec![false; w * h];
+    let total = w * h;
+    if total == 0 {
+        return (Vec::new(), false, false);
+    }
+    let mut out: Vec<bool> = Vec::with_capacity(total);
+    // SAFETY: `bool` is Copy and every index `0..total` is written below before `out` is read.
+    unsafe { out.set_len(total); }
     let texels = Shared(out.as_mut_ptr());
+    let any_true = std::sync::atomic::AtomicBool::new(false);
+    let any_false = std::sync::atomic::AtomicBool::new(false);
     parallel_for(h, 64, |from, to| {
         let texels = &texels;
+        let mut local_true = false;
+        let mut local_false = false;
         for y in from..to {
-            let rows = y.saturating_sub(1)..(y + 2).min(h);
+            let r_prev = &owned[part.at(0, y.saturating_sub(1))..part.at(w, y.saturating_sub(1))];
+            let r_cur = &owned[part.at(0, y)..part.at(w, y)];
+            let y_next = (y + 1).min(h - 1);
+            let r_next = &owned[part.at(0, y_next)..part.at(w, y_next)];
+            let row_base = y * w;
+            let mut prev_col = 0u8;
+            let mut cur_col = r_prev[0] | r_cur[0] | r_next[0];
             for x in 0..w {
-                let (left, right) = (x.saturating_sub(1), (x + 2).min(w));
-                let is_near = rows.clone().any(|row| owned[part.at(left, row)..part.at(right, row)].iter().any(|&v| v != 0));
+                let next_col = if x + 1 < w {
+                    r_prev[x + 1] | r_cur[x + 1] | r_next[x + 1]
+                } else {
+                    0
+                };
+                let is_near = (prev_col | cur_col | next_col) != 0;
+                local_true |= is_near;
+                local_false |= !is_near;
                 // SAFETY: each row is written by one thread, and `out` outlives the loop.
-                unsafe { texels.set(y * w + x, is_near) };
+                unsafe { texels.set(row_base + x, is_near) };
+                prev_col = cur_col;
+                cur_col = next_col;
             }
         }
+        if local_true {
+            any_true.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        if local_false {
+            any_false.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
     });
-    out
+    (
+        out,
+        any_true.load(std::sync::atomic::Ordering::Relaxed),
+        any_false.load(std::sync::atomic::Ordering::Relaxed),
+    )
 }
 
 /// For each texel the row of the nearest one of an island in its column. Of two that are as near, the upper one counts.
 fn nearest_rows(island: &[bool], (w, h): (usize, usize)) -> Vec<u32> {
-    let mut out = vec![NONE; w * h];
+    let total = w * h;
+    let mut out: Vec<u32> = Vec::with_capacity(total);
+    // SAFETY: `u32` is Copy POD and pass 1 writes every `(x, y)` in `0..w * h` before any read.
+    unsafe { out.set_len(total); }
     let rows = Shared(out.as_mut_ptr());
-    parallel_for(w, 64, |from, to| {
+    const COL_STRIP: usize = 64;
+    parallel_for(w, COL_STRIP, |from, to| {
         let rows = &rows;
-        // SAFETY: each column is used by one thread, and `out` outlives the loop.
-        let (get, set) = (|at: usize| unsafe { rows.get(at) }, |at: usize, row: u32| unsafe { rows.set(at, row) });
-        // Rows go up, so the last one is on top.
-        for y in (0..h).rev() {
-            for x in from..to {
-                let at = y * w + x;
-                set(at, if island[at] { y as u32 } else if y + 1 < h { get(at + w) } else { NONE });
-            }
-        }
-        for y in 1..h {
-            for x in from..to {
-                let (above, below) = (get(y * w + x), get((y - 1) * w + x));
-                if below < y as u32 && (above == NONE || y as u32 - below < above - y as u32) {
-                    set(y * w + x, below);
+        let mut x0 = from;
+        while x0 < to {
+            let x1 = (x0 + COL_STRIP).min(to);
+            let len = x1 - x0;
+            // Pass 1 (top-down, rows go up so last row is on top): keep previous row in L1 registers.
+            let mut prev = [NONE; COL_STRIP];
+            for y in (0..h).rev() {
+                let row_base = y * w + x0;
+                let y32 = y as u32;
+                let isl = &island[row_base..row_base + len];
+                for k in 0..len {
+                    let v = if isl[k] { y32 } else { prev[k] };
+                    prev[k] = v;
+                    // SAFETY: each column is owned exclusively by one thread, and `out` outlives the loop.
+                    unsafe { rows.set(row_base + k, v) };
                 }
             }
+            // Pass 2 (bottom-up): compare `above` with register-kept `below`, writing only when closer.
+            let mut below = [NONE; COL_STRIP];
+            for k in 0..len {
+                below[k] = unsafe { rows.get(x0 + k) };
+            }
+            for y in 1..h {
+                let row_base = y * w + x0;
+                let y32 = y as u32;
+                for k in 0..len {
+                    let at = row_base + k;
+                    let above = unsafe { rows.get(at) };
+                    let b = below[k];
+                    if b < y32 && (above == NONE || y32 - b < above - y32) {
+                        unsafe { rows.set(at, b) };
+                    } else {
+                        below[k] = above;
+                    }
+                }
+            }
+            x0 = x1;
         }
     });
     out
@@ -90,9 +149,9 @@ fn nearest_rows(island: &[bool], (w, h): (usize, usize)) -> Vec<u32> {
 
 /// Gives every texel of the part that is on no island the value of the nearest one that is, after Meijster. Of two that are as
 /// near, the upper or the right one counts. Runs the distance transform once and applies it to every slice in `textures`.
-fn fill_many<T: Copy + Send>(textures: &mut [&mut [T]], part: Part, island: &[bool]) {
+fn fill_many<T: Copy + Send>(textures: &mut [&mut [T]], part: Part, island: &[bool], has_island: bool, has_gap: bool) {
     let (w, h) = part.size;
-    if textures.is_empty() || !island.contains(&true) || !island.contains(&false) {
+    if textures.is_empty() || !has_island || !has_gap {
         return;
     }
     let last = part.at(w - 1, h - 1);
@@ -142,8 +201,8 @@ fn fill_many<T: Copy + Send>(textures: &mut [&mut [T]], part: Part, island: &[bo
     });
 }
 
-fn fill<T: Copy + Send>(data: &mut [T], part: Part, island: &[bool]) {
-    fill_many(&mut [data], part, island);
+fn fill<T: Copy + Send>(data: &mut [T], part: Part, island: &[bool], has_island: bool, has_gap: bool) {
+    fill_many(&mut [data], part, island, has_island, has_gap);
 }
 
 /// Makes the first row the last one.
@@ -155,7 +214,7 @@ fn turn_over(pixels: &mut [u32], row: usize) {
 
 impl MaterialLayerStack {
     /// Which texels of a UV tile belong to an island. None if the texture isn't known to fit a mesh.
-    fn islands_of(&self, (tile_u, tile_v): (u32, u32)) -> Option<Vec<bool>> {
+    fn islands_of(&self, (tile_u, tile_v): (u32, u32)) -> Option<(Vec<bool>, bool, bool)> {
         let stride = self.width as usize;
         let first = (tile_v * self.tile_height()) as usize * stride + (tile_u * self.tile_width()) as usize;
         let part = Part { first, stride, size: (self.tile_width() as usize, self.tile_height() as usize) };
@@ -164,9 +223,9 @@ impl MaterialLayerStack {
 
     /// Fills the space between the UV islands in the texture of one UV tile.
     pub(super) fn fill_tile_gaps<const N: usize>(&self, tex: &mut Texture<N>, tile: (u32, u32)) {
-        if let Some(island) = self.islands_of(tile) {
+        if let Some((island, has_island, has_gap)) = self.islands_of(tile) {
             let size = (tex.width as usize, tex.height as usize);
-            fill(&mut tex.data, Part { first: 0, stride: size.0, size }, &island);
+            fill(&mut tex.data, Part { first: 0, stride: size.0, size }, &island, has_island, has_gap);
         }
     }
 
@@ -198,9 +257,9 @@ impl MaterialLayerStack {
         let stride = self.width as usize;
         for v in 0..rows {
             for u in 0..cols {
-                let Some(island) = self.islands_of((u, v)) else { continue };
+                let Some((island, has_island, has_gap)) = self.islands_of((u, v)) else { continue };
                 let first = v as usize * size.1 * stride + u as usize * size.0;
-                fill_many(&mut slices, Part { first, stride, size }, &island);
+                fill_many(&mut slices, Part { first, stride, size }, &island, has_island, has_gap);
             }
         }
     }
@@ -231,7 +290,8 @@ mod tests {
     /// The texel that each one shows.
     fn sources(owned: &[u8]) -> Vec<usize> {
         let mut data: Vec<[f32; 1]> = (0..owned.len()).map(|i| [i as f32]).collect();
-        fill(&mut data, whole(), &islands(owned, whole()));
+        let (island, has_island, has_gap) = islands(owned, whole());
+        fill(&mut data, whole(), &island, has_island, has_gap);
         data.iter().map(|[v]| *v as usize).collect()
     }
 

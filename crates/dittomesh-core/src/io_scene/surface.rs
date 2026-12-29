@@ -3,7 +3,7 @@
 use super::SceneMaps;
 use crate::det_hash::DetHashSet;
 use crate::fill_maps::PackedPbrMaps;
-use crate::image_io::{PngPixels, encode_png_as};
+use crate::image_io::{PngPixels, encode_png_as_flipped};
 use crate::material_graph::{ColorDepth, ColorSpace, PbrTextureSet, Tex2D};
 use crate::material_layers::MaterialLayerStack;
 use std::borrow::Cow;
@@ -336,7 +336,19 @@ impl Tile<'_> {
     pub(super) fn emission(&self, strength: f32) -> Tex2D {
         let mut tex = self.map(EMISSION);
         let inv = 1.0 / strength;
-        tex.data.iter_mut().for_each(|px| *px = [px[0] * inv, px[1] * inv, px[2] * inv, 1.0]);
+        let n = tex.data.len();
+        if n >= 16_384 {
+            let dst = tex.data.as_mut_ptr() as usize;
+            crate::pool::parallel_for(n, 4096, |beg, end| unsafe {
+                let dp = dst as *mut [f32; 4];
+                for i in beg..end {
+                    let px = *dp.add(i);
+                    *dp.add(i) = [px[0] * inv, px[1] * inv, px[2] * inv, 1.0];
+                }
+            });
+        } else {
+            tex.data.iter_mut().for_each(|px| *px = [px[0] * inv, px[1] * inv, px[2] * inv, 1.0]);
+        }
         tex
     }
 
@@ -353,12 +365,36 @@ impl Tile<'_> {
         };
         let (low, high) = channel.range;
         let inv_span = 1.0 / (high - low);
-        let place = |v: f32| ((v - low) * inv_span).clamp(0.0, 1.0);
         let gray = channel.kind == Kind::Float;
-        tex.data.iter_mut().for_each(|px| {
-            let [r, g, b] = [place(px[0]), place(px[1]), place(px[2])];
-            *px = if gray { [r, r, r, 1.0] } else { [r, g, b, 1.0] };
-        });
+        let n = tex.data.len();
+        if n >= 16_384 {
+            let dst = tex.data.as_mut_ptr() as usize;
+            crate::pool::parallel_for(n, 4096, |beg, end| unsafe {
+                let dp = dst as *mut [f32; 4];
+                if gray {
+                    for i in beg..end {
+                        let r = (((*dp.add(i))[0] - low) * inv_span).clamp(0.0, 1.0);
+                        *dp.add(i) = [r, r, r, 1.0];
+                    }
+                } else {
+                    for i in beg..end {
+                        let px = *dp.add(i);
+                        *dp.add(i) = [
+                            ((px[0] - low) * inv_span).clamp(0.0, 1.0),
+                            ((px[1] - low) * inv_span).clamp(0.0, 1.0),
+                            ((px[2] - low) * inv_span).clamp(0.0, 1.0),
+                            1.0,
+                        ];
+                    }
+                }
+            });
+        } else {
+            let place = |v: f32| ((v - low) * inv_span).clamp(0.0, 1.0);
+            tex.data.iter_mut().for_each(|px| {
+                let [r, g, b] = [place(px[0]), place(px[1]), place(px[2])];
+                *px = if gray { [r, r, r, 1.0] } else { [r, g, b, 1.0] };
+            });
+        }
         tex
     }
 }
@@ -410,5 +446,5 @@ fn kind_of(tex: &Tex2D, declared: Option<(ColorDepth, ColorSpace)>) -> Kind {
 /// A PNG of a channel that [`Tile::channel`] gave, with the first row at the top.
 pub(super) fn encode_channel(tex: &Tex2D, channel: &Channel) -> Vec<u8> {
     let pixels = if channel.kind == Kind::Float { PngPixels::Gray } else { PngPixels::Rgb };
-    encode_png_as(&tex.flipped_v(), pixels, channel.fine, channel.kind == Kind::Color3, false)
+    encode_png_as_flipped(tex, true, pixels, channel.fine, channel.kind == Kind::Color3, false)
 }

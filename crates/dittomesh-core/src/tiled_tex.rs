@@ -226,6 +226,91 @@ impl<const N: usize> TiledTex<N> {
         tex
     }
 
+    /// Like [`Self::from_pieces`], reusing one scratch buffer per worker across tiles to avoid per-tile heap allocations.
+    pub(crate) fn from_tile_buf(width: u32, height: u32, blank: [f32; N], fill: impl Fn([u32; 4], &mut [[f32; N]]) + Sync) -> Self {
+        Self::from_tile_buf_opt(width, height, blank, |rect, buf| {
+            fill(rect, buf);
+            true
+        })
+    }
+
+    /// Like [`Self::from_tile_buf`], skipping tiles for which `fill` returns `false` without scanning `buf`.
+    pub(crate) fn from_tile_buf_opt(
+        width: u32,
+        height: u32,
+        blank: [f32; N],
+        fill: impl Fn([u32; 4], &mut [[f32; N]]) -> bool + Sync,
+    ) -> Self {
+        let mut tex = Self::new(width, height, blank);
+        let cols = tex.data.cols;
+        let slots = tex.slots();
+        parallel_for(slots.len, 1, |from, to| {
+            let mut buf = vec![blank; TILE_TEXELS];
+            for tile in from..to {
+                let (x0, y0) = ((tile % cols * SIDE) as u32, (tile / cols * SIDE) as u32);
+                let (x1, y1) = ((x0 + DIRTY_TILE_SIZE).min(width), (y0 + DIRTY_TILE_SIZE).min(height));
+                let tw = (x1 - x0) as usize;
+                let th = (y1 - y0) as usize;
+                let slice = &mut buf[..tw * th];
+                if !fill([x0, y0, x1, y1], slice) {
+                    continue;
+                }
+                if slice.iter().all(|&px| same_bits(px, blank)) {
+                    continue;
+                }
+                // SAFETY: each worker gets its own range of slots, and `tex` outlives the loop.
+                let dst = unsafe { &mut *slots.write(tile) };
+                for (dst, row) in dst.chunks_exact_mut(SIDE).zip(slice.chunks_exact(tw)) {
+                    dst[..row.len()].copy_from_slice(row);
+                }
+            }
+        });
+        tex
+    }
+
+    /// Fills two aligned planes in one parallel pass with reusable per-worker scratch buffers.
+    pub(crate) fn from_tile_pair<const B: usize>(
+        width: u32,
+        height: u32,
+        blank_a: [f32; N],
+        blank_b: [f32; B],
+        fill: impl Fn([u32; 4], &mut [[f32; N]], &mut [[f32; B]]) + Sync,
+    ) -> (Self, TiledTex<B>) {
+        let mut tex_a = Self::new(width, height, blank_a);
+        let mut tex_b = TiledTex::<B>::new(width, height, blank_b);
+        let cols = tex_a.data.cols;
+        let slots_a = tex_a.slots();
+        let slots_b = tex_b.slots();
+        parallel_for(slots_a.len, 1, |from, to| {
+            let mut buf_a = vec![blank_a; TILE_TEXELS];
+            let mut buf_b = vec![blank_b; TILE_TEXELS];
+            for tile in from..to {
+                let (x0, y0) = ((tile % cols * SIDE) as u32, (tile / cols * SIDE) as u32);
+                let (x1, y1) = ((x0 + DIRTY_TILE_SIZE).min(width), (y0 + DIRTY_TILE_SIZE).min(height));
+                let tw = (x1 - x0) as usize;
+                let th = (y1 - y0) as usize;
+                let slice_a = &mut buf_a[..tw * th];
+                let slice_b = &mut buf_b[..tw * th];
+                fill([x0, y0, x1, y1], slice_a, slice_b);
+                if slice_a.iter().any(|&px| !same_bits(px, blank_a)) {
+                    // SAFETY: each worker gets its own range of slots, and `tex_a` outlives the loop.
+                    let dst = unsafe { &mut *slots_a.write(tile) };
+                    for (dst, row) in dst.chunks_exact_mut(SIDE).zip(slice_a.chunks_exact(tw)) {
+                        dst[..row.len()].copy_from_slice(row);
+                    }
+                }
+                if slice_b.iter().any(|&px| !same_bits(px, blank_b)) {
+                    // SAFETY: each worker gets its own range of slots, and `tex_b` outlives the loop.
+                    let dst = unsafe { &mut *slots_b.write(tile) };
+                    for (dst, row) in dst.chunks_exact_mut(SIDE).zip(slice_b.chunks_exact(tw)) {
+                        dst[..row.len()].copy_from_slice(row);
+                    }
+                }
+            }
+        });
+        (tex_a, tex_b)
+    }
+
     /// A copy in which `write` has changed the texels of some tiles, which come row by row with their
     /// rectangle. Tiles that come out as they were stay shared with this one.
     pub(crate) fn with_tiles(&self, tiles: &[u32], write: impl Fn([u32; 4], &mut [[f32; N]]) + Sync) -> Self {
@@ -281,12 +366,34 @@ impl<const N: usize> TiledTex<N> {
     }
 
     pub fn to_texture(&self) -> Texture<N> {
-        let mut out = Texture::empty(self.width, self.height);
         if self.is_empty() {
-            return out;
+            return Texture::empty(self.width, self.height);
         }
-        out.data.reserve_exact(self.data.len());
-        self.for_each_span(|span| out.data.extend_from_slice(span));
+        let (w, h) = (self.data.width, self.data.height);
+        // SAFETY: `copy_rows` writes every texel in `0..w * h` before `out` is returned.
+        let mut out = unsafe { Texture::<N>::new_uninit(self.width, self.height) };
+        let dst_p = out.data.as_mut_ptr() as usize;
+        let copy_rows = |y0: usize, y1: usize| {
+            let dst_base = dst_p as *mut [f32; N];
+            for y in y0..y1 {
+                let row_off = y * w;
+                let mut x = 0usize;
+                while x < w {
+                    let x_end = (x + SIDE).min(w);
+                    let src = self.data.span(y, x, x_end);
+                    // SAFETY: each row `y` is exclusively owned in `y0..y1` and `row_off + x_end <= w * h`.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(src.as_ptr(), dst_base.add(row_off + x), src.len());
+                    }
+                    x = x_end;
+                }
+            }
+        };
+        if w * h >= 16_384 {
+            parallel_for(h, 16, copy_rows);
+        } else {
+            copy_rows(0, h);
+        }
         out
     }
 
@@ -295,18 +402,6 @@ impl<const N: usize> TiledTex<N> {
         let (x0, y0) = (tile % self.data.cols * SIDE, tile / self.data.cols * SIDE);
         let (width, rows) = ((self.data.width - x0).min(SIDE), (self.data.height - y0).min(SIDE));
         self.data.tiles[tile].chunks_exact(SIDE).take(rows).map(move |row| &row[..width])
-    }
-
-    /// Visits the texels in the order of a [`Tex2D`], in pieces of at most one tile row.
-    pub(crate) fn for_each_span(&self, mut visit: impl FnMut(&[[f32; N]])) {
-        if self.is_empty() {
-            return;
-        }
-        for y in 0..self.data.height {
-            for x0 in (0..self.data.width).step_by(SIDE) {
-                visit(self.data.span(y, x0, (x0 + SIDE).min(self.data.width)));
-            }
-        }
     }
 
     /// Writes `n` texels from index `at` on and returns how many blank tiles that filled in.

@@ -116,20 +116,6 @@ fn orient(ax: f64, ay: f64, bx: f64, by: f64, px: f64, py: f64) -> f64 {
     (bx - ax) * (py - ay) - (by - ay) * (px - ax)
 }
 
-/// Whether `p` is on the left of the directed edge `a -> b`, and the signed area that says so.
-/// A point exactly on the line is given to one side by the edge's own order in space, so the two
-/// triangles that share an edge always agree, and a ray through an edge or a vertex is counted once.
-#[inline(always)]
-fn left_of(ax: f64, ay: f64, bx: f64, by: f64, px: f64, py: f64) -> (bool, f64) {
-    if (ax, ay) < (bx, by) {
-        let c = orient(ax, ay, bx, by, px, py);
-        (c >= 0.0, c)
-    } else {
-        let c = orient(bx, by, ax, ay, px, py);
-        (c < 0.0, -c)
-    }
-}
-
 /// Last lattice index whose coordinate is at or below `x`. A node coordinate is an index times
 /// the voxel size in double precision, which is exact for the index range in use.
 #[inline(always)]
@@ -142,6 +128,38 @@ pub fn lattice_floor(x: f64, h: f64, inv_h: f64) -> i32 {
         i += 1;
     }
     i as i32
+}
+
+/// Precomputed edge orientation state for bit-exact, branch-free `left_of` inside `emit_axis`.
+#[derive(Clone, Copy)]
+struct CanonicalEdge {
+    ox: f64,
+    oy: f64,
+    dx: f64,
+    dy: f64,
+    fwd: bool,
+    want_ge: bool,
+}
+
+impl CanonicalEdge {
+    #[inline(always)]
+    fn new(ax: f64, ay: f64, bx: f64, by: f64, ccw: bool) -> Self {
+        let fwd = (ax, ay) < (bx, by);
+        let (ox, oy, dx, dy) = if fwd { (ax, ay, bx - ax, by - ay) } else { (bx, by, ax - bx, ay - by) };
+        Self { ox, oy, dx, dy, fwd, want_ge: fwd == ccw }
+    }
+
+    #[inline(always)]
+    fn row_term(&self, pv: f64) -> f64 {
+        self.dx * (pv - self.oy)
+    }
+
+    #[inline(always)]
+    fn eval(&self, row: f64, pu: f64) -> Option<f64> {
+        let c = row - self.dy * (pu - self.ox);
+        let pass = if self.want_ge { c >= 0.0 } else { c < 0.0 };
+        if pass { Some(if self.fwd { c } else { -c }) } else { None }
+    }
 }
 
 /// Crossings of one triangle with the lattice lines along `axis`. `(u, v)` are the two other axes
@@ -158,35 +176,56 @@ fn emit_axis(axis: usize, p: &[[f64; 3]; 3], lo: [i32; 3], hi: [i32; 3], tri: u3
         return;
     }
     let ccw = area > 0.0;
+    let e0 = CanonicalEdge::new(au, av, bu, bv, ccw);
+    let e1 = CanonicalEdge::new(bu, bv, cu, cv, ccw);
+    let e2 = CanonicalEdge::new(cu, cv, au, av, ccw);
     let (xa, xb, xc) = (p[0][axis], p[1][axis], p[2][axis]);
     let (xmin, xmax) = (xa.min(xb).min(xc), xa.max(xb).max(xc));
+    let tri_packed = (tri << 1) | u32::from(!ccw);
+    let narrow_u = hi[ua] - lo[ua] >= 8;
+    let clip_edges = [(au, av, bu, bv), (bu, bv, cu, cv), (cu, cv, au, av)];
     for iv in lo[va]..=hi[va] {
         let pv = iv as f64 * h;
-        for iu in lo[ua]..=hi[ua] {
+        let (iu_lo, iu_hi) = if narrow_u {
+            let (mut u_min, mut u_max) = (f64::INFINITY, f64::NEG_INFINITY);
+            for (p0u, p0v, p1u, p1v) in clip_edges {
+                if (p0v <= pv && pv <= p1v) || (p1v <= pv && pv <= p0v) {
+                    if p0v == p1v {
+                        u_min = u_min.min(p0u.min(p1u));
+                        u_max = u_max.max(p0u.max(p1u));
+                    } else {
+                        let u = p0u + (pv - p0v) * ((p1u - p0u) / (p1v - p0v));
+                        u_min = u_min.min(u);
+                        u_max = u_max.max(u);
+                    }
+                }
+            }
+            if u_min <= u_max {
+                (((u_min * inv_h).floor() as i32 - 1).max(lo[ua]), ((u_max * inv_h).ceil() as i32 + 1).min(hi[ua]))
+            } else {
+                (lo[ua], hi[ua])
+            }
+        } else {
+            (lo[ua], hi[ua])
+        };
+        let row0 = e0.row_term(pv);
+        let row1 = e1.row_term(pv);
+        let row2 = e2.row_term(pv);
+        for iu in iu_lo..=iu_hi {
             let pu = iu as f64 * h;
-            let (l0, w_c) = left_of(au, av, bu, bv, pu, pv);
-            if l0 != ccw {
-                continue;
-            }
-            let (l1, w_a) = left_of(bu, bv, cu, cv, pu, pv);
-            if l1 != ccw {
-                continue;
-            }
-            let (l2, w_b) = left_of(cu, cv, au, av, pu, pv);
-            if l2 != ccw {
-                continue;
-            }
+            let Some(w_c) = e0.eval(row0, pu) else { continue };
+            let Some(w_a) = e1.eval(row1, pu) else { continue };
+            let Some(w_b) = e2.eval(row2, pu) else { continue };
             let sum = w_a + w_b + w_c;
             let x = if sum != 0.0 { (w_a * xa + w_b * xb + w_c * xc) / sum } else { xa };
             let x = x.clamp(xmin, xmax);
             let e = lattice_floor(x, h, inv_h);
             let t = (((x - e as f64 * h) * inv_h) as f32).clamp(0.0, 0.999_999_9);
             // A triangle whose normal points along the ray is left behind: the ray leaves the solid.
-            let tri = (tri << 1) | u32::from(!ccw);
             out.push(match axis {
-                0 => Hit { slab: iv, a: iu, e, t, tri },
-                1 => Hit { slab: iu, a: iv, e, t, tri },
-                _ => Hit { slab: e, a: iv, e: iu, t, tri },
+                0 => Hit { slab: iv, a: iu, e, t, tri: tri_packed },
+                1 => Hit { slab: iu, a: iv, e, t, tri: tri_packed },
+                _ => Hit { slab: e, a: iv, e: iu, t, tri: tri_packed },
             });
         }
     }
@@ -296,25 +335,39 @@ pub fn cast(src: &Source, h: f32, cancel: Option<&AtomicBool>) -> Option<Hits> {
 
     // One record per vertex, so a triangle reads three cache lines: the position, the lattice index
     // at or below each coordinate, and which coordinates sit exactly on the lattice.
-    let mut verts = vec![LatticeVert { p: [0.0; 3], f: [i32::MAX; 3], on: 0 }; vc];
-    {
+    const VCHUNK: usize = 16384;
+    let mut verts: Vec<LatticeVert> = Vec::with_capacity(vc);
+    // SAFETY: `LatticeVert` is `Copy`; every slot `0..vc` is initialized in `par_fill` below.
+    unsafe { verts.set_len(vc) };
+    let v_bounds: Vec<([i32; 3], [i32; 3])> = {
         let pv = SendPtr(verts.as_mut_ptr());
-        parallel_for(vc, 16384, |b, e| {
+        par_fill(vc.div_ceil(VCHUNK), |c| {
             let pv = pv;
+            let b = c * VCHUNK;
+            let e = (b + VCHUNK).min(vc);
+            let mut llo = [i32::MAX; 3];
+            let mut lhi = [i32::MIN; 3];
             for v in b..e {
-                if let Some(vert) = lattice_vert([src.px[v], src.py[v], src.pz[v]], hd, inv_h) {
-                    unsafe { *pv.0.add(v) = vert };
+                let vert = lattice_vert([src.px[v], src.py[v], src.pz[v]], hd, inv_h)
+                    .unwrap_or(LatticeVert { p: [0.0; 3], f: [i32::MAX; 3], on: 0 });
+                if vert.f[0] != i32::MAX {
+                    for a in 0..3 {
+                        llo[a] = llo[a].min(vert.f[a]);
+                        lhi[a] = lhi[a].max(vert.f[a]);
+                    }
                 }
+                unsafe { *pv.0.add(v) = vert };
             }
-        });
-    }
+            (llo, lhi)
+        })
+    };
     let mut lo = [i32::MAX; 3];
     let mut hi = [i32::MIN; 3];
-    for v in &verts {
-        if v.f[0] != i32::MAX {
+    for (llo, lhi) in v_bounds {
+        if llo[0] != i32::MAX {
             for a in 0..3 {
-                lo[a] = lo[a].min(v.f[a]);
-                hi[a] = hi[a].max(v.f[a]);
+                lo[a] = lo[a].min(llo[a]);
+                hi[a] = hi[a].max(lhi[a]);
             }
         }
     }
@@ -372,27 +425,81 @@ pub fn cast(src: &Source, h: f32, cancel: Option<&AtomicBool>) -> Option<Hits> {
     // Bucket by slab with a count, a prefix sum and a fill, then sort each slab.
     let mut hits: [Vec<Hit>; 3] = Default::default();
     let mut offs: [Vec<u32>; 3] = Default::default();
+    let n_chunks = chunks.len();
+    let slab_lo = lo[2];
+    let parallel_bucket = n_chunks > 1 && nk > 0 && n_chunks.saturating_mul(nk) <= (1 << 20);
     for axis in 0..3 {
-        let mut counts = vec![0u32; nk + 1];
-        for ch in &chunks {
-            for hit in &ch.0[axis] {
-                counts[(hit.slab - lo[2]) as usize + 1] += 1;
+        if parallel_bucket {
+            let mut chunk_counts = vec![0u32; n_chunks * nk];
+            let cc_ptr = SendPtr(chunk_counts.as_mut_ptr());
+            let chunks_ref = &chunks;
+            parallel_for(n_chunks, 1, |b, e| {
+                let cc_ptr = cc_ptr;
+                for ci in b..e {
+                    // SAFETY: disjoint `[ci * nk .. (ci + 1) * nk)` per chunk.
+                    let row = unsafe { std::slice::from_raw_parts_mut(cc_ptr.0.add(ci * nk), nk) };
+                    for hit in &chunks_ref[ci].0[axis] {
+                        row[(hit.slab - slab_lo) as usize] += 1;
+                    }
+                }
+            });
+            let mut counts = vec![0u32; nk + 1];
+            let mut running = 0u32;
+            for s in 0..nk {
+                counts[s] = running;
+                for ci in 0..n_chunks {
+                    let c = chunk_counts[ci * nk + s];
+                    chunk_counts[ci * nk + s] = running;
+                    running += c;
+                }
             }
-        }
-        for s in 0..nk {
-            counts[s + 1] += counts[s];
-        }
-        let mut flat = vec![Hit::default(); counts[nk] as usize];
-        let mut cur = counts.clone();
-        for ch in &chunks {
-            for hit in &ch.0[axis] {
-                let s = (hit.slab - lo[2]) as usize;
-                flat[cur[s] as usize] = Hit { tri: hit.tri ^ flip, ..*hit };
-                cur[s] += 1;
+            counts[nk] = running;
+            let total = running as usize;
+            let mut flat: Vec<Hit> = Vec::with_capacity(total);
+            // SAFETY: `Hit` is `Copy`; every slot in `0..total` is written once by its owning chunk below.
+            unsafe { flat.set_len(total) };
+            let flat_ptr = SendPtr(flat.as_mut_ptr());
+            let offs_ptr = SendPtr(chunk_counts.as_mut_ptr());
+            parallel_for(n_chunks, 1, |b, e| {
+                let (flat_ptr, offs_ptr) = (flat_ptr, offs_ptr);
+                for ci in b..e {
+                    // SAFETY: disjoint `[ci * nk .. (ci + 1) * nk)` cursor slice and disjoint output spans in `flat`.
+                    let cur = unsafe { std::slice::from_raw_parts_mut(offs_ptr.0.add(ci * nk), nk) };
+                    for hit in &chunks_ref[ci].0[axis] {
+                        let s = (hit.slab - slab_lo) as usize;
+                        let dst = cur[s] as usize;
+                        cur[s] += 1;
+                        unsafe { flat_ptr.0.add(dst).write(Hit { tri: hit.tri ^ flip, ..*hit }) };
+                    }
+                }
+            });
+            hits[axis] = flat;
+            offs[axis] = counts;
+        } else {
+            let mut counts = vec![0u32; nk + 1];
+            for ch in &chunks {
+                for hit in &ch.0[axis] {
+                    counts[(hit.slab - slab_lo) as usize + 1] += 1;
+                }
             }
+            for s in 0..nk {
+                counts[s + 1] += counts[s];
+            }
+            let total = counts[nk] as usize;
+            let mut flat: Vec<Hit> = Vec::with_capacity(total);
+            // SAFETY: `Hit` is `Copy`; every slot in `0..total` is written once below.
+            unsafe { flat.set_len(total) };
+            let mut cur = counts.clone();
+            for ch in &chunks {
+                for hit in &ch.0[axis] {
+                    let s = (hit.slab - slab_lo) as usize;
+                    flat[cur[s] as usize] = Hit { tri: hit.tri ^ flip, ..*hit };
+                    cur[s] += 1;
+                }
+            }
+            hits[axis] = flat;
+            offs[axis] = counts;
         }
-        hits[axis] = flat;
-        offs[axis] = counts;
     }
     drop(chunks);
     {

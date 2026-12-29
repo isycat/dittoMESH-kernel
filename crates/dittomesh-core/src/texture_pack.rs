@@ -51,20 +51,28 @@ pub(crate) fn pack(composite: &Composite, (w, h): (u32, u32), rects: &[Rect], im
                 let row = |image: usize| unsafe { std::slice::from_raw_parts_mut((image as *mut u32).add(dst), count) };
                 if let Some(image) = base {
                     let colors = &composite.base_color.data[src.clone()];
-                    touched |= PACK_CH_BASE * write(row(image), |out| pack_color(srgb, colors, alpha, out));
+                    touched |= write_or_fill(row(image), touched & PACK_CH_BASE != 0, PACK_CH_BASE, |out| {
+                        pack_color(srgb, colors, alpha, out);
+                    });
                 }
                 if let Some(image) = aorm {
                     let planes = [&composite.height, &composite.ao, &composite.roughness, &composite.metallic];
                     let planes = planes.map(|plane| &plane.data[src.clone()]);
-                    touched |= PACK_CH_AORM * write(row(image), |out| pack_planes(planes, out));
+                    touched |= write_or_fill(row(image), touched & PACK_CH_AORM != 0, PACK_CH_AORM, |out| {
+                        pack_planes(planes, out);
+                    });
                 }
                 if let Some(image) = normal {
                     let normals = &composite.normal.data[src.clone()];
-                    touched |= PACK_CH_NORMAL * write(row(image), |out| pack_normal(normals, out));
+                    touched |= write_or_fill(row(image), touched & PACK_CH_NORMAL != 0, PACK_CH_NORMAL, |out| {
+                        pack_normal(normals, out);
+                    });
                 }
                 if let Some(image) = emissive {
                     let colors = &composite.emissive.data[src];
-                    touched |= PACK_CH_EMISSIVE * write(row(image), |out| pack_glow(srgb, colors, out));
+                    touched |= write_or_fill(row(image), touched & PACK_CH_EMISSIVE != 0, PACK_CH_EMISSIVE, |out| {
+                        pack_glow(srgb, colors, out);
+                    });
                 }
             }
             changed.store(touched, Ordering::Relaxed);
@@ -73,17 +81,23 @@ pub(crate) fn pack(composite: &Composite, (w, h): (u32, u32), rects: &[Rect], im
     tiles.into_iter().zip(changed).map(|(tile, changed)| (tile, changed.into_inner())).collect()
 }
 
-/// Replaces a row, and returns 1 if that changes it.
+/// Writes directly into `row` once the tile is already marked dirty for `bit`; otherwise compares via a stack buffer.
 #[inline(always)]
-fn write(row: &mut [u32], fill: impl FnOnce(&mut [u32])) -> u32 {
+fn write_or_fill(row: &mut [u32], already_dirty: bool, bit: u32, fill: impl FnOnce(&mut [u32])) -> u32 {
+    if already_dirty {
+        fill(row);
+        return bit;
+    }
     let mut fresh = [0u32; SPAN];
     let fresh = &mut fresh[..row.len()];
     fill(fresh);
     let differs = row.iter().zip(&*fresh).fold(0, |bits, (old, new)| bits | (old ^ new)) != 0;
     if differs {
         row.copy_from_slice(fresh);
+        bit
+    } else {
+        0
     }
-    u32::from(differs)
 }
 
 /// `v` from 0 to 1 as a whole number up to `top`.

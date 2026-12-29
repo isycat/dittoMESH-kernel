@@ -5,11 +5,12 @@ use super::surface::{PaintSurface, Tree};
 use super::texel::Texel;
 use super::{CULLING_EDGE, StoredValues, StrokeBrush, StrokePicture, TipLaying, TipShape, V3, add, dot, scaled, sub, unit};
 use crate::material_layers::tri_uvs_to_atlas_px;
-use crate::pool::map_parts;
+use crate::pool::{map_parts, parallel_for};
 use crate::steady_math::srgb_to_linear;
 use crate::tiled_tex::TILE_TEXELS;
 use std::cell::Cell;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const SIDE: usize = 64;
 /// Texels right on the edge between two triangles belong to both.
@@ -62,25 +63,37 @@ struct Smaller {
 }
 
 impl Smaller {
-    fn half(width: usize, height: usize, pixel: impl Fn(usize, usize) -> [f32; 4]) -> Self {
+    fn half(width: usize, height: usize, pixel: impl Fn(usize, usize) -> [f32; 4] + Sync) -> Self {
         let (half_width, half_height) = (width / 2, height / 2);
-        let mut pixels = Vec::with_capacity(half_width * half_height);
-        for hy in 0..half_height {
-            let y = hy * 2;
-            for hx in 0..half_width {
-                let x = hx * 2;
-                let p00 = pixel(x, y);
-                let p10 = pixel(x + 1, y);
-                let p01 = pixel(x, y + 1);
-                let p11 = pixel(x + 1, y + 1);
-                pixels.push([
-                    (p00[0] + p10[0] + p01[0] + p11[0]) * 0.25,
-                    (p00[1] + p10[1] + p01[1] + p11[1]) * 0.25,
-                    (p00[2] + p10[2] + p01[2] + p11[2]) * 0.25,
-                    (p00[3] + p10[3] + p01[3] + p11[3]) * 0.25,
-                ]);
+        let len = half_width * half_height;
+        let mut pixels: Vec<[f32; 4]> = Vec::with_capacity(len);
+        // SAFETY: `[f32; 4]` is `Copy`; every slot `0..len` is written in `parallel_for` below.
+        unsafe { pixels.set_len(len) };
+        let ptr = pixels.as_mut_ptr() as usize;
+        let min_rows = (4096 / half_width.max(1)).max(1);
+        parallel_for(half_height, min_rows, |y0, y1| {
+            let out = ptr as *mut [f32; 4];
+            for hy in y0..y1 {
+                let y = hy * 2;
+                let row = hy * half_width;
+                for hx in 0..half_width {
+                    let x = hx * 2;
+                    let p00 = pixel(x, y);
+                    let p10 = pixel(x + 1, y);
+                    let p01 = pixel(x, y + 1);
+                    let p11 = pixel(x + 1, y + 1);
+                    // SAFETY: disjoint rows `[y0..y1)` within `0..half_height`.
+                    unsafe {
+                        *out.add(row + hx) = [
+                            (p00[0] + p10[0] + p01[0] + p11[0]) * 0.25,
+                            (p00[1] + p10[1] + p01[1] + p11[1]) * 0.25,
+                            (p00[2] + p10[2] + p01[2] + p11[2]) * 0.25,
+                            (p00[3] + p10[3] + p01[3] + p11[3]) * 0.25,
+                        ];
+                    }
+                }
             }
-        }
+        });
         Self { width: half_width, height: half_height, pixels }
     }
 }
@@ -101,16 +114,36 @@ impl<'a> Sampler<'a> {
         if self.is_gray {
             return [self.picture.gray(pixel); 3];
         }
-        let last = self.picture.colors() - 1;
-        std::array::from_fn(|k| {
-            let at = pixel * self.picture.components as usize + k.min(last);
-            match &self.picture.values {
-                StoredValues::Bits8(values) if !self.light.is_empty() => self.light[usize::from(values[at])],
-                StoredValues::Bits16(values) if !self.light.is_empty() => self.light[usize::from(values[at])],
-                StoredValues::Float(values) if self.picture.srgb => srgb_to_linear(values[at]),
-                _ => self.picture.value(pixel, k.min(last)),
+        let comps = self.picture.components as usize;
+        let colors = self.picture.colors();
+        let base = pixel * comps;
+        let (i0, i1, i2) = if colors >= 3 { (base, base + 1, base + 2) } else { (base, base, base) };
+        match &self.picture.values {
+            StoredValues::Bits8(values) if !self.light.is_empty() => [
+                self.light[usize::from(values[i0])],
+                self.light[usize::from(values[i1])],
+                self.light[usize::from(values[i2])],
+            ],
+            StoredValues::Bits8(values) => {
+                const INV_255: f32 = 1.0 / 255.0;
+                [f32::from(values[i0]) * INV_255, f32::from(values[i1]) * INV_255, f32::from(values[i2]) * INV_255]
             }
-        })
+            StoredValues::Bits16(values) if !self.light.is_empty() => [
+                self.light[usize::from(values[i0])],
+                self.light[usize::from(values[i1])],
+                self.light[usize::from(values[i2])],
+            ],
+            StoredValues::Bits16(values) => {
+                const INV_65535: f32 = 1.0 / 65535.0;
+                [f32::from(values[i0]) * INV_65535, f32::from(values[i1]) * INV_65535, f32::from(values[i2]) * INV_65535]
+            }
+            StoredValues::Float(values) if self.picture.srgb => [
+                srgb_to_linear(values[i0]),
+                srgb_to_linear(values[i1]),
+                srgb_to_linear(values[i2]),
+            ],
+            StoredValues::Float(values) => [values[i0], values[i1], values[i2]],
+        }
     }
 
     /// The color and the opacity at a texel of a texture of `w` by `h`, whose first row is at v = 0: the very same ones if the
@@ -155,8 +188,8 @@ impl<'a> Sampler<'a> {
     }
 
     /// Adds what is between the pixels of a version to `sum`. The picture repeats.
-    fn add(&self, version: usize, u: f32, v: f32, share: f32, sum: &mut [f32; 4]) {
-        let smaller = version.checked_sub(1).map(|at| &self.smaller()[at]);
+    #[inline]
+    fn add_from(&self, smaller: Option<&Smaller>, u: f32, v: f32, share: f32, sum: &mut [f32; 4]) {
         let (w, h) = smaller.map_or((self.picture.width as usize, self.picture.height as usize), |smaller| (smaller.width, smaller.height));
         let (x, y) = (u * w as f32 - 0.5, (1.0 - v) * h as f32 - 0.5);
         let (left, top) = (x.floor(), y.floor());
@@ -164,6 +197,8 @@ impl<'a> Sampler<'a> {
         let wrap = |idx: i64, lim: usize| -> usize {
             if idx >= 0 && (idx as usize) < lim {
                 idx as usize
+            } else if lim.is_power_of_two() {
+                (idx as usize) & (lim - 1)
             } else {
                 idx.rem_euclid(lim as i64) as usize
             }
@@ -176,15 +211,29 @@ impl<'a> Sampler<'a> {
         let w10 = share * fx * (1.0 - fy);
         let w01 = share * (1.0 - fx) * fy;
         let w11 = share * fx * fy;
-        for (pixel, weight) in [(y0 + x0, w00), (y0 + x1, w10), (y1 + x0, w01), (y1 + x1, w11)] {
-            if weight <= 0.0 {
-                continue;
+        if let Some(smaller) = smaller {
+            let pixels = &smaller.pixels;
+            for (pixel, weight) in [(y0 + x0, w00), (y0 + x1, w10), (y1 + x0, w01), (y1 + x1, w11)] {
+                if weight <= 0.0 {
+                    continue;
+                }
+                let seen = pixels[pixel];
+                sum[0] += seen[0] * weight;
+                sum[1] += seen[1] * weight;
+                sum[2] += seen[2] * weight;
+                sum[3] += seen[3] * weight;
             }
-            let seen = smaller.map_or_else(|| self.seen(pixel), |smaller| smaller.pixels[pixel]);
-            sum[0] += seen[0] * weight;
-            sum[1] += seen[1] * weight;
-            sum[2] += seen[2] * weight;
-            sum[3] += seen[3] * weight;
+        } else {
+            for (pixel, weight) in [(y0 + x0, w00), (y0 + x1, w10), (y1 + x0, w01), (y1 + x1, w11)] {
+                if weight <= 0.0 {
+                    continue;
+                }
+                let seen = self.seen(pixel);
+                sum[0] += seen[0] * weight;
+                sum[1] += seen[1] * weight;
+                sum[2] += seen[2] * weight;
+                sum[3] += seen[3] * weight;
+            }
         }
     }
 
@@ -195,18 +244,21 @@ impl<'a> Sampler<'a> {
         let widest = self.picture.width.max(self.picture.height) as usize;
         let mut sum = [0.0; 4];
         if texel.shrinks(widest) {
-            let version = texel.version_of(widest).min(self.smaller().len() as f32);
+            let smaller = self.smaller();
+            let version = texel.version_of(widest).min(smaller.len() as f32);
             let (larger, part) = (version as usize, version.fract());
+            let hi = larger.checked_sub(1).map(|at| &smaller[at]);
+            let lo = (part > 0.0).then(|| &smaller[larger]);
             let [right, up] = texel.places();
             for (k, share) in Texel::SHARES.into_iter().enumerate() {
                 let (u, v) = (u + right[k] * 0.5, v + up[k] * 0.5);
-                self.add(larger, u, v, share * (1.0 - part), &mut sum);
-                if part > 0.0 {
-                    self.add(larger + 1, u, v, share * part, &mut sum);
+                self.add_from(hi, u, v, share * (1.0 - part), &mut sum);
+                if let Some(lo_mip) = lo {
+                    self.add_from(Some(lo_mip), u, v, share * part, &mut sum);
                 }
             }
         } else {
-            self.add(0, u, v, 1.0, &mut sum);
+            self.add_from(None, u, v, 1.0, &mut sum);
         }
         let [r, g, b, alpha] = sum;
         let color = if alpha > 0.0 {
@@ -301,14 +353,15 @@ impl Unwrapped {
     }
 
     #[inline]
-    fn weights(&self, x: i32, y: i32) -> [f32; 2] {
-        let (dx, dy) = (x as f32 + 0.5 - self.origin[0], y as f32 + 0.5 - self.origin[1]);
-        [dx * self.b[0] + dy * self.b[1], dx * self.c[0] + dy * self.c[1]]
+    fn normal_row(&self, y: i32) -> V3 {
+        let dy = y as f32 + 0.5 - self.origin[1];
+        add(self.normal, scaled(self.normal_up, dy))
     }
 
-    fn normal_at(&self, x: i32, y: i32) -> V3 {
-        let (dx, dy) = (x as f32 + 0.5 - self.origin[0], y as f32 + 0.5 - self.origin[1]);
-        unit(add(add(self.normal, scaled(self.normal_across, dx)), scaled(self.normal_up, dy)))
+    #[inline]
+    fn normal_at_row(&self, x: i32, row_n: V3) -> V3 {
+        let dx = x as f32 + 0.5 - self.origin[0];
+        unit(add(row_n, scaled(self.normal_across, dx)))
     }
 
     /// The texels around the triangle that a stamp may paint, for all that can be told without the shape of its tip.
@@ -352,14 +405,26 @@ impl Unwrapped {
     /// Visits the texels of the triangle in a part of the texels around it, with those that it only touches. `visit` also gets
     /// whether the middle of the texel lies on the triangle. Texels outside of the `strips` may be left out.
     fn each_texel(&self, from: [i32; 2], to: [i32; 2], strips: &[Strip], has_row: impl Fn(i32) -> bool, mut visit: impl FnMut(i32, i32, bool)) {
+        let (ox, oy) = (self.origin[0], self.origin[1]);
+        let (b0, b1) = (self.b[0], self.b[1]);
+        let (c0, c1) = (self.c[0], self.c[1]);
+        let (l0_lim, l1_lim, l2_lim) = (1.0 + self.loose[0], -self.loose[1], -self.loose[2]);
         for y in (from[1]..=to[1]).filter(|&y| has_row(y)) {
             let [mut first, mut last] = [from[0], to[0]];
             for strip in strips {
                 [first, last] = strip.narrow([first, last], y);
             }
+            if first > last {
+                continue;
+            }
+            let dy = y as f32 + 0.5 - oy;
+            let row_b = dy * b1;
+            let row_c = dy * c1;
             for x in first..=last {
-                let [b, c] = self.weights(x, y);
-                if b >= -self.loose[1] && c >= -self.loose[2] && b + c <= 1.0 + self.loose[0] {
+                let dx = x as f32 + 0.5 - ox;
+                let b = dx * b0 + row_b;
+                let c = dx * c0 + row_c;
+                if b >= l1_lim && c >= l2_lim && b + c <= l0_lim {
                     visit(x, y, b >= -EDGE && c >= -EDGE && b + c <= 1.0 + EDGE);
                 }
             }
@@ -445,11 +510,24 @@ impl OnTip {
         })
     }
 
-    /// The place on the tip, and how much of the tip's strength is left there.
+    /// The row-invariant tip base for texel row `y`.
     #[inline]
-    fn place(&self, x: i32, y: i32) -> (f32, f32, f32) {
-        let (cx, cy) = (x as f32 + 0.5, y as f32 + 0.5);
-        let [x, y, z]: V3 = std::array::from_fn(|k| self.start[k] + cx * self.across[k] + cy * self.up[k]);
+    fn row_base(&self, y: i32) -> V3 {
+        let cy = y as f32 + 0.5;
+        [
+            self.start[0] + cy * self.up[0],
+            self.start[1] + cy * self.up[1],
+            self.start[2] + cy * self.up[2],
+        ]
+    }
+
+    /// The place on the tip, and how much of the tip's strength is left there, given `row_base(y)`.
+    #[inline]
+    fn place_at_row(&self, x: i32, row: V3) -> (f32, f32, f32) {
+        let cx = x as f32 + 0.5;
+        let x = row[0] + cx * self.across[0];
+        let y = row[1] + cx * self.across[1];
+        let z = row[2] + cx * self.across[2];
         let deep = (z.abs() - self.slack).max(0.0);
         if !self.is_wrapped {
             return (x, y, 1.0 - deep);
@@ -459,6 +537,12 @@ impl OnTip {
         }
         let inv_left = 1.0 / (1.0 - CLOSING_IN * deep * deep);
         (x * inv_left, y * inv_left, 1.0)
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn place(&self, x: i32, y: i32) -> (f32, f32, f32) {
+        self.place_at_row(x, self.row_base(y))
     }
 }
 
@@ -484,11 +568,23 @@ pub struct Meeting {
 
 /// The triangles that stamps on the model may paint, in the order of the stamps. `first` is the place of the first one in the whole list.
 pub fn meetings_of(owned: &Owned, stamps: &[Stamp], first: usize, tip: &TipShape, culling: Option<f32>) -> Vec<Meeting> {
-    let mut meetings = Vec::new();
-    for (stamp, at) in stamps.iter().enumerate().filter(|(_, at)| at.radius > 0.0) {
-        owned.each_met(at, tip, culling, |triangle, texels| meetings.push(Meeting { stamp: (first + stamp) as u32, triangle, texels }));
+    if stamps.len() < 16 {
+        let mut meetings = Vec::new();
+        for (stamp, at) in stamps.iter().enumerate().filter(|(_, at)| at.radius > 0.0) {
+            owned.each_met(at, tip, culling, |triangle, texels| meetings.push(Meeting { stamp: (first + stamp) as u32, triangle, texels }));
+        }
+        return meetings;
     }
-    meetings
+    map_parts(stamps.len(), 4, |range| {
+        let mut out = Vec::new();
+        for stamp in range {
+            let at = &stamps[stamp];
+            if at.radius > 0.0 {
+                owned.each_met(at, tip, culling, |triangle, texels| out.push(Meeting { stamp: (first + stamp) as u32, triangle, texels }));
+            }
+        }
+        out
+    })
 }
 
 /// The triangles of a surface on a texture of one size, ready to be painted.
@@ -507,27 +603,56 @@ const NOT_PAINTED: u32 = u32::MAX;
 impl Owned {
     /// Only triangles with the material `slot` are painted, or all of them without one.
     pub fn of(surface: &PaintSurface, slot: Option<u32>, size: (u32, u32), udims: (u32, u32)) -> Self {
-        let mut bits = vec![0; (size.0 as usize * size.1 as usize).div_ceil(64)];
-        let (mut triangles, mut places) = (Vec::new(), vec![NOT_PAINTED; surface.slots.len()]);
-        for t in surface.triangles_of(slot) {
-            let Some(triangle) = Unwrapped::of(surface, t, size, udims) else { continue };
-            let inside = [size.0 as i32 - 1, size.1 as i32 - 1];
-            let (from, to) = (triangle.low.map(|k| k.max(0)), [0, 1].map(|k| triangle.high[k].min(inside[k])));
-            triangle.each_texel(from, to, &triangle.strips, |_| true, |x, y, holds| {
-                if holds {
-                    let at = y as usize * size.0 as usize + x as usize;
-                    bits[at / 64] |= 1 << (at % 64);
+        let width = size.0 as usize;
+        let word_count = (width * size.1 as usize).div_ceil(64);
+        let atomic_bits: Vec<AtomicU64> = (0..word_count).map(|_| AtomicU64::new(0)).collect();
+        let inside = [size.0 as i32 - 1, size.1 as i32 - 1];
+        let unwrapped: Vec<(usize, Unwrapped)> = map_parts(surface.slots.len(), 1024, |part| {
+            let mut out = Vec::new();
+            for t in part {
+                if slot.is_some_and(|s| surface.slots[t] != s) {
+                    continue;
                 }
-            });
+                let Some(triangle) = Unwrapped::of(surface, t, size, udims) else { continue };
+                let (from, to) = (triangle.low.map(|k| k.max(0)), [0, 1].map(|k| triangle.high[k].min(inside[k])));
+                let mut cur_word = usize::MAX;
+                let mut cur_mask = 0u64;
+                triangle.each_texel(from, to, &triangle.strips, |_| true, |x, y, holds| {
+                    if holds {
+                        let at = y as usize * width + x as usize;
+                        let word = at >> 6;
+                        let bit = 1u64 << (at & 63);
+                        if word == cur_word {
+                            cur_mask |= bit;
+                        } else {
+                            if cur_mask != 0 {
+                                atomic_bits[cur_word].fetch_or(cur_mask, Ordering::Relaxed);
+                            }
+                            cur_word = word;
+                            cur_mask = bit;
+                        }
+                    }
+                });
+                if cur_mask != 0 {
+                    atomic_bits[cur_word].fetch_or(cur_mask, Ordering::Relaxed);
+                }
+                out.push((t, triangle));
+            }
+            out
+        });
+        let mut places = vec![NOT_PAINTED; surface.slots.len()];
+        let mut triangles = Vec::with_capacity(unwrapped.len());
+        for (t, triangle) in unwrapped {
             places[t] = triangles.len() as u32;
             triangles.push(triangle);
         }
+        let bits: Vec<u64> = atomic_bits.into_iter().map(AtomicU64::into_inner).collect();
         let has_say = map_parts(triangles.len(), 1024, |part| {
             let has_say = |triangle: &Unwrapped| {
                 let has_say = Cell::new(false);
                 triangle.each_texel(triangle.low, triangle.high, &triangle.strips, |_| !has_say.get(), |x, y, holds| {
                     let is_inside = (0..size.0 as i32).contains(&x) && (0..size.1 as i32).contains(&y);
-                    let at = || y as usize * size.0 as usize + x as usize;
+                    let at = || y as usize * width + x as usize;
                     has_say.set(has_say.get() || holds || !is_inside || bits[at() / 64] >> (at() % 64) & 1 == 0);
                 });
                 has_say.get()
@@ -635,13 +760,23 @@ fn stamp_on(to: &mut impl Stamped, at: &Stamp, tip: &TipShape, culling: Option<f
         return;
     }
     let ([a, b, c], [d, e, f]) = (triangle.strips, on_tip.strips(sides, triangle));
+    let mut cached_y = i32::MIN;
+    let mut row_tip = [0.0f32; 3];
+    let mut row_n = [0.0f32; 3];
     triangle.each_texel(texels.0, texels.1, &[a, b, c, d, e, f], has_row, |px, py, holds| {
         let Some(texel) = to.open(px, py, holds) else { return };
-        let (tip_x, tip_y, left) = on_tip.place(px, py);
+        if py != cached_y {
+            cached_y = py;
+            row_tip = on_tip.row_base(py);
+            if culling.is_some() {
+                row_n = triangle.normal_row(py);
+            }
+        }
+        let (tip_x, tip_y, left) = on_tip.place_at_row(px, row_tip);
         if left <= 0.0 || tip.is_empty(tip_x, tip_y) {
             return;
         }
-        let turned = if culling.is_some() { StrokeBrush::share_at(culling, at.pose.facing(triangle.normal_at(px, py))) } else { 1.0 };
+        let turned = if culling.is_some() { StrokeBrush::share_at(culling, at.pose.facing(triangle.normal_at_row(px, row_n))) } else { 1.0 };
         let left = left * turned;
         if left > 0.0 {
             let strength = tip.strength(tip_x, tip_y) * at.strength * left;

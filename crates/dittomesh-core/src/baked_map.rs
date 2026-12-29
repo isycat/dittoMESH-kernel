@@ -173,19 +173,75 @@ impl BakedMap {
     }
 
     pub(crate) fn crop(&self, [x0, y0, x1, y1]: Rect) -> Tex2D {
-        let mut out = Tex2D::empty(x1 - x0, y1 - y0);
-        out.data.reserve_exact((x1 - x0) as usize * (y1 - y0) as usize);
-        for y in y0..y1 {
-            let row = (y * self.width + x0) as usize..(y * self.width + x1) as usize;
+        let (w, h) = (x1 - x0, y1 - y0);
+        let (cw, ch) = (w as usize, h as usize);
+        let total = cw * ch;
+        let mut data: Vec<[f32; 4]> = Vec::with_capacity(total);
+        let dst_ptr = data.as_mut_ptr() as usize;
+        let src_w = self.width as usize;
+        let x0 = x0 as usize;
+        let y0 = y0 as usize;
+        let grain = (16_384 / cw.max(1)).max(1);
+        parallel_for(ch, grain, |from, to| {
+            let base = dst_ptr as *mut [f32; 4];
             match &*self.texels {
-                Texels::Even(color) => out.data.extend(row.map(|_| *color)),
-                Texels::Gray(data, alpha) => out.data.extend(data[row].iter().map(|px| widen(*px, *alpha))),
-                Texels::Color(data, alpha) => out.data.extend(data[row].iter().map(|px| widen(*px, *alpha))),
-                Texels::Full(data) => out.data.extend(data[row].iter().map(|px| px.map(number))),
-                Texels::Wide(data) => out.data.extend_from_slice(&data[row]),
+                Texels::Even(color) => {
+                    let c = *color;
+                    for dy in from..to {
+                        // SAFETY: each worker owns disjoint rows in `data`'s capacity `total`.
+                        let row_dst = unsafe { base.add(dy * cw) };
+                        for dx in 0..cw {
+                            unsafe { row_dst.add(dx).write(c) };
+                        }
+                    }
+                }
+                Texels::Gray(src, alpha) => {
+                    let a = *alpha;
+                    for dy in from..to {
+                        let start = (y0 + dy) * src_w + x0;
+                        let row_src = &src[start..start + cw];
+                        let row_dst = unsafe { base.add(dy * cw) };
+                        for (dx, px) in row_src.iter().enumerate() {
+                            let v = number(px[0]);
+                            unsafe { row_dst.add(dx).write([v, v, v, a]) };
+                        }
+                    }
+                }
+                Texels::Color(src, alpha) => {
+                    let a = *alpha;
+                    for dy in from..to {
+                        let start = (y0 + dy) * src_w + x0;
+                        let row_src = &src[start..start + cw];
+                        let row_dst = unsafe { base.add(dy * cw) };
+                        for (dx, px) in row_src.iter().enumerate() {
+                            unsafe { row_dst.add(dx).write([number(px[0]), number(px[1]), number(px[2]), a]) };
+                        }
+                    }
+                }
+                Texels::Full(src) => {
+                    for dy in from..to {
+                        let start = (y0 + dy) * src_w + x0;
+                        let row_src = &src[start..start + cw];
+                        let row_dst = unsafe { base.add(dy * cw) };
+                        for (dx, px) in row_src.iter().enumerate() {
+                            unsafe { row_dst.add(dx).write(px.map(number)) };
+                        }
+                    }
+                }
+                Texels::Wide(src) => {
+                    for dy in from..to {
+                        let start = (y0 + dy) * src_w + x0;
+                        let row_src = &src[start..start + cw];
+                        let row_dst = unsafe { base.add(dy * cw) };
+                        // SAFETY: disjoint row slices within `data`'s capacity `total`.
+                        unsafe { std::ptr::copy_nonoverlapping(row_src.as_ptr(), row_dst, cw) };
+                    }
+                }
             }
-        }
-        out
+        });
+        // SAFETY: `parallel_for` wrote every row in `0..ch` (all `total` elements).
+        unsafe { data.set_len(total) };
+        Tex2D { width: w, height: h, data }
     }
 
     pub fn to_tex2d(&self) -> Tex2D {
@@ -216,14 +272,18 @@ fn widen<const N: usize>(px: [u16; N], alpha: f32) -> [f32; 4] {
 }
 
 fn narrow<const N: usize>(map: &Tex2D) -> Vec<[u16; N]> {
-    let mut out = vec![[0; N]; map.data.len()];
+    let n = map.data.len();
+    let mut out: Vec<[u16; N]> = Vec::with_capacity(n);
     let texels = out.as_mut_ptr() as usize;
-    parallel_for(map.data.len(), 1 << 15, |from, to| {
+    parallel_for(n, 1 << 15, |from, to| {
+        let dst = texels as *mut [u16; N];
         for (i, px) in map.data[from..to].iter().enumerate() {
-            // SAFETY: every texel belongs to the one call whose range holds it, and `out` outlives the loop.
-            unsafe { *(texels as *mut [u16; N]).add(from + i) = std::array::from_fn(|k| (px[k] * ONE + 0.5) as u16) };
+            // SAFETY: every texel belongs to the one call whose range holds it, and `out` has capacity `n`.
+            unsafe { dst.add(from + i).write(std::array::from_fn(|k| (px[k] * ONE + 0.5) as u16)) };
         }
     });
+    // SAFETY: `parallel_for` wrote every element in `0..n`.
+    unsafe { out.set_len(n) };
     out
 }
 

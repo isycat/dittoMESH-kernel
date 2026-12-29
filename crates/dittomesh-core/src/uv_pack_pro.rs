@@ -354,59 +354,76 @@ fn build_dense_island_proxy(
     let w_max = (w - 1) as isize;
     let h_max = (h - 1) as isize;
 
-    for &ti in tris {
-        let tb = ti as usize * 3;
-        let mut p = [[0.0f32; 2]; 3];
-        for k in 0..3 {
-            let raw = corner_uvs[tb + k];
-            p[k] = [
-                (raw[0] * c - raw[1] * s - min0.0) * scale,
-                (raw[0] * s + raw[1] * c - min0.1) * scale,
-            ];
+    let raster_slice = |dst: &mut [u64], slice: &[u32]| {
+        for &ti in slice {
+            let tb = ti as usize * 3;
+            let mut p = [[0.0f32; 2]; 3];
+            for k in 0..3 {
+                let raw = corner_uvs[tb + k];
+                p[k] = [
+                    (raw[0] * c - raw[1] * s - min0.0) * scale,
+                    (raw[0] * s + raw[1] * c - min0.1) * scale,
+                ];
+            }
+            let min_y = (p[0][1].min(p[1][1]).min(p[2][1]).floor() as isize).clamp(0, h_max);
+            let max_y = ((p[0][1].max(p[1][1]).max(p[2][1]) - 1e-4).floor() as isize).clamp(min_y, h_max);
+            let edges: [(f32, f32, f32, f32, f32, f32, bool); 3] = std::array::from_fn(|k| {
+                let a = p[k];
+                let b = p[(k + 1) % 3];
+                let dy = b[1] - a[1];
+                let has_dy = dy.abs() > 1e-6;
+                let slope_x = if has_dy { (b[0] - a[0]) / dy } else { 0.0 };
+                (a[0], a[1], b[0], a[1].min(b[1]), a[1].max(b[1]), slope_x, has_dy)
+            });
+            for cy in min_y..=max_y {
+                let y0 = cy as f32;
+                let y1 = y0 + 1.0;
+                let mut sx_min = f32::INFINITY;
+                let mut sx_max = f32::NEG_INFINITY;
+                for &(ax, ay, bx, lo, hi, slope_x, has_dy) in &edges {
+                    if ay >= y0 && ay <= y1 {
+                        sx_min = sx_min.min(ax);
+                        sx_max = sx_max.max(ax);
+                    }
+                    if has_dy {
+                        let (x_lo, x_hi) = if ax < bx { (ax, bx) } else { (bx, ax) };
+                        if lo <= y0 && hi >= y0 {
+                            let x = (ax + (y0 - ay) * slope_x).clamp(x_lo, x_hi);
+                            sx_min = sx_min.min(x);
+                            sx_max = sx_max.max(x);
+                        }
+                        if lo <= y1 && hi >= y1 {
+                            let x = (ax + (y1 - ay) * slope_x).clamp(x_lo, x_hi);
+                            sx_min = sx_min.min(x);
+                            sx_max = sx_max.max(x);
+                        }
+                    }
+                }
+                if sx_min <= sx_max {
+                    let x0 = (sx_min.floor() as isize).clamp(0, w_max) as usize;
+                    let x1 = ((sx_max - 1e-4).floor() as isize).clamp(x0 as isize, w_max) as usize;
+                    set_bit_span(&mut dst[(cy as usize) * wpr..(cy as usize + 1) * wpr], x0, x1);
+                }
+            }
+            let cx = (((p[0][0] + p[1][0] + p[2][0]) * (1.0 / 3.0)).floor() as isize).clamp(0, w_max) as usize;
+            let cy = (((p[0][1] + p[1][1] + p[2][1]) * (1.0 / 3.0)).floor() as isize).clamp(0, h_max) as usize;
+            dst[cy * wpr + (cx >> 6)] |= 1u64 << (cx & 63);
         }
-        let min_y = (p[0][1].min(p[1][1]).min(p[2][1]).floor() as isize).clamp(0, h_max);
-        let max_y = ((p[0][1].max(p[1][1]).max(p[2][1]) - 1e-4).floor() as isize).clamp(min_y, h_max);
-        let edges: [(f32, f32, f32, f32, f32, f32, bool); 3] = std::array::from_fn(|k| {
-            let a = p[k];
-            let b = p[(k + 1) % 3];
-            let dy = b[1] - a[1];
-            let has_dy = dy.abs() > 1e-6;
-            let slope_x = if has_dy { (b[0] - a[0]) / dy } else { 0.0 };
-            (a[0], a[1], b[0], a[1].min(b[1]), a[1].max(b[1]), slope_x, has_dy)
+    };
+
+    if tris.len() >= 16_384 {
+        let shared = Mutex::new(rows);
+        parallel_for(tris.len(), 4096, |start, end| {
+            let mut local = vec![0u64; h * wpr];
+            raster_slice(&mut local, &tris[start..end]);
+            let mut dst = shared.lock().unwrap();
+            for (d, &bits) in dst.iter_mut().zip(&local) {
+                *d |= bits;
+            }
         });
-        for cy in min_y..=max_y {
-            let y0 = cy as f32;
-            let y1 = y0 + 1.0;
-            let mut sx_min = f32::INFINITY;
-            let mut sx_max = f32::NEG_INFINITY;
-            for &(ax, ay, bx, lo, hi, slope_x, has_dy) in &edges {
-                if ay >= y0 && ay <= y1 {
-                    sx_min = sx_min.min(ax);
-                    sx_max = sx_max.max(ax);
-                }
-                if has_dy {
-                    let (x_lo, x_hi) = if ax < bx { (ax, bx) } else { (bx, ax) };
-                    if lo <= y0 && hi >= y0 {
-                        let x = (ax + (y0 - ay) * slope_x).clamp(x_lo, x_hi);
-                        sx_min = sx_min.min(x);
-                        sx_max = sx_max.max(x);
-                    }
-                    if lo <= y1 && hi >= y1 {
-                        let x = (ax + (y1 - ay) * slope_x).clamp(x_lo, x_hi);
-                        sx_min = sx_min.min(x);
-                        sx_max = sx_max.max(x);
-                    }
-                }
-            }
-            if sx_min <= sx_max {
-                let x0 = (sx_min.floor() as isize).clamp(0, w_max) as usize;
-                let x1 = ((sx_max - 1e-4).floor() as isize).clamp(x0 as isize, w_max) as usize;
-                set_bit_span(&mut rows[(cy as usize) * wpr..(cy as usize + 1) * wpr], x0, x1);
-            }
-        }
-        let cx = (((p[0][0] + p[1][0] + p[2][0]) * (1.0 / 3.0)).floor() as isize).clamp(0, w_max) as usize;
-        let cy = (((p[0][1] + p[1][1] + p[2][1]) * (1.0 / 3.0)).floor() as isize).clamp(0, h_max) as usize;
-        rows[cy * wpr + (cx >> 6)] |= 1u64 << (cx & 63);
+        rows = shared.into_inner().unwrap();
+    } else {
+        raster_slice(&mut rows, tris);
     }
 
     let inv_s = 1.0 / scale;
@@ -1472,7 +1489,7 @@ pub fn pack_islands_exact_raster(
                 proxy_tris,
             }
         };
-        if n >= 64 || (n >= 4 && islands.iter().any(|isl| isl.tris.len() > 2048)) {
+        if n >= 64 || (n >= 2 && islands.iter().any(|isl| isl.tris.len() > 2048)) {
             parallel_for(n, 1, |s, e| {
                 for i in s..e {
                     *slots[i].lock().unwrap() = Some(build_one(i));
@@ -1759,30 +1776,78 @@ fn cut_island_seam_tree(
     let mut angle_sum = vec![0.0f32; nv];
 
     // Sort all `3*nt` half-edges `(pack(lo, hi), tri_idx)` to build unique edges & CSR adjacency with ZERO HashMaps!
-    let mut he_list: Vec<(u64, u32)> = Vec::with_capacity(nt * 3);
-    for (ti, &vs) in local_tris.iter().enumerate() {
-        let g = [l2g[vs[0] as usize] as usize, l2g[vs[1] as usize] as usize, l2g[vs[2] as usize] as usize];
-        let p0 = [geom.px[g[0]], geom.py[g[0]], geom.pz[g[0]]];
-        let p1 = [geom.px[g[1]], geom.py[g[1]], geom.pz[g[1]]];
-        let p2 = [geom.px[g[2]], geom.py[g[2]], geom.pz[g[2]]];
-        let e01 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
-        let e12 = [p2[0] - p1[0], p2[1] - p1[1], p2[2] - p1[2]];
-        let e20 = [p0[0] - p2[0], p0[1] - p2[1], p0[2] - p2[2]];
-        let inv01 = 1.0 / (e01[0] * e01[0] + e01[1] * e01[1] + e01[2] * e01[2]).sqrt().max(1e-6);
-        let inv12 = 1.0 / (e12[0] * e12[0] + e12[1] * e12[1] + e12[2] * e12[2]).sqrt().max(1e-6);
-        let inv20 = 1.0 / (e20[0] * e20[0] + e20[1] * e20[1] + e20[2] * e20[2]).sqrt().max(1e-6);
-        let u01 = [e01[0] * inv01, e01[1] * inv01, e01[2] * inv01];
-        let u12 = [e12[0] * inv12, e12[1] * inv12, e12[2] * inv12];
-        let u20 = [e20[0] * inv20, e20[1] * inv20, e20[2] * inv20];
-        let ang0 = (-(u01[0] * u20[0] + u01[1] * u20[1] + u01[2] * u20[2])).clamp(-1.0, 1.0).acos();
-        let ang1 = (-(u12[0] * u01[0] + u12[1] * u01[1] + u12[2] * u01[2])).clamp(-1.0, 1.0).acos();
-        let ang2 = (std::f32::consts::PI - ang0 - ang1).max(0.0);
-        angle_sum[vs[0] as usize] += ang0;
-        angle_sum[vs[1] as usize] += ang1;
-        angle_sum[vs[2] as usize] += ang2;
-        for (a, b) in [(vs[0], vs[1]), (vs[1], vs[2]), (vs[2], vs[0])] {
-            let (lo, hi) = if a < b { (a, b) } else { (b, a) };
-            he_list.push((((lo as u64) << 32) | (hi as u64), ti as u32));
+    let mut he_list: Vec<(u64, u32)>;
+    if nt >= 8192 {
+        let mut tri_angles: Vec<[f32; 3]> = Vec::with_capacity(nt);
+        // SAFETY: `f32` is `Copy`; every index `0..nt` is initialized in `parallel_for` below.
+        unsafe { tri_angles.set_len(nt) };
+        he_list = Vec::with_capacity(nt * 3);
+        // SAFETY: `(u64, u32)` is `Copy`; every index `0..nt * 3` is initialized in `parallel_for` below.
+        unsafe { he_list.set_len(nt * 3) };
+        let ang_p = tri_angles.as_mut_ptr() as usize;
+        let he_p = he_list.as_mut_ptr() as usize;
+        let local_ref = &local_tris;
+        let l2g_ref = &l2g;
+        parallel_for(nt, 4096, |s, e| unsafe {
+            let ang_dst = ang_p as *mut [f32; 3];
+            let he_dst = he_p as *mut (u64, u32);
+            for ti in s..e {
+                let vs = local_ref[ti];
+                let g = [l2g_ref[vs[0] as usize] as usize, l2g_ref[vs[1] as usize] as usize, l2g_ref[vs[2] as usize] as usize];
+                let p0 = [geom.px[g[0]], geom.py[g[0]], geom.pz[g[0]]];
+                let p1 = [geom.px[g[1]], geom.py[g[1]], geom.pz[g[1]]];
+                let p2 = [geom.px[g[2]], geom.py[g[2]], geom.pz[g[2]]];
+                let e01 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+                let e12 = [p2[0] - p1[0], p2[1] - p1[1], p2[2] - p1[2]];
+                let e20 = [p0[0] - p2[0], p0[1] - p2[1], p0[2] - p2[2]];
+                let inv01 = 1.0 / (e01[0] * e01[0] + e01[1] * e01[1] + e01[2] * e01[2]).sqrt().max(1e-6);
+                let inv12 = 1.0 / (e12[0] * e12[0] + e12[1] * e12[1] + e12[2] * e12[2]).sqrt().max(1e-6);
+                let inv20 = 1.0 / (e20[0] * e20[0] + e20[1] * e20[1] + e20[2] * e20[2]).sqrt().max(1e-6);
+                let u01 = [e01[0] * inv01, e01[1] * inv01, e01[2] * inv01];
+                let u12 = [e12[0] * inv12, e12[1] * inv12, e12[2] * inv12];
+                let u20 = [e20[0] * inv20, e20[1] * inv20, e20[2] * inv20];
+                let ang0 = (-(u01[0] * u20[0] + u01[1] * u20[1] + u01[2] * u20[2])).clamp(-1.0, 1.0).acos();
+                let ang1 = (-(u12[0] * u01[0] + u12[1] * u01[1] + u12[2] * u01[2])).clamp(-1.0, 1.0).acos();
+                let ang2 = (std::f32::consts::PI - ang0 - ang1).max(0.0);
+                *ang_dst.add(ti) = [ang0, ang1, ang2];
+                let base = ti * 3;
+                for (k, (a, b)) in [(vs[0], vs[1]), (vs[1], vs[2]), (vs[2], vs[0])].into_iter().enumerate() {
+                    let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+                    *he_dst.add(base + k) = (((lo as u64) << 32) | (hi as u64), ti as u32);
+                }
+            }
+        });
+        for (&vs, &[ang0, ang1, ang2]) in local_tris.iter().zip(&tri_angles) {
+            angle_sum[vs[0] as usize] += ang0;
+            angle_sum[vs[1] as usize] += ang1;
+            angle_sum[vs[2] as usize] += ang2;
+        }
+    } else {
+        he_list = Vec::with_capacity(nt * 3);
+        for (ti, &vs) in local_tris.iter().enumerate() {
+            let g = [l2g[vs[0] as usize] as usize, l2g[vs[1] as usize] as usize, l2g[vs[2] as usize] as usize];
+            let p0 = [geom.px[g[0]], geom.py[g[0]], geom.pz[g[0]]];
+            let p1 = [geom.px[g[1]], geom.py[g[1]], geom.pz[g[1]]];
+            let p2 = [geom.px[g[2]], geom.py[g[2]], geom.pz[g[2]]];
+            let e01 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+            let e12 = [p2[0] - p1[0], p2[1] - p1[1], p2[2] - p1[2]];
+            let e20 = [p0[0] - p2[0], p0[1] - p2[1], p0[2] - p2[2]];
+            let inv01 = 1.0 / (e01[0] * e01[0] + e01[1] * e01[1] + e01[2] * e01[2]).sqrt().max(1e-6);
+            let inv12 = 1.0 / (e12[0] * e12[0] + e12[1] * e12[1] + e12[2] * e12[2]).sqrt().max(1e-6);
+            let inv20 = 1.0 / (e20[0] * e20[0] + e20[1] * e20[1] + e20[2] * e20[2]).sqrt().max(1e-6);
+            let u01 = [e01[0] * inv01, e01[1] * inv01, e01[2] * inv01];
+            let u12 = [e12[0] * inv12, e12[1] * inv12, e12[2] * inv12];
+            let u20 = [e20[0] * inv20, e20[1] * inv20, e20[2] * inv20];
+            let ang0 = (-(u01[0] * u20[0] + u01[1] * u20[1] + u01[2] * u20[2])).clamp(-1.0, 1.0).acos();
+            let ang1 = (-(u12[0] * u01[0] + u12[1] * u01[1] + u12[2] * u01[2])).clamp(-1.0, 1.0).acos();
+            let ang2 = (std::f32::consts::PI - ang0 - ang1).max(0.0);
+            angle_sum[vs[0] as usize] += ang0;
+            angle_sum[vs[1] as usize] += ang1;
+            angle_sum[vs[2] as usize] += ang2;
+            for (a, b) in [(vs[0], vs[1]), (vs[1], vs[2]), (vs[2], vs[0])] {
+                let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+                he_list.push((((lo as u64) << 32) | (hi as u64), ti as u32));
+            }
         }
     }
     he_list.sort_unstable_by_key(|&(k, _)| k);

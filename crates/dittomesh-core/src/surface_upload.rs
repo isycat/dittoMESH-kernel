@@ -121,12 +121,26 @@ impl SurfaceUpload {
             return;
         }
         let max_slot = slots.iter().copied().max().unwrap_or(0) as usize;
-        if max_slot < 256 {
-            let mut counts = vec![0u32; max_slot + 1];
+        if max_slot < 4096 {
+            let mut stack_counts = [0u32; 256];
+            let mut heap_counts;
+            let counts: &mut [u32] = if max_slot < 256 {
+                &mut stack_counts[..=max_slot]
+            } else {
+                heap_counts = vec![0u32; max_slot + 1];
+                &mut heap_counts
+            };
             for &s in slots {
                 counts[s as usize] += 1;
             }
-            let mut offsets = vec![0u32; max_slot + 1];
+            let mut stack_offsets = [0u32; 256];
+            let mut heap_offsets;
+            let offsets: &mut [u32] = if max_slot < 256 {
+                &mut stack_offsets[..=max_slot]
+            } else {
+                heap_offsets = vec![0u32; max_slot + 1];
+                &mut heap_offsets
+            };
             let mut cursor = 0u32;
             for (slot, &cnt) in counts.iter().enumerate() {
                 if cnt > 0 {
@@ -136,7 +150,10 @@ impl SurfaceUpload {
                     cursor += idx_cnt;
                 }
             }
-            self.sorted.resize(indices.len(), 0);
+            self.sorted.clear();
+            self.sorted.reserve(indices.len());
+            // SAFETY: `u32` is Copy and every index `0..indices.len()` is written once below.
+            unsafe { self.sorted.set_len(indices.len()) };
             for (t, &s) in slots.iter().enumerate() {
                 let dst = offsets[s as usize] as usize;
                 offsets[s as usize] += 3;

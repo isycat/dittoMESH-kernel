@@ -15,7 +15,7 @@ use crate::attr::AttributeStore;
 use crate::bitset::BitSet;
 use crate::det_hash::{DetHashMap, DetHashSet, det_map_with_capacity};
 use crate::geometry::GeometryStore;
-use crate::pool::map_parts;
+use crate::pool::{map_parts, parallel_for};
 use crate::topology::{HalfEdgeMesh, NONE};
 use crate::uv_charts::{Charts, straighten};
 
@@ -473,28 +473,8 @@ pub(crate) fn build_mesh_seam_data(geom: &GeometryStore, topo: &HalfEdgeMesh) ->
     let mut edge_v0 = vec![0u32; edge_slots];
     let mut edge_v1 = vec![0u32; edge_slots];
     let mut edge_alive = vec![false; edge_slots];
-    let mut edge_dihedral = vec![0.0f32; edge_slots];
-    let mut edge_concave = vec![false; edge_slots];
-    let mut edge_seam_cost = vec![1.0f32; edge_slots];
-    let mut edge_border_cost = vec![1.0f32; edge_slots];
-    let mut edge_length = vec![0.0f32; edge_slots];
     let mut is_bnd_vert = vec![false; vc];
     let mut vert_deg = vec![0u32; vc];
-
-    let dihedrals = map_parts(edge_slots, 16_384, |edges| {
-        edges
-            .map(|e| match (edge_face_cnt[e], edge_faces[e]) {
-                (2, [f0, f1]) => {
-                    let (n0, n1) = (face_normal[f0 as usize], face_normal[f1 as usize]);
-                    (n0[0] * n1[0] + n0[1] * n1[1] + n0[2] * n1[2]).clamp(-1.0, 1.0).acos()
-                }
-                _ => 0.0,
-            })
-            .collect()
-    });
-
-    let span_y = (bmax[1] - bmin[1]).max(1e-4);
-    let span_z = (bmax[2] - bmin[2]).max(1e-4);
 
     for e in topo.edge_alive.iter_ones() {
         let eu = e as usize;
@@ -518,38 +498,6 @@ pub(crate) fn build_mesh_seam_data(geom: &GeometryStore, topo: &HalfEdgeMesh) ->
                 is_bnd_vert[vb as usize] = true;
             }
         }
-        let pa = [geom.px[va as usize], geom.py[va as usize], geom.pz[va as usize]];
-        let pb = [geom.px[vb as usize], geom.py[vb as usize], geom.pz[vb as usize]];
-        let len = ((pb[0] - pa[0]).powi(2) + (pb[1] - pa[1]).powi(2) + (pb[2] - pa[2]).powi(2))
-            .sqrt()
-            .max(1e-6);
-
-        let dih = dihedrals[eu];
-        let mut concave = false;
-        if edge_face_cnt[eu] == 2 {
-            let f0 = edge_faces[eu][0] as usize;
-            let f1 = edge_faces[eu][1] as usize;
-            let n0 = face_normal[f0];
-            let c0 = face_centroid[f0];
-            let c1 = face_centroid[f1];
-            let dc = [c1[0] - c0[0], c1[1] - c0[1], c1[2] - c0[2]];
-            let side = dc[0] * n0[0] + dc[1] * n0[1] + dc[2] * n0[2];
-            concave = side > 1e-4 * len && dih > 0.05;
-        }
-        edge_dihedral[eu] = dih;
-        edge_concave[eu] = concave;
-
-        // Lower cost = more desirable seam location (sharp creases, concave valleys, back/underside, shorter).
-        let sharp_factor = 1.0 / (1.0 + 3.5 * (dih / (PI * 0.5)).min(2.0));
-        let concave_factor = if concave { 0.60 } else { 1.0 };
-        let mid_y = 0.5 * (pa[1] + pb[1]);
-        let mid_z = 0.5 * (pa[2] + pb[2]);
-        let z_norm = ((mid_z - bmin[2]) / span_z).clamp(0.0, 1.0);
-        let y_norm = ((mid_y - bmin[1]) / span_y).clamp(0.0, 1.0);
-        let hidden_factor = 0.55 + 0.85 * z_norm + 0.20 * y_norm;
-        edge_border_cost[eu] = len * sharp_factor * concave_factor;
-        edge_length[eu] = len;
-        edge_seam_cost[eu] = (len * sharp_factor * concave_factor * hidden_factor).max(1e-6);
     }
 
     let mut vert_gauss_k = vec![0.0f32; vc];
@@ -564,7 +512,10 @@ pub(crate) fn build_mesh_seam_data(geom: &GeometryStore, topo: &HalfEdgeMesh) ->
     for v in 0..vc {
         vert_adj_off[v + 1] = vert_adj_off[v] + vert_deg[v];
     }
-    let mut vert_adj = vec![0u32; vert_adj_off[vc] as usize];
+    let adj_len = vert_adj_off[vc] as usize;
+    let mut vert_adj: Vec<u32> = Vec::with_capacity(adj_len);
+    // SAFETY: `vert_deg` counts exactly the `(a, b)` pairs written below, so every index `0..adj_len` is initialized.
+    unsafe { vert_adj.set_len(adj_len) };
     let mut cursor = vert_adj_off[..vc].to_vec();
     for e in 0..edge_slots {
         if edge_alive[e] {
@@ -579,41 +530,144 @@ pub(crate) fn build_mesh_seam_data(geom: &GeometryStore, topo: &HalfEdgeMesh) ->
         }
     }
     let vert_patch_k = map_parts(vc, 16_384.max(vc.div_ceil(16)), |verts| {
-        let mut seen_from = vec![0u32; vc];
+        let mut seen_from: Vec<u32> = Vec::new();
         verts
             .map(|v| {
+                const SMALL_CAP: usize = 64;
                 let mark = v as u32 + 1;
                 let mut sum_k = vert_gauss_k[v];
-                seen_from[v] = mark;
-                let around = |v: usize| &vert_adj[vert_adj_off[v] as usize..vert_adj_off[v + 1] as usize];
+                let mut small = [0u32; SMALL_CAP];
+                small[0] = v as u32;
+                let mut small_len = 1usize;
+                let mut overflow = false;
+                let around = |idx: usize| &vert_adj[vert_adj_off[idx] as usize..vert_adj_off[idx + 1] as usize];
                 let mut add = |u: u32| {
-                    if std::mem::replace(&mut seen_from[u as usize], mark) != mark {
+                    if !overflow {
+                        if small[..small_len].contains(&u) {
+                            return;
+                        }
+                        if small_len < SMALL_CAP {
+                            small[small_len] = u;
+                            small_len += 1;
+                            sum_k += vert_gauss_k[u as usize];
+                            return;
+                        }
+                        if seen_from.is_empty() {
+                            seen_from.resize(vc, 0);
+                        }
+                        for &prev in &small {
+                            seen_from[prev as usize] = mark;
+                        }
+                        seen_from[u as usize] = mark;
+                        sum_k += vert_gauss_k[u as usize];
+                        overflow = true;
+                    } else if std::mem::replace(&mut seen_from[u as usize], mark) != mark {
                         sum_k += vert_gauss_k[u as usize];
                     }
                 };
                 for &n1 in around(v) {
                     add(n1);
-                    around(n1 as usize).iter().for_each(|&n2| add(n2));
+                    for &n2 in around(n1 as usize) {
+                        add(n2);
+                    }
                 }
                 sum_k
             })
             .collect()
     });
 
-    // Refine seam costs with concave saddle/neck preference & stronger backside/underside bias.
-    for e in 0..edge_slots {
-        if !edge_alive[e] {
-            continue;
-        }
-        let va = edge_v0[e] as usize;
-        let vb = edge_v1[e] as usize;
-        if va < vc && vb < vc {
-            let min_pk = vert_patch_k[va].min(vert_patch_k[vb]);
-            if min_pk <= SADDLE_NECK_PATCH_K {
-                edge_seam_cost[e] *= 0.72;
+    let span_y = (bmax[1] - bmin[1]).max(1e-4);
+    let span_z = (bmax[2] - bmin[2]).max(1e-4);
+    let inv_span_y = 1.0 / span_y;
+    let inv_span_z = 1.0 / span_z;
+    let inv_half_pi = 1.0 / (PI * 0.5);
+
+    let mut edge_dihedral: Vec<f32> = Vec::with_capacity(edge_slots);
+    let mut edge_concave: Vec<bool> = Vec::with_capacity(edge_slots);
+    let mut edge_seam_cost: Vec<f32> = Vec::with_capacity(edge_slots);
+    let mut edge_border_cost: Vec<f32> = Vec::with_capacity(edge_slots);
+    let mut edge_length: Vec<f32> = Vec::with_capacity(edge_slots);
+    // SAFETY: primitive `Copy` types; every slot in `0..edge_slots` is initialized by `parallel_for` below.
+    unsafe {
+        edge_dihedral.set_len(edge_slots);
+        edge_concave.set_len(edge_slots);
+        edge_seam_cost.set_len(edge_slots);
+        edge_border_cost.set_len(edge_slots);
+        edge_length.set_len(edge_slots);
+    }
+
+    let dih_ptr = edge_dihedral.as_mut_ptr() as usize;
+    let conc_ptr = edge_concave.as_mut_ptr() as usize;
+    let seam_ptr = edge_seam_cost.as_mut_ptr() as usize;
+    let border_ptr = edge_border_cost.as_mut_ptr() as usize;
+    let len_ptr = edge_length.as_mut_ptr() as usize;
+    let (px, py, pz) = (&geom.px, &geom.py, &geom.pz);
+    let (edge_v0_ref, edge_v1_ref, edge_alive_ref) = (&edge_v0, &edge_v1, &edge_alive);
+    let (edge_faces_ref, edge_face_cnt_ref) = (&edge_faces, &edge_face_cnt);
+    let (face_normal_ref, face_centroid_ref, vert_patch_k_ref) = (&face_normal, &face_centroid, &vert_patch_k);
+
+    parallel_for(edge_slots, 16_384, |start, end| {
+        let dih_out = dih_ptr as *mut f32;
+        let conc_out = conc_ptr as *mut bool;
+        let seam_out = seam_ptr as *mut f32;
+        let border_out = border_ptr as *mut f32;
+        let len_out = len_ptr as *mut f32;
+        for eu in start..end {
+            if !edge_alive_ref[eu] {
+                // SAFETY: disjoint `[start..end)` per worker within `0..edge_slots`.
+                unsafe {
+                    *dih_out.add(eu) = 0.0;
+                    *conc_out.add(eu) = false;
+                    *seam_out.add(eu) = 1.0;
+                    *border_out.add(eu) = 1.0;
+                    *len_out.add(eu) = 0.0;
+                }
+                continue;
+            }
+            let va = edge_v0_ref[eu] as usize;
+            let vb = edge_v1_ref[eu] as usize;
+            let dx = px[vb] - px[va];
+            let dy = py[vb] - py[va];
+            let dz = pz[vb] - pz[va];
+            let len = (dx * dx + dy * dy + dz * dz).sqrt().max(1e-6);
+
+            let (dih, concave) = if edge_face_cnt_ref[eu] == 2 {
+                let f0 = edge_faces_ref[eu][0] as usize;
+                let f1 = edge_faces_ref[eu][1] as usize;
+                let n0 = face_normal_ref[f0];
+                let n1 = face_normal_ref[f1];
+                let d = (n0[0] * n1[0] + n0[1] * n1[1] + n0[2] * n1[2]).clamp(-1.0, 1.0).acos();
+                let c0 = face_centroid_ref[f0];
+                let c1 = face_centroid_ref[f1];
+                let side = (c1[0] - c0[0]) * n0[0] + (c1[1] - c0[1]) * n0[1] + (c1[2] - c0[2]) * n0[2];
+                (d, side > 1e-4 * len && d > 0.05)
+            } else {
+                (0.0, false)
+            };
+
+            // Lower cost = more desirable seam location (sharp creases, concave valleys, back/underside, shorter).
+            let sharp_factor = 1.0 / (1.0 + 3.5 * (dih * inv_half_pi).min(2.0));
+            let concave_factor = if concave { 0.60 } else { 1.0 };
+            let mid_y = 0.5 * (py[va] + py[vb]);
+            let mid_z = 0.5 * (pz[va] + pz[vb]);
+            let z_norm = ((mid_z - bmin[2]) * inv_span_z).clamp(0.0, 1.0);
+            let y_norm = ((mid_y - bmin[1]) * inv_span_y).clamp(0.0, 1.0);
+            let hidden_factor = 0.55 + 0.85 * z_norm + 0.20 * y_norm;
+            let border_cost = len * sharp_factor * concave_factor;
+            let mut seam_cost = (border_cost * hidden_factor).max(1e-6);
+            if va < vc && vb < vc && vert_patch_k_ref[va].min(vert_patch_k_ref[vb]) <= SADDLE_NECK_PATCH_K {
+                seam_cost *= 0.72;
+            }
+            // SAFETY: disjoint `[start..end)` per worker within `0..edge_slots`.
+            unsafe {
+                *dih_out.add(eu) = dih;
+                *conc_out.add(eu) = concave;
+                *seam_out.add(eu) = seam_cost;
+                *border_out.add(eu) = border_cost;
+                *len_out.add(eu) = len;
             }
         }
-    }
+    });
 
     MeshSeamData {
         face_ids,

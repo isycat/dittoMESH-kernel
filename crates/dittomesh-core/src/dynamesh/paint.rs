@@ -235,23 +235,40 @@ pub(super) fn facing(pos: &Positions, nv: usize, quads: &[[u32; 4]], prior: Opti
     }
     drop(fill);
     let mut smooth = face_normal.clone();
+    let mut smooth_next: Vec<[f32; 3]> = Vec::with_capacity(nq);
+    let mut at_vertex: Vec<[f32; 3]> = Vec::with_capacity(nv);
     for _ in 0..8 {
-        let at_vertex: Vec<[f32; 3]> = par_fill(nv, |v| {
-            let mut n = [0.0f32; 3];
-            for &q in &around[first[v] as usize..first[v + 1] as usize] {
-                let a = smooth[q as usize];
-                n = [n[0] + a[0], n[1] + a[1], n[2] + a[2]];
+        let av_p = at_vertex.as_mut_ptr() as usize;
+        let smooth_ref = &smooth;
+        let first_ref = &first;
+        let around_ref = &around;
+        parallel_for(nv, 4096, |beg, end| unsafe {
+            let dst = av_p as *mut [f32; 3];
+            for v in beg..end {
+                let mut n = [0.0f32; 3];
+                for &q in &around_ref[first_ref[v] as usize..first_ref[v + 1] as usize] {
+                    let a = smooth_ref[q as usize];
+                    n = [n[0] + a[0], n[1] + a[1], n[2] + a[2]];
+                }
+                *dst.add(v) = n;
             }
-            n
         });
-        smooth = par_fill(nq, |q| {
-            let mut n = [0.0f32; 3];
-            for &v in &quads[q] {
-                let a = at_vertex[v as usize];
-                n = [n[0] + a[0], n[1] + a[1], n[2] + a[2]];
+        unsafe { at_vertex.set_len(nv); }
+        let sn_p = smooth_next.as_mut_ptr() as usize;
+        let av_ref = &at_vertex;
+        parallel_for(nq, 4096, |beg, end| unsafe {
+            let dst = sn_p as *mut [f32; 3];
+            for q in beg..end {
+                let mut n = [0.0f32; 3];
+                for &v in &quads[q] {
+                    let a = av_ref[v as usize];
+                    n = [n[0] + a[0], n[1] + a[1], n[2] + a[2]];
+                }
+                *dst.add(q) = normalize(n);
             }
-            normalize(n)
         });
+        unsafe { smooth_next.set_len(nq); }
+        std::mem::swap(&mut smooth, &mut smooth_next);
     }
     let toward = |n: [f32; 3], d: usize| n[0] * dirs32[d][0] + n[1] * dirs32[d][1] + n[2] * dirs32[d][2];
     let dir: Vec<u8> = par_fill(nq, |q| {
@@ -476,11 +493,23 @@ pub fn layout(
         let p = pos.at(v);
         [((dot(p, f[1]) * s + origin[0] as f64) * inv_w) as f32, ((dot(p, f[2]) * s + origin[1] as f64) * inv_h) as f32]
     };
-    let per_quad: Vec<[[f32; 2]; 6]> = par_fill(nq, |q| {
-        let c = quads[q].map(|v| uv_of(q, v));
-        [c[0], c[1], c[2], c[0], c[2], c[3]]
+    let mut uv: Vec<[f32; 2]> = Vec::with_capacity(nq * 6);
+    let uv_p = uv.as_mut_ptr() as usize;
+    parallel_for(nq, 4096, |beg, end| unsafe {
+        let dst = uv_p as *mut [f32; 2];
+        for q in beg..end {
+            let c = quads[q].map(|v| uv_of(q, v));
+            let base = q * 6;
+            *dst.add(base) = c[0];
+            *dst.add(base + 1) = c[1];
+            *dst.add(base + 2) = c[2];
+            *dst.add(base + 3) = c[0];
+            *dst.add(base + 4) = c[2];
+            *dst.add(base + 5) = c[3];
+        }
     });
-    let uv = per_quad.into_iter().flatten().collect();
+    // SAFETY: `parallel_for` wrote all `nq * 6` corner UVs.
+    unsafe { uv.set_len(nq * 6); }
     for d in dir.iter_mut() {
         *d += 1;
     }
@@ -1537,19 +1566,20 @@ impl Remap {
         let same = (tw, th) == self.size;
         let reads = (same && (tex.width, tex.height) == self.old_size).then(|| self.reads());
         let cols = tw.div_ceil(1 << TILE_SHIFT);
-        TiledTex::from_pieces(tw, th, blank, |[x0, y0, x1, y1]| {
+        TiledTex::from_tile_buf_opt(tw, th, blank, |[x0, y0, x1, y1], out| {
             // Paint often covers a small part of a texture. Between blank texels, all is blank.
             if reads.is_some_and(|reads| reads[((y0 >> TILE_SHIFT) * cols + (x0 >> TILE_SHIFT)) as usize].iter().all(|&tile| tex.is_unpainted(tile as usize))) {
-                return Texture { width: x1 - x0, height: y1 - y0, data: Vec::new() };
+                return false;
             }
-            let mut out = Texture { width: x1 - x0, height: y1 - y0, data: vec![blank; ((x1 - x0) * (y1 - y0)) as usize] };
             let from_at = |x: usize, y: usize| {
                 if same { self.src.at(x, y) } else { self.src.at((x * w / tw as usize).min(w - 1), (y * h / th as usize).min(h - 1)) }
             };
-            if (y0 as usize..y1 as usize).any(|y| (x0 as usize..x1 as usize).any(|x| !from_at(x, y)[0].is_nan())) {
-                self.fill_piece(tex, weights, nearest, [x0, y0, x1, y1], &mut out.data);
+            if !(y0 as usize..y1 as usize).any(|y| (x0 as usize..x1 as usize).any(|x| !from_at(x, y)[0].is_nan())) {
+                return false;
             }
-            out
+            out.fill(blank);
+            self.fill_piece(tex, weights, nearest, [x0, y0, x1, y1], out);
+            true
         })
     }
 

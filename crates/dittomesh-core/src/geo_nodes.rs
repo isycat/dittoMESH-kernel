@@ -324,6 +324,13 @@ impl GeoNodeGraph {
             .ok_or_else(|| format!("Missing evaluated input node {}", id.0))
     }
 
+    fn cached_mesh_or_empty<'a>(&'a self, id: GeoNodeId, fallback: &'a mut Option<Mesh>) -> Result<&'a Mesh, String> {
+        match self.get_cached(id)? {
+            GeoValue::Mesh(m) => Ok(m),
+            _ => Ok(fallback.get_or_insert_with(|| Mesh::from_parts("Empty", GeometryStore::with_capacity(0, 0), None))),
+        }
+    }
+
     fn exec_node(&self, id: GeoNodeId) -> Result<GeoValue, String> {
         match &self.nodes[id.0 as usize].op {
             GeoNodeOp::ExternalMesh(m) => Ok(GeoValue::Mesh(m.clone())),
@@ -365,13 +372,15 @@ impl GeoNodeGraph {
                 Ok(GeoValue::Mesh(field.to_mesh(*voxel_size)))
             }
             GeoNodeOp::DualMesh { input } => {
-                let src = self.get_cached(*input)?.clone().into_mesh();
-                Ok(GeoValue::Mesh(dual_mesh(&src)))
+                let mut empty = None;
+                let src = self.cached_mesh_or_empty(*input, &mut empty)?;
+                Ok(GeoValue::Mesh(dual_mesh(src)))
             }
             GeoNodeOp::TransferData { source, target, flags, max_distance } => {
-                let src = self.get_cached(*source)?.clone().into_mesh();
+                let mut empty = None;
+                let src = self.cached_mesh_or_empty(*source, &mut empty)?;
                 let mut dst = self.get_cached(*target)?.clone().into_mesh();
-                transfer_mesh_data(&src, &mut dst, DataTransferFlags(*flags), *max_distance);
+                transfer_mesh_data(src, &mut dst, DataTransferFlags(*flags), *max_distance);
                 Ok(GeoValue::Mesh(dst))
             }
             GeoNodeOp::ConvexHull { input } => {
@@ -395,7 +404,8 @@ impl GeoNodeGraph {
                 Ok(GeoValue::Mesh(out))
             }
             GeoNodeOp::MeshToPoints { input } => {
-                let src = self.get_cached(*input)?.clone().into_mesh();
+                let mut empty = None;
+                let src = self.cached_mesh_or_empty(*input, &mut empty)?;
                 let vc = src.geom.vertex_count();
                 let mut pc = PointCloud::default();
                 pc.positions.reserve(vc);
@@ -536,11 +546,21 @@ impl GeoNodeGraph {
             }
             GeoNodeOp::SetPositionOffset { input, offset } => {
                 let mut out = self.get_cached(*input)?.clone().into_mesh();
-                for i in 0..out.geom.vertex_count() {
-                    out.geom.px[i] += offset[0];
-                    out.geom.py[i] += offset[1];
-                    out.geom.pz[i] += offset[2];
-                }
+                let vc = out.geom.vertex_count();
+                let (ox, oy, oz) = (offset[0], offset[1], offset[2]);
+                let px_p = out.geom.px.as_mut_ptr() as usize;
+                let py_p = out.geom.py.as_mut_ptr() as usize;
+                let pz_p = out.geom.pz.as_mut_ptr() as usize;
+                crate::pool::parallel_for(vc, 4096, |start, end| unsafe {
+                    let px = px_p as *mut f32;
+                    let py = py_p as *mut f32;
+                    let pz = pz_p as *mut f32;
+                    for i in start..end {
+                        *px.add(i) += ox;
+                        *py.add(i) += oy;
+                        *pz.add(i) += oz;
+                    }
+                });
                 out.geom.recompute_aabb();
                 Ok(GeoValue::Mesh(out))
             }
@@ -614,7 +634,8 @@ impl GeoNodeGraph {
             }
             GeoNodeOp::Boolean { a, b, op } => {
                 let mut ma = self.get_cached(*a)?.clone().into_mesh();
-                let mb = self.get_cached(*b)?.clone().into_mesh();
+                let mut empty = None;
+                let mb = self.cached_mesh_or_empty(*b, &mut empty)?;
                 let _ = mesh_boolean(
                     &mut ma.geom,
                     &mut ma.topo,
@@ -664,13 +685,15 @@ impl GeoNodeGraph {
                 Ok(GeoValue::Mesh(out))
             }
             GeoNodeOp::DeleteGeometryByAxis { input, axis, min, max, invert } => {
-                let src = self.get_cached(*input)?.clone().into_mesh();
-                Ok(GeoValue::Mesh(delete_tris_by_axis(&src, (*axis).min(2) as usize, *min, *max, *invert)))
+                let mut empty = None;
+                let src = self.cached_mesh_or_empty(*input, &mut empty)?;
+                Ok(GeoValue::Mesh(delete_tris_by_axis(src, (*axis).min(2) as usize, *min, *max, *invert)))
             }
             GeoNodeOp::DistributePointsOnFaces { input, count, min_distance, seed } => {
-                let src = self.get_cached(*input)?.clone().into_mesh();
+                let mut empty = None;
+                let src = self.cached_mesh_or_empty(*input, &mut empty)?;
                 Ok(GeoValue::Points(distribute_points_on_faces(
-                    &src,
+                    src,
                     (*count).min(200_000),
                     min_distance.max(0.0),
                     *seed,
@@ -688,10 +711,11 @@ impl GeoNodeGraph {
                 let GeoValue::Points(pc) = self.get_cached(*points)? else {
                     return Err("InstanceOnPoints expects Points input".to_string());
                 };
-                let inst = self.get_cached(*instance)?.clone().into_mesh();
+                let mut empty = None;
+                let inst = self.cached_mesh_or_empty(*instance, &mut empty)?;
                 Ok(GeoValue::Mesh(realize_instances(
                     pc,
-                    &inst,
+                    inst,
                     *align_to_normal,
                     *scale_min,
                     *scale_max,
@@ -981,12 +1005,20 @@ fn realize_instances(
     if np == 0 || iv == 0 || it == 0 {
         return Mesh::from_parts("RealizedInstances", GeometryStore::with_capacity(0, 0), None);
     }
-    let mut geom = GeometryStore::with_capacity(np * iv, np * it);
+    let total_v = np * iv;
+    let total_t = np * it;
+    let mut geom = GeometryStore::with_capacity(total_v, total_t);
     let mut rng = XorShift64::new(seed as u64 ^ 0x517c_c1b7_2722_0a95);
     let s_lo = scale_min.min(scale_max).max(1e-4);
     let s_hi = scale_max.max(scale_min).max(1e-4);
+
+    struct InstXform {
+        pos: [f32; 3],
+        r: [[f32; 3]; 3],
+        rs: [[f32; 3]; 3],
+    }
+    let mut xforms = Vec::with_capacity(np);
     for pi in 0..np {
-        let base = geom.vertex_count() as u32;
         let pos = pc.positions[pi];
         let s_rand = s_lo + (s_hi - s_lo) * rng.next_f32();
         let sc = [pc.scales[pi][0] * s_rand, pc.scales[pi][1] * s_rand, pc.scales[pi][2] * s_rand];
@@ -1005,30 +1037,93 @@ fn realize_instances(
             [r[1][0] * sc[0], r[1][1] * sc[1], r[1][2] * sc[2]],
             [r[2][0] * sc[0], r[2][1] * sc[1], r[2][2] * sc[2]],
         ];
-        for vi in 0..iv {
-            let x = instance.geom.px[vi];
-            let y = instance.geom.py[vi];
-            let z = instance.geom.pz[vi];
-            let nx = instance.geom.nx[vi];
-            let ny = instance.geom.ny[vi];
-            let nz = instance.geom.nz[vi];
-            let rn = norm3([
-                r[0][0] * nx + r[0][1] * ny + r[0][2] * nz,
-                r[1][0] * nx + r[1][1] * ny + r[1][2] * nz,
-                r[2][0] * nx + r[2][1] * ny + r[2][2] * nz,
-            ]);
-            geom.px.push(rs[0][0] * x + rs[0][1] * y + rs[0][2] * z + pos[0]);
-            geom.py.push(rs[1][0] * x + rs[1][1] * y + rs[1][2] * z + pos[1]);
-            geom.pz.push(rs[2][0] * x + rs[2][1] * y + rs[2][2] * z + pos[2]);
-            geom.nx.push(rn[0]);
-            geom.ny.push(rn[1]);
-            geom.nz.push(rn[2]);
-        }
-        for &idx in &instance.geom.tri_indices {
-            geom.tri_indices.push(idx + base);
-        }
+        xforms.push(InstXform { pos, r, rs });
     }
-    geom.tri_to_face = (0..geom.tri_count() as u32).collect();
+
+    let inst_g = &instance.geom;
+    let px_p = geom.px.as_mut_ptr() as usize;
+    let py_p = geom.py.as_mut_ptr() as usize;
+    let pz_p = geom.pz.as_mut_ptr() as usize;
+    let nx_p = geom.nx.as_mut_ptr() as usize;
+    let ny_p = geom.ny.as_mut_ptr() as usize;
+    let nz_p = geom.nz.as_mut_ptr() as usize;
+    crate::pool::parallel_for(total_v, 4096, |beg, end| unsafe {
+        let px = px_p as *mut f32;
+        let py = py_p as *mut f32;
+        let pz = pz_p as *mut f32;
+        let nx = nx_p as *mut f32;
+        let ny = ny_p as *mut f32;
+        let nz = nz_p as *mut f32;
+        let mut cur = beg;
+        while cur < end {
+            let pi = cur / iv;
+            let v_start = cur - pi * iv;
+            let v_end = iv.min(v_start + (end - cur));
+            let dst_base = pi * iv;
+            let xf = &xforms[pi];
+            let pos = xf.pos;
+            let r = xf.r;
+            let rs = xf.rs;
+            for vi in v_start..v_end {
+                let x = inst_g.px[vi];
+                let y = inst_g.py[vi];
+                let z = inst_g.pz[vi];
+                let inx = inst_g.nx[vi];
+                let iny = inst_g.ny[vi];
+                let inz = inst_g.nz[vi];
+                let rn = norm3([
+                    r[0][0] * inx + r[0][1] * iny + r[0][2] * inz,
+                    r[1][0] * inx + r[1][1] * iny + r[1][2] * inz,
+                    r[2][0] * inx + r[2][1] * iny + r[2][2] * inz,
+                ]);
+                let d = dst_base + vi;
+                *px.add(d) = rs[0][0] * x + rs[0][1] * y + rs[0][2] * z + pos[0];
+                *py.add(d) = rs[1][0] * x + rs[1][1] * y + rs[1][2] * z + pos[1];
+                *pz.add(d) = rs[2][0] * x + rs[2][1] * y + rs[2][2] * z + pos[2];
+                *nx.add(d) = rn[0];
+                *ny.add(d) = rn[1];
+                *nz.add(d) = rn[2];
+            }
+            cur += v_end - v_start;
+        }
+    });
+    unsafe {
+        geom.px.set_len(total_v);
+        geom.py.set_len(total_v);
+        geom.pz.set_len(total_v);
+        geom.nx.set_len(total_v);
+        geom.ny.set_len(total_v);
+        geom.nz.set_len(total_v);
+    }
+
+    let tri_p = geom.tri_indices.as_mut_ptr() as usize;
+    let ttf_p = geom.tri_to_face.as_mut_ptr() as usize;
+    crate::pool::parallel_for(total_t, 4096, |beg, end| unsafe {
+        let tri = tri_p as *mut u32;
+        let ttf = ttf_p as *mut u32;
+        let mut cur = beg;
+        while cur < end {
+            let pi = cur / it;
+            let t_start = cur - pi * it;
+            let t_end = it.min(t_start + (end - cur));
+            let base = (pi * iv) as u32;
+            let dst_t_base = pi * it;
+            for ti in t_start..t_end {
+                let sb = ti * 3;
+                let dt = dst_t_base + ti;
+                let db = dt * 3;
+                *tri.add(db) = inst_g.tri_indices[sb] + base;
+                *tri.add(db + 1) = inst_g.tri_indices[sb + 1] + base;
+                *tri.add(db + 2) = inst_g.tri_indices[sb + 2] + base;
+                *ttf.add(dt) = dt as u32;
+            }
+            cur += t_end - t_start;
+        }
+    });
+    unsafe {
+        geom.tri_indices.set_len(total_t * 3);
+        geom.tri_to_face.set_len(total_t);
+    }
     geom.recompute_aabb();
     Mesh::from_parts("RealizedInstances", geom, None)
 }

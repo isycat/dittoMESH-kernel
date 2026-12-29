@@ -80,7 +80,15 @@ impl PackedPbrMaps {
         if count == 0 || !fits(Some(base)) || !fits(aorm) || !fits(emissive) {
             return None;
         }
-        let copy = |map: &[i32]| map.iter().map(|&px| px as u32).collect::<Vec<u32>>();
+        let copy = |map: &[i32]| -> Vec<u32> {
+            let mut out = Vec::with_capacity(map.len());
+            // SAFETY: `i32` and `u32` have identical size and alignment; copying raw bits matches `px as u32`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(map.as_ptr().cast::<u32>(), out.as_mut_ptr(), map.len());
+                out.set_len(map.len());
+            }
+            out
+        };
         let (emissive, glow) = emissive.map_or((Vec::new(), 1.0), |map| even_glow(copy(map)));
         Some(Self {
             width,
@@ -99,26 +107,110 @@ impl PackedPbrMaps {
             return None;
         }
         let bumpy = normal.iter().any(|&px| px as u32 & 0x00FF_FFFF != FLAT_NORMAL);
-        self.normal = if bumpy { normal.iter().map(|&px| px as u32).collect() } else { Vec::new() };
+        self.normal = if bumpy {
+            let mut out = Vec::with_capacity(normal.len());
+            // SAFETY: `i32` and `u32` have identical size and alignment.
+            unsafe {
+                std::ptr::copy_nonoverlapping(normal.as_ptr().cast::<u32>(), out.as_mut_ptr(), normal.len());
+                out.set_len(normal.len());
+            }
+            out
+        } else {
+            Vec::new()
+        };
         Some(self)
     }
 
     pub fn to_pbr(&self) -> PbrTextureSet {
-        let mut set = PbrTextureSet::new(self.width, self.height);
+        let n = self.base.len();
+        let uninit_tex = || -> Tex2D {
+            let mut data = Vec::with_capacity(n);
+            // SAFETY: `[f32; 4]` is `Copy`; `parallel_for` below writes every index `0..n`.
+            unsafe { data.set_len(n) };
+            Tex2D { width: self.width, height: self.height, data }
+        };
+        let mut base_color = uninit_tex();
+        let mut metallic = uninit_tex();
+        let mut roughness = uninit_tex();
+        let mut height = uninit_tex();
+        let mut normal = uninit_tex();
+        let mut ao = uninit_tex();
+        let mut emissive = uninit_tex();
+
         let lut = srgb_to_linear();
-        for i in 0..self.base.len() {
-            let texel = expand([self.base_with(lut, i), self.aorm_at(i), self.emissive_at(i)]);
-            set.base_color.data[i] = texel.base_color;
-            set.metallic.data[i] = texel.metallic;
-            set.roughness.data[i] = texel.roughness;
-            set.height.data[i] = texel.height;
-            set.ao.data[i] = texel.ao;
-            set.emissive.data[i] = texel.emissive;
+        let base_src = &self.base;
+        let aorm_src = &self.aorm;
+        let emis_src = &self.emissive;
+        let norm_src = &self.normal;
+        let glow = self.glow;
+        let has_aorm = aorm_src.len() >= n;
+        let has_emis = emis_src.len() >= n;
+        let has_norm = norm_src.len() >= n;
+
+        let p_bc = base_color.data.as_mut_ptr() as usize;
+        let p_met = metallic.data.as_mut_ptr() as usize;
+        let p_rgh = roughness.data.as_mut_ptr() as usize;
+        let p_hgt = height.data.as_mut_ptr() as usize;
+        let p_nrm = normal.data.as_mut_ptr() as usize;
+        let p_ao = ao.data.as_mut_ptr() as usize;
+        let p_ems = emissive.data.as_mut_ptr() as usize;
+
+        crate::pool::parallel_for(n, 4096, |beg, end| unsafe {
+            let d_bc = p_bc as *mut [f32; 4];
+            let d_met = p_met as *mut [f32; 4];
+            let d_rgh = p_rgh as *mut [f32; 4];
+            let d_hgt = p_hgt as *mut [f32; 4];
+            let d_nrm = p_nrm as *mut [f32; 4];
+            let d_ao = p_ao as *mut [f32; 4];
+            let d_ems = p_ems as *mut [f32; 4];
+            for i in beg..end {
+                let bpx = base_src[i];
+                *d_bc.add(i) = [
+                    lut[(bpx >> 16 & 0xFF) as usize],
+                    lut[(bpx >> 8 & 0xFF) as usize],
+                    lut[(bpx & 0xFF) as usize],
+                    1.0,
+                ];
+                if has_aorm {
+                    let apx = aorm_src[i];
+                    let a = byte(apx >> 16);
+                    let r = byte(apx >> 8);
+                    let m = byte(apx);
+                    let h = byte(apx >> 24);
+                    *d_ao.add(i) = [a, a, a, 1.0];
+                    *d_rgh.add(i) = [r, r, r, 1.0];
+                    *d_met.add(i) = [m, m, m, 1.0];
+                    *d_hgt.add(i) = [h, h, h, 1.0];
+                } else {
+                    *d_ao.add(i) = [1.0, 1.0, 1.0, 1.0];
+                    *d_rgh.add(i) = [0.5, 0.5, 0.5, 1.0];
+                    *d_met.add(i) = [0.0, 0.0, 0.0, 1.0];
+                    *d_hgt.add(i) = [0.5, 0.5, 0.5, 1.0];
+                }
+                if has_emis {
+                    let epx = emis_src[i];
+                    *d_ems.add(i) = [byte(epx >> 16) * glow, byte(epx >> 8) * glow, byte(epx) * glow, 1.0];
+                } else {
+                    *d_ems.add(i) = PbrTextureSet::DEFAULT_EMISSIVE;
+                }
+                if has_norm {
+                    let npx = norm_src[i];
+                    *d_nrm.add(i) = [byte(npx >> 16), byte(npx >> 8), byte(npx), 1.0];
+                } else {
+                    *d_nrm.add(i) = PbrTextureSet::DEFAULT_NORMAL;
+                }
+            }
+        });
+        PbrTextureSet {
+            base_color,
+            metallic,
+            roughness,
+            height,
+            normal,
+            ao,
+            emissive,
+            custom: std::collections::BTreeMap::new(),
         }
-        if !self.normal.is_empty() {
-            set.normal = Tex2D { width: self.width, height: self.height, data: (0..self.normal.len()).map(|i| self.normal_at(i)).collect() };
-        }
-        set
     }
 
     #[inline]
@@ -174,6 +266,34 @@ impl PackedPbrMaps {
         a + (b - a) * ty
     }
 
+    /// [`Self::sample_gray`] for a run of texels, vectorized across `SPAN` lanes.
+    pub(crate) fn sample_gray_lanes(&self, plane: &[u32], read: fn(u32) -> f32, u: &Lane, v: &Lane, len: usize, out: &mut Lane) {
+        let n = len.min(SPAN);
+        let (left, right, tx) = neighbor_lanes(u, self.width, n);
+        let (top, bottom, ty) = neighbor_lanes(v, self.height, n);
+        let exact = tx[..n].iter().chain(&ty[..n]).fold(true, |exact, &t| exact & (t == 0.0));
+        let stride = self.width as usize;
+        if exact {
+            for s in 0..n {
+                out[s] = read(plane[top[s] as usize * stride + left[s] as usize]);
+            }
+            return;
+        }
+        for s in 0..n {
+            let upper = top[s] as usize * stride;
+            let lower = bottom[s] as usize * stride;
+            let l = left[s] as usize;
+            let r = right[s] as usize;
+            let c00 = read(plane[upper + l]);
+            let c10 = read(plane[upper + r]);
+            let c01 = read(plane[lower + l]);
+            let c11 = read(plane[lower + r]);
+            let a = c00 + (c10 - c00) * tx[s];
+            let b = c01 + (c11 - c01) * tx[s];
+            out[s] = a + (b - a) * ty[s];
+        }
+    }
+
     /// Bilinear and wrapping, like [`Tex2D::sample_wrap`].
     #[inline]
     fn sample_wrap(&self, u: f32, v: f32) -> [[f32; 4]; 3] {
@@ -194,8 +314,8 @@ impl PackedPbrMaps {
         ]
     }
 
-    /// [`Self::sample_wrap`] for a run of texels, with the same results.
-    fn sample_lanes(&self, u: &Lane, v: &Lane, len: usize, out: &mut [&mut Lane; 10]) {
+    /// [`Self::sample_wrap`] for a run of texels, with the same results (including normals when present).
+    fn sample_lanes(&self, u: &Lane, v: &Lane, len: usize, out: &mut [&mut Lane; 10], normal: Option<[&mut Lane; 3]>) {
         let n = len.min(SPAN);
         let (left, right, tx) = neighbor_lanes(u, self.width, n);
         let (top, bottom, ty) = neighbor_lanes(v, self.height, n);
@@ -235,6 +355,16 @@ impl PackedPbrMaps {
                     er[s] = byte(px >> 16) * glow;
                     eg[s] = byte(px >> 8) * glow;
                     eb[s] = byte(px) * glow;
+                }
+            }
+            if let Some([nx, ny, nz]) = normal {
+                if !self.normal.is_empty() {
+                    for s in 0..n {
+                        let px = self.normal[tap00[s]];
+                        nx[s] = byte(px >> 16);
+                        ny[s] = byte(px >> 8);
+                        nz[s] = byte(px);
+                    }
                 }
             }
             return;
@@ -294,6 +424,11 @@ impl PackedPbrMaps {
         } else {
             let glow = self.glow;
             lay_bilerp(&self.emissive, taps, &tx, &ty, n, &mut [(er, 16), (eg, 8), (eb, 0)], |v| byte(v) * glow);
+        }
+        if let Some([nx, ny, nz]) = normal {
+            if !self.normal.is_empty() {
+                lay_bilerp(&self.normal, taps, &tx, &ty, n, &mut [(nx, 16), (ny, 8), (nz, 0)], byte);
+            }
         }
     }
 }
@@ -673,14 +808,33 @@ impl FillSampler<'_> {
         let place = &self.place;
         let edge_blend = place.edge_blend;
         let (tw, th) = place.tile;
-        let tile_y = y % th;
+        let tile_y = if th.is_power_of_two() { y & (th - 1) } else { y % th };
         let (mut u, mut v) = ([0.0; SPAN], [0.0; SPAN]);
-        for s in 0..len {
-            (u[s], v[s]) = place.projected(y * place.width + x0 + s).unwrap_or_else(|| place.centre((x0 + s) % tw, tile_y));
+        if place.projection == ProjectionMode::Uv {
+            let inv_tw = 1.0 / tw as f32;
+            let cv = (tile_y as f32 + 0.5) * (1.0 / th as f32);
+            if tw.is_power_of_two() {
+                let mask = tw - 1;
+                for s in 0..len {
+                    u[s] = (((x0 + s) & mask) as f32 + 0.5) * inv_tw;
+                    v[s] = cv;
+                }
+            } else {
+                for s in 0..len {
+                    u[s] = (((x0 + s) % tw) as f32 + 0.5) * inv_tw;
+                    v[s] = cv;
+                }
+            }
+        } else {
+            let row_base = y * place.width + x0;
+            for s in 0..len {
+                (u[s], v[s]) = place.projected(row_base + s).unwrap_or_else(|| place.centre((x0 + s) % tw, tile_y));
+            }
         }
-        for s in 0..SPAN {
+        for s in 0..len {
             (u[s], v[s]) = place.transform(u[s], v[s]);
         }
+        let has_normal = !maps.normal.is_empty();
         if edge_blend > 1e-4 && (0..len).any(|s| near_edge(u[s], edge_blend) | near_edge(v[s], edge_blend)) {
             for s in 0..len {
                 let [[r, g, b, _], aorm, [er, eg, eb, _]] = sample_seamless(u[s], v[s], edge_blend, |u, v| maps.sample_wrap(u, v));
@@ -688,16 +842,18 @@ impl FillSampler<'_> {
                     lane[s] = value;
                 }
             }
+            if has_normal {
+                for s in 0..len {
+                    let texel = maps.sample_normal(u[s], v[s], edge_blend);
+                    (normal[0][s], normal[1][s], normal[2][s]) = (texel[0], texel[1], texel[2]);
+                }
+            }
         } else {
-            maps.sample_lanes(&u, &v, len, &mut out);
+            maps.sample_lanes(&u, &v, len, &mut out, has_normal.then_some(normal));
         }
         for (lane, glow) in out[7..].iter_mut().zip(self.emissive) {
-            lane.iter_mut().for_each(|value| *value += glow);
-        }
-        if !maps.normal.is_empty() {
-            for s in 0..len {
-                let texel = maps.sample_normal(u[s], v[s], edge_blend);
-                (normal[0][s], normal[1][s], normal[2][s]) = (texel[0], texel[1], texel[2]);
+            if glow != 0.0 {
+                lane[..len].iter_mut().for_each(|value| *value += glow);
             }
         }
     }

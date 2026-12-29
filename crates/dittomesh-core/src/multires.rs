@@ -69,26 +69,37 @@ impl MultiresLevel {
     fn shape(&self) -> GeometryStore {
         let vc = self.base_px.len();
         let mut geom = GeometryStore::with_capacity(vc, self.tri_indices.len() / 3);
-        geom.px.resize(vc, 0.0);
-        geom.py.resize(vc, 0.0);
-        geom.pz.resize(vc, 0.0);
-        geom.nx.resize(vc, 0.0);
-        geom.ny.resize(vc, 1.0);
-        geom.nz.resize(vc, 0.0);
         let px_p = geom.px.as_mut_ptr() as usize;
         let py_p = geom.py.as_mut_ptr() as usize;
         let pz_p = geom.pz.as_mut_ptr() as usize;
+        let nx_p = geom.nx.as_mut_ptr() as usize;
+        let ny_p = geom.ny.as_mut_ptr() as usize;
+        let nz_p = geom.nz.as_mut_ptr() as usize;
         parallel_for(vc, 4096, |beg, end| unsafe {
             let px = px_p as *mut f32;
             let py = py_p as *mut f32;
             let pz = pz_p as *mut f32;
+            let nx = nx_p as *mut f32;
+            let ny = ny_p as *mut f32;
+            let nz = nz_p as *mut f32;
             for v in beg..end {
                 let p = MultiresStack::eval_world_pos(self, v);
                 *px.add(v) = p[0];
                 *py.add(v) = p[1];
                 *pz.add(v) = p[2];
+                *nx.add(v) = 0.0;
+                *ny.add(v) = 1.0;
+                *nz.add(v) = 0.0;
             }
         });
+        unsafe {
+            geom.px.set_len(vc);
+            geom.py.set_len(vc);
+            geom.pz.set_len(vc);
+            geom.nx.set_len(vc);
+            geom.ny.set_len(vc);
+            geom.nz.set_len(vc);
+        }
         geom.recompute_aabb();
         geom
     }
@@ -104,9 +115,9 @@ impl MultiresLevel {
     /// The displacements that give this level the positions of `geom`.
     pub(crate) fn detail_of(&self, geom: &GeometryStore) -> [Vec<f32>; 3] {
         let vc = geom.vertex_count();
-        let mut dt = vec![0.0f32; vc];
-        let mut db = vec![0.0f32; vc];
-        let mut dn = vec![0.0f32; vc];
+        let mut dt: Vec<f32> = Vec::with_capacity(vc);
+        let mut db: Vec<f32> = Vec::with_capacity(vc);
+        let mut dn: Vec<f32> = Vec::with_capacity(vc);
         let dt_p = dt.as_mut_ptr() as usize;
         let db_p = db.as_mut_ptr() as usize;
         let dn_p = dn.as_mut_ptr() as usize;
@@ -124,6 +135,11 @@ impl MultiresLevel {
                 *out_n.add(v) = mx * n[0] + my * n[1] + mz * n[2];
             }
         });
+        unsafe {
+            dt.set_len(vc);
+            db.set_len(vc);
+            dn.set_len(vc);
+        }
         [dt, db, dn]
     }
 

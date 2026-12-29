@@ -332,7 +332,7 @@ fn a_tip_keeps_its_shape_on_every_side_of_a_cube() {
     }
     let spot = |i: u32| (i as f32 / 63.0 - 0.5).powi(2);
     let tip = (0..64 * 64).map(|i| if spot(i % 64) + spot(i / 64) < 0.01 { 1.0 } else { 0.0 }).collect();
-    let tip = crate::sculpt_b5_ext::BrushTextureStamp::new(64, 64, tip);
+    let tip = std::sync::Arc::new(crate::sculpt_b5_ext::BrushTextureStamp::new(64, 64, tip));
     let texels = |at: [f32; 3]| {
         let mut stack = MaterialLayerStack::new(512, 512);
         let layer = stack.add_paint_layer("Paint");
@@ -356,7 +356,7 @@ fn a_tip_keeps_its_shape_on_every_side_of_a_cube() {
 fn a_tip_can_follow_the_path_and_its_copies_mirror_it() {
     let (mesh, _) = plane(64);
     let line = (0..64 * 64).map(|i| if (i % 64u32).abs_diff(32) < 4 { 1.0 } else { 0.0 }).collect();
-    let line = crate::sculpt_b5_ext::BrushTextureStamp::new(64, 64, line);
+    let line = std::sync::Arc::new(crate::sculpt_b5_ext::BrushTextureStamp::new(64, 64, line));
     let normal = [mesh.geom.nx[0], mesh.geom.ny[0], mesh.geom.nz[0]];
     let flat: Vec<usize> = (0..3).filter(|&k| normal[k].abs() < 0.5).collect();
     let across = [SymmetryFlags::X, SymmetryFlags::Y, SymmetryFlags::Z][flat[0]];

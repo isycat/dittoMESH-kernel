@@ -230,15 +230,27 @@ impl Room {
     fn of(covered: &[u64], (w, h): (i32, i32)) -> Self {
         let words = w as usize / 64;
         let (cw, ch) = (w as usize / CELL, h as usize / CELL);
-        let rows: Vec<Vec<bool>> = par_fill(ch, |cy| {
-            let mut row = Vec::with_capacity(cw);
-            for word in 0..words {
-                let bits = (cy * CELL..(cy + 1) * CELL).fold(0, |all, y| all | covered[y * words + word]);
-                row.extend(bits.to_le_bytes().map(|b| b != 0));
+        let total = cw * ch;
+        let mut taken: Vec<bool> = Vec::with_capacity(total);
+        // SAFETY: every row `0..ch` (all `cw * ch` elements) is initialized below before read.
+        unsafe { taken.set_len(total) };
+        let dst_ptr = SendPtr(taken.as_mut_ptr());
+        parallel_for(ch, 16, |y_start, y_end| {
+            let dst_ptr = dst_ptr;
+            for cy in y_start..y_end {
+                // SAFETY: each chunk owns disjoint rows `cy * cw .. (cy + 1) * cw`.
+                let row = unsafe { std::slice::from_raw_parts_mut(dst_ptr.0.add(cy * cw), cw) };
+                for word in 0..words {
+                    let bits = (cy * CELL..(cy + 1) * CELL).fold(0, |all, y| all | covered[y * words + word]);
+                    let bytes = bits.to_le_bytes();
+                    let base = word * 8;
+                    for k in 0..8 {
+                        row[base + k] = bytes[k] != 0;
+                    }
+                }
             }
-            row
         });
-        Self { w: cw, h: ch, taken: rows.concat() }
+        Self { w: cw, h: ch, taken }
     }
 
     /// The first free place for a box of texels, which it then takes.

@@ -107,24 +107,34 @@ impl Follower<'_> {
 
     /// Halves the edge towards the larger change of UV. Where the UVs are whole the change shrinks
     /// away, at a seam it stays.
-    fn cut(&self, a: u32, b: u32, in_uvs: f64, at: &Positions, grid: &Grid) -> Option<Cut> {
+    fn cut(
+        &self,
+        a: u32,
+        b: u32,
+        in_uvs: f64,
+        at: &Positions,
+        grid: &Grid,
+        near_ids: &mut Vec<u32>,
+        near: &mut Vec<(u32, [[f64; 3]; 3])>,
+    ) -> Option<Cut> {
         let (pa, pb) = (at.at(a), at.at(b));
         let [lo, hi] = cells_around(&[pa, pb, pa, pb], grid.cell);
-        let mut near: Vec<u32> = Vec::new();
+        near_ids.clear();
         for x in lo[0]..=hi[0] {
             for y in lo[1]..=hi[1] {
                 for z in lo[2]..=hi[2] {
-                    near.extend_from_slice(grid.at(cell_key([x, y, z])));
+                    near_ids.extend_from_slice(grid.at(cell_key([x, y, z])));
                 }
             }
         }
-        near.sort_unstable();
-        near.dedup();
-        let near: Vec<(u32, [[f64; 3]; 3])> = near.into_iter().map(|t| (t, self.triangle(t))).collect();
+        near_ids.sort_unstable();
+        near_ids.dedup();
+        near.clear();
+        near.extend(near_ids.iter().map(|&t| (t, self.triangle(t))));
         let uv_at = |s: f64| {
             let p: [f64; 3] = std::array::from_fn(|n| pa[n] + (pb[n] - pa[n]) * s);
             let mut best = (f64::MAX, 0, [0.0; 3]);
-            for (t, corners) in &near {
+            for (t, corners) in near.iter() {
                 let (q, weights) = closest_on_triangle(p, corners);
                 let d: f64 = (0..3).map(|n| (q[n] - p[n]) * (q[n] - p[n])).sum();
                 if d < best.0 {
@@ -186,9 +196,19 @@ impl Follower<'_> {
             }
         }
         let grid = Grid::build(&self.old, cell, Some(&wanted), None);
-        par_fill(edges.len(), |e| {
-            let (a, b, in_uvs) = edges[e];
-            self.cut(a, b, in_uvs, &at, &grid)
+        const CUT_CHUNK: usize = 64;
+        par_fill(edges.len().div_ceil(CUT_CHUNK), |chunk| {
+            let start = chunk * CUT_CHUNK;
+            let end = (start + CUT_CHUNK).min(edges.len());
+            let mut near_ids = Vec::new();
+            let mut near = Vec::new();
+            let mut out = Vec::new();
+            for &(a, b, in_uvs) in &edges[start..end] {
+                if let Some(c) = self.cut(a, b, in_uvs, &at, &grid, &mut near_ids, &mut near) {
+                    out.push(c);
+                }
+            }
+            out
         })
         .into_iter()
         .flatten()

@@ -90,9 +90,18 @@ impl Accessors<'_> {
             }
         };
         let part = |value: f32| if fraction { (value * scale).max(-1.0) } else { value };
-        let mut out = Vec::with_capacity(count * components);
+        let mut out: Vec<f32> = Vec::with_capacity(count * components);
         if kind == 5126 && step == components * 4 {
             let total = count * components;
+            #[cfg(target_endian = "little")]
+            {
+                // SAFETY: `out` has capacity `total`, `bytes` has at least `total * 4` bytes, and `f32` is little-endian.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), out.as_mut_ptr().cast::<u8>(), total * 4);
+                    out.set_len(total);
+                }
+            }
+            #[cfg(not(target_endian = "little"))]
             for b in bytes[..total * 4].chunks_exact(4) {
                 out.push(f32::from_le_bytes([b[0], b[1], b[2], b[3]]));
             }
@@ -130,12 +139,23 @@ impl Accessors<'_> {
             return Err("truncated index accessor".into());
         }
         let total = count * components;
-        let mut out = Vec::with_capacity(total);
+        let mut out: Vec<u32> = Vec::with_capacity(total);
         if step == components * size {
             match kind {
                 5121 => out.extend(bytes[..total].iter().map(|&b| u32::from(b))),
                 5123 => out.extend(bytes[..total * 2].chunks_exact(2).map(|b| u32::from(u16::from_le_bytes([b[0], b[1]])))),
-                _ => out.extend(bytes[..total * 4].chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))),
+                _ => {
+                    #[cfg(target_endian = "little")]
+                    {
+                        // SAFETY: `out` has capacity `total`, `bytes` has at least `total * 4` bytes, and `u32` is little-endian.
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(bytes.as_ptr(), out.as_mut_ptr().cast::<u8>(), total * 4);
+                            out.set_len(total);
+                        }
+                    }
+                    #[cfg(not(target_endian = "little"))]
+                    out.extend(bytes[..total * 4].chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])));
+                }
             }
             return Ok(out);
         }
@@ -353,17 +373,46 @@ fn blend(matrices: &[Mat4], joints: [u16; 4], weights: [f32; 4]) -> Option<Mat4>
     (total > 0.0).then(|| sum.map(|v| v / total))
 }
 
+/// Precomputed cofactor matrix for transforming normals by a fixed `Mat4`.
+pub(super) struct NormalMat {
+    cx: [f64; 3],
+    cy: [f64; 3],
+    cz: [f64; 3],
+    side: f64,
+}
+
+impl NormalMat {
+    #[inline]
+    pub(super) fn from_mat4(m: &Mat4) -> Self {
+        let col = |c: usize| [m[c * 4], m[c * 4 + 1], m[c * 4 + 2]];
+        let cross = |a: [f64; 3], b: [f64; 3]| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+        Self {
+            cx: cross(col(1), col(2)),
+            cy: cross(col(2), col(0)),
+            cz: cross(col(0), col(1)),
+            side: mat4_det3(m).signum(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn apply(&self, n: [f32; 3]) -> [f32; 3] {
+        let [x, y, z] = n.map(f64::from);
+        let ox = (self.cx[0] * x + self.cy[0] * y + self.cz[0] * z) * self.side;
+        let oy = (self.cx[1] * x + self.cy[1] * y + self.cz[1] * z) * self.side;
+        let oz = (self.cx[2] * x + self.cy[2] * y + self.cz[2] * z) * self.side;
+        let length = (ox * ox + oy * oy + oz * oz).sqrt();
+        if length > 0.0 {
+            let inv = 1.0 / length;
+            [(ox * inv) as f32, (oy * inv) as f32, (oz * inv) as f32]
+        } else {
+            n
+        }
+    }
+}
+
 /// A normal after `m`, whatever `m` does to its length.
 pub(super) fn mat4_normal(m: &Mat4, n: [f32; 3]) -> [f32; 3] {
-    let [x, y, z] = n.map(f64::from);
-    let side = mat4_det3(m).signum();
-    // The columns of the cofactor matrix are the cross products of the other two columns.
-    let col = |c: usize| [m[c * 4], m[c * 4 + 1], m[c * 4 + 2]];
-    let cross = |a: [f64; 3], b: [f64; 3]| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
-    let (cx, cy, cz) = (cross(col(1), col(2)), cross(col(2), col(0)), cross(col(0), col(1)));
-    let out: [f64; 3] = std::array::from_fn(|k| (cx[k] * x + cy[k] * y + cz[k] * z) * side);
-    let length = out.iter().map(|v| v * v).sum::<f64>().sqrt();
-    if length > 0.0 { out.map(|v| (v / length) as f32) } else { n }
+    NormalMat::from_mat4(m).apply(n)
 }
 
 /// All meshes of the scene as one, with a material slot per face.
@@ -485,9 +534,26 @@ impl Parts {
             }
             _ => {
                 if place != mat4_identity() {
-                    for v in 0..count {
-                        move_vertex(&place, v, &mut positions, normals.as_deref_mut());
-                    }
+                    let nmat = normals.as_ref().map(|_| NormalMat::from_mat4(&place));
+                    let p_ptr = positions.as_mut_ptr() as usize;
+                    let n_ptr = normals.as_deref_mut().map_or(0usize, |n| n.as_mut_ptr() as usize);
+                    crate::pool::parallel_for(count, 4096, |beg, end| unsafe {
+                        let p_base = p_ptr as *mut f32;
+                        let n_base = n_ptr as *mut f32;
+                        for v in beg..end {
+                            let off = v * 3;
+                            let moved = mat4_point(&place, [f64::from(*p_base.add(off)), f64::from(*p_base.add(off + 1)), f64::from(*p_base.add(off + 2))]);
+                            *p_base.add(off) = moved[0];
+                            *p_base.add(off + 1) = moved[1];
+                            *p_base.add(off + 2) = moved[2];
+                            if let Some(ref nm) = nmat {
+                                let turned = nm.apply([*n_base.add(off), *n_base.add(off + 1), *n_base.add(off + 2)]);
+                                *n_base.add(off) = turned[0];
+                                *n_base.add(off + 1) = turned[1];
+                                *n_base.add(off + 2) = turned[2];
+                            }
+                        }
+                    });
                     if mat4_det3(&place) < 0.0 {
                         indices.chunks_exact_mut(3).for_each(|t| t.swap(1, 2));
                     }

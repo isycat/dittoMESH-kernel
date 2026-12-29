@@ -18,6 +18,14 @@ pub const NONE: u32 = u32::MAX;
 const EMPTY_KEY: u64 = u64::MAX;
 const TOMB_KEY: u64 = u64::MAX - 1;
 
+#[inline]
+pub(self) fn uninit_vec<T: Copy>(len: usize) -> Vec<T> {
+    let mut v = Vec::with_capacity(len);
+    // SAFETY: `T: Copy`; callers initialize every element before reading.
+    unsafe { v.set_len(len) };
+    v
+}
+
 /// Flat open-addressed u64 -> u32 edge table (5-8x faster than `std::collections::HashMap`).
 #[derive(Debug, Clone, Default)]
 pub(crate) struct EdgeTable {
@@ -40,18 +48,6 @@ impl EdgeTable {
     fn pack(a: u32, b: u32) -> u64 {
         let (lo, hi) = if a < b { (a, b) } else { (b, a) };
         ((lo as u64) << 32) | (hi as u64)
-    }
-
-    fn reserve(&mut self, expected: usize) {
-        let needed = (expected * 2).next_power_of_two().max(16);
-        if needed > self.keys.len() {
-            self.rehash(needed);
-        }
-    }
-
-    fn clear(&mut self) {
-        self.keys.fill(EMPTY_KEY);
-        self.used = 0;
     }
 
     fn rehash(&mut self, new_cap: usize) {
@@ -272,13 +268,6 @@ impl HalfEdgeMesh {
 
         // Large meshes (100K-4M+): parallel uninit-vec fill (all cores fault pages in parallel, zero serial memset!)
         // + zero-HashMap parallel bucket-sorted edge pairing!
-        #[inline]
-        fn uninit_vec<T: Copy>(len: usize) -> Vec<T> {
-            let mut v = Vec::with_capacity(len);
-            unsafe { v.set_len(len); }
-            v
-        }
-
         let mut he_origin = uninit_vec::<u32>(he_count);
         let mut he_next = uninit_vec::<u32>(he_count);
         let mut he_prev = uninit_vec::<u32>(he_count);
@@ -885,31 +874,51 @@ impl HalfEdgeMesh {
         geom: &GeometryStore,
     ) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
         let fc = self.face_first_he.len();
-        let mut cx = vec![0.0f32; fc];
-        let mut cy = vec![0.0f32; fc];
-        let mut cz = vec![0.0f32; fc];
-        let mut nx = vec![0.0f32; fc];
-        let mut ny = vec![0.0f32; fc];
-        let mut nz = vec![0.0f32; fc];
-        if fc > 0 && !geom.px.is_empty() && !self.he_origin.is_empty() {
-            unsafe {
-                dm_zig_topo_face_centroids_normals(
-                    geom.px.as_ptr(),
-                    geom.py.as_ptr(),
-                    geom.pz.as_ptr(),
-                    self.face_first_he.as_ptr(),
-                    self.he_origin.as_ptr(),
-                    self.he_next.as_ptr(),
-                    fc,
-                    cx.as_mut_ptr(),
-                    cy.as_mut_ptr(),
-                    cz.as_mut_ptr(),
-                    nx.as_mut_ptr(),
-                    ny.as_mut_ptr(),
-                    nz.as_mut_ptr(),
-                );
-            }
+        if fc == 0 || geom.px.is_empty() || self.he_origin.is_empty() {
+            return (
+                vec![0.0f32; fc],
+                vec![0.0f32; fc],
+                vec![0.0f32; fc],
+                vec![0.0f32; fc],
+                vec![0.0f32; fc],
+                vec![0.0f32; fc],
+            );
         }
+        let mut cx = uninit_vec::<f32>(fc);
+        let mut cy = uninit_vec::<f32>(fc);
+        let mut cz = uninit_vec::<f32>(fc);
+        let mut nx = uninit_vec::<f32>(fc);
+        let mut ny = uninit_vec::<f32>(fc);
+        let mut nz = uninit_vec::<f32>(fc);
+        let px_p = geom.px.as_ptr() as usize;
+        let py_p = geom.py.as_ptr() as usize;
+        let pz_p = geom.pz.as_ptr() as usize;
+        let ff_p = self.face_first_he.as_ptr() as usize;
+        let ho_p = self.he_origin.as_ptr() as usize;
+        let hn_p = self.he_next.as_ptr() as usize;
+        let cx_p = cx.as_mut_ptr() as usize;
+        let cy_p = cy.as_mut_ptr() as usize;
+        let cz_p = cz.as_mut_ptr() as usize;
+        let nx_p = nx.as_mut_ptr() as usize;
+        let ny_p = ny.as_mut_ptr() as usize;
+        let nz_p = nz.as_mut_ptr() as usize;
+        parallel_for(fc, 4096, |s, e| unsafe {
+            dm_zig_topo_face_centroids_normals(
+                px_p as *const f32,
+                py_p as *const f32,
+                pz_p as *const f32,
+                (ff_p as *const u32).add(s),
+                ho_p as *const u32,
+                hn_p as *const u32,
+                e - s,
+                (cx_p as *mut f32).add(s),
+                (cy_p as *mut f32).add(s),
+                (cz_p as *mut f32).add(s),
+                (nx_p as *mut f32).add(s),
+                (ny_p as *mut f32).add(s),
+                (nz_p as *mut f32).add(s),
+            );
+        });
         (cx, cy, cz, nx, ny, nz)
     }
 
@@ -938,10 +947,13 @@ impl HalfEdgeMesh {
                         if k < 3 {
                             continue;
                         }
-                        let normal = [fnx[fi], fny[fi], fnz[fi]];
-                        if k > 4 {
+                        if k == 3 {
+                            tris.extend_from_slice(&poly);
+                        } else if k > 4 {
+                            let normal = [fnx[fi], fny[fi], fnz[fi]];
                             triangulate_ngon_orthonormal(geom, &poly, normal, &mut tris);
                         } else {
+                            let normal = [fnx[fi], fny[fi], fnz[fi]];
                             scratch_ring.resize(k, 0);
                             let mut cut = [0u32; 6];
                             let count = unsafe {
@@ -976,36 +988,61 @@ impl HalfEdgeMesh {
         geom.invalidate_adjacency();
     }
 
-    /// Updates all vertex indices after a vertex permutation (`old_to_new`), rebuilding `edge_map`.
+    /// Updates all vertex indices after a vertex permutation (`old_to_new`), rebuilding `edge_map` if populated.
     pub fn permute_vertices(&mut self, old_to_new: &[u32]) {
-        for v in &mut self.he_origin {
-            if *v != NONE {
-                *v = old_to_new[*v as usize];
+        let he_len = self.he_origin.len();
+        let he_p = self.he_origin.as_mut_ptr() as usize;
+        parallel_for(he_len, 32768, |s, e| unsafe {
+            let p = he_p as *mut u32;
+            for i in s..e {
+                let v = *p.add(i);
+                if v != NONE {
+                    *p.add(i) = old_to_new[v as usize];
+                }
             }
-        }
+        });
+
         let mut new_vert_he = vec![NONE; self.vert_count];
-        let mut new_vert_alive = BitSet::new(self.vert_count);
-        for (old_v, &new_v) in old_to_new.iter().enumerate() {
-            new_vert_he[new_v as usize] = self.vert_he[old_v];
-            if self.vert_alive.get(old_v) {
-                new_vert_alive.set(new_v as usize, true);
+        let all_alive = self.vert_alive.count_ones() == self.vert_count && old_to_new.len() == self.vert_count;
+        if all_alive {
+            for (old_v, &new_v) in old_to_new.iter().enumerate() {
+                new_vert_he[new_v as usize] = self.vert_he[old_v];
             }
+            self.vert_alive = BitSet::filled(self.vert_count, true);
+        } else {
+            let mut new_vert_alive = BitSet::new(self.vert_count);
+            for (old_v, &new_v) in old_to_new.iter().enumerate() {
+                new_vert_he[new_v as usize] = self.vert_he[old_v];
+                if self.vert_alive.get(old_v) {
+                    new_vert_alive.set(new_v as usize, true);
+                }
+            }
+            self.vert_alive = new_vert_alive;
         }
         self.vert_he = new_vert_he;
-        self.vert_alive = new_vert_alive;
 
-        self.edge_map.clear();
-        self.edge_map.reserve(self.edge_v0.len());
-        for e in 0..self.edge_v0.len() {
-            if !self.edge_alive.get(e) {
-                continue;
+        let edge_len = self.edge_v0.len();
+        let ev0_p = self.edge_v0.as_mut_ptr() as usize;
+        let ev1_p = self.edge_v1.as_mut_ptr() as usize;
+        let edge_alive = &self.edge_alive;
+        parallel_for(edge_len, 16384, |s, e| unsafe {
+            let v0 = ev0_p as *mut u32;
+            let v1 = ev1_p as *mut u32;
+            for eid in s..e {
+                if !edge_alive.get(eid) {
+                    continue;
+                }
+                let a = old_to_new[*v0.add(eid) as usize];
+                let b = old_to_new[*v1.add(eid) as usize];
+                let key = Self::edge_key(a, b);
+                *v0.add(eid) = key.0;
+                *v1.add(eid) = key.1;
             }
-            let a = old_to_new[self.edge_v0[e] as usize];
-            let b = old_to_new[self.edge_v1[e] as usize];
-            let key = Self::edge_key(a, b);
-            self.edge_v0[e] = key.0;
-            self.edge_v1[e] = key.1;
-            self.edge_map.insert(key.0, key.1, e as u32);
+        });
+
+        if !self.edge_map.keys.is_empty() {
+            let live: Vec<u32> = self.edge_alive.iter_ones().collect();
+            self.edge_map = EdgeTable::of_edges(edge_len, &self.edge_v0, &self.edge_v1, &live);
         }
     }
 

@@ -565,14 +565,29 @@ pub(super) fn join_slabs(slabs: &[SlabVerts], edges: &[SlabEdges], edge_base: &[
         vert_base[s + 1] = vert_base[s] + slabs[s].pos.len();
     }
     let total_verts = vert_base[nk];
+    // SAFETY: `px`, `py`, `pz`, `vert_tri`, `vert_bary`, and `quad_tri` are Copy types and every
+    // element `0..total_verts` / `0..total_quads` is written across disjoint slab ranges below.
+    let uninit = |len: usize| -> Vec<f32> {
+        let mut v = Vec::with_capacity(len);
+        unsafe { v.set_len(len) };
+        v
+    };
+    let mut quad_tri = Vec::with_capacity(total_quads);
+    let mut vert_tri = Vec::with_capacity(total_verts);
+    let mut vert_bary = Vec::with_capacity(total_verts);
+    unsafe {
+        quad_tri.set_len(total_quads);
+        vert_tri.set_len(total_verts);
+        vert_bary.set_len(total_verts);
+    }
     let mut out = Surface {
-        px: vec![0.0; total_verts],
-        py: vec![0.0; total_verts],
-        pz: vec![0.0; total_verts],
+        px: uninit(total_verts),
+        py: uninit(total_verts),
+        pz: uninit(total_verts),
         quads: vec![[NO_VERT; 4]; total_quads],
-        quad_tri: vec![NO_TRI; total_quads],
-        vert_tri: vec![NO_TRI; total_verts],
-        vert_bary: vec![[0.0; 2]; total_verts],
+        quad_tri,
+        vert_tri,
+        vert_bary,
     };
     {
         let (ppx, ppy, ppz) = (SendPtr(out.px.as_mut_ptr()), SendPtr(out.py.as_mut_ptr()), SendPtr(out.pz.as_mut_ptr()));

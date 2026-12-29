@@ -28,7 +28,9 @@ pub(super) fn next_corner(c: usize) -> usize {
 
 /// Fills a list in parallel, one value for each index.
 fn filled<T: Copy + Default + Send + Sync>(len: usize, value: impl Fn(usize) -> T + Sync) -> Vec<T> {
-    let mut out = vec![T::default(); len];
+    let mut out: Vec<T> = Vec::with_capacity(len);
+    // SAFETY: `T: Copy` and every index `0..len` is initialized in `parallel_for` below before read.
+    unsafe { out.set_len(len) };
     let to = super::SharedMut(out.as_mut_ptr());
     parallel_for(len, CORNERS_PER_CHUNK, |first, last| {
         let to = &to;
@@ -121,8 +123,21 @@ fn words_key(bits: &BitSet) -> u64 {
     // Unused places at the end don't count, so that growing the list keeps the key.
     let words = bits.as_words();
     let used = words.iter().rposition(|&word| word != 0).map_or(0, |last| last + 1);
-    let halves: Vec<u32> = words[..used].iter().flat_map(|&word| [word as u32, (word >> 32) as u32]).collect();
-    fingerprint(&halves)
+    #[inline(always)]
+    fn mix(state: u64, value: u64) -> u64 {
+        (state ^ value).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(29)
+    }
+    let mut lanes = [1u64, 2, 3, 4];
+    let mut chunks = words[..used].chunks_exact(4);
+    for chunk in &mut chunks {
+        for (k, lane) in lanes.iter_mut().enumerate() {
+            *lane = mix(*lane, chunk[k]);
+        }
+    }
+    let rest = chunks.remainder().iter().fold((used * 2) as u64, |state, &word| {
+        mix(mix(state, u64::from(word as u32)), u64::from((word >> 32) as u32))
+    });
+    lanes.into_iter().fold(rest, mix)
 }
 
 /// A box in the UVs.
@@ -470,7 +485,13 @@ pub(super) fn uv_lines(
         starts.push(starts[chunk] + span(chunk).filter(shown).count());
     }
     let count = starts[chunks];
-    let (mut pairs, mut out) = (vec![0.0f32; count * 4], vec![0u8; count]);
+    let mut pairs: Vec<f32> = Vec::with_capacity(count * 4);
+    let mut out: Vec<u8> = Vec::with_capacity(count);
+    // SAFETY: every index `0..count` is written in the `parallel_for` loop below before read.
+    unsafe {
+        pairs.set_len(count * 4);
+        out.set_len(count);
+    }
     let (to_pairs, to_flags) = (super::SharedMut(pairs.as_mut_ptr()), super::SharedMut(out.as_mut_ptr()));
     parallel_for(chunks, 1, |begin, end| {
         let (to_pairs, to_flags) = (&to_pairs, &to_flags);

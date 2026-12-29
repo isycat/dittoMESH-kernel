@@ -3347,7 +3347,7 @@ pub fn uv_relax_corner_islands(
             csr_idx: [[u32; 3]; 3],
         }
         let mut ref_tris = Vec::with_capacity(nt);
-        let mut adj_lists: Vec<Vec<u32>> = vec![Vec::new(); nl];
+        let mut local_edges: Vec<u64> = Vec::with_capacity(nt * 3);
         let mut total_3d = 0.0f64;
         let mut total_2d = 0.0f64;
         let mut signed_2d = 0.0f64;
@@ -3360,8 +3360,10 @@ pub fn uv_relax_corner_islands(
             for e in 0..3 {
                 let u = lv[e];
                 let v = lv[(e + 1) % 3];
-                adj_lists[u as usize].push(v);
-                adj_lists[v as usize].push(u);
+                if u != v {
+                    let (lo, hi) = if u < v { (u, v) } else { (v, u) };
+                    local_edges.push(((lo as u64) << 32) | (hi as u64));
+                }
             }
             let e1 = [
                 (geom.px[b] - geom.px[a]) as f64,
@@ -3431,24 +3433,45 @@ pub fn uv_relax_corner_islands(
             .collect();
         let pin_uv = uv.clone();
 
-        let mut row_ptr = Vec::with_capacity(nl + 1);
-        let mut col_idx = Vec::with_capacity(nl * 8);
-        let mut diag_pos = vec![0u32; nl];
-        row_ptr.push(0u32);
-        for i in 0..nl {
-            let list = &mut adj_lists[i];
-            list.push(i as u32);
-            list.sort_unstable();
-            list.dedup();
-            for &nb in list.iter() {
-                if nb == i as u32 {
-                    diag_pos[i] = col_idx.len() as u32;
-                }
-                col_idx.push(nb);
-            }
-            row_ptr.push(col_idx.len() as u32);
+        // Build flat sorted CSR sparsity pattern with zero per-vertex Vec allocations.
+        local_edges.sort_unstable();
+        local_edges.dedup();
+        let mut deg = vec![1u32; nl];
+        for &k in &local_edges {
+            deg[(k >> 32) as usize] += 1;
+            deg[(k & 0xFFFF_FFFF) as usize] += 1;
         }
-        let nnz = col_idx.len();
+        let mut row_ptr = vec![0u32; nl + 1];
+        for i in 0..nl {
+            row_ptr[i + 1] = row_ptr[i] + deg[i];
+        }
+        let nnz = row_ptr[nl] as usize;
+        let mut col_idx = vec![0u32; nnz];
+        let mut cursor = row_ptr[..nl].to_vec();
+        for i in 0..nl {
+            col_idx[cursor[i] as usize] = i as u32;
+            cursor[i] += 1;
+        }
+        for &k in &local_edges {
+            let u = (k >> 32) as u32;
+            let v = (k & 0xFFFF_FFFF) as u32;
+            let cu = cursor[u as usize] as usize;
+            col_idx[cu] = v;
+            cursor[u as usize] += 1;
+            let cv = cursor[v as usize] as usize;
+            col_idx[cv] = u;
+            cursor[v as usize] += 1;
+        }
+        let mut diag_pos = vec![0u32; nl];
+        for i in 0..nl {
+            let s = row_ptr[i] as usize;
+            let e = row_ptr[i + 1] as usize;
+            let row = &mut col_idx[s..e];
+            row.sort_unstable();
+            if let Ok(off) = row.binary_search(&(i as u32)) {
+                diag_pos[i] = (s + off) as u32;
+            }
+        }
         for rt in &mut ref_tris {
             for i in 0..3 {
                 let vi = rt.lv[i] as usize;

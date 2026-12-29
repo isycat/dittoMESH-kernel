@@ -960,7 +960,9 @@ fn surface_curvature(g: &GeometryStore, radius: f32) -> Vec<f32> {
     let vc = g.vertex_count();
     let mut sum = vec![[0.0f32; 2]; vc];
     if tc >= 16_384 {
-        let mut tri_vals = vec![[0.0f32; 2]; tc];
+        let mut tri_vals: Vec<[f32; 2]> = Vec::with_capacity(tc);
+        // SAFETY: `[f32; 2]` is `Copy`; every index `0..tc` is written in `parallel_for` below.
+        unsafe { tri_vals.set_len(tc) };
         let out = tri_vals.as_mut_ptr() as usize;
         parallel_for(tc, 4096, |s, e| {
             let dst = out as *mut [f32; 2];
@@ -970,6 +972,8 @@ fn surface_curvature(g: &GeometryStore, radius: f32) -> Vec<f32> {
                 let area_normal = cross(sub(p[1], p[0]), sub(p[2], p[0]));
                 let area2 = dot(area_normal, area_normal).sqrt();
                 if area2 <= 1e-20 {
+                    // SAFETY: each triangle belongs exclusively to this range.
+                    unsafe { *dst.add(t) = [0.0, 0.0] };
                     continue;
                 }
                 let inv_area2 = 1.0 / area2;
@@ -1136,7 +1140,9 @@ impl<'a> Bake<'a> {
             && (!ao_occluders.is_empty() || matches!(high, HighTargets::ByPart { .. }));
         let tc = low.geom.tri_count();
         let low_face_normals: Vec<V3> = if tc >= 16_384 {
-            let mut norms = vec![[0.0f32; 3]; tc];
+            let mut norms: Vec<V3> = Vec::with_capacity(tc);
+            // SAFETY: `[f32; 3]` is `Copy`; every index `0..tc` is written in `parallel_for` below.
+            unsafe { norms.set_len(tc) };
             let out = norms.as_mut_ptr() as usize;
             let g = &low.geom;
             parallel_for(tc, 4096, |s, e| {

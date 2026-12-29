@@ -629,39 +629,50 @@ pub fn decode_webp(bytes: &[u8], decode_srgb: bool) -> Result<Tex2D, String> {
     for tr in transforms.into_iter().rev() {
         match tr {
             Vp8lTransform::SubtractGreen => {
-                for p in &mut pixels {
-                    let a = *p & 0xFF00_0000;
-                    let g = (*p >> 8) & 0xFF;
-                    let r = ((*p >> 16) & 0xFF).wrapping_add(g) & 0xFF;
-                    let b = (*p & 0xFF).wrapping_add(g) & 0xFF;
-                    *p = a | (r << 16) | (g << 8) | b;
-                }
+                let n = pixels.len();
+                let px_p = pixels.as_mut_ptr() as usize;
+                crate::pool::parallel_for(n, 8192, |s, e| unsafe {
+                    let dst = px_p as *mut u32;
+                    for i in s..e {
+                        let p = *dst.add(i);
+                        let a = p & 0xFF00_0000;
+                        let g = (p >> 8) & 0xFF;
+                        let r = ((p >> 16) & 0xFF).wrapping_add(g) & 0xFF;
+                        let b = (p & 0xFF).wrapping_add(g) & 0xFF;
+                        *dst.add(i) = a | (r << 16) | (g << 8) | b;
+                    }
+                });
             }
             Vp8lTransform::CrossColor { bits, xsize, data } => {
-                for y in 0..height {
-                    let trow = (y >> bits) * xsize;
-                    let prow = y * w;
-                    for tx in 0..xsize {
-                        let x_start = tx << bits;
-                        let x_end = ((tx + 1) << bits).min(w);
-                        let c = data[trow + tx];
-                        let g2r = (c & 0xFF) as u8 as i8 as i32;
-                        let g2b = ((c >> 8) & 0xFF) as u8 as i8 as i32;
-                        let r2b = ((c >> 16) & 0xFF) as u8 as i8 as i32;
-                        for p in &mut pixels[prow + x_start..prow + x_end] {
-                            let v = *p;
-                            let a = v & 0xFF00_0000;
-                            let g_u = (v >> 8) & 0xFF;
-                            let g = g_u as u8 as i8 as i32;
-                            let r_raw = ((v >> 16) & 0xFF) as i32;
-                            let b_raw = (v & 0xFF) as i32;
-                            let r = (r_raw + ((g2r * g) >> 5)) as u32 & 0xFF;
-                            let r_s = r as u8 as i8 as i32;
-                            let b = (b_raw + ((g2b * g) >> 5) + ((r2b * r_s) >> 5)) as u32 & 0xFF;
-                            *p = a | (r << 16) | (g_u << 8) | b;
+                let px_p = pixels.as_mut_ptr() as usize;
+                let data_ref = &data;
+                crate::pool::parallel_for(height, 16, |y_beg, y_end| unsafe {
+                    let dst = px_p as *mut u32;
+                    for y in y_beg..y_end {
+                        let trow = (y >> bits) * xsize;
+                        let prow = y * w;
+                        for tx in 0..xsize {
+                            let x_start = tx << bits;
+                            let x_end = ((tx + 1) << bits).min(w);
+                            let c = data_ref[trow + tx];
+                            let g2r = (c & 0xFF) as u8 as i8 as i32;
+                            let g2b = ((c >> 8) & 0xFF) as u8 as i8 as i32;
+                            let r2b = ((c >> 16) & 0xFF) as u8 as i8 as i32;
+                            for x in x_start..x_end {
+                                let v = *dst.add(prow + x);
+                                let a = v & 0xFF00_0000;
+                                let g_u = (v >> 8) & 0xFF;
+                                let g = g_u as u8 as i8 as i32;
+                                let r_raw = ((v >> 16) & 0xFF) as i32;
+                                let b_raw = (v & 0xFF) as i32;
+                                let r = (r_raw + ((g2r * g) >> 5)) as u32 & 0xFF;
+                                let r_s = r as u8 as i8 as i32;
+                                let b = (b_raw + ((g2b * g) >> 5) + ((r2b * r_s) >> 5)) as u32 & 0xFF;
+                                *dst.add(prow + x) = a | (r << 16) | (g_u << 8) | b;
+                            }
                         }
                     }
-                }
+                });
             }
             Vp8lTransform::Predictor { bits, xsize, modes } => {
                 if !pixels.is_empty() {
@@ -703,49 +714,71 @@ pub fn decode_webp(bytes: &[u8], decode_srgb: bool) -> Result<Tex2D, String> {
                 }
             }
             Vp8lTransform::ColorIndexing { width_bits, orig_width: ow, palette } => {
-                let mut unpacked = vec![0u32; ow * height];
+                let total_out = ow * height;
+                let mut unpacked: Vec<u32> = Vec::with_capacity(total_out);
+                // SAFETY: `u32` is Copy; `parallel_for(height, ...)` below writes every pixel `0..ow * height`.
+                unsafe { unpacked.set_len(total_out); }
                 let ppb = 1usize << width_bits;
                 let bits_per_idx = 8u32 >> width_bits;
                 let mask = (1u32 << bits_per_idx) - 1;
-                for y in 0..height {
-                    let srow = y * w;
-                    let drow = y * ow;
-                    for x in 0..ow {
-                        let packed = (pixels[srow + (x >> width_bits)] >> 8) & 0xFF;
-                        let shift = ((x & (ppb - 1)) as u32) * bits_per_idx;
-                        let pi = ((packed >> shift) & mask) as usize;
-                        unpacked[drow + x] = palette.get(pi).copied().unwrap_or(0);
+                let dst_p = unpacked.as_mut_ptr() as usize;
+                let src_ref = &pixels;
+                let pal_ref = &palette;
+                crate::pool::parallel_for(height, 16, |y_beg, y_end| unsafe {
+                    let dst = dst_p as *mut u32;
+                    for y in y_beg..y_end {
+                        let srow = y * w;
+                        let drow = y * ow;
+                        for x in 0..ow {
+                            let packed = (src_ref[srow + (x >> width_bits)] >> 8) & 0xFF;
+                            let shift = ((x & (ppb - 1)) as u32) * bits_per_idx;
+                            let pi = ((packed >> shift) & mask) as usize;
+                            *dst.add(drow + x) = pal_ref.get(pi).copied().unwrap_or(0);
+                        }
                     }
-                }
+                });
                 pixels = unpacked;
                 w = ow;
             }
         }
     }
 
-    let mut out = Tex2D::new(orig_width as u32, height as u32, [0.0, 0.0, 0.0, 1.0]);
+    let npix = orig_width * height;
+    let mut out_data: Vec<[f32; 4]> = Vec::with_capacity(npix);
+    // SAFETY: `[f32; 4]` is Copy; `parallel_for(npix, ...)` writes every pixel `0..npix`.
+    unsafe { out_data.set_len(npix); }
     let lin = u8_to_f32_lut();
+    let dst_p = out_data.as_mut_ptr() as usize;
+    let px_ref = &pixels;
     if decode_srgb {
         let srgb = srgb_u8_to_lin_lut();
-        for (dst, &p) in out.data.iter_mut().zip(pixels.iter()) {
-            *dst = [
-                srgb[((p >> 16) & 0xFF) as usize],
-                srgb[((p >> 8) & 0xFF) as usize],
-                srgb[(p & 0xFF) as usize],
-                lin[((p >> 24) & 0xFF) as usize],
-            ];
-        }
+        crate::pool::parallel_for(npix, 4096, |s, e| unsafe {
+            let dst = dst_p as *mut [f32; 4];
+            for i in s..e {
+                let p = px_ref[i];
+                *dst.add(i) = [
+                    srgb[((p >> 16) & 0xFF) as usize],
+                    srgb[((p >> 8) & 0xFF) as usize],
+                    srgb[(p & 0xFF) as usize],
+                    lin[((p >> 24) & 0xFF) as usize],
+                ];
+            }
+        });
     } else {
-        for (dst, &p) in out.data.iter_mut().zip(pixels.iter()) {
-            *dst = [
-                lin[((p >> 16) & 0xFF) as usize],
-                lin[((p >> 8) & 0xFF) as usize],
-                lin[(p & 0xFF) as usize],
-                lin[((p >> 24) & 0xFF) as usize],
-            ];
-        }
+        crate::pool::parallel_for(npix, 4096, |s, e| unsafe {
+            let dst = dst_p as *mut [f32; 4];
+            for i in s..e {
+                let p = px_ref[i];
+                *dst.add(i) = [
+                    lin[((p >> 16) & 0xFF) as usize],
+                    lin[((p >> 8) & 0xFF) as usize],
+                    lin[(p & 0xFF) as usize],
+                    lin[((p >> 24) & 0xFF) as usize],
+                ];
+            }
+        });
     }
-    Ok(out)
+    Ok(Tex2D { width: orig_width as u32, height: height as u32, data: out_data })
 }
 
 #[cfg(test)]

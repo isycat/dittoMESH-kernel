@@ -133,13 +133,17 @@ impl UvSeams {
     /// Takes the texels of `composite` as not blended yet.
     pub fn new(pairs: Vec<SeamPair>, frame: SeamFrame, composite: &Composite) -> Self {
         let fast = FastFrame::new(frame);
-        let sides = pairs.iter().enumerate();
-        let mut order: Vec<(u32, u32, u8)> = sides.flat_map(|(p, [a, b])| [(a.texel, p as u32, 0), (b.texel, p as u32, 1)]).collect();
+        let mut order: Vec<(u32, u32, u8)> = Vec::with_capacity(pairs.len() * 2);
+        for (p, [a, b]) in pairs.iter().enumerate() {
+            order.push((a.texel, p as u32, 0));
+            order.push((b.texel, p as u32, 1));
+        }
         order.sort_unstable();
         let columns = frame.size.0.div_ceil(1 << DIRTY_TILE_SHIFT);
         let mut seams = Self {
             frame: fast,
             joined: vec![[0; 2]; pairs.len()],
+            links: Vec::with_capacity(order.len()),
             pairs,
             ends_by_tile: vec![Vec::new(); (columns * frame.size.1.div_ceil(1 << DIRTY_TILE_SHIFT)) as usize],
             ..Self::default()
@@ -157,9 +161,12 @@ impl UvSeams {
         seams.plain = vec![Plain::default(); seams.ends.len()];
         seams.ends.push(End { texel: u32::MAX, links: seams.links.len() as u32 });
         if (composite.height.width, composite.height.height) == frame.size {
-            let all: Vec<u32> = (0..seams.plain.len() as u32).collect();
+            let mut all = std::mem::take(&mut seams.ends_scratch);
+            all.clear();
+            all.extend(0..seams.plain.len() as u32);
             seams.keep(&all, composite, PACK_CH_BASE | PACK_CH_AORM | PACK_CH_NORMAL | PACK_CH_EMISSIVE);
             seams.keep_normals(&all, composite);
+            seams.ends_scratch = all;
         }
         seams
     }
@@ -322,7 +329,8 @@ impl UvSeams {
             if total <= 1e-6 {
                 continue;
             }
-            let mix = |dst: &mut f32, sum: f32| *dst += (sum / total - *dst) * most;
+            let inv_total = 1.0 / total;
+            let mix = |dst: &mut f32, sum: f32| *dst += (sum * inv_total - *dst) * most;
             if do_base {
                 let dst = &mut composite.base_color.data[texel];
                 mix(&mut dst[0], sum.color[0]);

@@ -906,9 +906,22 @@ fn put_texels<T: Texel>(texels: &[T], out: &mut Vec<u8>) {
 
 /// Writes what `texel` makes of each one.
 fn put_texels_as<T: Texel, U: Sync>(texels: &[U], out: &mut Vec<u8>, texel: impl Fn(&U) -> T + Sync) {
+    const { assert!(cfg!(target_endian = "little"), "Archives are little endian") };
     put_blocks(texels.len().div_ceil(BLOCK), size_of::<T>(), out, |i, raw| {
-        let block: Vec<T> = texels[i * BLOCK..((i + 1) * BLOCK).min(texels.len())].iter().map(&texel).collect();
-        raw.extend_from_slice(T::bytes(&block));
+        let chunk = &texels[i * BLOCK..((i + 1) * BLOCK).min(texels.len())];
+        let bytes_len = chunk.len() * size_of::<T>();
+        raw.reserve_exact(bytes_len);
+        let start = raw.len();
+        // SAFETY: `raw` has capacity for `bytes_len` additional bytes, and `T` is plain little-endian numbers.
+        unsafe {
+            let mut dst = raw.as_mut_ptr().add(start);
+            for u in chunk {
+                let t = texel(u);
+                std::ptr::copy_nonoverlapping((&t as *const T).cast::<u8>(), dst, size_of::<T>());
+                dst = dst.add(size_of::<T>());
+            }
+            raw.set_len(start + bytes_len);
+        }
     });
 }
 
@@ -937,7 +950,30 @@ fn get_packets<T: Texel>(r: &mut Reader<'_>, len: usize, mut write: impl FnMut(&
 }
 
 fn get_texels<T: Texel + Send>(r: &mut Reader<'_>, len: usize) -> Result<Vec<T>> {
-    get_texels_as(r, len, |texel: T| texel)
+    const { assert!(cfg!(target_endian = "little"), "Archives are little endian") };
+    if r.version < 4 {
+        return get_texels_as(r, len, |texel: T| texel);
+    }
+    r.charge(len.saturating_mul(size_of::<T>()))?;
+    let mut data = Vec::new();
+    data.try_reserve_exact(len).map_err(|_| LARGE)?;
+    let (places, taken) = find_blocks(r.bytes, len.div_ceil(BLOCK)).ok_or(INVALID)?;
+    if places.iter().any(std::ops::Range::is_empty) {
+        return Err(INVALID);
+    }
+    let start = data.as_mut_ptr() as usize;
+    let width = size_of::<T>();
+    get_blocks(r.bytes, &places, width, |i| BLOCK.min(len - i * BLOCK) * width, |i, raw| {
+        // SAFETY: each block has its own part of `data`'s reserved memory, and `raw` holds little-endian `T` bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(raw.as_ptr(), (start as *mut T).add(i * BLOCK).cast::<u8>(), raw.len());
+        }
+    })
+    .ok_or(INVALID)?;
+    // SAFETY: all blocks are there and have been written.
+    unsafe { data.set_len(len) };
+    r.take(taken)?;
+    Ok(data)
 }
 
 fn get_texels_as<T: Texel, U: Copy + Send>(r: &mut Reader<'_>, len: usize, make: impl Fn(T) -> U + Sync) -> Result<Vec<U>> {
@@ -972,13 +1008,34 @@ fn get_texels_as<T: Texel, U: Copy + Send>(r: &mut Reader<'_>, len: usize, make:
 
 /// How many numbers a texture keeps for each texel: 1 for a gray, 3 for opaque colors. 0 is a texture without texels.
 fn numbers_needed(tex: &Tex2D) -> u8 {
-    let opaque = tex.data.iter().all(|px| px[3].to_bits() == 1f32.to_bits());
-    let gray = || tex.data.iter().all(|px| px[1].to_bits() == px[0].to_bits() && px[2].to_bits() == px[0].to_bits());
-    match opaque {
-        _ if tex.data.is_empty() => 0,
-        true if gray() => 1,
-        true => 3,
-        false => 4,
+    if tex.data.is_empty() {
+        return 0;
+    }
+    const OPAQUE: u8 = 1 << 0;
+    const GRAY: u8 = 1 << 1;
+    let one_bits = 1f32.to_bits();
+    let flags = std::sync::atomic::AtomicU8::new(OPAQUE | GRAY);
+    crate::pool::parallel_for(tex.data.len(), 1 << 15, |from, to| {
+        let mut keep = flags.load(std::sync::atomic::Ordering::Relaxed);
+        if keep == 0 {
+            return;
+        }
+        for px in &tex.data[from..to] {
+            if (keep & OPAQUE) != 0 && px[3].to_bits() != one_bits {
+                keep = 0;
+                break;
+            }
+            if (keep & GRAY) != 0 && (px[1].to_bits() != px[0].to_bits() || px[2].to_bits() != px[0].to_bits()) {
+                keep &= !GRAY;
+            }
+        }
+        flags.fetch_and(keep, std::sync::atomic::Ordering::Relaxed);
+    });
+    let keep = flags.into_inner();
+    match (keep & OPAQUE != 0, keep & GRAY != 0) {
+        (true, true) => 1,
+        (true, false) => 3,
+        (false, _) => 4,
     }
 }
 
@@ -1078,10 +1135,13 @@ fn get_tiles<const N: usize>(r: &mut Reader<'_>, width: u32, height: u32) -> Res
         let across = |tile: usize| (width as usize - tile % columns * side).min(side);
         let texels = |tile: usize| across(tile) * (height as usize - tile / columns * side).min(side);
         get_blocks(r.bytes, &places, size_of::<[f32; N]>(), |tile| texels(tile) * size_of::<[f32; N]>(), |tile, raw| {
+            const { assert!(cfg!(target_endian = "little"), "Archives are little endian") };
             // SAFETY: each block has its own tile, and `tex` outlives the loop.
             let rows = unsafe { &mut *slots.write(tile) }.chunks_exact_mut(side);
-            for (row, bytes) in rows.zip(raw.chunks_exact(across(tile) * size_of::<[f32; N]>())) {
-                row.iter_mut().zip(bytes.chunks_exact(size_of::<[f32; N]>())).for_each(|(px, bytes)| *px = Texel::of(bytes));
+            let row_bytes = across(tile) * size_of::<[f32; N]>();
+            for (row, bytes) in rows.zip(raw.chunks_exact(row_bytes)) {
+                // SAFETY: little-endian `[f32; N]` bytes; `row_bytes <= size_of_val(row)`.
+                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), row.as_mut_ptr().cast::<u8>(), row_bytes) };
             }
         })
         .ok_or(INVALID)?;

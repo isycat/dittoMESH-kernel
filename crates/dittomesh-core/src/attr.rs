@@ -172,25 +172,42 @@ impl AttrColumn {
     /// Reorders or compacts elements according to `new_to_old` (used by PBVH Morton sorting and Dyntopo compaction).
     /// Uses bounds-safe lookup so grown/compacted vertex buffers never panic across FFI.
     pub fn permute(&mut self, new_to_old: &[u32]) {
-        macro_rules! perm {
-            ($vec:expr) => {{
-                let mut out = Vec::with_capacity(new_to_old.len());
+        fn perm_slice<T: Copy + Default + Send + Sync>(vec: &mut Vec<T>, new_to_old: &[u32]) {
+            let n = new_to_old.len();
+            if n < 16_384 {
+                let mut out = Vec::with_capacity(n);
                 for &old_i in new_to_old {
-                    out.push($vec.get(old_i as usize).copied().unwrap_or_default());
+                    out.push(vec.get(old_i as usize).copied().unwrap_or_default());
                 }
-                *$vec = out;
-            }};
+                *vec = out;
+                return;
+            }
+            let src_len = vec.len();
+            let mut out: Vec<T> = Vec::with_capacity(n);
+            // SAFETY: `T: Copy` and every index `0..n` is written in disjoint slices below.
+            unsafe { out.set_len(n) };
+            let src_p = vec.as_ptr() as usize;
+            let dst_p = out.as_mut_ptr() as usize;
+            crate::pool::parallel_for(n, 16_384, |s, e| unsafe {
+                let src = src_p as *const T;
+                let dst = dst_p as *mut T;
+                for i in s..e {
+                    let old_i = new_to_old[i] as usize;
+                    *dst.add(i) = if old_i < src_len { *src.add(old_i) } else { T::default() };
+                }
+            });
+            *vec = out;
         }
         match self {
-            Self::F32(v) => perm!(v),
-            Self::Vec2(v) => perm!(v),
-            Self::Vec3(v) => perm!(v),
-            Self::Vec4(v) => perm!(v),
-            Self::U32(v) => perm!(v),
-            Self::I32(v) => perm!(v),
-            Self::U8(v) => perm!(v),
-            Self::U16x4(v) => perm!(v),
-            Self::U64(v) => perm!(v),
+            Self::F32(v) => perm_slice(v, new_to_old),
+            Self::Vec2(v) => perm_slice(v, new_to_old),
+            Self::Vec3(v) => perm_slice(v, new_to_old),
+            Self::Vec4(v) => perm_slice(v, new_to_old),
+            Self::U32(v) => perm_slice(v, new_to_old),
+            Self::I32(v) => perm_slice(v, new_to_old),
+            Self::U8(v) => perm_slice(v, new_to_old),
+            Self::U16x4(v) => perm_slice(v, new_to_old),
+            Self::U64(v) => perm_slice(v, new_to_old),
         }
     }
 

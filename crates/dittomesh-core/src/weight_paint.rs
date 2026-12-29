@@ -233,17 +233,52 @@ impl VertexKdTree {
 
     pub(crate) fn build(geom: &GeometryStore) -> Self {
         let vc = geom.vertex_count();
-        let items: Vec<([f32; 3], u32)> = (0..vc)
-            .map(|v| ([geom.px[v], geom.py[v], geom.pz[v]], v as u32))
-            .collect();
+        let items: Vec<([f32; 3], u32)> = if vc >= 4096 {
+            let mut items: Vec<([f32; 3], u32)> = Vec::with_capacity(vc);
+            // SAFETY: `([f32; 3], u32)` is Copy; `parallel_for` writes every slot `0..vc`.
+            unsafe { items.set_len(vc) };
+            let ptr = items.as_mut_ptr() as usize;
+            parallel_for(vc, 4096, |s, e| unsafe {
+                let dst = ptr as *mut ([f32; 3], u32);
+                for v in s..e {
+                    *dst.add(v) = ([geom.px[v], geom.py[v], geom.pz[v]], v as u32);
+                }
+            });
+            items
+        } else {
+            (0..vc).map(|v| ([geom.px[v], geom.py[v], geom.pz[v]], v as u32)).collect()
+        };
         Self::from_points(items)
     }
 
     pub(crate) fn from_points(mut items: Vec<([f32; 3], u32)>) -> Self {
-        let mut nodes = Vec::with_capacity(items.len());
-        if !items.is_empty() {
-            Self::build_node(&mut items, &mut nodes);
+        let n = items.len();
+        if n == 0 {
+            return Self { nodes: Vec::new() };
         }
+        let mut nodes: Vec<KdNode> = Vec::with_capacity(n);
+        if n < 4096 {
+            Self::build_node(&mut items, &mut nodes);
+            return Self { nodes };
+        }
+        // SAFETY: `KdNode` is Copy; every slot `0..n` is written across top levels and disjoint subtrees below.
+        unsafe { nodes.set_len(n) };
+        let mut tasks: Vec<(usize, usize, usize)> = Vec::with_capacity(16);
+        Self::split_top(&mut items, 0, n, 0, 0, &mut nodes, &mut tasks);
+        let items_ptr = items.as_mut_ptr() as usize;
+        let nodes_ptr = nodes.as_mut_ptr() as usize;
+        let tasks_ref = &tasks;
+        parallel_for(tasks_ref.len(), 1, |s, e| unsafe {
+            let ip = items_ptr as *mut ([f32; 3], u32);
+            let np = nodes_ptr as *mut KdNode;
+            for ti in s..e {
+                let (start, len, base) = tasks_ref[ti];
+                let slice = std::slice::from_raw_parts_mut(ip.add(start), len);
+                let out = std::slice::from_raw_parts_mut(np.add(base), len);
+                let mut cursor = 0usize;
+                Self::build_node_in(slice, out, base, &mut cursor);
+            }
+        });
         Self { nodes }
     }
 
@@ -291,25 +326,80 @@ impl VertexKdTree {
         }
     }
 
+    #[inline]
+    fn longest_axis(slice: &[([f32; 3], u32)]) -> usize {
+        let (mut min, mut max) = (slice[0].0, slice[0].0);
+        for &(p, _) in slice.iter().skip(1) {
+            min[0] = min[0].min(p[0]);
+            max[0] = max[0].max(p[0]);
+            min[1] = min[1].min(p[1]);
+            max[1] = max[1].max(p[1]);
+            min[2] = min[2].min(p[2]);
+            max[2] = max[2].max(p[2]);
+        }
+        let ext = [max[0] - min[0], max[1] - min[1], max[2] - min[2]];
+        if ext[1] > ext[0] && ext[1] >= ext[2] {
+            1
+        } else if ext[2] > ext[0] {
+            2
+        } else {
+            0
+        }
+    }
+
+    fn split_top(
+        items: &mut [([f32; 3], u32)],
+        start: usize,
+        len: usize,
+        base: usize,
+        depth: u8,
+        nodes: &mut [KdNode],
+        tasks: &mut Vec<(usize, usize, usize)>,
+    ) -> u32 {
+        if len == 0 {
+            return Self::NONE;
+        }
+        if depth >= 4 || len < 512 {
+            tasks.push((start, len, base));
+            return base as u32;
+        }
+        let slice = &mut items[start..start + len];
+        let axis = Self::longest_axis(slice);
+        let mid = len / 2;
+        slice.select_nth_unstable_by(mid, |a, b| a.0[axis].total_cmp(&b.0[axis]));
+        let (point, vert) = slice[mid];
+        let left = Self::split_top(items, start, mid, base + 1, depth + 1, nodes, tasks);
+        let right = Self::split_top(items, start + mid + 1, len - 1 - mid, base + 1 + mid, depth + 1, nodes, tasks);
+        nodes[base] = KdNode { point, vert, left, right, axis: axis as u8 };
+        base as u32
+    }
+
+    fn build_node_in(
+        slice: &mut [([f32; 3], u32)],
+        out: &mut [KdNode],
+        global_base: usize,
+        cursor: &mut usize,
+    ) -> u32 {
+        if slice.is_empty() {
+            return Self::NONE;
+        }
+        let axis = Self::longest_axis(slice);
+        let mid = slice.len() / 2;
+        slice.select_nth_unstable_by(mid, |a, b| a.0[axis].total_cmp(&b.0[axis]));
+        let (point, vert) = slice[mid];
+        let local_idx = *cursor;
+        *cursor += 1;
+        let left = Self::build_node_in(&mut slice[..mid], out, global_base, cursor);
+        let right = Self::build_node_in(&mut slice[mid + 1..], out, global_base, cursor);
+        out[local_idx] = KdNode { point, vert, left, right, axis: axis as u8 };
+        (global_base + local_idx) as u32
+    }
+
     fn build_node(slice: &mut [([f32; 3], u32)], nodes: &mut Vec<KdNode>) -> u32 {
         if slice.is_empty() {
             return Self::NONE;
         }
-        let (mut min, mut max) = (slice[0].0, slice[0].0);
-        for &(p, _) in slice.iter().skip(1) {
-            for k in 0..3 {
-                min[k] = min[k].min(p[k]);
-                max[k] = max[k].max(p[k]);
-            }
-        }
-        let ext = [max[0] - min[0], max[1] - min[1], max[2] - min[2]];
-        let axis = if ext[1] > ext[0] && ext[1] >= ext[2] {
-            1usize
-        } else if ext[2] > ext[0] {
-            2usize
-        } else {
-            0usize
-        };
+        let axis = Self::longest_axis(slice);
         let mid = slice.len() / 2;
         slice.select_nth_unstable_by(mid, |a, b| a.0[axis].total_cmp(&b.0[axis]));
         let (point, vert) = slice[mid];
@@ -417,6 +507,60 @@ impl VertexKdTree {
             }
         }
         if best_vert == u32::MAX { None } else { Some((best_vert, best_d2)) }
+    }
+
+    /// Returns `true` as soon as any point within squared radius `max_d2` of `target` satisfies `accept`.
+    #[inline]
+    pub(crate) fn any_within(
+        &self,
+        target: [f32; 3],
+        max_d2: f32,
+        mut accept: impl FnMut(u32) -> bool,
+    ) -> bool {
+        if self.nodes.is_empty() || max_d2 < 0.0 {
+            return false;
+        }
+        let mut stack = [(0u32, 0.0f32); 128];
+        let mut sp = 1usize;
+        let mut overflow: Vec<(u32, f32)> = Vec::new();
+        while sp > 0 || !overflow.is_empty() {
+            let (idx, lb_d2) = if let Some(v) = overflow.pop() {
+                v
+            } else {
+                sp -= 1;
+                stack[sp]
+            };
+            if lb_d2 > max_d2 {
+                continue;
+            }
+            let node = self.nodes[idx as usize];
+            let dx = node.point[0] - target[0];
+            let dy = node.point[1] - target[1];
+            let dz = node.point[2] - target[2];
+            if dx * dx + dy * dy + dz * dz <= max_d2 && accept(node.vert) {
+                return true;
+            }
+            let diff = target[node.axis as usize] - node.point[node.axis as usize];
+            let (near, far) = if diff <= 0.0 { (node.left, node.right) } else { (node.right, node.left) };
+            let diff2 = diff * diff;
+            if far != Self::NONE && diff2 <= max_d2 {
+                if sp < stack.len() {
+                    stack[sp] = (far, diff2);
+                    sp += 1;
+                } else {
+                    overflow.push((far, diff2));
+                }
+            }
+            if near != Self::NONE {
+                if sp < stack.len() {
+                    stack[sp] = (near, 0.0);
+                    sp += 1;
+                } else {
+                    overflow.push((near, 0.0));
+                }
+            }
+        }
+        false
     }
 
     /// Exact O(log N) 4-nearest-vertices query returning `(verts, dist_sq, count)`.
@@ -1066,8 +1210,13 @@ pub fn weight_smooth(
     ensure_skin_cols(attrs, vc);
 
     let f = factor.clamp(0.0, 1.0);
-    let mut cur = vec![0.0f32; vc];
-    let mut next = vec![0.0f32; vc];
+    let mut cur: Vec<f32> = Vec::with_capacity(vc);
+    let mut next: Vec<f32> = Vec::with_capacity(vc);
+    // SAFETY: `f32` is Copy; `parallel_for` writes every slot `0..vc` before reading.
+    unsafe {
+        cur.set_len(vc);
+        next.set_len(vc);
+    }
 
     {
         let Some(AttrColumn::U16x4(bones)) = attrs.columns.get(&(AttrDomain::Vertex, semantic::SKIN_INDICES4.to_string())) else { return 0; };
@@ -2025,5 +2174,33 @@ mod tests {
             .find(|&v| cube.geom.px[v] > 0.5 && cube.geom.py[v] > 0.5 && cube.geom.pz[v] < -0.5)
             .expect("cube back corner (+1,+1,-1)");
         assert_eq!(get_vertex_group_weight(b, w, back_v, 1), 0.0, "fully back-facing corner must not be painted");
+    }
+
+    #[test]
+    fn parallel_kdtree_matches_serial_bit_for_bit() {
+        let mut items: Vec<([f32; 3], u32)> = (0..5000u32)
+            .map(|i| {
+                let x = ((i.wrapping_mul(2654435761) >> 8) as f32) * 1e-6;
+                let y = ((i.wrapping_mul(2246822519) >> 8) as f32) * 1e-6;
+                let z = ((i.wrapping_mul(3266489917) >> 8) as f32) * 1e-6;
+                ([x, y, z], i)
+            })
+            .collect();
+        let par = VertexKdTree::from_points(items.clone());
+        let mut ser_nodes = Vec::with_capacity(items.len());
+        VertexKdTree::build_node(&mut items, &mut ser_nodes);
+        assert_eq!(par.nodes.len(), ser_nodes.len());
+        for (a, b) in par.nodes.iter().zip(ser_nodes.iter()) {
+            assert_eq!(a.point, b.point);
+            assert_eq!(a.vert, b.vert);
+            assert_eq!(a.left, b.left);
+            assert_eq!(a.right, b.right);
+            assert_eq!(a.axis, b.axis);
+        }
+        let ser = VertexKdTree { nodes: ser_nodes };
+        for probe in [[0.1, 0.2, 0.3], [5.0, 5.0, 5.0], [16.0, 0.0, 8.0]] {
+            assert_eq!(par.nearest(probe), ser.nearest(probe));
+            assert_eq!(par.nearest_k4(probe).0, ser.nearest_k4(probe).0);
+        }
     }
 }

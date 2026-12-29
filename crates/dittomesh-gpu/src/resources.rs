@@ -321,6 +321,40 @@ fn build_material_runs<'a>(tri_indices: &'a [u32], tri_slots: &[u32]) -> (Cow<'a
         );
     }
 
+    let max_slot = tri_slots.iter().copied().max().unwrap_or(0) as usize;
+    if max_slot < 4096 {
+        let mut counts = vec![0usize; max_slot + 1];
+        for &s in tri_slots {
+            counts[s as usize] += 1;
+        }
+        let mut runs = Vec::new();
+        let mut cursors = vec![0usize; max_slot + 1];
+        let mut acc = 0usize;
+        for (slot, &cnt) in counts.iter().enumerate() {
+            if cnt > 0 {
+                cursors[slot] = acc;
+                runs.push(MaterialRun {
+                    slot: slot as u32,
+                    first_index: (acc * 3) as u32,
+                    index_count: (cnt * 3) as u32,
+                });
+                acc += cnt;
+            }
+        }
+        let mut sorted: Vec<u32> = Vec::with_capacity(tc * 3);
+        // SAFETY: every slot cursor sums to `tc`, so all `tc * 3` elements are written below.
+        unsafe { sorted.set_len(tc * 3) };
+        for (t, &s) in tri_slots.iter().enumerate() {
+            let dst = cursors[s as usize] * 3;
+            cursors[s as usize] += 1;
+            let src = t * 3;
+            sorted[dst] = tri_indices[src];
+            sorted[dst + 1] = tri_indices[src + 1];
+            sorted[dst + 2] = tri_indices[src + 2];
+        }
+        return (Cow::Owned(sorted), runs);
+    }
+
     let mut order: Vec<usize> = (0..tc).collect();
     order.sort_by_key(|&t| tri_slots[t]);
 
@@ -366,6 +400,8 @@ pub struct GpuTextureEntry {
     pub alloc_gen: u64,
     /// Cached CPU mip pyramid for levels `1..mip_levels` so partial dirty-rect uploads cascade `level - 1 -> level` in O(dirty_rect).
     pub mip_levels_cpu: Vec<Vec<u32>>,
+    /// True when at least one texel has non-zero RGB (used to skip the 19-pass bloom pipeline when emissive maps are all black).
+    pub has_non_black_rgb: bool,
 }
 
 pub struct DefaultTextures {
@@ -469,6 +505,7 @@ fn create_1x1_bgra(device: &wgpu::Device, queue: &wgpu::Queue, label: &str, bgra
         revision: 0,
         alloc_gen: 0,
         mip_levels_cpu: Vec::new(),
+        has_non_black_rgb: bgra[0] != 0 || bgra[1] != 0 || bgra[2] != 0,
     }
 }
 

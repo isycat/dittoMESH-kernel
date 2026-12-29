@@ -299,9 +299,15 @@ pub fn compute_weighted_normals(mesh: &mut Mesh, mode: WeightedNormalMode, weigh
         }
     }
 
-    let mut out_nx = vec![0.0f32; vc];
-    let mut out_ny = vec![1.0f32; vc];
-    let mut out_nz = vec![0.0f32; vc];
+    let mut out_nx = Vec::with_capacity(vc);
+    let mut out_ny = Vec::with_capacity(vc);
+    let mut out_nz = Vec::with_capacity(vc);
+    // SAFETY: `f32` is `Copy`; every slot `0..vc` is initialized in `parallel_for` below.
+    unsafe {
+        out_nx.set_len(vc);
+        out_ny.set_len(vc);
+        out_nz.set_len(vc);
+    }
     let nxp = out_nx.as_mut_ptr() as usize;
     let nyp = out_ny.as_mut_ptr() as usize;
     let nzp = out_nz.as_mut_ptr() as usize;
@@ -316,6 +322,10 @@ pub fn compute_weighted_normals(mesh: &mut Mesh, mode: WeightedNormalMode, weigh
                 *dx.add(i) = ax[i] * inv;
                 *dy.add(i) = ay[i] * inv;
                 *dz.add(i) = az[i] * inv;
+            } else {
+                *dx.add(i) = 0.0;
+                *dy.add(i) = 1.0;
+                *dz.add(i) = 0.0;
             }
         }
     });
@@ -1092,22 +1102,58 @@ pub fn bend_selected(
     }
     let span = (max_t - min_t).max(1e-5);
     let radius = span / angle_rad;
-    let mut moved = 0u32;
-    for v in 0..vc {
-        if any_sel && !mesh.attrs.vert_select.get(v) { continue; }
-        let rel = sub3([mesh.geom.px[v], mesh.geom.py[v], mesh.geom.pz[v]], pivot);
-        let u = dot3(rel, t_ax);
-        let h = dot3(rel, n_ax);
-        let z = dot3(rel, b_ax);
-        let theta = u / radius;
-        let r = radius - h;
-        let nu = r * theta.sin();
-        let nh = radius - r * theta.cos();
-        mesh.geom.px[v] = pivot[0] + t_ax[0] * nu + n_ax[0] * nh + b_ax[0] * z;
-        mesh.geom.py[v] = pivot[1] + t_ax[1] * nu + n_ax[1] * nh + b_ax[1] * z;
-        mesh.geom.pz[v] = pivot[2] + t_ax[2] * nu + n_ax[2] * nh + b_ax[2] * z;
-        moved += 1;
-    }
+    let moved = if vc >= 16_384 {
+        let pxp = mesh.geom.px.as_mut_ptr() as usize;
+        let pyp = mesh.geom.py.as_mut_ptr() as usize;
+        let pzp = mesh.geom.pz.as_mut_ptr() as usize;
+        let sel = &mesh.attrs.vert_select;
+        let cnt = std::sync::atomic::AtomicU32::new(0);
+        parallel_for(vc, 4096, |beg, end| unsafe {
+            let dx = pxp as *mut f32;
+            let dy = pyp as *mut f32;
+            let dz = pzp as *mut f32;
+            let mut local = 0u32;
+            for v in beg..end {
+                if any_sel && !sel.get(v) { continue; }
+                let rel = sub3([*dx.add(v), *dy.add(v), *dz.add(v)], pivot);
+                let u = dot3(rel, t_ax);
+                let h = dot3(rel, n_ax);
+                let z = dot3(rel, b_ax);
+                let theta = u / radius;
+                let r = radius - h;
+                let (st, ct) = theta.sin_cos();
+                let nu = r * st;
+                let nh = radius - r * ct;
+                *dx.add(v) = pivot[0] + t_ax[0] * nu + n_ax[0] * nh + b_ax[0] * z;
+                *dy.add(v) = pivot[1] + t_ax[1] * nu + n_ax[1] * nh + b_ax[1] * z;
+                *dz.add(v) = pivot[2] + t_ax[2] * nu + n_ax[2] * nh + b_ax[2] * z;
+                local += 1;
+            }
+            if local > 0 {
+                cnt.fetch_add(local, std::sync::atomic::Ordering::Relaxed);
+            }
+        });
+        cnt.into_inner()
+    } else {
+        let mut moved = 0u32;
+        for v in 0..vc {
+            if any_sel && !mesh.attrs.vert_select.get(v) { continue; }
+            let rel = sub3([mesh.geom.px[v], mesh.geom.py[v], mesh.geom.pz[v]], pivot);
+            let u = dot3(rel, t_ax);
+            let h = dot3(rel, n_ax);
+            let z = dot3(rel, b_ax);
+            let theta = u / radius;
+            let r = radius - h;
+            let (st, ct) = theta.sin_cos();
+            let nu = r * st;
+            let nh = radius - r * ct;
+            mesh.geom.px[v] = pivot[0] + t_ax[0] * nu + n_ax[0] * nh + b_ax[0] * z;
+            mesh.geom.py[v] = pivot[1] + t_ax[1] * nu + n_ax[1] * nh + b_ax[1] * z;
+            mesh.geom.pz[v] = pivot[2] + t_ax[2] * nu + n_ax[2] * nh + b_ax[2] * z;
+            moved += 1;
+        }
+        moved
+    };
     mesh.geom.recompute_normals_full();
     mesh.geom.recompute_aabb();
     mesh.ray_bvh.invalidate();
@@ -1121,16 +1167,44 @@ pub fn flatten_selected_to_plane(mesh: &mut Mesh, plane_origin: [f32; 3], plane_
     let pn = norm3(plane_normal);
     let f = factor.clamp(0.0, 1.0);
     let any_sel = mesh.attrs.vert_select.count_ones() > 0;
-    let mut cnt = 0u32;
-    for v in 0..vc {
-        if any_sel && !mesh.attrs.vert_select.get(v) { continue; }
-        let p = [mesh.geom.px[v], mesh.geom.py[v], mesh.geom.pz[v]];
-        let d = dot3(sub3(p, plane_origin), pn) * f;
-        mesh.geom.px[v] -= pn[0] * d;
-        mesh.geom.py[v] -= pn[1] * d;
-        mesh.geom.pz[v] -= pn[2] * d;
-        cnt += 1;
-    }
+    let cnt = if vc >= 16_384 {
+        let pxp = mesh.geom.px.as_mut_ptr() as usize;
+        let pyp = mesh.geom.py.as_mut_ptr() as usize;
+        let pzp = mesh.geom.pz.as_mut_ptr() as usize;
+        let sel = &mesh.attrs.vert_select;
+        let moved = std::sync::atomic::AtomicU32::new(0);
+        parallel_for(vc, 4096, |beg, end| unsafe {
+            let dx = pxp as *mut f32;
+            let dy = pyp as *mut f32;
+            let dz = pzp as *mut f32;
+            let mut local = 0u32;
+            for v in beg..end {
+                if any_sel && !sel.get(v) { continue; }
+                let p = [*dx.add(v), *dy.add(v), *dz.add(v)];
+                let d = dot3(sub3(p, plane_origin), pn) * f;
+                *dx.add(v) -= pn[0] * d;
+                *dy.add(v) -= pn[1] * d;
+                *dz.add(v) -= pn[2] * d;
+                local += 1;
+            }
+            if local > 0 {
+                moved.fetch_add(local, std::sync::atomic::Ordering::Relaxed);
+            }
+        });
+        moved.into_inner()
+    } else {
+        let mut cnt = 0u32;
+        for v in 0..vc {
+            if any_sel && !mesh.attrs.vert_select.get(v) { continue; }
+            let p = [mesh.geom.px[v], mesh.geom.py[v], mesh.geom.pz[v]];
+            let d = dot3(sub3(p, plane_origin), pn) * f;
+            mesh.geom.px[v] -= pn[0] * d;
+            mesh.geom.py[v] -= pn[1] * d;
+            mesh.geom.pz[v] -= pn[2] * d;
+            cnt += 1;
+        }
+        cnt
+    };
     mesh.geom.recompute_normals_full();
     mesh.geom.recompute_aabb();
     mesh.ray_bvh.invalidate();
@@ -1152,21 +1226,45 @@ pub fn sort_elements(mesh: &mut Mesh, domain: SelectionDomain, mode: SortElement
             let vc = mesh.geom.vertex_count();
             if vc < 2 { return vc as u32; }
             let mut order: Vec<usize> = (0..vc).collect();
-            let ax = norm3(axis_or_cursor);
-            order.sort_by(|&a, &b| {
-                let pa = [mesh.geom.px[a], mesh.geom.py[a], mesh.geom.pz[a]];
-                let pb = [mesh.geom.px[b], mesh.geom.py[b], mesh.geom.pz[b]];
-                match mode {
-                    SortElementsMode::ViewAxis => dot3(pa, ax).partial_cmp(&dot3(pb, ax)).unwrap_or(std::cmp::Ordering::Equal),
-                    SortElementsMode::CursorDistance => {
-                        let da = dot3(sub3(pa, axis_or_cursor), sub3(pa, axis_or_cursor));
-                        let db = dot3(sub3(pb, axis_or_cursor), sub3(pb, axis_or_cursor));
-                        da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
-                    }
-                    SortElementsMode::Randomize => hash_u(a as u32).cmp(&hash_u(b as u32)),
-                    SortElementsMode::Material => a.cmp(&b),
+            match mode {
+                SortElementsMode::ViewAxis => {
+                    let ax = norm3(axis_or_cursor);
+                    let mut keys: Vec<f32> = Vec::with_capacity(vc);
+                    // SAFETY: `f32` is `Copy`; every slot `0..vc` is written before sorting.
+                    unsafe { keys.set_len(vc) };
+                    let kp = keys.as_mut_ptr() as usize;
+                    let (px, py, pz) = (&mesh.geom.px, &mesh.geom.py, &mesh.geom.pz);
+                    parallel_for(vc, 4096, |s, e| unsafe {
+                        let kd = kp as *mut f32;
+                        for i in s..e {
+                            *kd.add(i) = px[i] * ax[0] + py[i] * ax[1] + pz[i] * ax[2];
+                        }
+                    });
+                    order.sort_by(|&a, &b| keys[a].partial_cmp(&keys[b]).unwrap_or(std::cmp::Ordering::Equal));
                 }
-            });
+                SortElementsMode::CursorDistance => {
+                    let mut keys: Vec<f32> = Vec::with_capacity(vc);
+                    // SAFETY: `f32` is `Copy`; every slot `0..vc` is written before sorting.
+                    unsafe { keys.set_len(vc) };
+                    let kp = keys.as_mut_ptr() as usize;
+                    let (px, py, pz) = (&mesh.geom.px, &mesh.geom.py, &mesh.geom.pz);
+                    parallel_for(vc, 4096, |s, e| unsafe {
+                        let kd = kp as *mut f32;
+                        for i in s..e {
+                            let dx = px[i] - axis_or_cursor[0];
+                            let dy = py[i] - axis_or_cursor[1];
+                            let dz = pz[i] - axis_or_cursor[2];
+                            *kd.add(i) = dx * dx + dy * dy + dz * dz;
+                        }
+                    });
+                    order.sort_by(|&a, &b| keys[a].partial_cmp(&keys[b]).unwrap_or(std::cmp::Ordering::Equal));
+                }
+                SortElementsMode::Randomize => {
+                    let keys: Vec<u32> = (0..vc as u32).map(hash_u).collect();
+                    order.sort_by_key(|&a| keys[a]);
+                }
+                SortElementsMode::Material => {}
+            }
             let mut inv = vec![0u32; vc];
             for (new_i, &old_i) in order.iter().enumerate() { inv[old_i] = new_i as u32; }
             let new_px: Vec<f32> = order.iter().map(|&i| mesh.geom.px[i]).collect();
@@ -1191,33 +1289,61 @@ pub fn sort_elements(mesh: &mut Mesh, domain: SelectionDomain, mode: SortElement
                 Some(AttrColumn::U32(v)) => Some(v.as_slice()),
                 _ => None,
             };
-            let ax = norm3(axis_or_cursor);
             let mut order: Vec<usize> = (0..tc).collect();
-            let centroid = |t: usize| -> [f32; 3] {
-                let tb = t * 3;
-                let (a, b, c) = (mesh.geom.tri_indices[tb] as usize, mesh.geom.tri_indices[tb + 1] as usize, mesh.geom.tri_indices[tb + 2] as usize);
-                [
-                    (mesh.geom.px[a] + mesh.geom.px[b] + mesh.geom.px[c]) / 3.0,
-                    (mesh.geom.py[a] + mesh.geom.py[b] + mesh.geom.py[c]) / 3.0,
-                    (mesh.geom.pz[a] + mesh.geom.pz[b] + mesh.geom.pz[c]) / 3.0,
-                ]
-            };
-            order.sort_by(|&a, &b| match mode {
-                SortElementsMode::ViewAxis => dot3(centroid(a), ax).partial_cmp(&dot3(centroid(b), ax)).unwrap_or(std::cmp::Ordering::Equal),
+            match mode {
+                SortElementsMode::ViewAxis => {
+                    let ax = norm3(axis_or_cursor);
+                    let mut keys: Vec<f32> = Vec::with_capacity(tc);
+                    // SAFETY: `f32` is `Copy`; every slot `0..tc` is written before sorting.
+                    unsafe { keys.set_len(tc) };
+                    let kp = keys.as_mut_ptr() as usize;
+                    let (px, py, pz, tris) = (&mesh.geom.px, &mesh.geom.py, &mesh.geom.pz, &mesh.geom.tri_indices);
+                    parallel_for(tc, 4096, |s, e| unsafe {
+                        let kd = kp as *mut f32;
+                        for t in s..e {
+                            let tb = t * 3;
+                            let (a, b, c) = (tris[tb] as usize, tris[tb + 1] as usize, tris[tb + 2] as usize);
+                            let cx = (px[a] + px[b] + px[c]) / 3.0;
+                            let cy = (py[a] + py[b] + py[c]) / 3.0;
+                            let cz = (pz[a] + pz[b] + pz[c]) / 3.0;
+                            *kd.add(t) = cx * ax[0] + cy * ax[1] + cz * ax[2];
+                        }
+                    });
+                    order.sort_by(|&a, &b| keys[a].partial_cmp(&keys[b]).unwrap_or(std::cmp::Ordering::Equal));
+                }
                 SortElementsMode::CursorDistance => {
-                    let da = sub3(centroid(a), axis_or_cursor);
-                    let db = sub3(centroid(b), axis_or_cursor);
-                    dot3(da, da).partial_cmp(&dot3(db, db)).unwrap_or(std::cmp::Ordering::Equal)
+                    let mut keys: Vec<f32> = Vec::with_capacity(tc);
+                    // SAFETY: `f32` is `Copy`; every slot `0..tc` is written before sorting.
+                    unsafe { keys.set_len(tc) };
+                    let kp = keys.as_mut_ptr() as usize;
+                    let (px, py, pz, tris) = (&mesh.geom.px, &mesh.geom.py, &mesh.geom.pz, &mesh.geom.tri_indices);
+                    parallel_for(tc, 4096, |s, e| unsafe {
+                        let kd = kp as *mut f32;
+                        for t in s..e {
+                            let tb = t * 3;
+                            let (a, b, c) = (tris[tb] as usize, tris[tb + 1] as usize, tris[tb + 2] as usize);
+                            let dx = (px[a] + px[b] + px[c]) / 3.0 - axis_or_cursor[0];
+                            let dy = (py[a] + py[b] + py[c]) / 3.0 - axis_or_cursor[1];
+                            let dz = (pz[a] + pz[b] + pz[c]) / 3.0 - axis_or_cursor[2];
+                            *kd.add(t) = dx * dx + dy * dy + dz * dz;
+                        }
+                    });
+                    order.sort_by(|&a, &b| keys[a].partial_cmp(&keys[b]).unwrap_or(std::cmp::Ordering::Equal));
                 }
                 SortElementsMode::Material => {
-                    let fa = mesh.geom.tri_to_face.get(a).copied().unwrap_or(a as u32) as usize;
-                    let fb = mesh.geom.tri_to_face.get(b).copied().unwrap_or(b as u32) as usize;
-                    let ma = mat_col.and_then(|m| m.get(fa).copied()).unwrap_or(0);
-                    let mb = mat_col.and_then(|m| m.get(fb).copied()).unwrap_or(0);
-                    ma.cmp(&mb)
+                    let keys: Vec<u32> = (0..tc)
+                        .map(|t| {
+                            let f = mesh.geom.tri_to_face.get(t).copied().unwrap_or(t as u32) as usize;
+                            mat_col.and_then(|m| m.get(f).copied()).unwrap_or(0)
+                        })
+                        .collect();
+                    order.sort_by_key(|&t| keys[t]);
                 }
-                SortElementsMode::Randomize => hash_u(a as u32).cmp(&hash_u(b as u32)),
-            });
+                SortElementsMode::Randomize => {
+                    let keys: Vec<u32> = (0..tc as u32).map(hash_u).collect();
+                    order.sort_by_key(|&t| keys[t]);
+                }
+            }
             let mut new_idx = Vec::with_capacity(tc * 3);
             let mut new_t2f = Vec::with_capacity(tc);
             for &t in &order {
@@ -1276,10 +1402,26 @@ pub fn set_origin(mesh: &mut Mesh, mode: OriginMode) -> [f32; 3] {
             }
         }
     };
-    for v in 0..vc {
-        mesh.geom.px[v] -= origin[0];
-        mesh.geom.py[v] -= origin[1];
-        mesh.geom.pz[v] -= origin[2];
+    if vc >= 16_384 {
+        let pxp = mesh.geom.px.as_mut_ptr() as usize;
+        let pyp = mesh.geom.py.as_mut_ptr() as usize;
+        let pzp = mesh.geom.pz.as_mut_ptr() as usize;
+        parallel_for(vc, 4096, |s, e| unsafe {
+            let dx = pxp as *mut f32;
+            let dy = pyp as *mut f32;
+            let dz = pzp as *mut f32;
+            for v in s..e {
+                *dx.add(v) -= origin[0];
+                *dy.add(v) -= origin[1];
+                *dz.add(v) -= origin[2];
+            }
+        });
+    } else {
+        for v in 0..vc {
+            mesh.geom.px[v] -= origin[0];
+            mesh.geom.py[v] -= origin[1];
+            mesh.geom.pz[v] -= origin[2];
+        }
     }
     mesh.geom.recompute_aabb();
     mesh.pbvh.invalidate();

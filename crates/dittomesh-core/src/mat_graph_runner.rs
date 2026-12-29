@@ -149,6 +149,10 @@ impl ContentHash {
         self.0 = (self.0 ^ u128::from(word)).wrapping_mul(0x0000_0000_0100_0000_0000_0000_0000_013b);
     }
 
+    fn word64(&mut self, word: u64) {
+        self.0 = (self.0 ^ u128::from(word)).wrapping_mul(0x0000_0000_0100_0000_0000_0000_0000_013b);
+    }
+
     fn floats(&mut self, values: &[f32]) {
         self.word(values.len() as u32);
         values.iter().for_each(|v| self.word(v.to_bits()));
@@ -226,7 +230,39 @@ impl<'a> NodeKeys<'a> {
             let mut hash = ContentHash::new();
             if let Some(map) = maps.get(&kind) {
                 hash.word(map.width);
-                map.data.iter().flatten().for_each(|v| hash.word(v.to_bits()));
+                hash.word(map.data.len() as u32);
+                const CHUNK_PIXELS: usize = 16_384;
+                let data = &map.data;
+                if data.len() <= CHUNK_PIXELS {
+                    for p in data {
+                        let lo = u64::from(p[0].to_bits()) | (u64::from(p[1].to_bits()) << 32);
+                        let hi = u64::from(p[2].to_bits()) | (u64::from(p[3].to_bits()) << 32);
+                        hash.word64(lo);
+                        hash.word64(hi);
+                    }
+                } else {
+                    let n_chunks = data.len().div_ceil(CHUNK_PIXELS);
+                    let mut chunk_hashes = vec![0u128; n_chunks];
+                    let out_p = chunk_hashes.as_mut_ptr() as usize;
+                    parallel_for(n_chunks, 1, |beg, end| unsafe {
+                        let out = out_p as *mut u128;
+                        for ci in beg..end {
+                            let start = ci * CHUNK_PIXELS;
+                            let stop = (start + CHUNK_PIXELS).min(data.len());
+                            let mut h = ContentHash::new();
+                            for p in &data[start..stop] {
+                                let lo = u64::from(p[0].to_bits()) | (u64::from(p[1].to_bits()) << 32);
+                                let hi = u64::from(p[2].to_bits()) | (u64::from(p[3].to_bits()) << 32);
+                                h.word64(lo);
+                                h.word64(hi);
+                            }
+                            *out.add(ci) = h.0;
+                        }
+                    });
+                    for ck in chunk_hashes {
+                        hash.key(ck);
+                    }
+                }
             }
             hash.0
         })

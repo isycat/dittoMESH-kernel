@@ -102,7 +102,9 @@ pub fn corner_tangents(geom: &GeometryStore, tri_uvs: &[[f32; 2]], normals: &[[f
     drop(ids);
 
     // 2. One U direction and one orientation per triangle (parallelized).
-    let mut frames = vec![TriFrame { tangent: None, upright: true }; tc];
+    let mut frames: Vec<TriFrame> = Vec::with_capacity(tc);
+    // SAFETY: `TriFrame` is `Copy`; `parallel_for` below writes every index `0..tc`.
+    unsafe { frames.set_len(tc) };
     let frames_p = frames.as_mut_ptr() as usize;
     parallel_for(tc, 4096, |t0, t1| unsafe {
         let dst = frames_p as *mut TriFrame;
@@ -140,7 +142,9 @@ pub fn corner_tangents(geom: &GeometryStore, tri_uvs: &[[f32; 2]], normals: &[[f
 
     // 4. Around a vertex, triangles that share an edge and a mirroring form a group. A group's tangent
     //    is the sum of its triangles' U directions weighted by the angle each one spans there.
-    let mut out = vec![[1.0f32, 0.0, 0.0, 1.0]; tc * 3];
+    let mut out: Vec<[f32; 4]> = Vec::with_capacity(tc * 3);
+    // SAFETY: `[f32; 4]` is `Copy`; welded vertices partition `0..tc * 3` so every corner is written below.
+    unsafe { out.set_len(tc * 3) };
     let out_p = out.as_mut_ptr() as usize;
     parallel_for(weld_count, 1024, |w0, w1| {
         let dst = out_p as *mut [f32; 4];

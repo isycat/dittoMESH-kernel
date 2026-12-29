@@ -459,8 +459,11 @@ impl SkinData {
             }
         });
 
-        // 3. Build flat CSR adjacency with zero per-vertex Vec allocations (2-pass counting sort).
-        let (row_ptr, col_idx, diag_pos) = build_flat_csr(vc, &geom.tri_indices);
+        // 3. Fused parallel flat CSR adjacency + clamped cotangent Laplacian `L_cot` + Voronoi areas
+        //    (eliminates per-triangle CSR binary searches and single-threaded row sorts).
+        let diff_scale = ((smooth_iterations.max(1) as f32) / 6.0).clamp(0.15, 6.0);
+        let half_diff = 0.5 * diff_scale;
+        let (row_ptr, col_idx, diag_pos, mut a_val, v_area) = build_cotangent_csr(geom, half_diff);
 
         // Per-component visibility fallback: bind disconnected occluded components via nearest bone.
         let mut comp_visited = vec![false; vc];
@@ -498,71 +501,25 @@ impl SkinData {
             }
         }
 
-        // Assemble clamped cotangent Laplacian `L_cot` + Voronoi-scaled heat diagonal `H`.
-        let nnz = col_idx.len();
-        let mut a_val = vec![0.0f32; nnz];
-        let mut v_area = vec![0.0f32; vc];
-        let diff_scale = ((smooth_iterations.max(1) as f32) / 6.0).clamp(0.15, 6.0);
-        let half_diff = 0.5 * diff_scale;
-        for t in 0..tc {
-            let b = t * 3;
-            let t0 = geom.tri_indices[b] as usize;
-            let t1 = geom.tri_indices[b + 1] as usize;
-            let t2 = geom.tri_indices[b + 2] as usize;
-            let p0 = [geom.px[t0], geom.py[t0], geom.pz[t0]];
-            let p1 = [geom.px[t1], geom.py[t1], geom.pz[t1]];
-            let p2 = [geom.px[t2], geom.py[t2], geom.pz[t2]];
-            let e01 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
-            let e02 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
-            let cx = e01[1] * e02[2] - e01[2] * e02[1];
-            let cy = e01[2] * e02[0] - e01[0] * e02[2];
-            let cz = e01[0] * e02[1] - e01[1] * e02[0];
-            let double_area = (cx * cx + cy * cy + cz * cz).sqrt();
-            if double_area < 2e-12 {
-                continue;
-            }
-            let a_third = double_area * (1.0 / 6.0);
-            v_area[t0] += a_third;
-            v_area[t1] += a_third;
-            v_area[t2] += a_third;
-
-            // All three corners share `|(u x v)| == double_area`; compute cotangents with zero extra cross/sqrt/div.
-            let e12 = [p2[0] - p1[0], p2[1] - p1[1], p2[2] - p1[2]];
-            let inv_2area = 1.0 / double_area;
-            let dots = [
-                e02[0] * e12[0] + e02[1] * e12[1] + e02[2] * e12[2],
-                e01[0] * e02[0] + e01[1] * e02[1] + e01[2] * e02[2],
-                -(e01[0] * e12[0] + e01[1] * e12[1] + e01[2] * e12[2]),
-            ];
-            let edges = [(t0, t1), (t1, t2), (t2, t0)];
-            for k in 0..3 {
-                let (i, j) = edges[k];
-                let w = (dots[k] * inv_2area).clamp(0.02, 50.0) * half_diff;
-
-                let si = row_ptr[i] as usize;
-                let ei = row_ptr[i + 1] as usize;
-                if let Ok(rel) = col_idx[si..ei].binary_search(&(j as u32)) {
-                    a_val[si + rel] -= w;
-                }
-                a_val[diag_pos[i] as usize] += w;
-
-                let sj = row_ptr[j] as usize;
-                let ej = row_ptr[j + 1] as usize;
-                if let Ok(rel) = col_idx[sj..ej].binary_search(&(i as u32)) {
-                    a_val[sj + rel] -= w;
-                }
-                a_val[diag_pos[j] as usize] += w;
-            }
-        }
-
-        let mut h_scaled = vec![0.0f32; vc];
+        let mut h_scaled: Vec<f32> = Vec::with_capacity(vc);
+        // SAFETY: `f32` is Copy; `parallel_for` below writes every slot `0..vc`.
+        unsafe { h_scaled.set_len(vc) };
         let mean_area = (v_area.iter().map(|&a| a as f64).sum::<f64>() / vc.max(1) as f64).max(1e-8) as f32;
-        for i in 0..vc {
-            let va = if v_area[i] > 1e-12 { v_area[i] } else { mean_area };
-            let hs = va * h_diag[i];
-            h_scaled[i] = hs;
-            a_val[diag_pos[i] as usize] += hs + 1e-8;
-        }
+        let hs_p = h_scaled.as_mut_ptr() as usize;
+        let av_p = a_val.as_mut_ptr() as usize;
+        let va_ref = &v_area;
+        let hd_ref = &h_diag;
+        let dp_ref = &diag_pos;
+        parallel_for(vc, 4096, |s, e| unsafe {
+            let hs_dst = hs_p as *mut f32;
+            let av_dst = av_p as *mut f32;
+            for i in s..e {
+                let va = if va_ref[i] > 1e-12 { va_ref[i] } else { mean_area };
+                let hs = va * hd_ref[i];
+                *hs_dst.add(i) = hs;
+                *av_dst.add(dp_ref[i] as usize) += hs + 1e-8;
+            }
+        });
 
         // 4. Bucket heated seed vertices `S_b` and Top-K candidate vertices per bone in O(V * K) flat CSR!
         let mut seed_counts = vec![0u32; nb];
@@ -1058,61 +1015,175 @@ fn exclusive_prefix_u32(counts: &[u32]) -> (Vec<u32>, Vec<u32>) {
     (ptr, write)
 }
 
-/// Builds a sorted, deduplicated flat CSR vertex-adjacency graph (including self-diagonal) with zero per-vertex Vecs.
-fn build_flat_csr(vc: usize, tri_indices: &[u32]) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
-    let mut deg = vec![1u32; vc];
+/// Builds a sorted, deduplicated flat CSR vertex-adjacency graph fused with clamped cotangent
+/// Laplacian weights `L_cot` and Voronoi vertex areas in parallel (zero CSR binary searches).
+fn build_cotangent_csr(geom: &GeometryStore, half_diff: f32) -> (Vec<u32>, Vec<u32>, Vec<u32>, Vec<f32>, Vec<f32>) {
+    let vc = geom.vertex_count();
+    let tri_indices = &geom.tri_indices;
     let tc = tri_indices.len() / 3;
+
+    // 1. Compute per-triangle area/3 and 3 clamped cotangent edge weights in parallel.
+    let mut tri_data: Vec<[f32; 4]> = Vec::with_capacity(tc);
+    // SAFETY: `[f32; 4]` is Copy; `parallel_for` writes every triangle `0..tc`.
+    unsafe { tri_data.set_len(tc) };
+    let td_p = tri_data.as_mut_ptr() as usize;
+    parallel_for(tc, 2048, |s, e| unsafe {
+        let dst = td_p as *mut [f32; 4];
+        for t in s..e {
+            let b = t * 3;
+            let t0 = tri_indices[b] as usize;
+            let t1 = tri_indices[b + 1] as usize;
+            let t2 = tri_indices[b + 2] as usize;
+            let p0 = [geom.px[t0], geom.py[t0], geom.pz[t0]];
+            let p1 = [geom.px[t1], geom.py[t1], geom.pz[t1]];
+            let p2 = [geom.px[t2], geom.py[t2], geom.pz[t2]];
+            let e01 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+            let e02 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+            let cx = e01[1] * e02[2] - e01[2] * e02[1];
+            let cy = e01[2] * e02[0] - e01[0] * e02[2];
+            let cz = e01[0] * e02[1] - e01[1] * e02[0];
+            let double_area = (cx * cx + cy * cy + cz * cz).sqrt();
+            if double_area < 2e-12 {
+                *dst.add(t) = [0.0; 4];
+                continue;
+            }
+            let e12 = [p2[0] - p1[0], p2[1] - p1[1], p2[2] - p1[2]];
+            let inv_2area = 1.0 / double_area;
+            let d0 = e02[0] * e12[0] + e02[1] * e12[1] + e02[2] * e12[2];
+            let d1 = e01[0] * e02[0] + e01[1] * e02[1] + e01[2] * e02[2];
+            let d2 = -(e01[0] * e12[0] + e01[1] * e12[1] + e01[2] * e12[2]);
+            *dst.add(t) = [
+                double_area * (1.0 / 6.0),
+                (d0 * inv_2area).clamp(0.02, 50.0) * half_diff,
+                (d1 * inv_2area).clamp(0.02, 50.0) * half_diff,
+                (d2 * inv_2area).clamp(0.02, 50.0) * half_diff,
+            ];
+        }
+    });
+
+    // 2. Count raw degrees and scatter `(col, cot_weight)` half-edges + vertex areas.
+    let mut deg = vec![1u32; vc];
+    let mut v_area = vec![0.0f32; vc];
     for t in 0..tc {
         let b = t * 3;
-        deg[tri_indices[b] as usize] += 2;
-        deg[tri_indices[b + 1] as usize] += 2;
-        deg[tri_indices[b + 2] as usize] += 2;
+        let t0 = tri_indices[b] as usize;
+        let t1 = tri_indices[b + 1] as usize;
+        let t2 = tri_indices[b + 2] as usize;
+        deg[t0] += 2;
+        deg[t1] += 2;
+        deg[t2] += 2;
+        let a_third = tri_data[t][0];
+        if a_third > 0.0 {
+            v_area[t0] += a_third;
+            v_area[t1] += a_third;
+            v_area[t2] += a_third;
+        }
     }
     let (raw_ptr, mut write) = exclusive_prefix_u32(&deg);
     let raw_total = *raw_ptr.last().unwrap_or(&0) as usize;
-    let mut raw_cols: Vec<u32> = Vec::with_capacity(raw_total);
-    // SAFETY: `u32` is Copy POD and the self + edge scatter loops write every slot `0..raw_total` once.
-    unsafe { raw_cols.set_len(raw_total); }
+    let mut raw: Vec<(u32, f32)> = Vec::with_capacity(raw_total);
+    // SAFETY: `(u32, f32)` is Copy; the self + edge scatter loops write every slot `0..raw_total` once.
+    unsafe { raw.set_len(raw_total) };
     for v in 0..vc {
-        raw_cols[write[v] as usize] = v as u32;
+        raw[write[v] as usize] = (v as u32, 0.0);
         write[v] += 1;
     }
     for t in 0..tc {
         let b = t * 3;
         let tri = [tri_indices[b], tri_indices[b + 1], tri_indices[b + 2]];
+        let wts = [tri_data[t][1], tri_data[t][2], tri_data[t][3]];
         for k in 0..3 {
             let u = tri[k];
             let v = tri[(k + 1) % 3];
-            raw_cols[write[u as usize] as usize] = v;
+            let w = wts[k];
+            raw[write[u as usize] as usize] = (v, w);
             write[u as usize] += 1;
-            raw_cols[write[v as usize] as usize] = u;
+            raw[write[v as usize] as usize] = (u, w);
             write[v as usize] += 1;
         }
     }
-    let mut row_ptr = Vec::with_capacity(vc + 1);
-    let mut col_idx = Vec::with_capacity(raw_cols.len() / 2 + vc);
-    let mut diag_pos: Vec<u32> = Vec::with_capacity(vc);
-    // SAFETY: `u32` is Copy POD and every row `i` contains diagonal entry `i`, writing `diag_pos[i]`.
-    unsafe { diag_pos.set_len(vc); }
-    row_ptr.push(0u32);
-    for i in 0..vc {
-        let s = raw_ptr[i] as usize;
-        let e = raw_ptr[i + 1] as usize;
-        let slice = &mut raw_cols[s..e];
-        slice.sort_unstable();
-        let mut prev = u32::MAX;
-        for &nb_v in slice.iter() {
-            if nb_v != prev {
-                if nb_v == i as u32 {
-                    diag_pos[i] = col_idx.len() as u32;
+
+    // 3. Sort, deduplicate, and sum cotangent weights per vertex row in parallel.
+    let mut uniq_deg: Vec<u32> = Vec::with_capacity(vc);
+    // SAFETY: `u32` is Copy; `parallel_for` writes every slot `0..vc`.
+    unsafe { uniq_deg.set_len(vc) };
+    let raw_p = raw.as_mut_ptr() as usize;
+    let ud_p = uniq_deg.as_mut_ptr() as usize;
+    let rp_ref = &raw_ptr;
+    parallel_for(vc, 2048, |s, e| unsafe {
+        let rp = raw_p as *mut (u32, f32);
+        let ud = ud_p as *mut u32;
+        for i in s..e {
+            let rs = rp_ref[i] as usize;
+            let re = rp_ref[i + 1] as usize;
+            let slice = std::slice::from_raw_parts_mut(rp.add(rs), re - rs);
+            slice.sort_unstable_by_key(|&(c, _)| c);
+            let mut out_len = 0usize;
+            let mut diag_idx = 0usize;
+            let mut diag_sum = 0.0f32;
+            let self_id = i as u32;
+            let mut k = 0usize;
+            while k < slice.len() {
+                let col = slice[k].0;
+                let mut w_sum = slice[k].1;
+                k += 1;
+                while k < slice.len() && slice[k].0 == col {
+                    w_sum += slice[k].1;
+                    k += 1;
                 }
-                col_idx.push(nb_v);
-                prev = nb_v;
+                if col == self_id {
+                    diag_idx = out_len;
+                    slice[out_len] = (col, 0.0);
+                } else {
+                    diag_sum += w_sum;
+                    slice[out_len] = (col, -w_sum);
+                }
+                out_len += 1;
+            }
+            slice[diag_idx].1 = diag_sum;
+            *ud.add(i) = out_len as u32;
+        }
+    });
+
+    // 4. Compact merged rows into final CSR arrays in parallel.
+    let (row_ptr, _) = exclusive_prefix_u32(&uniq_deg);
+    let nnz = *row_ptr.last().unwrap_or(&0) as usize;
+    let mut col_idx: Vec<u32> = Vec::with_capacity(nnz);
+    let mut a_val: Vec<f32> = Vec::with_capacity(nnz);
+    let mut diag_pos: Vec<u32> = Vec::with_capacity(vc);
+    // SAFETY: Copy POD types; `parallel_for` writes every slot `0..nnz` and `0..vc`.
+    unsafe {
+        col_idx.set_len(nnz);
+        a_val.set_len(nnz);
+        diag_pos.set_len(vc);
+    }
+    let ci_p = col_idx.as_mut_ptr() as usize;
+    let av_p = a_val.as_mut_ptr() as usize;
+    let dp_p = diag_pos.as_mut_ptr() as usize;
+    let raw_ref = &raw;
+    let row_ptr_ref = &row_ptr;
+    let ud_ref = &uniq_deg;
+    parallel_for(vc, 4096, |s, e| unsafe {
+        let ci = ci_p as *mut u32;
+        let av = av_p as *mut f32;
+        let dp = dp_p as *mut u32;
+        for i in s..e {
+            let rs = rp_ref[i] as usize;
+            let len = ud_ref[i] as usize;
+            let dst = row_ptr_ref[i] as usize;
+            let self_id = i as u32;
+            for k in 0..len {
+                let (col, val) = raw_ref[rs + k];
+                *ci.add(dst + k) = col;
+                *av.add(dst + k) = val;
+                if col == self_id {
+                    *dp.add(i) = (dst + k) as u32;
+                }
             }
         }
-        row_ptr.push(col_idx.len() as u32);
-    }
-    (row_ptr, col_idx, diag_pos)
+    });
+
+    (row_ptr, col_idx, diag_pos, a_val, v_area)
 }
 
 #[inline]

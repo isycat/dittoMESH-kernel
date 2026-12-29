@@ -10742,11 +10742,15 @@ pub unsafe extern "C" fn dm_mat_stack_set_brush_alpha(
             Some(existing) if existing.width == width && existing.height == height && existing.data.len() == count => {
                 // Skip heap alloc and dirty writes when only the brush angle changed between dabs.
                 if existing.data.as_slice() != incoming {
-                    existing.data.copy_from_slice(incoming);
+                    std::sync::Arc::make_mut(existing).data.copy_from_slice(incoming);
                 }
             }
             slot => {
-                *slot = Some(dittomesh_core::sculpt_b5_ext::BrushTextureStamp::new(width, height, incoming.to_vec()));
+                *slot = Some(std::sync::Arc::new(dittomesh_core::sculpt_b5_ext::BrushTextureStamp::new(
+                    width,
+                    height,
+                    incoming.to_vec(),
+                )));
             }
         }
     }

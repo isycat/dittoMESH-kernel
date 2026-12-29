@@ -2,7 +2,7 @@
 //! painted plane, fill texture and baked map reduced, so it blends in a fraction of the time.
 
 use super::*;
-use crate::material_graph::{Texture, linear_to_srgb_lut, srgb_to_linear};
+use crate::material_graph::{linear_to_srgb_lut, srgb_to_linear};
 use crate::tiled_tex::TILE_TEXELS;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
@@ -203,23 +203,38 @@ impl<'a> Reduce<'a> {
         let blank = tex.blank_value();
         let alpha = alpha.filter(|alpha| !alpha.is_empty());
         let columns = tex.width.div_ceil(SIDE);
-        TiledTex::from_pieces(w, h, blank, |[x0, y0, x1, y1]| {
-            let mut out = Texture::new(x1 - x0, y1 - y0, blank);
+        TiledTex::from_tile_buf_opt(w, h, blank, |[x0, y0, x1, y1], buf| {
             let (from, to) = ([x0 * factor, y0 * factor], [x1 * factor, y1 * factor]);
-            for tile_y in from[1] / SIDE..to[1].div_ceil(SIDE) {
-                for tile_x in from[0] / SIDE..to[0].div_ceil(SIDE) {
+            let ty_end = to[1].div_ceil(SIDE);
+            let tx_end = to[0].div_ceil(SIDE);
+            let mut any = false;
+            'scan: for tile_y in from[1] / SIDE..ty_end {
+                for tile_x in from[0] / SIDE..tx_end {
                     if !tex.is_unpainted((tile_y * columns + tile_x) as usize) {
-                        let area = [tile_x * SIDE, tile_y * SIDE, ((tile_x + 1) * SIDE).min(to[0]), ((tile_y + 1) * SIDE).min(to[1])];
-                        self.average(tex, alpha, area, from, &mut out);
+                        any = true;
+                        break 'scan;
                     }
                 }
             }
-            out
+            if !any {
+                return false;
+            }
+            buf.fill(blank);
+            let out_w = x1 - x0;
+            for tile_y in from[1] / SIDE..ty_end {
+                for tile_x in from[0] / SIDE..tx_end {
+                    if !tex.is_unpainted((tile_y * columns + tile_x) as usize) {
+                        let area = [tile_x * SIDE, tile_y * SIDE, ((tile_x + 1) * SIDE).min(to[0]), ((tile_y + 1) * SIDE).min(to[1])];
+                        self.average(tex, alpha, area, from, out_w, buf);
+                    }
+                }
+            }
+            true
         })
     }
 
     /// Writes the blocks of one tile, whose edge is a multiple of the block's.
-    fn average<const N: usize>(&self, tex: &TiledTex<N>, alpha: Option<&TiledTex>, [x0, y0, x1, y1]: Rect, origin: [u32; 2], out: &mut Texture<N>) {
+    fn average<const N: usize>(&self, tex: &TiledTex<N>, alpha: Option<&TiledTex>, [x0, y0, x1, y1]: Rect, origin: [u32; 2], out_w: u32, out: &mut [[f32; N]]) {
         let factor = self.factor as usize;
         let count = (x1 - x0) as usize;
         let mut sums = [([0.0f32; N], 0.0f32); SIDE as usize];
@@ -240,8 +255,8 @@ impl<'a> Reduce<'a> {
                     *total += weight;
                 }
             }
-            let at = ((row - origin[1]) / self.factor * out.width + (x0 - origin[0]) / self.factor) as usize;
-            for (out, (sum, total)) in out.data[at..].iter_mut().zip(&sums[..count / factor]) {
+            let at = ((row - origin[1]) / self.factor * out_w + (x0 - origin[0]) / self.factor) as usize;
+            for (out, (sum, total)) in out[at..].iter_mut().zip(&sums[..count / factor]) {
                 if *total > 0.0 {
                     *out = sum.map(|sum| sum / total);
                 }
@@ -260,31 +275,58 @@ fn reduce_maps(maps: &PackedPbrMaps, factor: u32, color: bool) -> PackedPbrMaps 
         if map.is_empty() {
             return Vec::new();
         }
-        let mut out = vec![0u32; (w * h) as usize];
+        let total = (w * h) as usize;
+        let mut out: Vec<u32> = Vec::with_capacity(total);
+        // SAFETY: every row belongs to one call, and all `w * h` pixels are written before read.
+        unsafe { out.set_len(total) };
         let texels = out.as_mut_ptr() as usize;
-        parallel_for(h as usize, 8, |from, to| {
-            for y in from..to {
-                for x in 0..w as usize {
-                    let mut sums = [0.0f32; 4];
-                    for sy in 0..factor as usize {
-                        let first = (y * factor as usize + sy) * maps.width as usize + x * factor as usize;
-                        for px in &map[first..first + factor as usize] {
-                            for (k, sum) in sums.iter_mut().enumerate() {
-                                let byte = (px >> (24 - 8 * k)) as u8;
-                                *sum += if color { to_linear[usize::from(byte)] } else { f32::from(byte) * INV_255 };
+        if color {
+            parallel_for(h as usize, 8, |from, to| {
+                for y in from..to {
+                    for x in 0..w as usize {
+                        let mut sums = [0.0f32; 4];
+                        for sy in 0..factor as usize {
+                            let first = (y * factor as usize + sy) * maps.width as usize + x * factor as usize;
+                            for &px in &map[first..first + factor as usize] {
+                                sums[0] += to_linear[(px >> 24) as usize];
+                                sums[1] += to_linear[((px >> 16) & 0xFF) as usize];
+                                sums[2] += to_linear[((px >> 8) & 0xFF) as usize];
+                                sums[3] += to_linear[(px & 0xFF) as usize];
                             }
                         }
+                        let px = sums.iter().fold(0u32, |px, sum| {
+                            let value = linear_to_srgb_lut(sum * inv_count);
+                            px << 8 | (value * 255.0 + 0.5) as u32
+                        });
+                        // SAFETY: every row belongs to one call, and `out` outlives the loop.
+                        unsafe { *(texels as *mut u32).add(y * w as usize + x) = px };
                     }
-                    let px = sums.iter().fold(0u32, |px, sum| {
-                        let avg = sum * inv_count;
-                        let value = if color { linear_to_srgb_lut(avg) } else { avg };
-                        px << 8 | (value * 255.0 + 0.5) as u32
-                    });
-                    // SAFETY: every row belongs to one call, and `out` outlives the loop.
-                    unsafe { *(texels as *mut u32).add(y * w as usize + x) = px };
                 }
-            }
-        });
+            });
+        } else {
+            parallel_for(h as usize, 8, |from, to| {
+                for y in from..to {
+                    for x in 0..w as usize {
+                        let mut sums = [0.0f32; 4];
+                        for sy in 0..factor as usize {
+                            let first = (y * factor as usize + sy) * maps.width as usize + x * factor as usize;
+                            for &px in &map[first..first + factor as usize] {
+                                sums[0] += f32::from((px >> 24) as u8) * INV_255;
+                                sums[1] += f32::from(((px >> 16) & 0xFF) as u8) * INV_255;
+                                sums[2] += f32::from(((px >> 8) & 0xFF) as u8) * INV_255;
+                                sums[3] += f32::from((px & 0xFF) as u8) * INV_255;
+                            }
+                        }
+                        let px = sums.iter().fold(0u32, |px, sum| {
+                            let value = sum * inv_count;
+                            px << 8 | (value * 255.0 + 0.5) as u32
+                        });
+                        // SAFETY: every row belongs to one call, and `out` outlives the loop.
+                        unsafe { *(texels as *mut u32).add(y * w as usize + x) = px };
+                    }
+                }
+            });
+        }
         out
     };
     PackedPbrMaps { width: w, height: h, base: reduce(&maps.base, color), aorm: reduce(&maps.aorm, false), emissive: reduce(&maps.emissive, false), glow: maps.glow, normal: reduce(&maps.normal, false) }

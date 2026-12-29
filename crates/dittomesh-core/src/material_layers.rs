@@ -241,28 +241,6 @@ pub fn tri_uvs_to_atlas_px(uvs: [[f32; 2]; 3], w: u32, h: u32, tile_cols: u32, t
     [map_pt(uvs[0]), map_pt(uvs[1]), map_pt(uvs[2])]
 }
 
-#[inline]
-fn uv_to_atlas_px(uv: [f32; 2], w: u32, h: u32, tile_cols: u32, tile_rows: u32) -> (usize, usize) {
-    let cols = tile_cols.max(1);
-    let rows = tile_rows.max(1);
-    if cols == 1 && rows == 1 {
-        let lu = if uv[0] >= 0.0 && uv[0] <= 1.0 { uv[0] } else { uv[0] - uv[0].floor() };
-        let lv = if uv[1] >= 0.0 && uv[1] <= 1.0 { uv[1] } else { uv[1] - uv[1].floor() };
-        let px = ((lu * w as f32) as usize).min(w as usize - 1);
-        let py = ((lv * h as f32) as usize).min(h as usize - 1);
-        return (px, py);
-    }
-    let tile_w = (w / cols).max(1) as f32;
-    let tile_h = (h / rows).max(1) as f32;
-    let tu = (uv[0].floor() as i32).clamp(0, cols as i32 - 1) as f32;
-    let tv = (uv[1].floor() as i32).clamp(0, rows as i32 - 1) as f32;
-    let lu = (uv[0] - tu).clamp(0.0, 0.999_99);
-    let lv = (uv[1] - tv).clamp(0.0, 0.999_99);
-    let px = (((tu + lu) * tile_w) as usize).min(w as usize - 1);
-    let py = (((tv + lv) * tile_h) as usize).min(h as usize - 1);
-    (px, py)
-}
-
 #[inline(always)]
 fn accum_channel_alpha(cur_a: f32, wt: f32) -> (f32, f32) {
     let new_a = (cur_a + wt * (1.0 - cur_a)).clamp(0.0, 1.0);
@@ -338,7 +316,12 @@ pub fn dilate_tex2d_batch(texs: &mut [&mut Tex2D], coverage: &[u8], margin_px: u
     for _ in 0..margin_px {
         if frontier.is_empty() { break; }
         let flen = frontier.len();
-        out_colors.resize(flen * nt, [0.0f32; 4]);
+        let needed = flen * nt;
+        if out_colors.capacity() < needed {
+            out_colors.reserve(needed - out_colors.len());
+        }
+        // SAFETY: `[f32; 4]` is Copy; every slot `0..needed` is written in `parallel_for` below.
+        unsafe { out_colors.set_len(needed) };
         let oc_p = out_colors.as_mut_ptr() as usize;
         let f_ref = &frontier;
         let cov_r = &cov;
@@ -375,18 +358,27 @@ pub fn dilate_tex2d_batch(texs: &mut [&mut Tex2D], coverage: &[u8], margin_px: u
                         }
                         *oc.add(i * nt + t_idx) = [sr * inv, sg * inv, sb * inv, sa * inv];
                     }
+                } else {
+                    for t_idx in 0..nt {
+                        *oc.add(i * nt + t_idx) = [0.0; 4];
+                    }
                 }
             }
         });
-        next_frontier.clear();
-        for (i, &idx_u32) in frontier.iter().enumerate() {
-            let idx = idx_u32 as usize;
-            let base = i * nt;
-            for t_idx in 0..nt {
-                texs[t_idx].data[idx] = out_colors[base + t_idx];
+        let cov_p = cov.as_mut_ptr() as usize;
+        let oc_r = out_colors.as_slice();
+        parallel_for(flen, 1024, |s, e| unsafe {
+            let cov_ptr = cov_p as *mut u8;
+            for i in s..e {
+                let idx = f_ref[i] as usize;
+                let base = i * nt;
+                for (t_idx, &tp) in tp_ref.iter().enumerate() {
+                    *(tp as *mut [f32; 4]).add(idx) = oc_r[base + t_idx];
+                }
+                *cov_ptr.add(idx) = 1;
             }
-            cov[idx] = 1;
-        }
+        });
+        next_frontier.clear();
         for &idx_u32 in &frontier {
             let idx = idx_u32 as usize;
             let y = idx / tw;
@@ -1687,7 +1679,7 @@ pub struct MaterialLayerStack {
     /// Active material/brush alignment mode (`BrushAligned`, `ModelAligned`, `WorldAligned`, `Uv`).
     pub brush_alignment: BrushAlignment,
     /// Optional Substance-style 2D grayscale brush alpha stencil modulated onto 3D paint dabs.
-    pub brush_alpha: Option<BrushTextureStamp>,
+    pub brush_alpha: Option<std::sync::Arc<BrushTextureStamp>>,
     /// Tangent-plane rotation angle (radians) for `brush_alpha` stamping.
     pub brush_angle_rad: f32,
     /// Active brush emissive RGB color (used by 3D/2D/PolygonFill/Particle painting when `PbrChannelMask::EMISSIVE` is set).
@@ -1714,6 +1706,10 @@ pub struct MaterialLayerStack {
     dirty_height_varied: bool,
     /// Reusable zero-alloc scratch for dirty gutter `(dst, src)` copies in `evaluate_dirty`.
     eval_gutter_scratch: Vec<(u32, u32)>,
+    /// Reusable zero-alloc scratch for per-frame `evaluate_dirty` / `pack_dirty_pbr_tiles_argb_flipped`.
+    eval_tiles_scratch: Option<DirtyTileGrid>,
+    eval_dirty_ids_scratch: Vec<u32>,
+    eval_rects_scratch: Vec<[u32; 4]>,
     /// Shared by every brush that paints texels under a stroke.
     surface: SurfaceMap,
     /// Lazy per-tile cache of flattened layers strictly below `last_edited_layer_id` (O(1) compositing!).
@@ -1804,6 +1800,9 @@ impl MaterialLayerStack {
             gutter_by_tile: Vec::new(),
             dirty_height_varied: false,
             eval_gutter_scratch: Vec::new(),
+            eval_tiles_scratch: None,
+            eval_dirty_ids_scratch: Vec::new(),
+            eval_rects_scratch: Vec::new(),
             surface: SurfaceMap::default(),
             below_cache: None,
             last_edited_layer_id: None,
@@ -2294,6 +2293,12 @@ impl MaterialLayerStack {
         let mut frontier: Vec<u32> = borders.into_iter().flat_map(|(_, found)| found).collect();
         let mut next_frontier: Vec<u32> = Vec::new();
         let mut padded: Vec<u32> = Vec::new();
+        let w_pow2 = wu.is_power_of_two();
+        let w_mask = wu.saturating_sub(1);
+        let w_shift = wu.trailing_zeros();
+        let single_tile = cols == 1 && rows == 1;
+        let wi = wu as i32;
+        let hi = hu as i32;
         for _pass in 0..GUTTER_PASSES {
             next_frontier.clear();
             for &cur in &frontier {
@@ -2302,17 +2307,22 @@ impl MaterialLayerStack {
                 if root_src == u32::MAX {
                     continue;
                 }
-                let cx = (ci % wu) as i32;
-                let cy = (ci / wu) as i32;
-                let tx = cx / tile_w;
-                let ty = cy / tile_h;
+                let (cx, cy) = if w_pow2 {
+                    ((ci & w_mask) as i32, (ci >> w_shift) as i32)
+                } else {
+                    ((ci % wu) as i32, (ci / wu) as i32)
+                };
+                let (x_lo, x_hi, y_lo, y_hi) = if single_tile {
+                    (0, wi, 0, hi)
+                } else {
+                    let tx0 = (cx / tile_w) * tile_w;
+                    let ty0 = (cy / tile_h) * tile_h;
+                    (tx0, (tx0 + tile_w).min(wi), ty0, (ty0 + tile_h).min(hi))
+                };
                 for (dx, dy) in GUTTER_STEPS {
                     let nx = cx + dx;
                     let ny = cy + dy;
-                    if nx < 0 || nx >= wu as i32 || ny < 0 || ny >= hu as i32 {
-                        continue;
-                    }
-                    if (nx / tile_w) != tx || (ny / tile_h) != ty {
+                    if nx < x_lo || nx >= x_hi || ny < y_lo || ny >= y_hi {
                         continue;
                     }
                     let ni = ny as usize * wu + nx as usize;
@@ -2786,10 +2796,12 @@ impl MaterialLayerStack {
         }
         let pending = std::mem::replace(&mut self.last_eval_channels, 0);
         self.last_eval_rect = None;
-        let mut rects = Vec::new();
+        let mut rects = std::mem::take(&mut self.eval_rects_scratch);
+        rects.clear();
         self.last_eval_tiles.collect_merged_rects(&mut rects);
         self.last_eval_tiles.clear();
         if full_repack {
+            self.eval_rects_scratch = rects;
             texture_pack::pack(&self.composite, (w, h), &[[0, 0, w, h]], &mut images, false);
             out_rects[0] = [0, 0, w, h];
             return (1, PACK_CH_ALL);
@@ -2812,17 +2824,20 @@ impl MaterialLayerStack {
         let mut channels = packed.iter().fold(0, |all, (_, changed)| all | changed);
         // Callers pack custom channels over the same rectangles, and one of those goes into the first image.
         if self.custom_channels.is_empty() {
-            let mut changed = DirtyTileGrid::new(w, h);
-            packed.iter().filter(|(_, changed)| *changed != 0).for_each(|([x, y, ..], _)| changed.mark_pixel(*x, *y));
-            changed.collect_merged_rects(&mut rects);
+            // Reuse `self.last_eval_tiles` (just cleared above) to avoid allocating a fresh `DirtyTileGrid` per paint frame.
+            packed.iter().filter(|(_, changed)| *changed != 0).for_each(|([x, y, ..], _)| self.last_eval_tiles.mark_pixel(*x, *y));
+            self.last_eval_tiles.collect_merged_rects(&mut rects);
+            self.last_eval_tiles.clear();
         } else if !rects.is_empty() {
             channels |= PACK_CH_BASE;
         }
         texture_pack::join(&mut rects, out_rects.len());
+        let rect_count = rects.len() as u32;
         for (out, [x0, y0, x1, y1]) in out_rects.iter_mut().zip(&rects) {
             *out = [*x0, h - y1, x1 - x0, y1 - y0];
         }
-        (rects.len() as u32, channels)
+        self.eval_rects_scratch = rects;
+        (rect_count, channels)
     }
 
     /// Packs registered OpenPBR secondary-lobe custom channels (`Coat`, `Coat Roughness`, `Sheen`/`Fuzz`, `Subsurface`)
@@ -2837,8 +2852,7 @@ impl MaterialLayerStack {
     ) -> bool {
         let find = |names: &[&str]| -> Option<&[ [f32; 4] ]> {
             self.composite.custom.iter().find_map(|(k, v)| {
-                let kl = k.to_ascii_lowercase();
-                if names.iter().any(|&n| kl == n) { Some(v.data.as_slice()) } else { None }
+                if names.iter().any(|&n| k.eq_ignore_ascii_case(n)) { Some(v.data.as_slice()) } else { None }
             })
         };
         let coat = find(&["coat", "clearcoat"]);
@@ -3120,7 +3134,7 @@ impl MaterialLayerStack {
                 face_group: self.active_face_group,
                 brush_alpha: match first {
                     Some(first) => first.brush_alpha.clone(),
-                    None => self.brush_alpha.clone().map(std::sync::Arc::new),
+                    None => self.brush_alpha.clone(),
                 },
                 brush_angle_rad: self.brush_angle_rad,
                 maps: match first {
@@ -3157,7 +3171,7 @@ impl MaterialLayerStack {
                 hardness: 0.0,
                 strength: brush.strength,
                 flow: if eraser || brush.channels.contains(PbrChannelMask::OPACITY) { 1.0 } else { brush.base_color[3].clamp(0.0, 1.0) },
-                stamp: stamp.as_ref(),
+                stamp: stamp.as_deref(),
                 angle: self.brush_angle_rad,
                 face_group: self.active_face_group,
             };
@@ -3272,7 +3286,7 @@ impl MaterialLayerStack {
                 face_group: self.active_face_group,
                 brush_alpha: match first {
                     Some(first) => first.brush_alpha.clone(),
-                    None => self.brush_alpha.clone().map(std::sync::Arc::new),
+                    None => self.brush_alpha.clone(),
                 },
                 brush_angle_rad: self.brush_angle_rad,
                 maps: match first {
@@ -3306,7 +3320,7 @@ impl MaterialLayerStack {
             hardness: self.brush_falloff_hardness.clamp(0.0, 1.0),
             strength: brush.strength,
             flow: if eraser || brush.channels.contains(PbrChannelMask::OPACITY) { 1.0 } else { brush.base_color[3].clamp(0.0, 1.0) },
-            stamp: stamp.as_ref(),
+            stamp: stamp.as_deref(),
             angle: self.brush_angle_rad,
             face_group: self.active_face_group,
         };
@@ -3760,24 +3774,43 @@ impl MaterialLayerStack {
     pub fn build_packed_export_tex(&self, preset_code: u32) -> Tex2D {
         let w = self.width;
         let h = self.height;
-        let mut out = Tex2D::new(w, h, [1.0, 1.0, 1.0, 1.0]);
+        let n = (w as usize) * (h as usize);
+        let mut data: Vec<[f32; 4]> = Vec::with_capacity(n);
         let ao = &self.composite.ao.data;
         let rg = &self.composite.roughness.data;
         let mt = &self.composite.metallic.data;
-        let dst_p = out.data.as_mut_ptr() as usize;
-        parallel_for(out.data.len(), 4096, |s, e| unsafe {
+        let dst_p = data.as_mut_ptr() as usize;
+        parallel_for(n, 4096, |s, e| unsafe {
             let dst = dst_p as *mut [f32; 4];
-            for i in s..e {
-                let a = ao[i][0].clamp(0.0, 1.0);
-                let r = rg[i][0].clamp(0.0, 1.0);
-                let m = mt[i][0].clamp(0.0, 1.0);
-                *dst.add(i) = match preset_code {
-                    1 => [m, a, 0.5, (1.0 - r).clamp(0.0, 1.0)],
-                    2 => [1.0, r, m, 1.0],
-                    _ => [a, r, m, 1.0],
-                };
+            match preset_code {
+                1 => {
+                    for i in s..e {
+                        let a = ao[i][0].clamp(0.0, 1.0);
+                        let r = rg[i][0].clamp(0.0, 1.0);
+                        let m = mt[i][0].clamp(0.0, 1.0);
+                        dst.add(i).write([m, a, 0.5, (1.0 - r).clamp(0.0, 1.0)]);
+                    }
+                }
+                2 => {
+                    for i in s..e {
+                        let r = rg[i][0].clamp(0.0, 1.0);
+                        let m = mt[i][0].clamp(0.0, 1.0);
+                        dst.add(i).write([1.0, r, m, 1.0]);
+                    }
+                }
+                _ => {
+                    for i in s..e {
+                        let a = ao[i][0].clamp(0.0, 1.0);
+                        let r = rg[i][0].clamp(0.0, 1.0);
+                        let m = mt[i][0].clamp(0.0, 1.0);
+                        dst.add(i).write([a, r, m, 1.0]);
+                    }
+                }
             }
         });
+        // SAFETY: `parallel_for` wrote every element in `0..n`.
+        unsafe { data.set_len(n) };
+        let mut out = Tex2D { width: w, height: h, data };
         self.fill_gaps([&mut out]);
         out
     }
@@ -3886,12 +3919,14 @@ impl MaterialLayerStack {
         let mut painted = 0u32;
         for py in y0..y1 {
             let dy = (py as f32 + 0.5 - cy) * inv_ry;
+            let dy2 = dy * dy;
             for px in x0..x1 {
                 let dx = (px as f32 + 0.5 - cx) * inv_rx;
-                let d = (dx * dx + dy * dy).sqrt();
-                if d > 1.0 {
+                let d2 = dx * dx + dy2;
+                if d2 > 1.0 {
                     continue;
                 }
+                let d = d2.sqrt();
                 let mut a = (eval_falloff_with_hardness(falloff, d, hardness) * str_clamped).clamp(0.0, 1.0);
                 if let Some(stamp) = &alpha_stamp {
                     let rx_u = (dx * ang_c - dy * ang_s) * 0.5 + 0.5;
@@ -4234,13 +4269,64 @@ impl MaterialLayerStack {
         if !found {
             return None;
         }
-        let (px, py) = uv_to_atlas_px(best_uv, self.width, self.height, self.udim_cols, self.udim_rows);
-        let idx = py * self.width as usize + px;
-        let bc = self.composite.base_color.data[idx];
-        let met = self.composite.metallic.data[idx][0];
-        let rough = self.composite.roughness.data[idx][0];
-        let h = self.composite.height.data[idx][0];
-        Some([bc[0], bc[1], bc[2], met, rough, h])
+        let cols = self.udim_cols.max(1);
+        let rows = self.udim_rows.max(1);
+        let tile_w = (self.width / cols).max(1);
+        let tile_h = (self.height / rows).max(1);
+        let (tu, tv, lu, lv) = if cols == 1 && rows == 1 {
+            let lu = if best_uv[0] >= 0.0 && best_uv[0] <= 1.0 { best_uv[0] } else { best_uv[0] - best_uv[0].floor() };
+            let lv = if best_uv[1] >= 0.0 && best_uv[1] <= 1.0 { best_uv[1] } else { best_uv[1] - best_uv[1].floor() };
+            (0u32, 0u32, lu, lv)
+        } else {
+            let tu = (best_uv[0].floor() as i32).clamp(0, cols as i32 - 1) as u32;
+            let tv = (best_uv[1].floor() as i32).clamp(0, rows as i32 - 1) as u32;
+            let lu = (best_uv[0] - tu as f32).clamp(0.0, 1.0);
+            let lv = (best_uv[1] - tv as f32).clamp(0.0, 1.0);
+            (tu, tv, lu, lv)
+        };
+        let x_lo = (tu * tile_w) as usize;
+        let y_lo = (tv * tile_h) as usize;
+        let x_hi = ((tu + 1) * tile_w).min(self.width).saturating_sub(1) as usize;
+        let y_hi = ((tv + 1) * tile_h).min(self.height).saturating_sub(1) as usize;
+        let fx = (lu * tile_w as f32 - 0.5).clamp(0.0, (tile_w - 1) as f32);
+        let fy = (lv * tile_h as f32 - 0.5).clamp(0.0, (tile_h - 1) as f32);
+        let dx0 = fx.floor() as usize;
+        let dy0 = fy.floor() as usize;
+        let tx = fx - dx0 as f32;
+        let ty = fy - dy0 as f32;
+        let ix0 = (x_lo + dx0).min(x_hi);
+        let ix1 = (ix0 + 1).min(x_hi);
+        let iy0 = (y_lo + dy0).min(y_hi);
+        let iy1 = (iy0 + 1).min(y_hi);
+        let wu = self.width as usize;
+        let i00 = iy0 * wu + ix0;
+        let i10 = iy0 * wu + ix1;
+        let i01 = iy1 * wu + ix0;
+        let i11 = iy1 * wu + ix1;
+        let w00 = (1.0 - tx) * (1.0 - ty);
+        let w10 = tx * (1.0 - ty);
+        let w01 = (1.0 - tx) * ty;
+        let w11 = tx * ty;
+        let b00 = self.composite.base_color.data[i00];
+        let b10 = self.composite.base_color.data[i10];
+        let b01 = self.composite.base_color.data[i01];
+        let b11 = self.composite.base_color.data[i11];
+        let r = b00[0] * w00 + b10[0] * w10 + b01[0] * w01 + b11[0] * w11;
+        let g = b00[1] * w00 + b10[1] * w10 + b01[1] * w01 + b11[1] * w11;
+        let b = b00[2] * w00 + b10[2] * w10 + b01[2] * w01 + b11[2] * w11;
+        let met = self.composite.metallic.data[i00][0] * w00
+            + self.composite.metallic.data[i10][0] * w10
+            + self.composite.metallic.data[i01][0] * w01
+            + self.composite.metallic.data[i11][0] * w11;
+        let rough = self.composite.roughness.data[i00][0] * w00
+            + self.composite.roughness.data[i10][0] * w10
+            + self.composite.roughness.data[i01][0] * w01
+            + self.composite.roughness.data[i11][0] * w11;
+        let h = self.composite.height.data[i00][0] * w00
+            + self.composite.height.data[i10][0] * w10
+            + self.composite.height.data[i01][0] * w01
+            + self.composite.height.data[i11][0] * w11;
+        Some([r, g, b, met, rough, h])
     }
 
     /// Removes a layer by `layer_id` (recursing into nested `Group` folders), returning `true` if removed.
@@ -4469,12 +4555,14 @@ impl MaterialLayerStack {
         let strength = brush.strength.clamp(0.0, 1.0);
         for py in y0..y1 {
             let dy = (py as f32 + 0.5 - cy) * inv_ry;
+            let dy2 = dy * dy;
             for px in x0..x1 {
                 let dx = (px as f32 + 0.5 - cx) * inv_rx;
-                let d = (dx * dx + dy * dy).sqrt();
-                if d > 1.0 {
+                let d2 = dx * dx + dy2;
+                if d2 > 1.0 {
                     continue;
                 }
+                let d = d2.sqrt();
                 let a = (eval_falloff_curve(brush.falloff, d) * strength).clamp(0.0, 1.0);
                 if a <= 1e-6 {
                     continue;
@@ -5074,12 +5162,25 @@ impl MaterialLayerStack {
                     let target_isl = ids.get(seed_v).copied().unwrap_or(0);
                     (0..tc).filter(|&t| ids.get(g.tri_indices[t * 3] as usize).copied().unwrap_or(u32::MAX) == target_isl).collect()
                 } else {
-                    // UV-continuous BFS across triangles sharing vertices with matching UV coordinates!
+                    // UV-continuous BFS across triangles sharing vertices with matching UV coordinates (flat CSR).
                     let cu = mesh.attrs.get_vec2(AttrDomain::Corner, semantic::UV0).filter(|u| u.len() == tc * 3);
-                    let mut v2t: Vec<Vec<(usize, usize)>> = vec![Vec::new(); g.vertex_count()];
+                    let vc = g.vertex_count();
+                    let mut offsets = vec![0u32; vc + 1];
+                    for &vi in &g.tri_indices[..tc * 3] {
+                        offsets[vi as usize + 1] += 1;
+                    }
+                    for i in 0..vc {
+                        offsets[i + 1] += offsets[i];
+                    }
+                    let mut cursor = offsets[..vc].to_vec();
+                    let mut v2t: Vec<(u32, u32)> = vec![(0, 0); tc * 3];
                     for t in 0..tc {
                         for k in 0..3 {
-                            v2t[g.tri_indices[t * 3 + k] as usize].push((t, t * 3 + k));
+                            let c = t * 3 + k;
+                            let v = g.tri_indices[c] as usize;
+                            let slot = cursor[v] as usize;
+                            cursor[v] += 1;
+                            v2t[slot] = (t as u32, c as u32);
                         }
                     }
                     let mut vis = vec![false; tc];
@@ -5092,10 +5193,12 @@ impl MaterialLayerStack {
                         for k in 0..3 {
                             let c0 = t * 3 + k;
                             let v = g.tri_indices[c0] as usize;
-                            for &(nt, nc) in &v2t[v] {
+                            let (lo, hi) = (offsets[v] as usize, offsets[v + 1] as usize);
+                            for &(nt, nc) in &v2t[lo..hi] {
+                                let nt = nt as usize;
                                 if vis[nt] { continue; }
                                 let uv_match = if let Some(cuv) = cu {
-                                    (cuv[c0][0] - cuv[nc][0]).abs() < 1e-3 && (cuv[c0][1] - cuv[nc][1]).abs() < 1e-3
+                                    (cuv[c0][0] - cuv[nc as usize][0]).abs() < 1e-3 && (cuv[c0][1] - cuv[nc as usize][1]).abs() < 1e-3
                                 } else {
                                     true
                                 };
@@ -5110,11 +5213,23 @@ impl MaterialLayerStack {
                 }
             }
             PolygonFillMode::ConnectedMesh => {
-                // BFS across shared vertices from `seed_tri`!
-                let mut v2t: Vec<Vec<usize>> = vec![Vec::new(); g.vertex_count()];
+                // BFS across shared vertices from `seed_tri` using a flat CSR table.
+                let vc = g.vertex_count();
+                let mut offsets = vec![0u32; vc + 1];
+                for &vi in &g.tri_indices[..tc * 3] {
+                    offsets[vi as usize + 1] += 1;
+                }
+                for i in 0..vc {
+                    offsets[i + 1] += offsets[i];
+                }
+                let mut cursor = offsets[..vc].to_vec();
+                let mut v2t: Vec<u32> = vec![0; tc * 3];
                 for t in 0..tc {
                     for k in 0..3 {
-                        v2t[g.tri_indices[t * 3 + k] as usize].push(t);
+                        let v = g.tri_indices[t * 3 + k] as usize;
+                        let slot = cursor[v] as usize;
+                        cursor[v] += 1;
+                        v2t[slot] = t as u32;
                     }
                 }
                 let mut vis = vec![false; tc];
@@ -5125,7 +5240,10 @@ impl MaterialLayerStack {
                     let t = q[head];
                     head += 1;
                     for k in 0..3 {
-                        for &nt in &v2t[g.tri_indices[t * 3 + k] as usize] {
+                        let v = g.tri_indices[t * 3 + k] as usize;
+                        let (lo, hi) = (offsets[v] as usize, offsets[v + 1] as usize);
+                        for &nt in &v2t[lo..hi] {
+                            let nt = nt as usize;
                             if !vis[nt] { vis[nt] = true; q.push(nt); }
                         }
                     }
@@ -5172,69 +5290,100 @@ impl MaterialLayerStack {
         let (mut min_x, mut min_y, mut max_x, mut max_y) = (w, h, 0u32, 0u32);
         let before = LayerTexels::of(layer);
         let mut shown = Vec::new();
-
-        for &t in &tris_to_fill {
-            let tb = t * 3;
-            let uvs = if let Some(cu) = corner_uvs {
-                [cu[tb], cu[tb + 1], cu[tb + 2]]
-            } else if let Some(vu) = vert_uvs {
-                let (a, b, c) = (g.tri_indices[tb] as usize, g.tri_indices[tb + 1] as usize, g.tri_indices[tb + 2] as usize);
-                if a >= vu.len() || b >= vu.len() || c >= vu.len() { continue; }
-                [vu[a], vu[b], vu[c]]
-            } else { continue; };
-            let [p0, p1, p2] = tri_uvs_to_atlas_px(uvs, w, h, udim_cols, udim_rows);
-            let denom = (p1[1] - p2[1]) * (p0[0] - p2[0]) + (p2[0] - p1[0]) * (p0[1] - p2[1]);
-            if denom.abs() < 1e-8 { continue; }
-            let mut write_px = |px: u32, py: u32| {
-                let idx = py as usize * wu + px as usize;
-                if fill_mask {
+        let do_base = brush.channels.contains(PbrChannelMask::BASE_COLOR);
+        let do_opacity = brush.channels.contains(PbrChannelMask::OPACITY);
+        let do_metallic = brush.channels.contains(PbrChannelMask::METALLIC);
+        let do_roughness = brush.channels.contains(PbrChannelMask::ROUGHNESS);
+        let do_height = brush.channels.contains(PbrChannelMask::HEIGHT);
+        let do_emissive = brush.channels.contains(PbrChannelMask::EMISSIVE);
+        let mv = mask_value.clamp(0.0, 1.0);
+        let opacity_val = brush.base_color[3].clamp(0.0, 1.0);
+        if fill_mask {
+            let mut bmp_ready = false;
+            for &t in &tris_to_fill {
+                let tb = t * 3;
+                let uvs = if let Some(cu) = corner_uvs {
+                    [cu[tb], cu[tb + 1], cu[tb + 2]]
+                } else if let Some(vu) = vert_uvs {
+                    let (a, b, c) = (g.tri_indices[tb] as usize, g.tri_indices[tb + 1] as usize, g.tri_indices[tb + 2] as usize);
+                    if a >= vu.len() || b >= vu.len() || c >= vu.len() { continue; }
+                    [vu[a], vu[b], vu[c]]
+                } else { continue; };
+                let [p0, p1, p2] = tri_uvs_to_atlas_px(uvs, w, h, udim_cols, udim_rows);
+                let denom = (p1[1] - p2[1]) * (p0[0] - p2[0]) + (p2[0] - p1[0]) * (p0[1] - p2[1]);
+                if denom.abs() < 1e-8 { continue; }
+                crate::surface_map::shown_texels([p0, p1, p2], (w, h), &mut shown);
+                if shown.is_empty() {
+                    continue;
+                }
+                if !bmp_ready {
                     layer.mask.enabled = true;
                     layer.note_mask_paint();
-                    let bmp = std::sync::Arc::make_mut(
-                        layer.mask.bitmap.get_or_insert_with(|| std::sync::Arc::new(TiledTex::new(w, h, [0.0]))),
-                    );
-                    let mv = mask_value.clamp(0.0, 1.0);
+                    bmp_ready = true;
+                }
+                let bmp = std::sync::Arc::make_mut(
+                    layer.mask.bitmap.get_or_insert_with(|| std::sync::Arc::new(TiledTex::new(w, h, [0.0]))),
+                );
+                for &([px, py], _) in &shown {
+                    let idx = py as usize * wu + px as usize;
                     bmp.data[idx] = [mv];
-                } else if let MaterialLayerKind::Paint { channels, paint_alpha } = &mut layer.kind {
-                    let channels = std::sync::Arc::make_mut(channels);
-                    let paint_alpha = std::sync::Arc::make_mut(paint_alpha);
-                    if brush.channels.contains(PbrChannelMask::EMISSIVE) {
-                        channels.emissive.ensure_allocated(PbrTextureSet::DEFAULT_PAINT_EMISSIVE);
-                    }
-                    if brush.channels.contains(PbrChannelMask::BASE_COLOR) {
+                    filled += 1;
+                    min_x = min_x.min(px); min_y = min_y.min(py);
+                    max_x = max_x.max(px + 1); max_y = max_y.max(py + 1);
+                }
+            }
+        } else if let MaterialLayerKind::Paint { channels, paint_alpha } = &mut layer.kind {
+            let channels = std::sync::Arc::make_mut(channels);
+            let paint_alpha = std::sync::Arc::make_mut(paint_alpha);
+            if do_emissive {
+                channels.emissive.ensure_allocated(PbrTextureSet::DEFAULT_PAINT_EMISSIVE);
+            }
+            for &t in &tris_to_fill {
+                let tb = t * 3;
+                let uvs = if let Some(cu) = corner_uvs {
+                    [cu[tb], cu[tb + 1], cu[tb + 2]]
+                } else if let Some(vu) = vert_uvs {
+                    let (a, b, c) = (g.tri_indices[tb] as usize, g.tri_indices[tb + 1] as usize, g.tri_indices[tb + 2] as usize);
+                    if a >= vu.len() || b >= vu.len() || c >= vu.len() { continue; }
+                    [vu[a], vu[b], vu[c]]
+                } else { continue; };
+                let [p0, p1, p2] = tri_uvs_to_atlas_px(uvs, w, h, udim_cols, udim_rows);
+                let denom = (p1[1] - p2[1]) * (p0[0] - p2[0]) + (p2[0] - p1[0]) * (p0[1] - p2[1]);
+                if denom.abs() < 1e-8 { continue; }
+                crate::surface_map::shown_texels([p0, p1, p2], (w, h), &mut shown);
+                for &([px, py], _) in &shown {
+                    let idx = py as usize * wu + px as usize;
+                    if do_base {
                         paint_alpha.data[idx][0] = 1.0;
                         let c = &mut channels.base_color.data[idx];
                         c[0] = brush.base_color[0];
                         c[1] = brush.base_color[1];
                         c[2] = brush.base_color[2];
                     }
-                    if brush.channels.contains(PbrChannelMask::OPACITY) {
+                    if do_opacity {
                         channels.metallic.data[idx][1] = 1.0;
-                        channels.base_color.data[idx][3] = brush.base_color[3].clamp(0.0, 1.0);
+                        channels.base_color.data[idx][3] = opacity_val;
                     }
-                    if brush.channels.contains(PbrChannelMask::METALLIC) {
+                    if do_metallic {
                         paint_alpha.data[idx][1] = 1.0;
-                        let m = &mut channels.metallic.data[idx];
-                        m[0] = brush.metallic;
+                        channels.metallic.data[idx][0] = brush.metallic;
                     }
-                    if brush.channels.contains(PbrChannelMask::ROUGHNESS) {
+                    if do_roughness {
                         paint_alpha.data[idx][2] = 1.0;
                         channels.roughness.data[idx] = [brush.roughness];
                     }
-                    if brush.channels.contains(PbrChannelMask::HEIGHT) {
+                    if do_height {
                         paint_alpha.data[idx][3] = 1.0;
                         channels.height.data[idx] = [brush.height];
                     }
-                    if brush.channels.contains(PbrChannelMask::EMISSIVE) {
+                    if do_emissive {
                         channels.emissive.data[idx] = [brush.emissive[0], brush.emissive[1], brush.emissive[2], 1.0];
                     }
+                    filled += 1;
+                    min_x = min_x.min(px); min_y = min_y.min(py);
+                    max_x = max_x.max(px + 1); max_y = max_y.max(py + 1);
                 }
-                filled += 1;
-                min_x = min_x.min(px); min_y = min_y.min(py);
-                max_x = max_x.max(px + 1); max_y = max_y.max(py + 1);
-            };
-            crate::surface_map::shown_texels([p0, p1, p2], (w, h), &mut shown);
-            shown.iter().for_each(|&([x, y], _)| write_px(x, y));
+            }
         }
         if filled > 0 {
             let rx0 = min_x;
@@ -5639,7 +5788,7 @@ impl MaterialLayerStack {
             hardness: 0.0,
             strength,
             flow: 1.0,
-            stamp: stamp.as_ref(),
+            stamp: stamp.as_deref(),
             angle: self.brush_angle_rad,
             face_group: self.active_face_group,
         };
@@ -5792,7 +5941,7 @@ impl MaterialLayerStack {
                 face_group: self.active_face_group,
                 brush_alpha: match self.active_mask_records.first() {
                     Some(first) => first.brush_alpha.clone(),
-                    None => brush_alpha.clone().map(std::sync::Arc::new),
+                    None => brush_alpha.clone(),
                 },
                 brush_angle_rad: self.brush_angle_rad,
             });
@@ -5807,7 +5956,7 @@ impl MaterialLayerStack {
             hardness: self.brush_falloff_hardness.clamp(0.0, 1.0),
             strength,
             flow: 1.0,
-            stamp: brush_alpha.as_ref(),
+            stamp: brush_alpha.as_deref(),
             angle: self.brush_angle_rad,
             face_group: self.active_face_group,
         };
@@ -5844,8 +5993,14 @@ impl MaterialLayerStack {
         }
         let w = self.width;
         let h = self.height;
-        let mut eval_tiles = self.dirty_tiles.clone();
-        self.dirty_tiles.clear();
+        let mut eval_tiles = match self.eval_tiles_scratch.take() {
+            Some(mut scratch) if scratch.width == w && scratch.height == h => {
+                scratch.clear();
+                scratch
+            }
+            _ => DirtyTileGrid::new(w, h),
+        };
+        std::mem::swap(&mut eval_tiles, &mut self.dirty_tiles);
         let mut eval_channels = if self.dirty_channels == 0 { PACK_CH_ALL } else { self.dirty_channels };
         self.dirty_channels = 0;
         let height_known_varied = self.dirty_height_varied;
@@ -5918,13 +6073,16 @@ impl MaterialLayerStack {
             expand_for_normals(&mut eval_tiles);
         }
 
-        let mut comp_rects: Vec<[u32; 4]> = Vec::new();
+        let mut comp_rects = std::mem::take(&mut self.eval_rects_scratch);
+        comp_rects.clear();
         if is_full {
             comp_rects.push([0, 0, w, h]);
         } else {
             eval_tiles.collect_tight_merged_rects(&mut comp_rects);
         }
         if comp_rects.is_empty() {
+            self.eval_rects_scratch = comp_rects;
+            self.eval_tiles_scratch = Some(eval_tiles);
             return [0, 0, 0, 0];
         }
         let mut union_comp = [w, h, 0u32, 0u32];
@@ -6029,7 +6187,8 @@ impl MaterialLayerStack {
         let mut gutter_pairs = std::mem::take(&mut self.eval_gutter_scratch);
         gutter_pairs.clear();
         if has_gutter && !is_full && has_gutter_index {
-            let mut dirty_ids: Vec<u32> = Vec::new();
+            let mut dirty_ids = std::mem::take(&mut self.eval_dirty_ids_scratch);
+            dirty_ids.clear();
             eval_tiles.collect_dirty_tile_indices(&mut dirty_ids);
             let w_pow2 = wu.is_power_of_two();
             let w_mask = wu.saturating_sub(1);
@@ -6041,7 +6200,7 @@ impl MaterialLayerStack {
                     ((idx % wu) as u32, (idx / wu) as u32)
                 }
             };
-            for tid in dirty_ids {
+            for &tid in &dirty_ids {
                 if let Some(bucket) = self.gutter_by_tile.get(tid as usize) {
                     for &(dst, src) in bucket {
                         let (dx, dy) = xy_of(dst as usize);
@@ -6061,6 +6220,7 @@ impl MaterialLayerStack {
                     }
                 }
             }
+            self.eval_dirty_ids_scratch = dirty_ids;
         } else if has_gutter && is_full {
             union_pad = [0, 0, w, h];
         }
@@ -6131,6 +6291,8 @@ impl MaterialLayerStack {
             }
         }
         self.eval_gutter_scratch = gutter_pairs;
+        self.eval_rects_scratch = comp_rects;
+        self.eval_tiles_scratch = Some(eval_tiles);
 
         self.last_eval_channels |= eval_channels;
         self.last_eval_rect = Some(match self.last_eval_rect {
@@ -6208,10 +6370,12 @@ impl MaterialLayerStack {
             let Some(bmp) = layer.mask.bitmap.as_mut().map(std::sync::Arc::make_mut) else { return 0 };
             for py in y0..y1 {
                 let dy = (py as f32 + 0.5 - cy) * inv_ry;
+                let dy2 = dy * dy;
                 for px in x0..x1 {
                     let dx = (px as f32 + 0.5 - cx) * inv_rx;
-                    let d = (dx * dx + dy * dy).sqrt();
-                    if d > 1.0 { continue; }
+                    let d2 = dx * dx + dy2;
+                    if d2 > 1.0 { continue; }
+                    let d = d2.sqrt();
                     let mut a = (eval_falloff_with_hardness(brush.falloff, d, hardness) * strength).clamp(0.0, 1.0);
                     if let Some(stamp) = &alpha_stamp {
                         let rx_u = (dx * ang_c - dy * ang_s) * 0.5 + 0.5;
@@ -6233,10 +6397,12 @@ impl MaterialLayerStack {
             }
             for py in y0..y1 {
                 let dy = (py as f32 + 0.5 - cy) * inv_ry;
+                let dy2 = dy * dy;
                 for px in x0..x1 {
                     let dx = (px as f32 + 0.5 - cx) * inv_rx;
-                    let d = (dx * dx + dy * dy).sqrt();
-                    if d > 1.0 { continue; }
+                    let d2 = dx * dx + dy2;
+                    if d2 > 1.0 { continue; }
+                    let d = d2.sqrt();
                     let mut a = (eval_falloff_with_hardness(brush.falloff, d, hardness) * strength).clamp(0.0, 1.0);
                     if let Some(stamp) = &alpha_stamp {
                         let rx_u = (dx * ang_c - dy * ang_s) * 0.5 + 0.5;
@@ -6341,19 +6507,25 @@ fn resample_tex(src: &Tex2D, nw: u32, nh: u32) -> Tex2D {
     if src.width == nw && src.height == nh {
         return src.clone();
     }
-    let mut dst = Tex2D::new(nw, nh, [0.0, 0.0, 0.0, 1.0]);
-    let dst_p = dst.data.as_mut_ptr() as usize;
+    let total = (nw as usize) * (nh as usize);
+    let mut data: Vec<[f32; 4]> = Vec::with_capacity(total);
+    // SAFETY: `[f32; 4]` is Copy; every texel `0..total` is written below.
+    unsafe { data.set_len(total) };
+    let dst_p = data.as_mut_ptr() as usize;
+    let inv_nw = 1.0 / nw as f32;
+    let inv_nh = 1.0 / nh as f32;
     parallel_for(nh as usize, 16, |from, to| {
         for y in from..to {
-            let v = (y as f32 + 0.5) / nh as f32;
+            let v = (y as f32 + 0.5) * inv_nh;
+            let row = y * nw as usize;
             for x in 0..nw as usize {
-                let u = (x as f32 + 0.5) / nw as f32;
-                // SAFETY: every row is written by one worker, and `dst` outlives the loop.
-                unsafe { *(dst_p as *mut [f32; 4]).add(y * nw as usize + x) = src.sample_clamp(u, v) };
+                let u = (x as f32 + 0.5) * inv_nw;
+                // SAFETY: every row is written by one worker, and `data` outlives the loop.
+                unsafe { *(dst_p as *mut [f32; 4]).add(row + x) = src.sample_clamp(u, v) };
             }
         }
     });
-    dst
+    Tex2D { width: nw, height: nh, data }
 }
 
 /// For maps whose texels are identifiers.
@@ -6389,14 +6561,17 @@ fn project_tex2d(
     let nrm_map = mesh_maps.get(&MeshMapKind::WorldNormal);
     let w = src.width;
     let h = src.height;
-    let mut out = Tex2D::new(w, h, neutral_fallback);
-    let dst_p = out.data.as_mut_ptr() as usize;
+    let total = (w as usize) * (h as usize);
+    let mut data: Vec<[f32; 4]> = Vec::with_capacity(total);
+    // SAFETY: `[f32; 4]` is Copy; every texel `0..total` is written below.
+    unsafe { data.set_len(total) };
+    let dst_p = data.as_mut_ptr() as usize;
     let sc = tiling.max(0.05);
     let hard = hardness.clamp(1.0, 16.0);
     let hard_int = ((hard - hard.round()).abs() < 1e-4).then_some(hard.round() as i32);
     const INV_TAU: f32 = 1.0 / std::f32::consts::TAU;
     const INV_PI: f32 = 1.0 / std::f32::consts::PI;
-    parallel_for(out.data.len(), 4096, |s, e| unsafe {
+    parallel_for(total, 4096, |s, e| unsafe {
         let dst = dst_p as *mut [f32; 4];
         for i in s..e {
             let p = pos_map.texel(i);
@@ -6451,7 +6626,7 @@ fn project_tex2d(
             *dst.add(i) = col;
         }
     });
-    out
+    Tex2D { width: w, height: h, data }
 }
 
 /// Where the texels around UV islands take their values from.
@@ -7722,7 +7897,7 @@ mod symmetry_and_artifact_tests {
         let before: Vec<[f32; 4]> = stack.composite.base_color.data.clone();
 
         // Set a solid 16x16 brush alpha so Stencil shares the Brush Alpha directly!
-        stack.brush_alpha = Some(crate::sculpt_b5_ext::BrushTextureStamp::new(16, 16, vec![1.0f32; 256]));
+        stack.brush_alpha = Some(std::sync::Arc::new(crate::sculpt_b5_ext::BrushTextureStamp::new(16, 16, vec![1.0f32; 256])));
         assert!(stack.begin_paint_stroke(paint_id));
         let brush = MultiChannelBrush {
             channels: PbrChannelMask::BASE_COLOR,

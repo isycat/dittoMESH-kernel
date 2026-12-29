@@ -10,7 +10,7 @@
 //! number 0 stands for a corner without a normal of its own.
 
 use crate::attr::{AttrColumn, AttrDomain, AttributeStore, semantic};
-use crate::det_hash::DetHashMap;
+use crate::det_hash::{DetHashMap, det_map_with_capacity};
 use crate::geometry::GeometryStore;
 use crate::pool::parallel_for;
 use crate::scene::Mesh;
@@ -119,7 +119,10 @@ impl CornersOfVertices {
             starts[v + 1] += starts[v];
         }
         let mut next = starts.clone();
-        let mut list = vec![0u32; geom.tri_indices.len()];
+        let n = geom.tri_indices.len();
+        let mut list: Vec<u32> = Vec::with_capacity(n);
+        // SAFETY: `u32` is Copy and every index `0..n` is written once in the loop below.
+        unsafe { list.set_len(n) };
         for (corner, &v) in (0u32..).zip(&geom.tri_indices) {
             list[next[v as usize] as usize] = corner;
             next[v as usize] += 1;
@@ -127,13 +130,14 @@ impl CornersOfVertices {
         Self { starts, list }
     }
 
-    /// Calls `visit` for the corners of every vertex, on several threads.
-    fn each(&self, visit: impl Fn(&[u32]) + Sync) {
-        parallel_for(self.starts.len() - 1, 1024, |first, last| {
-            for v in first..last {
-                visit(&self.list[self.starts[v] as usize..self.starts[v + 1] as usize]);
-            }
-        });
+    #[inline]
+    fn corners_of(&self, v: usize) -> &[u32] {
+        &self.list[self.starts[v] as usize..self.starts[v + 1] as usize]
+    }
+
+    /// Runs `visit` for chunks of vertex ranges on several threads.
+    fn each_chunk(&self, visit: impl Fn(usize, usize) + Sync) {
+        parallel_for(self.starts.len() - 1, 1024, visit);
     }
 }
 
@@ -155,20 +159,43 @@ impl<T> Places<T> {
 fn normals_of(geom: &GeometryStore, codes: &[u32]) -> Vec<V3> {
     let mut out = vec![[0.0f32; 3]; codes.len()];
     let places = Places(out.as_mut_ptr());
-    CornersOfVertices::of(geom).each(|corners| {
+    let cov = CornersOfVertices::of(geom);
+    cov.each_chunk(|first, last| {
         let mut sums = [[0.0f32; 3]; GROUPS];
-        let group = |corner: u32| (codes[corner as usize] >> (2 * HALF_BITS)) as usize;
-        for &corner in corners {
-            let Some(normal) = weighted_normal(codes[corner as usize], around(geom, corner as usize)) else { continue };
-            match group(corner) {
-                // SAFETY: every corner belongs to one vertex.
-                0 => unsafe { places.put(corner, unit(normal).unwrap_or_default()) },
-                group => sums[group].iter_mut().zip(normal).for_each(|(sum, n)| *sum += n),
+        for v in first..last {
+            let corners = cov.corners_of(v);
+            let mut max_group = 0usize;
+            for &corner in corners {
+                let code = codes[corner as usize];
+                let Some(normal) = weighted_normal(code, around(geom, corner as usize)) else { continue };
+                let group = (code >> (2 * HALF_BITS)) as usize;
+                match group {
+                    // SAFETY: every corner belongs to one vertex.
+                    0 => unsafe { places.put(corner, unit(normal).unwrap_or_default()) },
+                    group => {
+                        if group > max_group {
+                            max_group = group;
+                        }
+                        let sum = &mut sums[group];
+                        sum[0] += normal[0];
+                        sum[1] += normal[1];
+                        sum[2] += normal[2];
+                    }
+                }
             }
-        }
-        for &corner in corners.iter().filter(|&&corner| group(corner) != 0 && codes[corner as usize] & DIRECTION != 0) {
-            // SAFETY: as above.
-            unsafe { places.put(corner, unit(sums[group(corner)]).unwrap_or_default()) };
+            if max_group != 0 {
+                for &corner in corners {
+                    let code = codes[corner as usize];
+                    let group = (code >> (2 * HALF_BITS)) as usize;
+                    if group != 0 && code & DIRECTION != 0 {
+                        // SAFETY: as above.
+                        unsafe { places.put(corner, unit(sums[group]).unwrap_or_default()) };
+                    }
+                }
+                for sum in &mut sums[1..=max_group] {
+                    *sum = [0.0; 3];
+                }
+            }
         }
     });
     out
@@ -178,30 +205,35 @@ fn normals_of(geom: &GeometryStore, codes: &[u32]) -> Vec<V3> {
 fn codes_for(geom: &GeometryStore, normals: &[V3]) -> Vec<u32> {
     let mut codes = vec![0u32; normals.len()];
     let places = Places(codes.as_mut_ptr());
-    CornersOfVertices::of(geom).each(|corners| {
-        // The normals at this vertex so far, with how many corners have each.
+    let cov = CornersOfVertices::of(geom);
+    cov.each_chunk(|first, last| {
+        // Reused per-chunk scratch buffers to avoid 3 heap allocations per vertex.
         let mut found: Vec<(V3, u32)> = Vec::new();
-        let mut own: Vec<(u32, u32, usize)> = Vec::with_capacity(corners.len());
-        for &corner in corners {
-            let (Some(normal), Some((axes, _))) = (unit(normals[corner as usize]), axes(around(geom, corner as usize))) else { continue };
-            let at = found.iter().position(|(other, _)| dot(*other, normal) > SAME).unwrap_or(found.len());
-            if at == found.len() {
-                found.push((normal, 0));
+        let mut own: Vec<(u32, u32, usize)> = Vec::new();
+        let mut groups: Vec<u32> = Vec::new();
+        for v in first..last {
+            let corners = cov.corners_of(v);
+            found.clear();
+            own.clear();
+            for &corner in corners {
+                let (Some(normal), Some((axes, _))) = (unit(normals[corner as usize]), axes(around(geom, corner as usize))) else { continue };
+                let at = found.iter().position(|(other, _)| dot(*other, normal) > SAME).unwrap_or(found.len());
+                if at == found.len() {
+                    found.push((normal, 0));
+                }
+                found[at].1 += 1;
+                own.push((corner, pack(axes.map(|axis| dot(axis, normal))), at));
             }
-            found[at].1 += 1;
-            own.push((corner, pack(axes.map(|axis| dot(axis, normal))), at));
-        }
-        let mut next = 0;
-        let groups: Vec<u32> = found
-            .iter()
-            .map(|&(_, count)| {
+            let mut next = 0;
+            groups.clear();
+            groups.extend(found.iter().map(|&(_, count)| {
                 next += u32::from(count > 1);
                 if count > 1 && (next as usize) < GROUPS { next } else { 0 }
-            })
-            .collect();
-        for (corner, direction, at) in own {
-            // SAFETY: every corner belongs to one vertex.
-            unsafe { places.put(corner, direction | groups[at] << (2 * HALF_BITS)) };
+            }));
+            for &(corner, direction, at) in &own {
+                // SAFETY: every corner belongs to one vertex.
+                unsafe { places.put(corner, direction | groups[at] << (2 * HALF_BITS)) };
+            }
         }
     });
     codes
@@ -269,8 +301,12 @@ pub(crate) fn same_triangles(old: &[u32], now: impl Fn(u32) -> u32, new: &[u32],
         (!names.contains(&NONE)).then(|| ([0, 1, 2].map(|k| names[(first + k) % 3]), (t * 3 + first) as u32))
     };
     let turn = |corner: u32, by: u32| corner / 3 * 3 + (corner % 3 + by) % 3;
-    let known: DetHashMap<[u32; 3], u32> =
-        old.chunks_exact(3).enumerate().filter_map(|(t, tri)| named(t, [0, 1, 2].map(|k| now(tri[k])))).collect();
+    let mut known: DetHashMap<[u32; 3], u32> = det_map_with_capacity(old.len() / 3);
+    for (t, tri) in old.chunks_exact(3).enumerate() {
+        if let Some((names, at)) = named(t, [0, 1, 2].map(|k| now(tri[k]))) {
+            known.insert(names, at);
+        }
+    }
     let mut from = vec![NONE; new.len()];
     for (t, tri) in new.chunks_exact(3).enumerate() {
         let Some((names, at)) = named(t, [0, 1, 2].map(|k| was(tri[k]))) else { continue };
@@ -314,13 +350,13 @@ impl Before {
             }
         }
         // Corners that shared a normal still do, unless they no longer share the vertex.
-        let mut sums: DetHashMap<(u32, u32, u32), V3> = DetHashMap::default();
+        let kept: Vec<usize> = (0..from.len()).filter(|&corner| from[corner] != NONE).collect();
+        let mut sums: DetHashMap<(u32, u32, u32), V3> = det_map_with_capacity(kept.len());
         let key = |corner: usize| {
             let source = from[corner] as usize;
             let group = self.codes[source] >> (2 * HALF_BITS);
             (geom.tri_indices[corner], self.tris[source], if group == 0 { GROUPS as u32 + source as u32 } else { group })
         };
-        let kept: Vec<usize> = (0..from.len()).filter(|&corner| from[corner] != NONE).collect();
         let own = |corner: usize| {
             let twice_area = || axes(around(geom, corner)).map(|(_, area)| self.normals[from[corner] as usize].map(|n| n * area));
             weighted_normal(moved[corner], around(geom, corner)).or_else(twice_area).unwrap_or_default()

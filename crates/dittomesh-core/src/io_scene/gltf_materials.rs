@@ -198,8 +198,23 @@ fn take_even(channels: &mut Vec<Channel>, tile: &Tile, input: &str, least: f32) 
 }
 
 /// Where the red number of a colour goes for textures that are read in another place.
-fn moved(tex: &Tex2D, to: impl Fn(f32) -> [f32; 4]) -> Tex2D {
-    Tex2D { width: tex.width, height: tex.height, data: tex.data.iter().map(|px| to(px[0])).collect() }
+fn moved(tex: &Tex2D, to: impl Fn(f32) -> [f32; 4] + Sync) -> Tex2D {
+    let n = tex.data.len();
+    if n < 16_384 {
+        return Tex2D { width: tex.width, height: tex.height, data: tex.data.iter().map(|px| to(px[0])).collect() };
+    }
+    let mut data = Vec::with_capacity(n);
+    // SAFETY: `[f32; 4]` is `Copy` and every index `0..n` is written below.
+    unsafe { data.set_len(n) };
+    let dst = data.as_mut_ptr() as usize;
+    let src = &tex.data;
+    crate::pool::parallel_for(n, 4096, |beg, end| unsafe {
+        let dp = dst as *mut [f32; 4];
+        for i in beg..end {
+            *dp.add(i) = to(src[i][0]);
+        }
+    });
+    Tex2D { width: tex.width, height: tex.height, data }
 }
 
 impl Writer<'_> {
@@ -237,31 +252,39 @@ impl Writer<'_> {
 
     /// `fine` is for pictures that 256 steps are too few for.
     fn picture(&mut self, name: &str, tex: &Tex2D, pixels: PngPixels, fine: bool, srgb: bool, dither: bool) -> usize {
-        let tex = tex.flipped_v();
         let side = tex.width.max(tex.height);
-        let bytes = |dither: bool| tex.pack_rgba8_dithered(srgb, dither);
         // WebP and JPEG have 256 steps at most.
         match self.format {
             TextureFormat::Webp if !fine && side <= webp_encode::MAX_SIDE => {
-                self.embed(name, &encode_webp_rgba8(tex.width, tex.height, &bytes(dither)), "image/webp")
+                let bytes = tex.pack_channels_8(true, 4, srgb, dither);
+                self.embed(name, &encode_webp_rgba8(tex.width, tex.height, &bytes), "image/webp")
             }
             // Only for colours: a JPEG has no alpha, and its faults show in normals and in numbers. A single pixel stays exact.
             TextureFormat::Jpeg if !fine && srgb && matches!(pixels, PngPixels::Rgb) && (2..=jpeg_encode::MAX_SIDE).contains(&side) => {
-                self.embed(name, &encode_jpeg_rgba8(tex.width, tex.height, &bytes(false), JPEG_QUALITY), "image/jpeg")
+                let bytes = tex.pack_channels_8(true, 4, srgb, false);
+                self.embed(name, &encode_jpeg_rgba8(tex.width, tex.height, &bytes, JPEG_QUALITY), "image/jpeg")
             }
-            _ => self.embed(name, &image_io::encode_png_as(&tex, pixels, fine, srgb, dither), "image/png"),
+            _ => self.embed(name, &image_io::encode_png_as_flipped(tex, true, pixels, fine, srgb, dither), "image/png"),
         }
     }
 
     /// The picture of a channel. One that is the same all over needs a single pixel.
     fn channel(&mut self, image_name: &str, tile: &Tile, channel: &Channel) -> usize {
-        let mut tex = tile.channel(channel);
-        if channel.flat {
-            tex = Tex2D { width: 1, height: 1, data: vec![tex.data[0]] };
-        }
+        let tex = tile.channel(channel);
+        self.channel_tex(image_name, &tex, channel)
+    }
+
+    fn channel_tex(&mut self, image_name: &str, tex: &Tex2D, channel: &Channel) -> usize {
+        let single;
+        let tex = if channel.flat {
+            single = Tex2D { width: 1, height: 1, data: vec![tex.data[0]] };
+            &single
+        } else {
+            tex
+        };
         let name = format!("{image_name}_{}", channel.name);
         let pixels = if channel.kind == Kind::Float { PngPixels::Gray } else { PngPixels::Rgb };
-        self.picture(&name, &tex, pixels, channel.fine, channel.kind == Kind::Color3, false)
+        self.picture(&name, tex, pixels, channel.fine, channel.kind == Kind::Color3, false)
     }
 
     /// A material with textures. The names of its images begin with `name`.
@@ -274,7 +297,19 @@ impl Writer<'_> {
         if let Some(opacity) = take(&mut channels, "geometry_opacity") {
             fine = opacity.fine;
             let opacity = tile.channel(&opacity);
-            base.data.iter_mut().zip(&opacity.data).for_each(|(px, opacity)| px[3] = opacity[0]);
+            let n = base.data.len().min(opacity.data.len());
+            if n >= 16_384 {
+                let dst = base.data.as_mut_ptr() as usize;
+                let op = &opacity.data;
+                crate::pool::parallel_for(n, 4096, |beg, end| unsafe {
+                    let dp = dst as *mut [f32; 4];
+                    for i in beg..end {
+                        (*dp.add(i))[3] = op[i][0];
+                    }
+                });
+            } else {
+                base.data.iter_mut().zip(&opacity.data).for_each(|(px, opacity)| px[3] = opacity[0]);
+            }
         }
         let see_through = base.data.iter().any(|px| px[3] < 0.995);
         let pixels = if see_through { PngPixels::Rgba } else { PngPixels::Rgb };
@@ -283,8 +318,30 @@ impl Writer<'_> {
         // Occlusion in red, roughness in green, metalness in blue.
         let [occlusion, roughness, metalness] = [surface::OCCLUSION, surface::ROUGHNESS, surface::METALNESS].map(|code| tile.map(code));
         let mut orm = roughness;
-        for (i, px) in orm.data.iter_mut().enumerate() {
-            *px = [occlusion.data.get(i).map_or(1.0, |p| p[0]), px[0], metalness.data.get(i).map_or(0.0, |p| p[0]), 1.0];
+        let orm_n = orm.data.len();
+        if orm_n >= 16_384 {
+            let dst = orm.data.as_mut_ptr() as usize;
+            let occ = &occlusion.data;
+            let met = &metalness.data;
+            let exact = occ.len() >= orm_n && met.len() >= orm_n;
+            crate::pool::parallel_for(orm_n, 4096, |beg, end| unsafe {
+                let dp = dst as *mut [f32; 4];
+                if exact {
+                    for i in beg..end {
+                        let px = dp.add(i);
+                        *px = [occ[i][0], (*px)[0], met[i][0], 1.0];
+                    }
+                } else {
+                    for i in beg..end {
+                        let px = dp.add(i);
+                        *px = [occ.get(i).map_or(1.0, |p| p[0]), (*px)[0], met.get(i).map_or(0.0, |p| p[0]), 1.0];
+                    }
+                }
+            });
+        } else {
+            for (i, px) in orm.data.iter_mut().enumerate() {
+                *px = [occlusion.data.get(i).map_or(1.0, |p| p[0]), px[0], metalness.data.get(i).map_or(0.0, |p| p[0]), 1.0];
+            }
         }
         let orm = self.picture(&format!("{name}_occlusion_roughness_metalness"), &orm, PngPixels::Rgb, false, false, false);
         let normal = self.picture(&format!("{name}_geometry_normal"), &tile.map(surface::NORMAL), PngPixels::Rgb, false, false, true);
@@ -433,17 +490,47 @@ impl Writer<'_> {
 
     /// The fuzz, as the draft has it and as programs without the draft read it.
     fn fuzz(&mut self, name: &str, tile: &Tile, weight: &Channel, [roughness, color]: [Option<Channel>; 2], extensions: &mut Vec<String>) {
-        let texture = self.channel(name, tile, weight);
+        let mut sheen = tile.channel(weight);
+        let texture = self.channel_tex(name, &sheen, weight);
         let mut fuzz = format!("\"fuzzFactor\":1,\"fuzzTexture\":{{\"index\":{texture}}}");
         // Sheen has one colour for how much there is and what colour it has, with its roughness in the alpha.
-        let mut sheen = tile.channel(weight);
         if let Some(color) = &color {
-            let texture = self.channel(name, tile, color);
+            let color_tex = tile.channel(color);
+            let texture = self.channel_tex(name, &color_tex, color);
             fuzz.push_str(&format!(",\"fuzzColorTexture\":{{\"index\":{texture}}}"));
-            sheen.data.iter_mut().zip(&tile.channel(color).data).for_each(|(px, color)| (0..3).for_each(|k| px[k] *= color[k]));
+            let n = sheen.data.len().min(color_tex.data.len());
+            if n >= 16_384 {
+                let dst = sheen.data.as_mut_ptr() as usize;
+                let src = &color_tex.data;
+                crate::pool::parallel_for(n, 4096, |beg, end| unsafe {
+                    let dp = dst as *mut [f32; 4];
+                    for i in beg..end {
+                        let px = &mut *dp.add(i);
+                        let c = src[i];
+                        px[0] *= c[0];
+                        px[1] *= c[1];
+                        px[2] *= c[2];
+                    }
+                });
+            } else {
+                sheen.data.iter_mut().zip(&color_tex.data).for_each(|(px, color)| (0..3).for_each(|k| px[k] *= color[k]));
+            }
         }
         if let Some(roughness) = &roughness {
-            sheen.data.iter_mut().zip(&tile.channel(roughness).data).for_each(|(px, roughness)| px[3] = roughness[0]);
+            let rough_tex = tile.channel(roughness);
+            let n = sheen.data.len().min(rough_tex.data.len());
+            if n >= 16_384 {
+                let dst = sheen.data.as_mut_ptr() as usize;
+                let src = &rough_tex.data;
+                crate::pool::parallel_for(n, 4096, |beg, end| unsafe {
+                    let dp = dst as *mut [f32; 4];
+                    for i in beg..end {
+                        (*dp.add(i))[3] = src[i][0];
+                    }
+                });
+            } else {
+                sheen.data.iter_mut().zip(&rough_tex.data).for_each(|(px, roughness)| px[3] = roughness[0]);
+            }
         }
         let pixels = if roughness.is_some() { PngPixels::Rgba } else { PngPixels::Rgb };
         let sheen = self.picture(&format!("{name}_sheen_color"), &sheen, pixels, roughness.as_ref().is_some_and(|r| r.fine), true, false);

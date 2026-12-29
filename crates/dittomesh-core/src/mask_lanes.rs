@@ -245,7 +245,8 @@ fn generate(op: &MaskEffectOp, maps: &Maps) -> Option<Lane> {
 fn gray(rect: Rect, value: impl Fn(usize, usize, &mut [f32]) + Sync) -> Texture<1> {
     let [x0, y0, x1, y1] = rect.map(|v| v as usize);
     let width = x1 - x0;
-    let mut out = Texture::new(rect[2] - rect[0], rect[3] - rect[1], [0.0]);
+    // SAFETY: `rows` below writes every texel in `rect` via `value` before `out` is read.
+    let mut out = unsafe { Texture::<1>::new_uninit(rect[2] - rect[0], rect[3] - rect[1]) };
     let texels = out.data.as_mut_ptr() as usize;
     let rows = |from: usize, to: usize| {
         for y in y0 + from..y0 + to {
@@ -266,6 +267,8 @@ pub(crate) fn generated(op: &MaskEffectOp, rect: Rect, view: MaskView) -> Textur
         let maps = Maps { view, x, y, len: run.len() };
         if let Some(lane) = generate(op, &maps) {
             run.copy_from_slice(&lane[..run.len()]);
+        } else {
+            run.fill(0.0);
         }
     })
 }

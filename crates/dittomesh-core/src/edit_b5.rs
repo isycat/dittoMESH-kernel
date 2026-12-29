@@ -1838,27 +1838,42 @@ pub fn to_sphere(
 ) -> u32 {
     let vc = geom.vertex_count();
     let use_sel = attrs.vert_select.count_ones() > 0;
-    let verts: Vec<usize> = (0..vc).filter(|&v| !use_sel || attrs.vert_select.get(v)).collect();
-    if verts.is_empty() {
+    let mut count = 0usize;
+    let mut c = [0.0f32; 3];
+    for v in 0..vc {
+        if use_sel && !attrs.vert_select.get(v) {
+            continue;
+        }
+        c[0] += geom.px[v];
+        c[1] += geom.py[v];
+        c[2] += geom.pz[v];
+        count += 1;
+    }
+    if count == 0 {
         return 0;
     }
-    let mut c = [0.0f32; 3];
-    for &v in &verts {
-        c[0] += geom.px[v]; c[1] += geom.py[v]; c[2] += geom.pz[v];
-    }
-    c[0] /= verts.len() as f32; c[1] /= verts.len() as f32; c[2] /= verts.len() as f32;
+    let inv_cnt = 1.0 / count as f32;
+    c[0] *= inv_cnt;
+    c[1] *= inv_cnt;
+    c[2] *= inv_cnt;
 
     let mut avg_r = 0.0f32;
-    for &v in &verts {
+    for v in 0..vc {
+        if use_sel && !attrs.vert_select.get(v) {
+            continue;
+        }
         let dx = geom.px[v] - c[0];
         let dy = geom.py[v] - c[1];
         let dz = geom.pz[v] - c[2];
         avg_r += (dx * dx + dy * dy + dz * dz).sqrt();
     }
-    avg_r /= verts.len() as f32;
+    avg_r *= inv_cnt;
 
     let f = factor.clamp(0.0, 1.0);
-    for &v in &verts {
+    for v in 0..vc {
+        if use_sel && !attrs.vert_select.get(v) {
+            continue;
+        }
         let dx = geom.px[v] - c[0];
         let dy = geom.py[v] - c[1];
         let dz = geom.pz[v] - c[2];
@@ -1874,7 +1889,7 @@ pub fn to_sphere(
     geom.recompute_aabb();
     pbvh.invalidate();
     dirty.mark_all_dirty(vc as u32);
-    verts.len() as u32
+    count as u32
 }
 
 /// Blender **Push / Pull**: moves selected vertices radially away from / toward their centroid by `distance`.
@@ -1887,17 +1902,29 @@ pub fn push_pull(
 ) -> u32 {
     let vc = geom.vertex_count();
     let use_sel = attrs.vert_select.count_ones() > 0;
-    let verts: Vec<usize> = (0..vc).filter(|&v| !use_sel || attrs.vert_select.get(v)).collect();
-    if verts.is_empty() {
+    let mut count = 0usize;
+    let mut c = [0.0f32; 3];
+    for v in 0..vc {
+        if use_sel && !attrs.vert_select.get(v) {
+            continue;
+        }
+        c[0] += geom.px[v];
+        c[1] += geom.py[v];
+        c[2] += geom.pz[v];
+        count += 1;
+    }
+    if count == 0 {
         return 0;
     }
-    let mut c = [0.0f32; 3];
-    for &v in &verts {
-        c[0] += geom.px[v]; c[1] += geom.py[v]; c[2] += geom.pz[v];
-    }
-    c[0] /= verts.len() as f32; c[1] /= verts.len() as f32; c[2] /= verts.len() as f32;
+    let inv_cnt = 1.0 / count as f32;
+    c[0] *= inv_cnt;
+    c[1] *= inv_cnt;
+    c[2] *= inv_cnt;
 
-    for &v in &verts {
+    for v in 0..vc {
+        if use_sel && !attrs.vert_select.get(v) {
+            continue;
+        }
         let dx = geom.px[v] - c[0];
         let dy = geom.py[v] - c[1];
         let dz = geom.pz[v] - c[2];
@@ -1910,7 +1937,7 @@ pub fn push_pull(
     geom.recompute_aabb();
     pbvh.invalidate();
     dirty.mark_all_dirty(vc as u32);
-    verts.len() as u32
+    count as u32
 }
 
 /// Blender **Randomize Vertices**: offsets vertices deterministically with optional normal bias.

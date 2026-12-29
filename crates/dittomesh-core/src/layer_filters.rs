@@ -45,7 +45,10 @@ impl ChannelFilter {
         }
         // Filters work on colors up to white, so a brighter glow keeps its strength apart.
         let n = tex.data.len();
-        let mut colors = Tex2D { width: tex.width, height: tex.height, data: vec![[0.0; 4]; n] };
+        let mut color_data: Vec<[f32; 4]> = Vec::with_capacity(n);
+        // SAFETY: `[f32; 4]` is Copy POD and `parallel_for(n, ...)` below writes every index `0..n`.
+        unsafe { color_data.set_len(n); }
+        let mut colors = Tex2D { width: tex.width, height: tex.height, data: color_data };
         let dst_p = colors.data.as_mut_ptr() as usize;
         parallel_for(n, 4096, |from, to| {
             // SAFETY: disjoint `[from, to)` slices inside `colors.data`.
@@ -133,7 +136,10 @@ pub(crate) fn shift_oklab([r, g, b]: [&mut [f32]; 3], hue_shift: f32, saturation
 pub(crate) fn eval_oklab(src: &Tex2D, hue_shift: f32, saturation: f32, lightness: f32) -> Tex2D {
     const RUN: usize = 64;
     let n = src.data.len();
-    let mut out = Tex2D { width: src.width, height: src.height, data: vec![[0.0; 4]; n] };
+    let mut out_data: Vec<[f32; 4]> = Vec::with_capacity(n);
+    // SAFETY: `[f32; 4]` is Copy POD and `parallel_for(n, ...)` below writes every index `0..n`.
+    unsafe { out_data.set_len(n); }
+    let mut out = Tex2D { width: src.width, height: src.height, data: out_data };
     let texels = out.data.as_mut_ptr() as usize;
     parallel_for(n, 4096, |from, to| {
         // SAFETY: each range is given to one thread, and `out` outlives the loop.

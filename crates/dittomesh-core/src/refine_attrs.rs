@@ -60,7 +60,7 @@ impl Mix {
         macro_rules! mixed {
             ($kind:ident, $values:expr, $n:literal) => {{
                 let values = $values;
-                let mut out = vec![[0.0f32; $n]; len];
+                let mut out: Vec<[f32; $n]> = Vec::with_capacity(len);
                 let out_ptr = out.as_mut_ptr() as usize;
                 parallel_for(len, 8192, |start, end| {
                     for element in start..end {
@@ -81,13 +81,15 @@ impl Mix {
                         unsafe { *(out_ptr as *mut [f32; $n]).add(element) = val; }
                     }
                 });
+                // SAFETY: `parallel_for` wrote every slot in `0..len`.
+                unsafe { out.set_len(len); }
                 AttrColumn::$kind(out)
             }};
         }
         macro_rules! first {
             ($kind:ident, $ty:ty, $values:expr) => {{
                 let values = $values;
-                let mut out = vec![<$ty>::default(); len];
+                let mut out: Vec<$ty> = Vec::with_capacity(len);
                 let out_ptr = out.as_mut_ptr() as usize;
                 parallel_for(len, 8192, |start, end| {
                     for element in start..end {
@@ -96,12 +98,14 @@ impl Mix {
                         unsafe { *(out_ptr as *mut $ty).add(element) = val; }
                     }
                 });
+                // SAFETY: `parallel_for` wrote every slot in `0..len`.
+                unsafe { out.set_len(len); }
                 AttrColumn::$kind(out)
             }};
         }
         match old {
             AttrColumn::F32(v) => {
-                let mut out = vec![0.0f32; len];
+                let mut out: Vec<f32> = Vec::with_capacity(len);
                 let out_ptr = out.as_mut_ptr() as usize;
                 parallel_for(len, 8192, |start, end| {
                     for element in start..end {
@@ -110,6 +114,8 @@ impl Mix {
                         unsafe { *(out_ptr as *mut f32).add(element) = val; }
                     }
                 });
+                // SAFETY: `parallel_for` wrote every slot in `0..len`.
+                unsafe { out.set_len(len); }
                 AttrColumn::F32(out)
             }
             AttrColumn::Vec2(v) => mixed!(Vec2, v, 2),
@@ -141,6 +147,11 @@ impl Mix {
 /// The four strongest bones of a mix of vertices, with weights that add up to one.
 pub fn mix_bones(parts: impl IntoIterator<Item = ([u16; 4], [f32; 4], f32)>) -> ([u16; 4], [f32; 4]) {
     let mut bones: Vec<(u16, f32)> = Vec::with_capacity(8);
+    mix_bones_into(parts, &mut bones)
+}
+
+fn mix_bones_into(parts: impl IntoIterator<Item = ([u16; 4], [f32; 4], f32)>, bones: &mut Vec<(u16, f32)>) -> ([u16; 4], [f32; 4]) {
+    bones.clear();
     for (ids, weights, share) in parts {
         for (id, weight) in ids.into_iter().zip(weights).filter(|&(_, weight)| weight > 0.0) {
             match bones.iter_mut().find(|bone| bone.0 == id) {
@@ -153,9 +164,10 @@ pub fn mix_bones(parts: impl IntoIterator<Item = ([u16; 4], [f32; 4], f32)>) -> 
     bones.truncate(4);
     let total: f32 = bones.iter().map(|bone| bone.1).sum();
     let (mut ids, mut weights) = ([0; 4], [0.0; 4]);
-    for (slot, (id, weight)) in bones.into_iter().enumerate() {
+    let inv_total = 1.0 / total.max(1e-12);
+    for (slot, &(id, weight)) in bones.iter().enumerate() {
         ids[slot] = id;
-        weights[slot] = weight / total.max(1e-12);
+        weights[slot] = weight * inv_total;
     }
     (ids, weights)
 }
@@ -207,12 +219,6 @@ impl Faces<'_> {
             }
         }
     }
-
-    fn rim(&self, face: u32) -> Vec<u32> {
-        let mut rim = Vec::with_capacity(4);
-        self.half_edges(face, &mut rim);
-        rim
-    }
 }
 
 /// Where everything a mesh carries comes from when it takes the place of another.
@@ -242,18 +248,23 @@ impl Origins {
         let mut vertices = Mix::with_capacity(to.vert_count);
         (0..from.vert_count as u32).for_each(|v| vertices.push([v]));
         let mut faces = Mix::with_capacity(to.total_face_slots());
-        // The half-edges at both ends of each corner's part of the face, and all of the face.
+        // The half-edges at both ends of each corner's part of the face, and all of the face (flat CSR).
         let mut quads: Vec<(usize, u32)> = Vec::with_capacity(to.total_face_slots());
-        let mut rims: Vec<Vec<u32>> = Vec::new();
+        let mut rim_starts: Vec<u32> = Vec::with_capacity(from.live_face_count() + 1);
+        rim_starts.push(0);
+        let mut rim_hes: Vec<u32> = Vec::with_capacity(from.total_corner_slots());
+        let mut scratch_rim: Vec<u32> = Vec::with_capacity(8);
         for face in from.face_alive.iter_ones() {
-            let rim = coarse.rim(face);
-            vertices.push(rim.iter().map(|&h| from.he_origin[h as usize]));
-            if rim.len() >= 3 {
-                for corner in 0..rim.len() as u32 {
+            coarse.half_edges(face, &mut scratch_rim);
+            vertices.push(scratch_rim.iter().map(|&h| from.he_origin[h as usize]));
+            if scratch_rim.len() >= 3 {
+                let rim_idx = rim_starts.len() - 1;
+                for corner in 0..scratch_rim.len() as u32 {
                     faces.push([face]);
-                    quads.push((rims.len(), corner));
+                    quads.push((rim_idx, corner));
                 }
-                rims.push(rim);
+                rim_hes.extend_from_slice(&scratch_rim);
+                rim_starts.push(rim_hes.len() as u32);
             }
         }
         let mut edge_from = vec![NONE; to.total_edge_slots()];
@@ -273,17 +284,18 @@ impl Origins {
         // middle of the edge before.
         let mut slots = vec![(NONE, 0usize); to.total_corner_slots()];
         for face in to.face_alive.iter_ones() {
-            for (at, half_edge) in fine.rim(face).into_iter().enumerate() {
+            fine.half_edges(face, &mut scratch_rim);
+            for (at, &half_edge) in scratch_rim.iter().enumerate() {
                 slots[half_edge as usize] = (face, at);
             }
         }
         let mut corners = Mix::with_capacity(slots.len());
         for (face, at) in slots {
-            let Some(&(rim, corner)) = quads.get(face as usize) else {
+            let Some(&(rim_idx, corner)) = quads.get(face as usize) else {
                 corners.push([]);
                 continue;
             };
-            let rim = &rims[rim];
+            let rim = &rim_hes[rim_starts[rim_idx] as usize..rim_starts[rim_idx + 1] as usize];
             let (corner, sides) = (corner as usize, rim.len());
             match at {
                 0 => corners.push([rim[corner]]),
@@ -309,14 +321,15 @@ impl Origins {
         let mut faces = Mix::with_capacity(to.total_face_slots());
         let mut corner_from = vec![NONE; to.total_corner_slots()];
         let mut next = 0u32;
+        let mut rim: Vec<u32> = Vec::with_capacity(8);
         for face in 0..to.total_face_slots() as u32 {
-            let rim = coarse.rim(face);
+            coarse.half_edges(face, &mut rim);
             if rim.len() < 3 {
                 faces.push([]);
                 continue;
             }
             faces.push([next]);
-            for half_edge in rim {
+            for &half_edge in &rim {
                 corner_from[half_edge as usize] = from.face_first_he.get(next as usize).copied().unwrap_or(NONE);
                 next += 1;
             }
@@ -338,22 +351,30 @@ impl Origins {
             let alive = to.edge_alive.get(edge);
             edges.push(alive.then(|| from.find_edge(old_vertex(to.edge_v0[edge]), old_vertex(to.edge_v1[edge]))).flatten());
         }
-        let named = |mut rim: Vec<u32>| {
-            rim.sort_unstable();
-            rim
-        };
+        let mut rim: Vec<u32> = Vec::with_capacity(8);
+        let mut old_rim: Vec<u32> = Vec::with_capacity(8);
+        let mut key: Vec<u32> = Vec::with_capacity(8);
         let mut found: DetHashMap<Vec<u32>, u32> = DetHashMap::with_capacity_and_hasher(from.live_face_count(), Default::default());
         for face in from.face_alive.iter_ones() {
-            found.insert(named(old.rim(face).iter().map(|&h| from.he_origin[h as usize]).collect()), face);
+            old.half_edges(face, &mut rim);
+            let mut k: Vec<u32> = rim.iter().map(|&h| from.he_origin[h as usize]).collect();
+            k.sort_unstable();
+            found.insert(k, face);
         }
         let mut faces = Mix::with_capacity(to.total_face_slots());
         let mut corner_from = vec![NONE; to.total_corner_slots()];
         for face in 0..to.total_face_slots() as u32 {
-            let rim = new.rim(face);
-            let face_from = found.get(&named(rim.iter().map(|&h| old_vertex(to.he_origin[h as usize])).collect())).copied();
+            new.half_edges(face, &mut rim);
+            key.clear();
+            key.extend(rim.iter().map(|&h| old_vertex(to.he_origin[h as usize])));
+            key.sort_unstable();
+            let face_from = found.get(key.as_slice()).copied();
             faces.push(face_from);
-            let old_rim = face_from.map(|face| old.rim(face)).unwrap_or_default();
-            for half_edge in rim {
+            old_rim.clear();
+            if let Some(f) = face_from {
+                old.half_edges(f, &mut old_rim);
+            }
+            for &half_edge in &rim {
                 let at = old_vertex(to.he_origin[half_edge as usize]);
                 corner_from[half_edge as usize] = old_rim.iter().copied().find(|&h| from.he_origin[h as usize] == at).unwrap_or(NONE);
             }
@@ -368,14 +389,31 @@ impl Origins {
     pub fn triangles(&self, old: &Faces<'_>, vertex_from: &[u32]) -> Option<(Vec<u32>, Vec<u32>)> {
         let mut vertex_to = vec![NONE; vertex_from.len()];
         (0u32..).zip(vertex_from).for_each(|(new, &v)| vertex_to[v as usize] = new);
-        let mut of_face: Vec<Vec<u32>> = vec![Vec::new(); old.topo.total_face_slots()];
+        let face_slots = old.topo.total_face_slots();
+        let mut face_starts = vec![0u32; face_slots + 1];
+        for &face in old.tri_to_face {
+            let slot = face as usize;
+            if slot >= face_slots {
+                return None;
+            }
+            face_starts[slot + 1] += 1;
+        }
+        for f in 0..face_slots {
+            face_starts[f + 1] += face_starts[f];
+        }
+        let mut cursor = face_starts.clone();
+        let mut face_tris = vec![0u32; old.tri_to_face.len()];
         for (triangle, &face) in (0u32..).zip(old.tri_to_face) {
-            of_face.get_mut(face as usize)?.push(triangle);
+            let dst = &mut cursor[face as usize];
+            face_tris[*dst as usize] = triangle;
+            *dst += 1;
         }
         let (mut tri_indices, mut tri_to_face) = (Vec::with_capacity(old.tri_indices.len()), Vec::with_capacity(old.tri_to_face.len()));
         for face in 0..self.faces.len() {
             let &(face_from, _) = self.faces.of(face).first()?;
-            for &triangle in &of_face[face_from as usize] {
+            let s = face_starts[face_from as usize] as usize;
+            let e = face_starts[face_from as usize + 1] as usize;
+            for &triangle in &face_tris[s..e] {
                 let at = triangle as usize * 3;
                 tri_indices.extend(old.tri_indices[at..at + 3].iter().map(|&v| vertex_to[v as usize]));
                 tri_to_face.push(face as u32);
@@ -456,18 +494,43 @@ impl Origins {
         if self.vertices.only_moves() {
             return None;
         }
-        let of = |place: u32| (ids.get(place as usize).copied().unwrap_or_default(), weights.get(place as usize).copied().unwrap_or_default());
-        Some(
-            (0..self.vertices.len())
-                .map(|element| match self.vertices.of(element) {
-                    [(place, _)] => of(*place),
-                    parts => mix_bones(parts.iter().map(|&(place, share)| {
-                        let (ids, weights) = of(place);
-                        (ids, weights, share)
-                    })),
-                })
-                .unzip(),
-        )
+        let n = self.vertices.len();
+        let mut out_ids: Vec<[u16; 4]> = Vec::with_capacity(n);
+        let mut out_weights: Vec<[f32; 4]> = Vec::with_capacity(n);
+        let ids_p = out_ids.as_mut_ptr() as usize;
+        let weights_p = out_weights.as_mut_ptr() as usize;
+        parallel_for(n, 4096, |start, end| {
+            let mut scratch: Vec<(u16, f32)> = Vec::with_capacity(16);
+            for element in start..end {
+                let (oi, ow) = match self.vertices.of(element) {
+                    [(place, _)] => (
+                        ids.get(*place as usize).copied().unwrap_or_default(),
+                        weights.get(*place as usize).copied().unwrap_or_default(),
+                    ),
+                    parts => mix_bones_into(
+                        parts.iter().map(|&(place, share)| {
+                            (
+                                ids.get(place as usize).copied().unwrap_or_default(),
+                                weights.get(place as usize).copied().unwrap_or_default(),
+                                share,
+                            )
+                        }),
+                        &mut scratch,
+                    ),
+                };
+                // SAFETY: disjoint ranges within `0..n`.
+                unsafe {
+                    *(ids_p as *mut [u16; 4]).add(element) = oi;
+                    *(weights_p as *mut [f32; 4]).add(element) = ow;
+                }
+            }
+        });
+        // SAFETY: `parallel_for` wrote every slot in `0..n`.
+        unsafe {
+            out_ids.set_len(n);
+            out_weights.set_len(n);
+        }
+        Some((out_ids, out_weights))
     }
 }
 
