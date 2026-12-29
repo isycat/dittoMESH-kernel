@@ -1329,95 +1329,139 @@ pub fn sculpt_boundary_deform(
                 }
             }
         } else {
-            let mut nb_counts: Vec<(u32, u8)> = Vec::with_capacity(16);
-            let mut smooth_updates: Vec<(usize, [f32; 3])> = Vec::new();
-            for &li in &hit_leaves {
-                let leaf = pbvh.leaves[li as usize];
-                let s = leaf.vert_start as usize;
-                let e = s.saturating_add(leaf.vert_count as usize);
-                if e > vc {
-                    continue;
-                }
-                let mut leaf_mod = 0u32;
-                for v in s..e {
-                    if attrs.vert_hide.get(v) {
+            let n_leaves = hit_leaves.len();
+            let mut per_leaf_updates: Vec<Vec<(usize, [f32; 3])>> = vec![Vec::new(); n_leaves];
+            let mut per_leaf_mods = vec![0u32; n_leaves];
+            let plu_p = per_leaf_updates.as_mut_ptr() as usize;
+            let plm_p = per_leaf_mods.as_mut_ptr() as usize;
+            let geom_ref: &GeometryStore = &*geom;
+            let leaves_ref = pbvh.leaves.as_slice();
+            let hit_ref = hit_leaves.as_slice();
+            let eval_smooth = |beg: usize, end: usize| unsafe {
+                let plu = plu_p as *mut Vec<(usize, [f32; 3])>;
+                let plm = plm_p as *mut u32;
+                let mut nb_counts: Vec<(u32, u8)> = Vec::with_capacity(16);
+                for idx in beg..end {
+                    let li = hit_ref[idx];
+                    let leaf = leaves_ref[li as usize];
+                    let s = leaf.vert_start as usize;
+                    let e = s.saturating_add(leaf.vert_count as usize);
+                    if e > vc {
                         continue;
                     }
-                    let ox = geom.px[v];
-                    let oy = geom.py[v];
-                    let oz = geom.pz[v];
-                    let dx = ox - center[0];
-                    let dy = oy - center[1];
-                    let dz = oz - center[2];
-                    let d2 = dx * dx + dy * dy + dz * dz;
-                    if d2 > r2 {
-                        continue;
-                    }
-                    let m = mask.map_or(0.0, |mm| mm[v].clamp(0.0, 1.0));
-                    let b_boost = if is_boundary_vertex(geom, v as u32, &mut nb_counts) { 1.0 } else { 0.65 };
-                    let w = eval_falloff(FalloffCurve::Smooth, d2.sqrt() * inv_r)
-                        * clamped_strength
-                        * (1.0 - m)
-                        * b_boost;
-                    if w <= 1e-6 {
-                        continue;
-                    }
-                    let nbs = geom.adjacency.neighbors_of(v as u32);
-                    if !nbs.is_empty() {
-                        let (mut sx, mut sy, mut sz, mut cnt) = (0.0f32, 0.0f32, 0.0f32, 0u32);
-                        for &nb in nbs {
-                            let nbu = nb as usize;
-                            if nbu < vc {
-                                sx += geom.px[nbu];
-                                sy += geom.py[nbu];
-                                sz += geom.pz[nbu];
-                                cnt += 1;
+                    let updates = &mut *plu.add(idx);
+                    let mut leaf_mod = 0u32;
+                    for v in s..e {
+                        if attrs.vert_hide.get(v) {
+                            continue;
+                        }
+                        let ox = geom_ref.px[v];
+                        let oy = geom_ref.py[v];
+                        let oz = geom_ref.pz[v];
+                        let dx = ox - center[0];
+                        let dy = oy - center[1];
+                        let dz = oz - center[2];
+                        let d2 = dx * dx + dy * dy + dz * dz;
+                        if d2 > r2 {
+                            continue;
+                        }
+                        let m = mask.map_or(0.0, |mm| mm[v].clamp(0.0, 1.0));
+                        let b_boost = if is_boundary_vertex(geom_ref, v as u32, &mut nb_counts) { 1.0 } else { 0.65 };
+                        let w = eval_falloff(FalloffCurve::Smooth, d2.sqrt() * inv_r)
+                            * clamped_strength
+                            * (1.0 - m)
+                            * b_boost;
+                        if w <= 1e-6 {
+                            continue;
+                        }
+                        let nbs = geom_ref.adjacency.neighbors_of(v as u32);
+                        if !nbs.is_empty() {
+                            let (mut sx, mut sy, mut sz, mut cnt) = (0.0f32, 0.0f32, 0.0f32, 0u32);
+                            for &nb in nbs {
+                                let nbu = nb as usize;
+                                if nbu < vc {
+                                    sx += geom_ref.px[nbu];
+                                    sy += geom_ref.py[nbu];
+                                    sz += geom_ref.pz[nbu];
+                                    cnt += 1;
+                                }
+                            }
+                            if cnt > 0 {
+                                let inv = 1.0 / cnt as f32;
+                                updates.push((
+                                    v,
+                                    [
+                                        ox + (sx * inv - ox) * w,
+                                        oy + (sy * inv - oy) * w,
+                                        oz + (sz * inv - oz) * w,
+                                    ],
+                                ));
                             }
                         }
-                        if cnt > 0 {
-                            let inv = 1.0 / cnt as f32;
-                            smooth_updates.push((
-                                v,
-                                [
-                                    ox + (sx * inv - ox) * w,
-                                    oy + (sy * inv - oy) * w,
-                                    oz + (sz * inv - oz) * w,
-                                ],
-                            ));
-                        }
+                        leaf_mod += 1;
                     }
-                    leaf_mod += 1;
+                    *plm.add(idx) = leaf_mod;
                 }
+            };
+            if n_leaves >= 4 {
+                parallel_for(n_leaves, 1, eval_smooth);
+            } else {
+                eval_smooth(0, n_leaves);
+            }
+            let mut has_updates = false;
+            for idx in 0..n_leaves {
+                let leaf_mod = per_leaf_mods[idx];
                 if leaf_mod > 0 {
+                    let li = hit_leaves[idx];
+                    let leaf = pbvh.leaves[li as usize];
                     modified += leaf_mod;
                     refit_leaf_ids.push(li);
                     dirty_ranges.push(crate::dirty::DirtyRange::new(leaf.vert_start, leaf.vert_count));
                     dirty.mark_vertex_range(leaf.vert_start, leaf.vert_count, flags);
-                }
-            }
-            if !smooth_updates.is_empty() {
-                for (v, p) in smooth_updates {
-                    geom.px[v] = p[0];
-                    geom.py[v] = p[1];
-                    geom.pz[v] = p[2];
-                }
-                for &li in &refit_leaf_ids {
-                    let leaf = pbvh.leaves[li as usize];
-                    let s = leaf.vert_start as usize;
-                    let e = s.saturating_add(leaf.vert_count as usize).min(vc);
-                    let mut aabb = crate::geometry::Aabb::EMPTY;
-                    for v in s..e {
-                        aabb.expand_point([geom.px[v], geom.py[v], geom.pz[v]]);
-                    }
-                    let bnd = pbvh.leaf_boundary_verts_slice(li as usize);
-                    for &bv in bnd {
-                        let bi = bv as usize;
-                        if bi < vc {
-                            aabb.expand_point([geom.px[bi], geom.py[bi], geom.pz[bi]]);
+                    if !per_leaf_updates[idx].is_empty() {
+                        has_updates = true;
+                        for &(v, p) in &per_leaf_updates[idx] {
+                            geom.px[v] = p[0];
+                            geom.py[v] = p[1];
+                            geom.pz[v] = p[2];
                         }
                     }
-                    dirty_boundary_verts.extend_from_slice(bnd);
-                    pbvh.set_leaf_aabb(li as usize, aabb);
+                }
+            }
+            if has_updates {
+                let mut leaf_aabbs = vec![crate::geometry::Aabb::EMPTY; refit_leaf_ids.len()];
+                let bb_p = leaf_aabbs.as_mut_ptr() as usize;
+                let g_ref: &GeometryStore = &*geom;
+                let pbvh_ref: &Pbvh = &*pbvh;
+                let refit_ref = refit_leaf_ids.as_slice();
+                let compute_aabbs = |beg: usize, end: usize| unsafe {
+                    let bbp = bb_p as *mut crate::geometry::Aabb;
+                    for i in beg..end {
+                        let li = refit_ref[i];
+                        let leaf = pbvh_ref.leaves[li as usize];
+                        let s = leaf.vert_start as usize;
+                        let e = s.saturating_add(leaf.vert_count as usize).min(vc);
+                        let mut aabb = crate::geometry::Aabb::EMPTY;
+                        for v in s..e {
+                            aabb.expand_point([g_ref.px[v], g_ref.py[v], g_ref.pz[v]]);
+                        }
+                        for &bv in pbvh_ref.leaf_boundary_verts_slice(li as usize) {
+                            let bi = bv as usize;
+                            if bi < vc {
+                                aabb.expand_point([g_ref.px[bi], g_ref.py[bi], g_ref.pz[bi]]);
+                            }
+                        }
+                        *bbp.add(i) = aabb;
+                    }
+                };
+                if refit_leaf_ids.len() >= 4 {
+                    parallel_for(refit_leaf_ids.len(), 2, compute_aabbs);
+                } else {
+                    compute_aabbs(0, refit_leaf_ids.len());
+                }
+                for (i, &li) in refit_leaf_ids.iter().enumerate() {
+                    dirty_boundary_verts.extend_from_slice(pbvh.leaf_boundary_verts_slice(li as usize));
+                    pbvh.set_leaf_aabb(li as usize, leaf_aabbs[i]);
                 }
             }
         }

@@ -4205,101 +4205,85 @@ impl MaterialLayerStack {
         let mut best_uv = [0.0f32; 2];
         let mut found = false;
 
-        let test_tri = |t: usize, best_d2: &mut f32, best_uv: &mut [f32; 2], found: &mut bool| {
-            let tb = t * 3;
+        let lookup_tri_uv = |ti: usize, u: f32, v: f32, w: f32| -> Option<[f32; 2]> {
+            let tb = ti * 3;
             let i0 = g.tri_indices[tb] as usize;
             let i1 = g.tri_indices[tb + 1] as usize;
             let i2 = g.tri_indices[tb + 2] as usize;
-            let a = [g.px[i0], g.py[i0], g.pz[i0]];
-            let b = [g.px[i1], g.py[i1], g.pz[i1]];
-            let c = [g.px[i2], g.py[i2], g.pz[i2]];
-            let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
-            let ac = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
-            let ap = [pos[0] - a[0], pos[1] - a[1], pos[2] - a[2]];
-            let d00 = ab[0] * ab[0] + ab[1] * ab[1] + ab[2] * ab[2];
-            let d01 = ab[0] * ac[0] + ab[1] * ac[1] + ab[2] * ac[2];
-            let d11 = ac[0] * ac[0] + ac[1] * ac[1] + ac[2] * ac[2];
-            let d20 = ap[0] * ab[0] + ap[1] * ab[1] + ap[2] * ab[2];
-            let d21 = ap[0] * ac[0] + ap[1] * ac[1] + ap[2] * ac[2];
-            let denom = d00 * d11 - d01 * d01;
-            if denom.abs() < 1e-12 {
-                return;
-            }
-            let v = ((d11 * d20 - d01 * d21) / denom).clamp(0.0, 1.0);
-            let w = ((d00 * d21 - d01 * d20) / denom).clamp(0.0, 1.0);
-            let (v, w) = if v + w > 1.0 {
-                let s = v + w;
-                (v / s, w / s)
+            let (uv0, uv1, uv2) = if let Some(cu) = eff_cu {
+                (cu[tb], cu[tb + 1], cu[tb + 2])
+            } else if let Some(vu) = vert_uvs {
+                if i0 >= vu.len() || i1 >= vu.len() || i2 >= vu.len() {
+                    return None;
+                }
+                (vu[i0], vu[i1], vu[i2])
+            } else if g.moonshine_vertices.len() > i0.max(i1).max(i2) {
+                (
+                    [g.moonshine_vertices[i0].uv0_u, g.moonshine_vertices[i0].uv0_v],
+                    [g.moonshine_vertices[i1].uv0_u, g.moonshine_vertices[i1].uv0_v],
+                    [g.moonshine_vertices[i2].uv0_u, g.moonshine_vertices[i2].uv0_v],
+                )
             } else {
-                (v, w)
+                return None;
             };
-            let u = 1.0 - v - w;
-            let qx = a[0] * u + b[0] * v + c[0] * w;
-            let qy = a[1] * u + b[1] * v + c[1] * w;
-            let qz = a[2] * u + b[2] * v + c[2] * w;
-            let dx = pos[0] - qx;
-            let dy = pos[1] - qy;
-            let dz = pos[2] - qz;
-            let d2 = dx * dx + dy * dy + dz * dz;
-            if d2 < *best_d2 {
-                let (uv0, uv1, uv2) = if let Some(cu) = eff_cu {
-                    (cu[tb], cu[tb + 1], cu[tb + 2])
-                } else if let Some(vu) = vert_uvs {
-                    if i0 >= vu.len() || i1 >= vu.len() || i2 >= vu.len() {
-                        return;
-                    }
-                    (vu[i0], vu[i1], vu[i2])
-                } else if g.moonshine_vertices.len() > i0.max(i1).max(i2) {
-                    (
-                        [g.moonshine_vertices[i0].uv0_u, g.moonshine_vertices[i0].uv0_v],
-                        [g.moonshine_vertices[i1].uv0_u, g.moonshine_vertices[i1].uv0_v],
-                        [g.moonshine_vertices[i2].uv0_u, g.moonshine_vertices[i2].uv0_v],
-                    )
-                } else {
-                    return;
-                };
-                *best_d2 = d2;
-                *best_uv = [
-                    uv0[0] * u + uv1[0] * v + uv2[0] * w,
-                    uv0[1] * u + uv1[1] * v + uv2[1] * w,
-                ];
-                *found = true;
-            }
+            Some([
+                uv0[0] * u + uv1[0] * v + uv2[0] * w,
+                uv0[1] * u + uv1[1] * v + uv2[1] * w,
+            ])
         };
 
-        let mut searched_bvh = false;
-        if mesh.ray_bvh.is_valid() {
-            let diag = {
-                let (bmin, bmax) = (mesh.geom.aabb.min, mesh.geom.aabb.max);
-                if bmin[0].is_finite() && bmax[0].is_finite() {
-                    let dx = bmax[0] - bmin[0];
-                    let dy = bmax[1] - bmin[1];
-                    let dz = bmax[2] - bmin[2];
-                    (dx * dx + dy * dy + dz * dz).sqrt().max(1e-3)
-                } else {
-                    1.0
-                }
-            };
-            let mut cand_tris = Vec::new();
-            for &frac in &[0.005f32, 0.02, 0.08, 0.25] {
-                let rad = diag * frac;
-                if mesh.ray_bvh.query_sphere(pos, rad, &mut cand_tris) && !cand_tris.is_empty() {
-                    for &t in &cand_tris {
-                        let ti = t as usize;
-                        if ti < tc {
-                            test_tri(ti, &mut best_d2, &mut best_uv, &mut found);
-                        }
-                    }
-                    if found && best_d2 <= rad * rad {
-                        searched_bvh = true;
-                        break;
-                    }
-                }
-            }
+        // Fast exact O(log T) branch-and-bound nearest-triangle lookup via quantized RayBvh8 (zero heap allocs).
+        if mesh.ray_bvh.is_valid()
+            && let Some((ti, _d2, bary)) = mesh.ray_bvh.nearest_triangle(pos, None)
+            && ti < tc
+            && let Some(uv) = lookup_tri_uv(ti, bary[0], bary[1], bary[2])
+        {
+            best_uv = uv;
+            found = true;
         }
-        if !searched_bvh {
+
+        if !found {
             for t in 0..tc {
-                test_tri(t, &mut best_d2, &mut best_uv, &mut found);
+                let tb = t * 3;
+                let i0 = g.tri_indices[tb] as usize;
+                let i1 = g.tri_indices[tb + 1] as usize;
+                let i2 = g.tri_indices[tb + 2] as usize;
+                let a = [g.px[i0], g.py[i0], g.pz[i0]];
+                let b = [g.px[i1], g.py[i1], g.pz[i1]];
+                let c = [g.px[i2], g.py[i2], g.pz[i2]];
+                let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+                let ac = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+                let ap = [pos[0] - a[0], pos[1] - a[1], pos[2] - a[2]];
+                let d00 = ab[0] * ab[0] + ab[1] * ab[1] + ab[2] * ab[2];
+                let d01 = ab[0] * ac[0] + ab[1] * ac[1] + ab[2] * ac[2];
+                let d11 = ac[0] * ac[0] + ac[1] * ac[1] + ac[2] * ac[2];
+                let d20 = ap[0] * ab[0] + ap[1] * ab[1] + ap[2] * ab[2];
+                let d21 = ap[0] * ac[0] + ap[1] * ac[1] + ap[2] * ac[2];
+                let denom = d00 * d11 - d01 * d01;
+                if denom.abs() < 1e-12 {
+                    continue;
+                }
+                let v = ((d11 * d20 - d01 * d21) / denom).clamp(0.0, 1.0);
+                let w = ((d00 * d21 - d01 * d20) / denom).clamp(0.0, 1.0);
+                let (v, w) = if v + w > 1.0 {
+                    let s = v + w;
+                    (v / s, w / s)
+                } else {
+                    (v, w)
+                };
+                let u = 1.0 - v - w;
+                let qx = a[0] * u + b[0] * v + c[0] * w;
+                let qy = a[1] * u + b[1] * v + c[1] * w;
+                let qz = a[2] * u + b[2] * v + c[2] * w;
+                let dx = pos[0] - qx;
+                let dy = pos[1] - qy;
+                let dz = pos[2] - qz;
+                let d2 = dx * dx + dy * dy + dz * dz;
+                if d2 < best_d2 && let Some(uv) = lookup_tri_uv(t, u, v, w) {
+                    best_d2 = d2;
+                    best_uv = uv;
+                    found = true;
+                }
             }
         }
         if !found {
@@ -4595,7 +4579,6 @@ impl MaterialLayerStack {
         if do_emissive {
             channels.emissive.ensure_allocated(PbrTextureSet::DEFAULT_PAINT_EMISSIVE);
         }
-        let mut painted = 0u32;
         let inv_rx = 1.0 / rx;
         let inv_ry = 1.0 / ry;
         let strength = brush.strength.clamp(0.0, 1.0);
@@ -4609,33 +4592,60 @@ impl MaterialLayerStack {
         let need_alpha = do_base || do_metallic || do_roughness || do_height;
         let need_base = do_base || do_opacity;
         let need_metal = do_metallic || do_opacity;
+        let mut hit_tiles: Vec<(usize, u32, u32, u32, u32)> =
+            Vec::with_capacity(((tx1 - tx0 + 1) * (ty1 - ty0 + 1)) as usize);
         for ty in ty0..=ty1 {
             let py_start = y0.max(ty << DIRTY_TILE_SHIFT);
             let py_end = y1.min((ty + 1) << DIRTY_TILE_SHIFT);
+            let near_y = (cy.clamp(py_start as f32 + 0.5, py_end as f32 - 0.5) - cy) * inv_ry;
+            let near_y2 = near_y * near_y;
             for tx in tx0..=tx1 {
                 let px_start = x0.max(tx << DIRTY_TILE_SHIFT);
                 let px_end = x1.min((tx + 1) << DIRTY_TILE_SHIFT);
                 // Quick circle-vs-tile-AABB rejection so corner tiles outside the brush disk never trigger CoW.
-                let near_x = cx.clamp(px_start as f32 + 0.5, px_end as f32 - 0.5);
-                let near_y = cy.clamp(py_start as f32 + 0.5, py_end as f32 - 0.5);
-                let ndx = (near_x - cx) * inv_rx;
-                let ndy = (near_y - cy) * inv_ry;
-                if ndx * ndx + ndy * ndy > 1.0 {
+                let near_x = (cx.clamp(px_start as f32 + 0.5, px_end as f32 - 0.5) - cx) * inv_rx;
+                if near_x * near_x + near_y2 > 1.0 {
                     continue;
                 }
-                let slot = ty as usize * cols + tx as usize;
-                let mut pa_tile = need_alpha.then(|| paint_alpha.tile_mut(slot));
-                let mut bc_tile = need_base.then(|| channels.base_color.tile_mut(slot));
-                let mut mt_tile = need_metal.then(|| channels.metallic.tile_mut(slot));
-                let mut rg_tile = do_roughness.then(|| channels.roughness.tile_mut(slot));
-                let mut ht_tile = do_height.then(|| channels.height.tile_mut(slot));
-                let mut em_tile = do_emissive.then(|| channels.emissive.tile_mut(slot));
-                let mask = (tile_side - 1) as usize;
+                hit_tiles.push((ty as usize * cols + tx as usize, px_start, px_end, py_start, py_end));
+            }
+        }
+        let pa_slots = need_alpha.then(|| paint_alpha.slots());
+        let bc_slots = need_base.then(|| channels.base_color.slots());
+        let mt_slots = need_metal.then(|| channels.metallic.slots());
+        let rg_slots = do_roughness.then(|| channels.roughness.slots());
+        let ht_slots = do_height.then(|| channels.height.slots());
+        let em_slots = do_emissive.then(|| channels.emissive.slots());
+        let all_four_pbr = do_base && do_metallic && do_roughness && do_height;
+        let mask = (tile_side - 1) as usize;
+        let painted_atomic = std::sync::atomic::AtomicU32::new(0);
+        let run_tiles = |beg: usize, end: usize| {
+            let mut local_painted = 0u32;
+            for &(slot, px_start, px_end, py_start, py_end) in &hit_tiles[beg..end] {
+                // SAFETY: each entry in `hit_tiles` has a distinct `slot`, and planes outlive the loop.
+                let pa_tile = pa_slots.map(|s| unsafe { &mut *s.write(slot) });
+                let bc_tile = bc_slots.map(|s| unsafe { &mut *s.write(slot) });
+                let mt_tile = mt_slots.map(|s| unsafe { &mut *s.write(slot) });
+                let rg_tile = rg_slots.map(|s| unsafe { &mut *s.write(slot) });
+                let ht_tile = ht_slots.map(|s| unsafe { &mut *s.write(slot) });
+                let em_tile = em_slots.map(|s| unsafe { &mut *s.write(slot) });
+                let mut pa_tile = pa_tile;
+                let mut bc_tile = bc_tile;
+                let mut mt_tile = mt_tile;
+                let mut rg_tile = rg_tile;
+                let mut ht_tile = ht_tile;
+                let mut em_tile = em_tile;
                 for py in py_start..py_end {
                     let dy = (py as f32 + 0.5 - cy) * inv_ry;
                     let dy2 = dy * dy;
+                    if dy2 > 1.0 {
+                        continue;
+                    }
+                    let span = (1.0 - dy2).sqrt() * rx;
+                    let row_x0 = ((cx - span).floor() as i32 - 1).max(px_start as i32) as u32;
+                    let row_x1 = ((cx + span).ceil() as i32 + 1).min(px_end as i32) as u32;
                     let row_off = (py as usize & mask) << DIRTY_TILE_SHIFT;
-                    for px in px_start..px_end {
+                    for px in row_x0..row_x1 {
                         let dx = (px as f32 + 0.5 - cx) * inv_rx;
                         let d2 = dx * dx + dy2;
                         if d2 > 1.0 {
@@ -4647,40 +4657,78 @@ impl MaterialLayerStack {
                             continue;
                         }
                         let loc = row_off | (px as usize & mask);
-                        if do_base {
+                        if all_four_pbr {
                             let pa = pa_tile.as_deref_mut().unwrap();
-                            let (na, bw) = accum_channel_alpha(pa[loc][0], a);
-                            pa[loc][0] = na;
-                            let c = &mut bc_tile.as_deref_mut().unwrap()[loc];
-                            for k in 0..3 { c[k] += (brush.base_color[k] - c[k]) * bw; }
-                        }
-                        if do_opacity {
-                            let mt = &mut mt_tile.as_deref_mut().unwrap()[loc];
-                            let (na, bw) = accum_channel_alpha(mt[1], a);
-                            mt[1] = na;
-                            let bc = &mut bc_tile.as_deref_mut().unwrap()[loc];
-                            bc[3] += (opacity_val - bc[3]) * bw;
-                        }
-                        if do_metallic {
-                            let pa = pa_tile.as_deref_mut().unwrap();
-                            let (na, bw) = accum_channel_alpha(pa[loc][1], a);
-                            pa[loc][1] = na;
-                            let m = &mut mt_tile.as_deref_mut().unwrap()[loc];
-                            m[0] += (brush.metallic - m[0]) * bw;
-                        }
-                        if do_roughness {
-                            let pa = pa_tile.as_deref_mut().unwrap();
-                            let (na, bw) = accum_channel_alpha(pa[loc][2], a);
-                            pa[loc][2] = na;
-                            let r = &mut rg_tile.as_deref_mut().unwrap()[loc];
-                            r[0] += (brush.roughness - r[0]) * bw;
-                        }
-                        if do_height {
-                            let pa = pa_tile.as_deref_mut().unwrap();
-                            let (na, bw) = accum_channel_alpha(pa[loc][3], a);
-                            pa[loc][3] = na;
-                            let hh = &mut ht_tile.as_deref_mut().unwrap()[loc];
-                            hh[0] += (brush.height - hh[0]) * bw;
+                            let p = pa[loc];
+                            if p[0] == p[1] && p[1] == p[2] && p[2] == p[3] {
+                                let (na, bw) = accum_channel_alpha(p[0], a);
+                                pa[loc] = [na; 4];
+                                let c = &mut bc_tile.as_deref_mut().unwrap()[loc];
+                                for k in 0..3 { c[k] += (brush.base_color[k] - c[k]) * bw; }
+                                let m = &mut mt_tile.as_deref_mut().unwrap()[loc];
+                                m[0] += (brush.metallic - m[0]) * bw;
+                                let r = &mut rg_tile.as_deref_mut().unwrap()[loc];
+                                r[0] += (brush.roughness - r[0]) * bw;
+                                let hh = &mut ht_tile.as_deref_mut().unwrap()[loc];
+                                hh[0] += (brush.height - hh[0]) * bw;
+                            } else {
+                                let (na0, bw0) = accum_channel_alpha(p[0], a);
+                                let (na1, bw1) = accum_channel_alpha(p[1], a);
+                                let (na2, bw2) = accum_channel_alpha(p[2], a);
+                                let (na3, bw3) = accum_channel_alpha(p[3], a);
+                                pa[loc] = [na0, na1, na2, na3];
+                                let c = &mut bc_tile.as_deref_mut().unwrap()[loc];
+                                for k in 0..3 { c[k] += (brush.base_color[k] - c[k]) * bw0; }
+                                let m = &mut mt_tile.as_deref_mut().unwrap()[loc];
+                                m[0] += (brush.metallic - m[0]) * bw1;
+                                let r = &mut rg_tile.as_deref_mut().unwrap()[loc];
+                                r[0] += (brush.roughness - r[0]) * bw2;
+                                let hh = &mut ht_tile.as_deref_mut().unwrap()[loc];
+                                hh[0] += (brush.height - hh[0]) * bw3;
+                            }
+                            if do_opacity {
+                                let mt = &mut mt_tile.as_deref_mut().unwrap()[loc];
+                                let (na, bw) = accum_channel_alpha(mt[1], a);
+                                mt[1] = na;
+                                let bc = &mut bc_tile.as_deref_mut().unwrap()[loc];
+                                bc[3] += (opacity_val - bc[3]) * bw;
+                            }
+                        } else {
+                            if do_base {
+                                let pa = pa_tile.as_deref_mut().unwrap();
+                                let (na, bw) = accum_channel_alpha(pa[loc][0], a);
+                                pa[loc][0] = na;
+                                let c = &mut bc_tile.as_deref_mut().unwrap()[loc];
+                                for k in 0..3 { c[k] += (brush.base_color[k] - c[k]) * bw; }
+                            }
+                            if do_opacity {
+                                let mt = &mut mt_tile.as_deref_mut().unwrap()[loc];
+                                let (na, bw) = accum_channel_alpha(mt[1], a);
+                                mt[1] = na;
+                                let bc = &mut bc_tile.as_deref_mut().unwrap()[loc];
+                                bc[3] += (opacity_val - bc[3]) * bw;
+                            }
+                            if do_metallic {
+                                let pa = pa_tile.as_deref_mut().unwrap();
+                                let (na, bw) = accum_channel_alpha(pa[loc][1], a);
+                                pa[loc][1] = na;
+                                let m = &mut mt_tile.as_deref_mut().unwrap()[loc];
+                                m[0] += (brush.metallic - m[0]) * bw;
+                            }
+                            if do_roughness {
+                                let pa = pa_tile.as_deref_mut().unwrap();
+                                let (na, bw) = accum_channel_alpha(pa[loc][2], a);
+                                pa[loc][2] = na;
+                                let r = &mut rg_tile.as_deref_mut().unwrap()[loc];
+                                r[0] += (brush.roughness - r[0]) * bw;
+                            }
+                            if do_height {
+                                let pa = pa_tile.as_deref_mut().unwrap();
+                                let (na, bw) = accum_channel_alpha(pa[loc][3], a);
+                                pa[loc][3] = na;
+                                let hh = &mut ht_tile.as_deref_mut().unwrap()[loc];
+                                hh[0] += (brush.height - hh[0]) * bw;
+                            }
                         }
                         if do_emissive {
                             let em = &mut em_tile.as_deref_mut().unwrap()[loc];
@@ -4688,11 +4736,20 @@ impl MaterialLayerStack {
                             for k in 0..3 { em[k] += (brush.emissive[k] - em[k]) * bw; }
                             em[3] = na;
                         }
-                        painted += 1;
+                        local_painted += 1;
                     }
                 }
             }
+            if local_painted > 0 {
+                painted_atomic.fetch_add(local_painted, std::sync::atomic::Ordering::Relaxed);
+            }
+        };
+        if hit_tiles.len() >= 4 {
+            parallel_for(hit_tiles.len(), 1, run_tiles);
+        } else if !hit_tiles.is_empty() {
+            run_tiles(0, hit_tiles.len());
         }
+        let painted = painted_atomic.load(std::sync::atomic::Ordering::Relaxed);
         if let Some(before) = before {
             self.push_texel_undo(layer_id, &before);
         }
@@ -6570,6 +6627,8 @@ impl MaterialLayerStack {
             layer.cache_dirty |= everywhere;
             let Some(bmp) = layer.mask.bitmap.as_mut().map(std::sync::Arc::make_mut) else { return 0 };
             let tcols = bmp.tile_cols();
+            let mut hit_tiles: Vec<(usize, u32, u32, u32, u32)> =
+                Vec::with_capacity(((tx1 - tx0 + 1) * (ty1 - ty0 + 1)) as usize);
             for ty in ty0..=ty1 {
                 let ly0 = y0.max(ty << 6);
                 let ly1 = y1.min((ty + 1) << 6);
@@ -6580,19 +6639,31 @@ impl MaterialLayerStack {
                     let lx1 = x1.min((tx + 1) << 6);
                     let near_x = (cx.clamp(lx0 as f32 + 0.5, (lx1 - 1) as f32 + 0.5) - cx) * inv_rx;
                     if near_x * near_x + near_y2 > 1.0 { continue; }
-                    let slot = ty as usize * tcols + tx as usize;
-                    let bmp_tile = bmp.tile_mut(slot);
+                    hit_tiles.push((ty as usize * tcols + tx as usize, lx0, lx1, ly0, ly1));
+                }
+            }
+            let bmp_slots = bmp.slots();
+            let stamp_ref = alpha_stamp.as_deref();
+            let painted_atomic = std::sync::atomic::AtomicU32::new(0);
+            let run = |beg: usize, end: usize| {
+                let mut local = 0u32;
+                for &(slot, lx0, lx1, ly0, ly1) in &hit_tiles[beg..end] {
+                    let bmp_tile = unsafe { &mut *bmp_slots.write(slot) };
                     for py in ly0..ly1 {
                         let dy = (py as f32 + 0.5 - cy) * inv_ry;
                         let dy2 = dy * dy;
+                        if dy2 > 1.0 { continue; }
+                        let span = (1.0 - dy2).sqrt() * rx;
+                        let row_x0 = ((cx - span).floor() as i32 - 1).max(lx0 as i32) as u32;
+                        let row_x1 = ((cx + span).ceil() as i32 + 1).min(lx1 as i32) as u32;
                         let row_off = ((py & 63) << 6) as usize;
-                        for px in lx0..lx1 {
+                        for px in row_x0..row_x1 {
                             let dx = (px as f32 + 0.5 - cx) * inv_rx;
                             let d2 = dx * dx + dy2;
                             if d2 > 1.0 { continue; }
                             let d = d2.sqrt();
                             let mut a = (eval_falloff_with_hardness(brush.falloff, d, hardness) * strength).clamp(0.0, 1.0);
-                            if let Some(stamp) = &alpha_stamp {
+                            if let Some(stamp) = stamp_ref {
                                 let rx_u = (dx * ang_c - dy * ang_s) * 0.5 + 0.5;
                                 let ry_v = (dx * ang_s + dy * ang_c) * 0.5 + 0.5;
                                 a *= stamp.sample(rx_u, ry_v).clamp(0.0, 1.0);
@@ -6601,11 +6672,20 @@ impl MaterialLayerStack {
                             let t_idx = row_off | (px & 63) as usize;
                             let cur = bmp_tile[t_idx][0];
                             bmp_tile[t_idx] = [(cur + (target - cur) * a).clamp(0.0, 1.0)];
-                            painted += 1;
+                            local += 1;
                         }
                     }
                 }
+                if local > 0 {
+                    painted_atomic.fetch_add(local, std::sync::atomic::Ordering::Relaxed);
+                }
+            };
+            if hit_tiles.len() >= 4 {
+                parallel_for(hit_tiles.len(), 1, run);
+            } else if !hit_tiles.is_empty() {
+                run(0, hit_tiles.len());
             }
+            painted = painted_atomic.load(std::sync::atomic::Ordering::Relaxed);
         } else if let MaterialLayerKind::Paint { channels, paint_alpha } = &mut layer.kind {
             let channels = std::sync::Arc::make_mut(channels);
             let paint_alpha = std::sync::Arc::make_mut(paint_alpha);
@@ -6621,6 +6701,8 @@ impl MaterialLayerStack {
             let do_em = brush.channels.contains(PbrChannelMask::EMISSIVE);
             let has_em = !channels.emissive.data.is_empty();
             let brush_op = brush.base_color[3].clamp(0.0, 1.0);
+            let mut hit_tiles: Vec<(usize, u32, u32, u32, u32)> =
+                Vec::with_capacity(((tx1 - tx0 + 1) * (ty1 - ty0 + 1)) as usize);
             for ty in ty0..=ty1 {
                 let ly0 = y0.max(ty << 6);
                 let ly1 = y1.min((ty + 1) << 6);
@@ -6631,22 +6713,36 @@ impl MaterialLayerStack {
                     let lx1 = x1.min((tx + 1) << 6);
                     let near_x = (cx.clamp(lx0 as f32 + 0.5, (lx1 - 1) as f32 + 0.5) - cx) * inv_rx;
                     if near_x * near_x + near_y2 > 1.0 { continue; }
-                    let slot = ty as usize * tcols + tx as usize;
-                    if eraser {
-                        let pa_tile = paint_alpha.tile_mut(slot);
-                        let met_tile = channels.metallic.tile_mut(slot);
-                        let mut em_tile = has_em.then(|| channels.emissive.tile_mut(slot));
+                    hit_tiles.push((ty as usize * tcols + tx as usize, lx0, lx1, ly0, ly1));
+                }
+            }
+            let stamp_ref = alpha_stamp.as_deref();
+            let painted_atomic = std::sync::atomic::AtomicU32::new(0);
+            if eraser {
+                let pa_slots = paint_alpha.slots();
+                let met_slots = channels.metallic.slots();
+                let em_slots = has_em.then(|| channels.emissive.slots());
+                let run = |beg: usize, end: usize| {
+                    let mut local = 0u32;
+                    for &(slot, lx0, lx1, ly0, ly1) in &hit_tiles[beg..end] {
+                        let pa_tile = unsafe { &mut *pa_slots.write(slot) };
+                        let met_tile = unsafe { &mut *met_slots.write(slot) };
+                        let mut em_tile = em_slots.map(|s| unsafe { &mut *s.write(slot) });
                         for py in ly0..ly1 {
                             let dy = (py as f32 + 0.5 - cy) * inv_ry;
                             let dy2 = dy * dy;
+                            if dy2 > 1.0 { continue; }
+                            let span = (1.0 - dy2).sqrt() * rx;
+                            let row_x0 = ((cx - span).floor() as i32 - 1).max(lx0 as i32) as u32;
+                            let row_x1 = ((cx + span).ceil() as i32 + 1).min(lx1 as i32) as u32;
                             let row_off = ((py & 63) << 6) as usize;
-                            for px in lx0..lx1 {
+                            for px in row_x0..row_x1 {
                                 let dx = (px as f32 + 0.5 - cx) * inv_rx;
                                 let d2 = dx * dx + dy2;
                                 if d2 > 1.0 { continue; }
                                 let d = d2.sqrt();
                                 let mut a = (eval_falloff_with_hardness(brush.falloff, d, hardness) * strength).clamp(0.0, 1.0);
-                                if let Some(stamp) = &alpha_stamp {
+                                if let Some(stamp) = stamp_ref {
                                     let rx_u = (dx * ang_c - dy * ang_s) * 0.5 + 0.5;
                                     let ry_v = (dx * ang_s + dy * ang_c) * 0.5 + 0.5;
                                     a *= stamp.sample(rx_u, ry_v).clamp(0.0, 1.0);
@@ -6660,67 +6756,129 @@ impl MaterialLayerStack {
                                 if let Some(em) = em_tile.as_deref_mut() {
                                     em[t_idx][3] = (em[t_idx][3] * keep).clamp(0.0, 1.0);
                                 }
-                                painted += 1;
+                                local += 1;
                             }
                         }
-                    } else {
-                        let mut pa_tile = (do_base || do_met || do_rough || do_height).then(|| paint_alpha.tile_mut(slot));
-                        let mut bc_tile = (do_base || do_op).then(|| channels.base_color.tile_mut(slot));
-                        let mut met_tile = (do_met || do_op).then(|| channels.metallic.tile_mut(slot));
-                        let mut rough_tile = do_rough.then(|| channels.roughness.tile_mut(slot));
-                        let mut h_tile = do_height.then(|| channels.height.tile_mut(slot));
-                        let mut em_tile = do_em.then(|| channels.emissive.tile_mut(slot));
+                    }
+                    if local > 0 {
+                        painted_atomic.fetch_add(local, std::sync::atomic::Ordering::Relaxed);
+                    }
+                };
+                if hit_tiles.len() >= 4 {
+                    parallel_for(hit_tiles.len(), 1, run);
+                } else if !hit_tiles.is_empty() {
+                    run(0, hit_tiles.len());
+                }
+            } else {
+                let pa_slots = (do_base || do_met || do_rough || do_height).then(|| paint_alpha.slots());
+                let bc_slots = (do_base || do_op).then(|| channels.base_color.slots());
+                let met_slots = (do_met || do_op).then(|| channels.metallic.slots());
+                let rough_slots = do_rough.then(|| channels.roughness.slots());
+                let h_slots = do_height.then(|| channels.height.slots());
+                let em_slots = do_em.then(|| channels.emissive.slots());
+                let all_four_pbr = do_base && do_met && do_rough && do_height;
+                let run = |beg: usize, end: usize| {
+                    let mut local = 0u32;
+                    for &(slot, lx0, lx1, ly0, ly1) in &hit_tiles[beg..end] {
+                        let mut pa_tile = pa_slots.map(|s| unsafe { &mut *s.write(slot) });
+                        let mut bc_tile = bc_slots.map(|s| unsafe { &mut *s.write(slot) });
+                        let mut met_tile = met_slots.map(|s| unsafe { &mut *s.write(slot) });
+                        let mut rough_tile = rough_slots.map(|s| unsafe { &mut *s.write(slot) });
+                        let mut h_tile = h_slots.map(|s| unsafe { &mut *s.write(slot) });
+                        let mut em_tile = em_slots.map(|s| unsafe { &mut *s.write(slot) });
                         for py in ly0..ly1 {
                             let dy = (py as f32 + 0.5 - cy) * inv_ry;
                             let dy2 = dy * dy;
+                            if dy2 > 1.0 { continue; }
+                            let span = (1.0 - dy2).sqrt() * rx;
+                            let row_x0 = ((cx - span).floor() as i32 - 1).max(lx0 as i32) as u32;
+                            let row_x1 = ((cx + span).ceil() as i32 + 1).min(lx1 as i32) as u32;
                             let row_off = ((py & 63) << 6) as usize;
-                            for px in lx0..lx1 {
+                            for px in row_x0..row_x1 {
                                 let dx = (px as f32 + 0.5 - cx) * inv_rx;
                                 let d2 = dx * dx + dy2;
                                 if d2 > 1.0 { continue; }
                                 let d = d2.sqrt();
                                 let mut a = (eval_falloff_with_hardness(brush.falloff, d, hardness) * strength).clamp(0.0, 1.0);
-                                if let Some(stamp) = &alpha_stamp {
+                                if let Some(stamp) = stamp_ref {
                                     let rx_u = (dx * ang_c - dy * ang_s) * 0.5 + 0.5;
                                     let ry_v = (dx * ang_s + dy * ang_c) * 0.5 + 0.5;
                                     a *= stamp.sample(rx_u, ry_v).clamp(0.0, 1.0);
                                 }
                                 if a <= 1e-6 { continue; }
                                 let t_idx = row_off | (px & 63) as usize;
-                                if do_base {
+                                if all_four_pbr {
                                     let pa = pa_tile.as_deref_mut().unwrap();
-                                    let (na, bw) = accum_channel_alpha(pa[t_idx][0], a);
-                                    pa[t_idx][0] = na;
-                                    let c = &mut bc_tile.as_deref_mut().unwrap()[t_idx];
-                                    for k in 0..3 { c[k] += (brush.base_color[k] - c[k]) * bw; }
-                                }
-                                if do_op {
-                                    let m = met_tile.as_deref_mut().unwrap();
-                                    let (na, bw) = accum_channel_alpha(m[t_idx][1], a);
-                                    m[t_idx][1] = na;
-                                    let c = &mut bc_tile.as_deref_mut().unwrap()[t_idx];
-                                    c[3] += (brush_op - c[3]) * bw;
-                                }
-                                if do_met {
-                                    let pa = pa_tile.as_deref_mut().unwrap();
-                                    let (na, bw) = accum_channel_alpha(pa[t_idx][1], a);
-                                    pa[t_idx][1] = na;
-                                    let m = &mut met_tile.as_deref_mut().unwrap()[t_idx];
-                                    m[0] += (brush.metallic - m[0]) * bw;
-                                }
-                                if do_rough {
-                                    let pa = pa_tile.as_deref_mut().unwrap();
-                                    let (na, bw) = accum_channel_alpha(pa[t_idx][2], a);
-                                    pa[t_idx][2] = na;
-                                    let r = &mut rough_tile.as_deref_mut().unwrap()[t_idx];
-                                    r[0] += (brush.roughness - r[0]) * bw;
-                                }
-                                if do_height {
-                                    let pa = pa_tile.as_deref_mut().unwrap();
-                                    let (na, bw) = accum_channel_alpha(pa[t_idx][3], a);
-                                    pa[t_idx][3] = na;
-                                    let hh = &mut h_tile.as_deref_mut().unwrap()[t_idx];
-                                    hh[0] += (brush.height - hh[0]) * bw;
+                                    let p = pa[t_idx];
+                                    if p[0] == p[1] && p[1] == p[2] && p[2] == p[3] {
+                                        let (na, bw) = accum_channel_alpha(p[0], a);
+                                        pa[t_idx] = [na; 4];
+                                        let c = &mut bc_tile.as_deref_mut().unwrap()[t_idx];
+                                        for k in 0..3 { c[k] += (brush.base_color[k] - c[k]) * bw; }
+                                        let m = &mut met_tile.as_deref_mut().unwrap()[t_idx];
+                                        m[0] += (brush.metallic - m[0]) * bw;
+                                        let r = &mut rough_tile.as_deref_mut().unwrap()[t_idx];
+                                        r[0] += (brush.roughness - r[0]) * bw;
+                                        let hh = &mut h_tile.as_deref_mut().unwrap()[t_idx];
+                                        hh[0] += (brush.height - hh[0]) * bw;
+                                    } else {
+                                        let (na0, bw0) = accum_channel_alpha(p[0], a);
+                                        let (na1, bw1) = accum_channel_alpha(p[1], a);
+                                        let (na2, bw2) = accum_channel_alpha(p[2], a);
+                                        let (na3, bw3) = accum_channel_alpha(p[3], a);
+                                        pa[t_idx] = [na0, na1, na2, na3];
+                                        let c = &mut bc_tile.as_deref_mut().unwrap()[t_idx];
+                                        for k in 0..3 { c[k] += (brush.base_color[k] - c[k]) * bw0; }
+                                        let m = &mut met_tile.as_deref_mut().unwrap()[t_idx];
+                                        m[0] += (brush.metallic - m[0]) * bw1;
+                                        let r = &mut rough_tile.as_deref_mut().unwrap()[t_idx];
+                                        r[0] += (brush.roughness - r[0]) * bw2;
+                                        let hh = &mut h_tile.as_deref_mut().unwrap()[t_idx];
+                                        hh[0] += (brush.height - hh[0]) * bw3;
+                                    }
+                                    if do_op {
+                                        let m = met_tile.as_deref_mut().unwrap();
+                                        let (na, bw) = accum_channel_alpha(m[t_idx][1], a);
+                                        m[t_idx][1] = na;
+                                        let c = &mut bc_tile.as_deref_mut().unwrap()[t_idx];
+                                        c[3] += (brush_op - c[3]) * bw;
+                                    }
+                                } else {
+                                    if do_base {
+                                        let pa = pa_tile.as_deref_mut().unwrap();
+                                        let (na, bw) = accum_channel_alpha(pa[t_idx][0], a);
+                                        pa[t_idx][0] = na;
+                                        let c = &mut bc_tile.as_deref_mut().unwrap()[t_idx];
+                                        for k in 0..3 { c[k] += (brush.base_color[k] - c[k]) * bw; }
+                                    }
+                                    if do_op {
+                                        let m = met_tile.as_deref_mut().unwrap();
+                                        let (na, bw) = accum_channel_alpha(m[t_idx][1], a);
+                                        m[t_idx][1] = na;
+                                        let c = &mut bc_tile.as_deref_mut().unwrap()[t_idx];
+                                        c[3] += (brush_op - c[3]) * bw;
+                                    }
+                                    if do_met {
+                                        let pa = pa_tile.as_deref_mut().unwrap();
+                                        let (na, bw) = accum_channel_alpha(pa[t_idx][1], a);
+                                        pa[t_idx][1] = na;
+                                        let m = &mut met_tile.as_deref_mut().unwrap()[t_idx];
+                                        m[0] += (brush.metallic - m[0]) * bw;
+                                    }
+                                    if do_rough {
+                                        let pa = pa_tile.as_deref_mut().unwrap();
+                                        let (na, bw) = accum_channel_alpha(pa[t_idx][2], a);
+                                        pa[t_idx][2] = na;
+                                        let r = &mut rough_tile.as_deref_mut().unwrap()[t_idx];
+                                        r[0] += (brush.roughness - r[0]) * bw;
+                                    }
+                                    if do_height {
+                                        let pa = pa_tile.as_deref_mut().unwrap();
+                                        let (na, bw) = accum_channel_alpha(pa[t_idx][3], a);
+                                        pa[t_idx][3] = na;
+                                        let hh = &mut h_tile.as_deref_mut().unwrap()[t_idx];
+                                        hh[0] += (brush.height - hh[0]) * bw;
+                                    }
                                 }
                                 if do_em {
                                     let em = &mut em_tile.as_deref_mut().unwrap()[t_idx];
@@ -6728,12 +6886,21 @@ impl MaterialLayerStack {
                                     for k in 0..3 { em[k] += (brush.emissive[k] - em[k]) * bw; }
                                     em[3] = na;
                                 }
-                                painted += 1;
+                                local += 1;
                             }
                         }
                     }
+                    if local > 0 {
+                        painted_atomic.fetch_add(local, std::sync::atomic::Ordering::Relaxed);
+                    }
+                };
+                if hit_tiles.len() >= 4 {
+                    parallel_for(hit_tiles.len(), 1, run);
+                } else if !hit_tiles.is_empty() {
+                    run(0, hit_tiles.len());
                 }
             }
+            painted = painted_atomic.load(std::sync::atomic::Ordering::Relaxed);
         }
         if painted > 0 {
             if let Some(su) = &mut stroke_undo {
@@ -7353,29 +7520,74 @@ pub fn displace_mesh_from_heights(stacks: &[(Option<u32>, &MaterialLayerStack)],
     }
     let mut vert_h = vec![0.0f64; vc];
     let mut vert_cnt = vec![0u32; vc];
-    for t in 0..tc {
-        let tb = t * 3;
-        let stack = stack_of(t);
-        for k in 0..3 {
-            let v = mesh.geom.tri_indices[tb + k] as usize;
-            let uv = if let Some(cu) = corner_uvs {
-                cu[tb + k]
-            } else if let Some(vu) = vert_uvs {
-                if v >= vu.len() { continue; }
-                vu[v]
-            } else {
-                continue;
-            };
-            vert_h[v] += stack.map_or(midlevel, |stack| sample_height(stack, uv)) as f64;
-            vert_cnt[v] += 1;
+    if tc >= 8192 && (corner_uvs.is_some() || vert_uvs.is_some()) {
+        // Sample bilinear heights across all corners in parallel, then accumulate per vertex in deterministic order.
+        let mut corner_h = vec![f32::NAN; tc * 3];
+        let ch_p = corner_h.as_mut_ptr() as usize;
+        let tri_idx = mesh.geom.tri_indices.as_slice();
+        parallel_for(tc, 2048, |beg, end| unsafe {
+            let dst = ch_p as *mut f32;
+            for t in beg..end {
+                let tb = t * 3;
+                let stack = stack_of(t);
+                for k in 0..3 {
+                    let v = tri_idx[tb + k] as usize;
+                    let uv = if let Some(cu) = corner_uvs {
+                        cu[tb + k]
+                    } else if let Some(vu) = vert_uvs {
+                        if v >= vu.len() { continue; }
+                        vu[v]
+                    } else {
+                        continue;
+                    };
+                    *dst.add(tb + k) = stack.map_or(midlevel, |stack| sample_height(stack, uv));
+                }
+            }
+        });
+        for t in 0..tc {
+            let tb = t * 3;
+            for k in 0..3 {
+                let h = corner_h[tb + k];
+                if !h.is_nan() {
+                    let v = mesh.geom.tri_indices[tb + k] as usize;
+                    vert_h[v] += h as f64;
+                    vert_cnt[v] += 1;
+                }
+            }
+        }
+    } else {
+        for t in 0..tc {
+            let tb = t * 3;
+            let stack = stack_of(t);
+            for k in 0..3 {
+                let v = mesh.geom.tri_indices[tb + k] as usize;
+                let uv = if let Some(cu) = corner_uvs {
+                    cu[tb + k]
+                } else if let Some(vu) = vert_uvs {
+                    if v >= vu.len() { continue; }
+                    vu[v]
+                } else {
+                    continue;
+                };
+                vert_h[v] += stack.map_or(midlevel, |stack| sample_height(stack, uv)) as f64;
+                vert_cnt[v] += 1;
+            }
         }
     }
-    let mut pos_acc: crate::det_hash::DetHashMap<(i64, i64, i64), (f64, u32, [f64; 3])> = crate::det_hash::det_map_with_capacity(vc);
+    let mut pos_map: crate::det_hash::DetHashMap<(i64, i64, i64), u32> = crate::det_hash::det_map_with_capacity(vc);
+    let mut pos_acc: Vec<(f64, u32, [f64; 3])> = Vec::with_capacity(vc);
+    let mut vert_slot = vec![u32::MAX; vc];
     for v in 0..vc {
         let cnt = vert_cnt[v];
         if cnt == 0 { continue; }
         let key = quant_pos(mesh.geom.px[v], mesh.geom.py[v], mesh.geom.pz[v]);
-        let entry = pos_acc.entry(key).or_insert((0.0, 0, [0.0; 3]));
+        let slot = *pos_map.entry(key).or_insert_with(|| {
+            let idx = pos_acc.len() as u32;
+            pos_acc.push((0.0, 0, [0.0; 3]));
+            idx
+        });
+        vert_slot[v] = slot;
+        let entry = &mut pos_acc[slot as usize];
         entry.0 += vert_h[v];
         entry.1 += cnt;
         let cf = cnt as f64;
@@ -7383,24 +7595,60 @@ pub fn displace_mesh_from_heights(stacks: &[(Option<u32>, &MaterialLayerStack)],
         entry.2[1] += mesh.geom.ny[v] as f64 * cf;
         entry.2[2] += mesh.geom.nz[v] as f64 * cf;
     }
-    let mut moved = 0u32;
+    // Preserve exact behavior for any zero-triangle vertex sharing a quantized position with a live vertex.
     for v in 0..vc {
-        let key = quant_pos(mesh.geom.px[v], mesh.geom.py[v], mesh.geom.pz[v]);
-        let Some(&(h_sum, cnt, n_sum)) = pos_acc.get(&key) else { continue; };
-        if cnt == 0 { continue; }
-        let avg_h = (h_sum / cnt as f64) as f32;
-        let disp = (avg_h - midlevel) * strength;
-        let nlen = (n_sum[0] * n_sum[0] + n_sum[1] * n_sum[1] + n_sum[2] * n_sum[2]).sqrt();
-        if nlen > 1e-8 && disp.abs() > 1e-7 {
-            let nx = (n_sum[0] / nlen) as f32;
-            let ny = (n_sum[1] / nlen) as f32;
-            let nz = (n_sum[2] / nlen) as f32;
-            mesh.geom.px[v] += nx * disp;
-            mesh.geom.py[v] += ny * disp;
-            mesh.geom.pz[v] += nz * disp;
-            moved += 1;
+        if vert_slot[v] == u32::MAX {
+            let key = quant_pos(mesh.geom.px[v], mesh.geom.py[v], mesh.geom.pz[v]);
+            if let Some(&slot) = pos_map.get(&key) {
+                vert_slot[v] = slot;
+            }
         }
     }
+    let slot_deltas: Vec<Option<[f32; 3]>> = pos_acc
+        .iter()
+        .map(|&(h_sum, cnt, n_sum)| {
+            if cnt == 0 { return None; }
+            let avg_h = (h_sum / cnt as f64) as f32;
+            let disp = (avg_h - midlevel) * strength;
+            let nlen = (n_sum[0] * n_sum[0] + n_sum[1] * n_sum[1] + n_sum[2] * n_sum[2]).sqrt();
+            if nlen > 1e-8 && disp.abs() > 1e-7 {
+                let nx = (n_sum[0] / nlen) as f32;
+                let ny = (n_sum[1] / nlen) as f32;
+                let nz = (n_sum[2] / nlen) as f32;
+                Some([nx * disp, ny * disp, nz * disp])
+            } else {
+                None
+            }
+        })
+        .collect();
+    let moved_atomic = std::sync::atomic::AtomicU32::new(0);
+    let px_p = mesh.geom.px.as_mut_ptr() as usize;
+    let py_p = mesh.geom.py.as_mut_ptr() as usize;
+    let pz_p = mesh.geom.pz.as_mut_ptr() as usize;
+    let apply = |beg: usize, end: usize| unsafe {
+        let px = px_p as *mut f32;
+        let py = py_p as *mut f32;
+        let pz = pz_p as *mut f32;
+        let mut local = 0u32;
+        for v in beg..end {
+            let slot = vert_slot[v];
+            if slot != u32::MAX && let Some(d) = slot_deltas[slot as usize] {
+                *px.add(v) += d[0];
+                *py.add(v) += d[1];
+                *pz.add(v) += d[2];
+                local += 1;
+            }
+        }
+        if local > 0 {
+            moved_atomic.fetch_add(local, std::sync::atomic::Ordering::Relaxed);
+        }
+    };
+    if vc >= 8192 {
+        parallel_for(vc, 4096, apply);
+    } else {
+        apply(0, vc);
+    }
+    let moved = moved_atomic.load(std::sync::atomic::Ordering::Relaxed);
     if moved > 0 {
         mesh.geom.recompute_normals_full();
         mesh.geom.recompute_aabb();
