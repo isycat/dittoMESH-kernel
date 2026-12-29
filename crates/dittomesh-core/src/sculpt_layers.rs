@@ -567,23 +567,39 @@ pub fn sculpt_topology_rake(
             dirty.mark_vertex_range(leaf.vert_start, leaf.vert_count, flags);
         }
         if moved > 0 {
-            for &li in &touched_leaves {
-                let leaf = pbvh.leaves[li as usize];
-                let s = leaf.vert_start as usize;
-                let e = s.saturating_add(leaf.vert_count as usize).min(vc);
-                let mut aabb = crate::geometry::Aabb::EMPTY;
-                for v in s..e {
-                    aabb.expand_point([geom.px[v], geom.py[v], geom.pz[v]]);
-                }
-                let bnd = pbvh.leaf_boundary_verts_slice(li as usize);
-                for &bv in bnd {
-                    let bi = bv as usize;
-                    if bi < vc {
-                        aabb.expand_point([geom.px[bi], geom.py[bi], geom.pz[bi]]);
+            let mut leaf_aabbs = vec![crate::geometry::Aabb::EMPTY; touched_leaves.len()];
+            let bb_p = leaf_aabbs.as_mut_ptr() as usize;
+            let g_ref: &GeometryStore = &*geom;
+            let pbvh_ref: &Pbvh = &*pbvh;
+            let tl_ref = touched_leaves.as_slice();
+            let compute_aabbs = |beg: usize, end: usize| unsafe {
+                let bbp = bb_p as *mut crate::geometry::Aabb;
+                for i in beg..end {
+                    let li = tl_ref[i];
+                    let leaf = pbvh_ref.leaves[li as usize];
+                    let s = leaf.vert_start as usize;
+                    let e = s.saturating_add(leaf.vert_count as usize).min(vc);
+                    let mut aabb = crate::geometry::Aabb::EMPTY;
+                    for v in s..e {
+                        aabb.expand_point([g_ref.px[v], g_ref.py[v], g_ref.pz[v]]);
                     }
+                    for &bv in pbvh_ref.leaf_boundary_verts_slice(li as usize) {
+                        let bi = bv as usize;
+                        if bi < vc {
+                            aabb.expand_point([g_ref.px[bi], g_ref.py[bi], g_ref.pz[bi]]);
+                        }
+                    }
+                    *bbp.add(i) = aabb;
                 }
-                dirty_boundary_verts.extend_from_slice(bnd);
-                pbvh.set_leaf_aabb(li as usize, aabb);
+            };
+            if touched_leaves.len() >= 4 {
+                parallel_for(touched_leaves.len(), 2, compute_aabbs);
+            } else {
+                compute_aabbs(0, touched_leaves.len());
+            }
+            for (i, &li) in touched_leaves.iter().enumerate() {
+                dirty_boundary_verts.extend_from_slice(pbvh.leaf_boundary_verts_slice(li as usize));
+                pbvh.set_leaf_aabb(li as usize, leaf_aabbs[i]);
             }
             pbvh.refit_leaves(&touched_leaves);
             DirtyTracker::coalesce_ranges(&mut dirty_ranges);

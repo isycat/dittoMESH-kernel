@@ -669,29 +669,64 @@ impl StepContent {
     /// Takes over the texels of `other` that have their bit set.
     pub(super) fn copy_from(&mut self, other: &StepContent, which: &[(u32, Box<[u64; TILE_TEXELS / 64]>)]) {
         fn copy<const N: usize>(to: &mut TiledTex<N>, from: &TiledTex<N>, which: &[(u32, Box<[u64; TILE_TEXELS / 64]>)]) {
-            if from.is_empty() {
+            if from.is_empty() || which.is_empty() {
                 return;
             }
             to.ensure_allocated(from.blank_value());
-            for (tile, bits) in which {
+            if which.len() < 16 {
+                for (tile, bits) in which {
+                    let tile = *tile as usize;
+                    let Some(source) = from.tiles().get(tile) else { continue };
+                    if bits.iter().all(|&word| word == u64::MAX) {
+                        to.swap_tile(tile, source.clone());
+                        continue;
+                    }
+                    let Some(mut texels) = to.tiles().get(tile).cloned() else { continue };
+                    let into = Arc::make_mut(&mut texels);
+                    for (w, &word_init) in bits.iter().enumerate() {
+                        let mut word = word_init;
+                        let base = w << 6;
+                        while word != 0 {
+                            let at = base + word.trailing_zeros() as usize;
+                            into[at] = source[at];
+                            word &= word - 1;
+                        }
+                    }
+                    to.swap_tile(tile, texels);
+                }
+                return;
+            }
+            let mut partial: Vec<usize> = Vec::new();
+            for (idx, (tile, bits)) in which.iter().enumerate() {
                 let tile = *tile as usize;
                 let Some(source) = from.tiles().get(tile) else { continue };
                 if bits.iter().all(|&word| word == u64::MAX) {
                     to.swap_tile(tile, source.clone());
-                    continue;
+                } else if tile < to.tiles().len() {
+                    partial.push(idx);
                 }
-                let Some(mut texels) = to.tiles().get(tile).cloned() else { continue };
-                let into = Arc::make_mut(&mut texels);
-                for (w, &word_init) in bits.iter().enumerate() {
-                    let mut word = word_init;
-                    let base = w << 6;
-                    while word != 0 {
-                        let at = base + word.trailing_zeros() as usize;
-                        into[at] = source[at];
-                        word &= word - 1;
+            }
+            if !partial.is_empty() {
+                let to_slots = to.slots();
+                let from_tiles = from.tiles();
+                parallel_for(partial.len(), 4, |beg, end| {
+                    for &idx in &partial[beg..end] {
+                        let (tile_u32, bits) = &which[idx];
+                        let tile = *tile_u32 as usize;
+                        let source = &from_tiles[tile];
+                        // SAFETY: each entry in `which` has a unique tile index, and `to` outlives the loop.
+                        let into = unsafe { &mut *to_slots.write(tile) };
+                        for (w, &word_init) in bits.iter().enumerate() {
+                            let mut word = word_init;
+                            let base = w << 6;
+                            while word != 0 {
+                                let at = base + word.trailing_zeros() as usize;
+                                into[at] = source[at];
+                                word &= word - 1;
+                            }
+                        }
                     }
-                }
-                to.swap_tile(tile, texels);
+                });
             }
         }
         copy(Arc::make_mut(&mut self.alpha), &other.alpha, which);
@@ -724,6 +759,7 @@ impl StepContent {
         let planes = other.planes();
         let slots = mixed.slots();
         parallel_for(other.alpha.tile_count(), 4, |from, to| {
+            let mut totals = [0.0f32; TILE_TEXELS];
             for tile in from..to {
                 for plane in &planes {
                     let (Some(place), Some(now), Some(covered)) = (place_of(plane), other.values(plane, tile), other.coverage(plane, tile)) else { continue };
@@ -731,27 +767,49 @@ impl StepContent {
                     if was.is_some_and(|(was, before)| std::ptr::eq(was, now) && std::ptr::eq(before, covered)) {
                         continue;
                     }
-                    let share = |coverage: Option<&[f32]>, texel: usize, part: f32| {
-                        coverage.map_or(0.0, |coverage| coverage[texel * place.coverage.stride + place.coverage.offset]) * part
-                    };
-                    let shares = |texel| (share(was.map(|(_, before)| before), texel, 1.0 - part), share(Some(covered), texel, part));
+                    let inv_part = 1.0 - part;
+                    let cov_stride = place.coverage.stride;
+                    let cov_offset = place.coverage.offset;
+                    let val_stride = place.values.stride;
+                    let val_offset = place.values.offset;
+                    let val_count = place.count;
+                    let before_cov = was.map(|(_, before)| before);
+                    let before_val = was.map(|(w, _)| w);
                     // SAFETY: each tile is given to one thread, `mixed` outlives the loop, and only one of the borrows is in use.
-                    if let Some(values) = unsafe { slots.values(plane, tile) } {
+                    let had_values = if let Some(values) = unsafe { slots.values(plane, tile) } {
                         for texel in 0..TILE_TEXELS {
-                            let (below, above) = shares(texel);
-                            let at = texel * place.values.stride + place.values.offset;
-                            for k in at..at + place.count {
-                                let old = was.map_or(now[k], |(was, _)| was[k]);
-                                if below + above > 0.0 && old.to_bits() != now[k].to_bits() {
-                                    values[k] = (old * below + now[k] * above) / (below + above);
+                            let cov_at = texel * cov_stride + cov_offset;
+                            let below = before_cov.map_or(0.0, |c| c[cov_at]) * inv_part;
+                            let above = covered[cov_at] * part;
+                            let total = below + above;
+                            totals[texel] = total;
+                            if total > 0.0 {
+                                let at = texel * val_stride + val_offset;
+                                if let Some(wv) = before_val {
+                                    for k in at..at + val_count {
+                                        let old = wv[k];
+                                        if old.to_bits() != now[k].to_bits() {
+                                            values[k] = (old * below + now[k] * above) / total;
+                                        }
+                                    }
                                 }
                             }
                         }
-                    }
+                        true
+                    } else {
+                        false
+                    };
                     if let Some(coverage) = unsafe { slots.coverage(plane, tile) } {
-                        for texel in 0..TILE_TEXELS {
-                            let (below, above) = shares(texel);
-                            coverage[texel * place.coverage.stride + place.coverage.offset] = below + above;
+                        if had_values {
+                            for texel in 0..TILE_TEXELS {
+                                coverage[texel * cov_stride + cov_offset] = totals[texel];
+                            }
+                        } else {
+                            for texel in 0..TILE_TEXELS {
+                                let cov_at = texel * cov_stride + cov_offset;
+                                let below = before_cov.map_or(0.0, |c| c[cov_at]) * inv_part;
+                                coverage[cov_at] = below + covered[cov_at] * part;
+                            }
                         }
                     }
                 }

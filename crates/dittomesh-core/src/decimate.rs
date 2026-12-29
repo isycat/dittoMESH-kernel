@@ -472,7 +472,8 @@ pub fn decimate_qem(
                     }
                 }
             });
-            edges.copy_from_slice(&sorted_edges[..ec]);
+            std::mem::swap(&mut edges, &mut sorted_edges);
+            edges.truncate(ec);
         } else {
             edges.sort_unstable_by(|a, b| a.cost.total_cmp(&b.cost));
         }
