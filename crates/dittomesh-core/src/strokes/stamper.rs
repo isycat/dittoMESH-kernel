@@ -47,11 +47,6 @@ pub struct Sampler<'a> {
     smaller: OnceLock<Vec<Smaller>>,
 }
 
-fn srgb_lut_u8() -> &'static [f32] {
-    static LUT: OnceLock<[f32; 256]> = OnceLock::new();
-    LUT.get_or_init(|| std::array::from_fn(|i| srgb_to_linear(i as f32 / 255.0)))
-}
-
 fn srgb_lut_u16() -> &'static [f32] {
     static LUT: OnceLock<Box<[f32]>> = OnceLock::new();
     LUT.get_or_init(|| (0..65536).map(|i| srgb_to_linear(i as f32 / 65535.0)).collect::<Vec<f32>>().into_boxed_slice())
@@ -104,7 +99,7 @@ impl<'a> Sampler<'a> {
     /// `is_gray` is for planes with a single number.
     pub fn of(picture: &'a StrokePicture, is_gray: bool, gain: f32, bias: f32) -> Self {
         let light: &'static [f32] = match (&picture.values, picture.srgb && !is_gray) {
-            (StoredValues::Bits8(_), true) => srgb_lut_u8(),
+            (StoredValues::Bits8(_), true) => crate::material_graph::srgb8_to_linear_lut(),
             (StoredValues::Bits16(_), true) => srgb_lut_u16(),
             _ => &[],
         };
@@ -853,8 +848,18 @@ impl<'a> Stamper<'a> {
     pub fn add_met<'m>(&mut self, stamps: &[Stamp], meetings: impl IntoIterator<Item = &'m Meeting>, tip: &TipShape, culling: Option<f32>, picture: Option<&Sampler>) {
         let first = self.stamp + 1;
         let (owned, share, height) = (self.owned, self.share, self.size.1);
+        let h_i32 = height as i32;
         for &Meeting { stamp, triangle, texels } in meetings {
-            if share.of == 1 || (texels.0[1]..=texels.1[1]).any(|y| share.has(y, height)) {
+            let hits_share = if share.of == 1 {
+                true
+            } else if texels.0[1] >= 0 && texels.1[1] < h_i32 {
+                let r0 = (texels.0[1] as usize) >> SIDE_SHIFT;
+                let r1 = (texels.1[1] as usize) >> SIDE_SHIFT;
+                r1 - r0 + 1 >= share.of as usize || (r0..=r1).any(|r| (r as u32) % share.of == share.at)
+            } else {
+                (texels.0[1]..=texels.1[1]).any(|y| share.has(y, height))
+            };
+            if hits_share {
                 self.stamp = first + stamp;
                 self.add_on(&stamps[stamp as usize], tip, culling, picture, &owned.triangles[triangle as usize], texels);
             }
@@ -883,16 +888,12 @@ impl<'a> Stamper<'a> {
         let tile = (y >> SIDE_SHIFT) * self.columns + (x >> SIDE_SHIFT);
         let row = y & SIDE_MASK;
         let at = (row << SIDE_SHIFT) | (x & SIDE_MASK);
-        let texels = &mut self.tiles[tile];
-        if texels.as_ref().is_some_and(|texels| texels.last_stamp[at] == self.stamp) {
-            return;
-        }
         let (color, alpha) = picture.map_or(([0.0; 3], 1.0), |(picture, x, y, texel)| picture.stamp(x, y, texel));
         let amount = strength * alpha;
         if amount.is_nan() || amount <= 0.0 {
             return;
         }
-        let texels = texels.get_or_insert_with(|| {
+        let texels = self.tiles[tile].get_or_insert_with(|| {
             self.touched.push(tile as u32);
             TileAmounts { amounts: zeros(), last_stamp: zeros(), colors: None, rows: (SIDE - 1, 0) }
         });

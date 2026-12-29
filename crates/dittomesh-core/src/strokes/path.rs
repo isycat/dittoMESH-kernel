@@ -463,11 +463,17 @@ impl<F: FnMut(Stamp)> Walker<'_, F> {
     /// How far a stamp is off the path, in parts of the brush's width.
     fn jitter_from(&mut self, pose: &StampPose, way: V3) -> V3 {
         let brush = self.brush;
-        let distance = if brush.jitters_nearby { self.random.next_normal() * NEARBY } else { self.random.next_to_both_sides() };
-        let angle = self.random.next() * HALF_TURN;
         if brush.position_jitter == 0.0 {
+            // Preserve the exact RNG state advancement without computing Box-Muller `ln`/`sqrt`/`cos`.
+            let _ = self.random.next();
+            if brush.jitters_nearby {
+                let _ = self.random.next();
+            }
+            let _ = self.random.next();
             return [0.0; 3];
         }
+        let distance = if brush.jitters_nearby { self.random.next_normal() * NEARBY } else { self.random.next_to_both_sides() };
+        let angle = self.random.next() * HALF_TURN;
         let across = cross(flat(way, pose.normal), pose.normal);
         let direction = if brush.jitters_along_path || across == [0.0; 3] {
             let (sin, cos) = sin_cos(angle);
